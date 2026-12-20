@@ -299,7 +299,7 @@ __global__ void __launch_bounds__(32)
 fused_kv_norm_rope_store_kernel(const __nv_bfloat16* __restrict__ kv,
                                 const __nv_bfloat16* __restrict__ k_norm_w,
                                 __nv_bfloat16* __restrict__ k_ring,
-                                __nv_bfloat16* __restrict__ v_ring, BatchCommitRings rings,
+                                __nv_bfloat16* __restrict__ v_ring,
                                 const BatchCommitRings* __restrict__ rings_dev,
                                 int kv_heads, float rms_norm_eps, float neg_2_log_theta_over_d,
                                 const int64_t* __restrict__ start_pos_dev,
@@ -312,7 +312,7 @@ fused_kv_norm_rope_store_kernel(const __nv_bfloat16* __restrict__ kv,
     __nv_bfloat16* dst_v_ring = v_ring;
     pdl_wait_fenced(zero_opaque);
     if constexpr (Segmented) {
-        const BatchCommitRings& r = (rings_dev != nullptr) ? *rings_dev : rings;
+        const BatchCommitRings& r = *rings_dev;
         int seg_idx = -1;
         int step_in_seg = 0;
         for (int i = 0; i < r.segment_count; ++i) {
@@ -1060,17 +1060,14 @@ void launch_fused_qkv_norm_rope(const __nv_bfloat16* qkv, const __nv_bfloat16* q
 template <bool Segmented, bool ApplyRope>
 void launch_fused_kv_norm_rope_store(const __nv_bfloat16* kv, const __nv_bfloat16* k_norm_w,
                                      __nv_bfloat16* k_ring, __nv_bfloat16* v_ring,
-                                     const BatchCommitRings& rings,
                                      const BatchCommitRings* rings_dev, int total_rows,
                                      int kv_heads, int head_dim, float rms_norm_eps,
                                      float rope_theta, const int64_t* start_pos_dev,
                                      int64_t start_pos, int ring_slots, Stream stream) {
     SEPPIA_CHECK(kv != nullptr && k_norm_w != nullptr &&
-                     (Segmented || (k_ring != nullptr && v_ring != nullptr)),
+                     (Segmented ? (rings_dev != nullptr) : (k_ring != nullptr && v_ring != nullptr)),
                  "dflash2::fused_kv_norm_rope_store: null pointer");
-    SEPPIA_CHECK(kv_heads > 0 && ring_slots > 0 && (!ApplyRope || rope_theta > 1.0f) &&
-                     (!Segmented || rings_dev != nullptr ||
-                      rings.segment_count <= k_max_batch_draft_slots),
+    SEPPIA_CHECK(kv_heads > 0 && ring_slots > 0 && (!ApplyRope || rope_theta > 1.0f),
                  "dflash2::fused_kv_norm_rope_store: invalid shape");
     const float neg_2_log_theta_over_d =
         ApplyRope ? static_cast<float>(-2.0 * std::log(static_cast<double>(rope_theta)) /
@@ -1080,14 +1077,14 @@ void launch_fused_kv_norm_rope_store(const __nv_bfloat16* kv, const __nv_bfloat1
     const bool pdl = pdl_device_enabled();
     if (head_dim == 128) {
         CUDA_CHECK(pdl_launch(fused_kv_norm_rope_store_kernel<128, Segmented, ApplyRope>, grid,
-                              dim3(32), 0, stream, pdl, kv, k_norm_w, k_ring, v_ring, rings,
-                              rings_dev, kv_heads, rms_norm_eps, neg_2_log_theta_over_d,
-                              start_pos_dev, start_pos, ring_slots, 0u));
+                              dim3(32), 0, stream, pdl, kv, k_norm_w, k_ring, v_ring, rings_dev,
+                              kv_heads, rms_norm_eps, neg_2_log_theta_over_d, start_pos_dev,
+                              start_pos, ring_slots, 0u));
     } else if (head_dim == 64) {
         CUDA_CHECK(pdl_launch(fused_kv_norm_rope_store_kernel<64, Segmented, ApplyRope>, grid,
-                              dim3(32), 0, stream, pdl, kv, k_norm_w, k_ring, v_ring, rings,
-                              rings_dev, kv_heads, rms_norm_eps, neg_2_log_theta_over_d,
-                              start_pos_dev, start_pos, ring_slots, 0u));
+                              dim3(32), 0, stream, pdl, kv, k_norm_w, k_ring, v_ring, rings_dev,
+                              kv_heads, rms_norm_eps, neg_2_log_theta_over_d, start_pos_dev,
+                              start_pos, ring_slots, 0u));
     } else {
         throw std::invalid_argument("dflash2::fused_kv_norm_rope_store: unsupported head_dim");
     }
@@ -1152,33 +1149,14 @@ void fused_kv_norm_rope_store(const __nv_bfloat16* kv, const __nv_bfloat16* k_no
                               const int64_t* start_pos_dev, int64_t start_pos, int ring_slots,
                               Stream stream, bool apply_rope) {
     if (tokens <= 0) return;
-    const BatchCommitRings empty_rings{};
     if (apply_rope) {
-        launch_fused_kv_norm_rope_store<false, true>(kv, k_norm_w, k_ring, v_ring, empty_rings,
-                                                     nullptr, tokens, kv_heads, head_dim,
-                                                     rms_norm_eps, rope_theta, start_pos_dev,
-                                                     start_pos, ring_slots, stream);
+        launch_fused_kv_norm_rope_store<false, true>(kv, k_norm_w, k_ring, v_ring, nullptr, tokens,
+                                                     kv_heads, head_dim, rms_norm_eps, rope_theta,
+                                                     start_pos_dev, start_pos, ring_slots, stream);
     } else {
-        launch_fused_kv_norm_rope_store<false, false>(kv, k_norm_w, k_ring, v_ring, empty_rings,
-                                                      nullptr, tokens, kv_heads, head_dim,
-                                                      rms_norm_eps, rope_theta, start_pos_dev,
-                                                      start_pos, ring_slots, stream);
-    }
-}
-
-void fused_kv_norm_rope_store(const __nv_bfloat16* kv, const __nv_bfloat16* k_norm_w,
-                              const BatchCommitRings& rings, int total_rows, int kv_heads,
-                              int head_dim, float rms_norm_eps, float rope_theta, int ring_slots,
-                              Stream stream, bool apply_rope) {
-    if (total_rows <= 0 || rings.segment_count <= 0) return;
-    if (apply_rope) {
-        launch_fused_kv_norm_rope_store<true, true>(kv, k_norm_w, nullptr, nullptr, rings, nullptr,
-                                                    total_rows, kv_heads, head_dim, rms_norm_eps,
-                                                    rope_theta, nullptr, 0, ring_slots, stream);
-    } else {
-        launch_fused_kv_norm_rope_store<true, false>(kv, k_norm_w, nullptr, nullptr, rings, nullptr,
-                                                     total_rows, kv_heads, head_dim, rms_norm_eps,
-                                                     rope_theta, nullptr, 0, ring_slots, stream);
+        launch_fused_kv_norm_rope_store<false, false>(kv, k_norm_w, k_ring, v_ring, nullptr, tokens,
+                                                      kv_heads, head_dim, rms_norm_eps, rope_theta,
+                                                      start_pos_dev, start_pos, ring_slots, stream);
     }
 }
 
@@ -1187,17 +1165,14 @@ void fused_kv_norm_rope_store_dev(const __nv_bfloat16* kv, const __nv_bfloat16* 
                                   int head_dim, float rms_norm_eps, float rope_theta,
                                   int ring_slots, Stream stream, bool apply_rope) {
     if (total_rows <= 0 || rings_dev == nullptr) return;
-    const BatchCommitRings empty_rings{};
     if (apply_rope) {
-        launch_fused_kv_norm_rope_store<true, true>(kv, k_norm_w, nullptr, nullptr, empty_rings,
-                                                    rings_dev, total_rows, kv_heads, head_dim,
-                                                    rms_norm_eps, rope_theta, nullptr, 0,
-                                                    ring_slots, stream);
+        launch_fused_kv_norm_rope_store<true, true>(kv, k_norm_w, nullptr, nullptr, rings_dev,
+                                                    total_rows, kv_heads, head_dim, rms_norm_eps,
+                                                    rope_theta, nullptr, 0, ring_slots, stream);
     } else {
-        launch_fused_kv_norm_rope_store<true, false>(kv, k_norm_w, nullptr, nullptr, empty_rings,
-                                                     rings_dev, total_rows, kv_heads, head_dim,
-                                                     rms_norm_eps, rope_theta, nullptr, 0,
-                                                     ring_slots, stream);
+        launch_fused_kv_norm_rope_store<true, false>(kv, k_norm_w, nullptr, nullptr, rings_dev,
+                                                     total_rows, kv_heads, head_dim, rms_norm_eps,
+                                                     rope_theta, nullptr, 0, ring_slots, stream);
     }
 }
 

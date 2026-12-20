@@ -27,7 +27,7 @@ namespace seppia::dflash2 {
 
 inline constexpr int k_max_block_size = 16;
 inline constexpr int k_max_batch_draft_slots = 16;
-inline constexpr int k_max_batch_draft_rows = 64;
+inline constexpr int k_max_batch_draft_rows = 128;
 inline constexpr int k_max_batch_draft_graphs = 64;
 inline constexpr int k_max_batch_layers = 16;
 inline constexpr float k_draft_temp_scale = 0.80f;

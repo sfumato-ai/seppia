@@ -1,9 +1,11 @@
 #include "core/convert.h"
+#include "core/graph.h"
 #include "core/perf.h"
 #include "core/safetensors.h"
 #include "dflash2_oracle.h"
 #include "kernels/common/quant_blocks.cuh"
 #include "kernels/dense/dense.h"
+#include "kernels/gdn/tree_plan.h"
 #include "kernels/head/head.h"
 #include "kernels/norm/norm.h"
 #include "kernels/rope/rope.h"
@@ -14,6 +16,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -1041,6 +1044,50 @@ void run_dflash2_bench(GpuContext& ctx) {
         std::printf("%-28s M=%2d | %8.2f us | %7.1f GB/s\n", "q4_topk 65K Cold-L2", qm, us,
                     static_cast<double>(q4_b) / (us * 1e3));
     }
+
+    {
+        constexpr int k_sel_slots = 15;
+        constexpr int k_sel_topk = 32;
+        constexpr int k_sel_rank = 256;
+        constexpr int k_sel_vocab = 131072;
+        std::vector<int32_t> cid(k_sel_slots * k_sel_topk);
+        std::vector<float> ul(k_sel_slots * k_sel_topk);
+        for (int i = 0; i < k_sel_slots; ++i) {
+            for (int c = 0; c < k_sel_topk; ++c) {
+                cid[static_cast<std::size_t>(i * k_sel_topk + c)] =
+                    (i * 1021 + c * 97 + 13) % k_sel_vocab;
+                ul[static_cast<std::size_t>(i * k_sel_topk + c)] =
+                    3.0f - 0.15f * static_cast<float>(c);
+            }
+        }
+        DeviceArray<int32_t> d_cid(cid);
+        DeviceArray<float> d_ul(ul);
+        DeviceArray<uint16_t> d_hs(k_sel_slots * k_sel_rank);
+        DeviceArray<uint8_t> d_cb_p(static_cast<std::size_t>(k_sel_vocab) * k_sel_rank);
+        DeviceArray<uint8_t> d_cb_s(static_cast<std::size_t>(k_sel_vocab) * k_sel_rank);
+        DeviceArray<float> d_sc_p(k_sel_vocab), d_sc_s(k_sel_vocab);
+        CUDA_CHECK(cudaMemset(d_hs.get(), 0x3c, d_hs.bytes()));
+        CUDA_CHECK(cudaMemset(d_cb_p.get(), 0x11, d_cb_p.bytes()));
+        CUDA_CHECK(cudaMemset(d_cb_s.get(), 0x13, d_cb_s.bytes()));
+        CUDA_CHECK(cudaMemset(d_sc_p.get(), 0x3b, d_sc_p.bytes()));
+        CUDA_CHECK(cudaMemset(d_sc_s.get(), 0x3b, d_sc_s.bytes()));
+        const weights::Dense pw{d_cb_p.get(), d_sc_p.get(), nullptr, nullptr,
+                                k_sel_vocab,  k_sel_rank,   0,       weights::DenseFormat::int8};
+        const weights::Dense sw{d_cb_s.get(), d_sc_s.get(), nullptr, nullptr,
+                                k_sel_vocab,  k_sel_rank,   0,       weights::DenseFormat::int8};
+        DeviceArray<DeviceParams> d_p(1);
+        for (int tn : {8, 16, 32, 64}) {
+            const int tier = (tn <= 16) ? 16 : 64;
+            dflash2::kernels::set_params(d_p.get(), 17, nullptr, 0, 16, 64, 0.0f, s, 0, 1.0f,
+                                         11ULL, 1.35f, 0.95f, 4, {}, 0, 0, tn, 0);
+            const double us = graph_avg_us(s, 32, [&](int) {
+                dflash2::kernels::selector_tree(d_cid.get(), d_ul.get(), bf16_c(d_hs), pw, sw,
+                                                d_p.get(), k_sel_slots, k_sel_topk, k_sel_rank,
+                                                0.0f, s, tier);
+            });
+            std::printf("%-28s N=%2d | %8.2f us\n", "selector_tree i8 top32", tn, us);
+        }
+    }
 }
 
 void test_q4_lm_head_topk_batched(GpuContext& ctx) {
@@ -1548,7 +1595,8 @@ void test_selector_tree_meta_evict_and_rope_offset(GpuContext& ctx) {
     DeviceArray<DeviceParams> p_dev(1);
     auto run_tree = [&](const DeviceArray<float>& u_dev) {
         dflash2::kernels::set_params(p_dev.get(), k_anchor, nullptr, 0, 8, 32, 0.0f,
-                                     ctx.stream.get(), 0, 1.0f, 42ULL, 1.25f, 0.95f, 4);
+                                     ctx.stream.get(), 0, 1.0f, 42ULL, 1.25f, 0.95f, 4, {}, 0, 0, 8,
+                                     5);
         dflash2::kernels::selector_tree(cand_dev.get(), u_dev.get(), bf16_c(h_dev), pred_w, succ_w,
                                         p_dev.get(), k_slots, k_top_k, k_rank, 0.0f,
                                         ctx.stream.get());
@@ -1777,7 +1825,7 @@ void test_selector_tree_suffix_hint_graft(GpuContext& ctx) {
     auto run_with_hint = [&](const SuffixHint& hint) {
         dflash2::kernels::set_params(p_dev.get(), k_anchor, nullptr, 0, 8, 4096, 0.0f,
                                      ctx.stream.get(), 0, 1.0f, 7ULL, 1.25f, 0.95f, 4, hint, 0,
-                                     k_vocab);
+                                     k_vocab, 8, 5);
         dflash2::kernels::selector_tree(cand_dev.get(), u_dev.get(), bf16_c(h_dev), pred_w, succ_w,
                                         p_dev.get(), k_slots, k_top_k, k_rank, 0.0f,
                                         ctx.stream.get());
@@ -2221,7 +2269,8 @@ void test_selector_tree_top32_and_slots(GpuContext& ctx) {
     const int max_width = 4;
     DeviceArray<DeviceParams> p_dev(1);
     dflash2::kernels::set_params(p_dev.get(), anchor, nullptr, 0, 16, 0, 0.0f, ctx.stream.get(), 0,
-                                 1.0f, 0ULL, tree_temp, depth_decay, max_width);
+                                 1.0f, 0ULL, tree_temp, depth_decay, max_width, {}, 0, 0, k_nodes,
+                                 0);
     dflash2::kernels::selector_tree(cand_dev.get(), unary_dev.get(), bf16_c(h_dev), pred_w, succ_w,
                                     p_dev.get(), block_slots, top_k, rank, 0.0f, ctx.stream.get());
     ctx.sync();
@@ -2327,6 +2376,7 @@ void test_selector_tree_top32_and_slots(GpuContext& ctx) {
     std::vector<BatchDeviceParams> bp_h(1);
     bp_h[0].in.num_slots = num_slots;
     bp_h[0].in.block_size = k_nodes;
+    bp_h[0].in.tree_target_nodes = k_nodes;
     bp_h[0].in.anchor_tokens[0] = anchor;
     bp_h[0].in.anchor_tokens[1] = anchor;
     bp_h[0].in.temperatures[0] = 0.0f;
@@ -2622,6 +2672,219 @@ void test_l2_hints_gating_and_large_ring_offsets(GpuContext& ctx) {
     }
 }
 
+void test_selector_tree_flexible_64_and_guards(GpuContext& ctx) {
+    Rng rng(202607);
+    constexpr int k_pred_slots = 15;
+    constexpr int k_top_k = 16;
+    constexpr int k_rank = 64;
+    constexpr int k_vocab = 256;
+    constexpr int32_t k_anchor = 17;
+
+    std::vector<int32_t> cand_ids(k_pred_slots * k_top_k);
+    std::vector<float> unary_branch(k_pred_slots * k_top_k);
+    std::vector<float> unary_sharp(k_pred_slots * k_top_k, 0.0f);
+    for (int s = 0; s < k_pred_slots; ++s) {
+        for (int c = 0; c < k_top_k; ++c) {
+            cand_ids[static_cast<std::size_t>(s * k_top_k + c)] = (s * 17 + c * 11 + 3) % k_vocab;
+            unary_branch[static_cast<std::size_t>(s * k_top_k + c)] =
+                3.2f - 0.35f * static_cast<float>(c) + 0.05f * static_cast<float>((s + c) % 3);
+        }
+        unary_sharp[static_cast<std::size_t>(s * k_top_k)] = 9.0f;
+    }
+    const auto h_f = randn_bf16(rng, k_pred_slots * k_rank, 0.25);
+    const auto pred_f = randn_bf16(rng, k_vocab * k_rank, 0.2);
+    const auto succ_f = randn_bf16(rng, k_vocab * k_rank, 0.2);
+
+    DeviceArray<int32_t> cand_dev(cand_ids);
+    DeviceArray<float> u_branch_dev(unary_branch), u_sharp_dev(unary_sharp);
+    DeviceArray<uint16_t> h_dev(to_bf16(h_f));
+    DeviceArray<uint16_t> pred_dev(to_bf16(pred_f));
+    DeviceArray<uint16_t> succ_dev(to_bf16(succ_f));
+    const weights::Dense pred_w{pred_dev.get(), nullptr, nullptr, nullptr,
+                                k_vocab, k_rank, 0, weights::DenseFormat::bf16};
+    const weights::Dense succ_w{succ_dev.get(), nullptr, nullptr, nullptr,
+                                k_vocab, k_rank, 0, weights::DenseFormat::bf16};
+    DeviceArray<DeviceParams> p_dev(1);
+
+    for (int target_nodes : {4, 8, 16, 24, 32, 48, 64}) {
+        const int evict_nodes = (target_nodes >= 8) ? std::max(4, target_nodes / 2) : 0;
+        const int max_tier = (target_nodes <= 16) ? 16 : 64;
+        dflash2::kernels::set_params(p_dev.get(), k_anchor, nullptr, 0, 16, 64, 0.0f,
+                                     ctx.stream.get(), 0, 1.0f, 11ULL, 1.35f, 0.95f, 4, {}, 0, 0,
+                                     target_nodes, evict_nodes);
+        dflash2::kernels::selector_tree(cand_dev.get(), u_branch_dev.get(), bf16_c(h_dev), pred_w,
+                                        succ_w, p_dev.get(), k_pred_slots, k_top_k, k_rank, 0.0f,
+                                        ctx.stream.get(), max_tier);
+        ctx.sync();
+        const DeviceParams out = p_dev.download()[0];
+        SEPPIA_TEST_EQ(out.tree_spec.num_nodes, target_nodes);
+        SEPPIA_TEST_EQ(out.tree_exhausted, 0);
+        SEPPIA_TEST_EQ(out.draft_count, target_nodes - 1);
+        const int max_stack = static_cast<int>(std::bit_width(static_cast<unsigned>(target_nodes))) - 1;
+        SEPPIA_TEST_CHECK(seppia::kernels::gdn::validate_tree_spec(
+            out.tree_spec, target_nodes, max_stack));
+        if (evict_nodes >= 4) {
+            SEPPIA_TEST_EQ(out.tree_spec_evict.num_nodes, evict_nodes);
+            const int evict_stack =
+                static_cast<int>(std::bit_width(static_cast<unsigned>(evict_nodes))) - 1;
+            SEPPIA_TEST_CHECK(seppia::kernels::gdn::validate_tree_spec(
+                out.tree_spec_evict, evict_nodes, evict_stack));
+        }
+        SEPPIA_TEST_CHECK(out.tree_meta.probe_count >= 1 &&
+                          out.tree_meta.probe_count <= draft::k_max_tree_probes);
+        SEPPIA_TEST_EQ(static_cast<int>(out.tree_meta.probe_nodes[out.tree_meta.probe_count - 1]),
+                       target_nodes);
+        for (int pi = 1; pi < out.tree_meta.probe_count; ++pi) {
+            SEPPIA_TEST_CHECK(out.tree_meta.probe_nodes[pi] > out.tree_meta.probe_nodes[pi - 1]);
+            SEPPIA_TEST_CHECK(out.tree_meta.probe_exp_tokens[pi] + 1e-5f >=
+                              out.tree_meta.probe_exp_tokens[pi - 1]);
+        }
+    }
+
+    {
+        dflash2::kernels::set_params(p_dev.get(), k_anchor, nullptr, 0, 16, 64, 0.0f,
+                                     ctx.stream.get(), 0, 1.0f, 11ULL, 1.25f, 0.95f, 4, {}, 0, 0,
+                                     16, 8);
+        dflash2::kernels::selector_tree(cand_dev.get(), u_sharp_dev.get(), bf16_c(h_dev), pred_w,
+                                        succ_w, p_dev.get(), k_pred_slots, k_top_k, k_rank, 0.0f,
+                                        ctx.stream.get(), 16);
+        ctx.sync();
+        const DeviceParams out = p_dev.download()[0];
+        SEPPIA_TEST_EQ(out.tree_spec.num_nodes, 16);
+        SEPPIA_TEST_CHECK(out.tree_meta.spine_len >= 12);
+        SEPPIA_TEST_EQ(out.tree_meta.probe_count, 4);
+    }
+
+    {
+        dflash2::kernels::set_params(p_dev.get(), k_anchor, nullptr, 0, 16, 64, 0.0f,
+                                     ctx.stream.get(), 0, 1.0f, 11ULL, 0.0f, 0.95f, 4, {}, 0, 0,
+                                     32, 8);
+        dflash2::kernels::selector_tree(cand_dev.get(), u_branch_dev.get(), bf16_c(h_dev), pred_w,
+                                        succ_w, p_dev.get(), k_pred_slots, k_top_k, k_rank, 0.0f,
+                                        ctx.stream.get(), 64);
+        ctx.sync();
+        const DeviceParams out = p_dev.download()[0];
+        SEPPIA_TEST_EQ(out.tree_spec.num_nodes, k_pred_slots + 1);
+        SEPPIA_TEST_EQ(out.tree_exhausted, 1);
+        SEPPIA_TEST_CHECK(seppia::kernels::gdn::validate_tree_spec(out.tree_spec, 16, 0));
+    }
+
+    {
+        dflash2::kernels::set_params(p_dev.get(), k_anchor, nullptr, 0, 4, 64, 0.0f,
+                                     ctx.stream.get(), 0, 1.0f, 11ULL, 1.5f, 0.95f, 2, {}, 0, 0,
+                                     32, 20);
+        dflash2::kernels::selector_tree(cand_dev.get(), u_branch_dev.get(), bf16_c(h_dev), pred_w,
+                                        succ_w, p_dev.get(), 3, k_top_k, k_rank, 0.0f,
+                                        ctx.stream.get(), 64);
+        ctx.sync();
+        const DeviceParams out = p_dev.download()[0];
+        SEPPIA_TEST_EQ(out.tree_spec.num_nodes, 15);
+        SEPPIA_TEST_EQ(out.tree_spec_evict.num_nodes, 15);
+        SEPPIA_TEST_EQ(out.tree_exhausted, 1);
+        SEPPIA_TEST_CHECK(seppia::kernels::gdn::validate_tree_spec(out.tree_spec, 15, 3));
+    }
+
+    struct BatchCase {
+        int slots;
+        int target_nodes;
+    };
+    for (const BatchCase bc : {BatchCase{2, 64}, BatchCase{4, 32}, BatchCase{8, 16},
+                               BatchCase{16, 8}}) {
+        const int max_tier = (bc.target_nodes <= 16) ? 16 : 64;
+        dflash2::kernels::set_params(p_dev.get(), k_anchor, nullptr, 0, 16, 64, 0.0f,
+                                     ctx.stream.get(), 0, 1.0f, 0ULL, 1.25f, 0.95f, 4, {}, 0, 0,
+                                     bc.target_nodes, 0);
+        dflash2::kernels::selector_tree(cand_dev.get(), u_branch_dev.get(), bf16_c(h_dev), pred_w,
+                                        succ_w, p_dev.get(), k_pred_slots, k_top_k, k_rank, 0.0f,
+                                        ctx.stream.get(), max_tier);
+        ctx.sync();
+        const DeviceParams solo_ref = p_dev.download()[0];
+
+        std::vector<int32_t> bcand(static_cast<std::size_t>(bc.slots * k_pred_slots * k_top_k));
+        std::vector<float> bunary(static_cast<std::size_t>(bc.slots * k_pred_slots * k_top_k));
+        std::vector<float> bh(static_cast<std::size_t>(bc.slots * k_pred_slots * k_rank));
+        for (int bi = 0; bi < bc.slots; ++bi) {
+            std::copy(cand_ids.begin(), cand_ids.end(),
+                      bcand.begin() + static_cast<std::size_t>(bi * k_pred_slots * k_top_k));
+            std::copy(unary_branch.begin(), unary_branch.end(),
+                      bunary.begin() + static_cast<std::size_t>(bi * k_pred_slots * k_top_k));
+            std::copy(h_f.begin(), h_f.end(),
+                      bh.begin() + static_cast<std::size_t>(bi * k_pred_slots * k_rank));
+        }
+        DeviceArray<int32_t> bcand_dev(bcand);
+        DeviceArray<float> bunary_dev(bunary);
+        DeviceArray<uint16_t> bh_dev(to_bf16(bh));
+        std::vector<BatchDeviceParams> bp_h(1);
+        bp_h[0].in.num_slots = bc.slots;
+        bp_h[0].in.block_size = 16;
+        bp_h[0].in.tree_target_nodes = bc.target_nodes;
+        for (int bi = 0; bi < bc.slots; ++bi) {
+            bp_h[0].in.anchor_tokens[bi] = k_anchor;
+            bp_h[0].in.temperatures[bi] = 0.0f;
+        }
+        DeviceArray<BatchDeviceParams> bp_dev(bp_h);
+        dflash2::kernels::selector_tree_slots(bcand_dev.get(), bunary_dev.get(), bf16_c(bh_dev),
+                                              pred_w, succ_w, bp_dev.get(), bc.slots, k_pred_slots,
+                                              k_top_k, k_rank, 0.0f, ctx.stream.get(), max_tier);
+        ctx.sync();
+        const auto bp_out = bp_dev.download();
+        for (int bi = 0; bi < bc.slots; ++bi) {
+            SEPPIA_TEST_EQ(bp_out[0].out.draft_counts[bi], bc.target_nodes - 1);
+            SEPPIA_TEST_EQ(std::memcmp(&bp_out[0].out.slot_trees[bi], &solo_ref.tree_spec,
+                                       sizeof(seppia::kernels::TreeSpec)),
+                           0);
+        }
+    }
+
+    {
+        cuda::Graph g_tier0;
+        cuda::Graph g_tier1;
+        g_tier0.capture(ctx.stream.get(), [&]() {
+            dflash2::kernels::selector_tree(cand_dev.get(), u_branch_dev.get(), bf16_c(h_dev),
+                                            pred_w, succ_w, p_dev.get(), k_pred_slots, k_top_k,
+                                            k_rank, 0.0f, ctx.stream.get(), 16);
+        });
+        g_tier0.instantiate(ctx.stream.get());
+        g_tier1.capture(ctx.stream.get(), [&]() {
+            dflash2::kernels::selector_tree(cand_dev.get(), u_branch_dev.get(), bf16_c(h_dev),
+                                            pred_w, succ_w, p_dev.get(), k_pred_slots, k_top_k,
+                                            k_rank, 0.0f, ctx.stream.get(), 64);
+        });
+        g_tier1.instantiate(ctx.stream.get());
+
+        for (int n : {8, 16, 32, 64, 8}) {
+            const int ev = std::max(4, n / 2);
+            const int max_tier = (n <= 16) ? 16 : 64;
+            dflash2::kernels::set_params(p_dev.get(), k_anchor, nullptr, 0, 16, 64, 0.0f,
+                                         ctx.stream.get(), 0, 1.0f, 11ULL, 1.35f, 0.95f, 4, {}, 0,
+                                         0, n, ev);
+            dflash2::kernels::selector_tree(cand_dev.get(), u_branch_dev.get(), bf16_c(h_dev),
+                                            pred_w, succ_w, p_dev.get(), k_pred_slots, k_top_k,
+                                            k_rank, 0.0f, ctx.stream.get(), max_tier);
+            ctx.sync();
+            const DeviceParams eager_out = p_dev.download()[0];
+
+            dflash2::kernels::set_params(p_dev.get(), k_anchor, nullptr, 0, 16, 64, 0.0f,
+                                         ctx.stream.get(), 0, 1.0f, 11ULL, 1.35f, 0.95f, 4, {}, 0,
+                                         0, n, ev);
+            if (n <= 16) g_tier0.launch(ctx.stream.get());
+            else g_tier1.launch(ctx.stream.get());
+            ctx.sync();
+            const DeviceParams graph_out = p_dev.download()[0];
+
+            SEPPIA_TEST_EQ(std::memcmp(&graph_out.tree_spec, &eager_out.tree_spec,
+                                       sizeof(seppia::kernels::TreeSpec)),
+                           0);
+            SEPPIA_TEST_EQ(std::memcmp(&graph_out.tree_spec_evict, &eager_out.tree_spec_evict,
+                                       sizeof(seppia::kernels::TreeSpec)),
+                           0);
+            SEPPIA_TEST_EQ(std::memcmp(&graph_out.tree_meta, &eager_out.tree_meta,
+                                       sizeof(draft::TreeDraftMeta)),
+                           0);
+        }
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -2658,5 +2921,6 @@ int main() {
         test_selector_tree_top32_and_slots(ctx);
         test_slot_tau_slope_and_f64_residual(ctx);
         test_l2_hints_gating_and_large_ring_offsets(ctx);
+        test_selector_tree_flexible_64_and_guards(ctx);
     });
 }

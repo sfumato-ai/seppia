@@ -663,7 +663,8 @@ if(SEPPIA_ENABLE_CUDA)
     src/models/common/dflash2/kernels/attn.cu
     src/models/common/dflash2/kernels/gemv.cu
     src/models/common/dflash2/kernels/q4_topk.cu
-    src/models/common/dflash2/kernels/select.cu
+    src/models/common/dflash2/kernels/select_walk.cu
+    src/models/common/dflash2/kernels/select_tree.cu
     src/models/common/elastic_vmm.cpp
     src/models/common/exl3_load.cpp
     src/models/common/expert_tier.cpp

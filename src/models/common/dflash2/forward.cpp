@@ -218,6 +218,22 @@ class HybridDFlash2 final : public models::SuffixHybridMixin<DFlash2> {
 
 }  // namespace
 
+int DFlash2::resolved_tree_target_nodes() const noexcept {
+    if (tree_target_nodes_ >= 4) {
+        return std::clamp(static_cast<int>(tree_target_nodes_), 4,
+                          seppia::kernels::k_max_tree_nodes);
+    }
+    const int fallback = (max_verify_nodes_ >= 4) ? max_verify_nodes_ : cfg_.block_size;
+    return std::clamp(fallback, 4, seppia::kernels::k_max_tree_nodes);
+}
+
+int DFlash2::resolved_tree_evict_nodes(int target_nodes) const noexcept {
+    if (tree_evict_nodes_ >= 4 && tree_evict_nodes_ < target_nodes) {
+        return static_cast<int>(tree_evict_nodes_);
+    }
+    return 0;
+}
+
 draft::Proposal DFlash2::make_proposal(bool stochastic) const noexcept {
     draft::Proposal p{};
     p.mode = draft::Mode::greedy_only;
@@ -227,10 +243,13 @@ draft::Proposal DFlash2::make_proposal(bool stochastic) const noexcept {
     p.max_tokens = max_tokens_;
     p.host_count = -1;
     if (tree_mode_ && supports_tree_mode() && params_dev_ != nullptr) {
+        const int target_nodes = resolved_tree_target_nodes();
         p.tree_spec_dev = &params_dev_->tree_spec;
-        p.tree_spec_evict_dev = &params_dev_->tree_spec_evict;
+        p.tree_spec_evict_dev = (resolved_tree_evict_nodes(target_nodes) >= 4)
+                                    ? &params_dev_->tree_spec_evict
+                                    : nullptr;
         p.tree_meta_dev = &params_dev_->tree_meta;
-        p.host_count = 7;
+        p.host_count = target_nodes - 1;
     } else if (stochastic && params_dev_ != nullptr) {
         p.sparse_ids_dev = params_dev_->sparse_ids;
         p.sparse_probs_dev = params_dev_->sparse_probs;
@@ -400,8 +419,12 @@ void DFlash2::commit_taps_only(const uint16_t* taps_bf16_dev, int rows, int star
                     ctx_kv_proj_dev_ +
                     static_cast<std::size_t>(l) *
                         static_cast<std::size_t>(ctx_kv_proj_layer_stride_elems_);
-                kernels::fused_kv_norm_rope_store(
-                    kv, ly.k_norm.weight, rings, max_row_end, cfg_.num_kv_heads, cfg_.head_dim,
+                BatchCommitRings* rings_dev =
+                    &batch_params_dev_->commit_rings[l % k_max_batch_layers];
+                CUDA_CHECK(cudaMemcpyAsync(rings_dev, &rings, sizeof(BatchCommitRings),
+                                           cudaMemcpyHostToDevice, stream));
+                kernels::fused_kv_norm_rope_store_dev(
+                    kv, ly.k_norm.weight, rings_dev, max_row_end, cfg_.num_kv_heads, cfg_.head_dim,
                     cfg_.rms_norm_eps, cfg_.rope_theta,
                     layer_ring_slots_[static_cast<std::size_t>(l)], stream, cfg_.uses_rope(l));
             }
@@ -483,20 +506,25 @@ void DFlash2::launch_draft(int32_t anchor_token, const int32_t* anchor_dev, int 
                                    stream));
     }
     const bool use_tree = tree_mode_ && supports_tree_mode();
+    const int target_nodes = use_tree ? resolved_tree_target_nodes() : 0;
+    const int evict_nodes = use_tree ? resolved_tree_evict_nodes(target_nodes) : 0;
     sync_active_shortlist(stream);
     const SuffixHint hint = suffix_hint_;
     suffix_hint_ = {};
     kernels::set_params(params_dev_, anchor_token, anchor_dev, cfg_.mask_token_id, cfg_.block_size,
                         static_cast<int64_t>(token_pos), raw_temp, stream, sampling_top_k_,
                         sampling_top_p_, seed, use_tree ? tree_temp_ : 0.0f, tree_depth_decay_,
-                        tree_max_width_, hint, 0, cfg_.vocab_size);
+                        tree_max_width_, hint, 0, cfg_.vocab_size, target_nodes, evict_nodes);
     if (use_tree) {
+        const int max_nodes_tier = (target_nodes <= 16) ? 0 : 1;
         if (use_cuda_graphs_ && graph_ready_) {
-            ensure_tree_graph(stream);
-            draft_tree_graphs_[static_cast<std::size_t>(active_tier_)].launch(stream);
+            ensure_tree_graph(stream, max_nodes_tier);
+            draft_tree_graphs_[static_cast<std::size_t>(active_tier_)]
+                              [static_cast<std::size_t>(max_nodes_tier)]
+                                  .launch(stream);
         } else {
             nn::Ctx c = nn::Ctx::over(scratch_base_, scratch_bytes_, stream);
-            run_draft_pass(c, active_tier_, true);
+            run_draft_pass(c, active_tier_, true, 0, 0, target_nodes);
         }
     } else if (use_cuda_graphs_ && graph_ready_) {
         launch_draft_graph(stream);
@@ -642,6 +670,8 @@ draft::Proposal DFlash2::advance(std::span<const int32_t> verified_tokens,
     if (use_cuda_graphs_ && graph_ready_ && commit_rows <= cfg_.block_size &&
         commit_rows <= ring_slots_) {
         const bool use_tree = tree_mode_ && supports_tree_mode();
+        const int target_nodes = use_tree ? resolved_tree_target_nodes() : 0;
+        const int evict_nodes = use_tree ? resolved_tree_evict_nodes(target_nodes) : 0;
         const float raw_temp = (temperature > 0.0f) ? temperature : 0.0f;
         const SuffixHint hint = suffix_hint_;
         suffix_hint_ = {};
@@ -658,7 +688,8 @@ draft::Proposal DFlash2::advance(std::span<const int32_t> verified_tokens,
                                         static_cast<int64_t>(next_pos), raw_temp, stream,
                                         sampling_top_k_, sampling_top_p_, seed,
                                         use_tree ? tree_temp_ : 0.0f, tree_depth_decay_,
-                                        tree_max_width_, hint, 0, cfg_.vocab_size);
+                                        tree_max_width_, hint, 0, cfg_.vocab_size, target_nodes,
+                                        evict_nodes);
         } else {
             const int32_t safe_anchor = draft::sanitize_token_id(verified_tokens.back(), cfg_.mask_token_id);
             SEPPIA_CHECK(safe_anchor >= 0 && safe_anchor < cfg_.vocab_size,
@@ -677,13 +708,17 @@ draft::Proposal DFlash2::advance(std::span<const int32_t> verified_tokens,
                                         static_cast<int64_t>(next_pos), raw_temp, stream,
                                         sampling_top_k_, sampling_top_p_, seed,
                                         use_tree ? tree_temp_ : 0.0f, tree_depth_decay_,
-                                        tree_max_width_, hint, 0, cfg_.vocab_size);
+                                        tree_max_width_, hint, 0, cfg_.vocab_size, target_nodes,
+                                        evict_nodes);
         }
         sync_active_shortlist(stream);
         commit_graphs_[static_cast<std::size_t>(commit_rows - 1)].launch(stream);
         if (use_tree) {
-            ensure_tree_graph(stream);
-            draft_tree_graphs_[static_cast<std::size_t>(active_tier_)].launch(stream);
+            const int max_nodes_tier = (target_nodes <= 16) ? 0 : 1;
+            ensure_tree_graph(stream, max_nodes_tier);
+            draft_tree_graphs_[static_cast<std::size_t>(active_tier_)]
+                              [static_cast<std::size_t>(max_nodes_tier)]
+                                  .launch(stream);
         } else {
             launch_draft_graph(stream);
         }
@@ -800,6 +835,8 @@ void DFlash2::set_tree_config(const draft::TreeConfig& cfg) noexcept {
     tree_temp_ = cfg.temp;
     tree_depth_decay_ = cfg.depth_decay;
     tree_max_width_ = cfg.max_width;
+    tree_target_nodes_ = cfg.target_nodes;
+    tree_evict_nodes_ = cfg.evict_nodes;
 }
 
 void DFlash2::set_max_verify_nodes(int max_nodes) noexcept {
@@ -811,8 +848,10 @@ void DFlash2::set_max_verify_nodes(int max_nodes) noexcept {
     max_tokens_ = new_max;
     if (tree_mode_ && !supports_tree_mode()) tree_mode_ = false;
     for (auto& g : draft_graphs_) g.reset();
-    for (auto& g : draft_tree_graphs_) g.reset();
-    tree_graph_ready_ = false;
+    for (auto& tier : draft_tree_graphs_) {
+        for (auto& g : tier) g.reset();
+    }
+    tree_graph_ready_.fill(false);
     batch_draft_graphs_.clear();
 }
 

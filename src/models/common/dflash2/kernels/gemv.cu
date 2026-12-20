@@ -36,7 +36,8 @@ set_params_kernel(DeviceParams* __restrict__ params, int32_t anchor_token,
                   int64_t commit_start_pos, bool write_commit_pos, int64_t prefix_len,
                   int64_t rope_pos_offset, float temperature, int32_t top_k, float top_p,
                   uint64_t seed, float tree_temp, float tree_depth_decay, int32_t tree_max_width,
-                  SuffixHint suffix_hint, int32_t vocab_size) {
+                  SuffixHint suffix_hint, int32_t vocab_size, int32_t tree_target_nodes,
+                  int32_t tree_evict_nodes) {
     const int tid = static_cast<int>(threadIdx.x);
     if (tid < block_size) {
         int32_t a = anchor_dev != nullptr ? *anchor_dev : anchor_token;
@@ -55,6 +56,9 @@ set_params_kernel(DeviceParams* __restrict__ params, int32_t anchor_token,
         params->tree_temp = tree_temp;
         params->tree_depth_decay = tree_depth_decay;
         params->tree_max_width = tree_max_width;
+        params->tree_target_nodes = tree_target_nodes;
+        params->tree_evict_nodes = tree_evict_nodes;
+        params->tree_exhausted = 0;
         params->suffix_hint = suffix_hint;
     }
 }
@@ -678,14 +682,15 @@ void set_params(DeviceParams* params_dev, int32_t anchor_token, const int32_t* a
                 int32_t mask_token_id, int block_size, int64_t prefix_len, float temperature,
                 Stream stream, int32_t top_k, float top_p, uint64_t seed, float tree_temp,
                 float tree_depth_decay, int32_t tree_max_width, SuffixHint suffix_hint,
-                int64_t rope_pos_offset, int32_t vocab_size) {
+                int64_t rope_pos_offset, int32_t vocab_size, int32_t tree_target_nodes,
+                int32_t tree_evict_nodes) {
     SEPPIA_CHECK(params_dev != nullptr && block_size >= 2 && block_size <= k_max_block_size,
                  "dflash2::set_params: invalid arguments");
     set_params_kernel<<<1, 32, 0, stream>>>(params_dev, anchor_token, anchor_dev, mask_token_id,
                                             block_size, 0, false, prefix_len, rope_pos_offset,
                                             temperature, top_k, top_p, seed, tree_temp,
                                             tree_depth_decay, tree_max_width, suffix_hint,
-                                            vocab_size);
+                                            vocab_size, tree_target_nodes, tree_evict_nodes);
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -701,7 +706,8 @@ void set_advance_params(DeviceParams* params_dev, int32_t anchor_token,
                         int64_t commit_start_pos, int64_t prefix_len, float temperature,
                         Stream stream, int32_t top_k, float top_p, uint64_t seed, float tree_temp,
                         float tree_depth_decay, int32_t tree_max_width, SuffixHint suffix_hint,
-                        int64_t rope_pos_offset, int32_t vocab_size) {
+                        int64_t rope_pos_offset, int32_t vocab_size, int32_t tree_target_nodes,
+                        int32_t tree_evict_nodes) {
     SEPPIA_CHECK(params_dev != nullptr && block_size >= 2 && block_size <= k_max_block_size &&
                      commit_start_pos >= 0,
                  "dflash2::set_advance_params: invalid arguments");
@@ -709,7 +715,8 @@ void set_advance_params(DeviceParams* params_dev, int32_t anchor_token,
                                             block_size, commit_start_pos, true, prefix_len,
                                             rope_pos_offset, temperature, top_k, top_p, seed,
                                             tree_temp, tree_depth_decay, tree_max_width,
-                                            suffix_hint, vocab_size);
+                                            suffix_hint, vocab_size, tree_target_nodes,
+                                            tree_evict_nodes);
     CUDA_CHECK(cudaGetLastError());
 }
 

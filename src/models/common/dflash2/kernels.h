@@ -27,7 +27,8 @@ void set_params(DeviceParams* params_dev, int32_t anchor_token, const int32_t* a
                 int32_t mask_token_id, int block_size, int64_t prefix_len, float temperature,
                 Stream stream, int32_t top_k = 0, float top_p = 1.0f, uint64_t seed = 0ULL,
                 float tree_temp = 0.0f, float tree_depth_decay = 0.95f, int32_t tree_max_width = 4,
-                SuffixHint suffix_hint = {}, int64_t rope_pos_offset = 0, int32_t vocab_size = 0);
+                SuffixHint suffix_hint = {}, int64_t rope_pos_offset = 0, int32_t vocab_size = 0,
+                int32_t tree_target_nodes = 0, int32_t tree_evict_nodes = 0);
 
 void set_commit_pos(DeviceParams* params_dev, int64_t commit_start_pos, Stream stream);
 
@@ -38,7 +39,8 @@ void set_advance_params(DeviceParams* params_dev, int32_t anchor_token,
                         uint64_t seed = 0ULL, float tree_temp = 0.0f,
                         float tree_depth_decay = 0.95f, int32_t tree_max_width = 4,
                         SuffixHint suffix_hint = {}, int64_t rope_pos_offset = 0,
-                        int32_t vocab_size = 0);
+                        int32_t vocab_size = 0, int32_t tree_target_nodes = 0,
+                        int32_t tree_evict_nodes = 0);
 
 bool supports_int4_gemv(const weights::Dense& w, int m) noexcept;
 
@@ -88,11 +90,6 @@ void fused_kv_norm_rope_store(const __nv_bfloat16* kv, const __nv_bfloat16* k_no
                               const int64_t* start_pos_dev, int64_t start_pos, int ring_slots,
                               Stream stream, bool apply_rope = true);
 
-void fused_kv_norm_rope_store(const __nv_bfloat16* kv, const __nv_bfloat16* k_norm_w,
-                              const BatchCommitRings& rings, int total_rows, int kv_heads,
-                              int head_dim, float rms_norm_eps, float rope_theta, int ring_slots,
-                              Stream stream, bool apply_rope = true);
-
 void fused_kv_norm_rope_store_dev(const __nv_bfloat16* kv, const __nv_bfloat16* k_norm_w,
                                   const BatchCommitRings* rings_dev, int total_rows, int kv_heads,
                                   int head_dim, float rms_norm_eps, float rope_theta,
@@ -140,8 +137,8 @@ void selector_walk(const int32_t* cand_ids, const float* unary_logits, const __n
 
 void selector_tree(const int32_t* cand_ids, const float* unary_logits, const __nv_bfloat16* h_sel,
                    const weights::Dense& pred_codebook, const weights::Dense& succ_codebook,
-                   DeviceParams* params_dev, int slots, int top_k, int rank, float post_softcap,
-                   Stream stream);
+                   DeviceParams* params_dev, int pred_slots, int top_k, int rank,
+                   float post_softcap, Stream stream, int max_nodes_tier = 16);
 
 void selector_walk(const int32_t* cand_ids, const float* unary_logits, const __nv_bfloat16* h_sel,
                    const weights::Dense& pred_codebook, const weights::Dense& succ_codebook,
@@ -151,8 +148,8 @@ void selector_walk(const int32_t* cand_ids, const float* unary_logits, const __n
 void selector_tree_slots(const int32_t* cand_ids, const float* unary_logits,
                          const __nv_bfloat16* h_sel, const weights::Dense& pred_codebook,
                          const weights::Dense& succ_codebook, BatchDeviceParams* params_dev,
-                         int num_slots, int draft_slots_per_req, int top_k, int rank,
-                         float post_softcap, Stream stream);
+                         int num_slots, int pred_slots_per_req, int top_k, int rank,
+                         float post_softcap, Stream stream, int max_nodes_tier = 16);
 
 }  // namespace kernels
 

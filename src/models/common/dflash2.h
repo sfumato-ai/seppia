@@ -71,6 +71,9 @@ struct DeviceParams {
     float tree_temp;
     float tree_depth_decay;
     int32_t tree_max_width;
+    int32_t tree_target_nodes;
+    int32_t tree_evict_nodes;
+    int32_t tree_exhausted;
 };
 
 static_assert(std::is_trivially_copyable_v<DeviceParams>);
@@ -110,6 +113,7 @@ struct BatchDeviceInputs {
     const __nv_bfloat16* v_rings[k_max_batch_layers][k_max_batch_draft_slots];
     int32_t num_slots;
     int32_t block_size;
+    int32_t tree_target_nodes;
 };
 
 static_assert(std::is_trivially_copyable_v<BatchDeviceInputs>);
@@ -139,6 +143,7 @@ struct BatchGraphKey {
     int block_size = 0;
     int tier_idx = 0;
     bool tree_mode = false;
+    int target_nodes = 0;
     bool operator==(const BatchGraphKey&) const noexcept = default;
 };
 
@@ -223,7 +228,8 @@ class DFlash2 final : public draft::Drafter {
     draft::Proposal override_proposal(std::span<const int32_t> tokens, Stream stream);
     void set_sampling(int32_t top_k, float top_p) noexcept override;
     bool supports_tree_mode() const noexcept override {
-        return cfg_.block_size >= 8 && max_tokens_ >= 7 && cfg_.selector_top_k <= k_max_top_k;
+        return cfg_.block_size >= 4 && cfg_.selector_rank > 0 &&
+               cfg_.selector_top_k <= k_max_top_k;
     }
     void set_tree_config(const draft::TreeConfig& cfg) noexcept override;
     void set_max_verify_nodes(int max_nodes) noexcept override;
@@ -268,7 +274,7 @@ class DFlash2 final : public draft::Drafter {
     void observe_tokens(std::span<const int32_t> tokens) noexcept;
     void sync_active_shortlist(Stream stream);
     void run_draft_pass(nn::Ctx& c, int tier_idx, bool tree_mode = false, int num_slots = 0,
-                        int block_size = 0) const;
+                        int block_size = 0, int tree_target_nodes = 0) const;
     void run_commit_proj(nn::Ctx& c, const __nv_bfloat16* taps_bf16_dev, int rows) const;
     void run_commit(nn::Ctx& c, const __nv_bfloat16* taps_bf16_dev, int rows,
                     const int64_t* start_pos_dev, int64_t start_pos) const;
@@ -279,10 +285,12 @@ class DFlash2 final : public draft::Drafter {
     __nv_bfloat16* slot_layer_k_ring(int32_t slot_id, int layer) const noexcept;
     __nv_bfloat16* slot_layer_v_ring(int32_t slot_id, int layer) const noexcept;
     draft::Proposal make_proposal(bool stochastic) const noexcept;
+    int resolved_tree_target_nodes() const noexcept;
+    int resolved_tree_evict_nodes(int target_nodes) const noexcept;
     void launch_draft(int32_t anchor_token, const int32_t* anchor_dev, int token_pos,
                       float temperature, uint64_t seed, Stream stream);
     void ensure_graph(Stream stream);
-    void ensure_tree_graph(Stream stream);
+    void ensure_tree_graph(Stream stream, int max_nodes_tier);
     void launch_draft_graph(Stream stream);
 
     Config cfg_{};
@@ -374,15 +382,17 @@ class DFlash2 final : public draft::Drafter {
     std::vector<int32_t> ckpt_ctx_meta_;
 
     std::array<cuda::Graph, k_max_shortlist_tiers> draft_graphs_{};
-    std::array<cuda::Graph, k_max_shortlist_tiers> draft_tree_graphs_{};
+    std::array<std::array<cuda::Graph, 2>, k_max_shortlist_tiers> draft_tree_graphs_{};
     std::array<cuda::Graph, k_max_block_size> commit_graphs_{};
     bool graph_ready_ = false;
-    bool tree_graph_ready_ = false;
+    std::array<bool, 2> tree_graph_ready_{};
 
     bool tree_mode_ = false;
     float tree_temp_ = 0.0f;
     float tree_depth_decay_ = 0.95f;
     int32_t tree_max_width_ = 4;
+    int32_t tree_target_nodes_ = 0;
+    int32_t tree_evict_nodes_ = 0;
     SuffixHint suffix_hint_{};
 
     cuda::DeviceBuffer compact_q4_buf_;

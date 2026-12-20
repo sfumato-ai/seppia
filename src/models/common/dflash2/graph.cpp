@@ -49,6 +49,7 @@ struct DraftView {
     const void* compact_q4_dev = nullptr;
     int compact_q4_prefix_vocab = 0;
     bool tree_mode = false;
+    int tree_target_nodes = 0;
 };
 
 struct CommitView {
@@ -58,6 +59,7 @@ struct CommitView {
     nn::Linear fc{};
     nn::RmsNorm<__nv_bfloat16> hidden_norm{};
     std::span<const LayerWeights> layers;
+    BatchCommitRings* commit_rings_dev = nullptr;
 };
 
 bool can_fp8_a16_forward(const nn::Linear& lin, int rows) noexcept {
@@ -863,19 +865,21 @@ void run_draft_graph(const DraftView& v, nn::Ctx& c) {
                                    : 0.0f;
         if (batched) {
             if (v.tree_mode) {
+                const int max_nodes_tier = (v.tree_target_nodes > 16) ? 64 : 16;
                 kernels::selector_tree_slots(cand_ids.data, unary_logits.data, h_sel.data,
                                              v.pred_codebook, v.succ_codebook, v.batch_params,
                                              num_slots, pred_per_slot, top_k, rank, post_cap,
-                                             c.stream);
+                                             c.stream, max_nodes_tier);
             } else {
                 kernels::selector_walk(cand_ids.data, unary_logits.data, h_sel.data,
                                        v.pred_codebook, v.succ_codebook, v.batch_params, num_slots,
                                        pred_per_slot, top_k, rank, post_cap, c.stream);
             }
         } else if (v.tree_mode) {
+            const int max_nodes_tier = (v.tree_target_nodes > 16) ? 64 : 16;
             kernels::selector_tree(cand_ids.data, unary_logits.data, h_sel.data, v.pred_codebook,
                                    v.succ_codebook, v.params, num_pred, top_k, rank, post_cap,
-                                   c.stream);
+                                   c.stream, max_nodes_tier);
         } else {
             kernels::selector_walk(cand_ids.data, unary_logits.data, h_sel.data, v.pred_codebook,
                                    v.succ_codebook, &v.params->block_ids[0], 0,
@@ -920,13 +924,18 @@ void run_commit_graph(const CommitView& v, nn::Ctx& c, const __nv_bfloat16* taps
                                        : v.ring_slots;
             const bool layer_rope = cfg.uses_rope(l);
             if (segments != nullptr && segment_count > 0) {
+                SEPPIA_CHECK(v.commit_rings_dev != nullptr,
+                             "dflash2::run_commit_graph: missing commit_rings_dev");
                 BatchCommitRings rings{};
                 rings.segment_count = segment_count;
                 for (int i = 0; i < segment_count; ++i) rings.segments[i] = segments[i];
                 fill_rings(l, rings);
-                kernels::fused_kv_norm_rope_store(kv.data, ly.k_norm.weight, rings, rows,
-                                                  cfg.num_kv_heads, cfg.head_dim, cfg.rms_norm_eps,
-                                                  cfg.rope_theta, layer_ring, c.stream, layer_rope);
+                BatchCommitRings* rings_dev = &v.commit_rings_dev[l % k_max_batch_layers];
+                CUDA_CHECK(cudaMemcpyAsync(rings_dev, &rings, sizeof(BatchCommitRings),
+                                           cudaMemcpyHostToDevice, c.stream));
+                kernels::fused_kv_norm_rope_store_dev(
+                    kv.data, ly.k_norm.weight, rings_dev, rows, cfg.num_kv_heads, cfg.head_dim,
+                    cfg.rms_norm_eps, cfg.rope_theta, layer_ring, c.stream, layer_rope);
             } else {
                 kernels::fused_kv_norm_rope_store(kv.data, ly.k_norm.weight, ly.k_ring, ly.v_ring,
                                                   rows, cfg.num_kv_heads, cfg.head_dim,
@@ -1147,7 +1156,9 @@ bool DFlash2::emit_graph_draft_step(const draft::GraphStepIo& io, Stream stream)
             }
         }
         if (io.skip_draft) return true;
-        run_draft_pass(c, active_tier_, io.tree_mode && supports_tree_mode(), 0, 0);
+        const bool use_tree = io.tree_mode && supports_tree_mode();
+        const int target_nodes = use_tree ? resolved_tree_target_nodes() : 0;
+        run_draft_pass(c, active_tier_, use_tree, 0, 0, target_nodes);
         return true;
     }
     if (io.skip_draft) return true;
@@ -1161,7 +1172,7 @@ bool DFlash2::emit_graph_draft_step(const draft::GraphStepIo& io, Stream stream)
 }
 
 void DFlash2::run_draft_pass(nn::Ctx& c, int tier_idx, bool tree_mode, int num_slots,
-                             int block_size) const {
+                             int block_size, int tree_target_nodes) const {
     const ShortlistTier& st = tiers_[static_cast<std::size_t>(tier_idx)];
     const bool batched = (num_slots > 0);
     DraftView dv{};
@@ -1186,6 +1197,7 @@ void DFlash2::run_draft_pass(nn::Ctx& c, int tier_idx, bool tree_mode, int num_s
     dv.layers = layers_;
     dv.embed_stage_dev = embed_stage_dev_;
     dv.tree_mode = tree_mode;
+    dv.tree_target_nodes = tree_target_nodes;
     if (batched) {
         dv.batch_params = batch_params_dev_;
         dv.batch_num_slots = num_slots;
@@ -1207,14 +1219,21 @@ void DFlash2::run_draft_pass(nn::Ctx& c, int tier_idx, bool tree_mode, int num_s
 
 void DFlash2::run_commit(nn::Ctx& c, const __nv_bfloat16* taps_bf16_dev, int rows,
                          const int64_t* start_pos_dev, int64_t start_pos) const {
-    const CommitView cv{&cfg_, ring_slots_, layer_ring_slots_, fc_, hidden_norm_, layers_};
+    const CommitView cv{&cfg_,   ring_slots_, layer_ring_slots_, fc_, hidden_norm_,
+                        layers_, nullptr};
     run_commit_graph(cv, c, taps_bf16_dev, rows, start_pos_dev, start_pos, nullptr, 0,
                      [](int, BatchCommitRings&) {});
 }
 
 void DFlash2::run_commit(nn::Ctx& c, const __nv_bfloat16* taps_bf16_dev, int total_rows,
                          const BatchCommitSegment* segments, int segment_count) const {
-    const CommitView cv{&cfg_, ring_slots_, layer_ring_slots_, fc_, hidden_norm_, layers_};
+    const CommitView cv{&cfg_,
+                        ring_slots_,
+                        layer_ring_slots_,
+                        fc_,
+                        hidden_norm_,
+                        layers_,
+                        batch_params_dev_ ? batch_params_dev_->commit_rings : nullptr};
     run_commit_graph(cv, c, taps_bf16_dev, total_rows, nullptr, 0, segments, segment_count,
                      [this, segments, segment_count](int layer, BatchCommitRings& rings) {
                          for (int i = 0; i < segment_count; ++i) {
@@ -1259,7 +1278,7 @@ void DFlash2::ensure_graph(Stream stream) {
         });
         draft_graphs_[static_cast<std::size_t>(t)].instantiate(stream);
     }
-    if (supports_tree_mode()) ensure_tree_graph(stream);
+    if (supports_tree_mode()) ensure_tree_graph(stream, 0);
     CUDA_CHECK(cudaMemsetAsync(kv_ring_base_, 0, kv_ring_bytes_, stream));
     CUDA_CHECK(cudaMemsetAsync(params_dev_, 0, sizeof(DeviceParams), stream));
     CUDA_CHECK(cudaMemsetAsync(batch_params_dev_, 0, sizeof(BatchDeviceParams), stream));
@@ -1267,16 +1286,20 @@ void DFlash2::ensure_graph(Stream stream) {
     graph_ready_ = true;
 }
 
-void DFlash2::ensure_tree_graph(Stream stream) {
-    if (tree_graph_ready_ || !supports_tree_mode()) return;
+void DFlash2::ensure_tree_graph(Stream stream, int max_nodes_tier) {
+    const int tier_idx = (max_nodes_tier > 0) ? 1 : 0;
+    if (tree_graph_ready_[static_cast<std::size_t>(tier_idx)] || !supports_tree_mode()) return;
+    const int tier_nodes = (tier_idx == 0) ? 16 : seppia::kernels::k_max_tree_nodes;
     for (int t = 0; t < num_tiers_; ++t) {
-        draft_tree_graphs_[static_cast<std::size_t>(t)].capture(stream, [this, stream, t]() {
-            nn::Ctx c = nn::Ctx::over(scratch_base_, scratch_bytes_, stream);
-            run_draft_pass(c, t, true);
-        });
-        draft_tree_graphs_[static_cast<std::size_t>(t)].instantiate(stream);
+        draft_tree_graphs_[static_cast<std::size_t>(t)][static_cast<std::size_t>(tier_idx)].capture(
+            stream, [this, stream, t, tier_nodes]() {
+                nn::Ctx c = nn::Ctx::over(scratch_base_, scratch_bytes_, stream);
+                run_draft_pass(c, t, true, 0, 0, tier_nodes);
+            });
+        draft_tree_graphs_[static_cast<std::size_t>(t)][static_cast<std::size_t>(tier_idx)]
+            .instantiate(stream);
     }
-    tree_graph_ready_ = true;
+    tree_graph_ready_[static_cast<std::size_t>(tier_idx)] = true;
 }
 
 
