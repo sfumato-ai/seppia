@@ -1325,6 +1325,180 @@ void test_control_token_json_and_optional_think() {
     }
 }
 
+ChatFormat make_recipient_grammar_format(std::string_view text_channel,
+                                         std::string_view message_sep,
+                                         std::string_view structured_header = {}) {
+    constexpr std::array<std::string_view, 3> k_specials = {"<|eot|>", "<|eom|>", "<|message|>"};
+    ChatDialect d{};
+    d.name = "recipient_grammar_test";
+    d.framing = ChatFraming::recipient_header;
+    d.probe_token = "<|eot|>";
+    d.turn_close = "<|eom|>";
+    d.text_channel = text_channel;
+    d.thinking_channel = "self";
+    d.thinking_channel_alt = "commentary";
+    d.recipient_prefix = " to=";
+    d.message_sep = message_sep;
+    d.header_modifier_prefix = " constrain=";
+    d.structured_output_header = structured_header;
+    d.required_stops = {"<|eot|>"};
+    d.grammar_hard_stops = {"<|eot|>"};
+    return seppia::test::make_chat_format(k_specials, "{{ messages[0].content }}", d);
+}
+
+void test_multi_token_trigger_sequence_overlap_and_rollback() {
+    {
+        const ChatFormat fmt =
+            make_recipient_grammar_format("user", "<|message|>", "to=user constrain=json<|message|>");
+        const auto spec = fmt.grammar_spec();
+        SEPPIA_TEST_CHECK(spec.framing == ChatFraming::recipient_header);
+        SEPPIA_TEST_CHECK(spec.trigger_sequence.size() >= 3);
+        SEPPIA_TEST_CHECK(!spec.structured_trigger_sequence.empty());
+
+        GrammarEngine engine(fmt);
+        ResponseFormat rf{};
+        rf.kind = ResponseFormatKind::json_schema;
+        rf.is_strict = true;
+        rf.schema_json =
+            R"({"type":"object","properties":{"ans":{"type":"integer"}},"required":["ans"],"additionalProperties":false})";
+
+        auto c = engine.create_constraint(rf, {});
+        SEPPIA_TEST_CHECK(c != nullptr);
+        SEPPIA_TEST_CHECK(!c->is_active());
+        SEPPIA_TEST_CHECK(c->may_activate_mid_round());
+
+        SEPPIA_TEST_CHECK(accept_sequence(*c, fmt.tokenizer(), "to=self<|message|>free thinking not json"));
+        SEPPIA_TEST_CHECK(!c->is_active());
+
+        const int before_trigger = c->checkpoint();
+        const std::vector<int32_t> trig = spec.trigger_sequence;
+        for (std::size_t i = 0; i + 1 < trig.size(); ++i) {
+            SEPPIA_TEST_CHECK(c->try_accept(trig[i]));
+            SEPPIA_TEST_CHECK(!c->is_active());
+        }
+        const int mid_trigger = c->checkpoint();
+        SEPPIA_TEST_CHECK(c->try_accept(trig.back()));
+        SEPPIA_TEST_CHECK(c->is_active());
+        const int post_trigger = c->checkpoint();
+
+        SEPPIA_TEST_CHECK(!accept_sequence(*c, fmt.tokenizer(), "not_json"));
+        c->rollback_to(post_trigger);
+        SEPPIA_TEST_CHECK(c->is_active());
+        SEPPIA_TEST_CHECK(accept_sequence(*c, fmt.tokenizer(), "{\"ans\":42}<|eom|><|eot|>"));
+        SEPPIA_TEST_CHECK(!c->is_active());
+
+        c->rollback_to(mid_trigger);
+        SEPPIA_TEST_CHECK(!c->is_active());
+        SEPPIA_TEST_CHECK(c->try_accept(fmt.tokenizer().encode("X", false)[0]));
+        SEPPIA_TEST_CHECK(!c->is_active());
+        SEPPIA_TEST_CHECK(c->try_accept(trig.back()));
+        SEPPIA_TEST_CHECK(!c->is_active());
+
+        c->rollback_to(before_trigger);
+        SEPPIA_TEST_CHECK(!c->is_active());
+        for (const int32_t id : trig) SEPPIA_TEST_CHECK(c->try_accept(id));
+        SEPPIA_TEST_CHECK(c->is_active());
+
+        const std::vector<int32_t> partial_prefill(trig.begin(), trig.end() - 1);
+        auto c_partial = engine.create_constraint(rf, partial_prefill);
+        SEPPIA_TEST_CHECK(!c_partial->is_active());
+        SEPPIA_TEST_CHECK(c_partial->try_accept(trig.back()));
+        SEPPIA_TEST_CHECK(c_partial->is_active());
+        SEPPIA_TEST_CHECK(accept_sequence(*c_partial, fmt.tokenizer(), "{\"ans\":7}<|eom|><|eot|>"));
+        SEPPIA_TEST_CHECK(!c_partial->is_active());
+
+        auto c_full = engine.create_constraint(rf, trig);
+        SEPPIA_TEST_CHECK(c_full->is_active());
+
+        auto c_struct = engine.create_constraint(rf, spec.structured_trigger_sequence);
+        SEPPIA_TEST_CHECK(c_struct->is_active());
+    }
+
+    {
+        constexpr std::array<std::string_view, 2> k_specials = {"<|eot|>", "<|eom|>"};
+        ChatDialect d{};
+        d.name = "overlap_trigger";
+        d.framing = ChatFraming::recipient_header;
+        d.probe_token = "<|eot|>";
+        d.turn_close = "<|eom|>";
+        d.text_channel = "aba";
+        d.recipient_prefix = "";
+        d.message_sep = "c";
+        d.required_stops = {"<|eot|>"};
+        d.grammar_hard_stops = {"<|eot|>"};
+        const ChatFormat fmt = seppia::test::make_chat_format(k_specials, "{{ messages[0].content }}", d);
+        GrammarEngine engine(fmt);
+        ResponseFormat rf{};
+        rf.kind = ResponseFormatKind::json_object;
+        auto c = engine.create_constraint(rf, {});
+        SEPPIA_TEST_CHECK(!c->is_active());
+        SEPPIA_TEST_CHECK(accept_sequence(*c, fmt.tokenizer(), "ababac"));
+        SEPPIA_TEST_CHECK(c->is_active());
+        SEPPIA_TEST_CHECK(accept_sequence(*c, fmt.tokenizer(), "{\"ok\":1}<|eom|><|eot|>"));
+        SEPPIA_TEST_CHECK(!c->is_active());
+    }
+}
+
+void test_strict_empty_properties_open_object() {
+    const ChatFormat fmt = seppia::test::make_qwen4_chat_format();
+    GrammarEngine engine(fmt);
+    const auto prefill = fmt.no_thinking_prefill();
+
+    {
+        ResponseFormat rf{};
+        rf.kind = ResponseFormatKind::json_schema;
+        rf.is_strict = true;
+        rf.schema_json = R"({"type":"object","properties":{}})";
+        auto c = engine.create_constraint(rf, prefill);
+        SEPPIA_TEST_CHECK(c->is_active());
+        SEPPIA_TEST_CHECK(
+            accept_sequence(*c, fmt.tokenizer(), R"({"k1":"v","k2":[1,true,null]}<|im_end|>)"));
+        SEPPIA_TEST_CHECK(!c->is_active());
+    }
+
+    {
+        ResponseFormat rf{};
+        rf.kind = ResponseFormatKind::json_schema;
+        rf.is_strict = true;
+        rf.schema_json = R"({
+            "type": "object",
+            "properties": {
+                "id": {"type": "integer"},
+                "meta": {"type": "object", "properties": {}},
+                "locked": {"type": "object", "properties": {}, "additionalProperties": false}
+            },
+            "required": ["id", "meta", "locked"]
+        })";
+        auto c = engine.create_constraint(rf, prefill);
+        const int mark = c->checkpoint();
+
+        SEPPIA_TEST_CHECK(accept_sequence(
+            *c, fmt.tokenizer(),
+            R"({"id":1,"meta":{"free_key":"ok","nested":{"n":2}},"locked":{}}<|im_end|>)"));
+        SEPPIA_TEST_CHECK(!c->is_active());
+
+        c->rollback_to(mark);
+        SEPPIA_TEST_CHECK(!accept_sequence(
+            *c, fmt.tokenizer(), R"({"id":1,"meta":{},"locked":{"bad":1}}<|im_end|>)"));
+
+        c->rollback_to(mark);
+        SEPPIA_TEST_CHECK(!accept_sequence(
+            *c, fmt.tokenizer(), R"({"id":1,"meta":{},"locked":{},"extra":1}<|im_end|>)"));
+    }
+
+    {
+        std::string deep = R"({"type":"object","properties":{}})";
+        for (int i = 0; i < 70; ++i) {
+            deep = std::string(R"({"type":"object","properties":{"x":)") + deep + "}}";
+        }
+        ResponseFormat rf{};
+        rf.kind = ResponseFormatKind::json_schema;
+        rf.is_strict = true;
+        rf.schema_json = std::move(deep);
+        SEPPIA_TEST_THROWS((void)engine.create_constraint(rf, prefill), GrammarError);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -1342,5 +1516,7 @@ int main() {
         test_thinking_guard_solo_gate_boundaries();
         test_thinking_guard_spec_round_forcing_close();
         test_control_token_json_and_optional_think();
+        test_multi_token_trigger_sequence_overlap_and_rollback();
+        test_strict_empty_properties_open_object();
     });
 }
