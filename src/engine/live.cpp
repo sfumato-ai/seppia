@@ -452,8 +452,12 @@ class LiveEngine final : public Engine {
             store_ = tier::make(tier_settings, fp, full_snapshot_bytes);
         }
 
+        const int rt_chunk = runtime_->effective_prefill_chunk_tokens();
+        const int eff_prefill_chunk =
+            rt_chunk > 0 ? std::min(resolved.profile.prefill_chunk_tokens, rt_chunk)
+                         : resolved.profile.prefill_chunk_tokens;
         engine::LoopConfig loop_cfg{};
-        loop_cfg.prefill_chunk_tokens = resolved.profile.prefill_chunk_tokens;
+        loop_cfg.prefill_chunk_tokens = eff_prefill_chunk;
         loop_cfg.min_park_tokens = resolved.options.tier.min_park_tokens;
         loop_cfg.itl_target_ms = resolved.options.itl_target_ms;
         loop_cfg.use_multi_slot_spec = resolved.options.use_multi_slot_spec;
@@ -647,7 +651,7 @@ class LiveEngine final : public Engine {
                           : runtime_->kv_bytes_for(runtime_->max_ctx_tokens());
         st.max_ctx_tokens = runtime_->max_ctx_tokens();
         st.used_ctx_tokens = 0;
-        st.prefill_chunk_tokens = resolved.profile.prefill_chunk_tokens;
+        st.prefill_chunk_tokens = eff_prefill_chunk;
         st.active_slots = 0;
         st.max_slots = bspec.max_slots;
         st.preemptions = 0;
@@ -821,6 +825,12 @@ class LiveEngine final : public Engine {
             const models::BatchSpec bs = runtime_->batch_spec();
             out.kv_bytes = static_cast<std::size_t>(std::max(0, bs.mapped_kv_pages)) *
                            bs.kv_page_bytes;
+            const int rt_chunk = runtime_->effective_prefill_chunk_tokens();
+            if (rt_chunk > 0) {
+                out.prefill_chunk_tokens =
+                    out.prefill_chunk_tokens > 0 ? std::min(out.prefill_chunk_tokens, rt_chunk)
+                                                 : rt_chunk;
+            }
         }
         if (store_) out.parking = store_->stats();
         out.perf_gates = snapshot_perf_gates();

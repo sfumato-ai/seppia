@@ -840,7 +840,14 @@ void Qwen4Runtime::allocate_scratch() {
     if (state_->has_ple && state_->ple_max_stage_tokens > 0) {
         cap = std::min(cap, state_->ple_max_stage_tokens);
     }
-    std::size_t peak_prefill = measure_prefill_scratch_bytes(cap);
+    auto measure_prefill_peak_for_cap = [&](int cap_m) -> std::size_t {
+        std::size_t peak = 0;
+        for (int m : nn::prefill_measure_grid(cap_m)) {
+            peak = std::max(peak, measure_prefill_scratch_bytes(m));
+        }
+        return peak;
+    };
+    std::size_t peak_prefill = measure_prefill_peak_for_cap(cap);
     if (cap > k_min_vram_clamped_chunk) {
         std::size_t free_bytes = 0;
         std::size_t total_bytes = 0;
@@ -854,7 +861,7 @@ void Qwen4Runtime::allocate_scratch() {
         const int req_cap = cap;
         while (cap > k_min_vram_clamped_chunk && peak_prefill > budget_bytes) {
             cap = std::max(k_min_vram_clamped_chunk, cap / 2);
-            peak_prefill = measure_prefill_scratch_bytes(cap);
+            peak_prefill = measure_prefill_peak_for_cap(cap);
         }
         if (cap < req_cap) {
             char msg[160];
@@ -865,11 +872,6 @@ void Qwen4Runtime::allocate_scratch() {
         }
     }
     state_->prefill_chunk_cap = cap;
-    for (int tail_m : {255, 128, 127, 63, 49, 48, 17, 16}) {
-        if (tail_m > 0 && tail_m < cap) {
-            peak_prefill = std::max(peak_prefill, measure_prefill_scratch_bytes(tail_m));
-        }
-    }
     state_->prefill_scratch.resize(std::max(peak_prefill, std::size_t{4096}));
 }
 
@@ -1026,7 +1028,8 @@ std::size_t Qwen4Runtime::finalize_reserve_bytes() const noexcept {
         total += static_cast<std::size_t>(base_stash_rows) * measure_spec_verify_row_bytes();
         try {
             total += measure_decode_scratch_bytes(reserve_decode_rows);
-            total += measure_prefill_scratch_bytes(target_chunk);
+            total += std::max(measure_prefill_scratch_bytes(target_chunk),
+                              measure_prefill_scratch_bytes(std::max(1, target_chunk - 1)));
         } catch (...) {
             const std::size_t hidden = static_cast<std::size_t>(std::max(1, model_.hidden));
             total += std::max<std::size_t>(std::size_t{128} << 20, hidden * 32768u);

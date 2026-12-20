@@ -39,6 +39,7 @@
 #include <cuda_fp16.h>
 
 #include <array>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -432,6 +433,8 @@ struct State {
     cuda::Arena decode_scratch;
     cuda::Arena prefill_scratch;
     std::size_t prefill_scratch_cap_bytes = 0;
+    std::atomic<int> prefill_chunk_cap{0};
+    int prefill_measured_kv_len = 0;
 
     model::PrunedHead pruned_unembed{};
     models::Sampler sampler;
@@ -558,6 +561,10 @@ class Qwen35Runtime final : public ModelRuntime {
                                                                weights_->spill_moe.get())
                         : ElasticCacheState{};
     }
+    int effective_prefill_chunk_tokens() const noexcept override {
+        const int cap = state_ ? state_->prefill_chunk_cap.load(std::memory_order_acquire) : 0;
+        return cap > 0 ? cap : prefill_chunk_cap();
+    }
 
     const Weights& weights() const noexcept { return *weights_; }
     const RuntimeConfig& runtime_config() const noexcept { return cfg_; }
@@ -586,6 +593,7 @@ class Qwen35Runtime final : public ModelRuntime {
     void allocate_gdn_stash(int max_rows);
     void upload_gdn_commit_descs(Stream stream);
     void ensure_decode_scratch();
+    std::size_t measure_prefill_scratch_bytes(int chunk_tokens, int max_kv_len) const;
     void ensure_prefill_scratch(int chunk_tokens, int max_kv_len);
     void ensure_taps_capacity(int rows, int slots);
     void ensure_pool_initialized();

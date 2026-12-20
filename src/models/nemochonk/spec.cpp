@@ -111,7 +111,7 @@ void NemochonkRuntime::bind_drafter(draft::Drafter* drafter) {
         }
     }
     if (state_ != nullptr) {
-        state_->prefill_chunk_cap = 0;
+        state_->prefill_chunk_cap.store(0, std::memory_order_release);
         ensure_taps_buffers();
         measure_and_alloc_decode_scratch();
     }
