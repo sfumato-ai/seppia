@@ -37,10 +37,33 @@ T json_opt(const nlohmann::json& obj, const char* key, T fallback) {
 
 }
 
-int Config::effective_ring_slots(int max_ctx_tokens) const noexcept {
+int Config::effective_ring_slots_for(int layer, int max_ctx_tokens,
+                                     int full_ring_cap) const noexcept {
     const int base = std::max(max_ctx_tokens, block_size);
-    if (use_sliding_window && sliding_window > 0) return sliding_window;
+    if (is_sliding_layer(layer) && sliding_window > 0) return sliding_window;
+    if (full_ring_cap > 0) return std::max(block_size, std::min(base, full_ring_cap));
     return base;
+}
+
+int Config::effective_ring_slots(int max_ctx_tokens, int full_ring_cap) const noexcept {
+    int max_slots = std::max(block_size, 1);
+    const int layers = std::max(num_layers, 1);
+    for (int l = 0; l < layers; ++l) {
+        max_slots = std::max(max_slots, effective_ring_slots_for(l, max_ctx_tokens, full_ring_cap));
+    }
+    return max_slots;
+}
+
+std::size_t Config::total_kv_ring_bytes(int max_ctx_tokens, int full_ring_cap) const noexcept {
+    const std::size_t row_bytes = static_cast<std::size_t>(kv_dim()) * sizeof(uint16_t);
+    std::size_t total = 0;
+    for (int l = 0; l < num_layers; ++l) {
+        const std::size_t layer_bytes =
+            static_cast<std::size_t>(effective_ring_slots_for(l, max_ctx_tokens, full_ring_cap)) *
+            row_bytes;
+        total += 2u * layer_bytes;
+    }
+    return total;
 }
 
 void Config::validate() const {
@@ -61,6 +84,20 @@ void Config::validate() const {
     SEPPIA_CHECK(rms_norm_eps > 0.0f, "dflash2: rms_norm_eps must be positive");
     SEPPIA_CHECK(rope_theta > 1.0f, "dflash2: rope_theta must be > 1");
     SEPPIA_CHECK(!target_layer_ids.empty(), "dflash2: target_layer_ids must not be empty");
+    if (!layer_is_sliding.empty()) {
+        SEPPIA_CHECK(static_cast<int>(layer_is_sliding.size()) == num_layers,
+                     "dflash2: layer_types length must match num_hidden_layers");
+        for (uint8_t s : layer_is_sliding) {
+            if (s != 0u) {
+                SEPPIA_CHECK(sliding_window > 0,
+                             "dflash2: sliding_attention layer requires positive sliding_window");
+            }
+        }
+    }
+    if (!layer_uses_rope.empty()) {
+        SEPPIA_CHECK(static_cast<int>(layer_uses_rope.size()) == num_layers,
+                     "dflash2: layer_uses_rope length must match num_hidden_layers");
+    }
     if (conv_kernel_size > 0) {
         SEPPIA_CHECK(conv_kernel_size <= k_max_conv_taps,
                      "dflash2: conv_kernel_size exceeds max supported taps");
@@ -124,6 +161,53 @@ Config parse_config_json(std::string_view json_text) {
     if (dc.contains("target_layer_ids") && dc["target_layer_ids"].is_array()) {
         cfg.target_layer_ids = dc["target_layer_ids"].get<std::vector<int>>();
     }
+
+    const std::string tap_mode_str = json_opt<std::string>(
+        dc, "tap_mode", json_opt<std::string>(j, "tap_mode", std::string("hidden")));
+    if (tap_mode_str == "hidden") {
+        cfg.tap_mode = TapMode::hidden;
+    } else if (tap_mode_str == "block_readout") {
+        cfg.tap_mode = TapMode::block_readout;
+    } else {
+        throw std::invalid_argument("dflash2: unknown tap_mode: " + tap_mode_str);
+    }
+
+    if (j.contains("layer_types") && !j["layer_types"].is_null()) {
+        SEPPIA_CHECK(j["layer_types"].is_array(), "dflash2: layer_types must be an array");
+        const auto& lt = j["layer_types"];
+        SEPPIA_CHECK(static_cast<int>(lt.size()) == cfg.num_layers,
+                     "dflash2: layer_types length mismatch");
+        cfg.layer_is_sliding.reserve(lt.size());
+        for (const auto& entry : lt) {
+            SEPPIA_CHECK(entry.is_string(), "dflash2: layer_types entry must be a string");
+            const std::string s = entry.get<std::string>();
+            if (s == "sliding_attention") {
+                cfg.layer_is_sliding.push_back(1u);
+            } else if (s == "full_attention") {
+                cfg.layer_is_sliding.push_back(0u);
+            } else {
+                throw std::invalid_argument("dflash2: unknown layer_type: " + s);
+            }
+        }
+    }
+
+    cfg.layer_uses_rope.assign(static_cast<std::size_t>(std::max(0, cfg.num_layers)), 1u);
+    const nlohmann::json* no_rope_arr = nullptr;
+    if (j.contains("no_rope_layers") && !j["no_rope_layers"].is_null()) {
+        no_rope_arr = &j["no_rope_layers"];
+    } else if (dc.contains("no_rope_layers") && !dc["no_rope_layers"].is_null()) {
+        no_rope_arr = &dc["no_rope_layers"];
+    }
+    if (no_rope_arr != nullptr) {
+        SEPPIA_CHECK(no_rope_arr->is_array(), "dflash2: no_rope_layers must be an array");
+        for (const auto& entry : *no_rope_arr) {
+            const int idx = entry.get<int>();
+            SEPPIA_CHECK(idx >= 0 && idx < cfg.num_layers,
+                         "dflash2: no_rope_layers index out of range");
+            cfg.layer_uses_rope[static_cast<std::size_t>(idx)] = 0u;
+        }
+    }
+
     cfg.validate();
     return cfg;
 }
@@ -247,8 +331,138 @@ Config parse_config_gguf(const gguf::File& file) {
         throw std::invalid_argument("dflash2: GGUF dflash.target_layers must be an integer array");
     }
 
+    if (const auto tm = file.kv_string("dflash.tap_mode"); tm.has_value()) {
+        if (*tm == "hidden") {
+            cfg.tap_mode = TapMode::hidden;
+        } else if (*tm == "block_readout") {
+            cfg.tap_mode = TapMode::block_readout;
+        } else {
+            throw std::invalid_argument("dflash2: unknown GGUF dflash.tap_mode: " + std::string(*tm));
+        }
+    }
+
+    if (const gguf::Array* swp = file.kv_array("dflash.attention.sliding_window_pattern")) {
+        if (const auto* bv = std::get_if<std::vector<bool>>(&swp->data)) {
+            SEPPIA_CHECK(static_cast<int>(bv->size()) == cfg.num_layers,
+                         "dflash2: GGUF sliding_window_pattern length mismatch");
+            cfg.layer_is_sliding.reserve(bv->size());
+            for (bool b : *bv) cfg.layer_is_sliding.push_back(b ? 1u : 0u);
+        }
+    }
+
+    cfg.layer_uses_rope.assign(static_cast<std::size_t>(std::max(0, cfg.num_layers)), 1u);
+    if (const gguf::Array* nr = file.kv_array("dflash.no_rope_layers")) {
+        auto clear_rope = [&](int64_t idx) {
+            SEPPIA_CHECK(idx >= 0 && idx < cfg.num_layers,
+                         "dflash2: GGUF dflash.no_rope_layers index out of range");
+            cfg.layer_uses_rope[static_cast<std::size_t>(idx)] = 0u;
+        };
+        if (const auto* v = std::get_if<std::vector<int32_t>>(&nr->data)) {
+            for (int32_t id : *v) clear_rope(id);
+        } else if (const auto* v = std::get_if<std::vector<uint32_t>>(&nr->data)) {
+            for (uint32_t id : *v) clear_rope(static_cast<int64_t>(id));
+        } else if (const auto* v = std::get_if<std::vector<int64_t>>(&nr->data)) {
+            for (int64_t id : *v) clear_rope(id);
+        }
+    }
+
     cfg.validate();
     return cfg;
+}
+
+std::size_t estimate_dflash2_vram_bytes(const Config& cfg, weights::DenseFormat weight_fmt,
+                                        int max_ctx_tokens, bool host_codebooks, int full_ring_cap,
+                                        const WeightFormatSpec* format_spec) noexcept {
+    auto mat_bytes = [](int rows, int cols, weights::DenseFormat fmt, int group_elems = 128) noexcept
+        -> std::size_t {
+        if (rows <= 0 || cols <= 0) return 0;
+        const std::size_t r = static_cast<std::size_t>(rows);
+        const std::size_t c = static_cast<std::size_t>(cols);
+        std::size_t data_b = 0;
+        std::size_t scale_b = 0;
+        if (fmt == weights::DenseFormat::bf16) {
+            data_b = r * c * sizeof(uint16_t);
+        } else if (fmt == weights::DenseFormat::int8 || fmt == weights::DenseFormat::fp8) {
+            data_b = r * c;
+            scale_b = r * sizeof(float);
+        } else if (fmt == weights::DenseFormat::int4) {
+            const std::size_t grp = (group_elems == 32) ? 32u : 128u;
+            data_b = r * (c / 2u);
+            scale_b = r * ((c + grp - 1u) / grp) * sizeof(uint16_t);
+        } else if (fmt == weights::DenseFormat::nvfp4) {
+            data_b = r * (c / 2u);
+            scale_b = r * (c / 16u);
+        } else {
+            const weights::FormatSpec spec = weights::dense_spec(fmt);
+            if (spec.block_bytes > 0 && spec.qk > 0) {
+                data_b = r * (c / static_cast<std::size_t>(spec.qk)) * spec.block_bytes;
+            }
+        }
+        return math::align_up(data_b, std::size_t{256}) +
+               math::align_up(scale_b, std::size_t{256});
+    };
+
+    const int hidden = cfg.hidden_size;
+    const int inter = cfg.intermediate_size;
+    const int q_dim = cfg.q_dim();
+    const int kv_dim = cfg.kv_dim();
+    const int tap_cols = cfg.num_taps() * hidden;
+    if (hidden <= 0 || inter <= 0 || cfg.num_layers <= 0) return 0;
+
+    weights::DenseFormat eff_fmt = weight_fmt;
+    if (eff_fmt == weights::DenseFormat::int4 &&
+        ((hidden % 128) != 0 || (q_dim % 128) != 0 || (inter % 128) != 0)) {
+        eff_fmt = weights::DenseFormat::int8;
+    }
+    const bool use_int4_g32_heavy =
+        eff_fmt != weights::DenseFormat::bf16 && (hidden % 128) == 0 && (q_dim % 128) == 0 &&
+        (inter % 128) == 0;
+    const weights::DenseFormat fc_fmt = format_spec ? format_spec->fc : eff_fmt;
+    const weights::DenseFormat qkv_fmt = format_spec ? format_spec->qkv : eff_fmt;
+    const weights::DenseFormat heavy_fmt =
+        format_spec ? format_spec->heavy
+                    : (use_int4_g32_heavy ? weights::DenseFormat::int4 : eff_fmt);
+    const int heavy_grp =
+        format_spec ? format_spec->heavy_group_elems : (use_int4_g32_heavy ? 32 : 128);
+    const weights::DenseFormat conv_fmt = format_spec ? format_spec->conv_proj : eff_fmt;
+    const weights::DenseFormat sel_fmt = format_spec ? format_spec->selector_proj : eff_fmt;
+
+    std::size_t total = 0;
+    total += mat_bytes(hidden, tap_cols, fc_fmt);
+    total += mat_bytes(cfg.selector_rank, hidden, sel_fmt);
+    total += 2u * math::align_up(static_cast<std::size_t>(hidden) * sizeof(uint16_t),
+                                 std::size_t{256});
+
+    std::size_t per_layer = mat_bytes(q_dim + 2 * kv_dim, hidden, qkv_fmt);
+    per_layer += mat_bytes(hidden, q_dim, heavy_fmt, heavy_grp);
+    per_layer += mat_bytes(2 * inter, hidden, heavy_fmt, heavy_grp);
+    per_layer += mat_bytes(hidden, inter, heavy_fmt, heavy_grp);
+    per_layer += 2u * math::align_up(static_cast<std::size_t>(hidden) * sizeof(uint16_t),
+                                     std::size_t{256});
+    per_layer += 2u * math::align_up(static_cast<std::size_t>(cfg.head_dim) * sizeof(uint16_t),
+                                     std::size_t{256});
+    if (cfg.conv_kernel_size > 0) {
+        per_layer += 2u * mat_bytes(cfg.conv_proj_out(), hidden, conv_fmt);
+        const std::size_t base_bytes =
+            2u * static_cast<std::size_t>(cfg.conv_kernel_size) *
+            static_cast<std::size_t>(hidden) * sizeof(uint16_t);
+        per_layer += 2u * math::align_up(base_bytes, std::size_t{256});
+    }
+    total += static_cast<std::size_t>(cfg.num_layers) * per_layer;
+
+    if (!host_codebooks && cfg.vocab_size > 0 && cfg.selector_rank > 0) {
+        const weights::DenseFormat cb_fmt =
+            (eff_fmt == weights::DenseFormat::int4 && (cfg.selector_rank % 128) == 0)
+                ? weights::DenseFormat::int4
+                : (eff_fmt == weights::DenseFormat::bf16 ? weights::DenseFormat::bf16
+                                                         : weights::DenseFormat::int8);
+        total += plan_codebook_layout(cfg.vocab_size, cfg.selector_rank, cb_fmt).total_bytes;
+    }
+
+    if (max_ctx_tokens > 0) {
+        total += 2u * cfg.total_kv_ring_bytes(max_ctx_tokens, full_ring_cap);
+    }
+    return total;
 }
 
 Config load_config(const std::filesystem::path& checkpoint_path) {

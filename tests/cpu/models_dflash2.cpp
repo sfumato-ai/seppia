@@ -131,6 +131,40 @@ constexpr const char* k_inkling_dflash2_json = R"({
   "vocab_size": 201024
 })";
 
+constexpr const char* k_mixed_ring_dflash2_json = R"({
+  "architectures": ["DFlash2DraftModel"],
+  "hidden_size": 3072,
+  "intermediate_size": 12288,
+  "num_hidden_layers": 5,
+  "num_attention_heads": 24,
+  "num_key_value_heads": 8,
+  "head_dim": 128,
+  "vocab_size": 262144,
+  "rms_norm_eps": 1e-05,
+  "rope_theta": 1000000.0,
+  "sliding_window": 4096,
+  "use_sliding_window": true,
+  "is_causal": false,
+  "layer_types": [
+    "sliding_attention",
+    "sliding_attention",
+    "sliding_attention",
+    "sliding_attention",
+    "full_attention"
+  ],
+  "no_rope_layers": [4],
+  "dflash_config": {
+    "block_size": 16,
+    "mask_token_id": 999,
+    "conv_kernel_size": 4,
+    "conv_group_size": 16,
+    "selector_rank": 256,
+    "selector_top_k": 32,
+    "tap_mode": "block_readout",
+    "target_layer_ids": [0, 10, 19, 29, 39]
+  }
+})";
+
 void test_enum_and_config() {
     static_assert(draft::name_of(draft::Kind::dflash2) == "dflash2");
     static_assert(draft::parse("dflash2") == draft::Kind::dflash2);
@@ -444,15 +478,22 @@ void test_nn_ctx_measure_sizing() {
             SEPPIA_TEST_CHECK(dflash2::kernels::supports_compact_q4_head(w_h));
             SEPPIA_TEST_CHECK(dflash2::kernels::supports_q4_lm_head_topk(w_h, 1, 16));
             SEPPIA_TEST_CHECK(dflash2::kernels::supports_q4_lm_head_topk(w_h, 7, 16));
-            SEPPIA_TEST_CHECK(dflash2::kernels::supports_q4_lm_head_topk(w_h, 64, 16));
+            SEPPIA_TEST_CHECK(dflash2::kernels::supports_q4_lm_head_topk(w_h, 7, 32));
+            SEPPIA_TEST_CHECK(dflash2::kernels::supports_q4_lm_head_topk(w_h, 64, 32));
             SEPPIA_TEST_CHECK(!dflash2::kernels::supports_q4_lm_head_topk(w_h, 0, 16));
             SEPPIA_TEST_CHECK(!dflash2::kernels::supports_q4_lm_head_topk(w_h, 65, 16));
-            SEPPIA_TEST_CHECK(!dflash2::kernels::supports_q4_lm_head_topk(w_h, 7, 17));
+            SEPPIA_TEST_CHECK(!dflash2::kernels::supports_q4_lm_head_topk(w_h, 7, 33));
             weights::Dense w_mapped = w_h;
             w_mapped.row_map = dummy_map;
             SEPPIA_TEST_CHECK(!dflash2::kernels::supports_compact_q4_head(w_mapped));
-            SEPPIA_TEST_CHECK(dflash2::kernels::supports_q4_lm_head_topk(w_mapped, 7, 16));
+            SEPPIA_TEST_CHECK(dflash2::kernels::supports_q4_lm_head_topk(w_mapped, 7, 32));
         }
+    }
+    for (weights::DenseFormat fmt : {weights::DenseFormat::bf16, weights::DenseFormat::fp8,
+                                     weights::DenseFormat::int8}) {
+        const weights::Dense w_3072{nullptr, nullptr, nullptr, nullptr, 262144, 3072, 0, fmt};
+        SEPPIA_TEST_CHECK(seppia::kernels::dense::supports_gemv_topk(w_3072, 7, 32));
+        SEPPIA_TEST_CHECK(seppia::kernels::dense::supports_gemv_topk(w_3072, 15, 32));
     }
     for (weights::DenseFormat fmt :
          {weights::DenseFormat::q8_0, weights::DenseFormat::q4_k, weights::DenseFormat::q6_k}) {
@@ -783,6 +824,118 @@ void test_gguf_dflash2_config_and_discovery() {
     SEPPIA_TEST_EQ(discovered_asst->filename().string(), std::string("DenseModel-NVFP4-assistant"));
 }
 
+void test_mixed_rings_nope_and_vram_ssot() {
+    const Config cfg = parse_config_json(k_mixed_ring_dflash2_json);
+    SEPPIA_TEST_EQ(cfg.hidden_size, 3072);
+    SEPPIA_TEST_EQ(cfg.intermediate_size, 12288);
+    SEPPIA_TEST_EQ(cfg.num_layers, 5);
+    SEPPIA_TEST_EQ(cfg.num_attention_heads, 24);
+    SEPPIA_TEST_EQ(cfg.num_kv_heads, 8);
+    SEPPIA_TEST_EQ(cfg.head_dim, 128);
+    SEPPIA_TEST_EQ(cfg.vocab_size, 262144);
+    SEPPIA_TEST_EQ(cfg.block_size, 16);
+    SEPPIA_TEST_EQ(cfg.conv_kernel_size, 4);
+    SEPPIA_TEST_EQ(cfg.conv_group_size, 16);
+    SEPPIA_TEST_EQ(cfg.conv_proj_out(), 1536);
+    SEPPIA_TEST_EQ(cfg.selector_top_k, 32);
+    SEPPIA_TEST_CHECK(cfg.tap_mode == TapMode::block_readout);
+    SEPPIA_TEST_CHECK(cfg.has_full_attention_layer());
+    for (int l = 0; l < 4; ++l) {
+        SEPPIA_TEST_CHECK(cfg.is_sliding_layer(l));
+        SEPPIA_TEST_EQ(cfg.sliding_window_for(l), 4096);
+        SEPPIA_TEST_CHECK(cfg.uses_rope(l));
+        SEPPIA_TEST_EQ(cfg.effective_ring_slots_for(l, 65536, 0), 4096);
+    }
+    SEPPIA_TEST_CHECK(!cfg.is_sliding_layer(4));
+    SEPPIA_TEST_EQ(cfg.sliding_window_for(4), 0);
+    SEPPIA_TEST_CHECK(!cfg.uses_rope(4));
+    SEPPIA_TEST_EQ(cfg.effective_ring_slots_for(4, 65536, 0), 65536);
+    SEPPIA_TEST_EQ(cfg.effective_ring_slots_for(4, 65536, k_tight_vram_full_ring_cap), 16384);
+    SEPPIA_TEST_EQ(cfg.effective_ring_slots(65536, 0), 65536);
+    SEPPIA_TEST_EQ(cfg.effective_ring_slots(65536, k_tight_vram_full_ring_cap), 16384);
+
+    constexpr double k_mib = 1024.0 * 1024.0;
+    SEPPIA_TEST_NEAR(static_cast<double>(cfg.total_kv_ring_bytes(16384, 0)) / k_mib, 128.0, 0.01);
+    SEPPIA_TEST_NEAR(static_cast<double>(cfg.total_kv_ring_bytes(32768, 0)) / k_mib, 192.0, 0.01);
+    SEPPIA_TEST_NEAR(static_cast<double>(cfg.total_kv_ring_bytes(65536, 0)) / k_mib, 320.0, 0.01);
+
+    const double bf16_vram =
+        static_cast<double>(estimate_dflash2_vram_bytes(cfg, weights::DenseFormat::bf16, 0, false)) /
+        k_mib;
+    const double bf16_uva =
+        static_cast<double>(estimate_dflash2_vram_bytes(cfg, weights::DenseFormat::bf16, 0, true)) /
+        k_mib;
+    const double i8_vram =
+        static_cast<double>(estimate_dflash2_vram_bytes(cfg, weights::DenseFormat::int8, 0, false)) /
+        k_mib;
+    const double i8_uva =
+        static_cast<double>(estimate_dflash2_vram_bytes(cfg, weights::DenseFormat::int8, 0, true)) /
+        k_mib;
+    const double i4_vram =
+        static_cast<double>(estimate_dflash2_vram_bytes(cfg, weights::DenseFormat::int4, 0, false)) /
+        k_mib;
+    const double i4_uva =
+        static_cast<double>(estimate_dflash2_vram_bytes(cfg, weights::DenseFormat::int4, 0, true)) /
+        k_mib;
+    SEPPIA_TEST_NEAR(bf16_vram, 1758.0, 17.5);
+    SEPPIA_TEST_NEAR(bf16_uva, 1502.0, 15.0);
+    SEPPIA_TEST_NEAR(i8_vram, 625.5, 6.3);
+    SEPPIA_TEST_NEAR(i8_uva, 495.5, 5.0);
+    SEPPIA_TEST_NEAR(i4_vram, 481.1, 4.9);
+    SEPPIA_TEST_NEAR(i4_uva, 415.1, 4.2);
+
+    const std::size_t bf16_b = estimate_dflash2_vram_bytes(cfg, weights::DenseFormat::bf16, 0, false);
+    const std::size_t i8_b = estimate_dflash2_vram_bytes(cfg, weights::DenseFormat::int8, 0, false);
+    SEPPIA_TEST_CHECK(pick_auto_dflash2_format(std::size_t{40} << 30, std::size_t{2} << 30, bf16_b,
+                                               i8_b, false) == weights::DenseFormat::bf16);
+    SEPPIA_TEST_CHECK(pick_auto_dflash2_format(std::size_t{4} << 30, std::size_t{2} << 30, bf16_b,
+                                               i8_b, false) == weights::DenseFormat::int8);
+    SEPPIA_TEST_CHECK(pick_auto_dflash2_format(std::size_t{3} << 30, std::size_t{2} << 30, bf16_b,
+                                               i8_b, false) == weights::DenseFormat::int4);
+    SEPPIA_TEST_CHECK(pick_auto_dflash2_format(std::size_t{40} << 30, std::size_t{2} << 30, bf16_b,
+                                               i8_b, true) == weights::DenseFormat::int4);
+
+    SEPPIA_TEST_THROWS(
+        parse_config_json(R"({
+            "hidden_size": 3072, "intermediate_size": 12288, "num_hidden_layers": 2,
+            "num_attention_heads": 24, "num_key_value_heads": 8, "head_dim": 128,
+            "vocab_size": 32000, "sliding_window": 4096,
+            "layer_types": ["sliding_attention"],
+            "dflash_config": {"block_size": 8, "mask_token_id": 1, "selector_rank": 256,
+                              "selector_top_k": 16, "target_layer_ids": [0]}
+        })"),
+        std::runtime_error);
+    SEPPIA_TEST_THROWS(
+        parse_config_json(R"({
+            "hidden_size": 3072, "intermediate_size": 12288, "num_hidden_layers": 2,
+            "num_attention_heads": 24, "num_key_value_heads": 8, "head_dim": 128,
+            "vocab_size": 32000, "sliding_window": 4096,
+            "layer_types": ["sliding_attention", "bogus_attention"],
+            "dflash_config": {"block_size": 8, "mask_token_id": 1, "selector_rank": 256,
+                              "selector_top_k": 16, "target_layer_ids": [0]}
+        })"),
+        std::invalid_argument);
+    SEPPIA_TEST_THROWS(
+        parse_config_json(R"({
+            "hidden_size": 3072, "intermediate_size": 12288, "num_hidden_layers": 2,
+            "num_attention_heads": 24, "num_key_value_heads": 8, "head_dim": 128,
+            "vocab_size": 32000, "no_rope_layers": [2],
+            "dflash_config": {"block_size": 8, "mask_token_id": 1, "selector_rank": 256,
+                              "selector_top_k": 16, "target_layer_ids": [0]}
+        })"),
+        std::runtime_error);
+    SEPPIA_TEST_THROWS(
+        parse_config_json(R"({
+            "hidden_size": 3072, "intermediate_size": 12288, "num_hidden_layers": 2,
+            "num_attention_heads": 24, "num_key_value_heads": 8, "head_dim": 128,
+            "vocab_size": 32000,
+            "dflash_config": {"block_size": 8, "mask_token_id": 1, "selector_rank": 256,
+                              "selector_top_k": 16, "tap_mode": "unknown_tap",
+                              "target_layer_ids": [0]}
+        })"),
+        std::invalid_argument);
+}
+
 void test_concurrent_dflash2_config_and_discovery() {
     test::TempDir tmp("dflash2_mt");
     const std::array<int32_t, 5> layers{2, 14, 26, 38, 50};
@@ -832,6 +985,7 @@ int main() {
         test_shared_weights_vocab_and_anchor_validation();
         test_weight_layout_modelopt_nvfp4();
         test_gguf_dflash2_config_and_discovery();
+        test_mixed_rings_nope_and_vram_ssot();
         test_concurrent_dflash2_config_and_discovery();
 #ifdef SEPPIA_HAS_CUDA
         test_nn_ctx_measure_sizing();

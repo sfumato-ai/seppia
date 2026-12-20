@@ -76,23 +76,23 @@ void fused_qkv_norm_rope(const __nv_bfloat16* qkv, const __nv_bfloat16* q_norm_w
                          __nv_bfloat16* v, int block_size, int q_heads, int kv_heads, int head_dim,
                          float rms_norm_eps, float rope_theta, const int64_t* prefix_lens_dev,
                          int64_t prefix_len, Stream stream, int num_slots = 1,
-                         const int64_t* rope_offset_dev = nullptr);
+                         const int64_t* rope_offset_dev = nullptr, bool apply_rope = true);
 
 void fused_kv_norm_rope_store(const __nv_bfloat16* kv, const __nv_bfloat16* k_norm_w,
                               __nv_bfloat16* k_ring, __nv_bfloat16* v_ring, int tokens,
                               int kv_heads, int head_dim, float rms_norm_eps, float rope_theta,
                               const int64_t* start_pos_dev, int64_t start_pos, int ring_slots,
-                              Stream stream);
+                              Stream stream, bool apply_rope = true);
 
 void fused_kv_norm_rope_store(const __nv_bfloat16* kv, const __nv_bfloat16* k_norm_w,
                               const BatchCommitRings& rings, int total_rows, int kv_heads,
                               int head_dim, float rms_norm_eps, float rope_theta, int ring_slots,
-                              Stream stream);
+                              Stream stream, bool apply_rope = true);
 
 void fused_kv_norm_rope_store_dev(const __nv_bfloat16* kv, const __nv_bfloat16* k_norm_w,
                                   const BatchCommitRings* rings_dev, int total_rows, int kv_heads,
                                   int head_dim, float rms_norm_eps, float rope_theta,
-                                  int ring_slots, Stream stream);
+                                  int ring_slots, Stream stream, bool apply_rope = true);
 
 void gather_pred_rows_bf16(const __nv_bfloat16* h, __nv_bfloat16* out, int num_slots,
                            int block_size, int hidden, bool shift_label, Stream stream);

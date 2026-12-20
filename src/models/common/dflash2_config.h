@@ -39,7 +39,7 @@ inline constexpr int k_topk_chunks = seppia::kernels::head::k_topk_chunks;
 inline constexpr int k_q6k_topk_max_blocks = seppia::kernels::head::k_q6k_topk_max_blocks;
 inline constexpr std::size_t k_q4_tile_bytes = 288;
 inline constexpr int k_q4_topk_max_blocks = 256;
-inline constexpr int k_q4_max_top_k = 16;
+inline constexpr int k_q4_max_top_k = 32;
 inline constexpr int k_shortlist_tier0 = 98304;
 inline constexpr int k_shortlist_hot_slots = 512;
 inline constexpr int k_max_shortlist_tiers = 4;
@@ -160,6 +160,14 @@ enum class SoftcapMode : uint8_t {
     after_correction = 1,
 };
 
+enum class TapMode : uint8_t {
+    hidden = 0,
+    block_readout = 1,
+};
+
+inline constexpr std::size_t k_uncapped_full_ring_vram_bytes = std::size_t{48} << 30;
+inline constexpr int k_tight_vram_full_ring_cap = 16384;
+
 struct Config {
     int hidden_size = 0;
     int intermediate_size = 0;
@@ -185,8 +193,11 @@ struct Config {
     float final_logit_softcapping = 0.0f;
     float output_multiplier = 1.0f;
     SoftcapMode softcap_mode = SoftcapMode::before_correction;
+    TapMode tap_mode = TapMode::hidden;
     bool shift_label = false;
     std::vector<int> target_layer_ids;
+    std::vector<uint8_t> layer_is_sliding;
+    std::vector<uint8_t> layer_uses_rope;
 
     int num_taps() const noexcept { return static_cast<int>(target_layer_ids.size()); }
     int num_draft_tokens() const noexcept { return block_size > 1 ? block_size - 1 : 0; }
@@ -196,7 +207,31 @@ struct Config {
         return conv_group_size > 0 ? hidden_size / conv_group_size : 0;
     }
     int conv_proj_out() const noexcept { return 2 * conv_kernel_size * conv_num_groups(); }
-    int effective_ring_slots(int max_ctx_tokens) const noexcept;
+    bool is_sliding_layer(int layer) const noexcept {
+        if (layer >= 0 && static_cast<std::size_t>(layer) < layer_is_sliding.size()) {
+            return layer_is_sliding[static_cast<std::size_t>(layer)] != 0u;
+        }
+        return use_sliding_window && sliding_window > 0;
+    }
+    int sliding_window_for(int layer) const noexcept {
+        return is_sliding_layer(layer) ? sliding_window : 0;
+    }
+    bool uses_rope(int layer) const noexcept {
+        if (layer >= 0 && static_cast<std::size_t>(layer) < layer_uses_rope.size()) {
+            return layer_uses_rope[static_cast<std::size_t>(layer)] != 0u;
+        }
+        return true;
+    }
+    bool has_full_attention_layer() const noexcept {
+        for (int l = 0; l < num_layers; ++l) {
+            if (!is_sliding_layer(l)) return true;
+        }
+        return false;
+    }
+    int effective_ring_slots_for(int layer, int max_ctx_tokens,
+                                 int full_ring_cap = 0) const noexcept;
+    int effective_ring_slots(int max_ctx_tokens, int full_ring_cap = 0) const noexcept;
+    std::size_t total_kv_ring_bytes(int max_ctx_tokens, int full_ring_cap = 0) const noexcept;
     void validate() const;
 };
 
@@ -253,6 +288,36 @@ struct WeightFormatSpec {
 
 static_assert(std::is_trivially_copyable_v<WeightFormatSpec>);
 static_assert(!std::is_polymorphic_v<WeightFormatSpec>);
+
+constexpr int default_full_ring_cap(std::size_t avail_vram_bytes) noexcept {
+    return (avail_vram_bytes > 0 && avail_vram_bytes < k_uncapped_full_ring_vram_bytes)
+               ? k_tight_vram_full_ring_cap
+               : 0;
+}
+
+constexpr weights::DenseFormat pick_auto_dflash2_format(
+    std::size_t avail_vram_bytes, std::size_t vram_reserve_bytes, std::size_t bf16_bytes,
+    std::size_t int8_bytes, bool has_offloaded_experts) noexcept {
+    constexpr std::size_t k_bf16_headroom = std::size_t{1} << 30;
+    constexpr std::size_t k_int8_headroom = std::size_t{512} << 20;
+    if (!has_offloaded_experts && avail_vram_bytes >= vram_reserve_bytes) {
+        const std::size_t free_after_reserve = avail_vram_bytes - vram_reserve_bytes;
+        if (free_after_reserve >= bf16_bytes &&
+            (free_after_reserve - bf16_bytes) >= k_bf16_headroom) {
+            return weights::DenseFormat::bf16;
+        }
+        if (free_after_reserve >= int8_bytes &&
+            (free_after_reserve - int8_bytes) >= k_int8_headroom) {
+            return weights::DenseFormat::int8;
+        }
+    }
+    return weights::DenseFormat::int4;
+}
+
+std::size_t estimate_dflash2_vram_bytes(const Config& cfg, weights::DenseFormat weight_fmt,
+                                        int max_ctx_tokens, bool host_codebooks,
+                                        int full_ring_cap = 0,
+                                        const WeightFormatSpec* format_spec = nullptr) noexcept;
 
 Config parse_config_json(std::string_view json_text);
 Config parse_config_gguf(const gguf::File& file);

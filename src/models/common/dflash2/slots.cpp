@@ -30,18 +30,14 @@ std::byte* DFlash2::slot_ring_base(int32_t slot_id) const noexcept {
 }
 
 __nv_bfloat16* DFlash2::slot_layer_k_ring(int32_t slot_id, int layer) const noexcept {
-    const std::size_t layer_kv_bytes =
-        kv_ring_bytes_ / (2u * static_cast<std::size_t>(std::max(1, cfg_.num_layers)));
-    const std::size_t offset_bytes = static_cast<std::size_t>(layer) * 2u * layer_kv_bytes;
-    return reinterpret_cast<__nv_bfloat16*>(slot_ring_base(slot_id) + offset_bytes);
+    const auto lu = static_cast<std::size_t>(layer);
+    return reinterpret_cast<__nv_bfloat16*>(slot_ring_base(slot_id) + layer_kv_offset_[lu]);
 }
 
 __nv_bfloat16* DFlash2::slot_layer_v_ring(int32_t slot_id, int layer) const noexcept {
-    const std::size_t layer_kv_bytes =
-        kv_ring_bytes_ / (2u * static_cast<std::size_t>(std::max(1, cfg_.num_layers)));
-    const std::size_t offset_bytes =
-        static_cast<std::size_t>(layer) * 2u * layer_kv_bytes + layer_kv_bytes;
-    return reinterpret_cast<__nv_bfloat16*>(slot_ring_base(slot_id) + offset_bytes);
+    const auto lu = static_cast<std::size_t>(layer);
+    return reinterpret_cast<__nv_bfloat16*>(slot_ring_base(slot_id) + layer_kv_offset_[lu] +
+                                            layer_kv_bytes_[lu]);
 }
 
 draft::SlotCaps DFlash2::slot_caps() const noexcept {
@@ -299,7 +295,8 @@ void DFlash2::warm_slots(std::span<const int> slot_counts, int verify_row_cap, S
                             kernels::fused_kv_norm_rope_store_dev(
                                 kv, ly.k_norm.weight, &batch_params_dev_->commit_rings[l], b,
                                 cfg_.num_kv_heads, cfg_.head_dim, cfg_.rms_norm_eps,
-                                cfg_.rope_theta, ring_slots_, stream);
+                                cfg_.rope_theta, layer_ring_slots_[static_cast<std::size_t>(l)],
+                                stream, cfg_.uses_rope(l));
                         }
                     }
                 };
@@ -482,7 +479,7 @@ void DFlash2::observe_slots(std::span<const draft::ObserveSlot> slots,
                 kernels::fused_kv_norm_rope_store_dev(
                     kv, ly.k_norm.weight, &batch_params_dev_->commit_rings[l], row_bucket,
                     cfg_.num_kv_heads, cfg_.head_dim, cfg_.rms_norm_eps, cfg_.rope_theta,
-                    ring_slots_, stream);
+                    layer_ring_slots_[static_cast<std::size_t>(l)], stream, cfg_.uses_rope(l));
             }
         };
         const BatchCommitGraphKey key{row_bucket, include_proj};
@@ -521,9 +518,10 @@ void DFlash2::observe_slots(std::span<const draft::ObserveSlot> slots,
                 ctx_kv_proj_dev_ +
                 static_cast<std::size_t>(l) *
                     static_cast<std::size_t>(ctx_kv_proj_layer_stride_elems_);
-            kernels::fused_kv_norm_rope_store(kv, ly.k_norm.weight, rings, max_row_end,
-                                              cfg_.num_kv_heads, cfg_.head_dim, cfg_.rms_norm_eps,
-                                              cfg_.rope_theta, ring_slots_, stream);
+            kernels::fused_kv_norm_rope_store(
+                kv, ly.k_norm.weight, rings, max_row_end, cfg_.num_kv_heads, cfg_.head_dim,
+                cfg_.rms_norm_eps, cfg_.rope_theta, layer_ring_slots_[static_cast<std::size_t>(l)],
+                stream, cfg_.uses_rope(l));
         }
         return;
     }

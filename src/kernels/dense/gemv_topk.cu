@@ -317,7 +317,8 @@ void dispatch_gemv_topk_fmt(const weights::Dense& w, const __nv_bfloat16* x, int
 bool supports_gemv_topk(const weights::Dense& w, int m, int top_k) noexcept {
     if (m <= 0 || m > k_gemv_topk_max_m) return false;
     if (top_k <= 0 || top_k > k_gemv_topk_max_k) return false;
-    return is_native_format(w.format) && (w.cols == k_head_hidden || w.cols == 2048);
+    return is_native_format(w.format) &&
+           (w.cols == k_head_hidden || w.cols == 2048 || w.cols == 3072);
 }
 
 void gemv_topk(const void* x_bf16, int m, int k, const weights::Dense& w, int valid_rows, int top_k,
@@ -339,6 +340,14 @@ void gemv_topk(const void* x_bf16, int m, int k, const weights::Dense& w, int va
                                                            use_pdl, stream, stage_vals, stage_ids);
         } else {
             dispatch_gemv_topk_fmt<2048, l2::Evict::none>(w, xp, valid_rows, m, top_k, n_blocks,
+                                                          use_pdl, stream, stage_vals, stage_ids);
+        }
+    } else if (k == 3072) {
+        if (use_l2) {
+            dispatch_gemv_topk_fmt<3072, l2::Evict::first>(w, xp, valid_rows, m, top_k, n_blocks,
+                                                           use_pdl, stream, stage_vals, stage_ids);
+        } else {
+            dispatch_gemv_topk_fmt<3072, l2::Evict::none>(w, xp, valid_rows, m, top_k, n_blocks,
                                                           use_pdl, stream, stage_vals, stage_ids);
         }
     } else if (use_l2) {

@@ -24,6 +24,7 @@ namespace {
 struct DraftView {
     const Config* cfg = nullptr;
     int ring_slots = 0;
+    std::span<const int> layer_ring_slots;
     int valid_vocab = 0;
     int global_valid_vocab = 0;
     const int32_t* row_map_dev = nullptr;
@@ -53,6 +54,7 @@ struct DraftView {
 struct CommitView {
     const Config* cfg = nullptr;
     int ring_slots = 0;
+    std::span<const int> layer_ring_slots;
     nn::Linear fc{};
     nn::RmsNorm<__nv_bfloat16> hidden_norm{};
     std::span<const LayerWeights> layers;
@@ -427,7 +429,6 @@ void run_draft_graph(const DraftView& v, nn::Ctx& c) {
     const int num_pred = num_slots * pred_per_slot;
     const int top_k = cfg.selector_top_k;
     const int rank = cfg.selector_rank;
-    const int sliding = cfg.use_sliding_window ? cfg.sliding_window : 0;
 
     auto residual = c.alloc<__nv_bfloat16>(total_rows, hidden);
     auto h = c.alloc<__nv_bfloat16>(total_rows, hidden);
@@ -490,22 +491,28 @@ void run_draft_graph(const DraftView& v, nn::Ctx& c) {
                             qkv.data, ly.q_norm.weight, ly.k_norm.weight, q.data, k.data,
                             v_blk.data, blk, cfg.num_attention_heads, cfg.num_kv_heads,
                             cfg.head_dim, cfg.rms_norm_eps, cfg.rope_theta, prefix_ptr, 0,
-                            c.stream, num_slots, rope_off_ptr);
+                            c.stream, num_slots, rope_off_ptr, cfg.uses_rope(l));
                     }
                 }
                 if (!c.is_measuring()) {
+                    const int layer_ring =
+                        (static_cast<std::size_t>(l) < v.layer_ring_slots.size())
+                            ? v.layer_ring_slots[static_cast<std::size_t>(l)]
+                            : v.ring_slots;
+                    const int layer_sliding = cfg.sliding_window_for(l);
                     if (batched) {
                         kernels::block_attention(
                             q.data, k.data, v_blk.data, v.batch_params->in.k_rings[l],
                             v.batch_params->in.v_rings[l], attn_out.data, num_slots, blk,
                             cfg.num_attention_heads, cfg.num_kv_heads, cfg.head_dim,
-                            v.batch_params->in.prefix_lens, v.ring_slots, sliding, cfg.is_causal,
-                            c.stream, static_cast<float*>(attn_ws.data), attn_ws.bytes);
+                            v.batch_params->in.prefix_lens, layer_ring, layer_sliding,
+                            cfg.is_causal, c.stream, static_cast<float*>(attn_ws.data),
+                            attn_ws.bytes);
                     } else {
                         kernels::block_attention(
                             q.data, k.data, v_blk.data, ly.k_ring, ly.v_ring, attn_out.data, blk,
                             cfg.num_attention_heads, cfg.num_kv_heads, cfg.head_dim,
-                            &v.params->prefix_len, 0, v.ring_slots, sliding, cfg.is_causal,
+                            &v.params->prefix_len, 0, layer_ring, layer_sliding, cfg.is_causal,
                             c.stream, static_cast<float*>(attn_ws.data), attn_ws.bytes);
                     }
                 }
@@ -891,6 +898,10 @@ void run_commit_graph(const CommitView& v, nn::Ctx& c, const __nv_bfloat16* taps
         auto kv = c.alloc<__nv_bfloat16>(rows, 2 * kv_dim);
         project_kv_packed(ly, c, ctx_hidden, kv, kv_dim, false);
         if (!c.is_measuring()) {
+            const int layer_ring = (static_cast<std::size_t>(l) < v.layer_ring_slots.size())
+                                       ? v.layer_ring_slots[static_cast<std::size_t>(l)]
+                                       : v.ring_slots;
+            const bool layer_rope = cfg.uses_rope(l);
             if (segments != nullptr && segment_count > 0) {
                 BatchCommitRings rings{};
                 rings.segment_count = segment_count;
@@ -898,12 +909,12 @@ void run_commit_graph(const CommitView& v, nn::Ctx& c, const __nv_bfloat16* taps
                 fill_rings(l, rings);
                 kernels::fused_kv_norm_rope_store(kv.data, ly.k_norm.weight, rings, rows,
                                                   cfg.num_kv_heads, cfg.head_dim, cfg.rms_norm_eps,
-                                                  cfg.rope_theta, v.ring_slots, c.stream);
+                                                  cfg.rope_theta, layer_ring, c.stream, layer_rope);
             } else {
                 kernels::fused_kv_norm_rope_store(kv.data, ly.k_norm.weight, ly.k_ring, ly.v_ring,
                                                   rows, cfg.num_kv_heads, cfg.head_dim,
                                                   cfg.rms_norm_eps, cfg.rope_theta, start_pos_dev,
-                                                  start_pos, v.ring_slots, c.stream);
+                                                  start_pos, layer_ring, c.stream, layer_rope);
             }
         }
     }
@@ -1110,7 +1121,8 @@ bool DFlash2::emit_graph_draft_step(const draft::GraphStepIo& io, Stream stream)
                     kernels::fused_kv_norm_rope_store(
                         kv, ly.k_norm.weight, ly.k_ring, ly.v_ring, io.max_rows, cfg_.num_kv_heads,
                         cfg_.head_dim, cfg_.rms_norm_eps, cfg_.rope_theta, io.commit_start_pos_dev,
-                        0, ring_slots_, stream);
+                        0, layer_ring_slots_[static_cast<std::size_t>(l)], stream,
+                        cfg_.uses_rope(l));
                 }
             } else {
                 run_commit(c, reinterpret_cast<const __nv_bfloat16*>(io.taps_bf16_dev), io.max_rows,
@@ -1138,6 +1150,7 @@ void DFlash2::run_draft_pass(nn::Ctx& c, int tier_idx, bool tree_mode, int num_s
     DraftView dv{};
     dv.cfg = &cfg_;
     dv.ring_slots = ring_slots_;
+    dv.layer_ring_slots = layer_ring_slots_;
     dv.valid_vocab = st.vocab;
     dv.global_valid_vocab = valid_vocab_;
     dv.row_map_dev = st.row_map_dev;
@@ -1177,14 +1190,14 @@ void DFlash2::run_draft_pass(nn::Ctx& c, int tier_idx, bool tree_mode, int num_s
 
 void DFlash2::run_commit(nn::Ctx& c, const __nv_bfloat16* taps_bf16_dev, int rows,
                          const int64_t* start_pos_dev, int64_t start_pos) const {
-    const CommitView cv{&cfg_, ring_slots_, fc_, hidden_norm_, layers_};
+    const CommitView cv{&cfg_, ring_slots_, layer_ring_slots_, fc_, hidden_norm_, layers_};
     run_commit_graph(cv, c, taps_bf16_dev, rows, start_pos_dev, start_pos, nullptr, 0,
                      [](int, BatchCommitRings&) {});
 }
 
 void DFlash2::run_commit(nn::Ctx& c, const __nv_bfloat16* taps_bf16_dev, int total_rows,
                          const BatchCommitSegment* segments, int segment_count) const {
-    const CommitView cv{&cfg_, ring_slots_, fc_, hidden_norm_, layers_};
+    const CommitView cv{&cfg_, ring_slots_, layer_ring_slots_, fc_, hidden_norm_, layers_};
     run_commit_graph(cv, c, taps_bf16_dev, total_rows, nullptr, 0, segments, segment_count,
                      [this, segments, segment_count](int layer, BatchCommitRings& rings) {
                          for (int i = 0; i < segment_count; ++i) {

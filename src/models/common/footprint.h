@@ -3,6 +3,7 @@
 #include "core/checkpoint.h"
 #include "core/math.h"
 #include "kernels/head/pruned_unembed.h"
+#include "models/common/dflash2_config.h"
 #include "models/common/weight_layout.h"
 #include "seppia/kv.h"
 #include "seppia/memory_plan.h"
@@ -210,13 +211,27 @@ inline bool is_excluded_fp8_repack_tensor(std::string_view name) noexcept {
 }
 
 inline std::size_t probe_external_drafter_bytes(const std::filesystem::path& drafter_path,
-                                                const gpu::Profile& profile) noexcept {
+                                                const gpu::Profile& profile,
+                                                int max_ctx_tokens = 0,
+                                                bool host_codebooks = false) noexcept {
     if (drafter_path.empty()) return 0;
     std::error_code ec;
     if (!std::filesystem::exists(drafter_path, ec) || ec) return 0;
     const weights::DenseFormat draft_fmt =
-        profile.precision.dense == weights::DenseFormat::bf16 ? weights::DenseFormat::bf16
-                                                              : weights::DenseFormat::int8;
+        profile.precision.draft.value_or(profile.precision.dense == weights::DenseFormat::bf16
+                                             ? weights::DenseFormat::bf16
+                                             : weights::DenseFormat::int8);
+    if (dflash2::is_dflash2_checkpoint(drafter_path)) {
+        try {
+            const dflash2::Config cfg = dflash2::load_config(drafter_path);
+            const int full_cap = cfg.has_full_attention_layer()
+                                     ? dflash2::k_tight_vram_full_ring_cap
+                                     : 0;
+            return dflash2::estimate_dflash2_vram_bytes(cfg, draft_fmt, max_ctx_tokens,
+                                                        host_codebooks, full_cap);
+        } catch (...) {
+        }
+    }
     try {
         const checkpoint::Bundle bundle(drafter_path);
         std::size_t total = 0;

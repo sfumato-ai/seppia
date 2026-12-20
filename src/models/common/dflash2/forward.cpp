@@ -401,10 +401,10 @@ void DFlash2::commit_taps_only(const uint16_t* taps_bf16_dev, int rows, int star
                     ctx_kv_proj_dev_ +
                     static_cast<std::size_t>(l) *
                         static_cast<std::size_t>(ctx_kv_proj_layer_stride_elems_);
-                kernels::fused_kv_norm_rope_store(kv, ly.k_norm.weight, rings, max_row_end,
-                                                  cfg_.num_kv_heads, cfg_.head_dim,
-                                                  cfg_.rms_norm_eps, cfg_.rope_theta, ring_slots_,
-                                                  stream);
+                kernels::fused_kv_norm_rope_store(
+                    kv, ly.k_norm.weight, rings, max_row_end, cfg_.num_kv_heads, cfg_.head_dim,
+                    cfg_.rms_norm_eps, cfg_.rope_theta,
+                    layer_ring_slots_[static_cast<std::size_t>(l)], stream, cfg_.uses_rope(l));
             }
         } else {
             for (int l = 0; l < cfg_.num_layers; ++l) {
@@ -416,7 +416,8 @@ void DFlash2::commit_taps_only(const uint16_t* taps_bf16_dev, int rows, int star
                 kernels::fused_kv_norm_rope_store(
                     kv, ly.k_norm.weight, ly.k_ring, ly.v_ring, rows, cfg_.num_kv_heads,
                     cfg_.head_dim, cfg_.rms_norm_eps, cfg_.rope_theta, nullptr,
-                    static_cast<int64_t>(start_pos), ring_slots_, stream);
+                    static_cast<int64_t>(start_pos),
+                    layer_ring_slots_[static_cast<std::size_t>(l)], stream, cfg_.uses_rope(l));
             }
         }
         length_ = start_pos + rows;

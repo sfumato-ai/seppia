@@ -281,6 +281,9 @@ Profile pick(const Facts& facts, Preset preset, const Overrides& overrides, cons
     if (overrides.exl3_dense) {
         p.precision.exl3_dense = *overrides.exl3_dense;
     }
+    if (overrides.draft) {
+        p.precision.draft = *overrides.draft;
+    }
     if (overrides.ctx) {
         if (overrides.ctx->tokens < k_min_ctx_tokens) {
             throw std::invalid_argument("gpu::pick: ctx tokens must be >= 16");

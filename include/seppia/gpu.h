@@ -90,6 +90,7 @@ struct Precision {
     kv::Format kv = kv::Format::int8;
     VisionFormat vision = VisionFormat::auto_pick;
     weights::Exl3DenseMode exl3_dense = weights::Exl3DenseMode::native;
+    std::optional<weights::DenseFormat> draft;
     Paths paths{};
 
     constexpr bool operator==(const Precision&) const noexcept = default;

@@ -1176,6 +1176,7 @@ if(SEPPIA_BUILD_TESTS)
       kernels_moe_cache
       kernels_quant_matrix
       kernels_pdl_graph
+      dflash2_kernels
       kernels_vision_vit
       kernels_draft_block
       kernels_mhc

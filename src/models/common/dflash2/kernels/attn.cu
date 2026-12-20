@@ -188,7 +188,7 @@ grouped_conv_add_norm_kernel(const __nv_bfloat16* __restrict__ x,
     }
 }
 
-template <int HeadDim, bool Batched = false>
+template <int HeadDim, bool Batched = false, bool ApplyRope = true>
 __global__ void __launch_bounds__(32)
 fused_qkv_norm_rope_kernel(const __nv_bfloat16* __restrict__ qkv,
                            const __nv_bfloat16* __restrict__ q_norm_w,
@@ -233,16 +233,24 @@ fused_qkv_norm_rope_kernel(const __nv_bfloat16* __restrict__ qkv,
         ? (q + static_cast<std::size_t>(token) * static_cast<std::size_t>(q_dim) + head * HeadDim)
         : (k + static_cast<std::size_t>(token) * static_cast<std::size_t>(kv_dim) + head * HeadDim);
     int64_t pos = 0;
-    if constexpr (Batched) {
-        (void)rope_offset_dev;
-        const int slot = token / block_size;
-        const int local = token - slot * block_size;
-        pos = load_dep_i64(prefix_len_dev + slot) + static_cast<int64_t>(local);
+    if constexpr (ApplyRope) {
+        if constexpr (Batched) {
+            (void)rope_offset_dev;
+            const int slot = token / block_size;
+            const int local = token - slot * block_size;
+            pos = load_dep_i64(prefix_len_dev + slot) + static_cast<int64_t>(local);
+        } else {
+            const int64_t rope_off =
+                (rope_offset_dev != nullptr) ? load_dep_i64(rope_offset_dev) : int64_t{0};
+            pos = (prefix_len_dev != nullptr ? load_dep_i64(prefix_len_dev) : prefix_len_scalar) +
+                  rope_off + static_cast<int64_t>(token);
+        }
     } else {
-        const int64_t rope_off =
-            (rope_offset_dev != nullptr) ? load_dep_i64(rope_offset_dev) : int64_t{0};
-        pos = (prefix_len_dev != nullptr ? load_dep_i64(prefix_len_dev) : prefix_len_scalar) +
-              rope_off + static_cast<int64_t>(token);
+        (void)neg_2_log_theta_over_d;
+        (void)prefix_len_dev;
+        (void)prefix_len_scalar;
+        (void)rope_offset_dev;
+        (void)block_size;
     }
 
     if constexpr (HeadDim == 128) {
@@ -252,27 +260,41 @@ fused_qkv_norm_rope_kernel(const __nv_bfloat16* __restrict__ qkv,
         const float b1 = __bfloat162float(pdl_ldg_dep_bf16(src + lane + 96));
         const float ss = warp_reduce_sum(fmaf(a0, a0, fmaf(a1, a1, fmaf(b0, b0, b1 * b1))));
         const float inv = rsqrtf(ss * (1.0f / 128.0f) + rms_norm_eps);
-        const float na0 = __bfloat162float(__float2bfloat16_rn(a0 * inv * __bfloat162float(nw[lane])));
-        const float na1 = __bfloat162float(__float2bfloat16_rn(a1 * inv * __bfloat162float(nw[lane + 64])));
-        const float nb0 = __bfloat162float(__float2bfloat16_rn(b0 * inv * __bfloat162float(nw[lane + 32])));
-        const float nb1 = __bfloat162float(__float2bfloat16_rn(b1 * inv * __bfloat162float(nw[lane + 96])));
+        const __nv_bfloat16 ha0 = __float2bfloat16_rn(a0 * inv * __bfloat162float(nw[lane]));
+        const __nv_bfloat16 ha1 = __float2bfloat16_rn(a1 * inv * __bfloat162float(nw[lane + 64]));
+        const __nv_bfloat16 hb0 = __float2bfloat16_rn(b0 * inv * __bfloat162float(nw[lane + 32]));
+        const __nv_bfloat16 hb1 = __float2bfloat16_rn(b1 * inv * __bfloat162float(nw[lane + 96]));
         pdl_launch_dependents();
-        apply_neox_rope_pair(na0, na1, lane, pos, neg_2_log_theta_over_d, dst[lane], dst[lane + 64]);
-        apply_neox_rope_pair(nb0, nb1, lane + 32, pos, neg_2_log_theta_over_d, dst[lane + 32],
-                             dst[lane + 96]);
+        if constexpr (ApplyRope) {
+            apply_neox_rope_pair(__bfloat162float(ha0), __bfloat162float(ha1), lane, pos,
+                                 neg_2_log_theta_over_d, dst[lane], dst[lane + 64]);
+            apply_neox_rope_pair(__bfloat162float(hb0), __bfloat162float(hb1), lane + 32, pos,
+                                 neg_2_log_theta_over_d, dst[lane + 32], dst[lane + 96]);
+        } else {
+            dst[lane] = ha0;
+            dst[lane + 64] = ha1;
+            dst[lane + 32] = hb0;
+            dst[lane + 96] = hb1;
+        }
     } else {
         const float a0 = __bfloat162float(pdl_ldg_dep_bf16(src + lane));
         const float a1 = __bfloat162float(pdl_ldg_dep_bf16(src + lane + 32));
         const float ss = warp_reduce_sum(fmaf(a0, a0, a1 * a1));
         const float inv = rsqrtf(ss * (1.0f / 64.0f) + rms_norm_eps);
-        const float na0 = __bfloat162float(__float2bfloat16_rn(a0 * inv * __bfloat162float(nw[lane])));
-        const float na1 = __bfloat162float(__float2bfloat16_rn(a1 * inv * __bfloat162float(nw[lane + 32])));
+        const __nv_bfloat16 ha0 = __float2bfloat16_rn(a0 * inv * __bfloat162float(nw[lane]));
+        const __nv_bfloat16 ha1 = __float2bfloat16_rn(a1 * inv * __bfloat162float(nw[lane + 32]));
         pdl_launch_dependents();
-        apply_neox_rope_pair(na0, na1, lane, pos, neg_2_log_theta_over_d, dst[lane], dst[lane + 32]);
+        if constexpr (ApplyRope) {
+            apply_neox_rope_pair(__bfloat162float(ha0), __bfloat162float(ha1), lane, pos,
+                                 neg_2_log_theta_over_d, dst[lane], dst[lane + 32]);
+        } else {
+            dst[lane] = ha0;
+            dst[lane + 32] = ha1;
+        }
     }
 }
 
-template <int HeadDim, bool Segmented>
+template <int HeadDim, bool Segmented, bool ApplyRope = true>
 __global__ void __launch_bounds__(32)
 fused_kv_norm_rope_store_kernel(const __nv_bfloat16* __restrict__ kv,
                                 const __nv_bfloat16* __restrict__ k_norm_w,
@@ -348,6 +370,9 @@ fused_kv_norm_rope_store_kernel(const __nv_bfloat16* __restrict__ kv,
     __nv_bfloat16* dst =
         dst_k_ring + static_cast<std::size_t>(slot) * static_cast<std::size_t>(kv_dim) +
         h_idx * HeadDim;
+    if constexpr (!ApplyRope) {
+        (void)neg_2_log_theta_over_d;
+    }
     if constexpr (HeadDim == 128) {
         const float a0 = __bfloat162float(pdl_ldg_dep_bf16(src + lane));
         const float a1 = __bfloat162float(pdl_ldg_dep_bf16(src + lane + 64));
@@ -355,29 +380,41 @@ fused_kv_norm_rope_store_kernel(const __nv_bfloat16* __restrict__ kv,
         const float b1 = __bfloat162float(pdl_ldg_dep_bf16(src + lane + 96));
         const float ss = warp_reduce_sum(fmaf(a0, a0, fmaf(a1, a1, fmaf(b0, b0, b1 * b1))));
         const float inv = rsqrtf(ss * (1.0f / 128.0f) + rms_norm_eps);
-        const float na0 =
-            __bfloat162float(__float2bfloat16_rn(a0 * inv * __bfloat162float(k_norm_w[lane])));
-        const float na1 =
-            __bfloat162float(__float2bfloat16_rn(a1 * inv * __bfloat162float(k_norm_w[lane + 64])));
-        const float nb0 =
-            __bfloat162float(__float2bfloat16_rn(b0 * inv * __bfloat162float(k_norm_w[lane + 32])));
-        const float nb1 =
-            __bfloat162float(__float2bfloat16_rn(b1 * inv * __bfloat162float(k_norm_w[lane + 96])));
+        const __nv_bfloat16 ha0 = __float2bfloat16_rn(a0 * inv * __bfloat162float(k_norm_w[lane]));
+        const __nv_bfloat16 ha1 =
+            __float2bfloat16_rn(a1 * inv * __bfloat162float(k_norm_w[lane + 64]));
+        const __nv_bfloat16 hb0 =
+            __float2bfloat16_rn(b0 * inv * __bfloat162float(k_norm_w[lane + 32]));
+        const __nv_bfloat16 hb1 =
+            __float2bfloat16_rn(b1 * inv * __bfloat162float(k_norm_w[lane + 96]));
         pdl_launch_dependents();
-        apply_neox_rope_pair(na0, na1, lane, pos, neg_2_log_theta_over_d, dst[lane], dst[lane + 64]);
-        apply_neox_rope_pair(nb0, nb1, lane + 32, pos, neg_2_log_theta_over_d, dst[lane + 32],
-                             dst[lane + 96]);
+        if constexpr (ApplyRope) {
+            apply_neox_rope_pair(__bfloat162float(ha0), __bfloat162float(ha1), lane, pos,
+                                 neg_2_log_theta_over_d, dst[lane], dst[lane + 64]);
+            apply_neox_rope_pair(__bfloat162float(hb0), __bfloat162float(hb1), lane + 32, pos,
+                                 neg_2_log_theta_over_d, dst[lane + 32], dst[lane + 96]);
+        } else {
+            dst[lane] = ha0;
+            dst[lane + 64] = ha1;
+            dst[lane + 32] = hb0;
+            dst[lane + 96] = hb1;
+        }
     } else {
         const float a0 = __bfloat162float(pdl_ldg_dep_bf16(src + lane));
         const float a1 = __bfloat162float(pdl_ldg_dep_bf16(src + lane + 32));
         const float ss = warp_reduce_sum(fmaf(a0, a0, a1 * a1));
         const float inv = rsqrtf(ss * (1.0f / 64.0f) + rms_norm_eps);
-        const float na0 =
-            __bfloat162float(__float2bfloat16_rn(a0 * inv * __bfloat162float(k_norm_w[lane])));
-        const float na1 =
-            __bfloat162float(__float2bfloat16_rn(a1 * inv * __bfloat162float(k_norm_w[lane + 32])));
+        const __nv_bfloat16 ha0 = __float2bfloat16_rn(a0 * inv * __bfloat162float(k_norm_w[lane]));
+        const __nv_bfloat16 ha1 =
+            __float2bfloat16_rn(a1 * inv * __bfloat162float(k_norm_w[lane + 32]));
         pdl_launch_dependents();
-        apply_neox_rope_pair(na0, na1, lane, pos, neg_2_log_theta_over_d, dst[lane], dst[lane + 32]);
+        if constexpr (ApplyRope) {
+            apply_neox_rope_pair(__bfloat162float(ha0), __bfloat162float(ha1), lane, pos,
+                                 neg_2_log_theta_over_d, dst[lane], dst[lane + 32]);
+        } else {
+            dst[lane] = ha0;
+            dst[lane + 32] = ha1;
+        }
     }
 }
 
@@ -985,7 +1022,7 @@ void launch_block_attention_checked(const __nv_bfloat16* q, const __nv_bfloat16*
     }
 }
 
-template <bool Segmented>
+template <bool Segmented, bool ApplyRope>
 void launch_fused_qkv_norm_rope(const __nv_bfloat16* qkv, const __nv_bfloat16* q_norm_w,
                                 const __nv_bfloat16* k_norm_w, __nv_bfloat16* q, __nv_bfloat16* k,
                                 __nv_bfloat16* v, int total_rows, int block_size, int q_heads,
@@ -993,24 +1030,26 @@ void launch_fused_qkv_norm_rope(const __nv_bfloat16* qkv, const __nv_bfloat16* q
                                 const int64_t* prefix_lens_dev, int64_t prefix_len,
                                 const int64_t* rope_offset_dev, Stream stream) {
     SEPPIA_CHECK(qkv != nullptr && q_norm_w != nullptr && k_norm_w != nullptr && q != nullptr &&
-                     k != nullptr && v != nullptr && (!Segmented || prefix_lens_dev != nullptr),
+                     k != nullptr && v != nullptr &&
+                     (!Segmented || !ApplyRope || prefix_lens_dev != nullptr),
                  "dflash2::fused_qkv_norm_rope: null pointer");
-    SEPPIA_CHECK(q_heads > 0 && kv_heads > 0 && rope_theta > 1.0f,
+    SEPPIA_CHECK(q_heads > 0 && kv_heads > 0 && (!ApplyRope || rope_theta > 1.0f),
                  "dflash2::fused_qkv_norm_rope: invalid shape");
     const float neg_2_log_theta_over_d =
-        static_cast<float>(-2.0 * std::log(static_cast<double>(rope_theta)) /
-                           static_cast<double>(head_dim));
+        ApplyRope ? static_cast<float>(-2.0 * std::log(static_cast<double>(rope_theta)) /
+                                       static_cast<double>(head_dim))
+                  : 0.0f;
     const dim3 grid(static_cast<unsigned>(total_rows),
                     static_cast<unsigned>(q_heads + 2 * kv_heads));
     const bool pdl = pdl_device_enabled();
     if (head_dim == 128) {
-        CUDA_CHECK(pdl_launch(fused_qkv_norm_rope_kernel<128, Segmented>, grid, dim3(32), 0, stream,
-                              pdl, qkv, q_norm_w, k_norm_w, q, k, v, q_heads, kv_heads,
+        CUDA_CHECK(pdl_launch(fused_qkv_norm_rope_kernel<128, Segmented, ApplyRope>, grid, dim3(32),
+                              0, stream, pdl, qkv, q_norm_w, k_norm_w, q, k, v, q_heads, kv_heads,
                               rms_norm_eps, neg_2_log_theta_over_d, prefix_lens_dev, prefix_len,
                               rope_offset_dev, block_size, 0u));
     } else if (head_dim == 64) {
-        CUDA_CHECK(pdl_launch(fused_qkv_norm_rope_kernel<64, Segmented>, grid, dim3(32), 0, stream,
-                              pdl, qkv, q_norm_w, k_norm_w, q, k, v, q_heads, kv_heads,
+        CUDA_CHECK(pdl_launch(fused_qkv_norm_rope_kernel<64, Segmented, ApplyRope>, grid, dim3(32),
+                              0, stream, pdl, qkv, q_norm_w, k_norm_w, q, k, v, q_heads, kv_heads,
                               rms_norm_eps, neg_2_log_theta_over_d, prefix_lens_dev, prefix_len,
                               rope_offset_dev, block_size, 0u));
     } else {
@@ -1018,7 +1057,7 @@ void launch_fused_qkv_norm_rope(const __nv_bfloat16* qkv, const __nv_bfloat16* q
     }
 }
 
-template <bool Segmented>
+template <bool Segmented, bool ApplyRope>
 void launch_fused_kv_norm_rope_store(const __nv_bfloat16* kv, const __nv_bfloat16* k_norm_w,
                                      __nv_bfloat16* k_ring, __nv_bfloat16* v_ring,
                                      const BatchCommitRings& rings,
@@ -1029,25 +1068,26 @@ void launch_fused_kv_norm_rope_store(const __nv_bfloat16* kv, const __nv_bfloat1
     SEPPIA_CHECK(kv != nullptr && k_norm_w != nullptr &&
                      (Segmented || (k_ring != nullptr && v_ring != nullptr)),
                  "dflash2::fused_kv_norm_rope_store: null pointer");
-    SEPPIA_CHECK(kv_heads > 0 && ring_slots > 0 && rope_theta > 1.0f &&
+    SEPPIA_CHECK(kv_heads > 0 && ring_slots > 0 && (!ApplyRope || rope_theta > 1.0f) &&
                      (!Segmented || rings_dev != nullptr ||
                       rings.segment_count <= k_max_batch_draft_slots),
                  "dflash2::fused_kv_norm_rope_store: invalid shape");
     const float neg_2_log_theta_over_d =
-        static_cast<float>(-2.0 * std::log(static_cast<double>(rope_theta)) /
-                           static_cast<double>(head_dim));
+        ApplyRope ? static_cast<float>(-2.0 * std::log(static_cast<double>(rope_theta)) /
+                                       static_cast<double>(head_dim))
+                  : 0.0f;
     const dim3 grid(static_cast<unsigned>(total_rows), static_cast<unsigned>(2 * kv_heads));
     const bool pdl = pdl_device_enabled();
     if (head_dim == 128) {
-        CUDA_CHECK(pdl_launch(fused_kv_norm_rope_store_kernel<128, Segmented>, grid, dim3(32), 0,
-                              stream, pdl, kv, k_norm_w, k_ring, v_ring, rings, rings_dev, kv_heads,
-                              rms_norm_eps, neg_2_log_theta_over_d, start_pos_dev, start_pos,
-                              ring_slots, 0u));
+        CUDA_CHECK(pdl_launch(fused_kv_norm_rope_store_kernel<128, Segmented, ApplyRope>, grid,
+                              dim3(32), 0, stream, pdl, kv, k_norm_w, k_ring, v_ring, rings,
+                              rings_dev, kv_heads, rms_norm_eps, neg_2_log_theta_over_d,
+                              start_pos_dev, start_pos, ring_slots, 0u));
     } else if (head_dim == 64) {
-        CUDA_CHECK(pdl_launch(fused_kv_norm_rope_store_kernel<64, Segmented>, grid, dim3(32), 0,
-                              stream, pdl, kv, k_norm_w, k_ring, v_ring, rings, rings_dev, kv_heads,
-                              rms_norm_eps, neg_2_log_theta_over_d, start_pos_dev, start_pos,
-                              ring_slots, 0u));
+        CUDA_CHECK(pdl_launch(fused_kv_norm_rope_store_kernel<64, Segmented, ApplyRope>, grid,
+                              dim3(32), 0, stream, pdl, kv, k_norm_w, k_ring, v_ring, rings,
+                              rings_dev, kv_heads, rms_norm_eps, neg_2_log_theta_over_d,
+                              start_pos_dev, start_pos, ring_slots, 0u));
     } else {
         throw std::invalid_argument("dflash2::fused_kv_norm_rope_store: unsupported head_dim");
     }
@@ -1079,16 +1119,30 @@ void fused_qkv_norm_rope(const __nv_bfloat16* qkv, const __nv_bfloat16* q_norm_w
                          __nv_bfloat16* v, int block_size, int q_heads, int kv_heads, int head_dim,
                          float rms_norm_eps, float rope_theta, const int64_t* prefix_lens_dev,
                          int64_t prefix_len, Stream stream, int num_slots,
-                         const int64_t* rope_offset_dev) {
+                         const int64_t* rope_offset_dev, bool apply_rope) {
     if (num_slots <= 0 || block_size <= 0) return;
     if (num_slots > 1) {
-        launch_fused_qkv_norm_rope<true>(qkv, q_norm_w, k_norm_w, q, k, v, num_slots * block_size,
-                                         block_size, q_heads, kv_heads, head_dim, rms_norm_eps,
-                                         rope_theta, prefix_lens_dev, 0, nullptr, stream);
+        if (apply_rope) {
+            launch_fused_qkv_norm_rope<true, true>(qkv, q_norm_w, k_norm_w, q, k, v,
+                                                   num_slots * block_size, block_size, q_heads,
+                                                   kv_heads, head_dim, rms_norm_eps, rope_theta,
+                                                   prefix_lens_dev, 0, nullptr, stream);
+        } else {
+            launch_fused_qkv_norm_rope<true, false>(qkv, q_norm_w, k_norm_w, q, k, v,
+                                                    num_slots * block_size, block_size, q_heads,
+                                                    kv_heads, head_dim, rms_norm_eps, rope_theta,
+                                                    prefix_lens_dev, 0, nullptr, stream);
+        }
+    } else if (apply_rope) {
+        launch_fused_qkv_norm_rope<false, true>(qkv, q_norm_w, k_norm_w, q, k, v, block_size, 0,
+                                                q_heads, kv_heads, head_dim, rms_norm_eps,
+                                                rope_theta, prefix_lens_dev, prefix_len,
+                                                rope_offset_dev, stream);
     } else {
-        launch_fused_qkv_norm_rope<false>(qkv, q_norm_w, k_norm_w, q, k, v, block_size, 0, q_heads,
-                                          kv_heads, head_dim, rms_norm_eps, rope_theta,
-                                          prefix_lens_dev, prefix_len, rope_offset_dev, stream);
+        launch_fused_qkv_norm_rope<false, false>(qkv, q_norm_w, k_norm_w, q, k, v, block_size, 0,
+                                                 q_heads, kv_heads, head_dim, rms_norm_eps,
+                                                 rope_theta, prefix_lens_dev, prefix_len,
+                                                 rope_offset_dev, stream);
     }
 }
 
@@ -1096,33 +1150,55 @@ void fused_kv_norm_rope_store(const __nv_bfloat16* kv, const __nv_bfloat16* k_no
                               __nv_bfloat16* k_ring, __nv_bfloat16* v_ring, int tokens,
                               int kv_heads, int head_dim, float rms_norm_eps, float rope_theta,
                               const int64_t* start_pos_dev, int64_t start_pos, int ring_slots,
-                              Stream stream) {
+                              Stream stream, bool apply_rope) {
     if (tokens <= 0) return;
     const BatchCommitRings empty_rings{};
-    launch_fused_kv_norm_rope_store<false>(kv, k_norm_w, k_ring, v_ring, empty_rings, nullptr,
-                                           tokens, kv_heads, head_dim, rms_norm_eps, rope_theta,
-                                           start_pos_dev, start_pos, ring_slots, stream);
+    if (apply_rope) {
+        launch_fused_kv_norm_rope_store<false, true>(kv, k_norm_w, k_ring, v_ring, empty_rings,
+                                                     nullptr, tokens, kv_heads, head_dim,
+                                                     rms_norm_eps, rope_theta, start_pos_dev,
+                                                     start_pos, ring_slots, stream);
+    } else {
+        launch_fused_kv_norm_rope_store<false, false>(kv, k_norm_w, k_ring, v_ring, empty_rings,
+                                                      nullptr, tokens, kv_heads, head_dim,
+                                                      rms_norm_eps, rope_theta, start_pos_dev,
+                                                      start_pos, ring_slots, stream);
+    }
 }
 
 void fused_kv_norm_rope_store(const __nv_bfloat16* kv, const __nv_bfloat16* k_norm_w,
                               const BatchCommitRings& rings, int total_rows, int kv_heads,
                               int head_dim, float rms_norm_eps, float rope_theta, int ring_slots,
-                              Stream stream) {
+                              Stream stream, bool apply_rope) {
     if (total_rows <= 0 || rings.segment_count <= 0) return;
-    launch_fused_kv_norm_rope_store<true>(kv, k_norm_w, nullptr, nullptr, rings, nullptr,
-                                          total_rows, kv_heads, head_dim, rms_norm_eps, rope_theta,
-                                          nullptr, 0, ring_slots, stream);
+    if (apply_rope) {
+        launch_fused_kv_norm_rope_store<true, true>(kv, k_norm_w, nullptr, nullptr, rings, nullptr,
+                                                    total_rows, kv_heads, head_dim, rms_norm_eps,
+                                                    rope_theta, nullptr, 0, ring_slots, stream);
+    } else {
+        launch_fused_kv_norm_rope_store<true, false>(kv, k_norm_w, nullptr, nullptr, rings, nullptr,
+                                                     total_rows, kv_heads, head_dim, rms_norm_eps,
+                                                     rope_theta, nullptr, 0, ring_slots, stream);
+    }
 }
 
 void fused_kv_norm_rope_store_dev(const __nv_bfloat16* kv, const __nv_bfloat16* k_norm_w,
                                   const BatchCommitRings* rings_dev, int total_rows, int kv_heads,
                                   int head_dim, float rms_norm_eps, float rope_theta,
-                                  int ring_slots, Stream stream) {
+                                  int ring_slots, Stream stream, bool apply_rope) {
     if (total_rows <= 0 || rings_dev == nullptr) return;
     const BatchCommitRings empty_rings{};
-    launch_fused_kv_norm_rope_store<true>(kv, k_norm_w, nullptr, nullptr, empty_rings, rings_dev,
-                                          total_rows, kv_heads, head_dim, rms_norm_eps, rope_theta,
-                                          nullptr, 0, ring_slots, stream);
+    if (apply_rope) {
+        launch_fused_kv_norm_rope_store<true, true>(kv, k_norm_w, nullptr, nullptr, empty_rings,
+                                                    rings_dev, total_rows, kv_heads, head_dim,
+                                                    rms_norm_eps, rope_theta, nullptr, 0,
+                                                    ring_slots, stream);
+    } else {
+        launch_fused_kv_norm_rope_store<true, false>(kv, k_norm_w, nullptr, nullptr, empty_rings,
+                                                     rings_dev, total_rows, kv_heads, head_dim,
+                                                     rms_norm_eps, rope_theta, nullptr, 0,
+                                                     ring_slots, stream);
+    }
 }
 
 void gather_pred_rows_bf16(const __nv_bfloat16* h, __nv_bfloat16* out, int num_slots,

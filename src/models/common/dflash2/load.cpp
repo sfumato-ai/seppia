@@ -394,34 +394,6 @@ weights::DenseFormat inspect_tensor_dense_format(const checkpoint::Bundle& bundl
     return float_target_fmt;
 }
 
-std::size_t estimate_non_codebook_vram_bytes(const Config& cfg,
-                                             const WeightFormatSpec& format_spec,
-                                             std::size_t kv_ring_bytes,
-                                             std::size_t scratch_bytes) {
-    auto mat_bytes = [](int rows, int cols, weights::DenseFormat fmt, int group_elems = 128) {
-        const DenseSliceBytes s = dense_slice_bytes(rows, cols, fmt, group_elems);
-        return math::align_up(s.data_bytes, 256) + math::align_up(s.scale_bytes, 256);
-    };
-    const int hidden = cfg.hidden_size;
-    const int inter = cfg.intermediate_size;
-    const int q_dim = cfg.q_dim();
-    const int kv_dim = cfg.kv_dim();
-    const int tap_cols = cfg.num_taps() * hidden;
-
-    std::size_t total = 2u * kv_ring_bytes + scratch_bytes;
-    total += mat_bytes(hidden, tap_cols, format_spec.fc);
-    total += mat_bytes(cfg.selector_rank, hidden, format_spec.selector_proj);
-    std::size_t per_layer = mat_bytes(q_dim + 2 * kv_dim, hidden, format_spec.qkv);
-    per_layer += mat_bytes(hidden, q_dim, format_spec.heavy, format_spec.heavy_group_elems);
-    per_layer += mat_bytes(2 * inter, hidden, format_spec.heavy, format_spec.heavy_group_elems);
-    per_layer += mat_bytes(hidden, inter, format_spec.heavy, format_spec.heavy_group_elems);
-    if (cfg.conv_kernel_size > 0) {
-        per_layer += 2u * mat_bytes(cfg.conv_proj_out(), hidden, format_spec.conv_proj);
-    }
-    total += static_cast<std::size_t>(cfg.num_layers) * per_layer;
-    return total;
-}
-
 std::size_t codebook_quant_stage_bytes(int rows, int cols, weights::DenseFormat fmt) {
     constexpr std::size_t k_align_bytes = 256;
     const std::size_t bf16_bytes =
@@ -578,7 +550,26 @@ DFlash2::DFlash2(const draft::Settings& settings, const gpu::Facts& facts, bool 
       vram_reserve_bytes_(settings.vram_reserve_bytes) {
     const std::filesystem::path ckpt_path = resolve_dflash2_path(settings, model_path);
     cfg_ = load_config(ckpt_path);
-    ring_slots_ = cfg_.effective_ring_slots(max_ctx_tokens);
+    const std::size_t avail_vram_bytes = vram::usable_bytes(-1, 0, 0);
+    full_ring_cap_ = default_full_ring_cap(avail_vram_bytes);
+    if (full_ring_cap_ > 0 && cfg_.has_full_attention_layer() && max_ctx_tokens > full_ring_cap_) {
+        perf::state().note("dflash2_full_ring_capped",
+                           "capped full-attention drafter ring to 16384 tokens on <48 GiB GPU");
+    }
+    ring_slots_ = cfg_.effective_ring_slots(max_ctx_tokens, full_ring_cap_);
+    layer_ring_slots_.resize(static_cast<std::size_t>(cfg_.num_layers));
+    layer_kv_bytes_.resize(static_cast<std::size_t>(cfg_.num_layers));
+    layer_kv_offset_.resize(static_cast<std::size_t>(cfg_.num_layers));
+    std::size_t kv_ring_running_bytes = 0;
+    for (int l = 0; l < cfg_.num_layers; ++l) {
+        const auto lu = static_cast<std::size_t>(l);
+        layer_ring_slots_[lu] = cfg_.effective_ring_slots_for(l, max_ctx_tokens, full_ring_cap_);
+        layer_kv_bytes_[lu] = static_cast<std::size_t>(layer_ring_slots_[lu]) *
+                              static_cast<std::size_t>(cfg_.kv_dim()) * sizeof(uint16_t);
+        layer_kv_offset_[lu] = kv_ring_running_bytes;
+        kv_ring_running_bytes += 2u * layer_kv_bytes_[lu];
+    }
+    kv_ring_bytes_ = kv_ring_running_bytes;
     max_tokens_ = (settings.max_tokens_explicit || settings.max_tokens != 7)
                       ? std::clamp(settings.max_tokens, 1, cfg_.num_draft_tokens())
                       : cfg_.num_draft_tokens();
@@ -715,10 +706,6 @@ DFlash2::DFlash2(const draft::Settings& settings, const gpu::Facts& facts, bool 
                      std::to_string(commit_ws >> 20) + " MiB > 128 MiB)");
     scratch_bytes_ = std::max(draft_ws, commit_ws);
 
-    const std::size_t layer_kv_bytes = static_cast<std::size_t>(ring_slots_) *
-                                       static_cast<std::size_t>(cfg_.kv_dim()) * sizeof(uint16_t);
-    kv_ring_bytes_ = static_cast<std::size_t>(cfg_.num_layers) * 2u * layer_kv_bytes;
-
     const weights::DenseFormat codebook_fmt =
         (weight_format_ == weights::DenseFormat::int4 && (cfg_.selector_rank % 128) == 0)
             ? weights::DenseFormat::int4
@@ -729,9 +716,10 @@ DFlash2::DFlash2(const draft::Settings& settings, const gpu::Facts& facts, bool 
         plan_codebook_layout(cfg_.vocab_size, cfg_.selector_rank, codebook_fmt);
     codebook_bytes_ = cb_layout.total_bytes;
 
-    const std::size_t avail_vram_bytes = vram::usable_bytes(-1, 0, 0);
     const std::size_t dflash_base_bytes =
-        estimate_non_codebook_vram_bytes(cfg_, format_spec, kv_ring_bytes_, scratch_bytes_);
+        estimate_dflash2_vram_bytes(cfg_, weight_format_, max_ctx_tokens, true, full_ring_cap_,
+                                    &format_spec) +
+        scratch_bytes_;
     const bool want_host_codebooks = should_use_host_codebooks(
         settings.host_codebooks, avail_vram_bytes, settings.vram_reserve_bytes, dflash_base_bytes,
         cb_layout.total_bytes);
@@ -1080,9 +1068,11 @@ DFlash2::DFlash2(const draft::Settings& settings, const gpu::Facts& facts, bool 
                 weight_format_, heap_, stage, uploader, stream);
         }
 
-        const std::size_t off = static_cast<std::size_t>(l) * 2u * layer_kv_bytes;
-        ly.k_ring = reinterpret_cast<__nv_bfloat16*>(kv_ring_base_ + off);
-        ly.v_ring = reinterpret_cast<__nv_bfloat16*>(kv_ring_base_ + off + layer_kv_bytes);
+        const auto lu = static_cast<std::size_t>(l);
+        ly.k_ring = reinterpret_cast<__nv_bfloat16*>(kv_ring_base_ + layer_kv_offset_[lu]);
+        ly.v_ring =
+            reinterpret_cast<__nv_bfloat16*>(kv_ring_base_ + layer_kv_offset_[lu] +
+                                             layer_kv_bytes_[lu]);
     }
 
     CUDA_CHECK(cudaMemsetAsync(kv_ring_base_, 0, kv_ring_bytes_, stream));

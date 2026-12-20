@@ -257,20 +257,6 @@ class LiveEngine final : public Engine {
                                       dflash2::is_dflash2_checkpoint(*draft_settings.weights_path);
         const draft::Kind drafter_kind =
             resolve_drafter_kind(resolved, *runtime_, shared_weights, draft_settings, has_dflash2_path);
-        if (resolved.options.overrides.draft.has_value()) {
-            draft_settings.weight_format = *resolved.options.overrides.draft;
-        } else if (drafter_kind == draft::Kind::dflash2 ||
-                   (drafter_kind == draft::Kind::hybrid && has_dflash2_path)) {
-            draft_settings.weight_format =
-                (resolved.profile.precision.dense == weights::DenseFormat::bf16)
-                    ? weights::DenseFormat::bf16
-                    : weights::DenseFormat::int8;
-        } else {
-            draft_settings.weight_format =
-                (resolved.profile.precision.dense == weights::DenseFormat::int8)
-                    ? weights::DenseFormat::int8
-                    : weights::DenseFormat::bf16;
-        }
         const int draft_ctx = plan.fitted_ctx_tokens;
         std::size_t draft_reserve_bytes = runtime_->finalize_reserve_bytes();
         if (!plan.cards.empty()) {
@@ -280,6 +266,46 @@ class LiveEngine final : public Engine {
             draft_reserve_bytes += runtime_->kv_bytes_for(draft_ctx);
         }
         draft_settings.vram_reserve_bytes = draft_reserve_bytes;
+
+        if (resolved.options.overrides.draft.has_value()) {
+            draft_settings.weight_format = *resolved.options.overrides.draft;
+            draft_settings.weight_format_explicit = true;
+        } else if (drafter_kind == draft::Kind::dflash2 ||
+                   (drafter_kind == draft::Kind::hybrid && has_dflash2_path)) {
+            weights::DenseFormat auto_fmt =
+                (resolved.profile.precision.dense == weights::DenseFormat::bf16)
+                    ? weights::DenseFormat::bf16
+                    : weights::DenseFormat::int8;
+            if (has_dflash2_path) {
+                try {
+                    const dflash2::Config dcfg = dflash2::load_config(*draft_settings.weights_path);
+                    const std::size_t avail_vram = vram::usable_bytes(-1, 0, 0);
+                    const int full_cap = dflash2::default_full_ring_cap(avail_vram);
+                    const bool host_cb = draft_settings.host_codebooks.value_or(false);
+                    const std::size_t bf16_bytes = dflash2::estimate_dflash2_vram_bytes(
+                        dcfg, weights::DenseFormat::bf16, draft_ctx, host_cb, full_cap);
+                    const std::size_t int8_bytes = dflash2::estimate_dflash2_vram_bytes(
+                        dcfg, weights::DenseFormat::int8, draft_ctx, host_cb, full_cap);
+                    const bool has_offloaded = runtime_->batch_spec().has_offloaded_experts;
+                    auto_fmt = dflash2::pick_auto_dflash2_format(
+                        avail_vram, draft_reserve_bytes, bf16_bytes, int8_bytes, has_offloaded);
+                    if (auto_fmt != weights::DenseFormat::bf16) {
+                        const std::string_view fn = weights::name_of(auto_fmt);
+                        const std::string note_msg =
+                            "auto-selected " + std::string(fn) + " drafter weights for VRAM budget";
+                        perf::state().note("dflash2_auto_quant", note_msg.c_str());
+                        log::info("dflash2: " + note_msg);
+                    }
+                } catch (...) {
+                }
+            }
+            draft_settings.weight_format = auto_fmt;
+        } else {
+            draft_settings.weight_format =
+                (resolved.profile.precision.dense == weights::DenseFormat::int8)
+                    ? weights::DenseFormat::int8
+                    : weights::DenseFormat::bf16;
+        }
         if (drafter_kind != draft::Kind::none) {
             log::progress("load", "done=0 total=0 label=" +
                                       std::string(draft::name_of(drafter_kind)) + " drafter");

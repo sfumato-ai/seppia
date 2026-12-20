@@ -263,10 +263,10 @@ __device__ __forceinline__ void q4_hot_tail_epilogue(
     float (&sm_vals)[4][8][k_q4_max_top_k], int32_t (&sm_ids)[4][8][k_q4_max_top_k],
     float* __restrict__ stage_vals, int32_t* __restrict__ stage_ids) {
     if (fast_1row) {
-        if (tid < m * k_q4_max_top_k) {
-            const int pm = tid >> 4;
-            const int pk = tid & 15;
-            if (pk >= 4 && pk < top_k) {
+        for (int idx = tid; idx < m * top_k; idx += 128) {
+            const int pm = idx / top_k;
+            const int pk = idx - pm * top_k;
+            if (pk >= 4) {
                 const std::size_t off =
                     (static_cast<std::size_t>(pm) * static_cast<std::size_t>(total_chunks) +
                      static_cast<std::size_t>(chunk)) *
@@ -298,18 +298,16 @@ __device__ __forceinline__ void q4_hot_tail_epilogue(
     }
     __syncthreads();
     pdl_launch_dependents();
-    if (tid < m * k_q4_max_top_k) {
-        const int pm = tid >> 4;
-        const int pk = tid & 15;
-        if (pk < top_k) {
-            const std::size_t off =
-                (static_cast<std::size_t>(pm) * static_cast<std::size_t>(total_chunks) +
-                 static_cast<std::size_t>(chunk)) *
-                    static_cast<std::size_t>(top_k) +
-                static_cast<std::size_t>(pk);
-            stage_vals[off] = sm_vals[0][pm][pk];
-            stage_ids[off] = sm_ids[0][pm][pk];
-        }
+    for (int idx = tid; idx < m * top_k; idx += 128) {
+        const int pm = idx / top_k;
+        const int pk = idx - pm * top_k;
+        const std::size_t off =
+            (static_cast<std::size_t>(pm) * static_cast<std::size_t>(total_chunks) +
+             static_cast<std::size_t>(chunk)) *
+                static_cast<std::size_t>(top_k) +
+            static_cast<std::size_t>(pk);
+        stage_vals[off] = sm_vals[0][pm][pk];
+        stage_ids[off] = sm_ids[0][pm][pk];
     }
 }
 

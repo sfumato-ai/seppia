@@ -174,6 +174,40 @@ constexpr const char* k_dense_large_dflash2_json = R"({
     "selector_top_k": 16
   }
 })";
+
+constexpr const char* k_mixed_ring_dflash2_json = R"({
+  "architectures": ["DFlash2DraftModel"],
+  "hidden_size": 3072,
+  "intermediate_size": 12288,
+  "num_hidden_layers": 5,
+  "num_attention_heads": 24,
+  "num_key_value_heads": 8,
+  "head_dim": 128,
+  "rms_norm_eps": 1e-05,
+  "rope_theta": 1000000.0,
+  "vocab_size": 262144,
+  "is_causal": false,
+  "sliding_window": 4096,
+  "use_sliding_window": true,
+  "layer_types": [
+    "sliding_attention",
+    "sliding_attention",
+    "sliding_attention",
+    "sliding_attention",
+    "full_attention"
+  ],
+  "no_rope_layers": [4],
+  "dflash_config": {
+    "block_size": 16,
+    "mask_token_id": 999,
+    "target_layer_ids": [0, 10, 19, 29, 39],
+    "conv_kernel_size": 4,
+    "conv_group_size": 16,
+    "selector_rank": 256,
+    "selector_top_k": 32,
+    "tap_mode": "block_readout"
+  }
+})";
 #endif
 
 struct CheckLog {
@@ -978,6 +1012,43 @@ void test_invariant3_resident_moe_slot_floors(CheckLog& log,
                                          p_hyb.cards[0].expert_slots_total) +
                           " < 200");
         }
+
+        test::TempDir df_tmp("rm_nc_dflash2");
+        test::write_text_file(df_tmp.child("config.json"), R"({
+          "architectures": ["DFlash2DraftModel"],
+          "hidden_size": 3072, "intermediate_size": 12288, "num_hidden_layers": 5,
+          "num_attention_heads": 24, "num_key_value_heads": 8, "head_dim": 128,
+          "vocab_size": 262144, "sliding_window": 4096, "use_sliding_window": true,
+          "layer_types": ["sliding_attention","sliding_attention","sliding_attention","sliding_attention","full_attention"],
+          "no_rope_layers": [4],
+          "dflash_config": {"block_size": 16, "mask_token_id": 999, "conv_kernel_size": 4,
+                            "conv_group_size": 16, "selector_rank": 256, "selector_top_k": 32,
+                            "tap_mode": "block_readout", "target_layer_ids": [0,10,19,29,39]}
+        })");
+        gpu::Profile prof_i4{};
+        prof_i4.precision.draft = weights::DenseFormat::int4;
+        const std::size_t df_i4_uva =
+            models::probe_external_drafter_bytes(df_tmp.path(), prof_i4, 0, true);
+        log.check(df_i4_uva >= 400 * k_mib && df_i4_uva <= 440 * k_mib, "inv3_nc_dflash2_probe",
+                  "probe_external_drafter_bytes int4+UVA=" + std::to_string(df_i4_uva / k_mib) +
+                      " MiB out of [400, 440] MiB");
+        gpu::ModelFootprint nc_df_fp = nc.footprint;
+        nc_df_fp.drafter_bytes = df_i4_uva;
+        for (std::string_view tier_name : {"24g_4090_sm89", "32g_5090_sm120"}) {
+            const std::array<gpu::DeviceSnapshot, 1> d{make_device(find_vram(tier_name))};
+            gpu::PlanRequest r_df = r_hyb;
+            r_df.has_drafter = true;
+            const auto p_df = gpu::plan_memory(d, h128, nc_df_fp, r_df);
+            log.check(p_df.is_feasible, "inv3_nc_dflash2_floor",
+                      "nc_mxfp4 + DFlash2 int4+UVA infeasible on " + std::string(tier_name));
+            if (p_df.is_feasible) {
+                const double floor_slots = (tier_name == "32g_5090_sm120") ? 180.0 : 100.0;
+                log.check(avg_resident_slots(p_df) >= floor_slots, "inv3_nc_dflash2_floor",
+                          "nc_mxfp4 + DFlash2 int4+UVA on " + std::string(tier_name) +
+                              " avg_resident=" + std::to_string(avg_resident_slots(p_df)) +
+                              " < " + std::to_string(floor_slots));
+            }
+        }
     }
 }
 
@@ -1003,10 +1074,11 @@ void test_invariant4_dflash2_workspace_cap(CheckLog& log) {
     const auto* aligned_ptr = reinterpret_cast<const void*>(std::uintptr_t{0x1000});
     static constexpr int32_t k_sentinel_row = 0;
 
-    const std::array<std::pair<std::string_view, Config>, 3> cfgs{{
+    const std::array<std::pair<std::string_view, Config>, 4> cfgs{{
         {"qwen4_dflash2", parse_config_json(k_qwen4_dflash2_json)},
         {"inkling_dflash2", parse_config_json(k_inkling_dflash2_json)},
         {"dense_large_dflash2", parse_config_json(k_dense_large_dflash2_json)},
+        {"mixed_ring_dflash2", parse_config_json(k_mixed_ring_dflash2_json)},
     }};
     const std::array<weights::DenseFormat, 5> draft_fmts{
         weights::DenseFormat::bf16,

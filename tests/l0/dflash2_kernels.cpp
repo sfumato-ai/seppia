@@ -1812,6 +1812,331 @@ void test_selector_tree_suffix_hint_graft(GpuContext& ctx) {
     }
 }
 
+void test_nope_and_mixed_rings(GpuContext& ctx) {
+    Rng rng(9101);
+    constexpr int k_blk = 4;
+    constexpr int k_qh = 4;
+    constexpr int k_kvh = 2;
+    constexpr int k_hd = 128;
+    constexpr int k_qd = k_qh * k_hd;
+    constexpr int k_kvd = k_kvh * k_hd;
+    constexpr int k_qkv_stride = k_qd + 2 * k_kvd;
+    constexpr float k_eps = 1e-5f;
+    constexpr float k_theta = 1000000.0f;
+    constexpr int64_t k_pos = 137;
+
+    const auto qkv_f = randn_bf16(rng, k_blk * k_qkv_stride, 0.5);
+    const auto qnw_f = randn_bf16(rng, k_hd, 1.0);
+    const auto knw_f = randn_bf16(rng, k_hd, 1.0);
+    DeviceArray<uint16_t> qkv_d(to_bf16(qkv_f)), qnw_d(to_bf16(qnw_f)), knw_d(to_bf16(knw_f));
+    DeviceArray<uint16_t> q_nope_d(k_blk * k_qd), k_nope_d(k_blk * k_kvd), v_nope_d(k_blk * k_kvd);
+    DeviceArray<uint16_t> q_rope_d(k_blk * k_qd), k_rope_d(k_blk * k_kvd), v_rope_d(k_blk * k_kvd);
+
+    dflash2::kernels::fused_qkv_norm_rope(bf16_c(qkv_d), bf16_c(qnw_d), bf16_c(knw_d),
+                                          bf16_m(q_nope_d), bf16_m(k_nope_d), bf16_m(v_nope_d),
+                                          k_blk, k_qh, k_kvh, k_hd, k_eps, k_theta, nullptr, k_pos,
+                                          ctx.stream.get(), 1, nullptr, false);
+    dflash2::kernels::fused_qkv_norm_rope(bf16_c(qkv_d), bf16_c(qnw_d), bf16_c(knw_d),
+                                          bf16_m(q_rope_d), bf16_m(k_rope_d), bf16_m(v_rope_d),
+                                          k_blk, k_qh, k_kvh, k_hd, k_eps, k_theta, nullptr, k_pos,
+                                          ctx.stream.get(), 1, nullptr, true);
+    ctx.sync();
+
+    const auto q_nope_h = bf16_download(q_nope_d);
+    const auto k_nope_h = bf16_download(k_nope_d);
+    const auto q_rope_h = bf16_download(q_rope_d);
+    double max_rope_diff = 0.0;
+    for (std::size_t i = 0; i < q_nope_h.size(); ++i) {
+        max_rope_diff = std::max(max_rope_diff, std::fabs(static_cast<double>(q_nope_h[i]) -
+                                                          static_cast<double>(q_rope_h[i])));
+    }
+    SEPPIA_TEST_CHECK(max_rope_diff > 0.1);
+
+    std::vector<double> q_ref(static_cast<std::size_t>(k_blk) * k_qd, 0.0);
+    std::vector<double> k_ref(static_cast<std::size_t>(k_blk) * k_kvd, 0.0);
+    for (int t = 0; t < k_blk; ++t) {
+        for (int h = 0; h < k_qh; ++h) {
+            double ss = 0.0;
+            for (int d = 0; d < k_hd; ++d) {
+                const double x = qkv_f[static_cast<std::size_t>(t) * k_qkv_stride + h * k_hd + d];
+                ss += x * x;
+            }
+            const double inv = 1.0 / std::sqrt(ss / k_hd + k_eps);
+            for (int d = 0; d < k_hd; ++d) {
+                const double x = qkv_f[static_cast<std::size_t>(t) * k_qkv_stride + h * k_hd + d];
+                q_ref[static_cast<std::size_t>(t) * k_qd + h * k_hd + d] =
+                    x * inv * static_cast<double>(qnw_f[static_cast<std::size_t>(d)]);
+            }
+        }
+        for (int h = 0; h < k_kvh; ++h) {
+            double ss = 0.0;
+            for (int d = 0; d < k_hd; ++d) {
+                const double x =
+                    qkv_f[static_cast<std::size_t>(t) * k_qkv_stride + k_qd + h * k_hd + d];
+                ss += x * x;
+            }
+            const double inv = 1.0 / std::sqrt(ss / k_hd + k_eps);
+            for (int d = 0; d < k_hd; ++d) {
+                const double x =
+                    qkv_f[static_cast<std::size_t>(t) * k_qkv_stride + k_qd + h * k_hd + d];
+                k_ref[static_cast<std::size_t>(t) * k_kvd + h * k_hd + d] =
+                    x * inv * static_cast<double>(knw_f[static_cast<std::size_t>(d)]);
+            }
+        }
+    }
+    SEPPIA_TEST_CHECK((OracleCheck{"dflash2_qkv_nope_q", 1e-2, 1e-2, 1.0})(q_nope_h, q_ref));
+    SEPPIA_TEST_CHECK((OracleCheck{"dflash2_qkv_nope_k", 1e-2, 1e-2, 1.0})(k_nope_h, k_ref));
+
+    std::vector<float> kv_f(static_cast<std::size_t>(k_blk) * 2 * k_kvd);
+    for (int t = 0; t < k_blk; ++t) {
+        std::copy_n(qkv_f.begin() + static_cast<std::ptrdiff_t>(t * k_qkv_stride + k_qd),
+                    2 * k_kvd, kv_f.begin() + static_cast<std::ptrdiff_t>(t * 2 * k_kvd));
+    }
+    DeviceArray<uint16_t> kv_d(to_bf16(kv_f));
+    constexpr int k_ring_slots = 64;
+    DeviceArray<uint16_t> kr_d(k_ring_slots * k_kvd), vr_d(k_ring_slots * k_kvd);
+    dflash2::kernels::fused_kv_norm_rope_store(bf16_c(kv_d), bf16_c(knw_d), bf16_m(kr_d),
+                                               bf16_m(vr_d), k_blk, k_kvh, k_hd, k_eps, k_theta,
+                                               nullptr, k_pos, k_ring_slots, ctx.stream.get(),
+                                               false);
+    ctx.sync();
+    const auto kr_h = bf16_download(kr_d);
+    for (int t = 0; t < k_blk; ++t) {
+        const int slot = static_cast<int>((k_pos + t) % k_ring_slots);
+        std::vector<float> got(kr_h.begin() + static_cast<std::ptrdiff_t>(slot * k_kvd),
+                               kr_h.begin() + static_cast<std::ptrdiff_t>((slot + 1) * k_kvd));
+        std::vector<double> want(k_ref.begin() + static_cast<std::ptrdiff_t>(t * k_kvd),
+                                 k_ref.begin() + static_cast<std::ptrdiff_t>((t + 1) * k_kvd));
+        SEPPIA_TEST_CHECK((OracleCheck{"dflash2_kv_store_nope", 1e-2, 1e-2, 1.0})(got, want));
+    }
+
+    constexpr int64_t k_prefix = 5000;
+    constexpr int k_swa_ring = 4096;
+    constexpr int k_full_ring = 8192;
+    const int bs = 4, qh = 4, kvh = 2, hd = 128, qd = qh * hd, kvd = kvh * hd;
+    std::vector<float> q_one(static_cast<std::size_t>(bs) * qd, 0.0f);
+    std::vector<float> kb_zero(static_cast<std::size_t>(bs) * kvd, 0.0f);
+    std::vector<float> vb_zero(static_cast<std::size_t>(bs) * kvd, 0.0f);
+    for (int i = 0; i < bs * qd; ++i) q_one[static_cast<std::size_t>(i)] = 1.0f;
+
+    std::vector<float> kr_full(static_cast<std::size_t>(k_full_ring) * kvd, 0.0f);
+    std::vector<float> vr_full(static_cast<std::size_t>(k_full_ring) * kvd, 0.0f);
+    for (int d = 0; d < kvd; ++d) {
+        kr_full[static_cast<std::size_t>(100) * kvd + d] = 4.0f;
+        vr_full[static_cast<std::size_t>(100) * kvd + d] = 7.0f;
+    }
+    std::vector<float> kr_swa(static_cast<std::size_t>(k_swa_ring) * kvd, 0.0f);
+    std::vector<float> vr_swa(static_cast<std::size_t>(k_swa_ring) * kvd, 0.0f);
+    for (int d = 0; d < kvd; ++d) {
+        kr_swa[static_cast<std::size_t>(100) * kvd + d] = 4.0f;
+        vr_swa[static_cast<std::size_t>(100) * kvd + d] = 7.0f;
+    }
+    DeviceArray<uint16_t> q_d(to_bf16(q_one)), kb_d(to_bf16(kb_zero)), vb_d(to_bf16(vb_zero));
+    DeviceArray<uint16_t> krf_d(to_bf16(kr_full)), vrf_d(to_bf16(vr_full));
+    DeviceArray<uint16_t> krs_d(to_bf16(kr_swa)), vrs_d(to_bf16(vr_swa));
+    DeviceArray<uint16_t> out_full_d(bs * qd), out_swa_d(bs * qd);
+    const std::size_t ws_b = dflash2::kernels::block_attention_scratch_bytes(bs, qh, kvh, hd);
+    DeviceArray<float> ws_d(std::max<std::size_t>(ws_b / sizeof(float), 1u));
+
+    dflash2::kernels::block_attention(bf16_c(q_d), bf16_c(kb_d), bf16_c(vb_d), bf16_c(krf_d),
+                                      bf16_c(vrf_d), bf16_m(out_full_d), bs, qh, kvh, hd, nullptr,
+                                      k_prefix, k_full_ring, 0, false, ctx.stream.get(), ws_d.get(),
+                                      ws_b);
+    dflash2::kernels::block_attention(bf16_c(q_d), bf16_c(kb_d), bf16_c(vb_d), bf16_c(krf_d),
+                                      bf16_c(vrf_d), bf16_m(out_swa_d), bs, qh, kvh, hd, nullptr,
+                                      k_prefix, k_full_ring, k_swa_ring, false, ctx.stream.get(),
+                                      ws_d.get(), ws_b);
+    ctx.sync();
+    const auto out_full_h = bf16_download(out_full_d);
+    const auto out_swa_h = bf16_download(out_swa_d);
+    SEPPIA_TEST_CHECK(out_full_h[0] > 6.5f);
+    SEPPIA_TEST_CHECK(out_swa_h[0] < 0.05f);
+    (void)krs_d;
+    (void)vrs_d;
+}
+
+void test_grouped_conv_k4_3072(GpuContext& ctx) {
+    Rng rng(9102);
+    const int tokens = 16, hidden = 3072, block_size = 16, taps = 4, group_size = 16;
+    const int ng = hidden / group_size, delta_stride = 2 * taps * ng;
+
+    const auto x_f = randn_bf16(rng, tokens * hidden, 0.35);
+    const auto d_f = randn_bf16(rng, tokens * delta_stride, 0.2);
+    const auto b_f = randn_bf16(rng, 2 * taps * hidden, 0.35);
+    const auto res_f = randn_bf16(rng, tokens * hidden, 0.35);
+    const auto nw_f = randn_bf16(rng, hidden, 1.0);
+    constexpr float k_eps = 1e-5f;
+
+    DeviceArray<uint16_t> x_d(to_bf16(x_f)), d_d(to_bf16(d_f)), b_d(to_bf16(b_f));
+    DeviceArray<uint16_t> nw_d(to_bf16(nw_f)), res_d(to_bf16(res_f));
+    DeviceArray<uint16_t> out_d(tokens * hidden), h_out_d(tokens * hidden);
+
+    dflash2::kernels::grouped_conv(bf16_c(x_d), bf16_c(d_d), bf16_c(b_d), bf16_m(out_d), tokens,
+                                   hidden, block_size, taps, group_size, delta_stride, 0, false,
+                                   ctx.stream.get());
+    dflash2::kernels::grouped_conv_add_norm(
+        bf16_c(x_d), bf16_c(d_d), bf16_c(b_d) + static_cast<std::size_t>(taps) * hidden,
+        bf16_c(nw_d), bf16_m(res_d), bf16_m(h_out_d), tokens, hidden, block_size, taps, group_size,
+        delta_stride, taps * ng, k_eps, ctx.stream.get());
+    ctx.sync();
+
+    const auto ref0 = grouped_conv_ref(
+        to_f64(x_f), to_f64(d_f),
+        to_f64(std::vector<float>(b_f.begin(), b_f.begin() + taps * hidden)), tokens, hidden,
+        block_size, taps, group_size, delta_stride, 0);
+    SEPPIA_TEST_CHECK(
+        (OracleCheck{"dflash2_grouped_conv_k4_3072", 1.5e-2, 1.5e-2, 1.0})(bf16_download(out_d),
+                                                                           ref0));
+
+    auto ref1 = grouped_conv_ref(
+        to_f64(x_f), to_f64(d_f),
+        to_f64(std::vector<float>(b_f.begin() + taps * hidden, b_f.end())), tokens, hidden,
+        block_size, taps, group_size, delta_stride, taps * ng);
+    std::vector<double> h_ref(static_cast<std::size_t>(tokens) * hidden, 0.0);
+    for (int t = 0; t < tokens; ++t) {
+        double ss = 0.0;
+        for (int c = 0; c < hidden; ++c) {
+            const std::size_t idx = static_cast<std::size_t>(t) * hidden + c;
+            ref1[idx] += static_cast<double>(res_f[idx]);
+            ss += ref1[idx] * ref1[idx];
+        }
+        const double inv = 1.0 / std::sqrt(ss / hidden + k_eps);
+        for (int c = 0; c < hidden; ++c) {
+            const std::size_t idx = static_cast<std::size_t>(t) * hidden + c;
+            h_ref[idx] = ref1[idx] * inv * static_cast<double>(nw_f[static_cast<std::size_t>(c)]);
+        }
+    }
+    SEPPIA_TEST_CHECK((OracleCheck{"dflash2_grouped_conv_add_norm_k4_3072", 2e-2, 2e-2, 1.0})(
+        bf16_download(h_out_d), h_ref));
+}
+
+void test_gemv_topk_3072_and_q4_top32(GpuContext& ctx) {
+    Rng rng(9103);
+    constexpr int k_cols = 3072;
+    constexpr int k_vocab = 2048;
+    constexpr int k_m = 8;
+    constexpr int k_top_k = 32;
+
+    const auto x_f = randn_bf16(rng, k_m * k_cols, 0.25);
+    const auto w_f = randn_bf16(rng, k_vocab * k_cols, 0.25);
+    DeviceArray<uint16_t> x_d(to_bf16(x_f)), w_bf16_d(to_bf16(w_f));
+    const auto ref_logits = ref_gemv(x_f, to_f64(w_f), k_m, k_vocab, k_cols);
+
+    const gpu::Paths paths{};
+    const int n_blocks = seppia::kernels::dense::gemv_topk_blocks(k_vocab);
+    DeviceArray<float> stage_vals_d(static_cast<std::size_t>(k_m) * n_blocks * k_top_k);
+    DeviceArray<int32_t> stage_ids_d(static_cast<std::size_t>(k_m) * n_blocks * k_top_k);
+    DeviceArray<int32_t> out_ids_d(k_m * k_top_k);
+    DeviceArray<float> out_vals_d(k_m * k_top_k);
+
+    for (weights::DenseFormat fmt :
+         {weights::DenseFormat::bf16, weights::DenseFormat::int8, weights::DenseFormat::fp8}) {
+        if (fmt == weights::DenseFormat::fp8 && !ctx.facts.has_fp8) continue;
+        DeviceArray<uint8_t> q_d(static_cast<std::size_t>(k_vocab) * k_cols);
+        DeviceArray<float> s_d(k_vocab);
+        weights::Dense w_desc{};
+        w_desc.rows = k_vocab;
+        w_desc.cols = k_cols;
+        w_desc.format = fmt;
+        if (fmt == weights::DenseFormat::bf16) {
+            w_desc.data = w_bf16_d.get();
+        } else if (fmt == weights::DenseFormat::int8) {
+            seppia::kernels::dense::quantize_int8_rows(w_bf16_d.get(), k_vocab, k_cols, q_d.get(),
+                                                       s_d.get(), ctx.stream.get());
+            w_desc.data = q_d.get();
+            w_desc.scales = s_d.get();
+        } else {
+            seppia::kernels::dense::quantize_fp8_rows(w_bf16_d.get(), k_vocab, k_cols, q_d.get(),
+                                                      s_d.get(), ctx.stream.get());
+            w_desc.data = q_d.get();
+            w_desc.scales = s_d.get();
+        }
+        std::vector<double> fmt_ref_logits = ref_logits;
+        if (fmt != weights::DenseFormat::bf16) {
+            DeviceArray<uint16_t> w_deq(static_cast<std::size_t>(k_vocab) * k_cols);
+            seppia::kernels::dense::dequant_rows(w_desc, w_deq.get(), ctx.stream.get());
+            ctx.sync();
+            fmt_ref_logits = ref_gemv(x_f, to_f64(bf16_download(w_deq)), k_m, k_vocab, k_cols);
+        }
+        seppia::kernels::dense::gemv_topk(bf16_c(x_d), k_m, k_cols, w_desc, k_vocab, k_top_k,
+                                          stage_vals_d.get(), stage_ids_d.get(), ctx.facts, paths,
+                                          ctx.stream.get());
+        dflash2::kernels::topk_merge(stage_vals_d.get(), stage_ids_d.get(), k_m, n_blocks, k_top_k,
+                                     1.0f, 0.0f, out_ids_d.get(), out_vals_d.get(),
+                                     ctx.stream.get(), nullptr);
+        ctx.sync();
+        const auto got_ids = out_ids_d.download();
+        const auto got_vals = out_vals_d.download();
+        for (int mi = 0; mi < k_m; ++mi) {
+            std::vector<int> order(k_vocab);
+            std::iota(order.begin(), order.end(), 0);
+            std::partial_sort(order.begin(), order.begin() + k_top_k, order.end(),
+                              [&](int a, int b) {
+                                  const double va =
+                                      fmt_ref_logits[static_cast<std::size_t>(mi) * k_vocab + a];
+                                  const double vb =
+                                      fmt_ref_logits[static_cast<std::size_t>(mi) * k_vocab + b];
+                                  return va != vb ? va > vb : a < b;
+                              });
+            SEPPIA_TEST_EQ(got_ids[static_cast<std::size_t>(mi) * k_top_k], order[0]);
+            for (int k = 1; k < k_top_k; ++k) {
+                SEPPIA_TEST_CHECK(got_vals[static_cast<std::size_t>(mi) * k_top_k + k - 1] >=
+                                  got_vals[static_cast<std::size_t>(mi) * k_top_k + k] - 1e-5f);
+            }
+        }
+    }
+
+    for (int hot_count : {32, 600}) {
+        const int prefix_vocab = k_vocab - hot_count;
+        const std::size_t q4_bytes = dflash2::q4_lm_head_bytes(prefix_vocab, k_cols);
+        DeviceArray<uint8_t> q4_tiles_d(q4_bytes);
+        weights::Dense hot_w{w_bf16_d.get(), nullptr, nullptr, nullptr, k_vocab, k_cols, 0,
+                             weights::DenseFormat::bf16};
+        dflash2::kernels::repack_to_q4_tiles(hot_w, prefix_vocab, q4_tiles_d.get(),
+                                             ctx.stream.get());
+        const int n_q4_blocks = dflash2::q4_topk_blocks(prefix_vocab);
+        const int n_hot_blocks = dflash2::q4_hot_tail_blocks(hot_count);
+        const int total_chunks = n_q4_blocks + n_hot_blocks;
+        DeviceArray<int32_t> q8_qs_d(static_cast<std::size_t>(k_m) * (k_cols >> 5) * 8u);
+        DeviceArray<float> q8_d_d(static_cast<std::size_t>(k_m) * (k_cols >> 5));
+        DeviceArray<float> sv_d(static_cast<std::size_t>(k_m) * total_chunks * k_top_k);
+        DeviceArray<int32_t> si_d(static_cast<std::size_t>(k_m) * total_chunks * k_top_k);
+
+        dflash2::kernels::q4_lm_head_topk(bf16_c(x_d), k_m, k_cols, q4_tiles_d.get(), prefix_vocab,
+                                          hot_w, k_vocab, k_top_k, q8_qs_d.get(), q8_d_d.get(),
+                                          sv_d.get(), si_d.get(), ctx.stream.get());
+        dflash2::kernels::topk_merge(sv_d.get(), si_d.get(), k_m, total_chunks, k_top_k, 1.0f, 0.0f,
+                                     out_ids_d.get(), out_vals_d.get(), ctx.stream.get(), nullptr);
+        ctx.sync();
+        const auto got_ids = out_ids_d.download();
+        const auto got_vals = out_vals_d.download();
+        for (int mi = 0; mi < k_m; ++mi) {
+            std::vector<int> order(k_vocab);
+            std::iota(order.begin(), order.end(), 0);
+            std::partial_sort(order.begin(), order.begin() + 5, order.end(), [&](int a, int b) {
+                return ref_logits[static_cast<std::size_t>(mi) * k_vocab + a] >
+                       ref_logits[static_cast<std::size_t>(mi) * k_vocab + b];
+            });
+            bool top1_in_top3 = false;
+            for (int k = 0; k < 3; ++k) {
+                if (got_ids[static_cast<std::size_t>(mi) * k_top_k + k] == order[0]) {
+                    top1_in_top3 = true;
+                }
+            }
+            SEPPIA_TEST_CHECK(top1_in_top3);
+            for (int k = 0; k < k_top_k; ++k) {
+                const int32_t id = got_ids[static_cast<std::size_t>(mi) * k_top_k + k];
+                SEPPIA_TEST_CHECK(id >= 0 && id < k_vocab);
+                SEPPIA_TEST_CHECK(std::isfinite(got_vals[static_cast<std::size_t>(mi) * k_top_k + k]));
+                if (k > 0) {
+                    SEPPIA_TEST_CHECK(got_vals[static_cast<std::size_t>(mi) * k_top_k + k - 1] >=
+                                      got_vals[static_cast<std::size_t>(mi) * k_top_k + k] - 1e-5f);
+                }
+            }
+        }
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -1842,5 +2167,8 @@ int main() {
         test_selector_tree_suffix_hint_graft(ctx);
         test_fused_norm_rope_and_conv(ctx);
         test_adversarial_sentinel_guards(ctx);
+        test_nope_and_mixed_rings(ctx);
+        test_grouped_conv_k4_3072(ctx);
+        test_gemv_topk_3072_and_q4_top32(ctx);
     });
 }
