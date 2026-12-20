@@ -647,11 +647,29 @@ std::string Metrics::render_prometheus(const ModelRouter* router,
     append_header(out, "seppia_batch_size_current", "Current decode batch size per model.", "gauge");
     append_header(out, "seppia_batch_size_max", "Configured maximum decode batch size per model.",
                   "gauge");
+    append_header(out, "seppia_live_prefill_tok_s",
+                  "Live rolling-window prefill throughput in tokens per second.", "gauge");
+    append_header(out, "seppia_live_decode_tok_s",
+                  "Live rolling-window decode throughput in tokens per second.", "gauge");
+    append_header(out, "seppia_moe_cache_slots_live",
+                  "Currently mapped MoE VRAM cache slots per model.", "gauge");
+    append_header(out, "seppia_moe_cache_slots_max",
+                  "Maximum MoE VRAM cache slots per model.", "gauge");
+    append_header(out, "seppia_kv_mapped_pages",
+                  "Currently VMM-mapped KV cache pages per model.", "gauge");
+    append_header(out, "seppia_kv_reserved_pages",
+                  "Reserved virtual address KV cache pages per model.", "gauge");
     for (const ModelSnapshot& s : snaps) {
         const std::string m = escape_label(s.id);
         ModelCounters* c = find_or_fallback(s.id);
         const int bcur = s.live.has_value() ? s.live->batch_size_current : s.queue.running;
         const int bmax = s.live.has_value() ? std::max(1, s.live->batch_size_max) : 1;
+        const double live_pf = s.live.has_value() ? s.live->live_prefill_tok_s : 0.0;
+        const double live_dec = s.live.has_value() ? s.live->live_decode_tok_s : 0.0;
+        const int moe_live = s.live.has_value() ? s.live->moe_cache_live_slots : 0;
+        const int moe_max = s.live.has_value() ? s.live->moe_cache_max_slots : 0;
+        const int kv_mapped = s.live.has_value() ? s.live->kv_mapped_pages : 0;
+        const int kv_reserved = s.live.has_value() ? s.live->kv_reserved_pages : 0;
         out += "seppia_requests_running{model=\"" + m + "\"} " + std::to_string(s.queue.running) +
                "\nseppia_requests_waiting{model=\"" + m + "\"} " + std::to_string(s.queue.waiting) +
                "\nseppia_requests_running_peak{model=\"" + m + "\"} " +
@@ -659,7 +677,16 @@ std::string Metrics::render_prometheus(const ModelRouter* router,
                "\nseppia_requests_waiting_peak{model=\"" + m + "\"} " +
                std::to_string(c->waiting_peak.load(std::memory_order_relaxed)) +
                "\nseppia_batch_size_current{model=\"" + m + "\"} " + std::to_string(bcur) +
-               "\nseppia_batch_size_max{model=\"" + m + "\"} " + std::to_string(bmax) + "\n";
+               "\nseppia_batch_size_max{model=\"" + m + "\"} " + std::to_string(bmax) +
+               "\nseppia_live_prefill_tok_s{model=\"" + m + "\"} ";
+        append_fmt(out, "%.3f", live_pf);
+        out += "\nseppia_live_decode_tok_s{model=\"" + m + "\"} ";
+        append_fmt(out, "%.3f", live_dec);
+        out += "\nseppia_moe_cache_slots_live{model=\"" + m + "\"} " + std::to_string(moe_live) +
+               "\nseppia_moe_cache_slots_max{model=\"" + m + "\"} " + std::to_string(moe_max) +
+               "\nseppia_kv_mapped_pages{model=\"" + m + "\"} " + std::to_string(kv_mapped) +
+               "\nseppia_kv_reserved_pages{model=\"" + m + "\"} " + std::to_string(kv_reserved) +
+               "\n";
     }
 
     render_kv_metrics(out, snaps);

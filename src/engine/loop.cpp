@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cstring>
 #include <limits>
 #include <stdexcept>
@@ -15,7 +16,9 @@
 namespace seppia::engine {
 namespace {
 
-constexpr int k_interleave_high_decode_slots = 16;
+constexpr double k_mixed_decode_to_prefill_ratio = 1.0;
+constexpr double k_max_decode_credit_ms = 250.0;
+constexpr double k_min_credit_eps_ms = 1e-6;
 
 KvPoolConfig make_pool_config(const models::BatchSpec& spec, kv::Format kv_fmt,
                               tier::CacheIsolation isolation) noexcept {
@@ -176,21 +179,59 @@ void Loop::clear_caches(tier::TierMask mask) {
 
 LoopStats Loop::stats() const {
     const KvPoolStats ks = kv_pool_.stats();
+    const int active_slots = active_request_count_.load(std::memory_order_acquire);
+    const double live_pf =
+        active_slots > 0
+            ? std::bit_cast<double>(live_prefill_tok_s_bits_.load(std::memory_order_acquire))
+            : 0.0;
+    const double live_dec =
+        active_slots > 0
+            ? std::bit_cast<double>(live_decode_tok_s_bits_.load(std::memory_order_acquire))
+            : 0.0;
     return LoopStats{
-        active_request_count_.load(std::memory_order_relaxed),
+        active_slots,
         ks.max_slots,
         used_ctx_tokens_.load(std::memory_order_relaxed),
         ks.preemptions,
         ks,
         moe_cache_live_slots_.load(std::memory_order_acquire),
         moe_cache_max_slots_.load(std::memory_order_acquire),
+        live_pf,
+        live_dec,
+        static_cast<std::size_t>(kv_vmm_committed_bytes_.load(std::memory_order_acquire)),
+        static_cast<std::size_t>(kv_vmm_reserved_bytes_.load(std::memory_order_acquire)),
     };
+}
+
+void Loop::publish_live_prefill(int64_t now_ns, int tokens, double dur_s) noexcept {
+    const double rate = prefill_rate_window_.record(now_ns, tokens, dur_s);
+    live_prefill_tok_s_bits_.store(std::bit_cast<uint64_t>(rate), std::memory_order_release);
+}
+
+void Loop::publish_live_decode(int64_t now_ns, int tokens, double dur_s) noexcept {
+    const double rate = decode_rate_window_.record(now_ns, tokens, dur_s);
+    live_decode_tok_s_bits_.store(std::bit_cast<uint64_t>(rate), std::memory_order_release);
+}
+
+void Loop::clear_live_prefill() noexcept {
+    prefill_rate_window_.clear();
+    live_prefill_tok_s_bits_.store(0, std::memory_order_release);
+}
+
+void Loop::clear_live_decode() noexcept {
+    decode_rate_window_.clear();
+    live_decode_tok_s_bits_.store(0, std::memory_order_release);
 }
 
 void Loop::refresh_elastic_cache_gauges() noexcept {
     const models::ElasticCacheState ecs = runtime_.elastic_cache_state();
     moe_cache_live_slots_.store(ecs.live_slots, std::memory_order_release);
     moe_cache_max_slots_.store(ecs.max_slots, std::memory_order_release);
+    const models::KvMemoryStats km = runtime_.kv_memory_stats();
+    kv_vmm_committed_bytes_.store(static_cast<uint64_t>(km.committed_bytes),
+                                  std::memory_order_release);
+    kv_vmm_reserved_bytes_.store(static_cast<uint64_t>(km.reserved_bytes),
+                                 std::memory_order_release);
 }
 
 int Loop::sync_shrink_kv_pages(int desired_pages) {
@@ -1172,9 +1213,13 @@ void Loop::step_prefill(ActiveReq& ar) {
             .wants_logits = split.is_final,
         },
         drafter_);
-    const double dt_s = std::chrono::duration<double>(now() - t0).count();
+    const auto t1 = now();
+    const double dt_s = std::chrono::duration<double>(t1 - t0).count();
     if (dt_s > 0.0 && pre.processed_tokens > 0) {
         measured_prefill_tok_s_ = static_cast<double>(pre.processed_tokens) / dt_s;
+        const int64_t now_ns =
+            std::chrono::duration_cast<std::chrono::nanoseconds>(t1.time_since_epoch()).count();
+        publish_live_prefill(now_ns, pre.processed_tokens, dt_s);
     }
 
     finish_prefill_slot(ar, split, pre, true);
@@ -1307,13 +1352,17 @@ void Loop::step_prefill_batch(std::size_t leader_idx, int decode_count) {
 
     const auto t0 = now();
     const std::vector<models::PrefillResult> results = runtime_.prefill_batch(reqs, drafter_);
-    const double dt_s = std::chrono::duration<double>(now() - t0).count();
+    const auto t1 = now();
+    const double dt_s = std::chrono::duration<double>(t1 - t0).count();
     SEPPIA_CHECK(results.size() == packed.size(),
                  "engine::Loop::step_prefill_batch: result count mismatch");
     int total_processed = 0;
     for (const models::PrefillResult& res : results) total_processed += res.processed_tokens;
     if (dt_s > 0.0 && total_processed > 0) {
         measured_prefill_tok_s_ = static_cast<double>(total_processed) / dt_s;
+        const int64_t now_ns =
+            std::chrono::duration_cast<std::chrono::nanoseconds>(t1.time_since_epoch()).count();
+        publish_live_prefill(now_ns, total_processed, dt_s);
     }
 
     for (std::size_t i = 0; i < packed.size(); ++i) {
@@ -1449,28 +1498,44 @@ void Loop::worker_tick() {
         }
     }
 
-    if (decode_count == 0) burst_idle_ = true;
+    if (prefill_count == 0) clear_live_prefill();
+    if (decode_count == 0) {
+        clear_live_decode();
+        burst_idle_ = true;
+    }
+    if (decode_count == 0 || prefill_count == 0) decode_credit_ms_ = 0.0;
+
     const bool drain_prefill_burst =
         burst_idle_ && prefill_count > 0 &&
         (decode_count == 0 || min_prefill_rem <= cfg_.prefill_chunk_tokens);
-    const int decode_ratio = decode_count >= k_interleave_high_decode_slots ? 2 : 1;
     if (prefill_idx < active_.size() &&
-        (decode_count == 0 || drain_prefill_burst || prefill_chunks_since_decode_ == 0)) {
+        (decode_count == 0 || drain_prefill_burst || decode_credit_ms_ <= 0.0)) {
+        const auto t0 = now();
         if (prefill_count >= 2 && batch_spec_.supports_packed_prefill()) {
             step_prefill_batch(prefill_idx, decode_count);
         } else {
             step_prefill(*active_[prefill_idx]);
         }
-        if (decode_count > 0) ++prefill_chunks_since_decode_;
+        if (decode_count > 0) {
+            const double dt_ms =
+                std::chrono::duration<double, std::milli>(now() - t0).count();
+            decode_credit_ms_ = std::min(
+                k_max_decode_credit_ms,
+                decode_credit_ms_ +
+                    std::max(dt_ms, k_min_credit_eps_ms) * k_mixed_decode_to_prefill_ratio);
+        }
         return;
     }
     burst_idle_ = false;
     if (decode_count > 0) {
-        for (int d = 0; d < decode_ratio; ++d) {
-            step_batched_decode();
-            if (active_.empty()) break;
+        const auto t0 = now();
+        step_batched_decode();
+        if (prefill_count > 0) {
+            const double dec_ms =
+                std::chrono::duration<double, std::milli>(now() - t0).count();
+            decode_credit_ms_ =
+                std::max(0.0, decode_credit_ms_ - std::max(dec_ms, k_min_credit_eps_ms));
         }
-        prefill_chunks_since_decode_ = 0;
     }
 }
 

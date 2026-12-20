@@ -806,6 +806,16 @@ class LiveEngine final : public Engine {
             out.batch_size_max = std::max(1, ls.max_slots);
             out.used_ctx_tokens = ls.used_ctx_tokens;
             out.preemptions = ls.preemptions;
+            out.live_prefill_tok_s = ls.live_prefill_tok_s;
+            out.live_decode_tok_s = ls.live_decode_tok_s;
+            out.moe_cache_live_slots = ls.moe_cache_live_slots;
+            out.moe_cache_max_slots = ls.moe_cache_max_slots;
+            out.kv_mapped_pages = ls.kv.mapped_pages;
+            out.kv_reserved_pages = ls.kv.reserved_max_pages;
+            if (ls.kv_vmm_reserved_bytes > 0) {
+                out.kv_vmm_committed_bytes = ls.kv_vmm_committed_bytes;
+                out.kv_vmm_reserved_bytes = ls.kv_vmm_reserved_bytes;
+            }
         }
         if (runtime_) {
             const models::BatchSpec bs = runtime_->batch_spec();

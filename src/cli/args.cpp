@@ -725,7 +725,8 @@ void add_engine_flags(ArgParser& ap, EngineFlags& f) {
     ap.option("--max-batch", "auto|N", "maximum concurrent batch slots (default: auto)", &f.max_batch);
     ap.option("--cache-isolation", "{global,tenant,off}", "KV prefix cache isolation mode (default: global)",
               &f.cache_isolation, {"global", "tenant", "off"});
-    ap.advanced_option("--itl-target-ms", "N", "target inter-token latency in ms for chunked prefill (0 = off)",
+    ap.advanced_option("--itl-target-ms", "N",
+                       "target inter-token latency in ms for chunked prefill (0 = auto 100ms)",
                        &f.itl_target_ms);
     ap.advanced_toggle("--multi-slot-spec", "on|off",
                        "multi-slot speculative decoding (default: on)", &f.multi_slot_spec, "on",

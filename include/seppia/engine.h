@@ -353,6 +353,12 @@ struct LiveStats {
     std::size_t kv_bytes = 0;
     std::size_t kv_vmm_committed_bytes = 0;
     std::size_t kv_vmm_reserved_bytes = 0;
+    int kv_mapped_pages = 0;
+    int kv_reserved_pages = 0;
+    int moe_cache_live_slots = 0;
+    int moe_cache_max_slots = 0;
+    double live_prefill_tok_s = 0.0;
+    double live_decode_tok_s = 0.0;
     int max_ctx_tokens = 0;
     int used_ctx_tokens = 0;
     int prefill_chunk_tokens = 0;

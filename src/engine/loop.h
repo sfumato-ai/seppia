@@ -65,6 +65,10 @@ struct LoopStats {
     KvPoolStats kv{};
     int moe_cache_live_slots = 0;
     int moe_cache_max_slots = 0;
+    double live_prefill_tok_s = 0.0;
+    double live_decode_tok_s = 0.0;
+    std::size_t kv_vmm_committed_bytes = 0;
+    std::size_t kv_vmm_reserved_bytes = 0;
 };
 
 class Loop {
@@ -249,6 +253,52 @@ class Loop {
     int sync_shrink_kv_pages(int desired_pages);
     bool try_grow_kv_pages(int min_needed_pages, int preferred_pages);
     void maybe_reclaim_idle_vmm(bool force_now);
+    struct LiveRateWindow {
+        static constexpr int k_cap = 16;
+        static constexpr int64_t k_window_ns = 1'000'000'000LL;
+        struct Sample {
+            int64_t end_ns = 0;
+            int tokens = 0;
+            double dur_s = 0.0;
+        };
+        std::array<Sample, k_cap> ring{};
+        int head = 0;
+        int count = 0;
+
+        void clear() noexcept {
+            head = 0;
+            count = 0;
+        }
+
+        double record(int64_t now_ns, int tokens, double dur_s) noexcept {
+            if (tokens <= 0 || !(dur_s > 0.0)) return 0.0;
+            const int idx = (head + count) % k_cap;
+            if (count == k_cap) {
+                head = (head + 1) % k_cap;
+            } else {
+                ++count;
+            }
+            ring[static_cast<std::size_t>(idx)] = Sample{now_ns, tokens, dur_s};
+            while (count > 1 &&
+                   (now_ns - ring[static_cast<std::size_t>(head)].end_ns) > k_window_ns) {
+                head = (head + 1) % k_cap;
+                --count;
+            }
+            int sum_tok = 0;
+            double sum_s = 0.0;
+            for (int i = 0; i < count; ++i) {
+                const Sample& s = ring[static_cast<std::size_t>((head + i) % k_cap)];
+                sum_tok += s.tokens;
+                sum_s += s.dur_s;
+            }
+            return sum_s > 0.0 ? static_cast<double>(sum_tok) / sum_s : 0.0;
+        }
+    };
+
+    void publish_live_prefill(int64_t now_ns, int tokens, double dur_s) noexcept;
+    void publish_live_decode(int64_t now_ns, int tokens, double dur_s) noexcept;
+    void clear_live_prefill() noexcept;
+    void clear_live_decode() noexcept;
     void refresh_elastic_cache_gauges() noexcept;
     void worker_main() noexcept;
     void worker_tick();
@@ -353,14 +403,20 @@ class Loop {
     std::chrono::steady_clock::time_point idle_since_{};
     bool has_idle_since_ = false;
     double measured_prefill_tok_s_ = 0.0;
-    int prefill_chunks_since_decode_ = 0;
+    double decode_credit_ms_ = 0.0;
     bool burst_idle_ = true;
+    LiveRateWindow prefill_rate_window_{};
+    LiveRateWindow decode_rate_window_{};
 
     std::atomic<int> waiting_count_{0};
     std::atomic<int> active_request_count_{0};
     std::atomic<int> used_ctx_tokens_{0};
     std::atomic<int> moe_cache_live_slots_{0};
     std::atomic<int> moe_cache_max_slots_{0};
+    std::atomic<uint64_t> kv_vmm_committed_bytes_{0};
+    std::atomic<uint64_t> kv_vmm_reserved_bytes_{0};
+    std::atomic<uint64_t> live_prefill_tok_s_bits_{0};
+    std::atomic<uint64_t> live_decode_tok_s_bits_{0};
     std::thread worker_;
 
     std::mutex bg_park_mu_;

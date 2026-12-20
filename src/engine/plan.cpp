@@ -14,8 +14,11 @@
 namespace seppia::plan {
 namespace {
 
-constexpr int k_min_itl_chunk_tokens = 512;
-constexpr int k_itl_chunk_align_tokens = 256;
+constexpr int k_default_mixed_itl_ms = 100;
+constexpr int k_min_explicit_itl_chunk_tokens = 128;
+constexpr int k_min_auto_itl_chunk_tokens = 256;
+constexpr int k_cold_start_mixed_chunk_tokens = 512;
+constexpr int k_itl_chunk_align_tokens = 128;
 constexpr std::size_t k_suffix_slot_est_bytes =
     static_cast<std::size_t>(draft::k_slot_suffix_hist_tokens) * (2 * sizeof(int32_t)) +
     static_cast<std::size_t>(draft::k_suffix_buckets) * (sizeof(int32_t) + sizeof(uint32_t));
@@ -433,14 +436,16 @@ int chunk_tokens(const ChunkInput& in) noexcept {
     const int base_cap = std::max(1, in.prefill_chunk_tokens);
     int cap = base_cap;
     if (in.active_decode_slots >= 1) {
-        if (in.itl_target_ms > 0 && std::isfinite(in.measured_prefill_tok_s) &&
-            in.measured_prefill_tok_s > 0.0) {
+        const int eff_itl_ms = in.itl_target_ms > 0 ? in.itl_target_ms : k_default_mixed_itl_ms;
+        const int min_chunk =
+            in.itl_target_ms > 0 ? k_min_explicit_itl_chunk_tokens : k_min_auto_itl_chunk_tokens;
+        if (std::isfinite(in.measured_prefill_tok_s) && in.measured_prefill_tok_s > 0.0) {
             const int raw = static_cast<int>(
-                (static_cast<double>(in.itl_target_ms) * in.measured_prefill_tok_s) / 1000.0);
+                (static_cast<double>(eff_itl_ms) * in.measured_prefill_tok_s) / 1000.0);
             const int aligned = (raw / k_itl_chunk_align_tokens) * k_itl_chunk_align_tokens;
-            cap = std::clamp(aligned, std::min(k_min_itl_chunk_tokens, base_cap), base_cap);
-        } else if (in.active_decode_slots >= 4) {
-            cap = std::min(base_cap, 1024);
+            cap = std::clamp(aligned, std::min(min_chunk, base_cap), base_cap);
+        } else {
+            cap = std::min(base_cap, k_cold_start_mixed_chunk_tokens);
         }
     }
 

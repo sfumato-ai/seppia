@@ -209,8 +209,28 @@ GenerateStats FakeEngine::generate(
         }
     }
 
-    if (config_.on_prefill_start) config_.on_prefill_start();
+    struct LiveGaugeGuard {
+        std::mutex& mu;
+        LiveStats& st;
+        ~LiveGaugeGuard() noexcept {
+            std::lock_guard lock(mu);
+            st.live_prefill_tok_s = 0.0;
+            st.live_decode_tok_s = 0.0;
+        }
+    } live_guard{mu_, stats_};
+
     const int to_prefill = std::max(0, prompt_tokens - reused);
+    {
+        std::lock_guard lock(mu_);
+        stats_.live_prefill_tok_s =
+            to_prefill > 0
+                ? (config_.prefill_delay_s > 0.0
+                       ? static_cast<double>(to_prefill) / config_.prefill_delay_s
+                       : static_cast<double>(to_prefill) * 1000.0)
+                : 0.0;
+        stats_.live_decode_tok_s = 0.0;
+    }
+    if (config_.on_prefill_start) config_.on_prefill_start();
     if (on_prefill_progress) on_prefill_progress(0, to_prefill);
     const bool prefill_ok = sleep_cancellable(config_.prefill_delay_s, cancel);
     if (prefill_ok && on_prefill_progress) on_prefill_progress(to_prefill, to_prefill);
@@ -225,6 +245,16 @@ GenerateStats FakeEngine::generate(
         (prefill_ok && highest_split > reused) ? (highest_split - reused) : 0;
 
     if (prefill_ok && on_prefill) on_prefill(reused, cache_created);
+    {
+        std::lock_guard lock(mu_);
+        stats_.live_prefill_tok_s = 0.0;
+        if (prefill_ok && max_new_tokens > 0) {
+            stats_.live_decode_tok_s =
+                config_.token_delay_s > 0.0
+                    ? static_cast<double>(config_.chunk_tokens) / config_.token_delay_s
+                    : 100.0;
+        }
+    }
     if (prefill_ok && config_.on_start) config_.on_start();
 
     std::vector<int32_t> output;

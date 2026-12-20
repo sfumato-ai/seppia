@@ -233,6 +233,7 @@ bool Loop::step_solo_spec(ActiveReq& active_req) {
     bool handoff_to_batch = false;
     bool callback_cancelled = false;
     bool hit_oom_ctx = false;
+    auto spec_round_t0 = now();
     models::SpecRoundHook hook{};
     hook.spec_policy = &solo_gate;
     hook.clock = [this]() { return now(); };
@@ -267,6 +268,16 @@ bool Loop::step_solo_spec(ActiveReq& active_req) {
     };
     hook.after_round = [&](int new_pos_tokens, std::span<const int32_t> committed) -> bool {
         if (!committed.empty()) {
+            const auto round_t1 = now();
+            const double dt_s = std::chrono::duration<double>(round_t1 - spec_round_t0).count();
+            spec_round_t0 = round_t1;
+            if (dt_s > 0.0) {
+                const int64_t now_ns =
+                    std::chrono::duration_cast<std::chrono::nanoseconds>(
+                        round_t1.time_since_epoch())
+                        .count();
+                publish_live_decode(now_ns, static_cast<int>(committed.size()), dt_s);
+            }
             active_req.seq_tokens = static_cast<int>(active_req.all_tokens.size());
             used_ctx_tokens_.store(new_pos_tokens, std::memory_order_relaxed);
             const int full_pages = std::max(0, active_req.seq_tokens - 1) / page_tokens;
@@ -1009,6 +1020,12 @@ void Loop::commit_batch_results(std::span<const std::size_t> decode_indices,
         batch_draft_policy_.observe_batch_tree_accept(
             batch_tree_nodes,
             static_cast<double>(tree_accept_sum) / static_cast<double>(tree_accept_slots));
+    }
+    if (total_committed_tokens > 0 && step_round_ms > 0.0) {
+        const auto t_now = now();
+        const int64_t now_ns =
+            std::chrono::duration_cast<std::chrono::nanoseconds>(t_now.time_since_epoch()).count();
+        publish_live_decode(now_ns, total_committed_tokens, step_round_ms / 1000.0);
     }
     if (active_decode_count >= 2 && step_round_ms > 0.0) {
         if (used_spec) {
