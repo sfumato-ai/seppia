@@ -209,6 +209,7 @@ struct State {
     int checkpoint_slots = 0;
     int max_kv_pages = 0;
     int mapped_kv_pages = 0;
+    int init_mapped_kv_pages = 1;
     int max_pages_per_slot = 0;
     int fitted_spec_verify_rows = 0;
     bool batch_pool_initialized = false;
@@ -699,9 +700,11 @@ class Inkling2Runtime final : public ModelRuntime {
         for (int i = 0; i < k_full_visits; ++i) {
             const auto idx = static_cast<std::size_t>(i);
             out.committed_bytes += state_->k_heaps[idx].mapped_bytes() +
-                                   state_->v_heaps[idx].mapped_bytes();
+                                   state_->v_heaps[idx].mapped_bytes() +
+                                   state_->aux_heaps[idx].mapped_bytes();
             out.reserved_bytes += state_->k_heaps[idx].reserved_bytes() +
-                                  state_->v_heaps[idx].reserved_bytes();
+                                  state_->v_heaps[idx].reserved_bytes() +
+                                  state_->aux_heaps[idx].reserved_bytes();
         }
         return out;
     }
@@ -753,7 +756,8 @@ class Inkling2Runtime final : public ModelRuntime {
                        bool emit_last_logits, int slot_id = 0,
                        const int32_t* block_table = nullptr, float* logits_dst = nullptr);
     std::size_t measure_prefill_scratch(int max_chunk);
-    void finalize_single_stream_graphs(int fitted_ctx_tokens);
+    void finalize_single_stream_graphs(int reserved_ctx_tokens, int initial_mapped_ctx_tokens);
+    void invalidate_kv_graphs();
     void allocate_batch_state();
     std::size_t measure_batch_scratch_bytes(int max_rows);
 

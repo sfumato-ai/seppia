@@ -419,11 +419,10 @@ void Qwen35Runtime::init_batch_pool(const PoolConfig& cfg) {
     state_->pending_gdn = {};
 
     const int page_tokens = kernels::attn::k_kv_page_tokens;
-    const int reserved_pages = std::max(1, cfg.reserved_kv_pages);
-    const int initial_pages =
-        std::clamp(cfg.initial_kv_pages > 0 ? cfg.initial_kv_pages : reserved_pages, 1,
-                   reserved_pages);
-    const int max_ctx = reserved_pages * page_tokens;
+    const ElasticCtxBounds bounds = resolve_elastic_ctx_bounds(cfg, page_tokens);
+    const int reserved_pages = bounds.reserved_kv_pages;
+    const int initial_pages = bounds.initial_kv_pages;
+    const int max_ctx = bounds.reserved_ctx_tokens;
 
     state_->max_slots = cfg.max_slots;
     state_->checkpoint_slots = std::clamp(cfg.checkpoint_slots, 0, k_max_checkpoint_slots);

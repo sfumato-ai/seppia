@@ -164,7 +164,7 @@ kernels::head::pruned::Handle Inkling2Runtime::pruned_unembed() const noexcept {
 void Inkling2Runtime::bind_drafter(draft::Drafter* drafter) {
     drafter_ = drafter;
     if (state_ != nullptr && state_->max_ctx_tokens > 0) {
-        finalize_ctx_and_graphs(cfg_.max_ctx_tokens);
+        finalize_single_stream_graphs(cfg_.max_ctx_tokens, state_->max_ctx_tokens);
     }
 }
 
@@ -178,14 +178,30 @@ std::size_t Inkling2Runtime::finalize_reserve_bytes() const noexcept {
     return pruned_unembed_.reserve_bytes(weights_->unembed, k_vocab_unpadded);
 }
 
-void Inkling2Runtime::finalize_single_stream_graphs(int fitted_ctx_tokens) {
-    SEPPIA_CHECK(fitted_ctx_tokens >= 16 && fitted_ctx_tokens <= cfg_.cap_ctx_tokens,
-                 "Inkling2Runtime::finalize_single_stream_graphs: fitted_ctx_tokens out of range");
-    cfg_.max_ctx_tokens = fitted_ctx_tokens;
-    if (pruned_unembed_.ready && fitted_ctx_tokens > state_->max_ctx_tokens) {
+void Inkling2Runtime::invalidate_kv_graphs() {
+    verify_switch_graph_.reset();
+    has_verify_switch_ = false;
+    step_graphs_.clear(stream_.get());
+    dflash_tree_.warmed = false;
+    if (scratch_ != nullptr) {
+        scratch_->greedy_accept_graph.reset();
+        scratch_->has_greedy_accept_graph = false;
+    }
+    tree_spec_.reset_graphs();
+}
+
+void Inkling2Runtime::finalize_single_stream_graphs(int reserved_ctx_tokens,
+                                                    int initial_mapped_ctx_tokens) {
+    SEPPIA_CHECK(reserved_ctx_tokens >= 16 && reserved_ctx_tokens <= cfg_.cap_ctx_tokens,
+                 "Inkling2Runtime::finalize_single_stream_graphs: reserved_ctx_tokens out of range");
+    SEPPIA_CHECK(
+        initial_mapped_ctx_tokens >= 16 && initial_mapped_ctx_tokens <= reserved_ctx_tokens,
+        "Inkling2Runtime::finalize_single_stream_graphs: initial_mapped_ctx_tokens out of range");
+    cfg_.max_ctx_tokens = reserved_ctx_tokens;
+    if (pruned_unembed_.ready && initial_mapped_ctx_tokens > state_->max_ctx_tokens) {
         pruned_unembed_.reset();
     }
-    state_->map_ctx(fitted_ctx_tokens, stream_.get());
+    state_->map_ctx(initial_mapped_ctx_tokens, stream_.get());
     scratch_->reset_counters(stream_.get());
     state_->reset(stream_.get());
 
@@ -196,13 +212,7 @@ void Inkling2Runtime::finalize_single_stream_graphs(int fitted_ctx_tokens) {
                              "inkling2: insufficient free VRAM for pruned unembed index");
     }
 
-    verify_switch_graph_.reset();
-    has_verify_switch_ = false;
-    step_graphs_.clear(stream_.get());
-    dflash_tree_.warmed = false;
-    scratch_->greedy_accept_graph.reset();
-    scratch_->has_greedy_accept_graph = false;
-    tree_spec_.reset_graphs();
+    invalidate_kv_graphs();
 
     const bool record_taps = (drafter_ != nullptr && drafter_->has_taps());
 

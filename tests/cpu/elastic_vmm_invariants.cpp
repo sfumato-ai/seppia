@@ -981,6 +981,123 @@ void test_vmm_concurrent_stats_tsan() {
     SEPPIA_TEST_EQ(rt.illegal_page_touches(), 0);
 }
 
+void test_issue445_kv_grow_admits_reserved_ctx_above_initial_floor() {
+    constexpr int k_floor_pages = 128;
+    constexpr int k_reserved_pages = 32000;
+    constexpr int k_page_tokens = 16;
+
+    for (int cap_ctx : {0, 131072, 262144, 512000, 1048576}) {
+        models::PoolConfig pcfg{};
+        pcfg.max_slots = 1;
+        pcfg.reserved_kv_pages = k_reserved_pages;
+        pcfg.initial_kv_pages = k_floor_pages;
+        const models::ElasticCtxBounds b =
+            models::resolve_elastic_ctx_bounds(pcfg, k_page_tokens, cap_ctx);
+        const int expected_res =
+            cap_ctx > 0 ? std::min(cap_ctx, k_reserved_pages * k_page_tokens)
+                        : (k_reserved_pages * k_page_tokens);
+        SEPPIA_TEST_EQ(b.initial_kv_pages, k_floor_pages);
+        SEPPIA_TEST_EQ(b.initial_mapped_ctx_tokens, k_floor_pages * k_page_tokens);
+        SEPPIA_TEST_EQ(b.reserved_ctx_tokens, expected_res);
+        SEPPIA_TEST_CHECK(b.reserved_ctx_tokens > b.initial_mapped_ctx_tokens);
+        SEPPIA_TEST_EQ(b.reserved_kv_pages, expected_res / k_page_tokens);
+    }
+
+    const std::array<FamilyFixture, 5> families = {
+        make_qwen4_fixture(),   make_qwen35_fixture(),    make_nemochonk_fixture(),
+        make_inkling2_fixture(), make_deepseek_fixture(),
+    };
+    const gpu::HostSnapshot host = make_host();
+    const gpu::DeviceSnapshot dev = make_dev(24, 24 * 1024 - 512);
+
+    for (const FamilyFixture& fx : families) {
+        kv::Format fmt = kv::Format::int8;
+        for (std::size_t fi = 0; fi < kv::k_format_count; ++fi) {
+            if (fx.fp.kv_by_format[fi].bytes_per_page > 0) {
+                fmt = static_cast<kv::Format>(fi);
+                break;
+            }
+        }
+        gpu::PlanRequest req{};
+        req.ctx = gpu::CtxLimit{gpu::CtxMode::fixed, 131072};
+        req.kv_format = fmt;
+        req.is_kv_format_explicit = true;
+        req.kv_grow = true;
+        req.max_decode_m = 1;
+        const gpu::MemoryPlan mp = gpu::plan_memory(std::span(&dev, 1), host, fx.fp, req);
+        if (!mp.is_feasible) continue;
+
+        const gpu::KvFormatFootprint& kvf =
+            fx.fp.kv_by_format[static_cast<std::size_t>(mp.resolved_kv_format)];
+        const std::size_t free_after =
+            vram::sat_add(mp.cards[0].estimated_free_vram_bytes,
+                          mp.cards[0].kv_initial_mapped_bytes);
+        models::BatchSpec bspec{};
+        bspec.max_slots = 4;
+        bspec.recommended_max_slots = std::min(4, mp.recommended_max_slots);
+        bspec.page_tokens = kvf.page_tokens;
+        bspec.kv_page_bytes = kvf.bytes_per_page;
+        bspec.max_kv_pages = mp.kv_reserved_pages;
+        bspec.slot_state_bytes = fx.fp.bytes_per_slot_state;
+        bspec.checkpoint_slots = fx.fp.has_slot_checkpoints ? fx.max_checkpoint_slots : 0;
+        bspec.checkpoint_bytes = fx.fp.bytes_per_checkpoint;
+        bspec.max_spec_verify_rows = fx.max_spec_verify_rows;
+        bspec.spec_verify_row_bytes = fx.spec_verify_row_bytes;
+
+        plan::PoolPlanInput pin{};
+        pin.spec = bspec;
+        pin.requested_max_batch_slots = 1;
+        pin.target_ctx_tokens = mp.fitted_ctx_tokens;
+        pin.free_vram_bytes = free_after;
+        pin.vram_reserve_bytes = mp.cards[0].vram_floor_bytes;
+        pin.host_ram_available_bytes = host.mem.available_bytes;
+        pin.kv_grow = true;
+        pin.kv_initial_mapped_pages = mp.kv_initial_mapped_pages;
+        pin.kv_elastic_reclaimable_bytes = mp.kv_elastic_reclaimable_bytes;
+        pin.kv_grow_overhead_bytes = gpu::kv_grow_overhead_bytes(
+            mp.cards[0].kv_reserved_bytes, mp.cards[0].kv_initial_mapped_bytes,
+            mp.kv_vmm_rounding_bytes);
+        const plan::PoolPlanResult pres = plan::pool(pin);
+        const models::ElasticCtxBounds b = models::resolve_elastic_ctx_bounds(
+            pres.pool, bspec.page_tokens, mp.fitted_ctx_tokens);
+        SEPPIA_TEST_CHECK(b.initial_mapped_ctx_tokens <= 2048);
+        SEPPIA_TEST_CHECK(b.reserved_ctx_tokens >= 65536);
+
+        for (int prompt_len : {4194, 65536}) {
+            std::vector<int32_t> toks(static_cast<std::size_t>(prompt_len), 42);
+            plan::validate(Prompt{toks, {}}, 32, Sampling{}, b.reserved_ctx_tokens, 2048, false, {},
+                           false);
+        }
+    }
+
+    StrictVmmMockRuntime rt(/*max_slots=*/2, /*reserved_pages=*/k_reserved_pages,
+                            /*init_pages=*/k_floor_pages, /*max_moe_slots=*/0,
+                            /*simulate_legacy_reset_unmap=*/false);
+    SEPPIA_TEST_EQ(rt.max_ctx_tokens(), k_reserved_pages * k_page_tokens);
+    SEPPIA_TEST_EQ(rt.mapped_pages(), k_floor_pages);
+
+    engine::LoopConfig lcfg{};
+    lcfg.prefill_chunk_tokens = 2048;
+    lcfg.idle_vmm_reclaim_ms = 0;
+    engine::Loop loop(rt, nullptr, nullptr, lcfg);
+
+    std::vector<int32_t> p4194(4194, 7);
+    const GenerateStats g1 = loop.generate(Prompt{p4194, {}}, 4, Sampling{}, {}, {});
+    SEPPIA_TEST_EQ(g1.generated_tokens, 4);
+    SEPPIA_TEST_CHECK(rt.mapped_pages() >= (4194 + 4 + 15) / 16);
+    SEPPIA_TEST_EQ(rt.max_ctx_tokens(), k_reserved_pages * k_page_tokens);
+    SEPPIA_TEST_EQ(rt.illegal_page_touches(), 0);
+
+    loop.clear_caches(tier::TierMask::l1_vram);
+    SEPPIA_TEST_EQ(rt.mapped_pages(), k_floor_pages);
+    SEPPIA_TEST_EQ(rt.max_ctx_tokens(), k_reserved_pages * k_page_tokens);
+
+    std::vector<int32_t> p8192(8192, 9);
+    const GenerateStats g2 = loop.generate(Prompt{p8192, {}}, 4, Sampling{}, {}, {});
+    SEPPIA_TEST_EQ(g2.generated_tokens, 4);
+    SEPPIA_TEST_EQ(rt.illegal_page_touches(), 0);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -988,6 +1105,7 @@ int main(int argc, char** argv) {
         if (argc <= 1 || std::string_view(argv[1]) == "plan") {
             test_composed_plan_and_pool_conservation_5families_6tiers();
             test_moe_slot_conservation_policy_math();
+            test_issue445_kv_grow_admits_reserved_ctx_above_initial_floor();
         }
         if (argc <= 1 || std::string_view(argv[1]) == "vmm") {
             test_l1_flush_sync_and_moe_restore_invariants();

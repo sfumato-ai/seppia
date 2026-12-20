@@ -294,21 +294,20 @@ void Inkling2Runtime::init_batch_pool(const PoolConfig& cfg) {
                  "inkling2::init_batch_pool: max_slots out of range");
     SEPPIA_CHECK(cfg.reserved_kv_pages >= 1, "inkling2::init_batch_pool: reserved_kv_pages < 1");
 
+    const ElasticCtxBounds bounds =
+        resolve_elastic_ctx_bounds(cfg, k_page_tokens, cfg_.cap_ctx_tokens);
     state_->max_slots = cfg.max_slots;
     state_->checkpoint_slots = std::clamp(cfg.checkpoint_slots, 0, k_max_checkpoint_slots);
-    state_->max_kv_pages = cfg.reserved_kv_pages;
-    state_->max_pages_per_slot = cfg.reserved_kv_pages;
+    state_->max_kv_pages = bounds.reserved_kv_pages;
+    state_->init_mapped_kv_pages = bounds.initial_kv_pages;
+    state_->max_pages_per_slot = bounds.reserved_kv_pages;
     state_->fitted_spec_verify_rows = std::clamp(cfg.max_spec_verify_rows, 0, 64);
 
     const int total_slots = state_->max_slots + state_->checkpoint_slots;
     if (total_slots > 1) {
         state_->reallocate_fixed(total_slots, stream_.get());
     }
-    const int init_pages =
-        cfg.initial_kv_pages > 0 ? std::min(cfg.reserved_kv_pages, cfg.initial_kv_pages)
-                                 : cfg.reserved_kv_pages;
-    const int fitted_ctx = std::min(cfg_.cap_ctx_tokens, init_pages * k_page_tokens);
-    finalize_single_stream_graphs(fitted_ctx);
+    finalize_single_stream_graphs(bounds.reserved_ctx_tokens, bounds.initial_mapped_ctx_tokens);
     allocate_batch_state();
     state_->mapped_kv_pages = state_->max_ctx_tokens / k_page_tokens;
     state_->batch_pool_initialized = true;
@@ -316,21 +315,28 @@ void Inkling2Runtime::init_batch_pool(const PoolConfig& cfg) {
 
 int Inkling2Runtime::grow_kv_pages(int target_pages) {
     const int clamped = std::clamp(target_pages, 1, std::max(1, state_->max_kv_pages));
-    const int target_tokens = std::min(cfg_.cap_ctx_tokens, clamped * k_page_tokens);
+    const int target_tokens = std::min(cfg_.max_ctx_tokens, clamped * k_page_tokens);
     if (target_tokens > state_->max_ctx_tokens) {
-        state_->map_ctx(target_tokens, stream_.get());
-        cfg_.max_ctx_tokens = state_->max_ctx_tokens;
+        try {
+            state_->map_ctx(target_tokens, stream_.get());
+            invalidate_kv_graphs();
+        } catch (...) {
+            (void)cudaGetLastError();
+            perf::state().note("kv_grow_oom_clamped",
+                               "inkling2: VMM KV grow hit VRAM ceiling; kept prior mapping");
+        }
     }
     state_->mapped_kv_pages = state_->max_ctx_tokens / k_page_tokens;
     return state_->mapped_kv_pages;
 }
 
 int Inkling2Runtime::shrink_kv_pages(int target_pages) {
-    const int clamped = std::clamp(target_pages, 1, std::max(1, state_->max_kv_pages));
-    const int target_tokens = std::min(cfg_.cap_ctx_tokens, clamped * k_page_tokens);
+    const int min_pages = std::max(1, state_->init_mapped_kv_pages);
+    const int clamped = std::clamp(target_pages, min_pages, std::max(min_pages, state_->max_kv_pages));
+    const int target_tokens = std::min(cfg_.max_ctx_tokens, clamped * k_page_tokens);
     if (target_tokens < state_->max_ctx_tokens) {
+        invalidate_kv_graphs();
         state_->shrink_ctx(target_tokens, stream_.get());
-        cfg_.max_ctx_tokens = state_->max_ctx_tokens;
     }
     state_->mapped_kv_pages = state_->max_ctx_tokens / k_page_tokens;
     return state_->mapped_kv_pages;

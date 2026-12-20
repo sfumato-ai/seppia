@@ -7,6 +7,7 @@
 #include "core/vmm.h"
 #include "kernels/moe/cache.h"
 #include "models/common/elastic_vmm.h"
+#include "models/inkling2/internal.h"
 
 #include <cuda_runtime.h>
 
@@ -226,6 +227,25 @@ void test_elastic_vmm_roundtrip_and_oom_rollback(const GpuContext& ctx, bool ski
     for (auto& mp : bank.planes) mp.heap.release();
 }
 
+void test_inkling2_state_vmm_grow_and_shrink(const GpuContext& ctx) {
+    if (!cuda::vmm_supported()) return;
+    auto st = models::inkling2::State::create(512000, kv::Format::int8, ctx.stream.get());
+    st->map_ctx(2048, ctx.stream.get());
+    SEPPIA_TEST_EQ(st->max_ctx_tokens, 2048);
+    const std::size_t mapped_init = st->k_heaps[0].mapped_bytes();
+    SEPPIA_TEST_CHECK(mapped_init > 0);
+    SEPPIA_TEST_EQ(st->k_heaps[0].used_bytes(), std::size_t{0});
+
+    st->map_ctx(65536, ctx.stream.get());
+    SEPPIA_TEST_EQ(st->max_ctx_tokens, 65536);
+    const std::size_t mapped_grown = st->k_heaps[0].mapped_bytes();
+    SEPPIA_TEST_CHECK(mapped_grown > mapped_init);
+
+    st->shrink_ctx(2048, ctx.stream.get());
+    SEPPIA_TEST_EQ(st->max_ctx_tokens, 2048);
+    SEPPIA_TEST_EQ(st->k_heaps[0].mapped_bytes(), mapped_init);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -237,6 +257,7 @@ int main(int argc, char** argv) {
     return seppia::test::run("vmm_elastic_roundtrip", [fast_mode] {
         GpuContext ctx;
         test_elastic_vmm_roundtrip_and_oom_rollback(ctx, fast_mode);
+        test_inkling2_state_vmm_grow_and_shrink(ctx);
         ctx.sync();
     });
 }

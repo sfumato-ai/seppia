@@ -587,10 +587,10 @@ void NemochonkRuntime::init_batch_pool(const PoolConfig& cfg) {
     flush_pending_gdp_if_needed(stream_.get());
     invalidate_step_graphs();
     const int pt = kernels::attn::k_kv_page_tokens;
-    const int res_pages = std::max(1, cfg.reserved_kv_pages);
-    const int init_pages = cfg.initial_kv_pages > 0 ? cfg.initial_kv_pages : res_pages;
-    allocate_state_core(res_pages * pt, std::max(1, cfg.max_slots), res_pages, init_pages,
-                        cfg.checkpoint_slots, cfg.max_spec_verify_rows);
+    const ElasticCtxBounds bounds = resolve_elastic_ctx_bounds(cfg, pt);
+    allocate_state_core(bounds.reserved_ctx_tokens, std::max(1, cfg.max_slots),
+                        bounds.reserved_kv_pages, bounds.initial_kv_pages, cfg.checkpoint_slots,
+                        cfg.max_spec_verify_rows);
     state_->batch_pool_initialized = true;
     ensure_taps_buffers();
 }

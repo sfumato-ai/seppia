@@ -140,8 +140,9 @@ BatchSpec DeepSeekRuntime::batch_spec() const noexcept {
 }
 
 void DeepSeekRuntime::init_batch_pool(const PoolConfig& cfg) {
-    const int req_pages = std::max(1, cfg.reserved_kv_pages);
-    const int fitted_ctx = req_pages * 16;
+    const ElasticCtxBounds bounds = resolve_elastic_ctx_bounds(cfg, 16);
+    const int req_pages = bounds.reserved_kv_pages;
+    const int fitted_ctx = bounds.reserved_ctx_tokens;
     checkpoint_slots_ = std::max(0, cfg.checkpoint_slots);
     mapped_kv_pages_ = req_pages;
     if (fitted_ctx > 0 && fitted_ctx != max_ctx_) {

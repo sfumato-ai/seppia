@@ -265,7 +265,7 @@ void State::map_ctx(int fitted_ctx_tokens, Stream stream) {
         }
         if (ptr == nullptr) {
             heap.reserve(bytes);
-            ptr = heap.reserve_slice(bytes, 256);
+            ptr = heap.is_fallback() ? heap.reserve_slice(bytes, 256) : heap.base();
         }
         grow_and_zero(heap, ptr, bytes, stream);
     };
@@ -409,12 +409,12 @@ std::unique_ptr<State> State::create(int cap_ctx_tokens, kv::Format kv_format, S
         for (int i = 0; i < k_full_visits; ++i) {
             const auto idx = static_cast<std::size_t>(i);
             st->k_heaps[idx].reserve(k_cap_bytes);
-            st->k_full[idx] = st->k_heaps[idx].reserve_slice(k_cap_bytes, 256);
+            st->k_full[idx] = st->k_heaps[idx].base();
             st->v_heaps[idx].reserve(v_cap_bytes);
-            st->v_full[idx] = st->v_heaps[idx].reserve_slice(v_cap_bytes, 256);
+            st->v_full[idx] = st->v_heaps[idx].base();
             if (aux_cap_bytes > 0) {
                 st->aux_heaps[idx].reserve(aux_cap_bytes);
-                st->aux_full[idx] = st->aux_heaps[idx].reserve_slice(aux_cap_bytes, 256);
+                st->aux_full[idx] = st->aux_heaps[idx].base();
             }
         }
     }

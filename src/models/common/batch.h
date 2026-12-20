@@ -151,6 +151,35 @@ struct PoolConfig {
 static_assert(std::is_trivially_copyable_v<PoolConfig>);
 static_assert(!std::is_polymorphic_v<PoolConfig>);
 
+struct ElasticCtxBounds {
+    int reserved_ctx_tokens = 16;
+    int initial_mapped_ctx_tokens = 16;
+    int reserved_kv_pages = 1;
+    int initial_kv_pages = 1;
+};
+static_assert(std::is_trivially_copyable_v<ElasticCtxBounds>);
+
+constexpr ElasticCtxBounds resolve_elastic_ctx_bounds(const PoolConfig& cfg, int page_tokens,
+                                                      int cap_ctx_tokens = 0) noexcept {
+    const int pt = page_tokens > 0 ? page_tokens : 16;
+    const int req_res_pages = cfg.reserved_kv_pages > 1 ? cfg.reserved_kv_pages : 1;
+    const int max_pages_for_cap =
+        (cap_ctx_tokens > 0) ? (cap_ctx_tokens / pt > 0 ? cap_ctx_tokens / pt : 1) : req_res_pages;
+    const int res_pages = req_res_pages < max_pages_for_cap ? req_res_pages : max_pages_for_cap;
+    const int raw_init = cfg.initial_kv_pages > 0 ? cfg.initial_kv_pages : res_pages;
+    const int init_pages = raw_init < 1 ? 1 : (raw_init > res_pages ? res_pages : raw_init);
+    int res_ctx = res_pages * pt;
+    if (cap_ctx_tokens > 0 && res_ctx > cap_ctx_tokens) res_ctx = cap_ctx_tokens;
+    int init_ctx = init_pages * pt;
+    if (init_ctx > res_ctx) init_ctx = res_ctx;
+    return ElasticCtxBounds{
+        .reserved_ctx_tokens = res_ctx,
+        .initial_mapped_ctx_tokens = init_ctx,
+        .reserved_kv_pages = res_pages,
+        .initial_kv_pages = init_pages,
+    };
+}
+
 struct SlotSampleResult {
     int32_t token_id = -1;
     SlotError error = SlotError::none;

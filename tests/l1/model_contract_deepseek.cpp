@@ -425,6 +425,13 @@ int main() {
             SEPPIA_TEST_CHECK(std::isfinite(l_graph[i]));
             SEPPIA_TEST_CHECK(std::abs(l_eager[i] - l_graph[i]) < 1e-4f);
         }
+
+        models::PoolConfig grow_cfg{};
+        grow_cfg.max_slots = 1;
+        grow_cfg.reserved_kv_pages = 512;
+        grow_cfg.initial_kv_pages = 128;
+        ert->init_batch_pool(grow_cfg);
+        SEPPIA_TEST_EQ(ert->max_ctx_tokens(), 8192);
     }
 
     std::printf("[PASS] model_contract_deepseek\n");

@@ -1291,6 +1291,10 @@ PrefillResult Inkling2Runtime::prefill(const PrefillRequest& req, draft::Drafter
 
     const bool paged = !req.page_ids.empty();
     if (!paged) {
+        if (req.start_pos >= 0 && req.start_pos + total > state_->max_ctx_tokens &&
+            req.start_pos + total <= cfg_.max_ctx_tokens) {
+            (void)grow_kv_pages(math::ceil_div(req.start_pos + total, k_page_tokens));
+        }
         SEPPIA_CHECK(req.start_pos >= 0 && req.start_pos + total <= state_->max_ctx_tokens,
                      "inkling2::prefill: token range exceeds max_ctx_tokens");
     } else {

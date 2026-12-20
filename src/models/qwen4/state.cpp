@@ -629,18 +629,17 @@ void Qwen4Runtime::init_batch_pool(const PoolConfig& cfg) {
     SEPPIA_CHECK(cfg.reserved_kv_pages >= 1, "qwen4::init_batch_pool: reserved_kv_pages < 1");
     flush_pending_gdn_if_needed(stream_.get());
     clear_all_graphs();
+    const ElasticCtxBounds bounds =
+        resolve_elastic_ctx_bounds(cfg, kernels::attn::k_kv_page_tokens);
     state_->max_slots = cfg.max_slots;
     state_->checkpoint_slots = std::clamp(cfg.checkpoint_slots, 0, k_max_checkpoint_slots);
-    state_->max_kv_pages = cfg.reserved_kv_pages;
-    state_->max_pages_per_slot = cfg.reserved_kv_pages;
+    state_->max_kv_pages = bounds.reserved_kv_pages;
+    state_->max_pages_per_slot = bounds.reserved_kv_pages;
     state_->fitted_spec_verify_rows =
         std::clamp(cfg.max_spec_verify_rows, 0, k_max_spec_verify_rows);
 
-    const int total_ctx = cfg.reserved_kv_pages * kernels::attn::k_kv_page_tokens;
-    const int init_ctx =
-        cfg.initial_kv_pages > 0
-            ? std::min(total_ctx, cfg.initial_kv_pages * kernels::attn::k_kv_page_tokens)
-            : 0;
+    const int total_ctx = bounds.reserved_ctx_tokens;
+    const int init_ctx = cfg.initial_kv_pages > 0 ? bounds.initial_mapped_ctx_tokens : 0;
     allocate_state(total_ctx, init_ctx);
     allocate_batch_state(cfg);
     allocate_scratch();
