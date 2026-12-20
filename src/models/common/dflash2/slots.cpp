@@ -704,9 +704,7 @@ draft::BatchProposeHandle DFlash2::propose_slots_begin(draft::Source source,
         host_in.anchor_tokens[batch_idx] = safe_anchor;
         host_in.prefix_lens[batch_idx] = static_cast<int64_t>(req.token_pos);
         const bool use_gumbel = req.has_gumbel_coupling && (req.temperature > 0.0f);
-        host_in.temperatures[batch_idx] =
-            use_gumbel ? req.temperature
-                       : (req.temperature > 0.0f ? (req.temperature * k_draft_temp_scale) : 0.0f);
+        host_in.temperatures[batch_idx] = (req.temperature > 0.0f) ? req.temperature : 0.0f;
         host_in.rng_seeds[batch_idx] = req.rng_seed;
         host_in.rng_counters[batch_idx] = req.rng_counter;
         host_in.has_gumbel[batch_idx] = use_gumbel ? uint8_t{1} : uint8_t{0};

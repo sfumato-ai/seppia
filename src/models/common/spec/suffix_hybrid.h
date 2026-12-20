@@ -37,6 +37,10 @@ class SuffixHybridMixin : public Base {
         inner_.set_tree_mode(enabled, tree_temp, depth_decay, max_width);
     }
 
+    void set_max_verify_nodes(int max_nodes) noexcept override {
+        inner_.set_max_verify_nodes(max_nodes);
+    }
+
     void set_suffix_hint(int match_len, std::span<const int32_t> tokens) noexcept override {
         inner_.set_suffix_hint(match_len, tokens);
     }

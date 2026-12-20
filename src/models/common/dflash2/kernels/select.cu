@@ -339,9 +339,13 @@ selector_walk_kernel(const int32_t* __restrict__ cand_ids, const float* __restri
         __syncthreads();
 
         if (warp == 0) {
-            const float temperature =
+            const float raw_temp =
                 temp_dev != nullptr ? seppia::kernels::pdl_load_gpu_relaxed_f32(temp_dev)
                                     : temp_scalar;
+            const float slot_scale =
+                fminf(4.0f, fmaxf(0.05f, k_draft_temp_scale +
+                                             static_cast<float>(slot) * k_slot_tau_slope));
+            const float temperature = (raw_temp > 0.0f) ? (raw_temp * slot_scale) : 0.0f;
             const bool stochastic =
                 (temperature > 0.0f) && (sparse_ids_out != nullptr) && (sparse_probs_out != nullptr);
             if (stochastic) {
@@ -542,10 +546,10 @@ selector_tree_kernel(const int32_t* __restrict__ cand_ids, const float* __restri
     const int lane = tid & 31;
 
     __shared__ __align__(16) float sm_ph[k_max_selector_rank];
-    __shared__ float sm_scores[16];
-    __shared__ float sm_cand_prob[k_nodes][16];
-    __shared__ float sm_cand_true_prob[k_nodes][16];
-    __shared__ uint8_t sm_cand_used[k_nodes][16];
+    __shared__ float sm_scores[k_max_top_k];
+    __shared__ float sm_cand_prob[k_nodes][k_max_top_k];
+    __shared__ float sm_cand_true_prob[k_nodes][k_max_top_k];
+    __shared__ uint8_t sm_cand_used[k_nodes][k_max_top_k];
     __shared__ int32_t sm_raw_tok[k_nodes];
     __shared__ float sm_raw_prob[k_nodes];
     __shared__ float sm_true_prob[k_nodes];
@@ -555,8 +559,8 @@ selector_tree_kernel(const int32_t* __restrict__ cand_ids, const float* __restri
     __shared__ int8_t sm_raw_on_suf[k_nodes];
     __shared__ int8_t sm_suf_slot[k_nodes];
     __shared__ int8_t sm_suf_inj[k_nodes];
-    __shared__ float sm_wbest_p[4];
-    __shared__ int sm_wbest_i[4];
+    __shared__ float sm_wbest_p[8];
+    __shared__ int sm_wbest_i[8];
     __shared__ int sm_expand_u;
     __shared__ int8_t sm_ch[k_nodes][k_nodes];
     __shared__ int8_t sm_ch_cnt[k_nodes];
@@ -628,16 +632,17 @@ selector_tree_kernel(const int32_t* __restrict__ cand_ids, const float* __restri
             load_pred_h_to_smem<Fmt>(pred_data, pred_scales, h_sel, pred_tok, pred_vocab, h_off,
                                      rank, tid, sm_ph);
             __syncthreads();
-            if (warp < top_k) {
-                const std::size_t c_idx = static_cast<std::size_t>(s) * static_cast<std::size_t>(top_k) +
-                                          static_cast<std::size_t>(warp);
+            for (int c = warp; c < top_k; c += 16) {
+                const std::size_t c_idx =
+                    static_cast<std::size_t>(s) * static_cast<std::size_t>(top_k) +
+                    static_cast<std::size_t>(c);
                 const float dot = dot_succ_warp<Fmt>(succ_data, succ_scales, sm_ph,
                                                      pdl_ldg_dep_i32(cand_ids + c_idx), succ_vocab,
                                                      rank, lane);
                 if (lane == 0) {
                     float sc = pdl_ldg_dep_f32(unary_logits + c_idx) + dot;
                     if (post_softcap > 0.0f) sc = post_softcap * tanhf(sc / post_softcap);
-                    sm_scores[warp] = sc;
+                    sm_scores[c] = sc;
                 }
             }
             __syncthreads();
@@ -680,7 +685,8 @@ selector_tree_kernel(const int32_t* __restrict__ cand_ids, const float* __restri
     __syncthreads();
 
     const float inv_t = 1.0f / tree_temp;
-    const float inv_t_raw = (raw_temp > 0.0f) ? (1.0f / fmaxf(raw_temp, 1e-6f)) : 1.0f;
+    const float eff_raw_temp = (raw_temp > 0.0f) ? (raw_temp * k_draft_temp_scale) : 0.0f;
+    const float inv_t_raw = (eff_raw_temp > 0.0f) ? (1.0f / fmaxf(eff_raw_temp, 1e-6f)) : 1.0f;
 
     for (int step = 0; step < k_slots; ++step) {
         const int u = sm_expand_u;
@@ -692,16 +698,17 @@ selector_tree_kernel(const int32_t* __restrict__ cand_ids, const float* __restri
                                      rank, tid, sm_ph);
             __syncthreads();
 
-            if (warp < top_k) {
-                const std::size_t c_idx = static_cast<std::size_t>(s) * static_cast<std::size_t>(top_k) +
-                                          static_cast<std::size_t>(warp);
+            for (int c = warp; c < top_k; c += 16) {
+                const std::size_t c_idx =
+                    static_cast<std::size_t>(s) * static_cast<std::size_t>(top_k) +
+                    static_cast<std::size_t>(c);
                 const float dot = dot_succ_warp<Fmt>(succ_data, succ_scales, sm_ph,
                                                      pdl_ldg_dep_i32(cand_ids + c_idx), succ_vocab,
                                                      rank, lane);
                 if (lane == 0) {
                     float sc = pdl_ldg_dep_f32(unary_logits + c_idx) + dot;
                     if (post_softcap > 0.0f) sc = post_softcap * tanhf(sc / post_softcap);
-                    sm_scores[warp] = sc;
+                    sm_scores[c] = sc;
                 }
             }
             __syncthreads();
@@ -737,22 +744,22 @@ selector_tree_kernel(const int32_t* __restrict__ cand_ids, const float* __restri
             }
             __syncthreads();
 
-            if (tid < 16) {
+            if (tid < 32) {
                 const bool valid_k = tid < top_k;
                 const float sc = valid_k ? sm_scores[tid] : -INFINITY;
                 float mx = sc;
 #pragma unroll
-                for (int off = 8; off > 0; off >>= 1) {
-                    mx = fmaxf(mx, __shfl_xor_sync(0xFFFFu, mx, off));
+                for (int off = 16; off > 0; off >>= 1) {
+                    mx = fmaxf(mx, __shfl_xor_sync(0xFFFFFFFFu, mx, off));
                 }
                 const float e = valid_k ? __expf((sc - mx) * inv_t) : 0.0f;
                 const float e_raw = valid_k ? __expf((sc - mx) * inv_t_raw) : 0.0f;
                 float sum_e = e;
                 float sum_e_raw = e_raw;
 #pragma unroll
-                for (int off = 8; off > 0; off >>= 1) {
-                    sum_e += __shfl_xor_sync(0xFFFFu, sum_e, off);
-                    sum_e_raw += __shfl_xor_sync(0xFFFFu, sum_e_raw, off);
+                for (int off = 16; off > 0; off >>= 1) {
+                    sum_e += __shfl_xor_sync(0xFFFFFFFFu, sum_e, off);
+                    sum_e_raw += __shfl_xor_sync(0xFFFFFFFFu, sum_e_raw, off);
                 }
                 float prob = e * ((sm_raw_prob[u] * depth_decay) / fmaxf(sum_e, 1e-30f));
                 float true_prob = sm_true_prob[u] * (e_raw / fmaxf(sum_e_raw, 1e-30f));
@@ -769,9 +776,9 @@ selector_tree_kernel(const int32_t* __restrict__ cand_ids, const float* __restri
             __syncthreads();
         }
 
-        if (tid < 128) {
-            const int ui = tid >> 4;
-            const int k = tid & 15;
+        if (tid < 256) {
+            const int ui = tid >> 5;
+            const int k = tid & 31;
             float p = (ui <= step && sm_raw_dep[ui] < k_slots && sm_raw_nch[ui] < max_width &&
                        sm_cand_used[ui][k] == 0)
                           ? sm_cand_prob[ui][k]
@@ -797,15 +804,15 @@ selector_tree_kernel(const int32_t* __restrict__ cand_ids, const float* __restri
             float best_p = sm_wbest_p[0];
             int best_idx = sm_wbest_i[0];
 #pragma unroll
-            for (int w = 1; w < 4; ++w) {
+            for (int w = 1; w < 8; ++w) {
                 if (sm_wbest_p[w] > best_p ||
                     (sm_wbest_p[w] == best_p && sm_wbest_i[w] < best_idx)) {
                     best_p = sm_wbest_p[w];
                     best_idx = sm_wbest_i[w];
                 }
             }
-            const int best_u = best_idx >> 4;
-            const int best_c = best_idx & 15;
+            const int best_u = best_idx >> 5;
+            const int best_c = best_idx & 31;
             const int v = step + 1;
             const int s_par = static_cast<int>(sm_raw_dep[best_u]);
             sm_cand_used[best_u][best_c] = 1;
@@ -912,14 +919,19 @@ selector_walk_segs_kernel(const int32_t* __restrict__ cand_ids,
 
     int32_t* tok_out = params->out.draft_tokens + bi * k_max_block_size;
     float* conf_out = params->out.draft_confidences + bi * k_max_block_size;
-    const float temperature = pdl_ldg_dep_f32(&params->in.temperatures[bi]);
-    const float inv_t = (temperature > 0.0f) ? (1.0f / fmaxf(temperature, 1e-6f)) : 1.0f;
-    const bool use_gumbel = (params->in.has_gumbel[bi] != 0u) && (temperature > 0.0f);
+    const float raw_temp = pdl_ldg_dep_f32(&params->in.temperatures[bi]);
+    const bool use_gumbel = (params->in.has_gumbel[bi] != 0u) && (raw_temp > 0.0f);
     const unsigned long long seed = static_cast<unsigned long long>(params->in.rng_seeds[bi]);
     const unsigned long long counter0 = static_cast<unsigned long long>(params->in.rng_counters[bi]);
     const int eff_k = top_k;
 
     for (int s = 0; s < draft_slots_per_req; ++s) {
+        const float slot_scale =
+            use_gumbel ? 1.0f
+                       : fminf(4.0f, fmaxf(0.05f, k_draft_temp_scale +
+                                                      static_cast<float>(s) * k_slot_tau_slope));
+        const float slot_temp = (raw_temp > 0.0f) ? (raw_temp * slot_scale) : 0.0f;
+        const float inv_t = (slot_temp > 0.0f) ? (1.0f / fmaxf(slot_temp, 1e-6f)) : 1.0f;
         __syncthreads();
         const int32_t pred_tok = sm_pred_tok;
         const int global_row = bi * draft_slots_per_req + s;
@@ -1006,18 +1018,18 @@ selector_tree_slots_kernel(const int32_t* __restrict__ cand_ids,
     const int num_nodes = k_slots + 1;
 
     __shared__ __align__(16) float sm_ph[k_max_selector_rank];
-    __shared__ float sm_scores[16];
-    __shared__ float sm_cand_prob[k_nodes][16];
-    __shared__ float sm_cand_true_prob[k_nodes][16];
-    __shared__ uint8_t sm_cand_used[k_nodes][16];
+    __shared__ float sm_scores[k_max_top_k];
+    __shared__ float sm_cand_prob[k_nodes][k_max_top_k];
+    __shared__ float sm_cand_true_prob[k_nodes][k_max_top_k];
+    __shared__ uint8_t sm_cand_used[k_nodes][k_max_top_k];
     __shared__ int32_t sm_raw_tok[k_nodes];
     __shared__ float sm_raw_prob[k_nodes];
     __shared__ float sm_true_prob[k_nodes];
     __shared__ int8_t sm_raw_par[k_nodes];
     __shared__ int8_t sm_raw_dep[k_nodes];
     __shared__ int8_t sm_raw_nch[k_nodes];
-    __shared__ float sm_wbest_p[4];
-    __shared__ int sm_wbest_i[4];
+    __shared__ float sm_wbest_p[8];
+    __shared__ int sm_wbest_i[8];
     __shared__ int sm_expand_u;
     __shared__ int8_t sm_ch[k_nodes][k_nodes];
     __shared__ int8_t sm_ch_cnt[k_nodes];
@@ -1046,7 +1058,8 @@ selector_tree_slots_kernel(const int32_t* __restrict__ cand_ids,
     __syncthreads();
 
     const float inv_t = 1.0f / tree_temp;
-    const float inv_t_raw = (raw_temp > 0.0f) ? (1.0f / fmaxf(raw_temp, 1e-6f)) : 1.0f;
+    const float eff_raw_temp = (raw_temp > 0.0f) ? (raw_temp * k_draft_temp_scale) : 0.0f;
+    const float inv_t_raw = (eff_raw_temp > 0.0f) ? (1.0f / fmaxf(eff_raw_temp, 1e-6f)) : 1.0f;
     const std::size_t slot_c_base =
         static_cast<std::size_t>(bi * k_slots) * static_cast<std::size_t>(top_k);
     const std::size_t slot_h_base =
@@ -1063,37 +1076,37 @@ selector_tree_slots_kernel(const int32_t* __restrict__ cand_ids,
                                      rank, tid, sm_ph);
             __syncthreads();
 
-            if (warp < top_k) {
+            for (int c = warp; c < top_k; c += 16) {
                 const std::size_t c_idx =
                     slot_c_base + static_cast<std::size_t>(s) * static_cast<std::size_t>(top_k) +
-                    static_cast<std::size_t>(warp);
+                    static_cast<std::size_t>(c);
                 const float dot = dot_succ_warp<Fmt>(succ_data, succ_scales, sm_ph,
                                                      pdl_ldg_dep_i32(cand_ids + c_idx), succ_vocab,
                                                      rank, lane);
                 if (lane == 0) {
                     float sc = pdl_ldg_dep_f32(unary_logits + c_idx) + dot;
                     if (post_softcap > 0.0f) sc = post_softcap * tanhf(sc / post_softcap);
-                    sm_scores[warp] = sc;
+                    sm_scores[c] = sc;
                 }
             }
             __syncthreads();
 
-            if (tid < 16) {
+            if (tid < 32) {
                 const bool valid_k = tid < top_k;
                 const float sc = valid_k ? sm_scores[tid] : -INFINITY;
                 float mx = sc;
 #pragma unroll
-                for (int off = 8; off > 0; off >>= 1) {
-                    mx = fmaxf(mx, __shfl_xor_sync(0xFFFFu, mx, off));
+                for (int off = 16; off > 0; off >>= 1) {
+                    mx = fmaxf(mx, __shfl_xor_sync(0xFFFFFFFFu, mx, off));
                 }
                 const float e = valid_k ? __expf((sc - mx) * inv_t) : 0.0f;
                 const float e_raw = valid_k ? __expf((sc - mx) * inv_t_raw) : 0.0f;
                 float sum_e = e;
                 float sum_e_raw = e_raw;
 #pragma unroll
-                for (int off = 8; off > 0; off >>= 1) {
-                    sum_e += __shfl_xor_sync(0xFFFFu, sum_e, off);
-                    sum_e_raw += __shfl_xor_sync(0xFFFFu, sum_e_raw, off);
+                for (int off = 16; off > 0; off >>= 1) {
+                    sum_e += __shfl_xor_sync(0xFFFFFFFFu, sum_e, off);
+                    sum_e_raw += __shfl_xor_sync(0xFFFFFFFFu, sum_e_raw, off);
                 }
                 sm_cand_prob[u][tid] =
                     e * ((sm_raw_prob[u] * k_depth_decay) / fmaxf(sum_e, 1e-30f));
@@ -1103,9 +1116,9 @@ selector_tree_slots_kernel(const int32_t* __restrict__ cand_ids,
             __syncthreads();
         }
 
-        if (tid < 128) {
-            const int ui = tid >> 4;
-            const int k = tid & 15;
+        if (tid < 256) {
+            const int ui = tid >> 5;
+            const int k = tid & 31;
             float p = (ui <= step && sm_raw_dep[ui] < k_slots && sm_raw_nch[ui] < max_width &&
                        sm_cand_used[ui][k] == 0)
                           ? sm_cand_prob[ui][k]
@@ -1131,15 +1144,15 @@ selector_tree_slots_kernel(const int32_t* __restrict__ cand_ids,
             float best_p = sm_wbest_p[0];
             int best_idx = sm_wbest_i[0];
 #pragma unroll
-            for (int w = 1; w < 4; ++w) {
+            for (int w = 1; w < 8; ++w) {
                 if (sm_wbest_p[w] > best_p ||
                     (sm_wbest_p[w] == best_p && sm_wbest_i[w] < best_idx)) {
                     best_p = sm_wbest_p[w];
                     best_idx = sm_wbest_i[w];
                 }
             }
-            const int best_u = best_idx >> 4;
-            const int best_c = best_idx & 15;
+            const int best_u = best_idx >> 5;
+            const int best_c = best_idx & 31;
             const int v = step + 1;
             const int s_par = static_cast<int>(sm_raw_dep[best_u]);
             sm_cand_used[best_u][best_c] = 1;
@@ -1235,8 +1248,8 @@ void selector_tree(const int32_t* cand_ids, const float* unary_logits, const __n
                      pred_codebook.data != nullptr && succ_codebook.data != nullptr &&
                      params_dev != nullptr,
                  "dflash2::selector_tree: null pointer");
-    SEPPIA_CHECK(slots == seppia::kernels::k_max_tree_nodes - 1 && top_k >= 1 && top_k <= 16 &&
-                     rank >= 1 && rank <= k_max_selector_rank,
+    SEPPIA_CHECK(slots >= seppia::kernels::k_max_tree_nodes - 1 && top_k >= 1 &&
+                     top_k <= k_max_top_k && rank >= 1 && rank <= k_max_selector_rank,
                  "dflash2::selector_tree: invalid shape");
     const bool pdl = pdl_device_enabled();
     dispatch_codebook_fmt(pred_codebook, succ_codebook, rank, [&](auto fmt_tag, const void* ps, const void* ss) {
@@ -1283,7 +1296,7 @@ void selector_tree_slots(const int32_t* cand_ids, const float* unary_logits,
                  "dflash2::selector_tree_slots: null pointer");
     SEPPIA_CHECK(num_slots <= seppia::kernels::k_max_batch_tree_slots &&
                      draft_slots_per_req < seppia::kernels::k_max_tree_nodes && top_k >= 1 &&
-                     top_k <= 16 && rank >= 1 && rank <= k_max_selector_rank,
+                     top_k <= k_max_top_k && rank >= 1 && rank <= k_max_selector_rank,
                  "dflash2::selector_tree_slots: invalid shape");
     const bool pdl = pdl_device_enabled();
     dispatch_codebook_fmt(pred_codebook, succ_codebook, rank, [&](auto fmt_tag, const void* ps, const void* ss) {

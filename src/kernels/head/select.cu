@@ -402,6 +402,21 @@ __device__ __forceinline__ int32_t sample_cdf_topk(const int32_t* ids, const flo
     return ids[last_nz];
 }
 
+__device__ __forceinline__ int32_t sample_cdf_topk_f64(const int32_t* ids, const double* probs,
+                                                       int k, double u) {
+    double cdf = 0.0;
+    int last_nz = 0;
+    for (int i = 0; i < k; ++i) {
+        const double p = probs[i];
+        if (p > 0.0) {
+            last_nz = i;
+            cdf += p;
+            if (cdf > u) return ids[i];
+        }
+    }
+    return ids[last_nz];
+}
+
 __global__ void __launch_bounds__(32)
 sample_topk_kernel(const int32_t* __restrict__ topk_ids, const float* __restrict__ topk_vals,
                    int rows, int top_k, float temperature, float top_p, float min_p, float softcap,
@@ -429,7 +444,7 @@ verify_accept_topk_kernel(const int32_t* __restrict__ topk_ids,
                           unsigned long long seed, unsigned long long counter,
                           AcceptResult* __restrict__ out) {
     __shared__ float probs[k_max_pruned_topk];
-    __shared__ float resid[k_max_pruned_topk];
+    __shared__ double resid[k_max_pruned_topk];
     if (threadIdx.x != 0) return;
     const int n = min(m - 1, (count_dev != nullptr) ? min(max(*count_dev, 0), n_cap) : n_cap);
     const bool use_sparse = (sparse_ids != nullptr && sparse_probs != nullptr && sparse_k > 0);
@@ -493,32 +508,32 @@ verify_accept_topk_kernel(const int32_t* __restrict__ topk_ids,
     if (acc == n) {
         compute_sorted_topk_probs(vals, top_k, temperature, top_p, min_p, softcap, probs);
     }
-    float rsum = 0.0f;
+    double rsum = 0.0;
     if (acc < n) {
         const int32_t* s_ids = sparse_ids + static_cast<std::size_t>(acc) * sparse_stride;
         const float* s_probs = sparse_probs + static_cast<std::size_t>(acc) * sparse_stride;
         for (int k = 0; k < top_k; ++k) {
             const int32_t tok = ids[k];
-            float qx = 0.0f;
+            double qx = 0.0;
             for (int j = 0; j < sparse_k; ++j) {
-                if (s_ids[j] == tok) qx += s_probs[j];
+                if (s_ids[j] == tok) qx += static_cast<double>(s_probs[j]);
             }
-            const float w = fmaxf(__fsub_rn(probs[k], qx), 0.0f);
+            const double w = fmax(static_cast<double>(probs[k]) - qx, 0.0);
             resid[k] = w;
             rsum += w;
         }
     }
-    if (rsum > 0.0f && rsum == rsum) {
-        const float inv_r = 1.0f / rsum;
+    if (rsum > 0.0 && rsum == rsum) {
+        const double inv_r = 1.0 / rsum;
         for (int k = 0; k < top_k; ++k) resid[k] *= inv_r;
     } else {
-        for (int k = 0; k < top_k; ++k) resid[k] = probs[k];
+        for (int k = 0; k < top_k; ++k) resid[k] = static_cast<double>(probs[k]);
     }
-    const float u_res =
-        static_cast<float>(random_bits(seed, counter + 1ULL, 0x544F504Bu, 0u)) *
-        (1.0f / 16777216.0f);
+    const double u_res =
+        static_cast<double>(random64(seed, counter + 1ULL, 0x544F504Bu, 0u) >> 11) *
+        (1.0 / 9007199254740992.0);
     out->accepted = acc;
-    out->next = sample_cdf_topk(ids, resid, top_k, u_res);
+    out->next = sample_cdf_topk_f64(ids, resid, top_k, u_res);
 }
 
 __global__ void __launch_bounds__(32)

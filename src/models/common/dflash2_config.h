@@ -31,6 +31,7 @@ inline constexpr int k_max_batch_draft_rows = 64;
 inline constexpr int k_max_batch_draft_graphs = 64;
 inline constexpr int k_max_batch_layers = 16;
 inline constexpr float k_draft_temp_scale = 0.80f;
+inline constexpr float k_slot_tau_slope = 0.02f;
 inline constexpr int k_max_top_k = seppia::kernels::head::k_topk_max_k;
 inline constexpr int k_max_selector_rank = 1024;
 inline constexpr int k_max_conv_taps = 4;

@@ -112,6 +112,7 @@ struct Settings {
     std::optional<std::filesystem::path> suffix_corpus_path;
     int max_tokens = 7;
     bool max_tokens_explicit = false;
+    int max_verify_nodes = 0;
     weights::DenseFormat weight_format = weights::DenseFormat::bf16;
     bool weight_format_explicit = false;
     std::optional<bool> host_codebooks;
@@ -212,6 +213,7 @@ class Drafter {
     virtual bool supports_tree_mode() const noexcept { return false; }
     virtual void set_tree_mode(bool /*enabled*/, float /*tree_temp*/, float /*depth_decay*/,
                                int /*max_width*/) noexcept {}
+    virtual void set_max_verify_nodes(int /*max_nodes*/) noexcept {}
     virtual void set_suffix_hint(int /*match_len*/,
                                  std::span<const int32_t> /*tokens*/) noexcept {}
     virtual bool supports_device_overlap() const noexcept { return false; }

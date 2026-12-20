@@ -231,7 +231,7 @@ draft::Proposal DFlash2::make_proposal(bool stochastic) const noexcept {
         p.tree_spec_dev = &params_dev_->tree_spec;
         p.tree_spec_5_dev = &params_dev_->tree_spec_5;
         p.tree_meta_dev = &params_dev_->tree_meta;
-        p.host_count = max_tokens_;
+        p.host_count = seppia::kernels::k_max_tree_nodes - 1;
     } else if (stochastic && params_dev_ != nullptr) {
         p.sparse_ids_dev = params_dev_->sparse_ids;
         p.sparse_probs_dev = params_dev_->sparse_probs;
@@ -472,7 +472,7 @@ void DFlash2::commit_taps_only(const uint16_t* taps_bf16_dev, int rows, int star
 void DFlash2::launch_draft(int32_t anchor_token, const int32_t* anchor_dev, int token_pos,
                            float temperature, uint64_t seed, Stream stream) {
     last_stream_ = stream;
-    const float eff_temp = (temperature > 0.0f) ? (temperature * k_draft_temp_scale) : 0.0f;
+    const float raw_temp = (temperature > 0.0f) ? temperature : 0.0f;
     if (embed_on_host_) {
         SEPPIA_CHECK(anchor_dev == nullptr, "dflash2: host embedding requires host anchor token");
         reset_staged_embed_anchors(stream);
@@ -488,7 +488,7 @@ void DFlash2::launch_draft(int32_t anchor_token, const int32_t* anchor_dev, int 
     const SuffixHint hint = suffix_hint_;
     suffix_hint_ = {};
     kernels::set_params(params_dev_, anchor_token, anchor_dev, cfg_.mask_token_id, cfg_.block_size,
-                        static_cast<int64_t>(token_pos), eff_temp, stream, sampling_top_k_,
+                        static_cast<int64_t>(token_pos), raw_temp, stream, sampling_top_k_,
                         sampling_top_p_, seed, use_tree ? tree_temp_ : 0.0f, tree_depth_decay_,
                         tree_max_width_, hint, 0, cfg_.vocab_size);
     if (use_tree) {
@@ -500,7 +500,15 @@ void DFlash2::launch_draft(int32_t anchor_token, const int32_t* anchor_dev, int 
             run_draft_pass(c, active_tier_, true);
         }
     } else if (use_cuda_graphs_ && graph_ready_) {
-        draft_graphs_[static_cast<std::size_t>(active_tier_)].launch(stream);
+        auto& g = draft_graphs_[static_cast<std::size_t>(active_tier_)];
+        if (!g.is_ready()) {
+            g.capture(stream, [this, stream]() {
+                nn::Ctx c = nn::Ctx::over(scratch_base_, scratch_bytes_, stream);
+                run_draft_pass(c, active_tier_, false);
+            });
+            g.instantiate(stream);
+        }
+        g.launch(stream);
     } else {
         nn::Ctx c = nn::Ctx::over(scratch_base_, scratch_bytes_, stream);
         run_draft_pass(c, active_tier_, false);
@@ -631,7 +639,7 @@ draft::Proposal DFlash2::advance(std::span<const int32_t> verified_tokens,
     if (use_cuda_graphs_ && graph_ready_ && commit_rows <= cfg_.block_size &&
         commit_rows <= ring_slots_) {
         const bool use_tree = tree_mode_ && supports_tree_mode();
-        const float eff_temp = (temperature > 0.0f) ? (temperature * k_draft_temp_scale) : 0.0f;
+        const float raw_temp = (temperature > 0.0f) ? temperature : 0.0f;
         const SuffixHint hint = suffix_hint_;
         suffix_hint_ = {};
         const std::size_t tap_stride =
@@ -644,7 +652,7 @@ draft::Proposal DFlash2::advance(std::span<const int32_t> verified_tokens,
             kernels::set_advance_params(params_dev_, 0, verified_tokens_dev + (commit_rows - 1),
                                         cfg_.mask_token_id, cfg_.block_size,
                                         static_cast<int64_t>(commit_start),
-                                        static_cast<int64_t>(next_pos), eff_temp, stream,
+                                        static_cast<int64_t>(next_pos), raw_temp, stream,
                                         sampling_top_k_, sampling_top_p_, seed,
                                         use_tree ? tree_temp_ : 0.0f, tree_depth_decay_,
                                         tree_max_width_, hint, 0, cfg_.vocab_size);
@@ -663,7 +671,7 @@ draft::Proposal DFlash2::advance(std::span<const int32_t> verified_tokens,
             }
             kernels::set_advance_params(params_dev_, safe_anchor, nullptr, cfg_.mask_token_id,
                                         cfg_.block_size, static_cast<int64_t>(commit_start),
-                                        static_cast<int64_t>(next_pos), eff_temp, stream,
+                                        static_cast<int64_t>(next_pos), raw_temp, stream,
                                         sampling_top_k_, sampling_top_p_, seed,
                                         use_tree ? tree_temp_ : 0.0f, tree_depth_decay_,
                                         tree_max_width_, hint, 0, cfg_.vocab_size);
@@ -674,10 +682,18 @@ draft::Proposal DFlash2::advance(std::span<const int32_t> verified_tokens,
             ensure_tree_graph(stream);
             draft_tree_graphs_[static_cast<std::size_t>(active_tier_)].launch(stream);
         } else {
-            draft_graphs_[static_cast<std::size_t>(active_tier_)].launch(stream);
+            auto& g = draft_graphs_[static_cast<std::size_t>(active_tier_)];
+            if (!g.is_ready()) {
+                g.capture(stream, [this, stream]() {
+                    nn::Ctx c = nn::Ctx::over(scratch_base_, scratch_bytes_, stream);
+                    run_draft_pass(c, active_tier_, false);
+                });
+                g.instantiate(stream);
+            }
+            g.launch(stream);
         }
         length_ = next_pos;
-        return make_proposal(eff_temp > 0.0f);
+        return make_proposal(raw_temp > 0.0f);
     }
 
     commit_taps_only(verified_taps_bf16_dev, commit_rows, commit_start, stream);
@@ -729,7 +745,7 @@ int DFlash2::cascade_draft_tokens(int32_t anchor_token, int base_pos, int rope_o
     last_stream_ = stream;
     const int32_t safe_anchor = draft::sanitize_token_id(anchor_token, cfg_.mask_token_id);
     if (safe_anchor < 0 || safe_anchor >= cfg_.vocab_size) return 0;
-    const float eff_temp = (temperature > 0.0f) ? (temperature * k_draft_temp_scale) : 0.0f;
+    const float raw_temp = (temperature > 0.0f) ? temperature : 0.0f;
     if (embed_on_host_) {
         reset_staged_embed_anchors(stream);
         const std::size_t row_bytes =
@@ -741,11 +757,19 @@ int DFlash2::cascade_draft_tokens(int32_t anchor_token, int base_pos, int rope_o
     }
     sync_active_shortlist(stream);
     kernels::set_params(params_dev_, safe_anchor, nullptr, cfg_.mask_token_id, cfg_.block_size,
-                        static_cast<int64_t>(base_pos), eff_temp, stream, sampling_top_k_,
+                        static_cast<int64_t>(base_pos), raw_temp, stream, sampling_top_k_,
                         sampling_top_p_, seed, 0.0f, tree_depth_decay_, tree_max_width_, {},
                         static_cast<int64_t>(rope_offset));
     if (use_cuda_graphs_ && graph_ready_) {
-        draft_graphs_[static_cast<std::size_t>(active_tier_)].launch(stream);
+        auto& g = draft_graphs_[static_cast<std::size_t>(active_tier_)];
+        if (!g.is_ready()) {
+            g.capture(stream, [this, stream]() {
+                nn::Ctx c = nn::Ctx::over(scratch_base_, scratch_bytes_, stream);
+                run_draft_pass(c, active_tier_, false);
+            });
+            g.instantiate(stream);
+        }
+        g.launch(stream);
     } else {
         nn::Ctx c = nn::Ctx::over(scratch_base_, scratch_bytes_, stream);
         run_draft_pass(c, active_tier_, false);
@@ -790,6 +814,20 @@ void DFlash2::set_tree_mode(bool enabled, float tree_temp, float depth_decay,
     tree_temp_ = tree_temp;
     tree_depth_decay_ = depth_decay;
     tree_max_width_ = max_width;
+}
+
+void DFlash2::set_max_verify_nodes(int max_nodes) noexcept {
+    max_verify_nodes_ = max_nodes > 0 ? max_nodes : 0;
+    const int new_max = (max_verify_nodes_ > 0)
+                            ? std::clamp(max_verify_nodes_ - 1, 1, base_max_tokens_)
+                            : base_max_tokens_;
+    if (new_max == max_tokens_) return;
+    max_tokens_ = new_max;
+    if (tree_mode_ && !supports_tree_mode()) tree_mode_ = false;
+    for (auto& g : draft_graphs_) g.reset();
+    for (auto& g : draft_tree_graphs_) g.reset();
+    tree_graph_ready_ = false;
+    batch_draft_graphs_.clear();
 }
 
 void DFlash2::set_suffix_hint(int match_len, std::span<const int32_t> tokens) noexcept {

@@ -424,8 +424,12 @@ void run_draft_graph(const DraftView& v, nn::Ctx& c) {
     const int conv_group = cfg.conv_group_size;
     const int conv_proj_out = cfg.conv_proj_out();
     const int conv_side_off = conv_taps * cfg.conv_num_groups();
-    const int pred_per_slot =
+    const int base_pred_per_slot =
         batched ? (blk - 1) : ((v.max_tokens > 0) ? v.max_tokens : cfg.num_draft_tokens());
+    const int pred_per_slot =
+        (!batched && v.tree_mode)
+            ? std::min(base_pred_per_slot, seppia::kernels::k_max_tree_nodes - 1)
+            : base_pred_per_slot;
     const int num_pred = num_slots * pred_per_slot;
     const int top_k = cfg.selector_top_k;
     const int rank = cfg.selector_rank;

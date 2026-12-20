@@ -570,9 +570,13 @@ DFlash2::DFlash2(const draft::Settings& settings, const gpu::Facts& facts, bool 
         kv_ring_running_bytes += 2u * layer_kv_bytes_[lu];
     }
     kv_ring_bytes_ = kv_ring_running_bytes;
-    max_tokens_ = (settings.max_tokens_explicit || settings.max_tokens != 7)
-                      ? std::clamp(settings.max_tokens, 1, cfg_.num_draft_tokens())
-                      : cfg_.num_draft_tokens();
+    base_max_tokens_ = (settings.max_tokens_explicit || settings.max_tokens != 7)
+                           ? std::clamp(settings.max_tokens, 1, cfg_.num_draft_tokens())
+                           : cfg_.num_draft_tokens();
+    max_verify_nodes_ = settings.max_verify_nodes > 0 ? settings.max_verify_nodes : 0;
+    max_tokens_ = (max_verify_nodes_ > 0)
+                      ? std::clamp(max_verify_nodes_ - 1, 1, base_max_tokens_)
+                      : base_max_tokens_;
 
     validate_shared_weights(cfg_, shared_weights);
 

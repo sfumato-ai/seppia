@@ -220,11 +220,13 @@ class DFlash2 final : public draft::Drafter {
     draft::Proposal override_proposal(std::span<const int32_t> tokens, Stream stream);
     void set_sampling(int32_t top_k, float top_p) noexcept override;
     bool supports_tree_mode() const noexcept override {
-        return cfg_.block_size == seppia::kernels::k_max_tree_nodes && max_tokens_ == 7 &&
-               cfg_.selector_top_k <= 16;
+        return cfg_.block_size >= seppia::kernels::k_max_tree_nodes &&
+               max_tokens_ >= seppia::kernels::k_max_tree_nodes - 1 &&
+               cfg_.selector_top_k <= k_max_top_k;
     }
     void set_tree_mode(bool enabled, float tree_temp, float depth_decay,
                        int max_width) noexcept override;
+    void set_max_verify_nodes(int max_nodes) noexcept override;
     void set_suffix_hint(int match_len, std::span<const int32_t> tokens) noexcept override;
     int cascade_draft_tokens(int32_t anchor_token, int base_pos, int rope_offset, float temperature,
                              uint64_t seed, std::span<int32_t> out_tokens,
@@ -296,6 +298,8 @@ class DFlash2 final : public draft::Drafter {
     std::vector<std::size_t> layer_kv_bytes_;
     std::vector<std::size_t> layer_kv_offset_;
     int max_tokens_ = 0;
+    int base_max_tokens_ = 0;
+    int max_verify_nodes_ = 0;
     int valid_vocab_ = 0;
     int vocab_override_ = 0;
     int length_ = 0;
