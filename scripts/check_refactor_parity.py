@@ -50,6 +50,7 @@ ANON_NS_DEMANGLED_RE = re.compile(r"(?:\(anonymous namespace\)|_GLOBAL__N_[A-Za-
 NM_LINE_RE = re.compile(r"^[0-9a-fA-F]+\s+([A-Za-z?])\s+(.+)$")
 INTERNAL_SYM_TOKENS = ("(anonymous namespace)", "{lambda", ".cold", ".constprop", ".isra", ".part", ".lto_priv", "[clone ")
 CONSERVED_MARKERS = ("perf_note", "nvtx", "register_model")
+CONSERVED_CTEST_LABELS = frozenset({"cpu", "mt", "l0", "sanitizer_fast"})
 
 
 def norm_posix_path(raw: str) -> str:
@@ -257,6 +258,39 @@ def collect_ctest_tests(build_dir: Path | None, ctest_bin: str = "ctest") -> lis
     return sorted({m.group(1) for line in proc.stdout.splitlines() if (m := CTEST_LINE_RE.match(line))})
 
 
+def collect_ctest_labels(build_dir: Path | None, ctest_bin: str = "ctest") -> dict[str, list[str]] | None:
+    if build_dir is None or not (build_dir / "CTestTestfile.cmake").is_file():
+        return None
+    cmd = [
+        ctest_bin,
+        "--test-dir",
+        str(build_dir),
+        *premerge_gate._ctest_cfg_flags(build_dir),
+        "--show-only=json-v1",
+    ]
+    proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
+    if proc.returncode != 0:
+        return None
+    try:
+        doc = json.loads(proc.stdout)
+    except json.JSONDecodeError:
+        return None
+    tests = doc.get("tests")
+    if not isinstance(tests, list):
+        return None
+    out: dict[str, list[str]] = {}
+    for item in tests:
+        if not isinstance(item, dict) or not isinstance(item.get("name"), str):
+            continue
+        labels: list[str] = []
+        for prop in item.get("properties") or []:
+            if isinstance(prop, dict) and prop.get("name") == "LABELS" and isinstance(prop.get("value"), list):
+                labels = sorted({str(v) for v in prop["value"] if str(v) in CONSERVED_CTEST_LABELS})
+                break
+        out[item["name"]] = labels
+    return dict(sorted(out.items()))
+
+
 def collect_cuda_kernels(build_dir: Path | None, skip: bool, cuobjdump_arg: str | None, jobs: int) -> dict[str, dict[str, int]] | None:
     if build_dir is None or skip or not build_dir.exists():
         return None
@@ -398,6 +432,34 @@ def compare_snapshots(
     else:
         lines.append("[SKIP] ctest_tests: not present in before snapshot")
 
+    b_labels, a_labels = before.get("ctest_labels"), after.get("ctest_labels")
+    if b_labels is not None:
+        checked += 1
+        if a_labels is None:
+            ok = False
+            lines.append(f"[FAIL] ctest_labels: present in before ({len(b_labels)}) but missing in after")
+        else:
+            errs = []
+            for test_name, req_labels in sorted(b_labels.items()):
+                conserved_req = {str(lbl) for lbl in req_labels if str(lbl) in CONSERVED_CTEST_LABELS}
+                if not conserved_req:
+                    continue
+                if test_name not in a_labels:
+                    errs.append(f"  missing test labels: {test_name} (required {sorted(conserved_req)})")
+                    continue
+                after_set = {str(lbl) for lbl in a_labels[test_name]}
+                dropped = sorted(conserved_req - after_set)
+                if dropped:
+                    errs.append(f"  dropped labels on {test_name}: {dropped}")
+            ok &= not errs
+            lines.extend(
+                [f"[FAIL] ctest_labels: {len(errs)} violation(s) across {len(b_labels)} test(s)", *errs[:30]]
+                if errs
+                else [f"[PASS] ctest_labels: {len(b_labels)} test(s) conserved (cpu/mt/l0/sanitizer_fast)"]
+            )
+    else:
+        lines.append("[SKIP] ctest_labels: not present in before snapshot")
+
     b_m, a_m = before.get("source_markers"), after.get("source_markers")
     if b_m:
         checked += 1
@@ -482,6 +544,7 @@ def main(argv: list[str] | None = None) -> int:
             "compile_flags": collect_compile_flags(repo_root, build_dir),
             "source_markers": collect_source_markers(repo_root, scopes),
             "ctest_tests": collect_ctest_tests(build_dir, args.ctest),
+            "ctest_labels": collect_ctest_labels(build_dir, args.ctest),
             "cuda_kernels": collect_cuda_kernels(build_dir, args.skip_kernels, args.cuobjdump, args.jobs),
             "exported_symbols": collect_exported_symbols(build_dir, args.binary, args.nm),
         }

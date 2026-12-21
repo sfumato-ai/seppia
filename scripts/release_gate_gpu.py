@@ -124,6 +124,43 @@ CASE_SPECS: tuple[dict[str, Any], ...] = (
         "required_slots": ("qwen4_iq4xs", "qwen4_dflash2"),
         "description": "profile_mem 0 MiB VRAM leak + validate --compare-logits (+ optional truetok/nsys)",
     },
+    {
+        "id": "Z1_zero_flag_defaults",
+        "tiers": ("quick", "release"),
+        "required_slots": ("qwen4_iq4xs",),
+        "optional_slots": ("qwen4_dflash2",),
+        "description": "Zero tuning flags: seppia plan --json == /v1/stats parity + decode/spec/l2_hints ON + 0 fallbacks",
+    },
+    {
+        "id": "L1_long_ctx_kv_grow",
+        "tiers": ("release",),
+        "required_slots": ("qwen4_iq4xs",),
+        "optional_slots": ("qwen4_dflash2",),
+        "description": "512K-700K kv-grow elastic shrink bound, spill hit floor, and full MoE regrow recovery",
+    },
+)
+
+ZERO_FLAG_FORBIDDEN_ARGS: frozenset[str] = frozenset(
+    {
+        "--quant",
+        "--ctx",
+        "--prefill-chunk",
+        "--vram-budget",
+        "--vram-reserve",
+        "--vram-reserve-mib",
+        "--moe-host-budget",
+        "--moe-host-mb",
+        "--kv-host-budget",
+        "--kv-grow",
+        "--spill-mode",
+        "--max-batch",
+        "--embed-host",
+        "--vision",
+        "--lm-head-q6",
+        "--draft-tokens",
+        "--draft-profile",
+        "--profile",
+    }
 )
 
 PERF_KV_RE = re.compile(r"([A-Za-z0-9_]+)=([^\s]+)")
@@ -214,6 +251,9 @@ def parse_perf_lines(stderr_text: str) -> dict[str, Any]:
             "decode_tok_s": decode_tok_s,
             "spill_mode": fields.get("spill_mode"),
             "spill_hit_pct": _strip_suffix_float(fields.get("spill_hit", ""), "%"),
+            "cpu_misses": int(fields["cpu_misses"]) if fields.get("cpu_misses", "").isdigit() else None,
+            "promotions": int(fields["promotions"]) if fields.get("promotions", "").isdigit() else None,
+            "crossover_tokens": int(fields["m_cross"]) if fields.get("m_cross", "").isdigit() else None,
         }
         if "vram" in fields and "/" in fields["vram"]:
             used_s, tot_s = fields["vram"].split("/", 1)
@@ -252,23 +292,239 @@ def parse_server_stats(stats: dict[str, Any] | None) -> dict[str, Any]:
     drafter = stats.get("drafter") if isinstance(stats.get("drafter"), dict) else {}
     gates = stats.get("perf_gates") if isinstance(stats.get("perf_gates"), dict) else {}
     spill = stats.get("spill") if isinstance(stats.get("spill"), dict) else {}
+    moe_cache = stats.get("moe_cache") if isinstance(stats.get("moe_cache"), dict) else {}
     kv = stats.get("kv") if isinstance(stats.get("kv"), dict) else {}
     warns: list[str] = []
     for n in gates.get("fallback_notes") or []:
         if isinstance(n, dict):
             warns.append(f"{n.get('tag', 'unknown')}(x{n.get('count', 1)})")
     ws_bytes = int(drafter.get("workspace_bytes") or 0)
-    return {
+    out: dict[str, Any] = {
         "available": True,
         "actual_slots": int(batch.get("max") or 0),
+        "drafter_kind": str(drafter.get("kind") or "none"),
+        "drafter_format": str(drafter.get("format") or ""),
+        "drafter_max_verify_nodes": (
+            int(drafter["max_verify_nodes"])
+            if isinstance(drafter.get("max_verify_nodes"), int)
+            else None
+        ),
         "drafter_workspace_mib": round(ws_bytes / (1024.0 * 1024.0), 2),
         "decode_graph": str(gates.get("decode_graph") or "N/A"),
         "spec_graph": str(gates.get("spec_graph") or "N/A"),
+        "l2_hints": str(gates.get("l2_hints") or "N/A"),
         "kv_format": str(kv.get("format") or ""),
+        "kv_mapped_pages": int(kv.get("mapped_pages") or 0),
+        "kv_reserved_pages": int(kv.get("reserved_pages") or 0),
         "spill_active": bool(spill.get("active", False)),
         "spill_mode": str(spill.get("mode") or ""),
+        "spill_hit_pct": _finite_num(spill.get("hit_pct")),
+        "spill_elastic_layers": (
+            int(spill["elastic_layers"]) if isinstance(spill.get("elastic_layers"), int) else None
+        ),
+        "min_layer_live_slots": (
+            int(spill["min_layer_live_slots"])
+            if isinstance(spill.get("min_layer_live_slots"), int)
+            else (
+                int(moe_cache["live_slots"])
+                if isinstance(moe_cache.get("live_slots"), int)
+                else None
+            )
+        ),
+        "max_layer_slots": (
+            int(spill["max_layer_slots"])
+            if isinstance(spill.get("max_layer_slots"), int)
+            else (
+                int(moe_cache["max_slots"])
+                if isinstance(moe_cache.get("max_slots"), int)
+                else None
+            )
+        ),
         "perf_warns": warns,
     }
+    return out
+
+
+def assert_zero_tuning_flags(argv: list[str]) -> list[str]:
+    """Return any forbidden tuning flags passed to a zero-flag default gate."""
+    bad: list[str] = []
+    for tok in argv:
+        flag = tok.split("=", 1)[0].strip()
+        if flag in ZERO_FLAG_FORBIDDEN_ARGS:
+            bad.append(tok)
+    return bad
+
+
+def validate_plan_vs_stats_parity(
+    plan_doc: dict[str, Any] | None,
+    stats_doc: dict[str, Any] | None,
+) -> list[str]:
+    """Validate contract parity between `seppia plan --json` and live `/v1/stats`."""
+    if not isinstance(plan_doc, dict):
+        return ["plan_json unavailable or invalid"]
+    if not isinstance(stats_doc, dict):
+        return ["stats_json unavailable or invalid"]
+
+    mismatches: list[str] = []
+    if not plan_doc.get("is_feasible", True):
+        mismatches.append(f"plan infeasible: {plan_doc.get('reject_reason', 'unknown')}")
+
+    kv = stats_doc.get("kv") if isinstance(stats_doc.get("kv"), dict) else {}
+    plan_kv = str(plan_doc.get("resolved_kv_format") or "").strip().lower()
+    stats_kv = str(kv.get("format") or "").strip().lower()
+    if plan_kv and stats_kv and plan_kv != stats_kv:
+        mismatches.append(f"kv.format mismatch: plan={plan_kv!r} vs stats={stats_kv!r}")
+
+    batch = stats_doc.get("batch") if isinstance(stats_doc.get("batch"), dict) else {}
+    rec_slots = plan_doc.get("recommended_max_slots")
+    actual_slots = batch.get("max")
+    if isinstance(rec_slots, int) and rec_slots > 0 and isinstance(actual_slots, int) and actual_slots > 0:
+        if actual_slots > rec_slots:
+            mismatches.append(
+                f"batch.max={actual_slots} exceeds plan.recommended_max_slots={rec_slots}"
+            )
+
+    spec = plan_doc.get("spec") if isinstance(plan_doc.get("spec"), dict) else {}
+    drafter = stats_doc.get("drafter") if isinstance(stats_doc.get("drafter"), dict) else {}
+    plan_dk = str(spec.get("kind") or "").strip().lower()
+    stats_dk = str(drafter.get("kind") or "").strip().lower()
+    if plan_dk and stats_dk and plan_dk != stats_dk:
+        mismatches.append(f"drafter.kind mismatch: plan={plan_dk!r} vs stats={stats_dk!r}")
+
+    plan_dfmt = str(spec.get("drafter_format") or "").strip().lower()
+    stats_dfmt = str(drafter.get("format") or "").strip().lower()
+    if plan_dfmt and stats_dfmt and plan_dfmt != stats_dfmt:
+        mismatches.append(f"drafter.format mismatch: plan={plan_dfmt!r} vs stats={stats_dfmt!r}")
+
+    plan_nodes = spec.get("max_verify_nodes")
+    stats_nodes = drafter.get("max_verify_nodes")
+    if isinstance(plan_nodes, int) and isinstance(stats_nodes, int) and plan_nodes != stats_nodes:
+        mismatches.append(
+            f"drafter.max_verify_nodes mismatch: plan={plan_nodes} vs stats={stats_nodes}"
+        )
+
+    spill = stats_doc.get("spill") if isinstance(stats_doc.get("spill"), dict) else {}
+    if isinstance(plan_doc.get("has_spilled_experts"), bool) and isinstance(spill.get("active"), bool):
+        if plan_doc["has_spilled_experts"] != spill["active"]:
+            mismatches.append(
+                f"spill.active mismatch: plan={plan_doc['has_spilled_experts']} vs stats={spill['active']}"
+            )
+
+    plan_elastic: int | None = None
+    if isinstance(plan_doc.get("elastic_layers"), int):
+        plan_elastic = int(plan_doc["elastic_layers"])
+    elif isinstance(plan_doc.get("expert_layers"), list):
+        el_layers = [
+            layer
+            for layer in plan_doc["expert_layers"]
+            if isinstance(layer, dict) and isinstance(layer.get("is_elastic"), bool)
+        ]
+        if el_layers:
+            plan_elastic = sum(1 for layer in el_layers if layer["is_elastic"])
+    stats_elastic = spill.get("elastic_layers")
+    if plan_elastic is not None and isinstance(stats_elastic, int) and plan_elastic != stats_elastic:
+        mismatches.append(
+            f"spill.elastic_layers mismatch: plan={plan_elastic} vs stats={stats_elastic}"
+        )
+
+    return mismatches
+
+
+def check_elastic_shrink_bound(
+    released_moe_bytes: int,
+    deficit_bytes: int,
+    per_plane_stride_bytes: list[int],
+    granularity_bytes: int = 2 * 1024 * 1024,
+) -> tuple[bool, int]:
+    """Verify released MoE bytes do not exceed deficit + one granularity-aligned step per plane."""
+    slack = 0
+    for stride in per_plane_stride_bytes:
+        if stride <= 0:
+            continue
+        if granularity_bytes > 0:
+            step = ((stride + granularity_bytes - 1) // granularity_bytes) * granularity_bytes
+        else:
+            step = stride
+        slack += step
+    limit = max(0, deficit_bytes) + slack
+    return released_moe_bytes <= limit, limit
+
+
+def build_l1_args(
+    manifest: dict[str, Path],
+    *,
+    kv_format: str = "fp8",
+    ctx_tokens: int = 1048576,
+) -> list[str]:
+    """Build CLI flags for L1_long_ctx_kv_grow 512K-700K stress."""
+    args = ["--ctx", str(ctx_tokens), "--kv-grow", "on", "--quant", f"kv={kv_format}"]
+    dflash = manifest.get("qwen4_dflash2")
+    if dflash is not None and dflash.exists():
+        args += ["--drafter", "dflash2", "--drafter-path", str(dflash)]
+    return args
+
+
+def build_vram_balloon_profile_cmd(
+    seppia_cmd: list[str],
+    *,
+    leave_mib: int,
+    balloon_bin: Path,
+    ram_cap: str | None = None,
+    warm_max_write_mb: float | None = None,
+) -> list[str]:
+    """Build a profile_mem.py command using vram_balloon to simulate 12/16/22 GiB tiers."""
+    if leave_mib <= 0:
+        raise ValueError(f"leave_mib must be > 0, got {leave_mib}")
+    cmd = [
+        sys.executable,
+        str(ROOT / "scripts" / "profile_mem.py"),
+        "--repeat",
+        "2",
+        "--vram-leave-mib",
+        str(leave_mib),
+        "--balloon-bin",
+        str(balloon_bin),
+        "--forbid-nonzero",
+        "--forbid-orphans",
+        "--max-vram-leak-mb",
+        "0",
+    ]
+    if ram_cap:
+        cmd += ["--ram-cap", ram_cap]
+    if warm_max_write_mb is not None:
+        cmd += ["--warm-max-write-mb", str(warm_max_write_mb)]
+    cmd += ["--", *seppia_cmd]
+    return cmd
+
+
+def build_sm80_qwen4_gate_args(
+    manifest: dict[str, Path],
+    *,
+    cc: str = "sm_80",
+) -> list[str]:
+    """Build A100/sm_80 (#474) Qwen4+DFlash2 release gate flags (zero tuning flags by default)."""
+    if cc.strip().lower() not in ("sm_80", "sm_86", "sm_89", "sm_120", "sm_120a"):
+        raise ValueError(f"unsupported compute capability for Qwen4 gate: {cc!r}")
+    args: list[str] = []
+    dflash = manifest.get("qwen4_dflash2")
+    if dflash is not None and dflash.exists():
+        args += ["--drafter", "dflash2", "--drafter-path", str(dflash)]
+    return args
+
+
+def validate_sampled_grammar_gate(
+    perf_record: dict[str, Any],
+    stats_doc: dict[str, Any],
+) -> list[str]:
+    """Assert --sampled-grammar disables mega_graph via constraint with zero fallback notes."""
+    errors: list[str] = []
+    mg = str(perf_record.get("mega_graph") or "")
+    if mg != "OFF(constraint)":
+        errors.append(f"mega_graph={mg!r} (expected 'OFF(constraint)' under active grammar)")
+    sstats = parse_server_stats(stats_doc)
+    if sstats.get("perf_warns"):
+        errors.append(f"sampled-grammar emitted unexpected fallback_notes: {sstats['perf_warns']}")
+    return errors
 
 
 def filter_unexpected_perf_warns(
@@ -325,6 +581,32 @@ def evaluate_case_floors(
         _check_graph_gate("decode_graph", metrics["decode_graph"], failures, case_id, required=True)
     if "spec_graph" in metrics:
         _check_graph_gate("spec_graph", metrics["spec_graph"], failures, case_id, required=False)
+    if metrics.get("require_l2_hints"):
+        _check_graph_gate("l2_hints", metrics.get("l2_hints", "N/A"), failures, case_id, required=True)
+
+    if "zero_tuning_flags_ok" in metrics and not bool(metrics["zero_tuning_flags_ok"]):
+        failures.append(
+            f"{case_id}: forbidden tuning flags passed to zero-flag gate: "
+            f"{metrics.get('forbidden_tuning_flags', [])}"
+        )
+    parity_errs = metrics.get("plan_stats_parity_errors")
+    if isinstance(parity_errs, list) and parity_errs:
+        failures.append(f"{case_id}: plan --json != /v1/stats parity: {parity_errs}")
+
+    if "min_spill_hit_pct" in metrics:
+        floor_hit = float(metrics["min_spill_hit_pct"])
+        got_hit = metrics.get("spill_hit_pct")
+        if got_hit is None:
+            failures.append(f"{case_id}: missing spill_hit_pct telemetry (floor={floor_hit:.1f}%)")
+        elif float(got_hit) < floor_hit:
+            failures.append(f"{case_id}: spill_hit_pct={float(got_hit):.2f}% < floor {floor_hit:.1f}%")
+    if "regrow_recovered" in metrics and not bool(metrics["regrow_recovered"]):
+        failures.append(f"{case_id}: MoE cache failed to regrow to max_layer_slots after long-ctx release")
+    if "elastic_shrink_within_bound" in metrics and not bool(metrics["elastic_shrink_within_bound"]):
+        failures.append(f"{case_id}: elastic MoE shrink exceeded single-step granularity bound")
+    sg_errs = metrics.get("sampled_grammar_errors")
+    if isinstance(sg_errs, list) and sg_errs:
+        failures.append(f"{case_id}: sampled-grammar gate failed: {sg_errs}")
 
     if "reuse_mode" in metrics and metrics.get("expect_reuse", True):
         rm = str(metrics["reuse_mode"])
@@ -1292,6 +1574,92 @@ def _run_case(
                     raise RuntimeError(f"check_nsys_budget.py failed (rc={bud_p.returncode}): {bud_p.stderr[-400:]}")
                 out["nsys_checked"] = True
             return out
+
+    if cid == "Z1_zero_flag_defaults":
+        model_path = manifest["qwen4_iq4xs"]
+        extra_args: list[str] = []
+        forbidden = assert_zero_tuning_flags(extra_args)
+        plan_proc = subprocess.run(
+            [str(seppia_bin), "plan", str(model_path), "--json"],
+            cwd=ROOT,
+            capture_output=True,
+            text=True,
+        )
+        if plan_proc.returncode != 0:
+            raise RuntimeError(f"seppia plan --json failed (rc={plan_proc.returncode}): {plan_proc.stderr[-400:]}")
+        plan_doc = json.loads(plan_proc.stdout)
+        prompt = make_reuse_prompt(2048)
+        with managed_server(seppia_bin, model_path, extra_args, port) as (url, log_path):
+            _chat_completion(url, prompt, max_tokens=64)
+            _chat_completion(url, prompt + "\nConfirm again concisely.", max_tokens=64)
+            stats_raw = _http_json(f"{url}/v1/stats", None, timeout_s=10.0)
+            log_text = log_path.read_text(encoding="utf-8", errors="replace")
+        perf = parse_perf_lines(log_text)
+        sstats = parse_server_stats(stats_raw)
+        recs = perf["records"]
+        if len(recs) < 2:
+            raise RuntimeError(f"Z1 expected >=2 [seppia:perf] lines, got {len(recs)}")
+        turn1, turn2 = recs[-2], recs[-1]
+        parity_errors = validate_plan_vs_stats_parity(plan_doc, stats_raw)
+        return {
+            "model_id": "qwen4_iq4xs",
+            "kv_format": sstats["kv_format"] or turn2["kv_format"],
+            "zero_tuning_flags_ok": len(forbidden) == 0,
+            "forbidden_tuning_flags": forbidden,
+            "plan_stats_parity_errors": parity_errors,
+            "require_l2_hints": True,
+            "l2_hints": sstats["l2_hints"] if sstats["l2_hints"] != "N/A" else turn2["l2_hints"],
+            "decode_graph": turn2["decode_graph"],
+            "spec_graph": turn2["spec_graph"],
+            "reuse_mode": turn2["reuse_mode"],
+            "reused_pct": turn2["reused_pct"],
+            "prefill_tok_s": turn1["prefill_tok_s"],
+            "decode_tok_s": turn2["decode_tok_s"],
+            "accept_rate": turn2["accept_rate"],
+            "perf_warns": sorted(set(perf["perf_warns"] + sstats["perf_warns"])),
+        }
+
+    if cid == "L1_long_ctx_kv_grow":
+        model_path = manifest["qwen4_iq4xs"]
+        extra_args = build_l1_args(manifest, kv_format="fp8", ctx_tokens=1048576)
+        short_prompt = "State 19 * 29 as a single integer."
+        long_prompt = make_reuse_prompt(524288)
+        with managed_server(seppia_bin, model_path, extra_args, port, startup_timeout_s=240.0) as (url, log_path):
+            _chat_completion(url, short_prompt, max_tokens=32)
+            stats_before = _http_json(f"{url}/v1/stats", None, timeout_s=10.0)
+            _chat_completion(url, long_prompt, max_tokens=32)
+            stats_peak = _http_json(f"{url}/v1/stats", None, timeout_s=10.0)
+            _chat_completion(url, short_prompt + " Again.", max_tokens=32)
+            stats_after = _http_json(f"{url}/v1/stats", None, timeout_s=10.0)
+            log_text = log_path.read_text(encoding="utf-8", errors="replace")
+        perf = parse_perf_lines(log_text)
+        s_before = parse_server_stats(stats_before)
+        s_peak = parse_server_stats(stats_peak)
+        s_after = parse_server_stats(stats_after)
+        recs = perf["records"]
+        if len(recs) < 3:
+            raise RuntimeError(f"L1 expected >=3 [seppia:perf] lines, got {len(recs)}")
+        regrow_ok = True
+        if s_after["min_layer_live_slots"] is not None and s_after["max_layer_slots"] is not None:
+            regrow_ok = s_after["min_layer_live_slots"] >= s_after["max_layer_slots"]
+        return {
+            "model_id": "qwen4_iq4xs",
+            "kv_format": s_peak["kv_format"] or "fp8",
+            "decode_graph": recs[-1]["decode_graph"],
+            "spec_graph": recs[-1]["spec_graph"],
+            "prefill_tok_s": recs[-2]["prefill_tok_s"],
+            "decode_tok_s": recs[-1]["decode_tok_s"],
+            "kv_mapped_pages_before": s_before["kv_mapped_pages"],
+            "kv_mapped_pages_peak": s_peak["kv_mapped_pages"],
+            "kv_mapped_pages_after": s_after["kv_mapped_pages"],
+            "spill_elastic_layers": s_peak["spill_elastic_layers"],
+            "spill_hit_pct": s_peak["spill_hit_pct"],
+            "min_layer_live_slots_peak": s_peak["min_layer_live_slots"],
+            "min_layer_live_slots_after": s_after["min_layer_live_slots"],
+            "max_layer_slots": s_after["max_layer_slots"],
+            "regrow_recovered": regrow_ok,
+            "perf_warns": sorted(set(perf["perf_warns"] + s_after["perf_warns"])),
+        }
 
     raise ValueError(f"unknown case id: {cid}")
 

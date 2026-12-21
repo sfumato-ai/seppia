@@ -1509,6 +1509,53 @@ bool test_sample_slots_fast_65k_graph(const GpuContext& ctx) {
     return ok;
 }
 
+bool test_v26_all_zero_bitmask_and_padded_vocab_poison(const GpuContext& ctx) {
+    bool ok = true;
+    HeadWs hws(8);
+
+    for (int v : {63, 4097, 151936}) {
+        const int stride = ((v + 127) / 128) * 128;
+        std::vector<float> h_logits(static_cast<std::size_t>(stride), -1.0f);
+        h_logits[static_cast<std::size_t>(v - 1)] = 4.5f;
+        for (int p = v; p < stride; ++p) h_logits[static_cast<std::size_t>(p)] = 50.0f;
+
+        DeviceArray<float> d_logits(h_logits);
+        DeviceArray<int32_t> d_out(1);
+        head::argmax(d_logits.get(), 1, v, stride, d_out.get(), hws.view(), ctx.stream.get());
+        ctx.sync();
+        const int32_t arg = d_out.download()[0];
+        ok &= (arg == v - 1);
+
+        head::SamplerRng rng{42u, 0u};
+        head::sample(d_logits.get(), 1, v, stride, {0.7f, v + 50, 1e-6f, 0.0f}, rng, d_out.get(),
+                     hws.view(), ctx.stream.get());
+        ctx.sync();
+        const int32_t smp = d_out.download()[0];
+        ok &= (smp >= 0 && smp < v);
+    }
+
+    {
+        constexpr int k_v = 256;
+        constexpr int k_words = (k_v + 31) / 32;
+        std::vector<float> h_logits(k_v, 1.0f);
+        h_logits[17] = 10.0f;
+        std::vector<uint32_t> zero_mask(k_words, 0u);
+
+        DeviceArray<float> d_logits(h_logits);
+        DeviceArray<uint32_t> d_mask(zero_mask);
+        DeviceArray<int32_t> d_out(1);
+        head::apply_bitmask(d_logits.get(), d_mask.get(), 1, k_v, k_v, k_words, ctx.stream.get());
+        head::SamplerRng rng{99u, 0u};
+        head::sample(d_logits.get(), 1, k_v, k_v, {0.8f, 0, 1.0f, 0.0f}, rng, d_out.get(),
+                     hws.view(), ctx.stream.get());
+        ctx.sync();
+        const int32_t got = d_out.download()[0];
+        ok &= (got >= 0 && got < k_v);
+    }
+    std::printf("%s v26_all_zero_bitmask_and_padded_vocab_poison\n", ok ? "PASS" : "FAIL");
+    return ok;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1536,6 +1583,7 @@ int main(int argc, char** argv) {
         ok &= test_verify_coupled_argmax_and_topk_slots(ctx);
         ok &= test_verify_coupled_slots_tree(ctx);
         ok &= test_sample_slots_fast_65k_graph(ctx);
+        ok &= test_v26_all_zero_bitmask_and_padded_vocab_poison(ctx);
         SEPPIA_TEST_CHECK(ok);
     });
 }

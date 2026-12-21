@@ -968,6 +968,222 @@ class ReleaseGateGpuTests(unittest.TestCase):
                 self.assertNotIn("inf", row)
                 self.assertIn("| - | - | skipped |", row)
 
+    def test_z1_zero_flag_parity_and_l1_long_ctx_hooks(self) -> None:
+        self.assertEqual(gate.assert_zero_tuning_flags([]), [])
+        self.assertEqual(gate.assert_zero_tuning_flags(["--host", "127.0.0.1", "--port", "8080"]), [])
+        bad_flags = gate.assert_zero_tuning_flags(["--quant", "kv=fp8", "--ctx=1048576", "--vram-budget", "20gb"])
+        self.assertEqual(bad_flags, ["--quant", "--ctx=1048576", "--vram-budget"])
+
+        plan_ok = {
+            "is_feasible": True,
+            "resolved_kv_format": "fp8",
+            "recommended_max_slots": 4,
+            "has_spilled_experts": True,
+            "elastic_layers": 40,
+            "spec": {
+                "kind": "dflash2",
+                "drafter_format": "int8",
+                "max_verify_nodes": 8,
+            },
+        }
+        stats_ok = {
+            "kv": {"format": "fp8", "mapped_pages": 64, "reserved_pages": 4096},
+            "batch": {"current": 0, "max": 4},
+            "drafter": {
+                "kind": "dflash2",
+                "format": "int8",
+                "max_verify_nodes": 8,
+                "workspace_bytes": 16 * 1024 * 1024,
+            },
+            "spill": {
+                "active": True,
+                "mode": "hybrid",
+                "hit_pct": 94.5,
+                "elastic_layers": 40,
+                "min_layer_live_slots": 256,
+                "max_layer_slots": 256,
+            },
+            "perf_gates": {
+                "decode_graph": "ON(replays=64)",
+                "spec_graph": "ON(replays=16)",
+                "l2_hints": "ON",
+                "fallback_notes": [],
+            },
+        }
+        self.assertEqual(gate.validate_plan_vs_stats_parity(plan_ok, stats_ok), [])
+
+        # Mutation checks: every parity mismatch MUST fail closed
+        bad_kv = json.loads(json.dumps(stats_ok))
+        bad_kv["kv"]["format"] = "int8"
+        self.assertTrue(any("kv.format" in e for e in gate.validate_plan_vs_stats_parity(plan_ok, bad_kv)))
+
+        bad_dfmt = json.loads(json.dumps(stats_ok))
+        bad_dfmt["drafter"]["format"] = "int4"
+        self.assertTrue(any("drafter.format" in e for e in gate.validate_plan_vs_stats_parity(plan_ok, bad_dfmt)))
+
+        bad_nodes = json.loads(json.dumps(stats_ok))
+        bad_nodes["drafter"]["max_verify_nodes"] = 4
+        self.assertTrue(any("max_verify_nodes" in e for e in gate.validate_plan_vs_stats_parity(plan_ok, bad_nodes)))
+
+        bad_el = json.loads(json.dumps(stats_ok))
+        bad_el["spill"]["elastic_layers"] = 16
+        self.assertTrue(any("elastic_layers" in e for e in gate.validate_plan_vs_stats_parity(plan_ok, bad_el)))
+
+        bad_batch = json.loads(json.dumps(stats_ok))
+        bad_batch["batch"]["max"] = 8
+        self.assertTrue(any("batch.max" in e for e in gate.validate_plan_vs_stats_parity(plan_ok, bad_batch)))
+
+        # Extended perf line parsing (cpu_misses, promotions, m_cross)
+        ext_stderr = (
+            "[seppia:perf] decode_graph=ON(replays=32) spec_graph=ON(replays=8) l2_hints=ON "
+            "kv_format=fp8 spill_mode=hybrid spill_hit=94.2% cpu_misses=12 promotions=5 m_cross=48 "
+            "reuse=extend reused=2000 prefilled=48 generated=64 accept=4.10/rnd "
+            "prefill=0.010s decode=0.350s ttft=0.012s total=0.360s\n"
+        )
+        rec = gate.parse_perf_lines(ext_stderr)["records"][0]
+        self.assertEqual(rec["cpu_misses"], 12)
+        self.assertEqual(rec["promotions"], 5)
+        self.assertEqual(rec["crossover_tokens"], 48)
+        self.assertAlmostEqual(rec["spill_hit_pct"], 94.2, places=1)
+
+        parsed_stats = gate.parse_server_stats(stats_ok)
+        self.assertEqual(parsed_stats["l2_hints"], "ON")
+        self.assertEqual(parsed_stats["drafter_format"], "int8")
+        self.assertEqual(parsed_stats["drafter_max_verify_nodes"], 8)
+        self.assertEqual(parsed_stats["spill_elastic_layers"], 40)
+        self.assertEqual(parsed_stats["min_layer_live_slots"], 256)
+        self.assertEqual(parsed_stats["max_layer_slots"], 256)
+
+        # Elastic shrink bound: tight single-step passes, 2x overshrink fails
+        mib = 1024 * 1024
+        ok_shrink, lim = gate.check_elastic_shrink_bound(
+            released_moe_bytes=128 * mib + 4 * mib,
+            deficit_bytes=128 * mib,
+            per_plane_stride_bytes=[2 * mib, 2 * mib],
+            granularity_bytes=2 * mib,
+        )
+        self.assertTrue(ok_shrink)
+        self.assertEqual(lim, 132 * mib)
+        bad_shrink, _ = gate.check_elastic_shrink_bound(
+            released_moe_bytes=256 * mib,
+            deficit_bytes=128 * mib,
+            per_plane_stride_bytes=[2 * mib, 2 * mib],
+            granularity_bytes=2 * mib,
+        )
+        self.assertFalse(bad_shrink)
+
+        # Floor evaluation catches degraded spill_hit_pct, failed regrow, l2_hints=OFF, parity mismatch
+        z1_bad = {
+            "zero_tuning_flags_ok": False,
+            "forbidden_tuning_flags": ["--quant"],
+            "plan_stats_parity_errors": ["drafter.format mismatch"],
+            "require_l2_hints": True,
+            "l2_hints": "OFF(disabled)",
+            "decode_graph": "ON(replays=10)",
+            "perf_warns": ["pageable_h2d(x1)"],
+        }
+        z1_fails = "\n".join(gate.evaluate_case_floors("Z1_zero_flag_defaults", z1_bad))
+        self.assertIn("forbidden tuning flags", z1_fails)
+        self.assertIn("plan --json != /v1/stats", z1_fails)
+        self.assertIn("l2_hints", z1_fails)
+        self.assertIn("non-zero perf warnings", z1_fails)
+
+        l1_bad = {
+            "decode_graph": "ON(replays=10)",
+            "min_spill_hit_pct": 85.0,
+            "spill_hit_pct": 52.7,
+            "regrow_recovered": False,
+            "elastic_shrink_within_bound": False,
+            "perf_warns": [],
+        }
+        l1_fails = "\n".join(gate.evaluate_case_floors("L1_long_ctx_kv_grow", l1_bad))
+        self.assertIn("spill_hit_pct=52.70% < floor 85.0%", l1_fails)
+        self.assertIn("failed to regrow", l1_fails)
+        self.assertIn("exceeded single-step granularity bound", l1_fails)
+
+        # Mocked Z1_zero_flag_defaults _run_case E2E verifies zero tuning flags passed to both plan & serve
+        z1_spec = next(s for s in gate.CASE_SPECS if s["id"] == "Z1_zero_flag_defaults")
+        seen_serve_args: list[str] = []
+
+        @contextlib.contextmanager
+        def fake_z1_server(_bin: Path, _model: Path, extra: list[str], _port: int, **_kw):
+            seen_serve_args.extend(extra)
+            with tempfile.NamedTemporaryFile("w", suffix=".log", delete=False) as tf:
+                tf.write(SAMPLE_STDERR)
+                p = Path(tf.name)
+            try:
+                yield "http://127.0.0.1:19998", p
+            finally:
+                p.unlink(missing_ok=True)
+
+        with (
+            mock.patch.object(gate, "managed_server", fake_z1_server),
+            mock.patch.object(
+                gate.subprocess,
+                "run",
+                return_value=mock.Mock(returncode=0, stdout=json.dumps(plan_ok), stderr=""),
+            ),
+            mock.patch.object(gate, "_chat_completion", return_value="ok"),
+            mock.patch.object(gate, "_http_json", return_value=stats_ok),
+        ):
+            z1_res = gate._run_case(
+                z1_spec,
+                seppia_bin=Path("seppia"),
+                manifest={"qwen4_iq4xs": Path("q4.gguf")},
+                port=19998,
+                with_nsys=False,
+                with_truetok=False,
+            )
+        self.assertEqual(seen_serve_args, [])
+        self.assertTrue(z1_res["zero_tuning_flags_ok"])
+        self.assertEqual(z1_res["plan_stats_parity_errors"], [])
+        self.assertEqual(gate.evaluate_case_floors("Z1_zero_flag_defaults", z1_res), [])
+
+    def test_v26_balloon_sm80_and_sampled_grammar_helpers(self) -> None:
+        for leave_mib in (12288, 16384):
+            cmd = gate.build_vram_balloon_profile_cmd(
+                ["./seppia", "bench", "m.gguf"],
+                leave_mib=leave_mib,
+                balloon_bin=Path("build/sm89/vram_balloon"),
+                ram_cap="32G",
+                warm_max_write_mb=64.0,
+            )
+            self.assertIn("--vram-leave-mib", cmd)
+            self.assertEqual(cmd[cmd.index("--vram-leave-mib") + 1], str(leave_mib))
+            self.assertIn("--ram-cap", cmd)
+            self.assertIn("--warm-max-write-mb", cmd)
+            self.assertEqual(cmd[-3:], ["./seppia", "bench", "m.gguf"])
+
+        with self.assertRaises(ValueError):
+            gate.build_vram_balloon_profile_cmd(
+                ["./seppia"], leave_mib=0, balloon_bin=Path("vram_balloon")
+            )
+
+        with tempfile.TemporaryDirectory(prefix="seppia_sm80_") as tmp_s:
+            df = Path(tmp_s) / "dflash2"
+            df.mkdir()
+            sm80_args = gate.build_sm80_qwen4_gate_args({"qwen4_dflash2": df}, cc="sm_80")
+            self.assertEqual(sm80_args, ["--drafter", "dflash2", "--drafter-path", str(df)])
+            self.assertEqual(gate.assert_zero_tuning_flags(sm80_args), [])
+
+        with self.assertRaises(ValueError):
+            gate.build_sm80_qwen4_gate_args({}, cc="sm_50")
+
+        ok_perf = {"mega_graph": "OFF(constraint)"}
+        ok_stats = {"perf_gates": {"fallback_notes": []}}
+        self.assertEqual(gate.validate_sampled_grammar_gate(ok_perf, ok_stats), [])
+
+        bad_perf = {"mega_graph": "OFF(unsupported)"}
+        bad_stats = {"perf_gates": {"fallback_notes": [{"tag": "grammar_fallback", "count": 1}]}}
+        errs = gate.validate_sampled_grammar_gate(bad_perf, bad_stats)
+        self.assertEqual(len(errs), 2)
+        self.assertTrue(any("OFF(constraint)" in e for e in errs))
+        self.assertTrue(any("fallback_notes" in e for e in errs))
+        floor_fails = gate.evaluate_case_floors(
+            "Z1_zero_flag_defaults", {"sampled_grammar_errors": errs, "perf_warns": []}
+        )
+        self.assertTrue(any("sampled-grammar gate failed" in f for f in floor_fails))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

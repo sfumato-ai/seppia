@@ -5,15 +5,23 @@
 #include "pack_v3_writer.h"
 #include "engine/fake.h"
 #include "engine/kv_pool.h"
+#include "engine/options.h"
 #include "engine/scheduler.h"
 #include "inkling2_chat_fixture.h"
 #include "kernels/common/attr_cache.h"
 #include "kernels/common/format_predicates.h"
+#include "models/common/expert_tier_policy.h"
 #include "models/common/model.h"
 #include "models/common/spec/window.h"
 #include "models/qwen4/ple.h"
+#include "plan_fixtures.h"
 #include "qwen4_chat_fixture.h"
+#include "seppia/gpu.h"
+#include "seppia/memory_plan.h"
+#include "serve/history.h"
 #include "serve/http.h"
+#include "serve/metrics.h"
+#include "serve/router.h"
 #include "serve/telemetry.h"
 #include "serve_test_helpers.h"
 #include "test_support.h"
@@ -1756,6 +1764,282 @@ void test_tokenizer_parallel_tsan_stress() {
     SEPPIA_TEST_EQ(invalid_caught.load(std::memory_order_acquire), 2);
 }
 
+void test_expert_tier_policy_concurrent_stress() {
+    const std::array<int, 4> experts_per_layer = {64, 64, 64, 64};
+    models::ExpertTierPolicy policy(experts_per_layer, 0x5E991A0011223344ULL);
+
+    constexpr int k_threads = 8;
+    StartGate gate(k_threads);
+    std::atomic<int> failures{0};
+    std::vector<std::thread> workers;
+    workers.reserve(k_threads);
+
+    for (int t = 0; t < k_threads; ++t) {
+        workers.emplace_back([&, t] {
+            try {
+                std::vector<uint8_t> resident(64, 0);
+                for (std::size_t i = 0; i < 32; ++i) resident[i] = 1;
+                gate.arrive_and_wait();
+
+                for (int iter = 0; iter < 64; ++iter) {
+                    const int layer = (t + iter) & 3;
+                    const std::array<int32_t, 4> hits = {
+                        (t * 7 + iter) % 64,
+                        (t * 11 + iter + 3) % 64,
+                        (t * 13 + iter + 17) % 64,
+                        (t * 17 + iter + 33) % 64,
+                    };
+                    policy.record_hits(layer, hits, 2);
+
+                    const float sc = policy.combined_score(layer, hits[0]);
+                    if (!(sc >= 0.0f) || sc > 1e6f) {
+                        failures.fetch_add(1, std::memory_order_relaxed);
+                    }
+
+                    const auto swaps = policy.select_swaps(layer, resident, 4, 1 + (iter & 3));
+                    if (swaps.size() > 4u) {
+                        failures.fetch_add(1, std::memory_order_relaxed);
+                    }
+
+                    if ((t & 3) == 0 && policy.try_begin_swap()) {
+                        (void)policy.advance_swap(models::SwapState::usage_in_flight,
+                                                  models::SwapState::demote_copy);
+                        (void)policy.advance_swap(models::SwapState::demote_copy,
+                                                  models::SwapState::promote_copy);
+                        policy.unwind_swap();
+                    } else if ((t & 3) == 1 && policy.begin_vmm_reclaim()) {
+                        (void)policy.is_vmm_reclaim_active();
+                        policy.end_vmm_reclaim();
+                    } else if ((t & 3) == 2 && (iter & 7) == 0) {
+                        const auto prof = policy.snapshot_profile();
+                        if (prof.scores.size() != experts_per_layer.size()) {
+                            failures.fetch_add(1, std::memory_order_relaxed);
+                        }
+                        policy.apply_profile(prof);
+                    }
+                    (void)policy.total_tokens();
+                    (void)policy.swap_state();
+                }
+            } catch (...) {
+                failures.fetch_add(1, std::memory_order_relaxed);
+            }
+        });
+    }
+    join_all(workers);
+    SEPPIA_TEST_EQ(failures.load(std::memory_order_acquire), 0);
+    SEPPIA_TEST_CHECK(policy.total_tokens() > 0);
+    SEPPIA_TEST_CHECK(policy.swap_state() == models::SwapState::idle);
+    SEPPIA_TEST_CHECK(!policy.is_vmm_reclaim_active());
+}
+
+void test_stats_history_metrics_and_router_concurrent_stress() {
+    const text::ChatFormat fmt = test::make_qwen4_chat_format();
+    serve::ModelSpec spec;
+    spec.id = "conc-router-m1";
+    spec.device_indices = {0};
+    spec.max_model_len = 4096;
+
+    auto factory = [&](const serve::ModelSpec& s) -> serve::LoadedModel {
+        FakeConfig cfg = test::make_reply_cfg(s.id, fmt, "</think>\n\nok<|im_end|>");
+        cfg.supports_ram_park = true;
+        return serve::LoadedModel{std::make_unique<FakeEngine>(std::move(cfg)), fmt};
+    };
+
+    serve::RouterOptions ropts;
+    ropts.max_loaded_models = 1;
+    ropts.max_queue_per_model = 16;
+    ropts.ram_park_budget_bytes = std::size_t{2} << 30;
+    ropts.ram_floor_bytes = 0;
+    ropts.mem_avail_fn = [] { return std::size_t{16} << 30; };
+    serve::ModelRouter router({spec}, ropts, factory);
+    SEPPIA_TEST_CHECK(router.load("conc-router-m1").ok());
+
+    serve::Metrics metrics;
+    metrics.register_model("conc-router-m1");
+    serve::StatsHistory history(64, 50);
+
+    constexpr int k_threads = 8;
+    StartGate gate(k_threads);
+    std::atomic<int> failures{0};
+    std::vector<std::thread> workers;
+    workers.reserve(k_threads);
+
+    for (int t = 0; t < k_threads; ++t) {
+        workers.emplace_back([&, t] {
+            try {
+                gate.arrive_and_wait();
+                for (int i = 0; i < 32; ++i) {
+                    const int role = t % 4;
+                    if (role == 0) {
+                        auto acq = router.acquire("conc-router-m1");
+                        if (acq.status.ok() && acq.lease) {
+                            (void)acq.lease->engine->live_stats();
+                            acq.lease.release();
+                        }
+                    } else if (role == 1) {
+                        if ((i & 3) == 0) {
+                            (void)router.sleep("conc-router-m1");
+                            (void)router.wake("conc-router-m1");
+                        } else if ((i & 3) == 1) {
+                            (void)router.clear_caches("conc-router-m1", tier::TierMask::l1_vram);
+                        } else {
+                            std::size_t parked = 0;
+                            (void)router.force_park_caches("conc-router-m1", &parked);
+                        }
+                        router.set_max_queue(8 + (i % 8));
+                    } else if (role == 2) {
+                        metrics.observe_ttft(0.015 + 0.001 * static_cast<double>(i % 5));
+                        metrics.observe_tpot(0.004);
+                        metrics.observe_itl(0.004);
+                        metrics.observe_queue_wait(0.001);
+                        metrics.observe_e2e(0.080);
+                        metrics.set_running("conc-router-m1", i % 4);
+                        metrics.set_waiting("conc-router-m1", i % 3);
+                        metrics.record_request("conc-router-m1", serve::ApiProtocol::chat_completions,
+                                               FinishReason::stop);
+                        metrics.record_tokens("conc-router-m1", 128, 64, 16, ReuseMode::extend,
+                                              tier::Location::host_ram);
+                        metrics.record_spec("conc-router-m1", 8, 5, 4.2);
+
+                        serve::HistorySample hs{};
+                        hs.ts_ms = static_cast<int64_t>(t * 1000 + i);
+                        hs.decode_tok_s = 150.0 + static_cast<double>(i);
+                        hs.prefill_tok_s = 12000.0;
+                        hs.running = i % 4;
+                        history.record_sample(std::move(hs));
+
+                        serve::RequestRecord rr{};
+                        rr.job_id = "job_" + std::to_string(t) + "_" + std::to_string(i);
+                        rr.model = "conc-router-m1";
+                        rr.protocol = "openai";
+                        rr.prompt_tokens = 128;
+                        rr.reused_tokens = (i & 1) ? 64 : 0;
+                        rr.generated_tokens = 16;
+                        rr.ttft_s = 0.02;
+                        rr.decode_tok_s = 160.0;
+                        rr.prefill_tok_s = 10000.0;
+                        rr.reuse = (i & 1) ? "extend" : "none";
+                        rr.finish = "stop";
+                        history.record_request(std::move(rr));
+                    } else {
+                        const auto snaps = router.list();
+                        if (snaps.size() != 1u) {
+                            failures.fetch_add(1, std::memory_order_relaxed);
+                        }
+                        (void)router.find("conc-router-m1");
+                        (void)router.in_flight_requests();
+                        const std::string prom = metrics.render_prometheus(&router);
+                        if (prom.find("seppia_") == std::string::npos) {
+                            failures.fetch_add(1, std::memory_order_relaxed);
+                        }
+                        const Json hist = history.history_json(&metrics);
+                        if (!hist.contains("samples")) {
+                            failures.fetch_add(1, std::memory_order_relaxed);
+                        }
+                    }
+                }
+            } catch (...) {
+                failures.fetch_add(1, std::memory_order_relaxed);
+            }
+        });
+    }
+    join_all(workers);
+    router.close();
+
+    SEPPIA_TEST_EQ(failures.load(std::memory_order_acquire), 0);
+}
+
+void test_scheduler_and_tier_abort_contention_stress() {
+    FakeConfig cfg;
+    cfg.token_delay_s = 0.0;
+    cfg.chunk_tokens = 2;
+    cfg.default_tokens.assign(24, 42);
+    FakeEngine engine(std::move(cfg));
+    Scheduler sched(engine, {}, 16);
+
+    constexpr int k_threads = 8;
+    StartGate gate(k_threads);
+    std::atomic<int> failures{0};
+    std::atomic<int> completed_or_cancelled{0};
+    std::vector<std::thread> workers;
+    workers.reserve(k_threads);
+
+    for (int t = 0; t < k_threads; ++t) {
+        workers.emplace_back([&, t] {
+            try {
+                gate.arrive_and_wait();
+                for (int i = 0; i < 16; ++i) {
+                    auto job = std::make_shared<Job>(
+                        std::vector<int32_t>{10 + t, 100 + i, 200 + t + i}, 16, Sampling{});
+                    if (sched.submit(job)) {
+                        if ((t + i) % 4 == 0) {
+                            job->cancel(CancelReason::client_disconnect);
+                        } else if ((t + i) % 4 == 1) {
+                            sched.withdraw(job);
+                        }
+                        for (;;) {
+                            if (job->take(std::chrono::milliseconds(50)).end) break;
+                        }
+                        completed_or_cancelled.fetch_add(1, std::memory_order_relaxed);
+                    }
+                    const auto st = sched.stats();
+                    if (st.running < 0 || st.waiting < 0) {
+                        failures.fetch_add(1, std::memory_order_relaxed);
+                    }
+                    (void)sched.in_flight();
+                }
+            } catch (...) {
+                failures.fetch_add(1, std::memory_order_relaxed);
+            }
+        });
+    }
+    join_all(workers);
+    sched.close();
+
+    SEPPIA_TEST_EQ(failures.load(std::memory_order_acquire), 0);
+    SEPPIA_TEST_CHECK(completed_or_cancelled.load(std::memory_order_acquire) > 0);
+}
+
+void test_v26_8thread_planner_and_profile_tsan_hammer() {
+    using namespace seppia::test_fixtures;
+    const ModelFixture q4 = make_qwen4_iq4xs();
+    const ModelFixture nc = make_nemochonk_q4kxl();
+    constexpr int k_threads = 8;
+    std::barrier gate(k_threads);
+    std::atomic<int> errs{0};
+    std::vector<std::thread> workers;
+    workers.reserve(k_threads);
+    for (int t = 0; t < k_threads; ++t) {
+        workers.emplace_back([&, t] {
+            try {
+                gate.arrive_and_wait();
+                for (int i = 0; i < 16; ++i) {
+                    const std::size_t vram = (i % 3 == 0) ? 24 : ((i % 3 == 1) ? 32 : 96);
+                    const gpu::DeviceSnapshot dev = make_gpu_by_vram(vram, (t & 1) != 0);
+                    const gpu::HostSnapshot host = make_host(64, 48, (t & 1) != 0);
+                    const ModelFixture& fx = (t % 2 == 0) ? q4 : nc;
+                    const gpu::Profile pr =
+                        gpu::pick(dev.facts, gpu::Preset::auto_pick, {}, fx.cfg);
+                    if (pr.ctx.tokens <= 0) errs.fetch_add(1, std::memory_order_relaxed);
+                    Options opts{};
+                    const ResolvedOptions res = resolve_options(opts, dev.facts, fx.cfg);
+                    gpu::PlanRequest req = build_plan_request(res, true);
+                    req.ctx = gpu::CtxLimit{gpu::CtxMode::fixed, 262144};
+                    const gpu::MemoryPlan mp =
+                        gpu::plan_memory(std::span(&dev, 1), host, fx.fp, req);
+                    if (!mp.is_feasible && mp.reject_reason.empty()) {
+                        errs.fetch_add(1, std::memory_order_relaxed);
+                    }
+                }
+            } catch (...) {
+                errs.fetch_add(1, std::memory_order_relaxed);
+            }
+        });
+    }
+    join_all(workers);
+    SEPPIA_TEST_EQ(errs.load(std::memory_order_acquire), 0);
+}
+
 }  // namespace
 
 int main() {
@@ -1776,5 +2060,9 @@ int main() {
         test_perf_engine_notes_and_nvml_load_stress();
         test_wave2a_host_predicates_and_perf_notes_stress();
         test_tokenizer_parallel_tsan_stress();
+        test_expert_tier_policy_concurrent_stress();
+        test_stats_history_metrics_and_router_concurrent_stress();
+        test_scheduler_and_tier_abort_contention_stress();
+        test_v26_8thread_planner_and_profile_tsan_hammer();
     });
 }

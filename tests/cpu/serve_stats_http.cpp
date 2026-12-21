@@ -92,6 +92,16 @@ void test_http_endpoints_and_completions() {
     cfg.initial_stats.kv_format = kv::Format::k8v4;
     cfg.initial_stats.drafter = draft::Kind::dspark;
     cfg.initial_stats.drafter_min_confidence = 0.8f;
+    cfg.initial_stats.spill.is_active = true;
+    cfg.initial_stats.spill.mode = SpillMode::hybrid;
+    cfg.initial_stats.spill.hit_pct = 94.5;
+    cfg.initial_stats.spill.cpu_misses = 12;
+    cfg.initial_stats.spill.promotions = 5;
+    cfg.initial_stats.spill.crossover_tokens = 48;
+    cfg.initial_stats.spill.elastic_layers = 40;
+    cfg.initial_stats.spill.spilled_layers = 16;
+    cfg.initial_stats.spill.min_layer_live_slots = 192;
+    cfg.initial_stats.spill.max_layer_slots = 256;
 
     serve::ServerOptions opts;
     opts.max_queue = 2;
@@ -129,6 +139,17 @@ void test_http_endpoints_and_completions() {
         SEPPIA_TEST_EQ(j.at("drafter").at("kind").get<std::string>(), "dspark");
         SEPPIA_TEST_EQ(j.at("queue").at("max_queue").get<int>(), 2);
         SEPPIA_TEST_CHECK(!j.at("has_vision").get<bool>());
+        const Json& spill = j.at("spill");
+        SEPPIA_TEST_CHECK(spill.at("active").get<bool>());
+        SEPPIA_TEST_EQ(spill.at("mode").get<std::string>(), "hybrid");
+        SEPPIA_TEST_CHECK(std::abs(spill.at("hit_pct").get<double>() - 94.5) < 1e-6);
+        SEPPIA_TEST_EQ(spill.at("cpu_misses").get<uint64_t>(), uint64_t{12});
+        SEPPIA_TEST_EQ(spill.at("promotions").get<uint64_t>(), uint64_t{5});
+        SEPPIA_TEST_EQ(spill.at("crossover_tokens").get<int>(), 48);
+        SEPPIA_TEST_EQ(spill.at("elastic_layers").get<int>(), 40);
+        SEPPIA_TEST_EQ(spill.at("spilled_layers").get<int>(), 16);
+        SEPPIA_TEST_EQ(spill.at("min_layer_live_slots").get<int>(), 192);
+        SEPPIA_TEST_EQ(spill.at("max_layer_slots").get<int>(), 256);
         const Json& gpu = j.at("gpu");
         for (const char* k : {"util_pct", "power_w", "power_limit_w", "temp_c"}) {
             SEPPIA_TEST_CHECK(gpu.contains(k) && (gpu[k].is_null() || gpu[k].is_number()));

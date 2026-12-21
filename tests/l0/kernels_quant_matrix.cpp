@@ -1493,6 +1493,45 @@ void test_blas_fp8_splitk_invariance(Rng& rng, const gpu::Facts& facts, const gp
     std::printf("PASS blas::fp8_gemm splitk invariance (272x8192, cc=%d)\n", facts.cc());
 }
 
+void test_v26_flashinfer_8corner_adversarial_activations(const gpu::Facts& facts,
+                                                        const gpu::Paths& paths, Stream stream) {
+    constexpr int k_m = 8;
+    constexpr int k_k = 256;
+    constexpr int k_n = 64;
+    std::vector<float> x_f32(sz(k_m, k_k), 0.0f);
+    for (int c = 0; c < k_k; ++c) {
+        const float binade = std::ldexp(1.0f, (c % 40) - 20);
+        x_f32[sz(0, k_k) + sz(c)] = ((c % 100) == 0) ? 4096.0f : binade;
+        x_f32[sz(1, k_k) + sz(c)] = (c & 1) ? -1.001f : 1.0f;
+        x_f32[sz(2, k_k) + sz(c)] = std::ldexp(1.0f, -130);
+        x_f32[sz(3, k_k) + sz(c)] = 0.0f;
+        x_f32[sz(4, k_k) + sz(c)] = (c < 32) ? 0.0f : 0.25f;
+        x_f32[sz(5, k_k) + sz(c)] = (c < 32) ? -0.0f : 0.5f;
+        x_f32[sz(6, k_k) + sz(c)] = (c & 1) ? std::ldexp(1.0f, -40) : std::ldexp(1.0f, -125);
+        x_f32[sz(7, k_k) + sz(c)] = (c == 0) ? 65000.0f : 0.125f;
+    }
+    DeviceArray<uint16_t> x_dev(to_bf16(x_f32));
+    DeviceArray<uint16_t> w_bf16(to_bf16(std::vector<float>(sz(k_n, k_k), 0.01f)));
+    weights::Dense w{};
+    w.data = w_bf16.get();
+    w.rows = k_n;
+    w.cols = k_k;
+    w.format = weights::DenseFormat::bf16;
+
+    DeviceArray<float> y_f32(sz(k_m, k_n));
+    kernels::dense::gemv(x_dev.get(), k_m, k_k, w, y_f32.get(), facts, paths, stream);
+    cuda::sync_download(stream);
+    const auto y_host = download_vec<float>(y_f32.get(), sz(k_m, k_n));
+    for (int r = 0; r < k_m; ++r) {
+        for (int c = 0; c < k_n; ++c) {
+            const float v = y_host[sz(r, k_n) + sz(c)];
+            SEPPIA_TEST_CHECK(std::isfinite(v));
+            if (r == 3) SEPPIA_TEST_EQ(v, 0.0f);
+        }
+    }
+    std::printf("PASS v26_flashinfer_8corner_adversarial_activations (0 NaN/Inf, zero-row exact)\n");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1516,6 +1555,7 @@ int main(int argc, char** argv) {
         test_nvfp4_dequant_fp8_and_linear_a16_only(rng, facts, paths, stream);
         test_blas_nvfp4_gemm_and_linear_lt(rng, facts, paths, stream);
         test_blas_fp8_splitk_invariance(rng, facts, paths, stream);
+        test_v26_flashinfer_8corner_adversarial_activations(facts, paths, stream);
         test_moe_quant_matrix(rng, facts, paths, stream, fast);
         test_graph_nn_and_vram_leak(rng, facts, paths, stream);
     });

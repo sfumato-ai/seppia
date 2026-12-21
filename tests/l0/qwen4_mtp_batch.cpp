@@ -777,6 +777,26 @@ void run_vision_rope_delta_tests(const GpuContext& ctx, const std::filesystem::p
     rt.copy_logits_to_host(packed_res[1].last_logits_dev, logits_pack1_got);
     SEPPIA_TEST_CHECK(max_abs_diff_f32(logits_pack0_ref, logits_pack0_got) < 5e-2f);
     SEPPIA_TEST_CHECK(max_abs_diff_f32(logits_pack1_ref, logits_pack1_got) < 5e-2f);
+
+    {
+        draft::Settings ds{};
+        ds.max_tokens = 2;
+        q4::MtpDrafter mtp_short(rt, ds, 256);
+        const int h_dim = m.hc_count * m.hidden;
+        DeviceArray<uint16_t> d_taps(std::vector<uint16_t>(128u * static_cast<std::size_t>(h_dim),
+                                                           f32_to_bf16(0.05f)));
+        for (int plen : {1, 2, 7, 16, 30, 48, 60, 64, 128}) {
+            std::vector<int32_t> p(static_cast<std::size_t>(plen));
+            for (int i = 0; i < plen; ++i) p[static_cast<std::size_t>(i)] = 10 + (i % 50);
+            mtp_short.reset(rt.stream());
+            mtp_short.note_prompt(p, d_taps.get(), 0, rt.stream());
+            const auto prop =
+                mtp_short.propose(p.back(), plen, 0.0f, 42u, rt.stream());
+            CUDA_CHECK(cudaStreamSynchronize(rt.stream()));
+            SEPPIA_TEST_CHECK(prop.tokens_dev != nullptr);
+        }
+        std::printf("PASS qwen4_mtp #270 short-prompt scratch sweep (1..128)\n");
+    }
 }
 
 }  // namespace

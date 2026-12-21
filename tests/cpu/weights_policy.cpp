@@ -1,5 +1,6 @@
 #include "kernels/common/s8tc_moe_layout.h"
 #include "kernels/dense/dense.h"
+#include "models/common/footprint.h"
 #include "models/common/weight_layout.h"
 #include "seppia/weights_policy.h"
 #include "test_support.h"
@@ -882,6 +883,39 @@ int main() {
         static_assert(!can_repack_dense_to_fp8(DenseFormat::q4_k));
         static_assert(!can_repack_dense_to_fp8(DenseFormat::fp8));
         static_assert(!can_repack_dense_to_fp8(DenseFormat::int4));
+
+        int repackable_storages = 0;
+        for (int s = 0; s < 34; ++s) {
+            const auto st = static_cast<Storage>(s);
+            const bool can = can_repack_dense_to_fp8(st);
+            const bool expect = (st == Storage::bf16 || st == Storage::f16 ||
+                                 st == Storage::f32 || st == Storage::q8_0);
+            SEPPIA_TEST_EQ(can, expect);
+            if (can) ++repackable_storages;
+        }
+        SEPPIA_TEST_EQ(repackable_storages, 4);
+
+        for (std::string_view excl : {
+                 "token_embd.weight",
+                 "model.embed_tokens.weight",
+                 "output.weight",
+                 "lm_head.weight",
+                 "blk.0.ffn_gate_inp.weight",
+                 "model.layers.0.mlp.gate.weight",
+                 "blk.0.shared_expert_gate.weight",
+                 "output_hc_0.weight",
+                 "blk.0.hyper_connection_mixer.weight",
+             }) {
+            SEPPIA_TEST_CHECK(seppia::models::is_excluded_fp8_repack_tensor(excl));
+        }
+        for (std::string_view incl : {
+                 "blk.0.attn_q.weight",
+                 "blk.0.attn_output.weight",
+                 "blk.0.ffn_gate.weight",
+                 "model.layers.0.self_attn.q_proj.weight",
+             }) {
+            SEPPIA_TEST_CHECK(!seppia::models::is_excluded_fp8_repack_tensor(incl));
+        }
     }
 
     test_slice_rows_exhaustive();

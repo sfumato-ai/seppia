@@ -61,6 +61,35 @@ def _write_cuobjdump_stub(work: Path, name: str, res: tuple[str, ...], sass: tup
     return str(p)
 
 
+def _write_ctest_stub(work: Path, name: str, text_lines: tuple[str, ...], json_doc: dict) -> str:
+    payload = json.dumps(json_doc)
+    if os.name == "nt":
+        p = work / f"{name}.cmd"
+        json_file = work / f"{name}.json"
+        json_file.write_text(payload, encoding="utf-8")
+        body = [
+            "@echo off",
+            "echo %* | findstr /C:\"--show-only=json-v1\" >nul",
+            f"if %errorlevel%==0 ( type \"{json_file}\" & exit /b 0 )",
+        ] + [f"echo {line}" for line in text_lines] + ["exit /b 0"]
+        p.write_text("\r\n".join(body) + "\r\n", encoding="ascii", newline="")
+        return str(p)
+    p = work / f"{name}.sh"
+    body = [
+        "#!/bin/sh",
+        'case "$*" in',
+        "*--show-only=json-v1*)",
+        "  printf -- '%s\\n' " + shlex.quote(payload),
+        "  exit 0 ;;",
+        "esac",
+        "printf -- '%s\\n' " + " ".join(shlex.quote(x) for x in text_lines),
+        "exit 0",
+    ]
+    p.write_text("\n".join(body) + "\n", encoding="utf-8")
+    p.chmod(0o755)
+    return str(p)
+
+
 def _run_cli(args: list[str]) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         [sys.executable, str(TOOL), *args],
@@ -264,10 +293,17 @@ def test_end_to_end_snapshot_and_compare_cases() -> None:
             res=("arch = sm_89", "Function _Z7hot_krnPf:", "  REG:40 STACK:0 SHARED:1024 LOCAL:0"),
             sass=("arch = sm_89", "Function : _Z7hot_krnPf", "  /*0000*/ MOV R1, R2 ;"),
         )
-        ctest = _write_stub(
+        ctest = _write_ctest_stub(
             work,
             "ctest",
-            ("Test project /build", "  Test #1: core_math", "  Test #2: models_qwen4", "Total Tests: 2"),
+            ("Test project /build", "  Test #1: core_math", "  Test #2: models_qwen4", "  Test #3: l0_batch", "Total Tests: 3"),
+            {
+                "tests": [
+                    {"name": "core_math", "properties": [{"name": "LABELS", "value": ["cpu", "mt"]}]},
+                    {"name": "models_qwen4", "properties": [{"name": "LABELS", "value": ["cpu"]}]},
+                    {"name": "l0_batch", "properties": [{"name": "LABELS", "value": ["l0", "sanitizer_fast"]}]},
+                ]
+            },
         )
         nm = _write_stub(
             work,
@@ -286,7 +322,12 @@ def test_end_to_end_snapshot_and_compare_cases() -> None:
         ])
         assert snap.returncode == 0, f"snapshot failed:\n{snap.stdout}\n{snap.stderr}"
         before = json.loads(before_json.read_text(encoding="utf-8"))
-        assert before["ctest_tests"] == ["core_math", "models_qwen4"], before["ctest_tests"]
+        assert before["ctest_tests"] == ["core_math", "l0_batch", "models_qwen4"], before["ctest_tests"]
+        assert before["ctest_labels"] == {
+            "core_math": ["cpu", "mt"],
+            "l0_batch": ["l0", "sanitizer_fast"],
+            "models_qwen4": ["cpu"],
+        }, before["ctest_labels"]
         assert before["exported_symbols"]["seppia_T"] == ["seppia::models::register_all()"]
         assert len(before["cuda_kernels"]) == 1
 
@@ -343,6 +384,21 @@ def test_end_to_end_snapshot_and_compare_cases() -> None:
         ok, rep = rp.compare_snapshots(before, bad_ctest, {})
         assert not ok and any("models_qwen4" in ln for ln in rep), rep
 
+        bad_drop_mt = copy.deepcopy(before)
+        bad_drop_mt["ctest_labels"]["core_math"] = ["cpu"]
+        ok, rep = rp.compare_snapshots(before, bad_drop_mt, {})
+        assert not ok and any("core_math" in ln and "mt" in ln for ln in rep), rep
+
+        bad_drop_san = copy.deepcopy(before)
+        bad_drop_san["ctest_labels"]["l0_batch"] = ["l0"]
+        ok, rep = rp.compare_snapshots(before, bad_drop_san, {})
+        assert not ok and any("l0_batch" in ln and "sanitizer_fast" in ln for ln in rep), rep
+
+        ok_extra_lbl = copy.deepcopy(before)
+        ok_extra_lbl["ctest_labels"]["models_qwen4"] = ["cpu", "mt"]
+        ok, rep = rp.compare_snapshots(before, ok_extra_lbl, {})
+        assert ok, rep
+
         bad_mark = copy.deepcopy(before)
         bad_mark["source_markers"]["perf_note"] = 0
         bad_mark["source_markers"]["register_model"] = 0
@@ -355,7 +411,7 @@ def test_end_to_end_snapshot_and_compare_cases() -> None:
         ok_strict, rep_strict = rp.compare_snapshots(before, bad_sym, {}, strict_symbols=True)
         assert ok_nonstrict and not ok_strict and any("register_all" in ln for ln in rep_strict), rep_strict
 
-        for field in ("compile_flags", "cuda_kernels", "ctest_tests", "source_markers"):
+        for field in ("compile_flags", "cuda_kernels", "ctest_tests", "ctest_labels", "source_markers"):
             dropped = copy.deepcopy(before)
             dropped[field] = None
             ok_d, rep_d = rp.compare_snapshots(before, dropped, {})

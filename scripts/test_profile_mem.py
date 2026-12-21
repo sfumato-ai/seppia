@@ -14,6 +14,9 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import profile_mem as pm  # noqa: E402
+
 PROFILER = Path(__file__).resolve().parent / "profile_mem.py"
 
 
@@ -337,6 +340,34 @@ def build_controls(d: Path, use_gpu: bool, gpu_idx: int) -> list[Case]:
         f" with open({n02_p!r},'wb') as f: f.write(b'K'*(12<<20)); f.flush(); os.fsync(f.fileno())\n"
         f"else:\n with open({n02_p!r},'rb') as f: assert len(f.read())==(12<<20)\ntime.sleep(0.04)"
     )
+    def n05_cli_flags() -> str:
+        assert pm.parse_mib_spec("22528") == 22528
+        assert pm.parse_mib_spec("22528M") == 22528
+        assert pm.parse_mib_spec("22528MiB") == 22528
+        assert pm.parse_mib_spec("22G") == 22528
+        assert pm.parse_mib_spec("22.5GiB") == 23040
+        for bad in ("", "0", "-512", "abc", "-1G"):
+            try:
+                pm.parse_mib_spec(bad)
+                raise AssertionError(f"expected ValueError for {bad!r}")
+            except ValueError:
+                pass
+        ap = pm.build_parser()
+        a1 = ap.parse_args(["--ram-cap", "32G", "--vram-balloon", "22G", "--warm-max-write-mb", "64", "--", "true"])
+        assert a1.ram_cap == "32G" and a1.warm_max_write_mb == 64.0
+        assert pm.resolve_vram_leave_mib(a1) == 22528
+        a2 = ap.parse_args(["--vram-balloon", "22G", "--vram-leave-mib", "22528", "--", "true"])
+        assert pm.resolve_vram_leave_mib(a2) == 22528
+        a3 = ap.parse_args(["--vram-balloon", "20G", "--vram-leave-mib", "22528", "--", "true"])
+        try:
+            pm.resolve_vram_leave_mib(a3)
+            raise AssertionError("expected conflict error")
+        except ValueError:
+            pass
+        rc_bad, _, _ = run_prof(["--vram-balloon", "-10"], "pass", d)
+        assert rc_bad == 2, f"expected exit 2 for invalid --vram-balloon, got {rc_bad}"
+        return "parse_mib_spec + --ram-cap + --vram-balloon + --warm-max-write-mb ok"
+
     out = [
         Case("N01", "Control", "Clean CPU workload (0 false positives)",
              ["--max-wall-s", "5", "--max-rss-mb", "128", "--max-pss-mb", "128", "--max-major-faults", "0", "--max-minor-faults", "20000",
@@ -349,6 +380,7 @@ def build_controls(d: Path, use_gpu: bool, gpu_idx: int) -> list[Case]:
         Case("N03", "Control", "Clean --ram-cap 256M workload",
              ["--ram-cap", "256M", "--forbid-oom", "--forbid-nonzero", "--max-rss-mb", "128"], touch_ba(24, 0.06),
              check=lambda x: f"rss={x['runs'][0]['peak_rss_mb']} MB cg_peak={x['runs'][0]['cgroup_peak_mb']} MB"),
+        Case("N05", "Control", "CLI flag parser (--ram-cap/--vram-balloon/--warm-max-write-mb)", custom=n05_cli_flags),
     ]
     if use_gpu:
         out.append(Case(
