@@ -1096,6 +1096,8 @@ if(SEPPIA_BUILD_TESTS)
   )
   target_sources(test_cli_ppl PRIVATE "${PROJECT_SOURCE_DIR}/src/cli/ppl_eval.cpp")
 
+  set_tests_properties(text_multiturn_chat_matrix PROPERTIES TIMEOUT 180)
+
   set_tests_properties(
     core_os_net
     core_url

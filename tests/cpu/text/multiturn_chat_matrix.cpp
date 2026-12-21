@@ -1422,23 +1422,24 @@ void test_479_seeded_10000_multiturn_property_fuzz() {
         "", "`", "``", "```", "\\`", "\\\\`", "\n", " ", "中文", "🚀", "\"", "x",
     };
 
-    std::mt19937_64 rng(0x4790BEEFULL);
-    const auto rand_text = [&](const FuzzDialect& d, bool hostile) {
-        std::string s;
-        const std::size_t n = 1u + static_cast<std::size_t>(rng() % 4u);
-        for (std::size_t i = 0; i < n; ++i) {
-            s += k_wrappers[rng() % k_wrappers.size()];
-            if (hostile && (rng() & 1u) != 0u) {
-                s += d.hostile_atoms[rng() % d.hostile_atoms.size()];
-            } else {
-                s += "safe";
+    constexpr std::size_t k_total_iters = 10000u;
+    constexpr std::size_t k_workers = 4u;
+    const auto run_iter = [&](std::size_t iter) {
+        std::mt19937_64 rng(0x4790BEEFULL ^ (static_cast<uint64_t>(iter) * 0x9E3779B97F4A7C15ULL));
+        const auto rand_text = [&](const FuzzDialect& d, bool hostile) {
+            std::string s;
+            const std::size_t n = 1u + static_cast<std::size_t>(rng() % 4u);
+            for (std::size_t i = 0; i < n; ++i) {
+                s += k_wrappers[rng() % k_wrappers.size()];
+                if (hostile && (rng() & 1u) != 0u) {
+                    s += d.hostile_atoms[rng() % d.hostile_atoms.size()];
+                } else {
+                    s += "safe";
+                }
+                s += k_wrappers[rng() % k_wrappers.size()];
             }
-            s += k_wrappers[rng() % k_wrappers.size()];
-        }
-        return s;
-    };
-
-    for (std::size_t iter = 0; iter < 10000u; ++iter) {
+            return s;
+        };
         const FuzzDialect& d = dialects[iter % dialects.size()];
         const std::size_t turns = 2u + static_cast<std::size_t>(rng() % 5u);
         const bool with_tools = (rng() % 3u) == 0u;
@@ -1545,6 +1546,26 @@ void test_479_seeded_10000_multiturn_property_fuzz() {
             (void)run_stream_parse(d.fmt, stream_ids, std::array<int32_t, 1>{open_id},
                                    StreamOptions{});
         }
+    };
+
+    std::array<std::exception_ptr, k_workers> errors{};
+    std::vector<std::thread> workers;
+    workers.reserve(k_workers);
+    const std::size_t chunk = k_total_iters / k_workers;
+    for (std::size_t w = 0; w < k_workers; ++w) {
+        const std::size_t begin = w * chunk;
+        const std::size_t end = (w + 1u == k_workers) ? k_total_iters : begin + chunk;
+        workers.emplace_back([&, w, begin, end] {
+            try {
+                for (std::size_t iter = begin; iter < end; ++iter) run_iter(iter);
+            } catch (...) {
+                errors[w] = std::current_exception();
+            }
+        });
+    }
+    for (std::thread& t : workers) t.join();
+    for (const std::exception_ptr& err : errors) {
+        if (err != nullptr) std::rethrow_exception(err);
     }
 }
 
