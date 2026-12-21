@@ -397,6 +397,36 @@ constexpr int adaptive_mtp_depth(int base_depth, int64_t ctx_tokens,
     return base_depth;
 }
 
+struct PrefillChunkDecision {
+    int exec_chunk_cap = 64;
+    int updated_ceiling = 0;
+};
+
+constexpr PrefillChunkDecision resolve_prefill_chunk_decision(int profile_chunk_tokens,
+                                                              int vram_fitted_cap,
+                                                              int current_ceiling,
+                                                              bool unstaged_spill,
+                                                              int spill_decode_cap) noexcept {
+    const int base_cap = profile_chunk_tokens > 64 ? profile_chunk_tokens : 64;
+    if (unstaged_spill) {
+        const int decode_cap = spill_decode_cap > 1 ? spill_decode_cap : 1;
+        return PrefillChunkDecision{
+            .exec_chunk_cap = base_cap < decode_cap ? base_cap : decode_cap,
+            .updated_ceiling = current_ceiling,
+        };
+    }
+    const int fitted =
+        (vram_fitted_cap > 0 && vram_fitted_cap < base_cap) ? vram_fitted_cap : base_cap;
+    int new_ceiling = current_ceiling;
+    if (fitted < base_cap && (new_ceiling <= 0 || fitted < new_ceiling)) {
+        new_ceiling = fitted;
+    }
+    return PrefillChunkDecision{
+        .exec_chunk_cap = fitted,
+        .updated_ceiling = new_ceiling,
+    };
+}
+
 constexpr image::GridSpec vision_grid_spec(const VisionConfig& vc = {}) noexcept {
     const int tile_px = vc.patch_size * vc.spatial_merge;
     const int max_side = vc.max_image_size;

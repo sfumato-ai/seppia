@@ -2,6 +2,7 @@
 #include "test_support.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstring>
 #include <filesystem>
@@ -260,6 +261,257 @@ void test_identity() {
     SEPPIA_TEST_EQ(image::token_id(0x0123456789abcdefull, 0), -1193066522);
 }
 
+void test_max_side_deferred_f32_resize_and_limits() {
+    auto make_solid_rgba_png = [](int width_px, int height_px, std::uint8_t r, std::uint8_t g,
+                                  std::uint8_t b, std::uint8_t a) -> std::vector<std::uint8_t> {
+        auto append_be32 = [](std::vector<std::uint8_t>& out, std::uint32_t v) {
+            out.push_back(static_cast<std::uint8_t>((v >> 24) & 0xFFu));
+            out.push_back(static_cast<std::uint8_t>((v >> 16) & 0xFFu));
+            out.push_back(static_cast<std::uint8_t>((v >> 8) & 0xFFu));
+            out.push_back(static_cast<std::uint8_t>(v & 0xFFu));
+        };
+        auto crc32 = [](const std::uint8_t* data, std::size_t len) -> std::uint32_t {
+            std::uint32_t c = 0xFFFFFFFFu;
+            for (std::size_t i = 0; i < len; ++i) {
+                c ^= data[i];
+                for (int bit = 0; bit < 8; ++bit) {
+                    c = (c >> 1) ^ (0xEDB88320u & (0u - (c & 1u)));
+                }
+            }
+            return ~c;
+        };
+        auto append_chunk = [&](std::vector<std::uint8_t>& out, const char tag[4],
+                                const std::vector<std::uint8_t>& payload) {
+            append_be32(out, static_cast<std::uint32_t>(payload.size()));
+            const std::size_t start = out.size();
+            out.insert(out.end(), tag, tag + 4);
+            out.insert(out.end(), payload.begin(), payload.end());
+            append_be32(out, crc32(out.data() + start, out.size() - start));
+        };
+
+        std::vector<std::uint8_t> idat = {0x78u, 0x01u};
+        std::uint32_t bit_buf = 0;
+        int bit_count = 0;
+        auto push_lsb = [&](std::uint32_t bits, int n) {
+            bit_buf |= (bits << bit_count);
+            bit_count += n;
+            while (bit_count >= 8) {
+                idat.push_back(static_cast<std::uint8_t>(bit_buf & 0xFFu));
+                bit_buf >>= 8;
+                bit_count -= 8;
+            }
+        };
+        auto push_msb = [&](std::uint32_t bits, int n) {
+            for (int i = n - 1; i >= 0; --i) push_lsb((bits >> i) & 1u, 1);
+        };
+        auto emit_lit = [&](std::uint8_t v) {
+            if (v <= 143u) {
+                push_msb(0x30u + v, 8);
+            } else {
+                push_msb(0x190u + (v - 144u), 9);
+            }
+        };
+        auto emit_zeros = [&](int count) {
+            if (count <= 0) return;
+            emit_lit(0u);
+            --count;
+            while (count >= 258) {
+                push_msb(197u, 8);
+                push_msb(0u, 5);
+                count -= 258;
+            }
+            while (count >= 9) {
+                push_msb(7u, 7);
+                push_msb(0u, 5);
+                count -= 9;
+            }
+            if (count >= 3) {
+                push_msb(static_cast<std::uint32_t>(count - 2), 7);
+                push_msb(0u, 5);
+            } else {
+                while (count-- > 0) emit_lit(0u);
+            }
+        };
+
+        constexpr std::uint64_t k_mod = 65521ull;
+        std::uint64_t s1 = 1ull;
+        std::uint64_t s2 = 0ull;
+        auto adler_byte = [&](std::uint8_t v) {
+            s1 = (s1 + v) % k_mod;
+            s2 = (s2 + s1) % k_mod;
+        };
+        auto adler_zeros = [&](int count) {
+            if (count <= 0) return;
+            s2 = (s2 + static_cast<std::uint64_t>(count) * s1) % k_mod;
+        };
+
+        push_lsb(1u, 1);
+        push_lsb(1u, 2);
+
+        emit_lit(1u);
+        adler_byte(1u);
+        for (const std::uint8_t ch : {r, g, b, a}) {
+            emit_lit(ch);
+            adler_byte(ch);
+        }
+        const int row0_zeros = (width_px - 1) * 4;
+        emit_zeros(row0_zeros);
+        adler_zeros(row0_zeros);
+
+        const int row_zeros = width_px * 4;
+        for (int y = 1; y < height_px; ++y) {
+            emit_lit(2u);
+            adler_byte(2u);
+            emit_zeros(row_zeros);
+            adler_zeros(row_zeros);
+        }
+        push_msb(0u, 7);
+        if (bit_count > 0) idat.push_back(static_cast<std::uint8_t>(bit_buf & 0xFFu));
+        append_be32(idat, static_cast<std::uint32_t>((s2 << 16) | s1));
+
+        std::vector<std::uint8_t> png = {0x89u, 'P', 'N', 'G', '\r', '\n', 0x1Au, '\n'};
+        std::vector<std::uint8_t> ihdr;
+        append_be32(ihdr, static_cast<std::uint32_t>(width_px));
+        append_be32(ihdr, static_cast<std::uint32_t>(height_px));
+        ihdr.insert(ihdr.end(), {8u, 6u, 0u, 0u, 0u});
+        append_chunk(png, "IHDR", ihdr);
+        append_chunk(png, "IDAT", idat);
+        append_chunk(png, "IEND", {});
+        return png;
+    };
+
+    constexpr image::GridSpec k_deferred_grid{
+        .tile_px = 28,
+        .row_extra_tokens = 1,
+        .image_extra_tokens = 0,
+        .min_pixels = 0,
+        .max_tokens = 3080,
+        .max_side_px = 1540,
+        .resize_policy = image::ResizePolicy::max_side_deferred_f32,
+        .alpha_bg = image::AlphaBg::white,
+    };
+    constexpr image::GridSpec k_qwen_grid{
+        .tile_px = 32,
+        .row_extra_tokens = 0,
+        .image_extra_tokens = 0,
+        .min_pixels = 0,
+        .max_tokens = 4096,
+        .max_side_px = 0,
+        .resize_policy = image::ResizePolicy::area_u8,
+        .alpha_bg = image::AlphaBg::checkerboard,
+    };
+    constexpr image::GridSpec k_inkling_grid{
+        .tile_px = 40,
+        .row_extra_tokens = 0,
+        .image_extra_tokens = 0,
+        .min_pixels = 0,
+        .max_tokens = 4096,
+        .max_side_px = 0,
+        .resize_policy = image::ResizePolicy::area_u8,
+        .alpha_bg = image::AlphaBg::checkerboard,
+    };
+    constexpr image::GridSpec k_deepseek_grid{
+        .tile_px = 42,
+        .row_extra_tokens = 1,
+        .image_extra_tokens = 2,
+        .min_pixels = 295936,
+        .max_tokens = 1024,
+        .max_side_px = 0,
+        .resize_policy = image::ResizePolicy::area_u8,
+        .alpha_bg = image::AlphaBg::checkerboard,
+    };
+    const std::array<image::GridSpec, 4> all_grids = {
+        k_deferred_grid, k_qwen_grid, k_inkling_grid, k_deepseek_grid};
+    const std::array<int, 5> all_max_tokens = {32, 128, 512, 2048, 4096};
+    const struct {
+        int w;
+        int h;
+    } geometries[] = {
+        {16, 16},     {28, 28},     {29, 29},     {33, 19},     {127, 89},
+        {256, 192},   {256, 256},   {1540, 1540}, {2048, 1536}, {3840, 2160},
+        {4096, 32},   {32, 4096},   {6000, 4000},
+    };
+
+    int fit_cells = 0;
+    for (const image::GridSpec& base_grid : all_grids) {
+        for (const int max_tok : all_max_tokens) {
+            image::GridSpec g = base_grid;
+            g.max_tokens = std::min(base_grid.max_tokens, max_tok);
+            for (const auto& sz : geometries) {
+                const auto [fh, fw] = image::fit(sz.h, sz.w, g);
+                SEPPIA_TEST_CHECK(fh >= 1 && fh <= sz.h);
+                SEPPIA_TEST_CHECK(fw >= 1 && fw <= sz.w);
+                SEPPIA_TEST_CHECK(g.tokens(fh, fw) > 0 && g.tokens(fh, fw) <= g.max_tokens);
+                if (g.tokens(sz.h, sz.w) <= g.max_tokens) {
+                    SEPPIA_TEST_EQ(fh, sz.h);
+                    SEPPIA_TEST_EQ(fw, sz.w);
+                }
+                ++fit_cells;
+            }
+        }
+    }
+    SEPPIA_TEST_EQ(fit_cells, 4 * 5 * 13);
+
+    for (const auto& sz : geometries) {
+        const std::vector<std::uint8_t> png =
+            make_solid_rgba_png(sz.w, sz.h, 80, 140, 210, 255);
+        image::Limits full{};
+        full.tile_px = k_deferred_grid.tile_px;
+        full.grid = k_deferred_grid;
+        full.max_tokens = 4096;
+        const image::Image deferred = image::decode(png, full);
+        SEPPIA_TEST_EQ(deferred.width_px, sz.w);
+        SEPPIA_TEST_EQ(deferred.height_px, sz.h);
+        SEPPIA_TEST_EQ(deferred.tokens(), k_deferred_grid.tokens(sz.h, sz.w));
+        SEPPIA_TEST_CHECK(deferred.tokens() <= 3080);
+
+        const bool huge = (std::int64_t(sz.w) * sz.h > 4'000'000);
+        const std::vector<int> caps = huge ? std::vector<int>{32, 512}
+                                           : std::vector<int>{32, 64, 96, 128, 512, 2048};
+        for (const int cap : caps) {
+            for (const image::ResizePolicy pol :
+                 {image::ResizePolicy::max_side_deferred_f32, image::ResizePolicy::area_u8}) {
+                image::Limits lim = full;
+                lim.grid.resize_policy = pol;
+                lim.max_tokens = cap;
+                const image::Image decoded = image::decode(png, lim);
+                const int eff_cap = std::min(lim.grid.max_tokens, cap);
+                SEPPIA_TEST_CHECK(decoded.tokens() > 0 && decoded.tokens() <= eff_cap);
+                SEPPIA_TEST_CHECK(decoded.width_px >= 1 && decoded.width_px <= sz.w);
+                SEPPIA_TEST_CHECK(decoded.height_px >= 1 && decoded.height_px <= sz.h);
+                SEPPIA_TEST_EQ(decoded.rgb.size(),
+                               static_cast<std::size_t>(decoded.width_px) * decoded.height_px * 3u);
+                SEPPIA_TEST_EQ(lim.grid.tokens(decoded.height_px, decoded.width_px),
+                               decoded.tokens());
+            }
+        }
+    }
+
+    const std::vector<std::uint8_t> rgba_png = make_solid_rgba_png(256, 192, 20, 40, 60, 128);
+    {
+        image::Limits white_lim{};
+        white_lim.tile_px = k_deferred_grid.tile_px;
+        white_lim.grid = k_deferred_grid;
+        white_lim.max_tokens = 32;
+        const image::Image white_img = image::decode(rgba_png, white_lim);
+        SEPPIA_TEST_CHECK(white_img.tokens() > 0 && white_img.tokens() <= 32);
+        SEPPIA_TEST_CHECK(white_img.rgb[0] > 125 && white_img.rgb[0] < 150);
+
+        image::Limits chk_lim = white_lim;
+        chk_lim.grid.alpha_bg = image::AlphaBg::checkerboard;
+        const image::Image chk_img = image::decode(rgba_png, chk_lim);
+        SEPPIA_TEST_CHECK(chk_img.tokens() > 0 && chk_img.tokens() <= 32);
+        SEPPIA_TEST_CHECK(chk_img.hash != white_img.hash);
+    }
+
+    const std::vector<std::uint8_t> png256 = make_solid_rgba_png(256, 256, 10, 20, 30, 255);
+    image::Limits impossible{};
+    impossible.tile_px = k_deferred_grid.tile_px;
+    impossible.grid = k_deferred_grid;
+    impossible.max_tokens = 1;
+    SEPPIA_TEST_THROWS((void)image::decode(png256, impossible), image::Error);
+}
+
 }  // namespace
 
 int main() {
@@ -273,5 +525,6 @@ int main() {
         test_reduce(fixtures);
         test_fixtures(fixtures);
         test_identity();
+        test_max_side_deferred_f32_resize_and_limits();
     });
 }

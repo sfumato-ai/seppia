@@ -714,6 +714,9 @@ class LiveEngine final : public Engine {
     }
     int max_batch() const noexcept override { return max_batch_slots(); }
     image::GridSpec vision_grid() const noexcept override { return runtime_->vision_grid(); }
+    bool supports_sliced_vision() const noexcept override {
+        return runtime_ && runtime_->supports_sliced_vision();
+    }
     int vision_tile_px() const noexcept override { return runtime_->vision_tile_px(); }
 
     std::size_t resident_vram_bytes() const noexcept override {

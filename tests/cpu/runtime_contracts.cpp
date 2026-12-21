@@ -316,7 +316,12 @@ class ContractMockRuntime final : public models::ModelRuntime {
     int max_ctx_tokens() const noexcept override { return max_ctx_; }
     kv::Format kv_format() const noexcept override { return kv::Format::fp8; }
     bool has_vision() const noexcept override { return true; }
-    image::GridSpec vision_grid() const noexcept override { return image::GridSpec{.tile_px = 32}; }
+    image::GridSpec vision_grid() const noexcept override { return vision_grid_; }
+    bool supports_sliced_vision() const noexcept override { return supports_sliced_vision_; }
+    void set_vision_config(image::GridSpec grid, bool sliced) noexcept {
+        vision_grid_ = grid;
+        supports_sliced_vision_ = sliced;
+    }
     bool has_drafter() const noexcept override { return false; }
     bool has_width(int m) const noexcept override { return m == 1; }
     std::span<const int> verify_widths() const noexcept override { return {}; }
@@ -391,7 +396,14 @@ class ContractMockRuntime final : public models::ModelRuntime {
         int prev = max_seen_chunk_.load(std::memory_order_acquire);
         while (n > prev && !max_seen_chunk_.compare_exchange_weak(prev, n)) {
         }
+        if (!req.images.empty()) {
+            image_prefill_chunks_.fetch_add(1, std::memory_order_relaxed);
+        }
         return models::PrefillResult{req.wants_logits ? &dummy_logit_ : nullptr, n, false};
+    }
+
+    int image_prefill_chunks() const noexcept {
+        return image_prefill_chunks_.load(std::memory_order_acquire);
     }
 
     models::BatchResult step_batch(const models::BatchRequest& req) override {
@@ -435,7 +447,10 @@ class ContractMockRuntime final : public models::ModelRuntime {
     int grow_calls_ = 0;
     std::atomic<int> chunk_ceiling_{2048};
     std::atomic<int> max_seen_chunk_{0};
+    std::atomic<int> image_prefill_chunks_{0};
     std::atomic<int> max_concurrent_slots_{0};
+    image::GridSpec vision_grid_{.tile_px = 32};
+    bool supports_sliced_vision_ = false;
     float dummy_logit_ = 0.0f;
     std::vector<int32_t> sampled_;
     std::vector<int> accepted_;
@@ -706,6 +721,98 @@ void test_banner_metrics_stats_truthfulness_under_kv_grow() {
                       std::string::npos);
 }
 
+void test_sliced_vision_small_prefill_chunk_bounds() {
+    constexpr image::GridSpec k_deferred_grid{
+        .tile_px = 28,
+        .row_extra_tokens = 1,
+        .image_extra_tokens = 0,
+        .min_pixels = 0,
+        .max_tokens = 3080,
+        .max_side_px = 1540,
+        .resize_policy = image::ResizePolicy::max_side_deferred_f32,
+        .alpha_bg = image::AlphaBg::white,
+    };
+    const struct {
+        int w;
+        int h;
+    } cases[] = {
+        {29, 29},
+        {256, 192},
+        {256, 256},
+        {1540, 1540},
+        {2048, 1536},
+        {3840, 2160},
+    };
+    auto make_img_prompt = [&](int w, int h, std::vector<int32_t>& ids, PromptImage& img) {
+        const int img_toks = k_deferred_grid.tokens(h, w);
+        SEPPIA_TEST_CHECK(img_toks > 0 && img_toks <= 3080);
+        ids.assign(static_cast<std::size_t>(img_toks + 32), 7);
+        img.token_pos = 12;
+        img.width_px = w;
+        img.height_px = h;
+        img.rgb = std::make_shared<std::vector<uint8_t>>(static_cast<std::size_t>(w) * h * 3u, 64u);
+        for (int k = 0; k < img_toks; ++k) {
+            ids[static_cast<std::size_t>(img.token_pos + k)] = -1 - k;
+        }
+        return img_toks;
+    };
+
+    for (const int chunk_cap : {32, 64, 128, 256, 512, 2048, 4096}) {
+        ContractMockRuntime rt(/*max_slots=*/2, /*reserved_pages=*/1024, /*init_pages=*/512,
+                               /*chunk_ceiling=*/chunk_cap);
+        rt.set_vision_config(k_deferred_grid, true);
+        engine::LoopConfig lcfg{};
+        lcfg.prefill_chunk_tokens = chunk_cap;
+        engine::Loop loop(rt, nullptr, nullptr, lcfg);
+
+        std::vector<int32_t> short_text(12, 5);
+        (void)loop.generate(Prompt{short_text, {}}, 2, Sampling{}, {}, {});
+        SEPPIA_TEST_EQ(rt.effective_prefill_chunk_tokens(), chunk_cap);
+
+        for (const auto& sz : cases) {
+            std::vector<int32_t> prompt_ids;
+            PromptImage img{};
+            const int img_toks = make_img_prompt(sz.w, sz.h, prompt_ids, img);
+            const int chunks_before = rt.image_prefill_chunks();
+            std::array<PromptImage, 1> imgs{img};
+            const GenerateStats gs = loop.generate(Prompt{prompt_ids, imgs}, 2, Sampling{}, {}, {});
+            SEPPIA_TEST_EQ(gs.prompt_tokens, static_cast<int>(prompt_ids.size()));
+            SEPPIA_TEST_CHECK(rt.max_seen_chunk() <= chunk_cap);
+            if (img_toks > chunk_cap) {
+                SEPPIA_TEST_CHECK(rt.image_prefill_chunks() - chunks_before >= 2);
+            }
+            SEPPIA_TEST_EQ(rt.effective_prefill_chunk_tokens(), chunk_cap);
+        }
+
+        std::vector<int32_t> long_text(600, 9);
+        (void)loop.generate(Prompt{long_text, {}}, 2, Sampling{}, {}, {});
+        SEPPIA_TEST_CHECK(rt.max_seen_chunk() <= chunk_cap);
+        SEPPIA_TEST_EQ(rt.effective_prefill_chunk_tokens(), chunk_cap);
+
+        const int t1 = k_deferred_grid.tokens(192, 256);
+        const int t2 = k_deferred_grid.tokens(256, 256);
+        std::vector<int32_t> multi_ids(static_cast<std::size_t>(t1 + t2 + 40), 11);
+        PromptImage im1{};
+        im1.token_pos = 8;
+        im1.width_px = 256;
+        im1.height_px = 192;
+        im1.rgb = std::make_shared<std::vector<uint8_t>>(std::size_t{256} * 192 * 3u, 32u);
+        for (int k = 0; k < t1; ++k) multi_ids[static_cast<std::size_t>(im1.token_pos + k)] = -1 - k;
+        PromptImage im2{};
+        im2.token_pos = 16 + t1;
+        im2.width_px = 256;
+        im2.height_px = 256;
+        im2.rgb = std::make_shared<std::vector<uint8_t>>(std::size_t{256} * 256 * 3u, 96u);
+        for (int k = 0; k < t2; ++k) {
+            multi_ids[static_cast<std::size_t>(im2.token_pos + k)] = -1000 - k;
+        }
+        std::array<PromptImage, 2> multi_imgs{im1, im2};
+        const GenerateStats mgs = loop.generate(Prompt{multi_ids, multi_imgs}, 2, Sampling{}, {}, {});
+        SEPPIA_TEST_EQ(mgs.prompt_tokens, static_cast<int>(multi_ids.size()));
+        SEPPIA_TEST_CHECK(rt.max_seen_chunk() <= chunk_cap);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -715,5 +822,6 @@ int main() {
         test_bug4_finalize_ctx_preserves_initial_mapped_floor();
         test_bug8_admit_one_grows_for_concurrent_active_kv_ratio();
         test_banner_metrics_stats_truthfulness_under_kv_grow();
+        test_sliced_vision_small_prefill_chunk_bounds();
     });
 }

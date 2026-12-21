@@ -121,6 +121,71 @@ void test_arch_validation_and_helpers() {
     SEPPIA_TEST_EQ(gs.row_extra_tokens, 1);
     SEPPIA_TEST_EQ(gs.max_side_px, 1540);
     SEPPIA_TEST_EQ(gs.resize_policy, image::ResizePolicy::max_side_deferred_f32);
+
+    const nc::PrefillChunkDecision unstaged_short =
+        nc::resolve_prefill_chunk_decision(4096, 4096, 0, true, 32);
+    SEPPIA_TEST_EQ(unstaged_short.exec_chunk_cap, 32);
+    SEPPIA_TEST_EQ(unstaged_short.updated_ceiling, 0);
+
+    const nc::PrefillChunkDecision staged_full =
+        nc::resolve_prefill_chunk_decision(4096, 4096, 0, false, 32);
+    SEPPIA_TEST_EQ(staged_full.exec_chunk_cap, 4096);
+    SEPPIA_TEST_EQ(staged_full.updated_ceiling, 0);
+
+    const nc::PrefillChunkDecision vram_clamped =
+        nc::resolve_prefill_chunk_decision(4096, 512, 0, false, 32);
+    SEPPIA_TEST_EQ(vram_clamped.exec_chunk_cap, 512);
+    SEPPIA_TEST_EQ(vram_clamped.updated_ceiling, 512);
+
+    const nc::PrefillChunkDecision unstaged_after_clamp =
+        nc::resolve_prefill_chunk_decision(4096, 4096, 512, true, 32);
+    SEPPIA_TEST_EQ(unstaged_after_clamp.exec_chunk_cap, 32);
+    SEPPIA_TEST_EQ(unstaged_after_clamp.updated_ceiling, 512);
+
+    const std::array<int, 8> profile_chunks = {32, 64, 128, 256, 512, 2048, 4096, 16384};
+    for (const int prof_chunk : profile_chunks) {
+        for (const int spill_cap : {16, 32}) {
+            int ceiling = 0;
+            const int base_cap = std::max(64, prof_chunk);
+            const auto step = [&](int vram_fitted, bool unstaged) -> nc::PrefillChunkDecision {
+                const nc::PrefillChunkDecision d = nc::resolve_prefill_chunk_decision(
+                    prof_chunk, vram_fitted, ceiling, unstaged, spill_cap);
+                ceiling = d.updated_ceiling;
+                return d;
+            };
+
+            const auto d_short_text = step(base_cap, true);
+            SEPPIA_TEST_EQ(d_short_text.exec_chunk_cap, std::min(base_cap, spill_cap));
+            SEPPIA_TEST_EQ(ceiling, 0);
+
+            const auto d_large_img = step(base_cap, false);
+            SEPPIA_TEST_EQ(d_large_img.exec_chunk_cap, base_cap);
+            SEPPIA_TEST_EQ(ceiling, 0);
+
+            const auto d_long_text = step(base_cap, false);
+            SEPPIA_TEST_EQ(d_long_text.exec_chunk_cap, base_cap);
+            SEPPIA_TEST_EQ(ceiling, 0);
+
+            const auto d_small_img = step(base_cap, true);
+            SEPPIA_TEST_EQ(d_small_img.exec_chunk_cap, std::min(base_cap, spill_cap));
+            SEPPIA_TEST_EQ(ceiling, 0);
+
+            const auto d_multi_img = step(base_cap, false);
+            SEPPIA_TEST_EQ(d_multi_img.exec_chunk_cap, base_cap);
+            SEPPIA_TEST_EQ(ceiling, 0);
+
+            if (base_cap > 128) {
+                const int tight_vram = std::max(128, base_cap / 2);
+                const auto d_vram_clamp = step(tight_vram, false);
+                SEPPIA_TEST_EQ(d_vram_clamp.exec_chunk_cap, tight_vram);
+                SEPPIA_TEST_EQ(ceiling, tight_vram);
+
+                const auto d_short_after_vram = step(base_cap, true);
+                SEPPIA_TEST_EQ(d_short_after_vram.exec_chunk_cap, std::min(base_cap, spill_cap));
+                SEPPIA_TEST_EQ(ceiling, tight_vram);
+            }
+        }
+    }
 }
 
 void test_load_host_conversions() {

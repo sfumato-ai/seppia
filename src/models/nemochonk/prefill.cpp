@@ -177,29 +177,30 @@ PrefillResult NemochonkRuntime::prefill(const PrefillRequest& req, draft::Drafte
             : nullptr;
     const int max_pages = block_table != nullptr ? state_->max_pages_per_slot : 0;
 
-    int chunk_cap = std::max(64, cfg_.profile.prefill_chunk_tokens);
-    if (weights_->spill_moe != nullptr && !spill_guard.is_staged()) {
-        chunk_cap = std::min(chunk_cap, k_spill_max_decode_rows);
-    }
-    {
+    const bool unstaged_spill = (weights_->spill_moe != nullptr && !spill_guard.is_staged());
+    const int base_chunk_cap = std::max(64, cfg_.profile.prefill_chunk_tokens);
+    int vram_fitted_cap = base_chunk_cap;
+    if (!unstaged_spill) {
         std::size_t free_now = 0;
         std::size_t total_now = 0;
         if (cudaMemGetInfo(&free_now, &total_now) == cudaSuccess) {
             const std::size_t avail = free_now + state_->prefill_scratch.capacity_bytes();
             constexpr std::size_t k_headroom = std::size_t{64} << 20;
             const std::size_t budget = avail > k_headroom ? (avail - k_headroom) : 0;
-            while (chunk_cap > 128 &&
-                   measure_prefill_scratch_bytes(std::min(n_tok, chunk_cap)) > budget) {
-                chunk_cap = std::max(128, chunk_cap / 2);
-            }
-            if (chunk_cap < cfg_.profile.prefill_chunk_tokens) {
-                const int cur = state_->prefill_chunk_ceiling.load(std::memory_order_acquire);
-                if (cur <= 0 || chunk_cap < cur) {
-                    state_->prefill_chunk_ceiling.store(chunk_cap, std::memory_order_release);
-                }
+            while (vram_fitted_cap > 128 &&
+                   measure_prefill_scratch_bytes(std::min(n_tok, vram_fitted_cap)) > budget) {
+                vram_fitted_cap = std::max(128, vram_fitted_cap / 2);
             }
         }
     }
+    const int cur_ceiling = state_->prefill_chunk_ceiling.load(std::memory_order_acquire);
+    const PrefillChunkDecision chunk_dec = resolve_prefill_chunk_decision(
+        cfg_.profile.prefill_chunk_tokens, vram_fitted_cap, cur_ceiling, unstaged_spill,
+        k_spill_max_decode_rows);
+    if (chunk_dec.updated_ceiling != cur_ceiling) {
+        state_->prefill_chunk_ceiling.store(chunk_dec.updated_ceiling, std::memory_order_release);
+    }
+    const int chunk_cap = chunk_dec.exec_chunk_cap;
     ensure_prefill_scratch(std::min(n_tok, chunk_cap));
     const bool capture_dflash_taps = (num_taps_ > 0 && (drafter != nullptr || req.record_taps));
     if (capture_dflash_taps) {

@@ -430,6 +430,7 @@ class Engine {
     virtual bool supports_batched_submit() const noexcept { return max_batch_slots() > 1; }
     virtual int max_batch_slots() const noexcept { return 1; }
     virtual image::GridSpec vision_grid() const noexcept { return image::GridSpec{}; }
+    virtual bool supports_sliced_vision() const noexcept { return false; }
     virtual int vision_tile_px() const noexcept { return vision_grid().tile_px; }
     virtual std::span<const int> device_indices() const noexcept {
         return std::span<const int>(&device_index_, 1);

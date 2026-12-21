@@ -174,8 +174,11 @@ std::pair<int, int> fit(int height_px, int width_px, const GridSpec& grid) {
     const double scale =
         std::sqrt(double(usable) * step * step / (double(height_px) * double(width_px)));
     const bool wide = width_px >= height_px;
-    int longer = std::max(1, int(std::floor((wide ? width_px : height_px) * scale)));
-    const double ratio = double(wide ? height_px : width_px) / double(wide ? width_px : height_px);
+    const int orig_longer = wide ? width_px : height_px;
+    const int max_longer =
+        eff.max_side_px > 0 ? std::min(orig_longer, eff.max_side_px) : orig_longer;
+    int longer = std::clamp(int(std::floor(orig_longer * scale)), 1, max_longer);
+    const double ratio = double(wide ? height_px : width_px) / double(orig_longer);
     for (;; --longer) {
         const int shorter = std::max(1, int(std::lround(longer * ratio)));
         const int h = wide ? shorter : longer;
@@ -262,12 +265,11 @@ Image decode(std::span<const std::uint8_t> bytes, const Limits& limits) {
     eff.max_tokens = eff.max_tokens > 0 ? std::min(eff.max_tokens, cap) : cap;
     int out_height_px = height_px;
     int out_width_px = width_px;
-    if (eff.resize_policy == ResizePolicy::max_side_deferred_f32) {
-        if (eff.tokens(height_px, width_px) > eff.max_tokens) {
+    if (eff.tokens(height_px, width_px) > eff.max_tokens) {
+        std::tie(out_height_px, out_width_px) = fit(height_px, width_px, eff);
+        if (eff.tokens(out_height_px, out_width_px) > eff.max_tokens) {
             throw Error("image exceeds maximum token limit");
         }
-    } else {
-        std::tie(out_height_px, out_width_px) = fit(height_px, width_px, eff);
         if (out_height_px != height_px || out_width_px != width_px) {
             rgb = reduce(rgb, height_px, width_px, out_height_px, out_width_px);
         }

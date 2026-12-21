@@ -2167,6 +2167,129 @@ void test_vision_chunk_clamp_and_invalid_arg_http400() {
     }
 }
 
+void test_vision_deferred_f32_and_sliced_small_chunk() {
+    const text::ChatFormat fmt = make_qwen4_chat_format();
+    constexpr image::GridSpec k_deferred_grid{
+        .tile_px = 28,
+        .row_extra_tokens = 1,
+        .image_extra_tokens = 0,
+        .min_pixels = 0,
+        .max_tokens = 3080,
+        .max_side_px = 1540,
+        .resize_policy = image::ResizePolicy::max_side_deferred_f32,
+        .alpha_bg = image::AlphaBg::white,
+    };
+
+    struct SizeSpec {
+        int w;
+        int h;
+        std::string uri;
+    };
+    const std::vector<SizeSpec> all_sizes = {
+        {16, 16, make_gradient_png_data_uri(16, 16, 20, 40, 60)},
+        {28, 28, make_gradient_png_data_uri(28, 28, 30, 50, 70)},
+        {29, 29, make_gradient_png_data_uri(29, 29, 40, 60, 80)},
+        {256, 192, make_gradient_png_data_uri(256, 192, 50, 80, 120)},
+        {256, 256, make_gradient_png_data_uri(256, 256, 60, 90, 140)},
+        {1540, 1540, make_gradient_png_data_uri(1540, 1540, 70, 100, 160)},
+        {2048, 1536, make_gradient_png_data_uri(2048, 1536, 80, 110, 180)},
+        {3840, 2160, make_gradient_png_data_uri(3840, 2160, 90, 120, 200)},
+        {4096, 32, make_gradient_png_data_uri(4096, 32, 100, 130, 210)},
+        {32, 4096, make_gradient_png_data_uri(32, 4096, 110, 140, 220)},
+    };
+    const std::string long_text_prompt(400, 'a');
+
+    struct PolicyCase {
+        int chunk_cap_tokens;
+        int image_max_tokens;
+        bool sweep_all_sizes;
+    };
+    const std::array<PolicyCase, 2> policy_cases = {{
+        {.chunk_cap_tokens = 32, .image_max_tokens = 4096, .sweep_all_sizes = true},
+        {.chunk_cap_tokens = 4096, .image_max_tokens = 128, .sweep_all_sizes = false},
+    }};
+
+    for (const bool sliced : {true, false}) {
+        for (const image::ResizePolicy policy :
+             {image::ResizePolicy::max_side_deferred_f32, image::ResizePolicy::area_u8}) {
+            image::GridSpec grid = k_deferred_grid;
+            grid.resize_policy = policy;
+            for (const PolicyCase& pc : policy_cases) {
+                const int eff_cap =
+                    sliced ? std::min(grid.max_tokens, pc.image_max_tokens)
+                           : std::min({grid.max_tokens, pc.image_max_tokens, pc.chunk_cap_tokens});
+
+                FakeConfig cfg = make_reply_cfg("vision-mat", fmt, "</think>ok<|im_end|>", 16384);
+                cfg.has_vision = true;
+                cfg.vision_grid = grid;
+                cfg.supports_sliced_vision = sliced;
+                cfg.initial_stats.prefill_chunk_tokens = pc.chunk_cap_tokens;
+                serve::ServerOptions opts;
+                opts.max_model_len = 16384;
+                opts.images.enabled = true;
+                opts.images.limits.max_tokens = pc.image_max_tokens;
+                opts.images.max_total_tokens = 16384;
+                TestServer ts(std::move(cfg), fmt, opts);
+
+                auto check_single_image = [&](std::size_t idx, const char* prompt) {
+                    const SizeSpec& sz = all_sizes[idx];
+                    const std::array<std::string, 1> uris = {sz.uri};
+                    const Json resp = post_json(
+                        ts.cli, "/v1/chat/completions",
+                        make_vision_chat_req("vision-mat", prompt, uris), 200);
+                    SEPPIA_TEST_EQ(
+                        resp.at("choices").at(0).at("message").at("content").get<std::string>(),
+                        "ok");
+                    const FakeEngine::Call call = ts.engine.calls().back();
+                    SEPPIA_TEST_EQ(call.image_count, 1);
+                    SEPPIA_TEST_CHECK(call.image_tokens > 0 && call.image_tokens <= eff_cap);
+                    if (grid.tokens(sz.h, sz.w) <= eff_cap) {
+                        SEPPIA_TEST_EQ(call.image_tokens, grid.tokens(sz.h, sz.w));
+                    }
+                };
+
+                const Json hi_resp = post_json(
+                    ts.cli, "/v1/chat/completions",
+                    chat_req("vision-mat", "Say hi.", {{"max_tokens", 8}}), 200);
+                SEPPIA_TEST_EQ(
+                    hi_resp.at("choices").at(0).at("message").at("content").get<std::string>(),
+                    "ok");
+
+                for (const std::size_t idx : {6u, 7u}) {
+                    check_single_image(idx, "large image");
+                }
+                if (!pc.sweep_all_sizes) continue;
+
+                const Json long_resp = post_json(
+                    ts.cli, "/v1/chat/completions",
+                    chat_req("vision-mat", long_text_prompt, {{"max_tokens", 8}}), 200);
+                SEPPIA_TEST_EQ(
+                    long_resp.at("choices").at(0).at("message").at("content").get<std::string>(),
+                    "ok");
+
+                for (const std::size_t idx : {0u, 1u, 2u, 3u, 4u, 5u, 8u, 9u}) {
+                    check_single_image(idx, "geometry sweep");
+                }
+
+                const std::array<std::string, 2> multi_uris = {
+                    all_sizes[3].uri,
+                    all_sizes[6].uri,
+                };
+                const Json multi_resp = post_json(
+                    ts.cli, "/v1/chat/completions",
+                    make_vision_chat_req("vision-mat", "compare both images", multi_uris), 200);
+                SEPPIA_TEST_EQ(
+                    multi_resp.at("choices").at(0).at("message").at("content").get<std::string>(),
+                    "ok");
+                const FakeEngine::Call multi_call = ts.engine.calls().back();
+                SEPPIA_TEST_EQ(multi_call.image_count, 2);
+                SEPPIA_TEST_CHECK(multi_call.image_tokens > 0 &&
+                                  multi_call.image_tokens <= 2 * eff_cap);
+            }
+        }
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -2185,6 +2308,7 @@ int main() {
         test_legacy_completions_and_openrouter_compliance();
         test_api_key_cache_isolation_modes();
         test_vision_chunk_clamp_and_invalid_arg_http400();
+        test_vision_deferred_f32_and_sliced_small_chunk();
         test_vision_multi_size_http_matrix();
     });
 }
