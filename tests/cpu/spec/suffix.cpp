@@ -37,7 +37,7 @@ kd::TreeProposal make_linear_tree(int32_t anchor, const int32_t (&toks)[kd::k_ga
     tp.reach_prob[0] = 1.0f;
     for (int i = 0; i < kd::k_gamma; ++i) {
         tp.tokens[i + 1] = toks[i];
-        tp.mask[i + 1] = static_cast<uint8_t>((1u << (i + 2)) - 1u);
+        tp.mask[i + 1] = (uint64_t{1} << (i + 2)) - 1ULL;
         tp.pos_delta[i + 1] = static_cast<int8_t>(i + 1);
         tp.parent[i + 1] = static_cast<int8_t>(i);
         tp.reach_prob[i + 1] = 0.5f;
@@ -51,13 +51,13 @@ void verify_tree_invariants(const kd::TreeProposal& tp) {
     SEPPIA_TEST_CHECK(tp.selected_m == 2 || tp.selected_m == 4 || tp.selected_m == 8);
     SEPPIA_TEST_EQ(tp.parent[0], int8_t{-1});
     SEPPIA_TEST_EQ(tp.pos_delta[0], int8_t{0});
-    SEPPIA_TEST_EQ(tp.mask[0], uint8_t{1u});
+    SEPPIA_TEST_EQ(tp.mask[0], uint64_t{1});
     bool linear = true;
     for (int i = 1; i < tp.selected_m; ++i) {
         const int p = tp.parent[i];
         SEPPIA_TEST_CHECK(p >= 0 && p < i);
         SEPPIA_TEST_EQ(tp.pos_delta[i], static_cast<int8_t>(tp.pos_delta[p] + 1));
-        SEPPIA_TEST_EQ(tp.mask[i], static_cast<uint8_t>(tp.mask[p] | (1u << i)));
+        SEPPIA_TEST_EQ(tp.mask[i], tp.mask[p] | (uint64_t{1} << i));
         if (p != i - 1) linear = false;
         for (int j = 1; j < i; ++j) {
             if (tp.parent[j] == p) SEPPIA_TEST_CHECK(tp.tokens[j] != tp.tokens[i]);

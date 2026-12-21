@@ -480,7 +480,7 @@ int main() {
             host_tp.reach_prob[0] = 1.0f;
             for (int i = 1; i < kd::k_block_tokens; ++i) {
                 host_tp.tokens[i] = 100 + i;
-                host_tp.mask[i] = static_cast<uint8_t>((1u << (i + 1)) - 1u);
+                host_tp.mask[i] = (uint64_t{1} << (i + 1)) - 1ULL;
                 host_tp.pos_delta[i] = static_cast<int8_t>(i);
                 host_tp.parent[i] = static_cast<int8_t>(i - 1);
                 host_tp.reach_prob[i] = 0.5f;
@@ -508,7 +508,7 @@ int main() {
             ok &= ref_ok && (got.selected_m == 8) && (got.is_tree == 1) &&
                   (got.tokens[1] == 101) && (got.tokens[2] == 102) &&
                   (got.tokens[3] == 500) && (got.parent[3] == 1) &&
-                  (got.pos_delta[3] == 2) && (got.mask[3] == static_cast<uint8_t>((1u << 0) | (1u << 1) | (1u << 3)));
+                  (got.pos_delta[3] == 2) && (got.mask[3] == ((uint64_t{1} << 0) | (uint64_t{1} << 1) | (uint64_t{1} << 3)));
         }
         SEPPIA_TEST_CHECK(ok);
     });
