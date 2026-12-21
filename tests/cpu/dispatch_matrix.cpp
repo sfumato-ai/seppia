@@ -701,38 +701,63 @@ void test_split_mlp_dispatch_matrix() {
     for (const auto& [fmt_sv, fmt] : weights::k_dense_names) {
         const std::string fmt_name(fmt_sv);
         for (const auto& [hidden, in_cols] : k_mlp_shapes) {
-            nn::Mlp mlp{};
-            mlp.fc1.w = make_dense_weight(buf, fmt, weights::DenseLayout::row_major, hidden, in_cols);
-            mlp.up.w = make_dense_weight(buf, fmt, weights::DenseLayout::row_major, hidden, in_cols);
-            mlp.fc2.w = make_dense_weight(buf, fmt, weights::DenseLayout::row_major, in_cols, hidden);
-            mlp.act = nn::Activation::swiglu;
-
-            for (int m : k_ms) {
-                std::array<nn::SplitMlpPath, 6> chosen{};
-                for (std::size_t gi = 0; gi < profiles.size(); ++gi) {
-                    chosen[gi] =
-                        nn::pick_split_mlp_path(mlp, m, profiles[gi].facts, profiles[gi].paths);
+            for (bool packed : {false, true}) {
+                nn::Mlp mlp{};
+                if (packed) {
+                    mlp.fc1.w = make_dense_weight(buf, fmt, weights::DenseLayout::row_major,
+                                                  2 * hidden, in_cols);
+                } else {
+                    mlp.fc1.w =
+                        make_dense_weight(buf, fmt, weights::DenseLayout::row_major, hidden, in_cols);
+                    mlp.up.w =
+                        make_dense_weight(buf, fmt, weights::DenseLayout::row_major, hidden, in_cols);
                 }
+                mlp.fc2.w =
+                    make_dense_weight(buf, fmt, weights::DenseLayout::row_major, in_cols, hidden);
+                mlp.act = nn::Activation::swiglu;
 
-                for (std::size_t i = 0; i < profiles.size(); ++i) {
-                    for (std::size_t j = i + 1; j < profiles.size(); ++j) {
-                        const int ri = mlp_tier_rank(chosen[i]);
-                        const int rj = mlp_tier_rank(chosen[j]);
-                        if (rj < ri) {
-                            std::cerr << "MLP MONOTONICITY VIOLATION: " << fmt_name
-                                      << " shape=(" << hidden << "," << in_cols << ") m=" << m
-                                      << " " << profiles[i].name << " rank=" << ri << " > "
-                                      << profiles[j].name << " rank=" << rj << "\n";
-                            SEPPIA_TEST_CHECK(rj >= ri);
+                for (int m : k_ms) {
+                    std::array<nn::SplitMlpPath, 6> chosen{};
+                    for (std::size_t gi = 0; gi < profiles.size(); ++gi) {
+                        chosen[gi] =
+                            nn::pick_split_mlp_path(mlp, m, profiles[gi].facts, profiles[gi].paths);
+                    }
+
+                    for (std::size_t i = 0; i < profiles.size(); ++i) {
+                        for (std::size_t j = i + 1; j < profiles.size(); ++j) {
+                            const int ri = mlp_tier_rank(chosen[i]);
+                            const int rj = mlp_tier_rank(chosen[j]);
+                            if (rj < ri) {
+                                std::cerr << "MLP MONOTONICITY VIOLATION: " << fmt_name
+                                          << (packed ? "/packed" : "/split") << " shape=(" << hidden
+                                          << "," << in_cols << ") m=" << m << " "
+                                          << profiles[i].name << " rank=" << ri << " > "
+                                          << profiles[j].name << " rank=" << rj << "\n";
+                                SEPPIA_TEST_CHECK(rj >= ri);
+                            }
+                        }
+                    }
+
+                    const bool is_mx_fmt =
+                        fmt == weights::DenseFormat::nvfp4 || fmt == weights::DenseFormat::mxfp8 ||
+                        fmt == weights::DenseFormat::mxfp8_block32 ||
+                        fmt == weights::DenseFormat::fp8_block;
+                    if (is_mx_fmt && m >= 1 && m <= kernels::dense::k_mx_mma_max_m) {
+                        for (std::size_t gi = 0; gi < profiles.size(); ++gi) {
+                            SEPPIA_TEST_EQ(chosen[gi], nn::SplitMlpPath::fused_mx_mma_pair);
+                        }
+                    } else if (is_mx_fmt && m > kernels::dense::k_mx_mma_max_m) {
+                        for (std::size_t gi = 0; gi < profiles.size(); ++gi) {
+                            SEPPIA_TEST_EQ(chosen[gi], nn::SplitMlpPath::separate_linear_swiglu);
                         }
                     }
                 }
-
-                if (fmt == weights::DenseFormat::nvfp4 && m >= 1 &&
-                    m <= kernels::dense::k_max_decode_m) {
-                    for (std::size_t gi = 0; gi < profiles.size(); ++gi) {
-                        SEPPIA_TEST_EQ(chosen[gi], nn::SplitMlpPath::fused_mx_mma_pair);
-                    }
+                if (packed && fmt == weights::DenseFormat::nvfp4) {
+                    nn::Mlp clamped = mlp;
+                    clamped.act_clamp = 8.0f;
+                    SEPPIA_TEST_EQ(nn::pick_split_mlp_path(clamped, 8, profiles[k_sm89].facts,
+                                                           profiles[k_sm89].paths),
+                                   nn::SplitMlpPath::separate_linear_swiglu);
                 }
             }
         }
@@ -788,6 +813,10 @@ void test_head_dispatch_matrix() {
                     for (std::size_t gi = 0; gi < profiles.size(); ++gi) {
                         SEPPIA_TEST_CHECK(chosen[gi] != nn::HeadPath::bf16_dequant);
                     }
+                } else {
+                    for (std::size_t gi = 0; gi < profiles.size(); ++gi) {
+                        SEPPIA_TEST_CHECK(chosen[gi] != nn::HeadPath::mx_mma);
+                    }
                 }
             }
         }
@@ -831,6 +860,17 @@ const char* block_gemm_120a_path_name(kernels::dense::BlockGemm120aPath p) noexc
     return "unknown";
 }
 #endif
+
+const char* mx_mma_path_name(kernels::dense::MxMmaPath p) noexcept {
+    switch (p) {
+        case kernels::dense::MxMmaPath::none:        return "none";
+        case kernels::dense::MxMmaPath::gemv_m1:     return "gemv_m1";
+        case kernels::dense::MxMmaPath::narrow:      return "narrow";
+        case kernels::dense::MxMmaPath::ksplit_mma:  return "ksplit_mma";
+        case kernels::dense::MxMmaPath::fallback_m8: return "fallback_m8";
+    }
+    return "unknown";
+}
 
 const char* s8tc_path_name(kernels::dense::S8tcPath p) noexcept {
     switch (p) {
@@ -1255,10 +1295,83 @@ void test_nvfp4_act_scale_routing_sm120a_vs_sm89() {
     }
 }
 
+int audit_mx_mma_reachability_2d() {
+    using P = kernels::dense::MxMmaPath;
+    using F = weights::DenseFormat;
+    const DummyBuffers buf{};
+    const auto profiles = make_gpu_profiles();
+    constexpr std::array<F, 5> k_fmts{
+        F::nvfp4, F::mxfp8, F::mxfp8_block32, F::fp8_block, F::bf16};
+    constexpr std::array<std::pair<int, int>, 4> k_shapes{{
+        {48, 256},
+        {48, 288},
+        {512, 2048},
+        {4096, 4096},
+    }};
+    std::map<std::pair<P, F>, HitCell> hits;
+
+    const auto mxfp4_w = make_dense_weight(buf, F::mxfp4, weights::DenseLayout::row_major, 512, 2048);
+    for (int m : k_ms) {
+        for (const auto& gp : profiles) {
+            SEPPIA_TEST_EQ(kernels::dense::pick_mx_mma_path(mxfp4_w, m, gp.facts, gp.paths),
+                           P::none);
+        }
+    }
+
+    for (F fmt : k_fmts) {
+        for (const auto& [rows, cols] : k_shapes) {
+            const auto w = make_dense_weight(buf, fmt, weights::DenseLayout::row_major, rows, cols);
+            for (int m : k_ms) {
+                for (const auto& gp : profiles) {
+                    gpu::Paths paths = gp.paths;
+                    if (fmt == F::bf16) paths.dense_m1 = gpu::DenseM1Path::tensor_core;
+                    const P p = kernels::dense::pick_mx_mma_path(w, m, gp.facts, paths);
+                    if (m > kernels::dense::k_mx_mma_max_m) {
+                        SEPPIA_TEST_EQ(p, P::none);
+                    }
+                    if (m > kernels::dense::k_max_decode_m) {
+                        SEPPIA_TEST_CHECK(p != P::fallback_m8);
+                    }
+                    if (p == P::none) continue;
+                    auto& cell = hits[{p, fmt}];
+                    if (cell.hits == 0) {
+                        cell.example = std::string(gp.name) + " (" + std::to_string(rows) + "x" +
+                                       std::to_string(cols) + ") m=" + std::to_string(m);
+                    }
+                    ++cell.hits;
+                }
+            }
+        }
+    }
+
+    const std::vector<std::pair<P, F>> expected{
+        {P::gemv_m1, F::nvfp4},
+        {P::gemv_m1, F::mxfp8},
+        {P::gemv_m1, F::mxfp8_block32},
+        {P::gemv_m1, F::fp8_block},
+        {P::narrow, F::nvfp4},
+        {P::narrow, F::mxfp8},
+        {P::narrow, F::mxfp8_block32},
+        {P::narrow, F::fp8_block},
+        {P::ksplit_mma, F::nvfp4},
+        {P::ksplit_mma, F::mxfp8},
+        {P::ksplit_mma, F::mxfp8_block32},
+        {P::ksplit_mma, F::fp8_block},
+        {P::fallback_m8, F::nvfp4},
+        {P::fallback_m8, F::mxfp8},
+        {P::fallback_m8, F::mxfp8_block32},
+        {P::fallback_m8, F::fp8_block},
+        {P::fallback_m8, F::bf16},
+    };
+    return verify_reachability_2d("dense::mx_mma", hits, expected, mx_mma_path_name,
+                                  [](F f) { return weights::name_of(f); });
+}
+
 void test_dispatch_reachability_2d() {
     int total_dead = 0;
     total_dead += audit_linear_reachability_2d();
     total_dead += audit_block_gemm_120a_reachability_2d();
+    total_dead += audit_mx_mma_reachability_2d();
     total_dead += audit_s8tc_reachability_2d();
     total_dead += audit_moe_decode_reachability_2d();
     SEPPIA_TEST_EQ(total_dead, 0);

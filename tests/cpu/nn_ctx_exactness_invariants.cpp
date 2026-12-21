@@ -1,6 +1,7 @@
 #include "nn/ctx.h"
 #include "nn/head.h"
 #include "nn/linear.h"
+#include "nn/mlp.h"
 #include "nn/moe.h"
 #include "test_support.h"
 
@@ -269,6 +270,85 @@ void test_nvfp4_measure_null_data_parity_and_modes() {
     }
 }
 
+void test_packed_swiglu_mlp_measure_parity() {
+    alignas(16) static const std::byte k_dummy_data[64]{};
+    alignas(16) static const std::byte k_dummy_scales[64]{};
+
+    const std::array<gpu::Facts, 4> archs = {
+        make_facts(8, 6, false),
+        make_facts(8, 9, false),
+        make_facts(12, 0, false),
+        make_facts(12, 0, true),
+    };
+    gpu::Paths paths{};
+    paths.dense_mma = gpu::DenseMmaPath::block_scaled_120a;
+
+    constexpr std::array<weights::DenseFormat, 5> k_fmts{
+        weights::DenseFormat::nvfp4,
+        weights::DenseFormat::mxfp8,
+        weights::DenseFormat::mxfp8_block32,
+        weights::DenseFormat::fp8_block,
+        weights::DenseFormat::bf16,
+    };
+    constexpr std::array<int, 9> k_ms{1, 8, 9, 16, 32, 63, 64, 65, 128};
+    const auto grid = nn::prefill_measure_grid(256);
+
+    auto measure_mlp = [&](const nn::Mlp& mlp, int m) -> std::size_t {
+        nn::Ctx mc = nn::Ctx::measure();
+        mlp.forward(mc, nn::Tensor<const __nv_bfloat16>{nullptr, m, mlp.in_features()},
+                    nn::Tensor<__nv_bfloat16>{nullptr, m, mlp.out_features()});
+        return mc.total_bytes();
+    };
+
+    for (const gpu::Facts& facts : archs) {
+        for (weights::DenseFormat fmt : k_fmts) {
+            const int hidden = (fmt == weights::DenseFormat::fp8_block) ? 512 : 48;
+            const int in_cols = 1024;
+            for (bool packed : {false, true}) {
+                auto make_w = [&](int rows, int cols, weights::DenseFormat wfmt, bool null_data) {
+                    weights::Dense w{};
+                    w.data = null_data ? nullptr : k_dummy_data;
+                    w.scales = (null_data || wfmt == weights::DenseFormat::bf16) ? nullptr
+                                                                                 : k_dummy_scales;
+                    w.rows = rows;
+                    w.cols = cols;
+                    w.format = wfmt;
+                    return w;
+                };
+                auto make_mlp = [&](bool null_data) {
+                    nn::Mlp mlp{};
+                    if (packed) {
+                        mlp.fc1.w = make_w(2 * hidden, in_cols, fmt, null_data);
+                    } else {
+                        mlp.fc1.w = make_w(hidden, in_cols, fmt, null_data);
+                        mlp.up.w = make_w(hidden, in_cols, fmt, null_data);
+                    }
+                    mlp.fc2.w = make_w(in_cols, hidden, weights::DenseFormat::bf16, null_data);
+                    mlp.fc1.facts = &facts;
+                    mlp.fc1.paths = &paths;
+                    mlp.up.facts = &facts;
+                    mlp.up.paths = &paths;
+                    mlp.fc2.facts = &facts;
+                    mlp.fc2.paths = &paths;
+                    mlp.act = nn::Activation::swiglu;
+                    return mlp;
+                };
+                const nn::Mlp live_mlp = make_mlp(false);
+                const nn::Mlp null_mlp = make_mlp(true);
+
+                std::size_t grid_alloc = 0;
+                for (int g : grid) grid_alloc = std::max(grid_alloc, measure_mlp(live_mlp, g));
+                for (int m : k_ms) {
+                    const std::size_t live_b = measure_mlp(live_mlp, m);
+                    const std::size_t null_b = measure_mlp(null_mlp, m);
+                    SEPPIA_TEST_EQ(null_b, live_b);
+                    SEPPIA_TEST_CHECK(live_b <= grid_alloc);
+                }
+            }
+        }
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -276,5 +356,6 @@ int main() {
         test_issue433_2047_spike_covered_by_grid();
         test_exhaustive_m_sweep_linear_moe_head();
         test_nvfp4_measure_null_data_parity_and_modes();
+        test_packed_swiglu_mlp_measure_parity();
     });
 }
