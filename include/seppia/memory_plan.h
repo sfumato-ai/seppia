@@ -171,6 +171,7 @@ struct PlanRequest {
     SpillMode spill_mode = SpillMode::auto_pick;
     bool has_dynamic_moe_lora = false;
     bool lm_head_q6 = false;
+    bool is_vision_explicit = false;
 };
 
 struct LayerExpertPlan {
@@ -181,6 +182,7 @@ struct LayerExpertPlan {
     int peer_vram_slots = 0;
     int ram_slots = 0;
     int nvme_slots = 0;
+    bool is_elastic = false;
 };
 
 struct CardAllocation {

@@ -532,6 +532,32 @@ gpu::ModelFootprint probe_deepseek_footprint(const FootprintProbeInput& in) {
     return fp;
 }
 
+kv::Format validate_runtime_contract(kv::Format kv_fmt, const edit::Plan& edit_plan) {
+    if (kv_fmt != kv::Format::bf16 && kv_fmt != kv::Format::fp8) {
+        throw std::invalid_argument("deepseek: unsupported KV format '" +
+                                    std::string(kv::name_of(kv_fmt)) +
+                                    "' (supported: fp8, bf16)");
+    }
+    if (edit_plan.is_active()) {
+        if (edit_plan.kind == edit::Kind::ablation || edit_plan.kind == edit::Kind::combined) {
+            throw std::invalid_argument("deepseek: --ablate is not supported on DeepSeek models");
+        }
+        for (const edit::Visit& v : edit_plan.attn) {
+            if (v.has_ablation()) {
+                throw std::invalid_argument(
+                    "deepseek: --ablate is not supported on DeepSeek models");
+            }
+        }
+        for (const edit::Visit& v : edit_plan.mlp) {
+            if (v.has_ablation()) {
+                throw std::invalid_argument(
+                    "deepseek: --ablate is not supported on DeepSeek models");
+            }
+        }
+    }
+    return kv_fmt;
+}
+
 const Family& family() noexcept {
     static constexpr Family k_family{
         .id = ArchFamily::deepseek,
@@ -542,6 +568,15 @@ const Family& family() noexcept {
         .parse_gguf = &parse_gguf,
         .chat_dialect = &chat_dialect,
         .probe_footprint = &probe_deepseek_footprint,
+        .caps =
+            FamilyCaps{
+                .default_drafter = draft::Kind::dspark,
+                .default_drafter_requires_mtp = true,
+                .supports_peer_vram_experts = false,
+                .supports_ablation = false,
+                .supports_vision_resident = true,
+                .max_verify_nodes = 8,
+            },
     };
     return k_family;
 }

@@ -123,7 +123,7 @@ Profile build_preset(const Facts& facts, Preset preset, Support support, const M
             p.prefill_chunk_tokens = default_24g_prefill_chunk(model);
             p.drafter = draft::Kind::dspark;
             p.is_embed_host = true;
-            p.vision_mode = VisionMode::off;
+            p.vision_mode = VisionMode::resident;
             break;
 
         case Preset::rtx_4090:
@@ -137,7 +137,7 @@ Profile build_preset(const Facts& facts, Preset preset, Support support, const M
             p.prefill_chunk_tokens = default_24g_prefill_chunk(model);
             p.drafter = draft::Kind::dspark;
             p.is_embed_host = true;
-            p.vision_mode = VisionMode::off;
+            p.vision_mode = VisionMode::resident;
             break;
 
         case Preset::rtx_5090:
@@ -150,7 +150,7 @@ Profile build_preset(const Facts& facts, Preset preset, Support support, const M
                 (facts.l2_bytes == 0 || facts.l2_bytes >= slide_bias_1024_bytes(model))
                     ? SlidingPrefillPath::split_1024_l2
                     : SlidingPrefillPath::whole_chunk;
-            p.ctx = CtxLimit{CtxMode::auto_fit, 262144};
+            p.ctx = CtxLimit{CtxMode::auto_fit, 512000};
             p.prefill_chunk_tokens = 8192;
             p.drafter = draft::Kind::dspark;
             p.is_embed_host = false;
@@ -163,7 +163,7 @@ Profile build_preset(const Facts& facts, Preset preset, Support support, const M
                     facts.has_fp8 ? weights::DenseFormat::fp8 : weights::DenseFormat::bf16;
                 p.precision.kv = facts.has_fp8 ? kv::Format::fp8 : kv::Format::int8;
                 p.ctx = CtxLimit{CtxMode::auto_fit,
-                                 facts.vram_bytes >= 64 * k_gib ? 524288 : 262144};
+                                 facts.vram_bytes >= 64 * k_gib ? 524288 : 512000};
                 p.prefill_chunk_tokens = (facts.cc() >= 120)
                                              ? 8192
                                              : (facts.vram_bytes >= 48 * k_gib ? 4096 : 2048);
@@ -179,7 +179,7 @@ Profile build_preset(const Facts& facts, Preset preset, Support support, const M
                 p.prefill_chunk_tokens = default_24g_prefill_chunk(model);
                 p.drafter = draft::Kind::dspark;
                 p.is_embed_host = true;
-                p.vision_mode = VisionMode::off;
+                p.vision_mode = VisionMode::resident;
             }
             break;
 
@@ -325,6 +325,30 @@ Profile pick(const Facts& facts, Preset preset, const Overrides& overrides, cons
     return p;
 }
 
+void compute_facts_flags(Facts& facts, const FactsFlagInput& in) noexcept {
+    constexpr int k_min_cluster_size = 16;
+    constexpr int k_graph_cond_min_cuda = 12080;
+    facts.cc_major = in.cc_major;
+    facts.cc_minor = in.cc_minor;
+    const int cc = facts.cc();
+    facts.cuda_toolkit_version = in.cuda_toolkit_version;
+    facts.cuda_runtime_version = in.cuda_runtime_version;
+    facts.cuda_driver_version = in.cuda_driver_version;
+    facts.has_coop_launch = in.has_coop_launch;
+    facts.has_fp8 = (cc >= 89);
+    facts.has_pdl = (cc >= 90);
+    facts.has_l2_hints_compiled = in.has_l2_hints_compiled;
+    facts.has_l2_evict_first = (cc >= 80) &&
+                               (in.cuda_runtime_version >= k_l2_hints_min_runtime) &&
+                               (in.cuda_driver_version >= k_l2_hints_min_runtime);
+    facts.has_clusters =
+        (cc >= 90 && in.has_cluster_attr && in.max_potential_cluster_size >= k_min_cluster_size);
+    facts.has_graph_conditionals = in.has_graph_conditionals_compiled &&
+                                   (in.cuda_runtime_version >= k_graph_cond_min_cuda) &&
+                                   (in.cuda_driver_version >= k_graph_cond_min_cuda);
+    facts.has_block_scaled_mma = in.has_sm120a_image;
+}
+
 std::string format_cuda_version(int version) {
     if (version <= 0) return {};
     return std::to_string(version / 1000) + "." + std::to_string((version % 1000) / 10);
@@ -338,18 +362,18 @@ std::string l2_hints_build_off_reason(int cuda_toolkit_version) {
 
 std::string l2_hints_off_reason(const Facts& facts) {
     if (facts.has_l2_evict_first) return "disabled by profile";
-    if (!facts.has_l2_hints_compiled) return l2_hints_build_off_reason(facts.cuda_toolkit_version);
     if (facts.cc() < 80) return "requires sm_80+";
-    if (facts.cuda_runtime_version < 13040) {
+    if (facts.cuda_runtime_version < k_l2_hints_min_runtime) {
         return facts.cuda_runtime_version > 0
-                   ? "runtime " + format_cuda_version(facts.cuda_runtime_version) + ", needs 13.4+"
-                   : "runtime < 13.4";
+                   ? "runtime " + format_cuda_version(facts.cuda_runtime_version) + ", needs 12.4+"
+                   : "runtime < 12.4";
     }
-    if (facts.cuda_driver_version < 12040) {
+    if (facts.cuda_driver_version < k_l2_hints_min_runtime) {
         return facts.cuda_driver_version > 0
                    ? "driver " + format_cuda_version(facts.cuda_driver_version) + ", needs 12.4+"
                    : "driver < 12.4";
     }
+    if (!facts.has_l2_hints_compiled) return l2_hints_build_off_reason(facts.cuda_toolkit_version);
     return "unsupported on this GPU/driver";
 }
 

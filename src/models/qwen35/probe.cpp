@@ -59,8 +59,10 @@ void parse_json(const JsonProbeView& view, ModelConfig& cfg) {
     cfg.num_nextn_predict_layers = mtp_layers;
     if (mtp_layers > 0 || (text.contains("mtp") && text["mtp"].is_object())) {
         cfg.has_mtp = true;
+        cfg.max_mtp_depth = std::max(3, mtp_layers);
     } else if (text.contains("mtp_num_hidden_layers") && mtp_layers == 0) {
         cfg.has_mtp = false;
+        cfg.max_mtp_depth = 0;
     }
     finalize_standard_transformer(&view, cfg);
 }
@@ -71,9 +73,11 @@ void parse_gguf(const gguf::File& file, std::string_view pfx, ModelConfig& cfg) 
         if (cfg.num_layers > nextn) cfg.num_layers -= nextn;
         cfg.num_nextn_predict_layers = nextn;
         cfg.has_mtp = true;
+        cfg.max_mtp_depth = std::max(3, nextn);
     } else {
         cfg.num_nextn_predict_layers = 0;
         cfg.has_mtp = false;
+        cfg.max_mtp_depth = 0;
     }
     cfg.shared_inter_size =
         gguf_int(file, pfx, "expert_shared_feed_forward_length", cfg.shared_inter_size);
@@ -140,6 +144,15 @@ const Family& family() noexcept {
         .parse_gguf = &parse_gguf,
         .chat_dialect = &chat_dialect,
         .probe_footprint = &probe_footprint,
+        .caps =
+            FamilyCaps{
+                .default_drafter = draft::Kind::hybrid,
+                .default_drafter_requires_mtp = true,
+                .supports_peer_vram_experts = false,
+                .supports_ablation = false,
+                .supports_vision_resident = true,
+                .max_verify_nodes = 16,
+            },
     };
     return k_family;
 }

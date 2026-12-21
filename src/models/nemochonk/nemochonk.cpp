@@ -200,10 +200,9 @@ std::size_t NemochonkRuntime::finalize_reserve_bytes() const noexcept {
 }
 
 SpillStats NemochonkRuntime::spill_stats() const noexcept {
-    if (weights_ != nullptr && weights_->spill_moe != nullptr) {
-        return weights_->spill_moe->stats();
-    }
-    return {};
+    if (weights_ == nullptr) return {};
+    return model::summarize_spill_stats(weights_->moe_cache, weights_->spill_moe.get(),
+                                        cfg_.memory_plan);
 }
 
 }  // namespace seppia::models::nemochonk

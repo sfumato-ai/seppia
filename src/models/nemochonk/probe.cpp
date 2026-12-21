@@ -3,6 +3,7 @@
 #include "core/checkpoint.h"
 #include "core/os.h"
 #include "core/parse.h"
+#include "models/common/dflash2_config.h"
 #include "models/common/exl3_host.h"
 #include "models/common/footprint.h"
 #include "models/common/probe.h"
@@ -473,6 +474,7 @@ ArchConfig parse_arch_json(const JsonProbeView& view) {
         cfg.has_mtp = true;
         arch.mtp.n_layers = json_int(*mtp, "n_layers", 1);
         arch.mtp.depth = json_int(*mtp, "depth", k_mtp_default_depth);
+        cfg.max_mtp_depth = std::max(arch.mtp.depth, 6);
         arch.mtp.is_moe = json_bool(*mtp, "is_moe", true);
         arch.mtp.shortcut_moe = json_bool(*mtp, "shortcut_moe", true);
         arch.mtp.norm_strategy = parse_mtp_norm_strategy(json_str(*mtp, "norm_strategy", "megatron"));
@@ -493,6 +495,7 @@ ArchConfig parse_arch_json(const JsonProbeView& view) {
     } else {
         arch.mtp.enabled = false;
         cfg.has_mtp = false;
+        cfg.max_mtp_depth = 0;
     }
 
     const nlohmann::json* vis = nullptr;
@@ -543,9 +546,11 @@ ArchConfig parse_arch_gguf(const gguf::File& file, std::string_view pfx) {
         arch.mtp.enabled = true;
         arch.mtp.n_layers = nextn;
         cfg.has_mtp = true;
+        cfg.max_mtp_depth = std::max(arch.mtp.depth, 6);
     } else {
         arch.mtp.enabled = false;
         cfg.has_mtp = false;
+        cfg.max_mtp_depth = 0;
     }
 
     const auto kv_arr = gguf_u64_arr(file, pfx, "attention.head_count_kv");
@@ -751,6 +756,34 @@ ArchConfig load_arch_config(const std::filesystem::path& model_path) {
                              resolved.string());
 }
 
+bool is_nemochonk_mtp_checkpoint(const std::filesystem::path& path) {
+    if (path.empty() || !std::filesystem::exists(path)) return false;
+    try {
+        checkpoint::Bundle bundle(path);
+        for (std::string_view nm : bundle.names()) {
+            if (nm.starts_with("mtp.") || nm.starts_with("mtp_") ||
+                nm.starts_with("language_model.mtp.") || nm.starts_with("model.mtp.") ||
+                nm.find(".nextn.") != std::string_view::npos ||
+                nm.find("eh_proj") != std::string_view::npos ||
+                nm.find("enorm") != std::string_view::npos) {
+                return true;
+            }
+        }
+    } catch (...) {
+        return false;
+    }
+    return false;
+}
+
+namespace {
+
+draft::Kind drafter_for_path(const std::filesystem::path& path) {
+    if (dflash2::is_dflash2_checkpoint(path)) return draft::Kind::dflash2;
+    return is_nemochonk_mtp_checkpoint(path) ? draft::Kind::hybrid : draft::Kind::none;
+}
+
+}  // namespace
+
 const Family& family() noexcept {
     static constexpr Family k_family{
         .id = ArchFamily::nemochonk,
@@ -763,6 +796,16 @@ const Family& family() noexcept {
         .probe_footprint = &probe_nemochonk_footprint,
         .matches_json = &matches_json,
         .default_sampling = &default_sampling,
+        .caps =
+            FamilyCaps{
+                .default_drafter = draft::Kind::mtp,
+                .default_drafter_requires_mtp = true,
+                .supports_peer_vram_experts = false,
+                .supports_ablation = false,
+                .supports_vision_resident = true,
+                .max_verify_nodes = 8,
+            },
+        .drafter_for_path = &drafter_for_path,
     };
     return k_family;
 }

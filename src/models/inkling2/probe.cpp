@@ -202,6 +202,15 @@ const Family& family() noexcept {
         .parse_gguf = &parse_gguf,
         .chat_dialect = &chat_dialect,
         .probe_footprint = &probe_inkling2_footprint,
+        .caps =
+            FamilyCaps{
+                .default_drafter = draft::Kind::dspark,
+                .default_drafter_requires_mtp = false,
+                .supports_peer_vram_experts = false,
+                .supports_ablation = true,
+                .supports_vision_resident = true,
+                .max_verify_nodes = 16,
+            },
     };
     return k_family;
 }

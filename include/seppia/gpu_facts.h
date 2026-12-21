@@ -36,6 +36,27 @@ struct Facts {
     constexpr int cc() const noexcept { return cc_major * 10 + cc_minor; }
 };
 
+inline constexpr int k_l2_hints_min_runtime = 12040;
+
+struct FactsFlagInput {
+    int cc_major = 0;
+    int cc_minor = 0;
+    int cuda_toolkit_version = 0;
+    int cuda_runtime_version = 0;
+    int cuda_driver_version = 0;
+    bool has_coop_launch = false;
+    bool has_cluster_attr = false;
+    int max_potential_cluster_size = 0;
+    bool has_l2_hints_compiled = false;
+    bool has_graph_conditionals_compiled = false;
+    bool has_sm120a_image = false;
+};
+
+static_assert(std::is_trivially_copyable_v<FactsFlagInput>);
+static_assert(!std::is_polymorphic_v<FactsFlagInput>);
+
+void compute_facts_flags(Facts& facts, const FactsFlagInput& in) noexcept;
+
 constexpr bool has_sm120a_image(int cc) noexcept {
 #if defined(SEPPIA_HAS_SM120F)
     return cc >= 120 && cc < 130;

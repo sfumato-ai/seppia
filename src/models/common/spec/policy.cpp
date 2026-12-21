@@ -246,6 +246,7 @@ void DraftPolicy::reset() noexcept {
     base_cost_.fill(0.0);
     base_samples_.fill(0.0);
     seen_round_.fill(0);
+    cold_skips_.fill(0);
     for (auto& row : chance_ok_) row.fill(0.0);
     for (auto& row : chance_trials_) row.fill(0.0);
     chain_step_ms_ = 0.0;
@@ -472,15 +473,18 @@ int DraftPolicy::choose_batch_tree_nodes(int active_slots, int max_nodes,
 
 bool DraftPolicy::should_try_solo_cascade(float depth7_prob, float exp_tokens_8,
                                           bool deterministic) const noexcept {
-    if (deterministic || depth7_prob < k_cascade_min_depth7_prob || exp_tokens_8 <= 1.0f) {
+    if (depth7_prob < k_cascade_min_depth7_prob || exp_tokens_8 <= 1.0f) {
         return false;
     }
-    if (is_unmeasured(k_cascade_bucket_rows)) return true;
+    if (!deterministic && is_unmeasured(k_cascade_bucket_rows)) return true;
     const double e8 = static_cast<double>(exp_tokens_8);
     const double optimistic_e16 =
         e8 + static_cast<double>(depth7_prob) * k_cascade_optimistic_gain;
-    const double c8 = cost_ms(k_full_tree_rows);
-    const double c16_total = cost_ms(k_cascade_bucket_rows) + k_cascade_pass2_cost_frac * c8;
+    const double c8 = deterministic ? scaled_prior_shape(k_full_tree_rows)
+                                    : cost_ms(k_full_tree_rows);
+    const double c16_base = deterministic ? scaled_prior_shape(k_cascade_bucket_rows)
+                                          : cost_ms(k_cascade_bucket_rows);
+    const double c16_total = c16_base + k_cascade_pass2_cost_frac * c8;
     return optimistic_e16 * c8 > e8 * c16_total;
 }
 
@@ -530,6 +534,11 @@ void DraftPolicy::observe_cost(int rows, double round_ms) noexcept {
     if (!std::isfinite(round_ms) || round_ms <= 0.0) return;
     const int clamped = std::clamp(rows, 1, k_max_rows);
     const auto idx = static_cast<std::size_t>(clamped);
+    constexpr uint8_t k_cold_capture_skips = 2;
+    if (cold_skips_[idx] < k_cold_capture_skips) {
+        ++cold_skips_[idx];
+        return;
+    }
     ++round_count_;
     if (scale_ms_ <= 0.0) {
         scale_ms_ = round_ms / std::max(1e-6, scaled_prior_shape(clamped));

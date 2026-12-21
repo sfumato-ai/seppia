@@ -4,6 +4,7 @@
 #include "core/safetensors.h"
 #include "gguf_writer.h"
 #include "models/common/dflash2_config.h"
+#include "models/common/spec/auto_budget.h"
 #include "models/common/spec/round.h"
 #include "models/common/weight_layout.h"
 #ifdef SEPPIA_HAS_CUDA
@@ -849,9 +850,9 @@ void test_mixed_rings_nope_and_vram_ssot() {
     SEPPIA_TEST_EQ(cfg.sliding_window_for(4), 0);
     SEPPIA_TEST_CHECK(!cfg.uses_rope(4));
     SEPPIA_TEST_EQ(cfg.effective_ring_slots_for(4, 65536, 0), 65536);
-    SEPPIA_TEST_EQ(cfg.effective_ring_slots_for(4, 65536, k_tight_vram_full_ring_cap), 16384);
+    SEPPIA_TEST_EQ(cfg.effective_ring_slots_for(4, 65536, 16384), 16384);
     SEPPIA_TEST_EQ(cfg.effective_ring_slots(65536, 0), 65536);
-    SEPPIA_TEST_EQ(cfg.effective_ring_slots(65536, k_tight_vram_full_ring_cap), 16384);
+    SEPPIA_TEST_EQ(cfg.effective_ring_slots(65536, 16384), 16384);
 
     constexpr double k_mib = 1024.0 * 1024.0;
     SEPPIA_TEST_NEAR(static_cast<double>(cfg.total_kv_ring_bytes(16384, 0)) / k_mib, 128.0, 0.01);
@@ -885,17 +886,24 @@ void test_mixed_rings_nope_and_vram_ssot() {
 
     const std::size_t bf16_b = estimate_dflash2_vram_bytes(cfg, weights::DenseFormat::bf16, 0, false);
     const std::size_t i8_b = estimate_dflash2_vram_bytes(cfg, weights::DenseFormat::int8, 0, false);
-    SEPPIA_TEST_CHECK(pick_auto_dflash2_format(std::size_t{40} << 30, std::size_t{2} << 30, bf16_b,
-                                               i8_b, false) == weights::DenseFormat::bf16);
-    SEPPIA_TEST_CHECK(pick_auto_dflash2_format(std::size_t{4} << 30, std::size_t{2} << 30, bf16_b,
-                                               i8_b, false) == weights::DenseFormat::int8);
-    SEPPIA_TEST_CHECK(pick_auto_dflash2_format(std::size_t{3} << 30, std::size_t{2} << 30, bf16_b,
-                                               i8_b, false) == weights::DenseFormat::int4);
-    SEPPIA_TEST_CHECK(pick_auto_dflash2_format(std::size_t{40} << 30, std::size_t{2} << 30, bf16_b,
-                                               i8_b, true) == weights::DenseFormat::int4);
-    SEPPIA_TEST_CHECK(pick_auto_dflash2_format(std::size_t{40} << 30, std::size_t{2} << 30, bf16_b,
-                                               i8_b, false, weights::DenseFormat::int8) ==
-                      weights::DenseFormat::int8);
+    draft::AutoSpecInput fmt_in{};
+    fmt_in.drafter_kind = draft::Kind::dflash2;
+    fmt_in.has_dflash2_checkpoint = true;
+    fmt_in.drafter_bf16_bytes = bf16_b;
+    fmt_in.drafter_int8_bytes = i8_b;
+    fmt_in.preferred_format = weights::DenseFormat::bf16;
+    fmt_in.vram_headroom_bytes = std::size_t{38} << 30;
+    SEPPIA_TEST_EQ(draft::resolve_auto_drafter_format(fmt_in), weights::DenseFormat::bf16);
+    fmt_in.vram_headroom_bytes = std::size_t{1500} << 20;
+    SEPPIA_TEST_EQ(draft::resolve_auto_drafter_format(fmt_in), weights::DenseFormat::int8);
+    fmt_in.vram_headroom_bytes = std::size_t{700} << 20;
+    SEPPIA_TEST_EQ(draft::resolve_auto_drafter_format(fmt_in), weights::DenseFormat::int4);
+    fmt_in.vram_headroom_bytes = std::size_t{38} << 30;
+    fmt_in.is_spill_active = true;
+    SEPPIA_TEST_EQ(draft::resolve_auto_drafter_format(fmt_in), weights::DenseFormat::bf16);
+    fmt_in.is_spill_active = false;
+    fmt_in.preferred_format = weights::DenseFormat::int8;
+    SEPPIA_TEST_EQ(draft::resolve_auto_drafter_format(fmt_in), weights::DenseFormat::int8);
 
     SEPPIA_TEST_THROWS(
         parse_config_json(R"({

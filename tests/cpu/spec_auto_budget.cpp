@@ -3,7 +3,6 @@
 
 #include <array>
 #include <barrier>
-#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <exception>
@@ -26,7 +25,7 @@ AutoSpecInput make_base_dflash(std::size_t vram_gb, double bw_gbps, int experts,
     in.mem_bw_gbps = bw_gbps;
     in.pcie_bw_gbps = 25.0;
     in.vram_total_bytes = gib(vram_gb);
-    in.vram_headroom_bytes = (vram_gb >= 48) ? gib(20) : (vram_gb >= 24 ? gib(4) : mib(900));
+    in.vram_headroom_bytes = (vram_gb >= 48) ? gib(20) : (vram_gb >= 24 ? gib(4) : mib(1100));
     in.num_experts = experts;
     in.top_k = top_k;
     in.expert_bytes = (experts > 0) ? mib(88) : 0;
@@ -43,22 +42,23 @@ AutoSpecInput make_base_dflash(std::size_t vram_gb, double bw_gbps, int experts,
     return in;
 }
 
-void test_unique_experts_and_step_cost() {
-    SEPPIA_TEST_EQ(expected_unique_experts(0, 0, 8), 0.0);
-    SEPPIA_TEST_EQ(expected_unique_experts(1, 1, 8), 0.0);
-    SEPPIA_TEST_CHECK(std::abs(expected_unique_experts(256, 8, 1) - 8.0) < 1e-9);
-    SEPPIA_TEST_CHECK(std::abs(expected_unique_experts(512, 10, 1) - 10.0) < 1e-9);
+void test_single_reserve_format_fit() {
+    AutoSpecInput in = make_base_dflash(24, 1008.0, 256, 8, 1.0, 8);
+    in.preferred_format = weights::DenseFormat::bf16;
 
-    const double e4_skew = expected_unique_experts(512, 10, 4, 0.72);
-    const double e8_skew = expected_unique_experts(512, 10, 8, 0.72);
-    const double e8_iid = expected_unique_experts(512, 10, 8, 1.0);
-    SEPPIA_TEST_CHECK(e4_skew > 10.0 && e8_skew > e4_skew);
-    SEPPIA_TEST_CHECK(e8_skew < e8_iid);
+    in.vram_headroom_bytes = mib(2200);
+    SEPPIA_TEST_EQ(resolve_auto_drafter_format(in), weights::DenseFormat::bf16);
 
-    const AutoSpecInput res = make_base_dflash(96, 1792.0, 512, 10, 1.0, 16);
-    const AutoSpecInput spl = make_base_dflash(24, 1008.0, 512, 10, 0.30, 16);
-    SEPPIA_TEST_CHECK(estimate_verify_step_ms(res, 8) > estimate_verify_step_ms(res, 1));
-    SEPPIA_TEST_CHECK(estimate_verify_step_ms(spl, 8) > estimate_verify_step_ms(res, 8));
+    in.vram_headroom_bytes = mib(1400);
+    SEPPIA_TEST_EQ(resolve_auto_drafter_format(in), weights::DenseFormat::int8);
+
+    in.vram_headroom_bytes = mib(700);
+    SEPPIA_TEST_EQ(resolve_auto_drafter_format(in), weights::DenseFormat::int4);
+
+    in.is_spill_active = true;
+    in.resident_ratio = 0.50;
+    in.vram_headroom_bytes = mib(1400);
+    SEPPIA_TEST_EQ(resolve_auto_drafter_format(in), weights::DenseFormat::int8);
 }
 
 void test_hardware_vram_residency_matrix() {
@@ -86,14 +86,11 @@ void test_hardware_vram_residency_matrix() {
                     SEPPIA_TEST_CHECK(p.is_auto);
                     SEPPIA_TEST_CHECK(p.max_verify_nodes >= 2 &&
                                       p.max_verify_nodes <= in.model_max_verify_nodes);
+                    SEPPIA_TEST_EQ(p.max_verify_nodes,
+                                   std::min(g.block, in.model_max_verify_nodes));
                     SEPPIA_TEST_CHECK(p.summary_label.find("auto") != std::string::npos);
                     SEPPIA_TEST_CHECK(p.summary_label.find("Suffix") != std::string::npos);
-                    if (g.experts > 1 && r < 0.999) {
-                        SEPPIA_TEST_EQ(p.drafter_format, weights::DenseFormat::int4);
-                    }
-                    if (vram <= 16 && g.experts > 1) {
-                        SEPPIA_TEST_CHECK(p.max_verify_nodes <= 6);
-                    }
+                    SEPPIA_TEST_EQ(p.drafter_format, weights::DenseFormat::int8);
                 }
             }
         }
@@ -101,7 +98,7 @@ void test_hardware_vram_residency_matrix() {
 
     const AutoSpecInput dense_32g = make_base_dflash(32, 1792.0, 0, 0, 1.0, 16);
     const AutoSpecPlan p_dense = solve_auto_spec_budget(dense_32g);
-    SEPPIA_TEST_CHECK(p_dense.max_verify_nodes >= 8);
+    SEPPIA_TEST_EQ(p_dense.max_verify_nodes, 16);
 
     AutoSpecInput moe256_24g = make_base_dflash(24, 1008.0, 256, 8, 1.0, 8);
     moe256_24g.expert_bytes = mib(65);
@@ -109,22 +106,13 @@ void test_hardware_vram_residency_matrix() {
     moe256_24g.drafter_int8_bytes = mib(336);
     const AutoSpecPlan p_res256 = solve_auto_spec_budget(moe256_24g);
     SEPPIA_TEST_EQ(p_res256.max_verify_nodes, 8);
+    SEPPIA_TEST_EQ(p_res256.drafter_format, weights::DenseFormat::int8);
 
     AutoSpecInput moe512_96g = make_base_dflash(96, 1792.0, 512, 10, 1.0, 16);
-    moe512_96g.expert_bytes = mib(89);
-    moe512_96g.dense_bytes = gib(5);
     moe512_96g.drafter_int8_bytes = mib(918);
     const AutoSpecPlan p_res512 = solve_auto_spec_budget(moe512_96g);
-    AutoSpecInput moe512_24g_spill = make_base_dflash(24, 1008.0, 512, 10, 0.36, 16);
-    moe512_24g_spill.expert_bytes = mib(89);
-    moe512_24g_spill.dense_bytes = gib(5);
-    moe512_24g_spill.drafter_int8_bytes = mib(918);
-    const AutoSpecPlan p_spl512 = solve_auto_spec_budget(moe512_24g_spill);
-    SEPPIA_TEST_CHECK(p_res512.max_verify_nodes > p_spl512.max_verify_nodes);
-    SEPPIA_TEST_EQ(p_res512.max_verify_nodes, 5);
-    SEPPIA_TEST_EQ(p_spl512.max_verify_nodes, 3);
+    SEPPIA_TEST_EQ(p_res512.max_verify_nodes, 8);
     SEPPIA_TEST_EQ(p_res512.drafter_format, weights::DenseFormat::int8);
-    SEPPIA_TEST_EQ(p_spl512.drafter_format, weights::DenseFormat::int4);
 
     AutoSpecInput bf16_dense = make_base_dflash(48, 1008.0, 0, 0, 1.0, 16);
     bf16_dense.preferred_format = weights::DenseFormat::bf16;
@@ -151,9 +139,15 @@ void test_mtp_and_user_overrides() {
     const AutoSpecPlan p_mtp_auto = solve_auto_spec_budget(mtp_res);
     SEPPIA_TEST_CHECK(p_mtp_auto.is_auto);
     SEPPIA_TEST_CHECK(p_mtp_auto.initial_mtp_depth >= 1 && p_mtp_auto.initial_mtp_depth <= 3);
+    SEPPIA_TEST_EQ(p_mtp_auto.max_verify_nodes, 4);
     SEPPIA_TEST_CHECK(p_mtp_auto.summary_label.find("Adaptive MTP-") != std::string::npos);
     SEPPIA_TEST_CHECK(p_mtp_auto.summary_label.find("q4") != std::string::npos);
     SEPPIA_TEST_CHECK(p_mtp_auto.summary_label.find("auto") != std::string::npos);
+
+    AutoSpecInput mtp_depth6 = mtp_res;
+    mtp_depth6.model_max_mtp_depth = 6;
+    const AutoSpecPlan p_mtp6 = solve_auto_spec_budget(mtp_depth6);
+    SEPPIA_TEST_EQ(p_mtp6.max_verify_nodes, 7);
 
     AutoSpecInput mtp_user = mtp_res;
     mtp_user.max_tokens_explicit = true;
@@ -227,7 +221,7 @@ void test_concurrent_tsan() {
 
 int main() {
     return seppia::test::run("spec_auto_budget", [] {
-        test_unique_experts_and_step_cost();
+        test_single_reserve_format_fit();
         test_hardware_vram_residency_matrix();
         test_mtp_and_user_overrides();
         test_concurrent_tsan();

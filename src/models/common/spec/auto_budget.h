@@ -8,23 +8,6 @@
 
 namespace seppia::draft {
 
-struct AutoSpecCalibration {
-    double skew_alpha = 0.86;
-    double spill_cache_beta = 2.95;
-    double pcie_spill_weight = 0.35;
-    double expert_dispatch_ms = 0.015;
-    double dense_tok_slope = 0.006;
-    double linear_accept_p = 0.64;
-    double tree8_bonus_tokens = 0.22;
-    double cascade_pass2_p = 0.54;
-    double cascade_draft_ratio = 0.65;
-    double mtp_accept_p = 0.58;
-    double mtp_step_overhead_ms = 0.55;
-    double dflash_base_overhead_ms = 0.85;
-};
-
-inline constexpr AutoSpecCalibration k_default_auto_spec_calibration{};
-
 struct AutoSpecInput {
     double mem_bw_gbps = 0.0;
     double pcie_bw_gbps = 25.0;
@@ -62,18 +45,10 @@ struct AutoSpecPlan {
     std::string summary_label;
 };
 
-double expected_unique_experts(int num_experts, int top_k, int verify_nodes,
-                               double skew_alpha = k_default_auto_spec_calibration.skew_alpha) noexcept;
-
-double estimate_verify_step_ms(
-    const AutoSpecInput& in, int verify_nodes,
-    const AutoSpecCalibration& cal = k_default_auto_spec_calibration) noexcept;
-
 weights::DenseFormat resolve_auto_drafter_format(const AutoSpecInput& in) noexcept;
 
 std::string format_auto_spec_summary(const AutoSpecInput& in, const AutoSpecPlan& plan);
 
-AutoSpecPlan solve_auto_spec_budget(
-    const AutoSpecInput& in, const AutoSpecCalibration& cal = k_default_auto_spec_calibration);
+AutoSpecPlan solve_auto_spec_budget(const AutoSpecInput& in);
 
 }  // namespace seppia::draft

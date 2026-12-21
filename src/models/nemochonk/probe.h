@@ -22,6 +22,8 @@ std::optional<std::filesystem::path> find_mmproj_gguf(const std::filesystem::pat
 
 ArchConfig load_arch_config(const std::filesystem::path& model_path);
 
+bool is_nemochonk_mtp_checkpoint(const std::filesystem::path& path);
+
 const Family& family() noexcept;
 
 }  // namespace seppia::models::nemochonk

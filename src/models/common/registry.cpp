@@ -243,6 +243,20 @@ void register_factory(ArchFamily family, RuntimeFactory factory) {
     st.factories[idx] = factory;
 }
 
+void validate_family_plan(ArchFamily family, const gpu::MemoryPlan& plan) {
+    const Family* fam = find_family(family);
+    if (fam == nullptr || fam->caps.supports_peer_vram_experts) return;
+    for (const gpu::LayerExpertPlan& lp : plan.expert_layers) {
+        if (lp.peer_vram_slots > 0) {
+            throw std::invalid_argument(
+                "models::validate_family_plan: family '" + std::string(fam->name) +
+                "' does not support peer GPU expert placement (layer " +
+                std::to_string(lp.layer) + " requested peer_vram_slots=" +
+                std::to_string(lp.peer_vram_slots) + ")");
+        }
+    }
+}
+
 std::unique_ptr<ModelRuntime> open_model(const RuntimeConfig& cfg, edit::Plan edit_plan) {
     const DetectedModel detected = detect_model(cfg.model_path);
     RuntimeFactory fn = nullptr;
@@ -259,6 +273,7 @@ std::unique_ptr<ModelRuntime> open_model(const RuntimeConfig& cfg, edit::Plan ed
     }
     RuntimeConfig effective = cfg;
     if (effective.model.hidden == 0) effective.model = detected.config;
+    validate_family_plan(detected.family, effective.memory_plan);
     return fn(effective, std::move(edit_plan));
 }
 

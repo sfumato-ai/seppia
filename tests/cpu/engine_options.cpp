@@ -1966,6 +1966,112 @@ void test_zdr_kv_disk_conflict_rejected() {
     run_check({"model.gguf", "--zdr"});
 }
 
+void test_v26_all_env_vars_models_config_and_peer_gpus() {
+    const gpu::Facts f4090 = make_4090_facts();
+    {
+        test::ScopedEnv e1("SEPPIA_PRUNED_UNEMBED", "0");
+        test::ScopedEnv e2("SEPPIA_L2_HINTS", "off");
+        test::ScopedEnv e3("SEPPIA_PDL", "off");
+        test::ScopedEnv e4("SEPPIA_MOE_MMA", "bf16_dequant");
+        test::ScopedEnv e5("SEPPIA_DFLASH2_HOST_CODEBOOKS", "1");
+        test::ScopedEnv e6("SEPPIA_DFLASH2_SUFFIX", "0");
+        test::ScopedEnv e7("SEPPIA_STRICT_FASTPATH", "1");
+        test::ScopedEnv e8("SEPPIA_MULTI_SLOT_SPEC", "0");
+        test::ScopedEnv e9("SEPPIA_KV_GROW", "0");
+        test::ScopedEnv e10("SEPPIA_PROMPT_SKIP", "0");
+        test::ScopedEnv e11("SEPPIA_ITL_TARGET_MS", "75");
+        test::ScopedEnv e12("SEPPIA_CACHE_ISOLATION", "tenant");
+        test::ScopedEnv e13("SEPPIA_MODEL_PATH", "/tmp/fallback_model.gguf");
+        test::ScopedEnv e14("SEPPIA_MODEL", "/tmp/primary_model.gguf");
+
+        const Options env_opt = options_from_env();
+        SEPPIA_TEST_CHECK(!env_opt.use_pruned_unembed);
+        SEPPIA_TEST_EQ(env_opt.overrides.paths.l2_hints, gpu::L2HintMode::off);
+        SEPPIA_TEST_EQ(env_opt.overrides.paths.pdl, gpu::PdlMode::off);
+        SEPPIA_TEST_EQ(env_opt.overrides.paths.moe_mma, gpu::MoeMmaPath::bf16_dequant);
+        SEPPIA_TEST_CHECK(env_opt.drafter.host_codebooks.has_value() && *env_opt.drafter.host_codebooks);
+        SEPPIA_TEST_CHECK(!env_opt.drafter.has_dflash2_suffix);
+        SEPPIA_TEST_CHECK(env_opt.strict_fastpath);
+        SEPPIA_TEST_CHECK(!env_opt.use_multi_slot_spec);
+        SEPPIA_TEST_CHECK(!env_opt.kv_grow);
+        SEPPIA_TEST_CHECK(!env_opt.allow_prompt_skip);
+        SEPPIA_TEST_EQ(env_opt.itl_target_ms, 75);
+        SEPPIA_TEST_EQ(env_opt.cache_isolation, tier::CacheIsolation::tenant);
+        SEPPIA_TEST_EQ(env_opt.model_path, std::filesystem::path("/tmp/primary_model.gguf"));
+
+        const Options cli_over = parse_engine_args(
+            {"seppia", "/tmp/cli_model.gguf", "--kv-grow", "on", "--cache-isolation", "global"});
+        SEPPIA_TEST_EQ(cli_over.model_path, std::filesystem::path("/tmp/cli_model.gguf"));
+        SEPPIA_TEST_CHECK(cli_over.kv_grow);
+        SEPPIA_TEST_EQ(cli_over.cache_isolation, tier::CacheIsolation::global);
+        (void)resolve_options(cli_over, f4090);
+    }
+
+    {
+        const Options peer_ok = parse_engine_args({"seppia", "model.gguf", "--device", "0", "--peer-gpus", "1,2"});
+        SEPPIA_TEST_EQ(peer_ok.peer_gpu_ids.size(), std::size_t{2});
+        SEPPIA_TEST_EQ(peer_ok.peer_gpu_ids[0], 1);
+        SEPPIA_TEST_EQ(peer_ok.peer_gpu_ids[1], 2);
+
+        SEPPIA_TEST_THROWS(
+            (void)resolve_options(
+                parse_engine_args({"seppia", "model.gguf", "--device", "0", "--peer-gpus", "0"}),
+                f4090),
+            std::invalid_argument);
+        SEPPIA_TEST_THROWS(
+            (void)resolve_options(
+                parse_engine_args({"seppia", "model.gguf", "--device", "0", "--peer-gpus", "1,1"}),
+                f4090),
+            std::invalid_argument);
+        SEPPIA_TEST_THROWS(
+            (void)parse_engine_args({"seppia", "model.gguf", "--device", "0", "--peer-gpus", "-1"}),
+            std::invalid_argument);
+    }
+
+    {
+        test::TempDir tmp("seppia_models_cfg");
+        const auto m1 = tmp.child("m1.gguf");
+        const auto m2 = tmp.child("m2.gguf");
+        test::write_text_file(m1, "GGUF");
+        test::write_text_file(m2, "GGUF");
+
+        const auto good_json = tmp.child("models.json");
+        test::write_text_file(
+            good_json,
+            nlohmann::json::array({{{"id", "alpha"}, {"model", m1.string()}},
+                                   {{"id", "beta"}, {"model", m2.string()}}})
+                .dump());
+        {
+            cli::ArgParser ap("seppia serve", "test");
+            cli::ServeFlags f{};
+            cli::add_flags(ap, f);
+            const std::string cfg_s = good_json.string();
+            parse_argv_with(ap, {"seppia", "--models-config", cfg_s.c_str()});
+            cli::check_flags(ap, f, 4096);
+            SEPPIA_TEST_EQ(f.models_config, cfg_s);
+        }
+        {
+            cli::ArgParser ap("seppia serve", "test");
+            cli::ServeFlags f{};
+            cli::add_flags(ap, f);
+            const std::string spec_a = "alpha=" + m1.string();
+            const std::string spec_b = "beta=" + m2.string();
+            parse_argv_with(ap, {"seppia", "--model", spec_a.c_str(), "--model", spec_b.c_str()});
+            cli::check_flags(ap, f, 4096);
+            SEPPIA_TEST_EQ(f.models.size(), std::size_t{2});
+        }
+        {
+            cli::ArgParser ap("seppia serve", "test");
+            cli::ServeFlags f{};
+            cli::add_flags(ap, f);
+            const std::string m1_s = m1.string();
+            const std::string spec_a = "alpha=" + m1.string();
+            parse_argv_with(ap, {"seppia", m1_s.c_str(), "--model", spec_a.c_str()});
+            SEPPIA_TEST_THROWS(cli::check_flags(ap, f, 4096), std::invalid_argument);
+        }
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -1990,5 +2096,6 @@ int main() {
         test_models_preset();
         test_auto_batch_kv_budget_and_elastic_spec_parity();
         test_zdr_kv_disk_conflict_rejected();
+        test_v26_all_env_vars_models_config_and_peer_gpus();
     });
 }

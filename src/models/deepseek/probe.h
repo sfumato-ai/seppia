@@ -77,6 +77,8 @@ constexpr DecoderSuffixBounds compute_decoder_suffix_bounds(int total_tokens, in
     return b;
 }
 
+kv::Format validate_runtime_contract(kv::Format kv_fmt, const edit::Plan& edit_plan);
+
 const Family& family() noexcept;
 
 }  // namespace seppia::models::deepseek

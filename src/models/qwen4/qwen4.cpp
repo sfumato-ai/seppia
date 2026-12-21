@@ -150,9 +150,10 @@ Qwen4Runtime::Qwen4Runtime(const RuntimeConfig& cfg, edit::Plan edit_plan)
         std::optional<std::filesystem::path> vpath = cfg_.vision_path;
         if (!vpath.has_value()) vpath = vision::find_vision_weights(cfg_.model_path);
         if (vpath.has_value()) {
+            const bool allow_resident = (cfg_.vision_mode == gpu::VisionMode::resident);
             vision_ = std::make_unique<vision::VitMergerEncoder>(
                 *vpath, cfg_.facts, cfg_.profile.precision.paths, cfg_.profile.precision.vision,
-                stream_.get());
+                stream_.get(), allow_resident);
         }
     }
 
@@ -238,10 +239,9 @@ bool Qwen4Runtime::has_native_mtp() const noexcept {
 }
 
 SpillStats Qwen4Runtime::spill_stats() const noexcept {
-    if (weights_ != nullptr && weights_->spill_moe != nullptr) {
-        return weights_->spill_moe->stats();
-    }
-    return {};
+    if (weights_ == nullptr) return {};
+    return model::summarize_spill_stats(weights_->moe_cache, weights_->spill_moe.get(),
+                                        cfg_.memory_plan);
 }
 
 std::unique_ptr<draft::Drafter> Qwen4Runtime::make_native_drafter(

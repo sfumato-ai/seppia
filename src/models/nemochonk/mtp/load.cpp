@@ -264,25 +264,6 @@ void parse_mtp_json_override(const std::filesystem::path& path, MtpConfig& cfg) 
 
 }  // namespace
 
-bool is_nemochonk_mtp_checkpoint(const std::filesystem::path& path) {
-    if (path.empty() || !std::filesystem::exists(path)) return false;
-    try {
-        checkpoint::Bundle bundle(path);
-        for (std::string_view nm : bundle.names()) {
-            if (nm.starts_with("mtp.") || nm.starts_with("mtp_") ||
-                nm.starts_with("language_model.mtp.") || nm.starts_with("model.mtp.") ||
-                nm.find(".nextn.") != std::string_view::npos ||
-                nm.find("eh_proj") != std::string_view::npos ||
-                nm.find("enorm") != std::string_view::npos) {
-                return true;
-            }
-        }
-    } catch (...) {
-        return false;
-    }
-    return false;
-}
-
 std::unique_ptr<MtpWeights> load_mtp_weights(const NemochonkRuntime& rt,
                                              const draft::Settings& settings, Stream stream) {
     const ArchConfig& arch = rt.arch();

@@ -828,8 +828,8 @@ void test_dense_fp8_repack_planning() {
     const std::array<gpu::DeviceSnapshot, 1> d24{dev4090};
     const auto plan_auto_24 = gpu::plan_memory(d24, host, fp, req);
     assert_plan_conservation(plan_auto_24, d24, fp);
-    SEPPIA_TEST_CHECK(!plan_auto_24.dense_fp8_repack);
-    SEPPIA_TEST_EQ(plan_auto_24.dense_fp8_repack_bytes, std::size_t{0});
+    SEPPIA_TEST_CHECK(plan_auto_24.dense_fp8_repack);
+    SEPPIA_TEST_EQ(plan_auto_24.dense_fp8_repack_bytes, gpu::k_dense_fp8_repack_reserve_bytes);
 
     gpu::PlanRequest req_fp8 = req;
     req_fp8.dense_repack = gpu::DenseRepackMode::fp8;
@@ -860,7 +860,7 @@ void test_dense_fp8_repack_planning() {
     const auto plan_tight = gpu::plan_memory(d_tight, host, fp, req);
     assert_plan_conservation(plan_tight, d_tight, fp);
     SEPPIA_TEST_CHECK(!plan_tight.dense_fp8_repack);
-    SEPPIA_TEST_EQ(plan_tight.expert_ram_bytes, std::size_t{0});
+    SEPPIA_TEST_CHECK(!plan_tight.has_spilled_experts);
 
     const auto j = nlohmann::json::parse(gpu::format_plan(plan_auto_32, true));
     SEPPIA_TEST_CHECK(j.at("dense_fp8_repack").get<bool>());
@@ -1814,11 +1814,13 @@ void test_elastic_full_24g_1m_and_resident_vs_spill_cliff() {
             for (const auto& lp : plan.expert_layers) {
                 SEPPIA_TEST_EQ(lp.fetch_scratch_slots, 0);
                 SEPPIA_TEST_EQ(lp.primary_vram_slots, 256);
-                if (lp.ram_slots == 256) ++elastic_layers;
+                if (lp.is_elastic && lp.ram_slots == 256) ++elastic_layers;
             }
-            SEPPIA_TEST_CHECK(elastic_layers > 0 && elastic_layers < 40);
-            SEPPIA_TEST_EQ(plan.expert_layers.front().ram_slots, 0);
+            SEPPIA_TEST_EQ(elastic_layers, 40);
+            SEPPIA_TEST_EQ(plan.expert_layers.front().ram_slots, 256);
             SEPPIA_TEST_EQ(plan.expert_layers.back().ram_slots, 256);
+            const auto pj = nlohmann::json::parse(gpu::format_plan(plan, true));
+            SEPPIA_TEST_EQ(pj.at("elastic_layers").get<int>(), 40);
         }
     }
 

@@ -177,41 +177,6 @@ std::string derive_model_id(std::string_view base_id, edit::Kind edit_kind) {
     return base;
 }
 
-draft::Kind resolve_drafter_kind(const ResolvedOptions& resolved, const models::ModelRuntime& runtime,
-                                 const draft::SharedWeights& shared_weights,
-                                 const draft::Settings& draft_settings, bool has_dflash2_path) {
-    const std::optional<draft::Kind> requested = resolved.options.overrides.drafter;
-    draft::Kind kind = requested.value_or(resolved.profile.drafter);
-    if (!requested.has_value() && kind != draft::Kind::none) {
-        if (has_dflash2_path) {
-            kind = draft_settings.has_dflash2_suffix ? draft::Kind::hybrid : draft::Kind::dflash2;
-        } else {
-            const draft::Kind path_kind =
-                (draft_settings.weights_path.has_value() && !draft_settings.weights_path->empty())
-                    ? runtime.drafter_kind_for_path(*draft_settings.weights_path)
-                    : draft::Kind::none;
-            const draft::Kind family_default =
-                path_kind != draft::Kind::none ? path_kind : runtime.default_drafter_kind();
-            if (family_default != draft::Kind::none) {
-                kind = family_default;
-            } else if (kind == draft::Kind::dspark || kind == draft::Kind::hybrid ||
-                       kind == draft::Kind::mtp) {
-                kind = draft::Kind::none;
-            }
-        }
-    }
-    if (draft_settings.suffix_corpus_path.has_value() &&
-        (kind == draft::Kind::dflash2 || kind == draft::Kind::dspark || kind == draft::Kind::mtp)) {
-        kind = draft::Kind::hybrid;
-    }
-    if (shared_weights.embed.data == nullptr &&
-        (kind == draft::Kind::dspark || kind == draft::Kind::dflash2 ||
-         kind == draft::Kind::mtp || kind == draft::Kind::hybrid)) {
-        kind = draft::Kind::none;
-    }
-    return kind;
-}
-
 class LiveEngine final : public Engine {
   public:
     explicit LiveEngine(const Options& options) {
@@ -258,8 +223,9 @@ class LiveEngine final : public Engine {
         }
         const bool has_dflash2_path = draft_settings.weights_path.has_value() &&
                                       dflash2::is_dflash2_checkpoint(*draft_settings.weights_path);
-        const draft::Kind drafter_kind =
-            resolve_drafter_kind(resolved, *runtime_, shared_weights, draft_settings, has_dflash2_path);
+        const draft::Kind drafter_kind = resolve_drafter_kind(
+            resolved, detected, draft_settings, has_dflash2_path, runtime_->has_native_mtp(),
+            shared_weights.embed.data != nullptr);
         const int draft_ctx = plan.fitted_ctx_tokens;
         std::size_t draft_reserve_bytes = runtime_->finalize_reserve_bytes();
         if (!plan.cards.empty()) {
@@ -297,6 +263,7 @@ class LiveEngine final : public Engine {
             .vram_headroom_bytes = vram_headroom,
             .draft_ctx_tokens = draft_ctx,
             .probe_warning = &auto_probe_warning,
+            .family = detected.family,
         };
         const draft::AutoSpecPlan auto_plan = plan_auto_spec(resolved, plan, spec_ctx);
         if (!auto_probe_warning.empty()) {
@@ -369,6 +336,7 @@ class LiveEngine final : public Engine {
                                                   plan.cards[0].kv_initial_mapped_bytes,
                                                   plan.kv_vmm_rounding_bytes)
                     : std::size_t{0},
+            .requested_checkpoint_slots = 0,
         };
         const std::size_t finalize_reserve = runtime_->finalize_reserve_bytes();
         const plan::PoolPlanResult plan_res =
@@ -474,7 +442,8 @@ class LiveEngine final : public Engine {
         host_ops.drain_stream = [this] {
             if (runtime_) cuda::drain_teardown(runtime_->stream());
         };
-        host_ops.query_vram_bytes = []() -> std::pair<std::size_t, std::size_t> {
+        host_ops.query_vram_bytes = [dev = device_index_]() -> std::pair<std::size_t, std::size_t> {
+            cuda::NothrowDeviceGuard dev_guard(dev);
             std::size_t f = 0;
             std::size_t t = 0;
             if (cudaMemGetInfo(&f, &t) != cudaSuccess) {
@@ -939,6 +908,7 @@ class LiveEngine final : public Engine {
     }
 
     void refresh_vram_cache() noexcept {
+        cuda::NothrowDeviceGuard dev_guard(device_index_);
         std::size_t free_bytes = 0;
         std::size_t total_bytes = 0;
         if (cudaMemGetInfo(&free_bytes, &total_bytes) != cudaSuccess) {

@@ -57,6 +57,7 @@ struct RuntimePoolOptions {
     int kv_initial_mapped_pages = 0;
     std::size_t kv_elastic_reclaimable_bytes = 0;
     std::size_t kv_grow_overhead_bytes = 0;
+    int requested_checkpoint_slots = 0;
 };
 static_assert(std::is_trivially_copyable_v<RuntimePoolOptions>);
 

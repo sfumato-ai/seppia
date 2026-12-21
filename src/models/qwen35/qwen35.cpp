@@ -191,10 +191,9 @@ bool Qwen35Runtime::has_native_mtp() const noexcept {
 }
 
 SpillStats Qwen35Runtime::spill_stats() const noexcept {
-    if (weights_ != nullptr && weights_->spill_moe != nullptr) {
-        return weights_->spill_moe->stats();
-    }
-    return {};
+    if (weights_ == nullptr) return {};
+    return model::summarize_spill_stats(weights_->moe_cache, weights_->spill_moe.get(),
+                                        cfg_.memory_plan);
 }
 
 draft::SharedWeights Qwen35Runtime::shared_drafter_weights() const noexcept {

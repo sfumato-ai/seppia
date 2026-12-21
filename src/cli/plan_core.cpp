@@ -11,63 +11,23 @@
 namespace seppia::cli {
 namespace {
 
-draft::Kind default_drafter_for_family(const models::DetectedModel& detected) noexcept {
-    switch (detected.family) {
-        case models::ArchFamily::inkling2:
-            return draft::Kind::dspark;
-        case models::ArchFamily::qwen35:
-            return detected.config.has_mtp ? draft::Kind::hybrid : draft::Kind::none;
-        case models::ArchFamily::qwen4:
-        case models::ArchFamily::nemochonk:
-            return detected.config.has_mtp ? draft::Kind::mtp : draft::Kind::none;
-        case models::ArchFamily::deepseek:
-            return detected.config.has_mtp ? draft::Kind::dspark : draft::Kind::none;
-        case models::ArchFamily::qwen3:
-        case models::ArchFamily::llama:
-        case models::ArchFamily::gemma:
-        case models::ArchFamily::unknown:
-            return draft::Kind::none;
-    }
-    return draft::Kind::none;
-}
-
-draft::Kind resolve_plan_drafter_kind(const ResolvedOptions& resolved,
-                                      const models::DetectedModel& detected,
-                                      bool has_dflash2_path) noexcept {
-    const std::optional<draft::Kind> requested = resolved.options.overrides.drafter;
-    draft::Kind kind = requested.value_or(resolved.profile.drafter);
-    if (!requested.has_value() && kind != draft::Kind::none) {
-        if (has_dflash2_path) {
-            kind = resolved.options.drafter.has_dflash2_suffix ? draft::Kind::hybrid
-                                                               : draft::Kind::dflash2;
-        } else {
-            const draft::Kind family_default = default_drafter_for_family(detected);
-            if (family_default != draft::Kind::none) {
-                kind = family_default;
-            } else if (kind == draft::Kind::dspark || kind == draft::Kind::hybrid ||
-                       kind == draft::Kind::mtp) {
-                kind = draft::Kind::none;
-            }
-        }
-    }
-    if (resolved.options.drafter.suffix_corpus_path.has_value() &&
-        (kind == draft::Kind::dflash2 || kind == draft::Kind::dspark ||
-         kind == draft::Kind::mtp)) {
-        kind = draft::Kind::hybrid;
-    }
-    return kind;
-}
-
 gpu::SpecPlanSummary build_spec_plan_summary(const PlanHardware& hw,
                                              const models::DetectedModel& detected,
                                              const ResolvedOptions& resolved,
                                              const models::FootprintProbeInput& probe_in,
                                              const gpu::MemoryPlan& plan,
                                              const gpu::ResidencySummary& residency) {
+    draft::Settings draft_settings = resolved.options.drafter;
+    if (!draft_settings.weights_path.has_value() && probe_in.drafter_path.has_value()) {
+        draft_settings.weights_path = probe_in.drafter_path;
+    }
     const bool has_dflash2_path =
-        probe_in.drafter_path.has_value() && dflash2::is_dflash2_checkpoint(*probe_in.drafter_path);
-    const draft::Kind drafter_kind =
-        resolve_plan_drafter_kind(resolved, detected, has_dflash2_path);
+        draft_settings.weights_path.has_value() &&
+        dflash2::is_dflash2_checkpoint(*draft_settings.weights_path);
+    const bool has_native_mtp =
+        detected.config.has_mtp || detected.config.num_nextn_predict_layers > 0;
+    const draft::Kind drafter_kind = resolve_drafter_kind(
+        resolved, detected, draft_settings, has_dflash2_path, has_native_mtp, true);
     gpu::Facts facts = hw.devices[0].facts;
     if (hw.devices[0].total_vram_bytes > 0) facts.vram_bytes = hw.devices[0].total_vram_bytes;
     const std::size_t avail_vram = hw.devices[0].cuda_free_bytes > 0
@@ -81,13 +41,14 @@ gpu::SpecPlanSummary build_spec_plan_summary(const PlanHardware& hw,
         .model = detected.config,
         .residency = residency,
         .drafter_kind = drafter_kind,
-        .dflash2_path = probe_in.drafter_path,
+        .dflash2_path = draft_settings.weights_path,
         .has_dflash2_path = has_dflash2_path,
         .is_spill_active = plan.has_spilled_experts,
         .avail_vram_bytes = avail_vram,
         .vram_headroom_bytes = vram_headroom,
         .draft_ctx_tokens = plan.fitted_ctx_tokens,
         .probe_warning = nullptr,
+        .family = detected.family,
     };
     const draft::AutoSpecPlan spec = plan_auto_spec(resolved, plan, spec_ctx);
     return gpu::SpecPlanSummary{

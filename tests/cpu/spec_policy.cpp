@@ -241,7 +241,8 @@ void test_draft_policy_evict_cascade_and_online_knapsack() {
 
     SEPPIA_TEST_CHECK(!policy.should_try_solo_cascade(0.20f, 4.0f));
     SEPPIA_TEST_CHECK(policy.should_try_solo_cascade(0.55f, 5.2f));
-    SEPPIA_TEST_CHECK(!policy.should_try_solo_cascade(0.80f, 5.5f, /*deterministic=*/true));
+    SEPPIA_TEST_CHECK(policy.should_try_solo_cascade(0.80f, 5.5f, /*deterministic=*/true));
+    SEPPIA_TEST_CHECK(!policy.should_try_solo_cascade(0.20f, 5.5f, /*deterministic=*/true));
     SEPPIA_TEST_CHECK(!policy.should_commit_solo_cascade(5.2f, 5.5f, 16));
     SEPPIA_TEST_CHECK(policy.should_commit_solo_cascade(5.2f, 8.2f, 16));
 
@@ -414,7 +415,7 @@ void test_mle_depth_controller_and_mt() {
     draft::MleDepthController ctrl{};
     SEPPIA_TEST_EQ(ctrl.choose_depth(3, 1, 1024, false), 2);
     SEPPIA_TEST_EQ(ctrl.choose_depth(3, 2, 1024, false), 1);
-    SEPPIA_TEST_EQ(ctrl.choose_depth(3, 1, 262144, false), 0);
+    SEPPIA_TEST_CHECK(ctrl.choose_depth(3, 1, 262144, false) > 0);
     SEPPIA_TEST_EQ(ctrl.choose_depth(3, 1, 262144, true), 3);
 
     for (int i = 0; i < 12; ++i) ctrl.observe(2, 2);
@@ -882,6 +883,100 @@ void test_draft_policy_chain_deterministic_timing_invariance() {
     SEPPIA_TEST_CHECK(!fresh.should_continue_chain(2, 6, 3, 4, 8.0, 0.50, 0.0, true));
 }
 
+void test_v24_a6_dflash2_helpers_and_wide_suffix() {
+    constexpr std::size_t k_mib = std::size_t{1} << 20;
+    constexpr std::size_t k_gib = std::size_t{1} << 30;
+    SEPPIA_TEST_CHECK(
+        dflash2::should_use_host_codebooks(true, 96 * k_gib, 1 * k_gib, 256 * k_mib, 512 * k_mib));
+    SEPPIA_TEST_CHECK(
+        !dflash2::should_use_host_codebooks(false, 1 * k_gib, 1 * k_gib, 256 * k_mib, 512 * k_mib));
+    SEPPIA_TEST_CHECK(!dflash2::should_use_host_codebooks(std::nullopt, 24 * k_gib, 1 * k_gib,
+                                                          512 * k_mib, 512 * k_mib));
+    SEPPIA_TEST_CHECK(dflash2::should_use_host_codebooks(std::nullopt, 1 * k_gib, 1 * k_gib,
+                                                         512 * k_mib, 512 * k_mib));
+
+    draft::SuffixIndex idx;
+    std::vector<int32_t> pattern;
+    pattern.reserve(256);
+    for (int i = 0; i < 180; ++i) pattern.push_back(100 + i);
+    for (int i = 0; i < 16; ++i) pattern.push_back(100 + i);
+    idx.append(0, pattern);
+
+    for (int wide_max : {15, 31, 63, 127}) {
+        std::vector<int32_t> out(static_cast<std::size_t>(wide_max), -1);
+        const dflash2::TreeSuffixPlan tp =
+            dflash2::plan_tree_suffix(idx, wide_max, wide_max, out, 0, 10000);
+        SEPPIA_TEST_CHECK(tp.wide_tokens >= 12 && tp.wide_tokens <= wide_max);
+        for (int i = 0; i < tp.wide_tokens; ++i) {
+            SEPPIA_TEST_EQ(out[static_cast<std::size_t>(i)], 116 + i);
+        }
+    }
+
+    const float nan_f = std::numeric_limits<float>::quiet_NaN();
+    const float inf_f = std::numeric_limits<float>::infinity();
+    const float sub_f = std::numeric_limits<float>::denorm_min();
+    const std::array<float, 6> wild_probs = {nan_f, inf_f, -inf_f, sub_f, -1.0f, 99.0f};
+    const std::array<draft::SlotDraftCandidate, 3> wild_slots = {{
+        {0, 6, 6, true, false, wild_probs.data()},
+        {1, 6, 6, true, false, nullptr},
+        {2, -3, 6, true, false, wild_probs.data()},
+    }};
+    const draft::BatchWindowPlan wp = draft::plan_batch_window(wild_slots, 32, false);
+    SEPPIA_TEST_CHECK(wp.total_rows >= 0 && wp.total_rows <= 32);
+    SEPPIA_TEST_CHECK(wp.verify_bucket_rows >= 0 && wp.verify_bucket_rows <= 32);
+}
+
+void test_v24_a6_invariants_audit() {
+    struct Regime {
+        const char* name;
+        double ms_5;
+        double ms_8;
+        float exp_5;
+        float exp_8;
+        int want_rows;
+    };
+    constexpr std::array<Regime, 4> k_regimes = {{
+        {"fast_flat_prefer_8", 1.0, 1.05, 3.0f, 4.2f, 8},
+        {"fast_steep_prefer_5", 1.0, 1.60, 3.0f, 3.2f, 5},
+        {"slow_flat_prefer_8", 15.0, 15.8, 3.0f, 4.2f, 8},
+        {"slow_steep_prefer_5", 15.0, 24.0, 3.0f, 3.2f, 5},
+    }};
+    for (const Regime& reg : k_regimes) {
+        draft::DraftPolicy pol(false);
+        for (int warm = 0; warm < 2; ++warm) {
+            pol.observe_cost(5, 50.0);
+            pol.observe_cost(8, 50.0);
+        }
+        for (int r = 0; r < 16; ++r) {
+            pol.observe_cost(5, reg.ms_5);
+            pol.observe_cost(8, reg.ms_8);
+        }
+        const int chosen = pol.choose_solo_tree_rows(reg.exp_5, reg.exp_8, false);
+        const double est8 = pol.cost_ms(8);
+        SEPPIA_TEST_EQ(chosen, reg.want_rows);
+        SEPPIA_TEST_CHECK(est8 <= reg.ms_8 * 1.25);
+    }
+
+    draft::DraftPolicy det(false);
+    for (int i = 0; i < 8; ++i) {
+        det.observe_cost(5, 6.0);
+        det.observe_cost(8, 7.6);
+        det.observe_cost(16, 10.0);
+    }
+    SEPPIA_TEST_CHECK(det.should_try_solo_cascade(0.80f, 5.5f, true));
+    SEPPIA_TEST_CHECK(!det.should_try_solo_cascade(0.20f, 5.5f, true));
+
+    draft::MleDepthController mle{};
+    for (int i = 0; i < 12; ++i) mle.observe(3, 3);
+    for (int64_t ctx : {int64_t{4096}, int64_t{131072}, int64_t{224000}, int64_t{262144},
+                        int64_t{700000}, int64_t{1048576}}) {
+        SEPPIA_TEST_CHECK(mle.choose_depth(6, 1, ctx, false) > 0);
+    }
+
+    constexpr std::size_t k_gib = std::size_t{1} << 30;
+    SEPPIA_TEST_EQ(dflash2::default_full_ring_cap(24 * k_gib), 0);
+}
+
 }  // namespace
 
 int main() {
@@ -901,5 +996,7 @@ int main() {
         test_draft_policy_spill_miss_rate_guard();
         test_draft_policy_chain_calibration_and_sunk_cost();
         test_draft_policy_chain_deterministic_timing_invariance();
+        test_v24_a6_dflash2_helpers_and_wide_suffix();
+        test_v24_a6_invariants_audit();
     });
 }

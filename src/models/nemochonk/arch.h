@@ -332,6 +332,7 @@ constexpr ModelConfig default_nano_model_config() noexcept {
         .router_score = RouterScore::normalized_sigmoid_score_bias,
         .has_vision = true,
         .has_mtp = true,
+        .max_mtp_depth = 6,
     };
 }
 

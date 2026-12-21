@@ -50,13 +50,21 @@ void parse_json(const JsonProbeView& view, ModelConfig& cfg) {
     }
     cfg.ple_image_token_id =
         json_int(root, "image_token_id", json_int(text, "image_token_id", cfg.ple_image_token_id));
-    if (text.contains("mtp") && text["mtp"].is_object()) cfg.has_mtp = true;
+    if (text.contains("mtp") && text["mtp"].is_object()) {
+        cfg.has_mtp = true;
+        cfg.max_mtp_depth = std::max(3, cfg.max_mtp_depth);
+    }
     finalize_standard_transformer(&view, cfg);
 }
 
 void parse_gguf(const gguf::File& file, std::string_view pfx, ModelConfig& cfg) {
     const int nextn = gguf_int(file, pfx, "nextn_predict_layers", 0);
-    if (nextn > 0 && cfg.num_layers > nextn) cfg.num_layers -= nextn;
+    if (nextn > 0) {
+        if (cfg.num_layers > nextn) cfg.num_layers -= nextn;
+        cfg.num_nextn_predict_layers = nextn;
+        cfg.has_mtp = true;
+        cfg.max_mtp_depth = std::max(3, nextn);
+    }
 
     cfg.shared_inter_size = gguf_int(file, pfx, "expert_shared_feed_forward_length", cfg.shared_inter_size);
     cfg.hc_count = gguf_int(file, pfx, "hyper_connection.count", cfg.hc_count);
@@ -201,6 +209,15 @@ const Family& family() noexcept {
         .parse_gguf = &parse_gguf,
         .chat_dialect = &chat_dialect,
         .probe_footprint = &probe_qwen4_footprint,
+        .caps =
+            FamilyCaps{
+                .default_drafter = draft::Kind::mtp,
+                .default_drafter_requires_mtp = true,
+                .supports_peer_vram_experts = false,
+                .supports_ablation = false,
+                .supports_vision_resident = true,
+                .max_verify_nodes = 16,
+            },
     };
     return k_family;
 }

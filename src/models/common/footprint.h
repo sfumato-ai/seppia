@@ -239,11 +239,8 @@ inline std::size_t probe_external_drafter_bytes(const std::filesystem::path& dra
     if (dflash2::is_dflash2_checkpoint(drafter_path)) {
         try {
             const dflash2::Config cfg = dflash2::load_config(drafter_path);
-            const int full_cap = cfg.has_full_attention_layer()
-                                     ? dflash2::k_tight_vram_full_ring_cap
-                                     : 0;
             return dflash2::estimate_dflash2_vram_bytes(cfg, draft_fmt, max_ctx_tokens,
-                                                        host_codebooks, full_cap);
+                                                        host_codebooks, 0);
         } catch (...) {
         }
     }

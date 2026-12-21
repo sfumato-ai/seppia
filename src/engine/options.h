@@ -48,6 +48,10 @@ models::FootprintProbeInput build_footprint_probe_input(const ResolvedOptions& r
 bool has_attachable_drafter(const ResolvedOptions& resolved, const models::DetectedModel& detected,
                             const models::FootprintProbeInput& probe_in,
                             const gpu::ModelFootprint& footprint) noexcept;
+draft::Kind resolve_drafter_kind(const ResolvedOptions& resolved,
+                                 const models::DetectedModel& detected,
+                                 const draft::Settings& draft_settings, bool has_dflash2_path,
+                                 bool has_native_mtp = true, bool has_shared_embed = true);
 gpu::PlanRequest build_plan_request(const ResolvedOptions& resolved, bool has_drafter);
 
 struct AutoSpecContext {
@@ -62,6 +66,7 @@ struct AutoSpecContext {
     std::size_t vram_headroom_bytes = 0;
     int draft_ctx_tokens = 0;
     std::string* probe_warning = nullptr;
+    models::ArchFamily family = models::ArchFamily::unknown;
 };
 
 draft::AutoSpecPlan plan_auto_spec(const ResolvedOptions& resolved, const gpu::MemoryPlan& plan,

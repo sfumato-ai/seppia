@@ -9,6 +9,7 @@
 #include "models/common/model.h"
 #include "models/common/registry.h"
 #include "models/common/spec/round.h"
+#include "models/deepseek/probe.h"
 #include "serve/http.h"
 #include "serve_test_helpers.h"
 #include "test_support.h"
@@ -80,10 +81,73 @@ void test_registered_model_family_contracts() {
             SEPPIA_TEST_CHECK(cfg.head_dim > 0);
             SEPPIA_TEST_CHECK(cfg.kv_heads <= cfg.q_heads);
             SEPPIA_TEST_EQ(cfg.q_heads % cfg.kv_heads, 0);
+            SEPPIA_TEST_CHECK(fam.caps.max_verify_nodes >= 2 && fam.caps.max_verify_nodes <= 16);
+            SEPPIA_TEST_CHECK(fam.caps.supports_vision_resident);
+            if (fam.id == models::ArchFamily::nemochonk) {
+                SEPPIA_TEST_EQ(cfg.max_mtp_depth, 6);
+                SEPPIA_TEST_EQ(fam.caps.max_verify_nodes, 8);
+                SEPPIA_TEST_CHECK(fam.drafter_for_path != nullptr);
+            }
+            if (!fam.caps.supports_peer_vram_experts) {
+                gpu::MemoryPlan peer_plan{};
+                peer_plan.expert_layers.push_back(gpu::LayerExpertPlan{
+                    .layer = 0,
+                    .peer_device_id = 1,
+                    .peer_vram_slots = 8,
+                });
+                SEPPIA_TEST_THROWS(models::validate_family_plan(fam.id, peer_plan),
+                                   std::invalid_argument);
+            }
             ++checked_default_cfgs;
         }
     }
-    SEPPIA_TEST_CHECK(checked_default_cfgs >= 3);
+    SEPPIA_TEST_CHECK(checked_default_cfgs >= 5);
+
+    {
+        edit::Plan empty_edit{};
+        SEPPIA_TEST_EQ(models::deepseek::validate_runtime_contract(kv::Format::fp8, empty_edit),
+                       kv::Format::fp8);
+        SEPPIA_TEST_EQ(models::deepseek::validate_runtime_contract(kv::Format::bf16, empty_edit),
+                       kv::Format::bf16);
+        SEPPIA_TEST_THROWS(
+            (void)models::deepseek::validate_runtime_contract(kv::Format::int8, empty_edit),
+            std::invalid_argument);
+        SEPPIA_TEST_THROWS(
+            (void)models::deepseek::validate_runtime_contract(kv::Format::k8v4, empty_edit),
+            std::invalid_argument);
+        edit::Plan ablate_edit{};
+        ablate_edit.kind = edit::Kind::ablation;
+        SEPPIA_TEST_THROWS(
+            (void)models::deepseek::validate_runtime_contract(kv::Format::fp8, ablate_edit),
+            std::invalid_argument);
+    }
+
+    {
+        gpu::Facts f4090{};
+        f4090.cc_major = 8;
+        f4090.cc_minor = 9;
+        f4090.sms = 128;
+        f4090.vram_bytes = std::size_t{24} << 30;
+        f4090.has_fp8 = true;
+        f4090.has_l2_evict_first = true;
+        const ResolvedOptions res = resolve_options(Options{}, f4090);
+        for (const models::Family& fam : fams) {
+            if (fam.default_config == nullptr) continue;
+            models::DetectedModel det{};
+            det.family = fam.id;
+            det.config = fam.default_config();
+            const draft::Kind k_mtp = resolve_drafter_kind(
+                res, det, res.options.drafter, false, det.config.has_mtp, true);
+            const draft::Kind want =
+                (!fam.caps.default_drafter_requires_mtp || det.config.has_mtp)
+                    ? fam.caps.default_drafter
+                    : draft::Kind::none;
+            SEPPIA_TEST_EQ(k_mtp, want);
+            const draft::Kind k_no_embed = resolve_drafter_kind(
+                res, det, res.options.drafter, false, det.config.has_mtp, false);
+            SEPPIA_TEST_EQ(k_no_embed, draft::Kind::none);
+        }
+    }
 }
 
 void test_mega_graph_head_policy_and_strict_fastpath() {

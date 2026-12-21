@@ -1852,6 +1852,19 @@ SpillStats SpillMoe::stats() const noexcept {
     s.crossover_tokens = impl_->crossover_tokens;
     s.miss_frac_ema = impl_->miss_frac_ema.load(std::memory_order_relaxed);
     s.measured_pcie_gbps = impl_->measured_pcie_gbps;
+    const int n_layers = static_cast<int>(impl_->layers.size());
+    s.spilled_layers = n_layers;
+    s.elastic_layers = n_layers;
+    if (n_layers > 0) {
+        int min_live = impl_->layers[0].live_slots;
+        int max_cap = impl_->layers[0].max_slots;
+        for (int i = 1; i < n_layers; ++i) {
+            min_live = std::min(min_live, impl_->layers[static_cast<std::size_t>(i)].live_slots);
+            max_cap = std::max(max_cap, impl_->layers[static_cast<std::size_t>(i)].max_slots);
+        }
+        s.min_layer_live_slots = min_live;
+        s.max_layer_slots = max_cap;
+    }
     return s;
 }
 

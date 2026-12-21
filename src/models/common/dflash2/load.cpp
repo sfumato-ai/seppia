@@ -556,10 +556,13 @@ DFlash2::DFlash2(const draft::Settings& settings, const gpu::Facts& facts, bool 
     const std::filesystem::path ckpt_path = resolve_dflash2_path(settings, model_path);
     cfg_ = load_config(ckpt_path);
     const std::size_t avail_vram_bytes = vram::usable_bytes(-1, 0, 0);
-    full_ring_cap_ = default_full_ring_cap(avail_vram_bytes);
+    const std::size_t free_above_floor =
+        avail_vram_bytes > vram_reserve_bytes_ ? (avail_vram_bytes - vram_reserve_bytes_) : 0;
+    full_ring_cap_ = default_full_ring_cap(
+        free_above_floor, cfg_.full_attention_ring_bytes_per_token(), max_ctx_tokens);
     if (full_ring_cap_ > 0 && cfg_.has_full_attention_layer() && max_ctx_tokens > full_ring_cap_) {
         perf::state().note("dflash2_full_ring_capped",
-                           "capped full-attention drafter ring to 16384 tokens on <48 GiB GPU");
+                           "sized full-attention drafter ring to fit free VRAM above floor");
     }
     ring_slots_ = cfg_.effective_ring_slots(max_ctx_tokens, full_ring_cap_);
     layer_ring_slots_.resize(static_cast<std::size_t>(cfg_.num_layers));

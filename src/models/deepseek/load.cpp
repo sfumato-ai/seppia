@@ -946,8 +946,10 @@ std::unique_ptr<LoadedWeights> load_weights(const RuntimeConfig& cfg, const Sche
         }
 
         if (!tier_descs.empty()) {
+            int active_dev = 0;
+            CUDA_CHECK(cudaGetDevice(&active_dev));
             out->expert_tier = std::make_unique<ExpertTier>();
-            out->expert_tier->init(0, tier_descs, ram_budget_bytes, 0xD541ULL, stream);
+            out->expert_tier->init(active_dev, tier_descs, ram_budget_bytes, 0xD541ULL, stream);
             out->has_offloaded_experts = true;
             out->supports_in_graph_experts = out->expert_tier->supports_in_graph_fill();
 

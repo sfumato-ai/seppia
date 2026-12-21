@@ -166,9 +166,6 @@ enum class TapMode : uint8_t {
     block_readout = 1,
 };
 
-inline constexpr std::size_t k_uncapped_full_ring_vram_bytes = std::size_t{48} << 30;
-inline constexpr int k_tight_vram_full_ring_cap = 16384;
-
 struct Config {
     int hidden_size = 0;
     int intermediate_size = 0;
@@ -228,6 +225,13 @@ struct Config {
             if (!is_sliding_layer(l)) return true;
         }
         return false;
+    }
+    std::size_t full_attention_ring_bytes_per_token() const noexcept {
+        std::size_t full_layers = 0;
+        for (int l = 0; l < num_layers; ++l) {
+            if (!is_sliding_layer(l)) ++full_layers;
+        }
+        return full_layers * 4u * static_cast<std::size_t>(kv_dim()) * sizeof(uint16_t);
     }
     int effective_ring_slots_for(int layer, int max_ctx_tokens,
                                  int full_ring_cap = 0) const noexcept;
@@ -290,30 +294,19 @@ struct WeightFormatSpec {
 static_assert(std::is_trivially_copyable_v<WeightFormatSpec>);
 static_assert(!std::is_polymorphic_v<WeightFormatSpec>);
 
-constexpr int default_full_ring_cap(std::size_t avail_vram_bytes) noexcept {
-    return (avail_vram_bytes > 0 && avail_vram_bytes < k_uncapped_full_ring_vram_bytes)
-               ? k_tight_vram_full_ring_cap
-               : 0;
-}
-
-constexpr weights::DenseFormat pick_auto_dflash2_format(
-    std::size_t avail_vram_bytes, std::size_t vram_reserve_bytes, std::size_t bf16_bytes,
-    std::size_t int8_bytes, bool has_offloaded_experts,
-    weights::DenseFormat preferred_fmt = weights::DenseFormat::bf16) noexcept {
-    constexpr std::size_t k_bf16_headroom = std::size_t{1} << 30;
-    constexpr std::size_t k_int8_headroom = std::size_t{512} << 20;
-    if (!has_offloaded_experts && avail_vram_bytes >= vram_reserve_bytes) {
-        const std::size_t free_after_reserve = avail_vram_bytes - vram_reserve_bytes;
-        if (preferred_fmt == weights::DenseFormat::bf16 && free_after_reserve >= bf16_bytes &&
-            (free_after_reserve - bf16_bytes) >= k_bf16_headroom) {
-            return weights::DenseFormat::bf16;
-        }
-        if (preferred_fmt != weights::DenseFormat::int4 && free_after_reserve >= int8_bytes &&
-            (free_after_reserve - int8_bytes) >= k_int8_headroom) {
-            return weights::DenseFormat::int8;
-        }
-    }
-    return weights::DenseFormat::int4;
+constexpr int default_full_ring_cap(std::size_t free_above_floor_bytes,
+                                    std::size_t full_ring_bytes_per_token = 0,
+                                    int max_ctx_tokens = 0) noexcept {
+    if (free_above_floor_bytes == 0) return 0;
+    const std::size_t ring_budget = free_above_floor_bytes / 4u;
+    const std::size_t bpt =
+        full_ring_bytes_per_token > 0 ? full_ring_bytes_per_token : std::size_t{8192};
+    const std::size_t fit_tokens = ring_budget / bpt;
+    const std::size_t target =
+        max_ctx_tokens > 0 ? static_cast<std::size_t>(max_ctx_tokens) : std::size_t{524288};
+    if (fit_tokens >= target) return 0;
+    const std::size_t clamped = fit_tokens < std::size_t{4096} ? std::size_t{4096} : fit_tokens;
+    return static_cast<int>(clamped & ~std::size_t{1023});
 }
 
 std::size_t estimate_dflash2_vram_bytes(const Config& cfg, weights::DenseFormat weight_fmt,

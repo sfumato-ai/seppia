@@ -852,6 +852,50 @@ bool has_attachable_drafter(const ResolvedOptions& resolved, const models::Detec
     return footprint.drafter_bytes > 0;
 }
 
+draft::Kind resolve_drafter_kind(const ResolvedOptions& resolved,
+                                 const models::DetectedModel& detected,
+                                 const draft::Settings& draft_settings, bool has_dflash2_path,
+                                 bool has_native_mtp, bool has_shared_embed) {
+    const std::optional<draft::Kind> requested = resolved.options.overrides.drafter;
+    draft::Kind kind = requested.value_or(resolved.profile.drafter);
+    if (!requested.has_value() && kind != draft::Kind::none) {
+        if (has_dflash2_path) {
+            kind = draft_settings.has_dflash2_suffix ? draft::Kind::hybrid : draft::Kind::dflash2;
+        } else {
+            const models::Family* fam = models::find_family(detected.family);
+            draft::Kind path_kind = draft::Kind::none;
+            if (fam != nullptr && fam->drafter_for_path != nullptr &&
+                draft_settings.weights_path.has_value() && !draft_settings.weights_path->empty()) {
+                path_kind = fam->drafter_for_path(*draft_settings.weights_path);
+            }
+            draft::Kind family_default = draft::Kind::none;
+            if (path_kind != draft::Kind::none) {
+                family_default = path_kind;
+            } else if (fam != nullptr && fam->caps.default_drafter != draft::Kind::none) {
+                if (!fam->caps.default_drafter_requires_mtp || has_native_mtp) {
+                    family_default = fam->caps.default_drafter;
+                }
+            }
+            if (family_default != draft::Kind::none) {
+                kind = family_default;
+            } else if (kind == draft::Kind::dspark || kind == draft::Kind::hybrid ||
+                       kind == draft::Kind::mtp) {
+                kind = draft::Kind::none;
+            }
+        }
+    }
+    if (draft_settings.suffix_corpus_path.has_value() &&
+        (kind == draft::Kind::dflash2 || kind == draft::Kind::dspark || kind == draft::Kind::mtp)) {
+        kind = draft::Kind::hybrid;
+    }
+    if (!has_shared_embed &&
+        (kind == draft::Kind::dspark || kind == draft::Kind::dflash2 || kind == draft::Kind::mtp ||
+         kind == draft::Kind::hybrid)) {
+        kind = draft::Kind::none;
+    }
+    return kind;
+}
+
 gpu::PlanRequest build_plan_request(const ResolvedOptions& resolved, bool has_drafter) {
     gpu::PlanRequest req{};
     req.ctx = resolved.profile.ctx;
@@ -879,6 +923,7 @@ gpu::PlanRequest build_plan_request(const ResolvedOptions& resolved, bool has_dr
         [](const LoraAdapterSpec& l) noexcept { return l.mode == LoraMode::dynamic; });
     req.is_embed_host = resolved.options.overrides.is_embed_host;
     req.vision_mode = resolved.profile.vision_mode;
+    req.is_vision_explicit = resolved.options.overrides.vision_mode.has_value();
     req.has_drafter = has_drafter;
     req.dense_repack = resolved.options.overrides.dense_repack;
     req.ple_io = resolved.options.ple_io;
@@ -924,8 +969,25 @@ draft::AutoSpecPlan plan_auto_spec(const ResolvedOptions& resolved, const gpu::M
         try {
             const dflash2::Config dcfg = dflash2::load_config(*ctx.dflash2_path);
             dflash_block_size = dcfg.block_size;
-            const int full_cap = dflash2::default_full_ring_cap(ctx.avail_vram_bytes);
-            const bool host_cb = resolved.options.drafter.host_codebooks.value_or(false);
+            const std::size_t free_above_floor =
+                ctx.vram_headroom_bytes > 0 ? ctx.vram_headroom_bytes : ctx.avail_vram_bytes;
+            const int full_cap = dflash2::default_full_ring_cap(
+                free_above_floor, dcfg.full_attention_ring_bytes_per_token(), ctx.draft_ctx_tokens);
+            const std::size_t base_i8_no_cb = dflash2::estimate_dflash2_vram_bytes(
+                dcfg, weights::DenseFormat::int8, ctx.draft_ctx_tokens, true, full_cap);
+            const std::size_t cb_i8_bytes =
+                (dcfg.vocab_size > 0 && dcfg.selector_rank > 0)
+                    ? dflash2::plan_codebook_layout(dcfg.vocab_size, dcfg.selector_rank,
+                                                    weights::DenseFormat::int8)
+                          .total_bytes
+                    : std::size_t{0};
+            const std::size_t vram_reserve =
+                ctx.avail_vram_bytes > ctx.vram_headroom_bytes
+                    ? (ctx.avail_vram_bytes - ctx.vram_headroom_bytes)
+                    : std::size_t{0};
+            const bool host_cb = dflash2::should_use_host_codebooks(
+                resolved.options.drafter.host_codebooks, ctx.avail_vram_bytes, vram_reserve,
+                base_i8_no_cb, cb_i8_bytes);
             dflash_bf16_bytes = dflash2::estimate_dflash2_vram_bytes(
                 dcfg, weights::DenseFormat::bf16, ctx.draft_ctx_tokens, host_cb, full_cap);
             dflash_int8_bytes = dflash2::estimate_dflash2_vram_bytes(
@@ -938,6 +1000,7 @@ draft::AutoSpecPlan plan_auto_spec(const ResolvedOptions& resolved, const gpu::M
         }
     }
 
+    const models::Family* fam = models::find_family(ctx.family);
     draft::AutoSpecInput auto_in{};
     auto_in.mem_bw_gbps = static_cast<double>(ctx.facts.mem_bw_gbps);
     auto_in.pcie_bw_gbps = 25.0;
@@ -952,8 +1015,9 @@ draft::AutoSpecPlan plan_auto_spec(const ResolvedOptions& resolved, const gpu::M
     auto_in.drafter_kind = ctx.drafter_kind;
     auto_in.has_dflash2_checkpoint = ctx.has_dflash2_path;
     auto_in.checkpoint_block_size = dflash_block_size;
-    auto_in.model_max_verify_nodes = (ctx.model.experts > 256) ? 8 : 16;
-    auto_in.model_max_mtp_depth = 3;
+    auto_in.model_max_verify_nodes =
+        (fam != nullptr && fam->caps.max_verify_nodes > 0) ? fam->caps.max_verify_nodes : 16;
+    auto_in.model_max_mtp_depth = ctx.model.max_mtp_depth > 0 ? ctx.model.max_mtp_depth : 3;
     auto_in.drafter_bf16_bytes = dflash_bf16_bytes;
     auto_in.drafter_int8_bytes = dflash_int8_bytes;
     auto_in.preferred_format = preferred_fmt;

@@ -118,6 +118,7 @@ class DeepSeekRuntime final : public ModelRuntime {
     models::Sampler batch_sampler_;
     int mapped_kv_pages_ = 0;
     int checkpoint_slots_ = 1;
+    int device_index_ = 0;
     bool batch_pool_initialized_ = false;
 };
 

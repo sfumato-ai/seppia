@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <span>
@@ -150,6 +151,7 @@ class DraftPolicy {
     std::array<double, k_max_rows + 1> base_cost_{};
     std::array<double, k_max_rows + 1> base_samples_{};
     std::array<int64_t, k_max_rows + 1> seen_round_{};
+    std::array<uint8_t, k_max_rows + 1> cold_skips_{};
     std::array<std::array<double, k_chance_bins>, 2> chance_ok_{};
     std::array<std::array<double, k_chance_bins>, 2> chance_trials_{};
     double chain_step_ms_ = 0.0;
@@ -327,42 +329,58 @@ class MleDepthController {
     }
 
     void set_initial_depth(int depth) noexcept {
-        initial_depth_ = std::clamp(depth, 1, 3);
+        initial_depth_ = std::clamp(depth, 1, 16);
     }
 
     int choose_depth(int base_max_kd, int active_slots, int64_t ctx_tokens,
                      bool explicit_override) noexcept {
         if (base_max_kd <= 0) return 0;
         if (explicit_override) return base_max_kd;
-        if (ctx_tokens >= 262144) return 0;
+        const double ctx_scale =
+            (ctx_tokens > 131072)
+                ? (1.0 / (1.0 + 0.35 * static_cast<double>(ctx_tokens - 131072) / 1048576.0))
+                : 1.0;
+        const int high_cap = std::max(
+            1, static_cast<int>(std::floor(static_cast<double>(base_max_kd) * ctx_scale + 1e-9)));
         if (rounds_ < 2) {
             const int cold = active_slots <= 1 ? initial_depth_ : 1;
-            return std::min(base_max_kd, cold);
+            return std::clamp(cold, 1, high_cap);
         }
         const double p = p_hat();
         int want = 0;
         if (active_slots <= 1) {
-            if (p >= 0.72) want = 3;
-            else if (p >= 0.48) want = 2;
-            else if (p >= 0.26) want = 1;
-            else want = 0;
+            if (p >= 0.72) {
+                const double frac = std::clamp((p - 0.72) / 0.18, 0.0, 1.0);
+                const int lo_hi = std::min(high_cap, 3);
+                want = lo_hi +
+                       static_cast<int>(std::lround(frac * static_cast<double>(high_cap - lo_hi)));
+            } else if (p >= 0.48) {
+                want = std::min(high_cap, 2);
+            } else if (p >= 0.26) {
+                want = 1;
+            }
         } else if (active_slots <= 4) {
-            if (p >= 0.78) want = 3;
-            else if (p >= 0.54) want = 2;
-            else if (p >= 0.30) want = 1;
-            else want = 0;
+            if (p >= 0.78) {
+                const double frac = std::clamp((p - 0.78) / 0.16, 0.0, 1.0);
+                const int lo_hi = std::min(high_cap, 3);
+                want = lo_hi +
+                       static_cast<int>(std::lround(frac * static_cast<double>(high_cap - lo_hi)));
+            } else if (p >= 0.54) {
+                want = std::min(high_cap, 2);
+            } else if (p >= 0.30) {
+                want = 1;
+            }
         } else {
-            if (p >= 0.82) want = 2;
+            if (p >= 0.82) want = std::min(high_cap, 2);
             else if (p >= 0.26) want = 1;
-            else want = 0;
         }
         if (want == 0) {
             ++bypass_rounds_;
-            if ((bypass_rounds_ & 7) == 0) return std::min(base_max_kd, 1);
+            if ((bypass_rounds_ & 7) == 0) return std::min(high_cap, 1);
             return 0;
         }
         bypass_rounds_ = 0;
-        return std::min(base_max_kd, want);
+        return std::min(high_cap, want);
     }
 
     int rounds() const noexcept { return rounds_; }

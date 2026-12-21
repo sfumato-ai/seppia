@@ -99,7 +99,7 @@ int main() {
         SEPPIA_TEST_CHECK(p.prefill_chunk_tokens == 2048);
         SEPPIA_TEST_CHECK(p.drafter == draft::Kind::dspark);
         SEPPIA_TEST_CHECK(p.is_embed_host);
-        SEPPIA_TEST_CHECK(p.vision_mode == VisionMode::off);
+        SEPPIA_TEST_CHECK(p.vision_mode == VisionMode::resident);
         SEPPIA_TEST_CHECK(p.precision.paths.l2_hints == L2HintMode::evict_first);
         SEPPIA_TEST_CHECK(p.precision.paths.l2_persist == L2PersistMode::off);
         SEPPIA_TEST_CHECK(p.precision.paths.gates_router == GatesRouterPath::non_coop);
@@ -115,7 +115,7 @@ int main() {
         SEPPIA_TEST_CHECK(p.prefill_chunk_tokens == 2048);
         SEPPIA_TEST_CHECK(p.drafter == draft::Kind::dspark);
         SEPPIA_TEST_CHECK(p.is_embed_host);
-        SEPPIA_TEST_CHECK(p.vision_mode == VisionMode::off);
+        SEPPIA_TEST_CHECK(p.vision_mode == VisionMode::resident);
         SEPPIA_TEST_CHECK(p.precision.paths.sliding_prefill == SlidingPrefillPath::split_1024_l2);
         SEPPIA_TEST_CHECK(p.precision.paths.prefill_gemm == PrefillGemmPath::pinned_algo);
         SEPPIA_TEST_CHECK(p.precision.paths.l2_hints == L2HintMode::evict_first);
@@ -129,7 +129,7 @@ int main() {
         SEPPIA_TEST_CHECK(p.support == Support::tested);
         SEPPIA_TEST_CHECK(p.precision.dense == weights::DenseFormat::fp8);
         SEPPIA_TEST_CHECK(p.precision.kv == kv::Format::fp8);
-        SEPPIA_TEST_CHECK(p.ctx == (CtxLimit{CtxMode::auto_fit, 262144}));
+        SEPPIA_TEST_CHECK(p.ctx == (CtxLimit{CtxMode::auto_fit, 512000}));
         SEPPIA_TEST_CHECK(p.prefill_chunk_tokens == 8192);
         SEPPIA_TEST_CHECK(p.drafter == draft::Kind::dspark);
         SEPPIA_TEST_CHECK(!p.is_embed_host);
@@ -352,15 +352,54 @@ int main() {
 
         f.cc_major = 8;
         f.cc_minor = 9;
-        f.cuda_runtime_version = 12080;
-        SEPPIA_TEST_CHECK(l2_hints_off_reason(f) == "runtime 12.8, needs 13.4+");
+        f.cuda_runtime_version = 12020;
+        SEPPIA_TEST_CHECK(l2_hints_off_reason(f) == "runtime 12.2, needs 12.4+");
 
-        f.cuda_runtime_version = 13040;
+        f.cuda_runtime_version = 12080;
         f.cuda_driver_version = 12020;
         SEPPIA_TEST_CHECK(l2_hints_off_reason(f) == "driver 12.2, needs 12.4+");
 
         f.cuda_driver_version = 0;
         SEPPIA_TEST_CHECK(l2_hints_off_reason(f) == "driver < 12.4");
+
+        constexpr std::array<std::pair<int, int>, 7> k_sms = {{
+            {7, 5}, {8, 0}, {8, 6}, {8, 9}, {9, 0}, {12, 0}, {12, 1},
+        }};
+        constexpr std::array<int, 4> k_cudas = {12000, 12040, 12080, 13040};
+        for (const auto& [maj, min] : k_sms) {
+            for (int rt : k_cudas) {
+                for (int drv : k_cudas) {
+                    for (bool compiled : {false, true}) {
+                        Facts cf{};
+                        compute_facts_flags(
+                            cf, FactsFlagInput{
+                                    .cc_major = maj,
+                                    .cc_minor = min,
+                                    .cuda_toolkit_version = compiled ? 13040 : 12080,
+                                    .cuda_runtime_version = rt,
+                                    .cuda_driver_version = drv,
+                                    .has_coop_launch = true,
+                                    .has_cluster_attr = (maj >= 9),
+                                    .max_potential_cluster_size = (maj >= 9 ? 16 : 0),
+                                    .has_l2_hints_compiled = compiled,
+                                    .has_graph_conditionals_compiled = true,
+                                    .has_sm120a_image = (maj == 12),
+                                });
+                        const int cc = maj * 10 + min;
+                        SEPPIA_TEST_EQ(cf.has_fp8, cc >= 89);
+                        SEPPIA_TEST_EQ(cf.has_pdl, cc >= 90);
+                        const bool want_l2 = (cc >= 80 && rt >= 12040 && drv >= 12040);
+                        SEPPIA_TEST_EQ(cf.has_l2_evict_first, want_l2);
+                        if (!want_l2) {
+                            SEPPIA_TEST_CHECK(l2_hints_off_reason(cf) != "disabled by profile");
+                            SEPPIA_TEST_CHECK(l2_hints_off_reason(cf) !=
+                                              "unsupported on this GPU/driver");
+                        }
+                        SEPPIA_TEST_EQ(cf.has_graph_conditionals, rt >= 12080 && drv >= 12080);
+                    }
+                }
+            }
+        }
     }
 
     {

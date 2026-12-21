@@ -48,6 +48,18 @@ struct FootprintProbeInput {
 
 using RuntimeFactory = std::unique_ptr<ModelRuntime> (*)(const RuntimeConfig&, edit::Plan);
 
+struct FamilyCaps {
+    draft::Kind default_drafter = draft::Kind::none;
+    bool default_drafter_requires_mtp = false;
+    bool supports_peer_vram_experts = false;
+    bool supports_ablation = false;
+    bool supports_vision_resident = false;
+    int max_verify_nodes = 16;
+};
+
+static_assert(std::is_trivially_copyable_v<FamilyCaps>);
+static_assert(!std::is_polymorphic_v<FamilyCaps>);
+
 struct Family {
     ArchFamily id = ArchFamily::unknown;
     std::string_view name;
@@ -59,6 +71,8 @@ struct Family {
     gpu::ModelFootprint (*probe_footprint)(const FootprintProbeInput& in) = nullptr;
     bool (*matches_json)(const JsonProbeView& view) noexcept = nullptr;
     Sampling (*default_sampling)() = nullptr;
+    FamilyCaps caps{};
+    draft::Kind (*drafter_for_path)(const std::filesystem::path&) = nullptr;
 };
 
 static_assert(std::is_trivially_copyable_v<Family>);
@@ -74,6 +88,8 @@ gpu::ModelFootprint probe_footprint(const DetectedModel& detected, const Footpri
 text::ChatFormat load_chat_format(const std::filesystem::path& model_path);
 
 void register_factory(ArchFamily family, RuntimeFactory factory);
+
+void validate_family_plan(ArchFamily family, const gpu::MemoryPlan& plan);
 
 std::unique_ptr<ModelRuntime> open_model(const RuntimeConfig& cfg, edit::Plan edit_plan);
 

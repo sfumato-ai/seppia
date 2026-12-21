@@ -929,12 +929,10 @@ MemoryPlan plan_memory(std::span<const DeviceSnapshot> devices, const HostSnapsh
     plan.lm_head_q6 = use_lm_head_q6;
     const std::size_t eff_lm_head_bytes = use_lm_head_q6 ? fp.lm_head_q6_bytes : fp.lm_head_bytes;
 
-    const std::size_t base_static_no_embed = vram::sat_add(
+    const std::size_t static_without_vision = vram::sat_add(
         vram::sat_add(fp.static_dense_bytes,
                       vram::sat_add(eff_lm_head_bytes, fp.pruned_unembed_bytes)),
-        vram::sat_add(fp.lora_bytes,
-                      vram::sat_add(req.vision_mode == VisionMode::resident ? fp.vision_bytes : 0,
-                                    req.has_drafter ? fp.drafter_bytes : 0)));
+        vram::sat_add(fp.lora_bytes, req.has_drafter ? fp.drafter_bytes : 0));
     const std::size_t scratch_and_graph = vram::sat_add(
         vram::sat_add(fp.decode_scratch_bytes, fp.prefill_peak_bytes),
         vram::sat_add(fp.graph_overhead_bytes,
@@ -972,6 +970,39 @@ MemoryPlan plan_memory(std::span<const DeviceSnapshot> devices, const HostSnapsh
         (primary.is_unified_memory && fp.aux_mmap_bytes > 0 && req.ple_io == PleIoPreference::ram)
             ? fp.aux_mmap_bytes
             : std::size_t{0};
+    if (!req.is_vision_explicit && req.vision_mode == VisionMode::resident && fp.vision_bytes > 0) {
+        const bool probe_embed_host = req.is_embed_host.value_or(!primary.is_unified_memory);
+        const std::size_t probe_uma =
+            primary.is_unified_memory
+                ? vram::sat_add(vram::sat_add(fp.aux_pinned_ram_bytes, uma_ple_ram_bytes),
+                                probe_embed_host ? fp.embed_bytes : 0)
+                : 0;
+        const std::size_t probe_usable = vram::sat_sub(res_budgets[0].usable_bytes, probe_uma);
+        const std::size_t base_need_no_vis = vram::sat_add(
+            vram::sat_add(static_without_vision, probe_embed_host ? 0 : fp.embed_bytes),
+            min_runtime_bytes);
+        const std::size_t base_need_vis = vram::sat_add(base_need_no_vis, fp.vision_bytes);
+        bool keep_vision_resident = probe_usable >= base_need_vis;
+        if (keep_vision_resident && !fp.moe_layers.empty()) {
+            std::vector<LayerExpertPlan> probe_layers;
+            std::vector<CardAllocation> probe_cards(active_devices.size());
+            const bool fits_without_vis =
+                probe_usable >= base_need_no_vis &&
+                try_full_resident_moe(active_devices, res_budgets, probe_usable - base_need_no_vis,
+                                      fp, probe_layers, probe_cards);
+            if (fits_without_vis) {
+                keep_vision_resident = try_full_resident_moe(
+                    active_devices, res_budgets, probe_usable - base_need_vis, fp, probe_layers,
+                    probe_cards);
+            }
+        }
+        if (!keep_vision_resident) {
+            req.vision_mode = VisionMode::off;
+            plan.vision_mode = VisionMode::off;
+        }
+    }
+    const std::size_t base_static_no_embed = vram::sat_add(
+        static_without_vision, req.vision_mode == VisionMode::resident ? fp.vision_bytes : 0);
     const std::size_t repack_reserve_bytes =
         fp.has_lowbit_gguf_dense
             ? std::max(fp.dense_fp8_repack_delta_bytes, k_dense_fp8_repack_reserve_bytes)
@@ -986,7 +1017,7 @@ MemoryPlan plan_memory(std::span<const DeviceSnapshot> devices, const HostSnapsh
             plan.dense_fp8_repack_bytes = repack_reserve_bytes;
         }
     } else if (req.dense_repack == DenseRepackMode::auto_pick && fp.has_lowbit_gguf_dense &&
-               primary.facts.has_fp8 && primary.total_vram_bytes >= 30 * k_gib) {
+               primary.facts.has_fp8) {
         const std::size_t test_static_no_embed =
             vram::sat_add(base_static_no_embed, repack_reserve_bytes);
         const bool test_embed_host = req.is_embed_host.value_or(false);
@@ -1020,11 +1051,10 @@ MemoryPlan plan_memory(std::span<const DeviceSnapshot> devices, const HostSnapsh
                     test_usable >= base_need &&
                     try_full_resident_moe(active_devices, res_budgets, test_usable - base_need, fp,
                                           probe_layers, probe_cards);
-                if (base_fits_res) {
-                    moe_ok = try_full_resident_moe(active_devices, res_budgets,
-                                                   test_usable - test_need, fp, probe_layers,
-                                                   probe_cards);
-                }
+                moe_ok = base_fits_res &&
+                         try_full_resident_moe(active_devices, res_budgets,
+                                               test_usable - test_need, fp, probe_layers,
+                                               probe_cards);
             }
             if (moe_ok) {
                 plan.dense_fp8_repack = true;
@@ -1164,7 +1194,6 @@ MemoryPlan plan_memory(std::span<const DeviceSnapshot> devices, const HostSnapsh
     const std::size_t moe_host_cap =
         req.moe_host_bytes.has_value() ? std::min(*req.moe_host_bytes, pre_rem_pin) : pre_rem_pin;
 
-    std::vector<bool> elastic_full(fp.moe_layers.size(), false);
     bool is_spilled_moe = false;
     SpillMode eff_spill_mode = SpillMode::gpu;
     std::vector<CardAllocation> res_cards = plan.cards;
@@ -1176,7 +1205,7 @@ MemoryPlan plan_memory(std::span<const DeviceSnapshot> devices, const HostSnapsh
             ? static_cast<std::size_t>(req.max_batch_slots - 1) * fp.bytes_per_slot_state
             : std::size_t{0},
         fp.has_slot_checkpoints ? fp.bytes_per_checkpoint : std::size_t{0});
-    if (used_resident_path && req.kv_grow && is_fixed_ctx && !fp.moe_layers.empty()) {
+    if (used_resident_path && req.kv_grow && !fp.moe_layers.empty()) {
         const int target_kv_pages = static_cast<int>(ceil_div_size(
             static_cast<std::size_t>(target_ctx_tokens), static_cast<std::size_t>(kvf.page_tokens)));
         const std::size_t need_full_kv = kv_bytes_for_pages(kvf, target_kv_pages);
@@ -1188,14 +1217,23 @@ MemoryPlan plan_memory(std::span<const DeviceSnapshot> devices, const HostSnapsh
         const std::size_t res_kv_after_pool = vram::sat_sub(res_kv_avail_now, min_pool_floor);
         if (need_full_kv_with_oh > res_kv_after_pool) {
             bool covered_by_elastic = false;
-            if (!primary.is_unified_memory && moe_host_cap > 0) {
+            const std::size_t elastic_kv_host_reserve =
+                (req.kv_host_mode == tier::HostMode::auto_size && !primary.is_unified_memory)
+                    ? std::min(moe_host_cap / 4u, 2 * k_gib)
+                    : std::size_t{0};
+            const std::size_t elastic_host_cap =
+                vram::sat_sub(moe_host_cap, elastic_kv_host_reserve);
+            if (!primary.is_unified_memory && elastic_host_cap > 0) {
                 const std::size_t layer_vmm_oh = spilled_layer_vmm_overhead_bytes(fp);
-                std::vector<bool> cand_elastic(fp.moe_layers.size(), false);
+                std::vector<std::size_t> cand_indices;
+                cand_indices.reserve(fp.moe_layers.size());
                 std::size_t cand_vmm_oh = 0;
                 std::size_t cand_host = 0;
                 std::size_t cand_reclaim = 0;
+                const std::size_t raw_spare = vram::sat_sub(res_kv_avail_now, upfront_kv_bytes);
+                const std::size_t pool_need = vram::sat_add(upfront_kv_bytes, min_pool_floor);
                 const std::size_t spare_above_upfront =
-                    vram::sat_sub(res_kv_avail_now, upfront_kv_bytes);
+                    (res_kv_avail_now >= pool_need) ? (res_kv_avail_now - pool_need) : raw_spare;
                 for (std::size_t r = fp.moe_layers.size(); r > 0; --r) {
                     const std::size_t i = r - 1;
                     const LayerExpertFootprint& l = fp.moe_layers[i];
@@ -1209,9 +1247,9 @@ MemoryPlan plan_memory(std::span<const DeviceSnapshot> devices, const HostSnapsh
                     const std::size_t layer_reclaim_b = vram::mul_div_floor(
                         static_cast<std::size_t>(l.experts - floor_s), l.expert_slab_bytes, 1);
                     if (layer_reclaim_b <= layer_vmm_oh) continue;
-                    if (vram::sat_add(cand_host, layer_full_b) > moe_host_cap) continue;
+                    if (vram::sat_add(cand_host, layer_full_b) > elastic_host_cap) continue;
                     if (vram::sat_add(cand_vmm_oh, layer_vmm_oh) > spare_above_upfront) break;
-                    cand_elastic[i] = true;
+                    cand_indices.push_back(i);
                     cand_host = vram::sat_add(cand_host, layer_full_b);
                     cand_vmm_oh = vram::sat_add(cand_vmm_oh, layer_vmm_oh);
                     cand_reclaim = vram::sat_add(cand_reclaim, layer_reclaim_b);
@@ -1219,16 +1257,21 @@ MemoryPlan plan_memory(std::span<const DeviceSnapshot> devices, const HostSnapsh
                     const std::size_t eff_reclaim = align_down_size(cand_reclaim, k_vmm_gran_bytes);
                     if (vram::sat_add(eff_kv_now, eff_reclaim) >= need_full_kv_with_oh) {
                         covered_by_elastic = true;
-                        break;
                     }
                 }
-                if (covered_by_elastic) {
-                    elastic_full = std::move(cand_elastic);
+                const bool apply_elastic =
+                    is_fixed_ctx ? covered_by_elastic
+                                 : (!cand_indices.empty() &&
+                                    align_down_size(cand_reclaim, k_vmm_gran_bytes) > cand_vmm_oh);
+                if (apply_elastic) {
+                    for (std::size_t idx : cand_indices) {
+                        plan.expert_layers[idx].is_elastic = true;
+                    }
                     res_cards[0].expert_vram_bytes =
                         vram::sat_add(res_cards[0].expert_vram_bytes, cand_vmm_oh);
                 }
             }
-            if (!covered_by_elastic && !primary.is_unified_memory) {
+            if (is_fixed_ctx && !covered_by_elastic && !primary.is_unified_memory) {
                 used_resident_path = false;
             }
         }
@@ -1303,11 +1346,11 @@ MemoryPlan plan_memory(std::span<const DeviceSnapshot> devices, const HostSnapsh
         const LayerExpertFootprint& l = fp.moe_layers[i];
         const LayerExpertPlan& lp = plan.expert_layers[i];
         if (lp.peer_vram_slots > 0) continue;
-        if (lp.primary_vram_slots < l.experts || elastic_full[i]) {
+        if (lp.primary_vram_slots < l.experts || lp.is_elastic) {
             const int floor_slots = std::min(
                 lp.primary_vram_slots,
                 compute_reclaim_floor_slots(l, req.max_decode_m,
-                                            elastic_full[i] ? SpillMode::gpu : eff_spill_mode));
+                                            lp.is_elastic ? SpillMode::gpu : eff_spill_mode));
             const int reclaim_slots = lp.primary_vram_slots - floor_slots;
             const std::size_t lru_bytes = vram::mul_div_floor(
                 static_cast<std::size_t>(reclaim_slots), l.expert_slab_bytes, 1);
@@ -1444,12 +1487,13 @@ MemoryPlan plan_memory(std::span<const DeviceSnapshot> devices, const HostSnapsh
     std::size_t nvme_deficit_bytes = 0;
     bool has_nvme_spill = false;
     const bool any_elastic_full =
-        std::any_of(elastic_full.begin(), elastic_full.end(), [](bool v) { return v; });
+        std::any_of(plan.expert_layers.begin(), plan.expert_layers.end(),
+                    [](const LayerExpertPlan& lp) noexcept { return lp.is_elastic; });
     for (std::size_t i = 0; i < fp.moe_layers.size(); ++i) {
         const LayerExpertFootprint& l = fp.moe_layers[i];
         LayerExpertPlan& lp = plan.expert_layers[i];
         if (lp.peer_vram_slots > 0) continue;
-        if (lp.primary_vram_slots >= l.experts && !elastic_full[i]) continue;
+        if (lp.primary_vram_slots >= l.experts && !lp.is_elastic) continue;
         const std::size_t layer_full_bytes =
             vram::mul_div_floor(static_cast<std::size_t>(l.experts), l.expert_slab_bytes, 1);
         const int off_gpu_slots = std::max(0, l.experts - lp.primary_vram_slots);
@@ -1678,9 +1722,14 @@ std::string format_plan(const MemoryPlan& plan, bool as_json) {
         j["vision_mode"] = name_of(plan.vision_mode);
         j["fitted_ctx_tokens"] = plan.fitted_ctx_tokens;
         j["mem_bw_gbps"] = plan.mem_bw_gbps;
+        int elastic_layers = 0;
+        for (const LayerExpertPlan& l : plan.expert_layers) {
+            if (l.is_elastic) ++elastic_layers;
+        }
         j["resident_layers"] = plan.resident_layers;
         j["total_layers"] = plan.total_layers;
         j["resident_ratio"] = plan.resident_ratio;
+        j["elastic_layers"] = elastic_layers;
         j["expert_ram_bytes"] = plan.expert_ram_bytes;
         j["expert_mmap_bytes"] = plan.expert_mmap_bytes;
         j["expert_disjoint_host_bytes"] = plan.expert_disjoint_host_bytes;
@@ -1737,6 +1786,7 @@ std::string format_plan(const MemoryPlan& plan, bool as_json) {
                 {"peer_vram_slots", l.peer_vram_slots},
                 {"ram_slots", l.ram_slots},
                 {"nvme_slots", l.nvme_slots},
+                {"is_elastic", l.is_elastic},
             });
         }
         j["expert_layers"] = std::move(layers);

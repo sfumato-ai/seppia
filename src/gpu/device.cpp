@@ -92,7 +92,7 @@ Facts read(int device_index) {
         if (is_image_err) {
             throw std::runtime_error(
                 "gpu::read: no runnable CUDA kernel image for " + dev_info +
-                "; select a supported sm_86/sm_89/sm_120 GPU (--device / CUDA_VISIBLE_DEVICES), "
+                "; select a supported sm_80/sm_86/sm_89/sm_120 GPU (--device / CUDA_VISIBLE_DEVICES), "
                 "update your NVIDIA driver or use the cu128 build, or rebuild with "
                 "-DCMAKE_CUDA_ARCHITECTURES=" + std::to_string(f.cc()));
         }
@@ -102,18 +102,6 @@ Facts read(int device_index) {
 
     int coop = 0;
     CUDA_CHECK(cudaDeviceGetAttribute(&coop, cudaDevAttrCooperativeLaunch, device_index));
-    f.has_coop_launch = (coop != 0);
-
-    const int cc = f.cc();
-    f.has_fp8 = (cc >= 89);
-    f.has_pdl = (cc >= 90);
-
-    f.cuda_toolkit_version = kernels::l2::cuda_toolkit_version();
-    f.has_l2_hints_compiled = kernels::l2::hints_enabled();
-    f.has_l2_evict_first =
-        (cc >= 80) &&
-        (!f.has_l2_hints_compiled ||
-         (f.cuda_runtime_version >= 13040 && f.cuda_driver_version >= 12040));
 
     int cluster_attr = 0;
 #if CUDART_VERSION >= 11080
@@ -122,18 +110,28 @@ Facts read(int device_index) {
         cluster_attr = 0;
     }
 #endif
-    constexpr int k_min_cluster_size = 16;
-    f.has_clusters =
-        (cc >= 90 && cluster_attr != 0 && detail::max_potential_cluster_size() >= k_min_cluster_size);
+    const int max_cluster =
+        (f.cc() >= 90 && cluster_attr != 0) ? detail::max_potential_cluster_size() : 0;
 
+    compute_facts_flags(
+        f, FactsFlagInput{
+               .cc_major = f.cc_major,
+               .cc_minor = f.cc_minor,
+               .cuda_toolkit_version = kernels::l2::cuda_toolkit_version(),
+               .cuda_runtime_version = f.cuda_runtime_version,
+               .cuda_driver_version = f.cuda_driver_version,
+               .has_coop_launch = (coop != 0),
+               .has_cluster_attr = (cluster_attr != 0),
+               .max_potential_cluster_size = max_cluster,
+               .has_l2_hints_compiled = kernels::l2::hints_enabled(),
+               .has_graph_conditionals_compiled =
 #if CUDART_VERSION >= 12080
-    f.has_graph_conditionals =
-        (f.cuda_runtime_version >= 12080 && f.cuda_driver_version >= 12080);
+                   true,
 #else
-    f.has_graph_conditionals = false;
+                   false,
 #endif
-
-    f.has_block_scaled_mma = has_sm120a_image(cc);
+               .has_sm120a_image = has_sm120a_image(f.cc()),
+           });
 
     return f;
 }

@@ -256,6 +256,7 @@ target_link_libraries(seppia_lora_host PRIVATE nlohmann_json::nlohmann_json)
 
 seppia_static_library(seppia_models_common_host
   src/models/common/dflash2/config.cpp
+  src/models/common/elastic_vmm_host.cpp
   src/models/common/exl3_host.cpp
   src/models/common/expert_tier_policy.cpp
   src/models/common/host_table.cpp
@@ -1009,6 +1010,12 @@ if(SEPPIA_BUILD_TESTS)
   seppia_add_test(cpu engine_loop tests/cpu/engine_loop.cpp seppia_engine_host)
   seppia_add_test(cpu elastic_vmm_invariants tests/cpu/elastic_vmm_invariants.cpp
                   seppia_gpu_host seppia_engine_host seppia_models_common_host seppia_tier_host)
+  seppia_add_test(cpu planner_properties tests/cpu/planner_properties.cpp
+                  seppia_gpu_host seppia_engine_host seppia_models_common_host seppia_text
+                  nlohmann_json::nlohmann_json)
+  seppia_add_test(cpu mixed_prefill_decode_fairness tests/cpu/mixed_prefill_decode_fairness.cpp
+                  seppia_serve seppia_engine_host seppia_models_common_host seppia_model_qwen4_host
+                  httplib::httplib nlohmann_json::nlohmann_json)
   seppia_add_test(cpu runtime_contracts tests/cpu/runtime_contracts.cpp
                   seppia_gpu_host seppia_engine_host seppia_models_common_host seppia_model_qwen4_host seppia_serve seppia_tier_host nlohmann_json::nlohmann_json)
   target_sources(test_runtime_contracts PRIVATE
@@ -1099,6 +1106,7 @@ if(SEPPIA_BUILD_TESTS)
     engine_scheduler
     engine_loop
     elastic_vmm_invariants
+    mixed_prefill_decode_fairness
     runtime_contracts
     scheduler_fairness_invariants
     grammar_async_spec_tsan

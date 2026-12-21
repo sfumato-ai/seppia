@@ -327,6 +327,10 @@ struct SpillStats {
     int crossover_tokens = 0;
     float miss_frac_ema = 0.0f;
     double measured_pcie_gbps = 0.0;
+    int elastic_layers = 0;
+    int spilled_layers = 0;
+    int min_layer_live_slots = 0;
+    int max_layer_slots = 0;
 };
 
 static_assert(!std::is_polymorphic_v<LoraAdapterSpec>);

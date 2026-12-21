@@ -17,11 +17,18 @@
 namespace seppia::model {
 namespace {
 
-std::size_t heap_grow_delta(const cuda::Heap& heap, std::size_t target_bytes) noexcept {
-    if (heap.is_fallback() || target_bytes <= heap.mapped_bytes()) return 0;
-    const std::size_t gran = heap.granularity_bytes();
-    const std::size_t aligned = gran > 0 ? math::align_up(target_bytes, gran) : target_bytes;
-    return aligned > heap.mapped_bytes() ? (aligned - heap.mapped_bytes()) : 0;
+std::vector<KvPlaneSpec> snapshot_kv_specs(std::span<const KvVmmPlane> planes) {
+    std::vector<KvPlaneSpec> specs;
+    specs.reserve(planes.size());
+    for (const KvVmmPlane& p : planes) {
+        specs.push_back(KvPlaneSpec{
+            .mapped_bytes = p.heap ? p.heap->mapped_bytes() : 0,
+            .page_stride_bytes = p.page_stride_bytes,
+            .granularity_bytes = p.heap ? p.heap->granularity_bytes() : 0,
+            .is_fallback = (p.heap == nullptr) || p.heap->is_fallback(),
+        });
+    }
+    return specs;
 }
 
 void grow_and_zero_plane(const KvVmmPlane& plane, std::size_t target_bytes, Stream stream,
@@ -106,9 +113,30 @@ bool MoeCacheBank::set_slots(int target_slots, Stream stream, cuda::VmmReservoir
 ElasticVmmResult ElasticVmmController::grow(const ElasticVmmContext& ctx, int target_pages) {
     const int cur_pages = std::max(0, ctx.current_mapped_pages);
     const int prev_moe = ctx.moe_bank ? ctx.moe_bank->live_slots : 0;
-    const int clamped_max = std::max(cur_pages, ctx.max_pages);
-    const int target = std::clamp(target_pages, cur_pages, clamped_max);
-    if (target <= cur_pages) {
+    const std::vector<KvPlaneSpec> kv_specs = snapshot_kv_specs(ctx.kv_planes);
+    const std::vector<MoePlaneSpec> moe_specs =
+        (ctx.moe_bank != nullptr && ctx.moe_bank->has_planes()) ? snapshot_moe_specs(*ctx.moe_bank)
+                                                                : std::vector<MoePlaneSpec>{};
+    const std::size_t prev_spill_lent = ctx.spill_moe ? ctx.spill_moe->lent_bytes() : 0;
+
+    ElasticStepInput step_in{};
+    step_in.current_mapped_pages = cur_pages;
+    step_in.init_mapped_pages = ctx.init_mapped_pages;
+    step_in.max_pages = ctx.max_pages;
+    step_in.target_pages = target_pages;
+    step_in.is_initial_map = ctx.is_initial_map;
+    step_in.usable_vram_above_floor_bytes =
+        ctx.is_initial_map ? 0 : vram::usable_bytes_above_floor(-1, ctx.vram_floor_bytes);
+    step_in.reservoir_cached_bytes = ctx.reservoir ? ctx.reservoir->cached_bytes() : 0;
+    step_in.grow_headroom_bytes = ctx.grow_headroom_bytes;
+    step_in.spill_lent_bytes = prev_spill_lent;
+    step_in.has_spill_moe = (ctx.spill_moe != nullptr);
+    step_in.moe_live_slots = prev_moe;
+    step_in.moe_floor_slots = ctx.moe_bank ? ctx.moe_bank->floor_slots : 0;
+    step_in.moe_max_slots = ctx.moe_bank ? ctx.moe_bank->max_slots : 0;
+
+    ElasticStepPlan step = plan_elastic_grow_step(step_in, kv_specs, moe_specs);
+    if (step.is_noop) {
         return ElasticVmmResult{
             .mapped_pages = cur_pages,
             .prev_moe_slots = prev_moe,
@@ -117,43 +145,29 @@ ElasticVmmResult ElasticVmmController::grow(const ElasticVmmContext& ctx, int ta
             .oom_clamped = false,
         };
     }
+    const int target = step.clamped_target_pages;
 
-    std::size_t need_bytes = 0;
     std::vector<std::size_t> prev_mapped(ctx.kv_planes.size(), 0);
     for (std::size_t i = 0; i < ctx.kv_planes.size(); ++i) {
-        const KvVmmPlane& p = ctx.kv_planes[i];
-        if (p.heap == nullptr) continue;
-        prev_mapped[i] = p.heap->mapped_bytes();
-        const std::size_t target_b = static_cast<std::size_t>(target) * p.page_stride_bytes;
-        need_bytes = vram::sat_add(need_bytes, heap_grow_delta(*p.heap, target_b));
+        prev_mapped[i] = kv_specs[i].mapped_bytes;
     }
 
-    const std::size_t prev_spill_lent = ctx.spill_moe ? ctx.spill_moe->lent_bytes() : 0;
     bool graphs_invalidated = false;
-
-    if (!ctx.is_initial_map && need_bytes > 0) {
-        const std::size_t res_cached = ctx.reservoir ? ctx.reservoir->cached_bytes() : 0;
-        const std::size_t want_total = vram::sat_add(need_bytes, ctx.grow_headroom_bytes);
-        std::size_t usable =
-            vram::sat_add(vram::usable_bytes_above_floor(-1, ctx.vram_floor_bytes), res_cached);
-        if (ctx.spill_moe != nullptr && usable < want_total) {
-            const std::size_t deficit = want_total - usable;
-            (void)ctx.spill_moe->set_kv_lend_bytes(vram::sat_add(prev_spill_lent, deficit),
-                                                   ctx.stream);
-            usable = vram::sat_add(vram::usable_bytes_above_floor(-1, ctx.vram_floor_bytes),
-                                   ctx.reservoir ? ctx.reservoir->cached_bytes() : 0);
+    if (!ctx.is_initial_map && step.kv_delta_bytes > 0) {
+        if (ctx.spill_moe != nullptr && step.next_spill_lent_bytes > prev_spill_lent) {
+            (void)ctx.spill_moe->set_kv_lend_bytes(step.next_spill_lent_bytes, ctx.stream);
+            step_in.usable_vram_above_floor_bytes =
+                vram::usable_bytes_above_floor(-1, ctx.vram_floor_bytes);
+            step_in.reservoir_cached_bytes = ctx.reservoir ? ctx.reservoir->cached_bytes() : 0;
+            step_in.spill_lent_bytes = ctx.spill_moe->lent_bytes();
+            step_in.has_spill_moe = false;
+            step = plan_elastic_grow_step(step_in, kv_specs, moe_specs);
         }
         if (ctx.moe_bank != nullptr && ctx.moe_bank->has_planes() &&
-            ctx.moe_bank->live_slots > ctx.moe_bank->floor_slots && usable < want_total) {
-            const std::size_t deficit = want_total - usable;
-            const std::vector<MoePlaneSpec> specs = snapshot_moe_specs(*ctx.moe_bank);
-            const int next_slots = plan_moe_shrink_slots(specs, ctx.moe_bank->live_slots,
-                                                         ctx.moe_bank->floor_slots, deficit);
-            if (next_slots < ctx.moe_bank->live_slots) {
-                if (ctx.moe_bank->set_slots(next_slots, ctx.stream, ctx.reservoir,
-                                            ctx.aux_sync_stream)) {
-                    graphs_invalidated = true;
-                }
+            step.next_moe_slots < ctx.moe_bank->live_slots) {
+            if (ctx.moe_bank->set_slots(step.next_moe_slots, ctx.stream, ctx.reservoir,
+                                        ctx.aux_sync_stream)) {
+                graphs_invalidated = true;
             }
         }
     }
@@ -222,9 +236,24 @@ ElasticVmmResult ElasticVmmController::grow(const ElasticVmmContext& ctx, int ta
 ElasticVmmResult ElasticVmmController::shrink(const ElasticVmmContext& ctx, int target_pages) {
     const int cur_pages = std::max(0, ctx.current_mapped_pages);
     const int prev_moe = ctx.moe_bank ? ctx.moe_bank->live_slots : 0;
-    const int min_pages = std::clamp(std::max(1, ctx.init_mapped_pages), 1, std::max(1, cur_pages));
-    const int target = std::clamp(target_pages, min_pages, cur_pages);
-    if (target >= cur_pages) {
+    const std::vector<KvPlaneSpec> kv_specs = snapshot_kv_specs(ctx.kv_planes);
+    const std::vector<MoePlaneSpec> moe_specs =
+        (ctx.moe_bank != nullptr && ctx.moe_bank->has_planes()) ? snapshot_moe_specs(*ctx.moe_bank)
+                                                                : std::vector<MoePlaneSpec>{};
+
+    ElasticStepInput step_in{};
+    step_in.current_mapped_pages = cur_pages;
+    step_in.init_mapped_pages = ctx.init_mapped_pages;
+    step_in.max_pages = ctx.max_pages;
+    step_in.target_pages = target_pages;
+    step_in.spill_lent_bytes = ctx.spill_moe ? ctx.spill_moe->lent_bytes() : 0;
+    step_in.has_spill_moe = (ctx.spill_moe != nullptr);
+    step_in.moe_live_slots = prev_moe;
+    step_in.moe_floor_slots = ctx.moe_bank ? ctx.moe_bank->floor_slots : 0;
+    step_in.moe_max_slots = ctx.moe_bank ? ctx.moe_bank->max_slots : 0;
+
+    const ElasticStepPlan pre_step = plan_elastic_shrink_step(step_in, kv_specs, moe_specs);
+    if (pre_step.is_noop) {
         return ElasticVmmResult{
             .mapped_pages = cur_pages,
             .prev_moe_slots = prev_moe,
@@ -233,52 +262,37 @@ ElasticVmmResult ElasticVmmController::shrink(const ElasticVmmContext& ctx, int 
             .oom_clamped = false,
         };
     }
+    const int target = pre_step.clamped_target_pages;
 
     cuda::sync_setup(ctx.stream);
     if (ctx.aux_sync_stream != nullptr) cuda::sync_setup(ctx.aux_sync_stream);
 
-    const bool keep_for_moe =
-        (ctx.moe_bank != nullptr && ctx.moe_bank->is_degraded()) ||
-        (ctx.spill_moe != nullptr && ctx.spill_moe->lent_bytes() > 0);
-    cuda::VmmReservoir* const res = keep_for_moe ? ctx.reservoir : nullptr;
-
-    std::size_t released_kv_bytes = 0;
+    cuda::VmmReservoir* const res = pre_step.keep_reservoir_for_moe ? ctx.reservoir : nullptr;
     for (const KvVmmPlane& p : ctx.kv_planes) {
         if (p.heap == nullptr || p.heap->is_fallback()) continue;
         const std::size_t keep_b = static_cast<std::size_t>(target) * p.page_stride_bytes;
-        released_kv_bytes =
-            vram::sat_add(released_kv_bytes, cuda::vmm_shrink_elastic(*p.heap, keep_b, nullptr, res));
+        (void)cuda::vmm_shrink_elastic(*p.heap, keep_b, nullptr, res);
     }
 
     if (ctx.spill_moe != nullptr && ctx.spill_moe->lent_bytes() > 0) {
-        const std::size_t next_lend =
-            target <= min_pages ? std::size_t{0}
-                                : vram::sat_sub(ctx.spill_moe->lent_bytes(), released_kv_bytes);
-        (void)ctx.spill_moe->set_kv_lend_bytes(next_lend, ctx.stream);
+        (void)ctx.spill_moe->set_kv_lend_bytes(pre_step.next_spill_lent_bytes, ctx.stream);
     }
     if (ctx.moe_bank != nullptr && ctx.moe_bank->is_degraded()) {
-        const std::size_t res_cached = ctx.reservoir ? ctx.reservoir->cached_bytes() : 0;
-        const std::size_t avail =
-            vram::sat_add(vram::usable_bytes_above_floor(-1, ctx.vram_floor_bytes), res_cached);
-        const std::vector<MoePlaneSpec> specs = snapshot_moe_specs(*ctx.moe_bank);
-        int next_slots = plan_moe_regrow_slots(specs, ctx.moe_bank->live_slots,
-                                               ctx.moe_bank->max_slots, avail);
-        if (target <= min_pages && next_slots < ctx.moe_bank->max_slots) {
-            std::size_t free_b = 0;
-            std::size_t total_b = 0;
-            if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess) {
-                constexpr std::size_t k_restore_guard_bytes = std::size_t{256} << 20;
-                const std::size_t restore_avail =
-                    vram::sat_add(vram::sat_sub(free_b, k_restore_guard_bytes), res_cached);
-                next_slots = std::max(
-                    next_slots, plan_moe_regrow_slots(specs, ctx.moe_bank->live_slots,
-                                                      ctx.moe_bank->max_slots, restore_avail));
-            } else {
-                (void)cudaGetLastError();
-            }
+        std::size_t free_b = 0;
+        std::size_t total_b = 0;
+        if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) {
+            (void)cudaGetLastError();
+            free_b = 0;
         }
-        if (next_slots > ctx.moe_bank->live_slots) {
-            (void)ctx.moe_bank->set_slots(next_slots, ctx.stream, ctx.reservoir,
+        ElasticStepInput post_in = step_in;
+        post_in.usable_vram_above_floor_bytes =
+            vram::usable_bytes_above_floor(-1, ctx.vram_floor_bytes);
+        post_in.reservoir_cached_bytes = ctx.reservoir ? ctx.reservoir->cached_bytes() : 0;
+        post_in.raw_free_vram_bytes = free_b;
+        const std::vector<KvPlaneSpec> post_kv = snapshot_kv_specs(ctx.kv_planes);
+        const ElasticStepPlan post_step = plan_elastic_shrink_step(post_in, post_kv, moe_specs);
+        if (post_step.next_moe_slots > ctx.moe_bank->live_slots) {
+            (void)ctx.moe_bank->set_slots(post_step.next_moe_slots, ctx.stream, ctx.reservoir,
                                           ctx.aux_sync_stream);
         }
     }
@@ -319,6 +333,28 @@ models::ElasticCacheState summarize_elastic_cache_state(const MoeCacheBank& bank
         out.max_slots = bank.max_slots;
     }
     return out;
+}
+
+SpillStats summarize_spill_stats(const MoeCacheBank& bank, const models::SpillMoe* spill,
+                                 const gpu::MemoryPlan& plan) noexcept {
+    SpillStats s = spill != nullptr ? spill->stats() : SpillStats{};
+    int elastic = 0;
+    for (const gpu::LayerExpertPlan& lp : plan.expert_layers) {
+        if (lp.is_elastic) ++elastic;
+    }
+    if (spill != nullptr) {
+        s.elastic_layers = std::max(elastic, s.spilled_layers);
+        return s;
+    }
+    if (bank.has_planes()) {
+        s.elastic_layers = std::max(elastic, static_cast<int>(bank.tables.size()));
+        s.spilled_layers = bank.is_degraded() ? static_cast<int>(bank.tables.size()) : 0;
+        s.min_layer_live_slots = bank.live_slots;
+        s.max_layer_slots = bank.max_slots;
+    } else {
+        s.elastic_layers = elastic;
+    }
+    return s;
 }
 
 }  // namespace seppia::model

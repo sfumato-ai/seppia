@@ -92,6 +92,7 @@ struct ModelConfig {
     int kv_lora_rank = 0;
     int qk_rope_head_dim = 0;
     int mla_page_tokens = 0;
+    int max_mtp_depth = 0;
 
     constexpr int gqa() const noexcept { return kv_heads > 0 ? q_heads / kv_heads : 0; }
     constexpr int kv_dim() const noexcept { return kv_heads * head_dim; }
@@ -148,6 +149,7 @@ struct ModelConfig {
             .rope_kind = RopeKind::neox,
             .has_vision = true,
             .has_mtp = true,
+            .max_mtp_depth = 3,
         };
     }
 
@@ -194,6 +196,7 @@ struct ModelConfig {
             .rope_kind = RopeKind::neox,
             .has_vision = true,
             .has_mtp = true,
+            .max_mtp_depth = 3,
         };
     }
 
