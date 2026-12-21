@@ -1252,9 +1252,9 @@ void test_seeded_multiturn_property_fuzz() {
         "", "`", "``", "```", "\\`", "\\\\`", "\n", " ", "中文", "🚀", "\"", "x",
     };
 
-    const auto clean_key = [](std::size_t di, std::size_t turns, bool with_tools, bool with_schema,
-                              bool enable_thinking, bool preserve_thinking) {
-        return (((((di * 5u + (turns - 2u)) * 2u + (with_tools ? 1u : 0u)) * 2u +
+    const auto clean_key = [](std::size_t dialect_idx, std::size_t turns, bool with_tools,
+                              bool with_schema, bool enable_thinking, bool preserve_thinking) {
+        return (((((dialect_idx * 5u + (turns - 2u)) * 2u + (with_tools ? 1u : 0u)) * 2u +
                   (with_schema ? 1u : 0u)) *
                      2u +
                  (enable_thinking ? 1u : 0u)) *
@@ -1265,8 +1265,8 @@ void test_seeded_multiturn_property_fuzz() {
         {"type", "function"},
         {"function", OJson{{"name", "fn"}, {"description", "d"}, {"parameters", OJson{{"type", "object"}}}}}}});
     std::vector<RenderedPrompt> clean_cache(dialects.size() * 5u * 16u);
-    for (std::size_t di = 0; di < dialects.size(); ++di) {
-        const FuzzDialect& d = dialects[di];
+    for (std::size_t dialect_idx = 0; dialect_idx < dialects.size(); ++dialect_idx) {
+        const FuzzDialect& d = dialects[dialect_idx];
         for (std::size_t turns = 2u; turns <= 6u; ++turns) {
             for (bool with_tools : {false, true}) {
                 OJson clean_msgs = OJson::array();
@@ -1307,7 +1307,7 @@ void test_seeded_multiturn_property_fuzz() {
                                 copts.response_json_schema =
                                     R"({"type":"object","properties":{"k":{"type":"string"}}})";
                             }
-                            clean_cache[clean_key(di, turns, with_tools, with_schema,
+                            clean_cache[clean_key(dialect_idx, turns, with_tools, with_schema,
                                                   enable_thinking, preserve_thinking)] =
                                 d.fmt.render(clean_msgs, with_tools ? k_clean_tools : OJson(nullptr),
                                              copts);
@@ -1336,8 +1336,8 @@ void test_seeded_multiturn_property_fuzz() {
             }
             return s;
         };
-        const std::size_t di = iter % dialects.size();
-        const FuzzDialect& d = dialects[di];
+        const std::size_t dialect_idx = iter % dialects.size();
+        const FuzzDialect& d = dialects[dialect_idx];
         const std::size_t turns = 2u + static_cast<std::size_t>(rng() % 5u);
         const bool with_tools = (rng() % 3u) == 0u;
         const bool with_schema = (rng() % 4u) == 0u;
@@ -1395,7 +1395,7 @@ void test_seeded_multiturn_property_fuzz() {
         }
 
         const RenderedPrompt& rp_clean = clean_cache[clean_key(
-            di, turns, with_tools, with_schema, enable_thinking, preserve_thinking)];
+            dialect_idx, turns, with_tools, with_schema, enable_thinking, preserve_thinking)];
         const RenderedPrompt rp_hostile = d.fmt.render(hostile_msgs, hostile_tools, hostile_opts);
         assert_prompt_isolated(d.fmt, rp_clean, rp_hostile);
 

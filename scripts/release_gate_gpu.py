@@ -2463,10 +2463,7 @@ def build_multiarch_l0_plan(
             "--output-on-failure",
         ]
         if host:
-            remote_cmd = " ".join(
-                shlex.quote(x) for x in ctest_args
-            )
-            cmd = ["ssh", host, remote_cmd]
+            cmd = ["ssh", host, shlex.join(ctest_args)]
         else:
             cmd = ctest_args
         plan.append({"arch": arch, "host": host, "build_dir": build_path, "cmd": cmd})

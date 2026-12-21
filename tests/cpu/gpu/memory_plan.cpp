@@ -2023,7 +2023,7 @@ void test_probe_vs_finalize_reserve_vs_pool_ssot() {
     const gpu::HostSnapshot host64 = make_host(64, 48, false);
 
     {
-        test::TempDir tmp("seppia_489_probe_vmm");
+        test::TempDir tmp("seppia_probe_vmm");
         const std::vector<std::byte> dummy_embed(16 * 16 * 2, std::byte{0});
         const safetensors::WriteTensor wt{"model.embed_tokens.weight", weights::Storage::bf16,
                                           {16, 16}, dummy_embed};
@@ -2352,7 +2352,7 @@ void test_probe_vs_finalize_reserve_vs_pool_ssot() {
     }
 
     {
-        test::TempDir tmp("seppia_489_dflash2_parity");
+        test::TempDir tmp("seppia_dflash2_parity");
         const std::filesystem::path df_dir = tmp.child("dflash2");
         std::filesystem::create_directories(df_dir);
         {

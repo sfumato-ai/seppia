@@ -88,7 +88,17 @@ def main(argv: list[str] | None = None) -> int:
             shutil.rmtree(consumer_bld)
 
         subprocess.run(
-            ["cmake", "--install", str(build_dir), "--component", "sdk", "--prefix", str(install_prefix)],
+            [
+                "cmake",
+                "--install",
+                str(build_dir),
+                "--config",
+                "Release",
+                "--component",
+                "sdk",
+                "--prefix",
+                str(install_prefix),
+            ],
             check=True,
         )
 
@@ -117,7 +127,10 @@ def main(argv: list[str] | None = None) -> int:
             ],
             check=True,
         )
-        subprocess.run(["cmake", "--build", str(consumer_bld), "--parallel"], check=True)
+        subprocess.run(
+            ["cmake", "--build", str(consumer_bld), "--config", "Release", "--parallel"],
+            check=True,
+        )
         exe = consumer_bld / ("consumer.exe" if sys.platform == "win32" else "consumer")
         if not exe.is_file():
             exe = consumer_bld / "Release" / ("consumer.exe" if sys.platform == "win32" else "consumer")

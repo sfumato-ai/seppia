@@ -548,7 +548,6 @@ void test_l1_flush_sync_and_moe_restore_invariants() {
     lcfg.prefill_chunk_tokens = 256;
     engine::Loop loop(rt, nullptr, nullptr, lcfg);
 
-    // 1. Large prompt forces VMM grow well beyond init_pages (32 -> ~128+ pages), degrading moe_cache
     std::vector<int32_t> big_prompt(2048);
     for (int i = 0; i < 2048; ++i) big_prompt[static_cast<std::size_t>(i)] = 10 + (i % 900);
     const GenerateStats g1 = loop.generate(Prompt{big_prompt, {}}, 4, Sampling{}, {}, {});
@@ -557,20 +556,17 @@ void test_l1_flush_sync_and_moe_restore_invariants() {
     SEPPIA_TEST_EQ(loop.kv_pool().stats().mapped_pages, rt.mapped_pages());
     SEPPIA_TEST_CHECK(rt.live_moe_slots() < rt.max_moe_slots());
 
-    // 2. /admin/cache/flush {"tier":"l1"} must shrink BOTH KvPool and runtime in lockstep & restore 100% moe_cache
     loop.clear_caches(tier::TierMask::l1_vram);
     SEPPIA_TEST_EQ(loop.kv_pool().stats().mapped_pages, rt.mapped_pages());
     SEPPIA_TEST_EQ(rt.mapped_pages(), 32);
     SEPPIA_TEST_EQ(rt.live_moe_slots(), rt.max_moe_slots());
     loop.kv_pool().verify_invariants();
 
-    // 3. Follow-up large prompt after L1 flush must cleanly re-grow with ZERO illegal page touches
     const GenerateStats g2 = loop.generate(Prompt{big_prompt, {}}, 4, Sampling{}, {}, {});
     SEPPIA_TEST_EQ(g2.generated_tokens, 4);
     SEPPIA_TEST_EQ(rt.illegal_page_touches(), 0);
     SEPPIA_TEST_EQ(loop.kv_pool().stats().mapped_pages, rt.mapped_pages());
 
-    // 4. Short unrelated prompt (prefix miss) after huge prompt must shrink & restore 100% moe_cache
     std::vector<int32_t> short_prompt(64, 777);
     const GenerateStats g3 = loop.generate(Prompt{short_prompt, {}}, 2, Sampling{}, {}, {});
     SEPPIA_TEST_EQ(g3.generated_tokens, 2);
@@ -583,7 +579,6 @@ void test_l1_flush_sync_and_moe_restore_invariants() {
 void test_moe_slot_conservation_policy_math() {
     constexpr std::size_t k_gran = 2 * k_mib;
 
-    // Uniform 40-layer x 2 planes (Qwen4 / Qwen3.5): 256 max slots, 0 fetch scratch
     {
         std::vector<model::MoePlaneSpec> planes;
         planes.reserve(80);
@@ -615,7 +610,6 @@ void test_moe_slot_conservation_policy_math() {
         SEPPIA_TEST_EQ(restored, 256);
     }
 
-    // Heterogeneous 28-layer x 2 planes (NemoChonk): per-plane max_slots + fetch_scratch_slots
     {
         std::vector<model::MoePlaneSpec> planes;
         planes.reserve(56);
@@ -1400,7 +1394,7 @@ void test_three_tier_vram_ram_disk_roundtrip() {
     constexpr std::size_t k_page_blob_bytes = 64u;
     constexpr std::size_t k_one_conv_bytes = (k_base_tokens / 16) * k_page_blob_bytes;
 
-    test::TempDir tmp("issue463_3tier_vmm");
+    test::TempDir tmp("vmm_3tier_roundtrip");
     tier::Fingerprint fp{};
     fp.model_hash = 0x46304630ULL;
     fp.kv_format = kv::Format::fp8;
@@ -1552,7 +1546,7 @@ void test_randomized_vmm_tier_state_machine_property_suite() {
 
     for (const SuiteCase& sc : cases) {
         std::mt19937 rng(sc.seed);
-        test::TempDir tmp("issue463_prop_" + std::to_string(sc.seed));
+        test::TempDir tmp("vmm_prop_" + std::to_string(sc.seed));
         tier::Fingerprint fp{};
         fp.model_hash = 0x46300000ULL ^ sc.seed;
         fp.kv_format = kv::Format::fp8;
@@ -1760,7 +1754,7 @@ void test_randomized_vmm_tier_state_machine_property_suite() {
 
 void test_vision_bg_park_and_shrink_protected_id() {
     {
-        test::TempDir tmp("issue463_vision_bg");
+        test::TempDir tmp("vmm_vision_bg");
         tier::Fingerprint fp{};
         fp.model_hash = 0x46307151ULL;
         fp.kv_format = kv::Format::fp8;

@@ -103,9 +103,10 @@ Json post_ok_checked(httplib::Client& cli, const std::string& path, const Json& 
     return body;
 }
 
-Json post_error_checked(httplib::Client& cli, CheckProto proto, const std::string& path,
+Json post_error_checked(httplib::Client& cli, const std::string& path,
                         const std::string& raw_body, int expected_status,
                         const httplib::Headers& hdrs = {}, std::string_view forbid_canary = {}) {
+    const CheckProto proto = infer_proto(path);
     const auto res = post_raw(cli, path, raw_body, expected_status, hdrs);
     if (!forbid_canary.empty()) {
         SEPPIA_TEST_CHECK(res.body.find(forbid_canary) == std::string::npos);
@@ -334,7 +335,7 @@ void test_tool_choice_and_parallel_tool_calls() {
              chat_req("qwen4-tc", "hi", {{"tool_choice", "required"}}),
              Json{{"model", "qwen4-tc"}, {"messages", base.at("messages")}, {"tools", tools}, {"tool_choice", "bogus"}},
          }) {
-        post_error_checked(qts.cli, CheckProto::openai_chat, "/v1/chat/completions", bad.dump(), 400);
+        post_error_checked(qts.cli, "/v1/chat/completions", bad.dump(), 400);
     }
     {
         serve::ServerOptions opts;
@@ -342,7 +343,7 @@ void test_tool_choice_and_parallel_tool_calls() {
         TestServer ots(make_reply_cfg("qwen4-off", qfmt, ""), qfmt, opts);
         Json r = base;
         r["tool_choice"] = "required";
-        post_error_checked(ots.cli, CheckProto::openai_chat, "/v1/chat/completions", r.dump(), 400);
+        post_error_checked(ots.cli, "/v1/chat/completions", r.dump(), 400);
     }
     {
         const text::ChatFormat ifmt = make_inkling2_test_format();
@@ -455,8 +456,7 @@ void test_responses_and_anthropic_extensions() {
         for (const Json& bad_val : {Json(0), Json(-5), Json(1.5), Json("10")}) {
             Json bad_bt = req;
             bad_bt["thinking"] = {{"type", "enabled"}, {"budget_tokens", bad_val}};
-            post_error_checked(ts.cli, CheckProto::anthropic_messages, "/v1/messages",
-                               bad_bt.dump(), 400);
+            post_error_checked(ts.cli, "/v1/messages", bad_bt.dump(), 400);
         }
         Json huge_bt = req;
         huge_bt["thinking"] = {{"type", "enabled"}, {"budget_tokens", 1e30}};
@@ -1546,8 +1546,7 @@ void test_legacy_completions_and_openrouter_compliance() {
                  Json{{"model", "comp-model"}, {"prompt", "hi"}, {"n", 2}},
                  Json{{"model", "comp-model"}, {"prompt", "hi"}, {"logprobs", 6}},
              }) {
-            post_error_checked(ts.cli, CheckProto::legacy_completions, "/v1/completions",
-                               bad_comp.dump(), 400);
+            post_error_checked(ts.cli, "/v1/completions", bad_comp.dump(), 400);
         }
 
         const auto sres = post_raw(
@@ -1615,13 +1614,11 @@ void test_legacy_completions_and_openrouter_compliance() {
                 {{"type", "text"}, {"text", "d"}, {"cache_control", {{"type", "ephemeral"}}}},
             })}},
         });
-        post_error_checked(ts.cli, CheckProto::anthropic_messages, "/v1/messages",
-                           too_many.dump(), 400);
+        post_error_checked(ts.cli, "/v1/messages", too_many.dump(), 400);
 
         Json bad_type = anth_cc;
         bad_type["system"][0]["cache_control"]["type"] = "persistent";
-        post_error_checked(ts.cli, CheckProto::anthropic_messages, "/v1/messages",
-                           bad_type.dump(), 400);
+        post_error_checked(ts.cli, "/v1/messages", bad_type.dump(), 400);
     }
 
     {
@@ -1638,7 +1635,7 @@ void test_legacy_completions_and_openrouter_compliance() {
         constexpr std::string_view k_canary = "SECRET_ZDR_CANARY";
         post_ok_checked(ts.cli, "/v1/chat/completions", chat_req("zdr-model", k_canary));
         post_error_checked(
-            ts.cli, CheckProto::openai_chat, "/v1/chat/completions",
+            ts.cli, "/v1/chat/completions",
             chat_req("zdr-model", k_canary, {{"temperature", 9.9}}).dump(), 400, {}, k_canary);
         for (const char* ep : {"/v1/logs", "/v1/stats/history", "/metrics"}) {
             const auto res = get_raw(ts.cli, ep, 200);
@@ -2631,7 +2628,7 @@ void test_openapi_spec_endpoint() {
         check_openai_error(get_json(ts.cli, "/v1/models", 401), "authentication_error", 401);
         const Json models_ok = get_json(ts.cli, "/v1/models", 200, {{"Authorization", "Bearer api-secret"}});
         SEPPIA_TEST_EQ(models_ok.at("object").get<std::string>(), "list");
-        post_error_checked(ts.cli, CheckProto::generic, "/openapi.json", "{}", 405);
+        post_error_checked(ts.cli, "/openapi.json", "{}", 405);
 
         httplib::Client admin_cli("127.0.0.1", ts.server.admin_port());
         admin_cli.set_read_timeout(5, 0);

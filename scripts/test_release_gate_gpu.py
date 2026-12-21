@@ -1582,7 +1582,7 @@ class ReleaseGateGpuTests(unittest.TestCase):
         plan, errs = gate.build_multiarch_l0_plan(
             {
                 "sm_89": "build/sm89",
-                "sm_86": "3090:/media/zuppif/Cancro/build/sm86",
+                "sm_86": "gpu-sm86:/opt/seppia/build/sm86",
                 "sm_120": "build/sm120",
             },
             require_base=True,
@@ -1590,7 +1590,7 @@ class ReleaseGateGpuTests(unittest.TestCase):
         self.assertEqual(errs, [])
         self.assertEqual([p["arch"] for p in plan], ["sm_89", "sm_86", "sm_120"])
         self.assertIsNone(plan[0]["host"])
-        self.assertEqual(plan[1]["host"], "3090")
+        self.assertEqual(plan[1]["host"], "gpu-sm86")
         self.assertEqual(plan[1]["cmd"][0], "ssh")
         self.assertIn("-L l0", plan[1]["cmd"][2])
 

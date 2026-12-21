@@ -308,8 +308,8 @@ void run_cublaslt_sweep(const GpuContext& ctx, Rng& rng, bool fast) {
 
     perf::state().reset();
     const std::size_t bf16_count = fast ? 4u : k_bf16_shapes.size();
-    for (std::size_t si = 0; si < bf16_count; ++si) {
-        const GemmShape& s = k_bf16_shapes[si];
+    for (std::size_t shape_idx = 0; shape_idx < bf16_count; ++shape_idx) {
+        const GemmShape& s = k_bf16_shapes[shape_idx];
         if (s.y_f32) y_f32.poison_nan(ctx.stream.get());
         else y_bf16.poison_nan(ctx.stream.get());
         blas::bf16_gemm(x_bf16.get(), s.k, w_bf16.get(), s.k,
@@ -354,8 +354,8 @@ void run_cublaslt_sweep(const GpuContext& ctx, Rng& rng, bool fast) {
         DeviceArray<uint8_t> x_fp8(x_fp8_h);
         DeviceArray<uint8_t> w_fp8(w_fp8_h);
         const std::size_t q_count = fast ? 1u : k_quant_gemm_shapes.size();
-        for (std::size_t si = 0; si < q_count; ++si) {
-            const GemmShape& s = k_quant_gemm_shapes[si];
+        for (std::size_t shape_idx = 0; shape_idx < q_count; ++shape_idx) {
+            const GemmShape& s = k_quant_gemm_shapes[shape_idx];
             y_bf16.poison_nan(ctx.stream.get());
             const bool ok = blas::fp8_gemm(x_fp8.get(), s.k, w_fp8.get(), s.k, y_bf16.get(), s.n,
                                            false, s.m, s.n, s.k, true, ws.get(), ws.bytes(),
@@ -388,8 +388,8 @@ void run_cublaslt_sweep(const GpuContext& ctx, Rng& rng, bool fast) {
         DeviceArray<int8_t> w_i8(w_i8_h);
         DeviceArray<int32_t> y_i32(max_qy);
         const std::size_t q_count = fast ? 1u : k_quant_gemm_shapes.size();
-        for (std::size_t si = 0; si < q_count; ++si) {
-            const GemmShape& s = k_quant_gemm_shapes[si];
+        for (std::size_t shape_idx = 0; shape_idx < q_count; ++shape_idx) {
+            const GemmShape& s = k_quant_gemm_shapes[shape_idx];
             y_i32.poison(0xFF, ctx.stream.get());
             const bool ok = blas::int8_gemm(x_i8.get(), s.k, w_i8.get(), s.k, y_i32.get(), s.n,
                                             s.m, s.n, s.k, ws.get(), ws.bytes(), ctx.stream.get(),

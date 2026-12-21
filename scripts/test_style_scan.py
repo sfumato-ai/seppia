@@ -264,11 +264,14 @@ def make_repo(root: Path, layout: str) -> Path:
         (root / "tests" / "cpu" / "t_pt.cpp").write_text("pthread_create(nullptr, nullptr, nullptr, nullptr);\n", encoding="utf-8")
         (root / "tests" / "cpu" / "t_srv.cpp").write_text("serve::Server s;\n", encoding="utf-8")
         (root / "tests" / "l0" / "t_gpu.cpp").write_text('bool f = (arg == "--fast");\n', encoding="utf-8")
+        (root / "tests" / "l0" / "t_gpu_comment.cpp").write_text('// mentions "--fast" only in comment\n', encoding="utf-8")
         (root / "CMakeLists.txt").write_text(
+            "# leading comment line\n"
             "seppia_add_test(cpu t_thr tests/cpu/t_thr.cpp)\n"
             "seppia_add_test(cpu t_pt tests/cpu/t_pt.cpp)\n"
             "seppia_add_test(cpu t_srv tests/cpu/t_srv.cpp)\n"
             "seppia_add_test(l0 t_gpu tests/l0/t_gpu.cpp)\n"
+            "seppia_add_test(l0 t_gpu_comment tests/l0/t_gpu_comment.cpp)\n"
             'set_tests_properties(t_thr t_pt t_srv PROPERTIES LABELS "cpu;mt")\n'
             'set_tests_properties(t_gpu PROPERTIES LABELS "l0;sanitizer_fast")\n',
             encoding="utf-8",
@@ -290,6 +293,7 @@ def make_repo(root: Path, layout: str) -> Path:
         (root / "tests" / "l0").mkdir(parents=True, exist_ok=True)
         (root / "tests" / "l0" / "t_gpu.cpp").write_text('bool f = (arg == "--fast");\n', encoding="utf-8")
         (root / "CMakeLists.txt").write_text(
+            "# a long leading comment to verify line numbers survive comment stripping\n"
             "seppia_add_test(l0 t_gpu tests/l0/t_gpu.cpp)\n",
             encoding="utf-8",
         )
@@ -339,7 +343,17 @@ def main() -> int:
             rc, out = run_gate(repo, ("--strict", "--json", "{json}"), json_path)
             report = json.loads(json_path.read_text(encoding="utf-8")) if json_path.is_file() else {}
             got = report.get("rule_counts", {}).get(rule, 0)
-            ok = rc == 1 and got == expected_hits
+            line_ok = True
+            if cid == "ctest-missing-sfast-count":
+                hits = [
+                    h
+                    for sl in report.get("slices", {}).values()
+                    for f in sl
+                    for h in f.get("hits", [])
+                    if h.get("rule") == rule
+                ]
+                line_ok = len(hits) == 1 and hits[0].get("line") == 2
+            ok = rc == 1 and got == expected_hits and line_ok
             print(f"{'PASS' if ok else 'FAIL'} {cid}: rc={rc} {rule}={got} expected={expected_hits}")
             if not ok:
                 failures += 1

@@ -721,10 +721,10 @@ def check_ctest_labels(root: Path, pfx: str, changed: set[str] | None) -> list[t
             src_text = src_path.read_text(encoding="utf-8", errors="replace")
         except OSError:
             continue
-        line_no = cmake_raw.count("\n", 0, m.start()) + 1
+        line_no = cmake_text.count("\n", 0, m.start()) + 1
         labs = labels_by_test.get(name, {label})
+        code_only = "\n".join(re.sub(r"//.*", "", ln) for ln in src_text.splitlines())
         if label == "cpu":
-            code_only = "\n".join(re.sub(r"//.*", "", ln) for ln in src_text.splitlines())
             mt_m = MT_TEST_RE.search(code_only)
             if mt_m and "mt" not in labs:
                 out.append((
@@ -736,7 +736,7 @@ def check_ctest_labels(root: Path, pfx: str, changed: set[str] | None) -> list[t
                     },
                 ))
         elif label == "l0":
-            if '"--fast"' in src_text and "sanitizer_fast" not in labs:
+            if '"--fast"' in code_only and "sanitizer_fast" not in labs:
                 out.append((
                     cmake_rel,
                     {

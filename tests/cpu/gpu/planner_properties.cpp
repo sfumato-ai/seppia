@@ -199,7 +199,7 @@ void audit_elastic_full_spread_and_post_1m_residency(AuditReport& r) {
     auto& b_spread = r.bucket("A1_472_elastic_spreads_all_40_layers");
     auto& b_res = r.bucket("A1_471_post_1m_residency_ge_60pct");
     auto& b_ram_mono = r.bucket("A1_elastic_spread_monotonic_in_ram");
-    auto& b_kv_starve = r.bucket("A1_463_host_ram_kv_anti_starvation");
+    auto& b_kv_starve = r.bucket("host_ram_kv_anti_starvation");
     auto& b_pool = r.bucket("A1_tight_22g_batch3_pool_protection");
     auto& b_fp8_4090 = r.bucket("A1_dense_fp8_repack_24g_4090");
 
@@ -664,10 +664,10 @@ void audit_wddm_profile_dual_gpu_and_outliers(AuditReport& r) {
 }
 
 void audit_arch_wddm_multigpu_and_ckpt_ladder(AuditReport& r) {
-    auto& b_arch = r.bucket("A1_v26_sm80_sm87_16g_12g_sm121_matrix");
-    auto& b_wddm4 = r.bucket("A1_v26_wddm_4bracket_and_uma_vmm_off");
-    auto& b_mgpu = r.bucket("A1_v26_multigpu_n2_n4_peer_matrix");
-    auto& b_ckpt = r.bucket("A1_v26_475_single_slot_ckpt_ladder");
+    auto& b_arch = r.bucket("sm80_sm87_16g_12g_sm121_matrix");
+    auto& b_wddm4 = r.bucket("wddm_4bracket_and_uma_vmm_off");
+    auto& b_mgpu = r.bucket("multigpu_n2_n4_peer_matrix");
+    auto& b_ckpt = r.bucket("single_slot_ckpt_ladder");
 
     const ModelFixture q4 = make_qwen4_iq4xs();
     const ModelFixture nc = make_nemochonk_q4kxl();
@@ -870,11 +870,11 @@ void audit_arch_wddm_multigpu_and_ckpt_ladder(AuditReport& r) {
 }
 
 void audit_conservation_and_monotonicity_sweep(AuditReport& r) {
-    auto& b_cons = r.bucket("A1_489_50k_exact_conservation");
-    auto& b_cap_mono = r.bucket("A1_489_50k_cap_monotonicity");
-    auto& b_res_mono = r.bucket("A1_489_50k_reserve_monotonicity");
-    auto& b_os_inv = r.bucket("A1_489_50k_physical_os_invariants");
-    auto& b_plan_live = r.bucket("A1_489_plan_memory_os_and_cap_sweep");
+    auto& b_cons = r.bucket("50k_exact_conservation");
+    auto& b_cap_mono = r.bucket("50k_cap_monotonicity");
+    auto& b_res_mono = r.bucket("50k_reserve_monotonicity");
+    auto& b_os_inv = r.bucket("50k_physical_os_invariants");
+    auto& b_plan_live = r.bucket("plan_memory_os_and_cap_sweep");
 
     struct OsMode {
         const char* name;
