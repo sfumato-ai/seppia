@@ -1851,6 +1851,11 @@ void test_stats_history_metrics_and_router_concurrent_stress() {
     ropts.ram_park_budget_bytes = std::size_t{2} << 30;
     ropts.ram_floor_bytes = 0;
     ropts.mem_avail_fn = [] { return std::size_t{16} << 30; };
+    if (!os::supports_vmm_ram_parking()) {
+        SEPPIA_TEST_THROWS((void)serve::ModelRouter({spec}, ropts, factory),
+                           std::invalid_argument);
+        return;
+    }
     serve::ModelRouter router({spec}, ropts, factory);
     SEPPIA_TEST_CHECK(router.load("conc-router-m1").ok());
 
