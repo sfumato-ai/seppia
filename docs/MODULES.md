@@ -51,7 +51,7 @@ seppia (single CLI binary: src/cli)
                           └── seppia_core_host              [CUDA-free leaf: zero include/seppia/ deps]
 ```
 
-**CPU-only build (`SEPPIA_ENABLE_CUDA=OFF`, preset `cpu-tests`):** builds every CUDA-free library (`seppia_core_host`, `seppia_edit_host`, `seppia_weights`, `seppia_gpu_host`, `seppia_tier_host`, `seppia_lora_host`, `seppia_models_common_host`, `seppia_model_{inkling2,qwen35,qwen4,deepseek,nemochonk}_host`, `seppia_models_registry_host`, `seppia_text`, `seppia_image`, `seppia_engine_host`, `seppia_serve`) and all pure-CPU `tests/cpu/*.cpp` + `tests/fuzz/fuzz_corpus_replay.cpp` targets with zero `#ifdef SEPPIA_ENABLE_CUDA` hacks and zero CUDA headers. Each test links ONLY the library it tests.
+**CPU-only build (`SEPPIA_ENABLE_CUDA=OFF`, preset `cpu-tests`):** builds every CUDA-free library (`seppia_core_host`, `seppia_edit_host`, `seppia_weights`, `seppia_gpu_host`, `seppia_tier_host`, `seppia_lora_host`, `seppia_models_common_host`, `seppia_model_{inkling2,qwen35,qwen4,deepseek,nemochonk}_host`, `seppia_models_registry_host`, `seppia_text`, `seppia_image`, `seppia_engine_host`, `seppia_serve`) and all pure-CPU `tests/cpu/<domain>/*.cpp` + `tests/fuzz/fuzz_corpus_replay.cpp` targets with zero `#ifdef SEPPIA_ENABLE_CUDA` hacks and zero CUDA headers. Each test links ONLY the library it tests.
 
 ---
 
@@ -160,15 +160,14 @@ Every kernel header exposes a `Workspace` struct + CPU-callable `WorkspaceBytes 
 
 ---
 
-## 4. Test Layout (`tests/<tier>/<target>_<name>.cpp`, Target-Scoped Linking)
+## 4. Test Layout (`tests/common/`, `tests/cpu/<domain>/<name>.cpp`, `tests/l0/`, `tests/l1/`, `tests/fuzz/`, Target-Scoped Linking)
 
-Tiny helper-only library `seppia_test_support` (assertion macros + timing, no `main()` — every test TU defines `int main()`) links per test. All GPU tests (`l0` & `l1`) set `RESOURCE_LOCK gpu` and `SKIP_RETURN_CODE 77` (skip cleanly on GPU-less hosts or when `SEPPIA_MODEL_PATH` is unset); `-fno-fast-math -ffp-contract=off` is scoped strictly to L0 oracle TUs; `scripts/check_cuda_sanitizers.py` auto-discovers all `-L l0` tests via CTest for `memcheck`/`synccheck`/`racecheck`/`initcheck`. Total registered tests in [CMakeLists.txt](../CMakeLists.txt): **73** (**41 `cpu`** [38 pure CPU-only + 3 CUDA-enabled], **25 `l0`**, **7 `l1`**).
+Tiny helper-only library `seppia_test_support` (assertion macros + timing + shared fixtures in `tests/common/`, no `main()` — every test TU defines `int main()`) links per test. All GPU tests (`l0` & `l1`) set `RESOURCE_LOCK gpu` and `SKIP_RETURN_CODE 77` (skip cleanly on GPU-less hosts or when `SEPPIA_MODEL_PATH` is unset); `-fno-fast-math -ffp-contract=off` is scoped strictly to L0 oracle TUs; `scripts/check_cuda_sanitizers.py` auto-discovers all `-L l0` tests via CTest for `memcheck`/`synccheck`/`racecheck`/`initcheck`.
 
-- **`tests/cpu/` & `tests/fuzz/`** (`ctest -L cpu`, 41 tests = 38 CPU-only + 3 CUDA-enabled):
-  `core_parse_math`, `core_safetensors`, `core_gguf`, `core_layout_pack`, `core_os_memory`, `weights_policy`, `gpu_profile`, `kv_math`, `tier_host`, `draft_suffix`, `disk_tier`, `edit_parser`, `model_name_map`, `model_nvfp4_reorder`, `qcache`, `models_registry`, `models_lora`, `models_qwen4`, `models_logprob_capture`, `models_dflash2`, `text_pyjson`, `text_tokenizer`, `text_stream`, `text_grammar`, `image_decode`, `engine_options`, `cli_sampling_defaults`, `engine_scheduler`, `engine_session`, `serve_stats_http`, `serve_openai_spec`, `serve_http_torture`, `concurrency`, `stack_headroom`, `fuzz_corpus_replay`, `bench_suite`, `cli_ppl`, `cli_hud` (plus CUDA-enabled `core_cuda_memory`, `tier_auto_pin_note`, `nn_ctx`).
-- **`tests/l0/`** (`ctest -L l0`, 25 tests, GPU synthetic + FP64 oracles + bit-lock hashes + `check_cuda_sanitizers.py`):
-  `models_logprob_capture_gpu`, `tier_disk_pinned`, `nn_primitives`, `models_lora_fold`, `kernels_dense_gemv`, `kernels_moe_experts`, `kernels_moe_lora`, `kernels_moe_cache`, `kernels_attn_decode`, `kernels_attn_lb`, `kernels_attn_seal`, `kernels_attn_prefill`, `kernels_gqa_qsa`, `kernels_head_sample`, `kernels_pruned_unembed`, `kernels_pdl_graph`, `kernels_fuzz`, `dflash2_kernels`, `kernels_draft_block`, `kernels_vision_vit`, `kernels_qwen4_vision`, `kernels_bitlock`, `residency_and_graph_parity`, `kernels_gdn`, `kernels_exl3`.
-- **`tests/l1/`** (`ctest -L l1`, 7 tests, GPU + model weights):
+- **`tests/common/`**: shared test fixtures and helpers (`test_support.h`, `gpu_support.h`, `plan_fixtures.h`, `gguf_writer.h`, `pack_v3_writer.h`, `tq_tables.h`, `test_chat_format.h`, `serve_fixture.h`, `{inkling2,nemochonk,qwen4}_chat_fixture.h`).
+- **`tests/cpu/<domain>/` & `tests/fuzz/`** (`ctest -L cpu`): organized into 12 1-level domain subfolders matching `src/` (`core/`, `weights/`, `gpu/`, `nn/`, `models/`, `spec/`, `engine/`, `tier/`, `text/`, `image/`, `serve/`, `cli/`, plus `tests/fuzz/fuzz_corpus_replay.cpp`).
+- **`tests/l0/`** (`ctest -L l0`, GPU synthetic + FP64 oracles + bit-lock hashes + `check_cuda_sanitizers.py`).
+- **`tests/l1/`** (`ctest -L l1`, GPU + model weights):
   `model_contract`, `model_layer`, `model_reuse`, `model_decode_graph` (eager vs graphed bit-identity via `Options::use_cuda_graphs`), `model_prefill`, `model_drafter`, `model_vision`.
 
 ---

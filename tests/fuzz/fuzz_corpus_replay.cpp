@@ -8,7 +8,7 @@
 #include "text/grammar.h"
 #include "text/pyjson.h"
 #include "inkling2_chat_fixture.h"
-#include "serve_test_helpers.h"
+#include "serve_fixture.h"
 #include "test_support.h"
 
 #include <httplib.h>

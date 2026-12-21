@@ -5,7 +5,7 @@
 #include "serve/metrics.h"
 #include "serve/history.h"
 #include "serve/telemetry.h"
-#include "serve_test_helpers.h"
+#include "serve_fixture.h"
 #include "test_support.h"
 
 #include <httplib.h>

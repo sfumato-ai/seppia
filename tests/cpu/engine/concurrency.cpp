@@ -23,7 +23,7 @@
 #include "serve/metrics.h"
 #include "serve/router.h"
 #include "serve/telemetry.h"
-#include "serve_test_helpers.h"
+#include "serve_fixture.h"
 #include "test_support.h"
 #include "text/grammar.h"
 #include "text/tokenizer.h"

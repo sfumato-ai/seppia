@@ -10,7 +10,7 @@
 #include "seppia/tier.h"
 #include "serve/http.h"
 #include "serve/router.h"
-#include "serve_test_helpers.h"
+#include "serve_fixture.h"
 #include "test_support.h"
 #include "tier/disk.h"
 

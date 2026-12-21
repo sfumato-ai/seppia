@@ -47,7 +47,7 @@ def collect_model_and_test_files(root: Path, family: str) -> set[str]:
         for p in fam_dir.rglob("*"):
             if p.is_file():
                 found.add(p.relative_to(root).as_posix())
-    cpu_test = root / "tests" / "cpu" / f"models_{family}.cpp"
+    cpu_test = root / "tests" / "cpu" / "models" / f"{family}.cpp"
     if cpu_test.is_file():
         found.add(cpu_test.relative_to(root).as_posix())
     return found
@@ -105,7 +105,7 @@ def assert_template_invariants(root: Path, family: str, is_moe: bool) -> None:
     assert "const float* decode_logits(int32_t token_id, int pos_tokens) override;" in internal_h
     prompt_cpp = (fam_dir / "prompt.cpp").read_text(encoding="utf-8")
     assert "text::ChatDialect d{};" in prompt_cpp, f"{family}: avoid -Wmissing-field-initializers on ChatDialect"
-    cpu_test = (root / "tests" / "cpu" / f"models_{family}.cpp").read_text(encoding="utf-8")
+    cpu_test = (root / "tests" / "cpu" / "models" / f"{family}.cpp").read_text(encoding="utf-8")
     assert f'seppia::test::run("models_{family}"' in cpu_test
     if is_moe:
         load_host = (fam_dir / "load_host.cpp").read_text(encoding="utf-8")
@@ -133,7 +133,7 @@ def test_scaffold_combinations_and_linters() -> None:
                 "src/models/acme/load.cpp",
                 "src/models/acme/state.cpp",
                 "src/models/acme/forward.cpp",
-                "tests/cpu/models_acme.cpp",
+                "tests/cpu/models/acme.cpp",
             },
         ),
         (
@@ -164,7 +164,7 @@ def test_scaffold_combinations_and_linters() -> None:
                 "src/models/helios/spec.cpp",
                 "src/models/helios/vision.h",
                 "src/models/helios/vision.cpp",
-                "tests/cpu/models_helios.cpp",
+                "tests/cpu/models/helios.cpp",
             },
         ),
         (
@@ -191,7 +191,7 @@ def test_scaffold_combinations_and_linters() -> None:
                 "src/models/orion/dspark/load.cpp",
                 "src/models/orion/dspark/forward.cpp",
                 "src/models/orion/spec.cpp",
-                "tests/cpu/models_orion.cpp",
+                "tests/cpu/models/orion.cpp",
             },
         ),
         (
@@ -215,7 +215,7 @@ def test_scaffold_combinations_and_linters() -> None:
                 "src/models/vega/spec.cpp",
                 "src/models/vega/vision.h",
                 "src/models/vega/vision.cpp",
-                "tests/cpu/models_vega.cpp",
+                "tests/cpu/models/vega.cpp",
             },
         ),
     ]

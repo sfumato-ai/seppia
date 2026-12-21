@@ -11,7 +11,7 @@
 #include "models/common/spec/round.h"
 #include "models/deepseek/probe.h"
 #include "serve/http.h"
-#include "serve_test_helpers.h"
+#include "serve_fixture.h"
 #include "test_support.h"
 
 #include <httplib.h>

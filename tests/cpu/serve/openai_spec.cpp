@@ -8,7 +8,7 @@
 #include "serve/openai.h"
 #include "serve/protocol.h"
 #include "serve/telemetry.h"
-#include "serve_test_helpers.h"
+#include "serve_fixture.h"
 #include "test_support.h"
 #include "text/chat.h"
 #include "text/grammar.h"

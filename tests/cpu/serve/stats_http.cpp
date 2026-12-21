@@ -5,7 +5,7 @@
 #include "serve/auth.h"
 #include "serve/http.h"
 #include "serve/protocol.h"
-#include "serve_test_helpers.h"
+#include "serve_fixture.h"
 #include "test_support.h"
 #include "text/chat.h"
 

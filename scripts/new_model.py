@@ -699,7 +699,7 @@ def plan_files(spec: ScaffoldSpec) -> dict[str, str]:
     if spec.vision:
         files[f"{base}/vision.h"] = _vision_h(spec)
         files[f"{base}/vision.cpp"] = _vision_cpp(spec)
-    files[f"tests/cpu/models_{f}.cpp"] = _cpu_test_cpp(spec)
+    files[f"tests/cpu/models/{f}.cpp"] = _cpu_test_cpp(spec)
     return dict(sorted(files.items()))
 
 
@@ -785,7 +785,7 @@ def format_registration_snippets(spec: ScaffoldSpec) -> str:
         "   )",
         f"   # Also add seppia_model_{f} to seppia_engine_cuda (PUBLIC).",
         "",
-        f"   seppia_add_test(cpu models_{f} tests/cpu/models_{f}.cpp seppia_model_{f}_host seppia_models_common_host seppia_gpu_host)",
+        f"   seppia_add_test(cpu models_{f} tests/cpu/models/{f}.cpp seppia_model_{f}_host seppia_models_common_host seppia_gpu_host)",
     ])
 
 

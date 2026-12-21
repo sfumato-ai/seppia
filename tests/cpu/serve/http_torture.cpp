@@ -2,7 +2,7 @@
 #include "engine/fake.h"
 #include "serve/http.h"
 #include "inkling2_chat_fixture.h"
-#include "serve_test_helpers.h"
+#include "serve_fixture.h"
 #include "test_support.h"
 
 #include <httplib.h>
