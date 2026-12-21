@@ -804,7 +804,7 @@ int main() {
                 "The quick brown fox jumps over the lazy dog.\n\t  1234567890 caf\xC3\xA9!";
             const std::vector<int32_t> ref_ids = hf_tok.encode(sample, false);
             for (int t = 0; t < k_threads; ++t) {
-                threads.emplace_back([&, t] {
+                threads.emplace_back([&] {
                     try {
                         gate.arrive_and_wait();
                         for (int i = 0; i < 60; ++i) {

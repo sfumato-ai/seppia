@@ -592,6 +592,11 @@ void test_admin_sleep_wake_under_traffic() {
     ropts.ram_park_budget_bytes = std::size_t{2} << 30;
     ropts.ram_floor_bytes = 0;
     ropts.mem_avail_fn = [] { return std::size_t{16} << 30; };
+    if (!os::supports_vmm_ram_parking()) {
+        SEPPIA_TEST_THROWS((void)serve::ModelRouter({spec}, ropts, factory),
+                           std::invalid_argument);
+        return;
+    }
     serve::ModelRouter router({spec}, ropts, factory);
     SEPPIA_TEST_CHECK(router.load("sleep-m1").ok());
     SEPPIA_TEST_CHECK(engine_ptr != nullptr);
