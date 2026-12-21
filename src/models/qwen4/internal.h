@@ -24,6 +24,7 @@
 #include "models/common/spill_moe.h"
 #include "models/qwen4/arch.h"
 #include "models/qwen4/kernels.h"
+#include "models/qwen4/kernels/ple_tree.h"
 #include "models/qwen4/ple.h"
 #include "models/common/vision/vit_merger.h"
 #include "nn/ctx.h"
@@ -54,7 +55,6 @@ namespace seppia::models::qwen4 {
 
 inline constexpr int k_kv_grow_init_tokens = 16384;
 inline constexpr int k_kv_grow_step_tokens = 8192;
-inline constexpr int k_qwen4_max_tree_nodes = 8;
 inline constexpr int k_max_checkpoint_slots = 32;
 inline constexpr int k_max_total_slots = k_max_active_slots + k_max_checkpoint_slots;
 inline constexpr int k_max_prefill_chunk_tokens = 16384;

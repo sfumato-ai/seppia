@@ -2522,7 +2522,6 @@ bool test_gqa_paged_tree_64_and_compact(GpuContext& ctx, Rng& rng) {
     const std::size_t kv_tok = static_cast<std::size_t>(k_kv_heads) * k_d;
     const std::size_t q_tok = static_cast<std::size_t>(k_q_heads) * k_d;
 
-    // 1. Paged tree decode across C x N <= 128 and all 4 KV formats (bit-31/32/47/63 + NaN scratch + memcmp==0 vs m=1)
     for (kv::Format fmt :
          {kv::Format::bf16, kv::Format::fp8, kv::Format::int8, kv::Format::seal4}) {
         const std::vector<std::pair<int, int>> cfgs =
@@ -2657,7 +2656,6 @@ bool test_gqa_paged_tree_64_and_compact(GpuContext& ctx, Rng& rng) {
             const auto got_s1 = d_out_s1.download();
             for (float v : got_sp) ok &= std::isfinite(v);
 
-            // Check memcmp == 0 on node N-1 of slot C-1 vs plain m=1 paged decode (splits=1)
             const int b = C - 1;
             const int mi = N - 1;
             std::vector<int> anc;
@@ -2763,7 +2761,6 @@ bool test_gqa_paged_tree_64_and_compact(GpuContext& ctx, Rng& rng) {
             }
             ok &= m1_eq;
 
-            // Check SlotTreeCommit compaction with strictly-increasing DFS paths (incl. path[i] in [32..63], count = 64)
             if (C == 2 && N == 64 && !kv::is_sealed(fmt)) {
                 std::vector<kernels::SlotTreeCommit> h_com(2);
                 h_com[0].count = 33;
@@ -2789,7 +2786,6 @@ bool test_gqa_paged_tree_64_and_compact(GpuContext& ctx, Rng& rng) {
                 cmp_args.shape = shape;
                 attn::gqa_compact_kv_slots(cmp_args, ctx.stream.get());
                 ctx.sync();
-                // Verify by running decode at pos0 + 32 on slot 0 against reordered KV
                 const int c0_cnt = h_com[0].count;
                 std::vector<uint16_t> rk0(static_cast<std::size_t>(pos0 + c0_cnt) * kv_tok);
                 std::vector<uint16_t> rv0(static_cast<std::size_t>(pos0 + c0_cnt) * kv_tok);
@@ -2841,7 +2837,6 @@ bool test_gqa_paged_tree_64_and_compact(GpuContext& ctx, Rng& rng) {
         }
     }
 
-    // 2. Linear m_group-tiled gqa_decode_paged_dense_m_kernel (C=2, N=32 -> max_rows=64)
     {
         constexpr int C = 2;
         constexpr int N = 32;

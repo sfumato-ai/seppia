@@ -1671,8 +1671,7 @@ bool gqa_decode_paged(const GqaDecodePaged& args, Stream stream) {
     const float scale_log2e = scale * k_log2e;
     const int gqa = a.shape.gqa();
     const int q_groups = math::ceil_div(gqa, 8);
-    const int max_slot_m_bound = std::max(1, a.max_rows - (a.bucket_slots - 1));
-    const int m_groups = math::ceil_div(max_slot_m_bound, k_dm_nw);
+    const int m_groups = math::ceil_div(a.max_rows, k_dm_nw);
     const bool use_dense_slot =
         (a.slot_trees == nullptr) && (a.selected_blocks == nullptr || a.top_blocks <= 0) &&
         a.bucket_slots > 0 && a.max_rows > a.bucket_slots &&

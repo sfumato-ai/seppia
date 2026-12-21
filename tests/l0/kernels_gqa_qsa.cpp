@@ -2729,7 +2729,6 @@ void test_gqa_head_dim_128_and_swa(const GpuContext& gpu, uint64_t seed) {
         return out;
     };
 
-    // 1. Dense HeadDim=128, gqa=16, gate_row_stride=8704 across bf16/fp8/int8/seal4/seal2.
     for (kv::Format fmt :
          {kv::Format::bf16, kv::Format::fp8, kv::Format::int8, kv::Format::seal4,
           kv::Format::seal2}) {
@@ -2836,7 +2835,6 @@ void test_gqa_head_dim_128_and_swa(const GpuContext& gpu, uint64_t seed) {
                     std::string(kv::name_of(fmt)).c_str());
     }
 
-    // 2. SWA-2048 contract: linear prefill (M=16 staged & full), BF16 solo M=1 ring, staged M=8.
     constexpr int k_win = 2048;
     constexpr int k_long_ctx = 4112;
     const auto k_long = randn_bf16(rng, static_cast<std::size_t>(k_long_ctx) * k_hkv2 * k_d128, 0.4);
@@ -2848,7 +2846,6 @@ void test_gqa_head_dim_128_and_swa(const GpuContext& gpu, uint64_t seed) {
     const auto q_long_bf = to_bf16(q_long);
     const auto gate_long_bf = to_bf16(gate_long);
 
-    // 2a. GqaPrefill linear SWA on full 2300-token chunk (spans window boundary 2048).
     {
         constexpr int k_pf_n = 2300;
         DeviceArray<uint16_t> d_k(std::vector<uint16_t>(
@@ -2891,7 +2888,6 @@ void test_gqa_head_dim_128_and_swa(const GpuContext& gpu, uint64_t seed) {
         }
     }
 
-    // 2b. Solo M=1 direct ring-modulo at pos=2047, 2048, 4096 + staged M=8 & M=16 linear verify at pos=4096.
     for (int pos : {2047, 2048, 4096}) {
         const int ctx = pos + 1;
         std::vector<uint16_t> ring_k(static_cast<std::size_t>(k_win) * k_hkv2 * k_d128, 0u);
@@ -2946,7 +2942,6 @@ void test_gqa_head_dim_128_and_swa(const GpuContext& gpu, uint64_t seed) {
         check_gqa_accuracy(kv::Format::bf16, rel_l2(got, ref), cosine(got, ref));
     }
 
-    // Staged linear M=8 (GqaDecode) & M=16 (GqaPrefill) at pos=4096.
     for (int m_ver : {8, 16}) {
         constexpr int k_pos0 = 4096;
         constexpr int k_prefix = k_win - 1;
@@ -3017,7 +3012,6 @@ void test_gqa_head_dim_128_and_swa(const GpuContext& gpu, uint64_t seed) {
         check_gqa_accuracy(kv::Format::bf16, rel_l2(got, ref), cosine(got, ref));
     }
 
-    // 3. GqaDecodePaged direct per-slot SWA ring (block_tables=nullptr, C=16 & C=4 with M=4/slot).
     for (int m_per_slot : {1, 4}) {
         const int n_slots = (m_per_slot == 1) ? 16 : 4;
         const int max_rows = n_slots * m_per_slot;
@@ -3372,7 +3366,6 @@ void test_gqa_tree_64_and_linear_m64(GpuContext& gpu) {
                                       gpu.stream.get());
                 }
 
-                // Run tree with splits=1 too so both tree and m=1 use identical split count (strict memcmp==0).
                 DeviceArray<uint16_t> d_out_s1(static_cast<std::size_t>(n_nodes) * q_tok);
                 attn::GqaDecode dec_s1 = dec;
                 dec_s1.scratch = nullptr;
@@ -3413,14 +3406,12 @@ void test_gqa_tree_64_and_linear_m64(GpuContext& gpu) {
         }
     };
 
-    // 1. Exact node-count & short-ctx NaN-poisoned sweep (BF16, bit-exact when splits==1)
     for (int n : {1, 3, 4, 8, 9, 15, 16, 17, 31, 32, 33, 63, 64}) {
         run_tree_case(kv::Format::bf16, 256, 13, n, 0, true);
     }
     for (int p0 : {0, 4, 10, 15, 16, 17, 255}) {
         run_tree_case(kv::Format::bf16, 256, p0, 32, 0, true);
     }
-    // 2. All 4 KV formats x HeadDim={128, 256} at N=64 (bit-31/32/47/63) + Seal4 same-boundary bit-exact
     for (int hd : {128, 256}) {
         for (kv::Format fmt :
              {kv::Format::bf16, kv::Format::fp8, kv::Format::int8, kv::Format::seal4}) {
@@ -3429,11 +3420,9 @@ void test_gqa_tree_64_and_linear_m64(GpuContext& gpu) {
         run_tree_case(kv::Format::seal4, hd, 319, 16, 0, true);
         run_tree_case(kv::Format::seal4, hd, 180, 64, 0, true);
     }
-    // 3. SWA ring-overlay wraparound (shallow node < window, deeper node > window)
     run_tree_case(kv::Format::bf16, 128, 60, 32, 64, true);
     run_tree_case(kv::Format::bf16, 256, 124, 64, 128, true);
 
-    // 4. Linear m_group-tiled gqa_decode_tc_dense_m_kernel at m={16, 32, 64}, pos0=4096
     for (int hd : {128, 256}) {
         const attn::GqaShape shp{.q_heads = (hd == 128) ? 32 : 16, .kv_heads = 2, .head_dim = hd};
         constexpr int k_pos0 = 4096;
