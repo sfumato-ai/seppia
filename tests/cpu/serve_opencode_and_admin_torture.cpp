@@ -185,7 +185,22 @@ std::string raw_send_and_read_all(int port, std::string_view wire, std::size_t c
     const os::SocketHandle fd = os::connect_tcp_ip("127.0.0.1", static_cast<uint16_t>(port), 2000);
     SEPPIA_TEST_CHECK(fd != os::k_invalid_socket);
     const std::size_t step = chunk_bytes == 0 ? wire.size() : chunk_bytes;
+    std::string resp;
+    std::array<std::byte, 1024> buf{};
+    auto drain_recv = [&] {
+        for (;;) {
+            bool rwb = false;
+            const int64_t rn = os::recv_nonblock(fd, buf, rwb);
+            if (rn > 0) {
+                resp.append(reinterpret_cast<const char*>(buf.data()), static_cast<std::size_t>(rn));
+            } else {
+                break;
+            }
+        }
+    };
     for (std::size_t off = 0; off < wire.size();) {
+        drain_recv();
+        if (resp.find("\r\n\r\n") != std::string::npos && !resp.starts_with("HTTP/1.1 100")) break;
         const std::size_t n = std::min(step, wire.size() - off);
         bool wb = false;
         const int64_t sent = os::send_nonblock(
@@ -200,8 +215,6 @@ std::string raw_send_and_read_all(int port, std::string_view wire, std::size_t c
             break;
         }
     }
-    std::string resp;
-    std::array<std::byte, 1024> buf{};
     for (;;) {
         bool wb = false;
         const int64_t n = os::recv_nonblock(fd, buf, wb);
