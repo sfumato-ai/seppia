@@ -32,9 +32,11 @@ ImageOptions effective_image_options(const ImageOptions& base, const Engine& eng
     const image::GridSpec grid = engine.vision_grid();
     opts.limits.grid = grid;
     opts.limits.tile_px = grid.tile_px;
-    const int chunk_cap = engine.live_stats().prefill_chunk_tokens;
-    if (chunk_cap > 0) {
-        opts.limits.max_tokens = std::min(opts.limits.max_tokens, chunk_cap);
+    if (!engine.supports_sliced_vision()) {
+        const int chunk_cap = engine.live_stats().prefill_chunk_tokens;
+        if (chunk_cap > 0) {
+            opts.limits.max_tokens = std::min(opts.limits.max_tokens, chunk_cap);
+        }
     }
     return opts;
 }

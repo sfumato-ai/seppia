@@ -2154,6 +2154,42 @@ void test_vision_chunk_clamp_and_invalid_arg_http400() {
         SEPPIA_TEST_CHECK(img_toks > 0 && img_toks <= 16);
     }
     {
+        FakeConfig cfg = make_reply_cfg("vision-sliced", fmt, "</think>ok<|im_end|>", 4096);
+        cfg.has_vision = true;
+        cfg.supports_sliced_vision = true;
+        cfg.vision_grid = image::GridSpec{
+            .tile_px = 28,
+            .row_extra_tokens = 1,
+            .image_extra_tokens = 0,
+            .min_pixels = 0,
+            .max_tokens = 3080,
+            .max_side_px = 1540,
+            .resize_policy = image::ResizePolicy::max_side_deferred_f32,
+            .alpha_bg = image::AlphaBg::white,
+        };
+        cfg.initial_stats.prefill_chunk_tokens = 32;
+        serve::ServerOptions opts;
+        opts.images.enabled = true;
+        opts.images.limits.max_tokens = 4096;
+        TestServer ts(std::move(cfg), fmt, opts);
+
+        const Json body = {
+            {"model", "vision-sliced"},
+            {"max_tokens", 16},
+            {"messages", Json::array({{{"role", "user"},
+                {"content", Json::array({
+                    {{"type", "text"}, {"text", "describe"}},
+                    {{"type", "image_url"}, {"image_url", {{"url", make_solid_bmp_data_uri(256, 256)}}}},
+                })}}})},
+        };
+        const Json resp = post_json(ts.cli, "/v1/chat/completions", body, 200);
+        SEPPIA_TEST_EQ(resp.at("choices").at(0).at("message").at("content").get<std::string>(), "ok");
+        SEPPIA_TEST_CHECK(!ts.engine.calls().empty());
+        SEPPIA_TEST_EQ(ts.engine.calls().back().image_count, 1);
+        const int img_toks = ts.engine.calls().back().image_tokens;
+        SEPPIA_TEST_CHECK(img_toks > 32);
+    }
+    {
         FakeConfig cfg = make_reply_cfg("plan-invalid-arg", fmt, "");
         cfg.responder = [](const Prompt&) -> std::vector<int32_t> {
             throw std::invalid_argument("plan::validate: single prompt image exceeds prefill_chunk_tokens");

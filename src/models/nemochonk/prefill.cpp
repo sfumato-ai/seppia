@@ -178,7 +178,8 @@ PrefillResult NemochonkRuntime::prefill(const PrefillRequest& req, draft::Drafte
     const int max_pages = block_table != nullptr ? state_->max_pages_per_slot : 0;
 
     int chunk_cap = std::max(64, cfg_.profile.prefill_chunk_tokens);
-    if (weights_->spill_moe != nullptr && !spill_guard.is_staged()) {
+    const bool unstaged_spill = (weights_->spill_moe != nullptr && !spill_guard.is_staged());
+    if (unstaged_spill) {
         chunk_cap = std::min(chunk_cap, k_spill_max_decode_rows);
     }
     {
@@ -188,11 +189,13 @@ PrefillResult NemochonkRuntime::prefill(const PrefillRequest& req, draft::Drafte
             const std::size_t avail = free_now + state_->prefill_scratch.capacity_bytes();
             constexpr std::size_t k_headroom = std::size_t{64} << 20;
             const std::size_t budget = avail > k_headroom ? (avail - k_headroom) : 0;
+            const int before_vram_shrink = chunk_cap;
             while (chunk_cap > 128 &&
                    measure_prefill_scratch_bytes(std::min(n_tok, chunk_cap)) > budget) {
                 chunk_cap = std::max(128, chunk_cap / 2);
             }
-            if (chunk_cap < cfg_.profile.prefill_chunk_tokens) {
+            if (!unstaged_spill && chunk_cap < before_vram_shrink &&
+                chunk_cap < cfg_.profile.prefill_chunk_tokens) {
                 const int cur = state_->prefill_chunk_ceiling.load(std::memory_order_acquire);
                 if (cur <= 0 || chunk_cap < cur) {
                     state_->prefill_chunk_ceiling.store(chunk_cap, std::memory_order_release);

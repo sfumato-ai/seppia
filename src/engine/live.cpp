@@ -708,6 +708,9 @@ class LiveEngine final : public Engine {
     std::string_view model_id() const noexcept override { return model_id_; }
     int max_ctx_tokens() const noexcept override { return runtime_->max_ctx_tokens(); }
     bool has_vision() const noexcept override { return runtime_->has_vision(); }
+    bool supports_sliced_vision() const noexcept override {
+        return runtime_ && runtime_->supports_sliced_vision();
+    }
     bool supports_logprobs() const noexcept override { return runtime_->supports_logprobs(); }
     int max_batch_slots() const noexcept override {
         return runtime_ ? runtime_->batch_spec().max_slots : 1;

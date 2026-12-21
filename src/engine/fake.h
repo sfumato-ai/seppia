@@ -20,6 +20,7 @@ struct FakeConfig {
     int max_batch_slots = 1;
     int device_index = 0;
     bool has_vision = true;
+    bool supports_sliced_vision = false;
     image::GridSpec vision_grid{};
     bool supports_prompt_logprobs = false;
     bool supports_ram_park = false;
@@ -61,6 +62,9 @@ class FakeEngine final : public Engine {
         return config_.max_batch_slots > 1 ? config_.max_batch_slots : 1;
     }
     bool has_vision() const noexcept override { return config_.has_vision; }
+    bool supports_sliced_vision() const noexcept override {
+        return config_.supports_sliced_vision;
+    }
     image::GridSpec vision_grid() const noexcept override { return config_.vision_grid; }
     bool supports_logprobs() const noexcept override { return supports_logprobs_; }
     bool supports_prompt_logprobs() const noexcept override {

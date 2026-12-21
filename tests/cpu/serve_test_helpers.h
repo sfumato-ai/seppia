@@ -148,6 +148,9 @@ class BorrowedEngine final : public Engine {
     std::string_view model_id() const noexcept override { return inner_.model_id(); }
     int max_ctx_tokens() const noexcept override { return inner_.max_ctx_tokens(); }
     bool has_vision() const noexcept override { return inner_.has_vision(); }
+    bool supports_sliced_vision() const noexcept override {
+        return inner_.supports_sliced_vision();
+    }
     bool supports_logprobs() const noexcept override { return inner_.supports_logprobs(); }
     bool supports_prompt_logprobs() const noexcept override {
         return inner_.supports_prompt_logprobs();

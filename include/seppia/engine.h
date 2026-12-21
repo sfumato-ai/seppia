@@ -424,6 +424,7 @@ class Engine {
     virtual std::string_view model_id() const noexcept = 0;
     virtual int max_ctx_tokens() const noexcept = 0;
     virtual bool has_vision() const noexcept = 0;
+    virtual bool supports_sliced_vision() const noexcept { return false; }
     virtual bool supports_logprobs() const noexcept { return false; }
     virtual bool supports_prompt_logprobs() const noexcept { return false; }
     virtual bool supports_batched_submit() const noexcept { return max_batch_slots() > 1; }
