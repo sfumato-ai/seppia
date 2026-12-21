@@ -16,6 +16,7 @@
 namespace seppia::kernels::dense {
 
 inline constexpr int k_max_decode_m = 8;
+inline constexpr int k_mx_mma_max_m = 63;
 inline constexpr int k_mxfp8_lt_min_m = 16;
 inline constexpr int k_mxfp8_lt_mid_min_m = 48;
 inline constexpr int k_mxfp8_lt_wide_min_m = 96;
@@ -116,6 +117,17 @@ struct MxMmaWorkspace {
     void* scratch = nullptr;
     std::size_t scratch_bytes = 0;
 };
+
+enum class MxMmaPath : uint8_t {
+    none = 0,
+    gemv_m1,
+    narrow,
+    ksplit_mma,
+    fallback_m8,
+};
+
+MxMmaPath pick_mx_mma_path(const weights::Dense& w, int m, const gpu::Facts& facts,
+                           const gpu::Paths& paths, bool pair_rows = false) noexcept;
 
 bool supports_mx_mma(const weights::Dense& w, int m, const gpu::Facts& facts,
                      const gpu::Paths& paths) noexcept;

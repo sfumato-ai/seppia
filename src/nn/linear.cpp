@@ -711,7 +711,10 @@ LinearPath pick_linear_path(const weights::Dense& w, int step, const gpu::Facts&
     if (kernels::dense::supports_block_gemm_120a(*mw, step, facts, paths)) {
         return LinearPath::block_gemm_120a;
     }
-    if (kernels::dense::supports_mx_mma(*mw, step, facts, paths)) return LinearPath::mx_mma;
+    if ((step <= kernels::dense::k_max_decode_m || x_aligned16) &&
+        kernels::dense::supports_mx_mma(*mw, step, facts, paths)) {
+        return LinearPath::mx_mma;
+    }
     if (kernels::dense::supports_fp8_a16(*mw, step)) return LinearPath::fp8_a16;
     if (kernels::dense::supports_gemv(*mw, step)) return LinearPath::gemv;
     if (can_native_fp8(*mw, step, facts)) return LinearPath::native_fp8;

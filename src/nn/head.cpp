@@ -27,7 +27,10 @@ HeadPath pick_head_path(const weights::Dense& w, int rows, const gpu::Facts& fac
     if (kernels::dense::supports_block_gemm_120a(w, rows, facts, paths)) {
         return HeadPath::block_gemm_120a;
     }
-    if (kernels::dense::supports_mx_mma(w, rows, facts, paths)) return HeadPath::mx_mma;
+    if (rows <= kernels::dense::k_max_decode_m &&
+        kernels::dense::supports_mx_mma(w, rows, facts, paths)) {
+        return HeadPath::mx_mma;
+    }
     if (rows <= kernels::dense::k_max_decode_m && w.cols == kernels::dense::k_head_hidden &&
         kernels::dense::supports_gemv(w, rows)) {
         return HeadPath::head_gemv;
