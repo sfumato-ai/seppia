@@ -312,10 +312,10 @@ constexpr int moe_tier_rank(nn::PrefillGemmKind k) noexcept {
     return -1;
 }
 
-constexpr int mlp_tier_rank(nn::SplitMlpPath p) noexcept {
+constexpr int mlp_tier_rank(nn::SplitMlpPath p, nn::LinearPath lin_p) noexcept {
     switch (p) {
-        case nn::SplitMlpPath::separate_linear_swiglu: return 0;
-        case nn::SplitMlpPath::fused_mx_mma_pair:      return 1;
+        case nn::SplitMlpPath::separate_linear_swiglu: return linear_tier_rank(lin_p);
+        case nn::SplitMlpPath::fused_mx_mma_pair:      return linear_tier_rank(nn::LinearPath::mx_mma);
     }
     return -1;
 }
@@ -692,9 +692,10 @@ void test_split_mlp_dispatch_matrix() {
     const DummyBuffers buf{};
     const auto profiles = make_gpu_profiles();
 
-    constexpr std::array<std::pair<int, int>, 3> k_mlp_shapes{{
+    constexpr std::array<std::pair<int, int>, 4> k_mlp_shapes{{
         {2048, 2048},
         {4096, 4096},
+        {9984, 6656},
         {24576, 4096},
     }};
 
@@ -718,15 +719,19 @@ void test_split_mlp_dispatch_matrix() {
 
                 for (int m : k_ms) {
                     std::array<nn::SplitMlpPath, 6> chosen{};
+                    std::array<nn::LinearPath, 6> lin_chosen{};
                     for (std::size_t gi = 0; gi < profiles.size(); ++gi) {
                         chosen[gi] =
                             nn::pick_split_mlp_path(mlp, m, profiles[gi].facts, profiles[gi].paths);
+                        lin_chosen[gi] = nn::pick_linear_path(
+                            mlp.fc1.w, m, profiles[gi].facts, profiles[gi].paths, true, nullptr,
+                            true);
                     }
 
                     for (std::size_t i = 0; i < profiles.size(); ++i) {
                         for (std::size_t j = i + 1; j < profiles.size(); ++j) {
-                            const int ri = mlp_tier_rank(chosen[i]);
-                            const int rj = mlp_tier_rank(chosen[j]);
+                            const int ri = mlp_tier_rank(chosen[i], lin_chosen[i]);
+                            const int rj = mlp_tier_rank(chosen[j], lin_chosen[j]);
                             if (rj < ri) {
                                 std::cerr << "MLP MONOTONICITY VIOLATION: " << fmt_name
                                           << (packed ? "/packed" : "/split") << " shape=(" << hidden
@@ -742,20 +747,53 @@ void test_split_mlp_dispatch_matrix() {
                         fmt == weights::DenseFormat::nvfp4 || fmt == weights::DenseFormat::mxfp8 ||
                         fmt == weights::DenseFormat::mxfp8_block32 ||
                         fmt == weights::DenseFormat::fp8_block;
-                    if (is_mx_fmt && m >= 1 && m <= kernels::dense::k_mx_mma_max_m) {
+                    if (is_mx_fmt) {
                         for (std::size_t gi = 0; gi < profiles.size(); ++gi) {
-                            SEPPIA_TEST_EQ(chosen[gi], nn::SplitMlpPath::fused_mx_mma_pair);
+                            const bool want_fused =
+                                m >= 1 && m <= kernels::dense::k_mx_mma_max_m &&
+                                lin_chosen[gi] == nn::LinearPath::mx_mma &&
+                                (!packed || m == 1 || m > 16);
+                            SEPPIA_TEST_EQ(chosen[gi],
+                                           want_fused ? nn::SplitMlpPath::fused_mx_mma_pair
+                                                      : nn::SplitMlpPath::separate_linear_swiglu);
                         }
-                    } else if (is_mx_fmt && m > kernels::dense::k_mx_mma_max_m) {
-                        for (std::size_t gi = 0; gi < profiles.size(); ++gi) {
-                            SEPPIA_TEST_EQ(chosen[gi], nn::SplitMlpPath::separate_linear_swiglu);
+                        if (packed && fmt == weights::DenseFormat::mxfp8 && hidden == 2048 &&
+                            m == 32) {
+                            SEPPIA_TEST_EQ(lin_chosen[k_sm120a_5090], nn::LinearPath::mxfp8_lt);
+                            SEPPIA_TEST_EQ(lin_chosen[k_sm120a_pro6000], nn::LinearPath::mxfp8_lt);
+                            SEPPIA_TEST_EQ(chosen[k_sm120a_5090],
+                                           nn::SplitMlpPath::separate_linear_swiglu);
+                            SEPPIA_TEST_EQ(chosen[k_sm120a_pro6000],
+                                           nn::SplitMlpPath::separate_linear_swiglu);
+                        }
+#ifdef SEPPIA_HAS_SM120A
+                        if (packed && fmt == weights::DenseFormat::mxfp8 && hidden == 9984 &&
+                            m == 32) {
+                            SEPPIA_TEST_EQ(lin_chosen[k_sm120a_5090],
+                                           nn::LinearPath::block_gemm_120a);
+                            SEPPIA_TEST_EQ(lin_chosen[k_sm120a_pro6000],
+                                           nn::LinearPath::block_gemm_120a);
+                            SEPPIA_TEST_EQ(chosen[k_sm120a_5090],
+                                           nn::SplitMlpPath::separate_linear_swiglu);
+                            SEPPIA_TEST_EQ(chosen[k_sm120a_pro6000],
+                                           nn::SplitMlpPath::separate_linear_swiglu);
+                        }
+#endif
+                        if (packed && (m == 2 || m == 4 || m == 8 || m == 16)) {
+                            for (std::size_t gi = 0; gi < profiles.size(); ++gi) {
+                                SEPPIA_TEST_EQ(chosen[gi],
+                                               nn::SplitMlpPath::separate_linear_swiglu);
+                            }
                         }
                     }
                 }
                 if (packed && fmt == weights::DenseFormat::nvfp4) {
+                    SEPPIA_TEST_EQ(nn::pick_split_mlp_path(mlp, 1, profiles[k_sm89].facts,
+                                                           profiles[k_sm89].paths),
+                                   nn::SplitMlpPath::fused_mx_mma_pair);
                     nn::Mlp clamped = mlp;
                     clamped.act_clamp = 8.0f;
-                    SEPPIA_TEST_EQ(nn::pick_split_mlp_path(clamped, 8, profiles[k_sm89].facts,
+                    SEPPIA_TEST_EQ(nn::pick_split_mlp_path(clamped, 1, profiles[k_sm89].facts,
                                                            profiles[k_sm89].paths),
                                    nn::SplitMlpPath::separate_linear_swiglu);
                 }
@@ -1317,6 +1355,23 @@ int audit_mx_mma_reachability_2d() {
                            P::none);
         }
     }
+
+    SEPPIA_TEST_EQ(
+        kernels::dense::mx_mma_scratch_bytes(6656, 19968, 8, profiles[k_sm120a_pro6000].facts,
+                                             false),
+        std::size_t{638976});
+    SEPPIA_TEST_EQ(
+        kernels::dense::mx_mma_scratch_bytes(6656, 4096, 8, profiles[k_sm120a_pro6000].facts,
+                                             false),
+        std::size_t{425984});
+    SEPPIA_TEST_EQ(
+        kernels::dense::mx_mma_scratch_bytes(6656, 2048, 8, profiles[k_sm120a_pro6000].facts,
+                                             false),
+        std::size_t{0});
+    SEPPIA_TEST_EQ(
+        kernels::dense::mx_mma_scratch_bytes(6656, 512, 8, profiles[k_sm120a_pro6000].facts,
+                                             false),
+        std::size_t{0});
 
     for (F fmt : k_fmts) {
         for (const auto& [rows, cols] : k_shapes) {

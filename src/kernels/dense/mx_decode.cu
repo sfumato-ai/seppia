@@ -1432,16 +1432,17 @@ int pick_mx_m_tiles(int m) noexcept {
 int pick_mx_split_k(int row_ctas, int cols, int sms) noexcept {
     if (row_ctas <= 0 || cols < 512 || (cols % 256) != 0) return 1;
     const int sm_count = (sms > 0) ? sms : 128;
-    if (row_ctas >= sm_count) return 1;
+    if (row_ctas >= sm_count * 4) return 1;
     const int total_groups = cols >> 8;
-    const int max_sk = std::min(total_groups, 16);
+    const int max_sk = (row_ctas >= sm_count) ? std::min(total_groups / 8, 4)
+                                              : std::min(total_groups, 16);
     int best_sk = 1;
-    int best_cost = total_groups;
+    int best_cost = ((row_ctas + sm_count - 1) / sm_count) * total_groups;
     for (int sk = 2; sk <= max_sk; ++sk) {
         const int waves = (row_ctas * sk + sm_count - 1) / sm_count;
         const int g_per_sk = (total_groups + sk - 1) / sk;
         const int cost = waves * g_per_sk;
-        if (cost < best_cost) {
+        if (cost * 100 < best_cost * 90) {
             best_cost = cost;
             best_sk = sk;
         }
@@ -1454,6 +1455,14 @@ MxKsplitPlan plan_mx_ksplit(int rows, int cols, int m, int sms, bool pair_rows) 
     if (rows <= 0 || cols <= 0 || m <= 0 || m > k_mx_mma_max_m) return out;
     out.m_tiles = pick_mx_m_tiles(m);
     out.mw = (out.m_tiles <= 2 && !pair_rows && rows >= 32) ? 2 : 1;
+    const int sm_count = (sms > 0) ? sms : 128;
+    if (out.mw == 2) {
+        const int ctas_mw2 = (rows + 31) >> 5;
+        if (ctas_mw2 > sm_count && ctas_mw2 * 2 < sm_count * 3 &&
+            pick_mx_split_k(ctas_mw2, cols, sms) == 1) {
+            out.mw = 1;
+        }
+    }
     const int row_tile_rows = pair_rows ? 8 : (16 * out.mw);
     out.row_ctas = (rows + row_tile_rows - 1) / row_tile_rows;
     out.split_k = pick_mx_split_k(out.row_ctas, cols, sms);

@@ -343,10 +343,74 @@ void test_packed_swiglu_mlp_measure_parity() {
                     const std::size_t null_b = measure_mlp(null_mlp, m);
                     SEPPIA_TEST_EQ(null_b, live_b);
                     SEPPIA_TEST_CHECK(live_b <= grid_alloc);
+                    if (packed && (m == 8 || m == 16) && fmt != weights::DenseFormat::bf16) {
+                        SEPPIA_TEST_EQ(nn::pick_split_mlp_path(live_mlp, m, facts, paths),
+                                       nn::SplitMlpPath::separate_linear_swiglu);
+                        SEPPIA_TEST_EQ(nn::pick_split_mlp_path(null_mlp, m, facts, paths),
+                                       nn::SplitMlpPath::separate_linear_swiglu);
+                    }
                 }
             }
         }
     }
+
+    gpu::Facts sm120a_188 = make_facts(12, 0, true);
+    sm120a_188.sms = 188;
+    auto make_mxfp8 = [](int r, int c, bool null_data, bool swizzled) {
+        weights::Dense w{};
+        w.data = null_data ? nullptr : k_dummy_data;
+        w.scales = null_data ? nullptr : k_dummy_scales;
+        w.swizzled_scales = swizzled ? k_dummy_scales : nullptr;
+        w.rows = r;
+        w.cols = c;
+        w.format = weights::DenseFormat::mxfp8;
+        return w;
+    };
+    {
+        nn::Mlp lt_mlp{};
+        lt_mlp.fc1.w = make_mxfp8(4096, 2048, false, true);
+        lt_mlp.fc2.w = make_mxfp8(2048, 2048, false, true);
+        lt_mlp.fc1.facts = &sm120a_188;
+        lt_mlp.fc1.paths = &paths;
+        lt_mlp.fc2.facts = &sm120a_188;
+        lt_mlp.fc2.paths = &paths;
+        lt_mlp.act = nn::Activation::swiglu;
+        SEPPIA_TEST_EQ(nn::pick_linear_path(lt_mlp.fc1.w, 32, sm120a_188, paths),
+                       nn::LinearPath::mxfp8_lt);
+        SEPPIA_TEST_EQ(nn::pick_split_mlp_path(lt_mlp, 32, sm120a_188, paths),
+                       nn::SplitMlpPath::separate_linear_swiglu);
+    }
+#ifdef SEPPIA_HAS_SM120A
+    for (bool packed : {false, true}) {
+        auto make_wide_mlp = [&](bool null_data) {
+            nn::Mlp mlp{};
+            if (packed) {
+                mlp.fc1.w = make_mxfp8(19968, 6656, null_data, true);
+            } else {
+                mlp.fc1.w = make_mxfp8(9984, 6656, null_data, true);
+                mlp.up.w = make_mxfp8(9984, 6656, null_data, true);
+            }
+            mlp.fc2.w = make_mxfp8(6656, 9984, null_data, true);
+            mlp.fc1.facts = &sm120a_188;
+            mlp.fc1.paths = &paths;
+            mlp.up.facts = &sm120a_188;
+            mlp.up.paths = &paths;
+            mlp.fc2.facts = &sm120a_188;
+            mlp.fc2.paths = &paths;
+            mlp.act = nn::Activation::swiglu;
+            return mlp;
+        };
+        const nn::Mlp live_mlp = make_wide_mlp(false);
+        const nn::Mlp null_mlp = make_wide_mlp(true);
+        SEPPIA_TEST_EQ(nn::pick_linear_path(live_mlp.fc1.w, 32, sm120a_188, paths),
+                       nn::LinearPath::block_gemm_120a);
+        SEPPIA_TEST_EQ(nn::pick_split_mlp_path(live_mlp, 32, sm120a_188, paths),
+                       nn::SplitMlpPath::separate_linear_swiglu);
+        SEPPIA_TEST_EQ(nn::pick_split_mlp_path(null_mlp, 32, sm120a_188, paths),
+                       nn::SplitMlpPath::separate_linear_swiglu);
+        SEPPIA_TEST_EQ(measure_mlp(null_mlp, 32), measure_mlp(live_mlp, 32));
+    }
+#endif
 }
 
 }  // namespace

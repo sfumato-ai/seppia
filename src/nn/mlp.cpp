@@ -198,10 +198,22 @@ SplitMlpPath pick_split_mlp_path(const Mlp& mlp, int rows, const gpu::Facts& fac
     if (!pair.valid) return SplitMlpPath::separate_linear_swiglu;
     const weights::Dense gate = probe_dense_for_measure(pair.gate);
     const weights::Dense up = probe_dense_for_measure(pair.up);
-    if (kernels::dense::supports_mx_mma_pair(gate, up, rows, facts, paths)) {
+    if (!kernels::dense::supports_mx_mma_pair(gate, up, rows, facts, paths)) {
+        return SplitMlpPath::separate_linear_swiglu;
+    }
+    if (mlp.is_split_gate()) {
+        if (pick_linear_path(gate, rows, facts, paths) != LinearPath::mx_mma ||
+            pick_linear_path(up, rows, facts, paths) != LinearPath::mx_mma) {
+            return SplitMlpPath::separate_linear_swiglu;
+        }
         return SplitMlpPath::fused_mx_mma_pair;
     }
-    return SplitMlpPath::separate_linear_swiglu;
+    if (rows >= 2 && rows <= 16) return SplitMlpPath::separate_linear_swiglu;
+    const weights::Dense fc1 = probe_dense_for_measure(mlp.fc1.w);
+    if (pick_linear_path(fc1, rows, facts, paths) != LinearPath::mx_mma) {
+        return SplitMlpPath::separate_linear_swiglu;
+    }
+    return SplitMlpPath::fused_mx_mma_pair;
 }
 
 void Mlp::forward(Ctx& c, Tensor<const __nv_bfloat16> x, Tensor<__nv_bfloat16> y) const {
