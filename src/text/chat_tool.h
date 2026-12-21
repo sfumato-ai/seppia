@@ -67,6 +67,7 @@ struct ToolSink {
     void append_args(int call_index, std::string_view args) const;
     bool finish_call() const;
     void emit_fallback_content(std::string_view fallback) const;
+    void emit_remainder(std::string remainder) const;
     const nlohmann::ordered_json& tools() const noexcept;
 };
 
@@ -116,11 +117,38 @@ class TagToolParser {
   private:
     enum class Phase : uint8_t { open, invoke, value, raw };
     enum class StepOutcome : uint8_t { continue_loop, need_more, closed, limit_reached };
+    enum class CloseVerdict : uint8_t { no_candidate, need_more, confirm_close, reject_literal };
 
+    struct ValueScanState {
+        std::size_t scanned_bytes = 0;
+        std::size_t depth_scanned_bytes = 0;
+        int inner_tool_depth = 0;
+        int inner_invoke_depth = 0;
+        int inner_param_depth = 0;
+        int same_line_param_depth = 0;
+        char last_flushed_char = '\0';
+
+        void reset() noexcept { *this = ValueScanState{}; }
+        bool is_nested() const noexcept { return inner_tool_depth > 0 || inner_invoke_depth > 0; }
+    };
+
+    std::size_t max_tag_bytes() const noexcept;
     StepOutcome step_raw(const ToolSink& sink);
-    StepOutcome step_value(const ToolSink& sink);
+    StepOutcome step_value(const ToolSink& sink, bool is_eof);
     StepOutcome step_open(const ToolSink& sink);
     StepOutcome step_invoke(const ToolSink& sink);
+    void update_nesting_depth(std::size_t scan_limit) noexcept;
+    void flush_streaming_prefix(std::size_t limit, const ToolSink& sink);
+    CloseVerdict validate_close_tail(std::string_view after_close, bool nested_active,
+                                     bool is_eof) const;
+    CloseVerdict validate_invoke_tail(std::string_view after_invoke, bool nested_active,
+                                      bool is_eof) const;
+    CloseVerdict validate_next_param(std::string_view after_param_open, std::string_view param_name,
+                                     bool has_string_attr, std::size_t probe_bytes,
+                                     bool nested_active, bool is_eof,
+                                     const nlohmann::ordered_json& tools) const;
+    CloseVerdict classify_value_close(std::size_t pos, std::string_view matched_tag, bool is_eof,
+                                      const nlohmann::ordered_json& tools) const;
     void open_invoke(std::string_view name, const ToolSink& sink);
     void begin_streaming_string(const ToolSink& sink);
     void finish_streaming_string(std::string_view tail, const ToolSink& sink);
@@ -135,7 +163,7 @@ class TagToolParser {
     Phase phase_ = Phase::open;
     std::string buf_;
     std::string param_key_;
-    std::size_t scanned_bytes_ = 0;
+    ValueScanState scan_{};
     JsonStringTracker raw_json_str_{};
     bool is_raw_json_ = false;
     bool has_any_invoke_ = false;
@@ -145,6 +173,7 @@ class TagToolParser {
     std::optional<bool> param_is_string_;
     std::optional<int> active_call_index_;
     std::string active_fn_name_;
+    std::vector<std::string> seen_params_;
     std::string pending_remainder_;
 };
 

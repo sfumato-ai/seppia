@@ -31,6 +31,7 @@ bool is_py_printable(std::int32_t codepoint) noexcept;
 int decimal_value(std::int32_t codepoint) noexcept;
 
 std::string_view py_strip(std::string_view text);
+std::string_view py_lstrip(std::string_view text) noexcept;
 std::string_view py_rstrip(std::string_view text);
 std::string py_lower(std::string_view text);
 std::string normalize_nfc(std::string_view raw_utf8);

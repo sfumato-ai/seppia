@@ -100,9 +100,8 @@ inline std::size_t partial_tag_suffix(std::string_view input, std::string_view t
     return 0;
 }
 
-inline std::string_view lstrip_unicode(std::string_view input) {
-    const std::string_view core = unicode::py_strip(input);
-    return core.empty() ? core : input.substr(static_cast<std::size_t>(core.data() - input.data()));
+inline std::string_view lstrip_unicode(std::string_view input) noexcept {
+    return unicode::py_lstrip(input);
 }
 
 inline std::string_view lstrip_ascii_spaces(std::string_view input) noexcept {

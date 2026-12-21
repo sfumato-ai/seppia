@@ -5,6 +5,7 @@
 #include "text/unicode.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <utility>
 
@@ -169,7 +170,7 @@ void erase_to_next_tag(std::string& buf) {
     buf.erase(0, lt == std::string::npos ? buf.size() : lt);
 }
 
-const Json* param_schema(const Json& tools, std::string_view function, std::string_view param) {
+const Json* function_properties(const Json& tools, std::string_view function) {
     if (!tools.is_array()) return nullptr;
     for (const Json& tool : tools) {
         const Json* func = get_field(tool, "function");
@@ -182,11 +183,65 @@ const Json* param_schema(const Json& tools, std::string_view function, std::stri
         const Json* params = get_field(*func, "parameters");
         if (params == nullptr) params = get_field(*func, "input_schema");
         const Json* props = params != nullptr ? get_field(*params, "properties") : nullptr;
-        if (props == nullptr) return nullptr;
-        const auto it = props->find(std::string(param));
-        return it == props->end() ? nullptr : &*it;
+        return props != nullptr && props->is_object() ? props : nullptr;
     }
     return nullptr;
+}
+
+const Json* param_schema(const Json& tools, std::string_view function, std::string_view param) {
+    const Json* props = function_properties(tools, function);
+    if (props == nullptr) return nullptr;
+    const auto it = props->find(std::string(param));
+    return it == props->end() ? nullptr : &*it;
+}
+
+constexpr std::size_t k_max_value_probe_bytes = 192;
+
+enum class HeaderStatus : uint8_t { incomplete, matched, rejected };
+
+struct ParsedHeader {
+    HeaderStatus status = HeaderStatus::rejected;
+    std::string_view inner;
+    std::size_t end = 0;
+};
+
+ParsedHeader parse_tag_header(std::string_view input, std::string_view open,
+                              std::string_view close) noexcept {
+    if (open.empty() || close.empty()) return {};
+    if (input.size() < open.size()) {
+        return open.starts_with(input) ? ParsedHeader{HeaderStatus::incomplete, {}, 0}
+                                       : ParsedHeader{};
+    }
+    if (!input.starts_with(open)) return {};
+    const std::string_view tail = input.substr(open.size());
+    const std::string_view bounded =
+        tail.substr(0, std::min(tail.size(), k_max_value_probe_bytes));
+    const std::size_t close_pos = bounded.find(close);
+    const std::string_view scan =
+        close_pos == std::string_view::npos ? bounded : bounded.substr(0, close_pos);
+    for (const char ch : scan) {
+        if (ch == '\r' || ch == '\n' || ch == '<') return {};
+    }
+    if (close_pos == std::string_view::npos) {
+        return tail.size() >= k_max_value_probe_bytes
+                   ? ParsedHeader{}
+                   : ParsedHeader{HeaderStatus::incomplete, {}, 0};
+    }
+    return ParsedHeader{HeaderStatus::matched, scan, open.size() + close_pos + close.size()};
+}
+
+std::pair<std::string_view, std::optional<bool>> strip_param_string_attr(
+    std::string_view raw, const TagToolSpec& spec) noexcept {
+    std::optional<bool> is_string_attr;
+    if (!spec.param_string_true_attr.empty() && raw.ends_with(spec.param_string_true_attr)) {
+        raw.remove_suffix(spec.param_string_true_attr.size());
+        is_string_attr = true;
+    } else if (!spec.param_string_false_attr.empty() &&
+               raw.ends_with(spec.param_string_false_attr)) {
+        raw.remove_suffix(spec.param_string_false_attr.size());
+        is_string_attr = false;
+    }
+    return {parse::trim_ascii(raw), is_string_attr};
 }
 
 bool is_string_schema(const Json& schema) {
@@ -240,6 +295,20 @@ std::string coerce_param(const Json& tools, std::string_view function, std::stri
         }
     }
     return py::json_dumps(Json(std::string(raw)));
+}
+
+std::size_t find_tag_respecting_json_strings(std::string_view body, std::string_view tag) {
+    if (tag.empty()) return std::string_view::npos;
+    const std::string_view trimmed = lstrip_unicode(body);
+    if (trimmed.empty() || (trimmed[0] != '{' && trimmed[0] != '[')) {
+        return body.find(tag);
+    }
+    JsonStringTracker str;
+    for (std::size_t i = 0; i + tag.size() <= body.size(); ++i) {
+        if (!str.is_in_string && body.compare(i, tag.size(), tag) == 0) return i;
+        str.feed(body[i]);
+    }
+    return std::string_view::npos;
 }
 
 }  // namespace
@@ -396,11 +465,17 @@ TagToolParser::TagToolParser(TagToolSpec tag_spec, std::string_view open_tag,
       close_tag_(close_tag),
       close_on_non_tag_after_invoke_(close_on_non_tag_after_invoke) {}
 
+std::size_t TagToolParser::max_tag_bytes() const noexcept {
+    return std::max({open_tag_.size(), close_tag_.size(), tag_spec_.invoke_open.size(),
+                     tag_spec_.invoke_close.size(), tag_spec_.param_open.size(),
+                     tag_spec_.param_close.size()});
+}
+
 void TagToolParser::reset() {
     phase_ = Phase::open;
     buf_.clear();
     param_key_.clear();
-    scanned_bytes_ = 0;
+    scan_.reset();
     raw_json_str_.reset();
     is_raw_json_ = false;
     has_any_invoke_ = false;
@@ -410,6 +485,7 @@ void TagToolParser::reset() {
     param_is_string_.reset();
     active_call_index_.reset();
     active_fn_name_.clear();
+    seen_params_.clear();
     pending_remainder_.clear();
 }
 
@@ -422,7 +498,7 @@ ToolParseResult TagToolParser::feed(std::string_view chunk, const ToolSink& sink
                 outcome = step_raw(sink);
                 break;
             case Phase::value:
-                outcome = step_value(sink);
+                outcome = step_value(sink, false);
                 break;
             case Phase::open:
                 outcome = step_open(sink);
@@ -446,7 +522,7 @@ ToolParseResult TagToolParser::feed(std::string_view chunk, const ToolSink& sink
 TagToolParser::StepOutcome TagToolParser::step_raw(const ToolSink& sink) {
     if (close_tag_.empty()) return StepOutcome::need_more;
     if (is_raw_json_) {
-        std::size_t pos = scanned_bytes_;
+        std::size_t pos = scan_.scanned_bytes;
         while (pos < buf_.size()) {
             if (raw_json_str_.is_in_string) {
                 raw_json_str_.feed(buf_[pos]);
@@ -463,19 +539,19 @@ TagToolParser::StepOutcome TagToolParser::step_raw(const ToolSink& sink) {
                         return hit_limit ? StepOutcome::limit_reached : StepOutcome::closed;
                     }
                 } else if (close_tag_.starts_with(std::string_view(buf_).substr(pos))) {
-                    scanned_bytes_ = pos;
+                    scan_.scanned_bytes = pos;
                     return StepOutcome::need_more;
                 }
             }
             raw_json_str_.feed(buf_[pos]);
             ++pos;
         }
-        scanned_bytes_ = pos;
+        scan_.scanned_bytes = pos;
         return StepOutcome::need_more;
     }
-    const std::size_t end = buf_.find(close_tag_, scanned_bytes_);
+    const std::size_t end = buf_.find(close_tag_, scan_.scanned_bytes);
     if (end == std::string::npos) {
-        scanned_bytes_ = buf_.size() - std::min(buf_.size(), close_tag_.size());
+        scan_.scanned_bytes = buf_.size() - std::min(buf_.size(), close_tag_.size());
         return StepOutcome::need_more;
     }
     pending_remainder_ = buf_.substr(end + close_tag_.size());
@@ -483,54 +559,460 @@ TagToolParser::StepOutcome TagToolParser::step_raw(const ToolSink& sink) {
     return hit_limit ? StepOutcome::limit_reached : StepOutcome::closed;
 }
 
-TagToolParser::StepOutcome TagToolParser::step_value(const ToolSink& sink) {
+void TagToolParser::update_nesting_depth(std::size_t scan_limit) noexcept {
+    const std::size_t limit = std::min(scan_limit, buf_.size());
+    std::size_t cursor = scan_.depth_scanned_bytes;
+    if (cursor >= limit) return;
+    const std::string_view slice(buf_.data(), std::min(buf_.size(), limit + max_tag_bytes()));
+    const std::array<std::string_view, 7> markers = {
+        open_tag_,
+        close_tag_,
+        tag_spec_.invoke_open,
+        tag_spec_.invoke_close,
+        tag_spec_.param_open,
+        tag_spec_.param_close,
+        "\n",
+    };
+    std::array<std::size_t, 7> next_at = {0, 0, 0, 0, 0, 0, 0};
+    std::array<bool, 7> has_cached = {false, false, false, false, false, false, false};
+    while (cursor < limit) {
+        std::size_t best_pos = std::string::npos;
+        int kind = -1;
+        for (int k = 0; k < 7; ++k) {
+            const auto idx = static_cast<std::size_t>(k);
+            const std::string_view tag = markers[idx];
+            if (tag.empty()) continue;
+            if (!has_cached[idx] ||
+                (next_at[idx] != std::string::npos && next_at[idx] < cursor)) {
+                next_at[idx] = slice.find(tag, cursor);
+                has_cached[idx] = true;
+            }
+            if (next_at[idx] < limit && next_at[idx] < best_pos) {
+                best_pos = next_at[idx];
+                kind = k;
+            }
+        }
+        if (best_pos == std::string::npos) {
+            scan_.depth_scanned_bytes = limit;
+            return;
+        }
+        if (kind == 0) ++scan_.inner_tool_depth;
+        else if (kind == 1 && scan_.inner_tool_depth > 0) --scan_.inner_tool_depth;
+        else if (kind == 2) ++scan_.inner_invoke_depth;
+        else if (kind == 3 && scan_.inner_invoke_depth > 0) --scan_.inner_invoke_depth;
+        else if (kind == 4) {
+            ++scan_.inner_param_depth;
+            ++scan_.same_line_param_depth;
+        } else if (kind == 5) {
+            if (scan_.inner_param_depth > 0) --scan_.inner_param_depth;
+            if (scan_.same_line_param_depth > 0) --scan_.same_line_param_depth;
+        } else if (kind == 6) {
+            scan_.same_line_param_depth = 0;
+        }
+        cursor = best_pos + markers[static_cast<std::size_t>(kind)].size();
+    }
+    scan_.depth_scanned_bytes = cursor;
+}
+
+void TagToolParser::flush_streaming_prefix(std::size_t limit, const ToolSink& sink) {
+    if (!is_streaming_string_ || limit == 0 || buf_.empty()) return;
+    const std::size_t safe_end = trim_trailing_utf8_split(buf_, std::min(limit, buf_.size()));
+    if (safe_end == 0) return;
+    update_nesting_depth(safe_end);
+    scan_.last_flushed_char = buf_[safe_end - 1u];
+    std::string escaped;
+    escaped.reserve(safe_end + 8u);
+    py::append_json_escaped(escaped, std::string_view(buf_.data(), safe_end));
+    sink.append_args(*active_call_index_, escaped);
+    buf_.erase(0, safe_end);
+    scan_.depth_scanned_bytes =
+        scan_.depth_scanned_bytes > safe_end ? scan_.depth_scanned_bytes - safe_end : 0;
+    scan_.scanned_bytes = scan_.scanned_bytes > safe_end ? scan_.scanned_bytes - safe_end : 0;
+}
+
+TagToolParser::CloseVerdict TagToolParser::validate_close_tail(std::string_view after_close,
+                                                               bool nested_active,
+                                                               bool is_eof) const {
+    const std::string_view ws = lstrip_unicode(after_close);
+    if (scan_.inner_tool_depth == 0 && !open_tag_.empty() && ws.starts_with(open_tag_)) {
+        return CloseVerdict::confirm_close;
+    }
+    if (ws.empty()) {
+        return (is_eof || after_close.size() >= k_max_value_probe_bytes)
+                   ? CloseVerdict::confirm_close
+                   : CloseVerdict::need_more;
+    }
+    if (nested_active) {
+        if (scan_.inner_tool_depth == 0 && is_partial_prefix(ws, open_tag_)) {
+            return is_eof ? CloseVerdict::confirm_close : CloseVerdict::need_more;
+        }
+        return CloseVerdict::reject_literal;
+    }
+    const std::size_t max_tag = max_tag_bytes();
+    const std::string_view probe =
+        after_close.substr(0, std::min(after_close.size(), k_max_value_probe_bytes + max_tag));
+    std::size_t next_block = std::string_view::npos;
+    bool next_block_incomplete = false;
+    const std::string_view block_tag = open_tag_.empty() ? tag_spec_.invoke_open : open_tag_;
+    if (!block_tag.empty()) {
+        std::size_t pos = 0;
+        while ((pos = probe.find(block_tag, pos)) != std::string_view::npos) {
+            const std::string_view after_tag =
+                open_tag_.empty() ? probe.substr(pos)
+                                  : lstrip_unicode(probe.substr(pos + open_tag_.size()));
+            if (after_tag.empty()) {
+                next_block = pos;
+                next_block_incomplete = true;
+                break;
+            }
+            const ParsedHeader im =
+                parse_tag_header(after_tag, tag_spec_.invoke_open, tag_spec_.invoke_name_close);
+            if (im.status == HeaderStatus::matched && !parse::trim_ascii(im.inner).empty()) {
+                next_block = pos;
+                break;
+            }
+            if (im.status == HeaderStatus::incomplete) {
+                next_block = pos;
+                next_block_incomplete = true;
+                break;
+            }
+            pos += block_tag.size();
+        }
+    }
+    const std::string_view before_next =
+        next_block == std::string_view::npos ? probe : probe.substr(0, next_block);
+    if ((!tag_spec_.param_close.empty() &&
+         before_next.find(tag_spec_.param_close) != std::string_view::npos) ||
+        (!tag_spec_.invoke_close.empty() &&
+         before_next.find(tag_spec_.invoke_close) != std::string_view::npos)) {
+        return CloseVerdict::reject_literal;
+    }
+    if (next_block != std::string_view::npos && !next_block_incomplete) {
+        return CloseVerdict::confirm_close;
+    }
+    return (is_eof || after_close.size() >= k_max_value_probe_bytes) ? CloseVerdict::confirm_close
+                                                                     : CloseVerdict::need_more;
+}
+
+TagToolParser::CloseVerdict TagToolParser::validate_invoke_tail(std::string_view after_invoke,
+                                                                bool nested_active,
+                                                                bool is_eof) const {
+    const auto incomplete = [&](std::size_t n) noexcept {
+        if (is_eof) return CloseVerdict::confirm_close;
+        return n >= k_max_value_probe_bytes ? CloseVerdict::reject_literal : CloseVerdict::need_more;
+    };
+    const std::string_view ws = lstrip_unicode(after_invoke);
+    if (ws.empty()) return incomplete(after_invoke.size());
+    if (!close_tag_.empty() && ws.starts_with(close_tag_)) {
+        return validate_close_tail(ws.substr(close_tag_.size()), nested_active, is_eof);
+    }
+    if (is_partial_prefix(ws, close_tag_)) return incomplete(after_invoke.size());
+
+    if (!nested_active) {
+        const auto check_next_invoke = [&](std::string_view invoke_start) -> CloseVerdict {
+            const ParsedHeader im =
+                parse_tag_header(invoke_start, tag_spec_.invoke_open, tag_spec_.invoke_name_close);
+            if (im.status == HeaderStatus::incomplete) return incomplete(after_invoke.size());
+            if (im.status != HeaderStatus::matched || parse::trim_ascii(im.inner).empty()) {
+                return CloseVerdict::reject_literal;
+            }
+            const std::string_view after_hdr = invoke_start.substr(im.end);
+            const std::string_view next = lstrip_unicode(after_hdr);
+            if (next.empty()) return incomplete(after_invoke.size());
+            if (!tag_spec_.invoke_close.empty() && !next.starts_with(tag_spec_.invoke_close)) {
+                if (is_partial_prefix(next, tag_spec_.invoke_close)) {
+                    return incomplete(after_invoke.size());
+                }
+                const ParsedHeader pm =
+                    parse_tag_header(next, tag_spec_.param_open, tag_spec_.param_name_close);
+                if (pm.status == HeaderStatus::incomplete) return incomplete(after_invoke.size());
+                if (pm.status != HeaderStatus::matched ||
+                    strip_param_string_attr(pm.inner, tag_spec_).first.empty()) {
+                    return CloseVerdict::reject_literal;
+                }
+            }
+            const std::string_view probe_hdr = after_hdr.substr(
+                0, std::min(after_hdr.size(), k_max_value_probe_bytes + max_tag_bytes()));
+            const std::size_t i2 = tag_spec_.invoke_close.empty()
+                                       ? std::string_view::npos
+                                       : probe_hdr.find(tag_spec_.invoke_close);
+            if (i2 == std::string_view::npos) {
+                if (is_eof || after_invoke.size() >= k_max_value_probe_bytes) {
+                    return CloseVerdict::confirm_close;
+                }
+                return CloseVerdict::need_more;
+            }
+            const std::string_view after_i2 =
+                lstrip_unicode(after_hdr.substr(i2 + tag_spec_.invoke_close.size()));
+            if (after_i2.empty()) return incomplete(after_invoke.size());
+            if (!close_tag_.empty() && after_i2.starts_with(close_tag_)) {
+                return validate_close_tail(after_i2.substr(close_tag_.size()), false, is_eof);
+            }
+            if (is_partial_prefix(after_i2, close_tag_)) return incomplete(after_invoke.size());
+            if ((!tag_spec_.invoke_open.empty() && after_i2.starts_with(tag_spec_.invoke_open)) ||
+                (!open_tag_.empty() && after_i2.starts_with(open_tag_))) {
+                return CloseVerdict::confirm_close;
+            }
+            if (is_partial_prefix(after_i2, tag_spec_.invoke_open) ||
+                is_partial_prefix(after_i2, open_tag_)) {
+                return incomplete(after_invoke.size());
+            }
+            if (close_tag_.empty() && close_on_non_tag_after_invoke_) {
+                if ((!tag_spec_.param_close.empty() &&
+                     after_i2.starts_with(tag_spec_.param_close)) ||
+                    (!tag_spec_.invoke_close.empty() &&
+                     after_i2.starts_with(tag_spec_.invoke_close))) {
+                    return CloseVerdict::reject_literal;
+                }
+                return CloseVerdict::confirm_close;
+            }
+            return CloseVerdict::reject_literal;
+        };
+
+        if (ws.starts_with(tag_spec_.invoke_open) || is_partial_prefix(ws, tag_spec_.invoke_open)) {
+            return check_next_invoke(ws);
+        }
+        if (!open_tag_.empty() && ws.starts_with(open_tag_)) {
+            const std::string_view next = lstrip_unicode(ws.substr(open_tag_.size()));
+            if (next.empty()) return incomplete(after_invoke.size());
+            return check_next_invoke(next);
+        }
+        if (is_partial_prefix(ws, open_tag_)) return incomplete(after_invoke.size());
+    }
+
+    if (close_tag_.empty() && close_on_non_tag_after_invoke_) {
+        if ((!tag_spec_.param_close.empty() && ws.starts_with(tag_spec_.param_close)) ||
+            (!tag_spec_.invoke_close.empty() && ws.starts_with(tag_spec_.invoke_close))) {
+            return CloseVerdict::reject_literal;
+        }
+        if (is_partial_prefix(ws, tag_spec_.param_close) ||
+            is_partial_prefix(ws, tag_spec_.invoke_close)) {
+            return incomplete(after_invoke.size());
+        }
+        if (!nested_active) return CloseVerdict::confirm_close;
+    }
+    return CloseVerdict::reject_literal;
+}
+
+TagToolParser::CloseVerdict TagToolParser::validate_next_param(std::string_view after_param_open,
+                                                               std::string_view param_name,
+                                                               bool has_string_attr,
+                                                               std::size_t probe_bytes,
+                                                               bool nested_active, bool is_eof,
+                                                               const Json& tools) const {
+    const bool is_seen =
+        std::find(seen_params_.begin(), seen_params_.end(), param_name) != seen_params_.end();
+    const Json* cur_schema = param_schema(tools, active_fn_name_, param_key_);
+    const bool cur_is_string_like =
+        is_streaming_string_ ||
+        (!param_is_string_.has_value() && (cur_schema == nullptr || is_string_schema(*cur_schema)));
+    if (is_seen && cur_is_string_like) return CloseVerdict::reject_literal;
+
+    const Json* props = function_properties(tools, active_fn_name_);
+    const bool has_schema = props != nullptr && !props->empty();
+    const bool declared = has_schema && props->contains(std::string(param_name));
+    if (has_schema && !declared && !has_string_attr) return CloseVerdict::reject_literal;
+
+    const std::string_view probe_body = after_param_open.substr(
+        0, std::min(after_param_open.size(), k_max_value_probe_bytes + max_tag_bytes()));
+    const std::size_t p2 = find_tag_respecting_json_strings(probe_body, tag_spec_.param_close);
+    const std::size_t i2 = find_tag_respecting_json_strings(probe_body, tag_spec_.invoke_close);
+    if (p2 < i2) {
+        const std::string_view after_p2 =
+            lstrip_unicode(after_param_open.substr(p2 + tag_spec_.param_close.size()));
+        if (after_p2.empty()) {
+            return (is_eof || probe_bytes >= k_max_value_probe_bytes) ? CloseVerdict::confirm_close
+                                                                      : CloseVerdict::need_more;
+        }
+        if (!tag_spec_.invoke_close.empty() && after_p2.starts_with(tag_spec_.invoke_close)) {
+            return validate_invoke_tail(after_p2.substr(tag_spec_.invoke_close.size()),
+                                        nested_active, is_eof);
+        }
+        if (is_partial_prefix(after_p2, tag_spec_.invoke_close)) {
+            return is_eof ? CloseVerdict::confirm_close : CloseVerdict::need_more;
+        }
+        if (!close_tag_.empty() && after_p2.starts_with(close_tag_)) {
+            return validate_close_tail(after_p2.substr(close_tag_.size()), nested_active, is_eof);
+        }
+        if (is_partial_prefix(after_p2, close_tag_)) {
+            return is_eof ? CloseVerdict::confirm_close : CloseVerdict::need_more;
+        }
+        const ParsedHeader pm2 =
+            parse_tag_header(after_p2, tag_spec_.param_open, tag_spec_.param_name_close);
+        if (pm2.status == HeaderStatus::matched &&
+            !strip_param_string_attr(pm2.inner, tag_spec_).first.empty()) {
+            return CloseVerdict::confirm_close;
+        }
+        if (pm2.status == HeaderStatus::incomplete) {
+            return is_eof ? CloseVerdict::confirm_close : CloseVerdict::need_more;
+        }
+        const ParsedHeader im2 =
+            parse_tag_header(after_p2, tag_spec_.invoke_open, tag_spec_.invoke_name_close);
+        if (im2.status == HeaderStatus::matched && !parse::trim_ascii(im2.inner).empty()) {
+            return validate_invoke_tail(after_p2, nested_active, is_eof);
+        }
+        return im2.status == HeaderStatus::incomplete
+                   ? (is_eof ? CloseVerdict::confirm_close : CloseVerdict::need_more)
+                   : CloseVerdict::reject_literal;
+    }
+    if (i2 != std::string_view::npos) {
+        return validate_invoke_tail(after_param_open.substr(i2 + tag_spec_.invoke_close.size()),
+                                    nested_active, is_eof);
+    }
+    return (is_eof || probe_bytes >= k_max_value_probe_bytes) ? CloseVerdict::confirm_close
+                                                              : CloseVerdict::need_more;
+}
+
+TagToolParser::CloseVerdict TagToolParser::classify_value_close(std::size_t pos,
+                                                                std::string_view matched_tag,
+                                                                bool is_eof,
+                                                                const Json& tools) const {
+    const bool nested_active = scan_.is_nested();
+    const std::string_view tail = std::string_view(buf_).substr(pos + matched_tag.size());
+    if (matched_tag == tag_spec_.invoke_close) {
+        return validate_invoke_tail(tail, nested_active, is_eof);
+    }
+    if (matched_tag == tag_spec_.param_close) {
+        if (!is_eof && scan_.same_line_param_depth > 0) return CloseVerdict::reject_literal;
+        const auto incomplete = [&]() noexcept {
+            if (is_eof) return CloseVerdict::confirm_close;
+            return tail.size() >= k_max_value_probe_bytes ? CloseVerdict::reject_literal
+                                                          : CloseVerdict::need_more;
+        };
+        const std::string_view ws = lstrip_unicode(tail);
+        if (ws.empty()) return incomplete();
+        if (!tag_spec_.invoke_close.empty() && ws.starts_with(tag_spec_.invoke_close)) {
+            return validate_invoke_tail(ws.substr(tag_spec_.invoke_close.size()), nested_active,
+                                        is_eof);
+        }
+        if (is_partial_prefix(ws, tag_spec_.invoke_close)) return incomplete();
+        const ParsedHeader pm =
+            parse_tag_header(ws, tag_spec_.param_open, tag_spec_.param_name_close);
+        if (pm.status == HeaderStatus::incomplete) return incomplete();
+        if (pm.status == HeaderStatus::matched) {
+            const auto [name, attr] = strip_param_string_attr(pm.inner, tag_spec_);
+            if (name.empty()) return CloseVerdict::reject_literal;
+            return validate_next_param(ws.substr(pm.end), name, attr.has_value(), tail.size(),
+                                       nested_active, is_eof, tools);
+        }
+        const ParsedHeader im =
+            parse_tag_header(ws, tag_spec_.invoke_open, tag_spec_.invoke_name_close);
+        if (im.status == HeaderStatus::incomplete) return incomplete();
+        if (im.status == HeaderStatus::matched && !parse::trim_ascii(im.inner).empty()) {
+            return validate_invoke_tail(ws, nested_active, is_eof);
+        }
+        if (!close_tag_.empty() && ws.starts_with(close_tag_)) {
+            return validate_close_tail(ws.substr(close_tag_.size()), nested_active, is_eof);
+        }
+        if (is_partial_prefix(ws, close_tag_)) return incomplete();
+        return CloseVerdict::reject_literal;
+    }
+
+    if (nested_active || scan_.inner_param_depth > 0) return CloseVerdict::reject_literal;
+    const std::size_t value_start =
+        (!is_streaming_string_ && !buf_.empty() && buf_[0] == '\n') ? 1u : 0u;
+    if (pos <= value_start && scan_.last_flushed_char == '\0') return CloseVerdict::reject_literal;
+    const char prev_ch = pos > 0 ? buf_[pos - 1u] : scan_.last_flushed_char;
+    if (prev_ch != '\n') return CloseVerdict::reject_literal;
+    const std::string_view from_tag = std::string_view(buf_).substr(pos);
+    const ParsedHeader pm =
+        parse_tag_header(from_tag, tag_spec_.param_open, tag_spec_.param_name_close);
+    if (pm.status == HeaderStatus::rejected) return CloseVerdict::reject_literal;
+    if (pm.status == HeaderStatus::incomplete) {
+        return (is_eof || from_tag.size() >= k_max_value_probe_bytes) ? CloseVerdict::reject_literal
+                                                                      : CloseVerdict::need_more;
+    }
+    const auto [name, attr] = strip_param_string_attr(pm.inner, tag_spec_);
+    if (name.empty() ||
+        std::find(seen_params_.begin(), seen_params_.end(), name) != seen_params_.end()) {
+        return CloseVerdict::reject_literal;
+    }
+    const Json* props = function_properties(tools, active_fn_name_);
+    if (props != nullptr && !props->empty() && !props->contains(std::string(name))) {
+        return CloseVerdict::reject_literal;
+    }
+    const std::string_view body = from_tag.substr(pm.end);
+    const std::string_view probe_body =
+        body.substr(0, std::min(body.size(), k_max_value_probe_bytes + max_tag_bytes()));
+    const std::size_t p2 = find_tag_respecting_json_strings(probe_body, tag_spec_.param_close);
+    const std::size_t i2 = find_tag_respecting_json_strings(probe_body, tag_spec_.invoke_close);
+    if (p2 < i2) {
+        if (lstrip_unicode(body.substr(0, p2)).empty()) return CloseVerdict::reject_literal;
+        return validate_next_param(body, name, attr.has_value(), from_tag.size(), false, is_eof,
+                                   tools);
+    }
+    if (i2 != std::string_view::npos) {
+        return validate_invoke_tail(body.substr(i2 + tag_spec_.invoke_close.size()), false, is_eof);
+    }
+    return (is_eof || from_tag.size() >= k_max_value_probe_bytes) ? CloseVerdict::reject_literal
+                                                                  : CloseVerdict::need_more;
+}
+
+TagToolParser::StepOutcome TagToolParser::step_value(const ToolSink& sink, bool is_eof) {
     if (is_streaming_string_ && !has_checked_leading_nl_ && !buf_.empty()) {
         has_checked_leading_nl_ = true;
         if (buf_[0] == '\n') buf_.erase(0, 1);
     }
-    std::size_t end = std::string::npos;
-    std::string_view matched_tag;
-    for (const std::string_view tag :
-         {tag_spec_.param_close, tag_spec_.invoke_close, tag_spec_.param_open}) {
-        if (tag.empty()) continue;
-        const std::size_t at = buf_.find(tag, scanned_bytes_);
-        if (at < end) {
-            end = at;
-            matched_tag = tag;
-        }
-    }
-    if (end == std::string::npos) {
-        const std::size_t max_tag = std::max(
-            {close_tag_.size(), tag_spec_.param_close.size(), tag_spec_.invoke_close.size(),
-             tag_spec_.param_open.size()});
-        if (is_streaming_string_) {
-            const std::size_t hold_back = max_tag + 1u;
-            if (buf_.size() > hold_back) {
-                const std::size_t safe_end =
-                    trim_trailing_utf8_split(buf_, buf_.size() - hold_back);
-                if (safe_end > 0) {
-                    std::string escaped;
-                    escaped.reserve(safe_end + 8u);
-                    py::append_json_escaped(escaped, std::string_view(buf_.data(), safe_end));
-                    sink.append_args(*active_call_index_, escaped);
-                    buf_.erase(0, safe_end);
-                }
+    const std::size_t max_tag = max_tag_bytes();
+    const std::array<std::string_view, 3> cand_tags = {
+        tag_spec_.param_close,
+        tag_spec_.invoke_close,
+        tag_spec_.param_open,
+    };
+    std::array<std::size_t, 3> next_at = {0, 0, 0};
+    std::array<bool, 3> has_cached = {false, false, false};
+    while (true) {
+        std::size_t end = std::string::npos;
+        std::string_view matched_tag;
+        for (std::size_t k = 0; k < cand_tags.size(); ++k) {
+            if (cand_tags[k].empty()) continue;
+            if (!has_cached[k] ||
+                (next_at[k] != std::string::npos && next_at[k] < scan_.scanned_bytes)) {
+                next_at[k] = buf_.find(cand_tags[k], scan_.scanned_bytes);
+                has_cached[k] = true;
             }
-            scanned_bytes_ = 0;
-        } else {
-            scanned_bytes_ = buf_.size() - std::min(buf_.size(), max_tag);
+            if (next_at[k] < end) {
+                end = next_at[k];
+                matched_tag = cand_tags[k];
+            }
         }
-        return StepOutcome::need_more;
+        CloseVerdict verdict = CloseVerdict::no_candidate;
+        if (end != std::string::npos) {
+            update_nesting_depth(end);
+            verdict = classify_value_close(end, matched_tag, is_eof, sink.tools());
+        }
+        switch (verdict) {
+            case CloseVerdict::no_candidate:
+                if (is_streaming_string_ && buf_.size() > max_tag + 1u) {
+                    flush_streaming_prefix(buf_.size() - (max_tag + 1u), sink);
+                }
+                scan_.scanned_bytes =
+                    std::max(scan_.scanned_bytes, buf_.size() - std::min(buf_.size(), max_tag));
+                return StepOutcome::need_more;
+            case CloseVerdict::reject_literal:
+                scan_.scanned_bytes = end + matched_tag.size();
+                continue;
+            case CloseVerdict::need_more:
+                if (is_streaming_string_ && end > 1u) {
+                    const std::size_t before_size = buf_.size();
+                    flush_streaming_prefix(end - 1u, sink);
+                    scan_.scanned_bytes = end - (before_size - buf_.size());
+                } else {
+                    scan_.scanned_bytes = end;
+                }
+                return StepOutcome::need_more;
+            case CloseVerdict::confirm_close:
+                if (is_streaming_string_) {
+                    finish_streaming_string(std::string_view(buf_).substr(0, end), sink);
+                } else {
+                    emit_param(unwrap_newlines(std::string_view(buf_).substr(0, end)), sink);
+                }
+                buf_.erase(0, end + (matched_tag == tag_spec_.param_close ? matched_tag.size() : 0));
+                phase_ = Phase::invoke;
+                scan_.reset();
+                return StepOutcome::continue_loop;
+        }
     }
-    if (is_streaming_string_) {
-        finish_streaming_string(std::string_view(buf_).substr(0, end), sink);
-    } else {
-        emit_param(unwrap_newlines(std::string_view(buf_).substr(0, end)), sink);
-    }
-    buf_.erase(0, end + (matched_tag == tag_spec_.param_close ? matched_tag.size() : 0));
-    phase_ = Phase::invoke;
-    scanned_bytes_ = 0;
-    return StepOutcome::continue_loop;
 }
 
 TagToolParser::StepOutcome TagToolParser::step_open(const ToolSink& sink) {
@@ -542,14 +1024,14 @@ TagToolParser::StepOutcome TagToolParser::step_open(const ToolSink& sink) {
     }
     if (!open_tag_.empty() && buf_.starts_with(open_tag_)) {
         buf_.erase(0, open_tag_.size());
-        scanned_bytes_ = 0;
+        scan_.scanned_bytes = 0;
         return StepOutcome::continue_loop;
     }
     if (tag_spec_.active() && buf_.starts_with(tag_spec_.invoke_open)) {
-        const std::size_t search_from = std::max(tag_spec_.invoke_open.size(), scanned_bytes_);
+        const std::size_t search_from = std::max(tag_spec_.invoke_open.size(), scan_.scanned_bytes);
         const std::size_t close_pos = buf_.find(tag_spec_.invoke_name_close, search_from);
         if (close_pos == std::string::npos) {
-            scanned_bytes_ =
+            scan_.scanned_bytes =
                 buf_.size() - std::min(buf_.size(), tag_spec_.invoke_name_close.size());
             return StepOutcome::need_more;
         }
@@ -558,7 +1040,7 @@ TagToolParser::StepOutcome TagToolParser::step_open(const ToolSink& sink) {
                     sink);
         buf_.erase(0, close_pos + tag_spec_.invoke_name_close.size());
         phase_ = Phase::invoke;
-        scanned_bytes_ = 0;
+        scan_.scanned_bytes = 0;
         return StepOutcome::continue_loop;
     }
     if ((tag_spec_.active() && is_partial_prefix(buf_, tag_spec_.invoke_open)) ||
@@ -567,7 +1049,7 @@ TagToolParser::StepOutcome TagToolParser::step_open(const ToolSink& sink) {
     }
     if (!has_any_invoke_) {
         phase_ = Phase::raw;
-        scanned_bytes_ = 0;
+        scan_.scanned_bytes = 0;
         raw_json_str_.reset();
         is_raw_json_ = !buf_.empty() && buf_[0] == '{';
         return StepOutcome::continue_loop;
@@ -578,7 +1060,7 @@ TagToolParser::StepOutcome TagToolParser::step_open(const ToolSink& sink) {
         return StepOutcome::closed;
     }
     erase_to_next_tag(buf_);
-    scanned_bytes_ = 0;
+    scan_.scanned_bytes = 0;
     return buf_.empty() ? StepOutcome::need_more : StepOutcome::continue_loop;
 }
 
@@ -593,29 +1075,23 @@ TagToolParser::StepOutcome TagToolParser::step_invoke(const ToolSink& sink) {
         return StepOutcome::closed;
     }
     if (tag_spec_.active() && buf_.starts_with(tag_spec_.param_open)) {
-        const std::size_t search_from = std::max(tag_spec_.param_open.size(), scanned_bytes_);
+        const std::size_t search_from = std::max(tag_spec_.param_open.size(), scan_.scanned_bytes);
         const std::size_t close_pos = buf_.find(tag_spec_.param_name_close, search_from);
         if (close_pos == std::string::npos) {
-            scanned_bytes_ =
+            scan_.scanned_bytes =
                 buf_.size() - std::min(buf_.size(), tag_spec_.param_name_close.size());
             return StepOutcome::need_more;
         }
-        std::string_view header = std::string_view(buf_).substr(
-            tag_spec_.param_open.size(), close_pos - tag_spec_.param_open.size());
-        param_is_string_.reset();
-        if (!tag_spec_.param_string_true_attr.empty() &&
-            header.ends_with(tag_spec_.param_string_true_attr)) {
-            header.remove_suffix(tag_spec_.param_string_true_attr.size());
-            param_is_string_ = true;
-        } else if (!tag_spec_.param_string_false_attr.empty() &&
-                   header.ends_with(tag_spec_.param_string_false_attr)) {
-            header.remove_suffix(tag_spec_.param_string_false_attr.size());
-            param_is_string_ = false;
-        }
-        param_key_ = std::string(parse::trim_ascii(header));
+        const auto [key, attr] = strip_param_string_attr(
+            std::string_view(buf_).substr(tag_spec_.param_open.size(),
+                                          close_pos - tag_spec_.param_open.size()),
+            tag_spec_);
+        param_is_string_ = attr;
+        param_key_ = std::string(key);
+        seen_params_.push_back(param_key_);
         buf_.erase(0, close_pos + tag_spec_.param_name_close.size());
         phase_ = Phase::value;
-        scanned_bytes_ = 0;
+        scan_.reset();
         is_streaming_string_ = false;
         has_checked_leading_nl_ = false;
         if (active_call_index_.has_value() &&
@@ -629,7 +1105,7 @@ TagToolParser::StepOutcome TagToolParser::step_invoke(const ToolSink& sink) {
         if (buf_.starts_with(tag_spec_.invoke_close)) buf_.erase(0, tag_spec_.invoke_close.size());
         const bool hit_limit = close_invoke(sink);
         phase_ = Phase::open;
-        scanned_bytes_ = 0;
+        scan_.scanned_bytes = 0;
         return hit_limit ? StepOutcome::limit_reached : StepOutcome::continue_loop;
     }
     if ((tag_spec_.active() && (is_partial_prefix(buf_, tag_spec_.param_open) ||
@@ -639,11 +1115,40 @@ TagToolParser::StepOutcome TagToolParser::step_invoke(const ToolSink& sink) {
         return StepOutcome::need_more;
     }
     erase_to_next_tag(buf_);
-    scanned_bytes_ = 0;
+    scan_.scanned_bytes = 0;
     return buf_.empty() ? StepOutcome::need_more : StepOutcome::continue_loop;
 }
 
 bool TagToolParser::flush(const ToolSink& sink) {
+    while (true) {
+        StepOutcome outcome = StepOutcome::need_more;
+        switch (phase_) {
+            case Phase::value:
+                outcome = step_value(sink, true);
+                break;
+            case Phase::invoke:
+                outcome = step_invoke(sink);
+                break;
+            case Phase::open:
+                outcome = step_open(sink);
+                break;
+            case Phase::raw:
+                outcome = StepOutcome::need_more;
+                break;
+        }
+        if (outcome == StepOutcome::continue_loop) continue;
+        if (outcome == StepOutcome::limit_reached) {
+            reset();
+            return true;
+        }
+        if (outcome == StepOutcome::closed) {
+            std::string rem = std::move(pending_remainder_);
+            reset();
+            if (!rem.empty()) sink.emit_remainder(std::move(rem));
+            return false;
+        }
+        break;
+    }
     bool hit_limit = false;
     if (phase_ == Phase::value) {
         std::string_view value = buf_;
@@ -678,6 +1183,7 @@ bool TagToolParser::flush(const ToolSink& sink) {
 void TagToolParser::open_invoke(std::string_view name, const ToolSink& sink) {
     has_any_invoke_ = true;
     has_any_param_ = false;
+    seen_params_.clear();
     active_call_index_.reset();
     active_fn_name_.clear();
     if (name.empty()) return;
@@ -731,6 +1237,7 @@ bool TagToolParser::close_invoke(const ToolSink& sink) {
     }
     active_call_index_.reset();
     active_fn_name_.clear();
+    seen_params_.clear();
     has_any_param_ = false;
     return hit_limit;
 }

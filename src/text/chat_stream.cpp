@@ -497,7 +497,16 @@ struct StreamDriver {
             },
             tool_parser);
         tool_parser.emplace<std::monostate>();
-        if (hit_limit) is_stopped_by_tool_limit = true;
+        if (hit_limit) {
+            is_stopped_by_tool_limit = true;
+            pending_text.clear();
+            return;
+        }
+        if (!pending_text.empty()) {
+            on_body_end(out);
+            notify_framer_tool_closed();
+            drain_pending_text(out);
+        }
     }
 
     void feed_tool_chunk(std::string_view chunk, std::vector<Delta>& out) {
@@ -657,6 +666,10 @@ bool ToolSink::finish_call() const {
 
 void ToolSink::emit_fallback_content(std::string_view fallback) const {
     driver->on_content(fallback, *out);
+}
+
+void ToolSink::emit_remainder(std::string remainder) const {
+    if (!remainder.empty()) driver->pending_text.push_back(std::move(remainder));
 }
 
 const nlohmann::ordered_json& ToolSink::tools() const noexcept { return driver->tools; }

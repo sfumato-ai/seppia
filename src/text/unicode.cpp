@@ -203,6 +203,25 @@ int decimal_value(std::int32_t codepoint) noexcept {
     return (codepoint - start) % 10;
 }
 
+std::string_view py_lstrip(std::string_view text) noexcept {
+    std::size_t begin = 0;
+    while (begin < text.size()) {
+        const auto byte = static_cast<unsigned char>(text[begin]);
+        if (byte < 0x80u) {
+            if (!is_py_space(static_cast<std::int32_t>(byte))) break;
+            ++begin;
+            continue;
+        }
+        utf8proc_int32_t cp = 0;
+        const utf8proc_ssize_t len =
+            utf8proc_iterate(reinterpret_cast<const utf8proc_uint8_t*>(text.data() + begin),
+                             static_cast<utf8proc_ssize_t>(text.size() - begin), &cp);
+        if (len <= 0 || !is_py_space(cp)) break;
+        begin += static_cast<std::size_t>(len);
+    }
+    return text.substr(begin);
+}
+
 std::string_view py_strip(std::string_view text) {
     text = py_rstrip(text);
     std::size_t begin = 0;
