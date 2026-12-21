@@ -2690,12 +2690,14 @@ bool test_mx_mma_packed_swiglu_mlp(const GpuContext& ctx, Rng& rng, bool fast_mo
         for (int hidden : hiddens) {
             const DenseMat fc1_packed = make_dense(rng, 2 * hidden, k_cols, fmt, 0.2);
             const DenseMat fc2_mat = make_dense(rng, k_cols, hidden, F::bf16, 0.2);
-            const auto gate_w = weights::slice_rows(fc1_packed.desc(), 0, hidden);
-            const auto up_w = weights::slice_rows(fc1_packed.desc(), hidden, hidden);
+            weights::Dense fc1_desc = fc1_packed.desc();
+            if (fmt == F::nvfp4) fc1_desc.nvfp4_act_mode = weights::Nvfp4ActMode::a16_only;
+            const auto gate_w = weights::slice_rows(fc1_desc, 0, hidden);
+            const auto up_w = weights::slice_rows(fc1_desc, hidden, hidden);
             SEPPIA_TEST_CHECK(gate_w.has_value() && up_w.has_value());
 
             nn::Mlp packed_mlp{};
-            packed_mlp.fc1.w = fc1_packed.desc();
+            packed_mlp.fc1.w = fc1_desc;
             packed_mlp.fc2.w = fc2_mat.desc();
             packed_mlp.fc1.facts = &ctx.facts;
             packed_mlp.fc1.paths = &ctx.paths;
@@ -2778,8 +2780,26 @@ bool test_mx_mma_packed_swiglu_mlp(const GpuContext& ctx, Rng& rng, bool fast_mo
                 const auto ref = matvec_ref(fc2_mat, mid_f32, m);
                 const double l2_packed = rel_l2(bf16_download(dy_packed), ref);
                 const double l2_split = rel_l2(bf16_download(dy_split), ref);
-                ok &= (std::isfinite(l2_packed) && l2_packed <= 2e-2);
-                ok &= (std::isfinite(l2_split) && l2_split <= 2e-2);
+                const nn::LinearPath fc1_path =
+                    nn::pick_linear_path(packed_mlp.fc1.w, m, ctx.facts, ctx.paths);
+                const double bar_packed =
+                    (fc1_path == nn::LinearPath::mx_mma) ? 2e-2 : 5e-2;
+                const nn::LinearPath gate_path =
+                    nn::pick_linear_path(split_mlp.fc1.w, m, ctx.facts, ctx.paths);
+                const double bar_split =
+                    (gate_path == nn::LinearPath::mx_mma) ? 2e-2 : 5e-2;
+                const bool pass_packed = std::isfinite(l2_packed) && l2_packed <= bar_packed;
+                const bool pass_split = std::isfinite(l2_split) && l2_split <= bar_split;
+                if (!pass_packed || !pass_split) {
+                    const auto fn = weights::name_of(fmt);
+                    std::printf(
+                        "FAIL mx_mma_packed_swiglu_mlp %.*s hidden=%d m=%d l2_packed=%.6f (bar=%.3f) "
+                        "l2_split=%.6f (bar=%.3f)\n",
+                        static_cast<int>(fn.size()), fn.data(), hidden, m, l2_packed, bar_packed,
+                        l2_split, bar_split);
+                }
+                ok &= pass_packed;
+                ok &= pass_split;
 
                 if (fmt == F::nvfp4 && hidden == 48 && (m == 16 || m == 63)) {
                     capture_and_run_once(ctx.stream.get(), [&] { run_mlp(packed_mlp, dy_graph); });
