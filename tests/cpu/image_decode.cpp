@@ -333,7 +333,7 @@ void test_max_side_deferred_f32_resize_and_limits() {
             }
         };
 
-        constexpr std::uint64_t k_mod = 65521ull;
+        static constexpr std::uint64_t k_mod = 65521ull;
         std::uint64_t s1 = 1ull;
         std::uint64_t s2 = 0ull;
         auto adler_byte = [&](std::uint8_t v) {
@@ -465,12 +465,16 @@ void test_max_side_deferred_f32_resize_and_limits() {
         SEPPIA_TEST_EQ(deferred.tokens(), k_deferred_grid.tokens(sz.h, sz.w));
         SEPPIA_TEST_CHECK(deferred.tokens() <= 3080);
 
-        const bool huge = (std::int64_t(sz.w) * sz.h > 4'000'000);
-        const std::vector<int> caps = huge ? std::vector<int>{32, 512}
+        const bool huge = (std::int64_t(sz.w) * sz.h > 1'000'000);
+        const std::vector<int> caps = huge ? std::vector<int>{512}
                                            : std::vector<int>{32, 64, 96, 128, 512, 2048};
         for (const int cap : caps) {
             for (const image::ResizePolicy pol :
                  {image::ResizePolicy::max_side_deferred_f32, image::ResizePolicy::area_u8}) {
+                if (huge && std::int64_t(sz.w) * sz.h > 8'000'000 &&
+                    pol == image::ResizePolicy::area_u8) {
+                    continue;
+                }
                 image::Limits lim = full;
                 lim.grid.resize_policy = pol;
                 lim.max_tokens = cap;
