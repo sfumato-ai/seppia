@@ -55,5 +55,15 @@ int main() {
         }
         const std::string deep = std::string(905, '[') + std::string(905, ']');
         SEPPIA_TEST_THROWS(py::json_loads(deep), py::JsonDecodeError);
+
+        const std::string deep_arr = std::string(1000, '[') + "1" + std::string(1000, ']');
+        SEPPIA_TEST_THROWS(py::json_loads(deep_arr), py::JsonDecodeError);
+
+        std::string deep_obj;
+        deep_obj.reserve(6005);
+        for (int i = 0; i < 1000; ++i) deep_obj += "{\"a\":";
+        deep_obj += "1";
+        deep_obj.append(1000, '}');
+        SEPPIA_TEST_THROWS(py::json_loads(deep_obj), py::JsonDecodeError);
     });
 }

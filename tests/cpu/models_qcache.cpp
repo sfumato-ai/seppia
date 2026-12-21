@@ -3,11 +3,13 @@
 #include "models/common/qcache.h"
 #include "test_support.h"
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -174,6 +176,50 @@ void test_invalidation_cases() {
         trunc.resize(trunc.size() - 16);
         const auto p = tmp.child("trunc.qcache");
         write_corrupt(p, std::move(trunc));
+        SEPPIA_TEST_CHECK(!qcache::load(p, k).has_value());
+    }
+    {
+        auto bad_rec_off = original;
+        qcache::EntryRecord rec{};
+        std::memcpy(&rec, bad_rec_off.data() + sizeof(qcache::Header), sizeof(rec));
+        rec.data_offset_bytes = original.size() + 64u;
+        std::memcpy(bad_rec_off.data() + sizeof(qcache::Header), &rec, sizeof(rec));
+        const auto p = tmp.child("bad_rec_off.qcache");
+        write_corrupt(p, std::move(bad_rec_off));
+        SEPPIA_TEST_CHECK(!qcache::load(p, k).has_value());
+    }
+    {
+        auto bad_rec_sz = original;
+        qcache::EntryRecord rec{};
+        std::memcpy(&rec, bad_rec_sz.data() + sizeof(qcache::Header), sizeof(rec));
+        rec.data_bytes = std::numeric_limits<uint64_t>::max() - 32u;
+        std::memcpy(bad_rec_sz.data() + sizeof(qcache::Header), &rec, sizeof(rec));
+        const auto p = tmp.child("bad_rec_sz.qcache");
+        write_corrupt(p, std::move(bad_rec_sz));
+        SEPPIA_TEST_CHECK(!qcache::load(p, k).has_value());
+    }
+    {
+        const auto extra1 = tmp.child("extra1.gguf");
+        const auto extra2 = tmp.child("extra2.gguf");
+        test::write_text_file(extra1, "extra-a");
+        test::write_text_file(extra2, "extra-b");
+        const auto base_m = tmp.child("base_m.gguf");
+        test::write_text_file(base_m, "base-model");
+        const std::array<std::filesystem::path, 1> e1 = {extra1};
+        const std::array<std::filesystem::path, 1> e2 = {extra2};
+        const uint64_t fp_base = qcache::fingerprint(base_m);
+        const uint64_t fp_e1 = qcache::fingerprint(base_m, e1);
+        const uint64_t fp_e2 = qcache::fingerprint(base_m, e2);
+        SEPPIA_TEST_CHECK(fp_base != fp_e1 && fp_e1 != fp_e2);
+        const uint64_t kp1 = qcache::key(fp_e1, uint64_t{0x1111ULL});
+        const uint64_t kp2 = qcache::key(fp_e1, uint64_t{0x2222ULL});
+        SEPPIA_TEST_CHECK(kp1 != kp2);
+    }
+    {
+        auto bitflip = original;
+        bitflip.back() ^= std::byte{0x01};
+        const auto p = tmp.child("payload_bitflip.qcache");
+        write_corrupt(p, std::move(bitflip));
         SEPPIA_TEST_CHECK(!qcache::load(p, k).has_value());
     }
 }

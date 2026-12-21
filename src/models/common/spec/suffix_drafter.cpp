@@ -158,11 +158,16 @@ class SuffixDrafter final : public Drafter {
 
     std::vector<ConstDeviceSpan> checkpoint_read_spans() const override { return {}; }
     std::vector<DeviceSpan> checkpoint_write_spans() override { return {}; }
-    std::span<const int32_t> context_tokens() const noexcept override { return {}; }
+    std::span<const int32_t> context_tokens() const noexcept override {
+        return slot_pool_.slot(0).tokens();
+    }
 
-    bool adopt_checkpoint(std::span<const int32_t> /*ctx_tokens*/, Stream stream) override {
+    bool adopt_checkpoint(std::span<const int32_t> ctx_tokens, Stream stream) override {
         last_stream_ = stream;
         slot_pool_.slot(0).reset();
+        if (!ctx_tokens.empty()) {
+            slot_pool_.slot(0).append(0, ctx_tokens);
+        }
         slot_pool_.slot(0).save_checkpoint();
         aimd_.reset();
         return true;

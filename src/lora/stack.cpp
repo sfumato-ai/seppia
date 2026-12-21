@@ -9,10 +9,12 @@
 #include "core/os.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstddef>
 #include <cstdio>
 #include <cstring>
+#include <fstream>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -597,15 +599,29 @@ uint64_t hash_files(uint64_t seed,
                     std::span<const std::pair<std::filesystem::path, float>> loras) noexcept {
     uint64_t h = seed;
     for (const auto& [lora_path, lora_scale] : loras) {
+        if (lora_scale == 0.0f) continue;
         h = math::fnv1a64(os::path_utf8(lora_path), h);
         h = math::fnv1a64(&lora_scale, sizeof(lora_scale), h);
         std::error_code ec;
-        std::filesystem::path size_path = lora_path;
+        std::filesystem::path content_path = lora_path;
         if (std::filesystem::is_directory(lora_path, ec)) {
-            size_path = lora_path / "adapter_model.safetensors";
+            content_path = lora_path / "adapter_model.safetensors";
         }
-        const auto lora_file_bytes = std::filesystem::file_size(size_path, ec);
+        const auto lora_file_bytes = std::filesystem::file_size(content_path, ec);
         h = math::hash_combine(h, ec ? 0u : static_cast<uint64_t>(lora_file_bytes));
+        try {
+            std::ifstream in(content_path, std::ios::binary);
+            if (in.is_open()) {
+                math::Checksum64 cs(h);
+                std::array<char, 65536> buf{};
+                while (in.read(buf.data(), static_cast<std::streamsize>(buf.size())) ||
+                       in.gcount() > 0) {
+                    cs.update(buf.data(), static_cast<std::size_t>(in.gcount()));
+                }
+                h = cs.finish();
+            }
+        } catch (...) {
+        }
     }
     return h;
 }

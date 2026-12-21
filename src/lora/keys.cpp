@@ -193,6 +193,8 @@ std::optional<ParsedKey> parse_adapter_key(std::string_view name) noexcept {
         {".diff_b", KeyRole::diff_b},
         {".diff", KeyRole::diff},
         {".dora_scale", KeyRole::dora_scale},
+        {".lora_magnitude_vector.weight", KeyRole::dora_scale},
+        {".lora_magnitude_vector", KeyRole::dora_scale},
         {".alpha", KeyRole::alpha},
     };
     for (const SuffixRule& r : k_suffixes) {
@@ -209,6 +211,7 @@ std::optional<ParsedKey> parse_adapter_key(std::string_view name) noexcept {
             {".lora_down.", KeyRole::lora_down},
             {".lora_up.", KeyRole::lora_up},
             {".lora_mid.", KeyRole::lora_mid},
+            {".lora_magnitude_vector.", KeyRole::dora_scale},
         };
         for (const SuffixRule& r : k_infixes) {
             const std::size_t pos = no_w.rfind(r.suffix);

@@ -12,6 +12,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <memory>
 
 namespace seppia::image {
@@ -40,6 +41,66 @@ void check_dimensions(int width_px, int height_px, const Limits& limits) {
 bool is_webp(std::span<const std::uint8_t> bytes) noexcept {
     return bytes.size() >= 12 && std::memcmp(bytes.data(), "RIFF", 4) == 0 &&
            std::memcmp(bytes.data() + 8, "WEBP", 4) == 0;
+}
+
+int parse_jpeg_exif_orientation(std::span<const std::uint8_t> bytes) noexcept {
+    if (bytes.size() < 4 || bytes[0] != 0xFF || bytes[1] != 0xD8) return 1;
+    for (std::size_t pos = 2; pos + 1 < bytes.size();) {
+        if (bytes[pos] != 0xFF) return 1;
+        while (pos < bytes.size() && bytes[pos] == 0xFF) ++pos;
+        if (pos >= bytes.size()) return 1;
+        const std::uint8_t m = bytes[pos++];
+        if (m == 0xD9 || m == 0xDA) return 1;
+        if ((m >= 0xD0 && m <= 0xD8) || m == 0x01) continue;
+        if (pos + 2 > bytes.size()) return 1;
+        const std::size_t len = (std::size_t(bytes[pos]) << 8) | bytes[pos + 1];
+        if (len < 2 || pos + len > bytes.size()) return 1;
+        if (m == 0xE1 && len >= 16 && std::memcmp(bytes.data() + pos + 2, "Exif\0\0", 6) == 0) {
+            const std::uint8_t* t = bytes.data() + pos + 8;
+            const std::size_t tlen = len - 8;
+            const bool le = (t[0] == 'I' && t[1] == 'I');
+            if (!le && !(t[0] == 'M' && t[1] == 'M')) return 1;
+            auto r16 = [&](std::size_t o) noexcept {
+                return std::uint16_t(le ? (t[o] | (std::uint16_t(t[o + 1]) << 8))
+                                        : ((std::uint16_t(t[o]) << 8) | t[o + 1]));
+            };
+            auto r32 = [&](std::size_t o) noexcept {
+                return le ? (std::uint32_t(r16(o)) | (std::uint32_t(r16(o + 2)) << 16))
+                          : ((std::uint32_t(r16(o)) << 16) | r16(o + 2));
+            };
+            const std::size_t ifd = r16(2) == 0x002Au ? r32(4) : 0u;
+            if (ifd < 8 || ifd + 2 > tlen) return 1;
+            for (std::size_t i = 0, n = r16(ifd); i < n && ifd + 2 + (i + 1) * 12 <= tlen; ++i) {
+                const std::size_t e = ifd + 2 + i * 12;
+                if (r16(e) == 0x0112u && r16(e + 2) == 3u && r32(e + 4) == 1u) {
+                    return (r16(e + 8) >= 1 && r16(e + 8) <= 8) ? static_cast<int>(r16(e + 8)) : 1;
+                }
+            }
+            return 1;
+        }
+        pos += len;
+    }
+    return 1;
+}
+
+void apply_exif_orientation(std::vector<std::uint8_t>& rgb, int& width_px, int& height_px, int orient) {
+    if (orient <= 1 || orient > 8) return;
+    static constexpr std::array<std::pair<int, int>, 9> k_map = {{
+        {0, 2}, {0, 2}, {1, 2}, {1, 3}, {0, 3}, {2, 0}, {3, 0}, {3, 1}, {2, 1},
+    }};
+    const int w = width_px, h = height_px, dw = orient >= 5 ? h : w, dh = orient >= 5 ? w : h;
+    const auto [ix, iy] = k_map[static_cast<std::size_t>(orient)];
+    std::vector<std::uint8_t> out(rgb.size());
+    for (int y = 0; y < h; ++y) {
+        for (int x = 0; x < w; ++x) {
+            const int c[4] = {x, w - 1 - x, y, h - 1 - y};
+            std::memcpy(out.data() + (std::size_t(c[iy]) * dw + c[ix]) * 3,
+                        rgb.data() + (std::size_t(y) * w + x) * 3, 3);
+        }
+    }
+    rgb = std::move(out);
+    width_px = dw;
+    height_px = dh;
 }
 
 DecodedRaw decode_webp(std::span<const std::uint8_t> bytes, const Limits& limits) {
@@ -91,6 +152,22 @@ DecodedRaw decode_webp(std::span<const std::uint8_t> bytes, const Limits& limits
 }
 
 DecodedRaw decode_stb(std::span<const std::uint8_t> bytes, const Limits& limits) {
+    std::vector<std::uint8_t> bmp_copy;
+    bool flip_top_down_bmp = false;
+    if (bytes.size() >= 26 && bytes[0] == 'B' && bytes[1] == 'M') {
+        std::uint32_t dib_sz = 0;
+        std::int32_t bi_h = 0;
+        std::memcpy(&dib_sz, bytes.data() + 14, 4);
+        std::memcpy(&bi_h, bytes.data() + 22, 4);
+        if (dib_sz >= 40 && bi_h < 0) {
+            if (bi_h == std::numeric_limits<std::int32_t>::min()) throw Error("image has invalid BMP height");
+            const std::int32_t pos_h = static_cast<std::int32_t>(-static_cast<std::int64_t>(bi_h));
+            bmp_copy.assign(bytes.begin(), bytes.end());
+            std::memcpy(bmp_copy.data() + 22, &pos_h, 4);
+            bytes = bmp_copy;
+            flip_top_down_bmp = true;
+        }
+    }
     const int length = int(bytes.size());
     DecodedRaw raw;
     if (!stbi_info_from_memory(bytes.data(), length, &raw.width_px, &raw.height_px, &raw.channels)) {
@@ -104,6 +181,13 @@ DecodedRaw decode_stb(std::span<const std::uint8_t> bytes, const Limits& limits)
     }
     raw.pixels = {pixels, +[](void* p) { stbi_image_free(p); }};
     if (raw.channels < 1 || raw.channels > 4) throw Error("image has an unsupported number of channels");
+    if (flip_top_down_bmp && raw.height_px > 1) {
+        const std::size_t row_bytes = std::size_t(raw.width_px) * std::size_t(raw.channels);
+        for (int y = 0; y < raw.height_px / 2; ++y) {
+            std::swap_ranges(pixels + std::size_t(y) * row_bytes, pixels + std::size_t(y + 1) * row_bytes,
+                             pixels + std::size_t(raw.height_px - 1 - y) * row_bytes);
+        }
+    }
     return raw;
 }
 
@@ -249,15 +333,16 @@ Image decode(std::span<const std::uint8_t> bytes, const Limits& limits) {
     if (bytes.empty()) throw Error("image is empty");
     if (bytes.size() > std::size_t(0x7FFFFFFF)) throw Error("image is too large");
     DecodedRaw raw = is_webp(bytes) ? decode_webp(bytes, limits) : decode_stb(bytes, limits);
-    const int width_px = raw.width_px;
-    const int height_px = raw.height_px;
+    int width_px = raw.width_px;
+    int height_px = raw.height_px;
 
     Image image;
-    image.source_width_px = width_px;
-    image.source_height_px = height_px;
     std::vector<std::uint8_t> rgb(std::size_t(width_px) * height_px * 3);
     composite_to_rgb(raw, rgb, limits.grid.alpha_bg);
     raw.pixels.reset();
+    apply_exif_orientation(rgb, width_px, height_px, parse_jpeg_exif_orientation(bytes));
+    image.source_width_px = width_px;
+    image.source_height_px = height_px;
 
     GridSpec eff = limits.grid;
     eff.tile_px = limits.tile_px > 0 ? limits.tile_px : (eff.tile_px > 0 ? eff.tile_px : k_tile_px);

@@ -47,6 +47,9 @@ int parse_exl3_trellis_bits(const checkpoint::TensorInfo& tr, int rows, int cols
 void check_exl3_vec(const checkpoint::TensorInfo& t, int expect_len, std::string_view tag) {
     SEPPIA_CHECK(t.storage == weights::Storage::f16,
                  "exl3 load: suh/svh must be F16 for " + std::string(tag));
+    SEPPIA_CHECK(t.shape.size() == 1 && t.shape[0] == static_cast<int64_t>(expect_len),
+                 "exl3 load: suh/svh must be 1D [" + std::to_string(expect_len) + "] for " +
+                     std::string(tag));
     SEPPIA_CHECK(t.bytes == static_cast<std::size_t>(expect_len) * sizeof(uint16_t),
                  "exl3 load: suh/svh size mismatch for " + std::string(tag));
 }

@@ -149,6 +149,23 @@ int map_router_status(RouterError err) noexcept {
     return 500;
 }
 
+std::string_view allowed_admin_methods(std::string_view p) noexcept {
+    if (p == "/admin" || p == "/hud" || p == "/v1/stats" || p == "/v1/stats/history" ||
+        p == "/v1/logs" || p == "/v1/models" || p == "/metrics" || p == "/admin/events" ||
+        p == "/admin/requests") {
+        return "GET";
+    }
+    if (p == "/admin/limits") return "GET, PATCH";
+    if (p == "/admin/drain" || p == "/admin/resume" || p == "/admin/cache/flush" ||
+        p == "/admin/cache/park" || p == "/admin/models/load" || p == "/admin/models/unload" ||
+        p == "/admin/models/sleep" || p == "/admin/models/wake" || p == "/admin/lora/load" ||
+        p == "/admin/lora/unload" ||
+        (p.starts_with("/admin/requests/") && p.ends_with("/cancel") && p.size() > 23)) {
+        return "POST";
+    }
+    return {};
+}
+
 }  // namespace
 
 RateLimiter::RateLimiter(int rpm_limit, int tpm_limit, ClockFn clock_fn)
@@ -355,13 +372,9 @@ HttpResponse Admin::handle(const HttpRequest& req,
     if (req.method == "GET") {
         if (p == "/admin/requests") return handle_requests_list(std::move(hdrs));
         if (p == "/admin/limits") return handle_get_limits(std::move(hdrs));
-        return fail(404, "no admin route for GET " + req.path, std::move(hdrs),
-                    RejectReason::not_found);
     }
     if (req.method == "PATCH") {
         if (p == "/admin/limits") return handle_patch_limits(req, std::move(hdrs));
-        return fail(404, "no admin route for PATCH " + req.path, std::move(hdrs),
-                    RejectReason::not_found);
     }
     if (req.method == "POST") {
         if (p == "/admin/drain") return handle_drain(req, std::move(hdrs));
@@ -382,10 +395,13 @@ HttpResponse Admin::handle(const HttpRequest& req,
                 p.substr(k_req_pfx.size(), p.size() - k_req_pfx.size() - k_cancel_sfx.size());
             return handle_request_cancel(id, std::move(hdrs));
         }
-        return fail(404, "no admin route for POST " + req.path, std::move(hdrs),
-                    RejectReason::not_found);
     }
-    return fail(405, "method not allowed", std::move(hdrs), RejectReason::bad_request);
+    if (const std::string_view allow = allowed_admin_methods(p); !allow.empty()) {
+        hdrs.emplace_back("Allow", std::string(allow));
+        return fail(405, "method not allowed", std::move(hdrs), RejectReason::bad_request);
+    }
+    return fail(404, "no admin route for " + req.method + " " + req.path, std::move(hdrs),
+                RejectReason::not_found);
 }
 
 HttpResponse Admin::handle_drain(const HttpRequest& req,

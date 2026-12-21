@@ -2,8 +2,11 @@
 #include "test_support.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
+#include <limits>
+#include <span>
 #include <vector>
 
 namespace {
@@ -100,10 +103,82 @@ void test_grid_spec_max_side_deferred() {
     SEPPIA_TEST_EQ(image::round_half_even_pos(769.5), 770);
 }
 
+void test_v26_extreme_aspect_bicubic_and_exotic_headers() {
+    for (const auto& [sh, sw, dh, dw] : std::vector<std::array<int, 4>>{
+             {1, 1, 1, 1},
+             {1, 1, 28, 28},
+             {1, 4000, 28, 28},
+             {4000, 1, 28, 28},
+             {28, 28, 1, 1},
+         }) {
+        std::vector<uint8_t> rgb(static_cast<std::size_t>(sh) * static_cast<std::size_t>(sw) * 3u,
+                                 128u);
+        const std::vector<float> out = image::resize_bicubic_opencv(rgb, sh, sw, dh, dw);
+        SEPPIA_TEST_EQ(out.size(),
+                       static_cast<std::size_t>(dh) * static_cast<std::size_t>(dw) * 3u);
+        for (float v : out) {
+            SEPPIA_TEST_CHECK(std::isfinite(v) && v >= -0.05f && v <= 1.05f);
+        }
+    }
+
+    {
+        std::vector<uint8_t> bmp(54 + 4 * 2, 0u);
+        bmp[0] = 'B';
+        bmp[1] = 'M';
+        const uint32_t fsz = static_cast<uint32_t>(bmp.size());
+        bmp[2] = static_cast<uint8_t>(fsz & 0xFFu);
+        bmp[10] = 54;
+        bmp[14] = 40;
+        bmp[18] = 1;
+        const int32_t neg_h = -2;
+        bmp[22] = static_cast<uint8_t>(neg_h & 0xFF);
+        bmp[23] = static_cast<uint8_t>((neg_h >> 8) & 0xFF);
+        bmp[24] = static_cast<uint8_t>((neg_h >> 16) & 0xFF);
+        bmp[25] = static_cast<uint8_t>((neg_h >> 24) & 0xFF);
+        bmp[26] = 1;
+        bmp[28] = 24;
+        bmp[54] = 10;
+        bmp[55] = 20;
+        bmp[56] = 30;
+        bmp[58] = 40;
+        bmp[59] = 50;
+        bmp[60] = 60;
+        const auto dec = image::decode(bmp, image::Limits{});
+        SEPPIA_TEST_EQ(dec.width_px, 1);
+        SEPPIA_TEST_EQ(dec.height_px, 2);
+        SEPPIA_TEST_EQ(dec.rgb.size(), std::size_t{6});
+        SEPPIA_TEST_EQ(dec.rgb[0], std::uint8_t{30});
+        SEPPIA_TEST_EQ(dec.rgb[1], std::uint8_t{20});
+        SEPPIA_TEST_EQ(dec.rgb[2], std::uint8_t{10});
+        SEPPIA_TEST_EQ(dec.rgb[3], std::uint8_t{60});
+        SEPPIA_TEST_EQ(dec.rgb[4], std::uint8_t{50});
+        SEPPIA_TEST_EQ(dec.rgb[5], std::uint8_t{40});
+
+        const int32_t min_h = std::numeric_limits<int32_t>::min();
+        bmp[22] = static_cast<uint8_t>(min_h & 0xFF);
+        bmp[23] = static_cast<uint8_t>((min_h >> 8) & 0xFF);
+        bmp[24] = static_cast<uint8_t>((min_h >> 16) & 0xFF);
+        bmp[25] = static_cast<uint8_t>((min_h >> 24) & 0xFF);
+        SEPPIA_TEST_THROWS((void)image::decode(bmp, image::Limits{}), image::Error);
+    }
+
+    {
+        const std::array<uint8_t, 33> bomb_png = {
+            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A,
+            0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52,
+            0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00,
+            0x08, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        };
+        SEPPIA_TEST_THROWS((void)image::decode(bomb_png, image::Limits{}), std::exception);
+    }
+}
+
 }  // namespace
 
 int main() {
-    test_bicubic_opencv_exactness();
-    test_grid_spec_max_side_deferred();
-    return 0;
+    return seppia::test::run("image_bicubic_opencv", [] {
+        test_bicubic_opencv_exactness();
+        test_grid_spec_max_side_deferred();
+        test_v26_extreme_aspect_bicubic_and_exotic_headers();
+    });
 }

@@ -1,13 +1,18 @@
 #pragma once
 
+#include <algorithm>
+#include <array>
+#include <bit>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <string_view>
 
 namespace seppia::math {
 
 inline constexpr uint64_t k_fnv1a64_offset = 14695981039346656037ULL;
 inline constexpr uint64_t k_fnv1a64_prime = 1099511628211ULL;
+inline constexpr uint64_t k_checksum64_seed = 0x243f6a8885a308d3ULL;
 
 constexpr bool is_pow2(std::size_t x) noexcept { return x != 0 && (x & (x - 1)) == 0; }
 
@@ -56,6 +61,70 @@ inline uint64_t fnv1a64(const void* data, std::size_t bytes,
 
 constexpr uint64_t hash_combine(uint64_t h, uint64_t v) noexcept {
     return h ^ (splitmix64(v) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2));
+}
+
+class Checksum64 {
+  public:
+    static constexpr uint64_t k_p1 = 0x9e3779b185ebca87ULL, k_p2 = 0xc2b2ae3d27d4eb4fULL;
+    static constexpr uint64_t k_p4 = 0x85ebca77c2b2ae63ULL, k_p5 = 0x27d4eb2f165667c5ULL;
+
+    explicit constexpr Checksum64(uint64_t seed = k_checksum64_seed) noexcept
+        : v1_(seed + k_p1 + k_p2), v2_(seed + k_p2), v3_(seed), v4_(seed - k_p1) {}
+
+    void update(const void* data, std::size_t bytes) noexcept {
+        if (bytes == 0 || data == nullptr) return;
+        const auto* p = static_cast<const uint8_t*>(data);
+        const uint8_t* const end = p + bytes;
+        total_bytes_ += bytes;
+        if (tail_len_ > 0) {
+            const std::size_t take = std::min(bytes, std::size_t{32} - tail_len_);
+            std::memcpy(tail_.data() + tail_len_, p, take);
+            p += take;
+            if ((tail_len_ += take) == 32) { consume_stripe(tail_.data()); tail_len_ = 0; }
+        }
+        for (; p + 32 <= end; p += 32) consume_stripe(p);
+        if (p < end) { tail_len_ = static_cast<std::size_t>(end - p); std::memcpy(tail_.data(), p, tail_len_); }
+    }
+
+    [[nodiscard]] uint64_t finish() const noexcept {
+        uint64_t h = v3_ + k_p5;
+        if (total_bytes_ >= 32) {
+            h = std::rotl(v1_, 1) + std::rotl(v2_, 7) + std::rotl(v3_, 12) + std::rotl(v4_, 18);
+            for (uint64_t v : {v1_, v2_, v3_, v4_}) h = (h ^ (std::rotl(v * k_p2, 31) * k_p1)) * k_p1 + k_p4;
+        }
+        h += total_bytes_;
+        const uint8_t* p = tail_.data();
+        const uint8_t* const end = p + tail_len_;
+        for (; p + 8 <= end; p += 8) h = std::rotl(h ^ (std::rotl(rd64(p) * k_p2, 31) * k_p1), 27) * k_p1 + k_p4;
+        for (; p < end; ++p) h = std::rotl(h ^ (static_cast<uint64_t>(*p) * k_p5), 11) * k_p1;
+        return fmix64(h);
+    }
+
+  private:
+    static uint64_t rd64(const uint8_t* p) noexcept {
+        uint64_t v = 0;
+        if constexpr (std::endian::native == std::endian::little) std::memcpy(&v, p, sizeof(v));
+        else for (int i = 0; i < 8; ++i) v |= static_cast<uint64_t>(p[i]) << (i * 8);
+        return v;
+    }
+
+    void consume_stripe(const uint8_t* p) noexcept {
+        v1_ = std::rotl(v1_ + rd64(p + 0) * k_p2, 31) * k_p1;
+        v2_ = std::rotl(v2_ + rd64(p + 8) * k_p2, 31) * k_p1;
+        v3_ = std::rotl(v3_ + rd64(p + 16) * k_p2, 31) * k_p1;
+        v4_ = std::rotl(v4_ + rd64(p + 24) * k_p2, 31) * k_p1;
+    }
+
+    uint64_t v1_ = 0, v2_ = 0, v3_ = 0, v4_ = 0, total_bytes_ = 0;
+    std::array<uint8_t, 32> tail_{};
+    std::size_t tail_len_ = 0;
+};
+
+inline uint64_t checksum64(const void* data, std::size_t bytes,
+                           uint64_t seed = k_checksum64_seed) noexcept {
+    Checksum64 cs(seed);
+    cs.update(data, bytes);
+    return cs.finish();
 }
 
 inline bool overlaps(const void* a, std::size_t a_bytes,

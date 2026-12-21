@@ -128,6 +128,7 @@ class SuffixIndex {
     std::size_t size() const noexcept { return hist_.size(); }
     std::size_t capacity() const noexcept { return hist_.capacity(); }
     int origin_pos() const noexcept { return origin_pos_; }
+    std::span<const int32_t> tokens() const noexcept { return hist_; }
 
     SuffixMatch lookup(int max_tokens = k_suffix_max_tokens) const noexcept;
     SuffixMatch lookup(std::span<const int32_t> context,

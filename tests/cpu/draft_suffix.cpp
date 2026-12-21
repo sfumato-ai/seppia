@@ -264,9 +264,7 @@ void test_tier2_mmap_and_validation() {
             write_bytes(bytes);
 
             draft::SuffixIndex corrupt_idx;
-            corrupt_idx.load_corpus(bad_path);
-            const draft::SuffixMatch m_safe = corrupt_idx.lookup(q);
-            SEPPIA_TEST_CHECK(m_safe.count > 0);
+            SEPPIA_TEST_THROWS(corrupt_idx.load_corpus(bad_path), std::runtime_error);
         }
     }
 }
@@ -1095,6 +1093,86 @@ void test_consensus_suffix_tier0_tier1_tier2() {
         }
         for (auto& th : threads) th.join();
         if (err) std::rethrow_exception(err);
+    }
+
+    {
+        seppia::test::TempDir tmp("seppia_suffix_interior_sa");
+        const auto bin_path = tmp.child("valid.bin");
+        const auto corrupt_path = tmp.child("interior_sa_oob.bin");
+        std::vector<int32_t> corpus;
+        for (int i = 0; i < 64; ++i) corpus.push_back(10 + (i % 17));
+        draft::SuffixIndex::build_corpus_file(bin_path, corpus);
+
+        std::ifstream in(bin_path, std::ios::binary);
+        std::vector<uint8_t> bytes((std::istreambuf_iterator<char>(in)),
+                                   std::istreambuf_iterator<char>());
+        draft::SuffixCorpusHeader hdr{};
+        SEPPIA_TEST_CHECK(bytes.size() >= sizeof(hdr));
+        std::memcpy(&hdr, bytes.data(), sizeof(hdr));
+        SEPPIA_TEST_CHECK(hdr.num_entries >= 4);
+        const std::size_t mid_idx = hdr.num_entries / 2;
+        const std::size_t sa_pos =
+            static_cast<std::size_t>(hdr.sa_offset) + mid_idx * sizeof(uint32_t);
+        SEPPIA_TEST_CHECK(sa_pos + sizeof(uint32_t) <= bytes.size());
+        const uint32_t oob_val = static_cast<uint32_t>(hdr.num_tokens + 7u);
+        std::memcpy(bytes.data() + sa_pos, &oob_val, sizeof(oob_val));
+        {
+            std::ofstream out(corrupt_path, std::ios::binary | std::ios::trunc);
+            out.write(reinterpret_cast<const char*>(bytes.data()),
+                      static_cast<std::streamsize>(bytes.size()));
+        }
+        draft::SuffixIndex bad_idx;
+        SEPPIA_TEST_THROWS(bad_idx.load_corpus(corrupt_path), std::runtime_error);
+    }
+
+    {
+        draft::SuffixSlotPool pool;
+        SEPPIA_TEST_EQ(pool.init(8), 8);
+        const std::vector<int32_t> seed_seq = {
+            10, 200, 300, 400, 401, 402, 1001,
+            20, 200, 300, 400, 401, 402, 1002,
+            30, 200, 300, 400, 401, 402, 1003,
+            40, 200, 300,
+        };
+        for (int s = 0; s < 8; ++s) pool.observe_slot(s, 0, seed_seq);
+
+        constexpr int k_threads = 8;
+        std::barrier gate(k_threads);
+        std::atomic<int> errs{0};
+        std::vector<std::thread> threads;
+        threads.reserve(k_threads);
+        for (int t = 0; t < k_threads; ++t) {
+            threads.emplace_back([&, t] {
+                try {
+                    gate.arrive_and_wait();
+                    for (int iter = 0; iter < 40; ++iter) {
+                        if (t == 0 && (iter % 4) == 0) {
+                            pool.reset_slot(0);
+                            pool.observe_slot(0, 0, seed_seq);
+                        } else {
+                            const draft::ProposeSlot req{
+                                .slot_id = t,
+                                .anchor_token_id = 300,
+                                .token_pos = 24,
+                                .max_draft_tokens = 4,
+                            };
+                            std::array<int32_t, 4> toks{};
+                            std::array<float, 4> confs{};
+                            std::array<int32_t, 1> cnt{};
+                            pool.propose_slots(std::span<const draft::ProposeSlot>(&req, 1), toks,
+                                               confs, cnt, 4);
+                            if (cnt[0] < 0 || cnt[0] > 4) {
+                                errs.fetch_add(1, std::memory_order_relaxed);
+                            }
+                        }
+                    }
+                } catch (...) {
+                    errs.fetch_add(1, std::memory_order_relaxed);
+                }
+            });
+        }
+        for (std::thread& th : threads) th.join();
+        SEPPIA_TEST_EQ(errs.load(std::memory_order_acquire), 0);
     }
 }
 

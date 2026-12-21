@@ -56,6 +56,17 @@ bool is_mode_a_public_path(std::string_view path) noexcept {
            path == "/v1/logs" || path == "/metrics";
 }
 
+bool is_public_post_path(std::string_view path) noexcept {
+    return path == "/v1/chat/completions" || path == "/v1/completions" ||
+           path == "/v1/messages" || path == "/v1/messages/count_tokens" ||
+           path == "/v1/responses";
+}
+
+std::string_view allowed_public_methods(std::string_view path, bool cors_enabled) noexcept {
+    if (is_public_post_path(path)) return cors_enabled ? "POST, OPTIONS" : "POST";
+    return cors_enabled ? "GET, OPTIONS" : "GET";
+}
+
 bool admin_path_needs_key(std::string_view path) noexcept {
     return path != "/admin" && path != "/hud";
 }
@@ -431,11 +442,15 @@ struct Server::Impl {
         return true;
     }
 
-    HttpResponse handle_options(std::vector<std::pair<std::string, std::string>> hdrs) const {
+    HttpResponse handle_options(std::string_view path,
+                                std::vector<std::pair<std::string, std::string>> hdrs) const {
         HttpResponse res;
         res.headers = std::move(hdrs);
         if (cors_origin.empty()) {
             res.status = 405;
+            if (route_allowed(path, false)) {
+                res.set_header("Allow", std::string(allowed_public_methods(path, false)));
+            }
             res.body = dump(error_body(405, "CORS preflight disabled"));
             return res;
         }
@@ -488,7 +503,7 @@ struct Server::Impl {
         if (!prepare_request(req, is_admin_listener, req_id, trace, hdrs, reject, presented)) {
             return reject;
         }
-        if (req.method == "OPTIONS") return handle_options(std::move(hdrs));
+        if (req.method == "OPTIONS") return handle_options(p, std::move(hdrs));
 
         const ServerPhase cur_phase = phase.load(std::memory_order_acquire);
         const bool is_draining =
@@ -611,11 +626,11 @@ struct Server::Impl {
             return;
         }
 
-        if (req.method != "POST") {
-            metrics.record_rejection(404, RejectReason::not_found);
+        if (req.method != "POST" || !is_public_post_path(p)) {
+            metrics.record_rejection(405, RejectReason::bad_request);
+            hdrs.emplace_back("Allow", std::string(allowed_public_methods(p, !cors_origin.empty())));
             handle.send(make_json_response(
-                404, error_body(404, "no route for " + req.method + " " + req.path),
-                std::move(hdrs)));
+                405, error_body(405, "method not allowed for " + req.path), std::move(hdrs)));
             return;
         }
 

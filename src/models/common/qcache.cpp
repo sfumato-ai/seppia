@@ -40,13 +40,14 @@ uint64_t hash_file_meta(uint64_t h, const std::filesystem::path& p) {
     return h;
 }
 
-bool write_zeros(std::ofstream& out, std::size_t count) {
+bool write_zeros(std::ofstream& out, std::size_t count, math::Checksum64* cs = nullptr) {
     if (count == 0) return true;
     static constexpr std::array<char, 64> k_zero{};
     while (count > 0) {
         const std::size_t chunk = std::min(count, k_zero.size());
         out.write(k_zero.data(), static_cast<std::streamsize>(chunk));
         if (!out.good()) return false;
+        if (cs != nullptr) cs->update(k_zero.data(), chunk);
         count -= chunk;
     }
     return true;
@@ -163,6 +164,10 @@ std::optional<Archive> load(const std::filesystem::path& file_path, uint64_t exp
         hdr.total_file_bytes != file_bytes || hdr.entry_count > k_max_entries) {
         return std::nullopt;
     }
+
+    const uint64_t got_checksum =
+        math::checksum64(mapped.data() + sizeof(Header), file_bytes - sizeof(Header));
+    if (got_checksum != hdr.payload_checksum) return std::nullopt;
 
     const uint64_t table_bytes = static_cast<uint64_t>(hdr.entry_count) * sizeof(EntryRecord);
     const uint64_t table_end = sizeof(Header) + table_bytes;
@@ -283,32 +288,39 @@ bool save(const std::filesystem::path& file_path, uint64_t cache_key,
         return false;
     }
 
+    math::Checksum64 cs{};
     out.write(reinterpret_cast<const char*>(&hdr), sizeof(Header));
     if (!records.empty()) {
         out.write(reinterpret_cast<const char*>(records.data()),
                   static_cast<std::streamsize>(records.size() * sizeof(EntryRecord)));
+        cs.update(records.data(), records.size() * sizeof(EntryRecord));
     }
     uint64_t written = sizeof(Header) + static_cast<uint64_t>(records.size()) * sizeof(EntryRecord);
 
     for (std::size_t i = 0; i < blobs.size(); ++i) {
-        if (!write_zeros(out, static_cast<std::size_t>(records[i].data_offset_bytes - written))) {
+        if (!write_zeros(out, static_cast<std::size_t>(records[i].data_offset_bytes - written), &cs)) {
             return fail_write("write failed for");
         }
         out.write(reinterpret_cast<const char*>(blobs[i].data.data()),
                   static_cast<std::streamsize>(blobs[i].data.size()));
+        cs.update(blobs[i].data.data(), blobs[i].data.size());
         written = records[i].data_offset_bytes + blobs[i].data.size();
 
-        if (!write_zeros(out, static_cast<std::size_t>(records[i].scales_offset_bytes - written))) {
+        if (!write_zeros(out, static_cast<std::size_t>(records[i].scales_offset_bytes - written), &cs)) {
             return fail_write("write failed for");
         }
         out.write(reinterpret_cast<const char*>(blobs[i].scales.data()),
                   static_cast<std::streamsize>(blobs[i].scales.size()));
+        cs.update(blobs[i].scales.data(), blobs[i].scales.size());
         written = records[i].scales_offset_bytes + blobs[i].scales.size();
     }
 
-    if (!write_zeros(out, static_cast<std::size_t>(hdr.total_file_bytes - written)) || !out.good()) {
+    if (!write_zeros(out, static_cast<std::size_t>(hdr.total_file_bytes - written), &cs) || !out.good()) {
         return fail_write("write failed for");
     }
+    hdr.payload_checksum = cs.finish();
+    out.seekp(0, std::ios::beg);
+    out.write(reinterpret_cast<const char*>(&hdr), sizeof(Header));
 
     out.flush();
     out.close();

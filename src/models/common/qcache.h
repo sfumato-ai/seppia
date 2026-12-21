@@ -15,7 +15,7 @@
 namespace seppia::qcache {
 
 inline constexpr std::array<char, 4> k_magic = {'S', 'P', 'Q', 'C'};
-inline constexpr uint32_t k_version = 1;
+inline constexpr uint32_t k_version = 2;
 inline constexpr std::size_t k_blob_align_bytes = 64;
 inline constexpr uint32_t k_max_entries = 4096;
 
@@ -33,6 +33,7 @@ struct Header {
     uint64_t total_file_bytes = 0;
     uint32_t entry_count = 0;
     uint32_t flags = 0;
+    uint64_t payload_checksum = 0;
 };
 
 struct EntryRecord {
@@ -48,7 +49,7 @@ struct EntryRecord {
     uint64_t scales_bytes = 0;
 };
 
-static_assert(sizeof(Header) == 40);
+static_assert(sizeof(Header) == 48);
 static_assert(sizeof(EntryRecord) == 56);
 
 struct EntryView {

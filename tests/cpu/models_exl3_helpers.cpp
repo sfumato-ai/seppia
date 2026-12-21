@@ -112,6 +112,30 @@ void test_parse_exl3_trellis_bits_and_vec() {
         }
         SEPPIA_TEST_CHECK(threw);
     }
+
+    for (int bad_b : {0, 1, 5, 7, 9, 16}) {
+        checkpoint::TensorInfo ti{};
+        ti.storage = weights::Storage::i16;
+        ti.shape = {32, 16, static_cast<std::int64_t>(bad_b * 16)};
+        SEPPIA_TEST_THROWS((void)model::parse_exl3_trellis_bits(ti, 256, 512, "corrupt_bits"),
+                           std::runtime_error);
+    }
+    {
+        checkpoint::TensorInfo mismatch_suh{};
+        mismatch_suh.storage = weights::Storage::f16;
+        mismatch_suh.shape = {256};
+        mismatch_suh.bytes = 256u * sizeof(std::uint16_t);
+        SEPPIA_TEST_THROWS(model::check_exl3_vec(mismatch_suh, 512, "mismatch_suh"),
+                           std::runtime_error);
+    }
+    {
+        checkpoint::TensorInfo bad_rank_vec{};
+        bad_rank_vec.storage = weights::Storage::f16;
+        bad_rank_vec.shape = {2, 256};
+        bad_rank_vec.bytes = 512u * sizeof(std::uint16_t);
+        SEPPIA_TEST_THROWS(model::check_exl3_vec(bad_rank_vec, 512, "bad_rank_svh"),
+                           std::runtime_error);
+    }
 }
 
 void test_memory_plan_pruned_unembed_and_embed_residency() {

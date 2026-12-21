@@ -572,6 +572,32 @@ void test_fd_vma_headroom_matrix() {
     }
     const safetensors::Bundle b34(tmp.path());
     SEPPIA_TEST_EQ(b34.size(), std::size_t{34});
+
+    {
+        const fs::path trav_dir = tmp.child("st_traversal");
+        fs::create_directories(trav_dir);
+        test::write_text_file(
+            trav_dir / "model.safetensors.index.json",
+            R"({"weight_map":{"blk.0.attn_q.weight":"../../etc/passwd"}})");
+        SEPPIA_TEST_THROWS((void)safetensors::Bundle(trav_dir), std::runtime_error);
+    }
+
+    {
+        const fs::path ov_dir = tmp.child("extra_precedence");
+        fs::create_directories(ov_dir);
+        const fs::path base_g = ov_dir / "base.gguf";
+        const fs::path extra_a = ov_dir / "extra_a.gguf";
+        const fs::path extra_b = ov_dir / "extra_b.gguf";
+        write_bytes(base_g, build_gguf_shard_bytes("blk.0.attn_q.weight", {1.0f, 2.0f}, true));
+        write_bytes(extra_a, build_gguf_shard_bytes("blk.0.attn_q.weight", {3.0f, 4.0f}, false));
+        write_bytes(extra_b, build_gguf_shard_bytes("blk.0.attn_q.weight", {5.0f, 6.0f}, false));
+        const std::array<fs::path, 2> extras = {extra_a, extra_b};
+        const checkpoint::Bundle b_ov(base_g, extras, {.allow_override = true});
+        const auto vals = b_ov.read_f32("blk.0.attn_q.weight");
+        SEPPIA_TEST_EQ(vals.size(), std::size_t{2});
+        SEPPIA_TEST_NEAR(vals[0], 5.0f, 1e-6);
+        SEPPIA_TEST_NEAR(vals[1], 6.0f, 1e-6);
+    }
 }
 
 }  // namespace

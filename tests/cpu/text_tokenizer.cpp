@@ -10,12 +10,15 @@
 #include <nlohmann/json.hpp>
 
 #include <array>
+#include <atomic>
+#include <barrier>
 #include <cstdint>
 #include <cstring>
 #include <fstream>
 #include <random>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -761,6 +764,66 @@ int main() {
                 prev_cold = cold;
                 prev_warm = rp.ids;
             }
+        }
+
+        {
+            const std::array<std::string, 7> ws_runs = {
+                "\n \n", "\n\t\n", "\r\n\r\n", "\n  \n",
+                "\n\xE3\x80\x80\n", "\n\xC2\xA0\n", "\n\n\t",
+            };
+            constexpr std::size_t k_chunk = 32768u;
+            for (const std::string& run : ws_runs) {
+                for (int delta : {-8, -3, -1, 0, 1, 3, 8}) {
+                    const std::size_t prefix_len =
+                        static_cast<std::size_t>(static_cast<std::ptrdiff_t>(k_chunk) + delta);
+                    std::string doc(prefix_len, 'a');
+                    for (std::size_t i = 15; i < prefix_len; i += 16) doc[i] = ' ';
+                    doc += run;
+                    doc.append(4096, 'b');
+
+                    const std::vector<int32_t> full = hf_tok.encode(doc, false);
+                    std::vector<WorkChunk> chunks;
+                    split_ordinary_chunks(doc, 0u, 0u, Tokenizer::SplitRule::gpt4_o200k, chunks);
+                    std::vector<int32_t> stitched;
+                    for (const WorkChunk& c : chunks) {
+                        const auto part = hf_tok.encode(
+                            std::string_view(doc).substr(c.byte_begin, c.byte_end - c.byte_begin),
+                            false);
+                        stitched.insert(stitched.end(), part.begin(), part.end());
+                    }
+                    SEPPIA_TEST_CHECK(full == stitched);
+                }
+            }
+
+            constexpr int k_threads = 8;
+            std::barrier gate(k_threads);
+            std::atomic<int> errs{0};
+            std::vector<std::thread> threads;
+            threads.reserve(k_threads);
+            const std::string sample =
+                "The quick brown fox jumps over the lazy dog.\n\t  1234567890 caf\xC3\xA9!";
+            const std::vector<int32_t> ref_ids = hf_tok.encode(sample, false);
+            for (int t = 0; t < k_threads; ++t) {
+                threads.emplace_back([&, t] {
+                    try {
+                        gate.arrive_and_wait();
+                        for (int i = 0; i < 60; ++i) {
+                            const auto ids = hf_tok.encode(sample, false);
+                            if (ids != ref_ids || hf_tok.decode(ids) != sample) {
+                                errs.fetch_add(1, std::memory_order_relaxed);
+                            }
+                            const auto g_ids = gguf_tok.encode(sample, false);
+                            if (gguf_tok.decode(g_ids) != sample) {
+                                errs.fetch_add(1, std::memory_order_relaxed);
+                            }
+                        }
+                    } catch (...) {
+                        errs.fetch_add(1, std::memory_order_relaxed);
+                    }
+                });
+            }
+            for (std::thread& th : threads) th.join();
+            SEPPIA_TEST_EQ(errs.load(std::memory_order_acquire), 0);
         }
     });
 }

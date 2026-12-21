@@ -540,6 +540,61 @@ void test_multithreaded_url_stress() {
     SEPPIA_TEST_EQ(failures.load(std::memory_order_acquire), 0);
 }
 
+void test_offline_tls_fail_closed_no_downgrade() {
+    auto run_bad_tls_responder = [](std::string_view wire_reply) {
+        int port = 0;
+        const os::SocketHandle lfd = os::listen_tcp("127.0.0.1", 0, 8, port);
+        SEPPIA_TEST_CHECK(lfd != os::k_invalid_socket && port > 0);
+        std::thread srv([lfd, wire_reply] {
+            try {
+                if (os::wait_socket(lfd, true, false, 2000)) {
+                    const os::SocketHandle cfd = os::accept_nonblock(lfd);
+                    if (cfd != os::k_invalid_socket) {
+                        std::byte buf[512];
+                        bool wb = false;
+                        (void)os::wait_socket(cfd, true, false, 1000);
+                        (void)os::recv_nonblock(cfd, buf, wb);
+                        std::size_t off = 0;
+                        while (off < wire_reply.size()) {
+                            const int64_t n = os::send_nonblock(
+                                cfd,
+                                std::span<const std::byte>(
+                                    reinterpret_cast<const std::byte*>(wire_reply.data() + off),
+                                    wire_reply.size() - off),
+                                wb);
+                            if (n > 0) {
+                                off += static_cast<std::size_t>(n);
+                            } else if (!wb || !os::wait_socket(cfd, false, true, 500)) {
+                                break;
+                            }
+                        }
+                        os::close_socket(cfd);
+                    }
+                }
+            } catch (...) {
+            }
+            os::close_socket(lfd);
+        });
+        const os::SocketHandle cfd =
+            os::connect_tcp_ip("127.0.0.1", static_cast<uint16_t>(port), 2000);
+        SEPPIA_TEST_CHECK(cfd != os::k_invalid_socket);
+        bool threw = false;
+        try {
+            auto tls = os::TlsStream::connect(cfd, "example.com", false, 2000);
+            tls.close();
+        } catch (const std::exception&) {
+            threw = true;
+        }
+        os::close_socket(cfd);
+        srv.join();
+        SEPPIA_TEST_CHECK(threw);
+    };
+
+    run_bad_tls_responder("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK");
+    const std::string bad_tls_record("\x16\x03\x03\x00\x05\x02\x00\x00\x01\xFF", 10);
+    run_bad_tls_responder(bad_tls_record);
+}
+
 }  // namespace
 
 int main() {
@@ -550,5 +605,6 @@ int main() {
         test_loopback_http_fetch_and_ssrf_redirects();
         test_openai_image_url_integration();
         test_multithreaded_url_stress();
+        test_offline_tls_fail_closed_no_downgrade();
     });
 }

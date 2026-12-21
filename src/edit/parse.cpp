@@ -40,7 +40,14 @@ std::vector<float> read_checked_f32(const safetensors::File& file, std::string_v
                                  "' has " + std::to_string(info.numel()) + " elements, expected " +
                                  std::to_string(expected_elems));
     }
-    return file.read_f32(name);
+    std::vector<float> vals = file.read_f32(name);
+    for (float v : vals) {
+        if (!std::isfinite(v)) {
+            throw std::runtime_error(std::string(kind_label) + ": non-finite value in tensor '" +
+                                     std::string(name) + "'");
+        }
+    }
+    return vals;
 }
 
 void normalize_rows(std::vector<float>& dirs, std::size_t visit_count, std::size_t hidden_elems) {
@@ -270,10 +277,17 @@ void load_control_vectors_into(std::span<const ControlVector> cvecs, int layer_s
         }
         const gguf::File file(cv.path);
         bool saw_direction = false;
+        bool saw_valid_layer = false;
         for (const gguf::TensorInfo& t : file.tensors()) {
             const int k = direction_layer(t.name);
             if (k < 0) continue;
+            if (k > n_layers) {
+                throw std::runtime_error("control_vector: layer " + std::to_string(k) +
+                                         " out of range [0, " + std::to_string(n_layers - 1) +
+                                         "]");
+            }
             saw_direction = true;
+            if (k < n_layers) saw_valid_layer = true;
             validate_cvec_tensor(t, cfg.hidden);
             if (k < lo || k > hi || cv.scale == 0.0f) continue;
 
@@ -289,9 +303,9 @@ void load_control_vectors_into(std::span<const ControlVector> cvecs, int layer_s
                 dst[d] += sc * static_cast<double>(vals[d]);
             }
         }
-        if (!saw_direction) {
+        if (!saw_direction || !saw_valid_layer) {
             throw std::runtime_error("control_vector: '" + os::path_utf8(cv.path) +
-                                     "' contains no direction.<k> tensors");
+                                     "' contains no valid in-range direction.<k> tensors");
         }
     }
 

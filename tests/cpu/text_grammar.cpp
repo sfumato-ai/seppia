@@ -1509,6 +1509,66 @@ void test_strict_empty_properties_open_object() {
     }
 }
 
+void test_v26_thinking_guard_loop_may_activate_and_branch_rollback() {
+    const ChatFormat fmt = seppia::test::make_qwen4_chat_format();
+    GrammarEngine engine(fmt);
+    const int32_t think_open = *fmt.tokenizer().token_id("<think>");
+    const int32_t think_close = *fmt.tokenizer().token_id("</think>");
+    const std::vector<int32_t> pool = pick_plain_tokens(fmt, 24);
+    const std::vector<int32_t> open_prefill = {think_open};
+
+    {
+        ResponseFormat rf{};
+        rf.kind = ResponseFormatKind::json_object;
+        auto inner = engine.create_constraint(rf, open_prefill);
+        SEPPIA_TEST_CHECK(inner != nullptr && !inner->is_active());
+
+        const ThinkingGuardOptions loop_only{0, 8, 0, "", ""};
+        auto wrapped = engine.wrap_thinking_guard(loop_only, open_prefill, std::move(inner));
+        SEPPIA_TEST_CHECK(wrapped != nullptr);
+        SEPPIA_TEST_CHECK(!wrapped->is_active());
+        SEPPIA_TEST_CHECK(wrapped->may_activate_within(8));
+
+        const int root_ckpt = wrapped->checkpoint();
+        for (int i = 0; i < 4; ++i) {
+            SEPPIA_TEST_CHECK(wrapped->try_accept(pool[static_cast<std::size_t>(i)]));
+        }
+        const int mid_ckpt = wrapped->checkpoint();
+        SEPPIA_TEST_CHECK(wrapped->try_accept(think_close));
+        SEPPIA_TEST_CHECK(wrapped->is_active());
+        wrapped->rollback_to(mid_ckpt);
+        SEPPIA_TEST_CHECK(!wrapped->is_active());
+        wrapped->rollback_to(root_ckpt);
+        SEPPIA_TEST_CHECK(!wrapped->is_active());
+    }
+
+    {
+        const ThinkingGuardOptions empty_notes{3, 8, 0, "", ""};
+        auto c = engine.wrap_thinking_guard(empty_notes, open_prefill, nullptr);
+        SEPPIA_TEST_CHECK(c != nullptr && !c->is_active());
+        for (int i = 0; i < 3; ++i) SEPPIA_TEST_CHECK(c->try_accept(pool[static_cast<std::size_t>(i)]));
+        SEPPIA_TEST_CHECK(c->is_active());
+        SEPPIA_TEST_CHECK(c->try_accept(think_close));
+        SEPPIA_TEST_CHECK(!c->is_active());
+    }
+
+    {
+        ResponseFormat rf{};
+        rf.kind = ResponseFormatKind::json_schema;
+        rf.is_strict = true;
+        rf.schema_json = R"({"type":"object","properties":{"a":{"type":"integer"},"b":{"type":"string"}},"required":["a"]})";
+        auto c = engine.create_constraint(rf, fmt.no_thinking_prefill());
+        const int base_mark = c->checkpoint();
+        const auto branch_a = fmt.tokenizer().encode(R"({"a":1})", false);
+        const auto branch_b = fmt.tokenizer().encode(R"({"a":2,"b":"ok"})", false);
+        for (int32_t tok : branch_a) SEPPIA_TEST_CHECK(c->try_accept(tok));
+        c->rollback_to(base_mark);
+        for (int32_t tok : branch_b) SEPPIA_TEST_CHECK(c->try_accept(tok));
+        SEPPIA_TEST_CHECK(c->try_accept(*fmt.tokenizer().token_id("<|im_end|>")));
+        SEPPIA_TEST_CHECK(!c->is_active());
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -1528,5 +1588,6 @@ int main() {
         test_control_token_json_and_optional_think();
         test_multi_token_trigger_sequence_overlap_and_rollback();
         test_strict_empty_properties_open_object();
+        test_v26_thinking_guard_loop_may_activate_and_branch_rollback();
     });
 }

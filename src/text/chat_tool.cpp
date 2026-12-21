@@ -798,7 +798,8 @@ TagToolParser::CloseVerdict TagToolParser::validate_next_param(std::string_view 
                                                                std::string_view param_name,
                                                                bool has_string_attr,
                                                                std::size_t probe_bytes,
-                                                               bool nested_active, bool is_eof,
+                                                               bool nested_active,
+                                                               bool has_explicit_close, bool is_eof,
                                                                const Json& tools) const {
     const bool is_seen =
         std::find(seen_params_.begin(), seen_params_.end(), param_name) != seen_params_.end();
@@ -812,6 +813,12 @@ TagToolParser::CloseVerdict TagToolParser::validate_next_param(std::string_view 
     const bool has_schema = props != nullptr && !props->empty();
     const bool declared = has_schema && props->contains(std::string(param_name));
     if (has_schema && !declared && !has_string_attr) return CloseVerdict::reject_literal;
+    if (has_explicit_close && declared) {
+        if (after_param_open.empty()) {
+            return is_eof ? CloseVerdict::confirm_close : CloseVerdict::need_more;
+        }
+        if (after_param_open[0] == '\n') return CloseVerdict::confirm_close;
+    }
 
     const std::string_view probe_body = after_param_open.substr(
         0, std::min(after_param_open.size(), k_max_value_probe_bytes + max_tag_bytes()));
@@ -893,7 +900,7 @@ TagToolParser::CloseVerdict TagToolParser::classify_value_close(std::size_t pos,
             const auto [name, attr] = strip_param_string_attr(pm.inner, tag_spec_);
             if (name.empty()) return CloseVerdict::reject_literal;
             return validate_next_param(ws.substr(pm.end), name, attr.has_value(), tail.size(),
-                                       nested_active, is_eof, tools);
+                                       nested_active, true, is_eof, tools);
         }
         const ParsedHeader im =
             parse_tag_header(ws, tag_spec_.invoke_open, tag_spec_.invoke_name_close);
@@ -938,8 +945,8 @@ TagToolParser::CloseVerdict TagToolParser::classify_value_close(std::size_t pos,
     const std::size_t i2 = find_tag_respecting_json_strings(probe_body, tag_spec_.invoke_close);
     if (p2 < i2) {
         if (lstrip_unicode(body.substr(0, p2)).empty()) return CloseVerdict::reject_literal;
-        return validate_next_param(body, name, attr.has_value(), from_tag.size(), false, is_eof,
-                                   tools);
+        return validate_next_param(body, name, attr.has_value(), from_tag.size(), false, false,
+                                   is_eof, tools);
     }
     if (i2 != std::string_view::npos) {
         return validate_invoke_tail(body.substr(i2 + tag_spec_.invoke_close.size()), false, is_eof);

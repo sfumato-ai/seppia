@@ -109,14 +109,15 @@ std::string format_http_response(const HttpResponse& res, bool keep_alive) {
     return out;
 }
 
-std::string format_sse_head(const std::vector<std::pair<std::string, std::string>>& headers) {
+std::string format_sse_head(const std::vector<std::pair<std::string, std::string>>& headers,
+                            bool keep_alive) {
     std::string out;
     out.reserve(320);
     out += "HTTP/1.1 200 OK\r\n";
     out += "Content-Type: text/event-stream\r\n";
     out += "Cache-Control: no-cache\r\n";
     out += "Transfer-Encoding: chunked\r\n";
-    out += "Connection: keep-alive\r\n";
+    out += keep_alive ? "Connection: keep-alive\r\n" : "Connection: close\r\n";
     for (const auto& [k, v] : headers) {
         if (parse::iequals_ascii(k, "Content-Type") ||
             parse::iequals_ascii(k, "Transfer-Encoding") ||
@@ -150,17 +151,23 @@ enum class ChunkDecodeStatus : uint8_t {
     too_large,
 };
 
+constexpr std::size_t k_chunk_wire_overhead = 4096;
+
 ChunkDecodeStatus decode_chunked_incremental(ConnState& c, std::size_t max_body_bytes) {
-    std::size_t pos = c.chunk_parse_pos;
-    const std::string& buf = c.read_buf;
+    const std::size_t max_wire_bytes =
+        max_body_bytes > (std::numeric_limits<std::size_t>::max() - k_chunk_wire_overhead)
+            ? std::numeric_limits<std::size_t>::max()
+            : (max_body_bytes + k_chunk_wire_overhead);
+    c.chunk_parse_pos = 0;
     for (;;) {
-        const std::size_t line_end = buf.find("\r\n", pos);
+        const std::string& buf = c.read_buf;
+        const std::size_t line_end = buf.find("\r\n");
         if (line_end == std::string::npos) {
-            if (buf.size() - pos > 1024) return ChunkDecodeStatus::bad_request;
-            c.chunk_parse_pos = pos;
+            if (buf.size() > 1024) return ChunkDecodeStatus::bad_request;
+            if (buf.size() > max_wire_bytes - c.chunk_wire_bytes) return ChunkDecodeStatus::too_large;
             return ChunkDecodeStatus::need_more;
         }
-        std::string_view size_line(buf.data() + pos, line_end - pos);
+        std::string_view size_line(buf.data(), line_end);
         if (const std::size_t semi = size_line.find(';'); semi != std::string_view::npos) {
             size_line = size_line.substr(0, semi);
         }
@@ -174,39 +181,43 @@ ChunkDecodeStatus decode_chunked_incremental(ConnState& c, std::size_t max_body_
         }
         const std::size_t data_start = line_end + 2;
         if (chunk_len == 0) {
-            if (buf.size() < data_start + 2) {
-                c.chunk_parse_pos = pos;
-                return ChunkDecodeStatus::need_more;
+            if (buf.size() < data_start + 2) return ChunkDecodeStatus::need_more;
+            std::size_t fin_end = (buf[data_start] == '\r' && buf[data_start + 1] == '\n') ? (data_start + 2) : 0;
+            if (fin_end == 0) {
+                const std::size_t trailer_end = buf.find("\r\n\r\n", data_start);
+                if (trailer_end == std::string::npos) {
+                    return buf.size() - data_start > 8192 ? ChunkDecodeStatus::bad_request
+                                                          : ChunkDecodeStatus::need_more;
+                }
+                fin_end = trailer_end + 4;
             }
-            if (buf[data_start] == '\r' && buf[data_start + 1] == '\n') {
-                c.read_buf.erase(0, data_start + 2);
-                c.chunk_parse_pos = 0;
-                return ChunkDecodeStatus::done;
-            }
-            const std::size_t trailer_end = buf.find("\r\n\r\n", data_start);
-            if (trailer_end == std::string::npos) {
-                if (buf.size() - data_start > 8192) return ChunkDecodeStatus::bad_request;
-                c.chunk_parse_pos = pos;
-                return ChunkDecodeStatus::need_more;
-            }
-            c.read_buf.erase(0, trailer_end + 4);
-            c.chunk_parse_pos = 0;
+            if (fin_end > max_wire_bytes - c.chunk_wire_bytes) return ChunkDecodeStatus::too_large;
+            c.chunk_wire_bytes += fin_end;
+            c.read_buf.erase(0, fin_end);
             return ChunkDecodeStatus::done;
         }
         if (chunk_len > max_body_bytes || c.decoded_body.size() > max_body_bytes - chunk_len) {
             return ChunkDecodeStatus::too_large;
         }
         const std::size_t need_end = data_start + static_cast<std::size_t>(chunk_len) + 2;
-        if (buf.size() < need_end) {
-            c.chunk_parse_pos = pos;
-            return ChunkDecodeStatus::need_more;
-        }
+        if (need_end > max_wire_bytes - c.chunk_wire_bytes) return ChunkDecodeStatus::too_large;
+        if (buf.size() < need_end) return ChunkDecodeStatus::need_more;
         if (buf[data_start + static_cast<std::size_t>(chunk_len)] != '\r' ||
             buf[data_start + static_cast<std::size_t>(chunk_len) + 1] != '\n') {
             return ChunkDecodeStatus::bad_request;
         }
         c.decoded_body.append(buf.data() + data_start, static_cast<std::size_t>(chunk_len));
-        pos = need_end;
+        c.chunk_wire_bytes += need_end;
+        c.read_buf.erase(0, need_end);
+    }
+}
+
+void queue_write(ConnState& c, std::string wire) {
+    if (c.write_offset >= c.write_buf.size()) {
+        c.write_buf = std::move(wire);
+        c.write_offset = 0;
+    } else {
+        c.write_buf.append(wire);
     }
 }
 
@@ -656,8 +667,7 @@ struct AsyncServer::Impl {
 
     void begin_write_response(Shard& shard, ConnState& c, const HttpResponse& res) {
         c.close_after_write = res.close_connection || !c.keep_alive;
-        c.write_buf = format_http_response(res, c.keep_alive);
-        c.write_offset = 0;
+        queue_write(c, format_http_response(res, c.keep_alive));
         c.phase = ConnState::Phase::writing_response;
         const auto now = SteadyClock::now();
         c.phase_started_at = now;
@@ -714,8 +724,17 @@ struct AsyncServer::Impl {
             return true;
         }
         if (c.phase == ConnState::Phase::streaming_sse && c.sse_end_framed) {
-            close_conn(shard, c.id);
-            return false;
+            c.sse = SseStreamHandler{};
+            c.sse_finished = false;
+            c.sse_end_framed = false;
+            if (!c.keep_alive) {
+                close_conn(shard, c.id);
+                return false;
+            }
+            c.phase = ConnState::Phase::reading_headers;
+            c.phase_started_at = SteadyClock::now();
+            if (!c.read_buf.empty()) process_read_buffer(shard, c);
+            return true;
         }
         return true;
     }
@@ -797,9 +816,16 @@ struct AsyncServer::Impl {
                 c.chunked_body = parsed.chunked;
                 c.expected_body_bytes = static_cast<std::size_t>(parsed.content_length);
                 c.chunk_parse_pos = 0;
+                c.chunk_wire_bytes = 0;
                 c.decoded_body.clear();
                 c.phase = ConnState::Phase::reading_body;
                 c.phase_started_at = SteadyClock::now();
+                if (c.pending_req.version == "HTTP/1.1" &&
+                    parse::iequals_ascii(c.pending_req.header("Expect"), "100-continue") &&
+                    (c.chunked_body || c.read_buf.size() < c.expected_body_bytes)) {
+                    c.write_buf.append("HTTP/1.1 100 Continue\r\n\r\n");
+                    if (!flush_writes(shard, c)) return;
+                }
             }
             if (c.phase == ConnState::Phase::reading_body) {
                 if (c.chunked_body) {
@@ -854,6 +880,11 @@ struct AsyncServer::Impl {
                         c.phase != ConnState::Phase::reading_body) {
                         return;
                     }
+                } else if (c.keep_alive) {
+                    const std::size_t cap =
+                        opts.max_header_bytes + std::min<std::size_t>(opts.max_body_bytes, std::size_t{1} << 20);
+                    if (c.read_buf.size() + static_cast<std::size_t>(n) > cap) { close_conn(shard, cid); return; }
+                    c.read_buf.append(reinterpret_cast<const char*>(buf.data()), static_cast<std::size_t>(n));
                 }
                 continue;
             }
@@ -958,8 +989,6 @@ struct AsyncServer::Impl {
                 begin_write_response(shard, c, item.response);
             } else if (item.kind == AsyncResponseHandle::Inbox::Kind::start_sse) {
                 c.disconnect_cb = nullptr;
-                c.read_buf.clear();
-                c.read_buf.shrink_to_fit();
                 c.decoded_body.clear();
                 c.decoded_body.shrink_to_fit();
                 c.pending_req = HttpRequest{};
@@ -970,8 +999,7 @@ struct AsyncServer::Impl {
                 const auto now = SteadyClock::now();
                 c.phase_started_at = now;
                 c.last_write_at = now;
-                c.write_buf = format_sse_head(c.sse.headers);
-                c.write_offset = 0;
+                queue_write(c, format_sse_head(c.sse.headers, c.keep_alive));
                 pump_sse(shard, c);
             } else if (item.kind == AsyncResponseHandle::Inbox::Kind::wake_sse) {
                 pump_sse(shard, c);

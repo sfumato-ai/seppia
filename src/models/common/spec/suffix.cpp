@@ -212,9 +212,10 @@ void SuffixIndex::load_corpus(const std::filesystem::path& path) {
     }
     const auto* toks = reinterpret_cast<const int32_t*>(mf.data() + hdr.tokens_offset);
     const auto* sa = reinterpret_cast<const uint32_t*>(mf.data() + hdr.sa_offset);
-    if (hdr.num_entries > 0 &&
-        (sa[0] >= hdr.num_tokens || sa[hdr.num_entries - 1] >= hdr.num_tokens)) {
-        throw std::runtime_error(os::path_utf8(path) + ": corrupt suffix corpus SA bounds");
+    for (uint64_t i = 0; i < hdr.num_entries; ++i) {
+        if (sa[i] >= hdr.num_tokens) {
+            throw std::runtime_error(os::path_utf8(path) + ": corrupt suffix corpus SA bounds");
+        }
     }
 
     corpus_file_ = std::move(mf);

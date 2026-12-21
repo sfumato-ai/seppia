@@ -9,6 +9,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <filesystem>
 #include <memory>
 #include <optional>
@@ -35,6 +36,33 @@ bool is_adapter_storage(weights::Storage s) noexcept {
 bool is_gguf_float_storage(weights::Storage s) noexcept {
     return s == weights::Storage::f32 || s == weights::Storage::f16 ||
            s == weights::Storage::bf16;
+}
+
+void check_finite_raw(const std::string& where, std::string_view name, const std::byte* data,
+                      std::size_t numel, weights::Storage storage) {
+    if (numel == 0 || data == nullptr) return;
+    auto check_u = [&](std::size_t elem_bytes, uint32_t mask) {
+        for (std::size_t i = 0; i < numel; ++i) {
+            uint32_t bits = 0;
+            std::memcpy(&bits, data + i * elem_bytes, elem_bytes);
+            if ((bits & mask) == mask) {
+                throw std::runtime_error(where + "non-finite value in tensor '" +
+                                         std::string(name) + "'");
+            }
+        }
+    };
+    if (storage == weights::Storage::f32) check_u(4, 0x7F800000u);
+    else if (storage == weights::Storage::bf16) check_u(2, 0x7F80u);
+    else if (storage == weights::Storage::f16) check_u(2, 0x7C00u);
+    else if (storage == weights::Storage::fp8_e4m3) check_u(1, 0x7Fu);
+}
+
+void check_finite_st(const std::string& where, const safetensors::File& map,
+                     const std::string& name) {
+    const safetensors::TensorInfo& v = map.require(name);
+    if (v.storage.has_value()) {
+        check_finite_raw(where, name, v.data, static_cast<std::size_t>(v.numel()), *v.storage);
+    }
 }
 
 std::string format_shape(std::span<const int64_t> shape) {
@@ -573,6 +601,8 @@ ParsedAdapter parse_gguf_file(std::size_t file_idx, const File& file,
                          " lora_b=" + format_shape(tb.ne) + " target=[" +
                          std::to_string(lin.rows) + ", " + std::to_string(lin.cols) + "]");
         check_out_rows(where, rows, lin, g.target.row_offset, g.target.from_alias);
+        check_finite_raw(where, ta.name, ta.data, static_cast<std::size_t>(ta.numel()), ta.storage);
+        check_finite_raw(where, tb.name, tb.data, static_cast<std::size_t>(tb.numel()), tb.storage);
 
         const double alpha_sc = alpha > 0.0 ? (alpha / static_cast<double>(rank_a)) : 1.0;
         Entry e{};
@@ -782,6 +812,9 @@ ParsedAdapter parse_safetensors_file(std::size_t file_idx, const File& file,
                 validate_dora(where, map, e.dora_name, e.out_rows, lin.cols, e.dora_input_axis,
                               e.dora_elems);
             }
+            for (const std::string* tn : {&e.t0, &e.t1, &e.t2, &e.t3, &e.t4, &e.t5, &e.t6}) {
+                if (!tn->empty()) check_finite_st(where, map, *tn);
+            }
             out.entries.emplace_back(bare_target, std::move(e));
         }
 
@@ -802,6 +835,7 @@ ParsedAdapter parse_safetensors_file(std::size_t file_idx, const File& file,
                 if (g.target.swap_up_halves && (vb.shape[0] % 2 != 0)) {
                     throw std::runtime_error(where + "diff_b swap_up_halves requires even length");
                 }
+                check_finite_st(where, map, bn);
                 out.bias_entries.emplace_back(
                     bare_target,
                     BiasEntry{file_idx, bn, g.target.row_offset, static_cast<int>(vb.shape[0]),
