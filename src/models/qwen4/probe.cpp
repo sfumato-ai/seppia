@@ -4,7 +4,9 @@
 #include "models/common/probe.h"
 #include "models/qwen4/arch.h"
 #include "models/qwen4/prompt.h"
+#include "seppia/vram.h"
 
+#include <algorithm>
 #include <cstdint>
 
 namespace seppia::models::qwen4 {
@@ -100,12 +102,55 @@ void parse_gguf(const gguf::File& file, std::string_view pfx, ModelConfig& cfg) 
     finalize_standard_transformer(nullptr, cfg);
 }
 
+constexpr std::size_t estimate_prefill_scratch_bytes(int chunk_tokens, int hidden_dim) noexcept {
+    const std::size_t hidden = static_cast<std::size_t>(hidden_dim > 0 ? hidden_dim : 1);
+    const std::size_t raw = static_cast<std::size_t>(chunk_tokens > 0 ? chunk_tokens : 1) *
+                            hidden * 64u;
+    return raw > (std::size_t{64} << 20) ? raw : (std::size_t{64} << 20);
+}
+
+std::size_t estimate_checkpoint_state_bytes(const ModelConfig& cfg, kv::Format kv_fmt,
+                                            bool has_ple) noexcept {
+    constexpr std::size_t k_align = 256;
+    const std::size_t gdn_b =
+        static_cast<std::size_t>(std::max(0, num_gdn_layers(cfg))) *
+        (2u * math::align_up(gdn_conv_layer_elems(cfg), std::size_t{64}) +
+         math::align_up(gdn_rec_layer_elems(cfg), std::size_t{64})) *
+        sizeof(float);
+    const std::size_t ple_b =
+        has_ple ? math::align_up(ple_conv_state_bytes(cfg) / sizeof(float), std::size_t{64}) *
+                      sizeof(float)
+                : std::size_t{0};
+    const std::size_t full_layers = static_cast<std::size_t>(std::max(0, num_full_layers(cfg)));
+    const std::size_t seal_b =
+        kv::is_sealed(kv_fmt)
+            ? full_layers * 2u *
+                  (math::align_up(kv::seal_sink_visit_bytes(cfg), k_align) +
+                   math::align_up(kv::seal_win_visit_bytes(cfg), k_align))
+            : std::size_t{0};
+    const int ratio =
+        cfg.indexer_compress_ratio > 0 ? cfg.indexer_compress_ratio : k_idx_compress;
+    const int idx_hd = cfg.indexer_head_dim > 0 ? cfg.indexer_head_dim : k_idx_head_dim;
+    const std::size_t tail_b =
+        full_layers *
+        math::align_up(static_cast<std::size_t>(ratio) * static_cast<std::size_t>(idx_hd),
+                       std::size_t{64}) *
+        sizeof(float);
+    return gdn_b + ple_b + seal_b + tail_b;
+}
+
 gpu::ModelFootprint probe_qwen4_footprint(const FootprintProbeInput& in) {
     const ModelConfig cfg = in.config.hidden > 0 ? in.config : default_config();
     gpu::ModelFootprint fp =
         probe_standard_footprint(in.model_path, cfg, in.profile, in.loras, in.vision_path,
                                  in.ple_path, in.drafter_path, in.has_drafter,
                                  in.use_pruned_unembed);
+    const int eff_prefill_chunk =
+        std::clamp(in.profile.prefill_chunk_tokens, 1, k_max_prefill_chunk_tokens);
+    fp.prefill_peak_bytes = std::max(
+        fp.prefill_peak_bytes,
+        estimate_prefill_scratch_bytes(std::min(eff_prefill_chunk, k_min_vram_clamped_chunk),
+                                       cfg.hidden));
     fp.supports_nvme_experts = false;
     bool is_safetensors = false;
     if (!in.model_path.empty()) {
@@ -155,48 +200,141 @@ gpu::ModelFootprint probe_qwen4_footprint(const FootprintProbeInput& in) {
             continue;
         }
         const int page_tokens = kernels::attn::k_kv_page_tokens;
-        const std::size_t page_bytes =
-            full_layers * single_layer_kv_bytes(fmt, page_tokens, cfg).sum();
+        const KvLayerBytes page_lb = single_layer_kv_bytes(fmt, page_tokens, cfg);
+        const std::size_t page_bytes = full_layers * page_lb.sum();
+        const std::size_t planes_per_layer = page_lb.aux > 0 ? 4u : 3u;
         fp.kv_by_format[i] = gpu::KvFormatFootprint{
             .page_tokens = page_tokens,
             .bytes_per_page = page_bytes,
             .fixed_bytes = kv::fixed_bytes(fmt, cfg),
+            .vmm_rounding_bytes = kv_vmm_rounding_bytes(num_full_layers(cfg), planes_per_layer),
         };
     }
-    const std::size_t gdn_b =
-        static_cast<std::size_t>(num_gdn_layers(cfg)) *
-        (2u * math::align_up(gdn_conv_layer_elems(cfg), std::size_t{64}) +
-         math::align_up(gdn_rec_layer_elems(cfg), std::size_t{64})) *
-        sizeof(float);
-    const std::size_t ple_b =
-        cfg.ple_layer_idx >= 0
-            ? math::align_up(ple_conv_state_bytes(cfg) / sizeof(float), std::size_t{64}) *
-                  sizeof(float)
-            : std::size_t{0};
     const kv::Format probe_kv_fmt = is_supported_kv_format(in.profile.precision.kv)
                                         ? in.profile.precision.kv
                                         : fp.default_kv_format;
-    const std::size_t seal_b =
-        kv::is_sealed(probe_kv_fmt)
-            ? full_layers * 2u *
-                  (math::align_up(kv::seal_sink_visit_bytes(cfg), std::size_t{256}) +
-                   math::align_up(kv::seal_win_visit_bytes(cfg), std::size_t{256}))
-            : std::size_t{0};
-    const int ratio =
-        cfg.indexer_compress_ratio > 0 ? cfg.indexer_compress_ratio : k_idx_compress;
-    const int idx_hd = cfg.indexer_head_dim > 0 ? cfg.indexer_head_dim : k_idx_head_dim;
-    const std::size_t tail_b =
-        full_layers *
-        math::align_up(static_cast<std::size_t>(ratio) * static_cast<std::size_t>(idx_hd),
-                       std::size_t{64}) *
-        sizeof(float);
-    const std::size_t ckpt_bytes = gdn_b + ple_b + seal_b + tail_b;
+    const std::size_t ckpt_bytes =
+        estimate_checkpoint_state_bytes(cfg, probe_kv_fmt, cfg.ple_layer_idx >= 0);
     fp.has_slot_checkpoints = (num_gdn_layers(cfg) > 0 || cfg.ple_layer_idx >= 0);
     fp.bytes_per_checkpoint = fp.has_slot_checkpoints ? ckpt_bytes : std::size_t{0};
     fp.bytes_per_slot_state = std::max(fp.bytes_per_slot_state, ckpt_bytes);
     return fp;
 }
 
+}
+
+std::size_t estimate_slot_state_bytes(const ModelConfig& cfg, kv::Format kv_fmt, bool has_ple,
+                                      int max_pages_per_slot) noexcept {
+    const std::size_t bt_b =
+        static_cast<std::size_t>(std::max(1, max_pages_per_slot)) * sizeof(int32_t);
+    return estimate_checkpoint_state_bytes(cfg, kv_fmt, has_ple) + bt_b;
+}
+
+std::size_t estimate_spec_verify_row_bytes(const ModelConfig& cfg, kv::Format kv_fmt, bool has_ple,
+                                           int num_taps) noexcept {
+    const int k_heads = cfg.gdn_k_heads > 0 ? cfg.gdn_k_heads : k_gdn_k_heads;
+    const int v_heads = cfg.gdn_v_heads > 0 ? cfg.gdn_v_heads : k_gdn_v_heads;
+    const int gdn_hd = cfg.gdn_head_dim > 0 ? cfg.gdn_head_dim : k_gdn_head_dim;
+    const int qkv_dim = (2 * k_heads + v_heads) * gdn_hd;
+    const int hc_count = cfg.hc_count > 0 ? cfg.hc_count : k_hc_count;
+    const int hidden = std::max(1, cfg.hidden);
+    const int hc_dim = hc_count * hidden;
+    const int idx_kv_heads =
+        cfg.indexer_kv_heads > 0 ? cfg.indexer_kv_heads : k_idx_kv_heads;
+    const int idx_hd = cfg.indexer_head_dim > 0 ? cfg.indexer_head_dim : k_idx_head_dim;
+    const std::size_t gdn_layers = static_cast<std::size_t>(std::max(0, num_gdn_layers(cfg)));
+    const std::size_t full_layers = static_cast<std::size_t>(std::max(0, num_full_layers(cfg)));
+
+    const std::size_t gdn_row =
+        2u * gdn_layers * static_cast<std::size_t>(2 * qkv_dim + 2 * v_heads) * sizeof(uint16_t);
+    const std::size_t ple_row =
+        has_ple ? static_cast<std::size_t>(hc_dim) * sizeof(uint16_t) : std::size_t{0};
+    const std::size_t qsa_row =
+        full_layers * static_cast<std::size_t>(idx_kv_heads * idx_hd) * sizeof(uint16_t);
+    const std::size_t seal_row =
+        kv::is_sealed(kv_fmt)
+            ? full_layers * 2u * static_cast<std::size_t>(cfg.kv_heads * cfg.head_dim) *
+                  sizeof(uint16_t)
+            : std::size_t{0};
+    const std::size_t logits_row =
+        static_cast<std::size_t>(std::max(0, cfg.vocab_size)) * sizeof(float);
+    const std::size_t taps_row =
+        num_taps > 0 ? static_cast<std::size_t>(num_taps) * static_cast<std::size_t>(hidden) *
+                           sizeof(uint16_t)
+                     : std::size_t{0};
+    return gdn_row + ple_row + qsa_row + seal_row + logits_row + taps_row;
+}
+
+std::size_t estimate_non_prefill_reserve_bytes(const FinalizeReserveInput& in) noexcept {
+    const ModelConfig& m = in.model;
+    const std::size_t hidden = static_cast<std::size_t>(std::max(1, m.hidden));
+    const int max_pages = in.max_ctx_tokens > 0
+                              ? math::ceil_div(in.max_ctx_tokens, kernels::attn::k_kv_page_tokens)
+                              : 1;
+    const std::size_t slot0_bytes =
+        in.slot_state_bytes > 0 ? in.slot_state_bytes
+                                : estimate_slot_state_bytes(m, in.kv_fmt, in.has_ple, max_pages);
+    const int base_stash_rows = in.enable_spec ? k_max_decode_m : 1;
+    const std::size_t verify_row_bytes =
+        in.spec_verify_row_bytes > 0
+            ? in.spec_verify_row_bytes
+            : estimate_spec_verify_row_bytes(m, in.kv_fmt, in.has_ple, 0);
+    const std::size_t decode_bytes =
+        in.measured_decode_scratch_bytes > 0
+            ? in.measured_decode_scratch_bytes
+            : std::max<std::size_t>(std::size_t{64} << 20, hidden * 16384u);
+
+    std::size_t ple_dev_bytes = 0;
+    if (in.has_ple) {
+        const std::size_t ple_dim =
+            static_cast<std::size_t>(m.ple_embed_dim > 0 ? m.ple_embed_dim : k_ple_embed_dim);
+        const std::size_t per_tok_bytes = ple_dim * sizeof(uint16_t);
+        const int ple_chunk =
+            std::max(64, std::clamp(in.prefill_chunk_tokens, 1, k_max_prefill_chunk_tokens));
+        const std::size_t want_ring =
+            std::min(k_max_ple_ring_bytes, static_cast<std::size_t>(ple_chunk) * per_tok_bytes);
+        ple_dev_bytes = 2u * math::align_up(want_ring, std::size_t{256});
+    }
+
+    std::size_t vmm_round_bytes = 0;
+    if (!in.kv_grow) {
+        const KvLayerBytes page_lb =
+            single_layer_kv_bytes(in.kv_fmt, kernels::attn::k_kv_page_tokens, m);
+        const std::size_t planes_per_layer = page_lb.aux > 0 ? 4u : 3u;
+        vmm_round_bytes = kv_vmm_rounding_bytes(num_full_layers(m), planes_per_layer);
+    }
+
+    std::size_t total = in.pruned_unembed_bytes;
+    total = vram::sat_add(total, slot0_bytes);
+    total = vram::sat_add(total, static_cast<std::size_t>(base_stash_rows) * verify_row_bytes);
+    total = vram::sat_add(total, decode_bytes);
+    total = vram::sat_add(total, ple_dev_bytes);
+    total = vram::sat_add(total, vmm_round_bytes);
+    return total;
+}
+
+int resolve_finalize_prefill_chunk(const FinalizeReserveInput& in) noexcept {
+    int target_chunk = std::clamp(in.prefill_chunk_tokens, 1, k_max_prefill_chunk_tokens);
+    if (in.max_ctx_tokens > 0) target_chunk = std::min(target_chunk, in.max_ctx_tokens);
+    if (in.has_ple && in.ple_max_stage_tokens > 0) {
+        target_chunk = std::min(target_chunk, in.ple_max_stage_tokens);
+    }
+    return clamp_prefill_chunk_to_vram(
+               target_chunk, k_min_vram_clamped_chunk, in.est_free_bytes, in.plan_scratch_bytes,
+               in.pruned_unembed_bytes, in.vram_floor_bytes, estimate_non_prefill_reserve_bytes(in),
+               [&](int c) noexcept { return estimate_prefill_scratch_bytes(c, in.model.hidden); })
+        .chunk_tokens;
+}
+
+std::size_t estimate_finalize_reserve_bytes(const FinalizeReserveInput& in) noexcept {
+    if (in.batch_pool_initialized) return in.pruned_unembed_bytes;
+
+    const int target_chunk = resolve_finalize_prefill_chunk(in);
+    const std::size_t prefill_bytes =
+        in.measured_prefill_scratch_bytes > 0
+            ? in.measured_prefill_scratch_bytes
+            : estimate_prefill_scratch_bytes(target_chunk, in.model.hidden);
+    return vram::sat_add(estimate_non_prefill_reserve_bytes(in), prefill_bytes);
 }
 
 const Family& family() noexcept {

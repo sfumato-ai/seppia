@@ -56,7 +56,6 @@ inline constexpr int k_kv_grow_init_tokens = 16384;
 inline constexpr int k_kv_grow_step_tokens = 8192;
 inline constexpr int k_max_checkpoint_slots = 32;
 inline constexpr int k_max_total_slots = k_max_active_slots + k_max_checkpoint_slots;
-inline constexpr int k_max_prefill_chunk_tokens = 16384;
 inline constexpr int k_lm_head_strip_rows = 8;
 inline constexpr int k_max_step_rows = 64;
 inline constexpr int k_evict_tree_m = draft::DraftPolicy::k_evict_tree_rows;

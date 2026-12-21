@@ -9,6 +9,7 @@
 #include "core/math.h"
 #include "core/perf.h"
 #include "kernels/moe/nvfp4_decode.h"
+#include "models/common/footprint.h"
 #include "models/common/registry.h"
 #include "models/common/spec/policy.h"
 #include "models/common/weight_layout.h"
@@ -29,9 +30,7 @@ namespace seppia::models::qwen4 {
 namespace {
 
 constexpr std::size_t k_align_bytes = model::k_align_bytes;
-constexpr std::size_t k_max_ple_ring_bytes = std::size_t{32} << 20;
 constexpr std::size_t k_prefill_vram_headroom_bytes = std::size_t{512} << 20;
-constexpr int k_min_vram_clamped_chunk = 2048;
 constexpr double k_mib_bytes = 1048576.0;
 
 std::unique_ptr<ModelRuntime> make_runtime(const RuntimeConfig& cfg, edit::Plan edit_plan) {
@@ -827,6 +826,19 @@ std::size_t Qwen4Runtime::measure_prefill_scratch_bytes(int m_chunk) const {
     return mp.total_bytes();
 }
 
+namespace {
+
+template <class MeasureFn>
+std::size_t measure_prefill_peak_for_cap(int cap_m, MeasureFn&& measure_fn) {
+    std::size_t peak = 0;
+    for (int m : nn::prefill_measure_grid(cap_m)) {
+        peak = std::max(peak, measure_fn(m));
+    }
+    return peak;
+}
+
+}  // namespace
+
 void Qwen4Runtime::allocate_scratch() {
     const int raw_batch_rows = std::max({1, state_->max_slots, state_->fitted_spec_verify_rows});
     const int max_batch_rows = std::max(
@@ -839,14 +851,11 @@ void Qwen4Runtime::allocate_scratch() {
     if (state_->has_ple && state_->ple_max_stage_tokens > 0) {
         cap = std::min(cap, state_->ple_max_stage_tokens);
     }
-    auto measure_prefill_peak_for_cap = [&](int cap_m) -> std::size_t {
-        std::size_t peak = 0;
-        for (int m : nn::prefill_measure_grid(cap_m)) {
-            peak = std::max(peak, measure_prefill_scratch_bytes(m));
-        }
-        return peak;
+    auto measure_peak = [&](int cap_m) -> std::size_t {
+        return measure_prefill_peak_for_cap(
+            cap_m, [&](int m) { return measure_prefill_scratch_bytes(m); });
     };
-    std::size_t peak_prefill = measure_prefill_peak_for_cap(cap);
+    std::size_t peak_prefill = measure_peak(cap);
     if (cap > k_min_vram_clamped_chunk) {
         std::size_t free_bytes = 0;
         std::size_t total_bytes = 0;
@@ -860,7 +869,7 @@ void Qwen4Runtime::allocate_scratch() {
         const int req_cap = cap;
         while (cap > k_min_vram_clamped_chunk && peak_prefill > budget_bytes) {
             cap = std::max(k_min_vram_clamped_chunk, cap / 2);
-            peak_prefill = measure_prefill_peak_for_cap(cap);
+            peak_prefill = measure_peak(cap);
         }
         if (cap < req_cap) {
             char msg[160];
@@ -968,77 +977,58 @@ std::size_t Qwen4Runtime::pruned_unembed_reserve_bytes() const noexcept {
 }
 
 std::size_t Qwen4Runtime::finalize_reserve_bytes() const noexcept {
-    std::size_t total = pruned_unembed_reserve_bytes();
-    if (!state_->batch_pool_initialized) {
-        total += measure_slot_state_bytes();
-        const int eff_ctx = std::max(state_->max_ctx, cfg_.max_ctx_tokens);
-        int target_chunk =
-            std::clamp(cfg_.profile.prefill_chunk_tokens, 1, k_max_prefill_chunk_tokens);
-        if (eff_ctx > 0) target_chunk = std::min(target_chunk, eff_ctx);
-        if (state_->has_ple && state_->ple_max_stage_tokens > 0) {
-            target_chunk = std::min(target_chunk, state_->ple_max_stage_tokens);
-        }
-        const std::size_t est_free =
-            !cfg_.memory_plan.cards.empty()
-                ? cfg_.memory_plan.cards[0].estimated_free_vram_bytes
-                : (cfg_.facts.vram_bytes / 4u);
-        const std::size_t plan_scratch =
-            !cfg_.memory_plan.cards.empty()
-                ? cfg_.memory_plan.cards[0].scratch_and_graph_bytes
-                : std::size_t{0};
-        const std::size_t pre_pool_avail =
-            (est_free + plan_scratch) > cfg_.vram_floor_bytes
-                ? ((est_free + plan_scratch) - cfg_.vram_floor_bytes)
-                : std::size_t{0};
+    FinalizeReserveInput in{};
+    in.model = model_;
+    in.kv_fmt = state_->kv_fmt;
+    in.max_ctx_tokens = std::max(state_->max_ctx, cfg_.max_ctx_tokens);
+    in.prefill_chunk_tokens = cfg_.profile.prefill_chunk_tokens;
+    in.ple_max_stage_tokens = state_->ple_max_stage_tokens;
+    in.est_free_bytes = !cfg_.memory_plan.cards.empty()
+                            ? cfg_.memory_plan.cards[0].estimated_free_vram_bytes
+                            : (cfg_.facts.vram_bytes / 4u);
+    in.plan_scratch_bytes = !cfg_.memory_plan.cards.empty()
+                                ? cfg_.memory_plan.cards[0].scratch_and_graph_bytes
+                                : std::size_t{0};
+    in.vram_floor_bytes = cfg_.vram_floor_bytes;
+    in.pruned_unembed_bytes = pruned_unembed_reserve_bytes();
+    in.batch_pool_initialized = state_->batch_pool_initialized;
+    in.has_ple = state_->has_ple;
+    in.enable_spec = cfg_.enable_spec;
+    in.kv_grow = cfg_.kv_grow;
+
+    if (!in.batch_pool_initialized) {
+        in.slot_state_bytes = measure_slot_state_bytes();
+        in.spec_verify_row_bytes = measure_spec_verify_row_bytes();
+        const std::size_t pre_pool_avail = vram::sat_sub(
+            vram::sat_add(in.est_free_bytes, in.plan_scratch_bytes), in.vram_floor_bytes);
         const bool tight_vram =
             cfg_.memory_plan.has_spilled_experts || pre_pool_avail < (std::size_t{2} << 30);
-        if (tight_vram) {
-            target_chunk = std::min(target_chunk, 2048);
-        }
         const int planned_slots = std::max(1, cfg_.memory_plan.recommended_max_slots);
         const int solo_rows = cfg_.enable_spec ? k_max_decode_m : 1;
         const int max_verify_cap =
             std::min(k_max_spec_verify_rows, draft::k_batch_max_verify_rows);
-        int reserve_decode_rows =
-            tight_vram ? solo_rows : std::max(solo_rows, planned_slots);
+        int reserve_decode_rows = tight_vram ? solo_rows : std::max(solo_rows, planned_slots);
         if (weights_ != nullptr && weights_->spill_moe != nullptr) {
             reserve_decode_rows = std::min(reserve_decode_rows, k_spill_max_decode_rows);
         }
         reserve_decode_rows = std::min(reserve_decode_rows, max_verify_cap);
-        const int base_stash_rows = std::max(
-            solo_rows,
-            static_cast<int>(pick_step_row_bucket(solo_rows, cfg_.facts.vram_bytes)));
-        total += static_cast<std::size_t>(base_stash_rows) * measure_spec_verify_row_bytes();
         try {
-            total += measure_decode_scratch_bytes(reserve_decode_rows);
-            total += std::max(measure_prefill_scratch_bytes(target_chunk),
-                              measure_prefill_scratch_bytes(std::max(1, target_chunk - 1)));
+            in.measured_decode_scratch_bytes = measure_decode_scratch_bytes(reserve_decode_rows);
+            const int chunk = resolve_finalize_prefill_chunk(in);
+            auto measure_peak = [&](int cap_m) -> std::size_t {
+                return measure_prefill_peak_for_cap(
+                    cap_m, [&](int m) { return measure_prefill_scratch_bytes(m); });
+            };
+            in.measured_prefill_scratch_bytes =
+                clamp_prefill_chunk_to_vram(chunk, k_min_vram_clamped_chunk, in.est_free_bytes,
+                                            in.plan_scratch_bytes, in.pruned_unembed_bytes,
+                                            in.vram_floor_bytes,
+                                            estimate_non_prefill_reserve_bytes(in), measure_peak)
+                    .scratch_bytes;
         } catch (...) {
-            const std::size_t hidden = static_cast<std::size_t>(std::max(1, model_.hidden));
-            total += std::max<std::size_t>(std::size_t{128} << 20, hidden * 32768u);
-            total += std::max<std::size_t>(std::size_t{256} << 20,
-                                           static_cast<std::size_t>(target_chunk) * hidden * 64u);
         }
-        if (kv::is_sealed(state_->kv_fmt) && eff_ctx >= 65536) {
-            const std::size_t want_seal =
-                eff_ctx >= 262144 ? (std::size_t{512} << 20) : (std::size_t{256} << 20);
-            const std::size_t seal_cap =
-                est_free > cfg_.vram_floor_bytes
-                    ? std::min(want_seal, (est_free - cfg_.vram_floor_bytes) / 3u)
-                    : std::size_t{0};
-            total += seal_cap;
-        }
-        const std::size_t ple_dev_est = state_->has_ple ? (k_max_ple_ring_bytes * 2u) : 0;
-        const std::size_t heaps_per_full =
-            single_layer_kv_bytes(state_->kv_fmt, kernels::attn::k_kv_page_tokens, model_).aux > 0
-                ? 4u
-                : 3u;
-        const std::size_t vmm_round_est = static_cast<std::size_t>(std::max(0, state_->num_full)) *
-                                          heaps_per_full * (std::size_t{2} << 20);
-        const std::size_t fixed_misc = std::size_t{64} << 20;
-        total += ple_dev_est + vmm_round_est + fixed_misc;
     }
-    return total;
+    return estimate_finalize_reserve_bytes(in);
 }
 
 void Qwen4Runtime::init_pruned_unembed() {

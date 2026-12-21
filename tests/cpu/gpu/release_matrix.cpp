@@ -977,12 +977,23 @@ void test_invariant3_resident_moe_slot_floors(CheckLog& log,
         log.check(p_hyb.is_feasible && p_gpu.is_feasible, "inv3_spill_dominance",
                   "nc_mxfp4 hybrid/gpu plan failed");
         if (p_hyb.is_feasible && p_gpu.is_feasible) {
-            log.check(p_hyb.cards[0].vram_floor_bytes >= 1536 * k_mib, "inv3_spill_dominance",
-                      "nc_mxfp4 hybrid vram_floor (" +
+            log.check(p_hyb.cards[0].vram_floor_bytes == 512 * k_mib, "inv3_spill_dominance",
+                      "nc_mxfp4 Linux hybrid vram_floor (" +
                           std::to_string(p_hyb.cards[0].vram_floor_bytes / k_mib) +
-                          " MiB) < 1536 MiB");
+                          " MiB) != 512 MiB");
             log.check(p_hyb.cards[0].vram_floor_bytes >= p_gpu.cards[0].vram_floor_bytes,
                       "inv3_spill_dominance", "nc_mxfp4 hybrid vram_floor < gpu vram_floor");
+            std::array<gpu::DeviceSnapshot, 1> d24_wddm = d24;
+            d24_wddm[0].is_wddm = true;
+            gpu::HostSnapshot h128_win = h128;
+            h128_win.is_windows = true;
+            const auto p_hyb_wddm = gpu::plan_memory(d24_wddm, h128_win, nc.footprint, r_hyb);
+            const auto p_gpu_wddm = gpu::plan_memory(d24_wddm, h128_win, nc.footprint, r_gpu);
+            log.check(p_hyb_wddm.is_feasible && p_gpu_wddm.is_feasible &&
+                          p_hyb_wddm.cards[0].vram_floor_bytes >= 1536 * k_mib &&
+                          p_hyb_wddm.cards[0].vram_floor_bytes >=
+                              p_gpu_wddm.cards[0].vram_floor_bytes,
+                      "inv3_spill_dominance", "nc_mxfp4 WDDM hybrid vram_floor < 1536 MiB");
             log.check(p_hyb.kv_elastic_reclaimable_bytes > p_gpu.kv_elastic_reclaimable_bytes,
                       "inv3_spill_dominance",
                       "nc_mxfp4 hybrid reclaimable (" +

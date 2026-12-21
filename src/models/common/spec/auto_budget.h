@@ -28,6 +28,7 @@ struct AutoSpecInput {
     int model_max_mtp_depth = 3;
     std::size_t drafter_bf16_bytes = 0;
     std::size_t drafter_int8_bytes = 0;
+    std::size_t drafter_budgeted_bytes = 0;
     weights::DenseFormat preferred_format = weights::DenseFormat::bf16;
 
     bool drafter_kind_explicit = false;

@@ -1036,6 +1036,7 @@ draft::AutoSpecPlan plan_auto_spec(const ResolvedOptions& resolved, const gpu::M
     auto_in.model_max_mtp_depth = ctx.model.max_mtp_depth > 0 ? ctx.model.max_mtp_depth : 3;
     auto_in.drafter_bf16_bytes = dflash_bf16_bytes;
     auto_in.drafter_int8_bytes = dflash_int8_bytes;
+    auto_in.drafter_budgeted_bytes = ctx.drafter_budgeted_bytes;
     auto_in.preferred_format = preferred_fmt;
     auto_in.drafter_kind_explicit = resolved.options.overrides.drafter.has_value();
     auto_in.weight_format_explicit = resolved.options.overrides.draft.has_value();

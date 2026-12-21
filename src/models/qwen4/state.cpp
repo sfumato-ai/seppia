@@ -58,64 +58,13 @@ std::size_t Qwen4Runtime::kv_page_bytes_total() const noexcept {
 }
 
 std::size_t Qwen4Runtime::measure_slot_state_bytes() const noexcept {
-    const std::size_t gdn_b =
-        static_cast<std::size_t>(state_->num_gdn) *
-        (2u * math::align_up(gdn_conv_layer_elems(model_), std::size_t{64}) +
-         math::align_up(gdn_rec_layer_elems(model_), std::size_t{64})) *
-        sizeof(float);
-    const std::size_t ple_b =
-        state_->has_ple
-            ? math::align_up(ple_conv_state_bytes(model_) / sizeof(float), std::size_t{64}) *
-                  sizeof(float)
-            : 0;
-    const bool sealed = kv::is_sealed(state_->kv_fmt);
-    const std::size_t seal_b =
-        sealed ? static_cast<std::size_t>(state_->num_full) * 2u *
-                     (math::align_up(kv::seal_sink_visit_bytes(model_), k_align) +
-                      math::align_up(kv::seal_win_visit_bytes(model_), k_align))
-               : 0;
-    const int ratio =
-        model_.indexer_compress_ratio > 0 ? model_.indexer_compress_ratio : k_idx_compress;
-    const int idx_hd = model_.indexer_head_dim > 0 ? model_.indexer_head_dim : k_idx_head_dim;
-    const std::size_t tail_b =
-        static_cast<std::size_t>(state_->num_full) *
-        math::align_up(static_cast<std::size_t>(ratio) * static_cast<std::size_t>(idx_hd),
-                       std::size_t{64}) *
-        sizeof(float);
-    const std::size_t bt_b =
-        static_cast<std::size_t>(std::max(1, state_->max_pages_per_slot)) * sizeof(int32_t);
-    return gdn_b + ple_b + seal_b + tail_b + bt_b +
+    return estimate_slot_state_bytes(model_, state_->kv_fmt, state_->has_ple,
+                                     state_->max_pages_per_slot) +
            models::Sampler::per_slot_state_bytes(model_.vocab_size);
 }
 
 std::size_t Qwen4Runtime::measure_spec_verify_row_bytes() const noexcept {
-    const int k_heads = model_.gdn_k_heads > 0 ? model_.gdn_k_heads : k_gdn_k_heads;
-    const int v_heads = model_.gdn_v_heads > 0 ? model_.gdn_v_heads : k_gdn_v_heads;
-    const int gdn_hd = model_.gdn_head_dim > 0 ? model_.gdn_head_dim : k_gdn_head_dim;
-    const int qkv_dim = (2 * k_heads + v_heads) * gdn_hd;
-    const int hc_count = model_.hc_count > 0 ? model_.hc_count : k_hc_count;
-    const int hc_dim = hc_count * model_.hidden;
-    const int idx_kv_heads =
-        model_.indexer_kv_heads > 0 ? model_.indexer_kv_heads : k_idx_kv_heads;
-    const int idx_hd = model_.indexer_head_dim > 0 ? model_.indexer_head_dim : k_idx_head_dim;
-
-    const std::size_t gdn_row =
-        2u * static_cast<std::size_t>(state_->num_gdn) *
-        static_cast<std::size_t>(2 * qkv_dim + 2 * v_heads) * sizeof(__nv_bfloat16);
-    const std::size_t ple_row =
-        state_->has_ple ? static_cast<std::size_t>(hc_dim) * sizeof(__nv_bfloat16) : 0;
-    const std::size_t qsa_row =
-        static_cast<std::size_t>(state_->num_full) *
-        static_cast<std::size_t>(idx_kv_heads * idx_hd) * sizeof(__nv_bfloat16);
-    const std::size_t seal_row =
-        kv::is_sealed(state_->kv_fmt)
-            ? static_cast<std::size_t>(state_->num_full) * 2u *
-                  static_cast<std::size_t>(model_.kv_heads * model_.head_dim) * sizeof(uint16_t)
-            : 0;
-    const std::size_t logits_row = static_cast<std::size_t>(model_.vocab_size) * sizeof(float);
-    const std::size_t taps_row =
-        num_taps_ > 0 ? static_cast<std::size_t>(num_taps_ * model_.hidden) * sizeof(uint16_t) : 0;
-    return gdn_row + ple_row + qsa_row + seal_row + logits_row + taps_row +
+    return estimate_spec_verify_row_bytes(model_, state_->kv_fmt, state_->has_ple, num_taps_) +
            models::Sampler::per_verify_row_bytes(model_.vocab_size);
 }
 

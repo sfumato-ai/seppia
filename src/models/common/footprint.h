@@ -8,6 +8,7 @@
 #include "seppia/kv.h"
 #include "seppia/memory_plan.h"
 #include "seppia/model_config.h"
+#include "seppia/vram.h"
 #include "seppia/weights_policy.h"
 
 #include <algorithm>
@@ -21,6 +22,41 @@
 #include <vector>
 
 namespace seppia::models {
+
+inline constexpr std::size_t k_kv_vmm_granularity_bytes = std::size_t{2} << 20;
+
+constexpr std::size_t kv_vmm_rounding_bytes(int full_layers,
+                                            std::size_t planes_per_layer) noexcept {
+    if (full_layers <= 0 || planes_per_layer == 0) return 0;
+    return static_cast<std::size_t>(full_layers) * planes_per_layer * k_kv_vmm_granularity_bytes;
+}
+
+struct ClampedPrefillChunk {
+    int chunk_tokens = 1;
+    std::size_t scratch_bytes = 0;
+};
+
+template <class MeasureFn>
+ClampedPrefillChunk clamp_prefill_chunk_to_vram(
+    int target_chunk, int min_chunk, std::size_t est_free_bytes, std::size_t plan_scratch_bytes,
+    std::size_t pruned_unembed_bytes, std::size_t vram_floor_bytes,
+    std::size_t non_prefill_reserve_bytes,
+    MeasureFn&& measure_fn) noexcept(noexcept(measure_fn(1))) {
+    int chunk = std::max(1, target_chunk);
+    std::size_t scratch = measure_fn(chunk);
+    const std::size_t pre_pool_raw =
+        vram::sat_add(vram::sat_add(est_free_bytes, plan_scratch_bytes), pruned_unembed_bytes);
+    if (pre_pool_raw == 0 || chunk <= min_chunk) {
+        return {chunk, scratch};
+    }
+    const std::size_t pre_pool_avail = vram::sat_sub(pre_pool_raw, vram_floor_bytes);
+    const std::size_t prefill_budget = vram::sat_sub(pre_pool_avail, non_prefill_reserve_bytes);
+    while (chunk > min_chunk && scratch > prefill_budget) {
+        chunk = std::max(min_chunk, chunk / 2);
+        scratch = measure_fn(chunk);
+    }
+    return {chunk, scratch};
+}
 
 inline void fill_gqa_kv_footprints(const ModelConfig& cfg, gpu::ModelFootprint& fp,
                                    kv::Format default_fmt = kv::Format::fp8,
@@ -48,8 +84,7 @@ inline void fill_gqa_kv_footprints(const ModelConfig& cfg, gpu::ModelFootprint& 
         const std::size_t planes_per_visit =
             2u + (sp.aux_block_bytes > 0 ? 1u : 0u) + (extra_bytes_per_token > 0 ? 1u : 0u);
         const std::size_t vmm_rounding =
-            static_cast<std::size_t>(cfg.effective_full_visits()) * planes_per_visit *
-            (std::size_t{2} << 20);
+            kv_vmm_rounding_bytes(cfg.effective_full_visits(), planes_per_visit);
         fp.kv_by_format[i] = gpu::KvFormatFootprint{
             .page_tokens = page_tokens,
             .bytes_per_page = page_bytes,
@@ -77,8 +112,7 @@ inline void fill_mla_kv_footprints(const ModelConfig& cfg, gpu::ModelFootprint& 
         const kv::MlaSpec mla = kv::mla_spec(fmt, cfg);
         const std::size_t page_bytes =
             static_cast<std::size_t>(cfg.effective_full_visits()) * mla.page_bytes();
-        const std::size_t vmm_rounding =
-            static_cast<std::size_t>(cfg.effective_full_visits()) * 2u * (std::size_t{2} << 20);
+        const std::size_t vmm_rounding = kv_vmm_rounding_bytes(cfg.effective_full_visits(), 2u);
         fp.kv_by_format[i] = gpu::KvFormatFootprint{
             .page_tokens = mla.page_tokens,
             .bytes_per_page = page_bytes,

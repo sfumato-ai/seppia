@@ -4,6 +4,7 @@
 #include "engine/options.h"
 #include "models/common/dflash2_config.h"
 #include "models/common/registry.h"
+#include "seppia/vram.h"
 
 #include <exception>
 #include <string>
@@ -15,8 +16,10 @@ gpu::SpecPlanSummary build_spec_plan_summary(const PlanHardware& hw,
                                              const models::DetectedModel& detected,
                                              const ResolvedOptions& resolved,
                                              const models::FootprintProbeInput& probe_in,
+                                             const gpu::ModelFootprint& footprint,
                                              const gpu::MemoryPlan& plan,
-                                             const gpu::ResidencySummary& residency) {
+                                             const gpu::ResidencySummary& residency,
+                                             bool eff_drafter) {
     draft::Settings draft_settings = resolved.options.drafter;
     if (!draft_settings.weights_path.has_value() && probe_in.drafter_path.has_value()) {
         draft_settings.weights_path = probe_in.drafter_path;
@@ -33,8 +36,11 @@ gpu::SpecPlanSummary build_spec_plan_summary(const PlanHardware& hw,
     const std::size_t avail_vram = hw.devices[0].cuda_free_bytes > 0
                                        ? hw.devices[0].cuda_free_bytes
                                        : facts.vram_bytes;
-    const std::size_t vram_headroom =
-        !plan.cards.empty() ? plan.cards[0].estimated_free_vram_bytes : std::size_t{0};
+    const std::size_t vram_headroom = vram::sat_add(
+        !plan.cards.empty()
+            ? vram::sat_sub(plan.cards[0].estimated_free_vram_bytes, plan.cards[0].vram_floor_bytes)
+            : std::size_t{0},
+        eff_drafter ? footprint.drafter_bytes : std::size_t{0});
 
     const AutoSpecContext spec_ctx{
         .facts = facts,
@@ -49,6 +55,7 @@ gpu::SpecPlanSummary build_spec_plan_summary(const PlanHardware& hw,
         .draft_ctx_tokens = plan.fitted_ctx_tokens,
         .probe_warning = nullptr,
         .family = detected.family,
+        .drafter_budgeted_bytes = eff_drafter ? footprint.drafter_bytes : std::size_t{0},
     };
     const draft::AutoSpecPlan spec = plan_auto_spec(resolved, plan, spec_ctx);
     return gpu::SpecPlanSummary{
@@ -100,8 +107,8 @@ int run_plan_options(const Options& options, bool as_json, const PlanHardwarePro
             plan.resident_layers = residency.resident_layers;
             plan.total_layers = residency.total_layers;
             plan.resident_ratio = residency.resident_ratio;
-            plan.spec_plan =
-                build_spec_plan_summary(hw, detected, resolved, probe_in, plan, residency);
+            plan.spec_plan = build_spec_plan_summary(hw, detected, resolved, probe_in, footprint,
+                                                     plan, residency, eff_drafter);
         } else {
             plan.resident_layers = 0;
             plan.total_layers = 0;

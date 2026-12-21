@@ -25,6 +25,8 @@ inline constexpr int k_gdn_conv_k = 4;
 inline constexpr int k_top_k = 8;
 inline constexpr int k_shared_inter = 512;
 inline constexpr int k_max_decode_m = 8;
+inline constexpr int k_max_prefill_chunk_tokens = 16384;
+inline constexpr int k_min_vram_clamped_chunk = 512;
 
 inline constexpr std::string_view k_supported_kv_formats =
     "bf16, fp8, int8, seal4, seal42, seal3, seal2";
@@ -121,5 +123,27 @@ constexpr bool use_prefill_moe_path(bool is_prefill, int tokens, int decode_limi
                                             tokens, top_k);
     return is_prefill || !fits || tokens > decode_limit;
 }
+
+struct FinalizeReserveInput {
+    ModelConfig model{};
+    kv::Format kv_fmt = kv::Format::fp8;
+    int max_ctx_tokens = 0;
+    int prefill_chunk_tokens = 2048;
+    std::size_t est_free_bytes = 0;
+    std::size_t plan_scratch_bytes = 0;
+    std::size_t vram_floor_bytes = 0;
+    std::size_t pruned_unembed_bytes = 0;
+    std::size_t slot_state_bytes = 0;
+    std::size_t spec_verify_row_bytes = 0;
+    bool batch_pool_initialized = false;
+    bool enable_spec = false;
+};
+
+std::size_t estimate_slot_state_bytes(const ModelConfig& cfg, kv::Format kv_fmt,
+                                      int max_pages_per_slot = 1) noexcept;
+std::size_t estimate_spec_verify_row_bytes(const ModelConfig& cfg, kv::Format kv_fmt,
+                                           int num_taps = 0) noexcept;
+int resolve_finalize_prefill_chunk(const FinalizeReserveInput& in) noexcept;
+std::size_t estimate_finalize_reserve_bytes(const FinalizeReserveInput& in) noexcept;
 
 }  // namespace seppia::models::qwen35

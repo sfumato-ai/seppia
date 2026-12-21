@@ -110,7 +110,8 @@ models::RuntimeConfig make_runtime_config(const ResolvedOptions& resolved, const
 
 gpu::MemoryPlan plan_engine_memory(const Options& options, bool enable_spec,
                                    ResolvedOptions* resolved_out, gpu::Facts* facts_out,
-                                   models::DetectedModel* detected_out) {
+                                   models::DetectedModel* detected_out,
+                                   std::size_t* drafter_budgeted_bytes_out) {
     validate_options(options);
     kernels::blas::prewarm(options.device_index);
 
@@ -158,6 +159,9 @@ gpu::MemoryPlan plan_engine_memory(const Options& options, bool enable_spec,
     if (resolved_out != nullptr) *resolved_out = std::move(resolved);
     if (facts_out != nullptr) *facts_out = devices[0].facts;
     if (detected_out != nullptr) *detected_out = detected;
+    if (drafter_budgeted_bytes_out != nullptr) {
+        *drafter_budgeted_bytes_out = eff_drafter ? footprint.drafter_bytes : std::size_t{0};
+    }
     return plan;
 }
 
@@ -188,8 +192,9 @@ class LiveEngine final : public Engine {
         ResolvedOptions resolved{};
         gpu::Facts facts{};
         models::DetectedModel detected{};
-        const gpu::MemoryPlan plan =
-            plan_engine_memory(options, true, &resolved, &facts, &detected);
+        std::size_t drafter_budgeted_bytes = 0;
+        const gpu::MemoryPlan plan = plan_engine_memory(options, true, &resolved, &facts, &detected,
+                                                        &drafter_budgeted_bytes);
         if (!plan.is_feasible) {
             throw std::runtime_error("open_engine: " + plan.reject_reason);
         }
@@ -226,21 +231,21 @@ class LiveEngine final : public Engine {
         const draft::Kind drafter_kind = resolve_drafter_kind(
             resolved, detected, draft_settings, has_dflash2_path, runtime_->has_native_mtp(),
             shared_weights.embed.data != nullptr);
+        const std::size_t vram_floor =
+            !plan.cards.empty() ? plan.cards[0].vram_floor_bytes : std::size_t{0};
         const int draft_ctx = plan.fitted_ctx_tokens;
-        std::size_t draft_reserve_bytes = runtime_->finalize_reserve_bytes();
-        if (!plan.cards.empty()) {
-            draft_reserve_bytes += plan.cards[0].vram_floor_bytes;
-        }
+        std::size_t draft_reserve_bytes =
+            vram::sat_add(runtime_->finalize_reserve_bytes(), vram_floor);
         if (!resolved.options.kv_grow) {
-            draft_reserve_bytes += runtime_->kv_bytes_for(draft_ctx);
+            draft_reserve_bytes =
+                vram::sat_add(draft_reserve_bytes, runtime_->kv_bytes_for(draft_ctx));
         }
         draft_settings.vram_reserve_bytes = draft_reserve_bytes;
 
         const gpu::ResidencySummary residency =
             gpu::summarize_residency(plan, cfg.model.num_layers, cfg.model.experts);
-        const std::size_t avail_vram = vram::usable_bytes(-1, 0, 0);
-        const std::size_t vram_headroom =
-            avail_vram > draft_reserve_bytes ? (avail_vram - draft_reserve_bytes) : std::size_t{0};
+        const std::size_t avail_vram = vram::usable_bytes_above_floor(-1, vram_floor);
+        const std::size_t vram_headroom = vram::usable_bytes_above_floor(-1, draft_reserve_bytes);
         const bool is_dflash2_selected =
             drafter_kind == draft::Kind::dflash2 ||
             (drafter_kind == draft::Kind::hybrid && has_dflash2_path);
@@ -264,6 +269,7 @@ class LiveEngine final : public Engine {
             .draft_ctx_tokens = draft_ctx,
             .probe_warning = &auto_probe_warning,
             .family = detected.family,
+            .drafter_budgeted_bytes = drafter_budgeted_bytes,
         };
         const draft::AutoSpecPlan auto_plan = plan_auto_spec(resolved, plan, spec_ctx);
         if (!auto_probe_warning.empty()) {
@@ -316,8 +322,6 @@ class LiveEngine final : public Engine {
             (void)cudaGetLastError();
             free_before_pool = 0;
         }
-        const std::size_t vram_floor =
-            !plan.cards.empty() ? plan.cards[0].vram_floor_bytes : std::size_t{0};
 
         const plan::RuntimePoolOptions pool_opts{
             .requested_max_batch_slots = resolved.options.max_batch_slots,

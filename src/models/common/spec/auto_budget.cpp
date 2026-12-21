@@ -9,6 +9,7 @@ namespace seppia::draft {
 namespace {
 
 constexpr std::size_t k_drafter_fit_margin_bytes = std::size_t{256} << 20;
+constexpr std::size_t k_drafter_scratch_margin_bytes = std::size_t{64} << 20;
 constexpr std::size_t k_fallback_bf16_bytes = std::size_t{1792} << 20;
 constexpr std::size_t k_fallback_int8_bytes = std::size_t{640} << 20;
 
@@ -27,18 +28,22 @@ weights::DenseFormat resolve_auto_drafter_format(const AutoSpecInput& in) noexce
         in.drafter_kind == Kind::dflash2 ||
         (in.drafter_kind == Kind::hybrid && in.has_dflash2_checkpoint);
     if (is_dflash2) {
-        const auto fits = [&](std::size_t weight_bytes) noexcept {
+        const auto fits = [&](std::size_t weight_bytes, std::size_t margin_bytes) noexcept {
             return weight_bytes > 0 && in.vram_headroom_bytes >= weight_bytes &&
-                   (in.vram_headroom_bytes - weight_bytes) >= k_drafter_fit_margin_bytes;
+                   (in.vram_headroom_bytes - weight_bytes) >= margin_bytes;
         };
         const std::size_t bf16_bytes =
             in.drafter_bf16_bytes > 0 ? in.drafter_bf16_bytes : k_fallback_bf16_bytes;
         const std::size_t int8_bytes =
             in.drafter_int8_bytes > 0 ? in.drafter_int8_bytes : k_fallback_int8_bytes;
-        if (in.preferred_format == weights::DenseFormat::bf16 && fits(bf16_bytes)) {
+        const std::size_t int8_margin =
+            in.drafter_budgeted_bytes > 0 ? k_drafter_scratch_margin_bytes
+                                          : k_drafter_fit_margin_bytes;
+        if (in.preferred_format == weights::DenseFormat::bf16 &&
+            fits(bf16_bytes, k_drafter_fit_margin_bytes)) {
             return weights::DenseFormat::bf16;
         }
-        if (in.preferred_format != weights::DenseFormat::int4 && fits(int8_bytes)) {
+        if (in.preferred_format != weights::DenseFormat::int4 && fits(int8_bytes, int8_margin)) {
             return weights::DenseFormat::int8;
         }
         return weights::DenseFormat::int4;

@@ -1,13 +1,10 @@
 #pragma once
 
-#include "core/cuda_check.h"
 #include "core/memory.h"
 #include "core/perf.h"
 #include "kernels/head/pruned_unembed.h"
 #include "seppia/gpu_facts.h"
 #include "seppia/vram.h"
-
-#include <cuda_runtime.h>
 
 #include <algorithm>
 #include <cstddef>
@@ -51,6 +48,27 @@ struct PrunedHead {
         return kernels::head::pruned::reserve_bytes(std::min(w.rows, vocab_rows), w.cols);
     }
 
+    static constexpr std::size_t guard_floor_bytes(std::size_t vram_floor_bytes,
+                                                   std::size_t headroom_bytes) noexcept {
+        return std::max(vram_floor_bytes, headroom_bytes);
+    }
+
+    static constexpr bool fits_usable_vram(std::size_t usable_vram_bytes, std::size_t idx_bytes,
+                                           std::size_t ws_bytes) noexcept {
+        return idx_bytes > 0 && ws_bytes > 0 &&
+               usable_vram_bytes >= vram::sat_add(idx_bytes, ws_bytes);
+    }
+
+    static constexpr bool fits_vram(std::size_t cuda_free_bytes, std::size_t nvml_free_bytes,
+                                    bool has_nvml_free, std::size_t vram_floor_bytes,
+                                    std::size_t headroom_bytes, std::size_t idx_bytes,
+                                    std::size_t ws_bytes) noexcept {
+        const std::size_t usable = vram::usable_above_floor(
+            cuda_free_bytes, nvml_free_bytes, has_nvml_free,
+            guard_floor_bytes(vram_floor_bytes, headroom_bytes));
+        return fits_usable_vram(usable, idx_bytes, ws_bytes);
+    }
+
     bool init(const weights::Dense& w, int vocab_rows, const gpu::Facts& facts, Stream stream,
               std::size_t headroom_bytes, const char* oom_msg, std::size_t vram_floor_bytes = 0) {
         if (ready || !supports(w)) return ready;
@@ -60,9 +78,9 @@ struct PrunedHead {
             kernels::head::pruned::index_bytes(rows, w.cols).total_bytes;
         const std::size_t ws_bytes =
             kernels::head::pruned::workspace_bytes(kernels::head::pruned::k_max_rows, rows);
-        const std::size_t usable_vram = vram::usable_bytes_above_floor(-1, vram_floor_bytes);
-        if (idx_bytes == 0 || ws_bytes == 0 ||
-            usable_vram < idx_bytes + ws_bytes + headroom_bytes) {
+        const std::size_t usable_vram = vram::usable_bytes_above_floor(
+            -1, guard_floor_bytes(vram_floor_bytes, headroom_bytes));
+        if (!fits_usable_vram(usable_vram, idx_bytes, ws_bytes)) {
             perf::state().note("pruned_unembed_oom", oom_msg);
             return false;
         }

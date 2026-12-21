@@ -945,7 +945,7 @@ if(SEPPIA_BUILD_TESTS)
   seppia_add_test(cpu core_url tests/cpu/core/url.cpp seppia_serve seppia_models_common_host httplib::httplib nlohmann_json::nlohmann_json)
   seppia_add_test(cpu weights_policy tests/cpu/weights/policy.cpp seppia_weights)
   seppia_add_test(cpu gpu_profile tests/cpu/gpu/profile.cpp seppia_gpu_host)
-  seppia_add_test(cpu gpu_memory_plan tests/cpu/gpu/memory_plan.cpp seppia_gpu_host seppia_engine_host seppia_models_common_host seppia_model_qwen4_host seppia_model_inkling2_host seppia_text nlohmann_json::nlohmann_json)
+  seppia_add_test(cpu gpu_memory_plan tests/cpu/gpu/memory_plan.cpp seppia_gpu_host seppia_engine_host seppia_models_common_host seppia_models_registry_host seppia_model_qwen4_host seppia_model_qwen35_host seppia_model_nemochonk_host seppia_model_deepseek_host seppia_model_inkling2_host seppia_text nlohmann_json::nlohmann_json)
   target_sources(test_gpu_memory_plan PRIVATE "${PROJECT_SOURCE_DIR}/src/cli/args.cpp" "${PROJECT_SOURCE_DIR}/src/cli/plan_core.cpp")
   if(SEPPIA_ENABLE_CUDA)
     set(_seppia_rm_models_common seppia_models_common)
@@ -1022,8 +1022,10 @@ if(SEPPIA_BUILD_TESTS)
   seppia_add_test(cpu elastic_vmm_invariants tests/cpu/models/elastic_vmm_invariants.cpp
                   seppia_gpu_host seppia_engine_host seppia_models_common_host seppia_tier_host)
   seppia_add_test(cpu planner_properties tests/cpu/gpu/planner_properties.cpp
-                  seppia_gpu_host seppia_engine_host seppia_models_common_host seppia_text
-                  nlohmann_json::nlohmann_json)
+                  seppia_gpu_host seppia_engine_host seppia_models_common_host
+                  seppia_models_registry_host seppia_model_qwen4_host seppia_model_qwen35_host
+                  seppia_model_nemochonk_host seppia_model_deepseek_host seppia_model_inkling2_host
+                  seppia_text nlohmann_json::nlohmann_json)
   seppia_add_test(cpu mixed_prefill_decode_fairness tests/cpu/engine/mixed_prefill_decode_fairness.cpp
                   seppia_serve seppia_engine_host seppia_models_common_host seppia_model_qwen4_host
                   httplib::httplib nlohmann_json::nlohmann_json)
@@ -1109,6 +1111,8 @@ if(SEPPIA_BUILD_TESTS)
     text_multiturn_chat_matrix
     core_load_plan_cpu
     core_os_memory
+    gpu_memory_plan
+    planner_properties
     expert_tier_policy
     spill_moe_host
     serve_stats_http

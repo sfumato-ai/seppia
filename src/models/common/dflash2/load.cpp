@@ -555,9 +555,7 @@ DFlash2::DFlash2(const draft::Settings& settings, const gpu::Facts& facts, bool 
     paths_.pdl = facts_.has_pdl ? gpu::PdlMode::on : gpu::PdlMode::off;
     const std::filesystem::path ckpt_path = resolve_dflash2_path(settings, model_path);
     cfg_ = load_config(ckpt_path);
-    const std::size_t avail_vram_bytes = vram::usable_bytes(-1, 0, 0);
-    const std::size_t free_above_floor =
-        avail_vram_bytes > vram_reserve_bytes_ ? (avail_vram_bytes - vram_reserve_bytes_) : 0;
+    const std::size_t free_above_floor = vram::usable_bytes_above_floor(-1, vram_reserve_bytes_);
     full_ring_cap_ =
         cfg_.has_full_attention_layer()
             ? default_full_ring_cap(free_above_floor, cfg_.full_attention_ring_bytes_per_token(),
@@ -736,8 +734,7 @@ DFlash2::DFlash2(const draft::Settings& settings, const gpu::Facts& facts, bool 
                                     &format_spec) +
         scratch_bytes_;
     const bool want_host_codebooks = should_use_host_codebooks(
-        settings.host_codebooks, avail_vram_bytes, settings.vram_reserve_bytes, dflash_base_bytes,
-        cb_layout.total_bytes);
+        settings.host_codebooks, free_above_floor, 0, dflash_base_bytes, cb_layout.total_bytes);
     const bool is_auto_host_fallback = !settings.host_codebooks.has_value() && want_host_codebooks;
 
     void* cb_dev_base = nullptr;

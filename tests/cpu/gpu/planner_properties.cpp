@@ -1,7 +1,9 @@
+#include "core/safetensors.h"
 #include "engine/options.h"
 #include "engine/plan.h"
 #include "models/common/dflash2_config.h"
 #include "models/common/elastic_vmm_host.h"
+#include "models/common/registry.h"
 #include "models/common/spec/auto_budget.h"
 #include "models/common/spec/policy.h"
 #include "plan_fixtures.h"
@@ -20,6 +22,9 @@
 #include <cstdio>
 #include <deque>
 #include <exception>
+#include <fstream>
+#include <limits>
+#include <optional>
 #include <random>
 #include <sstream>
 #include <string>
@@ -864,6 +869,502 @@ void audit_v26_arch_wddm_multigpu_and_ckpt_ladder(AuditReport& r) {
     }
 }
 
+void audit_489_50000_point_conservation_and_monotonicity_sweep(AuditReport& r) {
+    auto& b_cons = r.bucket("A1_489_50k_exact_conservation");
+    auto& b_cap_mono = r.bucket("A1_489_50k_cap_monotonicity");
+    auto& b_res_mono = r.bucket("A1_489_50k_reserve_monotonicity");
+    auto& b_os_inv = r.bucket("A1_489_50k_physical_os_invariants");
+    auto& b_plan_live = r.bucket("A1_489_plan_memory_os_and_cap_sweep");
+
+    struct OsMode {
+        const char* name;
+        bool is_windows;
+        bool is_wddm;
+        bool is_uma;
+    };
+    const std::array<OsMode, 5> os_modes{{
+        {"linux_disc", false, false, false},
+        {"win_wddm", true, true, false},
+        {"win_tcc", true, false, false},
+        {"linux_uma", false, false, true},
+        {"win_uma", true, false, true},
+    }};
+
+    const std::array<std::size_t, 24> vram_tiers_bytes{{
+        4 * k_gib,
+        6 * k_gib,
+        8 * k_gib,
+        (std::size_t{17} << 29) - k_mib,
+        (std::size_t{17} << 29),
+        (std::size_t{17} << 29) + k_mib,
+        (std::size_t{19} << 29) - k_mib,
+        (std::size_t{19} << 29),
+        (std::size_t{19} << 29) + k_mib,
+        10 * k_gib,
+        12 * k_gib,
+        (std::size_t{25} << 29) - k_mib,
+        (std::size_t{25} << 29),
+        (std::size_t{25} << 29) + k_mib,
+        15 * k_gib - k_mib,
+        15 * k_gib,
+        15 * k_gib + k_mib,
+        16 * k_gib,
+        20 * k_gib,
+        22 * k_gib,
+        24 * k_gib,
+        32 * k_gib,
+        48 * k_gib,
+        96 * k_gib,
+    }};
+
+    const std::array<std::size_t, 3> mega_tiers_bytes{{80 * k_gib, 141 * k_gib, 192 * k_gib}};
+    std::vector<std::size_t> all_tiers(vram_tiers_bytes.begin(), vram_tiers_bytes.end());
+    all_tiers.insert(all_tiers.end(), mega_tiers_bytes.begin(), mega_tiers_bytes.end());
+
+    auto expected_os_tier_floor = [](const OsMode& om, std::size_t total, bool spilled,
+                                     bool hybrid) noexcept -> std::size_t {
+        if (om.is_uma) {
+            std::size_t base = 700 * k_mib;
+            if (total <= (std::size_t{17} << 29)) base = 480 * k_mib;
+            else if (total <= (std::size_t{25} << 29)) base = 550 * k_mib;
+            return vram::sat_add(base, spilled ? 256 * k_mib : 0);
+        }
+        if (om.is_wddm) {
+            std::size_t base = 448 * k_mib;
+            if (total >= 15 * k_gib) base = 1280 * k_mib;
+            else if (total >= (std::size_t{19} << 29)) base = 960 * k_mib;
+            else if (total >= (std::size_t{11} << 29)) base = 640 * k_mib;
+            const std::size_t late = spilled ? (hybrid ? 256 * k_mib : 192 * k_mib) : 0;
+            const std::size_t fb = vram::sat_add(base, late);
+            if (spilled && hybrid && total >= 15 * k_gib) {
+                return std::max(fb, std::size_t{1536} * k_mib);
+            }
+            return fb;
+        }
+        return 0;
+    };
+
+    const std::array<std::optional<std::size_t>, 7> reserves{{
+        std::nullopt,
+        std::size_t{0},
+        64 * k_mib,
+        256 * k_mib,
+        512 * k_mib,
+        1024 * k_mib,
+        2048 * k_mib,
+    }};
+
+    std::size_t points_checked = 0;
+    for (const OsMode& om : os_modes) {
+        for (const std::size_t total : all_tiers) {
+            const std::size_t cuda_free = vram::sat_sub(total, 512 * k_mib);
+            const std::array<std::pair<bool, std::size_t>, 6> nvml_modes{{
+                {false, 0},
+                {true, cuda_free},
+                {true, vram::sat_sub(cuda_free, 2 * k_gib)},
+                {true, cuda_free / 2u},
+                {true, vram::sat_add(total, 2 * k_gib)},
+                {true, 0},
+            }};
+            for (const auto& [has_nvml, nvml_raw] : nvml_modes) {
+                const std::size_t clamped_nvml = std::min(nvml_raw, total);
+                const std::size_t raw_free =
+                    has_nvml ? std::min(cuda_free, clamped_nvml) : cuda_free;
+                const std::size_t host_avail = total;
+                const std::size_t base_free =
+                    om.is_uma ? std::min(raw_free, host_avail) : raw_free;
+
+                for (const std::size_t reclaim : {std::size_t{0}, 2 * k_gib}) {
+                    const std::size_t hw = vram::sat_add(base_free, reclaim);
+                    for (const bool blas_warm : {false, true}) {
+                        const std::size_t blas_delta =
+                            blas_warm ? 0 : gpu::k_cublas_prewarm_bytes;
+                        for (const bool spilled : {false, true}) {
+                            const bool hybrid = spilled;
+                            const std::size_t tier_fl =
+                                expected_os_tier_floor(om, total, spilled, hybrid);
+                            const std::size_t default_os_fl =
+                                std::max(vram::safety_bytes(hw), tier_fl);
+
+                            if (om.is_wddm && spilled && hybrid && total >= 15 * k_gib) {
+                                b_os_inv.record(default_os_fl >= 1536 * k_mib,
+                                                "WDDM >=15G hybrid floor < 1536 MiB");
+                            }
+                            if (!om.is_wddm && !om.is_uma) {
+                                b_os_inv.record(default_os_fl == vram::safety_bytes(hw) &&
+                                                    default_os_fl <= 512 * k_mib,
+                                                "Linux/TCC floor != safety_bytes(hw)");
+                            }
+                            if (om.is_uma) {
+                                b_os_inv.record(default_os_fl >= tier_fl,
+                                                "UMA lost conservative floor");
+                            }
+
+                            const std::size_t knee =
+                                vram::sat_add(vram::sat_sub(hw, default_os_fl),
+                                              vram::k_ctx_overhead_bytes);
+                            const std::array<std::size_t, 28> caps{{
+                                0,
+                                1,
+                                200 * k_mib,
+                                400 * k_mib,
+                                vram::k_ctx_overhead_bytes - 1,
+                                vram::k_ctx_overhead_bytes,
+                                vram::k_ctx_overhead_bytes + 1,
+                                4 * k_gib,
+                                8 * k_gib,
+                                (std::size_t{17} << 29) - k_mib,
+                                (std::size_t{17} << 29) + k_mib,
+                                std::size_t{11} * k_gib + 512 * k_mib,
+                                12 * k_gib,
+                                (std::size_t{25} << 29) - k_mib,
+                                (std::size_t{25} << 29) + k_mib,
+                                15 * k_gib - 100 * k_mib,
+                                15 * k_gib - k_mib,
+                                15 * k_gib,
+                                15 * k_gib + k_mib,
+                                16 * k_gib,
+                                20 * k_gib,
+                                std::size_t{23347} * k_mib,
+                                std::size_t{24064} * k_mib,
+                                24 * k_gib,
+                                vram::sat_sub(knee, k_mib),
+                                knee,
+                                vram::sat_add(knee, k_mib),
+                                std::numeric_limits<std::size_t>::max(),
+                            }};
+
+                            const std::size_t unset_usable =
+                                vram::usable_with_floor(hw, default_os_fl, 0, blas_delta);
+                            std::vector<std::size_t> pos_caps;
+                            pos_caps.reserve(caps.size() + 2);
+                            for (std::size_t c : caps) {
+                                if (c > 0) pos_caps.push_back(c);
+                            }
+                            pos_caps.push_back(total);
+                            pos_caps.push_back(vram::sat_add(total, 2 * k_gib));
+                            std::sort(pos_caps.begin(), pos_caps.end());
+                            pos_caps.erase(std::unique(pos_caps.begin(), pos_caps.end()),
+                                           pos_caps.end());
+
+                            std::size_t prev_u = 0;
+                            bool have_prev = false;
+                            for (std::size_t cap : pos_caps) {
+                                const std::size_t u =
+                                    vram::usable_with_floor(hw, default_os_fl, cap, blas_delta);
+                                const std::size_t fl =
+                                    vram::effective_floor_bytes(default_os_fl, hw, cap);
+                                const std::size_t raw_u = std::min(
+                                    vram::sat_sub(hw, default_os_fl),
+                                    vram::sat_sub(cap, vram::k_ctx_overhead_bytes));
+                                const bool cons_ok =
+                                    (raw_u >= blas_delta && hw >= fl)
+                                        ? (vram::sat_add(vram::sat_add(u, fl), blas_delta) == hw)
+                                        : (u == 0);
+                                b_cons.record(cons_ok, om.name);
+                                if (have_prev) {
+                                    b_cap_mono.record(u >= prev_u, om.name);
+                                }
+                                if (cap >= knee) {
+                                    b_cap_mono.record(u == unset_usable, om.name);
+                                }
+                                prev_u = u;
+                                have_prev = true;
+                                ++points_checked;
+                            }
+
+                            std::size_t prev_res_u = std::numeric_limits<std::size_t>::max();
+                            for (const auto& res_opt : reserves) {
+                                if (!res_opt.has_value()) continue;
+                                const std::size_t res = *res_opt;
+                                const std::size_t u =
+                                    vram::usable_with_floor(hw, res, 0, blas_delta);
+                                const std::size_t fl =
+                                    vram::effective_floor_bytes(res, hw, 0);
+                                const std::size_t raw_u = vram::sat_sub(hw, res);
+                                const bool cons_ok =
+                                    (raw_u >= blas_delta && hw >= fl)
+                                        ? (vram::sat_add(vram::sat_add(u, fl), blas_delta) == hw)
+                                        : (u == 0);
+                                b_cons.record(cons_ok, om.name);
+                                b_res_mono.record(u <= prev_res_u, om.name);
+                                prev_res_u = u;
+                                ++points_checked;
+                            }
+                            const std::size_t over_u = vram::usable_with_floor(
+                                hw, vram::sat_add(hw, k_gib), 0, blas_delta);
+                            b_res_mono.record(over_u == 0, om.name);
+                            ++points_checked;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    b_cons.record(points_checked >= 50000, "sweep checked fewer than 50,000 points");
+
+    gpu::ModelFootprint light_moe{};
+    light_moe.static_dense_bytes = 2 * k_gib;
+    light_moe.embed_bytes = 256 * k_mib;
+    light_moe.lm_head_bytes = 256 * k_mib;
+    light_moe.decode_scratch_bytes = 64 * k_mib;
+    light_moe.prefill_peak_bytes = 128 * k_mib;
+    light_moe.graph_overhead_bytes = 32 * k_mib;
+    light_moe.vmm_plane_overhead_per_layer_bytes = 4 * k_mib;
+    light_moe.has_slot_checkpoints = true;
+    light_moe.bytes_per_slot_state = 32 * k_mib;
+    light_moe.bytes_per_checkpoint = 32 * k_mib;
+    light_moe.supports_cpu_miss_compute = true;
+    light_moe.default_kv_format = kv::Format::fp8;
+    for (std::size_t i = 0; i < kv::k_format_count; ++i) light_moe.kv_fallback[i] = kv::Format::fp8;
+    light_moe.kv_by_format[static_cast<std::size_t>(kv::Format::fp8)] = {16, 160 * k_kib, 0,
+                                                                         32 * k_mib};
+    for (int l = 0; l < 8; ++l) {
+        light_moe.moe_layers.push_back(gpu::LayerExpertFootprint{
+            .layer = l,
+            .experts = 64,
+            .top_k = 4,
+            .expert_slab_bytes = 48 * k_mib,
+            .size_class_id = 0,
+        });
+    }
+
+    const std::array<std::size_t, 12> plan_caps{{
+        0,
+        8 * k_gib,
+        (std::size_t{17} << 29) - k_mib,
+        (std::size_t{17} << 29) + k_mib,
+        12 * k_gib,
+        (std::size_t{25} << 29) - k_mib,
+        (std::size_t{25} << 29) + k_mib,
+        15 * k_gib - 100 * k_mib,
+        15 * k_gib,
+        16 * k_gib,
+        20 * k_gib,
+        24 * k_gib,
+    }};
+    for (const OsMode& om : os_modes) {
+        if (om.is_uma) continue;
+        for (const bool blas_warm : {false, true}) {
+            for (const SpillMode sm : {SpillMode::gpu, SpillMode::hybrid}) {
+                gpu::DeviceSnapshot dev = make_device(
+                    0, 24, 23 * 1024, 8, 9, 128, 1008, om.is_wddm, om.is_uma);
+                dev.is_blas_prewarmed = blas_warm;
+                gpu::HostSnapshot h = make_host(128, 96, om.is_windows);
+                h.supports_avx2 = true;
+                h.usable_physical_cores = 16;
+                int prev_slots = -1;
+                for (std::size_t cap : plan_caps) {
+                    if (cap == 0) continue;
+                    gpu::PlanRequest req{};
+                    req.ctx = gpu::CtxLimit{gpu::CtxMode::fixed, 8192};
+                    req.kv_format = kv::Format::fp8;
+                    req.is_kv_format_explicit = true;
+                    req.kv_grow = true;
+                    req.spill_mode = sm;
+                    req.vram_budget_bytes = cap;
+                    const gpu::MemoryPlan mp =
+                        gpu::plan_memory(std::span(&dev, 1), h, light_moe, req);
+                    if (!mp.is_feasible) continue;
+                    const std::size_t alloc =
+                        mp.cards[0].static_weights_bytes + mp.cards[0].expert_vram_bytes +
+                        mp.cards[0].kv_initial_mapped_bytes + mp.cards[0].scratch_and_graph_bytes;
+                    const std::size_t bd = blas_warm ? 0 : gpu::k_cublas_prewarm_bytes;
+                    const bool ok =
+                        (alloc + mp.cards[0].estimated_free_vram_bytes + bd ==
+                         dev.cuda_free_bytes) &&
+                        (mp.cards[0].estimated_free_vram_bytes >= mp.cards[0].vram_floor_bytes) &&
+                        (prev_slots < 0 || mp.cards[0].expert_slots_total >= prev_slots);
+                    b_plan_live.record(ok, om.name);
+                    prev_slots = mp.cards[0].expert_slots_total;
+                }
+            }
+        }
+    }
+}
+
+void audit_489_all_families_kv_ctx_feature_matrix(AuditReport& r) {
+    auto& b_matrix = r.bucket("A1_489_5family_kv_ctx_feature_matrix");
+    auto& b_mono = r.bucket("A1_489_5family_budget_slot_monotonicity");
+    auto& b_json = r.bucket("A1_489_5family_json_schema_parity");
+
+    struct FamilySpec {
+        const char* name;
+        models::ArchFamily fam;
+        ModelConfig cfg;
+        std::size_t static_mib;
+        std::size_t slab_kib;
+        int moe_layers;
+    };
+    const auto fam_cfg = [](models::ArchFamily fam) {
+        const auto* f = models::find_family(fam);
+        SEPPIA_TEST_CHECK(f != nullptr && f->default_config != nullptr);
+        return f->default_config();
+    };
+    const std::array<FamilySpec, 5> specs{{
+        {"qwen4", models::ArchFamily::qwen4, fam_cfg(models::ArchFamily::qwen4), 2800, 1920, 40},
+        {"qwen35", models::ArchFamily::qwen35, fam_cfg(models::ArchFamily::qwen35), 2800, 1920, 40},
+        {"nemochonk", models::ArchFamily::nemochonk, fam_cfg(models::ArchFamily::nemochonk), 4200,
+         3264, 28},
+        {"deepseek", models::ArchFamily::deepseek, fam_cfg(models::ArchFamily::deepseek), 4500, 2048,
+         24},
+        {"inkling2", models::ArchFamily::inkling2, fam_cfg(models::ArchFamily::inkling2), 4096, 0,
+         0},
+    }};
+
+    struct CardEnv {
+        const char* name;
+        std::size_t total_gib;
+        bool is_win;
+        bool is_wddm;
+        bool is_uma;
+    };
+    const std::array<CardEnv, 6> envs{{
+        {"linux_24g", 24, false, false, false},
+        {"wddm_24g", 24, true, true, false},
+        {"tcc_24g", 24, true, false, false},
+        {"uma_24g", 24, false, false, true},
+        {"linux_32g", 32, false, false, false},
+        {"linux_96g", 96, false, false, false},
+    }};
+
+    const std::array<int, 7> ctx_grid{2048, 8192, 32768, 65536, 262144, 524288, 1048576};
+    const std::array<std::optional<bool>, 3> embed_grid{std::nullopt, true, false};
+    const std::array<gpu::VisionMode, 3> vision_grid{
+        gpu::VisionMode::off, gpu::VisionMode::resident, gpu::VisionMode::dynamic};
+
+    test::TempDir tmp("seppia_489_matrix_probe");
+    const std::vector<std::byte> dummy_embed(16 * 16 * 2, std::byte{0});
+    const safetensors::WriteTensor wt{"model.embed_tokens.weight", weights::Storage::bf16,
+                                      {16, 16}, dummy_embed};
+    safetensors::write_file(tmp.child("model.safetensors"), std::span(&wt, 1));
+    {
+        std::ofstream cfg_out(tmp.child("config.json"));
+        cfg_out << "{}";
+    }
+
+    for (const FamilySpec& fs : specs) {
+        const gpu::DeviceSnapshot probe_dev =
+            make_device(0, 96, 94 * 1024, 8, 9, 128, 1008, false, false);
+        models::DetectedModel det{};
+        det.family = fs.fam;
+        det.config = fs.cfg;
+        models::FootprintProbeInput pin{};
+        pin.model_path = tmp.path();
+        pin.config = fs.cfg;
+        pin.facts = probe_dev.facts;
+        pin.profile = gpu::pick(probe_dev.facts, gpu::Preset::auto_pick, {}, fs.cfg);
+        gpu::ModelFootprint fp = models::probe_footprint(det, pin);
+        fp.static_dense_bytes = fs.static_mib * k_mib;
+        fp.embed_bytes = 512 * k_mib;
+        fp.lm_head_bytes = 512 * k_mib;
+        fp.vision_bytes = 400 * k_mib;
+        fp.vision_dynamic_peak_bytes = 528 * k_mib;
+        fp.drafter_bytes = 626 * k_mib;
+        fp.moe_layers.clear();
+        for (int l = 0; l < fs.moe_layers; ++l) {
+            fp.moe_layers.push_back(gpu::LayerExpertFootprint{
+                .layer = l,
+                .experts = fs.cfg.experts > 0 ? fs.cfg.experts : 256,
+                .top_k = fs.cfg.top_k > 0 ? fs.cfg.top_k : 8,
+                .expert_slab_bytes = fs.slab_kib * k_kib,
+                .size_class_id = 0,
+            });
+        }
+
+        std::vector<kv::Format> supported_fmts;
+        for (std::size_t i = 0; i < kv::k_format_count; ++i) {
+            if (fp.kv_by_format[i].bytes_per_page > 0 && fp.kv_by_format[i].page_tokens > 0) {
+                supported_fmts.push_back(static_cast<kv::Format>(i));
+            }
+        }
+        b_matrix.record(!supported_fmts.empty(), fs.name);
+
+        for (const CardEnv& env : envs) {
+            const gpu::DeviceSnapshot dev = make_device(
+                0, env.total_gib, env.total_gib * 1024u - 512u, 8, 9, 128, 1008, env.is_wddm,
+                env.is_uma);
+            const gpu::HostSnapshot host = make_host(128, 96, env.is_win);
+            for (kv::Format fmt : supported_fmts) {
+                for (int ctx : ctx_grid) {
+                    const std::size_t fi = static_cast<std::size_t>(fmt);
+                    const auto emb = embed_grid[(fi + static_cast<std::size_t>(ctx)) % 3u];
+                    const bool drafter = ((fi + static_cast<std::size_t>(ctx / 2048)) % 2u) == 0u;
+                    const gpu::VisionMode vm =
+                        vision_grid[(fi + static_cast<std::size_t>(ctx / 2048)) % 3u];
+                    gpu::PlanRequest req{};
+                    req.ctx = gpu::CtxLimit{gpu::CtxMode::fixed, ctx};
+                    req.kv_format = fmt;
+                    req.is_kv_format_explicit = true;
+                    req.kv_grow = fp.supports_kv_grow;
+                    req.is_embed_host = emb;
+                    req.has_drafter = drafter;
+                    req.vision_mode = vm;
+                    req.max_decode_m = 8;
+
+                    const gpu::MemoryPlan mp =
+                        gpu::plan_memory(std::span(&dev, 1), host, fp, req);
+                    check_conservation(r, mp, std::span(&dev, 1), host, fp, fs.name);
+                    if (mp.is_feasible) {
+                        const bool ok =
+                            (mp.cards[0].estimated_free_vram_bytes >=
+                             mp.cards[0].vram_floor_bytes) &&
+                            (!env.is_wddm && !env.is_uma
+                                 ? mp.cards[0].vram_floor_bytes <= 512 * k_mib
+                                 : true);
+                        b_matrix.record(ok, std::string(fs.name) + "/" + env.name);
+                    }
+                }
+            }
+        }
+
+        if (!fp.moe_layers.empty()) {
+            const gpu::DeviceSnapshot dev24 =
+                make_device(0, 24, 23 * 1024, 8, 9, 128, 1008, false, false);
+            gpu::DeviceSnapshot idle_peer =
+                make_device(1, 24, 600, 8, 9, 128, 1008, false, false);
+            idle_peer.is_blas_prewarmed = false;
+            idle_peer.supports_p2p_to_primary = true;
+            const gpu::HostSnapshot host = make_host(128, 96, false);
+
+            int prev_slots = -1;
+            for (std::size_t cap_gib : {std::size_t{16}, std::size_t{18}, std::size_t{20},
+                                        std::size_t{22}, std::size_t{24}}) {
+                gpu::PlanRequest req{};
+                req.ctx = gpu::CtxLimit{gpu::CtxMode::fixed, 8192};
+                req.kv_format = supported_fmts[0];
+                req.is_kv_format_explicit = true;
+                req.kv_grow = fp.supports_kv_grow;
+                req.is_embed_host = true;
+                req.vram_budget_bytes = cap_gib * k_gib;
+                req.peer_gpu_ids = {1};
+                const std::array<gpu::DeviceSnapshot, 2> devs2{dev24, idle_peer};
+                const gpu::MemoryPlan mp = gpu::plan_memory(devs2, host, fp, req);
+                if (!mp.is_feasible) continue;
+                const bool peer_ok =
+                    mp.cards[1].expert_vram_bytes == 0 &&
+                    mp.cards[1].estimated_free_vram_bytes >= mp.cards[1].vram_floor_bytes;
+                const bool mono_ok =
+                    (prev_slots < 0) || (mp.cards[0].expert_slots_total >= prev_slots);
+                b_mono.record(peer_ok && mono_ok, fs.name);
+                prev_slots = mp.cards[0].expert_slots_total;
+
+                if (cap_gib == 24) {
+                    const auto j = nlohmann::json::parse(gpu::format_plan(mp, true));
+                    const bool schema_ok =
+                        j.at("is_feasible").get<bool>() &&
+                        j.at("cards").size() == 2 &&
+                        j.at("cards").at(0).at("vram_floor_bytes").get<std::size_t>() ==
+                            mp.cards[0].vram_floor_bytes &&
+                        j.at("cards").at(0).at("estimated_free_vram_bytes").get<std::size_t>() ==
+                            mp.cards[0].estimated_free_vram_bytes;
+                    b_json.record(schema_ok, fs.name);
+                }
+            }
+        }
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -874,6 +1375,8 @@ int main() {
         audit_auto_spec_budget_and_mle(report);
         audit_wddm_profile_dual_gpu_and_outliers(report);
         audit_v26_arch_wddm_multigpu_and_ckpt_ladder(report);
+        audit_489_50000_point_conservation_and_monotonicity_sweep(report);
+        audit_489_all_families_kv_ctx_feature_matrix(report);
         const std::size_t failures = report.print_and_count_failures();
         SEPPIA_TEST_EQ(failures, std::size_t{0});
     });

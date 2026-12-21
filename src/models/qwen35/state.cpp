@@ -81,39 +81,12 @@ std::size_t Qwen35Runtime::kv_page_bytes_total() const noexcept {
 }
 
 std::size_t Qwen35Runtime::measure_slot_state_bytes() const noexcept {
-    const std::size_t gdn_b =
-        static_cast<std::size_t>(state_->num_gdn) *
-        (2u * math::align_up(gdn_conv_elems(model_), std::size_t{64}) +
-         math::align_up(gdn_rec_elems(model_), std::size_t{64})) *
-        sizeof(float);
-    const bool sealed = kv::is_sealed(state_->kv_fmt);
-    const std::size_t seal_b =
-        sealed ? static_cast<std::size_t>(state_->num_full) * 2u *
-                     (math::align_up(kv::seal_sink_visit_bytes(model_), k_align) +
-                      math::align_up(kv::seal_win_visit_bytes(model_), k_align))
-               : 0;
-    const std::size_t bt_b =
-        static_cast<std::size_t>(std::max(1, state_->max_pages_per_slot)) * sizeof(int32_t);
-    return gdn_b + seal_b + bt_b + models::Sampler::per_slot_state_bytes(model_.vocab_size);
+    return estimate_slot_state_bytes(model_, state_->kv_fmt, state_->max_pages_per_slot) +
+           models::Sampler::per_slot_state_bytes(model_.vocab_size);
 }
 
 std::size_t Qwen35Runtime::measure_spec_verify_row_bytes() const noexcept {
-    const int k_heads = model_.gdn_k_heads > 0 ? model_.gdn_k_heads : k_gdn_k_heads;
-    const int v_heads = model_.gdn_v_heads > 0 ? model_.gdn_v_heads : k_gdn_v_heads;
-    const int gdn_hd = model_.gdn_head_dim > 0 ? model_.gdn_head_dim : k_gdn_head_dim;
-    const int qkv_dim = (2 * k_heads + v_heads) * gdn_hd;
-    const std::size_t gdn_row =
-        2u * static_cast<std::size_t>(state_->num_gdn) *
-        static_cast<std::size_t>(2 * qkv_dim + 2 * v_heads) * sizeof(__nv_bfloat16);
-    const std::size_t seal_row =
-        kv::is_sealed(state_->kv_fmt)
-            ? static_cast<std::size_t>(state_->num_full) * 2u *
-                  static_cast<std::size_t>(model_.kv_heads * model_.head_dim) * sizeof(uint16_t)
-            : 0;
-    const std::size_t logits_row = static_cast<std::size_t>(model_.vocab_size) * sizeof(float);
-    const std::size_t taps_row =
-        num_taps_ > 0 ? static_cast<std::size_t>(num_taps_ * model_.hidden) * sizeof(uint16_t) : 0;
-    return gdn_row + seal_row + logits_row + taps_row +
+    return estimate_spec_verify_row_bytes(model_, state_->kv_fmt, num_taps_) +
            models::Sampler::per_verify_row_bytes(model_.vocab_size);
 }
 
@@ -165,25 +138,30 @@ BatchSpec Qwen35Runtime::batch_spec() const noexcept {
 }
 
 std::size_t Qwen35Runtime::finalize_reserve_bytes() const noexcept {
-    std::size_t total = 0;
+    FinalizeReserveInput in{};
+    in.model = model_;
+    in.kv_fmt = state_->kv_fmt;
+    in.max_ctx_tokens = std::max(state_->max_ctx, cfg_.max_ctx_tokens);
+    in.prefill_chunk_tokens = prefill_chunk_cap();
+    in.est_free_bytes = !cfg_.memory_plan.cards.empty()
+                            ? cfg_.memory_plan.cards[0].estimated_free_vram_bytes
+                            : (cfg_.facts.vram_bytes / 4u);
+    in.plan_scratch_bytes = !cfg_.memory_plan.cards.empty()
+                                ? cfg_.memory_plan.cards[0].scratch_and_graph_bytes
+                                : std::size_t{0};
+    in.vram_floor_bytes = cfg_.vram_floor_bytes;
     if (cfg_.use_pruned_unembed && !state_->pruned_unembed.ready && weights_ != nullptr &&
         kernels::head::pruned::supports_weights(weights_->lm_head)) {
-        total += state_->pruned_unembed.reserve_bytes(weights_->lm_head, model_.vocab_size);
+        in.pruned_unembed_bytes =
+            state_->pruned_unembed.reserve_bytes(weights_->lm_head, model_.vocab_size);
     }
-    if (!state_->batch_pool_initialized) {
-        const int hidden = std::max(1, model_.hidden);
-        const int min_chunk = std::min(prefill_chunk_cap(), 512);
-        const std::size_t decode_est = std::max<std::size_t>(
-            std::size_t{160} << 20, static_cast<std::size_t>(hidden) * 16384u);
-        const std::size_t prefill_est =
-            std::max<std::size_t>(std::size_t{192} << 20,
-                                  static_cast<std::size_t>(min_chunk) * static_cast<std::size_t>(hidden) * 64u);
-        const std::size_t vmm_round_est =
-            static_cast<std::size_t>(std::max(0, state_->num_full)) * 3u * (std::size_t{2} << 20);
-        const std::size_t fixed_misc = std::size_t{128} << 20;
-        total += decode_est + prefill_est + vmm_round_est + fixed_misc;
+    in.batch_pool_initialized = state_->batch_pool_initialized;
+    in.enable_spec = cfg_.enable_spec;
+    if (!in.batch_pool_initialized) {
+        in.slot_state_bytes = measure_slot_state_bytes();
+        in.spec_verify_row_bytes = measure_spec_verify_row_bytes();
     }
-    return total;
+    return estimate_finalize_reserve_bytes(in);
 }
 
 void Qwen35Runtime::allocate_gdn_stash(int max_rows) {

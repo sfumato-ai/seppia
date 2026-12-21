@@ -62,33 +62,30 @@ std::size_t find_reclaim_bytes(const PlanRequest& req, int device_id) noexcept {
     return 0;
 }
 
-std::size_t os_tier_floor_bytes(const DeviceSnapshot& snap, std::size_t cap_bytes,
-                                bool has_spilled_moe, bool use_hybrid_spill_floor) noexcept {
-    const std::size_t eff_total =
-        cap_bytes > 0 ? std::min(snap.total_vram_bytes, cap_bytes) : snap.total_vram_bytes;
-    if (snap.is_wddm && !snap.is_unified_memory) {
+std::size_t os_tier_floor_bytes(const DeviceSnapshot& snap, bool has_spilled_moe,
+                                bool use_hybrid_spill_floor) noexcept {
+    const std::size_t total = snap.total_vram_bytes;
+    if (snap.is_unified_memory) {
+        std::size_t base = 700 * k_mib;
+        if (total <= (std::size_t{17} << 29)) base = 480 * k_mib;
+        else if (total <= (std::size_t{25} << 29)) base = 550 * k_mib;
+        const std::size_t late = has_spilled_moe ? (256 * k_mib) : 0;
+        return vram::sat_add(base, late);
+    }
+    if (snap.is_wddm) {
         std::size_t base = 448 * k_mib;
-        if (eff_total >= 15 * k_gib) base = 1280 * k_mib;
-        else if (eff_total >= (std::size_t{19} << 29)) base = 960 * k_mib;
-        else if (eff_total >= (std::size_t{11} << 29)) base = 640 * k_mib;
+        if (total >= 15 * k_gib) base = 1280 * k_mib;
+        else if (total >= (std::size_t{19} << 29)) base = 960 * k_mib;
+        else if (total >= (std::size_t{11} << 29)) base = 640 * k_mib;
         const std::size_t late =
             has_spilled_moe ? (use_hybrid_spill_floor ? (256 * k_mib) : (192 * k_mib)) : 0;
         const std::size_t floor_b = vram::sat_add(base, late);
-        if (has_spilled_moe && use_hybrid_spill_floor && eff_total >= 15 * k_gib) {
+        if (has_spilled_moe && use_hybrid_spill_floor && total >= 15 * k_gib) {
             return std::max(floor_b, k_spilled_hybrid_min_floor_bytes);
         }
         return floor_b;
     }
-    std::size_t base = 700 * k_mib;
-    if (eff_total <= (std::size_t{17} << 29)) base = 480 * k_mib;
-    else if (eff_total <= (std::size_t{25} << 29)) base = 550 * k_mib;
-    const std::size_t late = has_spilled_moe ? (256 * k_mib) : 0;
-    const std::size_t floor_b = vram::sat_add(base, late);
-    if (has_spilled_moe && use_hybrid_spill_floor && !snap.is_unified_memory &&
-        eff_total >= 15 * k_gib) {
-        return std::max(floor_b, k_spilled_hybrid_min_floor_bytes);
-    }
-    return floor_b;
+    return 0;
 }
 
 constexpr std::size_t spilled_layer_vmm_overhead_bytes(const ModelFootprint& fp) noexcept {
@@ -114,28 +111,18 @@ CardBudget compute_card_budget(const DeviceSnapshot& snap, const HostSnapshot& h
         snap.is_unified_memory ? std::min(raw_free, host.mem.effective_available_bytes())
                                : raw_free;
     const std::size_t hw_bytes = vram::sat_add(base_free, reclaim_bytes);
-    const std::size_t raw_pool =
-        cap_bytes > 0 ? std::min(hw_bytes, vram::sat_sub(cap_bytes, vram::k_ctx_overhead_bytes))
-                      : hw_bytes;
+    const std::size_t os_floor =
+        reserve_override.has_value()
+            ? *reserve_override
+            : std::max(vram::safety_bytes(hw_bytes),
+                       os_tier_floor_bytes(snap, has_spilled_moe, use_hybrid_spill_floor));
     const std::size_t blas_delta = snap.is_blas_prewarmed ? 0 : k_cublas_prewarm_bytes;
 
     CardBudget out{};
     out.base_free_bytes = base_free;
     out.reclaim_bytes = reclaim_bytes;
     out.blas_delta_bytes = blas_delta;
-    std::size_t os_floor = 0;
-    if (reserve_override.has_value()) {
-        os_floor = *reserve_override;
-        out.usable_bytes = vram::sat_sub(raw_pool, vram::sat_add(os_floor, blas_delta));
-    } else {
-        const std::size_t safe = vram::safety_bytes(raw_pool);
-        os_floor = std::max(
-            safe, os_tier_floor_bytes(snap, cap_bytes, has_spilled_moe, use_hybrid_spill_floor));
-        const std::size_t extra_fixed =
-            vram::sat_add(vram::sat_sub(os_floor, safe), blas_delta);
-        out.usable_bytes =
-            vram::usable_from_free(base_free, 0, false, reclaim_bytes, cap_bytes, extra_fixed);
-    }
+    out.usable_bytes = vram::usable_with_floor(hw_bytes, os_floor, cap_bytes, blas_delta);
     out.floor_bytes = vram::effective_floor_bytes(os_floor, hw_bytes, cap_bytes);
     return out;
 }
@@ -1628,9 +1615,10 @@ MemoryPlan plan_memory(std::span<const DeviceSnapshot> devices, const HostSnapsh
             vram::sat_add(ca.static_weights_bytes, ca.expert_vram_bytes),
             vram::sat_add(ca.kv_initial_mapped_bytes, ca.scratch_and_graph_bytes));
         const std::size_t card_uma_host = (c == 0) ? uma_total_host : 0;
+        const std::size_t card_blas_delta = (c == 0 || allocated > 0) ? cb.blas_delta_bytes : 0;
         ca.estimated_free_vram_bytes =
             vram::sat_sub(vram::sat_add(cb.base_free_bytes, cb.reclaim_bytes),
-                          vram::sat_add(cb.blas_delta_bytes, vram::sat_add(allocated, card_uma_host)));
+                          vram::sat_add(card_blas_delta, vram::sat_add(allocated, card_uma_host)));
     }
 
     if (req.vision_mode == VisionMode::dynamic) {

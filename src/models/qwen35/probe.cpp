@@ -4,7 +4,9 @@
 #include "models/common/probe.h"
 #include "models/qwen35/arch.h"
 #include "models/qwen35/prompt.h"
+#include "seppia/vram.h"
 
+#include <algorithm>
 #include <cstdint>
 
 namespace seppia::models::qwen35 {
@@ -120,19 +122,121 @@ gpu::ModelFootprint probe_footprint(const FootprintProbeInput& in) {
             continue;
         }
         const int page_tokens = kernels::attn::k_kv_page_tokens;
-        const std::size_t page_bytes = full_layers * layer_kv_bytes(fmt, page_tokens, cfg).total();
+        const KvPlaneBytes page_pb = layer_kv_bytes(fmt, page_tokens, cfg);
+        const std::size_t page_bytes = full_layers * page_pb.total();
+        const std::size_t planes_per_layer = page_pb.aux > 0 ? 3u : 2u;
         fp.kv_by_format[i] = gpu::KvFormatFootprint{
             .page_tokens = page_tokens,
             .bytes_per_page = page_bytes,
             .fixed_bytes = kv::fixed_bytes(fmt, cfg),
+            .vmm_rounding_bytes = kv_vmm_rounding_bytes(full_layer_count(cfg), planes_per_layer),
         };
     }
     fp.has_slot_checkpoints = true;
     fp.bytes_per_checkpoint = math::align_up(gdn_state_bytes(cfg), std::size_t{1} << 20);
+    fp.bytes_per_slot_state = std::max(fp.bytes_per_slot_state, fp.bytes_per_checkpoint);
     return fp;
 }
 
 }  // namespace
+
+std::size_t estimate_slot_state_bytes(const ModelConfig& cfg, kv::Format kv_fmt,
+                                      int max_pages_per_slot) noexcept {
+    constexpr std::size_t k_align = 256;
+    const std::size_t gdn_b =
+        static_cast<std::size_t>(std::max(0, gdn_layer_count(cfg))) *
+        (2u * math::align_up(gdn_conv_elems(cfg), std::size_t{64}) +
+         math::align_up(gdn_rec_elems(cfg), std::size_t{64})) *
+        sizeof(float);
+    const std::size_t full_layers = static_cast<std::size_t>(std::max(0, full_layer_count(cfg)));
+    const std::size_t seal_b =
+        kv::is_sealed(kv_fmt)
+            ? full_layers * 2u *
+                  (math::align_up(kv::seal_sink_visit_bytes(cfg), k_align) +
+                   math::align_up(kv::seal_win_visit_bytes(cfg), k_align))
+            : std::size_t{0};
+    const std::size_t bt_b =
+        static_cast<std::size_t>(std::max(1, max_pages_per_slot)) * sizeof(int32_t);
+    return gdn_b + seal_b + bt_b;
+}
+
+std::size_t estimate_spec_verify_row_bytes(const ModelConfig& cfg, kv::Format kv_fmt,
+                                           int num_taps) noexcept {
+    const int k_heads = cfg.gdn_k_heads > 0 ? cfg.gdn_k_heads : k_gdn_k_heads;
+    const int v_heads = cfg.gdn_v_heads > 0 ? cfg.gdn_v_heads : k_gdn_v_heads;
+    const int gdn_hd = cfg.gdn_head_dim > 0 ? cfg.gdn_head_dim : k_gdn_head_dim;
+    const int qkv_dim = (2 * k_heads + v_heads) * gdn_hd;
+    const std::size_t gdn_layers = static_cast<std::size_t>(std::max(0, gdn_layer_count(cfg)));
+    const std::size_t full_layers = static_cast<std::size_t>(std::max(0, full_layer_count(cfg)));
+
+    const std::size_t gdn_row =
+        2u * gdn_layers * static_cast<std::size_t>(2 * qkv_dim + 2 * v_heads) * sizeof(uint16_t);
+    const std::size_t seal_row =
+        kv::is_sealed(kv_fmt)
+            ? full_layers * 2u * static_cast<std::size_t>(cfg.kv_heads * cfg.head_dim) *
+                  sizeof(uint16_t)
+            : std::size_t{0};
+    const std::size_t logits_row =
+        static_cast<std::size_t>(std::max(0, cfg.vocab_size)) * sizeof(float);
+    const std::size_t taps_row =
+        num_taps > 0
+            ? static_cast<std::size_t>(num_taps) *
+                  static_cast<std::size_t>(std::max(1, cfg.hidden)) * sizeof(uint16_t)
+            : std::size_t{0};
+    return gdn_row + seal_row + logits_row + taps_row;
+}
+
+namespace {
+
+std::size_t estimate_non_prefill_reserve_bytes(const FinalizeReserveInput& in) noexcept {
+    const ModelConfig& m = in.model;
+    const std::size_t hidden = static_cast<std::size_t>(std::max(1, m.hidden));
+    const int max_pages = in.max_ctx_tokens > 0
+                              ? math::ceil_div(in.max_ctx_tokens, kernels::attn::k_kv_page_tokens)
+                              : 1;
+    const std::size_t slot0_bytes =
+        in.slot_state_bytes > 0 ? in.slot_state_bytes
+                                : estimate_slot_state_bytes(m, in.kv_fmt, max_pages);
+    const int base_stash_rows = in.enable_spec ? k_max_decode_m : 1;
+    const std::size_t verify_row_bytes =
+        in.spec_verify_row_bytes > 0 ? in.spec_verify_row_bytes
+                                     : estimate_spec_verify_row_bytes(m, in.kv_fmt, 0);
+    const std::size_t decode_bytes =
+        std::max<std::size_t>(std::size_t{64} << 20, hidden * 16384u);
+
+    std::size_t total = in.pruned_unembed_bytes;
+    total = vram::sat_add(total, slot0_bytes);
+    total = vram::sat_add(total, static_cast<std::size_t>(base_stash_rows) * verify_row_bytes);
+    total = vram::sat_add(total, decode_bytes);
+    return total;
+}
+
+constexpr std::size_t estimate_prefill_scratch_bytes(int chunk_tokens, int hidden_dim) noexcept {
+    const std::size_t hidden = static_cast<std::size_t>(hidden_dim > 0 ? hidden_dim : 1);
+    const std::size_t raw = static_cast<std::size_t>(chunk_tokens > 0 ? chunk_tokens : 1) *
+                            hidden * 32u;
+    return raw > (std::size_t{64} << 20) ? raw : (std::size_t{64} << 20);
+}
+
+}  // namespace
+
+int resolve_finalize_prefill_chunk(const FinalizeReserveInput& in) noexcept {
+    int target_chunk = std::clamp(in.prefill_chunk_tokens, 64, k_max_prefill_chunk_tokens);
+    if (in.max_ctx_tokens > 0) target_chunk = std::min(target_chunk, in.max_ctx_tokens);
+    return clamp_prefill_chunk_to_vram(
+               target_chunk, k_min_vram_clamped_chunk, in.est_free_bytes, in.plan_scratch_bytes,
+               in.pruned_unembed_bytes, in.vram_floor_bytes, estimate_non_prefill_reserve_bytes(in),
+               [&](int c) noexcept { return estimate_prefill_scratch_bytes(c, in.model.hidden); })
+        .chunk_tokens;
+}
+
+std::size_t estimate_finalize_reserve_bytes(const FinalizeReserveInput& in) noexcept {
+    if (in.batch_pool_initialized) return in.pruned_unembed_bytes;
+
+    const int target_chunk = resolve_finalize_prefill_chunk(in);
+    return vram::sat_add(estimate_non_prefill_reserve_bytes(in),
+                         estimate_prefill_scratch_bytes(target_chunk, in.model.hidden));
+}
 
 const Family& family() noexcept {
     static constexpr Family k_family{

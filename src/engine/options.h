@@ -68,6 +68,7 @@ struct AutoSpecContext {
     int draft_ctx_tokens = 0;
     std::string* probe_warning = nullptr;
     models::ArchFamily family = models::ArchFamily::unknown;
+    std::size_t drafter_budgeted_bytes = 0;
 };
 
 draft::AutoSpecPlan plan_auto_spec(const ResolvedOptions& resolved, const gpu::MemoryPlan& plan,

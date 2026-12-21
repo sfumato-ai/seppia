@@ -85,11 +85,20 @@ constexpr std::size_t effective_floor_bytes(std::size_t os_floor_bytes,
     return std::max(os_floor_bytes, budget_floor_bytes(initial_free_bytes, budget_bytes));
 }
 
+constexpr std::size_t usable_with_floor(std::size_t hw_bytes, std::size_t os_floor,
+                                        std::size_t cap_bytes,
+                                        std::size_t fixed_bytes = 0) noexcept {
+    const std::size_t hw_limit = sat_sub(hw_bytes, os_floor);
+    const std::size_t cap_limit =
+        cap_bytes > 0 ? sat_sub(cap_bytes, k_ctx_overhead_bytes) : hw_limit;
+    return sat_sub(std::min(hw_limit, cap_limit), fixed_bytes);
+}
+
 constexpr std::size_t usable_above_floor(std::size_t cuda_free_bytes, std::size_t nvml_free_bytes,
                                          bool has_nvml_free, std::size_t floor_bytes) noexcept {
     const std::size_t free_bytes =
         has_nvml_free ? std::min(cuda_free_bytes, nvml_free_bytes) : cuda_free_bytes;
-    return sat_sub(free_bytes, std::max(safety_bytes(free_bytes), floor_bytes));
+    return sat_sub(free_bytes, floor_bytes > 0 ? floor_bytes : safety_bytes(free_bytes));
 }
 
 constexpr std::size_t usable_from_free(std::size_t cuda_free_bytes, std::size_t nvml_free_bytes,
@@ -99,9 +108,7 @@ constexpr std::size_t usable_from_free(std::size_t cuda_free_bytes, std::size_t 
     const std::size_t free_bytes =
         has_nvml_free ? std::min(cuda_free_bytes, nvml_free_bytes) : cuda_free_bytes;
     const std::size_t hw_bytes = sat_add(free_bytes, owned_bytes);
-    const std::size_t raw_bytes =
-        cap_bytes > 0 ? std::min(hw_bytes, sat_sub(cap_bytes, k_ctx_overhead_bytes)) : hw_bytes;
-    return sat_sub(budget_from_raw(raw_bytes), fixed_bytes);
+    return usable_with_floor(hw_bytes, safety_bytes(hw_bytes), cap_bytes, fixed_bytes);
 }
 
 inline constexpr int fit_resident(std::size_t avail_bytes, std::span<const std::size_t> block_bytes,
