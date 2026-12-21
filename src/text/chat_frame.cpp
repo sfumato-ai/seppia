@@ -71,6 +71,47 @@ InvokeHeaderMatch match_invoke_header(std::string_view after_open, const TagTool
 
 }  // namespace
 
+void ThinkBacktickState::advance(std::string_view text) noexcept {
+    for (const char ch : text) {
+        if (ch == '`') {
+            if (prev_backslash && pending_run == 0u && inline_ticks == 0u && !in_fence) {
+                prev_backslash = false;
+                at_line_start = false;
+            } else {
+                prev_backslash = false;
+                if (pending_run < 3u) ++pending_run;
+            }
+            continue;
+        }
+        if (pending_run > 0u) {
+            if (pending_run >= 3u && at_line_start) {
+                in_fence = !in_fence;
+                inline_ticks = 0u;
+            } else if (!in_fence && (pending_run == 1u || pending_run == 2u)) {
+                if (inline_ticks == 0u) {
+                    inline_ticks = pending_run;
+                } else if (inline_ticks == pending_run) {
+                    inline_ticks = 0u;
+                }
+            }
+            pending_run = 0u;
+            at_line_start = false;
+        }
+        if (ch == '\\') {
+            prev_backslash = !prev_backslash;
+            at_line_start = false;
+        } else {
+            prev_backslash = false;
+            if (ch == '\n') {
+                inline_ticks = 0u;
+                at_line_start = true;
+            } else if (ch != ' ' && ch != '\t' && ch != '\r') {
+                at_line_start = false;
+            }
+        }
+    }
+}
+
 void HeaderFramer::on_tool_closed() {
     if (state_ == State::body && body_kind_ == BodyKind::tool) {
         body_kind_ = BodyKind::content;
@@ -169,8 +210,78 @@ void HeaderFramer::flush(const FrameSink& sink) { close_body(sink); }
 
 void TagFramer::on_tool_closed() {
     body_kind_ = BodyKind::content;
+    think_bt_.reset();
     tool_tag_buf_.clear();
     probe_.reset();
+}
+
+void TagFramer::commit_think_close_hit(TagProbe& probe, int extra_tokens, const FrameSink& sink) {
+    sink.adjust_reasoning_tokens(1 + probe.probed_tokens + extra_tokens);
+    std::string committed = std::move(probe.held);
+    committed.append(static_cast<std::size_t>(probe.seen_ticks), '`');
+    feed(committed, sink);
+    sink.drain_pending_text();
+}
+
+void TagFramer::commit_think_close_miss(const TagProbe& probe, const FrameSink& sink) {
+    close_body(sink);
+    if (sink.is_stopped()) return;
+    body_kind_ = BodyKind::content;
+    sink.on_post_think_close();
+    if (probe.seen_ticks > 0u) {
+        const std::string ticks(static_cast<std::size_t>(probe.seen_ticks), '`');
+        feed(ticks, sink);
+        sink.drain_pending_text();
+    }
+}
+
+bool TagFramer::probe_think_close(int32_t token, const FrameSink& sink) {
+    const FormatData& fmt = *fmt_;
+    const bool is_ctrl = fmt.tokenizer.is_special(token) || fmt.stop_ids.contains(token) ||
+                         fmt.content_kind.contains(token);
+    const std::string_view raw =
+        is_ctrl ? std::string_view{} : fmt.tokenizer.token_bytes_view(token);
+
+    std::size_t lead_ticks = 0;
+    while (lead_ticks < raw.size() && raw[lead_ticks] == '`') ++lead_ticks;
+
+    if (!is_ctrl && lead_ticks > 0u) {
+        const std::size_t total_ticks = static_cast<std::size_t>(probe_->seen_ticks) + lead_ticks;
+        if (total_ticks > static_cast<std::size_t>(probe_->expected_ticks)) {
+            const TagProbe probe = std::move(*probe_);
+            probe_.reset();
+            commit_think_close_miss(probe, sink);
+            return sink.is_stopped();
+        }
+        if (total_ticks == static_cast<std::size_t>(probe_->expected_ticks) &&
+            lead_ticks < raw.size()) {
+            TagProbe probe = std::move(*probe_);
+            probe_.reset();
+            commit_think_close_hit(probe, 1, sink);
+            if (sink.is_stopped()) return true;
+            const std::string decoded = sink.detok_push(token);
+            if (!decoded.empty()) {
+                feed(decoded, sink);
+                sink.drain_pending_text();
+            }
+            return true;
+        }
+        probe_->seen_ticks = static_cast<uint8_t>(total_ticks);
+        ++probe_->probed_tokens;
+        return true;
+    }
+
+    if (probe_->seen_ticks == probe_->expected_ticks) {
+        TagProbe probe = std::move(*probe_);
+        probe_.reset();
+        commit_think_close_hit(probe, 0, sink);
+        return sink.is_stopped();
+    }
+
+    const TagProbe probe = std::move(*probe_);
+    probe_.reset();
+    commit_think_close_miss(probe, sink);
+    return sink.is_stopped();
 }
 
 void TagFramer::release_probe(const FrameSink& sink) {
@@ -185,6 +296,16 @@ void TagFramer::release_probe(const FrameSink& sink) {
 
 void TagFramer::flush_probe(const FrameSink& sink) {
     if (!probe_.has_value()) return;
+    if (probe_->origin == ProbeOrigin::think_close) {
+        TagProbe probe = std::move(*probe_);
+        probe_.reset();
+        if (probe.seen_ticks == probe.expected_ticks) {
+            commit_think_close_hit(probe, 0, sink);
+        } else {
+            commit_think_close_miss(probe, sink);
+        }
+        return;
+    }
     if (probe_->origin == ProbeOrigin::tool_close) {
         probe_.reset();
         close_body(sink);
@@ -210,6 +331,7 @@ bool TagFramer::probe_token(int32_t token, const FrameSink& sink) {
     const FormatData& fmt = *fmt_;
     const TagToolSpec& tag_spec = fmt.dialect.tag_tools;
     if (!probe_.has_value()) return false;
+    if (probe_->origin == ProbeOrigin::think_close) return probe_think_close(token, sink);
     if (!tag_spec.active() || fmt.tokenizer.is_special(token) || fmt.stop_ids.contains(token) ||
         fmt.content_kind.contains(token)) {
         const bool closes_tool_body =
@@ -278,6 +400,7 @@ void TagFramer::close_body(const FrameSink& sink) {
     }
     sink.on_body_end();
     body_kind_ = BodyKind::content;
+    think_bt_.reset();
 }
 
 void TagFramer::route_content(std::string_view chunk, const FrameSink& sink) {
@@ -339,10 +462,12 @@ void TagFramer::feed_token(int32_t token, const FrameSink& sink) {
                                                                   : ProbeOrigin::tool_close;
                 const std::size_t tag_bytes = decoded.size();
                 probe_.emplace(TagProbe{
-                    origin,
-                    std::move(decoded),
-                    tag_bytes,
-                    0,
+                    .origin = origin,
+                    .held = std::move(decoded),
+                    .trigger_tag_bytes = tag_bytes,
+                    .probed_tokens = 0,
+                    .expected_ticks = 0,
+                    .seen_ticks = 0,
                 });
                 return;
             }
@@ -352,6 +477,29 @@ void TagFramer::feed_token(int32_t token, const FrameSink& sink) {
                 feed(decoded, sink);
             }
             return;
+        }
+        if (body_kind_ == BodyKind::thinking && fmt.think_close_id >= 0 &&
+            token == fmt.think_close_id) {
+            const std::string tail = sink.detok_flush();
+            if (!tail.empty()) {
+                feed(tail, sink);
+                sink.drain_pending_text();
+                if (sink.is_stopped()) return;
+            }
+            const uint8_t open_ticks = think_bt_.open_inline_ticks_at_end();
+            if (open_ticks > 0u) {
+                std::string decoded = sink.detok_push(token);
+                decoded += sink.detok_flush();
+                if (decoded.size() <= k_max_tag_probe_bytes) {
+                    TagProbe p;
+                    p.origin = ProbeOrigin::think_close;
+                    p.trigger_tag_bytes = decoded.size();
+                    p.held = std::move(decoded);
+                    p.expected_ticks = open_ticks;
+                    probe_.emplace(std::move(p));
+                    return;
+                }
+            }
         }
         const bool stay_literal =
             (body_kind_ == BodyKind::thinking && token != fmt.think_close_id) ||
@@ -364,11 +512,16 @@ void TagFramer::feed_token(int32_t token, const FrameSink& sink) {
             return;
         }
         if (body_kind_ == BodyKind::content && token == fmt.tool_close_id) return;
+        if (body_kind_ == BodyKind::content && fmt.think_close_id >= 0 &&
+            token == fmt.think_close_id && !sink.is_in_think_tag()) {
+            return;
+        }
         close_body(sink);
         if (sink.is_stopped()) return;
         switch (it->second) {
             case ContentTokenKind::thinking:
                 body_kind_ = BodyKind::thinking;
+                think_bt_.reset();
                 break;
             case ContentTokenKind::content:
                 body_kind_ = BodyKind::content;
@@ -405,6 +558,7 @@ void TagFramer::feed_token(int32_t token, const FrameSink& sink) {
 void TagFramer::feed(std::string_view chunk, const FrameSink& sink) {
     if (chunk.empty()) return;
     if (body_kind_ == BodyKind::thinking) {
+        think_bt_.advance(chunk);
         sink.on_reasoning(chunk);
     } else if (body_kind_ == BodyKind::content) {
         route_content(chunk, sink);

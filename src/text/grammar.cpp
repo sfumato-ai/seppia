@@ -1018,8 +1018,8 @@ class ThinkingBudgetConstraint final : public TokenConstraint {
     ThinkingBudgetConstraint(int budget_tokens, int loop_ngram_tokens, int max_new_tokens,
                              int32_t think_open_token, int32_t think_close_token,
                              std::vector<int32_t> budget_force_sequence,
-                             std::vector<int32_t> loop_force_sequence, bool start_in_thinking,
-                             std::shared_ptr<TokenConstraint> inner)
+                             std::vector<int32_t> loop_force_sequence, Tokenizer tokenizer,
+                             bool start_in_thinking, std::shared_ptr<TokenConstraint> inner)
         : budget_tokens_(budget_tokens),
           loop_ngram_tokens_(loop_ngram_tokens),
           max_new_tokens_(max_new_tokens),
@@ -1027,6 +1027,7 @@ class ThinkingBudgetConstraint final : public TokenConstraint {
           think_close_token_(think_close_token),
           budget_force_sequence_(std::move(budget_force_sequence)),
           loop_force_sequence_(std::move(loop_force_sequence)),
+          tokenizer_(std::move(tokenizer)),
           inner_(std::move(inner)),
           phase_(start_in_thinking ? Phase::thinking : Phase::waiting_open) {
         SEPPIA_CHECK(!budget_force_sequence_.empty() &&
@@ -1034,6 +1035,11 @@ class ThinkingBudgetConstraint final : public TokenConstraint {
                          !loop_force_sequence_.empty() &&
                          loop_force_sequence_.back() == think_close_token_,
                      "thinking_guard: invalid force sequence");
+        const std::vector<int32_t> nl_ids = tokenizer_.encode("\n", false);
+        if (nl_ids.size() == 1u && nl_ids[0] != think_close_token_) {
+            nl_token_ = nl_ids[0];
+            nl_close_sequence_ = {nl_token_, think_close_token_};
+        }
     }
 
     bool is_active() const noexcept override {
@@ -1099,13 +1105,15 @@ class ThinkingBudgetConstraint final : public TokenConstraint {
             const std::vector<int32_t>& seq = active_force_sequence();
             if (token != seq[force_pos_]) return false;
             if (inner_ != nullptr && !inner_->try_accept(token)) return false;
-            history_.push_back(Step{phase_, think_tokens_, force_pos_, inner_mark, is_loop_cut_});
+            history_.push_back(
+                Step{phase_, think_tokens_, force_pos_, inner_mark, is_loop_cut_, use_nl_close_});
             ++force_pos_;
             if (force_pos_ >= seq.size()) phase_ = Phase::done;
             return true;
         }
         if (inner_ != nullptr && !inner_->try_accept(token)) return false;
-        history_.push_back(Step{phase_, think_tokens_, force_pos_, inner_mark, is_loop_cut_});
+        history_.push_back(
+            Step{phase_, think_tokens_, force_pos_, inner_mark, is_loop_cut_, use_nl_close_});
         if (phase_ == Phase::waiting_open) {
             if (token == think_open_token_) {
                 phase_ = Phase::thinking;
@@ -1121,13 +1129,25 @@ class ThinkingBudgetConstraint final : public TokenConstraint {
                 if (hit_loop) is_loop_cut_ = true;
                 if (hit_budget || hit_loop) {
                     phase_ = Phase::forcing_close;
-                    const std::vector<int32_t>& seq = active_force_sequence();
+                    const std::vector<int32_t>& base_seq =
+                        is_loop_cut_ ? loop_force_sequence_ : budget_force_sequence_;
                     const int remaining_tokens =
                         max_new_tokens_ - static_cast<int>(history_.size());
                     const bool fits_note =
                         max_new_tokens_ <= 0 ||
-                        remaining_tokens >= static_cast<int>(seq.size());
-                    force_pos_ = fits_note ? 0 : seq.size() - 1;
+                        remaining_tokens >= static_cast<int>(base_seq.size());
+                    const std::size_t base_pos = fits_note ? 0 : base_seq.size() - 1;
+                    const bool bare_close_only = (base_seq.size() - base_pos) == 1u;
+                    const bool fits_nl_close = max_new_tokens_ <= 0 || remaining_tokens >= 2;
+                    const bool ends_with_backtick =
+                        tokenizer_.token_bytes_view(token).ends_with('`');
+                    if (bare_close_only && fits_nl_close && nl_token_ >= 0 && ends_with_backtick) {
+                        use_nl_close_ = true;
+                        force_pos_ = 0;
+                    } else {
+                        use_nl_close_ = false;
+                        force_pos_ = base_pos;
+                    }
                 }
             }
         }
@@ -1154,6 +1174,7 @@ class ThinkingBudgetConstraint final : public TokenConstraint {
         think_tokens_ = s.prev_think_tokens;
         force_pos_ = s.prev_force_pos;
         is_loop_cut_ = s.prev_is_loop_cut;
+        use_nl_close_ = s.prev_use_nl_close;
         if (loop_ngram_tokens_ > 0) {
             const std::size_t target_size = static_cast<std::size_t>(think_tokens_);
             SEPPIA_CHECK(target_size <= think_tokens_buf_.size(),
@@ -1187,6 +1208,7 @@ class ThinkingBudgetConstraint final : public TokenConstraint {
         std::size_t prev_force_pos = 0;
         int inner_mark = 0;
         bool prev_is_loop_cut = false;
+        bool prev_use_nl_close = false;
     };
 
     bool record_and_detect_loop(int32_t token) {
@@ -1215,6 +1237,7 @@ class ThinkingBudgetConstraint final : public TokenConstraint {
     }
 
     const std::vector<int32_t>& active_force_sequence() const noexcept {
+        if (use_nl_close_) return nl_close_sequence_;
         return is_loop_cut_ ? loop_force_sequence_ : budget_force_sequence_;
     }
 
@@ -1225,12 +1248,16 @@ class ThinkingBudgetConstraint final : public TokenConstraint {
     int32_t think_close_token_ = -1;
     std::vector<int32_t> budget_force_sequence_;
     std::vector<int32_t> loop_force_sequence_;
+    Tokenizer tokenizer_;
+    int32_t nl_token_ = -1;
+    std::vector<int32_t> nl_close_sequence_;
     std::shared_ptr<TokenConstraint> inner_;
     Phase phase_ = Phase::waiting_open;
     int think_tokens_ = 0;
     std::size_t force_pos_ = 0;
     bool is_loop_cut_ = false;
     bool is_loop_cut_noted_ = false;
+    bool use_nl_close_ = false;
     std::vector<int32_t> think_tokens_buf_;
     std::vector<uint64_t> ngram_hashes_;
     std::vector<Step> history_;
@@ -1600,7 +1627,7 @@ std::shared_ptr<TokenConstraint> GrammarEngine::wrap_thinking_guard(
     return std::make_shared<ThinkingBudgetConstraint>(
         budget_tokens, loop_ngram_tokens, max_new_tokens, *spec.think_open_token,
         *spec.think_close_token, std::move(budget_force_seq), std::move(loop_force_seq),
-        start_in_thinking, std::move(inner));
+        fmt_.tokenizer(), start_in_thinking, std::move(inner));
 }
 
 }  // namespace seppia::text
