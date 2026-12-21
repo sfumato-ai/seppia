@@ -6,8 +6,8 @@
 #include "serve/auth.h"
 #include "serve/chat.h"
 #include "serve/http.h"
+#include "serve/i18n.h"
 #include "serve/openai.h"
-#include "serve/openapi.h"
 #include "serve/protocol.h"
 #include "serve/telemetry.h"
 #include "seppia/types.h"
@@ -35,6 +35,7 @@
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -2422,6 +2423,7 @@ void test_openapi_spec_endpoint() {
             {"/admin/limits", {"get", "patch"}},
         };
         SEPPIA_TEST_EQ(paths.size(), expected_routes.size());
+        std::unordered_set<std::string> seen_op_ids;
         for (const ExpectedRoute& route : expected_routes) {
             SEPPIA_TEST_CHECK(paths.contains(route.path));
             const Json& item = paths.at(route.path);
@@ -2432,7 +2434,23 @@ void test_openapi_spec_endpoint() {
                 SEPPIA_TEST_CHECK(op.contains("responses") && op.at("responses").is_object());
                 SEPPIA_TEST_CHECK(op.at("responses").contains("200"));
                 SEPPIA_TEST_CHECK(op.contains("operationId") && op.at("operationId").is_string());
+                SEPPIA_TEST_CHECK(seen_op_ids.insert(op.at("operationId").get<std::string>()).second);
+                if (op.contains("security")) {
+                    SEPPIA_TEST_CHECK(op.at("security").is_array() && !op.at("security").empty());
+                    for (const Json& req_sec : op.at("security")) {
+                        SEPPIA_TEST_CHECK(req_sec.is_object() && !req_sec.empty());
+                        for (const auto& [scheme, _] : req_sec.items()) {
+                            SEPPIA_TEST_CHECK(sec.contains(scheme));
+                        }
+                    }
+                }
             }
+        }
+        const Json& lang_enum = paths.at("/").at("get").at("parameters")[0].at("schema").at("enum");
+        const auto locales = serve::supported_locales();
+        SEPPIA_TEST_EQ(lang_enum.size(), locales.size());
+        for (std::size_t i = 0; i < locales.size(); ++i) {
+            SEPPIA_TEST_EQ(lang_enum[i].get<std::string>(), std::string(locales[i].code));
         }
         for (const char* phantom : {"/v1/tokenize", "/v1/detokenize", "/healthz"}) {
             SEPPIA_TEST_CHECK(!paths.contains(phantom));
@@ -2451,7 +2469,7 @@ void test_openapi_spec_endpoint() {
         std::mutex err_mu;
         std::exception_ptr first_err;
         std::vector<std::thread> workers;
-        workers.reserve(k_threads);
+        workers.reserve(static_cast<std::size_t>(k_threads));
         const std::string expected_body = res.body;
         const int server_port = ts.server.port();
         for (int t = 0; t < k_threads; ++t) {

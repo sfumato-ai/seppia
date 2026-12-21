@@ -1,12 +1,51 @@
 #include "serve/openapi.h"
 
+#include "serve/i18n.h"
+#include "serve/openai.h"
 #include "seppia/types.h"
 
+#include <initializer_list>
 #include <string>
 #include <string_view>
+#include <utility>
 
 namespace seppia::serve {
 namespace {
+
+Json prim(std::string_view type) { return Json{{"type", type}}; }
+
+Json nullable(std::string_view type) { return Json{{"type", Json::array({type, "null"})}}; }
+
+Json str_const(std::string_view value) { return Json{{"type", "string"}, {"const", value}}; }
+
+Json str_enum(std::initializer_list<const char*> values) {
+    Json arr = Json::array();
+    for (const char* v : values) arr.push_back(v);
+    return Json{{"type", "string"}, {"enum", std::move(arr)}};
+}
+
+Json array_of(Json items) { return Json{{"type", "array"}, {"items", std::move(items)}}; }
+
+Json int_range(int lo, int hi) {
+    return Json{{"type", "integer"}, {"minimum", lo}, {"maximum", hi}};
+}
+
+Json int_min(int lo) { return Json{{"type", "integer"}, {"minimum", lo}}; }
+
+Json num_range(double lo, double hi) {
+    return Json{{"type", "number"}, {"minimum", lo}, {"maximum", hi}};
+}
+
+Json obj_schema(Json props, std::initializer_list<const char*> required = {}) {
+    Json out{{"type", "object"}};
+    if (required.size() > 0) {
+        Json req = Json::array();
+        for (const char* r : required) req.push_back(r);
+        out["required"] = std::move(req);
+    }
+    out["properties"] = std::move(props);
+    return out;
+}
 
 Json schema_ref(std::string_view name) {
     return Json{{"$ref", "#/components/schemas/" + std::string(name)}};
@@ -19,12 +58,12 @@ Json json_content(std::string_view schema_name) {
 Json json_or_sse_content(std::string_view schema_name) {
     return Json{
         {"application/json", {{"schema", schema_ref(schema_name)}}},
-        {"text/event-stream", {{"schema", {{"type", "string"}}}}},
+        {"text/event-stream", {{"schema", prim("string")}}},
     };
 }
 
 Json text_content(std::string_view media_type) {
-    return Json{{std::string(media_type), {{"schema", {{"type", "string"}}}}}};
+    return Json{{std::string(media_type), {{"schema", prim("string")}}}};
 }
 
 Json public_auth_security() {
@@ -50,13 +89,13 @@ Json error_response(std::string_view description, bool anthropic = false) {
 }
 
 Json lang_query_param() {
+    Json locales = Json::array();
+    for (const LocaleInfo& loc : supported_locales()) locales.push_back(loc.code);
     return Json{
         {"name", "lang"},
         {"in", "query"},
         {"required", false},
-        {"schema",
-         {{"type", "string"},
-          {"enum", Json::array({"en", "zh-CN", "zh-TW", "ja", "ko", "fr", "de", "es"})}}},
+        {"schema", {{"type", "string"}, {"enum", std::move(locales)}}},
     };
 }
 
@@ -67,508 +106,24 @@ Json json_request_body(std::string_view schema_name, bool required = true) {
     };
 }
 
-void add_core_schemas(Json& schemas) {
-    schemas["ErrorDetail"] = {
-        {"type", "object"},
-        {"required", Json::array({"message", "type", "param", "code"})},
-        {"properties",
-         {{"message", {{"type", "string"}}},
-          {"type", {{"type", "string"}}},
-          {"param", {{"type", Json::array({"string", "null"})}}},
-          {"code", {{"type", Json::array({"integer", "string", "null"})}}}}},
-    };
-    schemas["ErrorResponse"] = {
-        {"type", "object"},
-        {"required", Json::array({"error"})},
-        {"properties", {{"error", schema_ref("ErrorDetail")}}},
-    };
-    schemas["AnthropicErrorResponse"] = {
-        {"type", "object"},
-        {"required", Json::array({"type", "error"})},
-        {"properties",
-         {{"type", {{"type", "string"}, {"const", "error"}}},
-          {"error",
-           {{"type", "object"},
-            {"required", Json::array({"type", "message"})},
-            {"properties",
-             {{"type", {{"type", "string"}}}, {"message", {{"type", "string"}}}}}}}}},
-    };
-    schemas["LivezResponse"] = {
-        {"type", "object"},
-        {"required", Json::array({"status", "alive"})},
-        {"properties",
-         {{"status", {{"type", "string"}}}, {"alive", {{"type", "boolean"}}}}},
-    };
-    schemas["ReadyResponse"] = {
-        {"type", "object"},
-        {"required", Json::array({"status", "ready", "models_ready"})},
-        {"properties",
-         {{"status", {{"type", "string"}, {"enum", Json::array({"ok", "loading", "draining"})}}},
-          {"ready", {{"type", "boolean"}}},
-          {"models_ready", {{"type", "integer"}}}}},
-    };
-    schemas["HealthResponse"] = {
-        {"type", "object"},
-        {"required",
-         Json::array({"status", "ok", "ready", "model", "waiting", "running", "max_queue"})},
-        {"properties",
-         {{"status", {{"type", "string"}, {"enum", Json::array({"ok", "loading", "draining"})}}},
-          {"ok", {{"type", "boolean"}}},
-          {"ready", {{"type", "boolean"}}},
-          {"model", {{"type", "string"}}},
-          {"waiting", {{"type", "integer"}}},
-          {"running", {{"type", "integer"}}},
-          {"max_queue", {{"type", "integer"}}}}},
-    };
-    schemas["SamplingDefaults"] = {
-        {"type", "object"},
-        {"properties",
-         {{"temperature", {{"type", "number"}}},
-          {"top_p", {{"type", "number"}}},
-          {"min_p", {{"type", "number"}}},
-          {"presence_penalty", {{"type", "number"}}},
-          {"frequency_penalty", {{"type", "number"}}},
-          {"repeat_penalty", {{"type", "number"}}},
-          {"top_k", {{"type", Json::array({"integer", "null"})}}}}},
-    };
-    schemas["ModelCard"] = {
-        {"type", "object"},
-        {"required", Json::array({"id", "object", "created", "owned_by", "state", "max_model_len"})},
-        {"properties",
-         {{"id", {{"type", "string"}}},
-          {"object", {{"type", "string"}, {"const", "model"}}},
-          {"created", {{"type", "integer"}}},
-          {"owned_by", {{"type", "string"}}},
-          {"state", {{"type", "string"}}},
-          {"max_model_len", {{"type", "integer"}}},
-          {"input_modalities", {{"type", "array"}, {"items", {{"type", "string"}}}}},
-          {"sampling_defaults", schema_ref("SamplingDefaults")}}},
-    };
-    schemas["ModelListResponse"] = {
-        {"type", "object"},
-        {"required", Json::array({"object", "data"})},
-        {"properties",
-         {{"object", {{"type", "string"}, {"const", "list"}}},
-          {"data", {{"type", "array"}, {"items", schema_ref("ModelCard")}}}}},
-    };
-}
-
-void add_openai_schemas(Json& schemas) {
-    schemas["Usage"] = {
-        {"type", "object"},
-        {"required", Json::array({"prompt_tokens", "completion_tokens", "total_tokens"})},
-        {"properties",
-         {{"prompt_tokens", {{"type", "integer"}}},
-          {"completion_tokens", {{"type", "integer"}}},
-          {"total_tokens", {{"type", "integer"}}},
-          {"prompt_tokens_details",
-           {{"type", "object"}, {"properties", {{"cached_tokens", {{"type", "integer"}}}}}}},
-          {"completion_tokens_details",
-           {{"type", "object"}, {"properties", {{"reasoning_tokens", {{"type", "integer"}}}}}}}}},
-    };
-    schemas["ChatMessage"] = {
-        {"type", "object"},
-        {"required", Json::array({"role"})},
-        {"properties",
-         {{"role",
-           {{"type", "string"},
-            {"enum", Json::array({"developer", "system", "user", "assistant", "tool"})}}},
-          {"content", {{"type", Json::array({"string", "array", "null"})}}},
-          {"reasoning_content", {{"type", Json::array({"string", "null"})}}},
-          {"tool_calls", {{"type", "array"}, {"items", {{"type", "object"}}}}},
-          {"tool_call_id", {{"type", "string"}}}}},
-    };
-    schemas["ChatCompletionRequest"] = {
-        {"type", "object"},
-        {"required", Json::array({"messages"})},
-        {"properties",
-         {{"model", {{"type", "string"}}},
-          {"messages", {{"type", "array"}, {"items", schema_ref("ChatMessage")}}},
-          {"max_tokens", {{"type", "integer"}, {"minimum", 1}}},
-          {"max_completion_tokens", {{"type", "integer"}, {"minimum", 1}}},
-          {"temperature", {{"type", "number"}, {"minimum", 0.0}, {"maximum", 2.0}}},
-          {"top_p", {{"type", "number"}, {"exclusiveMinimum", 0.0}, {"maximum", 1.0}}},
-          {"top_k", {{"type", "integer"}, {"minimum", 0}}},
-          {"min_p", {{"type", "number"}, {"minimum", 0.0}, {"maximum", 1.0}}},
-          {"presence_penalty", {{"type", "number"}, {"minimum", -2.0}, {"maximum", 2.0}}},
-          {"frequency_penalty", {{"type", "number"}, {"minimum", -2.0}, {"maximum", 2.0}}},
-          {"repeat_penalty", {{"type", "number"}, {"exclusiveMinimum", 0.0}}},
-          {"repeat_last_n", {{"type", "integer"}, {"minimum", -1}}},
-          {"logit_bias", {{"type", "object"}}},
-          {"seed", {{"type", "integer"}}},
-          {"stop", {{"type", Json::array({"string", "array", "null"})}}},
-          {"stream", {{"type", "boolean"}}},
-          {"stream_options",
-           {{"type", "object"}, {"properties", {{"include_usage", {{"type", "boolean"}}}}}}},
-          {"tools", {{"type", "array"}, {"items", {{"type", "object"}}}}},
-          {"tool_choice", {{"type", Json::array({"string", "object"})}}},
-          {"parallel_tool_calls", {{"type", "boolean"}}},
-          {"response_format", {{"type", "object"}}},
-          {"logprobs", {{"type", "boolean"}}},
-          {"top_logprobs", {{"type", "integer"}, {"minimum", 0}, {"maximum", 20}}},
-          {"enable_thinking", {{"type", "boolean"}}},
-          {"thinking_budget_tokens", {{"type", "integer"}, {"minimum", 1}}},
-          {"reasoning_effort", {{"type", "string"}}}}},
-    };
-    schemas["ChatCompletionResponse"] = {
-        {"type", "object"},
-        {"required", Json::array({"id", "object", "created", "model", "choices", "usage"})},
-        {"properties",
-         {{"id", {{"type", "string"}}},
-          {"object", {{"type", "string"}, {"const", "chat.completion"}}},
-          {"created", {{"type", "integer"}}},
-          {"model", {{"type", "string"}}},
-          {"choices", {{"type", "array"}, {"items", {{"type", "object"}}}}},
-          {"usage", schema_ref("Usage")}}},
-    };
-    schemas["CompletionRequest"] = {
-        {"type", "object"},
-        {"required", Json::array({"prompt"})},
-        {"properties",
-         {{"model", {{"type", "string"}}},
-          {"prompt", {{"type", Json::array({"string", "array"})}}},
-          {"max_tokens", {{"type", "integer"}, {"minimum", 1}}},
-          {"temperature", {{"type", "number"}, {"minimum", 0.0}, {"maximum", 2.0}}},
-          {"top_p", {{"type", "number"}, {"exclusiveMinimum", 0.0}, {"maximum", 1.0}}},
-          {"top_k", {{"type", "integer"}, {"minimum", 0}}},
-          {"min_p", {{"type", "number"}, {"minimum", 0.0}, {"maximum", 1.0}}},
-          {"stop", {{"type", Json::array({"string", "array", "null"})}}},
-          {"stream", {{"type", "boolean"}}},
-          {"stream_options",
-           {{"type", "object"}, {"properties", {{"include_usage", {{"type", "boolean"}}}}}}},
-          {"echo", {{"type", "boolean"}}},
-          {"suffix", {{"type", Json::array({"string", "null"})}}},
-          {"logprobs", {{"type", Json::array({"integer", "null"})}}},
-          {"seed", {{"type", "integer"}}}}},
-    };
-    schemas["CompletionResponse"] = {
-        {"type", "object"},
-        {"required", Json::array({"id", "object", "created", "model", "choices", "usage"})},
-        {"properties",
-         {{"id", {{"type", "string"}}},
-          {"object", {{"type", "string"}, {"const", "text_completion"}}},
-          {"created", {{"type", "integer"}}},
-          {"model", {{"type", "string"}}},
-          {"choices", {{"type", "array"}, {"items", {{"type", "object"}}}}},
-          {"usage", schema_ref("Usage")}}},
-    };
-    schemas["ResponsesRequest"] = {
-        {"type", "object"},
-        {"required", Json::array({"input"})},
-        {"properties",
-         {{"model", {{"type", "string"}}},
-          {"input", {{"type", Json::array({"string", "array"})}}},
-          {"instructions", {{"type", "string"}}},
-          {"max_output_tokens", {{"type", "integer"}, {"minimum", 1}}},
-          {"temperature", {{"type", "number"}, {"minimum", 0.0}, {"maximum", 2.0}}},
-          {"top_p", {{"type", "number"}, {"exclusiveMinimum", 0.0}, {"maximum", 1.0}}},
-          {"stream", {{"type", "boolean"}}},
-          {"tools", {{"type", "array"}, {"items", {{"type", "object"}}}}},
-          {"tool_choice", {{"type", Json::array({"string", "object"})}}},
-          {"reasoning", {{"type", "object"}}},
-          {"text", {{"type", "object"}}}}},
-    };
-    schemas["ResponsesObject"] = {
-        {"type", "object"},
-        {"required", Json::array({"id", "object", "created_at", "status", "model", "output"})},
-        {"properties",
-         {{"id", {{"type", "string"}}},
-          {"object", {{"type", "string"}, {"const", "response"}}},
-          {"created_at", {{"type", "integer"}}},
-          {"status", {{"type", "string"}}},
-          {"model", {{"type", "string"}}},
-          {"output", {{"type", "array"}, {"items", {{"type", "object"}}}}},
-          {"usage", {{"type", "object"}}}}},
-    };
-}
-
-void add_anthropic_and_telemetry_schemas(Json& schemas) {
-    schemas["AnthropicMessageRequest"] = {
-        {"type", "object"},
-        {"required", Json::array({"messages", "max_tokens"})},
-        {"properties",
-         {{"model", {{"type", "string"}}},
-          {"messages", {{"type", "array"}, {"items", {{"type", "object"}}}}},
-          {"system", {{"type", Json::array({"string", "array"})}}},
-          {"max_tokens", {{"type", "integer"}, {"minimum", 1}}},
-          {"temperature", {{"type", "number"}}},
-          {"top_p", {{"type", "number"}}},
-          {"top_k", {{"type", "integer"}}},
-          {"stop_sequences", {{"type", "array"}, {"items", {{"type", "string"}}}}},
-          {"stream", {{"type", "boolean"}}},
-          {"tools", {{"type", "array"}, {"items", {{"type", "object"}}}}},
-          {"tool_choice", {{"type", "object"}}},
-          {"thinking", {{"type", "object"}}}}},
-    };
-    schemas["AnthropicMessageResponse"] = {
-        {"type", "object"},
-        {"required", Json::array({"id", "type", "role", "model", "content", "usage"})},
-        {"properties",
-         {{"id", {{"type", "string"}}},
-          {"type", {{"type", "string"}, {"const", "message"}}},
-          {"role", {{"type", "string"}, {"const", "assistant"}}},
-          {"model", {{"type", "string"}}},
-          {"content", {{"type", "array"}, {"items", {{"type", "object"}}}}},
-          {"stop_reason", {{"type", Json::array({"string", "null"})}}},
-          {"stop_sequence", {{"type", Json::array({"string", "null"})}}},
-          {"usage", {{"type", "object"}}}}},
-    };
-    schemas["AnthropicCountTokensRequest"] = {
-        {"type", "object"},
-        {"required", Json::array({"messages"})},
-        {"properties",
-         {{"model", {{"type", "string"}}},
-          {"messages", {{"type", "array"}, {"items", {{"type", "object"}}}}},
-          {"system", {{"type", Json::array({"string", "array"})}}},
-          {"tools", {{"type", "array"}, {"items", {{"type", "object"}}}}},
-          {"thinking", {{"type", "object"}}}}},
-    };
-    schemas["AnthropicCountTokensResponse"] = {
-        {"type", "object"},
-        {"required", Json::array({"input_tokens"})},
-        {"properties", {{"input_tokens", {{"type", "integer"}}}}},
-    };
-    schemas["LiveStatsResponse"] = {
-        {"type", "object"},
-        {"properties",
-         {{"model", {{"type", "string"}}},
-          {"gpu", {{"type", "object"}}},
-          {"system", {{"type", "object"}}},
-          {"kv", {{"type", "object"}}},
-          {"queue", {{"type", "object"}}},
-          {"last_request", {{"type", "object"}}},
-          {"sampling_defaults", schema_ref("SamplingDefaults")}}},
-    };
-    schemas["StatsHistoryResponse"] = {
-        {"type", "object"},
-        {"required", Json::array({"capacity", "interval_s", "count", "samples"})},
-        {"properties",
-         {{"capacity", {{"type", "integer"}}},
-          {"interval_s", {{"type", "number"}}},
-          {"count", {{"type", "integer"}}},
-          {"samples", {{"type", "array"}, {"items", {{"type", "object"}}}}},
-          {"recent_requests", {{"type", "array"}, {"items", {{"type", "object"}}}}},
-          {"percentiles", {{"type", "object"}}},
-          {"minmax", {{"type", "object"}}},
-          {"error", {{"type", Json::array({"string", "null"})}}}}},
-    };
-    schemas["LogEntry"] = {
-        {"type", "object"},
-        {"properties",
-         {{"seq", {{"type", "integer"}}},
-          {"time", {{"type", "string"}}},
-          {"ts_utc", {{"type", "string"}}},
-          {"level", {{"type", "string"}}},
-          {"msg", {{"type", "string"}}},
-          {"request_id", {{"type", "string"}}},
-          {"trace_id", {{"type", "string"}}},
-          {"span_id", {{"type", "string"}}},
-          {"model", {{"type", "string"}}}}},
-    };
-    schemas["LogsResponse"] = {
-        {"type", "object"},
-        {"required", Json::array({"logs"})},
-        {"properties", {{"logs", {{"type", "array"}, {"items", schema_ref("LogEntry")}}}}},
-    };
-}
-
-void add_admin_schemas(Json& schemas) {
-    const Json limits_props{
-        {"max_queue", {{"type", "integer"}, {"minimum", 0}, {"maximum", 4096}}},
-        {"max_batch", {{"type", "integer"}, {"minimum", 1}}},
-        {"max_connections", {{"type", "integer"}, {"minimum", 1}, {"maximum", 65536}}},
-        {"rpm_limit", {{"type", "integer"}, {"minimum", 0}, {"maximum", 10000000}}},
-        {"tpm_limit", {{"type", "integer"}, {"minimum", 0}, {"maximum", 1000000000}}},
-    };
-    schemas["RuntimeLimits"] = {
-        {"type", "object"},
-        {"required",
-         Json::array({"max_queue", "max_batch", "max_connections", "rpm_limit", "tpm_limit"})},
-        {"properties", limits_props},
-    };
-    schemas["RuntimeLimitsPatch"] = {
-        {"type", "object"},
-        {"properties", limits_props},
-    };
-    schemas["InFlightRequest"] = {
-        {"type", "object"},
-        {"properties",
-         {{"job_id", {{"type", "string"}}},
-          {"request_id", {{"type", "string"}}},
-          {"trace_id", {{"type", "string"}}},
-          {"model", {{"type", "string"}}},
-          {"protocol", {{"type", "string"}}},
-          {"phase", {{"type", "string"}}},
-          {"prompt_tokens", {{"type", "integer"}}},
-          {"reused_tokens", {{"type", "integer"}}},
-          {"prefill_done", {{"type", "integer"}}},
-          {"prefill_total", {{"type", "integer"}}},
-          {"generated_tokens", {{"type", "integer"}}},
-          {"elapsed_s", {{"type", "number"}}},
-          {"queue_wait_s", {{"type", "number"}}},
-          {"tok_s", {{"type", "number"}}},
-          {"cancel_requested", {{"type", "boolean"}}}}},
-    };
-    schemas["InFlightRequestsResponse"] = {
-        {"type", "object"},
-        {"required", Json::array({"requests"})},
-        {"properties",
-         {{"requests", {{"type", "array"}, {"items", schema_ref("InFlightRequest")}}}}},
-    };
-    schemas["AdminCancelResponse"] = {
-        {"type", "object"},
-        {"required", Json::array({"status", "id"})},
-        {"properties", {{"status", {{"type", "string"}}}, {"id", {{"type", "string"}}}}},
-    };
-    schemas["AdminDrainRequest"] = {
-        {"type", "object"},
-        {"properties",
-         {{"wait", {{"type", "boolean"}}},
-          {"timeout_s", {{"type", "number"}, {"minimum", 0.0}, {"maximum", 300.0}}}}},
-    };
-    schemas["AdminDrainResponse"] = {
-        {"type", "object"},
-        {"required", Json::array({"status", "phase", "in_flight", "timed_out"})},
-        {"properties",
-         {{"status", {{"type", "string"}}},
-          {"phase", {{"type", "string"}}},
-          {"in_flight", {{"type", "integer"}}},
-          {"timed_out", {{"type", "boolean"}}}}},
-    };
-    schemas["AdminResumeResponse"] = {
-        {"type", "object"},
-        {"required", Json::array({"status", "phase"})},
-        {"properties", {{"status", {{"type", "string"}}}, {"phase", {{"type", "string"}}}}},
-    };
-    schemas["AdminCacheFlushRequest"] = {
-        {"type", "object"},
-        {"properties",
-         {{"model", {{"type", "string"}}},
-          {"tier", {{"type", "string"}, {"enum", Json::array({"all", "l1", "l2", "l3"})}}}}},
-    };
-    schemas["AdminCacheFlushResponse"] = {
-        {"type", "object"},
-        {"required", Json::array({"status", "model", "tier"})},
-        {"properties",
-         {{"status", {{"type", "string"}}},
-          {"model", {{"type", "string"}}},
-          {"tier", {{"type", "string"}}}}},
-    };
-    schemas["AdminCacheParkRequest"] = {
-        {"type", "object"},
-        {"properties", {{"model", {{"type", "string"}}}}},
-    };
-    schemas["AdminCacheParkResponse"] = {
-        {"type", "object"},
-        {"required", Json::array({"status", "model", "parked"})},
-        {"properties",
-         {{"status", {{"type", "string"}}},
-          {"model", {{"type", "string"}}},
-          {"parked", {{"type", "integer"}}}}},
-    };
-    schemas["AdminModelOpRequest"] = {
-        {"type", "object"},
-        {"properties", {{"model", {{"type", "string"}}}}},
-    };
-    schemas["AdminModelOpResponse"] = {
-        {"type", "object"},
-        {"required", Json::array({"status", "model", "state"})},
-        {"properties",
-         {{"status", {{"type", "string"}}},
-          {"model", {{"type", "string"}}},
-          {"state", {{"type", "string"}}}}},
-    };
-    schemas["AdminLoraLoadRequest"] = {
-        {"type", "object"},
-        {"required", Json::array({"adapter_id", "path"})},
-        {"properties",
-         {{"model", {{"type", "string"}}},
-          {"adapter_id", {{"type", "string"}}},
-          {"path", {{"type", "string"}}},
-          {"strength", {{"type", "number"}, {"minimum", -10.0}, {"maximum", 10.0}}}}},
-    };
-    schemas["AdminLoraUnloadRequest"] = {
-        {"type", "object"},
-        {"required", Json::array({"adapter_id"})},
-        {"properties",
-         {{"model", {{"type", "string"}}}, {"adapter_id", {{"type", "string"}}}}},
-    };
-    schemas["AdminLoraOpResponse"] = {
-        {"type", "object"},
-        {"required", Json::array({"status", "model", "adapter_id"})},
-        {"properties",
-         {{"status", {{"type", "string"}}},
-          {"model", {{"type", "string"}}},
-          {"adapter_id", {{"type", "string"}}}}},
-    };
-}
-
-void add_health_and_ui_paths(Json& paths) {
-    paths["/livez"] = {
-        {"get",
-         {{"operationId", "getLivez"},
-          {"summary", "Liveness probe"},
-          {"tags", Json::array({"Health"})},
-          {"responses",
-           {{"200", {{"description", "Server is alive"}, {"content", json_content("LivezResponse")}}}}}}},
-    };
-    const Json ready_op{
-        {"summary", "Readiness probe"},
-        {"tags", Json::array({"Health"})},
+Json make_get_op(std::string_view op_id, std::string_view summary, std::string_view tag,
+                 std::string_view ok_desc, Json ok_content) {
+    return Json{
+        {"operationId", std::string(op_id)},
+        {"summary", std::string(summary)},
+        {"tags", Json::array({std::string(tag)})},
         {"responses",
-         {{"200", {{"description", "Server is ready"}, {"content", json_content("ReadyResponse")}}},
-          {"503",
-           {{"description", "Server is loading or draining"},
-            {"content", json_content("ReadyResponse")}}}}},
+         {{"200", {{"description", std::string(ok_desc)}, {"content", std::move(ok_content)}}}}},
     };
-    paths["/ready"] = {{"get", ready_op}};
-    paths["/ready"]["get"]["operationId"] = "getReady";
-    paths["/readyz"] = {{"get", ready_op}};
-    paths["/readyz"]["get"]["operationId"] = "getReadyz";
+}
 
-    paths["/health"] = {
-        {"get",
-         {{"operationId", "getHealth"},
-          {"summary", "Server health and queue status"},
-          {"tags", Json::array({"Health"})},
-          {"responses",
-           {{"200",
-             {{"description", "Health snapshot"}, {"content", json_content("HealthResponse")}}}}}}},
-    };
-    paths["/openapi.json"] = {
-        {"get",
-         {{"operationId", "getOpenApiSpec"},
-          {"summary", "OpenAPI 3.1.0 specification document"},
-          {"tags", Json::array({"UI & Discovery"})},
-          {"responses",
-           {{"200",
-             {{"description", "OpenAPI 3.1.0 JSON schema"},
-              {"content", {{"application/json", {{"schema", {{"type", "object"}}}}}}}}}}}}},
-    };
-    const Json web_ui_op{
-        {"summary", "Built-in offline chat web UI"},
-        {"tags", Json::array({"UI & Discovery"})},
-        {"parameters", Json::array({lang_query_param()})},
-        {"responses",
-         {{"200",
-           {{"description", "Localized HTML page"},
-            {"content", text_content("text/html; charset=utf-8")}}}}},
-    };
-    paths["/"] = {{"get", web_ui_op}};
-    paths["/"]["get"]["operationId"] = "getWebUi";
-    paths["/index.html"] = {{"get", web_ui_op}};
-    paths["/index.html"]["get"]["operationId"] = "getWebUiIndex";
-    paths["/hud"] = {
-        {"get",
-         {{"operationId", "getHud"},
-          {"summary", "Live telemetry HUD web UI"},
-          {"tags", Json::array({"UI & Discovery"})},
-          {"parameters", Json::array({lang_query_param()})},
-          {"responses",
-           {{"200",
-             {{"description", "Localized HUD HTML page"},
-              {"content", text_content("text/html; charset=utf-8")}}}}}}},
-    };
+Json make_authed_get_op(std::string_view op_id, std::string_view summary, std::string_view tag,
+                        std::string_view ok_desc, Json ok_content, const Json& auth,
+                        std::string_view unauth_desc = "Missing or invalid API key") {
+    Json op = make_get_op(op_id, summary, tag, ok_desc, std::move(ok_content));
+    op["security"] = auth;
+    op["responses"]["401"] = error_response(unauth_desc);
+    return op;
 }
 
 Json make_inference_post_op(std::string_view op_id, std::string_view summary, std::string_view tag,
@@ -594,17 +149,347 @@ Json make_inference_post_op(std::string_view op_id, std::string_view summary, st
     };
 }
 
-Json make_authed_get_op(std::string_view op_id, std::string_view summary, std::string_view tag,
-                        std::string_view ok_desc, Json ok_content, const Json& auth) {
-    return Json{
+Json make_admin_post_op(std::string_view op_id, std::string_view summary,
+                        std::string_view req_schema, bool req_required,
+                        std::string_view resp_schema, const Json& auth) {
+    Json op{
         {"operationId", std::string(op_id)},
         {"summary", std::string(summary)},
-        {"tags", Json::array({std::string(tag)})},
+        {"tags", Json::array({"Admin"})},
         {"security", auth},
         {"responses",
-         {{"200", {{"description", std::string(ok_desc)}, {"content", std::move(ok_content)}}},
-          {"401", error_response("Missing or invalid API key")}}},
+         {{"200", {{"description", "Operation succeeded"}, {"content", json_content(resp_schema)}}},
+          {"400", error_response("Invalid request")},
+          {"401", error_response("Missing or invalid admin API key")},
+          {"403", error_response("Forbidden")}}},
     };
+    if (!req_schema.empty()) op["requestBody"] = json_request_body(req_schema, req_required);
+    return op;
+}
+
+void add_core_schemas(Json& schemas) {
+    const Json health_status = str_enum({"ok", "loading", "draining"});
+    schemas["ErrorDetail"] = obj_schema(
+        {{"message", prim("string")},
+         {"type", prim("string")},
+         {"param", nullable("string")},
+         {"code", {{"type", Json::array({"integer", "string", "null"})}}}},
+        {"message", "type", "param", "code"});
+    schemas["ErrorResponse"] = obj_schema({{"error", schema_ref("ErrorDetail")}}, {"error"});
+    schemas["AnthropicErrorResponse"] = obj_schema(
+        {{"type", str_const("error")},
+         {"error", obj_schema({{"type", prim("string")}, {"message", prim("string")}},
+                              {"type", "message"})}},
+        {"type", "error"});
+    schemas["LivezResponse"] =
+        obj_schema({{"status", prim("string")}, {"alive", prim("boolean")}}, {"status", "alive"});
+    schemas["ReadyResponse"] =
+        obj_schema({{"status", health_status},
+                    {"ready", prim("boolean")},
+                    {"models_ready", prim("integer")}},
+                   {"status", "ready", "models_ready"});
+    schemas["HealthResponse"] =
+        obj_schema({{"status", health_status},
+                    {"ok", prim("boolean")},
+                    {"ready", prim("boolean")},
+                    {"model", prim("string")},
+                    {"waiting", prim("integer")},
+                    {"running", prim("integer")},
+                    {"max_queue", prim("integer")}},
+                   {"status", "ok", "ready", "model", "waiting", "running", "max_queue"});
+    schemas["SamplingDefaults"] = obj_schema({{"temperature", prim("number")},
+                                              {"top_p", prim("number")},
+                                              {"min_p", prim("number")},
+                                              {"presence_penalty", prim("number")},
+                                              {"frequency_penalty", prim("number")},
+                                              {"repeat_penalty", prim("number")},
+                                              {"top_k", nullable("integer")}});
+    schemas["ModelCard"] =
+        obj_schema({{"id", prim("string")},
+                    {"object", str_const("model")},
+                    {"created", prim("integer")},
+                    {"owned_by", prim("string")},
+                    {"state", prim("string")},
+                    {"max_model_len", prim("integer")},
+                    {"input_modalities", array_of(prim("string"))},
+                    {"sampling_defaults", schema_ref("SamplingDefaults")}},
+                   {"id", "object", "created", "owned_by", "state", "max_model_len"});
+    schemas["ModelListResponse"] = obj_schema(
+        {{"object", str_const("list")}, {"data", array_of(schema_ref("ModelCard"))}},
+        {"object", "data"});
+}
+
+void add_openai_schemas(Json& schemas) {
+    const Json top_p_schema{{"type", "number"}, {"exclusiveMinimum", 0.0}, {"maximum", 1.0}};
+    const Json stop_schema{{"type", Json::array({"string", "array", "null"})}};
+    const Json stream_options_schema = obj_schema({{"include_usage", prim("boolean")}});
+    const Json tool_choice_schema{{"type", Json::array({"string", "object"})}};
+
+    schemas["Usage"] = obj_schema(
+        {{"prompt_tokens", prim("integer")},
+         {"completion_tokens", prim("integer")},
+         {"total_tokens", prim("integer")},
+         {"prompt_tokens_details", obj_schema({{"cached_tokens", prim("integer")}})},
+         {"completion_tokens_details", obj_schema({{"reasoning_tokens", prim("integer")}})}},
+        {"prompt_tokens", "completion_tokens", "total_tokens"});
+    schemas["ChatMessage"] = obj_schema(
+        {{"role", str_enum({"developer", "system", "user", "assistant", "tool"})},
+         {"content", {{"type", Json::array({"string", "array", "null"})}}},
+         {"reasoning_content", nullable("string")},
+         {"tool_calls", array_of(prim("object"))},
+         {"tool_call_id", prim("string")}},
+        {"role"});
+    schemas["ChatCompletionRequest"] = obj_schema(
+        {{"model", prim("string")},
+         {"messages", array_of(schema_ref("ChatMessage"))},
+         {"max_tokens", int_min(1)},
+         {"max_completion_tokens", int_min(1)},
+         {"temperature", num_range(0.0, 2.0)},
+         {"top_p", top_p_schema},
+         {"top_k", int_min(-1)},
+         {"min_p", num_range(0.0, 1.0)},
+         {"presence_penalty", num_range(-2.0, 2.0)},
+         {"frequency_penalty", num_range(-2.0, 2.0)},
+         {"repeat_penalty", {{"type", "number"}, {"exclusiveMinimum", 0.0}}},
+         {"repeat_last_n", int_min(-1)},
+         {"logit_bias", prim("object")},
+         {"seed", prim("integer")},
+         {"stop", stop_schema},
+         {"stream", prim("boolean")},
+         {"stream_options", stream_options_schema},
+         {"tools", array_of(prim("object"))},
+         {"tool_choice", tool_choice_schema},
+         {"parallel_tool_calls", prim("boolean")},
+         {"response_format", prim("object")},
+         {"logprobs", prim("boolean")},
+         {"top_logprobs", int_range(0, 20)},
+         {"enable_thinking", prim("boolean")},
+         {"thinking_budget_tokens", int_min(1)},
+         {"reasoning_effort", prim("string")}},
+        {"messages"});
+    schemas["ChatCompletionResponse"] = obj_schema(
+        {{"id", prim("string")},
+         {"object", str_const("chat.completion")},
+         {"created", prim("integer")},
+         {"model", prim("string")},
+         {"choices", array_of(prim("object"))},
+         {"usage", schema_ref("Usage")}},
+        {"id", "object", "created", "model", "choices", "usage"});
+    schemas["CompletionRequest"] = obj_schema(
+        {{"model", prim("string")},
+         {"prompt", {{"type", Json::array({"string", "array"})}}},
+         {"max_tokens", int_min(1)},
+         {"temperature", num_range(0.0, 2.0)},
+         {"top_p", top_p_schema},
+         {"top_k", int_min(-1)},
+         {"min_p", num_range(0.0, 1.0)},
+         {"stop", stop_schema},
+         {"stream", prim("boolean")},
+         {"stream_options", stream_options_schema},
+         {"echo", prim("boolean")},
+         {"suffix", nullable("string")},
+         {"logprobs", {{"type", Json::array({"integer", "null"})}, {"minimum", 0}, {"maximum", 5}}},
+         {"seed", prim("integer")}},
+        {"prompt"});
+    schemas["CompletionResponse"] = obj_schema(
+        {{"id", prim("string")},
+         {"object", str_const("text_completion")},
+         {"created", prim("integer")},
+         {"model", prim("string")},
+         {"choices", array_of(prim("object"))},
+         {"usage", schema_ref("Usage")}},
+        {"id", "object", "created", "model", "choices", "usage"});
+    schemas["ResponsesRequest"] = obj_schema(
+        {{"model", prim("string")},
+         {"input", {{"type", Json::array({"string", "array"})}}},
+         {"instructions", prim("string")},
+         {"max_output_tokens", int_min(1)},
+         {"temperature", num_range(0.0, 2.0)},
+         {"top_p", top_p_schema},
+         {"stream", prim("boolean")},
+         {"tools", array_of(prim("object"))},
+         {"tool_choice", tool_choice_schema},
+         {"reasoning", prim("object")},
+         {"text", prim("object")}},
+        {"input"});
+    schemas["ResponsesObject"] = obj_schema(
+        {{"id", prim("string")},
+         {"object", str_const("response")},
+         {"created_at", prim("integer")},
+         {"status", prim("string")},
+         {"model", prim("string")},
+         {"output", array_of(prim("object"))},
+         {"usage", prim("object")}},
+        {"id", "object", "created_at", "status", "model", "output"});
+}
+
+void add_anthropic_and_telemetry_schemas(Json& schemas) {
+    const Json str_or_arr{{"type", Json::array({"string", "array"})}};
+    schemas["AnthropicMessageRequest"] = obj_schema(
+        {{"model", prim("string")},
+         {"messages", array_of(prim("object"))},
+         {"system", str_or_arr},
+         {"max_tokens", int_min(1)},
+         {"temperature", prim("number")},
+         {"top_p", prim("number")},
+         {"top_k", int_min(-1)},
+         {"stop_sequences", array_of(prim("string"))},
+         {"stream", prim("boolean")},
+         {"tools", array_of(prim("object"))},
+         {"tool_choice", prim("object")},
+         {"thinking", prim("object")}},
+        {"messages", "max_tokens"});
+    schemas["AnthropicMessageResponse"] = obj_schema(
+        {{"id", prim("string")},
+         {"type", str_const("message")},
+         {"role", str_const("assistant")},
+         {"model", prim("string")},
+         {"content", array_of(prim("object"))},
+         {"stop_reason", nullable("string")},
+         {"stop_sequence", nullable("string")},
+         {"usage", prim("object")}},
+        {"id", "type", "role", "model", "content", "usage"});
+    schemas["AnthropicCountTokensRequest"] = obj_schema(
+        {{"model", prim("string")},
+         {"messages", array_of(prim("object"))},
+         {"system", str_or_arr},
+         {"tools", array_of(prim("object"))},
+         {"thinking", prim("object")}},
+        {"messages"});
+    schemas["AnthropicCountTokensResponse"] =
+        obj_schema({{"input_tokens", prim("integer")}}, {"input_tokens"});
+    schemas["LiveStatsResponse"] =
+        obj_schema({{"model", prim("string")},
+                    {"gpu", prim("object")},
+                    {"system", prim("object")},
+                    {"kv", prim("object")},
+                    {"queue", prim("object")},
+                    {"last_request", prim("object")},
+                    {"sampling_defaults", schema_ref("SamplingDefaults")}});
+    schemas["StatsHistoryResponse"] = obj_schema(
+        {{"capacity", prim("integer")},
+         {"interval_s", prim("number")},
+         {"count", prim("integer")},
+         {"samples", array_of(prim("object"))},
+         {"recent_requests", array_of(prim("object"))},
+         {"percentiles", prim("object")},
+         {"minmax", prim("object")},
+         {"error", nullable("string")}},
+        {"capacity", "interval_s", "count", "samples"});
+    schemas["LogEntry"] = obj_schema({{"seq", prim("integer")},
+                                      {"time", prim("string")},
+                                      {"ts_utc", prim("string")},
+                                      {"level", prim("string")},
+                                      {"msg", prim("string")},
+                                      {"request_id", prim("string")},
+                                      {"trace_id", prim("string")},
+                                      {"span_id", prim("string")},
+                                      {"model", prim("string")}});
+    schemas["LogsResponse"] = obj_schema({{"logs", array_of(schema_ref("LogEntry"))}}, {"logs"});
+}
+
+void add_admin_schemas(Json& schemas) {
+    const Json limits_props{
+        {"max_queue", int_range(0, 4096)},
+        {"max_batch", int_min(1)},
+        {"max_connections", int_range(1, 65536)},
+        {"rpm_limit", int_range(0, 10000000)},
+        {"tpm_limit", int_range(0, 1000000000)},
+    };
+    schemas["RuntimeLimits"] = obj_schema(
+        limits_props, {"max_queue", "max_batch", "max_connections", "rpm_limit", "tpm_limit"});
+    schemas["RuntimeLimitsPatch"] = obj_schema(limits_props);
+    schemas["InFlightRequest"] = obj_schema({{"job_id", prim("string")},
+                                             {"request_id", prim("string")},
+                                             {"trace_id", prim("string")},
+                                             {"model", prim("string")},
+                                             {"protocol", prim("string")},
+                                             {"phase", prim("string")},
+                                             {"prompt_tokens", prim("integer")},
+                                             {"reused_tokens", prim("integer")},
+                                             {"prefill_done", prim("integer")},
+                                             {"prefill_total", prim("integer")},
+                                             {"generated_tokens", prim("integer")},
+                                             {"elapsed_s", prim("number")},
+                                             {"queue_wait_s", prim("number")},
+                                             {"tok_s", prim("number")},
+                                             {"cancel_requested", prim("boolean")}});
+    schemas["InFlightRequestsResponse"] =
+        obj_schema({{"requests", array_of(schema_ref("InFlightRequest"))}}, {"requests"});
+    schemas["AdminCancelResponse"] =
+        obj_schema({{"status", prim("string")}, {"id", prim("string")}}, {"status", "id"});
+    schemas["AdminDrainRequest"] =
+        obj_schema({{"wait", prim("boolean")}, {"timeout_s", num_range(0.0, 300.0)}});
+    schemas["AdminDrainResponse"] =
+        obj_schema({{"status", prim("string")},
+                    {"phase", prim("string")},
+                    {"in_flight", prim("integer")},
+                    {"timed_out", prim("boolean")}},
+                   {"status", "phase", "in_flight", "timed_out"});
+    schemas["AdminResumeResponse"] =
+        obj_schema({{"status", prim("string")}, {"phase", prim("string")}}, {"status", "phase"});
+    schemas["AdminCacheFlushRequest"] =
+        obj_schema({{"model", prim("string")}, {"tier", str_enum({"all", "l1", "l2", "l3"})}});
+    schemas["AdminCacheFlushResponse"] =
+        obj_schema({{"status", prim("string")}, {"model", prim("string")}, {"tier", prim("string")}},
+                   {"status", "model", "tier"});
+    schemas["AdminCacheParkRequest"] = obj_schema({{"model", prim("string")}});
+    schemas["AdminCacheParkResponse"] = obj_schema(
+        {{"status", prim("string")}, {"model", prim("string")}, {"parked", prim("integer")}},
+        {"status", "model", "parked"});
+    schemas["AdminModelOpRequest"] = obj_schema({{"model", prim("string")}});
+    schemas["AdminModelOpResponse"] = obj_schema(
+        {{"status", prim("string")}, {"model", prim("string")}, {"state", prim("string")}},
+        {"status", "model", "state"});
+    schemas["AdminLoraLoadRequest"] = obj_schema(
+        {{"model", prim("string")},
+         {"adapter_id", prim("string")},
+         {"path", prim("string")},
+         {"strength", num_range(-10.0, 10.0)}},
+        {"adapter_id", "path"});
+    schemas["AdminLoraUnloadRequest"] =
+        obj_schema({{"model", prim("string")}, {"adapter_id", prim("string")}}, {"adapter_id"});
+    schemas["AdminLoraOpResponse"] = obj_schema(
+        {{"status", prim("string")}, {"model", prim("string")}, {"adapter_id", prim("string")}},
+        {"status", "model", "adapter_id"});
+}
+
+void add_health_and_ui_paths(Json& paths) {
+    paths["/livez"] = {
+        {"get", make_get_op("getLivez", "Liveness probe", "Health", "Server is alive",
+                            json_content("LivezResponse"))},
+    };
+    Json ready_op = make_get_op("getReady", "Readiness probe", "Health", "Server is ready",
+                                json_content("ReadyResponse"));
+    ready_op["responses"]["503"] = {
+        {"description", "Server is loading or draining"},
+        {"content", json_content("ReadyResponse")},
+    };
+    paths["/ready"] = {{"get", ready_op}};
+    ready_op["operationId"] = "getReadyz";
+    paths["/readyz"] = {{"get", std::move(ready_op)}};
+
+    paths["/health"] = {
+        {"get", make_get_op("getHealth", "Server health and queue status", "Health",
+                            "Health snapshot", json_content("HealthResponse"))},
+    };
+    paths["/openapi.json"] = {
+        {"get", make_get_op("getOpenApiSpec", "OpenAPI 3.1.0 specification document",
+                            "UI & Discovery", "OpenAPI 3.1.0 JSON schema",
+                            Json{{"application/json", {{"schema", prim("object")}}}})},
+    };
+    const Json lang_params = Json::array({lang_query_param()});
+    Json web_ui_op = make_get_op("getWebUi", "Built-in offline chat web UI", "UI & Discovery",
+                                 "Localized HTML page", text_content("text/html; charset=utf-8"));
+    web_ui_op["parameters"] = lang_params;
+    paths["/"] = {{"get", web_ui_op}};
+    web_ui_op["operationId"] = "getWebUiIndex";
+    paths["/index.html"] = {{"get", std::move(web_ui_op)}};
+
+    Json hud_op = make_get_op("getHud", "Live telemetry HUD web UI", "UI & Discovery",
+                              "Localized HUD HTML page", text_content("text/html; charset=utf-8"));
+    hud_op["parameters"] = lang_params;
+    paths["/hud"] = {{"get", std::move(hud_op)}};
 }
 
 void add_openai_and_anthropic_paths(Json& paths) {
@@ -618,42 +503,46 @@ void add_openai_and_anthropic_paths(Json& paths) {
     get_model["parameters"] = Json::array({Json{{"name", "model_id"},
                                                 {"in", "path"},
                                                 {"required", true},
-                                                {"schema", {{"type", "string"}}}}});
+                                                {"schema", prim("string")}}});
     get_model["responses"]["404"] = error_response("Model not found");
     paths["/v1/models/{model_id}"] = {{"get", std::move(get_model)}};
 
-    paths["/v1/chat/completions"] = {
-        {"post", make_inference_post_op(
-                     "createChatCompletion", "Create an OpenAI chat completion (JSON or SSE)",
-                     "OpenAI", "ChatCompletionRequest", "ChatCompletionResponse",
-                     "Chat completion response or SSE stream", auth, true, false)},
+    struct InferenceRoute {
+        const char* path;
+        const char* op_id;
+        const char* summary;
+        const char* tag;
+        const char* req_schema;
+        const char* resp_schema;
+        const char* ok_desc;
+        bool sse;
+        bool anthropic;
     };
-    paths["/v1/completions"] = {
-        {"post", make_inference_post_op(
-                     "createCompletion", "Create a legacy text completion (JSON or SSE)", "OpenAI",
-                     "CompletionRequest", "CompletionResponse",
-                     "Text completion response or SSE stream", auth, true, false)},
+    static constexpr InferenceRoute k_routes[] = {
+        {"/v1/chat/completions", "createChatCompletion",
+         "Create an OpenAI chat completion (JSON or SSE)", "OpenAI", "ChatCompletionRequest",
+         "ChatCompletionResponse", "Chat completion response or SSE stream", true, false},
+        {"/v1/completions", "createCompletion", "Create a legacy text completion (JSON or SSE)",
+         "OpenAI", "CompletionRequest", "CompletionResponse",
+         "Text completion response or SSE stream", true, false},
+        {"/v1/responses", "createResponse", "Create an OpenAI Responses API output (JSON or SSE)",
+         "OpenAI", "ResponsesRequest", "ResponsesObject", "Response object or SSE stream", true,
+         false},
+        {"/v1/messages", "createAnthropicMessage",
+         "Create an Anthropic Messages API completion (JSON or SSE)", "Anthropic",
+         "AnthropicMessageRequest", "AnthropicMessageResponse",
+         "Anthropic message response or SSE stream", true, true},
+        {"/v1/messages/count_tokens", "countAnthropicTokens",
+         "Count prompt tokens for an Anthropic Messages payload", "Anthropic",
+         "AnthropicCountTokensRequest", "AnthropicCountTokensResponse", "Prompt token count", false,
+         true},
     };
-    paths["/v1/responses"] = {
-        {"post", make_inference_post_op(
-                     "createResponse", "Create an OpenAI Responses API output (JSON or SSE)",
-                     "OpenAI", "ResponsesRequest", "ResponsesObject",
-                     "Response object or SSE stream", auth, true, false)},
-    };
-    paths["/v1/messages"] = {
-        {"post", make_inference_post_op(
-                     "createAnthropicMessage",
-                     "Create an Anthropic Messages API completion (JSON or SSE)", "Anthropic",
-                     "AnthropicMessageRequest", "AnthropicMessageResponse",
-                     "Anthropic message response or SSE stream", auth, true, true)},
-    };
-    paths["/v1/messages/count_tokens"] = {
-        {"post", make_inference_post_op(
-                     "countAnthropicTokens",
-                     "Count prompt tokens for an Anthropic Messages payload", "Anthropic",
-                     "AnthropicCountTokensRequest", "AnthropicCountTokensResponse",
-                     "Prompt token count", auth, false, true)},
-    };
+    for (const InferenceRoute& r : k_routes) {
+        paths[r.path] = {
+            {"post", make_inference_post_op(r.op_id, r.summary, r.tag, r.req_schema, r.resp_schema,
+                                            r.ok_desc, auth, r.sse, r.anthropic)},
+        };
+    }
 }
 
 void add_telemetry_paths(Json& paths) {
@@ -682,146 +571,90 @@ void add_telemetry_paths(Json& paths) {
     };
 }
 
-Json make_admin_post_op(std::string_view op_id, std::string_view summary,
-                        std::string_view req_schema, bool req_required,
-                        std::string_view resp_schema, const Json& auth) {
-    Json op{
-        {"operationId", std::string(op_id)},
-        {"summary", std::string(summary)},
-        {"tags", Json::array({"Admin"})},
-        {"security", auth},
-        {"responses",
-         {{"200", {{"description", "Operation succeeded"}, {"content", json_content(resp_schema)}}},
-          {"400", error_response("Invalid request")},
-          {"401", error_response("Missing or invalid admin API key")},
-          {"403", error_response("Forbidden")}}},
-    };
-    if (!req_schema.empty()) op["requestBody"] = json_request_body(req_schema, req_required);
-    return op;
-}
-
 void add_admin_paths(Json& paths) {
     const Json auth = admin_auth_security();
-    paths["/admin"] = {
-        {"get",
-         {{"operationId", "getAdminUi"},
-          {"summary", "Admin control console web UI (isolated --admin-port listener)"},
-          {"tags", Json::array({"Admin"})},
-          {"parameters", Json::array({lang_query_param()})},
-          {"responses",
-           {{"200",
-             {{"description", "Localized admin HTML page"},
-              {"content", text_content("text/html; charset=utf-8")}}}}}}},
-    };
-    paths["/admin/events"] = {
-        {"get",
-         {{"operationId", "streamAdminEvents"},
-          {"summary", "Server-Sent Events stream of telemetry samples and logs"},
-          {"tags", Json::array({"Admin"})},
-          {"security", auth},
-          {"parameters",
-           Json::array({Json{{"name", "n"},
-                             {"in", "query"},
-                             {"required", false},
-                             {"schema", {{"type", "integer"}, {"minimum", 1}, {"maximum", 10000}}}}})},
-          {"responses",
-           {{"200",
-             {{"description", "Admin SSE stream"},
-              {"content", text_content("text/event-stream")}}},
-            {"401", error_response("Missing or invalid admin API key")},
-            {"503", error_response("Max admin SSE subscribers reached")}}}}},
-    };
+    static constexpr std::string_view k_admin_unauth = "Missing or invalid admin API key";
+
+    Json admin_ui = make_get_op("getAdminUi",
+                                "Admin control console web UI (isolated --admin-port listener)",
+                                "Admin", "Localized admin HTML page",
+                                text_content("text/html; charset=utf-8"));
+    admin_ui["parameters"] = Json::array({lang_query_param()});
+    paths["/admin"] = {{"get", std::move(admin_ui)}};
+
+    Json events_op = make_authed_get_op(
+        "streamAdminEvents", "Server-Sent Events stream of telemetry samples and logs", "Admin",
+        "Admin SSE stream", text_content("text/event-stream"), auth, k_admin_unauth);
+    events_op["parameters"] = Json::array({Json{{"name", "n"},
+                                                {"in", "query"},
+                                                {"required", false},
+                                                {"schema", int_range(1, 10000)}}});
+    events_op["responses"]["503"] = error_response("Max admin SSE subscribers reached");
+    paths["/admin/events"] = {{"get", std::move(events_op)}};
+
     paths["/admin/requests"] = {
-        {"get",
-         {{"operationId", "listInFlightRequests"},
-          {"summary", "List active in-flight inference requests"},
-          {"tags", Json::array({"Admin"})},
-          {"security", auth},
-          {"responses",
-           {{"200",
-             {{"description", "In-flight requests"},
-              {"content", json_content("InFlightRequestsResponse")}}},
-            {"401", error_response("Missing or invalid admin API key")}}}}},
+        {"get", make_authed_get_op("listInFlightRequests", "List active in-flight inference requests",
+                                   "Admin", "In-flight requests",
+                                   json_content("InFlightRequestsResponse"), auth, k_admin_unauth)},
     };
-    paths["/admin/requests/{request_id}/cancel"] = {
-        {"post",
-         {{"operationId", "cancelRequest"},
-          {"summary", "Cancel an in-flight inference request"},
-          {"tags", Json::array({"Admin"})},
-          {"security", auth},
-          {"parameters",
-           Json::array({Json{{"name", "request_id"},
-                             {"in", "path"},
-                             {"required", true},
-                             {"schema", {{"type", "string"}}}}})},
-          {"responses",
-           {{"200",
-             {{"description", "Request cancelled"},
-              {"content", json_content("AdminCancelResponse")}}},
-            {"401", error_response("Missing or invalid admin API key")},
-            {"404", error_response("Request not found")}}}}},
+
+    Json cancel_op = make_admin_post_op("cancelRequest", "Cancel an in-flight inference request",
+                                        {}, false, "AdminCancelResponse", auth);
+    cancel_op["parameters"] = Json::array({Json{{"name", "request_id"},
+                                                {"in", "path"},
+                                                {"required", true},
+                                                {"schema", prim("string")}}});
+    cancel_op["responses"]["200"]["description"] = "Request cancelled";
+    cancel_op["responses"]["404"] = error_response("Request not found");
+    paths["/admin/requests/{request_id}/cancel"] = {{"post", std::move(cancel_op)}};
+
+    struct AdminPostRoute {
+        const char* path;
+        const char* op_id;
+        const char* summary;
+        const char* req_schema;
+        bool req_required;
+        const char* resp_schema;
     };
-    paths["/admin/drain"] = {
-        {"post", make_admin_post_op("adminDrain", "Enter graceful draining mode",
-                                    "AdminDrainRequest", false, "AdminDrainResponse", auth)},
+    static constexpr AdminPostRoute k_admin_posts[] = {
+        {"/admin/drain", "adminDrain", "Enter graceful draining mode", "AdminDrainRequest", false,
+         "AdminDrainResponse"},
+        {"/admin/resume", "adminResume", "Resume serving from draining mode", "", false,
+         "AdminResumeResponse"},
+        {"/admin/cache/flush", "adminCacheFlush", "Flush KV caches by model and tier",
+         "AdminCacheFlushRequest", false, "AdminCacheFlushResponse"},
+        {"/admin/cache/park", "adminCachePark", "Force-park live KV caches to host/disk",
+         "AdminCacheParkRequest", false, "AdminCacheParkResponse"},
+        {"/admin/models/load", "adminModelLoad", "Load a configured model", "AdminModelOpRequest",
+         false, "AdminModelOpResponse"},
+        {"/admin/models/unload", "adminModelUnload", "Unload a model", "AdminModelOpRequest", false,
+         "AdminModelOpResponse"},
+        {"/admin/models/sleep", "adminModelSleep", "Park model weights from VRAM to RAM",
+         "AdminModelOpRequest", false, "AdminModelOpResponse"},
+        {"/admin/models/wake", "adminModelWake", "Restore parked model weights to VRAM",
+         "AdminModelOpRequest", false, "AdminModelOpResponse"},
+        {"/admin/lora/load", "adminLoraLoad", "Load and fold a LoRA adapter from --lora-dir",
+         "AdminLoraLoadRequest", true, "AdminLoraOpResponse"},
+        {"/admin/lora/unload", "adminLoraUnload", "Unload a folded LoRA adapter",
+         "AdminLoraUnloadRequest", true, "AdminLoraOpResponse"},
     };
-    paths["/admin/resume"] = {
-        {"post", make_admin_post_op("adminResume", "Resume serving from draining mode", {}, false,
-                                    "AdminResumeResponse", auth)},
-    };
+    for (const AdminPostRoute& r : k_admin_posts) {
+        paths[r.path] = {
+            {"post", make_admin_post_op(r.op_id, r.summary, r.req_schema, r.req_required,
+                                        r.resp_schema, auth)},
+        };
+    }
     paths["/admin/resume"]["post"]["responses"]["409"] =
         error_response("Server is not in draining phase");
-    paths["/admin/cache/flush"] = {
-        {"post", make_admin_post_op("adminCacheFlush", "Flush KV caches by model and tier",
-                                    "AdminCacheFlushRequest", false, "AdminCacheFlushResponse",
-                                    auth)},
-    };
-    paths["/admin/cache/park"] = {
-        {"post", make_admin_post_op("adminCachePark", "Force-park live KV caches to host/disk",
-                                    "AdminCacheParkRequest", false, "AdminCacheParkResponse",
-                                    auth)},
-    };
-    paths["/admin/models/load"] = {
-        {"post", make_admin_post_op("adminModelLoad", "Load a configured model",
-                                    "AdminModelOpRequest", false, "AdminModelOpResponse", auth)},
-    };
-    paths["/admin/models/unload"] = {
-        {"post", make_admin_post_op("adminModelUnload", "Unload a model", "AdminModelOpRequest",
-                                    false, "AdminModelOpResponse", auth)},
-    };
-    paths["/admin/models/sleep"] = {
-        {"post", make_admin_post_op("adminModelSleep", "Park model weights from VRAM to RAM",
-                                    "AdminModelOpRequest", false, "AdminModelOpResponse", auth)},
-    };
-    paths["/admin/models/wake"] = {
-        {"post", make_admin_post_op("adminModelWake", "Restore parked model weights to VRAM",
-                                    "AdminModelOpRequest", false, "AdminModelOpResponse", auth)},
-    };
-    paths["/admin/lora/load"] = {
-        {"post", make_admin_post_op("adminLoraLoad", "Load and fold a LoRA adapter from --lora-dir",
-                                    "AdminLoraLoadRequest", true, "AdminLoraOpResponse", auth)},
-    };
-    paths["/admin/lora/unload"] = {
-        {"post", make_admin_post_op("adminLoraUnload", "Unload a folded LoRA adapter",
-                                    "AdminLoraUnloadRequest", true, "AdminLoraOpResponse", auth)},
-    };
+
     paths["/admin/limits"] = {
-        {"get",
-         {{"operationId", "getAdminLimits"},
-          {"summary", "Get live runtime concurrency and rate limits"},
-          {"tags", Json::array({"Admin"})},
-          {"security", auth},
-          {"responses",
-           {{"200",
-             {{"description", "Current runtime limits"},
-              {"content", json_content("RuntimeLimits")}}},
-            {"401", error_response("Missing or invalid admin API key")}}}}},
+        {"get", make_authed_get_op("getAdminLimits", "Get live runtime concurrency and rate limits",
+                                   "Admin", "Current runtime limits", json_content("RuntimeLimits"),
+                                   auth, k_admin_unauth)},
         {"patch", make_admin_post_op("patchAdminLimits", "Update live runtime limits",
                                      "RuntimeLimitsPatch", true, "RuntimeLimits", auth)},
     };
 }
-
-}  // namespace
 
 Json build_openapi_spec() {
     Json schemas = Json::object();
@@ -874,6 +707,8 @@ Json build_openapi_spec() {
           {"schemas", std::move(schemas)}}},
     };
 }
+
+}  // namespace
 
 const std::string& openapi_spec_json() {
     static const std::string k_cached = dump(build_openapi_spec());
