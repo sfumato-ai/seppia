@@ -83,6 +83,7 @@ void test_registered_model_family_contracts() {
             SEPPIA_TEST_EQ(cfg.q_heads % cfg.kv_heads, 0);
             SEPPIA_TEST_CHECK(fam.caps.max_verify_nodes >= 2 && fam.caps.max_verify_nodes <= 16);
             SEPPIA_TEST_CHECK(fam.caps.supports_vision_resident);
+            if (cfg.has_mtp) SEPPIA_TEST_CHECK(cfg.max_mtp_depth >= 3);
             if (fam.id == models::ArchFamily::nemochonk) {
                 SEPPIA_TEST_EQ(cfg.max_mtp_depth, 6);
                 SEPPIA_TEST_EQ(fam.caps.max_verify_nodes, 8);

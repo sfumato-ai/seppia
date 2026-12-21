@@ -227,6 +227,7 @@ struct ModelConfig {
             .rope_kind = RopeKind::alibi_rel,
             .has_vision = true,
             .has_mtp = true,
+            .max_mtp_depth = 3,
         };
     }
 

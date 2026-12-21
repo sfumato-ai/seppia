@@ -971,8 +971,12 @@ draft::AutoSpecPlan plan_auto_spec(const ResolvedOptions& resolved, const gpu::M
             dflash_block_size = dcfg.block_size;
             const std::size_t free_above_floor =
                 ctx.vram_headroom_bytes > 0 ? ctx.vram_headroom_bytes : ctx.avail_vram_bytes;
-            const int full_cap = dflash2::default_full_ring_cap(
-                free_above_floor, dcfg.full_attention_ring_bytes_per_token(), ctx.draft_ctx_tokens);
+            const int full_cap =
+                dcfg.has_full_attention_layer()
+                    ? dflash2::default_full_ring_cap(free_above_floor,
+                                                     dcfg.full_attention_ring_bytes_per_token(),
+                                                     ctx.draft_ctx_tokens)
+                    : 0;
             const std::size_t base_i8_no_cb = dflash2::estimate_dflash2_vram_bytes(
                 dcfg, weights::DenseFormat::int8, ctx.draft_ctx_tokens, true, full_cap);
             const std::size_t cb_i8_bytes =

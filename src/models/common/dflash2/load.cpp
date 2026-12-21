@@ -558,8 +558,11 @@ DFlash2::DFlash2(const draft::Settings& settings, const gpu::Facts& facts, bool 
     const std::size_t avail_vram_bytes = vram::usable_bytes(-1, 0, 0);
     const std::size_t free_above_floor =
         avail_vram_bytes > vram_reserve_bytes_ ? (avail_vram_bytes - vram_reserve_bytes_) : 0;
-    full_ring_cap_ = default_full_ring_cap(
-        free_above_floor, cfg_.full_attention_ring_bytes_per_token(), max_ctx_tokens);
+    full_ring_cap_ =
+        cfg_.has_full_attention_layer()
+            ? default_full_ring_cap(free_above_floor, cfg_.full_attention_ring_bytes_per_token(),
+                                    max_ctx_tokens)
+            : 0;
     if (full_ring_cap_ > 0 && cfg_.has_full_attention_layer() && max_ctx_tokens > full_ring_cap_) {
         perf::state().note("dflash2_full_ring_capped",
                            "sized full-attention drafter ring to fit free VRAM above floor");

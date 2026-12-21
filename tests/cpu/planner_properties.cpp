@@ -1,7 +1,7 @@
 #include "engine/options.h"
 #include "engine/plan.h"
 #include "models/common/dflash2_config.h"
-#include "models/common/elastic_vmm.h"
+#include "models/common/elastic_vmm_host.h"
 #include "models/common/spec/auto_budget.h"
 #include "models/common/spec/policy.h"
 #include "plan_fixtures.h"
@@ -219,10 +219,13 @@ void audit_elastic_full_spread_and_post_1m_residency(AuditReport& r) {
             if (mp.is_feasible && !mp.has_spilled_experts) {
                 const int el = count_elastic_layers(mp, q4.fp);
                 if (el > 0) {
+                    const auto pj = nlohmann::json::parse(gpu::format_plan(mp, true));
+                    const bool json_match = pj.at("elastic_layers").get<int>() == el &&
+                                            pj.at("expert_layers").size() == mp.expert_layers.size();
                     std::ostringstream os;
                     os << "Qwen4 " << vram_gib << "G kv=" << kv::name_of(fmt)
-                       << " elastic_layers=" << el << "/40";
-                    b_spread.record(el == 40, os.str());
+                       << " elastic_layers=" << el << "/40 json_match=" << json_match;
+                    b_spread.record(el == 40 && json_match, os.str());
 
                     const auto& kvf = q4.fp.kv_by_format[static_cast<std::size_t>(fmt)];
                     const std::size_t full_kv_bytes =

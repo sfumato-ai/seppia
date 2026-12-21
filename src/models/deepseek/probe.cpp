@@ -227,6 +227,7 @@ void parse_json(const JsonProbeView& view, ModelConfig& cfg) {
     cfg.num_nextn_predict_layers =
         json_int(text, "num_nextn_predict_layers", cfg.num_nextn_predict_layers);
     cfg.has_mtp = cfg.num_nextn_predict_layers > 0;
+    cfg.max_mtp_depth = cfg.has_mtp ? std::max(3, cfg.num_nextn_predict_layers) : 0;
     cfg.indexer_q_heads = json_int(text, "index_n_heads",
                                    json_int(text, "indexer_n_heads", cfg.indexer_q_heads));
     cfg.indexer_head_dim = json_int(text, "index_head_dim",
@@ -280,6 +281,7 @@ void parse_gguf(const gguf::File& file, std::string_view pfx, ModelConfig& cfg) 
     const int nextn = gguf_int(file, pfx, "nextn_predict_layers", default_nextn);
     cfg.num_nextn_predict_layers = nextn;
     cfg.has_mtp = nextn > 0;
+    cfg.max_mtp_depth = cfg.has_mtp ? std::max(3, nextn) : 0;
     cfg.head_dim = gguf_int(file, pfx, "attention.kv_lora_rank",
                             gguf_int(file, pfx, "attention.key_length", cfg.head_dim));
     cfg.rotary_dim = gguf_int(file, pfx, "rope.dimension_count", cfg.rotary_dim);

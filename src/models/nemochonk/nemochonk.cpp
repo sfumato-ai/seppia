@@ -155,11 +155,6 @@ NemochonkRuntime::~NemochonkRuntime() noexcept {
     }
 }
 
-draft::Kind NemochonkRuntime::drafter_kind_for_path(const std::filesystem::path& path) const {
-    if (dflash2::is_dflash2_checkpoint(path)) return draft::Kind::dflash2;
-    return is_nemochonk_mtp_checkpoint(path) ? draft::Kind::hybrid : draft::Kind::none;
-}
-
 std::size_t NemochonkRuntime::kv_bytes_for(int ctx_tokens) const noexcept {
     const ArchConfig& arch = weights_->arch;
     const KvLayerBytes lb = single_layer_kv_bytes(state_->kv_fmt, ctx_tokens, model_);

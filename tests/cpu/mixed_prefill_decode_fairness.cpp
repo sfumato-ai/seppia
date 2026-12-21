@@ -185,12 +185,8 @@ class FairnessMockRuntime final : public models::ModelRuntime {
         prefill_chunks_executed_ += 1;
         if (active_decodes_.load(std::memory_order_acquire) > 0) {
             prefill_tokens_since_decode_ += n;
-            ++prefill_chunks_since_decode_;
-            ++overlap_prefill_chunks_;
             max_prefill_tokens_between_decodes_ =
                 std::max(max_prefill_tokens_between_decodes_, prefill_tokens_since_decode_);
-            max_prefill_chunks_between_decodes_ =
-                std::max(max_prefill_chunks_between_decodes_, prefill_chunks_since_decode_);
         }
         return models::PrefillResult{
             .last_logits_dev = req.wants_logits ? &dummy_logit_ : nullptr,
@@ -236,7 +232,6 @@ class FairnessMockRuntime final : public models::ModelRuntime {
         clock_us_.fetch_add(15000, std::memory_order_acq_rel);
         ++decode_steps_executed_;
         prefill_tokens_since_decode_ = 0;
-        prefill_chunks_since_decode_ = 0;
         return models::BatchResult{
             .sampled_tokens = sampled_out_,
             .slot_accepted_tokens = accepted_out_,
@@ -264,10 +259,6 @@ class FairnessMockRuntime final : public models::ModelRuntime {
         std::lock_guard lk(mu_);
         return max_prefill_tokens_between_decodes_;
     }
-    int max_prefill_chunks_between_decodes() const {
-        std::lock_guard lk(mu_);
-        return max_prefill_chunks_between_decodes_;
-    }
     int decode_steps_executed() const {
         std::lock_guard lk(mu_);
         return decode_steps_executed_;
@@ -275,10 +266,6 @@ class FairnessMockRuntime final : public models::ModelRuntime {
     int prefill_chunks_executed() const {
         std::lock_guard lk(mu_);
         return prefill_chunks_executed_;
-    }
-    int overlap_prefill_chunks() const {
-        std::lock_guard lk(mu_);
-        return overlap_prefill_chunks_;
     }
 
   private:
@@ -298,12 +285,9 @@ class FairnessMockRuntime final : public models::ModelRuntime {
     std::vector<int32_t> accepted_out_;
     std::vector<models::SlotError> errors_out_;
     int prefill_chunks_executed_ = 0;
-    int overlap_prefill_chunks_ = 0;
     int decode_steps_executed_ = 0;
     int prefill_tokens_since_decode_ = 0;
-    int prefill_chunks_since_decode_ = 0;
     int max_prefill_tokens_between_decodes_ = 0;
-    int max_prefill_chunks_between_decodes_ = 0;
     float dummy_logit_ = 1.0f;
 };
 

@@ -1,7 +1,6 @@
 #include "core/math.h"
 #include "engine/loop.h"
 #include "engine/plan.h"
-#include "models/common/elastic_vmm.h"
 #include "models/common/elastic_vmm_host.h"
 #include "models/common/footprint.h"
 #include "seppia/gpu.h"

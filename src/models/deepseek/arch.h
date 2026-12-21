@@ -148,6 +148,7 @@ constexpr ModelConfig default_config() noexcept {
         .router_score = RouterScore::softplus_sqrt,
         .has_vision = true,
         .has_mtp = true,
+        .max_mtp_depth = k_mtp_layers,
     };
 }
 

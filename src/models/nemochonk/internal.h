@@ -528,7 +528,6 @@ class NemochonkRuntime final : public ModelRuntime {
     draft::Kind default_drafter_kind() const noexcept override {
         return has_native_mtp() ? draft::Kind::mtp : draft::Kind::none;
     }
-    draft::Kind drafter_kind_for_path(const std::filesystem::path& path) const override;
     int vocab_size() const noexcept override { return model_.vocab_size; }
     int max_ctx_tokens() const noexcept override { return state_->max_ctx; }
     kv::Format kv_format() const noexcept override { return state_->kv_fmt; }

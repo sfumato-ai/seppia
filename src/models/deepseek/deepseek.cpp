@@ -77,7 +77,34 @@ DeepSeekRuntime::DeepSeekRuntime(const RuntimeConfig& cfg, edit::Plan edit_plan)
     batch_sampler_.init(weights_->cfg.vocab_size, 1, 8);
 
     uint64_t h = 14695981039346656037ULL;
-    h = math::fnv1a64(&weights_->cfg, sizeof(weights_->cfg), h);
+    const ModelConfig& mc = weights_->cfg;
+    const auto mix_i = [&](int v) noexcept {
+        h = math::hash_combine(h, static_cast<uint64_t>(static_cast<uint32_t>(v)));
+    };
+    mix_i(mc.num_layers);
+    mix_i(mc.hidden);
+    mix_i(mc.vocab_size);
+    mix_i(mc.experts);
+    mix_i(mc.top_k);
+    mix_i(mc.q_heads);
+    mix_i(mc.kv_heads);
+    mix_i(mc.head_dim);
+    mix_i(mc.inter_size);
+    mix_i(mc.shared_inter_size);
+    mix_i(mc.q_lora_rank);
+    mix_i(mc.o_lora_rank);
+    mix_i(mc.o_groups);
+    mix_i(mc.kv_lora_rank);
+    mix_i(mc.qk_rope_head_dim);
+    mix_i(mc.rotary_dim);
+    mix_i(mc.hc_count);
+    mix_i(mc.ple_layer_idx);
+    mix_i(mc.ple_embed_dim);
+    mix_i(mc.num_nextn_predict_layers);
+    mix_i(mc.kv_bytes_per_token_fp8);
+    mix_i(mc.kv_bytes_per_token_fp16);
+    mix_i(mc.has_vision ? 1 : 0);
+    mix_i(mc.has_mtp ? 1 : 0);
     h = math::fnv1a64(os::path_utf8(cfg_.model_path), h);
     for (const auto& extra : cfg_.extra_weights) {
         h = math::fnv1a64(os::path_utf8(extra), h);
