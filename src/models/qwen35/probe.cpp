@@ -100,10 +100,10 @@ void parse_gguf(const gguf::File& file, std::string_view pfx, ModelConfig& cfg) 
 }
 
 constexpr std::size_t estimate_graph_overhead_bytes(int num_layers, bool enable_spec) noexcept {
-    constexpr std::size_t k_base_graph_bytes = std::size_t{32} << 20;
+    constexpr std::size_t k_base_graph_bytes = std::size_t{48} << 20;
     if (!enable_spec || num_layers <= 0) return k_base_graph_bytes;
     return std::max(k_base_graph_bytes,
-                    static_cast<std::size_t>(num_layers) * (std::size_t{2} << 20));
+                    static_cast<std::size_t>(num_layers) * (std::size_t{3} << 20));
 }
 
 constexpr std::size_t estimate_prefill_scratch_bytes(int chunk_tokens, int hidden_dim) noexcept {

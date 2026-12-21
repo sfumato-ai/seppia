@@ -64,8 +64,9 @@ void Qwen35Runtime::warm_batch_graphs(std::span<const int> slot_buckets,
     if (!graphs_enabled_ || !state_->batch_pool_initialized) return;
 
     constexpr std::size_t k_min_free_bytes = std::size_t{256} << 20;
+    constexpr std::size_t k_post_warm_runtime_slack_bytes = std::size_t{64} << 20;
     const std::size_t solo_stop_floor = std::max(vram_floor_bytes, k_min_free_bytes);
-    std::size_t batch_stop_floor = solo_stop_floor;
+    std::size_t batch_stop_floor = vram::sat_add(solo_stop_floor, k_post_warm_runtime_slack_bytes);
     if (state_->kv_vmm && !batch_spec().has_offloaded_experts &&
         weights_->moe_cache.has_planes() && state_->mapped_kv_pages < state_->max_kv_pages &&
         state_->num_full > 0) {
@@ -88,7 +89,7 @@ void Qwen35Runtime::warm_batch_graphs(std::span<const int> slot_buckets,
             static_cast<std::size_t>(state_->num_full) *
             (plane_grow(pb.k) + plane_grow(pb.v) + plane_grow(pb.aux));
         batch_stop_floor = vram::sat_add(
-            solo_stop_floor, vram::sat_add(steady_delta, gpu::k_kv_grow_headroom_bytes));
+            batch_stop_floor, vram::sat_add(steady_delta, gpu::k_kv_grow_headroom_bytes));
     }
     auto has_headroom = [&](bool is_optional_batch) -> bool {
         std::size_t free_bytes = 0;

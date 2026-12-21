@@ -2658,7 +2658,7 @@ void test_489_qwen35_finalize_reserve_vmm_graph_and_resident_pool_parity() {
     const gpu::ModelFootprint fp = models::probe_footprint(det, pin);
 
     SEPPIA_TEST_CHECK(fp.prefill_peak_bytes >= 192 * k_mib);
-    SEPPIA_TEST_CHECK(fp.graph_overhead_bytes >= 80 * k_mib);
+    SEPPIA_TEST_CHECK(fp.graph_overhead_bytes >= 120 * k_mib);
     SEPPIA_TEST_EQ(
         fp.bytes_per_checkpoint,
         models::qwen35::estimate_slot_state_bytes(cfg, kv::Format::fp8, 1) - sizeof(int32_t));
@@ -2689,7 +2689,7 @@ void test_489_qwen35_finalize_reserve_vmm_graph_and_resident_pool_parity() {
     no_graphs.use_cuda_graphs = false;
     const std::size_t non_pf_no_graphs =
         models::qwen35::estimate_non_prefill_reserve_bytes(no_graphs);
-    SEPPIA_TEST_EQ(non_pf_grow - non_pf_no_graphs, 80 * k_mib);
+    SEPPIA_TEST_EQ(non_pf_grow - non_pf_no_graphs, 120 * k_mib);
 
     models::qwen35::FinalizeReserveInput measured = base;
     measured.measured_decode_scratch_bytes = 96 * k_mib;
