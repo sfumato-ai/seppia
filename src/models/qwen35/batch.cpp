@@ -74,20 +74,11 @@ void Qwen35Runtime::warm_batch_graphs(std::span<const int> slot_buckets,
         const int steady_target_pages = std::min(
             state_->max_kv_pages,
             state_->mapped_kv_pages + math::ceil_div(gpu::k_kv_grow_steady_tokens, page_tokens));
-        const KvPlaneBytes pb = layer_kv_bytes(state_->kv_fmt, page_tokens, model_);
-        const auto plane_grow = [&](std::size_t stride) noexcept -> std::size_t {
-            if (stride == 0) return 0;
-            const std::size_t cur_mapped = math::align_up(
-                static_cast<std::size_t>(std::max(1, state_->mapped_kv_pages)) * stride,
-                k_kv_vmm_granularity_bytes);
-            const std::size_t tgt_mapped = math::align_up(
-                static_cast<std::size_t>(steady_target_pages) * stride,
-                k_kv_vmm_granularity_bytes);
-            return vram::sat_sub(tgt_mapped, cur_mapped);
-        };
-        const std::size_t steady_delta =
-            static_cast<std::size_t>(state_->num_full) *
-            (plane_grow(pb.k) + plane_grow(pb.v) + plane_grow(pb.aux));
+        const std::size_t steady_delta = vram::sat_sub(
+            kv_vmm_mapped_bytes(state_->kv_fmt, steady_target_pages, model_,
+                                k_kv_vmm_granularity_bytes),
+            kv_vmm_mapped_bytes(state_->kv_fmt, std::max(1, state_->mapped_kv_pages), model_,
+                                k_kv_vmm_granularity_bytes));
         batch_stop_floor = vram::sat_add(
             batch_stop_floor, vram::sat_add(steady_delta, gpu::k_kv_grow_headroom_bytes));
     }

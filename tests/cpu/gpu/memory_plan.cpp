@@ -2770,6 +2770,16 @@ void test_489_qwen35_finalize_reserve_vmm_graph_and_resident_pool_parity() {
     SEPPIA_TEST_CHECK(res_spilled.pool.max_slots >= res_default.pool.max_slots);
     SEPPIA_TEST_CHECK(res_spilled.pool.max_spec_verify_rows >=
                       res_default.pool.max_spec_verify_rows);
+
+    plan::PoolPlanInput p_explicit = p_res;
+    p_explicit.requested_max_batch_slots = 4;
+    const plan::PoolPlanResult res_explicit = plan::pool(p_explicit);
+    plan::PoolPlanInput p_explicit_spilled = p_explicit;
+    p_explicit_spilled.spec.has_offloaded_experts = true;
+    const plan::PoolPlanResult res_explicit_spilled = plan::pool(p_explicit_spilled);
+    SEPPIA_TEST_EQ(res_explicit.pool.max_slots, res_explicit_spilled.pool.max_slots);
+    SEPPIA_TEST_EQ(res_explicit.pool.max_spec_verify_rows,
+                   res_explicit_spilled.pool.max_spec_verify_rows);
 }
 
 }  // namespace

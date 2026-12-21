@@ -74,6 +74,102 @@ void drain_prefill_tok_ring(State& st) {
     st.prefill_tok_ring_slot = 0;
 }
 
+struct FixedArenaLayout {
+    kernels::dense::WorkspaceBytes router_ws{};
+    kernels::moe::WorkspaceBytes moe_ws{};
+    std::size_t off_in = 0;
+    std::size_t off_out = 0;
+    std::size_t off_logits = 0;
+    std::size_t off_final_h = 0;
+    std::size_t emb_stage_bytes = 0;
+    std::size_t off_emb_stage = 0;
+    std::size_t off_bt = 0;
+    std::size_t off_slots = 0;
+    std::size_t off_trees = 0;
+    std::size_t off_tree_spec = 0;
+    std::size_t off_flush_tree_commit = 0;
+    std::size_t off_flush_slots = 0;
+    std::size_t off_flush_acc = 0;
+    std::size_t off_flush_commits = 0;
+    std::size_t off_gdn_cnt = 0;
+    std::size_t off_r_ws = 0;
+    std::size_t off_r_cnt = 0;
+    std::size_t off_m_ws = 0;
+    std::size_t off_m_cnt = 0;
+    std::size_t off_topk_ids = 0;
+    std::size_t off_topk_vals = 0;
+    std::size_t total_bytes = 0;
+};
+
+FixedArenaLayout plan_fixed_arena(const ModelConfig& model, const RuntimeConfig& cfg,
+                                  bool embed_on_host, int rows, int max_slots,
+                                  int max_pages_per_slot, bool include_pool_tables) noexcept {
+    FixedArenaLayout out{};
+    const int v_heads = model.gdn_v_heads > 0 ? model.gdn_v_heads : k_gdn_v_heads;
+    const kernels::moe::Shape mshape = nn::moe_shape(model);
+    out.router_ws = kernels::dense::workspace_bytes(
+        cfg.facts, cfg.profile.precision.paths, kernels::dense::k_max_batch_decode_m,
+        mshape.experts);
+    const int moe_ws_rows = std::max(rows, k_max_step_rows);
+    out.moe_ws = kernels::moe::workspace_bytes(
+        nn::moe_policy(cfg.facts, cfg.profile.precision.paths), moe_ws_rows, 0, mshape);
+    out.moe_ws.scratch_bytes =
+        std::max(out.moe_ws.scratch_bytes,
+                 kernels::moe::nvfp4_bf16tc_scratch_bytes(moe_ws_rows, mshape));
+
+    Bump fb = Bump::measure();
+    out.off_in = model::bump_offset(fb, sizeof(StepInDev), k_align);
+    out.off_out = model::bump_offset(fb, sizeof(StepOutDev), k_align);
+    if (include_pool_tables) {
+        out.off_logits =
+            model::bump_offset(fb, static_cast<std::size_t>(rows) *
+                                       static_cast<std::size_t>(model.vocab_size) * sizeof(float),
+                               k_align);
+    }
+    out.off_final_h =
+        model::bump_offset(fb, static_cast<std::size_t>(rows) *
+                                   static_cast<std::size_t>(model.hidden) * sizeof(__nv_bfloat16),
+                           k_align);
+    out.emb_stage_bytes =
+        embed_on_host ? (static_cast<std::size_t>(rows) * static_cast<std::size_t>(model.hidden) *
+                         sizeof(__nv_bfloat16))
+                      : 0u;
+    out.off_emb_stage =
+        out.emb_stage_bytes > 0 ? model::bump_offset(fb, out.emb_stage_bytes, k_align) : 0u;
+    if (include_pool_tables) {
+        out.off_bt = model::bump_offset(
+            fb, static_cast<std::size_t>(max_slots) *
+                    static_cast<std::size_t>(max_pages_per_slot) * sizeof(int32_t),
+            k_align);
+    }
+    out.off_slots = model::bump_offset(
+        fb, static_cast<std::size_t>(k_max_active_slots) * sizeof(kernels::SlotInput), k_align);
+    out.off_trees = model::bump_offset(
+        fb, static_cast<std::size_t>(k_max_active_slots) * sizeof(kernels::TreeSpec), k_align);
+    out.off_tree_spec = model::bump_offset(fb, sizeof(kernels::TreeSpec), k_align);
+    out.off_flush_tree_commit = model::bump_offset(fb, sizeof(kernels::TreeCommit), k_align);
+    out.off_flush_slots = model::bump_offset(
+        fb, static_cast<std::size_t>(k_max_active_slots) * sizeof(kernels::SlotInput), k_align);
+    out.off_flush_acc = model::bump_offset(
+        fb, static_cast<std::size_t>(k_max_active_slots) * sizeof(int32_t), k_align);
+    out.off_flush_commits = model::bump_offset(
+        fb, static_cast<std::size_t>(k_max_active_slots) * sizeof(kernels::SlotTreeCommit),
+        k_align);
+    out.off_gdn_cnt = model::bump_offset(
+        fb, static_cast<std::size_t>(rows) * static_cast<std::size_t>(v_heads) * sizeof(int32_t),
+        k_align);
+    out.off_r_ws = model::bump_offset(fb, out.router_ws.scratch_bytes, k_align);
+    out.off_r_cnt = model::bump_offset(fb, out.router_ws.counter_bytes, k_align);
+    out.off_m_ws = model::bump_offset(fb, out.moe_ws.scratch_bytes, k_align);
+    out.off_m_cnt = model::bump_offset(fb, out.moe_ws.counter_bytes, k_align);
+    out.off_topk_ids = model::bump_offset(
+        fb, static_cast<std::size_t>(rows) * k_graph_top_k * sizeof(int32_t), k_align);
+    out.off_topk_vals = model::bump_offset(
+        fb, static_cast<std::size_t>(rows) * k_graph_top_k * sizeof(float), k_align);
+    out.total_bytes = fb.used_bytes(k_align);
+    return out;
+}
+
 }  // namespace
 
 std::size_t Qwen35Runtime::kv_page_bytes_total() const noexcept {
@@ -139,68 +235,22 @@ BatchSpec Qwen35Runtime::batch_spec() const noexcept {
 }
 
 std::size_t Qwen35Runtime::pruned_unembed_reserve_bytes() const noexcept {
-    if (!cfg_.use_pruned_unembed || state_->pruned_unembed.ready || weights_ == nullptr ||
-        !kernels::head::pruned::supports_weights(weights_->lm_head)) {
+    if (!cfg_.use_pruned_unembed || state_ == nullptr || state_->pruned_unembed.ready ||
+        weights_ == nullptr || !kernels::head::pruned::supports_weights(weights_->lm_head)) {
         return 0;
     }
     return state_->pruned_unembed.reserve_bytes(weights_->lm_head, model_.vocab_size);
 }
 
 std::size_t Qwen35Runtime::measure_fixed_overhead_bytes() const noexcept {
-    const int v_heads = model_.gdn_v_heads > 0 ? model_.gdn_v_heads : k_gdn_v_heads;
-    const kernels::moe::Shape mshape = nn::moe_shape(model_);
-    const auto router_ws = kernels::dense::workspace_bytes(
-        cfg_.facts, cfg_.profile.precision.paths, kernels::dense::k_max_batch_decode_m,
-        mshape.experts);
-    const int moe_ws_rows = std::max(k_max_decode_m, k_max_step_rows);
-    kernels::moe::WorkspaceBytes moe_ws = kernels::moe::workspace_bytes(
-        nn::moe_policy(cfg_.facts, cfg_.profile.precision.paths), moe_ws_rows, 0, mshape);
-    moe_ws.scratch_bytes =
-        std::max(moe_ws.scratch_bytes,
-                 kernels::moe::nvfp4_bf16tc_scratch_bytes(moe_ws_rows, mshape));
     const int base_rows = cfg_.enable_spec ? k_max_decode_m : 1;
-    Bump fb = Bump::measure();
-    (void)model::bump_offset(fb, sizeof(StepInDev), k_align);
-    (void)model::bump_offset(fb, sizeof(StepOutDev), k_align);
-    (void)model::bump_offset(fb, static_cast<std::size_t>(base_rows) *
-                                     static_cast<std::size_t>(model_.hidden) *
-                                     sizeof(__nv_bfloat16),
-                             k_align);
-    if (weights_ != nullptr && weights_->embed_on_host) {
-        (void)model::bump_offset(fb, static_cast<std::size_t>(base_rows) *
-                                         static_cast<std::size_t>(model_.hidden) *
-                                         sizeof(__nv_bfloat16),
-                                 k_align);
-    }
-    (void)model::bump_offset(
-        fb, static_cast<std::size_t>(k_max_active_slots) * sizeof(kernels::SlotInput), k_align);
-    (void)model::bump_offset(
-        fb, static_cast<std::size_t>(k_max_active_slots) * sizeof(kernels::TreeSpec), k_align);
-    (void)model::bump_offset(fb, sizeof(kernels::TreeSpec), k_align);
-    (void)model::bump_offset(fb, sizeof(kernels::TreeCommit), k_align);
-    (void)model::bump_offset(
-        fb, static_cast<std::size_t>(k_max_active_slots) * sizeof(kernels::SlotInput), k_align);
-    (void)model::bump_offset(
-        fb, static_cast<std::size_t>(k_max_active_slots) * sizeof(int32_t), k_align);
-    (void)model::bump_offset(
-        fb, static_cast<std::size_t>(k_max_active_slots) * sizeof(kernels::SlotTreeCommit),
-        k_align);
-    (void)model::bump_offset(
-        fb, static_cast<std::size_t>(base_rows) * static_cast<std::size_t>(v_heads) *
-                sizeof(int32_t),
-        k_align);
-    (void)model::bump_offset(fb, router_ws.scratch_bytes, k_align);
-    (void)model::bump_offset(fb, router_ws.counter_bytes, k_align);
-    (void)model::bump_offset(fb, moe_ws.scratch_bytes, k_align);
-    (void)model::bump_offset(fb, moe_ws.counter_bytes, k_align);
-    (void)model::bump_offset(
-        fb, static_cast<std::size_t>(base_rows) * k_graph_top_k * sizeof(int32_t), k_align);
-    (void)model::bump_offset(
-        fb, static_cast<std::size_t>(base_rows) * k_graph_top_k * sizeof(float), k_align);
+    const FixedArenaLayout layout =
+        plan_fixed_arena(model_, cfg_, weights_ != nullptr && weights_->embed_on_host, base_rows,
+                         0, 0, false);
     const std::size_t sampler_single_logits =
         math::align_up(static_cast<std::size_t>(std::max(0, model_.vocab_size)) * sizeof(float),
                        k_align);
-    return vram::sat_add(fb.used_bytes(k_align), sampler_single_logits);
+    return vram::sat_add(layout.total_bytes, sampler_single_logits);
 }
 
 FinalizeReserveInput Qwen35Runtime::build_finalize_reserve_input() const noexcept {
@@ -727,99 +777,45 @@ void Qwen35Runtime::init_batch_pool(const PoolConfig& cfg) {
     state_->fitted_spec_verify_rows = max_verify_rows;
     state_->batch_logits_rows = static_cast<int>(step_row_bucket_for(max_verify_rows));
 
-    const int v_heads = model_.gdn_v_heads > 0 ? model_.gdn_v_heads : k_gdn_v_heads;
-    const kernels::moe::Shape mshape = nn::moe_shape(model_);
-    const auto router_ws = kernels::dense::workspace_bytes(
-        cfg_.facts, cfg_.profile.precision.paths, kernels::dense::k_max_batch_decode_m,
-        mshape.experts);
-    const int moe_ws_rows = std::max(state_->batch_logits_rows, k_max_step_rows);
-    kernels::moe::WorkspaceBytes moe_ws = kernels::moe::workspace_bytes(
-        nn::moe_policy(cfg_.facts, cfg_.profile.precision.paths), moe_ws_rows, 0, mshape);
-    moe_ws.scratch_bytes =
-        std::max(moe_ws.scratch_bytes,
-                 kernels::moe::nvfp4_bf16tc_scratch_bytes(moe_ws_rows, mshape));
-    Bump fb = Bump::measure();
-    const std::size_t off_in = model::bump_offset(fb, sizeof(StepInDev), k_align);
-    const std::size_t off_out = model::bump_offset(fb, sizeof(StepOutDev), k_align);
-    const std::size_t off_logits =
-        model::bump_offset(fb, static_cast<std::size_t>(state_->batch_logits_rows) *
-                                   static_cast<std::size_t>(model_.vocab_size) * sizeof(float),
-                           k_align);
-    const std::size_t off_final_h =
-        model::bump_offset(fb, static_cast<std::size_t>(state_->batch_logits_rows) *
-                                   static_cast<std::size_t>(model_.hidden) * sizeof(__nv_bfloat16),
-                           k_align);
-    const std::size_t emb_stage_bytes =
-        weights_->embed_on_host ? (static_cast<std::size_t>(state_->batch_logits_rows) *
-                                   static_cast<std::size_t>(model_.hidden) * sizeof(__nv_bfloat16))
-                                : 0u;
-    const std::size_t off_emb_stage =
-        emb_stage_bytes > 0 ? model::bump_offset(fb, emb_stage_bytes, k_align) : 0u;
-    const std::size_t off_bt = model::bump_offset(
-        fb, static_cast<std::size_t>(state_->max_slots) *
-                static_cast<std::size_t>(state_->max_pages_per_slot) * sizeof(int32_t),
-        k_align);
-    const std::size_t off_slots = model::bump_offset(
-        fb, static_cast<std::size_t>(k_max_active_slots) * sizeof(kernels::SlotInput), k_align);
-    const std::size_t off_trees = model::bump_offset(
-        fb, static_cast<std::size_t>(k_max_active_slots) * sizeof(kernels::TreeSpec), k_align);
-    const std::size_t off_tree_spec = model::bump_offset(fb, sizeof(kernels::TreeSpec), k_align);
-    const std::size_t off_flush_tree_commit =
-        model::bump_offset(fb, sizeof(kernels::TreeCommit), k_align);
-    const std::size_t off_flush_slots = model::bump_offset(
-        fb, static_cast<std::size_t>(k_max_active_slots) * sizeof(kernels::SlotInput), k_align);
-    const std::size_t off_flush_acc = model::bump_offset(
-        fb, static_cast<std::size_t>(k_max_active_slots) * sizeof(int32_t), k_align);
-    const std::size_t off_flush_commits = model::bump_offset(
-        fb, static_cast<std::size_t>(k_max_active_slots) * sizeof(kernels::SlotTreeCommit), k_align);
-    const std::size_t off_gdn_cnt = model::bump_offset(
-        fb, static_cast<std::size_t>(state_->batch_logits_rows) * static_cast<std::size_t>(v_heads) *
-                sizeof(int32_t),
-        k_align);
-    const std::size_t off_r_ws = model::bump_offset(fb, router_ws.scratch_bytes, k_align);
-    const std::size_t off_r_cnt = model::bump_offset(fb, router_ws.counter_bytes, k_align);
-    const std::size_t off_m_ws = model::bump_offset(fb, moe_ws.scratch_bytes, k_align);
-    const std::size_t off_m_cnt = model::bump_offset(fb, moe_ws.counter_bytes, k_align);
-    const std::size_t off_topk_ids = model::bump_offset(
-        fb, static_cast<std::size_t>(state_->batch_logits_rows) * k_graph_top_k * sizeof(int32_t),
-        k_align);
-    const std::size_t off_topk_vals = model::bump_offset(
-        fb, static_cast<std::size_t>(state_->batch_logits_rows) * k_graph_top_k * sizeof(float),
-        k_align);
+    const FixedArenaLayout fl =
+        plan_fixed_arena(model_, cfg_, weights_->embed_on_host, state_->batch_logits_rows,
+                         state_->max_slots, state_->max_pages_per_slot, true);
 
-    state_->fixed_arena = cuda::Arena(fb.used_bytes(k_align));
+    state_->fixed_arena = cuda::Arena(fl.total_bytes);
     CUDA_CHECK(cudaMemsetAsync(state_->fixed_arena.data(), 0,
                                state_->fixed_arena.capacity_bytes(), stream));
     auto* fbase = static_cast<std::byte*>(state_->fixed_arena.data());
-    state_->dev_step_in = reinterpret_cast<StepInDev*>(fbase + off_in);
-    state_->dev_step_out = reinterpret_cast<StepOutDev*>(fbase + off_out);
-    state_->dev_batch_logits = reinterpret_cast<float*>(fbase + off_logits);
-    state_->dev_final_h = reinterpret_cast<__nv_bfloat16*>(fbase + off_final_h);
+    state_->dev_step_in = reinterpret_cast<StepInDev*>(fbase + fl.off_in);
+    state_->dev_step_out = reinterpret_cast<StepOutDev*>(fbase + fl.off_out);
+    state_->dev_batch_logits = reinterpret_cast<float*>(fbase + fl.off_logits);
+    state_->dev_final_h = reinterpret_cast<__nv_bfloat16*>(fbase + fl.off_final_h);
     state_->dev_embed_stage =
-        emb_stage_bytes > 0 ? reinterpret_cast<__nv_bfloat16*>(fbase + off_emb_stage) : nullptr;
-    state_->dev_block_tables = reinterpret_cast<int32_t*>(fbase + off_bt);
-    state_->dev_batch_slots = reinterpret_cast<kernels::SlotInput*>(fbase + off_slots);
-    state_->dev_batch_trees = reinterpret_cast<kernels::TreeSpec*>(fbase + off_trees);
-    state_->dev_tree_spec = reinterpret_cast<kernels::TreeSpec*>(fbase + off_tree_spec);
+        fl.emb_stage_bytes > 0 ? reinterpret_cast<__nv_bfloat16*>(fbase + fl.off_emb_stage)
+                               : nullptr;
+    state_->dev_block_tables = reinterpret_cast<int32_t*>(fbase + fl.off_bt);
+    state_->dev_batch_slots = reinterpret_cast<kernels::SlotInput*>(fbase + fl.off_slots);
+    state_->dev_batch_trees = reinterpret_cast<kernels::TreeSpec*>(fbase + fl.off_trees);
+    state_->dev_tree_spec = reinterpret_cast<kernels::TreeSpec*>(fbase + fl.off_tree_spec);
     state_->dev_flush_tree_commit =
-        reinterpret_cast<kernels::TreeCommit*>(fbase + off_flush_tree_commit);
-    state_->dev_flush_gdn_slots = reinterpret_cast<kernels::SlotInput*>(fbase + off_flush_slots);
-    state_->dev_flush_gdn_accepted = reinterpret_cast<int32_t*>(fbase + off_flush_acc);
+        reinterpret_cast<kernels::TreeCommit*>(fbase + fl.off_flush_tree_commit);
+    state_->dev_flush_gdn_slots = reinterpret_cast<kernels::SlotInput*>(fbase + fl.off_flush_slots);
+    state_->dev_flush_gdn_accepted = reinterpret_cast<int32_t*>(fbase + fl.off_flush_acc);
     state_->dev_flush_gdn_commits =
-        reinterpret_cast<kernels::SlotTreeCommit*>(fbase + off_flush_commits);
-    state_->dev_gdn_head_counters = reinterpret_cast<int32_t*>(fbase + off_gdn_cnt);
-    state_->router_scratch = router_ws.scratch_bytes > 0 ? (fbase + off_r_ws) : nullptr;
-    state_->router_scratch_bytes = router_ws.scratch_bytes;
+        reinterpret_cast<kernels::SlotTreeCommit*>(fbase + fl.off_flush_commits);
+    state_->dev_gdn_head_counters = reinterpret_cast<int32_t*>(fbase + fl.off_gdn_cnt);
+    state_->router_scratch = fl.router_ws.scratch_bytes > 0 ? (fbase + fl.off_r_ws) : nullptr;
+    state_->router_scratch_bytes = fl.router_ws.scratch_bytes;
     state_->router_counters =
-        router_ws.counter_bytes > 0 ? reinterpret_cast<uint32_t*>(fbase + off_r_cnt) : nullptr;
-    state_->router_counter_bytes = router_ws.counter_bytes;
-    state_->moe_scratch = moe_ws.scratch_bytes > 0 ? (fbase + off_m_ws) : nullptr;
-    state_->moe_scratch_bytes = moe_ws.scratch_bytes;
+        fl.router_ws.counter_bytes > 0 ? reinterpret_cast<uint32_t*>(fbase + fl.off_r_cnt)
+                                       : nullptr;
+    state_->router_counter_bytes = fl.router_ws.counter_bytes;
+    state_->moe_scratch = fl.moe_ws.scratch_bytes > 0 ? (fbase + fl.off_m_ws) : nullptr;
+    state_->moe_scratch_bytes = fl.moe_ws.scratch_bytes;
     state_->moe_counters =
-        moe_ws.counter_bytes > 0 ? reinterpret_cast<uint32_t*>(fbase + off_m_cnt) : nullptr;
-    state_->moe_counter_bytes = moe_ws.counter_bytes;
-    state_->dev_topk_ids = reinterpret_cast<int32_t*>(fbase + off_topk_ids);
-    state_->dev_topk_vals = reinterpret_cast<float*>(fbase + off_topk_vals);
+        fl.moe_ws.counter_bytes > 0 ? reinterpret_cast<uint32_t*>(fbase + fl.off_m_cnt) : nullptr;
+    state_->moe_counter_bytes = fl.moe_ws.counter_bytes;
+    state_->dev_topk_ids = reinterpret_cast<int32_t*>(fbase + fl.off_topk_ids);
+    state_->dev_topk_vals = reinterpret_cast<float*>(fbase + fl.off_topk_vals);
 
     state_->step_io.allocate();
 

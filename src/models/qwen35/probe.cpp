@@ -239,16 +239,12 @@ std::size_t estimate_non_prefill_reserve_bytes(const FinalizeReserveInput& in) n
             in.kv_initial_mapped_pages > 0
                 ? in.kv_initial_mapped_pages
                 : std::min(max_pages, math::ceil_div(2048, page_tokens));
-        const KvPlaneBytes pb = layer_kv_bytes(in.kv_fmt, page_tokens, m);
-        const auto plane_round = [&](std::size_t stride) noexcept -> std::size_t {
-            if (stride == 0) return 0;
-            const std::size_t raw = static_cast<std::size_t>(std::max(1, init_pages)) * stride;
-            const std::size_t mapped = math::align_up(raw, k_kv_vmm_granularity_bytes);
-            return vram::sat_sub(mapped, raw);
-        };
-        const std::size_t per_layer =
-            plane_round(pb.k) + plane_round(pb.v) + plane_round(pb.aux);
-        kv_init_vmm_round_bytes = static_cast<std::size_t>(full_layers) * per_layer;
+        const int eff_init = std::max(1, init_pages);
+        const std::size_t raw = static_cast<std::size_t>(full_layers) *
+                                static_cast<std::size_t>(eff_init) *
+                                layer_kv_bytes(in.kv_fmt, page_tokens, m).total();
+        kv_init_vmm_round_bytes = vram::sat_sub(
+            kv_vmm_mapped_bytes(in.kv_fmt, eff_init, m, k_kv_vmm_granularity_bytes), raw);
     }
 
     const std::size_t graph_bytes =

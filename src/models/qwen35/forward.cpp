@@ -216,7 +216,7 @@ void Qwen35Runtime::run_linear_layer(nn::Ctx& c, const LayerWeights& lw, int gdn
     auto gated_out = c.alloc<__nv_bfloat16>(tokens, val_dim);
     auto o_out = c.alloc<__nv_bfloat16>(tokens, hidden);
     const bool want_out_q8 = !is_prefill && kernels::dense::can_prepare_q8_1(gw.out, tokens);
-    const auto out_q8 = q8_scratch_if(want_out_q8);
+    const auto out_q8 = q8_scratch_if(!c.is_measuring() && want_out_q8);
     bool out_q8_ready = false;
 
     const auto shape = make_gdn_shape(
@@ -365,8 +365,8 @@ void Qwen35Runtime::run_linear_layer(nn::Ctx& c, const LayerWeights& lw, int gdn
     const bool want_post_q8 =
         !is_prefill &&
         any_dp4a_weight(tokens, {&lw.moe.shared_gate, &lw.moe.shared_up, &lw.moe.shared_gate_inp});
-    const auto post_q8 = q8_scratch_if(want_post_q8);
     if (!c.is_measuring()) {
+        const auto post_q8 = q8_scratch_if(want_post_q8);
         post_q8_ready = hybrid_ops::hc_post_combine(
             h.data, nullptr, o_out.data, nullptr, nullptr, nullptr, lw.post_norm,
             post_norm_out.data, tokens, hidden, 1, model_.rms_norm_eps, c.stream, post_q8.qs,
@@ -449,7 +449,7 @@ void Qwen35Runtime::run_full_attn_layer(nn::Ctx& c, const LayerWeights& lw, int 
     auto attn_ws = c.alloc_ws(attn_ws_bytes);
 
     const bool want_o_q8 = !is_prefill && kernels::dense::can_prepare_q8_1(aw.o, tokens);
-    const auto o_q8 = q8_scratch_if(want_o_q8);
+    const auto o_q8 = q8_scratch_if(!c.is_measuring() && want_o_q8);
     bool o_q8_ready = false;
 
     if (!c.is_measuring()) {
@@ -799,8 +799,8 @@ void Qwen35Runtime::run_full_attn_layer(nn::Ctx& c, const LayerWeights& lw, int 
     const bool want_post_q8 =
         !is_prefill &&
         any_dp4a_weight(tokens, {&lw.moe.shared_gate, &lw.moe.shared_up, &lw.moe.shared_gate_inp});
-    const auto post_q8 = q8_scratch_if(want_post_q8);
     if (!c.is_measuring()) {
+        const auto post_q8 = q8_scratch_if(want_post_q8);
         post_q8_ready = hybrid_ops::hc_post_combine(
             h.data, nullptr, o_out.data, nullptr, nullptr, nullptr, lw.post_norm,
             post_norm_out.data, tokens, hidden, 1, model_.rms_norm_eps, c.stream, post_q8.qs,
