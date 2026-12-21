@@ -90,7 +90,7 @@ class Checksum64 {
         uint64_t h = v3_ + k_p5;
         if (total_bytes_ >= 32) {
             h = std::rotl(v1_, 1) + std::rotl(v2_, 7) + std::rotl(v3_, 12) + std::rotl(v4_, 18);
-            for (uint64_t v : {v1_, v2_, v3_, v4_}) h = (h ^ (std::rotl(v * k_p2, 31) * k_p1)) * k_p1 + k_p4;
+            for (uint64_t v : std::array{v1_, v2_, v3_, v4_}) h = (h ^ (std::rotl(v * k_p2, 31) * k_p1)) * k_p1 + k_p4;
         }
         h += total_bytes_;
         const uint8_t* p = tail_.data();

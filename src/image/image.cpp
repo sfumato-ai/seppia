@@ -155,15 +155,16 @@ DecodedRaw decode_stb(std::span<const std::uint8_t> bytes, const Limits& limits)
     std::vector<std::uint8_t> bmp_copy;
     bool flip_top_down_bmp = false;
     if (bytes.size() >= 26 && bytes[0] == 'B' && bytes[1] == 'M') {
-        std::uint32_t dib_sz = 0;
-        std::int32_t bi_h = 0;
-        std::memcpy(&dib_sz, bytes.data() + 14, 4);
-        std::memcpy(&bi_h, bytes.data() + 22, 4);
-        if (dib_sz >= 40 && bi_h < 0) {
+        auto rd32 = [&](std::size_t o) noexcept {
+            return std::uint32_t(bytes[o]) | (std::uint32_t(bytes[o + 1]) << 8) |
+                   (std::uint32_t(bytes[o + 2]) << 16) | (std::uint32_t(bytes[o + 3]) << 24);
+        };
+        const auto bi_h = static_cast<std::int32_t>(rd32(22));
+        if (rd32(14) >= 40 && bi_h < 0) {
             if (bi_h == std::numeric_limits<std::int32_t>::min()) throw Error("image has invalid BMP height");
-            const std::int32_t pos_h = static_cast<std::int32_t>(-static_cast<std::int64_t>(bi_h));
+            const auto pos_h = static_cast<std::uint32_t>(-static_cast<std::int64_t>(bi_h));
             bmp_copy.assign(bytes.begin(), bytes.end());
-            std::memcpy(bmp_copy.data() + 22, &pos_h, 4);
+            for (std::size_t i = 0; i < 4; ++i) bmp_copy[22 + i] = static_cast<std::uint8_t>(pos_h >> (i * 8));
             bytes = bmp_copy;
             flip_top_down_bmp = true;
         }

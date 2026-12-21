@@ -158,7 +158,6 @@ ChunkDecodeStatus decode_chunked_incremental(ConnState& c, std::size_t max_body_
         max_body_bytes > (std::numeric_limits<std::size_t>::max() - k_chunk_wire_overhead)
             ? std::numeric_limits<std::size_t>::max()
             : (max_body_bytes + k_chunk_wire_overhead);
-    c.chunk_parse_pos = 0;
     for (;;) {
         const std::string& buf = c.read_buf;
         const std::size_t line_end = buf.find("\r\n");
@@ -688,6 +687,7 @@ struct AsyncServer::Impl {
     }
 
     bool flush_writes(Shard& shard, ConnState& c) {
+        const uint64_t cid = c.id;
         while (c.write_offset < c.write_buf.size()) {
             bool would_block = false;
             const std::span<const std::byte> rem(
@@ -703,7 +703,7 @@ struct AsyncServer::Impl {
                 update_conn_interest(shard, c, true);
                 return true;
             }
-            close_conn(shard, c.id);
+            close_conn(shard, cid);
             return false;
         }
         c.write_buf.clear();
@@ -713,28 +713,24 @@ struct AsyncServer::Impl {
         c.write_offset = 0;
         update_conn_interest(shard, c, false);
 
-        if (c.phase == ConnState::Phase::writing_response) {
-            if (c.close_after_write) {
-                close_conn(shard, c.id);
+        const bool done_resp = (c.phase == ConnState::Phase::writing_response);
+        const bool done_sse = (c.phase == ConnState::Phase::streaming_sse && c.sse_end_framed);
+        if (done_resp || done_sse) {
+            if (done_sse) {
+                c.sse = SseStreamHandler{};
+                c.sse_finished = false;
+                c.sse_end_framed = false;
+            }
+            if ((done_resp && c.close_after_write) || (done_sse && !c.keep_alive)) {
+                close_conn(shard, cid);
                 return false;
             }
             c.phase = ConnState::Phase::reading_headers;
             c.phase_started_at = SteadyClock::now();
-            if (!c.read_buf.empty()) process_read_buffer(shard, c);
-            return true;
-        }
-        if (c.phase == ConnState::Phase::streaming_sse && c.sse_end_framed) {
-            c.sse = SseStreamHandler{};
-            c.sse_finished = false;
-            c.sse_end_framed = false;
-            if (!c.keep_alive) {
-                close_conn(shard, c.id);
-                return false;
+            if (!c.read_buf.empty()) {
+                process_read_buffer(shard, c);
+                return shard.conns.contains(cid);
             }
-            c.phase = ConnState::Phase::reading_headers;
-            c.phase_started_at = SteadyClock::now();
-            if (!c.read_buf.empty()) process_read_buffer(shard, c);
-            return true;
         }
         return true;
     }
@@ -815,7 +811,6 @@ struct AsyncServer::Impl {
                 c.pending_req = std::move(parsed.request);
                 c.chunked_body = parsed.chunked;
                 c.expected_body_bytes = static_cast<std::size_t>(parsed.content_length);
-                c.chunk_parse_pos = 0;
                 c.chunk_wire_bytes = 0;
                 c.decoded_body.clear();
                 c.phase = ConnState::Phase::reading_body;
@@ -823,7 +818,7 @@ struct AsyncServer::Impl {
                 if (c.pending_req.version == "HTTP/1.1" &&
                     parse::iequals_ascii(c.pending_req.header("Expect"), "100-continue") &&
                     (c.chunked_body || c.read_buf.size() < c.expected_body_bytes)) {
-                    c.write_buf.append("HTTP/1.1 100 Continue\r\n\r\n");
+                    queue_write(c, "HTTP/1.1 100 Continue\r\n\r\n");
                     if (!flush_writes(shard, c)) return;
                 }
             }

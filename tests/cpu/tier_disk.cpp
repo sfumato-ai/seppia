@@ -824,12 +824,9 @@ void test_single_byte_payload_corruption_rejected() {
     test::TempDir tmp("disk_payload_bitflip");
     const Fingerprint fp = make_fp(0x51525354ULL);
     const auto blob = make_blob(4096, 19);
-    uint64_t id = 0;
     {
         auto store = disk::open(tmp.path(), std::size_t{4} << 20, fp);
-        const auto put_id = disk::put(*store, make_entry({10, 20, 30, 40}), blob);
-        SEPPIA_TEST_CHECK(put_id.has_value());
-        id = *put_id;
+        SEPPIA_TEST_CHECK(disk::put(*store, make_entry({10, 20, 30, 40}), blob).has_value());
     }
 
     std::filesystem::path kv_file;
@@ -850,11 +847,9 @@ void test_single_byte_payload_corruption_rejected() {
 
     auto reopened = disk::open(tmp.path(), std::size_t{4} << 20, fp);
     const auto hit = reopened->find_prefix(std::vector<int32_t>{10, 20, 30, 40}, 2);
-    if (hit.has_value()) {
-        std::vector<std::byte> got(blob.size());
-        SEPPIA_TEST_CHECK(!disk::get(*reopened, hit->id, got));
-    }
-    (void)id;
+    SEPPIA_TEST_CHECK(hit.has_value());
+    std::vector<std::byte> got(blob.size());
+    SEPPIA_TEST_CHECK(!disk::get(*reopened, hit->id, got));
 }
 
 void test_meta_checksum_and_stale_v4_self_heal() {

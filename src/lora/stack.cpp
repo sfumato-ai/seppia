@@ -613,7 +613,7 @@ uint64_t hash_files(uint64_t seed,
             std::ifstream in(content_path, std::ios::binary);
             if (in.is_open()) {
                 math::Checksum64 cs(h);
-                std::array<char, 65536> buf{};
+                std::array<char, 16384> buf{};
                 while (in.read(buf.data(), static_cast<std::streamsize>(buf.size())) ||
                        in.gcount() > 0) {
                     cs.update(buf.data(), static_cast<std::size_t>(in.gcount()));
