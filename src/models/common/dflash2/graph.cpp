@@ -141,13 +141,15 @@ void linear_forward(const nn::Linear& lin, nn::Ctx& c, nn::Tensor<const __nv_bfl
     if (!lin.has_bias() &&
         kernels::supports_int4_gemv(lin.w, std::min(x.rows, k_max_batch_draft_rows))) {
         if (!c.is_measuring()) {
+            SEPPIA_CHECK(lin.facts != nullptr && lin.paths != nullptr,
+                         "dflash2::linear_forward: missing gpu facts/paths");
             for (int off = 0; off < x.rows; off += k_max_batch_draft_rows) {
                 const int m = std::min(k_max_batch_draft_rows, x.rows - off);
                 kernels::int4_gemv_bf16(
                     x.data + static_cast<std::size_t>(off) * static_cast<std::size_t>(x.cols), m,
                     lin.w,
                     y.data + static_cast<std::size_t>(off) * static_cast<std::size_t>(y.cols),
-                    false, c.stream);
+                    false, *lin.facts, *lin.paths, c.stream);
             }
         }
         return;
@@ -238,7 +240,10 @@ void linear_forward_bg(const nn::Linear& lin, nn::Ctx& c, nn::Tensor<const __nv_
                        nn::Tensor<__nv_bfloat16> y) {
     if (kernels::supports_int4_gemv(lin.w, x.rows) && !lin.has_bias()) {
         if (!c.is_measuring()) {
-            kernels::int4_gemv_bf16(x.data, x.rows, lin.w, y.data, false, c.stream);
+            SEPPIA_CHECK(lin.facts != nullptr && lin.paths != nullptr,
+                         "dflash2::linear_forward_bg: missing gpu facts/paths");
+            kernels::int4_gemv_bf16(x.data, x.rows, lin.w, y.data, false, *lin.facts, *lin.paths,
+                                    c.stream);
         }
         return;
     }
@@ -253,7 +258,10 @@ void linear_add_to(const nn::Linear& lin, nn::Ctx& c, nn::Tensor<const __nv_bflo
                    nn::Tensor<__nv_bfloat16> h) {
     if (kernels::supports_int4_gemv(lin.w, x.rows) && !lin.has_bias()) {
         if (!c.is_measuring()) {
-            kernels::int4_gemv_bf16(x.data, x.rows, lin.w, h.data, true, c.stream);
+            SEPPIA_CHECK(lin.facts != nullptr && lin.paths != nullptr,
+                         "dflash2::linear_add_to: missing gpu facts/paths");
+            kernels::int4_gemv_bf16(x.data, x.rows, lin.w, h.data, true, *lin.facts, *lin.paths,
+                                    c.stream);
         }
         return;
     }
@@ -350,7 +358,10 @@ void mlp_run(const nn::Mlp& mlp, nn::Ctx& c, nn::Tensor<const __nv_bfloat16> x,
         auto scope = c.scope();
         auto act_buf = c.alloc<__nv_bfloat16>(x.rows, inter);
         if (!c.is_measuring()) {
-            kernels::int4_gemv_swiglu_bf16(x.data, x.rows, mlp.fc1.w, act_buf.data, c.stream);
+            SEPPIA_CHECK(mlp.fc1.facts != nullptr && mlp.fc1.paths != nullptr,
+                         "dflash2::mlp_run: missing gpu facts/paths");
+            kernels::int4_gemv_swiglu_bf16(x.data, x.rows, mlp.fc1.w, act_buf.data, *mlp.fc1.facts,
+                                           *mlp.fc1.paths, c.stream);
         }
         if (add_to_out) linear_add_to(mlp.fc2, c, act_buf, out);
         else linear_forward(mlp.fc2, c, act_buf, out);
@@ -683,10 +694,12 @@ void run_draft_graph(const DraftView& v, nn::Ctx& c) {
             auto stage_vals = c.alloc<float>(num_pred, n_blocks * top_k);
             auto stage_ids = c.alloc<int32_t>(num_pred, n_blocks * top_k);
             if (!c.is_measuring()) {
+                SEPPIA_CHECK(v.lm_head.facts != nullptr && v.lm_head.paths != nullptr,
+                             "dflash2::run_draft_graph: missing gpu facts/paths");
                 kernels::q4_lm_head_topk(pred_hidden.data, num_pred, hidden, v.compact_q4_dev,
                                          v.compact_q4_prefix_vocab, hw, v.valid_vocab, top_k,
                                          q8_qs.data, q8_d.data, stage_vals.data, stage_ids.data,
-                                         c.stream);
+                                         *v.lm_head.facts, *v.lm_head.paths, c.stream);
                 kernels::topk_merge(stage_vals.data, stage_ids.data, num_pred, n_blocks, top_k,
                                     cfg.output_multiplier, pre_cap, cand_ids.data,
                                     unary_logits.data, c.stream, hw.row_map);

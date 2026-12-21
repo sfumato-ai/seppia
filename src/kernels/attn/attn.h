@@ -55,6 +55,56 @@ struct Shape {
 };
 static_assert(std::is_trivially_copyable_v<Shape>);
 
+enum class DecodePath : uint8_t { none, seal, low_bit, m1_atomic, m1_cluster, tc_atomic, tc_cluster };
+enum class PrefillPath : uint8_t { none, seal, low_bit, std_whole, std_sliding_split_1024 };
+
+struct DispatchQuery {
+    gpu::Facts facts{};
+    gpu::Paths paths{};
+    kv::Format format = kv::Format::bf16;
+    Shape shape{};
+    int tokens = 1;
+    int window = 0;
+};
+static_assert(std::is_trivially_copyable_v<DispatchQuery>);
+static_assert(!std::is_polymorphic_v<DispatchQuery>);
+
+constexpr inline DecodePath pick_decode_path(const DispatchQuery& q) noexcept {
+    if ((q.window != 0 && q.window != k_window) || q.tokens < 1 || q.tokens > k_max_decode_m ||
+        q.shape.q_heads != 24 || q.shape.kv_heads != 8 || q.shape.head_dim != 128 ||
+        (q.facts.cc_major > 0 && q.facts.cc_major < 8)) {
+        return DecodePath::none;
+    }
+    const bool full = (q.window == 0);
+    if (!full && q.format != kv::Format::bf16) return DecodePath::none;
+    if (full && kv::is_sealed(q.format)) return DecodePath::seal;
+    if (full && kv::is_low_bit(q.format)) return DecodePath::low_bit;
+    const bool use_cluster = (q.paths.attn == gpu::AttnPath::cluster_reduce) && q.facts.has_clusters;
+    if (q.tokens == 1) return use_cluster ? DecodePath::m1_cluster : DecodePath::m1_atomic;
+    return use_cluster ? DecodePath::tc_cluster : DecodePath::tc_atomic;
+}
+
+constexpr inline PrefillPath pick_prefill_path(const DispatchQuery& q) noexcept {
+    if (q.tokens <= 0 || q.window < 0 || q.shape.q_heads != 24 || q.shape.kv_heads != 8 ||
+        q.shape.head_dim != 128 || (q.facts.cc_major > 0 && q.facts.cc_major < 8)) {
+        return PrefillPath::none;
+    }
+    if (kv::is_sealed(q.format)) return (q.window == 0) ? PrefillPath::seal : PrefillPath::none;
+    if (kv::is_low_bit(q.format)) return (q.window == 0) ? PrefillPath::low_bit : PrefillPath::none;
+    if (q.window > 0 && q.paths.sliding_prefill == gpu::SlidingPrefillPath::split_1024_l2 &&
+        q.tokens > 1024) {
+        return PrefillPath::std_sliding_split_1024;
+    }
+    return PrefillPath::std_whole;
+}
+
+constexpr inline bool supports_decode(const DispatchQuery& q) noexcept {
+    return pick_decode_path(q) != DecodePath::none;
+}
+constexpr inline bool supports_prefill(const DispatchQuery& q) noexcept {
+    return pick_prefill_path(q) != PrefillPath::none;
+}
+
 struct WorkspaceBytes {
     std::size_t scratch_bytes = 0;
     std::size_t counter_bytes = 0;

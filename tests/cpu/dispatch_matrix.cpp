@@ -1,11 +1,16 @@
+#include "kernels/attn/attn.h"
+#include "seppia/gpu_facts.h"
+#include "seppia/kv.h"
+#include "seppia/weights.h"
+#include "test_support.h"
+
+#ifdef SEPPIA_HAS_CUDA
 #include "kernels/dense/dense.h"
 #include "nn/head.h"
 #include "nn/linear.h"
 #include "nn/mlp.h"
 #include "nn/moe.h"
-#include "seppia/gpu_facts.h"
-#include "seppia/weights.h"
-#include "test_support.h"
+#endif
 
 #include <algorithm>
 #include <array>
@@ -28,7 +33,207 @@ struct GpuProfile {
     gpu::Paths paths{};
 };
 
-std::array<GpuProfile, 5> make_gpu_profiles(int smem_optin_bytes = 101376) noexcept {
+std::array<GpuProfile, 7> make_all7_gpu_profiles(int smem_optin_bytes = 101376) noexcept {
+    auto make_one = [smem_optin_bytes](const char* name, int maj, int min, int sms, bool fp8,
+                                       bool clusters, bool pdl, bool bsmma) {
+        GpuProfile p{};
+        p.name = name;
+        p.facts.cc_major = maj;
+        p.facts.cc_minor = min;
+        p.facts.sms = sms;
+        p.facts.smem_block_optin_bytes = smem_optin_bytes;
+        p.facts.has_fp8 = fp8;
+        p.facts.has_clusters = clusters;
+        p.facts.has_pdl = pdl;
+        p.facts.has_block_scaled_mma = bsmma;
+        p.facts.has_l2_evict_first = true;
+        p.paths.l2_hints = gpu::L2HintMode::evict_first;
+        p.paths.pdl = pdl ? gpu::PdlMode::on : gpu::PdlMode::off;
+        p.paths.dense_mma =
+            bsmma ? gpu::DenseMmaPath::block_scaled_120a : gpu::DenseMmaPath::bf16_dequant;
+        p.paths.moe_mma =
+            bsmma ? gpu::MoeMmaPath::block_scaled_120a : gpu::MoeMmaPath::bf16_dequant;
+        return p;
+    };
+    return {{
+        make_one("sm_80", 8, 0, 108, false, false, false, false),
+        make_one("sm_86", 8, 6, 82, false, false, false, false),
+        make_one("sm_87", 8, 7, 16, false, false, false, false),
+        make_one("sm_89", 8, 9, 128, true, false, false, false),
+        make_one("sm_120", 12, 0, 170, true, true, true, false),
+        make_one("sm_120a", 12, 0, 170, true, true, true, true),
+        make_one("sm_121", 12, 1, 48, true, true, true, true),
+    }};
+}
+
+void test_sm120a_image_guard() {
+    SEPPIA_TEST_CHECK(!gpu::has_sm120a_image(80));
+    SEPPIA_TEST_CHECK(!gpu::has_sm120a_image(86));
+    SEPPIA_TEST_CHECK(!gpu::has_sm120a_image(87));
+    SEPPIA_TEST_CHECK(!gpu::has_sm120a_image(89));
+    SEPPIA_TEST_CHECK(!gpu::has_sm120a_image(90));
+    SEPPIA_TEST_CHECK(!gpu::has_sm120a_image(130));
+#if defined(SEPPIA_HAS_SM120F)
+    SEPPIA_TEST_CHECK(gpu::has_sm120a_image(120));
+    SEPPIA_TEST_CHECK(gpu::has_sm120a_image(121));
+#elif defined(SEPPIA_HAS_SM120A)
+#if defined(SEPPIA_HAS_SM120A_ARCH)
+    SEPPIA_TEST_CHECK(gpu::has_sm120a_image(120));
+#else
+    SEPPIA_TEST_CHECK(!gpu::has_sm120a_image(120));
+#endif
+#if defined(SEPPIA_HAS_SM121A_ARCH)
+    SEPPIA_TEST_CHECK(gpu::has_sm120a_image(121));
+#else
+    SEPPIA_TEST_CHECK(!gpu::has_sm120a_image(121));
+#endif
+#else
+    SEPPIA_TEST_CHECK(!gpu::has_sm120a_image(120));
+    SEPPIA_TEST_CHECK(!gpu::has_sm120a_image(121));
+#endif
+}
+
+void test_attn_dispatch_matrix() {
+    using DP = kernels::attn::DecodePath;
+    using PP = kernels::attn::PrefillPath;
+    using DQ = kernels::attn::DispatchQuery;
+
+    constexpr DQ k_ct_dec{
+        .facts = {.cc_major = 8, .cc_minor = 0, .sms = 108},
+        .paths = {.attn = gpu::AttnPath::cluster_reduce},
+        .format = kv::Format::bf16,
+        .shape = {},
+        .tokens = 1,
+        .window = 0,
+    };
+    static_assert(kernels::attn::pick_decode_path(k_ct_dec) == DP::m1_atomic);
+    static_assert(kernels::attn::supports_decode(k_ct_dec));
+
+    constexpr DQ k_ct_pf{
+        .facts = {.cc_major = 8, .cc_minor = 0, .sms = 108},
+        .paths = {.sliding_prefill = gpu::SlidingPrefillPath::split_1024_l2},
+        .format = kv::Format::bf16,
+        .shape = {},
+        .tokens = 2048,
+        .window = kernels::attn::k_window,
+    };
+    static_assert(kernels::attn::pick_prefill_path(k_ct_pf) == PP::std_sliding_split_1024);
+    static_assert(kernels::attn::supports_prefill(k_ct_pf));
+
+    const auto all7 = make_all7_gpu_profiles();
+    std::array<int, 7> dec_hits{};
+    std::array<int, 5> pf_hits{};
+
+    for (const GpuProfile& gp : all7) {
+        for (const auto& [fmt_name, fmt] : kv::k_format_names) {
+            (void)fmt_name;
+            for (int head_dim : {64, 128, 256}) {
+                kernels::attn::Shape shape{};
+                shape.head_dim = head_dim;
+                for (int window : {0, kernels::attn::k_window}) {
+                    for (gpu::AttnPath ap :
+                         {gpu::AttnPath::atomic_reduce, gpu::AttnPath::cluster_reduce}) {
+                        gpu::Paths paths = gp.paths;
+                        paths.attn = ap;
+                        for (int m : {1, 4, 8, 256}) {
+                            const DQ q{gp.facts, paths, fmt, shape, m, window};
+                            const DP p = kernels::attn::pick_decode_path(q);
+                            SEPPIA_TEST_EQ(kernels::attn::supports_decode(q), p != DP::none);
+                            ++dec_hits[static_cast<std::size_t>(p)];
+
+                            if (!gp.facts.has_clusters) {
+                                SEPPIA_TEST_CHECK(p != DP::m1_cluster);
+                                SEPPIA_TEST_CHECK(p != DP::tc_cluster);
+                            }
+                            if (head_dim != 128 || m > kernels::attn::k_max_decode_m ||
+                                (window != 0 && fmt != kv::Format::bf16)) {
+                                SEPPIA_TEST_EQ(p, DP::none);
+                            } else if (window == 0 && kv::is_sealed(fmt)) {
+                                SEPPIA_TEST_EQ(p, DP::seal);
+                            } else if (window == 0 && kv::is_low_bit(fmt)) {
+                                SEPPIA_TEST_EQ(p, DP::low_bit);
+                            } else if (m == 1) {
+                                const DP want =
+                                    (ap == gpu::AttnPath::cluster_reduce && gp.facts.has_clusters)
+                                        ? DP::m1_cluster
+                                        : DP::m1_atomic;
+                                SEPPIA_TEST_EQ(p, want);
+                            } else {
+                                const DP want =
+                                    (ap == gpu::AttnPath::cluster_reduce && gp.facts.has_clusters)
+                                        ? DP::tc_cluster
+                                        : DP::tc_atomic;
+                                SEPPIA_TEST_EQ(p, want);
+                            }
+                        }
+                    }
+
+                    for (gpu::SlidingPrefillPath sp :
+                         {gpu::SlidingPrefillPath::whole_chunk,
+                          gpu::SlidingPrefillPath::split_1024_l2}) {
+                        gpu::Paths paths = gp.paths;
+                        paths.sliding_prefill = sp;
+                        for (int tokens : {1, 4, 8, 256, 2048}) {
+                            const DQ q{gp.facts, paths, fmt, shape, tokens, window};
+                            const PP p = kernels::attn::pick_prefill_path(q);
+                            SEPPIA_TEST_EQ(kernels::attn::supports_prefill(q), p != PP::none);
+                            ++pf_hits[static_cast<std::size_t>(p)];
+
+                            if (head_dim != 128 ||
+                                (window > 0 && (kv::is_sealed(fmt) || kv::is_low_bit(fmt)))) {
+                                SEPPIA_TEST_EQ(p, PP::none);
+                            } else if (kv::is_sealed(fmt)) {
+                                SEPPIA_TEST_EQ(p, PP::seal);
+                            } else if (kv::is_low_bit(fmt)) {
+                                SEPPIA_TEST_EQ(p, PP::low_bit);
+                            } else if (window > 0 && sp == gpu::SlidingPrefillPath::split_1024_l2 &&
+                                       tokens > 1024) {
+                                SEPPIA_TEST_EQ(p, PP::std_sliding_split_1024);
+                            } else {
+                                SEPPIA_TEST_EQ(p, PP::std_whole);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    gpu::Facts sm75{};
+    sm75.cc_major = 7;
+    sm75.cc_minor = 5;
+    sm75.sms = 68;
+    const DQ pre_ampere{sm75, gpu::Paths{}, kv::Format::bf16, kernels::attn::Shape{}, 1, 0};
+    SEPPIA_TEST_EQ(kernels::attn::pick_decode_path(pre_ampere), DP::none);
+    SEPPIA_TEST_EQ(kernels::attn::pick_prefill_path(pre_ampere), PP::none);
+
+    for (std::size_t i = 0; i < dec_hits.size(); ++i) {
+        SEPPIA_TEST_CHECK(dec_hits[i] > 0);
+    }
+    for (std::size_t i = 0; i < pf_hits.size(); ++i) {
+        SEPPIA_TEST_CHECK(pf_hits[i] > 0);
+    }
+}
+
+#ifdef SEPPIA_HAS_CUDA
+
+constexpr std::size_t k_sm80 = 0;
+constexpr std::size_t k_sm86 = 1;
+constexpr std::size_t k_sm89 = 2;
+constexpr std::size_t k_sm120 = 3;
+constexpr std::size_t k_sm120a_5090 = 4;
+constexpr std::size_t k_sm120a_pro6000 = 5;
+
+std::array<GpuProfile, 6> make_gpu_profiles(int smem_optin_bytes = 101376) noexcept {
+    GpuProfile sm80{};
+    sm80.name = "sm_80";
+    sm80.facts.cc_major = 8;
+    sm80.facts.cc_minor = 0;
+    sm80.facts.sms = 108;
+    sm80.facts.smem_block_optin_bytes = smem_optin_bytes;
+    sm80.facts.has_l2_evict_first = true;
+    sm80.paths.l2_hints = gpu::L2HintMode::evict_first;
+
     GpuProfile sm86{};
     sm86.name = "sm_86";
     sm86.facts.cc_major = 8;
@@ -55,6 +260,7 @@ std::array<GpuProfile, 5> make_gpu_profiles(int smem_optin_bytes = 101376) noexc
     sm120.facts.sms = 170;
     sm120.facts.smem_block_optin_bytes = smem_optin_bytes;
     sm120.facts.has_fp8 = true;
+    sm120.facts.has_clusters = true;
     sm120.facts.has_pdl = true;
     sm120.facts.has_l2_evict_first = true;
     sm120.paths.l2_hints = gpu::L2HintMode::evict_first;
@@ -70,7 +276,7 @@ std::array<GpuProfile, 5> make_gpu_profiles(int smem_optin_bytes = 101376) noexc
     sm120a_pro6000.name = "sm_120a_pro6000";
     sm120a_pro6000.facts.sms = 188;
 
-    return {sm86, sm89, sm120, sm120a_5090, sm120a_pro6000};
+    return {sm80, sm86, sm89, sm120, sm120a_5090, sm120a_pro6000};
 }
 
 constexpr int linear_tier_rank(nn::LinearPath p) noexcept {
@@ -191,29 +397,6 @@ constexpr std::array<std::pair<int, int>, 4> k_dense_shapes{{
     {151936, 4096},
 }};
 
-constexpr std::array<weights::DenseFormat, 20> k_dense_formats{
-    weights::DenseFormat::bf16,
-    weights::DenseFormat::fp8,
-    weights::DenseFormat::int8,
-    weights::DenseFormat::int4,
-    weights::DenseFormat::q4_0,
-    weights::DenseFormat::q5_0,
-    weights::DenseFormat::q8_0,
-    weights::DenseFormat::q2_k,
-    weights::DenseFormat::q3_k,
-    weights::DenseFormat::q4_k,
-    weights::DenseFormat::q5_k,
-    weights::DenseFormat::q6_k,
-    weights::DenseFormat::iq4_nl,
-    weights::DenseFormat::iq4_xs,
-    weights::DenseFormat::mxfp4,
-    weights::DenseFormat::exl3,
-    weights::DenseFormat::mxfp8,
-    weights::DenseFormat::mxfp8_block32,
-    weights::DenseFormat::nvfp4,
-    weights::DenseFormat::fp8_block,
-};
-
 constexpr bool is_row_dequant_prefill_fmt(weights::DenseFormat fmt) noexcept {
     switch (fmt) {
         case weights::DenseFormat::q4_0:
@@ -235,38 +418,13 @@ constexpr bool is_row_dequant_prefill_fmt(weights::DenseFormat fmt) noexcept {
     }
 }
 
-void test_sm120a_image_guard() {
-    SEPPIA_TEST_CHECK(!gpu::has_sm120a_image(86));
-    SEPPIA_TEST_CHECK(!gpu::has_sm120a_image(89));
-    SEPPIA_TEST_CHECK(!gpu::has_sm120a_image(90));
-    SEPPIA_TEST_CHECK(!gpu::has_sm120a_image(130));
-#if defined(SEPPIA_HAS_SM120F)
-    SEPPIA_TEST_CHECK(gpu::has_sm120a_image(120));
-    SEPPIA_TEST_CHECK(gpu::has_sm120a_image(121));
-#elif defined(SEPPIA_HAS_SM120A)
-#if defined(SEPPIA_HAS_SM120A_ARCH)
-    SEPPIA_TEST_CHECK(gpu::has_sm120a_image(120));
-#else
-    SEPPIA_TEST_CHECK(!gpu::has_sm120a_image(120));
-#endif
-#if defined(SEPPIA_HAS_SM121A_ARCH)
-    SEPPIA_TEST_CHECK(gpu::has_sm120a_image(121));
-#else
-    SEPPIA_TEST_CHECK(!gpu::has_sm120a_image(121));
-#endif
-#else
-    SEPPIA_TEST_CHECK(!gpu::has_sm120a_image(120));
-    SEPPIA_TEST_CHECK(!gpu::has_sm120a_image(121));
-#endif
-}
-
 void test_linear_dispatch_matrix() {
     const DummyBuffers buf{};
     const auto profiles = make_gpu_profiles();
 
     auto check_weight = [&](const weights::Dense& w, const char* tag) {
         for (int m : k_ms) {
-            std::array<nn::LinearPath, 5> chosen{};
+            std::array<nn::LinearPath, 6> chosen{};
             for (std::size_t gi = 0; gi < profiles.size(); ++gi) {
                 chosen[gi] = nn::pick_linear_path(w, m, profiles[gi].facts, profiles[gi].paths,
                                                   true, nullptr, true);
@@ -287,10 +445,10 @@ void test_linear_dispatch_matrix() {
                 }
             }
 
-            gpu::Paths aggressive = profiles[2].paths;
+            gpu::Paths aggressive = profiles[k_sm120].paths;
             aggressive.dense_mma = gpu::DenseMmaPath::block_scaled_120a;
             const nn::LinearPath plain120 =
-                nn::pick_linear_path(w, m, profiles[2].facts, aggressive, true, nullptr, true);
+                nn::pick_linear_path(w, m, profiles[k_sm120].facts, aggressive, true, nullptr, true);
             SEPPIA_TEST_CHECK(plain120 != nn::LinearPath::block_gemm_120a);
             SEPPIA_TEST_CHECK(plain120 != nn::LinearPath::mxfp8_lt);
             SEPPIA_TEST_CHECK(plain120 != nn::LinearPath::nvfp4_lt);
@@ -316,8 +474,8 @@ void test_linear_dispatch_matrix() {
                     w.format == weights::DenseFormat::mxfp8 ||
                     w.format == weights::DenseFormat::mxfp8_block32 ||
                     w.format == weights::DenseFormat::fp8_block) {
-                    SEPPIA_TEST_CHECK(chosen[3] != nn::LinearPath::bf16_dequant);
-                    SEPPIA_TEST_CHECK(chosen[4] != nn::LinearPath::bf16_dequant);
+                    SEPPIA_TEST_CHECK(chosen[k_sm120a_5090] != nn::LinearPath::bf16_dequant);
+                    SEPPIA_TEST_CHECK(chosen[k_sm120a_pro6000] != nn::LinearPath::bf16_dequant);
                 }
 #endif
             }
@@ -331,18 +489,20 @@ void test_linear_dispatch_matrix() {
 
             if (m >= 64) {
                 if (w.format == weights::DenseFormat::fp8 || is_row_dequant_prefill_fmt(w.format)) {
-                    for (std::size_t gi = 1; gi < profiles.size(); ++gi) {
+                    for (std::size_t gi = k_sm89; gi < profiles.size(); ++gi) {
                         SEPPIA_TEST_CHECK(chosen[gi] != nn::LinearPath::bf16_dequant);
                     }
                 }
                 if (w.format == weights::DenseFormat::q8_0 &&
                     w.layout == weights::DenseLayout::row_major) {
-                    SEPPIA_TEST_EQ(chosen[0], nn::LinearPath::q8_tc);
+                    SEPPIA_TEST_EQ(chosen[k_sm80], nn::LinearPath::q8_tc);
+                    SEPPIA_TEST_EQ(chosen[k_sm86], nn::LinearPath::q8_tc);
                 }
                 if (m >= 128 &&
                     (w.format == weights::DenseFormat::int8 ||
                      is_row_dequant_prefill_fmt(w.format))) {
-                    SEPPIA_TEST_CHECK(chosen[0] != nn::LinearPath::bf16_dequant);
+                    SEPPIA_TEST_CHECK(chosen[k_sm80] != nn::LinearPath::bf16_dequant);
+                    SEPPIA_TEST_CHECK(chosen[k_sm86] != nn::LinearPath::bf16_dequant);
                 }
 #ifdef SEPPIA_HAS_SM120A
                 if ((w.format == weights::DenseFormat::nvfp4 &&
@@ -350,16 +510,16 @@ void test_linear_dispatch_matrix() {
                     w.format == weights::DenseFormat::mxfp8 ||
                     w.format == weights::DenseFormat::mxfp8_block32 ||
                     w.format == weights::DenseFormat::fp8_block) {
-                    SEPPIA_TEST_CHECK(chosen[3] != nn::LinearPath::bf16_dequant);
-                    SEPPIA_TEST_CHECK(chosen[4] != nn::LinearPath::bf16_dequant);
+                    SEPPIA_TEST_CHECK(chosen[k_sm120a_5090] != nn::LinearPath::bf16_dequant);
+                    SEPPIA_TEST_CHECK(chosen[k_sm120a_pro6000] != nn::LinearPath::bf16_dequant);
                 }
 #endif
             }
         }
     };
 
-    for (weights::DenseFormat fmt : k_dense_formats) {
-        const std::string fmt_name(weights::name_of(fmt));
+    for (const auto& [fmt_sv, fmt] : weights::k_dense_names) {
+        const std::string fmt_name(fmt_sv);
         for (const auto& [rows, cols] : k_dense_shapes) {
             check_weight(make_dense_weight(buf, fmt, weights::DenseLayout::row_major, rows, cols),
                          (fmt_name + "/row_major").c_str());
@@ -382,16 +542,18 @@ void test_linear_dispatch_matrix() {
                 for (int m : k_ms) {
                     if (m >= 64) {
                         SEPPIA_TEST_EQ(
-                            nn::pick_linear_path(nv_lt, m, profiles[3].facts, profiles[3].paths,
-                                                 true, nullptr, true),
+                            nn::pick_linear_path(nv_lt, m, profiles[k_sm120a_5090].facts,
+                                                 profiles[k_sm120a_5090].paths, true, nullptr,
+                                                 true),
                             nn::LinearPath::nvfp4_lt);
 #ifdef SEPPIA_HAS_SM120A
                         SEPPIA_TEST_EQ(
-                            nn::pick_linear_path(nv_lt, m, profiles[3].facts, profiles[3].paths,
-                                                 true, nullptr, false),
+                            nn::pick_linear_path(nv_lt, m, profiles[k_sm120a_5090].facts,
+                                                 profiles[k_sm120a_5090].paths, true, nullptr,
+                                                 false),
                             nn::LinearPath::block_gemm_120a);
 #endif
-                        for (std::size_t gi = 1; gi < profiles.size(); ++gi) {
+                        for (std::size_t gi = k_sm89; gi < profiles.size(); ++gi) {
                             SEPPIA_TEST_EQ(
                                 nn::pick_linear_path(nv_a16, m, profiles[gi].facts,
                                                      profiles[gi].paths, true, nullptr, true),
@@ -399,8 +561,12 @@ void test_linear_dispatch_matrix() {
                         }
                         if (m >= 128) {
                             SEPPIA_TEST_EQ(
-                                nn::pick_linear_path(nv_a16, m, profiles[0].facts,
-                                                     profiles[0].paths, true, nullptr, true),
+                                nn::pick_linear_path(nv_a16, m, profiles[k_sm80].facts,
+                                                     profiles[k_sm80].paths, true, nullptr, true),
+                                nn::LinearPath::w8a8);
+                            SEPPIA_TEST_EQ(
+                                nn::pick_linear_path(nv_a16, m, profiles[k_sm86].facts,
+                                                     profiles[k_sm86].paths, true, nullptr, true),
                                 nn::LinearPath::w8a8);
                         }
                     }
@@ -422,24 +588,6 @@ void test_linear_dispatch_matrix() {
 }
 
 void test_moe_prefill_dispatch_matrix() {
-    constexpr std::array<weights::ExpertFormat, 15> k_moe_formats{
-        weights::ExpertFormat::nvfp4,
-        weights::ExpertFormat::mxfp4,
-        weights::ExpertFormat::mxfp8,
-        weights::ExpertFormat::mxfp8_block32,
-        weights::ExpertFormat::fp8_block,
-        weights::ExpertFormat::bf16,
-        weights::ExpertFormat::fp8,
-        weights::ExpertFormat::int8,
-        weights::ExpertFormat::q8_0,
-        weights::ExpertFormat::q3_k,
-        weights::ExpertFormat::q4_k,
-        weights::ExpertFormat::q5_k,
-        weights::ExpertFormat::q6_k,
-        weights::ExpertFormat::iq4_nl,
-        weights::ExpertFormat::iq4_xs,
-    };
-
     struct LayoutAct {
         weights::GateUpLayout layout;
         kernels::moe::MoeAct act;
@@ -459,8 +607,8 @@ void test_moe_prefill_dispatch_matrix() {
 
     for (int smem_optin : {101376, 49152}) {
         const auto profiles = make_gpu_profiles(smem_optin);
-        for (weights::ExpertFormat fmt : k_moe_formats) {
-            const std::string fmt_name(weights::name_of(fmt));
+        for (const auto& [fmt_sv, fmt] : weights::k_expert_names) {
+            const std::string fmt_name(fmt_sv);
             for (const auto& la : k_layouts) {
                 for (const auto& [hidden, inter] : k_moe_shapes) {
                     kernels::moe::Shape shape{};
@@ -472,7 +620,7 @@ void test_moe_prefill_dispatch_matrix() {
 
                     for (bool is_gate_up : {true, false}) {
                         for (int tokens : k_ms) {
-                            std::array<nn::PrefillGemmKind, 5> chosen{};
+                            std::array<nn::PrefillGemmKind, 6> chosen{};
                             for (std::size_t gi = 0; gi < profiles.size(); ++gi) {
                                 const auto pol =
                                     nn::moe_policy(profiles[gi].facts, profiles[gi].paths);
@@ -500,9 +648,10 @@ void test_moe_prefill_dispatch_matrix() {
                                 }
                             }
 
-                            gpu::Paths aggressive = profiles[2].paths;
+                            gpu::Paths aggressive = profiles[k_sm120].paths;
                             aggressive.moe_mma = gpu::MoeMmaPath::block_scaled_120a;
-                            const auto plain_pol = nn::moe_policy(profiles[2].facts, aggressive);
+                            const auto plain_pol =
+                                nn::moe_policy(profiles[k_sm120].facts, aggressive);
                             const nn::PrefillGemmKind plain120 = nn::pick_moe_prefill_gemm(
                                 fmt, la.layout, is_gate_up, tokens, plain_pol, shape, false);
                             SEPPIA_TEST_CHECK(plain120 != nn::PrefillGemmKind::nvfp4);
@@ -527,7 +676,7 @@ void test_moe_prefill_dispatch_matrix() {
                             if (smem_optin == 101376 &&
                                 la.layout == weights::GateUpLayout::split &&
                                 fmt == weights::ExpertFormat::fp8_block) {
-                                for (std::size_t gi = 1; gi < profiles.size(); ++gi) {
+                                for (std::size_t gi = k_sm89; gi < profiles.size(); ++gi) {
                                     SEPPIA_TEST_CHECK(chosen[gi] != nn::PrefillGemmKind::bf16);
                                 }
                             }
@@ -543,26 +692,14 @@ void test_split_mlp_dispatch_matrix() {
     const DummyBuffers buf{};
     const auto profiles = make_gpu_profiles();
 
-    constexpr std::array<weights::DenseFormat, 9> k_mlp_formats{
-        weights::DenseFormat::nvfp4,
-        weights::DenseFormat::mxfp8,
-        weights::DenseFormat::mxfp8_block32,
-        weights::DenseFormat::fp8_block,
-        weights::DenseFormat::bf16,
-        weights::DenseFormat::fp8,
-        weights::DenseFormat::int8,
-        weights::DenseFormat::q8_0,
-        weights::DenseFormat::q4_k,
-    };
-
     constexpr std::array<std::pair<int, int>, 3> k_mlp_shapes{{
         {2048, 2048},
         {4096, 4096},
         {24576, 4096},
     }};
 
-    for (weights::DenseFormat fmt : k_mlp_formats) {
-        const std::string fmt_name(weights::name_of(fmt));
+    for (const auto& [fmt_sv, fmt] : weights::k_dense_names) {
+        const std::string fmt_name(fmt_sv);
         for (const auto& [hidden, in_cols] : k_mlp_shapes) {
             nn::Mlp mlp{};
             mlp.fc1.w = make_dense_weight(buf, fmt, weights::DenseLayout::row_major, hidden, in_cols);
@@ -571,7 +708,7 @@ void test_split_mlp_dispatch_matrix() {
             mlp.act = nn::Activation::swiglu;
 
             for (int m : k_ms) {
-                std::array<nn::SplitMlpPath, 5> chosen{};
+                std::array<nn::SplitMlpPath, 6> chosen{};
                 for (std::size_t gi = 0; gi < profiles.size(); ++gi) {
                     chosen[gi] =
                         nn::pick_split_mlp_path(mlp, m, profiles[gi].facts, profiles[gi].paths);
@@ -606,29 +743,13 @@ void test_head_dispatch_matrix() {
     const DummyBuffers buf{};
     const auto profiles = make_gpu_profiles();
 
-    constexpr std::array<weights::DenseFormat, 13> k_head_formats{
-        weights::DenseFormat::bf16,
-        weights::DenseFormat::fp8,
-        weights::DenseFormat::int8,
-        weights::DenseFormat::nvfp4,
-        weights::DenseFormat::mxfp8,
-        weights::DenseFormat::mxfp8_block32,
-        weights::DenseFormat::fp8_block,
-        weights::DenseFormat::q4_0,
-        weights::DenseFormat::q8_0,
-        weights::DenseFormat::q4_k,
-        weights::DenseFormat::q6_k,
-        weights::DenseFormat::mxfp4,
-        weights::DenseFormat::exl3,
-    };
-
     constexpr std::array<std::pair<int, int>, 2> k_head_shapes{{
         {151936, 4096},
         {151936, 2304},
     }};
 
-    for (weights::DenseFormat fmt : k_head_formats) {
-        const std::string fmt_name(weights::name_of(fmt));
+    for (const auto& [fmt_sv, fmt] : weights::k_dense_names) {
+        const std::string fmt_name(fmt_sv);
         for (const auto& [vocab, cols] : k_head_shapes) {
             if (fmt == weights::DenseFormat::exl3 && (vocab % 128 != 0 || cols % 128 != 0)) {
                 continue;
@@ -636,7 +757,7 @@ void test_head_dispatch_matrix() {
             const auto w =
                 make_dense_weight(buf, fmt, weights::DenseLayout::row_major, vocab, cols);
             for (int m : k_ms) {
-                std::array<nn::HeadPath, 5> chosen{};
+                std::array<nn::HeadPath, 6> chosen{};
                 for (std::size_t gi = 0; gi < profiles.size(); ++gi) {
                     chosen[gi] =
                         nn::pick_head_path(w, m, profiles[gi].facts, profiles[gi].paths, true);
@@ -656,10 +777,10 @@ void test_head_dispatch_matrix() {
                     }
                 }
 
-                gpu::Paths aggressive = profiles[2].paths;
+                gpu::Paths aggressive = profiles[k_sm120].paths;
                 aggressive.dense_mma = gpu::DenseMmaPath::block_scaled_120a;
                 const nn::HeadPath plain120 =
-                    nn::pick_head_path(w, m, profiles[2].facts, aggressive, true);
+                    nn::pick_head_path(w, m, profiles[k_sm120].facts, aggressive, true);
                 SEPPIA_TEST_CHECK(plain120 != nn::HeadPath::block_gemm_120a);
                 SEPPIA_TEST_CHECK(plain120 != nn::HeadPath::mxfp8_lt);
 
@@ -795,7 +916,8 @@ int audit_linear_reachability_2d() {
         ++cell.hits;
     };
 
-    for (F fmt : k_dense_formats) {
+    for (const auto& [fmt_sv, fmt] : weights::k_dense_names) {
+        (void)fmt_sv;
         for (const auto& [rows, cols] : k_shapes) {
             if (rows == 1 && fmt != F::bf16) continue;
             const auto w_rm = make_dense_weight(buf, fmt, weights::DenseLayout::row_major, rows, cols);
@@ -993,8 +1115,6 @@ int audit_moe_decode_reachability_2d() {
     alignas(64) std::byte ws_buf[64]{};
     const kernels::moe::Workspace ws{ws_buf, std::size_t{64} << 20, nullptr, 0};
 
-    constexpr std::array<F, 8> k_fmts{
-        F::nvfp4, F::mxfp4, F::mxfp8, F::fp8_block, F::q4_k, F::iq3_s, F::q2_k, F::bf16};
     constexpr std::array<kernels::moe::Shape, 3> k_shapes{{
         {2304, 1152, 128, 8, false, 0.0f, kernels::moe::MoeAct::swiglu, 0.0f},
         {2048, 512, 256, 8, false, 0.0f, kernels::moe::MoeAct::swiglu, 0.0f},
@@ -1005,7 +1125,8 @@ int audit_moe_decode_reachability_2d() {
     std::map<std::pair<UP, F>, HitCell> up_hits;
     std::map<std::pair<DP, F>, HitCell> down_hits;
 
-    for (F fmt : k_fmts) {
+    for (const auto& [fmt_sv, fmt] : weights::k_expert_names) {
+        (void)fmt_sv;
         for (const auto& shape : k_shapes) {
             for (auto layout : {weights::ExpertLayout::row_major, weights::ExpertLayout::s8tc_16x256}) {
                 if (layout == weights::ExpertLayout::s8tc_16x256 && fmt != F::q4_k) continue;
@@ -1077,9 +1198,10 @@ void test_nvfp4_act_scale_routing_sm120a_vs_sm89() {
     DummyBuffers buf{};
     alignas(256) std::array<std::byte, 4096> swz_buf{};
     const auto profiles = make_gpu_profiles();
-    const auto& sm86 = profiles[0];
-    const auto& sm89 = profiles[1];
-    const auto& sm120a = profiles[3];
+    const auto& sm80 = profiles[k_sm80];
+    const auto& sm86 = profiles[k_sm86];
+    const auto& sm89 = profiles[k_sm89];
+    const auto& sm120a = profiles[k_sm120a_5090];
 
     struct Case {
         int rows;
@@ -1105,6 +1227,12 @@ void test_nvfp4_act_scale_routing_sm120a_vs_sm89() {
                 nn::LinearPath::nvfp4_lt);
             SEPPIA_TEST_EQ(
                 nn::pick_linear_path(w, m, sm89.facts, sm89.paths, true, nullptr, true),
+                nn::LinearPath::fp8_dequant);
+            SEPPIA_TEST_CHECK(
+                nn::pick_linear_path(w, m, sm80.facts, sm80.paths, true, nullptr, true) !=
+                nn::LinearPath::nvfp4_lt);
+            SEPPIA_TEST_CHECK(
+                nn::pick_linear_path(w, m, sm80.facts, sm80.paths, true, nullptr, true) !=
                 nn::LinearPath::fp8_dequant);
             SEPPIA_TEST_CHECK(
                 nn::pick_linear_path(w, m, sm86.facts, sm86.paths, true, nullptr, true) !=
@@ -1136,16 +1264,71 @@ void test_dispatch_reachability_2d() {
     SEPPIA_TEST_EQ(total_dead, 0);
 }
 
+void test_v26_all7_sms_all30_dense_all29_expert() {
+    const DummyBuffers buf{};
+    const auto all7 = make_all7_gpu_profiles();
+    for (const auto& [name, fmt] : weights::k_dense_names) {
+        (void)name;
+        const auto w =
+            make_dense_weight(buf, fmt, weights::DenseLayout::row_major, 2048, 2048);
+        for (int m : {1, 8, 32, 64, 128}) {
+            for (const GpuProfile& gp : all7) {
+                const nn::LinearPath lp =
+                    nn::pick_linear_path(w, m, gp.facts, gp.paths, true, nullptr, true);
+                if (!gp.facts.has_block_scaled_mma) {
+                    SEPPIA_TEST_CHECK(lp != nn::LinearPath::block_gemm_120a);
+                    SEPPIA_TEST_CHECK(lp != nn::LinearPath::mxfp8_lt);
+                    SEPPIA_TEST_CHECK(lp != nn::LinearPath::nvfp4_lt);
+                }
+                if (!gp.facts.has_fp8) {
+                    SEPPIA_TEST_CHECK(lp != nn::LinearPath::fp8_dequant);
+                    SEPPIA_TEST_CHECK(lp != nn::LinearPath::native_fp8);
+                }
+            }
+        }
+    }
+    kernels::moe::Shape shape{};
+    shape.hidden = 2048;
+    shape.inter = 1024;
+    shape.experts = 128;
+    shape.top_k = 8;
+    shape.act = kernels::moe::MoeAct::swiglu;
+    for (const auto& [name, fmt] : weights::k_expert_names) {
+        (void)name;
+        for (int m : {1, 8, 64}) {
+            for (const GpuProfile& gp : all7) {
+                const auto pol = nn::moe_policy(gp.facts, gp.paths);
+                const nn::PrefillGemmKind pk = nn::pick_moe_prefill_gemm(
+                    fmt, weights::GateUpLayout::split, true, m, pol, shape, false);
+                if (!gp.facts.has_block_scaled_mma) {
+                    SEPPIA_TEST_CHECK(pk != nn::PrefillGemmKind::nvfp4);
+                    SEPPIA_TEST_CHECK(pk != nn::PrefillGemmKind::mxfp4_120a);
+                    SEPPIA_TEST_CHECK(pk != nn::PrefillGemmKind::mxfp8_120a);
+                }
+                if (!gp.facts.has_fp8) {
+                    SEPPIA_TEST_CHECK(pk != nn::PrefillGemmKind::fp8);
+                }
+            }
+        }
+    }
+}
+
+#endif
+
 }  // namespace
 
 int main() {
     return seppia::test::run("dispatch_matrix", [] {
         test_sm120a_image_guard();
+        test_attn_dispatch_matrix();
+#ifdef SEPPIA_HAS_CUDA
         test_linear_dispatch_matrix();
         test_moe_prefill_dispatch_matrix();
         test_split_mlp_dispatch_matrix();
         test_head_dispatch_matrix();
         test_nvfp4_act_scale_routing_sm120a_vs_sm89();
         test_dispatch_reachability_2d();
+        test_v26_all7_sms_all30_dense_all29_expert();
+#endif
     });
 }

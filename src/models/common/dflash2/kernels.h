@@ -2,6 +2,7 @@
 
 #include "kernels/head/topk_lm_head.h"
 #include "models/common/dflash2_config.h"
+#include "seppia/gpu_facts.h"
 
 #include <cuda_bf16.h>
 
@@ -50,10 +51,12 @@ void quantize_int4_g32(const __nv_bfloat16* w_bf16, int rows, int cols, uint32_t
                        uint16_t* out_scales_f16, Stream stream);
 
 void int4_gemv_bf16(const __nv_bfloat16* x, int m, const weights::Dense& w, __nv_bfloat16* out,
-                    bool add_to_out, Stream stream);
+                    bool add_to_out, const gpu::Facts& facts, const gpu::Paths& paths,
+                    Stream stream);
 
 void int4_gemv_swiglu_bf16(const __nv_bfloat16* x, int m, const weights::Dense& w,
-                           __nv_bfloat16* out, Stream stream);
+                           __nv_bfloat16* out, const gpu::Facts& facts, const gpu::Paths& paths,
+                           Stream stream);
 
 bool supports_compact_q4_head(const weights::Dense& w) noexcept;
 
@@ -63,7 +66,8 @@ void repack_to_q4_tiles(const weights::Dense& w, int max_rows, void* dst_q4_tile
 
 void q4_lm_head_topk(const __nv_bfloat16* x, int m, int k, const void* q4_tiles, int prefix_vocab,
                      const weights::Dense& hot_w, int total_vocab, int top_k, int32_t* q8_qs_ws,
-                     float* q8_d_ws, float* stage_vals, int32_t* stage_ids, Stream stream);
+                     float* q8_d_ws, float* stage_vals, int32_t* stage_ids,
+                     const gpu::Facts& facts, const gpu::Paths& paths, Stream stream);
 
 void grouped_conv_add_norm(const __nv_bfloat16* x, const __nv_bfloat16* delta,
                            const __nv_bfloat16* base, const __nv_bfloat16* norm_w,

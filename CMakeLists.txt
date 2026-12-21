@@ -982,8 +982,11 @@ if(SEPPIA_BUILD_TESTS)
   endif()
   if(SEPPIA_ENABLE_CUDA)
     seppia_add_test(cpu models_dflash2 tests/cpu/models_dflash2.cpp seppia_models_common)
+    seppia_add_test(cpu dispatch_matrix tests/cpu/dispatch_matrix.cpp seppia_nn)
+    target_compile_definitions(test_dispatch_matrix PRIVATE SEPPIA_HAS_CUDA=1)
   else()
     seppia_add_test(cpu models_dflash2 tests/cpu/models_dflash2.cpp seppia_models_common_host)
+    seppia_add_test(cpu dispatch_matrix tests/cpu/dispatch_matrix.cpp seppia_gpu_host)
   endif()
   seppia_add_test(cpu text_pyjson tests/cpu/text_pyjson.cpp seppia_text)
   seppia_add_test(cpu text_tokenizer tests/cpu/text_tokenizer.cpp seppia_text seppia_model_inkling2_host seppia_model_deepseek_host)
@@ -1087,6 +1090,7 @@ if(SEPPIA_BUILD_TESTS)
     models_nemochonk
     models_deepseek_engram
     models_dflash2
+    dispatch_matrix
     draft_suffix
     spec_auto_budget
     spec_policy
@@ -1126,8 +1130,6 @@ if(SEPPIA_BUILD_TESTS)
     set_tests_properties(nn_ctx PROPERTIES LABELS "cpu;mt")
     seppia_add_test(cpu nn_ctx_exactness_invariants tests/cpu/nn_ctx_exactness_invariants.cpp seppia_nn)
     set_tests_properties(nn_ctx_exactness_invariants PROPERTIES LABELS "cpu;mt")
-    seppia_add_test(cpu dispatch_matrix tests/cpu/dispatch_matrix.cpp seppia_nn)
-    set_tests_properties(dispatch_matrix PROPERTIES LABELS "cpu;mt")
     seppia_add_test(l0 tier_disk_pinned tests/l0/tier_disk_pinned.cpp seppia_tier_cuda)
     seppia_add_test(l0 core_dma_batch tests/l0/core_dma_batch.cpp seppia_core_cuda seppia_kernels_blas seppia_gpu_cuda)
     seppia_add_test(l0 models_expert_tier tests/l0/models_expert_tier.cpp seppia_models_common seppia_gpu_cuda)

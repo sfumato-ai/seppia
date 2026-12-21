@@ -354,7 +354,7 @@ fused_kv_norm_rope_store_kernel(const __nv_bfloat16* __restrict__ kv,
         const __nv_bfloat16* v_src = src_row + kv_dim + vh * HeadDim;
         __nv_bfloat16* v_dst =
             dst_v_ring + static_cast<std::size_t>(slot) * static_cast<std::size_t>(kv_dim) +
-            vh * HeadDim;
+            static_cast<std::size_t>(vh) * HeadDim;
         pdl_launch_dependents();
         if constexpr (HeadDim == 128) {
             reinterpret_cast<uint2*>(v_dst)[lane] =
@@ -369,7 +369,7 @@ fused_kv_norm_rope_store_kernel(const __nv_bfloat16* __restrict__ kv,
     const __nv_bfloat16* src = src_row + h_idx * HeadDim;
     __nv_bfloat16* dst =
         dst_k_ring + static_cast<std::size_t>(slot) * static_cast<std::size_t>(kv_dim) +
-        h_idx * HeadDim;
+        static_cast<std::size_t>(h_idx) * HeadDim;
     if constexpr (!ApplyRope) {
         (void)neg_2_log_theta_over_d;
     }

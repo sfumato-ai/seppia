@@ -160,7 +160,7 @@ quantize_int4_g32_kernel(const __nv_bfloat16* __restrict__ w_bf16, int rows, int
     }
 }
 
-template <int SplitK, int MBlocks>
+template <int SplitK, int MBlocks, seppia::kernels::l2::Evict Evict>
 __device__ __forceinline__ void int4_g32_mma_accum(
     const __nv_bfloat16* __restrict__ x, const uint32_t* __restrict__ qwords,
     const uint16_t* __restrict__ scales_f16, int cols, int m_base, int m_tile, int sk, int g,
@@ -173,19 +173,15 @@ __device__ __forceinline__ void int4_g32_mma_accum(
     const uint32_t* qb_base = qwords + static_cast<std::size_t>(valid_b ? rb : 0) * row_words;
     const uint16_t* sa_base = scales_f16 + static_cast<std::size_t>(valid_a ? ra : 0) * row_scales;
     const uint16_t* sb_base = scales_f16 + static_cast<std::size_t>(valid_b ? rb : 0) * row_scales;
-    const uint64_t wpol = seppia::kernels::l2::policy<seppia::kernels::l2::Evict::first>();
+    const uint64_t wpol = seppia::kernels::l2::policy<Evict>();
 
     auto load_sg = [&](int sg, uint4& av, uint4& bv, uint2& sa_p, uint2& sb_p) {
         const std::size_t w_off =
             static_cast<std::size_t>(sg) * 16u + static_cast<std::size_t>(t) * 4u;
-        av = valid_a
-                 ? seppia::kernels::l2::ld_stream<seppia::kernels::l2::Evict::first>(
-                       qa_base + w_off, wpol)
-                 : make_uint4(0x88888888u, 0x88888888u, 0x88888888u, 0x88888888u);
-        bv = valid_b
-                 ? seppia::kernels::l2::ld_stream<seppia::kernels::l2::Evict::first>(
-                       qb_base + w_off, wpol)
-                 : make_uint4(0x88888888u, 0x88888888u, 0x88888888u, 0x88888888u);
+        av = valid_a ? seppia::kernels::l2::ld_stream<Evict>(qa_base + w_off, wpol)
+                     : make_uint4(0x88888888u, 0x88888888u, 0x88888888u, 0x88888888u);
+        bv = valid_b ? seppia::kernels::l2::ld_stream<Evict>(qb_base + w_off, wpol)
+                     : make_uint4(0x88888888u, 0x88888888u, 0x88888888u, 0x88888888u);
         sa_p = valid_a ? seppia::kernels::ld_ro_weight_u32x2(
                              reinterpret_cast<const uint2*>(sa_base + static_cast<std::size_t>(sg) * 4u))
                        : make_uint2(0u, 0u);
@@ -274,7 +270,7 @@ __device__ __forceinline__ void int4_g32_mma_accum(
     }
 }
 
-template <int SplitK, int MBlocks>
+template <int SplitK, int MBlocks, seppia::kernels::l2::Evict Evict>
 __device__ __forceinline__ void int4_g128_mma_accum(
     const __nv_bfloat16* __restrict__ x, const uint32_t* __restrict__ qwords,
     const uint16_t* __restrict__ scales_f16, int cols, int m_base, int m_tile, int sk, int g,
@@ -286,19 +282,15 @@ __device__ __forceinline__ void int4_g128_mma_accum(
     const uint32_t* qb_base = qwords + static_cast<std::size_t>(valid_b ? rb : 0) * row_words;
     const uint16_t* sa_base = scales_f16 + static_cast<std::size_t>(valid_a ? ra : 0) * num_groups;
     const uint16_t* sb_base = scales_f16 + static_cast<std::size_t>(valid_b ? rb : 0) * num_groups;
-    const uint64_t wpol = seppia::kernels::l2::policy<seppia::kernels::l2::Evict::first>();
+    const uint64_t wpol = seppia::kernels::l2::policy<Evict>();
 
     auto load_grp = [&](int grp, uint4& av, uint4& bv, float& sa, float& sb) {
         const std::size_t w_off =
             static_cast<std::size_t>(grp) * 16u + static_cast<std::size_t>(t) * 4u;
-        av = valid_a
-                 ? seppia::kernels::l2::ld_stream<seppia::kernels::l2::Evict::first>(
-                       qa_base + w_off, wpol)
-                 : make_uint4(0x88888888u, 0x88888888u, 0x88888888u, 0x88888888u);
-        bv = valid_b
-                 ? seppia::kernels::l2::ld_stream<seppia::kernels::l2::Evict::first>(
-                       qb_base + w_off, wpol)
-                 : make_uint4(0x88888888u, 0x88888888u, 0x88888888u, 0x88888888u);
+        av = valid_a ? seppia::kernels::l2::ld_stream<Evict>(qa_base + w_off, wpol)
+                     : make_uint4(0x88888888u, 0x88888888u, 0x88888888u, 0x88888888u);
+        bv = valid_b ? seppia::kernels::l2::ld_stream<Evict>(qb_base + w_off, wpol)
+                     : make_uint4(0x88888888u, 0x88888888u, 0x88888888u, 0x88888888u);
         sa = valid_a ? __half2float(__ushort_as_half(seppia::kernels::ld_ro_weight_u16(sa_base + grp)))
                      : 0.0f;
         sb = valid_b ? __half2float(__ushort_as_half(seppia::kernels::ld_ro_weight_u16(sb_base + grp)))
@@ -389,7 +381,7 @@ __device__ __forceinline__ void int4_g128_mma_accum(
     }
 }
 
-template <int SplitK, bool AddToOut, int MBlocks = 1>
+template <int SplitK, bool AddToOut, int MBlocks, seppia::kernels::l2::Evict Evict>
 __global__ void __launch_bounds__(SplitK * 32)
 int4_g32_gemv_bf16_kernel(const __nv_bfloat16* __restrict__ x, int m,
                           const uint32_t* __restrict__ qwords,
@@ -411,8 +403,8 @@ int4_g32_gemv_bf16_kernel(const __nv_bfloat16* __restrict__ x, int m,
     const bool valid_b = rb < rows;
 
     float acc[MBlocks][4];
-    int4_g32_mma_accum<SplitK, MBlocks>(x, qwords, scales_f16, cols, m_base, m_tile, warp, g, t,
-                                        ra, rb, valid_a, valid_b, zero_opaque, acc);
+    int4_g32_mma_accum<SplitK, MBlocks, Evict>(x, qwords, scales_f16, cols, m_base, m_tile, warp, g,
+                                               t, ra, rb, valid_a, valid_b, zero_opaque, acc);
     pdl_launch_dependents();
 
     __shared__ float cs[SplitK][8][16];
@@ -451,7 +443,7 @@ int4_g32_gemv_bf16_kernel(const __nv_bfloat16* __restrict__ x, int m,
     }
 }
 
-template <int SplitK, bool AddToOut, int MBlocks = 1>
+template <int SplitK, bool AddToOut, int MBlocks, seppia::kernels::l2::Evict Evict>
 __global__ void __launch_bounds__(SplitK * 32, (SplitK == 4 && MBlocks == 1) ? 8 : 1)
 int4_gemv_bf16_kernel(const __nv_bfloat16* __restrict__ x, int m,
                       const uint32_t* __restrict__ qwords,
@@ -473,8 +465,8 @@ int4_gemv_bf16_kernel(const __nv_bfloat16* __restrict__ x, int m,
     const bool valid_b = rb < rows;
 
     float acc[MBlocks][4];
-    int4_g128_mma_accum<SplitK, MBlocks>(x, qwords, scales_f16, cols, m_base, m_tile, warp, g, t,
-                                         ra, rb, valid_a, valid_b, zero_opaque, acc);
+    int4_g128_mma_accum<SplitK, MBlocks, Evict>(x, qwords, scales_f16, cols, m_base, m_tile, warp,
+                                                g, t, ra, rb, valid_a, valid_b, zero_opaque, acc);
     pdl_launch_dependents();
 
     __shared__ float cs[SplitK][8][16];
@@ -513,7 +505,7 @@ int4_gemv_bf16_kernel(const __nv_bfloat16* __restrict__ x, int m,
     }
 }
 
-template <int SplitK, int MBlocks, bool IsG32>
+template <int SplitK, int MBlocks, bool IsG32, seppia::kernels::l2::Evict Evict>
 __global__ void __launch_bounds__(2 * SplitK * 32)
 int4_gemv_swiglu_bf16_kernel(const __nv_bfloat16* __restrict__ x, int m,
                              const uint32_t* __restrict__ qwords,
@@ -539,11 +531,13 @@ int4_gemv_swiglu_bf16_kernel(const __nv_bfloat16* __restrict__ x, int m,
 
     float acc[MBlocks][4];
     if constexpr (IsG32) {
-        int4_g32_mma_accum<SplitK, MBlocks>(x, qwords, scales_f16, cols, m_base, m_tile, sk, g, t,
-                                            ra, rb, valid_a, valid_b, zero_opaque, acc);
+        int4_g32_mma_accum<SplitK, MBlocks, Evict>(x, qwords, scales_f16, cols, m_base, m_tile, sk,
+                                                   g, t, ra, rb, valid_a, valid_b, zero_opaque,
+                                                   acc);
     } else {
-        int4_g128_mma_accum<SplitK, MBlocks>(x, qwords, scales_f16, cols, m_base, m_tile, sk, g, t,
-                                             ra, rb, valid_a, valid_b, zero_opaque, acc);
+        int4_g128_mma_accum<SplitK, MBlocks, Evict>(x, qwords, scales_f16, cols, m_base, m_tile, sk,
+                                                    g, t, ra, rb, valid_a, valid_b, zero_opaque,
+                                                    acc);
     }
     pdl_launch_dependents();
 
@@ -582,7 +576,7 @@ int4_gemv_swiglu_bf16_kernel(const __nv_bfloat16* __restrict__ x, int m,
     }
 }
 
-template <int SplitK, int MBlocks>
+template <int SplitK, int MBlocks, seppia::kernels::l2::Evict Evict>
 void launch_int4_gemv_split(dim3 grid, const __nv_bfloat16* x, int m, const uint32_t* qw,
                             const uint16_t* sc, int rows, int cols, __nv_bfloat16* out,
                             bool is_g32, bool add_to_out, Stream stream) {
@@ -590,22 +584,22 @@ void launch_int4_gemv_split(dim3 grid, const __nv_bfloat16* x, int m, const uint
     const dim3 block(static_cast<unsigned>(SplitK * 32));
     if (is_g32) {
         if (add_to_out) {
-            CUDA_CHECK(pdl_launch(int4_g32_gemv_bf16_kernel<SplitK, true, MBlocks>, grid, block, 0,
-                                  stream, pdl, x, m, qw, sc, rows, cols, out, 0u));
+            CUDA_CHECK(pdl_launch(int4_g32_gemv_bf16_kernel<SplitK, true, MBlocks, Evict>, grid,
+                                  block, 0, stream, pdl, x, m, qw, sc, rows, cols, out, 0u));
         } else {
-            CUDA_CHECK(pdl_launch(int4_g32_gemv_bf16_kernel<SplitK, false, MBlocks>, grid, block, 0,
-                                  stream, pdl, x, m, qw, sc, rows, cols, out, 0u));
+            CUDA_CHECK(pdl_launch(int4_g32_gemv_bf16_kernel<SplitK, false, MBlocks, Evict>, grid,
+                                  block, 0, stream, pdl, x, m, qw, sc, rows, cols, out, 0u));
         }
     } else if (add_to_out) {
-        CUDA_CHECK(pdl_launch(int4_gemv_bf16_kernel<SplitK, true, MBlocks>, grid, block, 0, stream,
-                              pdl, x, m, qw, sc, rows, cols, out, 0u));
+        CUDA_CHECK(pdl_launch(int4_gemv_bf16_kernel<SplitK, true, MBlocks, Evict>, grid, block, 0,
+                              stream, pdl, x, m, qw, sc, rows, cols, out, 0u));
     } else {
-        CUDA_CHECK(pdl_launch(int4_gemv_bf16_kernel<SplitK, false, MBlocks>, grid, block, 0, stream,
-                              pdl, x, m, qw, sc, rows, cols, out, 0u));
+        CUDA_CHECK(pdl_launch(int4_gemv_bf16_kernel<SplitK, false, MBlocks, Evict>, grid, block, 0,
+                              stream, pdl, x, m, qw, sc, rows, cols, out, 0u));
     }
 }
 
-template <int MBlocks>
+template <int MBlocks, seppia::kernels::l2::Evict Evict>
 void dispatch_int4_gemv_mb(const __nv_bfloat16* x, int m, const weights::Dense& w,
                            __nv_bfloat16* out, bool add_to_out, Stream stream) {
     const unsigned gy = static_cast<unsigned>((m + MBlocks * 8 - 1) / (MBlocks * 8));
@@ -615,33 +609,33 @@ void dispatch_int4_gemv_mb(const __nv_bfloat16* x, int m, const weights::Dense& 
     const int num_groups = w.cols >> 7;
     const bool is_g32 = (w.group_elems == 32);
     if (w.rows <= 2560 && num_groups == 16) {
-        launch_int4_gemv_split<16, MBlocks>(grid, x, m, qw, sc, w.rows, w.cols, out, is_g32,
-                                            add_to_out, stream);
+        launch_int4_gemv_split<16, MBlocks, Evict>(grid, x, m, qw, sc, w.rows, w.cols, out, is_g32,
+                                                   add_to_out, stream);
     } else if (w.rows <= 2560 && num_groups >= 8) {
-        launch_int4_gemv_split<8, MBlocks>(grid, x, m, qw, sc, w.rows, w.cols, out, is_g32,
-                                           add_to_out, stream);
+        launch_int4_gemv_split<8, MBlocks, Evict>(grid, x, m, qw, sc, w.rows, w.cols, out, is_g32,
+                                                  add_to_out, stream);
     } else {
-        launch_int4_gemv_split<4, MBlocks>(grid, x, m, qw, sc, w.rows, w.cols, out, is_g32,
-                                           add_to_out, stream);
+        launch_int4_gemv_split<4, MBlocks, Evict>(grid, x, m, qw, sc, w.rows, w.cols, out, is_g32,
+                                                  add_to_out, stream);
     }
 }
 
-template <int SplitK, int MBlocks>
+template <int SplitK, int MBlocks, seppia::kernels::l2::Evict Evict>
 void launch_int4_swiglu_split(dim3 grid, const __nv_bfloat16* x, int m, const uint32_t* qw,
                               const uint16_t* sc, int inter, int cols, __nv_bfloat16* out,
                               bool is_g32, Stream stream) {
     const bool pdl = pdl_device_enabled();
     const dim3 block(static_cast<unsigned>(2 * SplitK * 32));
     if (is_g32) {
-        CUDA_CHECK(pdl_launch(int4_gemv_swiglu_bf16_kernel<SplitK, MBlocks, true>, grid, block, 0,
-                              stream, pdl, x, m, qw, sc, inter, cols, out, 0u));
+        CUDA_CHECK(pdl_launch(int4_gemv_swiglu_bf16_kernel<SplitK, MBlocks, true, Evict>, grid,
+                              block, 0, stream, pdl, x, m, qw, sc, inter, cols, out, 0u));
     } else {
-        CUDA_CHECK(pdl_launch(int4_gemv_swiglu_bf16_kernel<SplitK, MBlocks, false>, grid, block, 0,
-                              stream, pdl, x, m, qw, sc, inter, cols, out, 0u));
+        CUDA_CHECK(pdl_launch(int4_gemv_swiglu_bf16_kernel<SplitK, MBlocks, false, Evict>, grid,
+                              block, 0, stream, pdl, x, m, qw, sc, inter, cols, out, 0u));
     }
 }
 
-template <int MBlocks>
+template <int MBlocks, seppia::kernels::l2::Evict Evict>
 void dispatch_int4_swiglu_mb(const __nv_bfloat16* x, int m, const weights::Dense& w,
                              __nv_bfloat16* out, Stream stream) {
     const int inter = w.rows >> 1;
@@ -652,12 +646,30 @@ void dispatch_int4_swiglu_mb(const __nv_bfloat16* x, int m, const weights::Dense
     const int num_groups = w.cols >> 7;
     const bool is_g32 = (w.group_elems == 32);
     if (inter <= 2560 && num_groups >= 8) {
-        launch_int4_swiglu_split<8, MBlocks>(grid, x, m, qw, sc, inter, w.cols, out, is_g32,
-                                             stream);
+        launch_int4_swiglu_split<8, MBlocks, Evict>(grid, x, m, qw, sc, inter, w.cols, out, is_g32,
+                                                    stream);
     } else {
-        launch_int4_swiglu_split<4, MBlocks>(grid, x, m, qw, sc, inter, w.cols, out, is_g32,
-                                             stream);
+        launch_int4_swiglu_split<4, MBlocks, Evict>(grid, x, m, qw, sc, inter, w.cols, out, is_g32,
+                                                    stream);
     }
+}
+
+template <seppia::kernels::l2::Evict Evict>
+void dispatch_int4_gemv(const __nv_bfloat16* x, int m, const weights::Dense& w, __nv_bfloat16* out,
+                        bool add_to_out, Stream stream) {
+    if (m <= 8) dispatch_int4_gemv_mb<1, Evict>(x, m, w, out, add_to_out, stream);
+    else if (m <= 16) dispatch_int4_gemv_mb<2, Evict>(x, m, w, out, add_to_out, stream);
+    else if (m <= 24) dispatch_int4_gemv_mb<3, Evict>(x, m, w, out, add_to_out, stream);
+    else dispatch_int4_gemv_mb<4, Evict>(x, m, w, out, add_to_out, stream);
+}
+
+template <seppia::kernels::l2::Evict Evict>
+void dispatch_int4_swiglu(const __nv_bfloat16* x, int m, const weights::Dense& w,
+                          __nv_bfloat16* out, Stream stream) {
+    if (m <= 8) dispatch_int4_swiglu_mb<1, Evict>(x, m, w, out, stream);
+    else if (m <= 16) dispatch_int4_swiglu_mb<2, Evict>(x, m, w, out, stream);
+    else if (m <= 24) dispatch_int4_swiglu_mb<3, Evict>(x, m, w, out, stream);
+    else dispatch_int4_swiglu_mb<4, Evict>(x, m, w, out, stream);
 }
 
 }  // namespace
@@ -740,28 +752,28 @@ void quantize_int4_g32(const __nv_bfloat16* w_bf16, int rows, int cols, uint32_t
 }
 
 void int4_gemv_bf16(const __nv_bfloat16* x, int m, const weights::Dense& w, __nv_bfloat16* out,
-                    bool add_to_out, Stream stream) {
+                    bool add_to_out, const gpu::Facts& facts, const gpu::Paths& paths,
+                    Stream stream) {
     if (m <= 0) return;
     SEPPIA_CHECK(x != nullptr && w.data != nullptr && w.scales != nullptr && out != nullptr,
                  "dflash2::int4_gemv_bf16: null pointer");
     SEPPIA_CHECK(supports_int4_gemv(w, m), "dflash2::int4_gemv_bf16: unsupported shape or format");
-    if (m <= 8) dispatch_int4_gemv_mb<1>(x, m, w, out, add_to_out, stream);
-    else if (m <= 16) dispatch_int4_gemv_mb<2>(x, m, w, out, add_to_out, stream);
-    else if (m <= 24) dispatch_int4_gemv_mb<3>(x, m, w, out, add_to_out, stream);
-    else dispatch_int4_gemv_mb<4>(x, m, w, out, add_to_out, stream);
+    const bool use_l2 = (paths.l2_hints == gpu::L2HintMode::evict_first) && facts.has_l2_evict_first;
+    if (use_l2) dispatch_int4_gemv<seppia::kernels::l2::Evict::first>(x, m, w, out, add_to_out, stream);
+    else dispatch_int4_gemv<seppia::kernels::l2::Evict::none>(x, m, w, out, add_to_out, stream);
 }
 
 void int4_gemv_swiglu_bf16(const __nv_bfloat16* x, int m, const weights::Dense& w,
-                           __nv_bfloat16* out, Stream stream) {
+                           __nv_bfloat16* out, const gpu::Facts& facts, const gpu::Paths& paths,
+                           Stream stream) {
     if (m <= 0) return;
     SEPPIA_CHECK(x != nullptr && w.data != nullptr && w.scales != nullptr && out != nullptr,
                  "dflash2::int4_gemv_swiglu_bf16: null pointer");
     SEPPIA_CHECK(supports_int4_gemv_swiglu(w, m),
                  "dflash2::int4_gemv_swiglu_bf16: unsupported shape or format");
-    if (m <= 8) dispatch_int4_swiglu_mb<1>(x, m, w, out, stream);
-    else if (m <= 16) dispatch_int4_swiglu_mb<2>(x, m, w, out, stream);
-    else if (m <= 24) dispatch_int4_swiglu_mb<3>(x, m, w, out, stream);
-    else dispatch_int4_swiglu_mb<4>(x, m, w, out, stream);
+    const bool use_l2 = (paths.l2_hints == gpu::L2HintMode::evict_first) && facts.has_l2_evict_first;
+    if (use_l2) dispatch_int4_swiglu<seppia::kernels::l2::Evict::first>(x, m, w, out, stream);
+    else dispatch_int4_swiglu<seppia::kernels::l2::Evict::none>(x, m, w, out, stream);
 }
 
 void override_draft_tokens(DeviceParams* params_dev, const int32_t* host_tokens, int count,

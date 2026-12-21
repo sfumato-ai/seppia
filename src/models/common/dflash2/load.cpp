@@ -550,6 +550,9 @@ DFlash2::DFlash2(const draft::Settings& settings, const gpu::Facts& facts, bool 
       c0_ratio_(k_default_c0_ratio),
       last_stream_(stream),
       vram_reserve_bytes_(settings.vram_reserve_bytes) {
+    paths_.l2_hints =
+        facts_.has_l2_evict_first ? gpu::L2HintMode::evict_first : gpu::L2HintMode::off;
+    paths_.pdl = facts_.has_pdl ? gpu::PdlMode::on : gpu::PdlMode::off;
     const std::filesystem::path ckpt_path = resolve_dflash2_path(settings, model_path);
     cfg_ = load_config(ckpt_path);
     const std::size_t avail_vram_bytes = vram::usable_bytes(-1, 0, 0);

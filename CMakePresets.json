@@ -31,6 +31,15 @@
       }
     },
     {
+      "name": "sm80",
+      "inherits": "dev",
+      "displayName": "A100 (sm_80)",
+      "binaryDir": "${sourceDir}/build/sm80",
+      "cacheVariables": {
+        "CMAKE_CUDA_ARCHITECTURES": "80"
+      }
+    },
+    {
       "name": "sm86",
       "inherits": "dev",
       "displayName": "RTX 3090 (sm_86)",
@@ -110,6 +119,10 @@
     {
       "name": "dev",
       "configurePreset": "dev"
+    },
+    {
+      "name": "sm80",
+      "configurePreset": "sm80"
     },
     {
       "name": "sm86",
