@@ -1893,8 +1893,9 @@ void test_wave_u_contracts_tsan() {
                         failures.fetch_add(1, std::memory_order_relaxed);
                     }
 
+                    const int out_dim = 131072 + (iter & 7) * 4096;
                     const std::size_t sc =
-                        kernels::dense::q4_0_s8tc_chunk_scratch_bytes(131072, 4096, 4096);
+                        kernels::dense::q4_0_s8tc_chunk_scratch_bytes(out_dim, 4096, 4096);
                     if (sc == 0 || sc > (std::size_t{16} << 20)) {
                         failures.fetch_add(1, std::memory_order_relaxed);
                     }
