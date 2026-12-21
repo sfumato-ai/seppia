@@ -388,9 +388,9 @@ int main() {
                         const int cc = maj * 10 + min;
                         SEPPIA_TEST_EQ(cf.has_fp8, cc >= 89);
                         SEPPIA_TEST_EQ(cf.has_pdl, cc >= 90);
-                        const bool want_l2 = (cc >= 80 && rt >= 12040 && drv >= 12040);
-                        SEPPIA_TEST_EQ(cf.has_l2_evict_first, want_l2);
-                        if (!want_l2) {
+                        const bool expect_l2 = (cc >= 80 && rt >= 12040 && drv >= 12040);
+                        SEPPIA_TEST_EQ(cf.has_l2_evict_first, expect_l2);
+                        if (!expect_l2) {
                             SEPPIA_TEST_CHECK(l2_hints_off_reason(cf) != "disabled by profile");
                             SEPPIA_TEST_CHECK(l2_hints_off_reason(cf) !=
                                               "unsupported on this GPU/driver");
