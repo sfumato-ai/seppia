@@ -1329,7 +1329,8 @@ void test_479_tagframer_and_thinktagfilter_exhaustive_matrix() {
         SEPPIA_TEST_CHECK(guard->try_accept(bt_id));
         SEPPIA_TEST_CHECK(guard->try_accept(nl_id));
         SEPPIA_TEST_CHECK(guard->try_accept(close_id));
-        SEPPIA_TEST_CHECK(!guard->is_active());
+        SEPPIA_TEST_CHECK(guard->is_active() && guard->pending_forced_tokens().empty() &&
+                          !guard->try_accept(open_id));
         std::vector<int32_t> gen_ids = {a_id, bt_id, nl_id, close_id};
         const auto ans_ids = fmt.tokenizer().encode("`answer`", false);
         gen_ids.insert(gen_ids.end(), ans_ids.begin(), ans_ids.end());

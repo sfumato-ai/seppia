@@ -4,6 +4,7 @@
 #include "text/chat.h"
 #include "text/grammar.h"
 #include "inkling2_chat_fixture.h"
+#include "nemochonk_chat_fixture.h"
 #include "qwen4_chat_fixture.h"
 #include "test_support.h"
 
@@ -286,7 +287,13 @@ void test_thinking_guard_budget_and_loop_exact() {
         SEPPIA_TEST_CHECK(!bit_allowed(mask, pool[0]));
         SEPPIA_TEST_CHECK(!c->try_accept(pool[0]));
         SEPPIA_TEST_CHECK(c->try_accept(think_close));
-        SEPPIA_TEST_CHECK(!c->is_active());
+        SEPPIA_TEST_CHECK(c->is_active());
+        SEPPIA_TEST_CHECK(c->pending_forced_tokens().empty());
+        SEPPIA_TEST_CHECK(c->fill_bitmask(mask.data(), words));
+        SEPPIA_TEST_CHECK(!bit_allowed(mask, think_open));
+        SEPPIA_TEST_CHECK(bit_allowed(mask, pool[0]));
+        SEPPIA_TEST_CHECK(!c->try_accept(think_open));
+        SEPPIA_TEST_CHECK(c->try_accept(pool[0]));
         SEPPIA_TEST_EQ(c->remaining_before_forced_close(), -1);
         SEPPIA_TEST_CHECK(!finish_and_check_loop_cut(*c));
     }
@@ -309,7 +316,9 @@ void test_thinking_guard_budget_and_loop_exact() {
         SEPPIA_TEST_CHECK(bit_allowed(mask, think_close));
         SEPPIA_TEST_CHECK(!bit_allowed(mask, pool[0]));
         SEPPIA_TEST_CHECK(c->try_accept(think_close));
-        SEPPIA_TEST_CHECK(!c->is_active());
+        SEPPIA_TEST_CHECK(c->is_active());
+        SEPPIA_TEST_CHECK(!c->try_accept(think_open));
+        SEPPIA_TEST_CHECK(c->try_accept(pool[0]));
         SEPPIA_TEST_CHECK(finish_and_check_loop_cut(*c));
     }
 
@@ -438,7 +447,9 @@ void test_thinking_guard_rollback_and_zero_false_latch() {
     SEPPIA_TEST_CHECK(c->try_accept(pool[k_n - 1]));
     SEPPIA_TEST_CHECK(c->is_active());
     SEPPIA_TEST_CHECK(c->try_accept(think_close));
-    SEPPIA_TEST_CHECK(!c->is_active());
+    SEPPIA_TEST_CHECK(c->is_active());
+    SEPPIA_TEST_CHECK(!c->try_accept(think_open));
+    SEPPIA_TEST_CHECK(c->try_accept(pool[18]));
     SEPPIA_TEST_EQ(thinking_loop_cut_note_count(), std::size_t{0});
 
     c->rollback_to(pre_trigger_mark);
@@ -492,7 +503,7 @@ void test_thinking_guard_composition_and_non_thinking_noop() {
         SEPPIA_TEST_CHECK(q_json->try_accept(think_close));
         SEPPIA_TEST_CHECK(q_json->is_active());
         SEPPIA_TEST_CHECK(accept_sequence(*q_json, qfmt.tokenizer(), "{\"ok\":true}<|im_end|>"));
-        SEPPIA_TEST_CHECK(!q_json->is_active());
+        SEPPIA_TEST_CHECK(q_json->is_active() && !q_json->try_accept(think_open));
         SEPPIA_TEST_CHECK(finish_and_check_loop_cut(*q_json));
 
         ToolChoice tc{ToolChoiceKind::required, ""};
@@ -509,7 +520,7 @@ void test_thinking_guard_composition_and_non_thinking_noop() {
         SEPPIA_TEST_CHECK(accept_sequence(
             *q_tool, qfmt.tokenizer(),
             "<tool_call>\n<function=read>\n<parameter=path>\na.txt\n</parameter>\n</function>\n</tool_call><|im_end|>"));
-        SEPPIA_TEST_CHECK(!q_tool->is_active());
+        SEPPIA_TEST_CHECK(q_tool->is_active() && !q_tool->try_accept(think_open));
         SEPPIA_TEST_CHECK(finish_and_check_loop_cut(*q_tool));
     }
 
@@ -535,7 +546,7 @@ void test_thinking_guard_composition_and_non_thinking_noop() {
         }
         SEPPIA_TEST_CHECK(prefilled_think->is_active());
         SEPPIA_TEST_CHECK(prefilled_think->try_accept(think_close));
-        SEPPIA_TEST_CHECK(!prefilled_think->is_active());
+        SEPPIA_TEST_CHECK(prefilled_think->is_active() && !prefilled_think->try_accept(think_open));
         SEPPIA_TEST_CHECK(finish_and_check_loop_cut(*prefilled_think));
 
         auto json_inner = engine.create_constraint(rf, {});
@@ -553,7 +564,7 @@ void test_thinking_guard_composition_and_non_thinking_noop() {
             *i_json, ifmt.tokenizer(),
             std::string(k_message_model) + std::string(k_content_text) + "{\"ok\":true}" +
                 std::string(k_end_message) + std::string(k_end_sampling)));
-        SEPPIA_TEST_CHECK(!i_json->is_active());
+        SEPPIA_TEST_CHECK(i_json->is_active() && !i_json->try_accept(think_open));
         SEPPIA_TEST_CHECK(finish_and_check_loop_cut(*i_json));
 
         ToolChoice tc{ToolChoiceKind::named, "read"};
@@ -572,7 +583,7 @@ void test_thinking_guard_composition_and_non_thinking_noop() {
             std::string(k_message_model) + std::string(k_content_invoke_tool_json) +
                 R"({"name":"read","args":{"path":"x"}})" + std::string(k_end_message) +
                 std::string(k_end_sampling)));
-        SEPPIA_TEST_CHECK(!i_tool->is_active());
+        SEPPIA_TEST_CHECK(i_tool->is_active() && !i_tool->try_accept(think_open));
         SEPPIA_TEST_CHECK(finish_and_check_loop_cut(*i_tool));
     }
 
@@ -637,8 +648,10 @@ void test_thinking_guard_close_note_and_rollback() {
             }
             SEPPIA_TEST_CHECK(c->try_accept(want));
         }
-        SEPPIA_TEST_CHECK(!c->is_active());
-        SEPPIA_TEST_CHECK(!c->fill_bitmask(mask.data(), words));
+        SEPPIA_TEST_CHECK(c->is_active());
+        SEPPIA_TEST_CHECK(c->pending_forced_tokens().empty());
+        SEPPIA_TEST_CHECK(c->fill_bitmask(mask.data(), words));
+        SEPPIA_TEST_CHECK(bit_allowed(mask, pool[0]));
         SEPPIA_TEST_CHECK(c->try_accept(pool[0]));
 
         c->rollback_to(pre_trigger_mark);
@@ -651,7 +664,8 @@ void test_thinking_guard_close_note_and_rollback() {
         for (std::size_t i = 2; i < expected.size(); ++i) {
             SEPPIA_TEST_CHECK(c->try_accept(expected[i]));
         }
-        SEPPIA_TEST_CHECK(!c->is_active());
+        SEPPIA_TEST_CHECK(c->is_active());
+        SEPPIA_TEST_CHECK(c->pending_forced_tokens().empty());
         SEPPIA_TEST_CHECK(c->try_accept(pool[1]));
 
         c->rollback_to(mid_note_mark);
@@ -664,7 +678,8 @@ void test_thinking_guard_close_note_and_rollback() {
         for (std::size_t i = 2; i < expected.size(); ++i) {
             SEPPIA_TEST_CHECK(c->try_accept(expected[i]));
         }
-        SEPPIA_TEST_CHECK(!c->is_active());
+        SEPPIA_TEST_CHECK(c->is_active());
+        SEPPIA_TEST_CHECK(c->pending_forced_tokens().empty());
         SEPPIA_TEST_CHECK(c->try_accept(pool[2]));
 
         auto raw = engine.wrap_thinking_guard(ThinkingGuardOptions{.budget_tokens = 3},
@@ -677,7 +692,7 @@ void test_thinking_guard_close_note_and_rollback() {
         SEPPIA_TEST_CHECK(bit_allowed(mask, think_close));
         SEPPIA_TEST_CHECK(!bit_allowed(mask, expected[0]));
         SEPPIA_TEST_CHECK(raw->try_accept(think_close));
-        SEPPIA_TEST_CHECK(!raw->is_active());
+        SEPPIA_TEST_CHECK(raw->is_active() && raw->pending_forced_tokens().empty());
 
         const int seq_len = static_cast<int>(expected.size());
         auto tight = engine.wrap_thinking_guard(
@@ -692,11 +707,11 @@ void test_thinking_guard_close_note_and_rollback() {
         SEPPIA_TEST_CHECK(bit_allowed(mask, think_close));
         SEPPIA_TEST_CHECK(!bit_allowed(mask, expected[0]));
         SEPPIA_TEST_CHECK(tight->try_accept(think_close));
-        SEPPIA_TEST_CHECK(!tight->is_active());
+        SEPPIA_TEST_CHECK(tight->is_active() && tight->pending_forced_tokens().empty());
         tight->rollback_to(tight_close_mark);
-        SEPPIA_TEST_CHECK(tight->is_active());
+        SEPPIA_TEST_CHECK(tight->is_active() && !tight->pending_forced_tokens().empty());
         SEPPIA_TEST_CHECK(tight->try_accept(think_close));
-        SEPPIA_TEST_CHECK(!tight->is_active());
+        SEPPIA_TEST_CHECK(tight->is_active() && tight->pending_forced_tokens().empty());
 
         auto exact = engine.wrap_thinking_guard(
             ThinkingGuardOptions{.budget_tokens = 4,
@@ -705,7 +720,7 @@ void test_thinking_guard_close_note_and_rollback() {
             open_prefill, nullptr);
         for (int i = 0; i < 4; ++i) SEPPIA_TEST_CHECK(exact->try_accept(pool[static_cast<std::size_t>(i)]));
         for (const int32_t id : expected) SEPPIA_TEST_CHECK(exact->try_accept(id));
-        SEPPIA_TEST_CHECK(!exact->is_active());
+        SEPPIA_TEST_CHECK(exact->is_active() && exact->pending_forced_tokens().empty());
 
         std::vector<int32_t> loop_expected =
             fmt.tokenizer().encode("\n\n" + std::string(k_default_thinking_loop_note), false);
@@ -737,7 +752,7 @@ void test_thinking_guard_close_note_and_rollback() {
         for (std::size_t i = diff_idx; i < loop_expected.size(); ++i) {
             SEPPIA_TEST_CHECK(both->try_accept(loop_expected[i]));
         }
-        SEPPIA_TEST_CHECK(!both->is_active());
+        SEPPIA_TEST_CHECK(both->is_active() && both->pending_forced_tokens().empty());
 
         both->rollback_to(mid_loop_mark);
         SEPPIA_TEST_CHECK(both->is_active());
@@ -747,14 +762,14 @@ void test_thinking_guard_close_note_and_rollback() {
         for (std::size_t i = diff_idx; i < loop_expected.size(); ++i) {
             SEPPIA_TEST_CHECK(both->try_accept(loop_expected[i]));
         }
-        SEPPIA_TEST_CHECK(!both->is_active());
+        SEPPIA_TEST_CHECK(both->is_active() && both->pending_forced_tokens().empty());
 
         both->rollback_to(before_16th);
         SEPPIA_TEST_CHECK(!both->is_active());
         SEPPIA_TEST_CHECK(both->try_accept(pool[10]));
         SEPPIA_TEST_CHECK(both->is_active());
         for (const int32_t id : expected) SEPPIA_TEST_CHECK(both->try_accept(id));
-        SEPPIA_TEST_CHECK(!both->is_active());
+        SEPPIA_TEST_CHECK(both->is_active() && both->pending_forced_tokens().empty());
         SEPPIA_TEST_CHECK(!finish_and_check_loop_cut(*both));
 
         auto raw_loop = engine.wrap_thinking_guard(
@@ -768,7 +783,7 @@ void test_thinking_guard_close_note_and_rollback() {
         SEPPIA_TEST_CHECK(raw_loop->fill_bitmask(mask.data(), words));
         SEPPIA_TEST_CHECK(bit_allowed(mask, think_close));
         SEPPIA_TEST_CHECK(raw_loop->try_accept(think_close));
-        SEPPIA_TEST_CHECK(!raw_loop->is_active());
+        SEPPIA_TEST_CHECK(raw_loop->is_active() && raw_loop->pending_forced_tokens().empty());
         SEPPIA_TEST_CHECK(finish_and_check_loop_cut(*raw_loop));
 
         auto spaced_loop = engine.wrap_thinking_guard(
@@ -791,7 +806,7 @@ void test_thinking_guard_close_note_and_rollback() {
         }
         SEPPIA_TEST_CHECK(spaced_loop->is_active());
         SEPPIA_TEST_CHECK(spaced_loop->try_accept(think_close));
-        SEPPIA_TEST_CHECK(!spaced_loop->is_active());
+        SEPPIA_TEST_CHECK(spaced_loop->is_active() && spaced_loop->pending_forced_tokens().empty());
         SEPPIA_TEST_CHECK(finish_and_check_loop_cut(*spaced_loop));
     };
 
@@ -824,7 +839,7 @@ void test_thinking_guard_close_note_and_rollback() {
         for (std::size_t i = 1; i < seq.size(); ++i) SEPPIA_TEST_CHECK(wrapped->try_accept(seq[i]));
         SEPPIA_TEST_CHECK(wrapped->is_active());
         SEPPIA_TEST_CHECK(accept_sequence(*wrapped, qfmt.tokenizer(), "{\"ok\":true}<|im_end|>"));
-        SEPPIA_TEST_CHECK(!wrapped->is_active());
+        SEPPIA_TEST_CHECK(wrapped->is_active() && !wrapped->try_accept(q_open));
 
         auto def_json_inner = engine.create_constraint(rf, std::vector<int32_t>{q_open});
         auto def_wrapped = engine.wrap_thinking_guard(
@@ -838,7 +853,7 @@ void test_thinking_guard_close_note_and_rollback() {
         SEPPIA_TEST_CHECK(def_wrapped->try_accept(q_close));
         SEPPIA_TEST_CHECK(def_wrapped->is_active());
         SEPPIA_TEST_CHECK(accept_sequence(*def_wrapped, qfmt.tokenizer(), "{\"ok\":true}<|im_end|>"));
-        SEPPIA_TEST_CHECK(!def_wrapped->is_active());
+        SEPPIA_TEST_CHECK(def_wrapped->is_active() && !def_wrapped->try_accept(q_open));
     }
 
     {
@@ -885,7 +900,7 @@ void test_thinking_guard_mid_round_and_forced_tokens() {
     SEPPIA_TEST_EQ(forced[0], q_close);
     const std::vector<int32_t> forced_copy(forced.begin(), forced.end());
     for (int32_t tok : forced_copy) SEPPIA_TEST_CHECK(c->try_accept(tok));
-    SEPPIA_TEST_CHECK(!c->is_active());
+    SEPPIA_TEST_CHECK(c->is_active() && !c->try_accept(q_open));
     SEPPIA_TEST_CHECK(c->pending_forced_tokens().empty());
 
     auto loop_c = engine.wrap_thinking_guard(
@@ -1026,13 +1041,14 @@ void test_thinking_guard_solo_gate_boundaries() {
         SEPPIA_TEST_EQ(forced.size(), std::size_t{1});
         SEPPIA_TEST_EQ(forced[0], q_close);
         SEPPIA_TEST_CHECK(c->try_accept(q_close));
-        SEPPIA_TEST_CHECK(!c->is_active() && c->pending_forced_tokens().empty());
+        SEPPIA_TEST_CHECK(c->is_active() && c->pending_forced_tokens().empty());
+        SEPPIA_TEST_CHECK(!c->try_accept(q_open));
 
         const auto g_ans =
             seppia::models::eval_solo_constraint_gate(c.get(), 215, k_tree_m, k_min_wide, k_cascade);
         SEPPIA_TEST_EQ(g_ans.rem_force, -1);
-        SEPPIA_TEST_CHECK(!g_ans.constrain_round && g_ans.allow_mega && g_ans.allow_wide &&
-                          g_ans.allow_cascade);
+        SEPPIA_TEST_CHECK(g_ans.constrain_round && !g_ans.allow_mega && !g_ans.allow_wide &&
+                          !g_ans.allow_cascade);
     }
 
     {
@@ -1157,7 +1173,8 @@ void test_thinking_guard_spec_round_forcing_close() {
         SEPPIA_TEST_CHECK(!forced.empty() && forced.back() == q_close);
 
         std::vector<int32_t> forced_emitted;
-        while (c->is_active()) {
+        while (!c->pending_forced_tokens().empty()) {
+            SEPPIA_TEST_CHECK(c->is_active());
             SEPPIA_TEST_CHECK(c->fill_bitmask(bm.data(), vocab_words));
             int32_t allowed = -1;
             int allowed_count = 0;
@@ -1176,7 +1193,8 @@ void test_thinking_guard_spec_round_forcing_close() {
             forced_emitted.push_back(allowed);
         }
         SEPPIA_TEST_CHECK(!forced_emitted.empty() && forced_emitted.back() == q_close);
-        SEPPIA_TEST_CHECK(c->pending_forced_tokens().empty());
+        SEPPIA_TEST_CHECK(c->is_active() && c->pending_forced_tokens().empty());
+        SEPPIA_TEST_CHECK(!c->try_accept(q_open));
 
         const std::array<int32_t, 4> answer_round{pool[10], pool[11], pool[12], pool[13]};
         const auto arc = seppia::models::commit_spec_round_tokens(
@@ -1549,7 +1567,9 @@ void test_v26_thinking_guard_loop_may_activate_and_branch_rollback() {
         for (int i = 0; i < 3; ++i) SEPPIA_TEST_CHECK(c->try_accept(pool[static_cast<std::size_t>(i)]));
         SEPPIA_TEST_CHECK(c->is_active());
         SEPPIA_TEST_CHECK(c->try_accept(think_close));
-        SEPPIA_TEST_CHECK(!c->is_active());
+        SEPPIA_TEST_CHECK(c->is_active() && c->pending_forced_tokens().empty());
+        SEPPIA_TEST_CHECK(!c->try_accept(think_open));
+        SEPPIA_TEST_CHECK(c->try_accept(pool[0]));
     }
 
     {
@@ -1566,6 +1586,165 @@ void test_v26_thinking_guard_loop_may_activate_and_branch_rollback() {
         for (int32_t tok : branch_b) SEPPIA_TEST_CHECK(c->try_accept(tok));
         SEPPIA_TEST_CHECK(c->try_accept(*fmt.tokenizer().token_id("<|im_end|>")));
         SEPPIA_TEST_CHECK(!c->is_active());
+    }
+}
+
+void test_g6_mistral5_grammar_reliability_pack() {
+    const ChatFormat nc_fmt = seppia::test::make_nemochonk_chat_format();
+    const Tokenizer& tok = nc_fmt.tokenizer();
+    GrammarEngine engine(nc_fmt);
+    const int32_t think_open = *tok.token_id("[THINK]");
+    const int32_t think_close = *tok.token_id("[/THINK]");
+    const int32_t tool_open = *tok.token_id("[TOOL_CALLS]");
+    const int32_t nl_tok = tok.encode("\n", false)[0];
+    const int32_t sp_tok = tok.encode(" ", false)[0];
+    const int words = static_cast<int>((tok.vocab_size() + 31u) / 32u);
+    std::vector<uint32_t> mask(static_cast<std::size_t>(words), 0u);
+    const std::vector<int32_t> pool = pick_plain_tokens(nc_fmt, 16);
+
+    const nlohmann::ordered_json hyphen_tools = nlohmann::ordered_json::parse(R"([
+        {"type":"function","function":{"name":"get-user-by-id","parameters":{
+            "type":"object","properties":{"user_id":{"type":"string"}},"required":["user_id"],"additionalProperties":false}}},
+        {"type":"function","function":{"name":"search-docs","parameters":{
+            "type":"object","properties":{"query":{"type":"string"}},"required":["query"]}}}
+    ])");
+
+    {
+        auto guard = engine.wrap_thinking_guard(
+            ThinkingGuardOptions{.budget_tokens = 3, .loop_ngram_tokens = 0, .close_note = ""},
+            std::vector<int32_t>{think_open}, nullptr);
+        for (int i = 0; i < 3; ++i) SEPPIA_TEST_CHECK(guard->try_accept(pool[static_cast<std::size_t>(i)]));
+        const int before_close = guard->checkpoint();
+        SEPPIA_TEST_CHECK(guard->try_accept(think_close));
+        SEPPIA_TEST_CHECK(guard->is_active());
+        SEPPIA_TEST_CHECK(guard->pending_forced_tokens().empty());
+        SEPPIA_TEST_CHECK(guard->fill_bitmask(mask.data(), words));
+        SEPPIA_TEST_CHECK(!bit_allowed(mask, think_open));
+        SEPPIA_TEST_CHECK(bit_allowed(mask, pool[0]));
+        SEPPIA_TEST_CHECK(!guard->try_accept(think_open));
+        const int after_close = guard->checkpoint();
+        SEPPIA_TEST_CHECK(guard->try_accept(pool[0]));
+        SEPPIA_TEST_CHECK(!guard->try_accept(think_open));
+
+        guard->rollback_to(after_close);
+        SEPPIA_TEST_CHECK(guard->is_active() && !guard->try_accept(think_open));
+        guard->rollback_to(before_close);
+        SEPPIA_TEST_CHECK(guard->is_active());
+        SEPPIA_TEST_EQ(guard->pending_forced_tokens().size(), std::size_t{1});
+        SEPPIA_TEST_EQ(guard->pending_forced_tokens()[0], think_close);
+        SEPPIA_TEST_CHECK(!guard->try_accept(pool[0]));
+        SEPPIA_TEST_CHECK(guard->try_accept(think_close));
+        SEPPIA_TEST_CHECK(guard->is_active() && !guard->try_accept(think_open));
+    }
+
+    {
+        ToolChoice tc{ToolChoiceKind::required, {}};
+        auto inner = engine.create_tool_constraint(tc, hyphen_tools, false, true, {});
+        SEPPIA_TEST_CHECK(inner != nullptr);
+        SEPPIA_TEST_CHECK(inner->try_accept(think_open));
+        SEPPIA_TEST_CHECK(inner->try_accept(pool[0]));
+        SEPPIA_TEST_CHECK(inner->try_accept(think_close));
+        SEPPIA_TEST_CHECK(inner->is_active());
+        SEPPIA_TEST_EQ(inner->pending_forced_tokens().size(), std::size_t{1});
+        SEPPIA_TEST_EQ(inner->pending_forced_tokens()[0], tool_open);
+        SEPPIA_TEST_CHECK(inner->fill_bitmask(mask.data(), words));
+        SEPPIA_TEST_CHECK(bit_allowed(mask, tool_open));
+        SEPPIA_TEST_CHECK(!bit_allowed(mask, nl_tok));
+        SEPPIA_TEST_CHECK(!bit_allowed(mask, sp_tok));
+        SEPPIA_TEST_CHECK(!bit_allowed(mask, think_open));
+        SEPPIA_TEST_CHECK(!inner->try_accept(nl_tok));
+        SEPPIA_TEST_CHECK(!inner->try_accept(sp_tok));
+        SEPPIA_TEST_CHECK(!inner->try_accept(think_open));
+        SEPPIA_TEST_CHECK(accept_sequence(
+            *inner, tok, "[TOOL_CALLS]get-user-by-id[ARGS]{\"user_id\":\"u-42\"}</s>"));
+        SEPPIA_TEST_CHECK(!inner->is_active());
+
+        auto inner_for_wrap = engine.create_tool_constraint(tc, hyphen_tools, false, true, {});
+        auto wrapped = engine.wrap_thinking_guard(
+            ThinkingGuardOptions{.budget_tokens = 3, .loop_ngram_tokens = 0, .close_note = ""},
+            {}, std::move(inner_for_wrap));
+        SEPPIA_TEST_CHECK(wrapped->try_accept(think_open));
+        for (int i = 0; i < 3; ++i) SEPPIA_TEST_CHECK(wrapped->try_accept(pool[static_cast<std::size_t>(i)]));
+        SEPPIA_TEST_CHECK(wrapped->try_accept(think_close));
+        SEPPIA_TEST_CHECK(wrapped->is_active());
+        SEPPIA_TEST_EQ(wrapped->pending_forced_tokens().size(), std::size_t{1});
+        SEPPIA_TEST_EQ(wrapped->pending_forced_tokens()[0], tool_open);
+        SEPPIA_TEST_CHECK(wrapped->fill_bitmask(mask.data(), words));
+        SEPPIA_TEST_CHECK(bit_allowed(mask, tool_open));
+        SEPPIA_TEST_CHECK(!bit_allowed(mask, nl_tok));
+        SEPPIA_TEST_CHECK(!bit_allowed(mask, think_open));
+        SEPPIA_TEST_CHECK(!wrapped->try_accept(nl_tok));
+        SEPPIA_TEST_CHECK(!wrapped->try_accept(think_open));
+        SEPPIA_TEST_CHECK(accept_sequence(
+            *wrapped, tok, "[TOOL_CALLS]search-docs[ARGS]{\"query\":\"relu2\"}</s>"));
+    }
+
+    {
+        const std::vector<int32_t> call_ids = tok.encode(
+            "[TOOL_CALLS]get-user-by-id[ARGS]{\"user_id\":\"u-99\"}</s>", true);
+        const Completion comp = nc_fmt.parse(call_ids, nc_fmt.no_thinking_prefill());
+        SEPPIA_TEST_EQ(comp.tool_calls.size(), std::size_t{1});
+        SEPPIA_TEST_EQ(comp.tool_calls[0].name, std::string("get-user-by-id"));
+        SEPPIA_TEST_EQ(comp.tool_calls[0].arguments, std::string("{\"user_id\":\"u-99\"}"));
+    }
+
+    {
+        const std::string key48(48, 'k');
+        const std::string key49(49, 'k');
+        const std::string ok_json = "{\"" + key48 + "\":1}</s>";
+        const std::string bad_json = "{\"" + key49 + "\":1}</s>";
+        const auto prefill = nc_fmt.no_thinking_prefill();
+
+        ResponseFormat rf_obj{};
+        rf_obj.kind = ResponseFormatKind::json_object;
+        auto c_obj = engine.create_constraint(rf_obj, prefill);
+        const int mark_obj = c_obj->checkpoint();
+        SEPPIA_TEST_CHECK(accept_sequence(*c_obj, tok, ok_json));
+        c_obj->rollback_to(mark_obj);
+        SEPPIA_TEST_CHECK(!accept_sequence(*c_obj, tok, bad_json));
+
+        ResponseFormat rf_strict_open{};
+        rf_strict_open.kind = ResponseFormatKind::json_schema;
+        rf_strict_open.is_strict = true;
+        rf_strict_open.schema_json = R"({"type":"object","properties":{}})";
+        auto c_open = engine.create_constraint(rf_strict_open, prefill);
+        const int mark_open = c_open->checkpoint();
+        SEPPIA_TEST_CHECK(accept_sequence(*c_open, tok, ok_json));
+        c_open->rollback_to(mark_open);
+        SEPPIA_TEST_CHECK(!accept_sequence(*c_open, tok, bad_json));
+
+        ResponseFormat rf_custom{};
+        rf_custom.kind = ResponseFormatKind::json_schema;
+        rf_custom.is_strict = false;
+        rf_custom.schema_json =
+            R"({"type":"object","additionalProperties":true,"propertyNames":{"maxLength":60}})";
+        auto c_custom = engine.create_constraint(rf_custom, prefill);
+        SEPPIA_TEST_CHECK(accept_sequence(*c_custom, tok, bad_json));
+
+        const std::string declared55(55, 'p');
+        const std::string extra56(56, 'x');
+        ResponseFormat rf_long_prop{};
+        rf_long_prop.kind = ResponseFormatKind::json_schema;
+        rf_long_prop.is_strict = false;
+        rf_long_prop.schema_json = R"({"type":"object","properties":{")" + declared55 +
+                                   R"(":{"type":"integer"}},"required":[")" + declared55 + R"("]})";
+        auto c_long_prop = engine.create_constraint(rf_long_prop, prefill);
+        const int mark_long = c_long_prop->checkpoint();
+        SEPPIA_TEST_CHECK(accept_sequence(*c_long_prop, tok, "{\"" + declared55 + "\":1}</s>"));
+        c_long_prop->rollback_to(mark_long);
+        SEPPIA_TEST_CHECK(!accept_sequence(
+            *c_long_prop, tok, "{\"" + declared55 + "\":1,\"" + extra56 + "\":2}</s>"));
+
+        ToolChoice tc_search{ToolChoiceKind::named, "search-docs"};
+        auto c_tool = engine.create_tool_constraint(tc_search, hyphen_tools, false, false, prefill);
+        const int mark_tool = c_tool->checkpoint();
+        SEPPIA_TEST_CHECK(accept_sequence(
+            *c_tool, tok,
+            "[TOOL_CALLS]search-docs[ARGS]{\"query\":\"x\",\"" + key48 + "\":true}</s>"));
+        c_tool->rollback_to(mark_tool);
+        SEPPIA_TEST_CHECK(!accept_sequence(
+            *c_tool, tok,
+            "[TOOL_CALLS]search-docs[ARGS]{\"query\":\"x\",\"" + key49 + "\":true}</s>"));
     }
 }
 
@@ -1589,5 +1768,6 @@ int main() {
         test_multi_token_trigger_sequence_overlap_and_rollback();
         test_strict_empty_properties_open_object();
         test_v26_thinking_guard_loop_may_activate_and_branch_rollback();
+        test_g6_mistral5_grammar_reliability_pack();
     });
 }

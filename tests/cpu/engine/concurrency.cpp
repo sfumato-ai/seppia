@@ -1024,12 +1024,13 @@ void test_thinking_guard_concurrent_stress() {
                                 return;
                             }
                         }
-                        if (c->is_active()) {
+                        if (!c->is_active() || !c->pending_forced_tokens().empty() ||
+                            c->try_accept(open_tok)) {
                             failures.fetch_add(1, std::memory_order_relaxed);
                             return;
                         }
                         c->rollback_to(mid_note);
-                        if (!c->is_active()) {
+                        if (!c->is_active() || c->pending_forced_tokens().empty()) {
                             failures.fetch_add(1, std::memory_order_relaxed);
                             return;
                         }
@@ -1039,7 +1040,9 @@ void test_thinking_guard_concurrent_stress() {
                                 return;
                             }
                         }
-                        if (c->is_active()) {
+                        if (!c->is_active() || !c->pending_forced_tokens().empty() ||
+                            c->try_accept(open_tok) ||
+                            !c->try_accept(pool[static_cast<std::size_t>(15)])) {
                             failures.fetch_add(1, std::memory_order_relaxed);
                             return;
                         }

@@ -907,11 +907,34 @@ RenderedPrompt ChatFormat::render(const Json& messages, const Json& tools,
     bool appended_gen_prompt = false;
     switch (data_->framing()) {
         case ChatFraming::inline_tags:
-            if (!lhm_effort && data_->think_open_id >= 0 && data_->think_close_id >= 0) {
-                const bool thinking_off =
-                    quant_effort ? (tier_level == "off") : !passthrough_thinking_on;
-                prompt.prefill_ids = thinking_off ? no_thinking_prefill()
-                                                  : std::vector<int32_t>{data_->think_open_id};
+            if (data_->think_open_id >= 0 && data_->think_close_id >= 0) {
+                if (lhm_effort) {
+                    if (!passthrough_thinking_on) {
+                        bool has_assistant_prefix = false;
+                        if (const auto& rendered_msgs = context["messages"];
+                            rendered_msgs.is_array() && !rendered_msgs.empty() &&
+                            rendered_msgs.back().is_object()) {
+                            const Json* last_role = detail::get_field(rendered_msgs.back(), "role");
+                            const Json* last_prefix =
+                                detail::get_field(rendered_msgs.back(), "prefix");
+                            has_assistant_prefix =
+                                last_role != nullptr && last_role->is_string() &&
+                                last_role->get_ref<const std::string&>() == "assistant" &&
+                                last_prefix != nullptr && py::truthy(*last_prefix);
+                        }
+                        if (!has_assistant_prefix) {
+                            append_structural(rendered, data_->think_open_tag());
+                            append_structural(rendered, data_->think_close_tag());
+                            prompt.prefill_ids = no_thinking_prefill();
+                            appended_gen_prompt = true;
+                        }
+                    }
+                } else {
+                    const bool thinking_off =
+                        quant_effort ? (tier_level == "off") : !passthrough_thinking_on;
+                    prompt.prefill_ids = thinking_off ? no_thinking_prefill()
+                                                      : std::vector<int32_t>{data_->think_open_id};
+                }
             }
             break;
         case ChatFraming::structured_header:

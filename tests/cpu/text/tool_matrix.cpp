@@ -1009,7 +1009,8 @@ void test_prompt_untrusted_payload_special_token_isolation() {
         R"([{"type":"function","function":{"name":"read","description":"Read file","parameters":{"type":"object","properties":{"path":{"type":"string"}}}}}])");
 
     auto check_dialect = [&](const ChatFormat& fmt, bool supports_image_part,
-                             std::initializer_list<std::string_view> expected_structural) {
+                             std::initializer_list<std::string_view> expected_structural,
+                             const ChatOptions& opts = {}) {
         OJson messages = OJson::array({
             {{"role", "system"}, {"content", "Be helpful."}},
             {{"role", "user"}, {"content", user_payload}},
@@ -1032,7 +1033,7 @@ void test_prompt_untrusted_payload_special_token_isolation() {
                   })}});
         }
 
-        const RenderedPrompt rp = fmt.render(messages, tools, ChatOptions{});
+        const RenderedPrompt rp = fmt.render(messages, tools, opts);
         const Tokenizer& tok = fmt.tokenizer();
         SEPPIA_TEST_EQ(fmt.decode(rp.ids), rp.text);
 
@@ -1086,7 +1087,7 @@ void test_prompt_untrusted_payload_special_token_isolation() {
             {{"role", "assistant"}, {"reasoning_content", "plan"}, {"content", "Plain answer."}},
             {{"role", "user"}, {"content", "Follow up."}},
         });
-        const RenderedPrompt clean = fmt.render(clean_msgs, tools, ChatOptions{});
+        const RenderedPrompt clean = fmt.render(clean_msgs, tools, opts);
         SEPPIA_TEST_CHECK(clean.ids == tok.encode(clean.text, true));
     };
 
@@ -1096,9 +1097,12 @@ void test_prompt_untrusted_payload_special_token_isolation() {
     check_dialect(qwen35, true,
                   {"<|im_start|>", "<|im_end|>", "<think>", "</think>", "<tool_call>",
                    "</tool_call>", "<|image_pad|>"});
+    ChatOptions nemo_preserve_opts{};
+    nemo_preserve_opts.template_kwargs = OJson{{"preserve_thinking", true}};
     check_dialect(nemo, true,
                   {"[INST]", "[/INST]", "[THINK]", "[/THINK]", "[TOOL_CALLS]", "[TOOL_RESULTS]",
-                   "[/TOOL_RESULTS]", "[IMG]"});
+                   "[/TOOL_RESULTS]", "[IMG]"},
+                  nemo_preserve_opts);
     check_dialect(deepseek, true,
                   {models::deepseek::k_user_token, models::deepseek::k_assistant_token,
                    models::deepseek::k_think_open, models::deepseek::k_think_close,

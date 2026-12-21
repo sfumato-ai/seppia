@@ -1247,7 +1247,9 @@ void test_thinking_answer_reserve_and_loop_guard() {
         const auto c = ts.engine.calls().back().sampling.constraint;
         SEPPIA_TEST_CHECK(c != nullptr);
         for (int i = 0; i < 4; ++i) SEPPIA_TEST_CHECK(c->try_accept(pool[static_cast<std::size_t>(i)]));
-        SEPPIA_TEST_CHECK(c->is_active() && c->try_accept(*tok.token_id("</think>")) && !c->is_active());
+        SEPPIA_TEST_CHECK(c->is_active() && c->try_accept(*tok.token_id("</think>")) &&
+                          c->is_active() && c->pending_forced_tokens().empty() &&
+                          !c->try_accept(*tok.token_id("<think>")) && c->try_accept(pool[0]));
     }
 
     {

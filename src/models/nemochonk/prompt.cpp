@@ -61,7 +61,7 @@ inline constexpr std::string_view k_nemochonk_default_template =
         {%- set ns.last_user_idx = loop.index0 -%}
     {%- endif -%}
 {%- endfor -%}
-{%- set keep_all_thinking = preserve_thinking | default(true) -%}
+{%- set keep_all_thinking = preserve_thinking | default(false) -%}
 {%- for message in messages -%}
     {%- set first = loop.first or messages[loop.index0 - 1].role != message.role -%}
     {%- set last = loop.last or messages[loop.index].role != message.role -%}

@@ -643,23 +643,60 @@ void test_nemochonk_preserve_thinking_multiturn() {
     ])");
 
     const text::RenderedPrompt def = fmt.render(msgs, tools, text::ChatOptions{});
-    SEPPIA_TEST_CHECK(def.text.find("[THINK]First turn reasoning[/THINK]") != std::string::npos);
-    SEPPIA_TEST_CHECK(def.text.find("[THINK]Second turn reasoning[/THINK]") != std::string::npos);
+    SEPPIA_TEST_CHECK(def.text.find("[THINK]First turn reasoning[/THINK]") == std::string::npos);
+    SEPPIA_TEST_CHECK(def.text.find("[THINK]Second turn reasoning[/THINK]") == std::string::npos);
+    SEPPIA_TEST_CHECK(def.text.find("First answer") != std::string::npos);
+    SEPPIA_TEST_CHECK(def.text.find("Second answer") != std::string::npos);
     SEPPIA_TEST_CHECK(def.text.find("[THINK]Active tool reasoning[/THINK]") != std::string::npos);
-
-    text::ChatOptions explicit_true{};
-    explicit_true.template_kwargs = nlohmann::ordered_json{{"preserve_thinking", true}};
-    const text::RenderedPrompt kept = fmt.render(msgs, tools, explicit_true);
-    SEPPIA_TEST_EQ(kept.text, def.text);
 
     text::ChatOptions explicit_false{};
     explicit_false.template_kwargs = nlohmann::ordered_json{{"preserve_thinking", false}};
     const text::RenderedPrompt stripped = fmt.render(msgs, tools, explicit_false);
-    SEPPIA_TEST_CHECK(stripped.text.find("[THINK]First turn reasoning[/THINK]") == std::string::npos);
-    SEPPIA_TEST_CHECK(stripped.text.find("[THINK]Second turn reasoning[/THINK]") == std::string::npos);
-    SEPPIA_TEST_CHECK(stripped.text.find("First answer") != std::string::npos);
-    SEPPIA_TEST_CHECK(stripped.text.find("Second answer") != std::string::npos);
-    SEPPIA_TEST_CHECK(stripped.text.find("[THINK]Active tool reasoning[/THINK]") != std::string::npos);
+    SEPPIA_TEST_EQ(stripped.text, def.text);
+
+    text::ChatOptions explicit_true{};
+    explicit_true.template_kwargs = nlohmann::ordered_json{{"preserve_thinking", true}};
+    const text::RenderedPrompt kept = fmt.render(msgs, tools, explicit_true);
+    SEPPIA_TEST_CHECK(kept.text.find("[THINK]First turn reasoning[/THINK]") != std::string::npos);
+    SEPPIA_TEST_CHECK(kept.text.find("[THINK]Second turn reasoning[/THINK]") != std::string::npos);
+    SEPPIA_TEST_CHECK(kept.text.find("[THINK]Active tool reasoning[/THINK]") != std::string::npos);
+}
+
+void test_nemochonk_lhm_empty_think_prefill_on_disabled_thinking() {
+    const text::ChatFormat fmt = seppia::test::make_nemochonk_chat_format();
+    const nlohmann::ordered_json msgs =
+        nlohmann::ordered_json::parse(R"([{"role":"user","content":"Classify: positive or negative?"}])");
+
+    const text::RenderedPrompt on =
+        fmt.render(msgs, nlohmann::ordered_json::array(), text::ChatOptions{});
+    SEPPIA_TEST_CHECK(on.prefill_ids.empty());
+    SEPPIA_TEST_CHECK(on.text.ends_with("[/INST]"));
+
+    text::ChatOptions off_opts{};
+    off_opts.enable_thinking = false;
+    const text::RenderedPrompt off = fmt.render(msgs, nlohmann::ordered_json::array(), off_opts);
+    SEPPIA_TEST_CHECK(off.text.ends_with("[/INST][THINK][/THINK]"));
+    SEPPIA_TEST_CHECK(off.prefill_ids == fmt.no_thinking_prefill());
+    SEPPIA_TEST_EQ(off.prefill_ids.size(), std::size_t{2});
+    SEPPIA_TEST_CHECK(off.ids.size() >= 2 &&
+                      off.ids[off.ids.size() - 2] == off.prefill_ids[0] &&
+                      off.ids.back() == off.prefill_ids[1]);
+
+    text::ChatOptions effort_none{};
+    effort_none.reasoning_effort = "none";
+    const text::RenderedPrompt none_r =
+        fmt.render(msgs, nlohmann::ordered_json::array(), effort_none);
+    SEPPIA_TEST_CHECK(none_r.text.ends_with("[/INST][THINK][/THINK]"));
+    SEPPIA_TEST_CHECK(none_r.prefill_ids == fmt.no_thinking_prefill());
+
+    const nlohmann::ordered_json prefix_msgs = nlohmann::ordered_json::parse(R"([
+        {"role":"user","content":"Say hi"},
+        {"role":"assistant","content":"Label: ","prefix":true}
+    ])");
+    const text::RenderedPrompt pref_r =
+        fmt.render(prefix_msgs, nlohmann::ordered_json::array(), off_opts);
+    SEPPIA_TEST_CHECK(pref_r.text.ends_with("Label: "));
+    SEPPIA_TEST_CHECK(pref_r.prefill_ids.empty());
 }
 
 void test_jinja_unary_minus_after_keywords() {
@@ -1179,6 +1216,7 @@ int main() {
     test_nemochonk_concurrent_host_paths();
     test_tekken_chat_template_and_tool_fallback();
     test_nemochonk_preserve_thinking_multiturn();
+    test_nemochonk_lhm_empty_think_prefill_on_disabled_thinking();
     test_jinja_unary_minus_after_keywords();
     test_moe_spill_slots_match_memory_plan();
     test_external_drafter_probe_excludes_embed_and_head();
