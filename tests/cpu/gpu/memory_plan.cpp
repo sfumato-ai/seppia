@@ -2145,6 +2145,7 @@ void test_489_qwen4_and_qwen35_probe_vs_finalize_reserve_vs_pool_ssot() {
                             pin.facts = dev24.facts;
                             pin.profile = gpu::pick(dev24.facts, gpu::Preset::auto_pick, {}, cfg);
                             pin.profile.precision.kv = fmt;
+                            pin.has_drafter = true;
                             pin.use_pruned_unembed = pruned_on;
                             gpu::ModelFootprint fp = models::probe_footprint(det, pin);
                             fp.static_dense_bytes = 2800 * k_mib;
@@ -2198,11 +2199,14 @@ void test_489_qwen4_and_qwen35_probe_vs_finalize_reserve_vs_pool_ssot() {
                                 fin.kv_fmt = fmt;
                                 fin.max_ctx_tokens = mp.fitted_ctx_tokens;
                                 fin.prefill_chunk_tokens = pin.profile.prefill_chunk_tokens;
+                                fin.kv_initial_mapped_pages = mp.kv_initial_mapped_pages;
                                 fin.est_free_bytes = mp.cards[0].estimated_free_vram_bytes;
                                 fin.plan_scratch_bytes = mp.cards[0].scratch_and_graph_bytes;
                                 fin.vram_floor_bytes = mp.cards[0].vram_floor_bytes;
                                 fin.pruned_unembed_bytes = fp.pruned_unembed_bytes;
                                 fin.enable_spec = true;
+                                fin.kv_grow = true;
+                                fin.use_cuda_graphs = true;
                                 finalize_res =
                                     models::qwen35::estimate_finalize_reserve_bytes(fin);
                             }
@@ -2248,13 +2252,17 @@ void test_489_qwen4_and_qwen35_probe_vs_finalize_reserve_vs_pool_ssot() {
                                     fin_c.kv_fmt = fmt;
                                     fin_c.max_ctx_tokens = ctx;
                                     fin_c.prefill_chunk_tokens = 2048;
-                                    fin_c.est_free_bytes = mp.cards[0].vram_floor_bytes;
+                                    fin_c.kv_initial_mapped_pages = mp.kv_initial_mapped_pages;
+                                    fin_c.est_free_bytes = mp.cards[0].vram_floor_bytes + 64 * k_mib;
                                     fin_c.plan_scratch_bytes = mp.cards[0].scratch_and_graph_bytes;
                                     fin_c.vram_floor_bytes = mp.cards[0].vram_floor_bytes;
                                     fin_c.pruned_unembed_bytes = fp.pruned_unembed_bytes;
                                     fin_c.enable_spec = true;
+                                    fin_c.kv_grow = true;
+                                    fin_c.use_cuda_graphs = true;
                                     SEPPIA_TEST_EQ(
                                         models::qwen35::resolve_finalize_prefill_chunk(fin_c), 2048);
+                                    fin_c.est_free_bytes = mp.cards[0].vram_floor_bytes;
                                     fin_c.plan_scratch_bytes = 180 * k_mib;
                                     SEPPIA_TEST_EQ(
                                         models::qwen35::resolve_finalize_prefill_chunk(fin_c), 512);
@@ -2633,6 +2641,137 @@ void test_489_16_thread_tsan_planner_and_probe() {
     SEPPIA_TEST_EQ(completed.load(std::memory_order_relaxed), k_threads);
 }
 
+void test_489_qwen35_finalize_reserve_vmm_graph_and_resident_pool_parity() {
+    const ModelConfig cfg = ModelConfig::qwen35_35b_a3b();
+    const gpu::DeviceSnapshot dev24 = make_dev(0, 24, 23, false, false, true);
+
+    models::DetectedModel det{};
+    det.family = models::ArchFamily::qwen35;
+    det.config = cfg;
+    models::FootprintProbeInput pin{};
+    pin.config = cfg;
+    pin.facts = dev24.facts;
+    pin.profile = gpu::pick(dev24.facts, gpu::Preset::auto_pick, {}, cfg);
+    pin.profile.precision.kv = kv::Format::fp8;
+    pin.has_drafter = true;
+    pin.use_pruned_unembed = true;
+    const gpu::ModelFootprint fp = models::probe_footprint(det, pin);
+
+    SEPPIA_TEST_CHECK(fp.prefill_peak_bytes >= 192 * k_mib);
+    SEPPIA_TEST_CHECK(fp.graph_overhead_bytes >= 80 * k_mib);
+    SEPPIA_TEST_EQ(
+        fp.bytes_per_checkpoint,
+        models::qwen35::estimate_slot_state_bytes(cfg, kv::Format::fp8, 1) - sizeof(int32_t));
+
+    models::qwen35::FinalizeReserveInput base{};
+    base.model = cfg;
+    base.kv_fmt = kv::Format::fp8;
+    base.max_ctx_tokens = 262144;
+    base.prefill_chunk_tokens = 2048;
+    base.kv_initial_mapped_pages = 128;
+    base.est_free_bytes = 700 * k_mib;
+    base.plan_scratch_bytes = fp.decode_scratch_bytes + fp.prefill_peak_bytes +
+                              fp.graph_overhead_bytes + fp.bytes_per_slot_state +
+                              fp.bytes_per_checkpoint;
+    base.vram_floor_bytes = 512 * k_mib;
+    base.pruned_unembed_bytes = fp.pruned_unembed_bytes;
+    base.enable_spec = true;
+    base.kv_grow = true;
+    base.use_cuda_graphs = true;
+
+    const std::size_t non_pf_grow = models::qwen35::estimate_non_prefill_reserve_bytes(base);
+    models::qwen35::FinalizeReserveInput no_grow = base;
+    no_grow.kv_grow = false;
+    const std::size_t non_pf_no_grow = models::qwen35::estimate_non_prefill_reserve_bytes(no_grow);
+    SEPPIA_TEST_CHECK(non_pf_grow > non_pf_no_grow + 35 * k_mib);
+
+    models::qwen35::FinalizeReserveInput no_graphs = base;
+    no_graphs.use_cuda_graphs = false;
+    const std::size_t non_pf_no_graphs =
+        models::qwen35::estimate_non_prefill_reserve_bytes(no_graphs);
+    SEPPIA_TEST_EQ(non_pf_grow - non_pf_no_graphs, 80 * k_mib);
+
+    models::qwen35::FinalizeReserveInput measured = base;
+    measured.measured_decode_scratch_bytes = 96 * k_mib;
+    measured.measured_prefill_scratch_bytes = 185 * k_mib;
+    measured.measured_fixed_overhead_bytes = 6 * k_mib;
+    const std::size_t total_measured = models::qwen35::estimate_finalize_reserve_bytes(measured);
+    SEPPIA_TEST_EQ(total_measured,
+                   models::qwen35::estimate_non_prefill_reserve_bytes(measured) + 185 * k_mib);
+    SEPPIA_TEST_CHECK(total_measured >= 700 * k_mib);
+
+    models::qwen35::FinalizeReserveInput tight = base;
+    tight.est_free_bytes = 512 * k_mib;
+    tight.plan_scratch_bytes = 200 * k_mib;
+    SEPPIA_TEST_EQ(models::qwen35::resolve_finalize_prefill_chunk(tight),
+                   models::qwen35::k_min_vram_clamped_chunk);
+    models::qwen35::FinalizeReserveInput short_ctx = base;
+    short_ctx.max_ctx_tokens = 1024;
+    SEPPIA_TEST_EQ(models::qwen35::resolve_finalize_prefill_chunk(short_ctx), 1024);
+
+    const auto& kvf = fp.kv_by_format[static_cast<std::size_t>(kv::Format::fp8)];
+    plan::PoolPlanInput p_res{};
+    p_res.spec.branch_mode = models::BranchMode::checkpointed;
+    p_res.spec.page_tokens = kvf.page_tokens;
+    p_res.spec.max_slots = 64;
+    p_res.spec.recommended_max_slots = 64;
+    p_res.spec.max_kv_pages = 16384;
+    p_res.spec.kv_page_bytes = kvf.bytes_per_page;
+    p_res.spec.slot_state_bytes = fp.bytes_per_slot_state + 2 * k_mib;
+    p_res.spec.checkpoint_slots = 32;
+    p_res.spec.checkpoint_bytes = fp.bytes_per_checkpoint;
+    p_res.spec.max_spec_verify_rows = 64;
+    p_res.spec.spec_verify_row_bytes =
+        models::qwen35::estimate_spec_verify_row_bytes(cfg, kv::Format::fp8, 0);
+    p_res.spec.has_offloaded_experts = false;
+    p_res.draft_caps = draft::SlotCaps{32, 64, 2 * k_mib};
+    p_res.requested_max_batch_slots = 0;
+    p_res.target_ctx_tokens = 262144;
+    p_res.free_vram_bytes = 1730 * k_mib;
+    p_res.vram_reserve_bytes = 512 * k_mib + total_measured;
+    p_res.host_ram_available_bytes = std::size_t{48} << 30;
+    p_res.kv_grow = true;
+    p_res.use_multi_slot_spec = true;
+    p_res.kv_initial_mapped_pages = 128;
+    p_res.kv_elastic_reclaimable_bytes = std::size_t{12} << 30;
+    p_res.kv_grow_overhead_bytes = gpu::kv_grow_overhead_bytes(
+        16384u * kvf.bytes_per_page, 128u * kvf.bytes_per_page, kvf.vmm_rounding_bytes);
+
+    const plan::PoolPlanResult res_default = plan::pool(p_res);
+    const std::size_t spent_default =
+        128u * kvf.bytes_per_page +
+        static_cast<std::size_t>(res_default.pool.max_slots - 1) * p_res.spec.slot_state_bytes +
+        static_cast<std::size_t>(res_default.pool.checkpoint_slots) * p_res.spec.checkpoint_bytes +
+        static_cast<std::size_t>(res_default.pool.max_spec_verify_rows) *
+            p_res.spec.spec_verify_row_bytes;
+    const std::size_t steady_kv_need =
+        static_cast<std::size_t>(gpu::k_kv_grow_steady_tokens / kvf.page_tokens) *
+            kvf.bytes_per_page +
+        gpu::k_kv_grow_headroom_bytes;
+    const std::size_t avail_default = p_res.free_vram_bytes - p_res.vram_reserve_bytes;
+    SEPPIA_TEST_CHECK(avail_default >= spent_default + steady_kv_need);
+
+    plan::PoolPlanInput p_budget = p_res;
+    p_budget.vram_reserve_bytes = 697 * k_mib + total_measured;
+    const plan::PoolPlanResult res_budget = plan::pool(p_budget);
+    const std::size_t spent_budget =
+        128u * kvf.bytes_per_page +
+        static_cast<std::size_t>(res_budget.pool.max_slots - 1) * p_budget.spec.slot_state_bytes +
+        static_cast<std::size_t>(res_budget.pool.checkpoint_slots) *
+            p_budget.spec.checkpoint_bytes +
+        static_cast<std::size_t>(res_budget.pool.max_spec_verify_rows) *
+            p_budget.spec.spec_verify_row_bytes;
+    const std::size_t avail_budget = p_budget.free_vram_bytes - p_budget.vram_reserve_bytes;
+    SEPPIA_TEST_CHECK(avail_budget >= spent_budget + steady_kv_need);
+
+    plan::PoolPlanInput p_spilled = p_res;
+    p_spilled.spec.has_offloaded_experts = true;
+    const plan::PoolPlanResult res_spilled = plan::pool(p_spilled);
+    SEPPIA_TEST_CHECK(res_spilled.pool.max_slots >= res_default.pool.max_slots);
+    SEPPIA_TEST_CHECK(res_spilled.pool.max_spec_verify_rows >=
+                      res_default.pool.max_spec_verify_rows);
+}
+
 }  // namespace
 
 int main() {
@@ -2658,5 +2797,6 @@ int main() {
         test_489_exact_repro_linux_24g_qwen4_and_vram_budget_non_double_sub();
         test_489_qwen4_and_qwen35_probe_vs_finalize_reserve_vs_pool_ssot();
         test_489_16_thread_tsan_planner_and_probe();
+        test_489_qwen35_finalize_reserve_vmm_graph_and_resident_pool_parity();
     });
 }

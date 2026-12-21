@@ -9,6 +9,7 @@
 #include "kernels/attn/gqa_qsa.h"
 #include "kernels/gdn/gdn.h"
 #include "kernels/moe/nvfp4_decode.h"
+#include "models/common/footprint.h"
 #include "models/common/weight_layout.h"
 #include "nn/moe.h"
 #include "seppia/vram.h"
@@ -137,12 +138,78 @@ BatchSpec Qwen35Runtime::batch_spec() const noexcept {
     return s;
 }
 
-std::size_t Qwen35Runtime::finalize_reserve_bytes() const noexcept {
+std::size_t Qwen35Runtime::pruned_unembed_reserve_bytes() const noexcept {
+    if (!cfg_.use_pruned_unembed || state_->pruned_unembed.ready || weights_ == nullptr ||
+        !kernels::head::pruned::supports_weights(weights_->lm_head)) {
+        return 0;
+    }
+    return state_->pruned_unembed.reserve_bytes(weights_->lm_head, model_.vocab_size);
+}
+
+std::size_t Qwen35Runtime::measure_fixed_overhead_bytes() const noexcept {
+    const int v_heads = model_.gdn_v_heads > 0 ? model_.gdn_v_heads : k_gdn_v_heads;
+    const kernels::moe::Shape mshape = nn::moe_shape(model_);
+    const auto router_ws = kernels::dense::workspace_bytes(
+        cfg_.facts, cfg_.profile.precision.paths, kernels::dense::k_max_batch_decode_m,
+        mshape.experts);
+    const int moe_ws_rows = std::max(k_max_decode_m, k_max_step_rows);
+    kernels::moe::WorkspaceBytes moe_ws = kernels::moe::workspace_bytes(
+        nn::moe_policy(cfg_.facts, cfg_.profile.precision.paths), moe_ws_rows, 0, mshape);
+    moe_ws.scratch_bytes =
+        std::max(moe_ws.scratch_bytes,
+                 kernels::moe::nvfp4_bf16tc_scratch_bytes(moe_ws_rows, mshape));
+    const int base_rows = cfg_.enable_spec ? k_max_decode_m : 1;
+    Bump fb = Bump::measure();
+    (void)model::bump_offset(fb, sizeof(StepInDev), k_align);
+    (void)model::bump_offset(fb, sizeof(StepOutDev), k_align);
+    (void)model::bump_offset(fb, static_cast<std::size_t>(base_rows) *
+                                     static_cast<std::size_t>(model_.hidden) *
+                                     sizeof(__nv_bfloat16),
+                             k_align);
+    if (weights_ != nullptr && weights_->embed_on_host) {
+        (void)model::bump_offset(fb, static_cast<std::size_t>(base_rows) *
+                                         static_cast<std::size_t>(model_.hidden) *
+                                         sizeof(__nv_bfloat16),
+                                 k_align);
+    }
+    (void)model::bump_offset(
+        fb, static_cast<std::size_t>(k_max_active_slots) * sizeof(kernels::SlotInput), k_align);
+    (void)model::bump_offset(
+        fb, static_cast<std::size_t>(k_max_active_slots) * sizeof(kernels::TreeSpec), k_align);
+    (void)model::bump_offset(fb, sizeof(kernels::TreeSpec), k_align);
+    (void)model::bump_offset(fb, sizeof(kernels::TreeCommit), k_align);
+    (void)model::bump_offset(
+        fb, static_cast<std::size_t>(k_max_active_slots) * sizeof(kernels::SlotInput), k_align);
+    (void)model::bump_offset(
+        fb, static_cast<std::size_t>(k_max_active_slots) * sizeof(int32_t), k_align);
+    (void)model::bump_offset(
+        fb, static_cast<std::size_t>(k_max_active_slots) * sizeof(kernels::SlotTreeCommit),
+        k_align);
+    (void)model::bump_offset(
+        fb, static_cast<std::size_t>(base_rows) * static_cast<std::size_t>(v_heads) *
+                sizeof(int32_t),
+        k_align);
+    (void)model::bump_offset(fb, router_ws.scratch_bytes, k_align);
+    (void)model::bump_offset(fb, router_ws.counter_bytes, k_align);
+    (void)model::bump_offset(fb, moe_ws.scratch_bytes, k_align);
+    (void)model::bump_offset(fb, moe_ws.counter_bytes, k_align);
+    (void)model::bump_offset(
+        fb, static_cast<std::size_t>(base_rows) * k_graph_top_k * sizeof(int32_t), k_align);
+    (void)model::bump_offset(
+        fb, static_cast<std::size_t>(base_rows) * k_graph_top_k * sizeof(float), k_align);
+    const std::size_t sampler_single_logits =
+        math::align_up(static_cast<std::size_t>(std::max(0, model_.vocab_size)) * sizeof(float),
+                       k_align);
+    return vram::sat_add(fb.used_bytes(k_align), sampler_single_logits);
+}
+
+FinalizeReserveInput Qwen35Runtime::build_finalize_reserve_input() const noexcept {
     FinalizeReserveInput in{};
     in.model = model_;
     in.kv_fmt = state_->kv_fmt;
     in.max_ctx_tokens = std::max(state_->max_ctx, cfg_.max_ctx_tokens);
-    in.prefill_chunk_tokens = prefill_chunk_cap();
+    in.prefill_chunk_tokens = cfg_.profile.prefill_chunk_tokens;
+    in.kv_initial_mapped_pages = cfg_.memory_plan.kv_initial_mapped_pages;
     in.est_free_bytes = !cfg_.memory_plan.cards.empty()
                             ? cfg_.memory_plan.cards[0].estimated_free_vram_bytes
                             : (cfg_.facts.vram_bytes / 4u);
@@ -150,16 +217,57 @@ std::size_t Qwen35Runtime::finalize_reserve_bytes() const noexcept {
                                 ? cfg_.memory_plan.cards[0].scratch_and_graph_bytes
                                 : std::size_t{0};
     in.vram_floor_bytes = cfg_.vram_floor_bytes;
-    if (cfg_.use_pruned_unembed && !state_->pruned_unembed.ready && weights_ != nullptr &&
-        kernels::head::pruned::supports_weights(weights_->lm_head)) {
-        in.pruned_unembed_bytes =
-            state_->pruned_unembed.reserve_bytes(weights_->lm_head, model_.vocab_size);
-    }
+    in.pruned_unembed_bytes = pruned_unembed_reserve_bytes();
     in.batch_pool_initialized = state_->batch_pool_initialized;
     in.enable_spec = cfg_.enable_spec;
+    in.kv_grow = cfg_.kv_grow;
+    in.use_cuda_graphs = graphs_enabled_;
     if (!in.batch_pool_initialized) {
         in.slot_state_bytes = measure_slot_state_bytes();
         in.spec_verify_row_bytes = measure_spec_verify_row_bytes();
+        in.measured_fixed_overhead_bytes = measure_fixed_overhead_bytes();
+    }
+    return in;
+}
+
+std::size_t Qwen35Runtime::finalize_reserve_bytes() const noexcept {
+    FinalizeReserveInput in = build_finalize_reserve_input();
+    if (!in.batch_pool_initialized && weights_ != nullptr) {
+        const std::size_t pre_pool_avail = vram::sat_sub(
+            vram::sat_add(in.est_free_bytes, in.plan_scratch_bytes), in.vram_floor_bytes);
+        const bool tight_vram =
+            cfg_.memory_plan.has_spilled_experts || pre_pool_avail < (std::size_t{2} << 30);
+        const int planned_slots = std::max(1, cfg_.memory_plan.recommended_max_slots);
+        const int solo_rows = cfg_.enable_spec ? k_max_decode_m : 1;
+        const int max_verify_cap =
+            std::min(k_max_spec_verify_rows, draft::k_batch_max_verify_rows);
+        int reserve_decode_rows =
+            tight_vram ? std::max(solo_rows, std::min(32, max_verify_cap))
+                       : std::max(solo_rows, planned_slots);
+        if (weights_->spill_moe != nullptr) {
+            reserve_decode_rows = std::min(reserve_decode_rows, k_spill_max_decode_rows);
+        }
+        reserve_decode_rows = std::min(reserve_decode_rows, max_verify_cap);
+        try {
+            in.measured_decode_scratch_bytes = measure_decode_scratch_bytes(reserve_decode_rows);
+            const int chunk = resolve_finalize_prefill_chunk(in);
+            const int probe_kv_len =
+                in.max_ctx_tokens > 0 ? std::min(in.max_ctx_tokens, 4096) : 4096;
+            auto measure_peak = [&](int cap_m) -> std::size_t {
+                std::size_t peak = 0;
+                for (int g : nn::prefill_measure_grid(cap_m)) {
+                    peak = std::max(peak, measure_prefill_scratch_bytes(g, probe_kv_len));
+                }
+                return peak;
+            };
+            in.measured_prefill_scratch_bytes =
+                clamp_prefill_chunk_to_vram(chunk, k_min_vram_clamped_chunk, in.est_free_bytes,
+                                            in.plan_scratch_bytes, in.pruned_unembed_bytes,
+                                            in.vram_floor_bytes,
+                                            estimate_non_prefill_reserve_bytes(in), measure_peak)
+                    .scratch_bytes;
+        } catch (...) {
+        }
     }
     return estimate_finalize_reserve_bytes(in);
 }
@@ -786,18 +894,18 @@ void Qwen35Runtime::init_batch_pool(const PoolConfig& cfg) {
 
     allocate_gdn_stash(state_->batch_logits_rows);
 
+    state_->sampler.init(model_.vocab_size, state_->max_slots, state_->batch_logits_rows, 0.0f,
+                         kernels::head::pruned::k_max_batch_rows, k_graph_top_k);
+
+    if (num_taps_ > 0) ensure_taps_capacity(state_->batch_logits_rows, num_taps_);
+    allocate_scratch();
     if (cfg_.use_pruned_unembed && !state_->pruned_unembed.ready) {
         state_->pruned_unembed.init(weights_->lm_head, model_.vocab_size, cfg_.facts, stream,
                                     std::size_t{256} << 20,
                                     "qwen35: pruned unembed skipped (VRAM headroom)",
                                     cfg_.vram_floor_bytes);
     }
-    state_->sampler.init(model_.vocab_size, state_->max_slots, state_->batch_logits_rows, 0.0f,
-                         kernels::head::pruned::k_max_batch_rows, k_graph_top_k);
-
-    if (num_taps_ > 0) ensure_taps_capacity(state_->batch_logits_rows, num_taps_);
     state_->batch_pool_initialized = true;
-    ensure_decode_scratch();
     cuda::sync_setup(stream);
 }
 

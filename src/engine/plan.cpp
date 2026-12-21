@@ -4,6 +4,7 @@
 #include "models/common/model.h"
 #include "models/common/spec/policy.h"
 #include "models/common/spec/suffix.h"
+#include "seppia/memory_plan.h"
 #include "seppia/vram.h"
 
 #include <algorithm>
@@ -97,6 +98,20 @@ PoolPlanResult pool(const PoolPlanInput& in) noexcept {
             vram::sat_add(target_kv_bytes - kv_budget, in.kv_grow_overhead_bytes);
         kv_unbacked_growth_reserve =
             vram::sat_sub(kv_growth_need, in.kv_elastic_reclaimable_bytes);
+        if (in.requested_max_batch_slots == 0 && !sp.has_offloaded_experts &&
+            in.kv_elastic_reclaimable_bytes > 0 && sp.kv_page_bytes > 0 &&
+            reserved_pages > initial_pages) {
+            const int steady_step_pages =
+                std::min(reserved_pages - initial_pages,
+                         math::ceil_div(gpu::k_kv_grow_steady_tokens, page_tokens));
+            const std::size_t steady_delta_bytes = vram::mul_div_floor(
+                static_cast<std::size_t>(steady_step_pages), sp.kv_page_bytes, 1);
+            const std::size_t resident_steady_reserve = std::min(
+                kv_growth_need,
+                vram::sat_add(steady_delta_bytes, gpu::k_kv_grow_headroom_bytes));
+            kv_unbacked_growth_reserve =
+                std::max(kv_unbacked_growth_reserve, resident_steady_reserve);
+        }
     }
     const std::size_t free_after_kv = avail_vram - kv_budget;
     std::size_t rem_vram = vram::sat_sub(free_after_kv, kv_unbacked_growth_reserve);

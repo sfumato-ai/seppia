@@ -4,8 +4,11 @@
 #include "core/cuda_check.h"
 #include "core/perf.h"
 #include "kernels/common/tree_spec.h"
+#include "models/common/footprint.h"
 #include "models/common/spec/draft_io.h"
 #include "models/common/spec/round.h"
+#include "seppia/memory_plan.h"
+#include "seppia/vram.h"
 
 #include <cuda_runtime.h>
 
@@ -61,17 +64,45 @@ void Qwen35Runtime::warm_batch_graphs(std::span<const int> slot_buckets,
     if (!graphs_enabled_ || !state_->batch_pool_initialized) return;
 
     constexpr std::size_t k_min_free_bytes = std::size_t{256} << 20;
-    const std::size_t stop_floor = std::max(vram_floor_bytes, k_min_free_bytes);
-    auto has_headroom = [&]() -> bool {
+    const std::size_t solo_stop_floor = std::max(vram_floor_bytes, k_min_free_bytes);
+    std::size_t batch_stop_floor = solo_stop_floor;
+    if (state_->kv_vmm && !batch_spec().has_offloaded_experts &&
+        weights_->moe_cache.has_planes() && state_->mapped_kv_pages < state_->max_kv_pages &&
+        state_->num_full > 0) {
+        const int page_tokens = kernels::attn::k_kv_page_tokens;
+        const int steady_target_pages = std::min(
+            state_->max_kv_pages,
+            state_->mapped_kv_pages + math::ceil_div(gpu::k_kv_grow_steady_tokens, page_tokens));
+        const KvPlaneBytes pb = layer_kv_bytes(state_->kv_fmt, page_tokens, model_);
+        const auto plane_grow = [&](std::size_t stride) noexcept -> std::size_t {
+            if (stride == 0) return 0;
+            const std::size_t cur_mapped = math::align_up(
+                static_cast<std::size_t>(std::max(1, state_->mapped_kv_pages)) * stride,
+                k_kv_vmm_granularity_bytes);
+            const std::size_t tgt_mapped = math::align_up(
+                static_cast<std::size_t>(steady_target_pages) * stride,
+                k_kv_vmm_granularity_bytes);
+            return vram::sat_sub(tgt_mapped, cur_mapped);
+        };
+        const std::size_t steady_delta =
+            static_cast<std::size_t>(state_->num_full) *
+            (plane_grow(pb.k) + plane_grow(pb.v) + plane_grow(pb.aux));
+        batch_stop_floor = vram::sat_add(
+            solo_stop_floor, vram::sat_add(steady_delta, gpu::k_kv_grow_headroom_bytes));
+    }
+    auto has_headroom = [&](bool is_optional_batch) -> bool {
         std::size_t free_bytes = 0;
         std::size_t total_bytes = 0;
         if (cudaMemGetInfo(&free_bytes, &total_bytes) != cudaSuccess) {
             (void)cudaGetLastError();
             return false;
         }
-        if (free_bytes < stop_floor) {
-            perf::state().note("graph_warm_clamped",
-                               "qwen35: stopped boot batch graph pre-warm at VRAM floor");
+        const std::size_t limit_bytes = is_optional_batch ? batch_stop_floor : solo_stop_floor;
+        if (free_bytes < limit_bytes) {
+            if (free_bytes < solo_stop_floor) {
+                perf::state().note("graph_warm_clamped",
+                                   "qwen35: stopped boot batch graph pre-warm at VRAM floor");
+            }
             return false;
         }
         return true;
@@ -120,10 +151,10 @@ void Qwen35Runtime::warm_batch_graphs(std::span<const int> slot_buckets,
         kernels::dense::supports_s8tc_q6k_topk(weights_->lm_head, 1, 1);
 
     Stream stream = stream_.get();
-    auto warm_key = [&](const StepGraphKey& key) -> bool {
+    auto warm_key = [&](const StepGraphKey& key, bool is_optional_batch = false) -> bool {
         if (step_graphs_.entries.size() >= k_step_graph_cache_cap) return false;
         if (step_graphs_.contains(key)) return true;
-        if (!has_headroom()) return false;
+        if (!has_headroom(is_optional_batch)) return false;
         const BatchStepSlots bs{
             .slots_dev = state_->sampler.slot_inputs_dev(),
             .bucket_slots = static_cast<int>(key.bucket_slots),
@@ -199,7 +230,8 @@ void Qwen35Runtime::warm_batch_graphs(std::span<const int> slot_buckets,
                     current_step_flags(true, false, false,
                                        can_overlap_draft_ctx_proj(static_cast<int>(tp.rows))) |
                     k_step_flag_batch_tree;
-                if (!warm_key(StepGraphKey{tp.rows, hk, StepKind::batch_verify, tflags, tp.slots})) {
+                if (!warm_key(StepGraphKey{tp.rows, hk, StepKind::batch_verify, tflags, tp.slots},
+                              true)) {
                     return;
                 }
             }
@@ -219,7 +251,8 @@ void Qwen35Runtime::warm_batch_graphs(std::span<const int> slot_buckets,
                 if (ctx_proj && !want_ctx) continue;
                 if (!ctx_proj && want_ctx && p.rows != p.slots) continue;
                 const uint8_t flags = current_step_flags(true, false, false, ctx_proj);
-                if (!warm_key(StepGraphKey{p.rows, hk, StepKind::batch_verify, flags, p.slots})) {
+                if (!warm_key(StepGraphKey{p.rows, hk, StepKind::batch_verify, flags, p.slots},
+                              true)) {
                     return;
                 }
             }

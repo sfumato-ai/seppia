@@ -433,6 +433,7 @@ struct State {
     cuda::Arena decode_scratch;
     cuda::Arena prefill_scratch;
     std::size_t prefill_scratch_cap_bytes = 0;
+    int prefill_chunk_cap = 0;
     int prefill_scratch_hwm = 0;
     int prefill_measured_kv_len = 0;
 
@@ -581,6 +582,9 @@ class Qwen35Runtime final : public ModelRuntime {
     std::size_t kv_page_bytes_total() const noexcept;
     std::size_t measure_slot_state_bytes() const noexcept;
     std::size_t measure_spec_verify_row_bytes() const noexcept;
+    std::size_t pruned_unembed_reserve_bytes() const noexcept;
+    std::size_t measure_fixed_overhead_bytes() const noexcept;
+    FinalizeReserveInput build_finalize_reserve_input() const noexcept;
     int prefill_chunk_cap() const noexcept;
     bool can_overlap_draft_ctx_proj(int rows) const noexcept;
     uint8_t current_step_flags(bool paged, bool has_mods = false, bool has_mask = false,
@@ -589,8 +593,10 @@ class Qwen35Runtime final : public ModelRuntime {
     void set_l2_window_suspended(bool suspend) noexcept;
     void allocate_gdn_stash(int max_rows);
     void upload_gdn_commit_descs(Stream stream);
+    std::size_t measure_decode_scratch_bytes(int max_rows) const;
     void ensure_decode_scratch();
     std::size_t measure_prefill_scratch_bytes(int chunk_tokens, int max_kv_len) const;
+    void allocate_scratch();
     void ensure_prefill_scratch(int chunk_tokens, int max_kv_len);
     void ensure_taps_capacity(int rows, int slots);
     void ensure_pool_initialized();
@@ -617,7 +623,7 @@ class Qwen35Runtime final : public ModelRuntime {
                              const kernels::TreeSpec* solo_tree_spec,
                              const int32_t* mrope_thw_dev, bool x_q8_ready, bool& post_q8_ready,
                              std::span<const PrefillSlotSlice> pf_slices = {}) const;
-    void forward_step(nn::Ctx& c, const StepGraphKey& key, const BatchStepSlots* bs);
+    void forward_step(nn::Ctx& c, const StepGraphKey& key, const BatchStepSlots* bs) const;
     void run_prefill_chunk(std::span<const int32_t> tokens, std::span<const PrefillSlotSlice> slices,
                            const uint16_t* vision_embeds_dev,
                            std::span<const int32_t> vision_dst_rows,

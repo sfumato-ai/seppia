@@ -129,20 +129,27 @@ struct FinalizeReserveInput {
     kv::Format kv_fmt = kv::Format::fp8;
     int max_ctx_tokens = 0;
     int prefill_chunk_tokens = 2048;
+    int kv_initial_mapped_pages = 0;
     std::size_t est_free_bytes = 0;
     std::size_t plan_scratch_bytes = 0;
     std::size_t vram_floor_bytes = 0;
     std::size_t pruned_unembed_bytes = 0;
     std::size_t slot_state_bytes = 0;
     std::size_t spec_verify_row_bytes = 0;
+    std::size_t measured_decode_scratch_bytes = 0;
+    std::size_t measured_prefill_scratch_bytes = 0;
+    std::size_t measured_fixed_overhead_bytes = 0;
     bool batch_pool_initialized = false;
     bool enable_spec = false;
+    bool kv_grow = true;
+    bool use_cuda_graphs = true;
 };
 
 std::size_t estimate_slot_state_bytes(const ModelConfig& cfg, kv::Format kv_fmt,
                                       int max_pages_per_slot = 1) noexcept;
 std::size_t estimate_spec_verify_row_bytes(const ModelConfig& cfg, kv::Format kv_fmt,
                                            int num_taps = 0) noexcept;
+std::size_t estimate_non_prefill_reserve_bytes(const FinalizeReserveInput& in) noexcept;
 int resolve_finalize_prefill_chunk(const FinalizeReserveInput& in) noexcept;
 std::size_t estimate_finalize_reserve_bytes(const FinalizeReserveInput& in) noexcept;
 

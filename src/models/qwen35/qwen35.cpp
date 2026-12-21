@@ -242,8 +242,10 @@ void Qwen35Runtime::bind_drafter(draft::Drafter* drafter) {
 }
 
 int Qwen35Runtime::prefill_chunk_cap() const noexcept {
-    const int base = std::clamp(cfg_.profile.prefill_chunk_tokens, 64, k_max_prefill_chunk_tokens);
-    return state_->max_ctx > 0 ? std::min(base, state_->max_ctx) : base;
+    if (state_ != nullptr && state_->prefill_chunk_cap > 0) {
+        return state_->prefill_chunk_cap;
+    }
+    return resolve_finalize_prefill_chunk(build_finalize_reserve_input());
 }
 
 bool Qwen35Runtime::can_overlap_draft_ctx_proj(int rows) const noexcept {
