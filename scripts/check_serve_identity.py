@@ -128,11 +128,16 @@ def make_test_png_data_uri(width_px: int, height_px: int, pattern: str = "red_bo
     return f"data:image/png;base64,{b64}"
 
 
-def make_long_prompt(target_tokens: int = 1500) -> str:
-    header = "Below is a numbered hardware telemetry log. Read all entries carefully.\n"
-    unit = "Entry {i:04d}: node=gpu{g} temp_c={t} power_w={p} ecc_err=0 clock_mhz=1890 mem_gb=22.4 status=nominal.\n"
-    # ~18 tokens per entry -> target_tokens // 18 entries approximates target_tokens
-    n_entries = max(10, target_tokens // 18)
+def make_long_prompt(target_tokens: int = 1500, *, tag: str = "") -> str:
+    tag_prefix = f"[{tag}] " if tag else ""
+    header = f"{tag_prefix}Below is a numbered hardware telemetry log. Read all entries carefully.\n"
+    unit = (
+        f"{tag_prefix}Entry {{i:04d}}: node=gpu{{g}} temp_c={{t}} power_w={{p}} "
+        "ecc_err=0 clock_mhz=1890 mem_gb=22.4 status=nominal.\n"
+    )
+    # ~18-22 tokens per entry -> scale entries to reach >= target_tokens
+    toks_per_entry = 20 if tag else 18
+    n_entries = max(10, target_tokens // toks_per_entry)
     body = "".join(unit.format(i=i, g=i % 4, t=52 + (i % 17), p=240 + (i % 70)) for i in range(1, n_entries + 1))
     footer = f"\nQuestion: What was the total entry count (last entry number) and what was `ecc_err` on Entry {n_entries:04d}? Answer in one sentence."
     return header + body + footer
@@ -231,10 +236,10 @@ def _check_strict_perf(
     return ok
 
 
-def _complete_content(
+def _complete_messages(
     base_url: str,
     model: str,
-    content: str | list[dict[str, Any]],
+    messages: list[dict[str, Any]],
     *,
     max_tokens: int,
     seed: int,
@@ -245,7 +250,7 @@ def _complete_content(
 ) -> dict[str, Any]:
     payload: dict[str, Any] = {
         "model": model,
-        "messages": [{"role": "user", "content": content}],
+        "messages": messages,
         "temperature": 0.0,
         "seed": seed,
         "max_tokens": max_tokens,
@@ -276,6 +281,8 @@ def _complete_content(
     usage = obj.get("usage") or {}
     prompt_toks = int(usage.get("prompt_tokens") or 0)
     comp_toks = int(usage.get("completion_tokens") or 0)
+    prompt_details = usage.get("prompt_tokens_details")
+    cached_toks = int(prompt_details.get("cached_tokens") or 0) if isinstance(prompt_details, dict) else 0
     if not text.strip():
         raise RuntimeError(f"empty completion (finish_reason={finish_reason!r}, usage={usage})")
     res: dict[str, Any] = {
@@ -283,12 +290,38 @@ def _complete_content(
         "content": reply_content,
         "finish_reason": finish_reason,
         "prompt_tokens": prompt_toks,
+        "cached_tokens": cached_toks,
         "completion_tokens": comp_toks,
         "elapsed_s": round(elapsed, 4),
     }
     if lp_content is not None:
         res["logprobs"] = lp_content
     return res
+
+
+def _complete_content(
+    base_url: str,
+    model: str,
+    content: str | list[dict[str, Any]],
+    *,
+    max_tokens: int,
+    seed: int,
+    api_key: str,
+    timeout_s: float,
+    want_logprobs: bool = False,
+    top_logprobs: int = 5,
+) -> dict[str, Any]:
+    return _complete_messages(
+        base_url,
+        model,
+        [{"role": "user", "content": content}],
+        max_tokens=max_tokens,
+        seed=seed,
+        api_key=api_key,
+        timeout_s=timeout_s,
+        want_logprobs=want_logprobs,
+        top_logprobs=top_logprobs,
+    )
 
 
 def complete_one(
@@ -767,6 +800,106 @@ def _run_vision_checks(
     }
 
 
+def _run_kv_reuse_checks(
+    base_url: str,
+    model: str,
+    *,
+    target_tokens: int,
+    max_tokens: int,
+    seed: int,
+    api_key: str,
+    timeout_s: float,
+    checks: dict[str, str],
+    failures: list[str],
+) -> dict[str, Any]:
+    eff_tokens = max(2560, int(target_tokens))
+    gen_tokens = min(max(16, max_tokens), 48)
+
+    def send(msgs: list[dict[str, Any]]) -> dict[str, Any]:
+        out = _complete_messages(
+            base_url,
+            model,
+            msgs,
+            max_tokens=gen_tokens,
+            seed=seed,
+            api_key=api_key,
+            timeout_s=timeout_s,
+        )
+        st = fetch_server_stats(base_url, api_key, timeout_s)
+        if isinstance(st, dict) and isinstance(st.get("last_request"), dict):
+            out["reuse"] = str(st["last_request"].get("reuse") or "")
+        return out
+
+    def check_hit(label: str, base_turn: dict[str, Any], next_turn: dict[str, Any]) -> bool:
+        base_prompt = int(base_turn.get("prompt_tokens") or 0)
+        cached = int(next_turn.get("cached_tokens") or 0)
+        reuse = str(next_turn.get("reuse") or "")
+        min_cached = max(1, base_prompt // 2)
+        ok = True
+        if base_prompt <= 2048:
+            failures.append(
+                f"{label}: base prompt_tokens={base_prompt} <= 2048 (must exceed elastic VMM initial floor)"
+            )
+            ok = False
+        if cached < min_cached:
+            failures.append(
+                f"{label}: cached_tokens={cached} < {min_cached} "
+                f"(base_prompt={base_prompt}, reuse={reuse or 'unknown'})"
+            )
+            ok = False
+        if reuse == "none":
+            failures.append(f"{label}: /v1/stats last_request.reuse='none' (expected extend/checkpoint/parked)")
+            ok = False
+        return ok
+
+    # 1. Single-conversation growth (S1 -> S2) above the 2,048-token elastic VMM floor.
+    s1_prompt = make_long_prompt(eff_tokens, tag="CONV_SINGLE_S1")
+    s1_msgs: list[dict[str, Any]] = [{"role": "user", "content": s1_prompt}]
+    s1 = send(s1_msgs)
+    s2_msgs = [
+        *s1_msgs,
+        {"role": "assistant", "content": s1.get("content") or s1["text"]},
+        {"role": "user", "content": "Follow-up S2: restate the last entry number and ecc_err in one sentence."},
+    ]
+    s2 = send(s2_msgs)
+    single_ok = check_hit("kv_reuse_single[S1->S2]", s1, s2)
+    checks["kv_reuse_single"] = "PASS" if single_ok else "FAIL"
+
+    # 2. Alternating two >2K conversations (A1 -> B1 -> A2 -> B2) forcing cache switch & parking/restore.
+    a1_prompt = make_long_prompt(eff_tokens, tag="CONV_ALT_A")
+    b1_prompt = make_long_prompt(eff_tokens, tag="CONV_ALT_B")
+    a1_msgs: list[dict[str, Any]] = [{"role": "user", "content": a1_prompt}]
+    b1_msgs: list[dict[str, Any]] = [{"role": "user", "content": b1_prompt}]
+    a1 = send(a1_msgs)
+    b1 = send(b1_msgs)
+    a2_msgs = [
+        *a1_msgs,
+        {"role": "assistant", "content": a1.get("content") or a1["text"]},
+        {"role": "user", "content": "Follow-up A2: confirm the last entry number in CONV_ALT_A in one sentence."},
+    ]
+    a2 = send(a2_msgs)
+    alt_a2_ok = check_hit("kv_reuse_alt[A2]", a1, a2)
+    checks["kv_reuse_alt_a2"] = "PASS" if alt_a2_ok else "FAIL"
+
+    b2_msgs = [
+        *b1_msgs,
+        {"role": "assistant", "content": b1.get("content") or b1["text"]},
+        {"role": "user", "content": "Follow-up B2: confirm the last entry number in CONV_ALT_B in one sentence."},
+    ]
+    b2 = send(b2_msgs)
+    alt_b2_ok = check_hit("kv_reuse_alt[B2]", b1, b2)
+    checks["kv_reuse_alt_b2"] = "PASS" if alt_b2_ok else "FAIL"
+
+    all_ok = single_ok and alt_a2_ok and alt_b2_ok
+    checks["kv_reuse"] = "PASS" if all_ok else "FAIL"
+    return {
+        "target_tokens": eff_tokens,
+        "single": {"s1": s1, "s2": s2},
+        "alternating": {"a1": a1, "b1": b1, "a2": a2, "b2": b2},
+        "passed": all_ok,
+    }
+
+
 def run_identity_suite(
     base_url: str,
     *,
@@ -782,6 +915,8 @@ def run_identity_suite(
     long_prompt_tokens: int = 1500,
     prefill_lengths: list[int] | None = None,
     run_vision: bool = False,
+    run_kv_reuse: bool = False,
+    kv_reuse_tokens: int = 4096,
     compare_ref: dict[str, Any] | None = None,
     require_concurrency: bool = True,
     max_overlap_ratio: float = 0.85,
@@ -946,6 +1081,26 @@ def run_identity_suite(
             failures=failures,
         )
 
+    # 5b. Optional multi-turn & alternating-conversation KV reuse gate (--kv-reuse)
+    kv_reuse_rep: dict[str, Any] | None = None
+    if run_kv_reuse:
+        try:
+            kv_reuse_rep = _run_kv_reuse_checks(
+                base_url,
+                resolved_model,
+                target_tokens=kv_reuse_tokens,
+                max_tokens=max_tokens,
+                seed=seed,
+                api_key=api_key,
+                timeout_s=timeout_s,
+                checks=checks,
+                failures=failures,
+            )
+        except Exception as exc:
+            kv_reuse_rep = {"error": str(exc), "passed": False}
+            failures.append(f"kv_reuse: {exc}")
+            checks["kv_reuse"] = "FAIL"
+
     # 6. Cross-mode / cross-build reference compare
     if compare_ref is not None:
         ref_ok = True
@@ -1006,6 +1161,7 @@ def run_identity_suite(
         "long_prompt": long_out,
         "long_prompts": long_runs,
         "vision": vision_rep,
+        "kv_reuse": kv_reuse_rep,
         "failures": failures,
         "passed": len(failures) == 0,
     }
@@ -1040,6 +1196,17 @@ def format_summary(rep: dict[str, Any]) -> str:
         conc = vision.get("concurrent") or {}
         lines.append(
             f"Vision: sizes={ok_sizes}/{len(sizes)}, C={conc.get('concurrency', 0)} wall={float(conc.get('wall_s') or 0.0):.2f}s"
+        )
+    kv_reuse = rep.get("kv_reuse")
+    if isinstance(kv_reuse, dict) and "single" in kv_reuse and "alternating" in kv_reuse:
+        s2 = kv_reuse["single"]["s2"]
+        a2 = kv_reuse["alternating"]["a2"]
+        b2 = kv_reuse["alternating"]["b2"]
+        lines.append(
+            f"KV Reuse (>{kv_reuse.get('target_tokens', 0)} tok): "
+            f"S2={s2.get('cached_tokens', 0)}/{s2.get('prompt_tokens', 0)}({s2.get('reuse', '?')}), "
+            f"A2={a2.get('cached_tokens', 0)}/{a2.get('prompt_tokens', 0)}({a2.get('reuse', '?')}), "
+            f"B2={b2.get('cached_tokens', 0)}/{b2.get('prompt_tokens', 0)}({b2.get('reuse', '?')})"
         )
     for name, status in rep["checks"].items():
         lines.append(f"  [{status}] {name}")
@@ -1083,6 +1250,18 @@ def main(argv: list[str] | None = None) -> int:
         "--vision",
         action="store_true",
         help="Run multi-size vision checks: single images {33x19, 256x256, 1280x720, 720x1280, 2560x1440, 3000x40}, repeat determinism, 2-image turn, C=4 concurrent mixed-size burst, and post-vision text turn",
+    )
+    ap.add_argument(
+        "--kv-reuse",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Run >2K-token single-conversation growth (S1->S2) and alternating conversation (A1->B1->A2->B2) KV reuse checks",
+    )
+    ap.add_argument(
+        "--kv-reuse-tokens",
+        type=int,
+        default=4096,
+        help="Approximate prompt token length (>2048) for --kv-reuse conversations (default: 4096)",
     )
     ap.add_argument("--prompts-json", default=None, help="Optional JSON list of {name, prompt} overrides")
     ap.add_argument("--save-ref", default=None, help="Save greedy outputs JSON for cross-mode/cross-build compare")
@@ -1130,6 +1309,8 @@ def main(argv: list[str] | None = None) -> int:
             long_prompt_tokens=a.long_prompt_tokens,
             prefill_lengths=prefill_lengths,
             run_vision=a.vision,
+            run_kv_reuse=a.kv_reuse,
+            kv_reuse_tokens=a.kv_reuse_tokens,
             compare_ref=compare_ref,
             require_concurrency=a.require_concurrency,
             max_overlap_ratio=a.max_overlap_ratio,

@@ -188,6 +188,7 @@ class Loop {
         tier::Entry entry;
         std::vector<std::byte> blob;
         uint64_t key_hash = 0;
+        uint64_t protected_id = 0;
     };
 
     struct AdmitSlotGuard {
@@ -210,6 +211,7 @@ class Loop {
     struct IdleSlot0 {
         bool active = false;
         uint64_t tenant_ns = 0;
+        int prompt_tokens = 0;
         std::vector<int32_t> tokens;
         std::vector<tier::ImageDigest> image_digests;
         bool drafter_synced = false;
@@ -249,9 +251,11 @@ class Loop {
     GrammarAsyncWorker& ensure_grammar_worker();
     void release_idle_slot0() noexcept;
     bool park_idle_slot0_to_tier();
+    bool park_cached_branches_above(int page_limit, uint64_t protected_id = 0);
     bool try_admit_idle_slot0(const std::shared_ptr<Request>& req,
                               std::vector<int32_t>& full_tokens);
-    int sync_shrink_kv_pages(int desired_pages);
+    int sync_shrink_kv_pages(int desired_pages, bool park_before_evict = false,
+                             uint64_t protected_id = 0);
     int effective_prefill_chunk_tokens() const noexcept;
     bool try_grow_kv_pages(int min_needed_pages, int preferred_pages);
     void maybe_reclaim_idle_vmm(bool force_now);
@@ -364,11 +368,16 @@ class Loop {
                        std::span<const TokenLogprob> logprobs, FinishReason& out_reason);
     void reload_tier_index();
     bool park_snapshot_to_tier(tier::Entry entry, std::span<const int32_t> page_ids,
-                               std::optional<models::SlotRef> state_slot, bool sync_disk);
+                               std::optional<models::SlotRef> state_slot, bool sync_disk,
+                               uint64_t protected_id = 0);
     void park_evicted_checkpoint(const KvEvictedCheckpoint& evicted);
     bool park_active_to_tier(const ActiveReq& ar, bool warmed_prefix);
     std::size_t run_force_park_on_worker();
-    void enqueue_bg_park(tier::Entry entry, std::vector<std::byte> blob);
+    void enqueue_bg_park(tier::Entry entry, std::vector<std::byte> blob, uint64_t protected_id = 0);
+    bool bg_park_has_matching_prefix(std::span<const int32_t> tokens,
+                                     std::span<const tier::ImageDigest> image_digests,
+                                     uint64_t eff_tenant, int min_tokens = 1,
+                                     bool allow_equal = false) const noexcept;
     void cancel_bg_park() noexcept;
     void drain_bg_park() noexcept;
     void stop_bg_park() noexcept;
@@ -404,6 +413,7 @@ class Loop {
     IdleSlot0 idle_slot0_{};
     std::chrono::steady_clock::time_point idle_since_{};
     bool has_idle_since_ = false;
+    bool idle_reclaim_blocked_ = false;
     double measured_prefill_tok_s_ = 0.0;
     double decode_credit_ms_ = 0.0;
     bool burst_idle_ = true;
@@ -421,10 +431,11 @@ class Loop {
     std::atomic<uint64_t> live_decode_tok_s_bits_{0};
     std::thread worker_;
 
-    std::mutex bg_park_mu_;
+    mutable std::mutex bg_park_mu_;
     std::condition_variable bg_park_cv_;
     std::condition_variable bg_park_idle_cv_;
     std::deque<BgParkJob> bg_park_queue_;
+    tier::Entry bg_park_active_entry_{};
     std::size_t bg_park_queued_bytes_ = 0;
     bool bg_park_busy_ = false;
     bool bg_park_stopping_ = false;

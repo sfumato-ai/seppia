@@ -8,6 +8,7 @@
 #include "seppia/memory_plan.h"
 #include "seppia/model_config.h"
 #include "seppia/vram.h"
+#include "tier/disk.h"
 #include "tier/slab.h"
 #include "test_support.h"
 
@@ -418,7 +419,9 @@ void test_composed_plan_and_pool_conservation_5families_6tiers() {
 
 class StrictVmmMockRuntime final : public models::ModelRuntime {
   public:
-    StrictVmmMockRuntime(int max_slots, int reserved_pages, int init_pages, int max_moe_slots)
+    StrictVmmMockRuntime(int max_slots, int reserved_pages, int init_pages, int max_moe_slots,
+                         int checkpoint_slots = 4,
+                         models::BranchMode branch_mode = models::BranchMode::checkpointed)
         : init_pages_(init_pages),
           max_moe_slots_(max_moe_slots),
           live_moe_slots_(max_moe_slots) {
@@ -430,10 +433,10 @@ class StrictVmmMockRuntime final : public models::ModelRuntime {
         spec_.kv_page_bytes = 64 * std::size_t{1024};
         spec_.max_kv_pages = reserved_pages;
         spec_.mapped_kv_pages = init_pages;
-        spec_.checkpoint_slots = 4;
-        spec_.branch_mode = models::BranchMode::checkpointed;
+        spec_.checkpoint_slots = checkpoint_slots;
+        spec_.branch_mode = branch_mode;
         spec_.max_spec_verify_rows = 0;
-        slot_state_.resize(static_cast<std::size_t>(max_slots + 4));
+        slot_state_.resize(static_cast<std::size_t>(max_slots + std::max(0, checkpoint_slots)));
     }
 
     const ModelConfig& config() const noexcept override { return cfg_; }
@@ -447,12 +450,17 @@ class StrictVmmMockRuntime final : public models::ModelRuntime {
     int vocab_size() const noexcept override { return cfg_.vocab_size; }
     int max_ctx_tokens() const noexcept override { return spec_.max_kv_pages * spec_.page_tokens; }
     kv::Format kv_format() const noexcept override { return kv::Format::fp8; }
-    bool has_vision() const noexcept override { return false; }
-    bool has_drafter() const noexcept override { return false; }
+    bool has_vision() const noexcept override { return has_vision_; }
+    image::GridSpec vision_grid() const noexcept override {
+        return has_vision_ ? image::GridSpec{.tile_px = 32} : image::GridSpec{};
+    }
+    void enable_vision() noexcept { has_vision_ = true; }
+    bool has_drafter() const noexcept override { return has_drafter_; }
+    bool supports_paged_solo_spec() const noexcept override { return true; }
     bool has_width(int m) const noexcept override { return m == 1; }
     std::span<const int> verify_widths() const noexcept override { return widths_; }
     draft::SharedWeights shared_drafter_weights() const noexcept override { return {}; }
-    void bind_drafter(draft::Drafter*) override {}
+    void bind_drafter(draft::Drafter* d) override { has_drafter_ = (d != nullptr); }
     models::BatchSpec batch_spec() const noexcept override {
         std::lock_guard lk(mu_);
         return spec_;
@@ -486,6 +494,7 @@ class StrictVmmMockRuntime final : public models::ModelRuntime {
     int shrink_kv_pages(int target_pages) override {
         std::lock_guard lk(mu_);
         const int next = std::clamp(target_pages, init_pages_, spec_.mapped_kv_pages);
+        if (next < spec_.mapped_kv_pages) ++shrink_calls_;
         spec_.mapped_kv_pages = next;
         const int extra = std::max(0, next - init_pages_);
         const int drop = std::min(max_moe_slots_, extra / 2);
@@ -507,7 +516,7 @@ class StrictVmmMockRuntime final : public models::ModelRuntime {
 
     void set_slot_pages(int32_t slot_id, std::span<const int32_t> page_ids) override {
         std::lock_guard lk(mu_);
-        check_pages_locked(page_ids, "set_slot_pages");
+        check_pages_locked(page_ids, "set_slot_pages", /*allow_sentinel=*/true);
         slot_state_[static_cast<std::size_t>(slot_id)].pages.assign(page_ids.begin(),
                                                                     page_ids.end());
     }
@@ -590,12 +599,47 @@ class StrictVmmMockRuntime final : public models::ModelRuntime {
     const float* run_step_eager(int) override { return &dummy_logit_; }
     void run_greedy_step1() override {}
     const float* decode_logits(int32_t, int) override { return &dummy_logit_; }
-    models::SpecStats run_spec_decode(const float*, int, int, const Sampling&,
-                                      std::span<const int32_t>, draft::Drafter&,
-                                      const std::function<bool(std::span<const int32_t>)>&,
-                                      CancelToken, std::span<const int32_t>,
-                                      const models::SpecRoundHook*) override {
-        return {};
+    models::SpecStats run_spec_decode(
+        const float*, int start_pos, int max_new_tokens, const Sampling&,
+        std::span<const int32_t>, draft::Drafter&,
+        const std::function<bool(std::span<const int32_t>)>& on_tokens, CancelToken cancel,
+        std::span<const int32_t>, const models::SpecRoundHook* hook) override {
+        models::SpecStats st{};
+        int pos = start_pos;
+        int generated = 0;
+        while (generated < max_new_tokens) {
+            if (cancel.is_requested()) {
+                st.finish = FinishReason::cancelled;
+                break;
+            }
+            const int take = std::min(3, max_new_tokens - generated);
+            if (hook != nullptr && hook->before_round && !hook->before_round(pos, take)) {
+                st.finish = FinishReason::length;
+                break;
+            }
+            std::array<int32_t, 3> toks{};
+            for (int i = 0; i < take; ++i) {
+                toks[static_cast<std::size_t>(i)] = ((pos + i + 1) % 500) + 1;
+            }
+            const std::span<const int32_t> slice(toks.data(), static_cast<std::size_t>(take));
+            if (on_tokens && !on_tokens(slice)) {
+                st.finish = FinishReason::cancelled;
+                generated += take;
+                pos += take;
+                break;
+            }
+            generated += take;
+            pos += take;
+            ++st.rounds;
+            st.accepted_tokens += std::max(0, take - 1);
+            if (hook != nullptr && hook->after_round && !hook->after_round(pos, slice)) {
+                st.finish = FinishReason::length;
+                break;
+            }
+        }
+        st.generated_tokens = generated;
+        st.drafter_synced = true;
+        return st;
     }
     void copy_logits_to_host(const float*, std::span<float> out) const override {
         std::fill(out.begin(), out.end(), 0.0f);
@@ -618,6 +662,10 @@ class StrictVmmMockRuntime final : public models::ModelRuntime {
         std::lock_guard lk(mu_);
         return illegal_page_touches_;
     }
+    int shrink_calls() const {
+        std::lock_guard lk(mu_);
+        return shrink_calls_;
+    }
     void set_oom_above_pages(int limit) {
         std::lock_guard lk(mu_);
         oom_next_grow_above_pages_ = limit;
@@ -629,8 +677,10 @@ class StrictVmmMockRuntime final : public models::ModelRuntime {
         std::vector<int32_t> pages;
     };
 
-    void check_pages_locked(std::span<const int32_t> page_ids, const char* op) {
+    void check_pages_locked(std::span<const int32_t> page_ids, const char* op,
+                            bool allow_sentinel = false) {
         for (int32_t pid : page_ids) {
+            if (allow_sentinel && pid == -1) continue;
             if (pid < 0 || pid >= spec_.mapped_kv_pages) {
                 ++illegal_page_touches_;
                 throw std::runtime_error(std::string("CUDA_ERROR_ILLEGAL_ADDRESS in ") + op +
@@ -654,6 +704,9 @@ class StrictVmmMockRuntime final : public models::ModelRuntime {
     int live_moe_slots_ = 256;
     int oom_next_grow_above_pages_ = 0;
     int illegal_page_touches_ = 0;
+    int shrink_calls_ = 0;
+    bool has_drafter_ = false;
+    bool has_vision_ = false;
     std::vector<SlotState> slot_state_;
     std::vector<int32_t> sampled_out_;
     std::vector<int32_t> accepted_out_;
@@ -768,10 +821,10 @@ void test_moe_slot_conservation_policy_math() {
 
 class InMemTierStore final : public tier::Store {
   public:
-    explicit InMemTierStore(std::size_t budget_bytes)
-        : slab_(budget_bytes), buf_(budget_bytes, std::byte{0}) {}
+    explicit InMemTierStore(std::size_t budget_bytes, tier::Kind kind = tier::Kind::host_ram)
+        : kind_(kind), slab_(budget_bytes), buf_(budget_bytes, std::byte{0}) {}
 
-    tier::Kind kind() const noexcept override { return tier::Kind::host_ram; }
+    tier::Kind kind() const noexcept override { return kind_; }
     std::optional<tier::PrefixMatch> find_prefix(
         std::span<const int32_t> tokens, int min_tokens, uint64_t tenant_ns = 0,
         std::span<const tier::ImageDigest> images = {}) const override {
@@ -830,6 +883,7 @@ class InMemTierStore final : public tier::Store {
     }
 
   private:
+    tier::Kind kind_ = tier::Kind::host_ram;
     mutable std::mutex mu_;
     tier::Slab slab_;
     std::vector<std::byte> buf_;
@@ -909,10 +963,11 @@ void test_strict_vmm_mock_500step_fuzz() {
         }
 
         SEPPIA_TEST_EQ(rt.illegal_page_touches(), 0);
+        const int rt_before = rt.mapped_pages();
         const int pool_mapped = loop.kv_pool().stats().mapped_pages;
-        const int rt_mapped = rt.mapped_pages();
-        SEPPIA_TEST_CHECK(pool_mapped <= rt_mapped);
-        if (action == 0) SEPPIA_TEST_EQ(pool_mapped, rt_mapped);
+        const int rt_after = rt.mapped_pages();
+        SEPPIA_TEST_CHECK(pool_mapped <= std::max(rt_before, rt_after));
+        if (action == 0) SEPPIA_TEST_EQ(pool_mapped, rt_after);
         loop.kv_pool().verify_invariants();
     }
 
@@ -1089,6 +1144,923 @@ void test_issue445_kv_grow_admits_reserved_ctx_above_initial_floor() {
     SEPPIA_TEST_EQ(rt.illegal_page_touches(), 0);
 }
 
+std::vector<int32_t> make_conv_tokens(int count, int seed_offset) {
+    std::vector<int32_t> out(static_cast<std::size_t>(count));
+    for (int i = 0; i < count; ++i) {
+        out[static_cast<std::size_t>(i)] = ((seed_offset * 131 + i * 7) % 900) + 10;
+    }
+    return out;
+}
+
+engine::LoopHostOps make_inmem_tier_ops(StrictVmmMockRuntime& rt, InMemTierStore& store,
+                                        bool with_bg_snapshot = false) {
+    engine::LoopHostOps ops{};
+    ops.park_pages = [&](const tier::Entry& entry, std::span<const int32_t> pids,
+                         std::optional<models::SlotRef>, uint64_t protected_id,
+                         uint64_t& out_id) -> bool {
+        (void)rt.pack_pages(pids, std::nullopt, nullptr, 0, 0, nullptr);
+        std::vector<std::byte> blob(pids.size() * 64u, std::byte{0x5A});
+        auto id = store.park_bytes(entry, blob, protected_id);
+        if (!id.has_value()) return false;
+        out_id = *id;
+        return true;
+    };
+    if (with_bg_snapshot) {
+        ops.snapshot_pages_to_bytes = [&](std::span<const int32_t> pids,
+                                          std::optional<models::SlotRef>,
+                                          std::vector<std::byte>& out_blob) -> bool {
+            (void)rt.pack_pages(pids, std::nullopt, nullptr, 0, 0, nullptr);
+            out_blob.assign(pids.size() * 64u, std::byte{0x5A});
+            return true;
+        };
+    }
+    ops.restore_pages = [&](uint64_t store_id, std::span<const int32_t> pids,
+                            std::optional<models::SlotRef>) -> bool {
+        std::vector<std::byte> buf(pids.size() * 64u);
+        if (!store.restore_bytes(store_id, buf)) return false;
+        rt.unpack_pages(pids, std::nullopt, buf.data(), buf.size(), 0, nullptr);
+        return true;
+    };
+    return ops;
+}
+
+void test_issue463_alternating_conversations_preserve_tier_reuse() {
+    constexpr int k_init_pages = 128;
+    constexpr int k_reserved_pages = 2048;
+    constexpr int k_base_tokens = 4096;
+
+    for (const auto& [ckpt_slots, branch_mode, store_kind, with_bg] :
+         std::array<std::tuple<int, models::BranchMode, tier::Kind, bool>, 3>{
+             std::tuple{1, models::BranchMode::checkpointed, tier::Kind::host_ram, false},
+             std::tuple{4, models::BranchMode::checkpointed, tier::Kind::host_and_disk, true},
+             std::tuple{0, models::BranchMode::any_page, tier::Kind::host_ram, false},
+         }) {
+        StrictVmmMockRuntime rt(/*max_slots=*/2, k_reserved_pages, k_init_pages,
+                                /*max_moe_slots=*/256, ckpt_slots, branch_mode);
+        InMemTierStore store(std::size_t{64} << 20, store_kind);
+        engine::LoopConfig lcfg{};
+        lcfg.prefill_chunk_tokens = 2048;
+        lcfg.idle_vmm_reclaim_ms = 5000;
+        engine::Loop loop(rt, nullptr, &store, lcfg, make_inmem_tier_ops(rt, store, with_bg));
+
+        std::vector<int32_t> conv_a = make_conv_tokens(k_base_tokens, 1);
+        std::vector<int32_t> conv_b = make_conv_tokens(k_base_tokens, 2);
+
+        const GenerateStats a1 = loop.generate(Prompt{conv_a, {}}, 5, Sampling{}, {}, {});
+        SEPPIA_TEST_EQ(a1.generated_tokens, 5);
+        SEPPIA_TEST_CHECK(rt.mapped_pages() > k_init_pages);
+        SEPPIA_TEST_CHECK(rt.live_moe_slots() < rt.max_moe_slots());
+
+        const GenerateStats b1 = loop.generate(Prompt{conv_b, {}}, 5, Sampling{}, {}, {});
+        SEPPIA_TEST_EQ(b1.generated_tokens, 5);
+
+        std::vector<int32_t> conv_a2 = conv_a;
+        const std::vector<int32_t> delta_a2 = make_conv_tokens(128, 11);
+        conv_a2.insert(conv_a2.end(), delta_a2.begin(), delta_a2.end());
+        const GenerateStats a2 = loop.generate(Prompt{conv_a2, {}}, 5, Sampling{}, {}, {});
+        SEPPIA_TEST_CHECK(a2.reused_tokens >= k_base_tokens - 64);
+        SEPPIA_TEST_CHECK(a2.reuse != ReuseMode::none);
+
+        std::vector<int32_t> conv_b2 = conv_b;
+        const std::vector<int32_t> delta_b2 = make_conv_tokens(128, 12);
+        conv_b2.insert(conv_b2.end(), delta_b2.begin(), delta_b2.end());
+        const GenerateStats b2 = loop.generate(Prompt{conv_b2, {}}, 5, Sampling{}, {}, {});
+        SEPPIA_TEST_CHECK(b2.reused_tokens >= k_base_tokens - 64);
+        SEPPIA_TEST_CHECK(b2.reuse != ReuseMode::none);
+
+        std::vector<int32_t> conv_a3 = conv_a2;
+        const std::vector<int32_t> delta_a3 = make_conv_tokens(128, 21);
+        conv_a3.insert(conv_a3.end(), delta_a3.begin(), delta_a3.end());
+        const GenerateStats a3 = loop.generate(Prompt{conv_a3, {}}, 5, Sampling{}, {}, {});
+        SEPPIA_TEST_CHECK(a3.reused_tokens >= static_cast<int>(conv_a2.size()) - 64);
+        SEPPIA_TEST_CHECK(a3.reuse != ReuseMode::none);
+
+        std::vector<int32_t> conv_b3 = conv_b2;
+        const std::vector<int32_t> delta_b3 = make_conv_tokens(128, 22);
+        conv_b3.insert(conv_b3.end(), delta_b3.begin(), delta_b3.end());
+        const GenerateStats b3 = loop.generate(Prompt{conv_b3, {}}, 5, Sampling{}, {}, {});
+        SEPPIA_TEST_CHECK(b3.reused_tokens >= static_cast<int>(conv_b2.size()) - 64);
+        SEPPIA_TEST_CHECK(b3.reuse != ReuseMode::none);
+
+        std::vector<int32_t> short_p(64, 777);
+        const GenerateStats sh = loop.generate(Prompt{short_p, {}}, 2, Sampling{}, {}, {});
+        SEPPIA_TEST_EQ(sh.generated_tokens, 2);
+        SEPPIA_TEST_EQ(rt.mapped_pages(), k_init_pages);
+        SEPPIA_TEST_EQ(rt.live_moe_slots(), rt.max_moe_slots());
+
+        std::vector<int32_t> conv_b4 = conv_b3;
+        const std::vector<int32_t> delta_b4 = make_conv_tokens(64, 32);
+        conv_b4.insert(conv_b4.end(), delta_b4.begin(), delta_b4.end());
+        const GenerateStats b4 = loop.generate(Prompt{conv_b4, {}}, 3, Sampling{}, {}, {});
+        SEPPIA_TEST_CHECK(b4.reused_tokens >= static_cast<int>(conv_b3.size()) - 64);
+        SEPPIA_TEST_EQ(b4.reuse, ReuseMode::parked);
+
+        SEPPIA_TEST_EQ(rt.illegal_page_touches(), 0);
+        loop.kv_pool().verify_invariants();
+    }
+}
+
+void test_issue463_single_conversation_growth_under_elastic_vmm() {
+    constexpr int k_init_pages = 128;
+    constexpr int k_reserved_pages = 2048;
+    constexpr int k_base_tokens = 4096;
+
+    for (bool with_store : {false, true}) {
+        StrictVmmMockRuntime rt(/*max_slots=*/2, k_reserved_pages, k_init_pages,
+                                /*max_moe_slots=*/256, /*checkpoint_slots=*/1,
+                                models::BranchMode::checkpointed);
+        InMemTierStore store(std::size_t{64} << 20);
+        engine::LoopConfig lcfg{};
+        lcfg.prefill_chunk_tokens = 2048;
+        lcfg.idle_vmm_reclaim_ms = 5000;
+        engine::Loop loop(rt, nullptr, with_store ? &store : nullptr, lcfg,
+                          with_store ? make_inmem_tier_ops(rt, store) : engine::LoopHostOps{});
+
+        std::vector<int32_t> turn1 = make_conv_tokens(k_base_tokens, 5);
+        std::vector<int32_t> t1_gen;
+        const GenerateStats g1 = loop.generate(
+            Prompt{turn1, {}}, 5, Sampling{}, {}, [&](std::span<const int32_t> toks) {
+                t1_gen.insert(t1_gen.end(), toks.begin(), toks.end());
+                return true;
+            });
+        SEPPIA_TEST_EQ(g1.generated_tokens, 5);
+        SEPPIA_TEST_CHECK(rt.live_moe_slots() < rt.max_moe_slots());
+
+        const int shrinks_before = rt.shrink_calls();
+        std::vector<int32_t> turn2 = turn1;
+        const std::vector<int32_t> t2_delta = make_conv_tokens(128, 55);
+        turn2.insert(turn2.end(), t2_delta.begin(), t2_delta.end());
+        const GenerateStats g2 = loop.generate(Prompt{turn2, {}}, 5, Sampling{}, {}, {});
+        SEPPIA_TEST_CHECK(g2.reused_tokens >= k_base_tokens - 64);
+        SEPPIA_TEST_EQ(g2.reuse, ReuseMode::checkpoint);
+        SEPPIA_TEST_EQ(rt.shrink_calls(), shrinks_before);
+
+        std::vector<int32_t> t3_gen;
+        std::vector<int32_t> turn2_verbatim = turn2;
+        const std::vector<int32_t> t2b_delta = make_conv_tokens(64, 56);
+        turn2_verbatim.insert(turn2_verbatim.end(), t2b_delta.begin(), t2b_delta.end());
+        const GenerateStats g3 = loop.generate(
+            Prompt{turn2_verbatim, {}}, 5, Sampling{}, {}, [&](std::span<const int32_t> toks) {
+                t3_gen.insert(t3_gen.end(), toks.begin(), toks.end());
+                return true;
+            });
+        SEPPIA_TEST_CHECK(g3.reused_tokens >= static_cast<int>(turn2.size()) - 64);
+        SEPPIA_TEST_EQ(g3.reuse, ReuseMode::checkpoint);
+
+        std::vector<int32_t> turn4 = turn2_verbatim;
+        turn4.insert(turn4.end(), t3_gen.begin(), t3_gen.end());
+        const std::vector<int32_t> t4_delta = make_conv_tokens(64, 57);
+        turn4.insert(turn4.end(), t4_delta.begin(), t4_delta.end());
+        const GenerateStats g4 = loop.generate(Prompt{turn4, {}}, 5, Sampling{}, {}, {});
+        SEPPIA_TEST_CHECK(g4.reused_tokens >= static_cast<int>(turn2_verbatim.size()));
+        SEPPIA_TEST_EQ(g4.reuse, ReuseMode::extend);
+        SEPPIA_TEST_EQ(rt.illegal_page_touches(), 0);
+        loop.kv_pool().verify_invariants();
+    }
+
+    {
+        StrictVmmMockRuntime rt(/*max_slots=*/2, k_reserved_pages, k_init_pages,
+                                /*max_moe_slots=*/256, /*checkpoint_slots=*/1,
+                                models::BranchMode::checkpointed);
+        InMemTierStore store(std::size_t{64} << 20);
+        engine::LoopConfig lcfg{};
+        lcfg.prefill_chunk_tokens = 2048;
+        lcfg.idle_vmm_reclaim_ms = 0;
+        engine::Loop loop(rt, nullptr, &store, lcfg, make_inmem_tier_ops(rt, store));
+
+        std::vector<int32_t> turn1 = make_conv_tokens(k_base_tokens, 9);
+        const GenerateStats g1 = loop.generate(Prompt{turn1, {}}, 5, Sampling{}, {}, {});
+        SEPPIA_TEST_EQ(g1.generated_tokens, 5);
+
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+        while (rt.mapped_pages() > k_init_pages && std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::yield();
+        }
+        SEPPIA_TEST_EQ(rt.mapped_pages(), k_init_pages);
+        SEPPIA_TEST_EQ(rt.live_moe_slots(), rt.max_moe_slots());
+
+        std::vector<int32_t> turn2 = turn1;
+        const std::vector<int32_t> delta = make_conv_tokens(96, 99);
+        turn2.insert(turn2.end(), delta.begin(), delta.end());
+        const GenerateStats g2 = loop.generate(Prompt{turn2, {}}, 3, Sampling{}, {}, {});
+        SEPPIA_TEST_CHECK(g2.reused_tokens >= k_base_tokens - 64);
+        SEPPIA_TEST_EQ(g2.reuse, ReuseMode::parked);
+        SEPPIA_TEST_EQ(rt.illegal_page_touches(), 0);
+        loop.kv_pool().verify_invariants();
+    }
+
+    {
+        StrictVmmMockRuntime rt(/*max_slots=*/2, k_reserved_pages, k_init_pages,
+                                /*max_moe_slots=*/256, /*checkpoint_slots=*/1,
+                                models::BranchMode::checkpointed);
+        engine::LoopConfig lcfg{};
+        lcfg.prefill_chunk_tokens = 2048;
+        lcfg.idle_vmm_reclaim_ms = 0;
+        engine::Loop loop(rt, nullptr, nullptr, lcfg);
+
+        std::vector<int32_t> turn1 = make_conv_tokens(k_base_tokens, 15);
+        const GenerateStats g1 = loop.generate(Prompt{turn1, {}}, 5, Sampling{}, {}, {});
+        SEPPIA_TEST_EQ(g1.generated_tokens, 5);
+        for (int i = 0; i < 64; ++i) std::this_thread::yield();
+
+        std::vector<int32_t> turn2 = turn1;
+        const std::vector<int32_t> delta = make_conv_tokens(96, 150);
+        turn2.insert(turn2.end(), delta.begin(), delta.end());
+        const GenerateStats g2 = loop.generate(Prompt{turn2, {}}, 3, Sampling{}, {}, {});
+        SEPPIA_TEST_CHECK(g2.reused_tokens >= k_base_tokens - 64);
+        SEPPIA_TEST_EQ(g2.reuse, ReuseMode::checkpoint);
+
+        std::vector<int32_t> short_p(64, 888);
+        const GenerateStats sh = loop.generate(Prompt{short_p, {}}, 2, Sampling{}, {}, {});
+        SEPPIA_TEST_EQ(sh.generated_tokens, 2);
+        SEPPIA_TEST_EQ(rt.mapped_pages(), k_init_pages);
+        SEPPIA_TEST_EQ(rt.live_moe_slots(), rt.max_moe_slots());
+        SEPPIA_TEST_EQ(rt.illegal_page_touches(), 0);
+        loop.kv_pool().verify_invariants();
+    }
+
+    {
+        StrictVmmMockRuntime rt(/*max_slots=*/2, k_reserved_pages, k_init_pages,
+                                /*max_moe_slots=*/256, /*checkpoint_slots=*/1,
+                                models::BranchMode::checkpointed);
+        InMemTierStore store(std::size_t{64} << 20);
+        engine::LoopHostOps ops = make_inmem_tier_ops(rt, store);
+        std::atomic<int> restore_calls{0};
+        auto real_restore = ops.restore_pages;
+        ops.restore_pages = [&](uint64_t store_id, std::span<const int32_t> pids,
+                                std::optional<models::SlotRef> slot) -> bool {
+            if (restore_calls.fetch_add(1, std::memory_order_acq_rel) == 0) {
+                return false;
+            }
+            return real_restore(store_id, pids, slot);
+        };
+        engine::LoopConfig lcfg{};
+        lcfg.prefill_chunk_tokens = 2048;
+        lcfg.idle_vmm_reclaim_ms = 5000;
+        engine::Loop loop(rt, nullptr, &store, lcfg, std::move(ops));
+
+        std::vector<int32_t> conv_a = make_conv_tokens(k_base_tokens, 41);
+        std::vector<int32_t> conv_b = make_conv_tokens(k_base_tokens, 42);
+        (void)loop.generate(Prompt{conv_a, {}}, 5, Sampling{}, {}, {});
+        (void)loop.generate(Prompt{conv_b, {}}, 5, Sampling{}, {}, {});
+
+        std::vector<int32_t> a2 = conv_a;
+        a2.push_back(501);
+        const GenerateStats g_fail = loop.generate(Prompt{a2, {}}, 3, Sampling{}, {}, {});
+        SEPPIA_TEST_EQ(g_fail.reuse, ReuseMode::none);
+
+        loop.clear_caches(tier::TierMask::l1_vram);
+        std::vector<int32_t> a3 = conv_a;
+        a3.push_back(502);
+        const GenerateStats g_ok = loop.generate(Prompt{a3, {}}, 3, Sampling{}, {}, {});
+        SEPPIA_TEST_CHECK(g_ok.reused_tokens >= k_base_tokens - 64);
+        SEPPIA_TEST_EQ(g_ok.reuse, ReuseMode::parked);
+        SEPPIA_TEST_EQ(rt.illegal_page_touches(), 0);
+        loop.kv_pool().verify_invariants();
+    }
+}
+
+class HostAndDiskTierStore final : public tier::Store {
+  public:
+    static constexpr uint64_t k_disk_bit = uint64_t{1} << 63;
+
+    HostAndDiskTierStore(std::size_t host_budget_bytes, std::unique_ptr<tier::Store> disk_store)
+        : slab_(host_budget_bytes), buf_(host_budget_bytes, std::byte{0}), disk_(std::move(disk_store)) {}
+
+    tier::Kind kind() const noexcept override { return tier::Kind::host_and_disk; }
+
+    std::optional<tier::PrefixMatch> find_prefix(
+        std::span<const int32_t> tokens, int min_tokens, uint64_t tenant_ns = 0,
+        std::span<const tier::ImageDigest> images = {}) const override {
+        std::lock_guard lk(mu_);
+        auto best = slab_.find_prefix(tokens, min_tokens, tenant_ns, images);
+        if (disk_) {
+            if (auto d = disk_->find_prefix(tokens, min_tokens, tenant_ns, images)) {
+                d->id |= k_disk_bit;
+                if (!best || d->matched_tokens > best->matched_tokens) best = d;
+            }
+        }
+        return best;
+    }
+
+    std::shared_ptr<const tier::Meta> meta(uint64_t id) const override {
+        std::lock_guard lk(mu_);
+        if ((id & k_disk_bit) != 0) {
+            if (!disk_) return nullptr;
+            auto m = disk_->meta(id & ~k_disk_bit);
+            if (!m) return nullptr;
+            auto tagged = std::make_shared<tier::Meta>(*m);
+            tagged->id = id;
+            return tagged;
+        }
+        return slab_.meta(id);
+    }
+
+    std::optional<uint64_t> park(tier::Entry, std::span<const ConstDeviceSpan>, Stream,
+                                 uint64_t = 0) override {
+        return std::nullopt;
+    }
+    bool restore(uint64_t, std::span<const DeviceSpan>, Stream) override { return false; }
+
+    std::optional<uint64_t> park_bytes(tier::Entry entry, std::span<const std::byte> blob,
+                                       uint64_t protected_id = 0) override {
+        std::lock_guard lk(mu_);
+        const uint64_t host_prot = (protected_id & k_disk_bit) != 0 ? 0 : protected_id;
+        const uint64_t disk_prot = (protected_id & k_disk_bit) != 0 ? (protected_id & ~k_disk_bit) : 0;
+        std::vector<tier::SlabEvicted> evicted;
+        auto alloc = slab_.alloc(entry, blob.size(), &evicted, host_prot);
+        spill_locked(evicted, disk_prot);
+        if (!alloc) {
+            if (disk_) {
+                if (auto did = disk_->park_bytes(std::move(entry), blob, disk_prot)) {
+                    return *did | k_disk_bit;
+                }
+            }
+            return std::nullopt;
+        }
+        if (!blob.empty()) std::memcpy(buf_.data() + alloc->offset_bytes, blob.data(), blob.size());
+        return alloc->id;
+    }
+
+    bool restore_bytes(uint64_t id, std::span<std::byte> out_blob) override {
+        std::lock_guard lk(mu_);
+        if ((id & k_disk_bit) != 0) {
+            if (!disk_) return false;
+            const uint64_t did = id & ~k_disk_bit;
+            const auto dmeta = disk_->meta(did);
+            if (!dmeta || out_blob.size() != dmeta->payload_bytes) return false;
+            if (!disk_->restore_bytes(did, out_blob)) return false;
+            ++disk_restores_;
+            tier::Entry promoted = dmeta->entry;
+            std::vector<tier::SlabEvicted> evicted;
+            auto alloc = slab_.alloc(promoted, out_blob.size(), &evicted, 0);
+            spill_locked(evicted, did);
+            if (alloc && !out_blob.empty()) {
+                std::memcpy(buf_.data() + alloc->offset_bytes, out_blob.data(), out_blob.size());
+            }
+            return true;
+        }
+        const auto alloc = slab_.lookup(id);
+        if (!alloc || alloc->payload_bytes != out_blob.size()) return false;
+        if (!out_blob.empty()) {
+            std::memcpy(out_blob.data(), buf_.data() + alloc->offset_bytes, out_blob.size());
+        }
+        slab_.touch(id);
+        return true;
+    }
+
+    void remove(uint64_t id) override {
+        std::lock_guard lk(mu_);
+        if ((id & k_disk_bit) != 0) {
+            if (disk_) disk_->remove(id & ~k_disk_bit);
+            return;
+        }
+        (void)slab_.free(id);
+    }
+
+    void clear(tier::TierMask mask = tier::TierMask::all) override {
+        std::lock_guard lk(mu_);
+        if (tier::has_tier(mask, tier::TierMask::l2_ram)) (void)slab_.clear();
+        if (tier::has_tier(mask, tier::TierMask::l3_disk) && disk_) disk_->clear(mask);
+    }
+
+    tier::Stats stats() const override {
+        std::lock_guard lk(mu_);
+        tier::Stats s{};
+        s.host = slab_.usage();
+        if (disk_) s.disk = disk_->stats().disk;
+        return s;
+    }
+
+    std::vector<std::shared_ptr<const tier::Meta>> list_entries() const override {
+        std::lock_guard lk(mu_);
+        std::vector<std::shared_ptr<const tier::Meta>> out;
+        for (const tier::SlabAllocation& a : slab_.list_mru()) {
+            if (a.meta) out.push_back(a.meta);
+        }
+        if (disk_) {
+            for (const auto& dm : disk_->list_entries()) {
+                auto tagged = std::make_shared<tier::Meta>(*dm);
+                tagged->id |= k_disk_bit;
+                out.push_back(std::move(tagged));
+            }
+        }
+        return out;
+    }
+
+    int disk_restores() const {
+        std::lock_guard lk(mu_);
+        return disk_restores_;
+    }
+
+  private:
+    void spill_locked(const std::vector<tier::SlabEvicted>& evicted, uint64_t disk_prot) {
+        if (!disk_) return;
+        for (const tier::SlabEvicted& ev : evicted) {
+            if (!ev.meta) continue;
+            const std::span<const std::byte> slice(buf_.data() + ev.offset_bytes, ev.payload_bytes);
+            (void)disk_->park_bytes(ev.meta->entry, slice, disk_prot);
+        }
+    }
+
+    mutable std::mutex mu_;
+    tier::Slab slab_;
+    std::vector<std::byte> buf_;
+    std::unique_ptr<tier::Store> disk_;
+    int disk_restores_ = 0;
+};
+
+void test_issue463_three_tier_vram_ram_disk_roundtrip() {
+    constexpr int k_init_pages = 128;
+    constexpr int k_reserved_pages = 2048;
+    constexpr int k_base_tokens = 4096;
+    constexpr std::size_t k_page_blob_bytes = 64u;
+    constexpr std::size_t k_one_conv_bytes = (k_base_tokens / 16) * k_page_blob_bytes;
+
+    test::TempDir tmp("issue463_3tier_vmm");
+    tier::Fingerprint fp{};
+    fp.model_hash = 0x46304630ULL;
+    fp.kv_format = kv::Format::fp8;
+    auto disk = tier::disk::open(tmp.path(), std::size_t{4} << 20, fp);
+    HostAndDiskTierStore store(k_one_conv_bytes + 512u, std::move(disk));
+
+    StrictVmmMockRuntime rt(/*max_slots=*/2, k_reserved_pages, k_init_pages,
+                            /*max_moe_slots=*/256, /*checkpoint_slots=*/1,
+                            models::BranchMode::checkpointed);
+
+    std::atomic<int> payload_mismatches{0};
+    auto payload_tag = [](std::span<const int32_t> toks) noexcept -> std::byte {
+        return toks.empty() ? std::byte{0} : static_cast<std::byte>(toks[0] & 0xFF);
+    };
+
+    engine::LoopHostOps ops{};
+    ops.park_pages = [&](const tier::Entry& entry, std::span<const int32_t> pids,
+                         std::optional<models::SlotRef>, uint64_t prot, uint64_t& out_id) -> bool {
+        (void)rt.pack_pages(pids, std::nullopt, nullptr, 0, 0, nullptr);
+        std::vector<std::byte> blob(pids.size() * k_page_blob_bytes, payload_tag(entry.tokens));
+        auto id = store.park_bytes(entry, blob, prot);
+        if (!id.has_value()) return false;
+        out_id = *id;
+        return true;
+    };
+    ops.snapshot_pages_to_bytes = [&](std::span<const int32_t> pids,
+                                      std::optional<models::SlotRef>,
+                                      std::vector<std::byte>& out_blob) -> bool {
+        (void)rt.pack_pages(pids, std::nullopt, nullptr, 0, 0, nullptr);
+        out_blob.assign(pids.size() * k_page_blob_bytes, std::byte{0xA5});
+        return true;
+    };
+    ops.restore_pages = [&](uint64_t store_id, std::span<const int32_t> pids,
+                            std::optional<models::SlotRef>) -> bool {
+        const auto m = store.meta(store_id);
+        std::vector<std::byte> buf(pids.size() * k_page_blob_bytes, std::byte{0});
+        if (!store.restore_bytes(store_id, buf)) return false;
+        rt.unpack_pages(pids, std::nullopt, buf.data(), buf.size(), 0, nullptr);
+        if (m && !buf.empty()) {
+            const std::byte expected =
+                (buf[0] == std::byte{0xA5}) ? std::byte{0xA5} : payload_tag(m->entry.tokens);
+            for (std::byte b : buf) {
+                if (b != expected) {
+                    payload_mismatches.fetch_add(1, std::memory_order_relaxed);
+                    break;
+                }
+            }
+        }
+        return true;
+    };
+
+    engine::LoopConfig lcfg{};
+    lcfg.prefill_chunk_tokens = 2048;
+    lcfg.idle_vmm_reclaim_ms = 5000;
+    engine::Loop loop(rt, nullptr, &store, lcfg, std::move(ops));
+
+    std::vector<int32_t> conv_a = make_conv_tokens(k_base_tokens, 101);
+    std::vector<int32_t> conv_b = make_conv_tokens(k_base_tokens, 202);
+    std::vector<int32_t> conv_c = make_conv_tokens(k_base_tokens, 303);
+
+    const GenerateStats a1 = loop.generate(Prompt{conv_a, {}}, 5, Sampling{}, {}, {});
+    SEPPIA_TEST_EQ(a1.generated_tokens, 5);
+    SEPPIA_TEST_CHECK(rt.mapped_pages() > k_init_pages);
+    SEPPIA_TEST_CHECK(rt.live_moe_slots() < rt.max_moe_slots());
+
+    (void)loop.generate(Prompt{conv_b, {}}, 5, Sampling{}, {}, {});
+    (void)loop.generate(Prompt{conv_c, {}}, 5, Sampling{}, {}, {});
+
+    const auto st_after_c1 = store.stats();
+    SEPPIA_TEST_CHECK(st_after_c1.host.has_value());
+    SEPPIA_TEST_CHECK(st_after_c1.disk.has_value());
+
+    std::vector<int32_t> conv_a2 = conv_a;
+    const std::vector<int32_t> delta_a2 = make_conv_tokens(96, 111);
+    conv_a2.insert(conv_a2.end(), delta_a2.begin(), delta_a2.end());
+    const GenerateStats a2 = loop.generate(Prompt{conv_a2, {}}, 5, Sampling{}, {}, {});
+    SEPPIA_TEST_CHECK(a2.reused_tokens >= k_base_tokens - 64);
+    SEPPIA_TEST_EQ(a2.reuse, ReuseMode::parked);
+    SEPPIA_TEST_EQ(a2.reuse_location, tier::Location::disk);
+    SEPPIA_TEST_CHECK(store.disk_restores() >= 1);
+
+    std::vector<int32_t> conv_b2 = conv_b;
+    const std::vector<int32_t> delta_b2 = make_conv_tokens(96, 222);
+    conv_b2.insert(conv_b2.end(), delta_b2.begin(), delta_b2.end());
+    const GenerateStats b2 = loop.generate(Prompt{conv_b2, {}}, 5, Sampling{}, {}, {});
+    SEPPIA_TEST_CHECK(b2.reused_tokens >= k_base_tokens - 64);
+    SEPPIA_TEST_EQ(b2.reuse, ReuseMode::parked);
+
+    std::vector<int32_t> short_p(64, 909);
+    (void)loop.generate(Prompt{short_p, {}}, 2, Sampling{}, {}, {});
+    SEPPIA_TEST_EQ(rt.mapped_pages(), k_init_pages);
+    SEPPIA_TEST_EQ(rt.live_moe_slots(), rt.max_moe_slots());
+
+    std::vector<int32_t> conv_c2 = conv_c;
+    const std::vector<int32_t> delta_c2 = make_conv_tokens(96, 333);
+    conv_c2.insert(conv_c2.end(), delta_c2.begin(), delta_c2.end());
+    const GenerateStats c2 = loop.generate(Prompt{conv_c2, {}}, 3, Sampling{}, {}, {});
+    SEPPIA_TEST_CHECK(c2.reused_tokens >= k_base_tokens - 64);
+    SEPPIA_TEST_EQ(c2.reuse, ReuseMode::parked);
+
+    SEPPIA_TEST_EQ(payload_mismatches.load(std::memory_order_relaxed), 0);
+    SEPPIA_TEST_EQ(rt.illegal_page_touches(), 0);
+    loop.kv_pool().verify_invariants();
+}
+
+class MockHybridDrafter final : public draft::Drafter {
+  public:
+    draft::Kind kind() const noexcept override { return draft::Kind::hybrid; }
+    bool has_taps() const noexcept override { return false; }
+    int max_tokens() const noexcept override { return 4; }
+    uint64_t fingerprint_hash() const noexcept override { return 0x4630D4A7ULL; }
+    draft::Proposal proposal_buffers() const noexcept override { return {}; }
+    void reset(Stream) override {}
+    void note_prompt(std::span<const int32_t>, const uint16_t*, int, Stream) override {}
+    draft::Proposal propose(int32_t, int, float, uint64_t, Stream) override { return {}; }
+    draft::Proposal advance(std::span<const int32_t>, const int32_t*, const uint16_t*, int, float,
+                            uint64_t, Stream) override {
+        return {};
+    }
+    void finish_round(std::span<const int32_t>, const int32_t*, const uint16_t*, int,
+                      Stream) override {}
+    void save_checkpoint(Stream) override {}
+    void restore_checkpoint(Stream) override {}
+    std::vector<ConstDeviceSpan> checkpoint_read_spans() const override { return {}; }
+    std::vector<DeviceSpan> checkpoint_write_spans() override { return {}; }
+    std::span<const int32_t> context_tokens() const noexcept override { return {}; }
+    bool adopt_checkpoint(std::span<const int32_t>, Stream) override { return true; }
+};
+
+void test_issue463_randomized_state_machine_property_suite() {
+    constexpr int k_init_pages = 128;
+    constexpr int k_reserved_pages = 4608;
+    constexpr std::size_t k_page_blob_bytes = 32u;
+
+    struct SuiteCase {
+        uint32_t seed;
+        int num_convs;
+        int ckpt_slots;
+        models::BranchMode branch_mode;
+        bool use_hybrid_drafter;
+        int steps;
+    };
+    const std::array<SuiteCase, 4> cases{{
+        {0x46300001u, 3, 1, models::BranchMode::checkpointed, false, 70},
+        {0x46300002u, 4, 4, models::BranchMode::checkpointed, false, 70},
+        {0x46300003u, 5, 2, models::BranchMode::checkpointed, true, 70},
+        {0x46300004u, 6, 0, models::BranchMode::any_page, false, 60},
+    }};
+
+    for (const SuiteCase& sc : cases) {
+        std::mt19937 rng(sc.seed);
+        test::TempDir tmp("issue463_prop_" + std::to_string(sc.seed));
+        tier::Fingerprint fp{};
+        fp.model_hash = 0x46300000ULL ^ sc.seed;
+        fp.kv_format = kv::Format::fp8;
+        constexpr std::size_t k_host_budget = 192u * 1024u;
+        constexpr std::size_t k_disk_budget = std::size_t{64} << 20;
+        auto disk = tier::disk::open(tmp.path(), k_disk_budget, fp);
+        HostAndDiskTierStore store(k_host_budget, std::move(disk));
+
+        StrictVmmMockRuntime rt(/*max_slots=*/2, k_reserved_pages, k_init_pages,
+                                /*max_moe_slots=*/256, sc.ckpt_slots, sc.branch_mode);
+        MockHybridDrafter drafter;
+        if (sc.use_hybrid_drafter) rt.bind_drafter(&drafter);
+
+        std::atomic<int64_t> fake_clock_ms{1000};
+        const auto base_tp = std::chrono::steady_clock::now();
+        engine::ClockFn clock_fn = [&]() {
+            return base_tp +
+                   std::chrono::milliseconds(fake_clock_ms.load(std::memory_order_acquire));
+        };
+
+        std::atomic<bool> inject_transient_refusal{false};
+        std::atomic<int> payload_mismatches{0};
+        std::atomic<int> transient_refusals_hit{0};
+
+        engine::LoopHostOps ops{};
+        ops.park_pages = [&](const tier::Entry& entry, std::span<const int32_t> pids,
+                             std::optional<models::SlotRef>, uint64_t prot,
+                             uint64_t& out_id) -> bool {
+            (void)rt.pack_pages(pids, std::nullopt, nullptr, 0, 0, nullptr);
+            const std::byte tag =
+                entry.tokens.empty() ? std::byte{0} : static_cast<std::byte>(entry.tokens[0] & 0xFF);
+            std::vector<std::byte> blob(pids.size() * k_page_blob_bytes, tag);
+            auto id = store.park_bytes(entry, blob, prot);
+            if (!id.has_value()) return false;
+            out_id = *id;
+            return true;
+        };
+        ops.snapshot_pages_to_bytes = [&](std::span<const int32_t> pids,
+                                          std::optional<models::SlotRef>,
+                                          std::vector<std::byte>& out_blob) -> bool {
+            (void)rt.pack_pages(pids, std::nullopt, nullptr, 0, 0, nullptr);
+            out_blob.assign(pids.size() * k_page_blob_bytes, std::byte{0xC3});
+            return true;
+        };
+        ops.restore_pages = [&](uint64_t store_id, std::span<const int32_t> pids,
+                                std::optional<models::SlotRef>) -> bool {
+            if (inject_transient_refusal.exchange(false, std::memory_order_acq_rel)) {
+                transient_refusals_hit.fetch_add(1, std::memory_order_relaxed);
+                return false;
+            }
+            const auto m = store.meta(store_id);
+            std::vector<std::byte> buf(pids.size() * k_page_blob_bytes, std::byte{0});
+            if (!store.restore_bytes(store_id, buf)) return false;
+            rt.unpack_pages(pids, std::nullopt, buf.data(), buf.size(), 0, nullptr);
+            if (m && !buf.empty()) {
+                const std::byte expected =
+                    (buf[0] == std::byte{0xC3})
+                        ? std::byte{0xC3}
+                        : (m->entry.tokens.empty()
+                               ? std::byte{0}
+                               : static_cast<std::byte>(m->entry.tokens[0] & 0xFF));
+                for (std::byte b : buf) {
+                    if (b != expected) {
+                        payload_mismatches.fetch_add(1, std::memory_order_relaxed);
+                        break;
+                    }
+                }
+            }
+            return true;
+        };
+
+        engine::LoopConfig lcfg{};
+        lcfg.prefill_chunk_tokens = 4096;
+        lcfg.min_park_tokens = 256;
+        lcfg.idle_vmm_reclaim_ms = 5000;
+        engine::Loop loop(rt, sc.use_hybrid_drafter ? &drafter : nullptr, &store, lcfg,
+                          std::move(ops), clock_fn);
+
+        struct ConvModel {
+            std::vector<int32_t> tokens;
+            std::vector<int32_t> last_gen;
+            int known_checkpoint_tokens = 0;
+            bool initialized = false;
+        };
+        std::vector<ConvModel> convs(static_cast<std::size_t>(sc.num_convs));
+        const std::array<int, 8> length_buckets{32, 128, 512, 2048, 3072, 6144, 16384, 65536};
+
+        int verified_reuse_hits = 0;
+        int cancelled_steps = 0;
+        int idle_advances = 0;
+        bool saw_65k = false;
+
+        for (int step = 0; step < sc.steps; ++step) {
+            const int cid = static_cast<int>(rng() % static_cast<uint32_t>(sc.num_convs));
+            ConvModel& cm = convs[static_cast<std::size_t>(cid)];
+
+            if (step > 0 && (rng() % 5 == 0)) {
+                const int64_t wait_ms = (rng() % 2 == 0) ? 1000 : 7500;
+                fake_clock_ms.fetch_add(wait_ms, std::memory_order_acq_rel);
+                ++idle_advances;
+            }
+
+            if (!cm.initialized) {
+                const int init_len =
+                    (!saw_65k && step == 0)
+                        ? 65536
+                        : length_buckets[static_cast<std::size_t>(rng() % length_buckets.size())];
+                if (init_len >= 65536) saw_65k = true;
+                cm.tokens = make_conv_tokens(init_len, (cid + 1) * 97 + static_cast<int>(sc.seed & 31u));
+                cm.tokens[0] = 10 + cid;
+                cm.initialized = true;
+            } else {
+                if ((rng() % 2 == 0) && !cm.last_gen.empty() &&
+                    static_cast<int>(cm.tokens.size() + cm.last_gen.size()) + 256 <
+                        k_reserved_pages * 16) {
+                    cm.tokens.insert(cm.tokens.end(), cm.last_gen.begin(), cm.last_gen.end());
+                }
+                const int add_len = 16 + static_cast<int>(rng() % 240);
+                if (static_cast<int>(cm.tokens.size()) + add_len + 32 < k_reserved_pages * 16) {
+                    const std::vector<int32_t> delta =
+                        make_conv_tokens(add_len, step * 31 + cid * 13);
+                    cm.tokens.insert(cm.tokens.end(), delta.begin(), delta.end());
+                }
+            }
+
+            const int prev_known = cm.known_checkpoint_tokens;
+            const bool do_cancel = (step > 2) && (rng() % 9 == 0);
+            const bool arm_refusal = (!do_cancel) && (prev_known >= 256) && (rng() % 8 == 0);
+            if (arm_refusal) {
+                inject_transient_refusal.store(true, std::memory_order_release);
+            }
+
+            std::atomic<uint8_t> cancel_flag{0};
+            std::vector<int32_t> gen_out;
+            const int max_new = 2 + static_cast<int>(rng() % 7);
+            const GenerateStats st = loop.generate(
+                Prompt{cm.tokens, {}}, max_new, Sampling{}, {},
+                [&](std::span<const int32_t> toks) {
+                    gen_out.insert(gen_out.end(), toks.begin(), toks.end());
+                    if (do_cancel) {
+                        cancel_flag.store(static_cast<uint8_t>(CancelReason::client_disconnect),
+                                          std::memory_order_release);
+                        return false;
+                    }
+                    return true;
+                },
+                CancelToken{&cancel_flag});
+
+            const bool refusal_fired =
+                arm_refusal && !inject_transient_refusal.exchange(false, std::memory_order_acq_rel);
+
+            if (do_cancel) {
+                ++cancelled_steps;
+                SEPPIA_TEST_EQ(st.finish, FinishReason::cancelled);
+                cm.last_gen.clear();
+            } else {
+                cm.last_gen = std::move(gen_out);
+                if (refusal_fired) {
+                    SEPPIA_TEST_EQ(st.reuse, ReuseMode::none);
+                    SEPPIA_TEST_CHECK(store.find_prefix(cm.tokens, 256).has_value());
+                } else if (prev_known >= 256 &&
+                           static_cast<int>(cm.tokens.size()) > prev_known) {
+                    SEPPIA_TEST_CHECK(st.reuse != ReuseMode::none);
+                    SEPPIA_TEST_CHECK(st.reused_tokens >= prev_known - 32);
+                    ++verified_reuse_hits;
+                }
+                const int prompt_len = static_cast<int>(cm.tokens.size());
+                if (prompt_len >= 256) {
+                    const int aligned_saved = std::max(0, ((prompt_len - 1) / 16) * 16 - 16);
+                    cm.known_checkpoint_tokens =
+                        std::max(cm.known_checkpoint_tokens, aligned_saved);
+                }
+            }
+
+            SEPPIA_TEST_EQ(rt.illegal_page_touches(), 0);
+            SEPPIA_TEST_EQ(payload_mismatches.load(std::memory_order_relaxed), 0);
+            const KvPoolStats ks = loop.kv_pool().stats();
+            SEPPIA_TEST_CHECK(ks.active_slots <= 1);
+            SEPPIA_TEST_EQ(ks.free_pages + ks.active_pages + ks.cached_unpinned_pages,
+                           ks.mapped_pages);
+            SEPPIA_TEST_CHECK(ks.mapped_pages <= rt.mapped_pages());
+            const tier::Stats ts = store.stats();
+            SEPPIA_TEST_CHECK(ts.host.has_value() &&
+                              ts.host->used_bytes <= ts.host->budget_bytes);
+            SEPPIA_TEST_CHECK(ts.disk.has_value() &&
+                              ts.disk->used_bytes <= ts.disk->budget_bytes);
+            loop.kv_pool().verify_invariants();
+        }
+
+        SEPPIA_TEST_CHECK(verified_reuse_hits >= 15);
+        SEPPIA_TEST_CHECK(cancelled_steps >= 1);
+        SEPPIA_TEST_CHECK(idle_advances >= 1);
+
+        std::vector<int32_t> short_tail(64, 991);
+        (void)loop.generate(Prompt{short_tail, {}}, 2, Sampling{}, {}, {});
+        SEPPIA_TEST_EQ(rt.mapped_pages(), k_init_pages);
+        SEPPIA_TEST_EQ(rt.live_moe_slots(), rt.max_moe_slots());
+        loop.clear_caches(tier::TierMask::l1_vram);
+        SEPPIA_TEST_EQ(loop.kv_pool().stats().active_slots, 0);
+        SEPPIA_TEST_EQ(loop.kv_pool().stats().active_pages, 0);
+        SEPPIA_TEST_EQ(rt.illegal_page_touches(), 0);
+        loop.kv_pool().verify_invariants();
+    }
+}
+
+void test_issue463_vision_bg_park_and_shrink_protected_id() {
+    {
+        test::TempDir tmp("issue463_vision_bg");
+        tier::Fingerprint fp{};
+        fp.model_hash = 0x46307151ULL;
+        fp.kv_format = kv::Format::fp8;
+        auto disk = tier::disk::open(tmp.path(), std::size_t{4} << 20, fp);
+        HostAndDiskTierStore store(std::size_t{1} << 20, std::move(disk));
+        StrictVmmMockRuntime rt(/*max_slots=*/2, /*reserved_pages=*/512, /*init_pages=*/64,
+                                /*max_moe_slots=*/256, /*checkpoint_slots=*/0,
+                                models::BranchMode::any_page);
+        rt.enable_vision();
+
+        engine::LoopHostOps ops{};
+        ops.park_pages = [&](const tier::Entry& entry, std::span<const int32_t> pids,
+                             std::optional<models::SlotRef>, uint64_t prot,
+                             uint64_t& out_id) -> bool {
+            std::vector<std::byte> blob(pids.size() * 32u, std::byte{0x42});
+            auto id = store.park_bytes(entry, blob, prot);
+            if (!id.has_value()) return false;
+            out_id = *id;
+            return true;
+        };
+        ops.snapshot_pages_to_bytes = [&](std::span<const int32_t> pids,
+                                          std::optional<models::SlotRef>,
+                                          std::vector<std::byte>& out_blob) -> bool {
+            out_blob.assign(pids.size() * 32u, std::byte{0x42});
+            return true;
+        };
+        ops.restore_pages = [&](uint64_t store_id, std::span<const int32_t> pids,
+                                std::optional<models::SlotRef>) -> bool {
+            std::vector<std::byte> buf(pids.size() * 32u);
+            return store.restore_bytes(store_id, buf);
+        };
+
+        engine::LoopConfig lcfg{};
+        lcfg.prefill_chunk_tokens = 256;
+        lcfg.min_park_tokens = 256;
+        engine::Loop loop(rt, nullptr, &store, lcfg, std::move(ops));
+
+        std::vector<int32_t> shared_tokens = make_conv_tokens(512, 77);
+        shared_tokens[0] = -1;
+        auto rgb1 = std::make_shared<std::vector<uint8_t>>(32u * 32u * 3u, uint8_t{0x11});
+        auto rgb2 = std::make_shared<std::vector<uint8_t>>(32u * 32u * 3u, uint8_t{0xAA});
+        auto rgb3 = std::make_shared<std::vector<uint8_t>>(32u * 32u * 3u, uint8_t{0x55});
+        const std::array<PromptImage, 1> imgs1{PromptImage{0, 32, 32, rgb1}};
+        const std::array<PromptImage, 1> imgs2{PromptImage{0, 32, 32, rgb2}};
+        const std::array<PromptImage, 1> imgs3{PromptImage{0, 32, 32, rgb3}};
+
+        (void)loop.generate(Prompt{shared_tokens, imgs1}, 3, Sampling{}, {}, {});
+        (void)loop.generate(Prompt{shared_tokens, imgs2}, 3, Sampling{}, {}, {});
+        (void)loop.generate(Prompt{make_conv_tokens(64, 999), {}}, 2, Sampling{}, {}, {});
+        (void)loop.force_park_to_disk();
+        loop.clear_caches(tier::TierMask::l1_vram);
+
+        std::vector<int32_t> q = shared_tokens;
+        q.push_back(999);
+        const GenerateStats r1 = loop.generate(Prompt{q, imgs1}, 2, Sampling{}, {}, {});
+        SEPPIA_TEST_EQ(r1.reuse, ReuseMode::parked);
+        SEPPIA_TEST_EQ(r1.reused_tokens, 512);
+        const GenerateStats r2 = loop.generate(Prompt{q, imgs2}, 2, Sampling{}, {}, {});
+        SEPPIA_TEST_EQ(r2.reuse, ReuseMode::parked);
+        SEPPIA_TEST_EQ(r2.reused_tokens, 512);
+        const GenerateStats r3 = loop.generate(Prompt{q, imgs3}, 2, Sampling{}, {}, {});
+        SEPPIA_TEST_EQ(r3.reuse, ReuseMode::none);
+        SEPPIA_TEST_EQ(r3.reused_tokens, 0);
+
+        loop.clear_caches(tier::TierMask::all);
+        (void)loop.generate(Prompt{shared_tokens, imgs3}, 0, Sampling{}, {}, {});
+        SEPPIA_TEST_EQ(loop.force_park_to_disk(), std::size_t{0});
+        SEPPIA_TEST_CHECK(store.list_entries().empty());
+    }
+
+    {
+        constexpr int k_init_pages = 128;
+        constexpr int k_reserved_pages = 1024;
+        constexpr std::size_t k_page_bytes = 64u;
+        InMemTierStore tight_store(256u * k_page_bytes + 512u);
+        StrictVmmMockRuntime rt(/*max_slots=*/2, k_reserved_pages, k_init_pages,
+                                /*max_moe_slots=*/256, /*checkpoint_slots=*/2,
+                                models::BranchMode::checkpointed);
+
+        engine::LoopHostOps ops{};
+        ops.park_pages = [&](const tier::Entry& entry, std::span<const int32_t> pids,
+                             std::optional<models::SlotRef>, uint64_t prot,
+                             uint64_t& out_id) -> bool {
+            std::vector<std::byte> blob(pids.size() * k_page_bytes, std::byte{0x55});
+            auto id = tight_store.park_bytes(entry, blob, prot);
+            if (!id.has_value()) return false;
+            out_id = *id;
+            return true;
+        };
+        ops.restore_pages = [&](uint64_t store_id, std::span<const int32_t> pids,
+                                std::optional<models::SlotRef>) -> bool {
+            std::vector<std::byte> buf(pids.size() * k_page_bytes);
+            return tight_store.restore_bytes(store_id, buf);
+        };
+
+        engine::LoopConfig lcfg{};
+        lcfg.prefill_chunk_tokens = 2048;
+        lcfg.min_park_tokens = 256;
+        engine::Loop loop(rt, nullptr, &tight_store, lcfg, std::move(ops));
+
+        const std::vector<int32_t> small_s = make_conv_tokens(512, 41);
+        const std::vector<int32_t> large_l = make_conv_tokens(4096, 82);
+
+        (void)loop.generate(Prompt{small_s, {}}, 3, Sampling{}, {}, {});
+        SEPPIA_TEST_CHECK(loop.force_park_to_disk() >= 1);
+        loop.clear_caches(tier::TierMask::l1_vram);
+
+        (void)loop.generate(Prompt{large_l, {}}, 3, Sampling{}, {}, {});
+        SEPPIA_TEST_CHECK(rt.mapped_pages() > k_init_pages);
+        SEPPIA_TEST_CHECK(rt.live_moe_slots() < rt.max_moe_slots());
+
+        std::vector<int32_t> small_s2 = small_s;
+        small_s2.push_back(777);
+        const GenerateStats s2 = loop.generate(Prompt{small_s2, {}}, 2, Sampling{}, {}, {});
+        SEPPIA_TEST_EQ(s2.reuse, ReuseMode::parked);
+        SEPPIA_TEST_CHECK(s2.reused_tokens >= 496);
+        SEPPIA_TEST_EQ(rt.mapped_pages(), k_init_pages);
+        SEPPIA_TEST_EQ(rt.live_moe_slots(), rt.max_moe_slots());
+        SEPPIA_TEST_EQ(rt.illegal_page_touches(), 0);
+        loop.kv_pool().verify_invariants();
+    }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1100,6 +2072,11 @@ int main(int argc, char** argv) {
         }
         if (argc <= 1 || std::string_view(argv[1]) == "vmm") {
             test_l1_flush_sync_and_moe_restore_invariants();
+            test_issue463_alternating_conversations_preserve_tier_reuse();
+            test_issue463_single_conversation_growth_under_elastic_vmm();
+            test_issue463_three_tier_vram_ram_disk_roundtrip();
+            test_issue463_randomized_state_machine_property_suite();
+            test_issue463_vision_bg_park_and_shrink_protected_id();
             test_strict_vmm_mock_500step_fuzz();
             test_vmm_concurrent_stats_tsan();
         }

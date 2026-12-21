@@ -223,10 +223,19 @@ std::pair<int32_t, uint64_t> KvPool::match_tier_prefix_locked(
 }
 
 std::vector<KvCachedBranch> KvPool::recent_unparked_branches(int min_tokens,
-                                                             std::size_t max_branches) const {
+                                                             std::size_t max_branches,
+                                                             int min_page_id) const {
     std::lock_guard lock(mu_);
     std::vector<KvCachedBranch> out;
     if (cfg_.isolation == tier::CacheIsolation::off || max_branches == 0) return out;
+
+    const auto has_page_at_or_above = [min_page_id](const std::vector<int32_t>& pages) noexcept {
+        if (min_page_id <= 0) return !pages.empty();
+        for (int32_t pid : pages) {
+            if (pid >= min_page_id) return true;
+        }
+        return false;
+    };
 
     const int floor_tokens = std::max(cfg_.min_prefix_align_tokens, min_tokens);
     if (kv::is_sealed(cfg_.kv_format) && cfg_.branch_mode == models::BranchMode::checkpointed) {
@@ -243,10 +252,12 @@ std::vector<KvCachedBranch> KvPool::recent_unparked_branches(int min_tokens,
                                              ? collect_path_pages_locked(ckpt.sealed_node_id)
                                              : std::vector<int32_t>{};
             pages.insert(pages.end(), ckpt.tail_pages.begin(), ckpt.tail_pages.end());
+            if (!has_page_at_or_above(pages)) continue;
             KvCachedBranch branch{};
             branch.checkpoint_slot = c;
             branch.tenant_ns = ckpt.tenant_ns;
             branch.last_used_tick = ckpt.last_used_tick;
+            branch.is_intermediate = ckpt.is_intermediate;
             branch.page_ids = std::move(pages);
             branch.tokens = ckpt.tokens;
             branch.image_digests = ckpt.images;
@@ -260,14 +271,23 @@ std::vector<KvCachedBranch> KvPool::recent_unparked_branches(int min_tokens,
                 if (node.checkpoint_slot < 0) continue;
             } else {
                 if (node.child_count > 0) continue;
+                bool path_has_image = false;
+                for (int32_t cur = nid; cur > 0; cur = nodes_[static_cast<std::size_t>(cur)].parent) {
+                    if (nodes_[static_cast<std::size_t>(cur)].has_any_image) {
+                        path_has_image = true;
+                        break;
+                    }
+                }
+                if (path_has_image && node.checkpoint_images.empty()) continue;
             }
             std::vector<int32_t> pages = collect_path_pages_locked(nid);
             const int tok_count = static_cast<int>(pages.size()) * cfg_.page_tokens;
-            if (tok_count < floor_tokens) continue;
+            if (tok_count < floor_tokens || !has_page_at_or_above(pages)) continue;
             KvCachedBranch branch{};
             branch.checkpoint_slot = node.checkpoint_slot;
             branch.tenant_ns = node.tenant_ns;
             branch.last_used_tick = node.last_used_tick;
+            branch.is_intermediate = node.is_intermediate_checkpoint;
             branch.page_ids = std::move(pages);
             branch.tokens = collect_path_tokens_locked(nid);
             branch.image_digests = node.checkpoint_images;

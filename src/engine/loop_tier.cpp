@@ -28,6 +28,19 @@ uint64_t park_entry_key_hash(const tier::Entry& entry) noexcept {
     return h;
 }
 
+bool prefix_images_match(int prefix_tokens, std::span<const tier::ImageDigest> prefix_images,
+                         std::span<const tier::ImageDigest> full_images) noexcept {
+    std::size_t idx = 0;
+    for (const tier::ImageDigest& img : full_images) {
+        if (img.start_token >= prefix_tokens) break;
+        if (img.start_token + img.token_count > prefix_tokens || idx >= prefix_images.size() ||
+            !(prefix_images[idx++] == img)) {
+            return false;
+        }
+    }
+    return idx == prefix_images.size();
+}
+
 }  // namespace
 
 void Loop::reload_tier_index() {
@@ -58,7 +71,8 @@ std::size_t Loop::force_park_to_disk() {
 }
 
 bool Loop::park_snapshot_to_tier(tier::Entry entry, std::span<const int32_t> page_ids,
-                                 std::optional<models::SlotRef> state_slot, bool sync_disk) {
+                                 std::optional<models::SlotRef> state_slot, bool sync_disk,
+                                 uint64_t protected_id) {
     if (store_ == nullptr || cfg_.cache_isolation == tier::CacheIsolation::off) return false;
     if (page_ids.empty() || entry.tokens.empty()) return false;
 
@@ -78,13 +92,13 @@ bool Loop::park_snapshot_to_tier(tier::Entry entry, std::span<const int32_t> pag
     if (use_bg_disk) {
         std::vector<std::byte> blob;
         if (!ops_.snapshot_pages_to_bytes(page_ids, state_slot, blob)) return false;
-        enqueue_bg_park(std::move(entry), std::move(blob));
+        enqueue_bg_park(std::move(entry), std::move(blob), protected_id);
         return true;
     }
 
     if (ops_.park_pages == nullptr) return false;
     uint64_t store_id = 0;
-    if (!ops_.park_pages(entry, page_ids, state_slot, 0, store_id) || store_id == 0) {
+    if (!ops_.park_pages(entry, page_ids, state_slot, protected_id, store_id) || store_id == 0) {
         return false;
     }
     (void)kv_pool_.attach_tier_entry(entry.tokens, entry.image_digests, entry.tenant_ns, store_id);
@@ -162,37 +176,115 @@ bool Loop::park_idle_slot0_to_tier() {
     }
     const int page_tokens = kv_pool_.config().page_tokens;
     const int align = std::max(page_tokens, kv_pool_.config().min_prefix_align_tokens);
+    const int min_park = std::max(align, cfg_.min_park_tokens);
     const int kv_tokens = static_cast<int>(idle_slot0_.tokens.size());
     const int aligned_tokens = (kv_tokens / align) * align;
-    if (aligned_tokens < std::max(align, cfg_.min_park_tokens)) return false;
+    if (aligned_tokens < min_park) return false;
 
     const bool parks_slot_state = batch_spec_.branch_mode == models::BranchMode::checkpointed;
-    const int need_pages = aligned_tokens / page_tokens;
+    if (parks_slot_state && aligned_tokens != kv_tokens) return false;
+
     const std::vector<int32_t> slot_pids = kv_pool_.slot_pages(0);
-    if (static_cast<int>(slot_pids.size()) < need_pages) return false;
+    auto park_prefix = [&](int prefix_tokens) -> bool {
+        const int need_pages = prefix_tokens / page_tokens;
+        if (prefix_tokens < min_park || static_cast<int>(slot_pids.size()) < need_pages) {
+            return false;
+        }
+        tier::Entry entry{};
+        entry.tokens.assign(idle_slot0_.tokens.begin(),
+                            idle_slot0_.tokens.begin() + static_cast<std::ptrdiff_t>(prefix_tokens));
+        entry.tenant_ns = idle_slot0_.tenant_ns;
+        for (const tier::ImageDigest& img : idle_slot0_.image_digests) {
+            if (img.start_token >= prefix_tokens) break;
+            if (img.start_token + img.token_count > prefix_tokens) return false;
+            entry.image_digests.push_back(img);
+        }
+        const std::optional<models::SlotRef> state_slot =
+            parks_slot_state
+                ? std::optional<models::SlotRef>(models::SlotRef{0, models::SlotKind::active})
+                : std::nullopt;
+        const std::span<const int32_t> park_pids(slot_pids.data(),
+                                                 static_cast<std::size_t>(need_pages));
+        return park_snapshot_to_tier(std::move(entry), park_pids, state_slot, false);
+    };
 
-    tier::Entry entry{};
-    entry.tokens.assign(idle_slot0_.tokens.begin(),
-                        idle_slot0_.tokens.begin() + static_cast<std::ptrdiff_t>(aligned_tokens));
-    entry.tenant_ns = idle_slot0_.tenant_ns;
-    for (const tier::ImageDigest& img : idle_slot0_.image_digests) {
-        if (img.start_token < aligned_tokens) entry.image_digests.push_back(img);
-    }
-
-    std::optional<models::SlotRef> state_slot;
-    if (parks_slot_state) {
-        if (aligned_tokens == kv_tokens) {
-            state_slot = models::SlotRef{0, models::SlotKind::active};
-        } else {
-            const int32_t ckpt = kv_pool_.find_checkpoint_slot(
-                entry.tokens, entry.image_digests, entry.tenant_ns);
-            if (ckpt < 0) return false;
-            state_slot = models::SlotRef{ckpt, models::SlotKind::checkpoint};
+    if (!parks_slot_state) {
+        const int aligned_prompt =
+            (std::min(idle_slot0_.prompt_tokens, kv_tokens) / align) * align;
+        if (aligned_prompt >= min_park && aligned_prompt < aligned_tokens) {
+            const bool ok_prompt = park_prefix(aligned_prompt);
+            if (aligned_tokens - aligned_prompt >= min_park) {
+                return park_prefix(aligned_tokens) || ok_prompt;
+            }
+            return ok_prompt;
         }
     }
-    const std::span<const int32_t> park_pids(slot_pids.data(),
-                                             static_cast<std::size_t>(need_pages));
-    return park_snapshot_to_tier(std::move(entry), park_pids, state_slot, false);
+    return park_prefix(aligned_tokens);
+}
+
+bool Loop::park_cached_branches_above(int page_limit, uint64_t protected_id) {
+    if (cfg_.cache_isolation == tier::CacheIsolation::off) return true;
+    auto branches =
+        kv_pool_.recent_unparked_branches(cfg_.min_park_tokens, k_force_park_max_branches, page_limit);
+    if (branches.empty()) return true;
+    if (store_ == nullptr) return false;
+
+    std::stable_sort(branches.begin(), branches.end(),
+                     [](const KvCachedBranch& a, const KvCachedBranch& b) noexcept {
+                         if (a.is_intermediate != b.is_intermediate) return !a.is_intermediate;
+                         if (a.tokens.size() != b.tokens.size()) {
+                             return a.tokens.size() > b.tokens.size();
+                         }
+                         return a.last_used_tick > b.last_used_tick;
+                     });
+
+    std::vector<const KvCachedBranch*> parked_branches;
+    parked_branches.reserve(branches.size());
+    bool all_parked = true;
+    for (const KvCachedBranch& br : branches) {
+        bool covered = false;
+        if (br.is_intermediate) {
+            for (const KvCachedBranch* kept : parked_branches) {
+                if (kept->tenant_ns == br.tenant_ns && kept->tokens.size() >= br.tokens.size() &&
+                    std::equal(br.tokens.begin(), br.tokens.end(), kept->tokens.begin()) &&
+                    prefix_images_match(static_cast<int>(br.tokens.size()), br.image_digests,
+                                        kept->image_digests)) {
+                    covered = true;
+                    break;
+                }
+            }
+        }
+        if (covered) continue;
+
+        const uint64_t eff_tenant = tier::effective_tenant_ns(cfg_.cache_isolation, br.tenant_ns);
+        if (br.checkpoint_slot < 0) {
+            const int near_floor =
+                std::max(1, static_cast<int>(br.tokens.size()) - cfg_.min_park_tokens + 1);
+            if (bg_park_has_matching_prefix(br.tokens, br.image_digests, eff_tenant, near_floor,
+                                            true) ||
+                store_->find_prefix(br.tokens, near_floor, eff_tenant, br.image_digests)
+                    .has_value()) {
+                parked_branches.push_back(&br);
+                continue;
+            }
+        }
+
+        tier::Entry entry{};
+        entry.tokens = br.tokens;
+        entry.tenant_ns = eff_tenant;
+        entry.image_digests = br.image_digests;
+        const std::optional<models::SlotRef> state_slot =
+            br.checkpoint_slot >= 0
+                ? std::optional<models::SlotRef>(
+                      models::SlotRef{br.checkpoint_slot, models::SlotKind::checkpoint})
+                : std::nullopt;
+        if (park_snapshot_to_tier(std::move(entry), br.page_ids, state_slot, false, protected_id)) {
+            parked_branches.push_back(&br);
+        } else {
+            all_parked = false;
+        }
+    }
+    return all_parked;
 }
 
 std::size_t Loop::run_force_park_on_worker() {
@@ -220,7 +312,7 @@ std::size_t Loop::run_force_park_on_worker() {
     return std::max(parked, flushed);
 }
 
-void Loop::enqueue_bg_park(tier::Entry entry, std::vector<std::byte> blob) {
+void Loop::enqueue_bg_park(tier::Entry entry, std::vector<std::byte> blob, uint64_t protected_id) {
     const uint64_t key = park_entry_key_hash(entry);
     std::unique_lock lock(bg_park_mu_);
     if (bg_park_stopping_) return;
@@ -240,9 +332,34 @@ void Loop::enqueue_bg_park(tier::Entry entry, std::vector<std::byte> blob) {
                            "background KV disk park queue dropped stale entry under budget cap");
     }
     bg_park_queued_bytes_ += blob.size();
-    bg_park_queue_.push_back(BgParkJob{std::move(entry), std::move(blob), key});
+    bg_park_queue_.push_back(BgParkJob{std::move(entry), std::move(blob), key, protected_id});
     lock.unlock();
     bg_park_cv_.notify_one();
+}
+
+bool Loop::bg_park_has_matching_prefix(std::span<const int32_t> tokens,
+                                       std::span<const tier::ImageDigest> image_digests,
+                                       uint64_t eff_tenant, int min_tokens,
+                                       bool allow_equal) const noexcept {
+    if (!bg_park_worker_.joinable() || (!allow_equal && tokens.size() <= 1) || tokens.empty()) {
+        return false;
+    }
+    const int floor_toks = std::max(1, min_tokens);
+    auto entry_matches = [&](const tier::Entry& entry) noexcept {
+        const bool len_ok = allow_equal ? (entry.tokens.size() <= tokens.size())
+                                        : (entry.tokens.size() < tokens.size());
+        return entry.tenant_ns == eff_tenant &&
+               static_cast<int>(entry.tokens.size()) >= floor_toks && len_ok &&
+               std::equal(entry.tokens.begin(), entry.tokens.end(), tokens.begin()) &&
+               prefix_images_match(static_cast<int>(entry.tokens.size()), entry.image_digests,
+                                   image_digests);
+    };
+    std::lock_guard lock(bg_park_mu_);
+    if (bg_park_busy_ && entry_matches(bg_park_active_entry_)) return true;
+    for (const BgParkJob& job : bg_park_queue_) {
+        if (entry_matches(job.entry)) return true;
+    }
+    return false;
 }
 
 void Loop::cancel_bg_park() noexcept {
@@ -287,11 +404,12 @@ void Loop::bg_park_main() noexcept {
             job = std::move(bg_park_queue_.front());
             bg_park_queue_.pop_front();
             bg_park_queued_bytes_ -= job.blob.size();
+            bg_park_active_entry_ = job.entry;
             bg_park_busy_ = true;
         }
         try {
             if (store_ != nullptr) {
-                const auto id = store_->park_bytes(job.entry, job.blob);
+                const auto id = store_->park_bytes(job.entry, job.blob, job.protected_id);
                 if (id.has_value() && *id != 0) {
                     (void)kv_pool_.attach_tier_entry(job.entry.tokens, job.entry.image_digests,
                                                      job.entry.tenant_ns, *id);
@@ -306,6 +424,7 @@ void Loop::bg_park_main() noexcept {
         {
             std::lock_guard lock(bg_park_mu_);
             bg_park_busy_ = false;
+            bg_park_active_entry_ = {};
             if (bg_park_stopping_) {
                 bg_park_queue_.clear();
                 bg_park_queued_bytes_ = 0;

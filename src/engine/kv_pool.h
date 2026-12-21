@@ -75,6 +75,7 @@ struct KvCachedBranch {
     int32_t checkpoint_slot = -1;
     uint64_t tenant_ns = 0;
     uint64_t last_used_tick = 0;
+    bool is_intermediate = false;
     std::vector<int32_t> page_ids;
     std::vector<int32_t> tokens;
     std::vector<tier::ImageDigest> image_digests;
@@ -182,7 +183,8 @@ class KvPool {
     void clear_tier_entries();
 
     std::vector<KvCachedBranch> recent_unparked_branches(int min_tokens,
-                                                         std::size_t max_branches = 8) const;
+                                                         std::size_t max_branches = 8,
+                                                         int min_page_id = 0) const;
 
     std::optional<KvPreemptedSlot> preempt_slot(int32_t slot_id);
     void release_slot(int32_t slot_id);
@@ -194,6 +196,7 @@ class KvPool {
 
     int grow_mapped(int new_mapped_pages);
     int highest_live_page_id() const;
+    bool needs_eviction_park(int extra_pages) const;
     int evict_cached_above(int page_limit);
     int shrink_mapped(int desired_mapped_pages);
 

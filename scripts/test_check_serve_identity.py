@@ -36,6 +36,8 @@ class MockState:
         self.post_vision_text_hit = False
         self.vision_multi_requests = 0
         self.vision_concurrent_seen = False
+        self.seen_prefixes: list[str] = []
+        self.last_reuse: str = "none"
 
 
 def _start_mock(mode: str = "clean") -> tuple[ThreadingHTTPServer, str, MockState]:
@@ -64,7 +66,20 @@ def _start_mock(mode: str = "clean") -> tuple[ThreadingHTTPServer, str, MockStat
                 if state.mode == "perf_warn":
                     self._send_json(200, {"batch": {"current": 0, "max": 16}, "perf_gates": {"decode_graph": "ON(replays=10)", "spec_graph": "ON(replays=4)", "mega_graph": "OFF(non_mega_head)", "l2_persist": "OFF(apply_failed)", "fallback_notes": [{"tag": "pageable_h2d", "count": 2}]}})
                     return
-                self._send_json(200, {"batch": {"current": 0, "max": 16}, "perf_gates": {"decode_graph": "ON(replays=16)", "spec_graph": "ON(replays=8)", "mega_graph": "ON(replays=8)", "l2_persist": "ON", "fallback_notes": []}})
+                self._send_json(
+                    200,
+                    {
+                        "batch": {"current": 0, "max": 16},
+                        "last_request": {"reuse": state.last_reuse},
+                        "perf_gates": {
+                            "decode_graph": "ON(replays=16)",
+                            "spec_graph": "ON(replays=8)",
+                            "mega_graph": "ON(replays=8)",
+                            "l2_persist": "ON",
+                            "fallback_notes": [],
+                        },
+                    },
+                )
                 return
             self._send_json(404, {"error": "not found"})
 
@@ -74,7 +89,8 @@ def _start_mock(mode: str = "clean") -> tuple[ThreadingHTTPServer, str, MockStat
                 return
             n = int(self.headers.get("Content-Length", "0"))
             req = json.loads(self.rfile.read(n).decode("utf-8"))
-            raw_content = req["messages"][0]["content"]
+            messages = req.get("messages") or []
+            raw_content = messages[0]["content"]
             image_urls: list[str] = []
             if isinstance(raw_content, list):
                 text_parts: list[str] = []
@@ -89,7 +105,7 @@ def _start_mock(mode: str = "clean") -> tuple[ThreadingHTTPServer, str, MockStat
                 prompt = "\n".join(text_parts)
                 digest_input = "|".join([prompt, *image_urls])
             else:
-                prompt = str(raw_content)
+                prompt = "\n".join(str(m.get("content") or "") for m in messages)
                 digest_input = prompt
             digest = hashlib.sha1(digest_input.encode("utf-8")).hexdigest()[:12]
             is_vision = len(image_urls) > 0
@@ -303,12 +319,39 @@ def _start_mock(mode: str = "clean") -> tuple[ThreadingHTTPServer, str, MockStat
                 }
                 if logprobs_obj is not None:
                     choice["logprobs"] = logprobs_obj
+                prompt_toks = max(4, len(prompt) // 4)
+                cached_toks = 0
+                reuse_mode = "none"
+                with state.lock:
+                    best_match_chars = 0
+                    for prev in state.seen_prefixes:
+                        if prompt.startswith(prev) and len(prev) > best_match_chars:
+                            best_match_chars = len(prev)
+                    if best_match_chars > 0:
+                        cached_toks = max(1, best_match_chars // 4)
+                        reuse_mode = "parked" if len(state.seen_prefixes) >= 2 else "checkpoint"
+                    is_single_followup = "CONV_SINGLE_S1" in prompt and len(messages) > 1
+                    is_alt_followup = ("CONV_ALT_A" in prompt or "CONV_ALT_B" in prompt) and len(messages) > 1
+                    if state.mode == "kv_reuse_wipe_alt" and is_alt_followup:
+                        cached_toks = 0
+                        reuse_mode = "none"
+                    elif state.mode == "kv_reuse_wipe_single" and is_single_followup:
+                        cached_toks = 0
+                        reuse_mode = "none"
+                    elif state.mode == "kv_reuse_none_stat" and (is_single_followup or is_alt_followup):
+                        reuse_mode = "none"
+                    state.seen_prefixes.append(prompt)
+                    state.last_reuse = reuse_mode
                 self._send_json(
                     200,
                     {
                         "id": "cmpl-mock",
                         "choices": [choice],
-                        "usage": {"prompt_tokens": max(4, len(prompt) // 4), "completion_tokens": 16},
+                        "usage": {
+                            "prompt_tokens": prompt_toks,
+                            "completion_tokens": 16,
+                            "prompt_tokens_details": {"cached_tokens": cached_toks},
+                        },
                     },
                 )
             finally:
@@ -804,6 +847,49 @@ def test_vision_png_and_suite() -> None:
             s.server_close()
 
 
+def test_kv_reuse_single_and_alternating() -> None:
+    srv_ok, url_ok, _ = _start_mock("clean")
+    srv_alt, url_alt, _ = _start_mock("kv_reuse_wipe_alt")
+    srv_sgl, url_sgl, _ = _start_mock("kv_reuse_wipe_single")
+    srv_stat, url_stat, _ = _start_mock("kv_reuse_none_stat")
+    try:
+        assert csi.main(["--url", url_ok, "--concurrency", "1", "--no-long-prompt", "--kv-reuse", "--kv-reuse-tokens", "3072"]) == 0
+        rep_ok = csi.run_identity_suite(
+            url_ok, concurrency=1, run_long_prompt=False, run_kv_reuse=True, kv_reuse_tokens=3072
+        )
+        assert rep_ok["passed"], rep_ok["failures"]
+        for key in ("kv_reuse_single", "kv_reuse_alt_a2", "kv_reuse_alt_b2", "kv_reuse"):
+            assert rep_ok["checks"][key] == "PASS", (key, rep_ok["checks"])
+        assert "KV Reuse (>3072 tok):" in csi.format_summary(rep_ok)
+
+        rep_alt = csi.run_identity_suite(
+            url_alt, concurrency=1, run_long_prompt=False, run_kv_reuse=True, kv_reuse_tokens=3072
+        )
+        assert not rep_alt["passed"]
+        assert rep_alt["checks"]["kv_reuse_single"] == "PASS"
+        assert rep_alt["checks"]["kv_reuse_alt_a2"] == "FAIL"
+        assert rep_alt["checks"]["kv_reuse_alt_b2"] == "FAIL"
+        assert rep_alt["checks"]["kv_reuse"] == "FAIL"
+
+        rep_sgl = csi.run_identity_suite(
+            url_sgl, concurrency=1, run_long_prompt=False, run_kv_reuse=True, kv_reuse_tokens=3072
+        )
+        assert not rep_sgl["passed"]
+        assert rep_sgl["checks"]["kv_reuse_single"] == "FAIL"
+        assert rep_sgl["checks"]["kv_reuse_alt_a2"] == "PASS"
+        assert rep_sgl["checks"]["kv_reuse"] == "FAIL"
+
+        rep_stat = csi.run_identity_suite(
+            url_stat, concurrency=1, run_long_prompt=False, run_kv_reuse=True, kv_reuse_tokens=3072
+        )
+        assert not rep_stat["passed"]
+        assert rep_stat["checks"]["kv_reuse"] == "FAIL"
+    finally:
+        for s in (srv_ok, srv_alt, srv_sgl, srv_stat):
+            s.shutdown()
+            s.server_close()
+
+
 def main() -> int:
     test_clean_pass_and_save_compare_ref()
     test_repeat_determinism_failure()
@@ -816,7 +902,8 @@ def main() -> int:
     test_batch_logprob_margin_equivalence()
     test_adversarial_logprob_margin_edge_cases()
     test_vision_png_and_suite()
-    print("PASS test_check_serve_identity (11/11)")
+    test_kv_reuse_single_and_alternating()
+    print("PASS test_check_serve_identity (12/12)")
     return 0
 
 

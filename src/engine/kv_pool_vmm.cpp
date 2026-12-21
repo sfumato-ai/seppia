@@ -44,6 +44,47 @@ int KvPool::highest_live_page_id() const {
     return highest_live_page_id_locked();
 }
 
+bool KvPool::needs_eviction_park(int extra_pages) const {
+    std::lock_guard lock(mu_);
+    if (extra_pages <= free_page_count_ || cached_unpinned_page_count_ <= 0) return false;
+    if (cfg_.branch_mode != models::BranchMode::checkpointed) return true;
+
+    std::vector<uint8_t> ckpt_node(nodes_.size(), 0);
+    auto mark_ancestors = [&](int32_t nid) noexcept {
+        for (int32_t cur = nid; cur > 0 && !ckpt_node[static_cast<std::size_t>(cur)];
+             cur = nodes_[static_cast<std::size_t>(cur)].parent) {
+            ckpt_node[static_cast<std::size_t>(cur)] = 1;
+        }
+    };
+    int ckpt_unpinned = 0;
+    if (kv::is_sealed(cfg_.kv_format)) {
+        for (int32_t c = 0; c < cfg_.checkpoint_slots; ++c) {
+            const SealCheckpoint& ckpt = seal_checkpoints_[static_cast<std::size_t>(c)];
+            if (!ckpt.is_alive) continue;
+            ckpt_unpinned += static_cast<int>(ckpt.tail_pages.size());
+            mark_ancestors(ckpt.sealed_node_id);
+        }
+    } else {
+        for (int32_t c = 0; c < cfg_.checkpoint_slots; ++c) {
+            const int32_t owner_id = checkpoint_owner_node_[static_cast<std::size_t>(c)];
+            if (owner_id > 0) mark_ancestors(owner_id);
+        }
+    }
+    for (std::size_t nid = 1; nid < nodes_.size(); ++nid) {
+        if (nodes_[nid].is_alive && nodes_[nid].self_pin_count > 0) {
+            mark_ancestors(static_cast<int32_t>(nid));
+        }
+    }
+    for (std::size_t nid = 1; nid < nodes_.size(); ++nid) {
+        if (!ckpt_node[nid] || !nodes_[nid].is_alive) continue;
+        for (int32_t pid : nodes_[nid].pages) {
+            if (pages_[static_cast<std::size_t>(pid)].refcount == 0) ++ckpt_unpinned;
+        }
+    }
+    const int non_ckpt_evictable = std::max(0, cached_unpinned_page_count_ - ckpt_unpinned);
+    return (free_page_count_ + non_ckpt_evictable) < extra_pages;
+}
+
 int KvPool::evict_cached_above(int page_limit) {
     std::lock_guard lock(mu_);
     int evicted_pages = 0;
