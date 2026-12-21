@@ -22,6 +22,7 @@ struct ResolvedOptions {
 
 gpu::CtxLimit parse_ctx_limit(std::string_view spec);
 void parse_host_budget(std::string_view spec, tier::Settings& tier);
+std::optional<int> parse_checkpoint_slots(std::string_view key, std::string_view spec);
 std::size_t parse_vram_budget(std::string_view key, std::string_view spec);
 std::size_t parse_vram_reserve(std::string_view key, std::string_view spec);
 std::optional<std::size_t> parse_moe_host(std::string_view key, std::string_view spec);

@@ -2588,12 +2588,20 @@ void Qwen4Runtime::run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw,
         }
         constexpr std::size_t k_early_fork_min_l2_bytes = std::size_t{32} << 20;
         const bool early_aux_fork = cfg_.facts.l2_bytes >= k_early_fork_min_l2_bytes;
+        const auto mpol = nn::moe_policy(cfg_.facts, cfg_.profile.precision.paths);
+        const bool use_pdl = mpol.pdl;
+        const bool split_moe_fill =
+            !use_spill_moe && !use_exl3_v2 && !use_sh9 &&
+            nn::can_split_moe_fill(
+                tokens, cache, lw.moe.experts, fused_s8tc,
+                fork_shared && early_aux_fork && state_->fork_event && state_->join_event,
+                use_pdl);
         auto launch_forked_shared = [&]() {
             state_->fork_event.wait(state_->aux_stream.get());
             nn::Ctx aux_ctx =
                 nn::Ctx::over(shared_ws.data, shared_ws.bytes, state_->aux_stream.get());
             run_shared(aux_ctx);
-            state_->join_event.record(state_->aux_stream.get());
+            if (!split_moe_fill) state_->join_event.record(state_->aux_stream.get());
         };
         if (fork_shared) {
             state_->fork_event.record(main_stream);
@@ -2609,7 +2617,7 @@ void Qwen4Runtime::run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw,
             kernels_q4::mask_inactive_router_rows(top_idx.data, top_wts.data, tokens, shape.top_k,
                                                   &state_->step_in_dev->active_rows, c.stream);
         }
-        const bool use_pdl = cfg_.profile.precision.paths.pdl == gpu::PdlMode::on;
+        cudaEvent_t down_ready = nullptr;
         if (use_spill_moe) {
             weights_->spill_moe->record_layer_ring(lw.moe.spill_index, tokens, top_idx.data,
                                                    slot_idx.data,
@@ -2618,14 +2626,20 @@ void Qwen4Runtime::run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw,
         } else if (cache.active()) {
             kernels::moe::cache::remap(cache, top_idx.data, tokens * shape.top_k, slot_idx.data,
                                        c.stream, use_pdl);
-            kernels::moe::cache::fill(cache, cfg_.facts.sms, c.stream, use_pdl);
+            if (split_moe_fill) {
+                kernels::moe::cache::fill_split(cache, cfg_.facts.sms, c.stream,
+                                                state_->aux_stream.get(), state_->fork_event.get(),
+                                                state_->join_event.get());
+                down_ready = state_->join_event.get();
+            } else {
+                kernels::moe::cache::fill(cache, cfg_.facts.sms, c.stream, use_pdl);
+            }
         }
 
         const int32_t* const exec_idx =
             (use_spill_moe || cache.active()) ? slot_idx.data : top_idx.data;
         const auto* x_u16 = reinterpret_cast<const uint16_t*>(x.data);
         const float* moe_slots_f32 = nullptr;
-        const auto mpol = nn::moe_policy(cfg_.facts, cfg_.profile.precision.paths);
         const bool fused_nvfp4_hc_write =
             fused_nvfp4_combine && next_norm_w == nullptr && cvec_dir == nullptr &&
             hc_count == k_hc_count && shared_out.cols == hidden && shared_gate.cols == 1;
@@ -2652,7 +2666,7 @@ void Qwen4Runtime::run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw,
             const auto q8_in = q8_scratch_if(x_q8_ready && !aux_writes_q8_slot0, 0);
             moe_slots_f32 = kernels::moe::up_down_s8tc_slots(
                 x_u16, tokens, exec_idx, top_wts.data, lw.moe.experts, mws, mpol, c.stream, shape,
-                nullptr, q8_in.qs, q8_in.ds);
+                nullptr, q8_in.qs, q8_in.ds, nullptr, down_ready);
         } else if (fused_nvfp4_combine) {
             auto* act_u16 = reinterpret_cast<uint16_t*>(up_act.data);
             kernels::moe::up_nvfp4_bf16tc(x_u16, tokens, exec_idx, lw.moe.experts, act_u16, &mws,
@@ -2674,7 +2688,7 @@ void Qwen4Runtime::run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw,
                                                         0, c.stream, use_pdl);
             }
         }
-        if (!use_sh9) {
+        if (!use_sh9 && !split_moe_fill) {
             if (fork_shared) {
                 if (!early_aux_fork) launch_forked_shared();
                 state_->join_event.wait(main_stream);

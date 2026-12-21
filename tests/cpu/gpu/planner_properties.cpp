@@ -816,7 +816,6 @@ void audit_v26_arch_wddm_multigpu_and_ckpt_ladder(AuditReport& r) {
         pin.host_ram_available_bytes = std::size_t{32} << 30;
         pin.kv_grow = true;
         pin.kv_initial_mapped_pages = mp.kv_initial_mapped_pages;
-        pin.requested_checkpoint_slots = 0;
         const plan::PoolPlanResult pres = plan::pool(pin);
         std::ostringstream os;
         os << fx->name << " max_batch=1 pool.max_slots=" << pres.pool.max_slots

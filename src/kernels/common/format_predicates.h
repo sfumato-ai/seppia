@@ -151,6 +151,12 @@ constexpr bool supports_exl3_v2_decode_shape(const weights::Expert& expert,
     return shape.experts >= 1 && shape.experts <= k_exl3_v2_max_experts;
 }
 
+constexpr bool can_split_moe_fill(int rows, int live_slots, int experts, int plane_count,
+                                  bool fused_s8tc, bool aux_ready, bool pdl) noexcept {
+    return rows > 1 && rows <= k_max_decode_m && live_slots < experts && plane_count == 2 &&
+           fused_s8tc && aux_ready && !pdl;
+}
+
 constexpr int clamp_decode_rows(int max_rows, int max_slots, int top_k) noexcept {
     const int by_slots = max_slots / top_k;
     const int lim = by_slots < max_rows ? by_slots : max_rows;

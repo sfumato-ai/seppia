@@ -760,7 +760,8 @@ const float* up_down_s8tc_slots(const uint16_t* x_bf16, int m, const int32_t* id
                                 const float* wts, const Expert& expert, const Workspace& ws,
                                 const LaunchPolicy& policy, cudaStream_t stream, const Shape& shape,
                                 const float2* delta_gu, const int32_t* x_q8_qs,
-                                const float* x_q8_ds, const SharedExpert* shared) {
+                                const float* x_q8_ds, const SharedExpert* shared,
+                                cudaEvent_t down_ready) {
     SEPPIA_CHECK(shared != nullptr ? supports_fused_s8tc_shared_decode(expert, *shared, m, shape)
                                    : supports_fused_s8tc_decode(expert, m, shape),
                  "moe::up_down_s8tc_slots: unsupported format, layout, or shape");
@@ -778,18 +779,18 @@ const float* up_down_s8tc_slots(const uint16_t* x_bf16, int m, const int32_t* id
     if (shared != nullptr) {
         detail::up_s8tc_shared_emit_q8(s, x_bf16, idx, m, expert, *shared, policy, shape, delta_gu,
                                        x_qs, x_ds, has_x_q8, stream);
-        dispatch_moe_s8tc_fmt(expert.w2_format, [&](auto fmt_tag) {
-            launch_down_s8tc_shared_fmt<std::decay_t<decltype(fmt_tag)>::value>(
-                s, m, wts, w2, *shared, policy, shape, stream);
-        });
-        return s.part_f32;
+    } else {
+        detail::up_s8tc_fused_emit_q8(s, x_bf16, idx, m, expert, policy, shape, delta_gu, x_qs,
+                                      x_ds, has_x_q8, stream);
     }
-
-    detail::up_s8tc_fused_emit_q8(s, x_bf16, idx, m, expert, policy, shape, delta_gu, x_qs, x_ds,
-                                  has_x_q8, stream);
+    if (down_ready != nullptr) CUDA_CHECK(cudaStreamWaitEvent(stream, down_ready, 0));
     dispatch_moe_s8tc_fmt(expert.w2_format, [&](auto fmt_tag) {
-        launch_down_s8tc_slots_fmt<std::decay_t<decltype(fmt_tag)>::value>(s, m, wts, w2, policy,
-                                                                           shape, stream);
+        constexpr auto fmt = std::decay_t<decltype(fmt_tag)>::value;
+        if (shared != nullptr) {
+            launch_down_s8tc_shared_fmt<fmt>(s, m, wts, w2, *shared, policy, shape, stream);
+        } else {
+            launch_down_s8tc_slots_fmt<fmt>(s, m, wts, w2, policy, shape, stream);
+        }
     });
     return s.part_f32;
 }
@@ -798,7 +799,8 @@ void up_down_s8tc(const uint16_t* x_bf16, int m, const int32_t* idx, const float
                   const Expert& expert, const float* conv_w, float* conv_state, float* out_f32,
                   float* conv_hist_f32, const uint64_t* tree_mask, const Workspace& ws,
                   const LaunchPolicy& policy, cudaStream_t stream, const Shape& shape,
-                  const float2* delta_gu, const int32_t* x_q8_qs, const float* x_q8_ds) {
+                  const float2* delta_gu, const int32_t* x_q8_qs, const float* x_q8_ds,
+                  cudaEvent_t down_ready) {
     SEPPIA_CHECK(out_f32 != nullptr, "moe::up_down_s8tc: null output");
     SEPPIA_CHECK(conv_w == nullptr || m <= k_max_decode_m, "moe::up_down_s8tc: conv_w requires m <= 8");
     SEPPIA_CHECK((conv_w == nullptr) == (conv_state == nullptr),
@@ -806,7 +808,8 @@ void up_down_s8tc(const uint16_t* x_bf16, int m, const int32_t* idx, const float
     SEPPIA_CHECK(conv_w != nullptr || conv_hist_f32 == nullptr,
                  "moe::up_down_s8tc: conv_hist_f32 requires conv_w");
     const float* part_f32 = up_down_s8tc_slots(x_bf16, m, idx, wts, expert, ws, policy, stream,
-                                               shape, delta_gu, x_q8_qs, x_q8_ds);
+                                               shape, delta_gu, x_q8_qs, x_q8_ds, nullptr,
+                                               down_ready);
     const bool use_tree = tree_mask != nullptr && m > 1;
     launch_down_reduce(part_f32, idx, m, conv_w, conv_state, out_f32, conv_hist_f32,
                        use_tree ? tree_mask : nullptr, policy, use_tree, shape, stream);

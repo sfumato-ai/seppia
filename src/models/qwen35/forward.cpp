@@ -825,9 +825,9 @@ void Qwen35Runtime::run_moe_block(nn::Ctx& c, const MoeWeights& mw,
     auto sh_g = c.alloc<__nv_bfloat16>(tokens, sh_inter);
     auto sh_u = c.alloc<__nv_bfloat16>(tokens, sh_inter);
 
-    auto run_shared = [&](nn::Ctx& sc, bool skip_gate_logit) {
+    auto run_shared = [&](nn::Ctx& sh_c, bool skip_gate_logit) {
         if (!skip_gate_logit) {
-            run_dense_proj(sc, x, mw.shared_gate_inp, shared_gate_logit, false);
+            run_dense_proj(sh_c, x, mw.shared_gate_inp, shared_gate_logit, false);
         }
         const bool fused_mx_swiglu =
             kernels::dense::supports_mx_mma_pair(mw.shared_gate, mw.shared_up, tokens, cfg_.facts,
@@ -836,36 +836,37 @@ void Qwen35Runtime::run_moe_block(nn::Ctx& c, const MoeWeights& mw,
             !fused_mx_swiglu && kernels::dense::supports_fp8_a16(mw.shared_gate, tokens) &&
             kernels::dense::supports_fp8_a16(mw.shared_up, tokens);
         if (fused_mx_swiglu) {
-            auto sw_sc = sc.scope();
+            auto sw_sc = sh_c.scope();
             const std::size_t ws_b = kernels::dense::mx_mma_scratch_bytes(
                 mw.shared_gate.rows, mw.shared_gate.cols, tokens, cfg_.facts, true);
-            auto ws = ws_b > 0 ? sc.alloc_ws(ws_b) : nn::Workspace{};
-            if (!sc.is_measuring()) {
+            auto ws = ws_b > 0 ? sh_c.alloc_ws(ws_b) : nn::Workspace{};
+            if (!sh_c.is_measuring()) {
                 const kernels::dense::MxMmaWorkspace mws{ws.data, ws.bytes};
                 kernels::dense::mx_mma_gate_up_bf16(x.data, tokens, mw.shared_gate, mw.shared_up,
                                                     sh_g.data, cfg_.facts,
-                                                    cfg_.profile.precision.paths, sc.stream, mws);
+                                                    cfg_.profile.precision.paths, sh_c.stream, mws);
             }
         } else if (fused_fp8_swiglu) {
-            auto sw_sc = sc.scope();
+            auto sw_sc = sh_c.scope();
             const std::size_t ws_b = kernels::dense::fp8_a16_scratch_bytes(
                 mw.shared_gate.rows, mw.shared_gate.cols, tokens, cfg_.facts, true);
-            auto ws = ws_b > 0 ? sc.alloc_ws(ws_b) : nn::Workspace{};
-            if (!sc.is_measuring()) {
+            auto ws = ws_b > 0 ? sh_c.alloc_ws(ws_b) : nn::Workspace{};
+            if (!sh_c.is_measuring()) {
                 const kernels::dense::Fp8A16Workspace fws{ws.data, ws.bytes};
                 kernels::dense::fp8_a16_swiglu_bf16(x.data, tokens, mw.shared_gate, mw.shared_up,
                                                     sh_g.data, sh_inter, fws, cfg_.facts,
-                                                    cfg_.profile.precision.paths, sc.stream);
+                                                    cfg_.profile.precision.paths, sh_c.stream);
             }
         } else {
-            run_dense_proj(sc, x, mw.shared_gate, sh_g, false);
-            run_dense_proj(sc, x, mw.shared_up, sh_u, false);
-            if (!sc.is_measuring()) {
+            run_dense_proj(sh_c, x, mw.shared_gate, sh_g, false);
+            run_dense_proj(sh_c, x, mw.shared_up, sh_u, false);
+            if (!sh_c.is_measuring()) {
                 kernels::norm::swiglu_split(sh_g.data, sh_u.data, sh_g.data,
-                                            static_cast<std::size_t>(tokens) * sh_inter, sc.stream);
+                                            static_cast<std::size_t>(tokens) * sh_inter,
+                                            sh_c.stream);
             }
         }
-        run_dense_proj(sc, sh_g, mw.shared_down, shared_out, false);
+        run_dense_proj(sh_c, sh_g, mw.shared_down, shared_out, false);
     };
 
     const bool use_spill_moe = (weights_->spill_moe != nullptr && mw.spill_index >= 0);
@@ -923,13 +924,19 @@ void Qwen35Runtime::run_moe_block(nn::Ctx& c, const MoeWeights& mw,
         }
 
         Stream main_stream = c.stream;
+        const bool use_pdl = mpol.pdl;
+        const bool split_moe_fill =
+            !use_spill_moe &&
+            nn::can_split_moe_fill(tokens, cache, mw.experts, can_s8tc,
+                                   fork_shared && state_->fork_event && state_->join_event,
+                                   use_pdl);
         auto launch_forked_shared = [&]() {
             state_->fork_event.record(main_stream);
             state_->fork_event.wait(state_->aux_stream.get());
             nn::Ctx aux_ctx =
                 nn::Ctx::over(shared_ws.data, shared_ws.bytes, state_->aux_stream.get());
             run_shared(aux_ctx, piggyback_gate);
-            state_->join_event.record(state_->aux_stream.get());
+            if (!split_moe_fill) state_->join_event.record(state_->aux_stream.get());
         };
         if (fork_shared && !use_spill_moe) {
             launch_forked_shared();
@@ -954,7 +961,7 @@ void Qwen35Runtime::run_moe_block(nn::Ctx& c, const MoeWeights& mw,
             hybrid_ops::mask_inactive_router_rows(top_idx.data, top_wts.data, tokens, shape.top_k,
                                                   active_rows_dev, c.stream);
         }
-        const bool use_pdl = cfg_.profile.precision.paths.pdl == gpu::PdlMode::on;
+        cudaEvent_t down_ready = nullptr;
         if (use_spill_moe) {
             weights_->spill_moe->record_layer_ring(mw.spill_index, tokens, top_idx.data,
                                                    slot_idx.data,
@@ -966,7 +973,14 @@ void Qwen35Runtime::run_moe_block(nn::Ctx& c, const MoeWeights& mw,
         } else if (cache.active()) {
             kernels::moe::cache::remap(cache, top_idx.data, tokens * shape.top_k, slot_idx.data,
                                        c.stream, use_pdl);
-            kernels::moe::cache::fill(cache, cfg_.facts.sms, c.stream, use_pdl);
+            if (split_moe_fill) {
+                kernels::moe::cache::fill_split(cache, cfg_.facts.sms, c.stream,
+                                                state_->aux_stream.get(), state_->fork_event.get(),
+                                                state_->join_event.get());
+                down_ready = state_->join_event.get();
+            } else {
+                kernels::moe::cache::fill(cache, cfg_.facts.sms, c.stream, use_pdl);
+            }
         }
 
         const int32_t* exec_idx = (use_spill_moe || cache.active()) ? slot_idx.data : top_idx.data;
@@ -976,7 +990,8 @@ void Qwen35Runtime::run_moe_block(nn::Ctx& c, const MoeWeights& mw,
 
         if (can_s8tc) {
             moe_slots_f32 = kernels::moe::up_down_s8tc_slots(
-                x_u16, tokens, exec_idx, top_wts.data, mw.experts, mws, mpol, c.stream, shape);
+                x_u16, tokens, exec_idx, top_wts.data, mw.experts, mws, mpol, c.stream, shape,
+                nullptr, nullptr, nullptr, nullptr, down_ready);
         } else if (can_nvfp4) {
             moe_slots_f32 = kernels::moe::up_down_nvfp4_slots(
                 x_u16, tokens, exec_idx, top_wts.data, mw.experts, mws, mpol, c.stream, shape);
@@ -994,10 +1009,12 @@ void Qwen35Runtime::run_moe_block(nn::Ctx& c, const MoeWeights& mw,
             }
         }
 
-        if (fork_shared) {
-            state_->join_event.wait(main_stream);
-        } else if (!shared_ran) {
-            run_shared(c, piggyback_gate);
+        if (!split_moe_fill) {
+            if (fork_shared) {
+                state_->join_event.wait(main_stream);
+            } else if (!shared_ran) {
+                run_shared(c, piggyback_gate);
+            }
         }
 
         const auto next_q8 = q8_scratch_if(want_next_q8 && next_norm_w != nullptr &&

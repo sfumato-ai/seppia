@@ -20,7 +20,7 @@ Usage: `seppia <command> [MODEL] [options]`
 
 | Subcommand | Purpose |
 |---|---|
-| `serve` | OpenAI-compatible (`/v1/chat/completions`, `/v1/responses`), Anthropic-compatible (`/v1/messages`) HTTP/SSE server and offline built-in chat UI (`/`) |
+| `serve` | OpenAI-compatible (`/v1/chat/completions`, `/v1/completions`, `/v1/responses`), Anthropic-compatible (`/v1/messages`), OpenAPI 3.1.0 (`/openapi.json`) HTTP/SSE server and offline built-in chat UI (`/`) |
 | `warmup` | Prefill an agent system prompt + tool schemas once and park the KV cache on NVMe for instant Turn-1 restore |
 | `suffix-build` | Build a read-only mmap Tier-2 suffix drafting corpus (`.bin`) from OpenCode / Claude Code history or local files |
 | `bench` | End-to-end throughput and `llm-serving-bench` v3.3 benchmark runner |
@@ -65,6 +65,7 @@ Shared by `serve`, `bench`, `ppl`, `validate`, `warmup`, and `plan`. Flags marke
 | `--gpu-plan` | — | `false` | Print dry-run GPU/RAM memory plan and exit without loading weights |
 | `--embed-host [auto\|on\|off]`, `--no-embed-host` | `SEPPIA_EMBED_HOST` | `auto` *(memory planner)* | Keep BF16 embedding table in pinned host RAM (`auto` lets the memory planner decide; bare `--embed-host` sets `on`; `--no-embed-host` aliases `off`; accepts `1/0/true/false`) |
 | `--max-batch auto\|N` | `SEPPIA_MAX_BATCH` | `auto` | Maximum concurrent batch slots (`auto` or `1..64`) |
+| `--checkpoint-slots auto\|N` *(advanced)* | `SEPPIA_CHECKPOINT_SLOTS` | `auto` | Maximum recurrent checkpoints in VRAM per engine. `0` disables snapshots. `1..32` requests up to that many even with a single batch slot. |
 | `--cache-isolation {global,tenant,off}` | `SEPPIA_CACHE_ISOLATION` | `global` | KV prefix cache isolation mode |
 | `--itl-target-ms N` *(advanced)* | `SEPPIA_ITL_TARGET_MS` | `0` (off) | Target inter-token latency in ms for chunked prefill (`0` disables) |
 | `--ple-path PATH`, `--ple PATH` *(advanced)* | `SEPPIA_PLE_PATH` | Auto-discovered | External Qwen4 Per-Layer Embedding (PLE) n-gram table checkpoint path (`--ple` aliases `--ple-path`) |
@@ -94,6 +95,16 @@ Pass one or more comma-separated `COMP=FMT` pairs (flag is repeatable; `_` in co
 | `vision` | `auto`, `bf16`, `fp8`, `int8`, `int4`, `w4a8` *(alias for `int4`)* | `SEPPIA_QUANT`, `SEPPIA_VISION_QUANT` |
 
 *Native Hugging Face block-128 FP8 checkpoints (such as `Qwen/Qwen4-35B-A3B-FP8`) auto-detect native `fp8_block` MoE experts, FP8 UVA PLE tables, and `tiktoken.model` automatically; set `--quant dense=fp8`, `--quant dense=mxfp8` (Blackwell `sm_120`), or `--quant dense=bf16` to select dense projection precision.*
+
+### `--checkpoint-slots` Example
+
+Keep up to four recurrent states while serving one request at a time. The default `auto` aims for two states on checkpointed models and can add more for multiple batch slots. With two or more fitted states, the existing prefill policy can save intermediate prefixes on long prompts. Checkpoints share prefix KV pages. SealKV also copies each unsealed tail.
+
+The startup log reports the fitted count as `ckpt`. Model capacity, KV growth, active slots and speculative verification can leave less space than requested. Additional states beyond the first two use only free space that does not require shrinking the expert cache. With `--cache-isolation off`, prefix reuse is disabled. Setting the count to zero leaves idle-slot reuse and host or disk parking under their own policies.
+
+```bash
+seppia serve "$MODEL" --max-batch 1 --checkpoint-slots 4 --cache-isolation tenant
+```
 
 ### `--layer-policy` Syntax
 
@@ -488,6 +499,7 @@ All CLI flags take precedence over environment variables. Engine environment var
 | `SEPPIA_PROMPT_SKIP` | `--prompt-skip` | `1` (on) | Boolean; enable (`1`) or disable (`0`) prefill tail-only prompt skip |
 | `SEPPIA_MULTI_SLOT_SPEC` | `--multi-slot-spec` | `1` (on) | Boolean; enable (`1`) or disable (`0`) multi-slot speculative decoding |
 | `SEPPIA_MAX_BATCH` | `--max-batch` | `auto` | Maximum concurrent batch slots (`auto` or `1..64`) |
+| `SEPPIA_CHECKPOINT_SLOTS` | `--checkpoint-slots` | `auto` | Recurrent checkpoint limit (`auto` or `0..32`) |
 | `SEPPIA_CACHE_ISOLATION` | `--cache-isolation` | `global` | KV prefix cache isolation mode: `global`, `tenant`, or `off` |
 | `SEPPIA_ITL_TARGET_MS` | `--itl-target-ms` | `0` (off) | Target inter-token latency in ms for chunked prefill (`>= 0`) |
 | `SEPPIA_PRUNED_UNEMBED` | — | `1` (on) | Boolean; enable (`1`) or disable (`0`) exact Tensor Core pruned unembedding |

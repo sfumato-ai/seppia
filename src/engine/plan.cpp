@@ -43,19 +43,17 @@ PoolPlanResult pool(const PoolPlanInput& in) noexcept {
     if (sp.max_kv_pages > 0) reserved_pages = std::min(reserved_pages, sp.max_kv_pages);
 
     constexpr int k_default_kv_floor_tokens = 2048;
-    const int ckpt_cap = sp.checkpoint_slots > 0
-                             ? sp.checkpoint_slots
-                             : (sp.branch_mode == models::BranchMode::checkpointed
-                                    ? std::max(2, hw_max_slots)
-                                    : 0);
+    const bool checkpointed = sp.branch_mode == models::BranchMode::checkpointed;
+    const int model_cap = sp.checkpoint_slots > 0 ? sp.checkpoint_slots
+                                                 : (checkpointed ? std::max(2, hw_max_slots) : 0);
+    const int ckpt_cap = std::min(model_cap, in.requested_checkpoint_slots.value_or(model_cap));
     const bool has_ckpt_caps = ckpt_cap > 0 && sp.checkpoint_bytes > 0;
-    const int want_base_ckpts =
-        has_ckpt_caps ? std::min(ckpt_cap, std::max(1, in.requested_checkpoint_slots)) : 0;
+    const std::size_t base_ckpt_bytes = has_ckpt_caps ? sp.checkpoint_bytes : 0;
     const int kv_check_slots = in.requested_max_batch_slots > 0 ? req_slots : 1;
     const std::size_t min_non_kv_reserve = vram::sat_add(
         kv_check_slots > 1 ? static_cast<std::size_t>(kv_check_slots - 1) * sp.slot_state_bytes
                            : std::size_t{0},
-        static_cast<std::size_t>(want_base_ckpts) * sp.checkpoint_bytes);
+        base_ckpt_bytes);
     const std::size_t target_kv_bytes =
         sp.kv_page_bytes > 0
             ? vram::mul_div_floor(static_cast<std::size_t>(reserved_pages), sp.kv_page_bytes, 1)
@@ -116,13 +114,10 @@ PoolPlanResult pool(const PoolPlanInput& in) noexcept {
         in.use_multi_slot_spec && sp.supports_spec_verify() &&
         (std::min(sp.max_neural_spec_slots, in.draft_caps.max_neural_slots) > 0 ||
          std::min(sp.max_suffix_spec_slots, in.draft_caps.max_suffix_slots) > 0);
-    int base_ckpt_slots = 0;
-    if (want_base_ckpts > 0 && rem_vram >= sp.checkpoint_bytes) {
-        base_ckpt_slots =
-            std::min(want_base_ckpts, static_cast<int>(rem_vram / sp.checkpoint_bytes));
-        const std::size_t base_ckpt_bytes =
-            static_cast<std::size_t>(base_ckpt_slots) * sp.checkpoint_bytes;
-        rem_vram = vram::sat_sub(rem_vram, base_ckpt_bytes);
+    int ckpt_slots = 0;
+    if (has_ckpt_caps && rem_vram >= base_ckpt_bytes) {
+        ckpt_slots = 1;
+        rem_vram -= base_ckpt_bytes;
         rem_vram_no_elastic = vram::sat_sub(rem_vram_no_elastic, base_ckpt_bytes);
     }
 
@@ -254,12 +249,14 @@ PoolPlanResult pool(const PoolPlanInput& in) noexcept {
         if (fitted_verify_rows < fit_verify_rows(fitted_slots)) {
             out.spec_verify_vram_clamped = true;
         }
-        std::size_t used_verify = 0;
+        const auto before_verify = rem_vram;
+        const auto before_verify_no_elastic = rem_vram_no_elastic;
         if (fitted_verify_rows < 2) {
             if (want_verify_rows >= 2) out.spec_verify_vram_clamped = true;
             fitted_verify_rows = 0;
         } else {
-            used_verify = static_cast<std::size_t>(fitted_verify_rows) * sp.spec_verify_row_bytes;
+            const std::size_t used_verify =
+                static_cast<std::size_t>(fitted_verify_rows) * sp.spec_verify_row_bytes;
             rem_vram = vram::sat_sub(rem_vram, used_verify);
             rem_vram_no_elastic = vram::sat_sub(rem_vram_no_elastic, used_verify);
         }
@@ -301,30 +298,23 @@ PoolPlanResult pool(const PoolPlanInput& in) noexcept {
         }
         if (fitted_neural_slots == 0 && fitted_suffix_slots == 0) {
             fitted_verify_rows = 0;
-            rem_vram = vram::sat_add(rem_vram, used_verify);
-            rem_vram_no_elastic = vram::sat_add(rem_vram_no_elastic, used_verify);
+            rem_vram = before_verify;
+            rem_vram_no_elastic = before_verify_no_elastic;
         }
     }
 
-    int ckpt_slots = base_ckpt_slots;
     if (has_ckpt_caps && ckpt_slots < ckpt_cap) {
-        if (sp.branch_mode == models::BranchMode::checkpointed &&
-            in.requested_checkpoint_slots == 0 && ckpt_slots < 2 &&
-            rem_vram >= sp.checkpoint_bytes) {
-            const int need = std::min(ckpt_cap, 2) - ckpt_slots;
-            const int add = std::min(need, static_cast<int>(rem_vram / sp.checkpoint_bytes));
-            ckpt_slots += add;
-            const std::size_t bytes = static_cast<std::size_t>(add) * sp.checkpoint_bytes;
-            rem_vram = vram::sat_sub(rem_vram, bytes);
-            rem_vram_no_elastic = vram::sat_sub(rem_vram_no_elastic, bytes);
+        if (checkpointed && ckpt_slots < 2 && rem_vram >= sp.checkpoint_bytes) {
+            ++ckpt_slots;
+            rem_vram_no_elastic = vram::sat_sub(rem_vram_no_elastic, sp.checkpoint_bytes);
         }
-        if (fitted_slots > 1 && ckpt_slots < ckpt_cap &&
-            rem_vram_no_elastic >= sp.checkpoint_bytes) {
-            const int extra_cap = ckpt_cap - ckpt_slots;
-            const std::size_t extra_budget = std::max(sp.checkpoint_bytes, rem_vram_no_elastic / 2);
-            const int extra_ckpts =
-                std::min(extra_cap, static_cast<int>(extra_budget / sp.checkpoint_bytes));
-            ckpt_slots += extra_ckpts;
+        if ((fitted_slots > 1 || (checkpointed && in.requested_checkpoint_slots)) &&
+            ckpt_slots < ckpt_cap && rem_vram_no_elastic >= sp.checkpoint_bytes) {
+            const std::size_t budget = in.requested_checkpoint_slots
+                                           ? rem_vram_no_elastic
+                                           : std::max(sp.checkpoint_bytes, rem_vram_no_elastic / 2);
+            ckpt_slots += static_cast<int>(
+                std::min<std::size_t>(ckpt_cap - ckpt_slots, budget / sp.checkpoint_bytes));
         }
     }
 

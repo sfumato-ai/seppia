@@ -616,4 +616,19 @@ void fill(const Table& t, int sms, cudaStream_t stream, bool enable_pdl) {
                           zero_opaque));
 }
 
+void fill_split(const Table& t, int sms, cudaStream_t stream, cudaStream_t aux,
+                cudaEvent_t up_ready, cudaEvent_t down_ready) {
+    SEPPIA_CHECK(t.plane_count == 2 && aux != nullptr && aux != stream && up_ready != nullptr &&
+                     down_ready != nullptr && up_ready != down_ready,
+                 "moe::cache::fill_split: expected two planes and distinct streams and events");
+    Table plane = t;
+    plane.plane_count = 1;
+    fill(plane, sms, stream);
+    CUDA_CHECK(cudaEventRecord(up_ready, stream));
+    CUDA_CHECK(cudaStreamWaitEvent(aux, up_ready, 0));
+    plane.planes[0] = t.planes[1];
+    fill(plane, sms, aux);
+    CUDA_CHECK(cudaEventRecord(down_ready, aux));
+}
+
 }  // namespace seppia::kernels::moe::cache

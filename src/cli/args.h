@@ -1,6 +1,7 @@
 #pragma once
 
 #include "seppia/engine.h"
+#include "seppia/types.h"
 #include "text/grammar.h"
 
 #include <functional>
@@ -14,7 +15,7 @@
 
 namespace seppia::cli {
 
-inline constexpr std::string_view k_version = "0.8.2";
+inline constexpr std::string_view k_version = seppia::k_version;
 
 struct ArgError : std::invalid_argument {
     using std::invalid_argument::invalid_argument;
@@ -184,6 +185,7 @@ struct EngineFlags {
     std::string kv_disk_budget;
     int min_park_tokens = 256;
     std::string max_batch;
+    std::string checkpoint_slots;
     std::string cache_isolation;
     int itl_target_ms = 0;
     std::string multi_slot_spec;

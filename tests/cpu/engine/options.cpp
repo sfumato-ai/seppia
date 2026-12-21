@@ -108,6 +108,7 @@ void test_env_parsing() {
     test::ScopedEnv e_kv("SEPPIA_KV", "k8v4");
     test::ScopedEnv e_ctx("SEPPIA_CTX", "auto:262144");
     test::ScopedEnv e_chunk("SEPPIA_PREFILL_CHUNK", "1024");
+    test::ScopedEnv e_checkpoint("SEPPIA_CHECKPOINT_SLOTS", "3");
     test::ScopedEnv e_draft("SEPPIA_DRAFTER", "dspark");
     test::ScopedEnv e_conf("SEPPIA_MIN_CONFIDENCE", "0.75");
     test::ScopedEnv e_embed("SEPPIA_EMBED_HOST", "true");
@@ -122,6 +123,7 @@ void test_env_parsing() {
     test::ScopedEnv e_suf("SEPPIA_DFLASH2_SUFFIX", nullptr);
 
     const Options opt = options_from_env();
+    SEPPIA_TEST_EQ(opt.checkpoint_slots.value_or(-1), 3);
     SEPPIA_TEST_EQ(opt.model_path.string(), std::string("/tmp/inkling-test"));
     SEPPIA_TEST_CHECK(opt.vision_path == std::filesystem::path("/tmp/mmproj.gguf"));
     SEPPIA_TEST_EQ(opt.device_index, 1);
@@ -1388,6 +1390,23 @@ void test_r3_batching_cli_flags() {
                                           "--cache-isolation", "tenant", "--itl-target-ms", "45",
                                           "--no-multi-slot-spec"});
     SEPPIA_TEST_EQ(o1.max_batch_slots, 16);
+    test::ScopedEnv env_slots("SEPPIA_CHECKPOINT_SLOTS", "3");
+    const auto inherited = parse_engine_args({"seppia", "model"});
+    SEPPIA_TEST_EQ(inherited.checkpoint_slots.value_or(-1), 3);
+    const auto automatic = parse_engine_args({"seppia", "model", "--checkpoint-slots", "auto"});
+    SEPPIA_TEST_CHECK(!automatic.checkpoint_slots);
+    const auto off = parse_engine_args({"seppia", "model", "--checkpoint-slots", "0"});
+    SEPPIA_TEST_EQ(off.checkpoint_slots.value_or(-1), 0);
+    const auto opt = parse_engine_args({"seppia", "model", "--checkpoint-slots", "4"});
+    SEPPIA_TEST_EQ(opt.checkpoint_slots.value_or(-1), 4);
+    for (const char* bad : {"-1", "33", "bad", "2147483648"}) {
+        SEPPIA_TEST_THROWS((void)parse_engine_args({"seppia", "model", "--checkpoint-slots", bad}),
+                           std::invalid_argument);
+    }
+    {
+        test::ScopedEnv bad_env("SEPPIA_CHECKPOINT_SLOTS", "invalid");
+        SEPPIA_TEST_THROWS((void)options_from_env(), std::invalid_argument);
+    }
     SEPPIA_TEST_CHECK(o1.cache_isolation == tier::CacheIsolation::tenant);
     SEPPIA_TEST_EQ(o1.itl_target_ms, 45);
     SEPPIA_TEST_CHECK(!o1.use_multi_slot_spec);
@@ -1608,6 +1627,8 @@ void test_tela_cli_ux_and_safety() {
         };
         SEPPIA_TEST_CHECK(val_err([](Options& o) { o.device_index = -1; }).find("--device") !=
                           std::string::npos);
+        SEPPIA_TEST_CHECK(val_err([](Options& o) { o.checkpoint_slots = 33; })
+                              .find("--checkpoint-slots") != std::string::npos);
         SEPPIA_TEST_CHECK(val_err([](Options& o) { o.max_batch_slots = 99; }).find("--max-batch") !=
                           std::string::npos);
         SEPPIA_TEST_CHECK(

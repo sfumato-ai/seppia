@@ -1,5 +1,6 @@
 #include "core/os.h"
 #include "image/image.h"
+#include "kernels/common/format_predicates.h"
 #include "models/common/registry.h"
 #include "models/common/weight_layout.h"
 #include "models/deepseek/arch.h"
@@ -404,6 +405,53 @@ void test_v41_schedule_gguf_aliases_quant_and_suffix_bounds() {
     SEPPIA_TEST_EQ(b_short.warm_rows, 99);
 }
 
+void test_spilled_moe_split_fill_eligibility() {
+    const ModelConfig cfg = default_config();
+    const bool s8tc_m2 = kernels::supports_s8tc_decode_shape(
+        weights::ExpertFormat::q4_k, weights::ExpertFormat::q4_k, weights::GateUpLayout::split, 2,
+        cfg.hidden, cfg.inter_size, cfg.experts, cfg.top_k);
+    const bool s8tc_m8 = kernels::supports_s8tc_decode_shape(
+        weights::ExpertFormat::iq4_xs, weights::ExpertFormat::q2_k, weights::GateUpLayout::split, 8,
+        cfg.hidden, cfg.inter_size, cfg.experts, cfg.top_k);
+    const bool s8tc_q6k = kernels::supports_s8tc_decode_shape(
+        weights::ExpertFormat::iq4_xs, weights::ExpertFormat::q6_k, weights::GateUpLayout::split, 8,
+        cfg.hidden, cfg.inter_size, cfg.experts, cfg.top_k);
+    SEPPIA_TEST_CHECK(s8tc_m2 && s8tc_m8 && !s8tc_q6k);
+
+    weights::Expert ex{};
+    ex.w13_format = weights::ExpertFormat::q4_k;
+    ex.w2_format = weights::ExpertFormat::q4_k;
+    ex.w13_layout = weights::ExpertLayout::s8tc_16x256;
+    ex.w2_layout = weights::ExpertLayout::s8tc_16x256;
+    ex.gate_up = weights::GateUpLayout::split;
+    const kernels::MoeShape shape{.hidden = cfg.hidden,
+                                  .inter = cfg.inter_size,
+                                  .experts = cfg.experts,
+                                  .top_k = cfg.top_k};
+    SEPPIA_TEST_CHECK(kernels::moe::decode_chunk_limit(ex, shape) >= kernels::moe::k_max_decode_m);
+
+    SEPPIA_TEST_CHECK(
+        kernels::moe::can_split_moe_fill(2, 96, cfg.experts, 2, s8tc_m2, true, false));
+    SEPPIA_TEST_CHECK(
+        kernels::moe::can_split_moe_fill(8, 96, cfg.experts, 2, s8tc_m8, true, false));
+    SEPPIA_TEST_CHECK(
+        kernels::moe::can_split_moe_fill(6, 0, cfg.experts, 2, s8tc_m2, true, false));
+    SEPPIA_TEST_CHECK(
+        !kernels::moe::can_split_moe_fill(1, 96, cfg.experts, 2, s8tc_m2, true, false));
+    SEPPIA_TEST_CHECK(
+        !kernels::moe::can_split_moe_fill(9, 96, cfg.experts, 2, s8tc_m8, true, false));
+    SEPPIA_TEST_CHECK(
+        !kernels::moe::can_split_moe_fill(8, cfg.experts, cfg.experts, 2, s8tc_m8, true, false));
+    SEPPIA_TEST_CHECK(
+        !kernels::moe::can_split_moe_fill(8, 96, cfg.experts, 4, s8tc_m8, true, false));
+    SEPPIA_TEST_CHECK(
+        !kernels::moe::can_split_moe_fill(8, 96, cfg.experts, 2, s8tc_q6k, true, false));
+    SEPPIA_TEST_CHECK(
+        !kernels::moe::can_split_moe_fill(8, 96, cfg.experts, 2, s8tc_m8, false, false));
+    SEPPIA_TEST_CHECK(
+        !kernels::moe::can_split_moe_fill(8, 96, cfg.experts, 2, s8tc_m8, true, true));
+}
+
 }  // namespace
 
 int main() {
@@ -413,5 +461,6 @@ int main() {
     test_mxfp4_repack_oracle();
     test_tokenizer_split_and_dsml_chat();
     test_v41_schedule_gguf_aliases_quant_and_suffix_bounds();
+    test_spilled_moe_split_fill_eligibility();
     return 0;
 }

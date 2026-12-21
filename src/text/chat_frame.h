@@ -43,6 +43,24 @@ struct FrameSink {
 
 static_assert(!std::is_polymorphic_v<FrameSink>);
 
+struct ThinkBacktickState {
+    uint8_t inline_ticks = 0;
+    bool in_fence = false;
+    bool at_line_start = true;
+    bool prev_backslash = false;
+    uint8_t pending_run = 0;
+
+    void reset() noexcept { *this = ThinkBacktickState{}; }
+    void advance(std::string_view text) noexcept;
+    uint8_t open_inline_ticks_at_end() const noexcept {
+        return (!in_fence && inline_ticks == 0u && (pending_run == 1u || pending_run == 2u))
+                   ? pending_run
+                   : uint8_t{0};
+    }
+};
+
+static_assert(std::is_trivially_copyable_v<ThinkBacktickState>);
+
 class HeaderFramer {
   public:
     explicit HeaderFramer(const FormatData& fmt) noexcept : fmt_(&fmt) {}
@@ -78,20 +96,29 @@ class TagFramer {
     void flush(const FrameSink& sink);
     void on_tool_closed();
     std::size_t pending_bytes() const noexcept {
-        return tool_tag_buf_.size() + (probe_.has_value() ? probe_->held.size() : 0u);
+        std::size_t bytes = tool_tag_buf_.size();
+        if (probe_.has_value()) {
+            bytes += probe_->held.size() + static_cast<std::size_t>(probe_->seen_ticks);
+        }
+        return bytes;
     }
 
   private:
     enum class BodyKind : uint8_t { thinking, content, tool };
-    enum class ProbeOrigin : uint8_t { thinking, tool_open, tool_close };
+    enum class ProbeOrigin : uint8_t { thinking, tool_open, tool_close, think_close };
 
     struct TagProbe {
         ProbeOrigin origin = ProbeOrigin::thinking;
         std::string held;
         std::size_t trigger_tag_bytes = 0;
         int probed_tokens = 0;
+        uint8_t expected_ticks = 0;
+        uint8_t seen_ticks = 0;
     };
 
+    bool probe_think_close(int32_t token, const FrameSink& sink);
+    void commit_think_close_hit(TagProbe& probe, int extra_tokens, const FrameSink& sink);
+    void commit_think_close_miss(const TagProbe& probe, const FrameSink& sink);
     void release_probe(const FrameSink& sink);
     void commit_probe_as_tool(const FrameSink& sink);
     void flush_tool_tag_buf(const FrameSink& sink);
@@ -100,6 +127,7 @@ class TagFramer {
 
     const FormatData* fmt_ = nullptr;
     BodyKind body_kind_ = BodyKind::content;
+    ThinkBacktickState think_bt_{};
     std::string tool_tag_buf_;
     std::optional<TagProbe> probe_;
 };

@@ -2138,6 +2138,47 @@ void Tokenizer::encode_special(std::string_view text, std::vector<int32_t>& ids,
     }
 }
 
+void Tokenizer::encode_parts(std::span<const TextPart> parts, std::vector<int32_t>& ids) const {
+    if (!impl_ || parts.empty()) return;
+    std::size_t total_bytes = 0;
+    for (const TextPart& part : parts) total_bytes += part.text.size();
+    if (total_bytes == 0) return;
+
+    std::string ordinary_buf;
+    ordinary_buf.reserve(total_bytes);
+    const bool has_added = !impl_->added_buckets.buckets.empty();
+    for (const TextPart& part : parts) {
+        if (part.text.empty()) continue;
+        if (part.is_literal || !has_added) {
+            ordinary_buf.append(part.text);
+            continue;
+        }
+        std::size_t ordinary_begin = 0;
+        std::size_t pos = 0;
+        std::size_t match_pos = 0;
+        std::int32_t added_idx = -1;
+        while (impl_->added_buckets.find_next(part.text, pos, match_pos, added_idx)) {
+            if (match_pos > ordinary_begin) {
+                ordinary_buf.append(part.text.substr(ordinary_begin, match_pos - ordinary_begin));
+            }
+            if (!ordinary_buf.empty()) {
+                Impl::encode_ordinary_dispatch(impl_, ordinary_buf, ids);
+                ordinary_buf.clear();
+            }
+            const AddedToken& token = impl_->added_tokens[static_cast<std::size_t>(added_idx)];
+            ids.push_back(token.id);
+            pos = match_pos + token.content.size();
+            ordinary_begin = pos;
+        }
+        if (ordinary_begin < part.text.size()) {
+            ordinary_buf.append(part.text.substr(ordinary_begin));
+        }
+    }
+    if (!ordinary_buf.empty()) {
+        Impl::encode_ordinary_dispatch(impl_, ordinary_buf, ids);
+    }
+}
+
 std::size_t Tokenizer::max_added_token_bytes() const noexcept {
     return impl_ ? impl_->max_added_bytes : 0u;
 }

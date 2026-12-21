@@ -1,4 +1,5 @@
 #include "gguf_writer.h"
+#include "kernels/common/format_predicates.h"
 #include "models/common/registry.h"
 #include "models/qwen35/arch.h"
 #include "models/qwen35/probe.h"
@@ -395,6 +396,43 @@ void test_mxfp8_slice_dense_rows() {
                    static_cast<const void*>(swz.data() + std::size_t{64} * 16u * 512u));
 }
 
+void test_spilled_moe_split_fill_eligibility() {
+    const ModelConfig cfg = ModelConfig::qwen35_35b_a3b();
+    const bool s8tc_m2 = kernels::supports_s8tc_decode_shape(
+        weights::ExpertFormat::iq4_xs, weights::ExpertFormat::q4_k, weights::GateUpLayout::split, 2,
+        cfg.hidden, cfg.inter_size, cfg.experts, cfg.top_k);
+    const bool s8tc_m8 = kernels::supports_s8tc_decode_shape(
+        weights::ExpertFormat::q4_k, weights::ExpertFormat::q3_k, weights::GateUpLayout::split, 8,
+        cfg.hidden, cfg.inter_size, cfg.experts, cfg.top_k);
+    const bool s8tc_q6k = kernels::supports_s8tc_decode_shape(
+        weights::ExpertFormat::q4_k, weights::ExpertFormat::q6_k, weights::GateUpLayout::split, 8,
+        cfg.hidden, cfg.inter_size, cfg.experts, cfg.top_k);
+    SEPPIA_TEST_CHECK(s8tc_m2 && s8tc_m8 && !s8tc_q6k);
+    SEPPIA_TEST_CHECK(
+        !q35::use_prefill_moe_path(false, 8, 64, true, 64, 64, cfg.experts, cfg.top_k));
+
+    SEPPIA_TEST_CHECK(
+        kernels::moe::can_split_moe_fill(2, 64, cfg.experts, 2, s8tc_m2, true, false));
+    SEPPIA_TEST_CHECK(
+        kernels::moe::can_split_moe_fill(8, 64, cfg.experts, 2, s8tc_m8, true, false));
+    SEPPIA_TEST_CHECK(
+        kernels::moe::can_split_moe_fill(4, 0, cfg.experts, 2, s8tc_m2, true, false));
+    SEPPIA_TEST_CHECK(
+        !kernels::moe::can_split_moe_fill(1, 64, cfg.experts, 2, s8tc_m2, true, false));
+    SEPPIA_TEST_CHECK(
+        !kernels::moe::can_split_moe_fill(9, 64, cfg.experts, 2, s8tc_m8, true, false));
+    SEPPIA_TEST_CHECK(
+        !kernels::moe::can_split_moe_fill(8, cfg.experts, cfg.experts, 2, s8tc_m8, true, false));
+    SEPPIA_TEST_CHECK(
+        !kernels::moe::can_split_moe_fill(8, 64, cfg.experts, 4, s8tc_m8, true, false));
+    SEPPIA_TEST_CHECK(
+        !kernels::moe::can_split_moe_fill(8, 64, cfg.experts, 2, s8tc_q6k, true, false));
+    SEPPIA_TEST_CHECK(
+        !kernels::moe::can_split_moe_fill(8, 64, cfg.experts, 2, s8tc_m8, false, false));
+    SEPPIA_TEST_CHECK(
+        !kernels::moe::can_split_moe_fill(8, 64, cfg.experts, 2, s8tc_m8, true, true));
+}
+
 }  // namespace
 
 int main() {
@@ -404,5 +442,6 @@ int main() {
     test_layer_layout_and_kv_sizing();
     test_official_fp8_and_bf16_footprint();
     test_mxfp8_slice_dense_rows();
+    test_spilled_moe_split_fill_eligibility();
     return 0;
 }

@@ -35,6 +35,7 @@ struct AddedTokenIndex {
     std::array<bool, 256> first_byte{};
     std::array<std::vector<std::string_view>, 256> by_first{};
     std::size_t min_len = std::numeric_limits<std::size_t>::max();
+    std::size_t max_len = 0;
 
     explicit AddedTokenIndex(const Tokenizer& tok) {
         for (const AddedToken& t : tok.added_tokens()) {
@@ -43,17 +44,25 @@ struct AddedTokenIndex {
             first_byte[b] = true;
             by_first[b].push_back(t.content);
             min_len = std::min(min_len, t.content.size());
+            max_len = std::max(max_len, t.content.size());
         }
     }
 
-    bool contains_any(std::string_view text) const noexcept {
-        if (text.size() < min_len) return false;
-        for (std::size_t i = 0; i < text.size(); ++i) {
+    bool contains_overlapping(std::string_view text, std::size_t span_begin,
+                              std::size_t span_end) const noexcept {
+        if (span_begin >= span_end || max_len == 0 || text.size() < min_len) return false;
+        const std::size_t pad = max_len - 1u;
+        const std::size_t lo = span_begin > pad ? span_begin - pad : 0u;
+        const std::size_t hi = std::min(text.size(), span_end + pad);
+        for (std::size_t i = lo; i < span_end; ++i) {
             const auto b = static_cast<unsigned char>(text[i]);
             if (!first_byte[b]) continue;
-            const std::size_t rem = text.size() - i;
+            const std::size_t rem = hi - i;
             for (const std::string_view tok : by_first[b]) {
-                if (tok.size() <= rem && text.compare(i, tok.size(), tok) == 0) return true;
+                if (tok.size() <= rem && i + tok.size() > span_begin &&
+                    text.compare(i, tok.size(), tok) == 0) {
+                    return true;
+                }
             }
         }
         return false;
@@ -139,17 +148,26 @@ Json normalize_tool_call(const Json& tc) {
     return out;
 }
 
-void validate_content(const Json* content) {
+void validate_content(const Json* content, std::string_view role) {
     if (detail::is_none(content)) return;
     if (content->is_array()) {
         for (const Json& part : *content) {
             if (part.is_object()) {
                 const Json* type = detail::get_field(part, "type");
-                if (!detail::is_none(type) &&
-                    !(*type == "text" || *type == "input_text" || *type == "image_url" ||
-                      *type == "input_image" || *type == "image")) {
-                    throw ChatError("unsupported content part type " + py::repr(*type) +
-                                    " (text and images only)");
+                if (!detail::is_none(type)) {
+                    const bool is_thinking_part = role == "assistant" && *type == "thinking";
+                    if (!(*type == "text" || *type == "input_text" || *type == "image_url" ||
+                          *type == "input_image" || *type == "image" || is_thinking_part)) {
+                        throw ChatError("unsupported content part type " + py::repr(*type) +
+                                        " (text and images only)");
+                    }
+                    if (is_thinking_part) {
+                        const Json* thinking = detail::get_field(part, "thinking");
+                        if (thinking == nullptr || !thinking->is_string()) {
+                            throw ChatError(
+                                "thinking content part must have a string 'thinking' field");
+                        }
+                    }
                 }
             } else if (!part.is_string()) {
                 throw ChatError("content parts must be strings or objects");
@@ -177,7 +195,7 @@ Json normalize_messages(const Json& messages) {
         if (role != "system" && role != "user" && role != "assistant" && role != "tool") {
             throw ChatError("unsupported message role " + py::str_repr(role));
         }
-        validate_content(detail::get_field(message, "content"));
+        validate_content(detail::get_field(message, "content"), role);
 
         const bool is_assistant = role == "assistant";
         const Json* rc = detail::get_field(message, "reasoning_content");
@@ -335,213 +353,24 @@ std::string_view three_tier_lhm_effort(const Json& effort, bool thinking) {
     return "high";
 }
 
-struct IsolatedPayloads {
-    std::string marker_prefix;
-    std::vector<std::string> texts;
-};
-
-bool is_tool_role(const Json& message) {
-    const Json* role = detail::get_field(message, "role");
-    return role != nullptr && role->is_string() && role->get_ref<const std::string&>() == "tool";
-}
-
-bool is_untrusted_role(const Json& message) {
-    const Json* role = detail::get_field(message, "role");
-    if (role == nullptr || !role->is_string()) return false;
-    const std::string& r = role->get_ref<const std::string&>();
-    return r == "user" || r == "tool";
-}
-
-bool is_text_content_part(const Json& part) {
-    if (!part.is_object()) return false;
-    const Json* text = detail::get_field(part, "text");
-    if (text == nullptr || !text->is_string()) return false;
-    const Json* type = detail::get_field(part, "type");
-    if (detail::is_none(type)) return true;
-    return type->is_string() && (*type == "text" || *type == "input_text");
-}
-
-bool json_contains_substr(const Json& value, std::string_view needle) {
-    if (value.is_string()) {
-        return value.get_ref<const std::string&>().find(needle) != std::string::npos;
+void append_structural(RenderedParts& out, std::string_view suffix) {
+    if (suffix.empty()) return;
+    out.text.append(suffix);
+    if (!out.parts.empty() && !out.parts.back().is_literal) {
+        out.parts.back().text.append(suffix);
+    } else {
+        out.parts.push_back(RenderedPart{std::string(suffix), false});
     }
-    if (value.is_array()) {
-        for (const Json& item : value) {
-            if (json_contains_substr(item, needle)) return true;
-        }
-        return false;
-    }
-    if (value.is_object()) {
-        for (const auto& [k, v] : value.items()) {
-            if (k.find(needle) != std::string::npos || json_contains_substr(v, needle)) return true;
-        }
+}
+
+bool needs_part_isolation(const RenderedParts& rendered, const detail::AddedTokenIndex& idx) {
+    std::size_t off = 0;
+    for (const RenderedPart& part : rendered.parts) {
+        const std::size_t next = off + part.text.size();
+        if (part.is_literal && idx.contains_overlapping(rendered.text, off, next)) return true;
+        off = next;
     }
     return false;
-}
-
-void collect_context_text(const Json& value, std::string& flat) {
-    if (value.is_string()) {
-        flat.append(value.get_ref<const std::string&>());
-        return;
-    }
-    if (value.is_array()) {
-        for (const Json& item : value) collect_context_text(item, flat);
-        return;
-    }
-    if (value.is_object()) {
-        for (const auto& [k, v] : value.items()) {
-            if (k == "type" || k == "role") continue;
-            collect_context_text(v, flat);
-        }
-    }
-}
-
-bool message_has_untrusted_added_token(const Json& message, const detail::AddedTokenIndex& idx) {
-    if (!is_untrusted_role(message)) return false;
-    if (is_tool_role(message)) {
-        const Json* name = detail::get_field(message, "name");
-        if (name != nullptr && name->is_string() &&
-            idx.contains_any(name->get_ref<const std::string&>())) {
-            return true;
-        }
-    }
-    const Json* content = detail::get_field(message, "content");
-    if (content == nullptr) return false;
-    if (content->is_string()) return idx.contains_any(content->get_ref<const std::string&>());
-    if (!content->is_array()) return false;
-    std::string joined;
-    std::size_t text_parts = 0;
-    for (const Json& part : *content) {
-        if (part.is_string()) {
-            const std::string& s = part.get_ref<const std::string&>();
-            if (idx.contains_any(s)) return true;
-            joined += s;
-            ++text_parts;
-        } else if (is_text_content_part(part)) {
-            const std::string& s = part.at("text").get_ref<const std::string&>();
-            if (idx.contains_any(s)) return true;
-            joined += s;
-            ++text_parts;
-        }
-    }
-    return text_parts >= 2u && idx.contains_any(joined);
-}
-
-IsolatedPayloads isolate_untrusted_payloads(Json& context, const detail::FormatData& fmt) {
-    const detail::AddedTokenIndex& idx = *fmt.added_index;
-    Json& messages = context["messages"];
-    std::vector<std::size_t> hit_indices;
-    for (std::size_t i = 0; i < messages.size(); ++i) {
-        if (message_has_untrusted_added_token(messages[i], idx)) hit_indices.push_back(i);
-    }
-    if (hit_indices.empty()) return {};
-
-    std::string flat_text;
-    collect_context_text(context, flat_text);
-
-    IsolatedPayloads isolated;
-    constexpr std::string_view k_base_prefix = "__SEPPIA_LIT_9f4b2c71a8e3d056_";
-    isolated.marker_prefix = std::string(k_base_prefix);
-    auto prefix_collides = [&](std::string_view p) {
-        if (flat_text.find(p) != std::string::npos || json_contains_substr(context, p)) return true;
-        for (const AddedToken& t : fmt.tokenizer.added_tokens()) {
-            if (t.content.find(p) != std::string::npos) return true;
-        }
-        return false;
-    };
-    for (std::size_t attempt = 0; prefix_collides(isolated.marker_prefix); ++attempt) {
-        isolated.marker_prefix = std::string(k_base_prefix) + std::to_string(attempt) + "_";
-    }
-
-    auto stash = [&](std::string& s) {
-        if (s.empty()) return;
-        const std::size_t slot = isolated.texts.size();
-        isolated.texts.push_back(std::move(s));
-        s = isolated.marker_prefix + std::to_string(slot) + "__";
-    };
-
-    for (const std::size_t msg_idx : hit_indices) {
-        Json& msg = messages[msg_idx];
-        if (is_tool_role(msg)) {
-            if (const auto name_it = msg.find("name");
-                name_it != msg.end() && name_it->is_string() &&
-                idx.contains_any(name_it->get_ref<const std::string&>())) {
-                stash(name_it->get_ref<std::string&>());
-            }
-        }
-        const auto content_it = msg.find("content");
-        if (content_it == msg.end()) continue;
-        Json& content = *content_it;
-        if (content.is_string()) {
-            stash(content.get_ref<std::string&>());
-        } else if (content.is_array()) {
-            for (Json& part : content) {
-                if (part.is_string()) {
-                    stash(part.get_ref<std::string&>());
-                } else if (is_text_content_part(part)) {
-                    stash(part["text"].get_ref<std::string&>());
-                }
-            }
-        }
-    }
-    return isolated;
-}
-
-void encode_isolated_prompt(const Tokenizer& tok, std::string_view marked_text,
-                            const IsolatedPayloads& isolated, std::string& out_text,
-                            std::vector<int32_t>& out_ids) {
-    out_text.clear();
-    out_ids.clear();
-    std::size_t extra_bytes = 0;
-    for (const std::string& s : isolated.texts) extra_bytes += s.size();
-    out_text.reserve(marked_text.size() + extra_bytes);
-    out_ids.reserve((marked_text.size() + extra_bytes) / 3u + 1u);
-
-    std::size_t pos = 0;
-    while (pos < marked_text.size()) {
-        const std::size_t hit = marked_text.find(isolated.marker_prefix, pos);
-        if (hit == std::string_view::npos) break;
-        const std::size_t num_begin = hit + isolated.marker_prefix.size();
-        std::size_t num_end = num_begin;
-        while (num_end < marked_text.size() && marked_text[num_end] >= '0' &&
-               marked_text[num_end] <= '9') {
-            ++num_end;
-        }
-        std::size_t slot = 0;
-        bool valid = num_end > num_begin && num_end + 2u <= marked_text.size() &&
-                     marked_text.compare(num_end, 2u, "__") == 0;
-        if (valid) {
-            for (std::size_t k = num_begin; k < num_end; ++k) {
-                slot = slot * 10u + static_cast<std::size_t>(marked_text[k] - '0');
-                if (slot >= isolated.texts.size()) {
-                    valid = false;
-                    break;
-                }
-            }
-        }
-        if (!valid) {
-            const std::string_view structural = marked_text.substr(pos, num_begin - pos);
-            out_text.append(structural);
-            tok.encode_special(structural, out_ids, nullptr, 0);
-            pos = num_begin;
-            continue;
-        }
-        if (hit > pos) {
-            const std::string_view structural = marked_text.substr(pos, hit - pos);
-            out_text.append(structural);
-            tok.encode_special(structural, out_ids, nullptr, 0);
-        }
-        const std::string& payload = isolated.texts[slot];
-        out_text.append(payload);
-        const std::vector<int32_t> lit_ids = tok.encode(payload, false);
-        out_ids.insert(out_ids.end(), lit_ids.begin(), lit_ids.end());
-        pos = num_end + 2u;
-    }
-    if (pos < marked_text.size()) {
-        const std::string_view tail = marked_text.substr(pos);
-        out_text.append(tail);
-        tok.encode_special(tail, out_ids, nullptr, 0);
-    }
 }
 
 std::vector<int32_t> encode_prompt(const detail::FormatData& fmt, const std::string& text) {
@@ -956,7 +785,8 @@ RenderedPrompt ChatFormat::render(const Json& messages, const Json& tools,
     if (options.template_kwargs.is_object()) {
         for (const auto& [key, value] : options.template_kwargs.items()) {
             if (key == "messages" || key == "conversation" || key == "tools" || key == "tokenize" ||
-                key == "reasoning_effort" || key == "enable_thinking") {
+                key == "reasoning_effort" || key == "enable_thinking" || key == "bos_token" ||
+                key == "eos_token") {
                 throw ChatError("chat template error: got multiple values for keyword argument '" +
                                 key + "'");
             }
@@ -1068,10 +898,9 @@ RenderedPrompt ChatFormat::render(const Json& messages, const Json& tools,
     } else {
         context["enable_thinking"] = passthrough_thinking_on;
     }
-    const IsolatedPayloads isolated = isolate_untrusted_payloads(context, *data_);
-    std::string rendered_text;
+    RenderedParts rendered;
     try {
-        rendered_text = data_->chat_template.render(context);
+        rendered = data_->chat_template.render_parts(context);
     } catch (const TemplateError& e) {
         throw ChatError(std::string("chat template error: ") + e.what());
     }
@@ -1087,8 +916,8 @@ RenderedPrompt ChatFormat::render(const Json& messages, const Json& tools,
             break;
         case ChatFraming::structured_header:
             if (!passthrough_thinking_on && !options.force_tool_call && !has_tools) {
-                rendered_text += d.turn_open;
-                rendered_text += d.text_channel;
+                append_structural(rendered, d.turn_open);
+                append_structural(rendered, d.text_channel);
                 prompt.prefill_ids = no_thinking_prefill();
                 appended_gen_prompt = true;
             }
@@ -1096,24 +925,31 @@ RenderedPrompt ChatFormat::render(const Json& messages, const Json& tools,
         case ChatFraming::recipient_header:
             if (options.constrain_json && !d.structured_output_header.empty() &&
                 !passthrough_thinking_on) {
-                rendered_text += d.structured_output_header;
+                append_structural(rendered, d.structured_output_header);
                 prompt.prefill_ids = data_->structured_trigger_sequence;
                 appended_gen_prompt = true;
             } else if (!passthrough_thinking_on && !options.force_tool_call && !has_tools &&
                        !data_->trigger_sequence.empty()) {
-                rendered_text += detail::lstrip_ascii_spaces(d.recipient_prefix);
-                rendered_text += d.text_channel;
-                rendered_text += d.message_sep;
+                append_structural(rendered, detail::lstrip_ascii_spaces(d.recipient_prefix));
+                append_structural(rendered, d.text_channel);
+                append_structural(rendered, d.message_sep);
                 prompt.prefill_ids = no_thinking_prefill();
                 appended_gen_prompt = true;
             }
             break;
     }
-    if (isolated.texts.empty()) {
-        prompt.text = std::move(rendered_text);
-        prompt.ids = encode_prompt(*data_, prompt.text);
+    if (needs_part_isolation(rendered, *data_->added_index)) {
+        std::vector<TextPart> spans;
+        spans.reserve(rendered.parts.size());
+        for (const RenderedPart& part : rendered.parts) {
+            spans.push_back(TextPart{part.text, part.is_literal});
+        }
+        prompt.ids.reserve(rendered.text.size() / 3u + 1u);
+        data_->tokenizer.encode_parts(spans, prompt.ids);
+        prompt.text = std::move(rendered.text);
     } else {
-        encode_isolated_prompt(data_->tokenizer, rendered_text, isolated, prompt.text, prompt.ids);
+        prompt.text = std::move(rendered.text);
+        prompt.ids = encode_prompt(*data_, prompt.text);
     }
     if (data_->framing() == ChatFraming::inline_tags && data_->think_open_id >= 0 &&
         data_->think_close_id >= 0) {

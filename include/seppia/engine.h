@@ -420,6 +420,7 @@ struct Options {
     edit::Settings edit{};
     std::vector<std::filesystem::path> extra_weights;
     bool verify_pack = false;
+    std::optional<int> checkpoint_slots{};
 };
 
 class Engine {

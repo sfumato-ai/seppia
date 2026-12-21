@@ -1297,6 +1297,20 @@ void test_spilled_moe_decode_routing_sweep() {
             }
         }
     }
+    const bool q4_s8tc = kernels::supports_s8tc_decode_shape(
+        weights::ExpertFormat::iq4_xs, weights::ExpertFormat::q4_k, weights::GateUpLayout::split, 8,
+        q4::k_hidden, q4::k_moe_inter, k_exp, k_tk);
+    SEPPIA_TEST_CHECK(q4_s8tc);
+    SEPPIA_TEST_CHECK(kernels::moe::can_split_moe_fill(8, 96, k_exp, 2, q4_s8tc, true, false));
+    SEPPIA_TEST_CHECK(kernels::moe::can_split_moe_fill(5, 0, k_exp, 2, q4_s8tc, true, false));
+    SEPPIA_TEST_CHECK(!kernels::moe::can_split_moe_fill(1, 96, k_exp, 2, q4_s8tc, true, false));
+    SEPPIA_TEST_CHECK(!kernels::moe::can_split_moe_fill(16, 96, k_exp, 2, q4_s8tc, true, false));
+    SEPPIA_TEST_CHECK(!kernels::moe::can_split_moe_fill(8, k_exp, k_exp, 2, q4_s8tc, true, false));
+    SEPPIA_TEST_CHECK(!kernels::moe::can_split_moe_fill(8, 96, k_exp, 1, q4_s8tc, true, false));
+    SEPPIA_TEST_CHECK(!kernels::moe::can_split_moe_fill(8, 96, k_exp, 4, q4_s8tc, true, false));
+    SEPPIA_TEST_CHECK(!kernels::moe::can_split_moe_fill(8, 96, k_exp, 2, false, true, false));
+    SEPPIA_TEST_CHECK(!kernels::moe::can_split_moe_fill(8, 96, k_exp, 2, q4_s8tc, false, false));
+    SEPPIA_TEST_CHECK(!kernels::moe::can_split_moe_fill(8, 96, k_exp, 2, q4_s8tc, true, true));
     SEPPIA_TEST_CHECK(q4::should_use_prefill_moe(true, 1, 32, false, 256, 0, k_exp, k_tk));
     SEPPIA_TEST_CHECK(!q4::should_use_prefill_moe(false, 16, 32, false, 256, 0, k_exp, k_tk));
     SEPPIA_TEST_CHECK(q4::should_use_prefill_moe(false, 16, 32, true, 19, 64, k_exp, k_tk));

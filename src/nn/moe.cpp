@@ -1,5 +1,6 @@
 #include "nn/moe.h"
 
+#include "core/cuda_check.h"
 #include "core/math.h"
 #include "core/perf.h"
 #include "kernels/dense/dense.h"
@@ -524,7 +525,8 @@ kernels::moe::WorkspaceBytes MoE::workspace_bytes(int max_m,
 
 void MoE::decode(Ctx& c, Tensor<const __nv_bfloat16> x, const std::int32_t* idx, const float* wts,
                  const float* conv_w, float* conv_state, float* out_f32, float* conv_hist_f32,
-                 const std::uint64_t* tree_mask, const kernels::moe::Workspace& ws) const {
+                 const std::uint64_t* tree_mask, const kernels::moe::Workspace& ws,
+                 cudaEvent_t down_ready) const {
     if ((experts.gate_up == weights::GateUpLayout::nongated) !=
         (shape.act == kernels::moe::MoeAct::squared_relu_tanh)) {
         throw std::invalid_argument("MoE::decode: gate_up layout and activation mismatch");
@@ -552,6 +554,7 @@ void MoE::decode(Ctx& c, Tensor<const __nv_bfloat16> x, const std::int32_t* idx,
         auto tmp = c.scope();
         auto exl3_ws = c.alloc_ws(kernels::moe::exl3_v2_scratch_bytes(x.rows, shape));
         if (c.is_measuring()) return;
+        if (down_ready != nullptr) CUDA_CHECK(cudaStreamWaitEvent(c.stream, down_ready, 0));
         const auto* x_u16 = reinterpret_cast<const std::uint16_t*>(x.data);
         const float* slots = kernels::moe::exl3_up_down_slots(
             x_u16, x.rows, idx, wts, experts, exl3_ws.data, exl3_ws.bytes, pol, c.stream, shape);
@@ -594,12 +597,14 @@ void MoE::decode(Ctx& c, Tensor<const __nv_bfloat16> x, const std::int32_t* idx,
     if (fused_s8tc) {
         kernels::moe::up_down_s8tc(x_u16, x.rows, idx, wts, experts, conv_w, conv_state, out_f32,
                                    conv_hist_f32, tree_mask, mws, pol, c.stream, shape,
-                                   has_lora_up ? delta_gu.data : nullptr);
+                                   has_lora_up ? delta_gu.data : nullptr, nullptr, nullptr,
+                                   down_ready);
         return;
     }
     auto* act_u16 = reinterpret_cast<std::uint16_t*>(act.data);
     kernels::moe::up(x_u16, x.rows, idx, experts, act_u16, pol, c.stream, shape,
                      has_lora_up ? delta_gu.data : nullptr, &mws);
+    if (down_ready != nullptr) CUDA_CHECK(cudaStreamWaitEvent(c.stream, down_ready, 0));
     if (has_lora_down) {
         if (tree_mask != nullptr) {
             kernels::moe::down_tree(act_u16, x.rows, idx, wts, experts, nullptr, nullptr, out_f32,

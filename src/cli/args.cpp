@@ -723,6 +723,8 @@ void add_engine_flags(ArgParser& ap, EngineFlags& f) {
     ap.advanced_option("--min-park-tokens", "N", "minimum prompt length for KV parking (default: 256)",
                        &f.min_park_tokens);
     ap.option("--max-batch", "auto|N", "maximum concurrent batch slots (default: auto)", &f.max_batch);
+    ap.advanced_option("--checkpoint-slots", "auto|N", "recurrent checkpoints in VRAM (0 disables)",
+                       &f.checkpoint_slots);
     ap.option("--cache-isolation", "{global,tenant,off}", "KV prefix cache isolation mode (default: global)",
               &f.cache_isolation, {"global", "tenant", "off"});
     ap.advanced_option("--itl-target-ms", "N",
@@ -973,6 +975,9 @@ Options build_engine_options(const ArgParser& ap, const EngineFlags& f, bool def
                 parse::fail("--max-batch", f.max_batch, "expected auto or 1..64");
             }
         }
+    }
+    if (ap.given("--checkpoint-slots")) {
+        opt.checkpoint_slots = parse_checkpoint_slots("--checkpoint-slots", f.checkpoint_slots);
     }
     if (ap.given("--cache-isolation")) {
         opt.cache_isolation =

@@ -212,6 +212,7 @@ class ThinkTagFilter {
 
     void reset() noexcept {
         is_in_think_ = false;
+        think_bt_.reset();
         tag_buf_.clear();
     }
 
@@ -230,30 +231,57 @@ class ThinkTagFilter {
             const std::size_t hit = rem.find(target);
             if (hit != std::string_view::npos) {
                 if (hit > 0) {
+                    const std::string_view prefix = rem.substr(0, hit);
                     if (is_in_think_) {
-                        on_reasoning(rem.substr(0, hit));
+                        think_bt_.advance(prefix);
+                        on_reasoning(prefix);
                     } else {
-                        on_content(rem.substr(0, hit));
+                        on_content(prefix);
                     }
+                    pos += hit;
                 }
                 if (is_stopped()) break;
                 if (!is_in_think_) {
                     on_enter_think();
                     is_in_think_ = true;
-                } else {
-                    is_in_think_ = false;
-                    on_exit_think();
+                    think_bt_.reset();
+                    pos += target.size();
+                    continue;
                 }
-                pos += hit + target.size();
+                const uint8_t open_ticks = think_bt_.open_inline_ticks_at_end();
+                if (open_ticks > 0u) {
+                    const std::string_view after(tag_buf_.data() + pos + target.size(),
+                                                 tag_buf_.size() - pos - target.size());
+                    std::size_t lead = 0;
+                    while (lead < after.size() && after[lead] == '`') ++lead;
+                    if (lead <= static_cast<std::size_t>(open_ticks) && lead == after.size()) {
+                        break;
+                    }
+                    if (lead == static_cast<std::size_t>(open_ticks)) {
+                        const std::string_view lit(tag_buf_.data() + pos,
+                                                   target.size() +
+                                                       static_cast<std::size_t>(open_ticks));
+                        think_bt_.advance(lit);
+                        on_reasoning(lit);
+                        pos += lit.size();
+                        continue;
+                    }
+                }
+                is_in_think_ = false;
+                think_bt_.reset();
+                on_exit_think();
+                pos += target.size();
                 continue;
             }
             const std::size_t hold_tag = detail::partial_tag_suffix(rem, target);
             const std::size_t safe = rem.size() - hold_tag;
             if (safe > 0) {
+                const std::string_view part = rem.substr(0, safe);
                 if (is_in_think_) {
-                    on_reasoning(rem.substr(0, safe));
+                    think_bt_.advance(part);
+                    on_reasoning(part);
                 } else {
-                    on_content(rem.substr(0, safe));
+                    on_content(part);
                 }
                 pos += safe;
             }
@@ -262,12 +290,30 @@ class ThinkTagFilter {
         tag_buf_.erase(0, pos);
     }
 
-    template <class OnReasoning, class OnContent>
-    void flush(OnReasoning&& on_reasoning, OnContent&& on_content) {
+    template <class OnReasoning, class OnContent, class OnExitThink>
+    void flush(OnReasoning&& on_reasoning, OnContent&& on_content, OnExitThink&& on_exit_think) {
         if (tag_buf_.empty()) return;
         const std::string leftover = std::move(tag_buf_);
         tag_buf_.clear();
         if (is_in_think_) {
+            const uint8_t open_ticks = think_bt_.open_inline_ticks_at_end();
+            if (open_ticks > 0u && std::string_view(leftover).starts_with(close_tag_)) {
+                const std::string_view after =
+                    std::string_view(leftover).substr(close_tag_.size());
+                std::size_t lead = 0;
+                while (lead < after.size() && after[lead] == '`') ++lead;
+                if (lead == static_cast<std::size_t>(open_ticks) && lead == after.size()) {
+                    think_bt_.advance(leftover);
+                    on_reasoning(leftover);
+                } else {
+                    is_in_think_ = false;
+                    think_bt_.reset();
+                    on_exit_think();
+                    if (!after.empty()) on_content(after);
+                }
+                return;
+            }
+            think_bt_.advance(leftover);
             on_reasoning(leftover);
         } else {
             on_content(leftover);
@@ -277,6 +323,7 @@ class ThinkTagFilter {
   private:
     bool is_enabled_ = false;
     bool is_in_think_ = false;
+    detail::ThinkBacktickState think_bt_{};
     std::string_view open_tag_;
     std::string_view close_tag_;
     std::string tag_buf_;
@@ -409,7 +456,12 @@ struct StreamDriver {
         if (active_channel == OutputChannel::content) {
             think_filter.flush(
                 [this, &out](std::string_view r) { emit_raw_reasoning(r, out); },
-                [this, &out](std::string_view c) { emit_stop_checked_content(c, out); });
+                [this, &out](std::string_view c) { emit_stop_checked_content(c, out); },
+                [this] {
+                    if (fmt->dialect.strip_leading_newline_after_think) {
+                        strip_next_leading_newline = true;
+                    }
+                });
             stop_matcher.flush([this, &out](std::string_view safe) { emit_raw_content(safe, out); });
         }
         trim_reasoning.reset();
@@ -444,8 +496,14 @@ struct StreamDriver {
     }
 
     void on_body_end(std::vector<Delta>& out) {
-        think_filter.flush([this, &out](std::string_view r) { emit_raw_reasoning(r, out); },
-                           [this, &out](std::string_view c) { emit_stop_checked_content(c, out); });
+        think_filter.flush(
+            [this, &out](std::string_view r) { emit_raw_reasoning(r, out); },
+            [this, &out](std::string_view c) { emit_stop_checked_content(c, out); },
+            [this] {
+                if (fmt->dialect.strip_leading_newline_after_think) {
+                    strip_next_leading_newline = true;
+                }
+            });
         stop_matcher.flush([this, &out](std::string_view safe) { emit_raw_content(safe, out); });
         trim_reasoning.reset();
         trim_content.reset();

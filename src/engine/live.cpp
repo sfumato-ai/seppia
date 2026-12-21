@@ -336,7 +336,9 @@ class LiveEngine final : public Engine {
                                                   plan.cards[0].kv_initial_mapped_bytes,
                                                   plan.kv_vmm_rounding_bytes)
                     : std::size_t{0},
-            .requested_checkpoint_slots = 0,
+            .requested_checkpoint_slots = resolved.options.cache_isolation == tier::CacheIsolation::off
+                                              ? 0
+                                              : resolved.options.checkpoint_slots,
         };
         const std::size_t finalize_reserve = runtime_->finalize_reserve_bytes();
         const plan::PoolPlanResult plan_res =
@@ -355,6 +357,12 @@ class LiveEngine final : public Engine {
                 static_cast<double>(vram_floor) / k_mib,
                 static_cast<double>(finalize_reserve) / k_mib);
             log::info(msg);
+        }
+        if (resolved.options.checkpoint_slots.value_or(0) > plan_res.pool.checkpoint_slots) {
+            perf::state().note_engine("checkpoint_slots_clamped",
+                resolved.options.cache_isolation == tier::CacheIsolation::off
+                    ? "checkpoint slots disabled by cache isolation"
+                    : "checkpoint slots limited by runtime capacity or available VRAM");
         }
         if (plan_res.spec_verify_vram_clamped) {
             perf::state().note_engine("spec_verify_clamped",

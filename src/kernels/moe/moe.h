@@ -305,7 +305,7 @@ void up_down_s8tc(const uint16_t* x_bf16, int m, const int32_t* idx, const float
                   float* conv_hist_f32, const uint64_t* tree_mask, const Workspace& ws,
                   const LaunchPolicy& policy, cudaStream_t stream, const Shape& shape = {},
                   const float2* delta_gu = nullptr, const int32_t* x_q8_qs = nullptr,
-                  const float* x_q8_ds = nullptr);
+                  const float* x_q8_ds = nullptr, cudaEvent_t down_ready = nullptr);
 
 const float* up_down_s8tc_slots(const uint16_t* x_bf16, int m, const int32_t* idx,
                                 const float* wts, const Expert& expert, const Workspace& ws,
@@ -313,7 +313,8 @@ const float* up_down_s8tc_slots(const uint16_t* x_bf16, int m, const int32_t* id
                                 const Shape& shape = {}, const float2* delta_gu = nullptr,
                                 const int32_t* x_q8_qs = nullptr,
                                 const float* x_q8_ds = nullptr,
-                                const SharedExpert* shared = nullptr);
+                                const SharedExpert* shared = nullptr,
+                                cudaEvent_t down_ready = nullptr);
 
 void down(const uint16_t* act_bf16, int m, const int32_t* idx, const float* wts,
           const Expert& expert, const float* conv_w, float* conv_state, float* out_f32,

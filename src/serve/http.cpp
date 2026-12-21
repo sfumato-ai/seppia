@@ -4,10 +4,11 @@
 #include "core/os.h"
 #include "core/parse.h"
 #include "serve/admin_ui.h"
-#include "serve/reactor.h"
 #include "serve/auth.h"
 #include "serve/i18n.h"
+#include "serve/openapi.h"
 #include "serve/protocol.h"
+#include "serve/reactor.h"
 #include "serve/telemetry.h"
 #include "serve/trace.h"
 #include "serve/web_ui.h"
@@ -43,7 +44,8 @@ bool is_mode_b_admin_path(std::string_view path) noexcept {
 
 bool is_mode_b_public_path(std::string_view path) noexcept {
     return path == "/livez" || path == "/readyz" || path == "/ready" || path == "/health" ||
-           path == "/" || path == "/index.html" || path == "/v1/stats" || path == "/v1/models" ||
+           path == "/openapi.json" || path == "/" || path == "/index.html" ||
+           path == "/v1/stats" || path == "/v1/models" ||
            (path.starts_with("/v1/models/") && path != "/v1/models/load" &&
             path != "/v1/models/unload") ||
            path == "/v1/chat/completions" || path == "/v1/completions" ||
@@ -331,8 +333,8 @@ struct Server::Impl {
         if (req.path == "/admin/events") return false;
         if (!route_allowed(req.path, is_admin_listener)) return true;
         return req.path == "/livez" || req.path == "/readyz" || req.path == "/ready" ||
-               req.path == "/health" || req.path == "/metrics" || req.path == "/v1/models" ||
-               req.path.starts_with("/v1/models/") || req.path == "/" ||
+               req.path == "/health" || req.path == "/openapi.json" || req.path == "/metrics" ||
+               req.path == "/v1/models" || req.path.starts_with("/v1/models/") || req.path == "/" ||
                req.path == "/index.html" || req.path == "/hud" || req.path == "/admin" ||
                req.path == "/v1/stats" || req.path == "/v1/stats/history" ||
                req.path == "/v1/logs" || req.path == "/admin/requests" ||
@@ -525,6 +527,14 @@ struct Server::Impl {
         }
         if (p == "/health") {
             return make_json_response(200, chat.health_json(is_ready, is_draining), std::move(hdrs));
+        }
+        if (p == "/openapi.json") {
+            HttpResponse res;
+            res.status = 200;
+            res.content_type = "application/json; charset=utf-8";
+            res.headers = std::move(hdrs);
+            res.body = openapi_spec_json();
+            return res;
         }
         if (p == "/metrics") {
             HttpResponse res;

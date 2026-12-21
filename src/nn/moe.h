@@ -66,6 +66,15 @@ constexpr kernels::moe::Shape moe_shape(const ModelConfig& cfg,
     };
 }
 
+inline bool can_split_moe_fill(int rows, const kernels::moe::cache::Table& cache,
+                               const weights::Expert& experts, bool fused_s8tc, bool aux_ready,
+                               bool pdl) noexcept {
+    return cache.active() &&
+           kernels::moe::can_split_moe_fill(rows, cache.live_slots, cache.experts,
+                                            cache.plane_count, fused_s8tc, aux_ready, pdl) &&
+           cache.planes[0].dst == experts.w13 && cache.planes[1].dst == experts.w2;
+}
+
 struct MoE {
     weights::Expert experts{};
     const __nv_bfloat16* router_w = nullptr;
@@ -84,7 +93,7 @@ struct MoE {
     void decode(Ctx& c, Tensor<const __nv_bfloat16> x, const std::int32_t* idx, const float* wts,
                 const float* conv_w, float* conv_state, float* out_f32,
                 float* conv_hist_f32 = nullptr, const std::uint64_t* tree_mask = nullptr,
-                const kernels::moe::Workspace& ws = {}) const;
+                const kernels::moe::Workspace& ws = {}, cudaEvent_t down_ready = nullptr) const;
 
     void decode_chunked(Ctx& c, Tensor<const __nv_bfloat16> x, const std::int32_t* idx,
                         const float* wts, float* out_f32,

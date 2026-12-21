@@ -141,28 +141,6 @@ bool run_layer_moe(nn::Ctx& c, const LoadedWeights& weights, RuntimeState* state
         shared_mlp.act = nn::Activation::swiglu;
     }
 
-    const bool overlap_shared = has_shared && state != nullptr &&
-                                state->side_stream.get() != nullptr &&
-                                state->shared_fork_ev.get() != nullptr &&
-                                state->join_ev.get() != nullptr;
-
-    nn::Tensor<__nv_bfloat16> shared_out{};
-    nn::Workspace side_ws{};
-    if (has_shared && (overlap_shared || c.is_measuring())) {
-        shared_out = c.alloc<__nv_bfloat16>(tokens, hidden);
-        nn::Ctx side_m = nn::Ctx::measure();
-        shared_mlp.forward(side_m, x, shared_out);
-        side_ws = c.alloc_ws(side_m.total_bytes());
-        if (overlap_shared && !c.is_measuring()) {
-            state->shared_fork_ev.record(c.stream);
-            CUDA_CHECK(
-                cudaStreamWaitEvent(state->side_stream.get(), state->shared_fork_ev.get(), 0));
-            nn::Ctx side_c = nn::Ctx::over(side_ws.data, side_ws.bytes, state->side_stream.get());
-            shared_mlp.forward(side_c, x, shared_out);
-            state->join_ev.record(state->side_stream.get());
-        }
-    }
-
     nn::MoE moe_layer{};
     moe_layer.experts = lw.experts;
     moe_layer.router_w = static_cast<const __nv_bfloat16*>(lw.router_w);
@@ -179,11 +157,42 @@ bool run_layer_moe(nn::Ctx& c, const LoadedWeights& weights, RuntimeState* state
     const bool use_nvme_tier =
         lw.experts_offloaded && !lw.experts_in_graph_cache && weights.expert_tier != nullptr &&
         lw.expert_tier_index >= 0;
-
+    const bool has_lora_up = moe_layer.lora != nullptr && moe_layer.lora->has_up();
+    const bool has_lora_down = moe_layer.lora != nullptr && moe_layer.lora->has_down();
     const int max_decode_rows = kernels::moe::decode_chunk_limit(
-        lw.experts, moe_layer.shape, false, false,
-        moe_layer.lora != nullptr && moe_layer.lora->has_up(),
-        moe_layer.lora != nullptr && moe_layer.lora->has_down());
+        lw.experts, moe_layer.shape, false, false, has_lora_up, has_lora_down);
+
+    const bool has_side_stream = state != nullptr && state->side_stream.get() != nullptr &&
+                                 state->shared_fork_ev.get() != nullptr &&
+                                 state->join_ev.get() != nullptr &&
+                                 state->side_stream.get() != c.stream;
+    const bool overlap_shared = has_shared && has_side_stream;
+    const bool fused_s8tc =
+        tokens <= max_decode_rows && lw.experts.w13 != nullptr && !has_lora_down &&
+        kernels::moe::supports_fused_s8tc_decode(lw.experts, tokens, moe_layer.shape);
+    const bool split_moe_fill =
+        lw.experts_in_graph_cache &&
+        nn::can_split_moe_fill(tokens, lw.moe_cache, lw.experts, fused_s8tc, has_side_stream,
+                               enable_pdl);
+
+    nn::Tensor<__nv_bfloat16> shared_out{};
+    nn::Workspace side_ws{};
+    if (has_shared && (overlap_shared || c.is_measuring())) {
+        shared_out = c.alloc<__nv_bfloat16>(tokens, hidden);
+        nn::Ctx side_m = nn::Ctx::measure();
+        shared_mlp.forward(side_m, x, shared_out);
+        side_ws = c.alloc_ws(side_m.total_bytes());
+        if (overlap_shared && !c.is_measuring()) {
+            state->shared_fork_ev.record(c.stream);
+            CUDA_CHECK(
+                cudaStreamWaitEvent(state->side_stream.get(), state->shared_fork_ev.get(), 0));
+            nn::Ctx side_c = nn::Ctx::over(side_ws.data, side_ws.bytes, state->side_stream.get());
+            shared_mlp.forward(side_c, x, shared_out);
+            if (!split_moe_fill) state->join_ev.record(state->side_stream.get());
+        }
+    }
+
+    cudaEvent_t down_ready = nullptr;
     if (tokens <= max_decode_rows && lw.experts.w13 != nullptr) {
         auto logits = c.alloc<float>(tokens, cfg.experts);
         auto idx = c.alloc<int32_t>(tokens, cfg.top_k);
@@ -202,7 +211,15 @@ bool run_layer_moe(nn::Ctx& c, const LoadedWeights& weights, RuntimeState* state
             if (lw.experts_in_graph_cache && lw.moe_cache.active()) {
                 kernels::moe::cache::remap(lw.moe_cache, idx.data, tokens * cfg.top_k,
                                            slot_idx.data, c.stream, enable_pdl);
-                kernels::moe::cache::fill(lw.moe_cache, facts.sms, c.stream, enable_pdl);
+                if (split_moe_fill) {
+                    kernels::moe::cache::fill_split(lw.moe_cache, facts.sms, c.stream,
+                                                    state->side_stream.get(),
+                                                    state->shared_fork_ev.get(),
+                                                    state->join_ev.get());
+                    down_ready = state->join_ev.get();
+                } else {
+                    kernels::moe::cache::fill(lw.moe_cache, facts.sms, c.stream, enable_pdl);
+                }
                 active_idx = slot_idx.data;
             } else if (use_nvme_tier && state != nullptr) {
                 const std::size_t n_sel = static_cast<std::size_t>(tokens) * cfg.top_k;
@@ -222,7 +239,8 @@ bool run_layer_moe(nn::Ctx& c, const LoadedWeights& weights, RuntimeState* state
                 active_idx = slot_idx.data;
             }
         }
-        moe_layer.decode(c, x, active_idx, wts.data, nullptr, nullptr, out_f32.data);
+        moe_layer.decode(c, x, active_idx, wts.data, nullptr, nullptr, out_f32.data, nullptr,
+                         nullptr, {}, down_ready);
         if (!c.is_measuring()) {
             kernels::norm::f32_to_bf16(out_f32.data, out.data,
                                        static_cast<std::size_t>(tokens) * hidden, c.stream);
@@ -348,7 +366,9 @@ bool run_layer_moe(nn::Ctx& c, const LoadedWeights& weights, RuntimeState* state
     if (has_shared) {
         if (overlap_shared) {
             if (!c.is_measuring()) {
-                CUDA_CHECK(cudaStreamWaitEvent(c.stream, state->join_ev.get(), 0));
+                if (down_ready == nullptr) {
+                    CUDA_CHECK(cudaStreamWaitEvent(c.stream, state->join_ev.get(), 0));
+                }
                 kernels::norm::add_inplace(out.data, shared_out.data,
                                            static_cast<std::size_t>(tokens) * hidden, c.stream);
             }
@@ -356,7 +376,7 @@ bool run_layer_moe(nn::Ctx& c, const LoadedWeights& weights, RuntimeState* state
         }
         shared_mlp.add_to(c, x, out);
     }
-    return false;
+    return down_ready != nullptr;
 }
 
 void emit_forward(nn::Ctx& c, const LoadedWeights& weights, RuntimeState* state,

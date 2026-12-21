@@ -27,6 +27,11 @@ struct TokenBoundary {
     std::size_t tokens = 0;
 };
 
+struct TextPart {
+    std::string_view text;
+    bool is_literal = false;
+};
+
 class Tokenizer {
   public:
     enum class SplitRule : uint8_t { gpt4_o200k, qwen2, cjk_numeric_v1, tekken_v15 };
@@ -46,6 +51,7 @@ class Tokenizer {
     std::vector<int32_t> encode(std::string_view text, bool special) const;
     void encode_special(std::string_view text, std::vector<int32_t>& ids,
                         std::vector<TokenBoundary>* boundaries, std::size_t byte_base) const;
+    void encode_parts(std::span<const TextPart> parts, std::vector<int32_t>& ids) const;
     std::size_t max_added_token_bytes() const noexcept;
     std::string decode(std::span<const int32_t> ids) const;
     std::string decode_lossy(std::span<const int32_t> ids) const;
