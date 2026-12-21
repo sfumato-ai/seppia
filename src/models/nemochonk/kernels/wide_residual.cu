@@ -6,6 +6,7 @@
 #include "kernels/attn/gqa_qsa.h"
 #include "kernels/common/dispatch.cuh"
 #include "kernels/common/l2.cuh"
+#include "kernels/common/mma.cuh"
 #include "kernels/common/nvfp4_quant.cuh"
 #include "kernels/common/pdl.cuh"
 #include "kernels/common/q8_quant.cuh"
@@ -24,7 +25,14 @@ namespace {
 
 constexpr int k_wr_nt = 256;
 constexpr int k_wr_nw = k_wr_nt / 32;
+constexpr int k_wr_c4_nt = 192;
+constexpr int k_wr_c4_nw = k_wr_c4_nt / 32;
+constexpr int k_wr_c4_dim = 3072;
+constexpr int k_wr_c4_n_vec = k_wr_c4_dim / 4;
+constexpr int k_wr_c4_max_tokens = 8;
 constexpr int k_wr_fused_max_dim = 6144;
+static_assert(k_wr_c4_nw * 32 == k_wr_c4_nt);
+static_assert(k_wr_c4_nt * 4 == k_wr_c4_n_vec);
 
 __device__ __forceinline__ float4 bf16x4_to_f4(uint2 v) {
     const float2 lo = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&v.x));
@@ -95,11 +103,9 @@ wide_res_fused_kernel(float4* __restrict__ streams, const float* __restrict__ mi
                       float2* __restrict__ q8_ds, const float* __restrict__ read1_w3,
                       const float* __restrict__ norm1_w, __nv_bfloat16* __restrict__ out1,
                       uint2* __restrict__ tap_out, int tap_stride_vec, int dim, float inv_dim,
-                      float eps) {
+                      float eps, uint32_t zero_opaque) {
     extern __shared__ float s_mix[];
     __shared__ float s_w[2][k_wr_nw];
-
-    kernels::pdl_wait();
 
     const int tok = static_cast<int>(blockIdx.x);
     const int tid = static_cast<int>(threadIdx.x);
@@ -134,6 +140,8 @@ wide_res_fused_kernel(float4* __restrict__ streams, const float* __restrict__ mi
         w1 = kernels::ld_ro_weight_f32(write_w3 + 1);
         w2 = kernels::ld_ro_weight_f32(write_w3 + 2);
     }
+
+    kernels::pdl_wait_fenced(zero_opaque);
 
     const std::size_t base = static_cast<std::size_t>(tok) * 3u * static_cast<std::size_t>(n_vec);
     float4* const s0 = streams + base;
@@ -234,6 +242,207 @@ wide_res_fused_kernel(float4* __restrict__ streams, const float* __restrict__ mi
     }
 
     kernels::pdl_trigger();
+}
+
+template <bool HasWrite, bool DualOut>
+__global__ void __launch_bounds__(k_wr_c4_nt, 2)
+wide_res_fused_c4_kernel(float4* __restrict__ streams, const float* __restrict__ mix_w3,
+                         const float* __restrict__ write_w3, const uint2* __restrict__ update,
+                         const uint2* __restrict__ extra_update,
+                         const float4* __restrict__ steer_f32, const float* __restrict__ read0_w3,
+                         const float4* __restrict__ norm0_w, uint2* __restrict__ out0,
+                         const float* __restrict__ read1_w3, const float4* __restrict__ norm1_w,
+                         uint2* __restrict__ out1, float inv_dim, float eps,
+                         uint32_t zero_opaque) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    __shared__ float s_w[2][k_wr_c4_nw];
+    __shared__ float s_part[2];
+
+    uint32_t cta_u32 = 0u;
+    asm volatile("mov.u32 %0, %%cluster_ctaid.x;" : "=r"(cta_u32));
+    const int cta = static_cast<int>(cta_u32);
+    const int tok = static_cast<int>(blockIdx.y);
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int v = cta * k_wr_c4_nt + tid;
+
+    const float r00 = kernels::ld_ro_weight_f32(read0_w3);
+    const float r01 = kernels::ld_ro_weight_f32(read0_w3 + 1);
+    const float r02 = kernels::ld_ro_weight_f32(read0_w3 + 2);
+    const float4 nw0 = kernels::ld_ro_weight_f32x4(norm0_w + v);
+
+    float r10 = 0.0f;
+    float r11 = 0.0f;
+    float r12 = 0.0f;
+    float4 nw1 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    if constexpr (DualOut) {
+        r10 = kernels::ld_ro_weight_f32(read1_w3);
+        r11 = kernels::ld_ro_weight_f32(read1_w3 + 1);
+        r12 = kernels::ld_ro_weight_f32(read1_w3 + 2);
+        nw1 = kernels::ld_ro_weight_f32x4(norm1_w + v);
+    }
+
+    float m0 = 0.0f;
+    float m1 = 0.0f;
+    float m2 = 0.0f;
+    float w0 = 0.0f;
+    float w1 = 0.0f;
+    float w2 = 0.0f;
+    float4 sv = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    if constexpr (HasWrite) {
+        m0 = kernels::ld_ro_weight_f32(mix_w3);
+        m1 = kernels::ld_ro_weight_f32(mix_w3 + 1);
+        m2 = kernels::ld_ro_weight_f32(mix_w3 + 2);
+        w0 = kernels::ld_ro_weight_f32(write_w3);
+        w1 = kernels::ld_ro_weight_f32(write_w3 + 1);
+        w2 = kernels::ld_ro_weight_f32(write_w3 + 2);
+        if (steer_f32 != nullptr) sv = kernels::ld_ro_weight_f32x4(steer_f32 + v);
+    }
+
+    kernels::pdl_wait_fenced(zero_opaque);
+
+    const std::size_t base =
+        static_cast<std::size_t>(tok) * 3u * static_cast<std::size_t>(k_wr_c4_n_vec);
+    float4* const s0 = streams + base;
+    float4* const s1 = s0 + k_wr_c4_n_vec;
+    float4* const s2 = s1 + k_wr_c4_n_vec;
+
+    float4 h0 = kernels::pdl_load_gpu_relaxed_f32x4(s0 + v);
+    float4 h1 = kernels::pdl_load_gpu_relaxed_f32x4(s1 + v);
+    float4 h2 = kernels::pdl_load_gpu_relaxed_f32x4(s2 + v);
+
+    if constexpr (HasWrite) {
+        const std::size_t off =
+            static_cast<std::size_t>(tok) * static_cast<std::size_t>(k_wr_c4_n_vec) +
+            static_cast<std::size_t>(v);
+        float4 u = bf16x4_to_f4(kernels::pdl_load_gpu_relaxed_u2(update + off));
+        if (extra_update != nullptr) {
+            const float4 e = bf16x4_to_f4(kernels::pdl_load_gpu_relaxed_u2(extra_update + off));
+            u.x += e.x;
+            u.y += e.y;
+            u.z += e.z;
+            u.w += e.w;
+        }
+        if (steer_f32 != nullptr) {
+            u.x += sv.x;
+            u.y += sv.y;
+            u.z += sv.z;
+            u.w += sv.w;
+        }
+        h0 = make_float4(fmaf(m0, h0.x, w0 * u.x), fmaf(m0, h0.y, w0 * u.y),
+                         fmaf(m0, h0.z, w0 * u.z), fmaf(m0, h0.w, w0 * u.w));
+        h1 = make_float4(fmaf(m1, h1.x, w1 * u.x), fmaf(m1, h1.y, w1 * u.y),
+                         fmaf(m1, h1.z, w1 * u.z), fmaf(m1, h1.w, w1 * u.w));
+        h2 = make_float4(fmaf(m2, h2.x, w2 * u.x), fmaf(m2, h2.y, w2 * u.y),
+                         fmaf(m2, h2.z, w2 * u.z), fmaf(m2, h2.w, w2 * u.w));
+        s0[v] = h0;
+        s1[v] = h1;
+        s2[v] = h2;
+    }
+
+    const float4 a0 = make_float4(fmaf(r02, h2.x, fmaf(r01, h1.x, r00 * h0.x)),
+                                  fmaf(r02, h2.y, fmaf(r01, h1.y, r00 * h0.y)),
+                                  fmaf(r02, h2.z, fmaf(r01, h1.z, r00 * h0.z)),
+                                  fmaf(r02, h2.w, fmaf(r01, h1.w, r00 * h0.w)));
+    float ss0 = fmaf(a0.x, a0.x, fmaf(a0.y, a0.y, fmaf(a0.z, a0.z, a0.w * a0.w)));
+    ss0 = wr_warp_sum(ss0);
+    if (lane == 0) s_w[0][warp] = ss0;
+
+    float4 a1 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    if constexpr (DualOut) {
+        a1 = make_float4(fmaf(r12, h2.x, fmaf(r11, h1.x, r10 * h0.x)),
+                         fmaf(r12, h2.y, fmaf(r11, h1.y, r10 * h0.y)),
+                         fmaf(r12, h2.z, fmaf(r11, h1.z, r10 * h0.z)),
+                         fmaf(r12, h2.w, fmaf(r11, h1.w, r10 * h0.w)));
+        float ss1 = fmaf(a1.x, a1.x, fmaf(a1.y, a1.y, fmaf(a1.z, a1.z, a1.w * a1.w)));
+        ss1 = wr_warp_sum(ss1);
+        if (lane == 0) s_w[1][warp] = ss1;
+    }
+    __syncthreads();
+
+    if (warp == 0) {
+        float cta_ss0 = (lane < k_wr_c4_nw) ? s_w[0][lane] : 0.0f;
+        cta_ss0 = wr_warp_sum(cta_ss0);
+        if (lane == 0) s_part[0] = cta_ss0;
+    }
+    if constexpr (DualOut) {
+        if (warp == 1) {
+            float cta_ss1 = (lane < k_wr_c4_nw) ? s_w[1][lane] : 0.0f;
+            cta_ss1 = wr_warp_sum(cta_ss1);
+            if (lane == 0) s_part[1] = cta_ss1;
+        }
+    }
+    __syncthreads();
+
+    asm volatile("barrier.cluster.arrive.release.aligned;" ::: "memory");
+    asm volatile("barrier.cluster.wait.acquire.aligned;" ::: "memory");
+
+    if (warp == 0) {
+        float val0 = 0.0f;
+        if (lane < 4) {
+            const uint32_t local_p0 = kernels::smem_addr(&s_part[0]);
+            uint32_t remote_p0 = 0u;
+            asm volatile("mapa.shared::cluster.u32 %0, %1, %2;"
+                         : "=r"(remote_p0)
+                         : "r"(local_p0), "r"(lane));
+            asm volatile("ld.shared::cluster.f32 %0, [%1];" : "=f"(val0) : "r"(remote_p0));
+        }
+        val0 = wr_warp_sum(val0);
+        if (lane == 0) s_w[0][0] = rsqrtf(fmaf(val0, inv_dim, eps));
+    }
+    if constexpr (DualOut) {
+        if (warp == 1) {
+            float val1 = 0.0f;
+            if (lane < 4) {
+                const uint32_t local_p1 = kernels::smem_addr(&s_part[1]);
+                uint32_t remote_p1 = 0u;
+                asm volatile("mapa.shared::cluster.u32 %0, %1, %2;"
+                             : "=r"(remote_p1)
+                             : "r"(local_p1), "r"(lane));
+                asm volatile("ld.shared::cluster.f32 %0, [%1];" : "=f"(val1) : "r"(remote_p1));
+            }
+            val1 = wr_warp_sum(val1);
+            if (lane == 0) s_w[1][0] = rsqrtf(fmaf(val1, inv_dim, eps));
+        }
+    }
+    __syncthreads();
+
+    // Cluster barrier prevents any CTA from exiting while peers still read its s_part DSMEM.
+    asm volatile("barrier.cluster.arrive.release.aligned;" ::: "memory");
+    asm volatile("barrier.cluster.wait.acquire.aligned;" ::: "memory");
+
+    const float inv_rms0 = s_w[0][0];
+    uint2* const out0_row =
+        out0 + static_cast<std::size_t>(tok) * static_cast<std::size_t>(k_wr_c4_n_vec);
+    out0_row[v] = f4_to_bf16x4(make_float4(a0.x * inv_rms0 * nw0.x, a0.y * inv_rms0 * nw0.y,
+                                           a0.z * inv_rms0 * nw0.z, a0.w * inv_rms0 * nw0.w));
+    if constexpr (DualOut) {
+        const float inv_rms1 = s_w[1][0];
+        uint2* const out1_row =
+            out1 + static_cast<std::size_t>(tok) * static_cast<std::size_t>(k_wr_c4_n_vec);
+        out1_row[v] = f4_to_bf16x4(make_float4(a1.x * inv_rms1 * nw1.x, a1.y * inv_rms1 * nw1.y,
+                                               a1.z * inv_rms1 * nw1.z, a1.w * inv_rms1 * nw1.w));
+    }
+    kernels::pdl_trigger();
+#else
+    (void)streams;
+    (void)mix_w3;
+    (void)write_w3;
+    (void)update;
+    (void)extra_update;
+    (void)steer_f32;
+    (void)read0_w3;
+    (void)norm0_w;
+    (void)out0;
+    (void)read1_w3;
+    (void)norm1_w;
+    (void)out1;
+    (void)inv_dim;
+    (void)eps;
+    (void)zero_opaque;
+    __trap();
+#endif
 }
 
 __global__ void __launch_bounds__(k_wr_nt, 2)
@@ -462,7 +671,7 @@ void dispatch_wide_res_fused_one(dim3 grid, dim3 block, std::size_t dyn_smem, cu
     CUDA_CHECK(kernels::pdl_launch(
         wide_res_fused_kernel<HasWrite, DualOut, EmitQ8, NeedsSum, HasTap>, grid, block, dyn_smem,
         s, enable_pdl, streams4, mix_w3, write_w3, upd2, ext2, steer4, r0, n0, o0, q8_qs, ds2, r1,
-        n1, o1, tap2, tap_stride_vec, dim, inv_dim, eps));
+        n1, o1, tap2, tap_stride_vec, dim, inv_dim, eps, 0u));
 }
 
 template <bool HasWrite, bool DualOut>
@@ -470,13 +679,9 @@ void launch_wide_res_fused(float* streams_f32, const float* mix_w3, const float*
                            const void* update_bf16, const void* extra_update_bf16,
                            const float* steer_f32, const WideResOutSpec& out0,
                            const WideResOutSpec* out1, int tokens, int dim, float eps,
-                           Stream stream, bool enable_pdl) {
-    const std::size_t dyn_smem =
-        static_cast<std::size_t>(DualOut ? 2 : 1) * static_cast<std::size_t>(dim) * sizeof(float);
+                           Stream stream, bool enable_pdl, bool use_clusters) {
     const float inv_dim = 1.0f / static_cast<float>(dim);
     auto s = static_cast<cudaStream_t>(stream);
-    const dim3 grid(static_cast<unsigned>(tokens));
-    const dim3 block(k_wr_nt);
     const bool emit_q8 = (out0.q8_qs != nullptr && out0.q8_ds != nullptr);
     const bool needs_sum = emit_q8 && out0.q8_needs_sum;
     const bool has_tap = (out0.tap_bf16 != nullptr && out0.tap_stride_elems >= dim);
@@ -491,6 +696,29 @@ void launch_wide_res_fused(float* streams_f32, const float* mix_w3, const float*
     auto* const o1 = DualOut ? static_cast<__nv_bfloat16*>(out1->out_bf16) : nullptr;
     auto* const tap2 = has_tap ? static_cast<uint2*>(out0.tap_bf16) : nullptr;
     const int tap_stride_vec = has_tap ? (out0.tap_stride_elems >> 2) : 0;
+
+#if CUDART_VERSION >= 11080
+    if (use_clusters && dim == k_wr_c4_dim && tokens <= k_wr_c4_max_tokens && !emit_q8 &&
+        !has_tap) {
+        const dim3 cgrid(4u, static_cast<unsigned>(tokens));
+        const dim3 cblock(k_wr_c4_nt);
+        const cudaError_t cerr = kernels::pdl_cluster_launch(
+            wide_res_fused_c4_kernel<HasWrite, DualOut>, cgrid, cblock, 4u, 0u, s, enable_pdl,
+            streams4, mix_w3, write_w3, upd2, ext2, steer4, out0.read_w3,
+            reinterpret_cast<const float4*>(out0.norm_w), static_cast<uint2*>(out0.out_bf16), r1,
+            reinterpret_cast<const float4*>(n1),
+            DualOut ? static_cast<uint2*>(out1->out_bf16) : nullptr, inv_dim, eps, 0u);
+        if (cerr == cudaSuccess) return;
+        if (cerr != cudaErrorNotSupported) CUDA_CHECK(cerr);
+    }
+#else
+    (void)use_clusters;
+#endif
+
+    const std::size_t dyn_smem =
+        static_cast<std::size_t>(DualOut ? 2 : 1) * static_cast<std::size_t>(dim) * sizeof(float);
+    const dim3 grid(static_cast<unsigned>(tokens));
+    const dim3 block(k_wr_nt);
 
     auto dispatch = [&](auto has_tap_c) {
         constexpr bool k_tap = decltype(has_tap_c)::value;
@@ -683,7 +911,8 @@ void wide_res_init(const void* emb_bf16, float* streams_f32, int tokens, int dim
 
 void wide_res_read_norm(const float* streams_f32, const float* read_w3, const float* norm_w,
                         void* out_bf16, int tokens, int dim, float eps, Stream stream,
-                        int32_t* q8_qs, float* q8_ds, bool q8_needs_sum, bool enable_pdl) {
+                        int32_t* q8_qs, float* q8_ds, bool q8_needs_sum, bool enable_pdl,
+                        bool use_clusters) {
     if (tokens <= 0) return;
     SEPPIA_CHECK(dim > 0 && (dim % 4) == 0,
                  "wide_res_read_norm: dim must be positive multiple of 4");
@@ -695,7 +924,7 @@ void wide_res_read_norm(const float* streams_f32, const float* read_w3, const fl
         const WideResOutSpec o0{read_w3, norm_w, out_bf16, q8_qs, q8_ds, q8_needs_sum};
         launch_wide_res_fused<false, false>(const_cast<float*>(streams_f32), nullptr, nullptr,
                                             nullptr, nullptr, nullptr, o0, nullptr, tokens, dim,
-                                            eps, stream, enable_pdl);
+                                            eps, stream, enable_pdl, use_clusters);
         return;
     }
     SEPPIA_CHECK(q8_qs == nullptr && q8_ds == nullptr,
@@ -712,7 +941,7 @@ void wide_res_read_norm(const float* streams_f32, const float* read_w3, const fl
 
 void wide_res_read_norm_dual(const float* streams_f32, const WideResOutSpec& out0,
                              const WideResOutSpec& out1, int tokens, int dim, float eps,
-                             Stream stream, bool enable_pdl) {
+                             Stream stream, bool enable_pdl, bool use_clusters) {
     if (tokens <= 0) return;
     SEPPIA_CHECK(dim > 0 && (dim % 4) == 0,
                  "wide_res_read_norm_dual: dim must be positive multiple of 4");
@@ -723,13 +952,13 @@ void wide_res_read_norm_dual(const float* streams_f32, const WideResOutSpec& out
     if (dim <= k_wr_fused_max_dim && (dim & 31) == 0) {
         launch_wide_res_fused<false, true>(const_cast<float*>(streams_f32), nullptr, nullptr,
                                            nullptr, nullptr, nullptr, out0, &out1, tokens, dim, eps,
-                                           stream, enable_pdl);
+                                           stream, enable_pdl, use_clusters);
         return;
     }
     wide_res_read_norm(streams_f32, out0.read_w3, out0.norm_w, out0.out_bf16, tokens, dim, eps,
-                       stream, out0.q8_qs, out0.q8_ds, out0.q8_needs_sum, enable_pdl);
+                       stream, out0.q8_qs, out0.q8_ds, out0.q8_needs_sum, enable_pdl, use_clusters);
     wide_res_read_norm(streams_f32, out1.read_w3, out1.norm_w, out1.out_bf16, tokens, dim, eps,
-                       stream, nullptr, nullptr, false, enable_pdl);
+                       stream, nullptr, nullptr, false, enable_pdl, use_clusters);
 }
 
 void wide_res_write_mix(float* streams_f32, const float* mix_w3, const float* write_w3,
@@ -755,7 +984,7 @@ void wide_res_write_mix_read_norm(float* streams_f32, const float* mix_w3, const
                                   const void* update_bf16, const void* extra_update_bf16,
                                   const float* steer_f32, const WideResOutSpec& out0,
                                   const WideResOutSpec* out1, int tokens, int dim, float eps,
-                                  Stream stream, bool enable_pdl) {
+                                  Stream stream, bool enable_pdl, bool use_clusters) {
     if (tokens <= 0) return;
     SEPPIA_CHECK(dim > 0 && (dim % 4) == 0,
                  "wide_res_write_mix_read_norm: dim must be positive multiple of 4");
@@ -772,11 +1001,11 @@ void wide_res_write_mix_read_norm(float* streams_f32, const float* mix_w3, const
         if (dual) {
             launch_wide_res_fused<true, true>(streams_f32, mix_w3, write_w3, update_bf16,
                                               extra_update_bf16, steer_f32, out0, out1, tokens, dim,
-                                              eps, stream, enable_pdl);
+                                              eps, stream, enable_pdl, use_clusters);
         } else {
             launch_wide_res_fused<true, false>(streams_f32, mix_w3, write_w3, update_bf16,
                                                extra_update_bf16, steer_f32, out0, nullptr, tokens,
-                                               dim, eps, stream, enable_pdl);
+                                               dim, eps, stream, enable_pdl, use_clusters);
         }
         return;
     }

@@ -341,8 +341,10 @@ void compute_facts_flags(Facts& facts, const FactsFlagInput& in) noexcept {
     facts.has_l2_evict_first = (cc >= 80) &&
                                (in.cuda_runtime_version >= k_l2_hints_min_runtime) &&
                                (in.cuda_driver_version >= k_l2_hints_min_runtime);
-    facts.has_clusters =
-        (cc >= 90 && in.has_cluster_attr && in.max_potential_cluster_size >= k_min_cluster_size);
+    const int max_cluster =
+        (cc >= 90 && in.has_cluster_attr) ? std::max(1, in.max_potential_cluster_size) : 1;
+    facts.max_cluster_size = max_cluster;
+    facts.has_clusters = (max_cluster >= k_min_cluster_size);
     facts.has_graph_conditionals = in.has_graph_conditionals_compiled &&
                                    (in.cuda_runtime_version >= k_graph_cond_min_cuda) &&
                                    (in.cuda_driver_version >= k_graph_cond_min_cuda);

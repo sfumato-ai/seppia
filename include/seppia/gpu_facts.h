@@ -32,6 +32,7 @@ struct Facts {
     bool has_coop_launch = false;
     bool has_graph_conditionals = false;
     bool has_block_scaled_mma = false;
+    int max_cluster_size = 1;
 
     constexpr int cc() const noexcept { return cc_major * 10 + cc_minor; }
 };

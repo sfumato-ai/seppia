@@ -300,4 +300,104 @@ cudaError_t pdl_launch(void (*kernel)(Params...), dim3 grid, dim3 block, std::si
     return cudaLaunchKernelEx(&cfg, kernel, std::forward<Args>(args)...);
 }
 
+#if CUDART_VERSION >= 11080
+inline int pdl_cluster_max_size_for(const void* kernel, dim3 block, std::size_t smem_bytes) {
+    constexpr std::size_t k_cache_cap = 32;
+    struct CacheEntry {
+        std::atomic<std::uintptr_t> key{0};
+        std::atomic<int> max_cluster{1};
+    };
+    static CacheEntry cache[k_cache_cap]{};
+
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess) {
+        (void)cudaGetLastError();
+        return 1;
+    }
+    if (dev < 0 || dev >= 32) return 1;
+    const std::uintptr_t key_val =
+        ((reinterpret_cast<std::uintptr_t>(kernel) ^
+          (static_cast<std::uintptr_t>(dev) * std::uintptr_t{0x9E3779B97F4A7C15ULL}) ^
+          (static_cast<std::uintptr_t>(block.x) * std::uintptr_t{0xBF58476D1CE4E5B9ULL}) ^
+          (static_cast<std::uintptr_t>(smem_bytes) * std::uintptr_t{0x94D049BB133111EBULL})) &
+         ~std::uintptr_t{1}) |
+        std::uintptr_t{2};
+    const std::size_t start = static_cast<std::size_t>(key_val % k_cache_cap);
+    for (std::size_t probe = 0; probe < k_cache_cap; ++probe) {
+        const std::size_t idx = (start + probe) % k_cache_cap;
+        const std::uintptr_t cur = cache[idx].key.load(std::memory_order_acquire);
+        if (cur == key_val) return cache[idx].max_cluster.load(std::memory_order_relaxed);
+        if (cur == 0u) break;
+    }
+
+    cudaStreamCaptureMode prev_mode = cudaStreamCaptureModeRelaxed;
+    const bool swapped = (cudaThreadExchangeStreamCaptureMode(&prev_mode) == cudaSuccess);
+    int max_cl = 1;
+    int cc_major = 0;
+    int cluster_attr = 0;
+    if (cudaDeviceGetAttribute(&cc_major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
+        cc_major >= 9 &&
+        cudaDeviceGetAttribute(&cluster_attr, cudaDevAttrClusterLaunch, dev) == cudaSuccess &&
+        cluster_attr != 0) {
+        cudaLaunchConfig_t qcfg{};
+        qcfg.gridDim = dim3(4u);
+        qcfg.blockDim = block;
+        qcfg.dynamicSmemBytes = smem_bytes;
+        if (cudaOccupancyMaxPotentialClusterSize(&max_cl, kernel, &qcfg) != cudaSuccess ||
+            max_cl < 1) {
+            (void)cudaGetLastError();
+            max_cl = 1;
+        }
+    } else {
+        (void)cudaGetLastError();
+    }
+    if (swapped) {
+        cudaStreamCaptureMode cur_mode = prev_mode;
+        (void)cudaThreadExchangeStreamCaptureMode(&cur_mode);
+    }
+
+    for (std::size_t probe = 0; probe < k_cache_cap; ++probe) {
+        const std::size_t idx = (start + probe) % k_cache_cap;
+        std::uintptr_t expected = 0u;
+        if (cache[idx].key.compare_exchange_strong(expected, std::uintptr_t{1},
+                                                   std::memory_order_acq_rel,
+                                                   std::memory_order_acquire)) {
+            cache[idx].max_cluster.store(max_cl, std::memory_order_relaxed);
+            cache[idx].key.store(key_val, std::memory_order_release);
+            break;
+        }
+        if (expected == key_val) break;
+    }
+    return max_cl;
+}
+
+template <class... Params, class... Args>
+cudaError_t pdl_cluster_launch(void (*kernel)(Params...), dim3 grid, dim3 block,
+                               unsigned cluster_x, std::size_t smem_bytes, cudaStream_t stream,
+                               bool enable_pdl, Args&&... args) {
+    if (cluster_x < 2u || (grid.x % cluster_x) != 0u ||
+        pdl_cluster_max_size_for(reinterpret_cast<const void*>(kernel), block, smem_bytes) <
+            static_cast<int>(cluster_x)) {
+        return cudaErrorNotSupported;
+    }
+    cudaLaunchConfig_t cfg{};
+    cfg.gridDim = grid;
+    cfg.blockDim = block;
+    cfg.dynamicSmemBytes = smem_bytes;
+    cfg.stream = stream;
+    cudaLaunchAttribute attrs[2]{};
+    attrs[0].id = cudaLaunchAttributeClusterDimension;
+    attrs[0].val.clusterDim = {cluster_x, 1u, 1u};
+    int n_attrs = 1;
+    if (enable_pdl) {
+        attrs[1].id = cudaLaunchAttributeProgrammaticStreamSerialization;
+        attrs[1].val.programmaticStreamSerializationAllowed = 1;
+        n_attrs = 2;
+    }
+    cfg.attrs = attrs;
+    cfg.numAttrs = n_attrs;
+    return cudaLaunchKernelEx(&cfg, kernel, std::forward<Args>(args)...);
+}
+#endif
+
 }  // namespace seppia::kernels

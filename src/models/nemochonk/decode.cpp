@@ -1023,6 +1023,7 @@ void NemochonkRuntime::emit_transformer_block(
     const LayerWeights& lw = weights_->layers[static_cast<std::size_t>(block_idx)];
     const bool pre_moe_shortcut = (lw.ffn == FfnKind::moe && arch.shortcut_moe_pos1);
     const bool enable_pdl = !is_prefill && (paths().pdl == gpu::PdlMode::on);
+    const bool use_clusters = !is_prefill && (facts().max_cluster_size >= 4);
 
     const StackedProjGroup& in_proj = mixer_in_proj_of(lw);
     const bool mixer_uses_q8 = (x_q8_buf != nullptr && x_q8_buf->qs != nullptr &&
@@ -1044,11 +1045,12 @@ void NemochonkRuntime::emit_transformer_block(
                 .out_bf16 = x_moe_pre.data,
             };
             kernels_nc::wide_res_read_norm_dual(streams.data, o0, o1, rows, dim,
-                                                model_.rms_norm_eps, c.stream, enable_pdl);
+                                                model_.rms_norm_eps, c.stream, enable_pdl,
+                                                use_clusters);
         } else {
             kernels_nc::wide_res_read_norm(streams.data, o0.read_w3, o0.norm_w, o0.out_bf16, rows,
                                            dim, model_.rms_norm_eps, c.stream, o0.q8_qs, o0.q8_ds,
-                                           o0.q8_needs_sum, enable_pdl);
+                                           o0.q8_needs_sum, enable_pdl, use_clusters);
         }
     }
 
@@ -1177,7 +1179,7 @@ void NemochonkRuntime::emit_transformer_block(
                 streams.data, (lw.ffn == FfnKind::none) ? lw.hc_attn.mix : lw.hc_ffn.mix,
                 (lw.ffn == FfnKind::none) ? lw.hc_attn.write : lw.hc_ffn.write, upd, extra_upd,
                 steer_f32, o0, next_shortcut ? &o1 : nullptr, rows, dim, model_.rms_norm_eps,
-                c.stream, enable_pdl);
+                c.stream, enable_pdl, use_clusters);
         } else if (final_y_out.data != nullptr) {
             const kernels_nc::WideResOutSpec o0{
                 .read_w3 = weights_->hc_head_read,
@@ -1189,7 +1191,8 @@ void NemochonkRuntime::emit_transformer_block(
             kernels_nc::wide_res_write_mix_read_norm(
                 streams.data, (lw.ffn == FfnKind::none) ? lw.hc_attn.mix : lw.hc_ffn.mix,
                 (lw.ffn == FfnKind::none) ? lw.hc_attn.write : lw.hc_ffn.write, upd, extra_upd,
-                steer_f32, o0, nullptr, rows, dim, model_.rms_norm_eps, c.stream, enable_pdl);
+                steer_f32, o0, nullptr, rows, dim, model_.rms_norm_eps, c.stream, enable_pdl,
+                use_clusters);
         } else {
             kernels_nc::wide_res_write_mix(
                 streams.data, (lw.ffn == FfnKind::none) ? lw.hc_attn.mix : lw.hc_ffn.mix,
@@ -1235,7 +1238,7 @@ void NemochonkRuntime::emit_transformer_block(
         };
         kernels_nc::wide_res_write_mix_read_norm(
             streams.data, lw.hc_attn.mix, lw.hc_attn.write, mixer_out.data, nullptr, nullptr,
-            ffn_o0, nullptr, rows, dim, model_.rms_norm_eps, c.stream, enable_pdl);
+            ffn_o0, nullptr, rows, dim, model_.rms_norm_eps, c.stream, enable_pdl, use_clusters);
     }
 
     const kernels::dense::Q8Scratch* const ffn_q8 = ffn_uses_q8 ? x_q8_buf : nullptr;

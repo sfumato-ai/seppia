@@ -248,7 +248,8 @@ template <int BinsPerThread>
 __device__ __forceinline__ void find_hist_thresh_512(const uint32_t* hist, uint32_t* warp_buf,
                                                      uint32_t* meta, int k, int tid, int warp,
                                                      int lane) {
-    static_assert(BinsPerThread == 1 || BinsPerThread == 4 || BinsPerThread == 8);
+    static_assert(BinsPerThread == 1 || BinsPerThread == 2 || BinsPerThread == 4 ||
+                  BinsPerThread == 8);
     const int base = tid * BinsPerThread;
     uint32_t hs[BinsPerThread];
     uint32_t g = 0u;
@@ -312,14 +313,17 @@ __device__ __forceinline__ void find_hist_thresh_512(const uint32_t* hist, uint3
 }
 
 __device__ __forceinline__ void radix_select_slice_512(
-    const float* __restrict__ score_row, int lo, int hi, int k, uint32_t* hist, uint64_t* top_items,
-    uint32_t* warp_buf, uint32_t* meta, int tid, int warp, int lane) {
+    const float* __restrict__ score_row, int lo, int hi, int k, uint32_t init_tb,
+    uint32_t init_above, uint32_t* hist, uint64_t* top_items, uint32_t* warp_buf, uint32_t* meta,
+    int tid, int warp, int lane) {
     // SMEM WAR barrier: drain caller meta[] reads before thread 0 overwrites meta[0..3].
     __syncthreads();
     if (tid == 0) {
-        meta[0] = 0u;
-        meta[1] = 0u;
-        meta[2] = static_cast<uint32_t>(k);
+        meta[0] = init_tb << 20;
+        meta[1] = 0xFFF00000u;
+        meta[2] = (static_cast<uint32_t>(k) > init_above)
+                      ? (static_cast<uint32_t>(k) - init_above)
+                      : 0u;
         meta[3] = 0u;
         meta[7] = 0u;
     }
@@ -330,24 +334,34 @@ __device__ __forceinline__ void radix_select_slice_512(
     const int hi4 = aligned4 ? (hi & ~3) : hi;
     const int head_end = (lo4 < hi) ? lo4 : hi;
 
-    for (int pass = 0; pass < 3; ++pass) {
+    for (int pass = 0; pass < 2; ++pass) {
         if (meta[7] != 0u) break;
-        const int shift = (pass == 0) ? 21 : ((pass == 1) ? 10 : 0);
-        const uint32_t bmask = (pass == 2) ? 0x3FFu : 0x7FFu;
+        const int shift = (pass == 0) ? 10 : 0;
+        constexpr uint32_t k_bmask = 0x3FFu;
 
 #pragma unroll
-        for (int e = 0; e < 4; ++e) {
+        for (int e = 0; e < 2; ++e) {
             hist[tid + e * k_fused_topk_nt] = 0u;
+        }
+        if (tid == 0) {
+            meta[5] = 0xFFFFFFFFu;
+            meta[6] = 0u;
         }
         __syncthreads();
 
         const uint32_t prefix = meta[0];
         const uint32_t mask = meta[1];
         const uint32_t want = meta[2];
+        uint32_t th_min = 0xFFFFFFFFu;
+        uint32_t th_max = 0u;
 
         auto count_val = [&](float val) {
             const uint32_t key = ordered_radix_key(val);
-            if ((key & mask) == prefix) atomicAdd(&hist[(key >> shift) & bmask], 1u);
+            if ((key & mask) == prefix) {
+                atomicAdd(&hist[(key >> shift) & k_bmask], 1u);
+                th_min = min(th_min, key);
+                th_max = max(th_max, key);
+            }
         };
         for (int b = lo + tid; b < head_end; b += k_fused_topk_nt) {
             count_val(__ldg(score_row + b));
@@ -366,15 +380,38 @@ __device__ __forceinline__ void radix_select_slice_512(
                 count_val(__ldg(score_row + b));
             }
         }
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            th_min = min(th_min, __shfl_xor_sync(0xFFFFFFFFu, th_min, off));
+            th_max = max(th_max, __shfl_xor_sync(0xFFFFFFFFu, th_max, off));
+        }
+        if (lane == 0 && th_min <= th_max) {
+            atomicMin(&meta[5], th_min);
+            atomicMax(&meta[6], th_max);
+        }
         __syncthreads();
 
-        find_hist_thresh_512<4>(hist, warp_buf, meta, static_cast<int>(want), tid, warp, lane);
+        const uint32_t bmin = meta[5];
+        const uint32_t bmax = meta[6];
+        if (bmin == bmax && bmin != 0xFFFFFFFFu) {
+            __syncthreads();
+            if (tid == 0) {
+                meta[0] = bmin;
+                meta[1] = 0xFFFFFFFFu;
+                meta[3] = 0u;
+                meta[7] = 1u;
+            }
+            __syncthreads();
+            break;
+        }
+
+        find_hist_thresh_512<2>(hist, warp_buf, meta, static_cast<int>(want), tid, warp, lane);
         if (tid == 0) {
             const uint32_t tb = meta[0];
             const uint32_t above = meta[1];
             const uint32_t eq_cnt = meta[2];
             const uint32_t new_prefix = prefix | (tb << shift);
-            const uint32_t new_mask = mask | (bmask << shift);
+            const uint32_t new_mask = mask | (k_bmask << shift);
             const uint32_t rem = (want > above) ? (want - above) : 0u;
             meta[0] = new_prefix;
             meta[1] = new_mask;
@@ -624,8 +661,8 @@ __device__ __forceinline__ void select_slice_unsorted_512(
     find_hist_thresh_512<8>(hist, warp_buf, meta, k, tid, warp, lane);
     const uint32_t tb = meta[0];
     if (meta[2] > static_cast<uint32_t>(k_topk_smem_eq_cap)) {
-        radix_select_slice_512(score_row, lo, hi, k, hist, top_items, warp_buf, meta, tid, warp,
-                               lane);
+        radix_select_slice_512(score_row, lo, hi, k, tb, meta[1], hist, top_items, warp_buf, meta,
+                               tid, warp, lane);
         return;
     }
 

@@ -83,11 +83,12 @@ void wide_res_init(const void* emb_bf16, float* streams_f32, int tokens, int dim
 void wide_res_read_norm(const float* streams_f32, const float* read_w3, const float* norm_w,
                         void* out_bf16, int tokens, int dim, float eps, Stream stream,
                         int32_t* q8_qs = nullptr, float* q8_ds = nullptr,
-                        bool q8_needs_sum = false, bool enable_pdl = false);
+                        bool q8_needs_sum = false, bool enable_pdl = false,
+                        bool use_clusters = false);
 
 void wide_res_read_norm_dual(const float* streams_f32, const WideResOutSpec& out0,
                              const WideResOutSpec& out1, int tokens, int dim, float eps,
-                             Stream stream, bool enable_pdl = false);
+                             Stream stream, bool enable_pdl = false, bool use_clusters = false);
 
 void wide_res_write_mix(float* streams_f32, const float* mix_w3, const float* write_w3,
                         const void* update_bf16, const void* extra_update_bf16, int tokens,
@@ -98,7 +99,8 @@ void wide_res_write_mix_read_norm(float* streams_f32, const float* mix_w3, const
                                   const void* update_bf16, const void* extra_update_bf16,
                                   const float* steer_f32, const WideResOutSpec& out0,
                                   const WideResOutSpec* out1, int tokens, int dim, float eps,
-                                  Stream stream, bool enable_pdl = false);
+                                  Stream stream, bool enable_pdl = false,
+                                  bool use_clusters = false);
 
 void wide_res_read_bf16(const float* streams_f32, const float* read_w3, void* tap_bf16,
                         int tap_stride_elems, int tokens, int dim, Stream stream,

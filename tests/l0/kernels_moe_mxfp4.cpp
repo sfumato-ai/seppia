@@ -529,6 +529,169 @@ void test_wgemm_mxfp4_w4a8_tr96_boundaries(const GpuContext& ctx) {
     }
 }
 
+void test_wgemm_mxfp4_120a_fulltile_partial_cta(const GpuContext& ctx) {
+    LockGen gen(0x4F4D120AULL);
+    const int hidden = 256;
+    const int inter = 256;
+    const int experts = 2;
+    const int top_k = 1;
+    const kmoe::LaunchPolicy pol = nn::moe_policy(ctx.facts, ctx.paths);
+
+    const std::array<int, 19> k_pairs{1,  15, 16, 17, 31, 32, 33, 47,  48, 49,
+                                      63, 64, 65, 80, 95, 96, 97, 144, 192};
+
+    auto expect_supported = [](const gpu::Facts& facts, bool is_w4a8,
+                               weights::GateUpLayout layout, kmoe::MoeAct act) -> bool {
+        if (!facts.has_block_scaled_mma) return false;
+        if (is_w4a8) {
+            return layout == weights::GateUpLayout::nongated &&
+                   act == kmoe::MoeAct::squared_relu_tanh;
+        }
+        return (layout == weights::GateUpLayout::nongated) ==
+               (act == kmoe::MoeAct::squared_relu_tanh);
+    };
+
+    struct ModeCell {
+        const char* tag;
+        weights::GateUpLayout layout;
+        kmoe::MoeAct act;
+        float clamp;
+        bool emit_mx8;
+    };
+    const std::array<ModeCell, 3> modes{{
+        {"up_split_down", weights::GateUpLayout::split, kmoe::MoeAct::swiglu, 0.0f, false},
+        {"up_nongated_down", weights::GateUpLayout::nongated, kmoe::MoeAct::squared_relu_tanh,
+         16.0f, false},
+        {"up_emit_mx8_down_w4a8", weights::GateUpLayout::nongated, kmoe::MoeAct::squared_relu_tanh,
+         16.0f, true},
+    }};
+
+    for (const ModeCell& mc : modes) {
+        const kmoe::Shape shape{
+            .hidden = hidden,
+            .inter = inter,
+            .experts = experts,
+            .top_k = top_k,
+            .softcap_act = false,
+            .swiglu_limit = 0.0f,
+            .act = mc.act,
+            .act_clamp = mc.clamp,
+        };
+        const bool exp_up = expect_supported(ctx.facts, mc.emit_mx8, mc.layout, mc.act);
+        const bool got_up =
+            mc.emit_mx8
+                ? kmoe::wgemm_mxfp4_w4a8_supported(weights::ExpertFormat::mxfp4, mc.layout, true,
+                                                   pol, shape)
+                : kmoe::wgemm_mxfp4_supported(weights::ExpertFormat::mxfp4, mc.layout, true, pol,
+                                              shape);
+        const bool exp_dn = expect_supported(ctx.facts, mc.emit_mx8, weights::GateUpLayout::nongated,
+                                             kmoe::MoeAct::squared_relu_tanh);
+        const bool got_dn =
+            mc.emit_mx8
+                ? kmoe::wgemm_mxfp4_w4a8_supported(weights::ExpertFormat::mxfp4,
+                                                   weights::GateUpLayout::nongated, false, pol,
+                                                   shape)
+                : kmoe::wgemm_mxfp4_supported(weights::ExpertFormat::mxfp4,
+                                              weights::GateUpLayout::interleaved, false, pol, shape);
+        SEPPIA_TEST_EQ(got_up, exp_up);
+        SEPPIA_TEST_EQ(got_dn, exp_dn);
+
+        const int w13_r = kernels::w13_rows(mc.layout, inter);
+        const auto h_w13 = make_mxfp4_matrix(gen, experts * w13_r, hidden);
+        const auto h_w2 = make_mxfp4_matrix(gen, experts * hidden, inter);
+        DeviceArray<uint8_t> d_w13(h_w13), d_w2(h_w2);
+
+        weights::Expert ex{};
+        ex.w13 = d_w13.get();
+        ex.w2 = d_w2.get();
+        ex.w13_format = weights::ExpertFormat::mxfp4;
+        ex.w2_format = weights::ExpertFormat::mxfp4;
+        ex.gate_up = mc.layout;
+
+        for (int pairs : k_pairs) {
+            const auto h_xf = gen.vec_bf16(static_cast<std::size_t>(pairs) * hidden, 0.4f);
+            std::vector<uint16_t> h_xb(h_xf.size());
+            for (std::size_t i = 0; i < h_xf.size(); ++i) h_xb[i] = f32_to_bf16(h_xf[i]);
+            std::vector<int32_t> h_idx(static_cast<std::size_t>(pairs), 0);
+
+            DeviceArray<uint16_t> d_x(h_xb);
+            DeviceArray<int32_t> d_idx(h_idx);
+            DeviceArray<uint8_t> d_rws(kmoe::route_scratch_bytes(pairs, shape));
+            kmoe::Workspace rws{d_rws.get(), d_rws.bytes(), nullptr, 0};
+
+            kmoe::RouteWork rw_ref = kmoe::bind_route_work(rws, pairs, shape);
+            rw_ref.tile_rows = 32;
+            kmoe::route(d_idx.get(), pairs, rw_ref, ctx.stream.get());
+            DeviceArray<uint16_t> d_act_ref(static_cast<std::size_t>(pairs) * inter);
+            DeviceArray<uint16_t> d_dn_ref(static_cast<std::size_t>(pairs) * hidden);
+            d_act_ref.poison(0xA5, ctx.stream.get());
+            d_dn_ref.poison(0xA5, ctx.stream.get());
+            kmoe::wgemm_gate_up(ex, d_x.get(), pairs, rw_ref, d_act_ref.get(), pol,
+                                ctx.stream.get());
+            kmoe::wgemm_down(ex, d_act_ref.get(), pairs, rw_ref, d_dn_ref.get(), pol,
+                             ctx.stream.get());
+            ctx.sync();
+            const auto h_dn_ref = d_dn_ref.download();
+
+            if (!exp_up) {
+                continue;
+            }
+
+            if (mc.emit_mx8) {
+                DeviceArray<uint8_t> d_xc(static_cast<std::size_t>(pairs) * hidden);
+                DeviceArray<uint8_t> d_xs(static_cast<std::size_t>(pairs) * (hidden / 32));
+                kmoe::quantize_mxfp8(d_x.get(), pairs, hidden, d_xc.get(), d_xs.get(),
+                                     ctx.stream.get());
+
+                for (int tr : {32, 96}) {
+                    kmoe::RouteWork rw = kmoe::bind_route_work(rws, pairs, shape);
+                    rw.tile_rows = tr;
+                    kmoe::route(d_idx.get(), pairs, rw, ctx.stream.get());
+                    DeviceArray<uint8_t> d_ac(static_cast<std::size_t>(pairs) * inter);
+                    DeviceArray<uint8_t> d_as(static_cast<std::size_t>(pairs) * (inter / 32));
+                    DeviceArray<uint16_t> d_dn(static_cast<std::size_t>(pairs) * hidden);
+                    d_dn.poison(0x5A, ctx.stream.get());
+                    kmoe::wgemm_gate_up_mxfp4_w4a8_quant(ex, d_xc.get(), d_xs.get(), pairs, rw,
+                                                         d_ac.get(), d_as.get(), pol,
+                                                         ctx.stream.get());
+                    kmoe::wgemm_down_mxfp4_w4a8(ex, d_ac.get(), d_as.get(), pairs, rw, d_dn.get(),
+                                                pol, ctx.stream.get());
+                    ctx.sync();
+                    const auto cmp = compare_bf16(d_dn.download(), h_dn_ref);
+                    SEPPIA_TEST_CHECK(cmp.rel_l2 < 8e-2 && cmp.cos_sim > 0.995);
+                }
+            } else {
+                DeviceArray<uint8_t> d_xc(static_cast<std::size_t>(pairs) * (hidden / 2));
+                DeviceArray<uint8_t> d_xs(static_cast<std::size_t>(pairs) * (hidden / 32));
+                kmoe::quantize_mxfp4(d_x.get(), pairs, hidden, d_xc.get(), d_xs.get(),
+                                     ctx.stream.get());
+                for (int tr : {32, 128}) {
+                    kmoe::RouteWork rw = kmoe::bind_route_work(rws, pairs, shape);
+                    rw.tile_rows = tr;
+                    kmoe::route(d_idx.get(), pairs, rw, ctx.stream.get());
+                    DeviceArray<uint16_t> d_act(static_cast<std::size_t>(pairs) * inter);
+                    DeviceArray<uint8_t> d_ac(static_cast<std::size_t>(pairs) * (inter / 2));
+                    DeviceArray<uint8_t> d_as(static_cast<std::size_t>(pairs) * (inter / 32));
+                    DeviceArray<uint16_t> d_dn(static_cast<std::size_t>(pairs) * hidden);
+                    d_act.poison(0x5A, ctx.stream.get());
+                    d_dn.poison(0x5A, ctx.stream.get());
+                    kmoe::wgemm_gate_up_mxfp4(ex, d_xc.get(), d_xs.get(), pairs, rw, d_act.get(),
+                                              pol, ctx.stream.get());
+                    kmoe::quantize_mxfp4(d_act.get(), pairs, inter, d_ac.get(), d_as.get(),
+                                         ctx.stream.get());
+                    kmoe::wgemm_down_mxfp4(ex, d_ac.get(), d_as.get(), pairs, rw, d_dn.get(), pol,
+                                           ctx.stream.get());
+                    ctx.sync();
+                    const auto cmp = compare_bf16(d_dn.download(), h_dn_ref);
+                    SEPPIA_TEST_CHECK(cmp.rel_l2 < 0.30 && cmp.cos_sim > 0.95);
+                }
+            }
+        }
+        std::printf("  wgemm_mxfp4_120a_fulltile[%s] supported=%d pairs=19: PASS\n", mc.tag,
+                    int(exp_up));
+    }
+}
+
 void test_nn_moe_decode_chunked(GpuContext& ctx) {
     constexpr int k_hidden = 768;
     constexpr int k_inter = 512;
@@ -1562,6 +1725,7 @@ int main(int argc, char** argv) {
         test_graph_replay_split_u4(ctx);
         test_wgemm_mxfp4_prefill(ctx);
         test_wgemm_mxfp4_w4a8_tr96_boundaries(ctx);
+        test_wgemm_mxfp4_120a_fulltile_partial_cta(ctx);
         const std::vector<int> ms_small = fast ? std::vector<int>{16, 64}
                                                : std::vector<int>{16, 64, 256, 1024};
         run_q8_prefill_case(ctx, 512, 256, 8, 4, weights::GateUpLayout::split, kmoe::MoeAct::swiglu,

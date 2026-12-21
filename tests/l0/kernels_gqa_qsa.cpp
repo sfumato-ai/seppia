@@ -2511,6 +2511,165 @@ void test_gqa_paged_seal_b2_and_wide_commit(GpuContext& gpu, uint64_t seed) {
                 k_wide);
 }
 
+void test_qsa_radix_tie_shortcircuit_deterministic(const GpuContext& gpu) {
+    constexpr int k_n_blocks = 32768;
+    constexpr int k_top = 512;
+    constexpr int k_m = 1;
+    constexpr int k_ratio = 1;
+
+    auto run_case = [&](const char* tag, const std::vector<uint8_t>& pool_fp8,
+                        const std::vector<uint16_t>& q_bf16, const std::vector<uint16_t>& qw_bf16,
+                        const std::vector<int32_t>& expected_sorted, bool use_single_cta,
+                        bool sort_output) {
+        DeviceArray<uint8_t> d_pool(pool_fp8);
+        DeviceArray<uint16_t> d_q(q_bf16);
+        DeviceArray<uint16_t> d_qw(qw_bf16);
+        const std::size_t score_b =
+            static_cast<std::size_t>(k_m) * static_cast<std::size_t>(k_n_blocks) * sizeof(float);
+        const std::size_t ws_b =
+            use_single_cta ? score_b : attn::qsa_index_select_scratch_bytes(k_m, k_n_blocks);
+        DeviceArray<uint8_t> d_ws(ws_b);
+        DeviceArray<int32_t> d_sel(k_m * k_top), d_cnt(k_m);
+
+        attn::QsaIndexSelect sel{};
+        sel.q_idx = d_q.get();
+        sel.k_pool_fp8 = d_pool.get();
+        sel.m = k_m;
+        sel.q_heads = 1;
+        sel.head_dim = k_qsa_d;
+        sel.compress_ratio = k_ratio;
+        sel.budget_tokens = k_top * k_ratio;
+        sel.pos0 = k_n_blocks - 1;
+        sel.max_blocks = k_n_blocks;
+        sel.scratch = d_ws.get();
+        sel.scratch_bytes = ws_b;
+        sel.selected_blocks = d_sel.get();
+        sel.selected_counts = d_cnt.get();
+        sel.sort_output = sort_output;
+        sel.q_weights_bf16 = d_qw.get();
+        sel.score_scale = 1.0f;
+        attn::qsa_index_select(sel, gpu.stream.get());
+        gpu.sync();
+
+        const auto got_cnt = d_cnt.download();
+        const auto got_sel = d_sel.download();
+        SEPPIA_TEST_EQ(got_cnt[0], k_top);
+        if (sort_output) {
+            for (int i = 0; i < k_top; ++i) SEPPIA_TEST_EQ(got_sel[i], expected_sorted[i]);
+        } else {
+            std::vector<int32_t> exp_asc = expected_sorted;
+            std::sort(exp_asc.begin(), exp_asc.end());
+            for (int i = 0; i < k_top; ++i) SEPPIA_TEST_EQ(got_sel[i], exp_asc[i]);
+        }
+        std::printf("  qsa_radix_tie[%s] single=%d sort=%d: PASS\n", tag, int(use_single_cta),
+                    int(sort_output));
+    };
+
+    const std::vector<uint16_t> q_unit = [&] {
+        std::vector<uint16_t> q(k_qsa_d, 0u);
+        q[0] = f32_to_bf16(1.0f);
+        return q;
+    }();
+    const std::vector<uint16_t> qw_one{f32_to_bf16(1.0f)};
+    const std::vector<uint16_t> qw_neg_one{f32_to_bf16(-1.0f)};
+    const std::vector<uint16_t> qw_neg_inf{uint16_t{0xFF80u}};
+
+    std::vector<int32_t> first_k(k_top);
+    std::iota(first_k.begin(), first_k.end(), 0);
+
+    for (bool single_cta : {true, false}) {
+        for (bool sort_out : {true, false}) {
+            {
+                std::vector<uint8_t> p(static_cast<std::size_t>(k_n_blocks) * k_qsa_d, 0u);
+                run_case("all_pos_zero", p, q_unit, qw_one, first_k, single_cta, sort_out);
+                run_case("all_neg_zero", p, q_unit, qw_neg_one, first_k, single_cta, sort_out);
+            }
+            {
+                std::vector<uint8_t> p(static_cast<std::size_t>(k_n_blocks) * k_qsa_d, 0u);
+                const uint8_t e15 = f32_to_e4m3(1.5f);
+                for (int b = 0; b < k_n_blocks; ++b) {
+                    p[static_cast<std::size_t>(b) * k_qsa_d] = e15;
+                }
+                run_case("all_1p5", p, q_unit, qw_one, first_k, single_cta, sort_out);
+                run_case("all_neg_inf", p, q_unit, qw_neg_inf, first_k, single_cta, sort_out);
+            }
+            {
+                std::vector<uint8_t> p(static_cast<std::size_t>(k_n_blocks) * k_qsa_d, 0u);
+                for (int b = 0; b < k_n_blocks; ++b) {
+                    p[static_cast<std::size_t>(b) * k_qsa_d] = uint8_t{0x7Fu};
+                }
+                run_case("all_nan", p, q_unit, qw_one, first_k, single_cta, sort_out);
+            }
+        }
+    }
+
+    {
+        std::vector<uint8_t> p(static_cast<std::size_t>(k_n_blocks) * k_qsa_d, 0u);
+        const uint8_t e15 = f32_to_e4m3(1.5f);
+        for (int b = 0; b < k_n_blocks; ++b) {
+            p[static_cast<std::size_t>(b) * k_qsa_d] = (b < 1000) ? uint8_t{0x7Fu} : e15;
+        }
+        std::vector<int32_t> exp(k_top);
+        std::iota(exp.begin(), exp.end(), 1000);
+        for (bool single_cta : {true, false}) {
+            run_case("mixed_nan", p, q_unit, qw_one, exp, single_cta, true);
+        }
+    }
+
+    for (int eq_cnt : {1023, 1024, 1025}) {
+        std::vector<uint8_t> p(static_cast<std::size_t>(k_n_blocks) * k_qsa_d, 0u);
+        const uint8_t e4 = f32_to_e4m3(4.0f);
+        const uint8_t e2 = f32_to_e4m3(2.0f);
+        const uint8_t e05 = f32_to_e4m3(0.5f);
+        const int n_gt = 300;
+        for (int b = 0; b < k_n_blocks; ++b) {
+            uint8_t enc = e05;
+            if (b >= 20000 && b < 20000 + n_gt) enc = e4;
+            else if (b >= 5000 && b < 5000 + eq_cnt) enc = e2;
+            p[static_cast<std::size_t>(b) * k_qsa_d] = enc;
+        }
+        std::vector<int32_t> exp;
+        exp.reserve(k_top);
+        for (int i = 0; i < n_gt; ++i) exp.push_back(20000 + i);
+        for (int i = 0; i < k_top - n_gt; ++i) exp.push_back(5000 + i);
+        const std::string tag = "boundary_eq_" + std::to_string(eq_cnt);
+        for (bool single_cta : {true, false}) {
+            run_case(tag.c_str(), p, q_unit, qw_one, exp, single_cta, true);
+        }
+    }
+
+    for (int shift_case = 0; shift_case < 2; ++shift_case) {
+        std::vector<uint16_t> q_fine(k_qsa_d, 0u);
+        q_fine[0] = f32_to_bf16(1.0f);
+        q_fine[1] = f32_to_bf16(shift_case == 0 ? 0.00390625f : 0.03125f);
+        const uint8_t e4 = f32_to_e4m3(4.0f);
+        const uint8_t e1 = f32_to_e4m3(1.0f);
+        const uint8_t e_eps = f32_to_e4m3(0.015625f);
+        std::vector<uint8_t> p(static_cast<std::size_t>(k_n_blocks) * k_qsa_d, 0u);
+        const int n_gt = 300;
+        const int n_hi_in_bin = 200;
+        for (int b = 0; b < k_n_blocks; ++b) {
+            if (b >= 25000 && b < 25000 + n_gt) {
+                p[static_cast<std::size_t>(b) * k_qsa_d] = e4;
+            } else if (b >= 30000 && b < 30000 + n_hi_in_bin) {
+                p[static_cast<std::size_t>(b) * k_qsa_d] = e1;
+                p[static_cast<std::size_t>(b) * k_qsa_d + 1] = e_eps;
+            } else {
+                p[static_cast<std::size_t>(b) * k_qsa_d] = e1;
+            }
+        }
+        std::vector<int32_t> exp;
+        exp.reserve(k_top);
+        for (int i = 0; i < n_gt; ++i) exp.push_back(25000 + i);
+        for (int i = 0; i < n_hi_in_bin; ++i) exp.push_back(30000 + i);
+        for (int i = 0; i < k_top - n_gt - n_hi_in_bin; ++i) exp.push_back(i);
+        const char* tag = (shift_case == 0) ? "same_bin12_low10_diff" : "same_bin12_mid10_diff";
+        for (bool single_cta : {true, false}) {
+            run_case(tag, p, q_fine, qw_one, exp, single_cta, true);
+        }
+    }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -2522,6 +2681,7 @@ int main(int argc, char** argv) {
         std::printf("L0 kernels_gqa_qsa (head_dim=%d q=%d kv=%d fast=%d)\n", k_d, k_hq, k_hkv,
                     int(fast));
         test_gqa_prefill_sparse_i8tc_vs_fp64_oracle(gpu, fast);
+        test_qsa_radix_tie_shortcircuit_deterministic(gpu);
         if (fast) return;
 
         struct DenseCase { kv::Format fmt; int ctx, m; bool gate, inter, pos_dev; uint64_t seed; };

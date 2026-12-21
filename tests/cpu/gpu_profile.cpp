@@ -64,6 +64,7 @@ seppia::gpu::Facts make_5090(bool sm120a) {
     f.cuda_driver_version = 12080;
     f.has_fp8 = true;
     f.has_clusters = false;
+    f.max_cluster_size = 8;
     f.has_pdl = true;
     f.has_l2_evict_first = true;
     f.has_coop_launch = true;
@@ -83,6 +84,11 @@ int main() {
     const Facts f4090 = make_4090();
     const Facts f5090 = make_5090(true);
     const Facts f5090_no120a = make_5090(false);
+    SEPPIA_TEST_EQ(Facts{}.max_cluster_size, 1);
+    SEPPIA_TEST_EQ(f3090.max_cluster_size, 1);
+    SEPPIA_TEST_EQ(f4090.max_cluster_size, 1);
+    SEPPIA_TEST_EQ(f5090.max_cluster_size, 8);
+    SEPPIA_TEST_CHECK(!f5090.has_clusters);
 
     SEPPIA_TEST_CHECK(is_supported(kv::Format::fp8, f3090));
     SEPPIA_TEST_CHECK(!is_supported(weights::DenseFormat::fp8, f3090));
@@ -396,9 +402,50 @@ int main() {
                                               "unsupported on this GPU/driver");
                         }
                         SEPPIA_TEST_EQ(cf.has_graph_conditionals, rt >= 12080 && drv >= 12080);
+                        SEPPIA_TEST_EQ(cf.max_cluster_size, maj >= 9 ? 16 : 1);
+                        SEPPIA_TEST_EQ(cf.has_clusters, maj >= 9);
                     }
                 }
             }
+        }
+
+        {
+            Facts cf{};
+            compute_facts_flags(cf, FactsFlagInput{
+                                        .cc_major = 12,
+                                        .cc_minor = 0,
+                                        .has_cluster_attr = true,
+                                        .max_potential_cluster_size = 8,
+                                    });
+            SEPPIA_TEST_EQ(cf.max_cluster_size, 8);
+            SEPPIA_TEST_CHECK(!cf.has_clusters);
+
+            compute_facts_flags(cf, FactsFlagInput{
+                                        .cc_major = 12,
+                                        .cc_minor = 0,
+                                        .has_cluster_attr = true,
+                                        .max_potential_cluster_size = 0,
+                                    });
+            SEPPIA_TEST_EQ(cf.max_cluster_size, 1);
+            SEPPIA_TEST_CHECK(!cf.has_clusters);
+
+            compute_facts_flags(cf, FactsFlagInput{
+                                        .cc_major = 12,
+                                        .cc_minor = 0,
+                                        .has_cluster_attr = false,
+                                        .max_potential_cluster_size = 16,
+                                    });
+            SEPPIA_TEST_EQ(cf.max_cluster_size, 1);
+            SEPPIA_TEST_CHECK(!cf.has_clusters);
+
+            compute_facts_flags(cf, FactsFlagInput{
+                                        .cc_major = 8,
+                                        .cc_minor = 9,
+                                        .has_cluster_attr = true,
+                                        .max_potential_cluster_size = 16,
+                                    });
+            SEPPIA_TEST_EQ(cf.max_cluster_size, 1);
+            SEPPIA_TEST_CHECK(!cf.has_clusters);
         }
     }
 

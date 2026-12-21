@@ -948,7 +948,7 @@ void test_gdp_prefill_exact_fp32_parity(bool fast_mode, Stream stream) {
         auto d_a = upload(a_w);
         auto d_b = upload(b_w);
         auto d_na = upload(na_w);
-        auto d_dt = upload(dt_w);
+        auto d_dt_w = upload(dt_w);
         auto d_st_r = upload(st_w);
         auto d_st_g = upload(st_w);
         cuda::DeviceBuffer d_out_r(static_cast<std::size_t>(w_tok) * w_out * sizeof(uint16_t));
@@ -958,11 +958,11 @@ void test_gdp_prefill_exact_fp32_parity(bool fast_mode, Stream stream) {
 
         knc::gdp_decode(d_qkv.data(), d_a.data(), d_b.data(),
                         static_cast<const float*>(d_na.data()),
-                        static_cast<const float*>(d_dt.data()), static_cast<float*>(d_st_r.data()),
+                        static_cast<const float*>(d_dt_w.data()), static_cast<float*>(d_st_r.data()),
                         d_out_r.data(), w_tok, sh_wide, true, nullptr, stream);
         knc::gdp_prefill_wy(d_qkv.data(), d_a.data(), d_b.data(),
                             static_cast<const float*>(d_na.data()),
-                            static_cast<const float*>(d_dt.data()),
+                            static_cast<const float*>(d_dt_w.data()),
                             static_cast<float*>(d_st_g.data()), d_out_g.data(), w_tok, sh_wide,
                             d_ws.data(), d_ws.bytes(), stream);
         CUDA_CHECK(cudaStreamSynchronize(static_cast<cudaStream_t>(stream)));
@@ -1317,6 +1317,467 @@ void bench_gdp_prefill_and_decode(Stream stream) {
     CUDA_CHECK(cudaEventDestroy(ev1));
 }
 
+int bf16_ulp_dist(uint16_t a, uint16_t b) noexcept {
+    if (a == b) return 0;
+    const auto to_ord = [](uint16_t u) -> int32_t {
+        return (u & 0x8000u) ? -static_cast<int32_t>(u & 0x7FFFu) : static_cast<int32_t>(u);
+    };
+    return std::abs(to_ord(a) - to_ord(b));
+}
+
+void test_wide_residual_c4_cluster_and_graph(const GpuContext& gpu) {
+    Rng rng(3101);
+    const Stream stream = gpu.stream.get();
+    const bool enable_pdl = gpu.facts.has_pdl;
+    const bool expect_cluster_hw = (gpu.facts.cc() >= 90 && gpu.facts.max_cluster_size >= 4);
+
+    struct Cell {
+        const char* tag;
+        int dim;
+        int tokens;
+        bool has_write;
+        bool dual_out;
+        bool emit_q8;
+        bool has_tap;
+        bool with_extra;
+        bool with_steer;
+        bool req_cluster;
+    };
+
+    const Cell cells[] = {
+        {"c4_t1_rw_single", 3072, 1, true, false, false, false, true, true, true},
+        {"c4_t1_rw_dual", 3072, 1, true, true, false, false, true, true, true},
+        {"c4_t4_rw_dual", 3072, 4, true, true, false, false, true, false, true},
+        {"c4_t8_rw_single", 3072, 8, true, false, false, false, false, true, true},
+        {"c4_t1_ro_single", 3072, 1, false, false, false, false, false, false, true},
+        {"c4_t4_ro_dual", 3072, 4, false, true, false, false, false, false, true},
+        {"fb_t9_rw_dual", 3072, 9, true, true, false, false, true, true, true},
+        {"fb_q8_rw_dual", 3072, 4, true, true, true, false, true, false, true},
+        {"fb_tap_rw_single", 3072, 4, true, false, false, true, false, true, true},
+        {"fb_dim256_rw_dual", 256, 4, true, true, false, false, true, true, true},
+    };
+
+    auto expect_supported = [](const gpu::Facts& facts, const Cell& c) -> bool {
+        return facts.cc() >= 90 && facts.max_cluster_size >= 4 && c.req_cluster && c.dim == 3072 &&
+               c.tokens <= 8 && !c.emit_q8 && !c.has_tap;
+    };
+
+    for (const Cell& c : cells) {
+        const bool exp_c4 = expect_supported(gpu.facts, c);
+        SEPPIA_TEST_EQ(exp_c4, (expect_cluster_hw && c.req_cluster && c.dim == 3072 &&
+                                c.tokens <= 8 && !c.emit_q8 && !c.has_tap));
+
+        const std::size_t td = static_cast<std::size_t>(c.tokens) * static_cast<std::size_t>(c.dim);
+        std::vector<float> emb_f(td), upd_f(td), ext_f(td), norm0_w(static_cast<std::size_t>(c.dim)),
+            norm1_w(static_cast<std::size_t>(c.dim)), steer_f(static_cast<std::size_t>(c.dim));
+        for (float& v : emb_f) v = static_cast<float>(0.5 * rng.normal());
+        for (float& v : upd_f) v = static_cast<float>(0.3 * rng.normal());
+        for (float& v : ext_f) v = static_cast<float>(0.2 * rng.normal());
+        for (float& v : norm0_w) v = 0.85f + static_cast<float>(0.2 * rng.normal());
+        for (float& v : norm1_w) v = 1.05f + static_cast<float>(0.2 * rng.normal());
+        for (float& v : steer_f) v = static_cast<float>(0.15 * rng.normal());
+
+        const auto emb_b = to_bf16_vec(emb_f);
+        const auto upd_b = to_bf16_vec(upd_f);
+        const auto ext_b = to_bf16_vec(ext_f);
+        const std::array<float, 3> mix_w{0.91f, 0.87f, 1.04f};
+        const std::array<float, 3> write_w{0.45f, -0.35f, 0.72f};
+        const std::array<float, 3> read0_w{0.52f, 0.31f, 0.17f};
+        const std::array<float, 3> read1_w{0.15f, 0.65f, 0.20f};
+
+        auto d_emb = upload(emb_b);
+        auto d_upd = upload(upd_b);
+        auto d_ext = upload(ext_b);
+        auto d_mw = upload(std::vector<float>(mix_w.begin(), mix_w.end()));
+        auto d_ww = upload(std::vector<float>(write_w.begin(), write_w.end()));
+        auto d_r0 = upload(std::vector<float>(read0_w.begin(), read0_w.end()));
+        auto d_r1 = upload(std::vector<float>(read1_w.begin(), read1_w.end()));
+        auto d_n0 = upload(norm0_w);
+        auto d_n1 = upload(norm1_w);
+        auto d_steer = upload(steer_f);
+
+        const std::size_t st_elems = static_cast<std::size_t>(c.tokens) * 3u * c.dim;
+        cuda::DeviceBuffer d_st_eager(st_elems * sizeof(float));
+        cuda::DeviceBuffer d_st_graph(st_elems * sizeof(float));
+        cuda::DeviceBuffer d_o0_eager(td * sizeof(uint16_t));
+        cuda::DeviceBuffer d_o1_eager(td * sizeof(uint16_t));
+        cuda::DeviceBuffer d_o0_graph(td * sizeof(uint16_t));
+        cuda::DeviceBuffer d_o1_graph(td * sizeof(uint16_t));
+        cuda::DeviceBuffer d_tap_eager(td * sizeof(uint16_t));
+        cuda::DeviceBuffer d_tap_graph(td * sizeof(uint16_t));
+        const std::size_t q8_b = kernels::dense::q8_1_scratch_bytes(c.tokens, c.dim);
+        cuda::DeviceBuffer d_q8_eager(std::max<std::size_t>(q8_b, 256u));
+        cuda::DeviceBuffer d_q8_graph(std::max<std::size_t>(q8_b, 256u));
+        const kernels::dense::Q8Scratch q8_e =
+            kernels::dense::bind_q8_1_scratch(d_q8_eager.data(), q8_b, c.tokens, c.dim);
+        const kernels::dense::Q8Scratch q8_g =
+            kernels::dense::bind_q8_1_scratch(d_q8_graph.data(), q8_b, c.tokens, c.dim);
+
+        auto invoke = [&](float* st_p, void* o0_p, void* o1_p, void* tap_p,
+                          const kernels::dense::Q8Scratch& q8_s) {
+            knc::wide_res_init(d_emb.data(), st_p, c.tokens, c.dim, stream);
+            const knc::WideResOutSpec o0{
+                .read_w3 = static_cast<const float*>(d_r0.data()),
+                .norm_w = static_cast<const float*>(d_n0.data()),
+                .out_bf16 = o0_p,
+                .q8_qs = c.emit_q8 ? q8_s.qs : nullptr,
+                .q8_ds = c.emit_q8 ? q8_s.ds : nullptr,
+                .q8_needs_sum = c.emit_q8,
+                .tap_bf16 = c.has_tap ? tap_p : nullptr,
+                .tap_stride_elems = c.has_tap ? c.dim : 0,
+            };
+            const knc::WideResOutSpec o1{
+                .read_w3 = static_cast<const float*>(d_r1.data()),
+                .norm_w = static_cast<const float*>(d_n1.data()),
+                .out_bf16 = o1_p,
+            };
+            if (c.has_write) {
+                knc::wide_res_write_mix_read_norm(
+                    st_p, static_cast<const float*>(d_mw.data()),
+                    static_cast<const float*>(d_ww.data()), d_upd.data(),
+                    c.with_extra ? d_ext.data() : nullptr,
+                    c.with_steer ? static_cast<const float*>(d_steer.data()) : nullptr, o0,
+                    c.dual_out ? &o1 : nullptr, c.tokens, c.dim, 1e-5f, stream, enable_pdl,
+                    c.req_cluster);
+            } else if (c.dual_out) {
+                knc::wide_res_read_norm_dual(st_p, o0, o1, c.tokens, c.dim, 1e-5f, stream,
+                                             enable_pdl, c.req_cluster);
+            } else {
+                knc::wide_res_read_norm(st_p, o0.read_w3, o0.norm_w, o0.out_bf16, c.tokens, c.dim,
+                                        1e-5f, stream, o0.q8_qs, o0.q8_ds, o0.q8_needs_sum,
+                                        enable_pdl, c.req_cluster);
+            }
+        };
+
+        invoke(static_cast<float*>(d_st_eager.data()), d_o0_eager.data(), d_o1_eager.data(),
+               d_tap_eager.data(), q8_e);
+        CUDA_CHECK(cudaStreamSynchronize(static_cast<cudaStream_t>(stream)));
+
+        cuda::Graph graph;
+        graph.capture(static_cast<cudaStream_t>(stream), [&] {
+            invoke(static_cast<float*>(d_st_graph.data()), d_o0_graph.data(), d_o1_graph.data(),
+                   d_tap_graph.data(), q8_g);
+        });
+        graph.instantiate(static_cast<cudaStream_t>(stream));
+        graph.launch(static_cast<cudaStream_t>(stream));
+        CUDA_CHECK(cudaStreamSynchronize(static_cast<cudaStream_t>(stream)));
+
+        const auto st_e = download<float>(d_st_eager, st_elems);
+        const auto st_g = download<float>(d_st_graph, st_elems);
+        const auto o0_e = download<uint16_t>(d_o0_eager, td);
+        const auto o0_g = download<uint16_t>(d_o0_graph, td);
+        SEPPIA_TEST_CHECK(st_e == st_g);
+        SEPPIA_TEST_CHECK(o0_e == o0_g);
+        if (c.dual_out) {
+            SEPPIA_TEST_CHECK(download<uint16_t>(d_o1_eager, td) ==
+                              download<uint16_t>(d_o1_graph, td));
+        }
+        if (c.has_tap) {
+            SEPPIA_TEST_CHECK(download<uint16_t>(d_tap_eager, td) ==
+                              download<uint16_t>(d_tap_graph, td));
+        }
+
+        const auto emb_q = from_bf16_vec(emb_b);
+        const auto upd_q = from_bf16_vec(upd_b);
+        const auto ext_q = from_bf16_vec(ext_b);
+        const auto o1_e = c.dual_out ? download<uint16_t>(d_o1_eager, td) : std::vector<uint16_t>{};
+        const auto tap_e =
+            c.has_tap ? download<uint16_t>(d_tap_eager, td) : std::vector<uint16_t>{};
+
+        double num0 = 0.0, den0 = 0.0, num1 = 0.0, den1 = 0.0;
+        int max_ulp0 = 0, max_ulp1 = 0;
+        for (int t = 0; t < c.tokens; ++t) {
+            std::vector<double> agg0(static_cast<std::size_t>(c.dim), 0.0);
+            std::vector<double> agg1(static_cast<std::size_t>(c.dim), 0.0);
+            double ss0 = 0.0, ss1 = 0.0;
+            for (int col = 0; col < c.dim; ++col) {
+                const std::size_t idx = static_cast<std::size_t>(t) * c.dim + col;
+                const double u =
+                    static_cast<double>(upd_q[idx]) +
+                    (c.with_extra ? static_cast<double>(ext_q[idx]) : 0.0) +
+                    (c.with_steer ? static_cast<double>(steer_f[static_cast<std::size_t>(col)])
+                                  : 0.0);
+                double a0 = 0.0, a1 = 0.0;
+                for (int s = 0; s < 3; ++s) {
+                    const double st_ref =
+                        c.has_write
+                            ? (mix_w[static_cast<std::size_t>(s)] * emb_q[idx] +
+                               write_w[static_cast<std::size_t>(s)] * u)
+                            : static_cast<double>(emb_q[idx]);
+                    const std::size_t soff =
+                        (static_cast<std::size_t>(t) * 3u + static_cast<std::size_t>(s)) * c.dim +
+                        col;
+                    SEPPIA_TEST_NEAR(st_e[soff], static_cast<float>(st_ref), 1e-4f);
+                    a0 += read0_w[static_cast<std::size_t>(s)] * st_ref;
+                    if (c.dual_out) a1 += read1_w[static_cast<std::size_t>(s)] * st_ref;
+                }
+                agg0[static_cast<std::size_t>(col)] = a0;
+                ss0 += a0 * a0;
+                if (c.has_tap) {
+                    const uint16_t ref_tap = seppia::f32_to_bf16(static_cast<float>(a0));
+                    SEPPIA_TEST_CHECK(bf16_ulp_dist(tap_e[idx], ref_tap) <= 1);
+                }
+                if (c.dual_out) {
+                    agg1[static_cast<std::size_t>(col)] = a1;
+                    ss1 += a1 * a1;
+                }
+            }
+            const double inv0 = 1.0 / std::sqrt(ss0 / static_cast<double>(c.dim) + 1e-5);
+            const double inv1 =
+                c.dual_out ? (1.0 / std::sqrt(ss1 / static_cast<double>(c.dim) + 1e-5)) : 0.0;
+            for (int col = 0; col < c.dim; ++col) {
+                const std::size_t idx = static_cast<std::size_t>(t) * c.dim + col;
+                const float r0 = static_cast<float>(agg0[static_cast<std::size_t>(col)] * inv0 *
+                                                    norm0_w[static_cast<std::size_t>(col)]);
+                const uint16_t r0_b = seppia::f32_to_bf16(r0);
+                const float r0_q = seppia::bf16_to_f32(r0_b);
+                const float g0 = seppia::bf16_to_f32(o0_e[idx]);
+                max_ulp0 = std::max(max_ulp0, bf16_ulp_dist(o0_e[idx], r0_b));
+                num0 += static_cast<double>(g0 - r0_q) * static_cast<double>(g0 - r0_q);
+                den0 += static_cast<double>(r0_q) * static_cast<double>(r0_q);
+                if (c.dual_out) {
+                    const float r1 = static_cast<float>(agg1[static_cast<std::size_t>(col)] * inv1 *
+                                                        norm1_w[static_cast<std::size_t>(col)]);
+                    const uint16_t r1_b = seppia::f32_to_bf16(r1);
+                    const float r1_q = seppia::bf16_to_f32(r1_b);
+                    const float g1 = seppia::bf16_to_f32(o1_e[idx]);
+                    max_ulp1 = std::max(max_ulp1, bf16_ulp_dist(o1_e[idx], r1_b));
+                    num1 += static_cast<double>(g1 - r1_q) * static_cast<double>(g1 - r1_q);
+                    den1 += static_cast<double>(r1_q) * static_cast<double>(r1_q);
+                }
+            }
+        }
+        const double rel0 = den0 > 0.0 ? std::sqrt(num0 / den0) : 0.0;
+        const double rel1 = den1 > 0.0 ? std::sqrt(num1 / den1) : 0.0;
+        std::printf("  wide_res_c4[%s] dim=%d T=%d exp_c4=%d ulp0=%d rel0=%.2e ulp1=%d rel1=%.2e\n",
+                    c.tag, c.dim, c.tokens, int(exp_c4), max_ulp0, rel0, max_ulp1, rel1);
+        SEPPIA_TEST_CHECK(max_ulp0 <= 1);
+        SEPPIA_TEST_CHECK(rel0 <= 1e-4);
+        if (c.dual_out) {
+            SEPPIA_TEST_CHECK(max_ulp1 <= 1);
+            SEPPIA_TEST_CHECK(rel1 <= 1e-4);
+        }
+    }
+}
+
+void test_gdp_commit_fused_all_704_channels(Stream stream) {
+    Rng rng(3202);
+    const knc::GdpShape sh{
+        .heads = 4,
+        .qk_dim = 128,
+        .v_dim = 64,
+        .num_updates = 3,
+        .conv_k = 4,
+        .rms_eps = 1e-5f,
+        .decay_min = -4.0f,
+    };
+    const int num_layers = 4;
+    const int stash_rows = 8;
+    const int ch = sh.channels();
+    SEPPIA_TEST_EQ(ch, sh.heads * 704);
+
+    {
+        knc::GdpShape bad = sh;
+        bad.conv_k = 3;
+        kernels::TreeCommit dummy_tc{};
+        auto d_tc = upload(std::vector<kernels::TreeCommit>{dummy_tc});
+        knc::GdpCommitLayerDesc dummy_d{};
+        auto d_desc = upload(std::vector<knc::GdpCommitLayerDesc>{dummy_d});
+        SEPPIA_TEST_THROWS(
+            knc::gdp_commit_all_layers(static_cast<const knc::GdpCommitLayerDesc*>(d_desc.data()),
+                                       1, static_cast<const kernels::TreeCommit*>(d_tc.data()), bad,
+                                       stream),
+            std::runtime_error);
+        kernels::SlotInput dummy_slot{};
+        auto d_slot = upload(std::vector<kernels::SlotInput>{dummy_slot});
+        SEPPIA_TEST_THROWS(
+            knc::gdp_commit_slots_all_layers(
+                static_cast<const knc::GdpCommitLayerDesc*>(d_desc.data()), 1,
+                static_cast<const kernels::SlotInput*>(d_slot.data()), nullptr, nullptr, 1, bad,
+                stream),
+            std::runtime_error);
+    }
+
+    const std::array<std::pair<int, std::array<int16_t, 6>>, 5> cases{{
+        {0, {0, 0, 0, 0, 0, 0}},
+        {1, {5, 0, 0, 0, 0, 0}},
+        {2, {2, 7, 0, 0, 0, 0}},
+        {4, {0, 2, 5, 7, 0, 0}},
+        {6, {0, 2, 5, 7, 1, 4}},
+    }};
+
+    for (const auto& [cnt, path] : cases) {
+        std::vector<std::vector<uint16_t>> cin_h(num_layers);
+        std::vector<std::vector<uint16_t>> a_h(num_layers);
+        std::vector<std::vector<uint16_t>> b_h(num_layers);
+        std::vector<std::vector<float>> neg_a_h(num_layers);
+        std::vector<std::vector<float>> dt_b_h(num_layers);
+        std::vector<std::vector<float>> cw_h(num_layers);
+        std::vector<std::vector<float>> cs_init(num_layers);
+        std::vector<std::vector<float>> rs_init(num_layers);
+
+        std::vector<cuda::DeviceBuffer> d_cin, d_a, d_b, d_na, d_dt, d_cw, d_cs, d_rs;
+        std::vector<knc::GdpCommitLayerDesc> descs(num_layers);
+
+        for (int l = 0; l < num_layers; ++l) {
+            std::vector<float> cf(static_cast<std::size_t>(stash_rows) * ch);
+            std::vector<float> af(static_cast<std::size_t>(stash_rows) * sh.heads);
+            std::vector<float> bf(static_cast<std::size_t>(stash_rows) * sh.num_updates * sh.heads);
+            for (float& v : cf) v = static_cast<float>(0.35 * rng.normal());
+            for (float& v : af) v = static_cast<float>(0.5 * rng.normal());
+            for (float& v : bf) v = static_cast<float>(0.5 * rng.normal());
+            cin_h[l] = to_bf16_vec(cf);
+            a_h[l] = to_bf16_vec(af);
+            b_h[l] = to_bf16_vec(bf);
+            neg_a_h[l].resize(static_cast<std::size_t>(sh.heads));
+            dt_b_h[l].resize(static_cast<std::size_t>(sh.heads));
+            for (float& v : neg_a_h[l]) v = -0.25f - std::fabs(static_cast<float>(0.2 * rng.normal()));
+            for (float& v : dt_b_h[l]) v = static_cast<float>(0.2 * rng.normal());
+            cw_h[l].resize(static_cast<std::size_t>(ch) * 4u);
+            for (float& v : cw_h[l]) v = static_cast<float>(0.25 * rng.normal());
+            cs_init[l].resize(static_cast<std::size_t>(3) * ch);
+            for (float& v : cs_init[l]) v = static_cast<float>(0.3 * rng.normal());
+            rs_init[l].resize(static_cast<std::size_t>(sh.heads) * sh.v_dim * sh.qk_dim);
+            for (float& v : rs_init[l]) v = static_cast<float>(0.15 * rng.normal());
+
+            d_cin.push_back(upload(cin_h[l]));
+            d_a.push_back(upload(a_h[l]));
+            d_b.push_back(upload(b_h[l]));
+            d_na.push_back(upload(neg_a_h[l]));
+            d_dt.push_back(upload(dt_b_h[l]));
+            d_cw.push_back(upload(cw_h[l]));
+            d_cs.push_back(upload(cs_init[l]));
+            d_rs.push_back(upload(rs_init[l]));
+
+            const bool use_cs = (l != 2);
+            const bool use_cw = (l == 0);
+            const bool use_rs = (l != 3);
+            descs[l] = knc::GdpCommitLayerDesc{
+                .a_stash = use_rs ? d_a[l].data() : nullptr,
+                .b_stash = use_rs ? d_b[l].data() : nullptr,
+                .conv_in_stash = d_cin[l].data(),
+                .conv_w = use_cw ? static_cast<const float*>(d_cw[l].data()) : nullptr,
+                .neg_exp_a = use_rs ? static_cast<const float*>(d_na[l].data()) : nullptr,
+                .dt_bias = use_rs ? static_cast<const float*>(d_dt[l].data()) : nullptr,
+                .conv_state = use_cs ? static_cast<float*>(d_cs[l].data()) : nullptr,
+                .rec_state = use_rs ? static_cast<float*>(d_rs[l].data()) : nullptr,
+                .a_stride = sh.heads,
+                .b_stride = sh.num_updates * sh.heads,
+            };
+        }
+
+        kernels::TreeCommit tc{};
+        tc.count = cnt;
+        for (int s = 0; s < cnt; ++s) tc.path[s] = path[static_cast<std::size_t>(s)];
+        auto d_tc = upload(std::vector<kernels::TreeCommit>{tc});
+        auto d_descs = upload(descs);
+
+        knc::gdp_commit_all_layers(static_cast<const knc::GdpCommitLayerDesc*>(d_descs.data()),
+                                   num_layers, static_cast<const kernels::TreeCommit*>(d_tc.data()),
+                                   sh, stream);
+        CUDA_CHECK(cudaStreamSynchronize(static_cast<cudaStream_t>(stream)));
+
+        for (int l = 0; l < num_layers; ++l) {
+            const bool use_cs = (l != 2);
+            const bool use_cw = (l == 0);
+            const bool use_rs = (l != 3);
+
+            std::vector<double> ref_cs(cs_init[l].begin(), cs_init[l].end());
+            std::vector<double> ref_rs(rs_init[l].begin(), rs_init[l].end());
+            const auto cin_f = from_bf16_vec(cin_h[l]);
+            const auto a_f = from_bf16_vec(a_h[l]);
+            const auto b_f = from_bf16_vec(b_h[l]);
+
+            for (int s = 0; s < cnt; ++s) {
+                const int row = static_cast<int>(path[static_cast<std::size_t>(s)]);
+                std::vector<double> step_qkv(static_cast<std::size_t>(ch));
+                for (int c = 0; c < ch; ++c) {
+                    const double x = cin_f[static_cast<std::size_t>(row) * ch + c];
+                    if (use_cs && use_cw) {
+                        const double acc =
+                            cw_h[l][static_cast<std::size_t>(c) * 4u + 0u] * ref_cs[c] +
+                            cw_h[l][static_cast<std::size_t>(c) * 4u + 1u] *
+                                ref_cs[static_cast<std::size_t>(ch) + c] +
+                            cw_h[l][static_cast<std::size_t>(c) * 4u + 2u] *
+                                ref_cs[2u * static_cast<std::size_t>(ch) + c] +
+                            cw_h[l][static_cast<std::size_t>(c) * 4u + 3u] * x;
+                        const double sv = acc / (1.0 + std::exp(-acc));
+                        step_qkv[static_cast<std::size_t>(c)] =
+                            seppia::bf16_to_f32(seppia::f32_to_bf16(static_cast<float>(sv)));
+                    } else {
+                        step_qkv[static_cast<std::size_t>(c)] = x;
+                    }
+                    if (use_cs) {
+                        ref_cs[c] = ref_cs[static_cast<std::size_t>(ch) + c];
+                        ref_cs[static_cast<std::size_t>(ch) + c] =
+                            ref_cs[2u * static_cast<std::size_t>(ch) + c];
+                        ref_cs[2u * static_cast<std::size_t>(ch) + c] = x;
+                    }
+                }
+                if (use_rs) {
+                    const std::size_t k_off_base = static_cast<std::size_t>(sh.heads) * sh.qk_dim;
+                    const std::size_t v_off_base =
+                        static_cast<std::size_t>(1 + sh.num_updates) * sh.heads * sh.qk_dim;
+                    for (int h = 0; h < sh.heads; ++h) {
+                        const double a_raw = a_f[static_cast<std::size_t>(row) * sh.heads + h];
+                        double g = static_cast<double>(neg_a_h[l][h]) *
+                                   static_cast<double>(
+                                       softplus_f(static_cast<float>(a_raw + dt_b_h[l][h])));
+                        if (sh.decay_min < 0.0f) g = std::min(std::max(g, double(sh.decay_min)), 0.0);
+                        const double dec = std::exp(g);
+                        for (int vr = 0; vr < sh.v_dim; ++vr) {
+                            const std::size_t rbase =
+                                (static_cast<std::size_t>(h) * sh.v_dim + vr) * sh.qk_dim;
+                            for (int d = 0; d < sh.qk_dim; ++d) ref_rs[rbase + d] *= dec;
+                        }
+                        for (int j = 0; j < sh.num_updates; ++j) {
+                            const std::size_t kb =
+                                k_off_base + static_cast<std::size_t>(j * sh.heads + h) * sh.qk_dim;
+                            double nsq = 0.0;
+                            for (int d = 0; d < sh.qk_dim; ++d) {
+                                nsq += step_qkv[kb + d] * step_qkv[kb + d];
+                            }
+                            const double inv = 1.0 / std::sqrt(nsq + 1e-6);
+                            const double beta = sigmoid_f(
+                                b_f[static_cast<std::size_t>(row) * sh.num_updates * sh.heads +
+                                    j * sh.heads + h]);
+                            const std::size_t vb =
+                                v_off_base + static_cast<std::size_t>(j * sh.heads + h) * sh.v_dim;
+                            for (int vr = 0; vr < sh.v_dim; ++vr) {
+                                const std::size_t rbase =
+                                    (static_cast<std::size_t>(h) * sh.v_dim + vr) * sh.qk_dim;
+                                double pred = 0.0;
+                                for (int d = 0; d < sh.qk_dim; ++d) {
+                                    pred += ref_rs[rbase + d] * (step_qkv[kb + d] * inv);
+                                }
+                                const double delta = beta * (step_qkv[vb + vr] - pred);
+                                for (int d = 0; d < sh.qk_dim; ++d) {
+                                    ref_rs[rbase + d] += delta * (step_qkv[kb + d] * inv);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            const auto got_cs = download<float>(d_cs[l], cs_init[l].size());
+            const auto got_rs = download<float>(d_rs[l], rs_init[l].size());
+            if (cnt == 0) {
+                SEPPIA_TEST_CHECK(got_cs == cs_init[l]);
+                SEPPIA_TEST_CHECK(got_rs == rs_init[l]);
+            } else {
+                for (std::size_t i = 0; i < ref_cs.size(); ++i) {
+                    SEPPIA_TEST_NEAR(got_cs[i], static_cast<float>(ref_cs[i]), 1e-5f);
+                }
+                for (std::size_t i = 0; i < ref_rs.size(); ++i) {
+                    SEPPIA_TEST_NEAR(got_rs[i], static_cast<float>(ref_rs[i]), 2e-3f);
+                }
+            }
+        }
+        std::printf("  gdp_commit_fused_704ch count=%d layers=%d: PASS\n", cnt, num_layers);
+    }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1334,7 +1795,9 @@ int main(int argc, char** argv) {
             return;
         }
         test_wide_residual_kernels(fast_mode, gpu.stream.get());
+        test_wide_residual_c4_cluster_and_graph(gpu);
         test_gdp_decode_prefill_and_commit(fast_mode, gpu.stream.get());
+        test_gdp_commit_fused_all_704_channels(gpu.stream.get());
         test_gdp_prefill_exact_fp32_parity(fast_mode, gpu.stream.get());
         test_aux_kernels(gpu.stream.get());
         test_nemochonk_dsa_indexer_2048(gpu, 447);
