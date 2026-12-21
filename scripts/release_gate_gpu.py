@@ -2254,7 +2254,11 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--bin", required=True, help="Path to seppia binary")
     ap.add_argument("--manifest", required=True, help="JSON mapping logical model slots to local paths")
     ap.add_argument("--tier", choices=("quick", "pr", "release"), default="release")
-    ap.add_argument("--allow-missing", action="store_true", help="Allow missing checkpoints (permitted in --tier quick only)")
+    ap.add_argument(
+        "--allow-missing",
+        action="store_true",
+        help="Allow missing checkpoints (permitted in --tier quick and --tier pr only)",
+    )
     ap.add_argument("--dry-run", action="store_true", help="Validate manifest/baseline and print plan without running GPU jobs")
     ap.add_argument("--tag", default="dev", help="Release tag label recorded in baseline/receipt JSON")
     ap.add_argument("--record-baseline", default=None, help="Write baseline JSON to PATH")

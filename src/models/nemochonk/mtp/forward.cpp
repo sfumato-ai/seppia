@@ -818,22 +818,11 @@ void MtpDrafter::emit_batch_propose(nn::Ctx& c, int exec_slots, int steps, bool 
     auto first_h = c.alloc<__nv_bfloat16>(exec_slots, dim);
     MtpBatchParams* bp = batch_staging_.device_params();
     if (!c.is_measuring()) {
-        hybrid_ops::mtp_gather_slot_hc(
-            reinterpret_cast<const __nv_bfloat16*>(slot_pool_.pending_h_table_dev()),
-            bp->in.pending_h_slots, exec_slots, dim, first_h.data, c.stream);
+        batch_staging_.gather_slot_hidden(slot_pool_, exec_slots, dim, first_h.data, c.stream);
     }
     for (int d = 0; d < steps; ++d) {
-        const int32_t* tok_ptr = nullptr;
-        if (d == 0) {
-            tok_ptr = bp->in.anchor_tokens;
-        } else {
-            if (!c.is_measuring()) {
-                hybrid_ops::mtp_gather_step_tokens(bp->out.draft_tokens, exec_slots,
-                                                   MtpBatchStaging::k_max_steps, d - 1,
-                                                   batch_staging_.step_tokens_dev(), c.stream);
-            }
-            tok_ptr = batch_staging_.step_tokens_dev();
-        }
+        const int32_t* tok_ptr =
+            c.is_measuring() ? nullptr : batch_staging_.prepare_step_tokens(exec_slots, d, c.stream);
         const __nv_bfloat16* h_in = (d == 0) ? first_h.data : dev_step_h_[d & 1];
         __nv_bfloat16* h_out = dev_step_h_[(d + 1) & 1];
         const bool step_pruned = (d == 0) ? use_pruned_d0 : use_pruned_d1;

@@ -54,7 +54,7 @@ MtpDrafter::MtpDrafter(Qwen35Runtime& rt, const draft::Settings& settings, int m
 }
 
 MtpDrafter::~MtpDrafter() noexcept {
-    batch_staging_.drain_in_flight(true);
+    batch_staging_.drain_teardown();
     if (tok_stage_in_flight_) {
         cuda::drain_teardown(tok_stage_done_);
         tok_stage_in_flight_ = false;
@@ -196,7 +196,7 @@ void MtpDrafter::allocate_kv_pool(int slot0_ctx, int slot_count, Stream stream) 
         return;
     }
 
-    batch_staging_.drain_in_flight(false);
+    batch_staging_.drain_in_flight();
     draft_graphs_.clear(stream);
 
     slot_pool_.init(spec, clamped_slots, std::numeric_limits<std::size_t>::max(), stream);
@@ -258,26 +258,12 @@ std::vector<ConstDeviceSpan> MtpDrafter::checkpoint_read_spans() const {
         static_cast<std::size_t>(rt_.config().hidden) * sizeof(__nv_bfloat16);
     std::vector<ConstDeviceSpan> spans;
     spans.push_back(ConstDeviceSpan{dev_ckpt_h_, row_bytes, 0, 1});
-    if (slot_pool_.initialized()) {
-        const MtpSlotView& s0 = slot_pool_.slot(0);
-        const MtpPlaneBytes& pl = slot_pool_.spec().slot0_planes;
-        if (s0.kv_k != nullptr && pl.k_bytes > 0) spans.push_back({s0.kv_k, pl.k_bytes, 0, 1});
-        if (s0.kv_v != nullptr && pl.v_bytes > 0) spans.push_back({s0.kv_v, pl.v_bytes, 0, 1});
-        if (s0.kv_aux != nullptr && pl.aux_bytes > 0) {
-            spans.push_back({s0.kv_aux, pl.aux_bytes, 0, 1});
-        }
-    }
+    slot_pool_.append_slot0_checkpoint_spans(spans);
     return spans;
 }
 
 std::vector<DeviceSpan> MtpDrafter::checkpoint_write_spans() {
-    const auto rd = checkpoint_read_spans();
-    std::vector<DeviceSpan> out;
-    out.reserve(rd.size());
-    for (const auto& sp : rd) {
-        out.push_back(DeviceSpan{const_cast<void*>(sp.ptr), sp.row_bytes, sp.stride_bytes, sp.rows});
-    }
-    return out;
+    return MtpSlotPool::to_write_spans(checkpoint_read_spans());
 }
 
 std::span<const int32_t> MtpDrafter::context_tokens() const noexcept { return ckpt_ctx_meta_; }

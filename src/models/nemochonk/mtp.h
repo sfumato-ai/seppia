@@ -158,7 +158,17 @@ class MtpDrafter final : public draft::Drafter {
     static_assert(sizeof(StepOutHost) == 8 && std::is_trivially_copyable_v<StepOutHost>);
     static constexpr int k_host_stage_slots = 16;
 
+    struct BatchHeads {
+        const weights::Dense* d0 = nullptr;
+        const weights::Dense* d1 = nullptr;
+        bool use_pruned_d0 = false;
+        bool use_pruned_d1 = false;
+        uint16_t flags = 0;
+    };
+
     MtpSlotPoolSpec make_pool_spec(int slot0_ctx) const noexcept;
+    BatchHeads select_batch_heads(int steps, bool greedy, bool sparse,
+                                  bool allow_128k_escalation, Stream stream);
     void bind_slot0_pointers() noexcept;
     void allocate_batch_scratch();
     HostStepSlot& next_host_stage() noexcept;

@@ -15,7 +15,17 @@ namespace seppia::models {
 
 inline constexpr int k_mtp_max_batch_slots = 16;
 inline constexpr int k_mtp_max_neural_slots = 32;
+inline constexpr int k_mtp_max_batch_observe_rows = 64;
 inline constexpr std::size_t k_mtp_pool_align_bytes = 256;
+
+inline draft::Proposal make_greedy_proposal(const int32_t* tokens_dev, int count) noexcept {
+    draft::Proposal p{};
+    p.mode = draft::Mode::greedy_only;
+    p.tokens_dev = tokens_dev;
+    p.max_tokens = count;
+    p.host_count = count;
+    return p;
+}
 
 enum class MtpGraphMode : uint8_t {
     advance_full = 0,

@@ -747,7 +747,7 @@ MtpDrafter::MtpDrafter(NemochonkRuntime& rt, const draft::Settings& settings, in
 }
 
 MtpDrafter::~MtpDrafter() noexcept {
-    batch_staging_.drain_in_flight(true);
+    batch_staging_.drain_teardown();
     if (batch_tok_in_flight_) {
         cuda::drain_teardown(batch_tok_done_);
         batch_tok_in_flight_ = false;

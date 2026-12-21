@@ -3,15 +3,18 @@
 #include "core/bump.h"
 #include "core/check.h"
 #include "core/cuda_check.h"
-#include "core/math.h"
 #include "core/perf.h"
+#include "models/common/hybrid.h"
+#include "models/common/spec/suffix.h"
 #include "models/common/weight_layout.h"
 
+#include <cuda_bf16.h>
 #include <cuda_runtime.h>
 
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <vector>
 
 namespace seppia::models {
@@ -26,6 +29,15 @@ std::size_t aligned_offset(Bump& bump, std::size_t bytes) noexcept {
 bool same_plane_bytes(const MtpPlaneBytes& a, const MtpPlaneBytes& b) noexcept {
     return a.k_bytes == b.k_bytes && a.v_bytes == b.v_bytes && a.aux_bytes == b.aux_bytes &&
            a.extra_plane_bytes == b.extra_plane_bytes;
+}
+
+int32_t maybe_sanitize(int32_t tok, int32_t placeholder_id) noexcept {
+    return placeholder_id >= 0 ? draft::sanitize_token_id(tok, placeholder_id) : tok;
+}
+
+int64_t slot_rope_delta(std::span<const int64_t> rope_pos_deltas, int32_t slot_id) noexcept {
+    if (slot_id < 0 || static_cast<std::size_t>(slot_id) >= rope_pos_deltas.size()) return 0;
+    return rope_pos_deltas[static_cast<std::size_t>(slot_id)];
 }
 
 }  // namespace
@@ -103,6 +115,16 @@ void MtpSlotPool::init(const MtpSlotPoolSpec& spec, int requested_slots,
             spec_.slot0_planes.aux_bytes / static_cast<std::size_t>(slot0_pages_));
         extra_plane_page_stride_bytes_ = static_cast<int64_t>(
             spec_.slot0_planes.extra_plane_bytes / static_cast<std::size_t>(slot0_pages_));
+
+        const auto ep = static_cast<std::size_t>(extra_slot_pages_);
+        SEPPIA_CHECK(spec_.extra_planes.k_bytes == ep * static_cast<std::size_t>(k_page_stride_bytes_) &&
+                         spec_.extra_planes.v_bytes ==
+                             ep * static_cast<std::size_t>(v_page_stride_bytes_) &&
+                         spec_.extra_planes.aux_bytes ==
+                             ep * static_cast<std::size_t>(aux_page_stride_bytes_) &&
+                         spec_.extra_planes.extra_plane_bytes ==
+                             ep * static_cast<std::size_t>(extra_plane_page_stride_bytes_),
+                     "MtpSlotPool::init: paged extra_planes must match extra_slot_pages * page_stride");
 
         const std::size_t total_k =
             static_cast<std::size_t>(total_pages) * static_cast<std::size_t>(k_page_stride_bytes_);
@@ -281,6 +303,30 @@ void MtpSlotPool::retain_slot_prefix(int32_t slot_id, int prefix_tokens,
     }
 }
 
+void MtpSlotPool::append_slot0_checkpoint_spans(std::vector<ConstDeviceSpan>& out) const {
+    if (!initialized_) return;
+    const MtpSlotView& s0 = slots_[0];
+    const MtpPlaneBytes& pl = spec_.slot0_planes;
+    if (s0.kv_k != nullptr && pl.k_bytes > 0) out.push_back(ConstDeviceSpan{s0.kv_k, pl.k_bytes, 0, 1});
+    if (s0.kv_v != nullptr && pl.v_bytes > 0) out.push_back(ConstDeviceSpan{s0.kv_v, pl.v_bytes, 0, 1});
+    if (s0.kv_aux != nullptr && pl.aux_bytes > 0) {
+        out.push_back(ConstDeviceSpan{s0.kv_aux, pl.aux_bytes, 0, 1});
+    }
+    if (s0.extra_plane != nullptr && pl.extra_plane_bytes > 0) {
+        out.push_back(ConstDeviceSpan{s0.extra_plane, pl.extra_plane_bytes, 0, 1});
+    }
+}
+
+std::vector<DeviceSpan> MtpSlotPool::to_write_spans(std::span<const ConstDeviceSpan> rd) {
+    std::vector<DeviceSpan> out;
+    out.reserve(rd.size());
+    for (const auto& sp : rd) {
+        out.push_back(
+            DeviceSpan{const_cast<void*>(sp.ptr), sp.row_bytes, sp.stride_bytes, sp.rows});
+    }
+    return out;
+}
+
 MtpBatchStaging::MtpBatchStaging(MtpBatchStaging&& other) noexcept
     : dev_arena_(std::move(other.dev_arena_)),
       dev_params_(std::exchange(other.dev_params_, nullptr)),
@@ -296,7 +342,7 @@ MtpBatchStaging::MtpBatchStaging(MtpBatchStaging&& other) noexcept
 
 MtpBatchStaging& MtpBatchStaging::operator=(MtpBatchStaging&& other) noexcept {
     if (this == &other) return *this;
-    drain_in_flight(true);
+    drain_teardown();
     dev_arena_ = std::move(other.dev_arena_);
     dev_params_ = std::exchange(other.dev_params_, nullptr);
     dev_step_tokens_ = std::exchange(other.dev_step_tokens_, nullptr);
@@ -333,30 +379,284 @@ void MtpBatchStaging::init(Stream stream) {
     }
     params_pinned_ =
         bpinned ? std::move(*bpinned) : cuda::PinnedHost::unpinned(sizeof(MtpBatchParams));
+    std::memset(params_pinned_.data(), 0, sizeof(MtpBatchParams));
 }
 
-void MtpBatchStaging::drain_in_flight(bool teardown) noexcept {
+void MtpBatchStaging::drain_in_flight() {
     if (h2d_in_flight_) {
-        if (h2d_done_) {
-            if (teardown) {
-                cuda::drain_teardown(h2d_done_);
-            } else {
-                cuda::sync_stage(h2d_done_);
-            }
-        }
+        if (h2d_done_) cuda::sync_stage(h2d_done_);
         h2d_in_flight_ = false;
     }
     if (draft_in_flight_) {
-        if (draft_done_) {
-            if (teardown) {
-                cuda::drain_teardown(draft_done_);
-            } else {
-                cuda::sync_download(draft_done_);
-            }
-        }
+        if (draft_done_) cuda::sync_download(draft_done_);
         draft_in_flight_ = false;
     }
     pending_slots_ = 0;
+}
+
+void MtpBatchStaging::drain_teardown() noexcept {
+    if (h2d_in_flight_) {
+        if (h2d_done_) cuda::drain_teardown(h2d_done_);
+        h2d_in_flight_ = false;
+    }
+    if (draft_in_flight_) {
+        if (draft_done_) cuda::drain_teardown(draft_done_);
+        draft_in_flight_ = false;
+    }
+    pending_slots_ = 0;
+}
+
+MtpBatchStaging::ObservePlan MtpBatchStaging::analyze_observe_slots(
+    std::span<const draft::ObserveSlot> slots, std::span<const int32_t> accepted_token_ids,
+    const MtpSlotPool& pool, int tap_row_stride_elems, int row_elems,
+    bool extra_can_batch) const noexcept {
+    ObservePlan out{};
+    if (!pool.initialized() || slots.empty()) return out;
+    const int n_slots = pool.slot_count();
+    bool can_batch = extra_can_batch && (tap_row_stride_elems == row_elems) &&
+                     (pool.kv_k_slab() != nullptr) && (pool.block_tables_dev() != nullptr);
+    for (const auto& sl : slots) {
+        if (sl.slot_id < 0 || sl.slot_id >= n_slots || sl.accepted_tokens <= 0) continue;
+        const auto off = static_cast<std::size_t>(sl.offset_rows);
+        const auto cnt = static_cast<std::size_t>(sl.accepted_tokens);
+        if (off + cnt > accepted_token_ids.size()) continue;
+        ++out.valid_slots;
+        const int keep_acc = sl.accepted_tokens - 1;
+        out.total_rows += keep_acc;
+        const MtpSlotView& st = pool.slot(sl.slot_id);
+        const int cell0 = sl.start_pos - 1;
+        if (cell0 < 0 || (keep_acc > 0 && st.window.remaining_from(cell0) < keep_acc)) {
+            can_batch = false;
+        }
+    }
+    out.can_batch = can_batch && (out.valid_slots >= 2) &&
+                    (out.total_rows <= k_mtp_max_batch_observe_rows) &&
+                    (out.valid_slots <= k_max_batch_slots);
+    return out;
+}
+
+int MtpBatchStaging::collect_warm_buckets(std::span<const int> slot_counts,
+                                          std::span<const int> base_buckets, int pool_slots,
+                                          std::span<int> out_buckets) noexcept {
+    int count = 0;
+    auto push_bucket = [&](int raw_slots) {
+        const int b = bucket_mtp_batch_slots(std::min(raw_slots, k_max_batch_slots));
+        if (b <= 1 || b > pool_slots) return;
+        for (int i = 0; i < count; ++i) {
+            if (out_buckets[static_cast<std::size_t>(i)] == b) return;
+        }
+        if (count < static_cast<int>(out_buckets.size())) {
+            out_buckets[static_cast<std::size_t>(count++)] = b;
+        }
+    };
+    for (int base_b : base_buckets) {
+        if (base_b <= pool_slots) push_bucket(base_b);
+    }
+    for (int s : slot_counts) {
+        if (s > 1 && s <= pool_slots) push_bucket(s);
+    }
+    return count;
+}
+
+bool MtpBatchStaging::has_warm_vram_headroom(std::size_t vram_floor_bytes,
+                                             const char* clamped_reason) noexcept {
+    constexpr std::size_t k_graph_warm_min_free_bytes = std::size_t{256} << 20;
+    const std::size_t stop_floor_bytes = std::max(vram_floor_bytes, k_graph_warm_min_free_bytes);
+    std::size_t free_bytes = 0;
+    std::size_t total_bytes = 0;
+    if (cudaMemGetInfo(&free_bytes, &total_bytes) != cudaSuccess) {
+        (void)cudaGetLastError();
+        return false;
+    }
+    if (free_bytes < stop_floor_bytes) {
+        perf::state().note("graph_warm_clamped", clamped_reason);
+        return false;
+    }
+    return true;
+}
+
+void MtpBatchStaging::stage_warm_inputs_and_upload(int exec_slots, int steps, Stream stream) {
+    drain_in_flight();
+    MtpBatchDeviceInputs& hin = host_params()->in;
+    hin = {};
+    hin.active_slots = exec_slots;
+    hin.exec_slots = exec_slots;
+    hin.steps = steps;
+    for (int b = 0; b < exec_slots; ++b) {
+        hin.anchor_tokens[b] = 0;
+        hin.pending_h_slots[b] = b;
+        hin.slot_rope_pos_offset[b] = 0;
+        hin.top_k[b] = 0;
+        hin.temperature[b] = 0.0f;
+        hin.top_p[b] = 1.0f;
+        hin.seed[b] = 0;
+        for (int j = 0; j < steps; ++j) {
+            hin.step_slots[j][b] = kernels::SlotInput{
+                .slot_id = b, .seq_tokens = j, .draft_tokens = 0, .offset_rows = b};
+        }
+    }
+    CUDA_CHECK(cudaMemcpyAsync(&dev_params_->in, &hin, sizeof(MtpBatchDeviceInputs),
+                               cudaMemcpyHostToDevice, static_cast<cudaStream_t>(stream)));
+}
+
+void MtpBatchStaging::clear_device_params(Stream stream) {
+    CUDA_CHECK(cudaMemsetAsync(dev_params_, 0, sizeof(MtpBatchParams),
+                               static_cast<cudaStream_t>(stream)));
+    cuda::sync_setup(stream);
+}
+
+int MtpBatchStaging::stage_propose_inputs(std::span<const draft::ProposeSlot> slots,
+                                          const FilteredBatch& batch, const MtpSlotPool& pool,
+                                          std::span<const int64_t> rope_pos_deltas,
+                                          int32_t sanitize_placeholder_id, Stream stream) {
+    MtpBatchDeviceInputs& hin = host_params()->in;
+    hin = {};
+    hin.active_slots = batch.active_count;
+    hin.exec_slots = batch.exec_slots;
+    hin.steps = batch.max_effective_steps;
+
+    int max_end_cell = 0;
+    for (int bi = 0; bi < batch.active_count; ++bi) {
+        const int req_idx = batch.request_indices[static_cast<std::size_t>(bi)];
+        const draft::ProposeSlot& req = slots[static_cast<std::size_t>(req_idx)];
+        const int abs_pos0 = req.token_pos - 1;
+        const MtpSlotView& st = pool.slot(req.slot_id);
+        const int steps_i = batch.effective_steps[static_cast<std::size_t>(bi)];
+
+        hin.anchor_tokens[bi] = maybe_sanitize(req.anchor_token_id, sanitize_placeholder_id);
+        hin.pending_h_slots[bi] = req.slot_id;
+        hin.slot_rope_pos_offset[req.slot_id] =
+            static_cast<int64_t>(st.window.pos_base) + slot_rope_delta(rope_pos_deltas, req.slot_id);
+        hin.top_k[bi] = req.top_k;
+        hin.temperature[bi] = req.temperature;
+        hin.top_p[bi] = req.top_p;
+        hin.seed[bi] = req.rng_seed + req.rng_counter;
+        for (int j = 0; j < batch.max_effective_steps; ++j) {
+            if (j < steps_i) {
+                const int cell = st.window.cell_of(abs_pos0 + j);
+                max_end_cell = std::max(max_end_cell, cell + 1);
+                hin.step_slots[j][bi] = kernels::SlotInput{
+                    .slot_id = req.slot_id,
+                    .seq_tokens = cell,
+                    .draft_tokens = 0,
+                    .offset_rows = bi};
+            } else {
+                hin.step_slots[j][bi] = kernels::SlotInput{
+                    .slot_id = -1, .seq_tokens = 0, .draft_tokens = 0, .offset_rows = -1};
+            }
+        }
+    }
+    for (int bi = batch.active_count; bi < batch.exec_slots; ++bi) {
+        hin.anchor_tokens[bi] = 0;
+        hin.pending_h_slots[bi] = -1;
+        hin.top_k[bi] = 0;
+        hin.temperature[bi] = 0.0f;
+        hin.top_p[bi] = 1.0f;
+        hin.seed[bi] = 0;
+        for (int j = 0; j < batch.max_effective_steps; ++j) {
+            hin.step_slots[j][bi] = kernels::SlotInput{
+                .slot_id = -1, .seq_tokens = 0, .draft_tokens = 0, .offset_rows = -1};
+        }
+    }
+
+    upload_inputs(stream);
+    return max_end_cell;
+}
+
+int MtpBatchStaging::stage_observe_batch(std::span<const draft::ObserveSlot> slots,
+                                         std::span<const int32_t> accepted_token_ids,
+                                         const uint16_t* taps_bf16_dev, int row_elems,
+                                         MtpSlotPool& pool,
+                                         std::span<const int64_t> rope_pos_deltas,
+                                         int32_t sanitize_placeholder_id, void* h_in_bf16_dev,
+                                         int32_t* host_toks_out, Stream stream,
+                                         bool* out_touched_slot0) {
+    const int n_slots = pool.slot_count();
+    auto s = static_cast<cudaStream_t>(stream);
+    const std::size_t row_bytes = static_cast<std::size_t>(row_elems) * sizeof(uint16_t);
+    auto* h_in_u16 = static_cast<uint16_t*>(h_in_bf16_dev);
+    const bool has_kv_rows = (h_in_u16 != nullptr && host_toks_out != nullptr);
+    if (out_touched_slot0 != nullptr) *out_touched_slot0 = false;
+
+    MtpBatchDeviceInputs& hin = host_params()->in;
+    if (has_kv_rows) {
+        std::fill_n(hin.slot_rope_pos_offset, k_mtp_max_neural_slots, int64_t{0});
+    }
+
+    int row_cursor = 0;
+    int bi = 0;
+    for (const auto& sl : slots) {
+        if (sl.slot_id < 0 || sl.slot_id >= n_slots || sl.accepted_tokens <= 0) continue;
+        const auto off = static_cast<std::size_t>(sl.offset_rows);
+        const auto cnt = static_cast<std::size_t>(sl.accepted_tokens);
+        if (off + cnt > accepted_token_ids.size()) continue;
+
+        MtpSlotView& st = pool.slot(sl.slot_id);
+        const int keep_acc = sl.accepted_tokens - 1;
+        const int cell0 = sl.start_pos - 1;
+        if (has_kv_rows && keep_acc > 0) {
+            hin.step_slots[0][bi] = kernels::SlotInput{
+                .slot_id = sl.slot_id,
+                .seq_tokens = st.window.cell_of(cell0),
+                .draft_tokens = keep_acc - 1,
+                .offset_rows = row_cursor,
+            };
+            hin.slot_rope_pos_offset[sl.slot_id] =
+                static_cast<int64_t>(st.window.pos_base) +
+                slot_rope_delta(rope_pos_deltas, sl.slot_id);
+            for (int j = 0; j < keep_acc; ++j) {
+                host_toks_out[row_cursor + j] = maybe_sanitize(
+                    accepted_token_ids[off + static_cast<std::size_t>(j)], sanitize_placeholder_id);
+            }
+            CUDA_CHECK(cudaMemcpyAsync(
+                h_in_u16 + static_cast<std::size_t>(row_cursor) * static_cast<std::size_t>(row_elems),
+                taps_bf16_dev +
+                    static_cast<std::size_t>(sl.offset_rows) * static_cast<std::size_t>(row_elems),
+                static_cast<std::size_t>(keep_acc) * row_bytes, cudaMemcpyDeviceToDevice, s));
+            row_cursor += keep_acc;
+            ++bi;
+        }
+        CUDA_CHECK(cudaMemcpyAsync(
+            st.pending_h_bf16,
+            taps_bf16_dev + static_cast<std::size_t>(sl.offset_rows + keep_acc) *
+                                static_cast<std::size_t>(row_elems),
+            row_bytes, cudaMemcpyDeviceToDevice, s));
+        st.pending_h_pos = cell0 + keep_acc;
+        if (sl.slot_id == 0 && out_touched_slot0 != nullptr) *out_touched_slot0 = true;
+    }
+
+    if (has_kv_rows && bi > 0) {
+        upload_inputs(stream);
+    }
+    return bi;
+}
+
+void MtpBatchStaging::gather_slot_hidden(const MtpSlotPool& pool, int exec_slots, int row_elems,
+                                         void* first_h_bf16_dev, Stream stream) const {
+    hybrid_ops::mtp_gather_slot_hc(
+        reinterpret_cast<const __nv_bfloat16*>(pool.pending_h_table_dev()),
+        dev_params_->in.pending_h_slots, exec_slots, row_elems,
+        static_cast<__nv_bfloat16*>(first_h_bf16_dev), static_cast<cudaStream_t>(stream));
+}
+
+const int32_t* MtpBatchStaging::prepare_step_tokens(int exec_slots, int step_idx,
+                                                    Stream stream) const {
+    if (step_idx == 0) return dev_params_->in.anchor_tokens;
+    hybrid_ops::mtp_gather_step_tokens(dev_params_->out.draft_tokens, exec_slots, k_max_steps,
+                                       step_idx - 1, dev_step_tokens_,
+                                       static_cast<cudaStream_t>(stream));
+    return dev_step_tokens_;
+}
+
+void MtpBatchStaging::download_step_tokens(int exec_slots, int step_idx, int32_t* host_stage,
+                                           Stream stream) const {
+    auto s = static_cast<cudaStream_t>(stream);
+    hybrid_ops::mtp_gather_step_tokens(dev_params_->out.draft_tokens, exec_slots, k_max_steps,
+                                       step_idx, dev_step_tokens_, s);
+    CUDA_CHECK(cudaMemcpyAsync(host_stage, dev_step_tokens_,
+                               static_cast<std::size_t>(exec_slots) * sizeof(int32_t),
+                               cudaMemcpyDeviceToHost, s));
+    cuda::sync_download(s);
 }
 
 MtpBatchStaging::FilteredBatch MtpBatchStaging::filter_slots(

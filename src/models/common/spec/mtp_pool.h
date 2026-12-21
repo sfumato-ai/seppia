@@ -1,9 +1,12 @@
 #pragma once
 
 #include "core/arena.h"
+#include "core/cuda_check.h"
 #include "core/memory.h"
+#include "core/perf.h"
 #include "core/stream.h"
 #include "kernels/common/slot_input.h"
+#include "models/common/graph.h"
 #include "models/common/spec/window.h"
 #include "seppia/draft.h"
 
@@ -75,6 +78,8 @@ class MtpSlotPool {
         return extra_plane_page_stride_bytes_;
     }
     std::size_t pool_bytes() const noexcept { return arena_.capacity_bytes(); }
+    void append_slot0_checkpoint_spans(std::vector<ConstDeviceSpan>& out) const;
+    static std::vector<DeviceSpan> to_write_spans(std::span<const ConstDeviceSpan> rd);
 
   private:
     MtpSlotPoolSpec spec_{};
@@ -130,7 +135,7 @@ class MtpBatchStaging {
     static constexpr int k_max_steps = k_mtp_staging_max_steps;
 
     MtpBatchStaging() = default;
-    ~MtpBatchStaging() noexcept { drain_in_flight(true); }
+    ~MtpBatchStaging() noexcept { drain_teardown(); }
     MtpBatchStaging(const MtpBatchStaging&) = delete;
     MtpBatchStaging& operator=(const MtpBatchStaging&) = delete;
     MtpBatchStaging(MtpBatchStaging&& other) noexcept;
@@ -138,7 +143,8 @@ class MtpBatchStaging {
 
     void init(Stream stream);
     bool initialized() const noexcept { return dev_params_ != nullptr; }
-    void drain_in_flight(bool teardown = false) noexcept;
+    void drain_in_flight();
+    void drain_teardown() noexcept;
 
     struct FilteredBatch {
         int active_count = 0;
@@ -150,8 +156,75 @@ class MtpBatchStaging {
     };
     static_assert(std::is_trivially_copyable_v<FilteredBatch>);
 
+    struct ObservePlan {
+        int valid_slots = 0;
+        int total_rows = 0;
+        bool can_batch = false;
+    };
+    static_assert(std::is_trivially_copyable_v<ObservePlan>);
+
     FilteredBatch filter_slots(std::span<const draft::ProposeSlot> slots, const MtpSlotPool& pool,
                                int max_steps) const noexcept;
+    ObservePlan analyze_observe_slots(std::span<const draft::ObserveSlot> slots,
+                                      std::span<const int32_t> accepted_token_ids,
+                                      const MtpSlotPool& pool, int tap_row_stride_elems,
+                                      int row_elems, bool extra_can_batch) const noexcept;
+
+    static int collect_warm_buckets(std::span<const int> slot_counts,
+                                    std::span<const int> base_buckets, int pool_slots,
+                                    std::span<int> out_buckets) noexcept;
+    static bool has_warm_vram_headroom(std::size_t vram_floor_bytes,
+                                       const char* clamped_reason) noexcept;
+    void stage_warm_inputs_and_upload(int exec_slots, int steps, Stream stream);
+    void clear_device_params(Stream stream);
+
+    template <class Cache, class KeyFn, class EmitFn>
+    void warm_batch_graphs(Cache& cache, std::span<const int> slot_counts,
+                           std::span<const int> base_buckets, int pool_slots, int steps,
+                           std::size_t vram_floor_bytes, const char* clamped_reason, Stream stream,
+                           KeyFn&& make_key, EmitFn&& emit_pass) {
+        std::array<int, 8> bucket_list{};
+        const int bucket_count =
+            collect_warm_buckets(slot_counts, base_buckets, pool_slots, bucket_list);
+        if (bucket_count == 0) return;
+
+        auto s = static_cast<cudaStream_t>(stream);
+        bool warmed_any = false;
+        for (int bi = 0; bi < bucket_count; ++bi) {
+            const int exec_slots = bucket_list[static_cast<std::size_t>(bi)];
+            const auto key = make_key(exec_slots);
+            if (cache.contains(key)) continue;
+            if (!has_warm_vram_headroom(vram_floor_bytes, clamped_reason)) break;
+
+            stage_warm_inputs_and_upload(exec_slots, steps, stream);
+            auto run_pass = [&]() { emit_pass(exec_slots); };
+            run_pass();
+            cuda::sync_setup(stream);
+            const auto replay = model::capture_only(cache, key, s, run_pass);
+            if (replay.status == model::GraphReplay::fallback) {
+                perf::state().note("mtp_batch_graph_fallback",
+                                   replay.error ? replay.error : "warm_capture_fallback");
+            }
+            warmed_any = true;
+        }
+        if (warmed_any) clear_device_params(stream);
+    }
+
+    int stage_propose_inputs(std::span<const draft::ProposeSlot> slots, const FilteredBatch& batch,
+                             const MtpSlotPool& pool, std::span<const int64_t> rope_pos_deltas,
+                             int32_t sanitize_placeholder_id, Stream stream);
+    int stage_observe_batch(std::span<const draft::ObserveSlot> slots,
+                            std::span<const int32_t> accepted_token_ids,
+                            const uint16_t* taps_bf16_dev, int row_elems, MtpSlotPool& pool,
+                            std::span<const int64_t> rope_pos_deltas,
+                            int32_t sanitize_placeholder_id, void* h_in_bf16_dev,
+                            int32_t* host_toks_out, Stream stream,
+                            bool* out_touched_slot0 = nullptr);
+    void gather_slot_hidden(const MtpSlotPool& pool, int exec_slots, int row_elems,
+                            void* first_h_bf16_dev, Stream stream) const;
+    const int32_t* prepare_step_tokens(int exec_slots, int step_idx, Stream stream) const;
+    void download_step_tokens(int exec_slots, int step_idx, int32_t* host_stage,
+                              Stream stream) const;
 
     MtpBatchParams* host_params() noexcept {
         return reinterpret_cast<MtpBatchParams*>(params_pinned_.data());
@@ -197,6 +270,25 @@ class MtpBatchStaging {
                     ? out_counts.subspan(off, std::min(n, out_counts.size() - off))
                     : std::span<int32_t>{});
         }
+    }
+
+    template <class BeginFn, class EndFn>
+    static void dispatch_propose_slots(draft::Source source,
+                                       std::span<const draft::ProposeSlot> slots,
+                                       std::span<int32_t> out_tokens,
+                                       std::span<float> out_confidences,
+                                       std::span<int32_t> out_counts, int slot_stride_tokens,
+                                       const char* chunk_note_msg, BeginFn&& begin_fn,
+                                       EndFn&& end_fn) {
+        if (slots.size() > k_max_batch_slots) {
+            perf::state().note("mtp_batch_slot_chunk_fallback", chunk_note_msg);
+        }
+        if (source != draft::Source::neural) {
+            std::fill(out_counts.begin(), out_counts.end(), 0);
+            return;
+        }
+        run_chunked_propose(slots, out_tokens, out_confidences, out_counts, slot_stride_tokens,
+                            std::forward<BeginFn>(begin_fn), std::forward<EndFn>(end_fn));
     }
 
   private:

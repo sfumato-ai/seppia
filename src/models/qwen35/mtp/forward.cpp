@@ -27,15 +27,6 @@
 namespace seppia::models::qwen35 {
 namespace {
 
-draft::Proposal make_greedy_proposal(const int32_t* tokens_dev, int count) noexcept {
-    draft::Proposal p{};
-    p.mode = draft::Mode::greedy_only;
-    p.tokens_dev = tokens_dev;
-    p.max_tokens = count;
-    p.host_count = count;
-    return p;
-}
-
 template <class Cache, class Key, class Fn>
 void replay_or_emit(Cache& cache, const Key& key, cudaStream_t s, Fn&& emit_body) {
     const auto replay = model::capture_or_replay(cache, key, s, emit_body);

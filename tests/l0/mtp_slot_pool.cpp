@@ -9,11 +9,11 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <limits>
-#include <numeric>
 #include <vector>
 
 namespace {
@@ -119,6 +119,13 @@ void test_paged_pool_and_gather(cudaStream_t s) {
     SEPPIA_CHECK(pool.slot(3).pending_h_pos == -1, "reset_slot pos");
     pool.retain_slot_prefix(2, 0, nullptr, s);
     SEPPIA_CHECK(pool.slot(2).pending_h_pos == -1, "retain 0 resets");
+
+    std::vector<ConstDeviceSpan> ckpt_rd;
+    pool.append_slot0_checkpoint_spans(ckpt_rd);
+    SEPPIA_CHECK(ckpt_rd.size() == 4, "paged pool slot0 spans count");
+    const auto ckpt_wr = MtpSlotPool::to_write_spans(ckpt_rd);
+    SEPPIA_CHECK(ckpt_wr.size() == ckpt_rd.size() && ckpt_wr[0].ptr == pool.slot(0).kv_k,
+                 "to_write_spans parity");
     cuda::sync_download(s);
 }
 
@@ -198,17 +205,15 @@ void test_batch_staging_ragged_and_chunked(cudaStream_t s) {
         std::vector<float> out_confs(static_cast<std::size_t>(b_req * stride), 0.0f);
         std::vector<int32_t> out_counts(static_cast<std::size_t>(b_req), -1);
 
-        MtpBatchStaging::run_chunked_propose(
-            reqs, out_toks, out_confs, out_counts, stride,
+        MtpBatchStaging::dispatch_propose_slots(
+            draft::Source::neural, reqs, out_toks, out_confs, out_counts, stride,
+            "test: chunking",
             [&](std::span<const draft::ProposeSlot> chunk) -> draft::BatchProposeHandle {
-                moved.drain_in_flight(false);
+                moved.drain_in_flight();
                 const auto fb = moved.filter_slots(chunk, pool, 3);
                 if (fb.active_count == 0) return {};
-                moved.host_params()->in = {};
-                moved.host_params()->in.active_slots = fb.active_count;
-                moved.host_params()->in.exec_slots = fb.exec_slots;
-                moved.host_params()->in.steps = fb.max_effective_steps;
-                moved.upload_inputs(s);
+                const int max_end_cell = moved.stage_propose_inputs(chunk, fb, pool, {}, -1, s);
+                SEPPIA_CHECK(max_end_cell > 0, "stage_propose_inputs max_end_cell");
                 for (int step = 0; step < fb.max_effective_steps; ++step) {
                     std::array<int32_t, MtpBatchStaging::k_max_batch_slots> vals{};
                     for (int bi = 0; bi < fb.active_count; ++bi) {
@@ -245,12 +250,39 @@ void test_batch_staging_ragged_and_chunked(cudaStream_t s) {
         }
     }
 
+    std::array<int, 8> warm_buckets{};
+    constexpr std::array<int, 3> k_base{2, 4, 8};
+    constexpr std::array<int, 3> k_req{3, 4, 10};
+    const int n_warm = MtpBatchStaging::collect_warm_buckets(k_req, k_base, 12, warm_buckets);
+    SEPPIA_CHECK(n_warm == 4 && warm_buckets[0] == 2 && warm_buckets[1] == 4 &&
+                     warm_buckets[2] == 8 && warm_buckets[3] == 12,
+                 "collect_warm_buckets deduplication");
+
+    const std::array<draft::ObserveSlot, 2> obs_slots{
+        draft::ObserveSlot{.slot_id = 0, .start_pos = 5, .offset_rows = 0, .accepted_tokens = 2},
+        draft::ObserveSlot{.slot_id = 1, .start_pos = 7, .offset_rows = 2, .accepted_tokens = 1},
+    };
+    const std::array<int32_t, 3> obs_toks{11, 12, 13};
+    const auto obs_plan = moved.analyze_observe_slots(obs_slots, obs_toks, pool, 32, 32, true);
+    SEPPIA_CHECK(obs_plan.valid_slots == 2 && obs_plan.total_rows == 1 && obs_plan.can_batch,
+                 "analyze_observe_slots");
+    cuda::Arena fake_taps(3u * 32u * sizeof(uint16_t));
+    cuda::Arena fake_h_in(1u * 32u * sizeof(uint16_t));
+    std::array<int32_t, 4> obs_host_toks{};
+    bool touched0 = false;
+    const int kv_slots = moved.stage_observe_batch(
+        obs_slots, obs_toks, static_cast<const uint16_t*>(fake_taps.data()), 32, pool, {}, -1,
+        fake_h_in.data(), obs_host_toks.data(), s, &touched0);
+    SEPPIA_CHECK(kv_slots == 1 && touched0 && obs_host_toks[0] == 11 &&
+                     pool.slot(0).pending_h_pos == 5 && pool.slot(1).pending_h_pos == 6,
+                 "stage_observe_batch");
+
     const std::array<draft::ProposeSlot, 1> one{draft::ProposeSlot{
-        .slot_id = 0, .anchor_token_id = 42, .token_pos = 11, .max_draft_tokens = 2}};
+        .slot_id = 0, .anchor_token_id = 42, .token_pos = 6, .max_draft_tokens = 2}};
     const auto fb = moved.filter_slots(one, pool, 2);
     const auto handle = moved.launch_d2h_and_build_handle(fb, s);
     moved.consume_device_draft(handle);
-    moved.drain_in_flight(false);
+    moved.drain_in_flight();
 }
 
 void test_zero_vram_leak(cudaStream_t s) {
@@ -271,7 +303,7 @@ void test_zero_vram_leak(cudaStream_t s) {
         MtpBatchStaging staging;
         staging.init(s);
         staging.upload_inputs(s);
-        staging.drain_in_flight(false);
+        staging.drain_in_flight();
     };
 
     run_cycle();
