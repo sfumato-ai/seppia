@@ -169,7 +169,7 @@ std::vector<float> make_snapped_sparse_x(Rng& rng, int m, int cols) {
     return x;
 }
 
-void run_quant_fuzz(const GpuContext& ctx, Rng& rng) {
+void run_quant_fuzz(const GpuContext& ctx, Rng& rng, bool fast) {
     constexpr std::array<int, 10> k_m_pool = {1, 2, 3, 7, 8, 9, 15, 16, 31, 33};
     constexpr std::array<int, 6> k_n_pool = {16, 48, 80, 128, 192, 320};
     constexpr std::array<int, 4> k_k_pool = {256, 512, 768, 1024};
@@ -181,8 +181,9 @@ void run_quant_fuzz(const GpuContext& ctx, Rng& rng) {
     };
     if (ctx.facts.has_fp8) fmts.push_back(weights::DenseFormat::fp8);
 
+    const int n_trials = fast ? 8 : 36;
     int cases_checked = 0;
-    for (int trial = 0; trial < 36; ++trial) {
+    for (int trial = 0; trial < n_trials; ++trial) {
         const weights::DenseFormat fmt = fmts[static_cast<std::size_t>(trial) % fmts.size()];
         const int m = k_m_pool[static_cast<std::size_t>(rng.next()) % k_m_pool.size()];
         const int n = k_n_pool[static_cast<std::size_t>(rng.next()) % k_n_pool.size()];
@@ -255,7 +256,7 @@ struct GemmShape {
     bool y_f32;
 };
 
-void run_cublaslt_sweep(const GpuContext& ctx, Rng& rng) {
+void run_cublaslt_sweep(const GpuContext& ctx, Rng& rng, bool fast) {
     constexpr std::array<GemmShape, 18> k_bf16_shapes = {{
         {"dflash2_head_m7", 7, 16384, 2304, true},
         {"dflash2_head_m15", 15, 16384, 2048, true},
@@ -306,7 +307,9 @@ void run_cublaslt_sweep(const GpuContext& ctx, Rng& rng) {
     };
 
     perf::state().reset();
-    for (const GemmShape& s : k_bf16_shapes) {
+    const std::size_t bf16_count = fast ? 4u : k_bf16_shapes.size();
+    for (std::size_t si = 0; si < bf16_count; ++si) {
+        const GemmShape& s = k_bf16_shapes[si];
         if (s.y_f32) y_f32.poison_nan(ctx.stream.get());
         else y_bf16.poison_nan(ctx.stream.get());
         blas::bf16_gemm(x_bf16.get(), s.k, w_bf16.get(), s.k,
@@ -350,7 +353,9 @@ void run_cublaslt_sweep(const GpuContext& ctx, Rng& rng) {
         for (uint8_t& c : w_fp8_h) c = f32_to_e4m3(static_cast<float>(rng.uniform(-0.5, 0.5)));
         DeviceArray<uint8_t> x_fp8(x_fp8_h);
         DeviceArray<uint8_t> w_fp8(w_fp8_h);
-        for (const GemmShape& s : k_quant_gemm_shapes) {
+        const std::size_t q_count = fast ? 1u : k_quant_gemm_shapes.size();
+        for (std::size_t si = 0; si < q_count; ++si) {
+            const GemmShape& s = k_quant_gemm_shapes[si];
             y_bf16.poison_nan(ctx.stream.get());
             const bool ok = blas::fp8_gemm(x_fp8.get(), s.k, w_fp8.get(), s.k, y_bf16.get(), s.n,
                                            false, s.m, s.n, s.k, true, ws.get(), ws.bytes(),
@@ -382,7 +387,9 @@ void run_cublaslt_sweep(const GpuContext& ctx, Rng& rng) {
         DeviceArray<int8_t> x_i8(x_i8_h);
         DeviceArray<int8_t> w_i8(w_i8_h);
         DeviceArray<int32_t> y_i32(max_qy);
-        for (const GemmShape& s : k_quant_gemm_shapes) {
+        const std::size_t q_count = fast ? 1u : k_quant_gemm_shapes.size();
+        for (std::size_t si = 0; si < q_count; ++si) {
+            const GemmShape& s = k_quant_gemm_shapes[si];
             y_i32.poison(0xFF, ctx.stream.get());
             const bool ok = blas::int8_gemm(x_i8.get(), s.k, w_i8.get(), s.k, y_i32.get(), s.n,
                                             s.m, s.n, s.k, ws.get(), ws.bytes(), ctx.stream.get(),
@@ -412,15 +419,19 @@ void run_cublaslt_sweep(const GpuContext& ctx, Rng& rng) {
 
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
     if (skip_without_gpu()) return seppia::test::k_skip_code;
+    bool fast = false;
+    for (int i = 1; i < argc; ++i) {
+        if (std::string_view(argv[i]) == "--fast") fast = true;
+    }
     const uint64_t seed = resolve_fuzz_seed();
     std::printf("INFO kernels_fuzz: seed=0x%016llx (override with SEPPIA_FUZZ_SEED)\n",
                 static_cast<unsigned long long>(seed));
-    return seppia::test::run("kernels_fuzz", [seed] {
+    return seppia::test::run("kernels_fuzz", [seed, fast] {
         GpuContext ctx;
         Rng rng(seed);
-        run_quant_fuzz(ctx, rng);
-        run_cublaslt_sweep(ctx, rng);
+        run_quant_fuzz(ctx, rng, fast);
+        run_cublaslt_sweep(ctx, rng, fast);
     });
 }

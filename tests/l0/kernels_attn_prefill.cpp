@@ -341,21 +341,31 @@ bool test_rel_logits(const GpuContext& ctx, Rng& rng) {
 
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
     if (skip_without_gpu()) return seppia::test::k_skip_code;
-    return seppia::test::run("kernels_attn_prefill", [] {
+    bool fast = false;
+    for (int i = 1; i < argc; ++i) {
+        if (std::string_view(argv[i]) == "--fast") fast = true;
+    }
+    return seppia::test::run("kernels_attn_prefill", [fast] {
         GpuContext ctx;
         Rng rng(1234);
         bool ok = true;
 
         ok &= run_full_prefill(ctx, rng, false, 0, 45);
-        ok &= run_full_prefill(ctx, rng, false, 1200, 77);
-        ok &= run_full_prefill(ctx, rng, true, 1200, 77);
+        if (!fast) {
+            ok &= run_full_prefill(ctx, rng, false, 1200, 77);
+            ok &= run_full_prefill(ctx, rng, true, 1200, 77);
+        }
         ok &= run_full_prefill(ctx, rng, true, 3, 130);
 
         ok &= run_sliding_prefill(ctx, rng, 0, 50, false, 1, false);
-        ok &= run_sliding_prefill(ctx, rng, 700, 300, false, 3, false);
-        ok &= run_sliding_prefill(ctx, rng, 5000, 1500, true, 11, true);
+        if (fast) {
+            ok &= run_sliding_prefill(ctx, rng, 700, 128, true, 11, true);
+        } else {
+            ok &= run_sliding_prefill(ctx, rng, 700, 300, false, 3, false);
+            ok &= run_sliding_prefill(ctx, rng, 5000, 1500, true, 11, true);
+        }
 
         ok &= test_rel_logits(ctx, rng);
 

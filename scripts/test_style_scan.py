@@ -60,6 +60,9 @@ CASES = (
     Case("model-subdir-bad", "model_subdir_bad", ("--strict",), 1, ("model_family_allowlist",)),
     Case("model-subdir-ok", "model_subdir_ok", ("--strict",), 0, ("2_models_nn_text", "0 /   6 dirty files")),
     Case("large-file-advisory-ok", "large_file_advisory", ("--strict",), 0, ("Large files (advisory only",)),
+    Case("ctest-labels-ok", "ctest_labels_ok", ("--strict",), 0, ("4_tests_build_docs",)),
+    Case("ctest-missing-mt-bad", "ctest_missing_mt_bad", ("--strict",), 1, ("ctest_missing_mt",)),
+    Case("ctest-missing-sfast-bad", "ctest_missing_sfast_bad", ("--strict",), 1, ("ctest_missing_sanitizer_fast",)),
 )
 
 
@@ -254,6 +257,43 @@ def make_repo(root: Path, layout: str) -> Path:
         cli.mkdir(parents=True, exist_ok=True)
         (cli / "args.cpp").write_text("namespace seppia {\n}\n", encoding="utf-8")
         return root
+    if layout == "ctest_labels_ok":
+        (root / "tests" / "cpu").mkdir(parents=True, exist_ok=True)
+        (root / "tests" / "l0").mkdir(parents=True, exist_ok=True)
+        (root / "tests" / "cpu" / "t_thr.cpp").write_text("std::thread t([]{});\n", encoding="utf-8")
+        (root / "tests" / "cpu" / "t_pt.cpp").write_text("pthread_create(nullptr, nullptr, nullptr, nullptr);\n", encoding="utf-8")
+        (root / "tests" / "cpu" / "t_srv.cpp").write_text("serve::Server s;\n", encoding="utf-8")
+        (root / "tests" / "l0" / "t_gpu.cpp").write_text('bool f = (arg == "--fast");\n', encoding="utf-8")
+        (root / "CMakeLists.txt").write_text(
+            "seppia_add_test(cpu t_thr tests/cpu/t_thr.cpp)\n"
+            "seppia_add_test(cpu t_pt tests/cpu/t_pt.cpp)\n"
+            "seppia_add_test(cpu t_srv tests/cpu/t_srv.cpp)\n"
+            "seppia_add_test(l0 t_gpu tests/l0/t_gpu.cpp)\n"
+            'set_tests_properties(t_thr t_pt t_srv PROPERTIES LABELS "cpu;mt")\n'
+            'set_tests_properties(t_gpu PROPERTIES LABELS "l0;sanitizer_fast")\n',
+            encoding="utf-8",
+        )
+        return root
+    if layout == "ctest_missing_mt_bad":
+        (root / "tests" / "cpu").mkdir(parents=True, exist_ok=True)
+        (root / "tests" / "cpu" / "t_thr.cpp").write_text("std::thread t([]{});\n", encoding="utf-8")
+        (root / "tests" / "cpu" / "t_pt.cpp").write_text("pthread_create(nullptr, nullptr, nullptr, nullptr);\n", encoding="utf-8")
+        (root / "tests" / "cpu" / "t_srv.cpp").write_text("serve::Server s;\n", encoding="utf-8")
+        (root / "CMakeLists.txt").write_text(
+            "seppia_add_test(cpu t_thr tests/cpu/t_thr.cpp)\n"
+            "seppia_add_test(cpu t_pt tests/cpu/t_pt.cpp)\n"
+            "seppia_add_test(cpu t_srv tests/cpu/t_srv.cpp)\n",
+            encoding="utf-8",
+        )
+        return root
+    if layout == "ctest_missing_sfast_bad":
+        (root / "tests" / "l0").mkdir(parents=True, exist_ok=True)
+        (root / "tests" / "l0" / "t_gpu.cpp").write_text('bool f = (arg == "--fast");\n', encoding="utf-8")
+        (root / "CMakeLists.txt").write_text(
+            "seppia_add_test(l0 t_gpu tests/l0/t_gpu.cpp)\n",
+            encoding="utf-8",
+        )
+        return root
     raise AssertionError(f"unknown layout {layout}")
 
 
@@ -290,6 +330,8 @@ def main() -> int:
             ("shared-family-bad-count", "shared_family_bad", "shared_family_filename", 8),
             ("model-subdir-canonical-count", "model_subdir_bad", "canonical_filename", 3),
             ("model-subdir-allowlist-count", "model_subdir_bad", "model_family_allowlist", 3),
+            ("ctest-missing-mt-count", "ctest_missing_mt_bad", "ctest_missing_mt", 3),
+            ("ctest-missing-sfast-count", "ctest_missing_sfast_bad", "ctest_missing_sanitizer_fast", 1),
         ):
             checks += 1
             repo = make_repo(base / cid, layout)

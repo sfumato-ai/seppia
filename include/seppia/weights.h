@@ -1,6 +1,6 @@
 #pragma once
 
-#include "kernels/common/expert_types.h"
+#include "seppia/expert_types.h"
 #include "seppia/types.h"
 
 #include <array>

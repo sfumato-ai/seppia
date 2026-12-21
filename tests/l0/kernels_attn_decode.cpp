@@ -632,15 +632,26 @@ bool run_tree_case(const GpuContext& ctx, Rng& rng, const std::string& name, kv:
 
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
     if (skip_without_gpu()) return seppia::test::k_skip_code;
-    return seppia::test::run("kernels_attn_decode", [] {
+    bool fast = false;
+    for (int i = 1; i < argc; ++i) {
+        if (std::string_view(argv[i]) == "--fast") fast = true;
+    }
+    return seppia::test::run("kernels_attn_decode", [fast] {
         GpuContext ctx;
         Rng rng(4242);
         bool ok = true;
 
-        for (const char* kind : {"empty", "partial", "wrapped", "stale"}) {
-            for (int m : {1, 2, 4, 8}) {
+        const std::vector<const char*> sliding_kinds =
+            fast ? std::vector<const char*>{"empty", "wrapped"}
+                 : std::vector<const char*>{"empty", "partial", "wrapped", "stale"};
+        const std::vector<int> m_vals = fast ? std::vector<int>{1, 4} : std::vector<int>{1, 2, 4, 8};
+        const std::vector<int> full_p0s =
+            fast ? std::vector<int>{0, 3000} : std::vector<int>{0, 3000, 4637, 9000};
+
+        for (const char* kind : sliding_kinds) {
+            for (int m : m_vals) {
                 Case c;
                 c.full = false;
                 c.fp8 = false;
@@ -652,8 +663,8 @@ int main() {
         }
 
         for (bool fp8 : {false, true}) {
-            for (int p0 : {0, 3000, 4637, 9000}) {
-                for (int m : {1, 2, 4, 8}) {
+            for (int p0 : full_p0s) {
+                for (int m : m_vals) {
                     Case c;
                     c.full = true;
                     c.fp8 = fp8;
@@ -684,16 +695,18 @@ int main() {
             }
         }
 
-        for (const char* kind : {"empty", "partial", "wrapped", "stale"}) {
+        for (const char* kind : (fast ? std::vector<const char*>{"wrapped"} : sliding_kinds)) {
             int p0 = 0;
             auto kpos = make_ring(kind, p0);
             ok &= run_tree_case(ctx, rng, std::string("tree sliding ") + kind, kv::Format::bf16,
                                 false, p0, kpos);
         }
+        const std::vector<int> tree_p0s =
+            fast ? std::vector<int>{3013} : std::vector<int>{0, 3013, 9005};
         for (kv::Format fmt : {kv::Format::bf16, kv::Format::fp8, kv::Format::int8,
                                kv::Format::k8v4, kv::Format::int4, kv::Format::fp4,
                                kv::Format::tq4, kv::Format::tq3}) {
-            for (int p0 : {0, 3013, 9005}) {
+            for (int p0 : tree_p0s) {
                 ok &= run_tree_case(ctx, rng,
                                     std::string("tree full ") + std::string(kv::name_of(fmt)) +
                                         " p0=" + std::to_string(p0),

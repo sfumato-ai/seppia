@@ -46,6 +46,8 @@ if(MSVC AND NOT DEFINED CMAKE_MSVC_DEBUG_INFORMATION_FORMAT)
 endif()
 
 find_package(Threads REQUIRED)
+include(GNUInstallDirs)
+include(CMakePackageConfigHelpers)
 add_subdirectory(third_party)
 
 function(seppia_apply_warnings target)
@@ -146,8 +148,9 @@ macro(seppia_static_library name)
 
   add_library(${name} STATIC ${_seppia_sources})
   target_include_directories(${name} PUBLIC
-    ${PROJECT_SOURCE_DIR}/include
-    ${PROJECT_SOURCE_DIR}/src
+    $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/include>
+    $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/src>
+    $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
   )
   seppia_apply_warnings(${name})
   if(_seppia_120a_sources AND SEPPIA_HAS_SM120A_ENABLED)
@@ -175,8 +178,9 @@ macro(seppia_library name dir)
   else()
     add_library(${name} INTERFACE)
     target_include_directories(${name} INTERFACE
-      ${PROJECT_SOURCE_DIR}/include
-      ${PROJECT_SOURCE_DIR}/src
+      $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/include>
+      $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/src>
+      $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
     )
   endif()
 endmacro()
@@ -203,7 +207,7 @@ seppia_static_library(seppia_core_host
   src/core/url.cpp
 )
 seppia_link(seppia_core_host PUBLIC Threads::Threads)
-seppia_link(seppia_core_host PRIVATE spdlog::spdlog nlohmann_json::nlohmann_json)
+seppia_link(seppia_core_host PRIVATE spdlog::spdlog $<BUILD_INTERFACE:nlohmann_json::nlohmann_json>)
 if(UNIX AND NOT APPLE)
   seppia_link(seppia_core_host PRIVATE ${CMAKE_DL_LIBS})
 endif()
@@ -227,7 +231,7 @@ seppia_static_library(seppia_gpu_host
   src/gpu/profile.cpp
 )
 seppia_link(seppia_gpu_host PUBLIC seppia_core_host)
-seppia_link(seppia_gpu_host PRIVATE nlohmann_json::nlohmann_json)
+seppia_link(seppia_gpu_host PRIVATE $<BUILD_INTERFACE:nlohmann_json::nlohmann_json>)
 
 seppia_static_library(seppia_tier_host
   src/tier/disk.cpp
@@ -930,12 +934,69 @@ if(SEPPIA_ENABLE_CUDA)
   endif()
 endif()
 
+add_library(seppia_headers INTERFACE)
+set_target_properties(seppia_headers PROPERTIES EXPORT_NAME headers)
+target_compile_features(seppia_headers INTERFACE cxx_std_20)
+target_include_directories(seppia_headers INTERFACE
+  $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/include>
+  $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
+)
+add_library(seppia::headers ALIAS seppia_headers)
+
+add_library(seppia_sdk INTERFACE)
+set_target_properties(seppia_sdk PROPERTIES EXPORT_NAME sdk)
+target_link_libraries(seppia_sdk INTERFACE
+  seppia_headers
+  seppia_core_host
+  seppia_weights
+  seppia_gpu_host
+  seppia_edit_host
+  seppia_tier_host
+)
+add_library(seppia::sdk ALIAS seppia_sdk)
+
+install(DIRECTORY include/seppia DESTINATION ${CMAKE_INSTALL_INCLUDEDIR} COMPONENT sdk)
+install(TARGETS
+  seppia_headers
+  seppia_sdk
+  seppia_core_host
+  seppia_weights
+  seppia_gpu_host
+  seppia_edit_host
+  seppia_tier_host
+  seppia_third_party_spdlog
+  EXPORT SeppiaTargets
+  COMPONENT sdk
+  ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
+  LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
+  RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
+  INCLUDES DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}
+)
+install(EXPORT SeppiaTargets
+  FILE SeppiaTargets.cmake
+  NAMESPACE seppia::
+  DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/Seppia
+  COMPONENT sdk
+)
+configure_package_config_file(
+  cmake/SeppiaConfig.cmake.in
+  "${CMAKE_CURRENT_BINARY_DIR}/SeppiaConfig.cmake"
+  INSTALL_DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/Seppia
+)
+install(FILES "${CMAKE_CURRENT_BINARY_DIR}/SeppiaConfig.cmake"
+  DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/Seppia
+  COMPONENT sdk
+)
 install(FILES LICENSE THIRD_PARTY_NOTICES.txt DESTINATION .)
 
 if(SEPPIA_BUILD_TESTS)
   enable_testing()
 
   add_custom_target(seppia_cpu_tests)
+  if(SEPPIA_ENABLE_CUDA)
+    add_custom_target(seppia_l0_tests)
+    add_custom_target(seppia_l1_tests)
+  endif()
 
   add_library(seppia_test_support INTERFACE)
   target_include_directories(seppia_test_support INTERFACE
@@ -965,11 +1026,14 @@ if(SEPPIA_BUILD_TESTS)
       add_dependencies(seppia_cpu_tests test_${name})
     elseif(label STREQUAL "l0")
       set_tests_properties(${name} PROPERTIES RESOURCE_LOCK gpu TIMEOUT 120)
+      add_dependencies(seppia_l0_tests test_${name})
     elseif(label STREQUAL "l1")
       set_tests_properties(${name} PROPERTIES RESOURCE_LOCK gpu)
+      add_dependencies(seppia_l1_tests test_${name})
     endif()
   endfunction()
 
+  seppia_add_test(cpu core_convert tests/cpu/core/convert.cpp seppia_core_host)
   seppia_add_test(cpu core_parse_math tests/cpu/core/parse_math.cpp seppia_core_host)
   seppia_add_test(cpu core_safetensors tests/cpu/core/safetensors.cpp seppia_core_host)
   seppia_add_test(cpu core_gguf tests/cpu/core/gguf.cpp seppia_core_host)
@@ -1141,7 +1205,7 @@ if(SEPPIA_BUILD_TESTS)
   )
   target_sources(test_cli_ppl PRIVATE "${PROJECT_SOURCE_DIR}/src/cli/ppl_eval.cpp")
 
-  set_tests_properties(text_multiturn_chat_matrix PROPERTIES TIMEOUT 180)
+  set_tests_properties(text_multiturn_chat_matrix text_tool_matrix PROPERTIES TIMEOUT 180)
 
   set_tests_properties(
     core_os_net
@@ -1196,6 +1260,10 @@ if(SEPPIA_BUILD_TESTS)
     gpu_host_kv_budget_matrix
     text_tokenizer
     text_tekken
+    text_tool_matrix
+    vision_matrix_and_edges
+    stack_headroom
+    fuzz_corpus_replay
     PROPERTIES LABELS "cpu;mt"
   )
 
@@ -1354,6 +1422,18 @@ if(SEPPIA_BUILD_TESTS)
       kernels_head_sample
       kernels_pruned_unembed
       kernels_bitlock
+      vmm_ram_park
+      kernels_qwen4_ple
+      kernels_moe_lora
+      kernels_attn_decode
+      kernels_attn_lb
+      kernels_attn_prefill
+      kernels_fuzz
+      kernels_qwen4_vision
+      qwen4_deferred_gdn_tree_and_slot_lifecycle
+      qwen4_step_graph_key_and_mapped_fallback
+      kernels_gdn
+      kernels_exl3
       PROPERTIES LABELS "l0;sanitizer_fast"
     )
 

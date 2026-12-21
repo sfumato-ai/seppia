@@ -136,9 +136,10 @@ void dirty_fill(DeviceArray<uint8_t>& buf, cudaStream_t stream) {
     if (buf.count() > 0) CUDA_CHECK(cudaMemsetAsync(buf.get(), 0xA5, buf.count(), stream));
 }
 
-void test_dense_suite(const gpu::Facts& facts, cudaStream_t stream) {
+void test_dense_suite(const gpu::Facts& facts, cudaStream_t stream, bool fast) {
     LockGen gen(0xE13D0001ULL);
-    for (int bits : {2, 3, 4, 6, 8}) {
+    const std::vector<int> bit_list = fast ? std::vector<int>{2, 4} : std::vector<int>{2, 3, 4, 6, 8};
+    for (int bits : bit_list) {
         const int rows = 512;
         const int cols = 512;
         const std::size_t words = static_cast<std::size_t>(cols / 16) * (rows / 16) * (8 * bits);
@@ -188,7 +189,9 @@ void test_dense_suite(const gpu::Facts& facts, cudaStream_t stream) {
         const auto h_sc = d_sc.download();
         for (float s : h_sc) SEPPIA_TEST_CHECK(std::isfinite(s) && s > 0.0f);
 
-        for (int m : {1, 4, 7, 8, 12, 19}) {
+        const std::vector<int> m_list =
+            fast ? std::vector<int>{1, 7} : std::vector<int>{1, 4, 7, 8, 12, 19};
+        for (int m : m_list) {
             const auto h_xf = gen.vec_bf16(static_cast<std::size_t>(m) * cols, 1.0f);
             std::vector<uint16_t> h_xb(h_xf.size());
             for (std::size_t i = 0; i < h_xf.size(); ++i) h_xb[i] = f32_to_bf16(h_xf[i]);
@@ -535,14 +538,15 @@ void test_moe_v2_and_hc_suite(const gpu::Facts& facts, cudaStream_t stream) {
     }
 }
 
-void test_moe_v2_multibit_512e_nongated(const gpu::Facts& facts, cudaStream_t stream) {
+void test_moe_v2_multibit_512e_nongated(const gpu::Facts& facts, cudaStream_t stream, bool fast) {
     LockGen gen(0xE13E5120ULL);
     const int experts = 512;
     const int hidden = 256;
     const int inter = 256;
     const int top_k = 10;
     const int active_ids[5] = {0, 255, 256, 384, 511};
-    const std::pair<int, int> bit_pairs[] = {{2, 3}, {3, 4}};
+    const std::vector<std::pair<int, int>> bit_pairs =
+        fast ? std::vector<std::pair<int, int>>{{2, 3}} : std::vector<std::pair<int, int>>{{2, 3}, {3, 4}};
     gpu::Paths paths{};
 
     for (const auto [b13, b2] : bit_pairs) {
@@ -616,7 +620,8 @@ void test_moe_v2_multibit_512e_nongated(const gpu::Facts& facts, cudaStream_t st
         moe_layer.facts = &facts;
         moe_layer.paths = &paths;
 
-        for (int m : {1, 4}) {
+        const std::vector<int> m_list = fast ? std::vector<int>{1} : std::vector<int>{1, 4};
+        for (int m : m_list) {
             const int p_count = m * top_k;
             const auto h_xf = gen.vec_bf16(static_cast<std::size_t>(m) * hidden, 0.8f);
             std::vector<uint16_t> h_xb(h_xf.size());
@@ -687,12 +692,16 @@ void test_moe_v2_multibit_512e_nongated(const gpu::Facts& facts, cudaStream_t st
 
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
     if (skip_without_gpu()) return seppia::test::k_skip_code;
-    return seppia::test::run("kernels_exl3", [] {
+    bool fast = false;
+    for (int i = 1; i < argc; ++i) {
+        if (std::string_view(argv[i]) == "--fast") fast = true;
+    }
+    return seppia::test::run("kernels_exl3", [fast] {
         GpuContext ctx;
-        test_dense_suite(ctx.facts, ctx.stream.get());
+        test_dense_suite(ctx.facts, ctx.stream.get(), fast);
         test_moe_v2_and_hc_suite(ctx.facts, ctx.stream.get());
-        test_moe_v2_multibit_512e_nongated(ctx.facts, ctx.stream.get());
+        test_moe_v2_multibit_512e_nongated(ctx.facts, ctx.stream.get(), fast);
     });
 }

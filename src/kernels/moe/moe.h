@@ -2,7 +2,7 @@
 
 #include "core/check.h"
 #include "core/math.h"
-#include "kernels/common/expert_types.h"
+#include "seppia/expert_types.h"
 #include "kernels/common/format_predicates.h"
 #include "seppia/model_config.h"
 #include "seppia/weights.h"

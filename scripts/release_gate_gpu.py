@@ -23,6 +23,7 @@ import json
 import math
 import os
 import re
+import shlex
 import shutil
 import struct
 import subprocess
@@ -678,6 +679,13 @@ def evaluate_case_floors(
             failures.append(f"{case_id}: actual_slots={act_s} != requested_slots={req_s}")
     if "serve_identity_pass" in metrics and not bool(metrics["serve_identity_pass"]):
         failures.append(f"{case_id}: check_serve_identity.py failed")
+    if "l0_multiarch_pass" in metrics and not bool(metrics["l0_multiarch_pass"]):
+        bad_arches = [
+            arch
+            for arch, info in (metrics.get("arches") or {}).items()
+            if isinstance(info, dict) and not info.get("passed", False)
+        ]
+        failures.append(f"{case_id}: multi-arch ctest -L l0 failed on arches={bad_arches}")
     if "c2_accept_rate" in metrics:
         c2_acc = float(metrics["c2_accept_rate"] or 0.0)
         if c2_acc <= 1.0:
@@ -2416,6 +2424,103 @@ def build_receipt(
     }
 
 
+def parse_l0_build_spec(spec: str) -> tuple[str | None, str]:
+    raw = spec.strip()
+    if ":" in raw and not (len(raw) >= 2 and raw[1] == ":" and raw[0].isalpha()):
+        host, _, path = raw.partition(":")
+        if host and path:
+            return host, path
+    return None, raw
+
+
+def build_multiarch_l0_plan(
+    arch_specs: dict[str, str],
+    *,
+    require_base: bool = False,
+) -> tuple[list[dict[str, Any]], list[str]]:
+    errors: list[str] = []
+    if require_base:
+        for req in ("sm_89", "sm_86"):
+            if not str(arch_specs.get(req) or "").strip():
+                errors.append(f"multi-arch L0 gate requires --l0-build-{req.replace('_', '')}")
+    if errors:
+        return [], errors
+
+    ordered = ("sm_89", "sm_86", "sm_120")
+    plan: list[dict[str, Any]] = []
+    for arch in ordered:
+        raw = str(arch_specs.get(arch) or "").strip()
+        if not raw:
+            continue
+        host, build_path = parse_l0_build_spec(raw)
+        ctest_args = [
+            "ctest",
+            "--test-dir",
+            build_path,
+            "-L",
+            "l0",
+            "--no-tests=error",
+            "--output-on-failure",
+        ]
+        if host:
+            remote_cmd = " ".join(
+                shlex.quote(x) for x in ctest_args
+            )
+            cmd = ["ssh", host, remote_cmd]
+        else:
+            cmd = ctest_args
+        plan.append({"arch": arch, "host": host, "build_dir": build_path, "cmd": cmd})
+    return plan, []
+
+
+def run_multiarch_l0_suite(
+    plan: list[dict[str, Any]],
+    *,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    arches: dict[str, dict[str, Any]] = {}
+    all_ok = True
+    for item in plan:
+        arch = item["arch"]
+        if dry_run:
+            arches[arch] = {
+                "status": "PLANNED",
+                "host": item["host"],
+                "build_dir": item["build_dir"],
+                "cmd": item["cmd"],
+                "passed": True,
+            }
+            continue
+        t0 = time.monotonic()
+        proc = subprocess.run(
+            item["cmd"],
+            cwd=ROOT,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+        )
+        dt = round(time.monotonic() - t0, 2)
+        ok = proc.returncode == 0
+        all_ok = all_ok and ok
+        tail = (proc.stdout + "\n" + proc.stderr).strip().splitlines()[-20:]
+        arches[arch] = {
+            "status": "PASS" if ok else "FAIL",
+            "host": item["host"],
+            "build_dir": item["build_dir"],
+            "returncode": proc.returncode,
+            "duration_s": dt,
+            "passed": ok,
+            "output_tail": tail,
+        }
+    return {
+        "status": "PLANNED" if dry_run else "RUN",
+        "l0_multiarch_pass": all_ok,
+        "arches": arches,
+        "perf_warns": [],
+    }
+
+
 def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(description="Seppia Tier-3 pairwise real-weights pre-tag GPU gate")
     ap.add_argument("--bin", required=True, help="Path to seppia binary")
@@ -2455,6 +2560,26 @@ def build_parser() -> argparse.ArgumentParser:
         "--append-ledger",
         default=None,
         help="Append standardized markdown bench ledger row(s) to PATH (creates header if new)",
+    )
+    ap.add_argument(
+        "--l0-build-sm89",
+        default=None,
+        help="Build dir (or host:dir) for full ctest -L l0 execution on sm_89",
+    )
+    ap.add_argument(
+        "--l0-build-sm86",
+        default=None,
+        help="Build dir (or host:dir) for full ctest -L l0 execution on sm_86",
+    )
+    ap.add_argument(
+        "--l0-build-sm120",
+        default=None,
+        help="Optional build dir (or host:dir) for full ctest -L l0 execution on sm_120",
+    )
+    ap.add_argument(
+        "--require-l0-multiarch",
+        action="store_true",
+        help="Require both sm_89 and sm_86 ctest -L l0 build dirs and include L0_multiarch_ctest in gate",
     )
     return ap
 
@@ -2535,6 +2660,20 @@ def main(argv: list[str] | None = None) -> int:
             print(f"ERROR: {err}", file=sys.stderr)
         return 2
 
+    l0_specs = {
+        "sm_89": args.l0_build_sm89 or "",
+        "sm_86": args.l0_build_sm86 or "",
+        "sm_120": args.l0_build_sm120 or "",
+    }
+    l0_enabled = args.require_l0_multiarch or any(l0_specs.values())
+    l0_plan: list[dict[str, Any]] = []
+    if l0_enabled:
+        l0_plan, l0_errs = build_multiarch_l0_plan(l0_specs, require_base=args.require_l0_multiarch)
+        if l0_errs:
+            for err in l0_errs:
+                print(f"ERROR: {err}", file=sys.stderr)
+            return 2
+
     overall_backing, slot_backing = detect_manifest_backing(manifest, runnable)
 
     def _case_backing(spec: dict[str, Any]) -> str:
@@ -2554,6 +2693,8 @@ def main(argv: list[str] | None = None) -> int:
                 "required_slots": list(spec["required_slots"]),
                 "backing_tier": _case_backing(spec),
             }
+        if l0_plan:
+            cases_out["L0_multiarch_ctest"] = run_multiarch_l0_suite(l0_plan, dry_run=True)
         receipt = build_receipt(
             tag=args.tag,
             tier=args.tier,
@@ -2594,6 +2735,17 @@ def main(argv: list[str] | None = None) -> int:
         case_fails = evaluate_case_floors(cid, res)
         failures.extend(case_fails)
         print(f"    -> {'PASS' if not case_fails else 'FAIL'} ({len(case_fails)} floor issues)", flush=True)
+
+    if l0_plan:
+        print(
+            f"==> [L0_multiarch_ctest] ctest -L l0 across {[p['arch'] for p in l0_plan]}",
+            flush=True,
+        )
+        l0_res = run_multiarch_l0_suite(l0_plan, dry_run=False)
+        cases_out["L0_multiarch_ctest"] = l0_res
+        l0_fails = evaluate_case_floors("L0_multiarch_ctest", l0_res)
+        failures.extend(l0_fails)
+        print(f"    -> {'PASS' if not l0_fails else 'FAIL'} ({len(l0_fails)} floor issues)", flush=True)
 
     if baseline_doc is not None:
         print("\n" + format_baseline_comparison_table(cases_out, baseline_doc), flush=True)

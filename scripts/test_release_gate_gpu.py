@@ -1574,6 +1574,43 @@ class ReleaseGateGpuTests(unittest.TestCase):
                 )
                 self.assertEqual(rc_reg, 1)
 
+    def test_multiarch_l0_plan_and_runner(self) -> None:
+        plan, errs = gate.build_multiarch_l0_plan({"sm_89": "build/sm89"}, require_base=True)
+        self.assertEqual(plan, [])
+        self.assertTrue(any("sm86" in e for e in errs))
+
+        plan, errs = gate.build_multiarch_l0_plan(
+            {
+                "sm_89": "build/sm89",
+                "sm_86": "3090:/media/zuppif/Cancro/build/sm86",
+                "sm_120": "build/sm120",
+            },
+            require_base=True,
+        )
+        self.assertEqual(errs, [])
+        self.assertEqual([p["arch"] for p in plan], ["sm_89", "sm_86", "sm_120"])
+        self.assertIsNone(plan[0]["host"])
+        self.assertEqual(plan[1]["host"], "3090")
+        self.assertEqual(plan[1]["cmd"][0], "ssh")
+        self.assertIn("-L l0", plan[1]["cmd"][2])
+
+        dry = gate.run_multiarch_l0_suite(plan, dry_run=True)
+        self.assertTrue(dry["l0_multiarch_pass"])
+        self.assertEqual(sorted(dry["arches"].keys()), ["sm_120", "sm_86", "sm_89"])
+
+        def fake_run(cmd: list[str], **_kwargs):
+            if cmd[0] == "ssh":
+                return mock.Mock(returncode=1, stdout="", stderr="sm_86 l0 failed")
+            return mock.Mock(returncode=0, stdout="100% tests passed", stderr="")
+
+        with mock.patch.object(gate.subprocess, "run", fake_run):
+            res = gate.run_multiarch_l0_suite(plan, dry_run=False)
+        self.assertFalse(res["l0_multiarch_pass"])
+        self.assertTrue(res["arches"]["sm_89"]["passed"])
+        self.assertFalse(res["arches"]["sm_86"]["passed"])
+        fails = gate.evaluate_case_floors("L0_multiarch_ctest", res)
+        self.assertTrue(any("sm_86" in f for f in fails))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -1,7 +1,7 @@
 #pragma once
 
 #include "core/os.h"
-#include "kernels/common/expert_types.h"
+#include "seppia/expert_types.h"
 
 #include <array>
 #include <atomic>

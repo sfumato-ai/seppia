@@ -686,22 +686,28 @@ bool run_prefill_lb(const GpuContext& ctx, Rng& rng, const LbFmt& f, int pos0, i
 
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
     if (skip_without_gpu()) return seppia::test::k_skip_code;
-    return seppia::test::run("kernels_attn_lb", [] {
+    bool fast = false;
+    for (int i = 1; i < argc; ++i) {
+        if (std::string_view(argv[i]) == "--fast") fast = true;
+    }
+    return seppia::test::run("kernels_attn_lb", [fast] {
         GpuContext ctx;
         Rng rng(4243);
         bool ok = true;
 
+        const std::vector<int> p0s = fast ? std::vector<int>{3000} : std::vector<int>{0, 3000, 9005};
+        const std::vector<int> ms = fast ? std::vector<int>{1, 4} : std::vector<int>{1, 2, 4, 8};
         for (const LbFmt& f : k_formats) {
-            for (int p0 : {0, 3000, 9005}) {
-                for (int m : {1, 2, 4, 8}) {
+            for (int p0 : p0s) {
+                for (int m : ms) {
                     ok &= run_decode_lb(ctx, rng, f, m, p0);
                 }
             }
-            ok &= run_decode_lb(ctx, rng, f, 3, 4637);
+            if (!fast) ok &= run_decode_lb(ctx, rng, f, 3, 4637);
             ok &= run_prefill_lb(ctx, rng, f, 0, 77);
-            ok &= run_prefill_lb(ctx, rng, f, 1500, 256);
+            if (!fast) ok &= run_prefill_lb(ctx, rng, f, 1500, 256);
         }
 
         {

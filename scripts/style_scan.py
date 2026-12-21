@@ -687,6 +687,67 @@ def find_dead_sources(root: Path, pfx: str, include_tests: bool, changed: set[st
     return dead
 
 
+MT_TEST_RE = re.compile(r"\b(std::thread|pthread_create|serve::Server)\b")
+
+
+def check_ctest_labels(root: Path, pfx: str, changed: set[str] | None) -> list[tuple[str, dict]]:
+    base_dir = root / pfx if pfx else root
+    cmake_path = base_dir / "CMakeLists.txt"
+    if not cmake_path.is_file():
+        return []
+    cmake_raw = cmake_path.read_text(encoding="utf-8", errors="replace")
+    cmake_text = re.sub(r"#[^\n]*", "", cmake_raw)
+    cmake_rel = cmake_path.relative_to(root).as_posix()
+
+    labels_by_test: dict[str, set[str]] = collections.defaultdict(set)
+    for m in re.finditer(r"\bset_tests_properties\s*\((.*?)\bPROPERTIES\b(.*?)\)", cmake_text, re.S):
+        names = m.group(1).split()
+        lm = re.search(r'\bLABELS\s+"([^"]+)"', m.group(2))
+        if lm:
+            labs = {t.strip() for t in lm.group(1).split(";") if t.strip()}
+            for nm in names:
+                labels_by_test[nm].update(labs)
+
+    out: list[tuple[str, dict]] = []
+    for m in re.finditer(r"\bseppia_add_test\s*\(\s*(\w+)\s+(\w+)\s+([^\s)]+)", cmake_text):
+        label, name, rel_src = m.group(1), m.group(2), m.group(3).strip('"')
+        src_path = base_dir / rel_src
+        if not src_path.is_file():
+            continue
+        full_rel = src_path.relative_to(root).as_posix()
+        if changed is not None and full_rel not in changed and cmake_rel not in changed:
+            continue
+        try:
+            src_text = src_path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        line_no = cmake_raw.count("\n", 0, m.start()) + 1
+        labs = labels_by_test.get(name, {label})
+        if label == "cpu":
+            code_only = "\n".join(re.sub(r"//.*", "", ln) for ln in src_text.splitlines())
+            mt_m = MT_TEST_RE.search(code_only)
+            if mt_m and "mt" not in labs:
+                out.append((
+                    cmake_rel,
+                    {
+                        "line": line_no,
+                        "rule": "ctest_missing_mt",
+                        "detail": f"CPU test '{name}' ({rel_src}) references '{mt_m.group(1)}' without 'mt' CTest label",
+                    },
+                ))
+        elif label == "l0":
+            if '"--fast"' in src_text and "sanitizer_fast" not in labs:
+                out.append((
+                    cmake_rel,
+                    {
+                        "line": line_no,
+                        "rule": "ctest_missing_sanitizer_fast",
+                        "detail": f"L0 test '{name}' ({rel_src}) accepts '--fast' without 'sanitizer_fast' CTest label",
+                    },
+                ))
+    return out
+
+
 def scan_repo(
     root: Path,
     include_tests: bool = False,
@@ -781,6 +842,15 @@ def scan_repo(
         for full_rel, shs in sorted(stale_by_file.items()):
             sl_stale = classify_slice(full_rel, slices) or "2_models_nn_text"
             slice_files[sl_stale].append({"file": full_rel, "loc": 0, "hit_count": len(shs), "hits": shs})
+
+    for rel_file, hit in check_ctest_labels(root, pfx, changed):
+        sl_lbl = classify_slice(rel_file, slices) or "4_tests_build_docs"
+        existing = next((e for e in slice_files[sl_lbl] if e["file"] == rel_file), None)
+        if existing is not None:
+            existing["hits"].append(hit)
+            existing["hit_count"] = len(existing["hits"])
+        else:
+            slice_files[sl_lbl].append({"file": rel_file, "loc": 0, "hit_count": 1, "hits": [hit]})
 
     repo_is_2space = two_space_files >= four_space_files
     drop_rules = set()

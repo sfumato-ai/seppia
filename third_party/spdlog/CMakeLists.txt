@@ -11,5 +11,5 @@ add_library(spdlog::spdlog ALIAS seppia_third_party_spdlog)
 target_compile_features(seppia_third_party_spdlog PUBLIC cxx_std_11)
 target_compile_definitions(seppia_third_party_spdlog PUBLIC SPDLOG_COMPILED_LIB)
 target_include_directories(seppia_third_party_spdlog SYSTEM PUBLIC
-  ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>)
 target_link_libraries(seppia_third_party_spdlog PUBLIC Threads::Threads)

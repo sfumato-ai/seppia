@@ -3195,10 +3195,12 @@ bool test_gdn_tree_bounds_throw(GpuContext& ctx) {
 int main(int argc, char** argv) {
     if (skip_without_gpu()) return seppia::test::k_skip_code;
     bool bench = false;
+    bool fast = false;
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--bench") == 0) bench = true;
+        if (std::strcmp(argv[i], "--fast") == 0) fast = true;
     }
-    return seppia::test::run("kernels_gdn", [bench] {
+    return seppia::test::run("kernels_gdn", [bench, fast] {
         GpuContext ctx;
         const char* mat = std::getenv("SEPPIA_GDN_ROOFLINE_MATRIX");
         if (mat && mat[0] != '\0' && mat[0] != '0') {
@@ -3210,6 +3212,7 @@ int main(int argc, char** argv) {
         ok &= test_conv1d(ctx, rng);
         for (bool fp16 : {false, true}) {
             for (gdn::HeadMap hm : {gdn::HeadMap::grouped, gdn::HeadMap::tiled}) {
+                if (fast && fp16 && hm == gdn::HeadMap::tiled) continue;
                 ok &= test_gates_and_recurrent(ctx, rng, hm, fp16);
                 ok &= test_prefill(ctx, rng, hm, fp16);
             }

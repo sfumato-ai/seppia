@@ -663,7 +663,7 @@ void audit_wddm_profile_dual_gpu_and_outliers(AuditReport& r) {
     }
 }
 
-void audit_v26_arch_wddm_multigpu_and_ckpt_ladder(AuditReport& r) {
+void audit_arch_wddm_multigpu_and_ckpt_ladder(AuditReport& r) {
     auto& b_arch = r.bucket("A1_v26_sm80_sm87_16g_12g_sm121_matrix");
     auto& b_wddm4 = r.bucket("A1_v26_wddm_4bracket_and_uma_vmm_off");
     auto& b_mgpu = r.bucket("A1_v26_multigpu_n2_n4_peer_matrix");
@@ -869,7 +869,7 @@ void audit_v26_arch_wddm_multigpu_and_ckpt_ladder(AuditReport& r) {
     }
 }
 
-void audit_489_50000_point_conservation_and_monotonicity_sweep(AuditReport& r) {
+void audit_conservation_and_monotonicity_sweep(AuditReport& r) {
     auto& b_cons = r.bucket("A1_489_50k_exact_conservation");
     auto& b_cap_mono = r.bucket("A1_489_50k_cap_monotonicity");
     auto& b_res_mono = r.bucket("A1_489_50k_reserve_monotonicity");
@@ -1183,34 +1183,10 @@ void audit_489_50000_point_conservation_and_monotonicity_sweep(AuditReport& r) {
     }
 }
 
-void audit_489_all_families_kv_ctx_feature_matrix(AuditReport& r) {
-    auto& b_matrix = r.bucket("A1_489_5family_kv_ctx_feature_matrix");
-    auto& b_mono = r.bucket("A1_489_5family_budget_slot_monotonicity");
-    auto& b_json = r.bucket("A1_489_5family_json_schema_parity");
-
-    struct FamilySpec {
-        const char* name;
-        models::ArchFamily fam;
-        ModelConfig cfg;
-        std::size_t static_mib;
-        std::size_t slab_kib;
-        int moe_layers;
-    };
-    const auto fam_cfg = [](models::ArchFamily fam) {
-        const auto* f = models::find_family(fam);
-        SEPPIA_TEST_CHECK(f != nullptr && f->default_config != nullptr);
-        return f->default_config();
-    };
-    const std::array<FamilySpec, 5> specs{{
-        {"qwen4", models::ArchFamily::qwen4, fam_cfg(models::ArchFamily::qwen4), 2800, 1920, 40},
-        {"qwen35", models::ArchFamily::qwen35, fam_cfg(models::ArchFamily::qwen35), 2800, 1920, 40},
-        {"nemochonk", models::ArchFamily::nemochonk, fam_cfg(models::ArchFamily::nemochonk), 4200,
-         3264, 28},
-        {"deepseek", models::ArchFamily::deepseek, fam_cfg(models::ArchFamily::deepseek), 4500, 2048,
-         24},
-        {"inkling2", models::ArchFamily::inkling2, fam_cfg(models::ArchFamily::inkling2), 4096, 0,
-         0},
-    }};
+void audit_all_families_kv_ctx_feature_matrix(AuditReport& r) {
+    auto& b_matrix = r.bucket("all_families_kv_ctx_feature_matrix");
+    auto& b_mono = r.bucket("all_families_budget_slot_monotonicity");
+    auto& b_json = r.bucket("all_families_json_schema_parity");
 
     struct CardEnv {
         const char* name;
@@ -1233,7 +1209,7 @@ void audit_489_all_families_kv_ctx_feature_matrix(AuditReport& r) {
     const std::array<gpu::VisionMode, 3> vision_grid{
         gpu::VisionMode::off, gpu::VisionMode::resident, gpu::VisionMode::dynamic};
 
-    test::TempDir tmp("seppia_489_matrix_probe");
+    test::TempDir tmp("seppia_matrix_probe");
     const std::vector<std::byte> dummy_embed(16 * 16 * 2, std::byte{0});
     const safetensors::WriteTensor wt{"model.embed_tokens.weight", weights::Storage::bf16,
                                       {16, 16}, dummy_embed};
@@ -1243,31 +1219,42 @@ void audit_489_all_families_kv_ctx_feature_matrix(AuditReport& r) {
         cfg_out << "{}";
     }
 
-    for (const FamilySpec& fs : specs) {
-        const gpu::DeviceSnapshot probe_dev =
-            make_device(0, 96, 94 * 1024, 8, 9, 128, 1008, false, false);
+    const gpu::DeviceSnapshot probe_dev =
+        make_device(0, 96, 94 * 1024, 8, 9, 128, 1008, false, false);
+    int tested_families = 0;
+
+    for (const models::Family& fam : models::families()) {
+        if (fam.default_config == nullptr) continue;
+        ++tested_families;
+        const ModelConfig cfg = fam.default_config();
+        const std::string fname(fam.name);
+        const bool is_moe = cfg.experts > 0;
+        const int moe_layers = is_moe ? std::min(cfg.num_layers, 40) : 0;
+        const std::size_t static_mib = is_moe ? 2800u : 4096u;
+        const std::size_t slab_kib = is_moe ? 1920u : 0u;
+
         models::DetectedModel det{};
-        det.family = fs.fam;
-        det.config = fs.cfg;
+        det.family = fam.id;
+        det.config = cfg;
         models::FootprintProbeInput pin{};
         pin.model_path = tmp.path();
-        pin.config = fs.cfg;
+        pin.config = cfg;
         pin.facts = probe_dev.facts;
-        pin.profile = gpu::pick(probe_dev.facts, gpu::Preset::auto_pick, {}, fs.cfg);
+        pin.profile = gpu::pick(probe_dev.facts, gpu::Preset::auto_pick, {}, cfg);
         gpu::ModelFootprint fp = models::probe_footprint(det, pin);
-        fp.static_dense_bytes = fs.static_mib * k_mib;
+        fp.static_dense_bytes = static_mib * k_mib;
         fp.embed_bytes = 512 * k_mib;
         fp.lm_head_bytes = 512 * k_mib;
         fp.vision_bytes = 400 * k_mib;
         fp.vision_dynamic_peak_bytes = 528 * k_mib;
         fp.drafter_bytes = 626 * k_mib;
         fp.moe_layers.clear();
-        for (int l = 0; l < fs.moe_layers; ++l) {
+        for (int l = 0; l < moe_layers; ++l) {
             fp.moe_layers.push_back(gpu::LayerExpertFootprint{
                 .layer = l,
-                .experts = fs.cfg.experts > 0 ? fs.cfg.experts : 256,
-                .top_k = fs.cfg.top_k > 0 ? fs.cfg.top_k : 8,
-                .expert_slab_bytes = fs.slab_kib * k_kib,
+                .experts = cfg.experts > 0 ? cfg.experts : 256,
+                .top_k = cfg.top_k > 0 ? cfg.top_k : 8,
+                .expert_slab_bytes = slab_kib * k_kib,
                 .size_class_id = 0,
             });
         }
@@ -1278,7 +1265,7 @@ void audit_489_all_families_kv_ctx_feature_matrix(AuditReport& r) {
                 supported_fmts.push_back(static_cast<kv::Format>(i));
             }
         }
-        b_matrix.record(!supported_fmts.empty(), fs.name);
+        b_matrix.record(!supported_fmts.empty(), fname);
 
         for (const CardEnv& env : envs) {
             const gpu::DeviceSnapshot dev = make_device(
@@ -1304,7 +1291,7 @@ void audit_489_all_families_kv_ctx_feature_matrix(AuditReport& r) {
 
                     const gpu::MemoryPlan mp =
                         gpu::plan_memory(std::span(&dev, 1), host, fp, req);
-                    check_conservation(r, mp, std::span(&dev, 1), host, fp, fs.name);
+                    check_conservation(r, mp, std::span(&dev, 1), host, fp, fname.c_str());
                     if (mp.is_feasible) {
                         const bool ok =
                             (mp.cards[0].estimated_free_vram_bytes >=
@@ -1312,7 +1299,7 @@ void audit_489_all_families_kv_ctx_feature_matrix(AuditReport& r) {
                             (!env.is_wddm && !env.is_uma
                                  ? mp.cards[0].vram_floor_bytes <= 512 * k_mib
                                  : true);
-                        b_matrix.record(ok, std::string(fs.name) + "/" + env.name);
+                        b_matrix.record(ok, fname + "/" + env.name);
                     }
                 }
             }
@@ -1346,7 +1333,7 @@ void audit_489_all_families_kv_ctx_feature_matrix(AuditReport& r) {
                     mp.cards[1].estimated_free_vram_bytes >= mp.cards[1].vram_floor_bytes;
                 const bool mono_ok =
                     (prev_slots < 0) || (mp.cards[0].expert_slots_total >= prev_slots);
-                b_mono.record(peer_ok && mono_ok, fs.name);
+                b_mono.record(peer_ok && mono_ok, fname);
                 prev_slots = mp.cards[0].expert_slots_total;
 
                 if (cap_gib == 24) {
@@ -1358,11 +1345,12 @@ void audit_489_all_families_kv_ctx_feature_matrix(AuditReport& r) {
                             mp.cards[0].vram_floor_bytes &&
                         j.at("cards").at(0).at("estimated_free_vram_bytes").get<std::size_t>() ==
                             mp.cards[0].estimated_free_vram_bytes;
-                    b_json.record(schema_ok, fs.name);
+                    b_json.record(schema_ok, fname);
                 }
             }
         }
     }
+    b_matrix.record(tested_families >= 5, "registry family count >= 5");
 }
 
 }  // namespace
@@ -1374,9 +1362,9 @@ int main() {
         audit_elastic_full_spread_and_post_1m_residency(report);
         audit_auto_spec_budget_and_mle(report);
         audit_wddm_profile_dual_gpu_and_outliers(report);
-        audit_v26_arch_wddm_multigpu_and_ckpt_ladder(report);
-        audit_489_50000_point_conservation_and_monotonicity_sweep(report);
-        audit_489_all_families_kv_ctx_feature_matrix(report);
+        audit_arch_wddm_multigpu_and_ckpt_ladder(report);
+        audit_conservation_and_monotonicity_sweep(report);
+        audit_all_families_kv_ctx_feature_matrix(report);
         const std::size_t failures = report.print_and_count_failures();
         SEPPIA_TEST_EQ(failures, std::size_t{0});
     });

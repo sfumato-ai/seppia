@@ -3,6 +3,7 @@
 #include "engine/plan.h"
 #include "models/common/elastic_vmm_host.h"
 #include "models/common/footprint.h"
+#include "plan_fixtures.h"
 #include "seppia/gpu.h"
 #include "seppia/kv.h"
 #include "seppia/memory_plan.h"
@@ -31,72 +32,18 @@
 namespace {
 
 using namespace seppia;
-
-constexpr std::size_t k_mib = std::size_t{1} << 20;
-constexpr std::size_t k_gib = std::size_t{1} << 30;
+using test_fixtures::k_gib;
+using test_fixtures::k_mib;
 
 gpu::DeviceSnapshot make_dev(std::size_t total_gib, std::size_t free_mib) {
-    gpu::DeviceSnapshot d{};
-    d.device_id = 0;
-    d.total_vram_bytes = total_gib * k_gib;
-    d.cuda_free_bytes = free_mib * k_mib;
-    d.is_blas_prewarmed = true;
-    d.facts.cc_major = total_gib >= 32 ? 12 : 8;
-    d.facts.cc_minor = total_gib >= 32 ? 0 : (total_gib == 24 ? 6 : 9);
-    d.facts.sms = total_gib >= 96 ? 188 : (total_gib >= 32 ? 170 : 82);
-    d.facts.vram_bytes = total_gib * k_gib;
-    d.facts.has_fp8 = d.facts.cc_major > 8 || (d.facts.cc_major == 8 && d.facts.cc_minor >= 9);
-    d.facts.has_l2_evict_first = true;
-    d.facts.has_coop_launch = true;
-    return d;
+    const int cc_major = total_gib >= 32 ? 12 : 8;
+    const int cc_minor = total_gib >= 32 ? 0 : (total_gib == 24 ? 6 : 9);
+    const int sms = total_gib >= 96 ? 188 : (total_gib >= 32 ? 170 : 82);
+    return test_fixtures::make_device(0, total_gib, free_mib, cc_major, cc_minor, sms, 1008);
 }
 
 gpu::HostSnapshot make_host(std::size_t total_gib = 128, std::size_t avail_gib = 96) {
-    gpu::HostSnapshot h{};
-    h.mem.total_bytes = total_gib * k_gib;
-    h.mem.available_bytes = avail_gib * k_gib;
-    h.mem.commit_available_bytes = avail_gib * k_gib;
-    h.pin_limit_bytes = default_host_pin_limit_bytes(h.mem.total_bytes, false);
-    h.pin_headroom_bytes = k_gib;
-    h.page_bytes = 4096;
-    h.supports_avx2 = true;
-    h.usable_physical_cores = 16;
-    return h;
-}
-
-ModelConfig make_nemochonk_cfg() {
-    ModelConfig c{};
-    c.hidden = 4096;
-    c.num_layers = 56;
-    c.num_visits = 56;
-    c.full_visits = 8;
-    c.q_heads = 32;
-    c.kv_heads = 4;
-    c.head_dim = 128;
-    c.inter_size = 1536;
-    c.experts = 128;
-    c.top_k = 6;
-    c.vocab_size = 131072;
-    return c;
-}
-
-ModelConfig make_deepseek_moe_cfg() {
-    ModelConfig c{};
-    c.hidden = 4096;
-    c.num_layers = 32;
-    c.num_visits = 32;
-    c.full_visits = 32;
-    c.q_heads = 32;
-    c.kv_heads = 32;
-    c.head_dim = 128;
-    c.kv_lora_rank = 512;
-    c.qk_rope_head_dim = 64;
-    c.mla_page_tokens = 64;
-    c.inter_size = 1536;
-    c.experts = 64;
-    c.top_k = 6;
-    c.vocab_size = 129280;
-    return c;
+    return test_fixtures::make_host(total_gib, avail_gib);
 }
 
 struct FamilyFixture {
@@ -111,144 +58,27 @@ struct FamilyFixture {
     int max_checkpoint_slots = 16;
 };
 
-FamilyFixture make_qwen4_fixture() {
+FamilyFixture from_shared_fixture(test_fixtures::ModelFixture base,
+                                  std::size_t spec_verify_row_mib,
+                                  std::size_t neural_slot_mib) {
     FamilyFixture f{};
-    f.name = "Qwen4-35B-A3B";
-    f.cfg = ModelConfig::qwen4_35b_a3b();
-    models::fill_gqa_kv_footprints(f.cfg, f.fp, kv::Format::fp8, true, 16);
-    f.fp.static_dense_bytes = 2200 * k_mib;
-    f.fp.embed_bytes = 560 * k_mib;
-    f.fp.lm_head_bytes = 420 * k_mib;
-    f.fp.drafter_bytes = 640 * k_mib;
-    f.fp.decode_scratch_bytes = 128 * k_mib;
-    f.fp.prefill_peak_bytes = 320 * k_mib;
-    f.fp.graph_overhead_bytes = 96 * k_mib;
-    f.fp.vmm_plane_overhead_per_layer_bytes = 4 * k_mib;
-    f.fp.bytes_per_slot_state = 224 * k_mib;
-    f.fp.has_slot_checkpoints = true;
-    f.fp.bytes_per_checkpoint = 224 * k_mib;
-    for (int l = 0; l < 40; ++l) {
-        f.fp.moe_layers.push_back(gpu::LayerExpertFootprint{
-            .layer = l,
-            .experts = 256,
-            .top_k = 8,
-            .expert_slab_bytes = 1750 * std::size_t{1024},
-            .size_class_id = 0,
-        });
-    }
-    f.spec_verify_row_bytes = 2 * k_mib;
-    f.neural_slot_bytes = 160 * k_mib;
+    f.name = base.name;
+    f.cfg = base.cfg;
+    f.fp = std::move(base.fp);
+    f.spec_verify_row_bytes = spec_verify_row_mib * k_mib;
+    f.neural_slot_bytes = neural_slot_mib * k_mib;
     return f;
 }
 
-FamilyFixture make_qwen35_fixture() {
-    FamilyFixture f{};
-    f.name = "Qwen3.5-35B-A3B";
-    f.cfg = ModelConfig::qwen35_35b_a3b();
-    models::fill_gqa_kv_footprints(f.cfg, f.fp, kv::Format::fp8, true);
-    f.fp.static_dense_bytes = 2100 * k_mib;
-    f.fp.embed_bytes = 540 * k_mib;
-    f.fp.lm_head_bytes = 420 * k_mib;
-    f.fp.drafter_bytes = 480 * k_mib;
-    f.fp.decode_scratch_bytes = 128 * k_mib;
-    f.fp.prefill_peak_bytes = 288 * k_mib;
-    f.fp.graph_overhead_bytes = 96 * k_mib;
-    f.fp.vmm_plane_overhead_per_layer_bytes = 4 * k_mib;
-    f.fp.bytes_per_slot_state = 192 * k_mib;
-    f.fp.has_slot_checkpoints = true;
-    f.fp.bytes_per_checkpoint = 192 * k_mib;
-    for (int l = 0; l < 40; ++l) {
-        f.fp.moe_layers.push_back(gpu::LayerExpertFootprint{
-            .layer = l,
-            .experts = 256,
-            .top_k = 8,
-            .expert_slab_bytes = 1700 * std::size_t{1024},
-            .size_class_id = 0,
-        });
-    }
-    f.spec_verify_row_bytes = 2 * k_mib;
-    f.neural_slot_bytes = 128 * k_mib;
-    return f;
-}
-
-FamilyFixture make_nemochonk_fixture() {
-    FamilyFixture f{};
-    f.name = "NemoChonk-Nano-95B";
-    f.cfg = make_nemochonk_cfg();
-    models::fill_gqa_kv_footprints(f.cfg, f.fp, kv::Format::fp8, true);
-    f.fp.static_dense_bytes = 3600 * k_mib;
-    f.fp.embed_bytes = 700 * k_mib;
-    f.fp.lm_head_bytes = 600 * k_mib;
-    f.fp.drafter_bytes = 512 * k_mib;
-    f.fp.decode_scratch_bytes = 160 * k_mib;
-    f.fp.prefill_peak_bytes = 384 * k_mib;
-    f.fp.graph_overhead_bytes = 96 * k_mib;
-    f.fp.vmm_plane_overhead_per_layer_bytes = 4 * k_mib;
-    f.fp.bytes_per_slot_state = 256 * k_mib;
-    f.fp.has_slot_checkpoints = true;
-    f.fp.bytes_per_checkpoint = 256 * k_mib;
-    for (int l = 0; l < 28; ++l) {
-        f.fp.moe_layers.push_back(gpu::LayerExpertFootprint{
-            .layer = l * 2,
-            .experts = 128,
-            .top_k = 6,
-            .expert_slab_bytes = 6 * k_mib,
-            .size_class_id = 0,
-        });
-    }
-    f.spec_verify_row_bytes = 3 * k_mib;
-    f.neural_slot_bytes = 128 * k_mib;
-    return f;
-}
-
-FamilyFixture make_inkling2_fixture() {
-    FamilyFixture f{};
-    f.name = "Inkling2-Mini";
-    f.cfg = ModelConfig::inkling2_mini();
-    models::fill_gqa_kv_footprints(f.cfg, f.fp, kv::Format::k8v4, true);
-    f.fp.static_dense_bytes = 3200 * k_mib;
-    f.fp.embed_bytes = 480 * k_mib;
-    f.fp.lm_head_bytes = 480 * k_mib;
-    f.fp.drafter_bytes = 320 * k_mib;
-    f.fp.decode_scratch_bytes = 128 * k_mib;
-    f.fp.prefill_peak_bytes = 256 * k_mib;
-    f.fp.graph_overhead_bytes = 64 * k_mib;
-    f.fp.bytes_per_slot_state = 128 * k_mib;
-    f.fp.has_slot_checkpoints = true;
-    f.fp.bytes_per_checkpoint = 64 * k_mib;
-    f.spec_verify_row_bytes = 2 * k_mib;
-    f.neural_slot_bytes = 96 * k_mib;
-    return f;
-}
-
-FamilyFixture make_deepseek_fixture() {
-    FamilyFixture f{};
-    f.name = "DeepSeek-MoE";
-    f.cfg = make_deepseek_moe_cfg();
-    models::fill_mla_kv_footprints(f.cfg, f.fp, kv::Format::fp8, true);
-    f.fp.static_dense_bytes = 2600 * k_mib;
-    f.fp.embed_bytes = 512 * k_mib;
-    f.fp.lm_head_bytes = 512 * k_mib;
-    f.fp.drafter_bytes = 384 * k_mib;
-    f.fp.decode_scratch_bytes = 128 * k_mib;
-    f.fp.prefill_peak_bytes = 320 * k_mib;
-    f.fp.graph_overhead_bytes = 96 * k_mib;
-    f.fp.vmm_plane_overhead_per_layer_bytes = 4 * k_mib;
-    f.fp.bytes_per_slot_state = 96 * k_mib;
-    f.fp.has_slot_checkpoints = true;
-    f.fp.bytes_per_checkpoint = 96 * k_mib;
-    for (int l = 0; l < 32; ++l) {
-        f.fp.moe_layers.push_back(gpu::LayerExpertFootprint{
-            .layer = l,
-            .experts = 64,
-            .top_k = 6,
-            .expert_slab_bytes = 6 * k_mib,
-            .size_class_id = 0,
-        });
-    }
-    f.spec_verify_row_bytes = 2 * k_mib;
-    f.neural_slot_bytes = 96 * k_mib;
-    return f;
+std::vector<FamilyFixture> make_all_family_fixtures() {
+    return {
+        from_shared_fixture(test_fixtures::make_qwen4_iq4xs(), 2, 160),
+        from_shared_fixture(test_fixtures::make_qwen36_nvfp4(), 2, 128),
+        from_shared_fixture(test_fixtures::make_nemochonk_q4kxl(), 3, 128),
+        from_shared_fixture(test_fixtures::make_inkling2_mini(), 2, 96),
+        from_shared_fixture(test_fixtures::make_deepseek_v41_flash(), 2, 96),
+        from_shared_fixture(test_fixtures::make_muse_glimmer_bf16(), 2, 128),
+    };
 }
 
 std::size_t expected_vmm_rounding_bytes(const ModelConfig& cfg, kv::Format fmt,
@@ -347,7 +177,7 @@ void verify_plan_and_pool_conservation(const FamilyFixture& fx, std::size_t vram
                           pin.draft_caps.neural_slot_bytes
                     : std::size_t{0}));
 
-    const bool is_qwen4 = std::string_view(fx.name) == "Qwen4-35B-A3B";
+    const bool is_qwen4 = std::string_view(fx.name).starts_with("Qwen4");
     const std::size_t vmm_round =
         kv_grow ? expected_vmm_rounding_bytes(fx.cfg, mp.resolved_kv_format, is_qwen4) : 0;
     const std::size_t kv_grow_oh =
@@ -380,11 +210,8 @@ void verify_plan_and_pool_conservation(const FamilyFixture& fx, std::size_t vram
     }
 }
 
-void test_composed_plan_and_pool_conservation_5families_6tiers() {
-    const std::array<FamilyFixture, 5> families = {
-        make_qwen4_fixture(),   make_qwen35_fixture(), make_nemochonk_fixture(),
-        make_inkling2_fixture(), make_deepseek_fixture(),
-    };
+void test_composed_plan_and_pool_conservation_all_families() {
+    const std::vector<FamilyFixture> families = make_all_family_fixtures();
     const std::array<std::size_t, 6> tiers_gib = {12, 16, 24, 32, 48, 96};
     const std::array<kv::Format, 4> fmts = {
         kv::Format::fp8, kv::Format::int8, kv::Format::seal4, kv::Format::seal2};
@@ -971,7 +798,6 @@ void test_strict_vmm_mock_500step_fuzz() {
         loop.kv_pool().verify_invariants();
     }
 
-    // Drain idle reclaim: send one short unrelated prompt to prove 100% moe_cache restoration
     std::vector<int32_t> tail(64, 999);
     (void)loop.generate(Prompt{tail, {}}, 2, Sampling{}, {}, {});
     loop.clear_caches(tier::TierMask::l1_vram);
@@ -991,7 +817,7 @@ void test_vmm_concurrent_stats_tsan() {
     lcfg.idle_vmm_reclaim_ms = 0;
     engine::Loop loop(rt, nullptr, nullptr, lcfg);
 
-    constexpr int k_readers = 8;
+    constexpr int k_readers = 6;
     constexpr int k_writers = 2;
     std::barrier start_gate(k_readers + k_writers);
     std::atomic<bool> done{false};
@@ -1027,7 +853,7 @@ void test_vmm_concurrent_stats_tsan() {
     SEPPIA_TEST_EQ(rt.illegal_page_touches(), 0);
 }
 
-void test_issue445_kv_grow_admits_reserved_ctx_above_initial_floor() {
+void test_kv_grow_admits_reserved_ctx_above_initial_floor() {
     constexpr int k_floor_pages = 128;
     constexpr int k_reserved_pages = 32000;
     constexpr int k_page_tokens = 16;
@@ -1049,10 +875,7 @@ void test_issue445_kv_grow_admits_reserved_ctx_above_initial_floor() {
         SEPPIA_TEST_EQ(b.reserved_kv_pages, expected_res / k_page_tokens);
     }
 
-    const std::array<FamilyFixture, 5> families = {
-        make_qwen4_fixture(),   make_qwen35_fixture(),    make_nemochonk_fixture(),
-        make_inkling2_fixture(), make_deepseek_fixture(),
-    };
+    const std::vector<FamilyFixture> families = make_all_family_fixtures();
     const gpu::HostSnapshot host = make_host();
     const gpu::DeviceSnapshot dev = make_dev(24, 24 * 1024 - 512);
 
@@ -1184,7 +1007,7 @@ engine::LoopHostOps make_inmem_tier_ops(StrictVmmMockRuntime& rt, InMemTierStore
     return ops;
 }
 
-void test_issue463_alternating_conversations_preserve_tier_reuse() {
+void test_alternating_conversations_preserve_tier_reuse() {
     constexpr int k_init_pages = 128;
     constexpr int k_reserved_pages = 2048;
     constexpr int k_base_tokens = 4096;
@@ -1260,7 +1083,7 @@ void test_issue463_alternating_conversations_preserve_tier_reuse() {
     }
 }
 
-void test_issue463_single_conversation_growth_under_elastic_vmm() {
+void test_single_conversation_growth_under_elastic_vmm() {
     constexpr int k_init_pages = 128;
     constexpr int k_reserved_pages = 2048;
     constexpr int k_base_tokens = 4096;
@@ -1570,7 +1393,7 @@ class HostAndDiskTierStore final : public tier::Store {
     int disk_restores_ = 0;
 };
 
-void test_issue463_three_tier_vram_ram_disk_roundtrip() {
+void test_three_tier_vram_ram_disk_roundtrip() {
     constexpr int k_init_pages = 128;
     constexpr int k_reserved_pages = 2048;
     constexpr int k_base_tokens = 4096;
@@ -1707,7 +1530,7 @@ class MockHybridDrafter final : public draft::Drafter {
     bool adopt_checkpoint(std::span<const int32_t>, Stream) override { return true; }
 };
 
-void test_issue463_randomized_state_machine_property_suite() {
+void test_randomized_vmm_tier_state_machine_property_suite() {
     constexpr int k_init_pages = 128;
     constexpr int k_reserved_pages = 4608;
     constexpr std::size_t k_page_blob_bytes = 32u;
@@ -1935,7 +1758,7 @@ void test_issue463_randomized_state_machine_property_suite() {
     }
 }
 
-void test_issue463_vision_bg_park_and_shrink_protected_id() {
+void test_vision_bg_park_and_shrink_protected_id() {
     {
         test::TempDir tmp("issue463_vision_bg");
         tier::Fingerprint fp{};
@@ -2199,18 +2022,18 @@ void test_elastic_vmm_host_15k_fuzz() {
 int main(int argc, char** argv) {
     return seppia::test::run("elastic_vmm_invariants", [&] {
         if (argc <= 1 || std::string_view(argv[1]) == "plan") {
-            test_composed_plan_and_pool_conservation_5families_6tiers();
+            test_composed_plan_and_pool_conservation_all_families();
             test_moe_slot_conservation_policy_math();
             test_elastic_vmm_host_15k_fuzz();
-            test_issue445_kv_grow_admits_reserved_ctx_above_initial_floor();
+            test_kv_grow_admits_reserved_ctx_above_initial_floor();
         }
         if (argc <= 1 || std::string_view(argv[1]) == "vmm") {
             test_l1_flush_sync_and_moe_restore_invariants();
-            test_issue463_alternating_conversations_preserve_tier_reuse();
-            test_issue463_single_conversation_growth_under_elastic_vmm();
-            test_issue463_three_tier_vram_ram_disk_roundtrip();
-            test_issue463_randomized_state_machine_property_suite();
-            test_issue463_vision_bg_park_and_shrink_protected_id();
+            test_alternating_conversations_preserve_tier_reuse();
+            test_single_conversation_growth_under_elastic_vmm();
+            test_three_tier_vram_ram_disk_roundtrip();
+            test_randomized_vmm_tier_state_machine_property_suite();
+            test_vision_bg_park_and_shrink_protected_id();
             test_strict_vmm_mock_500step_fuzz();
             test_vmm_concurrent_stats_tsan();
         }

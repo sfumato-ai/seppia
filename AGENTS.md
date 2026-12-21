@@ -47,8 +47,8 @@ Keep the layer dependency DAG strictly acyclic:
 | Layer / Gate | Exact Command | What It Guards & When Agents Must Run It |
 | :--- | :--- | :--- |
 | **Single-command pre-merge gate** | `python3 scripts/premerge_gate.py --build build/sm89 --mode <lint\|cpu\|gpu\|auto>` | Mandatory before every PR/handoff (`lint` ~20s; `cpu` 0-skip CPU + `5×` `-L mt`; `gpu` adds spills + `-L l0` + CUDA sanitizers). |
-| **CPU unit & serve tests** | `cmake --workflow --preset cpu-tests` | Zero-GPU host suite (parsers, registry, tokenizer, HTTP/SSE, scheduler, C API). |
-| **Host ASan + LSan + UBSan** | `cmake --workflow --preset cpu-asan` | Memory/UB/leak gate (`scripts/lsan.supp`). Run on parser, HTTP, C ABI, RAII, or memory edits. |
+| **CPU unit & serve tests** | `cmake --workflow --preset cpu-tests` | Zero-GPU host suite (parsers, registry, tokenizer, HTTP/SSE, scheduler, C++20 SDK). |
+| **Host ASan + LSan + UBSan** | `cmake --workflow --preset cpu-asan` | Memory/UB/leak gate (`scripts/lsan.supp`). Run on parser, HTTP, C++20 SDK, RAII, or memory edits. |
 | **Host ThreadSanitizer (`5×`)** | `cmake --workflow --preset cpu-tsan` + `python3 scripts/premerge_gate.py --step ctest-mt --build build/cpu-tsan --repeat 5` | Data-race & lock-order gate across server, scheduler, and concurrency suites. |
 | **SASS register spills** | `python3 scripts/check_spills.py build/dev --strict-hot` | Enforces `0` hot spills (`STACK:0 LOCAL:0 0 STL/LDL`) across `sm_86`/`sm_89`/`sm_120`/`sm_120a`. |
 | **Refactor parity guard** | `python3 scripts/check_refactor_parity.py snapshot --repo . --build build/sm89 --out <before>.json` + `compare --before <before>.json --after <after>.json [--rename-map old=new]` | 5-way mechanical conservation gate for multi-file refactors/splits: critical compile/SIMD flags, CUDA kernels & spills, CTest targets, source markers (`perf::state().note`, NVTX, model registration), and exported `seppia::` symbols. |

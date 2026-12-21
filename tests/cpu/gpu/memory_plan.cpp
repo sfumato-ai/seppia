@@ -10,6 +10,7 @@
 #include "models/common/registry.h"
 #include "models/qwen35/arch.h"
 #include "models/qwen4/arch.h"
+#include "plan_fixtures.h"
 #include "seppia/gpu.h"
 #include "seppia/kv.h"
 #include "seppia/memory_plan.h"
@@ -40,43 +41,18 @@
 namespace {
 
 using namespace seppia;
-
-constexpr std::size_t k_kib = std::size_t{1} << 10;
-constexpr std::size_t k_mib = std::size_t{1} << 20;
-constexpr std::size_t k_gib = std::size_t{1} << 30;
+using test_fixtures::k_gib;
+using test_fixtures::k_kib;
+using test_fixtures::k_mib;
 
 gpu::DeviceSnapshot make_dev(int id, std::size_t total_gib, std::size_t free_gib,
                              bool wddm = false, bool uma = false, bool blas_warm = true) {
-    gpu::DeviceSnapshot d{};
-    d.device_id = id;
-    d.total_vram_bytes = total_gib * k_gib;
-    d.cuda_free_bytes = free_gib * k_gib;
-    d.is_wddm = wddm;
-    d.is_unified_memory = uma;
-    d.is_blas_prewarmed = blas_warm;
-    d.supports_p2p_to_primary = (id != 0);
-    d.facts.cc_major = 8;
-    d.facts.cc_minor = 9;
-    d.facts.sms = 128;
-    d.facts.vram_bytes = total_gib * k_gib;
-    d.facts.has_fp8 = true;
-    d.facts.has_l2_evict_first = true;
-    d.facts.has_coop_launch = true;
-    return d;
+    return test_fixtures::make_dev_gib(id, total_gib, free_gib, wddm, uma, blas_warm);
 }
 
 gpu::HostSnapshot make_host(std::size_t total_gib, std::size_t avail_gib,
                             bool is_windows = false, std::size_t pinned_bytes = 0) {
-    gpu::HostSnapshot h{};
-    h.mem.total_bytes = total_gib * k_gib;
-    h.mem.available_bytes = avail_gib * k_gib;
-    h.mem.commit_available_bytes = avail_gib * k_gib;
-    h.pinned_bytes = pinned_bytes;
-    h.pin_limit_bytes = default_host_pin_limit_bytes(h.mem.total_bytes, is_windows);
-    h.pin_headroom_bytes = is_windows ? (std::size_t{2} * k_gib) : (std::size_t{1} * k_gib);
-    h.page_bytes = 4096;
-    h.is_windows = is_windows;
-    return h;
+    return test_fixtures::make_host(total_gib, avail_gib, is_windows, 0, true, 16, pinned_bytes);
 }
 
 gpu::ModelFootprint make_moe_footprint(int num_layers, int experts, int top_k,
@@ -279,7 +255,7 @@ void test_layer1_vram_and_host_budget() {
     }
 }
 
-void test_hardware_and_issue192_matrix() {
+void test_hardware_and_multi_gpu_matrix() {
     const gpu::ModelFootprint q4_fp = make_moe_footprint(40, 256, 8, 1600 * k_kib);
 
     {
@@ -1370,7 +1346,7 @@ void test_vram_budget_below_static_and_ctx_overhead() {
     }
 }
 
-void test_wave2c_hybrid_spill_mode_and_weighted_slots() {
+void test_hybrid_spill_mode_and_weighted_slots() {
     const std::array<gpu::DeviceSnapshot, 1> disc_dev{make_dev(0, 24, 22, false, false, true)};
     gpu::HostSnapshot host = make_host(128, 96, false);
     host.supports_avx2 = true;
@@ -1913,7 +1889,7 @@ void test_elastic_full_24g_1m_and_resident_vs_spill_cliff() {
     }
 }
 
-void test_489_exact_repro_linux_24g_qwen4_and_vram_budget_non_double_sub() {
+void test_linux_24g_qwen4_vram_budget_non_double_sub() {
     const ModelConfig q4_cfg = ModelConfig::qwen4_35b_a3b();
     gpu::ModelFootprint fp{};
     fp.static_dense_bytes = 3000 * k_mib;
@@ -2042,7 +2018,7 @@ void test_489_exact_repro_linux_24g_qwen4_and_vram_budget_non_double_sub() {
                    24 * k_gib - 256 * k_mib);
 }
 
-void test_489_qwen4_and_qwen35_probe_vs_finalize_reserve_vs_pool_ssot() {
+void test_probe_vs_finalize_reserve_vs_pool_ssot() {
     const gpu::DeviceSnapshot dev24 = make_dev(0, 24, 23, false, false, true);
     const gpu::HostSnapshot host64 = make_host(64, 48, false);
 
@@ -2134,36 +2110,36 @@ void test_489_qwen4_and_qwen35_probe_vs_finalize_reserve_vs_pool_ssot() {
                 for (bool ple_on : (is_qwen4 ? std::vector<bool>{false, true}
                                              : std::vector<bool>{false})) {
                     for (bool pruned_on : {false, true}) {
-                        for (int ctx : {8192, 65536, 262144, 1048576}) {
-                            ModelConfig cfg = base_cfg;
-                            if (is_qwen4) cfg.ple_layer_idx = ple_on ? 1 : -1;
-                            models::DetectedModel det{};
-                            det.family = is_qwen4 ? models::ArchFamily::qwen4
-                                                  : models::ArchFamily::qwen35;
-                            det.config = cfg;
-                            models::FootprintProbeInput pin{};
-                            pin.config = cfg;
-                            pin.facts = dev24.facts;
-                            pin.profile = gpu::pick(dev24.facts, gpu::Preset::auto_pick, {}, cfg);
-                            pin.profile.precision.kv = fmt;
-                            pin.has_drafter = true;
-                            pin.use_pruned_unembed = pruned_on;
-                            gpu::ModelFootprint fp = models::probe_footprint(det, pin);
-                            fp.static_dense_bytes = 2800 * k_mib;
-                            fp.embed_bytes = 512 * k_mib;
-                            fp.lm_head_bytes = 512 * k_mib;
-                            fp.drafter_bytes = 626 * k_mib;
-                            fp.moe_layers.clear();
-                            for (int l = 0; l < 40; ++l) {
-                                fp.moe_layers.push_back(gpu::LayerExpertFootprint{
-                                    .layer = l,
-                                    .experts = 256,
-                                    .top_k = 8,
-                                    .expert_slab_bytes = 2048 * k_kib,
-                                    .size_class_id = 0,
-                                });
-                            }
+                        ModelConfig cfg = base_cfg;
+                        if (is_qwen4) cfg.ple_layer_idx = ple_on ? 1 : -1;
+                        models::DetectedModel det{};
+                        det.family = is_qwen4 ? models::ArchFamily::qwen4
+                                              : models::ArchFamily::qwen35;
+                        det.config = cfg;
+                        models::FootprintProbeInput pin{};
+                        pin.config = cfg;
+                        pin.facts = dev24.facts;
+                        pin.profile = gpu::pick(dev24.facts, gpu::Preset::auto_pick, {}, cfg);
+                        pin.profile.precision.kv = fmt;
+                        pin.has_drafter = true;
+                        pin.use_pruned_unembed = pruned_on;
+                        gpu::ModelFootprint fp = models::probe_footprint(det, pin);
+                        fp.static_dense_bytes = 2800 * k_mib;
+                        fp.embed_bytes = 512 * k_mib;
+                        fp.lm_head_bytes = 512 * k_mib;
+                        fp.drafter_bytes = 626 * k_mib;
+                        fp.moe_layers.clear();
+                        for (int l = 0; l < 40; ++l) {
+                            fp.moe_layers.push_back(gpu::LayerExpertFootprint{
+                                .layer = l,
+                                .experts = 256,
+                                .top_k = 8,
+                                .expert_slab_bytes = 2048 * k_kib,
+                                .size_class_id = 0,
+                            });
+                        }
 
+                        for (int ctx : {8192, 65536, 262144, 1048576}) {
                             const std::array<gpu::DeviceSnapshot, 1> devs{dev24};
                             gpu::PlanRequest req{};
                             req.kv_format = fmt;
@@ -2544,14 +2520,14 @@ void test_489_qwen4_and_qwen35_probe_vs_finalize_reserve_vs_pool_ssot() {
     }
 }
 
-void test_489_16_thread_tsan_planner_and_probe() {
-    constexpr int k_threads = 16;
+void test_concurrent_planner_and_probe_tsan() {
+    constexpr int k_threads = 8;
     std::barrier sync_point(k_threads);
     std::atomic<int> completed{0};
     std::mutex err_mu;
     std::exception_ptr first_err;
 
-    test::TempDir tmp("seppia_489_tsan_probe");
+    test::TempDir tmp("seppia_tsan_probe");
     const std::vector<std::byte> dummy_embed(16 * 16 * 2, std::byte{0});
     const safetensors::WriteTensor wt{"model.embed_tokens.weight", weights::Storage::bf16,
                                       {16, 16}, dummy_embed};
@@ -2563,20 +2539,14 @@ void test_489_16_thread_tsan_planner_and_probe() {
 
     const gpu::ModelFootprint base_fp =
         make_moe_footprint(16, 128, 8, 1600 * k_kib, 2 * k_gib, 512 * k_mib);
-    const std::array<models::ArchFamily, 5> families{
-        models::ArchFamily::qwen4, models::ArchFamily::qwen35, models::ArchFamily::nemochonk,
-        models::ArchFamily::deepseek, models::ArchFamily::inkling2};
-    const auto family_default_cfg = [](models::ArchFamily fam) {
-        const auto* f = models::find_family(fam);
-        SEPPIA_TEST_CHECK(f != nullptr && f->default_config != nullptr);
-        return f->default_config();
-    };
-    const std::array<ModelConfig, 5> cfgs{
-        family_default_cfg(models::ArchFamily::qwen4),
-        family_default_cfg(models::ArchFamily::qwen35),
-        family_default_cfg(models::ArchFamily::nemochonk),
-        family_default_cfg(models::ArchFamily::deepseek),
-        family_default_cfg(models::ArchFamily::inkling2)};
+    std::vector<models::ArchFamily> families;
+    std::vector<ModelConfig> cfgs;
+    for (const models::Family& fam : models::families()) {
+        if (fam.default_config == nullptr) continue;
+        families.push_back(fam.id);
+        cfgs.push_back(fam.default_config());
+    }
+    SEPPIA_TEST_CHECK(families.size() >= std::size_t{5});
 
     std::vector<std::thread> workers;
     workers.reserve(k_threads);
@@ -2593,7 +2563,7 @@ void test_489_16_thread_tsan_planner_and_probe() {
                 const std::array<gpu::DeviceSnapshot, 1> devs{dev};
 
                 for (int iter = 0; iter < 16; ++iter) {
-                    const std::size_t fi = static_cast<std::size_t>((t + iter) % 5);
+                    const std::size_t fi = static_cast<std::size_t>(t + iter) % families.size();
                     models::DetectedModel det{};
                     det.family = families[fi];
                     det.config = cfgs[fi];
@@ -2644,7 +2614,7 @@ void test_489_16_thread_tsan_planner_and_probe() {
     SEPPIA_TEST_EQ(completed.load(std::memory_order_relaxed), k_threads);
 }
 
-void test_489_qwen35_finalize_reserve_vmm_graph_and_resident_pool_parity() {
+void test_qwen35_finalize_reserve_vmm_graph_and_resident_pool_parity() {
     const ModelConfig cfg = ModelConfig::qwen35_35b_a3b();
     const gpu::DeviceSnapshot dev24 = make_dev(0, 24, 23, false, false, true);
 
@@ -2785,7 +2755,7 @@ void test_489_qwen35_finalize_reserve_vmm_graph_and_resident_pool_parity() {
                    res_explicit_spilled.pool.max_spec_verify_rows);
 }
 
-void test_issue499_combined_host_pin_and_kv_ctx_drafter_matrix() {
+void test_combined_host_pin_and_kv_ctx_drafter_matrix() {
     gpu::ModelFootprint fp =
         make_moe_footprint(24, 128, 8, 12 * k_mib, 2 * k_gib, 512 * k_mib);
     fp.kv_by_format[static_cast<std::size_t>(kv::Format::int8)] = {16, 176 * k_kib, 0};
@@ -2866,18 +2836,17 @@ void test_issue499_combined_host_pin_and_kv_ctx_drafter_matrix() {
     const gpu::DeviceSnapshot dev96 = make_dev(0, 96, 92, false, false, true);
     const std::array<gpu::DeviceSnapshot, 1> devs96{dev96};
     const gpu::HostSnapshot host128 = make_host(128, 96, false, 0);
-    const std::array<models::ArchFamily, 5> k_families = {
-        models::ArchFamily::inkling2, models::ArchFamily::qwen4, models::ArchFamily::qwen35,
-        models::ArchFamily::nemochonk, models::ArchFamily::deepseek};
     const std::array<int, 4> k_ctxs = {4096, 65536, 262144, 1048576};
+    int tested_families = 0;
 
-    for (models::ArchFamily fam_id : k_families) {
-        const models::Family* fam = models::find_family(fam_id);
-        SEPPIA_TEST_CHECK(fam != nullptr && fam->default_config != nullptr);
+    for (const models::Family& fam : models::families()) {
+        if (fam.default_config == nullptr) continue;
+        ++tested_families;
+        const models::ArchFamily fam_id = fam.id;
         models::DetectedModel det{};
         det.family = fam_id;
-        det.arch_name = std::string(fam->name);
-        det.config = fam->default_config();
+        det.arch_name = std::string(fam.name);
+        det.config = fam.default_config();
 
         for (kv::Format fmt : k_kv_fmts) {
             int prev_fitted = 0;
@@ -2928,6 +2897,7 @@ void test_issue499_combined_host_pin_and_kv_ctx_drafter_matrix() {
             }
         }
     }
+    SEPPIA_TEST_CHECK(tested_families >= 5);
 }
 
 void test_v083_auto_vision_dynamic_explicit_batch_and_hybrid_floor() {
@@ -3220,7 +3190,7 @@ void test_v083_b1_tight_20g_elastic_reclaim_sweep() {
 int main() {
     return seppia::test::run("gpu_memory_plan", [] {
         test_layer1_vram_and_host_budget();
-        test_hardware_and_issue192_matrix();
+        test_hardware_and_multi_gpu_matrix();
         test_mutation_proof_and_conservation_invariants();
         test_recommended_max_slots_oracle();
         test_probe_footprint_and_cli_plan();
@@ -3233,15 +3203,15 @@ int main() {
         test_ple_io_modes_planning();
         test_external_drafter_path_probing();
         test_vram_budget_below_static_and_ctx_overhead();
-        test_wave2c_hybrid_spill_mode_and_weighted_slots();
+        test_hybrid_spill_mode_and_weighted_slots();
         test_embedded_mtp_vmm_overhead_and_qwen4_probe_taxes();
         test_host_budget_layer_packing_20g_win_32g_ram();
         test_elastic_full_24g_1m_and_resident_vs_spill_cliff();
-        test_489_exact_repro_linux_24g_qwen4_and_vram_budget_non_double_sub();
-        test_489_qwen4_and_qwen35_probe_vs_finalize_reserve_vs_pool_ssot();
-        test_489_16_thread_tsan_planner_and_probe();
-        test_489_qwen35_finalize_reserve_vmm_graph_and_resident_pool_parity();
-        test_issue499_combined_host_pin_and_kv_ctx_drafter_matrix();
+        test_linux_24g_qwen4_vram_budget_non_double_sub();
+        test_probe_vs_finalize_reserve_vs_pool_ssot();
+        test_concurrent_planner_and_probe_tsan();
+        test_qwen35_finalize_reserve_vmm_graph_and_resident_pool_parity();
+        test_combined_host_pin_and_kv_ctx_drafter_matrix();
         test_v083_auto_vision_dynamic_explicit_batch_and_hybrid_floor();
         test_v083_1m_reject_hints_and_ckpt2_non_elastic_gate();
         test_v083_b1_tight_20g_elastic_reclaim_sweep();

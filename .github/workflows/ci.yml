@@ -167,6 +167,13 @@ jobs:
           if python3 -c "import sys" >/dev/null 2>&1; then PY=python3; else PY=python; fi
           "$PY" scripts/premerge_gate.py --step ctest-cpu --build build-cpu
 
+      - name: Verify C++20 SDK install & downstream consumer compile/link
+        shell: bash
+        run: |
+          set -euo pipefail
+          if python3 -c "import sys" >/dev/null 2>&1; then PY=python3; else PY=python; fi
+          "$PY" scripts/check_sdk_install.py --build build-cpu
+
   linux-cpu-asan:
     name: Linux CPU Tests (Clang 18 · ASan + LSan + UBSan)
     runs-on: ubuntu-24.04

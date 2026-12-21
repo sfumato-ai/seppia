@@ -1535,19 +1535,23 @@ bool test_gdn_deferred_fold_and_l2_persist_lifecycle(const GpuContext& ctx, Rng&
 
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
     if (skip_without_gpu()) return seppia::test::k_skip_code;
-    return seppia::test::run("kernels_qwen4_vision", [] {
+    bool fast = false;
+    for (int i = 1; i < argc; ++i) {
+        if (std::string_view(argv[i]) == "--fast") fast = true;
+    }
+    return seppia::test::run("kernels_qwen4_vision", [fast] {
         GpuContext ctx;
         Rng rng(20261204ULL);
         bool ok = true;
         ok &= test_patchify(ctx, rng, 64, 96);
-        ok &= test_patchify(ctx, rng, 50, 70);
+        if (!fast) ok &= test_patchify(ctx, rng, 50, 70);
         ok &= test_embed_assemble(ctx, rng, 2, 3);
         ok &= test_layernorm(ctx, rng);
         ok &= test_dequant_int4(ctx, rng);
         ok &= test_qkv_and_attention(ctx, rng, 4, 4);
-        ok &= test_qkv_and_attention(ctx, rng, 3, 7);
+        if (!fast) ok &= test_qkv_and_attention(ctx, rng, 3, 7);
         ok &= test_w4a8_mlp_parity(ctx, rng);
         ok &= test_imrope(ctx, rng);
         if (const char* mmproj = std::getenv("SEPPIA_QWEN4_MMPROJ"); mmproj && *mmproj) {
@@ -1620,7 +1624,8 @@ int main() {
                             cosine_bf16(ref_bf16, out));
             }
         }
-        for (int m : {1, 8, 64, 73}) {
+        const std::vector<int> hc_ms = fast ? std::vector<int>{1, 8} : std::vector<int>{1, 8, 64, 73};
+        for (int m : hc_ms) {
             ok &= test_hc_post_combine(ctx, rng, m, false, false, true, true);
             ok &= test_hc_post_combine(ctx, rng, m, false, false, false, false);
             ok &= test_hc_post_combine(ctx, rng, m, true, true, true, true);
@@ -1632,17 +1637,21 @@ int main() {
         static_assert(q4k::supports_ple_uva_storage(weights::Storage::q8_0));
         static_assert(q4k::supports_ple_uva_storage(weights::Storage::fp8_e4m3));
         static_assert(q4k::supports_ple_uva_storage(weights::Storage::bf16));
+        const std::vector<int> ple_hds = fast ? std::vector<int>{128} : std::vector<int>{128, 64};
+        const std::vector<int> ple_ms = fast ? std::vector<int>{1} : std::vector<int>{1, 8};
         for (weights::Storage st : {weights::Storage::iq4_nl, weights::Storage::q4_1,
                                     weights::Storage::q8_0, weights::Storage::bf16}) {
-            for (int hd : {128, 64}) {
-                for (int m : {1, 8}) {
+            for (int hd : ple_hds) {
+                for (int m : ple_ms) {
                     ok &= test_ple_uva_gather_dequant(ctx, rng, st, hd, m);
                 }
             }
         }
-        for (float sc : {0.005126953125f, 3.5f}) {
-            for (int hd : {128, 64}) {
-                for (int m : {1, 8}) {
+        const std::vector<float> ple_scs =
+            fast ? std::vector<float>{0.005126953125f} : std::vector<float>{0.005126953125f, 3.5f};
+        for (float sc : ple_scs) {
+            for (int hd : ple_hds) {
+                for (int m : ple_ms) {
                     ok &= test_ple_uva_gather_dequant(ctx, rng, weights::Storage::fp8_e4m3, hd, m,
                                                       sc);
                 }

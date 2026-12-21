@@ -1,7 +1,7 @@
 #pragma once
 
 #include "core/math.h"
-#include "kernels/common/expert_types.h"
+#include "seppia/expert_types.h"
 #include "kernels/common/s8tc_moe_layout.h"
 #include "seppia/gpu_facts.h"
 #include "seppia/weights.h"
