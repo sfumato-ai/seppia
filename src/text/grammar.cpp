@@ -74,7 +74,7 @@ bool contains_subsequence(std::span<const int32_t> haystack,
            haystack.end();
 }
 
-bool is_object_schema(const nlohmann::ordered_json& node) noexcept {
+bool is_object_schema(const nlohmann::ordered_json& node) {
     if (const auto t = node.find("type"); t != node.end()) {
         if (t->is_string()) return t->get_ref<const std::string&>() == "object";
         if (t->is_array()) {
@@ -89,14 +89,14 @@ bool is_object_schema(const nlohmann::ordered_json& node) noexcept {
            node.contains("unevaluatedProperties");
 }
 
-bool allows_unbounded_additional_properties(const nlohmann::ordered_json& node,
-                                            bool strict) noexcept {
+bool allows_unbounded_additional_properties(const nlohmann::ordered_json& node, bool strict) {
     if (const auto ap = node.find("additionalProperties"); ap != node.end()) {
         if (ap->is_boolean()) return ap->get<bool>();
         return ap->is_object();
     }
     if (const auto up = node.find("unevaluatedProperties"); up != node.end()) {
-        if (up->is_boolean() && !up->get<bool>()) return false;
+        if (up->is_boolean()) return up->get<bool>();
+        return up->is_object();
     }
     return !strict;
 }
@@ -121,6 +121,15 @@ void normalize_schema_node(nlohmann::ordered_json& node, bool strict, int depth)
             for (const auto& [k, v] : props->items()) {
                 (void)v;
                 max_key_chars = std::max(max_key_chars, static_cast<int>(k.size()));
+            }
+        }
+        if (const auto req = node.find("required"); req != node.end() && req->is_array()) {
+            for (const auto& elem : *req) {
+                if (elem.is_string()) {
+                    max_key_chars = std::max(
+                        max_key_chars,
+                        static_cast<int>(elem.get_ref<const std::string&>().size()));
+                }
             }
         }
         node["propertyNames"] = nlohmann::ordered_json{{"maxLength", max_key_chars}};
@@ -204,8 +213,9 @@ void clear_allowed_tokens(uint32_t* dst_words, int word_count,
 }
 
 void set_all_valid_tokens(uint32_t* dst_words, int word_count, int vocab_size) noexcept {
+    if (dst_words == nullptr || word_count <= 0) return;
     std::memset(dst_words, 0, static_cast<std::size_t>(word_count) * sizeof(uint32_t));
-    if (vocab_size <= 0 || word_count <= 0) return;
+    if (vocab_size <= 0) return;
     const int full_words = std::min(word_count, vocab_size >> 5);
     if (full_words > 0) {
         std::memset(dst_words, 0xFF, static_cast<std::size_t>(full_words) * sizeof(uint32_t));
@@ -353,7 +363,7 @@ std::string build_tag_tool_ebnf(const std::vector<ToolEntry>& tools,
     return ebnf;
 }
 
-std::string build_json_tool_schema(const ToolEntry& tool) {
+nlohmann::ordered_json normalize_tool_args_schema(const ToolEntry& tool) {
     nlohmann::ordered_json args_schema = tool.parameters;
     if (!args_schema.is_object() || args_schema.empty()) {
         args_schema = nlohmann::ordered_json{{"type", "object"}};
@@ -361,11 +371,15 @@ std::string build_json_tool_schema(const ToolEntry& tool) {
         args_schema["type"] = "object";
     }
     normalize_schema_node(args_schema, false, 0);
+    return args_schema;
+}
+
+std::string build_json_tool_schema(const ToolEntry& tool) {
     nlohmann::ordered_json schema{
         {"type", "object"},
         {"properties",
          {{"name", {{"const", tool.name}}},
-          {"args", std::move(args_schema)}}},
+          {"args", normalize_tool_args_schema(tool)}}},
         {"required", nlohmann::ordered_json::array({"name", "args"})},
         {"additionalProperties", false},
     };
@@ -373,14 +387,7 @@ std::string build_json_tool_schema(const ToolEntry& tool) {
 }
 
 std::string build_args_only_schema(const ToolEntry& tool) {
-    nlohmann::ordered_json args_schema = tool.parameters;
-    if (!args_schema.is_object() || args_schema.empty()) {
-        args_schema = nlohmann::ordered_json{{"type", "object"}};
-    } else if (!args_schema.contains("type")) {
-        args_schema["type"] = "object";
-    }
-    normalize_schema_node(args_schema, false, 0);
-    return args_schema.dump();
+    return normalize_tool_args_schema(tool).dump();
 }
 
 std::string build_fn_name_ebnf(const std::vector<ToolEntry>& tools) {

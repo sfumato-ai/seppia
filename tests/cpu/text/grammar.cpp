@@ -1735,6 +1735,29 @@ void test_g6_mistral5_grammar_reliability_pack() {
         SEPPIA_TEST_CHECK(!accept_sequence(
             *c_long_prop, tok, "{\"" + declared55 + "\":1,\"" + extra56 + "\":2}</s>"));
 
+        ResponseFormat rf_strict_uneval{};
+        rf_strict_uneval.kind = ResponseFormatKind::json_schema;
+        rf_strict_uneval.is_strict = true;
+        rf_strict_uneval.schema_json =
+            R"({"type":"object","unevaluatedProperties":true})";
+        auto c_uneval = engine.create_constraint(rf_strict_uneval, prefill);
+        const int mark_uneval = c_uneval->checkpoint();
+        SEPPIA_TEST_CHECK(accept_sequence(*c_uneval, tok, ok_json));
+        c_uneval->rollback_to(mark_uneval);
+        SEPPIA_TEST_CHECK(!accept_sequence(*c_uneval, tok, bad_json));
+
+        ResponseFormat rf_long_req{};
+        rf_long_req.kind = ResponseFormatKind::json_schema;
+        rf_long_req.is_strict = false;
+        rf_long_req.schema_json =
+            R"({"type":"object","required":[")" + declared55 + R"("]})";
+        auto c_long_req = engine.create_constraint(rf_long_req, prefill);
+        const int mark_req = c_long_req->checkpoint();
+        SEPPIA_TEST_CHECK(accept_sequence(*c_long_req, tok, "{\"" + declared55 + "\":1}</s>"));
+        c_long_req->rollback_to(mark_req);
+        SEPPIA_TEST_CHECK(!accept_sequence(
+            *c_long_req, tok, "{\"" + declared55 + "\":1,\"" + extra56 + "\":2}</s>"));
+
         ToolChoice tc_search{ToolChoiceKind::named, "search-docs"};
         auto c_tool = engine.create_tool_constraint(tc_search, hyphen_tools, false, false, prefill);
         const int mark_tool = c_tool->checkpoint();
