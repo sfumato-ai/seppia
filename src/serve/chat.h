@@ -68,6 +68,10 @@ int effective_thinking_budget(int max_new_tokens, std::optional<int> explicit_bu
                               int reserve_tokens, bool has_tools = false,
                               int thinking_max_tokens = 0) noexcept;
 
+ImageOptions effective_image_options(const ImageOptions& base, const Engine& engine);
+bool resolve_multi_model_images_enabled(std::span<const ModelSpec> specs, bool initial_has_vision,
+                                        bool explicit_vision_off, bool use_preset) noexcept;
+
 uint64_t siphash24(uint64_t k0, uint64_t k1, std::span<const uint8_t> data) noexcept;
 uint64_t derive_tenant_ns(std::string_view cache_ns_header, std::string_view presented_api_key,
                           tier::CacheIsolation isolation = tier::CacheIsolation::tenant) noexcept;

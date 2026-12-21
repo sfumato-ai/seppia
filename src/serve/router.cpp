@@ -13,6 +13,26 @@
 #include <utility>
 
 namespace seppia::serve {
+namespace {
+
+struct BoundHandle {
+    std::shared_ptr<ModelHandle> handle;
+    std::shared_ptr<Scheduler> scheduler;
+};
+
+template <class Slots>
+std::vector<BoundHandle> snapshot_bound_handles_locked(const Slots& catalog) {
+    std::vector<BoundHandle> out;
+    out.reserve(catalog.size());
+    for (const auto& s : catalog) {
+        if (s->handle && s->handle->scheduler) {
+            out.push_back(BoundHandle{s->handle, s->handle->scheduler});
+        }
+    }
+    return out;
+}
+
+}  // namespace
 
 struct ModelSlot {
     std::string id;
@@ -22,6 +42,7 @@ struct ModelSlot {
     std::size_t parked_bytes = 0;
     int64_t created = 0;
     std::string last_error;
+    uint64_t error_epoch = 0;
     std::shared_ptr<ModelHandle> handle;
 
     mutable std::mutex mu;
@@ -41,7 +62,7 @@ ModelHandle::ModelHandle(std::string model_id_in, std::vector<int> devices_in, i
       engine(std::move(engine_in)),
       fmt(std::move(fmt_in)),
       grammar(fmt),
-      scheduler(std::make_unique<Scheduler>(*engine, fmt.stop_ids(), max_queue)) {}
+      scheduler(std::make_shared<Scheduler>(*engine, fmt.stop_ids(), max_queue)) {}
 
 ModelHandle::~ModelHandle() {
     if (scheduler) scheduler->close();
@@ -281,9 +302,11 @@ void ModelRouter::evict_or_park_victim(const std::shared_ptr<ModelSlot>& victim,
     wait_slot_drained(victim);
 
     std::shared_ptr<ModelHandle> handle;
+    std::shared_ptr<Scheduler> sched;
     {
         std::lock_guard lk(router_mu_);
         handle = victim->handle;
+        sched = handle ? handle->scheduler : nullptr;
     }
     if (!handle) {
         std::lock_guard lk(router_mu_);
@@ -306,7 +329,7 @@ void ModelRouter::evict_or_park_victim(const std::shared_ptr<ModelSlot>& victim,
         const std::size_t avail = current_mem_avail_bytes();
         if (vram_bytes > 0 && cur_parked + vram_bytes <= opts_.ram_park_budget_bytes &&
             avail >= opts_.ram_floor_bytes + vram_bytes) {
-            if (handle->scheduler) handle->scheduler->close();
+            if (sched) sched->close();
             if (handle->engine->sleep_to_ram(opts_.ram_floor_bytes)) {
                 parked = true;
             }
@@ -314,24 +337,30 @@ void ModelRouter::evict_or_park_victim(const std::shared_ptr<ModelSlot>& victim,
     }
 
     if (parked) {
-        std::lock_guard lk(router_mu_);
-        for (int dev : victim->spec.device_indices) {
-            if (const auto it = card_owner_.find(dev);
-                it != card_owner_.end() && it->second == victim->id) {
-                card_owner_.erase(it);
+        std::shared_ptr<Scheduler> old_sched;
+        {
+            std::lock_guard lk(router_mu_);
+            for (int dev : victim->spec.device_indices) {
+                if (const auto it = card_owner_.find(dev);
+                    it != card_owner_.end() && it->second == victim->id) {
+                    card_owner_.erase(it);
+                }
             }
+            old_sched = std::move(handle->scheduler);
+            victim->parked_bytes = vram_bytes;
+            parked_total_bytes_.fetch_add(vram_bytes, std::memory_order_acq_rel);
+            victim->state = ModelState::parked;
+            router_cv_.notify_all();
         }
-        victim->parked_bytes = vram_bytes;
-        parked_total_bytes_.fetch_add(vram_bytes, std::memory_order_acq_rel);
-        victim->state = ModelState::parked;
-        router_cv_.notify_all();
         return;
     }
 
     std::shared_ptr<ModelHandle> to_destroy;
+    std::shared_ptr<Scheduler> old_sched;
     {
         std::lock_guard lk(router_mu_);
         to_destroy = std::move(victim->handle);
+        if (to_destroy) old_sched = std::move(to_destroy->scheduler);
         for (int dev : victim->spec.device_indices) {
             if (const auto it = card_owner_.find(dev);
                 it != card_owner_.end() && it->second == victim->id) {
@@ -340,8 +369,10 @@ void ModelRouter::evict_or_park_victim(const std::shared_ptr<ModelSlot>& victim,
         }
         victim->parked_bytes = 0;
     }
+    if (old_sched) old_sched->close();
+    old_sched.reset();
+    sched.reset();
     handle.reset();
-    if (to_destroy && to_destroy->scheduler) to_destroy->scheduler->close();
     to_destroy.reset();
 
     {
@@ -355,6 +386,7 @@ AcquireResult ModelRouter::acquire(std::string_view id, CancelToken cancel) {
     const auto deadline = Clock::now() + std::chrono::duration_cast<Clock::duration>(
                                              std::chrono::duration<double>(opts_.queue_timeout_s));
     std::shared_ptr<ModelSlot> target;
+    uint64_t entry_error_epoch = 0;
     {
         std::lock_guard lk(router_mu_);
         if (draining_ || closed_) {
@@ -364,6 +396,7 @@ AcquireResult ModelRouter::acquire(std::string_view id, CancelToken cancel) {
         if (!target) {
             return {{}, {RouterError::unknown_model, "unknown model '" + std::string(id) + "'"}};
         }
+        entry_error_epoch = target->error_epoch;
         if (target->state == ModelState::ready && !has_conflicting_pending_swap_locked(*target)) {
             target->last_used_tick = ++lru_clock_;
             std::lock_guard slot_lk(target->mu);
@@ -378,7 +411,6 @@ AcquireResult ModelRouter::acquire(std::string_view id, CancelToken cancel) {
         bool need_load = false;
         bool was_parked = false;
         std::shared_ptr<ModelHandle> parked_handle;
-        std::size_t prev_parked_bytes = 0;
 
         {
             std::unique_lock lk(router_mu_);
@@ -400,8 +432,12 @@ AcquireResult ModelRouter::acquire(std::string_view id, CancelToken cancel) {
                 swap_guard.register_locked();
                 if (plan_victims_locked(target, victims)) {
                     was_parked = (target->state == ModelState::parked);
-                    parked_handle = was_parked ? target->handle : nullptr;
-                    prev_parked_bytes = target->parked_bytes;
+                    if (was_parked) {
+                        parked_handle = std::move(target->handle);
+                        const std::size_t pb = target->parked_bytes;
+                        target->parked_bytes = 0;
+                        parked_total_bytes_.fetch_sub(pb, std::memory_order_acq_rel);
+                    }
                     for (const auto& v : victims) v->state = ModelState::draining;
                     target->state = ModelState::loading;
                     target->last_error.clear();
@@ -421,7 +457,8 @@ AcquireResult ModelRouter::acquire(std::string_view id, CancelToken cancel) {
                 const auto wait_until =
                     std::min(deadline, Clock::now() + std::chrono::milliseconds(5));
                 router_cv_.wait_until(lk, wait_until);
-                if (target->state == ModelState::unloaded && !target->last_error.empty()) {
+                if (target->state == ModelState::unloaded && !target->last_error.empty() &&
+                    target->error_epoch > entry_error_epoch) {
                     return {{}, {RouterError::load_failed, target->last_error}};
                 }
                 continue;
@@ -433,18 +470,17 @@ AcquireResult ModelRouter::acquire(std::string_view id, CancelToken cancel) {
         }
 
         std::shared_ptr<ModelHandle> committed;
+        std::shared_ptr<Scheduler> woken_sched;
         std::string load_err;
         try {
             if (was_parked && parked_handle && parked_handle->engine) {
                 if (parked_handle->engine->wake_from_ram()) {
-                    parked_handle->scheduler = std::make_unique<Scheduler>(
+                    woken_sched = std::make_shared<Scheduler>(
                         *parked_handle->engine, parked_handle->fmt.stop_ids(),
                         max_queue_.load(std::memory_order_acquire));
                     committed = std::move(parked_handle);
-                    parked_total_bytes_.fetch_sub(prev_parked_bytes, std::memory_order_acq_rel);
                 } else {
                     parked_handle.reset();
-                    parked_total_bytes_.fetch_sub(prev_parked_bytes, std::memory_order_acq_rel);
                 }
             }
             if (!committed) {
@@ -466,9 +502,11 @@ AcquireResult ModelRouter::acquire(std::string_view id, CancelToken cancel) {
             load_err = "unknown error loading model";
         }
 
+        std::shared_ptr<Scheduler> old_sched;
         {
-            std::lock_guard lk(router_mu_);
+            std::unique_lock lk(router_mu_);
             if (committed && !draining_ && !closed_) {
+                if (woken_sched) old_sched = std::exchange(committed->scheduler, std::move(woken_sched));
                 target->handle = committed;
                 target->parked_bytes = 0;
                 target->state = ModelState::ready;
@@ -477,6 +515,8 @@ AcquireResult ModelRouter::acquire(std::string_view id, CancelToken cancel) {
                 std::lock_guard slot_lk(target->mu);
                 ++target->busy;
                 router_cv_.notify_all();
+                lk.unlock();
+                old_sched.reset();
                 return {ModelLease(target, std::move(committed)), {RouterError::none, {}}};
             }
             for (int dev : target->spec.device_indices) {
@@ -489,7 +529,12 @@ AcquireResult ModelRouter::acquire(std::string_view id, CancelToken cancel) {
             target->parked_bytes = 0;
             target->state = ModelState::unloaded;
             target->last_error = load_err.empty() ? "server is draining" : load_err;
+            ++target->error_epoch;
             router_cv_.notify_all();
+        }
+        if (woken_sched) {
+            woken_sched->close();
+            woken_sched.reset();
         }
         if (committed) {
             if (committed->scheduler) committed->scheduler->close();
@@ -529,13 +574,15 @@ std::vector<ModelSnapshot> ModelRouter::list() const {
         ModelState state;
         std::size_t parked_bytes;
         std::shared_ptr<ModelHandle> handle;
+        std::shared_ptr<Scheduler> scheduler;
     };
     std::vector<RawSlot> raw;
     {
         std::lock_guard lk(router_mu_);
         raw.reserve(catalog_.size());
         for (const auto& s : catalog_) {
-            raw.push_back(RawSlot{s, s->state, s->parked_bytes, s->handle});
+            raw.push_back(RawSlot{s, s->state, s->parked_bytes, s->handle,
+                                  s->handle ? s->handle->scheduler : nullptr});
         }
     }
     std::vector<ModelSnapshot> out;
@@ -557,7 +604,7 @@ std::vector<ModelSnapshot> ModelRouter::list() const {
             snap.active_leases = r.slot->busy;
         }
         if (r.handle && r.state == ModelState::ready) {
-            if (r.handle->scheduler) snap.queue = r.handle->scheduler->stats();
+            if (r.scheduler) snap.queue = r.scheduler->stats();
             if (r.handle->engine) snap.live = r.handle->engine->live_stats();
         }
         out.push_back(std::move(snap));
@@ -579,8 +626,10 @@ RouterResult ModelRouter::load(std::string_view id) {
 
 RouterResult ModelRouter::unload(std::string_view id) {
     std::shared_ptr<ModelSlot> target;
+    std::shared_ptr<ModelHandle> old_parked;
+    std::shared_ptr<Scheduler> old_sched;
     {
-        std::lock_guard lk(router_mu_);
+        std::unique_lock lk(router_mu_);
         target = find_slot_locked(id);
         if (!target) return {RouterError::unknown_model, "unknown model '" + std::string(id) + "'"};
         if (target->state == ModelState::unloaded) return {RouterError::none, {}};
@@ -589,11 +638,13 @@ RouterResult ModelRouter::unload(std::string_view id) {
         }
         if (target->state == ModelState::parked) {
             const std::size_t pb = target->parked_bytes;
-            auto old = std::move(target->handle);
+            old_parked = std::move(target->handle);
+            if (old_parked) old_sched = std::move(old_parked->scheduler);
             target->parked_bytes = 0;
             target->state = ModelState::unloaded;
             parked_total_bytes_.fetch_sub(pb, std::memory_order_acq_rel);
             router_cv_.notify_all();
+            lk.unlock();
             return {RouterError::none, {}};
         }
         target->state = ModelState::draining;
@@ -617,9 +668,11 @@ RouterResult ModelRouter::sleep(std::string_view id) {
     wait_slot_drained(target);
 
     std::shared_ptr<ModelHandle> handle;
+    std::shared_ptr<Scheduler> sched;
     {
         std::lock_guard lk(router_mu_);
         handle = target->handle;
+        sched = handle ? handle->scheduler : nullptr;
     }
     if (!handle || !handle->engine) {
         std::lock_guard lk(router_mu_);
@@ -628,17 +681,27 @@ RouterResult ModelRouter::sleep(std::string_view id) {
         return {RouterError::unsupported, "engine missing"};
     }
     const std::size_t vram_bytes = handle->engine->resident_vram_bytes();
-    if (handle->scheduler) handle->scheduler->close();
+    if (sched) sched->close();
     if (!handle->engine->sleep_to_ram(opts_.ram_floor_bytes)) {
-        handle->scheduler = std::make_unique<Scheduler>(
+        auto new_sched = std::make_shared<Scheduler>(
             *handle->engine, handle->fmt.stop_ids(), max_queue_.load(std::memory_order_acquire));
-        std::lock_guard lk(router_mu_);
-        target->state = ModelState::ready;
-        router_cv_.notify_all();
+        std::shared_ptr<Scheduler> old_sched;
+        {
+            std::lock_guard lk(router_mu_);
+            old_sched = std::exchange(handle->scheduler, std::move(new_sched));
+            target->state = ModelState::ready;
+            router_cv_.notify_all();
+        }
         return {RouterError::unsupported, "model runtime does not support RAM parking"};
     }
+    std::shared_ptr<Scheduler> old_sched;
     {
-        std::lock_guard lk(router_mu_);
+        std::unique_lock lk(router_mu_);
+        old_sched = std::move(handle->scheduler);
+        if (closed_) {
+            lk.unlock();
+            return {RouterError::server_draining, "server is draining"};
+        }
         for (int dev : target->spec.device_indices) {
             if (const auto it = card_owner_.find(dev);
                 it != card_owner_.end() && it->second == target->id) {
@@ -716,18 +779,29 @@ RouterResult ModelRouter::reload_with_loras(std::string_view id,
                                             std::vector<LoraAdapterSpec> loras) {
     std::shared_ptr<ModelSlot> slot;
     std::shared_ptr<ModelHandle> old_handle;
+    std::shared_ptr<Scheduler> old_sched;
     ModelSpec prev_spec{};
     ModelSpec next_spec{};
     bool was_ready = false;
     {
-        std::lock_guard lk(router_mu_);
+        std::unique_lock lk(router_mu_);
         slot = find_slot_locked(id);
         if (!slot) return {RouterError::unknown_model, "unknown model '" + std::string(id) + "'"};
         if (slot->state == ModelState::loading || slot->state == ModelState::draining) {
             return {RouterError::busy, "model is currently transitioning"};
         }
         if (slot->state != ModelState::ready) {
+            if (slot->state == ModelState::parked) {
+                const std::size_t pb = slot->parked_bytes;
+                old_handle = std::move(slot->handle);
+                if (old_handle) old_sched = std::move(old_handle->scheduler);
+                slot->parked_bytes = 0;
+                slot->state = ModelState::unloaded;
+                parked_total_bytes_.fetch_sub(pb, std::memory_order_acq_rel);
+                router_cv_.notify_all();
+            }
             slot->spec.engine_options.loras = std::move(loras);
+            lk.unlock();
             return {RouterError::none, {}};
         }
         if (!factory_) {
@@ -745,9 +819,11 @@ RouterResult ModelRouter::reload_with_loras(std::string_view id,
     {
         std::lock_guard lk(router_mu_);
         old_handle = std::move(slot->handle);
+        if (old_handle) old_sched = std::move(old_handle->scheduler);
         slot->state = ModelState::loading;
     }
-    if (old_handle && old_handle->scheduler) old_handle->scheduler->close();
+    if (old_sched) old_sched->close();
+    old_sched.reset();
     old_handle.reset();
 
     auto open_for = [&](const ModelSpec& sp) -> std::shared_ptr<ModelHandle> {
@@ -800,6 +876,7 @@ RouterResult ModelRouter::reload_with_loras(std::string_view id,
             slot->handle.reset();
             slot->state = ModelState::unloaded;
             slot->last_error = err;
+            ++slot->error_epoch;
         }
         router_cv_.notify_all();
     }
@@ -808,33 +885,29 @@ RouterResult ModelRouter::reload_with_loras(std::string_view id,
 
 bool ModelRouter::cancel_request(std::string_view id, CancelReason reason) {
     if (id.empty()) return false;
-    std::vector<std::shared_ptr<ModelHandle>> handles;
+    std::vector<BoundHandle> handles;
     {
         std::lock_guard lk(router_mu_);
-        for (const auto& s : catalog_) {
-            if (s->handle) handles.push_back(s->handle);
-        }
+        handles = snapshot_bound_handles_locked(catalog_);
     }
-    for (const auto& h : handles) {
-        if (h && h->scheduler && h->scheduler->cancel_by_id(id, reason)) return true;
+    for (const auto& entry : handles) {
+        if (entry.scheduler && entry.scheduler->cancel_by_id(id, reason)) return true;
     }
     return false;
 }
 
 std::vector<JobSnapshot> ModelRouter::in_flight_requests() const {
-    std::vector<std::shared_ptr<ModelHandle>> handles;
+    std::vector<BoundHandle> handles;
     {
         std::lock_guard lk(router_mu_);
-        for (const auto& s : catalog_) {
-            if (s->handle) handles.push_back(s->handle);
-        }
+        handles = snapshot_bound_handles_locked(catalog_);
     }
     std::vector<JobSnapshot> out;
-    for (const auto& h : handles) {
-        if (!h || !h->scheduler) continue;
-        std::vector<JobSnapshot> sub = h->scheduler->in_flight();
+    for (const auto& entry : handles) {
+        if (!entry.scheduler) continue;
+        std::vector<JobSnapshot> sub = entry.scheduler->in_flight();
         for (JobSnapshot& js : sub) {
-            if (js.model_id.empty()) js.model_id = h->model_id;
+            if (js.model_id.empty()) js.model_id = entry.handle->model_id;
             out.push_back(std::move(js));
         }
     }
@@ -844,15 +917,13 @@ std::vector<JobSnapshot> ModelRouter::in_flight_requests() const {
 void ModelRouter::set_max_queue(int max_queue) noexcept {
     const int clamped = std::max(0, max_queue);
     max_queue_.store(clamped, std::memory_order_release);
-    std::vector<std::shared_ptr<ModelHandle>> handles;
+    std::vector<BoundHandle> handles;
     {
         std::lock_guard lk(router_mu_);
-        for (const auto& s : catalog_) {
-            if (s->handle) handles.push_back(s->handle);
-        }
+        handles = snapshot_bound_handles_locked(catalog_);
     }
-    for (const auto& h : handles) {
-        if (h && h->scheduler) h->scheduler->set_max_queue(clamped);
+    for (const auto& entry : handles) {
+        if (entry.scheduler) entry.scheduler->set_max_queue(clamped);
     }
 }
 
@@ -914,13 +985,17 @@ void ModelRouter::close() noexcept {
     watchdog_cv_.notify_all();
     if (watchdog_thread_.joinable()) watchdog_thread_.join();
 
-    std::vector<std::shared_ptr<ModelHandle>> handles;
+    std::vector<BoundHandle> handles;
     {
         std::lock_guard lk(router_mu_);
         draining_ = true;
         closed_ = true;
         for (const auto& s : catalog_) {
-            if (s->handle) handles.push_back(std::move(s->handle));
+            if (s->handle) {
+                auto h = std::move(s->handle);
+                auto sc = std::move(h->scheduler);
+                handles.push_back(BoundHandle{std::move(h), std::move(sc)});
+            }
             s->parked_bytes = 0;
             s->state = ModelState::unloaded;
         }
@@ -928,10 +1003,13 @@ void ModelRouter::close() noexcept {
         parked_total_bytes_.store(0, std::memory_order_release);
     }
     router_cv_.notify_all();
-    for (auto& h : handles) {
-        if (h && h->scheduler) h->scheduler->close();
-        if (h && h->engine) {
-            try { (void)h->engine->flush_kv_to_disk(); } catch (...) {}
+    for (auto& entry : handles) {
+        if (entry.scheduler) {
+            entry.scheduler->close();
+            entry.scheduler.reset();
+        }
+        if (entry.handle && entry.handle->engine) {
+            try { (void)entry.handle->engine->flush_kv_to_disk(); } catch (...) {}
         }
     }
     handles.clear();
@@ -956,6 +1034,7 @@ void ModelRouter::watchdog_loop() {
             if (parked_total_bytes_.load(std::memory_order_acquire) > 0 &&
                 current_mem_avail_bytes() < opts_.ram_floor_bytes) {
                 std::shared_ptr<ModelHandle> evicted_handle;
+                std::shared_ptr<Scheduler> evicted_sched;
                 {
                     std::lock_guard lk(router_mu_);
                     std::shared_ptr<ModelSlot> oldest;
@@ -966,12 +1045,14 @@ void ModelRouter::watchdog_loop() {
                     if (oldest) {
                         const std::size_t pb = oldest->parked_bytes;
                         evicted_handle = std::move(oldest->handle);
+                        if (evicted_handle) evicted_sched = std::move(evicted_handle->scheduler);
                         oldest->parked_bytes = 0;
                         oldest->state = ModelState::unloaded;
                         parked_total_bytes_.fetch_sub(pb, std::memory_order_acq_rel);
                         router_cv_.notify_all();
                     }
                 }
+                evicted_sched.reset();
                 evicted_handle.reset();
             }
 

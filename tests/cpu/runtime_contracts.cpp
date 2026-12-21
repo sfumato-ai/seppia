@@ -14,6 +14,7 @@
 #include "seppia/memory_plan.h"
 #include "seppia/model_config.h"
 #include "seppia/vram.h"
+#include "serve/chat.h"
 #include "serve/history.h"
 #include "serve/metrics.h"
 #include "serve/openai.h"
@@ -813,6 +814,90 @@ void test_sliced_vision_small_prefill_chunk_bounds() {
     }
 }
 
+void test_seam3_effective_image_options_and_multi_model_vision() {
+    {
+        std::vector<serve::ModelSpec> single_text(1);
+        single_text[0].id = "text-only";
+        SEPPIA_TEST_CHECK(!serve::resolve_multi_model_images_enabled(single_text, false, false, false));
+        SEPPIA_TEST_CHECK(serve::resolve_multi_model_images_enabled(single_text, true, false, false));
+        SEPPIA_TEST_CHECK(!serve::resolve_multi_model_images_enabled(single_text, true, true, false));
+        SEPPIA_TEST_CHECK(serve::resolve_multi_model_images_enabled(single_text, false, false, true));
+        SEPPIA_TEST_CHECK(!serve::resolve_multi_model_images_enabled(single_text, false, true, true));
+
+        std::vector<serve::ModelSpec> multi(2);
+        multi[0].id = "text-only-0";
+        multi[1].id = "vision-1";
+        SEPPIA_TEST_CHECK(serve::resolve_multi_model_images_enabled(multi, false, false, false));
+        SEPPIA_TEST_CHECK(!serve::resolve_multi_model_images_enabled(multi, false, true, false));
+        multi[0].engine_options.overrides.vision_mode = gpu::VisionMode::off;
+        multi[1].engine_options.overrides.vision_mode = gpu::VisionMode::off;
+        SEPPIA_TEST_CHECK(!serve::resolve_multi_model_images_enabled(multi, false, false, false));
+    }
+
+    {
+        struct VisionProbeEngine final : public Engine {
+            bool vision = false;
+            bool sliced = false;
+            int chunk_cap = 256;
+            image::GridSpec grid{.tile_px = 28, .max_tokens = 1024};
+
+            std::string_view model_id() const noexcept override { return "probe"; }
+            int max_ctx_tokens() const noexcept override { return 4096; }
+            bool has_vision() const noexcept override { return vision; }
+            bool supports_sliced_vision() const noexcept override { return sliced; }
+            image::GridSpec vision_grid() const noexcept override { return grid; }
+            LiveStats live_stats() const override {
+                LiveStats s{};
+                s.prefill_chunk_tokens = chunk_cap;
+                return s;
+            }
+            GenerateStats generate(const Prompt&, int, const Sampling&, std::span<const int32_t>,
+                                   const std::function<bool(std::span<const int32_t>)>&, CancelToken,
+                                   const std::function<void(int, int)>&,
+                                   const std::function<void(std::span<const TokenLogprob>)>&,
+                                   const std::function<void(int, int)>&) override {
+                return {};
+            }
+        };
+
+        serve::ImageOptions base{};
+        base.enabled = true;
+        base.limits.max_tokens = 4096;
+
+        VisionProbeEngine text_eng;
+        text_eng.vision = false;
+        const auto off = serve::effective_image_options(base, text_eng);
+        SEPPIA_TEST_CHECK(!off.enabled);
+
+        VisionProbeEngine unsliced_eng;
+        unsliced_eng.vision = true;
+        unsliced_eng.sliced = false;
+        unsliced_eng.chunk_cap = 128;
+        const auto clamped = serve::effective_image_options(base, unsliced_eng);
+        SEPPIA_TEST_CHECK(clamped.enabled);
+        SEPPIA_TEST_EQ(clamped.limits.tile_px, 28);
+        SEPPIA_TEST_EQ(clamped.limits.max_tokens, 128);
+
+        VisionProbeEngine sliced_eng = unsliced_eng;
+        sliced_eng.sliced = true;
+        const auto unclamped = serve::effective_image_options(base, sliced_eng);
+        SEPPIA_TEST_CHECK(unclamped.enabled);
+        SEPPIA_TEST_EQ(unclamped.limits.tile_px, 28);
+        SEPPIA_TEST_EQ(unclamped.limits.max_tokens, 4096);
+
+        serve::ImageOptions disabled = base;
+        disabled.enabled = false;
+        SEPPIA_TEST_CHECK(!serve::effective_image_options(disabled, sliced_eng).enabled);
+    }
+
+    {
+        LiveStats st{};
+        st.model_id = "dev-test";
+        const serve::Json j = serve::stats_json(st, SchedulerStats{}, nullptr, 0);
+        SEPPIA_TEST_EQ(j.at("model").get<std::string>(), std::string("dev-test"));
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -823,5 +908,6 @@ int main() {
         test_bug8_admit_one_grows_for_concurrent_active_kv_ratio();
         test_banner_metrics_stats_truthfulness_under_kv_grow();
         test_sliced_vision_small_prefill_chunk_bounds();
+        test_seam3_effective_image_options_and_multi_model_vision();
     });
 }

@@ -124,6 +124,13 @@ inline bool parse_authority(std::string_view raw, int default_port, std::string&
 
 }  // namespace detail
 
+inline bool is_loopback_host_header(std::string_view host_hdr) noexcept {
+    std::string host;
+    int port = 0;
+    return detail::parse_authority(parse::trim_ascii(host_hdr), 80, host, port) &&
+           is_loopback_host(host);
+}
+
 inline bool is_same_origin_or_absent(std::string_view origin_hdr,
                                      std::string_view host_hdr) noexcept {
     const std::string_view origin = parse::trim_ascii(origin_hdr);

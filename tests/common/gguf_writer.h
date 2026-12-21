@@ -97,6 +97,13 @@ struct GgufWriter {
         for (int32_t v : vals) pod<int32_t>(v);
     }
 
+    void kv_u64_array(std::string_view key, std::span<const uint64_t> vals) {
+        kv_header(key, gguf::ValueType::array);
+        pod<uint32_t>(static_cast<uint32_t>(gguf::ValueType::uint64));
+        pod<uint64_t>(static_cast<uint64_t>(vals.size()));
+        for (uint64_t v : vals) pod<uint64_t>(v);
+    }
+
     void kv_str_array(std::string_view key, std::span<const std::string> vals) {
         kv_header(key, gguf::ValueType::array);
         pod<uint32_t>(static_cast<uint32_t>(gguf::ValueType::string));

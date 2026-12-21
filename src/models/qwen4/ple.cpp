@@ -63,6 +63,75 @@ std::vector<uint64_t> read_u64_tensor(const checkpoint::Bundle& bundle, std::str
     return out;
 }
 
+constexpr uint64_t k_max_ple_row_i32 = static_cast<uint64_t>(std::numeric_limits<int32_t>::max());
+
+uint64_t validate_and_apply_ple_heads(std::span<const uint64_t> offs, std::span<const uint64_t> vocs,
+                                      PleParams& p, std::optional<uint64_t> table_rows) {
+    if (offs.size() < static_cast<std::size_t>(p.n_heads) ||
+        vocs.size() < static_cast<std::size_t>(p.n_heads)) {
+        throw std::runtime_error("ple: head_offsets/head_vocab_sizes shorter than n_heads");
+    }
+    uint64_t max_end = 0;
+    for (int h = 0; h < p.n_heads; ++h) {
+        const uint64_t o = offs[static_cast<std::size_t>(h)];
+        const uint64_t v = vocs[static_cast<std::size_t>(h)];
+        if (v == 0 || v > k_max_ple_row_i32 || o > k_max_ple_row_i32 - v) {
+            throw std::runtime_error("ple: invalid head offset/vocab_size in bundle");
+        }
+        const uint64_t end = o + v;
+        if (table_rows.has_value() && end > *table_rows) {
+            throw std::runtime_error("ple: head range exceeds PLE table rows");
+        }
+        p.head_offsets[static_cast<std::size_t>(h)] = static_cast<uint32_t>(o);
+        p.head_vocab_sizes[static_cast<std::size_t>(h)] = static_cast<uint32_t>(v);
+        max_end = std::max(max_end, end);
+    }
+    return max_end;
+}
+
+std::optional<uint64_t> bundle_ple_table_rows(const checkpoint::Bundle& bundle, int layer_idx,
+                                              int head_dim) {
+    if (head_dim <= 0) return std::nullopt;
+    auto rows_of = [&](const checkpoint::TensorInfo* ti) -> std::optional<uint64_t> {
+        if (ti == nullptr) return std::nullopt;
+        const std::size_t rb = storage_row_bytes(ti->storage, head_dim);
+        return (rb > 0 && (ti->bytes % rb) == 0) ? std::optional<uint64_t>(ti->bytes / rb)
+                                                 : std::nullopt;
+    };
+    if (auto r = rows_of(bundle.find("per_layer_token_embd.weight"))) return r;
+    const std::string lyr_s = std::to_string(layer_idx >= 0 ? layer_idx : k_ple_layer);
+    for (const std::string& pfx : {"model.language_model.layers." + lyr_s + ".ple.ple_embedding.ngram_embedding.",
+                                   "model.layers." + lyr_s + ".ple.ple_embedding.ngram_embedding."}) {
+        if (auto r = rows_of(bundle.find(pfx + "weight"))) return r;
+        uint64_t total = 0;
+        for (int s = 0;; ++s) {
+            const auto r = rows_of(bundle.find(pfx + "shard_" + std::to_string(s) + ".weight"));
+            if (!r) break;
+            total += *r;
+        }
+        if (total > 0) return total;
+    }
+    return std::nullopt;
+}
+
+void validate_ple_params_against_rows(const PleParams& params, uint64_t rows) {
+    const int n = std::min(params.n_heads, k_max_ple_heads);
+    const bool any_head = std::any_of(params.head_vocab_sizes.begin(), params.head_vocab_sizes.begin() + n,
+                                      [](uint32_t v) { return v != 0; }) ||
+                          std::any_of(params.head_offsets.begin(), params.head_offsets.begin() + n,
+                                      [](uint32_t o) { return o != 0; });
+    if (!any_head) return;
+    const bool check_table_cap = (params.total_rows > 0 && params.total_rows <= rows);
+    for (int h = 0; h < n; ++h) {
+        const uint64_t v = params.head_vocab_sizes[static_cast<std::size_t>(h)];
+        const uint64_t o = params.head_offsets[static_cast<std::size_t>(h)];
+        if (v == 0 || v > k_max_ple_row_i32 || o > k_max_ple_row_i32 - v ||
+            (check_table_cap && o + v > rows)) {
+            throw std::runtime_error("ple: head offset/vocab_size out of table bounds");
+        }
+    }
+}
+
 }  // namespace
 
 PleParams PleParams::from_config(const ModelConfig& cfg, uint64_t seed, int ple_index) {
@@ -111,6 +180,7 @@ PleParams PleParams::from_config(const ModelConfig& cfg, uint64_t seed, int ple_
 
 PleParams PleParams::from_bundle(const ModelConfig& cfg, const checkpoint::Bundle& bundle) {
     PleParams p = from_config(cfg);
+    const std::optional<uint64_t> table_rows = bundle_ple_table_rows(bundle, p.layer_idx, p.head_dim);
     auto read_gguf_ple = [&](const gguf::File* gf) -> bool {
         if (gf == nullptr) return false;
         const gguf::File& f = *gf;
@@ -125,18 +195,8 @@ PleParams PleParams::from_bundle(const ModelConfig& cfg, const checkpoint::Bundl
                 p.multipliers[static_cast<std::size_t>(i)] = mults[static_cast<std::size_t>(i)];
             }
         }
-        if (offs.size() >= static_cast<std::size_t>(p.n_heads) &&
-            vocs.size() >= static_cast<std::size_t>(p.n_heads)) {
-            uint64_t max_end = 0;
-            for (int h = 0; h < p.n_heads; ++h) {
-                p.head_offsets[static_cast<std::size_t>(h)] =
-                    static_cast<uint32_t>(offs[static_cast<std::size_t>(h)]);
-                p.head_vocab_sizes[static_cast<std::size_t>(h)] =
-                    static_cast<uint32_t>(vocs[static_cast<std::size_t>(h)]);
-                max_end = std::max(max_end,
-                                   offs[static_cast<std::size_t>(h)] + vocs[static_cast<std::size_t>(h)]);
-            }
-            p.total_rows = std::max(p.total_rows, max_end);
+        if (!offs.empty() || !vocs.empty()) {
+            p.total_rows = validate_and_apply_ple_heads(offs, vocs, p, table_rows);
         }
         return true;
     };
@@ -159,18 +219,7 @@ PleParams PleParams::from_bundle(const ModelConfig& cfg, const checkpoint::Bundl
         for (int i = 0; i < p.ngram_size && i < static_cast<int>(mults.size()); ++i) {
             p.multipliers[static_cast<std::size_t>(i)] = mults[static_cast<std::size_t>(i)];
         }
-        uint64_t max_end = 0;
-        for (int h = 0; h < p.n_heads && h < static_cast<int>(offs.size()) &&
-                        h < static_cast<int>(vocs.size());
-             ++h) {
-            p.head_offsets[static_cast<std::size_t>(h)] =
-                static_cast<uint32_t>(offs[static_cast<std::size_t>(h)]);
-            p.head_vocab_sizes[static_cast<std::size_t>(h)] =
-                static_cast<uint32_t>(vocs[static_cast<std::size_t>(h)]);
-            max_end = std::max(max_end,
-                               offs[static_cast<std::size_t>(h)] + vocs[static_cast<std::size_t>(h)]);
-        }
-        if (max_end > 0) p.total_rows = std::max(p.total_rows, max_end);
+        p.total_rows = validate_and_apply_ple_heads(offs, vocs, p, table_rows);
         break;
     }
     return p;
@@ -183,6 +232,15 @@ void hash_tokens(const PleParams& params, std::span<const int32_t> tokens,
     const int n_gram = params.ngram_size;
     const int n_heads = params.n_heads;
     const int per_gram = params.heads_per_ngram;
+    if (n_tokens <= 0 || n_heads <= 0 || n_heads > k_max_ple_heads || per_gram <= 0 ||
+        n_gram < 2 || n_gram > k_max_ple_ngram) return;
+    const uint64_t limit = std::min<uint64_t>(params.total_rows, k_max_ple_row_i32);
+    if (limit == 0) {
+        const std::size_t fill_n =
+            std::min(out_rows.size(), static_cast<std::size_t>(n_tokens) * static_cast<std::size_t>(n_heads));
+        std::fill_n(out_rows.data(), fill_n, int32_t{0});
+        return;
+    }
     const int32_t eos = params.eos_token_id;
     const int32_t fallback_tok = params.image_token_id != 0 ? params.image_token_id : eos;
     const int n_prev = static_cast<int>(prev_tokens.size());
@@ -233,9 +291,17 @@ void hash_tokens(const PleParams& params, std::span<const int32_t> tokens,
             for (int g = 0; g < per_gram; ++g) {
                 const int h = base + g;
                 if (h >= n_heads) break;
-                const uint64_t row =
-                    (mixed % params.head_vocab_sizes[static_cast<std::size_t>(h)]) +
-                    params.head_offsets[static_cast<std::size_t>(h)];
+                const uint64_t vocab = params.head_vocab_sizes[static_cast<std::size_t>(h)];
+                const uint64_t off = params.head_offsets[static_cast<std::size_t>(h)];
+                uint64_t row = 0;
+                if (vocab > 0) {
+                    const uint64_t bucket = mixed % vocab;
+                    row = (off <= limit && bucket < limit - off)
+                              ? (off + bucket)
+                              : ((off % limit + bucket % limit) % limit);
+                } else {
+                    row = mixed % limit;
+                }
                 out_rows[static_cast<std::size_t>(i) * static_cast<std::size_t>(n_heads) +
                          static_cast<std::size_t>(h)] = static_cast<int32_t>(row);
             }
@@ -275,6 +341,7 @@ bool PleHostTable::load_from_bundle(const PleParams& params, const checkpoint::B
         SEPPIA_CHECK(rb > 0 && (gg->bytes % rb) == 0, "ple: GGUF table byte size mismatch");
         table_.set_row_bytes(rb);
         table_.append_mapped_shard(gg->file_path, gg->file_offset, gg->bytes / rb);
+        validate_ple_params_against_rows(params_, table_.total_rows());
         if (bundle.contains("per_layer_token_embd.scale")) {
             const std::vector<float> sc = bundle.read_f32("per_layer_token_embd.scale");
             if (!sc.empty()) fp8_scale_ = sc[0];
@@ -318,6 +385,7 @@ bool PleHostTable::load_from_bundle(const PleParams& params, const checkpoint::B
             continue;
         }
 
+        validate_ple_params_against_rows(params_, table_.total_rows());
         if (bundle.contains(pfx + "weight_scale")) {
             const std::vector<float> sc = bundle.read_f32(pfx + "weight_scale");
             SEPPIA_CHECK(!sc.empty() && std::isfinite(sc[0]) && sc[0] > 0.0f,

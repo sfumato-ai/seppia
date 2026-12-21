@@ -2,6 +2,7 @@
 
 #include "core/log.h"
 #include "core/parse.h"
+#include "text/pyjson.h"
 
 #include <algorithm>
 #include <array>
@@ -58,6 +59,14 @@ bool has_ctl_in_header_value(std::string_view val) noexcept {
         if (c == '\r' || c == '\n' || c == '\0') return true;
     }
     return false;
+}
+
+std::string json_quote_string(std::string_view s) {
+    std::string out("\"");
+    out.reserve(s.size() + 2);
+    text::py::append_json_escaped(out, s);
+    out.push_back('"');
+    return out;
 }
 
 std::string format_http_response(const HttpResponse& res, bool keep_alive) {
@@ -657,11 +666,13 @@ struct AsyncServer::Impl {
     }
 
     void send_error_and_close(Shard& shard, ConnState& c, int status, std::string_view msg) {
+        const std::string safe_msg =
+            log::is_zdr() ? log::sanitize_error_for_log(msg) : std::string(msg);
         HttpResponse res;
         res.status = status;
         res.close_connection = true;
-        res.body = std::string("{\"error\":{\"message\":\"") + std::string(msg) +
-                   "\",\"type\":\"invalid_request_error\",\"param\":null,\"code\":" +
+        res.body = "{\"error\":{\"message\":" + json_quote_string(safe_msg) +
+                   ",\"type\":\"invalid_request_error\",\"param\":null,\"code\":" +
                    std::to_string(status) + "}}";
         begin_write_response(shard, c, res);
     }
@@ -750,9 +761,11 @@ struct AsyncServer::Impl {
             try {
                 res = fast_handler(req);
             } catch (const std::exception& e) {
+                const std::string safe_msg =
+                    log::is_zdr() ? std::string("internal error") : std::string(e.what());
                 res.status = 500;
-                res.body = std::string("{\"error\":{\"message\":\"") + e.what() +
-                           "\",\"type\":\"server_error\",\"param\":null,\"code\":500}}";
+                res.body = "{\"error\":{\"message\":" + json_quote_string(safe_msg) +
+                           ",\"type\":\"server_error\",\"param\":null,\"code\":500}}";
             }
             begin_write_response(shard, c, res);
             return;

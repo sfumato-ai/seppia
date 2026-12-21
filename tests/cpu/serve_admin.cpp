@@ -1,7 +1,11 @@
+#include "core/log.h"
 #include "core/os.h"
+#include "core/perf.h"
 #include "engine/fake.h"
 #include "qwen4_chat_fixture.h"
 #include "serve/admin.h"
+#include "serve/auth.h"
+#include "serve/chat.h"
 #include "serve/http.h"
 #include "serve/router.h"
 #include "serve_test_helpers.h"
@@ -14,6 +18,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <mutex>
@@ -323,6 +328,153 @@ void test_admin_cancel_inflight_sync_and_sse() {
     server.stop();
 }
 
+std::string raw_exchange(int port, std::string_view wire) {
+    test::SocketGuard sock(test::connect_raw(port));
+    test::send_all(sock.fd, wire);
+    std::string resp;
+    char buf[1024];
+    for (;;) {
+        const auto n = ::recv(sock.fd, buf, static_cast<int>(sizeof(buf)), 0);
+        if (n <= 0) break;
+        resp.append(buf, static_cast<std::size_t>(n));
+    }
+    return resp;
+}
+
+int status_code_of(std::string_view resp) {
+    const std::size_t sp = resp.find(' ');
+    if (sp == std::string_view::npos || sp + 4 > resp.size()) return 0;
+    return std::atoi(std::string(resp.substr(sp + 1, 3)).c_str());
+}
+
+void test_admin_host_zdr_count_tokens_and_tenant_isolation() {
+    SEPPIA_TEST_CHECK(serve::is_loopback_host_header("127.0.0.1"));
+    SEPPIA_TEST_CHECK(serve::is_loopback_host_header("127.0.0.1:8080"));
+    SEPPIA_TEST_CHECK(serve::is_loopback_host_header("localhost:9001"));
+    SEPPIA_TEST_CHECK(serve::is_loopback_host_header("[::1]:8080"));
+    SEPPIA_TEST_CHECK(!serve::is_loopback_host_header("localhost.evil.com"));
+    SEPPIA_TEST_CHECK(!serve::is_loopback_host_header("127.0.0.1.nip.io"));
+    SEPPIA_TEST_CHECK(!serve::is_loopback_host_header("evil.com/x"));
+    SEPPIA_TEST_CHECK(!serve::is_loopback_host_header("[::1]:"));
+    SEPPIA_TEST_CHECK(!serve::is_loopback_host_header("localhost:999999"));
+    SEPPIA_TEST_CHECK(!serve::is_loopback_host_header("127.0.0.1:0"));
+
+    const uint64_t ns_k1 = serve::derive_tenant_ns("shared-ns", "key-alpha", tier::CacheIsolation::tenant);
+    const uint64_t ns_k2 = serve::derive_tenant_ns("shared-ns", "key-beta", tier::CacheIsolation::tenant);
+    SEPPIA_TEST_CHECK(ns_k1 != 0 && ns_k2 != 0 && ns_k1 != ns_k2);
+    SEPPIA_TEST_EQ(ns_k1, serve::derive_tenant_ns("shared-ns", "key-alpha", tier::CacheIsolation::tenant));
+
+    const uint64_t anon1 = serve::derive_tenant_ns("", "", tier::CacheIsolation::tenant);
+    const uint64_t anon2 = serve::derive_tenant_ns("", "", tier::CacheIsolation::tenant);
+    SEPPIA_TEST_CHECK(anon1 != 0 && anon2 != 0 && anon1 != anon2);
+
+    const text::ChatFormat fmt = test::make_qwen4_chat_format();
+    const std::string canary = "ZDR_CANARY_987654";
+
+    {
+        FakeConfig cfg = test::make_reply_cfg("zdr-m1", fmt, "</think>ok<|im_end|>");
+        serve::ServerOptions opts;
+        opts.model_id = "zdr-m1";
+        opts.api_key = "pub-secret";
+        opts.admin_api_key = "adm-secret";
+        opts.separate_admin_listener = true;
+        opts.admin_host = "127.0.0.1";
+        opts.admin_port = 0;
+        opts.zdr = true;
+        test::TestServer ts(std::move(cfg), fmt, opts);
+        const int admin_port = ts.server.admin_port();
+        const int pub_port = ts.server.port();
+
+        for (const std::string& good_host :
+             {"127.0.0.1:" + std::to_string(admin_port), "localhost:" + std::to_string(admin_port),
+              "[::1]:" + std::to_string(admin_port)}) {
+            const std::string req = "GET /admin/requests HTTP/1.1\r\nHost: " + good_host +
+                                    "\r\nX-Admin-Key: adm-secret\r\nConnection: close\r\n\r\n";
+            SEPPIA_TEST_EQ(status_code_of(raw_exchange(admin_port, req)), 200);
+        }
+        for (const char* bad_host :
+             {"localhost.evil.com", "127.0.0.1.nip.io", "evil.com/x", "[::1]:",
+              "localhost:999999", "127.0.0.1:0"}) {
+            const std::string req = std::string("GET /admin/requests HTTP/1.1\r\nHost: ") +
+                                    bad_host +
+                                    "\r\nX-Admin-Key: adm-secret\r\nConnection: close\r\n\r\n";
+            SEPPIA_TEST_EQ(status_code_of(raw_exchange(admin_port, req)), 403);
+        }
+
+        const auto q_api = ts.cli.Get("/v1/models?api_key=pub-secret");
+        SEPPIA_TEST_CHECK(q_api && q_api->status == 401);
+        const auto q_key = ts.cli.Get("/v1/models?key=pub-secret");
+        SEPPIA_TEST_CHECK(q_key && q_key->status == 401);
+
+        const httplib::Headers pub_hdr{{"Authorization", "Bearer pub-secret"}};
+        const httplib::Headers adm_hdr{{"X-Admin-Key", "adm-secret"}};
+        (void)test::post_json(ts.cli, "/v1/chat/completions",
+                              test::chat_req("zdr-m1", "prompt " + canary), 200, pub_hdr);
+
+        httplib::Client adm("127.0.0.1", admin_port);
+        adm.set_read_timeout(5, 0);
+        const auto hist = test::get_json(adm, "/v1/stats/history", 200, adm_hdr);
+        SEPPIA_TEST_CHECK(hist.at("recent_requests").empty());
+        SEPPIA_TEST_CHECK(hist.dump().find(canary) == std::string::npos);
+        SEPPIA_TEST_CHECK(hist.at("minmax").at("cold").at("count").get<uint64_t>() >= 1u);
+
+        const std::string bad_req =
+            "GET /bad\"quote\tpath HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: nope\r\n"
+            "Connection: close\r\n\r\n";
+        const std::string err_resp = raw_exchange(pub_port, bad_req);
+        const std::size_t body_pos = err_resp.find("\r\n\r\n");
+        SEPPIA_TEST_CHECK(body_pos != std::string::npos);
+        const Json parsed_err = Json::parse(err_resp.substr(body_pos + 4));
+        SEPPIA_TEST_CHECK(parsed_err.contains("error"));
+    }
+
+    {
+        FakeConfig cfg = test::make_reply_cfg("ct-rl", fmt, "</think>ok<|im_end|>");
+        serve::ServerOptions opts;
+        opts.model_id = "ct-rl";
+        opts.rpm_limit = 1;
+        test::TestServer ts(std::move(cfg), fmt, opts);
+        const std::string body =
+            Json{{"model", "ct-rl"},
+                 {"messages", Json::array({{{"role", "user"}, {"content", "count me"}}})}}
+                .dump();
+        const auto r1 = ts.cli.Post("/v1/messages/count_tokens", body, "application/json");
+        const auto r2 = ts.cli.Post("/v1/messages/count_tokens", body, "application/json");
+        SEPPIA_TEST_CHECK(r1 && r1->status == 200);
+        SEPPIA_TEST_CHECK(r2 && r2->status == 429);
+        SEPPIA_TEST_CHECK(!r2->get_header_value("Retry-After").empty());
+    }
+
+    {
+        serve::StatsHistory sh(16, 50, /*zdr=*/true);
+        serve::RequestRecord rec{};
+        rec.job_id = "job-zdr";
+        rec.model = "zdr-m1";
+        rec.prompt_tokens = 12;
+        sh.record_request(rec);
+        const Json hj = sh.history_json();
+        SEPPIA_TEST_CHECK(hj.at("recent_requests").empty());
+        SEPPIA_TEST_EQ(hj.at("minmax").at("cold").at("count").get<uint64_t>(), uint64_t{1});
+    }
+
+    {
+        std::atomic<int> sink_calls{0};
+        log::clear_recent();
+        log::set_format(log::Format::json);
+        log::set_zdr(true);
+        perf::set_sink([&](const perf::Summary&) { sink_calls.fetch_add(1, std::memory_order_relaxed); });
+        perf::Summary sum{};
+        sum.prompt_tokens = 10;
+        sum.generated_tokens = 5;
+        perf::state().emit(sum);
+        perf::set_sink({});
+        log::set_zdr(false);
+        log::set_format(log::Format::text);
+        SEPPIA_TEST_EQ(sink_calls.load(), 1);
+        SEPPIA_TEST_CHECK(log::recent(16).empty());
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -331,5 +483,6 @@ int main() {
         test_lora_path_jail_security();
         test_admin_auth_cors_csrf_body_cap_and_controls();
         test_admin_cancel_inflight_sync_and_sse();
+        test_admin_host_zdr_count_tokens_and_tenant_isolation();
     });
 }

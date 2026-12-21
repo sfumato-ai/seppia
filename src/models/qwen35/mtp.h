@@ -179,6 +179,9 @@ class MtpDrafter final : public draft::Drafter {
     uint64_t obs_gt_t2_ = 0;
 
     cuda::Arena kv_arena_;
+    void* slot0_kv_k_ = nullptr;
+    void* slot0_kv_v_ = nullptr;
+    void* slot0_kv_aux_ = nullptr;
     void* kv_k_ = nullptr;
     void* kv_v_ = nullptr;
     void* kv_aux_ = nullptr;
@@ -188,6 +191,7 @@ class MtpDrafter final : public draft::Drafter {
 
     cuda::Arena fixed_arena_;
     __nv_bfloat16* dev_h_cur_ = nullptr;
+    __nv_bfloat16* slot0_pending_h_ = nullptr;
     __nv_bfloat16* dev_pending_h_ = nullptr;
     __nv_bfloat16* dev_ckpt_h_ = nullptr;
     __nv_bfloat16* dev_embed_stage_ = nullptr;
@@ -220,10 +224,6 @@ class MtpDrafter final : public draft::Drafter {
     std::vector<int32_t> ckpt_ctx_meta_;
 
     struct SlotState {
-        void* kv_k = nullptr;
-        void* kv_v = nullptr;
-        void* kv_aux = nullptr;
-        __nv_bfloat16* pending_h = nullptr;
         MtpWindow window{};
         int pending_h_pos = -1;
     };
@@ -231,6 +231,11 @@ class MtpDrafter final : public draft::Drafter {
     bool slots_initialized_ = false;
     int active_slot_ = 0;
     int slot_max_ctx_ = 0;
+    std::size_t extra_slot_stride_bytes_ = 0;
+    std::size_t extra_slot_v_offset_bytes_ = 0;
+    std::size_t extra_slot_aux_offset_bytes_ = 0;
+    std::size_t extra_slot_pending_offset_bytes_ = 0;
+    bool extra_slot_has_aux_ = false;
     cuda::Arena extra_slots_arena_;
     std::vector<SlotState> slot_states_;
 };

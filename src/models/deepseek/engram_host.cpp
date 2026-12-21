@@ -248,23 +248,24 @@ EngramParams EngramParams::from_bundle(const EngramHashConfig& cfg,
 
     const std::string arch(gf->kv_string("general.architecture").value_or("deepseek41"));
     const std::string pfx = arch + ".";
+    constexpr uint64_t k_max_i32 = static_cast<uint64_t>(std::numeric_limits<int32_t>::max());
     EngramHashConfig eff = cfg;
+    auto read_u64_bound = [&](const std::string& key, uint64_t lo, uint64_t hi, int& dst) {
+        if (const auto v = gf->kv_u64(key); v.has_value()) {
+            if (*v < lo || *v > hi) throw std::runtime_error("deepseek::engram: invalid " + key);
+            dst = static_cast<int>(*v);
+        }
+    };
     if (const auto v = gf->kv_i64(pfx + "engram.pad_token_id"); v.has_value()) {
+        if (*v < std::numeric_limits<int32_t>::min() || *v > std::numeric_limits<int32_t>::max()) {
+            throw std::runtime_error("deepseek::engram: pad_token_id out of int32 range");
+        }
         eff.pad_token_id = static_cast<int32_t>(*v);
     }
-    if (const auto v = gf->kv_u64(pfx + "engram.vocab_size"); v.has_value() && *v > 0) {
-        eff.vocab_base = static_cast<int>(*v);
-    }
-    if (const auto v = gf->kv_u64(pfx + "ple.ngram_size"); v.has_value() && *v >= 2) {
-        eff.max_ngram_size = static_cast<int>(*v);
-    }
-    if (const auto v = gf->kv_u64(pfx + "ple.heads_per_ngram"); v.has_value() && *v > 0) {
-        eff.heads_per_ngram = static_cast<int>(*v);
-    }
-    if (const auto v = gf->kv_u64(pfx + "embedding_length_per_layer_input");
-        v.has_value() && *v > 0) {
-        eff.head_dim = static_cast<int>(*v);
-    }
+    read_u64_bound(pfx + "engram.vocab_size", 1, k_max_i32, eff.vocab_base);
+    read_u64_bound(pfx + "ple.ngram_size", 2, k_engram_max_ngram, eff.max_ngram_size);
+    read_u64_bound(pfx + "ple.heads_per_ngram", 1, k_engram_total_heads, eff.heads_per_ngram);
+    read_u64_bound(pfx + "embedding_length_per_layer_input", 1, k_max_i32, eff.head_dim);
 
     EngramParams p = build(eff, pieces);
     const int ord = std::max(0, eff.layer_ordinal);
@@ -301,12 +302,18 @@ EngramParams EngramParams::from_bundle(const EngramHashConfig& cfg,
     const auto offs = model::gguf_u64_array(*gf, pfx + "ple.head_offsets");
     const auto vocs = model::gguf_u64_array(*gf, pfx + "ple.head_vocab_sizes");
     const std::size_t h_base = static_cast<std::size_t>(ord) * static_cast<std::size_t>(p.total_heads);
-    if (offs.size() >= h_base + static_cast<std::size_t>(p.total_heads) &&
-        vocs.size() >= h_base + static_cast<std::size_t>(p.total_heads)) {
+    if (!offs.empty() || !vocs.empty()) {
+        if (offs.size() < h_base + static_cast<std::size_t>(p.total_heads) ||
+            vocs.size() < h_base + static_cast<std::size_t>(p.total_heads)) {
+            throw std::runtime_error("deepseek::engram: head_offsets/head_vocab_sizes too short");
+        }
         uint64_t max_end = 0;
         for (int h = 0; h < p.total_heads; ++h) {
             const uint64_t o = offs[h_base + static_cast<std::size_t>(h)];
             const uint64_t pr = vocs[h_base + static_cast<std::size_t>(h)];
+            if (pr == 0 || pr > k_max_i32 || o > std::numeric_limits<uint64_t>::max() - pr) {
+                throw std::runtime_error("deepseek::engram: invalid head offset/prime in bundle");
+            }
             p.head_offsets[static_cast<std::size_t>(h)] = o;
             p.head_primes[static_cast<std::size_t>(h)] = pr;
             max_end = std::max(max_end, o + pr);
@@ -321,9 +328,16 @@ void hash_engram_tokens(const EngramParams& params, std::span<const int32_t> tok
                         std::span<uint64_t> out_rows) noexcept {
     const int n_tok = static_cast<int>(tokens.size());
     const int total_h = params.total_heads;
-    if (n_tok <= 0 || total_h <= 0 || params.total_rows == 0) return;
     const int max_n = params.cfg.max_ngram_size;
     const int h_per_n = params.cfg.heads_per_ngram;
+    if (n_tok <= 0 || total_h <= 0 || total_h > k_engram_total_heads || h_per_n <= 0 ||
+        max_n < 2 || max_n > k_engram_max_ngram) return;
+    if (params.total_rows == 0) {
+        const std::size_t fill_n =
+            std::min(out_rows.size(), static_cast<std::size_t>(n_tok) * static_cast<std::size_t>(total_h));
+        std::fill_n(out_rows.data(), fill_n, uint64_t{0});
+        return;
+    }
     const int vocab_sz = static_cast<int>(params.compressed_vocab.size());
     const int32_t pad_id = params.compressed_pad_id;
     const int32_t img_id = params.cfg.image_token_id;
@@ -343,6 +357,7 @@ void hash_engram_tokens(const EngramParams& params, std::span<const int32_t> tok
         return params.cfg.pad_token_id;
     };
 
+    const uint64_t limit = params.total_rows;
     for (int pos = 0; pos < n_tok; ++pos) {
         std::array<uint64_t, k_engram_max_ngram> win{};
         bool hit_boundary = false;
@@ -361,10 +376,19 @@ void hash_engram_tokens(const EngramParams& params, std::span<const int32_t> tok
         for (int n = 2; n <= max_n; ++n) {
             rolling ^= (win[static_cast<std::size_t>(n - 1)] *
                         params.multipliers[static_cast<std::size_t>(n - 1)]);
-            for (int j = 0; j < h_per_n; ++j, ++h_idx) {
+            for (int j = 0; j < h_per_n && h_idx < total_h; ++j, ++h_idx) {
                 const uint64_t pr = params.head_primes[static_cast<std::size_t>(h_idx)];
                 const uint64_t off = params.head_offsets[static_cast<std::size_t>(h_idx)];
-                dst[static_cast<std::size_t>(h_idx)] = (rolling % pr) + off;
+                uint64_t row = 0;
+                if (pr > 0) {
+                    const uint64_t bucket = rolling % pr;
+                    row = (off <= limit && bucket < limit - off)
+                              ? (off + bucket)
+                              : ((off % limit + bucket % limit) % limit);
+                } else {
+                    row = rolling % limit;
+                }
+                dst[static_cast<std::size_t>(h_idx)] = row;
             }
         }
     }
@@ -430,6 +454,13 @@ bool EngramHostTable::load_from_shards(const EngramParams& params, const checkpo
 
     if (params_.total_rows > 0 && accum_rows < params_.total_rows) {
         throw std::runtime_error("deepseek::EngramHostTable: shard rows fewer than params.total_rows");
+    }
+    for (int h = 0; h < params_.total_heads && h < k_engram_total_heads; ++h) {
+        const uint64_t pr = params_.head_primes[static_cast<std::size_t>(h)];
+        const uint64_t off = params_.head_offsets[static_cast<std::size_t>(h)];
+        if (pr == 0 || off > accum_rows || pr > accum_rows - off) {
+            throw std::runtime_error("deepseek::EngramHostTable: head prime/offset out of shard bounds");
+        }
     }
     if (auto_prefault) table_.start_prefault();
     return true;

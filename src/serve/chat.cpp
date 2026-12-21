@@ -25,6 +25,8 @@ constexpr auto k_sync_poll_interval = std::chrono::milliseconds(20);
 
 double elapsed_s(Clock::duration d) noexcept { return std::chrono::duration<double>(d).count(); }
 
+}  // namespace
+
 ImageOptions effective_image_options(const ImageOptions& base, const Engine& engine) {
     ImageOptions opts = base;
     opts.enabled = opts.enabled && engine.has_vision();
@@ -40,6 +42,8 @@ ImageOptions effective_image_options(const ImageOptions& base, const Engine& eng
     }
     return opts;
 }
+
+namespace {
 
 void feed_job_batch(JobBatch& batch, Job& job, text::StreamParser& parser, Metrics& metrics,
                     std::optional<Clock::time_point>& first_token_at,
@@ -217,7 +221,33 @@ bool resolve_target_model(const ModelRouter& router, const Json& body, bool allo
     return true;
 }
 
+std::shared_ptr<std::atomic<uint8_t>> attach_disconnect_cancel(AsyncResponseHandle& handle) {
+    auto cancel_reason = std::make_shared<std::atomic<uint8_t>>(0);
+    handle.set_disconnect_callback([cancel_reason] {
+        uint8_t expected = 0;
+        cancel_reason->compare_exchange_strong(
+            expected, static_cast<uint8_t>(CancelReason::client_disconnect),
+            std::memory_order_acq_rel, std::memory_order_acquire);
+    });
+    return cancel_reason;
+}
+
 }  // namespace
+
+bool resolve_multi_model_images_enabled(std::span<const ModelSpec> specs, bool initial_has_vision,
+                                        bool explicit_vision_off, bool use_preset) noexcept {
+    if (explicit_vision_off) return false;
+    if (use_preset || initial_has_vision) return true;
+    for (const ModelSpec& sp : specs) {
+        const auto& opt = sp.engine_options;
+        if (opt.overrides.vision_mode == gpu::VisionMode::off) continue;
+        const bool has_vision_path = opt.vision_path.has_value() && !opt.vision_path->empty();
+        if (specs.size() > 1 || has_vision_path || opt.overrides.vision_mode.has_value()) {
+            return true;
+        }
+    }
+    return false;
+}
 
 struct ChatService::ActiveGuard {
     ChatService* svc = nullptr;
@@ -288,9 +318,9 @@ struct ChatService::SwapPool {
             try {
                 if (fn) fn();
             } catch (const std::exception& e) {
-                log::error(std::string("swap worker error: ") + e.what());
+                if (!log::is_zdr()) log::error(std::string("swap worker error: ") + e.what());
             } catch (...) {
-                log::error("swap worker error: unknown exception");
+                if (!log::is_zdr()) log::error("swap worker error: unknown exception");
             }
         }
     }
@@ -480,19 +510,23 @@ Json ChatService::health_json(bool is_ready, bool is_draining) const {
 Json ChatService::live_stats_json() const {
     Json out;
     bool found = false;
+    int fallback_device = -1;
     for (const ModelSnapshot& s : router_.list()) {
+        if (fallback_device < 0 && !s.device_indices.empty()) fallback_device = s.device_indices[0];
         if (s.state == ModelState::ready && s.live.has_value()) {
             LiveStats live = *s.live;
             if (!s.id.empty()) live.model_id = s.id;
             if (live.max_ctx_tokens <= 0) live.max_ctx_tokens = s.max_model_len;
-            out = stats_json(live, s.queue);
+            const int device_index = s.device_indices.empty() ? 0 : s.device_indices[0];
+            out = stats_json(live, s.queue, nullptr, device_index);
             out["sampling_defaults"] = sampling_defaults_json(s.sampling_defaults);
             found = true;
             break;
         }
     }
     if (!found) {
-        out = stats_json(LiveStats{.model_id = default_model_id_}, SchedulerStats{});
+        out = stats_json(LiveStats{.model_id = default_model_id_}, SchedulerStats{}, nullptr,
+                         fallback_device < 0 ? 0 : fallback_device);
         out["sampling_defaults"] = sampling_defaults_json(sampling_defaults_);
     }
     return out;
@@ -523,14 +557,29 @@ void ChatService::handle_count_tokens(
         return;
     }
 
+    if (rate_limiter_) {
+        const AdmitResult adm = rate_limiter_->try_admit(0);
+        if (!adm.allowed) {
+            metrics_.record_rejection(429, RejectReason::rate_limit);
+            base_headers.emplace_back("Retry-After", std::to_string(adm.retry_after_s));
+            send_protocol_error(handle, ApiProtocol::anthropic_messages, 429,
+                                "rate limit exceeded", std::move(base_headers));
+            return;
+        }
+    }
+
     auto active_guard = std::make_shared<ActiveGuard>(this);
     auto run = [this, body = std::move(body), target_model = std::move(target_model),
                 handle = std::move(handle), base_headers = std::move(base_headers),
                 active_guard = std::move(active_guard)]() mutable {
-        auto acq = router_.acquire(target_model);
+        if (handle.is_closed()) return;
+        auto cancel_reason = attach_disconnect_cancel(handle);
+        auto acq = router_.acquire(target_model, CancelToken{cancel_reason.get()});
         if (!acq.status.ok()) {
+            if (handle.is_closed()) return;
             const auto rm = map_router_err(acq.status.error);
             metrics_.record_rejection(rm.status, rm.reason);
+            if (rm.status == 503) base_headers.emplace_back("Retry-After", "1");
             send_protocol_error(handle, ApiProtocol::anthropic_messages, rm.status,
                                 acq.status.detail, std::move(base_headers));
             return;
@@ -700,7 +749,7 @@ bool ChatService::parse_protocol_request(
                             std::move(base_headers));
     } catch (const std::exception& e) {
         metrics_.record_rejection(500, RejectReason::internal_error);
-        log::error(std::string("completions error: ") + e.what());
+        if (!zdr_ && !log::is_zdr()) log::error(std::string("completions error: ") + e.what());
         send_protocol_error(handle, protocol, 500,
                             zdr_ ? std::string("internal error")
                                  : (std::string("internal error: ") + e.what()),
@@ -718,13 +767,7 @@ void ChatService::execute_protocol(HttpRequest req, AsyncResponseHandle handle,
     log::ScopedContext lctx(
         log::LogContext{req_id, trace_id_hex(trace), span_id_hex(trace), target_model});
 
-    auto cancel_reason = std::make_shared<std::atomic<uint8_t>>(0);
-    handle.set_disconnect_callback([cancel_reason] {
-        uint8_t expected = 0;
-        cancel_reason->compare_exchange_strong(
-            expected, static_cast<uint8_t>(CancelReason::client_disconnect),
-            std::memory_order_acq_rel, std::memory_order_acquire);
-    });
+    auto cancel_reason = attach_disconnect_cancel(handle);
     AcquireResult acq = router_.acquire(target_model, CancelToken{cancel_reason.get()});
     if (!acq.status.ok()) {
         if (handle.is_closed()) return;
@@ -787,9 +830,9 @@ void ChatService::complete_sync(ModelLease lease, std::shared_ptr<Job> job,
     metrics_.set_running(lease->model_id, qst.running);
     metrics_.set_waiting(lease->model_id, qst.waiting);
 
-    handle.set_disconnect_callback([job, sched = lease->scheduler.get()] {
+    handle.set_disconnect_callback([this, job] {
         job->cancel(CancelReason::client_disconnect);
-        if (sched) sched->withdraw(job, CancelReason::client_disconnect);
+        (void)router_.cancel_request(job->id, CancelReason::client_disconnect);
     });
 
     std::vector<TokenLogprob> lp_rows;

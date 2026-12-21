@@ -1,4 +1,5 @@
 #include "core/os.h"
+#include "gguf_writer.h"
 #include "models/common/host_table.h"
 #include "models/deepseek/engram_host.h"
 #include "test_support.h"
@@ -228,6 +229,75 @@ void test_engram_storage_formats_and_async_u64_prefetch() {
     worker.shutdown();
 }
 
+void test_engram_corrupt_bundle_and_noexcept_guards() {
+    EngramHashConfig cfg{};
+    cfg.layer_id = 1;
+    cfg.vocab_size = 1024;
+    cfg.vocab_base = 64;
+    cfg.max_ngram_size = 3;
+    cfg.heads_per_ngram = 2;
+    const EngramParams base = EngramParams::build(cfg);
+    const std::array<int32_t, 2> toks = {10, 20};
+    const auto h_sz = static_cast<std::size_t>(base.total_heads);
+
+    {
+        EngramParams zero_prime = base;
+        zero_prime.head_primes[0] = 0;
+        std::vector<uint64_t> out(toks.size() * h_sz, 9999999ULL);
+        hash_engram_tokens(zero_prime, toks, {}, out);
+        for (uint64_t r : out) SEPPIA_TEST_CHECK(r < zero_prime.total_rows);
+    }
+    {
+        EngramParams oob_off = base;
+        oob_off.head_offsets[0] = oob_off.total_rows + 17;
+        std::vector<uint64_t> out(toks.size() * h_sz, 9999999ULL);
+        hash_engram_tokens(oob_off, toks, {}, out);
+        for (uint64_t r : out) SEPPIA_TEST_CHECK(r < oob_off.total_rows);
+    }
+    {
+        EngramParams zero_rows = base;
+        zero_rows.total_rows = 0;
+        std::vector<uint64_t> out(toks.size() * h_sz, 9999999ULL);
+        hash_engram_tokens(zero_rows, toks, {}, out);
+        for (uint64_t r : out) SEPPIA_TEST_EQ(r, uint64_t{0});
+    }
+
+    test::TempDir tmp("seppia_deepseek_engram_corrupt");
+    auto write_gguf = [&](const std::string& name, const std::vector<uint64_t>& offs,
+                          const std::vector<uint64_t>& vocs) {
+        const fs::path p = tmp.child(name);
+        test::GgufWriter w;
+        w.header(0, 5);
+        w.kv_str("general.architecture", "deepseek41");
+        w.kv_u32("deepseek41.ple.ngram_size", 3u);
+        w.kv_u32("deepseek41.ple.heads_per_ngram", 2u);
+        w.kv_u64_array("deepseek41.ple.head_offsets", offs);
+        w.kv_u64_array("deepseek41.ple.head_vocab_sizes", vocs);
+        w.emit_tensors(32);
+        w.write_to(p);
+        return p;
+    };
+
+    {
+        const fs::path p = write_gguf("zero_prime.gguf", {0, 11, 22, 33}, {0, 11, 11, 11});
+        const checkpoint::Bundle bundle(p);
+        SEPPIA_TEST_THROWS((void)EngramParams::from_bundle(cfg, bundle), std::runtime_error);
+    }
+    {
+        const fs::path p = write_gguf("overflow.gguf",
+                                      {std::numeric_limits<uint64_t>::max() - 2, 0, 0, 0},
+                                      {11, 11, 11, 11});
+        const checkpoint::Bundle bundle(p);
+        SEPPIA_TEST_THROWS((void)EngramParams::from_bundle(cfg, bundle), std::runtime_error);
+    }
+    {
+        const fs::path p = write_gguf("valid.gguf", {0, 11, 22, 33}, {11, 11, 11, 11});
+        const checkpoint::Bundle bundle(p);
+        const EngramParams ok = EngramParams::from_bundle(cfg, bundle);
+        SEPPIA_TEST_EQ(ok.total_rows, uint64_t{44});
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -235,5 +305,6 @@ int main() {
     test_dead_image_isolation_and_incremental_parity();
     test_direct_vs_ram_and_mt_concurrency();
     test_engram_storage_formats_and_async_u64_prefetch();
+    test_engram_corrupt_bundle_and_noexcept_guards();
     return 0;
 }

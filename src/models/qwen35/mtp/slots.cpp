@@ -52,11 +52,21 @@ void MtpDrafter::bind_slot_bank(int32_t slot_id) noexcept {
         prev.window = window_;
         prev.pending_h_pos = pending_h_pos_;
     }
+    if (slot_id == 0) {
+        kv_k_ = slot0_kv_k_;
+        kv_v_ = slot0_kv_v_;
+        kv_aux_ = slot0_kv_aux_;
+        dev_pending_h_ = slot0_pending_h_;
+    } else {
+        const std::size_t base = static_cast<std::size_t>(slot_id - 1) * extra_slot_stride_bytes_;
+        kv_k_ = extra_slots_arena_.at(base);
+        kv_v_ = extra_slots_arena_.at(base + extra_slot_v_offset_bytes_);
+        kv_aux_ =
+            extra_slot_has_aux_ ? extra_slots_arena_.at(base + extra_slot_aux_offset_bytes_) : nullptr;
+        dev_pending_h_ = reinterpret_cast<__nv_bfloat16*>(
+            extra_slots_arena_.at(base + extra_slot_pending_offset_bytes_));
+    }
     const auto& next = slot_states_[static_cast<std::size_t>(slot_id)];
-    kv_k_ = next.kv_k;
-    kv_v_ = next.kv_v;
-    kv_aux_ = next.kv_aux;
-    dev_pending_h_ = next.pending_h;
     window_ = next.window;
     pending_h_pos_ = next.pending_h_pos;
     active_slot_ = slot_id;
@@ -65,17 +75,19 @@ void MtpDrafter::bind_slot_bank(int32_t slot_id) noexcept {
 void MtpDrafter::init_slots(int neural_slots, int suffix_slots, Stream stream) {
     (void)suffix_slots;
     bind_slot_bank(0);
+    ensure_allocated(std::max({max_ctx_tokens_, rt_.max_ctx_tokens(), 16}));
     extra_slots_arena_ = cuda::Arena{};
+    extra_slot_stride_bytes_ = 0;
+    extra_slot_v_offset_bytes_ = 0;
+    extra_slot_aux_offset_bytes_ = 0;
+    extra_slot_pending_offset_bytes_ = 0;
+    extra_slot_has_aux_ = false;
     slot_states_.clear();
     slot_count_ = std::clamp(neural_slots, 1, k_mtp_max_neural_slots);
     slots_initialized_ = true;
 
     slot_states_.resize(static_cast<std::size_t>(slot_count_));
     slot_states_[0] = SlotState{
-        .kv_k = kv_k_,
-        .kv_v = kv_v_,
-        .kv_aux = kv_aux_,
-        .pending_h = dev_pending_h_,
         .window = window_,
         .pending_h_pos = pending_h_pos_,
     };
@@ -93,23 +105,17 @@ void MtpDrafter::init_slots(int neural_slots, int suffix_slots, Stream stream) {
         static_cast<std::size_t>(rt_.config().hidden) * sizeof(__nv_bfloat16);
 
     Bump b = Bump::measure();
-    std::vector<std::array<std::size_t, 4>> offs(static_cast<std::size_t>(slot_count_ - 1));
-    for (int s = 1; s < slot_count_; ++s) {
-        offs[static_cast<std::size_t>(s - 1)] = {
-            model::bump_offset(b, per_k, k_align_bytes),
-            model::bump_offset(b, per_v, k_align_bytes),
-            per_aux > 0 ? model::bump_offset(b, per_aux, k_align_bytes) : 0u,
-            model::bump_offset(b, h_bytes, k_align_bytes),
-        };
-    }
-    extra_slots_arena_.resize(b.used_bytes(k_align_bytes));
+    (void)model::bump_offset(b, per_k, k_align_bytes);
+    extra_slot_v_offset_bytes_ = model::bump_offset(b, per_v, k_align_bytes);
+    extra_slot_has_aux_ = per_aux > 0;
+    extra_slot_aux_offset_bytes_ =
+        extra_slot_has_aux_ ? model::bump_offset(b, per_aux, k_align_bytes) : 0u;
+    extra_slot_pending_offset_bytes_ = model::bump_offset(b, h_bytes, k_align_bytes);
+    extra_slot_stride_bytes_ = b.used_bytes(k_align_bytes);
+
+    extra_slots_arena_.resize(static_cast<std::size_t>(slot_count_ - 1) * extra_slot_stride_bytes_);
     for (int s = 1; s < slot_count_; ++s) {
         auto& st = slot_states_[static_cast<std::size_t>(s)];
-        const auto& o = offs[static_cast<std::size_t>(s - 1)];
-        st.kv_k = extra_slots_arena_.at(o[0]);
-        st.kv_v = extra_slots_arena_.at(o[1]);
-        st.kv_aux = per_aux > 0 ? extra_slots_arena_.at(o[2]) : nullptr;
-        st.pending_h = reinterpret_cast<__nv_bfloat16*>(extra_slots_arena_.at(o[3]));
         st.window.max_ctx = slot_max_ctx_;
         st.window.reset();
         st.pending_h_pos = -1;

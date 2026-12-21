@@ -250,6 +250,17 @@ void check_flags(const ArgParser& ap, const ServeFlags& f, int max_single_image_
         throw std::invalid_argument("--thinking-answer-reserve must be >= 0");
     }
     (void)parse_thinking_loop_guard(f.thinking_loop_guard_opt);
+    if (f.zdr) {
+        if (ap.given("--kv-disk")) {
+            const std::string kv_val = parse::ascii_lower(parse::trim_ascii(f.engine.kv_disk));
+            if (kv_val != "off" && kv_val != "none" && kv_val != "0" && kv_val != "false") {
+                throw std::invalid_argument("--zdr cannot be combined with --kv-disk");
+            }
+        }
+        if (ap.given("--kv-disk-budget")) {
+            throw std::invalid_argument("--zdr cannot be combined with --kv-disk-budget");
+        }
+    }
     check_admin_and_obs_flags(ap, f);
 }
 

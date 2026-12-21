@@ -144,6 +144,12 @@ void emit_formatted(const Summary& s, const std::string& summary_line, const std
         echo = sink_st.echo.load(std::memory_order_acquire);
     }
     if (cb) cb(s);
+    if (log::is_zdr()) {
+        if (!warns.empty() && active_sink().strict_fastpath.load(std::memory_order_acquire)) {
+            throw std::runtime_error("seppia: strict_fastpath violated: " + warns);
+        }
+        return;
+    }
     if (log::format() == log::Format::json) {
         if (echo) log::emit("perf", summary_line);
         if (!warns.empty()) log::warn("[seppia:perf:warn] " + warns);

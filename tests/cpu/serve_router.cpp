@@ -272,6 +272,182 @@ void test_concurrent_16_thread_tsan_hammer() {
     router.close();
 }
 
+void test_router_concurrent_sleep_lora_reload_and_error_epoch() {
+    const text::ChatFormat fmt = test::make_qwen4_chat_format();
+
+    if (os::supports_vmm_ram_parking()) {
+        serve::RouterOptions opts;
+        opts.max_loaded_models = 1;
+        opts.ram_park_budget_bytes = std::size_t{2} << 30;
+        opts.queue_timeout_s = 5.0;
+
+        serve::ModelRouter router(
+            {make_spec("b1-m0", {0})}, opts,
+            [&](const serve::ModelSpec& spec) {
+                return make_fake_loaded(spec, fmt, std::size_t{256} << 20);
+            });
+        SEPPIA_TEST_CHECK(router.load("b1-m0").ok());
+
+        constexpr int k_threads = 5;
+        std::barrier gate(k_threads);
+        std::atomic<bool> done{false};
+        std::atomic<int> errs{0};
+        std::vector<std::thread> threads;
+        threads.reserve(k_threads);
+
+        threads.emplace_back([&] {
+            try {
+                gate.arrive_and_wait();
+                for (int i = 0; i < 20; ++i) {
+                    (void)router.sleep("b1-m0");
+                    (void)router.wake("b1-m0");
+                }
+            } catch (...) {
+                errs.fetch_add(1, std::memory_order_relaxed);
+            }
+            done.store(true, std::memory_order_release);
+        });
+        for (int t = 1; t < k_threads; ++t) {
+            threads.emplace_back([&, t] {
+                try {
+                    gate.arrive_and_wait();
+                    while (!done.load(std::memory_order_acquire)) {
+                        (void)router.in_flight_requests();
+                        (void)router.cancel_request("nonexistent-req");
+                        router.set_max_queue(32 + (t & 3));
+                        (void)router.list();
+                    }
+                } catch (...) {
+                    errs.fetch_add(1, std::memory_order_relaxed);
+                }
+            });
+        }
+        for (std::thread& th : threads) th.join();
+        SEPPIA_TEST_EQ(errs.load(std::memory_order_acquire), 0);
+        router.close();
+    }
+
+    if (os::supports_vmm_ram_parking()) {
+        std::atomic<int> factory_opens{0};
+        std::mutex spec_mu;
+        std::vector<LoraAdapterSpec> last_loaded_loras;
+        serve::RouterOptions opts;
+        opts.max_loaded_models = 1;
+        opts.ram_park_budget_bytes = std::size_t{2} << 30;
+
+        serve::ModelRouter router(
+            {make_spec("b8-m0", {0})}, opts,
+            [&](const serve::ModelSpec& spec) {
+                factory_opens.fetch_add(1, std::memory_order_acq_rel);
+                {
+                    std::lock_guard<std::mutex> lk(spec_mu);
+                    last_loaded_loras = spec.engine_options.loras;
+                }
+                return make_fake_loaded(spec, fmt, std::size_t{256} << 20);
+            });
+        SEPPIA_TEST_CHECK(router.load("b8-m0").ok());
+        SEPPIA_TEST_EQ(factory_opens.load(std::memory_order_acquire), 1);
+        SEPPIA_TEST_CHECK(router.sleep("b8-m0").ok());
+        const auto parked_snap = router.find("b8-m0");
+        SEPPIA_TEST_CHECK(parked_snap.has_value() &&
+                          parked_snap->state == serve::ModelState::parked);
+        SEPPIA_TEST_CHECK(router.parked_bytes() > 0);
+
+        std::vector<LoraAdapterSpec> new_loras = {
+            LoraAdapterSpec{.path = "/tmp/adapter_a.gguf", .strength = 0.75f}};
+        const auto rel = router.reload_with_loras("b8-m0", new_loras);
+        SEPPIA_TEST_CHECK(rel.ok());
+        SEPPIA_TEST_EQ(router.parked_bytes(), std::size_t{0});
+        const auto acq = router.acquire("b8-m0");
+        SEPPIA_TEST_CHECK(acq.status.ok() && acq.lease);
+        SEPPIA_TEST_EQ(factory_opens.load(std::memory_order_acquire), 2);
+        {
+            std::lock_guard<std::mutex> lk(spec_mu);
+            SEPPIA_TEST_EQ(last_loaded_loras.size(), std::size_t{1});
+            SEPPIA_TEST_EQ(last_loaded_loras[0].path, std::filesystem::path("/tmp/adapter_a.gguf"));
+        }
+        router.close();
+    }
+
+    {
+        std::atomic<bool> fail_b{true};
+        serve::RouterOptions opts;
+        opts.max_loaded_models = 1;
+        opts.queue_timeout_s = 5.0;
+
+        serve::ModelRouter router(
+            {make_spec("rec-a", {0}), make_spec("rec-b", {0})}, opts,
+            [&](const serve::ModelSpec& spec) {
+                if (spec.id == "rec-b" && fail_b.load(std::memory_order_acquire)) {
+                    throw std::runtime_error("simulated OOM on rec-b");
+                }
+                return make_fake_loaded(spec, fmt);
+            });
+        SEPPIA_TEST_CHECK(router.load("rec-a").ok());
+        const auto fail_res = router.load("rec-b");
+        SEPPIA_TEST_CHECK(!fail_res.ok());
+        SEPPIA_TEST_CHECK(fail_res.error == serve::RouterError::load_failed);
+
+        auto hold_a = router.acquire("rec-a");
+        SEPPIA_TEST_CHECK(hold_a.status.ok() && hold_a.lease);
+        fail_b.store(false, std::memory_order_release);
+
+        std::atomic<bool> retry_ok{false};
+        std::barrier waiter_started(2);
+        std::thread waiter([&] {
+            waiter_started.arrive_and_wait();
+            auto r = router.acquire("rec-b");
+            retry_ok.store(r.status.ok() && static_cast<bool>(r.lease), std::memory_order_release);
+        });
+        waiter_started.arrive_and_wait();
+        std::atomic<uint8_t> already_cancelled{1};
+        while (router.acquire("rec-a", CancelToken{&already_cancelled}).status.ok()) {
+            std::this_thread::yield();
+        }
+        hold_a.lease.release();
+        waiter.join();
+        SEPPIA_TEST_CHECK(retry_ok.load(std::memory_order_acquire));
+        router.close();
+    }
+
+    {
+        std::barrier in_factory(2);
+        std::barrier release_factory(2);
+        std::atomic<int> calls{0};
+        serve::RouterOptions opts;
+        opts.max_loaded_models = 1;
+        opts.queue_timeout_s = 5.0;
+
+        serve::ModelRouter router(
+            {make_spec("co-m", {0})}, opts,
+            [&](const serve::ModelSpec&) -> serve::LoadedModel {
+                if (calls.fetch_add(1, std::memory_order_acq_rel) == 0) {
+                    in_factory.arrive_and_wait();
+                    release_factory.arrive_and_wait();
+                }
+                throw std::runtime_error("concurrent load failure");
+            });
+
+        serve::RouterError err1 = serve::RouterError::none;
+        serve::RouterError err2 = serve::RouterError::none;
+        std::thread t1([&] { err1 = router.acquire("co-m").status.error; });
+        in_factory.arrive_and_wait();
+        std::barrier t2_started(2);
+        std::thread t2([&] {
+            t2_started.arrive_and_wait();
+            err2 = router.acquire("co-m").status.error;
+        });
+        t2_started.arrive_and_wait();
+        std::this_thread::yield();
+        release_factory.arrive_and_wait();
+        t1.join();
+        t2.join();
+        SEPPIA_TEST_CHECK(err1 == serve::RouterError::load_failed);
+        SEPPIA_TEST_CHECK(err2 == serve::RouterError::load_failed);
+        router.close();
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -282,5 +458,6 @@ int main() {
         test_ram_park_and_watchdog();
         test_validate_router_options_wddm_and_duplicates();
         test_concurrent_16_thread_tsan_hammer();
+        test_router_concurrent_sleep_lora_reload_and_error_epoch();
     });
 }

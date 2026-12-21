@@ -97,7 +97,7 @@ struct MinMaxBucket {
 };
 
 Json stats_json(const LiveStats& stats, const SchedulerStats& queue,
-                const telemetry::Snapshot* tel_opt = nullptr);
+                const telemetry::Snapshot* tel_opt = nullptr, int device_index = 0);
 
 RequestRecord build_request_record(const Job& job, std::string_view model_id,
                                    std::string_view protocol, const GenerateStats& stats,
@@ -112,7 +112,8 @@ class StatsHistory {
     static constexpr std::size_t k_max_sse_subscribers = 16;
     static constexpr std::size_t k_sse_subscriber_queue_cap = 64;
 
-    explicit StatsHistory(std::size_t capacity = k_default_capacity, int interval_ms = 1000);
+    explicit StatsHistory(std::size_t capacity = k_default_capacity, int interval_ms = 1000,
+                          bool zdr = false);
     ~StatsHistory() noexcept;
 
     StatsHistory(const StatsHistory&) = delete;
@@ -150,6 +151,7 @@ class StatsHistory {
 
     const std::size_t capacity_;
     int interval_ms_ = 1000;
+    const bool zdr_ = false;
 
     mutable std::mutex history_mu_;
     std::deque<HistorySample> samples_;

@@ -199,7 +199,8 @@ struct Server::Impl {
     Impl(ModelRouter& router_in, ServerOptions options)
         : router(router_in),
           stats_history(std::make_shared<StatsHistory>(options.stats_history_capacity,
-                                                       options.stats_history_interval_ms)),
+                                                       options.stats_history_interval_ms,
+                                                       options.zdr)),
           rate_limiter(options.rpm_limit, options.tpm_limit),
           api_key(options.api_key),
           admin_api_key(options.admin_api_key),
@@ -371,6 +372,12 @@ struct Server::Impl {
                 reject_out = make_json_response(403, error_body(403, "admin CORS disabled"), hdrs);
                 return false;
             }
+            if (is_loopback_host(admin_host) && !is_loopback_host_header(req.header("Host"))) {
+                metrics.record_rejection(403, RejectReason::forbidden);
+                reject_out = make_json_response(
+                    403, error_body(403, "invalid Host header for loopback admin"), hdrs);
+                return false;
+            }
             if (!is_same_origin_or_absent(req.header("Origin"), req.header("Host"))) {
                 metrics.record_rejection(403, RejectReason::forbidden);
                 reject_out = make_json_response(403, error_body(403, "cross-origin request blocked"),
@@ -401,6 +408,16 @@ struct Server::Impl {
         presented_key_out =
             std::string(presented_key(req.header("x-api-key"), req.header("Authorization")));
         if (req.method == "OPTIONS") return true;
+        if (public_route_needs_key(req.path) && has_forbidden_query_key(req.query)) {
+            metrics.record_rejection(401, RejectReason::unauthorized);
+            hdrs.emplace_back("WWW-Authenticate", "Bearer");
+            reject_out = make_json_response(
+                401,
+                protocol_error_body(protocol_for_path(req.path), 401,
+                                    "API keys in query string are forbidden"),
+                hdrs);
+            return false;
+        }
         if (!api_key.empty() && public_route_needs_key(req.path) &&
             !keys_match(presented_key_out, api_key)) {
             metrics.record_rejection(401, RejectReason::unauthorized);

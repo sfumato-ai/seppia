@@ -1944,6 +1944,28 @@ void test_auto_batch_kv_budget_and_elastic_spec_parity() {
     SEPPIA_TEST_EQ(elastic_spec.max_verify_nodes, 8);
 }
 
+void test_zdr_kv_disk_conflict_rejected() {
+    auto run_check = [](std::initializer_list<const char*> args) {
+        cli::ServeFlags sf;
+        cli::ArgParser ap("seppia serve", "t");
+        cli::add_flags(ap, sf);
+        std::vector<const char*> av{"seppia"};
+        av.insert(av.end(), args.begin(), args.end());
+        ap.parse_or_throw(static_cast<int>(av.size()), const_cast<char**>(av.data()));
+        cli::check_flags(ap, sf, 4096);
+    };
+
+    SEPPIA_TEST_THROWS(run_check({"model.gguf", "--zdr", "--kv-disk", "on"}), std::invalid_argument);
+    SEPPIA_TEST_THROWS(run_check({"model.gguf", "--zdr", "--kv-disk", "auto"}),
+                       std::invalid_argument);
+    SEPPIA_TEST_THROWS(run_check({"model.gguf", "--zdr", "--kv-disk", "/mnt/stash4t/tmp/kv"}),
+                       std::invalid_argument);
+    SEPPIA_TEST_THROWS(run_check({"model.gguf", "--zdr", "--kv-disk-budget", "4gb"}),
+                       std::invalid_argument);
+    run_check({"model.gguf", "--zdr", "--kv-disk", "off"});
+    run_check({"model.gguf", "--zdr"});
+}
+
 }  // namespace
 
 int main() {
@@ -1967,5 +1989,6 @@ int main() {
         test_tela_cli_ux_and_safety();
         test_models_preset();
         test_auto_batch_kv_budget_and_elastic_spec_parity();
+        test_zdr_kv_disk_conflict_rejected();
     });
 }

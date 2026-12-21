@@ -356,7 +356,10 @@ int serve(int argc, char** argv) {
         srv_opts.model_id = specs[0].id;
         srv_opts.sampling = use_preset ? specs[0].sampling_defaults : default_sampling;
         srv_opts.lazy_models = lazy_start;
-        srv_opts.images.enabled = has_vision || use_preset;
+        const bool explicit_vision_off =
+            ap.given("--vision") && base_options.overrides.vision_mode == gpu::VisionMode::off;
+        srv_opts.images.enabled = serve::resolve_multi_model_images_enabled(
+            specs, has_vision, explicit_vision_off, use_preset);
         srv_opts.images.limits.max_tokens = f.image_max_tokens;
         srv_opts.images.limits.tile_px = vision_grid.tile_px;
         srv_opts.images.limits.grid = vision_grid;
@@ -399,13 +402,15 @@ int serve(int argc, char** argv) {
             const std::string key_mode = api_key.empty() ? "none" : "required";
             const bool schema_on = structured_outputs_enabled;
             const std::string hud_model_id = server.model_id();
+            const int hud_device = base_options.device_index;
             panel.start(
-                [router_ptr, url, key_mode, schema_on, hud_model_id, resolved_lang](HudState& st) {
+                [router_ptr, url, key_mode, schema_on, hud_model_id, resolved_lang,
+                 hud_device](HudState& st) {
                     if (auto snap = router_ptr->find(hud_model_id); snap && snap->live) {
                         st.stats = *snap->live;
                     }
                     if (!hud_model_id.empty()) st.stats.model_id = hud_model_id;
-                    st.tel = serve::telemetry::sample();
+                    st.tel = serve::telemetry::sample(hud_device);
                     st.url = url;
                     st.key_mode = key_mode;
                     st.structured_outputs = schema_on;

@@ -158,7 +158,10 @@ void expand_images(const std::vector<ImagePart>& parts, const ImageOptions& opti
                     try {
                         fetched = url::fetch(*part.uri);
                     } catch (const std::exception& e) {
-                        log::warn("serve: image URL fetch rejected (" + part.where + "): " + e.what());
+                        if (!log::is_zdr()) {
+                            log::warn("serve: image URL fetch rejected (" + part.where + "): " +
+                                      e.what());
+                        }
                         throw BadRequest(part.where + ": failed to fetch image URL", "messages");
                     }
                     const std::span<const uint8_t> view(fetched.body.data(), fetched.body.size());

@@ -4,6 +4,7 @@
 #include "core/parse.h"
 #include "serve/chat.h"
 
+#include <atomic>
 #include <cstdio>
 #include <random>
 
@@ -356,20 +357,37 @@ uint64_t siphash24(uint64_t k0, uint64_t k1, std::span<const uint8_t> data) noex
 uint64_t derive_tenant_ns(std::string_view cache_ns_header, std::string_view presented_api_key,
                           tier::CacheIsolation isolation) noexcept {
     if (isolation == tier::CacheIsolation::off) return 0;
+    const std::string_view key = parse::trim_ascii(presented_api_key);
     std::string_view raw = parse::trim_ascii(cache_ns_header);
     if (raw.size() > k_max_cache_ns_bytes) raw = raw.substr(0, k_max_cache_ns_bytes);
     if (!raw.empty()) {
-        return siphash24(
-            k_sip_k0, k_sip_k1,
-            std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(raw.data()), raw.size()));
-    }
-    if (isolation == tier::CacheIsolation::tenant) {
-        const std::string_view key = parse::trim_ascii(presented_api_key);
+        uint64_t k0 = k_sip_k0;
+        uint64_t k1 = k_sip_k1;
         if (!key.empty()) {
-            return siphash24(
+            const uint64_t key_tag = siphash24(
                 k_sip_k1, k_sip_k0,
                 std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(key.data()), key.size()));
+            k0 ^= key_tag;
+            k1 ^= key_tag * 0x9E3779B97F4A7C15ULL;
         }
+        const uint64_t h = siphash24(
+            k0, k1,
+            std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(raw.data()), raw.size()));
+        return h != 0 ? h : 1ULL;
+    }
+    if (isolation == tier::CacheIsolation::tenant) {
+        if (!key.empty()) {
+            const uint64_t h = siphash24(
+                k_sip_k1, k_sip_k0,
+                std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(key.data()), key.size()));
+            return h != 0 ? h : 1ULL;
+        }
+        static std::atomic<uint64_t> anon_seq{1};
+        const uint64_t seq = anon_seq.fetch_add(1, std::memory_order_relaxed);
+        uint8_t buf[8];
+        for (int i = 0; i < 8; ++i) buf[i] = static_cast<uint8_t>((seq >> (i * 8)) & 0xFFu);
+        const uint64_t h = siphash24(k_sip_k0 ^ 0x517CC1B727220A95ULL, k_sip_k1, buf);
+        return h != 0 ? h : (seq | 1ULL);
     }
     return 0;
 }

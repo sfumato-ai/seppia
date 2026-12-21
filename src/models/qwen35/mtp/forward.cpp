@@ -494,8 +494,8 @@ void MtpDrafter::run_kv_pairs(std::span<const int32_t> tokens, const __nv_bfloat
     const int total = static_cast<int>(tokens.size());
     if (total <= 0) return;
     const int cell0 = window_.cell_of(abs_pos0);
-    SEPPIA_CHECK(cell0 >= 0 && cell0 + total <= max_ctx_tokens_,
-                 "qwen35::mtp: KV pairs exceed max_ctx");
+    SEPPIA_CHECK(cell0 >= 0 && cell0 + total <= window_.max_ctx,
+                 "qwen35::mtp: KV pairs exceed slot window max_ctx");
     const int hidden = rt_.config().hidden;
     const int rope_delta =
         (active_slot_ >= 0 && active_slot_ < k_max_total_slots)

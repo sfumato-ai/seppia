@@ -102,7 +102,7 @@ struct ModelHandle {
     std::unique_ptr<Engine> engine;
     text::ChatFormat fmt;
     text::GrammarEngine grammar;
-    std::unique_ptr<Scheduler> scheduler;
+    std::shared_ptr<Scheduler> scheduler;
 };
 
 struct ModelSlot;

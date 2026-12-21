@@ -165,9 +165,9 @@ void MinMaxBucket::observe(const RequestRecord& r) noexcept {
 }
 
 Json stats_json(const LiveStats& s, const SchedulerStats& q,
-                const telemetry::Snapshot* tel_opt) {
+                const telemetry::Snapshot* tel_opt, int device_index) {
     const GenerateStats& lr = s.last_request;
-    const telemetry::Snapshot tel = tel_opt ? *tel_opt : telemetry::sample();
+    const telemetry::Snapshot tel = tel_opt ? *tel_opt : telemetry::sample(device_index);
     const int safe_prompt = std::max(0, lr.prompt_tokens);
     const int safe_reused = std::clamp(lr.reused_tokens, 0, safe_prompt);
     const int prefilled = safe_prompt - safe_reused;
@@ -322,9 +322,10 @@ RequestRecord build_request_record(const Job& job, std::string_view model_id,
     };
 }
 
-StatsHistory::StatsHistory(std::size_t capacity, int interval_ms)
+StatsHistory::StatsHistory(std::size_t capacity, int interval_ms, bool zdr)
     : capacity_(std::min(capacity, k_max_capacity)),
-      interval_ms_(std::max(10, interval_ms)) {}
+      interval_ms_(std::max(10, interval_ms)),
+      zdr_(zdr) {}
 
 StatsHistory::~StatsHistory() noexcept {
     stop_sampler();
@@ -400,7 +401,7 @@ void StatsHistory::record_sample(HistorySample sample) {
 
 void StatsHistory::record_request(RequestRecord record) {
     if (record.ts_utc.empty()) record.ts_utc = os::utc_time_iso8601_ms();
-    const std::string payload = dump(request_to_json(record));
+    const std::string payload = zdr_ ? std::string{} : dump(request_to_json(record));
     {
         std::lock_guard lk(history_mu_);
         if (record.reused_tokens > 0) {
@@ -408,13 +409,16 @@ void StatsHistory::record_request(RequestRecord record) {
         } else {
             cold_minmax_.observe(record);
         }
-        while (recent_requests_.size() >= k_recent_requests_cap) recent_requests_.pop_front();
-        recent_requests_.push_back(std::move(record));
+        if (!zdr_) {
+            while (recent_requests_.size() >= k_recent_requests_cap) recent_requests_.pop_front();
+            recent_requests_.push_back(std::move(record));
+        }
     }
-    broadcast_sse("request", payload);
+    if (!zdr_) broadcast_sse("request", payload);
 }
 
 void StatsHistory::record_log(const log::Entry& entry) {
+    if (zdr_) return;
     const std::string payload = dump(log_entry_to_json(entry));
     broadcast_sse("log", payload);
 }
