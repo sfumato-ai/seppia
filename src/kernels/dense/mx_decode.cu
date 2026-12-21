@@ -1434,8 +1434,9 @@ int pick_mx_split_k(int row_ctas, int cols, int sms) noexcept {
     const int sm_count = (sms > 0) ? sms : 128;
     if (row_ctas >= sm_count * 4) return 1;
     const int total_groups = cols >> 8;
-    const int max_sk = (row_ctas >= sm_count) ? std::min(total_groups / 8, 4)
-                                              : std::min(total_groups, 16);
+    const int max_sk = (row_ctas >= sm_count)
+                           ? std::min(total_groups / 8, 4)
+                           : std::min({total_groups / 2, (sm_count * 2) / row_ctas, 16});
     int best_sk = 1;
     int best_cost = ((row_ctas + sm_count - 1) / sm_count) * total_groups;
     for (int sk = 2; sk <= max_sk; ++sk) {

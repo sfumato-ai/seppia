@@ -1372,6 +1372,14 @@ int audit_mx_mma_reachability_2d() {
         kernels::dense::mx_mma_scratch_bytes(6656, 512, 8, profiles[k_sm120a_pro6000].facts,
                                              false),
         std::size_t{0});
+    SEPPIA_TEST_EQ(
+        kernels::dense::mx_mma_scratch_bytes(5120, 2048, 8, profiles[k_sm120a_pro6000].facts,
+                                             false),
+        std::size_t{0});
+    SEPPIA_TEST_EQ(
+        kernels::dense::mx_mma_scratch_bytes(3072, 3072, 4, profiles[k_sm120a_pro6000].facts,
+                                             false),
+        std::size_t{294912});
 
     for (F fmt : k_fmts) {
         for (const auto& [rows, cols] : k_shapes) {
