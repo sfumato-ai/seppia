@@ -631,7 +631,6 @@ verify_coupled_topk_slots_kernel(const int32_t* __restrict__ topk_ids,
                                  SlotTreeCommit* __restrict__ out_commits) {
     __shared__ float sm_z[k_max_pruned_topk];
     __shared__ float sm_w[k_max_pruned_topk];
-    __shared__ int sm_cut;
 
     const int b = static_cast<int>(blockIdx.x);
     const int lane = static_cast<int>(threadIdx.x);
@@ -732,7 +731,8 @@ verify_coupled_topk_slots_kernel(const int32_t* __restrict__ topk_ids,
                             sm_z[c1] = z1;
                             sm_w[c1] = w1;
                         }
-                        __syncwarp();
+                        __syncthreads();
+                        float cut_z = -CUDART_INF_F;
                         if (lane == 0) {
                             int cut = eff_k - 1;
                             if (sum > 0.0f && isfinite(sum)) {
@@ -746,10 +746,11 @@ verify_coupled_topk_slots_kernel(const int32_t* __restrict__ topk_ids,
                                     }
                                 }
                             }
-                            sm_cut = cut;
+                            cut_z = sm_z[cut];
                         }
-                        __syncwarp();
-                        const uint32_t p_thr = float_order_key(sm_z[sm_cut]);
+                        __syncthreads();
+                        const uint32_t p_thr =
+                            float_order_key(__shfl_sync(0xFFFFFFFFu, cut_z, 0));
                         if (p_thr > thr) thr = p_thr;
                     }
 
