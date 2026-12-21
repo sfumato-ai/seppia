@@ -20,7 +20,7 @@ Usage: `seppia <command> [MODEL] [options]`
 
 | Subcommand | Purpose |
 |---|---|
-| `serve` | OpenAI-compatible (`/v1/chat/completions`, `/v1/responses`), Anthropic-compatible (`/v1/messages`) HTTP/SSE server and offline built-in chat UI (`/`) |
+| `serve` | OpenAI-compatible (`/v1/chat/completions`, `/v1/completions`, `/v1/responses`), Anthropic-compatible (`/v1/messages`), OpenAPI 3.1.0 (`/openapi.json`) HTTP/SSE server and offline built-in chat UI (`/`) |
 | `warmup` | Prefill an agent system prompt + tool schemas once and park the KV cache on NVMe for instant Turn-1 restore |
 | `suffix-build` | Build a read-only mmap Tier-2 suffix drafting corpus (`.bin`) from OpenCode / Claude Code history or local files |
 | `bench` | End-to-end throughput and `llm-serving-bench` v3.3 benchmark runner |

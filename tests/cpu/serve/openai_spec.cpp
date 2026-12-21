@@ -3,11 +3,14 @@
 #include "inkling2_chat_fixture.h"
 #include "models/common/spec/round.h"
 #include "qwen4_chat_fixture.h"
+#include "serve/auth.h"
 #include "serve/chat.h"
 #include "serve/http.h"
 #include "serve/openai.h"
+#include "serve/openapi.h"
 #include "serve/protocol.h"
 #include "serve/telemetry.h"
+#include "seppia/types.h"
 #include "serve_fixture.h"
 #include "test_support.h"
 #include "text/chat.h"
@@ -2328,6 +2331,182 @@ void test_vision_deferred_f32_and_sliced_small_chunk() {
     }
 }
 
+void verify_openapi_refs(const Json& node, const Json& schemas) {
+    if (node.is_object()) {
+        for (const auto& [k, v] : node.items()) {
+            if (k == "$ref") {
+                SEPPIA_TEST_CHECK(v.is_string());
+                const std::string& ref = v.get_ref<const std::string&>();
+                static constexpr std::string_view k_prefix = "#/components/schemas/";
+                SEPPIA_TEST_CHECK(ref.starts_with(k_prefix));
+                const std::string target = ref.substr(k_prefix.size());
+                SEPPIA_TEST_CHECK(schemas.contains(target));
+            } else {
+                verify_openapi_refs(v, schemas);
+            }
+        }
+    } else if (node.is_array()) {
+        for (const Json& elem : node) verify_openapi_refs(elem, schemas);
+    }
+}
+
+void test_openapi_spec_endpoint() {
+    const text::ChatFormat fmt = make_qwen4_chat_format();
+    {
+        TestServer ts(make_reply_cfg("openapi-test", fmt, ""), fmt);
+        const auto res = get_raw(ts.cli, "/openapi.json", 200);
+        SEPPIA_TEST_EQ(res.get_header_value("Content-Type"),
+                       std::string("application/json; charset=utf-8"));
+        SEPPIA_TEST_EQ(res.get_header_value("Access-Control-Allow-Origin"), std::string("*"));
+        SEPPIA_TEST_CHECK(!res.get_header_value("X-Request-Id").empty());
+        SEPPIA_TEST_CHECK(!res.get_header_value("traceparent").empty());
+
+        const Json doc = Json::parse(res.body);
+        SEPPIA_TEST_EQ(doc.at("openapi").get<std::string>(), std::string("3.1.0"));
+        SEPPIA_TEST_EQ(doc.at("info").at("title").get<std::string>(), std::string("seppia"));
+        SEPPIA_TEST_EQ(doc.at("info").at("version").get<std::string>(),
+                       std::string(seppia::k_version));
+        SEPPIA_TEST_CHECK(!doc.at("info").at("version").get_ref<const std::string&>().empty());
+
+        const Json& components = doc.at("components");
+        const Json& schemas = components.at("schemas");
+        const Json& sec = components.at("securitySchemes");
+        SEPPIA_TEST_CHECK(schemas.is_object() && !schemas.empty());
+        SEPPIA_TEST_CHECK(sec.contains("bearerAuth"));
+        SEPPIA_TEST_EQ(sec.at("bearerAuth").at("type").get<std::string>(), std::string("http"));
+        SEPPIA_TEST_EQ(sec.at("bearerAuth").at("scheme").get<std::string>(), std::string("bearer"));
+        SEPPIA_TEST_CHECK(sec.contains("apiKeyHeader"));
+        SEPPIA_TEST_CHECK(sec.contains("adminApiKey"));
+
+        const Json& paths = doc.at("paths");
+        SEPPIA_TEST_CHECK(paths.is_object());
+
+        struct ExpectedRoute {
+            const char* path;
+            std::vector<const char*> methods;
+        };
+        const std::vector<ExpectedRoute> expected_routes = {
+            {"/livez", {"get"}},
+            {"/ready", {"get"}},
+            {"/readyz", {"get"}},
+            {"/health", {"get"}},
+            {"/openapi.json", {"get"}},
+            {"/", {"get"}},
+            {"/index.html", {"get"}},
+            {"/hud", {"get"}},
+            {"/v1/models", {"get"}},
+            {"/v1/models/{model_id}", {"get"}},
+            {"/v1/chat/completions", {"post"}},
+            {"/v1/completions", {"post"}},
+            {"/v1/responses", {"post"}},
+            {"/v1/messages", {"post"}},
+            {"/v1/messages/count_tokens", {"post"}},
+            {"/v1/stats", {"get"}},
+            {"/v1/stats/history", {"get"}},
+            {"/v1/logs", {"get"}},
+            {"/metrics", {"get"}},
+            {"/admin", {"get"}},
+            {"/admin/events", {"get"}},
+            {"/admin/requests", {"get"}},
+            {"/admin/requests/{request_id}/cancel", {"post"}},
+            {"/admin/drain", {"post"}},
+            {"/admin/resume", {"post"}},
+            {"/admin/cache/flush", {"post"}},
+            {"/admin/cache/park", {"post"}},
+            {"/admin/models/load", {"post"}},
+            {"/admin/models/unload", {"post"}},
+            {"/admin/models/sleep", {"post"}},
+            {"/admin/models/wake", {"post"}},
+            {"/admin/lora/load", {"post"}},
+            {"/admin/lora/unload", {"post"}},
+            {"/admin/limits", {"get", "patch"}},
+        };
+        SEPPIA_TEST_EQ(paths.size(), expected_routes.size());
+        for (const ExpectedRoute& route : expected_routes) {
+            SEPPIA_TEST_CHECK(paths.contains(route.path));
+            const Json& item = paths.at(route.path);
+            SEPPIA_TEST_EQ(item.size(), route.methods.size());
+            for (const char* method : route.methods) {
+                SEPPIA_TEST_CHECK(item.contains(method));
+                const Json& op = item.at(method);
+                SEPPIA_TEST_CHECK(op.contains("responses") && op.at("responses").is_object());
+                SEPPIA_TEST_CHECK(op.at("responses").contains("200"));
+                SEPPIA_TEST_CHECK(op.contains("operationId") && op.at("operationId").is_string());
+            }
+        }
+        for (const char* phantom : {"/v1/tokenize", "/v1/detokenize", "/healthz"}) {
+            SEPPIA_TEST_CHECK(!paths.contains(phantom));
+        }
+        verify_openapi_refs(doc, schemas);
+
+        const auto post_res = post_raw(ts.cli, "/openapi.json", "{}", 405);
+        SEPPIA_TEST_EQ(post_res.get_header_value("Allow"), std::string("GET, OPTIONS"));
+        const auto opt_res = ts.cli.Options("/openapi.json");
+        SEPPIA_TEST_CHECK(opt_res != nullptr && opt_res->status == 204);
+        SEPPIA_TEST_EQ(opt_res->get_header_value("Access-Control-Allow-Origin"), std::string("*"));
+
+        constexpr int k_threads = 8;
+        constexpr int k_iters = 8;
+        std::barrier sync_start(k_threads);
+        std::mutex err_mu;
+        std::exception_ptr first_err;
+        std::vector<std::thread> workers;
+        workers.reserve(k_threads);
+        const std::string expected_body = res.body;
+        const int server_port = ts.server.port();
+        for (int t = 0; t < k_threads; ++t) {
+            workers.emplace_back([&, server_port]() {
+                try {
+                    httplib::Client wcli("127.0.0.1", server_port);
+                    wcli.set_read_timeout(5, 0);
+                    sync_start.arrive_and_wait();
+                    for (int k = 0; k < k_iters; ++k) {
+                        const auto wres = wcli.Get("/openapi.json");
+                        SEPPIA_TEST_CHECK(wres != nullptr && wres->status == 200);
+                        SEPPIA_TEST_EQ(wres->body, expected_body);
+                    }
+                } catch (...) {
+                    std::lock_guard<std::mutex> lk(err_mu);
+                    if (!first_err) first_err = std::current_exception();
+                }
+            });
+        }
+        for (std::thread& th : workers) th.join();
+        if (first_err) std::rethrow_exception(first_err);
+    }
+    {
+        serve::ServerOptions cors_off_opts;
+        cors_off_opts.cors_origin = "";
+        TestServer ts(make_reply_cfg("openapi-nocors", fmt, ""), fmt, cors_off_opts);
+        const auto post_res = post_raw(ts.cli, "/openapi.json", "{}", 405);
+        SEPPIA_TEST_EQ(post_res.get_header_value("Allow"), std::string("GET"));
+        const auto opt_res = ts.cli.Options("/openapi.json");
+        SEPPIA_TEST_CHECK(opt_res != nullptr && opt_res->status == 405);
+        SEPPIA_TEST_EQ(opt_res->get_header_value("Allow"), std::string("GET"));
+    }
+    {
+        SEPPIA_TEST_CHECK(!serve::public_route_needs_key("/openapi.json"));
+        serve::ServerOptions auth_opts;
+        auth_opts.api_key = "api-secret";
+        auth_opts.admin_api_key = "admin-secret";
+        auth_opts.separate_admin_listener = true;
+        TestServer ts(make_reply_cfg("openapi-auth", fmt, ""), fmt, auth_opts);
+
+        const auto pub_spec = get_raw(ts.cli, "/openapi.json", 200);
+        SEPPIA_TEST_EQ(Json::parse(pub_spec.body).at("openapi").get<std::string>(),
+                       std::string("3.1.0"));
+        (void)get_raw(ts.cli, "/v1/models", 401);
+        (void)get_raw(ts.cli, "/v1/models", 200, {{"Authorization", "Bearer api-secret"}});
+        (void)post_raw(ts.cli, "/openapi.json", "{}", 405);
+
+        httplib::Client admin_cli("127.0.0.1", ts.server.admin_port());
+        admin_cli.set_read_timeout(5, 0);
+        (void)get_raw(admin_cli, "/openapi.json", 404);
+        (void)get_raw(admin_cli, "/admin/requests", 401);
+        (void)get_raw(admin_cli, "/admin/requests", 200, {{"X-Admin-Key", "admin-secret"}});
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -2348,5 +2527,6 @@ int main() {
         test_vision_chunk_clamp_and_invalid_arg_http400();
         test_vision_deferred_f32_and_sliced_small_chunk();
         test_vision_multi_size_http_matrix();
+        test_openapi_spec_endpoint();
     });
 }

@@ -381,6 +381,7 @@ seppia_static_library(seppia_serve
   src/serve/i18n.cpp
   src/serve/metrics.cpp
   src/serve/openai.cpp
+  src/serve/openapi.cpp
   src/serve/protocol.cpp
   src/serve/responses.cpp
   src/serve/router.cpp
