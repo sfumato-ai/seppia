@@ -834,6 +834,138 @@ qsa_qkv_prep_bf16_kernel(const __nv_bfloat16* __restrict__ qg, int qg_row_stride
     seppia::kernels::pdl_trigger();
 }
 
+template <bool k_apply_rope>
+__global__ void __launch_bounds__(128)
+qsa_qkv_prep_bf16_hd128_warp_kernel(
+    const __nv_bfloat16* __restrict__ qg, int qg_row_stride, const __nv_bfloat16* k_src,
+    int k_row_stride, const __nv_bfloat16* __restrict__ v_src, int v_row_stride,
+    const float* __restrict__ q_norm_w, const float* __restrict__ k_norm_w,
+    __nv_bfloat16* __restrict__ q_out, __nv_bfloat16* k_out, __nv_bfloat16* __restrict__ v_out,
+    int q_heads, int kv_heads, int total_slots, int total_head_slots, float eps,
+    float neg_2_log_theta_over_d, int64_t pos0, const int64_t* __restrict__ pos_dev,
+    const int8_t* __restrict__ tree_depth_dev, QsaDirectKvStore kv_store) {
+    const int tid = static_cast<int>(threadIdx.x);
+    const int lane = tid & 31;
+    const int head_slot = static_cast<int>(blockIdx.x) * 4 + (tid >> 5);
+
+    seppia::kernels::pdl_wait();
+    if (head_slot < total_head_slots) {
+        const int token = head_slot / total_slots;
+        const int slot = head_slot - token * total_slots;
+        const bool direct_kv = (kv_store.k_cache != nullptr && kv_store.v_cache != nullptr);
+
+        auto map_kv_tok_h = [&](int head) -> std::size_t {
+            const int64_t kv_pos =
+                (kv_store.kv_pos_dev != nullptr ? kv_store.kv_pos_dev[0] : kv_store.kv_pos0) +
+                token;
+            int64_t ptok = kv_pos;
+            if (kv_store.block_tables != nullptr) {
+                const int lp = static_cast<int>(kv_pos >> 4);
+                const int pp = (lp >= 0 && lp < kv_store.max_pages_per_slot)
+                                   ? pdl_ldg_dep_i32(kv_store.block_tables + lp)
+                                   : 0;
+                ptok = (static_cast<int64_t>(pp) << 4) | (kv_pos & 15);
+            }
+            return static_cast<std::size_t>(ptok) * kv_heads + head;
+        };
+
+        auto store_head = [&](__nv_bfloat162 olo, __nv_bfloat162 ohi, __nv_bfloat16* dst,
+                              uint8_t* dst_fp8, float* dst_fp8_scale, int8_t* dst_i8,
+                              uint16_t* dst_i8_scales) {
+            if (dst_fp8 != nullptr) {
+                seppia::kernels::attn::detail::gqa_fp8_store_warp_hd128(
+                    __low2float(olo), __high2float(olo), __low2float(ohi), __high2float(ohi), lane,
+                    dst_fp8, dst_fp8_scale);
+            } else if (dst_i8 != nullptr) {
+                seppia::kernels::attn::detail::gqa_i8_store_warp_hd128(
+                    __low2float(olo), __high2float(olo), __low2float(ohi), __high2float(ohi), lane,
+                    dst_i8, dst_i8_scales);
+            } else {
+                *reinterpret_cast<__nv_bfloat162*>(dst + 2 * lane) = olo;
+                *reinterpret_cast<__nv_bfloat162*>(dst + 64 + 2 * lane) = ohi;
+            }
+        };
+
+        const bool is_v = (slot >= q_heads + kv_heads);
+        const bool is_q = (slot < q_heads);
+        const int kv_h = is_v ? (slot - q_heads - kv_heads) : (slot - q_heads);
+        const __nv_bfloat16* src =
+            is_q ? (qg + static_cast<std::size_t>(token) * qg_row_stride +
+                    static_cast<std::size_t>(slot) * 256u)
+                 : ((is_v ? v_src : k_src) +
+                    static_cast<std::size_t>(token) * (is_v ? v_row_stride : k_row_stride) +
+                    static_cast<std::size_t>(kv_h) * 128u);
+
+        __nv_bfloat16* dst = nullptr;
+        uint8_t* dst_fp8 = nullptr;
+        float* dst_fp8_scale = nullptr;
+        int8_t* dst_i8 = nullptr;
+        uint16_t* dst_i8_scales = nullptr;
+        if (is_q) {
+            dst = q_out + (static_cast<std::size_t>(token) * q_heads + slot) * 128u;
+        } else if (direct_kv) {
+            const std::size_t tok_h = map_kv_tok_h(kv_h);
+            void* cache_base = is_v ? kv_store.v_cache : kv_store.k_cache;
+            if (kv_store.kv_fmt == kv::Format::fp8) {
+                dst_fp8 = static_cast<uint8_t*>(cache_base) + tok_h * 128u;
+                auto& pair_sc = static_cast<float2*>(kv_store.aux_cache)[tok_h];
+                dst_fp8_scale = is_v ? &pair_sc.y : &pair_sc.x;
+            } else if (kv_store.kv_fmt == kv::Format::int8) {
+                dst_i8 = static_cast<int8_t*>(cache_base) + tok_h * 128u;
+                dst_i8_scales =
+                    static_cast<uint16_t*>(kv_store.aux_cache) + tok_h * 8u + (is_v ? 4u : 0u);
+            } else {
+                dst = static_cast<__nv_bfloat16*>(cache_base) + tok_h * 128u;
+            }
+        } else {
+            dst = (is_v ? v_out : k_out) +
+                  (static_cast<std::size_t>(token) * kv_heads + kv_h) * 128u;
+        }
+
+        const __nv_bfloat162 vlo = *reinterpret_cast<const __nv_bfloat162*>(src + 2 * lane);
+        const __nv_bfloat162 vhi = *reinterpret_cast<const __nv_bfloat162*>(src + 64 + 2 * lane);
+        if (is_v) {
+            store_head(vlo, vhi, dst, dst_fp8, dst_fp8_scale, dst_i8, dst_i8_scales);
+        } else {
+            const float fa0 = __low2float(vlo);
+            const float fa1 = __high2float(vlo);
+            const float fb0 = __low2float(vhi);
+            const float fb1 = __high2float(vhi);
+            const float ss = seppia::kernels::warp_reduce_sum(
+                fmaf(fa0, fa0, fmaf(fa1, fa1, fmaf(fb0, fb0, fb1 * fb1))));
+            const float inv_rms = rsqrtf(ss * (1.0f / 128.0f) + eps);
+            const float* norm_w = is_q ? q_norm_w : k_norm_w;
+            const float2 wlo = (norm_w != nullptr)
+                                   ? *reinterpret_cast<const float2*>(norm_w + 2 * lane)
+                                   : make_float2(1.0f, 1.0f);
+            const float2 whi = (norm_w != nullptr)
+                                   ? *reinterpret_cast<const float2*>(norm_w + 64 + 2 * lane)
+                                   : make_float2(1.0f, 1.0f);
+            const __nv_bfloat162 nlo =
+                __floats2bfloat162_rn(fa0 * inv_rms * wlo.x, fa1 * inv_rms * wlo.y);
+            const __nv_bfloat162 nhi =
+                __floats2bfloat162_rn(fb0 * inv_rms * whi.x, fb1 * inv_rms * whi.y);
+            __nv_bfloat162 olo = nlo;
+            __nv_bfloat162 ohi = nhi;
+            if constexpr (k_apply_rope) {
+                const int64_t delta = tree_depth_dev != nullptr
+                                          ? static_cast<int64_t>(tree_depth_dev[token])
+                                          : static_cast<int64_t>(token);
+                const int64_t pos = pos_dev != nullptr ? (pos_dev[0] + delta) : (pos0 + delta);
+                float s0 = 0.0f, c0 = 0.0f, s1 = 0.0f, c1 = 0.0f;
+                detail::rope_sincos_cody_waite(2 * lane, pos, neg_2_log_theta_over_d, s0, c0);
+                detail::rope_sincos_cody_waite(2 * lane + 1, pos, neg_2_log_theta_over_d, s1, c1);
+                const float xa0 = __low2float(nlo), xa1 = __high2float(nlo);
+                const float xb0 = __low2float(nhi), xb1 = __high2float(nhi);
+                olo = __floats2bfloat162_rn(fmaf(xa0, c0, -xb0 * s0), fmaf(xa1, c1, -xb1 * s1));
+                ohi = __floats2bfloat162_rn(fmaf(xa0, s0, xb0 * c0), fmaf(xa1, s1, xb1 * c1));
+            }
+            store_head(olo, ohi, dst, dst_fp8, dst_fp8_scale, dst_i8, dst_i8_scales);
+        }
+    }
+    seppia::kernels::pdl_trigger();
+}
+
 __global__ void __launch_bounds__(k_threads)
 gdn_compute_gates_strided_kernel(const __nv_bfloat16* __restrict__ ba, int ba_row_stride,
                                  const float* __restrict__ a_log,
@@ -1404,13 +1536,46 @@ void qsa_qkv_prep_bf16(const __nv_bfloat16* qg, int qg_row_stride, const __nv_bf
                  "hybrid_ops::qsa_qkv_prep_bf16: invalid rope_theta");
     const bool need_v = direct_kv || (v_out != nullptr && v_src != nullptr && v_out != v_src);
     const int total_slots = q_heads + kv_heads + (need_v ? kv_heads : 0);
+    if (total_slots <= 0) return;
+    const bool do_rope = apply_rope && (rotary_dim > 0);
     const float neg_2_log_theta_over_d =
-        (apply_rope && rotary_dim > 0)
-            ? static_cast<float>(-2.0 * std::log(static_cast<double>(rope_theta)) /
-                                 static_cast<double>(rotary_dim))
-            : 0.0f;
-    const unsigned grid = static_cast<unsigned>(tokens * total_slots);
+        do_rope ? static_cast<float>(-2.0 * std::log(static_cast<double>(rope_theta)) /
+                                     static_cast<double>(rotary_dim))
+                : 0.0f;
     const bool use_pdl = (tokens <= 16) && pdl_device_enabled();
+    auto is_aligned_8 = [](const void* p) noexcept {
+        return (reinterpret_cast<std::uintptr_t>(p) & 7u) == 0u;
+    };
+    const bool use_hd128_warp =
+        head_dim == 128 && (!do_rope || rotary_dim == 128) && is_aligned_8(qg) &&
+        (qg_row_stride & 3) == 0 && is_aligned_8(k_src) && (k_row_stride & 3) == 0 &&
+        is_aligned_8(q_out) && (q_norm_w == nullptr || is_aligned_8(q_norm_w)) &&
+        (k_norm_w == nullptr || is_aligned_8(k_norm_w)) &&
+        (direct_kv ? (is_aligned_8(v_src) && (v_row_stride & 3) == 0 && is_aligned_8(kv.k_cache) &&
+                      is_aligned_8(kv.v_cache) &&
+                      (kv.aux_cache == nullptr || is_aligned_8(kv.aux_cache)))
+                   : (is_aligned_8(k_out) && (!need_v || (is_aligned_8(v_src) &&
+                                                          (v_row_stride & 3) == 0 &&
+                                                          is_aligned_8(v_out)))));
+    if (use_hd128_warp) {
+        const int total_head_slots = tokens * total_slots;
+        const dim3 warp_grid(static_cast<unsigned>(math::ceil_div(total_head_slots, 4)));
+        if (do_rope) {
+            CUDA_CHECK(seppia::kernels::pdl_launch(
+                qsa_qkv_prep_bf16_hd128_warp_kernel<true>, warp_grid, dim3(128), 0, stream, use_pdl,
+                qg, qg_row_stride, k_src, k_row_stride, v_src, v_row_stride, q_norm_w, k_norm_w,
+                q_out, k_out, v_out, q_heads, kv_heads, total_slots, total_head_slots, eps,
+                neg_2_log_theta_over_d, pos0, pos_dev, tree_depth_dev, kv));
+        } else {
+            CUDA_CHECK(seppia::kernels::pdl_launch(
+                qsa_qkv_prep_bf16_hd128_warp_kernel<false>, warp_grid, dim3(128), 0, stream,
+                use_pdl, qg, qg_row_stride, k_src, k_row_stride, v_src, v_row_stride, q_norm_w,
+                k_norm_w, q_out, k_out, v_out, q_heads, kv_heads, total_slots, total_head_slots,
+                eps, neg_2_log_theta_over_d, pos0, pos_dev, tree_depth_dev, kv));
+        }
+        return;
+    }
+    const unsigned grid = static_cast<unsigned>(tokens * total_slots);
     CUDA_CHECK(seppia::kernels::pdl_launch(
         qsa_qkv_prep_bf16_kernel, dim3(grid), dim3(k_threads), 0, stream, use_pdl, qg,
         qg_row_stride, k_src, k_row_stride, v_src, v_row_stride, q_norm_w, k_norm_w, q_out, k_out,

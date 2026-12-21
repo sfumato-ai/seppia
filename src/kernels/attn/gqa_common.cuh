@@ -191,6 +191,35 @@ __device__ __forceinline__ void gqa_i8_store_warp32(float x, int tid, int head_d
     }
 }
 
+__device__ __forceinline__ void gqa_i8_store_warp_hd128(float a0, float a1, float b0, float b1,
+                                                        int lane, int8_t* __restrict__ dst_i8,
+                                                        uint16_t* __restrict__ dst_scales) {
+    float amax_lo = fmaxf(fabsf(a0), fabsf(a1));
+    float amax_hi = fmaxf(fabsf(b0), fabsf(b1));
+#pragma unroll
+    for (int off = 8; off > 0; off >>= 1) {
+        amax_lo = fmaxf(amax_lo, __shfl_xor_sync(0xFFFFFFFFu, amax_lo, off));
+        amax_hi = fmaxf(amax_hi, __shfl_xor_sync(0xFFFFFFFFu, amax_hi, off));
+    }
+    const uint16_t sc_lo = gqa_i8_scale_bits(amax_lo);
+    const uint16_t sc_hi = gqa_i8_scale_bits(amax_hi);
+    const float inv_lo = gqa_i8_inv_scale(sc_lo);
+    const float inv_hi = gqa_i8_inv_scale(sc_hi);
+    const uint8_t qa0 = static_cast<uint8_t>(gqa_i8_quant_elem(a0, inv_lo));
+    const uint8_t qa1 = static_cast<uint8_t>(gqa_i8_quant_elem(a1, inv_lo));
+    const uint8_t qb0 = static_cast<uint8_t>(gqa_i8_quant_elem(b0, inv_hi));
+    const uint8_t qb1 = static_cast<uint8_t>(gqa_i8_quant_elem(b1, inv_hi));
+    *reinterpret_cast<uint16_t*>(dst_i8 + 2 * lane) =
+        static_cast<uint16_t>(static_cast<uint16_t>(qa0) | (static_cast<uint16_t>(qa1) << 8));
+    *reinterpret_cast<uint16_t*>(dst_i8 + 64 + 2 * lane) =
+        static_cast<uint16_t>(static_cast<uint16_t>(qb0) | (static_cast<uint16_t>(qb1) << 8));
+    if ((lane & 15) == 0) {
+        const int grp = lane >> 4;
+        dst_scales[grp] = sc_lo;
+        dst_scales[grp + 2] = sc_hi;
+    }
+}
+
 __device__ __forceinline__ uint32_t gqa_i8_pack4(const float (&x)[4], float inv_scale) {
     const uint32_t b0 = static_cast<uint8_t>(gqa_i8_quant_elem(x[0], inv_scale));
     const uint32_t b1 = static_cast<uint8_t>(gqa_i8_quant_elem(x[1], inv_scale));
@@ -302,6 +331,27 @@ __device__ __forceinline__ void gqa_fp8_store_block(float x, int tid, int head_d
     const float inv = gqa_fp8_inv_scale(sc);
     if (tid < head_dim) dst_fp8[tid] = fp8x::f32_to_e4m3(x * inv);
     if (tid == 0) *dst_scale = sc;
+}
+
+__device__ __forceinline__ void gqa_fp8_store_warp_hd128(float a0, float a1, float b0, float b1,
+                                                         int lane, uint8_t* __restrict__ dst_fp8,
+                                                         float* __restrict__ dst_scale) {
+    float amax = fmaxf(fmaxf(fabsf(a0), fabsf(a1)), fmaxf(fabsf(b0), fabsf(b1)));
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, off));
+    }
+    const float sc = gqa_fp8_scale_f32(amax);
+    const float inv = gqa_fp8_inv_scale(sc);
+    const uint8_t qa0 = fp8x::f32_to_e4m3(a0 * inv);
+    const uint8_t qa1 = fp8x::f32_to_e4m3(a1 * inv);
+    const uint8_t qb0 = fp8x::f32_to_e4m3(b0 * inv);
+    const uint8_t qb1 = fp8x::f32_to_e4m3(b1 * inv);
+    *reinterpret_cast<uint16_t*>(dst_fp8 + 2 * lane) =
+        static_cast<uint16_t>(static_cast<uint16_t>(qa0) | (static_cast<uint16_t>(qa1) << 8));
+    *reinterpret_cast<uint16_t*>(dst_fp8 + 64 + 2 * lane) =
+        static_cast<uint16_t>(static_cast<uint16_t>(qb0) | (static_cast<uint16_t>(qb1) << 8));
+    if (lane == 0) *dst_scale = sc;
 }
 
 __device__ __forceinline__ void gqa_fp8_pack_warp_token(const uint16_t* __restrict__ k_src,
