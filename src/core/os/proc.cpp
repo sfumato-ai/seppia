@@ -404,7 +404,7 @@ std::string env_var(const char* name) {
 #endif
 }
 
-bool has_env(const char* name) noexcept {
+bool has_env(const char* name) noexcept {  // dead-wiring-ok: test-hook
     if (!name || !*name) return false;
 #ifdef _WIN32
     try {

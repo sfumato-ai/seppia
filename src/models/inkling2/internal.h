@@ -711,7 +711,7 @@ class Inkling2Runtime final : public ModelRuntime {
 
     void copy_logits_to_host(const float* logits_dev, std::span<float> out_host) const override;
     void clear_caches() override { invalidate_kv_graphs(); }
-    std::size_t step_graph_cache_size() const noexcept { return step_graphs_.entries.size(); }
+    std::size_t step_graph_cache_size() const noexcept { return step_graphs_.entries.size(); }  // dead-wiring-ok: test-hook
     KvMemoryStats kv_memory_stats() const noexcept override {
         KvMemoryStats out{};
         if (!state_) return out;

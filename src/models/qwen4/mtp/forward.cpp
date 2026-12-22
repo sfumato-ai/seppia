@@ -757,8 +757,8 @@ int32_t MtpDrafter::run_d1_step(int32_t anchor_token, std::span<const int32_t> k
     };
     const bool stable_taps = (taps_key == nullptr || taps_key == rt_.state_->dev_hc_mid);
     if (!rt_.weights_->embed_on_host && graphs_enabled_ && !split_kv && stable_taps) {
-        const MtpGraphKey key{mode, staged_acc, 1, draft_vocab, taps_key, 1, stochastic, 0, 0,
-                              first_hc_in.data};
+        MtpGraphKey key{mode, staged_acc, 1, draft_vocab, taps_key, 1, stochastic, 0, 0};
+        key.anchor_taps_ptr = first_hc_in.data;
         model::replay_or_emit(draft_graphs_, key, s, perf::state().spec_graph,
                               "mtp_graph_fallback", k_mtp_graph_fallback_reason, emit_body);
     } else if (!rt_.weights_->embed_on_host) {

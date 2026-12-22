@@ -35,13 +35,7 @@ constexpr bool is_fatal_error(cudaError_t error) noexcept {
 class Error : public seppia::DeviceError {
   public:
     Error(cudaError_t error, const std::string& message)
-        : DeviceError(static_cast<int>(error), is_fatal_error(error), message),
-          cuda_error_(error) {}
-
-    cudaError_t cuda_error() const noexcept { return cuda_error_; }
-
-  private:
-    cudaError_t cuda_error_ = cudaSuccess;
+        : DeviceError(static_cast<int>(error), is_fatal_error(error), message) {}
 };
 
 inline void check(cudaError_t error, const char* expr, const char* file, int line) {

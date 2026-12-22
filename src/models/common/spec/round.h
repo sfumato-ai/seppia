@@ -173,36 +173,6 @@ struct SpecRoundCommit {
 static_assert(std::is_trivially_copyable_v<SpecRoundCommit>);
 static_assert(!std::is_polymorphic_v<SpecRoundCommit>);
 
-struct ForcedClosePlan {
-    int emit_tokens = 0;
-    bool hit_stop = false;
-    bool continue_after = false;
-};
-
-static_assert(std::is_trivially_copyable_v<ForcedClosePlan>);
-static_assert(!std::is_polymorphic_v<ForcedClosePlan>);
-
-inline ForcedClosePlan plan_forced_close(std::span<const int32_t> forced_tokens,
-                                         int remaining_gen_tokens, int remaining_ctx_tokens,
-                                         std::span<const int32_t> stop_ids,
-                                         bool cancelled) noexcept {
-    ForcedClosePlan plan{};
-    const int cap = std::min({static_cast<int>(forced_tokens.size()), remaining_gen_tokens,
-                              remaining_ctx_tokens});
-    for (int i = 0; i < cap; ++i) {
-        ++plan.emit_tokens;
-        if (is_stop_token(forced_tokens[static_cast<std::size_t>(i)], stop_ids)) {
-            plan.hit_stop = true;
-            break;
-        }
-    }
-    plan.continue_after = !plan.hit_stop &&
-                          plan.emit_tokens == static_cast<int>(forced_tokens.size()) &&
-                          remaining_gen_tokens > plan.emit_tokens &&
-                          remaining_ctx_tokens > plan.emit_tokens && !cancelled;
-    return plan;
-}
-
 inline SpecRoundCommit commit_spec_round_tokens(std::span<const int32_t> committed,
                                                 int remaining_gen_tokens,
                                                 std::span<const int32_t> stop_ids,

@@ -651,7 +651,7 @@ class NemochonkRuntime final : public ModelRuntime {
     const RuntimeConfig& runtime_cfg() const noexcept { return cfg_; }
     bool graphs_enabled() const noexcept { return graphs_enabled_; }
     uint64_t step_graph_captures() const noexcept { return step_graph_captures_; }
-    std::size_t step_graph_cache_size() const noexcept { return step_graphs_.entries.size(); }
+    std::size_t step_graph_cache_size() const noexcept { return step_graphs_.entries.size(); }  // dead-wiring-ok: test-hook
 
     void flush_pending_gdp_if_needed(Stream s);
     void invalidate_step_graphs() noexcept { step_graphs_.clear(); }

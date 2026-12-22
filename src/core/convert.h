@@ -163,7 +163,7 @@ SEPPIA_CONVERT_HD uint16_t e4m3_to_bf16_bits(uint8_t bits) noexcept {
     return static_cast<uint16_t>(sign | (mag >= 8u ? norm : sub));
 }
 
-SEPPIA_CONVERT_HD uint16_t e4m3_to_f16_bits(uint8_t bits) noexcept {
+SEPPIA_CONVERT_HD uint16_t e4m3_to_f16_bits(uint8_t bits) noexcept {  // dead-wiring-ok: test-hook
     const uint32_t sign = static_cast<uint32_t>(bits & 0x80u) << 8;
     const uint32_t mag = static_cast<uint32_t>(bits & 0x7Fu);
     const uint32_t norm = (mag == 0x7Fu) ? 0x7E00u : ((mag << 7) + 0x2000u);
@@ -172,13 +172,13 @@ SEPPIA_CONVERT_HD uint16_t e4m3_to_f16_bits(uint8_t bits) noexcept {
     return static_cast<uint16_t>(sign | (mag >= 8u ? norm : sub));
 }
 
-SEPPIA_CONVERT_HD uint32_t e4m3x2_to_bf16x2_bits(uint32_t u) noexcept {
+SEPPIA_CONVERT_HD uint32_t e4m3x2_to_bf16x2_bits(uint32_t u) noexcept {  // dead-wiring-ok: test-hook
     const uint32_t lo = e4m3_to_bf16_bits(static_cast<uint8_t>(u & 0xFFu));
     const uint32_t hi = e4m3_to_bf16_bits(static_cast<uint8_t>((u >> 8) & 0xFFu));
     return lo | (hi << 16);
 }
 
-SEPPIA_CONVERT_HD uint32_t e4m3x2_to_f16x2_bits(uint32_t u) noexcept {
+SEPPIA_CONVERT_HD uint32_t e4m3x2_to_f16x2_bits(uint32_t u) noexcept {  // dead-wiring-ok: test-hook
     const uint32_t lo = e4m3_to_f16_bits(static_cast<uint8_t>(u & 0xFFu));
     const uint32_t hi = e4m3_to_f16_bits(static_cast<uint8_t>((u >> 8) & 0xFFu));
     return lo | (hi << 16);

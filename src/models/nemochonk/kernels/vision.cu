@@ -233,9 +233,9 @@ struct PixtralFaTraits {
     static constexpr int k_head_dim_pad = k_vision_head_dim;
     static constexpr int k_hidden = k_vision_heads * k_vision_head_dim;
     static constexpr int k_fa_stride = k_head_dim_pad + 8;
-    static constexpr float k_scale_log2 = 0.08838834764831845f * 1.4426950408889634f;
+    static constexpr float k_scale_log2 = 0.08838834764831845f * 1.4426950408889634f;  // dead-wiring-ok: template-traits
 
-    __device__ __forceinline__ static int smem_off(int row, int ch) {
+    __device__ __forceinline__ static int smem_off(int row, int ch) {  // dead-wiring-ok: template-traits
         return row * k_fa_stride + (ch << 3);
     }
 };

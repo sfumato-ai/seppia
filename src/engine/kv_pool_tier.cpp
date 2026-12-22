@@ -257,7 +257,7 @@ void KvPool::clear_tier_entries() {
     tier_nodes_[0].is_alive = true;
 }
 
-std::size_t KvPool::tier_node_count() const {
+std::size_t KvPool::tier_node_count() const {  // dead-wiring-ok: test-hook
     std::lock_guard lock(mu_);
     return tier_nodes_.size();
 }

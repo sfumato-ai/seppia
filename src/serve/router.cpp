@@ -1147,7 +1147,7 @@ int ModelRouter::active_max_batch() const noexcept {
     return limit;
 }
 
-int ModelRouter::effective_max_batch() const noexcept {
+int ModelRouter::effective_max_batch() const noexcept {  // dead-wiring-ok: test-hook
     const int cap = active_max_batch();
     const int ov = max_batch_override_.load(std::memory_order_acquire);
     return ov > 0 ? std::min(cap, ov) : cap;

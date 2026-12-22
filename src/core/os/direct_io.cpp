@@ -360,7 +360,7 @@ namespace {
 std::atomic<uint64_t> g_direct_writer_sync_count{0};
 }  // namespace
 
-uint64_t direct_writer_sync_count() noexcept {
+uint64_t direct_writer_sync_count() noexcept {  // dead-wiring-ok: test-hook
     return g_direct_writer_sync_count.load(std::memory_order_acquire);
 }
 

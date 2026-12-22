@@ -102,7 +102,7 @@ class DeepSeekRuntime final : public ModelRuntime {
     bool wake_from_ram() override;
     void clear_caches() override;
     KvMemoryStats kv_memory_stats() const noexcept override;
-    std::size_t graph_cache_size() const noexcept {
+    std::size_t graph_cache_size() const noexcept {  // dead-wiring-ok: test-hook
         return state_ ? state_->graphs.entries.size() : 0;
     }
 

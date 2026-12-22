@@ -104,7 +104,7 @@ class Loop {
     void clear_caches(tier::TierMask mask = tier::TierMask::all);
     std::size_t force_park_to_disk();
     bool set_max_active_slots(int max_slots) noexcept;
-    int max_active_slots() const noexcept {
+    int max_active_slots() const noexcept {  // dead-wiring-ok: test-hook
         return max_active_slots_.load(std::memory_order_acquire);
     }
     bool is_healthy() const noexcept {

@@ -1726,7 +1726,7 @@ def _min_total_tokens_per_round(records: list[dict[str, Any]]) -> float:
 
 
 def _allow_fallback_note_args(case_id: str) -> list[str]:
-    allowed = sorted(CASE_ALLOWED_WARN_TAGS.get(case_id, frozenset()) - FORBIDDEN_BATCH_MTP_WARN_TAGS)
+    allowed = sorted(CASE_ALLOWED_WARN_TAGS.get(case_id, frozenset()) - FORBIDDEN_ALWAYS_WARN_TAGS)
     args: list[str] = []
     for tag in allowed:
         args.extend(["--allow-fallback-note", tag])

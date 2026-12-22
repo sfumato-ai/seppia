@@ -762,7 +762,7 @@ std::size_t Qwen4Runtime::measure_decode_scratch_bytes(int max_batch_rows) const
     return decode_bytes;
 }
 
-std::size_t Qwen4Runtime::measure_step_scratch_bytes(const StepGraphKey& key) const {
+std::size_t Qwen4Runtime::measure_step_scratch_bytes(const StepGraphKey& key) const {  // dead-wiring-ok: test-hook
     nn::Ctx m = nn::Ctx::measure();
     forward_step(m, key, nullptr);
     return m.total_bytes();

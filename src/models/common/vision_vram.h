@@ -108,8 +108,8 @@ class VisionVramGuard {
 
     static VisionVramGuard acquire(const VisionVramReclaimContext& ctx, std::size_t need_bytes);
 
-    bool borrowed_spill() const noexcept { return armed_; }
-    std::size_t borrowed_bytes() const noexcept {
+    bool borrowed_spill() const noexcept { return armed_; }  // dead-wiring-ok: test-hook
+    std::size_t borrowed_bytes() const noexcept {  // dead-wiring-ok: test-hook
         return armed_ && lent_bytes_ > prev_lent_bytes_ ? (lent_bytes_ - prev_lent_bytes_) : 0;
     }
     void release() noexcept;

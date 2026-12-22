@@ -770,7 +770,7 @@ FetchResult fetch_with(std::string_view raw, const FetchOptions& opts, ResolveFn
             if (hop >= opts.max_redirects) {
                 throw std::runtime_error("url: too many redirects");
             }
-            current_raw = resolve_redirect_target_impl(target, head.location);
+            current_raw = resolve_redirect_target(target, head.location);
             continue;
         }
         if (head.status < 200 || head.status >= 300) {

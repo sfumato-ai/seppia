@@ -199,26 +199,48 @@ void test_mega_graph_head_policy_and_strict_fastpath() {
     SEPPIA_TEST_CHECK(!short_rem.allow_cascade);
 
     {
-        const std::array<int32_t, 3> forced{10, 11, 12};
+        struct ForcedOnlyConstraint final : TokenConstraint {
+            std::array<int32_t, 3> forced{10, 11, 12};
+            std::size_t pos = 0;
+            bool is_active() const noexcept override { return pos < forced.size(); }
+            std::span<const int32_t> pending_forced_tokens() const noexcept override {
+                return pos < forced.size()
+                           ? std::span<const int32_t>(forced.data() + pos, forced.size() - pos)
+                           : std::span<const int32_t>{};
+            }
+            bool fill_bitmask(uint32_t*, int) override { return false; }
+            void accept(int32_t tok) override {
+                if (pos < forced.size() && tok == forced[pos]) ++pos;
+            }
+            bool try_accept(int32_t tok) override {
+                if (pos < forced.size() && tok != forced[pos]) return false;
+                if (pos < forced.size()) ++pos;
+                return true;
+            }
+            int checkpoint() const noexcept override { return static_cast<int>(pos); }
+            void rollback_to(int mark) override { pos = static_cast<std::size_t>(mark); }
+            void commit() override {}
+        };
         const std::array<int32_t, 1> stops{99};
-        const auto cont = models::plan_forced_close(forced, 10, 64, stops, false);
-        SEPPIA_TEST_EQ(cont.emit_tokens, 3);
+        ForcedOnlyConstraint c1;
+        const auto cont = models::take_pending_forced_tokens(&c1, 7, 10, 64, stops);
+        SEPPIA_TEST_EQ(cont.emitted.size(), std::size_t{3});
         SEPPIA_TEST_CHECK(!cont.hit_stop);
-        SEPPIA_TEST_CHECK(cont.continue_after);
+        SEPPIA_TEST_EQ(cont.feed.size(), std::size_t{3});
+        SEPPIA_TEST_EQ(cont.feed[0], 7);
+        SEPPIA_TEST_EQ(cont.feed[1], 10);
+        SEPPIA_TEST_EQ(cont.feed[2], 11);
 
-        const auto tight_gen = models::plan_forced_close(forced, 3, 64, stops, false);
-        SEPPIA_TEST_EQ(tight_gen.emit_tokens, 3);
-        SEPPIA_TEST_CHECK(!tight_gen.continue_after);
+        ForcedOnlyConstraint c2;
+        const auto cut_gen = models::take_pending_forced_tokens(&c2, 7, 2, 64, stops);
+        SEPPIA_TEST_EQ(cut_gen.emitted.size(), std::size_t{2});
+        SEPPIA_TEST_CHECK(!cut_gen.hit_stop);
 
-        const auto cut_gen = models::plan_forced_close(forced, 2, 64, stops, false);
-        SEPPIA_TEST_EQ(cut_gen.emit_tokens, 2);
-        SEPPIA_TEST_CHECK(!cut_gen.continue_after);
-
+        ForcedOnlyConstraint c3;
         const std::array<int32_t, 1> stop_mid{11};
-        const auto hit_stop = models::plan_forced_close(forced, 10, 64, stop_mid, false);
-        SEPPIA_TEST_EQ(hit_stop.emit_tokens, 2);
+        const auto hit_stop = models::take_pending_forced_tokens(&c3, 7, 10, 64, stop_mid);
+        SEPPIA_TEST_EQ(hit_stop.emitted.size(), std::size_t{2});
         SEPPIA_TEST_CHECK(hit_stop.hit_stop);
-        SEPPIA_TEST_CHECK(!hit_stop.continue_after);
     }
 
     {

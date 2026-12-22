@@ -238,7 +238,7 @@ void set_device_pci_bus_ids(std::span<const std::string> pci_bus_ids) {
     }
 }
 
-std::optional<std::string> device_pci_bus_id(int device_index) {
+std::optional<std::string> device_pci_bus_id(int device_index) {  // dead-wiring-ok: test-hook
     if (device_index < 0 || device_index >= k_max_gpus) return std::nullopt;
     auto& map = pci_bus_map();
     std::lock_guard<std::mutex> lk(map.mu);

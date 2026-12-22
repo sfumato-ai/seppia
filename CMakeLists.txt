@@ -1038,7 +1038,6 @@ if(SEPPIA_BUILD_TESTS)
     endif()
   endfunction()
 
-  seppia_add_test(cpu core_convert tests/cpu/core/convert.cpp seppia_core_host)
   seppia_add_test(cpu core_parse_math tests/cpu/core/parse_math.cpp seppia_core_host)
   seppia_add_test(cpu core_convert tests/cpu/core/convert.cpp seppia_core_host)
   seppia_add_test(cpu core_safetensors tests/cpu/core/safetensors.cpp seppia_core_host)
@@ -1311,6 +1310,7 @@ if(SEPPIA_BUILD_TESTS)
     stack_headroom
     fuzz_corpus_replay
     cli_validate_core
+    tier_host
     PROPERTIES LABELS "cpu;mt"
   )
 
