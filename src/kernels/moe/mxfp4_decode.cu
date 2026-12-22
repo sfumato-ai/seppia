@@ -1017,7 +1017,7 @@ mxfp4_down_sparse_col_multi_kernel(const uint16_t* __restrict__ act, const int32
                                    int m, int hidden, int inter, int top_k,
                                    float* __restrict__ out_f32, float* __restrict__ split_partials,
                                    uint32_t* __restrict__ split_counters) {
-    static_assert(SplitU == 1 || SplitU == 2 || SplitU == 4);
+    static_assert(SplitU == 1 || SplitU == 2 || SplitU == 4 || SplitU == 8 || SplitU == 16);
     static_assert(kMaxM == 4 || kMaxM == 8 || kMaxM == 16 || kMaxM == 32);
     constexpr int k_tile_d = 64;
     constexpr int k_nt = 256;
@@ -1248,7 +1248,11 @@ void launch_mxfp4_down_sparse_col(const uint16_t* act_bf16, int m, const int32_t
         const std::size_t max_splits =
             ws.scratch_bytes / (static_cast<std::size_t>(m) * row_bytes);
         const int nslots = m * shape.top_k;
-        if (max_splits >= 4u && nslots >= 4 && n_dtiles * 4 <= policy.sms * 2) {
+        if (max_splits >= 16u && nslots >= 16 && n_dtiles * 16 <= policy.sms * 2) {
+            split_u = 16;
+        } else if (max_splits >= 8u && nslots >= 8 && n_dtiles * 8 <= policy.sms * 2) {
+            split_u = 8;
+        } else if (max_splits >= 4u && nslots >= 4 && n_dtiles * 4 <= policy.sms * 2) {
             split_u = 4;
         } else if (max_splits >= 2u && nslots >= 2 && n_dtiles * 2 <= policy.sms * 2) {
             split_u = 2;
@@ -1257,7 +1261,15 @@ void launch_mxfp4_down_sparse_col(const uint16_t* act_bf16, int m, const int32_t
     const dim3 grid(static_cast<unsigned>(n_dtiles), static_cast<unsigned>(split_u));
     auto dispatch_split = [&](auto max_m_c) {
         constexpr int k_mm = std::decay_t<decltype(max_m_c)>::value;
-        if (split_u == 4) {
+        if (split_u == 16) {
+            CUDA_CHECK(pdl_launch(mxfp4_down_sparse_col_multi_kernel<16, k_mm>, grid, dim3(256), 0,
+                                  stream, policy.pdl, act_bf16, idx, wts, w_ptr, m, shape.hidden,
+                                  shape.inter, shape.top_k, out_f32, sp_buf, sp_cnt));
+        } else if (split_u == 8) {
+            CUDA_CHECK(pdl_launch(mxfp4_down_sparse_col_multi_kernel<8, k_mm>, grid, dim3(256), 0,
+                                  stream, policy.pdl, act_bf16, idx, wts, w_ptr, m, shape.hidden,
+                                  shape.inter, shape.top_k, out_f32, sp_buf, sp_cnt));
+        } else if (split_u == 4) {
             CUDA_CHECK(pdl_launch(mxfp4_down_sparse_col_multi_kernel<4, k_mm>, grid, dim3(256), 0,
                                   stream, policy.pdl, act_bf16, idx, wts, w_ptr, m, shape.hidden,
                                   shape.inter, shape.top_k, out_f32, sp_buf, sp_cnt));

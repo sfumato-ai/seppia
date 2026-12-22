@@ -198,6 +198,7 @@ struct SpillMoeLayerDesc {
     kernels::MoeShape shape{};
     bool is_host_unpinned = false;
     bool ring_cpu = true;
+    bool is_drafter_layer = false;
 };
 
 struct SpillMoeConfig {

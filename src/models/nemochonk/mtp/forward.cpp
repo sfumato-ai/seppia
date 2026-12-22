@@ -1183,19 +1183,13 @@ int MtpDrafter::run_propose_chain(int32_t anchor_token, int base_kv_pos, int ste
         double run_prob = 1.0;
         float cum_p = 1.0f;
         int32_t cur_tok = anchor_token;
-        const bool use_step_graph = rt_.graphs_enabled() && !rt_.weights().embed_on_host;
+        const bool use_step_graph = rt_.graphs_enabled();
         for (int d = 0; d < steps; ++d) {
             const weights::Dense* step_head =
                 has_pruned ? nullptr : ((d == 0) ? head_d0_fallback : head_d1_fallback);
             const bool is_q4_head =
                 (step_head != nullptr && step_head->format == weights::DenseFormat::q4_0);
-            const int step_vocab_limit =
-                has_pruned
-                    ? ((d == 0) ? std::min(196608, m.vocab_size)
-                                : std::min(shortlist_escalated_128k_ ? k_mtp_wide_vocab
-                                                                     : k_mtp_narrow_vocab,
-                                           m.vocab_size))
-                    : 0;
+            const int step_vocab_limit = 0;
             uint16_t shortlist_flag = 0;
             if (has_pruned && d > 0) {
                 shortlist_flag = shortlist_escalated_128k_
@@ -1243,6 +1237,9 @@ int MtpDrafter::run_propose_chain(int32_t anchor_token, int base_kv_pos, int ste
                 key.dsa_horizon_bucket = h_bucket;
                 rt_.run_or_replay_step(key, emit_step);
             } else {
+                if (rt_.weights().spill_moe != nullptr && weights_->moe.spill_index >= 0) {
+                    rt_.weights().spill_moe->begin_window(stream);
+                }
                 nn::Ctx c = nn::Ctx::over(rt_.state().decode_scratch.data(),
                                           rt_.state().decode_scratch.capacity_bytes(), stream);
                 emit_step(c);
@@ -1328,12 +1325,8 @@ int MtpDrafter::run_propose_chain(int32_t anchor_token, int base_kv_pos, int ste
         }
     }
 
-    const int vocab_d0 = use_pruned_d0 ? std::min(196608, m.vocab_size) : 0;
-    const int vocab_d1 =
-        use_pruned_d1
-            ? std::min(shortlist_escalated_128k_ ? k_mtp_wide_vocab : k_mtp_narrow_vocab,
-                       m.vocab_size)
-            : 0;
+    const int vocab_d0 = 0;
+    const int vocab_d1 = 0;
 
     const bool use_graph = rt_.graphs_enabled() && !rt_.weights().embed_on_host && greedy;
     if (use_graph) {
@@ -1392,6 +1385,9 @@ int MtpDrafter::run_propose_chain(int32_t anchor_token, int base_kv_pos, int ste
                 }
             } else {
                 tok_in = (d == 0) ? dev_step_tok_ : (dev_prop_tokens_ + d - 1);
+            }
+            if (rt_.weights().spill_moe != nullptr && weights_->moe.spill_index >= 0) {
+                rt_.weights().spill_moe->begin_window(stream);
             }
             const __nv_bfloat16* h_in = (d == 0) ? dev_last_h_ : dev_step_h_[d & 1];
             nn::Ctx c = nn::Ctx::over(rt_.state().decode_scratch.data(),

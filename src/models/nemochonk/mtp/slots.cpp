@@ -108,6 +108,22 @@ void MtpDrafter::warm_slots(std::span<const int> slot_counts, int verify_row_cap
     const int steps = std::clamp(active_steps_, 1, MtpBatchStaging::k_max_steps);
     const BatchHeads bh = select_batch_heads(steps, true, false, false, stream);
     auto s = static_cast<cudaStream_t>(stream);
+    const bool use_spill =
+        (rt_.weights().spill_moe != nullptr && weights_->moe.spill_index >= 0);
+    struct SpillWarmGuard {
+        SpillMoe* spill = nullptr;
+        ~SpillWarmGuard() noexcept {
+            if (spill != nullptr) {
+                try {
+                    spill->settle_accepted(0);
+                } catch (...) {
+                }
+            }
+        }
+    } spill_guard{use_spill ? rt_.weights().spill_moe.get() : nullptr};
+    if (use_spill) {
+        rt_.weights().spill_moe->begin_window(s);
+    }
     batch_staging_.warm_batch_graphs(
         batch_graphs_, slot_counts, k_base_buckets, slot_pool_.slot_count(), steps,
         vram_floor_bytes, "nemochonk::mtp: stopped boot slot graph pre-warm at VRAM floor", stream,
@@ -442,6 +458,9 @@ draft::BatchProposeHandle MtpDrafter::propose_slots_begin(draft::Source source,
         select_batch_heads(batch.max_effective_steps, !batch.has_stochastic, sparse, true, stream);
 
     auto s = static_cast<cudaStream_t>(stream);
+    if (rt_.weights().spill_moe != nullptr && weights_->moe.spill_index >= 0) {
+        rt_.weights().spill_moe->begin_window(s);
+    }
     if (rt_.weights().embed_on_host) {
         perf::state().note("mtp_batch_embed_host",
                            "nemochonk::mtp: embed_on_host using batched host-staged embeddings");

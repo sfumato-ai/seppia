@@ -582,7 +582,7 @@ struct SpillMoe::Impl {
         std::size_t max_w13 = 0;
         std::size_t max_w2 = 0;
         for (const LayerRuntime& lr : layers) {
-            if (!lr.desc.ring_cpu) continue;
+            if (lr.desc.is_drafter_layer) continue;
             const std::span<const int32_t> tab = lr.lru.expert_to_slot();
             std::size_t off_n = 0;
             for (int32_t s : tab) {
@@ -597,7 +597,7 @@ struct SpillMoe::Impl {
     std::size_t current_off_gpu_bytes() const noexcept {
         std::size_t total = 0;
         for (const LayerRuntime& lr : layers) {
-            if (!lr.desc.ring_cpu) continue;
+            if (lr.desc.is_drafter_layer) continue;
             const std::span<const int32_t> tab = lr.lru.expert_to_slot();
             std::size_t off_n = 0;
             for (int32_t s : tab) {
@@ -1047,7 +1047,7 @@ kernels::PrefillMissStage SpillMoe::PrefillGuard::stage_layer(int layer_index,
     const int next_other_layer = layer_index + 1;
     if (impl.prefill.bank_used[other] &&
         next_other_layer < static_cast<int>(impl.layers.size()) &&
-        impl.layers[static_cast<std::size_t>(next_other_layer)].desc.ring_cpu &&
+        !impl.layers[static_cast<std::size_t>(next_other_layer)].desc.is_drafter_layer &&
         impl.prefill.bank_layer[other] != next_other_layer) {
         impl.prefill.done_ev[other].record(compute_stream);
         impl.prefill.done_ev[other].wait(impl.copy_stream.get());
@@ -1581,11 +1581,11 @@ void SpillMoe::settle_accepted(int accepted_rows) {
 
     for (std::size_t i = 0; i < impl.layers.size(); ++i) {
         Impl::LayerRuntime& lr = impl.layers[i];
-        const int eff_rows = lr.desc.ring_cpu ? rows : std::min(rows, 1);
+        const int eff_rows = lr.desc.is_drafter_layer ? std::min(rows, 1) : rows;
         const std::size_t pairs =
             static_cast<std::size_t>(eff_rows) * static_cast<std::size_t>(lr.desc.shape.top_k);
         const std::span<const int32_t> ids(h_log + lr.log_offset, pairs);
-        if (lr.desc.ring_cpu) {
+        if (!lr.desc.is_drafter_layer) {
             const std::span<const int32_t> tab = lr.lru.expert_to_slot();
             for (int32_t e : ids) {
                 if (e < 0 || e >= lr.desc.shape.experts) continue;
@@ -1826,7 +1826,7 @@ SpillMoe::PrefillGuard SpillMoe::begin_prefill(int prompt_tokens, std::size_t ne
         const std::span<const int32_t> tab = lr.lru.expert_to_slot();
         auto& off = impl.prefill.off_experts[i];
         int32_t* layer_map = map_all_ptr + lr.tab_offset;
-        if (!lr.desc.ring_cpu) {
+        if (lr.desc.is_drafter_layer) {
             std::fill_n(layer_map, lr.desc.shape.experts, -1);
             continue;
         }
@@ -1843,10 +1843,10 @@ SpillMoe::PrefillGuard SpillMoe::begin_prefill(int prompt_tokens, std::size_t ne
                                cudaMemcpyHostToDevice, impl.copy_stream.get()));
     cuda::sync_setup(impl.copy_stream.get());
 
-    if (!impl.layers.empty() && impl.layers[0].desc.ring_cpu) {
+    if (!impl.layers.empty() && !impl.layers[0].desc.is_drafter_layer) {
         impl.prefetch_prefill_bank(0, 0);
     }
-    if (impl.layers.size() > 1u && impl.layers[1].desc.ring_cpu) {
+    if (impl.layers.size() > 1u && !impl.layers[1].desc.is_drafter_layer) {
         impl.prefetch_prefill_bank(1, 1);
     }
     return guard;

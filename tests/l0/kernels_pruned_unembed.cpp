@@ -1597,6 +1597,47 @@ void test_pruned_argmax_max_prob_matrix(const GpuContext& ctx, bool fast) {
     std::printf("PASS pruned_argmax max_prob matrix (rows=4093/32773, m=1/2/4/8, mu=-15/0/+15, softcap=0/30, zero/NaN, graph)\n");
 }
 
+void test_pruned_argmax_vocab_limit(const GpuContext& ctx) {
+    Rng rng(0x564C494DULL);
+    const int rows = 8192;
+    const int cols = 2048;
+    const int limit = 2048;
+    std::vector<float> w_f32(sz(rows, cols));
+    for (int r = 0; r < rows; ++r) {
+        for (int c = 0; c < cols; ++c) {
+            w_f32[sz(r, cols) + sz(c)] = 0.05f * static_cast<float>(rng.normal());
+        }
+    }
+    const int best_in = 1337;
+    const int best_out = 5123;
+    std::vector<float> x_f32(sz(cols));
+    for (int c = 0; c < cols; ++c) {
+        x_f32[sz(c)] = 0.5f * static_cast<float>(rng.normal());
+        w_f32[sz(best_in, cols) + sz(c)] = 0.03f * x_f32[sz(c)];
+        w_f32[sz(best_out, cols) + sz(c)] = 0.05f * x_f32[sz(c)];
+    }
+
+    DeviceArray<uint16_t> w_dev(to_bf16(w_f32));
+    DeviceArray<uint16_t> x_dev(to_bf16(x_f32));
+    WeightBundle wb =
+        make_native_weights(w_dev, rows, cols, weights::DenseFormat::bf16, ctx.stream.get());
+    PrunedHarness h(rows, cols, true, 4);
+    DeviceArray<float> d_prob(4);
+    const auto mode = ctx.facts.cc_major < 10 ? head::pruned::MmaMode::b1_xor
+                                              : head::pruned::MmaMode::s8;
+    const auto idx = h.idx(ctx.facts.sms, mode);
+    head::pruned::build(wb.desc, idx, ctx.stream.get());
+
+    head::pruned::argmax(x_dev.get(), 1, wb.desc, idx, h.ref_out.get(), h.ws(), ctx.stream.get(),
+                         nullptr, 30.0f, d_prob.get(), 0);
+    head::pruned::argmax(x_dev.get(), 1, wb.desc, idx, h.got_out.get(), h.ws(), ctx.stream.get(),
+                         nullptr, 30.0f, d_prob.get(), limit);
+    ctx.sync();
+    SEPPIA_TEST_EQ(h.ref_out.download()[0], best_out);
+    SEPPIA_TEST_EQ(h.got_out.download()[0], best_in);
+    std::printf("PASS pruned_argmax vocab_limit (full=%d, limited=%d)\n", best_out, best_in);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1623,6 +1664,7 @@ int main(int argc, char** argv) {
         run_wide_non_mult4_and_graph_stress_suite(ctx, fast);
         run_adversarial_nonfinite_suite(ctx);
         test_pruned_argmax_max_prob_matrix(ctx, fast);
+        test_pruned_argmax_vocab_limit(ctx);
         if (!fast) run_real_inkling_suite(ctx);
     });
 }

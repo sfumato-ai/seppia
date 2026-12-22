@@ -2276,7 +2276,7 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
                 desc.w2_stride_bytes = w2_s;
                 desc.host_experts = mexp;
                 desc.is_host_unpinned = true;
-                desc.ring_cpu = false;
+                desc.is_drafter_layer = true;
                 desc.shape = kernels::MoeShape{
                     .hidden = arch.moe_latent_dim,
                     .inter = arch.moe_inter_size,
@@ -2352,7 +2352,7 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
             desc.w2_stride_bytes = st_w2_exp_bytes;
             desc.host_experts = mexp;
             desc.is_host_unpinned = true;
-            desc.ring_cpu = false;
+            desc.is_drafter_layer = true;
             desc.shape = kernels::MoeShape{
                 .hidden = arch.moe_latent_dim,
                 .inter = arch.moe_inter_size,
