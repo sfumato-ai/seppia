@@ -151,6 +151,14 @@ void HeaderFramer::feed_token(int32_t token, const FrameSink& sink) {
         }
         header_ids_.clear();
         state_ = State::body;
+        const auto begin_tool = [&](ToolFraming framing) {
+            if (!sink.parse_tool_calls()) {
+                body_kind_ = BodyKind::content;
+                return;
+            }
+            body_kind_ = BodyKind::tool;
+            sink.on_tool_begin(framing, uni::py_strip(header_));
+        };
         switch (it->second) {
             case ContentTokenKind::thinking:
                 body_kind_ = BodyKind::thinking;
@@ -159,28 +167,13 @@ void HeaderFramer::feed_token(int32_t token, const FrameSink& sink) {
                 body_kind_ = BodyKind::content;
                 break;
             case ContentTokenKind::tool_json:
-                if (!sink.parse_tool_calls()) {
-                    body_kind_ = BodyKind::content;
-                } else {
-                    body_kind_ = BodyKind::tool;
-                    sink.on_tool_begin(ToolFraming::structured_channel, uni::py_strip(header_));
-                }
+                begin_tool(ToolFraming::structured_channel);
                 break;
             case ContentTokenKind::tool_tag:
-                if (!sink.parse_tool_calls()) {
-                    body_kind_ = BodyKind::content;
-                } else {
-                    body_kind_ = BodyKind::tool;
-                    sink.on_tool_begin(ToolFraming::inline_xml, uni::py_strip(header_));
-                }
+                begin_tool(ToolFraming::inline_xml);
                 break;
             case ContentTokenKind::tool_token:
-                if (!sink.parse_tool_calls()) {
-                    body_kind_ = BodyKind::content;
-                } else {
-                    body_kind_ = BodyKind::tool;
-                    sink.on_tool_begin(ToolFraming::control_token_json, uni::py_strip(header_));
-                }
+                begin_tool(ToolFraming::control_token_json);
                 break;
         }
         return;

@@ -338,13 +338,15 @@ Json normalize_messages(const Json& messages) {
             promote_reasoning ? reasoning : (rc != nullptr && !rc->is_null() ? rc : nullptr);
         Json extracted_thinking_json;
         const Json* alias_reasoning = nullptr;
-        if (effective_rc != nullptr) {
+        const bool has_extracted_thinking = !norm_assistant.extracted_thinking.empty();
+        if (effective_rc != nullptr && (!has_extracted_thinking || py::truthy(*effective_rc))) {
             alias_reasoning = effective_rc;
-        } else if (thinking != nullptr && !thinking->is_null()) {
+        } else if (thinking != nullptr && !thinking->is_null() &&
+                   (!has_extracted_thinking || py::truthy(*thinking))) {
             alias_reasoning = thinking;
         } else if (!is_assistant && reasoning != nullptr && !reasoning->is_null()) {
             alias_reasoning = reasoning;
-        } else if (!norm_assistant.extracted_thinking.empty()) {
+        } else if (has_extracted_thinking) {
             extracted_thinking_json = Json(norm_assistant.extracted_thinking);
             alias_reasoning = &extracted_thinking_json;
         }

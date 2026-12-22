@@ -728,9 +728,10 @@ struct AsyncServer::Impl {
             res.body = "{\"type\":\"error\",\"error\":{\"type\":\"" + std::string(kind) +
                        "\",\"message\":" + json_quote_string(safe_msg) + "}}";
         } else {
-            res.body = "{\"error\":{\"message\":" + json_quote_string(safe_msg) +
-                       ",\"type\":\"invalid_request_error\",\"param\":null,\"code\":" +
-                       std::to_string(status) + "}}";
+            const char* kind = status == 503 ? "server_busy" : "invalid_request_error";
+            res.body = "{\"error\":{\"message\":" + json_quote_string(safe_msg) + ",\"type\":\"" +
+                       std::string(kind) + "\",\"param\":null,\"code\":" + std::to_string(status) +
+                       "}}";
         }
         begin_write_response(shard, c, res);
     }
@@ -1111,7 +1112,8 @@ struct AsyncServer::Impl {
         for (uint64_t cid : to_timeout_408) {
             const auto it = shard.conns.find(cid);
             if (it == shard.conns.end()) continue;
-            send_error_and_close(shard, *it->second, 408, "request timeout");
+            send_error_and_close(shard, *it->second, 408, "request timeout",
+                                 it->second->pending_req.path);
         }
         for (uint64_t cid : to_close) close_conn(shard, cid);
         shard.active_conns.store(static_cast<int>(shard.conns.size()), std::memory_order_relaxed);

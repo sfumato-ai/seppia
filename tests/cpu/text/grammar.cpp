@@ -1964,6 +1964,26 @@ void test_wave_r5_utf8_ebnf_and_parallel_loop() {
         c_auto->rollback_to(mark_auto);
         SEPPIA_TEST_CHECK(!accept_sequence(*c_auto, dc.fmt.tokenizer(), dc.call_del + dc.eos));
     }
+
+    {
+        const ChatFormat qwen = seppia::test::make_qwen4_chat_format();
+        GrammarEngine ge(qwen);
+        const auto think_open = *qwen.tokenizer().token_id("<think>");
+        const auto think_close = *qwen.tokenizer().token_id("</think>");
+        const std::vector<int32_t> multiturn_open_think = {think_open, think_close, think_open};
+        const ToolChoice allowed_auto{
+            .kind = ToolChoiceKind::allowed_tools,
+            .function_name = {},
+            .allowed_names = {"read"},
+            .require_tool = false,
+        };
+        auto c = ge.create_tool_constraint(allowed_auto, tools, true, true, multiturn_open_think);
+        SEPPIA_TEST_CHECK(c != nullptr);
+        SEPPIA_TEST_CHECK(accept_sequence(
+            *c, qwen.tokenizer(),
+            "considering <tool_call>del</tool_call></think>"
+            "<tool_call><function=read>\n<parameter=path>\n/a\n</parameter>\n</function></tool_call><|im_end|>"));
+    }
 }
 
 }  // namespace

@@ -391,31 +391,36 @@ text::ToolChoice parse_tool_choice(const Json& body, const Json* tools_ptr,
     const Json* tc = find_non_null(body, "tool_choice");
     if (tc == nullptr) return choice;
 
-    const auto collect_tool_names = [](const Json* tools) {
-        std::vector<std::string> names;
-        if (tools == nullptr || !tools->is_array()) return names;
-        for (const Json& t : *tools) {
-            if (!t.is_object()) continue;
-            const auto fn = t.find("function");
-            const Json* obj = (fn != t.end() && fn->is_object()) ? &*fn : &t;
-            const std::string* name = string_at(*obj, "name");
-            if (name != nullptr && !name->empty()) names.push_back(*name);
-        }
-        return names;
-    };
-
     if (tc->is_string()) {
         const std::string& s = tc->get_ref<const std::string&>();
         if (s == "auto") {
             choice.kind = text::ToolChoiceKind::auto_mode;
-        } else if (s == "none") {
+            return choice;
+        }
+        if (s == "none") {
             choice.kind = text::ToolChoiceKind::none;
-        } else if (s == "required") {
-            choice.kind = text::ToolChoiceKind::required;
-        } else {
+            return choice;
+        }
+        if (s != "required") {
             throw BadRequest("unsupported 'tool_choice': " + s, "tool_choice");
         }
-    } else if (tc->is_object()) {
+        choice.kind = text::ToolChoiceKind::required;
+    } else if (!tc->is_object()) {
+        throw BadRequest("'tool_choice' must be a string or an object", "tool_choice");
+    }
+
+    std::vector<std::string> available;
+    if (tools_ptr != nullptr && tools_ptr->is_array()) {
+        for (const Json& t : *tools_ptr) {
+            if (!t.is_object()) continue;
+            const auto fn = t.find("function");
+            const Json* obj = (fn != t.end() && fn->is_object()) ? &*fn : &t;
+            const std::string* name = string_at(*obj, "name");
+            if (name != nullptr && !name->empty()) available.push_back(*name);
+        }
+    }
+
+    if (tc->is_object()) {
         const std::string* type = string_at(*tc, "type");
         if (type != nullptr && *type == "allowed_tools") {
             const std::string* mode = string_at(*tc, "mode");
@@ -426,7 +431,6 @@ text::ToolChoice parse_tool_choice(const Json& body, const Json* tools_ptr,
             if (allowed_it == tc->end() || !allowed_it->is_array()) {
                 throw BadRequest("'tool_choice.tools' must be an array", "tool_choice");
             }
-            const std::vector<std::string> available = collect_tool_names(tools_ptr);
             std::vector<std::string> subset;
             subset.reserve(allowed_it->size());
             for (const Json& entry : *allowed_it) {
@@ -462,11 +466,11 @@ text::ToolChoice parse_tool_choice(const Json& body, const Json* tools_ptr,
                         "tool_choice");
                 }
                 choice.kind = text::ToolChoiceKind::none;
-            } else {
-                choice.kind = text::ToolChoiceKind::allowed_tools;
-                choice.require_tool = (*mode == "required");
-                choice.allowed_names = std::move(subset);
+                return choice;
             }
+            choice.kind = text::ToolChoiceKind::allowed_tools;
+            choice.require_tool = (*mode == "required");
+            choice.allowed_names = std::move(subset);
         } else {
             const auto fn = tc->find("function");
             const std::string* name =
@@ -479,13 +483,8 @@ text::ToolChoice parse_tool_choice(const Json& body, const Json* tools_ptr,
             choice.kind = text::ToolChoiceKind::named;
             choice.function_name = *name;
         }
-    } else {
-        throw BadRequest("'tool_choice' must be a string or an object", "tool_choice");
     }
 
-    if (!choice.is_constrained()) return choice;
-
-    const std::vector<std::string> available = collect_tool_names(tools_ptr);
     if (tools_ptr == nullptr || !tools_ptr->is_array() || tools_ptr->empty()) {
         throw BadRequest("'tool_choice' requires a non-empty 'tools' list", "tool_choice");
     }

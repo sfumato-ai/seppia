@@ -76,6 +76,15 @@ bool contains_subsequence(std::span<const int32_t> haystack,
            haystack.end();
 }
 
+bool ends_inside_think(std::span<const int32_t> prefill_ids, int32_t open_tok,
+                       int32_t close_tok) noexcept {
+    for (std::size_t i = prefill_ids.size(); i-- > 0;) {
+        if (prefill_ids[i] == close_tok) return false;
+        if (prefill_ids[i] == open_tok) return true;
+    }
+    return false;
+}
+
 bool is_object_schema(const nlohmann::ordered_json& node) {
     if (const auto t = node.find("type"); t != node.end()) {
         if (t->is_string()) return t->get_ref<const std::string&>() == "object";
@@ -671,19 +680,7 @@ class GrammarConstraint final : public TokenConstraint {
             history_.push_back(
                 Step{phase_, prefix_pos_, trigger_pos_, alt_trigger_pos_, true, in_think_, -1});
             if (matcher_.IsTerminated()) {
-                const bool hit_soft =
-                    (!soft_stop_token_.has_value() && !contains_token(hard_stop_ids_, token)) ||
-                    (soft_stop_token_.has_value() && token == *soft_stop_token_);
-                if (reset_to_dormant_after_soft_ && hit_soft) {
-                    phase_ = Phase::dormant;
-                } else if (loop_after_soft_stop_ && soft_stop_token_.has_value() &&
-                           token == *soft_stop_token_ && !prefix_tokens_.empty()) {
-                    phase_ = Phase::between_calls;
-                } else if (force_hard_stop_after_soft_ && hit_soft && !hard_stop_ids_.empty()) {
-                    phase_ = Phase::forcing_stop;
-                } else {
-                    phase_ = Phase::done;
-                }
+                on_matcher_terminated(token);
             } else {
                 phase_ = Phase::active;
             }
@@ -761,19 +758,7 @@ class GrammarConstraint final : public TokenConstraint {
             history_.push_back(
                 Step{phase_, prefix_pos_, trigger_pos_, alt_trigger_pos_, true, in_think_, -1});
             if (matcher_.IsTerminated()) {
-                const bool hit_soft =
-                    (!soft_stop_token_.has_value() && !contains_token(hard_stop_ids_, token)) ||
-                    (soft_stop_token_.has_value() && token == *soft_stop_token_);
-                if (reset_to_dormant_after_soft_ && hit_soft) {
-                    phase_ = Phase::dormant;
-                } else if (loop_after_soft_stop_ && soft_stop_token_.has_value() &&
-                           token == *soft_stop_token_ && !prefix_tokens_.empty()) {
-                    phase_ = Phase::between_calls;
-                } else if (force_hard_stop_after_soft_ && hit_soft && !hard_stop_ids_.empty()) {
-                    phase_ = Phase::forcing_stop;
-                } else {
-                    phase_ = Phase::done;
-                }
+                on_matcher_terminated(token);
             }
             return true;
         }
@@ -864,6 +849,22 @@ class GrammarConstraint final : public TokenConstraint {
         bool prev_in_think = false;
         int snapshot_idx = -1;
     };
+
+    void on_matcher_terminated(int32_t token) noexcept {
+        const bool hit_soft =
+            (!soft_stop_token_.has_value() && !contains_token(hard_stop_ids_, token)) ||
+            (soft_stop_token_.has_value() && token == *soft_stop_token_);
+        if (reset_to_dormant_after_soft_ && hit_soft) {
+            phase_ = Phase::dormant;
+        } else if (loop_after_soft_stop_ && soft_stop_token_.has_value() &&
+                   token == *soft_stop_token_ && !prefix_tokens_.empty()) {
+            phase_ = Phase::between_calls;
+        } else if (force_hard_stop_after_soft_ && hit_soft && !hard_stop_ids_.empty()) {
+            phase_ = Phase::forcing_stop;
+        } else {
+            phase_ = Phase::done;
+        }
+    }
 
     xgrammar::GrammarMatcher matcher_;
     int vocab_size_ = 0;
@@ -1018,30 +1019,14 @@ class ControlTokenToolConstraint final : public TokenConstraint {
                 fill_matcher_bitmask(am, vocab_size_, bitmask_words_, dst_words, word_count, true);
             }
             if (am.IsCompleted()) {
-                for (const int32_t stop_id : hard_stop_ids_) {
-                    add_allowed_token(dst_words, word_count, stop_id);
-                }
-                if (parallel_tool_calls_) {
-                    add_allowed_token(dst_words, word_count, tool_open_token_);
-                    for (const int32_t ws_id : ws_token_ids_) {
-                        add_allowed_token(dst_words, word_count, ws_id);
-                    }
-                }
+                add_post_call_tokens(dst_words, word_count);
             } else {
                 clear_allowed_tokens(dst_words, word_count, hard_stop_ids_);
             }
             return true;
         }
         std::memset(dst_words, 0, static_cast<std::size_t>(word_count) * sizeof(uint32_t));
-        for (const int32_t stop_id : hard_stop_ids_) {
-            add_allowed_token(dst_words, word_count, stop_id);
-        }
-        if (parallel_tool_calls_) {
-            add_allowed_token(dst_words, word_count, tool_open_token_);
-            for (const int32_t ws_id : ws_token_ids_) {
-                add_allowed_token(dst_words, word_count, ws_id);
-            }
-        }
+        add_post_call_tokens(dst_words, word_count);
         return true;
     }
 
@@ -1255,6 +1240,18 @@ class ControlTokenToolConstraint final : public TokenConstraint {
 
     bool is_ws_token(int32_t token) const noexcept {
         return std::binary_search(ws_token_ids_.begin(), ws_token_ids_.end(), token);
+    }
+
+    void add_post_call_tokens(uint32_t* dst_words, int word_count) const noexcept {
+        for (const int32_t stop_id : hard_stop_ids_) {
+            add_allowed_token(dst_words, word_count, stop_id);
+        }
+        if (parallel_tool_calls_) {
+            add_allowed_token(dst_words, word_count, tool_open_token_);
+            for (const int32_t ws_id : ws_token_ids_) {
+                add_allowed_token(dst_words, word_count, ws_id);
+            }
+        }
     }
 
     int save_call_snapshot() {
@@ -1827,13 +1824,15 @@ std::shared_ptr<TokenConstraint> GrammarEngine::create_tool_constraint(
         if (spec.think_open_token.has_value() && spec.think_close_token.has_value()) {
             cfg.think_open_token = *spec.think_open_token;
             cfg.think_close_token = *spec.think_close_token;
-            const bool has_open = contains_token(prefill_ids, *spec.think_open_token);
-            const bool has_close = contains_token(prefill_ids, *spec.think_close_token);
-            cfg.initial_in_think = has_open && !has_close;
+            const bool in_open_think =
+                ends_inside_think(prefill_ids, *spec.think_open_token, *spec.think_close_token);
+            const bool has_any_think = contains_token(prefill_ids, *spec.think_open_token) ||
+                                       contains_token(prefill_ids, *spec.think_close_token);
+            cfg.initial_in_think = in_open_think;
             if (!allow_prose) {
-                if (has_open && !has_close) {
+                if (in_open_think) {
                     cfg.start_dormant = true;
-                } else if (enable_thinking && !has_open && !has_close) {
+                } else if (enable_thinking && !has_any_think) {
                     cfg.allow_optional_think = true;
                 }
             }
@@ -1901,8 +1900,7 @@ std::shared_ptr<TokenConstraint> GrammarEngine::create_tool_constraint(
                 cfg.think_open_token = *spec.think_open_token;
                 cfg.think_close_token = *spec.think_close_token;
                 cfg.initial_in_think =
-                    contains_token(prefill_ids, *spec.think_open_token) &&
-                    !contains_token(prefill_ids, *spec.think_close_token);
+                    ends_inside_think(prefill_ids, *spec.think_open_token, *spec.think_close_token);
             }
             if (has_special_tags) {
                 cfg.trigger_sequence = {*spec.tool_open_token};
@@ -1941,6 +1939,13 @@ std::shared_ptr<TokenConstraint> GrammarEngine::create_tool_constraint(
         }
     } else if (allow_prose) {
         cfg.start_active = false;
+        if (spec.think_open_token.has_value() && spec.think_close_token.has_value()) {
+            cfg.gate_trigger_on_think = true;
+            cfg.think_open_token = *spec.think_open_token;
+            cfg.think_close_token = *spec.think_close_token;
+            cfg.initial_in_think =
+                ends_inside_think(prefill_ids, *spec.think_open_token, *spec.think_close_token);
+        }
         cfg.trigger_sequence = {*spec.tool_json_channel_token};
         cfg.soft_stop_token = spec.soft_stop_token;
         cfg.override_stop_tokens = std::vector<int>{*spec.soft_stop_token};
@@ -1992,8 +1997,8 @@ std::shared_ptr<TokenConstraint> GrammarEngine::wrap_thinking_guard(
         return inner;
     }
     const int max_new_tokens = options.max_new_tokens > 0 ? options.max_new_tokens : 0;
-    const bool start_in_thinking = contains_token(prefill_ids, *spec.think_open_token) &&
-                                   !contains_token(prefill_ids, *spec.think_close_token);
+    const bool start_in_thinking =
+        ends_inside_think(prefill_ids, *spec.think_open_token, *spec.think_close_token);
     const auto build_force_sequence = [&](std::string_view note) {
         std::vector<int32_t> seq;
         if (!note.empty()) {

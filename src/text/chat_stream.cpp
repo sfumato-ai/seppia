@@ -26,7 +26,7 @@ bool ends_with_valid_utf8_codepoint(std::string_view bytes) noexcept {
     if (n == 0u) return false;
     const auto b0 = static_cast<unsigned char>(bytes[n - 1u]);
     if (b0 <= 0x7Fu) return true;
-    if (b0 < 0x80u || b0 > 0xBFu) return false;
+    if (b0 > 0xBFu) return false;
     if (n >= 2u) {
         const auto p1 = static_cast<unsigned char>(bytes[n - 2u]);
         if (p1 >= 0xC2u && p1 <= 0xDFu) return true;
@@ -653,15 +653,7 @@ struct StreamDriver {
         ++num_tokens;
         if (is_raw_passthrough) {
             if (fmt->stop_ids.contains(token)) {
-                const std::string tail = utf8.flush();
-                if (!tail.empty()) {
-                    (void)stop_matcher.push(tail, [this, &out](std::string_view safe) {
-                        emit_passthrough_content(safe, out);
-                    });
-                }
-                stop_matcher.flush([this, &out](std::string_view safe) {
-                    emit_passthrough_content(safe, out);
-                });
+                flush_pipeline(out, false);
                 has_stop_token = true;
                 return;
             }
