@@ -3022,6 +3022,78 @@ void test_v083_auto_vision_dynamic_explicit_batch_and_hybrid_floor() {
     }
 }
 
+void test_v083_1m_reject_hints_and_ckpt2_non_elastic_gate() {
+    const std::vector<gpu::DeviceSnapshot> dev16{make_dev(0, 16, 15)};
+    const gpu::HostSnapshot host = make_host(64, 48);
+
+    gpu::ModelFootprint fp =
+        make_moe_footprint(32, 64, 8, 4 * k_mib, 1800 * k_mib, 400 * k_mib);
+    fp.kv_by_format[static_cast<std::size_t>(kv::Format::int8)] = {16, 184 * k_kib, 0, 16 * k_mib};
+    fp.kv_by_format[static_cast<std::size_t>(kv::Format::seal4)] = {16, 112 * k_kib, 12 * k_mib,
+                                                                    16 * k_mib};
+    fp.kv_by_format[static_cast<std::size_t>(kv::Format::seal2)] = {16, 48 * k_kib, 12 * k_mib,
+                                                                    16 * k_mib};
+    fp.kv_fallback[static_cast<std::size_t>(kv::Format::int8)] = kv::Format::int8;
+    fp.kv_fallback[static_cast<std::size_t>(kv::Format::seal2)] = kv::Format::seal2;
+
+    for (bool kv_grow : {false, true}) {
+        gpu::PlanRequest req{};
+        req.kv_format = kv::Format::int8;
+        req.ctx = gpu::CtxLimit{gpu::CtxMode::fixed, 1048576};
+        req.kv_grow = kv_grow;
+        req.vision_mode = gpu::VisionMode::off;
+        req.is_vision_explicit = true;
+
+        const gpu::MemoryPlan plan = gpu::plan_memory(dev16, host, fp, req);
+        SEPPIA_TEST_CHECK(!plan.is_feasible);
+        if (kv_grow) {
+            SEPPIA_TEST_CHECK(plan.reject_reason.find("exceeds primary VRAM") != std::string::npos);
+        }
+        const int int8_max = plan.max_startable_ctx_by_fmt[static_cast<std::size_t>(kv::Format::int8)];
+        const int seal2_max =
+            plan.max_startable_ctx_by_fmt[static_cast<std::size_t>(kv::Format::seal2)];
+        SEPPIA_TEST_CHECK(int8_max > 0);
+        SEPPIA_TEST_CHECK(int8_max < 1048576);
+        SEPPIA_TEST_CHECK(seal2_max > int8_max);
+        SEPPIA_TEST_CHECK(plan.reject_reason.find("--kv ") != std::string::npos ||
+                          plan.reject_reason.find("--ctx ") != std::string::npos);
+    }
+
+    {
+        models::BatchSpec spec{};
+        spec.branch_mode = models::BranchMode::checkpointed;
+        spec.page_tokens = 16;
+        spec.min_prefix_align_tokens = 16;
+        spec.max_slots = 4;
+        spec.recommended_max_slots = 1;
+        spec.max_kv_pages = 4096;
+        spec.mapped_kv_pages = 128;
+        spec.checkpoint_slots = 4;
+        spec.kv_page_bytes = 256 * k_kib;
+        spec.checkpoint_bytes = 64 * k_mib;
+        spec.slot_state_bytes = 64 * k_mib;
+
+        plan::PoolPlanInput in{};
+        in.spec = spec;
+        in.requested_max_batch_slots = 1;
+        in.target_ctx_tokens = 65536;
+        in.vram_reserve_bytes = 900 * k_mib;
+        in.kv_grow = true;
+        in.kv_initial_mapped_pages = 128;
+        const std::size_t floor_kv = 128 * spec.kv_page_bytes;
+        const std::size_t target_kv = 4096 * spec.kv_page_bytes;
+        in.free_vram_bytes = in.vram_reserve_bytes + floor_kv + 2 * spec.checkpoint_bytes;
+        in.kv_elastic_reclaimable_bytes = target_kv - floor_kv;
+
+        const plan::PoolPlanResult elastic_only = plan::pool(in);
+        SEPPIA_TEST_EQ(elastic_only.pool.checkpoint_slots, 1);
+
+        in.free_vram_bytes = in.vram_reserve_bytes + target_kv + 2 * spec.checkpoint_bytes;
+        const plan::PoolPlanResult non_elastic_fit = plan::pool(in);
+        SEPPIA_TEST_EQ(non_elastic_fit.pool.checkpoint_slots, 2);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -3050,5 +3122,6 @@ int main() {
         test_489_qwen35_finalize_reserve_vmm_graph_and_resident_pool_parity();
         test_issue499_combined_host_pin_and_kv_ctx_drafter_matrix();
         test_v083_auto_vision_dynamic_explicit_batch_and_hybrid_floor();
+        test_v083_1m_reject_hints_and_ckpt2_non_elastic_gate();
     });
 }
