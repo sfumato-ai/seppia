@@ -9,6 +9,7 @@
 #include "core/perf.h"
 #include "kernels/norm/norm.h"
 #include "models/common/footprint.h"
+#include "models/common/nvfp4_reorder.h"
 #include "models/common/weight_layout.h"
 #include "models/muse_glimmer/kernels.h"
 #include "models/muse_glimmer/names.h"
@@ -299,7 +300,7 @@ void pack_bf16_from_bundle(const checkpoint::Bundle& b, std::string_view name, s
         b.read_bytes(name, dst, need);
         return;
     }
-    const std::vector<float> vals = b.read_f32(name);
+    const std::vector<float> vals = model::read_tensor_f32(b, ti);
     SEPPIA_CHECK(vals.size() == numel, "muse_glimmer::vision: numel mismatch for " + ti.name);
     auto* out = reinterpret_cast<__nv_bfloat16*>(dst);
     for (std::size_t i = 0; i < numel; ++i) {
@@ -424,7 +425,7 @@ void load_patch_weight_still(const checkpoint::Bundle& b, int hidden, int patch_
         b, {"model.vision_tower.patch_embedder.patch_embedding.weight",
             "vision_tower.patch_embedder.patch_embedding.weight"});
     if (hf_ti != nullptr) {
-        const std::vector<float> vals = b.read_f32(hf_ti->name);
+        const std::vector<float> vals = model::read_tensor_f32(b, *hf_ti);
         if (vals.size() == still_numel * 2u) {
             for (int r = 0; r < hidden; ++r) {
                 const float* row = vals.data() + static_cast<std::size_t>(r) * (2u * c_hw);

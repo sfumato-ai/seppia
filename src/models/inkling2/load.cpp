@@ -92,7 +92,7 @@ class Loader {
     }
 
     std::vector<float> host_f32(TensorRole role, int layer = -1) const {
-        return bundle_.read_f32(require_role(role, layer).name);
+        return read_role_f32(bundle_, role, layer);
     }
 
     ~Loader() noexcept {
@@ -298,7 +298,7 @@ class Loader {
                         static_cast<std::size_t>(rows) * row_bytes_bf16);
             return;
         }
-        const std::vector<float> all = bundle_.read_f32(t.name);
+        const std::vector<float> all = model::read_tensor_f32(bundle_, t);
         const std::size_t start = static_cast<std::size_t>(first_row) * cols;
         const std::size_t count = static_cast<std::size_t>(rows) * cols;
         SEPPIA_CHECK(start + count <= all.size(), "weights: bf16 row slice out of range");
@@ -1191,7 +1191,7 @@ std::unique_ptr<Weights> load_weights(
             uploader.read_host(w->embed_host.data(), emb.mapped, emb.file_offset, map_bytes,
                                emb.data);
         } else {
-            const std::vector<float> fvals = bundle.read_f32(emb.name);
+            const std::vector<float> fvals = model::read_tensor_f32(bundle, emb);
             auto* dst = static_cast<uint16_t*>(w->embed_host.data());
             for (std::size_t i = 0; i < fvals.size(); ++i) dst[i] = f32_to_bf16(fvals[i]);
         }

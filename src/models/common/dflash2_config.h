@@ -14,12 +14,18 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <initializer_list>
 #include <optional>
 #include <span>
 #include <string>
 #include <string_view>
 #include <type_traits>
 #include <vector>
+
+namespace seppia::checkpoint {
+class Bundle;
+struct TensorInfo;
+}  // namespace seppia::checkpoint
 
 namespace seppia::gguf {
 class File;
@@ -324,6 +330,12 @@ Config parse_config_gguf(const gguf::File& file);
 Config load_config(const std::filesystem::path& checkpoint_path);
 bool is_compatible(const Config& cfg, const ModelConfig& model_cfg,
                    ArchMatcherFn arch_matcher = nullptr) noexcept;
+const checkpoint::TensorInfo* find_tensor(const checkpoint::Bundle& bundle, std::string_view name);
+const checkpoint::TensorInfo& require_tensor(const checkpoint::Bundle& bundle,
+                                             std::string_view name);
+void check_tensor_shape(const checkpoint::TensorInfo& info, std::initializer_list<int64_t> want);
+void read_tensor_bf16_into(const checkpoint::Bundle& bundle, const checkpoint::TensorInfo& t,
+                           uint16_t* dst, std::size_t expect_elems);
 std::optional<std::filesystem::path> resolve_checkpoint_path(const std::filesystem::path& path);
 bool is_dflash2_checkpoint(const std::filesystem::path& path);
 std::optional<std::filesystem::path> discover_checkpoint(

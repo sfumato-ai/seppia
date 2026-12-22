@@ -11,7 +11,9 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <initializer_list>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <variant>
@@ -192,11 +194,39 @@ constexpr bool should_swizzle_nvfp4_dense(int rows, int cols, float act_scale,
            rows > 0 && (rows % 16) == 0 && cols > 0 && (cols % 32) == 0;
 }
 
+inline std::span<const int64_t> effective_tensor_shape(const checkpoint::TensorInfo& info,
+                                                       std::size_t min_rank = 1) noexcept {
+    if (info.source_container == weights::Container::gguf) {
+        return weights::squeeze_trailing_ones(info.shape, min_rank);
+    }
+    return info.shape;
+}
+
+inline bool tensor_shape_matches(const checkpoint::TensorInfo& info,
+                                 std::span<const int64_t> want_row_major) noexcept {
+    const std::span<const int64_t> shape = effective_tensor_shape(info, want_row_major.size());
+    if (shape.size() != want_row_major.size()) return false;
+    const bool reversed = (info.source_container == weights::Container::gguf);
+    const std::size_t rank = want_row_major.size();
+    for (std::size_t idx = 0; idx < rank; ++idx) {
+        const std::size_t sidx = reversed ? (rank - 1u - idx) : idx;
+        if (shape[sidx] != want_row_major[idx]) return false;
+    }
+    return true;
+}
+
+inline bool tensor_shape_matches(const checkpoint::TensorInfo& info,
+                                 std::initializer_list<int64_t> want_row_major) noexcept {
+    return tensor_shape_matches(info,
+                                std::span<const int64_t>(want_row_major.begin(), want_row_major.size()));
+}
+
 inline float read_scalar_f32(const checkpoint::Bundle& bundle, std::string_view name) {
     const checkpoint::TensorInfo& ti = bundle.require(name);
     SEPPIA_CHECK(weights::is_float_storage(ti.storage),
                  "weight_layout: scalar tensor is not float storage: " + std::string(name));
-    SEPPIA_CHECK(ti.shape.empty() || (ti.shape.size() == 1 && ti.shape[0] == 1),
+    const std::span<const int64_t> shape = effective_tensor_shape(ti, 0);
+    SEPPIA_CHECK(shape.empty() || (shape.size() == 1 && shape[0] == 1),
                  "weight_layout: expected 0D or [1] scalar tensor: " + std::string(name));
     const std::vector<float> vals = bundle.read_f32(name);
     SEPPIA_CHECK(vals.size() == 1 && std::isfinite(vals[0]),

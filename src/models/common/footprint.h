@@ -161,12 +161,13 @@ inline std::size_t sum_lora_bytes(
 }
 
 inline std::size_t s8tc_repacked_bytes(const checkpoint::TensorInfo& ti) noexcept {
-    if (ti.shape.size() != 2 || ti.shape[0] <= 0 || ti.shape[1] <= 0) return 0;
+    const std::span<const int64_t> shape = model::effective_tensor_shape(ti, 2);
+    if (shape.size() != 2 || shape[0] <= 0 || shape[1] <= 0) return 0;
     const auto fmt = model::storage_to_dense(ti.storage);
     if (!fmt.has_value()) return 0;
     const weights::FormatSpec sp = weights::dense_spec(*fmt);
-    const std::size_t cols = static_cast<std::size_t>(ti.shape[0]);
-    const std::size_t rows = static_cast<std::size_t>(ti.shape[1]);
+    const std::size_t cols = static_cast<std::size_t>(shape[0]);
+    const std::size_t rows = static_cast<std::size_t>(shape[1]);
     if (sp.s8tc_tile_bytes == 0 || (cols % 32u) != 0 ||
         (cols % static_cast<std::size_t>(sp.qk)) != 0) {
         return 0;
@@ -675,7 +676,8 @@ inline gpu::ModelFootprint probe_standard_footprint(
         }
         if (is_host_scalar_scale_tensor(name, *ti)) continue;
         fp.static_dense_bytes += storage_tensor_bytes(*ti, profile.precision.dense);
-        if (bundle.gguf() != nullptr && ti->shape.size() == 2 &&
+        if (bundle.gguf() != nullptr &&
+            model::effective_tensor_shape(*ti, 2).size() == 2 &&
             !is_excluded_fp8_repack_tensor(name)) {
             const bool is_float = ti->storage == weights::Storage::bf16 ||
                                   ti->storage == weights::Storage::f16 ||

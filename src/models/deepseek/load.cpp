@@ -72,7 +72,7 @@ std::vector<float> read_tensor_f32(const checkpoint::Bundle& b, const std::strin
                                    std::size_t expected_elems) {
     const checkpoint::TensorInfo* ti = b.find(name);
     if (ti == nullptr) return {};
-    const auto src = b.read_f32(name);
+    const auto src = model::read_tensor_f32(b, *ti);
     std::vector<float> vals(expected_elems, 0.0f);
     const std::size_t n = std::min(expected_elems, src.size());
     std::memcpy(vals.data(), src.data(), n * sizeof(float));
@@ -101,7 +101,7 @@ const float* load_hc_scale(LoadedWeights& out, const checkpoint::Bundle& b, cons
     const std::size_t hc_rows = static_cast<std::size_t>(2 * hc + hc * hc);
     std::vector<float> vals(hc_rows, default_val);
     if (!slot.weight.empty() && b.find(slot.weight) != nullptr) {
-        const auto src = b.read_f32(slot.weight);
+        const auto src = model::read_tensor_f32(b, slot.weight);
         if (src.size() == 3u) {
             for (int i = 0; i < hc; ++i) vals[static_cast<std::size_t>(i)] = src[0];
             for (int i = 0; i < hc; ++i) vals[static_cast<std::size_t>(hc + i)] = src[1];

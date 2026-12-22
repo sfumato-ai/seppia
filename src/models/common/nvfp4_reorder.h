@@ -119,5 +119,11 @@ void resolve_nvfp4_factors(std::span<const float> gguf_scale, int experts, std::
 void dequant_row_f32(weights::Storage type, const void* src, int cols, float* out, float global_scale = 1.0f);
 void dequant_nvfp4_native_row_f32(const uint8_t* codes, const uint8_t* scales, int cols, float* out,
                                   float global_scale = 1.0f);
+std::vector<float> read_tensor_f32(const checkpoint::Bundle& bundle,
+                                   const checkpoint::TensorInfo& info,
+                                   float global_scale = 1.0f);
+std::vector<float> read_tensor_f32(const checkpoint::Bundle& bundle,
+                                   std::string_view name,
+                                   float global_scale = 1.0f);
 
 }  // namespace seppia::model

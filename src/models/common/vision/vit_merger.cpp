@@ -8,6 +8,7 @@
 #include "core/math.h"
 #include "core/os.h"
 #include "core/parse.h"
+#include "models/common/nvfp4_reorder.h"
 #include "nn/ctx.h"
 
 #include <cuda_runtime.h>
@@ -67,10 +68,10 @@ void pack_patch_embed(const checkpoint::Bundle& b, std::byte* dst) {
         static_cast<std::size_t>(vk::k_hidden) * static_cast<std::size_t>(vk::k_patch_dim);
     auto* out = reinterpret_cast<uint16_t*>(dst);
     if (const auto* t0 = b.find("v.patch_embd.weight")) {
-        const std::vector<float> w0 = b.read_f32(t0->name);
+        const std::vector<float> w0 = model::read_tensor_f32(b, *t0);
         SEPPIA_CHECK(w0.size() == k_elems, "vit_merger: v.patch_embd.weight numel mismatch");
         if (const auto* t1 = b.find("v.patch_embd.weight.1")) {
-            const std::vector<float> w1 = b.read_f32(t1->name);
+            const std::vector<float> w1 = model::read_tensor_f32(b, *t1);
             SEPPIA_CHECK(w1.size() == k_elems, "vit_merger: v.patch_embd.weight.1 numel mismatch");
             for (std::size_t i = 0; i < k_elems; ++i) out[i] = f32_to_bf16(w0[i] + w1[i]);
         } else {
@@ -80,7 +81,7 @@ void pack_patch_embed(const checkpoint::Bundle& b, std::byte* dst) {
     }
     const auto& st = vh::require_first(
         b, {"model.visual.patch_embed.proj.weight", "visual.patch_embed.proj.weight"}, k_log_pfx);
-    const std::vector<float> w = b.read_f32(st.name);
+    const std::vector<float> w = model::read_tensor_f32(b, st);
     SEPPIA_CHECK(w.size() == 2 * k_elems,
                  "vit_merger: patch_embed.proj.weight temporal numel mismatch");
     constexpr std::size_t k_hw = static_cast<std::size_t>(vk::k_patch_px) * vk::k_patch_px;

@@ -462,7 +462,7 @@ class WeightLoader {
     }
 
     const float* norm_f32(std::string_view name, std::size_t expect_numel, bool add_one_hf) {
-        std::vector<float> vals = bundle_.read_f32(name);
+        std::vector<float> vals = model::read_tensor_f32(bundle_, name);
         SEPPIA_CHECK(expect_numel == 0 || vals.size() == expect_numel,
                      "qwen35 load: norm numel mismatch for " + std::string(name));
         if (add_one_hf && !is_gguf_) {
@@ -479,7 +479,7 @@ class WeightLoader {
                          "qwen35 load: bf16 matrix size mismatch for " + std::string(name));
             return static_cast<const __nv_bfloat16*>(raw_upload(t));
         }
-        const std::vector<float> vals = bundle_.read_f32(name);
+        const std::vector<float> vals = model::read_tensor_f32(bundle_, t);
         SEPPIA_CHECK(vals.size() == expect_elems,
                      "qwen35 load: bf16 matrix numel mismatch for " + std::string(name));
         return upload_bf16_from_f32(vals);
@@ -2219,7 +2219,7 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
                 }
                 cuda::sync_setup(stream);
             } else {
-                const std::vector<float> vals = bundle.read_f32(embed_name);
+                const std::vector<float> vals = model::read_tensor_f32(bundle, embed_name);
                 SEPPIA_CHECK(vals.size() == static_cast<std::size_t>(vocab) * hidden,
                              "qwen35 load: host embed numel mismatch");
                 auto* bf = static_cast<uint16_t*>(dst);

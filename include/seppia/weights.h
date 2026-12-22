@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <limits>
 #include <optional>
+#include <span>
 #include <stdexcept>
 #include <string_view>
 #include <type_traits>
@@ -629,6 +630,15 @@ constexpr std::optional<std::size_t> storage_bytes(Storage type, std::size_t row
         return std::nullopt;
     }
     return blocks_per_row * block_bytes * rows;
+}
+
+constexpr std::span<const int64_t> squeeze_trailing_ones(std::span<const int64_t> shape,
+                                                         std::size_t min_rank = 1) noexcept {
+    std::size_t rank = shape.size();
+    while (rank > min_rank && shape[rank - 1u] == 1) {
+        --rank;
+    }
+    return shape.subspan(0, rank);
 }
 
 }  // namespace seppia::weights

@@ -2,6 +2,7 @@
 
 #include "core/check.h"
 #include "core/checkpoint.h"
+#include "core/convert.h"
 #include "core/cuda_check.h"
 #include "core/perf.h"
 #include "kernels/attn/mla.h"
@@ -9,6 +10,8 @@
 #include "kernels/moe/moe.h"
 #include "kernels/norm/mhc.h"
 #include "kernels/norm/norm.h"
+#include "models/common/nvfp4_reorder.h"
+#include "models/common/weight_layout.h"
 #include "models/deepseek/engram.h"
 #include "nn/ctx.h"
 #include "nn/embedding.h"
@@ -77,7 +80,7 @@ const float* upload_f32_tensor(const checkpoint::Bundle& bundle, const std::stri
                                std::vector<cuda::DeviceBuffer>& bufs, Stream stream) {
     const checkpoint::TensorInfo* e = bundle.find(name);
     if (e == nullptr) return nullptr;
-    const auto f32 = bundle.read_f32(name);
+    const auto f32 = model::read_tensor_f32(bundle, *e);
     return static_cast<const float*>(
         upload_raw(bufs, f32.data(), f32.size() * sizeof(float), stream));
 }
@@ -86,22 +89,21 @@ weights::Dense upload_dense_bf16(const checkpoint::Bundle& bundle, const std::st
                                  std::vector<cuda::DeviceBuffer>& bufs, Stream stream) {
     const checkpoint::TensorInfo* e = bundle.find(name);
     if (e == nullptr) return {};
-    auto raw = read_tensor_host(bundle, *e);
     weights::Dense d{};
-    d.rows = e->shape.size() >= 1 ? static_cast<int>(e->shape[0]) : 1;
-    d.cols = e->shape.size() >= 2 ? static_cast<int>(e->shape[1]) : 1;
+    const std::span<const int64_t> shape = model::effective_tensor_shape(*e, 2);
+    const bool is_gguf = (e->source_container == weights::Container::gguf);
+    d.rows = shape.size() >= 2 ? static_cast<int>(is_gguf ? shape[1] : shape[0])
+                               : (shape.size() == 1 ? static_cast<int>(shape[0]) : 1);
+    d.cols = shape.size() >= 2 ? static_cast<int>(is_gguf ? shape[0] : shape[1]) : 1;
     d.format = weights::DenseFormat::bf16;
     if (e->storage == weights::Storage::bf16) {
+        auto raw = read_tensor_host(bundle, *e);
         d.data = upload_raw(bufs, raw.data(), raw.size(), stream);
-    } else if (e->storage == weights::Storage::f32) {
-        const std::size_t n = raw.size() / 4;
-        std::vector<uint16_t> bf(n);
-        for (std::size_t i = 0; i < n; ++i) {
-            uint32_t u = 0;
-            std::memcpy(&u, raw.data() + i * 4, 4);
-            bf[i] = static_cast<uint16_t>((u + 0x7FFFu + ((u >> 16) & 1u)) >> 16);
-        }
-        d.data = upload_raw(bufs, bf.data(), bf.size() * 2, stream);
+    } else {
+        const std::vector<float> vals = model::read_tensor_f32(bundle, *e);
+        std::vector<uint16_t> bf(vals.size());
+        for (std::size_t i = 0; i < vals.size(); ++i) bf[i] = f32_to_bf16(vals[i]);
+        d.data = upload_raw(bufs, bf.data(), bf.size() * sizeof(uint16_t), stream);
     }
     return d;
 }

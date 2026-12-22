@@ -75,9 +75,7 @@ std::vector<float> read_tensor_f32(const checkpoint::Bundle& bundle, std::string
     const std::size_t actual_elems = tensor_numel(*ti);
     SEPPIA_CHECK(actual_elems == expected_elems,
                  "nemochonk::load: unexpected numel for " + std::string(name));
-    std::vector<std::byte> raw(ti->bytes);
-    bundle.read_bytes(ti->name, raw.data(), raw.size());
-    return seppia::decode_scalar_f32(ti->storage, raw.data(), raw.size(), actual_elems, name);
+    return model::read_tensor_f32(bundle, *ti);
 }
 
 std::vector<uint16_t> read_tensor_bf16(const checkpoint::Bundle& bundle, std::string_view name,
@@ -87,18 +85,15 @@ std::vector<uint16_t> read_tensor_bf16(const checkpoint::Bundle& bundle, std::st
     const std::size_t n =
         checked_mul_bytes(static_cast<std::size_t>(rows), static_cast<std::size_t>(cols),
                           "bf16 tensor");
-    std::vector<std::byte> raw(ti->bytes);
-    bundle.read_bytes(ti->name, raw.data(), raw.size());
     std::vector<uint16_t> out(n);
     if (ti->storage == weights::Storage::bf16) {
-        SEPPIA_CHECK(raw.size() == n * sizeof(uint16_t),
+        SEPPIA_CHECK(ti->bytes == n * sizeof(uint16_t),
                      "nemochonk::load: byte size mismatch for " + std::string(name));
-        std::memcpy(out.data(), raw.data(), raw.size());
+        bundle.read_bytes(ti->name, out.data(), n * sizeof(uint16_t));
         return out;
     }
     SEPPIA_CHECK(tensor_numel(*ti) == n, "nemochonk::load: numel mismatch for " + std::string(name));
-    const std::vector<float> tmp =
-        seppia::decode_scalar_f32(ti->storage, raw.data(), raw.size(), n, name);
+    const std::vector<float> tmp = model::read_tensor_f32(bundle, *ti);
     for (std::size_t i = 0; i < n; ++i) out[i] = seppia::f32_to_bf16(tmp[i]);
     return out;
 }

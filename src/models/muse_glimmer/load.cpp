@@ -11,6 +11,7 @@
 #include "kernels/blas/blas.h"
 #include "kernels/dense/dense.h"
 #include "lora/lora.h"
+#include "models/common/nvfp4_reorder.h"
 #include "models/common/qcache.h"
 #include "models/common/stage.h"
 #include "models/common/weight_layout.h"
@@ -263,7 +264,7 @@ class Loader {
         const checkpoint::TensorInfo& ti = bundle_.require(name);
         SEPPIA_CHECK(tensor_numel(ti) == static_cast<std::size_t>(expected_elems),
                      "muse_glimmer::load: norm shape mismatch for " + std::string(name));
-        std::vector<float> vals = bundle_.read_f32(ti.name);
+        std::vector<float> vals = model::read_tensor_f32(bundle_, ti);
         if (add_one) {
             for (float& v : vals) v += 1.0f;
         }
@@ -807,7 +808,7 @@ class Loader {
             } else if (ti.storage == weights::Storage::bf16) {
                 bundle_.read_bytes(ti.name, dst_host, bf16_bytes);
             } else {
-                const std::vector<float> vals = bundle_.read_f32(ti.name);
+                const std::vector<float> vals = model::read_tensor_f32(bundle_, ti);
                 auto* dst16 = static_cast<uint16_t*>(dst_host);
                 for (std::size_t i = 0; i < vals.size(); ++i) dst16[i] = f32_to_bf16(vals[i]);
             }
@@ -974,7 +975,7 @@ class Loader {
                 bf16_slices.push_back(
                     make_upload_slice(ti, static_cast<std::byte*>(dst_dev) + off));
             } else {
-                const std::vector<float> vals = bundle_.read_f32(ti.name);
+                const std::vector<float> vals = model::read_tensor_f32(bundle_, ti);
                 SEPPIA_CHECK(vals.size() == elems,
                              "muse_glimmer::load: float numel mismatch for " + names[i]);
                 std::vector<uint16_t> h_bf16(elems);

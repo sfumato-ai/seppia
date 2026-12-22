@@ -13,6 +13,7 @@
 #include "kernels/dense/dense.h"
 #include "kernels/moe/moe.h"
 #include "models/common/exl3_load.h"
+#include "models/common/nvfp4_reorder.h"
 #include "models/common/spill/host.h"
 #include "models/common/stage.h"
 #include "models/common/weight_layout.h"
@@ -61,9 +62,7 @@ const checkpoint::TensorInfo* find_any(const checkpoint::Bundle& b,
 std::vector<float> load_f32_vec(const checkpoint::Bundle& b, const checkpoint::TensorInfo& ti,
                                 std::size_t expected) {
     SEPPIA_CHECK(tensor_numel(ti) == expected, "nemochonk::mtp: numel mismatch for " + ti.name);
-    std::vector<std::byte> raw(ti.bytes);
-    b.read_bytes(ti.name, raw.data(), raw.size());
-    return seppia::decode_scalar_f32(ti.storage, raw.data(), raw.size(), expected, ti.name);
+    return model::read_tensor_f32(b, ti);
 }
 
 float* upload_f32(cuda::Heap& heap, const checkpoint::Bundle& b, const checkpoint::TensorInfo& ti,
@@ -120,20 +119,16 @@ weights::Dense upload_dense_bf16_or_raw(cuda::Heap& heap, const checkpoint::Bund
         return d;
     }
 
-    std::vector<std::byte> raw(ti.bytes);
-    b.read_bytes(ti.name, raw.data(), raw.size());
-
     const std::size_t n =
         checked_mul_bytes(static_cast<std::size_t>(rows), static_cast<std::size_t>(cols), "mtp");
     std::vector<uint16_t> bf16(n);
     if (ti.storage == weights::Storage::bf16) {
-        SEPPIA_CHECK(raw.size() == n * sizeof(uint16_t),
+        SEPPIA_CHECK(ti.bytes == n * sizeof(uint16_t),
                      "nemochonk::mtp: bf16 byte size mismatch for " + ti.name);
-        std::memcpy(bf16.data(), raw.data(), raw.size());
+        b.read_bytes(ti.name, bf16.data(), n * sizeof(uint16_t));
     } else {
         SEPPIA_CHECK(tensor_numel(ti) == n, "nemochonk::mtp: dense numel mismatch for " + ti.name);
-        const std::vector<float> tmp =
-            seppia::decode_scalar_f32(ti.storage, raw.data(), raw.size(), n, ti.name);
+        const std::vector<float> tmp = model::read_tensor_f32(b, ti);
         for (std::size_t i = 0; i < n; ++i) bf16[i] = seppia::f32_to_bf16(tmp[i]);
     }
     d.format = weights::DenseFormat::bf16;

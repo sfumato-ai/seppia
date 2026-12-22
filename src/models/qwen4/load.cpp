@@ -633,7 +633,7 @@ class Loader {
     }
 
     const float* norm_f32(std::string_view name, std::size_t expect_numel, bool add_one_hf) {
-        std::vector<float> vals = bundle_.read_f32(name);
+        std::vector<float> vals = model::read_tensor_f32(bundle_, name);
         SEPPIA_CHECK(expect_numel == 0 || vals.size() == expect_numel,
                      "qwen4 load: norm numel mismatch for " + std::string(name));
         if (add_one_hf && !is_gguf_) {
@@ -650,7 +650,7 @@ class Loader {
                          "qwen4 load: bf16 matrix size mismatch for " + std::string(name));
             return static_cast<const __nv_bfloat16*>(raw_upload(t));
         }
-        const std::vector<float> vals = bundle_.read_f32(name);
+        const std::vector<float> vals = model::read_tensor_f32(bundle_, t);
         SEPPIA_CHECK(vals.size() == expect_elems,
                      "qwen4 load: bf16 matrix numel mismatch for " + std::string(name));
         return upload_bf16_from_f32(vals);
@@ -2030,9 +2030,13 @@ class Loader {
                     }
                     ex.w13_format = *model::storage_to_expert(wg.storage);
                 } else {
-                    SEPPIA_CHECK(wg.shape.size() == 3 && wu.shape.size() == 3 &&
-                                     wg.shape == wu.shape && wg.shape[0] == hidden &&
-                                     wg.shape[1] == inter && wg.shape[2] == num_experts,
+                    const std::span<const int64_t> wg_shape = model::effective_tensor_shape(wg, 3);
+                    const std::span<const int64_t> wu_shape = model::effective_tensor_shape(wu, 3);
+                    SEPPIA_CHECK(wg_shape.size() == 3 && wu_shape.size() == 3 &&
+                                     std::equal(wg_shape.begin(), wg_shape.end(),
+                                                wu_shape.begin()) &&
+                                     wg_shape[0] == hidden && wg_shape[1] == inter &&
+                                     wg_shape[2] == num_experts,
                                  "qwen4 load: mismatched separate gate/up expert shapes");
                     SEPPIA_CHECK(hidden > 0 && inter > 0 && num_experts > 0 && (hidden % 32) == 0,
                                  "qwen4 load: invalid separate gate/up expert dimensions");
@@ -2965,7 +2969,7 @@ CheckpointLoad load_checkpoint_weights(const RuntimeConfig& cfg, const ModelConf
                 uploader.read_host(dst, embed_ti.mapped, embed_ti.file_offset, host_bytes,
                                    embed_ti.data);
             } else {
-                const std::vector<float> vals = bundle.read_f32(embed_name);
+                const std::vector<float> vals = model::read_tensor_f32(bundle, embed_name);
                 auto* bf = static_cast<uint16_t*>(dst);
                 for (std::size_t i = 0; i < vals.size(); ++i) bf[i] = f32_to_bf16(vals[i]);
             }
@@ -3042,7 +3046,7 @@ CheckpointLoad load_checkpoint_weights(const RuntimeConfig& cfg, const ModelConf
                 }
                 cuda::sync_setup(stream);
             } else {
-                const std::vector<float> vals = bundle.read_f32(embed_name);
+                const std::vector<float> vals = model::read_tensor_f32(bundle, embed_name);
                 auto* bf = reinterpret_cast<uint16_t*>(w->embed_pinned.data());
                 for (std::size_t i = 0; i < vals.size(); ++i) bf[i] = f32_to_bf16(vals[i]);
             }

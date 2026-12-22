@@ -11,7 +11,9 @@
 #include "core/parse.h"
 #include "core/os.h"
 #include "core/perf.h"
+#include "models/common/nvfp4_reorder.h"
 #include "models/common/spec/suffix.h"
+#include "models/common/weight_layout.h"
 #include "kernels/dense/dense.h"
 
 #include <cuda_runtime.h>
@@ -97,21 +99,19 @@ std::filesystem::path resolve_weights_file(const Settings& settings,
 
 bool shape_matches(const checkpoint::Bundle&, const checkpoint::TensorInfo& info,
                    const std::vector<int64_t>& expected_row_major) {
-    if (info.shape.size() != expected_row_major.size()) return false;
-    if (info.source_container == weights::Container::gguf && info.shape.size() == 2) {
-        return info.shape[0] == expected_row_major[1] && info.shape[1] == expected_row_major[0];
-    }
-    return info.shape == expected_row_major;
+    return model::tensor_shape_matches(info, expected_row_major);
 }
 
 int64_t tensor_rows(const checkpoint::Bundle&, const checkpoint::TensorInfo& info) {
-    SEPPIA_CHECK(info.shape.size() == 2, "draft::dspark: expected 2D tensor");
-    return info.source_container == weights::Container::gguf ? info.shape[1] : info.shape[0];
+    const std::span<const int64_t> shape = model::effective_tensor_shape(info, 2);
+    SEPPIA_CHECK(shape.size() == 2, "draft::dspark: expected 2D tensor");
+    return info.source_container == weights::Container::gguf ? shape[1] : shape[0];
 }
 
 int64_t tensor_cols(const checkpoint::Bundle&, const checkpoint::TensorInfo& info) {
-    SEPPIA_CHECK(info.shape.size() == 2, "draft::dspark: expected 2D tensor");
-    return info.source_container == weights::Container::gguf ? info.shape[0] : info.shape[1];
+    const std::span<const int64_t> shape = model::effective_tensor_shape(info, 2);
+    SEPPIA_CHECK(shape.size() == 2, "draft::dspark: expected 2D tensor");
+    return info.source_container == weights::Container::gguf ? shape[0] : shape[1];
 }
 
 void stage_bf16_upload(const checkpoint::Bundle& bundle, const checkpoint::TensorInfo& info,
@@ -127,7 +127,7 @@ void stage_bf16_upload(const checkpoint::Bundle& bundle, const checkpoint::Tenso
         });
         return;
     }
-    const std::vector<float> values = bundle.read_f32(info.name);
+    const std::vector<float> values = model::read_tensor_f32(bundle, info);
     std::vector<uint16_t> bf16(values.size());
     for (std::size_t i = 0; i < values.size(); ++i) bf16[i] = f32_to_bf16(values[i]);
     converted_host.push_back(std::move(bf16));
@@ -263,7 +263,7 @@ void Dspark::load_weights(const std::filesystem::path& weights_file, Stream stre
 
     {
         (void)require_checked("fuse_weight", {4, 4});
-        const std::vector<float> fw = bundle.read_f32("fuse_weight");
+        const std::vector<float> fw = model::read_tensor_f32(bundle, "fuse_weight");
         std::array<uint16_t, 16> alpha_host{};
         for (int r = 0; r < 4; ++r) {
             float mx = -std::numeric_limits<float>::infinity();
@@ -406,7 +406,8 @@ void Dspark::load_weights(const std::filesystem::path& weights_file, Stream stre
     const std::string mh = "markov_head.";
     {
         const checkpoint::TensorInfo& w1 = bundle.require(mh + "markov_w1.weight");
-        SEPPIA_CHECK(w1.shape.size() == 2 && tensor_cols(bundle, w1) == kd::k_rank &&
+        SEPPIA_CHECK(model::effective_tensor_shape(w1, 2).size() == 2 &&
+                         tensor_cols(bundle, w1) == kd::k_rank &&
                          tensor_rows(bundle, w1) >= vocab_,
                      "draft::dspark: invalid markov_w1.weight shape");
         const std::size_t w1_bytes = std::size_t(vocab_) * kd::k_rank * sizeof(uint16_t);
@@ -422,7 +423,7 @@ void Dspark::load_weights(const std::filesystem::path& weights_file, Stream stre
                 bundle.read_bytes(w1.name, w1_host_.data(), w1_bytes);
             }
         } else {
-            const std::vector<float> vals = bundle.read_f32(w1.name);
+            const std::vector<float> vals = model::read_tensor_f32(bundle, w1);
             auto* dst = static_cast<uint16_t*>(w1_host_.data());
             const std::size_t n_elems = std::size_t(vocab_) * kd::k_rank;
             for (std::size_t i = 0; i < n_elems; ++i) dst[i] = f32_to_bf16(vals[i]);

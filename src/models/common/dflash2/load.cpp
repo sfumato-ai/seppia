@@ -12,6 +12,7 @@
 #include "core/uploader.h"
 #include "kernels/blas/blas.h"
 #include "kernels/dense/dense.h"
+#include "models/common/nvfp4_reorder.h"
 #include "models/common/weight_layout.h"
 #include "seppia/vram.h"
 
@@ -33,65 +34,6 @@
 namespace seppia::dflash2 {
 namespace {
 
-std::optional<std::string> gguf_name_for_logical(std::string_view name) {
-    if (name == "fc.weight") return std::string("fc.weight");
-    if (name == "hidden_norm.weight") return std::string("enc.output_norm.weight");
-    if (name == "norm.weight") return std::string("output_norm.weight");
-    if (name == "candidate_selector.hidden_projection.weight") {
-        return std::string("selector_hidden.weight");
-    }
-    if (name == "candidate_selector.predecessor_codebook") {
-        return std::string("selector_predecessor.weight");
-    }
-    if (name == "candidate_selector.successor_codebook") {
-        return std::string("selector_successor.weight");
-    }
-    constexpr std::string_view k_layers_pfx = "layers.";
-    if (!name.starts_with(k_layers_pfx)) return std::nullopt;
-    const std::size_t dot = name.find('.', k_layers_pfx.size());
-    if (dot == std::string_view::npos) return std::nullopt;
-    const std::string_view layer_idx = name.substr(k_layers_pfx.size(), dot - k_layers_pfx.size());
-    const std::string_view field = name.substr(dot + 1);
-    const std::string pfx = "blk." + std::string(layer_idx) + ".";
-    if (field == "input_layernorm.weight") return pfx + "attn_norm.weight";
-    if (field == "post_attention_layernorm.weight") return pfx + "ffn_norm.weight";
-    if (field == "self_attn.q_norm.weight") return pfx + "attn_q_norm.weight";
-    if (field == "self_attn.k_norm.weight") return pfx + "attn_k_norm.weight";
-    if (field == "self_attn.q_proj.weight") return pfx + "attn_q.weight";
-    if (field == "self_attn.k_proj.weight") return pfx + "attn_k.weight";
-    if (field == "self_attn.v_proj.weight") return pfx + "attn_v.weight";
-    if (field == "self_attn.o_proj.weight") return pfx + "attn_output.weight";
-    if (field == "mlp.gate_proj.weight") return pfx + "ffn_gate.weight";
-    if (field == "mlp.up_proj.weight") return pfx + "ffn_up.weight";
-    if (field == "mlp.down_proj.weight") return pfx + "ffn_down.weight";
-    if (field == "attention_conv.base_kernel") return pfx + "attn_conv_base";
-    if (field == "attention_conv.kernel_projection.weight") return pfx + "attn_conv_proj.weight";
-    if (field == "mlp_conv.base_kernel") return pfx + "ffn_conv_base";
-    if (field == "mlp_conv.kernel_projection.weight") return pfx + "ffn_conv_proj.weight";
-    return std::nullopt;
-}
-
-const checkpoint::TensorInfo* find_tensor(const checkpoint::Bundle& bundle, std::string_view name) {
-    if (const auto* t = bundle.find(name)) return t;
-    const std::string prefixed = std::string("model.") + std::string(name);
-    if (const auto* t = bundle.find(prefixed)) return t;
-    if (name == "fc.weight") {
-        if (const auto* t = bundle.find("encoder.fc.weight")) return t;
-    } else if (name == "hidden_norm.weight") {
-        if (const auto* t = bundle.find("encoder.output_norm_enc.weight")) return t;
-    }
-    if (const auto gname = gguf_name_for_logical(name); gname.has_value()) {
-        if (const auto* t = bundle.find(*gname)) return t;
-    }
-    return nullptr;
-}
-
-const checkpoint::TensorInfo& require_tensor(const checkpoint::Bundle& bundle,
-                                             std::string_view name) {
-    if (const auto* t = find_tensor(bundle, name)) return *t;
-    throw std::runtime_error("dflash2: missing required tensor " + std::string(name));
-}
-
 std::optional<model::Nvfp4DenseNames> detect_nvfp4_module(const checkpoint::Bundle& bundle,
                                                           std::string_view weight_name) {
     if (bundle.container() == weights::Container::gguf) return std::nullopt;
@@ -105,19 +47,6 @@ std::optional<model::Nvfp4DenseNames> detect_nvfp4_module(const checkpoint::Bund
         if (auto m = model::detect_nvfp4_dense(bundle, "encoder.fc")) return m;
     }
     return std::nullopt;
-}
-
-void check_shape(const checkpoint::TensorInfo& info, std::initializer_list<int64_t> want) {
-    SEPPIA_CHECK(info.shape.size() == want.size(),
-                 "dflash2: tensor rank mismatch for " + info.name);
-    const bool reversed = (info.source_container == weights::Container::gguf);
-    const std::size_t rank = want.size();
-    std::size_t idx = 0;
-    for (int64_t d : want) {
-        const std::size_t sidx = reversed ? (rank - 1u - idx) : idx;
-        SEPPIA_CHECK(info.shape[sidx] == d, "dflash2: tensor shape mismatch for " + info.name);
-        ++idx;
-    }
 }
 
 void upload_raw_tensor(const checkpoint::TensorInfo& t, void* dst_dev, cuda::Uploader& uploader,
@@ -138,7 +67,7 @@ void upload_tensor_as_bf16(const checkpoint::Bundle& bundle, const checkpoint::T
         upload_raw_tensor(t, dst_dev, uploader, stream);
         return;
     }
-    const std::vector<float> vals = bundle.read_f32(t.name);
+    const std::vector<float> vals = model::read_tensor_f32(bundle, t);
     std::vector<uint16_t> bf16(vals.size());
     for (std::size_t i = 0; i < vals.size(); ++i) bf16[i] = f32_to_bf16(vals[i]);
     const cuda::UploadSlice slice{
@@ -206,13 +135,6 @@ void quantize_dense_bf16(const void* bf16_dev, int rows, int cols, weights::Dens
                  "dflash2: only int8, fp8, and int4 quantization supported");
     seppia::kernels::dense::quantize_int8_rows(bf16_dev, rows, cols, static_cast<uint8_t*>(q_dst),
                                                static_cast<float*>(s_dst), stream);
-}
-
-void read_f32_as_bf16_into(const checkpoint::Bundle& bundle, const checkpoint::TensorInfo& t,
-                           uint16_t* dst, std::size_t expect_elems) {
-    const std::vector<float> vals = bundle.read_f32(t.name);
-    SEPPIA_CHECK(vals.size() == expect_elems, "dflash2: float element count mismatch");
-    for (std::size_t i = 0; i < vals.size(); ++i) dst[i] = f32_to_bf16(vals[i]);
 }
 
 weights::Dense load_nvfp4_matrix(const checkpoint::Bundle& bundle,
@@ -303,7 +225,7 @@ weights::Dense load_raw_quant_stacked(std::span<const checkpoint::TensorInfo* co
                                       cuda::Uploader& uploader, Stream stream) {
     int total_rows = 0;
     for (std::size_t i = 0; i < entries.size(); ++i) {
-        check_shape(*entries[i], {row_counts[i], cols});
+        check_tensor_shape(*entries[i], {row_counts[i], cols});
         total_rows += row_counts[i];
     }
     const DenseSliceBytes total_slice = dense_slice_bytes(total_rows, cols, fmt);
@@ -324,21 +246,23 @@ weights::Dense load_stacked_dense(const checkpoint::Bundle& bundle,
                                   std::span<const int> row_counts, int cols,
                                   weights::DenseFormat fmt, cuda::Heap& heap,
                                   cuda::DeviceBuffer& stage, cuda::Uploader& uploader,
-                                  Stream stream, int int4_group_elems = 128) {
-    bool all_same_quant = !entries.empty() && !weights::is_float_storage(entries[0]->storage);
+                                  Stream stream, int int4_group_elems = 128,
+                                  bool allow_raw_quant = true) {
+    bool all_same_quant =
+        allow_raw_quant && !entries.empty() && !weights::is_float_storage(entries[0]->storage);
     for (std::size_t i = 1; i < entries.size() && all_same_quant; ++i) {
         if (entries[i]->storage != entries[0]->storage) all_same_quant = false;
     }
     if (all_same_quant) {
-        const auto raw_fmt = model::storage_to_dense(entries[0]->storage);
-        SEPPIA_CHECK(raw_fmt.has_value(),
-                     "dflash2: unsupported quantized storage for " + entries[0]->name);
-        return load_raw_quant_stacked(entries, row_counts, cols, *raw_fmt, heap, uploader, stream);
+        if (const auto raw_fmt = model::storage_to_dense(entries[0]->storage); raw_fmt.has_value()) {
+            return load_raw_quant_stacked(entries, row_counts, cols, *raw_fmt, heap, uploader,
+                                          stream);
+        }
     }
 
     int total_rows = 0;
     for (std::size_t i = 0; i < entries.size(); ++i) {
-        check_shape(*entries[i], {row_counts[i], cols});
+        check_tensor_shape(*entries[i], {row_counts[i], cols});
         total_rows += row_counts[i];
     }
     const DenseSliceBytes slice = dense_slice_bytes(total_rows, cols, fmt, int4_group_elems);
@@ -416,7 +340,7 @@ weights::Dense load_codebook_to_host(const checkpoint::Bundle& bundle,
                                      std::byte* host_scale_dst, void* dev_data_dst,
                                      void* dev_scale_dst, cuda::DeviceBuffer& stage,
                                      cuda::Uploader& uploader, Stream stream) {
-    check_shape(t, {rows, cols});
+    check_tensor_shape(t, {rows, cols});
     const bool is_bf16_storage = (t.storage == weights::Storage::bf16);
     const std::size_t elems = static_cast<std::size_t>(rows) * static_cast<std::size_t>(cols);
     const std::size_t row_bf16_bytes = static_cast<std::size_t>(cols) * sizeof(uint16_t);
@@ -434,7 +358,7 @@ weights::Dense load_codebook_to_host(const checkpoint::Bundle& bundle,
                 std::memcpy(host_data_dst, t.data, total_bf16_bytes);
             }
         } else {
-            read_f32_as_bf16_into(bundle, t, reinterpret_cast<uint16_t*>(host_data_dst), elems);
+            read_tensor_bf16_into(bundle, t, reinterpret_cast<uint16_t*>(host_data_dst), elems);
         }
         return weights::Dense{dev_data_dst, nullptr, nullptr, nullptr, rows, cols, 0, fmt};
     }
@@ -462,7 +386,7 @@ weights::Dense load_codebook_to_host(const checkpoint::Bundle& bundle,
     std::vector<uint16_t> converted_bf16;
     if (!is_bf16_storage) {
         converted_bf16.resize(elems);
-        read_f32_as_bf16_into(bundle, t, converted_bf16.data(), elems);
+        read_tensor_bf16_into(bundle, t, converted_bf16.data(), elems);
     }
 
     auto* stage_base = static_cast<std::byte*>(stage.data());
@@ -509,7 +433,7 @@ const __nv_bfloat16* load_bf16_tensor(const checkpoint::Bundle& bundle,
                                       const checkpoint::TensorInfo& t,
                                       std::initializer_list<int64_t> want, cuda::Heap& heap,
                                       cuda::Uploader& uploader, Stream stream) {
-    check_shape(t, want);
+    check_tensor_shape(t, want);
     std::size_t elems = 1;
     for (int64_t d : want) elems *= static_cast<std::size_t>(d);
     void* dst = heap.alloc(elems * sizeof(uint16_t), 256);
@@ -880,9 +804,11 @@ DFlash2::DFlash2(const draft::Settings& settings, const gpu::Facts& facts, bool 
         const checkpoint::TensorInfo* succ_arr[1] = {&succ_entry};
         const int cb_rows[1] = {cfg_.vocab_size};
         pred_codebook_ = load_stacked_dense(bundle, pred_arr, cb_rows, cfg_.selector_rank,
-                                            codebook_fmt, heap_, stage, uploader, stream);
+                                            codebook_fmt, heap_, stage, uploader, stream, 128,
+                                            false);
         succ_codebook_ = load_stacked_dense(bundle, succ_arr, cb_rows, cfg_.selector_rank,
-                                            codebook_fmt, heap_, stage, uploader, stream);
+                                            codebook_fmt, heap_, stage, uploader, stream, 128,
+                                            false);
     }
 
     layers_.resize(static_cast<std::size_t>(cfg_.num_layers));

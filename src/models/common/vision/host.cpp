@@ -7,6 +7,7 @@
 #include "core/os.h"
 #include "core/parse.h"
 #include "core/perf.h"
+#include "models/common/nvfp4_reorder.h"
 #include "seppia/vram.h"
 
 #include <cuda_runtime.h>
@@ -286,7 +287,7 @@ std::vector<float> read_f32(const checkpoint::Bundle& b,
                             std::initializer_list<std::string_view> names,
                             std::size_t expected_numel, const char* prefix) {
     const auto& t = require_first(b, names, prefix);
-    std::vector<float> v = b.read_f32(t.name);
+    std::vector<float> v = model::read_tensor_f32(b, t);
     if (v.size() != expected_numel) {
         throw std::runtime_error(std::string(prefix) + ": " + t.name + " numel mismatch");
     }
@@ -467,7 +468,7 @@ void pack_matrix(const checkpoint::Bundle& b, std::initializer_list<std::string_
             }
             return;
         }
-        const std::vector<float> vals = b.read_f32(t.name);
+        const std::vector<float> vals = model::read_tensor_f32(b, t);
         SEPPIA_CHECK(vals.size() == src_elems, std::string(prefix) + ": matrix numel mismatch");
         for (std::size_t r = 0; r < src_rows; ++r) {
             for (std::size_t c = 0; c < src_cols; ++c) {
@@ -527,7 +528,7 @@ void pack_matrix(const checkpoint::Bundle& b, std::initializer_list<std::string_
             emit_row(r);
         }
     } else {
-        const std::vector<float> vals = b.read_f32(t.name);
+        const std::vector<float> vals = model::read_tensor_f32(b, t);
         SEPPIA_CHECK(vals.size() == src_elems, std::string(prefix) + ": matrix numel mismatch");
         for (std::size_t r = 0; r < src_rows; ++r) {
             std::memcpy(row_buf.data(), vals.data() + r * src_cols, src_cols * sizeof(float));

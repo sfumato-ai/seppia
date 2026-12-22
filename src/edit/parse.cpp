@@ -250,7 +250,8 @@ void validate_cvec_tensor(const gguf::TensorInfo& t, int expected_hidden) {
         throw std::runtime_error("control_vector: tensor '" + t.name +
                                  "' must be F32, F16, or BF16");
     }
-    if (t.ne.size() != 1 || t.ne[0] != static_cast<int64_t>(expected_hidden)) {
+    const std::span<const int64_t> ne = weights::squeeze_trailing_ones(t.ne, 1);
+    if (ne.size() != 1 || ne[0] != static_cast<int64_t>(expected_hidden)) {
         throw std::runtime_error("control_vector: tensor '" + t.name + "' must be 1D [" +
                                  std::to_string(expected_hidden) + "]");
     }

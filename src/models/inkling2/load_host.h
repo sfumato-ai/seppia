@@ -15,6 +15,8 @@ const checkpoint::TensorInfo* find_tensor(const checkpoint::Bundle& bundle,
 const checkpoint::TensorInfo& require_tensor(const checkpoint::Bundle& bundle,
                                              seppia::model::TensorRole role, int layer = -1);
 
+std::vector<float> read_role_f32(const checkpoint::Bundle& bundle,
+                                 seppia::model::TensorRole role, int layer = -1);
 std::vector<float> read_rel_proj_f32(const checkpoint::Bundle& bundle, int layer);
 std::vector<float> read_sconv_static_f32(const checkpoint::Bundle& bundle,
                                          seppia::model::TensorRole role, int layer);

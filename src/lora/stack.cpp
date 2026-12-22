@@ -248,11 +248,12 @@ const std::byte* SourceFile::raw_bf16_if_exact(std::string_view name, int dr, in
     if (gf) {
         const gguf::TensorInfo& t = gf->require(name);
         if (t.storage != weights::Storage::bf16 || t.bytes != need) return nullptr;
-        if (t.ne.size() == 2 && t.ne[0] == dc && t.ne[1] == dr) return t.data;
-        if (t.ne.size() == 3 && t.ne[0] == dc && t.ne[1] * t.ne[2] == static_cast<int64_t>(dr)) {
+        const std::span<const int64_t> ne = weights::squeeze_trailing_ones(t.ne, 1);
+        if (ne.size() == 2 && ne[0] == dc && ne[1] == dr) return t.data;
+        if (ne.size() == 3 && ne[0] == dc && ne[1] * ne[2] == static_cast<int64_t>(dr)) {
             return t.data;
         }
-        if (t.ne.size() == 1 && dr == 1 && t.ne[0] == dc) return t.data;
+        if (ne.size() == 1 && dr == 1 && ne[0] == dc) return t.data;
         return nullptr;
     }
     const safetensors::TensorInfo& t = st->require(name);

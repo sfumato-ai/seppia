@@ -2,6 +2,7 @@
 
 #include "core/check.h"
 #include "models/common/nvfp4_reorder.h"
+#include "models/common/weight_layout.h"
 
 #include <algorithm>
 #include <cmath>
@@ -22,7 +23,8 @@ std::string tensor_name(const checkpoint::Bundle& bundle, TensorRole role, int l
                                                           : safetensors_name(role, layer);
 }
 
-bool is_gguf_conv_shape(std::span<const int64_t> shape, int channels) noexcept {
+bool is_gguf_conv_shape(std::span<const int64_t> raw_shape, int channels) noexcept {
+    const std::span<const int64_t> shape = weights::squeeze_trailing_ones(raw_shape, 2);
     if (shape.size() == 2) return shape[0] == k_conv_k && shape[1] == channels;
     if (shape.size() == 3) return shape[0] == k_conv_k && shape[1] == 1 && shape[2] == channels;
     return false;
@@ -50,16 +52,21 @@ const checkpoint::TensorInfo& require_tensor(const checkpoint::Bundle& bundle, T
     return bundle.require(tensor_name(bundle, role, layer));
 }
 
+std::vector<float> read_role_f32(const checkpoint::Bundle& bundle, TensorRole role, int layer) {
+    return seppia::model::read_tensor_f32(bundle, require_tensor(bundle, role, layer));
+}
+
 std::vector<float> read_rel_proj_f32(const checkpoint::Bundle& bundle, int layer) {
     const checkpoint::TensorInfo& t = require_tensor(bundle, TensorRole::attn_rel_proj, layer);
     const bool is_gguf = t.source_container == weights::Container::gguf;
     if (is_gguf) {
-        SEPPIA_CHECK(t.shape.size() == 2 && t.shape[0] == k_d_rel && t.shape[1] == k_rel_extent,
+        const std::span<const int64_t> shape = weights::squeeze_trailing_ones(t.shape, 2);
+        SEPPIA_CHECK(shape.size() == 2 && shape[0] == k_d_rel && shape[1] == k_rel_extent,
                      "inkling2 gguf: unexpected shape " + describe_dims(t.shape) + " for " +
                          t.name + " (expected [" + std::to_string(k_d_rel) + ", " +
                          std::to_string(k_rel_extent) + "])");
     }
-    const std::vector<float> vals = bundle.read_f32(t.name);
+    const std::vector<float> vals = seppia::model::read_tensor_f32(bundle, t);
     const std::size_t expected = static_cast<std::size_t>(k_d_rel) * k_rel_extent;
     SEPPIA_CHECK(vals.size() == expected,
                  "inkling2 load: attn_rel_proj numel mismatch for " + t.name);
@@ -90,7 +97,7 @@ std::vector<float> read_sconv_static_f32(const checkpoint::Bundle& bundle, Tenso
                      "inkling2 gguf: unexpected shape " + describe_dims(t.shape) +
                          " for full-layer conv " + t.name);
     }
-    const std::vector<float> vals = bundle.read_f32(t.name);
+    const std::vector<float> vals = seppia::model::read_tensor_f32(bundle, t);
     const std::size_t expected = static_cast<std::size_t>(k_conv_k) * k_kv_dim;
     SEPPIA_CHECK(vals.size() == expected,
                  "inkling2 load: sconv static numel mismatch for " + t.name);
@@ -118,7 +125,7 @@ std::vector<float> read_sconv_weight_f32(const checkpoint::Bundle& bundle, Tenso
                      "inkling2 gguf: unexpected conv shape " + describe_dims(t.shape) + " for " +
                          t.name);
     }
-    const std::vector<float> vals = bundle.read_f32(t.name);
+    const std::vector<float> vals = seppia::model::read_tensor_f32(bundle, t);
     const std::size_t expected = static_cast<std::size_t>(expected_channels) * k_conv_k;
     SEPPIA_CHECK(vals.size() == expected, "inkling2 load: conv numel mismatch for " + t.name);
     return vals;
@@ -134,10 +141,11 @@ std::vector<float> read_message_queries_f32(const checkpoint::Bundle& bundle) {
             const int layer = k_loop_start + static_cast<int>(i);
             const checkpoint::TensorInfo& t =
                 require_tensor(bundle, TensorRole::loop_msg_query, layer);
-            SEPPIA_CHECK(t.shape.size() == 2 && t.shape[0] == k_hidden && t.shape[1] == 4,
+            const std::span<const int64_t> shape = weights::squeeze_trailing_ones(t.shape, 2);
+            SEPPIA_CHECK(shape.size() == 2 && shape[0] == k_hidden && shape[1] == 4,
                          "inkling2 gguf: unexpected shape " + describe_dims(t.shape) + " for " +
                              t.name);
-            const std::vector<float> vals = bundle.read_f32(t.name);
+            const std::vector<float> vals = seppia::model::read_tensor_f32(bundle, t);
             SEPPIA_CHECK(vals.size() == 4u * k_row,
                          "inkling2 gguf: loop_msg_query numel mismatch for " + t.name);
             std::copy(vals.begin(), vals.end(),

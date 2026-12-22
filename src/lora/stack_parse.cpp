@@ -562,35 +562,39 @@ ParsedAdapter parse_gguf_file(std::size_t file_idx, const File& file,
         int rows = 0;
         int b_experts = 0;
         if (lin.experts > 0) {
-            if (ta.ne.size() != 3 || tb.ne.size() != 3) {
+            const std::span<const int64_t> ne_a = weights::squeeze_trailing_ones(ta.ne, 3);
+            const std::span<const int64_t> ne_b = weights::squeeze_trailing_ones(tb.ne, 3);
+            if (ne_a.size() != 3 || ne_b.size() != 3) {
                 throw std::runtime_error(where + "batched MoE GGUF LoRA requires 3-D tensors");
             }
-            cols = static_cast<int>(ta.ne[0]);
-            rank_a = static_cast<int>(ta.ne[1]);
-            a_experts = static_cast<int>(ta.ne[2]);
-            rank_b = static_cast<int>(tb.ne[0]);
-            rows = static_cast<int>(tb.ne[1]);
-            b_experts = static_cast<int>(tb.ne[2]);
+            cols = static_cast<int>(ne_a[0]);
+            rank_a = static_cast<int>(ne_a[1]);
+            a_experts = static_cast<int>(ne_a[2]);
+            rank_b = static_cast<int>(ne_b[0]);
+            rows = static_cast<int>(ne_b[1]);
+            b_experts = static_cast<int>(ne_b[2]);
             SEPPIA_CHECK((a_experts == lin.experts || a_experts == 1) &&
                              (b_experts == lin.experts || b_experts == 1),
                          where + "GGUF batched expert count mismatch");
         } else {
-            if (ta.ne.size() == 2) {
-                cols = static_cast<int>(ta.ne[0]);
-                rank_a = static_cast<int>(ta.ne[1]);
-            } else if (ta.ne.size() == 1) {
-                cols = static_cast<int>(ta.ne[0]);
+            const std::span<const int64_t> ne_a = weights::squeeze_trailing_ones(ta.ne, 1);
+            const std::span<const int64_t> ne_b = weights::squeeze_trailing_ones(tb.ne, 1);
+            if (ne_a.size() == 2) {
+                cols = static_cast<int>(ne_a[0]);
+                rank_a = static_cast<int>(ne_a[1]);
+            } else if (ne_a.size() == 1) {
+                cols = static_cast<int>(ne_a[0]);
                 rank_a = 1;
             } else {
                 throw std::runtime_error(where + "lora_a has shape " + format_shape(ta.ne) +
                                          ", expected [cols, rank] or [cols]");
             }
-            if (tb.ne.size() == 2) {
-                rank_b = static_cast<int>(tb.ne[0]);
-                rows = static_cast<int>(tb.ne[1]);
-            } else if (tb.ne.size() == 1 && rank_a == 1) {
+            if (ne_b.size() == 2) {
+                rank_b = static_cast<int>(ne_b[0]);
+                rows = static_cast<int>(ne_b[1]);
+            } else if (ne_b.size() == 1 && rank_a == 1) {
                 rank_b = 1;
-                rows = static_cast<int>(tb.ne[0]);
+                rows = static_cast<int>(ne_b[0]);
             } else {
                 throw std::runtime_error(where + "lora_b has shape " + format_shape(tb.ne) +
                                          ", expected [rank, rows]");

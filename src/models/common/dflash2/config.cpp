@@ -2,10 +2,13 @@
 
 #include "core/check.h"
 #include "core/checkpoint.h"
+#include "core/convert.h"
 #include "core/gguf.h"
 #include "core/math.h"
 #include "core/os.h"
 #include "core/parse.h"
+#include "models/common/nvfp4_reorder.h"
+#include "models/common/weight_layout.h"
 
 #include <nlohmann/json.hpp>
 
@@ -306,10 +309,10 @@ Config parse_config_gguf(const gguf::File& file) {
         if (const auto* toks = file.kv_string_array("tokenizer.ggml.tokens")) {
             vocab = static_cast<int>(toks->size());
         } else if (const auto* pred = file.find("selector_predecessor.weight");
-                   pred != nullptr && pred->ne.size() == 2) {
+                   pred != nullptr && weights::squeeze_trailing_ones(pred->ne, 2).size() == 2) {
             vocab = static_cast<int>(pred->ne[1]);
         } else if (const auto* succ = file.find("selector_successor.weight");
-                   succ != nullptr && succ->ne.size() == 2) {
+                   succ != nullptr && weights::squeeze_trailing_ones(succ->ne, 2).size() == 2) {
             vocab = static_cast<int>(succ->ne[1]);
         }
     }
@@ -778,6 +781,85 @@ TreeSuffixPlan plan_tree_suffix(const draft::SuffixIndex& suffix, int tree_wide_
         }
     }
     return plan;
+}
+
+namespace {
+
+std::optional<std::string> gguf_name_for_logical(std::string_view name) {
+    if (name == "fc.weight") return std::string("fc.weight");
+    if (name == "hidden_norm.weight") return std::string("enc.output_norm.weight");
+    if (name == "norm.weight") return std::string("output_norm.weight");
+    if (name == "candidate_selector.hidden_projection.weight") {
+        return std::string("selector_hidden.weight");
+    }
+    if (name == "candidate_selector.predecessor_codebook") {
+        return std::string("selector_predecessor.weight");
+    }
+    if (name == "candidate_selector.successor_codebook") {
+        return std::string("selector_successor.weight");
+    }
+    constexpr std::string_view k_layers_pfx = "layers.";
+    if (!name.starts_with(k_layers_pfx)) return std::nullopt;
+    const std::size_t dot = name.find('.', k_layers_pfx.size());
+    if (dot == std::string_view::npos) return std::nullopt;
+    const std::string_view layer_idx = name.substr(k_layers_pfx.size(), dot - k_layers_pfx.size());
+    const std::string_view field = name.substr(dot + 1);
+    const std::string pfx = "blk." + std::string(layer_idx) + ".";
+    if (field == "input_layernorm.weight") return pfx + "attn_norm.weight";
+    if (field == "post_attention_layernorm.weight") return pfx + "ffn_norm.weight";
+    if (field == "self_attn.q_norm.weight") return pfx + "attn_q_norm.weight";
+    if (field == "self_attn.k_norm.weight") return pfx + "attn_k_norm.weight";
+    if (field == "self_attn.q_proj.weight") return pfx + "attn_q.weight";
+    if (field == "self_attn.k_proj.weight") return pfx + "attn_k.weight";
+    if (field == "self_attn.v_proj.weight") return pfx + "attn_v.weight";
+    if (field == "self_attn.o_proj.weight") return pfx + "attn_output.weight";
+    if (field == "mlp.gate_proj.weight") return pfx + "ffn_gate.weight";
+    if (field == "mlp.up_proj.weight") return pfx + "ffn_up.weight";
+    if (field == "mlp.down_proj.weight") return pfx + "ffn_down.weight";
+    if (field == "attention_conv.base_kernel") return pfx + "attn_conv_base";
+    if (field == "attention_conv.kernel_projection.weight") return pfx + "attn_conv_proj.weight";
+    if (field == "mlp_conv.base_kernel") return pfx + "ffn_conv_base";
+    if (field == "mlp_conv.kernel_projection.weight") return pfx + "ffn_conv_proj.weight";
+    return std::nullopt;
+}
+
+}  // namespace
+
+const checkpoint::TensorInfo* find_tensor(const checkpoint::Bundle& bundle, std::string_view name) {
+    if (const auto* t = bundle.find(name)) return t;
+    const std::string prefixed = std::string("model.") + std::string(name);
+    if (const auto* t = bundle.find(prefixed)) return t;
+    if (name == "fc.weight") {
+        if (const auto* t = bundle.find("encoder.fc.weight")) return t;
+    } else if (name == "hidden_norm.weight") {
+        if (const auto* t = bundle.find("encoder.output_norm_enc.weight")) return t;
+    }
+    if (const auto gname = gguf_name_for_logical(name); gname.has_value()) {
+        if (const auto* t = bundle.find(*gname)) return t;
+    }
+    return nullptr;
+}
+
+const checkpoint::TensorInfo& require_tensor(const checkpoint::Bundle& bundle,
+                                             std::string_view name) {
+    if (const auto* t = find_tensor(bundle, name)) return *t;
+    throw std::runtime_error("dflash2: missing required tensor " + std::string(name));
+}
+
+void check_tensor_shape(const checkpoint::TensorInfo& info, std::initializer_list<int64_t> want) {
+    const std::span<const int64_t> shape = model::effective_tensor_shape(info, want.size());
+    SEPPIA_CHECK(shape.size() == want.size(),
+                 "dflash2: tensor rank mismatch for " + info.name);
+    SEPPIA_CHECK(model::tensor_shape_matches(info, want),
+                 "dflash2: tensor shape mismatch for " + info.name);
+}
+
+void read_tensor_bf16_into(const checkpoint::Bundle& bundle, const checkpoint::TensorInfo& t,
+                           uint16_t* dst, std::size_t expect_elems) {
+    SEPPIA_CHECK(dst != nullptr || expect_elems == 0, "dflash2: null bf16 destination");
+    const std::vector<float> vals = model::read_tensor_f32(bundle, t);
+    SEPPIA_CHECK(vals.size() == expect_elems, "dflash2: float element count mismatch");
+    for (std::size_t i = 0; i < vals.size(); ++i) dst[i] = f32_to_bf16(vals[i]);
 }
 
 }

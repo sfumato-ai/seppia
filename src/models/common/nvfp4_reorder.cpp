@@ -1008,4 +1008,128 @@ void dequant_nvfp4_native_row_f32(const uint8_t* codes, const uint8_t* scales, i
     }
 }
 
+namespace {
+
+constexpr bool is_scalar_fp8_storage(weights::Storage type) noexcept {
+    return type == weights::Storage::fp8_e4m3 || type == weights::Storage::fp8_e5m2 ||
+           type == weights::Storage::fp8_e8m0;
+}
+
+constexpr bool supports_dequant_row_f32(weights::Storage type) noexcept {
+    switch (type) {
+        case weights::Storage::q4_0:
+        case weights::Storage::q4_1:
+        case weights::Storage::q5_0:
+        case weights::Storage::q5_1:
+        case weights::Storage::q8_0:
+        case weights::Storage::q2_0:
+        case weights::Storage::q2_k:
+        case weights::Storage::q3_k:
+        case weights::Storage::q4_k:
+        case weights::Storage::q5_k:
+        case weights::Storage::q6_k:
+        case weights::Storage::iq1_s:
+        case weights::Storage::iq1_m:
+        case weights::Storage::iq2_xxs:
+        case weights::Storage::iq2_xs:
+        case weights::Storage::iq2_s:
+        case weights::Storage::iq3_xxs:
+        case weights::Storage::iq3_s:
+        case weights::Storage::iq4_nl:
+        case weights::Storage::iq4_xs:
+        case weights::Storage::mxfp4:
+        case weights::Storage::nvfp4_ggml:
+        case weights::Storage::mxfp8_ggml:
+            return true;
+        default:
+            return false;
+    }
+}
+
+}  // namespace
+
+std::vector<float> read_tensor_f32(const checkpoint::Bundle& bundle,
+                                   const checkpoint::TensorInfo& info,
+                                   float global_scale) {
+    if (weights::is_float_storage(info.storage) ||
+        (info.source_container == weights::Container::safetensors &&
+         is_scalar_fp8_storage(info.storage))) {
+        return bundle.read_f32(info.name);
+    }
+
+    if (is_scalar_fp8_storage(info.storage)) {
+        std::size_t numel = 1;
+        for (int64_t dim : info.shape) {
+            if (dim <= 0 ||
+                numel > std::numeric_limits<std::size_t>::max() / static_cast<std::size_t>(dim)) {
+                throw std::runtime_error("read_tensor_f32: invalid shape for " + info.name);
+            }
+            numel *= static_cast<std::size_t>(dim);
+        }
+        std::vector<std::byte> owned;
+        const std::byte* src = info.data;
+        if (src == nullptr && info.bytes > 0) {
+            owned.resize(info.bytes);
+            bundle.read_bytes(info.name, owned.data(), owned.size());
+            src = owned.data();
+        }
+        return seppia::decode_scalar_f32(info.storage, src, info.bytes, numel,
+                                         "read_tensor_f32: " + info.name, true);
+    }
+
+    if (!supports_dequant_row_f32(info.storage)) {
+        throw std::runtime_error("read_tensor_f32: unsupported storage for " + info.name);
+    }
+    if (info.shape.empty()) {
+        throw std::runtime_error("read_tensor_f32: quantized tensor has empty shape: " + info.name);
+    }
+    const bool is_gguf = (info.source_container == weights::Container::gguf);
+    const int64_t raw_cols = is_gguf ? info.shape.front() : info.shape.back();
+    if (raw_cols <= 0 || raw_cols > std::numeric_limits<int>::max()) {
+        throw std::runtime_error("read_tensor_f32: invalid quantized row width for " + info.name);
+    }
+    const std::size_t cols = static_cast<std::size_t>(raw_cols);
+    std::size_t rows = 1;
+    const std::size_t dim_begin = is_gguf ? 1u : 0u;
+    const std::size_t dim_end = is_gguf ? info.shape.size() : (info.shape.size() - 1u);
+    for (std::size_t d = dim_begin; d < dim_end; ++d) {
+        const int64_t dim = info.shape[d];
+        if (dim <= 0 ||
+            rows > std::numeric_limits<std::size_t>::max() / static_cast<std::size_t>(dim)) {
+            throw std::runtime_error("read_tensor_f32: invalid quantized row count for " + info.name);
+        }
+        rows *= static_cast<std::size_t>(dim);
+    }
+    const auto row_bytes = weights::storage_bytes(info.storage, cols, 1);
+    const auto total_bytes = weights::storage_bytes(info.storage, cols, rows);
+    if (!row_bytes.has_value() || !total_bytes.has_value() || info.bytes != *total_bytes) {
+        throw std::runtime_error("read_tensor_f32: quantized byte size mismatch for " + info.name);
+    }
+    if (rows > std::numeric_limits<std::size_t>::max() / cols) {
+        throw std::overflow_error("read_tensor_f32: element count overflow for " + info.name);
+    }
+
+    std::vector<std::byte> owned;
+    const std::byte* src = info.data;
+    if (src == nullptr && info.bytes > 0) {
+        owned.resize(info.bytes);
+        bundle.read_bytes(info.name, owned.data(), owned.size());
+        src = owned.data();
+    }
+
+    std::vector<float> out(rows * cols);
+    const int cols_i = static_cast<int>(cols);
+    for (std::size_t r = 0; r < rows; ++r) {
+        dequant_row_f32(info.storage, src + r * *row_bytes, cols_i, out.data() + r * cols,
+                        global_scale);
+    }
+    return out;
+}
+
+std::vector<float> read_tensor_f32(const checkpoint::Bundle& bundle,
+                                   std::string_view name,
+                                   float global_scale) {
+    return read_tensor_f32(bundle, bundle.require(name), global_scale);
+}
+
 }  // namespace seppia::model
