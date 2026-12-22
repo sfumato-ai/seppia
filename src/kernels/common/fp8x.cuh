@@ -46,7 +46,28 @@ __device__ __forceinline__ uint32_t f16x2_e4m3_to_bf16x2(uint32_t h) {
 }
 
 __device__ __forceinline__ uint32_t e4m3x2_to_bf16x2_sw(uint32_t u) {
-    return f16x2_e4m3_to_bf16x2(e4m3x2_to_f16x2_sw(u));
+    // Bit-places E4M3 into BF16 (2^-120 scaled, subnormals preserved), scales by 2^120 (+ -0.0),
+    // and maps 0x7F/0xFF (|r| = 0x43F0 > 0x43E0 as FP16x2) to BF16 qNaN (0x7FFF/0xFFFF).
+    uint32_t r;
+    asm("{\n\t"
+        ".reg .b32 w, c0, c1;\n\t"
+        "prmt.b32 w, %1, 0, 0x1404;\n\t"
+        "and.b32 %0, w, 0x7F007F00;\n\t"
+        "shr.u32 %0, %0, 4;\n\t"
+        "and.b32 w, w, 0x80008000;\n\t"
+        "or.b32 %0, %0, w;\n\t"
+        "mov.b32 c0, 0x7B807B80;\n\t"
+        "mov.b32 c1, 0x80008000;\n\t"
+        "fma.rn.bf16x2 %0, %0, c0, c1;\n\t"
+        "and.b32 w, %0, 0x7FFF7FFF;\n\t"
+        "mov.b32 c0, 0x43E043E0;\n\t"
+        "set.gt.u32.f16x2 w, w, c0;\n\t"
+        "and.b32 w, w, 0x7FFF7FFF;\n\t"
+        "or.b32 %0, %0, w;\n\t"
+        "}"
+        : "=&r"(r)
+        : "r"(u));
+    return r;
 }
 
 __device__ __forceinline__ uint32_t e4m3x2_to_bf16x2(uint32_t u) {
@@ -54,7 +75,8 @@ __device__ __forceinline__ uint32_t e4m3x2_to_bf16x2(uint32_t u) {
     uint32_t r;
     asm("cvt.rn.bf16x2.e4m3x2 %0, %1;" : "=r"(r) : "h"(static_cast<unsigned short>(u)));
     return r;
-#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+    // Plain sm_120 fallback keeps 72-reg moe_down_16_4wred_kernel at 0 spills.
     return f16x2_e4m3_to_bf16x2(e4m3x2_to_f16x2(u));
 #else
     return e4m3x2_to_bf16x2_sw(u);
