@@ -36,7 +36,6 @@ struct SpillRingArgs {
     MoeBell* bell_dev = nullptr;
     int32_t* ids_host_dev = nullptr;
     float* x_host_dev = nullptr;
-    bool ring_cpu = true;
 };
 static_assert(std::is_trivially_copyable_v<SpillRingArgs>);
 

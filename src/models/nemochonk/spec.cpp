@@ -693,7 +693,7 @@ SpecStats NemochonkRuntime::run_spec_decode(
             if (!is_tree) {
                 round_gdp_commit = {};
                 for (int j = 0; j < std::min(committed, k_max_wide_verify_m); ++j) {
-                    round_gdp_commit.path[j] = static_cast<int8_t>(j);
+                    round_gdp_commit.path[j] = static_cast<int16_t>(j);
                 }
             }
             round_gdp_commit.count =

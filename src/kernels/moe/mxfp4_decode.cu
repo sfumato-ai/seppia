@@ -35,16 +35,6 @@ __device__ __forceinline__ uint32_t e2m1x4_to_s8x4_doubled(uint32_t nib4) {
     return __byte_perm(pos, neg, 0x3210u | ((nib4 & 0x8888u) >> 1));
 }
 
-__device__ __forceinline__ uint16_t pdl_load_gpu_relaxed_u16(const uint16_t* ptr) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
-    uint16_t v = 0;
-    asm volatile("ld.relaxed.gpu.global.u16 %0, [%1];" : "=h"(v) : "l"(ptr));
-    return v;
-#else
-    return *ptr;
-#endif
-}
-
 __device__ __forceinline__ uint32_t mask_any(const uint32_t (&m)[k_mask_words]) {
     uint32_t acc = 0u;
 #pragma unroll
@@ -1259,39 +1249,25 @@ void launch_mxfp4_down_sparse_col(const uint16_t* act_bf16, int m, const int32_t
         }
     }
     const dim3 grid(static_cast<unsigned>(n_dtiles), static_cast<unsigned>(split_u));
-    auto dispatch_split = [&](auto max_m_c) {
+    auto launch_multi = [&](auto split_c, auto max_m_c) {
+        constexpr int k_su = std::decay_t<decltype(split_c)>::value;
         constexpr int k_mm = std::decay_t<decltype(max_m_c)>::value;
-        if (split_u == 16) {
-            CUDA_CHECK(pdl_launch(mxfp4_down_sparse_col_multi_kernel<16, k_mm>, grid, dim3(256), 0,
-                                  stream, policy.pdl, act_bf16, idx, wts, w_ptr, m, shape.hidden,
-                                  shape.inter, shape.top_k, out_f32, sp_buf, sp_cnt));
-        } else if (split_u == 8) {
-            CUDA_CHECK(pdl_launch(mxfp4_down_sparse_col_multi_kernel<8, k_mm>, grid, dim3(256), 0,
-                                  stream, policy.pdl, act_bf16, idx, wts, w_ptr, m, shape.hidden,
-                                  shape.inter, shape.top_k, out_f32, sp_buf, sp_cnt));
-        } else if (split_u == 4) {
-            CUDA_CHECK(pdl_launch(mxfp4_down_sparse_col_multi_kernel<4, k_mm>, grid, dim3(256), 0,
-                                  stream, policy.pdl, act_bf16, idx, wts, w_ptr, m, shape.hidden,
-                                  shape.inter, shape.top_k, out_f32, sp_buf, sp_cnt));
-        } else if (split_u == 2) {
-            CUDA_CHECK(pdl_launch(mxfp4_down_sparse_col_multi_kernel<2, k_mm>, grid, dim3(256), 0,
-                                  stream, policy.pdl, act_bf16, idx, wts, w_ptr, m, shape.hidden,
-                                  shape.inter, shape.top_k, out_f32, sp_buf, sp_cnt));
-        } else {
-            CUDA_CHECK(pdl_launch(mxfp4_down_sparse_col_multi_kernel<1, k_mm>, grid, dim3(256), 0,
-                                  stream, policy.pdl, act_bf16, idx, wts, w_ptr, m, shape.hidden,
-                                  shape.inter, shape.top_k, out_f32, nullptr, nullptr));
-        }
+        CUDA_CHECK(pdl_launch(mxfp4_down_sparse_col_multi_kernel<k_su, k_mm>, grid, dim3(256), 0,
+                              stream, policy.pdl, act_bf16, idx, wts, w_ptr, m, shape.hidden,
+                              shape.inter, shape.top_k, out_f32, k_su > 1 ? sp_buf : nullptr,
+                              k_su > 1 ? sp_cnt : nullptr));
     };
-    if (m <= 4) {
-        dispatch_split(std::integral_constant<int, 4>{});
-    } else if (m <= 8) {
-        dispatch_split(std::integral_constant<int, 8>{});
-    } else if (m <= 16) {
-        dispatch_split(std::integral_constant<int, 16>{});
-    } else {
-        dispatch_split(std::integral_constant<int, 32>{});
-    }
+    auto dispatch_m = [&](auto split_c) {
+        if (m <= 4) launch_multi(split_c, std::integral_constant<int, 4>{});
+        else if (m <= 8) launch_multi(split_c, std::integral_constant<int, 8>{});
+        else if (m <= 16) launch_multi(split_c, std::integral_constant<int, 16>{});
+        else launch_multi(split_c, std::integral_constant<int, 32>{});
+    };
+    if (split_u == 16) dispatch_m(std::integral_constant<int, 16>{});
+    else if (split_u == 8) dispatch_m(std::integral_constant<int, 8>{});
+    else if (split_u == 4) dispatch_m(std::integral_constant<int, 4>{});
+    else if (split_u == 2) dispatch_m(std::integral_constant<int, 2>{});
+    else dispatch_m(std::integral_constant<int, 1>{});
 }
 
 int pick_mxfp4_down_split_u(int m, int n_tiles, int top_k, int sms, bool ws_ready) noexcept {

@@ -143,7 +143,7 @@ class MtpDrafter final : public draft::Drafter {
                           int32_t* argmax_out, bool use_pruned_argmax,
                           const weights::Dense* lm_head_override = nullptr,
                           int dsa_horizon_blocks = 0, float* max_prob_out = nullptr,
-                          int32_t slot_id = 0, int pruned_vocab_limit = 0);
+                          int32_t slot_id = 0);
 
   private:
     struct HostStepSlot {

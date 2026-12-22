@@ -355,6 +355,16 @@ struct PrefetchJoinGuard {
     PrefetchJoinGuard& operator=(const PrefetchJoinGuard&) = delete;
 };
 
+struct LatentMoeFork {
+    nn::Tensor<int32_t> idx_raw{};
+    nn::Tensor<int32_t> idx_remap{};
+    nn::Tensor<float> wts{};
+    nn::Tensor<__nv_bfloat16> x_lat{};
+    nn::Tensor<float> lat_out_f32{};
+    std::optional<PrefetchJoinGuard> join_guard;
+    bool use_remapped_idx = false;
+};
+
 struct State {
     kv::Format kv_fmt = kv::Format::fp8;
     int max_ctx = 0;
@@ -655,21 +665,19 @@ class NemochonkRuntime final : public ModelRuntime {
 
     void stage_step_in(Stream s);
 
+    void fork_latent_moe(nn::Ctx& c, const LatentMoeWeights& moe_w,
+                         nn::Tensor<const __nv_bfloat16> x_routed, int rows, bool is_prefill,
+                         LatentMoeFork& out);
+
     void run_latent_moe_exec(nn::Ctx& c, const LatentMoeWeights& moe_w,
                              nn::Tensor<const __nv_bfloat16> x_shared,
                              nn::Tensor<const __nv_bfloat16> x_routed,
                              nn::Tensor<__nv_bfloat16> shared_out,
                              nn::Tensor<__nv_bfloat16> routed_out, int rows, bool is_prefill,
-                             const int32_t* pre_idx_remapped = nullptr,
-                             const float* pre_wts = nullptr,
-                             PrefetchJoinGuard* prefetch_guard = nullptr,
+                             LatentMoeFork* pre = nullptr,
                              const kernels::dense::Q8Scratch* x_shared_q8 = nullptr,
-                             const int32_t* pre_idx_raw = nullptr,
-                             const __nv_bfloat16* pre_x_lat = nullptr,
                              const void* next_dense_weight = nullptr,
-                             std::size_t next_dense_bytes = 0,
-                             float* pre_lat_out_f32 = nullptr,
-                             PrefetchJoinGuard* moe_side_guard = nullptr);
+                             std::size_t next_dense_bytes = 0);
 
   private:
     void allocate_state_core(int max_ctx_tokens, int max_slots, int reserved_kv_pages,

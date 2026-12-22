@@ -1488,7 +1488,6 @@ void SpillMoe::record_layer_ring(int layer_index, int rows, const int32_t* ids_d
     args.bell_dev = impl.bell_dev();
     args.ids_host_dev = impl.ids_dev_ptr();
     args.x_host_dev = impl.x_dev_ptr();
-    args.ring_cpu = lr.desc.ring_cpu;
     kernels::moe::launch_spill_ring(args, moe_stream, enable_pdl);
 }
 
@@ -1501,7 +1500,6 @@ void SpillMoe::record_layer_merge(int layer_index, int rows, const int32_t* ids_
     SEPPIA_CHECK(layer_index >= 0 && static_cast<std::size_t>(layer_index) < impl.layers.size(),
                  "SpillMoe::record_layer_merge: layer_index out of range");
     Impl::LayerRuntime& lr = impl.layers[static_cast<std::size_t>(layer_index)];
-    if (!lr.desc.ring_cpu) return;
 
     const std::size_t l2_cap = impl.facts.l2_bytes / 2u;
     const std::size_t prefetch_bytes =

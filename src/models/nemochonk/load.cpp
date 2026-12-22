@@ -2241,6 +2241,41 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
         spill_plan.mtp_vram_slots < m.experts && w->has_embedded_mtp && arch.mtp.is_moe) {
         const bool mtp_w2_col =
             (arch.moe_latent_dim % 128) == 0 && (arch.moe_inter_size % 32) == 0;
+        auto push_mtp_spill_desc = [&](std::shared_ptr<std::vector<std::byte>> h1,
+                                       std::shared_ptr<std::vector<std::byte>> h2,
+                                       std::size_t w1_s, std::size_t w2_s) {
+            weights::Expert mexp{};
+            mexp.w13 = h1->data();
+            mexp.w2 = h2->data();
+            mexp.w13_format = weights::ExpertFormat::mxfp4;
+            mexp.w2_format = weights::ExpertFormat::mxfp4;
+            mexp.w2_layout = mtp_w2_col ? weights::ExpertLayout::mxfp4_col_g32
+                                        : weights::ExpertLayout::row_major;
+            mexp.gate_up = weights::GateUpLayout::nongated;
+            spill_host_owners.push_back(std::move(h1));
+            spill_host_owners.push_back(std::move(h2));
+            SpillMoeLayerDesc desc{};
+            desc.layer = n_blocks;
+            desc.vram_slots = std::clamp(spill_plan.mtp_vram_slots, 1, m.experts - 1);
+            desc.slot_weight = k_mtp_moe_slot_weight;
+            desc.w13_stride_bytes = w1_s;
+            desc.w2_stride_bytes = w2_s;
+            desc.host_experts = mexp;
+            desc.is_host_unpinned = true;
+            desc.is_drafter_layer = true;
+            desc.shape = kernels::MoeShape{
+                .hidden = arch.moe_latent_dim,
+                .inter = arch.moe_inter_size,
+                .experts = m.experts,
+                .top_k = m.top_k,
+                .softcap_act = false,
+                .swiglu_limit = 0.0f,
+                .act = kernels::MoeAct::squared_relu_tanh,
+                .act_clamp = arch.act_clamp,
+            };
+            mtp_spill_idx = static_cast<int>(spill_descs.size());
+            spill_descs.push_back(desc);
+        };
         if (is_gguf) {
             const std::string mpfx = "blk." + std::to_string(n_blocks) + ".";
             const checkpoint::TensorInfo* mu = bundle.find(mpfx + "ffn_up_exps.weight");
@@ -2258,37 +2293,7 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
                         reinterpret_cast<uint8_t*>(h2->data()), m.experts, arch.moe_latent_dim,
                         arch.moe_inter_size, repack_threads);
                 }
-                weights::Expert mexp{};
-                mexp.w13 = h1->data();
-                mexp.w2 = h2->data();
-                mexp.w13_format = weights::ExpertFormat::mxfp4;
-                mexp.w2_format = weights::ExpertFormat::mxfp4;
-                mexp.w2_layout = mtp_w2_col ? weights::ExpertLayout::mxfp4_col_g32
-                                            : weights::ExpertLayout::row_major;
-                mexp.gate_up = weights::GateUpLayout::nongated;
-                spill_host_owners.push_back(std::move(h1));
-                spill_host_owners.push_back(std::move(h2));
-                SpillMoeLayerDesc desc{};
-                desc.layer = n_blocks;
-                desc.vram_slots = std::clamp(spill_plan.mtp_vram_slots, 1, m.experts - 1);
-                desc.slot_weight = k_mtp_moe_slot_weight;
-                desc.w13_stride_bytes = w1_s;
-                desc.w2_stride_bytes = w2_s;
-                desc.host_experts = mexp;
-                desc.is_host_unpinned = true;
-                desc.is_drafter_layer = true;
-                desc.shape = kernels::MoeShape{
-                    .hidden = arch.moe_latent_dim,
-                    .inter = arch.moe_inter_size,
-                    .experts = m.experts,
-                    .top_k = m.top_k,
-                    .softcap_act = false,
-                    .swiglu_limit = 0.0f,
-                    .act = kernels::MoeAct::squared_relu_tanh,
-                    .act_clamp = arch.act_clamp,
-                };
-                mtp_spill_idx = static_cast<int>(spill_descs.size());
-                spill_descs.push_back(desc);
+                push_mtp_spill_desc(std::move(h1), std::move(h2), w1_s, w2_s);
             }
         } else if (ctx.find_canonical("mtp.blk.0.experts.0.w1.weight") != nullptr) {
             const std::size_t w1_tot = st_w1_exp_bytes * static_cast<std::size_t>(m.experts);
@@ -2334,37 +2339,7 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
                     }
                 }
             });
-            weights::Expert mexp{};
-            mexp.w13 = h1->data();
-            mexp.w2 = h2->data();
-            mexp.w13_format = weights::ExpertFormat::mxfp4;
-            mexp.w2_format = weights::ExpertFormat::mxfp4;
-            mexp.w2_layout = mtp_w2_col ? weights::ExpertLayout::mxfp4_col_g32
-                                        : weights::ExpertLayout::row_major;
-            mexp.gate_up = weights::GateUpLayout::nongated;
-            spill_host_owners.push_back(std::move(h1));
-            spill_host_owners.push_back(std::move(h2));
-            SpillMoeLayerDesc desc{};
-            desc.layer = n_blocks;
-            desc.vram_slots = std::clamp(spill_plan.mtp_vram_slots, 1, m.experts - 1);
-            desc.slot_weight = k_mtp_moe_slot_weight;
-            desc.w13_stride_bytes = st_w1_exp_bytes;
-            desc.w2_stride_bytes = st_w2_exp_bytes;
-            desc.host_experts = mexp;
-            desc.is_host_unpinned = true;
-            desc.is_drafter_layer = true;
-            desc.shape = kernels::MoeShape{
-                .hidden = arch.moe_latent_dim,
-                .inter = arch.moe_inter_size,
-                .experts = m.experts,
-                .top_k = m.top_k,
-                .softcap_act = false,
-                .swiglu_limit = 0.0f,
-                .act = kernels::MoeAct::squared_relu_tanh,
-                .act_clamp = arch.act_clamp,
-            };
-            mtp_spill_idx = static_cast<int>(spill_descs.size());
-            spill_descs.push_back(desc);
+            push_mtp_spill_desc(std::move(h1), std::move(h2), st_w1_exp_bytes, st_w2_exp_bytes);
         }
     }
 

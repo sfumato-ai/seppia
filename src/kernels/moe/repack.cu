@@ -170,10 +170,14 @@ void repack_mxfp4_col_g32_inplace(void* data, int experts, int rows, int cols,
     }
 
     cuda::DeviceBuffer scratch;
-    try {
-        scratch = cuda::DeviceBuffer(static_cast<std::size_t>(batch) * exp_bytes);
-    } catch (...) {
-        batch = 1;
+    if (batch > 1) {
+        try {
+            scratch = cuda::DeviceBuffer(static_cast<std::size_t>(batch) * exp_bytes);
+        } catch (...) {
+            batch = 1;
+            scratch = cuda::DeviceBuffer(exp_bytes);
+        }
+    } else {
         scratch = cuda::DeviceBuffer(exp_bytes);
     }
 

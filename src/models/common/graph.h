@@ -148,30 +148,6 @@ struct GraphCache {
         entries.clear();
         cuda::trim_graph_mem_pool();
     }
-
-    template <class Pred>
-    std::size_t evict_where(Pred&& pred, Stream stream = nullptr) noexcept {
-        std::size_t evicted = 0;
-        bool synced = false;
-        for (auto it = entries.begin(); it != entries.end();) {
-            if (pred(it->key)) {
-                if (!synced && stream != nullptr) {
-                    cuda::drain_teardown(stream);
-                    synced = true;
-                }
-                if (it->exec) {
-                    cudaGraphExecDestroy(it->exec);
-                    it->exec = nullptr;
-                }
-                it = entries.erase(it);
-                ++evicted;
-            } else {
-                ++it;
-            }
-        }
-        if (evicted > 0) cuda::trim_graph_mem_pool();
-        return evicted;
-    }
 };
 
 namespace detail {
