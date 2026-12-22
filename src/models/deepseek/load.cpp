@@ -264,6 +264,17 @@ std::optional<lora::Alias> resolve_deepseek_lora_alias(const void* ctx, std::str
     return std::nullopt;
 }
 
+void fold_deepseek_lora_bf16(DeepSeekLoraCtx& lora_ctx, std::string_view key, void* wbf_ptr,
+                             int rows, int cols, Stream stream) {
+    const std::size_t fbytes = lora::factor_bytes(*lora_ctx.stack, lora::Apply::fold, key);
+    cuda::DeviceBuffer fbuf(std::max<std::size_t>(fbytes, 256));
+    const auto factors =
+        lora::read_factors(*lora_ctx.stack, lora::Apply::fold, key, fbuf.data(), stream);
+    lora::fold_bf16(wbf_ptr, rows, cols, factors, stream);
+    cuda::sync_setup(stream);
+    lora_ctx.applied.insert(std::string(lora::strip_prefixes(key)));
+}
+
 weights::Dense load_dense(LoadedWeights& out, const checkpoint::Bundle& b, const TensorSlot& slot,
                           int rows, int cols, Stream stream, bool allow_missing = false,
                           bool allow_nvfp4_swizzle = false, bool try_narrow_fp8 = false,
@@ -320,14 +331,8 @@ weights::Dense load_dense(LoadedWeights& out, const checkpoint::Bundle& b, const
         d.data = alloc_and_upload(out, bf.data(), n * sizeof(uint16_t), stream);
         d.format = weights::DenseFormat::bf16;
         if (has_lora) {
-            const std::size_t fbytes =
-                lora::factor_bytes(*lora_ctx->stack, lora::Apply::fold, slot.weight);
-            cuda::DeviceBuffer fbuf(std::max<std::size_t>(fbytes, 256));
-            const auto factors = lora::read_factors(*lora_ctx->stack, lora::Apply::fold,
-                                                    slot.weight, fbuf.data(), stream);
-            lora::fold_bf16(const_cast<void*>(d.data), rows, cols, factors, stream);
-            cuda::sync_setup(stream);
-            lora_ctx->applied.insert(std::string(lora::strip_prefixes(slot.weight)));
+            fold_deepseek_lora_bf16(*lora_ctx, slot.weight, const_cast<void*>(d.data), rows, cols,
+                                    stream);
         }
         return d;
     }
@@ -378,14 +383,7 @@ weights::Dense load_dense(LoadedWeights& out, const checkpoint::Bundle& b, const
             wbf_ptr = out.gpu_bufs.back().data();
             kernels::dense::dequant_rows(d, wbf_ptr, stream);
         }
-        const std::size_t fbytes =
-            lora::factor_bytes(*lora_ctx->stack, lora::Apply::fold, slot.weight);
-        cuda::DeviceBuffer fbuf(std::max<std::size_t>(fbytes, 256));
-        const auto factors =
-            lora::read_factors(*lora_ctx->stack, lora::Apply::fold, slot.weight, fbuf.data(), stream);
-        lora::fold_bf16(wbf_ptr, rows, cols, factors, stream);
-        cuda::sync_setup(stream);
-        lora_ctx->applied.insert(std::string(lora::strip_prefixes(slot.weight)));
+        fold_deepseek_lora_bf16(*lora_ctx, slot.weight, wbf_ptr, rows, cols, stream);
         d = weights::Dense{wbf_ptr, nullptr, nullptr, nullptr, rows, cols, 0,
                            weights::DenseFormat::bf16};
     }

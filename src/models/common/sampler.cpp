@@ -847,7 +847,7 @@ SlotSampleResult Sampler::sample_single_logits(int slot_id, const float* logits_
     req.bitmask_stride_words = bitmask_stride_words;
     stage_request(req, stream);
     emit_apply_and_sample(dev_single_logits_scratch_, vocab_size_, req, stream,
-                          slot_has_modifiers(slot_id));
+                          sampling.has_modifiers && slot_has_modifiers(slot_id));
     const BatchResult br =
         download_and_commit(req, stream, dev_single_logits_scratch_, vocab_size_);
 

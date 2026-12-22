@@ -22,7 +22,9 @@ void load_expert_lora_proj(const lora::Stack& stack, std::string_view key, int e
     void* mem = alloc_dev(bytes);
     const std::vector<lora::MoeFactors> items =
         lora::read_moe_factors(stack, lora::Apply::fold, key, mem, stream, uploader);
-    SEPPIA_CHECK(items.size() <= static_cast<std::size_t>(kernels::moe::ExpertLora::k_max_adapters),
+    SEPPIA_CHECK(dst != nullptr && dst_n >= 0 &&
+                     static_cast<std::size_t>(dst_n) + items.size() <=
+                         static_cast<std::size_t>(kernels::moe::ExpertLora::k_max_adapters),
                  std::string(tag) + ": too many stacked MoE LoRA adapters on " + std::string(key));
     for (const lora::MoeFactors& mf : items) {
         SEPPIA_CHECK(mf.row_offset == 0 && mf.out_rows == expected_rows,

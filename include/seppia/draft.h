@@ -121,6 +121,7 @@ struct BatchProposeHandle {
     int32_t draft_stride_tokens = 0;
     std::array<int8_t, k_max_handle_slots> request_to_batch_idx{};
     std::array<int8_t, k_max_handle_slots> draft_counts{};
+    bool has_slot_draft_counts = false;
 };
 static_assert(std::is_trivially_copyable_v<BatchProposeHandle>);
 static_assert(!std::is_polymorphic_v<BatchProposeHandle>);

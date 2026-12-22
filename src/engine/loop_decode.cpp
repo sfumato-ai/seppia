@@ -941,6 +941,30 @@ void Loop::commit_batch_results(std::span<const std::size_t> decode_indices,
     int total_committed_tokens = 0;
 
     std::vector<int32_t> sampled_tokens_override;
+    std::vector<int32_t> slot_accepted_snapshot;
+    std::vector<models::SlotError> slot_errors_snapshot;
+    std::vector<kernels::SlotTreeCommit> slot_tree_commits_snapshot;
+    std::vector<TokenLogprob> logprobs_snapshot;
+    std::span<const int32_t> sampled_tokens_view = batch_result.sampled_tokens;
+    std::span<const int32_t> slot_accepted_view = batch_result.slot_accepted_tokens;
+    std::span<const models::SlotError> slot_errors_view = batch_result.slot_errors;
+    std::span<const kernels::SlotTreeCommit> slot_tree_commits_view =
+        batch_result.slot_tree_commits;
+    std::span<const TokenLogprob> logprobs_view = batch_result.logprobs;
+    auto snapshot_batch_views = [&]() {
+        if (!sampled_tokens_override.empty()) return;
+        sampled_tokens_override.assign(sampled_tokens_view.begin(), sampled_tokens_view.end());
+        slot_accepted_snapshot.assign(slot_accepted_view.begin(), slot_accepted_view.end());
+        slot_errors_snapshot.assign(slot_errors_view.begin(), slot_errors_view.end());
+        slot_tree_commits_snapshot.assign(slot_tree_commits_view.begin(),
+                                          slot_tree_commits_view.end());
+        logprobs_snapshot.assign(logprobs_view.begin(), logprobs_view.end());
+        sampled_tokens_view = sampled_tokens_override;
+        slot_accepted_view = slot_accepted_snapshot;
+        slot_errors_view = slot_errors_snapshot;
+        slot_tree_commits_view = slot_tree_commits_snapshot;
+        logprobs_view = logprobs_snapshot;
+    };
     std::vector<uint32_t> bonus_bitmask_words;
 
     for (int decode_index = 0; decode_index < active_decode_count; ++decode_index) {
@@ -952,8 +976,7 @@ void Loop::commit_batch_results(std::span<const std::size_t> decode_indices,
         emit.slot_id = active_req.slot_id;
 
         const models::SlotError slot_error =
-            didx < batch_result.slot_errors.size() ? batch_result.slot_errors[didx]
-                                                   : models::SlotError::none;
+            didx < slot_errors_view.size() ? slot_errors_view[didx] : models::SlotError::none;
         if (slot_error == models::SlotError::invalid_logits) {
             emit.keep_going = false;
             emit.error = std::make_exception_ptr(std::runtime_error("invalid_logits"));
@@ -962,24 +985,20 @@ void Loop::commit_batch_results(std::span<const std::size_t> decode_indices,
         }
         const int row_offset = slot_inputs[didx].offset_rows;
         const int raw_accepted_tokens =
-            didx < batch_result.slot_accepted_tokens.size()
-                ? batch_result.slot_accepted_tokens[didx]
-                : 1;
+            didx < slot_accepted_view.size() ? slot_accepted_view[didx] : 1;
         const int accepted_tokens =
             std::clamp(raw_accepted_tokens, 0, 1 + slot_inputs[didx].draft_tokens);
 
         const int start_pos_tokens = active_req.seq_tokens;
         std::span<const int32_t> token_slice{};
         if (accepted_tokens > 0 &&
-            static_cast<std::size_t>(row_offset + accepted_tokens) <=
-                batch_result.sampled_tokens.size()) {
-            token_slice = batch_result.sampled_tokens.subspan(
-                static_cast<std::size_t>(row_offset), static_cast<std::size_t>(accepted_tokens));
+            static_cast<std::size_t>(row_offset + accepted_tokens) <= sampled_tokens_view.size()) {
+            token_slice = sampled_tokens_view.subspan(static_cast<std::size_t>(row_offset),
+                                                      static_cast<std::size_t>(accepted_tokens));
         }
         std::span<const TokenLogprob> logprob_slice{};
-        if (models::wants_logprobs(active_req.req->sampling) &&
-            didx < batch_result.logprobs.size()) {
-            logprob_slice = batch_result.logprobs.subspan(didx, 1);
+        if (models::wants_logprobs(active_req.req->sampling) && didx < logprobs_view.size()) {
+            logprob_slice = logprobs_view.subspan(didx, 1);
         }
 
         try {
@@ -997,19 +1016,15 @@ void Loop::commit_batch_results(std::span<const std::size_t> decode_indices,
             batch_result.logits_dev != nullptr && batch_result.logits_row_stride_elems > 0 &&
             active_req.req->sampling.constraint != nullptr &&
             active_req.req->sampling.constraint->is_active() && bitmask_words > 0) {
+            snapshot_batch_views();
             TokenConstraint* const constraint = active_req.req->sampling.constraint.get();
             bonus_bitmask_words.assign(static_cast<std::size_t>(bitmask_stride_words), 0xFFFFFFFFu);
             const bool masked =
                 constraint->fill_bitmask(bonus_bitmask_words.data(), bitmask_words);
-            if (active_req.req->sampling.has_penalties()) {
-                const std::vector<int32_t> pen_hist = plan::resume_penalties(
-                    active_req.req->prompt_ids, active_req.req->committed_gen,
-                    active_req.req->sampling.repeat_last_n);
-                runtime_.set_slot_modifiers(active_req.slot_id, active_req.req->sampling, pen_hist);
-            }
             models::SlotSampling bonus_sampling = build_slot_sampling(active_req, false);
             bonus_sampling.rng_counter += static_cast<uint64_t>(committed_tokens);
             bonus_sampling.has_bitmask = masked;
+            bonus_sampling.has_modifiers = false;
             const models::SlotSampleResult resampled = runtime_.sample_logits_row(
                 active_req.slot_id, batch_result.logits_dev, batch_result.logits_row_stride_elems,
                 row_offset + committed_tokens, bonus_sampling,
@@ -1024,12 +1039,15 @@ void Loop::commit_batch_results(std::span<const std::size_t> decode_indices,
                     if (!bonus_out.empty()) {
                         emit.tokens.push_back(bonus_out[0]);
                         committed_tokens = active_req.seq_tokens - start_pos_tokens;
-                        if (sampled_tokens_override.empty()) {
-                            sampled_tokens_override.assign(batch_result.sampled_tokens.begin(),
-                                                           batch_result.sampled_tokens.end());
-                        }
                         sampled_tokens_override[static_cast<std::size_t>(
                             row_offset + committed_tokens - 1)] = bonus_out[0];
+                        if (active_req.req->sampling.has_penalties()) {
+                            const std::vector<int32_t> pen_hist = plan::resume_penalties(
+                                active_req.req->prompt_ids, active_req.req->committed_gen,
+                                active_req.req->sampling.repeat_last_n);
+                            runtime_.set_slot_modifiers(active_req.slot_id,
+                                                        active_req.req->sampling, pen_hist);
+                        }
                     }
                 } catch (...) {
                     emit.keep_going = false;
@@ -1089,11 +1107,10 @@ void Loop::commit_batch_results(std::span<const std::size_t> decode_indices,
             (emit.keep_going || committed_tokens == accepted_tokens)) {
             draft::ObserveSlot obs{active_req.slot_id, start_pos_tokens, row_offset,
                                    committed_tokens};
-            if (didx < batch_result.slot_tree_commits.size() &&
-                batch_result.slot_tree_commits[didx].count > 0) {
+            if (didx < slot_tree_commits_view.size() && slot_tree_commits_view[didx].count > 0) {
                 obs.has_tree_path = true;
                 for (int j = 0; j < kernels::k_max_tree_nodes; ++j) {
-                    obs.tree_path[j] = batch_result.slot_tree_commits[didx].path[j];
+                    obs.tree_path[j] = slot_tree_commits_view[didx].path[j];
                 }
             }
             observed_slots.push_back(obs);
@@ -1135,10 +1152,7 @@ void Loop::commit_batch_results(std::span<const std::size_t> decode_indices,
     }
 
     if (drafter_ != nullptr && !observed_slots.empty()) {
-        const std::span<const int32_t> observed_tokens =
-            sampled_tokens_override.empty() ? batch_result.sampled_tokens
-                                            : std::span<const int32_t>(sampled_tokens_override);
-        drafter_->observe_slots(observed_slots, observed_tokens,
+        drafter_->observe_slots(observed_slots, sampled_tokens_view,
                                 batch_result.verified_taps_bf16_dev,
                                 batch_result.tap_row_stride_elems, runtime_.stream());
     }
@@ -1788,8 +1802,7 @@ void Loop::step_batched_decode() {
                     const ActiveReq& active_req = *active_[decode_indices[didx]];
                     const int bidx = matched_batch_idx[didx];
                     const int handle_slot_drafts =
-                        (bidx < draft::k_max_handle_slots &&
-                         pending.handle.draft_counts[static_cast<std::size_t>(bidx)] > 0)
+                        (pending.handle.has_slot_draft_counts && bidx < draft::k_max_handle_slots)
                             ? static_cast<int>(
                                   pending.handle.draft_counts[static_cast<std::size_t>(bidx)])
                             : pending.handle.max_draft_tokens;

@@ -92,7 +92,7 @@ SpecStats Runtime::run_spec_decode(const float* first_logits_dev, int start_pos,
     modifier.commit(std::span<const int32_t>(&first_tok, 1), s);
     stats.generated_tokens = 1;
 
-    if (!on_tokens(std::span<const int32_t>(&first_tok, 1))) {
+    if (on_tokens && !on_tokens(std::span<const int32_t>(&first_tok, 1))) {
         stats.finish = FinishReason::cancelled;
         return stats;
     }
@@ -207,8 +207,8 @@ SpecStats Runtime::run_spec_decode(const float* first_logits_dev, int start_pos,
         const bool tree_hw_ready = eval_tree_hw_ready(tree_hw_cfg, gate, rem_ctx);
 
         if (!forced_mode && gate.has_pending_forced) {
-            const std::span<const int32_t> pending = constraint->pending_forced_tokens();
-            const int take = std::min({static_cast<int>(pending.size()), rem_gen, rem_ctx});
+            const int take = std::min(
+                {static_cast<int>(constraint->pending_forced_tokens().size()), rem_gen, rem_ctx});
             if (take > 0) {
                 if (hook != nullptr && hook->before_round && !hook->before_round(pos, take)) {
                     stats.drafter_synced = false;
@@ -216,29 +216,14 @@ SpecStats Runtime::run_spec_decode(const float* first_logits_dev, int start_pos,
                     break;
                 }
                 flush_pending_swa_if_needed(s);
-                std::vector<int32_t> forced_emitted;
-                forced_emitted.reserve(static_cast<std::size_t>(take));
-                bool hit_stop_f = false;
-                for (int i = 0; i < take; ++i) {
-                    const int32_t ft = pending[static_cast<std::size_t>(i)];
-                    constraint->accept(ft);
-                    constraint->commit();
-                    forced_emitted.push_back(ft);
-                    if (is_stop_token(ft, stop_ids)) {
-                        hit_stop_f = true;
-                        break;
-                    }
-                }
-                const int n_f = static_cast<int>(forced_emitted.size());
-                std::vector<int32_t> feed;
-                feed.reserve(static_cast<std::size_t>(n_f));
-                feed.push_back(anchor);
-                for (int i = 0; i + 1 < n_f; ++i) feed.push_back(forced_emitted[i]);
+                const PendingForcedStep pf =
+                    take_pending_forced_tokens(constraint, anchor, rem_gen, rem_ctx, stop_ids);
+                const int n_f = static_cast<int>(pf.emitted.size());
                 std::span<const int32_t> pages0{};
                 if (st.batch_pool_initialized && !st.host_slot_pages.empty()) {
                     pages0 = st.host_slot_pages[0];
                 }
-                (void)prefill(PrefillRequest{.tokens = feed,
+                (void)prefill(PrefillRequest{.tokens = pf.feed,
                                              .start_pos = pos,
                                              .record_taps = drafter.has_taps(),
                                              .cancel = cancel,
@@ -250,19 +235,19 @@ SpecStats Runtime::run_spec_decode(const float* first_logits_dev, int start_pos,
                 have_pending_prop = false;
                 pending_tree_nodes = 0;
                 drafter_in_sync = true;
-                modifier.commit(forced_emitted, s);
+                modifier.commit(pf.emitted, s);
                 pos += n_f;
                 st.cur_pos = pos;
                 if (!st.host_slot_pos.empty()) st.host_slot_pos[0] = pos;
-                anchor = forced_emitted.back();
+                anchor = pf.emitted.back();
                 stats.generated_tokens += n_f;
                 ++stats.rounds;
-                if (!on_tokens(forced_emitted)) {
+                if (on_tokens && !on_tokens(pf.emitted)) {
                     stats.drafter_synced = false;
                     stats.finish = FinishReason::cancelled;
                     break;
                 }
-                if (hit_stop_f) {
+                if (pf.hit_stop) {
                     stats.finish = FinishReason::stop;
                     break;
                 }
@@ -274,8 +259,7 @@ SpecStats Runtime::run_spec_decode(const float* first_logits_dev, int start_pos,
                     stats.finish = FinishReason::ctx_limit;
                     break;
                 }
-                if (hook != nullptr && hook->after_round &&
-                    !hook->after_round(pos, forced_emitted)) {
+                if (hook != nullptr && hook->after_round && !hook->after_round(pos, pf.emitted)) {
                     stats.drafter_synced = false;
                     stats.finish = FinishReason::cancelled;
                     break;
@@ -765,7 +749,7 @@ SpecStats Runtime::run_spec_decode(const float* first_logits_dev, int start_pos,
         }
         stats.generated_tokens += kept;
 
-        if (!on_tokens(kept_span)) {
+        if (on_tokens && !on_tokens(kept_span)) {
             stats.drafter_synced = false;
             stats.finish = FinishReason::cancelled;
             break;

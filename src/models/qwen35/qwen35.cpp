@@ -121,7 +121,7 @@ Qwen35Runtime::Qwen35Runtime(const RuntimeConfig& cfg, edit::Plan edit_plan)
 
     if (cfg_.vision_mode != gpu::VisionMode::off) {
         std::optional<std::filesystem::path> vpath = cfg_.vision_path;
-        if (!vpath.has_value()) vpath = vision::find_vision_weights(cfg_.model_path);
+        if (!vpath.has_value() || vpath->empty()) vpath = vision::find_vision_weights(cfg_.model_path);
         if (vpath.has_value()) {
             const bool allow_resident = (cfg_.vision_mode == gpu::VisionMode::resident);
             vision_ = std::make_unique<vision::VitMergerEncoder>(
@@ -550,8 +550,6 @@ PrefillResult Qwen35Runtime::prefill(const PrefillRequest& req, draft::Drafter* 
                     mrope_thw[off + 2] = p + j % nx;
                 }
                 if (c_pos + n_im > req.start_pos && c_pos < full_len) {
-                    SEPPIA_CHECK(vision_ != nullptr,
-                                 "qwen35::prefill: prompt contains images but vision is disabled");
                     encoded_imgs.push_back(EncodedImage{
                         .begin = c_pos,
                         .end = c_pos + n_im,

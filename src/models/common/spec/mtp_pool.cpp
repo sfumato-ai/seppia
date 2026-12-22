@@ -726,6 +726,7 @@ draft::BatchProposeHandle MtpBatchStaging::launch_d2h_and_build_handle(const Fil
     handle.draft_stride_tokens = k_max_steps;
     handle.request_to_batch_idx.fill(-1);
     handle.draft_counts.fill(0);
+    handle.has_slot_draft_counts = true;
     for (int bi = 0; bi < batch.active_count; ++bi) {
         const int req_idx = request_indices_[static_cast<std::size_t>(bi)];
         if (bi < draft::k_max_handle_slots) {

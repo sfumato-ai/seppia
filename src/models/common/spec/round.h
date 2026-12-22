@@ -11,6 +11,7 @@
 #include <span>
 #include <stdexcept>
 #include <type_traits>
+#include <vector>
 
 namespace seppia::models {
 
@@ -235,13 +236,46 @@ inline SpecRoundCommit commit_spec_round_tokens(std::span<const int32_t> committ
             out.hit_stop = true;
             break;
         }
-        if (!all_rows_masked && !was_active && constraint != nullptr && constraint->is_active() &&
+        if (!all_rows_masked && !was_active && constraint != nullptr &&
+            (constraint->is_active() || !constraint->pending_forced_tokens().empty()) &&
             i + 1 < raw_acc) {
             out.round_tokens = out.emit_tokens;
             out.constraint_truncated = true;
             break;
         }
     }
+    return out;
+}
+
+struct PendingForcedStep {
+    std::vector<int32_t> emitted;
+    std::vector<int32_t> feed;
+    bool hit_stop = false;
+};
+
+inline PendingForcedStep take_pending_forced_tokens(TokenConstraint* constraint, int32_t anchor,
+                                                    int rem_gen, int rem_ctx,
+                                                    std::span<const int32_t> stop_ids) {
+    PendingForcedStep out{};
+    if (constraint == nullptr || rem_gen <= 0 || rem_ctx <= 0) return out;
+    const std::span<const int32_t> view = constraint->pending_forced_tokens();
+    const int take = std::min({static_cast<int>(view.size()), rem_gen, rem_ctx});
+    if (take <= 0) return out;
+    const std::vector<int32_t> snapshot(view.begin(), view.begin() + take);
+    out.emitted.reserve(static_cast<std::size_t>(take));
+    for (int32_t ft : snapshot) {
+        constraint->accept(ft);
+        constraint->commit();
+        out.emitted.push_back(ft);
+        if (is_stop_token(ft, stop_ids)) {
+            out.hit_stop = true;
+            break;
+        }
+    }
+    const std::size_t n = out.emitted.size();
+    out.feed.reserve(n);
+    out.feed.push_back(anchor);
+    for (std::size_t i = 0; i + 1 < n; ++i) out.feed.push_back(out.emitted[i]);
     return out;
 }
 

@@ -1820,13 +1820,9 @@ void SpillMoe::recover(Stream compute_stream) {
         Impl::clear_layer_claims(lr);
     }
 
-    const cudaError_t sticky = cudaGetLastError();
-    const cudaError_t probe =
-        compute_stream != nullptr ? cudaStreamQuery(compute_stream) : cudaSuccess;
-    const bool context_poisoned =
-        (sticky != cudaSuccess && sticky != cudaErrorNotReady) ||
-        (probe != cudaSuccess && probe != cudaErrorNotReady);
-    if (context_poisoned) {
+    (void)cudaGetLastError();
+    const cudaError_t probe = cudaStreamQuery(compute_stream);
+    if (probe != cudaSuccess && probe != cudaErrorNotReady) {
         (void)cudaGetLastError();
         return;
     }

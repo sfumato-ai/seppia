@@ -1195,37 +1195,24 @@ class Loader {
             const checkpoint::TensorInfo& t = bundle_.require(name);
             const std::string stem(stem_sv);
             float_base = is_float_storage(t.storage);
-            if (!is_gguf_ && t.storage == weights::Storage::fp8_e4m3 &&
-                bundle_.contains(stem + ".weight_scale_inv")) {
-                const checkpoint::TensorInfo& ts = bundle_.require(stem + ".weight_scale_inv");
-                const std::vector<float> vals = bundle_.read_f32(ts.name);
-                const std::size_t expect_elems = static_cast<std::size_t>(math::ceil_div(rows, 128)) *
-                                                 static_cast<std::size_t>(math::ceil_div(cols, 128));
-                SEPPIA_CHECK(t.bytes == elems && vals.size() == expect_elems,
-                             "qwen4 load: fp8_block LoRA base size mismatch for " + nm);
-                const std::size_t w_a = math::align_up(t.bytes, std::size_t{256});
-                const std::size_t s_b = vals.size() * sizeof(float);
-                const std::size_t s_a = math::align_up(s_b, std::size_t{256});
-                auto* raw_base = static_cast<std::byte*>(
-                    acquire_stage(lora_raw_stage_, w_a + s_a, k_quant_stage_retain_bytes,
-                                  temp_raw));
-                const cuda::UploadSlice sl{t.mapped, t.file_offset, t.bytes, raw_base,
-                                           t.mapped ? nullptr : t.data};
-                uploader_.upload(std::span<const cuda::UploadSlice>(&sl, 1), stream_);
-                CUDA_CHECK(cudaMemcpyAsync(raw_base + w_a, vals.data(), s_b, cudaMemcpyHostToDevice,
-                                           stream_));
-                const weights::Dense src{raw_base, raw_base + w_a, nullptr, nullptr, rows, cols, 0,
-                                         weights::DenseFormat::fp8_block};
-                kernels::dense::dequant_rows(src, wbf_ptr, stream_);
-            } else if (!is_gguf_ && t.storage == weights::Storage::fp8_e4m3 &&
-                       bundle_.contains(stem + ".weight_scale")) {
-                std::vector<float> row_scales = bundle_.read_f32(stem + ".weight_scale");
-                if (row_scales.size() == 1u) row_scales.assign(static_cast<std::size_t>(rows),
-                                                               row_scales[0]);
-                SEPPIA_CHECK(t.bytes == elems && row_scales.size() == static_cast<std::size_t>(rows),
+            const bool fp8_block = !is_gguf_ && t.storage == weights::Storage::fp8_e4m3 &&
+                                   bundle_.contains(stem + ".weight_scale_inv");
+            const bool fp8_row = !is_gguf_ && t.storage == weights::Storage::fp8_e4m3 &&
+                                 !fp8_block && bundle_.contains(stem + ".weight_scale");
+            if (fp8_block || fp8_row) {
+                std::vector<float> scales = bundle_.read_f32(
+                    fp8_block ? (stem + ".weight_scale_inv") : (stem + ".weight_scale"));
+                if (fp8_row && scales.size() == 1u) {
+                    scales.assign(static_cast<std::size_t>(rows), scales[0]);
+                }
+                const std::size_t expect_scales =
+                    fp8_block ? (static_cast<std::size_t>(math::ceil_div(rows, 128)) *
+                                 static_cast<std::size_t>(math::ceil_div(cols, 128)))
+                              : static_cast<std::size_t>(rows);
+                SEPPIA_CHECK(t.bytes == elems && scales.size() == expect_scales,
                              "qwen4 load: fp8 LoRA base size mismatch for " + nm);
                 const std::size_t w_a = math::align_up(t.bytes, std::size_t{256});
-                const std::size_t s_b = row_scales.size() * sizeof(float);
+                const std::size_t s_b = scales.size() * sizeof(float);
                 const std::size_t s_a = math::align_up(s_b, std::size_t{256});
                 auto* raw_base = static_cast<std::byte*>(
                     acquire_stage(lora_raw_stage_, w_a + s_a, k_quant_stage_retain_bytes,
@@ -1233,10 +1220,11 @@ class Loader {
                 const cuda::UploadSlice sl{t.mapped, t.file_offset, t.bytes, raw_base,
                                            t.mapped ? nullptr : t.data};
                 uploader_.upload(std::span<const cuda::UploadSlice>(&sl, 1), stream_);
-                CUDA_CHECK(cudaMemcpyAsync(raw_base + w_a, row_scales.data(), s_b,
+                CUDA_CHECK(cudaMemcpyAsync(raw_base + w_a, scales.data(), s_b,
                                            cudaMemcpyHostToDevice, stream_));
-                const weights::Dense src{raw_base, raw_base + w_a, nullptr, nullptr, rows, cols, 0,
-                                         weights::DenseFormat::fp8};
+                const weights::Dense src{
+                    raw_base, raw_base + w_a, nullptr, nullptr, rows, cols, 0,
+                    fp8_block ? weights::DenseFormat::fp8_block : weights::DenseFormat::fp8};
                 kernels::dense::dequant_rows(src, wbf_ptr, stream_);
             } else if (float_base) {
                 if (t.storage == weights::Storage::bf16) {

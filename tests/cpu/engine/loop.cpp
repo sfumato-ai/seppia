@@ -243,26 +243,27 @@ class FakeBatchRuntime final : public models::ModelRuntime {
                                                const uint32_t* bitmask_host,
                                                int bitmask_stride_words) override {
         ++sample_logits_row_calls;
+        models::SlotSampleResult res{1, models::SlotError::none, std::nullopt};
         if (on_sample_logits_row) {
-            return on_sample_logits_row(slot_id, row_idx, sampling, bitmask_host,
-                                        bitmask_stride_words);
-        }
-        int32_t tok = 1;
-        if (bitmask_host != nullptr && bitmask_stride_words > 0) {
+            res = on_sample_logits_row(slot_id, row_idx, sampling, bitmask_host,
+                                       bitmask_stride_words);
+        } else if (bitmask_host != nullptr && bitmask_stride_words > 0) {
             for (int w = 0; w < bitmask_stride_words; ++w) {
                 const uint32_t word = bitmask_host[w];
                 if (word != 0u) {
                     for (int b = 0; b < 32; ++b) {
                         if ((word & (uint32_t{1} << b)) != 0u) {
-                            tok = w * 32 + b;
-                            return models::SlotSampleResult{tok, models::SlotError::none,
-                                                            std::nullopt};
+                            res.token_id = w * 32 + b;
+                            w = bitmask_stride_words;
+                            break;
                         }
                     }
                 }
             }
         }
-        return models::SlotSampleResult{tok, models::SlotError::none, std::nullopt};
+        if (!sampled_out_.empty()) sampled_out_[0] = res.token_id;
+        logprobs_out_.clear();
+        return res;
     }
 
     models::BatchResult step_batch(const models::BatchRequest& req) override {
@@ -7422,7 +7423,10 @@ class DormantActivatingConstraint final : public TokenConstraint {
         ++seen_;
         return true;
     }
-    void accept(int32_t) override { ++seen_; }
+    void accept(int32_t) override {
+        ++seen_;
+        if (!pending_forced_.empty()) pending_forced_.erase(pending_forced_.begin());
+    }
     int checkpoint() const override { return seen_; }
     void rollback_to(int mark) override { seen_ = mark; }
     void commit() override {}
@@ -7486,6 +7490,19 @@ void test_r6b_round_h_and_wants_logprobs_ssot() {
     SEPPIA_TEST_EQ(res.emit_tokens, 2);
     SEPPIA_TEST_CHECK(res.constraint_truncated);
     SEPPIA_TEST_CHECK(!res.hit_stop);
+
+    DormantActivatingConstraint cf(0, 42);
+    cf.set_pending_forced({91, 92, 93});
+    const auto pf = models::take_pending_forced_tokens(&cf, 50, 10, 10, {});
+    SEPPIA_TEST_EQ(pf.emitted.size(), std::size_t{3});
+    SEPPIA_TEST_EQ(pf.emitted[0], 91);
+    SEPPIA_TEST_EQ(pf.emitted[1], 92);
+    SEPPIA_TEST_EQ(pf.emitted[2], 93);
+    SEPPIA_TEST_EQ(pf.feed.size(), std::size_t{3});
+    SEPPIA_TEST_EQ(pf.feed[0], 50);
+    SEPPIA_TEST_EQ(pf.feed[1], 91);
+    SEPPIA_TEST_EQ(pf.feed[2], 92);
+    SEPPIA_TEST_CHECK(cf.pending_forced_tokens().empty());
 }
 
 void test_r6b_forced_tokens_and_warm_prefix_and_handoff_modifiers() {
@@ -7665,6 +7682,7 @@ void test_r6b_bonus_token_resample_no_reprefill_and_resync_unwind() {
     spec.max_spec_verify_rows = 32;
 
     FakeBatchRuntime rt(spec, 4608);
+    rt.supports_logprobs_override = true;
     rt.init_batch_pool({4, 2048, 2048, 4, 32});
     FakeMultiSlotDrafter dr;
     rt.bind_drafter(&dr);
@@ -7708,6 +7726,57 @@ void test_r6b_bonus_token_resample_no_reprefill_and_resync_unwind() {
             SEPPIA_TEST_EQ(outs[static_cast<std::size_t>(i)][3], 77);
         }
         SEPPIA_TEST_EQ(prefill_start_zero.load(), 4);
+    }
+
+    {
+        std::atomic<bool> saw_double_modifiers{false};
+        rt.on_sample_logits_row = [&](int32_t, int, const models::SlotSampling& s,
+                                      const uint32_t*, int) {
+            if (s.has_modifiers) saw_double_modifiers.store(true, std::memory_order_release);
+            return models::SlotSampleResult{77, models::SlotError::none, std::nullopt};
+        };
+        std::atomic<int> ready{0};
+        std::vector<int32_t> out_c;
+        std::vector<TokenLogprob> lps_b;
+        GenerateStats st_c{};
+        GenerateStats st_b{};
+        std::thread tc([&] {
+            std::vector<int32_t> prompt(64, 31);
+            Sampling samp{};
+            samp.temperature = 0.0f;
+            samp.repeat_penalty = 1.15f;
+            samp.constraint = std::make_shared<DormantActivatingConstraint>(1, 77);
+            ready.fetch_add(1, std::memory_order_acq_rel);
+            while (ready.load(std::memory_order_acquire) < 2) std::this_thread::yield();
+            st_c = loop.generate(
+                Prompt{.ids = prompt}, 4, samp, {},
+                [&](std::span<const int32_t> toks) {
+                    out_c.insert(out_c.end(), toks.begin(), toks.end());
+                    return true;
+                });
+        });
+        std::thread tb([&] {
+            std::vector<int32_t> prompt(64, 32);
+            Sampling samp{};
+            samp.temperature = 0.0f;
+            samp.logprobs = true;
+            samp.logprobs_top_k = 2;
+            ready.fetch_add(1, std::memory_order_acq_rel);
+            while (ready.load(std::memory_order_acquire) < 2) std::this_thread::yield();
+            st_b = loop.generate(
+                Prompt{.ids = prompt}, 4, samp, {},
+                [](std::span<const int32_t>) { return true; }, {}, 0,
+                [&](std::span<const TokenLogprob> lps) {
+                    lps_b.insert(lps_b.end(), lps.begin(), lps.end());
+                });
+        });
+        tc.join();
+        tb.join();
+        rt.on_sample_logits_row = nullptr;
+        SEPPIA_TEST_CHECK(!saw_double_modifiers.load(std::memory_order_acquire));
+        SEPPIA_TEST_EQ(st_c.generated_tokens, 4);
+        SEPPIA_TEST_EQ(st_b.generated_tokens, 4);
+        SEPPIA_TEST_EQ(lps_b.size(), std::size_t{4});
     }
 
     {

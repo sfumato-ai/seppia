@@ -212,11 +212,8 @@ void test_r6b_sampler_zero_init_concurrent_bias_and_pinned_logprobs(GpuContext& 
 
     {
         namespace fs = std::filesystem;
-        const fs::path dir = fs::temp_directory_path() / "seppia_r6b_mmproj_l0";
-        std::error_code ec;
-        fs::remove_all(dir, ec);
-        fs::create_directories(dir);
-        const fs::path model_gguf = dir / "model.gguf";
+        test::TempDir tmp("seppia_r6b_mmproj_l0");
+        const fs::path model_gguf = tmp.child("model.gguf");
         {
             std::ofstream f(model_gguf, std::ios::binary);
             f << "GGUF";
@@ -226,7 +223,7 @@ void test_r6b_sampler_zero_init_concurrent_bias_and_pinned_logprobs(GpuContext& 
         };
         SEPPIA_TEST_CHECK(
             !models::vision_host::find_mmproj_weights(model_gguf, is_mmproj_file).has_value());
-        const fs::path mmproj_gguf = dir / "mmproj-model-f16.gguf";
+        const fs::path mmproj_gguf = tmp.child("mmproj-model-f16.gguf");
         {
             std::ofstream f(mmproj_gguf, std::ios::binary);
             f << "GGUF";
@@ -234,7 +231,6 @@ void test_r6b_sampler_zero_init_concurrent_bias_and_pinned_logprobs(GpuContext& 
         const auto found = models::vision_host::find_mmproj_weights(model_gguf, is_mmproj_file);
         SEPPIA_TEST_CHECK(found.has_value());
         SEPPIA_TEST_EQ(found->filename().string(), std::string("mmproj-model-f16.gguf"));
-        fs::remove_all(dir, ec);
     }
 }
 

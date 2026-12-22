@@ -66,8 +66,9 @@ DeepSeekRuntime::DeepSeekRuntime(const RuntimeConfig& cfg, edit::Plan edit_plan)
                 cfg_.profile.precision.paths, stream_.get(),
                 cfg_.vision_mode == gpu::VisionMode::resident);
         } else if (cfg_.is_vision_explicit || cfg_.vision_path.has_value()) {
-            throw std::runtime_error(
-                "deepseek: explicit vision requested but no vision weights found");
+            throw std::invalid_argument(
+                "deepseek: explicit vision requested (--vision/--vision-path) but no vision "
+                "weights were found");
         }
     }
 
@@ -419,7 +420,7 @@ GraphKey DeepSeekRuntime::make_graph_key(int m, bool record_taps, bool record_ve
         const int delta = (kv.ratio == 1) ? m : (((pending_pos_ & 1) + m) / 2);
         const int post_comp = kv.compress_len + delta;
         const uint32_t mode = (post_comp > l2_thresh) ? 2u : ((post_comp > idx_topk) ? 1u : 0u);
-        source_mode_mask |= (mode << (si * 2u));
+        source_mode_mask |= (mode << (static_cast<unsigned>(si) * 2u));
     }
     return GraphKey{
         .width = m,
@@ -1233,52 +1234,38 @@ SpecStats DeepSeekRuntime::run_spec_decode(
         const SoloConstraintGate gate = eval_solo_constraint_gate(constraint, rem_gen, 5, 15, 5);
 
         if (!forced_mode && gate.has_pending_forced) {
-            const std::span<const int32_t> pending = constraint->pending_forced_tokens();
-            const int take = std::min({static_cast<int>(pending.size()), rem_gen, rem_ctx});
+            const int take = std::min(
+                {static_cast<int>(constraint->pending_forced_tokens().size()), rem_gen, rem_ctx});
             if (take > 0) {
                 if (hook != nullptr && hook->before_round && !hook->before_round(pos, take)) {
                     stats.drafter_synced = false;
                     stats.finish = FinishReason::cancelled;
                     return stats;
                 }
-                std::vector<int32_t> forced_emitted;
-                forced_emitted.reserve(static_cast<std::size_t>(take));
-                bool hit_stop_f = false;
-                for (int i = 0; i < take; ++i) {
-                    const int32_t ft = pending[static_cast<std::size_t>(i)];
-                    constraint->accept(ft);
-                    constraint->commit();
-                    forced_emitted.push_back(ft);
-                    if (is_stop_token(ft, stop_ids)) {
-                        hit_stop_f = true;
-                        break;
-                    }
-                }
-                const int n_f = static_cast<int>(forced_emitted.size());
-                std::vector<int32_t> feed;
-                feed.reserve(static_cast<std::size_t>(n_f));
-                feed.push_back(anchor);
-                for (int i = 0; i + 1 < n_f; ++i) feed.push_back(forced_emitted[i]);
-                (void)prefill(PrefillRequest{.tokens = feed,
+                const PendingForcedStep pf =
+                    take_pending_forced_tokens(constraint, anchor, rem_gen, rem_ctx, stop_ids);
+                const int n_f = static_cast<int>(pf.emitted.size());
+                (void)prefill(PrefillRequest{.tokens = pf.feed,
                                              .start_pos = pos,
                                              .record_taps = drafter.has_taps(),
-                                             .cancel = cancel},
+                                             .cancel = cancel,
+                                             .wants_logits = false},
                               &drafter);
-                modifier.commit(forced_emitted, s);
+                modifier.commit(pf.emitted, s);
                 pos += n_f;
-                anchor = forced_emitted.back();
+                anchor = pf.emitted.back();
                 stats.generated_tokens += n_f;
                 ++stats.rounds;
                 const bool hit_len_f = stats.generated_tokens >= max_new_tokens;
                 const bool hit_ctx_f = pos >= max_ctx_;
                 const bool hit_cancel_f =
-                    cancel.is_requested() || (on_tokens && !on_tokens(forced_emitted));
-                if (hit_stop_f || hit_len_f || hit_ctx_f || hit_cancel_f) {
+                    cancel.is_requested() || (on_tokens && !on_tokens(pf.emitted));
+                if (pf.hit_stop || hit_len_f || hit_ctx_f || hit_cancel_f) {
                     stats.drafter_synced = !hit_cancel_f;
-                    stats.finish = finish_reason_of(hit_cancel_f, hit_stop_f, hit_len_f, hit_ctx_f);
+                    stats.finish = finish_reason_of(hit_cancel_f, pf.hit_stop, hit_len_f, hit_ctx_f);
                     return stats;
                 }
-                if (hook != nullptr && hook->after_round && !hook->after_round(pos, forced_emitted)) {
+                if (hook != nullptr && hook->after_round && !hook->after_round(pos, pf.emitted)) {
                     stats.drafter_synced = false;
                     stats.finish = FinishReason::cancelled;
                     return stats;
@@ -1287,7 +1274,8 @@ SpecStats DeepSeekRuntime::run_spec_decode(
             }
         }
 
-        if (hook != nullptr && hook->before_round && !hook->before_round(pos, 5)) {
+        const int req_rows = forced_mode ? 1 : std::min({5, rem_ctx, std::max(1, gate.rem_spec)});
+        if (hook != nullptr && hook->before_round && !hook->before_round(pos, req_rows)) {
             stats.drafter_synced = false;
             stats.finish = FinishReason::cancelled;
             return stats;
@@ -1349,6 +1337,9 @@ SpecStats DeepSeekRuntime::run_spec_decode(
             const SpecRoundCommit rc =
                 commit_spec_round_tokens(tok_arr, rem_gen, stop_ids, constraint, true);
             modifier.commit(tok_arr, s);
+            drafter.finish_round({}, nullptr,
+                                 reinterpret_cast<const uint16_t*>(state_->taps_dev.data()),
+                                 pos + 1, s);
             ++pos;
             anchor = tok;
             ++stats.rounds;
@@ -1357,7 +1348,7 @@ SpecStats DeepSeekRuntime::run_spec_decode(
             const bool hit_ctx = pos >= max_ctx_;
             const bool hit_cancel = cancel.is_requested() || (on_tokens && !on_tokens(tok_arr));
             if (rc.hit_stop || hit_len || hit_ctx || hit_cancel) {
-                stats.drafter_synced = false;
+                stats.drafter_synced = !hit_cancel;
                 stats.finish = finish_reason_of(hit_cancel, rc.hit_stop, hit_len, hit_ctx);
                 return stats;
             }

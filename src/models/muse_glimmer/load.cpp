@@ -327,6 +327,55 @@ class Loader {
             lora_ != nullptr && !lora_key.empty() &&
             lora::has_entries(*lora_, lora::Apply::fold, lora_key);
 
+        auto dequant_nvfp4_and_fold_lora =
+            [&](std::size_t total_w_bytes, std::size_t total_s_bytes, float global_scale,
+                const auto& fetch_part) -> weights::Dense {
+            const std::size_t w_a = math::align_up(total_w_bytes, k_align);
+            const std::size_t s_a = math::align_up(total_s_bytes, k_align);
+            auto* raw_base = static_cast<std::byte*>(ensure_stage(raw_stage_, w_a + s_a));
+            std::size_t w_off = 0;
+            std::size_t s_off = 0;
+            std::vector<cuda::UploadSlice> slices;
+            slices.reserve(names.size() * 2u);
+            for (std::size_t i = 0; i < names.size(); ++i) {
+                const auto [tw_name, ts_name] = fetch_part(names[i]);
+                const checkpoint::TensorInfo& tw = bundle_.require(tw_name);
+                const checkpoint::TensorInfo& ts = bundle_.require(ts_name);
+                const std::size_t pw =
+                    dense_data_bytes(weights::DenseFormat::nvfp4, part_rows[i], cols);
+                const std::size_t ps =
+                    static_cast<std::size_t>(part_rows[i]) * static_cast<std::size_t>(cols / 16);
+                SEPPIA_CHECK(tw.bytes == pw && ts.bytes == ps,
+                             "muse_glimmer::load: NVFP4 size mismatch for " + names[i]);
+                slices.push_back(make_upload_slice(tw, raw_base + w_off));
+                slices.push_back(make_upload_slice(ts, raw_base + w_a + s_off));
+                w_off += pw;
+                s_off += ps;
+            }
+            uploader_.upload(slices, stream_);
+            const std::size_t bf16_b =
+                static_cast<std::size_t>(total_rows) * static_cast<std::size_t>(cols) *
+                sizeof(uint16_t);
+            void* dst = heap_.alloc(bf16_b, k_align);
+            weights::Dense src{};
+            src.data = raw_base;
+            src.scales = raw_base + w_a;
+            src.rows = total_rows;
+            src.cols = cols;
+            src.format = weights::DenseFormat::nvfp4;
+            src.global_scale = global_scale;
+            kernels::dense::dequant_rows(src, dst, stream_);
+            cuda::sync_setup(stream_);
+            fold_lora_bf16(lora_key, dst, total_rows, cols);
+            weights::Dense out{};
+            out.data = dst;
+            out.rows = total_rows;
+            out.cols = cols;
+            out.format = weights::DenseFormat::bf16;
+            record_format(weights::DenseFormat::bf16);
+            return out;
+        };
+
         if (const auto m0 = find_modelopt_nvfp4(names[0]); m0.has_value()) {
             const std::size_t total_w_bytes =
                 dense_data_bytes(weights::DenseFormat::nvfp4, total_rows, cols);
@@ -337,52 +386,14 @@ class Loader {
                          "muse_glimmer::load: weight_scale_2 must be positive for " +
                              m0->weight_scale_2);
             if (has_lora_target) {
-                const std::size_t w_a = math::align_up(total_w_bytes, k_align);
-                const std::size_t s_a = math::align_up(total_s_bytes, k_align);
-                auto* raw_base = static_cast<std::byte*>(ensure_stage(raw_stage_, w_a + s_a));
-                std::size_t w_off = 0;
-                std::size_t s_off = 0;
-                std::vector<cuda::UploadSlice> slices;
-                slices.reserve(names.size() * 2u);
-                for (std::size_t i = 0; i < names.size(); ++i) {
-                    const auto mi = find_modelopt_nvfp4(names[i]);
-                    SEPPIA_CHECK(mi.has_value(),
-                                 "muse_glimmer::load: missing ModelOpt NVFP4 part " + names[i]);
-                    const checkpoint::TensorInfo& tw = bundle_.require(mi->weight);
-                    const checkpoint::TensorInfo& ts = bundle_.require(mi->weight_scale);
-                    const std::size_t pw =
-                        dense_data_bytes(weights::DenseFormat::nvfp4, part_rows[i], cols);
-                    const std::size_t ps =
-                        static_cast<std::size_t>(part_rows[i]) * static_cast<std::size_t>(cols / 16);
-                    SEPPIA_CHECK(tw.bytes == pw && ts.bytes == ps,
-                                 "muse_glimmer::load: NVFP4 size mismatch for " + names[i]);
-                    slices.push_back(make_upload_slice(tw, raw_base + w_off));
-                    slices.push_back(make_upload_slice(ts, raw_base + w_a + s_off));
-                    w_off += pw;
-                    s_off += ps;
-                }
-                uploader_.upload(slices, stream_);
-                const std::size_t bf16_b =
-                    static_cast<std::size_t>(total_rows) * static_cast<std::size_t>(cols) *
-                    sizeof(uint16_t);
-                void* dst = heap_.alloc(bf16_b, k_align);
-                weights::Dense src{};
-                src.data = raw_base;
-                src.scales = raw_base + w_a;
-                src.rows = total_rows;
-                src.cols = cols;
-                src.format = weights::DenseFormat::nvfp4;
-                src.global_scale = scale_2;
-                kernels::dense::dequant_rows(src, dst, stream_);
-                cuda::sync_setup(stream_);
-                fold_lora_bf16(lora_key, dst, total_rows, cols);
-                weights::Dense out{};
-                out.data = dst;
-                out.rows = total_rows;
-                out.cols = cols;
-                out.format = weights::DenseFormat::bf16;
-                record_format(weights::DenseFormat::bf16);
-                return out;
+                return dequant_nvfp4_and_fold_lora(
+                    total_w_bytes, total_s_bytes, scale_2,
+                    [&](const std::string& nm) -> std::pair<std::string, std::string> {
+                        const auto mi = find_modelopt_nvfp4(nm);
+                        SEPPIA_CHECK(mi.has_value(),
+                                     "muse_glimmer::load: missing ModelOpt NVFP4 part " + nm);
+                        return {mi->weight, mi->weight_scale};
+                    });
             }
             void* w_dst = heap_.alloc(total_w_bytes, k_align);
             void* s_dst = heap_.alloc(total_s_bytes, k_align);
@@ -449,52 +460,14 @@ class Loader {
             const float gs = model::read_scalar_f32(bundle_, c0->weight_global_scale);
             SEPPIA_CHECK(gs > 0.0f, "muse_glimmer::load: invalid CT weight_global_scale");
             if (has_lora_target) {
-                const std::size_t w_a = math::align_up(total_w_bytes, k_align);
-                const std::size_t s_a = math::align_up(total_s_bytes, k_align);
-                auto* raw_base = static_cast<std::byte*>(ensure_stage(raw_stage_, w_a + s_a));
-                std::size_t w_off = 0;
-                std::size_t s_off = 0;
-                std::vector<cuda::UploadSlice> slices;
-                slices.reserve(names.size() * 2u);
-                for (std::size_t i = 0; i < names.size(); ++i) {
-                    const auto ci = find_ct_nvfp4(names[i]);
-                    SEPPIA_CHECK(ci.has_value(),
-                                 "muse_glimmer::load: missing CT-NVFP4 part " + names[i]);
-                    const checkpoint::TensorInfo& tw = bundle_.require(ci->weight_packed);
-                    const checkpoint::TensorInfo& ts = bundle_.require(ci->weight_scale);
-                    const std::size_t pw =
-                        dense_data_bytes(weights::DenseFormat::nvfp4, part_rows[i], cols);
-                    const std::size_t ps =
-                        static_cast<std::size_t>(part_rows[i]) * static_cast<std::size_t>(cols / 16);
-                    SEPPIA_CHECK(tw.bytes == pw && ts.bytes == ps,
-                                 "muse_glimmer::load: CT-NVFP4 size mismatch for " + names[i]);
-                    slices.push_back(make_upload_slice(tw, raw_base + w_off));
-                    slices.push_back(make_upload_slice(ts, raw_base + w_a + s_off));
-                    w_off += pw;
-                    s_off += ps;
-                }
-                uploader_.upload(slices, stream_);
-                const std::size_t bf16_b =
-                    static_cast<std::size_t>(total_rows) * static_cast<std::size_t>(cols) *
-                    sizeof(uint16_t);
-                void* dst = heap_.alloc(bf16_b, k_align);
-                weights::Dense src{};
-                src.data = raw_base;
-                src.scales = raw_base + w_a;
-                src.rows = total_rows;
-                src.cols = cols;
-                src.format = weights::DenseFormat::nvfp4;
-                src.global_scale = 1.0f / gs;
-                kernels::dense::dequant_rows(src, dst, stream_);
-                cuda::sync_setup(stream_);
-                fold_lora_bf16(lora_key, dst, total_rows, cols);
-                weights::Dense out{};
-                out.data = dst;
-                out.rows = total_rows;
-                out.cols = cols;
-                out.format = weights::DenseFormat::bf16;
-                record_format(weights::DenseFormat::bf16);
-                return out;
+                return dequant_nvfp4_and_fold_lora(
+                    total_w_bytes, total_s_bytes, 1.0f / gs,
+                    [&](const std::string& nm) -> std::pair<std::string, std::string> {
+                        const auto ci = find_ct_nvfp4(nm);
+                        SEPPIA_CHECK(ci.has_value(),
+                                     "muse_glimmer::load: missing CT-NVFP4 part " + nm);
+                        return {ci->weight_packed, ci->weight_scale};
+                    });
             }
             void* w_dst = heap_.alloc(total_w_bytes, k_align);
             void* s_dst = heap_.alloc(total_s_bytes, k_align);
@@ -555,6 +528,12 @@ class Loader {
                 if (!is_block && scales.size() == 1u) {
                     scales.assign(static_cast<std::size_t>(part_rows[i]), scales[0]);
                 }
+                const std::size_t expect_scales =
+                    is_block ? (static_cast<std::size_t>(math::ceil_div(part_rows[i], 128)) *
+                                static_cast<std::size_t>(math::ceil_div(cols, 128)))
+                             : static_cast<std::size_t>(part_rows[i]);
+                SEPPIA_CHECK(ti.bytes == p_elems && scales.size() == expect_scales,
+                             "muse_glimmer::load: FP8 LoRA base size mismatch for " + names[i]);
                 const std::size_t w_a = math::align_up(ti.bytes, k_align);
                 const std::size_t s_b = scales.size() * sizeof(float);
                 const std::size_t s_a = math::align_up(s_b, k_align);
@@ -563,8 +542,6 @@ class Loader {
                 uploader_.upload(std::span<const cuda::UploadSlice>(&sl, 1), stream_);
                 CUDA_CHECK(cudaMemcpyAsync(raw_base + w_a, scales.data(), s_b,
                                            cudaMemcpyHostToDevice, stream_));
-                SEPPIA_CHECK(ti.bytes == p_elems,
-                             "muse_glimmer::load: FP8 weight size mismatch for " + names[i]);
                 const weights::Dense src{
                     raw_base,
                     raw_base + w_a,
