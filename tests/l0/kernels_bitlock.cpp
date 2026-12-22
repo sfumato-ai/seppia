@@ -318,29 +318,29 @@ uint64_t hash_wave2a_kernels(const GpuContext& ctx) {
     }
 
     {
-        constexpr int k_h = 256, k_i = 128, k_e = 8, k_k = 2, k_t = 32;
-        constexpr moe::Shape sh{k_h, k_i, k_e, k_k, false};
+        constexpr int k_bh = 256, k_bi = 128, k_e = 8, k_k = 2, k_t = 32;
+        constexpr moe::Shape sh{k_bh, k_bi, k_e, k_k, false};
         moe::LaunchPolicy pol{};
         pol.cc = ctx.facts.cc();
         pol.sms = ctx.facts.sms;
         pol.smem_block_optin_bytes = ctx.facts.smem_block_optin_bytes;
-        DeviceArray<uint16_t> dx(to_bf16(g.vec_bf16(static_cast<std::size_t>(k_t) * k_h, 0.5f)));
+        DeviceArray<uint16_t> dx(to_bf16(g.vec_bf16(static_cast<std::size_t>(k_t) * k_bh, 0.5f)));
         std::vector<int32_t> idx(static_cast<std::size_t>(k_t) * k_k);
         for (int i = 0; i < k_t * k_k; ++i) idx[static_cast<std::size_t>(i)] = i % k_e;
         DeviceArray<int32_t> didx(idx);
         DeviceArray<uint8_t> rws(moe::route_scratch_bytes(k_t, sh));
         const auto work = moe::bind_route_work({rws.get(), rws.bytes(), nullptr, 0}, k_t, sh);
         moe::route(didx.get(), k_t, work, stream);
-        DeviceArray<int8_t> dxi(static_cast<std::size_t>(k_t) * k_h);
-        DeviceArray<float> dxds(static_cast<std::size_t>(k_t) * (k_h / 32) * 2);
-        moe::quantize_q8(dx.get(), k_t, k_h, dxi.get(), dxds.get(), stream);
-        DeviceArray<uint16_t> dact(static_cast<std::size_t>(k_t) * k_k * k_i);
+        DeviceArray<int8_t> dxi(static_cast<std::size_t>(k_t) * k_bh);
+        DeviceArray<float> dxds(static_cast<std::size_t>(k_t) * (k_bh / 32) * 2);
+        moe::quantize_q8(dx.get(), k_t, k_bh, dxi.get(), dxds.get(), stream);
+        DeviceArray<uint16_t> dact(static_cast<std::size_t>(k_t) * k_k * k_bi);
         for (auto fmt : {weights::ExpertFormat::q6_k, weights::ExpertFormat::q8_0,
                          weights::ExpertFormat::iq4_nl, weights::ExpertFormat::q3_k}) {
             const auto sp = weights::expert_spec(fmt);
-            const std::size_t rb = static_cast<std::size_t>(k_h / sp.qk) * sp.block_bytes;
+            const std::size_t rb = static_cast<std::size_t>(k_bh / sp.qk) * sp.block_bytes;
             DeviceArray<uint8_t> dw13(
-                std::vector<uint8_t>(static_cast<std::size_t>(k_e) * 2 * k_i * rb, 0x33u));
+                std::vector<uint8_t>(static_cast<std::size_t>(k_e) * 2 * k_bi * rb, 0x33u));
             weights::Expert ex{};
             ex.w13 = dw13.get();
             ex.w13_format = fmt;
@@ -354,30 +354,30 @@ uint64_t hash_wave2a_kernels(const GpuContext& ctx) {
             std::vector<uint16_t> act_canon(act_raw.size(), 0);
             for (int p = 0; p < k_t * k_k; ++p) {
                 const int orig = dst_host[static_cast<std::size_t>(p)];
-                std::memcpy(act_canon.data() + static_cast<std::size_t>(orig) * k_i,
-                            act_raw.data() + static_cast<std::size_t>(p) * k_i,
-                            static_cast<std::size_t>(k_i) * sizeof(uint16_t));
+                std::memcpy(act_canon.data() + static_cast<std::size_t>(orig) * k_bi,
+                            act_raw.data() + static_cast<std::size_t>(p) * k_bi,
+                            static_cast<std::size_t>(k_bi) * sizeof(uint16_t));
             }
             fnv.add(act_canon);
         }
     }
 
     {
-        constexpr int k_h = 512, k_i = 512, k_e = 8, k_k = 4;
-        constexpr moe::Shape sh{k_h, k_i, k_e, k_k, false};
+        constexpr int k_bh = 512, k_bi = 512, k_e = 8, k_k = 4;
+        constexpr moe::Shape sh{k_bh, k_bi, k_e, k_k, false};
         moe::LaunchPolicy pol{};
         pol.cc = ctx.facts.cc();
         pol.sms = ctx.facts.sms;
         pol.smem_block_optin_bytes = ctx.facts.smem_block_optin_bytes;
         const auto iq_sp = weights::expert_spec(weights::ExpertFormat::iq4_xs);
-        const std::size_t w13_rb = static_cast<std::size_t>(k_h / iq_sp.qk) * iq_sp.block_bytes;
-        const std::size_t w2_rb = static_cast<std::size_t>(k_i / iq_sp.qk) * iq_sp.block_bytes;
+        const std::size_t w13_rb = static_cast<std::size_t>(k_bh / iq_sp.qk) * iq_sp.block_bytes;
+        const std::size_t w2_rb = static_cast<std::size_t>(k_bi / iq_sp.qk) * iq_sp.block_bytes;
         DeviceArray<uint8_t> dw13(
-            std::vector<uint8_t>(static_cast<std::size_t>(k_e) * 2 * k_i * w13_rb, 0x25u));
+            std::vector<uint8_t>(static_cast<std::size_t>(k_e) * 2 * k_bi * w13_rb, 0x25u));
         DeviceArray<uint8_t> dw2(
-            std::vector<uint8_t>(static_cast<std::size_t>(k_e) * k_h * w2_rb, 0x25u));
-        moe::repack_s8tc_inplace(dw13.get(), k_e, 2 * k_i, k_h, weights::ExpertFormat::iq4_xs, stream);
-        moe::repack_s8tc_inplace(dw2.get(), k_e, k_h, k_i, weights::ExpertFormat::iq4_xs, stream);
+            std::vector<uint8_t>(static_cast<std::size_t>(k_e) * k_bh * w2_rb, 0x25u));
+        moe::repack_s8tc_inplace(dw13.get(), k_e, 2 * k_bi, k_bh, weights::ExpertFormat::iq4_xs, stream);
+        moe::repack_s8tc_inplace(dw2.get(), k_e, k_bh, k_bi, weights::ExpertFormat::iq4_xs, stream);
         weights::Expert ex{};
         ex.w13 = dw13.get();
         ex.w2 = dw2.get();
@@ -388,25 +388,25 @@ uint64_t hash_wave2a_kernels(const GpuContext& ctx) {
         ex.gate_up = weights::GateUpLayout::split;
 
         constexpr int m64 = 64;
-        DeviceArray<uint16_t> dx64(to_bf16(g.vec_bf16(static_cast<std::size_t>(m64) * k_h, 0.5f)));
+        DeviceArray<uint16_t> dx64(to_bf16(g.vec_bf16(static_cast<std::size_t>(m64) * k_bh, 0.5f)));
         std::vector<int32_t> idx64(static_cast<std::size_t>(m64) * k_k);
         for (int i = 0; i < m64 * k_k; ++i) idx64[static_cast<std::size_t>(i)] = i % k_e;
         DeviceArray<int32_t> didx64(idx64);
         DeviceArray<float> dwts64(std::vector<float>(static_cast<std::size_t>(m64) * k_k, 0.25f));
-        DeviceArray<float> dout64(static_cast<std::size_t>(m64) * k_h);
-        DeviceArray<uint8_t> ws64(moe::s8tc_decode_scratch_bytes(m64, sh, k_i));
+        DeviceArray<float> dout64(static_cast<std::size_t>(m64) * k_bh);
+        DeviceArray<uint8_t> ws64(moe::s8tc_decode_scratch_bytes(m64, sh, k_bi));
         const moe::Workspace wv64{ws64.get(), ws64.bytes(), nullptr, 0};
         moe::up_down_s8tc(dx64.get(), m64, didx64.get(), dwts64.get(), ex, nullptr, nullptr,
                           dout64.get(), nullptr, nullptr, wv64, pol, stream, sh);
 
-        DeviceArray<uint8_t> dqg(std::vector<uint8_t>(static_cast<std::size_t>(k_i) * k_h, 5));
-        DeviceArray<uint16_t> dsg(std::vector<uint16_t>(static_cast<std::size_t>(k_i) * (k_h / 32), 0x3800u));
-        DeviceArray<uint16_t> dsh(static_cast<std::size_t>(4) * k_h);
+        DeviceArray<uint8_t> dqg(std::vector<uint8_t>(static_cast<std::size_t>(k_bi) * k_bh, 5));
+        DeviceArray<uint16_t> dsg(std::vector<uint16_t>(static_cast<std::size_t>(k_bi) * (k_bh / 32), 0x3800u));
+        DeviceArray<uint16_t> dsh(static_cast<std::size_t>(4) * k_bh);
         weights::Dense wg{};
         wg.data = dqg.get();
         wg.scales = dsg.get();
-        wg.rows = k_i;
-        wg.cols = k_h;
+        wg.rows = k_bi;
+        wg.cols = k_bh;
         wg.format = weights::DenseFormat::q8_0;
         wg.layout = weights::DenseLayout::row_major;
         moe::SharedExpert shared{.gate = wg, .up = wg, .down = wg, .out_bf16 = dsh.get()};
