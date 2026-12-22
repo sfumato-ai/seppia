@@ -284,7 +284,7 @@ void build(const weights::Dense& w, const Index& idx, Stream stream);
 
 void argmax(const void* x_bf16, int m, const weights::Dense& w, const Index& idx, int32_t* out,
             const Workspace& ws, Stream stream, Stats* stats_dev = nullptr, float softcap = 30.0f,
-            float* max_prob_out = nullptr);
+            float* max_prob_out = nullptr, int vocab_limit = 0);
 
 void topk(const void* x_bf16, int m, int top_k, const weights::Dense& w, const Index& idx,
           int32_t* ids_out, float* vals_out, const Workspace& ws, Stream stream,

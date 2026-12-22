@@ -114,7 +114,7 @@ moe_ring_kernel(SpillRingArgs args, uint32_t zero_opaque) {
     __syncthreads();
 
     const uint32_t off_mask = sh_off_row_mask;
-    if (off_mask == 0u) {
+    if (!args.ring_cpu || off_mask == 0u) {
         pdl_launch_dependents();
         return;
     }

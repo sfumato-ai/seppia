@@ -786,7 +786,8 @@ void NemochonkRuntime::run_latent_moe_exec(
     nn::Tensor<__nv_bfloat16> routed_out, int rows, bool is_prefill,
     const int32_t* pre_idx_remapped, const float* pre_wts, PrefetchJoinGuard* prefetch_guard,
     const kernels::dense::Q8Scratch* x_shared_q8, const int32_t* pre_idx_raw,
-    const __nv_bfloat16* pre_x_lat, const void* next_dense_weight, std::size_t next_dense_bytes) {
+    const __nv_bfloat16* pre_x_lat, const void* next_dense_weight, std::size_t next_dense_bytes,
+    float* pre_lat_out_f32, PrefetchJoinGuard* moe_side_guard) {
     auto sc = c.scope();
     const ArchConfig& arch = weights_->arch;
     const bool enable_pdl = !is_prefill && (paths().pdl == gpu::PdlMode::on);
@@ -858,7 +859,7 @@ void NemochonkRuntime::run_latent_moe_exec(
         spill_decode_path || (pre_idx_remapped != nullptr && pre_wts != nullptr) ||
         resident_dec || cached_dec;
     const bool overlap_shared =
-        !is_prefill && use_decode_path && !use_spill_moe &&
+        !is_prefill && use_decode_path && !use_spill_moe && pre_lat_out_f32 == nullptr &&
         state_->shared_stream_.get() != nullptr &&
         is_side_stream_safe_dense(moe_w.shared_w1) &&
         is_side_stream_safe_dense(moe_w.shared_w2);
@@ -911,58 +912,70 @@ void NemochonkRuntime::run_latent_moe_exec(
     auto lat_norm = c.alloc<__nv_bfloat16>(rows, arch.moe_latent_dim);
 
     if (use_decode_path) {
-        auto lat_out_f32 = c.alloc<float>(rows, arch.moe_latent_dim);
+        nn::Tensor<float> lat_out_f32_buf{};
+        float* lat_out_f32_ptr = pre_lat_out_f32;
+        if (lat_out_f32_ptr == nullptr) {
+            lat_out_f32_buf = c.alloc<float>(rows, arch.moe_latent_dim);
+            lat_out_f32_ptr = lat_out_f32_buf.data;
+        }
         const int32_t* idx_for_decode = inline_spill_ring ? inline_spill_remap.data : pre_idx_remapped;
         const int32_t* raw_idx_for_merge = inline_spill_ring ? inline_spill_raw.data : pre_idx_raw;
         const float* wts_for_decode = inline_spill_ring ? inline_spill_wts.data : pre_wts;
-        if (idx_for_decode == nullptr || wts_for_decode == nullptr) {
-            auto idx = c.alloc<int32_t>(rows, model_.top_k);
-            auto wts = c.alloc<float>(rows, model_.top_k);
-            nn::Tensor<int32_t> idx_remap{};
-            if (cached_dec) {
-                idx_remap = c.alloc<int32_t>(rows, model_.top_k);
+        if (pre_lat_out_f32 != nullptr) {
+            if (moe_side_guard != nullptr && !c.is_measuring()) {
+                moe_side_guard->join();
             }
-            if (!c.is_measuring()) {
-                const kernels::dense::Workspace rws{
-                    state_->router_scratch, state_->router_scratch_bytes,
-                    state_->router_counters, state_->router_counter_bytes};
-                kernels::dense::Router rargs{
-                    .x_bf16 = x_routed.data,
-                    .m = rows,
-                    .w_bf16 = moe_w.router_w,
-                    .bias = moe_w.router_bias,
-                    .idx = idx.data,
-                    .wts = wts.data,
-                    .hidden = model_.hidden,
-                    .experts = model_.experts,
-                    .top_k = model_.top_k,
-                    .workspace = rws,
-                    .score = model_.router_score,
-                    .routed_scaling_factor = model_.routed_scaling_factor,
-                };
-                kernels::dense::router(rargs, facts(), paths(), c.stream);
+        } else {
+            if (idx_for_decode == nullptr || wts_for_decode == nullptr) {
+                auto idx = c.alloc<int32_t>(rows, model_.top_k);
+                auto wts = c.alloc<float>(rows, model_.top_k);
+                nn::Tensor<int32_t> idx_remap{};
                 if (cached_dec) {
-                    kernels::moe::cache::remap(moe_w.cache, idx.data, rows * model_.top_k,
-                                               idx_remap.data, static_cast<cudaStream_t>(c.stream));
-                    kernels::moe::cache::fill(moe_w.cache, facts().sms,
-                                              static_cast<cudaStream_t>(c.stream), false);
+                    idx_remap = c.alloc<int32_t>(rows, model_.top_k);
                 }
+                if (!c.is_measuring()) {
+                    const kernels::dense::Workspace rws{
+                        state_->router_scratch, state_->router_scratch_bytes,
+                        state_->router_counters, state_->router_counter_bytes};
+                    kernels::dense::Router rargs{
+                        .x_bf16 = x_routed.data,
+                        .m = rows,
+                        .w_bf16 = moe_w.router_w,
+                        .bias = moe_w.router_bias,
+                        .idx = idx.data,
+                        .wts = wts.data,
+                        .hidden = model_.hidden,
+                        .experts = model_.experts,
+                        .top_k = model_.top_k,
+                        .workspace = rws,
+                        .score = model_.router_score,
+                        .routed_scaling_factor = model_.routed_scaling_factor,
+                    };
+                    kernels::dense::router(rargs, facts(), paths(), c.stream);
+                    if (cached_dec) {
+                        kernels::moe::cache::remap(moe_w.cache, idx.data, rows * model_.top_k,
+                                                   idx_remap.data,
+                                                   static_cast<cudaStream_t>(c.stream));
+                        kernels::moe::cache::fill(moe_w.cache, facts().sms,
+                                                  static_cast<cudaStream_t>(c.stream), false);
+                    }
+                }
+                idx_for_decode = cached_dec ? idx_remap.data : idx.data;
+                raw_idx_for_merge = idx.data;
+                wts_for_decode = wts.data;
             }
-            idx_for_decode = cached_dec ? idx_remap.data : idx.data;
-            raw_idx_for_merge = idx.data;
-            wts_for_decode = wts.data;
+            if (prefetch_guard != nullptr && !c.is_measuring()) {
+                prefetch_guard->join();
+            }
+            moe.decode_chunked(c, x_lat_view, idx_for_decode, wts_for_decode, lat_out_f32_ptr, mws);
         }
-        if (prefetch_guard != nullptr && !c.is_measuring()) {
-            prefetch_guard->join();
-        }
-        moe.decode_chunked(c, x_lat_view, idx_for_decode, wts_for_decode, lat_out_f32.data, mws);
         if (use_spill_moe && !c.is_measuring()) {
             weights_->spill_moe->record_layer_merge(
-                moe_w.spill_index, rows, raw_idx_for_merge, wts_for_decode, lat_out_f32.data,
-                false, next_dense_weight, next_dense_bytes, c.stream, enable_pdl);
+                moe_w.spill_index, rows, raw_idx_for_merge, wts_for_decode, lat_out_f32_ptr, false,
+                next_dense_weight, next_dense_bytes, c.stream, enable_pdl);
         }
         if (!c.is_measuring()) {
-            kernels::norm::rms_norm(lat_out_f32.data, moe_w.routed_norm, rows, arch.moe_latent_dim,
+            kernels::norm::rms_norm(lat_out_f32_ptr, moe_w.routed_norm, rows, arch.moe_latent_dim,
                                     model_.rms_norm_eps, lat_norm.data,
                                     static_cast<cudaStream_t>(c.stream));
         }
@@ -1055,20 +1068,28 @@ void NemochonkRuntime::emit_transformer_block(
     }
 
     const bool use_spill_moe = (weights_->spill_moe != nullptr && lw.moe.spill_index >= 0);
+    const kernels::moe::Shape pre_mshape = make_latent_moe_shape(arch, model_);
+    const int pre_max_resident =
+        pre_moe_shortcut ? kernels::moe::decode_chunk_limit(lw.moe.experts, pre_mshape) : 0;
     const bool overlap_spill =
         !is_prefill && pre_moe_shortcut && use_spill_moe && rows <= k_spill_max_decode_rows;
+    const bool overlap_resident =
+        !is_prefill && pre_moe_shortcut && !use_spill_moe && !lw.moe.cache.active() &&
+        rows <= pre_max_resident && state_->shared_stream_.get() != nullptr;
     const bool overlap_prefetch =
-        !is_prefill && !overlap_spill && pre_moe_shortcut &&
+        !is_prefill && !overlap_spill && !overlap_resident && pre_moe_shortcut &&
         state_->prefetch_stream_.get() != nullptr &&
-        can_use_cached_decode(lw.moe, rows, make_latent_moe_shape(arch, model_));
+        can_use_cached_decode(lw.moe, rows, pre_mshape);
     nn::Tensor<int32_t> pre_idx_raw{};
     nn::Tensor<int32_t> pre_idx_remapped{};
     nn::Tensor<float> pre_wts{};
     nn::Tensor<__nv_bfloat16> pre_x_lat{};
+    nn::Tensor<float> pre_lat_out_f32{};
     std::optional<PrefetchJoinGuard> prefetch_guard;
-    if (overlap_spill) {
+    std::optional<PrefetchJoinGuard> moe_side_guard;
+    if (overlap_spill || overlap_resident) {
         pre_idx_raw = c.alloc<int32_t>(rows, model_.top_k);
-        pre_idx_remapped = c.alloc<int32_t>(rows, model_.top_k);
+        if (overlap_spill) pre_idx_remapped = c.alloc<int32_t>(rows, model_.top_k);
         pre_wts = c.alloc<float>(rows, model_.top_k);
         pre_x_lat = c.alloc<__nv_bfloat16>(rows, arch.moe_latent_dim);
         nn::Linear{lw.moe.latent_down, nullptr, &facts(), &paths()}.forward(c, x_moe_pre, pre_x_lat);
@@ -1091,9 +1112,51 @@ void NemochonkRuntime::emit_transformer_block(
                 .routed_scaling_factor = model_.routed_scaling_factor,
             };
             kernels::dense::router(rargs, facts(), paths(), c.stream);
-            weights_->spill_moe->record_layer_ring(
-                lw.moe.spill_index, rows, pre_idx_raw.data, pre_idx_remapped.data,
-                reinterpret_cast<const uint16_t*>(pre_x_lat.data), c.stream, enable_pdl);
+            if (overlap_spill) {
+                weights_->spill_moe->record_layer_ring(
+                    lw.moe.spill_index, rows, pre_idx_raw.data, pre_idx_remapped.data,
+                    reinterpret_cast<const uint16_t*>(pre_x_lat.data), c.stream, enable_pdl);
+            }
+        }
+        if (state_->shared_stream_.get() != nullptr) {
+            pre_lat_out_f32 = c.alloc<float>(rows, arch.moe_latent_dim);
+            const kernels::moe::Workspace mws{
+                state_->moe_scratch, state_->moe_scratch_bytes,
+                state_->moe_counters, state_->moe_counter_bytes};
+            nn::MoE moe{
+                .experts = lw.moe.experts,
+                .router_w = nullptr,
+                .router_bias = lw.moe.router_bias,
+                .facts = &facts(),
+                .paths = &paths(),
+                .shape = pre_mshape,
+                .blas_workspace_bytes = kernels::blas::k_default_workspace_bytes,
+                .lora = nullptr,
+                .router_score = model_.router_score,
+                .routed_scaling_factor = model_.routed_scaling_factor,
+                .router_bias_alt = nullptr,
+            };
+            const int32_t* const idx_side =
+                overlap_spill ? pre_idx_remapped.data : pre_idx_raw.data;
+            nn::Ctx side_m = nn::Ctx::measure();
+            moe.decode_chunked(side_m, pre_x_lat, idx_side, pre_wts.data, pre_lat_out_f32.data,
+                               mws);
+            auto side_ws = c.alloc_ws(side_m.peak_bytes);
+            if (!c.is_measuring()) {
+                CUDA_CHECK(cudaEventRecord(state_->ev_shared_start_.get(),
+                                           static_cast<cudaStream_t>(c.stream)));
+                CUDA_CHECK(cudaStreamWaitEvent(
+                    static_cast<cudaStream_t>(state_->shared_stream_.get()),
+                    state_->ev_shared_start_.get(), 0));
+                nn::Ctx c_side = nn::Ctx::over(
+                    side_ws.data, side_ws.bytes,
+                    static_cast<cudaStream_t>(state_->shared_stream_.get()));
+                moe.decode_chunked(c_side, pre_x_lat, idx_side, pre_wts.data, pre_lat_out_f32.data,
+                                   mws);
+                CUDA_CHECK(cudaEventRecord(state_->ev_shared_done_.get(),
+                                           static_cast<cudaStream_t>(state_->shared_stream_.get())));
+                moe_side_guard.emplace(c.stream, state_->ev_shared_done_.get());
+            }
         }
     } else if (overlap_prefetch) {
         pre_idx_raw = c.alloc<int32_t>(rows, model_.top_k);
@@ -1261,11 +1324,14 @@ void NemochonkRuntime::emit_transformer_block(
         const void* l2_warm_ptr = (l2_warm_b > 0) ? lw.moe.latent_up.data : nullptr;
         run_latent_moe_exec(
             c, lw.moe, x_ffn, x_routed, ffn_out, moe_routed_out, rows, is_prefill,
-            (overlap_spill || overlap_prefetch) ? pre_idx_remapped.data : nullptr,
-            (overlap_spill || overlap_prefetch) ? pre_wts.data : nullptr,
+            (overlap_spill || overlap_prefetch)
+                ? pre_idx_remapped.data
+                : (overlap_resident ? pre_idx_raw.data : nullptr),
+            (overlap_spill || overlap_resident || overlap_prefetch) ? pre_wts.data : nullptr,
             prefetch_guard.has_value() ? &*prefetch_guard : nullptr, ffn_q8,
-            overlap_spill ? pre_idx_raw.data : nullptr,
-            overlap_spill ? pre_x_lat.data : nullptr, l2_warm_ptr, l2_warm_b);
+            (overlap_spill || overlap_resident) ? pre_idx_raw.data : nullptr,
+            (overlap_spill || overlap_resident) ? pre_x_lat.data : nullptr, l2_warm_ptr, l2_warm_b,
+            pre_lat_out_f32.data, moe_side_guard.has_value() ? &*moe_side_guard : nullptr);
         const edit::Visit mlp_edit = edit_plan_.mlp_at(block_idx);
         const float* steer_f32 = mlp_edit.has_steer() ? mlp_edit.steer_vec : nullptr;
         if (!c.is_measuring()) {

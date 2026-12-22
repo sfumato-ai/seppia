@@ -528,7 +528,7 @@ void NemochonkRuntime::allocate_state_core(int max_ctx_tokens, int max_slots, in
         st.ev_prefetch_done_ = cuda::Event::create();
     }
     if (st.shared_stream_.get() == nullptr) {
-        st.shared_stream_ = cuda::OwnedStream::create(true);
+        st.shared_stream_ = cuda::OwnedStream::create(false);
         st.ev_shared_start_ = cuda::Event::create();
         st.ev_shared_done_ = cuda::Event::create();
     }

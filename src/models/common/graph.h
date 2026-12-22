@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/cuda_check.h"
+#include "core/graph.h"
 #include "core/perf.h"
 
 #include <cuda_runtime.h>
@@ -134,7 +135,8 @@ struct GraphCache {
     }
 
     void clear(Stream stream = nullptr) noexcept {
-        if (stream != nullptr && !entries.empty()) {
+        if (entries.empty()) return;
+        if (stream != nullptr) {
             cuda::drain_teardown(stream);
         }
         for (auto& entry : entries) {
@@ -144,6 +146,31 @@ struct GraphCache {
             }
         }
         entries.clear();
+        cuda::trim_graph_mem_pool();
+    }
+
+    template <class Pred>
+    std::size_t evict_where(Pred&& pred, Stream stream = nullptr) noexcept {
+        std::size_t evicted = 0;
+        bool synced = false;
+        for (auto it = entries.begin(); it != entries.end();) {
+            if (pred(it->key)) {
+                if (!synced && stream != nullptr) {
+                    cuda::drain_teardown(stream);
+                    synced = true;
+                }
+                if (it->exec) {
+                    cudaGraphExecDestroy(it->exec);
+                    it->exec = nullptr;
+                }
+                it = entries.erase(it);
+                ++evicted;
+            } else {
+                ++it;
+            }
+        }
+        if (evicted > 0) cuda::trim_graph_mem_pool();
+        return evicted;
     }
 };
 
@@ -195,7 +222,8 @@ GraphCaptureResult capture_into_cache(GraphCache<Key, Payload, MaxEntries>& cach
     }
 
     GraphExecHandle exec_guard;
-    const cudaError_t inst_err = cudaGraphInstantiate(&exec_guard.exec, captured.graph, 0);
+    const cudaError_t inst_err =
+        cuda::instantiate_graph_with_priority(&exec_guard.exec, captured.graph);
     if (inst_err != cudaSuccess || exec_guard.exec == nullptr) {
         (void)cudaGetLastError();
         return {GraphReplay::fallback, cudaGetErrorName(inst_err)};

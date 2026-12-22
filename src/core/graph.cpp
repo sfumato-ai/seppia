@@ -1,12 +1,48 @@
 #include "core/graph.h"
 
 #include "core/cuda_check.h"
+#include "core/perf.h"
 
+#include <atomic>
 #include <cstddef>
 #include <stdexcept>
 #include <utility>
 
 namespace seppia::cuda {
+
+cudaError_t instantiate_graph_with_priority(cudaGraphExec_t* out_exec, cudaGraph_t graph) noexcept {
+#if CUDART_VERSION >= 12000
+    static std::atomic<bool> use_priority{true};
+    if (use_priority.load(std::memory_order_relaxed)) {
+        const cudaError_t err =
+            cudaGraphInstantiateWithFlags(out_exec, graph, cudaGraphInstantiateFlagUseNodePriority);
+        if (err == cudaSuccess) return cudaSuccess;
+        (void)cudaGetLastError();
+        if (use_priority.exchange(false, std::memory_order_relaxed)) {
+            perf::state().note("graph_node_priority_unsupported",
+                               "cudaGraphInstantiateFlagUseNodePriority rejected; using default flags");
+        }
+    }
+#endif
+    return cudaGraphInstantiate(out_exec, graph, 0);
+}
+
+void trim_graph_mem_pool(int device_id) noexcept {
+#if CUDART_VERSION >= 11040
+    int dev = device_id;
+    if (dev < 0) {
+        if (cudaGetDevice(&dev) != cudaSuccess) {
+            (void)cudaGetLastError();
+            return;
+        }
+    }
+    if (cudaDeviceGraphMemTrim(dev) != cudaSuccess) {
+        (void)cudaGetLastError();
+    }
+#else
+    (void)device_id;
+#endif
+}
 
 Graph::~Graph() noexcept { reset(); }
 
@@ -50,7 +86,7 @@ void Graph::instantiate(Stream upload_stream) {
         exec_ = nullptr;
     }
     cudaGraphExec_t instantiated = nullptr;
-    const cudaError_t err = cudaGraphInstantiate(&instantiated, graph_, 0);
+    const cudaError_t err = instantiate_graph_with_priority(&instantiated, graph_);
     if (err != cudaSuccess) {
         if (instantiated != nullptr) (void)cudaGraphExecDestroy(instantiated);
         CUDA_CHECK(err);

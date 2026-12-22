@@ -575,7 +575,13 @@ std::unique_ptr<MtpWeights> load_mtp_weights(const NemochonkRuntime& rt,
         const auto* ed_ti = find_any(
             *bundle, {bp + "ffn_down_exps.weight", ml + "feed_forward.experts.w2.weight",
                       lml + "feed_forward.experts.w2.weight"});
-        if (eu_ti != nullptr && ed_ti != nullptr) {
+        const bool use_tiered_mtp_spill =
+            (!settings.weights_path.has_value() || settings.weights_path->empty()) &&
+            rt.weights().mtp_spill_index >= 0 && rt.weights().spill_moe != nullptr;
+        if (use_tiered_mtp_spill) {
+            w->moe.experts = rt.weights().spill_moe->layer_gpu_view(rt.weights().mtp_spill_index);
+            w->moe.spill_index = rt.weights().mtp_spill_index;
+        } else if (eu_ti != nullptr && ed_ti != nullptr) {
             std::vector<std::byte> raw_u(eu_ti->bytes);
             bundle->read_bytes(eu_ti->name, raw_u.data(), raw_u.size());
             void* dev_u = w->heap.alloc(raw_u.size(), k_align);

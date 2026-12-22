@@ -38,4 +38,8 @@ class Graph {
     cudaGraphExec_t exec_ = nullptr;
 };
 
+cudaError_t instantiate_graph_with_priority(cudaGraphExec_t* out_exec, cudaGraph_t graph) noexcept;
+
+void trim_graph_mem_pool(int device_id = -1) noexcept;
+
 }  // namespace seppia::cuda

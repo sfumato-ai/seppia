@@ -372,11 +372,28 @@ gpu::ModelFootprint probe_nemochonk_footprint(const FootprintProbeInput& in) {
             fp.supports_cpu_miss_compute = !is_exl3 && has_mxfp4_scales;
         }
         fp.supports_mmap_experts = fp.supports_cpu_miss_compute;
-    }
 
-    if (fp.moe_layers.size() == k_moe_miss_weights.size()) {
-        for (std::size_t mi = 0; mi < fp.moe_layers.size(); ++mi) {
-            fp.moe_layers[mi].slot_weight = k_moe_miss_weights[mi];
+        if (fp.moe_layers.size() == k_moe_miss_weights.size()) {
+            for (std::size_t mi = 0; mi < fp.moe_layers.size(); ++mi) {
+                fp.moe_layers[mi].slot_weight = k_moe_miss_weights[mi];
+            }
+        }
+
+        const bool tier_mtp_experts =
+            has_mtp && arch.mtp.is_moe && !fp.moe_layers.empty() && fp.supports_cpu_miss_compute;
+        if (tier_mtp_experts) {
+            const std::size_t mtp_exp_bytes =
+                static_cast<std::size_t>(cfg.experts) * est_slab;
+            fp.drafter_bytes =
+                (fp.drafter_bytes > mtp_exp_bytes) ? (fp.drafter_bytes - mtp_exp_bytes) : 0u;
+            fp.moe_layers.push_back(gpu::LayerExpertFootprint{
+                .layer = arch.schedule.num_blocks(),
+                .experts = cfg.experts,
+                .top_k = cfg.top_k,
+                .expert_slab_bytes = est_slab,
+                .size_class_id = 0,
+                .slot_weight = k_mtp_moe_slot_weight,
+            });
         }
     }
 

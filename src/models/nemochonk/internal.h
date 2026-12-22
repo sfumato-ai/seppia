@@ -304,6 +304,7 @@ struct Weights {
     std::vector<cuda::PinnedHost> moe_pinned;
     model::MoeCacheBank moe_cache;
     std::unique_ptr<SpillMoe> spill_moe;
+    int mtp_spill_index = -1;
     int moe_host_layers = 0;
     std::size_t moe_host_bytes = 0;
 
@@ -666,7 +667,9 @@ class NemochonkRuntime final : public ModelRuntime {
                              const int32_t* pre_idx_raw = nullptr,
                              const __nv_bfloat16* pre_x_lat = nullptr,
                              const void* next_dense_weight = nullptr,
-                             std::size_t next_dense_bytes = 0);
+                             std::size_t next_dense_bytes = 0,
+                             float* pre_lat_out_f32 = nullptr,
+                             PrefetchJoinGuard* moe_side_guard = nullptr);
 
   private:
     void allocate_state_core(int max_ctx_tokens, int max_slots, int reserved_kv_pages,

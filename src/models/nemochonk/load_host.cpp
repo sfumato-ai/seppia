@@ -649,6 +649,19 @@ MoeSpillSlotPlan resolve_moe_spill_slots(const gpu::MemoryPlan& plan, const Sche
         ++spilled_count;
     }
 
+    for (const gpu::LayerExpertPlan& lep : plan.expert_layers) {
+        if (lep.layer == schedule.num_blocks()) {
+            if (lep.peer_vram_slots == 0 && lep.primary_vram_slots < num_experts) {
+                const int fs = std::clamp(lep.fetch_scratch_slots, 0, num_experts - 1);
+                const int max_lru = std::max(0, num_experts - 1 - fs);
+                out.mtp_vram_slots = std::clamp(lep.primary_vram_slots, 0, max_lru);
+            } else {
+                out.mtp_vram_slots = num_experts;
+            }
+            break;
+        }
+    }
+
     if (spilled_count == 0) return out;
     out.is_spilled = true;
 

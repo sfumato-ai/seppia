@@ -3392,35 +3392,35 @@ void dispatch_h(int cols, Fn&& fn) {
 }
 
 template <int H, int k_m_cap, bool EmitProb>
-void launch_pass1_m(int m, int pass1_ctas, bool use_s8, float softcap, const Index& idx,
-                    const ScratchView& sv, Stream stream) {
+void launch_pass1_m(int m, int active_rows, int pass1_ctas, bool use_s8, float softcap,
+                    const Index& idx, const ScratchView& sv, Stream stream) {
     const auto* p01 = reinterpret_cast<const uint4*>(idx.plane01);
     const auto* p2 = reinterpret_cast<const uint2*>(idx.plane2);
     const auto* m01 = reinterpret_cast<const float2*>(idx.meta01);
     const dim3 grid(static_cast<unsigned>(pass1_ctas));
     if (use_s8) {
         pass1_plane012_s8_kernel<H, k_m_cap, EmitProb><<<grid, 256, 0, stream>>>(
-            m, p01, p2, m01, idx.meta2, idx.rows, idx.cols, softcap, sv.hdr, sv.est);
+            m, p01, p2, m01, idx.meta2, active_rows, idx.cols, softcap, sv.hdr, sv.est);
     } else {
         pass1_plane012_b1_kernel<H, k_m_cap, EmitProb><<<grid, 256, 0, stream>>>(
-            m, p01, p2, m01, idx.meta2, idx.rows, idx.cols, softcap, sv.hdr, sv.est);
+            m, p01, p2, m01, idx.meta2, active_rows, idx.cols, softcap, sv.hdr, sv.est);
     }
     CUDA_CHECK(cudaGetLastError());
 }
 
 template <int H, int k_m_cap>
-void launch_refine3(int m, int pass1_ctas, bool use_s8, const Index& idx,
+void launch_refine3(int m, int active_rows, int pass1_ctas, bool use_s8, const Index& idx,
                     const ScratchView& sv, Stream stream) {
     const auto* p3 = reinterpret_cast<const uint2*>(idx.plane3);
     const auto* m3 = reinterpret_cast<const float4*>(idx.meta3);
     const dim3 grid(static_cast<unsigned>(pass1_ctas));
     if (use_s8) {
         refine_plane3_s8_kernel<H, k_m_cap><<<grid, 256, 0, stream>>>(
-            m, p3, m3, idx.rows, idx.cols, sv.hdr, sv.est, sv.surv3_rows, sv.surv3_masks,
+            m, p3, m3, active_rows, idx.cols, sv.hdr, sv.est, sv.surv3_rows, sv.surv3_masks,
             sv.surv4_rows, sv.surv4_masks);
     } else {
         refine_plane3_b1_kernel<H, k_m_cap><<<grid, 256, 0, stream>>>(
-            m, p3, m3, idx.rows, idx.cols, sv.hdr, sv.est, sv.surv3_rows, sv.surv3_masks,
+            m, p3, m3, active_rows, idx.cols, sv.hdr, sv.est, sv.surv3_rows, sv.surv3_masks,
             sv.surv4_rows, sv.surv4_masks);
     }
     CUDA_CHECK(cudaGetLastError());
@@ -3448,25 +3448,26 @@ void launch_seed_step(unsigned blocks, const __nv_bfloat16* x_bf16, const weight
 }
 
 template <int H, bool IsTopK, int k_m_cap, bool EmitProb>
-void launch_multi_stages(const __nv_bfloat16* x_bf16, int m, int pass1_ctas, int n_cands,
-                         bool use_s8, int top_k, float softcap, bool round_bf16_out,
+void launch_multi_stages(const __nv_bfloat16* x_bf16, int m, int active_rows, int pass1_ctas,
+                         int n_cands, bool use_s8, int top_k, float softcap, bool round_bf16_out,
                          const weights::Dense& w, const Index& idx, unsigned filter_grid,
                          const ScratchView& sv, Stream stream) {
-    launch_pass1_m<H, k_m_cap, EmitProb>(m, pass1_ctas, use_s8, softcap, idx, sv, stream);
+    launch_pass1_m<H, k_m_cap, EmitProb>(m, active_rows, pass1_ctas, use_s8, softcap, idx, sv,
+                                         stream);
     launch_seed_step<IsTopK>(static_cast<unsigned>(m), x_bf16, w, n_cands, top_k, softcap,
                              round_bf16_out, sv, stream);
     filter_kernel<3><<<filter_grid, 256, 0, stream>>>(
-        idx.r3_w, sv.est, m, idx.rows, sv.hdr, sv.surv3_rows, sv.surv3_masks);
+        idx.r3_w, sv.est, m, active_rows, sv.hdr, sv.surv3_rows, sv.surv3_masks);
     CUDA_CHECK(cudaGetLastError());
-    launch_refine3<H, k_m_cap>(m, pass1_ctas, use_s8, idx, sv, stream);
+    launch_refine3<H, k_m_cap>(m, active_rows, pass1_ctas, use_s8, idx, sv, stream);
 }
 
 template <int H, bool IsTopK, bool EmitProb>
 void launch_pipeline_h(const __nv_bfloat16* x_bf16, int m, int top_k, float softcap,
                        bool round_bf16_out, const weights::Dense& w, const Index& idx,
                        int32_t* ids_out, float* vals_out, const ScratchView& sv, Stream stream,
-                       Stats* stats_dev) {
-    const int rows = idx.rows;
+                       Stats* stats_dev, int active_rows) {
+    const int rows = active_rows;
     const bool use_s8 = resolve_use_s8(idx);
     const int pass1_ctas = resolve_pass1_ctas(idx, use_s8);
     const int n_cands = pass1_ctas * std::min(8, k_max_ctas / std::max(1, pass1_ctas));
@@ -3516,19 +3517,19 @@ void launch_pipeline_h(const __nv_bfloat16* x_bf16, int m, int top_k, float soft
         }
         CUDA_CHECK(cudaGetLastError());
 
-        launch_refine3<H, 1>(1, pass1_ctas, use_s8, idx, sv, stream);
+        launch_refine3<H, 1>(1, rows, pass1_ctas, use_s8, idx, sv, stream);
     } else if (m == 2) {
-        launch_multi_stages<H, IsTopK, 2, EmitProb>(x_bf16, m, pass1_ctas, n_cands, use_s8, top_k,
-                                                    softcap, round_bf16_out, w, idx, filter_grid,
-                                                    sv, stream);
+        launch_multi_stages<H, IsTopK, 2, EmitProb>(x_bf16, m, rows, pass1_ctas, n_cands, use_s8,
+                                                    top_k, softcap, round_bf16_out, w, idx,
+                                                    filter_grid, sv, stream);
     } else if (m <= 4) {
-        launch_multi_stages<H, IsTopK, 4, EmitProb>(x_bf16, m, pass1_ctas, n_cands, use_s8, top_k,
-                                                    softcap, round_bf16_out, w, idx, filter_grid,
-                                                    sv, stream);
+        launch_multi_stages<H, IsTopK, 4, EmitProb>(x_bf16, m, rows, pass1_ctas, n_cands, use_s8,
+                                                    top_k, softcap, round_bf16_out, w, idx,
+                                                    filter_grid, sv, stream);
     } else if (m <= k_max_rows) {
-        launch_multi_stages<H, IsTopK, 8, EmitProb>(x_bf16, m, pass1_ctas, n_cands, use_s8, top_k,
-                                                    softcap, round_bf16_out, w, idx, filter_grid,
-                                                    sv, stream);
+        launch_multi_stages<H, IsTopK, 8, EmitProb>(x_bf16, m, rows, pass1_ctas, n_cands, use_s8,
+                                                    top_k, softcap, round_bf16_out, w, idx,
+                                                    filter_grid, sv, stream);
     } else if constexpr (!EmitProb) {
         const auto* p01 = reinterpret_cast<const uint4*>(idx.plane01);
         const auto* p2 = reinterpret_cast<const uint2*>(idx.plane2);
@@ -3669,27 +3670,31 @@ void build(const weights::Dense& w, const Index& idx, Stream stream) {
 
 void argmax(const void* x_bf16, int m, const weights::Dense& w, const Index& idx, int32_t* out,
             const Workspace& ws, Stream stream, Stats* stats_dev, float softcap,
-            float* max_prob_out) {
+            float* max_prob_out, int vocab_limit) {
     SEPPIA_CHECK(x_bf16 && out && ws.scratch, "head::pruned::argmax: null argument");
     SEPPIA_CHECK(m >= 1 && m <= k_max_batch_rows, "head::pruned::argmax: m must be in 1..32");
     SEPPIA_CHECK(max_prob_out == nullptr || m <= k_max_rows,
                  "head::pruned::argmax: max_prob_out requires m <= k_max_rows");
     validate_weights(w);
     validate_index(idx, w.rows, w.cols);
+    SEPPIA_CHECK(vocab_limit >= 0 && vocab_limit <= w.rows,
+                 "head::pruned::argmax: vocab_limit out of range");
     SEPPIA_CHECK(ws.scratch_bytes >= workspace_bytes(m, w.rows),
                  "head::pruned::argmax: workspace too small");
 
+    const int active_rows = (vocab_limit > 0 && vocab_limit < w.rows) ? vocab_limit : w.rows;
     const ScratchView sv = bind_view(ws, m, w.rows);
     const auto* x = static_cast<const __nv_bfloat16*>(x_bf16);
     if (max_prob_out != nullptr) {
         dispatch_h(w.cols, [&](auto h_tag) {
             launch_pipeline_h<decltype(h_tag)::value, false, true>(
-                x, m, 1, softcap, false, w, idx, out, max_prob_out, sv, stream, stats_dev);
+                x, m, 1, softcap, false, w, idx, out, max_prob_out, sv, stream, stats_dev,
+                active_rows);
         });
     } else {
         dispatch_h(w.cols, [&](auto h_tag) {
             launch_pipeline_h<decltype(h_tag)::value, false, false>(
-                x, m, 1, softcap, false, w, idx, out, nullptr, sv, stream, stats_dev);
+                x, m, 1, softcap, false, w, idx, out, nullptr, sv, stream, stats_dev, active_rows);
         });
     }
 }
@@ -3710,7 +3715,8 @@ void topk(const void* x_bf16, int m, int top_k, const weights::Dense& w, const I
     const auto* x = static_cast<const __nv_bfloat16*>(x_bf16);
     dispatch_h(w.cols, [&](auto h_tag) {
         launch_pipeline_h<decltype(h_tag)::value, true, false>(
-            x, m, top_k, 0.0f, round_bf16_out, w, idx, ids_out, vals_out, sv, stream, stats_dev);
+            x, m, top_k, 0.0f, round_bf16_out, w, idx, ids_out, vals_out, sv, stream, stats_dev,
+            w.rows);
     });
 }
 

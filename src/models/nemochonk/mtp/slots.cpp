@@ -24,7 +24,14 @@ MtpDrafter::BatchHeads MtpDrafter::select_batch_heads(int steps, bool greedy, bo
     bh.use_pruned_d0 = greedy && rt_.state().pruned_unembed.ready;
     bh.use_pruned_d1 = bh.use_pruned_d0;
     bh.flags = sparse ? static_cast<uint16_t>(k_step_mtp_sparse) : uint16_t{0};
-    if (bh.use_pruned_d0 && steps <= 1) return bh;
+    if (bh.use_pruned_d0) {
+        if (steps > 1) {
+            const bool use_128k = allow_128k_escalation && shortlist_escalated_128k_;
+            bh.flags |= use_128k ? static_cast<uint16_t>(k_step_mtp_shortlist_128k)
+                                 : static_cast<uint16_t>(k_step_mtp_shortlist_narrow);
+        }
+        return bh;
+    }
 
     const weights::Dense& draft_head = ensure_draft_lm_head(stream);
     if (!bh.use_pruned_d0) {
