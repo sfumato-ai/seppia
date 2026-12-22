@@ -26,13 +26,63 @@
 
 namespace seppia::models::deepseek {
 
+struct GraphKey {
+    int width = 1;
+    int pos_mode = 0;
+    int kv_format = 0;
+    int head_mode = 0;
+    int pruned_top_k = 0;
+    uint32_t source_mode_mask = 0;
+    bool record_taps = false;
+    bool record_verify_history = false;
+    int spec_mode = 0;
+    uint64_t active_lora_hash = 0;
+    uint64_t edit_plan_hash = 0;
+    int max_active_experts = 0;
+    bool has_images = false;
+    int device_index = 0;
+    int island = -1;
+
+    bool operator==(const GraphKey&) const noexcept = default;
+
+    uint64_t hash() const noexcept {
+        uint64_t h = 14695981039346656037ULL;
+        auto mix = [&](uint64_t v) {
+            h ^= v;
+            h *= 1099511628211ULL;
+        };
+        mix(static_cast<uint64_t>(width));
+        mix(static_cast<uint64_t>(pos_mode));
+        mix(static_cast<uint64_t>(kv_format));
+        mix(static_cast<uint64_t>(head_mode));
+        mix(static_cast<uint64_t>(pruned_top_k));
+        mix(static_cast<uint64_t>(source_mode_mask));
+        mix(static_cast<uint64_t>(record_taps));
+        mix(static_cast<uint64_t>(record_verify_history));
+        mix(static_cast<uint64_t>(spec_mode));
+        mix(active_lora_hash);
+        mix(edit_plan_hash);
+        mix(static_cast<uint64_t>(max_active_experts));
+        mix(static_cast<uint64_t>(has_images));
+        mix(static_cast<uint64_t>(device_index));
+        mix(static_cast<uint64_t>(island));
+        return h;
+    }
+};
+
+struct GraphKeyHash {
+    std::size_t operator()(const GraphKey& key) const noexcept {
+        return static_cast<std::size_t>(key.hash());
+    }
+};
+
 struct GraphCache {
-    std::unordered_map<uint64_t, cuda::Graph> entries;
+    std::unordered_map<GraphKey, cuda::Graph, GraphKeyHash> entries;
 
     void clear() noexcept { entries.clear(); }
 
     template <class Fn>
-    model::GraphCaptureResult replay_or_capture(uint64_t key, Stream stream, Fn&& body) {
+    model::GraphCaptureResult replay_or_capture(const GraphKey& key, Stream stream, Fn&& body) {
         auto it = entries.find(key);
         if (it != entries.end() && it->second.is_ready()) {
             it->second.launch(stream);
@@ -50,59 +100,6 @@ struct GraphCache {
             (void)cudaGetLastError();
             return {model::GraphReplay::fallback, "capture_failed"};
         }
-    }
-};
-
-struct GraphKey {
-    int width = 1;
-    int pos_mode = 0;
-    int kv_format = 0;
-    int head_mode = 0;
-    int pruned_top_k = 0;
-    bool sparse_indexer_active = false;
-    bool level2_active = false;
-    bool record_taps = false;
-    int spec_mode = 0;
-    uint64_t active_lora_hash = 0;
-    uint64_t edit_plan_hash = 0;
-    int max_active_experts = 0;
-    bool has_images = false;
-    int device_index = 0;
-    int island = -1;
-
-    bool operator==(const GraphKey& o) const noexcept {
-        return width == o.width && pos_mode == o.pos_mode && kv_format == o.kv_format &&
-               head_mode == o.head_mode && pruned_top_k == o.pruned_top_k &&
-               sparse_indexer_active == o.sparse_indexer_active &&
-               level2_active == o.level2_active && record_taps == o.record_taps &&
-               spec_mode == o.spec_mode && active_lora_hash == o.active_lora_hash &&
-               edit_plan_hash == o.edit_plan_hash &&
-               max_active_experts == o.max_active_experts && has_images == o.has_images &&
-               device_index == o.device_index && island == o.island;
-    }
-
-    uint64_t hash() const noexcept {
-        uint64_t h = 14695981039346656037ULL;
-        auto mix = [&](uint64_t v) {
-            h ^= v;
-            h *= 1099511628211ULL;
-        };
-        mix(static_cast<uint64_t>(width));
-        mix(static_cast<uint64_t>(pos_mode));
-        mix(static_cast<uint64_t>(kv_format));
-        mix(static_cast<uint64_t>(head_mode));
-        mix(static_cast<uint64_t>(pruned_top_k));
-        mix(static_cast<uint64_t>(sparse_indexer_active));
-        mix(static_cast<uint64_t>(level2_active));
-        mix(static_cast<uint64_t>(record_taps));
-        mix(static_cast<uint64_t>(spec_mode));
-        mix(active_lora_hash);
-        mix(edit_plan_hash);
-        mix(static_cast<uint64_t>(max_active_experts));
-        mix(static_cast<uint64_t>(has_images));
-        mix(static_cast<uint64_t>(device_index));
-        mix(static_cast<uint64_t>(island));
-        return h;
     }
 };
 

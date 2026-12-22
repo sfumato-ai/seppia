@@ -69,7 +69,10 @@ void LmHead::forward(Ctx& c, Tensor<const __nv_bfloat16> x, Tensor<float> logits
                     c.alloc_ws(kernels::dense::mxfp8_swizzled_scale_bytes(m_pad, in_features()));
                 auto y_bf16 = c.alloc<__nv_bfloat16>(m_pad, vocab_size());
                 auto blas_ws = c.alloc_ws(blas_workspace_bytes);
-                if (c.is_measuring()) return;
+                if (c.is_measuring()) {
+                    path = pick_head_path(w, x.rows, f, p, false);
+                    continue;
+                }
                 kernels::dense::quantize_mxfp8_rows(x.data, x.rows, m_pad, in_features(),
                                                     x_fp8.data, nullptr,
                                                     static_cast<uint8_t*>(x_sc_ws.data), c.stream);

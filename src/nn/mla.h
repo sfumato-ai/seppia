@@ -26,6 +26,7 @@ struct DualLatentCacheView {
     int ring_slots = 136;
     int page_tokens = kernels::attn::mla::k_default_page_tokens;
     int compress_len = 0;
+    int max_compress_len = 0;
     const std::int32_t* compress_len_dev = nullptr;
     const std::int32_t* post_compress_len_dev = nullptr;
     const std::int64_t* comp_pos_i64_dev = nullptr;

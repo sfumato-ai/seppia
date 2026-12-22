@@ -117,7 +117,11 @@ void DualLatentAttention::forward(Ctx& c, Tensor<const __nv_bfloat16> x, int pos
         iw_buf = c.alloc<float>(tokens, indexer_heads);
         if (c.is_measuring() || post_compress_len > indexer_topk ||
             cache.compress_len_dev != nullptr) {
-            const int cap_len = std::max(post_compress_len, indexer_topk);
+            const int bound_len =
+                (cache.compress_len_dev != nullptr && cache.max_compress_len > 0)
+                    ? std::max(post_compress_len, cache.max_compress_len)
+                    : post_compress_len;
+            const int cap_len = std::max(bound_len, indexer_topk);
             score_scratch = c.alloc<float>(tokens, cap_len);
         }
     }
@@ -243,15 +247,23 @@ void DualLatentAttention::forward(Ctx& c, Tensor<const __nv_bfloat16> x, int pos
     if (run_indexer && indexer_wq.data != nullptr && indexer_w_proj.data != nullptr) {
         Linear lin_iq{.w = indexer_wq, .facts = &f, .paths = &p, .blas_workspace_bytes = blas_workspace_bytes};
         lin_iq.forward(c, q_low, iq_buf);
-        auto iw_ws = c.alloc_ws(blas_workspace_bytes);
-        if (!c.is_measuring()) {
-            if (indexer_w_proj.format == weights::DenseFormat::bf16) {
+        if (indexer_w_proj.format == weights::DenseFormat::bf16) {
+            auto iw_ws = c.alloc_ws(blas_workspace_bytes);
+            if (!c.is_measuring()) {
                 kernels::blas::bf16_gemm(x.data, hidden, indexer_w_proj.data, hidden, iw_buf.data,
                                          indexer_heads, true, tokens, indexer_heads, hidden,
                                          iw_ws.data, iw_ws.bytes, c.stream, p.prefill_gemm, f.sms);
-            } else {
-                kernels::dense::gemv(x.data, tokens, hidden, indexer_w_proj, iw_buf.data, f, p,
-                                     c.stream);
+            }
+        } else {
+            auto iw_scope = c.scope();
+            auto iw_bf16 = c.alloc<__nv_bfloat16>(tokens, indexer_heads);
+            Linear lin_iw{.w = indexer_w_proj,
+                          .facts = &f,
+                          .paths = &p,
+                          .blas_workspace_bytes = blas_workspace_bytes};
+            lin_iw.forward(c, x, iw_bf16);
+            if (!c.is_measuring()) {
+                kernels::norm::bf16_to_f32(iw_bf16.data, iw_buf.data, iw_buf.numel(), c.stream);
             }
         }
     }
@@ -329,6 +341,10 @@ void DualLatentAttention::forward(Ctx& c, Tensor<const __nv_bfloat16> x, int pos
                                                               : cache.compress_len_dev)
                     : nullptr;
             sargs.compress_len_dev = active_clen_dev;
+            sargs.max_compress_len =
+                (active_clen_dev != nullptr && cache.max_compress_len > 0)
+                    ? cache.max_compress_len
+                    : score_scratch.cols;
             sargs.pos_base = pos_base;
             sargs.pos_dev = pos_dev;
             sargs.compress_ratio = cache.compress_ratio;

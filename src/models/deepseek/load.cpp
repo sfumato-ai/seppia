@@ -13,6 +13,7 @@
 #include "kernels/dense/dense.h"
 #include "lora/lora.h"
 #include "models/common/host_table.h"
+#include "models/common/moe_lora.h"
 #include "models/common/weight_layout.h"
 #include "models/deepseek/names.h"
 #include "seppia/vram.h"
@@ -237,10 +238,36 @@ bool try_narrow_f32_to_mxfp8_block32(const std::vector<float>& vals, int rows, i
     return true;
 }
 
+struct DeepSeekLoraCtx {
+    const lora::Stack* stack = nullptr;
+    std::unordered_set<std::string> applied;
+    std::unordered_map<std::string, std::string> alias_map;
+};
+
+std::string expert_lora_key(int layer, std::string_view proj) {
+    return "model.layers." + std::to_string(layer) + ".mlp.experts." + std::string(proj) +
+           ".weight";
+}
+
+std::optional<lora::Alias> resolve_deepseek_lora_alias(const void* ctx, std::string_view raw_key) {
+    const auto* lc = static_cast<const DeepSeekLoraCtx*>(ctx);
+    if (lc == nullptr) return std::nullopt;
+    const std::string_view stripped = lora::strip_prefixes(raw_key);
+    const std::string with_w =
+        stripped.ends_with(".weight") ? std::string(stripped) : (std::string(stripped) + ".weight");
+    if (auto it = lc->alias_map.find(with_w); it != lc->alias_map.end()) {
+        return lora::Alias{it->second, 0, false};
+    }
+    if (auto it = lc->alias_map.find(std::string(stripped)); it != lc->alias_map.end()) {
+        return lora::Alias{it->second, 0, false};
+    }
+    return std::nullopt;
+}
+
 weights::Dense load_dense(LoadedWeights& out, const checkpoint::Bundle& b, const TensorSlot& slot,
                           int rows, int cols, Stream stream, bool allow_missing = false,
                           bool allow_nvfp4_swizzle = false, bool try_narrow_fp8 = false,
-                          std::size_t* saved_bytes = nullptr) {
+                          std::size_t* saved_bytes = nullptr, DeepSeekLoraCtx* lora_ctx = nullptr) {
     weights::Dense d{};
     d.rows = rows;
     d.cols = cols;
@@ -255,6 +282,12 @@ weights::Dense load_dense(LoadedWeights& out, const checkpoint::Bundle& b, const
     }
     const checkpoint::TensorInfo* ti = b.find(slot.weight);
     SEPPIA_CHECK(ti != nullptr, "deepseek::load: missing tensor in bundle");
+    const bool has_lora = lora_ctx != nullptr && lora_ctx->stack != nullptr &&
+                          lora::has_entries(*lora_ctx->stack, lora::Apply::fold, slot.weight);
+    if (has_lora) {
+        try_narrow_fp8 = false;
+        allow_nvfp4_swizzle = false;
+    }
 
     if (try_narrow_fp8 &&
         (ti->storage == weights::Storage::f16 || ti->storage == weights::Storage::bf16) &&
@@ -286,6 +319,16 @@ weights::Dense load_dense(LoadedWeights& out, const checkpoint::Bundle& b, const
         }
         d.data = alloc_and_upload(out, bf.data(), n * sizeof(uint16_t), stream);
         d.format = weights::DenseFormat::bf16;
+        if (has_lora) {
+            const std::size_t fbytes =
+                lora::factor_bytes(*lora_ctx->stack, lora::Apply::fold, slot.weight);
+            cuda::DeviceBuffer fbuf(std::max<std::size_t>(fbytes, 256));
+            const auto factors = lora::read_factors(*lora_ctx->stack, lora::Apply::fold,
+                                                    slot.weight, fbuf.data(), stream);
+            lora::fold_bf16(const_cast<void*>(d.data), rows, cols, factors, stream);
+            cuda::sync_setup(stream);
+            lora_ctx->applied.insert(std::string(lora::strip_prefixes(slot.weight)));
+        }
         return d;
     }
 
@@ -323,6 +366,28 @@ weights::Dense load_dense(LoadedWeights& out, const checkpoint::Bundle& b, const
                                                        cols, swz, stream);
             d.swizzled_scales = swz;
         }
+    }
+    if (has_lora) {
+        void* wbf_ptr = nullptr;
+        if (d.format == weights::DenseFormat::bf16) {
+            wbf_ptr = const_cast<void*>(d.data);
+        } else {
+            const std::size_t bf_b =
+                static_cast<std::size_t>(rows) * static_cast<std::size_t>(cols) * sizeof(uint16_t);
+            out.gpu_bufs.emplace_back(bf_b);
+            wbf_ptr = out.gpu_bufs.back().data();
+            kernels::dense::dequant_rows(d, wbf_ptr, stream);
+        }
+        const std::size_t fbytes =
+            lora::factor_bytes(*lora_ctx->stack, lora::Apply::fold, slot.weight);
+        cuda::DeviceBuffer fbuf(std::max<std::size_t>(fbytes, 256));
+        const auto factors =
+            lora::read_factors(*lora_ctx->stack, lora::Apply::fold, slot.weight, fbuf.data(), stream);
+        lora::fold_bf16(wbf_ptr, rows, cols, factors, stream);
+        cuda::sync_setup(stream);
+        lora_ctx->applied.insert(std::string(lora::strip_prefixes(slot.weight)));
+        d = weights::Dense{wbf_ptr, nullptr, nullptr, nullptr, rows, cols, 0,
+                           weights::DenseFormat::bf16};
     }
     return d;
 }
@@ -627,6 +692,24 @@ void LoadedWeights::wake_from_ram(Stream stream) {
             fix_void(lw.experts.w2_scale);
             fix_f32(lw.experts.w2_factor);
         }
+        auto fix_u16 = [&](const uint16_t*& p) {
+            if (p == nullptr) return;
+            if (auto it = remap.find(static_cast<const void*>(p)); it != remap.end()) {
+                p = static_cast<const uint16_t*>(it->second);
+            }
+        };
+        for (int i = 0; i < lw.expert_lora.n_w1; ++i) {
+            fix_u16(lw.expert_lora.w1[i].a);
+            fix_u16(lw.expert_lora.w1[i].b);
+        }
+        for (int i = 0; i < lw.expert_lora.n_w3; ++i) {
+            fix_u16(lw.expert_lora.w3[i].a);
+            fix_u16(lw.expert_lora.w3[i].b);
+        }
+        for (int i = 0; i < lw.expert_lora.n_w2; ++i) {
+            fix_u16(lw.expert_lora.w2[i].a);
+            fix_u16(lw.expert_lora.w2[i].b);
+        }
         fix_dense(lw.engram_gpu.wkv);
         fix_f32(lw.engram_gpu.wg_f32);
     }
@@ -658,21 +741,123 @@ std::unique_ptr<LoadedWeights> load_weights(const RuntimeConfig& cfg, const Sche
     const GlobalTensorMap gm = resolve_global_tensors(bundle);
     const int d = out->cfg.hidden;
     const int v = out->cfg.vocab_size;
+    const int n_layers = out->cfg.num_layers;
+    std::vector<LayerTensorMap> layer_maps(static_cast<std::size_t>(n_layers));
+    for (int l = 0; l < n_layers; ++l) {
+        layer_maps[static_cast<std::size_t>(l)] = resolve_layer_tensors(
+            bundle, l, sched.is_kv_source(l), sched.is_index_source(l), sched.is_engram_layer(l));
+    }
 
-    out->embed = load_dense(*out, bundle, gm.embed, v, d, stream, false);
+    DeepSeekLoraCtx lora_ctx{};
+    std::unique_ptr<lora::Stack> lora_stack;
+    if (!cfg.loras.empty()) {
+        std::vector<lora::File> lfiles;
+        lfiles.reserve(cfg.loras.size());
+        for (const auto& [p, s] : cfg.loras) {
+            lfiles.push_back(lora::File{p, s, lora::Apply::fold});
+        }
+        std::vector<lora::Linear> linears;
+        auto add_linear = [&](const std::string& key, int rows, int cols,
+                              std::initializer_list<std::string> aliases = {}) {
+            if (key.empty() || rows <= 0 || cols <= 0) return;
+            linears.push_back(lora::Linear{key, rows, cols});
+            lora_ctx.alias_map[key] = key;
+            lora_ctx.alias_map[std::string(lora::strip_prefixes(key))] = key;
+            for (const std::string& a : aliases) {
+                if (!a.empty()) lora_ctx.alias_map[a] = key;
+            }
+        };
+        add_linear(gm.embed.weight, v, d, {"token_embd.weight", "embed_tokens.weight"});
+        if (!gm.lm_head.weight.empty() && gm.lm_head.weight != gm.embed.weight) {
+            add_linear(gm.lm_head.weight, v, d, {"output.weight", "lm_head.weight"});
+        }
+        const int hc = out->cfg.hc_count;
+        const int hc_rows = 2 * hc + hc * hc;
+        for (int l = 0; l < n_layers; ++l) {
+            const LayerTensorMap& tm = layer_maps[static_cast<std::size_t>(l)];
+            const std::string gp = "blk." + std::to_string(l) + ".";
+            const std::string hp = "layers." + std::to_string(l) + ".";
+            add_linear(tm.hc_attn_fn.weight, hc_rows, hc * d);
+            add_linear(tm.hc_ffn_fn.weight, hc_rows, hc * d);
+            add_linear(tm.wq_a.weight, out->cfg.q_lora_rank, d,
+                       {gp + "attn_q_a.weight", hp + "self_attn.q_a_proj.weight"});
+            add_linear(tm.wq_b.weight, out->cfg.q_heads * out->cfg.head_dim, out->cfg.q_lora_rank,
+                       {gp + "attn_q_b.weight", hp + "self_attn.q_b_proj.weight"});
+            add_linear(tm.wkv_a.weight, out->cfg.head_dim, d,
+                       {gp + "attn_kv_a_mqa.weight", hp + "self_attn.kv_a_proj_with_mqa.weight"});
+            add_linear(tm.wo_a.weight, out->cfg.o_groups * out->cfg.o_lora_rank,
+                       (out->cfg.q_heads * out->cfg.head_dim) / out->cfg.o_groups);
+            add_linear(tm.wo_b.weight, d, out->cfg.o_groups * out->cfg.o_lora_rank,
+                       {gp + "attn_output.weight", hp + "self_attn.o_proj.weight"});
+            if (sched.is_kv_source(l)) {
+                add_linear(tm.compress_kv.weight, out->cfg.head_dim, d);
+                if (!tm.compress_kv.weight.empty()) {
+                    add_linear(tm.compress_gate.weight, out->cfg.head_dim, d);
+                }
+                add_linear(tm.indexer_wk.weight, out->cfg.indexer_head_dim, out->cfg.head_dim);
+            }
+            if (sched.is_kv_source(l) || sched.is_index_source(l)) {
+                add_linear(tm.indexer_wq.weight,
+                           out->cfg.indexer_q_heads * out->cfg.indexer_head_dim,
+                           out->cfg.q_lora_rank);
+                add_linear(tm.indexer_w_proj.weight, out->cfg.indexer_q_heads, d);
+            }
+            add_linear(tm.router_w.weight, out->cfg.experts, d,
+                       {gp + "ffn_gate_inp.weight", hp + "mlp.gate.weight"});
+            add_linear(tm.shared_gate.weight, out->cfg.shared_inter_size, d,
+                       {gp + "ffn_gate_shexp.weight", hp + "mlp.shared_experts.gate_proj.weight"});
+            add_linear(tm.shared_up.weight, out->cfg.shared_inter_size, d,
+                       {gp + "ffn_up_shexp.weight", hp + "mlp.shared_experts.up_proj.weight"});
+            add_linear(tm.shared_down.weight, d, out->cfg.shared_inter_size,
+                       {gp + "ffn_down_shexp.weight", hp + "mlp.shared_experts.down_proj.weight"});
+            if (sched.is_engram_layer(l)) {
+                add_linear(tm.engram_wkv.weight, (hc + 1) * d, out->cfg.ple_embed_dim);
+            }
+            if (out->cfg.experts > 0) {
+                const std::string k1 = expert_lora_key(l, "gate_proj");
+                const std::string k3 = expert_lora_key(l, "up_proj");
+                const std::string k2 = expert_lora_key(l, "down_proj");
+                linears.push_back(lora::Linear{k1, out->cfg.inter_size, d, 0, false,
+                                               out->cfg.experts});
+                linears.push_back(lora::Linear{k3, out->cfg.inter_size, d, 0, false,
+                                               out->cfg.experts});
+                linears.push_back(lora::Linear{k2, d, out->cfg.inter_size, 0, false,
+                                               out->cfg.experts});
+                lora_ctx.alias_map[gp + "ffn_gate_exps.weight"] = k1;
+                lora_ctx.alias_map[gp + "ffn_up_exps.weight"] = k3;
+                lora_ctx.alias_map[gp + "ffn_down_exps.weight"] = k2;
+                lora_ctx.alias_map[hp + "mlp.experts.w1.weight"] = k1;
+                lora_ctx.alias_map[hp + "mlp.experts.w3.weight"] = k3;
+                lora_ctx.alias_map[hp + "mlp.experts.w2.weight"] = k2;
+                lora_ctx.alias_map[hp + "mlp.experts.gate_proj.weight"] = k1;
+                lora_ctx.alias_map[hp + "mlp.experts.up_proj.weight"] = k3;
+                lora_ctx.alias_map[hp + "mlp.experts.down_proj.weight"] = k2;
+            }
+        }
+        lora::KeyPolicy policy{};
+        policy.ctx = &lora_ctx;
+        policy.alias = &resolve_deepseek_lora_alias;
+        policy.expected_arch = "deepseek_v41";
+        lora_stack = std::make_unique<lora::Stack>(lora::open(lfiles, linears, policy));
+        lora_ctx.stack = lora_stack.get();
+        out->active_lora_hash = lora::hash_files(14695981039346656037ULL, cfg.loras);
+    }
+    DeepSeekLoraCtx* const lctx = lora_ctx.stack != nullptr ? &lora_ctx : nullptr;
+
+    out->embed = load_dense(*out, bundle, gm.embed, v, d, stream, false, false, false, nullptr,
+                            lctx);
     out->final_norm = load_f32_vec(*out, bundle, gm.final_norm, static_cast<std::size_t>(d), 1.0f,
                                    stream);
     if (gm.lm_head.weight.empty()) {
         out->lm_head = out->embed;
     } else {
-        out->lm_head = load_dense(*out, bundle, gm.lm_head, v, d, stream, false);
+        out->lm_head = load_dense(*out, bundle, gm.lm_head, v, d, stream, false, false, false,
+                                  nullptr, lctx);
     }
 
     const std::vector<std::string> vocab_pieces = load_vocab_pieces(bundle);
-    const int n_layers = out->cfg.num_layers;
     out->layers.resize(static_cast<std::size_t>(n_layers));
 
-    std::vector<LayerTensorMap> layer_maps(static_cast<std::size_t>(n_layers));
     std::vector<LayerExpertMeta> expert_metas(static_cast<std::size_t>(n_layers));
     std::size_t total_expert_bytes = 0;
     std::size_t fp8_narrow_saved_bytes = 0;
@@ -683,20 +868,18 @@ std::unique_ptr<LoadedWeights> load_weights(const RuntimeConfig& cfg, const Sche
         const bool is_kv_src = sched.is_kv_source(l);
         const bool is_idx_src = sched.is_index_source(l);
         const bool is_eng = sched.is_engram_layer(l);
-        layer_maps[static_cast<std::size_t>(l)] =
-            resolve_layer_tensors(bundle, l, is_kv_src, is_idx_src, is_eng);
         const LayerTensorMap& tm = layer_maps[static_cast<std::size_t>(l)];
         LayerWeights& lw = out->layers[static_cast<std::size_t>(l)];
 
         const int hc = out->cfg.hc_count;
         const int hc_rows = 2 * hc + hc * hc;
-        lw.hc_attn_fn =
-            load_dense(*out, bundle, tm.hc_attn_fn, hc_rows, hc * d, stream, true, allow_nvfp4_lt);
+        lw.hc_attn_fn = load_dense(*out, bundle, tm.hc_attn_fn, hc_rows, hc * d, stream, true,
+                                   allow_nvfp4_lt, false, nullptr, lctx);
         lw.hc_attn_bias = load_f32_vec(*out, bundle, tm.hc_attn_bias,
                                        static_cast<std::size_t>(hc_rows), 0.0f, stream);
         lw.hc_attn_scale = load_hc_scale(*out, bundle, tm.hc_attn_scale, hc, 0.01f, stream);
-        lw.hc_ffn_fn =
-            load_dense(*out, bundle, tm.hc_ffn_fn, hc_rows, hc * d, stream, true, allow_nvfp4_lt);
+        lw.hc_ffn_fn = load_dense(*out, bundle, tm.hc_ffn_fn, hc_rows, hc * d, stream, true,
+                                  allow_nvfp4_lt, false, nullptr, lctx);
         lw.hc_ffn_bias = load_f32_vec(*out, bundle, tm.hc_ffn_bias,
                                       static_cast<std::size_t>(hc_rows), 0.0f, stream);
         lw.hc_ffn_scale = load_hc_scale(*out, bundle, tm.hc_ffn_scale, hc, 0.01f, stream);
@@ -707,20 +890,21 @@ std::unique_ptr<LoadedWeights> load_weights(const RuntimeConfig& cfg, const Sche
                                          static_cast<std::size_t>(d), 1.0f, stream);
 
         lw.wq_a = load_dense(*out, bundle, tm.wq_a, out->cfg.q_lora_rank, d, stream, true,
-                             allow_nvfp4_lt);
+                             allow_nvfp4_lt, false, nullptr, lctx);
         lw.q_norm = load_f32_vec(*out, bundle, tm.q_norm,
                                  static_cast<std::size_t>(out->cfg.q_lora_rank), 1.0f, stream);
         lw.wq_b = load_dense(*out, bundle, tm.wq_b, out->cfg.q_heads * out->cfg.head_dim,
-                             out->cfg.q_lora_rank, stream, true, allow_nvfp4_lt);
+                             out->cfg.q_lora_rank, stream, true, allow_nvfp4_lt, false, nullptr,
+                             lctx);
         lw.wkv_a = load_dense(*out, bundle, tm.wkv_a, out->cfg.head_dim, d, stream, true,
-                              allow_nvfp4_lt);
+                              allow_nvfp4_lt, false, nullptr, lctx);
         lw.kv_norm = load_f32_vec(*out, bundle, tm.kv_norm,
                                   static_cast<std::size_t>(out->cfg.head_dim), 1.0f, stream);
         lw.wo_a = load_dense(*out, bundle, tm.wo_a, out->cfg.o_groups * out->cfg.o_lora_rank,
                              (out->cfg.q_heads * out->cfg.head_dim) / out->cfg.o_groups, stream,
-                             true, allow_nvfp4_lt);
+                             true, allow_nvfp4_lt, false, nullptr, lctx);
         lw.wo_b = load_dense(*out, bundle, tm.wo_b, d, out->cfg.o_groups * out->cfg.o_lora_rank,
-                             stream, true, allow_nvfp4_lt);
+                             stream, true, allow_nvfp4_lt, false, nullptr, lctx);
         if (!tm.attn_sink.weight.empty()) {
             lw.attn_sink = load_f32_vec(*out, bundle, tm.attn_sink,
                                         static_cast<std::size_t>(out->cfg.q_heads), 0.0f, stream);
@@ -729,11 +913,11 @@ std::unique_ptr<LoadedWeights> load_weights(const RuntimeConfig& cfg, const Sche
         if (is_kv_src) {
             if (!tm.compress_kv.weight.empty()) {
                 lw.compress_kv = load_dense(*out, bundle, tm.compress_kv, out->cfg.head_dim, d,
-                                            stream, true, allow_nvfp4_lt);
+                                            stream, true, allow_nvfp4_lt, false, nullptr, lctx);
                 if (!tm.compress_gate.weight.empty()) {
                     lw.compress_gate_mat = load_dense(*out, bundle, tm.compress_gate,
                                                       out->cfg.head_dim, d, stream, true,
-                                                      allow_nvfp4_lt);
+                                                      allow_nvfp4_lt, false, nullptr, lctx);
                 }
             } else {
                 lw.compress_gate = load_f32_vec(*out, bundle, tm.compress_gate,
@@ -744,7 +928,8 @@ std::unique_ptr<LoadedWeights> load_weights(const RuntimeConfig& cfg, const Sche
                                             static_cast<std::size_t>(out->cfg.head_dim), 1.0f,
                                             stream);
             lw.indexer_wk = load_dense(*out, bundle, tm.indexer_wk, out->cfg.indexer_head_dim,
-                                       out->cfg.head_dim, stream, true, allow_nvfp4_lt);
+                                       out->cfg.head_dim, stream, true, allow_nvfp4_lt, false,
+                                       nullptr, lctx);
             lw.indexer_k_norm_w = load_f32_vec(*out, bundle, tm.indexer_k_norm_w,
                                                static_cast<std::size_t>(out->cfg.indexer_head_dim),
                                                1.0f, stream);
@@ -758,14 +943,14 @@ std::unique_ptr<LoadedWeights> load_weights(const RuntimeConfig& cfg, const Sche
             lw.indexer_wq = load_dense(*out, bundle, tm.indexer_wq,
                                        out->cfg.indexer_q_heads * out->cfg.indexer_head_dim,
                                        out->cfg.q_lora_rank, stream, true, allow_nvfp4_lt, true,
-                                       &fp8_narrow_saved_bytes);
+                                       &fp8_narrow_saved_bytes, lctx);
             lw.indexer_w_proj = load_dense(*out, bundle, tm.indexer_w_proj,
                                            out->cfg.indexer_q_heads, d, stream, true,
-                                           allow_nvfp4_lt);
+                                           allow_nvfp4_lt, false, nullptr, lctx);
         }
 
-        const weights::Dense rw =
-            load_dense(*out, bundle, tm.router_w, out->cfg.experts, d, stream, true);
+        const weights::Dense rw = load_dense(*out, bundle, tm.router_w, out->cfg.experts, d, stream,
+                                             true, false, false, nullptr, lctx);
         lw.router_w = rw.data;
         lw.router_bias = load_f32_vec(*out, bundle, tm.router_bias,
                                       static_cast<std::size_t>(out->cfg.experts), 0.0f, stream);
@@ -775,11 +960,32 @@ std::unique_ptr<LoadedWeights> load_weights(const RuntimeConfig& cfg, const Sche
                 : load_f32_vec(*out, bundle, tm.router_bias_vl,
                                static_cast<std::size_t>(out->cfg.experts), 0.0f, stream);
         lw.shared_gate = load_dense(*out, bundle, tm.shared_gate, out->cfg.shared_inter_size, d,
-                                    stream, true, allow_nvfp4_lt);
-        lw.shared_up = load_dense(*out, bundle, tm.shared_up, out->cfg.shared_inter_size, d,
-                                  stream, true, allow_nvfp4_lt);
+                                    stream, true, allow_nvfp4_lt, false, nullptr, lctx);
+        lw.shared_up = load_dense(*out, bundle, tm.shared_up, out->cfg.shared_inter_size, d, stream,
+                                  true, allow_nvfp4_lt, false, nullptr, lctx);
         lw.shared_down = load_dense(*out, bundle, tm.shared_down, d, out->cfg.shared_inter_size,
-                                    stream, true, allow_nvfp4_lt);
+                                    stream, true, allow_nvfp4_lt, false, nullptr, lctx);
+
+        if (lctx != nullptr) {
+            auto alloc_dev = [&](std::size_t bytes) -> void* {
+                out->gpu_bufs.emplace_back(bytes);
+                return out->gpu_bufs.back().data();
+            };
+            auto on_applied = [&](std::string_view key, std::size_t) {
+                lora_ctx.applied.insert(std::string(lora::strip_prefixes(key)));
+            };
+            model::load_expert_lora_proj(*lora_ctx.stack, expert_lora_key(l, "gate_proj"),
+                                         out->cfg.inter_size, lw.expert_lora.w1,
+                                         lw.expert_lora.n_w1, alloc_dev, stream, nullptr,
+                                         on_applied, "deepseek::load");
+            model::load_expert_lora_proj(*lora_ctx.stack, expert_lora_key(l, "up_proj"),
+                                         out->cfg.inter_size, lw.expert_lora.w3,
+                                         lw.expert_lora.n_w3, alloc_dev, stream, nullptr,
+                                         on_applied, "deepseek::load");
+            model::load_expert_lora_proj(*lora_ctx.stack, expert_lora_key(l, "down_proj"), d,
+                                         lw.expert_lora.w2, lw.expert_lora.n_w2, alloc_dev, stream,
+                                         nullptr, on_applied, "deepseek::load");
+        }
 
         expert_metas[static_cast<std::size_t>(l)] =
             inspect_layer_experts(bundle, tm, out->cfg.experts);
@@ -813,7 +1019,7 @@ std::unique_ptr<LoadedWeights> load_weights(const RuntimeConfig& cfg, const Sche
             }
             lw.engram_gpu.wkv = load_dense(*out, bundle, tm.engram_wkv, (hc + 1) * d,
                                            out->cfg.ple_embed_dim, stream, true, allow_nvfp4_lt,
-                                           true, &fp8_narrow_saved_bytes);
+                                           true, &fp8_narrow_saved_bytes, lctx);
             if (!tm.engram_gate.weight.empty()) {
                 lw.engram_gpu.wg_f32 = load_f32_vec(
                     *out, bundle, tm.engram_gate, static_cast<std::size_t>(hc) * d, 1.0f, stream);
@@ -1029,19 +1235,9 @@ std::unique_ptr<LoadedWeights> load_weights(const RuntimeConfig& cfg, const Sche
         log::info(msg);
     }
 
-    if (!cfg.loras.empty()) {
-        std::vector<lora::File> lfiles;
-        lfiles.reserve(cfg.loras.size());
-        for (const auto& [p, s] : cfg.loras) {
-            lfiles.push_back(lora::File{p, s, lora::Apply::fold});
-        }
-        lora::KeyPolicy policy{};
-        policy.expected_arch = "deepseek_v41";
-        std::vector<lora::Linear> linears;
-        auto stack = lora::open(lfiles, linears, policy);
-        out->active_lora_hash = lora::hash_files(14695981039346656037ULL, cfg.loras);
-        std::unordered_set<std::string> applied;
-        lora::verify_all_applied(stack, lora::Apply::fold, applied, "deepseek::load_weights");
+    if (lora_stack != nullptr) {
+        lora::verify_all_applied(*lora_stack, lora::Apply::fold, lora_ctx.applied,
+                                 "deepseek::load_weights");
     }
 
     out->resolved_policy = model::resolve_loaded_policy(

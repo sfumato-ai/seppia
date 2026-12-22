@@ -146,8 +146,8 @@ class Sampler {
     static std::size_t per_slot_state_bytes(int vocab_size) noexcept;
     static std::size_t per_verify_row_bytes(int vocab_size) noexcept;
 
-    void init(int vocab_size, int max_slots, int max_rows, float default_softcap = 0.0f,
-              int pruned_max_m = kernels::head::pruned::k_max_rows,
+    void init(int vocab_size, int max_slots, int max_rows, Stream stream,
+              float default_softcap = 0.0f, int pruned_max_m = kernels::head::pruned::k_max_rows,
               int pruned_max_k = kernels::head::pruned::k_max_top_k);
 
     bool is_initialized() const noexcept { return vocab_size_ > 0 && max_slots_ > 0; }
@@ -212,6 +212,7 @@ class Sampler {
         std::size_t ring_head = 0;
     };
 
+    bool slot_uses_modifiers(const BatchRequest& req, int slot_idx) const noexcept;
     void commit_slot_tokens(int slot_id, std::span<const int32_t> tokens, Stream stream);
     uint32_t* slot_counts_dev(int slot_id) noexcept {
         return dev_penalty_counts_ + static_cast<std::size_t>(slot_id) *
@@ -263,6 +264,7 @@ class Sampler {
 
     std::vector<SlotPenalty> slot_penalties_;
     std::vector<TokenLogprob> host_logprobs_;
+    cuda::PinnedHost logprob_row_pinned_;
     std::vector<float> host_logprob_row_;
 };
 

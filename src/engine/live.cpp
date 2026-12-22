@@ -76,6 +76,10 @@ models::RuntimeConfig make_runtime_config(const ResolvedOptions& resolved, const
         cfg.loras.emplace_back(lora.path, lora.strength);
     }
     cfg.vision_mode = memory_plan.vision_mode;
+    cfg.is_vision_explicit =
+        (resolved.options.overrides.vision_mode.has_value() &&
+         *resolved.options.overrides.vision_mode != gpu::VisionMode::off) ||
+        (resolved.options.vision_path.has_value() && !resolved.options.vision_path->empty());
     cfg.allow_prompt_skip = resolved.options.allow_prompt_skip;
     cfg.model = ModelConfig{};
     cfg.facts = facts;

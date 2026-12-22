@@ -253,6 +253,7 @@ struct FullAttnWeights {
 struct MoeWeights {
     const __nv_bfloat16* router_w = nullptr;
     weights::Expert experts{};
+    kernels::moe::ExpertLora expert_lora{};
     weights::Dense shared_gate{};
     weights::Dense shared_up{};
     weights::Dense shared_down{};
@@ -523,6 +524,7 @@ class Qwen35Runtime final : public ModelRuntime {
     int shrink_kv_pages(int target_pages) override;
     void reset_state() override;
     void reset_slot(int32_t slot_id) override;
+    void recover() override;
     void set_slot_pages(int32_t slot_id, std::span<const int32_t> page_ids) override;
     void set_slot_modifiers(int32_t slot_id, const Sampling& sampling,
                             std::span<const int32_t> history_tokens) override;
@@ -532,6 +534,11 @@ class Qwen35Runtime final : public ModelRuntime {
     SlotSampleResult sample_slot_logits(int32_t slot_id, const SlotSampling& sampling,
                                         const uint32_t* bitmask_host = nullptr,
                                         int bitmask_stride_words = 0) override;
+    SlotSampleResult sample_logits_row(int32_t slot_id, const float* logits_dev,
+                                       int64_t logits_stride_elems, int row_idx,
+                                       const SlotSampling& sampling,
+                                       const uint32_t* bitmask_host = nullptr,
+                                       int bitmask_stride_words = 0) override;
     BatchResult step_batch(const BatchRequest& req) override;
     void prepare_page_transfer(Stream stream, std::optional<SlotRef> state_slot) override;
     bool describe_page_segments(std::span<const int32_t> page_ids,
@@ -614,6 +621,7 @@ class Qwen35Runtime final : public ModelRuntime {
     void ensure_prefill_scratch(int chunk_tokens, int max_kv_len);
     void ensure_taps_capacity(int rows, int slots);
     void ensure_pool_initialized();
+    void ensure_unpaged_kv_pages(int needed_tokens);
     void wait_step_in_consumed();
     void stage_embed_if_host(std::span<const int32_t> tokens, Stream stream);
     void flush_pending_gdn_if_needed(Stream stream);

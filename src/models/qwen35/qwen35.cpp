@@ -127,6 +127,10 @@ Qwen35Runtime::Qwen35Runtime(const RuntimeConfig& cfg, edit::Plan edit_plan)
             vision_ = std::make_unique<vision::VitMergerEncoder>(
                 *vpath, cfg_.facts, cfg_.profile.precision.paths, cfg_.profile.precision.vision,
                 stream_.get(), allow_resident);
+        } else if (cfg_.is_vision_explicit || cfg_.vision_path.has_value()) {
+            throw std::invalid_argument(
+                "qwen35: explicit vision requested (--vision/--vision-path) but no vision weights "
+                "were found");
         }
     }
 
@@ -401,6 +405,7 @@ void Qwen35Runtime::set_inputs(std::span<const int32_t> tokens, int position) {
 const float* Qwen35Runtime::run_step(int m) {
     ensure_pool_initialized();
     SEPPIA_CHECK(m >= 1 && m <= k_max_decode_m, "qwen35::run_step: invalid width");
+    ensure_unpaged_kv_pages(last_input_pos_ + m);
     Stream stream = stream_.get();
     flush_pending_gdn_if_needed(stream);
     wait_step_in_consumed();
@@ -436,6 +441,7 @@ const float* Qwen35Runtime::run_step_eager(int m) {
 
 void Qwen35Runtime::run_greedy_step1() {
     ensure_pool_initialized();
+    ensure_unpaged_kv_pages(last_input_pos_ + 1);
     Stream stream = stream_.get();
     flush_pending_gdn_if_needed(stream);
     wait_step_in_consumed();
@@ -487,12 +493,15 @@ PrefillResult Qwen35Runtime::prefill(const PrefillRequest& req, draft::Drafter* 
     } else {
         SEPPIA_CHECK(req.start_pos >= 0 && req.start_pos + total <= state_->max_ctx,
                      "qwen35::prefill: prompt exceeds max_ctx_tokens");
+        ensure_unpaged_kv_pages(req.start_pos + total);
     }
     if (req.start_pos == 0) reset_slot(slot_id);
 
     const int32_t* bt = state_->dev_block_tables +
                         static_cast<std::size_t>(slot_id) * state_->max_pages_per_slot;
     const bool has_images = !req.images.empty();
+    SEPPIA_CHECK(!has_images || vision_ != nullptr,
+                 "qwen35::prefill: images provided but vision encoder is not loaded");
     const int full_len = req.start_pos + total;
     const int32_t img_pad_id = model_.ple_image_token_id > 0 ? model_.ple_image_token_id
                                                              : k_image_placeholder_token_id;
@@ -518,9 +527,17 @@ PrefillResult Qwen35Runtime::prefill(const PrefillRequest& req, draft::Drafter* 
             vis_guard = VisionVramGuard::acquire(vis_ctx, vision_encode_scratch_bytes(active_imgs));
         }
         mrope_thw.resize(static_cast<std::size_t>(full_len) * 3u);
-        int p = 0;
+        const bool incremental_imgs =
+            req.start_pos > 0 &&
+            std::all_of(req.images.begin(), req.images.end(),
+                        [&](const PromptImage& im) noexcept { return im.token_pos >= req.start_pos; });
+        int c_pos = incremental_imgs ? req.start_pos : 0;
+        int p = incremental_imgs
+                    ? static_cast<int>(static_cast<int64_t>(req.start_pos) +
+                                       state_->rope_pos_delta[static_cast<std::size_t>(slot_id)])
+                    : 0;
         std::size_t img_idx = 0;
-        for (int c_pos = 0; c_pos < full_len;) {
+        for (; c_pos < full_len;) {
             if (img_idx < req.images.size() && c_pos == req.images[img_idx].token_pos) {
                 const PromptImage& im = req.images[img_idx++];
                 const int ny = math::ceil_div(im.height_px, vision_kernels::k_tile_px);

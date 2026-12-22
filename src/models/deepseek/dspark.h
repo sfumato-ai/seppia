@@ -213,6 +213,8 @@ class DeepSeekDSpark final : public draft::Drafter {
 
     std::vector<int32_t> ctx_tokens_;
     std::vector<std::vector<std::byte>> ckpt_rings_;
+    std::vector<std::byte> ckpt_tap_committed_;
+    std::vector<int32_t> ckpt_ctx_tokens_;
     int ckpt_committed_pos_ = 0;
 };
 

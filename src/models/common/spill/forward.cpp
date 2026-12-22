@@ -1798,9 +1798,9 @@ void SpillMoe::recover(Stream compute_stream) {
     SEPPIA_CHECK(impl_ != nullptr, "SpillMoe::recover: null instance");
     Impl& impl = *impl_;
     abort();
-    cuda::DeviceGuard dev_guard(impl.cfg.device_id);
-    if (compute_stream != nullptr) cuda::sync_setup(compute_stream);
-    cuda::sync_setup(impl.copy_stream.get());
+    cuda::NothrowDeviceGuard dev_guard(impl.cfg.device_id);
+    if (compute_stream != nullptr) cuda::drain_teardown(compute_stream);
+    cuda::drain_teardown(impl.copy_stream.get());
     impl.wait_server_idle();
 
     impl.log_in_flight = false;
@@ -1816,14 +1816,26 @@ void SpillMoe::recover(Stream compute_stream) {
     std::atomic_ref<uint32_t>(bell->abort).store(0u, std::memory_order_release);
     impl.last_served_ticket.store(0u, std::memory_order_release);
 
+    for (Impl::LayerRuntime& lr : impl.layers) {
+        Impl::clear_layer_claims(lr);
+    }
+
+    const cudaError_t sticky = cudaGetLastError();
+    const cudaError_t probe =
+        compute_stream != nullptr ? cudaStreamQuery(compute_stream) : cudaSuccess;
+    const bool context_poisoned =
+        (sticky != cudaSuccess && sticky != cudaErrorNotReady) ||
+        (probe != cudaSuccess && probe != cudaErrorNotReady);
+    if (context_poisoned) {
+        (void)cudaGetLastError();
+        return;
+    }
+
     CUDA_CHECK(cudaMemsetAsync(impl.d_seq.data(), 0, sizeof(uint32_t), compute_stream));
     CUDA_CHECK(cudaMemsetAsync(impl.d_merge_state.data(), 0, sizeof(uint32_t), compute_stream));
     CUDA_CHECK(cudaMemsetAsync(impl.d_log_all.data(), 0xFF,
                                impl.total_log_elems * sizeof(int32_t), compute_stream));
 
-    for (Impl::LayerRuntime& lr : impl.layers) {
-        Impl::clear_layer_claims(lr);
-    }
     impl.upload_slot_tables_async(compute_stream);
     cuda::sync_setup(compute_stream);
 }

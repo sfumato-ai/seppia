@@ -876,9 +876,12 @@ void Qwen35Runtime::run_moe_block(nn::Ctx& c, const MoeWeights& mw,
     const bool spill_staged_prefill =
         use_spill_moe && state_->active_spill_prefill != nullptr &&
         state_->active_spill_prefill->is_staged();
+    const bool has_expert_lora = !mw.expert_lora.empty();
     const int decode_limit = kernels::moe::decode_chunk_limit(mw.experts, shape);
-    const bool can_s8tc = kernels::moe::supports_fused_s8tc_decode(mw.experts, tokens, shape);
-    const bool can_nvfp4 = kernels::moe::supports_nvfp4_bf16tc_decode(mw.experts, tokens, shape);
+    const bool can_s8tc =
+        !has_expert_lora && kernels::moe::supports_fused_s8tc_decode(mw.experts, tokens, shape);
+    const bool can_nvfp4 =
+        !has_expert_lora && kernels::moe::supports_nvfp4_bf16tc_decode(mw.experts, tokens, shape);
     const bool use_prefill_path =
         use_spill_moe
             ? (is_prefill && (spill_staged_prefill || c.is_measuring() ||
@@ -896,8 +899,9 @@ void Qwen35Runtime::run_moe_block(nn::Ctx& c, const MoeWeights& mw,
         auto moe_acc = c.alloc<float>(tokens, hidden);
         const kernels::moe::Workspace mws{state_->moe_scratch, state_->moe_scratch_bytes,
                                           state_->moe_counters, state_->moe_counter_bytes};
-        const nn::MoE moe{mw.experts, mw.router_w, nullptr, &cfg_.facts,
-                          &cfg_.profile.precision.paths, shape};
+        nn::MoE moe{mw.experts, mw.router_w, nullptr, &cfg_.facts, &cfg_.profile.precision.paths,
+                    shape};
+        moe.lora = has_expert_lora ? &mw.expert_lora : nullptr;
 
         const bool piggyback_gate = (mw.shared_gate_inp.format == weights::DenseFormat::bf16 &&
                                      mw.shared_gate_inp.data != nullptr);
@@ -1038,8 +1042,9 @@ void Qwen35Runtime::run_moe_block(nn::Ctx& c, const MoeWeights& mw,
 
     run_shared(c, false);
     auto moe_bf16 = c.alloc<__nv_bfloat16>(tokens, hidden);
-    const nn::MoE moe{mw.experts, mw.router_w, nullptr, &cfg_.facts, &cfg_.profile.precision.paths,
-                      shape};
+    nn::MoE moe{mw.experts, mw.router_w, nullptr, &cfg_.facts, &cfg_.profile.precision.paths,
+                shape};
+    moe.lora = has_expert_lora ? &mw.expert_lora : nullptr;
     const kernels::moe::cache::Table* cache_ptr =
         (!use_spill_moe && cache.is_backed()) ? &cache : nullptr;
     nn::PrefillMissStage spill_stage{};

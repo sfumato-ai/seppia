@@ -174,6 +174,7 @@ WarmStats Loop::warm_prefix(std::span<const int32_t> prefix, uint64_t tenant_ns)
         if (stopping_) throw std::runtime_error("engine::Loop: loop stopped");
         req->id = next_req_id_++;
         waiting_.push_back(req);
+        waiting_count_.store(static_cast<int>(waiting_.size()), std::memory_order_release);
     }
     cv_.notify_one();
     std::unique_lock done_lock(req->done_mu);
@@ -550,11 +551,11 @@ models::SlotSampling Loop::build_slot_sampling(const ActiveReq& ar, bool has_gum
     const std::size_t gen_n = ar.req->committed_gen.size();
     out.forced_token_id =
         gen_n < ar.req->forced_owned.size() ? ar.req->forced_owned[gen_n] : -1;
-    out.logprobs_top_k = s.logprobs ? s.logprobs_top_k : 0;
+    out.logprobs_top_k = models::wants_logprobs(s) ? s.logprobs_top_k : 0;
     out.has_bitmask = (s.constraint != nullptr && s.constraint->is_active());
     out.has_modifiers = s.has_logit_modifiers();
     out.has_gumbel_coupling = has_gumbel && (s.temperature > 0.0f) && (out.forced_token_id < 0);
-    out.want_logprobs = s.logprobs;
+    out.want_logprobs = models::wants_logprobs(s);
     return out;
 }
 
@@ -637,6 +638,10 @@ bool Loop::check_device_fatal_noexcept() const noexcept {
 void Loop::handle_worker_exception(std::exception_ptr ep, bool known_fatal) noexcept {
     if (known_fatal || check_device_fatal_noexcept()) {
         fatal_device_error_.store(true, std::memory_order_release);
+    }
+    try {
+        runtime_.recover();
+    } catch (...) {
     }
     if (ops_.drain_stream) {
         try {

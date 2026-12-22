@@ -388,6 +388,7 @@ struct PleWeights {
 struct MoeWeights {
     const __nv_bfloat16* router_w = nullptr;
     weights::Expert experts{};
+    kernels::moe::ExpertLora expert_lora{};
     kernels::moe::cache::Table cache{};
     int spill_index = -1;
     weights::Dense shared_gate{};
@@ -548,6 +549,12 @@ struct State {
     float* dev_batch_logits = nullptr;
     uint16_t* dev_batch_taps = nullptr;
     int batch_logits_rows = 0;
+
+    std::vector<int32_t> batch_ple_row_ids;
+    cuda::Arena mega_rollback_arena;
+    float* mega_ple_conv_bak = nullptr;
+    std::array<float*, kv::k_max_full_visits> mega_qsa_tail_bak{};
+    void* mega_seal_win_bak = nullptr;
 
     std::vector<std::vector<int32_t>> host_slot_pages;
     std::vector<std::array<int32_t, k_max_ple_ngram - 1>> host_slot_ple_prev{1, {-1, -1}};
@@ -713,6 +720,7 @@ class Qwen4Runtime final : public ModelRuntime {
     std::size_t finalize_reserve_bytes() const noexcept override;
     void reset_state() override;
     void reset_slot(int32_t slot_id) override;
+    void recover() override;
     bool sleep_to_ram(std::size_t /*ram_floor_bytes*/) override {
         flush_pending_gdn_if_needed(stream_.get());
         return false;
@@ -734,6 +742,11 @@ class Qwen4Runtime final : public ModelRuntime {
     SlotSampleResult sample_slot_logits(int32_t slot_id, const SlotSampling& sampling,
                                         const uint32_t* bitmask_host = nullptr,
                                         int bitmask_stride_words = 0) override;
+    SlotSampleResult sample_logits_row(int32_t slot_id, const float* logits_dev,
+                                       int64_t logits_stride_elems, int row_idx,
+                                       const SlotSampling& sampling,
+                                       const uint32_t* bitmask_host = nullptr,
+                                       int bitmask_stride_words = 0) override;
     BatchResult step_batch(const BatchRequest& req) override;
     void prepare_page_transfer(Stream stream, std::optional<SlotRef> state_slot) override;
     bool describe_page_segments(std::span<const int32_t> page_ids,
@@ -931,6 +944,9 @@ class Qwen4Runtime final : public ModelRuntime {
     void flush_pending_gdn_if_needed(Stream stream = nullptr);
     void commit_solo_non_gdn_deferred(int keep_tokens, int round_pos, bool compact_tree,
                                       bool need_dflash_taps, Stream s);
+    void snapshot_mega_rollback_state(int round_pos, int tree_m, Stream s);
+    void rollback_mega_truncated_state(const kernels::TreeCommit& keep_commit, int keep_tokens,
+                                       int raw_tokens, int round_pos, Stream s);
     std::size_t measure_decode_scratch_bytes(int max_batch_rows) const;
     std::size_t measure_slot_state_bytes() const noexcept;
     std::size_t measure_spec_verify_row_bytes() const noexcept;

@@ -1611,6 +1611,21 @@ class ReleaseGateGpuTests(unittest.TestCase):
         fails = gate.evaluate_case_floors("L0_multiarch_ctest", res)
         self.assertTrue(any("sm_86" in f for f in fails))
 
+    def test_v1_vision_serve_matrix_floors(self) -> None:
+        v1_spec = next(s for s in gate.CASE_SPECS if s["id"] == "V1_vision_serve_matrix")
+        self.assertIn("release", v1_spec["tiers"])
+        ok_metrics = {
+            "decode_graph": "ON",
+            "vision_repeat_exact": True,
+            "vision_reuse_ok": True,
+            "perf_warns": [],
+        }
+        self.assertEqual(gate.evaluate_case_floors("V1_vision_serve_matrix", ok_metrics), [])
+        bad_metrics = {**ok_metrics, "vision_repeat_exact": False, "vision_reuse_ok": False}
+        errs = "\n".join(gate.evaluate_case_floors("V1_vision_serve_matrix", bad_metrics))
+        self.assertIn("determinism", errs)
+        self.assertIn("KV reuse", errs)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

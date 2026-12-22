@@ -59,6 +59,28 @@ SlotSampleResult Runtime::sample_slot_logits(int32_t slot_id, const SlotSampling
         stream_.get());
 }
 
+SlotSampleResult Runtime::sample_logits_row(int32_t slot_id, const float* logits_dev,
+                                            int64_t logits_stride_elems, int row_idx,
+                                            const SlotSampling& sampling,
+                                            const uint32_t* bitmask_host,
+                                            int bitmask_stride_words) {
+    SEPPIA_CHECK(state_->batch_pool_initialized,
+                 "muse_glimmer::sample_logits_row: init_batch_pool not called");
+    SEPPIA_CHECK(slot_id >= 0 && slot_id < state_->max_slots,
+                 "muse_glimmer::sample_logits_row: invalid slot_id");
+    const float* base = logits_dev != nullptr ? logits_dev : state_->dev_batch_logits;
+    const int64_t stride =
+        logits_stride_elems > 0 ? logits_stride_elems : static_cast<int64_t>(model_.vocab_size);
+    SEPPIA_CHECK(base != nullptr && row_idx >= 0,
+                 "muse_glimmer::sample_logits_row: invalid logits");
+    flush_pending_swa_if_needed(stream_.get());
+    const float* logits_ptr =
+        base + static_cast<std::size_t>(row_idx) * static_cast<std::size_t>(stride);
+    return state_->batch_sampler.sample_single_logits(
+        slot_id, logits_ptr, static_cast<int>(stride), sampling, bitmask_host, bitmask_stride_words,
+        stream_.get());
+}
+
 BatchResult Runtime::step_batch(const BatchRequest& req) {
     SEPPIA_CHECK(state_->batch_pool_initialized,
                  "muse_glimmer::step_batch: init_batch_pool not called");

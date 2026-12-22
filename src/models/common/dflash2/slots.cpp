@@ -832,8 +832,14 @@ draft::BatchProposeHandle DFlash2::propose_slots_begin(draft::Source source,
     handle.slot_trees_dev = want_tree ? batch_params_dev_->out.slot_trees : nullptr;
     handle.draft_stride_tokens = k_max_block_size;
     handle.request_to_batch_idx.fill(-1);
+    handle.draft_counts.fill(0);
     for (int batch_idx = 0; batch_idx < active_slot_count; ++batch_idx) {
         const int req_idx = batch_request_indices_[static_cast<std::size_t>(batch_idx)];
+        if (batch_idx < draft::k_max_handle_slots) {
+            handle.draft_counts[static_cast<std::size_t>(batch_idx)] =
+                static_cast<int8_t>(std::min(handle.max_draft_tokens,
+                                             batch_max_draft_tokens_[static_cast<std::size_t>(batch_idx)]));
+        }
         if (req_idx >= 0 && req_idx < draft::k_max_handle_slots) {
             handle.request_to_batch_idx[static_cast<std::size_t>(req_idx)] =
                 static_cast<int8_t>(batch_idx);

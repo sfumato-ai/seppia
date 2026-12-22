@@ -162,6 +162,13 @@ CASE_SPECS: tuple[dict[str, Any], ...] = (
         "optional_slots": ("qwen4_dflash2",),
         "description": "512K-700K kv-grow elastic shrink bound, spill hit floor, and full MoE regrow recovery",
     },
+    {
+        "id": "V1_vision_serve_matrix",
+        "tiers": ("release",),
+        "required_slots": ("qwen4_iq4xs",),
+        "optional_slots": ("qwen4_mmproj",),
+        "description": "Multimodal /v1/chat/completions vision serve matrix: 2-turn multi-image KV reuse + repeat determinism",
+    },
 )
 
 ZERO_FLAG_FORBIDDEN_ARGS: frozenset[str] = frozenset(
@@ -623,6 +630,11 @@ def evaluate_case_floors(
         )
     if metrics.get("require_l2_hints"):
         _check_graph_gate("l2_hints", metrics.get("l2_hints", "N/A"), failures, case_id, required=True)
+
+    if "vision_repeat_exact" in metrics and not bool(metrics["vision_repeat_exact"]):
+        failures.append(f"{case_id}: vision greedy repeat determinism mismatch")
+    if "vision_reuse_ok" in metrics and not bool(metrics["vision_reuse_ok"]):
+        failures.append(f"{case_id}: vision 2-turn multi-image KV reuse did not hit")
 
     if "zero_tuning_flags_ok" in metrics and not bool(metrics["zero_tuning_flags_ok"]):
         failures.append(
@@ -1967,6 +1979,75 @@ def _run_case(
             "max_layer_slots": s_after["max_layer_slots"],
             "regrow_recovered": regrow_ok,
             "perf_warns": sorted(set(perf["perf_warns"] + s_after["perf_warns"])),
+        }
+
+    if cid == "V1_vision_serve_matrix":
+        import base64
+
+        model_path = manifest["qwen4_iq4xs"]
+        extra_args = ["--vision", "dynamic", "--ctx", "8192", "--kv-grow"]
+        if manifest.get("qwen4_mmproj"):
+            extra_args.extend(["--vision-path", manifest["qwen4_mmproj"]])
+        fixture_path = ROOT / "tests" / "golden" / "vision" / "fixtures" / "solid_red_40x40.png"
+        if not fixture_path.exists():
+            raise RuntimeError(f"V1 missing vision fixture: {fixture_path}")
+        img_uri = "data:image/png;base64," + base64.b64encode(fixture_path.read_bytes()).decode("ascii")
+        turn1_messages = [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "image_url", "image_url": {"url": img_uri}},
+                    {"type": "text", "text": "Name the dominant color of this image in one word."},
+                ],
+            }
+        ]
+        turn2_messages = turn1_messages + [
+            {"role": "assistant", "content": "Red."},
+            {
+                "role": "user",
+                "content": [
+                    {"type": "image_url", "image_url": {"url": img_uri}},
+                    {"type": "text", "text": "Confirm the color of the second image in one word."},
+                ],
+            },
+        ]
+
+        def _vision_chat(url: str, messages: list[dict[str, Any]]) -> str:
+            payload = {
+                "model": "seppia",
+                "messages": messages,
+                "max_tokens": 16,
+                "temperature": 0.0,
+                "seed": 42,
+            }
+            resp = _http_json(f"{url}/v1/chat/completions", payload, timeout_s=180.0)
+            choices = resp.get("choices") or []
+            if not choices:
+                return ""
+            return str((choices[0].get("message") or {}).get("content") or "")
+
+        with managed_server(seppia_bin, model_path, extra_args, port, startup_timeout_s=180.0) as (
+            url,
+            log_path,
+        ):
+            r1a = _vision_chat(url, turn1_messages)
+            r1b = _vision_chat(url, turn1_messages)
+            _vision_chat(url, turn2_messages)
+            log_text = log_path.read_text(encoding="utf-8", errors="replace")
+        perf = parse_perf_lines(log_text)
+        recs = perf["records"]
+        if len(recs) < 3:
+            raise RuntimeError(f"V1 expected >=3 [seppia:perf] lines, got {len(recs)}")
+        return {
+            "model_id": "qwen4_iq4xs",
+            "decode_graph": recs[-1]["decode_graph"],
+            "vision_repeat_exact": r1a == r1b and len(r1a) > 0,
+            "vision_reuse_ok": recs[-1]["reuse_mode"] not in ("none", "N/A", ""),
+            "reuse_mode": recs[-1]["reuse_mode"],
+            "reused_pct": recs[-1]["reused_pct"],
+            "prefill_tok_s": recs[-3]["prefill_tok_s"],
+            "decode_tok_s": recs[-1]["decode_tok_s"],
+            "perf_warns": sorted(set(perf["perf_warns"])),
         }
 
     raise ValueError(f"unknown case id: {cid}")

@@ -799,6 +799,72 @@ void run_vision_rope_delta_tests(const GpuContext& ctx, const std::filesystem::p
     }
 }
 
+void run_r6b_qwen4_parity_contracts(const GpuContext& ctx, const std::filesystem::path& gguf_path,
+                                    const ModelConfig& m) {
+    {
+        models::RuntimeConfig cfg{};
+        cfg.model_path = gguf_path;
+        cfg.model = m;
+        cfg.facts = ctx.facts;
+        cfg.profile = gpu::pick(ctx.facts, gpu::Preset::auto_pick, {});
+        cfg.profile.precision.kv = kv::Format::bf16;
+        cfg.max_ctx_tokens = 256;
+        cfg.vision_mode = gpu::VisionMode::resident;
+        cfg.is_vision_explicit = true;
+        bool threw = false;
+        try {
+            q4::Qwen4Runtime rt_vis(cfg, {});
+        } catch (const std::invalid_argument&) {
+            threw = true;
+        }
+        SEPPIA_TEST_CHECK(threw);
+    }
+
+    {
+        models::RuntimeConfig cfg{};
+        cfg.model_path = gguf_path;
+        cfg.model = m;
+        cfg.facts = ctx.facts;
+        cfg.profile = gpu::pick(ctx.facts, gpu::Preset::auto_pick, {});
+        cfg.profile.precision.kv = kv::Format::seal4;
+        cfg.max_ctx_tokens = 256;
+        cfg.vision_mode = gpu::VisionMode::off;
+        cfg.use_cuda_graphs = true;
+        cfg.enable_spec = true;
+        q4::Qwen4Runtime rt(cfg, {});
+        const models::BatchSpec bs = rt.batch_spec();
+        SEPPIA_TEST_EQ(bs.branch_mode, models::BranchMode::checkpointed);
+        SEPPIA_TEST_CHECK(bs.checkpoint_slots > 0);
+
+        models::PoolConfig pcfg{};
+        pcfg.max_slots = 2;
+        pcfg.reserved_kv_pages = 16;
+        pcfg.initial_kv_pages = 16;
+        pcfg.checkpoint_slots = 2;
+        pcfg.max_spec_verify_rows = 16;
+        rt.init_batch_pool(pcfg);
+        draft::Settings ds{};
+        ds.max_tokens = 2;
+        auto mtp = rt.make_native_drafter(draft::Kind::mtp, ds, 256);
+        SEPPIA_TEST_CHECK(mtp != nullptr);
+        rt.bind_drafter(mtp.get());
+
+        std::vector<int32_t> prompt(32, 17);
+        const std::array<int32_t, 2> pages{0, 1};
+        models::PrefillRequest pr{};
+        pr.slot_id = 0;
+        pr.tokens = prompt;
+        pr.page_ids = pages;
+        pr.wants_logits = true;
+        pr.record_taps = true;
+        (void)rt.prefill(pr, mtp.get());
+        rt.reset_slot(0);
+        mtp->reset_slot(0, rt.stream());
+        CUDA_CHECK(cudaStreamSynchronize(rt.stream()));
+    }
+    std::printf("PASS qwen4 R6b vision fail-fast, sealed checkpoint & aux_stream reset_slot\n");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -819,11 +885,13 @@ int main(int argc, char** argv) {
 
         run_mtp_batch_tests(ctx, tmp.path, m, true);
         run_vision_rope_delta_tests(ctx, tmp_vis.path, m_vis);
+        run_r6b_qwen4_parity_contracts(ctx, tmp_vis.path, m_vis);
         CUDA_CHECK(cudaDeviceSynchronize());
 
         VramScope vram;
         run_mtp_batch_tests(ctx, tmp.path, m, fast);
         run_vision_rope_delta_tests(ctx, tmp_vis.path, m_vis);
+        run_r6b_qwen4_parity_contracts(ctx, tmp_vis.path, m_vis);
         vram.check_clean("qwen4_mtp_batch");
         std::printf("PASS qwen4_mtp_batch (fast=%d, VramScope clean)\n", int(fast));
     });

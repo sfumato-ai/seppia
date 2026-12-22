@@ -107,14 +107,24 @@ NemochonkRuntime::NemochonkRuntime(const RuntimeConfig& cfg, edit::Plan edit_pla
         }
     }
 
-    if (weights_->arch.has_vision && cfg_.vision_mode != gpu::VisionMode::off) {
-        std::optional<std::filesystem::path> vpath = cfg_.vision_path;
-        if (!vpath.has_value()) vpath = find_vision_weights(cfg_.model_path);
-        if (vpath.has_value() && has_vision_weights(*vpath)) {
-            const bool allow_res = (cfg_.vision_mode == gpu::VisionMode::resident);
-            vision_ = std::make_unique<VisionEncoder>(*vpath, weights_->arch.vision, model_.hidden,
-                                                      cfg_.facts, cfg_.profile.precision.paths,
-                                                      stream_.get(), allow_res);
+    if (cfg_.vision_mode != gpu::VisionMode::off) {
+        if (weights_->arch.has_vision) {
+            std::optional<std::filesystem::path> vpath = cfg_.vision_path;
+            if (!vpath.has_value()) vpath = find_vision_weights(cfg_.model_path);
+            if (vpath.has_value() && has_vision_weights(*vpath)) {
+                const bool allow_res = (cfg_.vision_mode == gpu::VisionMode::resident);
+                vision_ = std::make_unique<VisionEncoder>(
+                    *vpath, weights_->arch.vision, model_.hidden, cfg_.facts,
+                    cfg_.profile.precision.paths, stream_.get(), allow_res);
+            } else if (cfg_.is_vision_explicit || cfg_.vision_path.has_value()) {
+                throw std::invalid_argument(
+                    "nemochonk: explicit vision requested (--vision/--vision-path) but no vision "
+                    "weights were found");
+            }
+        } else if (cfg_.is_vision_explicit || cfg_.vision_path.has_value()) {
+            throw std::invalid_argument(
+                "nemochonk: explicit vision requested (--vision/--vision-path) but model has no "
+                "vision config");
         }
     }
 

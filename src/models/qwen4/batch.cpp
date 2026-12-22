@@ -611,8 +611,13 @@ BatchResult Qwen4Runtime::step_batch(const BatchRequest& req) {
         state_->ple_prefetch.drain();
         const PleParams& pp = weights_->ple_table.params();
         const int prev_token_count = std::min(k_max_ple_ngram - 1, std::max(0, pp.ngram_size - 1));
-        std::vector<int32_t> row_ids(
-            static_cast<std::size_t>(exec_rows) * static_cast<std::size_t>(pp.n_heads), 0);
+        const std::size_t row_id_count =
+            static_cast<std::size_t>(exec_rows) * static_cast<std::size_t>(pp.n_heads);
+        if (state_->batch_ple_row_ids.size() < row_id_count) {
+            state_->batch_ple_row_ids.resize(row_id_count);
+        }
+        std::span<int32_t> row_ids(state_->batch_ple_row_ids.data(), row_id_count);
+        std::fill(row_ids.begin(), row_ids.end(), 0);
         for (int slot_idx = 0; slot_idx < req.active_slots; ++slot_idx) {
             const SlotInput& slot_input = req.slots[static_cast<std::size_t>(slot_idx)];
             if (slot_input.slot_id < 0) continue;

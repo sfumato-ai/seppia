@@ -423,46 +423,65 @@ draft::Proposal DeepSeekDSpark::advance(std::span<const int32_t> verified_tokens
                                         int first_verified_pos, float temperature, uint64_t seed,
                                         Stream stream) {
     SEPPIA_CHECK(!verified_tokens.empty(), "deepseek::DeepSeekDSpark::advance: empty verified");
-    const int n_acc = static_cast<int>(verified_tokens.size());
+    SEPPIA_CHECK(first_verified_pos >= 1,
+                 "deepseek::DeepSeekDSpark::advance: first_verified_pos must be >= 1");
+    const int commit_rows = static_cast<int>(verified_tokens.size());
+    const int commit_start = first_verified_pos - 1;
+    const int next_pos = commit_start + commit_rows;
     if (verified_taps_bf16_dev != nullptr) {
-        stage_taps(reinterpret_cast<const __nv_bfloat16*>(verified_taps_bf16_dev), n_acc,
-                   first_verified_pos, stream);
-        commit_taps(first_verified_pos, n_acc, stream);
+        stage_taps(reinterpret_cast<const __nv_bfloat16*>(verified_taps_bf16_dev), commit_rows,
+                   commit_start, stream);
+        commit_taps(commit_start, commit_rows, stream);
     }
     ctx_tokens_.insert(ctx_tokens_.end(), verified_tokens.begin(), verified_tokens.end());
-    return propose(verified_tokens.back(), first_verified_pos + n_acc, temperature, seed, stream);
+    return propose(verified_tokens.back(), next_pos, temperature, seed, stream);
 }
 
 void DeepSeekDSpark::finish_round(std::span<const int32_t> accepted_tokens,
                                   const int32_t* /*accepted_tokens_dev*/,
                                   const uint16_t* verified_taps_bf16_dev, int first_accepted_pos,
                                   Stream stream) {
-    if (accepted_tokens.empty()) return;
-    const int n_acc = static_cast<int>(accepted_tokens.size());
+    if (first_accepted_pos < 1) return;
+    const int commit_start = first_accepted_pos - 1;
+    const int commit_rows = static_cast<int>(accepted_tokens.size()) + 1;
     if (verified_taps_bf16_dev != nullptr) {
-        stage_taps(reinterpret_cast<const __nv_bfloat16*>(verified_taps_bf16_dev), n_acc,
-                   first_accepted_pos, stream);
-        commit_taps(first_accepted_pos, n_acc, stream);
+        stage_taps(reinterpret_cast<const __nv_bfloat16*>(verified_taps_bf16_dev), commit_rows,
+                   commit_start, stream);
+        commit_taps(commit_start, commit_rows, stream);
     }
-    ctx_tokens_.insert(ctx_tokens_.end(), accepted_tokens.begin(), accepted_tokens.end());
+    if (!accepted_tokens.empty()) {
+        ctx_tokens_.insert(ctx_tokens_.end(), accepted_tokens.begin(), accepted_tokens.end());
+    }
 }
 
 void DeepSeekDSpark::save_checkpoint(Stream stream) {
     ckpt_committed_pos_ = committed_pos_;
+    ckpt_ctx_tokens_ = ctx_tokens_;
     ckpt_rings_.resize(window_rings_.size());
     for (std::size_t i = 0; i < window_rings_.size(); ++i) {
         ckpt_rings_[i].resize(window_rings_[i].bytes());
         CUDA_CHECK(cudaMemcpyAsync(ckpt_rings_[i].data(), window_rings_[i].data(),
                                    window_rings_[i].bytes(), cudaMemcpyDeviceToHost, stream));
     }
+    ckpt_tap_committed_.resize(tap_committed_dev_.bytes());
+    if (tap_committed_dev_.bytes() > 0) {
+        CUDA_CHECK(cudaMemcpyAsync(ckpt_tap_committed_.data(), tap_committed_dev_.data(),
+                                   tap_committed_dev_.bytes(), cudaMemcpyDeviceToHost, stream));
+    }
     cuda::sync_download(stream);
 }
 
 void DeepSeekDSpark::restore_checkpoint(Stream stream) {
     committed_pos_ = ckpt_committed_pos_;
+    ctx_tokens_ = ckpt_ctx_tokens_;
     for (std::size_t i = 0; i < window_rings_.size() && i < ckpt_rings_.size(); ++i) {
         CUDA_CHECK(cudaMemcpyAsync(window_rings_[i].data(), ckpt_rings_[i].data(),
                                    ckpt_rings_[i].size(), cudaMemcpyHostToDevice, stream));
+    }
+    if (!ckpt_tap_committed_.empty() &&
+        ckpt_tap_committed_.size() == tap_committed_dev_.bytes()) {
+        CUDA_CHECK(cudaMemcpyAsync(tap_committed_dev_.data(), ckpt_tap_committed_.data(),
+                                   ckpt_tap_committed_.size(), cudaMemcpyHostToDevice, stream));
     }
 }
 

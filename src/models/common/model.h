@@ -78,6 +78,7 @@ struct RuntimeConfig {
     std::optional<std::size_t> ple_cache_bytes;
     std::vector<std::pair<std::filesystem::path, float>> loras;
     gpu::VisionMode vision_mode = gpu::VisionMode::resident;
+    bool is_vision_explicit = false;
     ModelConfig model = ModelConfig::inkling2_mini();
     gpu::Facts facts{};
     gpu::Profile profile{};
@@ -187,6 +188,7 @@ class ModelRuntime {
     virtual const gpu::Paths& paths() const noexcept = 0;
     virtual Stream stream() const noexcept = 0;
     virtual void sync_pending_draft_prompt() noexcept {}
+    virtual void recover() {}
     virtual const edit::Plan& edit_plan() const noexcept = 0;
     virtual const weights::Policy& resolved_policy() const noexcept = 0;
     virtual uint64_t model_hash() const noexcept = 0;
@@ -267,6 +269,13 @@ class ModelRuntime {
                                                 const SlotSampling& /*sampling*/,
                                                 const uint32_t* /*bitmask_host*/ = nullptr,
                                                 int /*bitmask_stride_words*/ = 0) {
+        return {};
+    }
+    virtual SlotSampleResult sample_logits_row(int32_t /*slot_id*/, const float* /*logits_dev*/,
+                                               int64_t /*logits_stride_elems*/, int /*row_idx*/,
+                                               const SlotSampling& /*sampling*/,
+                                               const uint32_t* /*bitmask_host*/ = nullptr,
+                                               int /*bitmask_stride_words*/ = 0) {
         return {};
     }
     virtual BatchResult step_batch(const BatchRequest& /*req*/) { return {}; }

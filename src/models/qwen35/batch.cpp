@@ -265,6 +265,27 @@ SlotSampleResult Qwen35Runtime::sample_slot_logits(int32_t slot_id, const SlotSa
                                                 bitmask_host, bitmask_stride_words, stream_.get());
 }
 
+SlotSampleResult Qwen35Runtime::sample_logits_row(int32_t slot_id, const float* logits_dev,
+                                                  int64_t logits_stride_elems, int row_idx,
+                                                  const SlotSampling& sampling,
+                                                  const uint32_t* bitmask_host,
+                                                  int bitmask_stride_words) {
+    SEPPIA_CHECK(state_->batch_pool_initialized,
+                 "qwen35::sample_logits_row: pool not initialized");
+    SEPPIA_CHECK(slot_id >= 0 && slot_id < state_->max_slots,
+                 "qwen35::sample_logits_row: slot_id out of range");
+    const float* base = logits_dev != nullptr ? logits_dev : state_->dev_batch_logits;
+    const int64_t stride =
+        logits_stride_elems > 0 ? logits_stride_elems : static_cast<int64_t>(model_.vocab_size);
+    SEPPIA_CHECK(base != nullptr && row_idx >= 0, "qwen35::sample_logits_row: invalid logits");
+    flush_pending_gdn_if_needed(stream_.get());
+    wait_step_in_consumed();
+    const float* logits =
+        base + static_cast<std::size_t>(row_idx) * static_cast<std::size_t>(stride);
+    return state_->sampler.sample_single_logits(slot_id, logits, static_cast<int>(stride), sampling,
+                                                bitmask_host, bitmask_stride_words, stream_.get());
+}
+
 BatchResult Qwen35Runtime::step_batch(const BatchRequest& req) {
     SEPPIA_CHECK(state_->batch_pool_initialized,
                  "qwen35::step_batch: init_batch_pool not called");
@@ -1049,6 +1070,11 @@ SpecStats Qwen35Runtime::run_spec_decode(
         const bool use_wide_verify = is_wide || is_cascade;
         const bool use_mega = base_tree_ok && !is_cascade;
         const int wide_proposed = is_wide ? wide_k : 0;
+        if (hook == nullptr || !hook->before_round) {
+            const int round_rows =
+                use_mega ? tree_m : (is_wide ? (wide_k + 1) : (is_cascade ? (cascade_k + 1) : max_verify));
+            ensure_unpaged_kv_pages(round_pos + std::min(remaining_ctx_tokens, round_rows));
+        }
 
         int raw_acc = 1;
         int round_draft_tokens = 0;

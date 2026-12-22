@@ -1310,6 +1310,8 @@ PrefillResult Inkling2Runtime::prefill(const PrefillRequest& req, draft::Drafter
                    static_cast<std::size_t>(state_->max_pages_per_slot))
             : nullptr;
 
+    SEPPIA_CHECK(req.images.empty() || vision_ != nullptr,
+                 "inkling2::prefill: images provided but vision encoder is not loaded");
     const bool record_taps = req.record_taps && active_drafter != nullptr &&
                              active_drafter->has_taps() && scratch_->enable_spec;
     std::vector<ChunkImageSpan> chunk_imgs;

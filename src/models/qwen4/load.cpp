@@ -20,6 +20,7 @@
 #include "models/common/exl3_host.h"
 #include "models/common/qcache.h"
 #include "models/common/stage.h"
+#include "models/common/moe_lora.h"
 #include "models/common/weight_layout.h"
 #include "models/common/nvfp4_reorder.h"
 #include "nn/moe.h"
@@ -234,6 +235,15 @@ std::optional<lora::Alias> resolve_lora_alias(const void* ctx, std::string_view 
         return lora::Alias{target("ffn_gate_inp_shexp.weight", "mlp.shared_expert_gate.weight"),
                            0, false};
     }
+    if (part == "ffn_gate_exps" || part == "mlp.experts.gate_proj" || part == "mlp.experts.w1") {
+        return lora::Alias{gp + "ffn_gate_exps.weight", 0, false};
+    }
+    if (part == "ffn_up_exps" || part == "mlp.experts.up_proj" || part == "mlp.experts.w3") {
+        return lora::Alias{gp + "ffn_up_exps.weight", 0, false};
+    }
+    if (part == "ffn_down_exps" || part == "mlp.experts.down_proj" || part == "mlp.experts.w2") {
+        return lora::Alias{gp + "ffn_down_exps.weight", 0, false};
+    }
     auto map_hc = [&](std::string_view g_pfx, std::string_view h_pfx) -> std::optional<lora::Alias> {
         const std::string fused_name = gp + std::string(g_pfx) + "_down_inject.weight";
         const bool fused_di = m.is_gguf && m.bundle->contains(fused_name);
@@ -385,6 +395,15 @@ std::vector<lora::Linear> collect_dense_linears(const LoraMap& m, const ModelCon
             out.push_back({mp + "shared_expert.up_proj.weight", sh_inter, hidden});
             out.push_back({mp + "shared_expert.down_proj.weight", hidden, sh_inter});
             out.push_back({mp + "shared_expert_gate.weight", 1, hidden});
+        }
+        if (model.experts > 0) {
+            const int moe_inter = model.inter_size > 0 ? model.inter_size : k_moe_inter;
+            out.push_back({gp + "ffn_gate_exps.weight", moe_inter, hidden, 0, false,
+                           model.experts});
+            out.push_back({gp + "ffn_up_exps.weight", moe_inter, hidden, 0, false,
+                           model.experts});
+            out.push_back({gp + "ffn_down_exps.weight", hidden, moe_inter, 0, false,
+                           model.experts});
         }
     }
     return out;
@@ -1097,8 +1116,42 @@ class Loader {
         void* wbf_ptr = acquire_stage(lora_wbf_stage_, wbf_bytes, k_quant_stage_retain_bytes, temp_wbf);
 
         bool float_base = false;
-        if (!is_gguf_ && !bundle_.contains(name)) {
-            const std::string_view stem = lora::strip_weight_suffix(name);
+        const std::string_view stem_sv = lora::strip_weight_suffix(name);
+        if (const auto nv = !is_gguf_ ? model::detect_nvfp4_dense(bundle_, stem_sv)
+                                      : std::optional<model::Nvfp4DenseNames>{};
+            nv.has_value()) {
+            SEPPIA_CHECK((cols % 16) == 0,
+                         "qwen4 load: nvfp4 LoRA base needs cols % 16 == 0 for " + nm);
+            const checkpoint::TensorInfo& tp = bundle_.require(nv->weight);
+            const checkpoint::TensorInfo& ts = bundle_.require(nv->weight_scale);
+            const std::size_t expect_w =
+                static_cast<std::size_t>(rows) * static_cast<std::size_t>(cols / 2);
+            const std::size_t expect_s =
+                static_cast<std::size_t>(rows) * static_cast<std::size_t>(cols / 16);
+            SEPPIA_CHECK(tp.bytes == expect_w && ts.bytes == expect_s,
+                         "qwen4 load: nvfp4 LoRA base size mismatch for " + nm);
+            const model::Nvfp4DenseScales scales = model::read_nvfp4_dense_scales(bundle_, *nv);
+            const std::size_t w_a = math::align_up(tp.bytes, std::size_t{256});
+            const std::size_t s_a = math::align_up(ts.bytes, std::size_t{256});
+            auto* raw_base = static_cast<std::byte*>(
+                acquire_stage(lora_raw_stage_, w_a + s_a, k_quant_stage_retain_bytes, temp_raw));
+            const std::array<cuda::UploadSlice, 2> slices{
+                cuda::UploadSlice{tp.mapped, tp.file_offset, tp.bytes, raw_base,
+                                  tp.mapped ? nullptr : tp.data},
+                cuda::UploadSlice{ts.mapped, ts.file_offset, ts.bytes, raw_base + w_a,
+                                  ts.mapped ? nullptr : ts.data},
+            };
+            uploader_.upload(slices, stream_);
+            weights::Dense src{};
+            src.data = raw_base;
+            src.scales = raw_base + w_a;
+            src.rows = rows;
+            src.cols = cols;
+            src.format = weights::DenseFormat::nvfp4;
+            src.global_scale = scales.global_scale;
+            kernels::dense::dequant_rows(src, wbf_ptr, stream_);
+        } else if (!is_gguf_ && !bundle_.contains(name)) {
+            const std::string_view stem = stem_sv;
             SEPPIA_CHECK(has_exl3_module(bundle_, stem),
                          "qwen4 load: missing LoRA base tensor " + nm);
             const std::string s(stem);
@@ -1140,8 +1193,52 @@ class Loader {
             kernels::dense::dequant_rows(src, wbf_ptr, stream_);
         } else {
             const checkpoint::TensorInfo& t = bundle_.require(name);
+            const std::string stem(stem_sv);
             float_base = is_float_storage(t.storage);
-            if (float_base) {
+            if (!is_gguf_ && t.storage == weights::Storage::fp8_e4m3 &&
+                bundle_.contains(stem + ".weight_scale_inv")) {
+                const checkpoint::TensorInfo& ts = bundle_.require(stem + ".weight_scale_inv");
+                const std::vector<float> vals = bundle_.read_f32(ts.name);
+                const std::size_t expect_elems = static_cast<std::size_t>(math::ceil_div(rows, 128)) *
+                                                 static_cast<std::size_t>(math::ceil_div(cols, 128));
+                SEPPIA_CHECK(t.bytes == elems && vals.size() == expect_elems,
+                             "qwen4 load: fp8_block LoRA base size mismatch for " + nm);
+                const std::size_t w_a = math::align_up(t.bytes, std::size_t{256});
+                const std::size_t s_b = vals.size() * sizeof(float);
+                const std::size_t s_a = math::align_up(s_b, std::size_t{256});
+                auto* raw_base = static_cast<std::byte*>(
+                    acquire_stage(lora_raw_stage_, w_a + s_a, k_quant_stage_retain_bytes,
+                                  temp_raw));
+                const cuda::UploadSlice sl{t.mapped, t.file_offset, t.bytes, raw_base,
+                                           t.mapped ? nullptr : t.data};
+                uploader_.upload(std::span<const cuda::UploadSlice>(&sl, 1), stream_);
+                CUDA_CHECK(cudaMemcpyAsync(raw_base + w_a, vals.data(), s_b, cudaMemcpyHostToDevice,
+                                           stream_));
+                const weights::Dense src{raw_base, raw_base + w_a, nullptr, nullptr, rows, cols, 0,
+                                         weights::DenseFormat::fp8_block};
+                kernels::dense::dequant_rows(src, wbf_ptr, stream_);
+            } else if (!is_gguf_ && t.storage == weights::Storage::fp8_e4m3 &&
+                       bundle_.contains(stem + ".weight_scale")) {
+                std::vector<float> row_scales = bundle_.read_f32(stem + ".weight_scale");
+                if (row_scales.size() == 1u) row_scales.assign(static_cast<std::size_t>(rows),
+                                                               row_scales[0]);
+                SEPPIA_CHECK(t.bytes == elems && row_scales.size() == static_cast<std::size_t>(rows),
+                             "qwen4 load: fp8 LoRA base size mismatch for " + nm);
+                const std::size_t w_a = math::align_up(t.bytes, std::size_t{256});
+                const std::size_t s_b = row_scales.size() * sizeof(float);
+                const std::size_t s_a = math::align_up(s_b, std::size_t{256});
+                auto* raw_base = static_cast<std::byte*>(
+                    acquire_stage(lora_raw_stage_, w_a + s_a, k_quant_stage_retain_bytes,
+                                  temp_raw));
+                const cuda::UploadSlice sl{t.mapped, t.file_offset, t.bytes, raw_base,
+                                           t.mapped ? nullptr : t.data};
+                uploader_.upload(std::span<const cuda::UploadSlice>(&sl, 1), stream_);
+                CUDA_CHECK(cudaMemcpyAsync(raw_base + w_a, row_scales.data(), s_b,
+                                           cudaMemcpyHostToDevice, stream_));
+                const weights::Dense src{raw_base, raw_base + w_a, nullptr, nullptr, rows, cols, 0,
+                                         weights::DenseFormat::fp8};
+                kernels::dense::dequant_rows(src, wbf_ptr, stream_);
+            } else if (float_base) {
                 if (t.storage == weights::Storage::bf16) {
                     SEPPIA_CHECK(t.bytes == wbf_bytes,
                                  "qwen4 load: bf16 LoRA base size mismatch for " + nm);
@@ -1264,6 +1361,28 @@ class Loader {
         if (temp_wbf || temp_raw || temp_fac) cuda::sync_setup(stream_);
         lora_applied_.insert(std::string(lora::strip_prefixes(name)));
         ++lora_tensors_;
+        return out;
+    }
+
+    kernels::moe::ExpertLora load_experts_lora(int layer_idx, int moe_inter, int hidden) {
+        kernels::moe::ExpertLora out{};
+        if (lora_ == nullptr) return out;
+        const std::string gp = "blk." + std::to_string(layer_idx) + ".";
+        auto alloc_dev = [&](std::size_t bytes) -> void* { return heap_.alloc(bytes, 256); };
+        auto on_applied = [&](std::string_view key, std::size_t bytes) {
+            lora_applied_.insert(std::string(lora::strip_prefixes(key)));
+            ++lora_tensors_;
+            lora_bytes_ += bytes;
+        };
+        model::load_expert_lora_proj(*lora_, gp + "ffn_gate_exps.weight", moe_inter, out.w1,
+                                     out.n_w1, alloc_dev, stream_, &uploader_, on_applied,
+                                     "qwen4 load");
+        model::load_expert_lora_proj(*lora_, gp + "ffn_up_exps.weight", moe_inter, out.w3,
+                                     out.n_w3, alloc_dev, stream_, &uploader_, on_applied,
+                                     "qwen4 load");
+        model::load_expert_lora_proj(*lora_, gp + "ffn_down_exps.weight", hidden, out.w2,
+                                     out.n_w2, alloc_dev, stream_, &uploader_, on_applied,
+                                     "qwen4 load");
         return out;
     }
 
@@ -3222,6 +3341,7 @@ CheckpointLoad load_checkpoint_weights(const RuntimeConfig& cfg, const ModelConf
             lw.moe.shared_gate_inp = ld.dense(mp + "shared_expert_gate.weight", 1, hidden,
                                               weights::DenseFormat::bf16);
         }
+        lw.moe.expert_lora = ld.load_experts_lora(il, moe_inter, hidden);
         w->resolved_policy.w13_expert[static_cast<std::size_t>(il)] = lw.moe.experts.w13_format;
         w->resolved_policy.w2_expert[static_cast<std::size_t>(il)] = lw.moe.experts.w2_format;
         if (ld.exl3_moe_layers() > 0 && ((il + 1) % 8) == 0) {

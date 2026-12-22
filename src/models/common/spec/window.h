@@ -47,6 +47,7 @@ struct MtpGraphKey {
     bool stochastic = false;
     uint16_t flags = 0;
     uint8_t extra_bucket = 0;
+    const void* anchor_taps_ptr = nullptr;
     bool operator==(const MtpGraphKey&) const noexcept = default;
 };
 

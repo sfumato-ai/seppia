@@ -11,8 +11,10 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <filesystem>
 #include <functional>
 #include <initializer_list>
+#include <optional>
 #include <string_view>
 #include <vector>
 
@@ -158,5 +160,9 @@ void pack_matrix(const checkpoint::Bundle& b, std::initializer_list<std::string_
 
 void run_parallel_load(int num_layers, const std::function<void(int)>& load_layer,
                        const std::function<void()>& load_epilogue);
+
+std::optional<std::filesystem::path> find_mmproj_weights(
+    const std::filesystem::path& model_path,
+    const std::function<bool(const std::filesystem::path&)>& has_weights);
 
 }

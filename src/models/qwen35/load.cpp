@@ -20,6 +20,7 @@
 #include "models/common/nvfp4_reorder.h"
 #include "models/common/qcache.h"
 #include "models/common/stage.h"
+#include "models/common/moe_lora.h"
 #include "models/common/weight_layout.h"
 #include "nn/moe.h"
 #include "weights/repack_moe.h"
@@ -242,6 +243,15 @@ std::optional<lora::Alias> resolve_lora_alias(const void* ctx, std::string_view 
         return lora::Alias{target("ffn_down_shexp.weight", "mlp.shared_expert.down_proj.weight"), 0,
                            false};
     }
+    if (part == "ffn_gate_exps" || part == "mlp.experts.gate_proj" || part == "mlp.experts.w1") {
+        return lora::Alias{gp + "ffn_gate_exps.weight", 0, false};
+    }
+    if (part == "ffn_up_exps" || part == "mlp.experts.up_proj" || part == "mlp.experts.w3") {
+        return lora::Alias{gp + "ffn_up_exps.weight", 0, false};
+    }
+    if (part == "ffn_down_exps" || part == "mlp.experts.down_proj" || part == "mlp.experts.w2") {
+        return lora::Alias{gp + "ffn_down_exps.weight", 0, false};
+    }
     return std::nullopt;
 }
 
@@ -326,6 +336,14 @@ std::vector<lora::Linear> collect_dense_linears(const LoraAliasCtx& m, const Mod
             add(hp + "mlp.shared_expert.gate_proj.weight", sh_inter, hidden);
             add(hp + "mlp.shared_expert.up_proj.weight", sh_inter, hidden);
             add(hp + "mlp.shared_expert.down_proj.weight", hidden, sh_inter);
+        }
+        if (model.experts > 0) {
+            const int moe_inter = model.inter_size;
+            out.push_back(
+                {gp + "ffn_gate_exps.weight", moe_inter, hidden, 0, false, model.experts});
+            out.push_back({gp + "ffn_up_exps.weight", moe_inter, hidden, 0, false, model.experts});
+            out.push_back(
+                {gp + "ffn_down_exps.weight", hidden, moe_inter, 0, false, model.experts});
         }
     }
     return out;
@@ -995,6 +1013,28 @@ class WeightLoader {
         load_single_3d(w2, hidden, inter, false, ex.w2, ex.w2_scale, ex.w2_factor, ex.w2_format,
                        out_w2_host);
         return ex;
+    }
+
+    kernels::moe::ExpertLora load_experts_lora(int layer_idx, int moe_inter, int hidden) {
+        kernels::moe::ExpertLora out{};
+        if (lora_stack_ == nullptr) return out;
+        const std::string gp = "blk." + std::to_string(layer_idx) + ".";
+        auto alloc_dev = [&](std::size_t bytes) -> void* { return heap_.alloc(bytes, 256); };
+        auto on_applied = [&](std::string_view key, std::size_t bytes) {
+            lora_applied_.insert(std::string(lora::strip_prefixes(key)));
+            ++lora_tensors_;
+            lora_bytes_ += bytes;
+        };
+        model::load_expert_lora_proj(*lora_stack_, gp + "ffn_gate_exps.weight", moe_inter, out.w1,
+                                     out.n_w1, alloc_dev, stream_, &uploader_, on_applied,
+                                     "qwen35 load");
+        model::load_expert_lora_proj(*lora_stack_, gp + "ffn_up_exps.weight", moe_inter, out.w3,
+                                     out.n_w3, alloc_dev, stream_, &uploader_, on_applied,
+                                     "qwen35 load");
+        model::load_expert_lora_proj(*lora_stack_, gp + "ffn_down_exps.weight", hidden, out.w2,
+                                     out.n_w2, alloc_dev, stream_, &uploader_, on_applied,
+                                     "qwen35 load");
+        return out;
     }
 
   private:
@@ -2086,12 +2126,66 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
 
     const checkpoint::TensorInfo& emb_ti = bundle.require(embed_name);
     if (cfg.policy.is_embed_host) {
+        const bool native_quant = !is_float_storage(emb_ti.storage);
+        const std::optional<weights::DenseFormat> efmt_opt =
+            native_quant ? model::storage_to_dense(emb_ti.storage)
+                         : std::optional<weights::DenseFormat>{weights::DenseFormat::bf16};
+        SEPPIA_CHECK(efmt_opt.has_value(), "qwen35 load: unsupported quantized embed storage");
+        const weights::DenseFormat efmt = *efmt_opt;
         const std::size_t emb_bytes =
             static_cast<std::size_t>(vocab) * static_cast<std::size_t>(hidden) * sizeof(uint16_t);
-        auto copy_embed_host = [&](void* dst) {
+        const std::size_t uva_bytes = native_quant ? emb_ti.bytes : emb_bytes;
+        auto copy_embed_uva = [&](void* dst) {
+            if (native_quant || emb_ti.storage == weights::Storage::bf16) {
+                SEPPIA_CHECK(emb_ti.bytes == uva_bytes,
+                             "qwen35 load: host embed byte size mismatch");
+                ld.queue_host_slice(emb_ti, dst);
+            } else {
+                const std::vector<float> vals = bundle.read_f32(embed_name);
+                SEPPIA_CHECK(vals.size() == static_cast<std::size_t>(vocab) * hidden,
+                             "qwen35 load: host embed numel mismatch");
+                auto* bf = static_cast<uint16_t*>(dst);
+                for (std::size_t i = 0; i < vals.size(); ++i) bf[i] = f32_to_bf16(vals[i]);
+            }
+        };
+        auto copy_embed_bf16 = [&](void* dst) {
             if (emb_ti.storage == weights::Storage::bf16) {
                 SEPPIA_CHECK(emb_ti.bytes == emb_bytes, "qwen35 load: host embed bf16 size mismatch");
                 ld.queue_host_slice(emb_ti, dst);
+            } else if (native_quant) {
+                SEPPIA_CHECK(vocab > 0 && (emb_ti.bytes % static_cast<std::size_t>(vocab)) == 0,
+                             "qwen35 load: quantized embed row stride mismatch");
+                const std::size_t row_q_bytes = emb_ti.bytes / static_cast<std::size_t>(vocab);
+                constexpr int k_chunk_rows = 4096;
+                const int max_chunk = std::min(vocab, k_chunk_rows);
+                cuda::DeviceBuffer d_raw(static_cast<std::size_t>(max_chunk) * row_q_bytes);
+                cuda::DeviceBuffer d_bf16(static_cast<std::size_t>(max_chunk) *
+                                          static_cast<std::size_t>(hidden) * sizeof(uint16_t));
+                auto* dst_bf = reinterpret_cast<uint16_t*>(dst);
+                for (int r0 = 0; r0 < vocab; r0 += max_chunk) {
+                    const int rows = std::min(max_chunk, vocab - r0);
+                    const std::size_t q_off = static_cast<std::size_t>(r0) * row_q_bytes;
+                    const std::size_t q_bytes = static_cast<std::size_t>(rows) * row_q_bytes;
+                    const cuda::UploadSlice sl{
+                        emb_ti.mapped,
+                        emb_ti.file_offset + q_off,
+                        q_bytes,
+                        d_raw.data(),
+                        emb_ti.mapped ? nullptr : (emb_ti.data ? (emb_ti.data + q_off) : nullptr),
+                    };
+                    uploader.upload(std::span<const cuda::UploadSlice>{&sl, 1}, stream);
+                    kernels::dense::dequant_rows(
+                        weights::Dense{d_raw.data(), nullptr, nullptr, nullptr, rows, hidden, 0,
+                                       efmt},
+                        d_bf16.data(), stream);
+                    CUDA_CHECK(cudaMemcpyAsync(
+                        dst_bf + static_cast<std::size_t>(r0) * static_cast<std::size_t>(hidden),
+                        d_bf16.data(),
+                        static_cast<std::size_t>(rows) * static_cast<std::size_t>(hidden) *
+                            sizeof(uint16_t),
+                        cudaMemcpyDeviceToHost, stream));
+                }
+                cuda::sync_setup(stream);
             } else {
                 const std::vector<float> vals = bundle.read_f32(embed_name);
                 SEPPIA_CHECK(vals.size() == static_cast<std::size_t>(vocab) * hidden,
@@ -2102,19 +2196,19 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
         };
         const std::size_t headroom_bytes = os::host_pin_headroom_bytes();
         bool embed_uva_ok = false;
-        if (os::has_ram_headroom(emb_bytes, headroom_bytes)) {
-            if (auto mapped = cuda::try_map(emb_bytes, headroom_bytes)) {
-                copy_embed_host(mapped->data());
+        if (os::has_ram_headroom(uva_bytes, headroom_bytes)) {
+            if (auto mapped = cuda::try_map(uva_bytes, headroom_bytes)) {
+                copy_embed_uva(mapped->data());
                 w->embed = weights::Dense{mapped->device_ptr(), nullptr, nullptr, nullptr, vocab,
-                                          hidden, 0, weights::DenseFormat::bf16};
+                                          hidden, 0, efmt};
                 w->embed_mapped = std::move(*mapped);
                 w->embed_on_host = false;
                 embed_uva_ok = true;
-            } else if (auto pinned = cuda::try_pin(emb_bytes, headroom_bytes)) {
+            } else if (auto pinned = cuda::try_pin(uva_bytes, headroom_bytes)) {
                 if (void* dev_ptr = pinned->device_ptr(); dev_ptr != nullptr) {
-                    copy_embed_host(pinned->data());
+                    copy_embed_uva(pinned->data());
                     w->embed = weights::Dense{dev_ptr, nullptr, nullptr, nullptr, vocab, hidden, 0,
-                                              weights::DenseFormat::bf16};
+                                              efmt};
                     w->embed_pinned = std::move(*pinned);
                     w->embed_on_host = false;
                     embed_uva_ok = true;
@@ -2138,7 +2232,7 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
                 w->embed_host_fallback.resize(emb_bytes);
                 host_dst = w->embed_host_fallback.data();
             }
-            copy_embed_host(host_dst);
+            copy_embed_bf16(host_dst);
             w->embed = weights::Dense{host_dst, nullptr, nullptr, nullptr, vocab, hidden, 0,
                                       weights::DenseFormat::bf16};
         }
@@ -2432,6 +2526,7 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
             lw.moe.shared_gate_inp = ld.dense(mp + "shared_expert_gate.weight", 1, hidden,
                                               {.force_fmt = weights::DenseFormat::bf16});
         }
+        lw.moe.expert_lora = ld.load_experts_lora(il, moe_inter, hidden);
         w->resolved_policy.w13_expert[static_cast<std::size_t>(il)] = lw.moe.experts.w13_format;
         w->resolved_policy.w2_expert[static_cast<std::size_t>(il)] = lw.moe.experts.w2_format;
         repack_jobs.push_back(RepackJob{il, w13_host, w2_host, on_host});

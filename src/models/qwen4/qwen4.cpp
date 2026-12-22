@@ -136,6 +136,10 @@ Qwen4Runtime::Qwen4Runtime(const RuntimeConfig& cfg, edit::Plan edit_plan)
             vision_ = std::make_unique<vision::VitMergerEncoder>(
                 *vpath, cfg_.facts, cfg_.profile.precision.paths, cfg_.profile.precision.vision,
                 stream_.get(), allow_resident);
+        } else if (cfg_.is_vision_explicit || cfg_.vision_path.has_value()) {
+            throw std::invalid_argument(
+                "qwen4: explicit vision requested (--vision/--vision-path) but no vision weights "
+                "were found");
         }
     }
 

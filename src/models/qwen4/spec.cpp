@@ -727,7 +727,9 @@ SpecStats Qwen4Runtime::run_spec_decode(
                 ? pre_gate
                 : eval_solo_constraint_gate(constraint, rem_gen, tree_m, k_min_wide_draft_tokens,
                                             k_cascade_bucket);
-        const bool use_mega = is_tree && mega_gate.allow_mega && can_mega_head;
+        const bool use_mega = is_tree && mega_gate.allow_mega && can_mega_head &&
+                              rem_gen >= tree_m && rem_ctx >= tree_m;
+        const bool snap_mega_rollback = use_mega && !stop_ids.empty();
         if (is_tree && !use_mega) {
             if (mega_gate.may_activate_mega) {
                 perf::state().record_mega_graph(false, "constraint", false);
@@ -794,6 +796,9 @@ SpecStats Qwen4Runtime::run_spec_decode(
                 tree_flags,
                 1,
             };
+            if (snap_mega_rollback) {
+                snapshot_mega_rollback_state(round_pos, tree_m, stream_.get());
+            }
             const auto verify_t0 = std::chrono::steady_clock::now();
             const model::GraphCaptureResult replay = run_step_graph(key, true);
             if (state_->has_ple && !ple_uva) {
@@ -1228,6 +1233,9 @@ SpecStats Qwen4Runtime::run_spec_decode(
             if (solo_seal_wide) {
                 commit_solo_seal_wide_slots(*state_, model_, keep_acc + 1, stream_.get());
             }
+        } else if (snap_mega_rollback && keep_acc < accepted) {
+            rollback_mega_truncated_state(round_gdn_commit, keep_acc + 1, accepted + 1, round_pos,
+                                          stream_.get());
         }
 
         shift_slot_ple_prev(

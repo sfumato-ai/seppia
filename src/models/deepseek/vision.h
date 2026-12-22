@@ -10,6 +10,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <optional>
 
 namespace seppia::models::deepseek {
 
@@ -89,5 +90,8 @@ class VisionEncoder {
     VisionEpilogueLayout epi_off_{};
     bool has_weights_ = false;
 };
+
+bool has_vision_weights(const std::filesystem::path& path);
+std::optional<std::filesystem::path> find_vision_weights(const std::filesystem::path& model_path);
 
 }  // namespace seppia::models::deepseek

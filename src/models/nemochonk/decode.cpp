@@ -902,7 +902,7 @@ void NemochonkRuntime::run_latent_moe_exec(
         .paths = &paths(),
         .shape = mshape,
         .blas_workspace_bytes = kernels::blas::k_default_workspace_bytes,
-        .lora = nullptr,
+        .lora = moe_w.expert_lora.empty() ? nullptr : &moe_w.expert_lora,
         .router_score = model_.router_score,
         .routed_scaling_factor = model_.routed_scaling_factor,
         .router_bias_alt = nullptr,

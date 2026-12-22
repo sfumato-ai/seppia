@@ -458,7 +458,8 @@ void test_nn_ctx_measure_sizing() {
     SEPPIA_TEST_CHECK(dflash2::kernels::supports_int4_gemv(w_i4, 8));
     SEPPIA_TEST_CHECK(dflash2::kernels::supports_int4_gemv(w_i4, 32));
     SEPPIA_TEST_CHECK(dflash2::kernels::supports_int4_gemv(w_i4, 64));
-    SEPPIA_TEST_CHECK(dflash2::kernels::supports_int4_gemv(w_i4, dflash2::k_max_batch_draft_rows));
+    SEPPIA_TEST_CHECK(
+        dflash2::kernels::supports_int4_gemv(w_i4, dflash2::k_max_batch_draft_rows));
     SEPPIA_TEST_CHECK(
         !dflash2::kernels::supports_int4_gemv(w_i4, dflash2::k_max_batch_draft_rows + 1));
     const weights::Dense w_fc1_g128{nullptr, nullptr, nullptr, nullptr, 13824, 2304, 128,

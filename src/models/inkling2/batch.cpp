@@ -281,8 +281,8 @@ void Inkling2Runtime::allocate_batch_state() {
     }
 
     state_->host_slot_pages.assign(static_cast<std::size_t>(slots), {});
-    state_->batch_sampler.init(k_vocab_unpadded, slots, max_rows, 0.0f, std::min(max_rows, 32),
-                               kernels::head::pruned::k_max_top_k);
+    state_->batch_sampler.init(k_vocab_unpadded, slots, max_rows, stream_.get(), 0.0f,
+                               std::min(max_rows, 32), kernels::head::pruned::k_max_top_k);
 }
 
 void Inkling2Runtime::init_batch_pool(const PoolConfig& cfg) {
@@ -524,6 +524,25 @@ SlotSampleResult Inkling2Runtime::sample_slot_logits(int32_t slot_id, const Slot
             : scratch_->last_logits_dev;
     return state_->batch_sampler.sample_single_logits(slot_id, logits_ptr, k_logits_stride,
                                                       sampling, bitmask_host, bitmask_stride_words,
+                                                      stream_.get());
+}
+
+SlotSampleResult Inkling2Runtime::sample_logits_row(int32_t slot_id, const float* logits_dev,
+                                                    int64_t logits_stride_elems, int row_idx,
+                                                    const SlotSampling& sampling,
+                                                    const uint32_t* bitmask_host,
+                                                    int bitmask_stride_words) {
+    SEPPIA_CHECK(slot_id >= 0 && slot_id < state_->max_slots,
+                 "inkling2::sample_logits_row: slot_id out of range");
+    const float* base = logits_dev != nullptr ? logits_dev : state_->dev_batch_logits;
+    const int64_t stride =
+        logits_stride_elems > 0 ? logits_stride_elems : static_cast<int64_t>(k_logits_stride);
+    SEPPIA_CHECK(base != nullptr && row_idx >= 0, "inkling2::sample_logits_row: invalid logits");
+    const float* logits_ptr =
+        base + static_cast<std::size_t>(row_idx) * static_cast<std::size_t>(stride);
+    return state_->batch_sampler.sample_single_logits(slot_id, logits_ptr,
+                                                      static_cast<int>(stride), sampling,
+                                                      bitmask_host, bitmask_stride_words,
                                                       stream_.get());
 }
 

@@ -190,7 +190,7 @@ std::size_t Qwen35Runtime::measure_spec_verify_row_bytes() const noexcept {
 
 BatchSpec Qwen35Runtime::batch_spec() const noexcept {
     BatchSpec s{};
-    const bool has_rec = state_->num_gdn > 0;
+    const bool has_rec = state_->num_gdn > 0 || kv::is_sealed(state_->kv_fmt);
     s.branch_mode = has_rec ? BranchMode::checkpointed : BranchMode::any_page;
     s.page_tokens = kernels::attn::k_kv_page_tokens;
     s.min_prefix_align_tokens = kernels::attn::k_kv_page_tokens;
@@ -899,8 +899,8 @@ void Qwen35Runtime::init_batch_pool(const PoolConfig& cfg) {
 
     allocate_gdn_stash(state_->batch_logits_rows);
 
-    state_->sampler.init(model_.vocab_size, state_->max_slots, state_->batch_logits_rows, 0.0f,
-                         kernels::head::pruned::k_max_batch_rows, k_graph_top_k);
+    state_->sampler.init(model_.vocab_size, state_->max_slots, state_->batch_logits_rows, stream,
+                         0.0f, kernels::head::pruned::k_max_batch_rows, k_graph_top_k);
 
     if (num_taps_ > 0) ensure_taps_capacity(state_->batch_logits_rows, num_taps_);
     allocate_scratch();
@@ -956,6 +956,20 @@ int Qwen35Runtime::grow_kv_pages(int target_pages) {
     if (res.graphs_invalidated) clear_all_graphs();
     state_->mapped_kv_pages = res.mapped_pages;
     return state_->mapped_kv_pages;
+}
+
+void Qwen35Runtime::ensure_unpaged_kv_pages(int needed_tokens) {
+    const int need_pages =
+        math::ceil_div(std::max(1, needed_tokens), kernels::attn::k_kv_page_tokens);
+    if (need_pages <= state_->mapped_kv_pages) return;
+    const int mapped = grow_kv_pages(need_pages);
+    SEPPIA_CHECK(mapped >= need_pages, "qwen35: failed to grow VMM KV pages for unpaged execution");
+}
+
+void Qwen35Runtime::recover() {
+    if (weights_ != nullptr && weights_->spill_moe != nullptr) {
+        weights_->spill_moe->recover(stream_.get());
+    }
 }
 
 int Qwen35Runtime::shrink_kv_pages(int target_pages) {

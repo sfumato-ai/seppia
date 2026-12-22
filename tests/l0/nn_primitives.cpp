@@ -1536,6 +1536,51 @@ void test_moe_nvfp4_fp16tc_outlier_and_batch_r32(Rng& rng, const GpuContext& gpu
     }
 }
 
+void test_r6b_moe_prefill_backed_measure_and_lmhead_mxfp8_fallback(const GpuContext& gpu) {
+    kernels::moe::Shape shape{};
+    shape.hidden = 256;
+    shape.inter = 128;
+    shape.experts = 8;
+    shape.top_k = 2;
+    weights::Expert ex{};
+    ex.w13_format = weights::ExpertFormat::bf16;
+    ex.w2_format = weights::ExpertFormat::bf16;
+    ex.gate_up = weights::GateUpLayout::split;
+    const nn::MoE moe{ex, nullptr, nullptr, &gpu.facts, &gpu.paths, shape};
+
+    kernels::moe::cache::Table backed_inactive{};
+    backed_inactive.slots = shape.experts;
+    backed_inactive.live_slots = shape.experts;
+    backed_inactive.fetch_scratch_slots = 0;
+    backed_inactive.experts = shape.experts;
+    backed_inactive.has_remapped = false;
+    SEPPIA_TEST_CHECK(backed_inactive.is_backed() && !backed_inactive.active());
+
+    nn::Ctx mc_none = nn::Ctx::measure();
+    moe.prefill(mc_none, {nullptr, 16, shape.hidden}, nullptr, {nullptr, 16, shape.hidden}, {},
+                nullptr, RouterScore::softmax);
+    nn::Ctx mc_backed = nn::Ctx::measure();
+    moe.prefill(mc_backed, {nullptr, 16, shape.hidden}, nullptr, {nullptr, 16, shape.hidden}, {},
+                &backed_inactive, RouterScore::softmax);
+    SEPPIA_TEST_CHECK(mc_backed.total_bytes() > mc_none.total_bytes());
+
+    weights::Dense w_mx{};
+    w_mx.rows = 1024;
+    w_mx.cols = 256;
+    w_mx.format = weights::DenseFormat::mxfp8;
+    w_mx.swizzled_scales = reinterpret_cast<const void*>(std::uintptr_t{0x1000});
+    weights::Dense w_mx_noswz = w_mx;
+    w_mx_noswz.swizzled_scales = nullptr;
+
+    nn::LmHead head_mx{w_mx, &gpu.facts, &gpu.paths};
+    nn::LmHead head_fb{w_mx_noswz, &gpu.facts, &gpu.paths};
+    nn::Ctx mc_mx = nn::Ctx::measure();
+    head_mx.forward(mc_mx, {nullptr, 4, 256}, {nullptr, 4, 1024});
+    nn::Ctx mc_fb = nn::Ctx::measure();
+    head_fb.forward(mc_fb, {nullptr, 4, 256}, {nullptr, 4, 1024});
+    SEPPIA_TEST_CHECK(mc_mx.total_bytes() >= mc_fb.total_bytes());
+}
+
 }
 
 int main() {
@@ -1553,6 +1598,7 @@ int main() {
         test_lm_head_wide_no_dequant_fallback(rng, gpu);
         test_native_wide_linear(rng, gpu);
         test_moe_nvfp4_fp16tc_outlier_and_batch_r32(rng, gpu);
+        test_r6b_moe_prefill_backed_measure_and_lmhead_mxfp8_fallback(gpu);
         test_mlp(rng, gpu);
         test_nemochonk_squared_relu_tanh_and_nongated_moe(rng, gpu);
         test_embedding(rng, gpu);

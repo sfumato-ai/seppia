@@ -19,6 +19,14 @@ using SlotInput = kernels::SlotInput;
 using SlotError = kernels::SlotError;
 using SlotSampling = kernels::head::SlotSampling;
 
+constexpr bool wants_logprobs(const SlotSampling& s) noexcept {
+    return s.want_logprobs || s.logprobs_top_k > 0;
+}
+
+constexpr bool wants_logprobs(const Sampling& s) noexcept {
+    return s.logprobs;
+}
+
 inline constexpr int k_max_active_slots = kernels::k_max_active_slots;
 inline constexpr int k_max_spec_verify_rows = kernels::k_max_spec_verify_rows;
 

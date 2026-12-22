@@ -16,11 +16,14 @@ namespace {
 
 std::filesystem::path find_fixtures_dir() { return seppia::test::golden_path("vision/fixtures"); }
 
-image::Image load_fixture_image(const std::filesystem::path& path) {
+image::Image load_fixture_image(const std::filesystem::path& path, const image::GridSpec& grid) {
     std::ifstream in(path, std::ios::binary);
     SEPPIA_TEST_CHECK(in.good());
     const std::vector<uint8_t> bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
-    return image::decode(bytes);
+    image::Limits lim{};
+    lim.grid = grid;
+    lim.tile_px = grid.tile_px > 0 ? grid.tile_px : image::k_tile_px;
+    return image::decode(bytes, lim);
 }
 
 }  // namespace
@@ -41,7 +44,7 @@ int main() {
         SEPPIA_TEST_CHECK(std::filesystem::exists(red_path));
 
         const int image_pos = 16;
-        image::Image decoded = load_fixture_image(red_path);
+        image::Image decoded = load_fixture_image(red_path, engine->vision_grid());
         const int img_tokens = decoded.tokens();
         PromptImage img{
             image_pos,

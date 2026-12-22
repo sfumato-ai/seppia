@@ -587,6 +587,7 @@ void emit_forward(nn::Ctx& c, const LoadedWeights& weights, RuntimeState* state,
                 cache_view.compress_state =
                     kv_src.compress_state(cfg.head_dim, args.record_verify_history);
                 cache_view.compress_len = kv_src.compress_len;
+                cache_view.max_compress_len = kv_src.max_comp_rows;
                 cache_view.compress_len_dev =
                     static_cast<const int32_t*>(kv_src.compress_len_dev.data());
                 cache_view.post_compress_len_dev =
@@ -618,6 +619,7 @@ void emit_forward(nn::Ctx& c, const LoadedWeights& weights, RuntimeState* state,
                     cache_view.compress_len =
                         (args.max_ctx_tokens + cache_view.compress_ratio - 1) /
                         cache_view.compress_ratio;
+                    cache_view.max_compress_len = cache_view.compress_len;
                 }
             }
             int32_t* sel_slot = args.ext_shared_sel_dev != nullptr

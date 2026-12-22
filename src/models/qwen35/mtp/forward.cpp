@@ -575,7 +575,7 @@ draft::Proposal MtpDrafter::advance(std::span<const int32_t> verified_tokens, co
                           commit_acc > 0 ? abs_pos0 : chain_pos0, chain_pos0, steps, temperature,
                           seed, stream);
         const MtpGraphKey key{MtpGraphMode::advance_full, commit_acc, steps, draft_vocab, h_rows,
-                              1, stochastic};
+                              1, stochastic, 0, 0, anchor_h.data};
         model::replay_or_emit(draft_graphs_, key, s, perf::state().spec_graph,
                               "mtp_graph_fallback", k_mtp_graph_fallback_reason, [&] {
             nn::Ctx c = nn::Ctx::over(scratch_arena_.data(), scratch_arena_.capacity_bytes(), s);

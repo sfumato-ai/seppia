@@ -71,6 +71,11 @@ class DeepSeekRuntime final : public ModelRuntime {
     SlotSampleResult sample_slot_logits(int32_t slot_id, const SlotSampling& sampling,
                                         const uint32_t* bitmask_host = nullptr,
                                         int bitmask_stride_words = 0) override;
+    SlotSampleResult sample_logits_row(int32_t slot_id, const float* logits_dev,
+                                       int64_t logits_stride_elems, int row_idx,
+                                       const SlotSampling& sampling,
+                                       const uint32_t* bitmask_host = nullptr,
+                                       int bitmask_stride_words = 0) override;
     BatchResult step_batch(const BatchRequest& req) override;
 
     void set_inputs(std::span<const int32_t> tokens, int position) override;
@@ -96,13 +101,21 @@ class DeepSeekRuntime final : public ModelRuntime {
     KvMemoryStats kv_memory_stats() const noexcept override;
 
   private:
+    struct EncodedImageSlice {
+        int begin_pos = 0;
+        int end_pos = 0;
+        cuda::DeviceBuffer emb;
+    };
+
     const float* run_step_impl(int m, bool allow_graph, bool record_verify_history = false);
     PrefillResult prefill_layer_major(const PrefillRequest& req,
-                                      const std::vector<cuda::DeviceBuffer>& img_embs);
-    GraphKey make_graph_key(int m, bool record_taps, int island = -1) const noexcept;
+                                      const std::vector<EncodedImageSlice>& img_embs);
+    GraphKey make_graph_key(int m, bool record_taps, bool record_verify_history,
+                            int island = -1) const noexcept;
     void reserve_state_engram_stages();
     void ensure_state();
     std::size_t estimate_state_non_kv_bytes(int ctx_tokens) const noexcept;
+    void ensure_spec_buffers();
 
     RuntimeConfig cfg_{};
     edit::Plan edit_plan_{};
@@ -124,6 +137,20 @@ class DeepSeekRuntime final : public ModelRuntime {
     cuda::DeviceBuffer sampler_ws_dev_;
     cuda::DeviceBuffer sampler_cnt_dev_;
     models::Sampler batch_sampler_;
+    cuda::Arena spec_buf_dev_;
+    cuda::PinnedHost spec_buf_host_;
+    std::vector<std::byte> spec_buf_pageable_;
+    PenaltyBuf penalty_buf_{};
+    BitmaskBuf bitmask_buf_{};
+    float* spec_logits_scratch_dev_ = nullptr;
+    float* spec_verify_probs_dev_ = nullptr;
+    float* spec_verify_resid_dev_ = nullptr;
+    int32_t* spec_draft_tokens_dev_ = nullptr;
+    kernels::head::AcceptResult* spec_accept_dev_ = nullptr;
+    kernels::head::AcceptResult* spec_accept_host_ = nullptr;
+    int32_t* spec_draft_tokens_host_ = nullptr;
+    int32_t* spec_draft_count_host_ = nullptr;
+    int32_t* spec_out_token_host_ = nullptr;
     int mapped_kv_pages_ = 0;
     int checkpoint_slots_ = 1;
     int device_index_ = 0;

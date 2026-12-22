@@ -4,6 +4,7 @@
 #include "core/check.h"
 #include "core/checkpoint.h"
 #include "core/cuda_check.h"
+#include "core/os.h"
 #include "image/image.h"
 #include "kernels/blas/blas.h"
 #include "kernels/norm/norm.h"
@@ -57,6 +58,10 @@ VisionEncoder::VisionEncoder(const std::filesystem::path& path, const VisionConf
                      cfg_.merge_size > 0 && llm_hidden_ > 0,
                  "deepseek::VisionEncoder: invalid vision config");
     checkpoint::Bundle bundle(path);
+    SEPPIA_CHECK(vision_host::find_first(bundle, {"vision_model.patch_embed.proj.weight",
+                                                  "vision_tower.patch_embed.weight",
+                                                  "v.patch_embd.weight"}) != nullptr,
+                 "deepseek::VisionEncoder: missing vision weights in " + os::path_utf8(path));
     const std::size_t d = static_cast<std::size_t>(cfg_.hidden_size);
     const std::size_t inter = static_cast<std::size_t>(cfg_.intermediate_size);
     const std::size_t patch_in =
@@ -135,6 +140,18 @@ VisionEncoder::VisionEncoder(const std::filesystem::path& path, const VisionConf
 
     has_weights_ = true;
     if (allow_resident) (void)storage_.try_promote_resident(stream_);
+}
+
+bool has_vision_weights(const std::filesystem::path& path) {
+    if (path.empty() || !std::filesystem::exists(path)) return false;
+    const checkpoint::Bundle b(path);
+    return vision_host::find_first(b, {"vision_model.patch_embed.proj.weight",
+                                       "vision_tower.patch_embed.weight",
+                                       "v.patch_embd.weight"}) != nullptr;
+}
+
+std::optional<std::filesystem::path> find_vision_weights(const std::filesystem::path& model_path) {
+    return vision_host::find_mmproj_weights(model_path, &has_vision_weights);
 }
 
 cuda::DeviceBuffer VisionEncoder::encode(const uint8_t* rgb, int height_px, int width_px) {

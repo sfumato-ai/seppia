@@ -5,6 +5,7 @@
 #include "core/convert.h"
 #include "core/math.h"
 #include "core/os.h"
+#include "core/parse.h"
 #include "core/perf.h"
 #include "seppia/vram.h"
 
@@ -578,6 +579,57 @@ void run_parallel_load(int num_layers, const std::function<void(int)>& load_laye
     }
     for (auto& th : workers) th.join();
     if (err_ptr) std::rethrow_exception(err_ptr);
+}
+
+std::optional<std::filesystem::path> find_mmproj_weights(
+    const std::filesystem::path& model_path,
+    const std::function<bool(const std::filesystem::path&)>& has_weights) {
+    std::error_code ec;
+    if (model_path.empty() || !std::filesystem::exists(model_path, ec)) return std::nullopt;
+    try {
+        if (has_weights(model_path)) return model_path;
+    } catch (...) {
+    }
+    auto rank_mmproj = [](const std::filesystem::path& p) {
+        const std::string low = parse::ascii_lower(os::path_utf8(p.filename()));
+        if (low.find("bf16") != std::string::npos) return 0;
+        if (low.find("f16") != std::string::npos) return 1;
+        if (low.find("f32") != std::string::npos) return 2;
+        return 3;
+    };
+    auto scan_dir = [&](const std::filesystem::path& dir) -> std::optional<std::filesystem::path> {
+        std::error_code dir_ec;
+        if (dir.empty() || !std::filesystem::is_directory(dir, dir_ec)) return std::nullopt;
+        std::vector<std::filesystem::path> matches;
+        for (const auto& entry : std::filesystem::directory_iterator(dir, dir_ec)) {
+            if (dir_ec || !entry.is_regular_file(dir_ec)) continue;
+            const std::string name = parse::ascii_lower(os::path_utf8(entry.path().filename()));
+            if (name.rfind("mmproj", 0) == 0 && name.size() > 5 &&
+                name.compare(name.size() - 5, 5, ".gguf") == 0) {
+                matches.push_back(entry.path());
+            }
+        }
+        std::sort(matches.begin(), matches.end(), [&](const auto& a, const auto& b) {
+            const int ra = rank_mmproj(a);
+            const int rb = rank_mmproj(b);
+            return ra != rb ? (ra < rb)
+                            : (os::path_utf8(a.filename()) < os::path_utf8(b.filename()));
+        });
+        for (const auto& cand : matches) {
+            try {
+                if (has_weights(cand)) return cand;
+            } catch (...) {
+            }
+        }
+        return std::nullopt;
+    };
+    const std::filesystem::path dir =
+        std::filesystem::is_directory(model_path, ec) ? model_path : model_path.parent_path();
+    if (auto found = scan_dir(dir)) return found;
+    if (dir.has_parent_path()) {
+        if (auto found = scan_dir(dir.parent_path())) return found;
+    }
+    return std::nullopt;
 }
 
 }

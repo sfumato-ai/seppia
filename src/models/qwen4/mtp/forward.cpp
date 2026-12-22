@@ -669,7 +669,7 @@ draft::Proposal MtpDrafter::advance(std::span<const int32_t> verified_tokens, co
         const int init_steps = adaptive ? 1 : steps;
         const MtpGraphKey key{
             adaptive ? MtpGraphMode::advance_d1 : MtpGraphMode::advance_full, commit_acc,
-            init_steps, draft_vocab, hc_rows, 1, stochastic};
+            init_steps, draft_vocab, hc_rows, 1, stochastic, 0, 0, anchor_hc.data};
         model::replay_or_emit(draft_graphs_, key, s, perf::state().spec_graph,
                               "mtp_graph_fallback", k_mtp_graph_fallback_reason, [&] {
             nn::Ctx c = nn::Ctx::over(scratch_arena_.data(), scratch_arena_.capacity_bytes(), s);
@@ -757,7 +757,8 @@ int32_t MtpDrafter::run_d1_step(int32_t anchor_token, std::span<const int32_t> k
     };
     const bool stable_taps = (taps_key == nullptr || taps_key == rt_.state_->dev_hc_mid);
     if (!rt_.weights_->embed_on_host && graphs_enabled_ && !split_kv && stable_taps) {
-        const MtpGraphKey key{mode, staged_acc, 1, draft_vocab, taps_key, 1, stochastic};
+        const MtpGraphKey key{mode, staged_acc, 1, draft_vocab, taps_key, 1, stochastic, 0, 0,
+                              first_hc_in.data};
         model::replay_or_emit(draft_graphs_, key, s, perf::state().spec_graph,
                               "mtp_graph_fallback", k_mtp_graph_fallback_reason, emit_body);
     } else if (!rt_.weights_->embed_on_host) {
@@ -811,10 +812,13 @@ int32_t MtpDrafter::advance_d1(std::span<const int32_t> verified_tokens,
     const int accepted = static_cast<int>(verified_tokens.size()) - 1;
     const int abs_pos0 = first_verified_pos - 1;
     const int chain_pos0 = abs_pos0 + accepted;
-    SEPPIA_CHECK(slot0_window().contains(chain_pos0),
-                 "qwen4::mtp::advance_d1: anchor cell out of range");
-
-    const int commit_acc = slot0_window().contains(abs_pos0) ? accepted : 0;
+    int commit_acc = accepted;
+    if (chain_pos0 >= 0 && !slot0_window().contains(chain_pos0)) {
+        slot0_window().reanchor_at(chain_pos0);
+        commit_acc = 0;
+    } else if (commit_acc > 0 && !slot0_window().contains(abs_pos0)) {
+        commit_acc = 0;
+    }
     const int steps = std::min(max_steps_, slot0_window().remaining_from(chain_pos0));
     const int hd = hc_dim();
     const auto* hc_rows = reinterpret_cast<const __nv_bfloat16*>(verified_taps_bf16_dev);

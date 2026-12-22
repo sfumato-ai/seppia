@@ -109,6 +109,7 @@ static_assert(!std::is_polymorphic_v<WideVerifyPolicy>);
 
 struct SoloConstraintGate {
     bool constrain_round = false;
+    bool has_pending_forced = false;
     bool may_activate_wide = false;
     bool may_activate_cascade = false;
     bool may_activate_mega = false;
@@ -128,8 +129,9 @@ inline SoloConstraintGate eval_solo_constraint_gate(const TokenConstraint* const
     SoloConstraintGate g{};
     g.rem_force = constraint != nullptr ? constraint->remaining_before_forced_close() : -1;
     g.rem_spec = (g.rem_force >= 0) ? std::min(rem_gen, g.rem_force) : rem_gen;
+    g.has_pending_forced = (constraint != nullptr && !constraint->pending_forced_tokens().empty());
     g.constrain_round = (constraint != nullptr && constraint->is_active());
-    if (g.constrain_round) return g;
+    if (g.constrain_round || g.has_pending_forced) return g;
     g.may_activate_wide =
         constraint != nullptr && constraint->may_activate_within(min_wide_draft_tokens);
     g.may_activate_cascade =
@@ -141,6 +143,23 @@ inline SoloConstraintGate eval_solo_constraint_gate(const TokenConstraint* const
     g.allow_cascade = !g.may_activate_cascade && g.rem_spec >= cascade_bucket_rows;
     g.allow_mega = !g.may_activate_mega && g.rem_spec >= tree_m;
     return g;
+}
+
+struct TreeHwConfig {
+    bool base_hw_ready = false;
+    bool has_modifiers = false;
+    bool has_forced = false;
+    int min_tree_nodes = 8;
+};
+
+static_assert(std::is_trivially_copyable_v<TreeHwConfig>);
+static_assert(!std::is_polymorphic_v<TreeHwConfig>);
+
+constexpr bool eval_tree_hw_ready(const TreeHwConfig& cfg, const SoloConstraintGate& gate,
+                                  int rem_ctx_tokens) noexcept {
+    return cfg.base_hw_ready && !cfg.has_modifiers && !cfg.has_forced && !gate.constrain_round &&
+           !gate.has_pending_forced && !gate.may_activate_mega &&
+           gate.rem_spec >= cfg.min_tree_nodes && rem_ctx_tokens >= cfg.min_tree_nodes;
 }
 
 struct SpecRoundCommit {

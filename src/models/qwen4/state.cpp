@@ -71,7 +71,7 @@ std::size_t Qwen4Runtime::measure_spec_verify_row_bytes() const noexcept {
 
 BatchSpec Qwen4Runtime::batch_spec() const noexcept {
     BatchSpec s{};
-    const bool has_rec = state_->num_gdn > 0 || state_->has_ple;
+    const bool has_rec = state_->num_gdn > 0 || state_->has_ple || kv::is_sealed(state_->kv_fmt);
     s.branch_mode = has_rec ? BranchMode::checkpointed : BranchMode::any_page;
     s.page_tokens = kernels::attn::k_kv_page_tokens;
     s.min_prefix_align_tokens = kernels::attn::k_kv_page_tokens;
@@ -570,13 +570,23 @@ void Qwen4Runtime::allocate_batch_state(const PoolConfig& cfg) {
         populate_gdn_commit_descs();
     }
 
+    if (state_->has_ple) {
+        const PleParams& pp = weights_->ple_table.params();
+        state_->batch_ple_row_ids.assign(
+            static_cast<std::size_t>(max_rows) * static_cast<std::size_t>(std::max(1, pp.n_heads)),
+            0);
+    } else {
+        state_->batch_ple_row_ids.clear();
+    }
+
     state_->host_slot_pages.assign(static_cast<std::size_t>(slots), {});
     state_->host_slot_ple_prev.assign(static_cast<std::size_t>(total_slots), {});
     for (auto& p : state_->host_slot_ple_prev) p.fill(-1);
     state_->host_slot_pos.assign(static_cast<std::size_t>(total_slots), 0);
     state_->rope_pos_delta.fill(0);
 
-    state_->batch_sampler.init(model_.vocab_size, slots, max_rows, 0.0f, max_rows, k_graph_top_k);
+    state_->batch_sampler.init(model_.vocab_size, slots, max_rows, stream_.get(), 0.0f, max_rows,
+                               k_graph_top_k);
 }
 
 void Qwen4Runtime::init_batch_pool(const PoolConfig& cfg) {
@@ -629,6 +639,7 @@ int Qwen4Runtime::shrink_kv_pages(int target_pages) {
 
 void Qwen4Runtime::reset_slot(int32_t slot_id) {
     SEPPIA_CHECK(slot_id >= 0 && slot_id < state_->max_slots, "qwen4::reset_slot: invalid slot");
+    sync_pending_draft_prompt();
     Stream s = stream_.get();
     flush_pending_gdn_if_needed(s);
     for (int bank = 0; bank < 2; ++bank) {
@@ -845,6 +856,13 @@ void Qwen4Runtime::copy_kv_pages(std::span<const int32_t> dst_pages,
     }
 }
 
+void Qwen4Runtime::recover() {
+    sync_pending_draft_prompt();
+    if (weights_ != nullptr && weights_->spill_moe != nullptr) {
+        weights_->spill_moe->recover(stream_.get());
+    }
+}
+
 SlotSampleResult Qwen4Runtime::sample_slot_logits(int32_t slot_id, const SlotSampling& sampling,
                                                   const uint32_t* bitmask_host,
                                                   int bitmask_stride_words) {
@@ -860,6 +878,28 @@ SlotSampleResult Qwen4Runtime::sample_slot_logits(int32_t slot_id, const SlotSam
             : state_->dev_logits;
     return state_->batch_sampler.sample_single_logits(slot_id, logits_ptr, model_.vocab_size,
                                                       sampling, bitmask_host, bitmask_stride_words,
+                                                      stream_.get());
+}
+
+SlotSampleResult Qwen4Runtime::sample_logits_row(int32_t slot_id, const float* logits_dev,
+                                                 int64_t logits_stride_elems, int row_idx,
+                                                 const SlotSampling& sampling,
+                                                 const uint32_t* bitmask_host,
+                                                 int bitmask_stride_words) {
+    SEPPIA_CHECK(slot_id >= 0 && slot_id < state_->max_slots,
+                 "qwen4::sample_logits_row: slot_id out of range");
+    const float* base = logits_dev != nullptr ? logits_dev : state_->dev_batch_logits;
+    const int64_t stride =
+        logits_stride_elems > 0 ? logits_stride_elems : static_cast<int64_t>(model_.vocab_size);
+    SEPPIA_CHECK(base != nullptr && row_idx >= 0, "qwen4::sample_logits_row: invalid logits");
+    sync_pending_draft_prompt();
+    flush_pending_gdn_if_needed(stream_.get());
+    wait_step_in_consumed();
+    const float* logits_ptr =
+        base + static_cast<std::size_t>(row_idx) * static_cast<std::size_t>(stride);
+    return state_->batch_sampler.sample_single_logits(slot_id, logits_ptr,
+                                                      static_cast<int>(stride), sampling,
+                                                      bitmask_host, bitmask_stride_words,
                                                       stream_.get());
 }
 

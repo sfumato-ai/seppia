@@ -526,8 +526,8 @@ void Runtime::allocate_state_core(int max_ctx_tokens, int max_slots, int reserve
         models::bind_penalty_host(hp + h_pen_off, st.penalty_buf);
     }
 
-    st.batch_sampler.init(model_.vocab_size, st.max_slots, st.batch_logits_rows, 0.0f,
-                          kernels::head::pruned::k_max_batch_rows,
+    st.batch_sampler.init(model_.vocab_size, st.max_slots, st.batch_logits_rows, stream_.get(),
+                          0.0f, kernels::head::pruned::k_max_batch_rows,
                           kernels::head::pruned::k_max_top_k);
 
     cuda::sync_setup(stream_.get());

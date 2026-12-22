@@ -5,12 +5,14 @@
 #include "kernels/norm/norm.h"
 #include "models/deepseek/arch.h"
 #include "models/deepseek/dspark.h"
+#include "models/deepseek/state.h"
 
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <string_view>
+#include <unordered_map>
 #include <vector>
 
 using namespace seppia;
@@ -222,6 +224,35 @@ void test_compress_rollback_and_tap_ring(GpuContext& ctx) {
     }
 }
 
+void test_r6b_graph_key_source_mask() {
+    GraphKey a{};
+    a.width = 4;
+    a.pos_mode = 1;
+    a.kv_format = static_cast<int>(kv::Format::fp8);
+    a.head_mode = 0;
+    a.pruned_top_k = 0;
+    a.source_mode_mask = 0x155u;
+    a.record_taps = true;
+    a.record_verify_history = false;
+
+    GraphKey b = a;
+    b.record_verify_history = true;
+    SEPPIA_TEST_CHECK(!(a == b));
+
+    GraphKey c = a;
+    c.source_mode_mask = 0x154u;
+    SEPPIA_TEST_CHECK(!(a == c));
+
+    std::unordered_map<GraphKey, int, GraphKeyHash> cache;
+    cache[a] = 1;
+    cache[b] = 2;
+    cache[c] = 3;
+    SEPPIA_TEST_EQ(cache.size(), std::size_t{3});
+    SEPPIA_TEST_EQ(cache[a], 1);
+    SEPPIA_TEST_EQ(cache[b], 2);
+    SEPPIA_TEST_EQ(cache[c], 3);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -234,6 +265,7 @@ int main(int argc, char** argv) {
     VramScope vram;
     test_markov_conf_and_gumbel(ctx, fast);
     test_compress_rollback_and_tap_ring(ctx);
+    test_r6b_graph_key_source_mask();
     vram.check_clean("kernels_deepseek_dspark");
     std::printf("[PASS] kernels_deepseek_dspark\n");
     return 0;

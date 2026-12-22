@@ -266,6 +266,7 @@ struct LatentMoeWeights {
     weights::Dense latent_up{};
     const float* routed_norm = nullptr;
     weights::Expert experts{};
+    kernels::moe::ExpertLora expert_lora{};
     kernels::moe::cache::Table cache{};
     int spill_index = -1;
     weights::Dense shared_w1{};
@@ -562,6 +563,7 @@ class NemochonkRuntime final : public ModelRuntime {
 
     void reset_state() override;
     void reset_slot(int32_t slot_id) override;
+    void recover() override;
     void set_slot_pages(int32_t slot_id, std::span<const int32_t> page_ids) override;
     void set_slot_modifiers(int32_t slot_id, const Sampling& sampling,
                             std::span<const int32_t> history_tokens) override;
@@ -571,6 +573,11 @@ class NemochonkRuntime final : public ModelRuntime {
     SlotSampleResult sample_slot_logits(int32_t slot_id, const SlotSampling& sampling,
                                         const uint32_t* bitmask_host = nullptr,
                                         int bitmask_stride_words = 0) override;
+    SlotSampleResult sample_logits_row(int32_t slot_id, const float* logits_dev,
+                                       int64_t logits_stride_elems, int row_idx,
+                                       const SlotSampling& sampling,
+                                       const uint32_t* bitmask_host = nullptr,
+                                       int bitmask_stride_words = 0) override;
     BatchResult step_batch(const BatchRequest& req) override;
     void prepare_page_transfer(Stream stream, std::optional<SlotRef> state_slot) override;
     bool describe_page_segments(std::span<const int32_t> page_ids,

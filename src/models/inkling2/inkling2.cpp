@@ -69,6 +69,9 @@ Inkling2Runtime::Inkling2Runtime(const RuntimeConfig& cfg, edit::Plan edit_plan)
                                                       cfg_.profile.precision.paths,
                                                       cfg_.profile.precision.vision,
                                                       stream_.get());
+        } else if (cfg_.is_vision_explicit) {
+            throw std::invalid_argument(
+                "inkling2: explicit vision requested (--vision) but no vision weights were found");
         }
     }
 

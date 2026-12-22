@@ -73,6 +73,9 @@ Runtime::Runtime(const RuntimeConfig& cfg, edit::Plan edit_plan)
         if (cfg_.vision_path.has_value() && !cfg_.vision_path->empty()) {
             if (has_vision_weights(*cfg_.vision_path)) {
                 vpath = *cfg_.vision_path;
+            } else {
+                throw std::invalid_argument(
+                    "muse_glimmer: explicit --vision-path has no valid vision weights");
             }
         } else {
             vpath = find_vision_weights(cfg_.model_path);
@@ -82,6 +85,10 @@ Runtime::Runtime(const RuntimeConfig& cfg, edit::Plan edit_plan)
             vision_ = std::make_unique<VisionEncoder>(*vpath, VisionConfig{}, model_.hidden,
                                                       cfg_.facts, paths(), stream_.get(),
                                                       allow_res);
+        } else if (cfg_.is_vision_explicit) {
+            throw std::invalid_argument(
+                "muse_glimmer: explicit vision requested (--vision) but no vision weights were "
+                "found");
         }
     }
 

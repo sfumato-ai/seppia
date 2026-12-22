@@ -15,6 +15,7 @@
 #include "models/common/exl3_load.h"
 #include "models/common/qcache.h"
 #include "models/common/stage.h"
+#include "models/common/moe_lora.h"
 #include "models/common/weight_layout.h"
 #include "models/nemochonk/load_host.h"
 #include "models/nemochonk/names.h"
@@ -988,6 +989,12 @@ std::vector<lora::Linear> build_lora_linear_table(const ArchConfig& arch) {
             out.push_back({pfx + "ffn_latent_up", d, arch.moe_latent_dim});
             out.push_back({pfx + "ffn_up_shexp", arch.moe_inter_size, d});
             out.push_back({pfx + "ffn_down_shexp", d, arch.moe_inter_size});
+            if (arch.base.experts > 0) {
+                out.push_back({pfx + "ffn_up_exps", arch.moe_inter_size, arch.moe_latent_dim, 0,
+                               false, arch.base.experts});
+                out.push_back({pfx + "ffn_down_exps", arch.moe_latent_dim, arch.moe_inter_size, 0,
+                               false, arch.base.experts});
+            }
         }
     }
     return out;
@@ -1365,10 +1372,10 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
         kp.expected_arch = "nemochonk";
         ctx.lora_stack = lora::open(lfiles, linears, kp);
         for (const std::string& tgt : lora::matched_targets(*ctx.lora_stack, lora::Apply::fold)) {
-            if (tgt.find("_exps") != std::string::npos ||
-                tgt.find(".experts.") != std::string::npos) {
+            if (tgt.find("ffn_up_exps") != std::string::npos ||
+                tgt.find(".experts.up_proj") != std::string::npos) {
                 throw std::invalid_argument(
-                    "nemochonk: routed-expert LoRA is not supported for non-gated experts");
+                    "nemochonk: routed-expert up LoRA is not supported for non-gated experts");
             }
         }
     }
@@ -2149,6 +2156,19 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
                 }
             }
             lw.moe.experts = exp;
+            if (ctx.lora_stack.has_value()) {
+                const std::string down_key = pfx + "ffn_down_exps";
+                auto alloc_dev = [&](std::size_t bytes) -> void* {
+                    return w->heap.alloc(bytes, model::k_align_bytes);
+                };
+                auto on_applied = [&](std::string_view key, std::size_t) {
+                    ctx.lora_applied.insert(std::string(key));
+                };
+                model::load_expert_lora_proj(*ctx.lora_stack, down_key, arch.moe_latent_dim,
+                                             lw.moe.expert_lora.w2, lw.moe.expert_lora.n_w2,
+                                             alloc_dev, stream, &uploader, on_applied,
+                                             "nemochonk::load");
+            }
             h = hash_mix(h, static_cast<uint64_t>(exp.w13_format));
             h = hash_mix(h, static_cast<uint64_t>(exp.w2_format));
         }
