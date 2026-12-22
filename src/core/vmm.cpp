@@ -169,14 +169,28 @@ std::size_t grow_vmm_plane(Heap& heap, std::size_t total_bytes, std::size_t floo
         return gran;
     }
     const std::size_t want_tail =
-        elastic_chunk_bytes > 0 ? math::align_up(elastic_chunk_bytes, gran) : 4u * gran;
-    const std::size_t tail_chunk = std::clamp(want_tail, gran, std::max(gran, aligned_total));
+        elastic_chunk_bytes > 0
+            ? math::align_up(std::min(elastic_chunk_bytes, aligned_total), gran)
+            : (aligned_total / 4u >= gran ? 4u * gran : aligned_total);
+    const std::size_t tail_chunk = std::clamp(want_tail, gran, aligned_total);
     const std::size_t floor_handle_bytes = (floor_bytes / tail_chunk) * tail_chunk;
-    if (floor_handle_bytes > 0) {
-        heap.grow(floor_handle_bytes, floor_handle_bytes);
-    }
-    if (aligned_total > heap.mapped_bytes()) {
-        heap.grow(aligned_total, tail_chunk);
+    const std::size_t prev_mapped = heap.mapped_bytes();
+    try {
+        if (floor_handle_bytes > 0) {
+            heap.grow(floor_handle_bytes, floor_handle_bytes);
+        }
+        if (aligned_total > heap.mapped_bytes()) {
+            heap.grow(aligned_total, tail_chunk);
+        }
+    } catch (...) {
+        if (heap.mapped_bytes() > prev_mapped) {
+            (void)cudaGetLastError();
+            try {
+                heap.shrink(prev_mapped);
+            } catch (...) {
+            }
+        }
+        throw;
     }
     return tail_chunk;
 }

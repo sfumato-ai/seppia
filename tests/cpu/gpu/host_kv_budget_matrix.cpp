@@ -297,6 +297,34 @@ void test_host_kv_budget_matrix() {
         const std::size_t tight_budget = vram::auto_host_kv_budget_bytes(
             k_total_ram, k_pinned, tight_avail, k_snap, k_page_bytes);
         SEPPIA_TEST_EQ(tight_budget, tight_avail);
+
+        SEPPIA_TEST_EQ(vram::auto_host_kv_budget_bytes(0, 0, 0, k_snap, k_page_bytes),
+                       std::size_t{0});
+        SEPPIA_TEST_EQ(vram::auto_host_kv_budget_bytes(k_total_ram, 0, 12345, k_snap, 0),
+                       std::size_t{12345});
+        SEPPIA_TEST_EQ(vram::auto_host_kv_budget_bytes(k_total_ram, 0, 12345, k_snap, k_page_bytes),
+                       std::size_t{12288});
+
+        constexpr std::size_t k_max = std::numeric_limits<std::size_t>::max();
+        SEPPIA_TEST_EQ(vram::auto_host_kv_budget_bytes(k_max, k_max, k_avail_pin, k_max, k_page_bytes),
+                       k_avail_pin);
+
+        const gpu::DeviceSnapshot dev = make_device(24, 23, false);
+        const std::array<gpu::DeviceSnapshot, 1> devs{dev};
+        gpu::HostSnapshot win_commit_tight = make_host(32, 24, 0, true);
+        win_commit_tight.mem.commit_available_bytes = 4 * k_gib;
+        gpu::PlanRequest req{};
+        req.ctx = gpu::CtxLimit{gpu::CtxMode::fixed, 8192};
+        req.kv_format = kv::Format::k8v4;
+        req.is_kv_format_explicit = true;
+        req.kv_grow = true;
+        req.kv_host_mode = tier::HostMode::auto_size;
+        const gpu::MemoryPlan win_plan = gpu::plan_memory(devs, win_commit_tight, dense_fp, req);
+        SEPPIA_TEST_CHECK(win_plan.is_feasible);
+        SEPPIA_TEST_EQ(win_plan.host_kv_budget_bytes, std::size_t{0});
+        SEPPIA_TEST_EQ(win_plan.host_kv_disable_reason, std::string("insufficient_free_ram"));
+        SEPPIA_TEST_CHECK(gpu::format_plan(win_plan, false).find("kv_budget=0.00 GiB (insufficient_free_ram)") !=
+                          std::string::npos);
     }
 }
 

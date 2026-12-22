@@ -1659,9 +1659,7 @@ MemoryPlan plan_memory(std::span<const DeviceSnapshot> devices, const HostSnapsh
             plan.host_kv_disable_reason.clear();
         } else if (primary.is_unified_memory) {
             plan.host_kv_disable_reason = "unified_memory";
-        } else if (rem_pin_cap == 0 || rem_pin_cap < host.page_bytes) {
-            plan.host_kv_disable_reason = "insufficient_free_ram";
-        } else if (full_snapshot_bytes == 0) {
+        } else if (rem_pin_cap > 0 && rem_pin_cap >= host.page_bytes && full_snapshot_bytes == 0) {
             plan.host_kv_disable_reason = "no_kv_snapshot";
         } else {
             plan.host_kv_disable_reason = "insufficient_free_ram";
@@ -1915,6 +1913,9 @@ std::string format_plan(const MemoryPlan& plan, bool as_json) {
                " GiB (disjoint_off_gpu=" + format_gib(plan.expert_disjoint_host_bytes) + " GiB)";
     }
     out += ", kv_budget=" + format_gib(plan.host_kv_budget_bytes) + " GiB";
+    if (plan.host_kv_budget_bytes == 0 && !plan.host_kv_disable_reason.empty()) {
+        out += " (" + plan.host_kv_disable_reason + ")";
+    }
     if (plan.resolved_ple_io != PleIoPreference::auto_pick || plan.ple_host_ram_bytes > 0) {
         out += ", ple=" + format_gib(plan.ple_host_ram_bytes) + " GiB (" +
                std::string(name_of(plan.resolved_ple_io)) + ")";
