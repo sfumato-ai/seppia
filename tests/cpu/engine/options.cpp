@@ -2392,6 +2392,83 @@ void test_cli_mutual_exclusion_help_parity() {
     }
 }
 
+void test_dense_native_policy_resolution() {
+    const gpu::Facts f4060ti = make_gpu("NVIDIA GeForce RTX 4060 Ti", 8, 9, 34, 16, true);
+    const std::vector<std::pair<gpu::Facts, weights::DenseFormat>> gpus = {
+        {make_3090_facts(), weights::DenseFormat::int8},
+        {make_4090_facts(), weights::DenseFormat::int8},
+        {f4060ti, weights::DenseFormat::int8},
+        {make_5090_facts(), weights::DenseFormat::fp8},
+    };
+
+    const Options opt_auto = parse_engine_args({"seppia", "model"});
+    const Options opt_native = parse_engine_args({"seppia", "model", "--quant", "dense=native"});
+    const Options opt_int8_then_native =
+        parse_engine_args({"seppia", "model", "--quant", "dense=int8", "--quant", "dense=native"});
+    const Options opt_native_then_int8 =
+        parse_engine_args({"seppia", "model", "--quant", "dense=native", "--quant", "dense=int8"});
+
+    for (const auto& [facts, auto_dense] : gpus) {
+        const ResolvedOptions r_auto = resolve_options(opt_auto, facts);
+        SEPPIA_TEST_CHECK(r_auto.profile.precision.dense == auto_dense);
+
+        const ResolvedOptions r_native = resolve_options(opt_native, facts);
+        SEPPIA_TEST_CHECK(r_native.profile.precision.dense == weights::DenseFormat::bf16);
+        SEPPIA_TEST_CHECK(build_plan_request(r_native, false).dense_repack ==
+                          gpu::DenseRepackMode::native);
+
+        const weights::Policy wp =
+            weights::resolve(r_native.profile.precision.dense, false, {});
+        SEPPIA_TEST_CHECK(wp.embed == weights::DenseFormat::bf16);
+        SEPPIA_TEST_CHECK(wp.head == weights::DenseFormat::bf16);
+        for (std::size_t i = 0; i < wp.wproj.size(); ++i) {
+            SEPPIA_TEST_CHECK(wp.wproj[i] == weights::DenseFormat::bf16);
+            SEPPIA_TEST_CHECK(wp.wo[i] == weights::DenseFormat::bf16);
+        }
+
+        const ResolvedOptions r_override_back = resolve_options(opt_int8_then_native, facts);
+        SEPPIA_TEST_CHECK(r_override_back.profile.precision.dense == weights::DenseFormat::bf16);
+        SEPPIA_TEST_CHECK(build_plan_request(r_override_back, false).dense_repack ==
+                          gpu::DenseRepackMode::native);
+
+        const ResolvedOptions r_override_int8 = resolve_options(opt_native_then_int8, facts);
+        SEPPIA_TEST_CHECK(r_override_int8.profile.precision.dense == weights::DenseFormat::int8);
+        SEPPIA_TEST_CHECK(build_plan_request(r_override_int8, false).dense_repack ==
+                          gpu::DenseRepackMode::native);
+    }
+
+    {
+        struct EnvGuard {
+            const char* name;
+            std::optional<std::string> prev;
+            EnvGuard(const char* n, const char* val) : name(n) {
+                if (const char* cur = std::getenv(n)) prev = cur;
+                os::set_env(n, val);
+            }
+            ~EnvGuard() {
+                if (prev.has_value()) os::set_env(name, prev->c_str());
+                else os::unset_env(name);
+            }
+        };
+        {
+            EnvGuard g("SEPPIA_DENSE", "native");
+            const Options opt = options_from_env();
+            SEPPIA_TEST_CHECK(!opt.overrides.dense.has_value() &&
+                              opt.overrides.dense_repack == gpu::DenseRepackMode::native);
+            SEPPIA_TEST_CHECK(resolve_options(opt, f4060ti).profile.precision.dense ==
+                              weights::DenseFormat::bf16);
+        }
+        {
+            EnvGuard g("SEPPIA_QUANT", "dense=native");
+            const Options opt = options_from_env();
+            SEPPIA_TEST_CHECK(!opt.overrides.dense.has_value() &&
+                              opt.overrides.dense_repack == gpu::DenseRepackMode::native);
+            SEPPIA_TEST_CHECK(resolve_options(opt, f4060ti).profile.precision.dense ==
+                              weights::DenseFormat::bf16);
+        }
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -2419,5 +2496,6 @@ int main() {
         test_v26_all_env_vars_models_config_and_peer_gpus();
         test_sidecar_mtp_auto_discovery_and_off_reasons();
         test_cli_mutual_exclusion_help_parity();
+        test_dense_native_policy_resolution();
     });
 }

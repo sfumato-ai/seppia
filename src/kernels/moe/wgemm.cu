@@ -328,6 +328,9 @@ __device__ __forceinline__ void wgemm_generic_body(const WgemmArgs& g,
         __syncthreads();
     }
 
+    const float wf =
+        (k_fmt != ExpertFormat::nvfp4) ? expert_factor(g.factors, e) : 1.0f;
+
 #pragma unroll
     for (int mt = 0; mt < k_tm / 16; ++mt) {
         if (mt >= mact) continue;
@@ -339,10 +342,10 @@ __device__ __forceinline__ void wgemm_generic_body(const WgemmArgs& g,
                 const int inter_ep = kI > 0 ? kI : g.inter;
                 const int pair_base = n_tile * 64 + warp * 8 + c * 2;
                 if (kH == 0 && pair_base >= inter_ep) continue;
-                float g0 = acc[mt][0][2 * half];
-                float u0 = acc[mt][1][2 * half];
-                float g1 = acc[mt][0][2 * half + 1];
-                float u1 = acc[mt][1][2 * half + 1];
+                float g0 = acc[mt][0][2 * half] * wf;
+                float u0 = acc[mt][1][2 * half] * wf;
+                float g1 = acc[mt][0][2 * half + 1] * wf;
+                float u1 = acc[mt][1][2 * half + 1] * wf;
                 const std::size_t base_idx = static_cast<std::size_t>(pb + row) * inter_ep + pair_base;
                 if constexpr (k_has_delta) {
                     const float2 d0 = delta_gu[base_idx];
@@ -365,8 +368,8 @@ __device__ __forceinline__ void wgemm_generic_body(const WgemmArgs& g,
                 for (int nt = 0; nt < 2; ++nt) {
                     const int cl = warp * 16 + nt * 8 + c * 2;
                     if (kH == 0 && n0 + cl >= ne) continue;
-                    float c0 = acc[mt][nt][2 * half];
-                    float c1 = acc[mt][nt][2 * half + 1];
+                    float c0 = acc[mt][nt][2 * half] * wf;
+                    float c1 = acc[mt][nt][2 * half + 1] * wf;
                     if constexpr (k_mode == WgemmMode::up && k_nongated) {
                         const int inter_ep = kI > 0 ? kI : g.inter;
                         const std::size_t oi =
@@ -660,8 +663,9 @@ wgemm_q6k_bf16_kernel(const WgemmArgs g) {
     cp_async_wait<0>();
     __syncthreads();
 
-    store_wgemm_smem_epilogue<k_mode, k_split, k_tm, k_softcap, false>(
-        smem, acc, mact, n, pb, n0, tid, warp, lane, c, hidden, inter, nullptr, g.w, g.out);
+    store_wgemm_smem_epilogue<k_mode, k_split, k_tm, k_softcap, false, false, true>(
+        smem, acc, mact, n, pb, n0, tid, warp, lane, c, hidden, inter, nullptr, g.w, g.out,
+        expert_factor(g.factors, e));
 }
 
 template <WgemmMode k_mode, bool k_softcap>

@@ -496,7 +496,8 @@ wgemm_int8_kernel(const Wgemm8BitArgs<int8_t> g) {
     cp_async_wait<0>();
 
     const float factor =
-        k_fmt == k_fmt_nvfp4 ? (__ldg(g.factors + e) * (1.0f / k_e2m1_int_scale)) : 4.0f;
+        k_fmt == k_fmt_nvfp4 ? (__ldg(g.factors + e) * (1.0f / k_e2m1_int_scale))
+                             : (expert_factor(g.factors, e) * 4.0f);
     store_wgemm_8bit_epilogue<kH, kI, k_mode, k_tm, k_softcap>(
         acc, mact, n, pb, n0, warp, lane, c, factor, g.a_scales, g.w, g.out, hidden, inter);
 }

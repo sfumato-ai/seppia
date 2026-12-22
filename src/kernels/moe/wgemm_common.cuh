@@ -314,16 +314,18 @@ __device__ __forceinline__ float maybe_scale(float v, float s) {
 }
 
 template <WgemmMode k_mode, bool k_split, int k_tm, bool k_softcap, bool k_has_a_scales,
-          bool k_nongated = false>
+          bool k_nongated = false, bool k_has_w_factor = false>
 __device__ __forceinline__ void store_wgemm_smem_epilogue(
     unsigned char* smem, const float (&acc)[k_tm / 16][2][4], int mact, int n, int pb, int n0,
     int tid, int warp, int lane, int c, int hidden, int inter, const float* a_scales,
-    const RouteWork& w, uint16_t* out) {
+    const RouteWork& w, uint16_t* out, float w_factor = 1.0f) {
     static_assert(!(k_split && k_nongated));
     static_assert(!k_nongated || k_mode == WgemmMode::up);
     constexpr bool k_is_up = (k_mode == WgemmMode::up);
+    constexpr bool k_apply_scale = k_has_a_scales || k_has_w_factor;
     constexpr int k_epi_stride = (k_is_up && !k_nongated) ? 72 : 136;
     if constexpr (!k_has_a_scales) (void)a_scales;
+    if constexpr (!k_has_w_factor) (void)w_factor;
     if constexpr (k_is_up) {
         (void)hidden;
     } else {
@@ -337,16 +339,17 @@ __device__ __forceinline__ void store_wgemm_smem_epilogue(
         for (int half = 0; half < 2; ++half) {
             const int row = mt * 16 + (lane >> 2) + half * 8;
             if (row >= n) continue;
-            float xs = 1.0f;
+            float xs = k_has_w_factor ? w_factor : 1.0f;
             if constexpr (k_has_a_scales) {
-                xs = k_is_up ? pdl_load_gpu_relaxed_f32(a_scales + w.pair_token[pb + row])
-                             : pdl_load_gpu_relaxed_f32(a_scales + (pb + row));
+                const float a_sc = k_is_up ? pdl_load_gpu_relaxed_f32(a_scales + w.pair_token[pb + row])
+                                           : pdl_load_gpu_relaxed_f32(a_scales + (pb + row));
+                xs = k_has_w_factor ? (a_sc * w_factor) : a_sc;
             }
             if constexpr (k_is_up && k_split) {
-                const float g0 = maybe_scale<k_has_a_scales>(acc[mt][0][2 * half], xs);
-                const float u0 = maybe_scale<k_has_a_scales>(acc[mt][1][2 * half], xs);
-                const float g1 = maybe_scale<k_has_a_scales>(acc[mt][0][2 * half + 1], xs);
-                const float u1 = maybe_scale<k_has_a_scales>(acc[mt][1][2 * half + 1], xs);
+                const float g0 = maybe_scale<k_apply_scale>(acc[mt][0][2 * half], xs);
+                const float u0 = maybe_scale<k_apply_scale>(acc[mt][1][2 * half], xs);
+                const float g1 = maybe_scale<k_apply_scale>(acc[mt][0][2 * half + 1], xs);
+                const float u1 = maybe_scale<k_apply_scale>(acc[mt][1][2 * half + 1], xs);
                 const uint32_t packed =
                     pack_bf16x2(swiglu_act<k_softcap>(g0, u0, w.shape.swiglu_limit),
                                 swiglu_act<k_softcap>(g1, u1, w.shape.swiglu_limit));
@@ -355,8 +358,8 @@ __device__ __forceinline__ void store_wgemm_smem_epilogue(
 #pragma unroll
                 for (int nt = 0; nt < 2; ++nt) {
                     const int cl = warp * 16 + nt * 8 + c * 2;
-                    const float c0 = maybe_scale<k_has_a_scales>(acc[mt][nt][2 * half], xs);
-                    const float c1 = maybe_scale<k_has_a_scales>(acc[mt][nt][2 * half + 1], xs);
+                    const float c0 = maybe_scale<k_apply_scale>(acc[mt][nt][2 * half], xs);
+                    const float c1 = maybe_scale<k_apply_scale>(acc[mt][nt][2 * half + 1], xs);
                     *reinterpret_cast<uint32_t*>(epi + row * k_epi_stride + cl) =
                         pack_bf16x2(squared_relu_tanh_act(c0, w.shape.act_clamp),
                                     squared_relu_tanh_act(c1, w.shape.act_clamp));
@@ -364,8 +367,8 @@ __device__ __forceinline__ void store_wgemm_smem_epilogue(
             } else if constexpr (k_is_up) {
 #pragma unroll
                 for (int nt = 0; nt < 2; ++nt) {
-                    const float g0 = maybe_scale<k_has_a_scales>(acc[mt][nt][2 * half], xs);
-                    const float u0 = maybe_scale<k_has_a_scales>(acc[mt][nt][2 * half + 1], xs);
+                    const float g0 = maybe_scale<k_apply_scale>(acc[mt][nt][2 * half], xs);
+                    const float u0 = maybe_scale<k_apply_scale>(acc[mt][nt][2 * half + 1], xs);
                     epi[row * k_epi_stride + warp * 8 + nt * 4 + c] =
                         f32_to_bf16_bits(swiglu_act<k_softcap>(g0, u0, w.shape.swiglu_limit));
                 }
@@ -373,8 +376,8 @@ __device__ __forceinline__ void store_wgemm_smem_epilogue(
 #pragma unroll
                 for (int nt = 0; nt < 2; ++nt) {
                     const int cl = warp * 16 + nt * 8 + c * 2;
-                    const float c0 = maybe_scale<k_has_a_scales>(acc[mt][nt][2 * half], xs);
-                    const float c1 = maybe_scale<k_has_a_scales>(acc[mt][nt][2 * half + 1], xs);
+                    const float c0 = maybe_scale<k_apply_scale>(acc[mt][nt][2 * half], xs);
+                    const float c1 = maybe_scale<k_apply_scale>(acc[mt][nt][2 * half + 1], xs);
                     *reinterpret_cast<uint32_t*>(epi + row * k_epi_stride + cl) =
                         pack_bf16x2(c0, c1);
                 }

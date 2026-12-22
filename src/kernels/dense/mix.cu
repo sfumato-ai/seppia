@@ -302,39 +302,45 @@ void launch_pair_q(int q, int m, const MixKernelArgs& a, const MixKernelArgs& b,
 }
 
 template <int Ns, int M, bool HasCopies, l2::Evict Evict>
-void launch_mix_router_cl(int sms, const MixKernelArgs& ma, const RouterL2Args& rt,
+bool launch_mix_router_cl(int sms, const MixKernelArgs& ma, const RouterL2Args& rt,
                           uint32_t* counters, bool use_pdl, Stream stream) {
-    auto go = [&](auto cl_c) {
+    auto try_go = [&](auto cl_c) {
         constexpr int k_cl = decltype(cl_c)::value;
         if constexpr (M <= 2 && !HasCopies) {
-            launch_dense(mix_router_local_kernel<Ns, k_cl, M, Evict>,
-                         dim3(static_cast<unsigned>(k_cl)), k_l2_nt, 0, 1, false, use_pdl, stream,
-                         ma, rt, counters);
-        } else {
-            launch_dense(mix_router_kernel<Ns, k_cl, M, HasCopies, Evict>,
-                         dim3(static_cast<unsigned>(M + k_cl)), k_l2_nt, 0, 1, false, use_pdl,
+            auto k = mix_router_local_kernel<Ns, k_cl, M, Evict>;
+            if (!fits_resident_grid(k, k_cl, k_l2_nt, 0, sms)) return false;
+            launch_dense(k, dim3(static_cast<unsigned>(k_cl)), k_l2_nt, 0, 1, false, use_pdl,
                          stream, ma, rt, counters);
+            return true;
+        } else {
+            const int need = M + k_cl;
+            auto k = mix_router_kernel<Ns, k_cl, M, HasCopies, Evict>;
+            if (!fits_resident_grid(k, need, k_l2_nt, 0, sms)) return false;
+            launch_dense(k, dim3(static_cast<unsigned>(need)), k_l2_nt, 0, 1, false, use_pdl,
+                         stream, ma, rt, counters);
+            return true;
         }
     };
     if constexpr (M <= 2 && !HasCopies) {
-        (void)sms;
-        go(std::integral_constant<int, 32>{});
+        return try_go(std::integral_constant<int, 32>{});
     } else {
-        if (sms >= 160) go(std::integral_constant<int, 128>{});
-        else go(std::integral_constant<int, 32>{});
+        return (sms >= 160 && try_go(std::integral_constant<int, 128>{})) ||
+               try_go(std::integral_constant<int, 32>{});
     }
 }
 
 template <int M, l2::Evict Evict>
-void launch_mix_router_m(int ns, int sms, const MixKernelArgs& ma, const RouterL2Args& rt,
+bool launch_mix_router_m(int ns, int sms, const MixKernelArgs& ma, const RouterL2Args& rt,
                          uint32_t* counters, bool use_pdl, Stream stream) {
     const bool has_copies = ma.copies[0].dst != nullptr || ma.copies[1].dst != nullptr;
+    bool launched = false;
     dispatch_bool(has_copies, [&](auto hc_c) {
         dispatch_ns(ns, "dense::mix_router: invalid nblocks", [&](auto ns_c) {
-            launch_mix_router_cl<decltype(ns_c)::value, M, decltype(hc_c)::value, Evict>(
+            launched = launch_mix_router_cl<decltype(ns_c)::value, M, decltype(hc_c)::value, Evict>(
                 sms, ma, rt, counters, use_pdl, stream);
         });
     });
+    return launched;
 }
 
 template <int M, l2::Evict Evict>
@@ -452,30 +458,32 @@ void mix_router(const Mix& mix_args, const Router& router_args, const gpu::Facts
         mode == gpu::GatesRouterPath::non_coop && is_fast_m(mix_args.m) && !has_edit &&
         mix_args.m == router_args.m && mix_args.queries_count == 1 &&
         mix_args.out_bf16 != nullptr && mix_args.out_bf16 == router_args.x_bf16 &&
-        facts.sms >= mix_args.m + 32 &&
+        facts.sms > 0 &&
         router_args.workspace.scratch != nullptr &&
         router_args.workspace.scratch_bytes >= router_logits_bytes(mix_args.m) &&
         router_args.workspace.counters != nullptr &&
         router_args.workspace.counter_bytes >= dense_counter_bytes();
 
-    if (!can_fuse) {
-        mix(mix_args, paths, stream);
-        router(router_args, facts, paths, stream);
-        return;
+    if (can_fuse) {
+        const MixKernelArgs ma = validate_mix_args(mix_args);
+        const RouterL2Args rt = make_router_l2_args(router_args);
+        const bool use_pdl = (paths.pdl == gpu::PdlMode::on) && facts.has_pdl;
+        const bool use_l2 =
+            (paths.l2_hints == gpu::L2HintMode::evict_first) && facts.has_l2_evict_first;
+        const int ns = mix_args.nblocks + 1;
+        uint32_t* counters = router_args.workspace.counters;
+        bool launched = false;
+        dispatch_fast_m(mix_args.m, [&](auto mc) {
+            l2::dispatch_evict(use_l2, [&](auto ev_c) {
+                launched = launch_mix_router_m<decltype(mc)::value, decltype(ev_c)::value>(
+                    ns, facts.sms, ma, rt, counters, use_pdl, stream);
+            });
+        });
+        if (launched) return;
     }
 
-    const MixKernelArgs ma = validate_mix_args(mix_args);
-    const RouterL2Args rt = make_router_l2_args(router_args);
-    const bool use_pdl = (paths.pdl == gpu::PdlMode::on) && facts.has_pdl;
-    const bool use_l2 = (paths.l2_hints == gpu::L2HintMode::evict_first) && facts.has_l2_evict_first;
-    const int ns = mix_args.nblocks + 1;
-    uint32_t* counters = router_args.workspace.counters;
-    dispatch_fast_m(mix_args.m, [&](auto mc) {
-        l2::dispatch_evict(use_l2, [&](auto ev_c) {
-            launch_mix_router_m<decltype(mc)::value, decltype(ev_c)::value>(
-                ns, facts.sms, ma, rt, counters, use_pdl, stream);
-        });
-    });
+    mix(mix_args, paths, stream);
+    router(router_args, facts, paths, stream);
 }
 
 }  // namespace seppia::kernels::dense

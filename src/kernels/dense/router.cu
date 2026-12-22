@@ -1,3 +1,4 @@
+#include "core/perf.h"
 #include "kernels/common/mma.cuh"
 #include "kernels/common/topk.cuh"
 #include "kernels/dense/reduce.cuh"
@@ -131,25 +132,33 @@ router_kernel(const __nv_bfloat16* __restrict__ x, const __nv_bfloat16* __restri
 }
 
 template <int Cl, int M, RouterSync Mode>
-void launch_router_sync_m(const Router& args, bool use_pdl, bool use_l2, Stream stream) {
+bool launch_router_sync_m(const Router& args, int sms, bool use_pdl, bool use_l2, Stream stream) {
     auto* x = static_cast<const __nv_bfloat16*>(args.x_bf16);
     auto* w = static_cast<const __nv_bfloat16*>(args.w_bf16);
     auto* ws_logits = static_cast<float*>(args.workspace.scratch);
     const int cluster_dim = (Mode == RouterSync::cluster_reduce) ? Cl : 1;
     const bool coop = (Mode == RouterSync::coop_grid);
+    const int block = 32 * k_experts / Cl;
+    bool launched = false;
 
     l2::dispatch_evict(use_l2, [&](auto ev_c) {
-        launch_dense(router_kernel<Cl, M, Mode, decltype(ev_c)::value>,
-                     dim3(static_cast<unsigned>(Cl)), 32 * k_experts / Cl, 0, cluster_dim, coop,
-                     use_pdl, stream, x, w, args.bias, args.idx, args.wts, ws_logits, 0u);
+        auto k = router_kernel<Cl, M, Mode, decltype(ev_c)::value>;
+        if (coop && !fits_resident_grid(k, Cl, block, 0, sms)) return;
+        launch_dense(k, dim3(static_cast<unsigned>(Cl)), block, 0, cluster_dim, coop, use_pdl,
+                     stream, x, w, args.bias, args.idx, args.wts, ws_logits, 0u);
+        launched = true;
     });
+    return launched;
 }
 
 template <int Cl, RouterSync Mode>
-void launch_router_sync(const Router& args, bool use_pdl, bool use_l2, Stream stream) {
+bool launch_router_sync(const Router& args, int sms, bool use_pdl, bool use_l2, Stream stream) {
+    bool launched = false;
     dispatch_m(args.m, "dense::router: m must be in 1..8", [&](auto mc) {
-        launch_router_sync_m<Cl, decltype(mc)::value, Mode>(args, use_pdl, use_l2, stream);
+        launched = launch_router_sync_m<Cl, decltype(mc)::value, Mode>(args, sms, use_pdl, use_l2,
+                                                                       stream);
     });
+    return launched;
 }
 
 int pick_cluster_size_16_or_8() {
@@ -935,12 +944,50 @@ void router(const Router& args, const gpu::Facts& facts, const gpu::Paths& paths
     const bool use_l2 = (paths.l2_hints == gpu::L2HintMode::evict_first) && facts.has_l2_evict_first;
     if (mode == gpu::GatesRouterPath::cluster_reduce) {
         if (pick_cluster_size_16_or_8() == 16) {
-            launch_router_sync<16, RouterSync::cluster_reduce>(args, use_pdl, use_l2, stream);
+            (void)launch_router_sync<16, RouterSync::cluster_reduce>(args, facts.sms, use_pdl,
+                                                                     use_l2, stream);
         } else {
-            launch_router_sync<8, RouterSync::cluster_reduce>(args, use_pdl, use_l2, stream);
+            (void)launch_router_sync<8, RouterSync::cluster_reduce>(args, facts.sms, use_pdl,
+                                                                    use_l2, stream);
         }
     } else if (mode == gpu::GatesRouterPath::coop_grid) {
-        launch_router_sync<16, RouterSync::coop_grid>(args, use_pdl, use_l2, stream);
+        if (!launch_router_sync<16, RouterSync::coop_grid>(args, facts.sms, use_pdl, use_l2,
+                                                           stream)) {
+            perf::state().note("dense_router_non_coop_fallback",
+                               "dense::router cooperative grid exceeds device occupancy");
+            if (args.workspace.counters != nullptr &&
+                args.workspace.counter_bytes >= dense_counter_bytes()) {
+                detail::launch_router_fast_l2(args, facts.sms, use_pdl, use_l2, stream);
+            } else {
+                auto* ws_logits = static_cast<float*>(args.workspace.scratch);
+                const bool vec_ok =
+                    ((reinterpret_cast<std::uintptr_t>(args.x_bf16) & 15u) == 0u) &&
+                    ((reinterpret_cast<std::uintptr_t>(args.w_bf16) & 15u) == 0u);
+                if (vec_ok) {
+                    const dim3 grid(static_cast<unsigned>(k_experts), 1u);
+                    l2::dispatch_evict(use_l2, [&](auto ev_c) {
+                        router_generic_logits_vec_wide_kernel<decltype(ev_c)::value>
+                            <<<grid, 128, 0, stream>>>(
+                                static_cast<const __nv_bfloat16*>(args.x_bf16),
+                                static_cast<const __nv_bfloat16*>(args.w_bf16), k_h >> 3,
+                                k_experts, args.m, ws_logits);
+                    });
+                } else {
+                    const dim3 grid(static_cast<unsigned>((k_experts + 7) / 8),
+                                    static_cast<unsigned>(args.m));
+                    router_generic_logits_kernel<<<grid, 256, 0, stream>>>(
+                        static_cast<const __nv_bfloat16*>(args.x_bf16),
+                        static_cast<const __nv_bfloat16*>(args.w_bf16), k_h, k_experts, ws_logits);
+                }
+                CUDA_CHECK(cudaGetLastError());
+                router_generic_topk_kernel<RouterScore::sigmoid>
+                    <<<static_cast<unsigned>(args.m), 256, 0, stream>>>(
+                        ws_logits, args.bias, nullptr, nullptr, k_experts, 8, 1.0f, args.idx,
+                        args.wts, args.active_rows_dev);
+                CUDA_CHECK(cudaGetLastError());
+                return;
+            }
+        }
     } else {
         detail::launch_router_fast_l2(args, facts.sms, use_pdl, use_l2, stream);
     }

@@ -137,6 +137,10 @@ __device__ __forceinline__ void load_x_chunk_or_zero(const uint16_t* xrow, int c
 }
 
 
+__device__ __forceinline__ float expert_factor(const float* __restrict__ wfactor, int e) {
+    return wfactor != nullptr ? ld_ro_weight_f32(wfactor + e) : 1.0f;
+}
+
 __device__ __forceinline__ uint64_t slot_mask(int e, int lo, int hi) {
     const uint32_t m0 = __ballot_sync(0xFFFFFFFFu, lo == e);
     const uint32_t m1 = __ballot_sync(0xFFFFFFFFu, hi == e);

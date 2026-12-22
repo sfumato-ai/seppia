@@ -129,8 +129,23 @@ void run_prefill_stage(Ctx& c, const weights::Expert& experts, weights::ExpertFo
                        const kernels::moe::LaunchPolicy& policy, const kernels::moe::Shape& shape,
                        bool force_bf16 = false, const float2* delta_gu = nullptr) {
     force_bf16 = force_bf16 || (delta_gu != nullptr);
-    const PrefillGemmKind kind =
+    const bool has_non_nvfp4_factor =
+        (fmt != weights::ExpertFormat::nvfp4) &&
+        ((is_gate_up ? experts.w13_factor : experts.w2_factor) != nullptr);
+    PrefillGemmKind kind =
         pick_moe_prefill_gemm(fmt, layout, is_gate_up, tokens, policy, shape, force_bf16);
+    if (has_non_nvfp4_factor &&
+        (kind == PrefillGemmKind::mxfp4_120a || kind == PrefillGemmKind::mxfp8_120a)) {
+        if (kernels::moe::wgemm_fp8_supported(fmt, layout, is_gate_up, policy, shape)) {
+            kind = PrefillGemmKind::fp8;
+        } else if (kernels::moe::wgemm_q8_supported(fmt, layout, is_gate_up, policy, shape)) {
+            kind = PrefillGemmKind::q8;
+        } else if (kernels::moe::wgemm_int8_supported(fmt, layout, is_gate_up, policy, shape)) {
+            kind = PrefillGemmKind::int8;
+        } else {
+            kind = PrefillGemmKind::bf16;
+        }
+    }
     const int mma_min_tokens =
         (fmt == weights::ExpertFormat::nvfp4 || fmt == weights::ExpertFormat::mxfp4)
             ? k_w4a4_min_tokens
@@ -320,6 +335,7 @@ void run_prefill_routed_impl(const MoE& self, Ctx& c, Tensor<const __nv_bfloat16
     const kernels::moe::LaunchPolicy pol = moe_policy(f, p);
     const bool use_mxfp4_w4a8 =
         !use_exl3_v2 && !has_lora_up && !has_lora_down &&
+        self.experts.w13_factor == nullptr && self.experts.w2_factor == nullptr &&
         self.experts.w13_format == weights::ExpertFormat::mxfp4 &&
         self.experts.w2_format == weights::ExpertFormat::mxfp4 &&
         kernels::moe::wgemm_mxfp4_w4a8_supported(self.experts.w13_format, self.experts.gate_up,

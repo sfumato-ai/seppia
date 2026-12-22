@@ -1,8 +1,10 @@
 #include "l0_common.h"
 #include "l0_quant_helpers.h"
 
+#include "kernels/common/s8tc_moe_layout.h"
 #include "kernels/moe/cache.h"
 #include "kernels/moe/moe.h"
+#include "models/common/nvfp4_reorder.h"
 #include "nn/moe.h"
 #include "seppia/weights.h"
 
@@ -469,6 +471,464 @@ void test_spilled_nongated_gguf_formats(const GpuContext& ctx) {
     }
 }
 
+double softcap_swiglu_f64(double gate, double up) noexcept {
+    const double g = static_cast<double>(bf16_to_f32(f32_to_bf16(static_cast<float>(gate))));
+    const double u = static_cast<double>(bf16_to_f32(f32_to_bf16(static_cast<float>(up))));
+    const double sig = 1.0 / (1.0 + std::exp(-g));
+    return (std::tanh(g * 0.25) * 4.0) * sig * (std::tanh(u * 0.04) * 25.0);
+}
+
+void fill_nvfp4_ggml_row(Rng& rng, uint8_t* rp, int cols, bool subnormals) {
+    const int nb = cols / model::k_nvfp4_ggml_block_elems;
+    for (int b = 0; b < nb; ++b) {
+        auto* blk = reinterpret_cast<model::BlockNvfp4Ggml*>(
+            rp + static_cast<std::size_t>(b) * sizeof(model::BlockNvfp4Ggml));
+        for (int sb = 0; sb < 4; ++sb) {
+            blk->d[sb] = (subnormals && ((b + sb) % 5 == 0))
+                             ? static_cast<uint8_t>(1 + ((b + sb) % 7))
+                             : static_cast<uint8_t>(0x38u + ((b + sb) % 0x20u));
+        }
+        for (uint8_t& q : blk->qs) q = static_cast<uint8_t>(rng.next() & 0xFFu);
+    }
+}
+
+void test_inkling2_outer_factor_experts(const GpuContext& ctx) {
+    constexpr int k_hidden = 2304;
+    constexpr int k_inter = 1152;
+    constexpr int k_experts = 128;
+    constexpr int k_active = 12;
+    constexpr int k_top_k = 8;
+    constexpr double k_inv_sqrt5 = 1.0 / 2.2360679774997896;
+
+    Rng rng(0x53700001ULL);
+    auto make_x = [&](int rows) {
+        std::vector<uint16_t> out(static_cast<std::size_t>(rows) * k_hidden);
+        for (uint16_t& v : out) v = f32_to_bf16(static_cast<float>(rng.uniform(-0.8, 0.8)));
+        return out;
+    };
+    auto make_conv_w = [&]() {
+        std::vector<float> out(static_cast<std::size_t>(4) * k_hidden);
+        for (float& v : out) v = static_cast<float>(rng.uniform(-0.4, 0.4));
+        return out;
+    };
+    auto make_conv_state = [&]() {
+        std::vector<float> out(static_cast<std::size_t>(3) * k_hidden);
+        for (float& v : out) v = static_cast<float>(rng.uniform(-0.5, 0.5));
+        return out;
+    };
+
+    const std::vector<float> h_conv_w = make_conv_w();
+    const std::vector<float> h_conv_state0 = make_conv_state();
+    DeviceArray<float> d_conv_w(h_conv_w);
+
+    kmoe::Shape shape{};
+    shape.hidden = k_hidden;
+    shape.inter = k_inter;
+    shape.experts = k_experts;
+    shape.top_k = k_top_k;
+    shape.softcap_act = true;
+    shape.act = kmoe::MoeAct::swiglu;
+
+    struct CaseSpec {
+        weights::Storage w13_st;
+        weights::ExpertFormat w13_fmt;
+        weights::Storage w2_st;
+        weights::ExpertFormat w2_fmt;
+        bool w13_has_factor;
+        bool w2_has_factor;
+        bool expect_s8tc;
+        bool check_wide_prefill;
+    };
+    const std::vector<CaseSpec> cases = {
+        {weights::Storage::iq2_xs, weights::ExpertFormat::iq2_xs, weights::Storage::nvfp4_ggml,
+         weights::ExpertFormat::nvfp4, true, true, false, false},
+        {weights::Storage::q3_k, weights::ExpertFormat::q3_k, weights::Storage::nvfp4_ggml,
+         weights::ExpertFormat::nvfp4, true, true, true, false},
+        {weights::Storage::iq2_s, weights::ExpertFormat::iq2_s, weights::Storage::q2_0,
+         weights::ExpertFormat::q2_0, true, true, false, false},
+        {weights::Storage::nvfp4_ggml, weights::ExpertFormat::nvfp4, weights::Storage::nvfp4_ggml,
+         weights::ExpertFormat::nvfp4, true, true, false, true},
+    };
+
+    gpu::Facts sm34 = ctx.facts;
+    sm34.sms = 34;
+
+    for (const CaseSpec& cs : cases) {
+        std::vector<float> h_w13_fac(k_experts, 1.0f);
+        std::vector<float> h_w2_fac(k_experts, 1.0f);
+        for (int e = 0; e < k_active; ++e) {
+            h_w13_fac[static_cast<std::size_t>(e)] =
+                cs.w13_has_factor ? (4.0e-5f + 9.0e-6f * static_cast<float>(e)) : 1.0f;
+            h_w2_fac[static_cast<std::size_t>(e)] =
+                cs.w2_has_factor ? (5.5e-5f + 8.5e-6f * static_cast<float>(e)) : 1.0f;
+        }
+
+        std::vector<float> w13_f32(static_cast<std::size_t>(k_active) * 2 * k_inter * k_hidden);
+        std::vector<float> w2_f32(static_cast<std::size_t>(k_active) * k_hidden * k_inter);
+
+        DeviceArray<uint8_t> d_w13;
+        DeviceArray<uint8_t> d_w13_sc;
+        DeviceArray<float> d_w13_fac;
+        weights::Expert ex{};
+        ex.w13_format = cs.w13_fmt;
+        ex.w2_format = cs.w2_fmt;
+        ex.gate_up = (cs.w13_st == weights::Storage::nvfp4_ggml)
+                         ? weights::GateUpLayout::interleaved
+                         : weights::GateUpLayout::split;
+
+        if (cs.w13_st == weights::Storage::nvfp4_ggml) {
+            const std::size_t rb =
+                static_cast<std::size_t>(k_hidden / model::k_nvfp4_ggml_block_elems) *
+                sizeof(model::BlockNvfp4Ggml);
+            const std::size_t eb = static_cast<std::size_t>(2 * k_inter) * rb;
+            std::vector<uint8_t> ggml(static_cast<std::size_t>(k_experts) * eb, 0u);
+            for (int e = 0; e < k_active; ++e) {
+                for (int r = 0; r < 2 * k_inter; ++r) {
+                    uint8_t* rp = ggml.data() + static_cast<std::size_t>(e) * eb +
+                                  static_cast<std::size_t>(r) * rb;
+                    fill_nvfp4_ggml_row(rng, rp, k_hidden, (e & 1) != 0);
+                    model::dequant_row_f32(
+                        weights::Storage::nvfp4_ggml, rp, k_hidden,
+                        w13_f32.data() +
+                            (static_cast<std::size_t>(e) * 2 * k_inter + r) * k_hidden,
+                        h_w13_fac[static_cast<std::size_t>(e)]);
+                }
+            }
+            std::vector<uint8_t> codes(static_cast<std::size_t>(k_experts) * 2 * k_inter *
+                                       (k_hidden / 2));
+            std::vector<uint8_t> scales(static_cast<std::size_t>(k_experts) * 2 * k_inter *
+                                        (k_hidden / 16));
+            model::reorder_nvfp4_gate_up_experts(ggml.data(), k_experts, k_inter, k_hidden,
+                                                 codes.data(), scales.data());
+            d_w13 = DeviceArray<uint8_t>(codes);
+            d_w13_sc = DeviceArray<uint8_t>(scales);
+            d_w13_fac = DeviceArray<float>(h_w13_fac);
+            ex.w13 = d_w13.get();
+            ex.w13_scale = d_w13_sc.get();
+            ex.w13_factor = d_w13_fac.get();
+        } else {
+            const std::size_t rb = *weights::storage_bytes(cs.w13_st, k_hidden, 1);
+            const std::size_t eb = static_cast<std::size_t>(2 * k_inter) * rb;
+            std::vector<uint8_t> raw(static_cast<std::size_t>(k_experts) * eb, 0u);
+            const double amp = cs.w13_has_factor ? 1500.0 : 0.08;
+            for (int e = 0; e < k_active; ++e) {
+                const float fac = h_w13_fac[static_cast<std::size_t>(e)];
+                for (int r = 0; r < 2 * k_inter; ++r) {
+                    uint8_t* rp = raw.data() + static_cast<std::size_t>(e) * eb +
+                                  static_cast<std::size_t>(r) * rb;
+                    fill_gguf_row(rng, cs.w13_st, rp, k_hidden, amp, GgufProfile::moe);
+                    float* dst = w13_f32.data() +
+                                 (static_cast<std::size_t>(e) * 2 * k_inter + r) * k_hidden;
+                    model::dequant_row_f32(cs.w13_st, rp, k_hidden, dst, 1.0f);
+                    for (int c = 0; c < k_hidden; ++c) dst[c] *= fac;
+                }
+            }
+            d_w13 = DeviceArray<uint8_t>(raw);
+            ex.w13 = d_w13.get();
+            if (cs.w13_has_factor) {
+                d_w13_fac = DeviceArray<float>(h_w13_fac);
+                ex.w13_factor = d_w13_fac.get();
+            }
+            const bool can_s8tc =
+                kernels::supports_moe_s8tc_gate_up(ex.w13_format, ex.gate_up, k_inter, k_hidden);
+            SEPPIA_TEST_EQ(can_s8tc, cs.expect_s8tc);
+            if (cs.expect_s8tc) {
+                kmoe::repack_s8tc_inplace(d_w13.get(), k_experts, 2 * k_inter, k_hidden,
+                                          ex.w13_format, ctx.stream.get());
+                ex.w13_layout = weights::ExpertLayout::s8tc_16x256;
+                ctx.sync();
+            }
+        }
+
+        DeviceArray<uint8_t> d_w2;
+        DeviceArray<uint8_t> d_w2_sc;
+        DeviceArray<float> d_w2_fac;
+        if (cs.w2_st == weights::Storage::nvfp4_ggml) {
+            const std::size_t rb =
+                static_cast<std::size_t>(k_inter / model::k_nvfp4_ggml_block_elems) *
+                sizeof(model::BlockNvfp4Ggml);
+            const std::size_t eb = static_cast<std::size_t>(k_hidden) * rb;
+            std::vector<uint8_t> ggml(static_cast<std::size_t>(k_experts) * eb, 0u);
+            for (int e = 0; e < k_active; ++e) {
+                for (int r = 0; r < k_hidden; ++r) {
+                    uint8_t* rp = ggml.data() + static_cast<std::size_t>(e) * eb +
+                                  static_cast<std::size_t>(r) * rb;
+                    fill_nvfp4_ggml_row(rng, rp, k_inter, (e & 1) != 0);
+                    model::dequant_row_f32(
+                        weights::Storage::nvfp4_ggml, rp, k_inter,
+                        w2_f32.data() + (static_cast<std::size_t>(e) * k_hidden + r) * k_inter,
+                        h_w2_fac[static_cast<std::size_t>(e)]);
+                }
+            }
+            std::vector<uint8_t> codes(static_cast<std::size_t>(k_experts) * k_hidden *
+                                       (k_inter / 2));
+            std::vector<uint8_t> scales(static_cast<std::size_t>(k_experts) * k_hidden *
+                                        (k_inter / 16));
+            model::reorder_nvfp4_down_experts(ggml.data(), k_experts, k_hidden, k_inter,
+                                              codes.data(), scales.data());
+            d_w2 = DeviceArray<uint8_t>(codes);
+            d_w2_sc = DeviceArray<uint8_t>(scales);
+            d_w2_fac = DeviceArray<float>(h_w2_fac);
+            ex.w2 = d_w2.get();
+            ex.w2_scale = d_w2_sc.get();
+            ex.w2_factor = d_w2_fac.get();
+        } else {
+            const std::size_t rb = *weights::storage_bytes(cs.w2_st, k_inter, 1);
+            const std::size_t eb = static_cast<std::size_t>(k_hidden) * rb;
+            std::vector<uint8_t> raw(static_cast<std::size_t>(k_experts) * eb, 0u);
+            const double amp = cs.w2_has_factor ? 1500.0 : 0.08;
+            for (int e = 0; e < k_active; ++e) {
+                const float fac = h_w2_fac[static_cast<std::size_t>(e)];
+                for (int r = 0; r < k_hidden; ++r) {
+                    uint8_t* rp = raw.data() + static_cast<std::size_t>(e) * eb +
+                                  static_cast<std::size_t>(r) * rb;
+                    fill_gguf_row(rng, cs.w2_st, rp, k_inter, amp, GgufProfile::moe);
+                    float* dst = w2_f32.data() +
+                                 (static_cast<std::size_t>(e) * k_hidden + r) * k_inter;
+                    model::dequant_row_f32(cs.w2_st, rp, k_inter, dst, 1.0f);
+                    for (int c = 0; c < k_inter; ++c) dst[c] *= fac;
+                }
+            }
+            d_w2 = DeviceArray<uint8_t>(raw);
+            ex.w2 = d_w2.get();
+            if (cs.w2_has_factor) {
+                d_w2_fac = DeviceArray<float>(h_w2_fac);
+                ex.w2_factor = d_w2_fac.get();
+            }
+        }
+
+        if (cs.w13_st == weights::Storage::iq2_xs || cs.w13_st == weights::Storage::q3_k) {
+            std::vector<int32_t> h_eids = {0, 3, 7};
+            DeviceArray<int32_t> d_eids(h_eids);
+            DeviceArray<uint16_t> d_deq(static_cast<std::size_t>(h_eids.size()) * 2 * k_inter *
+                                        k_hidden);
+            kmoe::dequant_experts(ex.w13, ex.w13_scale, ex.w13_factor, d_eids.get(),
+                                  static_cast<int>(h_eids.size()), 2 * k_inter, k_hidden,
+                                  ex.w13_format, d_deq.get(), ctx.stream.get(), ex.w13_layout);
+            ctx.sync();
+            const auto got_u16 = d_deq.download();
+            std::vector<float> got_f(got_u16.size());
+            for (std::size_t i = 0; i < got_u16.size(); ++i) got_f[i] = bf16_to_f32(got_u16[i]);
+            std::vector<double> ref_d(got_u16.size());
+            for (std::size_t ei = 0; ei < h_eids.size(); ++ei) {
+                const int e = h_eids[ei];
+                const float* src =
+                    w13_f32.data() + static_cast<std::size_t>(e) * 2 * k_inter * k_hidden;
+                for (std::size_t j = 0; j < static_cast<std::size_t>(2 * k_inter) * k_hidden; ++j) {
+                    ref_d[ei * 2 * k_inter * k_hidden + j] = static_cast<double>(src[j]);
+                }
+            }
+            SEPPIA_TEST_CHECK(rel_l2_err(got_f, ref_d) < 1e-2);
+        }
+
+        nn::MoE moe_mod{};
+        moe_mod.shape = shape;
+        moe_mod.experts = ex;
+        moe_mod.facts = &sm34;
+        moe_mod.paths = &ctx.paths;
+
+        const std::vector<int> dec_ms =
+            (cs.w13_st == weights::Storage::iq2_xs) ? std::vector<int>{1, 4, 8}
+                                                    : std::vector<int>{1, 4};
+        for (int m : dec_ms) {
+            const std::vector<uint16_t> h_x = make_x(m);
+            std::vector<int32_t> h_idx(static_cast<std::size_t>(m) * k_top_k);
+            std::vector<float> h_wts(static_cast<std::size_t>(m) * k_top_k);
+            for (int r = 0; r < m; ++r) {
+                for (int k = 0; k < k_top_k; ++k) {
+                    h_idx[static_cast<std::size_t>(r) * k_top_k + k] = (r * 3 + k) % k_active;
+                    h_wts[static_cast<std::size_t>(r) * k_top_k + k] =
+                        0.4f + 0.1f * static_cast<float>((r + k) % 5);
+                }
+            }
+
+            std::vector<double> ref_hist(static_cast<std::size_t>(m) * k_hidden, 0.0);
+            for (int r = 0; r < m; ++r) {
+                for (int k = 0; k < k_top_k; ++k) {
+                    const int e = h_idx[static_cast<std::size_t>(r) * k_top_k + k];
+                    const double wk = h_wts[static_cast<std::size_t>(r) * k_top_k + k];
+                    std::vector<double> act(k_inter, 0.0);
+                    for (int j = 0; j < k_inter; ++j) {
+                        const float* wg = w13_f32.data() +
+                                          (static_cast<std::size_t>(e) * 2 * k_inter + j) * k_hidden;
+                        const float* wu =
+                            w13_f32.data() +
+                            (static_cast<std::size_t>(e) * 2 * k_inter + k_inter + j) * k_hidden;
+                        double dg = 0.0;
+                        double du = 0.0;
+                        for (int c = 0; c < k_hidden; ++c) {
+                            const double xv =
+                                bf16_to_f32(h_x[static_cast<std::size_t>(r) * k_hidden + c]);
+                            dg += static_cast<double>(wg[c]) * xv;
+                            du += static_cast<double>(wu[c]) * xv;
+                        }
+                        act[static_cast<std::size_t>(j)] =
+                            bf16_to_f32(f32_to_bf16(static_cast<float>(softcap_swiglu_f64(dg, du))));
+                    }
+                    for (int ch = 0; ch < k_hidden; ++ch) {
+                        const float* wd = w2_f32.data() +
+                                          (static_cast<std::size_t>(e) * k_hidden + ch) * k_inter;
+                        double dd = 0.0;
+                        for (int j = 0; j < k_inter; ++j) {
+                            dd += static_cast<double>(wd[j]) * act[static_cast<std::size_t>(j)];
+                        }
+                        ref_hist[static_cast<std::size_t>(r) * k_hidden + ch] += wk * dd;
+                    }
+                }
+            }
+
+            std::vector<double> ref_out(static_cast<std::size_t>(m) * k_hidden, 0.0);
+            for (int ch = 0; ch < k_hidden; ++ch) {
+                const double cw0 = h_conv_w[4 * ch + 0];
+                const double cw1 = h_conv_w[4 * ch + 1];
+                const double cw2 = h_conv_w[4 * ch + 2];
+                const double cw3 = h_conv_w[4 * ch + 3];
+                std::vector<double> ext(static_cast<std::size_t>(m + 3));
+                ext[0] = h_conv_state0[static_cast<std::size_t>(0) * k_hidden + ch];
+                ext[1] = h_conv_state0[static_cast<std::size_t>(1) * k_hidden + ch];
+                ext[2] = h_conv_state0[static_cast<std::size_t>(2) * k_hidden + ch];
+                for (int r = 0; r < m; ++r) {
+                    ext[static_cast<std::size_t>(r + 3)] =
+                        ref_hist[static_cast<std::size_t>(r) * k_hidden + ch];
+                }
+                for (int r = 0; r < m; ++r) {
+                    const double v = cw0 * ext[static_cast<std::size_t>(r)] +
+                                     cw1 * ext[static_cast<std::size_t>(r + 1)] +
+                                     cw2 * ext[static_cast<std::size_t>(r + 2)] +
+                                     cw3 * ext[static_cast<std::size_t>(r + 3)];
+                    ref_out[static_cast<std::size_t>(r) * k_hidden + ch] =
+                        (v + ext[static_cast<std::size_t>(r + 3)]) * k_inv_sqrt5;
+                }
+            }
+
+            DeviceArray<uint16_t> d_x(h_x);
+            DeviceArray<int32_t> d_idx(h_idx);
+            DeviceArray<float> d_wts(h_wts);
+            DeviceArray<float> d_cs(h_conv_state0);
+            DeviceArray<float> d_out(static_cast<std::size_t>(m) * k_hidden);
+            DeviceArray<float> d_hist(static_cast<std::size_t>(m) * k_hidden);
+            const auto moe_wb =
+                kmoe::workspace_bytes(nn::moe_policy(sm34, ctx.paths), m, 0, shape);
+            DeviceArray<uint32_t> d_cnt(
+                std::max<std::size_t>(moe_wb.counter_bytes / sizeof(uint32_t), 64u));
+            d_cnt.zero();
+            kmoe::Workspace mws{};
+            mws.counters = d_cnt.get();
+            mws.counter_bytes = d_cnt.bytes();
+
+            auto run_dec = [&](nn::Ctx& c) {
+                moe_mod.decode(c,
+                               nn::Tensor<const __nv_bfloat16>{
+                                   reinterpret_cast<const __nv_bfloat16*>(d_x.get()), m, k_hidden},
+                               d_idx.get(), d_wts.get(), d_conv_w.get(), d_cs.get(), d_out.get(),
+                               d_hist.get(), nullptr, mws);
+            };
+            nn::Ctx mctx = nn::Ctx::measure();
+            run_dec(mctx);
+            DeviceArray<uint8_t> d_arena(std::max<std::size_t>(mctx.peak_bytes, 256u));
+            nn::Ctx rctx = nn::Ctx::over(d_arena.get(), d_arena.bytes(), ctx.stream.get());
+            run_dec(rctx);
+            ctx.sync();
+
+            const auto got_out = d_out.download();
+            const auto got_hist = d_hist.download();
+            SEPPIA_TEST_CHECK(std::all_of(got_out.begin(), got_out.end(),
+                                          [](float v) { return std::isfinite(v); }));
+            SEPPIA_TEST_CHECK(rel_l2_err(got_out, ref_out) < 0.05);
+            SEPPIA_TEST_CHECK(rel_l2_err(got_hist, ref_hist) < 0.05);
+        }
+
+        const std::vector<int> pre_ts =
+            cs.check_wide_prefill ? std::vector<int>{1, 25, 36} : std::vector<int>{1, 36};
+        for (int t_len : pre_ts) {
+            const std::vector<uint16_t> h_x = make_x(t_len);
+            std::vector<float> h_logits(static_cast<std::size_t>(t_len) * k_experts, -10.0f);
+            for (int r = 0; r < t_len; ++r) {
+                for (int k = 0; k < k_top_k; ++k) {
+                    const int e = (r * 3 + k) % k_active;
+                    h_logits[static_cast<std::size_t>(r) * k_experts + e] =
+                        2.0f - 0.1f * static_cast<float>(k);
+                }
+            }
+            DeviceArray<uint16_t> d_x(h_x);
+            DeviceArray<float> d_logits(h_logits);
+            DeviceArray<uint16_t> d_out(static_cast<std::size_t>(t_len) * k_hidden);
+
+            auto run_pre = [&](nn::Ctx& c) {
+                moe_mod.prefill(c,
+                                nn::Tensor<const __nv_bfloat16>{
+                                    reinterpret_cast<const __nv_bfloat16*>(d_x.get()), t_len,
+                                    k_hidden},
+                                d_logits.get(),
+                                nn::Tensor<__nv_bfloat16>{
+                                    reinterpret_cast<__nv_bfloat16*>(d_out.get()), t_len,
+                                    k_hidden});
+            };
+            nn::Ctx mctx = nn::Ctx::measure();
+            run_pre(mctx);
+            DeviceArray<uint8_t> d_arena(std::max<std::size_t>(mctx.peak_bytes, 256u));
+            nn::Ctx rctx = nn::Ctx::over(d_arena.get(), d_arena.bytes(), ctx.stream.get());
+            run_pre(rctx);
+            ctx.sync();
+
+            const auto got_u16 = d_out.download();
+            std::vector<float> got_f(got_u16.size());
+            for (std::size_t i = 0; i < got_u16.size(); ++i) got_f[i] = bf16_to_f32(got_u16[i]);
+            SEPPIA_TEST_CHECK(std::all_of(got_f.begin(), got_f.end(),
+                                          [](float v) { return std::isfinite(v); }));
+
+            const int check_rows = std::min(t_len, 4);
+            std::vector<double> ref_pre(static_cast<std::size_t>(check_rows) * k_hidden, 0.0);
+            for (int r = 0; r < check_rows; ++r) {
+                double wsum = 0.0;
+                std::array<int, k_top_k> eids{};
+                std::array<double, k_top_k> rw{};
+                for (int k = 0; k < k_top_k; ++k) {
+                    const int e = (r * 3 + k) % k_active;
+                    eids[static_cast<std::size_t>(k)] = e;
+                    const double s = 1.0 / (1.0 + std::exp(-(2.0 - 0.1 * k)));
+                    rw[static_cast<std::size_t>(k)] = s;
+                    wsum += s;
+                }
+                for (int k = 0; k < k_top_k; ++k) {
+                    const int e = eids[static_cast<std::size_t>(k)];
+                    const double wk = (rw[static_cast<std::size_t>(k)] / (wsum + 1e-20)) * 8.0;
+                    std::vector<double> act(k_inter, 0.0);
+                    for (int j = 0; j < k_inter; ++j) {
+                        const float* wg = w13_f32.data() +
+                                          (static_cast<std::size_t>(e) * 2 * k_inter + j) * k_hidden;
+                        const float* wu =
+                            w13_f32.data() +
+                            (static_cast<std::size_t>(e) * 2 * k_inter + k_inter + j) * k_hidden;
+                        double dg = 0.0;
+                        double du = 0.0;
+                        for (int c = 0; c < k_hidden; ++c) {
+                            const double xv =
+                                bf16_to_f32(h_x[static_cast<std::size_t>(r) * k_hidden + c]);
+                            dg += static_cast<double>(wg[c]) * xv;
+                            du += static_cast<double>(wu[c]) * xv;
+                        }
+                        act[static_cast<std::size_t>(j)] =
+                            bf16_to_f32(f32_to_bf16(static_cast<float>(softcap_swiglu_f64(dg, du))));
+                    }
+                    for (int ch = 0; ch < k_hidden; ++ch) {
+                        const float* wd = w2_f32.data() +
+                                          (static_cast<std::size_t>(e) * k_hidden + ch) * k_inter;
+                        double dd = 0.0;
+                        for (int j = 0; j < k_inter; ++j) {
+                            dd += static_cast<double>(wd[j]) * act[static_cast<std::size_t>(j)];
+                        }
+                        ref_pre[static_cast<std::size_t>(r) * k_hidden + ch] += wk * dd;
+                    }
+                }
+            }
+            std::vector<float> got_sub(got_f.begin(),
+                                       got_f.begin() + static_cast<std::ptrdiff_t>(ref_pre.size()));
+            SEPPIA_TEST_CHECK(rel_l2_err(got_sub, ref_pre) < 0.06);
+        }
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -490,5 +950,6 @@ int main() {
         test_format(ctx, weights::ExpertFormat::iq2_s, weights::GateUpLayout::interleaved,
                     kmoe::MoeAct::swiglu, 0.0f);
         test_spilled_nongated_gguf_formats(ctx);
+        test_inkling2_outer_factor_experts(ctx);
     });
 }

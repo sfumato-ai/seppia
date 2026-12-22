@@ -800,6 +800,11 @@ class Loader {
                 out_fmt = weights::ExpertFormat::nvfp4;
                 return;
             }
+            if (bundle_.contains(model::gguf_scale_name(t.name))) {
+                const std::vector<float> factors =
+                    read_gguf_nvfp4_factors_f32(bundle_, t.name, k_experts);
+                out_fac = upload_f32(factors);
+            }
             if (is_float_storage(t.storage) && t.storage != weights::Storage::bf16) {
                 out_w = upload_bf16_from_f32(bundle_.read_f32(t.name));
                 out_fmt = weights::ExpertFormat::bf16;

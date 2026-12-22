@@ -1295,7 +1295,8 @@ int pick_mxfp4_down_split_u(int m, int n_tiles, int top_k, int sms, bool ws_read
 
 bool supports_mxfp4_up_decode(const Expert& expert, int m, const Shape& shape,
                               const float2* delta_gu) noexcept {
-    if (expert.w13_format != ExpertFormat::mxfp4 || expert.w13_layout != ExpertLayout::row_major) {
+    if (expert.w13_format != ExpertFormat::mxfp4 || expert.w13_layout != ExpertLayout::row_major ||
+        expert.w13_factor != nullptr) {
         return false;
     }
     if (!is_supported_moe_act_layout(expert.gate_up, shape.act)) return false;
@@ -1310,7 +1311,7 @@ bool supports_mxfp4_up_decode(const Expert& expert, int m, const Shape& shape,
 
 bool supports_mxfp4_down_decode(const Expert& expert, int m, const Shape& shape,
                                 const float* conv_w) noexcept {
-    if (expert.w2_format != ExpertFormat::mxfp4) return false;
+    if (expert.w2_format != ExpertFormat::mxfp4 || expert.w2_factor != nullptr) return false;
     if (expert.w2_layout == ExpertLayout::mxfp4_col_g32) {
         if ((shape.hidden % 64) != 0) return false;
     } else if (expert.w2_layout != ExpertLayout::row_major) {

@@ -446,6 +446,365 @@ void test_exhaustive_topk_bit_exact(const GpuContext& ctx) {
     }
 }
 
+void test_small_sm_gates_router_occupancy_guard(const GpuContext& ctx) {
+    constexpr int k_h = 2304;
+    constexpr int k_rank = 64;
+    constexpr int k_experts = 128;
+    constexpr int k_top_k = 8;
+    constexpr int k_max_m = 8;
+    constexpr int k_max_g = 3;
+
+    auto to_bf16_vec = [](const std::vector<float>& src) {
+        std::vector<uint16_t> out(src.size());
+        for (std::size_t i = 0; i < src.size(); ++i) out[i] = f32_to_bf16(src[i]);
+        return out;
+    };
+    auto from_bf16_vec = [](const std::vector<uint16_t>& src) {
+        std::vector<float> out(src.size());
+        for (std::size_t i = 0; i < src.size(); ++i) out[i] = bf16_to_f32(src[i]);
+        return out;
+    };
+    auto prefix_rel_l2 = [](const std::vector<float>& got, const std::vector<float>& ref,
+                            std::size_t n) {
+        std::vector<float> g(got.begin(), got.begin() + static_cast<std::ptrdiff_t>(n));
+        std::vector<double> r = to_f64(std::span<const float>(ref).first(n));
+        return rel_l2(g, r);
+    };
+
+    LockGen gen(0x53700002ULL);
+    auto h_in = gen.vec(static_cast<std::size_t>(k_max_g) * k_max_m * k_h, 0.5f);
+    auto msg_in = gen.vec(static_cast<std::size_t>(k_max_g) * k_max_m * k_h, 0.5f);
+    auto norm_w = gen.vec(static_cast<std::size_t>(k_max_g) * k_h, 0.25f, 0.75f);
+
+    auto w_down_f = gen.vec(static_cast<std::size_t>(k_max_g) * k_rank * 2 * k_h, 0.08f);
+    auto w_forget_f = gen.vec(static_cast<std::size_t>(k_max_g) * k_h * k_rank, 0.08f);
+    auto w_gain_f = gen.vec(static_cast<std::size_t>(k_max_g) * k_h * k_rank, 0.08f);
+
+    DeviceArray<float> d_h(h_in);
+    DeviceArray<float> d_msg(msg_in);
+    DeviceArray<float> d_norm(norm_w);
+    DeviceArray<uint16_t> d_wd_bf16(to_bf16_vec(w_down_f));
+    DeviceArray<uint16_t> d_wf_bf16(to_bf16_vec(w_forget_f));
+    DeviceArray<uint16_t> d_wg_bf16(to_bf16_vec(w_gain_f));
+
+    const int wd_rows = k_max_g * k_rank;
+    const int wf_rows = k_max_g * k_h;
+    DeviceArray<uint8_t> d_wd_i8(static_cast<std::size_t>(wd_rows) * 2 * k_h);
+    DeviceArray<float> d_wd_i8_sc(wd_rows);
+    DeviceArray<uint8_t> d_wf_i8(static_cast<std::size_t>(wf_rows) * k_rank);
+    DeviceArray<float> d_wf_i8_sc(wf_rows);
+    DeviceArray<uint8_t> d_wg_i8(static_cast<std::size_t>(wf_rows) * k_rank);
+    DeviceArray<float> d_wg_i8_sc(wf_rows);
+    kdense::quantize_int8_rows(d_wd_bf16.get(), wd_rows, 2 * k_h, d_wd_i8.get(), d_wd_i8_sc.get(),
+                               ctx.stream.get());
+    kdense::quantize_int8_rows(d_wf_bf16.get(), wf_rows, k_rank, d_wf_i8.get(), d_wf_i8_sc.get(),
+                               ctx.stream.get());
+    kdense::quantize_int8_rows(d_wg_bf16.get(), wf_rows, k_rank, d_wg_i8.get(), d_wg_i8_sc.get(),
+                               ctx.stream.get());
+
+    DeviceArray<uint8_t> d_wd_fp8(static_cast<std::size_t>(wd_rows) * 2 * k_h);
+    DeviceArray<float> d_wd_fp8_sc(wd_rows);
+    DeviceArray<uint8_t> d_wf_fp8(static_cast<std::size_t>(wf_rows) * k_rank);
+    DeviceArray<float> d_wf_fp8_sc(wf_rows);
+    DeviceArray<uint8_t> d_wg_fp8(static_cast<std::size_t>(wf_rows) * k_rank);
+    DeviceArray<float> d_wg_fp8_sc(wf_rows);
+    if (ctx.facts.has_fp8) {
+        kdense::quantize_fp8_rows(d_wd_bf16.get(), wd_rows, 2 * k_h, d_wd_fp8.get(),
+                                  d_wd_fp8_sc.get(), ctx.stream.get());
+        kdense::quantize_fp8_rows(d_wf_bf16.get(), wf_rows, k_rank, d_wf_fp8.get(),
+                                  d_wf_fp8_sc.get(), ctx.stream.get());
+        kdense::quantize_fp8_rows(d_wg_bf16.get(), wf_rows, k_rank, d_wg_fp8.get(),
+                                  d_wg_fp8_sc.get(), ctx.stream.get());
+    }
+    ctx.sync();
+
+    const auto wb = kdense::workspace_bytes(ctx.facts, ctx.paths, k_max_m, k_experts);
+    DeviceArray<uint8_t> d_scratch(wb.scratch_bytes);
+    DeviceArray<uint32_t> d_counters(wb.counter_bytes / sizeof(uint32_t));
+    d_counters.zero();
+    DeviceArray<uint16_t> d_out_bf16(static_cast<std::size_t>(k_max_g) * k_max_m * k_h);
+    DeviceArray<float> d_out_f32(static_cast<std::size_t>(k_max_g) * k_max_m * k_h);
+
+    std::vector<weights::DenseFormat> fmts = {weights::DenseFormat::bf16,
+                                              weights::DenseFormat::int8};
+    if (ctx.facts.has_fp8) fmts.push_back(weights::DenseFormat::fp8);
+
+    const std::vector<int> sms_list = {1, 8, 16, 28, 34, 46, 48, ctx.facts.sms};
+    const std::vector<gpu::GatesRouterPath> modes = {gpu::GatesRouterPath::non_coop,
+                                                     gpu::GatesRouterPath::coop_grid};
+
+    for (weights::DenseFormat fmt : fmts) {
+        auto bind_weights = [&](kdense::Gates& g) {
+            g.weight_format = fmt;
+            if (fmt == weights::DenseFormat::bf16) {
+                g.w_down = d_wd_bf16.get();
+                g.w_forget = d_wf_bf16.get();
+                g.w_gain = d_wg_bf16.get();
+            } else if (fmt == weights::DenseFormat::int8) {
+                g.w_down = d_wd_i8.get();
+                g.w_forget = d_wf_i8.get();
+                g.w_gain = d_wg_i8.get();
+                g.w_down_scales = d_wd_i8_sc.get();
+                g.w_forget_scales = d_wf_i8_sc.get();
+                g.w_gain_scales = d_wg_i8_sc.get();
+            } else {
+                g.w_down = d_wd_fp8.get();
+                g.w_forget = d_wf_fp8.get();
+                g.w_gain = d_wg_fp8.get();
+                g.w_down_scales = d_wd_fp8_sc.get();
+                g.w_forget_scales = d_wf_fp8_sc.get();
+                g.w_gain_scales = d_wg_fp8_sc.get();
+            }
+        };
+
+        for (int num_gates : {1, 3}) {
+            for (int m = 1; m <= k_max_m; ++m) {
+                const std::size_t elems = static_cast<std::size_t>(num_gates) * m * k_h;
+                kdense::Gates g{};
+                g.h = d_h.get();
+                g.h_shared = (num_gates == 3 && (m & 1) == 0);
+                g.msg = d_msg.get();
+                g.num_gates = num_gates;
+                g.m = m;
+                g.hidden = k_h;
+                g.norm_w = d_norm.get();
+                g.out_bf16 = d_out_bf16.get();
+                g.out_f32 = (m & 1) ? d_out_f32.get() : nullptr;
+                g.workspace = {d_scratch.get(), wb.scratch_bytes, d_counters.get(),
+                               wb.counter_bytes};
+                bind_weights(g);
+
+                gpu::Facts ref_facts = ctx.facts;
+                ref_facts.has_clusters = false;
+                gpu::Paths ref_paths = ctx.paths;
+                ref_paths.gates_router = gpu::GatesRouterPath::non_coop;
+                kdense::gates(g, ref_facts, ref_paths, ctx.stream.get());
+                ctx.sync();
+                const std::vector<float> ref_bf16 = from_bf16_vec(d_out_bf16.download());
+                const std::vector<float> ref_f32 = g.out_f32 ? d_out_f32.download()
+                                                             : std::vector<float>{};
+
+                for (int sim_sms : sms_list) {
+                    if (m > 2 && m < 8 && sim_sms != 1 && sim_sms != 34 &&
+                        sim_sms != ctx.facts.sms) {
+                        continue;
+                    }
+                    for (gpu::GatesRouterPath mode : modes) {
+                        gpu::Facts f = ctx.facts;
+                        f.sms = sim_sms;
+                        f.has_clusters = false;
+                        gpu::Paths p = ctx.paths;
+                        p.gates_router = mode;
+                        d_out_bf16.zero();
+                        if (g.out_f32) d_out_f32.zero();
+                        kdense::gates(g, f, p, ctx.stream.get());
+                        ctx.sync();
+                        const std::vector<float> got_bf16 = from_bf16_vec(d_out_bf16.download());
+                        SEPPIA_TEST_CHECK(prefix_rel_l2(got_bf16, ref_bf16, elems) < 5e-3);
+                        if (g.out_f32) {
+                            const std::vector<float> got_f32 = d_out_f32.download();
+                            SEPPIA_TEST_CHECK(prefix_rel_l2(got_f32, ref_f32, elems) < 5e-4);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    auto x_rt_f = gen.vec(static_cast<std::size_t>(k_max_m) * k_h, 0.5f);
+    auto w_rt_f = gen.vec(static_cast<std::size_t>(k_experts) * k_h, 0.1f);
+    auto b_rt = gen.vec(k_experts, 0.2f);
+    DeviceArray<uint16_t> d_x_rt(to_bf16_vec(x_rt_f));
+    DeviceArray<uint16_t> d_w_rt(to_bf16_vec(w_rt_f));
+    DeviceArray<float> d_b_rt(b_rt);
+    DeviceArray<int32_t> d_idx_ref(static_cast<std::size_t>(k_max_m) * k_top_k);
+    DeviceArray<float> d_wts_ref(static_cast<std::size_t>(k_max_m) * k_top_k);
+    DeviceArray<int32_t> d_idx_got(static_cast<std::size_t>(k_max_m) * k_top_k);
+    DeviceArray<float> d_wts_got(static_cast<std::size_t>(k_max_m) * k_top_k);
+
+    for (int m : {1, 2, 4, 8}) {
+        kdense::Router r{};
+        r.x_bf16 = d_x_rt.get();
+        r.m = m;
+        r.w_bf16 = d_w_rt.get();
+        r.bias = d_b_rt.get();
+        r.idx = d_idx_ref.get();
+        r.wts = d_wts_ref.get();
+        r.workspace = {d_scratch.get(), wb.scratch_bytes, d_counters.get(), wb.counter_bytes};
+        gpu::Facts rf = ctx.facts;
+        rf.has_clusters = false;
+        gpu::Paths rp = ctx.paths;
+        rp.gates_router = gpu::GatesRouterPath::non_coop;
+        kdense::router(r, rf, rp, ctx.stream.get());
+        ctx.sync();
+        const auto ref_idx = d_idx_ref.download();
+        const auto ref_wts = d_wts_ref.download();
+
+        for (int sim_sms : {1, 4, 8, 16, 34, ctx.facts.sms}) {
+            for (bool with_counters : {true, false}) {
+                for (gpu::GatesRouterPath mode : modes) {
+                    if (mode == gpu::GatesRouterPath::non_coop && !with_counters) continue;
+                    kdense::Router rg = r;
+                    rg.idx = d_idx_got.get();
+                    rg.wts = d_wts_got.get();
+                    rg.workspace = {d_scratch.get(), wb.scratch_bytes,
+                                    with_counters ? d_counters.get() : nullptr,
+                                    with_counters ? wb.counter_bytes : 0u};
+                    gpu::Facts f = ctx.facts;
+                    f.sms = sim_sms;
+                    f.has_clusters = false;
+                    gpu::Paths p = ctx.paths;
+                    p.gates_router = mode;
+                    d_idx_got.zero();
+                    d_wts_got.zero();
+                    kdense::router(rg, f, p, ctx.stream.get());
+                    ctx.sync();
+                    const auto got_idx = d_idx_got.download();
+                    const auto got_wts = d_wts_got.download();
+                    for (int i = 0; i < m * k_top_k; ++i) {
+                        SEPPIA_TEST_EQ(got_idx[static_cast<std::size_t>(i)],
+                                       ref_idx[static_cast<std::size_t>(i)]);
+                        SEPPIA_TEST_NEAR(got_wts[static_cast<std::size_t>(i)],
+                                         ref_wts[static_cast<std::size_t>(i)], 2e-3);
+                    }
+                }
+            }
+        }
+    }
+
+    auto blk0_h = gen.vec(static_cast<std::size_t>(k_max_m) * k_h, 0.4f);
+    auto blk1_h = gen.vec(static_cast<std::size_t>(k_max_m) * k_h, 0.4f);
+    auto base_h = gen.vec(static_cast<std::size_t>(k_max_m) * k_h, 0.4f);
+    auto write_h = gen.vec(static_cast<std::size_t>(k_max_m) * k_h, 0.4f);
+    auto q_mix = gen.vec(4u * k_h, 0.3f);
+    DeviceArray<float> d_blk0(blk0_h);
+    DeviceArray<float> d_blk1(blk1_h);
+    DeviceArray<float> d_base(base_h);
+    DeviceArray<float> d_write(write_h);
+    DeviceArray<float> d_qmix(q_mix);
+    std::vector<const float*> h_ptrs = {d_blk0.get(), d_blk1.get()};
+    DeviceArray<const float*> d_ptrs(h_ptrs);
+    DeviceArray<float> d_part(static_cast<std::size_t>(k_max_m) * k_h);
+    DeviceArray<float> d_mix_h(static_cast<std::size_t>(k_max_g) * k_max_m * k_h);
+    DeviceArray<float> d_mix_msg(static_cast<std::size_t>(4) * k_max_m * k_h);
+    DeviceArray<uint16_t> d_mix_bf16(static_cast<std::size_t>(k_max_m) * k_h);
+
+    for (int m : {1, 4, 8}) {
+        kdense::Mix mp{};
+        mp.blocks = d_ptrs.get();
+        mp.nblocks = 2;
+        mp.base = d_base.get();
+        mp.write = d_write.get();
+        mp.partial_out = d_part.get();
+        mp.queries = d_qmix.get();
+        mp.queries_count = 1;
+        mp.m = m;
+        mp.out_f32 = d_mix_h.get();
+
+        kdense::Mix mm = mp;
+        mm.nblocks = 1;
+        mm.partial_out = nullptr;
+        mm.queries_count = 4;
+        mm.out_f32 = d_mix_msg.get();
+
+        kdense::Gates g3{};
+        g3.h = d_mix_h.get();
+        g3.h_shared = true;
+        g3.msg = d_mix_msg.get();
+        g3.num_gates = 3;
+        g3.m = m;
+        g3.hidden = k_h;
+        g3.w_down = d_wd_bf16.get();
+        g3.w_forget = d_wf_bf16.get();
+        g3.w_gain = d_wg_bf16.get();
+        g3.weight_format = weights::DenseFormat::bf16;
+        g3.norm_w = d_norm.get();
+        g3.out_bf16 = d_out_bf16.get();
+        g3.workspace = {d_scratch.get(), wb.scratch_bytes, d_counters.get(), wb.counter_bytes};
+
+        kdense::Gates g1 = g3;
+        g1.h_shared = false;
+        g1.num_gates = 1;
+        g1.out_bf16 = d_mix_bf16.get();
+
+        kdense::Router rt{};
+        rt.x_bf16 = d_mix_bf16.get();
+        rt.m = m;
+        rt.w_bf16 = d_w_rt.get();
+        rt.bias = d_b_rt.get();
+        rt.idx = d_idx_got.get();
+        rt.wts = d_wts_got.get();
+        rt.workspace = {d_scratch.get(), wb.scratch_bytes, d_counters.get(), wb.counter_bytes};
+
+        kdense::Mix mp_rt = mp;
+        mp_rt.out_f32 = nullptr;
+        mp_rt.out_bf16 = d_mix_bf16.get();
+        mp_rt.norm_w = d_norm.get();
+
+        gpu::Facts rf = ctx.facts;
+        rf.has_clusters = false;
+        gpu::Paths rp = ctx.paths;
+        rp.gates_router = gpu::GatesRouterPath::non_coop;
+
+        kdense::mix_pair(mp, mm, rp, ctx.stream.get());
+        kdense::gates(g3, rf, rp, ctx.stream.get());
+        ctx.sync();
+        const auto ref_pg = from_bf16_vec(d_out_bf16.download());
+
+        kdense::mix(mp, rp, ctx.stream.get());
+        kdense::gates(g1, rf, rp, ctx.stream.get());
+        kdense::router(rt, rf, rp, ctx.stream.get());
+        ctx.sync();
+        const auto ref_mgr_idx = d_idx_got.download();
+        const auto ref_mgr_wts = d_wts_got.download();
+
+        kdense::mix(mp_rt, rp, ctx.stream.get());
+        kdense::router(rt, rf, rp, ctx.stream.get());
+        ctx.sync();
+        const auto ref_mr_idx = d_idx_got.download();
+        const auto ref_mr_wts = d_wts_got.download();
+
+        const std::size_t g3_elems = static_cast<std::size_t>(3) * m * k_h;
+        for (int sim_sms : {1, 16, 34, ctx.facts.sms}) {
+            gpu::Facts f = ctx.facts;
+            f.sms = sim_sms;
+            f.has_clusters = false;
+
+            d_out_bf16.zero();
+            kdense::mix_pair_gates(mp, mm, g3, f, rp, ctx.stream.get());
+            ctx.sync();
+            const auto got_pg = from_bf16_vec(d_out_bf16.download());
+            SEPPIA_TEST_CHECK(prefix_rel_l2(got_pg, ref_pg, g3_elems) < 5e-3);
+
+            d_idx_got.zero();
+            d_wts_got.zero();
+            kdense::mix_gate_router(mp, g1, rt, f, rp, ctx.stream.get());
+            ctx.sync();
+            const auto got_mgr_idx = d_idx_got.download();
+            const auto got_mgr_wts = d_wts_got.download();
+            for (int i = 0; i < m * k_top_k; ++i) {
+                SEPPIA_TEST_EQ(got_mgr_idx[static_cast<std::size_t>(i)],
+                               ref_mgr_idx[static_cast<std::size_t>(i)]);
+                SEPPIA_TEST_NEAR(got_mgr_wts[static_cast<std::size_t>(i)],
+                                 ref_mgr_wts[static_cast<std::size_t>(i)], 2e-3);
+            }
+
+            d_idx_got.zero();
+            d_wts_got.zero();
+            kdense::mix_router(mp_rt, rt, f, rp, ctx.stream.get());
+            ctx.sync();
+            const auto got_mr_idx = d_idx_got.download();
+            const auto got_mr_wts = d_wts_got.download();
+            for (int i = 0; i < m * k_top_k; ++i) {
+                SEPPIA_TEST_EQ(got_mr_idx[static_cast<std::size_t>(i)],
+                               ref_mr_idx[static_cast<std::size_t>(i)]);
+                SEPPIA_TEST_NEAR(got_mr_wts[static_cast<std::size_t>(i)],
+                                 ref_mr_wts[static_cast<std::size_t>(i)], 2e-3);
+            }
+        }
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -455,5 +814,6 @@ int main() {
         test_standalone_topk_edge_cases(ctx);
         test_exhaustive_topk_bit_exact(ctx);
         test_fused_router_and_graph_28_calls(ctx);
+        test_small_sm_gates_router_occupancy_guard(ctx);
     });
 }

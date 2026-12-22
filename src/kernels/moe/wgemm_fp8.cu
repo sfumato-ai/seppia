@@ -272,8 +272,9 @@ wgemm_fp8_block_kernel(const Wgemm8BitArgs<uint8_t> g) {
     cp_async_wait<0>();
     __syncthreads();
 
-    store_wgemm_smem_epilogue<k_mode, k_split, k_tm, k_softcap, true>(
-        smem, acc, mact, n, pb, n0, tid, warp, lane, c, hidden, inter, g.a_scales, g.w, g.out);
+    store_wgemm_smem_epilogue<k_mode, k_split, k_tm, k_softcap, true, false, true>(
+        smem, acc, mact, n, pb, n0, tid, warp, lane, c, hidden, inter, g.a_scales, g.w, g.out,
+        expert_factor(g.factors, e));
 }
 
 template <int k_fmt, int k_k, int k_tm>
@@ -364,7 +365,8 @@ wgemm_fp8_kernel(const Wgemm8BitArgs<uint8_t> g) {
     const float lut_m2 = (c & 1) ? 4.0f : 1.0f;
     const float lut_m3 = (c & 1) ? 6.0f : 1.5f;
     const int base_lane = lane & ~3;
-    const float factor = k_fmt == k_fmt_nvfp4 ? (__ldg(g.factors + e) * (1.0f / 64.0f)) : 1.0f;
+    const float factor = k_fmt == k_fmt_nvfp4 ? (__ldg(g.factors + e) * (1.0f / 64.0f))
+                                              : expert_factor(g.factors, e);
 
     const uint8_t* asrc[k_tm / 32];
     int asz[k_tm / 32];

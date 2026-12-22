@@ -3,8 +3,6 @@
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 
-#include <array>
-#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <type_traits>
@@ -528,133 +526,128 @@ mix_gate_router_kernel(MixKernelArgs ma, gate::Args ga, RouterL2Args rt,
                                                  smem.gate.red, smem.gate.s_rinv, smem.gate.s_last);
 }
 
-template <class Kernel>
-int max_active_blocks_for(Kernel kernel) {
-    static std::array<std::atomic<int>, 16> cache{};
-    int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= static_cast<int>(cache.size())) {
-        (void)cudaGetLastError();
-        return 1;
-    }
-    const auto idx = static_cast<std::size_t>(dev);
-    int cached = cache[idx].load(std::memory_order_acquire);
-    if (cached > 0) return cached;
-    int active = 0;
-    if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(&active, kernel, k_l2_nt, 0) != cudaSuccess) {
-        (void)cudaGetLastError();
-        active = 1;
-    }
-    if (active <= 0) active = 1;
-    cache[idx].store(active, std::memory_order_release);
-    return active;
-}
-
 template <int Ns, int Q, int M, l2::Evict Evict, weights::DenseFormat Fmt>
-void launch_mix_pair_gates_impl(int sms, const MixKernelArgs& ma, const MixKernelArgs& mb,
+bool launch_mix_pair_gates_impl(int sms, const MixKernelArgs& ma, const MixKernelArgs& mb,
                                 const gate::Args& ga, __nv_bfloat16* ws_norm,
                                 uint32_t* counters, bool use_pdl, Stream stream) {
-    auto try_b = [&](auto b_c, int min_sms) {
+    auto try_b = [&](auto b_c) {
         constexpr int k_b = decltype(b_c)::value;
         const int need = 2 * M + 3 * k_b;
         auto k = mix_pair_gates_kernel<Ns, Q, k_b, M, Evict, Fmt>;
-        if (min_sms > 0 && (sms < min_sms || (sms < need && sms * max_active_blocks_for(k) < need))) {
-            return false;
-        }
+        if (!fits_resident_grid(k, need, k_l2_nt, 0, sms)) return false;
         launch_dense(k, dim3(static_cast<unsigned>(need)), k_l2_nt, 0, 1, false, use_pdl, stream,
                      ma, mb, ga, ws_norm, counters);
         return true;
     };
-    if (try_b(std::integral_constant<int, 32>{}, 1)) return;
-    (void)try_b(std::integral_constant<int, 16>{}, 0);
+    return try_b(std::integral_constant<int, 32>{}) || try_b(std::integral_constant<int, 16>{});
 }
 
 template <int M, l2::Evict Evict, weights::DenseFormat Fmt>
-void launch_mix_pair_gates_m(int ns, int q, int sms, const MixKernelArgs& ma,
+bool launch_mix_pair_gates_m(int ns, int q, int sms, const MixKernelArgs& ma,
                              const MixKernelArgs& mb, const gate::Args& ga,
                              __nv_bfloat16* ws_norm, uint32_t* counters, bool use_pdl,
                              Stream stream) {
     if (q == 1) {
         if (ns == 2) {
-            launch_mix_pair_gates_impl<2, 1, M, Evict, Fmt>(sms, ma, mb, ga, ws_norm, counters,
-                                                            use_pdl, stream);
+            return launch_mix_pair_gates_impl<2, 1, M, Evict, Fmt>(sms, ma, mb, ga, ws_norm,
+                                                                   counters, use_pdl, stream);
         } else if (ns == 3) {
-            launch_mix_pair_gates_impl<3, 1, M, Evict, Fmt>(sms, ma, mb, ga, ws_norm, counters,
-                                                            use_pdl, stream);
+            return launch_mix_pair_gates_impl<3, 1, M, Evict, Fmt>(sms, ma, mb, ga, ws_norm,
+                                                                   counters, use_pdl, stream);
         } else {
             SEPPIA_CHECK(ns == 4, "dense::mix_pair_gates: invalid nblocks");
-            launch_mix_pair_gates_impl<4, 1, M, Evict, Fmt>(sms, ma, mb, ga, ws_norm, counters,
-                                                            use_pdl, stream);
+            return launch_mix_pair_gates_impl<4, 1, M, Evict, Fmt>(sms, ma, mb, ga, ws_norm,
+                                                                   counters, use_pdl, stream);
         }
     } else if (ns == 3) {
-        launch_mix_pair_gates_impl<3, 3, M, Evict, Fmt>(sms, ma, mb, ga, ws_norm, counters,
-                                                        use_pdl, stream);
+        return launch_mix_pair_gates_impl<3, 3, M, Evict, Fmt>(sms, ma, mb, ga, ws_norm, counters,
+                                                               use_pdl, stream);
     } else {
         SEPPIA_CHECK(ns == 4, "dense::mix_pair_gates: invalid nblocks");
-        launch_mix_pair_gates_impl<4, 3, M, Evict, Fmt>(sms, ma, mb, ga, ws_norm, counters,
-                                                        use_pdl, stream);
+        return launch_mix_pair_gates_impl<4, 3, M, Evict, Fmt>(sms, ma, mb, ga, ws_norm, counters,
+                                                               use_pdl, stream);
     }
 }
 
 template <int Ns, int M, bool HasCopies, l2::Evict Evict, weights::DenseFormat Fmt>
-void launch_mix_gate_router_impl(const MixKernelArgs& ma, const gate::Args& ga,
+bool launch_mix_gate_router_impl(int sms, const MixKernelArgs& ma, const gate::Args& ga,
                                  const RouterL2Args& rt, __nv_bfloat16* ws_norm, uint32_t* counters,
                                  bool use_pdl, Stream stream) {
     if constexpr (!(M == 1 && HasCopies)) {
-        launch_dense(mix_gate_router_kernel<Ns, M, HasCopies, Evict, Fmt>,
-                     dim3(static_cast<unsigned>(2 * M + 32)), k_l2_nt, 0, 1, false, use_pdl, stream,
+        const int need = 2 * M + 32;
+        auto k = mix_gate_router_kernel<Ns, M, HasCopies, Evict, Fmt>;
+        if (!fits_resident_grid(k, need, k_l2_nt, 0, sms)) return false;
+        launch_dense(k, dim3(static_cast<unsigned>(need)), k_l2_nt, 0, 1, false, use_pdl, stream,
                      ma, ga, rt, ws_norm, counters);
+        return true;
     } else {
         SEPPIA_CHECK(false, "dense::mix_gate_router: unsupported M=1 with copies");
+        return false;
     }
 }
 
 template <int M, l2::Evict Evict, weights::DenseFormat Fmt>
-void launch_mix_gate_router_m(int ns, const MixKernelArgs& ma, const gate::Args& ga,
+bool launch_mix_gate_router_m(int ns, int sms, const MixKernelArgs& ma, const gate::Args& ga,
                               const RouterL2Args& rt, __nv_bfloat16* ws_norm, uint32_t* counters,
                               bool use_pdl, Stream stream) {
     const bool has_copies = ma.copies[0].dst != nullptr || ma.copies[1].dst != nullptr;
+    bool launched = false;
     dispatch_bool(has_copies, [&](auto hc_c) {
         constexpr bool k_hc = decltype(hc_c)::value;
         if (ns == 3) {
-            launch_mix_gate_router_impl<3, M, k_hc, Evict, Fmt>(ma, ga, rt, ws_norm, counters,
-                                                                use_pdl, stream);
+            launched = launch_mix_gate_router_impl<3, M, k_hc, Evict, Fmt>(
+                sms, ma, ga, rt, ws_norm, counters, use_pdl, stream);
         } else {
             SEPPIA_CHECK(ns == 4, "dense::mix_gate_router: invalid nblocks");
-            launch_mix_gate_router_impl<4, M, k_hc, Evict, Fmt>(ma, ga, rt, ws_norm, counters,
-                                                                use_pdl, stream);
+            launched = launch_mix_gate_router_impl<4, M, k_hc, Evict, Fmt>(
+                sms, ma, ga, rt, ws_norm, counters, use_pdl, stream);
         }
     });
+    return launched;
 }
 
 template <int M, l2::Evict Evict, weights::DenseFormat Fmt>
-void launch_gates_l2_fused_impl(const gate::Args& a, int num_gates, int l2_b,
-                                uint32_t* counters, bool use_pdl, Stream stream) {
-    auto go = [&](auto b_c) {
+bool try_launch_gates_l2_fused_impl(const gate::Args& a, int num_gates, std::size_t scratch_bytes,
+                                    int sms, uint32_t* counters, bool use_pdl, Stream stream) {
+    auto try_b = [&](auto b_c) {
         constexpr int k_b = decltype(b_c)::value;
-        launch_dense(gates_l2_fused_kernel<k_b, M, Evict, Fmt>,
-                     dim3(static_cast<unsigned>(num_gates * k_b)), k_l2_nt, 0, 1, false, use_pdl,
-                     stream, a, counters);
+        const std::size_t ss_bytes =
+            static_cast<std::size_t>(num_gates) * static_cast<std::size_t>(k_b) * M * sizeof(float);
+        if (scratch_bytes < gates_down_bytes(M) + ss_bytes) return false;
+        const int need = num_gates * k_b;
+        auto k = gates_l2_fused_kernel<k_b, M, Evict, Fmt>;
+        if (!fits_resident_grid(k, need, k_l2_nt, 0, sms)) return false;
+        launch_dense(k, dim3(static_cast<unsigned>(need)), k_l2_nt, 0, 1, false, use_pdl, stream, a,
+                     counters);
+        return true;
     };
-    if (l2_b == 32) go(std::integral_constant<int, 32>{});
-    else go(std::integral_constant<int, 16>{});
+    return try_b(std::integral_constant<int, 32>{}) || try_b(std::integral_constant<int, 16>{});
 }
 
 }  // namespace
 
 namespace detail {
 
-void launch_gates_l2_fused(const Gates& args, int l2_b, bool use_pdl, bool use_l2, Stream stream) {
+bool try_launch_gates_l2_fused(const Gates& args, int sms, bool use_pdl, bool use_l2,
+                               Stream stream) {
+    if (args.workspace.counters == nullptr ||
+        args.workspace.counter_bytes < dense_counter_bytes()) {
+        return false;
+    }
     const gate::Args a = gate::make_args(args);
     uint32_t* counters = args.workspace.counters;
+    bool launched = false;
     dispatch_m(args.m, "dense::gates: m must be in 1..8", [&](auto mc) {
         l2::dispatch_evict(use_l2, [&](auto ev_c) {
             gate::dispatch_fmt(args.weight_format, [&](auto fmt_c) {
-                launch_gates_l2_fused_impl<decltype(mc)::value, decltype(ev_c)::value,
-                                           decltype(fmt_c)::value>(a, args.num_gates, l2_b,
-                                                                   counters, use_pdl, stream);
+                launched = try_launch_gates_l2_fused_impl<decltype(mc)::value, decltype(ev_c)::value,
+                                                          decltype(fmt_c)::value>(
+                    a, args.num_gates, args.workspace.scratch_bytes, sms, counters, use_pdl,
+                    stream);
             });
         });
     });
+    return launched;
 }
 
 }  // namespace detail
@@ -676,37 +669,39 @@ void mix_pair_gates(const Mix& primary, const Mix& msg, const Gates& gate_args,
         msg.nblocks == 1 && msg.queries_count == 4 &&
         primary.out_bf16 == nullptr && msg.out_bf16 == nullptr &&
         primary.out_f32 == gate_args.h && msg.out_f32 == gate_args.msg &&
-        facts.sms >= 2 * m + 48 &&
+        facts.sms > 0 &&
         gate_args.workspace.scratch != nullptr &&
         gate_args.workspace.scratch_bytes >= need_scratch &&
         gate_args.workspace.counters != nullptr &&
         gate_args.workspace.counter_bytes >= dense_counter_bytes();
 
-    if (!can_fuse) {
-        mix_pair(primary, msg, paths, stream);
-        gates(gate_args, facts, paths, stream);
-        return;
-    }
-
-    const MixKernelArgs ma = validate_mix_args(primary);
-    const MixKernelArgs mb = validate_mix_args(msg);
-    const gate::Args ga = gate::make_args(gate_args);
-    auto* ws_norm = reinterpret_cast<__nv_bfloat16*>(
-        static_cast<uint8_t*>(gate_args.workspace.scratch) + gates_down_bytes(m));
-    const bool use_pdl = (paths.pdl == gpu::PdlMode::on) && facts.has_pdl;
-    const bool use_l2 = (paths.l2_hints == gpu::L2HintMode::evict_first) && facts.has_l2_evict_first;
-    const int ns = primary.nblocks + 1;
-    uint32_t* counters = gate_args.workspace.counters;
-    dispatch_fast_m(m, [&](auto mc) {
-        l2::dispatch_evict(use_l2, [&](auto ev_c) {
-            gate::dispatch_fmt(gate_args.weight_format, [&](auto fmt_c) {
-                launch_mix_pair_gates_m<decltype(mc)::value, decltype(ev_c)::value,
-                                        decltype(fmt_c)::value>(
-                    ns, primary.queries_count, facts.sms, ma, mb, ga, ws_norm, counters, use_pdl,
-                    stream);
+    if (can_fuse) {
+        const MixKernelArgs ma = validate_mix_args(primary);
+        const MixKernelArgs mb = validate_mix_args(msg);
+        const gate::Args ga = gate::make_args(gate_args);
+        auto* ws_norm = reinterpret_cast<__nv_bfloat16*>(
+            static_cast<uint8_t*>(gate_args.workspace.scratch) + gates_down_bytes(m));
+        const bool use_pdl = (paths.pdl == gpu::PdlMode::on) && facts.has_pdl;
+        const bool use_l2 =
+            (paths.l2_hints == gpu::L2HintMode::evict_first) && facts.has_l2_evict_first;
+        const int ns = primary.nblocks + 1;
+        uint32_t* counters = gate_args.workspace.counters;
+        bool launched = false;
+        dispatch_fast_m(m, [&](auto mc) {
+            l2::dispatch_evict(use_l2, [&](auto ev_c) {
+                gate::dispatch_fmt(gate_args.weight_format, [&](auto fmt_c) {
+                    launched = launch_mix_pair_gates_m<decltype(mc)::value, decltype(ev_c)::value,
+                                                       decltype(fmt_c)::value>(
+                        ns, primary.queries_count, facts.sms, ma, mb, ga, ws_norm, counters,
+                        use_pdl, stream);
+                });
             });
         });
-    });
+        if (launched) return;
+    }
+
+    mix_pair(primary, msg, paths, stream);
+    gates(gate_args, facts, paths, stream);
 }
 
 void mix_gate_router(const Mix& mix_args, const Gates& gate_args, const Router& router_args,
@@ -724,38 +719,40 @@ void mix_gate_router(const Mix& mix_args, const Gates& gate_args, const Router& 
         mix_args.queries_count == 1 && (mix_args.nblocks == 2 || mix_args.nblocks == 3) &&
         mix_args.out_bf16 == nullptr && mix_args.out_f32 == gate_args.h &&
         gate_args.out_bf16 != nullptr && gate_args.out_bf16 == router_args.x_bf16 &&
-        facts.sms >= 2 * m + 32 &&
+        facts.sms > 0 &&
         gate_args.workspace.scratch != nullptr &&
         gate_args.workspace.scratch_bytes >= need_scratch &&
         gate_args.workspace.counters != nullptr &&
         gate_args.workspace.counter_bytes >= dense_counter_bytes();
 
-    if (!can_fuse) {
-        mix(mix_args, paths, stream);
-        gates(gate_args, facts, paths, stream);
-        router(router_args, facts, paths, stream);
-        return;
-    }
-
-    const MixKernelArgs ma = validate_mix_args(mix_args);
-    const gate::Args ga = gate::make_args(gate_args);
-    auto* ws_norm = reinterpret_cast<__nv_bfloat16*>(
-        static_cast<uint8_t*>(gate_args.workspace.scratch) + gates_down_bytes(m));
-    RouterL2Args rt = make_router_l2_args(router_args);
-    rt.ws_logits = ga.ws_down;
-    const bool use_pdl = (paths.pdl == gpu::PdlMode::on) && facts.has_pdl;
-    const bool use_l2 = (paths.l2_hints == gpu::L2HintMode::evict_first) && facts.has_l2_evict_first;
-    const int ns = mix_args.nblocks + 1;
-    uint32_t* counters = gate_args.workspace.counters;
-    dispatch_fast_m(m, [&](auto mc) {
-        l2::dispatch_evict(use_l2, [&](auto ev_c) {
-            gate::dispatch_fmt(gate_args.weight_format, [&](auto fmt_c) {
-                launch_mix_gate_router_m<decltype(mc)::value, decltype(ev_c)::value,
-                                         decltype(fmt_c)::value>(ns, ma, ga, rt, ws_norm, counters,
-                                                                 use_pdl, stream);
+    if (can_fuse) {
+        const MixKernelArgs ma = validate_mix_args(mix_args);
+        const gate::Args ga = gate::make_args(gate_args);
+        auto* ws_norm = reinterpret_cast<__nv_bfloat16*>(
+            static_cast<uint8_t*>(gate_args.workspace.scratch) + gates_down_bytes(m));
+        RouterL2Args rt = make_router_l2_args(router_args);
+        rt.ws_logits = ga.ws_down;
+        const bool use_pdl = (paths.pdl == gpu::PdlMode::on) && facts.has_pdl;
+        const bool use_l2 =
+            (paths.l2_hints == gpu::L2HintMode::evict_first) && facts.has_l2_evict_first;
+        const int ns = mix_args.nblocks + 1;
+        uint32_t* counters = gate_args.workspace.counters;
+        bool launched = false;
+        dispatch_fast_m(m, [&](auto mc) {
+            l2::dispatch_evict(use_l2, [&](auto ev_c) {
+                gate::dispatch_fmt(gate_args.weight_format, [&](auto fmt_c) {
+                    launched = launch_mix_gate_router_m<decltype(mc)::value, decltype(ev_c)::value,
+                                                        decltype(fmt_c)::value>(
+                        ns, facts.sms, ma, ga, rt, ws_norm, counters, use_pdl, stream);
+                });
             });
         });
-    });
+        if (launched) return;
+    }
+
+    mix(mix_args, paths, stream);
+    gates(gate_args, facts, paths, stream);
+    router(router_args, facts, paths, stream);
 }
 
 }  // namespace seppia::kernels::dense

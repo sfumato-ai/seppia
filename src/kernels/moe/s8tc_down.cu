@@ -133,8 +133,8 @@ __global__ void __launch_bounds__(
 moe_down_s8tc_persistent_kernel(const S8tcWorklist* __restrict__ wl,
                                 const uint32_t* __restrict__ inter_qs,
                                 const float2* __restrict__ inter_ds, const float* __restrict__ wts,
-                                const uint8_t* __restrict__ w, int hidden, int inter,
-                                float* __restrict__ part_f32) {
+                                const uint8_t* __restrict__ w, const float* __restrict__ wfactor,
+                                int hidden, int inter, float* __restrict__ part_f32) {
     static_assert(MaxBT == 1 || MaxBT == 2);
     static_assert(Warps == 4 || Warps == 8);
     constexpr std::size_t k_tile_bytes = moe_s8tc_tile_bytes(k_fmt);
@@ -142,6 +142,7 @@ moe_down_s8tc_persistent_kernel(const S8tcWorklist* __restrict__ wl,
 
     __shared__ int s_slot[MaxBT * 8];
     __shared__ float s_tw[MaxBT * 8];
+    __shared__ float s_wf;
 
     const int tile_cta = static_cast<int>(blockIdx.x);
     const int u = static_cast<int>(blockIdx.y);
@@ -160,6 +161,8 @@ moe_down_s8tc_persistent_kernel(const S8tcWorklist* __restrict__ wl,
     const int start = pdl_load_gpu_relaxed_i32(&wl->exp_start[u]);
 
     const int tid = static_cast<int>(threadIdx.x);
+    if (tid == 0) s_wf = expert_factor(wfactor, e);
+    __syncthreads();
     const int wid = tid >> 5;
     const int lane = tid & 31;
     const int gid = lane >> 2;
@@ -181,7 +184,7 @@ moe_down_s8tc_persistent_kernel(const S8tcWorklist* __restrict__ wl,
         if (tid < m_chunk) {
             const int sl = pdl_load_gpu_relaxed_i32(&wl->sorted_slot[start + chunk + tid]);
             s_slot[tid] = sl;
-            s_tw[tid] = pdl_load_gpu_relaxed_f32(wts + sl);
+            s_tw[tid] = pdl_load_gpu_relaxed_f32(wts + sl) * s_wf;
         }
         __syncthreads();
 
@@ -284,11 +287,11 @@ s8tc_down_reduce_kernel(const float* __restrict__ part_f32, const int32_t* __res
 template <ExpertFormat k_fmt, bool SplitU, bool SplitK, l2::Evict E>
 __global__ void __launch_bounds__(SplitK ? 512 : 256, SplitK ? 1 : 2)
 moe_down_s8tc_m1_kernel(const uint16_t* __restrict__ act_bf16, const int32_t* __restrict__ idx,
-                        const float* __restrict__ wts, const uint8_t* __restrict__ w, int hidden,
-                        int inter, int top_k, const float* __restrict__ conv_w,
-                        float* __restrict__ conv_state, float* __restrict__ out,
-                        float* __restrict__ conv_hist, float* __restrict__ split_partial,
-                        uint32_t* __restrict__ split_counters) {
+                        const float* __restrict__ wts, const uint8_t* __restrict__ w,
+                        const float* __restrict__ wfactor, int hidden, int inter, int top_k,
+                        const float* __restrict__ conv_w, float* __restrict__ conv_state,
+                        float* __restrict__ out, float* __restrict__ conv_hist,
+                        float* __restrict__ split_partial, uint32_t* __restrict__ split_counters) {
     static_assert(!(SplitK && SplitU));
     constexpr int k_warps = SplitK ? 16 : 8;
     constexpr std::size_t k_tile_bytes = moe_s8tc_tile_bytes(k_fmt);
@@ -381,8 +384,9 @@ moe_down_s8tc_m1_kernel(const uint16_t* __restrict__ act_bf16, const int32_t* __
 #pragma unroll
             for (int e_idx = 0; e_idx < 8; ++e_idx) {
                 if (e_idx < top_k && uexp[e_idx] >= 0) {
+                    const float wf = expert_factor(wfactor, uexp[e_idx]);
                     const float dot =
-                        __fadd_rn(wred[2 * e_idx][0][tid], wred[2 * e_idx + 1][0][tid]);
+                        __fadd_rn(wred[2 * e_idx][0][tid], wred[2 * e_idx + 1][0][tid]) * wf;
                     s = __fadd_rn(s, __fmul_rn(swts[e_idx], round_bf16(dot)));
                 }
             }
@@ -429,8 +433,9 @@ moe_down_s8tc_m1_kernel(const uint16_t* __restrict__ act_bf16, const int32_t* __
         s8tc_mma_strip<k_fmt, true, E>(w_e, 0, 1, n_sb, lane, gid, load_b, load_ds, acc);
         if (gth == 0) {
             const float wt = swts[u];
-            out_r0 = __fadd_rn(out_r0, __fmul_rn(wt, round_bf16(acc[0])));
-            out_r1 = __fadd_rn(out_r1, __fmul_rn(wt, round_bf16(acc[2])));
+            const float wf = expert_factor(wfactor, exp_id);
+            out_r0 = __fadd_rn(out_r0, __fmul_rn(wt, round_bf16(acc[0] * wf)));
+            out_r1 = __fadd_rn(out_r1, __fmul_rn(wt, round_bf16(acc[2] * wf)));
         }
         __syncwarp();
     }
@@ -452,8 +457,9 @@ __global__ void __launch_bounds__(128, 8)
 moe_down_shared_s8tc_kernel(const S8tcWorklist* __restrict__ wl,
                             const uint32_t* __restrict__ inter_qs,
                             const float2* __restrict__ inter_ds, const float* __restrict__ wts,
-                            const uint8_t* __restrict__ w, int m, int hidden, int inter,
-                            float* __restrict__ part_f32, const uint32_t* __restrict__ sh_inter_qs,
+                            const uint8_t* __restrict__ w, const float* __restrict__ wfactor, int m,
+                            int hidden, int inter, float* __restrict__ part_f32,
+                            const uint32_t* __restrict__ sh_inter_qs,
                             const float2* __restrict__ sh_inter_ds,
                             const uint8_t* __restrict__ sh_down_qs,
                             const uint16_t* __restrict__ sh_down_ds, int shared_inter,
@@ -565,7 +571,7 @@ moe_down_shared_s8tc_kernel(const S8tcWorklist* __restrict__ wl,
         if (tid < m_chunk) {
             const int sl = pdl_load_gpu_relaxed_i32(&wl->sorted_slot[start + chunk + tid]);
             s_slot[tid] = sl;
-            s_tw[tid] = pdl_load_gpu_relaxed_f32(wts + sl);
+            s_tw[tid] = pdl_load_gpu_relaxed_f32(wts + sl) * expert_factor(wfactor, e);
         }
         __syncthreads();
 
@@ -597,8 +603,9 @@ moe_down_shared_s8tc_kernel(const S8tcWorklist* __restrict__ wl,
 
 template <ExpertFormat k_fmt>
 void launch_down_s8tc_shared_fmt(const S8tcScratch& s, int m, const float* wts, const uint8_t* w,
-                                 const SharedExpert& shared, const LaunchPolicy& policy,
-                                 const Shape& shape, cudaStream_t stream) {
+                                 const float* wfactor, const SharedExpert& shared,
+                                 const LaunchPolicy& policy, const Shape& shape,
+                                 cudaStream_t stream) {
     const int max_active = std::min(m * shape.top_k, shape.experts);
     constexpr int k_warps = 4;
     constexpr int k_rows_per_cta = k_warps * 16;
@@ -610,7 +617,7 @@ void launch_down_s8tc_shared_fmt(const S8tcScratch& s, int m, const float* wts, 
     dispatch_evict(policy.l2_evict_first, [&](auto evict_c) {
         constexpr l2::Evict k_ev = std::decay_t<decltype(evict_c)>::value;
         CUDA_CHECK(pdl_launch(moe_down_shared_s8tc_kernel<k_fmt, k_ev>, grid, dim3(k_warps * 32), 0,
-                              stream, policy.pdl, s.wl, s.inter_qs, s.inter_ds, wts, w, m,
+                              stream, policy.pdl, s.wl, s.inter_qs, s.inter_ds, wts, w, wfactor, m,
                               shape.hidden, shape.inter, s.part_f32, s.sh_inter_qs, s.sh_inter_ds,
                               sh_down_qs, sh_down_ds, shared.inter(), sh_out_bf16));
     });
@@ -618,8 +625,8 @@ void launch_down_s8tc_shared_fmt(const S8tcScratch& s, int m, const float* wts, 
 
 template <ExpertFormat k_fmt>
 void launch_down_s8tc_slots_fmt(const S8tcScratch& s, int m, const float* wts, const uint8_t* w,
-                                const LaunchPolicy& policy, const Shape& shape,
-                                cudaStream_t stream) {
+                                const float* wfactor, const LaunchPolicy& policy,
+                                const Shape& shape, cudaStream_t stream) {
     const int max_active = std::min(m * shape.top_k, shape.experts);
     constexpr int k_warps = 4;
     constexpr int k_rows_per_cta = k_warps * 16;
@@ -630,11 +637,13 @@ void launch_down_s8tc_slots_fmt(const S8tcScratch& s, int m, const float* wts, c
         if (m > 8) {
             CUDA_CHECK(pdl_launch(moe_down_s8tc_persistent_kernel<k_fmt, 2, k_warps, k_ev>, grid,
                                   dim3(k_warps * 32), 0, stream, policy.pdl, s.wl, s.inter_qs,
-                                  s.inter_ds, wts, w, shape.hidden, shape.inter, s.part_f32));
+                                  s.inter_ds, wts, w, wfactor, shape.hidden, shape.inter,
+                                  s.part_f32));
         } else {
             CUDA_CHECK(pdl_launch(moe_down_s8tc_persistent_kernel<k_fmt, 1, k_warps, k_ev>, grid,
                                   dim3(k_warps * 32), 0, stream, policy.pdl, s.wl, s.inter_qs,
-                                  s.inter_ds, wts, w, shape.hidden, shape.inter, s.part_f32));
+                                  s.inter_ds, wts, w, wfactor, shape.hidden, shape.inter,
+                                  s.part_f32));
         }
     });
 }
@@ -656,10 +665,11 @@ void launch_down_reduce(const float* part_f32, const int32_t* idx, int m, const 
 
 template <ExpertFormat k_fmt>
 void launch_down_s8tc_fmt(const uint16_t* act_bf16, int m, const int32_t* idx, const float* wts,
-                          const uint8_t* w, const float* conv_w, float* conv_state, float* out_f32,
-                          float* conv_hist_f32, const uint64_t* active_tree_mask,
-                          const Workspace& ws, const LaunchPolicy& policy, bool use_tree,
-                          const Shape& shape, cudaStream_t stream) {
+                          const uint8_t* w, const float* wfactor, const float* conv_w,
+                          float* conv_state, float* out_f32, float* conv_hist_f32,
+                          const uint64_t* active_tree_mask, const Workspace& ws,
+                          const LaunchPolicy& policy, bool use_tree, const Shape& shape,
+                          cudaStream_t stream) {
     if (m == 1) {
         const int n_tiles = down_tiles(shape.hidden);
         const std::size_t split_u_bytes = decode_split_u_bytes(shape.hidden);
@@ -676,14 +686,14 @@ void launch_down_s8tc_fmt(const uint16_t* act_bf16, int m, const int32_t* idx, c
                 constexpr auto k_fn = moe_down_s8tc_m1_kernel<k_fmt, true, false, k_ev>;
                 if (dyn_smem > 0) set_dynamic_smem_once(k_fn, dyn_smem, true);
                 CUDA_CHECK(pdl_launch(k_fn, dim3(static_cast<unsigned>(n_tiles), 2u), dim3(256),
-                                      dyn_smem, stream, policy.pdl, act_bf16, idx, wts, w,
+                                      dyn_smem, stream, policy.pdl, act_bf16, idx, wts, w, wfactor,
                                       shape.hidden, shape.inter, shape.top_k, conv_w, conv_state,
                                       out_f32, conv_hist_f32, split_p, ws.counters));
             } else {
                 constexpr auto k_fn = moe_down_s8tc_m1_kernel<k_fmt, false, false, k_ev>;
                 if (dyn_smem > 0) set_dynamic_smem_once(k_fn, dyn_smem, true);
                 CUDA_CHECK(pdl_launch(k_fn, dim3(static_cast<unsigned>(n_tiles), 1u), dim3(256),
-                                      dyn_smem, stream, policy.pdl, act_bf16, idx, wts, w,
+                                      dyn_smem, stream, policy.pdl, act_bf16, idx, wts, w, wfactor,
                                       shape.hidden, shape.inter, shape.top_k, conv_w, conv_state,
                                       out_f32, conv_hist_f32, split_p, ws.counters));
             }
@@ -697,7 +707,7 @@ void launch_down_s8tc_fmt(const uint16_t* act_bf16, int m, const int32_t* idx, c
     CUDA_CHECK(pdl_launch(s8tc_prep_down_kernel, dim3(qgrid), dim3(256), 0, stream, policy.pdl,
                           act_bf16, idx, m, shape.inter, shape.top_k, s.inter_qs, s.inter_ds,
                           s.wl));
-    launch_down_s8tc_slots_fmt<k_fmt>(s, m, wts, w, policy, shape, stream);
+    launch_down_s8tc_slots_fmt<k_fmt>(s, m, wts, w, wfactor, policy, shape, stream);
     launch_down_reduce(s.part_f32, idx, m, conv_w, conv_state, out_f32, conv_hist_f32,
                        active_tree_mask, policy, use_tree, shape, stream);
 }
@@ -775,9 +785,10 @@ const float* up_down_s8tc_slots(const uint16_t* x_bf16, int m, const int32_t* id
     dispatch_moe_s8tc_fmt(expert.w2_format, [&](auto fmt_tag) {
         constexpr auto fmt = std::decay_t<decltype(fmt_tag)>::value;
         if (shared != nullptr) {
-            launch_down_s8tc_shared_fmt<fmt>(s, m, wts, w2, *shared, policy, shape, stream);
+            launch_down_s8tc_shared_fmt<fmt>(s, m, wts, w2, expert.w2_factor, *shared, policy,
+                                             shape, stream);
         } else {
-            launch_down_s8tc_slots_fmt<fmt>(s, m, wts, w2, policy, shape, stream);
+            launch_down_s8tc_slots_fmt<fmt>(s, m, wts, w2, expert.w2_factor, policy, shape, stream);
         }
     });
     return s.part_f32;
@@ -825,8 +836,8 @@ void down_s8tc(const uint16_t* act_bf16, int m, const int32_t* idx, const float*
     const uint64_t* active_tree = use_tree ? tree_mask : nullptr;
     dispatch_moe_s8tc_fmt(expert.w2_format, [&](auto fmt_tag) {
         launch_down_s8tc_fmt<std::decay_t<decltype(fmt_tag)>::value>(
-            act_bf16, m, idx, wts, w, conv_w, conv_state, out_f32, conv_hist_f32, active_tree, ws,
-            policy, use_tree, shape, stream);
+            act_bf16, m, idx, wts, w, expert.w2_factor, conv_w, conv_state, out_f32, conv_hist_f32,
+            active_tree, ws, policy, use_tree, shape, stream);
     });
 }
 

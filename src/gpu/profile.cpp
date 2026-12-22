@@ -275,9 +275,29 @@ Profile pick(const Facts& facts, Preset preset, const Overrides& overrides, cons
         p = build_preset(facts, preset, sup, model);
     }
 
-    if (overrides.dense) p.precision.dense = *overrides.dense;
-    if (overrides.kv) p.precision.kv = *overrides.kv;
-    if (overrides.vision) p.precision.vision = *overrides.vision;
+    if (overrides.dense) {
+        if (!is_supported(*overrides.dense, facts)) {
+            throw std::invalid_argument("gpu::pick: unsupported dense format '" +
+                                        std::string(weights::name_of(*overrides.dense)) + "'");
+        }
+        p.precision.dense = *overrides.dense;
+    } else if (overrides.dense_repack == DenseRepackMode::native) {
+        p.precision.dense = weights::DenseFormat::bf16;
+    }
+    if (overrides.kv) {
+        if (!is_supported(*overrides.kv, facts)) {
+            throw std::invalid_argument("gpu::pick: unsupported KV format '" +
+                                        std::string(kv::name_of(*overrides.kv)) + "'");
+        }
+        p.precision.kv = *overrides.kv;
+    }
+    if (overrides.vision) {
+        if (!is_supported(*overrides.vision, facts)) {
+            throw std::invalid_argument("gpu::pick: unsupported vision format '" +
+                                        std::string(name_of(*overrides.vision)) + "'");
+        }
+        p.precision.vision = *overrides.vision;
+    }
     if (overrides.exl3_dense) {
         p.precision.exl3_dense = *overrides.exl3_dense;
     }

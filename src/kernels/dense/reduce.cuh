@@ -19,6 +19,36 @@
 
 namespace seppia::kernels::dense::detail {
 
+inline int max_active_blocks_per_sm(const void* kernel, int block_threads,
+                                    std::size_t smem_bytes) {
+    if (kernel == nullptr || block_threads <= 0) return 0;
+    if (smem_bytes > 0) {
+        if (cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                 static_cast<int>(smem_bytes)) != cudaSuccess) {
+            (void)cudaGetLastError();
+            return 0;
+        }
+    }
+    int active = 0;
+    if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(&active, kernel, block_threads, smem_bytes) !=
+        cudaSuccess) {
+        (void)cudaGetLastError();
+        return 0;
+    }
+    return active > 0 ? active : 0;
+}
+
+template <class Kernel>
+inline bool fits_resident_grid(Kernel* kernel, int grid_blocks, int block_threads,
+                               std::size_t smem_bytes, int sms) {
+    if (sms <= 0 || grid_blocks <= 0) return false;
+    const int bpsm =
+        max_active_blocks_per_sm(reinterpret_cast<const void*>(kernel), block_threads, smem_bytes);
+    return bpsm > 0 &&
+           static_cast<std::int64_t>(bpsm) * static_cast<std::int64_t>(sms) >=
+               static_cast<std::int64_t>(grid_blocks);
+}
+
 inline constexpr int k_h = 2304;
 inline constexpr float k_eps = 1e-6f;
 inline constexpr int k_cl = 16;
