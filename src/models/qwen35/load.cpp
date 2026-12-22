@@ -1374,24 +1374,13 @@ class WeightLoader {
                     host_stage_.flush(uploader_, stream_);
                 }
             } else if (t.storage == weights::Storage::nvfp4_ggml) {
-                SEPPIA_CHECK((cols % model::k_nvfp4_ggml_block_elems) == 0,
-                             "qwen35 load: nvfp4_ggml LoRA target needs cols % 64 == 0: " + nm);
-                const std::size_t code_a = math::align_up(elems / 2u, std::size_t{256});
-                const std::size_t sc_a = math::align_up(elems / 16u, std::size_t{256});
-                auto* raw_base = static_cast<std::byte*>(
-                    acquire_stage(lora_raw_stage_, code_a + sc_a, k_quant_stage_cap_bytes,
-                                  temp_raw));
-                std::size_t off = 0;
-                const model::TensorUploadPart part{&t, rows};
-                const weights::Dense src = model::upload_gguf_nvfp4_dense_parts(
-                    bundle_, std::span<const model::TensorUploadPart>(&part, 1), rows, cols,
-                    [&](std::size_t bytes) -> void* {
-                        void* p = raw_base + off;
-                        off += math::align_up(bytes, std::size_t{256});
-                        return p;
+                model::dequant_gguf_nvfp4_rows_to_bf16(
+                    bundle_, t, 0, rows, cols,
+                    [&](std::size_t bytes) {
+                        return acquire_stage(lora_raw_stage_, bytes, k_quant_stage_cap_bytes,
+                                             temp_raw);
                     },
-                    uploader_, stream_, nvfp4_raw_);
-                kernels::dense::dequant_rows(src, wbf_ptr, stream_);
+                    wbf_ptr, uploader_, stream_, nvfp4_raw_);
             } else {
                 const auto fmt = model::storage_to_dense(t.storage);
                 SEPPIA_CHECK(fmt.has_value(), "qwen35 load: unsupported LoRA base format for " + nm);

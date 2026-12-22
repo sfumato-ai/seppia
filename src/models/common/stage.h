@@ -168,6 +168,12 @@ weights::Dense upload_gguf_nvfp4_dense(const checkpoint::Bundle& bundle,
                                        cuda::Heap& heap, cuda::Uploader& uploader, Stream stream,
                                        std::vector<std::byte>& raw_scratch, int copy_rows = -1);
 
+void dequant_gguf_nvfp4_rows_to_bf16(const checkpoint::Bundle& bundle,
+                                     const checkpoint::TensorInfo& tensor, int first_row, int rows,
+                                     int cols, const std::function<void*(std::size_t)>& alloc_stage,
+                                     void* dst_bf16, cuda::Uploader& uploader, Stream stream,
+                                     std::vector<std::byte>& raw_scratch);
+
 struct GgufNvfp4SeparateGateUpOut {
     const void* w13 = nullptr;
     const void* w13_scale = nullptr;

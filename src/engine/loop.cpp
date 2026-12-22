@@ -1969,8 +1969,7 @@ void Loop::finish_active(std::size_t idx, FinishReason reason, bool allow_seal) 
     }
     const int kv_tokens = std::min(ar->kv_synced_tokens, static_cast<int>(ar->all_tokens.size()));
     const bool keep_idle_slot0 = allow_seal && ar->req->cache_parkable && ar->req->cache_prompt &&
-                                 ar->slot_id == 0 &&
-                                 active_.empty() &&
+                                 ar->slot_id == 0 && active_.empty() &&
                                  cfg_.cache_isolation != tier::CacheIsolation::off &&
                                  ar->req->max_new_tokens > 0 && kv_tokens > 0;
     if (keep_idle_slot0) {

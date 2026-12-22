@@ -599,6 +599,21 @@ void test_gguf_nvfp4_dense_and_separate_experts_gpu_parity(const GpuContext& gpu
     }
     run_linear_parity(gpu, rng, "gguf_nvfp4_q", wq, q_ref, 3.0e-2);
 
+    constexpr int k_slice_first = 16;
+    constexpr int k_slice_rows = 32;
+    DeviceArray<uint16_t> d_dq_slice(sz(k_slice_rows, k_cols));
+    model::dequant_gguf_nvfp4_rows_to_bf16(
+        bundle, bundle.require("blk.0.attn_q.weight"), k_slice_first, k_slice_rows, k_cols,
+        [&](std::size_t bytes) { return heap.alloc(bytes, 256); }, d_dq_slice.get(), uploader,
+        gpu.stream.get(), raw_scratch);
+    gpu.sync();
+    const auto got_dq_u16 = d_dq_slice.download();
+    std::vector<float> got_dq_f32(got_dq_u16.size());
+    for (std::size_t i = 0; i < got_dq_u16.size(); ++i) got_dq_f32[i] = bf16_to_f32(got_dq_u16[i]);
+    const std::vector<double> dq_ref(q_ref.begin() + static_cast<std::ptrdiff_t>(sz(k_slice_first, k_cols)),
+                                     q_ref.begin() + static_cast<std::ptrdiff_t>(sz(k_slice_first + k_slice_rows, k_cols)));
+    SEPPIA_TEST_CHECK(rel_l2(got_dq_f32, dq_ref) <= 1.0e-2 && cosine(got_dq_f32, dq_ref) >= 0.9999);
+
     const std::array<model::TensorUploadPart, 2> kv_parts = {{
         {&bundle.require("blk.0.attn_k.weight"), k_part_rows},
         {&bundle.require("blk.0.attn_v.weight"), k_part_rows},

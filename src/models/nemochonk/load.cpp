@@ -1721,10 +1721,9 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
     auto init_spilled_expert_cache =
         [&](LayerWeights& lw, weights::Expert& exp, std::size_t w1_stride, std::size_t w2_stride,
             int layer_slots, int fetch_scratch_slots,
-            const std::function<void(std::byte*, std::byte*)>& fill_host,
+            const std::function<void(std::byte*, std::byte*, std::byte*, std::byte*)>& fill_host,
             bool force_gpu_cache = false, std::size_t w1_sc_stride = 0,
-            std::size_t w2_sc_stride = 0,
-            const std::function<void(std::byte*, std::byte*)>& fill_host_scales = {}) {
+            std::size_t w2_sc_stride = 0) {
             const bool layer_use_hybrid = use_hybrid_spill && !force_gpu_cache;
             const std::size_t w1_total = w1_stride * static_cast<std::size_t>(m.experts);
             const std::size_t w2_total = w2_stride * static_cast<std::size_t>(m.experts);
@@ -1782,26 +1781,23 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
             cuda::PinnedHost w2_buf = alloc_spilled_buf(w2_total, "w2", is_unpinned, dev_w2);
             auto* h_w1 = static_cast<std::byte*>(w1_buf.data());
             auto* h_w2 = static_cast<std::byte*>(w2_buf.data());
-            fill_host(h_w1, h_w2);
+            std::byte* h_w1_sc = nullptr;
+            std::byte* h_w2_sc = nullptr;
             w->moe_pinned.push_back(std::move(w1_buf));
             w->moe_pinned.push_back(std::move(w2_buf));
-            if (w1_sc_total > 0 || w2_sc_total > 0) {
-                std::byte* h_w1_sc = nullptr;
-                std::byte* h_w2_sc = nullptr;
-                if (w1_sc_total > 0) {
-                    cuda::PinnedHost s1_buf =
-                        alloc_spilled_buf(w1_sc_total, "w1_scale", is_unpinned, dev_w1_sc);
-                    h_w1_sc = static_cast<std::byte*>(s1_buf.data());
-                    w->moe_pinned.push_back(std::move(s1_buf));
-                }
-                if (w2_sc_total > 0) {
-                    cuda::PinnedHost s2_buf =
-                        alloc_spilled_buf(w2_sc_total, "w2_scale", is_unpinned, dev_w2_sc);
-                    h_w2_sc = static_cast<std::byte*>(s2_buf.data());
-                    w->moe_pinned.push_back(std::move(s2_buf));
-                }
-                if (fill_host_scales) fill_host_scales(h_w1_sc, h_w2_sc);
+            if (w1_sc_total > 0) {
+                cuda::PinnedHost s1_buf =
+                    alloc_spilled_buf(w1_sc_total, "w1_scale", is_unpinned, dev_w1_sc);
+                h_w1_sc = static_cast<std::byte*>(s1_buf.data());
+                w->moe_pinned.push_back(std::move(s1_buf));
             }
+            if (w2_sc_total > 0) {
+                cuda::PinnedHost s2_buf =
+                    alloc_spilled_buf(w2_sc_total, "w2_scale", is_unpinned, dev_w2_sc);
+                h_w2_sc = static_cast<std::byte*>(s2_buf.data());
+                w->moe_pinned.push_back(std::move(s2_buf));
+            }
+            fill_host(h_w1, h_w2, h_w1_sc, h_w2_sc);
             w->moe_host_layers++;
             w->moe_host_bytes += host_bytes;
 
@@ -2086,191 +2082,127 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
                              "nemochonk::load: missing GGUF expert tensors");
                 const bool up_nvfp4 = up_ti->storage == weights::Storage::nvfp4_ggml;
                 const bool dn_nvfp4 = dn_ti->storage == weights::Storage::nvfp4_ggml;
-                if (up_nvfp4 || dn_nvfp4) {
-                    const auto ef1 = up_nvfp4 ? std::optional<weights::ExpertFormat>{weights::ExpertFormat::nvfp4}
-                                              : model::storage_to_expert(up_ti->storage);
-                    const auto ef2 = dn_nvfp4 ? std::optional<weights::ExpertFormat>{weights::ExpertFormat::nvfp4}
-                                              : model::storage_to_expert(dn_ti->storage);
-                    SEPPIA_CHECK(ef1.has_value() && ef2.has_value(),
-                                 "nemochonk::load: unsupported GGUF expert format");
-                    exp.w13_format = *ef1;
-                    exp.w2_format = *ef2;
-                    exp.gate_up = kernels::GateUpLayout::nongated;
+                const auto ef1 =
+                    up_nvfp4 ? std::optional<weights::ExpertFormat>{weights::ExpertFormat::nvfp4}
+                             : model::storage_to_expert(up_ti->storage);
+                const auto ef2 =
+                    dn_nvfp4 ? std::optional<weights::ExpertFormat>{weights::ExpertFormat::nvfp4}
+                             : model::storage_to_expert(dn_ti->storage);
+                SEPPIA_CHECK(ef1.has_value() && ef2.has_value(),
+                             "nemochonk::load: unsupported GGUF expert format");
+                exp.w13_format = *ef1;
+                exp.w2_format = *ef2;
 
-                    if (up_nvfp4) {
-                        const std::vector<float> f1 =
-                            model::read_gguf_nvfp4_expert_scales(bundle, up_ti->name, m.experts);
-                        exp.w13_factor = upload_f32_vec(w->heap, f1, stream);
-                    }
-                    if (dn_nvfp4) {
-                        const std::vector<float> f2 =
-                            model::read_gguf_nvfp4_expert_scales(bundle, dn_ti->name, m.experts);
-                        exp.w2_factor = upload_f32_vec(w->heap, f2, stream);
-                    }
+                if (up_nvfp4) {
+                    exp.w13_factor = upload_f32_vec(
+                        w->heap,
+                        model::read_gguf_nvfp4_expert_scales(bundle, up_ti->name, m.experts),
+                        stream);
+                }
+                if (dn_nvfp4) {
+                    exp.w2_factor = upload_f32_vec(
+                        w->heap,
+                        model::read_gguf_nvfp4_expert_scales(bundle, dn_ti->name, m.experts),
+                        stream);
+                }
 
-                    const std::size_t w1_stride =
-                        up_nvfp4
-                            ? (static_cast<std::size_t>(arch.moe_inter_size) *
-                               static_cast<std::size_t>(arch.moe_latent_dim / 2))
-                            : (up_ti->bytes / static_cast<std::size_t>(m.experts));
-                    const std::size_t w2_stride =
-                        dn_nvfp4
-                            ? (static_cast<std::size_t>(arch.moe_latent_dim) *
-                               static_cast<std::size_t>(arch.moe_inter_size / 2))
-                            : (dn_ti->bytes / static_cast<std::size_t>(m.experts));
-                    const std::size_t w1_sc_stride =
-                        up_nvfp4 ? (static_cast<std::size_t>(arch.moe_inter_size) *
-                                    static_cast<std::size_t>(arch.moe_latent_dim / 16))
-                                 : std::size_t{0};
-                    const std::size_t w2_sc_stride =
-                        dn_nvfp4 ? (static_cast<std::size_t>(arch.moe_latent_dim) *
-                                    static_cast<std::size_t>(arch.moe_inter_size / 16))
-                                 : std::size_t{0};
+                const std::size_t w1_stride =
+                    up_nvfp4 ? (static_cast<std::size_t>(arch.moe_inter_size) *
+                                static_cast<std::size_t>(arch.moe_latent_dim / 2))
+                             : (up_ti->bytes / static_cast<std::size_t>(m.experts));
+                const std::size_t w2_stride =
+                    dn_nvfp4 ? (static_cast<std::size_t>(arch.moe_latent_dim) *
+                                static_cast<std::size_t>(arch.moe_inter_size / 2))
+                             : (dn_ti->bytes / static_cast<std::size_t>(m.experts));
+                const std::size_t w1_sc_stride =
+                    up_nvfp4 ? (static_cast<std::size_t>(arch.moe_inter_size) *
+                                static_cast<std::size_t>(arch.moe_latent_dim / 16))
+                             : std::size_t{0};
+                const std::size_t w2_sc_stride =
+                    dn_nvfp4 ? (static_cast<std::size_t>(arch.moe_latent_dim) *
+                                static_cast<std::size_t>(arch.moe_inter_size / 16))
+                             : std::size_t{0};
 
-                    const std::size_t moe_idx = static_cast<std::size_t>(bs.moe_index);
-                    const bool layer_elastic = is_layer_elastic_full(b);
-                    const bool layer_spilled =
-                        spill_experts && spill_plan.layer_vram_slots[moe_idx] < m.experts;
-                    std::vector<std::byte> raw_tmp;
-                    if (!layer_spilled && !layer_elastic) {
-                        if (up_nvfp4) {
-                            const void* raw_p =
-                                model::read_cold_tensor(*up_ti, raw_tmp, ctx.uploader);
-                            std::vector<uint8_t> codes(w1_stride * static_cast<std::size_t>(m.experts));
-                            std::vector<uint8_t> scales(
-                                w1_sc_stride * static_cast<std::size_t>(m.experts));
-                            model::reorder_nvfp4_down_experts(raw_p, m.experts, arch.moe_inter_size,
-                                                              arch.moe_latent_dim, codes.data(),
-                                                              scales.data());
-                            model::upload_pair(codes.data(), codes.size(), scales.data(),
-                                               scales.size(), w->heap, ctx.uploader, stream,
-                                               exp.w13, exp.w13_scale);
-                        } else {
-                            void* w1_dev = w->heap.alloc(up_ti->bytes, model::k_align_bytes);
-                            stream_tensor_to_dev(bundle, *up_ti, w1_dev, ctx.uploader, stream);
-                            exp.w13 = w1_dev;
+                const std::size_t moe_idx = static_cast<std::size_t>(bs.moe_index);
+                const bool layer_elastic = is_layer_elastic_full(b);
+                const bool layer_spilled =
+                    spill_experts && spill_plan.layer_vram_slots[moe_idx] < m.experts;
+                std::vector<std::byte> raw_tmp;
+                if (!layer_spilled && !layer_elastic) {
+                    auto upload_resident = [&](const checkpoint::TensorInfo& ti, bool is_nvfp4,
+                                               int rows, int cols, std::size_t stride,
+                                               std::size_t sc_stride, const void*& out_w,
+                                               const void*& out_sc) {
+                        if (!is_nvfp4) {
+                            void* dev = w->heap.alloc(ti.bytes, model::k_align_bytes);
+                            stream_tensor_to_dev(bundle, ti, dev, ctx.uploader, stream);
+                            out_w = dev;
+                            return;
                         }
-                        if (dn_nvfp4) {
-                            const void* raw_p =
-                                model::read_cold_tensor(*dn_ti, raw_tmp, ctx.uploader);
-                            std::vector<uint8_t> codes(w2_stride * static_cast<std::size_t>(m.experts));
-                            std::vector<uint8_t> scales(
-                                w2_sc_stride * static_cast<std::size_t>(m.experts));
-                            model::reorder_nvfp4_down_experts(raw_p, m.experts, arch.moe_latent_dim,
-                                                              arch.moe_inter_size, codes.data(),
-                                                              scales.data());
-                            model::upload_pair(codes.data(), codes.size(), scales.data(),
-                                               scales.size(), w->heap, ctx.uploader, stream, exp.w2,
-                                               exp.w2_scale);
-                        } else {
-                            void* w2_dev = w->heap.alloc(dn_ti->bytes, model::k_align_bytes);
-                            stream_tensor_to_dev(bundle, *dn_ti, w2_dev, ctx.uploader, stream);
-                            exp.w2 = w2_dev;
-                            if (exp.w2_format == weights::ExpertFormat::mxfp4 &&
-                                (arch.moe_latent_dim % 128) == 0 &&
-                                (arch.moe_inter_size % 32) == 0) {
-                                kernels::moe::repack_mxfp4_col_g32_inplace(
-                                    w2_dev, m.experts, arch.moe_latent_dim, arch.moe_inter_size,
-                                    stream);
-                                exp.w2_layout = weights::ExpertLayout::mxfp4_col_g32;
-                            }
-                        }
-                    } else if (!up_nvfp4 && !dn_nvfp4 && !layer_elastic && use_file_mmap_spill &&
-                               up_ti->data != nullptr && dn_ti->data != nullptr) {
-                        exp.w2_layout = resolve_spilled_mxfp4_w2_layout(
-                            true, true, exp.w2_format, arch.moe_latent_dim, arch.moe_inter_size,
-                            noted_gguf_mmap_row_major_w2);
-                        register_hybrid_mmap_layer(lw, exp, up_ti->mapped, up_ti->data, w1_stride,
-                                                   dn_ti->mapped, dn_ti->data, w2_stride,
-                                                   spill_plan.layer_vram_slots[moe_idx]);
-                    } else {
-                        const bool repack_w2_col =
-                            !dn_nvfp4 && (use_hybrid_spill || layer_elastic) &&
-                            resolve_spilled_mxfp4_w2_layout(true, false, exp.w2_format,
-                                                            arch.moe_latent_dim,
-                                                            arch.moe_inter_size,
-                                                            noted_gguf_mmap_row_major_w2) ==
-                                weights::ExpertLayout::mxfp4_col_g32;
-                        if (repack_w2_col) exp.w2_layout = weights::ExpertLayout::mxfp4_col_g32;
-                        std::byte* captured_w1 = nullptr;
-                        std::byte* captured_w2 = nullptr;
-                        init_spilled_expert_cache(
-                            lw, exp, w1_stride, w2_stride,
-                            layer_elastic ? m.experts : spill_plan.layer_vram_slots[moe_idx],
-                            layer_elastic ? 0 : spill_plan.layer_fetch_scratch_slots[moe_idx],
-                            [&](std::byte* h_w1, std::byte* h_w2) {
-                                captured_w1 = h_w1;
-                                captured_w2 = h_w2;
-                                if (!up_nvfp4) bundle.read_bytes(up_ti->name, h_w1, up_ti->bytes);
-                                if (!dn_nvfp4) bundle.read_bytes(dn_ti->name, h_w2, dn_ti->bytes);
-                                if (repack_w2_col) {
-                                    repack_mxfp4_experts_col_g32_inplace(
-                                        reinterpret_cast<uint8_t*>(h_w2), m.experts,
-                                        arch.moe_latent_dim, arch.moe_inter_size, repack_threads);
-                                }
-                            },
-                            true, w1_sc_stride, w2_sc_stride,
-                            [&](std::byte* h_w1_sc, std::byte* h_w2_sc) {
-                                if (up_nvfp4) {
-                                    const void* raw_p =
-                                        model::read_cold_tensor(*up_ti, raw_tmp, ctx.uploader);
-                                    model::reorder_nvfp4_down_experts(
-                                        raw_p, m.experts, arch.moe_inter_size, arch.moe_latent_dim,
-                                        reinterpret_cast<uint8_t*>(captured_w1),
-                                        reinterpret_cast<uint8_t*>(h_w1_sc));
-                                }
-                                if (dn_nvfp4) {
-                                    const void* raw_p =
-                                        model::read_cold_tensor(*dn_ti, raw_tmp, ctx.uploader);
-                                    model::reorder_nvfp4_down_experts(
-                                        raw_p, m.experts, arch.moe_latent_dim, arch.moe_inter_size,
-                                        reinterpret_cast<uint8_t*>(captured_w2),
-                                        reinterpret_cast<uint8_t*>(h_w2_sc));
-                                }
-                            });
+                        const void* raw_p = model::read_cold_tensor(ti, raw_tmp, ctx.uploader);
+                        std::vector<uint8_t> codes(stride * static_cast<std::size_t>(m.experts));
+                        std::vector<uint8_t> scales(sc_stride *
+                                                    static_cast<std::size_t>(m.experts));
+                        model::reorder_nvfp4_down_experts(raw_p, m.experts, rows, cols,
+                                                          codes.data(), scales.data());
+                        model::upload_pair(codes.data(), codes.size(), scales.data(), scales.size(),
+                                           w->heap, ctx.uploader, stream, out_w, out_sc);
+                    };
+                    upload_resident(*up_ti, up_nvfp4, arch.moe_inter_size, arch.moe_latent_dim,
+                                    w1_stride, w1_sc_stride, exp.w13, exp.w13_scale);
+                    upload_resident(*dn_ti, dn_nvfp4, arch.moe_latent_dim, arch.moe_inter_size,
+                                    w2_stride, w2_sc_stride, exp.w2, exp.w2_scale);
+                    if (!dn_nvfp4 && exp.w2_format == weights::ExpertFormat::mxfp4 &&
+                        (arch.moe_latent_dim % 128) == 0 && (arch.moe_inter_size % 32) == 0) {
+                        kernels::moe::repack_mxfp4_col_g32_inplace(
+                            const_cast<void*>(exp.w2), m.experts, arch.moe_latent_dim,
+                            arch.moe_inter_size, stream);
+                        exp.w2_layout = weights::ExpertLayout::mxfp4_col_g32;
                     }
+                } else if (!up_nvfp4 && !dn_nvfp4 && !layer_elastic && use_file_mmap_spill &&
+                           up_ti->data != nullptr && dn_ti->data != nullptr) {
+                    exp.w2_layout = resolve_spilled_mxfp4_w2_layout(
+                        true, true, exp.w2_format, arch.moe_latent_dim, arch.moe_inter_size,
+                        noted_gguf_mmap_row_major_w2);
+                    register_hybrid_mmap_layer(lw, exp, up_ti->mapped, up_ti->data, w1_stride,
+                                               dn_ti->mapped, dn_ti->data, w2_stride,
+                                               spill_plan.layer_vram_slots[moe_idx]);
                 } else {
-                    const auto ef1 = model::storage_to_expert(up_ti->storage);
-                    const auto ef2 = model::storage_to_expert(dn_ti->storage);
-                    SEPPIA_CHECK(ef1.has_value() && ef2.has_value(),
-                                 "nemochonk::load: unsupported GGUF expert format");
-                    exp.w13_format = *ef1;
-                    exp.w2_format = *ef2;
-
-                    const std::size_t moe_idx = static_cast<std::size_t>(bs.moe_index);
-                    const bool layer_elastic = is_layer_elastic_full(b);
-                    const bool layer_spilled =
-                        spill_experts && spill_plan.layer_vram_slots[moe_idx] < m.experts;
-                    if (!layer_spilled && !layer_elastic) {
-                        void* w1_dev = w->heap.alloc(up_ti->bytes, model::k_align_bytes);
-                        void* w2_dev = w->heap.alloc(dn_ti->bytes, model::k_align_bytes);
-                        stream_tensor_to_dev(bundle, *up_ti, w1_dev, ctx.uploader, stream);
-                        stream_tensor_to_dev(bundle, *dn_ti, w2_dev, ctx.uploader, stream);
-                        exp.w13 = w1_dev;
-                        exp.w2 = w2_dev;
-                    } else {
-                        const std::size_t w1_stride =
-                            up_ti->bytes / static_cast<std::size_t>(m.experts);
-                        const std::size_t w2_stride =
-                            dn_ti->bytes / static_cast<std::size_t>(m.experts);
-                        if (!layer_elastic && use_file_mmap_spill && up_ti->data != nullptr &&
-                            dn_ti->data != nullptr) {
-                            register_hybrid_mmap_layer(lw, exp, up_ti->mapped, up_ti->data,
-                                                       w1_stride, dn_ti->mapped, dn_ti->data,
-                                                       w2_stride,
-                                                       spill_plan.layer_vram_slots[moe_idx]);
-                        } else {
-                            init_spilled_expert_cache(
-                                lw, exp, w1_stride, w2_stride,
-                                layer_elastic ? m.experts : spill_plan.layer_vram_slots[moe_idx],
-                                layer_elastic ? 0 : spill_plan.layer_fetch_scratch_slots[moe_idx],
-                                [&](std::byte* h_w1, std::byte* h_w2) {
-                                    bundle.read_bytes(up_ti->name, h_w1, up_ti->bytes);
-                                    bundle.read_bytes(dn_ti->name, h_w2, dn_ti->bytes);
-                                },
-                                layer_elastic);
+                    const bool repack_w2_col =
+                        !dn_nvfp4 && (use_hybrid_spill || layer_elastic) &&
+                        resolve_spilled_mxfp4_w2_layout(true, false, exp.w2_format,
+                                                        arch.moe_latent_dim, arch.moe_inter_size,
+                                                        noted_gguf_mmap_row_major_w2) ==
+                            weights::ExpertLayout::mxfp4_col_g32;
+                    if (repack_w2_col) exp.w2_layout = weights::ExpertLayout::mxfp4_col_g32;
+                    auto fill_plane = [&](const checkpoint::TensorInfo& ti, bool is_nvfp4, int rows,
+                                          int cols, std::byte* dst_w, std::byte* dst_sc) {
+                        if (!is_nvfp4) {
+                            bundle.read_bytes(ti.name, dst_w, ti.bytes);
+                            return;
                         }
-                    }
+                        const void* raw_p = model::read_cold_tensor(ti, raw_tmp, ctx.uploader);
+                        model::reorder_nvfp4_down_experts(raw_p, m.experts, rows, cols,
+                                                          reinterpret_cast<uint8_t*>(dst_w),
+                                                          reinterpret_cast<uint8_t*>(dst_sc));
+                    };
+                    init_spilled_expert_cache(
+                        lw, exp, w1_stride, w2_stride,
+                        layer_elastic ? m.experts : spill_plan.layer_vram_slots[moe_idx],
+                        layer_elastic ? 0 : spill_plan.layer_fetch_scratch_slots[moe_idx],
+                        [&](std::byte* h_w1, std::byte* h_w2, std::byte* h_w1_sc,
+                            std::byte* h_w2_sc) {
+                            fill_plane(*up_ti, up_nvfp4, arch.moe_inter_size, arch.moe_latent_dim,
+                                       h_w1, h_w1_sc);
+                            fill_plane(*dn_ti, dn_nvfp4, arch.moe_latent_dim, arch.moe_inter_size,
+                                       h_w2, h_w2_sc);
+                            if (repack_w2_col) {
+                                repack_mxfp4_experts_col_g32_inplace(
+                                    reinterpret_cast<uint8_t*>(h_w2), m.experts,
+                                    arch.moe_latent_dim, arch.moe_inter_size, repack_threads);
+                            }
+                        },
+                        layer_elastic || up_nvfp4 || dn_nvfp4, w1_sc_stride, w2_sc_stride);
                 }
             } else if (!ctx.resolve_exl3_stem(pfx + "experts.0.w1.weight").empty()) {
                 if (spill_experts) {
@@ -2372,7 +2304,7 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
                             lw, exp, w1_exp_bytes, w2_exp_bytes,
                             layer_elastic ? m.experts : spill_plan.layer_vram_slots[moe_idx],
                             layer_elastic ? 0 : spill_plan.layer_fetch_scratch_slots[moe_idx],
-                            [&](std::byte* h_w1, std::byte* h_w2) {
+                            [&](std::byte* h_w1, std::byte* h_w2, std::byte*, std::byte*) {
                                 for (int e = 0; e < m.experts; ++e) {
                                     repack_expert(
                                         e, h_w1 + static_cast<std::size_t>(e) * w1_exp_bytes,
