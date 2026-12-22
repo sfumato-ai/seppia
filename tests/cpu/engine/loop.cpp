@@ -57,6 +57,11 @@ class FakeBatchRuntime final : public models::ModelRuntime {
     }
     std::size_t finalize_reserve_bytes() const noexcept override { return finalize_reserve_override; }
     models::BatchSpec batch_spec() const noexcept override { return spec_; }
+    SpillStats spill_stats() const noexcept override {
+        SpillStats st{};
+        st.is_active = spill_active_override;
+        return st;
+    }
     void init_batch_pool(const models::PoolConfig& cfg) override {
         ++init_batch_pool_calls;
         spec_.max_slots = cfg.max_slots;
@@ -377,6 +382,7 @@ class FakeBatchRuntime final : public models::ModelRuntime {
                                     const models::SpecRoundHook*)>
         on_run_spec_decode;
     bool supports_logprobs_override = false;
+    bool spill_active_override = false;
     bool draft_prompt_pending = false;
     int draft_prompt_joins = 0;
     int32_t poison_tag = 0;
@@ -5215,6 +5221,47 @@ void test_loop_seal_elastic_vmm_no_prompt_end_ckpt_self_evict_or_park() {
 
 }  // namespace
 
+std::vector<int> checkpoint_prefill_starts(int prompt_tokens, bool spill_active) {
+    const int pages = (prompt_tokens + 64 + 15) / 16;
+    models::BatchSpec spec{};
+    spec.branch_mode = models::BranchMode::checkpointed;
+    spec.page_tokens = 16;
+    spec.min_prefix_align_tokens = 16;
+    spec.max_slots = 1;
+    spec.recommended_max_slots = 1;
+    spec.max_kv_pages = pages;
+    spec.mapped_kv_pages = pages;
+    spec.checkpoint_slots = 2;
+    spec.max_spec_verify_rows = 8;
+
+    FakeBatchRuntime runtime(spec, prompt_tokens + 64);
+    runtime.spill_active_override = spill_active;
+    runtime.init_batch_pool({1, pages, pages, 2, 8});
+    std::vector<int> starts;
+    runtime.on_prefill = [&](const models::PrefillRequest& req) { starts.push_back(req.start_pos); };
+
+    engine::LoopConfig cfg{};
+    cfg.prefill_chunk_tokens = 65536;
+    auto loop_owner = std::make_unique<engine::Loop>(runtime, nullptr, nullptr, cfg);
+    std::vector<int32_t> ids(static_cast<std::size_t>(prompt_tokens), 7);
+    Sampling s{};
+    s.temperature = 0.0f;
+    const GenerateStats st = loop_owner->generate(
+        Prompt{.ids = ids}, 2, s, {}, [](std::span<const int32_t>) { return true; });
+    SEPPIA_TEST_EQ(st.generated_tokens, 2);
+    return starts;
+}
+
+void test_loop_spilled_prefill_widens_ladder_checkpoints() {
+    const auto has = [](const std::vector<int>& v, int pos) {
+        return std::find(v.begin(), v.end(), pos) != v.end();
+    };
+    SEPPIA_TEST_CHECK(has(checkpoint_prefill_starts(24000, false), 16384));
+    SEPPIA_TEST_CHECK((checkpoint_prefill_starts(24000, true) == std::vector<int>{0, 23984}));
+    SEPPIA_TEST_CHECK((checkpoint_prefill_starts(40000, true) == std::vector<int>{0, 39984}));
+    SEPPIA_TEST_CHECK((checkpoint_prefill_starts(60000, true) == std::vector<int>{0, 32768, 59984}));
+}
+
 int main() {
     return seppia::test::run("engine_loop", [] {
         test_select_head_path_crossover();
@@ -5238,6 +5285,7 @@ int main() {
         test_packed_burst_prefill_scheduling();
         test_packed_burst_midburst_cancel_and_kv_pressure();
         test_loop_constrained_slot_disables_batch_draft();
+        test_loop_spilled_prefill_widens_ladder_checkpoints();
         test_thinking_budget_single_step_close_no_slot_nuke();
         test_vram_budget_post_load_pool_cap_sweep();
         test_loop_namespace_isolation_matrix();

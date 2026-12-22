@@ -41,7 +41,7 @@ constexpr std::size_t k_probe_h2d_bytes = std::size_t{16} << 20;
 constexpr std::size_t k_vmm_target_chunk_bytes = std::size_t{32} << 20;
 constexpr std::size_t k_vmm_min_chunks_per_plane = 8u;
 constexpr std::size_t k_vmm_lend_pad_bytes = std::size_t{64} << 20;
-constexpr std::size_t k_prefill_borrow_cap_divisor = 8u;
+constexpr std::size_t k_prefill_borrow_cap_divisor = 4u;
 constexpr double k_default_pcie_gbps = 12.0;
 constexpr float k_miss_ema_alpha = 0.2f;
 

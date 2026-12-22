@@ -969,6 +969,7 @@ Loop::SplitPlan Loop::plan_prefill_split(const ActiveReq& active_req,
     constexpr int k_hybrid_stride_pivot = 16384;
     constexpr int k_hybrid_high_stride = 16384;
     constexpr int k_hybrid_high_scale_threshold = 131072;
+    constexpr int k_spill_min_stride = 32768;
     const int min_ckpt_tokens =
         (active_req.req->max_new_tokens == 0)
             ? page_tokens
@@ -1028,6 +1029,11 @@ Loop::SplitPlan Loop::plan_prefill_split(const ActiveReq& active_req,
                     high_stride <<= 1;
                 }
             }
+            const bool spill_active = runtime_.spill_stats().is_active;
+            if (spill_active) {
+                high_stride = std::max(high_stride, math::align_up(k_spill_min_stride, align));
+                low_stride = high_stride;
+            }
             const bool use_low =
                 (low_stride == high_stride) || (active_req.prefill_pos < pivot);
             const int local_stride = use_low ? low_stride : high_stride;
@@ -1035,7 +1041,8 @@ Loop::SplitPlan Loop::plan_prefill_split(const ActiveReq& active_req,
                 use_low
                     ? ((active_req.prefill_pos / low_stride) + 1) * low_stride
                     : pivot + (((active_req.prefill_pos - pivot) / high_stride) + 1) * high_stride;
-            const int tail_margin = std::max(page_tokens * 2, local_stride / 4);
+            const int tail_margin = std::max(
+                page_tokens * 2, spill_active ? local_stride / 4 * 3 : local_stride / 4);
             const int end_next = active_req.prefill_pos + std::min(chunk, remaining_tokens);
             const bool near_saved = active_req.highest_saved_split > 0 &&
                                     (next_ladder - active_req.highest_saved_split) <= local_stride / 4;
