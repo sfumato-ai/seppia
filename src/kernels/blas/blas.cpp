@@ -522,7 +522,8 @@ CachedAlgo select_algo(int device, int cc, const Gemm& g, Descs& d, int64_t ldw,
     }
     const bool scan_fp8 = want_pinned && g.ab_type == CUDA_R_8F_E4M3;
     const bool scan_nvfp4 = (g.block_scale == BlockScaleMode::nvfp4_vec16);
-    const int req_count = (scan_fp8 || scan_nvfp4) ? k_heuristic_candidates : 1;
+    const bool scan_mxfp8 = (g.block_scale == BlockScaleMode::mxfp8_vec32);
+    const int req_count = (scan_fp8 || scan_nvfp4 || scan_mxfp8) ? k_heuristic_candidates : 1;
     cublasLtMatmulHeuristicResult_t picks[k_heuristic_candidates]{};
     int found = 0;
     auto query_heuristic = [&]() {
@@ -585,6 +586,32 @@ CachedAlgo select_algo(int device, int cc, const Gemm& g, Descs& d, int64_t ldw,
                     entry.found = true;
                     break;
                 }
+            }
+        } else if (scan_mxfp8) {
+            entry.found = false;
+            int fallback_idx = -1;
+            for (int i = 0; i < found; ++i) {
+                if (picks[i].state != CUBLAS_STATUS_SUCCESS || picks[i].workspaceSize > ws_bytes) {
+                    continue;
+                }
+                if (fallback_idx < 0) fallback_idx = i;
+                int32_t splitk = 0;
+                std::size_t sz = 0;
+                if (cublasLtMatmulAlgoConfigGetAttribute(
+                        &picks[i].algo, CUBLASLT_ALGO_CONFIG_SPLITK_NUM, &splitk, sizeof(splitk),
+                        &sz) == CUBLAS_STATUS_SUCCESS &&
+                    splitk < 0) {
+                    continue;
+                }
+                entry.algo = picks[i].algo;
+                entry.found = true;
+                break;
+            }
+            if (!entry.found && fallback_idx >= 0) {
+                perf::state().note("cublaslt_mxfp8_streamk_fallback",
+                                   "MXFP8 GEMM had only negative SPLITK_NUM cuBLASLt tactics");
+                entry.algo = picks[fallback_idx].algo;
+                entry.found = true;
             }
         } else {
             entry.algo = picks[0].algo;

@@ -440,7 +440,7 @@ void NemochonkRuntime::allocate_state_core(int max_ctx_tokens, int max_slots, in
             model::bump_offset(fb, static_cast<std::size_t>(k_max_decode_m) * v * sizeof(float));
         const std::size_t vres_off =
             model::bump_offset(fb, static_cast<std::size_t>(v) * sizeof(float));
-        const std::size_t prop_off = model::bump_offset(fb, k_max_decode_m * sizeof(int32_t));
+        const std::size_t prop_off = model::bump_offset(fb, k_max_wide_verify_m * sizeof(int32_t));
         const std::size_t bm_off = model::bump_offset(
             fb, static_cast<std::size_t>(k_max_decode_m) * st.bitmask_stride_words * sizeof(uint32_t));
         const std::size_t pen_off = model::bump_offset(fb, penalty_dev_bytes(v));
@@ -613,7 +613,7 @@ void NemochonkRuntime::init_batch_pool(const PoolConfig& cfg) {
 
 void NemochonkRuntime::ensure_taps_buffers() {
     if (state_ == nullptr || num_taps_ <= 0) return;
-    const int need_rows = std::max(k_max_decode_m, state_->batch_logits_rows);
+    const int need_rows = std::max(k_max_wide_verify_m, state_->batch_logits_rows);
     if (state_->dev_taps != nullptr && state_->dev_taps_max_rows >= need_rows &&
         state_->dev_taps_num_taps == num_taps_) {
         return;
@@ -622,7 +622,7 @@ void NemochonkRuntime::ensure_taps_buffers() {
                                   static_cast<std::size_t>(model_.hidden) * sizeof(uint16_t);
     const std::size_t taps_b = math::align_up(static_cast<std::size_t>(need_rows) * row_bytes, k_align);
     const std::size_t comp_b =
-        math::align_up(static_cast<std::size_t>(k_max_decode_m) * row_bytes, k_align);
+        math::align_up(static_cast<std::size_t>(k_max_wide_verify_m) * row_bytes, k_align);
     state_->taps_arena = cuda::Arena(taps_b + comp_b);
     CUDA_CHECK(cudaMemsetAsync(state_->taps_arena.data(), 0, taps_b + comp_b, stream_.get()));
     auto* base = static_cast<std::byte*>(state_->taps_arena.data());

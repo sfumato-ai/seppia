@@ -48,10 +48,9 @@ struct alignas(16) PrepSmem16 {
     uint16_t q_f16[k_chunk16 * k_head_dim];
     float raw_kk[k_chunk16][k_chunk16 + 1];
     float raw_qk[k_chunk16][k_chunk16 + 1];
-    float t_mat[4][k_chunk16][k_chunk16 + 1];
     float ss[2][k_chunk16][4];
 };
-static_assert(sizeof(PrepSmem16) <= 16 * 1024);
+static_assert(sizeof(PrepSmem16) <= 12 * 1024);
 
 template <int k_dv>
 struct alignas(128) ScanRingSmem {
@@ -429,19 +428,30 @@ gdn_prepare_kernel(const __nv_bfloat16* __restrict__ q, const __nv_bfloat16* __r
                 }
                 tv[t] = (lane < t) ? acc : ((lane == t) ? 1.0f : 0.0f);
             }
-            if (lane < k_chunk16) {
-#pragma unroll
-                for (int t = 0; t < k_chunk16; ++t) smem.t_mat[hp][t][lane] = tv[t];
-            }
-            __syncwarp();
 #pragma unroll
             for (int kk = 0; kk < 2; ++kk) {
                 const int k0 = kk * 8 + tig;
-                dst.t_frag[kk][lane] = make_uint4(
-                    f32_to_tf32_bits(smem.t_mat[hp][gid][k0]),
-                    f32_to_tf32_bits(smem.t_mat[hp][gid + 8][k0]),
-                    f32_to_tf32_bits(smem.t_mat[hp][gid][k0 + 4]),
-                    f32_to_tf32_bits(smem.t_mat[hp][gid + 8][k0 + 4]));
+                const int k1 = k0 + 4;
+                float a0 = 0.0f;
+                float a1 = 0.0f;
+                float a2 = 0.0f;
+                float a3 = 0.0f;
+#pragma unroll
+                for (int r = 0; r < 8; ++r) {
+                    const float v0 = (kk == 0) ? __shfl_sync(0xFFFFFFFFu, tv[r], k0) : 0.0f;
+                    const float v1 = __shfl_sync(0xFFFFFFFFu, tv[r + 8], k0);
+                    const float v2 = (kk == 0) ? __shfl_sync(0xFFFFFFFFu, tv[r], k1) : 0.0f;
+                    const float v3 = __shfl_sync(0xFFFFFFFFu, tv[r + 8], k1);
+                    if (gid == r) {
+                        a0 = v0;
+                        a1 = v1;
+                        a2 = v2;
+                        a3 = v3;
+                    }
+                }
+                dst.t_frag[kk][lane] =
+                    make_uint4(f32_to_tf32_bits(a0), f32_to_tf32_bits(a1), f32_to_tf32_bits(a2),
+                               f32_to_tf32_bits(a3));
             }
         } else {
             const float cg_r0 = __shfl_sync(0xFFFFFFFFu, cg, gid);

@@ -732,6 +732,109 @@ __device__ __forceinline__ int par_eff_parts(int n_blocks, int parts) {
     return (n_blocks <= 4096 || parts <= 1) ? 1 : min(parts, max(2, n_blocks / 512));
 }
 
+inline constexpr int k_sampled_cand_cap = 3584;
+
+struct alignas(16) SingleCtaSmem {
+    union {
+        struct {
+            uint32_t hist[k_topk_hist_bins];
+            uint64_t cand_eq[k_topk_smem_eq_cap];
+        } radix;
+        struct {
+            uint64_t cands[k_sampled_cand_cap];
+            uint32_t hist256[256];
+        } sampled;
+    } work;
+    uint64_t top_items[k_qsa_max_top_blocks];
+    uint32_t warp_buf[k_fused_topk_nw];
+    uint32_t meta[8];
+};
+static_assert(sizeof(SingleCtaSmem) <= 46 * 1024);
+
+__device__ __forceinline__ bool try_select_sampled_512(
+    const float* __restrict__ score_row, int n_blocks, int k, int top_blocks, bool sort_output,
+    int32_t* __restrict__ out_row, SingleCtaSmem& smem, int tid, int warp, int lane) {
+    if (n_blocks < 4096 || k <= 0 || k >= n_blocks || k > k_qsa_max_top_blocks) return false;
+
+#pragma unroll
+    for (int i = 0; i < k_topk_hist_bins / k_fused_topk_nt; ++i) {
+        smem.work.radix.hist[tid + i * k_fused_topk_nt] = 0u;
+    }
+    __syncthreads();
+
+    constexpr int k_samples = 1024;
+    for (int s = tid; s < k_samples; s += k_fused_topk_nt) {
+        const int b =
+            static_cast<int>((static_cast<uint64_t>(s) * static_cast<uint64_t>(n_blocks)) >> 10);
+        const uint32_t bin = ordered_bin12(__ldg(score_row + b));
+        atomicAdd(&smem.work.radix.hist[bin], 1u);
+    }
+    __syncthreads();
+
+    const int slack = k_sampled_cand_cap - k;
+    const int margin =
+        max(2, min(28, static_cast<int>((static_cast<uint64_t>(slack) * 512ULL) /
+                                        static_cast<uint64_t>(n_blocks))));
+    const int base_rank = static_cast<int>(
+        (static_cast<uint64_t>(k) * 1024ULL * 115ULL) / (100ULL * static_cast<uint64_t>(n_blocks)));
+    const int q_rank = min(k_samples - 1, max(1, base_rank + margin));
+
+    find_hist_thresh_512<8>(smem.work.radix.hist, smem.warp_buf, smem.meta, q_rank, tid, warp,
+                            lane);
+    const uint32_t tau_bin = smem.meta[0];
+    __syncthreads();
+    if (tau_bin == 0u) return false;
+
+    const uint32_t tau_key = tau_bin << 20;
+    if (tid == 0) smem.meta[0] = 0u;
+    __syncthreads();
+
+    auto emit_if = [&](float val, int b, bool valid) {
+        const uint32_t key = valid ? ordered_radix_key(val) : 0u;
+        const bool keep = valid && (key >= tau_key);
+        const uint64_t item = keep ? pack_score_block(key, b) : 0ULL;
+        warp_emit_u64(keep, item, &smem.meta[0], smem.work.sampled.cands,
+                      static_cast<uint32_t>(k_sampled_cand_cap), lane);
+    };
+
+    const bool aligned4 = (reinterpret_cast<uintptr_t>(score_row) & 15u) == 0u;
+    const int n4 = aligned4 ? (n_blocks & ~3) : 0;
+    if (n4 > 0) {
+        const auto* const row4 = reinterpret_cast<const float4*>(score_row);
+        const int vec_iters = n4 >> 2;
+        for (int base = 0; base < vec_iters; base += k_fused_topk_nt) {
+            const int i = base + tid;
+            const bool valid = (i < vec_iters);
+            const float4 v = valid ? __ldg(row4 + i) : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            const int b0 = i << 2;
+            emit_if(v.x, b0, valid);
+            emit_if(v.y, b0 + 1, valid);
+            emit_if(v.z, b0 + 2, valid);
+            emit_if(v.w, b0 + 3, valid);
+        }
+    }
+    for (int base = n4; base < n_blocks; base += k_fused_topk_nt) {
+        const int b = base + tid;
+        const bool valid = (b < n_blocks);
+        emit_if(valid ? __ldg(score_row + b) : 0.0f, b, valid);
+    }
+    __syncthreads();
+
+    const uint32_t n_surv = smem.meta[0];
+    if (n_surv < static_cast<uint32_t>(k) || n_surv > static_cast<uint32_t>(k_sampled_cand_cap)) {
+        __syncthreads();
+        return false;
+    }
+
+    radix_select_u64_512<false, false>(smem.work.sampled.cands, n_surv, 0u, 0u, k,
+                                       smem.work.sampled.hist256, smem.top_items, smem.warp_buf,
+                                       smem.meta, tid, warp, lane);
+    finalize_topk_out_512(smem.top_items, reinterpret_cast<uint32_t*>(smem.work.sampled.cands),
+                          out_row, k, top_blocks, sort_output, tid);
+    __syncthreads();
+    return true;
+}
+
 __device__ __forceinline__ void select_single_cta_512(
     const float* __restrict__ score_row, int n_blocks, int k, int top_blocks, bool sort_output,
     int32_t* __restrict__ out_row, uint32_t* hist, uint64_t* top_items, uint64_t* cand_eq,
@@ -765,6 +868,18 @@ __device__ __forceinline__ void select_single_cta_512(
                               tid, warp, lane);
     finalize_topk_out_512(top_items, hist, out_row, k, top_blocks, sort_output, tid);
     __syncthreads();
+}
+
+__device__ __forceinline__ void select_single_cta_512_sampled(
+    const float* __restrict__ score_row, int n_blocks, int k, int top_blocks, bool sort_output,
+    int32_t* __restrict__ out_row, SingleCtaSmem& smem, int tid, int warp, int lane) {
+    if (try_select_sampled_512(score_row, n_blocks, k, top_blocks, sort_output, out_row, smem, tid,
+                               warp, lane)) {
+        return;
+    }
+    select_single_cta_512(score_row, n_blocks, k, top_blocks, sort_output, out_row,
+                          smem.work.radix.hist, smem.top_items, smem.work.radix.cand_eq,
+                          smem.warp_buf, smem.meta, tid, warp, lane);
 }
 
 void launch_qsa_score_blocks(const QsaIndexSelect& args, int max_blocks, int grid_blocks, int sms,

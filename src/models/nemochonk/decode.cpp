@@ -1494,9 +1494,9 @@ void NemochonkRuntime::emit_step_body(nn::Ctx& c, const StepGraphKey& key, int r
 
 void NemochonkRuntime::measure_and_alloc_decode_scratch() {
     std::size_t peak = 0;
-    const int max_r = std::clamp(std::max({k_max_decode_m, state_->max_slots,
+    const int max_r = std::clamp(std::max({k_max_wide_verify_m, state_->max_slots,
                                            state_->batch_logits_rows}),
-                                 k_max_decode_m, k_max_step_rows);
+                                 k_max_wide_verify_m, k_max_step_rows);
     const std::array<int, 4> probe_rows{1, k_max_decode_m,
                                         std::min(k_spill_max_decode_rows, max_r), max_r};
     for (int r : probe_rows) {
@@ -1505,10 +1505,11 @@ void NemochonkRuntime::measure_and_alloc_decode_scratch() {
                 if (paged && state_->dev_batch_slots == nullptr) continue;
                 StepGraphKey key{};
                 key.bucket_rows = static_cast<uint8_t>(r);
-                key.bucket_slots = static_cast<uint8_t>(std::min(r, state_->max_slots));
-                key.head_kind = StepHeadKind::dense_logits;
-                key.step_kind =
-                    (paged || r > k_max_decode_m) ? StepKind::batch_decode : StepKind::linear_decode;
+                key.bucket_slots = static_cast<uint8_t>(paged ? std::min(r, state_->max_slots) : 1);
+                key.head_kind = (r > k_max_decode_m && !paged) ? StepHeadKind::pruned_argmax
+                                                               : StepHeadKind::dense_logits;
+                key.step_kind = paged ? StepKind::batch_decode
+                                      : (r > 1 ? StepKind::wide_verify : StepKind::linear_decode);
                 key.flags = sp ? static_cast<uint16_t>(k_step_sparse_dsa) : uint16_t{0};
                 nn::Ctx m = nn::Ctx::measure();
                 emit_step_body(m, key, r, 0, nullptr, nullptr, nullptr,
@@ -1545,11 +1546,16 @@ void NemochonkRuntime::run_or_replay_step(const StepGraphKey& key,
     auto& metric = is_spec_metric ? perf::state().spec_graph : perf::state().decode_graph;
     const bool use_spill_step =
         (weights_->spill_moe != nullptr && key.step_kind != StepKind::mtp_propose);
+    const bool use_mtp_spill_window =
+        (weights_->spill_moe != nullptr && key.step_kind == StepKind::mtp_propose &&
+         weights_->mtp_spill_index >= 0);
     if (use_spill_step) {
         if (state_->pending_spill_settle_rows > 0) {
             weights_->spill_moe->settle_accepted(state_->pending_spill_settle_rows);
             state_->pending_spill_settle_rows = 0;
         }
+        weights_->spill_moe->begin_window(s);
+    } else if (use_mtp_spill_window) {
         weights_->spill_moe->begin_window(s);
     }
     auto finish_spill = [&]() {
@@ -1588,7 +1594,7 @@ void NemochonkRuntime::run_or_replay_step(const StepGraphKey& key,
 
 void NemochonkRuntime::set_inputs(std::span<const int32_t> tokens, int position) {
     const int m = static_cast<int>(tokens.size());
-    SEPPIA_CHECK(m >= 1 && m <= k_max_decode_m, "nemochonk::set_inputs: invalid width");
+    SEPPIA_CHECK(m >= 1 && m <= k_max_wide_verify_m, "nemochonk::set_inputs: invalid width");
     SEPPIA_CHECK(position >= 0 && position + m <= state_->max_ctx,
                  "nemochonk::set_inputs: position exceeds max_ctx");
 

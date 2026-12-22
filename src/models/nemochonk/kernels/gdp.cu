@@ -193,12 +193,11 @@ gdp_decode_kernel(const __nv_bfloat16* __restrict__ qkv, const __nv_bfloat16* __
                   float* __restrict__ conv_state, int32_t* __restrict__ q8_qs,
                   float2* __restrict__ q8_ds, const kernels::SlotInput* __restrict__ slots_dev,
                   int64_t rec_slot_stride_elems, int64_t conv_slot_stride_elems) {
-    kernels::pdl_wait();
-
     if constexpr (FusedNormGate) {
         if (slots_dev != nullptr) {
             const kernels::SlotInput slot = slots_dev[0];
             if (slot.slot_id < 0) {
+                kernels::pdl_wait();
                 kernels::pdl_trigger();
                 return;
             }
@@ -233,6 +232,16 @@ gdp_decode_kernel(const __nv_bfloat16* __restrict__ qkv, const __nv_bfloat16* __
         __shared__ float s_beta[k_gdp_r];
         __shared__ float s_decay;
 
+        const int v_base = warp * RowsPerWarp;
+        float* const st_head =
+            rec_state + (static_cast<std::size_t>(hi) * k_gdp_dv + v_base) * k_gdp_dk;
+        float4 s[RowsPerWarp];
+#pragma unroll
+        for (int r = 0; r < RowsPerWarp; ++r) {
+            s[r] = *reinterpret_cast<const float4*>(
+                st_head + static_cast<std::size_t>(r) * k_gdp_dk + 4 * lane);
+        }
+
         const std::size_t k_off_base = static_cast<std::size_t>(heads) * k_gdp_dk;
         const std::size_t v_off_base = static_cast<std::size_t>(1 + k_gdp_r) * heads * k_gdp_dk;
 
@@ -243,18 +252,27 @@ gdp_decode_kernel(const __nv_bfloat16* __restrict__ qkv, const __nv_bfloat16* __
                        : (k_off_base + static_cast<std::size_t>((grp - 1) * heads + hi) * k_gdp_dk +
                           d);
 
+        float qk_c0 = 0.0f;
+        float qk_c1 = 0.0f;
+        float qk_c2 = 0.0f;
+        float4 qk_cw{};
+        if constexpr (InlineConv) {
+            qk_c0 = conv_state[qk_ch];
+            qk_c1 = conv_state[static_cast<std::size_t>(channels) + qk_ch];
+            qk_c2 = conv_state[2u * static_cast<std::size_t>(channels) + qk_ch];
+            qk_cw = kernels::ld_ro_weight_f32x4(reinterpret_cast<const float4*>(conv_w + qk_ch * 4u));
+        }
+
+        kernels::pdl_wait();
+
         float qk_val = gdp_load_bf16(qkv + qk_ch);
         if constexpr (InlineConv) {
-            const float c0 = conv_state[qk_ch];
-            const float c1 = conv_state[static_cast<std::size_t>(channels) + qk_ch];
-            const float c2 = conv_state[2u * static_cast<std::size_t>(channels) + qk_ch];
-            const float4 cw =
-                kernels::ld_ro_weight_f32x4(reinterpret_cast<const float4*>(conv_w + qk_ch * 4u));
             const float x_raw = qk_val;
-            const float acc = fmaf(cw.w, x_raw, fmaf(cw.z, c2, fmaf(cw.y, c1, cw.x * c0)));
+            const float acc =
+                fmaf(qk_cw.w, x_raw, fmaf(qk_cw.z, qk_c2, fmaf(qk_cw.y, qk_c1, qk_cw.x * qk_c0)));
             qk_val = gdp_silu_bf16(acc);
-            conv_state[qk_ch] = c1;
-            conv_state[static_cast<std::size_t>(channels) + qk_ch] = c2;
+            conv_state[qk_ch] = qk_c1;
+            conv_state[static_cast<std::size_t>(channels) + qk_ch] = qk_c2;
             conv_state[2u * static_cast<std::size_t>(channels) + qk_ch] = x_raw;
         }
 
@@ -303,16 +321,10 @@ gdp_decode_kernel(const __nv_bfloat16* __restrict__ qkv, const __nv_bfloat16* __
         }
         __syncthreads();
 
-        const int v_base = warp * RowsPerWarp;
-        float* const st_head =
-            rec_state + (static_cast<std::size_t>(hi) * k_gdp_dv + v_base) * k_gdp_dk;
-        float4 s[RowsPerWarp];
         const float dec = s_decay;
 #pragma unroll
         for (int r = 0; r < RowsPerWarp; ++r) {
-            const float4 sv = *reinterpret_cast<const float4*>(
-                st_head + static_cast<std::size_t>(r) * k_gdp_dk + 4 * lane);
-            s[r] = gdp_scale4(sv, dec);
+            s[r] = gdp_scale4(s[r], dec);
         }
 
 #pragma unroll
@@ -394,6 +406,7 @@ gdp_decode_kernel(const __nv_bfloat16* __restrict__ qkv, const __nv_bfloat16* __
 
     float4 s[RowsPerWarp];
     load_s(s);
+    kernels::pdl_wait();
 
     if (tree_parent == nullptr) {
         for (int t = 0; t < tokens; ++t) {

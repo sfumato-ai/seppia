@@ -180,8 +180,8 @@ SpecStats NemochonkRuntime::run_spec_decode(
 
     int pos = start_pos;
     int32_t anchor = first_tok;
-    std::array<int32_t, k_max_decode_m> batch_toks{};
-    std::array<int32_t, k_max_decode_m> draft_host{};
+    std::array<int32_t, k_max_wide_verify_m> batch_toks{};
+    std::array<int32_t, k_max_wide_verify_m> draft_host{};
     std::array<int32_t, draft::k_suffix_wide_max_tokens> wide_probe{};
     int32_t host_count_tmp = 0;
     if (!solo_draft_policy_.is_configured()) {
@@ -371,7 +371,15 @@ SpecStats NemochonkRuntime::run_spec_decode(
         if (max_draft > 0 && sampling.temperature <= 0.0f && gate.allow_wide) {
             const int wide_k = drafter.wide_draft_tokens(wide_probe, sampling.temperature);
             if (wide_k >= 15) {
-                k_draft = std::min(wide_k, max_verify - 1);
+                int wide_verify_cap = max_verify;
+                if (fast_greedy_eligible) {
+                    const int mapped_headroom = std::max(1, st.mapped_ctx - pos);
+                    const int greedy_cap = std::min({k_max_wide_verify_m, rem_gen, rem_ctx,
+                                                     mapped_headroom,
+                                                     kernels::head::pruned::k_max_rows});
+                    wide_verify_cap = std::max(wide_verify_cap, greedy_cap);
+                }
+                k_draft = std::min(wide_k, wide_verify_cap - 1);
                 std::copy_n(wide_probe.data(), k_draft, draft_host.data());
                 used_wide_suffix = true;
                 used_suffix_bypass = true;
@@ -660,7 +668,7 @@ SpecStats NemochonkRuntime::run_spec_decode(
             }
         }
 
-        std::array<int32_t, k_max_decode_m> emitted{};
+        std::array<int32_t, k_max_wide_verify_m> emitted{};
         for (int i = 0; i < accepted_drafts; ++i) {
             emitted[static_cast<std::size_t>(i)] = draft_host[static_cast<std::size_t>(i)];
         }
@@ -684,12 +692,12 @@ SpecStats NemochonkRuntime::run_spec_decode(
         if (defer_gdp) {
             if (!is_tree) {
                 round_gdp_commit = {};
-                for (int j = 0; j < std::min(committed, k_nemochonk_max_tree_nodes); ++j) {
-                    round_gdp_commit.path[j] = static_cast<int16_t>(j);
+                for (int j = 0; j < std::min(committed, k_max_wide_verify_m); ++j) {
+                    round_gdp_commit.path[j] = static_cast<int8_t>(j);
                 }
             }
             round_gdp_commit.count =
-                static_cast<int32_t>(std::min(keep_acc + 1, k_nemochonk_max_tree_nodes));
+                static_cast<int32_t>(std::min(keep_acc + 1, k_max_wide_verify_m));
             st.pending_gdp.solo_active = true;
             st.pending_gdp.solo_commit = round_gdp_commit;
             flush_pending_gdp_if_needed(s);

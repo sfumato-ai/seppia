@@ -337,11 +337,7 @@ qsa_select_single_kernel(const float* __restrict__ scores, int compress_ratio, i
                          int64_t pos0_val, const int64_t* __restrict__ pos_dev, int max_blocks,
                          int32_t* __restrict__ selected_blocks,
                          int32_t* __restrict__ selected_counts, bool tree_mode, bool sort_output) {
-    __shared__ uint32_t hist[k_topk_hist_bins];
-    __shared__ uint64_t top_items[k_qsa_max_top_blocks];
-    __shared__ uint64_t cand_eq[k_topk_smem_eq_cap];
-    __shared__ uint32_t warp_buf[k_fused_topk_nw];
-    __shared__ uint32_t meta[8];
+    __shared__ SingleCtaSmem smem;
 
     const int mi = static_cast<int>(blockIdx.y);
     const int tid = static_cast<int>(threadIdx.x);
@@ -354,10 +350,10 @@ qsa_select_single_kernel(const float* __restrict__ scores, int compress_ratio, i
     const int k = n_blocks < top_blocks ? n_blocks : top_blocks;
 
     if (tid == 0 && selected_counts != nullptr) selected_counts[mi] = k;
-    select_single_cta_512(scores + static_cast<std::size_t>(mi) * max_blocks, n_blocks, k,
-                          top_blocks, sort_output,
-                          selected_blocks + static_cast<std::size_t>(mi) * top_blocks, hist,
-                          top_items, cand_eq, warp_buf, meta, tid, warp, lane);
+    select_single_cta_512_sampled(scores + static_cast<std::size_t>(mi) * max_blocks, n_blocks, k,
+                                  top_blocks, sort_output,
+                                  selected_blocks + static_cast<std::size_t>(mi) * top_blocks, smem,
+                                  tid, warp, lane);
 }
 
 __device__ __forceinline__ int qsa_find_slot_for_row(const SlotInput* __restrict__ slots,
@@ -824,11 +820,7 @@ qsa_select_slots_kernel(const float* __restrict__ scores, const SlotInput* __res
                         bool read_only_verify, int32_t* __restrict__ selected_blocks,
                         int32_t* __restrict__ selected_counts, bool sort_output,
                         uint32_t zero_opaque) {
-    __shared__ uint32_t hist[k_topk_hist_bins];
-    __shared__ uint64_t top_items[k_qsa_max_top_blocks];
-    __shared__ uint64_t cand_eq[k_topk_smem_eq_cap];
-    __shared__ uint32_t warp_buf[k_fused_topk_nw];
-    __shared__ uint32_t meta[8];
+    __shared__ SingleCtaSmem smem;
     __shared__ int s_meta[4];
 
     const int row_idx = static_cast<int>(blockIdx.y);
@@ -850,10 +842,10 @@ qsa_select_slots_kernel(const float* __restrict__ scores, const SlotInput* __res
     const int k = n_blocks < top_blocks ? n_blocks : top_blocks;
 
     if (tid == 0 && selected_counts != nullptr) selected_counts[row_idx] = k;
-    select_single_cta_512(scores + static_cast<int64_t>(row_idx) * max_blocks, n_blocks, k,
-                          top_blocks, sort_output,
-                          selected_blocks + static_cast<int64_t>(row_idx) * top_blocks, hist,
-                          top_items, cand_eq, warp_buf, meta, tid, warp, lane);
+    select_single_cta_512_sampled(scores + static_cast<int64_t>(row_idx) * max_blocks, n_blocks, k,
+                                  top_blocks, sort_output,
+                                  selected_blocks + static_cast<int64_t>(row_idx) * top_blocks,
+                                  smem, tid, warp, lane);
     pdl_launch_dependents();
 }
 
