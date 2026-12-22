@@ -1406,7 +1406,7 @@ if(SEPPIA_BUILD_TESTS)
     seppia_add_test(l0 kernels_muse_glimmer_vision tests/l0/kernels_muse_glimmer_vision.cpp seppia_model_muse_glimmer seppia_gpu_cuda nlohmann_json::nlohmann_json)
     seppia_add_test(l0 muse_glimmer_step_graph_and_swa_lifecycle tests/l0/muse_glimmer_step_graph_and_swa_lifecycle.cpp seppia_model_muse_glimmer seppia_gpu_cuda nlohmann_json::nlohmann_json)
     seppia_add_test(l0 kv_all12_matrix tests/l0/kv_all12_matrix.cpp seppia_kernels_attn seppia_gpu_cuda)
-    seppia_add_test(l0 quant_all_loaders tests/l0/quant_all_loaders.cpp seppia_nn seppia_kernels_dense seppia_kernels_moe seppia_gpu_cuda seppia_models_common_host)
+    seppia_add_test(l0 quant_all_loaders tests/l0/quant_all_loaders.cpp seppia_nn seppia_kernels_dense seppia_kernels_moe seppia_gpu_cuda seppia_models_common)
     seppia_add_test(l0 lora_quant_and_steering tests/l0/lora_quant_and_steering.cpp seppia_lora seppia_edit seppia_nn seppia_kernels_dense seppia_model_deepseek seppia_gpu_cuda seppia_models_common_host)
 
     set_tests_properties(

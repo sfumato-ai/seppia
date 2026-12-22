@@ -1,6 +1,7 @@
 #include "models/inkling2/load_host.h"
 
 #include "core/check.h"
+#include "models/common/nvfp4_reorder.h"
 
 #include <algorithm>
 #include <cmath>
@@ -14,7 +15,6 @@ namespace {
 
 using seppia::model::TensorRole;
 using seppia::model::gguf_name;
-using seppia::model::gguf_scale_name;
 using seppia::model::safetensors_name;
 
 std::string tensor_name(const checkpoint::Bundle& bundle, TensorRole role, int layer) {
@@ -168,30 +168,21 @@ std::vector<float> read_message_queries_f32(const checkpoint::Bundle& bundle) {
     return mq;
 }
 
-std::vector<float> read_gguf_nvfp4_factors_f32(const checkpoint::Bundle& bundle,
-                                               std::string_view tensor_name, int num_experts) {
-    SEPPIA_CHECK(num_experts > 0, "inkling2 gguf: num_experts must be positive");
-    const std::string scale_name = gguf_scale_name(tensor_name);
-    if (!bundle.contains(scale_name)) {
-        throw std::runtime_error("inkling2 gguf: missing NVFP4 scale tensor '" + scale_name +
-                                 "' for '" + std::string(tensor_name) + "'");
+bool can_fuse_wproj_segments(const checkpoint::Bundle& bundle,
+                             std::span<const checkpoint::TensorInfo* const> segs) {
+    if (segs.empty() || segs[0] == nullptr) return false;
+    const weights::Storage first_st = segs[0]->storage;
+    if (weights::is_float_storage(first_st)) return false;
+    for (std::size_t i = 1; i < segs.size(); ++i) {
+        if (segs[i] == nullptr || segs[i]->storage != first_st) return false;
     }
-
-    const std::vector<float> raw = bundle.read_f32(scale_name);
-    const auto experts_u = static_cast<std::size_t>(num_experts);
-    if (raw.size() != 1u && raw.size() != experts_u) {
-        throw std::runtime_error("inkling2 gguf: NVFP4 scale tensor '" + scale_name +
-                                 "' has length " + std::to_string(raw.size()) + " (expected 1 or " +
-                                 std::to_string(num_experts) + ")");
-    }
-    for (float v : raw) {
-        if (!std::isfinite(v) || v < 0.0f) {
-            throw std::runtime_error("inkling2 gguf: NVFP4 scale tensor '" + scale_name +
-                                     "' contains non-finite or negative scale");
+    if (first_st == weights::Storage::nvfp4_ggml) {
+        const float s0 = model::read_gguf_nvfp4_dense_scale(bundle, segs[0]->name);
+        for (std::size_t i = 1; i < segs.size(); ++i) {
+            if (model::read_gguf_nvfp4_dense_scale(bundle, segs[i]->name) != s0) return false;
         }
     }
-    if (raw.size() == 1u) return std::vector<float>(experts_u, raw[0]);
-    return raw;
+    return true;
 }
 
 }  // namespace seppia::models::inkling2

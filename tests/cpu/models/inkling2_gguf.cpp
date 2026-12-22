@@ -5,6 +5,7 @@
 #include "inkling2_chat_fixture.h"
 #include "models/common/registry.h"
 #include "models/inkling2/arch.h"
+#include "models/common/nvfp4_reorder.h"
 #include "models/inkling2/load_host.h"
 #include "models/inkling2/names.h"
 #include "models/inkling2/probe.h"
@@ -267,8 +268,11 @@ void test_nvfp4_scale_fail_closed() {
         w.add_f32_tensor("blk.4.ffn_gate_up_exps.scale", {u64(k_experts)}, neg);
         w.add_f32_tensor("blk.5.ffn_gate_up_exps.scale", {u64(k_experts)}, nan_v);
     }));
-    check_f32_exact(read_gguf_nvfp4_factors_f32(bundle, "blk.0.ffn_gate_up_exps.weight"), per_exp, __LINE__);
-    check_f32_exact(read_gguf_nvfp4_factors_f32(bundle, "blk.1.ffn_gate_up_exps.weight"),
+    check_f32_exact(model::read_gguf_nvfp4_expert_scales(bundle, "blk.0.ffn_gate_up_exps.weight",
+                                                         k_experts, true),
+                    per_exp, __LINE__);
+    check_f32_exact(model::read_gguf_nvfp4_expert_scales(bundle, "blk.1.ffn_gate_up_exps.weight",
+                                                         k_experts, true),
                     std::vector<float>(sz(k_experts), 0.375f), __LINE__);
 
     constexpr std::pair<const char*, const char*> k_bad[] = {
@@ -279,8 +283,33 @@ void test_nvfp4_scale_fail_closed() {
         {"blk.5.ffn_gate_up_exps.weight", "non-finite or negative scale"},
     };
     for (const auto& [tensor, substr] : k_bad) {
-        expect_err([&] { (void)read_gguf_nvfp4_factors_f32(bundle, tensor); }, substr, __LINE__);
+        expect_err(
+            [&] { (void)model::read_gguf_nvfp4_expert_scales(bundle, tensor, k_experts, true); },
+            substr, __LINE__);
     }
+
+    const std::vector<uint8_t> nv_raw(4u * 36u, 0u);
+    const std::array<float, 1> s_a = {0.25f};
+    const std::array<float, 1> s_b = {0.5f};
+    const checkpoint::Bundle wproj_b(write_gguf(tmp, "wproj_nvfp4.gguf", [&](test::GgufWriter& w) {
+        const std::array<uint64_t, 2> ne{64u, 4u};
+        w.add_tensor("blk.0.attn_q.weight", ne, 40u,
+                     std::as_bytes(std::span<const uint8_t>(nv_raw)));
+        w.add_f32_tensor("blk.0.attn_q.scale", {1u}, s_a);
+        w.add_tensor("blk.0.attn_k.weight", ne, 40u,
+                     std::as_bytes(std::span<const uint8_t>(nv_raw)));
+        w.add_f32_tensor("blk.0.attn_k.scale", {1u}, s_a);
+        w.add_tensor("blk.0.attn_v.weight", ne, 40u,
+                     std::as_bytes(std::span<const uint8_t>(nv_raw)));
+        w.add_f32_tensor("blk.0.attn_v.scale", {1u}, s_b);
+    }));
+    const checkpoint::TensorInfo* tq = wproj_b.find("blk.0.attn_q.weight");
+    const checkpoint::TensorInfo* tk = wproj_b.find("blk.0.attn_k.weight");
+    const checkpoint::TensorInfo* tv = wproj_b.find("blk.0.attn_v.weight");
+    const std::array<const checkpoint::TensorInfo*, 2> same_segs{tq, tk};
+    const std::array<const checkpoint::TensorInfo*, 2> diff_segs{tq, tv};
+    SEPPIA_TEST_CHECK(can_fuse_wproj_segments(wproj_b, same_segs));
+    SEPPIA_TEST_CHECK(!can_fuse_wproj_segments(wproj_b, diff_segs));
 }
 
 void test_parse_gguf_metadata_and_rejections() {

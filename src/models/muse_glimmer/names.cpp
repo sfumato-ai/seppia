@@ -1,5 +1,8 @@
 #include "models/muse_glimmer/names.h"
 
+#include "models/common/nvfp4_reorder.h"
+#include "models/common/weight_layout.h"
+
 #include <charconv>
 #include <stdexcept>
 #include <utility>
@@ -275,6 +278,59 @@ std::unordered_map<std::string, std::string> build_safetensors_key_map(
 
 std::string gguf_block_key(int layer_idx, std::string_view suffix) {
     return "blk." + std::to_string(layer_idx) + "." + std::string(suffix);
+}
+
+bool can_fuse_parts(const checkpoint::Bundle& bundle, std::span<const std::string> names,
+                    bool check_input_scale) {
+    if (names.size() < 2) return false;
+    auto strip_stem = [](std::string_view n) noexcept -> std::string_view {
+        return n.ends_with(".weight") ? n.substr(0, n.size() - 7u) : n;
+    };
+    const bool is_gguf = bundle.container() == weights::Container::gguf;
+    if (!is_gguf) {
+        const auto m0 = model::detect_modelopt_nvfp4(bundle, strip_stem(names[0]));
+        if (m0.has_value()) {
+            const float s2_0 = model::read_scalar_f32(bundle, m0->weight_scale_2);
+            const bool has_in0 = !m0->input_scale.empty();
+            const float in0 = has_in0 ? model::read_scalar_f32(bundle, m0->input_scale) : 0.0f;
+            for (std::size_t i = 1; i < names.size(); ++i) {
+                const auto mi = model::detect_modelopt_nvfp4(bundle, strip_stem(names[i]));
+                if (!mi.has_value()) return false;
+                if (model::read_scalar_f32(bundle, mi->weight_scale_2) != s2_0) return false;
+                if (check_input_scale) {
+                    const bool has_ini = !mi->input_scale.empty();
+                    if (has_ini != has_in0) return false;
+                    if (has_ini && model::read_scalar_f32(bundle, mi->input_scale) != in0) {
+                        return false;
+                    }
+                }
+            }
+            return true;
+        }
+        const auto c0 = model::detect_ct_nvfp4(bundle, strip_stem(names[0]));
+        if (c0.has_value()) {
+            const float g0 = model::read_scalar_f32(bundle, c0->weight_global_scale);
+            for (std::size_t i = 1; i < names.size(); ++i) {
+                const auto ci = model::detect_ct_nvfp4(bundle, strip_stem(names[i]));
+                if (!ci.has_value()) return false;
+                if (model::read_scalar_f32(bundle, ci->weight_global_scale) != g0) return false;
+            }
+            return true;
+        }
+    }
+    const checkpoint::TensorInfo* t0 = bundle.find(names[0]);
+    if (t0 == nullptr) return false;
+    for (std::size_t i = 1; i < names.size(); ++i) {
+        const checkpoint::TensorInfo* ti = bundle.find(names[i]);
+        if (ti == nullptr || ti->storage != t0->storage) return false;
+    }
+    if (t0->storage == weights::Storage::nvfp4_ggml) {
+        const float g0 = model::read_gguf_nvfp4_dense_scale(bundle, names[0]);
+        for (std::size_t i = 1; i < names.size(); ++i) {
+            if (model::read_gguf_nvfp4_dense_scale(bundle, names[i]) != g0) return false;
+        }
+    }
+    return true;
 }
 
 }  // namespace seppia::models::muse_glimmer

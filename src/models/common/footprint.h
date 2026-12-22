@@ -284,11 +284,36 @@ inline std::string_view strip_tensor_weight_suffix(std::string_view name) noexce
         ".weight",       ".weight_scale_2", ".weight_scale_inv", ".weight_scale",
         ".weight_packed", ".weight_global_scale", ".scales",     ".trellis",
         ".suh",          ".svh",            ".mcg",              ".mul1",
+        ".scale",        ".input_scale",    ".input_global_scale",
     };
     for (const std::string_view sfx : k_sfxs) {
         if (name.ends_with(sfx)) return name.substr(0, name.size() - sfx.size());
     }
     return {};
+}
+
+inline bool is_input_scale_tensor_name(std::string_view name) noexcept {
+    return name.ends_with(".input_scale") || name.ends_with(".input_global_scale");
+}
+
+inline bool is_scale_tensor_name(std::string_view name) noexcept {
+    return name.ends_with(".scale") || name.ends_with(".weight_scale") ||
+           name.ends_with(".weight_scale_2") || name.ends_with(".weight_global_scale") ||
+           name.ends_with(".weight_scale_inv") || is_input_scale_tensor_name(name);
+}
+
+inline bool is_weight_payload_tensor_name(std::string_view name) noexcept {
+    return name.ends_with(".weight") || name.ends_with(".weight_packed") ||
+           name.ends_with(".trellis");
+}
+
+inline bool is_host_scalar_scale_tensor(std::string_view name,
+                                        const checkpoint::TensorInfo& ti) noexcept {
+    if (!name.ends_with(".scale") && !name.ends_with(".weight_scale_2") &&
+        !name.ends_with(".weight_global_scale")) {
+        return false;
+    }
+    return ti.shape.empty() || (ti.shape.size() == 1u && ti.shape[0] == 1);
 }
 
 inline bool span_contains_exact(std::span<const std::string_view> list,
@@ -399,7 +424,7 @@ inline bool is_moe_expert_tensor_name(std::string_view name,
 }
 
 inline bool is_moe_aux_meta_tensor(std::string_view name) noexcept {
-    return name.ends_with(".bias") || name.ends_with("_bias") || name.ends_with(".scale") ||
+    return name.ends_with(".bias") || name.ends_with("_bias") || is_scale_tensor_name(name) ||
            name.ends_with("_scale") || name.ends_with("_scale_inv") ||
            name.ends_with("_scale_2") || name.ends_with("_amax") ||
            name.ends_with("_denominator") || name.ends_with(".scales") || name.ends_with(".suh") ||
@@ -513,6 +538,8 @@ inline std::size_t estimate_pruned_unembed_bytes(int vocab_rows, int hidden,
         if (!kernels::head::pruned::supports_format(eff_fmt)) {
             eff_fmt = weights::DenseFormat::bf16;
         }
+    } else if (head_storage == weights::Storage::nvfp4_ggml) {
+        eff_fmt = weights::DenseFormat::nvfp4;
     } else {
         const auto mapped = model::storage_to_dense(head_storage);
         if (!mapped.has_value()) return 0;
@@ -583,6 +610,7 @@ inline gpu::ModelFootprint probe_standard_footprint(
     bool all_moe_mxfp4_row_major = true;
 
     for (const std::string_view name : bundle.names()) {
+        if (is_input_scale_tensor_name(name)) continue;
         const checkpoint::TensorInfo* ti = bundle.find(name);
         if (ti == nullptr) continue;
         if (is_host_table_tensor_name(name, schema)) {
@@ -600,15 +628,23 @@ inline gpu::ModelFootprint probe_standard_footprint(
         }
         if (is_embed_tensor_name(name, schema)) {
             has_embed = true;
-            if (!embed_storage.has_value()) embed_storage = ti->storage;
-            embed_raw += math::align_up(ti->bytes, std::size_t{256});
+            if (!embed_storage.has_value() && is_weight_payload_tensor_name(name)) {
+                embed_storage = ti->storage;
+            }
+            if (!is_host_scalar_scale_tensor(name, *ti)) {
+                embed_raw += math::align_up(ti->bytes, std::size_t{256});
+            }
             continue;
         }
         if (is_head_tensor_name(name, schema)) {
             has_separate_head = true;
-            if (!head_storage.has_value()) head_storage = ti->storage;
-            fp.lm_head_bytes +=
-                math::align_up(std::max(ti->bytes, s8tc_repacked_bytes(*ti)), std::size_t{256});
+            if (!head_storage.has_value() && is_weight_payload_tensor_name(name)) {
+                head_storage = ti->storage;
+            }
+            if (!is_host_scalar_scale_tensor(name, *ti)) {
+                fp.lm_head_bytes +=
+                    math::align_up(std::max(ti->bytes, s8tc_repacked_bytes(*ti)), std::size_t{256});
+            }
             continue;
         }
         if (cfg.experts > 0 && is_moe_expert_tensor_name(name, schema)) {
@@ -622,8 +658,10 @@ inline gpu::ModelFootprint probe_standard_footprint(
                 if (static_cast<std::size_t>(l) >= layer_expert_total.size()) {
                     layer_expert_total.resize(static_cast<std::size_t>(l) + 1u, 0u);
                 }
-                layer_expert_total[static_cast<std::size_t>(l)] +=
-                    math::align_up(ti->bytes, std::size_t{256});
+                if (!is_host_scalar_scale_tensor(name, *ti)) {
+                    layer_expert_total[static_cast<std::size_t>(l)] +=
+                        math::align_up(ti->bytes, std::size_t{256});
+                }
                 if (!is_moe_aux_meta_tensor(name)) {
                     has_moe_weight_tensor = true;
                     const auto fmt = model::storage_to_expert(ti->storage);
@@ -635,6 +673,7 @@ inline gpu::ModelFootprint probe_standard_footprint(
                 continue;
             }
         }
+        if (is_host_scalar_scale_tensor(name, *ti)) continue;
         fp.static_dense_bytes += storage_tensor_bytes(*ti, profile.precision.dense);
         if (bundle.gguf() != nullptr && ti->shape.size() == 2 &&
             !is_excluded_fp8_repack_tensor(name)) {
@@ -708,7 +747,8 @@ inline gpu::ModelFootprint probe_standard_footprint(
 
     if (cfg.experts > 0) {
         for (std::size_t l = 0; l < layer_expert_total.size(); ++l) {
-            const std::size_t layer_bytes = layer_expert_total[l];
+            const std::size_t layer_bytes =
+                math::align_up(layer_expert_total[l], std::size_t{256});
             if (layer_bytes == 0) continue;
             const std::size_t slab =
                 math::ceil_div(layer_bytes, static_cast<std::size_t>(cfg.experts));

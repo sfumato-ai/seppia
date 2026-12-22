@@ -1054,6 +1054,10 @@ class Loader {
             }
         }
         const checkpoint::TensorInfo& t = bundle_.require(name);
+        if (t.storage == weights::Storage::nvfp4_ggml) {
+            return model::upload_gguf_nvfp4_dense(bundle_, t, rows, cols, heap_, uploader_, stream_,
+                                                  nvfp4_raw_);
+        }
         if (!is_float_storage(t.storage)) {
             const auto fmt = model::storage_to_dense(t.storage);
             SEPPIA_CHECK(fmt.has_value(),
@@ -1239,6 +1243,25 @@ class Loader {
                                  "qwen4 load: float LoRA base numel mismatch for " + nm);
                     host_stage_.upload_bf16_to(wbf_ptr, vals, uploader_, stream_);
                 }
+            } else if (t.storage == weights::Storage::nvfp4_ggml) {
+                SEPPIA_CHECK((cols % model::k_nvfp4_ggml_block_elems) == 0,
+                             "qwen4 load: nvfp4_ggml LoRA target needs cols % 64 == 0: " + nm);
+                const std::size_t code_a = math::align_up(elems / 2u, std::size_t{256});
+                const std::size_t sc_a = math::align_up(elems / 16u, std::size_t{256});
+                auto* raw_base = static_cast<std::byte*>(
+                    acquire_stage(lora_raw_stage_, code_a + sc_a, k_quant_stage_retain_bytes,
+                                  temp_raw));
+                std::size_t off = 0;
+                const model::TensorUploadPart part{&t, rows};
+                const weights::Dense src = model::upload_gguf_nvfp4_dense_parts(
+                    bundle_, std::span<const model::TensorUploadPart>(&part, 1), rows, cols,
+                    [&](std::size_t bytes) -> void* {
+                        void* p = raw_base + off;
+                        off += math::align_up(bytes, std::size_t{256});
+                        return p;
+                    },
+                    uploader_, stream_, nvfp4_raw_);
+                kernels::dense::dequant_rows(src, wbf_ptr, stream_);
             } else {
                 const auto fmt = model::storage_to_dense(t.storage);
                 SEPPIA_CHECK(fmt.has_value(), "qwen4 load: unsupported LoRA base format for " + nm);
@@ -1628,14 +1651,8 @@ class Loader {
                     model::upload_pair(codes.data(), codes.size(), scales.data(), scales.size(),
                                        heap_, uploader_, stream_, out_w, out_sc);
                 }
-                std::vector<float> gguf_sc;
-                std::string sc_name = t.name;
-                if (const std::size_t pos = sc_name.rfind(".weight"); pos != std::string::npos) {
-                    sc_name.replace(pos, 7, ".scale");
-                }
-                if (bundle_.contains(sc_name)) gguf_sc = bundle_.read_f32(sc_name);
-                std::vector<float> factors(static_cast<std::size_t>(num_experts));
-                model::resolve_nvfp4_factors(gguf_sc, num_experts, factors);
+                const std::vector<float> factors =
+                    model::read_gguf_nvfp4_expert_scales(bundle_, t.name, num_experts);
                 out_fac = upload_f32(factors);
                 out_fmt = weights::ExpertFormat::nvfp4;
                 return;
@@ -1980,51 +1997,68 @@ class Loader {
         } else {
             const checkpoint::TensorInfo& wg = bundle_.require(pfx + "ffn_gate_exps.weight");
             const checkpoint::TensorInfo& wu = bundle_.require(pfx + "ffn_up_exps.weight");
-            auto alloc_w13 = [&](std::size_t bytes) -> std::byte* {
-                if (on_host) {
-                    cuda::PinnedHost& m = alloc_host(bytes, wg.name + "+" + wu.name);
-                    ex.w13 = m.device_ptr();
-                    return m.data();
-                }
-                auto* d = static_cast<std::byte*>(heap_.alloc(bytes, 256));
-                ex.w13 = d;
-                return d;
-            };
-            if (is_uniform_separate_gate_up(wg, wu)) {
-                SEPPIA_CHECK((wg.bytes % static_cast<std::size_t>(num_experts)) == 0,
-                             "qwen4 load: expert byte alignment mismatch");
-                const std::size_t exp_bytes = wg.bytes / static_cast<std::size_t>(num_experts);
-                std::byte* dst = alloc_w13(wg.bytes + wu.bytes);
-                for (int e = 0; e < num_experts; ++e) {
-                    const std::size_t src_off = static_cast<std::size_t>(e) * exp_bytes;
-                    const std::size_t dst_off = split_half_off(e, 0, exp_bytes);
-                    if (on_host) {
-                        queue_host_slice(wg, dst + dst_off, src_off, exp_bytes);
-                        queue_host_slice(wu, dst + dst_off + exp_bytes, src_off, exp_bytes);
-                    } else {
-                        queue_slice(wg, dst + dst_off, src_off, exp_bytes);
-                        queue_slice(wu, dst + dst_off + exp_bytes, src_off, exp_bytes);
-                    }
-                }
-                ex.w13_format = *model::storage_to_expert(wg.storage);
+            if (wg.storage == weights::Storage::nvfp4_ggml &&
+                wu.storage == weights::Storage::nvfp4_ggml) {
+                const model::GgufNvfp4SeparateGateUpOut res =
+                    model::upload_gguf_nvfp4_separate_gate_up_experts(
+                        bundle_, wg, wu, num_experts, inter, hidden, on_host,
+                        [&](std::size_t bytes, std::string_view tag, const void*& dev_out,
+                            const void**) -> std::byte* {
+                            return alloc_expert_plane(bytes, tag, on_host, alloc_host, dev_out);
+                        },
+                        uploader_, stream_);
+                ex.w13 = res.w13;
+                ex.w13_scale = res.w13_scale;
+                ex.w13_factor = upload_f32(res.factors);
+                ex.w13_format = weights::ExpertFormat::nvfp4;
+                ex.gate_up = weights::GateUpLayout::interleaved;
             } else {
-                SEPPIA_CHECK(wg.shape.size() == 3 && wu.shape.size() == 3 && wg.shape == wu.shape &&
-                                 wg.shape[0] == hidden && wg.shape[1] == inter &&
-                                 wg.shape[2] == num_experts,
-                             "qwen4 load: mismatched separate gate/up expert shapes");
-                SEPPIA_CHECK(hidden > 0 && inter > 0 && num_experts > 0 && (hidden % 32) == 0,
-                             "qwen4 load: invalid separate gate/up expert dimensions");
-                const weights::ExpertFormat target_fmt =
-                    mixed_gate_up_format(wg.storage, wu.storage);
-                const std::size_t dst_half_bytes = mixed_half_bytes(target_fmt, inter, hidden);
-                const std::size_t dst_total_bytes =
-                    static_cast<std::size_t>(num_experts) * 2u * dst_half_bytes;
-                std::byte* dst = alloc_w13(dst_total_bytes);
-                load_mixed_separate_gate_up(wg, wu, num_experts, inter, hidden, dst, on_host,
-                                            target_fmt, dst_half_bytes);
-                ex.w13_format = target_fmt;
-                ++mixed_gate_up_layers_;
-                mixed_gate_up_bytes_ += math::align_up(dst_total_bytes, std::size_t{256});
+                auto alloc_w13 = [&](std::size_t bytes) -> std::byte* {
+                    if (on_host) {
+                        cuda::PinnedHost& m = alloc_host(bytes, wg.name + "+" + wu.name);
+                        ex.w13 = m.device_ptr();
+                        return m.data();
+                    }
+                    auto* d = static_cast<std::byte*>(heap_.alloc(bytes, 256));
+                    ex.w13 = d;
+                    return d;
+                };
+                if (is_uniform_separate_gate_up(wg, wu)) {
+                    SEPPIA_CHECK((wg.bytes % static_cast<std::size_t>(num_experts)) == 0,
+                                 "qwen4 load: expert byte alignment mismatch");
+                    const std::size_t exp_bytes = wg.bytes / static_cast<std::size_t>(num_experts);
+                    std::byte* dst = alloc_w13(wg.bytes + wu.bytes);
+                    for (int e = 0; e < num_experts; ++e) {
+                        const std::size_t src_off = static_cast<std::size_t>(e) * exp_bytes;
+                        const std::size_t dst_off = split_half_off(e, 0, exp_bytes);
+                        if (on_host) {
+                            queue_host_slice(wg, dst + dst_off, src_off, exp_bytes);
+                            queue_host_slice(wu, dst + dst_off + exp_bytes, src_off, exp_bytes);
+                        } else {
+                            queue_slice(wg, dst + dst_off, src_off, exp_bytes);
+                            queue_slice(wu, dst + dst_off + exp_bytes, src_off, exp_bytes);
+                        }
+                    }
+                    ex.w13_format = *model::storage_to_expert(wg.storage);
+                } else {
+                    SEPPIA_CHECK(wg.shape.size() == 3 && wu.shape.size() == 3 &&
+                                     wg.shape == wu.shape && wg.shape[0] == hidden &&
+                                     wg.shape[1] == inter && wg.shape[2] == num_experts,
+                                 "qwen4 load: mismatched separate gate/up expert shapes");
+                    SEPPIA_CHECK(hidden > 0 && inter > 0 && num_experts > 0 && (hidden % 32) == 0,
+                                 "qwen4 load: invalid separate gate/up expert dimensions");
+                    const weights::ExpertFormat target_fmt =
+                        mixed_gate_up_format(wg.storage, wu.storage);
+                    const std::size_t dst_half_bytes = mixed_half_bytes(target_fmt, inter, hidden);
+                    const std::size_t dst_total_bytes =
+                        static_cast<std::size_t>(num_experts) * 2u * dst_half_bytes;
+                    std::byte* dst = alloc_w13(dst_total_bytes);
+                    load_mixed_separate_gate_up(wg, wu, num_experts, inter, hidden, dst, on_host,
+                                                target_fmt, dst_half_bytes);
+                    ex.w13_format = target_fmt;
+                    ++mixed_gate_up_layers_;
+                    mixed_gate_up_bytes_ += math::align_up(dst_total_bytes, std::size_t{256});
+                }
             }
         }
 
@@ -3412,9 +3446,9 @@ CheckpointLoad load_checkpoint_weights(const RuntimeConfig& cfg, const ModelConf
                              bundle.contains(mtp_pfx + "nextn.enorm.weight") &&
                              bundle.contains(mtp_pfx + "nextn.hnorm.weight");
     } else {
-        w->has_mtp_tensors = bundle.contains("mtp.fc_embedding.weight") &&
-                             bundle.contains("mtp.fc_hidden.weight") &&
-                             bundle.contains("mtp.layers.0.self_attn.q_proj.weight");
+        w->has_mtp_tensors = has_hf_linear(bundle, "mtp.fc_embedding.weight") &&
+                             has_hf_linear(bundle, "mtp.fc_hidden.weight") &&
+                             has_hf_linear(bundle, "mtp.layers.0.self_attn.q_proj.weight");
         if (!w->has_mtp_tensors && ld.exl3_moe_layers() > 0) {
             for (const std::string_view n : bundle.names()) {
                 if ((n.starts_with("mtp.") || n.starts_with("model.mtp.")) &&

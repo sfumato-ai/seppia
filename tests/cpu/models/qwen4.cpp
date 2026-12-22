@@ -1568,6 +1568,133 @@ void test_qwen4_prefill_scratch_probe_finalize_allocate_parity() {
     SEPPIA_TEST_EQ(models::step_down_prefill_chunk(1024, 2048), 2048);
 }
 
+void test_modelopt_nvfp4_radixark_qwen4_bundle() {
+    const test::TempDir tmp("seppia_qwen4_radixark_nvfp4");
+    const std::filesystem::path dir = tmp.child("ckpt");
+    test::write_text_file(
+        dir / "config.json",
+        R"({"model_type":"qwen4_moe","image_token_id":248056,"text_config":{"model_type":"qwen4_moe_text",
+            "hidden_size":256,"num_hidden_layers":4,"num_attention_heads":4,"num_key_value_heads":2,
+            "head_dim":64,"moe_intermediate_size":64,"shared_expert_intermediate_size":64,
+            "num_experts":4,"num_experts_per_tok":2,"vocab_size":512,"rope_theta":10000000.0,
+            "partial_rotary_factor":0.25,"rms_norm_eps":1e-6,"full_attention_interval":4,
+            "hc_count":4,"hc_lowrank":64,"linear_num_key_heads":4,"linear_num_value_heads":8,
+            "linear_key_head_dim":32,"linear_conv_kernel_dim":4,"indexer_n_heads":2,
+            "indexer_head_dim":32,"indexer_budget":256,"indexer_compress_ratio":4,
+            "ple_layer_ids":[2],"ple_embed_dim":256,"ngram_size":3,"heads_per_ngram":8,
+            "ple_conv_kernel_size":4,"eos_token_id":[248044],"mtp":{"num_hidden_layers":1}}})");
+
+    const std::vector<std::byte> embed_bf16(std::size_t{512} * 256 * 2, std::byte{0});
+    const std::vector<std::byte> head_bf16(std::size_t{512} * 256 * 2, std::byte{0});
+    const std::vector<std::byte> dense_u8(std::size_t{256} * 128, std::byte{0x12});
+    const std::vector<std::byte> dense_sc(std::size_t{256} * 16, std::byte{0x38});
+    const float f_w2 = 0.25f;
+    const float f_in = 0.5f;
+    const std::span<const std::byte> b_w2(reinterpret_cast<const std::byte*>(&f_w2), sizeof(f_w2));
+    const std::span<const std::byte> b_in(reinterpret_cast<const std::byte*>(&f_in), sizeof(f_in));
+
+    const std::vector<std::byte> exp_u8(std::size_t{64} * 128, std::byte{0x34});
+    const std::vector<std::byte> exp_sc(std::size_t{64} * 16, std::byte{0x38});
+    const std::vector<std::byte> exp_down_u8(std::size_t{256} * 32, std::byte{0x56});
+    const std::vector<std::byte> exp_down_sc(std::size_t{256} * 4, std::byte{0x38});
+
+    const std::vector<std::byte> ple_s0(std::size_t{16} * 128, std::byte{0x38});
+    const std::vector<std::byte> ple_s1(std::size_t{16} * 128, std::byte{0x38});
+    const uint16_t ple_sc_bf16 = 0x3ba8u;
+    const std::span<const std::byte> ple_sc_bytes(
+        reinterpret_cast<const std::byte*>(&ple_sc_bf16), sizeof(ple_sc_bf16));
+
+    const std::vector<std::byte> mtp_bf16(std::size_t{64} * 256 * 2, std::byte{0});
+
+    std::vector<safetensors::WriteTensor> tensors;
+    tensors.push_back({"model.language_model.embed_tokens.weight", weights::Storage::bf16,
+                       {512, 256}, embed_bf16});
+    tensors.push_back({"lm_head.weight", weights::Storage::bf16, {512, 256}, head_bf16});
+
+    const std::string q_pfx = "model.language_model.layers.0.self_attn.q_proj.";
+    tensors.push_back({q_pfx + "input_scale", weights::Storage::f32, {}, b_in});
+    tensors.push_back({q_pfx + "weight", weights::Storage::u8, {256, 128}, dense_u8});
+    tensors.push_back({q_pfx + "weight_scale", weights::Storage::fp8_e4m3, {256, 16}, dense_sc});
+    tensors.push_back({q_pfx + "weight_scale_2", weights::Storage::f32, {}, b_w2});
+
+    for (int e = 0; e < 4; ++e) {
+        const std::string ep =
+            "model.language_model.layers.0.mlp.experts." + std::to_string(e) + ".";
+        for (const char* proj : {"gate_proj", "up_proj"}) {
+            const std::string pp = ep + proj + ".";
+            tensors.push_back({pp + "input_scale", weights::Storage::f32, {}, b_in});
+            tensors.push_back({pp + "weight", weights::Storage::u8, {64, 128}, exp_u8});
+            tensors.push_back({pp + "weight_scale", weights::Storage::fp8_e4m3, {64, 16}, exp_sc});
+            tensors.push_back({pp + "weight_scale_2", weights::Storage::f32, {}, b_w2});
+        }
+        const std::string dp = ep + "down_proj.";
+        tensors.push_back({dp + "input_scale", weights::Storage::f32, {}, b_in});
+        tensors.push_back({dp + "weight", weights::Storage::u8, {256, 32}, exp_down_u8});
+        tensors.push_back({dp + "weight_scale", weights::Storage::fp8_e4m3, {256, 4}, exp_down_sc});
+        tensors.push_back({dp + "weight_scale_2", weights::Storage::f32, {}, b_w2});
+    }
+
+    const std::string ple_pfx =
+        "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.";
+    tensors.push_back({ple_pfx + "shard_0.weight", weights::Storage::fp8_e4m3, {16, 128}, ple_s0});
+    tensors.push_back({ple_pfx + "shard_1.weight", weights::Storage::fp8_e4m3, {16, 128}, ple_s1});
+    tensors.push_back({ple_pfx + "weight_scale", weights::Storage::bf16, {1}, ple_sc_bytes});
+
+    tensors.push_back({"mtp.fc.weight", weights::Storage::bf16, {64, 256}, mtp_bf16});
+    tensors.push_back(
+        {"mtp.layers.0.mlp.experts.0.gate_proj.weight", weights::Storage::bf16, {64, 256}, mtp_bf16});
+
+    safetensors::write_file(dir / "model.safetensors", tensors);
+
+    const models::DetectedModel det = models::detect_model(dir);
+    SEPPIA_TEST_CHECK(det.family == models::ArchFamily::qwen4);
+    SEPPIA_TEST_CHECK(det.config.has_mtp);
+
+    const checkpoint::Bundle bundle(dir);
+    const auto nv_dense =
+        model::detect_nvfp4_dense(bundle, "model.language_model.layers.0.self_attn.q_proj");
+    SEPPIA_TEST_CHECK(nv_dense.has_value());
+    SEPPIA_TEST_CHECK(!nv_dense->invert_global);
+    const model::Nvfp4DenseScales sc = model::read_nvfp4_dense_scales(bundle, *nv_dense);
+    SEPPIA_TEST_EQ(sc.global_scale, f_w2);
+    SEPPIA_TEST_EQ(sc.act_scale, f_in);
+
+    for (int e = 0; e < 4; ++e) {
+        const std::string ep =
+            "model.language_model.layers.0.mlp.experts." + std::to_string(e) + ".";
+        for (const char* proj : {"gate_proj", "up_proj", "down_proj"}) {
+            const auto mo = model::detect_modelopt_nvfp4(bundle, ep + proj);
+            SEPPIA_TEST_CHECK(mo.has_value());
+            SEPPIA_TEST_EQ(model::read_scalar_f32(bundle, mo->weight_scale_2), f_w2);
+            SEPPIA_TEST_EQ(model::read_nvfp4_input_scale(bundle, mo->input_scale, false), f_in);
+        }
+    }
+
+    gpu::Facts facts{};
+    facts.cc_major = 8;
+    facts.cc_minor = 9;
+    facts.sms = 128;
+    facts.vram_bytes = std::size_t{24} << 30;
+    facts.has_fp8 = true;
+    models::FootprintProbeInput fp_in{};
+    fp_in.model_path = dir;
+    fp_in.config = det.config;
+    fp_in.facts = facts;
+    fp_in.profile = gpu::pick(facts, gpu::Preset::auto_pick, {}, det.config);
+    const gpu::ModelFootprint fp = models::probe_footprint(det, fp_in);
+    SEPPIA_TEST_CHECK(!fp.moe_layers.empty());
+    SEPPIA_TEST_CHECK(fp.moe_layers[0].expert_slab_bytes > 0);
+    SEPPIA_TEST_EQ(fp.aux_mmap_bytes, ple_s0.size() + ple_s1.size() + ple_sc_bytes.size());
+    SEPPIA_TEST_EQ(fp.lm_head_bytes, head_bf16.size());
+
+    q4::PleHostTable ple_tbl;
+    const q4::PleParams pp = q4::PleParams::from_config(ModelConfig::qwen4_35b_a3b());
+    SEPPIA_TEST_CHECK(ple_tbl.load_from_bundle(pp, bundle, false));
+    SEPPIA_TEST_CHECK(ple_tbl.storage() == weights::Storage::fp8_e4m3);
+    SEPPIA_TEST_EQ(ple_tbl.total_rows(), uint64_t{32});
+    SEPPIA_TEST_EQ(ple_tbl.fp8_scale(), 0.005126953125f);
+}
+
 }  // namespace
 
 int main() {
@@ -1590,5 +1717,6 @@ int main() {
         test_qwen4_mtp_window_and_batch_keys();
         test_mrope_positions_and_incremental_delta();
         test_qwen4_prefill_scratch_probe_finalize_allocate_parity();
+        test_modelopt_nvfp4_radixark_qwen4_bundle();
     });
 }

@@ -4,10 +4,14 @@
 #include "core/cuda_check.h"
 #include "core/memory.h"
 #include "kernels/dense/dense.h"
+#include "models/common/nvfp4_reorder.h"
+
+#include <cuda_runtime.h>
 
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <limits>
 #include <vector>
 
@@ -154,6 +158,248 @@ void upload_split_q8_0_chunked(std::span<const TensorUploadPart> parts, int tota
                                    ds_base + row_off_blks * sizeof(uint16_t), stream);
         cuda::sync_setup(stream);
     }
+}
+
+namespace {
+
+const void* read_tensor_range(const checkpoint::Bundle& bundle, const checkpoint::TensorInfo& ti,
+                              std::size_t offset_bytes, std::size_t len_bytes,
+                              std::vector<std::byte>& scratch, cuda::Uploader& uploader) {
+    if (ti.mapped != nullptr) {
+        if (ti.mapped->prefers_cached_read() ||
+            !ti.mapped->is_cached(static_cast<std::size_t>(ti.file_offset) + offset_bytes,
+                                  len_bytes)) {
+            scratch.resize(len_bytes);
+            uploader.read_host(scratch.data(), ti.mapped, ti.file_offset + offset_bytes, len_bytes);
+            return scratch.data();
+        }
+        return ti.data + offset_bytes;
+    }
+    if (ti.data != nullptr) return ti.data + offset_bytes;
+    scratch.resize(ti.bytes);
+    bundle.read_bytes(ti.name, scratch.data(), scratch.size());
+    return scratch.data() + offset_bytes;
+}
+
+}  // namespace
+
+weights::Dense upload_gguf_nvfp4_dense_parts(
+    const checkpoint::Bundle& bundle, std::span<const TensorUploadPart> parts, int total_rows,
+    int cols, const std::function<void*(std::size_t)>& alloc_dev, cuda::Uploader& uploader,
+    Stream stream, std::vector<std::byte>& raw_scratch) {
+    SEPPIA_CHECK(!parts.empty(), "model::upload_gguf_nvfp4_dense_parts: empty parts");
+    SEPPIA_CHECK(alloc_dev != nullptr, "model::upload_gguf_nvfp4_dense_parts: null allocator");
+    SEPPIA_CHECK(total_rows > 0 && cols > 0 && (cols % k_nvfp4_ggml_block_elems) == 0,
+                 "model::upload_gguf_nvfp4_dense_parts: cols must be positive multiple of 64");
+
+    const std::size_t src_row_bytes =
+        static_cast<std::size_t>(cols / k_nvfp4_ggml_block_elems) * sizeof(BlockNvfp4Ggml);
+    const std::size_t code_row_bytes = static_cast<std::size_t>(cols / 2);
+    const std::size_t scale_row_bytes = static_cast<std::size_t>(cols / k_nvfp4_subblock_elems);
+
+    SEPPIA_CHECK(parts[0].info != nullptr, "model::upload_gguf_nvfp4_dense_parts: null part");
+    const float global_scale = read_gguf_nvfp4_dense_scale(bundle, parts[0].info->name);
+
+    int copy_rows_total = 0;
+    for (std::size_t i = 0; i < parts.size(); ++i) {
+        const checkpoint::TensorInfo* ti = parts[i].info;
+        SEPPIA_CHECK(ti != nullptr && ti->storage == weights::Storage::nvfp4_ggml,
+                     "model::upload_gguf_nvfp4_dense_parts: expected nvfp4_ggml storage");
+        SEPPIA_CHECK(parts[i].rows > 0, "model::upload_gguf_nvfp4_dense_parts: invalid part rows");
+        const std::size_t min_bytes = static_cast<std::size_t>(parts[i].rows) * src_row_bytes;
+        SEPPIA_CHECK(ti->bytes >= min_bytes && (ti->bytes % src_row_bytes) == 0,
+                     "model::upload_gguf_nvfp4_dense_parts: byte size mismatch for " + ti->name);
+        if (parts.size() > 1u) {
+            SEPPIA_CHECK(ti->bytes == min_bytes,
+                         "model::upload_gguf_nvfp4_dense_parts: exact byte size required for " +
+                             ti->name);
+        }
+        if (i > 0u) {
+            const float part_scale = read_gguf_nvfp4_dense_scale(bundle, ti->name);
+            SEPPIA_CHECK(part_scale == global_scale,
+                         "model::upload_gguf_nvfp4_dense_parts: mismatched .scale across fused "
+                         "parts (" +
+                             ti->name + ")");
+        }
+        copy_rows_total += parts[i].rows;
+    }
+    SEPPIA_CHECK(copy_rows_total <= total_rows,
+                 "model::upload_gguf_nvfp4_dense_parts: part rows exceed total_rows");
+
+    const std::size_t total_code_bytes = static_cast<std::size_t>(total_rows) * code_row_bytes;
+    const std::size_t total_scale_bytes = static_cast<std::size_t>(total_rows) * scale_row_bytes;
+    auto* d_codes = static_cast<std::byte*>(alloc_dev(total_code_bytes));
+    auto* d_scales = static_cast<std::byte*>(alloc_dev(total_scale_bytes));
+    if (copy_rows_total < total_rows) {
+        const std::size_t copy_c = static_cast<std::size_t>(copy_rows_total) * code_row_bytes;
+        const std::size_t copy_s = static_cast<std::size_t>(copy_rows_total) * scale_row_bytes;
+        CUDA_CHECK(cudaMemsetAsync(d_codes + copy_c, 0, total_code_bytes - copy_c,
+                                   static_cast<cudaStream_t>(stream)));
+        CUDA_CHECK(cudaMemsetAsync(d_scales + copy_s, 0, total_scale_bytes - copy_s,
+                                   static_cast<cudaStream_t>(stream)));
+    }
+
+    const std::size_t row_working_bytes = src_row_bytes + code_row_bytes + scale_row_bytes;
+    const int chunk_rows = static_cast<int>(
+        std::clamp<std::size_t>(k_nvfp4_chunk_bytes / std::max<std::size_t>(1u, row_working_bytes),
+                                1u, static_cast<std::size_t>(copy_rows_total)));
+    std::vector<uint8_t> codes_buf(static_cast<std::size_t>(chunk_rows) * code_row_bytes);
+    std::vector<uint8_t> scales_buf(static_cast<std::size_t>(chunk_rows) * scale_row_bytes);
+
+    int dst_row = 0;
+    for (const TensorUploadPart& part : parts) {
+        const checkpoint::TensorInfo& ti = *part.info;
+        for (int r = 0; r < part.rows; r += chunk_rows) {
+            const int cur = std::min(chunk_rows, part.rows - r);
+            const std::size_t src_off = static_cast<std::size_t>(r) * src_row_bytes;
+            const std::size_t src_len = static_cast<std::size_t>(cur) * src_row_bytes;
+            const void* src_ptr =
+                read_tensor_range(bundle, ti, src_off, src_len, raw_scratch, uploader);
+            reorder_nvfp4_matrix(src_ptr, cur, cols, codes_buf.data(), scales_buf.data());
+            const std::size_t cur_c = static_cast<std::size_t>(cur) * code_row_bytes;
+            const std::size_t cur_s = static_cast<std::size_t>(cur) * scale_row_bytes;
+            const std::array<cuda::UploadSlice, 2> slices = {{
+                {nullptr, 0, cur_c, d_codes + static_cast<std::size_t>(dst_row) * code_row_bytes,
+                 reinterpret_cast<const std::byte*>(codes_buf.data())},
+                {nullptr, 0, cur_s, d_scales + static_cast<std::size_t>(dst_row) * scale_row_bytes,
+                 reinterpret_cast<const std::byte*>(scales_buf.data())},
+            }};
+            uploader.upload(slices, stream);
+            dst_row += cur;
+        }
+    }
+
+    weights::Dense out{};
+    out.data = d_codes;
+    out.scales = d_scales;
+    out.rows = total_rows;
+    out.cols = cols;
+    out.format = weights::DenseFormat::nvfp4;
+    out.global_scale = global_scale;
+    out.act_scale = 0.0f;
+    return out;
+}
+
+weights::Dense upload_gguf_nvfp4_dense(const checkpoint::Bundle& bundle,
+                                       const checkpoint::TensorInfo& tensor, int rows, int cols,
+                                       cuda::Heap& heap, cuda::Uploader& uploader, Stream stream,
+                                       std::vector<std::byte>& raw_scratch, int copy_rows) {
+    const int eff_copy = copy_rows > 0 ? copy_rows : rows;
+    if (copy_rows <= 0) {
+        SEPPIA_CHECK(cols > 0 && (cols % k_nvfp4_ggml_block_elems) == 0,
+                     "model::upload_gguf_nvfp4_dense: cols must be positive multiple of 64");
+        const std::size_t expect = static_cast<std::size_t>(rows) *
+                                   static_cast<std::size_t>(cols / k_nvfp4_ggml_block_elems) *
+                                   sizeof(BlockNvfp4Ggml);
+        SEPPIA_CHECK(tensor.bytes == expect,
+                     "model::upload_gguf_nvfp4_dense: byte size mismatch for " + tensor.name);
+    }
+    const TensorUploadPart part{&tensor, eff_copy};
+    return upload_gguf_nvfp4_dense_parts(
+        bundle, std::span<const TensorUploadPart>(&part, 1), rows, cols,
+        [&heap](std::size_t bytes) { return heap.alloc(bytes, 256); }, uploader, stream,
+        raw_scratch);
+}
+
+GgufNvfp4SeparateGateUpOut upload_gguf_nvfp4_separate_gate_up_experts(
+    const checkpoint::Bundle& bundle, const checkpoint::TensorInfo& wg,
+    const checkpoint::TensorInfo& wu, int num_experts, int inter, int hidden, bool on_host,
+    const std::function<std::byte*(std::size_t, std::string_view, const void*&, const void**)>&
+        alloc_plane,
+    cuda::Uploader& uploader, Stream stream, const void** out_w13_host) {
+    SEPPIA_CHECK(wg.storage == weights::Storage::nvfp4_ggml &&
+                     wu.storage == weights::Storage::nvfp4_ggml,
+                 "model::upload_gguf_nvfp4_separate_gate_up_experts: expected nvfp4_ggml storage");
+    SEPPIA_CHECK(num_experts > 0 && inter > 0 && hidden > 0 &&
+                     (hidden % k_nvfp4_ggml_block_elems) == 0,
+                 "model::upload_gguf_nvfp4_separate_gate_up_experts: invalid dimensions");
+    SEPPIA_CHECK(alloc_plane != nullptr,
+                 "model::upload_gguf_nvfp4_separate_gate_up_experts: null plane allocator");
+
+    const std::size_t src_exp_bytes =
+        static_cast<std::size_t>(inter) *
+        static_cast<std::size_t>(hidden / k_nvfp4_ggml_block_elems) * sizeof(BlockNvfp4Ggml);
+    const std::size_t expected_bytes = static_cast<std::size_t>(num_experts) * src_exp_bytes;
+    SEPPIA_CHECK(wg.bytes == expected_bytes && wu.bytes == expected_bytes,
+                 "model::upload_gguf_nvfp4_separate_gate_up_experts: byte size mismatch for " +
+                     wg.name + " / " + wu.name);
+
+    const std::vector<float> gate_factors =
+        read_gguf_nvfp4_expert_scales(bundle, wg.name, num_experts);
+    const std::vector<float> up_factors =
+        read_gguf_nvfp4_expert_scales(bundle, wu.name, num_experts);
+
+    const std::size_t exp_code_bytes = 2u * static_cast<std::size_t>(inter) * (hidden / 2);
+    const std::size_t exp_scale_bytes =
+        2u * static_cast<std::size_t>(inter) * (hidden / k_nvfp4_subblock_elems);
+    const std::size_t total_code_bytes = static_cast<std::size_t>(num_experts) * exp_code_bytes;
+    const std::size_t total_scale_bytes = static_cast<std::size_t>(num_experts) * exp_scale_bytes;
+
+    GgufNvfp4SeparateGateUpOut out{};
+    out.factors.resize(static_cast<std::size_t>(num_experts), 0.0f);
+    std::byte* dst_codes =
+        alloc_plane(total_code_bytes, wg.name + "+" + wu.name + ".codes", out.w13, out_w13_host);
+    std::byte* dst_scales =
+        alloc_plane(total_scale_bytes, wg.name + "+" + wu.name + ".scales", out.w13_scale, nullptr);
+    if (on_host) {
+        SEPPIA_CHECK(dst_codes != nullptr && dst_scales != nullptr,
+                     "model::upload_gguf_nvfp4_separate_gate_up_experts: null host plane");
+    } else {
+        SEPPIA_CHECK(out.w13 != nullptr && out.w13_scale != nullptr,
+                     "model::upload_gguf_nvfp4_separate_gate_up_experts: null device plane");
+    }
+    auto* dev_codes = static_cast<std::byte*>(const_cast<void*>(out.w13));
+    auto* dev_scales = static_cast<std::byte*>(const_cast<void*>(out.w13_scale));
+
+    const std::size_t per_exp_working =
+        2u * src_exp_bytes + (on_host ? std::size_t{0} : (exp_code_bytes + exp_scale_bytes));
+    const int chunk_experts = static_cast<int>(std::clamp<std::size_t>(
+        k_nvfp4_chunk_bytes / std::max<std::size_t>(1u, per_exp_working), 1u,
+        static_cast<std::size_t>(num_experts)));
+
+    std::vector<std::byte> raw_gate;
+    std::vector<std::byte> raw_up;
+    std::vector<uint8_t> stage_codes;
+    std::vector<uint8_t> stage_scales;
+    if (!on_host) {
+        stage_codes.resize(static_cast<std::size_t>(chunk_experts) * exp_code_bytes);
+        stage_scales.resize(static_cast<std::size_t>(chunk_experts) * exp_scale_bytes);
+    }
+
+    for (int e = 0; e < num_experts; e += chunk_experts) {
+        const int cur = std::min(chunk_experts, num_experts - e);
+        const auto eu = static_cast<std::size_t>(e);
+        const auto cur_u = static_cast<std::size_t>(cur);
+        const std::size_t src_off = eu * src_exp_bytes;
+        const std::size_t src_len = cur_u * src_exp_bytes;
+        const void* gate_ptr = read_tensor_range(bundle, wg, src_off, src_len, raw_gate, uploader);
+        const void* up_ptr = read_tensor_range(bundle, wu, src_off, src_len, raw_up, uploader);
+
+        uint8_t* codes_dst =
+            on_host ? reinterpret_cast<uint8_t*>(dst_codes + eu * exp_code_bytes)
+                    : stage_codes.data();
+        uint8_t* scales_dst =
+            on_host ? reinterpret_cast<uint8_t*>(dst_scales + eu * exp_scale_bytes)
+                    : stage_scales.data();
+
+        reorder_nvfp4_separate_gate_up_experts(
+            gate_ptr, std::span<const float>(gate_factors.data() + eu, cur_u), up_ptr,
+            std::span<const float>(up_factors.data() + eu, cur_u), cur, inter, hidden, codes_dst,
+            scales_dst, std::span<float>(out.factors.data() + eu, cur_u));
+
+        if (!on_host) {
+            const std::size_t cur_c = cur_u * exp_code_bytes;
+            const std::size_t cur_s = cur_u * exp_scale_bytes;
+            const std::array<cuda::UploadSlice, 2> slices = {{
+                {nullptr, 0, cur_c, dev_codes + eu * exp_code_bytes,
+                 reinterpret_cast<const std::byte*>(stage_codes.data())},
+                {nullptr, 0, cur_s, dev_scales + eu * exp_scale_bytes,
+                 reinterpret_cast<const std::byte*>(stage_scales.data())},
+            }};
+            uploader.upload(slices, stream);
+        }
+    }
+    return out;
 }
 
 }  // namespace seppia::model

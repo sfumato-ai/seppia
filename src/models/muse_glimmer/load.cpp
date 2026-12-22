@@ -215,44 +215,7 @@ class Loader {
     }
 
     bool can_fuse_parts(std::span<const std::string> names, bool check_input_scale) const {
-        if (names.size() < 2) return false;
-        const auto m0 = find_modelopt_nvfp4(names[0]);
-        if (m0.has_value()) {
-            const float s2_0 = model::read_scalar_f32(bundle_, m0->weight_scale_2);
-            const bool has_in0 = !m0->input_scale.empty();
-            const float in0 = has_in0 ? model::read_scalar_f32(bundle_, m0->input_scale) : 0.0f;
-            for (std::size_t i = 1; i < names.size(); ++i) {
-                const auto mi = find_modelopt_nvfp4(names[i]);
-                if (!mi.has_value()) return false;
-                const float s2_i = model::read_scalar_f32(bundle_, mi->weight_scale_2);
-                if (s2_i != s2_0) return false;
-                if (check_input_scale) {
-                    const bool has_ini = !mi->input_scale.empty();
-                    if (has_ini != has_in0) return false;
-                    if (has_ini && model::read_scalar_f32(bundle_, mi->input_scale) != in0) {
-                        return false;
-                    }
-                }
-            }
-            return true;
-        }
-        const auto c0 = find_ct_nvfp4(names[0]);
-        if (c0.has_value()) {
-            const float g0 = model::read_scalar_f32(bundle_, c0->weight_global_scale);
-            for (std::size_t i = 1; i < names.size(); ++i) {
-                const auto ci = find_ct_nvfp4(names[i]);
-                if (!ci.has_value()) return false;
-                if (model::read_scalar_f32(bundle_, ci->weight_global_scale) != g0) return false;
-            }
-            return true;
-        }
-        const checkpoint::TensorInfo* t0 = bundle_.find(names[0]);
-        if (t0 == nullptr) return false;
-        for (std::size_t i = 1; i < names.size(); ++i) {
-            const checkpoint::TensorInfo* ti = bundle_.find(names[i]);
-            if (ti == nullptr || ti->storage != t0->storage) return false;
-        }
-        return true;
+        return muse_glimmer::can_fuse_parts(bundle_, names, check_input_scale);
     }
 
     void init_lora(bool any_fused_qkvg, bool any_fused_gate_up) {
@@ -567,6 +530,25 @@ class Loader {
             out.cols = cols;
             out.format = weights::DenseFormat::bf16;
             record_format(weights::DenseFormat::bf16);
+            return out;
+        }
+        if (t0.storage == weights::Storage::nvfp4_ggml) {
+            SEPPIA_CHECK(!has_lora_target,
+                         "muse_glimmer::load: LoRA folding onto GGUF NVFP4 weights is not "
+                         "supported (" +
+                             std::string(lora_key) + ")");
+            std::vector<model::TensorUploadPart> parts;
+            parts.reserve(names.size());
+            for (std::size_t i = 0; i < names.size(); ++i) {
+                parts.push_back(model::TensorUploadPart{&bundle_.require(names[i]), part_rows[i]});
+            }
+            std::vector<std::byte> raw_scratch;
+            weights::Dense out = model::upload_gguf_nvfp4_dense_parts(
+                bundle_, parts, total_rows, cols,
+                [this](std::size_t bytes) { return heap_.alloc(bytes, k_align); }, uploader_,
+                stream_, raw_scratch);
+            out.nvfp4_act_mode = nvfp4_act;
+            record_format(weights::DenseFormat::nvfp4);
             return out;
         }
         if (!weights::is_float_storage(t0.storage)) {

@@ -750,6 +750,10 @@ class WeightLoader {
         }
 
         const checkpoint::TensorInfo& t = bundle_.require(name);
+        if (t.storage == weights::Storage::nvfp4_ggml) {
+            return model::upload_gguf_nvfp4_dense(bundle_, t, rows, cols, heap_, uploader_, stream_,
+                                                  nvfp4_raw_);
+        }
         if (!is_float_storage(t.storage)) {
             const auto fmt = model::storage_to_dense(t.storage);
             SEPPIA_CHECK(fmt.has_value(),
@@ -896,14 +900,8 @@ class WeightLoader {
                     model::upload_pair(codes.data(), codes.size(), scales.data(), scales.size(),
                                        heap_, uploader_, stream_, out_w, out_sc);
                 }
-                std::vector<float> gguf_sc;
-                std::string sc_name = t.name;
-                if (const std::size_t pos = sc_name.rfind(".weight"); pos != std::string::npos) {
-                    sc_name.replace(pos, 7, ".scale");
-                }
-                if (bundle_.contains(sc_name)) gguf_sc = bundle_.read_f32(sc_name);
-                std::vector<float> factors(static_cast<std::size_t>(num_experts));
-                model::resolve_nvfp4_factors(gguf_sc, num_experts, factors);
+                const std::vector<float> factors =
+                    model::read_gguf_nvfp4_expert_scales(bundle_, t.name, num_experts);
                 out_fac = upload_f32(factors);
                 out_fmt = weights::ExpertFormat::nvfp4;
                 return;
@@ -994,20 +992,34 @@ class WeightLoader {
         } else {
             const checkpoint::TensorInfo& wg = bundle_.require(pfx + "ffn_gate_exps.weight");
             const checkpoint::TensorInfo& wu = bundle_.require(pfx + "ffn_up_exps.weight");
-            const auto fmt_opt = model::storage_to_expert(wg.storage);
-            SEPPIA_CHECK(wg.storage == wu.storage && wg.bytes == wu.bytes && fmt_opt.has_value() &&
-                             (wg.bytes % static_cast<std::size_t>(num_experts)) == 0,
-                         "qwen35 load: mismatched separate gate/up GGUF expert tensors");
-            const std::size_t exp_bytes = wg.bytes / static_cast<std::size_t>(num_experts);
-            std::byte* dst = alloc_plane(wg.bytes + wu.bytes, wg.name + "+" + wu.name, ex.w13,
-                                         out_w13_host);
-            for (int e = 0; e < num_experts; ++e) {
-                const std::size_t src_off = static_cast<std::size_t>(e) * exp_bytes;
-                const std::size_t dst_off = static_cast<std::size_t>(e) * 2u * exp_bytes;
-                queue_dst(wg, dst + dst_off, src_off, exp_bytes);
-                queue_dst(wu, dst + dst_off + exp_bytes, src_off, exp_bytes);
+            if (wg.storage == weights::Storage::nvfp4_ggml &&
+                wu.storage == weights::Storage::nvfp4_ggml) {
+                const model::GgufNvfp4SeparateGateUpOut res =
+                    model::upload_gguf_nvfp4_separate_gate_up_experts(
+                        bundle_, wg, wu, num_experts, inter, hidden, on_host, alloc_plane,
+                        uploader_, stream_, out_w13_host);
+                ex.w13 = res.w13;
+                ex.w13_scale = res.w13_scale;
+                ex.w13_factor = upload_f32(res.factors);
+                ex.w13_format = weights::ExpertFormat::nvfp4;
+                ex.gate_up = weights::GateUpLayout::interleaved;
+            } else {
+                const auto fmt_opt = model::storage_to_expert(wg.storage);
+                SEPPIA_CHECK(wg.storage == wu.storage && wg.bytes == wu.bytes &&
+                                 fmt_opt.has_value() &&
+                                 (wg.bytes % static_cast<std::size_t>(num_experts)) == 0,
+                             "qwen35 load: mismatched separate gate/up GGUF expert tensors");
+                const std::size_t exp_bytes = wg.bytes / static_cast<std::size_t>(num_experts);
+                std::byte* dst = alloc_plane(wg.bytes + wu.bytes, wg.name + "+" + wu.name, ex.w13,
+                                             out_w13_host);
+                for (int e = 0; e < num_experts; ++e) {
+                    const std::size_t src_off = static_cast<std::size_t>(e) * exp_bytes;
+                    const std::size_t dst_off = static_cast<std::size_t>(e) * 2u * exp_bytes;
+                    queue_dst(wg, dst + dst_off, src_off, exp_bytes);
+                    queue_dst(wu, dst + dst_off + exp_bytes, src_off, exp_bytes);
+                }
+                ex.w13_format = *fmt_opt;
             }
-            ex.w13_format = *fmt_opt;
         }
         const checkpoint::TensorInfo& w2 = bundle_.require(pfx + "ffn_down_exps.weight");
         load_single_3d(w2, hidden, inter, false, ex.w2, ex.w2_scale, ex.w2_factor, ex.w2_format,
@@ -1361,6 +1373,25 @@ class WeightLoader {
                     host_stage_.upload_bf16_to(wbf_ptr, vals, uploader_, stream_);
                     host_stage_.flush(uploader_, stream_);
                 }
+            } else if (t.storage == weights::Storage::nvfp4_ggml) {
+                SEPPIA_CHECK((cols % model::k_nvfp4_ggml_block_elems) == 0,
+                             "qwen35 load: nvfp4_ggml LoRA target needs cols % 64 == 0: " + nm);
+                const std::size_t code_a = math::align_up(elems / 2u, std::size_t{256});
+                const std::size_t sc_a = math::align_up(elems / 16u, std::size_t{256});
+                auto* raw_base = static_cast<std::byte*>(
+                    acquire_stage(lora_raw_stage_, code_a + sc_a, k_quant_stage_cap_bytes,
+                                  temp_raw));
+                std::size_t off = 0;
+                const model::TensorUploadPart part{&t, rows};
+                const weights::Dense src = model::upload_gguf_nvfp4_dense_parts(
+                    bundle_, std::span<const model::TensorUploadPart>(&part, 1), rows, cols,
+                    [&](std::size_t bytes) -> void* {
+                        void* p = raw_base + off;
+                        off += math::align_up(bytes, std::size_t{256});
+                        return p;
+                    },
+                    uploader_, stream_, nvfp4_raw_);
+                kernels::dense::dequant_rows(src, wbf_ptr, stream_);
             } else {
                 const auto fmt = model::storage_to_dense(t.storage);
                 SEPPIA_CHECK(fmt.has_value(), "qwen35 load: unsupported LoRA base format for " + nm);
@@ -1701,6 +1732,13 @@ class WeightLoader {
         std::vector<const checkpoint::TensorInfo*> su_list(e_cnt);
         std::vector<const checkpoint::TensorInfo*> s2_list(e_cnt * 3u);
 
+        auto check_scalar_s2 = [&](const checkpoint::TensorInfo& ti, const std::string& ep) {
+            const std::size_t expect_b =
+                ti.storage == weights::Storage::f32 ? sizeof(float) : sizeof(uint16_t);
+            SEPPIA_CHECK(is_float_storage(ti.storage) && ti.bytes == expect_b,
+                         "qwen35 load: unexpected nvfp4 global scale at " + ep);
+        };
+
         const char* w_sfx = ct_nvfp4 ? ".weight_packed" : ".weight";
         const char* s2_sfx = ct_nvfp4 ? ".weight_global_scale" : ".weight_scale_2";
         bool all_s2_f32 = true;
@@ -1727,6 +1765,9 @@ class WeightLoader {
                              sd.storage == weights::Storage::fp8_e4m3 &&
                              sd.bytes == planes.down_sc_bytes,
                          "qwen35 load: unexpected nvfp4 expert scale at " + ep);
+            check_scalar_s2(sg2, ep);
+            check_scalar_s2(su2, ep);
+            check_scalar_s2(sd2, ep);
             if (sg2.storage != weights::Storage::f32 || su2.storage != weights::Storage::f32 ||
                 sd2.storage != weights::Storage::f32) {
                 all_s2_f32 = false;
@@ -2126,6 +2167,8 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
 
     const checkpoint::TensorInfo& emb_ti = bundle.require(embed_name);
     if (cfg.policy.is_embed_host) {
+        SEPPIA_CHECK(emb_ti.storage != weights::Storage::nvfp4_ggml,
+                     "qwen35 load: host-UVA embedding is unsupported for GGUF NVFP4");
         const bool native_quant = !is_float_storage(emb_ti.storage);
         const std::optional<weights::DenseFormat> efmt_opt =
             native_quant ? model::storage_to_dense(emb_ti.storage)

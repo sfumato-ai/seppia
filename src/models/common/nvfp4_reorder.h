@@ -9,7 +9,9 @@
 #include <cstddef>
 #include <cstdint>
 #include <span>
+#include <string>
 #include <string_view>
+#include <vector>
 
 namespace seppia::model {
 
@@ -89,8 +91,19 @@ void reorder_nvfp4_row(const void* ggml_blocks, int cols, uint8_t* out_codes, ui
 void reorder_nvfp4_matrix(const void* ggml_data, int rows, int cols, uint8_t* out_codes, uint8_t* out_scales);
 void reorder_nvfp4_gate_up_experts(const void* ggml_data, int experts, int inter, int hidden,
                                    uint8_t* out_codes, uint8_t* out_scales);
+void reorder_nvfp4_separate_gate_up_experts(const void* gate_ggml,
+                                            std::span<const float> gate_factors,
+                                            const void* up_ggml,
+                                            std::span<const float> up_factors, int experts,
+                                            int inter, int hidden, uint8_t* out_codes,
+                                            uint8_t* out_scales, std::span<float> out_factors);
 void reorder_nvfp4_down_experts(const void* ggml_data, int experts, int hidden, int inter,
                                 uint8_t* out_codes, uint8_t* out_scales);
+std::string gguf_nvfp4_scale_name(std::string_view weight_name);
+float read_gguf_nvfp4_dense_scale(const checkpoint::Bundle& bundle, std::string_view weight_name);
+std::vector<float> read_gguf_nvfp4_expert_scales(const checkpoint::Bundle& bundle,
+                                                 std::string_view weight_name, int num_experts,
+                                                 bool required = false);
 float pack_modelopt_nvfp4_gate_up_expert(const uint8_t* gate_codes, const uint8_t* gate_scales,
                                          float gate_scale_2, const uint8_t* up_codes,
                                          const uint8_t* up_scales, float up_scale_2, int inter,

@@ -1,5 +1,7 @@
 #include "core/safetensors.h"
+#include "gguf_writer.h"
 #include "kernels/common/iq_grids.h"
+#include "models/common/footprint.h"
 #include "models/common/nvfp4_reorder.h"
 #include "models/common/weight_layout.h"
 #include "test_support.h"
@@ -1050,12 +1052,388 @@ void test_error_paths() {
                        std::invalid_argument);
 }
 
+double fp8_e4m3_half_ulp(double mag) noexcept {
+    if (mag <= 0.0) return 0.0;
+    const double min_normal = std::ldexp(1.0, -6);
+    if (mag < min_normal) return std::ldexp(1.0, -10);
+    int exp = 0;
+    (void)std::frexp(mag, &exp);
+    return std::ldexp(1.0, (exp - 1) - 4);
+}
+
+void test_nvfp4_separate_gate_up_20_experts_and_fp64_oracle() {
+    constexpr int k_experts = 20;
+    constexpr int k_inter = 6;
+    constexpr int k_hidden = 128;
+    constexpr int k_blocks_per_row = k_hidden / 64;
+    constexpr int k_rows_per_exp = 2 * k_inter;
+
+    std::vector<BlockNvfp4Ggml> gate_src(static_cast<std::size_t>(k_experts * k_inter * k_blocks_per_row));
+    std::vector<BlockNvfp4Ggml> up_src(static_cast<std::size_t>(k_experts * k_inter * k_blocks_per_row));
+    for (std::size_t i = 0; i < gate_src.size(); ++i) {
+        gate_src[i] = make_pattern_block(static_cast<uint32_t>(i * 3u + 1u));
+        up_src[i] = make_pattern_block(static_cast<uint32_t>(i * 5u + 2u));
+        if ((i % 7u) == 0u) {
+            gate_src[i].d[0] = static_cast<uint8_t>(gate_src[i].d[0] | 0x80u);
+            gate_src[i].d[1] = 0x7Fu;
+            gate_src[i].d[2] = 0xFFu;
+            up_src[i].d[3] = static_cast<uint8_t>(up_src[i].d[3] | 0x80u);
+        }
+    }
+
+    std::vector<float> gf(k_experts), uf(k_experts), out_f(k_experts, -1.0f);
+    for (int e = 0; e < k_experts; ++e) {
+        const auto eu = static_cast<std::size_t>(e);
+        if (e == 0) {
+            gf[eu] = 0.0f;
+            uf[eu] = 0.0f;
+        } else if (e == 1) {
+            gf[eu] = 0.0f;
+            uf[eu] = 1.75f;
+        } else if (e == 2) {
+            gf[eu] = 2.25f;
+            uf[eu] = 0.0f;
+        } else if ((e % 3) == 0) {
+            gf[eu] = 0.25f * static_cast<float>(e);
+            uf[eu] = gf[eu];
+        } else if ((e % 3) == 1) {
+            gf[eu] = 0.5f * static_cast<float>(e);
+            uf[eu] = gf[eu] * 0.375f;
+        } else {
+            uf[eu] = 0.4f * static_cast<float>(e);
+            gf[eu] = uf[eu] * 0.625f;
+        }
+    }
+
+    std::vector<uint8_t> out_codes(static_cast<std::size_t>(k_experts * k_rows_per_exp * (k_hidden / 2)));
+    std::vector<uint8_t> out_scales(static_cast<std::size_t>(k_experts * k_rows_per_exp * (k_hidden / 16)));
+    reorder_nvfp4_separate_gate_up_experts(gate_src.data(), gf, up_src.data(), uf, k_experts,
+                                           k_inter, k_hidden, out_codes.data(), out_scales.data(),
+                                           out_f);
+
+    auto dequant_ggml_row_f64 = [](const BlockNvfp4Ggml* blks, int cols, double factor,
+                                   std::vector<double>& out) {
+        out.resize(static_cast<std::size_t>(cols));
+        const int nb = cols / 64;
+        for (int b = 0; b < nb; ++b) {
+            for (int sb = 0; sb < 4; ++sb) {
+                const double sc = static_cast<double>(ue4m3_to_f32(blks[b].d[sb]));
+                const uint8_t* q = blks[b].qs + sb * 8;
+                for (int j = 0; j < 8; ++j) {
+                    out[static_cast<std::size_t>(b * 64 + sb * 16 + j)] =
+                        static_cast<double>(k_e2m1_values[q[j] & 0x0Fu]) * sc * factor;
+                    out[static_cast<std::size_t>(b * 64 + sb * 16 + j + 8)] =
+                        static_cast<double>(k_e2m1_values[q[j] >> 4]) * sc * factor;
+                }
+            }
+        }
+    };
+
+    std::vector<double> ref_f64(k_hidden);
+    std::vector<float> got_f32(k_hidden);
+    for (int e = 0; e < k_experts; ++e) {
+        const auto eu = static_cast<std::size_t>(e);
+        const float merged = std::max(gf[eu], uf[eu]);
+        check_bits_eq(out_f[eu], merged, __LINE__);
+        for (int r = 0; r < k_inter; ++r) {
+            const auto ru = static_cast<std::size_t>(r);
+            const std::size_t src_row = eu * static_cast<std::size_t>(k_inter) + ru;
+            const std::size_t dst_g = eu * static_cast<std::size_t>(k_rows_per_exp) + 2u * ru;
+            const std::size_t dst_u = dst_g + 1u;
+
+            for (int side = 0; side < 2; ++side) {
+                const bool is_gate = (side == 0);
+                const float side_f = is_gate ? gf[eu] : uf[eu];
+                const BlockNvfp4Ggml* blks =
+                    (is_gate ? gate_src.data() : up_src.data()) + src_row * k_blocks_per_row;
+                const std::size_t dst_row = is_gate ? dst_g : dst_u;
+                const uint8_t* sc_row = &out_scales[dst_row * (k_hidden / 16)];
+                for (int sb = 0; sb < k_hidden / 16; ++sb) {
+                    SEPPIA_TEST_CHECK((sc_row[sb] & 0x80u) == 0u && sc_row[sb] != 0x7Fu);
+                }
+                dequant_ggml_row_f64(blks, k_hidden, static_cast<double>(side_f), ref_f64);
+                dequant_nvfp4_native_row_f32(&out_codes[dst_row * (k_hidden / 2)], sc_row, k_hidden,
+                                             got_f32.data(), out_f[eu]);
+                const bool exact_side = (side_f == merged || side_f == 0.0f);
+                if (exact_side) {
+                    for (int sb = 0; sb < k_hidden / 16; ++sb) {
+                        const uint8_t raw_mag = blks[sb / 4].d[sb % 4] & 0x7Fu;
+                        const uint8_t expect_sc =
+                            ((side_f == 0.0f && merged > 0.0f) || raw_mag == 0x7Fu) ? uint8_t{0}
+                                                                                    : raw_mag;
+                        SEPPIA_TEST_EQ(static_cast<unsigned>(sc_row[sb]),
+                                       static_cast<unsigned>(expect_sc));
+                    }
+                }
+                for (int c = 0; c < k_hidden; ++c) {
+                    const auto cu = static_cast<std::size_t>(c);
+                    if (exact_side) {
+                        const double fp32_tol = std::max(1e-6, 1e-6 * std::abs(ref_f64[cu]));
+                        SEPPIA_TEST_NEAR(static_cast<double>(got_f32[cu]), ref_f64[cu], fp32_tol);
+                    } else {
+                        const int blk_idx = c / 64;
+                        const int sb_idx = (c / 16) % 4;
+                        const double orig_sc =
+                            static_cast<double>(ue4m3_to_f32(blks[blk_idx].d[sb_idx]));
+                        const double target_sc =
+                            orig_sc * (static_cast<double>(side_f) / static_cast<double>(merged));
+                        const double max_err =
+                            6.0 * fp8_e4m3_half_ulp(target_sc) * static_cast<double>(merged) +
+                            4.0 * static_cast<double>(std::numeric_limits<float>::epsilon()) *
+                                std::abs(ref_f64[cu]) +
+                            1e-6;
+                        SEPPIA_TEST_NEAR(static_cast<double>(got_f32[cu]), ref_f64[cu], max_err);
+                    }
+                }
+            }
+        }
+    }
+
+    SEPPIA_TEST_THROWS(
+        reorder_nvfp4_separate_gate_up_experts(nullptr, gf, up_src.data(), uf, k_experts, k_inter,
+                                               k_hidden, out_codes.data(), out_scales.data(),
+                                               out_f);,
+        std::invalid_argument);
+    SEPPIA_TEST_THROWS(
+        reorder_nvfp4_separate_gate_up_experts(gate_src.data(), gf, up_src.data(), uf, k_experts,
+                                               k_inter, 32, out_codes.data(), out_scales.data(),
+                                               out_f);,
+        std::invalid_argument);
+    SEPPIA_TEST_THROWS(
+        reorder_nvfp4_separate_gate_up_experts(gate_src.data(), gf, up_src.data(), uf, k_experts,
+                                               k_inter, k_hidden, out_codes.data(),
+                                               out_codes.data(), out_f);,
+        std::invalid_argument);
+    SEPPIA_TEST_THROWS(
+        reorder_nvfp4_separate_gate_up_experts(gate_src.data(), gf, up_src.data(), uf, k_experts,
+                                               k_inter, k_hidden,
+                                               reinterpret_cast<uint8_t*>(gate_src.data()),
+                                               out_scales.data(), out_f);,
+        std::invalid_argument);
+    SEPPIA_TEST_THROWS(
+        reorder_nvfp4_separate_gate_up_experts(gate_src.data(), gf, up_src.data(), uf, k_experts,
+                                               k_inter, k_hidden, out_codes.data(),
+                                               reinterpret_cast<uint8_t*>(up_src.data()), out_f);,
+        std::invalid_argument);
+
+    std::vector<float> bad_gf = gf;
+    bad_gf[17] = -1.0f;
+    SEPPIA_TEST_THROWS(
+        reorder_nvfp4_separate_gate_up_experts(gate_src.data(), bad_gf, up_src.data(), uf,
+                                               k_experts, k_inter, k_hidden, out_codes.data(),
+                                               out_scales.data(), out_f);,
+        std::invalid_argument);
+    bad_gf[17] = std::numeric_limits<float>::quiet_NaN();
+    SEPPIA_TEST_THROWS(
+        reorder_nvfp4_separate_gate_up_experts(gate_src.data(), bad_gf, up_src.data(), uf,
+                                               k_experts, k_inter, k_hidden, out_codes.data(),
+                                               out_scales.data(), out_f);,
+        std::invalid_argument);
+    bad_gf[17] = std::numeric_limits<float>::infinity();
+    SEPPIA_TEST_THROWS(
+        reorder_nvfp4_separate_gate_up_experts(gate_src.data(), bad_gf, up_src.data(), uf,
+                                               k_experts, k_inter, k_hidden, out_codes.data(),
+                                               out_scales.data(), out_f);,
+        std::invalid_argument);
+
+    std::vector<float> bad_res(k_experts, 0.0f);
+    SEPPIA_TEST_THROWS(resolve_nvfp4_factors(bad_gf, k_experts, bad_res);, std::runtime_error);
+}
+
+void test_gguf_nvfp4_scale_readers_and_unhappy_paths() {
+    SEPPIA_TEST_EQ(gguf_nvfp4_scale_name("blk.0.attn_q.weight"), std::string("blk.0.attn_q.scale"));
+    SEPPIA_TEST_EQ(gguf_nvfp4_scale_name("blk.0.attn_q.scale"), std::string(""));
+    SEPPIA_TEST_EQ(gguf_nvfp4_scale_name("no_suffix"), std::string(""));
+    SEPPIA_TEST_EQ(gguf_nvfp4_scale_name(""), std::string(""));
+
+    test::TempDir tmp("seppia_gguf_nvfp4_scales");
+    const auto st_path = tmp.child("scales.safetensors");
+    auto as_bytes = [](const void* p, std::size_t n) {
+        return std::span<const std::byte>(static_cast<const std::byte*>(p), n);
+    };
+    const float ok_s = 0.25f;
+    const float zero_s = 0.0f;
+    const float neg_s = -0.5f;
+    const float nan_s = std::numeric_limits<float>::quiet_NaN();
+    const float inf_s = std::numeric_limits<float>::infinity();
+    const float vec2[2] = {0.25f, 0.5f};
+    const float mat11[1] = {0.25f};
+    const float exp4[4] = {0.1f, 0.2f, 0.3f, 0.4f};
+    const float exp4_neg[4] = {0.1f, -0.2f, 0.3f, 0.4f};
+    const float exp4_inf[4] = {0.1f, 0.2f, inf_s, 0.4f};
+
+    const std::vector<safetensors::WriteTensor> tensors = {
+        {"dense.ok0d.scale", weights::Storage::f32, {}, as_bytes(&ok_s, sizeof(ok_s))},
+        {"dense.ok1d.scale", weights::Storage::f32, {1}, as_bytes(&ok_s, sizeof(ok_s))},
+        {"dense.zero.scale", weights::Storage::f32, {1}, as_bytes(&zero_s, sizeof(zero_s))},
+        {"dense.neg.scale", weights::Storage::f32, {1}, as_bytes(&neg_s, sizeof(neg_s))},
+        {"dense.nan.scale", weights::Storage::f32, {1}, as_bytes(&nan_s, sizeof(nan_s))},
+        {"dense.inf.scale", weights::Storage::f32, {1}, as_bytes(&inf_s, sizeof(inf_s))},
+        {"dense.vec2.scale", weights::Storage::f32, {2}, as_bytes(vec2, sizeof(vec2))},
+        {"dense.mat11.scale", weights::Storage::f32, {1, 1}, as_bytes(mat11, sizeof(mat11))},
+        {"exp.ok.scale", weights::Storage::f32, {4}, as_bytes(exp4, sizeof(exp4))},
+        {"exp.scalar.scale", weights::Storage::f32, {1}, as_bytes(&ok_s, sizeof(ok_s))},
+        {"exp.badlen.scale", weights::Storage::f32, {2}, as_bytes(vec2, sizeof(vec2))},
+        {"exp.neg.scale", weights::Storage::f32, {4}, as_bytes(exp4_neg, sizeof(exp4_neg))},
+        {"exp.inf.scale", weights::Storage::f32, {4}, as_bytes(exp4_inf, sizeof(exp4_inf))},
+    };
+    safetensors::write_file(st_path, tensors);
+    checkpoint::Bundle bundle(st_path);
+
+    SEPPIA_TEST_EQ(read_gguf_nvfp4_dense_scale(bundle, "dense.absent.weight"), 1.0f);
+    SEPPIA_TEST_EQ(read_gguf_nvfp4_dense_scale(bundle, "dense.ok0d.scale"), 1.0f);
+    SEPPIA_TEST_EQ(read_gguf_nvfp4_dense_scale(bundle, "dense.ok0d.weight"), 0.25f);
+    SEPPIA_TEST_EQ(read_gguf_nvfp4_dense_scale(bundle, "dense.ok1d.weight"), 0.25f);
+    for (const char* bad : {"dense.zero.weight", "dense.neg.weight", "dense.nan.weight",
+                            "dense.inf.weight", "dense.vec2.weight", "dense.mat11.weight"}) {
+        SEPPIA_TEST_THROWS((void)read_gguf_nvfp4_dense_scale(bundle, bad);, std::runtime_error);
+    }
+
+    const auto ef_default = read_gguf_nvfp4_expert_scales(bundle, "exp.absent.weight", 4, false);
+    SEPPIA_TEST_EQ(ef_default.size(), std::size_t{4});
+    for (float v : ef_default) SEPPIA_TEST_EQ(v, 1.0f);
+    SEPPIA_TEST_THROWS((void)read_gguf_nvfp4_expert_scales(bundle, "exp.absent.weight", 4, true);,
+                       std::runtime_error);
+    const auto ef_ok = read_gguf_nvfp4_expert_scales(bundle, "exp.ok.weight", 4, true);
+    for (int i = 0; i < 4; ++i) SEPPIA_TEST_EQ(ef_ok[static_cast<std::size_t>(i)], exp4[i]);
+    const auto ef_sc = read_gguf_nvfp4_expert_scales(bundle, "exp.scalar.weight", 4, true);
+    for (float v : ef_sc) SEPPIA_TEST_EQ(v, 0.25f);
+    for (const char* bad : {"exp.badlen.weight", "exp.neg.weight", "exp.inf.weight"}) {
+        SEPPIA_TEST_THROWS((void)read_gguf_nvfp4_expert_scales(bundle, bad, 4, true);,
+                           std::runtime_error);
+    }
+}
+
+void test_footprint_nvfp4_and_alphabetical_ordering() {
+    test::TempDir tmp("seppia_footprint_nvfp4");
+    const gpu::Profile profile{};
+    ModelConfig cfg = ModelConfig::qwen4_35b_a3b();
+    cfg.num_layers = 1;
+    cfg.experts = 4;
+    cfg.hidden = 128;
+    cfg.inter_size = 64;
+    cfg.vocab_size = 64;
+
+    {
+        const auto gguf_path = tmp.child("gguf_nvfp4.gguf");
+        const std::vector<uint8_t> emb_raw(64u * (128u / 64u) * 36u, 0u);
+        const std::vector<uint8_t> head_raw(64u * (128u / 64u) * 36u, 0u);
+        const std::vector<uint8_t> attn_raw(128u * (128u / 64u) * 36u, 0u);
+        const std::vector<uint8_t> exp_raw(4u * 64u * (128u / 64u) * 36u, 0u);
+        const std::vector<float> s1 = {0.25f};
+        const std::vector<float> s4 = {0.25f, 0.5f, 0.75f, 1.0f};
+        test::GgufWriter w;
+        w.header(10, 1);
+        w.kv_str("general.architecture", "qwen35moe");
+        const std::array<uint64_t, 2> ne_64x128{128u, 64u};
+        const std::array<uint64_t, 2> ne_128x128{128u, 128u};
+        const std::array<uint64_t, 3> ne_exp{128u, 64u, 4u};
+        w.add_f32_tensor("output.scale", {1u}, s1);
+        w.add_tensor("output.weight", ne_64x128, 40u,
+                     std::as_bytes(std::span<const uint8_t>(head_raw)));
+        w.add_f32_tensor("token_embd.scale", {1u}, s1);
+        w.add_tensor("token_embd.weight", ne_64x128, 40u,
+                     std::as_bytes(std::span<const uint8_t>(emb_raw)));
+        w.add_f32_tensor("blk.0.attn_q.scale", {1u}, s1);
+        w.add_tensor("blk.0.attn_q.weight", ne_128x128, 40u,
+                     std::as_bytes(std::span<const uint8_t>(attn_raw)));
+        w.add_f32_tensor("blk.0.ffn_gate_exps.scale", {4u}, s4);
+        w.add_tensor("blk.0.ffn_gate_exps.weight", ne_exp, 40u,
+                     std::as_bytes(std::span<const uint8_t>(exp_raw)));
+        w.add_f32_tensor("blk.0.ffn_up_exps.scale", {4u}, s4);
+        w.add_tensor("blk.0.ffn_up_exps.weight", ne_exp, 40u,
+                     std::as_bytes(std::span<const uint8_t>(exp_raw)));
+        w.emit_tensors();
+        w.write_to(gguf_path);
+
+        const gpu::ModelFootprint fp = models::probe_standard_footprint(
+            gguf_path, cfg, profile, {}, std::nullopt, std::nullopt, std::nullopt, false, true);
+        SEPPIA_TEST_EQ(fp.embed_bytes, math::align_up(emb_raw.size(), std::size_t{256}));
+        SEPPIA_TEST_EQ(fp.lm_head_bytes, math::align_up(head_raw.size(), std::size_t{256}));
+        SEPPIA_TEST_EQ(fp.static_dense_bytes, math::align_up(attn_raw.size(), std::size_t{256}));
+        SEPPIA_TEST_EQ(fp.moe_layers.size(), std::size_t{1});
+        const std::size_t expect_layer =
+            math::align_up(2u * exp_raw.size() + 2u * 4u * sizeof(float), std::size_t{256});
+        SEPPIA_TEST_EQ(fp.moe_layers[0].expert_slab_bytes, math::ceil_div(expect_layer, 4u));
+        SEPPIA_TEST_EQ(fp.pruned_unembed_bytes,
+                       models::estimate_pruned_unembed_bytes(cfg.vocab_size, cfg.hidden,
+                                                             weights::Storage::nvfp4_ggml,
+                                                             profile.precision.dense, true));
+    }
+
+    {
+        const auto st_path = tmp.child("modelopt_nvfp4.safetensors");
+        auto as_bytes = [](const void* p, std::size_t n) {
+            return std::span<const std::byte>(static_cast<const std::byte*>(p), n);
+        };
+        const std::vector<uint16_t> bf16_head(64u * 128u, 0x3F80u);
+        const std::vector<uint8_t> exp_u8(64u * 64u, 0x21u);
+        const std::vector<uint8_t> exp_sc(64u * 8u, 0x38u);
+        const float s2 = 0.002f;
+        const float in_s = 0.5f;
+        std::vector<safetensors::WriteTensor> tensors = {
+            {"lm_head.input_scale", weights::Storage::f32, {}, as_bytes(&in_s, sizeof(in_s))},
+            {"lm_head.weight", weights::Storage::bf16, {64, 128},
+             as_bytes(bf16_head.data(), bf16_head.size() * sizeof(uint16_t))},
+            {"model.embed_tokens.weight", weights::Storage::bf16, {64, 128},
+             as_bytes(bf16_head.data(), bf16_head.size() * sizeof(uint16_t))},
+        };
+        for (int e = 0; e < 4; ++e) {
+            const std::string p = "model.layers.0.mlp.experts." + std::to_string(e) + ".gate_proj.";
+            tensors.push_back({p + "input_scale", weights::Storage::f32, {},
+                               as_bytes(&in_s, sizeof(in_s))});
+            tensors.push_back({p + "weight", weights::Storage::u8, {64, 64},
+                               as_bytes(exp_u8.data(), exp_u8.size())});
+            tensors.push_back({p + "weight_scale", weights::Storage::fp8_e4m3, {64, 8},
+                               as_bytes(exp_sc.data(), exp_sc.size())});
+            tensors.push_back({p + "weight_scale_2", weights::Storage::f32, {},
+                               as_bytes(&s2, sizeof(s2))});
+        }
+        safetensors::write_file(st_path, tensors);
+
+        const gpu::ModelFootprint fp = models::probe_standard_footprint(
+            st_path, cfg, profile, {}, std::nullopt, std::nullopt, std::nullopt, false, true);
+        SEPPIA_TEST_EQ(fp.lm_head_bytes,
+                       math::align_up(bf16_head.size() * sizeof(uint16_t), std::size_t{256}));
+        SEPPIA_TEST_EQ(fp.static_dense_bytes, std::size_t{0});
+        SEPPIA_TEST_EQ(fp.moe_layers.size(), std::size_t{1});
+        const std::size_t raw_layer = 4u * (exp_u8.size() + exp_sc.size() + sizeof(float));
+        SEPPIA_TEST_EQ(fp.moe_layers[0].expert_slab_bytes,
+                       math::ceil_div(math::align_up(raw_layer, std::size_t{256}), 4u));
+        SEPPIA_TEST_EQ(fp.pruned_unembed_bytes,
+                       models::estimate_pruned_unembed_bytes(cfg.vocab_size, cfg.hidden,
+                                                             weights::Storage::bf16,
+                                                             profile.precision.dense, true));
+    }
+
+    {
+        const auto mxf_path = tmp.child("mxfp4_with_scale.gguf");
+        const std::vector<uint8_t> mxf_raw(4u * 64u * (128u / 32u) * 17u, 0u);
+        const std::vector<float> s4 = {1.0f, 1.0f, 1.0f, 1.0f};
+        test::GgufWriter w;
+        w.header(2, 1);
+        w.kv_str("general.architecture", "qwen35moe");
+        w.add_f32_tensor("blk.0.ffn_gate_exps.scale", {4u}, s4);
+        const std::array<uint64_t, 3> ne_mxf{128u, 64u, 4u};
+        w.add_tensor("blk.0.ffn_gate_exps.weight", ne_mxf, 39u,
+                     std::as_bytes(std::span<const uint8_t>(mxf_raw)));
+        w.emit_tensors();
+        w.write_to(mxf_path);
+
+        const gpu::ModelFootprint fp = models::probe_standard_footprint(mxf_path, cfg, profile, {});
+        SEPPIA_TEST_CHECK(fp.supports_cpu_miss_compute);
+    }
+}
+
 }  // namespace
 
 int main() {
     return seppia::test::run("model_nvfp4_reorder", [] {
         test_nvfp4_row_bit_exact();
         test_nvfp4_gate_up_interleave_and_down();
+        test_nvfp4_separate_gate_up_20_experts_and_fp64_oracle();
+        test_gguf_nvfp4_scale_readers_and_unhappy_paths();
+        test_footprint_nvfp4_and_alphabetical_ordering();
         test_f32_to_fp8_e4m3_exhaustive();
         test_modelopt_nvfp4_planes_and_detection();
         test_modelopt_nvfp4_pack_roundtrip();

@@ -9,6 +9,7 @@
 #include "models/deepseek/prompt.h"
 #include "seppia/gpu.h"
 #include "seppia/kv.h"
+#include "gguf_writer.h"
 #include "test_support.h"
 #include "text/chat.h"
 #include "text/grammar.h"
@@ -460,6 +461,42 @@ void test_spilled_moe_split_fill_eligibility() {
         !kernels::moe::can_split_moe_fill(8, 96, cfg.experts, 2, s8tc_m8, true, true));
 }
 
+void test_gguf_nvfp4_scale_slot_routing() {
+    test::TempDir tmp("seppia_ds_nvfp4_scale");
+    const auto path = tmp.child("ds_nvfp4.gguf");
+    const std::vector<uint8_t> nv_raw(4u * 36u, 0u);
+    const std::array<float, 1> s1 = {0.25f};
+    const std::array<float, 2> s2 = {0.25f, 0.5f};
+    test::GgufWriter w;
+    w.header(6, 1);
+    w.kv_str("general.architecture", "deepseek2");
+    const std::array<uint64_t, 2> ne2{64u, 4u};
+    const std::array<uint64_t, 3> ne3{64u, 2u, 2u};
+    w.add_tensor("blk.0.attn_q_a.weight", ne2, 40u,
+                 std::as_bytes(std::span<const uint8_t>(nv_raw)));
+    w.add_f32_tensor("blk.0.attn_q_a.scale", {1u}, s1);
+    w.add_tensor("blk.0.ffn_gate_exps.weight", ne3, 40u,
+                 std::as_bytes(std::span<const uint8_t>(nv_raw)));
+    w.add_f32_tensor("blk.0.ffn_gate_exps.scale", {2u}, s2);
+    w.add_tensor("blk.0.ffn_up_exps.weight", ne3, 40u,
+                 std::as_bytes(std::span<const uint8_t>(nv_raw)));
+    w.add_f32_tensor("blk.0.ffn_up_exps.scale", {2u}, s2);
+    w.emit_tensors();
+    w.write_to(path);
+
+    checkpoint::Bundle bundle(path);
+    const LayerTensorMap lm = resolve_layer_tensors(bundle, 0, false, false, false);
+    SEPPIA_TEST_EQ(lm.wq_a.weight, std::string("blk.0.attn_q_a.weight"));
+    SEPPIA_TEST_CHECK(lm.wq_a.scale.empty());
+    SEPPIA_TEST_EQ(lm.wq_a.factor, std::string("blk.0.attn_q_a.scale"));
+    SEPPIA_TEST_EQ(lm.experts_w1_packed, std::string("blk.0.ffn_gate_exps.weight"));
+    SEPPIA_TEST_CHECK(lm.experts_w1_scale.empty());
+    SEPPIA_TEST_EQ(lm.experts_w1_factor, std::string("blk.0.ffn_gate_exps.scale"));
+    SEPPIA_TEST_EQ(lm.experts_w3_packed, std::string("blk.0.ffn_up_exps.weight"));
+    SEPPIA_TEST_CHECK(lm.experts_w3_scale.empty());
+    SEPPIA_TEST_EQ(lm.experts_w3_factor, std::string("blk.0.ffn_up_exps.scale"));
+}
+
 }  // namespace
 
 int main() {
@@ -470,5 +507,6 @@ int main() {
     test_tokenizer_split_and_dsml_chat();
     test_v41_schedule_gguf_aliases_quant_and_suffix_bounds();
     test_spilled_moe_split_fill_eligibility();
+    test_gguf_nvfp4_scale_slot_routing();
     return 0;
 }

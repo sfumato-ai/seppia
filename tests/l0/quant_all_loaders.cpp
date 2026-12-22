@@ -1,12 +1,16 @@
 #include "core/arena.h"
 #include "core/checkpoint.h"
+#include "core/heap.h"
+#include "core/memory.h"
 #include "core/perf.h"
 #include "core/safetensors.h"
+#include "core/uploader.h"
 #include "gguf_writer.h"
 #include "kernels/dense/dense.h"
 #include "kernels/moe/moe.h"
 #include "l0_quant_helpers.h"
 #include "models/common/nvfp4_reorder.h"
+#include "models/common/stage.h"
 #include "nn/linear.h"
 #include "nn/moe.h"
 #include "seppia/weights.h"
@@ -471,6 +475,303 @@ void test_synthetic_checkpoint_loaders(const GpuContext& gpu, Rng& rng) {
     }
 }
 
+void dequant_ggml_nvfp4_row_f64(const uint8_t* raw, int cols, double factor, double* out) {
+    static constexpr std::array<double, 16> k_e2m1 = {
+        0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0,
+        -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0,
+    };
+    const int nb = cols / 64;
+    for (int b = 0; b < nb; ++b) {
+        const uint8_t* blk = raw + sz(b, 36);
+        const uint8_t* d = blk;
+        const uint8_t* qs = blk + 4;
+        for (int sb = 0; sb < 4; ++sb) {
+            const uint8_t mag = d[sb] & 0x7Fu;
+            const double sc =
+                (mag == 0x7Fu) ? 0.0 : static_cast<double>(fp8_e4m3_to_f32(mag)) * factor;
+            const uint8_t* q = qs + sz(sb, 8);
+            double* dst = out + sz(b, 64) + sz(sb, 16);
+            for (int j = 0; j < 8; ++j) {
+                dst[j] = k_e2m1[q[j] & 0x0Fu] * sc;
+                dst[j + 8] = k_e2m1[q[j] >> 4] * sc;
+            }
+        }
+    }
+}
+
+std::vector<uint8_t> make_ggml_nvfp4_blocks(Rng& rng, int total_rows, int cols) {
+    const int nb = cols / 64;
+    std::vector<uint8_t> raw(sz(total_rows, nb) * 36u);
+    for (int r = 0; r < total_rows; ++r) {
+        for (int b = 0; b < nb; ++b) {
+            uint8_t* blk = raw.data() + (sz(r, nb) + sz(b)) * 36u;
+            for (int sb = 0; sb < 4; ++sb) {
+                blk[sb] = static_cast<uint8_t>(
+                    f32_to_e4m3(static_cast<float>(rng.uniform(0.25, 2.5))) & 0x7Fu);
+            }
+            for (int j = 0; j < 32; ++j) {
+                blk[4 + j] = static_cast<uint8_t>(rng.next() & 0xFFu);
+            }
+        }
+    }
+    return raw;
+}
+
+void test_gguf_nvfp4_dense_and_separate_experts_gpu_parity(const GpuContext& gpu, Rng& rng) {
+    test::TempDir tmp("seppia_gguf_nvfp4_l0");
+    const auto gguf_path = tmp.path() / "nvfp4_all.gguf";
+
+    constexpr int k_rows = 64;
+    constexpr int k_cols = 256;
+    constexpr int k_part_rows = 32;
+    constexpr int k_e = 8;
+    constexpr int k_i = 256;
+    constexpr int k_h = 256;
+    constexpr int k_topk = 2;
+    constexpr int k_m = 4;
+    constexpr uint32_t k_ggml_nvfp4 = 40u;
+
+    const auto q_raw = make_ggml_nvfp4_blocks(rng, k_rows, k_cols);
+    const auto k_raw = make_ggml_nvfp4_blocks(rng, k_part_rows, k_cols);
+    const auto v_raw = make_ggml_nvfp4_blocks(rng, k_part_rows, k_cols);
+    const float q_scale = 0.375f;
+    const float kv_scale = 0.5f;
+
+    const auto gate_raw = make_ggml_nvfp4_blocks(rng, k_e * k_i, k_h);
+    const auto up_raw = make_ggml_nvfp4_blocks(rng, k_e * k_i, k_h);
+    const auto down_raw = make_ggml_nvfp4_blocks(rng, k_e * k_h, k_i);
+    std::vector<float> gate_scales(k_e);
+    std::vector<float> up_scales(k_e);
+    std::vector<float> down_scales(k_e);
+    for (int e = 0; e < k_e; ++e) {
+        gate_scales[sz(e)] = 0.25f + 0.05f * static_cast<float>(e);
+        up_scales[sz(e)] = (e % 2 == 0) ? gate_scales[sz(e)]
+                                        : (0.20f + 0.04f * static_cast<float>(e));
+        down_scales[sz(e)] = 0.30f + 0.03f * static_cast<float>(e);
+    }
+
+    test::GgufWriter w;
+    w.header(12, 1);
+    w.kv_str("general.architecture", "qwen35moe");
+    const std::array<uint64_t, 2> ne_q = {static_cast<uint64_t>(k_cols),
+                                          static_cast<uint64_t>(k_rows)};
+    const std::array<uint64_t, 2> ne_kv = {static_cast<uint64_t>(k_cols),
+                                           static_cast<uint64_t>(k_part_rows)};
+    const std::array<uint64_t, 3> ne_gu = {static_cast<uint64_t>(k_h), static_cast<uint64_t>(k_i),
+                                           static_cast<uint64_t>(k_e)};
+    const std::array<uint64_t, 3> ne_dn = {static_cast<uint64_t>(k_i), static_cast<uint64_t>(k_h),
+                                           static_cast<uint64_t>(k_e)};
+    w.add_tensor("blk.0.attn_q.weight", ne_q, k_ggml_nvfp4,
+                 std::as_bytes(std::span<const uint8_t>(q_raw)));
+    w.add_f32_tensor("blk.0.attn_q.scale", {1}, std::span<const float>(&q_scale, 1));
+    w.add_tensor("blk.0.attn_k.weight", ne_kv, k_ggml_nvfp4,
+                 std::as_bytes(std::span<const uint8_t>(k_raw)));
+    w.add_f32_tensor("blk.0.attn_k.scale", {1}, std::span<const float>(&kv_scale, 1));
+    w.add_tensor("blk.0.attn_v.weight", ne_kv, k_ggml_nvfp4,
+                 std::as_bytes(std::span<const uint8_t>(v_raw)));
+    w.add_f32_tensor("blk.0.attn_v.scale", {1}, std::span<const float>(&kv_scale, 1));
+
+    w.add_tensor("blk.0.ffn_gate_exps.weight", ne_gu, k_ggml_nvfp4,
+                 std::as_bytes(std::span<const uint8_t>(gate_raw)));
+    w.add_f32_tensor("blk.0.ffn_gate_exps.scale", {static_cast<uint64_t>(k_e)}, gate_scales);
+    w.add_tensor("blk.0.ffn_up_exps.weight", ne_gu, k_ggml_nvfp4,
+                 std::as_bytes(std::span<const uint8_t>(up_raw)));
+    w.add_f32_tensor("blk.0.ffn_up_exps.scale", {static_cast<uint64_t>(k_e)}, up_scales);
+    w.add_tensor("blk.0.ffn_down_exps.weight", ne_dn, k_ggml_nvfp4,
+                 std::as_bytes(std::span<const uint8_t>(down_raw)));
+    w.add_f32_tensor("blk.0.ffn_down_exps.scale", {static_cast<uint64_t>(k_e)}, down_scales);
+    w.emit_tensors();
+    w.write_to(gguf_path);
+
+    const checkpoint::Bundle bundle(gguf_path);
+    cuda::Heap heap;
+    heap.reserve(std::size_t{32} << 20);
+    cuda::Uploader uploader(std::size_t{4} << 20);
+    std::vector<std::byte> raw_scratch;
+
+    const weights::Dense wq = model::upload_gguf_nvfp4_dense(
+        bundle, bundle.require("blk.0.attn_q.weight"), k_rows, k_cols, heap, uploader,
+        gpu.stream.get(), raw_scratch);
+    std::vector<double> q_ref(sz(k_rows, k_cols));
+    for (int r = 0; r < k_rows; ++r) {
+        dequant_ggml_nvfp4_row_f64(q_raw.data() + sz(r, k_cols / 64) * 36u, k_cols, q_scale,
+                                   q_ref.data() + sz(r, k_cols));
+    }
+    run_linear_parity(gpu, rng, "gguf_nvfp4_q", wq, q_ref, 3.0e-2);
+
+    const std::array<model::TensorUploadPart, 2> kv_parts = {{
+        {&bundle.require("blk.0.attn_k.weight"), k_part_rows},
+        {&bundle.require("blk.0.attn_v.weight"), k_part_rows},
+    }};
+    const weights::Dense wkv = model::upload_gguf_nvfp4_dense_parts(
+        bundle, kv_parts, 2 * k_part_rows, k_cols,
+        [&](std::size_t bytes) { return heap.alloc(bytes, 256); }, uploader, gpu.stream.get(),
+        raw_scratch);
+    std::vector<double> kv_ref(sz(2 * k_part_rows, k_cols));
+    for (int r = 0; r < k_part_rows; ++r) {
+        dequant_ggml_nvfp4_row_f64(k_raw.data() + sz(r, k_cols / 64) * 36u, k_cols, kv_scale,
+                                   kv_ref.data() + sz(r, k_cols));
+        dequant_ggml_nvfp4_row_f64(v_raw.data() + sz(r, k_cols / 64) * 36u, k_cols, kv_scale,
+                                   kv_ref.data() + sz(k_part_rows + r, k_cols));
+    }
+    run_linear_parity(gpu, rng, "gguf_nvfp4_kv", wkv, kv_ref, 3.0e-2);
+
+    const auto alloc_dev = [&](std::size_t bytes, std::string_view, const void*& out_dev,
+                               const void** out_host) -> std::byte* {
+        void* d = heap.alloc(bytes, 256);
+        out_dev = d;
+        if (out_host != nullptr) *out_host = nullptr;
+        return nullptr;
+    };
+    const model::GgufNvfp4SeparateGateUpOut gu_dev =
+        model::upload_gguf_nvfp4_separate_gate_up_experts(
+            bundle, bundle.require("blk.0.ffn_gate_exps.weight"),
+            bundle.require("blk.0.ffn_up_exps.weight"), k_e, k_i, k_h, false, alloc_dev, uploader,
+            gpu.stream.get());
+    SEPPIA_TEST_EQ(gu_dev.factors.size(), static_cast<std::size_t>(k_e));
+
+    std::vector<cuda::PinnedHost> pinned_planes;
+    const void* pinned_w13_host = nullptr;
+    const auto alloc_pinned = [&](std::size_t bytes, std::string_view, const void*& out_dev,
+                                  const void** out_host) -> std::byte* {
+        auto pin = cuda::try_pin(bytes);
+        SEPPIA_TEST_CHECK(pin.has_value());
+        std::byte* hp = pin->data();
+        out_dev = pin->device_ptr();
+        if (out_host != nullptr) *out_host = hp;
+        pinned_planes.push_back(std::move(*pin));
+        return hp;
+    };
+    const model::GgufNvfp4SeparateGateUpOut gu_pin =
+        model::upload_gguf_nvfp4_separate_gate_up_experts(
+            bundle, bundle.require("blk.0.ffn_gate_exps.weight"),
+            bundle.require("blk.0.ffn_up_exps.weight"), k_e, k_i, k_h, true, alloc_pinned, uploader,
+            gpu.stream.get(), &pinned_w13_host);
+    SEPPIA_TEST_CHECK(pinned_w13_host != nullptr);
+    SEPPIA_TEST_EQ(pinned_planes.size(), std::size_t{2});
+    SEPPIA_TEST_CHECK(gu_pin.factors == gu_dev.factors);
+
+    const std::size_t w13_bytes = sz(k_e, 2 * k_i) * sz(k_h / 2);
+    const std::size_t w13_sc_bytes = sz(k_e, 2 * k_i) * sz(k_h / 16);
+    std::vector<uint8_t> dev_w13_dl(w13_bytes);
+    std::vector<uint8_t> dev_sc_dl(w13_sc_bytes);
+    gpu.sync();
+    CUDA_CHECK(cudaMemcpy(dev_w13_dl.data(), gu_dev.w13, w13_bytes, cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(dev_sc_dl.data(), gu_dev.w13_scale, w13_sc_bytes, cudaMemcpyDeviceToHost));
+    SEPPIA_TEST_CHECK(std::memcmp(dev_w13_dl.data(), pinned_planes[0].data(), w13_bytes) == 0);
+    SEPPIA_TEST_CHECK(std::memcmp(dev_sc_dl.data(), pinned_planes[1].data(), w13_sc_bytes) == 0);
+
+    const std::size_t w2_bytes = sz(k_e, k_h) * sz(k_i / 2);
+    const std::size_t w2_sc_bytes = sz(k_e, k_h) * sz(k_i / 16);
+    std::vector<uint8_t> h_w2(w2_bytes);
+    std::vector<uint8_t> h_w2_sc(w2_sc_bytes);
+    model::reorder_nvfp4_down_experts(down_raw.data(), k_e, k_h, k_i, h_w2.data(), h_w2_sc.data());
+    DeviceArray<uint8_t> d_w2(h_w2);
+    DeviceArray<uint8_t> d_w2_sc(h_w2_sc);
+    DeviceArray<float> d_w13_f(gu_dev.factors);
+    DeviceArray<float> d_w2_f(down_scales);
+
+    weights::Expert ew{};
+    ew.w13 = gu_dev.w13;
+    ew.w13_scale = gu_dev.w13_scale;
+    ew.w13_factor = d_w13_f.get();
+    ew.w2 = d_w2.get();
+    ew.w2_scale = d_w2_sc.get();
+    ew.w2_factor = d_w2_f.get();
+    ew.w13_format = weights::ExpertFormat::nvfp4;
+    ew.w2_format = weights::ExpertFormat::nvfp4;
+    ew.gate_up = weights::GateUpLayout::interleaved;
+
+    nn::MoE moe{};
+    moe.experts = ew;
+    moe.facts = &gpu.facts;
+    moe.paths = &gpu.paths;
+    moe.shape = kmoe::Shape{
+        .hidden = k_h,
+        .inter = k_i,
+        .experts = k_e,
+        .top_k = k_topk,
+        .softcap_act = false,
+        .swiglu_limit = 0.0f,
+    };
+
+    const auto x_f = randn_bf16(rng, sz(k_m, k_h), 0.5);
+    DeviceArray<uint16_t> d_x(to_bf16(x_f));
+    std::vector<int32_t> idx_h(sz(k_m, k_topk));
+    std::vector<float> wts_h(sz(k_m, k_topk));
+    for (int mi = 0; mi < k_m; ++mi) {
+        idx_h[sz(mi, k_topk) + 0] = (mi * 2) % k_e;
+        idx_h[sz(mi, k_topk) + 1] = (mi * 2 + 1) % k_e;
+        wts_h[sz(mi, k_topk) + 0] = 0.6f;
+        wts_h[sz(mi, k_topk) + 1] = 0.4f;
+    }
+    DeviceArray<int32_t> d_idx(idx_h);
+    DeviceArray<float> d_wts(wts_h);
+
+    const kmoe::WorkspaceBytes wb = moe.workspace_bytes(k_m, k_m);
+    DeviceArray<uint8_t> d_ws(std::max<std::size_t>(wb.scratch_bytes, 256u));
+    DeviceArray<uint32_t> d_cnt(std::max<std::size_t>(wb.counter_bytes / sizeof(uint32_t), 64u));
+    DeviceArray<float> d_out(sz(k_m, k_h));
+    kmoe::Workspace ws{d_ws.get(), d_ws.bytes(), d_cnt.get(), d_cnt.bytes()};
+
+    nn::Ctx mc = nn::Ctx::measure();
+    moe.decode(mc, {nullptr, k_m, k_h}, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+               nullptr, ws);
+    cuda::Arena arena(std::max<std::size_t>(mc.total_bytes(), 4096u));
+    nn::Ctx c = nn::Ctx::over(arena.at(0), arena.capacity_bytes(), gpu.stream.get());
+    moe.decode(c, {reinterpret_cast<const __nv_bfloat16*>(d_x.get()), k_m, k_h}, d_idx.get(),
+               d_wts.get(), nullptr, nullptr, d_out.get(), nullptr, nullptr, ws);
+    gpu.sync();
+
+    std::vector<double> w13_ref(sz(k_e, 2 * k_i, k_h));
+    std::vector<double> w2_ref(sz(k_e, k_h, k_i));
+    for (int e = 0; e < k_e; ++e) {
+        for (int r = 0; r < k_i; ++r) {
+            dequant_ggml_nvfp4_row_f64(gate_raw.data() + sz(e * k_i + r, k_h / 64) * 36u, k_h,
+                                       gate_scales[sz(e)],
+                                       w13_ref.data() + sz(e * 2 * k_i + r, k_h));
+            dequant_ggml_nvfp4_row_f64(up_raw.data() + sz(e * k_i + r, k_h / 64) * 36u, k_h,
+                                       up_scales[sz(e)],
+                                       w13_ref.data() + sz(e * 2 * k_i + k_i + r, k_h));
+        }
+        for (int r = 0; r < k_h; ++r) {
+            dequant_ggml_nvfp4_row_f64(down_raw.data() + sz(e * k_h + r, k_i / 64) * 36u, k_i,
+                                       down_scales[sz(e)], w2_ref.data() + sz(e * k_h + r, k_i));
+        }
+    }
+
+    std::vector<double> ref(sz(k_m, k_h), 0.0);
+    for (int mi = 0; mi < k_m; ++mi) {
+        for (int k = 0; k < k_topk; ++k) {
+            const int e = idx_h[sz(mi, k_topk) + sz(k)];
+            const double wt = static_cast<double>(wts_h[sz(mi, k_topk) + sz(k)]);
+            std::vector<double> hid(k_i, 0.0);
+            for (int r = 0; r < k_i; ++r) {
+                double g = 0.0;
+                double u = 0.0;
+                for (int ci = 0; ci < k_h; ++ci) {
+                    const double xv = static_cast<double>(x_f[sz(mi, k_h) + sz(ci)]);
+                    g += xv * w13_ref[(sz(e, 2 * k_i) + sz(r)) * sz(k_h) + sz(ci)];
+                    u += xv * w13_ref[(sz(e, 2 * k_i) + sz(k_i + r)) * sz(k_h) + sz(ci)];
+                }
+                hid[sz(r)] = silu_f64(rbf(g)) * rbf(u);
+            }
+            for (int r = 0; r < k_h; ++r) {
+                double s = 0.0;
+                for (int ci = 0; ci < k_i; ++ci) {
+                    s += hid[sz(ci)] * w2_ref[(sz(e, k_h) + sz(r)) * sz(k_i) + sz(ci)];
+                }
+                ref[sz(mi, k_h) + sz(r)] += wt * s;
+            }
+        }
+    }
+    const auto got = d_out.download();
+    const double l2 = rel_l2(got, ref);
+    const double cos = cosine(got, ref);
+    std::printf("  moe    gguf_nvfp4_sep m=%2d: rel_l2=%.5f cos=%.6f\n", k_m, l2, cos);
+    SEPPIA_TEST_CHECK(std::isfinite(l2) && l2 <= 4.5e-2 && cos >= 0.998);
+}
+
 }  // namespace
 
 int main() {
@@ -482,12 +783,14 @@ int main() {
         test_all11_linear_and_slice_rows(gpu, rng);
         test_moe_all_quant_formats(gpu, rng);
         test_synthetic_checkpoint_loaders(gpu, rng);
+        test_gguf_nvfp4_dense_and_separate_experts_gpu_parity(gpu, rng);
         gpu.sync();
 
         VramScope vram;
         test_all11_linear_and_slice_rows(gpu, rng);
         test_moe_all_quant_formats(gpu, rng);
         test_synthetic_checkpoint_loaders(gpu, rng);
+        test_gguf_nvfp4_dense_and_separate_experts_gpu_parity(gpu, rng);
         gpu.sync();
         vram.check_clean("quant_all_loaders");
     });

@@ -11,7 +11,9 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <functional>
 #include <span>
+#include <string_view>
 #include <vector>
 
 namespace seppia::model {
@@ -145,6 +147,7 @@ struct TensorUploadPart {
 };
 
 inline constexpr std::size_t k_chunked_upload_stage_bytes = std::size_t{16} << 20;
+inline constexpr std::size_t k_nvfp4_chunk_bytes = std::size_t{32} << 20;
 
 void upload_repack_s8tc_chunked(std::span<const TensorUploadPart> parts, int total_rows, int cols,
                                 weights::DenseFormat fmt, void* dst_s8tc, cuda::Uploader& uploader,
@@ -154,5 +157,28 @@ void upload_repack_s8tc_chunked(std::span<const TensorUploadPart> parts, int tot
 void upload_split_q8_0_chunked(std::span<const TensorUploadPart> parts, int total_rows, int cols,
                                void* dst_qs, void* dst_ds, cuda::Uploader& uploader, Stream stream,
                                std::size_t max_stage_bytes = k_chunked_upload_stage_bytes);
+
+weights::Dense upload_gguf_nvfp4_dense_parts(
+    const checkpoint::Bundle& bundle, std::span<const TensorUploadPart> parts, int total_rows,
+    int cols, const std::function<void*(std::size_t)>& alloc_dev, cuda::Uploader& uploader,
+    Stream stream, std::vector<std::byte>& raw_scratch);
+
+weights::Dense upload_gguf_nvfp4_dense(const checkpoint::Bundle& bundle,
+                                       const checkpoint::TensorInfo& tensor, int rows, int cols,
+                                       cuda::Heap& heap, cuda::Uploader& uploader, Stream stream,
+                                       std::vector<std::byte>& raw_scratch, int copy_rows = -1);
+
+struct GgufNvfp4SeparateGateUpOut {
+    const void* w13 = nullptr;
+    const void* w13_scale = nullptr;
+    std::vector<float> factors;
+};
+
+GgufNvfp4SeparateGateUpOut upload_gguf_nvfp4_separate_gate_up_experts(
+    const checkpoint::Bundle& bundle, const checkpoint::TensorInfo& wg,
+    const checkpoint::TensorInfo& wu, int num_experts, int inter, int hidden, bool on_host,
+    const std::function<std::byte*(std::size_t, std::string_view, const void*&, const void**)>&
+        alloc_plane,
+    cuda::Uploader& uploader, Stream stream, const void** out_w13_host = nullptr);
 
 }  // namespace seppia::model

@@ -14,6 +14,7 @@
 #include "models/common/expert_tier_policy.h"
 #include "models/common/head_policy.h"
 #include "models/common/model.h"
+#include "models/common/nvfp4_reorder.h"
 #include "models/common/spec/window.h"
 #include "models/qwen4/ple.h"
 #include "plan_fixtures.h"
@@ -2125,6 +2126,63 @@ void test_v26_8thread_planner_and_profile_tsan_hammer() {
     SEPPIA_TEST_EQ(errs.load(std::memory_order_acquire), 0);
 }
 
+void test_nvfp4_separate_gate_up_concurrent_tsan() {
+    constexpr int k_experts = 20;
+    constexpr int k_inter = 16;
+    constexpr int k_hidden = 64;
+    constexpr std::size_t k_blocks_per_row = static_cast<std::size_t>(k_hidden / 64);
+    constexpr std::size_t k_row_bytes = k_blocks_per_row * 36u;
+    const std::size_t src_bytes = static_cast<std::size_t>(k_experts) * k_inter * k_row_bytes;
+
+    std::vector<uint8_t> raw_gate(src_bytes);
+    std::vector<uint8_t> raw_up(src_bytes);
+    for (std::size_t i = 0; i < src_bytes; ++i) {
+        raw_gate[i] = static_cast<uint8_t>((i * 37u + 11u) & 0x7Fu);
+        raw_up[i] = static_cast<uint8_t>((i * 53u + 7u) & 0x7Fu);
+    }
+    std::vector<float> f_gate(k_experts);
+    std::vector<float> f_up(k_experts);
+    for (int e = 0; e < k_experts; ++e) {
+        f_gate[static_cast<std::size_t>(e)] = 0.5f + 0.05f * static_cast<float>(e);
+        f_up[static_cast<std::size_t>(e)] = 0.75f + 0.025f * static_cast<float>(e % 5);
+    }
+
+    const std::size_t w13_bytes =
+        static_cast<std::size_t>(k_experts) * 2u * k_inter * (k_hidden / 2u);
+    const std::size_t sc_bytes =
+        static_cast<std::size_t>(k_experts) * 2u * k_inter * (k_hidden / 16u);
+    std::vector<uint8_t> ref_w13(w13_bytes);
+    std::vector<uint8_t> ref_sc(sc_bytes);
+    std::vector<float> ref_f(k_experts);
+    model::reorder_nvfp4_separate_gate_up_experts(raw_gate.data(), f_gate, raw_up.data(), f_up,
+                                                  k_experts, k_inter, k_hidden, ref_w13.data(),
+                                                  ref_sc.data(), ref_f);
+
+    constexpr int k_threads = 8;
+    StartGate gate(k_threads);
+    std::atomic<int> errs{0};
+    std::vector<std::thread> workers;
+    workers.reserve(k_threads);
+    for (int t = 0; t < k_threads; ++t) {
+        workers.emplace_back([&] {
+            std::vector<uint8_t> got_w13(w13_bytes);
+            std::vector<uint8_t> got_sc(sc_bytes);
+            std::vector<float> got_f(k_experts);
+            gate.arrive_and_wait();
+            for (int iter = 0; iter < 4; ++iter) {
+                model::reorder_nvfp4_separate_gate_up_experts(
+                    raw_gate.data(), f_gate, raw_up.data(), f_up, k_experts, k_inter, k_hidden,
+                    got_w13.data(), got_sc.data(), got_f);
+                if (got_w13 != ref_w13 || got_sc != ref_sc || got_f != ref_f) {
+                    errs.fetch_add(1, std::memory_order_relaxed);
+                }
+            }
+        });
+    }
+    join_all(workers);
+    SEPPIA_TEST_EQ(errs.load(std::memory_order_acquire), 0);
+}
+
 }  // namespace
 
 int main() {
@@ -2150,5 +2208,6 @@ int main() {
         test_scheduler_and_tier_abort_contention_stress();
         test_v26_8thread_planner_and_profile_tsan_hammer();
         test_wave_u_contracts_tsan();
+        test_nvfp4_separate_gate_up_concurrent_tsan();
     });
 }

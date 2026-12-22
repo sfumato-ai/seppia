@@ -4,6 +4,7 @@
 #include "models/inkling2/arch.h"
 #include "models/inkling2/names.h"
 
+#include <span>
 #include <string_view>
 #include <vector>
 
@@ -21,8 +22,7 @@ std::vector<float> read_sconv_weight_f32(const checkpoint::Bundle& bundle,
                                          seppia::model::TensorRole role, int layer,
                                          int expected_channels);
 std::vector<float> read_message_queries_f32(const checkpoint::Bundle& bundle);
-std::vector<float> read_gguf_nvfp4_factors_f32(const checkpoint::Bundle& bundle,
-                                               std::string_view tensor_name,
-                                               int num_experts = k_experts);
+bool can_fuse_wproj_segments(const checkpoint::Bundle& bundle,
+                             std::span<const checkpoint::TensorInfo* const> segs);
 
 }  // namespace seppia::models::inkling2

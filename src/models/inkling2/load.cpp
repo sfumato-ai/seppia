@@ -427,6 +427,90 @@ class Loader {
         const bool quant =
             (req_fmt == weights::DenseFormat::fp8 || req_fmt == weights::DenseFormat::int8);
 
+        if (t.storage == weights::Storage::nvfp4_ggml) {
+            const auto need_row =
+                weights::storage_bytes(t.storage, static_cast<std::size_t>(cols), 1);
+            SEPPIA_CHECK(need_row.has_value(), "weights: cols incompatible with nvfp4_ggml");
+            const std::size_t src_rows = t.bytes / *need_row;
+            const std::size_t copy_rows =
+                std::min<std::size_t>(static_cast<std::size_t>(rows), src_rows);
+            SEPPIA_CHECK(copy_rows >= static_cast<std::size_t>(pad_unembed ? k_vocab_unpadded : rows),
+                         "weights: nvfp4_ggml dense matrix has too few rows");
+            if (!use_lora) {
+                return model::upload_gguf_nvfp4_dense(bundle_, t, rows, cols, heap_, uploader_,
+                                                      stream_, nvfp4_raw_,
+                                                      static_cast<int>(copy_rows));
+            }
+            const float gsc = model::read_gguf_nvfp4_dense_scale(bundle_, t.name);
+            const void* raw_ptr = model::read_cold_tensor(t, nvfp4_raw_, uploader_);
+            const std::vector<lora::Factors> factors = load_lora_factors(lora_key);
+            const int copy_n = static_cast<int>(copy_rows);
+            std::vector<float> tmp_f32(static_cast<std::size_t>(cols));
+            if (quant) {
+                weights::Dense d = alloc_row_quant(req_fmt, rows, cols);
+                if (copy_n < rows) {
+                    CUDA_CHECK(cudaMemsetAsync(const_cast<void*>(d.data), 0,
+                                               static_cast<std::size_t>(rows) * cols, stream_));
+                    CUDA_CHECK(cudaMemsetAsync(const_cast<void*>(d.scales), 0,
+                                               static_cast<std::size_t>(rows) * sizeof(float),
+                                               stream_));
+                }
+                const int chunk_rows = pad_unembed ? k_unembed_slice_rows : copy_n;
+                void* stage_ptr = ensure_quant_stage(
+                    static_cast<std::size_t>(std::min(chunk_rows, copy_n)) * cols *
+                    sizeof(uint16_t));
+                for (int r = 0; r < copy_n; r += chunk_rows) {
+                    const int n = std::min(chunk_rows, copy_n - r);
+                    std::vector<uint16_t> tmp_bf16(static_cast<std::size_t>(n) * cols);
+                    for (int lr = 0; lr < n; ++lr) {
+                        dequant_row_f32(t.storage,
+                                        static_cast<const uint8_t*>(raw_ptr) +
+                                            static_cast<std::size_t>(r + lr) * *need_row,
+                                        cols, tmp_f32.data(), gsc);
+                        for (int c = 0; c < cols; ++c) {
+                            tmp_bf16[static_cast<std::size_t>(lr) * cols + c] =
+                                f32_to_bf16(tmp_f32[static_cast<std::size_t>(c)]);
+                        }
+                    }
+                    host_stage_.stage_bytes(stage_ptr, tmp_bf16.data(),
+                                            tmp_bf16.size() * sizeof(uint16_t), uploader_, stream_);
+                    flush();
+                    fold_bf16_slice(stage_ptr, n, cols, factors, r);
+                    quantize_rows(d, r, stage_ptr, n);
+                }
+                record_lora_applied(lora_key, static_cast<std::size_t>(rows) * cols +
+                                                  static_cast<std::size_t>(rows) * sizeof(float));
+                return d;
+            }
+            const std::size_t dst_bytes = static_cast<std::size_t>(rows) * cols * sizeof(uint16_t);
+            void* d = heap_.alloc(dst_bytes, 256);
+            if (copy_n < rows) CUDA_CHECK(cudaMemsetAsync(d, 0, dst_bytes, stream_));
+            const int chunk_rows = pad_unembed ? k_unembed_slice_rows : copy_n;
+            for (int r = 0; r < copy_n; r += chunk_rows) {
+                const int n = std::min(chunk_rows, copy_n - r);
+                std::vector<uint16_t> tmp_bf16(static_cast<std::size_t>(n) * cols);
+                for (int lr = 0; lr < n; ++lr) {
+                    dequant_row_f32(t.storage,
+                                    static_cast<const uint8_t*>(raw_ptr) +
+                                        static_cast<std::size_t>(r + lr) * *need_row,
+                                    cols, tmp_f32.data(), gsc);
+                    for (int c = 0; c < cols; ++c) {
+                        tmp_bf16[static_cast<std::size_t>(lr) * cols + c] =
+                            f32_to_bf16(tmp_f32[static_cast<std::size_t>(c)]);
+                    }
+                }
+                auto* dst_chunk =
+                    static_cast<std::byte*>(d) + static_cast<std::size_t>(r) * cols * sizeof(uint16_t);
+                host_stage_.stage_bytes(dst_chunk, tmp_bf16.data(),
+                                        tmp_bf16.size() * sizeof(uint16_t), uploader_, stream_);
+                flush();
+                fold_bf16_slice(dst_chunk, n, cols, factors, r);
+            }
+            record_lora_applied(lora_key, dst_bytes);
+            return weights::Dense{d, nullptr, nullptr, nullptr, rows, cols, 0,
+                                  weights::DenseFormat::bf16};
+        }
+
         if (!is_float_storage(t.storage)) {
             const auto fmt = model::storage_to_dense(t.storage);
             SEPPIA_CHECK(fmt.has_value(), "weights: unsupported dense storage format");
@@ -578,15 +662,25 @@ class Loader {
         };
         const int nseg = num_segs(full);
         std::array<const checkpoint::TensorInfo*, k_num_segs> segs{};
-        bool all_same_quant = true;
-        weights::Storage first_st = weights::Storage::bf16;
         for (int s = 0; s < nseg; ++s) {
             segs[static_cast<std::size_t>(s)] = &require_role(k_seg_roles[static_cast<std::size_t>(s)], layer);
-            if (s == 0) first_st = segs[0]->storage;
-            else if (segs[static_cast<std::size_t>(s)]->storage != first_st) all_same_quant = false;
         }
+        const auto seg_span =
+            std::span<const checkpoint::TensorInfo* const>(segs.data(), static_cast<std::size_t>(nseg));
 
-        if (!use_lora && all_same_quant && !is_float_storage(first_st)) {
+        if (!use_lora && can_fuse_wproj_segments(bundle_, seg_span)) {
+            const weights::Storage first_st = segs[0]->storage;
+            if (first_st == weights::Storage::nvfp4_ggml) {
+                std::array<model::TensorUploadPart, k_num_segs> parts{};
+                for (int s = 0; s < nseg; ++s) {
+                    const auto su = static_cast<std::size_t>(s);
+                    parts[su] = model::TensorUploadPart{segs[su], k_seg_rows[su]};
+                }
+                return model::upload_gguf_nvfp4_dense_parts(
+                    bundle_, std::span<const model::TensorUploadPart>(parts.data(), static_cast<std::size_t>(nseg)),
+                    r_rows, k_hidden, [&](std::size_t bytes) { return heap_.alloc(bytes, 256); },
+                    uploader_, stream_, nvfp4_raw_);
+            }
             const auto fmt = model::storage_to_dense(first_st);
             SEPPIA_CHECK(fmt.has_value(), "weights: unsupported wproj segment format");
             const auto row_b = weights::storage_bytes(first_st, k_hidden, 1);
@@ -626,12 +720,17 @@ class Loader {
                                  segs[su]->bytes ==
                                      static_cast<std::size_t>(k_seg_rows[su]) * *row_b,
                              "weights: mixed wproj segment size mismatch");
+                const float gsc = segs[su]->storage == weights::Storage::nvfp4_ggml
+                                      ? model::read_gguf_nvfp4_dense_scale(bundle_, segs[su]->name)
+                                      : 1.0f;
+                const void* raw_seg = model::read_cold_tensor(*segs[su], nvfp4_raw_, uploader_);
                 std::vector<float> tmp_f32(k_hidden);
                 std::vector<uint16_t> tmp_bf16(static_cast<std::size_t>(k_seg_rows[su]) * k_hidden);
                 for (int r = 0; r < k_seg_rows[su]; ++r) {
                     dequant_row_f32(segs[su]->storage,
-                                    segs[su]->data + static_cast<std::size_t>(r) * *row_b, k_hidden,
-                                    tmp_f32.data(), 1.0f);
+                                    static_cast<const uint8_t*>(raw_seg) +
+                                        static_cast<std::size_t>(r) * *row_b,
+                                    k_hidden, tmp_f32.data(), gsc);
                     for (int c = 0; c < k_hidden; ++c) {
                         tmp_bf16[static_cast<std::size_t>(r) * k_hidden + c] =
                             f32_to_bf16(tmp_f32[static_cast<std::size_t>(c)]);
@@ -765,7 +864,7 @@ class Loader {
                 model::upload_pair(codes.data(), codes.size(), scales.data(), scales.size(), heap_,
                                    uploader_, stream_, out_w, out_sc);
                 const std::vector<float> factors =
-                    read_gguf_nvfp4_factors_f32(bundle_, t.name, k_experts);
+                    model::read_gguf_nvfp4_expert_scales(bundle_, t.name, k_experts, true);
                 out_fac = upload_f32(factors);
                 out_fmt = weights::ExpertFormat::nvfp4;
                 return;

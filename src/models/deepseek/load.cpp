@@ -8,12 +8,14 @@
 #include "core/memory.h"
 #include "core/os.h"
 #include "core/perf.h"
-#include "seppia/vram.h"
+#include "core/uploader.h"
 #include "kernels/blas/blas.h"
 #include "kernels/dense/dense.h"
 #include "lora/lora.h"
 #include "models/common/host_table.h"
 #include "models/common/moe_lora.h"
+#include "models/common/nvfp4_reorder.h"
+#include "models/common/stage.h"
 #include "models/common/weight_layout.h"
 #include "models/deepseek/names.h"
 #include "seppia/vram.h"
@@ -139,6 +141,8 @@ weights::ExpertFormat resolve_expert_format(weights::Storage s, bool has_factor)
         return *mapped;
     }
     switch (s) {
+        case weights::Storage::nvfp4_ggml:
+            return weights::ExpertFormat::nvfp4;
         case weights::Storage::u8:
             return has_factor ? weights::ExpertFormat::nvfp4 : weights::ExpertFormat::mxfp4;
         case weights::Storage::fp8_e4m3:
@@ -337,6 +341,21 @@ weights::Dense load_dense(LoadedWeights& out, const checkpoint::Bundle& b, const
         return d;
     }
 
+    if (ti->storage == weights::Storage::nvfp4_ggml) {
+        cuda::Uploader uploader;
+        std::vector<std::byte> raw_scratch;
+        const model::TensorUploadPart part{ti, rows};
+        weights::Dense out_d = model::upload_gguf_nvfp4_dense_parts(
+            b, std::span<const model::TensorUploadPart>(&part, 1), rows, cols,
+            [&](std::size_t bytes) -> void* {
+                out.gpu_bufs.emplace_back(bytes);
+                return out.gpu_bufs.back().data();
+            },
+            uploader, stream, raw_scratch);
+        uploader.drain();
+        return out_d;
+    }
+
     const auto raw = b.read_bytes(ti->name);
     const checkpoint::TensorInfo* sc_ti = slot.scale.empty() ? nullptr : b.find(slot.scale);
     const checkpoint::TensorInfo* fac_ti = slot.factor.empty() ? nullptr : b.find(slot.factor);
@@ -460,6 +479,7 @@ struct LayerExpertMeta {
     std::size_t w2_stride_bytes = 0;
     std::size_t total_layer_bytes = 0;
     bool needs_hf_mxfp4_repack = false;
+    bool needs_gguf_nvfp4_reorder = false;
 };
 
 LayerExpertMeta inspect_layer_experts(const checkpoint::Bundle& b, const LayerTensorMap& tm,
@@ -482,6 +502,9 @@ LayerExpertMeta inspect_layer_experts(const checkpoint::Bundle& b, const LayerTe
              meta.w13_factor_ti == nullptr) ||
             (meta.w2_ti->storage == weights::Storage::u8 && meta.w2_scale_ti != nullptr &&
              meta.w2_factor_ti == nullptr);
+        meta.needs_gguf_nvfp4_reorder =
+            meta.w13_ti->storage == weights::Storage::nvfp4_ggml ||
+            meta.w2_ti->storage == weights::Storage::nvfp4_ggml;
         meta.w13_fmt = resolve_expert_format(meta.w13_ti->storage, meta.w13_factor_ti != nullptr);
         meta.w2_fmt = resolve_expert_format(meta.w2_ti->storage, meta.w2_factor_ti != nullptr);
         meta.w13_stride_bytes = meta.w13_ti->bytes / static_cast<std::size_t>(experts);
@@ -501,6 +524,9 @@ LayerExpertMeta inspect_layer_experts(const checkpoint::Bundle& b, const LayerTe
                      "deepseek::load: mismatched split gate/up expert storage or size");
         meta.present = true;
         meta.split_gate_up = true;
+        meta.needs_gguf_nvfp4_reorder =
+            meta.w1_ti->storage == weights::Storage::nvfp4_ggml ||
+            meta.w2_ti->storage == weights::Storage::nvfp4_ggml;
         meta.w13_fmt = resolve_expert_format(meta.w1_ti->storage, false);
         meta.w2_fmt = resolve_expert_format(meta.w2_ti->storage, meta.w2_factor_ti != nullptr);
         const std::size_t half = meta.w1_ti->bytes / static_cast<std::size_t>(experts);
@@ -529,8 +555,33 @@ weights::Expert load_experts_resident(LoadedWeights& out, const checkpoint::Bund
 
     auto upload_single = [&](const checkpoint::TensorInfo* ti, const checkpoint::TensorInfo* sti,
                              const checkpoint::TensorInfo* fti, int rows_per_e, int cols,
-                             weights::ExpertFormat& fmt, const void*& wptr, const void*& sptr,
-                             const float*& fptr) {
+                             bool is_gate_up, weights::ExpertFormat& fmt, const void*& wptr,
+                             const void*& sptr, const float*& fptr) {
+        if (ti->storage == weights::Storage::nvfp4_ggml) {
+            const auto raw = b.read_bytes(ti->name);
+            const std::size_t code_bytes = static_cast<std::size_t>(experts) *
+                                           static_cast<std::size_t>(rows_per_e) * (cols / 2);
+            const std::size_t scale_bytes = static_cast<std::size_t>(experts) *
+                                            static_cast<std::size_t>(rows_per_e) * (cols / 16);
+            std::vector<uint8_t> codes(code_bytes);
+            std::vector<uint8_t> scales(scale_bytes);
+            if (is_gate_up) {
+                model::reorder_nvfp4_gate_up_experts(raw.data(), experts, rows_per_e / 2, cols,
+                                                     codes.data(), scales.data());
+                ex.gate_up = weights::GateUpLayout::interleaved;
+            } else {
+                model::reorder_nvfp4_down_experts(raw.data(), experts, rows_per_e, cols,
+                                                  codes.data(), scales.data());
+            }
+            wptr = alloc_and_upload(out, codes.data(), codes.size(), stream);
+            sptr = alloc_and_upload(out, scales.data(), scales.size(), stream);
+            const std::vector<float> factors =
+                model::read_gguf_nvfp4_expert_scales(b, ti->name, experts);
+            fptr = static_cast<const float*>(
+                alloc_and_upload(out, factors.data(), factors.size() * sizeof(float), stream));
+            fmt = weights::ExpertFormat::nvfp4;
+            return;
+        }
         const auto raw = b.read_bytes(ti->name);
         if (ti->storage == weights::Storage::u8 && sti != nullptr && fti == nullptr) {
             const auto sraw = b.read_bytes(sti->name);
@@ -561,30 +612,52 @@ weights::Expert load_experts_resident(LoadedWeights& out, const checkpoint::Bund
     };
 
     if (meta.split_gate_up) {
-        const std::size_t half = meta.w13_stride_bytes / 2u;
-        const std::size_t total_w13 = meta.w13_stride_bytes * static_cast<std::size_t>(experts);
-        cuda::DeviceBuffer w13_buf(total_w13);
-        const auto g_raw = b.read_bytes(meta.w1_ti->name);
-        const auto u_raw = b.read_bytes(meta.w3_ti->name);
-        std::vector<std::byte> merged(total_w13);
-        for (int e = 0; e < experts; ++e) {
-            const std::size_t src_off = static_cast<std::size_t>(e) * half;
-            const std::size_t dst_off = static_cast<std::size_t>(e) * meta.w13_stride_bytes;
-            std::memcpy(merged.data() + dst_off, g_raw.data() + src_off, half);
-            std::memcpy(merged.data() + dst_off + half, u_raw.data() + src_off, half);
+        if (meta.w1_ti->storage == weights::Storage::nvfp4_ggml) {
+            cuda::Uploader uploader;
+            const model::GgufNvfp4SeparateGateUpOut res =
+                model::upload_gguf_nvfp4_separate_gate_up_experts(
+                    b, *meta.w1_ti, *meta.w3_ti, experts, inter, hidden, false,
+                    [&](std::size_t bytes, std::string_view /*tag*/, const void*& dev_out,
+                        const void** /*host_out*/) -> std::byte* {
+                        out.gpu_bufs.emplace_back(bytes);
+                        auto* ptr = static_cast<std::byte*>(out.gpu_bufs.back().data());
+                        dev_out = ptr;
+                        return ptr;
+                    },
+                    uploader, stream);
+            uploader.drain();
+            ex.w13 = res.w13;
+            ex.w13_scale = res.w13_scale;
+            ex.w13_factor = static_cast<const float*>(alloc_and_upload(
+                out, res.factors.data(), res.factors.size() * sizeof(float), stream));
+            ex.w13_format = weights::ExpertFormat::nvfp4;
+            ex.gate_up = weights::GateUpLayout::interleaved;
+        } else {
+            const std::size_t half = meta.w13_stride_bytes / 2u;
+            const std::size_t total_w13 = meta.w13_stride_bytes * static_cast<std::size_t>(experts);
+            cuda::DeviceBuffer w13_buf(total_w13);
+            const auto g_raw = b.read_bytes(meta.w1_ti->name);
+            const auto u_raw = b.read_bytes(meta.w3_ti->name);
+            std::vector<std::byte> merged(total_w13);
+            for (int e = 0; e < experts; ++e) {
+                const std::size_t src_off = static_cast<std::size_t>(e) * half;
+                const std::size_t dst_off = static_cast<std::size_t>(e) * meta.w13_stride_bytes;
+                std::memcpy(merged.data() + dst_off, g_raw.data() + src_off, half);
+                std::memcpy(merged.data() + dst_off + half, u_raw.data() + src_off, half);
+            }
+            CUDA_CHECK(cudaMemcpyAsync(w13_buf.data(), merged.data(), total_w13,
+                                       cudaMemcpyHostToDevice, stream));
+            ex.w13 = w13_buf.data();
+            ex.w13_format = meta.w13_fmt;
+            out.gpu_bufs.push_back(std::move(w13_buf));
         }
-        CUDA_CHECK(cudaMemcpyAsync(w13_buf.data(), merged.data(), total_w13, cudaMemcpyHostToDevice,
-                                   stream));
-        ex.w13 = w13_buf.data();
-        ex.w13_format = meta.w13_fmt;
-        out.gpu_bufs.push_back(std::move(w13_buf));
     } else {
-        upload_single(meta.w13_ti, meta.w13_scale_ti, meta.w13_factor_ti, 2 * inter, hidden,
+        upload_single(meta.w13_ti, meta.w13_scale_ti, meta.w13_factor_ti, 2 * inter, hidden, true,
                       ex.w13_format, ex.w13, ex.w13_scale, ex.w13_factor);
     }
 
-    upload_single(meta.w2_ti, meta.w2_scale_ti, meta.w2_factor_ti, hidden, inter, ex.w2_format,
-                  ex.w2, ex.w2_scale, ex.w2_factor);
+    upload_single(meta.w2_ti, meta.w2_scale_ti, meta.w2_factor_ti, hidden, inter, false,
+                  ex.w2_format, ex.w2, ex.w2_scale, ex.w2_factor);
     return ex;
 }
 
@@ -1124,8 +1197,8 @@ std::unique_ptr<LoadedWeights> load_weights(const RuntimeConfig& cfg, const Sche
         for (int l = 0; l < n_layers; ++l) {
             const LayerExpertMeta& em = expert_metas[static_cast<std::size_t>(l)];
             LayerWeights& lw = out->layers[static_cast<std::size_t>(l)];
-            if (!em.present || em.needs_hf_mxfp4_repack || em.w13_scale_ti != nullptr ||
-                em.w2_scale_ti != nullptr) {
+            if (!em.present || em.needs_hf_mxfp4_repack || em.needs_gguf_nvfp4_reorder ||
+                em.w13_scale_ti != nullptr || em.w2_scale_ti != nullptr) {
                 lw.experts = load_experts_resident(*out, bundle, em, out->cfg.experts, d,
                                                    out->cfg.inter_size, stream);
                 continue;

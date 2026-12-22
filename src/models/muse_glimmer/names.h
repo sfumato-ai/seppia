@@ -1,5 +1,6 @@
 #pragma once
 
+#include "core/checkpoint.h"
 #include "models/muse_glimmer/arch.h"
 
 #include <cstdint>
@@ -82,5 +83,8 @@ std::unordered_map<std::string, std::string> build_safetensors_key_map(
     std::span<const std::string_view> keys, const ArchParams& params);
 
 std::string gguf_block_key(int layer_idx, std::string_view suffix);
+
+bool can_fuse_parts(const checkpoint::Bundle& bundle, std::span<const std::string> names,
+                    bool check_input_scale);
 
 }  // namespace seppia::models::muse_glimmer

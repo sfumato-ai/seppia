@@ -1056,6 +1056,35 @@ void test_recipient_turn_open_and_no_thinking_prefill() {
     }
 }
 
+void test_can_fuse_parts_nvfp4_ggml_scale_guard() {
+    test::TempDir tmp("seppia_mg_nvfp4_fuse");
+    const auto path = tmp.child("fuse.gguf");
+    const std::vector<uint8_t> nv_raw(4u * 36u, 0u);
+    const std::array<float, 1> s_a = {0.25f};
+    const std::array<float, 1> s_b = {0.5f};
+    test::GgufWriter w;
+    w.header(6, 1);
+    w.kv_str("general.architecture", "muse_glimmer");
+    const std::array<uint64_t, 2> ne{64u, 4u};
+    w.add_tensor("blk.0.attn_q.weight", ne, 40u,
+                 std::as_bytes(std::span<const uint8_t>(nv_raw)));
+    w.add_f32_tensor("blk.0.attn_q.scale", {1u}, s_a);
+    w.add_tensor("blk.0.attn_k.weight", ne, 40u,
+                 std::as_bytes(std::span<const uint8_t>(nv_raw)));
+    w.add_f32_tensor("blk.0.attn_k.scale", {1u}, s_a);
+    w.add_tensor("blk.0.attn_v.weight", ne, 40u,
+                 std::as_bytes(std::span<const uint8_t>(nv_raw)));
+    w.add_f32_tensor("blk.0.attn_v.scale", {1u}, s_b);
+    w.emit_tensors();
+    w.write_to(path);
+
+    checkpoint::Bundle bundle(path);
+    const std::array<std::string, 2> same_names{"blk.0.attn_q.weight", "blk.0.attn_k.weight"};
+    const std::array<std::string, 2> diff_names{"blk.0.attn_q.weight", "blk.0.attn_v.weight"};
+    SEPPIA_TEST_CHECK(mg::can_fuse_parts(bundle, same_names, false));
+    SEPPIA_TEST_CHECK(!mg::can_fuse_parts(bundle, diff_names, false));
+}
+
 }  // namespace
 
 int main() {
@@ -1067,5 +1096,6 @@ int main() {
         test_verbatim_chat_template_and_prompt_metadata();
         test_recipient_turn_open_and_no_thinking_prefill();
         test_concurrent_probe_and_chat_tsan();
+        test_can_fuse_parts_nvfp4_ggml_scale_guard();
     });
 }
