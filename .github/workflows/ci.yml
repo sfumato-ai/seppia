@@ -67,14 +67,40 @@ jobs:
           echo "CCACHE_SLOPPINESS=pch_defines,time_macros,include_file_ctime,include_file_mtime,locale" >> "$GITHUB_ENV"
 
       - name: Restore Linux CPU ccache
+        id: ccache-restore
         if: runner.os == 'Linux'
-        uses: actions/cache@v4
+        uses: actions/cache/restore@v4
         with:
           path: ${{ runner.temp }}/ccache
-          key: ccache-v1-cpu-linux-ubuntu22-gcc13-${{ hashFiles('CMakeLists.txt', 'CMakePresets.json', 'cmake/**') }}-${{ github.sha }}
+          key: ccache-v2-cpu-linux-ubuntu22-gcc13-${{ github.sha }}
           restore-keys: |
-            ccache-v1-cpu-linux-ubuntu22-gcc13-${{ hashFiles('CMakeLists.txt', 'CMakePresets.json', 'cmake/**') }}-
-            ccache-v1-cpu-linux-ubuntu22-gcc13-
+            ccache-v2-cpu-linux-ubuntu22-gcc13-
+
+      - name: Install Windows sccache
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $ver = "v0.10.0"
+          $zip = "$env:RUNNER_TEMP\sccache.zip"
+          $dst = "$env:RUNNER_TEMP\sccache-bin"
+          curl.exe -fsSL "https://github.com/mozilla/sccache/releases/download/$ver/sccache-$ver-x86_64-pc-windows-msvc.zip" -o $zip
+          Expand-Archive -Path $zip -DestinationPath $dst -Force
+          $exeDir = Join-Path $dst "sccache-$ver-x86_64-pc-windows-msvc"
+          & "$exeDir\sccache.exe" --version
+          "$exeDir" | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+          "SCCACHE_DIR=$env:RUNNER_TEMP\sccache" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "SCCACHE_CACHE_SIZE=1G" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Restore Windows CPU sccache
+        id: sccache-restore
+        if: runner.os == 'Windows'
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}\sccache
+          key: sccache-v1-cpu-win-msvc2022-${{ github.sha }}
+          restore-keys: |
+            sccache-v1-cpu-win-msvc2022-
 
       - name: Setup MSVC 2022 environment
         if: runner.os == 'Windows'
@@ -103,9 +129,36 @@ jobs:
             cmake --build --preset cpu-tests --parallel
             ccache -s
           else
-            cmake --preset cpu-tests -DSEPPIA_WARNINGS_AS_ERRORS=ON
+            sccache --zero-stats || true
+            cmake --preset cpu-tests \
+              -DSEPPIA_WARNINGS_AS_ERRORS=ON \
+              -DCMAKE_C_COMPILER_LAUNCHER=sccache \
+              -DCMAKE_CXX_COMPILER_LAUNCHER=sccache
             cmake --build --preset cpu-tests --parallel
           fi
+
+      - name: Save Linux CPU ccache
+        if: ${{ runner.os == 'Linux' && !cancelled() && steps.ccache-restore.outputs.cache-hit != 'true' }}
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/ccache
+          key: ccache-v2-cpu-linux-ubuntu22-gcc13-${{ github.sha }}
+
+      - name: Show Windows sccache stats & stop server
+        if: ${{ runner.os == 'Windows' && !cancelled() }}
+        shell: bash
+        run: |
+          sccache --show-stats || true
+          sccache --stop-server || true
+
+      - name: Save Windows CPU sccache
+        if: ${{ runner.os == 'Windows' && !cancelled() && steps.sccache-restore.outputs.cache-hit != 'true' }}
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}\sccache
+          key: sccache-v1-cpu-win-msvc2022-${{ github.sha }}
 
       - name: Run CPU tests (zero skips allowed)
         shell: bash
@@ -149,13 +202,13 @@ jobs:
           echo "CCACHE_SLOPPINESS=pch_defines,time_macros,include_file_ctime,include_file_mtime,locale" >> "$GITHUB_ENV"
 
       - name: Restore Linux ASan ccache
-        uses: actions/cache@v4
+        id: ccache-restore
+        uses: actions/cache/restore@v4
         with:
           path: ${{ runner.temp }}/ccache
-          key: ccache-v1-asan-linux-ubuntu24-clang18-${{ hashFiles('CMakeLists.txt', 'CMakePresets.json', 'cmake/**') }}-${{ github.sha }}
+          key: ccache-v2-asan-linux-ubuntu24-clang18-${{ github.sha }}
           restore-keys: |
-            ccache-v1-asan-linux-ubuntu24-clang18-${{ hashFiles('CMakeLists.txt', 'CMakePresets.json', 'cmake/**') }}-
-            ccache-v1-asan-linux-ubuntu24-clang18-
+            ccache-v2-asan-linux-ubuntu24-clang18-
 
       - name: Configure and build CPU ASan + UBSan + LSan (-DSEPPIA_WARNINGS_AS_ERRORS=ON)
         shell: bash
@@ -168,6 +221,14 @@ jobs:
           ccache -z
           cmake --build --preset cpu-asan --parallel
           ccache -s
+
+      - name: Save Linux ASan ccache
+        if: ${{ !cancelled() && steps.ccache-restore.outputs.cache-hit != 'true' }}
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/ccache
+          key: ccache-v2-asan-linux-ubuntu24-clang18-${{ github.sha }}
 
       - name: Run ALL CPU tests under ASan + LSan + UBSan (zero skips allowed)
         shell: bash
@@ -216,13 +277,13 @@ jobs:
           echo "CCACHE_SLOPPINESS=pch_defines,time_macros,include_file_ctime,include_file_mtime,locale" >> "$GITHUB_ENV"
 
       - name: Restore Linux TSan ccache
-        uses: actions/cache@v4
+        id: ccache-restore
+        uses: actions/cache/restore@v4
         with:
           path: ${{ runner.temp }}/ccache
-          key: ccache-v1-tsan-linux-ubuntu22-gcc13-${{ hashFiles('CMakeLists.txt', 'CMakePresets.json', 'cmake/**') }}-${{ github.sha }}
+          key: ccache-v2-tsan-linux-ubuntu22-gcc13-${{ github.sha }}
           restore-keys: |
-            ccache-v1-tsan-linux-ubuntu22-gcc13-${{ hashFiles('CMakeLists.txt', 'CMakePresets.json', 'cmake/**') }}-
-            ccache-v1-tsan-linux-ubuntu22-gcc13-
+            ccache-v2-tsan-linux-ubuntu22-gcc13-
 
       - name: Configure and build CPU TSan (-DSEPPIA_WARNINGS_AS_ERRORS=ON)
         shell: bash
@@ -235,6 +296,14 @@ jobs:
           ccache -z
           cmake --build --preset cpu-tsan --parallel
           ccache -s
+
+      - name: Save Linux TSan ccache
+        if: ${{ !cancelled() && steps.ccache-restore.outputs.cache-hit != 'true' }}
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/ccache
+          key: ccache-v2-tsan-linux-ubuntu22-gcc13-${{ github.sha }}
 
       - name: Run CPU tests under TSan (zero skips + 5x all-MT stress)
         shell: bash

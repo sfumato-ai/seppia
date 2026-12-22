@@ -18,7 +18,10 @@ namespace {
 
 __device__ __forceinline__ float warp_bf16_row_amax(const __nv_bfloat16* wr, int cols, int lane) {
     float amax = 0.0f;
-    for (int k = lane; k < cols; k += 32) amax = fmaxf(amax, fabsf(__bfloat162float(wr[k])));
+    for (int k = lane; k < cols; k += 32) {
+        const float x = __bfloat162float(wr[k]);
+        if (isfinite(x)) amax = fmaxf(amax, fabsf(x));
+    }
     return warp_reduce_max(amax);
 }
 
@@ -35,9 +38,10 @@ __global__ void __launch_bounds__(256) fp8_rows_kernel(const __nv_bfloat16* __re
     const float s = warp_bf16_row_amax(wr, cols, lane) / 448.0f;
     if (lane == 0) scales[row] = s;
     for (int k = lane; k < cols; k += 32) {
+        const float x = __bfloat162float(wr[k]);
         q[static_cast<std::size_t>(row) * cols + k] =
-            s > 0.0f ? __nv_cvt_float_to_fp8(__bfloat162float(wr[k]) / s, __NV_SATFINITE, __NV_E4M3)
-                     : 0;
+            (s > 0.0f && isfinite(x)) ? __nv_cvt_float_to_fp8(x / s, __NV_SATFINITE, __NV_E4M3)
+                                      : 0;
     }
 }
 
@@ -58,7 +62,8 @@ __global__ void __launch_bounds__(256) int8_rows_kernel(const __nv_bfloat16* __r
         uint32_t m[4], g[4];
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
-            const float v = s > 0.0f ? rintf(__bfloat162float(wr[4 * k4 + j]) / s) : 0.0f;
+            const float x = __bfloat162float(wr[4 * k4 + j]);
+            const float v = (s > 0.0f && isfinite(x)) ? rintf(x / s) : 0.0f;
             m[j] = static_cast<uint32_t>(fminf(fabsf(v), 127.0f));
             g[j] = v < 0.0f ? 0x80u : 0u;
         }
@@ -157,7 +162,8 @@ __global__ void __launch_bounds__(256) dequant_8bit_rows_kernel(const uint4* __r
         dst[1] = zero;
         return;
     }
-    const float s = __ldg(scales + phys_row) * (IsFp8 ? 1.0f : k_int8_sm_unit);
+    const float raw_s = __ldg(scales + phys_row);
+    const float s = isfinite(raw_s) ? raw_s * (IsFp8 ? 1.0f : k_int8_sm_unit) : 0.0f;
     const uint4 u = __ldg(q + phys_row * (cols / 16) + col16 / 16);
     float f[16];
     if constexpr (IsFp8) fp8x::unpack_e4m3x16(u, f);

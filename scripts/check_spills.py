@@ -231,7 +231,32 @@ def regresses(row: dict, entry: dict) -> bool:
     return any(row[field] > entry[field] for field in BASELINE_ROW_FIELDS)
 
 
-def inspect_file(cuobjdump: str, path: Path, base_dir: Path | None) -> tuple[list[tuple], str, str]:
+SASS_FUN_CHUNK_MAX = 64
+SASS_FUN_CHUNK_CHARS = 24000
+
+
+def chunk_symbols(symbols: list[str], max_count: int = SASS_FUN_CHUNK_MAX,
+                  max_chars: int = SASS_FUN_CHUNK_CHARS) -> list[list[str]]:
+    chunks: list[list[str]] = []
+    cur: list[str] = []
+    cur_chars = 0
+    for sym in symbols:
+        add_chars = len(sym) + (1 if cur else 0)
+        if cur and (len(cur) >= max_count or cur_chars + add_chars > max_chars):
+            chunks.append(cur)
+            cur = [sym]
+            cur_chars = len(sym)
+        else:
+            cur.append(sym)
+            cur_chars += add_chars
+    if cur:
+        chunks.append(cur)
+    return chunks
+
+
+def inspect_file(cuobjdump: str, path: Path, base_dir: Path | None,
+                 full_sass: bool = False,
+                 arches_want: set[str] | None = None) -> tuple[list[tuple], str, str]:
     """Return (rows, rel, error). A non-empty error means cuobjdump produced no usable dump."""
     rel = rel_name(path, base_dir)
     res_p = subprocess.run([cuobjdump, "--dump-resource-usage", str(path)], capture_output=True, text=True)
@@ -240,17 +265,42 @@ def inspect_file(cuobjdump: str, path: Path, base_dir: Path | None) -> tuple[lis
         err = f"--dump-resource-usage failed (rc={res_p.returncode})"
         return [], rel, err + (f": {detail}" if detail else "")
     res_map = parse_resource_usage(res_p.stdout)
-    sass_p = subprocess.run([cuobjdump, "--dump-sass", str(path)], capture_output=True, text=True)
-    sass_map = parse_sass_spills(sass_p.stdout) if sass_p.stdout else {}
+    if not res_map and any(RES_FUNC_RE.match(ln) or RES_LINE_RE.search(ln) for ln in res_p.stdout.splitlines()):
+        return [], rel, "--dump-resource-usage contained unparsed function entries"
+
+    sass_map: dict[tuple[str, str], tuple[int, int]] = {}
+    sass_err = ""
+    if full_sass:
+        sass_p = subprocess.run([cuobjdump, "--dump-sass", str(path)], capture_output=True, text=True)
+        if sass_p.stdout:
+            sass_map = parse_sass_spills(sass_p.stdout)
+        if sass_p.returncode != 0:
+            detail = _first_stderr_line(sass_p)
+            err = f"--dump-sass failed (rc={sass_p.returncode})"
+            sass_err = err + (f": {detail}" if detail else "")
+    else:
+        suspect_fns = sorted({
+            fn for (arch, fn), (_regs, _smem, stack, local) in res_map.items()
+            if (stack > 0 or local > 0) and (not arches_want or arch in arches_want)
+        })
+        for chunk in chunk_symbols(suspect_fns):
+            sass_p = subprocess.run(
+                [cuobjdump, "--dump-sass", "-fun", ",".join(chunk), str(path)],
+                capture_output=True, text=True,
+            )
+            if sass_p.stdout:
+                sass_map.update(parse_sass_spills(sass_p.stdout))
+            if sass_p.returncode != 0:
+                detail = _first_stderr_line(sass_p)
+                err = f"--dump-sass failed (rc={sass_p.returncode})"
+                sass_err = err + (f": {detail}" if detail else "")
+                break
+
     rows = [
         (rel, arch, fn, *res_map.get((arch, fn), (0, 0, 0, 0)), *sass_map.get((arch, fn), (0, 0)))
         for arch, fn in sorted(res_map.keys() | sass_map.keys())
     ]
-    if sass_p.returncode != 0:
-        detail = _first_stderr_line(sass_p)
-        err = f"--dump-sass failed (rc={sass_p.returncode})"
-        return rows, rel, err + (f": {detail}" if detail else "")
-    return rows, rel, ""
+    return rows, rel, sass_err
 
 
 def demangle_batch(symbols: list[str]) -> dict[str, str]:
@@ -308,6 +358,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--strict-hot", action="store_true", help="Exit 1 if any hot kernel spills")
     ap.add_argument("--strict-all", action="store_true",
                     help="Exit 1 if any kernel (including cold) spills, or reserves an unused stack frame")
+    ap.add_argument("--full-sass", action="store_true",
+                    help="Run full --dump-sass across all kernels instead of 2-pass suspect filtering")
     ap.add_argument("--allow-unparsed", action="store_true", help="With --strict-*, do not fail when cuobjdump cannot inspect a target")
     ap.add_argument("--include-tests", action="store_true", help="Include test_*.cu.o when scanning build directories")
     ap.add_argument("--arch", action="append", default=[], help="Filter to specific arch (e.g. sm_89); repeatable")
@@ -339,14 +391,17 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     base = Path(args.paths[0]).resolve() if len(args.paths) == 1 and Path(args.paths[0]).is_dir() else None
+    arches_want = set(args.arch)
     with concurrent.futures.ThreadPoolExecutor(max_workers=args.jobs) as ex:
-        inspected = list(ex.map(lambda t: inspect_file(cuobjdump, t, base), targets))
+        inspected = list(ex.map(lambda t: inspect_file(cuobjdump, t, base, args.full_sass, arches_want), targets))
     raw = [row for rows, _rel, _err in inspected for row in rows]
     uninspected = [(rel, err) for rows, rel, err in inspected if err]
     uninspected_files = {rel for rel, _err in uninspected}
     empty_targets = [rel for rows, rel, err in inspected if not err and not rows]
+    has_nonempty_target = any(t.stat().st_size > 0 for t in targets)
+    zero_parsed_fail = (not raw) and (not uninspected) and has_nonempty_target and (not args.allow_unparsed)
 
-    demangled, arches_want, filt = demangle_batch([r[2] for r in raw]), set(args.arch), args.filter.lower()
+    demangled, filt = demangle_batch([r[2] for r in raw]), args.filter.lower()
     records: list[dict] = []
     for rel, arch, mangled, regs, smem, stack, local, stl, ldl in raw:
         if arches_want and arch not in arches_want:
@@ -453,6 +508,8 @@ def main(argv: list[str] | None = None) -> int:
             print(f"- `{rel}`: {err}")
     if empty_targets:
         print(f"\n{len(empty_targets)} target(s) parsed with zero kernel entries (host-only, empty, or stripped object): " + ", ".join(f"`{e}`" for e in empty_targets))
+    if zero_parsed_fail:
+        print("check_spills: 0 functions parsed from non-empty target(s); failing closed", file=sys.stderr)
 
     if args.json_path:
         out_p = Path(args.json_path)
@@ -474,6 +531,8 @@ def main(argv: list[str] | None = None) -> int:
         }, indent=2) + "\n", encoding="utf-8")
 
     strict = args.strict_all or args.strict_hot
+    if zero_parsed_fail:
+        return 1
     if uninspected and strict and not args.allow_unparsed:
         return 1
     if args.strict_all:
