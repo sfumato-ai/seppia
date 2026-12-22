@@ -920,5 +920,41 @@ int main() {
 
     test_slice_rows_exhaustive();
 
+    {
+        weights::Policy base{};
+        base.is_embed_host = true;
+        base.dense_fp8_repack = true;
+        const auto resolved = model::resolve_loaded_policy(
+            base, 3, weights::DenseFormat::q6_k, weights::DenseFormat::iq3_xxs, false,
+            [](std::size_t i) {
+                model::ResolvedLayerFormats f{};
+                f.wproj = weights::DenseFormat::iq3_xxs;
+                f.wo = (i == 0) ? weights::DenseFormat::iq3_xxs : weights::DenseFormat::q4_k;
+                if (i >= 1) {
+                    f.w13 = weights::ExpertFormat::iq3_xxs;
+                    f.w2 = weights::ExpertFormat::q4_k;
+                }
+                return f;
+            });
+        SEPPIA_TEST_EQ(resolved.wproj.size(), std::size_t{3});
+        SEPPIA_TEST_CHECK(resolved.wproj[0] == weights::DenseFormat::iq3_xxs);
+        SEPPIA_TEST_CHECK(resolved.wo[0] == weights::DenseFormat::iq3_xxs);
+        SEPPIA_TEST_CHECK(resolved.wo[1] == weights::DenseFormat::q4_k);
+        SEPPIA_TEST_CHECK(resolved.w13_expert[0] == weights::ExpertFormat::iq3_xxs);
+        SEPPIA_TEST_CHECK(resolved.w2_expert[0] == weights::ExpertFormat::q4_k);
+        SEPPIA_TEST_CHECK(resolved.embed == weights::DenseFormat::q6_k);
+        SEPPIA_TEST_CHECK(resolved.head == weights::DenseFormat::iq3_xxs);
+        SEPPIA_TEST_CHECK(!resolved.is_embed_host);
+        SEPPIA_TEST_CHECK(resolved.dense_fp8_repack);
+
+        const auto dense_only = model::resolve_loaded_policy(
+            base, 2, weights::DenseFormat::bf16, weights::DenseFormat::bf16, true,
+            [](std::size_t) { return model::ResolvedLayerFormats{}; });
+        SEPPIA_TEST_CHECK(dense_only.wproj[0] == weights::DenseFormat::bf16);
+        SEPPIA_TEST_CHECK(dense_only.w13_expert[0] == weights::ExpertFormat::bf16);
+        SEPPIA_TEST_CHECK(dense_only.w2_expert[0] == weights::ExpertFormat::bf16);
+        SEPPIA_TEST_CHECK(dense_only.is_embed_host);
+    }
+
     });
 }

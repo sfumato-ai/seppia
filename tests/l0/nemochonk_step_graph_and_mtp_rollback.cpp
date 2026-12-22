@@ -21,6 +21,8 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <string>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -811,7 +813,8 @@ void test_spilled_iq3_xxs_gguf_prefill_decode_and_policy(const GpuContext& gpu) 
     auto make_f32 = [](std::size_t n, float val, uint32_t salt = 0) {
         std::vector<std::byte> out(n * 4);
         for (std::size_t i = 0; i < n; ++i) {
-            const float v = salt == 0 ? val : (val * (0.9f + 0.1f * std::sin(float((i + salt) % 31))));
+            const float v =
+                salt == 0 ? val : (val * (0.9f + 0.1f * std::sin(static_cast<float>((i + salt) % 31))));
             std::memcpy(out.data() + i * 4, &v, 4);
         }
         return out;

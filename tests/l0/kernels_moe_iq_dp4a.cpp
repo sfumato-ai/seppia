@@ -7,10 +7,12 @@
 #include "seppia/weights.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -361,54 +363,41 @@ void test_spilled_nongated_gguf_formats(const GpuContext& ctx) {
         const kmoe::Workspace kws{d_moe_ws.get(), d_moe_ws.bytes(), d_ctr_ws.get(),
                                   d_ctr_ws.bytes()};
 
+        const nn::Tensor<const __nv_bfloat16> x_pre_view{
+            reinterpret_cast<const __nv_bfloat16*>(d_x_pre.get()), k_prefill_tokens, k_hidden};
+        const nn::Tensor<const __nv_bfloat16> x_dec_view{
+            reinterpret_cast<const __nv_bfloat16*>(d_x_dec.get()), 1, k_hidden};
         DeviceArray<uint16_t> d_ref_pre(sz(k_prefill_tokens, k_hidden));
         DeviceArray<float> d_ref_dec(k_hidden);
+        const nn::Tensor<__nv_bfloat16> ref_pre_view{
+            reinterpret_cast<__nv_bfloat16*>(d_ref_pre.get()), k_prefill_tokens, k_hidden};
         {
             nn::Ctx m_pre = nn::Ctx::measure();
-            ref_moe.prefill(
-                m_pre,
-                nn::Tensor<const __nv_bfloat16>{
-                    reinterpret_cast<const __nv_bfloat16*>(d_x_pre.get()), k_prefill_tokens,
-                    k_hidden},
-                d_logits_pre.get(),
-                nn::Tensor<__nv_bfloat16>{reinterpret_cast<__nv_bfloat16*>(d_ref_pre.get()),
-                                          k_prefill_tokens, k_hidden},
-                kws, nullptr);
+            ref_moe.prefill(m_pre, x_pre_view, d_logits_pre.get(), ref_pre_view, kws, nullptr);
             nn::Ctx m_dec = nn::Ctx::measure();
-            ref_moe.decode(
-                m_dec,
-                nn::Tensor<const __nv_bfloat16>{
-                    reinterpret_cast<const __nv_bfloat16*>(d_x_dec.get()), 1, k_hidden},
-                d_idx_dec.get(), d_wts_dec.get(), nullptr, nullptr, d_ref_dec.get(), nullptr,
-                nullptr, kws);
+            ref_moe.decode(m_dec, x_dec_view, d_idx_dec.get(), d_wts_dec.get(), nullptr, nullptr,
+                           d_ref_dec.get(), nullptr, nullptr, kws);
             DeviceArray<uint8_t> ws(
                 std::max<std::size_t>({m_pre.peak_bytes, m_dec.peak_bytes, 4096u}));
             nn::Ctx r_pre = nn::Ctx::over(ws.get(), ws.bytes(), ctx.stream.get());
-            ref_moe.prefill(
-                r_pre,
-                nn::Tensor<const __nv_bfloat16>{
-                    reinterpret_cast<const __nv_bfloat16*>(d_x_pre.get()), k_prefill_tokens,
-                    k_hidden},
-                d_logits_pre.get(),
-                nn::Tensor<__nv_bfloat16>{reinterpret_cast<__nv_bfloat16*>(d_ref_pre.get()),
-                                          k_prefill_tokens, k_hidden},
-                kws, nullptr);
+            ref_moe.prefill(r_pre, x_pre_view, d_logits_pre.get(), ref_pre_view, kws, nullptr);
             nn::Ctx r_dec = nn::Ctx::over(ws.get(), ws.bytes(), ctx.stream.get());
-            ref_moe.decode(
-                r_dec,
-                nn::Tensor<const __nv_bfloat16>{
-                    reinterpret_cast<const __nv_bfloat16*>(d_x_dec.get()), 1, k_hidden},
-                d_idx_dec.get(), d_wts_dec.get(), nullptr, nullptr, d_ref_dec.get(), nullptr,
-                nullptr, kws);
+            ref_moe.decode(r_dec, x_dec_view, d_idx_dec.get(), d_wts_dec.get(), nullptr, nullptr,
+                           d_ref_dec.get(), nullptr, nullptr, kws);
             ctx.sync();
         }
         const auto ref_pre_u16 = d_ref_pre.download();
         std::vector<double> ref_pre_d(ref_pre_u16.size());
+        double ref_pre_sq = 0.0;
         for (std::size_t i = 0; i < ref_pre_u16.size(); ++i) {
             ref_pre_d[i] = static_cast<double>(bf16_to_f32(ref_pre_u16[i]));
+            ref_pre_sq += ref_pre_d[i] * ref_pre_d[i];
         }
         const auto ref_dec_f = d_ref_dec.download();
         std::vector<double> ref_dec_d(ref_dec_f.begin(), ref_dec_f.end());
+        double ref_dec_sq = 0.0;
+        for (double v : ref_dec_d) ref_dec_sq += v * v;
+        SEPPIA_TEST_CHECK(ref_pre_sq > 0.0 && ref_dec_sq > 0.0);
 
         auto pin_w1 = cuda::try_pin(h_w1.size());
         auto pin_w2 = cuda::try_pin(h_w2.size());
@@ -445,45 +434,23 @@ void test_spilled_nongated_gguf_formats(const GpuContext& ctx) {
             DeviceArray<uint16_t> d_got_pre(sz(k_prefill_tokens, k_hidden));
             DeviceArray<float> d_got_dec(k_hidden);
             d_got_dec.poison_nan(ctx.stream.get());
+            const nn::Tensor<__nv_bfloat16> got_pre_view{
+                reinterpret_cast<__nv_bfloat16*>(d_got_pre.get()), k_prefill_tokens, k_hidden};
 
             nn::Ctx m_pre = nn::Ctx::measure();
-            sp_moe.prefill(
-                m_pre,
-                nn::Tensor<const __nv_bfloat16>{
-                    reinterpret_cast<const __nv_bfloat16*>(d_x_pre.get()), k_prefill_tokens,
-                    k_hidden},
-                d_logits_pre.get(),
-                nn::Tensor<__nv_bfloat16>{reinterpret_cast<__nv_bfloat16*>(d_got_pre.get()),
-                                          k_prefill_tokens, k_hidden},
-                kws, &tbl);
+            sp_moe.prefill(m_pre, x_pre_view, d_logits_pre.get(), got_pre_view, kws, &tbl);
             nn::Ctx m_dec = nn::Ctx::measure();
-            sp_moe.decode(
-                m_dec,
-                nn::Tensor<const __nv_bfloat16>{
-                    reinterpret_cast<const __nv_bfloat16*>(d_x_dec.get()), 1, k_hidden},
-                d_slot_dec.get(), d_wts_dec.get(), nullptr, nullptr, d_got_dec.get(), nullptr,
-                nullptr, kws);
+            sp_moe.decode(m_dec, x_dec_view, d_slot_dec.get(), d_wts_dec.get(), nullptr, nullptr,
+                          d_got_dec.get(), nullptr, nullptr, kws);
             DeviceArray<uint8_t> ws(
                 std::max<std::size_t>({m_pre.peak_bytes, m_dec.peak_bytes, 4096u}));
             nn::Ctx r_pre = nn::Ctx::over(ws.get(), ws.bytes(), ctx.stream.get());
-            sp_moe.prefill(
-                r_pre,
-                nn::Tensor<const __nv_bfloat16>{
-                    reinterpret_cast<const __nv_bfloat16*>(d_x_pre.get()), k_prefill_tokens,
-                    k_hidden},
-                d_logits_pre.get(),
-                nn::Tensor<__nv_bfloat16>{reinterpret_cast<__nv_bfloat16*>(d_got_pre.get()),
-                                          k_prefill_tokens, k_hidden},
-                kws, &tbl);
+            sp_moe.prefill(r_pre, x_pre_view, d_logits_pre.get(), got_pre_view, kws, &tbl);
             cache::remap(tbl, d_idx_dec.get(), k_top_k, d_slot_dec.get(), ctx.stream.get());
             cache::fill(tbl, ctx.facts.sms, ctx.stream.get());
             nn::Ctx r_dec = nn::Ctx::over(ws.get(), ws.bytes(), ctx.stream.get());
-            sp_moe.decode(
-                r_dec,
-                nn::Tensor<const __nv_bfloat16>{
-                    reinterpret_cast<const __nv_bfloat16*>(d_x_dec.get()), 1, k_hidden},
-                d_slot_dec.get(), d_wts_dec.get(), nullptr, nullptr, d_got_dec.get(), nullptr,
-                nullptr, kws);
+            sp_moe.decode(r_dec, x_dec_view, d_slot_dec.get(), d_wts_dec.get(), nullptr, nullptr,
+                          d_got_dec.get(), nullptr, nullptr, kws);
             ctx.sync();
 
             const auto got_pre_u16 = d_got_pre.download();

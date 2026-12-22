@@ -6,6 +6,7 @@
 #include "core/gguf.h"
 #include "core/math.h"
 #include "seppia/weights.h"
+#include "seppia/weights_policy.h"
 
 #include <cmath>
 #include <cstddef>
@@ -255,6 +256,50 @@ inline std::size_t bump_offset(Bump& b, std::size_t bytes,
     b.offset = off;
     (void)b.alloc<std::byte>(bytes, align_bytes);
     return off;
+}
+
+struct ResolvedLayerFormats {
+    std::optional<weights::DenseFormat> wproj;
+    std::optional<weights::DenseFormat> wo;
+    std::optional<weights::ExpertFormat> w13;
+    std::optional<weights::ExpertFormat> w2;
+};
+
+template <typename Fn>
+inline weights::Policy resolve_loaded_policy(const weights::Policy& base, std::size_t num_layers,
+                                             weights::DenseFormat embed, weights::DenseFormat head,
+                                             bool is_embed_host, Fn&& layer_formats) {
+    weights::Policy p = base;
+    p.wproj.resize(num_layers);
+    p.wo.resize(num_layers);
+    p.w13_expert.resize(num_layers);
+    p.w2_expert.resize(num_layers);
+    std::vector<ResolvedLayerFormats> layers(num_layers);
+    std::optional<weights::DenseFormat> first_dense;
+    std::optional<weights::ExpertFormat> first_w13;
+    std::optional<weights::ExpertFormat> first_w2;
+    for (std::size_t i = 0; i < num_layers; ++i) {
+        layers[i] = layer_formats(i);
+        if (!first_dense && layers[i].wproj) first_dense = layers[i].wproj;
+        if (!first_dense && layers[i].wo) first_dense = layers[i].wo;
+        if (!first_w13 && layers[i].w13) {
+            first_w13 = layers[i].w13;
+            first_w2 = layers[i].w2;
+        }
+    }
+    const weights::DenseFormat dense_def = first_dense.value_or(weights::DenseFormat::bf16);
+    const weights::ExpertFormat w13_def = first_w13.value_or(weights::ExpertFormat::bf16);
+    const weights::ExpertFormat w2_def = first_w2.value_or(w13_def);
+    for (std::size_t i = 0; i < num_layers; ++i) {
+        p.wproj[i] = layers[i].wproj.value_or(dense_def);
+        p.wo[i] = layers[i].wo.value_or(dense_def);
+        p.w13_expert[i] = layers[i].w13.value_or(w13_def);
+        p.w2_expert[i] = layers[i].w2.value_or(w2_def);
+    }
+    p.embed = embed;
+    p.head = head;
+    p.is_embed_host = is_embed_host;
+    return p;
 }
 
 }

@@ -1675,6 +1675,7 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
             const std::size_t w2_total = w2_stride * static_cast<std::size_t>(m.experts);
             const std::size_t host_bytes = w1_total + w2_total;
 
+            std::size_t pending_unpinned_bytes = 0;
             auto alloc_spilled_buf = [&](std::size_t bytes, const char* tag, bool& unpinned_out,
                                          const std::byte*& dev_out) -> cuda::PinnedHost {
                 std::string pin_err;
@@ -1686,8 +1687,10 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
                         dev_out = static_cast<const std::byte*>(pin->device_ptr());
                         return std::move(*pin);
                     }
-                    SEPPIA_CHECK(os::has_ram_headroom(bytes, k_host_ram_floor),
-                                 "nemochonk::load: insufficient host RAM headroom for spilled experts");
+                    SEPPIA_CHECK(
+                        os::has_ram_headroom(pending_unpinned_bytes + bytes, k_host_ram_floor),
+                        "nemochonk::load: insufficient host RAM headroom for spilled experts");
+                    pending_unpinned_bytes += bytes;
                     unpinned_out = true;
                     if (!noted_unpinned_host) {
                         noted_unpinned_host = true;
@@ -2248,44 +2251,20 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
     if (!w->heap.is_fallback()) w->heap.trim();
     os::trim_working_set();
 
-    {
-        weights::Policy p = cfg.policy;
-        const std::size_t n = w->layers.size();
-        std::optional<weights::DenseFormat> first_dense;
-        std::optional<weights::ExpertFormat> first_w13;
-        std::optional<weights::ExpertFormat> first_w2;
-        for (const LayerWeights& lw : w->layers) {
-            if (!first_dense.has_value()) {
-                const auto& in = (lw.mixer == MixerKind::gdp) ? lw.gdp.in_proj : lw.dsa.in_proj;
-                if (!in.runs.empty()) first_dense = in.runs[0].format;
-            }
-            if (lw.ffn == FfnKind::moe && !first_w13.has_value()) {
-                first_w13 = lw.moe.experts.w13_format;
-                first_w2 = lw.moe.experts.w2_format;
-            }
-        }
-        const weights::DenseFormat dense_def = first_dense.value_or(weights::DenseFormat::bf16);
-        const weights::ExpertFormat w13_def = first_w13.value_or(weights::ExpertFormat::bf16);
-        const weights::ExpertFormat w2_def = first_w2.value_or(w13_def);
-        p.wproj.assign(n, dense_def);
-        p.wo.assign(n, dense_def);
-        p.w13_expert.assign(n, w13_def);
-        p.w2_expert.assign(n, w2_def);
-        for (std::size_t i = 0; i < n; ++i) {
+    w->resolved_policy = model::resolve_loaded_policy(
+        cfg.policy, w->layers.size(), w->embed.format, w->lm_head.format,
+        w->embed_residency != EmbedResidency::vram, [&](std::size_t i) {
             const LayerWeights& lw = w->layers[i];
+            model::ResolvedLayerFormats f{};
             const auto& in = (lw.mixer == MixerKind::gdp) ? lw.gdp.in_proj : lw.dsa.in_proj;
-            if (!in.runs.empty()) p.wproj[i] = in.runs[0].format;
-            p.wo[i] = (lw.mixer == MixerKind::gdp) ? lw.gdp.wo.format : lw.dsa.wo.format;
+            if (!in.runs.empty()) f.wproj = in.runs[0].format;
+            f.wo = (lw.mixer == MixerKind::gdp) ? lw.gdp.wo.format : lw.dsa.wo.format;
             if (lw.ffn == FfnKind::moe) {
-                p.w13_expert[i] = lw.moe.experts.w13_format;
-                p.w2_expert[i] = lw.moe.experts.w2_format;
+                f.w13 = lw.moe.experts.w13_format;
+                f.w2 = lw.moe.experts.w2_format;
             }
-        }
-        p.embed = w->embed.format;
-        p.head = w->lm_head.format;
-        p.is_embed_host = (w->embed_residency != EmbedResidency::vram);
-        w->resolved_policy = std::move(p);
-    }
+            return f;
+        });
     w->hash = h;
 
     if (spill_experts && w->spill_moe == nullptr) {
