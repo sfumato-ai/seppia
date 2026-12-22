@@ -13,6 +13,7 @@ inline constexpr int k_window_row_fp8_bytes = 528;
 inline constexpr int k_compressed_row_fp4_bytes = 288;
 inline constexpr int k_latent_row_fp16_bytes = 1024;
 inline constexpr int k_default_page_tokens = 64;
+inline constexpr int k_decode_max_splits = 16;
 
 enum class LatentKvFormat : uint8_t {
     fp8_fp4 = 0,
@@ -79,6 +80,9 @@ struct DualBranchArgs {
     LatentKvFormat kv_format = LatentKvFormat::fp8_fp4;
     PrecisionMode precision = PrecisionMode::fp16_tc;
     float softmax_scale = 0.0f;
+    void* split_scratch = nullptr;
+    std::size_t split_scratch_bytes = 0;
+    int sms = 0;
 };
 static_assert(std::is_trivially_copyable_v<DualBranchArgs>);
 static_assert(!std::is_polymorphic_v<DualBranchArgs>);
@@ -125,6 +129,8 @@ void compress_window_commit(const void* latent_bf16, int n_acc, const int32_t* n
                             CompressState state, int dst_offset, const int32_t* dst_offset_dev,
                             void* out_bf16_opt, void* cache_out, const int32_t* block_table,
                             int page_tokens, LatentKvFormat kv_format, Stream stream);
+
+std::size_t dual_branch_decode_scratch_bytes(int batch, int q_heads) noexcept;
 
 void dual_branch_decode(const DualBranchArgs& args, Stream stream);
 

@@ -174,7 +174,7 @@ remap_kernel(Table t, const int32_t* __restrict__ idx, int n, int32_t* __restric
         const int slot = valid_e ? t.expert_slot[e] : -1;
         if (warp < 2) {
             const bool wmiss = __any_sync(0xffffffffu, valid_e && slot < 0);
-            if (lane == 0 && wmiss) sh.warp_base[0] = 1;
+            if (lane == 0 && wmiss) atomicOr(&sh.warp_base[0], 1);
         }
         __syncthreads();
         if (sh.warp_base[0] == 0) {

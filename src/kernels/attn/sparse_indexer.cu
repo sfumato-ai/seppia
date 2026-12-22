@@ -19,13 +19,13 @@ namespace {
 
 using mla::detail::YarnCoeff;
 using mla::detail::ceil_ue8m0_exp;
-using mla::detail::dequant_e2m1_nibble;
 using mla::detail::k_mxfp4_amax_floor;
 using mla::detail::make_yarn_coeff;
 using mla::detail::paged_row_offset;
 using mla::detail::pair_inv_freq;
 using mla::detail::quant_e2m1_nibble;
-using mla::detail::ue8m0_to_f32;
+using seppia::e2m1_nibble_to_f32;
+using seppia::ue8m0_to_f32;
 
 constexpr int k_keys_per_warp = 8;
 
@@ -109,7 +109,8 @@ score_rows_tiled_kernel(const __nv_bfloat16* __restrict__ iq, const float* __res
                         int candidate_mask_stride, float* __restrict__ scores_out) {
     const int tok = static_cast<int>(blockIdx.y);
     if (tok >= tokens) return;
-    const int clen = (compress_len_dev != nullptr) ? __ldg(compress_len_dev) : compress_len;
+    const int raw_clen = (compress_len_dev != nullptr) ? __ldg(compress_len_dev) : compress_len;
+    const int clen = min(raw_clen, scratch_stride);
     if (clen <= top_k || clen <= 0) return;
 
     const int pos = (pos_dev != nullptr) ? __ldg(pos_dev + tok) : (pos_base + tok);
@@ -117,109 +118,112 @@ score_rows_tiled_kernel(const __nv_bfloat16* __restrict__ iq, const float* __res
     const int tid = static_cast<int>(threadIdx.x);
     const int warp = tid >> 5;
     const int lane = tid & 31;
-    const int row_base = (static_cast<int>(blockIdx.x) * 8 + warp) * k_keys_per_warp;
-    if (row_base >= clen) return;
-
+    const int grid_row_stride = static_cast<int>(gridDim.x) * 8 * k_keys_per_warp;
     float* out_row = scores_out + static_cast<std::size_t>(tok) * scratch_stride;
-    if (row_base >= valid_len) {
-        if (lane < k_keys_per_warp && row_base + lane < clen) {
-            out_row[row_base + lane] = -CUDART_INF_F;
-        }
-        return;
-    }
-
-    uint8_t active_mask = 0u;
-#pragma unroll
-    for (int k = 0; k < k_keys_per_warp; ++k) {
-        const int r = row_base + k;
-        if (r < valid_len) {
-            bool keep = true;
-            if constexpr (Masked) {
-                const int blk = r / candidate_block_size;
-                if (blk < candidate_mask_stride) {
-                    keep = (__ldg(candidate_block_mask +
-                                  static_cast<std::size_t>(tok) * candidate_mask_stride + blk) != 0u);
-                }
-            }
-            if (keep) active_mask |= static_cast<uint8_t>(1u << k);
-        }
-    }
-
-    if (active_mask == 0u) {
-        if (lane < k_keys_per_warp && row_base + lane < clen) {
-            out_row[row_base + lane] = -CUDART_INF_F;
-        }
-        return;
-    }
-
+    const __nv_bfloat16* qbase = iq + static_cast<std::size_t>(tok) * heads * k_indexer_head_dim;
+    const float* wbase = iw + static_cast<std::size_t>(tok) * heads;
     constexpr std::size_t k_rbytes = (KvFmt == mla::LatentKvFormat::fp16)
                                          ? static_cast<std::size_t>(k_indexer_row_fp16_bytes)
                                          : static_cast<std::size_t>(k_indexer_row_mxfp4_bytes);
-    float kv0[k_keys_per_warp];
-    float kv1[k_keys_per_warp];
-    float kv2[k_keys_per_warp];
-    float kv3[k_keys_per_warp];
-    float total[k_keys_per_warp];
+
+    for (int row_base = (static_cast<int>(blockIdx.x) * 8 + warp) * k_keys_per_warp;
+         row_base < clen; row_base += grid_row_stride) {
+        if (row_base >= valid_len) {
+            if (lane < k_keys_per_warp && row_base + lane < clen) {
+                out_row[row_base + lane] = -CUDART_INF_F;
+            }
+            continue;
+        }
+
+        uint8_t active_mask = 0u;
+#pragma unroll
+        for (int k = 0; k < k_keys_per_warp; ++k) {
+            const int r = row_base + k;
+            if (r < valid_len) {
+                bool keep = true;
+                if constexpr (Masked) {
+                    const int blk = r / candidate_block_size;
+                    if (blk < candidate_mask_stride) {
+                        keep = (__ldg(candidate_block_mask +
+                                      static_cast<std::size_t>(tok) * candidate_mask_stride + blk) !=
+                                0u);
+                    }
+                }
+                if (keep) active_mask |= static_cast<uint8_t>(1u << k);
+            }
+        }
+
+        if (active_mask == 0u) {
+            if (lane < k_keys_per_warp && row_base + lane < clen) {
+                out_row[row_base + lane] = -CUDART_INF_F;
+            }
+            continue;
+        }
+
+        float kv0[k_keys_per_warp];
+        float kv1[k_keys_per_warp];
+        float kv2[k_keys_per_warp];
+        float kv3[k_keys_per_warp];
+        float total[k_keys_per_warp];
 
 #pragma unroll
-    for (int k = 0; k < k_keys_per_warp; ++k) {
-        total[k] = 0.0f;
-        if ((active_mask & (1u << k)) != 0u) {
-            const int r = row_base + k;
-            const uint8_t* kptr = ik_cache + paged_row_offset(r, k_rbytes, block_table, page_tokens);
-            if constexpr (KvFmt == mla::LatentKvFormat::fp16) {
-                const auto* kh = reinterpret_cast<const __half2*>(kptr);
-                const float2 a = __half22float2(__ldg(kh + lane * 2));
-                const float2 b = __half22float2(__ldg(kh + lane * 2 + 1));
-                kv0[k] = a.x;
-                kv1[k] = a.y;
-                kv2[k] = b.x;
-                kv3[k] = b.y;
+        for (int k = 0; k < k_keys_per_warp; ++k) {
+            total[k] = 0.0f;
+            if ((active_mask & (1u << k)) != 0u) {
+                const int r = row_base + k;
+                const uint8_t* kptr =
+                    ik_cache + paged_row_offset(r, k_rbytes, block_table, page_tokens);
+                if constexpr (KvFmt == mla::LatentKvFormat::fp16) {
+                    const auto* kh = reinterpret_cast<const __half2*>(kptr);
+                    const float2 a = __half22float2(__ldg(kh + lane * 2));
+                    const float2 b = __half22float2(__ldg(kh + lane * 2 + 1));
+                    kv0[k] = a.x;
+                    kv1[k] = a.y;
+                    kv2[k] = b.x;
+                    kv3[k] = b.y;
+                } else {
+                    const int blk = lane >> 3;
+                    const float sc = ue8m0_to_f32(__ldg(kptr + 64 + blk));
+                    const uint8_t b0 = __ldg(kptr + lane * 2);
+                    const uint8_t b1 = __ldg(kptr + lane * 2 + 1);
+                    kv0[k] = e2m1_nibble_to_f32(b0 & 0xFu) * sc;
+                    kv1[k] = e2m1_nibble_to_f32(b0 >> 4) * sc;
+                    kv2[k] = e2m1_nibble_to_f32(b1 & 0xFu) * sc;
+                    kv3[k] = e2m1_nibble_to_f32(b1 >> 4) * sc;
+                }
             } else {
-                const int blk = lane >> 3;
-                const float sc = ue8m0_to_f32(__ldg(kptr + 64 + blk));
-                const uint8_t b0 = __ldg(kptr + lane * 2);
-                const uint8_t b1 = __ldg(kptr + lane * 2 + 1);
-                kv0[k] = dequant_e2m1_nibble(b0 & 0xFu) * sc;
-                kv1[k] = dequant_e2m1_nibble(b0 >> 4) * sc;
-                kv2[k] = dequant_e2m1_nibble(b1 & 0xFu) * sc;
-                kv3[k] = dequant_e2m1_nibble(b1 >> 4) * sc;
-            }
-        } else {
-            kv0[k] = 0.0f;
-            kv1[k] = 0.0f;
-            kv2[k] = 0.0f;
-            kv3[k] = 0.0f;
-        }
-    }
-
-    const __nv_bfloat16* qbase = iq + static_cast<std::size_t>(tok) * heads * k_indexer_head_dim;
-    const float* wbase = iw + static_cast<std::size_t>(tok) * heads;
-
-    for (int h = 0; h < heads; ++h) {
-        const __nv_bfloat16* qh = qbase + static_cast<std::size_t>(h) * k_indexer_head_dim;
-        const float q0 = __bfloat162float(__ldg(qh + lane * 4 + 0));
-        const float q1 = __bfloat162float(__ldg(qh + lane * 4 + 1));
-        const float q2 = __bfloat162float(__ldg(qh + lane * 4 + 2));
-        const float q3 = __bfloat162float(__ldg(qh + lane * 4 + 3));
-        const float wh = __ldg(wbase + h) * weight_scale;
-
-#pragma unroll
-        for (int k = 0; k < k_keys_per_warp; ++k) {
-            float dot = fmaf(q0, kv0[k], fmaf(q1, kv1[k], fmaf(q2, kv2[k], q3 * kv3[k])));
-            dot = warp_reduce_sum(dot);
-            if (lane == 0) {
-                total[k] = fmaf(fmaxf(dot, 0.0f), wh, total[k]);
+                kv0[k] = 0.0f;
+                kv1[k] = 0.0f;
+                kv2[k] = 0.0f;
+                kv3[k] = 0.0f;
             }
         }
-    }
 
-    if (lane == 0) {
+        for (int h = 0; h < heads; ++h) {
+            const __nv_bfloat16* qh = qbase + static_cast<std::size_t>(h) * k_indexer_head_dim;
+            const float q0 = __bfloat162float(__ldg(qh + lane * 4 + 0));
+            const float q1 = __bfloat162float(__ldg(qh + lane * 4 + 1));
+            const float q2 = __bfloat162float(__ldg(qh + lane * 4 + 2));
+            const float q3 = __bfloat162float(__ldg(qh + lane * 4 + 3));
+            const float wh = __ldg(wbase + h) * weight_scale;
+
 #pragma unroll
-        for (int k = 0; k < k_keys_per_warp; ++k) {
-            const int r = row_base + k;
-            if (r < clen) {
-                out_row[r] = ((active_mask & (1u << k)) != 0u) ? total[k] : -CUDART_INF_F;
+            for (int k = 0; k < k_keys_per_warp; ++k) {
+                float dot = fmaf(q0, kv0[k], fmaf(q1, kv1[k], fmaf(q2, kv2[k], q3 * kv3[k])));
+                dot = warp_reduce_sum(dot);
+                if (lane == 0) {
+                    total[k] = fmaf(fmaxf(dot, 0.0f), wh, total[k]);
+                }
+            }
+        }
+
+        if (lane == 0) {
+#pragma unroll
+            for (int k = 0; k < k_keys_per_warp; ++k) {
+                const int r = row_base + k;
+                if (r < clen) {
+                    out_row[r] = ((active_mask & (1u << k)) != 0u) ? total[k] : -CUDART_INF_F;
+                }
             }
         }
     }
@@ -362,7 +366,8 @@ select_topk_radix_kernel(const float* __restrict__ scores, int tokens, int compr
     const int tok = static_cast<int>(blockIdx.x);
     if (tok >= tokens) return;
     const int tid = static_cast<int>(threadIdx.x);
-    const int clen = (compress_len_dev != nullptr) ? __ldg(compress_len_dev) : compress_len;
+    const int raw_clen = (compress_len_dev != nullptr) ? __ldg(compress_len_dev) : compress_len;
+    const int clen = (scratch_stride > 0) ? min(raw_clen, scratch_stride) : raw_clen;
     const int pos = (pos_dev != nullptr) ? __ldg(pos_dev + tok) : (pos_base + tok);
     const int valid_len = (clen > 0) ? min(clen, (pos + 1) / compress_ratio) : 0;
     int32_t* dst = out_indices + static_cast<std::size_t>(tok) * top_k;
@@ -573,19 +578,25 @@ void score_and_select(const SelectArgs& args, Stream stream) {
     SEPPIA_CHECK(args.head_dim == k_indexer_head_dim,
                  "sparse_indexer::score_and_select: head_dim must be 128");
 
-    const int stride = args.scratch_stride > 0 ? args.scratch_stride : args.compress_len;
+    const int bound_len =
+        (args.compress_len_dev != nullptr)
+            ? (args.max_compress_len > 0 ? args.max_compress_len
+                                         : std::max(args.compress_len, args.scratch_stride))
+            : args.compress_len;
+    const int stride = args.scratch_stride > 0 ? args.scratch_stride : bound_len;
     const bool need_score =
         (args.compress_len_dev != nullptr) || (args.compress_len > args.top_k);
-    if (need_score && args.compress_len > 0) {
+    if (need_score && bound_len > 0) {
         SEPPIA_CHECK(args.iq_bf16 != nullptr && args.iw_f32 != nullptr &&
                          args.ik_cache != nullptr && args.scratch_scores != nullptr,
                      "sparse_indexer::score_and_select: null scoring buffer");
-        SEPPIA_CHECK(stride >= args.compress_len,
-                     "sparse_indexer::score_and_select: scratch_stride < compress_len");
+        SEPPIA_CHECK(stride >= bound_len,
+                     "sparse_indexer::score_and_select: scratch_stride < bound_len");
         constexpr int k_rows_per_cta = 8 * k_keys_per_warp;
-        const dim3 grid(
-            static_cast<unsigned>((args.compress_len + k_rows_per_cta - 1) / k_rows_per_cta),
-            static_cast<unsigned>(args.tokens));
+        constexpr int k_max_score_grid_x = 2048;
+        const int raw_x = (bound_len + k_rows_per_cta - 1) / k_rows_per_cta;
+        const dim3 grid(static_cast<unsigned>(std::min(raw_x, k_max_score_grid_x)),
+                        static_cast<unsigned>(args.tokens));
         const bool masked = (args.candidate_block_mask != nullptr &&
                              args.candidate_mask_stride > 0 && args.candidate_block_size > 0);
         const int bsz = std::max(1, args.candidate_block_size);

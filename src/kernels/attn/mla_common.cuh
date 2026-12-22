@@ -1,7 +1,9 @@
 #pragma once
 
+#include "core/convert.h"
 #include "kernels/attn/mla.h"
 #include "kernels/common/convert.cuh"
+#include "kernels/common/fp8x.cuh"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -64,23 +66,14 @@ __device__ __forceinline__ float pair_inv_freq(int pair, const YarnCoeff& yc) {
     return base * yc.inv_scale;
 }
 
-__device__ __forceinline__ float ue8m0_to_f32(uint8_t exp_bits) {
-    return __uint_as_float(static_cast<uint32_t>(exp_bits) << 23);
-}
-
-__device__ __forceinline__ float fp8_e4m3_to_f32(uint8_t raw) {
-    return __half2float(__nv_cvt_fp8_to_halfraw(raw, __NV_E4M3));
-}
-
-__device__ __forceinline__ uint8_t f32_to_fp8_e4m3(float v) {
+__device__ __forceinline__ uint8_t f32_to_fp8_e4m3_finite(float v) {
     if (!isfinite(v)) {
         if (v > 0.0f) return 0x7Eu;
         if (v < 0.0f) return 0xFEu;
         return 0u;
     }
-    return __nv_cvt_float_to_fp8(v, __NV_SATFINITE, __NV_E4M3);
+    return fp8x::f32_to_e4m3(v);
 }
-
 __device__ __forceinline__ uint8_t quant_e2m1_nibble(float v) {
     const uint8_t sign = (v < 0.0f) ? 8u : 0u;
     const float a = fabsf(v);
@@ -93,13 +86,6 @@ __device__ __forceinline__ uint8_t quant_e2m1_nibble(float v) {
     else if (a >= 0.75f) mag = 2u;
     else if (a >= 0.25f) mag = 1u;
     return sign | mag;
-}
-
-__device__ __forceinline__ float dequant_e2m1_nibble(uint8_t nib) {
-    constexpr uint64_t k_mag = 0x0C08060403020100ULL;
-    const uint32_t u = static_cast<uint32_t>(nib & 0xFu);
-    const float m = static_cast<float>((k_mag >> (8u * (u & 7u))) & 0xFFu) * 0.5f;
-    return (u & 8u) ? -m : m;
 }
 
 __device__ __forceinline__ uint8_t ceil_ue8m0_exp(float raw_scale) {
@@ -135,19 +121,20 @@ __device__ __forceinline__ void mma_m16n8k16_f16_f32(float (&d)[4], const uint32
 __device__ __forceinline__ void dequant_window_fp8_elem2(const uint8_t* row_ptr, int d2,
                                                          float& v0, float& v1) {
     const int blk = d2 >> 4;
-    const float sc = ue8m0_to_f32(__ldg(row_ptr + k_latent_dim + blk));
+    const float sc = seppia::ue8m0_to_f32(__ldg(row_ptr + k_latent_dim + blk));
     const uint16_t raw2 = *reinterpret_cast<const uint16_t*>(row_ptr + d2 * 2);
-    v0 = fp8_e4m3_to_f32(static_cast<uint8_t>(raw2 & 0xFFu)) * sc;
-    v1 = fp8_e4m3_to_f32(static_cast<uint8_t>(raw2 >> 8)) * sc;
+    const float2 f2 = fp8x::e4m3x2_to_f32x2(raw2);
+    v0 = f2.x * sc;
+    v1 = f2.y * sc;
 }
 
 __device__ __forceinline__ void dequant_compressed_fp4_elem2(const uint8_t* row_ptr, int d2,
                                                              float& v0, float& v1) {
     const int blk = d2 >> 3;
-    const float sc = fp8_e4m3_to_f32(__ldg(row_ptr + (k_latent_dim / 2) + blk));
+    const float sc = seppia::fp8_e4m3_to_f32(__ldg(row_ptr + (k_latent_dim / 2) + blk));
     const uint8_t packed = __ldg(row_ptr + d2);
-    v0 = dequant_e2m1_nibble(packed & 0xFu) * sc;
-    v1 = dequant_e2m1_nibble(packed >> 4) * sc;
+    v0 = seppia::e2m1_nibble_to_f32(packed & 0xFu) * sc;
+    v1 = seppia::e2m1_nibble_to_f32(packed >> 4) * sc;
 }
 
 __device__ __forceinline__ void dequant_latent_fp16_elem2(const uint8_t* row_ptr, int d2,

@@ -94,6 +94,128 @@ void test_engram_gate_and_image_mask(GpuContext& ctx, bool fast) {
     }
     SEPPIA_TEST_CHECK(max_abs < 1e-4);
 
+    {
+        DeviceArray<float> x_null_f32(x_init);
+        std::vector<uint16_t> x_bf_init(x_init.size());
+        for (std::size_t i = 0; i < x_init.size(); ++i) x_bf_init[i] = f32_to_bf16(x_init[i]);
+        DeviceArray<uint16_t> x_null_bf16(x_bf_init);
+        ek::fuse_gate(x_null_f32.get(), kv_dev.get(), nullptr, mask_dev.get(), tokens, hc, hidden,
+                      eps, ctx.stream.get());
+        ek::fuse_gate_bf16(x_null_bf16.get(), kv_dev.get(), nullptr, mask_dev.get(), tokens, hc,
+                           hidden, eps, ctx.stream.get());
+        ctx.sync();
+        const auto got_null_f32 = x_null_f32.download();
+        const auto got_null_bf16 = x_null_bf16.download();
+        double max_f32_err = 0.0;
+        double max_bf16_err = 0.0;
+        for (int t = 0; t < tokens; ++t) {
+            for (int c = 0; c < hc; ++c) {
+                const std::size_t x_off = (static_cast<std::size_t>(t) * hc + c) * hidden;
+                if (img_mask[static_cast<std::size_t>(t)] != 0u) {
+                    for (int d = 0; d < hidden; ++d) {
+                        SEPPIA_TEST_EQ(got_null_f32[x_off + d], x_init[x_off + d]);
+                        SEPPIA_TEST_EQ(got_null_bf16[x_off + d], x_bf_init[x_off + d]);
+                    }
+                    continue;
+                }
+                const std::size_t kv_stride = static_cast<std::size_t>(hc + 1) * hidden;
+                const std::size_t k_off = static_cast<std::size_t>(t) * kv_stride +
+                                          static_cast<std::size_t>(c) * hidden;
+                const std::size_t v_off = static_cast<std::size_t>(t) * kv_stride +
+                                          static_cast<std::size_t>(hc) * hidden;
+                auto check_stream = [&](auto load_x, auto load_got, double& max_err) {
+                    double sx = 0.0;
+                    double sk = 0.0;
+                    double sdot = 0.0;
+                    for (int d = 0; d < hidden; ++d) {
+                        const double xv = load_x(x_off + d);
+                        const double kv = kv_f32[k_off + d];
+                        sx += xv * xv;
+                        sk += kv * kv;
+                        sdot += xv * kv;
+                    }
+                    const double inv_h = 1.0 / static_cast<double>(hidden);
+                    const double rx = 1.0 / std::sqrt(sx * inv_h + eps);
+                    const double rk = 1.0 / std::sqrt(sk * inv_h + eps);
+                    const double dot_c = rx * rk * std::sqrt(inv_h) * sdot;
+                    const double ssqrt =
+                        std::copysign(std::sqrt(std::max(std::abs(dot_c), 1e-6)), dot_c);
+                    const double gate = 1.0 / (1.0 + std::exp(-ssqrt));
+                    for (int d = 0; d < hidden; ++d) {
+                        const double ref = load_x(x_off + d) + gate * kv_f32[v_off + d];
+                        max_err = std::max(max_err, std::abs(load_got(x_off + d) - ref));
+                    }
+                };
+                check_stream([&](std::size_t idx) { return static_cast<double>(x_init[idx]); },
+                             [&](std::size_t idx) { return static_cast<double>(got_null_f32[idx]); },
+                             max_f32_err);
+                check_stream([&](std::size_t idx) { return static_cast<double>(bf16_to_f32(x_bf_init[idx])); },
+                             [&](std::size_t idx) { return static_cast<double>(bf16_to_f32(got_null_bf16[idx])); },
+                             max_bf16_err);
+            }
+        }
+        SEPPIA_TEST_CHECK(max_f32_err < 1e-4);
+        SEPPIA_TEST_CHECK(max_bf16_err < 2e-2);
+    }
+
+    {
+        const int dq_tokens = 2;
+        const int dq_heads = 2;
+        const int dq_rows = dq_tokens * dq_heads;
+        const int dq_dim = 64;
+        const int blks_per_row = dq_dim / 32;
+        std::vector<uint8_t> raw_mxfp4(static_cast<std::size_t>(dq_rows) * blks_per_row * 17u, 0u);
+        std::vector<uint8_t> raw_fp8(static_cast<std::size_t>(dq_rows) * (dq_dim + blks_per_row), 0u);
+        const uint8_t exps[4] = {0u, 127u, 130u, 125u};
+        for (int r = 0; r < dq_rows; ++r) {
+            uint8_t* frow = raw_fp8.data() + static_cast<std::size_t>(r) * (dq_dim + blks_per_row);
+            for (int b = 0; b < blks_per_row; ++b) {
+                const uint8_t e = exps[(r * blks_per_row + b) % 4];
+                uint8_t* mp =
+                    raw_mxfp4.data() + static_cast<std::size_t>(r * blks_per_row + b) * 17u;
+                mp[0] = e;
+                for (int i = 0; i < 16; ++i) {
+                    mp[1 + i] = static_cast<uint8_t>((i & 0xFu) | (((i ^ 0xFu) & 0xFu) << 4));
+                }
+                for (int i = 0; i < 32; ++i) {
+                    frow[b * 32 + i] = (i < 14) ? static_cast<uint8_t>(i < 7 ? (i + 1) : (0x80u | (i - 6)))
+                                                : static_cast<uint8_t>(0x38u + (i % 8));
+                }
+                frow[dq_dim + b] = e;
+            }
+        }
+        DeviceArray<uint8_t> d_mxfp4(raw_mxfp4), d_fp8(raw_fp8);
+        DeviceArray<uint16_t> out_mxfp4(static_cast<std::size_t>(dq_rows) * dq_dim);
+        DeviceArray<uint16_t> out_fp8(static_cast<std::size_t>(dq_rows) * dq_dim);
+        ek::dequant_rows(d_mxfp4.get(), dq_tokens, dq_heads, dq_dim, weights::Storage::mxfp4,
+                         out_mxfp4.get(), ctx.stream.get());
+        ek::dequant_rows(d_fp8.get(), dq_tokens, dq_heads, dq_dim, weights::Storage::fp8_e8m0,
+                         out_fp8.get(), ctx.stream.get());
+        ctx.sync();
+        const auto got_mx = out_mxfp4.download();
+        const auto got_fp = out_fp8.download();
+        for (int r = 0; r < dq_rows; ++r) {
+            const uint8_t* frow =
+                raw_fp8.data() + static_cast<std::size_t>(r) * (dq_dim + blks_per_row);
+            for (int b = 0; b < blks_per_row; ++b) {
+                const uint8_t e = exps[(r * blks_per_row + b) % 4];
+                const float sc = seppia::ue8m0_to_f32(e);
+                const uint8_t* mp =
+                    raw_mxfp4.data() + static_cast<std::size_t>(r * blks_per_row + b) * 17u;
+                for (int i = 0; i < 32; ++i) {
+                    const uint8_t packed = mp[1 + (i & 15)];
+                    const uint8_t nib = (i < 16) ? static_cast<uint8_t>(packed & 0xFu)
+                                                 : static_cast<uint8_t>(packed >> 4);
+                    const uint16_t ref_mx = f32_to_bf16(seppia::e2m1_nibble_to_f32(nib) * sc);
+                    const uint16_t ref_fp = f32_to_bf16(seppia::fp8_e4m3_to_f32(frow[b * 32 + i]) * sc);
+                    const std::size_t out_idx = static_cast<std::size_t>(r) * dq_dim + b * 32 + i;
+                    SEPPIA_TEST_EQ(got_mx[out_idx], ref_mx);
+                    SEPPIA_TEST_EQ(got_fp[out_idx], ref_fp);
+                }
+            }
+        }
+    }
+
     EngramStageBuffer stage;
     stage.reserve(4096u);
     std::vector<uint8_t> raw(4096u, 0x3Cu);

@@ -911,6 +911,55 @@ void test_seed_rejects_unmapped_host_ptr(const GpuContext& ctx) {
     }
 }
 
+void test_remap_two_warp_simultaneous_miss() {
+    constexpr int k_e = 128;
+    constexpr int k_s = 64;
+    constexpr int k_n = 48;
+    GpuContext ctx;
+    auto hw = cuda::try_map(k_e * k_stride);
+    SEPPIA_TEST_CHECK(hw.has_value());
+    auto* hp = static_cast<uint8_t*>(hw->data());
+    for (int e = 0; e < k_e; ++e) {
+        for (std::size_t b = 0; b < k_stride; ++b) hp[e * k_stride + b] = pattern(e, b);
+    }
+    cuda::DeviceBuffer pool(k_s * k_stride);
+    cuda::DeviceBuffer tbl(cache::bytes(k_e, k_s));
+    cache::Table t = cache::bind(tbl.data(), k_e, k_s);
+    t.planes[0] = cache::Plane{static_cast<const std::byte*>(hw->device_ptr()),
+                               static_cast<std::byte*>(pool.data()), k_stride};
+    t.plane_count = 1;
+    cache::seed(t, ctx.stream.get());
+    ctx.sync();
+
+    std::vector<int32_t> miss_in(k_n);
+    for (int i = 0; i < k_n; ++i) miss_in[static_cast<std::size_t>(i)] = i % 16;
+    miss_in[5] = 70;
+    miss_in[19] = 71;
+    miss_in[35] = 72;
+    miss_in[47] = 73;
+    DeviceArray<int32_t> d_in(miss_in);
+    DeviceArray<int32_t> d_out(k_n);
+    cache::remap(t, d_in.get(), k_n, d_out.get(), ctx.stream.get());
+    cache::fill(t, ctx.facts.sms, ctx.stream.get());
+    ctx.sync();
+
+    const auto out = d_out.download();
+    for (int pos : {5, 19, 35, 47}) {
+        const int slot = out[static_cast<std::size_t>(pos)];
+        const int exp_id = miss_in[static_cast<std::size_t>(pos)];
+        SEPPIA_TEST_CHECK(slot >= 0 && slot < k_s);
+        std::vector<uint8_t> got(k_stride);
+        CUDA_CHECK(cudaMemcpy(got.data(),
+                              static_cast<const uint8_t*>(pool.data()) +
+                                  static_cast<std::size_t>(slot) * k_stride,
+                              k_stride, cudaMemcpyDeviceToHost));
+        for (std::size_t b = 0; b < k_stride; ++b) SEPPIA_TEST_CHECK(got[b] == pattern(exp_id, b));
+    }
+    cache::Stats st{};
+    CUDA_CHECK(cudaMemcpy(&st, t.stats, sizeof(st), cudaMemcpyDeviceToHost));
+    SEPPIA_TEST_EQ(st.misses, 4ULL);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {

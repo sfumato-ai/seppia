@@ -33,8 +33,8 @@ __device__ __forceinline__ void pack_one_row_fp4_cta256(const float* __restrict_
     amax = fmaxf(amax, __shfl_xor_sync(gmask, amax, 1));
     amax = fmaxf(amax, k_fp4_amax_floor);
 
-    const uint8_t sc_raw = f32_to_fp8_e4m3(amax * (1.0f / 6.0f));
-    const float sc_eff = fp8_e4m3_to_f32(sc_raw);
+    const uint8_t sc_raw = f32_to_fp8_e4m3_finite(amax * (1.0f / 6.0f));
+    const float sc_eff = seppia::fp8_e4m3_to_f32(sc_raw);
     const float inv_sc = (sc_eff > 0.0f) ? (1.0f / sc_eff) : 0.0f;
 
     const uint8_t q0 = quant_e2m1_nibble(v0 * inv_sc);
@@ -78,11 +78,11 @@ pack_window_fp8_kernel(const __nv_bfloat16* __restrict__ src, int count, int sta
     amax = fmaxf(amax, k_fp8_amax_floor);
 
     const uint8_t exp_b = ceil_ue8m0_exp(amax * (1.0f / 448.0f));
-    const float inv_sc = ue8m0_to_f32(static_cast<uint8_t>(254u - exp_b));
+    const float inv_sc = seppia::ue8m0_to_f32(static_cast<uint8_t>(254u - exp_b));
 
     uint8_t* dst = ring_out + static_cast<std::size_t>(slot) * k_window_row_fp8_bytes;
-    dst[blk * 32 + sub * 2] = f32_to_fp8_e4m3(v0 * inv_sc);
-    dst[blk * 32 + sub * 2 + 1] = f32_to_fp8_e4m3(v1 * inv_sc);
+    dst[blk * 32 + sub * 2] = f32_to_fp8_e4m3_finite(v0 * inv_sc);
+    dst[blk * 32 + sub * 2 + 1] = f32_to_fp8_e4m3_finite(v1 * inv_sc);
     if (sub == 0) {
         dst[k_latent_dim + blk] = exp_b;
     }
@@ -141,26 +141,12 @@ pack_compressed_fp16_kernel(const __nv_bfloat16* __restrict__ src, int count, in
                                  __bfloat162float(xrow[tid * 2 + 1]));
 }
 
-__device__ __forceinline__ float block_sum_256(float val, float (&sm)[8]) {
-    const int tid = static_cast<int>(threadIdx.x);
-    const int warp = tid >> 5;
-    const int lane = tid & 31;
-    val = warp_reduce_sum(val);
-    if (lane == 0) sm[warp] = val;
-    __syncthreads();
-    float tot = (lane < 8) ? sm[lane] : 0.0f;
-    tot += __shfl_xor_sync(0xFFFFFFFFu, tot, 4);
-    tot += __shfl_xor_sync(0xFFFFFFFFu, tot, 2);
-    tot += __shfl_xor_sync(0xFFFFFFFFu, tot, 1);
-    return __shfl_sync(0xFFFFFFFFu, tot, 0);
-}
-
 __device__ __forceinline__ void apply_rms_norm_256(float* row_f32, const float* norm_w,
                                                    float rms_eps, float (&sm)[8]) {
     const int tid = static_cast<int>(threadIdx.x);
     const float v0 = row_f32[tid * 2];
     const float v1 = row_f32[tid * 2 + 1];
-    const float ss = block_sum_256(v0 * v0 + v1 * v1, sm);
+    const float ss = kernels::block_reduce_sum_256(v0 * v0 + v1 * v1, sm);
     const float inv = rsqrtf(ss * (1.0f / static_cast<float>(k_latent_dim)) + rms_eps);
     const float w0 = norm_w ? __ldg(norm_w + tid * 2) : 1.0f;
     const float w1 = norm_w ? __ldg(norm_w + tid * 2 + 1) : 1.0f;
@@ -172,7 +158,7 @@ __device__ __forceinline__ void apply_rms_norm_256(float* row_f32, const float* 
 __global__ void __launch_bounds__(256)
 compress_ratio1_kernel(const __nv_bfloat16* __restrict__ src, int count,
                        const float* __restrict__ norm_w, float rms_eps,
-                       __nv_bfloat16* __restrict__ out) {
+                       __nv_bfloat16* __restrict__ out, int32_t* __restrict__ out_count_dev) {
     const int row = static_cast<int>(blockIdx.x);
     if (row >= count) return;
     __shared__ float row_f32[k_latent_dim];
@@ -188,6 +174,9 @@ compress_ratio1_kernel(const __nv_bfloat16* __restrict__ src, int count,
     __nv_bfloat16* dst = out + static_cast<std::size_t>(row) * k_latent_dim;
     dst[tid * 2] = __float2bfloat16_rn(row_f32[tid * 2]);
     dst[tid * 2 + 1] = __float2bfloat16_rn(row_f32[tid * 2 + 1]);
+    if (row == 0 && tid == 0 && out_count_dev != nullptr) {
+        *out_count_dev = count;
+    }
 }
 
 __global__ void __launch_bounds__(256)
@@ -219,7 +208,7 @@ compress_ratio2_pool_kernel(const __nv_bfloat16* __restrict__ src, int count,
             a1 = __bfloat162float(xr[tid * 2 + 1]);
             const float g0 = gate_w ? __ldg(gate_w + tid * 2) : 0.0f;
             const float g1 = gate_w ? __ldg(gate_w + tid * 2 + 1) : 0.0f;
-            s0 = block_sum_256(a0 * g0 + a1 * g1, sm);
+            s0 = kernels::block_reduce_sum_256(a0 * g0 + a1 * g1, sm);
         }
         const int src_j = idx1 - prev_valid;
         const __nv_bfloat16* xr1 = src + static_cast<std::size_t>(src_j) * k_latent_dim;
@@ -227,7 +216,7 @@ compress_ratio2_pool_kernel(const __nv_bfloat16* __restrict__ src, int count,
         b1 = __bfloat162float(xr1[tid * 2 + 1]);
         const float g0 = gate_w ? __ldg(gate_w + tid * 2) : 0.0f;
         const float g1 = gate_w ? __ldg(gate_w + tid * 2 + 1) : 0.0f;
-        const float s1 = block_sum_256(b0 * g0 + b1 * g1, sm);
+        const float s1 = kernels::block_reduce_sum_256(b0 * g0 + b1 * g1, sm);
 
         const float mx = fmaxf(s0, s1);
         const float e0 = expf(s0 - mx);
@@ -264,7 +253,7 @@ compress_ratio2_update_tail_kernel(const __nv_bfloat16* __restrict__ src, int co
             const __nv_bfloat16* xr = src + static_cast<std::size_t>(i) * k_latent_dim;
             const float a0 = __bfloat162float(xr[tid * 2]);
             const float a1 = __bfloat162float(xr[tid * 2 + 1]);
-            const float sc = block_sum_256(a0 * g0 + a1 * g1, sm);
+            const float sc = kernels::block_reduce_sum_256(a0 * g0 + a1 * g1, sm);
             float* hk = state.verify_hist_kv + static_cast<std::size_t>(i) * k_latent_dim;
             hk[tid * 2] = a0;
             hk[tid * 2 + 1] = a1;
@@ -282,7 +271,7 @@ compress_ratio2_update_tail_kernel(const __nv_bfloat16* __restrict__ src, int co
         const float a1 = __bfloat162float(xr[tid * 2 + 1]);
         const float g0 = gate_w ? __ldg(gate_w + tid * 2) : 0.0f;
         const float g1 = gate_w ? __ldg(gate_w + tid * 2 + 1) : 0.0f;
-        const float sc = block_sum_256(a0 * g0 + a1 * g1, sm);
+        const float sc = kernels::block_reduce_sum_256(a0 * g0 + a1 * g1, sm);
         state.state_kv[tid * 2] = a0;
         state.state_kv[tid * 2 + 1] = a1;
         if (tid == 0) {
@@ -459,7 +448,7 @@ compress_window_seq_kernel(const __nv_bfloat16* __restrict__ src, int n_tokens,
 
         const float g0 = gate_w ? __ldg(gate_w + tid * 2) : 0.0f;
         const float g1 = gate_w ? __ldg(gate_w + tid * 2 + 1) : 0.0f;
-        const float sc = block_sum_256(b0 * g0 + b1 * g1, sm);
+        const float sc = kernels::block_reduce_sum_256(b0 * g0 + b1 * g1, sm);
         if (cur_valid == 0) {
             buf_prev[tid * 2] = b0;
             buf_prev[tid * 2 + 1] = b1;
@@ -586,11 +575,7 @@ void compress_pool(const void* latent_bf16, int count, int ratio, const float* g
     if (ratio == 1) {
         compress_ratio1_kernel<<<static_cast<unsigned>(count), 256, 0, stream>>>(
             static_cast<const __nv_bfloat16*>(latent_bf16), count, norm_w_f32, rms_eps,
-            static_cast<__nv_bfloat16*>(out_bf16));
-        if (out_count_dev != nullptr) {
-            CUDA_CHECK(cudaMemcpyAsync(out_count_dev, &count, sizeof(int32_t),
-                                       cudaMemcpyHostToDevice, stream));
-        }
+            static_cast<__nv_bfloat16*>(out_bf16), out_count_dev);
         CUDA_CHECK(cudaGetLastError());
         return;
     }
@@ -622,11 +607,7 @@ void compress_pool_scored(const void* kv_bf16, const void* scores_bf16, int coun
     if (ratio == 1) {
         compress_ratio1_kernel<<<static_cast<unsigned>(count), 256, 0, stream>>>(
             static_cast<const __nv_bfloat16*>(kv_bf16), count, norm_w_f32, rms_eps,
-            static_cast<__nv_bfloat16*>(out_bf16));
-        if (out_count_dev != nullptr) {
-            CUDA_CHECK(cudaMemcpyAsync(out_count_dev, &count, sizeof(int32_t),
-                                       cudaMemcpyHostToDevice, stream));
-        }
+            static_cast<__nv_bfloat16*>(out_bf16), out_count_dev);
         CUDA_CHECK(cudaGetLastError());
         return;
     }

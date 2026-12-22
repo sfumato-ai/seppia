@@ -606,6 +606,7 @@ struct GqaDecodePaged {
     const TreeSpec* slot_trees = nullptr;
     int bucket_slots = 0;
     int max_rows = 0;
+    int max_slot_m = 0;
     const int32_t* selected_blocks = nullptr;
     int top_blocks = 0;
     int compress_ratio = k_qsa_compress_ratio;
@@ -624,6 +625,27 @@ struct GqaDecodePaged {
 };
 static_assert(std::is_trivially_copyable_v<GqaDecodePaged>);
 static_assert(!std::is_polymorphic_v<GqaDecodePaged>);
+
+struct GqaDecodePagedPlan {
+    int max_slot_m = 0;
+    int m_groups = 0;
+    bool use_dense_slot = false;
+};
+
+constexpr GqaDecodePagedPlan plan_gqa_decode_paged(int bucket_slots, int max_rows,
+                                                   int max_slot_m_hint, bool has_tree,
+                                                   bool has_sparse) noexcept {
+    constexpr int k_dense_slot_rows_per_cta = 8;
+    if (bucket_slots <= 0 || max_rows <= 0) return {};
+    const int ceil_avg = (max_rows + bucket_slots - 1) / bucket_slots;
+    const int max_slot_m = (max_slot_m_hint > 0)
+                               ? (max_slot_m_hint < max_rows ? max_slot_m_hint : max_rows)
+                               : ceil_avg;
+    const int m_groups = (max_slot_m + k_dense_slot_rows_per_cta - 1) / k_dense_slot_rows_per_cta;
+    const bool use_dense_slot = !has_tree && !has_sparse && max_rows > bucket_slots &&
+                                (bucket_slots * m_groups < max_rows);
+    return {max_slot_m, m_groups, use_dense_slot};
+}
 
 std::size_t gqa_decode_paged_scratch_bytes(int max_rows, const GqaShape& shape = {}) noexcept;
 bool gqa_decode_paged(const GqaDecodePaged& args, Stream stream);

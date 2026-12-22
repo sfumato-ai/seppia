@@ -530,7 +530,7 @@ void launch_qsa_score_blocks(const QsaIndexSelect& args, int max_blocks, int gri
         bpp_mask = bpp - 1;
     }
     const float eff_scale = (args.score_scale > 0.0f) ? args.score_scale : k_rsqrt_d;
-    if (args.m >= k_score_pf_min_m && fused_aux_base == nullptr && !args.tree_mode) {
+    if (args.m >= k_score_pf_min_m && !args.tree_mode && fused_aux_base == nullptr) {
         const int grid_y = (args.m + k_score_pf_bm - 1) / k_score_pf_bm;
         const int raw_x = (grid_blocks + k_score_pf_bn - 1) / k_score_pf_bn;
         const dim3 grid(static_cast<unsigned>(raw_x), static_cast<unsigned>(grid_y));

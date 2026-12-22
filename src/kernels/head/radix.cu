@@ -182,18 +182,28 @@ dist_single_cta_kernel(const float* __restrict__ logits, int vocab, int64_t stri
         mx = fmaxf(mx, transform_logit(row[v], softcap, inv_softcap, inv_t));
     }
     const float zmax = block_max(mx, red);
+    if (!(zmax > -CUDART_INF_F) || !isfinite(zmax)) {
+        if constexpr (k_mode == 0) {
+            if (threadIdx.x == 0) out[r] = -1;
+        } else {
+            float* pr = probs + static_cast<int64_t>(r) * vocab;
+            for (int v = threadIdx.x; v < vocab; v += k_block) pr[v] = 0.0f;
+        }
+        return;
+    }
     const uint32_t min_thr = min_p_order_key(zmax, min_p);
 
     float s = 0.0f;
     for (int v = threadIdx.x; v < vocab; v += k_block) {
         const float z = transform_logit(row[v], softcap, inv_softcap, inv_t);
-        if (float_order_key(z) >= kth) s += expf(z - zmax);
+        if (z > -CUDART_INF_F && float_order_key(z) >= kth) s += expf(z - zmax);
     }
     const float sum = block_sum(s, red);
-    const float inv_sum = 1.0f / sum;
+    const bool valid_sum = (sum > 0.0f && isfinite(sum));
+    const float inv_sum = valid_sum ? (1.0f / sum) : 0.0f;
 
     uint32_t thr = max(kth, min_thr);
-    if (top_p < 1.0f) {
+    if (top_p < 1.0f && valid_sum) {
         const unsigned long long limit =
             static_cast<unsigned long long>(static_cast<double>(top_p) * k_mass_one);
         const uint32_t p_thr =
@@ -206,28 +216,35 @@ dist_single_cta_kernel(const float* __restrict__ logits, int vocab, int64_t stri
         int bi = INT_MAX;
         for (int v = threadIdx.x; v < vocab; v += k_block) {
             const float z = transform_logit(row[v], softcap, inv_softcap, inv_t);
-            if (float_order_key(z) >= thr) {
+            if (z > -CUDART_INF_F && float_order_key(z) >= thr) {
                 const float score =
                     __fadd_rn(z, gumbel(seed, counter, static_cast<uint32_t>(r), static_cast<uint32_t>(v)));
                 update_best(score, v, bv, bi);
             }
         }
         const int best = block_argmax(bv, bi, red);
-        if (threadIdx.x == 0) out[r] = best == INT_MAX ? 0 : best;
+        if (threadIdx.x == 0) out[r] = best == INT_MAX ? -1 : best;
     } else {
         float* pr = probs + static_cast<int64_t>(r) * vocab;
+        if (!valid_sum) {
+            for (int v = threadIdx.x; v < vocab; v += k_block) pr[v] = 0.0f;
+            return;
+        }
         float kept = 1.0f;
         if (thr > kth) {
             float k = 0.0f;
             for (int v = threadIdx.x; v < vocab; v += k_block) {
                 const float z = transform_logit(row[v], softcap, inv_softcap, inv_t);
-                if (float_order_key(z) >= thr) k += expf(z - zmax) / sum;
+                if (z > -CUDART_INF_F && float_order_key(z) >= thr) k += expf(z - zmax) / sum;
             }
             kept = block_sum(k, red);
         }
+        const bool valid_kept = (kept > 0.0f && isfinite(kept));
         for (int v = threadIdx.x; v < vocab; v += k_block) {
             const float z = transform_logit(row[v], softcap, inv_softcap, inv_t);
-            pr[v] = float_order_key(z) >= thr ? (expf(z - zmax) / sum) / kept : 0.0f;
+            pr[v] = (valid_kept && z > -CUDART_INF_F && float_order_key(z) >= thr)
+                        ? (expf(z - zmax) / sum) / kept
+                        : 0.0f;
         }
     }
 }
@@ -299,8 +316,11 @@ softmax_write_kernel(const float* __restrict__ in, int vocab, int64_t stride, in
     float* pr = probs + static_cast<int64_t>(r) * vocab;
     const float zmax = part.zmax[r];
     const float sum = part.sum[r];
+    const bool valid = (zmax > -CUDART_INF_F) && isfinite(zmax) && (sum > 0.0f) && isfinite(sum);
     for_each_part_write(row, pr, vocab, parts, b, [&](float x) {
-        return expf(transform_logit(x, softcap, inv_softcap, inv_t) - zmax) / sum;
+        if (!valid) return 0.0f;
+        const float z = transform_logit(x, softcap, inv_softcap, inv_t);
+        return (z > -CUDART_INF_F) ? (expf(z - zmax) / sum) : 0.0f;
     });
 }
 
@@ -397,12 +417,17 @@ trunc_stats_kernel(const float* __restrict__ in, int vocab, int64_t stride, int 
     float* sts = st.s + static_cast<std::size_t>(r) * k_fast_parts;
     if (!finalize_online_stats(b, parts, m, s, stm, sts, &done[r], red, zmax, sum)) return;
     if (threadIdx.x == 0) {
-        const uint32_t min_key = min_p_order_key(zmax, min_p);
+        const bool valid = (zmax > -CUDART_INF_F) && isfinite(zmax) && (sum > 0.0f) && isfinite(sum);
+        const uint32_t min_key = valid ? min_p_order_key(zmax, min_p) : 0u;
         st.zmax[r] = zmax;
-        st.sum[r] = sum;
+        st.sum[r] = valid ? sum : 0.0f;
         st.min_thr[r] = min_key;
         st.thr[r] = max(st.kth[r], min_key);
         st.prefix[r] = 0u;
+        if (!valid) {
+            st.nocut[r] = 1;
+            st.kept[r] = 0.0f;
+        }
     }
 }
 
@@ -478,10 +503,11 @@ trunc_kept_kernel(const float* __restrict__ in, int vocab, int64_t stride, int p
     const float* row = in + static_cast<int64_t>(r) * stride;
     const float zmax = st.zmax[r];
     const float sum = st.sum[r];
+    if (!(zmax > -CUDART_INF_F) || !isfinite(zmax) || !(sum > 0.0f) || !isfinite(sum)) return;
     float k = 0.0f;
     for_each_part(row, vocab, parts, b, [&](float x) {
         const float z = transform_logit(x, softcap, inv_softcap, inv_t);
-        if (float_order_key(z) >= thr) k += expf(z - zmax) / sum;
+        if (z > -CUDART_INF_F && float_order_key(z) >= thr) k += expf(z - zmax) / sum;
     });
     k = warp_reduce_sum(k);
     if ((threadIdx.x & 31) == 0) red.f[threadIdx.x >> 5] = k;
@@ -512,9 +538,13 @@ trunc_write_kernel(const float* __restrict__ in, int vocab, int64_t stride, int 
     const float zmax = st.zmax[r];
     const float sum = st.sum[r];
     const float kept = st.kept[r];
+    const bool valid = (zmax > -CUDART_INF_F) && isfinite(zmax) && (sum > 0.0f) && isfinite(sum) &&
+                       (kept > 0.0f) && isfinite(kept);
     for_each_part_write(row, pr, vocab, parts, b, [&](float x) {
+        if (!valid) return 0.0f;
         const float z = transform_logit(x, softcap, inv_softcap, inv_t);
-        return float_order_key(z) >= thr ? (expf(z - zmax) / sum) / kept : 0.0f;
+        return (z > -CUDART_INF_F && float_order_key(z) >= thr) ? (expf(z - zmax) / sum) / kept
+                                                                : 0.0f;
     });
 }
 
@@ -571,10 +601,11 @@ namespace detail {
 
 void launch_qstats(const float* draft_logits, int rows, int vocab, int64_t stride,
                    float temperature, const WorkspaceView& ws, float* qstats_out, Stream stream) {
+    const float eff_temp = std::max(temperature, k_min_sampling_temperature);
     const int parts = fast_parts_for(rows);
     softmax_stats_kernel<<<dim3(static_cast<unsigned>(parts), static_cast<unsigned>(rows)), k_fast,
                            0, stream>>>(draft_logits, vocab, stride, parts, 0.0f, 0.0f,
-                                        1.0f / temperature, true, temperature, ws.softmax,
+                                        1.0f / eff_temp, true, eff_temp, ws.softmax,
                                         ws.softmax_done, qstats_out);
     CUDA_CHECK(cudaGetLastError());
 }
@@ -590,7 +621,8 @@ void sampling_probs(const float* logits, int rows, int vocab, int64_t logits_str
     if (rows == 0) return;
     SEPPIA_CHECK(logits != nullptr && probs != nullptr, "head::sampling_probs: null pointer");
 
-    const float inv_t = 1.0f / params.temperature;
+    const float eff_temp = std::max(params.temperature, k_min_sampling_temperature);
+    const float inv_t = 1.0f / eff_temp;
     const float softcap = params.softcap;
     const float inv_softcap = softcap > 0.0f ? (1.0f / softcap) : 0.0f;
 
@@ -601,7 +633,7 @@ void sampling_probs(const float* logits, int rows, int vocab, int64_t logits_str
         if (plain_sampling(params, vocab)) {
             softmax_stats_kernel<<<grid, k_fast, 0, stream>>>(
                 logits, vocab, logits_stride_elems, parts, softcap, inv_softcap, inv_t, false,
-                params.temperature, wv.softmax, wv.softmax_done, nullptr);
+                eff_temp, wv.softmax, wv.softmax_done, nullptr);
             CUDA_CHECK(cudaGetLastError());
             softmax_write_kernel<<<grid, k_fast, 0, stream>>>(
                 logits, vocab, logits_stride_elems, parts, softcap, inv_softcap, inv_t, wv.softmax,
@@ -635,7 +667,7 @@ void sample(const float* logits, int rows, int vocab, int64_t logits_stride_elem
                  "head::sample: invalid dimensions");
     if (rows == 0) return;
     SEPPIA_CHECK(logits != nullptr && out != nullptr, "head::sample: null pointer");
-    if (params.temperature <= 0.0f || params.top_k == 1) {
+    if (is_greedy_params(params)) {
         argmax(logits, rows, vocab, logits_stride_elems, out, ws, stream);
         return;
     }

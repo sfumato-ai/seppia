@@ -180,13 +180,13 @@ void run_moe_lora_case(const GpuContext& ctx, bool broadcast, bool softcap, bool
         }
         std::vector<float> conv_w_h(4 * kH, 0.0f);
         std::vector<float> conv_st_h(3 * kH, 0.0f);
-        std::vector<uint64_t> tree_h(m_dec, 0u);
+        std::vector<uint64_t> tree_h(m_dec, uint64_t{0});
         if (with_conv) {
             for (auto& v : conv_w_h) v = small(rng);
             for (auto& v : conv_st_h) v = small(rng);
         }
         if (with_tree) {
-            for (int t = 1; t < m_dec; ++t) tree_h[t] = (uint64_t{1} << t) - 1u;
+            for (int t = 1; t < m_dec; ++t) tree_h[t] = (uint64_t{1} << t) - uint64_t{1};
         }
 
         DeviceArray<uint16_t> d_x(x_h);
@@ -499,6 +499,114 @@ void run_moe_lora_s8tc_case(const GpuContext& ctx, weights::ExpertFormat fmt,
     }
 }
 
+void test_moe_lora_over_65535_pairs(const GpuContext& ctx) {
+    constexpr int kH = 64;
+    constexpr int kI = 64;
+    constexpr int kE = 4;
+    constexpr int kK = 8;
+    constexpr int kR = 8;
+    constexpr int kTokens = 8193;
+    constexpr int kPairs = kTokens * kK;
+    static_assert(kPairs == 65544 && kPairs > 65535);
+    const moe::Shape shape{kH, kI, kE, kK, false};
+    const cudaStream_t stream = ctx.stream.get();
+
+    std::vector<uint16_t> x_h(static_cast<std::size_t>(kTokens) * kH, f32_to_bf16(0.25f));
+    std::vector<uint16_t> act_h(static_cast<std::size_t>(kPairs) * kI, f32_to_bf16(0.5f));
+    for (int t : {0, 8191, 8192}) {
+        for (int c = 0; c < kH; ++c) {
+            x_h[static_cast<std::size_t>(t) * kH + c] =
+                f32_to_bf16(0.125f * static_cast<float>(1 + (t & 3)));
+        }
+    }
+    std::vector<int32_t> idx_h(static_cast<std::size_t>(kPairs));
+    std::vector<float> wts_h(static_cast<std::size_t>(kPairs), 0.125f);
+    for (int t = 0; t < kTokens; ++t) {
+        for (int k = 0; k < kK; ++k) {
+            idx_h[static_cast<std::size_t>(t) * kK + k] = (t + k) % kE;
+        }
+    }
+
+    std::vector<uint16_t> w1_a(static_cast<std::size_t>(kE) * kR * kH, f32_to_bf16(0.25f));
+    std::vector<uint16_t> w1_b(static_cast<std::size_t>(kE) * kI * kR, f32_to_bf16(0.5f));
+    std::vector<uint16_t> w3_a(static_cast<std::size_t>(kE) * kR * kH, f32_to_bf16(0.125f));
+    std::vector<uint16_t> w3_b(static_cast<std::size_t>(kE) * kI * kR, f32_to_bf16(0.25f));
+    std::vector<uint16_t> w2_a(static_cast<std::size_t>(kE) * kR * kI, f32_to_bf16(0.25f));
+    std::vector<uint16_t> w2_b(static_cast<std::size_t>(kE) * kH * kR, f32_to_bf16(0.5f));
+    for (int e = 0; e < kE; ++e) {
+        const float ef = 0.25f * static_cast<float>(e + 1);
+        for (int r = 0; r < kR; ++r) {
+            for (int c = 0; c < kH; ++c) {
+                w1_a[(static_cast<std::size_t>(e) * kR + r) * kH + c] = f32_to_bf16(ef);
+            }
+            for (int i = 0; i < kI; ++i) {
+                w2_a[(static_cast<std::size_t>(e) * kR + r) * kI + i] = f32_to_bf16(ef);
+            }
+        }
+    }
+
+    DeviceArray<uint16_t> d_x(x_h), d_act(act_h), d_out(static_cast<std::size_t>(kTokens) * kH);
+    d_out.zero(stream);
+    DeviceArray<uint16_t> d_w1_a(w1_a), d_w1_b(w1_b), d_w3_a(w3_a), d_w3_b(w3_b), d_w2_a(w2_a),
+        d_w2_b(w2_b);
+    DeviceArray<int32_t> d_idx(idx_h), d_slot_to_pos(static_cast<std::size_t>(kPairs));
+    DeviceArray<float> d_wts(wts_h);
+    DeviceArray<float2> d_delta(static_cast<std::size_t>(kPairs) * kI);
+    DeviceArray<float> d_z(static_cast<std::size_t>(kPairs) * kR);
+    DeviceArray<float> d_zsum(static_cast<std::size_t>(kTokens) * kR);
+
+    std::vector<int32_t> pair_token_h(static_cast<std::size_t>(kPairs));
+    std::vector<int32_t> pair_dst_h(static_cast<std::size_t>(kPairs));
+    for (int p = 0; p < kPairs; ++p) {
+        pair_token_h[static_cast<std::size_t>(p)] = p / kK;
+        pair_dst_h[static_cast<std::size_t>(p)] = p;
+    }
+    DeviceArray<int32_t> d_pt(pair_token_h), d_pd(pair_dst_h);
+    moe::RouteWork work{};
+    work.pair_token = d_pt.get();
+    work.pair_dst = d_pd.get();
+    work.shape = shape;
+
+    moe::ExpertLora lora{};
+    lora.w1[0] = moe::LoraProj{d_w1_a.get(), d_w1_b.get(), kE, kE, kR, 1.0f};
+    lora.n_w1 = 1;
+    lora.w3[0] = moe::LoraProj{d_w3_a.get(), d_w3_b.get(), kE, kE, kR, 1.0f};
+    lora.n_w3 = 1;
+    lora.w2[0] = moe::LoraProj{d_w2_a.get(), d_w2_b.get(), kE, kE, kR, 1.0f};
+    lora.n_w2 = 1;
+
+    moe::lora_gate_up_prefill(d_x.get(), kTokens, d_idx.get(), work, lora, d_delta.get(), d_z.get(),
+                              shape, stream);
+    moe::lora_down_prefill(d_act.get(), kTokens, d_idx.get(), d_wts.get(), work, lora, d_out.get(),
+                           d_slot_to_pos.get(), d_z.get(), d_zsum.get(), shape, stream);
+    ctx.sync();
+
+    const auto delta_h = d_delta.download();
+    const auto out_h = d_out.download();
+    for (int p : {0, 65535, 65536, 65543}) {
+        const int t = p / kK;
+        const int e = idx_h[static_cast<std::size_t>(p)];
+        const float xv = bf16_to_f32(x_h[static_cast<std::size_t>(t) * kH]);
+        const float ef = 0.25f * static_cast<float>(e + 1);
+        const float ref_g = (xv * ef * static_cast<float>(kH)) * (0.5f * static_cast<float>(kR));
+        const float ref_u = (xv * 0.125f * static_cast<float>(kH)) * (0.25f * static_cast<float>(kR));
+        const float2 got = delta_h[static_cast<std::size_t>(p) * kI];
+        SEPPIA_TEST_CHECK(std::abs(got.x - ref_g) < 1e-2f);
+        SEPPIA_TEST_CHECK(std::abs(got.y - ref_u) < 1e-2f);
+    }
+    for (int t : {0, 8191, 8192}) {
+        float ref_d = 0.0f;
+        for (int k = 0; k < kK; ++k) {
+            const int e = idx_h[static_cast<std::size_t>(t) * kK + k];
+            const float ef = 0.25f * static_cast<float>(e + 1);
+            ref_d += 0.125f * (0.5f * ef * static_cast<float>(kI)) * (0.5f * static_cast<float>(kR));
+        }
+        const float got = bf16_to_f32(out_h[static_cast<std::size_t>(t) * kH]);
+        SEPPIA_TEST_CHECK(std::abs(got - ref_d) < 0.25f);
+    }
+    std::printf("  moe_lora_over_65535_pairs (pairs=%d): PASS\n", kPairs);
+}
+
 }  // namespace
 
 int main() {
@@ -512,5 +620,6 @@ int main() {
                                false, 1, 19);
         run_moe_lora_s8tc_case(ctx, weights::ExpertFormat::q4_k, weights::GateUpLayout::interleaved,
                                true, 4, 19);
+        test_moe_lora_over_65535_pairs(ctx);
     });
 }

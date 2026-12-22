@@ -1,8 +1,10 @@
 #include "models/deepseek/engram.h"
 
 #include "core/check.h"
+#include "core/convert.h"
 #include "core/cuda_check.h"
 #include "kernels/common/convert.cuh"
+#include "kernels/common/fp8x.cuh"
 #include "kernels/common/quant_blocks.cuh"
 
 #include <cuda_bf16.h>
@@ -17,13 +19,6 @@
 
 namespace seppia::models::deepseek::ek {
 namespace {
-
-__device__ __forceinline__ float e2m1_lut(uint8_t nib) {
-    constexpr uint64_t k_mag = 0x0C08060403020100ULL;
-    const uint32_t u = static_cast<uint32_t>(nib & 0xFu);
-    const float m = static_cast<float>((k_mag >> (8u * (u & 7u))) & 0xFFu) * 0.5f;
-    return (u & 8u) ? -m : m;
-}
 
 __global__ void __launch_bounds__(256)
 dequant_engram_bf16_kernel(const __nv_bfloat16* __restrict__ src, int total_rows, int head_dim,
@@ -48,8 +43,8 @@ dequant_engram_fp8_e8m0_kernel(const uint8_t* __restrict__ src, int total_rows, 
     __nv_bfloat16* optr = dst + static_cast<std::size_t>(row) * head_dim;
     for (int d = tid; d < head_dim; d += 256) {
         const uint8_t exp_b = __ldg(rptr + head_dim + (d >> 5));
-        const float sc = __uint_as_float(static_cast<uint32_t>(exp_b) << 23);
-        const float v = __half2float(__nv_cvt_fp8_to_halfraw(__ldg(rptr + d), __NV_E4M3)) * sc;
+        const float sc = seppia::ue8m0_to_f32(exp_b);
+        const float v = kernels::fp8x::e4m3x2_to_f32x2(static_cast<uint16_t>(__ldg(rptr + d))).x * sc;
         optr[d] = __float2bfloat16_rn(v);
     }
 }
@@ -67,10 +62,10 @@ dequant_engram_mxfp4_kernel(const uint8_t* __restrict__ src, int total_rows, int
         const int blk = d >> 5;
         const int sub = d & 31;
         const uint8_t* bp = rptr + static_cast<std::size_t>(blk) * 17u;
-        const float sc = __uint_as_float(static_cast<uint32_t>(__ldg(bp)) << 23);
+        const float sc = seppia::ue8m0_to_f32(__ldg(bp));
         const uint8_t packed = __ldg(bp + 1 + (sub & 15));
         const uint8_t nib = (sub < 16) ? (packed & 0x0Fu) : (packed >> 4);
-        optr[d] = __float2bfloat16_rn(e2m1_lut(nib) * sc);
+        optr[d] = __float2bfloat16_rn(seppia::e2m1_nibble_to_f32(nib) * sc);
     }
 }
 
@@ -183,7 +178,7 @@ fuse_engram_gate_kernel(StreamT* __restrict__ x_stream, const __nv_bfloat16* __r
     const __nv_bfloat16* val =
         kv_proj + static_cast<std::size_t>(tok) * kv_stride +
         static_cast<std::size_t>(hc_count) * hidden;
-    const float* wg = wg_f32 + static_cast<std::size_t>(c) * hidden;
+    const float* wg = (wg_f32 != nullptr) ? (wg_f32 + static_cast<std::size_t>(c) * hidden) : nullptr;
 
     float sx = 0.0f;
     float sk = 0.0f;

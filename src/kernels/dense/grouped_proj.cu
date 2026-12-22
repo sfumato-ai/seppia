@@ -1,9 +1,11 @@
 #include "kernels/dense/grouped_proj.h"
 
 #include "core/check.h"
+#include "core/convert.h"
 #include "core/cuda_check.h"
 #include "core/math.h"
 #include "kernels/common/convert.cuh"
+#include "kernels/common/fp8x.cuh"
 
 #include <cuda_bf16.h>
 #include <cuda_fp8.h>
@@ -17,17 +19,6 @@ namespace {
 
 constexpr int k_threads = 256;
 constexpr int k_warps = k_threads / 32;
-
-__device__ __forceinline__ float decode_e2m1_nib(uint8_t n) {
-    constexpr uint64_t k_mag = 0x0C08060403020100ULL;
-    const uint32_t u = static_cast<uint32_t>(n & 0xFu);
-    const float m = static_cast<float>((k_mag >> (8u * (u & 7u))) & 0xFFu) * 0.5f;
-    return (u & 8u) ? -m : m;
-}
-
-__device__ __forceinline__ float ue8m0_to_f32(uint8_t e) {
-    return __int_as_float(static_cast<int>(e) << 23);
-}
 
 __global__ void __launch_bounds__(k_threads)
 grouped_proj_bf16_kernel(const __nv_bfloat16* __restrict__ x, const __nv_bfloat16* __restrict__ w,
@@ -90,14 +81,17 @@ grouped_proj_fp8_block32_kernel(const __nv_bfloat16* __restrict__ x, const uint8
 
     float acc = 0.0f;
     for (int blk = lane; blk < n_blk; blk += 32) {
-        const float sc = ue8m0_to_f32(s_row[blk]);
+        const float sc = seppia::ue8m0_to_f32(s_row[blk]);
         const uint8_t* wb = w_row + static_cast<std::size_t>(blk) * 32u;
         const __nv_bfloat16* xb = x_row + static_cast<std::size_t>(blk) * 32u;
         float bsum = 0.0f;
 #pragma unroll 4
-        for (int j = 0; j < 32; ++j) {
-            const float wv = static_cast<float>(*reinterpret_cast<const __nv_fp8_e4m3*>(&wb[j]));
-            bsum = fmaf(__bfloat162float(xb[j]), wv, bsum);
+        for (int j = 0; j < 32; j += 2) {
+            const uint16_t raw2 = static_cast<uint16_t>(wb[j]) |
+                                  (static_cast<uint16_t>(wb[j + 1]) << 8);
+            const float2 wf = fp8x::e4m3x2_to_f32x2(raw2);
+            bsum = fmaf(__bfloat162float(xb[j]), wf.x, bsum);
+            bsum = fmaf(__bfloat162float(xb[j + 1]), wf.y, bsum);
         }
         acc = fmaf(bsum, sc, acc);
     }
@@ -138,8 +132,8 @@ grouped_proj_nvfp4_kernel(const __nv_bfloat16* __restrict__ x, const uint8_t* __
 #pragma unroll
         for (int i = 0; i < 8; ++i) {
             const uint8_t byte = wb[i];
-            bsum = fmaf(__bfloat162float(xb[2 * i]), decode_e2m1_nib(byte & 0xFu), bsum);
-            bsum = fmaf(__bfloat162float(xb[2 * i + 1]), decode_e2m1_nib(byte >> 4), bsum);
+            bsum = fmaf(__bfloat162float(xb[2 * i]), seppia::e2m1_nibble_to_f32(byte & 0xFu), bsum);
+            bsum = fmaf(__bfloat162float(xb[2 * i + 1]), seppia::e2m1_nibble_to_f32(byte >> 4), bsum);
         }
         acc = fmaf(bsum, sc, acc);
     }
@@ -172,14 +166,14 @@ grouped_proj_mxfp4_kernel(const __nv_bfloat16* __restrict__ x, const uint8_t* __
     float acc = 0.0f;
     for (int blk = lane; blk < n_blk; blk += 32) {
         const uint8_t* b = w_row + static_cast<std::size_t>(blk) * 17u;
-        const float sc = ue8m0_to_f32(b[0]);
+        const float sc = seppia::ue8m0_to_f32(b[0]);
         const __nv_bfloat16* xb = x_row + static_cast<std::size_t>(blk) * 32u;
         float bsum = 0.0f;
 #pragma unroll 4
         for (int i = 0; i < 16; ++i) {
             const uint8_t byte = b[1 + i];
-            bsum = fmaf(__bfloat162float(xb[i]), decode_e2m1_nib(byte & 0xFu), bsum);
-            bsum = fmaf(__bfloat162float(xb[i + 16]), decode_e2m1_nib(byte >> 4), bsum);
+            bsum = fmaf(__bfloat162float(xb[i]), seppia::e2m1_nibble_to_f32(byte & 0xFu), bsum);
+            bsum = fmaf(__bfloat162float(xb[i + 16]), seppia::e2m1_nibble_to_f32(byte >> 4), bsum);
         }
         acc = fmaf(bsum, sc, acc);
     }

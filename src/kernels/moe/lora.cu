@@ -104,8 +104,8 @@ __global__ void __launch_bounds__(k_threads)
 proj_a_shared_kernel(const uint16_t* __restrict__ x, const uint16_t* __restrict__ a, int cols,
                      int rank, float* __restrict__ z) {
     __shared__ float sh[k_warps];
-    const int r = static_cast<int>(blockIdx.x);
-    const int tok = static_cast<int>(blockIdx.y);
+    const int tok = static_cast<int>(blockIdx.x);
+    const int r = static_cast<int>(blockIdx.y);
     const uint16_t* x_row = x + static_cast<std::size_t>(tok) * cols;
     const uint16_t* a_row = a + static_cast<std::size_t>(r) * cols;
     const float sum =
@@ -118,8 +118,8 @@ proj_a_dual_shared_kernel(const uint16_t* __restrict__ x, const uint16_t* __rest
                           const uint16_t* __restrict__ a1, int cols, int rank, int tokens,
                           float* __restrict__ z0, float* __restrict__ z1) {
     __shared__ float sh[k_warps];
-    const int r = static_cast<int>(blockIdx.x);
-    const int tok = static_cast<int>(blockIdx.y);
+    const int tok = static_cast<int>(blockIdx.x);
+    const int r = static_cast<int>(blockIdx.y);
     const bool is_second = (blockIdx.z != 0);
     const uint16_t* a = is_second ? a1 : a0;
     float* z = is_second ? z1 : z0;
@@ -137,8 +137,8 @@ proj_a_expert_kernel(const uint16_t* __restrict__ x, const int32_t* __restrict__
                      const int32_t* __restrict__ pair_dst, const uint16_t* __restrict__ a,
                      int a_experts, int cols, int rank, int top_k, float* __restrict__ z) {
     __shared__ float sh[k_warps];
-    const int r = static_cast<int>(blockIdx.x);
-    const int pos = static_cast<int>(blockIdx.y);
+    const int pos = static_cast<int>(blockIdx.x);
+    const int r = static_cast<int>(blockIdx.y);
     const int x_idx =
         k_per_slot_x ? pos : (k_routed ? pair_token[pos] : (pos / top_k));
     const int e =
@@ -167,16 +167,12 @@ proj_b_gu_dual_kernel(const float* __restrict__ z1, const float* __restrict__ z3
     const int tid = static_cast<int>(threadIdx.x);
     const int row_local = tid / k_b_group;
     const int lane8 = tid & (k_b_group - 1);
-    const int col = static_cast<int>(blockIdx.x) * k_b_rows_per_block + row_local;
-    const int pos = static_cast<int>(blockIdx.y);
+    const int pos = static_cast<int>(blockIdx.x);
+    const int col = static_cast<int>(blockIdx.y) * k_b_rows_per_block + row_local;
     const int slot = k_routed ? pair_dst[pos] : pos;
     const int e = idx[slot];
-    if (e < 0) {
-        if (lane8 == 0 && col < inter) {
-            delta_gu[static_cast<std::size_t>(pos) * inter + col] = make_float2(0.0f, 0.0f);
-        }
-        return;
-    }
+    const int e_safe = (e >= 0) ? e : 0;
+    const int eff_rank = (e >= 0) ? rank : 0;
     const int tok = k_routed ? pair_token[pos] : (pos / top_k);
     const std::size_t z_off = static_cast<std::size_t>(tok) * rank;
     const bool vec8 = ((rank & 7) == 0);
@@ -221,8 +217,8 @@ proj_b_gu_kernel(const float* __restrict__ z, const int32_t* __restrict__ idx,
     const int tid = static_cast<int>(threadIdx.x);
     const int row_local = tid / k_b_group;
     const int lane8 = tid & (k_b_group - 1);
-    const int col = static_cast<int>(blockIdx.x) * k_b_rows_per_block + row_local;
-    const int pos = static_cast<int>(blockIdx.y);
+    const int pos = static_cast<int>(blockIdx.x);
+    const int col = static_cast<int>(blockIdx.y) * k_b_rows_per_block + row_local;
     const int tok = k_routed ? pair_token[pos] : (pos / top_k);
     const int slot = k_routed ? pair_dst[pos] : pos;
     const int e = (b_experts == 1) ? 0 : idx[slot];
@@ -281,8 +277,8 @@ __global__ void __launch_bounds__(k_threads)
 weighted_sum_z_kernel(const float* __restrict__ z, const float* __restrict__ wts,
                       const int32_t* __restrict__ slot_to_pos, int tokens, int top_k, int rank,
                       float* __restrict__ z_sum) {
-    const int r = static_cast<int>(blockIdx.x) * k_threads + static_cast<int>(threadIdx.x);
-    const int tok = static_cast<int>(blockIdx.y);
+    const int tok = static_cast<int>(blockIdx.x);
+    const int r = static_cast<int>(blockIdx.y) * k_threads + static_cast<int>(threadIdx.x);
     if (r >= rank || tok >= tokens) return;
     float acc = 0.0f;
     const int base_slot = tok * top_k;
@@ -311,8 +307,8 @@ down_b_broadcast_add_kernel(const float* __restrict__ z_sum, const uint16_t* __r
     const int tid = static_cast<int>(threadIdx.x);
     const int row_local = tid / k_b_group;
     const int lane8 = tid & (k_b_group - 1);
-    const int ch = static_cast<int>(blockIdx.x) * k_b_rows_per_block + row_local;
-    const int tok = static_cast<int>(blockIdx.y);
+    const int tok = static_cast<int>(blockIdx.x);
+    const int ch = static_cast<int>(blockIdx.y) * k_b_rows_per_block + row_local;
     const float* z_row = z_sum + static_cast<std::size_t>(tok) * rank;
     const uint16_t* b_row = (ch < hidden) ? (b + static_cast<std::size_t>(ch) * rank) : nullptr;
     const bool vec8 = ((rank & 7) == 0);
@@ -344,8 +340,8 @@ down_b_expert_add_kernel(const float* __restrict__ z, const int32_t* __restrict_
     const int tid = static_cast<int>(threadIdx.x);
     const int row_local = tid / k_b_group;
     const int lane8 = tid & (k_b_group - 1);
-    const int ch = static_cast<int>(blockIdx.x) * k_b_rows_per_block + row_local;
-    const int tok = static_cast<int>(blockIdx.y);
+    const int tok = static_cast<int>(blockIdx.x);
+    const int ch = static_cast<int>(blockIdx.y) * k_b_rows_per_block + row_local;
     const bool vec8 = ((rank & 7) == 0);
 
     float total = 0.0f;
@@ -569,12 +565,12 @@ void run_gate_up_lora(const uint16_t* x_bf16, int tokens, const int32_t* idx,
         const LoraProj& p3 = lora.w3[0];
         float* z1 = z_buf;
         float* z3 = z_buf + static_cast<std::size_t>(tokens) * p1.rank;
-        proj_a_dual_shared_kernel<<<dim3(static_cast<unsigned>(p1.rank),
-                                         static_cast<unsigned>(tokens), 2u),
+        proj_a_dual_shared_kernel<<<dim3(static_cast<unsigned>(tokens),
+                                         static_cast<unsigned>(p1.rank), 2u),
                                     k_threads, 0, stream>>>(x_bf16, p1.a, p3.a, shape.hidden,
                                                             p1.rank, tokens, z1, z3);
         CUDA_CHECK(cudaGetLastError());
-        proj_b_gu_dual_kernel<k_routed><<<dim3(b_blocks_x, static_cast<unsigned>(total_pairs)),
+        proj_b_gu_dual_kernel<k_routed><<<dim3(static_cast<unsigned>(total_pairs), b_blocks_x),
                                           k_threads, 0, stream>>>(
             z1, z3, idx, pair_token, pair_dst, p1.b, p3.b, p1.b_experts, p3.b_experts, shape.inter,
             p1.rank, shape.top_k, p1.scale, p3.scale, delta_gu);
@@ -588,13 +584,13 @@ void run_gate_up_lora(const uint16_t* x_bf16, int tokens, const int32_t* idx,
             const LoraProj& p = projs[i];
             if (p.a == nullptr || p.b == nullptr || p.rank <= 0 || p.scale == 0.0f) continue;
             if (p.a_experts == 1) {
-                proj_a_shared_kernel<<<dim3(static_cast<unsigned>(p.rank),
-                                            static_cast<unsigned>(tokens)),
+                proj_a_shared_kernel<<<dim3(static_cast<unsigned>(tokens),
+                                            static_cast<unsigned>(p.rank)),
                                        k_threads, 0, stream>>>(x_bf16, p.a, shape.hidden, p.rank,
                                                                z_buf);
             } else {
                 proj_a_expert_kernel<k_routed, false><<<
-                    dim3(static_cast<unsigned>(p.rank), static_cast<unsigned>(total_pairs)),
+                    dim3(static_cast<unsigned>(total_pairs), static_cast<unsigned>(p.rank)),
                     k_threads, 0, stream>>>(x_bf16, idx, pair_token, pair_dst, p.a, p.a_experts,
                                             shape.hidden, p.rank, shape.top_k, z_buf);
             }
@@ -604,12 +600,12 @@ void run_gate_up_lora(const uint16_t* x_bf16, int tokens, const int32_t* idx,
             wrote = true;
             if (field == 0) {
                 proj_b_gu_kernel<0, k_routed><<<
-                    dim3(b_blocks_x, static_cast<unsigned>(total_pairs)), k_threads, 0, stream>>>(
+                    dim3(static_cast<unsigned>(total_pairs), b_blocks_x), k_threads, 0, stream>>>(
                     z_buf, idx, pair_token, pair_dst, p.b, p.a_experts, p.b_experts, shape.inter,
                     p.rank, shape.top_k, p.scale, z_other, accum, delta_gu);
             } else {
                 proj_b_gu_kernel<1, k_routed><<<
-                    dim3(b_blocks_x, static_cast<unsigned>(total_pairs)), k_threads, 0, stream>>>(
+                    dim3(static_cast<unsigned>(total_pairs), b_blocks_x), k_threads, 0, stream>>>(
                     z_buf, idx, pair_token, pair_dst, p.b, p.a_experts, p.b_experts, shape.inter,
                     p.rank, shape.top_k, p.scale, z_other, accum, delta_gu);
             }
@@ -635,22 +631,22 @@ void run_down_lora_add(const uint16_t* act_bf16, int tokens, const int32_t* idx,
         const LoraProj& p = lora.w2[i];
         if (p.a == nullptr || p.b == nullptr || p.rank <= 0 || p.scale == 0.0f) continue;
         proj_a_expert_kernel<k_routed, true><<<
-            dim3(static_cast<unsigned>(p.rank), static_cast<unsigned>(total_pairs)), k_threads, 0,
+            dim3(static_cast<unsigned>(total_pairs), static_cast<unsigned>(p.rank)), k_threads, 0,
             stream>>>(act_bf16, idx, pair_token, pair_dst, p.a, p.a_experts, shape.inter, p.rank,
                       shape.top_k, z_buf);
         CUDA_CHECK(cudaGetLastError());
         if (p.b_experts == 1) {
             const unsigned r_blocks = static_cast<unsigned>(math::ceil_div(p.rank, k_threads));
-            weighted_sum_z_kernel<k_routed><<<dim3(r_blocks, static_cast<unsigned>(tokens)),
+            weighted_sum_z_kernel<k_routed><<<dim3(static_cast<unsigned>(tokens), r_blocks),
                                               k_threads, 0, stream>>>(
                 z_buf, wts, slot_to_pos, tokens, shape.top_k, p.rank, z_sum);
             CUDA_CHECK(cudaGetLastError());
-            down_b_broadcast_add_kernel<OutT><<<dim3(h_blocks, static_cast<unsigned>(tokens)),
+            down_b_broadcast_add_kernel<OutT><<<dim3(static_cast<unsigned>(tokens), h_blocks),
                                                 k_threads, 0, stream>>>(
                 z_sum, p.b, shape.hidden, p.rank, p.scale, out);
         } else {
             down_b_expert_add_kernel<OutT, k_routed><<<
-                dim3(h_blocks, static_cast<unsigned>(tokens)), k_threads, 0, stream>>>(
+                dim3(static_cast<unsigned>(tokens), h_blocks), k_threads, 0, stream>>>(
                 z_buf, idx, wts, slot_to_pos, p.b, shape.hidden, shape.top_k, p.rank, p.scale, out);
         }
         CUDA_CHECK(cudaGetLastError());
@@ -686,12 +682,12 @@ void lora_down_decode(const uint16_t* act_bf16, int m, const int32_t* idx, const
         const LoraProj& p = lora.w2[0];
         const int total_pairs = m * shape.top_k;
         proj_a_expert_kernel<false, true><<<
-            dim3(static_cast<unsigned>(p.rank), static_cast<unsigned>(total_pairs)), k_threads, 0,
+            dim3(static_cast<unsigned>(total_pairs), static_cast<unsigned>(p.rank)), k_threads, 0,
             stream>>>(act_bf16, idx, nullptr, nullptr, p.a, p.a_experts, shape.inter, p.rank,
                       shape.top_k, z_buf);
         CUDA_CHECK(cudaGetLastError());
         const unsigned r_blocks = static_cast<unsigned>(math::ceil_div(p.rank, k_threads));
-        weighted_sum_z_kernel<false><<<dim3(r_blocks, static_cast<unsigned>(m)), k_threads, 0,
+        weighted_sum_z_kernel<false><<<dim3(static_cast<unsigned>(m), r_blocks), k_threads, 0,
                                        stream>>>(z_buf, wts, nullptr, m, shape.top_k, p.rank,
                                                  z_sum);
         CUDA_CHECK(cudaGetLastError());

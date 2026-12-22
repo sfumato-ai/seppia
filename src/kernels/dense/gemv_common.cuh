@@ -312,12 +312,14 @@ __device__ __forceinline__ void mma_step(float (&c)[4], const uint4& av, const u
         const uint32_t bw[4] = {bv.x, bv.y, bv.z, bv.w};
         const uint32_t xw[8] = {x0.x, x0.y, x0.z, x0.w, x1.x, x1.y, x1.z, x1.w};
         auto lo = [](uint32_t w) {
-            return Fmt == weights::DenseFormat::int8 ? i8_sm_lo_to_bf16x2(w)
-                                                     : e4m3_lo_to_bf16x2(w);
+            return Fmt == weights::DenseFormat::int8
+                       ? i8_sm_lo_to_bf16x2(w)
+                       : fp8x::e4m3x2_to_bf16x2(static_cast<uint16_t>(w));
         };
         auto hi = [](uint32_t w) {
-            return Fmt == weights::DenseFormat::int8 ? i8_sm_hi_to_bf16x2(w)
-                                                     : e4m3_hi_to_bf16x2(w);
+            return Fmt == weights::DenseFormat::int8
+                       ? i8_sm_hi_to_bf16x2(w)
+                       : fp8x::e4m3x2_to_bf16x2(static_cast<uint16_t>(w >> 16));
         };
 #pragma unroll
         for (int s = 0; s < 4; ++s) {

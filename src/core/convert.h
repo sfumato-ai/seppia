@@ -19,49 +19,69 @@
 
 namespace seppia {
 
-SEPPIA_CONVERT_HD float ue8m0_to_f32(uint8_t bits) noexcept {
-    const uint32_t u = (bits == 0xFFu) ? 0x7FC00000u
-                     : (bits == 0x00u) ? 0x00400000u
-                                       : (static_cast<uint32_t>(bits) << 23);
+namespace convert_detail {
+
+SEPPIA_CONVERT_HD float u32_to_f32(uint32_t u) noexcept {
 #ifdef __CUDA_ARCH__
     return __uint_as_float(u);
 #else
     return std::bit_cast<float>(u);
 #endif
+}
+
+SEPPIA_CONVERT_HD uint32_t f32_to_u32(float v) noexcept {
+#ifdef __CUDA_ARCH__
+    return __float_as_uint(v);
+#else
+    return std::bit_cast<uint32_t>(v);
+#endif
+}
+
+}  // namespace convert_detail
+
+SEPPIA_CONVERT_HD float ue8m0_to_f32(uint8_t bits) noexcept {
+    const uint32_t u = (bits == 0xFFu) ? 0x7FC00000u
+                     : (bits == 0x00u) ? 0x00400000u
+                                       : (static_cast<uint32_t>(bits) << 23);
+    return convert_detail::u32_to_f32(u);
 }
 
 SEPPIA_CONVERT_HD float ue8m0_to_f32_half(uint8_t bits) noexcept {
     const uint32_t u = (bits == 0xFFu) ? 0x7FC00000u
                      : (bits < 2u)     ? (0x00200000u << bits)
                                        : (static_cast<uint32_t>(bits - 1u) << 23);
-#ifdef __CUDA_ARCH__
-    return __uint_as_float(u);
-#else
-    return std::bit_cast<float>(u);
-#endif
+    return convert_detail::u32_to_f32(u);
 }
 
-inline float fp8_e5m2_to_f32(uint8_t bits) noexcept {
+SEPPIA_CONVERT_HD float e2m1_nibble_to_f32(uint8_t nib) noexcept {
+    const uint32_t mag = static_cast<uint32_t>(nib) & 7u;
+    const uint32_t abs_u = (mag == 0u) ? 0u
+                         : (mag == 1u) ? 0x3F000000u
+                                       : (((126u + (mag >> 1)) << 23) | ((mag & 1u) << 22));
+    return convert_detail::u32_to_f32(((static_cast<uint32_t>(nib) & 8u) << 28) | abs_u);
+}
+
+SEPPIA_CONVERT_HD float fp8_e5m2_to_f32(uint8_t bits) noexcept {
     const uint32_t sign = static_cast<uint32_t>(bits & 0x80u) << 24;
     const uint32_t exp = (bits >> 2) & 0x1Fu;
     const uint32_t mant = bits & 0x03u;
 
     if (exp == 0) {
-        if (mant == 0) return std::bit_cast<float>(sign);
+        if (mant == 0) return convert_detail::u32_to_f32(sign);
         uint32_t m = mant;
-        uint32_t e = 127 - 14;
-        while ((m & 0x04u) == 0) {
+        uint32_t e = 127u - 14u;
+        while ((m & 0x04u) == 0u) {
             m <<= 1;
             --e;
         }
         m &= 0x03u;
-        return std::bit_cast<float>(sign | (e << 23) | (m << 21));
+        return convert_detail::u32_to_f32(sign | (e << 23) | (m << 21));
     }
-    if (exp == 31) {
-        const uint32_t nan_payload = mant ? (0x00400000u | (mant << 21)) : 0u;
-        return std::bit_cast<float>(sign | 0x7F800000u | nan_payload);
+    if (exp == 31u) {
+        const uint32_t nan_payload = mant != 0u ? (0x00400000u | (mant << 21)) : 0u;
+        return convert_detail::u32_to_f32(sign | 0x7F800000u | nan_payload);
     }
-    return std::bit_cast<float>(sign | ((exp + (127 - 15)) << 23) | (mant << 21));
+    return convert_detail::u32_to_f32(sign | ((exp + (127u - 15u)) << 23) | (mant << 21));
 }
 
 inline float bf16_to_f32(uint16_t bits) noexcept {
@@ -134,30 +154,46 @@ inline uint16_t f32_to_f16(float value) noexcept {
     return static_cast<uint16_t>(sign | (combined >> 13));
 }
 
-inline float fp8_e4m3_to_f32(uint8_t bits) noexcept {
-    const uint32_t sign = static_cast<uint32_t>(bits & 0x80u) << 24;
-    const uint32_t exp = (bits >> 3) & 0x0Fu;
-    const uint32_t mant = bits & 0x07u;
-
-    if (exp == 15 && mant == 7) {
-        return std::bit_cast<float>(sign | 0x7FC00000u);
-    }
-    if (exp == 0) {
-        if (mant == 0) return std::bit_cast<float>(sign);
-        uint32_t m = mant;
-        uint32_t e = 127 - 6;
-        while ((m & 0x08u) == 0) {
-            m <<= 1;
-            --e;
-        }
-        m &= 0x07u;
-        return std::bit_cast<float>(sign | (e << 23) | (m << 20));
-    }
-    return std::bit_cast<float>(sign | ((exp + (127 - 7)) << 23) | (mant << 20));
+SEPPIA_CONVERT_HD uint16_t e4m3_to_bf16_bits(uint8_t bits) noexcept {
+    const uint32_t sign = static_cast<uint32_t>(bits & 0x80u) << 8;
+    const uint32_t mag = static_cast<uint32_t>(bits & 0x7Fu);
+    const uint32_t norm = (mag == 0x7Fu) ? 0x7FC0u : ((mag << 4) + 0x3C00u);
+    const uint32_t off = (0xBA986400u >> ((mag & 7u) * 4u)) & 0xFu;
+    const uint32_t sub = (mag == 0u) ? 0u : (0x3B00u + (off << 5));
+    return static_cast<uint16_t>(sign | (mag >= 8u ? norm : sub));
 }
 
-inline uint8_t f32_to_fp8_e4m3(float value) noexcept {
-    const uint32_t u = std::bit_cast<uint32_t>(value);
+SEPPIA_CONVERT_HD uint16_t e4m3_to_f16_bits(uint8_t bits) noexcept {
+    const uint32_t sign = static_cast<uint32_t>(bits & 0x80u) << 8;
+    const uint32_t mag = static_cast<uint32_t>(bits & 0x7Fu);
+    const uint32_t norm = (mag == 0x7Fu) ? 0x7E00u : ((mag << 7) + 0x2000u);
+    const uint32_t off = (0xBA986400u >> ((mag & 7u) * 4u)) & 0xFu;
+    const uint32_t sub = (mag == 0u) ? 0u : (0x1800u + (off << 8));
+    return static_cast<uint16_t>(sign | (mag >= 8u ? norm : sub));
+}
+
+SEPPIA_CONVERT_HD uint32_t e4m3x2_to_bf16x2_bits(uint32_t u) noexcept {
+    const uint32_t lo = e4m3_to_bf16_bits(static_cast<uint8_t>(u & 0xFFu));
+    const uint32_t hi = e4m3_to_bf16_bits(static_cast<uint8_t>((u >> 8) & 0xFFu));
+    return lo | (hi << 16);
+}
+
+SEPPIA_CONVERT_HD uint32_t e4m3x2_to_f16x2_bits(uint32_t u) noexcept {
+    const uint32_t lo = e4m3_to_f16_bits(static_cast<uint8_t>(u & 0xFFu));
+    const uint32_t hi = e4m3_to_f16_bits(static_cast<uint8_t>((u >> 8) & 0xFFu));
+    return lo | (hi << 16);
+}
+
+SEPPIA_CONVERT_HD float fp8_e4m3_to_f32(uint8_t bits) noexcept {
+    return convert_detail::u32_to_f32(static_cast<uint32_t>(e4m3_to_bf16_bits(bits)) << 16);
+}
+
+SEPPIA_CONVERT_HD float e4m3_pos_to_f32(uint32_t u) noexcept {
+    return fp8_e4m3_to_f32(static_cast<uint8_t>(u & 0x7Fu));
+}
+
+SEPPIA_CONVERT_HD uint8_t f32_to_fp8_e4m3(float value) noexcept {
+    const uint32_t u = convert_detail::f32_to_u32(value);
     const uint8_t sign = static_cast<uint8_t>((u >> 24) & 0x80u);
     const uint32_t abs_u = u & 0x7FFFFFFFu;
 

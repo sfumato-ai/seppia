@@ -32,15 +32,18 @@ argmax_single_cta_kernel(const float* __restrict__ logits, int vocab, int64_t st
     for (int q = threadIdx.x; q < v4; q += k_block) {
         const float4 f = row4[q];
         const int base = q << 2;
-        update_best(f.x, base + 0, bv, bi);
-        update_best(f.y, base + 1, bv, bi);
-        update_best(f.z, base + 2, bv, bi);
-        update_best(f.w, base + 3, bv, bi);
+        if (f.x > -CUDART_INF_F) update_best(f.x, base + 0, bv, bi);
+        if (f.y > -CUDART_INF_F) update_best(f.y, base + 1, bv, bi);
+        if (f.z > -CUDART_INF_F) update_best(f.z, base + 2, bv, bi);
+        if (f.w > -CUDART_INF_F) update_best(f.w, base + 3, bv, bi);
     }
     const int tail_v = (v4 << 2) + threadIdx.x;
-    if (tail_v < vocab) update_best(row[tail_v], tail_v, bv, bi);
+    if (tail_v < vocab) {
+        const float x = row[tail_v];
+        if (x > -CUDART_INF_F) update_best(x, tail_v, bv, bi);
+    }
     const int best = block_argmax(bv, bi, red);
-    if (threadIdx.x == 0) out[blockIdx.x] = best == INT_MAX ? 0 : best;
+    if (threadIdx.x == 0) out[blockIdx.x] = best == INT_MAX ? -1 : best;
 }
 
 __device__ __forceinline__ void finalize_part_argmax(int r, int b, int parts, float bv, int bi,
@@ -63,7 +66,7 @@ __device__ __forceinline__ void finalize_part_argmax(int r, int b, int parts, fl
     }
     fast_argmax(bv, bi, red);
     if (threadIdx.x == 0) {
-        out[r] = bi == INT_MAX ? 0 : bi;
+        out[r] = bi == INT_MAX ? -1 : bi;
     }
 }
 
@@ -77,7 +80,9 @@ argmax_fast_kernel(const float* __restrict__ logits, int vocab, int64_t stride, 
     const float* row = logits + static_cast<int64_t>(r) * stride;
     float bv = -CUDART_INF_F;
     int bi = INT_MAX;
-    for_each_part(row, vocab, parts, b, [&](float x, int idx) { update_best(x, idx, bv, bi); });
+    for_each_part(row, vocab, parts, b, [&](float x, int idx) {
+        if (x > -CUDART_INF_F) update_best(x, idx, bv, bi);
+    });
     finalize_part_argmax(r, b, parts, bv, bi, red, part, done, out);
 }
 
@@ -346,7 +351,16 @@ __device__ __forceinline__ void compute_sorted_topk_probs(const float* vals, int
                                                           float temperature, float top_p,
                                                           float min_p, float softcap,
                                                           float* probs) {
-    const float inv_t = 1.0f / fmaxf(temperature, 1e-6f);
+    if (!(vals[0] > -CUDART_INF_F) || !isfinite(vals[0])) {
+        for (int i = 0; i < k; ++i) probs[i] = 0.0f;
+        return;
+    }
+    if (!(temperature >= k_min_sampling_temperature)) {
+        probs[0] = 1.0f;
+        for (int i = 1; i < k; ++i) probs[i] = 0.0f;
+        return;
+    }
+    const float inv_t = 1.0f / temperature;
     const float inv_sc = (softcap > 0.0f) ? (1.0f / softcap) : 0.0f;
     const float zmax = transform_logit(vals[0], softcap, inv_sc, inv_t);
     const float min_z =
@@ -354,7 +368,7 @@ __device__ __forceinline__ void compute_sorted_topk_probs(const float* vals, int
     float sum = 0.0f;
     for (int i = 0; i < k; ++i) {
         const float z = transform_logit(vals[i], softcap, inv_sc, inv_t);
-        const float w = (i == 0 || z >= min_z) ? expf(z - zmax) : 0.0f;
+        const float w = (z > -CUDART_INF_F && (i == 0 || z >= min_z)) ? expf(z - zmax) : 0.0f;
         probs[i] = w;
         sum += w;
     }
@@ -391,7 +405,7 @@ __device__ __forceinline__ void compute_sorted_topk_probs(const float* vals, int
 __device__ __forceinline__ int32_t sample_cdf_topk(const int32_t* ids, const float* probs, int k,
                                                    float u) {
     float cdf = 0.0f;
-    int last_nz = 0;
+    int last_nz = -1;
     for (int i = 0; i < k; ++i) {
         const float p = probs[i];
         if (p > 0.0f) {
@@ -400,13 +414,13 @@ __device__ __forceinline__ int32_t sample_cdf_topk(const int32_t* ids, const flo
             if (cdf > u) return ids[i];
         }
     }
-    return ids[last_nz];
+    return last_nz >= 0 ? ids[last_nz] : -1;
 }
 
 __device__ __forceinline__ int32_t sample_cdf_topk_f64(const int32_t* ids, const double* probs,
                                                        int k, double u) {
     double cdf = 0.0;
-    int last_nz = 0;
+    int last_nz = -1;
     for (int i = 0; i < k; ++i) {
         const double p = probs[i];
         if (p > 0.0) {
@@ -415,7 +429,7 @@ __device__ __forceinline__ int32_t sample_cdf_topk_f64(const int32_t* ids, const
             if (cdf > u) return ids[i];
         }
     }
-    return ids[last_nz];
+    return last_nz >= 0 ? ids[last_nz] : -1;
 }
 
 __global__ void __launch_bounds__(32)
@@ -706,7 +720,7 @@ void verify_accept(const float* target_logits, int m, int vocab, int64_t target_
                      "head::verify_accept: proposal.tokens_dev required when m > 1");
     }
 
-    if (params.temperature <= 0.0f || scratch.forced_target_dev != nullptr) {
+    if (is_greedy_params(params) || scratch.forced_target_dev != nullptr) {
         argmax(target_logits, m, vocab, target_stride_elems, wv.verify.target_argmax, ws, stream);
         const int32_t* tgt = scratch.forced_target_dev != nullptr ? scratch.forced_target_dev
                                                                   : wv.verify.target_argmax;

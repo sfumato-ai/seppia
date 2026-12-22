@@ -1550,7 +1550,7 @@ bool test_v26_all_zero_bitmask_and_padded_vocab_poison(const GpuContext& ctx) {
                      hws.view(), ctx.stream.get());
         ctx.sync();
         const int32_t got = d_out.download()[0];
-        ok &= (got >= 0 && got < k_v);
+        ok &= (got == -1);
     }
     std::printf("%s v26_all_zero_bitmask_and_padded_vocab_poison\n", ok ? "PASS" : "FAIL");
     return ok;
@@ -1781,6 +1781,135 @@ bool test_verify_accept_64_rows_and_tree(GpuContext& ctx) {
     return ok;
 }
 
+bool test_wave_r6a_extreme_temp_and_all_neg_inf(GpuContext& ctx) {
+    bool ok = true;
+    const float ninf = -std::numeric_limits<float>::infinity();
+    const std::array<float, 4> tiny_temps = {
+        1e-9f, 1e-38f, 1e-40f, std::numeric_limits<float>::denorm_min()};
+
+    for (int vocab : {256, 65536}) {
+        HeadWs hws(2);
+        std::vector<float> h_logits(static_cast<std::size_t>(vocab), -2.0f);
+        h_logits[17] = 5.0f;
+        h_logits[42] = 5.0f;
+        h_logits[100] = 4.9999f;
+        DeviceArray<float> d_logits(h_logits);
+        DeviceArray<int32_t> d_out(1);
+        DeviceArray<float> d_probs(static_cast<std::size_t>(vocab));
+
+        std::vector<kernels::SlotInput> h_slot{
+            {.slot_id = 0, .token_id = 1, .seq_tokens = 1, .draft_tokens = 0, .offset_rows = 0}};
+        DeviceArray<kernels::SlotInput> d_slot(h_slot);
+        DeviceArray<kernels::SlotError> d_err(1);
+
+        for (float temp : tiny_temps) {
+            head::SamplerRng rng{12345ULL, 7ULL};
+            head::SamplingParams sp{temp, 8, 0.9f, 0.0f, 0.05f};
+            head::sample(d_logits.get(), 1, vocab, vocab, sp, rng, d_out.get(), hws.view(),
+                         ctx.stream.get());
+            head::sampling_probs(d_logits.get(), 1, vocab, vocab, sp, d_probs.get(), hws.view(),
+                                 ctx.stream.get());
+            std::vector<head::SlotSampling> h_ss(1);
+            h_ss[0].params = sp;
+            h_ss[0].rng_seed = 777ULL;
+            h_ss[0].rng_counter = 3ULL;
+            DeviceArray<head::SlotSampling> d_ss(h_ss);
+            DeviceArray<int32_t> d_slot_out(1), d_slot_acc(1);
+            head::sample_slots(d_logits.get(), 1, vocab, vocab, d_slot.get(), d_ss.get(), nullptr,
+                               0, d_slot_out.get(), d_slot_acc.get(), d_err.get(), hws.view(),
+                               ctx.stream.get());
+            ctx.sync();
+            ok &= (d_out.download()[0] == 17);
+            ok &= (d_slot_out.download()[0] == 17);
+            ok &= (d_err.download()[0] == kernels::SlotError::none);
+            const auto probs = d_probs.download();
+            double sum = 0.0;
+            for (float p : probs) {
+                ok &= (std::isfinite(p) && p >= 0.0f);
+                sum += p;
+            }
+            ok &= (std::abs(sum - 1.0) < 1e-3);
+        }
+
+        std::vector<float> h_ninf(static_cast<std::size_t>(vocab), ninf);
+        DeviceArray<float> d_ninf(h_ninf);
+        DeviceArray<int32_t> d_arg(1), d_smp(1), d_sl(1);
+        head::SamplerRng rng{555ULL, 0ULL};
+        head::argmax(d_ninf.get(), 1, vocab, vocab, d_arg.get(), hws.view(), ctx.stream.get());
+        head::sample(d_ninf.get(), 1, vocab, vocab, {0.8f, 0, 1.0f, 0.0f}, rng, d_smp.get(),
+                     hws.view(), ctx.stream.get());
+        std::vector<head::SlotSampling> h_ss(1);
+        h_ss[0].params = {0.8f, 0, 1.0f, 0.0f};
+        h_ss[0].rng_seed = 999ULL;
+        DeviceArray<head::SlotSampling> d_ss(h_ss);
+        DeviceArray<int32_t> d_sl_acc(1);
+        head::sample_slots(d_ninf.get(), 1, vocab, vocab, d_slot.get(), d_ss.get(), nullptr, 0,
+                           d_sl.get(), d_sl_acc.get(), d_err.get(), hws.view(), ctx.stream.get());
+        ctx.sync();
+        ok &= (d_arg.download()[0] == -1);
+        ok &= (d_smp.download()[0] == -1);
+        ok &= (d_sl.download()[0] == -1);
+
+        for (head::SamplingParams sp : {head::SamplingParams{0.8f, 0, 1.0f, 0.0f},
+                                        head::SamplingParams{0.8f, 16, 0.9f, 0.0f, 0.05f}}) {
+            d_probs.poison_nan(ctx.stream.get());
+            head::sampling_probs(d_ninf.get(), 1, vocab, vocab, sp, d_probs.get(), hws.view(),
+                                 ctx.stream.get());
+            ctx.sync();
+            for (float p : d_probs.download()) ok &= (p == 0.0f);
+        }
+    }
+
+    {
+        constexpr int k_top = 8;
+        std::vector<int32_t> ids{17, 42, 5, 9, 11, 13, 19, 23};
+        std::vector<float> vals_tie{5.0f, 5.0f, 4.0f, 3.0f, 2.0f, 1.0f, 0.0f, -1.0f};
+        std::vector<float> vals_ninf(k_top, ninf);
+        DeviceArray<int32_t> d_ids(ids), d_out(1);
+        DeviceArray<float> d_vtie(vals_tie), d_vninf(vals_ninf);
+        for (float temp : tiny_temps) {
+            head::SamplerRng sr{42ULL, 1ULL};
+            head::sample_topk(d_ids.get(), d_vtie.get(), 1, k_top, {temp, k_top, 0.9f, 0.0f}, sr,
+                              d_out.get(), ctx.stream.get());
+            ctx.sync();
+            ok &= (d_out.download()[0] == 17);
+        }
+        head::SamplerRng sr_ninf{42ULL, 1ULL};
+        head::sample_topk(d_ids.get(), d_vninf.get(), 1, k_top, {0.8f, k_top, 0.9f, 0.0f}, sr_ninf,
+                          d_out.get(), ctx.stream.get());
+        ctx.sync();
+        ok &= (d_out.download()[0] == -1);
+
+        constexpr int k_v = 256;
+        HeadWs hws(4);
+        VerifyWs vws(4, k_v);
+        std::vector<float> h_vl(static_cast<std::size_t>(2 * k_v), -5.0f);
+        h_vl[17] = 5.0f;
+        h_vl[42] = 5.0f;
+        h_vl[k_v + 17] = 5.0f;
+        h_vl[k_v + 42] = 5.0f;
+        DeviceArray<float> d_vl(h_vl);
+        DeviceArray<int32_t> d_draft(std::vector<int32_t>{17}), d_cnt(std::vector<int32_t>{1});
+        DeviceArray<head::AcceptResult> d_ar(1);
+        draft::Proposal prop{};
+        prop.mode = draft::Mode::greedy_only;
+        prop.tokens_dev = d_draft.get();
+        prop.count_dev = d_cnt.get();
+        prop.max_tokens = 1;
+        for (float temp : tiny_temps) {
+            head::SamplerRng sr{101ULL, 0ULL};
+            head::verify_accept(d_vl.get(), 2, k_v, k_v, prop, {temp, 8, 0.9f, 0.0f}, sr,
+                                vws.view(), d_ar.get(), hws.view(), ctx.stream.get());
+            ctx.sync();
+            const auto ar = d_ar.download()[0];
+            ok &= (ar.accepted == 1 && ar.next == 17);
+        }
+    }
+
+    std::printf("%s wave_r6a_extreme_temp_and_all_neg_inf\n", ok ? "PASS" : "FAIL");
+    return ok;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1810,6 +1939,7 @@ int main(int argc, char** argv) {
         ok &= test_sample_slots_fast_65k_graph(ctx);
         ok &= test_v26_all_zero_bitmask_and_padded_vocab_poison(ctx);
         ok &= test_verify_accept_64_rows_and_tree(ctx);
+        ok &= test_wave_r6a_extreme_temp_and_all_neg_inf(ctx);
         SEPPIA_TEST_CHECK(ok);
     });
 }

@@ -51,31 +51,6 @@ __device__ __forceinline__ float dot_bf16x2_bf16x2(const uint32_t (&w_bf16x2)[4]
     return acc;
 }
 
-// Bit-places E4M3 into BF16 (val * 2^-120, subnormals preserved); FMA by 2^120 (+ -0.0) is exact.
-__device__ __forceinline__ uint32_t e4m3x2_to_bf16x2_perm(uint32_t word, uint32_t perm) {
-    const uint32_t w = __byte_perm(word, 0u, perm);
-    const uint32_t b = ((w << 4) & 0x07F007F0u) | ((w << 8) & 0x80008000u);
-    uint32_t r;
-    asm("fma.rn.bf16x2 %0, %1, %2, %3;" : "=r"(r) : "r"(b), "r"(0x7B807B80u), "r"(0x80008000u));
-    return r;
-}
-
-__device__ __forceinline__ uint32_t e4m3_lo_to_bf16x2(uint32_t word) {
-#if SEPPIA_HAS_BLACKWELL_FP8_BF16_CVT
-    return fp8x::e4m3x2_to_bf16x2(word & 0xFFFFu);
-#else
-    return e4m3x2_to_bf16x2_perm(word, 0x4140u);
-#endif
-}
-
-__device__ __forceinline__ uint32_t e4m3_hi_to_bf16x2(uint32_t word) {
-#if SEPPIA_HAS_BLACKWELL_FP8_BF16_CVT
-    return fp8x::e4m3x2_to_bf16x2(word >> 16);
-#else
-    return e4m3x2_to_bf16x2_perm(word, 0x4342u);
-#endif
-}
-
 }  // namespace detail
 
 template <class MapFn>
@@ -199,10 +174,10 @@ struct WeightTile<weights::DenseFormat::fp8> {
                                                    uint32_t (&out_bf16x2)[4]) {
         const uint32_t w0 = sub_k == 0 ? st.raw.x : st.raw.z;
         const uint32_t w1 = sub_k == 0 ? st.raw.y : st.raw.w;
-        out_bf16x2[0] = detail::e4m3_lo_to_bf16x2(w0);
-        out_bf16x2[1] = detail::e4m3_hi_to_bf16x2(w0);
-        out_bf16x2[2] = detail::e4m3_lo_to_bf16x2(w1);
-        out_bf16x2[3] = detail::e4m3_hi_to_bf16x2(w1);
+        out_bf16x2[0] = fp8x::e4m3x2_to_bf16x2(w0 & 0xFFFFu);
+        out_bf16x2[1] = fp8x::e4m3x2_to_bf16x2(w0 >> 16);
+        out_bf16x2[2] = fp8x::e4m3x2_to_bf16x2(w1 & 0xFFFFu);
+        out_bf16x2[3] = fp8x::e4m3x2_to_bf16x2(w1 >> 16);
     }
 
     __device__ __forceinline__ static float dot8(const BlockState& st, int sub_k,

@@ -51,6 +51,7 @@ struct SelectArgs {
     int head_dim = k_indexer_head_dim;
     int compress_len = 0;
     const int32_t* compress_len_dev = nullptr;
+    int max_compress_len = 0;
     int pos_base = 0;
     const int32_t* pos_dev = nullptr;
     int compress_ratio = 2;

@@ -1,4 +1,5 @@
 #include "core/convert.h"
+#include "kernels/attn/gqa_qsa.h"
 #include "test_support.h"
 
 #include <bit>
@@ -191,6 +192,144 @@ void test_decode_scalar_f32_contracts() {
     }
 }
 
+double e4m3_ref_f64(uint8_t bits) {
+    const int sign = (bits >> 7) & 1;
+    const int exp = (bits >> 3) & 0xF;
+    const int mant = bits & 0x7;
+    if (exp == 0xF && mant == 0x7) return std::numeric_limits<double>::quiet_NaN();
+    const double mag = (exp == 0) ? std::ldexp(static_cast<double>(mant) / 8.0, -6)
+                                  : std::ldexp(1.0 + static_cast<double>(mant) / 8.0, exp - 7);
+    return sign ? -mag : mag;
+}
+
+double e5m2_ref_f64(uint8_t bits) {
+    const int sign = (bits >> 7) & 1;
+    const int exp = (bits >> 2) & 0x1F;
+    const int mant = bits & 0x3;
+    if (exp == 31) {
+        if (mant != 0) return std::numeric_limits<double>::quiet_NaN();
+        return sign ? -std::numeric_limits<double>::infinity()
+                    : std::numeric_limits<double>::infinity();
+    }
+    const double mag = (exp == 0) ? std::ldexp(static_cast<double>(mant) / 4.0, -14)
+                                  : std::ldexp(1.0 + static_cast<double>(mant) / 4.0, exp - 15);
+    return sign ? -mag : mag;
+}
+
+void test_e2m1_exhaustive() {
+    constexpr float k_expected[16] = {
+        0.0f,  0.5f,  1.0f,  1.5f,  2.0f,  3.0f,  4.0f,  6.0f,
+        -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f,
+    };
+    for (int i = 0; i < 256; ++i) {
+        const float got = seppia::e2m1_nibble_to_f32(static_cast<uint8_t>(i));
+        const float exp = k_expected[i & 0x0F];
+        SEPPIA_TEST_CHECK(std::bit_cast<uint32_t>(got) == std::bit_cast<uint32_t>(exp));
+    }
+}
+
+void test_fp8_e4m3_and_packed_codecs_exhaustive() {
+    for (int i = 0; i < 256; ++i) {
+        const auto b = static_cast<uint8_t>(i);
+        const float got_f32 = seppia::fp8_e4m3_to_f32(b);
+        const double ref_f64 = e4m3_ref_f64(b);
+        const uint16_t bf = seppia::e4m3_to_bf16_bits(b);
+        const uint16_t f16 = seppia::e4m3_to_f16_bits(b);
+        if (b == 0x7Fu || b == 0xFFu) {
+            SEPPIA_TEST_CHECK(std::isnan(got_f32));
+            SEPPIA_TEST_CHECK(std::isnan(seppia::bf16_to_f32(bf)));
+            SEPPIA_TEST_CHECK(std::isnan(seppia::f16_to_f32(f16)));
+            SEPPIA_TEST_CHECK(std::signbit(got_f32) == ((b & 0x80u) != 0u));
+        } else {
+            const float ref_f32 = static_cast<float>(ref_f64);
+            SEPPIA_TEST_CHECK(std::bit_cast<uint32_t>(got_f32) == std::bit_cast<uint32_t>(ref_f32));
+            SEPPIA_TEST_CHECK(bf == seppia::f32_to_bf16(ref_f32));
+            SEPPIA_TEST_CHECK(f16 == seppia::f32_to_f16(ref_f32));
+            SEPPIA_TEST_CHECK(std::bit_cast<uint32_t>(seppia::bf16_to_f32(bf)) ==
+                  std::bit_cast<uint32_t>(ref_f32));
+            SEPPIA_TEST_CHECK(std::bit_cast<uint32_t>(seppia::f16_to_f32(f16)) ==
+                  std::bit_cast<uint32_t>(ref_f32));
+            SEPPIA_TEST_CHECK(seppia::f32_to_fp8_e4m3(ref_f32) == b);
+        }
+
+        const uint32_t pair_lo = static_cast<uint32_t>(b) | (0x38u << 8);
+        const uint32_t pair_hi = 0x38u | (static_cast<uint32_t>(b) << 8);
+        const uint32_t bf_lo = seppia::e4m3x2_to_bf16x2_bits(pair_lo);
+        const uint32_t bf_hi = seppia::e4m3x2_to_bf16x2_bits(pair_hi);
+        const uint32_t f16_lo = seppia::e4m3x2_to_f16x2_bits(pair_lo);
+        const uint32_t f16_hi = seppia::e4m3x2_to_f16x2_bits(pair_hi);
+        SEPPIA_TEST_CHECK((bf_lo & 0xFFFFu) == bf && (bf_lo >> 16) == 0x3F80u);
+        SEPPIA_TEST_CHECK((bf_hi & 0xFFFFu) == 0x3F80u && (bf_hi >> 16) == bf);
+        SEPPIA_TEST_CHECK((f16_lo & 0xFFFFu) == f16 && (f16_lo >> 16) == 0x3C00u);
+        SEPPIA_TEST_CHECK((f16_hi & 0xFFFFu) == 0x3C00u && (f16_hi >> 16) == f16);
+    }
+
+    for (uint32_t u = 0; u < 128u; ++u) {
+        const float got = seppia::e4m3_pos_to_f32(u);
+        if (u == 0x7Fu) {
+            SEPPIA_TEST_CHECK(std::isnan(got));
+        } else {
+            const float exp = seppia::fp8_e4m3_to_f32(static_cast<uint8_t>(u));
+            SEPPIA_TEST_CHECK(std::bit_cast<uint32_t>(got) == std::bit_cast<uint32_t>(exp));
+        }
+    }
+}
+
+void test_f32_to_fp8_e4m3_special_floats() {
+    SEPPIA_TEST_CHECK(seppia::f32_to_fp8_e4m3(0.0f) == 0x00u);
+    SEPPIA_TEST_CHECK(seppia::f32_to_fp8_e4m3(-0.0f) == 0x80u);
+    SEPPIA_TEST_CHECK(seppia::f32_to_fp8_e4m3(std::numeric_limits<float>::denorm_min()) == 0x00u);
+    SEPPIA_TEST_CHECK(seppia::f32_to_fp8_e4m3(-std::numeric_limits<float>::denorm_min()) == 0x80u);
+    SEPPIA_TEST_CHECK(seppia::f32_to_fp8_e4m3(std::ldexp(1.0f, -10)) == 0x00u);
+    SEPPIA_TEST_CHECK(seppia::f32_to_fp8_e4m3(std::nextafter(std::ldexp(1.0f, -10), 1.0f)) == 0x01u);
+    SEPPIA_TEST_CHECK(seppia::f32_to_fp8_e4m3(std::ldexp(7.5f, -9)) == 0x08u);
+    SEPPIA_TEST_CHECK(seppia::f32_to_fp8_e4m3(-std::ldexp(7.5f, -9)) == 0x88u);
+    SEPPIA_TEST_CHECK(seppia::f32_to_fp8_e4m3(432.0f) == 0x7Eu);
+    SEPPIA_TEST_CHECK(seppia::f32_to_fp8_e4m3(-432.0f) == 0xFEu);
+    SEPPIA_TEST_CHECK(seppia::f32_to_fp8_e4m3(448.0f) == 0x7Eu);
+    SEPPIA_TEST_CHECK(seppia::f32_to_fp8_e4m3(-448.0f) == 0xFEu);
+    SEPPIA_TEST_CHECK(seppia::f32_to_fp8_e4m3(1000.0f) == 0x7Eu);
+    SEPPIA_TEST_CHECK(seppia::f32_to_fp8_e4m3(-1000.0f) == 0xFEu);
+    SEPPIA_TEST_CHECK(seppia::f32_to_fp8_e4m3(std::numeric_limits<float>::infinity()) == 0x7Eu);
+    SEPPIA_TEST_CHECK(seppia::f32_to_fp8_e4m3(-std::numeric_limits<float>::infinity()) == 0xFEu);
+
+    const uint32_t nan_bits[] = {0x7FC00000u, 0xFFC00000u, 0x7F800001u, 0xFF800001u, 0x7FFFFFFFu};
+    for (uint32_t nb : nan_bits) {
+        const uint8_t code = seppia::f32_to_fp8_e4m3(std::bit_cast<float>(nb));
+        SEPPIA_TEST_CHECK((code & 0x7Fu) == 0x7Fu);
+        SEPPIA_TEST_CHECK(std::isnan(seppia::fp8_e4m3_to_f32(code)));
+    }
+}
+
+void test_gqa_decode_paged_dispatch_table() {
+    using seppia::kernels::attn::plan_gqa_decode_paged;
+    {
+        const auto p = plan_gqa_decode_paged(4, 32, 0, false, false);
+        SEPPIA_TEST_CHECK(p.max_slot_m == 8 && p.m_groups == 1 && p.use_dense_slot);
+    }
+    for (int c : {8, 16, 32}) {
+        const int max_rows = (c == 32) ? 128 : (c * 8);
+        const auto p = plan_gqa_decode_paged(c, max_rows, 0, false, false);
+        SEPPIA_TEST_CHECK(p.m_groups == 1 && p.use_dense_slot);
+    }
+    {
+        const auto p = plan_gqa_decode_paged(8, 8, 0, false, false);
+        SEPPIA_TEST_CHECK(!p.use_dense_slot);
+    }
+    {
+        const auto p = plan_gqa_decode_paged(8, 64, 0, true, false);
+        SEPPIA_TEST_CHECK(!p.use_dense_slot);
+    }
+    {
+        const auto p = plan_gqa_decode_paged(8, 64, 0, false, true);
+        SEPPIA_TEST_CHECK(!p.use_dense_slot);
+    }
+    {
+        const auto p = plan_gqa_decode_paged(2, 32, 16, false, false);
+        SEPPIA_TEST_CHECK(p.max_slot_m == 16 && p.m_groups == 2 && p.use_dense_slot);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -200,5 +339,9 @@ int main() {
         test_fp8_e4m3_exhaustive();
         test_f16_and_bf16_exhaustive();
         test_decode_scalar_f32_contracts();
+        test_e2m1_exhaustive();
+        test_fp8_e4m3_and_packed_codecs_exhaustive();
+        test_f32_to_fp8_e4m3_special_floats();
+        test_gqa_decode_paged_dispatch_table();
     });
 }

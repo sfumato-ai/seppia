@@ -47,8 +47,9 @@ topk_kernel(const float* __restrict__ logits, const float* __restrict__ bias, in
 #pragma unroll
             for (int i = 0; i < 4; ++i) {
                 const int e = lane + 32 * i;
-                sc[i] = 1.0f / (1.0f + expf(-__ldg(lrow + e)));
-                const uint32_t o = float_order_key(sc[i] + __ldg(bias + e) + 0.0f);
+                uint32_t o = common::k_topk_nan_ord;
+                common::eval_non_softmax_expert<RouterScore::sigmoid>(
+                    __ldg(lrow + e), __ldg(bias + e), o, sc[i]);
                 key[i] = (static_cast<uint64_t>(o) << 7) | static_cast<uint64_t>(k_experts - 1 - e);
             }
 

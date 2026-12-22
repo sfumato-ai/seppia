@@ -118,24 +118,45 @@ void run_linear_parity(const GpuContext& gpu, Rng& rng, const char* tag, const w
     lin.blas_workspace_bytes = std::size_t{4} << 20;
 
     for (int m : {1, 4, 16}) {
+        const bool nvfp4_w4a4 =
+            gpu.facts.has_block_scaled_mma && w.format == weights::DenseFormat::nvfp4 && m >= 16;
+        const auto run_one = [&](const std::vector<float>& x_f, const char* subtag, double tol_l2,
+                                 double tol_cos) {
+            DeviceArray<uint16_t> d_x(to_bf16(x_f));
+            DeviceArray<uint16_t> d_y(sz(m, w.rows));
+
+            nn::Ctx mc = nn::Ctx::measure();
+            lin.forward(mc, {nullptr, m, w.cols}, {nullptr, m, w.rows});
+            cuda::Arena arena(std::max<std::size_t>(mc.total_bytes(), 4096u));
+            nn::Ctx c = nn::Ctx::over(arena.at(0), arena.capacity_bytes(), gpu.stream.get());
+            lin.forward(c, {reinterpret_cast<const __nv_bfloat16*>(d_x.get()), m, w.cols},
+                        {reinterpret_cast<__nv_bfloat16*>(d_y.get()), m, w.rows});
+            gpu.sync();
+
+            const auto got = bf16_download(d_y);
+            const auto ref = matmul_ref(x_f, m, w.cols, ref_w, w.rows);
+            const double l2 = rel_l2(got, ref);
+            const double cos = cosine(got, ref);
+            std::printf("  linear %-12s m=%2d%s: rel_l2=%.5f cos=%.6f\n", tag, m, subtag, l2, cos);
+            SEPPIA_TEST_CHECK(std::isfinite(l2) && l2 <= tol_l2 && cos >= tol_cos);
+        };
+
         const auto x_f = randn_bf16(rng, sz(m, w.cols), 0.5);
-        DeviceArray<uint16_t> d_x(to_bf16(x_f));
-        DeviceArray<uint16_t> d_y(sz(m, w.rows));
+        run_one(x_f, "", nvfp4_w4a4 ? 0.13 : max_rel, nvfp4_w4a4 ? 0.990 : 0.999);
 
-        nn::Ctx mc = nn::Ctx::measure();
-        lin.forward(mc, {nullptr, m, w.cols}, {nullptr, m, w.rows});
-        cuda::Arena arena(std::max<std::size_t>(mc.total_bytes(), 4096u));
-        nn::Ctx c = nn::Ctx::over(arena.at(0), arena.capacity_bytes(), gpu.stream.get());
-        lin.forward(c, {reinterpret_cast<const __nv_bfloat16*>(d_x.get()), m, w.cols},
-                    {reinterpret_cast<__nv_bfloat16*>(d_y.get()), m, w.rows});
-        gpu.sync();
-
-        const auto got = bf16_download(d_y);
-        const auto ref = matmul_ref(x_f, m, w.cols, ref_w, w.rows);
-        const double l2 = rel_l2(got, ref);
-        const double cos = cosine(got, ref);
-        std::printf("  linear %-12s m=%2d: rel_l2=%.5f cos=%.6f\n", tag, m, l2, cos);
-        SEPPIA_TEST_CHECK(std::isfinite(l2) && l2 <= max_rel && cos >= 0.999);
+        if (nvfp4_w4a4) {
+            constexpr float k_e2m1_vals[15] = {-6.0f, -4.0f, -3.0f, -2.0f, -1.5f, -1.0f, -0.5f,
+                                               0.0f,  0.5f,  1.0f,  1.5f,  2.0f,  3.0f,  4.0f,
+                                               6.0f};
+            std::vector<float> x_exact(sz(m, w.cols));
+            for (int r = 0; r < m; ++r) {
+                for (int c = 0; c < w.cols; ++c) {
+                    const std::size_t idx = sz(r, w.cols) + sz(c);
+                    x_exact[idx] = (c == 0) ? 6.0f : k_e2m1_vals[rng.next() % 15u];
+                }
+            }
+            run_one(x_exact, " [exact-e2m1]", 5.0e-3, 0.9999);
+        }
     }
 }
 

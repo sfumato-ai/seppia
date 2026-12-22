@@ -2722,13 +2722,50 @@ void test_qsa_radix_tie_shortcircuit_deterministic(const GpuContext& gpu) {
         std::vector<uint8_t> p(static_cast<std::size_t>(k_n_blocks) * k_qsa_d, 0u);
         const uint8_t e15 = f32_to_e4m3(1.5f);
         for (int b = 0; b < k_n_blocks; ++b) {
-            p[static_cast<std::size_t>(b) * k_qsa_d] = (b < 1000) ? uint8_t{0x7Fu} : e15;
+            p[static_cast<std::size_t>(b) * k_qsa_d] =
+                (b < 500) ? uint8_t{0x7Fu} : ((b < 1000) ? uint8_t{0xFFu} : e15);
         }
         std::vector<int32_t> exp(k_top);
         std::iota(exp.begin(), exp.end(), 1000);
         for (bool single_cta : {true, false}) {
             run_case("mixed_nan", p, q_unit, qw_one, exp, single_cta, true);
         }
+
+        constexpr int k_m8 = 8;
+        std::vector<uint16_t> q8(static_cast<std::size_t>(k_m8) * k_qsa_d, 0u);
+        std::vector<uint16_t> qw8(k_m8, f32_to_bf16(1.0f));
+        for (int r = 0; r < k_m8; ++r) q8[static_cast<std::size_t>(r) * k_qsa_d] = f32_to_bf16(1.0f);
+        DeviceArray<uint8_t> d_p8(p);
+        DeviceArray<uint16_t> d_q8(q8), d_qw8(qw8);
+        const std::size_t ws8 = attn::qsa_index_select_scratch_bytes(k_m8, k_n_blocks);
+        DeviceArray<uint8_t> d_ws8(ws8);
+        DeviceArray<int32_t> d_sel8(static_cast<std::size_t>(k_m8) * k_top), d_cnt8(k_m8);
+        attn::QsaIndexSelect s8{};
+        s8.q_idx = d_q8.get();
+        s8.k_pool_fp8 = d_p8.get();
+        s8.m = k_m8;
+        s8.q_heads = 1;
+        s8.head_dim = k_qsa_d;
+        s8.compress_ratio = k_ratio;
+        s8.budget_tokens = k_top * k_ratio;
+        s8.pos0 = k_n_blocks - k_m8;
+        s8.max_blocks = k_n_blocks;
+        s8.scratch = d_ws8.get();
+        s8.scratch_bytes = ws8;
+        s8.selected_blocks = d_sel8.get();
+        s8.selected_counts = d_cnt8.get();
+        s8.sort_output = true;
+        s8.q_weights_bf16 = d_qw8.get();
+        s8.score_scale = 1.0f;
+        attn::qsa_index_select(s8, gpu.stream.get());
+        gpu.sync();
+        const auto got8 = d_sel8.download();
+        for (int r = 0; r < k_m8; ++r) {
+            for (int i = 0; i < k_top; ++i) {
+                SEPPIA_TEST_EQ(got8[static_cast<std::size_t>(r) * k_top + i], exp[i]);
+            }
+        }
+        std::printf("  qsa_radix_tie[mixed_nan_m8_0x7f_0xff]: PASS\n");
     }
 
     {
@@ -3675,6 +3712,195 @@ void test_gqa_tree_64_and_linear_m64(GpuContext& gpu) {
     std::printf("  gqa_tree_64_and_linear_m64 (N=1..64, 4 fmts, HD=128/256, SWA, dense_m): PASS\n");
 }
 
+void test_qsa_wave_r6a_dispatch_and_slots(const GpuContext& gpu, bool fast) {
+    Rng rng(20261221ULL);
+
+    {
+        constexpr int k_m = 64;
+        constexpr int k_r = 4;
+        constexpr int k_n_blocks = 128;
+        constexpr int k_budget = 64;
+        constexpr int k_top = k_budget / k_r;
+        const int64_t pos0 = 256;
+        const auto q_h = to_bf16(randn_bf16(rng, static_cast<std::size_t>(k_m) * k_qsa_hq * k_qsa_d, 0.5));
+        std::vector<uint8_t> pool(static_cast<std::size_t>(k_n_blocks) * k_qsa_d, 0u);
+        for (int b = 0; b < k_n_blocks; ++b) {
+            for (int d = 0; d < k_qsa_d; ++d) {
+                const float v = (b >= pos0 / k_r) ? 448.0f : static_cast<float>(rng.normal() * 0.5);
+                pool[static_cast<std::size_t>(b) * k_qsa_d + d] = f32_to_e4m3(v);
+            }
+        }
+        DeviceArray<uint16_t> d_q(q_h);
+        DeviceArray<uint8_t> d_pool(pool);
+        const std::size_t ws_b = attn::qsa_index_select_scratch_bytes(k_m, k_n_blocks);
+        DeviceArray<uint8_t> d_ws(ws_b);
+        d_ws.poison(0xEF, gpu.stream.get());
+        DeviceArray<int32_t> d_sel(static_cast<std::size_t>(k_m) * k_top), d_cnt(k_m);
+        attn::QsaIndexSelect sel = make_qsa_select(d_q.get(), d_pool.get(), k_m, k_r, k_budget, pos0,
+                                                   nullptr, k_n_blocks, d_ws.get(), ws_b,
+                                                   d_sel.get(), d_cnt.get(), true);
+        sel.tree_mode = true;
+        attn::qsa_index_select(sel, gpu.stream.get());
+        gpu.sync();
+        const auto got_sel = d_sel.download(), got_cnt = d_cnt.download();
+        const int vis_cap = static_cast<int>((pos0 + 1) / k_r);
+        for (int r = 0; r < k_m; ++r) {
+            SEPPIA_TEST_EQ(got_cnt[r], k_top);
+            for (int i = 0; i < k_top; ++i) {
+                const int32_t b = got_sel[static_cast<std::size_t>(r) * k_top + i];
+                SEPPIA_TEST_CHECK(b >= 0 && b < vis_cap);
+            }
+        }
+        std::printf("  qsa_tree_mode_m64_poison_guard: PASS\n");
+    }
+
+    {
+        constexpr int k_hq_w = 16;
+        constexpr int k_nb = 20000;
+        constexpr int k_top = 64;
+        std::vector<uint8_t> pool(static_cast<std::size_t>(k_nb) * k_qsa_d);
+        for (auto& b : pool) b = f32_to_e4m3(static_cast<float>(rng.normal() * 0.4));
+        DeviceArray<uint8_t> d_pool(pool);
+        const std::vector<int> ms = fast ? std::vector<int>{17, 64} : std::vector<int>{1, 8, 17, 32, 64};
+        for (int m : ms) {
+            const auto q_h = to_bf16(randn_bf16(rng, static_cast<std::size_t>(m) * k_hq_w * k_qsa_d, 0.5));
+            const auto qw_h = to_bf16(randn_bf16(rng, static_cast<std::size_t>(m) * k_hq_w, 0.5));
+            DeviceArray<uint16_t> d_q(q_h), d_qw(qw_h);
+            const std::size_t ws_b = attn::qsa_index_select_scratch_bytes(m, k_nb);
+            DeviceArray<uint8_t> d_ws(ws_b);
+            d_ws.poison(0xFF, gpu.stream.get());
+            DeviceArray<int32_t> d_sel(static_cast<std::size_t>(m) * k_top), d_cnt(m);
+            attn::QsaIndexSelect sel{};
+            sel.q_idx = d_q.get();
+            sel.k_pool_fp8 = d_pool.get();
+            sel.m = m;
+            sel.q_heads = k_hq_w;
+            sel.head_dim = k_qsa_d;
+            sel.compress_ratio = 1;
+            sel.budget_tokens = k_top;
+            sel.pos0 = k_nb - m;
+            sel.max_blocks = k_nb;
+            sel.scratch = d_ws.get();
+            sel.scratch_bytes = ws_b;
+            sel.selected_blocks = d_sel.get();
+            sel.selected_counts = d_cnt.get();
+            sel.sort_output = true;
+            sel.q_weights_bf16 = d_qw.get();
+            sel.score_scale = 1.0f;
+            attn::qsa_index_select(sel, gpu.stream.get());
+
+            DeviceArray<int32_t> d_sel1(k_top), d_cnt1(1);
+            const int check_row = m - 1;
+            attn::QsaIndexSelect s1 = sel;
+            s1.q_idx = d_q.get() + static_cast<std::size_t>(check_row) * k_hq_w * k_qsa_d;
+            s1.q_weights_bf16 = d_qw.get() + static_cast<std::size_t>(check_row) * k_hq_w;
+            s1.m = 1;
+            s1.pos0 = k_nb - m + check_row;
+            s1.selected_blocks = d_sel1.get();
+            s1.selected_counts = d_cnt1.get();
+            attn::qsa_index_select(s1, gpu.stream.get());
+            gpu.sync();
+            const auto got = d_sel.download(), ref = d_sel1.download();
+            for (int i = 0; i < k_top; ++i) {
+                SEPPIA_TEST_EQ(got[static_cast<std::size_t>(check_row) * k_top + i], ref[i]);
+            }
+        }
+        std::printf("  qsa_weighted_dsa_multi_cta_m17_to_64: PASS\n");
+    }
+
+    {
+        constexpr int k_r = 4;
+        constexpr int k_budget = 256;
+        constexpr int k_top = k_budget / k_r;
+        constexpr int k_draft = 7;
+        constexpr int k_row_per_slot = k_draft + 1;
+        constexpr int k_pages_per_slot = 5000;
+        constexpr int k_max_blocks = (k_pages_per_slot * attn::k_kv_page_tokens) / k_r;
+        static_assert(k_max_blocks == 20000);
+        const std::vector<int> cs = fast ? std::vector<int>{2, 4} : std::vector<int>{2, 4, 8};
+        for (int c : cs) {
+            const int max_rows = c * k_row_per_slot;
+            const int total_pages = c * k_pages_per_slot;
+            const int blks_per_page = attn::k_kv_page_tokens / k_r;
+            std::vector<uint8_t> pool(static_cast<std::size_t>(total_pages) * blks_per_page * k_qsa_d);
+            uint64_t hst = 0xD1B54A32D192ED03ULL ^ static_cast<uint64_t>(c);
+            for (uint8_t& byte : pool) {
+                hst ^= hst >> 12;
+                hst ^= hst << 25;
+                hst ^= hst >> 27;
+                byte = static_cast<uint8_t>((hst * 0x2545F4914F6CDD1DULL) >> 57) & 0x7Eu;
+            }
+            std::vector<int32_t> bt(static_cast<std::size_t>(total_pages));
+            for (int p = 0; p < total_pages; ++p) bt[static_cast<std::size_t>(p)] = total_pages - 1 - p;
+            std::vector<kernels::SlotInput> slots(static_cast<std::size_t>(c));
+            for (int b = 0; b < c; ++b) {
+                slots[static_cast<std::size_t>(b)] = kernels::SlotInput{
+                    .slot_id = b,
+                    .token_id = 1,
+                    .seq_tokens = k_max_blocks * k_r - k_row_per_slot - b * 4,
+                    .draft_tokens = k_draft,
+                    .offset_rows = b * k_row_per_slot};
+            }
+            const auto q_h = to_bf16(randn_bf16(rng, static_cast<std::size_t>(max_rows) * k_qsa_hq * k_qsa_d, 0.5));
+            DeviceArray<uint8_t> d_pool(pool);
+            DeviceArray<int32_t> d_bt(bt);
+            DeviceArray<kernels::SlotInput> d_slots(slots);
+            DeviceArray<uint16_t> d_q(q_h);
+            const std::size_t ws_b = attn::qsa_index_select_slots_scratch_bytes(max_rows, k_max_blocks);
+            DeviceArray<uint8_t> d_ws(ws_b);
+            d_ws.poison(0xFF, gpu.stream.get());
+            DeviceArray<int32_t> d_sel(static_cast<std::size_t>(max_rows) * k_top), d_cnt(max_rows);
+
+            attn::QsaIndexSelectSlots sl{};
+            sl.q_idx = d_q.get();
+            sl.k_pool_fp8 = d_pool.get();
+            sl.block_tables = d_bt.get();
+            sl.max_pages_per_slot = k_pages_per_slot;
+            sl.slots_dev = d_slots.get();
+            sl.bucket_slots = c;
+            sl.max_rows = max_rows;
+            sl.q_heads = k_qsa_hq;
+            sl.head_dim = k_qsa_d;
+            sl.compress_ratio = k_r;
+            sl.budget_tokens = k_budget;
+            sl.max_blocks = k_max_blocks;
+            sl.scratch = d_ws.get();
+            sl.scratch_bytes = ws_b;
+            sl.selected_blocks = d_sel.get();
+            sl.selected_counts = d_cnt.get();
+            sl.sort_output = true;
+            attn::qsa_index_select_slots(sl, gpu.stream.get());
+
+            const int b_chk = c - 1;
+            const std::size_t ws1 = attn::qsa_index_select_scratch_bytes(k_row_per_slot, k_max_blocks);
+            DeviceArray<uint8_t> d_ws1(ws1);
+            DeviceArray<int32_t> d_sel1(static_cast<std::size_t>(k_row_per_slot) * k_top),
+                d_cnt1(k_row_per_slot);
+            attn::QsaIndexSelect s1 = make_qsa_select(
+                d_q.get() + static_cast<std::size_t>(b_chk * k_row_per_slot) * k_qsa_hq * k_qsa_d,
+                d_pool.get(), k_row_per_slot, k_r, k_budget,
+                slots[static_cast<std::size_t>(b_chk)].seq_tokens, nullptr, k_max_blocks,
+                d_ws1.get(), ws1, d_sel1.get(), d_cnt1.get(), true);
+            s1.block_table = d_bt.get() + b_chk * k_pages_per_slot;
+            s1.max_pages = k_pages_per_slot;
+            attn::qsa_index_select(s1, gpu.stream.get());
+            gpu.sync();
+
+            const auto got = d_sel.download(), ref = d_sel1.download();
+            const auto gc = d_cnt.download(), rc = d_cnt1.download();
+            for (int r = 0; r < k_row_per_slot; ++r) {
+                SEPPIA_TEST_EQ(gc[b_chk * k_row_per_slot + r], rc[r]);
+                for (int i = 0; i < k_top; ++i) {
+                    SEPPIA_TEST_EQ(
+                        got[static_cast<std::size_t>(b_chk * k_row_per_slot + r) * k_top + i],
+                        ref[static_cast<std::size_t>(r) * k_top + i]);
+                }
+            }
+        }
+        std::printf("  qsa_index_select_slots_tc_and_multi_cta (C=2..8, blocks=20000): PASS\n");
+    }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -3687,6 +3913,7 @@ int main(int argc, char** argv) {
                     int(fast));
         test_gqa_prefill_sparse_i8tc_vs_fp64_oracle(gpu, fast);
         test_qsa_radix_tie_shortcircuit_deterministic(gpu);
+        test_qsa_wave_r6a_dispatch_and_slots(gpu, fast);
         if (fast) return;
 
         struct DenseCase { kv::Format fmt; int ctx, m; bool gate, inter, pos_dev; uint64_t seed; };

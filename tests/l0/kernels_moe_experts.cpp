@@ -1835,12 +1835,42 @@ bool test_topk_nonfinite(const GpuContext& ctx) {
                 if (id < 0 || id >= tc.experts || seen[sz(id)] != 0) case_ok = false;
                 else { seen[sz(id)] = 1; ++exp_cnt[sz(id)]; }
                 if (!std::isfinite(gw[off]) || gw[off] < 0.0f) case_ok = false;
+                if (t == 3 && id == 0) case_ok = false;
             }
         }
         case_ok &= (gc == exp_cnt);
         std::printf("%s topk nonfinite E=%d K=%d %s\n", case_ok ? "PASS" : "FAIL", tc.experts,
                     tc.top_k, tc.use_softmax ? "softmax" : "sigmoid");
         ok &= case_ok;
+    }
+
+    for (int experts : {128, 320}) {
+        constexpr int k_top = 8;
+        const moe::Shape sh{64, 64, experts, k_top, false};
+        std::vector<float> logits(sz(experts), -1.0f);
+        std::vector<float> bias(sz(experts), 0.0f);
+        logits[0] = qnan;
+        bias[1] = qnan;
+        for (int e = 2; e < 2 + k_top; ++e) {
+            logits[sz(e)] = 2.0f + 0.1f * static_cast<float>(e);
+            bias[sz(e)] = 0.05f;
+        }
+        DeviceArray<float> d_logits(logits), d_bias(bias), d_wts(k_top);
+        DeviceArray<int32_t> d_idx(k_top), d_cnt(experts);
+        moe::topk(d_logits.get(), d_bias.get(), 1, d_idx.get(), d_wts.get(), d_cnt.get(),
+                  ctx.stream.get(), sh, RouterScore::sigmoid);
+        ctx.sync();
+        const auto gi = d_idx.download();
+        const auto gw = d_wts.download();
+        bool bias_ok = true;
+        for (int k = 0; k < k_top; ++k) {
+            const int32_t id = gi[sz(k)];
+            if (id == 0 || id == 1 || id < 2 || id >= 2 + k_top) bias_ok = false;
+            if (!std::isfinite(gw[sz(k)]) || gw[sz(k)] <= 0.0f) bias_ok = false;
+        }
+        std::printf("%s topk nonfinite_sigmoid_bias E=%d K=%d\n", bias_ok ? "PASS" : "FAIL",
+                    experts, k_top);
+        ok &= bias_ok;
     }
     return ok;
 }
@@ -2055,8 +2085,8 @@ bool test_moe_s8tc_suite(const GpuContext& ctx, Rng& rng) {
                               std::vector<float>& cw, std::vector<float>& cs0, std::vector<uint64_t>& tree) {
         cw = with_conv ? rand_uniform_vec(rng, sz(sh.hidden, 4), -0.15, 0.15) : std::vector<float>(sz(sh.hidden, 4), 0.0f);
         cs0 = with_conv ? rand_uniform_vec(rng, sz(sh.hidden, 3), -0.2, 0.2) : std::vector<float>(sz(sh.hidden, 3), 0.0f);
-        tree.assign(sz(m), 0u);
-        if (with_tree) for (int t = 1; t < m; ++t) tree[sz(t)] = (uint64_t{1} << t) - 1u;
+        tree.assign(sz(m), uint64_t{0});
+        if (with_tree) for (int t = 1; t < m; ++t) tree[sz(t)] = (uint64_t{1} << t) - uint64_t{1};
     };
 
     auto compare_decode = [&](const moe::Shape& sh, const ExpertMatrix& w13, const DeviceArray<uint8_t>& w13_p,

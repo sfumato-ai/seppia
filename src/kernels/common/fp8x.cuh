@@ -7,9 +7,22 @@
 #include <cstddef>
 #include <cstdint>
 
+#include "core/convert.h"
 #include "kernels/common/arch.cuh"
 
 namespace seppia::kernels::fp8x {
+
+__device__ __forceinline__ uint32_t e4m3x2_to_f16x2_sw(uint32_t u) {
+    // Bit-places E4M3 fields into FP16 (2^-8 scaled, subnormals preserved), multiplies by 2^8 (0x5C00),
+    // and maps 0x7F/0xFF (0x5F80/0xDF80) to FP16 qNaN (0x7F80/0xFF80).
+    const uint32_t w = __byte_perm(u, 0u, 0x4140u);
+    const uint32_t b = ((w << 7) & 0x3F803F80u) | ((w << 8) & 0x80008000u);
+    const __half2 scale = __halves2half2(__ushort_as_half(0x5C00), __ushort_as_half(0x5C00));
+    const __half2 h2 = __hmul2(*reinterpret_cast<const __half2*>(&b), scale);
+    const uint32_t raw = *reinterpret_cast<const uint32_t*>(&h2);
+    const uint32_t nan_bit = ((raw & 0x7FFF7FFFu) + 0x20802080u) & 0x80008000u;
+    return raw | (nan_bit >> 2);
+}
 
 __device__ __forceinline__ uint32_t e4m3x2_to_f16x2(uint32_t u) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
@@ -17,13 +30,7 @@ __device__ __forceinline__ uint32_t e4m3x2_to_f16x2(uint32_t u) {
     asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(r) : "h"(static_cast<unsigned short>(u)));
     return r;
 #else
-    // Bit-places E4M3 fields into FP16 (2^-8 scaled, subnormals preserved) and multiplies by 2^8 (0x5c00).
-    const uint32_t m = ((u & 0x7Fu) << 7) | ((u & 0x7F00u) << 15);
-    const uint32_t nan = (m + 0x00800080u) & 0x40004000u;
-    const uint32_t b = m | nan | ((u & 0x80u) << 8) | ((u & 0x8000u) << 16);
-    const __half2 scale = __halves2half2(__ushort_as_half(0x5C00), __ushort_as_half(0x5C00));
-    const __half2 h = __hmul2(*reinterpret_cast<const __half2*>(&b), scale);
-    return *reinterpret_cast<const uint32_t*>(&h);
+    return e4m3x2_to_f16x2_sw(u);
 #endif
 }
 
@@ -38,36 +45,19 @@ __device__ __forceinline__ uint32_t f16x2_e4m3_to_bf16x2(uint32_t h) {
     return sign | (((mag >> 3) & 0x0FFF0FFFu) + bias);
 }
 
+__device__ __forceinline__ uint32_t e4m3x2_to_bf16x2_sw(uint32_t u) {
+    return f16x2_e4m3_to_bf16x2(e4m3x2_to_f16x2_sw(u));
+}
+
 __device__ __forceinline__ uint32_t e4m3x2_to_bf16x2(uint32_t u) {
 #if SEPPIA_HAS_BLACKWELL_FP8_BF16_CVT
     uint32_t r;
     asm("cvt.rn.bf16x2.e4m3x2 %0, %1;" : "=r"(r) : "h"(static_cast<unsigned short>(u)));
     return r;
-#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
-    // Plain sm_120 fallback keeps 72-reg moe_down_16_4wred_kernel at 0 spills.
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
     return f16x2_e4m3_to_bf16x2(e4m3x2_to_f16x2(u));
 #else
-    // Bit-places E4M3 fields into BF16 (2^-120 scaled, subnormals preserved); FMA by 2^120 (+ -0.0) is exact; >448 promotes E4M3 0x7F/0xFF to qNaN.
-    uint32_t r;
-    asm("{\n\t"
-        ".reg .b32 w, c0, c1;\n\t"
-        "prmt.b32 w, %1, 0, 0x1404;\n\t"
-        "and.b32 %0, w, 0x7F007F00;\n\t"
-        "shr.u32 %0, %0, 4;\n\t"
-        "and.b32 w, w, 0x80008000;\n\t"
-        "or.b32 %0, %0, w;\n\t"
-        "mov.b32 c0, 0x7B807B80;\n\t"
-        "mov.b32 c1, 0x80008000;\n\t"
-        "fma.rn.bf16x2 %0, %0, c0, c1;\n\t"
-        "and.b32 w, %0, 0x7FFF7FFF;\n\t"
-        "mov.b32 c0, 0x43E043E0;\n\t"
-        "set.gt.u32.f16x2 w, w, c0;\n\t"
-        "and.b32 w, w, 0x7FFF7FFF;\n\t"
-        "or.b32 %0, %0, w;\n\t"
-        "}"
-        : "=&r"(r)
-        : "r"(u));
-    return r;
+    return e4m3x2_to_bf16x2_sw(u);
 #endif
 }
 
@@ -92,9 +82,19 @@ __device__ __forceinline__ void unpack_e4m3x16(const uint4& v, float* out) {
     unpack_e4m3x4(v.w, out + 12);
 }
 
+__device__ __forceinline__ uint16_t f32x2_to_e4m3x2_sw(float lo, float hi) {
+    return static_cast<uint16_t>(seppia::f32_to_fp8_e4m3(lo)) |
+           (static_cast<uint16_t>(seppia::f32_to_fp8_e4m3(hi)) << 8);
+}
+
 __device__ __forceinline__ uint8_t f32_to_e4m3(float x) {
-    const float clamped = fminf(fmaxf(x, -448.0f), 448.0f);
-    return static_cast<uint8_t>(__nv_cvt_float_to_fp8(clamped, __NV_SATFINITE, __NV_E4M3));
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
+    unsigned short r;
+    asm("cvt.rn.satfinite.e4m3x2.f32 %0, %2, %1;" : "=h"(r) : "f"(x), "f"(0.0f));
+    return static_cast<uint8_t>(r);
+#else
+    return seppia::f32_to_fp8_e4m3(x);
+#endif
 }
 
 __device__ __forceinline__ uint16_t f32x2_to_e4m3x2(float lo, float hi) {
@@ -104,8 +104,7 @@ __device__ __forceinline__ uint16_t f32x2_to_e4m3x2(float lo, float hi) {
     asm("cvt.rn.satfinite.e4m3x2.f32 %0, %2, %1;" : "=h"(r) : "f"(lo), "f"(hi));
     return static_cast<uint16_t>(r);
 #else
-    return static_cast<uint16_t>(f32_to_e4m3(lo)) |
-           (static_cast<uint16_t>(f32_to_e4m3(hi)) << 8);
+    return f32x2_to_e4m3x2_sw(lo, hi);
 #endif
 }
 
@@ -136,14 +135,11 @@ __device__ __forceinline__ float dot_e4m3x4_bf16(uint32_t w, uint32_t xlo, uint3
 }
 
 __device__ __forceinline__ float e4m3_pos_to_f32(uint32_t u) {
-    const float norm = __uint_as_float((u << 20) + 0x3C000000u);
-    const float sub = __uint_as_float(0x3C800000u | (u << 20)) - __uint_as_float(0x3C800000u);
-    return u >= 8u ? norm : sub;
+    return seppia::e4m3_pos_to_f32(u);
 }
 
 __device__ __forceinline__ float e4m3_round(float x) {
-    return __half2float(__half(
-        __nv_cvt_fp8_to_halfraw(__nv_cvt_float_to_fp8(x, __NV_SATFINITE, __NV_E4M3), __NV_E4M3)));
+    return e4m3x2_to_f32x2(static_cast<uint16_t>(f32_to_e4m3(x))).x;
 }
 
 __device__ __forceinline__ void amax_to_ue8m0(float amax, uint8_t& ue8m0, float& inv) {

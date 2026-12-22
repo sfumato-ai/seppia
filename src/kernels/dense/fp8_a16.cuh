@@ -25,30 +25,8 @@ namespace seppia::kernels::dense::fp8_a16 {
 
 using namespace fp8_detail;
 
-__device__ __forceinline__ uint32_t prmt_b32(uint32_t a, uint32_t b, uint32_t sel) {
-    uint32_t r;
-    asm("prmt.b32 %0, %1, %2, %3;" : "=r"(r) : "r"(a), "r"(b), "r"(sel));
-    return r;
-}
-
-__device__ __forceinline__ uint32_t e4m3x2_to_f16x2_sw(uint32_t word, bool high) {
-    const uint32_t u = prmt_b32(word, 0u, high ? 0x3424u : 0x1404u);
-    const uint32_t raw = (u & 0x80008000u) | ((u >> 1) & 0x3F803F80u);
-    const uint32_t scale256 = 0x5C005C00u;
-    const __half2 h = __hmul2(*reinterpret_cast<const __half2*>(&raw),
-                              *reinterpret_cast<const __half2*>(&scale256));
-    return *reinterpret_cast<const uint32_t*>(&h);
-}
-
 __device__ __forceinline__ float2 e4m3x2_word_to_f32x2(uint32_t word, bool high) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
-    const uint16_t packed = static_cast<uint16_t>(high ? (word >> 16) : (word & 0xFFFFu));
-    const uint32_t hbits = fp8x::e4m3x2_to_f16x2(packed);
-    return __half22float2(*reinterpret_cast<const __half2*>(&hbits));
-#else
-    const uint32_t hbits = e4m3x2_to_f16x2_sw(word, high);
-    return __half22float2(*reinterpret_cast<const __half2*>(&hbits));
-#endif
+    return fp8x::e4m3x2_to_f32x2(static_cast<uint16_t>(high ? (word >> 16) : (word & 0xFFFFu)));
 }
 
 __device__ __forceinline__ float warp_sum2(float v0, float v1, int lane) {

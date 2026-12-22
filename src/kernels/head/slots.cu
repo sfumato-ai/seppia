@@ -113,7 +113,7 @@ __device__ void sample_one_row_device(const float* __restrict__ row, const uint3
     if (threadIdx.x == 0) sel.has_bad = 0;
     __syncthreads();
 
-    const bool greedy = (ss.params.temperature <= 0.0f || ss.params.top_k == 1);
+    const bool greedy = is_greedy_params(ss.params);
     const float softcap = ss.params.softcap;
     const float inv_softcap = softcap > 0.0f ? (1.0f / softcap) : 0.0f;
     const float inv_t = greedy ? 1.0f : (1.0f / ss.params.temperature);
@@ -218,7 +218,7 @@ __device__ void sample_one_row_device(const float* __restrict__ row, const uint3
 
 __device__ __forceinline__ bool is_1pass_slot(const SlotInput& si, const SlotSampling& ss) {
     if (si.slot_id < 0 || ss.forced_token_id >= 0) return true;
-    if (ss.params.temperature <= 0.0f || ss.params.top_k == 1) return true;
+    if (is_greedy_params(ss.params)) return true;
     return ss.params.top_k == 0 && ss.params.top_p >= 1.0f && ss.params.min_p <= 0.0f;
 }
 
@@ -253,7 +253,7 @@ sample_slots_fast_kernel(const float* __restrict__ logits, int vocab, int64_t st
                 ? (bitmasks + static_cast<int64_t>(b) * bitmask_stride_words)
                 : nullptr;
         const float* const row = logits + static_cast<int64_t>(si.offset_rows) * stride;
-        const bool greedy = (ss.params.temperature <= 0.0f || ss.params.top_k == 1);
+        const bool greedy = is_greedy_params(ss.params);
         const float softcap = ss.params.softcap;
         const float inv_softcap = softcap > 0.0f ? (1.0f / softcap) : 0.0f;
         const float inv_t = greedy ? 1.0f : (1.0f / ss.params.temperature);
@@ -653,7 +653,7 @@ verify_coupled_topk_slots_kernel(const int32_t* __restrict__ topk_ids,
     const int n_nodes =
         use_tree ? max(1, min(slot_trees[b].num_nodes, min(1 + d_cnt, k_max_tree_nodes)))
                  : (1 + d_cnt);
-    const bool greedy = (ss.params.temperature <= 0.0f || ss.params.top_k == 1);
+    const bool greedy = is_greedy_params(ss.params);
     const float softcap = ss.params.softcap;
     const float inv_softcap = softcap > 0.0f ? (1.0f / softcap) : 0.0f;
     const float inv_t = greedy ? 1.0f : (1.0f / ss.params.temperature);

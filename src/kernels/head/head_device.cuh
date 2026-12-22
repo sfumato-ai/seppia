@@ -21,6 +21,11 @@ inline constexpr int k_warps = k_block / 32;
 inline constexpr int k_fast = 256;
 inline constexpr int k_fast_warps = k_fast / 32;
 inline constexpr double k_mass_one = 1099511627776.0;
+inline constexpr float k_min_sampling_temperature = 1e-6f;
+
+__host__ __device__ __forceinline__ bool is_greedy_params(const SamplingParams& p) noexcept {
+    return !(p.temperature >= k_min_sampling_temperature) || p.top_k == 1;
+}
 
 struct WorkspaceView {
     SelectPartialsView select{};
@@ -290,9 +295,17 @@ __device__ __forceinline__ int32_t warp_sample_sparse_topk(
 
     const int k_keep = (top_k_req > 0 && top_k_req < k_elems) ? top_k_req : k_elems;
     const float max_val = __shfl_sync(0xFFFFFFFFu, val, 0);
-    const float inv_t = 1.0f / fmaxf(temperature, 1e-6f);
+    if (!(max_val > -CUDART_INF_F) || !isfinite(max_val)) {
+        if (lane < k_elems) {
+            sparse_ids_out[lane] = -1;
+            sparse_probs_out[lane] = 0.0f;
+        }
+        if (top_prob_out != nullptr && lane == 0) *top_prob_out = 0.0f;
+        return -1;
+    }
+    const float inv_t = 1.0f / fmaxf(temperature, k_min_sampling_temperature);
     const float w =
-        (lane < k_keep && cid != INT_MAX && max_val > -CUDART_INF_F && val > -CUDART_INF_F)
+        (lane < k_keep && cid != INT_MAX && val > -CUDART_INF_F)
             ? expf(__fmul_rn(__fsub_rn(val, max_val), inv_t))
             : 0.0f;
     const float z = warp_reduce_sum(w);
@@ -320,7 +333,7 @@ __device__ __forceinline__ int32_t warp_sample_sparse_topk(
     const int chosen_lane = (gt_mask != 0u) ? (__ffs(gt_mask) - 1)
                                             : ((nz_mask != 0u) ? (31 - __clz(nz_mask)) : 0);
     const int32_t chosen_tok = __shfl_sync(0xFFFFFFFFu, cid, chosen_lane);
-    return (chosen_tok != INT_MAX) ? chosen_tok : 0;
+    return (chosen_tok != INT_MAX) ? chosen_tok : -1;
 }
 
 void launch_select_gumbel_logit(const float* logits, int rows, int vocab, int64_t stride,

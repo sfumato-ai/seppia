@@ -73,19 +73,12 @@ __device__ __forceinline__ void bf16x2_from_e2m1x4(uint32_t w, uint32_t (&b)[4])
 #endif
 }
 
-// Preserves E4M3 subnormals across sm_86/sm_89/sm_120 (avoids Ampere/Ada BF16 FMA FTZ).
 __device__ __forceinline__ void e4m3x2_to_bf16x2_splat(uint16_t s, __nv_bfloat162& lo,
                                                        __nv_bfloat162& hi) {
-#if SEPPIA_HAS_BLACKWELL_FP8_BF16_CVT
     const uint32_t sb = fp8x::e4m3x2_to_bf16x2(s);
     const __nv_bfloat162 v = *reinterpret_cast<const __nv_bfloat162*>(&sb);
     lo = __low2bfloat162(v);
     hi = __high2bfloat162(v);
-#else
-    const float2 sf = fp8x::e4m3x2_to_f32x2(s);
-    lo = __float2bfloat162_rn(sf.x);
-    hi = __float2bfloat162_rn(sf.y);
-#endif
 }
 
 #if SEPPIA_HAS_SM120_FAMILY

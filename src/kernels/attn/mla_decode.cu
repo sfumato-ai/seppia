@@ -3,6 +3,8 @@
 
 #include "core/check.h"
 #include "core/cuda_check.h"
+#include "core/math.h"
+#include "kernels/common/dispatch.cuh"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -23,6 +25,12 @@ using namespace detail;
 constexpr int k_tc_ld = 520;
 constexpr int k_tile_kv = 16;
 constexpr int k_head_grp = 16;
+
+constexpr int dual_branch_decode_max_splits(int batch) noexcept {
+    if (batch <= 0) return 1;
+    const int s = k_decode_max_splits / batch;
+    return s >= 1 ? (s > k_decode_max_splits ? k_decode_max_splits : s) : 1;
+}
 
 constexpr std::size_t dual_branch_smem_bytes(bool split_prec) noexcept {
     const std::size_t q_bytes = k_head_grp * k_tc_ld * sizeof(__half);
@@ -229,9 +237,10 @@ __device__ __forceinline__ void run_tile_mma(int n_valid, float softmax_scale,
     __syncthreads();
 }
 
-template <bool Split, LatentKvFormat KvFmt>
+template <bool Split, LatentKvFormat KvFmt, bool SplitK>
 __global__ void __launch_bounds__(256, 2)
-dual_branch_decode_kernel(DualBranchArgs args, YarnCoeff yc, float sm_scale) {
+dual_branch_decode_kernel(DualBranchArgs args, YarnCoeff yc, float sm_scale,
+                          float* __restrict__ o_part, float2* __restrict__ ml_part) {
     extern __shared__ __align__(16) uint8_t dyn_smem[];
     uint8_t* ptr = dyn_smem;
     auto* q_hi = reinterpret_cast<__half*>(ptr);
@@ -262,6 +271,8 @@ dual_branch_decode_kernel(DualBranchArgs args, YarnCoeff yc, float sm_scale) {
 
     const int tok = static_cast<int>(blockIdx.x);
     const int h_grp = static_cast<int>(blockIdx.y);
+    const int sp = SplitK ? static_cast<int>(blockIdx.z) : 0;
+    const int n_splits = SplitK ? static_cast<int>(gridDim.z) : 1;
     const int h0 = h_grp * k_head_grp;
     const int tid = static_cast<int>(threadIdx.x);
     const int warp = tid >> 5;
@@ -353,7 +364,11 @@ dual_branch_decode_kernel(DualBranchArgs args, YarnCoeff yc, float sm_scale) {
             win_end = pos + 1;
         }
         const int win_len = max(0, win_end - win_start);
-        for (int t0 = 0; t0 < win_len; t0 += k_tile_kv) {
+        const int n_win_tiles = (win_len + k_tile_kv - 1) / k_tile_kv;
+        const int wt_beg = SplitK ? ((n_win_tiles * sp) / n_splits) : 0;
+        const int wt_end = SplitK ? ((n_win_tiles * (sp + 1)) / n_splits) : n_win_tiles;
+        for (int wt = wt_beg; wt < wt_end; ++wt) {
+            const int t0 = wt * k_tile_kv;
             const int n_valid = min(k_tile_kv, win_len - t0);
             if (tid < n_valid) {
                 const int p = win_start + t0 + tid;
@@ -375,16 +390,42 @@ dual_branch_decode_kernel(DualBranchArgs args, YarnCoeff yc, float sm_scale) {
         if (args.selected_indices != nullptr) {
             const int32_t* sel_row =
                 args.selected_indices + static_cast<std::size_t>(tok) * args.max_selected;
-            int cur_pos = 0;
-            while (cur_pos < args.max_selected) {
+            int sel_beg = 0;
+            int sel_end = args.max_selected;
+            if constexpr (SplitK) {
+                int local_neg = args.max_selected;
+                for (int i = tid; i < args.max_selected; i += 256) {
+                    if (__ldg(sel_row + i) < 0) {
+                        local_neg = i;
+                        break;
+                    }
+                }
+#pragma unroll
+                for (int off = 16; off > 0; off >>= 1) {
+                    local_neg = min(local_neg, __shfl_xor_sync(0xFFFFFFFFu, local_neg, off));
+                }
+                if (lane == 0) s_row_ids[warp] = local_neg;
+                __syncthreads();
+                int n_sel = (lane < 8) ? s_row_ids[lane] : args.max_selected;
+#pragma unroll
+                for (int off = 4; off > 0; off >>= 1) {
+                    n_sel = min(n_sel, __shfl_xor_sync(0xFFFFFFFFu, n_sel, off));
+                }
+                n_sel = __shfl_sync(0xFFFFFFFFu, n_sel, 0);
+                __syncthreads();
+                sel_beg = (n_sel * sp) / n_splits;
+                sel_end = (n_sel * (sp + 1)) / n_splits;
+            }
+            int cur_pos = sel_beg;
+            while (cur_pos < sel_end) {
                 if (tid == 0) {
                     int cnt = 0;
                     int cur = cur_pos;
-                    while (cnt < k_tile_kv && cur < args.max_selected) {
+                    while (cnt < k_tile_kv && cur < sel_end) {
                         const int32_t r = __ldg(sel_row + cur);
                         ++cur;
                         if (r < 0) {
-                            cur = args.max_selected;
+                            cur = sel_end;
                             break;
                         }
                         if (r < valid_comp) {
@@ -405,7 +446,11 @@ dual_branch_decode_kernel(DualBranchArgs args, YarnCoeff yc, float sm_scale) {
                                     m_row, l_row, alpha_row, o_acc);
             }
         } else {
-            for (int r0 = 0; r0 < valid_comp; r0 += k_tile_kv) {
+            const int n_comp_tiles = (valid_comp + k_tile_kv - 1) / k_tile_kv;
+            const int ct_beg = SplitK ? ((n_comp_tiles * sp) / n_splits) : 0;
+            const int ct_end = SplitK ? ((n_comp_tiles * (sp + 1)) / n_splits) : n_comp_tiles;
+            for (int ct = ct_beg; ct < ct_end; ++ct) {
+                const int r0 = ct * k_tile_kv;
                 const int n_valid = min(k_tile_kv, valid_comp - r0);
                 if (tid < n_valid) s_row_ids[tid] = r0 + tid;
                 __syncthreads();
@@ -416,6 +461,34 @@ dual_branch_decode_kernel(DualBranchArgs args, YarnCoeff yc, float sm_scale) {
                                     m_row, l_row, alpha_row, o_acc);
             }
         }
+    }
+
+    const int d_base = warp * 64;
+    if constexpr (SplitK) {
+        if (tid < k_head_grp && h0 + tid < args.q_heads) {
+            const std::size_t ml_idx =
+                (static_cast<std::size_t>(tok) * args.q_heads + (h0 + tid)) * n_splits + sp;
+            ml_part[ml_idx] = make_float2(m_row[tid], l_row[tid]);
+        }
+        const std::size_t o_base_a =
+            ((static_cast<std::size_t>(tok) * args.q_heads + (h0 + g)) * n_splits + sp) *
+            k_latent_dim;
+        const std::size_t o_base_b =
+            ((static_cast<std::size_t>(tok) * args.q_heads + (h0 + g + 8)) * n_splits + sp) *
+            k_latent_dim;
+#pragma unroll
+        for (int nt = 0; nt < 8; ++nt) {
+            const int d = d_base + nt * 8 + 2 * t;
+            if (h0 + g < args.q_heads) {
+                o_part[o_base_a + d] = o_acc[nt][0];
+                o_part[o_base_a + d + 1] = o_acc[nt][1];
+            }
+            if (h0 + g + 8 < args.q_heads) {
+                o_part[o_base_b + d] = o_acc[nt][2];
+                o_part[o_base_b + d + 1] = o_acc[nt][3];
+            }
+        }
+        return;
     }
 
     auto calc_norm_scale = [&](int lh) -> float {
@@ -435,7 +508,6 @@ dual_branch_decode_kernel(DualBranchArgs args, YarnCoeff yc, float sm_scale) {
     const int rope_start = k_latent_dim - args.rope_dim;
     auto* out_base = static_cast<__nv_bfloat16*>(args.out_bf16) +
                      static_cast<std::size_t>(tok) * args.q_heads * k_latent_dim;
-    const int d_base = warp * 64;
 
 #pragma unroll
     for (int nt = 0; nt < 8; ++nt) {
@@ -474,26 +546,152 @@ dual_branch_decode_kernel(DualBranchArgs args, YarnCoeff yc, float sm_scale) {
     }
 }
 
+__global__ void __launch_bounds__(256)
+dual_branch_decode_reduce_kernel(DualBranchArgs args, YarnCoeff yc, int splits,
+                                 const float* __restrict__ o_part,
+                                 const float2* __restrict__ ml_part) {
+    __shared__ float sm_w[k_decode_max_splits];
+    __shared__ float sm_inv_l;
+
+    const int tok = static_cast<int>(blockIdx.x);
+    const int h = static_cast<int>(blockIdx.y);
+    const int tid = static_cast<int>(threadIdx.x);
+
+    const std::size_t head_slot = static_cast<std::size_t>(tok) * args.q_heads + h;
+    const float2* ml_row = ml_part + head_slot * splits;
+    if (tid == 0) {
+        float m_max = (args.attn_sink != nullptr) ? __ldg(args.attn_sink + h) : -CUDART_INF_F;
+        for (int sp = 0; sp < splits; ++sp) {
+            const float2 ml = ml_row[sp];
+            if (ml.y > 0.0f) m_max = fmaxf(m_max, ml.x);
+        }
+        float l_tot = (args.attn_sink != nullptr && m_max > -CUDART_INF_F)
+                          ? expf(__ldg(args.attn_sink + h) - m_max)
+                          : 0.0f;
+        for (int sp = 0; sp < splits; ++sp) {
+            const float2 ml = ml_row[sp];
+            const float w = (ml.y > 0.0f && m_max > -CUDART_INF_F) ? expf(ml.x - m_max) : 0.0f;
+            sm_w[sp] = w;
+            l_tot += ml.y * w;
+        }
+        sm_inv_l = (l_tot > 0.0f) ? (1.0f / l_tot) : 0.0f;
+    }
+    __syncthreads();
+
+    const int d = tid * 2;
+    const float* o_base = o_part + head_slot * splits * k_latent_dim;
+    float a0 = 0.0f;
+    float a1 = 0.0f;
+    for (int sp = 0; sp < splits; ++sp) {
+        const float w = sm_w[sp];
+        if (w > 0.0f) {
+            const float* src = o_base + static_cast<std::size_t>(sp) * k_latent_dim;
+            a0 = fmaf(w, src[d], a0);
+            a1 = fmaf(w, src[d + 1], a1);
+        }
+    }
+    const float inv_l = sm_inv_l;
+    a0 *= inv_l;
+    a1 *= inv_l;
+
+    const int rope_start = k_latent_dim - args.rope_dim;
+    if (args.apply_inverse_rope && d >= rope_start) {
+        const int pos =
+            (args.pos_dev != nullptr) ? __ldg(args.pos_dev + tok) : (args.pos_base + tok);
+        const int pair = (d - rope_start) >> 1;
+        const float inv_freq = pair_inv_freq(pair, yc);
+        float s = 0.0f;
+        float c = 0.0f;
+        sincos_cody_waite(static_cast<float>(pos) * inv_freq, s, c);
+        const float ce = c * yc.attn_scale;
+        const float se = s * yc.attn_scale;
+        const float ra0 = fmaf(a0, ce, a1 * se);
+        const float ra1 = fmaf(-a0, se, a1 * ce);
+        a0 = ra0;
+        a1 = ra1;
+    }
+    auto* dst = static_cast<__nv_bfloat16*>(args.out_bf16) + head_slot * k_latent_dim;
+    dst[d] = __float2bfloat16_rn(a0);
+    dst[d + 1] = __float2bfloat16_rn(a1);
+}
+
+int pick_decode_splits(const DualBranchArgs& args) noexcept {
+    const int max_sp = dual_branch_decode_max_splits(args.batch);
+    if (max_sp <= 1 || args.split_scratch == nullptr ||
+        args.split_scratch_bytes < dual_branch_decode_scratch_bytes(args.batch, args.q_heads)) {
+        return 1;
+    }
+    const int h_groups = (args.q_heads + k_head_grp - 1) / k_head_grp;
+    const int base_ctas = std::max(1, args.batch * h_groups);
+    const int target = args.sms > 0 ? args.sms : 128;
+    int want = std::clamp(target / base_ctas, 1, max_sp);
+    if (args.pos_dev == nullptr && args.compress_len_dev == nullptr) {
+        const int win_len =
+            (args.window_cache != nullptr && args.window_size > 0 && args.ring_slots > 0)
+                ? std::min(args.pos_base + args.batch, args.window_size)
+                : 0;
+        const int win_tiles = (win_len + k_tile_kv - 1) / k_tile_kv;
+        const int comp_len =
+            (args.compressed_cache != nullptr && args.compress_len > 0)
+                ? (args.selected_indices != nullptr
+                       ? std::min(args.max_selected, args.compress_len)
+                       : std::min(args.compress_len,
+                                  (args.pos_base + args.batch) / std::max(1, args.compress_ratio)))
+                : 0;
+        const int comp_tiles = (comp_len + k_tile_kv - 1) / k_tile_kv;
+        want = std::min(want, std::max(1, win_tiles + comp_tiles));
+    }
+    return want;
+}
+
 template <bool Split, LatentKvFormat KvFmt>
 void launch_dual_branch(const DualBranchArgs& args, const YarnCoeff& yc, float sm_scale,
                         Stream stream) {
     const std::size_t smem = dual_branch_smem_bytes(Split);
-    if constexpr (Split) {
-        static bool configured = false;
-        if (!configured) {
-            CUDA_CHECK(cudaFuncSetAttribute(dual_branch_decode_kernel<Split, KvFmt>,
-                                            cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                            static_cast<int>(smem)));
-            configured = true;
+    const int splits = pick_decode_splits(args);
+    const unsigned h_groups = static_cast<unsigned>((args.q_heads + k_head_grp - 1) / k_head_grp);
+    if (splits > 1) {
+        if constexpr (Split) {
+            kernels::set_dynamic_smem_once(dual_branch_decode_kernel<Split, KvFmt, true>, smem);
         }
+        auto* o_part = static_cast<float*>(args.split_scratch);
+        const std::size_t o_elems = static_cast<std::size_t>(args.batch) *
+                                    static_cast<std::size_t>(args.q_heads) *
+                                    static_cast<std::size_t>(splits) *
+                                    static_cast<std::size_t>(k_latent_dim);
+        auto* ml_part = reinterpret_cast<float2*>(o_part + o_elems);
+        const dim3 grid(static_cast<unsigned>(args.batch), h_groups,
+                        static_cast<unsigned>(splits));
+        dual_branch_decode_kernel<Split, KvFmt, true>
+            <<<grid, 256, smem, stream>>>(args, yc, sm_scale, o_part, ml_part);
+        CUDA_CHECK(cudaGetLastError());
+        const dim3 rgrid(static_cast<unsigned>(args.batch), static_cast<unsigned>(args.q_heads));
+        dual_branch_decode_reduce_kernel<<<rgrid, 256, 0, stream>>>(args, yc, splits, o_part,
+                                                                    ml_part);
+        CUDA_CHECK(cudaGetLastError());
+        return;
     }
-    const dim3 grid(static_cast<unsigned>(args.batch),
-                    static_cast<unsigned>((args.q_heads + k_head_grp - 1) / k_head_grp));
-    dual_branch_decode_kernel<Split, KvFmt><<<grid, 256, smem, stream>>>(args, yc, sm_scale);
+    if constexpr (Split) {
+        kernels::set_dynamic_smem_once(dual_branch_decode_kernel<Split, KvFmt, false>, smem);
+    }
+    const dim3 grid(static_cast<unsigned>(args.batch), h_groups);
+    dual_branch_decode_kernel<Split, KvFmt, false>
+        <<<grid, 256, smem, stream>>>(args, yc, sm_scale, nullptr, nullptr);
     CUDA_CHECK(cudaGetLastError());
 }
 
 }  // namespace
+
+std::size_t dual_branch_decode_scratch_bytes(int batch, int q_heads) noexcept {
+    if (batch <= 0 || q_heads <= 0) return 0;
+    const int splits = dual_branch_decode_max_splits(batch);
+    if (splits <= 1) return 256;
+    const std::size_t items = static_cast<std::size_t>(batch) * static_cast<std::size_t>(q_heads) *
+                              static_cast<std::size_t>(splits);
+    const std::size_t o_bytes = items * static_cast<std::size_t>(k_latent_dim) * sizeof(float);
+    const std::size_t ml_bytes = items * sizeof(float2);
+    return math::align_up(o_bytes + ml_bytes, std::size_t{256});
+}
 
 void dual_branch_decode(const DualBranchArgs& args, Stream stream) {
     SEPPIA_CHECK(args.batch >= 0, "mla::dual_branch_decode: negative batch");

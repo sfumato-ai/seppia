@@ -318,12 +318,7 @@ __global__ void __launch_bounds__(k_nt, tc_min_blocks(Full)) decode_tc_kernel(co
 #pragma unroll
                 for (int e = 0; e < 4; ++e) {
                     const uint32_t pr = (w[2 * h + e / 2] >> (16 * (e % 2))) & 0xFFFFu;
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
-                    const float2 f = fp8x::e4m3x2_to_f32x2(static_cast<uint16_t>(pr));
-                    o[e] = clamped_half2(f.x, f.y);
-#else
                     o[e] = fp8x::e4m3x2_to_f16x2(pr);
-#endif
                 }
                 *reinterpret_cast<uint4*>(wv + roff(key, 2 * ch + h)) =
                     make_uint4(o[0], o[1], o[2], o[3]);

@@ -3,6 +3,7 @@
 
 #include "core/check.h"
 #include "core/cuda_check.h"
+#include "kernels/common/dispatch.cuh"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -548,13 +549,7 @@ void launch_dual_branch_prefill(const DualBranchArgs& args, const YarnCoeff& yc,
                                 Stream stream) {
     const std::size_t smem = dual_branch_prefill_smem_bytes(Split);
     if constexpr (Split) {
-        static bool configured = false;
-        if (!configured) {
-            CUDA_CHECK(cudaFuncSetAttribute(dual_branch_prefill_kernel<Split, KvFmt>,
-                                            cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                            static_cast<int>(smem)));
-            configured = true;
-        }
+        kernels::set_dynamic_smem_once(dual_branch_prefill_kernel<Split, KvFmt>, smem);
     }
     const dim3 grid(static_cast<unsigned>((args.batch + k_tile_q - 1) / k_tile_q),
                     static_cast<unsigned>(args.q_heads));
