@@ -329,7 +329,7 @@ __device__ __forceinline__ void wgemm_generic_body(const WgemmArgs& g,
     }
 
     const float wf =
-        (k_fmt != ExpertFormat::nvfp4) ? expert_factor(g.factors, e) : 1.0f;
+        (k_fmt != ExpertFormat::nvfp4 && !k_col_g32) ? expert_factor(g.factors, e) : 1.0f;
 
 #pragma unroll
     for (int mt = 0; mt < k_tm / 16; ++mt) {
@@ -810,7 +810,9 @@ void run_wgemm_bf16(const void* codes, const void* scales, const float* factors,
 
     if constexpr (!k_is_up) {
         if (exp_layout == ExpertLayout::mxfp4_col_g32) {
-            SEPPIA_CHECK(fmt == ExpertFormat::mxfp4 && (work.shape.hidden % 128) == 0, tag);
+            SEPPIA_CHECK(fmt == ExpertFormat::mxfp4 && factors == nullptr &&
+                             (work.shape.hidden % 128) == 0,
+                         tag);
             dispatch_bool(tr == 32, [&](auto tr32_c) {
                 constexpr int k_tm = std::decay_t<decltype(tr32_c)>::value ? 32 : 128;
                 wgemm_mxfp4_col_g32_down_kernel<k_tm>
