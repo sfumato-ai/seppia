@@ -754,7 +754,7 @@ std::vector<PrefillResult> Qwen35Runtime::prefill_batch(std::span<const PrefillR
         };
     }
 
-    draft::Drafter* const active_drafter = drafter != nullptr ? drafter : drafter_;
+    draft::Drafter* const active_drafter = drafter;
     run_prefill_chunk(packed_tokens, slices, nullptr, {}, nullptr, any_logits, any_taps,
                       active_drafter);
     return results;

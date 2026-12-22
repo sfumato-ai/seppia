@@ -599,6 +599,7 @@ void DFlash2::note_prompt(std::span<const int32_t> tokens, const uint16_t* taps_
     last_stream_ = stream;
     if (tokens.empty()) return;
     observe_tokens(tokens);
+    if (taps_bf16_dev == nullptr) return;
     commit_taps_only(taps_bf16_dev, static_cast<int>(tokens.size()), start_token_pos, stream);
 }
 

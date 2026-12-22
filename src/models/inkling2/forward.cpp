@@ -1277,7 +1277,7 @@ std::size_t Inkling2Runtime::measure_decode_scratch(int max_m) {
 
 PrefillResult Inkling2Runtime::prefill(const PrefillRequest& req, draft::Drafter* drafter) {
     if (state_->max_ctx_tokens == 0) finalize_ctx_and_graphs(cfg_.max_ctx_tokens);
-    draft::Drafter* active_drafter = drafter != nullptr ? drafter : drafter_;
+    draft::Drafter* active_drafter = drafter;
     const int total = static_cast<int>(req.tokens.size());
     const int slot_id = req.slot_id;
     SEPPIA_CHECK(slot_id >= 0 && slot_id < state_->max_slots,

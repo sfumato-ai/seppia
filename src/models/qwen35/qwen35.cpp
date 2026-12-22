@@ -563,7 +563,7 @@ PrefillResult Qwen35Runtime::prefill(const PrefillRequest& req, draft::Drafter* 
         draft::sanitize_tokens(req.tokens, sanitized, img_pad_id);
     }
 
-    draft::Drafter* const active_drafter = drafter != nullptr ? drafter : drafter_;
+    draft::Drafter* const active_drafter = drafter;
     const int chunk_cap = prefill_chunk_cap();
     SpillMoe::PrefillGuard spill_guard;
     struct SpillPrefillBind {

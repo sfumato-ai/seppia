@@ -3620,7 +3620,7 @@ PrefillResult Qwen4Runtime::prefill(const PrefillRequest& req, draft::Drafter* d
     }
     const int32_t* const block_table = slot_block_table_ptr(*state_, slot_id, paged);
 
-    draft::Drafter* const active_drafter = drafter != nullptr ? drafter : drafter_;
+    draft::Drafter* const active_drafter = drafter;
     const int chunk_cap = prefill_chunk_cap();
     reset_slot_prefill_state(*state_, slot_id, req.start_pos);
 
@@ -4027,7 +4027,7 @@ std::vector<PrefillResult> Qwen4Runtime::prefill_batch(std::span<const PrefillRe
     }
 
     run_prefill_chunk(slices, true, total_tokens, use_ple_async, ple_uva, chunk_ple_slot, {},
-                      nullptr, {}, true, drafter != nullptr ? drafter : drafter_, false, false);
+                      nullptr, {}, true, drafter, false, false);
 
     for (std::size_t b = 0; b < reqs.size(); ++b) results[b].last_logits_dev = slices[b].logits_out;
     return results;
