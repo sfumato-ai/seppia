@@ -174,41 +174,16 @@ void parse_gguf(const gguf::File& file, std::string_view pfx, ModelConfig& cfg) 
     cfg.has_mtp = false;
 }
 
-constexpr std::array<std::string_view, 2> k_inkling2_embed_stems = {
-    "model.llm.embed",
-    "token_embd",
-};
-constexpr std::array<std::string_view, 2> k_inkling2_head_stems = {
-    "model.llm.unembed",
-    "output",
-};
-constexpr std::array<std::string_view, 4> k_inkling2_vision_prefixes = {
-    "model.visual.",
-    "visual.",
-    "v.",
-    "mm.",
-};
-constexpr std::array<std::string_view, 2> k_inkling2_drafter_prefixes = {
-    "mtp.",
-    "dspark.",
-};
-constexpr std::array<std::string_view, 2> k_inkling2_layer_prefixes = {
-    "model.llm.layers.",
-    "blk.",
-};
-constexpr std::array<std::string_view, 3> k_inkling2_expert_markers = {
-    "_exps.weight",
-    "_exps.scale",
-    ".mlp.experts.",
-};
+constexpr std::array<std::string_view, 1> k_inkling2_embed_stems = {"model.llm.embed"};
+constexpr std::array<std::string_view, 1> k_inkling2_head_stems = {"model.llm.unembed"};
+constexpr std::array<std::string_view, 1> k_inkling2_drafter_prefixes = {"dspark."};
+constexpr std::array<std::string_view, 1> k_inkling2_layer_prefixes = {"model.llm.layers."};
 
 constexpr TensorNamingSchema k_inkling2_schema{
     .embed_stems = k_inkling2_embed_stems,
     .head_stems = k_inkling2_head_stems,
-    .vision_prefixes = k_inkling2_vision_prefixes,
     .drafter_prefixes = k_inkling2_drafter_prefixes,
     .layer_prefixes = k_inkling2_layer_prefixes,
-    .expert_markers = k_inkling2_expert_markers,
     .auto_discover_mmproj = true,
 };
 

@@ -507,17 +507,24 @@ std::filesystem::path resolve_hf_hub_entry(const std::filesystem::path& hub_root
 
     fs::path snap_dir;
     const fs::path direct_snap = repo_dir / "snapshots" / os::path_from_utf8(rev);
-    if (fs::is_directory(direct_snap, ec)) {
+    if (fs::is_directory(direct_snap, ec) && !ec &&
+        (rev != "main" || snapshot_has_model_files(direct_snap))) {
         snap_dir = direct_snap;
     } else {
+        ec.clear();
         const fs::path ref_file = repo_dir / "refs" / os::path_from_utf8(rev);
-        if (fs::is_regular_file(ref_file, ec)) {
+        if (fs::is_regular_file(ref_file, ec) && !ec) {
             const std::string sha = trim_ascii(os::read_text(ref_file));
             if (!is_safe_path_component(sha)) return {};
             const fs::path cand = repo_dir / "snapshots" / os::path_from_utf8(sha);
-            if (fs::is_directory(cand, ec)) snap_dir = cand;
+            ec.clear();
+            if (fs::is_directory(cand, ec) && !ec &&
+                (rev != "main" || snapshot_has_model_files(cand))) {
+                snap_dir = cand;
+            }
         }
     }
+    ec.clear();
     if (snap_dir.empty() && rev == "main") {
         const fs::path snaps = repo_dir / "snapshots";
         if (fs::is_directory(snaps, ec)) {
@@ -548,7 +555,8 @@ std::filesystem::path resolve_hf_hub_entry(const std::filesystem::path& hub_root
     }
     if (snap_dir.empty()) return {};
     const fs::path target = subpath_fs.empty() ? snap_dir : (snap_dir / subpath_fs);
-    return fs::exists(target, ec) ? target : fs::path{};
+    ec.clear();
+    return (fs::exists(target, ec) && !ec) ? target : fs::path{};
 }
 
 std::filesystem::path locate_existing_model_root(const std::filesystem::path& input,
@@ -646,16 +654,21 @@ std::filesystem::path resolve_model_path(const std::filesystem::path& path) {
     return located;
 }
 
+std::filesystem::path try_resolve_model_path(const std::filesystem::path& path) {
+    if (path.empty()) return {};
+    try {
+        return resolve_model_path(path);
+    } catch (...) {
+        return path;
+    }
+}
+
 SidecarSearchDirs sidecar_search_dirs(const std::filesystem::path& model_path) {
     namespace fs = std::filesystem;
     SidecarSearchDirs out{};
     if (model_path.empty()) return out;
 
-    fs::path resolved = model_path;
-    try {
-        resolved = resolve_model_path(model_path);
-    } catch (...) {
-    }
+    const fs::path resolved = try_resolve_model_path(model_path);
     std::error_code ec;
     fs::path abs = fs::weakly_canonical(resolved, ec);
     if (ec || abs.empty()) {

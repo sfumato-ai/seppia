@@ -858,7 +858,6 @@ void test_mtp_window() {
         if (p > 0) probed_peak = std::max(probed_peak, fp8_kv_scratch_bytes(p));
     }
     SEPPIA_TEST_CHECK(probed_peak > fp8_kv_scratch_bytes(k_chunk));
-    // A backend can have an isolated workspace peak at an intermediate KV tail width.
     constexpr auto short_kv_tail_bytes = [](int m) -> std::size_t {
         return m == 27 ? 52322304 : 51585024;
     };

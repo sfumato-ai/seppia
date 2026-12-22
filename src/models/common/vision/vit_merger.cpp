@@ -284,11 +284,7 @@ bool has_vision_weights(const std::filesystem::path& path) {
 std::optional<std::filesystem::path> find_vision_weights(const std::filesystem::path& model_path) {
     std::error_code ec;
     if (model_path.empty()) return std::nullopt;
-    std::filesystem::path resolved = model_path;
-    try {
-        resolved = checkpoint::resolve_model_path(model_path);
-    } catch (...) {
-    }
+    const std::filesystem::path resolved = checkpoint::try_resolve_model_path(model_path);
     if (!std::filesystem::exists(resolved, ec) || ec) return std::nullopt;
     try {
         if (has_vision_weights(resolved)) return resolved;

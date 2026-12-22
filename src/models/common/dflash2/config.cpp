@@ -222,15 +222,17 @@ Config parse_config_json(std::string_view json_text) {
         }
     }
 
-    if (dc.contains("target_architecture") && dc["target_architecture"].is_string()) {
-        cfg.target_architecture = parse::ascii_lower(dc["target_architecture"].get<std::string>());
-    } else if (dc.contains("target_model_type") && dc["target_model_type"].is_string()) {
-        cfg.target_architecture = parse::ascii_lower(dc["target_model_type"].get<std::string>());
-    } else if (j.contains("target_architecture") && j["target_architecture"].is_string()) {
-        cfg.target_architecture = parse::ascii_lower(j["target_architecture"].get<std::string>());
-    } else if (j.contains("target_model_type") && j["target_model_type"].is_string()) {
-        cfg.target_architecture = parse::ascii_lower(j["target_model_type"].get<std::string>());
-    } else if (j.contains("architectures") && j["architectures"].is_array()) {
+    for (const nlohmann::json* obj : {&dc, &j}) {
+        for (const char* key : {"target_architecture", "target_model_type"}) {
+            if (obj->contains(key) && (*obj)[key].is_string()) {
+                cfg.target_architecture = parse::ascii_lower((*obj)[key].get<std::string>());
+                break;
+            }
+        }
+        if (!cfg.target_architecture.empty()) break;
+    }
+    if (cfg.target_architecture.empty() && j.contains("architectures") &&
+        j["architectures"].is_array()) {
         for (const auto& a : j["architectures"]) {
             if (!a.is_string()) continue;
             std::string pfx = extract_dflash2_arch_prefix(a.get<std::string>());

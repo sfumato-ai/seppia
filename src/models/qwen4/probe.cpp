@@ -8,7 +8,6 @@
 #include "seppia/vram.h"
 
 #include <algorithm>
-#include <array>
 #include <cstdint>
 #include <string_view>
 
@@ -142,53 +141,7 @@ std::size_t estimate_checkpoint_state_bytes(const ModelConfig& cfg, kv::Format k
     return gdn_b + ple_b + seal_b + tail_b;
 }
 
-constexpr std::array<std::string_view, 3> k_qwen4_embed_stems = {
-    "token_embd",
-    "model.embed_tokens",
-    "model.language_model.embed_tokens",
-};
-constexpr std::array<std::string_view, 4> k_qwen4_head_stems = {
-    "output",
-    "lm_head",
-    "model.lm_head",
-    "model.language_model.lm_head",
-};
-constexpr std::array<std::string_view, 4> k_qwen4_vision_prefixes = {
-    "model.visual.",
-    "visual.",
-    "v.",
-    "mm.",
-};
-constexpr std::array<std::string_view, 2> k_qwen4_drafter_prefixes = {
-    "mtp.",
-    "model.mtp.",
-};
-constexpr std::array<std::string_view, 3> k_qwen4_layer_prefixes = {
-    "blk.",
-    "model.layers.",
-    "model.language_model.layers.",
-};
-constexpr std::array<std::string_view, 4> k_qwen4_expert_markers = {
-    "_exps.weight",
-    "_exps.scale",
-    ".mlp.experts.",
-    ".experts.",
-};
-constexpr std::array<std::string_view, 2> k_qwen4_host_table_markers = {
-    "per_layer_token_embd",
-    ".ple_embedding.",
-};
-
-constexpr TensorNamingSchema k_qwen4_schema{
-    .embed_stems = k_qwen4_embed_stems,
-    .head_stems = k_qwen4_head_stems,
-    .vision_prefixes = k_qwen4_vision_prefixes,
-    .drafter_prefixes = k_qwen4_drafter_prefixes,
-    .layer_prefixes = k_qwen4_layer_prefixes,
-    .expert_markers = k_qwen4_expert_markers,
-    .host_table_markers = k_qwen4_host_table_markers,
-    .auto_discover_mmproj = true,
-};
+constexpr TensorNamingSchema k_qwen4_schema = standard_tensor_schema(true);
 
 draft::Kind drafter_for_path(const std::filesystem::path& path) {
     return dflash2::is_dflash2_checkpoint(path) ? draft::Kind::dflash2 : draft::Kind::none;

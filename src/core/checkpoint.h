@@ -29,6 +29,7 @@ bool is_sidecar_drafter_entry(std::string_view lower_filename, bool is_file) noe
 bool is_checkpoint_file(const std::filesystem::path& path) noexcept;
 int sidecar_quant_rank(const std::filesystem::path& path) noexcept;
 std::filesystem::path resolve_model_path(const std::filesystem::path& path);
+std::filesystem::path try_resolve_model_path(const std::filesystem::path& path);
 
 struct SidecarSearchDirs {
     std::filesystem::path primary_dir;

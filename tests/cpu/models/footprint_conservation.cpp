@@ -22,8 +22,6 @@ namespace fs = std::filesystem;
 using namespace seppia;
 using namespace seppia::models;
 
-constexpr uint32_t k_ggml_bf16 = 30u;
-
 std::vector<std::byte> make_bf16_bytes(std::size_t elems) {
     return std::vector<std::byte>(elems * sizeof(uint16_t), std::byte{0x3Cu});
 }
@@ -36,7 +34,7 @@ void write_mmproj_gguf(const fs::path& path, int out_hidden) {
     w.kv_str("general.type", "mmproj");
     w.kv_u32("clip.vision.projection_dim", static_cast<uint32_t>(out_hidden));
     const std::array<uint64_t, 2> dims = {4u, static_cast<uint64_t>(out_hidden)};
-    w.add_tensor("v.proj.weight", dims, k_ggml_bf16, payload);
+    w.add_tensor("v.proj.weight", dims, test::GgufWriter::k_ggml_bf16, payload);
     w.emit_tensors(32);
     w.write_to(path);
 }
@@ -45,17 +43,17 @@ struct FamilyFixtureSpec {
     ArchFamily id = ArchFamily::unknown;
     std::string gguf_arch;
     std::string json_config;
-    std::string st_embed;
-    std::string st_head;
-    std::string st_dense;
-    std::string st_vision;
-    std::string st_drafter;
+    std::string st_embed = "model.embed_tokens.weight";
+    std::string st_head = "lm_head.weight";
+    std::string st_dense = "model.layers.0.self_attn.q_proj.weight";
+    std::string st_vision = "visual.patch_embed.proj.weight";
+    std::string st_drafter = "mtp.layers.0.proj.weight";
     std::string st_expert;
     std::string st_host_table;
-    std::string gguf_extra_dense;
+    std::string gguf_extra_dense = "blk.0.attn_q.weight";
     bool has_experts = false;
     bool has_host_table = false;
-    bool auto_mmproj = false;
+    bool auto_mmproj = true;
     bool expect_embed_host = true;
 };
 
@@ -68,18 +66,14 @@ FamilyFixtureSpec fixture_for(ArchFamily id) {
                 .json_config =
                     R"({"model_type":"qwen4_moe","architectures":["Qwen4MoeForConditionalGeneration"],"hidden_size":256,"intermediate_size":512,"moe_intermediate_size":128,"num_hidden_layers":2,"num_attention_heads":4,"num_key_value_heads":2,"head_dim":64,"vocab_size":1024,"num_experts":4,"num_experts_per_tok":2})",
                 .st_embed = "model.language_model.embed_tokens.weight",
-                .st_head = "lm_head.weight",
                 .st_dense = "model.language_model.layers.0.self_attn.q_proj.weight",
                 .st_vision = "model.visual.patch_embed.proj.weight",
                 .st_drafter = "mtp.layers.0.self_attn.q_proj.weight",
                 .st_expert = "model.language_model.layers.0.mlp.experts.0.gate_proj.weight",
                 .st_host_table =
                     "model.language_model.layers.0.ple.ple_embedding.ngram_embedding.weight",
-                .gguf_extra_dense = "blk.0.attn_q.weight",
                 .has_experts = true,
                 .has_host_table = true,
-                .auto_mmproj = true,
-                .expect_embed_host = true,
             };
         case ArchFamily::qwen35:
             return {
@@ -87,18 +81,9 @@ FamilyFixtureSpec fixture_for(ArchFamily id) {
                 .gguf_arch = "qwen35moe",
                 .json_config =
                     R"({"model_type":"qwen3_5_moe","architectures":["Qwen3_5MoeForCausalLM"],"hidden_size":256,"intermediate_size":512,"moe_intermediate_size":128,"num_hidden_layers":2,"num_attention_heads":4,"num_key_value_heads":2,"head_dim":64,"vocab_size":1024,"num_experts":4,"num_experts_per_tok":2})",
-                .st_embed = "model.embed_tokens.weight",
-                .st_head = "lm_head.weight",
-                .st_dense = "model.layers.0.self_attn.q_proj.weight",
-                .st_vision = "visual.patch_embed.proj.weight",
                 .st_drafter = "mtp.fc.weight",
                 .st_expert = "model.layers.0.mlp.experts.0.gate_proj.weight",
-                .st_host_table = "",
-                .gguf_extra_dense = "blk.0.attn_q.weight",
                 .has_experts = true,
-                .has_host_table = false,
-                .auto_mmproj = true,
-                .expect_embed_host = true,
             };
         case ArchFamily::nemochonk:
             return {
@@ -112,12 +97,7 @@ FamilyFixtureSpec fixture_for(ArchFamily id) {
                 .st_vision = "mm_embeddings.vision_language_projection.weight",
                 .st_drafter = "mtp.proj.weight",
                 .st_expert = "layers.1.experts.0.w1.weight",
-                .st_host_table = "",
-                .gguf_extra_dense = "blk.0.attn_q.weight",
                 .has_experts = true,
-                .has_host_table = false,
-                .auto_mmproj = true,
-                .expect_embed_host = true,
             };
         case ArchFamily::deepseek:
             return {
@@ -148,14 +128,8 @@ FamilyFixtureSpec fixture_for(ArchFamily id) {
                 .st_head = "model.llm.unembed.weight",
                 .st_dense = "model.llm.layers.0.attn.qkv.weight",
                 .st_vision = "model.vision_tower.patch.weight",
-                .st_drafter = "mtp.layers.0.proj.weight",
-                .st_expert = "",
-                .st_host_table = "",
                 .gguf_extra_dense = "blk.0.attn_qkv.weight",
-                .has_experts = false,
-                .has_host_table = false,
                 .auto_mmproj = false,
-                .expect_embed_host = true,
             };
         case ArchFamily::muse_glimmer:
             return {
@@ -163,18 +137,6 @@ FamilyFixtureSpec fixture_for(ArchFamily id) {
                 .gguf_arch = "muse_glimmer",
                 .json_config =
                     R"({"model_type":"muse_glimmer","architectures":["MuseGlimmerForConditionalGeneration"],"hidden_size":256,"intermediate_size":512,"num_hidden_layers":2,"num_attention_heads":4,"num_key_value_heads":2,"head_dim":64,"vocab_size":1024,"sliding_window":128,"layer_types":["sliding_attention","full_attention"]})",
-                .st_embed = "model.embed_tokens.weight",
-                .st_head = "lm_head.weight",
-                .st_dense = "model.layers.0.self_attn.q_proj.weight",
-                .st_vision = "visual.patch_embed.proj.weight",
-                .st_drafter = "mtp.layers.0.proj.weight",
-                .st_expert = "",
-                .st_host_table = "",
-                .gguf_extra_dense = "blk.0.attn_q.weight",
-                .has_experts = false,
-                .has_host_table = false,
-                .auto_mmproj = true,
-                .expect_embed_host = true,
             };
         default:
             return {};
@@ -252,14 +214,14 @@ void write_family_gguf(const fs::path& path, const FamilyFixtureSpec& spec,
     const std::array<uint64_t, 2> d_dense = {256u, 16u};
     const std::array<uint64_t, 2> d_exp = {128u, 16u};
     const std::array<uint64_t, 2> d_host = {64u, 8u};
-    w.add_tensor("token_embd.weight", d_embed, k_ggml_bf16, embed_b);
-    w.add_tensor("output.weight", d_head, k_ggml_bf16, head_b);
-    w.add_tensor(spec.gguf_extra_dense, d_dense, k_ggml_bf16, dense_b);
+    w.add_tensor("token_embd.weight", d_embed, test::GgufWriter::k_ggml_bf16, embed_b);
+    w.add_tensor("output.weight", d_head, test::GgufWriter::k_ggml_bf16, head_b);
+    w.add_tensor(spec.gguf_extra_dense, d_dense, test::GgufWriter::k_ggml_bf16, dense_b);
     if (spec.has_experts) {
-        w.add_tensor("blk.0.ffn_gate_exps.weight", d_exp, k_ggml_bf16, expert_b);
+        w.add_tensor("blk.0.ffn_gate_exps.weight", d_exp, test::GgufWriter::k_ggml_bf16, expert_b);
     }
     if (spec.has_host_table) {
-        w.add_tensor("per_layer_token_embd.weight", d_host, k_ggml_bf16, host_b);
+        w.add_tensor("per_layer_token_embd.weight", d_host, test::GgufWriter::k_ggml_bf16, host_b);
     }
     w.emit_tensors(32);
     w.write_to(path);

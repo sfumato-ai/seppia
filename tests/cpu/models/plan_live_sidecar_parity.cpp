@@ -10,6 +10,7 @@
 #include "models/common/vision/probe.h"
 #include "models/deepseek/probe.h"
 #include "models/inkling2/arch.h"
+#include "plan_fixtures.h"
 #include "seppia/memory_plan.h"
 #include "test_support.h"
 
@@ -32,24 +33,8 @@ using namespace seppia;
 constexpr uint32_t k_ggml_bf16 = 30u;
 
 cli::PlanHardware make_hw_24g() {
-    gpu::DeviceSnapshot dev{};
-    dev.device_id = 0;
-    dev.total_vram_bytes = std::size_t{24} << 30;
-    dev.cuda_free_bytes = std::size_t{22} << 30;
-    dev.is_blas_prewarmed = true;
-    dev.facts.cc_major = 8;
-    dev.facts.cc_minor = 9;
-    dev.facts.sms = 128;
-    dev.facts.vram_bytes = dev.total_vram_bytes;
-    dev.facts.mem_bw_gbps = 1008;
-    dev.facts.has_fp8 = true;
-
-    gpu::HostSnapshot host{};
-    host.mem.total_bytes = std::size_t{64} << 30;
-    host.mem.available_bytes = std::size_t{48} << 30;
-    host.mem.commit_available_bytes = std::size_t{48} << 30;
-    host.pin_limit_bytes = std::size_t{32} << 30;
-    return cli::PlanHardware{{dev}, host, true};
+    return cli::PlanHardware{{test_fixtures::make_gpu_by_vram(24)}, test_fixtures::make_host(),
+                             true};
 }
 
 void write_mmproj(const fs::path& path, uint32_t projection_dim) {

@@ -494,48 +494,28 @@ int Schedule::kv_bytes_per_token(bool fp16) const noexcept {
 
 namespace {
 
-constexpr std::array<std::string_view, 4> k_deepseek_embed_stems = {
+constexpr std::array<std::string_view, 2> k_deepseek_embed_stems = {
     "language_model.model.embed_tokens",
     "pack.embed",
-    "model.embed_tokens",
-    "token_embd",
 };
-constexpr std::array<std::string_view, 4> k_deepseek_head_stems = {
-    "language_model.lm_head",
+constexpr std::array<std::string_view, 1> k_deepseek_head_stems = {
     "pack.lm_head",
-    "lm_head",
-    "output",
 };
-constexpr std::array<std::string_view, 5> k_deepseek_vision_prefixes = {
+constexpr std::array<std::string_view, 2> k_deepseek_vision_prefixes = {
     "vision_model.",
-    "vision_tower.",
     "aligner.",
-    "v.",
-    "mm.",
 };
-constexpr std::array<std::string_view, 4> k_deepseek_drafter_prefixes = {
-    "mtp.",
-    "model.mtp.",
-    "language_model.mtp.",
+constexpr std::array<std::string_view, 1> k_deepseek_drafter_prefixes = {
     "dspark.",
 };
-constexpr std::array<std::string_view, 4> k_deepseek_layer_prefixes = {
+constexpr std::array<std::string_view, 2> k_deepseek_layer_prefixes = {
     "language_model.model.layers.",
-    "model.layers.",
-    "blk.",
     "pack.layers.",
 };
-constexpr std::array<std::string_view, 4> k_deepseek_expert_markers = {
-    "_exps.weight",
-    "_exps.scale",
-    ".mlp.experts.",
-    ".experts.",
-};
-constexpr std::array<std::string_view, 4> k_deepseek_host_table_markers = {
+constexpr std::array<std::string_view, 3> k_deepseek_host_table_markers = {
     "engram_embd",
     "engram_table",
     "engram.table",
-    "per_layer_token_embd",
 };
 
 constexpr TensorNamingSchema k_deepseek_schema{
@@ -544,7 +524,6 @@ constexpr TensorNamingSchema k_deepseek_schema{
     .vision_prefixes = k_deepseek_vision_prefixes,
     .drafter_prefixes = k_deepseek_drafter_prefixes,
     .layer_prefixes = k_deepseek_layer_prefixes,
-    .expert_markers = k_deepseek_expert_markers,
     .host_table_markers = k_deepseek_host_table_markers,
     .auto_discover_mmproj = true,
 };

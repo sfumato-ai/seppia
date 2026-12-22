@@ -27,7 +27,7 @@ std::unordered_set<std::string> g_active_temps;
 
 class ActiveTempGuard {
   public:
-    explicit ActiveTempGuard(const std::filesystem::path& p) : key_(os::path_utf8(p)) {
+    explicit ActiveTempGuard(const std::filesystem::path& p) : key_(os::path_utf8(p.filename())) {
         std::lock_guard lock(g_active_temps_mu);
         g_active_temps.insert(key_);
     }
@@ -81,7 +81,7 @@ void sweep_stale_temps(const std::filesystem::path& dir) noexcept {
         if (name.find(".qcache.tmp.") == std::string::npos) continue;
         {
             std::lock_guard lock(g_active_temps_mu);
-            if (g_active_temps.contains(os::path_utf8(p))) continue;
+            if (g_active_temps.contains(name)) continue;
         }
         std::error_code rm_ec;
         std::filesystem::remove(p, rm_ec);
@@ -171,42 +171,25 @@ void configure(Config cfg) {
 uint64_t fingerprint(const std::filesystem::path& model_path,
                      std::span<const std::filesystem::path> extra_weights) {
     namespace fs = std::filesystem;
-    fs::path normalized = model_path;
-    try {
-        if (!model_path.empty()) {
-            normalized = checkpoint::resolve_model_path(model_path);
-        }
-    } catch (...) {
-    }
+    const fs::path normalized = checkpoint::try_resolve_model_path(model_path);
     std::error_code ec;
     const fs::path canonical = fs::weakly_canonical(normalized, ec);
     const fs::path& base = ec ? normalized : canonical;
     uint64_t h = math::fnv1a64(os::path_utf8(base.filename()));
 
-    const checkpoint::FingerprintSources src = checkpoint::collect_fingerprint_sources(normalized);
-    h = math::hash_combine(h, static_cast<uint64_t>(src.files.size()));
-    for (const fs::path& f : src.files) {
-        h = hash_file_meta(h, f);
-    }
-    for (const auto& pid : src.pack_ids) {
-        h = math::fnv1a64(pid.data(), pid.size(), h);
-    }
-    for (const fs::path& extra : extra_weights) {
-        if (extra.empty()) continue;
-        fs::path norm_extra = extra;
-        try {
-            norm_extra = checkpoint::resolve_model_path(extra);
-        } catch (...) {
+    auto hash_sources = [&](const checkpoint::FingerprintSources& src) {
+        h = math::hash_combine(h, static_cast<uint64_t>(src.files.size()));
+        for (const fs::path& f : src.files) {
+            h = hash_file_meta(h, f);
         }
-        const checkpoint::FingerprintSources esrc =
-            checkpoint::collect_fingerprint_sources(norm_extra);
-        h = math::hash_combine(h, static_cast<uint64_t>(esrc.files.size()));
-        for (const fs::path& ef : esrc.files) {
-            h = hash_file_meta(h, ef);
-        }
-        for (const auto& pid : esrc.pack_ids) {
+        for (const auto& pid : src.pack_ids) {
             h = math::fnv1a64(pid.data(), pid.size(), h);
         }
+    };
+    hash_sources(checkpoint::collect_fingerprint_sources(normalized));
+    for (const fs::path& extra : extra_weights) {
+        if (extra.empty()) continue;
+        hash_sources(checkpoint::collect_fingerprint_sources(checkpoint::try_resolve_model_path(extra)));
     }
     return h;
 }

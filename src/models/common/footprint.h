@@ -191,6 +191,75 @@ struct TensorNamingSchema {
 static_assert(std::is_trivially_copyable_v<TensorNamingSchema>);
 static_assert(!std::is_polymorphic_v<TensorNamingSchema>);
 
+inline constexpr std::array<std::string_view, 7> k_default_embed_stems = {
+    "token_embd",
+    "tok_embeddings",
+    "model.embed_tokens",
+    "embed_tokens",
+    "model.language_model.embed_tokens",
+    "language_model.tok_embeddings",
+    "language_model.embed_tokens",
+};
+inline constexpr std::array<std::string_view, 6> k_default_head_stems = {
+    "output",
+    "lm_head",
+    "model.lm_head",
+    "model.language_model.lm_head",
+    "language_model.output",
+    "language_model.lm_head",
+};
+inline constexpr std::array<std::string_view, 14> k_default_vision_prefixes = {
+    "model.visual.",
+    "visual.",
+    "model.vision_tower.",
+    "model.vision_adapter.",
+    "model.vision_projection.",
+    "vision_tower.",
+    "vision_encoder.",
+    "vision_language_adapter.",
+    "vision_language_projection.",
+    "patch_merger.",
+    "pre_mm_projector_norm.",
+    "v.",
+    "mm.",
+    "model.vision_projection",
+};
+inline constexpr std::array<std::string_view, 4> k_default_drafter_prefixes = {
+    "mtp.",
+    "model.mtp.",
+    "language_model.mtp.",
+    "mtp_",
+};
+inline constexpr std::array<std::string_view, 4> k_default_layer_prefixes = {
+    "blk.",
+    "model.layers.",
+    "model.language_model.layers.",
+    "layers.",
+};
+inline constexpr std::array<std::string_view, 4> k_default_expert_markers = {
+    "_exps.weight",
+    "_exps.scale",
+    ".mlp.experts.",
+    ".experts.",
+};
+inline constexpr std::array<std::string_view, 2> k_default_host_table_markers = {
+    "per_layer_token_embd",
+    ".ple_embedding.",
+};
+
+constexpr TensorNamingSchema standard_tensor_schema(bool auto_discover_mmproj = false) noexcept {
+    return TensorNamingSchema{
+        .embed_stems = k_default_embed_stems,
+        .head_stems = k_default_head_stems,
+        .vision_prefixes = k_default_vision_prefixes,
+        .drafter_prefixes = k_default_drafter_prefixes,
+        .layer_prefixes = k_default_layer_prefixes,
+        .expert_markers = k_default_expert_markers,
+        .host_table_markers = k_default_host_table_markers,
+        .auto_discover_mmproj = auto_discover_mmproj,
+    };
+}
+
 inline std::size_t storage_tensor_bytes(const checkpoint::TensorInfo& ti,
                                         weights::DenseFormat dense_fmt) noexcept {
     std::size_t b = ti.bytes;
@@ -249,34 +318,21 @@ inline bool span_has_substr(std::span<const std::string_view> list,
 inline bool is_embed_tensor_name(std::string_view name,
                                  const TensorNamingSchema& schema = {}) noexcept {
     const std::string_view stem = strip_tensor_weight_suffix(name);
-    if (stem.empty()) return false;
-    if (span_contains_exact(schema.embed_stems, stem)) return true;
-    return stem == "token_embd" || stem == "tok_embeddings" || stem == "model.embed_tokens" ||
-           stem == "embed_tokens" || stem == "model.language_model.embed_tokens" ||
-           stem == "language_model.tok_embeddings" || stem == "language_model.embed_tokens";
+    return !stem.empty() && (span_contains_exact(schema.embed_stems, stem) ||
+                             span_contains_exact(k_default_embed_stems, stem));
 }
 
 inline bool is_head_tensor_name(std::string_view name,
                                 const TensorNamingSchema& schema = {}) noexcept {
     const std::string_view stem = strip_tensor_weight_suffix(name);
-    if (stem.empty()) return false;
-    if (span_contains_exact(schema.head_stems, stem)) return true;
-    return stem == "output" || stem == "lm_head" || stem == "model.lm_head" ||
-           stem == "model.language_model.lm_head" || stem == "language_model.output" ||
-           stem == "language_model.lm_head";
+    return !stem.empty() && (span_contains_exact(schema.head_stems, stem) ||
+                             span_contains_exact(k_default_head_stems, stem));
 }
 
 inline bool is_vision_tensor_name(std::string_view name,
                                   const TensorNamingSchema& schema = {}) noexcept {
-    if (span_has_prefix(schema.vision_prefixes, name)) return true;
-    return name.starts_with("model.visual.") || name.starts_with("visual.") ||
-           name.starts_with("model.vision_tower.") || name.starts_with("model.vision_adapter.") ||
-           name.starts_with("model.vision_projection.") || name == "model.vision_projection" ||
-           name.starts_with("vision_tower.") || name.starts_with("vision_encoder.") ||
-           name.starts_with("vision_language_adapter.") ||
-           name.starts_with("vision_language_projection.") || name.starts_with("patch_merger.") ||
-           name.starts_with("pre_mm_projector_norm.") || name.starts_with("v.") ||
-           name.starts_with("mm.");
+    return span_has_prefix(schema.vision_prefixes, name) ||
+           span_has_prefix(k_default_vision_prefixes, name);
 }
 
 template <typename Pred>
@@ -296,16 +352,14 @@ inline bool bundle_has_vision_tensors(const std::filesystem::path& path, Pred pr
 
 inline bool is_drafter_tensor_name(std::string_view name,
                                    const TensorNamingSchema& schema = {}) noexcept {
-    if (span_has_prefix(schema.drafter_prefixes, name)) return true;
-    return name.starts_with("mtp.") || name.starts_with("model.mtp.") ||
-           name.starts_with("language_model.mtp.") || name.starts_with("mtp_");
+    return span_has_prefix(schema.drafter_prefixes, name) ||
+           span_has_prefix(k_default_drafter_prefixes, name);
 }
 
 inline bool is_host_table_tensor_name(std::string_view name,
                                       const TensorNamingSchema& schema = {}) noexcept {
-    if (span_has_substr(schema.host_table_markers, name)) return true;
-    return name.find("per_layer_token_embd") != std::string_view::npos ||
-           name.find(".ple_embedding.") != std::string_view::npos;
+    return span_has_substr(schema.host_table_markers, name) ||
+           span_has_substr(k_default_host_table_markers, name);
 }
 
 inline int parse_layer_index_with_prefix(std::string_view name, std::string_view pfx) noexcept {
@@ -327,13 +381,7 @@ inline int parse_layer_index(std::string_view name,
     for (const std::string_view pfx : schema.layer_prefixes) {
         if (const int idx = parse_layer_index_with_prefix(name, pfx); idx >= 0) return idx;
     }
-    constexpr std::string_view k_prefixes[] = {
-        "blk.",
-        "model.layers.",
-        "model.language_model.layers.",
-        "layers.",
-    };
-    for (const std::string_view pfx : k_prefixes) {
+    for (const std::string_view pfx : k_default_layer_prefixes) {
         if (const int idx = parse_layer_index_with_prefix(name, pfx); idx >= 0) return idx;
     }
     return -1;
@@ -346,11 +394,8 @@ inline bool is_embedded_mtp_layer_tensor(std::string_view name, int num_layers) 
 
 inline bool is_moe_expert_tensor_name(std::string_view name,
                                       const TensorNamingSchema& schema = {}) noexcept {
-    if (span_has_substr(schema.expert_markers, name)) return true;
-    return name.find("_exps.weight") != std::string_view::npos ||
-           name.find("_exps.scale") != std::string_view::npos ||
-           name.find(".mlp.experts.") != std::string_view::npos ||
-           name.find(".experts.") != std::string_view::npos;
+    return span_has_substr(schema.expert_markers, name) ||
+           span_has_substr(k_default_expert_markers, name);
 }
 
 inline bool is_moe_aux_meta_tensor(std::string_view name) noexcept {
@@ -638,8 +683,8 @@ inline gpu::ModelFootprint probe_standard_footprint(
     if (eff_vision_path.has_value() && !eff_vision_path->empty() && fp.vision_bytes == 0) {
         std::error_code ec;
         if (std::filesystem::is_regular_file(*eff_vision_path, ec) && !ec) {
-            fp.vision_bytes =
-                static_cast<std::size_t>(std::filesystem::file_size(*eff_vision_path, ec));
+            const auto sz = std::filesystem::file_size(*eff_vision_path, ec);
+            if (!ec) fp.vision_bytes = static_cast<std::size_t>(sz);
         }
     }
     if (fp.vision_bytes > 0) {

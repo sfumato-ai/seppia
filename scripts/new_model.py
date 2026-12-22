@@ -156,46 +156,9 @@ def _probe_cpp(spec: ScaffoldSpec) -> str:
     requires_mtp = "true" if spec.drafter in ("mtp", "dspark") else "false"
     vision_resident = "true" if spec.vision else "false"
     auto_mmproj = "true" if spec.vision else "false"
-    expert_field = (
-        "    .expert_markers = k_expert_markers,\n"
-        if spec.is_moe
-        else ""
-    )
-    expert_arr = (
-        'constexpr std::array<std::string_view, 4> k_expert_markers = {\n'
-        '    "_exps.weight",\n'
-        '    "_exps.scale",\n'
-        '    ".mlp.experts.",\n'
-        '    ".experts.",\n'
-        "};\n\n"
-        if spec.is_moe
-        else ""
-    )
     body = (
         "namespace {\n\n"
-        'constexpr std::array<std::string_view, 3> k_embed_stems = {\n'
-        '    "token_embd",\n'
-        '    "model.embed_tokens",\n'
-        '    "model.language_model.embed_tokens",\n'
-        "};\n"
-        'constexpr std::array<std::string_view, 3> k_head_stems = {\n'
-        '    "output",\n'
-        '    "lm_head",\n'
-        '    "model.lm_head",\n'
-        "};\n"
-        'constexpr std::array<std::string_view, 3> k_layer_prefixes = {\n'
-        '    "blk.",\n'
-        '    "model.layers.",\n'
-        '    "model.language_model.layers.",\n'
-        "};\n\n"
-        f"{expert_arr}"
-        "constexpr TensorNamingSchema k_schema{\n"
-        "    .embed_stems = k_embed_stems,\n"
-        "    .head_stems = k_head_stems,\n"
-        "    .layer_prefixes = k_layer_prefixes,\n"
-        f"{expert_field}"
-        f"    .auto_discover_mmproj = {auto_mmproj},\n"
-        "};\n\n"
+        f"constexpr TensorNamingSchema k_schema = standard_tensor_schema({auto_mmproj});\n\n"
         "bool matches_arch(std::string_view lower_arch) noexcept {\n"
         f'    return lower_arch.find("{f}") != std::string_view::npos;\n'
         "}\n\n"
@@ -249,7 +212,7 @@ def _probe_cpp(spec: ScaffoldSpec) -> str:
                 f"models/{f}/arch.h",
                 f"models/{f}/prompt.h",
             ],
-            ["array", "string_view"],
+            ["string_view"],
             f,
             body,
         )

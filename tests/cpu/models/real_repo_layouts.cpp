@@ -6,6 +6,7 @@
 #include "models/common/qcache.h"
 #include "models/common/registry.h"
 #include "models/common/vision/probe.h"
+#include "plan_fixtures.h"
 #include "test_support.h"
 #include "text/chat.h"
 #include "text/tokenizer.h"
@@ -87,24 +88,8 @@ void write_mmproj_gguf(const fs::path& path, uint32_t out_hidden) {
 }
 
 cli::PlanHardware make_dummy_hw() {
-    gpu::DeviceSnapshot dev{};
-    dev.device_id = 0;
-    dev.total_vram_bytes = std::size_t{24} << 30;
-    dev.cuda_free_bytes = std::size_t{22} << 30;
-    dev.is_blas_prewarmed = true;
-    dev.facts.cc_major = 8;
-    dev.facts.cc_minor = 9;
-    dev.facts.sms = 128;
-    dev.facts.vram_bytes = dev.total_vram_bytes;
-    dev.facts.mem_bw_gbps = 1008;
-    dev.facts.has_fp8 = true;
-
-    gpu::HostSnapshot host{};
-    host.mem.total_bytes = std::size_t{64} << 30;
-    host.mem.available_bytes = std::size_t{48} << 30;
-    host.mem.commit_available_bytes = std::size_t{48} << 30;
-    host.pin_limit_bytes = std::size_t{32} << 30;
-    return cli::PlanHardware{{dev}, host, true};
+    return cli::PlanHardware{{test_fixtures::make_gpu_by_vram(24)}, test_fixtures::make_host(),
+                             true};
 }
 
 void test_repo_layouts_sidecars_and_cwd_relative() {
@@ -123,12 +108,12 @@ void test_repo_layouts_sidecars_and_cwd_relative() {
 
         const fs::path resolved = checkpoint::resolve_model_path(repo);
         SEPPIA_TEST_EQ(resolved.filename().string(), std::string("Qwen3.5-Q4_K_M.gguf"));
-        SEPPIA_TEST_CHECK(checkpoint::is_sidecar_gguf("Qwen3.5-mmproj-BF16.gguf"));
-        SEPPIA_TEST_CHECK(checkpoint::is_sidecar_gguf("Qwen3.5-mtp.gguf"));
-        SEPPIA_TEST_CHECK(checkpoint::is_sidecar_gguf("dflash-BF16.gguf"));
-        SEPPIA_TEST_CHECK(checkpoint::is_sidecar_gguf("dspark-F16.gguf"));
-        SEPPIA_TEST_CHECK(checkpoint::is_sidecar_gguf("ple-Q8_0.gguf"));
-        SEPPIA_TEST_CHECK(!checkpoint::is_sidecar_gguf("Qwen3.5-Q4_K_M.gguf"));
+        SEPPIA_TEST_CHECK(checkpoint::is_sidecar_gguf("qwen3.5-mmproj-bf16.gguf"));
+        SEPPIA_TEST_CHECK(checkpoint::is_sidecar_gguf("qwen3.5-mtp.gguf"));
+        SEPPIA_TEST_CHECK(checkpoint::is_sidecar_gguf("dflash-bf16.gguf"));
+        SEPPIA_TEST_CHECK(checkpoint::is_sidecar_gguf("dspark-f16.gguf"));
+        SEPPIA_TEST_CHECK(checkpoint::is_sidecar_gguf("ple-q8_0.gguf"));
+        SEPPIA_TEST_CHECK(!checkpoint::is_sidecar_gguf("qwen3.5-q4_k_m.gguf"));
     }
 
     {
@@ -357,6 +342,10 @@ void test_hf_hub_traversal_and_aborted_snapshot_fallback() {
 
     const fs::path ok = checkpoint::resolve_model_path("acme/demo");
     SEPPIA_TEST_EQ(ok, good_snap / "demo-Q4_K_M.gguf");
+
+    test::write_text_file(repo_dir / "refs" / "main", "fedcba9876543210fedcba9876543210fedcba98\n");
+    const fs::path ok_after_aborted_ref = checkpoint::resolve_model_path("acme/demo");
+    SEPPIA_TEST_EQ(ok_after_aborted_ref, good_snap / "demo-Q4_K_M.gguf");
 
     test::write_text_file(repo_dir / "refs" / "evil", "../../outside");
     SEPPIA_TEST_THROWS((void)checkpoint::resolve_model_path("acme/demo@evil"), std::runtime_error);

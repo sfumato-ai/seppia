@@ -50,7 +50,6 @@ constexpr std::int32_t k_gguf_token_control = 3;
 constexpr std::int32_t k_gguf_token_user_defined = 4;
 constexpr std::int32_t k_gguf_token_unused = 5;
 constexpr std::int32_t k_max_vocab_id = 16 * 1024 * 1024;
-constexpr std::int32_t k_max_tiktoken_id = k_max_vocab_id;
 constexpr std::uint64_t k_vacant_key = 1ULL;
 constexpr std::uint16_t k_empty_bucket = 0xFFFFu;
 constexpr std::uint64_t k_safe_mask = 1ULL << 30U;
@@ -984,7 +983,7 @@ std::int32_t parse_nonneg_id(std::string_view src, const char* err) {
     for (char ch : src) {
         if (ch < '0' || ch > '9') throw std::invalid_argument(err);
         v = v * 10 + (ch - '0');
-        if (v > k_max_tiktoken_id) throw std::invalid_argument(err);
+        if (v > k_max_vocab_id) throw std::invalid_argument(err);
     }
     return static_cast<std::int32_t>(v);
 }
@@ -1656,11 +1655,6 @@ std::optional<std::string> parse_json_token_str(const Json& j, std::string_view 
     return std::nullopt;
 }
 
-}  // namespace
-
-Tokenizer::Tokenizer(std::shared_ptr<const Impl> impl) noexcept : impl_(std::move(impl)) {}
-Tokenizer::~Tokenizer() = default;
-
 std::int32_t parse_checked_json_token_id(const Json& val, std::string_view context) {
     if (!val.is_number_integer()) {
         throw std::invalid_argument(std::string(context) + ": token id must be an integer");
@@ -1673,19 +1667,14 @@ std::int32_t parse_checked_json_token_id(const Json& val, std::string_view conte
     return static_cast<std::int32_t>(raw);
 }
 
+}  // namespace
+
+Tokenizer::Tokenizer(std::shared_ptr<const Impl> impl) noexcept : impl_(std::move(impl)) {}
+Tokenizer::~Tokenizer() = default;
+
 Tokenizer Tokenizer::load(const std::filesystem::path& model_path) {
     const std::filesystem::path resolved = checkpoint::resolve_model_path(model_path);
-    if (auto pg = checkpoint::open_primary_gguf(resolved)) {
-        if (pg->kv_string_array("tokenizer.ggml.tokens") != nullptr) {
-            return from_gguf(*pg);
-        }
-        if (!checkpoint::read_optional_meta_text(resolved, "tokenizer.json").has_value() &&
-            !checkpoint::read_optional_meta_text(resolved, "tekken.json").has_value() &&
-            !checkpoint::read_optional_meta_text(resolved, "tiktoken.model").has_value()) {
-            return from_gguf(*pg);
-        }
-    }
-    Tokenizer tok = [&]() {
+    auto try_load_sidecar = [&]() -> std::optional<Tokenizer> {
         if (const auto tok_json = checkpoint::read_optional_meta_text(resolved, "tokenizer.json")) {
             return from_json(*tok_json);
         }
@@ -1697,10 +1686,27 @@ Tokenizer Tokenizer::load(const std::filesystem::path& model_path) {
                 checkpoint::read_optional_meta_text(resolved, "tokenizer_config.json").value_or("");
             return from_tiktoken(*tiktoken, cfg);
         }
-        const std::filesystem::path dir =
-            std::filesystem::is_directory(resolved) ? resolved : resolved.parent_path();
-        return from_json(os::read_text(dir / "tokenizer.json"));
-    }();
+        return std::nullopt;
+    };
+
+    std::optional<Tokenizer> loaded;
+    if (auto pg = checkpoint::open_primary_gguf(resolved)) {
+        if (pg->kv_string_array("tokenizer.ggml.tokens") != nullptr) {
+            return from_gguf(*pg);
+        }
+        loaded = try_load_sidecar();
+        if (!loaded.has_value()) {
+            return from_gguf(*pg);
+        }
+    } else {
+        loaded = try_load_sidecar();
+    }
+    Tokenizer tok = loaded.has_value()
+                        ? std::move(*loaded)
+                        : from_json(os::read_text((std::filesystem::is_directory(resolved)
+                                                       ? resolved
+                                                       : resolved.parent_path()) /
+                                                  "tokenizer.json"));
     auto* mut = const_cast<Impl*>(tok.impl_.get());
     if (mut == nullptr) return tok;
 
@@ -1772,7 +1778,7 @@ Tokenizer Tokenizer::from_tekken(std::string_view tekken_json) {
     }
     const Json& cfg = root["config"];
     const std::int32_t num_special = cfg.value("default_num_special_tokens", 1000);
-    if (num_special < 0 || num_special > k_max_tiktoken_id) {
+    if (num_special < 0 || num_special > k_max_vocab_id) {
         throw std::invalid_argument("tekken.json: invalid default_num_special_tokens");
     }
     const Json& vocab = root["vocab"];
@@ -1781,7 +1787,7 @@ Tokenizer Tokenizer::from_tekken(std::string_view tekken_json) {
     std::int32_t max_id = num_special - 1;
     if (cfg.contains("num_vocab_tokens") && cfg["num_vocab_tokens"].is_number_integer()) {
         const auto nvt = cfg["num_vocab_tokens"].get<std::int64_t>();
-        if (nvt <= 0 || nvt > k_max_tiktoken_id) {
+        if (nvt <= 0 || nvt > k_max_vocab_id) {
             throw std::invalid_argument("tekken.json: invalid num_vocab_tokens");
         }
         max_id = std::max(max_id, static_cast<std::int32_t>(nvt - 1));
@@ -1795,7 +1801,7 @@ Tokenizer Tokenizer::from_tekken(std::string_view tekken_json) {
             throw std::invalid_argument("tekken.json: malformed vocab entry");
         }
         const auto rank = item["rank"].get<std::int64_t>();
-        if (rank < 0 || rank > k_max_tiktoken_id - num_special) {
+        if (rank < 0 || rank > k_max_vocab_id - num_special) {
             throw std::invalid_argument("tekken.json: invalid vocab rank");
         }
         const auto id = static_cast<std::int32_t>(rank + num_special);

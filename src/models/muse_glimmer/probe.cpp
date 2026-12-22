@@ -12,7 +12,6 @@
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
-#include <array>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -124,37 +123,7 @@ ArchParams arch_from_model_config(const ModelConfig& cfg) {
     return arch;
 }
 
-constexpr std::array<std::string_view, 3> k_muse_glimmer_embed_stems = {
-    "token_embd",
-    "model.embed_tokens",
-    "model.language_model.embed_tokens",
-};
-constexpr std::array<std::string_view, 2> k_muse_glimmer_head_stems = {
-    "output",
-    "lm_head",
-};
-constexpr std::array<std::string_view, 7> k_muse_glimmer_vision_prefixes = {
-    "model.vision_tower.",
-    "model.vision_adapter.",
-    "model.vision_projection.",
-    "model.vision_projection",
-    "vision_tower.",
-    "v.",
-    "mm.",
-};
-constexpr std::array<std::string_view, 3> k_muse_glimmer_layer_prefixes = {
-    "blk.",
-    "model.layers.",
-    "model.language_model.layers.",
-};
-
-constexpr TensorNamingSchema k_muse_glimmer_schema{
-    .embed_stems = k_muse_glimmer_embed_stems,
-    .head_stems = k_muse_glimmer_head_stems,
-    .vision_prefixes = k_muse_glimmer_vision_prefixes,
-    .layer_prefixes = k_muse_glimmer_layer_prefixes,
-    .auto_discover_mmproj = true,
-};
+constexpr TensorNamingSchema k_muse_glimmer_schema = standard_tensor_schema(true);
 
 gpu::ModelFootprint compute_footprint(const FootprintProbeInput& in) {
     ArchParams arch{};

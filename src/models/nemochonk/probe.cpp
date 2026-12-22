@@ -84,42 +84,15 @@ MtpNormStrategy parse_mtp_norm_strategy(std::string_view s) {
     throw std::invalid_argument("nemochonk: invalid mtp.norm_strategy '" + std::string(s) + "'");
 }
 
-constexpr std::array<std::string_view, 3> k_nemochonk_embed_stems = {
+constexpr std::array<std::string_view, 1> k_nemochonk_embed_stems = {
     "mm_embeddings.tok_embeddings",
-    "tok_embeddings",
-    "token_embd",
 };
-constexpr std::array<std::string_view, 1> k_nemochonk_head_stems = {
-    "output",
-};
-constexpr std::array<std::string_view, 12> k_nemochonk_vision_prefixes = {
+constexpr std::array<std::string_view, 5> k_nemochonk_vision_prefixes = {
     "mm_embeddings.vision_encoder.",
     "mm_embeddings.patch_merger.",
     "mm_embeddings.pre_mm_projector_norm.",
     "mm_embeddings.vision_language_adapter.",
     "mm_embeddings.vision_language_projection.",
-    "vision_encoder.",
-    "patch_merger.",
-    "pre_mm_projector_norm.",
-    "vision_language_adapter.",
-    "vision_language_projection.",
-    "v.",
-    "mm.",
-};
-constexpr std::array<std::string_view, 4> k_nemochonk_drafter_prefixes = {
-    "mtp.",
-    "mtp_",
-    "language_model.mtp.",
-    "model.mtp.",
-};
-constexpr std::array<std::string_view, 2> k_nemochonk_layer_prefixes = {
-    "blk.",
-    "layers.",
-};
-constexpr std::array<std::string_view, 3> k_nemochonk_expert_markers = {
-    "_exps.weight",
-    "_exps.scale",
-    ".experts.",
 };
 
 bool bundle_has_mtp_keys(const checkpoint::Bundle& bundle, int trunk_blocks) noexcept {
@@ -195,8 +168,11 @@ gpu::ModelFootprint probe_nemochonk_footprint(const FootprintProbeInput& in) {
 
     const bool is_safetensors_ckpt = [&]() {
         if (in.model_path.empty()) return false;
+        const std::filesystem::path resolved = checkpoint::try_resolve_model_path(in.model_path);
+        std::error_code ec;
+        if (!std::filesystem::exists(resolved, ec) || ec) return false;
+        if (checkpoint::is_gguf_file(resolved)) return false;
         try {
-            const std::filesystem::path resolved = checkpoint::resolve_model_path(in.model_path);
             return !checkpoint::open_primary_gguf(resolved);
         } catch (...) {
             return false;
@@ -217,13 +193,9 @@ gpu::ModelFootprint probe_nemochonk_footprint(const FootprintProbeInput& in) {
         probe_in.profile.precision.dense = weights::DenseFormat::bf16;
     }
 
-    TensorNamingSchema schema{
+    const TensorNamingSchema schema{
         .embed_stems = k_nemochonk_embed_stems,
-        .head_stems = k_nemochonk_head_stems,
         .vision_prefixes = k_nemochonk_vision_prefixes,
-        .drafter_prefixes = k_nemochonk_drafter_prefixes,
-        .layer_prefixes = k_nemochonk_layer_prefixes,
-        .expert_markers = k_nemochonk_expert_markers,
         .safetensors_sublayer_to_layer = arch.schedule.sublayer_to_block,
         .auto_discover_mmproj = true,
     };

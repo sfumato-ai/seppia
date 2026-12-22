@@ -467,11 +467,7 @@ bool has_vision_weights(const std::filesystem::path& path) {
 
 std::optional<std::filesystem::path> find_vision_weights(const std::filesystem::path& model_path) {
     if (model_path.empty()) return std::nullopt;
-    std::filesystem::path resolved = model_path;
-    try {
-        resolved = checkpoint::resolve_model_path(model_path);
-    } catch (...) {
-    }
+    const std::filesystem::path resolved = checkpoint::try_resolve_model_path(model_path);
     if (has_vision_weights(resolved)) return resolved;
     for (const auto& cand :
          checkpoint::discover_sidecar_ggufs(resolved, &checkpoint::is_mmproj_gguf, true)) {

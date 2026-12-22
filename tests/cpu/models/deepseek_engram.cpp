@@ -328,62 +328,39 @@ void test_engram_corrupt_bundle_and_noexcept_guards() {
                            std::runtime_error);
     }
 
-    {
-        const fs::path bad_cv = tmp.child("bad_compressed_vocab.gguf");
+    auto write_engram_meta_gguf = [&](const fs::path& path, std::span<const int32_t> tmap,
+                                      std::optional<uint32_t> compressed_vocab) {
         const std::array<uint64_t, 4> offs = {0u, 11u, 22u, 33u};
         const std::array<uint64_t, 4> vocs = {11u, 11u, 11u, 11u};
-        const std::array<int32_t, 2> ok_tmap = {0, 1};
         test::GgufWriter w;
-        w.header(0, 7);
-        w.kv_str("general.architecture", "deepseek41");
-        w.kv_u32("deepseek41.ple.ngram_size", 3u);
-        w.kv_u32("deepseek41.ple.heads_per_ngram", 2u);
-        w.kv_u64_array("deepseek41.ple.head_offsets", offs);
-        w.kv_u64_array("deepseek41.ple.head_vocab_sizes", vocs);
-        w.kv_i32_array("deepseek41.engram.token_map", ok_tmap);
-        w.kv_u32("deepseek41.engram.compressed_vocab_size",
-                 static_cast<uint32_t>(std::numeric_limits<int32_t>::max()));
-        w.emit_tensors(32);
-        w.write_to(bad_cv);
-        const checkpoint::Bundle bundle(bad_cv);
-        SEPPIA_TEST_THROWS((void)EngramParams::from_bundle(cfg, bundle), std::runtime_error);
-    }
-
-    {
-        const fs::path bad_tm = tmp.child("bad_token_map.gguf");
-        const std::array<uint64_t, 4> offs = {0u, 11u, 22u, 33u};
-        const std::array<uint64_t, 4> vocs = {11u, 11u, 11u, 11u};
-        const std::array<int32_t, 2> tmap = {0, std::numeric_limits<int32_t>::max()};
-        test::GgufWriter w;
-        w.header(0, 6);
+        w.header(0, compressed_vocab.has_value() ? 7u : 6u);
         w.kv_str("general.architecture", "deepseek41");
         w.kv_u32("deepseek41.ple.ngram_size", 3u);
         w.kv_u32("deepseek41.ple.heads_per_ngram", 2u);
         w.kv_u64_array("deepseek41.ple.head_offsets", offs);
         w.kv_u64_array("deepseek41.ple.head_vocab_sizes", vocs);
         w.kv_i32_array("deepseek41.engram.token_map", tmap);
+        if (compressed_vocab.has_value()) {
+            w.kv_u32("deepseek41.engram.compressed_vocab_size", *compressed_vocab);
+        }
         w.emit_tensors(32);
-        w.write_to(bad_tm);
-        const checkpoint::Bundle bundle(bad_tm);
-        SEPPIA_TEST_THROWS((void)EngramParams::from_bundle(cfg, bundle), std::runtime_error);
-    }
+        w.write_to(path);
+    };
 
-    {
-        const fs::path neg_tm = tmp.child("neg_token_map.gguf");
-        const std::array<uint64_t, 4> offs = {0u, 11u, 22u, 33u};
-        const std::array<uint64_t, 4> vocs = {11u, 11u, 11u, 11u};
-        const std::array<int32_t, 2> tmap = {0, -1};
-        test::GgufWriter w;
-        w.header(0, 6);
-        w.kv_str("general.architecture", "deepseek41");
-        w.kv_u32("deepseek41.ple.ngram_size", 3u);
-        w.kv_u32("deepseek41.ple.heads_per_ngram", 2u);
-        w.kv_u64_array("deepseek41.ple.head_offsets", offs);
-        w.kv_u64_array("deepseek41.ple.head_vocab_sizes", vocs);
-        w.kv_i32_array("deepseek41.engram.token_map", tmap);
-        w.emit_tensors(32);
-        w.write_to(neg_tm);
-        const checkpoint::Bundle bundle(neg_tm);
+    const std::array<int32_t, 2> ok_tmap = {0, 1};
+    const std::array<int32_t, 2> max_tmap = {0, std::numeric_limits<int32_t>::max()};
+    const std::array<int32_t, 2> neg_tmap = {0, -1};
+    const std::array<std::tuple<const char*, std::span<const int32_t>, std::optional<uint32_t>>, 3>
+        bad_meta_cases{{
+            {"bad_compressed_vocab.gguf", ok_tmap,
+             static_cast<uint32_t>(std::numeric_limits<int32_t>::max())},
+            {"bad_token_map.gguf", max_tmap, std::nullopt},
+            {"neg_token_map.gguf", neg_tmap, std::nullopt},
+        }};
+    for (const auto& [fname, tmap, cv] : bad_meta_cases) {
+        const fs::path p = tmp.child(fname);
+        write_engram_meta_gguf(p, tmap, cv);
+        const checkpoint::Bundle bundle(p);
         SEPPIA_TEST_THROWS((void)EngramParams::from_bundle(cfg, bundle), std::runtime_error);
     }
 }
