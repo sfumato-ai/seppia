@@ -2214,6 +2214,8 @@ void test_489_qwen4_and_qwen35_probe_vs_finalize_reserve_vs_pool_ssot() {
 
                             const std::size_t probe_ceiling =
                                 mp.cards[0].scratch_and_graph_bytes + fp.pruned_unembed_bytes +
+                                vram::sat_sub(mp.cards[0].estimated_free_vram_bytes,
+                                              mp.cards[0].vram_floor_bytes) +
                                 64 * k_mib;
                             SEPPIA_TEST_CHECK(finalize_res <= probe_ceiling);
 

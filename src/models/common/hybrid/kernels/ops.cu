@@ -703,12 +703,17 @@ compact_rows_u16_kernel(uint16_t* __restrict__ buf, int row_elems,
     if (n <= 1) return;
     const int c = static_cast<int>(blockIdx.x) * k_threads + static_cast<int>(threadIdx.x);
     if (c >= row_elems) return;
-    const std::size_t stride = static_cast<std::size_t>(row_elems);
+    const uint64_t stride = static_cast<uint64_t>(static_cast<uint32_t>(row_elems));
+    const uint64_t col = static_cast<uint64_t>(static_cast<uint32_t>(c));
+    // #pragma unroll 1 prevents sm_120 ptxas 4x-unroll speculative indexed stores past row n-1.
+#pragma unroll 1
     for (int i = 1; i < n; ++i) {
         const int src = static_cast<int>(commit_dev->path[i]);
         if (src != i) {
-            buf[static_cast<std::size_t>(i) * stride + c] =
-                buf[static_cast<std::size_t>(src) * stride + c];
+            const uint64_t dst_off = static_cast<uint64_t>(static_cast<uint32_t>(i)) * stride + col;
+            const uint64_t src_off =
+                static_cast<uint64_t>(static_cast<uint32_t>(src)) * stride + col;
+            buf[dst_off] = buf[src_off];
         }
     }
 }
@@ -722,12 +727,17 @@ compact_batch_rows_u16_kernel(uint16_t* const* __restrict__ bufs_dev, int row_el
     if (c >= row_elems) return;
     uint16_t* const buf = bufs_dev[blockIdx.y];
     if (buf == nullptr) return;
-    const std::size_t stride = static_cast<std::size_t>(row_elems);
+    const uint64_t stride = static_cast<uint64_t>(static_cast<uint32_t>(row_elems));
+    const uint64_t col = static_cast<uint64_t>(static_cast<uint32_t>(c));
+    // #pragma unroll 1 prevents sm_120 ptxas 4x-unroll speculative indexed stores past row n-1.
+#pragma unroll 1
     for (int i = 1; i < n; ++i) {
         const int src = static_cast<int>(commit_dev->path[i]);
         if (src != i) {
-            buf[static_cast<std::size_t>(i) * stride + c] =
-                buf[static_cast<std::size_t>(src) * stride + c];
+            const uint64_t dst_off = static_cast<uint64_t>(static_cast<uint32_t>(i)) * stride + col;
+            const uint64_t src_off =
+                static_cast<uint64_t>(static_cast<uint32_t>(src)) * stride + col;
+            buf[dst_off] = buf[src_off];
         }
     }
 }

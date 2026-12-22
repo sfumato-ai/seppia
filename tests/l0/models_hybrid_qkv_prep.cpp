@@ -749,6 +749,56 @@ void test_qsa_qkv_prep_solo_vs_slots_bit_exact(const GpuContext& ctx, Rng& rng) 
     std::printf("PASS qsa_qkv_prep_solo_vs_slots_bit_exact\n");
 }
 
+void test_compact_rows_u16_bounds_and_parity(const GpuContext& ctx) {
+    const std::array<int, 3> widths = {1025, 16384, 33280};
+    const std::array<int, 5> counts = {1, 2, 5, 8, 16};
+    for (int row_elems : widths) {
+        for (int n : counts) {
+            constexpr int k_rows = 16;
+            std::vector<uint16_t> h_init(sz(k_rows, row_elems));
+            for (int r = 0; r < k_rows; ++r) {
+                for (int c = 0; c < row_elems; ++c) {
+                    h_init[sz(r) * sz(row_elems) + sz(c)] =
+                        static_cast<uint16_t>(((r + 1) * 131 + c) & 0xFFFF);
+                }
+            }
+
+            kernels::TreeCommit tc{};
+            tc.count = n;
+            tc.path[0] = 0;
+            for (int i = 1; i < n; ++i) {
+                tc.path[i] = static_cast<int8_t>(std::min(k_rows - 1, i + (i & 1)));
+            }
+            for (int i = n; i < 16; ++i) tc.path[i] = 15;
+
+            std::vector<uint16_t> expected = h_init;
+            for (int i = 1; i < n; ++i) {
+                const int src = static_cast<int>(tc.path[i]);
+                if (src != i) {
+                    std::copy_n(expected.data() + sz(src) * sz(row_elems), sz(row_elems),
+                                expected.data() + sz(i) * sz(row_elems));
+                }
+            }
+
+            DeviceArray<uint16_t> d_buf(h_init);
+            DeviceArray<kernels::TreeCommit> d_tc(std::vector<kernels::TreeCommit>{tc});
+            hops::compact_rows_u16(d_buf.get(), row_elems, d_tc.get(), ctx.stream.get());
+            ctx.sync();
+            SEPPIA_TEST_CHECK(d_buf.download() == expected);
+
+            DeviceArray<uint16_t> d_b0(h_init);
+            DeviceArray<uint16_t> d_b1(h_init);
+            std::vector<uint16_t*> h_ptrs = {d_b0.get(), nullptr, d_b1.get()};
+            DeviceArray<uint16_t*> d_ptrs(h_ptrs);
+            hops::compact_batch_rows_u16(d_ptrs.get(), 3, row_elems, d_tc.get(), ctx.stream.get());
+            ctx.sync();
+            SEPPIA_TEST_CHECK(d_b0.download() == expected);
+            SEPPIA_TEST_CHECK(d_b1.download() == expected);
+        }
+    }
+    std::printf("PASS compact_rows_u16_bounds_and_parity\n");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -766,5 +816,6 @@ int main(int argc, char** argv) {
         test_interleaved_rope_qscale_warp_parity(ctx, rng);
         test_negative_block_table_sentinel(ctx, rng);
         test_qsa_qkv_prep_solo_vs_slots_bit_exact(ctx, rng);
+        test_compact_rows_u16_bounds_and_parity(ctx);
     });
 }

@@ -1095,7 +1095,13 @@ MemoryPlan plan_memory(std::span<const DeviceSnapshot> devices, const HostSnapsh
         vram::sat_add(fp.lora_bytes, req.has_drafter ? fp.drafter_bytes : 0));
     const std::size_t extra_explicit_slots =
         (req.is_max_batch_explicit && req.max_batch_slots > 1)
-            ? static_cast<std::size_t>(req.max_batch_slots - 1) * fp.bytes_per_slot_state
+            ? vram::sat_add(
+                  static_cast<std::size_t>(req.max_batch_slots - 1) * fp.bytes_per_slot_state,
+                  req.has_drafter
+                      ? std::min<std::size_t>(std::size_t{256} << 20,
+                                              static_cast<std::size_t>(req.max_batch_slots - 1) *
+                                                  (std::size_t{128} << 20))
+                      : std::size_t{0})
             : std::size_t{0};
     const std::size_t scratch_and_graph = vram::sat_add(
         vram::sat_add(fp.decode_scratch_bytes, fp.prefill_peak_bytes),
@@ -1530,7 +1536,10 @@ MemoryPlan plan_memory(std::span<const DeviceSnapshot> devices, const HostSnapsh
                       kv_grow_overhead_bytes(fixed_target_kv, upfront_kv_bytes,
                                              kvf.vmm_rounding_bytes))
                 : std::size_t{0};
-        const std::size_t want_headroom = std::max(spill_pool_headroom, extra_explicit_slots);
+        const std::size_t drafter_headroom =
+            req.has_drafter ? (std::size_t{768} << 20) : std::size_t{0};
+        const std::size_t want_headroom = std::max(
+            spill_pool_headroom, vram::sat_add(drafter_headroom, extra_explicit_slots));
         std::vector<CardAllocation> spill_cards = plan.cards;
         std::vector<LayerExpertPlan> spill_layers;
         std::string spill_reject;
@@ -1538,6 +1547,16 @@ MemoryPlan plan_memory(std::span<const DeviceSnapshot> devices, const HostSnapsh
         if (want_headroom > spill_pool_headroom && spill_moe_base > want_headroom) {
             placed = place_spilled_moe(active_devices, spill_budgets,
                                        spill_moe_base - want_headroom, moe_host_cap,
+                                       min_kv_reclaim_bytes, fp, req, eff_spill_mode, spill_layers,
+                                       spill_cards, spill_reject);
+        }
+        if (!placed && extra_explicit_slots > spill_pool_headroom && drafter_headroom > 0 &&
+            spill_moe_base > extra_explicit_slots) {
+            spill_cards = plan.cards;
+            spill_layers.clear();
+            spill_reject.clear();
+            placed = place_spilled_moe(active_devices, spill_budgets,
+                                       spill_moe_base - extra_explicit_slots, moe_host_cap,
                                        min_kv_reclaim_bytes, fp, req, eff_spill_mode, spill_layers,
                                        spill_cards, spill_reject);
         }

@@ -430,12 +430,15 @@ block_gemm_mxfp8_120a_kernel(const BlockGemmArgs g) {
         }
         if (tid >= k_tn && tid < k_tn + k_tm) {
             const int r = tid - k_tn;
-            const int ar = r < m_lim ? (m0 + r) : m0;
-            const uint8_t* sp = g.a_scales +
-                                static_cast<std::size_t>(ar) * static_cast<std::size_t>(sc_cols) +
-                                ks * 4;
-            cp_async4_z_u32(base + C::k_off_a_sc + static_cast<uint32_t>(r * 4), sp,
-                            r < m_lim ? 4 : 0);
+            const uint32_t v =
+                r < m_lim
+                    ? pdl_load_gpu_relaxed_u32(reinterpret_cast<const uint32_t*>(
+                          g.a_scales +
+                          static_cast<std::size_t>(m0 + r) * static_cast<std::size_t>(sc_cols) +
+                          ks * 4))
+                    : 0u;
+            *reinterpret_cast<uint32_t*>(smem + stage_off + C::k_off_a_sc +
+                                         static_cast<uint32_t>(r * 4)) = v;
         }
     };
     auto load_stage = [&](int ks, uint32_t stage_off) {
@@ -445,7 +448,6 @@ block_gemm_mxfp8_120a_kernel(const BlockGemmArgs g) {
 
     if (0 < n_ks) load_w_stage(0, 0u);
     pdl_wait();
-    pdl_trigger();
     if (0 < n_ks) load_a_stage(0, 0u);
     cp_async_commit();
 #pragma unroll
@@ -559,6 +561,7 @@ block_gemm_mxfp8_120a_kernel(const BlockGemmArgs g) {
     store_dense_epilogue<k_tm, C::k_mt, k_epi>(smem, acc, m0, n0, g.m, g.n, tid, warp_m, warp_n,
                                                lane, nullptr, col_scales, 1.0f, g.epi.act_clamp,
                                                g.out_bf16);
+    pdl_trigger();
 }
 
 template <int k_tm, DenseEpilogueKind k_epi>
@@ -646,13 +649,16 @@ block_gemm_nvfp4_120a_kernel(const BlockGemmArgs g) {
         }
         if (tid >= k_tn && tid < k_tn + k_tm) {
             const int r = tid - k_tn;
-            const int ar = r < m_lim ? (m0 + r) : m0;
-            const uint8_t* sp = g.a_scales +
-                                static_cast<std::size_t>(ar) *
-                                    static_cast<std::size_t>(scale_row_bytes) +
-                                ks * 8;
-            cp_async8_z(base + C::k_off_a_sc + static_cast<uint32_t>(r * 8), sp,
-                        r < m_lim ? 8 : 0);
+            const uint64_t v =
+                r < m_lim
+                    ? pdl_load_gpu_relaxed_u64(reinterpret_cast<const uint64_t*>(
+                          g.a_scales +
+                          static_cast<std::size_t>(m0 + r) *
+                              static_cast<std::size_t>(scale_row_bytes) +
+                          ks * 8))
+                    : 0ull;
+            *reinterpret_cast<uint64_t*>(smem + stage_off + C::k_off_a_sc +
+                                         static_cast<uint32_t>(r * 8)) = v;
         }
     };
     auto load_stage = [&](int ks, uint32_t stage_off) {
@@ -662,7 +668,6 @@ block_gemm_nvfp4_120a_kernel(const BlockGemmArgs g) {
 
     if (0 < n_ks) load_w_stage(0, 0u);
     pdl_wait();
-    pdl_trigger();
     if (0 < n_ks) load_a_stage(0, 0u);
     cp_async_commit();
 #pragma unroll
@@ -749,6 +754,7 @@ block_gemm_nvfp4_120a_kernel(const BlockGemmArgs g) {
     store_dense_epilogue<k_tm, C::k_mt, k_epi>(smem, acc, m0, n0, g.m, g.n, tid, warp_m, warp_n,
                                                lane, g.a_factors, nullptr, g.global_scale,
                                                g.epi.act_clamp, g.out_bf16);
+    pdl_trigger();
 }
 
 template <DenseFormat k_fmt, DenseEpilogueKind k_epi>
