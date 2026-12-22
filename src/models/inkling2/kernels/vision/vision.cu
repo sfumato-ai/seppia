@@ -22,6 +22,7 @@ namespace vc = vision_common;
 constexpr int k_row_threads = 256;
 
 struct InklingFaTraits {
+    static constexpr int k_fa_bc = 64;
     static constexpr int k_head_dim = seppia::kernels::vision::k_head_dim;
     static constexpr int k_head_dim_pad = k_head_dim;
     static constexpr int k_hidden = seppia::kernels::vision::k_hidden;
@@ -32,6 +33,8 @@ struct InklingFaTraits {
         return swizzle_chunk<k_head_dim / 8>(row, ch);
     }
 };
+static_assert((InklingFaTraits::k_fa_bc * (InklingFaTraits::k_head_dim_pad / 8)) % vc::k_fa_nt ==
+              0);
 
 __device__ __forceinline__ uint32_t rotate_pack_bf16x2(float a, float b, float cs, float sn) {
     return pack_bf16x2(__fadd_rn(__fmul_rn(a, cs), __fmul_rn(-b, sn)),

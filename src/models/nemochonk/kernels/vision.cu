@@ -2,11 +2,16 @@
 
 #include "core/check.h"
 #include "core/cuda_check.h"
+#include "core/perf.h"
+#include "kernels/common/convert.cuh"
+#include "kernels/common/mma.cuh"
+#include "models/common/vision/kernels/device.cuh"
 #include "models/nemochonk/arch.h"
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -220,6 +225,75 @@ pixtral_scatter_image_tokens_kernel(uint16_t* __restrict__ hidden_buf,
     hidden_buf[dst_idx] = val;
 }
 
+namespace vc = seppia::kernels::vision_common;
+
+struct PixtralFaTraits {
+    static constexpr int k_fa_bc = 32;
+    static constexpr int k_head_dim = k_vision_head_dim;
+    static constexpr int k_head_dim_pad = k_vision_head_dim;
+    static constexpr int k_hidden = k_vision_heads * k_vision_head_dim;
+    static constexpr int k_fa_stride = k_head_dim_pad + 8;
+    static constexpr float k_scale_log2 = 0.08838834764831845f * 1.4426950408889634f;
+
+    __device__ __forceinline__ static int smem_off(int row, int ch) {
+        return row * k_fa_stride + (ch << 3);
+    }
+};
+
+constexpr int k_pixtral_fa_heads = k_vision_heads;
+constexpr int k_pixtral_fa_br = vc::k_fa_br;
+
+static_assert(PixtralFaTraits::k_head_dim == 128);
+static_assert(PixtralFaTraits::k_hidden == k_pixtral_fa_heads * PixtralFaTraits::k_head_dim);
+static_assert((PixtralFaTraits::k_head_dim * sizeof(uint16_t)) % 16 == 0);
+static_assert((PixtralFaTraits::k_hidden * sizeof(uint16_t)) % 16 == 0);
+static_assert((PixtralFaTraits::k_fa_stride * sizeof(uint16_t)) % 16 == 0);
+static_assert((PixtralFaTraits::k_fa_bc * (PixtralFaTraits::k_head_dim_pad / 8)) % vc::k_fa_nt ==
+              0);
+static_assert((k_pixtral_fa_br % PixtralFaTraits::k_fa_bc) == 0);
+static_assert(sizeof(vc::FaSmem<PixtralFaTraits>) <= 49152);
+
+bool is_aligned16(const void* p) noexcept {
+    return (reinterpret_cast<std::uintptr_t>(p) & 15u) == 0u;
+}
+
+__global__ void __launch_bounds__(256)
+pixtral_pack_head_major_kernel(const uint16_t* __restrict__ q, const uint16_t* __restrict__ k,
+                               const uint16_t* __restrict__ v, uint16_t* __restrict__ qp,
+                               uint16_t* __restrict__ kp, uint16_t* __restrict__ vp, int tokens,
+                               int seq_padded) {
+    constexpr int k_vec_per_row = PixtralFaTraits::k_head_dim / 8;
+    constexpr int k_hidden_vecs = PixtralFaTraits::k_hidden / 8;
+    const std::size_t total = static_cast<std::size_t>(k_pixtral_fa_heads) *
+                              static_cast<std::size_t>(seq_padded) * k_vec_per_row;
+    const std::size_t stride = static_cast<std::size_t>(gridDim.x) * blockDim.x;
+    const auto* q4 = reinterpret_cast<const uint4*>(q);
+    const auto* k4 = reinterpret_cast<const uint4*>(k);
+    const auto* v4 = reinterpret_cast<const uint4*>(v);
+    auto* qp4 = reinterpret_cast<uint4*>(qp);
+    auto* kp4 = reinterpret_cast<uint4*>(kp);
+    auto* vp4 = reinterpret_cast<uint4*>(vp);
+    for (std::size_t idx = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+         idx < total; idx += stride) {
+        const int chunk = static_cast<int>(idx % k_vec_per_row);
+        const std::size_t t = idx / k_vec_per_row;
+        const int row = static_cast<int>(t % static_cast<std::size_t>(seq_padded));
+        const int head = static_cast<int>(t / static_cast<std::size_t>(seq_padded));
+        if (row < tokens) {
+            const std::size_t src_vec = static_cast<std::size_t>(row) * k_hidden_vecs +
+                                        static_cast<std::size_t>(head) * k_vec_per_row + chunk;
+            qp4[idx] = q4[src_vec];
+            kp4[idx] = k4[src_vec];
+            vp4[idx] = v4[src_vec];
+        } else {
+            const uint4 zero = make_uint4(0u, 0u, 0u, 0u);
+            qp4[idx] = zero;
+            kp4[idx] = zero;
+            vp4[idx] = zero;
+        }
+    }
+}
+
 }  // namespace
 
 void pixtral_patch_conv(const float* rgb_f32, const void* conv_w_bf16, void* out_bf16, int height,
@@ -269,6 +343,51 @@ void pixtral_vit_attn_bf16(const void* q_bf16, const void* k_bf16, const void* v
         static_cast<const __nv_bfloat16*>(q_bf16), static_cast<const __nv_bfloat16*>(k_bf16),
         static_cast<const __nv_bfloat16*>(v_bf16), static_cast<__nv_bfloat16*>(out_bf16), tokens,
         heads, head_dim, scale);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+bool pixtral_vit_attn_fa_supported(int heads, int head_dim) noexcept {
+    return heads == k_pixtral_fa_heads && head_dim == PixtralFaTraits::k_head_dim;
+}
+
+int pixtral_vit_attn_fa_seq_padded(int tokens) noexcept {
+    if (tokens <= 0) return 0;
+    return ((tokens + k_pixtral_fa_br - 1) / k_pixtral_fa_br) * k_pixtral_fa_br;
+}
+
+void pixtral_vit_attn_fa_bf16(const void* q_bf16, const void* k_bf16, const void* v_bf16,
+                              void* out_bf16, void* q_pad, void* k_pad, void* v_pad, int tokens,
+                              int seq_padded, int heads, int head_dim, Stream stream) {
+    if (tokens <= 0 || heads <= 0) return;
+    if (!pixtral_vit_attn_fa_supported(heads, head_dim) || seq_padded < tokens ||
+        (seq_padded % k_pixtral_fa_br) != 0) {
+        perf::state().note("pixtral_fa_layout_fallback",
+                           "nemochonk: non-16x128 vision attention uses scalar kernel");
+        pixtral_vit_attn_bf16(q_bf16, k_bf16, v_bf16, out_bf16, tokens, heads, head_dim, stream);
+        return;
+    }
+    SEPPIA_CHECK(q_bf16 && k_bf16 && v_bf16 && out_bf16 && q_pad && k_pad && v_pad,
+                 "pixtral_vit_attn_fa_bf16: null pointer");
+    SEPPIA_CHECK(is_aligned16(q_bf16) && is_aligned16(k_bf16) && is_aligned16(v_bf16) &&
+                     is_aligned16(out_bf16) && is_aligned16(q_pad) && is_aligned16(k_pad) &&
+                     is_aligned16(v_pad),
+                 "pixtral_vit_attn_fa_bf16: pointers must be 16-byte aligned");
+    const std::size_t total_vecs = static_cast<std::size_t>(k_pixtral_fa_heads) *
+                                   static_cast<std::size_t>(seq_padded) *
+                                   (PixtralFaTraits::k_head_dim / 8);
+    const unsigned pack_grid =
+        static_cast<unsigned>(std::min<std::size_t>((total_vecs + 255u) / 256u, 65535u));
+    pixtral_pack_head_major_kernel<<<pack_grid, 256, 0, static_cast<cudaStream_t>(stream)>>>(
+        static_cast<const uint16_t*>(q_bf16), static_cast<const uint16_t*>(k_bf16),
+        static_cast<const uint16_t*>(v_bf16), static_cast<uint16_t*>(q_pad),
+        static_cast<uint16_t*>(k_pad), static_cast<uint16_t*>(v_pad), tokens, seq_padded);
+    CUDA_CHECK(cudaGetLastError());
+    const dim3 grid(static_cast<unsigned>(seq_padded / k_pixtral_fa_br),
+                    static_cast<unsigned>(heads));
+    vc::flash_attention_kernel<PixtralFaTraits><<<grid, vc::k_fa_nt, 0,
+                                                  static_cast<cudaStream_t>(stream)>>>(
+        static_cast<const uint16_t*>(q_pad), static_cast<const uint16_t*>(k_pad),
+        static_cast<const uint16_t*>(v_pad), tokens, seq_padded, static_cast<uint16_t*>(out_bf16));
     CUDA_CHECK(cudaGetLastError());
 }
 

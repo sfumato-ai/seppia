@@ -31,10 +31,10 @@ constexpr int k_merge_tile_chunk = k_token_chunk / 4;
 constexpr float k_fp8_max = 448.0f;
 
 static_assert(k_row_threads * 4 == k_hidden);
-static_assert((vc::k_fa_bc * (k_head_dim_pad / 8)) % vc::k_fa_nt == 0);
 static_assert((k_fa_stride * sizeof(uint16_t)) % 16 == 0);
 
 struct VitMergerFaTraits {
+    static constexpr int k_fa_bc = 64;
     static constexpr int k_head_dim = seppia::models::vision_kernels::k_head_dim;
     static constexpr int k_head_dim_pad = seppia::models::vision_kernels::k_head_dim_pad;
     static constexpr int k_hidden = seppia::models::vision_kernels::k_hidden;
@@ -46,6 +46,7 @@ struct VitMergerFaTraits {
         return row * k_fa_stride + (ch << 3);
     }
 };
+static_assert((VitMergerFaTraits::k_fa_bc * (k_head_dim_pad / 8)) % vc::k_fa_nt == 0);
 
 __device__ __forceinline__ float sample_bilinear(const uint8_t* rgb, int height_px, int width_px,
                                                  int dst_h, int dst_w, int y, int x, int c) {

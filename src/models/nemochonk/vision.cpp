@@ -277,10 +277,21 @@ void VisionEncoder::run_encode_pass(nn::Ctx& c, int height_px, int width_px,
 
         {
             auto attn_scope = c.scope();
+            const bool use_fa = kernels_nc::pixtral_vit_attn_fa_supported(cfg_.heads, cfg_.head_dim);
+            const int seq_padded =
+                use_fa ? kernels_nc::pixtral_vit_attn_fa_seq_padded(p.n_patches) : p.n_patches;
             auto q_dev = c.alloc<__nv_bfloat16>(p.n_patches, d);
             auto k_dev = c.alloc<__nv_bfloat16>(p.n_patches, d);
             auto v_dev = c.alloc<__nv_bfloat16>(p.n_patches, d);
-            auto attn_out = c.alloc<__nv_bfloat16>(p.n_patches, d);
+            nn::Tensor<__nv_bfloat16> q_pad{};
+            nn::Tensor<__nv_bfloat16> k_pad{};
+            nn::Tensor<__nv_bfloat16> v_pad{};
+            if (use_fa) {
+                q_pad = c.alloc<__nv_bfloat16>(cfg_.heads * seq_padded, cfg_.head_dim);
+                k_pad = c.alloc<__nv_bfloat16>(cfg_.heads * seq_padded, cfg_.head_dim);
+                v_pad = c.alloc<__nv_bfloat16>(cfg_.heads * seq_padded, cfg_.head_dim);
+            }
+            auto attn_out = c.alloc<__nv_bfloat16>(seq_padded, d);
             if (!c.is_measuring()) {
                 kernels::norm::rms_norm(x_dev.data,
                                         reinterpret_cast<const float*>(lb + layer_off_.ln1_w),
@@ -297,8 +308,10 @@ void VisionEncoder::run_encode_pass(nn::Ctx& c, int height_px, int width_px,
                 kernels_nc::pixtral_rope_2d_interleaved(q_dev.data, k_dev.data, p.grid_h, p.grid_w,
                                                         cfg_.heads, cfg_.head_dim, cfg_.rope_theta,
                                                         c.stream);
-                kernels_nc::pixtral_vit_attn_bf16(q_dev.data, k_dev.data, v_dev.data, attn_out.data,
-                                                  p.n_patches, cfg_.heads, cfg_.head_dim, c.stream);
+                kernels_nc::pixtral_vit_attn_fa_bf16(q_dev.data, k_dev.data, v_dev.data,
+                                                     attn_out.data, q_pad.data, k_pad.data,
+                                                     v_pad.data, p.n_patches, seq_padded,
+                                                     cfg_.heads, cfg_.head_dim, c.stream);
                 kernels::blas::bf16_gemm(attn_out.data, d, lb + layer_off_.wo, d, xn_dev.data, d,
                                          false, p.n_patches, d, d, blas_ws.data, blas_ws.bytes,
                                          c.stream, paths_.prefill_gemm, facts_.sms);
