@@ -324,19 +324,27 @@ __device__ __forceinline__ void mxfp4_w4a8_kloop(
 
     const int r_ld_w = tid >> 2;
     const int ch_ld_w = tid & 3;
-    const uint8_t* const w_exp_base =
-        k_col_g32 ? (g.codes + static_cast<std::size_t>(e) * static_cast<std::size_t>(ne) * w_rb)
-                  : nullptr;
-    const uint8_t* const wrow0 =
-        k_col_g32
-            ? nullptr
-            : (g.codes +
-               (static_cast<std::size_t>(e) * ne + static_cast<std::size_t>(n0 + r_ld_w)) * w_rb);
-    const uint8_t* const wrow1 = k_col_g32 ? nullptr : (wrow0 + std::size_t{64} * w_rb);
-    const std::size_t col_group_bytes =
-        static_cast<std::size_t>(ne) * sizeof(BlockMXFP4);
-    const std::size_t col_half_d = static_cast<std::size_t>(ne >> 1);
-    const std::size_t col_n0_half = static_cast<std::size_t>(n0 >> 1);
+    const std::size_t col_grp_b = static_cast<std::size_t>(ne) * sizeof(BlockMXFP4);
+    const uint8_t* w_col_src0 = nullptr;
+    const uint8_t* w_sc_src0 = nullptr;
+    const uint8_t* wrow0 = nullptr;
+    const uint8_t* wrow1 = nullptr;
+    if constexpr (k_col_g32) {
+        const uint8_t* const w_exp_base =
+            g.codes + static_cast<std::size_t>(e) * static_cast<std::size_t>(ne) * w_rb;
+        const int kk0 = tid >> 7;
+        const int k0 = (tid >> 2) & 31;
+        const int off16 = (tid & 3) * 16;
+        w_col_src0 = w_exp_base + static_cast<std::size_t>(kk0) * col_grp_b + ne +
+                     static_cast<std::size_t>(k0) * static_cast<std::size_t>(ne >> 1) +
+                     static_cast<std::size_t>(n0 >> 1) + off16;
+        w_sc_src0 = w_exp_base + static_cast<std::size_t>((tid & 1) * 2) * col_grp_b + n0 +
+                    (tid >> 1);
+    } else {
+        wrow0 = g.codes +
+                (static_cast<std::size_t>(e) * ne + static_cast<std::size_t>(n0 + r_ld_w)) * w_rb;
+        wrow1 = wrow0 + std::size_t{64} * w_rb;
+    }
 
     const uint32_t a_off0 = swizzle_128(warp_m * C::k_warp_m + (lane & 15), lane >> 4);
     const uint32_t w_sc_off = static_cast<uint32_t>((warp_n * 32 + c * 8 + g_id) * 4);
@@ -387,24 +395,14 @@ __device__ __forceinline__ void mxfp4_w4a8_kloop(
 #pragma unroll 1
     for (int ks = 0; ks < n_ks; ++ks) {
         if constexpr (k_col_g32) {
-            const uint8_t* const g0 = w_exp_base + static_cast<std::size_t>(ks * 4) * col_group_bytes;
-#pragma unroll
-            for (int iter = 0; iter < 2; ++iter) {
-                const int idx16 = tid + iter * 256;
-                const int kk = idx16 >> 7;
-                const int k = (idx16 >> 2) & 31;
-                const int off16 = (idx16 & 3) * 16;
-                const uint8_t* const src_c = g0 + static_cast<std::size_t>(kk) * col_group_bytes +
-                                             ne + static_cast<std::size_t>(k) * col_half_d +
-                                             col_n0_half + off16;
-                cp_async16(smem_base + static_cast<uint32_t>(C::k_off_w + idx16 * 16), src_c, 16);
-            }
-            const int sc_r = tid >> 1;
-            const int sc_kk = (tid & 1) * 2;
-            w_sc_smem[sc_r * 4 + sc_kk + 0] =
-                __ldg(g0 + static_cast<std::size_t>(sc_kk) * col_group_bytes + n0 + sc_r);
-            w_sc_smem[sc_r * 4 + sc_kk + 1] =
-                __ldg(g0 + static_cast<std::size_t>(sc_kk + 1) * col_group_bytes + n0 + sc_r);
+            cp_async16(smem_base + static_cast<uint32_t>(C::k_off_w + tid * 16), w_col_src0, 16);
+            cp_async16(smem_base + static_cast<uint32_t>(C::k_off_w + (tid + 256) * 16),
+                       w_col_src0 + 2u * col_grp_b, 16);
+            const int sc_off = (tid >> 1) * 4 + (tid & 1) * 2;
+            w_sc_smem[sc_off + 0] = __ldg(w_sc_src0);
+            w_sc_smem[sc_off + 1] = __ldg(w_sc_src0 + col_grp_b);
+            w_col_src0 += 4u * col_grp_b;
+            w_sc_src0 += 4u * col_grp_b;
             cp_async_commit();
         } else {
             const std::size_t blk_off =
