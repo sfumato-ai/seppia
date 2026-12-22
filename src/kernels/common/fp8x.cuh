@@ -27,11 +27,25 @@ __device__ __forceinline__ uint32_t e4m3x2_to_f16x2(uint32_t u) {
 #endif
 }
 
+__device__ __forceinline__ uint32_t f16x2_e4m3_to_bf16x2(uint32_t h) {
+    // E4M3 subnormals normalize in FP16 (e16 in [6..23]); SWAR shift+bias preserves all 14 subnormals and qNaN.
+    const uint32_t sign = h & 0x80008000u;
+    const uint32_t mag = h & 0x7FFF7FFFu;
+    const uint32_t nz = (mag + 0x7FFF7FFFu) & 0x80008000u;
+    const uint32_t nan = (mag + 0x04000400u) & 0x80008000u;
+    const uint32_t m = (nz >> 4) + (nan >> 4);
+    const uint32_t bias = (m << 3) - m;
+    return sign | (((mag >> 3) & 0x0FFF0FFFu) + bias);
+}
+
 __device__ __forceinline__ uint32_t e4m3x2_to_bf16x2(uint32_t u) {
 #if SEPPIA_HAS_BLACKWELL_FP8_BF16_CVT
     uint32_t r;
     asm("cvt.rn.bf16x2.e4m3x2 %0, %1;" : "=r"(r) : "h"(static_cast<unsigned short>(u)));
     return r;
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+    // Plain sm_120 fallback keeps 72-reg moe_down_16_4wred_kernel at 0 spills.
+    return f16x2_e4m3_to_bf16x2(e4m3x2_to_f16x2(u));
 #else
     // Bit-places E4M3 fields into BF16 (2^-120 scaled, subnormals preserved); FMA by 2^120 (+ -0.0) is exact; >448 promotes E4M3 0x7F/0xFF to qNaN.
     uint32_t r;
