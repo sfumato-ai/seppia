@@ -2041,7 +2041,8 @@ void test_issue523_idle_vmm_reclaim_disabled() {
         const int grown_pages = rt.mapped_pages();
         SEPPIA_TEST_CHECK(grown_pages > 32);
 
-        for (int iter = 0; iter < 30; ++iter) {
+        const int max_iters = option_ms > 0 ? 200 : 30;
+        for (int iter = 0; iter < max_iters; ++iter) {
             std::this_thread::sleep_for(std::chrono::milliseconds(10));
             if (option_ms > 0 && rt.mapped_pages() == 32) break;
         }

@@ -55,20 +55,24 @@ int run_gpu_plan_dry_run(const Options& options, bool as_json,
         if (json_out_path.has_parent_path()) {
             std::filesystem::create_directories(json_out_path.parent_path());
         }
-        struct FileCloser {
-            void operator()(std::FILE* fp) const noexcept {
-                if (fp != nullptr) std::fclose(fp);
+        std::filesystem::path tmp_path = json_out_path;
+        tmp_path += ".tmp." + std::to_string(os::process_id());
+        {
+            struct FileCloser {
+                void operator()(std::FILE* fp) const noexcept {
+                    if (fp != nullptr) std::fclose(fp);
+                }
+            };
+            std::unique_ptr<std::FILE, FileCloser> out(os::open_file_write(tmp_path));
+            if (!out) {
+                throw std::runtime_error("cannot write " + os::path_utf8(json_out_path));
             }
-        };
-        std::unique_ptr<std::FILE, FileCloser> out(os::open_file_write(json_out_path));
-        if (!out) {
-            throw std::runtime_error("cannot write " + os::path_utf8(json_out_path));
+            if (std::fwrite(payload.data(), 1, payload.size(), out.get()) != payload.size()) {
+                throw std::runtime_error("write failed for " + os::path_utf8(json_out_path));
+            }
+            os::sync_file(out.get(), tmp_path);
         }
-        const std::size_t wrote = std::fwrite(payload.data(), 1, payload.size(), out.get());
-        if (wrote != payload.size()) {
-            throw std::runtime_error("write failed for " + os::path_utf8(json_out_path));
-        }
-        os::sync_file(out.get(), json_out_path);
+        os::atomic_replace(tmp_path, json_out_path, true);
     }
     return rc;
 }

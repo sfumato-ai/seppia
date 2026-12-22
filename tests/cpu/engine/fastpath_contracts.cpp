@@ -467,16 +467,34 @@ void test_perf_gates_multithreaded_tsan() {
 
     {
         perf::RequestScope init_strict(&ep_strict);
+        perf::state().decode_graph.hit(false, "disabled by config", false);
         perf::state().note_engine("auto_embed_host",
                                   "embeddings placed on pinned host RAM by memory planner",
                                   perf::NoteSeverity::info);
         perf::state().note_engine("spill_mode_gpu_fallback",
                                   "host lacks AVX2/FMA/F16C; using gpu spill mode",
                                   perf::NoteSeverity::info);
+        SEPPIA_TEST_CHECK(!perf::state().decode_graph.seen.load(std::memory_order_acquire));
+        SEPPIA_TEST_CHECK(ep_strict.decode_graph.seen.load(std::memory_order_acquire));
+        SEPPIA_TEST_CHECK(ep_strict.decode_graph.off.load(std::memory_order_acquire));
+        SEPPIA_TEST_CHECK(!ep_relaxed.decode_graph.seen.load(std::memory_order_acquire));
         SEPPIA_TEST_EQ(perf::state().engine_note_count("auto_embed_host"), std::size_t{1});
         SEPPIA_TEST_EQ(perf::state().engine_note_count("spill_mode_gpu_fallback"), std::size_t{1});
         SEPPIA_TEST_CHECK(perf::format_warnings(init_strict).empty());
         perf::emit(init_strict, perf::Summary{});
+    }
+
+    {
+        perf::EnginePerf ep_cap{};
+        ep_cap.strict_fastpath.store(true, std::memory_order_release);
+        perf::RequestScope cap_scope(&ep_cap);
+        for (std::size_t i = 0; i <= perf::k_max_perf_note_tags + 4; ++i) {
+            const std::string tag = "info_tag_" + std::to_string(i);
+            perf::state().note_engine(tag.c_str(), "benign planner note",
+                                      perf::NoteSeverity::info);
+        }
+        SEPPIA_TEST_CHECK(perf::format_warnings(cap_scope).empty());
+        perf::emit(cap_scope, perf::Summary{});
     }
 
     {

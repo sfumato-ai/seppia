@@ -118,10 +118,6 @@ void require_unit_suffix(std::string_view key, std::string_view spec, bool allow
     }
 }
 
-void check_range(double v, double lo, double hi, const char* msg) {
-    if (!(v >= lo && v <= hi)) throw std::invalid_argument(msg);
-}
-
 void check_nonneg(double v, const char* msg) {
     if (!(v >= 0.0 && std::isfinite(v))) throw std::invalid_argument(msg);
 }
@@ -637,6 +633,10 @@ void validate_effort_value(std::string_view key, std::string_view value) {
         if (lower == level) return;
     }
     parse::fail(key, value, "expected none, off, minimal, low, medium, high, xhigh, or max");
+}
+
+void check_range(double v, double lo, double hi, const char* msg) {
+    if (!std::isfinite(v) || v < lo || v > hi) throw std::invalid_argument(msg);
 }
 
 void add_engine_flags(ArgParser& ap, EngineFlags& f) {

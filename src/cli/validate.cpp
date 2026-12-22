@@ -86,10 +86,6 @@ text::RenderedPrompt render_prompt_item(const text::ChatFormat& fmt, const nlohm
     return fmt.render(prompt_messages(item), nlohmann::ordered_json(), chat_opts);
 }
 
-StageMetrics compare_logits(const nlohmann::json& golden, const std::vector<float>& logits) {
-    return compare_golden_logits(golden, logits);
-}
-
 StageMetrics compare_full_logits(std::span<const float> ref, std::span<const float> cand) {
     if (ref.size() != cand.size() || ref.empty()) {
         throw std::runtime_error("logit vector size mismatch");
@@ -158,7 +154,7 @@ void run_pieces(const Options& opt, const std::vector<nlohmann::json>& cases, To
         const std::string name = c.at("name").get<std::string>();
         const std::vector<int32_t> ids = c.at("prompt_ids").get<std::vector<int32_t>>();
         const std::vector<float> pre_logits = session.prefill_logits(ids);
-        const StageMetrics pre = compare_logits(c.at("prefill"), pre_logits);
+        const StageMetrics pre = compare_golden_logits(c.at("prefill"), pre_logits);
         tot.add(pre);
         std::printf("%-22s prefill (%5zu tokens): KL %.3e  top1 %s  max|dlogit| %.4f\n",
                     name.c_str(), ids.size(), pre.kl, pre.top1 ? "ok" : "MISS", pre.max_diff);
@@ -171,7 +167,7 @@ void run_pieces(const Options& opt, const std::vector<nlohmann::json>& cases, To
         for (const auto& step : c.at("decode")) {
             const std::vector<float> dec_logits = session.decode_logits(
                 step.at("input_token").get<int32_t>(), step.at("pos").get<int>());
-            const StageMetrics s = compare_logits(step, dec_logits);
+            const StageMetrics s = compare_golden_logits(step, dec_logits);
             tot.add(s);
             sum_kl += s.kl;
             max_kl = std::max(max_kl, s.kl);

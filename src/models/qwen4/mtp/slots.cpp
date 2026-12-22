@@ -243,14 +243,9 @@ draft::BatchProposeHandle MtpDrafter::propose_slots_begin(draft::Source source,
         if (graphs_enabled_) {
             const MtpGraphKey key{MtpGraphMode::batch_propose, 0, batch.max_effective_steps,
                                   draft_vocab, nullptr, batch.exec_slots, batch.has_stochastic};
-            const auto replay = model::capture_or_replay(draft_graphs_, key, s, run_pass);
-            if (replay.status == model::GraphReplay::fallback) {
-                perf::state().note("mtp_batch_graph_fallback",
-                                   replay.error ? replay.error : "capture_fallback");
-                run_pass();
-            }
-            model::record_graph_result(perf::state().spec_graph, replay,
-                                       "qwen4::mtp: batch graph capture failed");
+            model::replay_or_emit(draft_graphs_, key, s, perf::state().spec_graph,
+                                  "mtp_batch_graph_fallback",
+                                  "qwen4::mtp: batch graph capture failed", run_pass);
         } else {
             run_pass();
         }

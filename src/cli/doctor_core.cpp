@@ -1,4 +1,4 @@
-#include "cli/doctor_core.h"
+#include "cli/doctor.h"
 
 #include "core/checkpoint.h"
 #include "core/os.h"
@@ -8,10 +8,10 @@
 
 #include <nlohmann/json.hpp>
 
-#include <cstdio>
 #include <filesystem>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace seppia::cli {
@@ -51,6 +51,13 @@ std::string detect_chat_template_meta(const fs::path& resolved) {
         }
     }
     return "builtin";
+}
+
+std::optional<std::string_view> detect_file_tokenizer(const fs::path& resolved) {
+    for (const char* name : {"tokenizer.json", "tekken.json", "tiktoken.model"}) {
+        if (checkpoint::read_optional_meta_text(resolved, name).has_value()) return name;
+    }
+    return std::nullopt;
 }
 
 std::optional<fs::path> find_mmproj_sidecar(const fs::path& model) {
@@ -131,21 +138,14 @@ DoctorModelReport probe_doctor_model(const fs::path& path) {
         }
         const auto gguf_tok_model = primary->kv_string("tokenizer.ggml.model");
         const bool has_gguf_tokens = primary->find_kv("tokenizer.ggml.tokens") != nullptr;
-        const bool has_tok_json =
-            checkpoint::read_optional_meta_text(resolved, "tokenizer.json").has_value();
-        const bool has_tekken =
-            checkpoint::read_optional_meta_text(resolved, "tekken.json").has_value();
-        const bool has_tiktoken =
-            checkpoint::read_optional_meta_text(resolved, "tiktoken.model").has_value();
         if (gguf_tok_model.has_value() || has_gguf_tokens) {
             m.has_tokenizer = true;
             m.tokenizer = gguf_tok_model.has_value() && !gguf_tok_model->empty()
                               ? ("gguf (" + std::string(*gguf_tok_model) + ")")
                               : "gguf";
-        } else if (has_tok_json || has_tekken || has_tiktoken) {
+        } else if (const auto file_tok = detect_file_tokenizer(resolved)) {
             m.has_tokenizer = true;
-            m.tokenizer =
-                has_tok_json ? "tokenizer.json" : (has_tekken ? "tekken.json" : "tiktoken.model");
+            m.tokenizer = std::string(*file_tok);
         } else {
             m.has_tokenizer = false;
             m.tokenizer = "missing";
@@ -161,15 +161,9 @@ DoctorModelReport probe_doctor_model(const fs::path& path) {
         const fs::path meta_dir = is_dir ? resolved : resolved.parent_path();
         m.has_config = checkpoint::read_optional_meta_text(resolved, "config.json").has_value() ||
                        checkpoint::read_optional_meta_text(resolved, "params.json").has_value();
-        const bool has_tok_json =
-            checkpoint::read_optional_meta_text(resolved, "tokenizer.json").has_value();
-        const bool has_tekken =
-            checkpoint::read_optional_meta_text(resolved, "tekken.json").has_value();
-        const bool has_tiktoken =
-            checkpoint::read_optional_meta_text(resolved, "tiktoken.model").has_value();
-        m.has_tokenizer = has_tok_json || has_tekken || has_tiktoken;
-        m.tokenizer = has_tok_json ? "tokenizer.json"
-                    : (has_tekken ? "tekken.json" : (has_tiktoken ? "tiktoken.model" : "missing"));
+        const auto file_tok = detect_file_tokenizer(resolved);
+        m.has_tokenizer = file_tok.has_value();
+        m.tokenizer = file_tok.has_value() ? std::string(*file_tok) : "missing";
         m.chat_template = detect_chat_template_meta(resolved);
         const bool mtp_sidecar = fs::is_regular_file(meta_dir / "mtp.safetensors", ec);
         const bool mtp_inline = !mtp_sidecar && has_shard_mtp(meta_dir);

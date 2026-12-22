@@ -944,7 +944,6 @@ void Runtime::ensure_prefill_scratch(int chunk_tokens) {
 
 void Runtime::run_or_replay_step(const StepGraphKey& key,
                                  const std::function<void(nn::Ctx&)>& emit) {
-    record_perf_gates();
     Stream s = stream_.get();
     const bool is_spec_metric = (key.step_kind == StepKind::wide_verify);
     auto& metric = is_spec_metric ? perf::state().spec_graph : perf::state().decode_graph;
@@ -996,7 +995,6 @@ void Runtime::set_inputs(std::span<const int32_t> tokens, int position) {
 const float* Runtime::run_step(int m) {
     SEPPIA_CHECK(m >= 1 && m <= k_max_decode_m, "muse_glimmer::run_step: invalid width");
     Stream s = stream_.get();
-    record_perf_gates();
     flush_pending_swa_if_needed(s);
     ensure_mapped_ctx(state_->cur_pos + m);
 
@@ -1045,7 +1043,6 @@ const float* Runtime::run_step_eager(int m) {
 
 void Runtime::run_greedy_step1() {
     Stream s = stream_.get();
-    record_perf_gates();
     flush_pending_swa_if_needed(s);
     ensure_mapped_ctx(state_->cur_pos + 1);
 
@@ -1109,7 +1106,6 @@ PrefillResult Runtime::prefill(const PrefillRequest& req, draft::Drafter* drafte
                  "muse_glimmer::prefill: prompt exceeds max_ctx_tokens");
 
     Stream s = stream_.get();
-    record_perf_gates();
     flush_pending_swa_if_needed(s);
     ensure_mapped_ctx(req.start_pos + n_tok);
 

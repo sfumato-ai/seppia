@@ -234,6 +234,21 @@ GraphCaptureResult capture_or_replay(GraphCache<Key, Payload, MaxEntries>& cache
                              [] { return Payload{}; });
 }
 
+template <class Key, class Payload, std::size_t MaxEntries, class RunFn>
+GraphCaptureResult replay_or_emit(GraphCache<Key, Payload, MaxEntries>& cache, const Key& key,
+                                  cudaStream_t stream, perf::GraphStats& metric,
+                                  const char* fallback_note_tag, const char* fallback_reason,
+                                  RunFn&& emit_body) {
+    const GraphCaptureResult replay = capture_or_replay(cache, key, stream, emit_body);
+    const char* const reason = replay.error ? replay.error : fallback_reason;
+    if (replay.status == GraphReplay::fallback) {
+        perf::state().note(fallback_note_tag, reason);
+        emit_body();
+    }
+    record_graph_result(metric, replay, reason);
+    return replay;
+}
+
 template <class Key, class Payload, std::size_t MaxEntries, class RunFn, class MakePayloadFn>
 GraphCaptureResult capture_only(GraphCache<Key, Payload, MaxEntries>& cache, const Key& key,
                                 cudaStream_t stream, RunFn&& run_capture,

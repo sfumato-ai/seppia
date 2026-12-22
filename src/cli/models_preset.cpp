@@ -313,6 +313,7 @@ serve::ModelSpec parse_model_cli_spec(std::string_view raw, const ArgParser& ap,
     }
     serve::ModelSpec spec;
     spec.id = std::string(parse::trim_ascii(raw.substr(0, eq)));
+    if (spec.id.empty()) throw std::invalid_argument("--model id must not be empty");
     std::string_view rest = parse::trim_ascii(raw.substr(eq + 1));
     spec.engine_options = base_opts;
     spec.device_indices = {base_opts.device_index};
@@ -346,21 +347,47 @@ std::vector<serve::ModelSpec> load_models_config_file(const std::string& path_st
         throw std::invalid_argument("--models-config must be a non-empty JSON array or {models:[...]}");
     }
     std::vector<serve::ModelSpec> specs;
+    std::unordered_set<std::string> seen_ids;
     for (const auto& entry : arr) {
         if (!entry.is_object()) throw std::invalid_argument("--models-config entry must be an object");
         serve::ModelSpec spec;
-        spec.id = entry.at("id").get<std::string>();
+        spec.id = std::string(parse::trim_ascii(entry.at("id").get<std::string>()));
+        if (spec.id.empty()) throw std::invalid_argument("--models-config entry id must not be empty");
+        if (!seen_ids.insert(spec.id).second) {
+            throw std::invalid_argument("--models-config duplicate model id '" + spec.id + "'");
+        }
+        const std::string raw_path =
+            std::string(parse::trim_ascii(entry.at("path").get<std::string>()));
+        if (raw_path.empty()) {
+            throw std::invalid_argument("--models-config entry path must not be empty");
+        }
         spec.engine_options = base_opts;
-        spec.engine_options.model_path = os::path_from_utf8(entry.at("path").get<std::string>());
+        spec.engine_options.model_path = os::path_from_utf8(raw_path);
         spec.max_model_len = entry.value("max_model_len", f.max_model_len);
+        if (spec.max_model_len < 0) {
+            throw std::invalid_argument("--models-config max_model_len must be non-negative");
+        }
         spec.device_indices = {base_opts.device_index};
         if (entry.contains("cards") && entry.at("cards").is_array()) {
             spec.device_indices.clear();
-            for (const auto& d : entry.at("cards")) spec.device_indices.push_back(d.get<int>());
+            for (const auto& d : entry.at("cards")) {
+                const int card = d.get<int>();
+                if (card < 0) {
+                    throw std::invalid_argument("--models-config cards index must be non-negative");
+                }
+                spec.device_indices.push_back(card);
+            }
+            if (spec.device_indices.empty()) {
+                throw std::invalid_argument("--models-config cards must not be empty");
+            }
         } else if (entry.contains("device")) {
-            spec.device_indices = {entry.at("device").get<int>()};
+            const int dev = entry.at("device").get<int>();
+            if (dev < 0) {
+                throw std::invalid_argument("--models-config device index must be non-negative");
+            }
+            spec.device_indices = {dev};
         }
-        if (!spec.device_indices.empty()) spec.engine_options.device_index = spec.device_indices[0];
+        spec.engine_options.device_index = spec.device_indices[0];
         spec.sampling_defaults = resolve_sampling(ap, f, spec.engine_options).values;
         specs.push_back(std::move(spec));
     }

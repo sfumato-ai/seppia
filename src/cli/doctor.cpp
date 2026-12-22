@@ -2,7 +2,6 @@
 
 #include "cli/args.h"
 #include "cli/commands.h"
-#include "cli/doctor_core.h"
 #include "cli/history.h"
 #include "cli/sfumato_ui.h"
 #include "core/os.h"

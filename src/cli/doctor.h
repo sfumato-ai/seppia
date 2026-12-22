@@ -351,6 +351,7 @@ inline std::string format_doctor_text(const DoctorReport& r, bool is_colour) {
     return out;
 }
 
+DoctorModelReport probe_doctor_model(const std::filesystem::path& path);
 DoctorReport collect_doctor_report(int device = 0, const std::filesystem::path& model_path = {});
 
 }

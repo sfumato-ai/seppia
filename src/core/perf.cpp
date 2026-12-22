@@ -174,14 +174,18 @@ void upsert_note_map(std::unordered_map<std::string, NoteEntry>& dst, const char
     auto it = dst.find(key);
     if (it == dst.end() && dst.size() >= k_max_perf_note_tags) {
         auto& other = dst["other"];
-        other.tag = "other";
+        if (other.tag.empty()) {
+            other.tag = "other";
+            other.severity = severity;
+        } else if (severity == NoteSeverity::warn) {
+            other.severity = NoteSeverity::warn;
+        }
         ++other.count;
         if (other.reason.empty()) other.reason = "fallback tag cap reached";
-        if (severity == NoteSeverity::warn) other.severity = NoteSeverity::warn;
         if (persist) other.persist = true;
         return;
     }
-    auto& entry = dst[key];
+    auto& entry = (it != dst.end()) ? it->second : dst[key];
     if (entry.tag.empty()) {
         entry.tag = key;
         entry.severity = severity;
@@ -256,24 +260,45 @@ void RequestScope::record_note(const char* tag, const char* reason, std::size_t 
 void Gate::hit(bool active, std::string_view off_reason, bool is_warn) {
     if (RequestScope* sc = t_current_scope; sc != nullptr && sc->engine_perf != nullptr) {
         State& st = state();
+        EnginePerf& ep = *sc->engine_perf;
+        if (this == &st.decode_graph) {
+            ep.decode_graph.hit_direct(active, off_reason, is_warn);
+            return;
+        }
+        if (this == &st.spec_graph) {
+            ep.spec_graph.hit_direct(active, off_reason, is_warn);
+            return;
+        }
+        if (this == &st.mega_graph) {
+            ep.mega_graph.hit_direct(active, off_reason, is_warn);
+            return;
+        }
+        if (this == &st.wide_suffix) {
+            ep.wide_suffix.hit_direct(active, off_reason, is_warn);
+            return;
+        }
+        if (this == &st.batch_tree) {
+            ep.batch_tree.hit_direct(active, off_reason, is_warn);
+            return;
+        }
         if (this == &st.l2_hints) {
-            sc->engine_perf->l2_hints.hit_direct(active, off_reason, is_warn);
+            ep.l2_hints.hit_direct(active, off_reason, is_warn);
             return;
         }
         if (this == &st.l2_persist) {
-            sc->engine_perf->l2_persist.hit_direct(active, off_reason, is_warn);
+            ep.l2_persist.hit_direct(active, off_reason, is_warn);
             return;
         }
         if (this == &st.prefill_gemm_pin) {
-            sc->engine_perf->prefill_gemm_pin.hit_direct(active, off_reason, is_warn);
+            ep.prefill_gemm_pin.hit_direct(active, off_reason, is_warn);
             return;
         }
         if (this == &st.sliding_l2_split) {
-            sc->engine_perf->sliding_l2_split.hit_direct(active, off_reason, is_warn);
+            ep.sliding_l2_split.hit_direct(active, off_reason, is_warn);
             return;
         }
         if (this == &st.moe_mma) {
-            sc->engine_perf->moe_mma.hit_direct(active, off_reason, is_warn);
+            ep.moe_mma.hit_direct(active, off_reason, is_warn);
             return;
         }
     }

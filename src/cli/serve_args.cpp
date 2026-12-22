@@ -41,10 +41,6 @@ bool is_signed_int_token(std::string_view value) {
     return true;
 }
 
-void check_range(double v, double lo, double hi, const char* msg) {
-    if (!std::isfinite(v) || v < lo || v > hi) throw std::invalid_argument(msg);
-}
-
 void add_admin_and_obs_flags(ArgParser& ap, ServeFlags& f) {
     ap.option("--admin-api-key", "KEY", "require this key on /admin/* routes (Header-only)",
               &f.admin_api_key);

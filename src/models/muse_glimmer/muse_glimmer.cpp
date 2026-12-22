@@ -85,10 +85,6 @@ Runtime::Runtime(const RuntimeConfig& cfg, edit::Plan edit_plan)
         }
     }
 
-    record_perf_gates();
-}
-
-void Runtime::record_perf_gates() const noexcept {
     init_perf_gates(cfg_.facts, cfg_.profile.precision.paths, graphs_enabled_, false, false);
 }
 

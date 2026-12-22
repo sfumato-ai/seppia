@@ -312,6 +312,7 @@ bool parse_toggle_bool(std::string_view key, std::string_view value);
 std::size_t parse_model_cache_bytes(std::string_view spec);
 std::vector<int> parse_concurrency_list(std::string_view spec);
 void validate_effort_value(std::string_view key, std::string_view value);
+void check_range(double v, double lo, double hi, const char* msg);
 
 std::filesystem::path default_kv_disk_dir();
 void add_engine_flags(ArgParser& ap, EngineFlags& flags);

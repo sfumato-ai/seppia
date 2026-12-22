@@ -1,5 +1,5 @@
 #include "cli/args.h"
-#include "cli/doctor_core.h"
+#include "cli/doctor.h"
 #include "cli/models_preset.h"
 #include "cli/ppl_eval.h"
 #include "cli/validate_core.h"
@@ -542,6 +542,21 @@ void test_multimodel_sampling_zdr_precedence_hud_and_help() {
         SEPPIA_TEST_CHECK(std::abs(specs[0].sampling_defaults.temperature - 0.42f) < 1e-4f);
         SEPPIA_TEST_CHECK(std::abs(specs[0].sampling_defaults.top_p - 0.88f) < 1e-4f);
         SEPPIA_TEST_EQ(specs[0].sampling_defaults.top_k, 33);
+
+        SEPPIA_TEST_THROWS((void)cli::parse_model_cli_spec("  =/tmp/m", ap, f, base),
+                           std::invalid_argument);
+        for (const std::string& bad_json : {
+                 Json({{"models", Json::array({{{"id", " "}, {"path", mdir.string()}}})}}).dump(),
+                 Json({{"models", Json::array({{{"id", "a"}, {"path", mdir.string()}, {"cards", Json::array()}}})}}).dump(),
+                 Json({{"models", Json::array({{{"id", "a"}, {"path", mdir.string()}, {"cards", {-1}}}})}}).dump(),
+                 Json({{"models", Json::array({{{"id", "a"}, {"path", mdir.string()}, {"device", -1}}})}}).dump(),
+                 Json({{"models", Json::array({{{"id", "dup"}, {"path", mdir.string()}}, {{"id", "dup"}, {"path", mdir.string()}}})}}).dump(),
+             }) {
+            const auto bad_cfg = tmp.child("bad_models.json");
+            test::write_text_file(bad_cfg, bad_json);
+            SEPPIA_TEST_THROWS((void)cli::load_models_config_file(bad_cfg.string(), ap, f, base),
+                               std::invalid_argument);
+        }
     }
 
     {
@@ -608,6 +623,24 @@ void test_multimodel_sampling_zdr_precedence_hud_and_help() {
 }
 
 void test_args_cpp_uses_utf8_path_conversion() {
+    {
+        const std::string utf8_model = "/tmp/モデル/weights_é";
+        const std::string utf8_vision = "/tmp/モデル/mmproj_é.gguf";
+        const std::string utf8_ple = "/tmp/モデル/ple_é";
+        const std::string utf8_qdir = "/tmp/モデル/qdir_é";
+        ArgvBuf buf({"seppia", utf8_model, "--vision-path", utf8_vision, "--ple-path", utf8_ple,
+                     "--quant-override-dir", utf8_qdir});
+        cli::EngineFlags f{};
+        cli::ArgParser ap("seppia", "test");
+        cli::add_engine_flags(ap, f);
+        ap.parse_or_throw(buf.argc(), buf.data());
+        const Options opt = cli::build_engine_options(ap, f, false);
+        SEPPIA_TEST_EQ(os::path_utf8(opt.model_path), utf8_model);
+        SEPPIA_TEST_EQ(os::path_utf8(*opt.vision_path), utf8_vision);
+        SEPPIA_TEST_EQ(os::path_utf8(*opt.ple_path), utf8_ple);
+        SEPPIA_TEST_EQ(os::path_utf8(*opt.weight_overrides.quant_override_dir), utf8_qdir);
+    }
+
     const std::filesystem::path args_src =
         std::filesystem::path(SEPPIA_SOURCE_DIR) / "src" / "cli" / "args.cpp";
     std::ifstream in(args_src);
@@ -623,7 +656,7 @@ void test_args_cpp_uses_utf8_path_conversion() {
     SEPPIA_TEST_CHECK(text.find("opt.model_path = f.model;") == std::string::npos);
     SEPPIA_TEST_CHECK(text.find("opt.vision_path = f.vision_path;") == std::string::npos);
     SEPPIA_TEST_CHECK(text.find("opt.ple_path = f.ple_path;") == std::string::npos);
-    SEPPIA_TEST_CHECK(text.find("opt.qcache_dir = f.qcache_dir;") == std::string::npos);
+    SEPPIA_TEST_CHECK(text.find("qc.dir = f.qcache_dir;") == std::string::npos);
 }
 
 }  // namespace

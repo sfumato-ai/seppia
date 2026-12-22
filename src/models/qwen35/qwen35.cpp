@@ -378,7 +378,7 @@ model::GraphCaptureResult Qwen35Runtime::run_step_graph(const StepGraphKey& key,
         weights_->spill_moe->after_graph_launch(stream);
         state_->pending_spill_settle_rows = static_cast<int>(key.bucket_rows);
     }
-    model::record_graph_result(metric, res);
+    model::record_graph_result(metric, res, fb_reason);
     if (key.mode == StepKind::solo_drafter_mega) {
         perf::state().record_mega_graph(!fb, fb ? fb_reason : nullptr, fb);
     }

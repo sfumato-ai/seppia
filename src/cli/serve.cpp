@@ -176,7 +176,7 @@ int serve(int argc, char** argv) {
             std::unique_ptr<Engine> engine;
             {
                 const std::string load_label =
-                    !f.model_id.empty() ? f.model_id : base_options.model_path.stem().string();
+                    !f.model_id.empty() ? f.model_id : os::path_utf8(base_options.model_path.stem());
                 LoadProgressHud loader(show_banner && os::is_tty_stdout(), load_label);
                 engine = open_engine(base_options);
             }
