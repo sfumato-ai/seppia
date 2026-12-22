@@ -2164,7 +2164,9 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
                            .allow_s8tc = allow_head_s8tc,
                            .allow_fp8_repack = false,
                            .allow_nvfp4_swizzle = false});
-    w->lm_head.nvfp4_act_mode = weights::Nvfp4ActMode::a16_only;
+    if (w->lm_head.format == weights::DenseFormat::nvfp4) {
+        w->lm_head.nvfp4_act_mode = weights::Nvfp4ActMode::a16_only;
+    }
 
     w->layers.resize(static_cast<std::size_t>(model.num_layers));
     w->resolved_policy.wproj.resize(static_cast<std::size_t>(model.num_layers), dense_fmt);
@@ -2411,15 +2413,21 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
             lw.moe.router_w = ld.bf16_matrix(mp + "gate.weight", experts, hidden);
             lw.moe.experts = ld.experts_for_layer(il, experts, moe_inter, hidden, {}, host_pool,
                                                   &w13_host, &w2_host);
-            lw.moe.shared_gate = ld.dense(mp + "shared_expert.gate_proj.weight", sh_inter, hidden,
-                                          {.repack_nvfp4_to_fp8 = repack_shared_nvfp4});
-            lw.moe.shared_up = ld.dense(mp + "shared_expert.up_proj.weight", sh_inter, hidden,
-                                        {.repack_nvfp4_to_fp8 = repack_shared_nvfp4});
-            lw.moe.shared_down = ld.dense(mp + "shared_expert.down_proj.weight", hidden, sh_inter,
-                                          {.repack_nvfp4_to_fp8 = repack_shared_nvfp4});
-            lw.moe.shared_gate.nvfp4_act_mode = weights::Nvfp4ActMode::a16_only;
-            lw.moe.shared_up.nvfp4_act_mode = weights::Nvfp4ActMode::a16_only;
-            lw.moe.shared_down.nvfp4_act_mode = weights::Nvfp4ActMode::a16_only;
+            auto load_shared_proj = [&](const std::string& name, int rows, int cols) {
+                weights::Dense proj = ld.dense(
+                    name, rows, cols,
+                    {.repack_nvfp4_to_fp8 = repack_shared_nvfp4, .allow_nvfp4_swizzle = false});
+                if (proj.format == weights::DenseFormat::nvfp4) {
+                    proj.nvfp4_act_mode = weights::Nvfp4ActMode::a16_only;
+                }
+                return proj;
+            };
+            lw.moe.shared_gate =
+                load_shared_proj(mp + "shared_expert.gate_proj.weight", sh_inter, hidden);
+            lw.moe.shared_up =
+                load_shared_proj(mp + "shared_expert.up_proj.weight", sh_inter, hidden);
+            lw.moe.shared_down =
+                load_shared_proj(mp + "shared_expert.down_proj.weight", hidden, sh_inter);
             lw.moe.shared_gate_inp = ld.dense(mp + "shared_expert_gate.weight", 1, hidden,
                                               {.force_fmt = weights::DenseFormat::bf16});
         }

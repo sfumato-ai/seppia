@@ -71,11 +71,6 @@ __device__ __forceinline__ void mbarrier_init(uint64_t* bar, uint32_t arrive_cou
     asm volatile("mbarrier.init.shared.b64 [%0], %1;" :: "r"(addr), "r"(arrive_count) : "memory");
 }
 
-__device__ __forceinline__ void mbarrier_arrive_cp_async(uint64_t* bar) {
-    const uint32_t addr = smem_addr(bar);
-    asm volatile("cp.async.mbarrier.arrive.shared.b64 [%0];" :: "r"(addr) : "memory");
-}
-
 __device__ __forceinline__ void mbarrier_arrive_cp_async_noinc(uint64_t* bar) {
     const uint32_t addr = smem_addr(bar);
     asm volatile("cp.async.mbarrier.arrive.noinc.shared.b64 [%0];" :: "r"(addr) : "memory");
