@@ -112,6 +112,7 @@ struct GgufWriter {
     }
 
     static constexpr uint32_t k_ggml_f32 = 0u;
+    static constexpr uint32_t k_ggml_q8_0 = 8u;
     static constexpr uint32_t k_ggml_bf16 = 30u;
 
     struct PendingTensor {
@@ -175,6 +176,28 @@ struct GgufWriter {
         std::vector<uint16_t> vals(ne_elems(ne));
         for (uint16_t& v : vals) v = f32_to_bf16(det_unit_f32(seed) * scale + offset);
         add_bf16_tensor(name, ne, vals);
+    }
+
+    void add_det_q8_0_tensor(std::string_view name, std::initializer_list<uint64_t> ne,
+                             uint64_t& seed, float scale) {
+        const std::size_t elems = ne_elems(ne);
+        if ((elems % 32u) != 0u) {
+            throw std::invalid_argument("GgufWriter: q8_0 elems not divisible by 32 for " +
+                                        std::string(name));
+        }
+        const std::size_t block_count = elems / 32u;
+        std::vector<std::byte> bytes(block_count * 34u);
+        const uint16_t scale_f16 = f32_to_f16(scale / 127.0f);
+        for (std::size_t b = 0; b < block_count; ++b) {
+            std::byte* block_ptr = bytes.data() + b * 34u;
+            std::memcpy(block_ptr, &scale_f16, sizeof(scale_f16));
+            auto* qs = reinterpret_cast<int8_t*>(block_ptr + 2u);
+            for (int i = 0; i < 32; ++i) {
+                seed = math::splitmix64(seed);
+                qs[i] = static_cast<int8_t>(static_cast<int>((seed >> 56) & 0x3Fu) - 32);
+            }
+        }
+        add_tensor(name, std::span<const uint64_t>(ne.begin(), ne.size()), k_ggml_q8_0, bytes);
     }
 
     void emit_tensors(std::size_t alignment = 32) {
