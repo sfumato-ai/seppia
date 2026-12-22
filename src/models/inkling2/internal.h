@@ -673,6 +673,9 @@ class Inkling2Runtime final : public ModelRuntime {
                                         const uint32_t* bitmask_host = nullptr,
                                         int bitmask_stride_words = 0) override;
     BatchResult step_batch(const BatchRequest& req) override;
+    bool describe_page_segments(std::span<const int32_t> page_ids,
+                                std::optional<SlotRef> state_slot,
+                                cuda::PackPlan& plan) const override;
     std::size_t pack_pages(std::span<const int32_t> page_ids, std::optional<SlotRef> state_slot,
                            void* dst_dev, std::size_t dst_cap_bytes,
                            std::size_t byte_offset = 0, Stream aux_stream = nullptr) override;

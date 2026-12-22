@@ -255,7 +255,7 @@ class HostRam final : public Store {
             cuda::drain_teardown(it->second);
             events_.erase(it);
         }
-        (void)slab_.free(id);
+        if (slab_.free(id).has_value()) evicted_ids_.push_back(id);
     }
 
     void clear(TierMask mask = TierMask::all) override {
@@ -263,7 +263,7 @@ class HostRam final : public Store {
         if (has_tier(mask, TierMask::l2_ram)) {
             for (auto& [id, ev] : events_) cuda::drain_teardown(ev);
             events_.clear();
-            (void)slab_.clear();
+            for (const SlabEvicted& ev : slab_.clear()) evicted_ids_.push_back(ev.id);
         }
         if (spill_tier_ && has_tier(mask, TierMask::l3_disk)) spill_tier_->clear(mask);
     }
@@ -311,10 +311,24 @@ class HostRam final : public Store {
         return persisted;
     }
 
+    void drain_evicted_ids(std::vector<uint64_t>& out) override {
+        std::vector<uint64_t> disk_evicted;
+        {
+            std::lock_guard lock(mu_);
+            if (!evicted_ids_.empty()) {
+                out.insert(out.end(), evicted_ids_.begin(), evicted_ids_.end());
+                evicted_ids_.clear();
+            }
+            if (spill_tier_) spill_tier_->drain_evicted_ids(disk_evicted);
+        }
+        for (uint64_t did : disk_evicted) out.push_back(wrap_spill_id(did));
+    }
+
   private:
     void drain_and_spill_locked(const std::vector<SlabEvicted>& evicted,
                                 uint64_t disk_protected = 0) {
         for (const SlabEvicted& ev : evicted) {
+            evicted_ids_.push_back(ev.id);
             if (auto it = events_.find(ev.id); it != events_.end()) {
                 cuda::drain_teardown(it->second);
                 events_.erase(it);
@@ -335,6 +349,7 @@ class HostRam final : public Store {
     Slab slab_;
     std::unordered_map<uint64_t, cuda::Event> events_;
     std::unique_ptr<Store> spill_tier_;
+    std::vector<uint64_t> evicted_ids_;
 };
 
 }  // namespace

@@ -455,8 +455,12 @@ class DiskStore final : public Store {
         commit_victims_locked(*plan);
         const auto replaced = std::find_if(slots_.begin(), slots_.end(),
                                            [&](const Slot& s) { return s.file_path == target; });
-        if (replaced == slots_.end()) slots_.push_back(std::move(next));
-        else *replaced = std::move(next);
+        if (replaced == slots_.end()) {
+            slots_.push_back(std::move(next));
+        } else {
+            evicted_ids_.push_back(replaced->id);
+            *replaced = std::move(next);
+        }
         used_bytes_ = used_bytes_ - plan->replaced_bytes + blob.size();
         ++next_id_;
         return id;
@@ -539,6 +543,13 @@ class DiskStore final : public Store {
             if (s.is_restorable) ++live;
         }
         return live;
+    }
+
+    void drain_evicted_ids(std::vector<uint64_t>& out) override {
+        std::lock_guard lock(mu_);
+        if (evicted_ids_.empty()) return;
+        out.insert(out.end(), evicted_ids_.begin(), evicted_ids_.end());
+        evicted_ids_.clear();
     }
 
   private:
@@ -635,16 +646,21 @@ class DiskStore final : public Store {
 
     bool erase_at_locked(std::size_t idx) {
         const Slot& slot = slots_[idx];
+        const uint64_t erased_id = slot.id;
         std::error_code ec;
         std::filesystem::remove(slot.file_path, ec);
         if (ec) return false;
         used_bytes_ -= slot.meta->payload_bytes;
         slots_.erase(slots_.begin() + static_cast<std::ptrdiff_t>(idx));
+        evicted_ids_.push_back(erased_id);
         return true;
     }
 
     void discard_at_locked(std::size_t idx) {
-        if (!erase_at_locked(idx)) slots_[idx].is_restorable = false;
+        if (!erase_at_locked(idx)) {
+            if (slots_[idx].is_restorable) evicted_ids_.push_back(slots_[idx].id);
+            slots_[idx].is_restorable = false;
+        }
     }
 
     bool evict_lru_locked(bool allow_warmed_prefix,
@@ -843,6 +859,7 @@ class DiskStore final : public Store {
     uint64_t next_id_ = 1;
     uint64_t clock_ = 0;
     std::vector<Slot> slots_;
+    std::vector<uint64_t> evicted_ids_;
 };
 
 }

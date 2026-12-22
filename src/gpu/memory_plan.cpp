@@ -833,6 +833,40 @@ void fill_max_startable_by_fmt(const ModelFootprint& fp, std::size_t avail_for_k
     }
 }
 
+std::string format_kv_fit_hint(const std::array<int, kv::k_format_count>& max_by_fmt,
+                               kv::Format cur_fmt, int target_ctx_tokens) {
+    const int cur_ctx = max_by_fmt[static_cast<std::size_t>(cur_fmt)];
+    std::optional<kv::Format> fit_fmt;
+    kv::Format best_fmt = cur_fmt;
+    int best_ctx = cur_ctx;
+    for (std::size_t i = 0; i < kv::k_format_count; ++i) {
+        const auto fmt = static_cast<kv::Format>(i);
+        const int ctx = max_by_fmt[i];
+        if (!fit_fmt.has_value() && ctx >= target_ctx_tokens) fit_fmt = fmt;
+        if (ctx > best_ctx) {
+            best_ctx = ctx;
+            best_fmt = fmt;
+        }
+    }
+    if (fit_fmt.has_value()) {
+        if (cur_ctx > 0) {
+            return "; try --ctx " + std::to_string(cur_ctx) + " or --kv " +
+                   std::string(kv::name_of(*fit_fmt));
+        }
+        return "; try --kv " + std::string(kv::name_of(*fit_fmt));
+    }
+    if (best_ctx > 0) {
+        if (best_fmt != cur_fmt && cur_ctx > 0) {
+            return "; max context is " + std::to_string(cur_ctx) + " tokens with --kv " +
+                   std::string(kv::name_of(cur_fmt)) + " or " + std::to_string(best_ctx) +
+                   " tokens with --kv " + std::string(kv::name_of(best_fmt));
+        }
+        return "; max context is " + std::to_string(best_ctx) + " tokens with --kv " +
+               std::string(kv::name_of(best_fmt));
+    }
+    return {};
+}
+
 std::size_t compute_direct_ple_cache_bytes(std::size_t aux_mmap_bytes,
                                            std::optional<std::size_t> requested,
                                            const HostMemInfo& mem) noexcept {
@@ -1168,10 +1202,12 @@ MemoryPlan plan_memory(std::span<const DeviceSnapshot> devices, const HostSnapsh
         fill_max_startable_by_fmt(
             fp, vram::sat_sub(primary_usable_res, vram::sat_add(primary_static_bytes, scratch_and_graph)),
             target_ctx_tokens, plan.max_startable_ctx_by_fmt);
-        plan.reject_reason = "insufficient primary VRAM for upfront KV cache (need " +
-                             format_mib(upfront_base_need) + " MiB, usable " +
-                             format_mib(primary_usable_res) + " MiB, deficit " +
-                             format_mib(upfront_base_need - primary_usable_res) + " MiB)";
+        plan.reject_reason =
+            "insufficient primary VRAM for upfront KV cache (need " +
+            format_mib(upfront_base_need) + " MiB, usable " + format_mib(primary_usable_res) +
+            " MiB, deficit " + format_mib(upfront_base_need - primary_usable_res) + " MiB)" +
+            format_kv_fit_hint(plan.max_startable_ctx_by_fmt, plan.resolved_kv_format,
+                               target_ctx_tokens);
         return plan;
     }
 
@@ -1322,10 +1358,12 @@ MemoryPlan plan_memory(std::span<const DeviceSnapshot> devices, const HostSnapsh
                 vram::sat_sub(primary_usable_spill,
                               vram::sat_add(primary_static_bytes, scratch_and_graph)),
                 target_ctx_tokens, plan.max_startable_ctx_by_fmt);
-            plan.reject_reason = "insufficient primary VRAM after spilled-MoE reserve (need " +
-                                 format_mib(upfront_base_need) + " MiB, usable " +
-                                 format_mib(primary_usable_spill) + " MiB, deficit " +
-                                 format_mib(upfront_base_need - primary_usable_spill) + " MiB)";
+            plan.reject_reason =
+                "insufficient primary VRAM after spilled-MoE reserve (need " +
+                format_mib(upfront_base_need) + " MiB, usable " + format_mib(primary_usable_spill) +
+                " MiB, deficit " + format_mib(upfront_base_need - primary_usable_spill) + " MiB)" +
+                format_kv_fit_hint(plan.max_startable_ctx_by_fmt, plan.resolved_kv_format,
+                                   target_ctx_tokens);
             return plan;
         }
         const std::size_t spill_moe_base = primary_usable_spill - upfront_base_need;
@@ -1361,6 +1399,23 @@ MemoryPlan plan_memory(std::span<const DeviceSnapshot> devices, const HostSnapsh
                                       vram::sat_sub(spill_moe_base, spill_pool_headroom),
                                       moe_host_cap, min_kv_reclaim_bytes, fp, req, eff_spill_mode,
                                       plan.expert_layers, plan.cards, plan.reject_reason)) {
+            std::size_t mand_moe = 0;
+            const std::size_t vmm_oh = spilled_layer_vmm_overhead_bytes(fp);
+            for (const LayerExpertFootprint& l : fp.moe_layers) {
+                const int min_s = compute_min_live_slots(l, req.max_decode_m, eff_spill_mode);
+                mand_moe = vram::sat_add(
+                    mand_moe,
+                    vram::sat_add(vram::mul_div_floor(static_cast<std::size_t>(min_s),
+                                                      l.expert_slab_bytes, 1),
+                                  vmm_oh));
+            }
+            const std::size_t kv_avail_after_moe = vram::sat_sub(
+                primary_usable_spill,
+                vram::sat_add(vram::sat_add(primary_static_bytes, scratch_and_graph), mand_moe));
+            fill_max_startable_by_fmt(fp, kv_avail_after_moe, target_ctx_tokens,
+                                      plan.max_startable_ctx_by_fmt);
+            plan.reject_reason += format_kv_fit_hint(
+                plan.max_startable_ctx_by_fmt, plan.resolved_kv_format, target_ctx_tokens);
             return plan;
         }
     }
@@ -1430,9 +1485,13 @@ MemoryPlan plan_memory(std::span<const DeviceSnapshot> devices, const HostSnapsh
         plan.kv_initial_mapped_pages = upfront_kv_pages;
         const std::size_t need_kv = kv_bytes_for_pages(kvf, plan.kv_reserved_pages);
         if (need_kv > primary_kv_avail_now) {
-            plan.reject_reason = "insufficient primary VRAM for contiguous KV cache (need " +
-                                 format_mib(need_kv) + " MiB, available " +
-                                 format_mib(primary_kv_avail_now) + " MiB)";
+            fill_max_startable_by_fmt(fp, primary_kv_avail_now, target_ctx_tokens,
+                                      plan.max_startable_ctx_by_fmt);
+            plan.reject_reason =
+                "insufficient primary VRAM for contiguous KV cache (need " + format_mib(need_kv) +
+                " MiB, available " + format_mib(primary_kv_avail_now) + " MiB)" +
+                format_kv_fit_hint(plan.max_startable_ctx_by_fmt, plan.resolved_kv_format,
+                                   target_ctx_tokens);
             return plan;
         }
     } else {
@@ -1449,11 +1508,18 @@ MemoryPlan plan_memory(std::span<const DeviceSnapshot> devices, const HostSnapsh
                               vram::sat_add(vram::sat_add(primary_static_bytes, scratch_and_graph),
                                             min_moe_vram_bytes));
             if (need_kv_with_oh > primary_kv_avail_max || need_kv_with_oh > max_possible_kv) {
-                plan.reject_reason = "requested context (" + std::to_string(plan.fitted_ctx_tokens) +
-                                     " tokens, " + format_mib(need_kv_with_oh) +
-                                     " MiB KV+headroom) exceeds primary VRAM + elastic MoE reclaim (" +
-                                     format_mib(std::min(primary_kv_avail_max, max_possible_kv)) +
-                                     " MiB)";
+                const std::size_t raw_kv_budget = std::min(primary_kv_avail_max, max_possible_kv);
+                const std::size_t grow_kv_budget = max_kv_bytes_for_grow_budget(
+                    raw_kv_budget, init_kv_bytes, kvf.vmm_rounding_bytes);
+                fill_max_startable_by_fmt(fp, grow_kv_budget, target_ctx_tokens,
+                                          plan.max_startable_ctx_by_fmt);
+                plan.reject_reason =
+                    "requested context (" + std::to_string(plan.fitted_ctx_tokens) + " tokens, " +
+                    format_mib(need_kv_with_oh) +
+                    " MiB KV+headroom) exceeds primary VRAM + elastic MoE reclaim (" +
+                    format_mib(raw_kv_budget) + " MiB)" +
+                    format_kv_fit_hint(plan.max_startable_ctx_by_fmt, plan.resolved_kv_format,
+                                       target_ctx_tokens);
                 return plan;
             }
         } else {

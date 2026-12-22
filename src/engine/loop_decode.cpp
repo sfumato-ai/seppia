@@ -147,14 +147,20 @@ bool Loop::try_admit_idle_slot0(const std::shared_ptr<Request>& req,
     }
     if (!matches) {
         if (store_ != nullptr) {
-            (void)park_idle_slot0_to_tier();
+            uint64_t protected_id = 0;
+            const int min_toks = kv_pool_.config().min_prefix_align_tokens;
+            if (const auto incoming_hit = store_->find_prefix(
+                    full_tokens, min_toks, effective_tenant_ns, req->image_digests)) {
+                protected_id = incoming_hit->id;
+            }
+            (void)park_idle_slot0_to_tier(protected_id);
         }
         release_idle_slot0();
         return false;
     }
 
     const int start_pos_tokens = static_cast<int>(cached_tokens);
-    const int page_tokens = kv_pool_.config().page_tokens;
+    const int saved_split = idle_slot0_.saved_split;
     const bool drafter_synced = idle_slot0_.drafter_synced;
     idle_slot0_ = {};
     AdmitSlotGuard slot_guard{*this, 0, false};
@@ -181,7 +187,7 @@ bool Loop::try_admit_idle_slot0(const std::shared_ptr<Request>& req,
     active_req->prefill_pos = start_pos_tokens;
     active_req->seq_tokens = start_pos_tokens;
     active_req->kv_synced_tokens = start_pos_tokens;
-    active_req->highest_saved_split = (start_pos_tokens / page_tokens) * page_tokens;
+    active_req->highest_saved_split = saved_split;
     active_req->neural_synced_pos = drafter_synced ? start_pos_tokens : -1;
     active_req->suffix_synced_pos = start_pos_tokens;
     active_req->is_prefilling = true;

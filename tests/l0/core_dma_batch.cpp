@@ -237,6 +237,139 @@ void test_dma_batch_and_pinned_freshness() {
     vram.check_clean("core_dma_batch_ops");
 }
 
+void test_pack_plan_coalesced_and_segment_cursor() {
+    GpuContext ctx;
+    VramScope vram;
+    {
+        constexpr int k_planes = 4;
+        constexpr int k_mapped_pages = 4096;
+        constexpr std::size_t k_page_bytes = 256;
+        constexpr std::size_t k_plane_bytes = static_cast<std::size_t>(k_mapped_pages) * k_page_bytes;
+
+        std::vector<cuda::DeviceBuffer> src_planes;
+        std::vector<cuda::DeviceBuffer> dst_planes;
+        src_planes.reserve(k_planes);
+        dst_planes.reserve(k_planes);
+        std::vector<std::vector<uint8_t>> host_src(k_planes);
+        for (int p = 0; p < k_planes; ++p) {
+            src_planes.emplace_back(k_plane_bytes);
+            dst_planes.emplace_back(k_plane_bytes);
+            host_src[static_cast<std::size_t>(p)].resize(k_plane_bytes);
+            auto& hs = host_src[static_cast<std::size_t>(p)];
+            for (std::size_t i = 0; i < k_plane_bytes; ++i) {
+                hs[i] = static_cast<uint8_t>(((i * 31u) + static_cast<std::size_t>(p) * 97u + 7u) &
+                                             0xFFu);
+            }
+            CUDA_CHECK(cudaMemcpyAsync(src_planes[static_cast<std::size_t>(p)].data(), hs.data(),
+                                       k_plane_bytes, cudaMemcpyHostToDevice, ctx.stream.get()));
+        }
+        ctx.sync();
+
+        {
+            cuda::PackPlan oob_plan;
+            const std::array<int32_t, 2> neg_pid{0, -1};
+            const std::array<int32_t, 2> hi_pid{0, k_mapped_pages};
+            const std::array<int32_t, 2> way_hi{1, k_mapped_pages + 50};
+            SEPPIA_TEST_THROWS(
+                cuda::append_coalesced_plane_segments(oob_plan, src_planes[0].data(), k_page_bytes,
+                                                      neg_pid, k_mapped_pages),
+                std::out_of_range);
+            SEPPIA_TEST_THROWS(
+                cuda::append_coalesced_plane_segments(oob_plan, src_planes[0].data(), k_page_bytes,
+                                                      hi_pid, k_mapped_pages),
+                std::out_of_range);
+            SEPPIA_TEST_THROWS(
+                cuda::append_coalesced_plane_segments(oob_plan, src_planes[0].data(), k_page_bytes,
+                                                      way_hi, k_mapped_pages),
+                std::out_of_range);
+        }
+
+        {
+            std::vector<int32_t> contig(k_mapped_pages);
+            for (int i = 0; i < k_mapped_pages; ++i) contig[static_cast<std::size_t>(i)] = i;
+            cuda::PackPlan plan;
+            for (int p = 0; p < k_planes; ++p) {
+                cuda::append_coalesced_plane_segments(plan, src_planes[static_cast<std::size_t>(p)].data(),
+                                                      k_page_bytes, contig, k_mapped_pages);
+            }
+            SEPPIA_TEST_EQ(plan.segments.size(), static_cast<std::size_t>(k_planes));
+            SEPPIA_TEST_EQ(plan.total_bytes, static_cast<std::size_t>(k_planes) * k_plane_bytes);
+
+            cuda::DeviceBuffer full_stage(plan.total_bytes);
+            cuda::SegmentCursor cur(plan.segments);
+            std::vector<cuda::DmaCopy> ops;
+            const std::size_t n = cur.next_pack_ops(full_stage.data(), plan.total_bytes, ops);
+            SEPPIA_TEST_EQ(n, plan.total_bytes);
+            SEPPIA_TEST_CHECK(ops.size() <= static_cast<std::size_t>(k_planes));
+            SEPPIA_TEST_CHECK(cur.done());
+        }
+
+        std::vector<std::vector<int32_t>> cases;
+        cases.push_back({});
+        cases.push_back({17});
+        cases.push_back({3, 4, 5, 6, 7});
+        cases.push_back({0, 1, 2, 3, 4, 5, 10, 11, 12, 13, 20, 21, 22});
+        cases.push_back({0, 2, 4, 6, 8, 1, 3, 5, 7, 9, 11});
+        {
+            std::vector<int32_t> big_contig(513);
+            for (int i = 0; i < 513; ++i) big_contig[static_cast<std::size_t>(i)] = i + 100;
+            cases.push_back(std::move(big_contig));
+        }
+
+        cuda::DmaBatch batch;
+        for (const std::vector<int32_t>& pids : cases) {
+            cuda::PackPlan src_plan;
+            cuda::PackPlan dst_plan;
+            for (int p = 0; p < k_planes; ++p) {
+                const auto pi = static_cast<std::size_t>(p);
+                dst_planes[pi].zero_async(ctx.stream.get());
+                cuda::append_coalesced_plane_segments(src_plan, src_planes[pi].data(), k_page_bytes,
+                                                      pids, k_mapped_pages);
+                cuda::append_coalesced_plane_segments(dst_plan, dst_planes[pi].data(), k_page_bytes,
+                                                      pids, k_mapped_pages);
+            }
+            SEPPIA_TEST_EQ(src_plan.total_bytes, dst_plan.total_bytes);
+            if (src_plan.total_bytes == 0) {
+                cuda::SegmentCursor cur(src_plan.segments);
+                SEPPIA_TEST_CHECK(cur.done());
+                continue;
+            }
+
+            constexpr std::size_t k_odd_chunk = 1021;
+            cuda::DeviceBuffer stage(k_odd_chunk);
+            cuda::SegmentCursor pack_cur(src_plan.segments);
+            cuda::SegmentCursor unpack_cur(dst_plan.segments);
+            std::vector<cuda::DmaCopy> ops;
+            std::size_t moved = 0;
+            while (moved < src_plan.total_bytes) {
+                const std::size_t take = std::min(k_odd_chunk, src_plan.total_bytes - moved);
+                const std::size_t p_n = pack_cur.next_pack_ops(stage.data(), take, ops);
+                SEPPIA_TEST_EQ(p_n, take);
+                batch.copy_async(ops, ctx.stream.get());
+                const std::size_t u_n = unpack_cur.next_unpack_ops(stage.data(), take, ops);
+                SEPPIA_TEST_EQ(u_n, take);
+                batch.copy_async(ops, ctx.stream.get());
+                moved += take;
+            }
+            SEPPIA_TEST_CHECK(pack_cur.done() && unpack_cur.done());
+            ctx.sync();
+
+            for (int p = 0; p < k_planes; ++p) {
+                const auto pi = static_cast<std::size_t>(p);
+                std::vector<uint8_t> got(k_plane_bytes, 0);
+                CUDA_CHECK(cudaMemcpy(got.data(), dst_planes[pi].data(), k_plane_bytes,
+                                      cudaMemcpyDeviceToHost));
+                for (int32_t pid : pids) {
+                    const std::size_t off = static_cast<std::size_t>(pid) * k_page_bytes;
+                    SEPPIA_TEST_CHECK(
+                        std::memcmp(got.data() + off, host_src[pi].data() + off, k_page_bytes) == 0);
+                }
+            }
+        }
+    }
+    vram.check_clean("core_dma_batch_pack_plan");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -248,5 +381,6 @@ int main(int argc, char** argv) {
     return seppia::test::run("core_dma_batch", [fast] {
         test_prewarm_and_snapshot_concurrent(fast);
         test_dma_batch_and_pinned_freshness();
+        test_pack_plan_coalesced_and_segment_cursor();
     });
 }

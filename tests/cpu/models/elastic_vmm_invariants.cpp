@@ -1325,7 +1325,7 @@ void test_issue463_single_conversation_growth_under_elastic_vmm() {
         InMemTierStore store(std::size_t{64} << 20);
         engine::LoopConfig lcfg{};
         lcfg.prefill_chunk_tokens = 2048;
-        lcfg.idle_vmm_reclaim_ms = 0;
+        lcfg.idle_vmm_reclaim_ms = 1;
         engine::Loop loop(rt, nullptr, &store, lcfg, make_inmem_tier_ops(rt, store));
 
         std::vector<int32_t> turn1 = make_conv_tokens(k_base_tokens, 9);

@@ -66,6 +66,7 @@ struct KvEvictedCheckpoint {
     int32_t checkpoint_slot = -1;
     uint64_t tenant_ns = 0;
     int matched_tokens = 0;
+    bool is_intermediate = false;
     std::vector<int32_t> page_ids;
     std::vector<int32_t> tokens;
     std::vector<tier::ImageDigest> image_digests;
@@ -196,6 +197,7 @@ class KvPool {
     void release_slot(int32_t slot_id);
 
     std::vector<int32_t> slot_pages(int32_t slot_id) const;
+    std::vector<int32_t> checkpoint_pages(int32_t ckpt_slot) const;
     std::vector<KvSlotSnapshot> active_slot_snapshots() const;
     bool is_slot_active(int32_t slot_id) const;
     int32_t page_refcount(int32_t page_id) const;
@@ -334,6 +336,7 @@ class KvPool {
                                                 std::span<const tier::ImageDigest> images,
                                                 uint64_t tenant_ns);
     std::vector<int32_t> collect_path_pages_locked(int32_t node_id) const;
+    std::vector<int32_t> checkpoint_pages_locked(int32_t ckpt_slot) const;
     std::vector<int32_t> collect_path_tokens_locked(int32_t node_id) const;
     std::pair<int32_t, uint64_t> match_tier_prefix_locked(
         std::span<const int32_t> prompt, std::span<const tier::ImageDigest> images,

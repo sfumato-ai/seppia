@@ -130,10 +130,12 @@ void test_lru_eviction_and_supersede() {
     SEPPIA_TEST_CHECK(!disk::put(*store, make_entry({99, 100}), oversized).has_value());
     SEPPIA_TEST_EQ(store->stats().disk->slots_used, 2);
 
+    SEPPIA_TEST_CHECK(disk::get(*store, *id1, read_buf));
     const auto b1_ext = make_blob(250, 11);
     const auto id1_ext = disk::put(*store, make_entry({1, 2, 3, 4, 5}), b1_ext);
     SEPPIA_TEST_CHECK(id1_ext.has_value());
-    SEPPIA_TEST_CHECK(store->meta(*id1) == nullptr);
+    SEPPIA_TEST_CHECK(store->meta(*id1) != nullptr);
+    SEPPIA_TEST_CHECK(store->meta(*id3) == nullptr);
     SEPPIA_TEST_CHECK(store->meta(*id1_ext) != nullptr);
     SEPPIA_TEST_EQ(store->stats().disk->used_bytes, std::size_t{450});
     SEPPIA_TEST_EQ(count_kv_files(tmp.path()), std::size_t{2});
@@ -411,7 +413,7 @@ void test_unremovable_snapshot_does_not_hide_shorter_prefix() {
 void test_layout_v3_metadata_and_corruption() {
     seppia::test::TempDir tmp("tier_disk_v3");
     Fingerprint fp{};
-    SEPPIA_TEST_EQ(fp.layout_version, uint32_t{4});
+    SEPPIA_TEST_EQ(fp.layout_version, uint32_t{5});
     fp.model_hash = 0x1122334455667788ULL;
     fp.policy_hash = 0x2233445566778899ULL;
     fp.kv_format = kv::Format::seal2;

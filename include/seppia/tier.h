@@ -121,7 +121,7 @@ struct Fingerprint {
     uint64_t edit_hash = 0;
     uint64_t drafter_hash = 0;
     kv::Format kv_format = kv::Format::int8;
-    uint32_t layout_version = 4;
+    uint32_t layout_version = 5;
     uint32_t kv_page_tokens = 16;
     RecurrentStateDtype recurrent_state_dtype = RecurrentStateDtype::fp32;
 
@@ -217,6 +217,7 @@ class Store {
     virtual Stats stats() const = 0;
     virtual std::vector<std::shared_ptr<const Meta>> list_entries() const { return {}; }
     virtual std::size_t flush_to_disk() { return 0; }
+    virtual void drain_evicted_ids(std::vector<uint64_t>& /*out*/) {}
 };
 
 inline constexpr std::size_t k_default_disk_budget_bytes = std::size_t{16} << 30;

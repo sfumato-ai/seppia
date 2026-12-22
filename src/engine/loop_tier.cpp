@@ -54,6 +54,15 @@ void Loop::reload_tier_index() {
     }
 }
 
+void Loop::drain_store_evictions() {
+    if (store_ == nullptr) return;
+    std::vector<uint64_t> evicted_ids;
+    store_->drain_evicted_ids(evicted_ids);
+    for (uint64_t id : evicted_ids) {
+        kv_pool_.detach_tier_entry(id);
+    }
+}
+
 std::size_t Loop::force_park_to_disk() {
     if (store_ == nullptr) return 0;
     auto cmd = std::make_shared<ControlCmd>();
@@ -86,10 +95,13 @@ bool Loop::park_snapshot_to_tier(tier::Entry entry, std::span<const int32_t> pag
     }
 
     const bool use_bg_disk =
-        !sync_disk &&
-        (store_->kind() == tier::Kind::disk || store_->kind() == tier::Kind::host_and_disk) &&
+        !sync_disk && store_->kind() == tier::Kind::disk &&
         ops_.snapshot_pages_to_bytes != nullptr && bg_park_worker_.joinable();
     if (use_bg_disk) {
+        if (bg_park_has_matching_prefix(entry.tokens, entry.image_digests, entry.tenant_ns,
+                                        static_cast<int>(entry.tokens.size()), true)) {
+            return true;
+        }
         std::vector<std::byte> blob;
         if (!ops_.snapshot_pages_to_bytes(page_ids, state_slot, blob)) return false;
         enqueue_bg_park(std::move(entry), std::move(blob), protected_id);
@@ -98,9 +110,9 @@ bool Loop::park_snapshot_to_tier(tier::Entry entry, std::span<const int32_t> pag
 
     if (ops_.park_pages == nullptr) return false;
     uint64_t store_id = 0;
-    if (!ops_.park_pages(entry, page_ids, state_slot, protected_id, store_id) || store_id == 0) {
-        return false;
-    }
+    const bool ok = ops_.park_pages(entry, page_ids, state_slot, protected_id, store_id);
+    drain_store_evictions();
+    if (!ok || store_id == 0) return false;
     (void)kv_pool_.attach_tier_entry(entry.tokens, entry.image_digests, entry.tenant_ns, store_id);
     return true;
 }
@@ -119,107 +131,116 @@ void Loop::park_evicted_checkpoint(const KvEvictedCheckpoint& evicted) {
         models::SlotRef{evicted.checkpoint_slot, models::SlotKind::checkpoint}, false);
 }
 
-bool Loop::park_active_to_tier(const ActiveReq& ar, bool warmed_prefix) {
-    if (store_ == nullptr || cfg_.cache_isolation == tier::CacheIsolation::off) return false;
+int Loop::park_prefix_for_slot(int32_t slot_id, std::span<const int32_t> tokens,
+                               std::span<const tier::ImageDigest> image_digests,
+                               uint64_t eff_tenant, int highest_saved_split, int prompt_tokens,
+                               bool warmed_prefix, uint64_t protected_id) {
+    if (store_ == nullptr || cfg_.cache_isolation == tier::CacheIsolation::off) return 0;
     const int page_tokens = kv_pool_.config().page_tokens;
     const int align = std::max(page_tokens, kv_pool_.config().min_prefix_align_tokens);
+    const int min_tokens = warmed_prefix ? align : std::max(align, cfg_.min_park_tokens);
+    const int kv_tokens = static_cast<int>(tokens.size());
+    if (kv_tokens < min_tokens) return 0;
+
+    const bool parks_slot_state = batch_spec_.branch_mode == models::BranchMode::checkpointed;
+    const std::vector<int32_t> slot_pids = kv_pool_.slot_pages(slot_id);
+
+    auto try_park_at = [&](int prefix_tokens, bool allow_active_state) -> int {
+        if (prefix_tokens < min_tokens || prefix_tokens > kv_tokens ||
+            (prefix_tokens % align) != 0) {
+            return 0;
+        }
+        const int need_pages = prefix_tokens / page_tokens;
+        tier::Entry entry{};
+        entry.tokens.assign(tokens.begin(),
+                            tokens.begin() + static_cast<std::ptrdiff_t>(prefix_tokens));
+        entry.warmed_prefix = warmed_prefix;
+        entry.tenant_ns = eff_tenant;
+        for (const tier::ImageDigest& img : image_digests) {
+            if (img.start_token >= prefix_tokens) break;
+            if (img.start_token + img.token_count > prefix_tokens) return 0;
+            entry.image_digests.push_back(img);
+        }
+
+        std::optional<models::SlotRef> state_slot;
+        std::vector<int32_t> ckpt_pids;
+        std::span<const int32_t> park_pids;
+        if (parks_slot_state && allow_active_state && prefix_tokens == kv_tokens) {
+            if (static_cast<int>(slot_pids.size()) < need_pages) return 0;
+            state_slot = models::SlotRef{slot_id, models::SlotKind::active};
+            park_pids = std::span<const int32_t>(slot_pids.data(),
+                                                 static_cast<std::size_t>(need_pages));
+        } else if (parks_slot_state) {
+            const int32_t ckpt_slot =
+                kv_pool_.find_checkpoint_slot(entry.tokens, entry.image_digests, entry.tenant_ns);
+            if (ckpt_slot < 0) return 0;
+            ckpt_pids = kv_pool_.checkpoint_pages(ckpt_slot);
+            if (static_cast<int>(ckpt_pids.size()) != need_pages) return 0;
+            state_slot = models::SlotRef{ckpt_slot, models::SlotKind::checkpoint};
+            park_pids = ckpt_pids;
+        } else {
+            if (static_cast<int>(slot_pids.size()) < need_pages) return 0;
+            park_pids = std::span<const int32_t>(slot_pids.data(),
+                                                 static_cast<std::size_t>(need_pages));
+        }
+
+        const bool ok =
+            park_snapshot_to_tier(std::move(entry), park_pids, state_slot, warmed_prefix, protected_id);
+        if (ok && warmed_prefix) {
+            drain_bg_park();
+            (void)store_->flush_to_disk();
+            drain_store_evictions();
+        }
+        return ok ? prefix_tokens : 0;
+    };
+
+    const int aligned_tokens = (kv_tokens / align) * align;
+    if (parks_slot_state) {
+        if ((kv_tokens % align) == 0) {
+            const int parked = try_park_at(kv_tokens, true);
+            if (parked > 0) return parked;
+        }
+        if (highest_saved_split > 0) {
+            const int parked = try_park_at((highest_saved_split / align) * align, false);
+            if (parked > 0) return parked;
+        }
+        if (aligned_tokens != (highest_saved_split / align) * align) {
+            return try_park_at(aligned_tokens, false);
+        }
+        return 0;
+    }
+
+    if (prompt_tokens > 0) {
+        const int aligned_prompt = (std::min(prompt_tokens, kv_tokens) / align) * align;
+        if (aligned_prompt >= min_tokens && aligned_prompt < aligned_tokens) {
+            const int parked_prompt = try_park_at(aligned_prompt, false);
+            if (aligned_tokens - aligned_prompt >= min_tokens) {
+                const int parked_full = try_park_at(aligned_tokens, false);
+                return parked_full > 0 ? parked_full : parked_prompt;
+            }
+            return parked_prompt;
+        }
+    }
+    return try_park_at(aligned_tokens, false);
+}
+
+bool Loop::park_active_to_tier(const ActiveReq& ar, bool warmed_prefix) {
     const int raw_kv = (ar.is_prefilling || ar.req->committed_gen.empty())
                            ? ar.seq_tokens
                            : std::max(0, ar.seq_tokens - 1);
     const int kv_tokens = std::clamp(raw_kv, 0, static_cast<int>(ar.all_tokens.size()));
-    const bool parks_slot_state = batch_spec_.branch_mode == models::BranchMode::checkpointed;
-    const bool is_slot_on_boundary = (kv_tokens % align) == 0;
-    const int state_tokens =
-        (parks_slot_state && !is_slot_on_boundary) ? ar.highest_saved_split : kv_tokens;
-    const int aligned_tokens = (state_tokens / align) * align;
-    const int min_tokens = warmed_prefix ? align : std::max(align, cfg_.min_park_tokens);
-    if (aligned_tokens < min_tokens || (parks_slot_state && aligned_tokens != state_tokens)) {
-        return false;
-    }
-
-    const int need_pages = aligned_tokens / page_tokens;
-    const std::vector<int32_t> slot_pids = kv_pool_.slot_pages(ar.slot_id);
-    if (static_cast<int>(slot_pids.size()) < need_pages) return false;
-
-    tier::Entry entry{};
-    entry.tokens.assign(ar.all_tokens.begin(),
-                        ar.all_tokens.begin() + static_cast<std::ptrdiff_t>(aligned_tokens));
-    entry.warmed_prefix = warmed_prefix;
-    entry.tenant_ns = tier::effective_tenant_ns(cfg_.cache_isolation, ar.req->tenant_ns);
-    for (const tier::ImageDigest& img : ar.req->image_digests) {
-        if (img.start_token < aligned_tokens) entry.image_digests.push_back(img);
-    }
-
-    std::optional<models::SlotRef> state_slot;
-    if (parks_slot_state && is_slot_on_boundary) {
-        state_slot = models::SlotRef{ar.slot_id, models::SlotKind::active};
-    } else if (parks_slot_state) {
-        const int32_t checkpoint_slot =
-            kv_pool_.find_checkpoint_slot(entry.tokens, entry.image_digests, entry.tenant_ns);
-        if (checkpoint_slot < 0) return false;
-        state_slot = models::SlotRef{checkpoint_slot, models::SlotKind::checkpoint};
-    }
-    const std::span<const int32_t> park_pids(slot_pids.data(),
-                                             static_cast<std::size_t>(need_pages));
-    const bool ok = park_snapshot_to_tier(std::move(entry), park_pids, state_slot, warmed_prefix);
-    if (ok && warmed_prefix) {
-        drain_bg_park();
-        (void)store_->flush_to_disk();
-    }
-    return ok;
+    const uint64_t eff_tenant = tier::effective_tenant_ns(cfg_.cache_isolation, ar.req->tenant_ns);
+    return park_prefix_for_slot(
+               ar.slot_id,
+               std::span<const int32_t>(ar.all_tokens.data(), static_cast<std::size_t>(kv_tokens)),
+               ar.req->image_digests, eff_tenant, ar.highest_saved_split, 0, warmed_prefix) > 0;
 }
 
-bool Loop::park_idle_slot0_to_tier() {
-    if (!idle_slot0_.active || store_ == nullptr ||
-        cfg_.cache_isolation == tier::CacheIsolation::off) {
-        return false;
-    }
-    const int page_tokens = kv_pool_.config().page_tokens;
-    const int align = std::max(page_tokens, kv_pool_.config().min_prefix_align_tokens);
-    const int min_park = std::max(align, cfg_.min_park_tokens);
-    const int kv_tokens = static_cast<int>(idle_slot0_.tokens.size());
-    const int aligned_tokens = (kv_tokens / align) * align;
-    if (aligned_tokens < min_park) return false;
-
-    const bool parks_slot_state = batch_spec_.branch_mode == models::BranchMode::checkpointed;
-    if (parks_slot_state && aligned_tokens != kv_tokens) return false;
-
-    const std::vector<int32_t> slot_pids = kv_pool_.slot_pages(0);
-    auto park_prefix = [&](int prefix_tokens) -> bool {
-        const int need_pages = prefix_tokens / page_tokens;
-        if (prefix_tokens < min_park || static_cast<int>(slot_pids.size()) < need_pages) {
-            return false;
-        }
-        tier::Entry entry{};
-        entry.tokens.assign(idle_slot0_.tokens.begin(),
-                            idle_slot0_.tokens.begin() + static_cast<std::ptrdiff_t>(prefix_tokens));
-        entry.tenant_ns = idle_slot0_.tenant_ns;
-        for (const tier::ImageDigest& img : idle_slot0_.image_digests) {
-            if (img.start_token >= prefix_tokens) break;
-            if (img.start_token + img.token_count > prefix_tokens) return false;
-            entry.image_digests.push_back(img);
-        }
-        const std::optional<models::SlotRef> state_slot =
-            parks_slot_state
-                ? std::optional<models::SlotRef>(models::SlotRef{0, models::SlotKind::active})
-                : std::nullopt;
-        const std::span<const int32_t> park_pids(slot_pids.data(),
-                                                 static_cast<std::size_t>(need_pages));
-        return park_snapshot_to_tier(std::move(entry), park_pids, state_slot, false);
-    };
-
-    if (!parks_slot_state) {
-        const int aligned_prompt =
-            (std::min(idle_slot0_.prompt_tokens, kv_tokens) / align) * align;
-        if (aligned_prompt >= min_park && aligned_prompt < aligned_tokens) {
-            const bool ok_prompt = park_prefix(aligned_prompt);
-            if (aligned_tokens - aligned_prompt >= min_park) {
-                return park_prefix(aligned_tokens) || ok_prompt;
-            }
-            return ok_prompt;
-        }
-    }
-    return park_prefix(aligned_tokens);
+int Loop::park_idle_slot0_to_tier(uint64_t protected_id) {
+    if (!idle_slot0_.active) return 0;
+    return park_prefix_for_slot(0, idle_slot0_.tokens, idle_slot0_.image_digests,
+                                idle_slot0_.tenant_ns, idle_slot0_.saved_split,
+                                idle_slot0_.prompt_tokens, false, protected_id);
 }
 
 bool Loop::park_cached_branches_above(int page_limit, uint64_t protected_id) {
@@ -309,6 +330,7 @@ std::size_t Loop::run_force_park_on_worker() {
     }
     drain_bg_park();
     const std::size_t flushed = store_->flush_to_disk();
+    drain_store_evictions();
     return std::max(parked, flushed);
 }
 
@@ -410,6 +432,7 @@ void Loop::bg_park_main() noexcept {
         try {
             if (store_ != nullptr) {
                 const auto id = store_->park_bytes(job.entry, job.blob, job.protected_id);
+                drain_store_evictions();
                 if (id.has_value() && *id != 0) {
                     (void)kv_pool_.attach_tier_entry(job.entry.tokens, job.entry.image_digests,
                                                      job.entry.tenant_ns, *id);

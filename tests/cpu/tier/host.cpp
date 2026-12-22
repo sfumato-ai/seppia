@@ -221,7 +221,7 @@ void test_slab_churn_longest_prefix_and_bounds() {
         const auto p3 = slab.alloc(make_entry({1, 2, 3}), 256);
         const auto p6 = slab.alloc(make_entry({1, 2, 3, 4, 5, 6}), 256);
         SEPPIA_TEST_CHECK(p3.has_value() && p6.has_value());
-        SEPPIA_TEST_CHECK(slab.meta(p3->id) == nullptr);
+        SEPPIA_TEST_CHECK(slab.meta(p3->id) != nullptr);
 
         const auto branch_a = slab.alloc(make_entry({1, 2, 3, 4, 5, 6, 7, 8, 9}), 256);
         const auto branch_b = slab.alloc(make_entry({1, 2, 3, 99, 100}), 256);
@@ -349,11 +349,17 @@ int main() {
         std::vector<SlabEvicted> evicted;
         const auto a_ext = slab.alloc(make_entry({1, 2, 3, 4, 5}), 256, &evicted);
         SEPPIA_TEST_CHECK(a_ext.has_value());
-        SEPPIA_TEST_CHECK(evicted.size() == 1);
+        SEPPIA_TEST_CHECK(slab.meta(a->id) != nullptr);
+
+        evicted.clear();
+        const auto a_exact = slab.alloc(make_entry({1, 2, 3}), 256, &evicted);
+        SEPPIA_TEST_CHECK(a_exact.has_value());
+        SEPPIA_TEST_EQ(evicted.size(), std::size_t{1});
         SEPPIA_TEST_CHECK(evicted[0].id == a->id);
         SEPPIA_TEST_CHECK(evicted[0].superseded);
         SEPPIA_TEST_CHECK(slab.meta(a->id) == nullptr);
-        SEPPIA_TEST_CHECK(a_ext->offset_bytes == 0);
+        SEPPIA_TEST_CHECK(slab.meta(a_ext->id) != nullptr);
+        SEPPIA_TEST_CHECK(a_exact->offset_bytes == 0);
     }
 
     {

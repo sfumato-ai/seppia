@@ -33,6 +33,7 @@ struct LoopHostOps {
     std::function<void()> on_worker_start;
     std::function<void()> on_worker_stop;
     std::function<void()> drain_stream;
+    std::function<void()> fence_park_reads;
     std::function<std::pair<std::size_t, std::size_t>()> query_vram_bytes;
     std::function<bool(const tier::Entry& entry, std::span<const int32_t> page_ids,
                        std::optional<models::SlotRef> state_slot, uint64_t protected_id,
@@ -51,7 +52,7 @@ struct LoopConfig {
     int prefill_chunk_tokens = 2048;
     int min_park_tokens = 256;
     int itl_target_ms = 0;
-    int idle_vmm_reclaim_ms = 5000;
+    int idle_vmm_reclaim_ms = 60000;
     bool use_multi_slot_spec = true;
     tier::CacheIsolation cache_isolation = tier::CacheIsolation::global;
     draft::SpecPolicyConfig spec_policy{};
@@ -212,6 +213,7 @@ class Loop {
         bool active = false;
         uint64_t tenant_ns = 0;
         int prompt_tokens = 0;
+        int saved_split = 0;
         std::vector<int32_t> tokens;
         std::vector<tier::ImageDigest> image_digests;
         bool drafter_synced = false;
@@ -250,7 +252,7 @@ class Loop {
     void invalidate_pending_batch_draft_slot(int32_t slot_id) noexcept;
     GrammarAsyncWorker& ensure_grammar_worker();
     void release_idle_slot0() noexcept;
-    bool park_idle_slot0_to_tier();
+    int park_idle_slot0_to_tier(uint64_t protected_id = 0);
     bool park_cached_branches_above(int page_limit, uint64_t protected_id = 0);
     bool try_admit_idle_slot0(const std::shared_ptr<Request>& req,
                               std::vector<int32_t>& full_tokens);
@@ -367,9 +369,15 @@ class Loop {
     bool commit_tokens(ActiveReq& ar, std::span<const int32_t> tokens,
                        std::span<const TokenLogprob> logprobs, FinishReason& out_reason);
     void reload_tier_index();
+    void drain_store_evictions();
+    void fence_park_reads() noexcept;
     bool park_snapshot_to_tier(tier::Entry entry, std::span<const int32_t> page_ids,
                                std::optional<models::SlotRef> state_slot, bool sync_disk,
                                uint64_t protected_id = 0);
+    int park_prefix_for_slot(int32_t slot_id, std::span<const int32_t> tokens,
+                             std::span<const tier::ImageDigest> image_digests, uint64_t eff_tenant,
+                             int highest_saved_split, int prompt_tokens, bool warmed_prefix,
+                             uint64_t protected_id = 0);
     void park_evicted_checkpoint(const KvEvictedCheckpoint& evicted);
     bool park_active_to_tier(const ActiveReq& ar, bool warmed_prefix);
     std::size_t run_force_park_on_worker();

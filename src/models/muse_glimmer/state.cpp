@@ -35,35 +35,28 @@ void grow_and_zero_heap(cuda::Heap& heap, void* base, std::size_t target_bytes,
     }
 }
 
-std::vector<cuda::DeviceSegment> build_pack_segments(const State& st, const ArchParams& arch,
-                                                     std::span<const int32_t> page_ids,
-                                                     std::optional<SlotRef> state_slot) {
-    std::vector<cuda::DeviceSegment> segs;
+void describe_muse_glimmer_segments(const State& st, const ArchParams& arch,
+                                    std::span<const int32_t> page_ids,
+                                    std::optional<SlotRef> state_slot, cuda::PackPlan& plan) {
     const KvLayerBytes pb =
         single_full_layer_kv_bytes(st.kv_fmt, kernels::attn::k_kv_page_tokens, arch);
-    segs.reserve(page_ids.size() * static_cast<std::size_t>(st.num_full) * 3u +
-                 (state_slot.has_value() ? static_cast<std::size_t>(st.num_swa) * 2u : 0u));
+    plan.clear();
+    plan.segments.reserve(static_cast<std::size_t>(st.num_full) * 3u +
+                          (state_slot.has_value() ? static_cast<std::size_t>(st.num_swa) * 2u : 0u));
 
-    for (int32_t pid : page_ids) {
-        SEPPIA_CHECK(pid >= 0 && pid < st.mapped_kv_pages,
-                     "muse_glimmer::pack_pages: page_id out of range");
-        for (int f = 0; f < st.num_full; ++f) {
-            const auto fi = static_cast<std::size_t>(f);
-            if (pb.k > 0) {
-                segs.push_back({static_cast<std::byte*>(st.kv_k[fi]) +
-                                    static_cast<std::size_t>(pid) * pb.k,
-                                pb.k});
-            }
-            if (pb.v > 0) {
-                segs.push_back({static_cast<std::byte*>(st.kv_v[fi]) +
-                                    static_cast<std::size_t>(pid) * pb.v,
-                                pb.v});
-            }
-            if (pb.aux > 0) {
-                segs.push_back({static_cast<std::byte*>(st.kv_aux[fi]) +
-                                    static_cast<std::size_t>(pid) * pb.aux,
-                                pb.aux});
-            }
+    for (int f = 0; f < st.num_full; ++f) {
+        const auto fi = static_cast<std::size_t>(f);
+        if (pb.k > 0) {
+            cuda::append_coalesced_plane_segments(plan, st.kv_k[fi], pb.k, page_ids,
+                                                  st.mapped_kv_pages);
+        }
+        if (pb.v > 0) {
+            cuda::append_coalesced_plane_segments(plan, st.kv_v[fi], pb.v, page_ids,
+                                                  st.mapped_kv_pages);
+        }
+        if (pb.aux > 0) {
+            cuda::append_coalesced_plane_segments(plan, st.kv_aux[fi], pb.aux, page_ids,
+                                                  st.mapped_kv_pages);
         }
     }
 
@@ -71,14 +64,14 @@ std::vector<cuda::DeviceSegment> build_pack_segments(const State& st, const Arch
         const int sid = state_slot->kind == SlotKind::checkpoint ? (st.max_slots + state_slot->id)
                                                                  : state_slot->id;
         SEPPIA_CHECK(sid >= 0 && sid < st.max_slots + st.checkpoint_slots,
-                     "muse_glimmer::pack_pages: state_slot out of range");
+                     "muse_glimmer::describe_page_segments: state_slot out of range");
         if (st.num_swa > 0 && st.swa_ring_slot_stride_bytes > 0) {
             const std::size_t ring_b = static_cast<std::size_t>(st.swa_ring_slot_stride_bytes);
-            const int64_t off = static_cast<int64_t>(sid) * st.swa_ring_slot_stride_bytes;
+            const std::size_t off = static_cast<std::size_t>(sid) * ring_b;
             for (int s = 0; s < st.num_swa; ++s) {
                 const auto si = static_cast<std::size_t>(s);
-                segs.push_back({static_cast<std::byte*>(st.swa_k_ring[si]) + off, ring_b});
-                segs.push_back({static_cast<std::byte*>(st.swa_v_ring[si]) + off, ring_b});
+                plan.push(static_cast<std::byte*>(st.swa_k_ring[si]) + off, ring_b);
+                plan.push(static_cast<std::byte*>(st.swa_v_ring[si]) + off, ring_b);
             }
         }
         if (kv::is_sealed(st.kv_fmt) && st.num_full > 0) {
@@ -86,22 +79,23 @@ std::vector<cuda::DeviceSegment> build_pack_segments(const State& st, const Arch
                 kernels::attn::gqa_seal_sink_bytes(arch.kv_heads, arch.head_dim);
             const std::size_t win_b =
                 kernels::attn::gqa_seal_win_bytes(arch.kv_heads, arch.head_dim);
-            const int64_t so = static_cast<int64_t>(sid) * st.sink_slot_stride;
-            const int64_t wo = static_cast<int64_t>(sid) * st.win_slot_stride;
+            const std::size_t so =
+                static_cast<std::size_t>(sid) * static_cast<std::size_t>(st.sink_slot_stride);
+            const std::size_t wo =
+                static_cast<std::size_t>(sid) * static_cast<std::size_t>(st.win_slot_stride);
             for (int f = 0; f < st.num_full; ++f) {
                 const auto fi = static_cast<std::size_t>(f);
                 if (st.kv_k_sink[fi] != nullptr && sink_b > 0) {
-                    segs.push_back({static_cast<std::byte*>(st.kv_k_sink[fi]) + so, sink_b});
-                    segs.push_back({static_cast<std::byte*>(st.kv_v_sink[fi]) + so, sink_b});
+                    plan.push(static_cast<std::byte*>(st.kv_k_sink[fi]) + so, sink_b);
+                    plan.push(static_cast<std::byte*>(st.kv_v_sink[fi]) + so, sink_b);
                 }
                 if (st.kv_k_win[fi] != nullptr && win_b > 0) {
-                    segs.push_back({static_cast<std::byte*>(st.kv_k_win[fi]) + wo, win_b});
-                    segs.push_back({static_cast<std::byte*>(st.kv_v_win[fi]) + wo, win_b});
+                    plan.push(static_cast<std::byte*>(st.kv_k_win[fi]) + wo, win_b);
+                    plan.push(static_cast<std::byte*>(st.kv_v_win[fi]) + wo, win_b);
                 }
             }
         }
     }
-    return segs;
 }
 
 }  // namespace
@@ -914,39 +908,32 @@ void Runtime::copy_kv_pages(std::span<const int32_t> dst_pages,
     }
 }
 
+void Runtime::prepare_page_transfer(Stream stream, std::optional<SlotRef> state_slot) {
+    if (state_slot.has_value()) {
+        flush_pending_swa_if_needed(stream);
+    }
+}
+
+bool Runtime::describe_page_segments(std::span<const int32_t> page_ids,
+                                     std::optional<SlotRef> state_slot,
+                                     cuda::PackPlan& plan) const {
+    describe_muse_glimmer_segments(*state_, weights_->arch, page_ids, state_slot, plan);
+    return true;
+}
+
 std::size_t Runtime::pack_pages(std::span<const int32_t> page_ids,
                                 std::optional<SlotRef> state_slot, void* dst_dev,
                                 std::size_t dst_cap_bytes, std::size_t byte_offset,
                                 Stream aux_stream) {
-    State& st = *state_;
-    const std::vector<cuda::DeviceSegment> segs =
-        build_pack_segments(st, weights_->arch, page_ids, state_slot);
-    const std::size_t total = cuda::total_segment_bytes(segs);
-    if (dst_dev == nullptr || dst_cap_bytes == 0) return total;
-    Stream s = aux_stream != nullptr ? aux_stream : stream_.get();
-    if (state_slot.has_value()) {
-        flush_pending_swa_if_needed(stream_.get());
-        if (aux_stream != nullptr && aux_stream != stream_.get()) {
-            cuda::sync_setup(stream_.get());
-        }
-    }
-    return cuda::pack_segments_window(st.park_dma, segs, dst_dev, dst_cap_bytes, byte_offset, s);
+    return pack_runtime_pages(*this, state_->park_dma, page_ids, state_slot, dst_dev, dst_cap_bytes,
+                              byte_offset, aux_stream);
 }
 
 void Runtime::unpack_pages(std::span<const int32_t> page_ids, std::optional<SlotRef> state_slot,
                            const void* src_dev, std::size_t src_bytes, std::size_t byte_offset,
                            Stream aux_stream) {
-    State& st = *state_;
-    const std::vector<cuda::DeviceSegment> segs =
-        build_pack_segments(st, weights_->arch, page_ids, state_slot);
-    Stream s = aux_stream != nullptr ? aux_stream : stream_.get();
-    if (state_slot.has_value()) {
-        flush_pending_swa_if_needed(stream_.get());
-        if (aux_stream != nullptr && aux_stream != stream_.get()) {
-            cuda::sync_setup(stream_.get());
-        }
-    }
-    cuda::unpack_segments_window(st.park_dma, segs, src_dev, src_bytes, byte_offset, s);
+    unpack_runtime_pages(*this, state_->park_dma, page_ids, state_slot, src_dev, src_bytes,
+                         byte_offset, aux_stream);
 }
 
 bool Runtime::sleep_to_ram(std::size_t ram_floor_bytes) {

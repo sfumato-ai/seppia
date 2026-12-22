@@ -1,5 +1,6 @@
 #pragma once
 
+#include "core/dma_batch.h"
 #include "models/common/batch.h"
 #include "seppia/draft.h"
 #include "seppia/edit.h"
@@ -240,6 +241,13 @@ class ModelRuntime {
         return {};
     }
     virtual BatchResult step_batch(const BatchRequest& /*req*/) { return {}; }
+    virtual void prepare_page_transfer(Stream /*stream*/, std::optional<SlotRef> /*state_slot*/) {}
+    virtual bool describe_page_segments(std::span<const int32_t> /*page_ids*/,
+                                        std::optional<SlotRef> /*state_slot*/,
+                                        cuda::PackPlan& /*plan*/) const {
+        return false;
+    }
+    virtual void finalize_page_unpack(Stream /*stream*/, std::optional<SlotRef> /*state_slot*/) {}
     virtual std::size_t pack_pages(std::span<const int32_t> /*page_ids*/,
                                    std::optional<SlotRef> /*state_slot*/, void* /*dst_dev*/,
                                    std::size_t /*dst_cap_bytes*/,
@@ -288,6 +296,39 @@ class ModelRuntime {
     virtual ElasticCacheState elastic_cache_state() const noexcept { return {}; }
     virtual int effective_prefill_chunk_tokens() const noexcept { return 0; }
 };
+
+inline std::size_t pack_runtime_pages(ModelRuntime& rt, cuda::DmaBatch& dma,
+                                      std::span<const int32_t> page_ids,
+                                      std::optional<SlotRef> state_slot, void* dst_dev,
+                                      std::size_t dst_cap_bytes, std::size_t byte_offset = 0,
+                                      Stream aux_stream = nullptr) {
+    const bool measure_only = (dst_dev == nullptr || dst_cap_bytes == 0);
+    if (!measure_only && (aux_stream == nullptr || aux_stream == rt.stream())) {
+        rt.prepare_page_transfer(rt.stream(), state_slot);
+    }
+    cuda::PackPlan plan;
+    if (!rt.describe_page_segments(page_ids, state_slot, plan)) return 0;
+    if (measure_only) return plan.total_bytes;
+    Stream s = aux_stream != nullptr ? aux_stream : rt.stream();
+    return cuda::pack_segments_window(dma, plan.segments, dst_dev, dst_cap_bytes, byte_offset, s);
+}
+
+inline void unpack_runtime_pages(ModelRuntime& rt, cuda::DmaBatch& dma,
+                                 std::span<const int32_t> page_ids,
+                                 std::optional<SlotRef> state_slot, const void* src_dev,
+                                 std::size_t src_bytes, std::size_t byte_offset = 0,
+                                 Stream aux_stream = nullptr) {
+    if (aux_stream == nullptr || aux_stream == rt.stream()) {
+        rt.prepare_page_transfer(rt.stream(), state_slot);
+    }
+    cuda::PackPlan plan;
+    if (!rt.describe_page_segments(page_ids, state_slot, plan)) return;
+    Stream s = aux_stream != nullptr ? aux_stream : rt.stream();
+    cuda::unpack_segments_window(dma, plan.segments, src_dev, src_bytes, byte_offset, s);
+    if (byte_offset + src_bytes >= plan.total_bytes) {
+        rt.finalize_page_unpack(s, state_slot);
+    }
+}
 
 inline uint64_t resolve_seed(std::optional<uint64_t> seed) {
     if (seed.has_value()) return *seed;

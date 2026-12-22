@@ -2,6 +2,7 @@
 
 #include "core/arena.h"
 #include "core/cuda_check.h"
+#include "core/dma_batch.h"
 #include "core/graph.h"
 #include "core/heap.h"
 #include "core/memory.h"
@@ -915,6 +916,124 @@ void test_long_ctx_512k_1m_rope_and_kv_offset_overflow(const GpuContext& ctx) {
     }
 }
 
+void test_park_async_followed_by_overwrite_and_vmm_shrink(const GpuContext& ctx) {
+    if (!cuda::vmm_supported()) return;
+
+    constexpr int k_init_ctx = 512;
+    constexpr int k_grown_ctx = 2048;
+    constexpr int k_page_tokens = models::inkling2::k_page_tokens;
+    constexpr int k_grown_pages = k_grown_ctx / k_page_tokens;
+
+    auto st = models::inkling2::State::create(k_grown_ctx, kv::Format::int8, ctx.stream.get());
+    st->map_ctx(k_grown_ctx, ctx.stream.get());
+    st->mapped_kv_pages = k_grown_pages;
+
+    std::vector<int32_t> pids(k_grown_pages);
+    for (int i = 0; i < k_grown_pages; ++i) pids[static_cast<std::size_t>(i)] = i;
+
+    const std::size_t kp = static_cast<std::size_t>(st->k_page_stride_bytes);
+    const std::size_t vp = static_cast<std::size_t>(st->v_page_stride_bytes);
+    const std::size_t ap = static_cast<std::size_t>(st->aux_page_stride_bytes);
+    cuda::PackPlan plan;
+    for (int f = 0; f < models::inkling2::k_full_visits; ++f) {
+        const auto fi = static_cast<std::size_t>(f);
+        cuda::append_coalesced_plane_segments(plan, st->k_full[fi], kp, pids, st->mapped_kv_pages);
+        cuda::append_coalesced_plane_segments(plan, st->v_full[fi], vp, pids, st->mapped_kv_pages);
+        if (ap > 0 && st->aux_full[fi] != nullptr) {
+            cuda::append_coalesced_plane_segments(plan, st->aux_full[fi], ap, pids,
+                                                  st->mapped_kv_pages);
+        }
+    }
+    const std::size_t ring_b =
+        static_cast<std::size_t>(st->ring_slot_stride_elems) * sizeof(uint16_t);
+    plan.push(st->k_ring_at(0, 0), ring_b);
+    plan.push(st->v_ring_at(0, 0), ring_b);
+
+    std::vector<uint8_t> expected_blob(plan.total_bytes);
+    for (std::size_t i = 0; i < expected_blob.size(); ++i) {
+        expected_blob[i] = static_cast<uint8_t>(((i * 73u) ^ (i >> 8) ^ 0xA5u) & 0xFFu);
+    }
+
+    cuda::OwnedStream aux_stream = cuda::OwnedStream::create(true);
+    cuda::Event park_src_ready = cuda::Event::create(cudaEventDisableTiming);
+    cuda::Event park_read_done = cuda::Event::create(cudaEventDisableTiming);
+    cuda::DmaBatch dma;
+    constexpr std::size_t k_bounce_bytes = std::size_t{256} << 10;
+    cuda::DeviceBuffer bounce(k_bounce_bytes);
+    auto pinned = cuda::try_pin(plan.total_bytes);
+    SEPPIA_TEST_CHECK(pinned.has_value());
+
+    std::memcpy(pinned->data(), expected_blob.data(), plan.total_bytes);
+    {
+        cuda::SegmentCursor seed_cur(plan.segments);
+        std::vector<cuda::DmaCopy> ops;
+        for (std::size_t off = 0; off < plan.total_bytes;) {
+            const std::size_t take = std::min(k_bounce_bytes, plan.total_bytes - off);
+            CUDA_CHECK(cudaMemcpyAsync(bounce.data(), pinned->data() + off, take,
+                                       cudaMemcpyHostToDevice, ctx.stream.get()));
+            SEPPIA_TEST_EQ(seed_cur.next_unpack_ops(bounce.data(), take, ops), take);
+            dma.copy_async(ops, ctx.stream.get());
+            off += take;
+        }
+    }
+    ctx.sync();
+    std::memset(pinned->data(), 0, plan.total_bytes);
+
+    park_src_ready.record(ctx.stream.get());
+    park_src_ready.wait(aux_stream.get());
+    {
+        cuda::SegmentCursor pack_cur(plan.segments);
+        std::vector<cuda::DmaCopy> ops;
+        for (std::size_t off = 0; off < plan.total_bytes;) {
+            const std::size_t take = std::min(k_bounce_bytes, plan.total_bytes - off);
+            SEPPIA_TEST_EQ(pack_cur.next_pack_ops(bounce.data(), take, ops), take);
+            dma.copy_async(ops, aux_stream.get());
+            CUDA_CHECK(cudaMemcpyAsync(pinned->data() + off, bounce.data(), take,
+                                       cudaMemcpyDeviceToHost, aux_stream.get()));
+            off += take;
+        }
+    }
+    park_read_done.record(aux_stream.get());
+
+    park_read_done.wait(ctx.stream.get());
+    for (const cuda::DeviceSegment& seg : plan.segments) {
+        CUDA_CHECK(cudaMemsetAsync(seg.ptr, 0x5A, seg.bytes, ctx.stream.get()));
+    }
+    st->shrink_ctx(k_init_ctx, ctx.stream.get());
+    st->map_ctx(k_grown_ctx, ctx.stream.get());
+    st->mapped_kv_pages = k_grown_pages;
+
+    park_src_ready.record(ctx.stream.get());
+    park_src_ready.wait(aux_stream.get());
+    {
+        cuda::SegmentCursor restore_cur(plan.segments);
+        std::vector<cuda::DmaCopy> ops;
+        for (std::size_t off = 0; off < plan.total_bytes;) {
+            const std::size_t take = std::min(k_bounce_bytes, plan.total_bytes - off);
+            CUDA_CHECK(cudaMemcpyAsync(bounce.data(), pinned->data() + off, take,
+                                       cudaMemcpyHostToDevice, aux_stream.get()));
+            SEPPIA_TEST_EQ(restore_cur.next_unpack_ops(bounce.data(), take, ops), take);
+            dma.copy_async(ops, aux_stream.get());
+            off += take;
+        }
+    }
+    park_read_done.record(aux_stream.get());
+    park_read_done.wait(ctx.stream.get());
+    ctx.sync();
+
+    std::vector<uint8_t> restored_blob(plan.total_bytes, 0);
+    std::size_t pos = 0;
+    for (const cuda::DeviceSegment& seg : plan.segments) {
+        CUDA_CHECK(cudaMemcpy(restored_blob.data() + pos, seg.ptr, seg.bytes,
+                              cudaMemcpyDeviceToHost));
+        pos += seg.bytes;
+    }
+    SEPPIA_TEST_EQ(std::memcmp(restored_blob.data(), expected_blob.data(), plan.total_bytes), 0);
+    cuda::drain_teardown(aux_stream.get());
+    std::printf("PASS test_park_async_followed_by_overwrite_and_vmm_shrink (%zu bytes exact)\n",
+                plan.total_bytes);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -932,6 +1051,7 @@ int main(int argc, char** argv) {
         test_graphed_kv_replay_across_elastic_shrink_regrow(ctx);
         test_graph_capture_oom_unwind_raii(ctx, fast_mode);
         test_long_ctx_512k_1m_rope_and_kv_offset_overflow(ctx);
+        test_park_async_followed_by_overwrite_and_vmm_shrink(ctx);
         ctx.sync();
     });
 }

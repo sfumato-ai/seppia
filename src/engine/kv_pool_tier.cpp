@@ -10,6 +10,27 @@
 
 namespace seppia {
 
+std::vector<int32_t> KvPool::checkpoint_pages_locked(int32_t ckpt_slot) const {
+    if (ckpt_slot < 0 || ckpt_slot >= cfg_.checkpoint_slots) return {};
+    if (kv::is_sealed(cfg_.kv_format)) {
+        const SealCheckpoint& ckpt = seal_checkpoints_[static_cast<std::size_t>(ckpt_slot)];
+        if (!ckpt.is_alive) return {};
+        std::vector<int32_t> pages = ckpt.sealed_node_id > 0
+                                         ? collect_path_pages_locked(ckpt.sealed_node_id)
+                                         : std::vector<int32_t>{};
+        pages.insert(pages.end(), ckpt.tail_pages.begin(), ckpt.tail_pages.end());
+        return pages;
+    }
+    const int32_t owner_id = checkpoint_owner_node_[static_cast<std::size_t>(ckpt_slot)];
+    if (owner_id <= 0 || !nodes_[static_cast<std::size_t>(owner_id)].is_alive) return {};
+    return collect_path_pages_locked(owner_id);
+}
+
+std::vector<int32_t> KvPool::checkpoint_pages(int32_t ckpt_slot) const {
+    std::lock_guard lock(mu_);
+    return checkpoint_pages_locked(ckpt_slot);
+}
+
 std::vector<int32_t> KvPool::collect_path_tokens_locked(int32_t node_id) const {
     std::vector<int32_t> chain;
     for (int32_t n = node_id; n > 0; n = nodes_[static_cast<std::size_t>(n)].parent) {
@@ -248,10 +269,7 @@ std::vector<KvCachedBranch> KvPool::recent_unparked_branches(int min_tokens,
             const auto [matched_pages, tier_id] =
                 match_tier_prefix_locked(ckpt.tokens, ckpt.images, ckpt.tenant_ns, need_pages);
             if (matched_pages == need_pages && tier_id != 0) continue;
-            std::vector<int32_t> pages = ckpt.sealed_node_id > 0
-                                             ? collect_path_pages_locked(ckpt.sealed_node_id)
-                                             : std::vector<int32_t>{};
-            pages.insert(pages.end(), ckpt.tail_pages.begin(), ckpt.tail_pages.end());
+            std::vector<int32_t> pages = checkpoint_pages_locked(c);
             if (!has_page_at_or_above(pages)) continue;
             KvCachedBranch branch{};
             branch.checkpoint_slot = c;

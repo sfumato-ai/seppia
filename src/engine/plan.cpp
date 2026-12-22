@@ -319,17 +319,22 @@ PoolPlanResult pool(const PoolPlanInput& in) noexcept {
     }
 
     if (has_ckpt_caps && ckpt_slots < ckpt_cap) {
-        if (checkpointed && ckpt_slots < 2 && rem_vram >= sp.checkpoint_bytes) {
+        if (checkpointed && ckpt_slots < 2 && rem_vram_no_elastic >= sp.checkpoint_bytes) {
             ++ckpt_slots;
-            rem_vram_no_elastic = vram::sat_sub(rem_vram_no_elastic, sp.checkpoint_bytes);
+            rem_vram = vram::sat_sub(rem_vram, sp.checkpoint_bytes);
+            rem_vram_no_elastic -= sp.checkpoint_bytes;
         }
         if ((fitted_slots > 1 || (checkpointed && in.requested_checkpoint_slots)) &&
             ckpt_slots < ckpt_cap && rem_vram_no_elastic >= sp.checkpoint_bytes) {
             const std::size_t budget = in.requested_checkpoint_slots
                                            ? rem_vram_no_elastic
                                            : std::max(sp.checkpoint_bytes, rem_vram_no_elastic / 2);
-            ckpt_slots += static_cast<int>(
+            const int extra = static_cast<int>(
                 std::min<std::size_t>(ckpt_cap - ckpt_slots, budget / sp.checkpoint_bytes));
+            ckpt_slots += extra;
+            const std::size_t used = static_cast<std::size_t>(extra) * sp.checkpoint_bytes;
+            rem_vram = vram::sat_sub(rem_vram, used);
+            rem_vram_no_elastic = vram::sat_sub(rem_vram_no_elastic, used);
         }
     }
 

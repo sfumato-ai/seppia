@@ -187,6 +187,7 @@ class CudaDisk final : public Store {
         return inner_->list_entries();
     }
     std::size_t flush_to_disk() override { return inner_->flush_to_disk(); }
+    void drain_evicted_ids(std::vector<uint64_t>& out) override { inner_->drain_evicted_ids(out); }
 
   private:
     std::unique_ptr<Store> inner_;

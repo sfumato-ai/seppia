@@ -85,6 +85,13 @@ int main() {
             SEPPIA_TEST_CHECK(park_out.tokens == none_out.tokens);
         }
 
+        (void)run_generate(*park_engine, prompt_other, 4, greedy);
+        park_engine->clear_caches(tier::TierMask::l1_vram);
+        const GenOut fence_out = run_generate(*park_engine, follow_a, 24, greedy);
+        SEPPIA_TEST_EQ(fence_out.stats.reuse, ReuseMode::parked);
+        SEPPIA_TEST_EQ(fence_out.stats.reused_tokens, static_cast<int>(prompt_a.size()));
+        SEPPIA_TEST_CHECK(fence_out.tokens == ext_out.tokens);
+
         std::printf("PASS model_reuse: %s (%zu tokens)\n",
                     sealed_kv ? "extend == checkpoint == parked (exact & prefix, seal ring-wrap)"
                               : "none == extend == checkpoint == parked (exact & prefix)",

@@ -14,7 +14,7 @@ namespace seppia::tier {
 inline bool is_superseded_by(const Entry& existing, const Entry& incoming) noexcept {
     if (existing.tenant_ns != incoming.tenant_ns) return false;
     if (existing.image_digests != incoming.image_digests) return false;
-    if (existing.tokens.size() > incoming.tokens.size()) return false;
+    if (existing.tokens.size() != incoming.tokens.size()) return false;
     return std::equal(existing.tokens.begin(), existing.tokens.end(), incoming.tokens.begin());
 }
 

@@ -862,37 +862,36 @@ SlotSampleResult Qwen4Runtime::sample_slot_logits(int32_t slot_id, const SlotSam
                                                       stream_.get());
 }
 
-namespace {
+void Qwen4Runtime::prepare_page_transfer(Stream stream, std::optional<SlotRef> state_slot) {
+    if (state_slot.has_value()) {
+        flush_pending_gdn_if_needed(stream);
+    }
+}
 
-std::vector<cuda::DeviceSegment> build_qwen4_pack_segments(const State& st, const ModelConfig& model,
-                                                           std::span<const int32_t> page_ids,
-                                                           std::optional<SlotRef> state_slot) {
+bool Qwen4Runtime::describe_page_segments(std::span<const int32_t> page_ids,
+                                          std::optional<SlotRef> state_slot,
+                                          cuda::PackPlan& plan) const {
+    const State& st = *state_;
     const KvLayerBytes pb =
-        single_layer_kv_bytes(st.kv_fmt, kernels::attn::k_kv_page_tokens, model);
-    std::vector<cuda::DeviceSegment> segs;
-    segs.reserve(page_ids.size() * static_cast<std::size_t>(st.num_full) * 4u + 64u);
-    for (int32_t pid : page_ids) {
-        SEPPIA_CHECK(pid >= 0 && pid < st.mapped_kv_pages, "qwen4::pack_pages: page_id out of range");
-        for (int f = 0; f < st.num_full; ++f) {
-            if (pb.k > 0) {
-                segs.push_back(
-                    {static_cast<std::byte*>(st.kv_k[f]) + static_cast<std::size_t>(pid) * pb.k,
-                     pb.k});
-            }
-            if (pb.v > 0) {
-                segs.push_back(
-                    {static_cast<std::byte*>(st.kv_v[f]) + static_cast<std::size_t>(pid) * pb.v,
-                     pb.v});
-            }
-            if (pb.aux > 0 && st.kv_aux[f] != nullptr) {
-                segs.push_back(
-                    {static_cast<std::byte*>(st.kv_aux[f]) + static_cast<std::size_t>(pid) * pb.aux,
-                     pb.aux});
-            }
-            if (pb.pool > 0) {
-                segs.push_back(
-                    {st.qsa_k_pool[f] + static_cast<std::size_t>(pid) * pb.pool, pb.pool});
-            }
+        single_layer_kv_bytes(st.kv_fmt, kernels::attn::k_kv_page_tokens, model_);
+    plan.clear();
+    plan.segments.reserve(static_cast<std::size_t>(st.num_full) * 4u + 64u);
+    for (int f = 0; f < st.num_full; ++f) {
+        if (pb.k > 0) {
+            cuda::append_coalesced_plane_segments(plan, st.kv_k[f], pb.k, page_ids,
+                                                  st.mapped_kv_pages);
+        }
+        if (pb.v > 0) {
+            cuda::append_coalesced_plane_segments(plan, st.kv_v[f], pb.v, page_ids,
+                                                  st.mapped_kv_pages);
+        }
+        if (pb.aux > 0 && st.kv_aux[f] != nullptr) {
+            cuda::append_coalesced_plane_segments(plan, st.kv_aux[f], pb.aux, page_ids,
+                                                  st.mapped_kv_pages);
+        }
+        if (pb.pool > 0) {
+            cuda::append_coalesced_plane_segments(plan, st.qsa_k_pool[f], pb.pool, page_ids,
+                                                  st.mapped_kv_pages);
         }
     }
     if (state_slot.has_value()) {
@@ -900,72 +899,57 @@ std::vector<cuda::DeviceSegment> build_qwen4_pack_segments(const State& st, cons
         for (int g = 0; g < st.num_gdn; ++g) {
             const auto gi = static_cast<std::size_t>(g);
             const std::size_t cb = static_cast<std::size_t>(st.gdn_conv_slot_stride) * sizeof(float);
-            segs.push_back({st.gdn_conv[0][gi] + static_cast<std::size_t>(slot) *
-                                                     static_cast<std::size_t>(st.gdn_conv_slot_stride),
-                            cb});
+            plan.push(st.gdn_conv[0][gi] + static_cast<std::size_t>(slot) *
+                                               static_cast<std::size_t>(st.gdn_conv_slot_stride),
+                      cb);
         }
         if (st.gdn_rec_base != nullptr && st.gdn_rec_slot_stride > 0) {
             const std::size_t rb = static_cast<std::size_t>(st.gdn_rec_slot_stride) * sizeof(float);
-            segs.push_back({st.gdn_rec_base + static_cast<std::size_t>(slot) *
-                                                  static_cast<std::size_t>(st.gdn_rec_slot_stride),
-                            rb});
+            plan.push(st.gdn_rec_base + static_cast<std::size_t>(slot) *
+                                            static_cast<std::size_t>(st.gdn_rec_slot_stride),
+                      rb);
         }
         if (st.has_ple && st.ple_conv != nullptr) {
             const std::size_t plb =
                 static_cast<std::size_t>(st.ple_conv_slot_stride) * sizeof(float);
-            segs.push_back({st.ple_conv + static_cast<std::size_t>(slot) *
-                                              static_cast<std::size_t>(st.ple_conv_slot_stride),
-                            plb});
+            plan.push(st.ple_conv + static_cast<std::size_t>(slot) *
+                                        static_cast<std::size_t>(st.ple_conv_slot_stride),
+                      plb);
         }
         for (int f = 0; f < st.num_full; ++f) {
             const std::size_t tb =
                 static_cast<std::size_t>(st.qsa_tail_slot_stride) * sizeof(float);
-            segs.push_back({st.qsa_k_tail[f] + static_cast<std::size_t>(slot) *
-                                                   static_cast<std::size_t>(st.qsa_tail_slot_stride),
-                            tb});
+            plan.push(st.qsa_k_tail[f] + static_cast<std::size_t>(slot) *
+                                             static_cast<std::size_t>(st.qsa_tail_slot_stride),
+                      tb);
             if (st.sink_slot_stride > 0 && st.kv_k_sink[f] != nullptr) {
                 const auto sb = static_cast<std::size_t>(st.sink_slot_stride);
-                segs.push_back({byte_offset(st.kv_k_sink[f], slot, st.sink_slot_stride), sb});
-                segs.push_back({byte_offset(st.kv_v_sink[f], slot, st.sink_slot_stride), sb});
+                plan.push(byte_offset(st.kv_k_sink[f], slot, st.sink_slot_stride), sb);
+                plan.push(byte_offset(st.kv_v_sink[f], slot, st.sink_slot_stride), sb);
             }
             if (st.win_slot_stride > 0 && st.kv_k_win[f] != nullptr) {
                 const auto wb = static_cast<std::size_t>(st.win_slot_stride);
-                segs.push_back({byte_offset(st.kv_k_win[f], slot, st.win_slot_stride), wb});
-                segs.push_back({byte_offset(st.kv_v_win[f], slot, st.win_slot_stride), wb});
+                plan.push(byte_offset(st.kv_k_win[f], slot, st.win_slot_stride), wb);
+                plan.push(byte_offset(st.kv_v_win[f], slot, st.win_slot_stride), wb);
             }
         }
     }
-    return segs;
+    return true;
 }
-
-}  // namespace
 
 std::size_t Qwen4Runtime::pack_pages(std::span<const int32_t> page_ids,
                                      std::optional<SlotRef> state_slot, void* dst_dev,
                                      std::size_t dst_cap_bytes, std::size_t byte_offset,
                                      Stream aux_stream) {
-    const std::vector<cuda::DeviceSegment> segs =
-        build_qwen4_pack_segments(*state_, model_, page_ids, state_slot);
-    const std::size_t total = cuda::total_segment_bytes(segs);
-    if (dst_dev == nullptr || dst_cap_bytes == 0) return total;
-    Stream s = aux_stream != nullptr ? aux_stream : stream_.get();
-    if (state_slot.has_value()) {
-        flush_pending_gdn_if_needed(s);
-    }
-    return cuda::pack_segments_window(state_->park_dma, segs, dst_dev, dst_cap_bytes, byte_offset,
-                                      s);
+    return pack_runtime_pages(*this, state_->park_dma, page_ids, state_slot, dst_dev, dst_cap_bytes,
+                              byte_offset, aux_stream);
 }
 
 void Qwen4Runtime::unpack_pages(std::span<const int32_t> page_ids,
                                 std::optional<SlotRef> state_slot, const void* src_dev,
                                 std::size_t src_bytes, std::size_t byte_offset, Stream aux_stream) {
-    const std::vector<cuda::DeviceSegment> segs =
-        build_qwen4_pack_segments(*state_, model_, page_ids, state_slot);
-    Stream s = aux_stream != nullptr ? aux_stream : stream_.get();
-    if (state_slot.has_value()) {
-        flush_pending_gdn_if_needed(s);
-    }
-    cuda::unpack_segments_window(state_->park_dma, segs, src_dev, src_bytes, byte_offset, s);
+    unpack_runtime_pages(*this, state_->park_dma, page_ids, state_slot, src_dev, src_bytes,
+                         byte_offset, aux_stream);
 }
 
 }  // namespace seppia::models::qwen4

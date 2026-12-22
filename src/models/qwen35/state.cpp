@@ -1152,66 +1152,44 @@ void Qwen35Runtime::copy_kv_pages(std::span<const int32_t> dst_pages,
     }
 }
 
-std::size_t Qwen35Runtime::pack_pages(std::span<const int32_t> page_ids,
-                                      std::optional<SlotRef> state_slot, void* dst_dev,
-                                      std::size_t dst_cap_bytes, std::size_t byte_offset,
-                                      Stream aux_stream) {
-    SEPPIA_CHECK(state_->batch_pool_initialized, "qwen35::pack_pages: pool not initialized");
-    const bool measure_only = (dst_dev == nullptr || dst_cap_bytes == 0);
-    Stream stream = aux_stream != nullptr ? aux_stream : stream_.get();
-    if (!measure_only) {
-        flush_pending_gdn_if_needed(stream_.get());
-        if (aux_stream != nullptr && aux_stream != stream_.get()) {
-            CUDA_CHECK(cudaEventRecord(state_->fork_event.get(), stream_.get()));
-            CUDA_CHECK(cudaStreamWaitEvent(aux_stream, state_->fork_event.get(), 0));
-        }
-    }
+void Qwen35Runtime::prepare_page_transfer(Stream stream, std::optional<SlotRef>) {
+    flush_pending_gdn_if_needed(stream);
+}
 
-    auto* out = static_cast<std::byte*>(dst_dev);
-    std::vector<cuda::DmaCopy> ops;
-    std::size_t cursor = 0;
-    std::size_t wrote = 0;
-    auto emit_copy = [&](const void* src_ptr, std::size_t len) {
-        if (len == 0) return;
-        const std::size_t end = cursor + len;
-        if (!measure_only && end > byte_offset && cursor < byte_offset + dst_cap_bytes) {
-            const std::size_t lo = std::max(cursor, byte_offset);
-            const std::size_t hi = std::min(end, byte_offset + dst_cap_bytes);
-            const std::size_t chunk = hi - lo;
-            ops.push_back(cuda::DmaCopy{out + (lo - byte_offset),
-                                        static_cast<const std::byte*>(src_ptr) + (lo - cursor),
-                                        chunk});
-            wrote += chunk;
-        }
-        cursor = end;
-    };
+bool Qwen35Runtime::describe_page_segments(std::span<const int32_t> page_ids,
+                                           std::optional<SlotRef> state_slot,
+                                           cuda::PackPlan& plan) const {
+    SEPPIA_CHECK(state_->batch_pool_initialized, "qwen35::describe_page_segments: pool not initialized");
     const KvPlaneBytes pb =
         layer_kv_bytes(state_->kv_fmt, kernels::attn::k_kv_page_tokens, model_);
-    for (int32_t pid : page_ids) {
-        SEPPIA_CHECK(pid >= 0 && pid < state_->mapped_kv_pages,
-                     "qwen35::pack_pages: page_id out of range");
-        for (int f = 0; f < state_->num_full; ++f) {
-            const auto fi = static_cast<std::size_t>(f);
-            emit_copy(byte_off_const(state_->k_cache[fi], pid, state_->k_page_stride_bytes), pb.k);
-            emit_copy(byte_off_const(state_->v_cache[fi], pid, state_->v_page_stride_bytes), pb.v);
-            if (pb.aux > 0) {
-                emit_copy(byte_off_const(state_->aux_cache[fi], pid, state_->aux_page_stride_bytes),
-                          pb.aux);
-            }
+    plan.clear();
+    plan.segments.reserve(static_cast<std::size_t>(state_->num_full) * 3u +
+                          static_cast<std::size_t>(state_->num_gdn) * 2u + 32u);
+    for (int f = 0; f < state_->num_full; ++f) {
+        const auto fi = static_cast<std::size_t>(f);
+        cuda::append_coalesced_plane_segments(plan, state_->k_cache[fi],
+                                              state_->k_page_stride_bytes, page_ids,
+                                              state_->mapped_kv_pages, pb.k);
+        cuda::append_coalesced_plane_segments(plan, state_->v_cache[fi],
+                                              state_->v_page_stride_bytes, page_ids,
+                                              state_->mapped_kv_pages, pb.v);
+        if (pb.aux > 0) {
+            cuda::append_coalesced_plane_segments(plan, state_->aux_cache[fi],
+                                                  state_->aux_page_stride_bytes, page_ids,
+                                                  state_->mapped_kv_pages, pb.aux);
         }
     }
     if (state_slot.has_value()) {
         const int phys = resolve_phys_slot(*state_, *state_slot);
-        const int bank = state_->pending_gdn.cur_bank & 1;
-        const auto bu = static_cast<std::size_t>(bank);
+        const auto bank = static_cast<std::size_t>(state_->pending_gdn.cur_bank & 1);
         const std::size_t conv_b = gdn_conv_elems(model_) * sizeof(float);
         const std::size_t rec_b = gdn_rec_elems(model_) * sizeof(float);
         for (int g = 0; g < state_->num_gdn; ++g) {
             const auto gi = static_cast<std::size_t>(g);
-            emit_copy(state_->gdn_conv[bu][gi] +
+            plan.push(state_->gdn_conv[bank][gi] +
                           static_cast<std::size_t>(phys) * state_->gdn_conv_slot_stride_elems,
                       conv_b);
-            emit_copy(state_->gdn_rec[gi] +
+            plan.push(state_->gdn_rec[gi] +
                           static_cast<std::size_t>(phys) * state_->gdn_rec_slot_stride_elems,
                       rec_b);
         }
@@ -1220,19 +1198,45 @@ std::size_t Qwen35Runtime::pack_pages(std::span<const int32_t> page_ids,
             const std::size_t win_b = kv::seal_win_visit_bytes(model_);
             for (int f = 0; f < state_->num_full; ++f) {
                 const auto fi = static_cast<std::size_t>(f);
-                emit_copy(byte_off_const(state_->k_sink[fi], phys, state_->sink_slot_stride_bytes),
+                plan.push(byte_off(state_->k_sink[fi], phys, state_->sink_slot_stride_bytes),
                           sink_b);
-                emit_copy(byte_off_const(state_->v_sink[fi], phys, state_->sink_slot_stride_bytes),
+                plan.push(byte_off(state_->v_sink[fi], phys, state_->sink_slot_stride_bytes),
                           sink_b);
-                emit_copy(byte_off_const(state_->k_win[fi], phys, state_->win_slot_stride_bytes),
-                          win_b);
-                emit_copy(byte_off_const(state_->v_win[fi], phys, state_->win_slot_stride_bytes),
-                          win_b);
+                plan.push(byte_off(state_->k_win[fi], phys, state_->win_slot_stride_bytes), win_b);
+                plan.push(byte_off(state_->v_win[fi], phys, state_->win_slot_stride_bytes), win_b);
             }
         }
     }
-    if (!measure_only && !ops.empty()) state_->dma_batch.copy_async(ops, stream);
-    return measure_only ? cursor : wrote;
+    return true;
+}
+
+void Qwen35Runtime::finalize_page_unpack(Stream stream, std::optional<SlotRef> state_slot) {
+    if (!state_slot.has_value() || state_->num_gdn <= 0) return;
+    const int phys = resolve_phys_slot(*state_, *state_slot);
+    const auto src_bank = static_cast<std::size_t>(state_->pending_gdn.cur_bank & 1);
+    const auto dst_bank = src_bank ^ 1u;
+    const std::size_t conv_b = gdn_conv_elems(model_) * sizeof(float);
+    const std::size_t slot_off =
+        static_cast<std::size_t>(phys) * state_->gdn_conv_slot_stride_elems;
+    std::vector<cuda::DmaCopy> ops;
+    ops.reserve(static_cast<std::size_t>(state_->num_gdn));
+    for (int g = 0; g < state_->num_gdn; ++g) {
+        const auto gi = static_cast<std::size_t>(g);
+        ops.push_back(cuda::DmaCopy{
+            state_->gdn_conv[dst_bank][gi] + slot_off,
+            state_->gdn_conv[src_bank][gi] + slot_off,
+            conv_b,
+        });
+    }
+    state_->dma_batch.copy_async(ops, stream);
+}
+
+std::size_t Qwen35Runtime::pack_pages(std::span<const int32_t> page_ids,
+                                      std::optional<SlotRef> state_slot, void* dst_dev,
+                                      std::size_t dst_cap_bytes, std::size_t byte_offset,
+                                      Stream aux_stream) {
+    return pack_runtime_pages(*this, state_->dma_batch, page_ids, state_slot, dst_dev,
+                              dst_cap_bytes, byte_offset, aux_stream);
 }
 
 void Qwen35Runtime::unpack_pages(std::span<const int32_t> page_ids,
@@ -1241,76 +1245,8 @@ void Qwen35Runtime::unpack_pages(std::span<const int32_t> page_ids,
                                  Stream aux_stream) {
     SEPPIA_CHECK(state_->batch_pool_initialized && src_dev != nullptr,
                  "qwen35::unpack_pages: invalid state or source");
-    Stream stream = aux_stream != nullptr ? aux_stream : stream_.get();
-    flush_pending_gdn_if_needed(stream_.get());
-
-    const auto* in = static_cast<const std::byte*>(src_dev);
-    std::vector<cuda::DmaCopy> ops;
-    std::size_t cursor = 0;
-    auto emit_copy = [&](void* dst_ptr, std::size_t len) {
-        if (len == 0) return;
-        const std::size_t end = cursor + len;
-        if (end > byte_offset && cursor < byte_offset + src_bytes) {
-            const std::size_t lo = std::max(cursor, byte_offset);
-            const std::size_t hi = std::min(end, byte_offset + src_bytes);
-            const std::size_t chunk = hi - lo;
-            ops.push_back(cuda::DmaCopy{static_cast<std::byte*>(dst_ptr) + (lo - cursor),
-                                        in + (lo - byte_offset), chunk});
-        }
-        cursor = end;
-    };
-    const KvPlaneBytes pb =
-        layer_kv_bytes(state_->kv_fmt, kernels::attn::k_kv_page_tokens, model_);
-    for (int32_t pid : page_ids) {
-        SEPPIA_CHECK(pid >= 0 && pid < state_->mapped_kv_pages,
-                     "qwen35::unpack_pages: page_id out of range");
-        for (int f = 0; f < state_->num_full; ++f) {
-            const auto fi = static_cast<std::size_t>(f);
-            emit_copy(byte_off(state_->k_cache[fi], pid, state_->k_page_stride_bytes), pb.k);
-            emit_copy(byte_off(state_->v_cache[fi], pid, state_->v_page_stride_bytes), pb.v);
-            if (pb.aux > 0) {
-                emit_copy(byte_off(state_->aux_cache[fi], pid, state_->aux_page_stride_bytes),
-                          pb.aux);
-            }
-        }
-    }
-    if (state_slot.has_value()) {
-        const int phys = resolve_phys_slot(*state_, *state_slot);
-        const std::size_t conv_b = gdn_conv_elems(model_) * sizeof(float);
-        const std::size_t rec_b = gdn_rec_elems(model_) * sizeof(float);
-        for (int g = 0; g < state_->num_gdn; ++g) {
-            const auto gi = static_cast<std::size_t>(g);
-            const std::size_t saved = cursor;
-            emit_copy(state_->gdn_conv[0][gi] +
-                          static_cast<std::size_t>(phys) * state_->gdn_conv_slot_stride_elems,
-                      conv_b);
-            cursor = saved;
-            emit_copy(state_->gdn_conv[1][gi] +
-                          static_cast<std::size_t>(phys) * state_->gdn_conv_slot_stride_elems,
-                      conv_b);
-            emit_copy(state_->gdn_rec[gi] +
-                          static_cast<std::size_t>(phys) * state_->gdn_rec_slot_stride_elems,
-                      rec_b);
-        }
-        if (kv::is_sealed(state_->kv_fmt)) {
-            const std::size_t sink_b = kv::seal_sink_visit_bytes(model_);
-            const std::size_t win_b = kv::seal_win_visit_bytes(model_);
-            for (int f = 0; f < state_->num_full; ++f) {
-                const auto fi = static_cast<std::size_t>(f);
-                emit_copy(byte_off(state_->k_sink[fi], phys, state_->sink_slot_stride_bytes),
-                          sink_b);
-                emit_copy(byte_off(state_->v_sink[fi], phys, state_->sink_slot_stride_bytes),
-                          sink_b);
-                emit_copy(byte_off(state_->k_win[fi], phys, state_->win_slot_stride_bytes), win_b);
-                emit_copy(byte_off(state_->v_win[fi], phys, state_->win_slot_stride_bytes), win_b);
-            }
-        }
-    }
-    if (!ops.empty()) state_->dma_batch.copy_async(ops, stream);
-    if (aux_stream != nullptr && aux_stream != stream_.get()) {
-        CUDA_CHECK(cudaEventRecord(state_->join_event.get(), aux_stream));
-        CUDA_CHECK(cudaStreamWaitEvent(stream_.get(), state_->join_event.get(), 0));
-    }
+    unpack_runtime_pages(*this, state_->dma_batch, page_ids, state_slot, src_dev, src_bytes,
+                         byte_offset, aux_stream);
 }
 
 bool Qwen35Runtime::sleep_to_ram(std::size_t) {

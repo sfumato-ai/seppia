@@ -778,7 +778,9 @@ KvMatchResult KvPool::match_prefix(std::span<const int32_t> prompt,
             if (!ckpt.is_alive || ckpt.tenant_ns != eff_tenant) continue;
             const int32_t ckpt_tokens = static_cast<int32_t>(ckpt.tokens.size());
             const int32_t ckpt_pages = ckpt_tokens / cfg_.page_tokens;
-            if (ckpt_tokens > max_match_tokens || ckpt_pages <= best_pages) continue;
+            const bool beats_best =
+                (ckpt_pages > best_pages) || (ckpt_pages == best_pages && best_ckpt_slot < 0);
+            if (ckpt_tokens > max_match_tokens || !beats_best) continue;
             if ((ckpt_tokens % cfg_.min_prefix_align_tokens) != 0) continue;
             if (ckpt.sealed_pages > 0 &&
                 (ckpt.sealed_node_id <= 0 ||
@@ -1277,6 +1279,7 @@ KvCheckpointResult KvPool::attach_seal_checkpoint_locked(
         res.evicted = KvEvictedCheckpoint{victim_ckpt,
                                           victim.tenant_ns,
                                           static_cast<int>(victim.tokens.size()),
+                                          victim.is_intermediate,
                                           std::move(evicted_pages),
                                           std::move(victim.tokens),
                                           std::move(victim.images)};
@@ -1390,6 +1393,7 @@ KvCheckpointResult KvPool::attach_checkpoint(int32_t slot_id,
         res.evicted = KvEvictedCheckpoint{victim_ckpt,
                                           owner.tenant_ns,
                                           static_cast<int>(evicted_pages.size()) * cfg_.page_tokens,
+                                          owner.is_intermediate_checkpoint,
                                           std::move(evicted_pages),
                                           std::move(evicted_tokens),
                                           std::move(evicted_images)};
