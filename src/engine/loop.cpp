@@ -926,27 +926,29 @@ bool Loop::admit_one(std::shared_ptr<Request> req) {
 
     int start_pos = l1_reused;
     tier::Location reuse_location = tier::Location::host_ram;
-    if (tier_hit) {
+    if (tier_hit.has_value()) {
+        tier::PrefixMatch active_hit = *tier_hit;
         const std::vector<int32_t> restore_pids = kv_pool_.slot_pages(slot_id);
         bool ok = false;
         bool corrupt_restore = false;
         for (int attempt = 0; attempt < 2; ++attempt) {
-            if (store_->meta(tier_hit->id) == nullptr) {
+            if (store_->meta(active_hit.id) == nullptr) {
                 const auto relocated = store_->find_prefix(
-                    full_tokens, tier_hit->matched_tokens, eff_tenant, req->image_digests);
-                if (!relocated.has_value() || relocated->matched_tokens != tier_hit->matched_tokens) {
+                    full_tokens, active_hit.matched_tokens, eff_tenant, req->image_digests);
+                if (!relocated.has_value() ||
+                    relocated->matched_tokens != active_hit.matched_tokens) {
                     break;
                 }
-                kv_pool_.detach_tier_entry(tier_hit->id);
-                tier_hit = relocated;
+                kv_pool_.detach_tier_entry(active_hit.id);
+                active_hit = *relocated;
                 (void)kv_pool_.attach_tier_entry(
                     std::span<const int32_t>(full_tokens.data(),
-                                             static_cast<std::size_t>(tier_hit->matched_tokens)),
-                    req->image_digests, req->tenant_ns, tier_hit->id);
+                                             static_cast<std::size_t>(active_hit.matched_tokens)),
+                    req->image_digests, req->tenant_ns, active_hit.id);
             }
             try {
                 ok = ops_.restore_pages(
-                    tier_hit->id, restore_pids, models::SlotRef{slot_id, models::SlotKind::active});
+                    active_hit.id, restore_pids, models::SlotRef{slot_id, models::SlotKind::active});
             } catch (const std::bad_alloc& e) {
                 perf::state().note("tier_restore_failed", e.what());
             } catch (const std::exception& e) {
@@ -963,13 +965,13 @@ bool Loop::admit_one(std::shared_ptr<Request> req) {
                                    "tier KV restore threw an unknown exception");
             }
             drain_store_evictions();
-            if (ok || corrupt_restore || store_->meta(tier_hit->id) != nullptr) break;
+            if (ok || corrupt_restore || store_->meta(active_hit.id) != nullptr) break;
         }
         if (ok) {
-            start_pos = tier_hit->matched_tokens;
+            start_pos = active_hit.matched_tokens;
             reuse = ReuseMode::parked;
-            reuse_location = tier_hit->resident;
-            if (tier_hit->resident == tier::Location::disk &&
+            reuse_location = active_hit.resident;
+            if (active_hit.resident == tier::Location::disk &&
                 store_->kind() == tier::Kind::host_and_disk) {
                 const std::span<const int32_t> restored_prefix(
                     full_tokens.data(), static_cast<std::size_t>(start_pos));
@@ -983,12 +985,12 @@ bool Loop::admit_one(std::shared_ptr<Request> req) {
             }
         } else {
             const bool still_in_store =
-                (store_ != nullptr && store_->meta(tier_hit->id) != nullptr);
+                (store_ != nullptr && store_->meta(active_hit.id) != nullptr);
             if (!still_in_store || corrupt_restore) {
-                kv_pool_.detach_tier_entry(tier_hit->id);
+                kv_pool_.detach_tier_entry(active_hit.id);
                 if (corrupt_restore && still_in_store) {
                     try {
-                        store_->remove(tier_hit->id);
+                        store_->remove(active_hit.id);
                     } catch (...) {
                     }
                 }
