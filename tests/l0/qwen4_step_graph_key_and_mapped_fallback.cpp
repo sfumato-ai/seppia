@@ -632,95 +632,69 @@ models::RuntimeConfig make_synth_qwen4_rt_cfg(const std::filesystem::path& gguf_
 bool test_qwen4_prefill_scratch_estimate_vs_measure_parity(const GpuContext& ctx,
                                                            const std::filesystem::path& gguf_path,
                                                            const ModelConfig& m) {
-    auto run = [&]<class RtT>(const RtT& rt) -> bool {
-        constexpr bool k_has_measure_api =
-            requires(const RtT& r) { r.measure_prefill_scratch_bytes(2048); };
-        if constexpr (!k_has_measure_api) {
-            std::printf("FAIL qwen4_prefill_scratch_estimate_vs_measure_parity (missing measure API)\n");
-            return false;
-        } else {
-            bool ok = true;
-            for (int chunk : {2048, 3072, 4096}) {
-                q4::FinalizeReserveInput fin{};
-                fin.model = m;
-                fin.kv_fmt = kv::Format::int8;
-                fin.max_ctx_tokens = 8192;
-                fin.prefill_chunk_tokens = chunk;
-                fin.has_ple = true;
-                fin.enable_spec = true;
-                fin.kv_grow = true;
-                const std::size_t est = q4::estimate_finalize_reserve_bytes(fin) -
-                                        q4::estimate_non_prefill_reserve_bytes(fin);
-                const std::size_t actual = rt.measure_prefill_scratch_bytes(chunk);
-                const double ratio = static_cast<double>(est) / static_cast<double>(actual);
-                const bool in_band = (ratio >= 0.95 && ratio <= 1.20);
-                std::printf("  prefill_scratch_parity chunk=%d est=%.1fMiB actual=%.1fMiB ratio=%.3f %s\n",
-                            chunk, static_cast<double>(est) / 1048576.0,
-                            static_cast<double>(actual) / 1048576.0, ratio,
-                            in_band ? "PASS" : "FAIL");
-                ok &= in_band;
-            }
-            std::printf("%s qwen4_prefill_scratch_estimate_vs_measure_parity\n",
-                        ok ? "PASS" : "FAIL");
-            return ok;
-        }
-    };
     q4::Qwen4Runtime rt(
         make_synth_qwen4_rt_cfg(gguf_path, ctx, m, kv::Format::int8, false, 4096, 8192,
                                 PleIoPreference::auto_pick),
         edit::Plan{});
-    return run(rt);
+    bool ok = true;
+    for (int chunk : {2048, 3072, 4096}) {
+        q4::FinalizeReserveInput fin{};
+        fin.model = m;
+        fin.kv_fmt = kv::Format::int8;
+        fin.max_ctx_tokens = 8192;
+        fin.prefill_chunk_tokens = chunk;
+        fin.has_ple = true;
+        fin.enable_spec = true;
+        fin.kv_grow = true;
+        const std::size_t est = q4::estimate_finalize_reserve_bytes(fin) -
+                                q4::estimate_non_prefill_reserve_bytes(fin);
+        const std::size_t actual = rt.measure_prefill_scratch_bytes(chunk);
+        const double ratio = static_cast<double>(est) / static_cast<double>(actual);
+        const bool in_band = (ratio >= 0.95 && ratio <= 1.20);
+        std::printf("  prefill_scratch_parity chunk=%d est=%.1fMiB actual=%.1fMiB ratio=%.3f %s\n",
+                    chunk, static_cast<double>(est) / 1048576.0,
+                    static_cast<double>(actual) / 1048576.0, ratio, in_band ? "PASS" : "FAIL");
+        ok &= in_band;
+    }
+    std::printf("%s qwen4_prefill_scratch_estimate_vs_measure_parity\n", ok ? "PASS" : "FAIL");
+    return ok;
 }
 
 bool test_qwen4_qsa_measure_twin_parity(const GpuContext& ctx,
                                         const std::filesystem::path& gguf_path,
                                         const ModelConfig& m) {
-    auto run = [&]<class RtT>(RtT& rt) -> bool {
-        constexpr bool k_has_step_measure =
-            requires(const RtT& r, const q4::StepGraphKey& k) {
-                r.measure_step_scratch_bytes(k);
-            };
-        if constexpr (!k_has_step_measure) {
-            std::printf("FAIL qwen4_qsa_measure_twin_parity (missing measure_step_scratch_bytes)\n");
-            return false;
-        } else {
-            rt.init_batch_pool(models::PoolConfig{
-                .max_slots = 2,
-                .reserved_kv_pages = 512,
-                .initial_kv_pages = 32,
-                .checkpoint_slots = 1,
-                .max_spec_verify_rows = 32,
-            });
-
-            const q4::StepGraphKey batch_dense{16, q4::StepHeadKind::dense_logits,
-                                               q4::StepKind::batch_verify, q4::k_step_flag_paged, 2};
-            const q4::StepGraphKey batch_sparse{
-                16, q4::StepHeadKind::dense_logits, q4::StepKind::batch_verify,
-                static_cast<uint8_t>(q4::k_step_flag_paged | q4::k_step_flag_sparse_qsa), 2};
-            const std::size_t b_dense = rt.measure_step_scratch_bytes(batch_dense);
-            const std::size_t b_sparse = rt.measure_step_scratch_bytes(batch_sparse);
-
-            const q4::StepGraphKey wide_dense{16, q4::StepHeadKind::pruned_argmax,
-                                              q4::StepKind::solo_verify_only,
-                                              q4::k_step_flag_paged, 1};
-            const q4::StepGraphKey wide_sparse{
-                16, q4::StepHeadKind::pruned_argmax, q4::StepKind::solo_verify_only,
-                static_cast<uint8_t>(q4::k_step_flag_paged | q4::k_step_flag_sparse_qsa), 1};
-            const std::size_t w_dense = rt.measure_step_scratch_bytes(wide_dense);
-            const std::size_t w_sparse = rt.measure_step_scratch_bytes(wide_sparse);
-
-            const bool ok = (b_dense == b_sparse) && (w_dense == w_sparse);
-            std::printf(
-                "%s qwen4_qsa_measure_twin_parity (batch=%zu/%zu solo_seal_wide=%zu/%zu)\n",
-                ok ? "PASS" : "FAIL", b_dense, b_sparse, w_dense, w_sparse);
-            return ok;
-        }
-    };
     q4::Qwen4Runtime rt(
         make_synth_qwen4_rt_cfg(gguf_path, ctx, m, kv::Format::seal2, false, 2048, 8192,
                                 PleIoPreference::auto_pick),
         edit::Plan{});
-    return run(rt);
+    rt.init_batch_pool(models::PoolConfig{
+        .max_slots = 2,
+        .reserved_kv_pages = 512,
+        .initial_kv_pages = 32,
+        .checkpoint_slots = 1,
+        .max_spec_verify_rows = 32,
+    });
+
+    const q4::StepGraphKey batch_dense{16, q4::StepHeadKind::dense_logits,
+                                       q4::StepKind::batch_verify, q4::k_step_flag_paged, 2};
+    const q4::StepGraphKey batch_sparse{
+        16, q4::StepHeadKind::dense_logits, q4::StepKind::batch_verify,
+        static_cast<uint8_t>(q4::k_step_flag_paged | q4::k_step_flag_sparse_qsa), 2};
+    const std::size_t b_dense = rt.measure_step_scratch_bytes(batch_dense);
+    const std::size_t b_sparse = rt.measure_step_scratch_bytes(batch_sparse);
+
+    const q4::StepGraphKey wide_dense{16, q4::StepHeadKind::pruned_argmax,
+                                      q4::StepKind::solo_verify_only, q4::k_step_flag_paged, 1};
+    const q4::StepGraphKey wide_sparse{
+        16, q4::StepHeadKind::pruned_argmax, q4::StepKind::solo_verify_only,
+        static_cast<uint8_t>(q4::k_step_flag_paged | q4::k_step_flag_sparse_qsa), 1};
+    const std::size_t w_dense = rt.measure_step_scratch_bytes(wide_dense);
+    const std::size_t w_sparse = rt.measure_step_scratch_bytes(wide_sparse);
+
+    const bool ok = (b_dense == b_sparse) && (w_dense == w_sparse);
+    std::printf("%s qwen4_qsa_measure_twin_parity (batch=%zu/%zu solo_seal_wide=%zu/%zu)\n",
+                ok ? "PASS" : "FAIL", b_dense, b_sparse, w_dense, w_sparse);
+    return ok;
 }
 
 bool test_qwen4_staged_ple_prefill_then_batch_graph_sync(const GpuContext& ctx,

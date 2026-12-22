@@ -530,7 +530,7 @@ void launch_qsa_score_blocks(const QsaIndexSelect& args, int max_blocks, int gri
         bpp_mask = bpp - 1;
     }
     const float eff_scale = (args.score_scale > 0.0f) ? args.score_scale : k_rsqrt_d;
-    if (args.m >= k_score_pf_min_m) {
+    if (args.m >= k_score_pf_min_m && fused_aux_base == nullptr && !args.tree_mode) {
         const int grid_y = (args.m + k_score_pf_bm - 1) / k_score_pf_bm;
         const int raw_x = (grid_blocks + k_score_pf_bn - 1) / k_score_pf_bn;
         const dim3 grid(static_cast<unsigned>(raw_x), static_cast<unsigned>(grid_y));
@@ -543,7 +543,7 @@ void launch_qsa_score_blocks(const QsaIndexSelect& args, int max_blocks, int gri
         const int grid_y = (args.m + k_score_tc_bm - 1) / k_score_tc_bm;
         const int raw_x = (grid_blocks + k_score_tc_bn - 1) / k_score_tc_bn;
         const int max_x = std::max(k_score_tc_max_x_decode, sms * 2);
-        const int x_blocks = (grid_y == 1) ? std::min(raw_x, max_x) : raw_x;
+        const int x_blocks = std::min(raw_x, max_x);
         const dim3 grid(static_cast<unsigned>(x_blocks), static_cast<unsigned>(grid_y));
         qsa_score_blocks_tc_kernel<<<grid, k_score_tc_nt, 0, stream>>>(
             static_cast<const uint16_t*>(args.q_idx), args.k_pool_fp8, args.q_weights_bf16,

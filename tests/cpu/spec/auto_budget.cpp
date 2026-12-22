@@ -185,34 +185,28 @@ void test_mtp_and_user_overrides() {
 }
 
 void test_dflash2_cascade_passes_capability() {
-    auto run = []<class InputT>(InputT single_pass) {
-        constexpr bool k_has_cascade = requires(InputT a) { a.max_dflash2_cascade_passes; };
-        SEPPIA_TEST_CHECK(k_has_cascade);
-        if constexpr (k_has_cascade) {
-            single_pass.model_max_verify_nodes = 16;
-            single_pass.max_dflash2_cascade_passes = 1;
-            const AutoSpecPlan p1 = solve_auto_spec_budget(single_pass);
-            SEPPIA_TEST_EQ(p1.max_verify_nodes, 8);
+    AutoSpecInput single_pass = make_base_dflash(24, 1008.0, 256, 8, 1.0, 8);
+    single_pass.model_max_verify_nodes = 16;
+    single_pass.max_dflash2_cascade_passes = 1;
+    const AutoSpecPlan p1 = solve_auto_spec_budget(single_pass);
+    SEPPIA_TEST_EQ(p1.max_verify_nodes, 8);
 
-            InputT two_pass = single_pass;
-            two_pass.max_dflash2_cascade_passes = 2;
-            const AutoSpecPlan p2 = solve_auto_spec_budget(two_pass);
-            SEPPIA_TEST_EQ(p2.max_verify_nodes, 16);
-            SEPPIA_TEST_CHECK(p2.summary_label.find("T<=16") != std::string::npos);
+    AutoSpecInput two_pass = single_pass;
+    two_pass.max_dflash2_cascade_passes = 2;
+    const AutoSpecPlan p2 = solve_auto_spec_budget(two_pass);
+    SEPPIA_TEST_EQ(p2.max_verify_nodes, 16);
+    SEPPIA_TEST_CHECK(p2.summary_label.find("T<=16") != std::string::npos);
 
-            InputT clamped = two_pass;
-            clamped.model_max_verify_nodes = 12;
-            const AutoSpecPlan p_clamp = solve_auto_spec_budget(clamped);
-            SEPPIA_TEST_EQ(p_clamp.max_verify_nodes, 12);
+    AutoSpecInput clamped = two_pass;
+    clamped.model_max_verify_nodes = 12;
+    const AutoSpecPlan p_clamp = solve_auto_spec_budget(clamped);
+    SEPPIA_TEST_EQ(p_clamp.max_verify_nodes, 12);
 
-            InputT explicit_override = two_pass;
-            explicit_override.max_tokens_explicit = true;
-            explicit_override.explicit_max_tokens = 5;
-            const AutoSpecPlan p_exp = solve_auto_spec_budget(explicit_override);
-            SEPPIA_TEST_EQ(p_exp.max_verify_nodes, 6);
-        }
-    };
-    run(make_base_dflash(24, 1008.0, 256, 8, 1.0, 8));
+    AutoSpecInput explicit_override = two_pass;
+    explicit_override.max_tokens_explicit = true;
+    explicit_override.explicit_max_tokens = 5;
+    const AutoSpecPlan p_exp = solve_auto_spec_budget(explicit_override);
+    SEPPIA_TEST_EQ(p_exp.max_verify_nodes, 6);
 }
 
 void test_concurrent_tsan() {

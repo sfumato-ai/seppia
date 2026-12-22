@@ -38,6 +38,16 @@ struct ClampedPrefillChunk {
     std::size_t scratch_bytes = 0;
 };
 
+constexpr int step_down_prefill_chunk(int chunk, int min_chunk) noexcept {
+    const int floor_chunk = std::max(1, min_chunk);
+    if (chunk <= floor_chunk) return floor_chunk;
+    if (chunk > 1024) {
+        const int next = ((chunk - 1) / 1024) * 1024;
+        return std::max(floor_chunk, next);
+    }
+    return std::max(floor_chunk, chunk / 2);
+}
+
 template <class MeasureFn>
 ClampedPrefillChunk clamp_prefill_chunk_to_vram(
     int target_chunk, int min_chunk, std::size_t est_free_bytes, std::size_t plan_scratch_bytes,
@@ -54,7 +64,7 @@ ClampedPrefillChunk clamp_prefill_chunk_to_vram(
     const std::size_t pre_pool_avail = vram::sat_sub(pre_pool_raw, vram_floor_bytes);
     const std::size_t prefill_budget = vram::sat_sub(pre_pool_avail, non_prefill_reserve_bytes);
     while (chunk > min_chunk && scratch > prefill_budget) {
-        chunk = std::max(min_chunk, chunk / 2);
+        chunk = step_down_prefill_chunk(chunk, min_chunk);
         scratch = measure_fn(chunk);
     }
     return {chunk, scratch};

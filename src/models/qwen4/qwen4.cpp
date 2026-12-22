@@ -785,6 +785,12 @@ std::size_t Qwen4Runtime::measure_decode_scratch_bytes(int max_batch_rows) const
     return decode_bytes;
 }
 
+std::size_t Qwen4Runtime::measure_step_scratch_bytes(const StepGraphKey& key) const {
+    nn::Ctx m = nn::Ctx::measure();
+    forward_step(m, key, nullptr);
+    return m.total_bytes();
+}
+
 std::size_t Qwen4Runtime::measure_prefill_scratch_bytes(int m_chunk) const {
     const int hc_count = model_.hc_count > 0 ? model_.hc_count : k_hc_count;
     const int hc_dim = hc_count * model_.hidden;
@@ -865,14 +871,14 @@ void Qwen4Runtime::allocate_scratch() {
         std::size_t total_bytes = 0;
         CUDA_CHECK(cudaMemGetInfo(&free_bytes, &total_bytes));
         const std::size_t avail_bytes = free_bytes + state_->prefill_scratch.capacity_bytes();
-        const std::size_t reserve_bytes =
-            pruned_unembed_reserve_bytes() +
-            std::max(k_prefill_vram_headroom_bytes, cfg_.vram_floor_bytes);
+        const std::size_t headroom_bytes =
+            cfg_.vram_floor_bytes > 0 ? cfg_.vram_floor_bytes : k_prefill_vram_headroom_bytes;
+        const std::size_t reserve_bytes = pruned_unembed_reserve_bytes() + headroom_bytes;
         const std::size_t budget_bytes =
             avail_bytes > reserve_bytes ? (avail_bytes - reserve_bytes) : 0;
         const int req_cap = cap;
         while (cap > k_min_vram_clamped_chunk && peak_prefill > budget_bytes) {
-            cap = std::max(k_min_vram_clamped_chunk, cap / 2);
+            cap = step_down_prefill_chunk(cap, k_min_vram_clamped_chunk);
             peak_prefill = measure_peak(cap);
         }
         if (cap < req_cap) {

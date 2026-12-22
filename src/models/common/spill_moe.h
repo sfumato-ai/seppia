@@ -142,6 +142,32 @@ constexpr PrefillSpanPlan plan_prefill_span_with_vmm_borrow(
     return best;
 }
 
+constexpr int compute_spilled_prefill_split_tokens(std::size_t off_gpu_expert_bytes,
+                                                   double pcie_gbps) noexcept {
+    if (off_gpu_expert_bytes == 0) return 0;
+    const double bw = (pcie_gbps > 0.5 && pcie_gbps < 1e6) ? pcie_gbps : 12.0;
+    const double stream_ms = static_cast<double>(off_gpu_expert_bytes) / (bw * 1e6);
+    constexpr double k_tokens_per_stream_ms = 24.0;
+    constexpr int k_min_split_tokens = 4096;
+    constexpr int k_max_split_tokens = 65536;
+    const double raw = stream_ms * k_tokens_per_stream_ms;
+    if (raw <= static_cast<double>(k_min_split_tokens)) return k_min_split_tokens;
+    int stride = k_min_split_tokens;
+    while (stride < k_max_split_tokens && static_cast<double>(stride) < raw) {
+        stride <<= 1;
+    }
+    return stride;
+}
+
+constexpr std::size_t prefill_span_borrow_cap_bytes(std::size_t lendable_vmm_bytes,
+                                                    std::size_t current_mapped_bytes,
+                                                    std::size_t off_gpu_bytes) noexcept {
+    if (lendable_vmm_bytes == 0) return 0;
+    const std::size_t divisor = (off_gpu_bytes > current_mapped_bytes) ? std::size_t{4}
+                                                                       : std::size_t{8};
+    return lendable_vmm_bytes / divisor;
+}
+
 template <class Fn>
 void for_each_contiguous_run(std::span<const int32_t> ids, Fn&& fn) {
     std::size_t i = 0;
@@ -248,6 +274,7 @@ class SpillMoe {
     int live_slots(int layer_index) const noexcept;
     int max_slots(int layer_index) const noexcept;
     int crossover_tokens() const noexcept;
+    int min_prefill_split_tokens() const noexcept;
     double measured_pcie_gbps() const noexcept;
     std::size_t lent_bytes() const noexcept;
     bool is_fallback_vmm() const noexcept;

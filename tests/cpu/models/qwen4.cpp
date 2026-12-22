@@ -1512,14 +1512,7 @@ void test_mrope_positions_and_incremental_delta() {
 void test_qwen4_prefill_scratch_probe_finalize_allocate_parity() {
     const models::Family* fam = models::find_family(models::ArchFamily::qwen4);
     SEPPIA_TEST_CHECK(fam != nullptr);
-    auto check_caps = []<class CapsT>(const CapsT& caps) {
-        constexpr bool k_has_caps_cascade = requires(CapsT c) { c.max_dflash2_cascade_passes; };
-        SEPPIA_TEST_CHECK(k_has_caps_cascade);
-        if constexpr (k_has_caps_cascade) {
-            SEPPIA_TEST_EQ(caps.max_dflash2_cascade_passes, 2);
-        }
-    };
-    check_caps(fam->caps);
+    SEPPIA_TEST_EQ(fam->caps.max_dflash2_cascade_passes, 2);
 
     const ModelConfig cfg = ModelConfig::qwen4_35b_a3b();
     models::FootprintProbeInput pin{};
@@ -1527,13 +1520,13 @@ void test_qwen4_prefill_scratch_probe_finalize_allocate_parity() {
     pin.profile.prefill_chunk_tokens = 4096;
     pin.profile.precision.kv = kv::Format::int8;
     const gpu::ModelFootprint fp = fam->probe_footprint(pin);
-    const std::size_t expected_2k = std::size_t{2048} * static_cast<std::size_t>(cfg.hidden) * 64u;
+    const std::size_t expected_2k = std::size_t{2048} * static_cast<std::size_t>(cfg.hidden) * 56u;
     SEPPIA_TEST_EQ(fp.prefill_peak_bytes, expected_2k);
 
     const auto scratch_fn = [&](int chunk) noexcept -> std::size_t {
         return std::max<std::size_t>(
             std::size_t{64} << 20,
-            static_cast<std::size_t>(chunk) * static_cast<std::size_t>(cfg.hidden) * 64u);
+            static_cast<std::size_t>(chunk) * static_cast<std::size_t>(cfg.hidden) * 56u);
     };
     const std::size_t scratch_3k = scratch_fn(3072);
     const std::size_t vram_floor = std::size_t{256} << 20;
@@ -1559,6 +1552,13 @@ void test_qwen4_prefill_scratch_probe_finalize_allocate_parity() {
 
     fin.est_free_bytes = vram_floor + fin_non_pf + expected_2k + (std::size_t{16} << 20);
     SEPPIA_TEST_EQ(q4::resolve_finalize_prefill_chunk(fin), 2048);
+
+    SEPPIA_TEST_EQ(models::step_down_prefill_chunk(4096, 512), 3072);
+    SEPPIA_TEST_EQ(models::step_down_prefill_chunk(3072, 512), 2048);
+    SEPPIA_TEST_EQ(models::step_down_prefill_chunk(2048, 512), 1024);
+    SEPPIA_TEST_EQ(models::step_down_prefill_chunk(1024, 512), 512);
+    SEPPIA_TEST_EQ(models::step_down_prefill_chunk(3500, 512), 3072);
+    SEPPIA_TEST_EQ(models::step_down_prefill_chunk(1024, 2048), 2048);
 }
 
 }  // namespace

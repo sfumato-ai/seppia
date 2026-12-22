@@ -1105,6 +1105,10 @@ draft::AutoSpecPlan plan_auto_spec(const ResolvedOptions& resolved, const gpu::M
     auto_in.drafter_kind = ctx.drafter_kind;
     auto_in.has_dflash2_checkpoint = ctx.has_dflash2_path;
     auto_in.checkpoint_block_size = dflash_block_size;
+    auto_in.max_dflash2_cascade_passes =
+        (fam != nullptr && fam->caps.max_dflash2_cascade_passes > 0)
+            ? fam->caps.max_dflash2_cascade_passes
+            : 1;
     auto_in.model_max_verify_nodes =
         (fam != nullptr && fam->caps.max_verify_nodes > 0) ? fam->caps.max_verify_nodes : 16;
     auto_in.model_max_mtp_depth = ctx.model.max_mtp_depth > 0 ? ctx.model.max_mtp_depth : 3;

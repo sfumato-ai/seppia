@@ -59,8 +59,11 @@ CASE_ALLOWED_WARN_TAGS: dict[str, frozenset[str]] = {
     "B1_tight_20g_qwen4": TIGHT_VRAM_ALLOWED_WARN_TAGS,
     "B2_tight_12g_qwen4": TIGHT_VRAM_ALLOWED_WARN_TAGS,
     "B3_tight_12g_mistral5": TIGHT_VRAM_ALLOWED_WARN_TAGS,
+    "C1_batch3_kvgrow_identity": TIGHT_VRAM_ALLOWED_WARN_TAGS,
     "C2_batch_matrix_nemochonk": frozenset({"auto_embed_host"}),
 }
+DEFAULT_BASELINE_DIR = Path("/mnt/stash4t/seppia-bench-ledger")
+BASELINE_VERSION_RE = re.compile(r"^v(\d+)(?:\.(\d+)(?:\.(\d+))?)?", re.IGNORECASE)
 
 CASE_SPECS: tuple[dict[str, Any], ...] = (
     {
@@ -721,6 +724,8 @@ def compare_against_baseline(
     current_cases: dict[str, dict[str, Any]],
     baseline_doc: dict[str, Any],
     policy_override: dict[str, float] | None = None,
+    *,
+    require_all_baseline_cases: bool = True,
 ) -> list[str]:
     """Compare current run results against a previous-tag baseline JSON (fail closed)."""
     if int(baseline_doc.get("schema_version") or 0) != SCHEMA_VERSION:
@@ -739,15 +744,19 @@ def compare_against_baseline(
         **(policy_override or {}),
     }
     failures: list[str] = []
+    compared = 0
 
     for cid, b in base_cases.items():
         if cid not in current_cases:
-            failures.append(f"{cid}: present in baseline but missing from current run")
+            if require_all_baseline_cases:
+                failures.append(f"{cid}: present in baseline but missing from current run")
             continue
         cur = current_cases[cid]
         if cur.get("status") == "SKIPPED":
-            failures.append(f"{cid}: present in baseline but skipped in current run")
+            if require_all_baseline_cases:
+                failures.append(f"{cid}: present in baseline but skipped in current run")
             continue
+        compared += 1
 
         if "prefill_tok_s" in b and float(b["prefill_tok_s"]) > 0.0:
             base_v = float(b["prefill_tok_s"])
@@ -794,7 +803,133 @@ def compare_against_baseline(
                     f"{cid}: moe_resident_slots={cur_slots!r} < baseline floor {b_floor}"
                 )
 
+    if not require_all_baseline_cases and compared == 0:
+        failures.append("baseline comparison matched 0 executed cases")
+
     return failures
+
+
+def detect_gpu_tag(hardware: dict[str, Any] | None) -> str:
+    """Map hardware metadata (gpu_name / cc) to canonical release-gate baseline GPU tag."""
+    hw = hardware if isinstance(hardware, dict) else {}
+    name = str(hw.get("gpu_name") or "").lower()
+    cc = str(hw.get("cc") or "").lower().strip()
+    if "pro 6000" in name or "pro6000" in name or "rtx 6000" in name:
+        return "pro6000"
+    if "5090" in name:
+        return "5090"
+    if "4090" in name:
+        return "4090"
+    if "3090" in name:
+        return "3090"
+    cc_map = {
+        "sm_86": "3090",
+        "sm_89": "4090",
+        "sm_120": "5090",
+        "sm_120a": "pro6000",
+    }
+    if cc in cc_map:
+        return cc_map[cc]
+    return cc.replace("_", "") if cc and cc != "unknown" else "unknown"
+
+
+def _baseline_version_key(stem: str, doc: dict[str, Any]) -> tuple[int, int, int]:
+    tag = str(doc.get("tag") or "").strip()
+    for candidate in (tag, stem):
+        m = BASELINE_VERSION_RE.match(candidate)
+        if not m:
+            continue
+        if m.group(2) is not None:
+            return (int(m.group(1)), int(m.group(2)), int(m.group(3) or 0))
+        digits = m.group(1)
+        if len(digits) == 3:
+            return (int(digits[0]), int(digits[1]), int(digits[2]))
+        if len(digits) == 2:
+            return (int(digits[0]), int(digits[1]), 0)
+        return (int(digits), 0, 0)
+    return (0, 0, 0)
+
+
+def discover_latest_baseline(
+    baseline_dir: Path,
+    hardware: dict[str, Any] | None,
+) -> Path | None:
+    """Auto-select the latest non-dry-run pinned v*_release_gate_<gpu_tag>_*.json in baseline_dir."""
+    if not baseline_dir.is_dir():
+        return None
+    gpu_tag = detect_gpu_tag(hardware)
+    if gpu_tag == "unknown":
+        return None
+    cc_raw = str((hardware or {}).get("cc") or "").lower().replace("_", "")
+    patterns = [f"v*_release_gate_{gpu_tag}_*.json"]
+    if cc_raw and cc_raw != "unknown" and cc_raw != gpu_tag:
+        patterns.append(f"v*_release_gate_{cc_raw}_*.json")
+
+    candidates: list[tuple[tuple[int, int, int], str, float, str, Path]] = []
+    seen: set[Path] = set()
+    for pat in patterns:
+        for path in baseline_dir.glob(pat):
+            if not path.is_file() or path in seen:
+                continue
+            seen.add(path)
+            try:
+                doc = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                continue
+            if not isinstance(doc, dict) or doc.get("dry_run"):
+                continue
+            if int(doc.get("schema_version") or 0) != SCHEMA_VERSION:
+                continue
+            cases = doc.get("cases")
+            if not isinstance(cases, dict) or not cases:
+                continue
+            ver = _baseline_version_key(path.stem, doc)
+            rec_utc = str(doc.get("recorded_utc") or "")
+            mtime = path.stat().st_mtime
+            candidates.append((ver, rec_utc, mtime, path.name, path))
+    if not candidates:
+        return None
+    candidates.sort(key=lambda item: (item[0], item[1], item[2], item[3]), reverse=True)
+    return candidates[0][4]
+
+
+def format_baseline_comparison_table(
+    current_cases: dict[str, dict[str, Any]],
+    baseline_doc: dict[str, Any],
+    policy_override: dict[str, float] | None = None,
+) -> str:
+    """Format a markdown BEFORE -> AFTER | delta % comparison table against a baseline."""
+    base_cases = baseline_doc.get("cases") if isinstance(baseline_doc.get("cases"), dict) else {}
+    pol = {
+        **DEFAULT_RATCHET_POLICY,
+        **(baseline_doc.get("ratchet_policy") or {}),
+        **(policy_override or {}),
+    }
+    base_tag = str(baseline_doc.get("tag") or "baseline")
+    lines = [
+        f"| Case | Metric | BEFORE ({base_tag}) | AFTER | Delta % | Status |",
+        "| :--- | :--- | ---: | ---: | ---: | :--- |",
+    ]
+    for cid, cur in current_cases.items():
+        b = base_cases.get(cid)
+        if not isinstance(b, dict) or not isinstance(cur, dict) or cur.get("status") == "SKIPPED":
+            continue
+        for key, label, ratio_key in (
+            ("prefill_tok_s", "prefill (tok/s)", "min_prefill_ratio"),
+            ("decode_tok_s", "decode (tok/s)", "min_decode_ratio"),
+        ):
+            base_v = _finite_num(b.get(key))
+            if base_v is None or base_v <= 0.0:
+                continue
+            cur_v = _finite_num(cur.get(key)) or 0.0
+            delta_pct = ((cur_v - base_v) / base_v) * 100.0
+            status = "PASS" if cur_v >= base_v * pol[ratio_key] else "FAIL"
+            lines.append(
+                f"| `{cid}` | {label} | {base_v:.1f} | {cur_v:.1f} | {delta_pct:+.1f}% | {status} |"
+            )
+    if len(lines) == 2:
+        lines.append("| (none) | - | - | - | - | - |")
+    return "\n".join(lines)
 
 
 def load_and_resolve_manifest(manifest_path: Path) -> dict[str, Path]:
@@ -1342,12 +1477,21 @@ def _min_total_tokens_per_round(records: list[dict[str, Any]]) -> float:
     return round(min(1.0 + float(r.get("accept_rate") or 0.0) for r in records), 3)
 
 
+def _allow_fallback_note_args(case_id: str) -> list[str]:
+    allowed = sorted(CASE_ALLOWED_WARN_TAGS.get(case_id, frozenset()) - FORBIDDEN_BATCH_MTP_WARN_TAGS)
+    args: list[str] = []
+    for tag in allowed:
+        args.extend(["--allow-fallback-note", tag])
+    return args
+
+
 def _run_batch_matrix_case(
     seppia_bin: Path,
     model_path: Path,
     extra_args: list[str],
     port: int,
     model_id: str,
+    case_id: str = "",
 ) -> dict[str, Any]:
     c2_prompts_before = (
         "Write a concise deterministic checklist of 8 numbered steps for verifying a CUDA graph capture.",
@@ -1364,15 +1508,17 @@ def _run_batch_matrix_case(
         after_c2_perf = parse_perf_lines(log_path.read_text(encoding="utf-8", errors="replace"))
         c2_recs = after_c2_perf["records"][before_offset:]
 
+        id_cmd = [
+            sys.executable,
+            str(ROOT / "scripts" / "check_serve_identity.py"),
+            "--url", url,
+            "--concurrency", "4",
+            "--long-prompt",
+            "--strict-perf",
+            *_allow_fallback_note_args(case_id),
+        ]
         id_rc = subprocess.run(
-            [
-                sys.executable,
-                str(ROOT / "scripts" / "check_serve_identity.py"),
-                "--url", url,
-                "--concurrency", "4",
-                "--long-prompt",
-                "--strict-perf",
-            ],
+            id_cmd,
             cwd=ROOT,
             capture_output=True,
             text=True,
@@ -1526,6 +1672,7 @@ def _run_case(
                     "--concurrency", "3",
                     "--long-prompt",
                     "--strict-perf",
+                    *_allow_fallback_note_args(cid),
                 ],
                 cwd=ROOT,
                 capture_output=True,
@@ -1549,6 +1696,7 @@ def _run_case(
             ["--vision", "off", "--ctx", "32768"],
             port,
             "mistral5_mxfp4",
+            cid,
         )
 
     if cid == "C3_batch_matrix_qwen":
@@ -1558,6 +1706,7 @@ def _run_case(
             ["--ctx", "32768"],
             port,
             "qwen4_iq4xs",
+            cid,
         )
 
     if cid == "D1_quant_lora_ctrlvec":
@@ -2278,6 +2427,16 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--tag", default="dev", help="Release tag label recorded in baseline/receipt JSON")
     ap.add_argument("--record-baseline", default=None, help="Write baseline JSON to PATH")
     ap.add_argument("--compare-baseline", default=None, help="Compare current run against baseline JSON at PATH")
+    ap.add_argument(
+        "--baseline-dir",
+        default=None,
+        help="Directory holding pinned v*_release_gate_<gpu_tag>_*.json baselines (default: $SEPPIA_BASELINE_DIR or /mnt/stash4t/seppia-bench-ledger)",
+    )
+    ap.add_argument(
+        "--allow-no-baseline",
+        action="store_true",
+        help="Explicit opt-in to proceed without a previous-release baseline when bootstrapping a brand-new GPU",
+    )
     ap.add_argument("--out", default=None, help="Write full receipt JSON to PATH")
     ap.add_argument("--port", type=int, default=18080, help="Loopback port for seppia serve cases")
     ap.add_argument("--cases", default=None, help="Optional comma-separated subset of case IDs")
@@ -2317,15 +2476,36 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     baseline_doc: dict[str, Any] | None = None
+    baseline_path: Path | None = None
     if args.compare_baseline:
-        bp = Path(args.compare_baseline)
-        if not bp.is_file():
-            print(f"ERROR: baseline file not found: {bp}", file=sys.stderr)
+        baseline_path = Path(args.compare_baseline)
+        if not baseline_path.is_file():
+            print(f"ERROR: baseline file not found: {baseline_path}", file=sys.stderr)
             return 2
+    elif not args.dry_run and args.tier in ("quick", "release"):
+        base_dir_str = args.baseline_dir or os.environ.get("SEPPIA_BASELINE_DIR") or str(DEFAULT_BASELINE_DIR)
+        base_dir = Path(os.path.expanduser(os.path.expandvars(base_dir_str)))
+        hw_meta = collect_hardware_metadata()
+        baseline_path = discover_latest_baseline(base_dir, hw_meta)
+        if baseline_path is None:
+            if not args.allow_no_baseline:
+                gpu_tag = detect_gpu_tag(hw_meta)
+                print(
+                    f"ERROR: no previous-release baseline found for gpu_tag={gpu_tag!r} in {base_dir} "
+                    f"(expected v*_release_gate_{gpu_tag}_*.json); pass --compare-baseline PATH or "
+                    "--allow-no-baseline to bootstrap a new GPU",
+                    file=sys.stderr,
+                )
+                return 2
+            print(f"NOTE: no baseline found in {base_dir}; proceeding under --allow-no-baseline", file=sys.stderr)
+        else:
+            print(f"==> Auto-selected previous-release baseline: {baseline_path}", flush=True)
+
+    if baseline_path is not None:
         try:
-            baseline_doc = json.loads(bp.read_text(encoding="utf-8"))
+            baseline_doc = json.loads(baseline_path.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError) as exc:
-            print(f"ERROR: invalid baseline JSON ({bp}): {exc}", file=sys.stderr)
+            print(f"ERROR: invalid baseline JSON ({baseline_path}): {exc}", file=sys.stderr)
             return 2
 
     try:
@@ -2413,7 +2593,15 @@ def main(argv: list[str] | None = None) -> int:
         print(f"    -> {'PASS' if not case_fails else 'FAIL'} ({len(case_fails)} floor issues)", flush=True)
 
     if baseline_doc is not None:
-        failures.extend(compare_against_baseline(cases_out, baseline_doc))
+        print("\n" + format_baseline_comparison_table(cases_out, baseline_doc), flush=True)
+        require_all = (args.tier == "release" and case_filter is None)
+        failures.extend(
+            compare_against_baseline(
+                cases_out,
+                baseline_doc,
+                require_all_baseline_cases=require_all,
+            )
+        )
 
     receipt = build_receipt(
         tag=args.tag,

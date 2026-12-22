@@ -18,8 +18,9 @@ __device__ __forceinline__ uint32_t e4m3x2_to_f16x2(uint32_t u) {
     return r;
 #else
     // Bit-places E4M3 fields into FP16 (2^-8 scaled, subnormals preserved) and multiplies by 2^8 (0x5c00).
-    const uint32_t b = ((u & 0x7Fu) << 7) | ((u & 0x80u) << 8) |
-                       ((u & 0x7F00u) << 15) | ((u & 0x8000u) << 16);
+    const uint32_t m = ((u & 0x7Fu) << 7) | ((u & 0x7F00u) << 15);
+    const uint32_t nan = (m + 0x00800080u) & 0x40004000u;
+    const uint32_t b = m | nan | ((u & 0x80u) << 8) | ((u & 0x8000u) << 16);
     const __half2 scale = __halves2half2(__ushort_as_half(0x5C00), __ushort_as_half(0x5C00));
     const __half2 h = __hmul2(*reinterpret_cast<const __half2*>(&b), scale);
     return *reinterpret_cast<const uint32_t*>(&h);
@@ -32,11 +33,26 @@ __device__ __forceinline__ uint32_t e4m3x2_to_bf16x2(uint32_t u) {
     asm("cvt.rn.bf16x2.e4m3x2 %0, %1;" : "=r"(r) : "h"(static_cast<unsigned short>(u)));
     return r;
 #else
-    // Bit-places E4M3 fields into BF16 (2^-120 scaled, subnormals preserved); FMA by 2^120 (+ -0.0) is exact.
-    const uint32_t w = __byte_perm(u, 0u, 0x4140u);
-    const uint32_t b = ((w << 4) & 0x07F007F0u) | ((w << 8) & 0x80008000u);
+    // Bit-places E4M3 fields into BF16 (2^-120 scaled, subnormals preserved); FMA by 2^120 (+ -0.0) is exact; >448 promotes E4M3 0x7F/0xFF to qNaN.
     uint32_t r;
-    asm("fma.rn.bf16x2 %0, %1, %2, %3;" : "=r"(r) : "r"(b), "r"(0x7B807B80u), "r"(0x80008000u));
+    asm("{\n\t"
+        ".reg .b32 w, c0, c1;\n\t"
+        "prmt.b32 w, %1, 0, 0x1404;\n\t"
+        "and.b32 %0, w, 0x7F007F00;\n\t"
+        "shr.u32 %0, %0, 4;\n\t"
+        "and.b32 w, w, 0x80008000;\n\t"
+        "or.b32 %0, %0, w;\n\t"
+        "mov.b32 c0, 0x7B807B80;\n\t"
+        "mov.b32 c1, 0x80008000;\n\t"
+        "fma.rn.bf16x2 %0, %0, c0, c1;\n\t"
+        "and.b32 w, %0, 0x7FFF7FFF;\n\t"
+        "mov.b32 c0, 0x43E043E0;\n\t"
+        "set.gt.u32.f16x2 w, w, c0;\n\t"
+        "and.b32 w, w, 0x7FFF7FFF;\n\t"
+        "or.b32 %0, %0, w;\n\t"
+        "}"
+        : "=&r"(r)
+        : "r"(u));
     return r;
 #endif
 }

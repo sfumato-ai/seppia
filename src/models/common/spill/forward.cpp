@@ -41,7 +41,6 @@ constexpr std::size_t k_probe_h2d_bytes = std::size_t{16} << 20;
 constexpr std::size_t k_vmm_target_chunk_bytes = std::size_t{32} << 20;
 constexpr std::size_t k_vmm_min_chunks_per_plane = 8u;
 constexpr std::size_t k_vmm_lend_pad_bytes = std::size_t{64} << 20;
-constexpr std::size_t k_prefill_borrow_cap_divisor = 8u;
 constexpr double k_default_pcie_gbps = 12.0;
 constexpr float k_miss_ema_alpha = 0.2f;
 
@@ -1619,6 +1618,7 @@ SpillMoe::PrefillGuard SpillMoe::begin_prefill(int prompt_tokens, std::size_t ne
         const std::size_t free_span_bytes = free_vram > base_need ? (free_vram - base_need) : 0u;
         std::size_t net_rem = 0;
         std::size_t base_lend = 0;
+        const std::size_t off_gpu_bytes = impl.current_off_gpu_bytes();
         if (!impl.is_fallback_vmm && n_layers > 2u) {
             const std::size_t lendable = impl.lendable_vmm_bytes();
             const std::size_t base_deficit = free_vram < base_need ? (base_need - free_vram) : 0u;
@@ -1627,9 +1627,9 @@ SpillMoe::PrefillGuard SpillMoe::begin_prefill(int prompt_tokens, std::size_t ne
                     ? ((base_deficit * n_layers) / (n_layers - 2u) + k_vmm_lend_pad_bytes)
                     : 0u;
             const std::size_t rem_lend = lendable > base_lend ? (lendable - base_lend) : 0u;
-            const std::size_t mapped_cap =
-                impl.current_mapped_bytes() / k_prefill_borrow_cap_divisor;
-            net_rem = std::min((rem_lend * (n_layers - 2u)) / n_layers, mapped_cap);
+            const std::size_t borrow_cap = prefill_span_borrow_cap_bytes(
+                lendable, impl.current_mapped_bytes(), off_gpu_bytes);
+            net_rem = std::min((rem_lend * (n_layers - 2u)) / n_layers, borrow_cap);
         }
         desired_span = plan_prefill_span_with_vmm_borrow(PrefillBorrowInput{
             .prompt_tokens = prompt_tokens,
@@ -1637,7 +1637,7 @@ SpillMoe::PrefillGuard SpillMoe::begin_prefill(int prompt_tokens, std::size_t ne
             .per_token_state_bytes = per_token_state_bytes,
             .free_span_bytes = free_span_bytes,
             .net_borrowable_vmm_bytes = net_rem,
-            .off_gpu_pass_bytes = impl.current_off_gpu_bytes() + base_lend,
+            .off_gpu_pass_bytes = off_gpu_bytes + base_lend,
             .layer_count = n_layers,
         });
     } else {
@@ -1852,6 +1852,7 @@ SpillStats SpillMoe::stats() const noexcept {
     s.crossover_tokens = impl_->crossover_tokens;
     s.miss_frac_ema = impl_->miss_frac_ema.load(std::memory_order_relaxed);
     s.measured_pcie_gbps = impl_->measured_pcie_gbps;
+    s.off_gpu_expert_bytes = impl_->current_off_gpu_bytes();
     const int n_layers = static_cast<int>(impl_->layers.size());
     s.spilled_layers = n_layers;
     s.elastic_layers = n_layers;
@@ -1890,6 +1891,12 @@ int SpillMoe::max_slots(int layer_index) const noexcept {
 
 int SpillMoe::crossover_tokens() const noexcept {
     return impl_ != nullptr ? impl_->crossover_tokens : 0;
+}
+
+int SpillMoe::min_prefill_split_tokens() const noexcept {
+    if (impl_ == nullptr) return 0;
+    return compute_spilled_prefill_split_tokens(impl_->current_off_gpu_bytes(),
+                                                impl_->measured_pcie_gbps);
 }
 
 double SpillMoe::measured_pcie_gbps() const noexcept {

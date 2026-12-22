@@ -131,7 +131,9 @@ AutoSpecPlan solve_auto_spec_budget(const AutoSpecInput& in) {
         if (in.max_tokens_explicit && in.explicit_max_tokens > 0) {
             plan.max_verify_nodes = std::clamp(in.explicit_max_tokens + 1, 2, model_cap);
         } else {
-            plan.max_verify_nodes = std::clamp(std::min(blk, model_cap), 2, model_cap);
+            const int passes = std::max(1, in.max_dflash2_cascade_passes);
+            plan.max_verify_nodes =
+                std::clamp(std::min(blk * passes, model_cap), 2, model_cap);
         }
         plan.initial_mtp_depth = 0;
         plan.summary_label = format_auto_spec_summary(in, plan);

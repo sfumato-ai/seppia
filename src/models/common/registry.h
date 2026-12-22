@@ -56,6 +56,7 @@ struct FamilyCaps {
     bool supports_ablation = false;
     bool supports_vision_resident = false;
     int max_verify_nodes = 16;
+    int max_dflash2_cascade_passes = 1;
 };
 
 static_assert(std::is_trivially_copyable_v<FamilyCaps>);

@@ -105,7 +105,7 @@ void parse_gguf(const gguf::File& file, std::string_view pfx, ModelConfig& cfg) 
 constexpr std::size_t estimate_prefill_scratch_bytes(int chunk_tokens, int hidden_dim) noexcept {
     const std::size_t hidden = static_cast<std::size_t>(hidden_dim > 0 ? hidden_dim : 1);
     const std::size_t raw = static_cast<std::size_t>(chunk_tokens > 0 ? chunk_tokens : 1) *
-                            hidden * 128u;
+                            hidden * 56u;
     return raw > (std::size_t{64} << 20) ? raw : (std::size_t{64} << 20);
 }
 
@@ -147,10 +147,8 @@ gpu::ModelFootprint probe_qwen4_footprint(const FootprintProbeInput& in) {
                                  in.use_pruned_unembed);
     const int eff_prefill_chunk =
         std::clamp(in.profile.prefill_chunk_tokens, 1, k_max_prefill_chunk_tokens);
-    fp.prefill_peak_bytes = std::max(
-        fp.prefill_peak_bytes,
-        estimate_prefill_scratch_bytes(std::min(eff_prefill_chunk, k_min_vram_clamped_chunk),
-                                       cfg.hidden));
+    fp.prefill_peak_bytes = estimate_prefill_scratch_bytes(
+        std::min(eff_prefill_chunk, k_min_vram_clamped_chunk), cfg.hidden);
     fp.supports_nvme_experts = false;
     bool is_safetensors = false;
     if (!in.model_path.empty()) {
@@ -366,6 +364,7 @@ const Family& family() noexcept {
                 .supports_ablation = false,
                 .supports_vision_resident = true,
                 .max_verify_nodes = 16,
+                .max_dflash2_cascade_passes = 2,
             },
     };
     return k_family;

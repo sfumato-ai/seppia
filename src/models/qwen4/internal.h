@@ -770,6 +770,8 @@ class Qwen4Runtime final : public ModelRuntime {
     int effective_prefill_chunk_tokens() const noexcept override {
         return state_ ? state_->prefill_chunk_cap : 0;
     }
+    std::size_t measure_prefill_scratch_bytes(int m_chunk) const;
+    std::size_t measure_step_scratch_bytes(const StepGraphKey& key) const;
     KvMemoryStats kv_memory_stats() const noexcept override {
         KvMemoryStats out{};
         if (!state_) return out;
@@ -921,7 +923,6 @@ class Qwen4Runtime final : public ModelRuntime {
     void commit_solo_non_gdn_deferred(int keep_tokens, int round_pos, bool compact_tree,
                                       bool need_dflash_taps, Stream s);
     std::size_t measure_decode_scratch_bytes(int max_batch_rows) const;
-    std::size_t measure_prefill_scratch_bytes(int m_chunk) const;
     std::size_t measure_slot_state_bytes() const noexcept;
     std::size_t measure_spec_verify_row_bytes() const noexcept;
     std::size_t kv_page_bytes_total() const noexcept;

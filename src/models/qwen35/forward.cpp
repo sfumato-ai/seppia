@@ -12,6 +12,7 @@
 #include "kernels/moe/moe.h"
 #include "kernels/moe/nvfp4_decode.h"
 #include "kernels/norm/norm.h"
+#include "models/common/footprint.h"
 #include "models/common/head_policy.h"
 #include "models/common/hybrid.h"
 #include "models/common/weight_layout.h"
@@ -1782,7 +1783,7 @@ void Qwen35Runtime::allocate_scratch() {
             avail_bytes > reserve_bytes ? (avail_bytes - reserve_bytes) : std::size_t{0};
         const int req_cap = cap;
         while (cap > k_min_vram_clamped_chunk && peak_prefill > budget_bytes) {
-            cap = std::max(k_min_vram_clamped_chunk, cap / 2);
+            cap = step_down_prefill_chunk(cap, k_min_vram_clamped_chunk);
             peak_prefill = measure_peak(cap);
         }
         if (cap < req_cap) {

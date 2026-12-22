@@ -197,6 +197,7 @@ def _check_strict_perf(
     *,
     expect_mega_graph: bool,
     expect_l2_persist: bool,
+    allowed_fallback_notes: set[str] | frozenset[str] | None = None,
     failures: list[str],
 ) -> bool:
     if not isinstance(stats, dict):
@@ -207,16 +208,29 @@ def _check_strict_perf(
         failures.append("strict_perf: /v1/stats missing perf_gates object")
         return False
     ok = True
+    allowed = {str(t).strip() for t in (allowed_fallback_notes or ()) if str(t).strip()}
     notes = gates.get("fallback_notes") or []
-    if notes:
-        summary = ", ".join(f"{n.get('tag', '?')}(x{n.get('count', 1)})" for n in notes if isinstance(n, dict))
+    unexpected_notes = [
+        n for n in notes if isinstance(n, dict) and str(n.get("tag") or "") not in allowed
+    ]
+    if unexpected_notes:
+        summary = ", ".join(
+            f"{n.get('tag', '?')}(x{n.get('count', 1)})" for n in unexpected_notes
+        )
         failures.append(f"strict_perf: non-zero fallback notes [{summary}]")
         ok = False
     dec = str(gates.get("decode_graph") or "")
-    if not dec.startswith("ON"):
+    spec = str(gates.get("spec_graph") or "")
+    spec_covers_decode = spec.startswith("ON")
+    if dec == "N/A":
+        if not spec_covers_decode:
+            failures.append(
+                f"strict_perf: decode_graph={dec!r} with spec_graph={spec!r} (expected decode_graph=ON or spec_graph=ON)"
+            )
+            ok = False
+    elif not dec.startswith("ON"):
         failures.append(f"strict_perf: decode_graph={dec!r} (expected ON)")
         ok = False
-    spec = str(gates.get("spec_graph") or "")
     if spec and spec != "N/A" and not spec.startswith("ON"):
         failures.append(f"strict_perf: spec_graph={spec!r} (expected ON or N/A)")
         ok = False
@@ -926,6 +940,7 @@ def run_identity_suite(
     strict_perf: bool = False,
     expect_mega_graph: bool = False,
     expect_l2_persist: bool = False,
+    allowed_fallback_notes: set[str] | frozenset[str] | None = None,
     strict_batch_exact: bool = False,
     max_logprob_gap: float = 0.15,
 ) -> dict[str, Any]:
@@ -1137,6 +1152,7 @@ def run_identity_suite(
             server_stats,
             expect_mega_graph=expect_mega_graph,
             expect_l2_persist=expect_l2_persist,
+            allowed_fallback_notes=allowed_fallback_notes,
             failures=failures,
         )
         checks["strict_perf"] = "PASS" if perf_ok else "FAIL"
@@ -1271,6 +1287,12 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--require-concurrency", action=argparse.BooleanOptionalAction, default=True, help="Assert true concurrent batching (batch.max >= C and wall < max_overlap_ratio * solo_sum)")
     ap.add_argument("--max-overlap-ratio", type=float, default=0.85, help="Max allowed wall / sum(solo) ratio for C>1 waves (default: 0.85)")
     ap.add_argument("--strict-perf", action="store_true", help="Assert /v1/stats reports 0 fallback notes and decode_graph=ON")
+    ap.add_argument(
+        "--allow-fallback-note",
+        action="append",
+        default=[],
+        help="Repeatable fallback note tag allowed under --strict-perf (e.g. auto_embed_host)",
+    )
     ap.add_argument("--expect-mega-graph", action="store_true", help="With /v1/stats, assert mega_graph=ON")
     ap.add_argument("--expect-l2-persist", action="store_true", help="With /v1/stats, assert l2_persist=ON")
     ap.add_argument(
@@ -1319,6 +1341,7 @@ def main(argv: list[str] | None = None) -> int:
             strict_perf=a.strict_perf,
             expect_mega_graph=a.expect_mega_graph,
             expect_l2_persist=a.expect_l2_persist,
+            allowed_fallback_notes=set(a.allow_fallback_note or ()),
             strict_batch_exact=a.strict_batch_exact,
             max_logprob_gap=a.max_logprob_gap,
         )

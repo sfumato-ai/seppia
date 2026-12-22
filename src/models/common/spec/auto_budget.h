@@ -24,6 +24,7 @@ struct AutoSpecInput {
     Kind drafter_kind = Kind::none;
     bool has_dflash2_checkpoint = false;
     int checkpoint_block_size = 8;
+    int max_dflash2_cascade_passes = 1;
     int model_max_verify_nodes = 16;
     int model_max_mtp_depth = 3;
     std::size_t drafter_bf16_bytes = 0;
