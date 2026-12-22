@@ -1133,14 +1133,17 @@ void NemochonkRuntime::emit_transformer_block(
         }
     }
 
-    const kernels::dense::Q8Scratch* const mixer_q8 = mixer_uses_q8 ? x_q8_buf : nullptr;
-    if (lw.mixer == MixerKind::gdp) {
-        run_gdp_block(c, lw, x_mixer, mixer_out, rows, is_prefill, defer_gdp, slots_dev,
-                      bucket_slots, slot_id, mixer_q8, tree_spec_dev);
-    } else {
-        run_dsa_block(c, lw, x_mixer, mixer_out, rows, pos0, pos_dev, is_prefill, sparse_dsa,
-                      block_table, max_pages, slots_dev, bucket_slots, slot_id, mixer_q8,
-                      tree_spec_dev);
+    {
+        auto mixer_sc = c.scope();
+        const kernels::dense::Q8Scratch* const mixer_q8 = mixer_uses_q8 ? x_q8_buf : nullptr;
+        if (lw.mixer == MixerKind::gdp) {
+            run_gdp_block(c, lw, x_mixer, mixer_out, rows, is_prefill, defer_gdp, slots_dev,
+                          bucket_slots, slot_id, mixer_q8, tree_spec_dev);
+        } else {
+            run_dsa_block(c, lw, x_mixer, mixer_out, rows, pos0, pos_dev, is_prefill, sparse_dsa,
+                          block_table, max_pages, slots_dev, bucket_slots, slot_id, mixer_q8,
+                          tree_spec_dev);
+        }
     }
 
     const int tslot =

@@ -41,6 +41,7 @@ constexpr std::size_t k_probe_h2d_bytes = std::size_t{16} << 20;
 constexpr std::size_t k_vmm_target_chunk_bytes = std::size_t{32} << 20;
 constexpr std::size_t k_vmm_min_chunks_per_plane = 8u;
 constexpr std::size_t k_vmm_lend_pad_bytes = std::size_t{64} << 20;
+constexpr std::size_t k_prefill_borrow_cap_divisor = 2u;
 constexpr double k_default_pcie_gbps = 12.0;
 constexpr float k_miss_ema_alpha = 0.2f;
 
@@ -283,6 +284,10 @@ struct SpillMoe::Impl {
         std::vector<int> pe128_cursor;
         std::size_t lent_before_prefill = 0;
         bool lent_for_prefill = false;
+        std::vector<void*> batch_dst;
+        std::vector<const void*> batch_src;
+        std::vector<std::size_t> batch_len;
+        bool batch_copy_ok = true;
 
         void* bank_w13_ptr(int bank) const noexcept {
             return is_vmm_stage ? w13_heap[bank].base() : w13_buf[bank].data();
@@ -611,16 +616,61 @@ struct SpillMoe::Impl {
         auto* dst_w2 = static_cast<std::byte*>(prefill.bank_w2_ptr(bank));
         const auto* src_w13 = static_cast<const std::byte*>(lr.desc.host_experts.w13);
         const auto* src_w2 = static_cast<const std::byte*>(lr.desc.host_experts.w2);
-        for_each_contiguous_run(off, [&](const ContiguousRun& run) {
-            CUDA_CHECK(cudaMemcpyAsync(dst_w13 + run.dst_offset * lr.desc.w13_stride_bytes,
-                                       src_w13 + run.src_offset * lr.desc.w13_stride_bytes,
-                                       run.count * lr.desc.w13_stride_bytes, cudaMemcpyHostToDevice,
-                                       copy_stream.get()));
-            CUDA_CHECK(cudaMemcpyAsync(dst_w2 + run.dst_offset * lr.desc.w2_stride_bytes,
-                                       src_w2 + run.src_offset * lr.desc.w2_stride_bytes,
-                                       run.count * lr.desc.w2_stride_bytes, cudaMemcpyHostToDevice,
-                                       copy_stream.get()));
-        });
+#if CUDART_VERSION >= 12080
+        bool used_batch = false;
+        if (prefill.batch_copy_ok) {
+            prefill.batch_dst.clear();
+            prefill.batch_src.clear();
+            prefill.batch_len.clear();
+            for_each_contiguous_run(off, [&](const ContiguousRun& run) {
+                prefill.batch_dst.push_back(dst_w13 + run.dst_offset * lr.desc.w13_stride_bytes);
+                prefill.batch_src.push_back(src_w13 + run.src_offset * lr.desc.w13_stride_bytes);
+                prefill.batch_len.push_back(run.count * lr.desc.w13_stride_bytes);
+                prefill.batch_dst.push_back(dst_w2 + run.dst_offset * lr.desc.w2_stride_bytes);
+                prefill.batch_src.push_back(src_w2 + run.src_offset * lr.desc.w2_stride_bytes);
+                prefill.batch_len.push_back(run.count * lr.desc.w2_stride_bytes);
+            });
+            if (!prefill.batch_dst.empty()) {
+                cudaMemcpyAttributes attr{};
+                attr.srcAccessOrder = cudaMemcpySrcAccessOrderStream;
+                attr.flags = cudaMemcpyFlagPreferOverlapWithCompute;
+                std::size_t attr_idx = 0;
+#if CUDART_VERSION >= 13000
+                const cudaError_t berr = cudaMemcpyBatchAsync(
+                    prefill.batch_dst.data(), prefill.batch_src.data(), prefill.batch_len.data(),
+                    prefill.batch_dst.size(), &attr, &attr_idx, 1u, copy_stream.get());
+#else
+                std::size_t fail_idx = 0;
+                const cudaError_t berr = cudaMemcpyBatchAsync(
+                    prefill.batch_dst.data(), prefill.batch_src.data(), prefill.batch_len.data(),
+                    prefill.batch_dst.size(), &attr, &attr_idx, 1u, &fail_idx, copy_stream.get());
+#endif
+                if (berr == cudaSuccess) {
+                    used_batch = true;
+                } else {
+                    (void)cudaGetLastError();
+                    prefill.batch_copy_ok = false;
+                    perf::state().note("spill_batch_copy_fallback",
+                                       "cudaMemcpyBatchAsync rejected; falling back to per-run H2D");
+                }
+            } else {
+                used_batch = true;
+            }
+        }
+        if (!used_batch)
+#endif
+        {
+            for_each_contiguous_run(off, [&](const ContiguousRun& run) {
+                CUDA_CHECK(cudaMemcpyAsync(dst_w13 + run.dst_offset * lr.desc.w13_stride_bytes,
+                                           src_w13 + run.src_offset * lr.desc.w13_stride_bytes,
+                                           run.count * lr.desc.w13_stride_bytes,
+                                           cudaMemcpyHostToDevice, copy_stream.get()));
+                CUDA_CHECK(cudaMemcpyAsync(dst_w2 + run.dst_offset * lr.desc.w2_stride_bytes,
+                                           src_w2 + run.src_offset * lr.desc.w2_stride_bytes,
+                                           run.count * lr.desc.w2_stride_bytes,
+                                           cudaMemcpyHostToDevice, copy_stream.get()));
+            });
+        }
         prefill.ready_ev[bank].record(copy_stream.get());
         prefill.bank_layer[bank] = layer_idx;
         prefill.bank_used[bank] = true;

@@ -15,10 +15,15 @@ constexpr std::size_t k_min_l2_persist_cache_bytes = std::size_t{32} << 20;
 constexpr std::size_t k_min_l2_persist_max_bytes = std::size_t{16} << 20;
 constexpr int k_min_ctx_tokens = 16;
 constexpr int k_default_prefill_chunk_tokens = 2048;
-constexpr int k_hc_24g_prefill_chunk_tokens = 4096;
+constexpr int k_hc_24g_prefill_chunk_tokens = 8192;
+constexpr int k_hc_120_prefill_chunk_tokens = 16384;
 
 constexpr int default_24g_prefill_chunk(const ModelConfig& model) noexcept {
     return model.hc_count > 1 ? k_hc_24g_prefill_chunk_tokens : k_default_prefill_chunk_tokens;
+}
+
+constexpr int default_120_prefill_chunk(const ModelConfig& model) noexcept {
+    return model.hc_count > 1 ? k_hc_120_prefill_chunk_tokens : 8192;
 }
 
 constexpr bool supports_l2_persist(const Facts& facts) noexcept {
@@ -151,7 +156,7 @@ Profile build_preset(const Facts& facts, Preset preset, Support support, const M
                     ? SlidingPrefillPath::split_1024_l2
                     : SlidingPrefillPath::whole_chunk;
             p.ctx = CtxLimit{CtxMode::auto_fit, 512000};
-            p.prefill_chunk_tokens = 8192;
+            p.prefill_chunk_tokens = default_120_prefill_chunk(model);
             p.drafter = draft::Kind::dspark;
             p.is_embed_host = false;
             p.vision_mode = VisionMode::resident;
@@ -165,7 +170,7 @@ Profile build_preset(const Facts& facts, Preset preset, Support support, const M
                 p.ctx = CtxLimit{CtxMode::auto_fit,
                                  facts.vram_bytes >= 64 * k_gib ? 524288 : 512000};
                 p.prefill_chunk_tokens = (facts.cc() >= 120)
-                                             ? 8192
+                                             ? default_120_prefill_chunk(model)
                                              : (facts.vram_bytes >= 48 * k_gib ? 4096 : 2048);
                 p.drafter = draft::Kind::dspark;
                 p.is_embed_host = false;

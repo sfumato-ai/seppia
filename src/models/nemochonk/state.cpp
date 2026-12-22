@@ -401,9 +401,7 @@ void NemochonkRuntime::allocate_state_core(int max_ctx_tokens, int max_slots, in
             .act = kernels::moe::MoeAct::squared_relu_tanh,
             .act_clamp = arch.act_clamp,
         };
-        const int moe_prefill_cap =
-            weights_->moe_host_layers > 0 ? (cfg_.profile.prefill_chunk_tokens * 4)
-                                          : cfg_.profile.prefill_chunk_tokens;
+        const int moe_prefill_cap = cfg_.profile.prefill_chunk_tokens;
         const auto moe_ws = kernels::moe::workspace_bytes(
             nn::moe_policy(cfg_.facts, cfg_.profile.precision.paths), k_max_step_rows,
             std::max(moe_prefill_cap, k_max_step_rows), mshape);
