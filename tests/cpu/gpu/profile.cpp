@@ -452,16 +452,32 @@ int main() {
     {
         ModelConfig hc4_model{};
         hc4_model.hc_count = 4;
+        hc4_model.hc_lowrank = 256;
+        hc4_model.indexer_budget = 2048;
         SEPPIA_TEST_CHECK(pick(f3090, Preset::auto_pick, {}, hc4_model).prefill_chunk_tokens ==
-                          8192);
+                          4096);
         SEPPIA_TEST_CHECK(pick(f4090, Preset::auto_pick, {}, hc4_model).prefill_chunk_tokens ==
-                          8192);
+                          4096);
         SEPPIA_TEST_CHECK(pick(f5090, Preset::auto_pick, {}, hc4_model).prefill_chunk_tokens ==
-                          16384);
+                          8192);
         Facts generic_24g = f4090;
         generic_24g.sms = 96;
         SEPPIA_TEST_CHECK(
-            pick(generic_24g, Preset::auto_pick, {}, hc4_model).prefill_chunk_tokens == 8192);
+            pick(generic_24g, Preset::auto_pick, {}, hc4_model).prefill_chunk_tokens == 4096);
+        ModelConfig sparse_hc_model{};
+        sparse_hc_model.hc_count = 3;
+        sparse_hc_model.hc_lowrank = 0;
+        sparse_hc_model.indexer_budget = 2048;
+        SEPPIA_TEST_CHECK(
+            pick(f3090, Preset::auto_pick, {}, sparse_hc_model).prefill_chunk_tokens == 8192);
+        SEPPIA_TEST_CHECK(
+            pick(f4090, Preset::auto_pick, {}, sparse_hc_model).prefill_chunk_tokens == 8192);
+        SEPPIA_TEST_CHECK(
+            pick(f5090, Preset::auto_pick, {}, sparse_hc_model).prefill_chunk_tokens == 16384);
+        Facts generic_12g = generic_24g;
+        generic_12g.vram_bytes = std::size_t{12} << 30;
+        SEPPIA_TEST_CHECK(
+            pick(generic_12g, Preset::auto_pick, {}, sparse_hc_model).prefill_chunk_tokens == 4096);
         SEPPIA_TEST_CHECK(pick(generic_24g, Preset::auto_pick).prefill_chunk_tokens == 2048);
         Overrides ov{};
         ov.prefill_chunk_tokens = 1024;

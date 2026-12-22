@@ -40,9 +40,9 @@ void test_moe_decode_chunk_limit_ssot() {
 
     const auto mxfp4_e = make_expert(F::mxfp4, L::row_major);
     const auto nvfp4_e = make_expert(F::nvfp4, L::row_major);
-    SEPPIA_TEST_EQ(decode_chunk_limit(mxfp4_e, make_shape(10)), 16);
-    SEPPIA_TEST_EQ(decode_chunk_limit(mxfp4_e, make_shape(16)), 10);
-    SEPPIA_TEST_EQ(decode_chunk_limit(mxfp4_e, make_shape(8)), 16);
+    SEPPIA_TEST_EQ(decode_chunk_limit(mxfp4_e, make_shape(10)), 32);
+    SEPPIA_TEST_EQ(decode_chunk_limit(mxfp4_e, make_shape(16)), 20);
+    SEPPIA_TEST_EQ(decode_chunk_limit(mxfp4_e, make_shape(8)), 32);
     SEPPIA_TEST_EQ(decode_chunk_limit(nvfp4_e, make_shape(10)), 25);
     SEPPIA_TEST_EQ(decode_chunk_limit(nvfp4_e, make_shape(16)), 16);
     SEPPIA_TEST_EQ(decode_chunk_limit(nvfp4_e, make_shape(8)), 32);

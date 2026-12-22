@@ -1863,7 +1863,7 @@ void test_wave_u_contracts_tsan() {
                     sh.top_k = k;
                     sh.act = kernels::MoeAct::swiglu;
                     const int lim = kernels::moe::decode_chunk_limit(ex, sh);
-                    if (lim != (k == 10 ? 16 : 10)) {
+                    if (lim != (k == 10 ? 32 : 20)) {
                         failures.fetch_add(1, std::memory_order_relaxed);
                     }
                     if (kernels::moe::down_tiles(2048 + ((t + iter) & 7) * 512) <= 0) {

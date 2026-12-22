@@ -15,15 +15,26 @@ constexpr std::size_t k_min_l2_persist_cache_bytes = std::size_t{32} << 20;
 constexpr std::size_t k_min_l2_persist_max_bytes = std::size_t{16} << 20;
 constexpr int k_min_ctx_tokens = 16;
 constexpr int k_default_prefill_chunk_tokens = 2048;
-constexpr int k_hc_24g_prefill_chunk_tokens = 8192;
-constexpr int k_hc_120_prefill_chunk_tokens = 16384;
+constexpr int k_hc_24g_prefill_chunk_tokens = 4096;
+constexpr int k_sparse_idx_24g_prefill_chunk_tokens = 8192;
+constexpr int k_sparse_idx_120_prefill_chunk_tokens = 16384;
 
-constexpr int default_24g_prefill_chunk(const ModelConfig& model) noexcept {
+constexpr bool is_static_hc_sparse_idx(const ModelConfig& model) noexcept {
+    return model.hc_count > 1 && model.hc_lowrank == 0 && model.indexer_budget > 0;
+}
+
+constexpr int default_sub30g_prefill_chunk(const Facts& facts, const ModelConfig& model) noexcept {
+    if (is_static_hc_sparse_idx(model) && facts.vram_bytes >= 20 * k_gib) {
+        return k_sparse_idx_24g_prefill_chunk_tokens;
+    }
     return model.hc_count > 1 ? k_hc_24g_prefill_chunk_tokens : k_default_prefill_chunk_tokens;
 }
 
 constexpr int default_120_prefill_chunk(const ModelConfig& model) noexcept {
-    return model.hc_count > 1 ? k_hc_120_prefill_chunk_tokens : 8192;
+    if (is_static_hc_sparse_idx(model)) {
+        return k_sparse_idx_120_prefill_chunk_tokens;
+    }
+    return 8192;
 }
 
 constexpr bool supports_l2_persist(const Facts& facts) noexcept {
@@ -125,7 +136,7 @@ Profile build_preset(const Facts& facts, Preset preset, Support support, const M
             p.precision.paths.prefill_gemm = PrefillGemmPath::heuristic;
             p.precision.paths.sliding_prefill = SlidingPrefillPath::whole_chunk;
             p.ctx = CtxLimit{CtxMode::auto_fit, 512000};
-            p.prefill_chunk_tokens = default_24g_prefill_chunk(model);
+            p.prefill_chunk_tokens = default_sub30g_prefill_chunk(facts, model);
             p.drafter = draft::Kind::dspark;
             p.is_embed_host = true;
             p.vision_mode = VisionMode::resident;
@@ -139,7 +150,7 @@ Profile build_preset(const Facts& facts, Preset preset, Support support, const M
             p.precision.paths.prefill_gemm = PrefillGemmPath::pinned_algo;
             p.precision.paths.sliding_prefill = SlidingPrefillPath::split_1024_l2;
             p.ctx = CtxLimit{CtxMode::auto_fit, 512000};
-            p.prefill_chunk_tokens = default_24g_prefill_chunk(model);
+            p.prefill_chunk_tokens = default_sub30g_prefill_chunk(facts, model);
             p.drafter = draft::Kind::dspark;
             p.is_embed_host = true;
             p.vision_mode = VisionMode::resident;
@@ -181,7 +192,7 @@ Profile build_preset(const Facts& facts, Preset preset, Support support, const M
                                         : weights::DenseFormat::int8;
                 p.precision.kv = kv::Format::k8v4;
                 p.ctx = CtxLimit{CtxMode::auto_fit, 512000};
-                p.prefill_chunk_tokens = default_24g_prefill_chunk(model);
+                p.prefill_chunk_tokens = default_sub30g_prefill_chunk(facts, model);
                 p.drafter = draft::Kind::dspark;
                 p.is_embed_host = true;
                 p.vision_mode = VisionMode::resident;
