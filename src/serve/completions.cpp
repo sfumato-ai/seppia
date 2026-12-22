@@ -161,6 +161,7 @@ ChatRequest parse_completions_request(const Json& body, const text::ChatFormat& 
     parse_sampling_fields(body, defaults, vocab_size, req.sampling);
     req.stop = parse_stop_field(body);
     parse_stream_options(body, req.stream, req.include_usage);
+    req.cache_prompt = parse_bool_field(body, "cache_prompt").value_or(true);
 
     bool echo = false;
     if (const Json* echo_val = find_non_null(body, "echo")) {

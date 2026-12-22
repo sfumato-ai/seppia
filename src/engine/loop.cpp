@@ -118,8 +118,10 @@ GenerateStats Loop::generate(
     if (!req->images.empty()) {
         req->image_digests = compute_image_digests(req->images, vision_grid);
     }
+    req->cache_prompt = prompt.cache_prompt;
     req->checkpoint_splits = prompt.checkpoint_splits;
-    req->checkpoint_split_count = std::clamp(prompt.checkpoint_split_count, 0, 4);
+    req->checkpoint_split_count =
+        req->cache_prompt ? std::clamp(prompt.checkpoint_split_count, 0, 4) : 0;
     req->tenant_ns = prompt.tenant_ns;
     req->cache_parkable = prompt.cache_parkable;
     req->max_new_tokens = max_new_tokens;
@@ -489,7 +491,7 @@ bool Loop::is_identity_pages(std::span<const int32_t> pages) noexcept {
 }
 
 void Loop::seal_and_sync(ActiveReq& ar, bool force_seal_tail) {
-    if (!ar.req->cache_parkable || ar.kv_synced_tokens <= 0) return;
+    if (!ar.req->cache_parkable || !ar.req->cache_prompt || ar.kv_synced_tokens <= 0) return;
     const int raw_kv = (ar.is_prefilling || ar.req->committed_gen.empty())
                            ? ar.seq_tokens
                            : std::max(0, ar.seq_tokens - 1);
@@ -930,7 +932,8 @@ bool Loop::admit_one(std::shared_ptr<Request> req) {
 
     const int page_tokens = kv_pool_.config().page_tokens;
     const bool allow_cache =
-        req->cache_parkable && cfg_.cache_isolation != tier::CacheIsolation::off;
+        req->cache_parkable && req->cache_prompt &&
+        cfg_.cache_isolation != tier::CacheIsolation::off;
     KvMatchResult match =
         allow_cache ? kv_pool_.match_prefix(full_tokens, req->image_digests, req->tenant_ns)
                     : KvMatchResult{};
@@ -961,19 +964,33 @@ bool Loop::admit_one(std::shared_ptr<Request> req) {
             radix_tier_hit = match.page_ids.empty() && match.checkpoint_tail_pages.empty() &&
                              match.tier_store_id != 0;
         }
-        const int best_so_far =
-            tier_hit ? tier_hit->matched_tokens : (radix_tier_hit ? 0 : match.reused_tokens);
-        const int min_toks = std::max(kv_pool_.config().min_prefix_align_tokens, best_so_far + 1);
-        const auto fallback =
-            store_->find_prefix(full_tokens, min_toks, eff_tenant, req->image_digests);
-        if (fallback.has_value() &&
-            fallback->matched_tokens < static_cast<int>(full_tokens.size()) &&
-            (fallback->matched_tokens % page_tokens) == 0) {
-            tier_hit = fallback;
-            (void)kv_pool_.attach_tier_entry(
-                std::span<const int32_t>(full_tokens.data(),
-                                         static_cast<std::size_t>(fallback->matched_tokens)),
-                req->image_digests, req->tenant_ns, fallback->id);
+        if (store_ != nullptr && ops_.restore_pages != nullptr &&
+            cfg_.cache_isolation != tier::CacheIsolation::off) {
+            while (radix_tier_hit) {
+                if (const auto meta = store_->meta(match.tier_store_id)) {
+                    tier_hit =
+                        tier::PrefixMatch{match.tier_store_id, match.reused_tokens, meta->resident};
+                    break;
+                }
+                kv_pool_.detach_tier_entry(match.tier_store_id);
+                match = kv_pool_.match_prefix(full_tokens, req->image_digests, req->tenant_ns);
+                radix_tier_hit = match.page_ids.empty() && match.checkpoint_tail_pages.empty() &&
+                                 match.tier_store_id != 0;
+            }
+            const int best_so_far =
+                tier_hit ? tier_hit->matched_tokens : (radix_tier_hit ? 0 : match.reused_tokens);
+            const int min_toks = std::max(kv_pool_.config().min_prefix_align_tokens, best_so_far + 1);
+            const auto fallback =
+                store_->find_prefix(full_tokens, min_toks, eff_tenant, req->image_digests);
+            if (fallback.has_value() &&
+                fallback->matched_tokens < static_cast<int>(full_tokens.size()) &&
+                (fallback->matched_tokens % page_tokens) == 0) {
+                tier_hit = fallback;
+                (void)kv_pool_.attach_tier_entry(
+                    std::span<const int32_t>(full_tokens.data(),
+                                             static_cast<std::size_t>(fallback->matched_tokens)),
+                    req->image_digests, req->tenant_ns, fallback->id);
+            }
         }
     }
 
@@ -1320,110 +1337,112 @@ Loop::SplitPlan Loop::plan_prefill_split(const ActiveReq& active_req,
             ? replay_aligned
             : full_aligned;
     bool split_is_prompt_end = false;
-    while (next_split_idx < active_req.req->checkpoint_split_count) {
-        const int raw_split =
-            active_req.req->checkpoint_splits[static_cast<std::size_t>(next_split_idx)];
-        const int aligned_split = (raw_split / page_tokens) * page_tokens;
-        if (aligned_split < min_ckpt_tokens || aligned_split <= active_req.prefill_pos ||
-            aligned_split >= active_req.target_prefill_tokens) {
-            ++next_split_idx;
-            continue;
+    if (active_req.req->cache_prompt) {
+        while (next_split_idx < active_req.req->checkpoint_split_count) {
+            const int raw_split =
+                active_req.req->checkpoint_splits[static_cast<std::size_t>(next_split_idx)];
+            const int aligned_split = (raw_split / page_tokens) * page_tokens;
+            if (aligned_split < min_ckpt_tokens || aligned_split <= active_req.prefill_pos ||
+                aligned_split >= active_req.target_prefill_tokens) {
+                ++next_split_idx;
+                continue;
+            }
+            if (splits_any_image(aligned_split)) {
+                ++next_split_idx;
+                continue;
+            }
+            if (aligned_split < active_req.prefill_pos + chunk) {
+                chunk = aligned_split - active_req.prefill_pos;
+                split_to_save = aligned_split;
+                ++next_split_idx;
+            } else if (aligned_split == active_req.prefill_pos + chunk) {
+                split_to_save = aligned_split;
+                ++next_split_idx;
+            }
+            break;
         }
-        if (splits_any_image(aligned_split)) {
-            ++next_split_idx;
-            continue;
-        }
-        if (aligned_split < active_req.prefill_pos + chunk) {
-            chunk = aligned_split - active_req.prefill_pos;
-            split_to_save = aligned_split;
-            ++next_split_idx;
-        } else if (aligned_split == active_req.prefill_pos + chunk) {
-            split_to_save = aligned_split;
-            ++next_split_idx;
-        }
-        break;
-    }
-    if (split_to_save == 0 && !active_req.req->prefill_notified &&
-        active_req.req->max_new_tokens > 0 &&
-        batch_spec_.branch_mode == models::BranchMode::checkpointed &&
-        batch_spec_.checkpoint_slots >= 2) {
-        const SpillStats spill = runtime_.spill_stats();
-        const int align = std::max(page_tokens, kv_pool_.config().min_prefix_align_tokens);
-        int low_stride = math::align_up(k_mid_prefill_min_stride, align);
-        if (aligned_end >= low_stride * 2) {
-            const int pivot = math::align_up(k_hybrid_stride_pivot, low_stride);
-            int high_stride = math::align_up(k_hybrid_high_stride, align);
-            if (batch_spec_.checkpoint_slots <= 2) {
-                while (low_stride < (1 << 20) && static_cast<int64_t>(low_stride) * 2 < aligned_end) {
-                    low_stride <<= 1;
+        if (split_to_save == 0 && !active_req.req->prefill_notified &&
+            active_req.req->max_new_tokens > 0 &&
+            batch_spec_.branch_mode == models::BranchMode::checkpointed &&
+            batch_spec_.checkpoint_slots >= 2) {
+            const SpillStats spill = runtime_.spill_stats();
+            const int align = std::max(page_tokens, kv_pool_.config().min_prefix_align_tokens);
+            int low_stride = math::align_up(k_mid_prefill_min_stride, align);
+            if (aligned_end >= low_stride * 2) {
+                const int pivot = math::align_up(k_hybrid_stride_pivot, low_stride);
+                int high_stride = math::align_up(k_hybrid_high_stride, align);
+                if (batch_spec_.checkpoint_slots <= 2) {
+                    while (low_stride < (1 << 20) && static_cast<int64_t>(low_stride) * 2 < aligned_end) {
+                        low_stride <<= 1;
+                    }
+                    high_stride = low_stride;
+                } else if (aligned_end > pivot && aligned_end <= pivot * 2) {
+                    low_stride = math::align_up(k_mid_prefill_min_stride * 2, align);
+                    high_stride = low_stride;
+                } else if (aligned_end > k_hybrid_high_scale_threshold) {
+                    const int max_mid = std::clamp(batch_spec_.checkpoint_slots - 1, 1, 4);
+                    while (high_stride < (1 << 20) &&
+                           static_cast<int64_t>(high_stride) * (max_mid + 1) < aligned_end) {
+                        high_stride <<= 1;
+                    }
                 }
-                high_stride = low_stride;
-            } else if (aligned_end > pivot && aligned_end <= pivot * 2) {
-                low_stride = math::align_up(k_mid_prefill_min_stride * 2, align);
-                high_stride = low_stride;
-            } else if (aligned_end > k_hybrid_high_scale_threshold) {
-                const int max_mid = std::clamp(batch_spec_.checkpoint_slots - 1, 1, 4);
-                while (high_stride < (1 << 20) &&
-                       static_cast<int64_t>(high_stride) * (max_mid + 1) < aligned_end) {
-                    high_stride <<= 1;
+                if (spill.is_active) {
+                    const int spill_stride =
+                        (spill.off_gpu_expert_bytes > 0)
+                            ? models::compute_spilled_prefill_split_tokens(
+                                  spill.off_gpu_expert_bytes, spill.measured_pcie_gbps)
+                            : 32768;
+                    high_stride = std::max(high_stride, math::align_up(spill_stride, align));
+                    low_stride = high_stride;
                 }
-            }
-            if (spill.is_active) {
-                const int spill_stride =
-                    (spill.off_gpu_expert_bytes > 0)
-                        ? models::compute_spilled_prefill_split_tokens(spill.off_gpu_expert_bytes,
-                                                                       spill.measured_pcie_gbps)
-                        : 32768;
-                high_stride = std::max(high_stride, math::align_up(spill_stride, align));
-                low_stride = high_stride;
-            }
-            const bool use_low =
-                (low_stride == high_stride) || (active_req.prefill_pos < pivot);
-            const int local_stride = use_low ? low_stride : high_stride;
-            const int next_ladder =
-                use_low
-                    ? ((active_req.prefill_pos / low_stride) + 1) * low_stride
-                    : pivot + (((active_req.prefill_pos - pivot) / high_stride) + 1) * high_stride;
-            const int tail_margin = std::max(
-                page_tokens * 2, spill.is_active ? (local_stride / 4) * 3 : local_stride / 4);
-            const int end_next = active_req.prefill_pos + std::min(chunk, remaining_tokens);
-            const bool near_saved = active_req.highest_saved_split > 0 &&
-                                    (next_ladder - active_req.highest_saved_split) <= local_stride / 4;
-            bool near_upcoming_explicit = false;
-            if (next_split_idx < active_req.req->checkpoint_split_count) {
-                const int upcoming =
-                    (active_req.req
-                         ->checkpoint_splits[static_cast<std::size_t>(next_split_idx)] /
-                     page_tokens) *
-                    page_tokens;
-                if (upcoming >= next_ladder && (upcoming - next_ladder) <= local_stride / 4) {
-                    near_upcoming_explicit = true;
+                const bool use_low =
+                    (low_stride == high_stride) || (active_req.prefill_pos < pivot);
+                const int local_stride = use_low ? low_stride : high_stride;
+                const int next_ladder =
+                    use_low
+                        ? ((active_req.prefill_pos / low_stride) + 1) * low_stride
+                        : pivot + (((active_req.prefill_pos - pivot) / high_stride) + 1) * high_stride;
+                const int tail_margin = std::max(
+                    page_tokens * 2, spill.is_active ? (local_stride / 4) * 3 : local_stride / 4);
+                const int end_next = active_req.prefill_pos + std::min(chunk, remaining_tokens);
+                const bool near_saved = active_req.highest_saved_split > 0 &&
+                                        (next_ladder - active_req.highest_saved_split) <= local_stride / 4;
+                bool near_upcoming_explicit = false;
+                if (next_split_idx < active_req.req->checkpoint_split_count) {
+                    const int upcoming =
+                        (active_req.req
+                             ->checkpoint_splits[static_cast<std::size_t>(next_split_idx)] /
+                         page_tokens) *
+                        page_tokens;
+                    if (upcoming >= next_ladder && (upcoming - next_ladder) <= local_stride / 4) {
+                        near_upcoming_explicit = true;
+                    }
                 }
-            }
-            if (next_ladder >= min_ckpt_tokens && next_ladder > active_req.prefill_pos &&
-                next_ladder <= aligned_end - tail_margin && next_ladder <= end_next &&
-                !near_saved && !near_upcoming_explicit && !splits_any_image(next_ladder)) {
-                if (next_ladder < end_next) chunk = next_ladder - active_req.prefill_pos;
-                split_to_save = next_ladder;
-                split_is_intermediate = true;
+                if (next_ladder >= min_ckpt_tokens && next_ladder > active_req.prefill_pos &&
+                    next_ladder <= aligned_end - tail_margin && next_ladder <= end_next &&
+                    !near_saved && !near_upcoming_explicit && !splits_any_image(next_ladder)) {
+                    if (next_ladder < end_next) chunk = next_ladder - active_req.prefill_pos;
+                    split_to_save = next_ladder;
+                    split_is_intermediate = true;
+                }
             }
         }
-    }
-    if (split_to_save == 0 && !active_req.req->prefill_notified &&
-        batch_spec_.branch_mode == models::BranchMode::checkpointed &&
-        batch_spec_.checkpoint_slots > 0) {
-        const bool worth_implicit_split = (aligned_end >= min_ckpt_tokens);
-        const bool not_near_saved =
-            active_req.highest_saved_split == 0 ||
-            (aligned_end - active_req.highest_saved_split) > page_tokens;
-        if (worth_implicit_split && aligned_end > active_req.prefill_pos && not_near_saved &&
-            !splits_any_image(aligned_end)) {
-            const int end_next = active_req.prefill_pos + std::min(chunk, remaining_tokens);
-            if (aligned_end <= end_next) {
-                if (aligned_end < end_next) chunk = aligned_end - active_req.prefill_pos;
-                split_to_save = aligned_end;
-                split_is_prompt_end =
-                    (active_req.req->max_new_tokens > 0 && aligned_end >= k_min_prompt_end_pin_tokens);
+        if (split_to_save == 0 && !active_req.req->prefill_notified &&
+            batch_spec_.branch_mode == models::BranchMode::checkpointed &&
+            batch_spec_.checkpoint_slots > 0) {
+            const bool worth_implicit_split = (aligned_end >= min_ckpt_tokens);
+            const bool not_near_saved =
+                active_req.highest_saved_split == 0 ||
+                (aligned_end - active_req.highest_saved_split) > page_tokens;
+            if (worth_implicit_split && aligned_end > active_req.prefill_pos && not_near_saved &&
+                !splits_any_image(aligned_end)) {
+                const int end_next = active_req.prefill_pos + std::min(chunk, remaining_tokens);
+                if (aligned_end <= end_next) {
+                    if (aligned_end < end_next) chunk = aligned_end - active_req.prefill_pos;
+                    split_to_save = aligned_end;
+                    split_is_prompt_end =
+                        (active_req.req->max_new_tokens > 0 && aligned_end >= k_min_prompt_end_pin_tokens);
+                }
             }
         }
     }
@@ -1475,8 +1494,8 @@ void Loop::finish_prefill_slot(ActiveReq& active_req, const SplitPlan& split,
         active_req.req->on_prefill_progress(done_prefill, total_to_prefill);
     }
 
-    if (split.split_to_save > 0 && batch_spec_.checkpoint_slots > 0 &&
-        active_req.req->cache_parkable) {
+    if (active_req.req->cache_prompt && active_req.req->cache_parkable && split.split_to_save > 0 &&
+        batch_spec_.checkpoint_slots > 0) {
         KvEvictPolicy ckpt_pol = KvEvictPolicy::unpinned;
         if (kv::is_sealed(runtime_.kv_format())) {
             const int page_tokens = kv_pool_.config().page_tokens;
@@ -1911,6 +1930,7 @@ void Loop::finish_active(std::size_t idx, FinishReason reason, bool allow_seal) 
     active_.erase(active_.begin() + static_cast<std::ptrdiff_t>(idx));
     active_request_count_.store(static_cast<int>(active_.size()), std::memory_order_relaxed);
 
+    allow_seal = allow_seal && ar->req->cache_prompt;
     if (allow_seal) {
         seal_and_sync(*ar);
         if (ar->req->is_warm_only) {
@@ -1948,7 +1968,8 @@ void Loop::finish_active(std::size_t idx, FinishReason reason, bool allow_seal) 
         idle_reclaim_blocked_ = false;
     }
     const int kv_tokens = std::min(ar->kv_synced_tokens, static_cast<int>(ar->all_tokens.size()));
-    const bool keep_idle_slot0 = allow_seal && ar->req->cache_parkable && ar->slot_id == 0 &&
+    const bool keep_idle_slot0 = allow_seal && ar->req->cache_parkable && ar->req->cache_prompt &&
+                                 ar->slot_id == 0 &&
                                  active_.empty() &&
                                  cfg_.cache_isolation != tier::CacheIsolation::off &&
                                  ar->req->max_new_tokens > 0 && kv_tokens > 0;

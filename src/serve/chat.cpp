@@ -1259,6 +1259,7 @@ void ChatService::launch_session(
         .trace_id = trace_id_hex(trace),
         .span_id = span_id_hex(trace),
         .model_id = lease->model_id,
+        .cache_prompt = request.cache_prompt,
     };
     auto job = std::make_shared<Job>(std::move(spec));
     register_job_protocol(job->id, protocol);

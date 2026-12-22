@@ -210,6 +210,7 @@ struct Prompt {
     int checkpoint_split_count = 0;
     uint64_t tenant_ns = 0;
     bool cache_parkable = true;
+    bool cache_prompt = true;
 
     constexpr tier::TenantKey tenant_key() const noexcept {
         return tier::TenantKey{tenant_ns, cache_parkable};

@@ -151,6 +151,7 @@ class Loop {
         bool done = false;
         std::exception_ptr error;
         WarmStats warm_stats{};
+        bool cache_prompt = true;
     };
 
     struct ActiveReq {

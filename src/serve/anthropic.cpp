@@ -569,7 +569,8 @@ Json anthropic_to_chat_body(const Json& body, bool require_max_tokens,
     }
     for (const char* k :
          {"temperature", "top_p", "top_k", "min_p", "presence_penalty", "frequency_penalty",
-          "repeat_penalty", "repetition_penalty", "repeat_last_n", "seed", "stream"}) {
+          "repeat_penalty", "repetition_penalty", "repeat_last_n", "seed", "stream",
+          "cache_prompt"}) {
         if (const auto it = body.find(k); it != body.end() && !it->is_null()) out[k] = *it;
     }
     return out;

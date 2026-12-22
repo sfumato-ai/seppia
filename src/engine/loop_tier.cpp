@@ -249,7 +249,7 @@ int Loop::park_prefix_for_slot(int32_t slot_id, std::span<const int32_t> tokens,
 }
 
 bool Loop::park_active_to_tier(const ActiveReq& ar, bool warmed_prefix) {
-    if (!ar.req->cache_parkable) return false;
+    if (!ar.req->cache_parkable || !ar.req->cache_prompt) return false;
     const int raw_kv = (ar.is_prefilling || ar.req->committed_gen.empty())
                            ? ar.seq_tokens
                            : std::max(0, ar.seq_tokens - 1);

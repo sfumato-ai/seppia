@@ -53,6 +53,7 @@ class FakeEngine final : public Engine {
         FinishReason finish = FinishReason::stop;
         bool cancelled = false;
         bool done = false;
+        bool cache_prompt = true;
     };
 
     explicit FakeEngine(FakeConfig config = {});

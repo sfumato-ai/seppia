@@ -637,7 +637,7 @@ Json responses_to_chat_body(const Json& body) {
     for (const char* k :
          {"temperature", "top_p", "top_k", "min_p", "presence_penalty", "frequency_penalty",
           "repeat_penalty", "repetition_penalty", "repeat_last_n", "logit_bias", "seed", "stop",
-          "parallel_tool_calls", "stream", "store"}) {
+          "parallel_tool_calls", "stream", "store", "cache_prompt"}) {
         if (const auto it = body.find(k); it != body.end() && !it->is_null()) out[k] = *it;
     }
     return out;

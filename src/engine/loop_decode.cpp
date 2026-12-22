@@ -121,6 +121,13 @@ void Loop::release_idle_slot0() noexcept {
 bool Loop::try_admit_idle_slot0(const std::shared_ptr<Request>& req,
                                 std::vector<int32_t>& full_tokens) {
     if (!idle_slot0_.active) return false;
+    if (!req->cache_prompt) {
+        if (store_ != nullptr && cfg_.cache_isolation != tier::CacheIsolation::off) {
+            (void)park_idle_slot0_to_tier();
+        }
+        release_idle_slot0();
+        return false;
+    }
     if (!active_.empty() || cfg_.cache_isolation == tier::CacheIsolation::off) {
         release_idle_slot0();
         return false;
@@ -1234,8 +1241,11 @@ void Loop::commit_batch_results(std::span<const std::size_t> decode_indices,
 
         const std::shared_ptr<Request>& req = target->req;
         const KvMatchResult match =
-            kv_pool_.match_prefix(target->all_tokens, req->image_digests, req->tenant_ns);
+            req->cache_prompt
+                ? kv_pool_.match_prefix(target->all_tokens, req->image_digests, req->tenant_ns)
+                : KvMatchResult{};
         const bool use_l1_match =
+            req->cache_prompt &&
             (!match.page_ids.empty() || !match.checkpoint_tail_pages.empty()) &&
             match.reused_tokens > 0 &&
             match.reused_tokens < static_cast<int>(target->all_tokens.size());

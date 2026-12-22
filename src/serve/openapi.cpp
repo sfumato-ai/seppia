@@ -283,7 +283,8 @@ void add_openai_schemas(Json& schemas) {
          {"metadata", prim("object")},
          {"service_tier", prim("string")},
          {"prompt_cache_key", prim("string")},
-         {"safety_identifier", prim("string")}},
+         {"safety_identifier", prim("string")},
+         {"cache_prompt", Json{{"type", "boolean"}, {"default", true}}}},
         {"messages"});
     schemas["ChatCompletionResponse"] = obj_schema(
         {{"id", prim("string")},
@@ -315,7 +316,8 @@ void add_openai_schemas(Json& schemas) {
          {"echo", prim("boolean")},
          {"suffix", nullable("string")},
          {"logprobs", {{"type", Json::array({"integer", "null"})}, {"minimum", 0}, {"maximum", 5}}},
-         {"seed", prim("integer")}},
+         {"seed", prim("integer")},
+         {"cache_prompt", Json{{"type", "boolean"}, {"default", true}}}},
         {"prompt"});
     schemas["CompletionResponse"] = obj_schema(
         {{"id", prim("string")},
@@ -353,7 +355,8 @@ void add_openai_schemas(Json& schemas) {
          {"metadata", prim("object")},
          {"service_tier", prim("string")},
          {"truncation", str_enum({"disabled"})},
-         {"user", prim("string")}},
+         {"user", prim("string")},
+         {"cache_prompt", Json{{"type", "boolean"}, {"default", true}}}},
         {"input"});
     schemas["ResponsesObject"] = obj_schema(
         {{"id", prim("string")},
@@ -394,7 +397,8 @@ void add_anthropic_and_telemetry_schemas(Json& schemas) {
          {"thinking", prim("object")},
          {"output_config", output_config_schema},
          {"metadata", prim("object")},
-         {"service_tier", prim("string")}},
+         {"service_tier", prim("string")},
+         {"cache_prompt", Json{{"type", "boolean"}, {"default", true}}}},
         {"messages", "max_tokens"});
     schemas["AnthropicMessageResponse"] = obj_schema(
         {{"id", prim("string")},

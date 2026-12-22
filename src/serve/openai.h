@@ -78,6 +78,7 @@ struct ChatRequest {
     bool is_legacy_completions = false;
     std::string echo_prefix;
     std::string suffix;
+    bool cache_prompt = true;
 };
 
 struct ParseOptions {
@@ -92,6 +93,7 @@ void validate_chat_body_cheap(const Json& body, bool structured_outputs);
 void validate_completions_body_cheap(const Json& body);
 
 const Json* find_non_null(const Json& body, const char* key);
+std::optional<bool> parse_bool_field(const Json& body, const char* key);
 std::optional<int64_t> parse_int_field(const Json& body, const char* key,
                                        std::optional<Bound> lo = std::nullopt,
                                        std::optional<Bound> hi = std::nullopt);

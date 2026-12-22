@@ -187,27 +187,29 @@ GenerateStats FakeEngine::generate(
         std::lock_guard lock(mu_);
         call_idx = calls_.size();
         calls_.push_back(Call{
-            std::vector<int32_t>(prompt.ids.begin(), prompt.ids.end()),
-            max_new_tokens,
-            sampling,
-            static_cast<int>(prompt.images.size()),
-            image_tokens,
-            prompt.checkpoint_splits,
-            prompt.checkpoint_split_count,
-            prompt.tenant_ns,
-            prompt.cache_parkable,
+            .prompt_ids = std::vector<int32_t>(prompt.ids.begin(), prompt.ids.end()),
+            .max_new_tokens = max_new_tokens,
+            .sampling = sampling,
+            .image_count = static_cast<int>(prompt.images.size()),
+            .image_tokens = image_tokens,
+            .checkpoint_splits = prompt.checkpoint_splits,
+            .checkpoint_split_count = prompt.checkpoint_split_count,
+            .tenant_ns = prompt.tenant_ns,
+            .cache_parkable = prompt.cache_parkable,
+            .cache_prompt = prompt.cache_prompt,
         });
-        if (prompt.cache_parkable && !last_seq_.empty() && last_tenant_ns_ == prompt.tenant_ns &&
-            last_seq_.size() < prompt.ids.size() &&
-            std::equal(last_seq_.begin(), last_seq_.end(), prompt.ids.begin())) {
-            reused = static_cast<int>(last_seq_.size());
-            reuse = ReuseMode::extend;
-        } else if (prompt.cache_parkable && !last_ckpt_seq_.empty() &&
-                   last_ckpt_tenant_ns_ == prompt.tenant_ns &&
-                   last_ckpt_seq_.size() < prompt.ids.size() &&
-                   std::equal(last_ckpt_seq_.begin(), last_ckpt_seq_.end(), prompt.ids.begin())) {
-            reused = static_cast<int>(last_ckpt_seq_.size());
-            reuse = ReuseMode::checkpoint;
+        if (prompt.cache_parkable && prompt.cache_prompt) {
+            if (!last_seq_.empty() && last_tenant_ns_ == prompt.tenant_ns &&
+                last_seq_.size() < prompt.ids.size() &&
+                std::equal(last_seq_.begin(), last_seq_.end(), prompt.ids.begin())) {
+                reused = static_cast<int>(last_seq_.size());
+                reuse = ReuseMode::extend;
+            } else if (!last_ckpt_seq_.empty() && last_ckpt_tenant_ns_ == prompt.tenant_ns &&
+                       last_ckpt_seq_.size() < prompt.ids.size() &&
+                       std::equal(last_ckpt_seq_.begin(), last_ckpt_seq_.end(), prompt.ids.begin())) {
+                reused = static_cast<int>(last_ckpt_seq_.size());
+                reuse = ReuseMode::checkpoint;
+            }
         }
     }
 
@@ -244,7 +246,9 @@ GenerateStats FakeEngine::generate(
         if (sp > highest_split && sp <= prompt_tokens) highest_split = sp;
     }
     const int cache_created =
-        (prefill_ok && highest_split > reused) ? (highest_split - reused) : 0;
+        (prefill_ok && prompt.cache_prompt && highest_split > reused)
+            ? (highest_split - reused)
+            : 0;
 
     if (prefill_ok && on_prefill) on_prefill(reused, cache_created);
     {
@@ -392,7 +396,7 @@ GenerateStats FakeEngine::generate(
         calls_[call_idx].cancelled = cancelled;
         calls_[call_idx].done = true;
 
-        if (!cancelled && prompt.cache_parkable) {
+        if (!cancelled && prompt.cache_parkable && prompt.cache_prompt) {
             last_seq_.assign(prompt.ids.begin(), prompt.ids.end());
             last_seq_.insert(last_seq_.end(), emitted.begin(), emitted.end());
             last_tenant_ns_ = prompt.tenant_ns;
