@@ -966,8 +966,17 @@ input[type=range].sf-range::-moz-range-thumb{width:13px;height:13px;border-radiu
         out.push(m.images?.length
           ? { role: 'user', content: [...m.images.map((url) => ({ type: 'image_url', image_url: { url } })), ...(m.content ? [{ type: 'text', text: m.content }] : [])] }
           : { role: 'user', content: m.content || '' });
-      else if (m.role === 'assistant' && !m.error)
-        out.push({ role: 'assistant', content: m.content || '', ...(m.tool_calls?.length ? { tool_calls: m.tool_calls } : {}) });
+      else if (m.role === 'assistant' && !m.error) {
+        const reasoning = typeof m.reasoning === 'string' && m.reasoning.trim()
+          ? m.reasoning
+          : (typeof m.reasoning_content === 'string' && m.reasoning_content.trim() ? m.reasoning_content : '');
+        out.push({
+          role: 'assistant',
+          content: m.content || '',
+          ...(cfg.enableThinking && reasoning ? { reasoning_content: reasoning } : {}),
+          ...(m.tool_calls?.length ? { tool_calls: m.tool_calls } : {}),
+        });
+      }
     }
     return out;
   }
