@@ -365,8 +365,9 @@ cuda::DeviceBuffer VitMergerEncoder::encode(const uint8_t* rgb, int height_px, i
         (w.format != gpu::VisionFormat::bf16) &&
         !(w.format == gpu::VisionFormat::fp8 && facts_.has_fp8);
     const bool resident = w.is_resident();
-    const std::size_t stage_bytes =
-        resident ? 0 : std::max(std::size_t{2} * w.layer_stride_bytes, w.epilogue_bytes);
+    const vh::StagePlan stage_plan =
+        vh::plan_stage(w.prologue_bytes, w.layer_stride_bytes, w.epilogue_bytes);
+    const std::size_t stage_bytes = resident ? 0 : stage_plan.total_bytes;
 
     const std::size_t rgb_bytes = static_cast<std::size_t>(height_px) * width_px * 3;
     const uint8_t* rgb_src = rgb;
@@ -389,7 +390,7 @@ cuda::DeviceBuffer VitMergerEncoder::encode(const uint8_t* rgb, int height_px, i
                                                  w.prologue.inv_freq)
                 : inv_freq_buf.data;
         auto h = c.alloc<float>(sp, vk::k_hidden);
-        auto stage = resident ? nn::Workspace{} : c.alloc_ws(stage_bytes);
+        auto stage_ws = resident ? nn::Workspace{} : c.alloc_ws(stage_bytes);
         auto blas_ws = c.alloc_ws(vh::k_blas_ws_bytes);
         const std::size_t gemm_elems = std::max({
             static_cast<std::size_t>(ck) * vk::k_mlp_dim_pad,
@@ -401,8 +402,11 @@ cuda::DeviceBuffer VitMergerEncoder::encode(const uint8_t* rgb, int height_px, i
                           ? c.alloc<uint16_t>(vk::k_merged, vk::k_merged)
                           : nn::Tensor<uint16_t>{};
 
-        auto* stage_base = static_cast<std::byte*>(stage.data);
-        std::byte* slots[2] = {stage_base, stage_base + w.layer_stride_bytes};
+        const vh::StageBuffer stage{
+            resident ? nullptr : static_cast<std::byte*>(stage_ws.data),
+            stage_plan.slot_stride_bytes,
+            stage_ws.bytes,
+        };
 
         vk::BlasScratch blas{};
         blas.workspace = blas_ws.data;
@@ -418,12 +422,11 @@ cuda::DeviceBuffer VitMergerEncoder::encode(const uint8_t* rgb, int height_px, i
             if (!c.is_measuring()) {
                 CUDA_CHECK(cudaMemcpyAsync(pixels.data, rgb_src, rgb_bytes, cudaMemcpyHostToDevice,
                                            c.stream));
-                streamer_.begin_prologue_and_layer0(w.storage, slots[1], slots[0], w.prologue_off,
-                                                    w.prologue_bytes, w.layers_off,
-                                                    w.layer_stride_bytes, c.stream);
+                const auto pro_lease = streamer_.begin_prologue_and_layer0(
+                    w.storage, stage, w.prologue_off, w.prologue_bytes, w.layers_off,
+                    w.layer_stride_bytes, vk::k_layers, c.stream);
 
-                const std::byte* pb =
-                    resident ? (w.storage.resident_base() + w.prologue_off) : slots[1];
+                const std::byte* pb = pro_lease.data();
                 if (!resident) {
                     CUDA_CHECK(cudaMemcpyAsync(inv_freq_buf.data, pb + w.prologue.inv_freq,
                                                vk::k_rope_freqs * sizeof(float),
@@ -439,7 +442,6 @@ cuda::DeviceBuffer VitMergerEncoder::encode(const uint8_t* rgb, int height_px, i
                               gemm_f32.data, vk::k_hidden, true, sp, vk::k_hidden, vk::k_patch_dim,
                               blas, c.stream);
                 vk::embed_assemble(gemm_f32.data, patch_b, pos, rows, cols, h.data, sp, c.stream);
-                streamer_.finish_prologue(w.storage, c.stream);
             }
         }
 
@@ -459,9 +461,10 @@ cuda::DeviceBuffer VitMergerEncoder::encode(const uint8_t* rgb, int height_px, i
                     k + static_cast<std::size_t>(vk::k_heads) * sp * vk::k_head_dim_pad;
 
                 for (int i = 0; i < vk::k_layers; ++i) {
-                    const std::byte* lb =
-                        streamer_.acquire_layer(w.storage, i, vk::k_layers, slots, w.layers_off,
-                                                w.layer_stride_bytes, c.stream);
+                    const auto layer_lease = streamer_.acquire_layer(
+                        w.storage, i, vk::k_layers, stage, w.layers_off, w.layer_stride_bytes,
+                        c.stream);
+                    const std::byte* lb = layer_lease.data();
                     auto fptr = [&](std::size_t off, bool enabled) -> const float* {
                         return enabled ? reinterpret_cast<const float*>(lb + off) : nullptr;
                     };
@@ -500,8 +503,6 @@ cuda::DeviceBuffer VitMergerEncoder::encode(const uint8_t* rgb, int height_px, i
                                       gemm_f32.data, act_bf16.data};
                     vk::layer_block(h.data, rows, cols, sp, w.format, aw, mw, as, ms,
                                     attn_bf16.data, blas, c.stream);
-
-                    streamer_.release_layer(w.storage, i, c.stream);
                 }
             }
         }
@@ -514,9 +515,9 @@ cuda::DeviceBuffer VitMergerEncoder::encode(const uint8_t* rgb, int height_px, i
             auto x_scale = use_fp8 ? c.alloc<float>(merge_ck, 1) : nn::Tensor<float>{};
 
             if (!c.is_measuring()) {
-                const std::byte* eb = streamer_.acquire_epilogue(
-                    w.storage, vk::k_layers, stage_base, w.epilogue_off, w.epilogue_bytes,
-                    c.stream);
+                const auto ep_lease = streamer_.acquire_epilogue(
+                    w.storage, stage, w.epilogue_off, w.epilogue_bytes, c.stream);
+                const std::byte* eb = ep_lease.data();
                 auto fptr = [&](std::size_t off, bool enabled) -> const float* {
                     return enabled ? reinterpret_cast<const float*>(eb + off) : nullptr;
                 };
@@ -538,7 +539,6 @@ cuda::DeviceBuffer VitMergerEncoder::encode(const uint8_t* rgb, int height_px, i
                                      gemm_f32.data, mid_bf16.data};
                 vk::merge_project(h.data, n_tiles, tiles_padded, w.format, mgw, mgs,
                                   static_cast<uint16_t*>(out.data()), blas, c.stream);
-                streamer_.finish_epilogue(w.storage, c.stream);
             }
         }
     };

@@ -682,8 +682,8 @@ VisionEncoder::VisionEncoder(const std::filesystem::path& path, const VisionConf
 }
 
 void VisionEncoder::run_forward(nn::Ctx& c, std::span<const float> rgb_norm_host, int grid_h,
-                                int grid_w, __nv_bfloat16* out_dev, const std::byte* pro_base,
-                                const std::byte* ep_base, std::byte* stream_slots[2]) {
+                                int grid_w, __nv_bfloat16* out_dev,
+                                const vision_host::StageBuffer& stage) {
     auto outer = c.scope();
     const int n_patches = grid_h * grid_w;
     const int d = cfg_.hidden;
@@ -715,12 +715,18 @@ void VisionEncoder::run_forward(nn::Ctx& c, std::span<const float> rgb_norm_host
         auto patches = c.alloc<__nv_bfloat16>(n_patches, patch_in);
         auto proj_out = c.alloc<__nv_bfloat16>(n_patches, d);
 
+        vision_host::LayerStreamer::Lease pro_lease;
+        const std::byte* pro_base = storage_.host_base() + prologue_off_;
         if (!c.is_measuring()) {
             CUDA_CHECK(cudaMemcpyAsync(rgb_dev.data, rgb_norm_host.data(),
                                        rgb_norm_host.size() * sizeof(float), cudaMemcpyHostToDevice,
                                        c.stream));
             kernels_mg::vit_patchify_bf16(rgb_dev.data, patches.data, grid_h, grid_w,
                                           cfg_.patch_size, c.stream);
+            pro_lease = streamer_.begin_prologue_and_layer0(
+                storage_, stage, prologue_off_, prologue_bytes_, layers_off_, max_layer_bytes_,
+                cfg_.num_layers, c.stream);
+            pro_base = pro_lease.data();
         }
         make_lin(patch_w_, pro_base).forward(c, patches, proj_out);
         if (!c.is_measuring()) {
@@ -732,19 +738,16 @@ void VisionEncoder::run_forward(nn::Ctx& c, std::span<const float> rgb_norm_host
             reinterpret_cast<const float*>(pro_base + ln_pre_w_off_),
             reinterpret_cast<const float*>(pro_base + ln_pre_b_off_), cfg_.norm_eps}
             .forward(c, proj_out, x);
-        if (!c.is_measuring()) {
-            streamer_.finish_prologue(storage_, c.stream);
-        }
     }
 
     for (int l = 0; l < cfg_.num_layers; ++l) {
         const LayerDesc& ld = layers_[static_cast<std::size_t>(l)];
-        const std::byte* lb = nullptr;
-        if (c.is_measuring()) {
-            lb = storage_.host_base() + ld.layer_off;
-        } else {
-            lb = streamer_.acquire_layer(storage_, l, cfg_.num_layers, stream_slots, layers_off_,
-                                         max_layer_bytes_, c.stream);
+        vision_host::LayerStreamer::Lease layer_lease;
+        const std::byte* lb = storage_.host_base() + ld.layer_off;
+        if (!c.is_measuring()) {
+            layer_lease = streamer_.acquire_layer(storage_, l, cfg_.num_layers, stage, layers_off_,
+                                                  max_layer_bytes_, c.stream);
+            lb = layer_lease.data();
         }
 
         const bool is_full = (((l + 1) % 4) == 0) || (l == cfg_.num_layers - 1);
@@ -817,19 +820,17 @@ void VisionEncoder::run_forward(nn::Ctx& c, std::span<const float> rgb_norm_host
                 lin_fc2.add_to(c, mid_sub, x_sub);
             }
         }
-
-        if (!c.is_measuring()) {
-            streamer_.release_layer(storage_, l, c.stream);
-        }
     }
 
     {
         auto ep_sc = c.scope();
-        const std::byte* eb =
-            c.is_measuring()
-                ? ep_base
-                : streamer_.acquire_epilogue(storage_, cfg_.num_layers, stream_slots[0],
-                                             epilogue_off_, epilogue_bytes_, c.stream);
+        vision_host::LayerStreamer::Lease ep_lease;
+        const std::byte* eb = storage_.host_base() + epilogue_off_;
+        if (!c.is_measuring()) {
+            ep_lease = streamer_.acquire_epilogue(storage_, stage, epilogue_off_, epilogue_bytes_,
+                                                  c.stream);
+            eb = ep_lease.data();
+        }
 
         auto xn = c.alloc<__nv_bfloat16>(n_patches, d);
         nn::LayerNorm<__nv_bfloat16, float>{reinterpret_cast<const float*>(eb + ln_post_w_off_),
@@ -858,10 +859,6 @@ void VisionEncoder::run_forward(nn::Ctx& c, std::span<const float> rgb_norm_host
         nn::Tensor<__nv_bfloat16> out_t{out_dev, merged_tokens, llm_hidden_};
         make_lin(vision_proj_, eb).forward(c, a2, out_t);
         nn::RmsNorm<__nv_bfloat16, float>{nullptr, cfg_.norm_eps}.forward(c, out_t, out_t);
-
-        if (!c.is_measuring()) {
-            streamer_.finish_epilogue(storage_, c.stream);
-        }
     }
 }
 
@@ -881,21 +878,19 @@ EncodedVisionImage VisionEncoder::encode(const uint8_t* rgb, int height_px, int 
     const std::vector<float> rgb_norm =
         resize_lanczos3_norm(rgb, height_px, width_px, target_h, target_w);
 
-    const std::size_t stage_slot_bytes =
-        std::max({prologue_bytes_, max_layer_bytes_, epilogue_bytes_});
-    if (!storage_.is_resident() && stage_buf_.bytes() < 2u * stage_slot_bytes) {
-        stage_buf_ = cuda::DeviceBuffer(2u * stage_slot_bytes);
+    const vision_host::StagePlan stage_plan =
+        vision_host::plan_stage(prologue_bytes_, max_layer_bytes_, epilogue_bytes_);
+    if (!storage_.is_resident() && stage_buf_.bytes() < stage_plan.total_bytes) {
+        stage_buf_ = cuda::DeviceBuffer(stage_plan.total_bytes);
     }
-    std::byte* stream_slots[2] = {
+    const vision_host::StageBuffer stage{
         storage_.is_resident() ? nullptr : static_cast<std::byte*>(stage_buf_.data()),
-        storage_.is_resident() ? nullptr
-                               : (static_cast<std::byte*>(stage_buf_.data()) + stage_slot_bytes),
+        stage_plan.slot_stride_bytes,
+        stage_buf_.bytes(),
     };
 
-    const std::byte* meas_pro = storage_.host_base() + prologue_off_;
-    const std::byte* meas_ep = storage_.host_base() + epilogue_off_;
     nn::Ctx mc = nn::Ctx::measure();
-    run_forward(mc, rgb_norm, grid_h, grid_w, nullptr, meas_pro, meas_ep, stream_slots);
+    run_forward(mc, rgb_norm, grid_h, grid_w, nullptr, stage);
     const std::size_t need_scratch = math::align_up(mc.peak_bytes, vision_host::k_align_bytes);
     if (need_scratch > scratch_buf_.bytes()) {
         scratch_buf_ = cuda::DeviceBuffer(need_scratch);
@@ -908,16 +903,9 @@ EncodedVisionImage VisionEncoder::encode(const uint8_t* rgb, int height_px, int 
     out.embeddings = cuda::DeviceBuffer(static_cast<std::size_t>(merged_tokens) *
                                         static_cast<std::size_t>(llm_hidden_) * sizeof(uint16_t));
 
-    streamer_.begin_prologue_and_layer0(storage_, stream_slots[1], stream_slots[0], prologue_off_,
-                                        prologue_bytes_, layers_off_, max_layer_bytes_, stream_);
-    const std::byte* pro_base =
-        storage_.is_resident() ? (storage_.resident_base() + prologue_off_) : stream_slots[1];
-    const std::byte* ep_base =
-        storage_.is_resident() ? (storage_.resident_base() + epilogue_off_) : stream_slots[0];
-
     nn::Ctx c = nn::Ctx::over(scratch_buf_.data(), scratch_buf_.bytes(), stream_);
     run_forward(c, rgb_norm, grid_h, grid_w, static_cast<__nv_bfloat16*>(out.embeddings.data()),
-                pro_base, ep_base, stream_slots);
+                stage);
     cuda::sync_setup(stream_);
     return out;
 }

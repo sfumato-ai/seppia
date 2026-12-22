@@ -65,76 +65,180 @@ bool WeightStorage::try_promote_resident(Stream stream, std::size_t headroom_byt
     return true;
 }
 
+LayerStreamer::Lease::Lease(LayerStreamer* owner, const std::byte* ptr, Kind kind,
+                            Stream stream) noexcept
+    : owner_(owner), ptr_(ptr), compute_stream_(stream), kind_(kind) {}
+
+LayerStreamer::Lease::~Lease() noexcept { release(); }
+
+LayerStreamer::Lease::Lease(Lease&& other) noexcept
+    : owner_(std::exchange(other.owner_, nullptr)),
+      ptr_(std::exchange(other.ptr_, nullptr)),
+      compute_stream_(std::exchange(other.compute_stream_, nullptr)),
+      kind_(std::exchange(other.kind_, Kind::none)) {}
+
+LayerStreamer::Lease& LayerStreamer::Lease::operator=(Lease&& other) noexcept {
+    if (this != &other) {
+        release();
+        owner_ = std::exchange(other.owner_, nullptr);
+        ptr_ = std::exchange(other.ptr_, nullptr);
+        compute_stream_ = std::exchange(other.compute_stream_, nullptr);
+        kind_ = std::exchange(other.kind_, Kind::none);
+    }
+    return *this;
+}
+
+void LayerStreamer::Lease::release() noexcept {
+    if (owner_ != nullptr) {
+        LayerStreamer* owner = std::exchange(owner_, nullptr);
+        const Kind kind = std::exchange(kind_, Kind::none);
+        Stream stream = std::exchange(compute_stream_, nullptr);
+        ptr_ = nullptr;
+        owner->release_lease(kind, stream);
+    }
+}
+
 LayerStreamer::LayerStreamer()
     : copy_stream_(cuda::OwnedStream::create()),
       h2d_done_{cuda::Event::create(), cuda::Event::create()},
       compute_done_{cuda::Event::create(), cuda::Event::create()},
       epilogue_done_(cuda::Event::create()) {}
 
-void LayerStreamer::begin_prologue_and_layer0(const WeightStorage& st, std::byte* slot_pro,
-                                              std::byte* slot_l0, std::size_t pro_off,
-                                              std::size_t pro_bytes, std::size_t layers_off,
-                                              std::size_t layer_stride_bytes,
-                                              Stream compute_stream) {
-    if (st.is_resident()) return;
+void LayerStreamer::release_lease(Lease::Kind kind, Stream compute_stream) noexcept {
+    cudaError_t err = cudaSuccess;
+    if (kind == Lease::Kind::slot0) {
+        err = cudaEventRecord(compute_done_[0].get(), compute_stream);
+    } else if (kind == Lease::Kind::slot1) {
+        err = cudaEventRecord(compute_done_[1].get(), compute_stream);
+    } else if (kind == Lease::Kind::epilogue) {
+        err = cudaEventRecord(epilogue_done_.get(), compute_stream);
+        if (err == cudaSuccess) epilogue_recorded_ = true;
+    }
+    if (err != cudaSuccess) {
+        (void)cudaGetLastError();
+        if (pending_release_error_ == cudaSuccess) pending_release_error_ = err;
+    }
+    has_active_lease_ = false;
+}
+
+void LayerStreamer::check_pending_error() {
+    if (pending_release_error_ != cudaSuccess) {
+        CUDA_CHECK(std::exchange(pending_release_error_, cudaSuccess));
+    }
+}
+
+LayerStreamer::Lease LayerStreamer::begin_prologue_and_layer0(
+    const WeightStorage& st, const StageBuffer& stage, std::size_t pro_off, std::size_t pro_bytes,
+    std::size_t layers_off, std::size_t layer_stride_bytes, int num_layers, Stream compute_stream) {
+    check_pending_error();
+    SEPPIA_CHECK(!has_active_lease_,
+                 "LayerStreamer::begin_prologue_and_layer0: previous lease still active");
+    SEPPIA_CHECK(num_layers >= 0, "LayerStreamer::begin_prologue_and_layer0: negative num_layers");
+    SEPPIA_CHECK(pro_off <= st.total_bytes && pro_bytes <= st.total_bytes - pro_off,
+                 "LayerStreamer::begin_prologue_and_layer0: prologue range out of bounds");
+    if (num_layers > 0) {
+        SEPPIA_CHECK(layers_off <= st.total_bytes &&
+                         layer_stride_bytes <= st.total_bytes - layers_off,
+                     "LayerStreamer::begin_prologue_and_layer0: layer 0 range out of bounds");
+    }
+    if (st.is_resident()) {
+        has_active_lease_ = true;
+        return Lease(this, st.resident_base() + pro_off, Lease::Kind::resident, nullptr);
+    }
+    SEPPIA_CHECK(stage.base != nullptr,
+                 "LayerStreamer::begin_prologue_and_layer0: null staging buffer");
+    SEPPIA_CHECK(pro_bytes <= stage.slot_stride_bytes &&
+                     stage.slot_stride_bytes <= stage.total_bytes / 2u,
+                 "LayerStreamer::begin_prologue_and_layer0: prologue exceeds staging slot");
+    if (num_layers > 0) {
+        SEPPIA_CHECK(layer_stride_bytes <= stage.slot_stride_bytes,
+                     "LayerStreamer::begin_prologue_and_layer0: layer exceeds staging slot");
+    }
     if (epilogue_recorded_) {
         epilogue_done_.wait(copy_stream_.get());
         epilogue_recorded_ = false;
     }
-    CUDA_CHECK(cudaMemcpyAsync(slot_pro, st.host_base() + pro_off, pro_bytes,
-                               cudaMemcpyHostToDevice, copy_stream_.get()));
-    h2d_done_[1].record(copy_stream_.get());
-    CUDA_CHECK(cudaMemcpyAsync(slot_l0, st.host_base() + layers_off, layer_stride_bytes,
-                               cudaMemcpyHostToDevice, copy_stream_.get()));
-    h2d_done_[0].record(copy_stream_.get());
-    h2d_done_[1].wait(compute_stream);
-}
-
-void LayerStreamer::finish_prologue(const WeightStorage& st, Stream compute_stream) {
-    if (!st.is_resident()) compute_done_[1].record(compute_stream);
-}
-
-const std::byte* LayerStreamer::acquire_layer(const WeightStorage& st, int i, int num_layers,
-                                              std::byte* slots[2], std::size_t layers_off,
-                                              std::size_t layer_stride_bytes,
-                                              Stream compute_stream) {
-    if (st.is_resident()) {
-        return st.resident_base() + layers_off + static_cast<std::size_t>(i) * layer_stride_bytes;
+    compute_done_[1].wait(copy_stream_.get());
+    if (pro_bytes > 0) {
+        CUDA_CHECK(cudaMemcpyAsync(stage.slot(1), st.host_base() + pro_off, pro_bytes,
+                                   cudaMemcpyHostToDevice, copy_stream_.get()));
     }
+    h2d_done_[1].record(copy_stream_.get());
+    if (num_layers > 0) {
+        compute_done_[0].wait(copy_stream_.get());
+        if (layer_stride_bytes > 0) {
+            CUDA_CHECK(cudaMemcpyAsync(stage.slot(0), st.host_base() + layers_off,
+                                       layer_stride_bytes, cudaMemcpyHostToDevice,
+                                       copy_stream_.get()));
+        }
+        h2d_done_[0].record(copy_stream_.get());
+    }
+    h2d_done_[1].wait(compute_stream);
+    has_active_lease_ = true;
+    return Lease(this, stage.slot(1), Lease::Kind::slot1, compute_stream);
+}
+
+LayerStreamer::Lease LayerStreamer::acquire_layer(const WeightStorage& st, int i, int num_layers,
+                                                  const StageBuffer& stage, std::size_t layers_off,
+                                                  std::size_t layer_stride_bytes,
+                                                  Stream compute_stream) {
+    check_pending_error();
+    SEPPIA_CHECK(!has_active_lease_, "LayerStreamer::acquire_layer: previous lease still active");
+    SEPPIA_CHECK(i >= 0 && i < num_layers, "LayerStreamer::acquire_layer: layer index out of range");
+    const std::size_t cur_off = layers_off + static_cast<std::size_t>(i) * layer_stride_bytes;
+    SEPPIA_CHECK(cur_off <= st.total_bytes && layer_stride_bytes <= st.total_bytes - cur_off,
+                 "LayerStreamer::acquire_layer: layer range out of bounds");
+    if (st.is_resident()) {
+        has_active_lease_ = true;
+        return Lease(this, st.resident_base() + cur_off, Lease::Kind::resident, nullptr);
+    }
+    SEPPIA_CHECK(stage.base != nullptr && layer_stride_bytes <= stage.slot_stride_bytes &&
+                     stage.slot_stride_bytes <= stage.total_bytes / 2u,
+                 "LayerStreamer::acquire_layer: layer exceeds staging slot");
     const int cur = i & 1;
     const int nxt = cur ^ 1;
     if (i + 1 < num_layers) {
+        const std::size_t nxt_off =
+            layers_off + static_cast<std::size_t>(i + 1) * layer_stride_bytes;
+        SEPPIA_CHECK(nxt_off <= st.total_bytes && layer_stride_bytes <= st.total_bytes - nxt_off,
+                     "LayerStreamer::acquire_layer: next layer range out of bounds");
         compute_done_[nxt].wait(copy_stream_.get());
-        CUDA_CHECK(cudaMemcpyAsync(
-            slots[nxt],
-            st.host_base() + layers_off + static_cast<std::size_t>(i + 1) * layer_stride_bytes,
-            layer_stride_bytes, cudaMemcpyHostToDevice, copy_stream_.get()));
+        if (layer_stride_bytes > 0) {
+            CUDA_CHECK(cudaMemcpyAsync(stage.slot(nxt), st.host_base() + nxt_off, layer_stride_bytes,
+                                       cudaMemcpyHostToDevice, copy_stream_.get()));
+        }
         h2d_done_[nxt].record(copy_stream_.get());
     }
     h2d_done_[cur].wait(compute_stream);
-    return slots[cur];
+    has_active_lease_ = true;
+    return Lease(this, stage.slot(cur), cur == 0 ? Lease::Kind::slot0 : Lease::Kind::slot1,
+                 compute_stream);
 }
 
-void LayerStreamer::release_layer(const WeightStorage& st, int i, Stream compute_stream) {
-    if (!st.is_resident()) compute_done_[i & 1].record(compute_stream);
-}
-
-const std::byte* LayerStreamer::acquire_epilogue(const WeightStorage& st, int num_layers,
-                                                 std::byte* stage_base, std::size_t ep_off,
-                                                 std::size_t ep_bytes, Stream compute_stream) {
-    if (st.is_resident()) return st.resident_base() + ep_off;
-    compute_done_[(num_layers - 1) & 1].wait(copy_stream_.get());
-    CUDA_CHECK(cudaMemcpyAsync(stage_base, st.host_base() + ep_off, ep_bytes,
-                               cudaMemcpyHostToDevice, copy_stream_.get()));
+LayerStreamer::Lease LayerStreamer::acquire_epilogue(const WeightStorage& st,
+                                                     const StageBuffer& stage, std::size_t ep_off,
+                                                     std::size_t ep_bytes, Stream compute_stream) {
+    check_pending_error();
+    SEPPIA_CHECK(!has_active_lease_,
+                 "LayerStreamer::acquire_epilogue: previous lease still active");
+    SEPPIA_CHECK(ep_off <= st.total_bytes && ep_bytes <= st.total_bytes - ep_off,
+                 "LayerStreamer::acquire_epilogue: epilogue range out of bounds");
+    if (st.is_resident()) {
+        has_active_lease_ = true;
+        return Lease(this, st.resident_base() + ep_off, Lease::Kind::resident, nullptr);
+    }
+    SEPPIA_CHECK(stage.base != nullptr && ep_bytes <= stage.total_bytes,
+                 "LayerStreamer::acquire_epilogue: epilogue exceeds staging buffer");
+    compute_done_[0].wait(copy_stream_.get());
+    compute_done_[1].wait(copy_stream_.get());
+    if (ep_bytes > 0) {
+        CUDA_CHECK(cudaMemcpyAsync(stage.base, st.host_base() + ep_off, ep_bytes,
+                                   cudaMemcpyHostToDevice, copy_stream_.get()));
+    }
     h2d_done_[0].record(copy_stream_.get());
     h2d_done_[0].wait(compute_stream);
-    return stage_base;
-}
-
-void LayerStreamer::finish_epilogue(const WeightStorage& st, Stream compute_stream) {
-    if (st.is_resident()) return;
-    epilogue_done_.record(compute_stream);
-    epilogue_recorded_ = true;
+    has_active_lease_ = true;
+    return Lease(this, stage.base, Lease::Kind::epilogue, compute_stream);
 }
 
 std::size_t matrix_bytes(std::size_t rows, std::size_t cols, gpu::VisionFormat fmt) noexcept {

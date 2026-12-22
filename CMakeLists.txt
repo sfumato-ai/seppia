@@ -1218,6 +1218,7 @@ if(SEPPIA_BUILD_TESTS)
     seppia_add_test(l0 core_dma_batch tests/l0/core_dma_batch.cpp seppia_core_cuda seppia_kernels_blas seppia_gpu_cuda)
     seppia_add_test(l0 models_expert_tier tests/l0/models_expert_tier.cpp seppia_models_common seppia_gpu_cuda)
     seppia_add_test(l0 models_hybrid_qkv_prep tests/l0/models_hybrid_qkv_prep.cpp seppia_models_common seppia_gpu_cuda)
+    seppia_add_test(l0 models_vision_streamer tests/l0/models_vision_streamer.cpp seppia_models_common seppia_kernels_blas seppia_gpu_cuda)
     seppia_add_test(l0 models_spill_moe tests/l0/models_spill_moe.cpp seppia_models_common seppia_nn seppia_gpu_cuda)
     seppia_add_test(l0 vmm_ram_park tests/l0/vmm_ram_park.cpp seppia_core_cuda)
     seppia_add_test(l0 vmm_elastic_kv tests/l0/vmm_elastic_kv.cpp seppia_tier_cuda seppia_gpu_cuda)
@@ -1326,6 +1327,7 @@ if(SEPPIA_BUILD_TESTS)
       muse_glimmer_step_graph_and_swa_lifecycle
       kernels_gqa_qsa
       models_hybrid_qkv_prep
+      models_vision_streamer
       kernels_fp8_a16_and_hc_cluster
       kernels_paged_attn
       kernels_moe_mxfp4

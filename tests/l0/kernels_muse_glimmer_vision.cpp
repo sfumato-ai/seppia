@@ -410,20 +410,34 @@ void test_synthetic_encoder_zero_growth(Stream stream) {
     const image::GridDims gd = vision_grid_spec(vcfg).dims(k_h, k_w);
     SEPPIA_TEST_CHECK(gd.rows == 3 && gd.cols == 5 && gd.tokens == 15);
 
+    std::vector<uint16_t> res_emb(static_cast<std::size_t>(15 * k_llm_hidden));
     {
         EncodedVisionImage e1 = enc.encode(img.data(), k_h, k_w);
         SEPPIA_TEST_CHECK(e1.merged_h == 3 && e1.merged_w == 5 && e1.total_tokens == 15);
-        std::vector<uint16_t> host_emb(static_cast<std::size_t>(e1.total_tokens * k_llm_hidden));
-        CUDA_CHECK(cudaMemcpyAsync(host_emb.data(), e1.embeddings.data(), e1.embeddings.bytes(),
+        CUDA_CHECK(cudaMemcpyAsync(res_emb.data(), e1.embeddings.data(), e1.embeddings.bytes(),
                                    cudaMemcpyDeviceToHost, stream));
         cuda::sync_download(stream);
         double l2 = 0.0;
-        for (uint16_t h : host_emb) {
+        for (uint16_t h : res_emb) {
             const float f = bf16_to_f32(h);
             SEPPIA_TEST_CHECK(std::isfinite(f));
             l2 += static_cast<double>(f) * static_cast<double>(f);
         }
         SEPPIA_TEST_CHECK(l2 > 1.0);
+    }
+
+    {
+        VisionEncoder enc_stream(tmp_dir, vcfg, k_llm_hidden, facts, paths, stream, false);
+        SEPPIA_TEST_CHECK(!enc_stream.is_resident());
+        for (int iter = 0; iter < 2; ++iter) {
+            EncodedVisionImage es = enc_stream.encode(img.data(), k_h, k_w);
+            SEPPIA_TEST_CHECK(es.merged_h == 3 && es.merged_w == 5 && es.total_tokens == 15);
+            std::vector<uint16_t> got_emb(res_emb.size());
+            CUDA_CHECK(cudaMemcpyAsync(got_emb.data(), es.embeddings.data(), es.embeddings.bytes(),
+                                       cudaMemcpyDeviceToHost, stream));
+            cuda::sync_download(stream);
+            SEPPIA_TEST_CHECK(got_emb == res_emb);
+        }
     }
 
     std::size_t free_after_2 = 0;

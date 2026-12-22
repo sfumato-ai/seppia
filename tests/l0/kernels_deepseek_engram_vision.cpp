@@ -1,6 +1,7 @@
 #include "l0_common.h"
 
 #include "core/perf.h"
+#include "gguf_writer.h"
 #include "kernels/rope/rope.h"
 #include "models/deepseek/arch.h"
 #include "models/deepseek/engram.h"
@@ -163,6 +164,117 @@ void test_vit_2d_rope_aligner_and_geometry(GpuContext& ctx) {
     }
 }
 
+void test_deepseek_vision_streaming_vs_resident_busy_stream(GpuContext& ctx) {
+    test::TempDir tmp("ds_vision_stream_race_l0");
+    const std::filesystem::path mmproj_path = tmp.child("deepseek-vit-2l.gguf");
+
+    VisionConfig vcfg{};
+    vcfg.num_layers = 2;
+    vcfg.hidden_size = 128;
+    vcfg.num_heads = 2;
+    vcfg.head_dim = 64;
+    vcfg.intermediate_size = 256;
+    vcfg.patch_size = 14;
+    vcfg.merge_size = 3;
+    const int llm_hidden = 128;
+    const int patch_in = 3 * vcfg.patch_size * vcfg.patch_size;
+    const int merge_in = vcfg.merge_size * vcfg.merge_size * vcfg.hidden_size;
+
+    {
+        test::GgufWriter w;
+        w.header(7 + vcfg.num_layers * 6, 1);
+        w.kv_str("general.architecture", "clip");
+        uint64_t seed = 51902;
+        w.add_det_bf16_tensor(
+            "v.patch_embd.weight",
+            {static_cast<uint64_t>(patch_in), static_cast<uint64_t>(vcfg.hidden_size)}, seed,
+            0.15f);
+        for (int l = 0; l < vcfg.num_layers; ++l) {
+            const std::string gp = "v.blk." + std::to_string(l) + ".";
+            const float ln_val = (l == 1) ? 50.0f : 1.0f;
+            const float mat_scale = (l == 1) ? 4.0f : 0.12f;
+            w.add_f32_tensor(gp + "ln1.weight", {static_cast<uint64_t>(vcfg.hidden_size)},
+                             std::vector<float>(static_cast<std::size_t>(vcfg.hidden_size), ln_val));
+            w.add_f32_tensor(gp + "ln2.weight", {static_cast<uint64_t>(vcfg.hidden_size)},
+                             std::vector<float>(static_cast<std::size_t>(vcfg.hidden_size), ln_val));
+            w.add_det_bf16_tensor(
+                gp + "attn_qkv.weight",
+                {static_cast<uint64_t>(vcfg.hidden_size),
+                 static_cast<uint64_t>(3 * vcfg.hidden_size)},
+                seed, mat_scale);
+            w.add_det_bf16_tensor(
+                gp + "attn_out.weight",
+                {static_cast<uint64_t>(vcfg.hidden_size), static_cast<uint64_t>(vcfg.hidden_size)},
+                seed, mat_scale);
+            w.add_det_bf16_tensor(
+                gp + "ffn_gate_up.weight",
+                {static_cast<uint64_t>(vcfg.hidden_size),
+                 static_cast<uint64_t>(2 * vcfg.intermediate_size)},
+                seed, mat_scale);
+            w.add_det_bf16_tensor(
+                gp + "ffn_down.weight",
+                {static_cast<uint64_t>(vcfg.intermediate_size),
+                 static_cast<uint64_t>(vcfg.hidden_size)},
+                seed, mat_scale);
+        }
+        w.add_f32_tensor("v.post_ln.weight", {static_cast<uint64_t>(vcfg.hidden_size)},
+                         std::vector<float>(static_cast<std::size_t>(vcfg.hidden_size), 1.0f));
+        w.add_det_bf16_tensor("mm.0.weight",
+                              {static_cast<uint64_t>(merge_in), static_cast<uint64_t>(llm_hidden)},
+                              seed, 0.15f);
+        w.add_det_bf16_tensor(
+            "mm.2.weight",
+            {static_cast<uint64_t>(llm_hidden), static_cast<uint64_t>(llm_hidden)}, seed, 0.2f);
+        w.add_det_bf16_tensor("image_start", {static_cast<uint64_t>(llm_hidden)}, seed, 0.1f);
+        w.add_det_bf16_tensor("image_newline", {static_cast<uint64_t>(llm_hidden)}, seed, 0.1f);
+        w.add_det_bf16_tensor("image_end", {static_cast<uint64_t>(llm_hidden)}, seed, 0.1f);
+        w.emit_tensors(32);
+        w.write_to(mmproj_path);
+    }
+
+    gpu::Paths paths{};
+    VisionEncoder enc_res(mmproj_path, vcfg, llm_hidden, ctx.facts, paths, ctx.stream.get(), true);
+    VisionEncoder enc_stream(mmproj_path, vcfg, llm_hidden, ctx.facts, paths, ctx.stream.get(),
+                             false);
+    SEPPIA_TEST_CHECK(enc_res.is_resident());
+    SEPPIA_TEST_CHECK(!enc_stream.is_resident());
+
+    constexpr int k_img = 504;
+    std::vector<uint8_t> rgb(static_cast<std::size_t>(k_img) * k_img * 3u);
+    for (std::size_t i = 0; i < rgb.size(); ++i) {
+        rgb[i] = static_cast<uint8_t>((i * 41u + 7u) & 0xFFu);
+    }
+
+    const cuda::DeviceBuffer ref_dev = enc_res.encode(rgb.data(), k_img, k_img);
+    ctx.sync();
+    const std::size_t elems = ref_dev.bytes() / sizeof(uint16_t);
+    std::vector<uint16_t> ref_emb(elems);
+    CUDA_CHECK(cudaMemcpy(ref_emb.data(), ref_dev.data(), ref_dev.bytes(), cudaMemcpyDeviceToHost));
+
+    for (int iter = 0; iter < 4; ++iter) {
+        const cuda::DeviceBuffer got_dev = enc_stream.encode(rgb.data(), k_img, k_img);
+        ctx.sync();
+        SEPPIA_TEST_EQ(got_dev.bytes(), ref_dev.bytes());
+        std::vector<uint16_t> got_emb(elems);
+        CUDA_CHECK(
+            cudaMemcpy(got_emb.data(), got_dev.data(), got_dev.bytes(), cudaMemcpyDeviceToHost));
+        float max_diff = 0.0f;
+        std::size_t mismatches = 0;
+        for (std::size_t i = 0; i < elems; ++i) {
+            if (got_emb[i] != ref_emb[i]) {
+                ++mismatches;
+                max_diff = std::max(max_diff, std::fabs(bf16_to_f32(got_emb[i]) - bf16_to_f32(ref_emb[i])));
+            }
+        }
+        if (mismatches > 0) {
+            std::fprintf(stderr,
+                         "deepseek streaming race iter=%d mismatches=%zu/%zu max_diff=%.6f\n", iter,
+                         mismatches, elems, max_diff);
+        }
+        SEPPIA_TEST_EQ(mismatches, std::size_t{0});
+    }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -172,9 +284,13 @@ int main(int argc, char** argv) {
     }
     if (skip_without_gpu()) return 0;
     GpuContext ctx;
+    test_deepseek_vision_streaming_vs_resident_busy_stream(ctx);
+    ctx.sync();
     VramScope vram;
     test_engram_gate_and_image_mask(ctx, fast);
     test_vit_2d_rope_aligner_and_geometry(ctx);
+    test_deepseek_vision_streaming_vs_resident_busy_stream(ctx);
+    ctx.sync();
     vram.check_clean("kernels_deepseek_engram_vision");
     std::printf("[PASS] kernels_deepseek_engram_vision\n");
     return 0;

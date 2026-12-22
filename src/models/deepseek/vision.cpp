@@ -53,6 +53,9 @@ VisionEncoder::VisionEncoder(const std::filesystem::path& path, const VisionConf
                              int llm_hidden, const gpu::Facts& facts, const gpu::Paths& paths,
                              Stream stream, bool allow_resident)
     : cfg_(vcfg), llm_hidden_(llm_hidden), facts_(facts), paths_(paths), stream_(stream) {
+    SEPPIA_CHECK(cfg_.num_layers > 0 && cfg_.hidden_size > 0 && cfg_.patch_size > 0 &&
+                     cfg_.merge_size > 0 && llm_hidden_ > 0,
+                 "deepseek::VisionEncoder: invalid vision config");
     checkpoint::Bundle bundle(path);
     const std::size_t d = static_cast<std::size_t>(cfg_.hidden_size);
     const std::size_t inter = static_cast<std::size_t>(cfg_.intermediate_size);
@@ -153,13 +156,13 @@ cuda::DeviceBuffer VisionEncoder::encode(const uint8_t* rgb, int height_px, int 
     CUDA_CHECK(cudaMemcpyAsync(rgb_dev.data(), rgb, rgb_dev.bytes(), cudaMemcpyHostToDevice,
                                stream_));
 
-    const std::size_t stage_bytes =
-        std::max({prologue_bytes_, layer_stride_bytes_, epilogue_bytes_});
-    cuda::DeviceBuffer stage_buf(storage_.is_resident() ? 0u : (2u * stage_bytes));
-    std::byte* slots[2] = {
+    const vision_host::StagePlan stage_plan =
+        vision_host::plan_stage(prologue_bytes_, layer_stride_bytes_, epilogue_bytes_);
+    cuda::DeviceBuffer stage_buf(storage_.is_resident() ? 0u : stage_plan.total_bytes);
+    const vision_host::StageBuffer stage{
         storage_.is_resident() ? nullptr : static_cast<std::byte*>(stage_buf.data()),
-        storage_.is_resident() ? nullptr
-                               : (static_cast<std::byte*>(stage_buf.data()) + stage_bytes),
+        stage_plan.slot_stride_bytes,
+        stage_buf.bytes(),
     };
 
     cuda::DeviceBuffer blas_ws(vision_host::k_blas_ws_bytes);
@@ -178,18 +181,19 @@ cuda::DeviceBuffer VisionEncoder::encode(const uint8_t* rgb, int height_px, int 
                               static_cast<int32_t*>(hpos_dev.data()),
                               static_cast<int32_t*>(wpos_dev.data()), stream_);
 
-    streamer_.begin_prologue_and_layer0(storage_, slots[1], slots[0], prologue_off_,
-                                        prologue_bytes_, layers_off_, layer_stride_bytes_, stream_);
-    streamer_.finish_prologue(storage_, stream_);
-    const std::byte* pro_base =
-        storage_.is_resident() ? (storage_.resident_base() + prologue_off_) : slots[1];
-    kernels::blas::bf16_gemm(patches_dev.data(), patch_in, pro_base, patch_in, x_dev.data(), d,
-                             false, n_patches, d, patch_in, blas_ws.data(), blas_ws.bytes(),
-                             stream_, paths_.prefill_gemm, facts_.sms);
+    {
+        const auto pro = streamer_.begin_prologue_and_layer0(
+            storage_, stage, prologue_off_, prologue_bytes_, layers_off_, layer_stride_bytes_,
+            cfg_.num_layers, stream_);
+        kernels::blas::bf16_gemm(patches_dev.data(), patch_in, pro.data(), patch_in, x_dev.data(),
+                                 d, false, n_patches, d, patch_in, blas_ws.data(), blas_ws.bytes(),
+                                 stream_, paths_.prefill_gemm, facts_.sms);
+    }
 
     for (int l = 0; l < cfg_.num_layers; ++l) {
-        const std::byte* lb = streamer_.acquire_layer(storage_, l, cfg_.num_layers, slots,
-                                                      layers_off_, layer_stride_bytes_, stream_);
+        const auto layer = streamer_.acquire_layer(storage_, l, cfg_.num_layers, stage, layers_off_,
+                                                   layer_stride_bytes_, stream_);
+        const std::byte* lb = layer.data();
         kernels::norm::rms_norm(static_cast<const __nv_bfloat16*>(x_dev.data()),
                                 reinterpret_cast<const float*>(lb + layer_off_.ln1_w), n_patches, d,
                                 cfg_.rms_norm_eps, static_cast<__nv_bfloat16*>(xn_dev.data()),
@@ -238,15 +242,7 @@ cuda::DeviceBuffer VisionEncoder::encode(const uint8_t* rgb, int height_px, int 
         kernels::norm::add_inplace(static_cast<__nv_bfloat16*>(x_dev.data()),
                                    static_cast<const __nv_bfloat16*>(xn_dev.data()),
                                    static_cast<std::size_t>(n_patches) * d, stream_);
-        streamer_.release_layer(storage_, l, stream_);
     }
-
-    const std::byte* ep_base = streamer_.acquire_epilogue(storage_, cfg_.num_layers, slots[0],
-                                                          epilogue_off_, epilogue_bytes_, stream_);
-    kernels::norm::rms_norm(static_cast<const __nv_bfloat16*>(x_dev.data()),
-                            reinterpret_cast<const float*>(ep_base + epi_off_.post_ln_w), n_patches,
-                            d, cfg_.rms_norm_eps, static_cast<__nv_bfloat16*>(xn_dev.data()),
-                            stream_);
 
     const int merged_toks = llm_h * llm_w;
     const int merge_in = m * m * d;
@@ -259,20 +255,30 @@ cuda::DeviceBuffer VisionEncoder::encode(const uint8_t* rgb, int height_px, int 
     cuda::DeviceBuffer out_dev(static_cast<std::size_t>(n_llm_tokens) * llm_hidden_ *
                                sizeof(uint16_t));
 
-    vk::vit_spatial_merge_3x3(xn_dev.data(), grid_h, grid_w, d, merged_dev.data(), stream_);
-    kernels::blas::bf16_gemm(merged_dev.data(), merge_in, ep_base + epi_off_.aligner_fc1, merge_in,
-                             fc1_dev.data(), llm_hidden_, false, merged_toks, llm_hidden_, merge_in,
-                             blas_ws.data(), blas_ws.bytes(), stream_, paths_.prefill_gemm,
-                             facts_.sms);
-    vk::vit_gelu_bf16(fc1_dev.data(), merged_toks * llm_hidden_, fc1_dev.data(), stream_);
-    kernels::blas::bf16_gemm(fc1_dev.data(), llm_hidden_, ep_base + epi_off_.aligner_fc2,
-                             llm_hidden_, fc2_dev.data(), llm_hidden_, false, merged_toks,
-                             llm_hidden_, llm_hidden_, blas_ws.data(), blas_ws.bytes(), stream_,
-                             paths_.prefill_gemm, facts_.sms);
-    vk::vit_pack_image_tokens(fc2_dev.data(), llm_h, llm_w, llm_hidden_,
-                              ep_base + epi_off_.img_start, ep_base + epi_off_.img_newline,
-                              ep_base + epi_off_.img_end, out_dev.data(), stream_);
-    streamer_.finish_epilogue(storage_, stream_);
+    {
+        const auto ep =
+            streamer_.acquire_epilogue(storage_, stage, epilogue_off_, epilogue_bytes_, stream_);
+        const std::byte* ep_base = ep.data();
+        kernels::norm::rms_norm(static_cast<const __nv_bfloat16*>(x_dev.data()),
+                                reinterpret_cast<const float*>(ep_base + epi_off_.post_ln_w),
+                                n_patches, d, cfg_.rms_norm_eps,
+                                static_cast<__nv_bfloat16*>(xn_dev.data()), stream_);
+
+        vk::vit_spatial_merge_3x3(xn_dev.data(), grid_h, grid_w, d, merged_dev.data(), stream_);
+        kernels::blas::bf16_gemm(merged_dev.data(), merge_in, ep_base + epi_off_.aligner_fc1,
+                                 merge_in, fc1_dev.data(), llm_hidden_, false, merged_toks,
+                                 llm_hidden_, merge_in, blas_ws.data(), blas_ws.bytes(), stream_,
+                                 paths_.prefill_gemm, facts_.sms);
+        vk::vit_gelu_bf16(fc1_dev.data(), merged_toks * llm_hidden_, fc1_dev.data(), stream_);
+        kernels::blas::bf16_gemm(fc1_dev.data(), llm_hidden_, ep_base + epi_off_.aligner_fc2,
+                                 llm_hidden_, fc2_dev.data(), llm_hidden_, false, merged_toks,
+                                 llm_hidden_, llm_hidden_, blas_ws.data(), blas_ws.bytes(), stream_,
+                                 paths_.prefill_gemm, facts_.sms);
+        vk::vit_pack_image_tokens(fc2_dev.data(), llm_h, llm_w, llm_hidden_,
+                                  ep_base + epi_off_.img_start, ep_base + epi_off_.img_newline,
+                                  ep_base + epi_off_.img_end, out_dev.data(), stream_);
+    }
+    cuda::sync_setup(stream_);
     return out_dev;
 }
 

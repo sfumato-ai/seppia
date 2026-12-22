@@ -253,15 +253,15 @@ cuda::DeviceBuffer VisionEncoder::encode(const uint8_t* rgb, int height_px, int 
     const int tiles_padded = padded_tokens(n_tiles);
     const int ck = std::min(std::max(sp, tiles_padded), vk::k_token_chunk);
     const bool has_scales = (w.format != gpu::VisionFormat::bf16);
-    const std::size_t stage_bytes =
-        std::max(std::size_t{2} * w.layer_stride_bytes, w.epilogue_bytes);
+    const vh::StagePlan stage_plan =
+        vh::plan_stage(w.prologue_bytes, w.layer_stride_bytes, w.epilogue_bytes);
 
     cuda::DeviceBuffer out(static_cast<std::size_t>(tiles_padded) * k_hidden * sizeof(uint16_t));
 
     auto run_pass = [&](nn::Ctx& c) {
         auto inv_freq = c.alloc<float>(1, vk::k_rope_freqs);
         auto h = c.alloc<float>(sp, vk::k_hidden);
-        auto stage = c.alloc_ws(stage_bytes);
+        auto stage_ws = c.alloc_ws(stage_plan.total_bytes);
         auto blas_ws = c.alloc_ws(vh::k_blas_ws_bytes);
         auto gemm_f32 = c.alloc<float>(
             1, static_cast<int>(std::max(static_cast<std::size_t>(ck) * vk::k_mlp_dim,
@@ -269,8 +269,11 @@ cuda::DeviceBuffer VisionEncoder::encode(const uint8_t* rgb, int height_px, int 
         auto w_bf16 = has_scales ? c.alloc<uint16_t>(vk::k_mlp_dim, vk::k_hidden)
                                  : nn::Tensor<uint16_t>{};
 
-        auto* stage_base = static_cast<std::byte*>(stage.data);
-        std::byte* slots[2] = {stage_base, stage_base + w.layer_stride_bytes};
+        const vh::StageBuffer stage{
+            static_cast<std::byte*>(stage_ws.data),
+            stage_plan.slot_stride_bytes,
+            stage_ws.bytes,
+        };
 
         vk::BlasScratch blas{};
         blas.workspace = blas_ws.data;
@@ -289,18 +292,16 @@ cuda::DeviceBuffer VisionEncoder::encode(const uint8_t* rgb, int height_px, int 
                 CUDA_CHECK(cudaMemcpyAsync(pixels.data, rgb,
                                            static_cast<std::size_t>(height_px) * width_px * 3,
                                            cudaMemcpyHostToDevice, c.stream));
-                streamer_.begin_prologue_and_layer0(w.storage, slots[1], slots[0], w.prologue_off,
-                                                    w.prologue_bytes, w.layers_off,
-                                                    w.layer_stride_bytes, c.stream);
+                const auto pro_lease = streamer_.begin_prologue_and_layer0(
+                    w.storage, stage, w.prologue_off, w.prologue_bytes, w.layers_off,
+                    w.layer_stride_bytes, vk::k_layers, c.stream);
+                const std::byte* pb = pro_lease.data();
 
-                const auto* patch_w =
-                    reinterpret_cast<const uint16_t*>(slots[1] + w.prologue.patch_w);
-                const auto* pos = reinterpret_cast<const float*>(slots[1] + w.prologue.pos);
-                const auto* cls = reinterpret_cast<const float*>(slots[1] + w.prologue.cls);
-                const auto* ln_pre_w =
-                    reinterpret_cast<const float*>(slots[1] + w.prologue.ln_pre_w);
-                const auto* ln_pre_b =
-                    reinterpret_cast<const float*>(slots[1] + w.prologue.ln_pre_b);
+                const auto* patch_w = reinterpret_cast<const uint16_t*>(pb + w.prologue.patch_w);
+                const auto* pos = reinterpret_cast<const float*>(pb + w.prologue.pos);
+                const auto* cls = reinterpret_cast<const float*>(pb + w.prologue.cls);
+                const auto* ln_pre_w = reinterpret_cast<const float*>(pb + w.prologue.ln_pre_w);
+                const auto* ln_pre_b = reinterpret_cast<const float*>(pb + w.prologue.ln_pre_b);
 
                 vk::patchify(pixels.data, height_px, width_px, rows, cols, patch_buf.data, sp,
                              c.stream);
@@ -310,7 +311,6 @@ cuda::DeviceBuffer VisionEncoder::encode(const uint8_t* rgb, int height_px, int 
                 vk::embed_assemble(gemm_f32.data, pos, cls, rows, cols, h.data, sp, c.stream);
                 nn::LayerNorm<float, float> ln_pre{ln_pre_w, ln_pre_b, vk::k_ln_eps};
                 ln_pre.forward(c, h, h);
-                streamer_.finish_prologue(w.storage, c.stream);
             }
         }
 
@@ -325,9 +325,10 @@ cuda::DeviceBuffer VisionEncoder::encode(const uint8_t* rgb, int height_px, int 
                 uint16_t* v = k + static_cast<std::size_t>(vk::k_heads) * sp * vk::k_head_dim;
 
                 for (int i = 0; i < vk::k_layers; ++i) {
-                    const std::byte* lb =
-                        streamer_.acquire_layer(w.storage, i, vk::k_layers, slots, w.layers_off,
-                                                w.layer_stride_bytes, c.stream);
+                    const auto layer_lease = streamer_.acquire_layer(
+                        w.storage, i, vk::k_layers, stage, w.layers_off, w.layer_stride_bytes,
+                        c.stream);
+                    const std::byte* lb = layer_lease.data();
                     auto sc = [&](std::size_t off) -> const float* {
                         return has_scales ? reinterpret_cast<const float*>(lb + off) : nullptr;
                     };
@@ -359,25 +360,24 @@ cuda::DeviceBuffer VisionEncoder::encode(const uint8_t* rgb, int height_px, int 
                     };
                     vk::MlpScratch ms{xb_bf16.data, w_bf16.data, gemm_f32.data, act_bf16.data};
                     vk::mlp_block(h.data, sp, w.format, mw, ms, blas, c.stream);
-
-                    streamer_.release_layer(w.storage, i, c.stream);
                 }
 
-                const std::byte* eb = streamer_.acquire_epilogue(
-                    w.storage, vk::k_layers, stage_base, w.epilogue_off, w.epilogue_bytes,
-                    c.stream);
-                vk::MergeWeights mgw{
-                    eb + w.epilogue.proj_in,
-                    has_scales ? reinterpret_cast<const float*>(eb + w.epilogue.proj_in_scale)
-                               : nullptr,
-                    eb + w.epilogue.proj_out,
-                    has_scales ? reinterpret_cast<const float*>(eb + w.epilogue.proj_out_scale)
-                               : nullptr,
-                };
-                vk::MergeScratch mgs{act_bf16.data, w_bf16.data, gemm_f32.data, act_bf16.data};
-                vk::merge_project(h.data, n_tiles, tiles_padded, w.format, mgw, mgs,
-                                  static_cast<uint16_t*>(out.data()), blas, c.stream);
-                streamer_.finish_epilogue(w.storage, c.stream);
+                {
+                    const auto ep_lease = streamer_.acquire_epilogue(
+                        w.storage, stage, w.epilogue_off, w.epilogue_bytes, c.stream);
+                    const std::byte* eb = ep_lease.data();
+                    vk::MergeWeights mgw{
+                        eb + w.epilogue.proj_in,
+                        has_scales ? reinterpret_cast<const float*>(eb + w.epilogue.proj_in_scale)
+                                   : nullptr,
+                        eb + w.epilogue.proj_out,
+                        has_scales ? reinterpret_cast<const float*>(eb + w.epilogue.proj_out_scale)
+                                   : nullptr,
+                    };
+                    vk::MergeScratch mgs{act_bf16.data, w_bf16.data, gemm_f32.data, act_bf16.data};
+                    vk::merge_project(h.data, n_tiles, tiles_padded, w.format, mgw, mgs,
+                                      static_cast<uint16_t*>(out.data()), blas, c.stream);
+                }
             }
         }
     };

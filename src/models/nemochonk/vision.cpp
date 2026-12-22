@@ -234,17 +234,19 @@ void VisionEncoder::run_encode_pass(nn::Ctx& c, int height_px, int width_px,
     const int d = cfg_.hidden;
     const int inter = cfg_.ffn_hidden;
     const int merge_in = cfg_.spatial_merge * cfg_.spatial_merge * d;
-    const std::size_t stage_bytes =
-        std::max({prologue_bytes_, layer_stride_bytes_, epilogue_bytes_});
+    const vision_host::StagePlan stage_plan =
+        vision_host::plan_stage(prologue_bytes_, layer_stride_bytes_, epilogue_bytes_);
 
-    const nn::Workspace stage_ws = c.alloc_ws(storage_.is_resident() ? 0u : (2u * stage_bytes));
+    const nn::Workspace stage_ws =
+        c.alloc_ws(storage_.is_resident() ? 0u : stage_plan.total_bytes);
     const nn::Workspace blas_ws = c.alloc_ws(vision_host::k_blas_ws_bytes);
     auto x_dev = c.alloc<__nv_bfloat16>(p.n_patches, d);
     auto xn_dev = c.alloc<__nv_bfloat16>(p.n_patches, d);
 
-    std::byte* slots[2] = {
+    const vision_host::StageBuffer stage{
         storage_.is_resident() ? nullptr : static_cast<std::byte*>(stage_ws.data),
-        storage_.is_resident() ? nullptr : (static_cast<std::byte*>(stage_ws.data) + stage_bytes),
+        stage_plan.slot_stride_bytes,
+        stage_ws.bytes,
     };
 
     {
@@ -253,27 +255,25 @@ void VisionEncoder::run_encode_pass(nn::Ctx& c, int height_px, int width_px,
         if (!c.is_measuring()) {
             CUDA_CHECK(cudaMemcpyAsync(rgb_f32_dev.data, resized_rgb, resized_elems * sizeof(float),
                                        cudaMemcpyHostToDevice, c.stream));
-            streamer->begin_prologue_and_layer0(storage_, slots[1], slots[0], prologue_off_,
-                                                prologue_bytes_, layers_off_, layer_stride_bytes_,
-                                                c.stream);
-            streamer->finish_prologue(storage_, c.stream);
-            const std::byte* pro_base =
-                storage_.is_resident() ? (storage_.resident_base() + prologue_off_) : slots[1];
-            kernels_nc::pixtral_patch_conv(rgb_f32_dev.data, pro_base, xn_dev.data, p.target_h,
+            const auto pro = streamer->begin_prologue_and_layer0(
+                storage_, stage, prologue_off_, prologue_bytes_, layers_off_, layer_stride_bytes_,
+                cfg_.num_layers, c.stream);
+            kernels_nc::pixtral_patch_conv(rgb_f32_dev.data, pro.data(), xn_dev.data, p.target_h,
                                            p.target_w, cfg_.patch_size, d, true, c.stream);
             kernels::norm::rms_norm(xn_dev.data,
-                                    reinterpret_cast<const float*>(pro_base + ln_pre_off_),
+                                    reinterpret_cast<const float*>(pro.data() + ln_pre_off_),
                                     p.n_patches, d, cfg_.norm_eps, x_dev.data, c.stream);
         }
     }
 
     const int measure_layers = c.is_measuring() ? std::min(1, cfg_.num_layers) : cfg_.num_layers;
     for (int l = 0; l < measure_layers; ++l) {
-        const std::byte* lb =
+        const auto layer =
             c.is_measuring()
-                ? nullptr
-                : streamer->acquire_layer(storage_, l, cfg_.num_layers, slots, layers_off_,
+                ? vision_host::LayerStreamer::Lease{}
+                : streamer->acquire_layer(storage_, l, cfg_.num_layers, stage, layers_off_,
                                           layer_stride_bytes_, c.stream);
+        const std::byte* lb = layer.data();
 
         {
             auto attn_scope = c.scope();
@@ -336,7 +336,6 @@ void VisionEncoder::run_encode_pass(nn::Ctx& c, int height_px, int width_px,
                 }
                 kernels::norm::add_inplace(x_dev.data, xn_dev.data,
                                            static_cast<std::size_t>(p.n_patches) * d, c.stream);
-                streamer->release_layer(storage_, l, c.stream);
             }
         }
     }
@@ -347,8 +346,9 @@ void VisionEncoder::run_encode_pass(nn::Ctx& c, int height_px, int width_px,
         auto pm_dev = c.alloc<__nv_bfloat16>(p.merged_tokens, d);
         auto ad1_dev = c.alloc<__nv_bfloat16>(p.merged_tokens, llm_hidden_);
         if (!c.is_measuring()) {
-            const std::byte* ep_base = streamer->acquire_epilogue(
-                storage_, cfg_.num_layers, slots[0], epilogue_off_, epilogue_bytes_, c.stream);
+            const auto ep = streamer->acquire_epilogue(storage_, stage, epilogue_off_,
+                                                       epilogue_bytes_, c.stream);
+            const std::byte* ep_base = ep.data();
             kernels::norm::rms_norm(
                 x_dev.data, reinterpret_cast<const float*>(ep_base + epi_off_.pre_mm_norm_w),
                 p.n_patches, d, cfg_.norm_eps, xn_dev.data, c.stream);
@@ -376,7 +376,6 @@ void VisionEncoder::run_encode_pass(nn::Ctx& c, int height_px, int width_px,
                                      llm_hidden_, out_dev, llm_hidden_, false, p.merged_tokens,
                                      llm_hidden_, llm_hidden_, blas_ws.data, blas_ws.bytes,
                                      c.stream, paths_.prefill_gemm, facts_.sms);
-            streamer->finish_epilogue(storage_, c.stream);
         }
     }
 }

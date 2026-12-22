@@ -127,8 +127,7 @@ class VisionEncoder {
     };
 
     void run_forward(nn::Ctx& c, std::span<const float> rgb_norm_host, int grid_h, int grid_w,
-                     __nv_bfloat16* out_dev, const std::byte* pro_base, const std::byte* ep_base,
-                     std::byte* stream_slots[2]);
+                     __nv_bfloat16* out_dev, const vision_host::StageBuffer& stage);
 
     VisionConfig cfg_{};
     int llm_hidden_ = k_default_hidden;

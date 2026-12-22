@@ -306,6 +306,137 @@ void test_pixtral_vision_encoder_gguf_mmproj(const gpu::Facts& facts, Stream str
     SEPPIA_TEST_CHECK(l2 > 1e-4);
 }
 
+void test_pixtral_vision_streaming_vs_resident_busy_stream(const gpu::Facts& facts, Stream stream) {
+    test::TempDir tmp("nc_vision_stream_race_l0");
+    const std::filesystem::path mmproj_path = tmp.child("mmproj-2l-BF16.gguf");
+
+    nc::VisionConfig vcfg{};
+    vcfg.num_layers = 2;
+    vcfg.hidden = 64;
+    vcfg.heads = 4;
+    vcfg.head_dim = 16;
+    vcfg.ffn_hidden = 128;
+    vcfg.patch_size = 14;
+    vcfg.spatial_merge = 2;
+    vcfg.max_image_size = 560;
+    const int llm_hidden = 64;
+    const int patch_in = 3 * vcfg.patch_size * vcfg.patch_size;
+    const int merge_in = vcfg.spatial_merge * vcfg.spatial_merge * vcfg.hidden;
+
+    {
+        test::GgufWriter w;
+        w.header(6 + vcfg.num_layers * 9, 10);
+        w.kv_str("general.architecture", "clip");
+        w.kv_bool("clip.has_vision_encoder", true);
+        w.kv_u32("clip.vision.block_count", static_cast<uint32_t>(vcfg.num_layers));
+        w.kv_u32("clip.vision.embedding_length", static_cast<uint32_t>(vcfg.hidden));
+        w.kv_u32("clip.vision.attention.head_count", static_cast<uint32_t>(vcfg.heads));
+        w.kv_u32("clip.vision.feed_forward_length", static_cast<uint32_t>(vcfg.ffn_hidden));
+        w.kv_u32("clip.vision.patch_size", static_cast<uint32_t>(vcfg.patch_size));
+        w.kv_u32("clip.vision.spatial_merge_size", static_cast<uint32_t>(vcfg.spatial_merge));
+        w.kv_u32("clip.vision.image_size", static_cast<uint32_t>(vcfg.max_image_size));
+        w.kv_f32("clip.rope.freq_base", vcfg.rope_theta);
+
+        uint64_t seed = 51901;
+        w.add_det_bf16_tensor("v.patch_embd.weight",
+                              {static_cast<uint64_t>(patch_in), static_cast<uint64_t>(vcfg.hidden)},
+                              seed, 0.15f);
+        w.add_f32_tensor("v.pre_ln.weight", {static_cast<uint64_t>(vcfg.hidden)},
+                         std::vector<float>(static_cast<std::size_t>(vcfg.hidden), 1.0f));
+        for (int l = 0; l < vcfg.num_layers; ++l) {
+            const std::string p = "v.blk." + std::to_string(l) + ".";
+            const float ln_val = (l == 1) ? 50.0f : 1.0f;
+            const float mat_scale = (l == 1) ? 4.0f : 0.12f;
+            w.add_f32_tensor(p + "ln1.weight", {static_cast<uint64_t>(vcfg.hidden)},
+                             std::vector<float>(static_cast<std::size_t>(vcfg.hidden), ln_val));
+            w.add_f32_tensor(p + "ln2.weight", {static_cast<uint64_t>(vcfg.hidden)},
+                             std::vector<float>(static_cast<std::size_t>(vcfg.hidden), ln_val));
+            w.add_det_bf16_tensor(
+                p + "attn_q.weight",
+                {static_cast<uint64_t>(vcfg.hidden), static_cast<uint64_t>(vcfg.hidden)}, seed,
+                mat_scale);
+            w.add_det_bf16_tensor(
+                p + "attn_k.weight",
+                {static_cast<uint64_t>(vcfg.hidden), static_cast<uint64_t>(vcfg.hidden)}, seed,
+                mat_scale);
+            w.add_det_bf16_tensor(
+                p + "attn_v.weight",
+                {static_cast<uint64_t>(vcfg.hidden), static_cast<uint64_t>(vcfg.hidden)}, seed,
+                mat_scale);
+            w.add_det_bf16_tensor(
+                p + "attn_out.weight",
+                {static_cast<uint64_t>(vcfg.hidden), static_cast<uint64_t>(vcfg.hidden)}, seed,
+                mat_scale);
+            w.add_det_bf16_tensor(
+                p + "ffn_gate.weight",
+                {static_cast<uint64_t>(vcfg.hidden), static_cast<uint64_t>(vcfg.ffn_hidden)}, seed,
+                mat_scale);
+            w.add_det_bf16_tensor(
+                p + "ffn_up.weight",
+                {static_cast<uint64_t>(vcfg.hidden), static_cast<uint64_t>(vcfg.ffn_hidden)}, seed,
+                mat_scale);
+            w.add_det_bf16_tensor(
+                p + "ffn_down.weight",
+                {static_cast<uint64_t>(vcfg.ffn_hidden), static_cast<uint64_t>(vcfg.hidden)}, seed,
+                mat_scale);
+        }
+        w.add_f32_tensor("mm.input_norm.weight", {static_cast<uint64_t>(vcfg.hidden)},
+                         std::vector<float>(static_cast<std::size_t>(vcfg.hidden), 1.0f));
+        w.add_det_bf16_tensor("mm.patch_merger.weight",
+                              {static_cast<uint64_t>(merge_in), static_cast<uint64_t>(vcfg.hidden)},
+                              seed, 0.15f);
+        w.add_det_bf16_tensor("mm.1.weight",
+                              {static_cast<uint64_t>(vcfg.hidden), static_cast<uint64_t>(llm_hidden)},
+                              seed, 0.2f);
+        w.add_det_bf16_tensor(
+            "mm.2.weight",
+            {static_cast<uint64_t>(llm_hidden), static_cast<uint64_t>(llm_hidden)}, seed, 0.2f);
+        w.emit_tensors(32);
+        w.write_to(mmproj_path);
+    }
+
+    gpu::Paths paths{};
+    nc::VisionEncoder enc_res(mmproj_path, nc::VisionConfig{}, llm_hidden, facts, paths, stream,
+                              true);
+    nc::VisionEncoder enc_stream(mmproj_path, nc::VisionConfig{}, llm_hidden, facts, paths, stream,
+                                 false);
+    SEPPIA_TEST_CHECK(enc_res.is_resident());
+    SEPPIA_TEST_CHECK(!enc_stream.is_resident());
+
+    constexpr int k_img = 448;
+    std::vector<uint8_t> rgb(static_cast<std::size_t>(k_img) * k_img * 3u);
+    for (std::size_t i = 0; i < rgb.size(); ++i) {
+        rgb[i] = static_cast<uint8_t>((i * 53u + 19u) & 0xFFu);
+    }
+
+    const nc::EncodedVisionImage ref_out = enc_res.encode(rgb.data(), k_img, k_img);
+    const std::size_t elems =
+        static_cast<std::size_t>(ref_out.merged_h) * ref_out.merged_w * llm_hidden;
+    const auto ref_emb = download<uint16_t>(ref_out.patch_embeddings, elems);
+
+    for (int iter = 0; iter < 4; ++iter) {
+        const nc::EncodedVisionImage got_out = enc_stream.encode(rgb.data(), k_img, k_img);
+        SEPPIA_TEST_EQ(got_out.merged_h, ref_out.merged_h);
+        SEPPIA_TEST_EQ(got_out.merged_w, ref_out.merged_w);
+        const auto got_emb = download<uint16_t>(got_out.patch_embeddings, elems);
+        float max_diff = 0.0f;
+        std::size_t mismatches = 0;
+        for (std::size_t i = 0; i < elems; ++i) {
+            if (got_emb[i] != ref_emb[i]) {
+                ++mismatches;
+                max_diff = std::max(
+                    max_diff, std::fabs(seppia::bf16_to_f32(got_emb[i]) - seppia::bf16_to_f32(ref_emb[i])));
+            }
+        }
+        if (mismatches > 0) {
+            std::fprintf(stderr,
+                         "nemochonk streaming race iter=%d mismatches=%zu/%zu max_diff=%.6f\n",
+                         iter, mismatches, elems, max_diff);
+        }
+        SEPPIA_TEST_EQ(mismatches, std::size_t{0});
+    }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -318,5 +449,6 @@ int main(int argc, char** argv) {
         GpuContext gpu;
         test_pixtral_vision_kernels(fast_mode, gpu.stream.get());
         test_pixtral_vision_encoder_gguf_mmproj(gpu.facts, gpu.stream.get());
+        test_pixtral_vision_streaming_vs_resident_busy_stream(gpu.facts, gpu.stream.get());
     });
 }
