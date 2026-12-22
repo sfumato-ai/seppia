@@ -20,6 +20,7 @@
 #include "core/safetensors.h"
 #include "engine/options.h"
 #include "inkling2_chat_fixture.h"
+#include "nemochonk_chat_fixture.h"
 #include "qwen4_chat_fixture.h"
 #include "test_support.h"
 #include "text/grammar.h"
@@ -678,6 +679,75 @@ void test_cli_zdr_kv_disk_conflict_contract() {
     SEPPIA_TEST_CHECK(rejected);
 }
 
+void test_wave_r5_jinja_dict_step_cap_and_nemochonk_linear() {
+    {
+        text::JinjaTemplate t1("{{ dict() | tojson }}");
+        SEPPIA_TEST_EQ(t1.render(OrderedJson::object()), std::string("{}"));
+
+        text::JinjaTemplate t2("{{ dict(a=1, b='hi') | tojson }}");
+        SEPPIA_TEST_EQ(OrderedJson::parse(t2.render(OrderedJson::object())),
+                       OrderedJson({{"a", 1}, {"b", "hi"}}));
+
+        text::JinjaTemplate t3("{{ dict(base, b=9, c=3) | tojson }}");
+        SEPPIA_TEST_EQ(
+            OrderedJson::parse(t3.render(OrderedJson{{"base", {{"a", 1}, {"b", 2}}}})),
+            OrderedJson({{"a", 1}, {"b", 9}, {"c", 3}}));
+
+        text::JinjaTemplate t4("{{ dict(pairs, z=2) | tojson }}");
+        SEPPIA_TEST_EQ(
+            OrderedJson::parse(t4.render(
+                OrderedJson{{"pairs", OrderedJson::array({OrderedJson::array({"k", "v"})})}})),
+            OrderedJson({{"k", "v"}, {"z", 2}}));
+
+        text::JinjaTemplate t_bad("{{ dict(a, b) }}");
+        SEPPIA_TEST_THROWS((void)t_bad.render(OrderedJson{{"a", OrderedJson::object()},
+                                                          {"b", OrderedJson::object()}}),
+                           text::TemplateError);
+    }
+
+    {
+        const text::ChatFormat nemo = test::make_nemochonk_chat_format();
+        const std::string body(131072, 'x');
+        const OrderedJson msgs = OrderedJson::array({
+            {{"role", "user"}, {"content", "go"}},
+            {{"role", "assistant"}, {"content", body + std::string(1024, ' ')}},
+            {{"role", "user"}, {"content", "next"}},
+        });
+        text::JinjaTemplate tmpl(std::string(nemo.dialect().fallback_template));
+        const OrderedJson ctx{
+            {"bos_token", "<s>"},
+            {"eos_token", "</s>"},
+            {"messages", msgs},
+            {"tools", OrderedJson::array()},
+            {"add_generation_prompt", true},
+        };
+        const auto t0 = std::chrono::steady_clock::now();
+        const std::string rendered = tmpl.render(ctx);
+        const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                            std::chrono::steady_clock::now() - t0)
+                            .count();
+        SEPPIA_TEST_CHECK(rendered.find(body + "</s>") != std::string::npos);
+        SEPPIA_TEST_CHECK(rendered.find(body + " ") == std::string::npos);
+        SEPPIA_TEST_CHECK(ms < 50);
+
+        const text::RenderedPrompt r = nemo.render(msgs, OrderedJson::array(), text::ChatOptions{});
+        SEPPIA_TEST_CHECK(r.text.find(body) != std::string::npos);
+        SEPPIA_TEST_CHECK(r.text.find(body + " ") == std::string::npos);
+    }
+
+    {
+        text::JinjaTemplate dos(
+            "{% for i in range(2000) %}{% for j in range(1000) %}x{% endfor %}{% endfor %}");
+        bool threw = false;
+        try {
+            (void)dos.render(OrderedJson::object());
+        } catch (const text::TemplateError& e) {
+            threw = std::string_view(e.what()).find("step limit") != std::string_view::npos;
+        }
+        SEPPIA_TEST_CHECK(threw);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -689,5 +759,6 @@ int main() {
         test_corrupt_checkpoint_header_raii_unwind();
         test_chat_xgrammar_and_unicode_64bit_offsets();
         test_cli_zdr_kv_disk_conflict_contract();
+        test_wave_r5_jinja_dict_step_cap_and_nemochonk_linear();
     });
 }

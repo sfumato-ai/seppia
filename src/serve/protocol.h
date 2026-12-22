@@ -44,7 +44,7 @@ class SseWriter {
                         int cached_tokens = 0, int reasoning_tokens = 0,
                         const std::optional<GenerateStats>& timings = std::nullopt,
                         int cache_created_tokens = 0) = 0;
-    virtual void fail(std::string_view message, int output_tokens) = 0;
+    virtual void fail(std::string_view message, int output_tokens, int status = 500) = 0;
 };
 
 const std::string* str_at(const Json& obj, const char* key);

@@ -79,26 +79,29 @@ class JsonToolParser {
                    bool close_on_complete_object);
 
     ToolParseResult feed(std::string_view chunk, const ToolSink& sink);
-    bool flush(const ToolSink& sink);
+    bool flush(const ToolSink& sink, bool is_truncated = false);
     void reset();
     bool in_json_string() const noexcept { return json_str_.is_in_string; }
 
   private:
     void consume_payload(std::string_view payload, const ToolSink& sink);
-    void flush_pending_args(const ToolSink& sink);
+    void stream_args_object(std::string_view chunk, const ToolSink& sink);
 
     std::string fallback_name_;
     std::string_view close_tag_;
     bool close_on_complete_object_ = false;
     int call_index_ = -1;
     std::string prefix_buf_;
-    std::string pending_args_;
     std::string close_hold_;
     JsonStringTracker json_str_{};
     JsonStringTracker close_scan_str_{};
+    JsonStringTracker args_str_{};
     bool is_prefix_matched_ = false;
+    bool defer_to_full_parse_ = false;
+    bool args_object_closed_ = false;
     bool has_open_brace_ = false;
     int brace_depth_ = 0;
+    int args_brace_depth_ = 0;
 };
 
 class TagToolParser {
@@ -107,7 +110,7 @@ class TagToolParser {
                   bool close_on_non_tag_after_invoke);
 
     ToolParseResult feed(std::string_view chunk, const ToolSink& sink);
-    bool flush(const ToolSink& sink);
+    bool flush(const ToolSink& sink, bool is_truncated = false);
     void reset();
     bool in_json_string() const noexcept {
         return phase_ == Phase::raw && is_raw_json_ && raw_json_str_.is_in_string;
@@ -183,7 +186,7 @@ class TokenToolParser {
 
     ToolParseResult feed(std::string_view chunk, const ToolSink& sink);
     void feed_control(ToolControlToken token);
-    bool flush(const ToolSink& sink);
+    bool flush(const ToolSink& sink, bool is_truncated = false);
     void reset();
     bool in_json_string() const noexcept {
         return phase_ == Phase::args && json_str_.is_in_string;
@@ -192,7 +195,7 @@ class TokenToolParser {
   private:
     enum class Phase : uint8_t { name, call_id, args, between_calls };
 
-    bool commit_call(const ToolSink& sink, bool& hit_limit);
+    bool commit_call(const ToolSink& sink, bool& hit_limit, bool is_truncated = false);
     void emit_fallback(const ToolSink& sink);
 
     Phase phase_ = Phase::name;

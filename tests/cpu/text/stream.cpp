@@ -1,7 +1,11 @@
 #include "text/chat.h"
 #include "text/tokenizer.h"
 #include "text/unicode.h"
+#include "models/deepseek/prompt.h"
+#include "models/muse_glimmer/prompt.h"
+#include "models/nemochonk/prompt.h"
 #include "inkling2_chat_fixture.h"
+#include "nemochonk_chat_fixture.h"
 #include "qwen4_chat_fixture.h"
 #include "test_support.h"
 
@@ -420,7 +424,7 @@ void test_qwen_parallel_tool_calls(const ChatFormat& fmt) {
         SEPPIA_TEST_EQ(run.result.tool_calls[1].id, "call_1");
         SEPPIA_TEST_EQ(run.result.tool_calls[1].name, "bash");
         SEPPIA_TEST_EQ(run.result.tool_calls[1].arguments,
-                       R"({"command":"ls -la","background":true,"args":["-l","x"],"env":{"A":"1"},"label":"null"})");
+                       R"({"command":"ls -la","background":true,"args":["-l","x"],"env":{"A":"1"},"label":null})");
         SEPPIA_TEST_EQ(*run.result.finish_reason, "tool_calls");
     }
     const QwenRun untyped = run_qwen(fmt, special_ids(fmt, body + "<|im_end|>"), false);
@@ -494,7 +498,16 @@ void test_qwen_fallbacks(const ChatFormat& fmt) {
         (void)p.finish();
         SEPPIA_TEST_EQ(*p.finish_reason(), "length");
         SEPPIA_TEST_EQ(p.result().tool_calls.size(), std::size_t{1});
-        SEPPIA_TEST_EQ(p.result().tool_calls[0].arguments, R"({"filePath":"/tmp/a"})");
+        SEPPIA_TEST_EQ(p.result().tool_calls[0].arguments, R"({"filePath":"/tmp/a)");
+
+        StreamParser p_eos = fmt.parser(qwen_prefill(fmt, false), opts);
+        for (const int32_t id : literal_ids(fmt, "<tool_call>\n<function=read>\n<parameter=filePath>\n/tmp/a")) {
+            p_eos.feed(id);
+        }
+        (void)p_eos.finish();
+        SEPPIA_TEST_EQ(*p_eos.finish_reason(), "tool_calls");
+        SEPPIA_TEST_EQ(p_eos.result().tool_calls.size(), std::size_t{1});
+        SEPPIA_TEST_EQ(p_eos.result().tool_calls[0].arguments, R"({"filePath":"/tmp/a"})");
     }
     {
         const QwenRun run = run_qwen(fmt, literal_ids(fmt, "<tool_call>\nnot a call\n</tool_call>"), false);
@@ -931,6 +944,190 @@ void test_passthrough_inline_enable_thinking_and_effort_none() {
     }
 }
 
+void test_wave_r5_stream_driver_and_utf8(const ChatFormat& qwen, const ChatFormat& ink) {
+    const ChatFormat nemo = seppia::test::make_nemochonk_chat_format();
+    const auto& ds_d = seppia::models::deepseek::chat_dialect();
+    const std::array<std::string_view, 5> ds_specials = {
+        "<｜begin▁of▁sentence｜>", "<｜end▁of▁sentence｜>", "<think>", "</think>", "<｜image｜>",
+    };
+    const ChatFormat ds = seppia::test::make_chat_format(ds_specials, ds_d.fallback_template, ds_d);
+    const auto& mg_d = seppia::models::muse_glimmer::chat_dialect();
+    const std::array<std::string_view, 5> mg_specials = {
+        "<|start|>", "<|eom|>", "<|eot|>", "<|end_of_text|>", "<|message|>",
+    };
+    const ChatFormat mg =
+        seppia::test::make_chat_format(mg_specials, "{{ messages[0].content }}", mg_d);
+
+    for (const bool parallel : {true, false}) {
+        {
+            StreamOptions opts;
+            opts.tools = qwen_tools();
+            opts.parallel_tool_calls = parallel;
+            StreamParser p = qwen.parser(qwen_prefill(qwen, false), opts);
+            for (const int32_t id :
+                 qwen.tokenizer().encode("<tool_call>\n<function=read>\n<parameter=filePath>\n/a", true)) {
+                (void)p.feed(id);
+            }
+            (void)p.finish();
+            const Completion r = p.result();
+            SEPPIA_TEST_EQ(*r.finish_reason, "length");
+            SEPPIA_TEST_EQ(r.tool_calls.size(), std::size_t{1});
+            SEPPIA_TEST_CHECK(!OJson::accept(r.tool_calls[0].arguments));
+        }
+        {
+            StreamOptions opts;
+            opts.parallel_tool_calls = parallel;
+            StreamParser p = ink.parser({}, opts);
+            for (const int32_t id : ink.tokenizer().encode(
+                     "<|message_model|>read<|content_invoke_tool_json|>{\"name\":\"read\",\"args\":{\"path\":\"/a",
+                     true)) {
+                (void)p.feed(id);
+            }
+            (void)p.finish();
+            const Completion r = p.result();
+            SEPPIA_TEST_EQ(*r.finish_reason, "length");
+            SEPPIA_TEST_EQ(r.tool_calls.size(), std::size_t{1});
+            SEPPIA_TEST_CHECK(!OJson::accept(r.tool_calls[0].arguments));
+        }
+        {
+            StreamOptions opts;
+            opts.parallel_tool_calls = parallel;
+            StreamParser p = nemo.parser({}, opts);
+            for (const int32_t id :
+                 nemo.tokenizer().encode("[TOOL_CALLS]read[ARGS]{\"path\":\"/a", true)) {
+                (void)p.feed(id);
+            }
+            (void)p.finish();
+            const Completion r = p.result();
+            SEPPIA_TEST_EQ(*r.finish_reason, "length");
+            SEPPIA_TEST_EQ(r.tool_calls.size(), std::size_t{1});
+            SEPPIA_TEST_CHECK(!OJson::accept(r.tool_calls[0].arguments));
+        }
+    }
+
+    {
+        struct NoToolCase {
+            const ChatFormat* fmt;
+            std::vector<int32_t> prefill;
+            std::string seq;
+            std::string expected_text;
+        };
+        const std::vector<NoToolCase> cases = {
+            {&qwen,
+             qwen_prefill(qwen, false),
+             "<tool_call>\n<function=read>\n<parameter=filePath>\n/a\n</parameter>\n</function>\n</tool_call><|im_end|>",
+             "<tool_call>\n<function=read>\n<parameter=filePath>\n/a\n</parameter>\n</function>\n</tool_call>"},
+            {&ds,
+             ds.no_thinking_prefill(),
+             "<｜DSML｜function_calls><｜DSML｜invoke name=\"read\"></｜DSML｜invoke></｜DSML｜function_calls><｜end▁of▁sentence｜>",
+             "<｜DSML｜function_calls><｜DSML｜invoke name=\"read\"></｜DSML｜invoke></｜DSML｜function_calls>"},
+            {&nemo,
+             {},
+             "[TOOL_CALLS]read[ARGS]{}</s>",
+             "[TOOL_CALLS]read[ARGS]{}"},
+        };
+        for (const NoToolCase& tc : cases) {
+            StreamOptions opts;
+            opts.parse_tool_calls = false;
+            StreamParser p = tc.fmt->parser(tc.prefill, opts);
+            for (const int32_t id : tc.fmt->tokenizer().encode(tc.seq, true)) (void)p.feed(id);
+            (void)p.finish();
+            const Completion r = p.result();
+            SEPPIA_TEST_CHECK(r.tool_calls.empty());
+            SEPPIA_TEST_EQ(r.content, tc.expected_text);
+            SEPPIA_TEST_EQ(*r.finish_reason, "stop");
+        }
+    }
+
+    {
+        StreamOptions opts;
+        opts.tools = qwen_tools();
+        opts.parse_tool_calls = true;
+        const std::string md_only =
+            "Wrap calls in `<tool_call>` and `</tool_call>` or ``<tool_call><function=read></function></tool_call>``.\n"
+            "```xml\n<tool_call>\n<function=read>\n<parameter=filePath>\n/fake\n</parameter>\n</function>\n</tool_call>\n```";
+        StreamParser p = qwen.parser(qwen_prefill(qwen, false), opts);
+        for (const int32_t id : qwen.tokenizer().encode(md_only + "<|im_end|>", true)) {
+            (void)p.feed(id);
+        }
+        (void)p.finish();
+        const Completion r = p.result();
+        SEPPIA_TEST_CHECK(r.tool_calls.empty());
+        SEPPIA_TEST_EQ(r.content, md_only);
+        SEPPIA_TEST_EQ(*r.finish_reason, "stop");
+
+        StreamParser p2 = qwen.parser(qwen_prefill(qwen, false), opts);
+        const std::string md_then_call =
+            "```xml\n<tool_call>\n<function=read>\n</function>\n</tool_call>\n```\n"
+            "<tool_call>\n<function=read>\n<parameter=filePath>\n/real\n</parameter>\n</function>\n</tool_call><|im_end|>";
+        for (const int32_t id : qwen.tokenizer().encode(md_then_call, true)) (void)p2.feed(id);
+        (void)p2.finish();
+        const Completion r2 = p2.result();
+        SEPPIA_TEST_EQ(r2.tool_calls.size(), std::size_t{1});
+        SEPPIA_TEST_EQ(r2.tool_calls[0].name, "read");
+        SEPPIA_TEST_EQ(r2.tool_calls[0].arguments, R"({"filePath":"/real"})");
+        SEPPIA_TEST_CHECK(r2.content.find("<tool_call>") != std::string::npos);
+        SEPPIA_TEST_EQ(*r2.finish_reason, "tool_calls");
+
+        StreamParser p_mg = mg.parser({}, opts);
+        const std::string mg_md =
+            "to=user<|message|>Show `<atem:function_calls>` and ```\n<atem:function_calls><atem:invoke name=\"read\"></atem:invoke></atem:function_calls>\n```<|eom|>"
+            "to=tools<|message|><atem:function_calls><atem:invoke name=\"read\"><atem:parameter name=\"filePath\">/mg</atem:parameter></atem:invoke></atem:function_calls><|eom|><|eot|>";
+        for (const int32_t id : mg.tokenizer().encode(mg_md, true)) (void)p_mg.feed(id);
+        (void)p_mg.finish();
+        const Completion r_mg = p_mg.result();
+        SEPPIA_TEST_EQ(r_mg.tool_calls.size(), std::size_t{1});
+        SEPPIA_TEST_EQ(r_mg.tool_calls[0].name, "read");
+        SEPPIA_TEST_CHECK(r_mg.content.find("<atem:function_calls>") != std::string::npos);
+        SEPPIA_TEST_EQ(*r_mg.finish_reason, "tool_calls");
+    }
+
+    {
+        StreamOptions opts;
+        opts.raw_passthrough = true;
+        opts.stop = {"HALT"};
+        StreamParser p = qwen.parser({}, opts);
+        const std::string raw = "  \n<think>keep</think><tool_call>raw</tool_call>  HALTignored";
+        for (const int32_t id : qwen.tokenizer().encode(raw, true)) {
+            (void)p.feed(id);
+            if (p.finished()) break;
+        }
+        (void)p.finish();
+        const Completion r = p.result();
+        SEPPIA_TEST_EQ(r.content, "  \n<think>keep</think><tool_call>raw</tool_call>  ");
+        SEPPIA_TEST_CHECK(r.reasoning_content.empty());
+        SEPPIA_TEST_CHECK(r.tool_calls.empty());
+        SEPPIA_TEST_EQ(*r.finish_reason, "stop");
+    }
+
+    {
+        StreamParser p = qwen.parser(qwen_prefill(qwen, false));
+        const std::array<int32_t, 3> fffd_bytes = {0xEF, 0xBF, 0xBD};
+        SEPPIA_TEST_CHECK(p.feed(fffd_bytes[0]).empty());
+        SEPPIA_TEST_EQ(p.pending_utf8_bytes(), std::size_t{1});
+        SEPPIA_TEST_CHECK(p.feed(fffd_bytes[1]).empty());
+        SEPPIA_TEST_EQ(p.pending_utf8_bytes(), std::size_t{2});
+        const auto d_fffd = p.feed(fffd_bytes[2]);
+        SEPPIA_TEST_EQ(p.pending_utf8_bytes(), std::size_t{0});
+        SEPPIA_TEST_CHECK(!d_fffd.empty());
+        SEPPIA_TEST_EQ(d_fffd[0].content, "\xEF\xBF\xBD");
+
+        StreamOptions stop_opts;
+        stop_opts.stop = {"\xE5\x81\x9C\xE6\xAD\xA2"};
+        StreamParser p_stop = qwen.parser(qwen_prefill(qwen, false), stop_opts);
+        const std::string utf8_stream =
+            "ok\xE5\x81\x9C\xE5\xA5\xBD\xE5\x81\x9C\xE6\xAD\xA2trailing";
+        for (const int32_t id : raw_bytes_to_ids(utf8_stream)) {
+            (void)p_stop.feed(id);
+            if (p_stop.finished()) break;
+        }
+        (void)p_stop.finish();
+        const Completion r_stop = p_stop.result();
+        SEPPIA_TEST_EQ(r_stop.content, "ok\xE5\x81\x9C\xE5\xA5\xBD");
+        SEPPIA_TEST_EQ(*r_stop.finish_reason, "stop");
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -956,5 +1153,6 @@ int main() {
         test_turn_boundary_gen_prompt(qwen, fmt);
         test_custom_chat_dialect();
         test_passthrough_inline_enable_thinking_and_effort_none();
+        test_wave_r5_stream_driver_and_utf8(qwen, fmt);
     });
 }

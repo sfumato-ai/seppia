@@ -118,7 +118,7 @@ void HeaderFramer::on_tool_closed() {
     }
 }
 
-void HeaderFramer::close_body(const FrameSink& sink) {
+void HeaderFramer::close_body(const FrameSink& sink, bool is_truncated) {
     if (state_ != State::body) {
         if (state_ == State::header) {
             state_ = State::outside;
@@ -132,7 +132,7 @@ void HeaderFramer::close_body(const FrameSink& sink) {
         sink.drain_pending_text();
     }
     if (sink.is_stopped()) return;
-    if (body_kind_ == BodyKind::tool) sink.on_tool_end();
+    if (body_kind_ == BodyKind::tool) sink.on_tool_end(is_truncated);
     sink.on_body_end();
     state_ = State::outside;
     body_kind_ = BodyKind::none;
@@ -159,16 +159,28 @@ void HeaderFramer::feed_token(int32_t token, const FrameSink& sink) {
                 body_kind_ = BodyKind::content;
                 break;
             case ContentTokenKind::tool_json:
-                body_kind_ = BodyKind::tool;
-                sink.on_tool_begin(ToolFraming::structured_channel, uni::py_strip(header_));
+                if (!sink.parse_tool_calls()) {
+                    body_kind_ = BodyKind::content;
+                } else {
+                    body_kind_ = BodyKind::tool;
+                    sink.on_tool_begin(ToolFraming::structured_channel, uni::py_strip(header_));
+                }
                 break;
             case ContentTokenKind::tool_tag:
-                body_kind_ = BodyKind::tool;
-                sink.on_tool_begin(ToolFraming::inline_xml, uni::py_strip(header_));
+                if (!sink.parse_tool_calls()) {
+                    body_kind_ = BodyKind::content;
+                } else {
+                    body_kind_ = BodyKind::tool;
+                    sink.on_tool_begin(ToolFraming::inline_xml, uni::py_strip(header_));
+                }
                 break;
             case ContentTokenKind::tool_token:
-                body_kind_ = BodyKind::tool;
-                sink.on_tool_begin(ToolFraming::control_token_json, uni::py_strip(header_));
+                if (!sink.parse_tool_calls()) {
+                    body_kind_ = BodyKind::content;
+                } else {
+                    body_kind_ = BodyKind::tool;
+                    sink.on_tool_begin(ToolFraming::control_token_json, uni::py_strip(header_));
+                }
                 break;
         }
         return;
@@ -206,11 +218,14 @@ void HeaderFramer::feed(std::string_view chunk, const FrameSink& sink) {
     }
 }
 
-void HeaderFramer::flush(const FrameSink& sink) { close_body(sink); }
+void HeaderFramer::flush(const FrameSink& sink, bool is_truncated) {
+    close_body(sink, is_truncated);
+}
 
 void TagFramer::on_tool_closed() {
     body_kind_ = BodyKind::content;
     think_bt_.reset();
+    content_bt_.reset();
     tool_tag_buf_.clear();
     probe_.reset();
 }
@@ -308,7 +323,7 @@ void TagFramer::flush_probe(const FrameSink& sink) {
     }
     if (probe_->origin == ProbeOrigin::tool_close) {
         probe_.reset();
-        close_body(sink);
+        close_body(sink, false);
         return;
     }
     release_probe(sink);
@@ -382,10 +397,11 @@ void TagFramer::flush_tool_tag_buf(const FrameSink& sink) {
     if (tool_tag_buf_.empty()) return;
     const std::string held = std::move(tool_tag_buf_);
     tool_tag_buf_.clear();
+    content_bt_.advance(held);
     sink.on_content(held);
 }
 
-void TagFramer::close_body(const FrameSink& sink) {
+void TagFramer::close_body(const FrameSink& sink, bool is_truncated) {
     const std::string tail = sink.detok_flush();
     if (!tail.empty()) {
         feed(tail, sink);
@@ -396,52 +412,104 @@ void TagFramer::close_body(const FrameSink& sink) {
         flush_tool_tag_buf(sink);
         if (sink.is_stopped()) return;
     } else if (body_kind_ == BodyKind::tool) {
-        sink.on_tool_end();
+        sink.on_tool_end(is_truncated);
     }
     sink.on_body_end();
     body_kind_ = BodyKind::content;
     think_bt_.reset();
+    content_bt_.reset();
 }
 
 void TagFramer::route_content(std::string_view chunk, const FrameSink& sink) {
     const FormatData& fmt = *fmt_;
     const ToolFraming tool_framing = fmt.effective_tool_framing();
-    if (tool_framing == ToolFraming::control_token_json || fmt.dialect.tool_open.empty()) {
+    if (!sink.parse_tool_calls() || tool_framing == ToolFraming::control_token_json ||
+        fmt.dialect.tool_open.empty()) {
+        content_bt_.advance(chunk);
         sink.on_content(chunk);
         return;
     }
     const std::string_view tool_open = fmt.tool_open_tag();
     tool_tag_buf_.append(chunk);
-    const std::size_t hit = tool_tag_buf_.find(tool_open);
-    if (hit == std::string::npos) {
-        const std::size_t safe =
-            tool_tag_buf_.size() - partial_tag_suffix(tool_tag_buf_, tool_open);
-        if (safe == 0) return;
-        const std::string head = tool_tag_buf_.substr(0, safe);
-        tool_tag_buf_.erase(0, safe);
-        sink.on_content(head);
+    while (!tool_tag_buf_.empty() && !sink.is_stopped()) {
+        const std::size_t hit = tool_tag_buf_.find(tool_open);
+        if (hit == std::string::npos) {
+            const std::size_t safe =
+                tool_tag_buf_.size() - partial_tag_suffix(tool_tag_buf_, tool_open);
+            if (safe == 0) return;
+            const std::string head = tool_tag_buf_.substr(0, safe);
+            tool_tag_buf_.erase(0, safe);
+            content_bt_.advance(head);
+            sink.on_content(head);
+            return;
+        }
+        const std::string head = tool_tag_buf_.substr(0, hit);
+        if (!head.empty()) {
+            content_bt_.advance(head);
+            sink.on_content(head);
+            if (sink.is_stopped()) {
+                tool_tag_buf_.clear();
+                return;
+            }
+        }
+        if (content_bt_.in_code_span_before_non_tick()) {
+            content_bt_.advance(tool_open);
+            sink.on_content(tool_open);
+            tool_tag_buf_.erase(0, hit + tool_open.size());
+            continue;
+        }
+        const std::string rest = tool_tag_buf_.substr(hit + tool_open.size());
+        tool_tag_buf_.clear();
+        sink.on_body_end();
+        if (sink.is_stopped()) return;
+        body_kind_ = BodyKind::tool;
+        content_bt_.reset();
+        sink.on_tool_begin(tool_framing);
+        if (!rest.empty()) sink.on_tool_chunk(rest);
         return;
     }
-    const std::string head = tool_tag_buf_.substr(0, hit);
-    const std::string rest = tool_tag_buf_.substr(hit + tool_open.size());
-    tool_tag_buf_.clear();
-    if (!head.empty()) sink.on_content(head);
-    if (sink.is_stopped()) return;
-    sink.on_body_end();
-    if (sink.is_stopped()) return;
-    body_kind_ = BodyKind::tool;
-    sink.on_tool_begin(tool_framing);
-    if (!rest.empty()) sink.on_tool_chunk(rest);
 }
 
 void TagFramer::feed_token(int32_t token, const FrameSink& sink) {
     const FormatData& fmt = *fmt_;
     if (const auto it = fmt.content_kind.find(token); it != fmt.content_kind.end()) {
+        const bool is_tool_marker =
+            (fmt.tool_open_id >= 0 && token == fmt.tool_open_id) ||
+            (fmt.tool_close_id >= 0 && token == fmt.tool_close_id) ||
+            it->second == ContentTokenKind::tool_json || it->second == ContentTokenKind::tool_tag ||
+            it->second == ContentTokenKind::tool_token;
+        if (is_tool_marker && !sink.parse_tool_calls()) {
+            if (body_kind_ == BodyKind::thinking || sink.is_in_think_tag()) {
+                sink.adjust_reasoning_tokens(1);
+            }
+            const std::string decoded = sink.detok_push(token);
+            if (!decoded.empty()) feed(decoded, sink);
+            return;
+        }
+        if (is_tool_marker && body_kind_ == BodyKind::content) {
+            const std::string tail = sink.detok_flush();
+            if (!tail.empty()) {
+                feed(tail, sink);
+                sink.drain_pending_text();
+                if (sink.is_stopped()) return;
+            }
+            flush_tool_tag_buf(sink);
+            if (sink.is_stopped()) return;
+            if (content_bt_.in_code_span_before_non_tick()) {
+                const std::string decoded = sink.detok_push(token);
+                if (!decoded.empty()) {
+                    content_bt_.advance(decoded);
+                    sink.on_content(decoded);
+                }
+                return;
+            }
+        }
         const bool is_inline_xml = fmt.effective_tool_framing() == ToolFraming::inline_xml;
         const bool has_tag_tools = is_inline_xml && fmt.dialect.tag_tools.active();
         const bool probe_from_thinking = body_kind_ == BodyKind::thinking &&
-                                         token == fmt.tool_open_id && sink.has_tools() &&
-                                         has_tag_tools;
+                                         token == fmt.tool_open_id && sink.parse_tool_calls() &&
+                                         sink.has_tools() && has_tag_tools &&
+                                         !think_bt_.in_code_span_before_non_tick();
         const bool probe_from_tool_open =
             body_kind_ == BodyKind::tool && token == fmt.tool_open_id && has_tag_tools;
         const bool probe_from_tool_close = body_kind_ == BodyKind::tool &&
@@ -544,6 +612,18 @@ void TagFramer::feed_token(int32_t token, const FrameSink& sink) {
         }
         return;
     }
+    const bool is_tool_sep = (fmt.tool_args_id >= 0 && token == fmt.tool_args_id) ||
+                             (fmt.tool_call_id_id >= 0 && token == fmt.tool_call_id_id);
+    if (is_tool_sep &&
+        (!sink.parse_tool_calls() ||
+         (body_kind_ == BodyKind::content && content_bt_.in_code_span_before_non_tick()))) {
+        if (body_kind_ == BodyKind::thinking || sink.is_in_think_tag()) {
+            sink.adjust_reasoning_tokens(1);
+        }
+        const std::string decoded = sink.detok_push(token);
+        if (!decoded.empty()) feed(decoded, sink);
+        return;
+    }
     if (fmt.tokenizer.is_special(token)) {
         if (fmt.turn_close_id >= 0 && token == fmt.turn_close_id) close_body(sink);
         return;
@@ -567,9 +647,9 @@ void TagFramer::feed(std::string_view chunk, const FrameSink& sink) {
     }
 }
 
-void TagFramer::flush(const FrameSink& sink) {
+void TagFramer::flush(const FrameSink& sink, bool is_truncated) {
     if (probe_.has_value()) flush_probe(sink);
-    close_body(sink);
+    close_body(sink, is_truncated);
 }
 
 RecipientFramer::RecipientFramer(const FormatData& fmt) noexcept
@@ -595,6 +675,7 @@ void RecipientFramer::on_tool_closed() {
     is_after_word_char_ = false;
     clear_candidate();
     inter_turn_whitespace_.clear();
+    content_bt_.reset();
 }
 
 void RecipientFramer::update_word_boundary(std::string_view emitted) noexcept {
@@ -613,6 +694,7 @@ void RecipientFramer::emit_literal(std::string_view chunk, const FrameSink& sink
     if (state_ == State::body_reasoning) {
         sink.on_reasoning(chunk);
     } else {
+        content_bt_.advance(chunk);
         sink.on_content(chunk);
     }
 }
@@ -633,12 +715,15 @@ void RecipientFramer::commit_header(const FrameSink& sink) {
         if (sink.is_stopped()) return;
     }
     is_after_word_char_ = false;
+    content_bt_.reset();
     const ChatDialect& d = fmt_->dialect;
     if (!d.text_channel.empty() && recipient == d.text_channel) {
         state_ = State::body_content;
     } else if ((!d.thinking_channel.empty() && recipient == d.thinking_channel) ||
                (!d.thinking_channel_alt.empty() && recipient == d.thinking_channel_alt)) {
         state_ = State::body_reasoning;
+    } else if (!sink.parse_tool_calls()) {
+        state_ = State::body_content;
     } else {
         state_ = State::body_tool;
         sink.on_tool_begin(fmt_->effective_tool_framing(), recipient);
@@ -867,7 +952,10 @@ void RecipientFramer::scan_bytes(std::string_view input, const FrameSink& sink) 
         const std::string_view piece(piece_buf, cp_len);
 
         if (header_phase_ == HeaderPhase::idle) {
-            if (try_start_candidate(piece, sink)) continue;
+            if (!(state_ == State::body_content && content_bt_.in_code_span_before_non_tick()) &&
+                try_start_candidate(piece, sink)) {
+                continue;
+            }
             if (state_ == State::after_tool) {
                 flush_inter_turn_whitespace(sink);
                 state_ = State::body_content;
@@ -888,7 +976,7 @@ void RecipientFramer::scan_bytes(std::string_view input, const FrameSink& sink) 
     }
 }
 
-void RecipientFramer::close_turn(const FrameSink& sink) {
+void RecipientFramer::close_turn(const FrameSink& sink, bool is_truncated) {
     const std::string tail = sink.detok_flush();
     if (!tail.empty()) {
         feed(tail, sink);
@@ -896,7 +984,7 @@ void RecipientFramer::close_turn(const FrameSink& sink) {
     }
     if (sink.is_stopped()) return;
     if (state_ == State::body_tool) {
-        sink.on_tool_end();
+        sink.on_tool_end(is_truncated);
         if (sink.is_stopped()) return;
     }
     if (!candidate_buf_.empty()) {
@@ -917,6 +1005,7 @@ void RecipientFramer::close_turn(const FrameSink& sink) {
     is_after_word_char_ = false;
     clear_candidate();
     inter_turn_whitespace_.clear();
+    content_bt_.reset();
 }
 
 void RecipientFramer::feed_token(int32_t token, const FrameSink& sink) {
@@ -1000,7 +1089,7 @@ void RecipientFramer::feed(std::string_view chunk, const FrameSink& sink) {
     scan_bytes(chunk, sink);
 }
 
-void RecipientFramer::flush(const FrameSink& sink) {
+void RecipientFramer::flush(const FrameSink& sink, bool is_truncated) {
     const std::string tail = sink.detok_flush();
     if (!tail.empty()) {
         feed(tail, sink);
@@ -1008,7 +1097,7 @@ void RecipientFramer::flush(const FrameSink& sink) {
     }
     if (sink.is_stopped()) return;
     if (state_ == State::body_tool) {
-        sink.on_tool_end();
+        sink.on_tool_end(is_truncated);
     } else if (!candidate_buf_.empty()) {
         const std::string leftover = std::move(candidate_buf_);
         clear_candidate();
@@ -1022,6 +1111,7 @@ void RecipientFramer::flush(const FrameSink& sink) {
     }
     clear_candidate();
     inter_turn_whitespace_.clear();
+    content_bt_.reset();
     if (!sink.is_stopped()) sink.on_body_end();
 }
 

@@ -63,8 +63,8 @@ class OpenAiSseWriter final : public SseWriter {
         sink_.write(sse_frame("[DONE]"));
     }
 
-    void fail(std::string_view message, int) override {
-        sink_.write(sse_frame(dump(error_body(500, message))));
+    void fail(std::string_view message, int, int status) override {
+        sink_.write(sse_frame(dump(error_body(status, message))));
         sink_.write(sse_frame("[DONE]"));
     }
 
@@ -132,8 +132,8 @@ class LegacyCompletionsSseWriter final : public SseWriter {
         sink_.write(sse_frame("[DONE]"));
     }
 
-    void fail(std::string_view message, int) override {
-        sink_.write(sse_frame(dump(error_body(500, message))));
+    void fail(std::string_view message, int, int status) override {
+        sink_.write(sse_frame(dump(error_body(status, message))));
         sink_.write(sse_frame("[DONE]"));
     }
 
@@ -452,24 +452,41 @@ std::string normalize_default_effort(std::string_view raw) {
         "': expected none, off, minimal, low, medium, high, xhigh, or max");
 }
 
+namespace {
+
+int compute_answer_reserve(int max_new_tokens, int reserve_tokens, bool has_tools) noexcept {
+    if (max_new_tokens <= 1) return 0;
+    if (reserve_tokens > 0) {
+        if (max_new_tokens >= 8) {
+            constexpr int k_tool_min_reserve_tokens = 1024;
+            const int target_reserve =
+                has_tools ? std::max(reserve_tokens,
+                                     std::min(max_new_tokens / 3, k_tool_min_reserve_tokens))
+                          : reserve_tokens;
+            const int min_res = std::min(64, max_new_tokens / 2);
+            return std::min(
+                {target_reserve, max_new_tokens - 1, std::max(min_res, max_new_tokens / 3)});
+        }
+        return std::min(reserve_tokens, max_new_tokens - 1);
+    }
+    return 1;
+}
+
+}  // namespace
+
 int effective_thinking_budget(int max_new_tokens, std::optional<int> explicit_budget,
                               int reserve_tokens, bool has_tools,
                               int thinking_max_tokens) noexcept {
     if (max_new_tokens <= 0) return 0;
     if (explicit_budget.has_value()) {
-        return (*explicit_budget > 0 && *explicit_budget < max_new_tokens) ? *explicit_budget : 0;
+        if (*explicit_budget <= 0) return 0;
+        if (*explicit_budget < max_new_tokens) return *explicit_budget;
+        const int answer_reserve = compute_answer_reserve(max_new_tokens, reserve_tokens, has_tools);
+        return std::max(1, max_new_tokens - answer_reserve);
     }
     int budget = 0;
     if (reserve_tokens > 0 && max_new_tokens >= 8) {
-        constexpr int k_tool_min_reserve_tokens = 1024;
-        const int target_reserve =
-            has_tools ? std::max(reserve_tokens,
-                                 std::min(max_new_tokens / 3, k_tool_min_reserve_tokens))
-                      : reserve_tokens;
-        const int min_res = std::min(64, max_new_tokens / 2);
-        const int eff_reserve = std::min(
-            {target_reserve, max_new_tokens - 1, std::max(min_res, max_new_tokens / 3)});
-        budget = max_new_tokens - eff_reserve;
+        budget = max_new_tokens - compute_answer_reserve(max_new_tokens, reserve_tokens, has_tools);
     }
     if (thinking_max_tokens > 0 && thinking_max_tokens < max_new_tokens) {
         budget = budget > 0 ? std::min(budget, thinking_max_tokens) : thinking_max_tokens;

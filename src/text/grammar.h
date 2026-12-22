@@ -32,14 +32,22 @@ enum class ToolChoiceKind : uint8_t {
     none,
     required,
     named,
+    allowed_tools,
 };
 
 struct ToolChoice {
     ToolChoiceKind kind = ToolChoiceKind::auto_mode;
     std::string function_name;
+    std::vector<std::string> allowed_names;
+    bool require_tool = false;
+
+    bool forces_tool_call() const noexcept {
+        return kind == ToolChoiceKind::required || kind == ToolChoiceKind::named ||
+               (kind == ToolChoiceKind::allowed_tools && require_tool);
+    }
 
     bool is_constrained() const noexcept {
-        return kind == ToolChoiceKind::required || kind == ToolChoiceKind::named;
+        return forces_tool_call() || kind == ToolChoiceKind::allowed_tools;
     }
 };
 

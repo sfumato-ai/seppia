@@ -515,7 +515,8 @@ struct Server::Impl {
             if (route_allowed(req.path, false)) {
                 res.set_header("Allow", std::string(allowed_public_methods(req.path, false)));
             }
-            res.body = dump(error_body(405, "CORS preflight disabled"));
+            res.body = dump(
+                protocol_error_body(protocol_for_path(path), 405, "CORS preflight disabled"));
             return res;
         }
         res.status = 204;
@@ -720,7 +721,9 @@ struct Server::Impl {
             metrics.record_rejection(405, RejectReason::bad_request);
             hdrs.emplace_back("Allow", std::string(allowed_public_methods(p, !cors_origin.empty())));
             handle.send(make_json_response(
-                405, error_body(405, "method not allowed for " + req.path), std::move(hdrs)));
+                405,
+                protocol_error_body(protocol_for_path(p), 405, "method not allowed for " + req.path),
+                std::move(hdrs)));
             return;
         }
 

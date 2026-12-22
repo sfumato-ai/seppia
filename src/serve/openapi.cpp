@@ -136,9 +136,11 @@ Json make_inference_post_op(std::string_view op_id, std::string_view summary, st
         {"400", error_response("Invalid request", anthropic)},
         {"401", error_response("Missing or invalid API key", anthropic)},
         {"404", error_response("Model not found", anthropic)},
+        {"405", error_response("Method not allowed", anthropic)},
+        {"413", error_response("Payload too large", anthropic)},
         {"429", error_response("Rate limit exceeded", anthropic)},
+        {"503", error_response("Server busy or draining", anthropic)},
     };
-    if (sse) responses["503"] = error_response("Server busy or draining", anthropic);
     return Json{
         {"operationId", std::string(op_id)},
         {"summary", std::string(summary)},
@@ -235,13 +237,20 @@ void add_openai_schemas(Json& schemas) {
     schemas["ChatMessage"] = obj_schema(
         {{"role", str_enum({"developer", "system", "user", "assistant", "tool"})},
          {"content", {{"type", Json::array({"string", "array", "null"})}}},
+         {"name", prim("string")},
          {"reasoning_content", nullable("string")},
+         {"reasoning", nullable("string")},
+         {"thinking", nullable("string")},
          {"tool_calls", array_of(prim("object"))},
          {"tool_call_id", prim("string")}},
         {"role"});
+    const Json positive_num{{"type", "number"}, {"exclusiveMinimum", 0.0}};
+    const Json reasoning_effort_schema{{"type", Json::array({"string", "number"})}};
     schemas["ChatCompletionRequest"] = obj_schema(
         {{"model", prim("string")},
          {"messages", array_of(schema_ref("ChatMessage"))},
+         {"n", int_range(1, 1)},
+         {"best_of", int_range(1, 1)},
          {"max_tokens", int_min(1)},
          {"max_completion_tokens", int_min(1)},
          {"temperature", num_range(0.0, 2.0)},
@@ -250,7 +259,8 @@ void add_openai_schemas(Json& schemas) {
          {"min_p", num_range(0.0, 1.0)},
          {"presence_penalty", num_range(-2.0, 2.0)},
          {"frequency_penalty", num_range(-2.0, 2.0)},
-         {"repeat_penalty", {{"type", "number"}, {"exclusiveMinimum", 0.0}}},
+         {"repeat_penalty", positive_num},
+         {"repetition_penalty", positive_num},
          {"repeat_last_n", int_min(-1)},
          {"logit_bias", prim("object")},
          {"seed", prim("integer")},
@@ -261,11 +271,19 @@ void add_openai_schemas(Json& schemas) {
          {"tool_choice", tool_choice_schema},
          {"parallel_tool_calls", prim("boolean")},
          {"response_format", prim("object")},
+         {"modalities", array_of(str_enum({"text"}))},
+         {"store", prim("boolean")},
          {"logprobs", prim("boolean")},
          {"top_logprobs", int_range(0, 20)},
          {"enable_thinking", prim("boolean")},
          {"thinking_budget_tokens", int_min(1)},
-         {"reasoning_effort", prim("string")}},
+         {"reasoning_effort", reasoning_effort_schema},
+         {"chat_template_kwargs", prim("object")},
+         {"user", prim("string")},
+         {"metadata", prim("object")},
+         {"service_tier", prim("string")},
+         {"prompt_cache_key", prim("string")},
+         {"safety_identifier", prim("string")}},
         {"messages"});
     schemas["ChatCompletionResponse"] = obj_schema(
         {{"id", prim("string")},
@@ -278,11 +296,19 @@ void add_openai_schemas(Json& schemas) {
     schemas["CompletionRequest"] = obj_schema(
         {{"model", prim("string")},
          {"prompt", {{"type", Json::array({"string", "array"})}}},
+         {"n", int_range(1, 1)},
+         {"best_of", int_range(1, 1)},
          {"max_tokens", int_min(1)},
          {"temperature", num_range(0.0, 2.0)},
          {"top_p", top_p_schema},
          {"top_k", int_min(-1)},
          {"min_p", num_range(0.0, 1.0)},
+         {"presence_penalty", num_range(-2.0, 2.0)},
+         {"frequency_penalty", num_range(-2.0, 2.0)},
+         {"repeat_penalty", positive_num},
+         {"repetition_penalty", positive_num},
+         {"repeat_last_n", int_min(-1)},
+         {"logit_bias", prim("object")},
          {"stop", stop_schema},
          {"stream", prim("boolean")},
          {"stream_options", stream_options_schema},
@@ -306,11 +332,28 @@ void add_openai_schemas(Json& schemas) {
          {"max_output_tokens", int_min(1)},
          {"temperature", num_range(0.0, 2.0)},
          {"top_p", top_p_schema},
+         {"top_k", int_min(-1)},
+         {"min_p", num_range(0.0, 1.0)},
+         {"presence_penalty", num_range(-2.0, 2.0)},
+         {"frequency_penalty", num_range(-2.0, 2.0)},
+         {"repeat_penalty", positive_num},
+         {"repetition_penalty", positive_num},
+         {"repeat_last_n", int_min(-1)},
+         {"logit_bias", prim("object")},
+         {"seed", prim("integer")},
+         {"stop", stop_schema},
+         {"parallel_tool_calls", prim("boolean")},
          {"stream", prim("boolean")},
+         {"store", prim("boolean")},
          {"tools", array_of(prim("object"))},
          {"tool_choice", tool_choice_schema},
          {"reasoning", prim("object")},
-         {"text", prim("object")}},
+         {"text", prim("object")},
+         {"include", array_of(prim("string"))},
+         {"metadata", prim("object")},
+         {"service_tier", prim("string")},
+         {"truncation", str_enum({"disabled"})},
+         {"user", prim("string")}},
         {"input"});
     schemas["ResponsesObject"] = obj_schema(
         {{"id", prim("string")},
@@ -325,19 +368,33 @@ void add_openai_schemas(Json& schemas) {
 
 void add_anthropic_and_telemetry_schemas(Json& schemas) {
     const Json str_or_arr{{"type", Json::array({"string", "array"})}};
+    const Json positive_num{{"type", "number"}, {"exclusiveMinimum", 0.0}};
+    const Json tool_choice_schema{{"type", Json::array({"string", "object"})}};
+    const Json output_config_schema =
+        obj_schema({{"format", prim("object")}, {"effort", prim("string")}});
     schemas["AnthropicMessageRequest"] = obj_schema(
         {{"model", prim("string")},
          {"messages", array_of(prim("object"))},
          {"system", str_or_arr},
          {"max_tokens", int_min(1)},
-         {"temperature", prim("number")},
-         {"top_p", prim("number")},
+         {"temperature", num_range(0.0, 2.0)},
+         {"top_p", {{"type", "number"}, {"exclusiveMinimum", 0.0}, {"maximum", 1.0}}},
          {"top_k", int_min(-1)},
+         {"min_p", num_range(0.0, 1.0)},
+         {"presence_penalty", num_range(-2.0, 2.0)},
+         {"frequency_penalty", num_range(-2.0, 2.0)},
+         {"repeat_penalty", positive_num},
+         {"repetition_penalty", positive_num},
+         {"repeat_last_n", int_min(-1)},
+         {"seed", prim("integer")},
          {"stop_sequences", array_of(prim("string"))},
          {"stream", prim("boolean")},
          {"tools", array_of(prim("object"))},
-         {"tool_choice", prim("object")},
-         {"thinking", prim("object")}},
+         {"tool_choice", tool_choice_schema},
+         {"thinking", prim("object")},
+         {"output_config", output_config_schema},
+         {"metadata", prim("object")},
+         {"service_tier", prim("string")}},
         {"messages", "max_tokens"});
     schemas["AnthropicMessageResponse"] = obj_schema(
         {{"id", prim("string")},
@@ -354,7 +411,9 @@ void add_anthropic_and_telemetry_schemas(Json& schemas) {
          {"messages", array_of(prim("object"))},
          {"system", str_or_arr},
          {"tools", array_of(prim("object"))},
-         {"thinking", prim("object")}},
+         {"tool_choice", tool_choice_schema},
+         {"thinking", prim("object")},
+         {"output_config", output_config_schema}},
         {"messages"});
     schemas["AnthropicCountTokensResponse"] =
         obj_schema({{"input_tokens", prim("integer")}}, {"input_tokens"});

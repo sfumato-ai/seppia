@@ -711,7 +711,8 @@ struct AsyncServer::Impl {
         flush_writes(shard, c);
     }
 
-    void send_error_and_close(Shard& shard, ConnState& c, int status, std::string_view msg) {
+    void send_error_and_close(Shard& shard, ConnState& c, int status, std::string_view msg,
+                              std::string_view req_path = {}) {
         if (opts.on_reject) opts.on_reject(status);
         const std::string safe_msg =
             log::is_zdr() ? log::sanitize_error_for_log(msg) : std::string(msg);
@@ -720,9 +721,17 @@ struct AsyncServer::Impl {
         res.close_connection = true;
         res.set_header("X-Request-Id", random_request_id());
         if (status == 503) res.set_header("Retry-After", "1");
-        res.body = "{\"error\":{\"message\":" + json_quote_string(safe_msg) +
-                   ",\"type\":\"invalid_request_error\",\"param\":null,\"code\":" +
-                   std::to_string(status) + "}}";
+        if (req_path == "/v1/messages" || req_path == "/v1/messages/count_tokens") {
+            const char* kind = status == 413   ? "request_too_large"
+                               : status == 503 ? "overloaded_error"
+                                               : "invalid_request_error";
+            res.body = "{\"type\":\"error\",\"error\":{\"type\":\"" + std::string(kind) +
+                       "\",\"message\":" + json_quote_string(safe_msg) + "}}";
+        } else {
+            res.body = "{\"error\":{\"message\":" + json_quote_string(safe_msg) +
+                       ",\"type\":\"invalid_request_error\",\"param\":null,\"code\":" +
+                       std::to_string(status) + "}}";
+        }
         begin_write_response(shard, c, res);
     }
 
@@ -844,7 +853,8 @@ struct AsyncServer::Impl {
                     parse_http_request_head(c.read_buf, opts.max_header_bytes, opts.max_body_bytes);
                 if (parsed.status == HttpHeadParseResult::Status::incomplete) return;
                 if (parsed.status == HttpHeadParseResult::Status::error) {
-                    send_error_and_close(shard, c, parsed.http_error, parsed.error_message);
+                    send_error_and_close(shard, c, parsed.http_error, parsed.error_message,
+                                         parsed.request.path);
                     return;
                 }
                 c.read_buf.erase(0, parsed.body_offset);
@@ -867,11 +877,14 @@ struct AsyncServer::Impl {
                     const ChunkDecodeStatus st = decode_chunked_incremental(c, opts.max_body_bytes);
                     if (st == ChunkDecodeStatus::need_more) return;
                     if (st == ChunkDecodeStatus::bad_request) {
-                        send_error_and_close(shard, c, 400, "malformed chunked request body");
+                        send_error_and_close(shard, c, 400, "malformed chunked request body",
+                                             c.pending_req.path);
                         return;
                     }
                     if (st == ChunkDecodeStatus::too_large) {
-                        send_error_and_close(shard, c, 413, "request payload exceeds maximum body size");
+                        send_error_and_close(shard, c, 413,
+                                             "request payload exceeds maximum body size",
+                                             c.pending_req.path);
                         return;
                     }
                     HttpRequest req = std::move(c.pending_req);

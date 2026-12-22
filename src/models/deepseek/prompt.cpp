@@ -151,6 +151,7 @@ const text::ChatDialect& chat_dialect() noexcept {
             .param_close = k_dsml_param_close,
             .param_string_true_attr = k_dsml_param_str_true,
             .param_string_false_attr = k_dsml_param_str_false,
+            .unwrap_param_newlines = false,
         },
         .tool_framing = text::ToolFraming::inline_xml,
     };

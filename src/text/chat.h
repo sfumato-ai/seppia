@@ -54,6 +54,7 @@ struct TagToolSpec {
     std::string_view param_close;
     std::string_view param_string_true_attr;
     std::string_view param_string_false_attr;
+    bool unwrap_param_newlines = true;
 
     constexpr bool active() const noexcept {
         return !invoke_open.empty() && !invoke_name_close.empty() && !invoke_close.empty() &&
@@ -141,6 +142,8 @@ struct StreamOptions {
     bool accumulate = true;
     bool parse_think_tags = false;
     bool parallel_tool_calls = true;
+    bool parse_tool_calls = true;
+    bool raw_passthrough = false;
     nlohmann::ordered_json tools;
 };
 

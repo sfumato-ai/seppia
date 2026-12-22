@@ -1,5 +1,7 @@
 #include "serve/protocol.h"
 
+#include "core/parse.h"
+
 #include <algorithm>
 #include <string>
 #include <utility>
@@ -25,6 +27,10 @@ Json convert_responses_content(const Json& content) {
             const std::string* t = str_at(p, "text");
             if (!t) throw BadRequest("text part requires string 'text'", "input");
             parts.push_back(Json{{"type", "text"}, {"text", *t}});
+        } else if (type && *type == "refusal") {
+            const std::string* r = str_at(p, "refusal");
+            if (!r) throw BadRequest("refusal part requires string 'refusal'", "input");
+            parts.push_back(Json{{"type", "text"}, {"text", *r}});
         } else if (type && (*type == "input_image" || *type == "image_url" || *type == "image")) {
             parts.push_back(p);
         } else {
@@ -238,7 +244,7 @@ class ResponsesSseWriter final : public SseWriter {
         send_event(event_name, Json{{"type", event_name}, {"response", std::move(terminal)}});
     }
 
-    void fail(std::string_view message, int output_tokens) override {
+    void fail(std::string_view message, int output_tokens, int status) override {
         close_item("incomplete");
         Json failed = responses_object_json(job_id_, created_, model_id_, {}, input_tokens_,
                                             output_tokens, "failed");
@@ -246,7 +252,10 @@ class ResponsesSseWriter final : public SseWriter {
         failed["usage"] = {{"input_tokens", input_tokens_},
                            {"output_tokens", output_tokens},
                            {"total_tokens", input_tokens_ + output_tokens}};
-        failed["error"] = Json{{"code", "server_error"}, {"message", message}};
+        const char* code = status == 400   ? "invalid_request_error"
+                           : status == 503 ? "server_busy"
+                                           : "server_error";
+        failed["error"] = Json{{"code", code}, {"message", message}};
         send_event("response.failed",
                    Json{{"type", "response.failed"}, {"response", std::move(failed)}});
     }
@@ -315,6 +324,7 @@ class ResponsesSseWriter final : public SseWriter {
                        Json{{"type", "response.function_call_arguments.done"},
                             {"item_id", active_item_id_},
                             {"output_index", output_index_},
+                            {"name", item_tool_.name},
                             {"arguments", item_tool_.arguments}});
             Json done_item{{"id", active_item_id_},
                            {"type", "function_call"},
@@ -357,12 +367,43 @@ Json responses_to_chat_body(const Json& body) {
         throw BadRequest("'previous_response_id' is not supported; pass full conversation in 'input'",
                          "previous_response_id");
     }
-    if (const auto bg = body.find("background");
-        bg != body.end() && bg->is_boolean() && bg->get<bool>()) {
-        throw BadRequest("'background' mode is not supported", "background");
+    if (const auto conv = body.find("conversation"); conv != body.end() && !conv->is_null()) {
+        throw BadRequest("'conversation' is not supported; pass full conversation in 'input'",
+                         "conversation");
+    }
+    if (const auto bg = body.find("background"); bg != body.end() && !bg->is_null()) {
+        if (!bg->is_boolean()) throw BadRequest("'background' must be a boolean", "background");
+        if (bg->get<bool>()) {
+            throw BadRequest("'background' mode is not supported", "background");
+        }
+    }
+    if (const auto meta = body.find("metadata"); meta != body.end() && !meta->is_null()) {
+        if (!meta->is_object()) throw BadRequest("'metadata' must be an object", "metadata");
+    }
+    if (const auto tier = body.find("service_tier"); tier != body.end() && !tier->is_null()) {
+        if (!tier->is_string()) throw BadRequest("'service_tier' must be a string", "service_tier");
+    }
+    if (const auto user = body.find("user"); user != body.end() && !user->is_null()) {
+        if (!user->is_string()) throw BadRequest("'user' must be a string", "user");
+    }
+    if (const auto inc = body.find("include"); inc != body.end() && !inc->is_null()) {
+        if (!inc->is_array() ||
+            !std::all_of(inc->begin(), inc->end(), [](const Json& s) { return s.is_string(); })) {
+            throw BadRequest("'include' must be an array of strings", "include");
+        }
+    }
+    if (const auto trunc = body.find("truncation"); trunc != body.end() && !trunc->is_null()) {
+        if (!trunc->is_string()) throw BadRequest("'truncation' must be a string", "truncation");
+        const std::string& tv = trunc->get_ref<const std::string&>();
+        if (tv != "disabled") {
+            throw BadRequest("unsupported 'truncation': only 'disabled' is supported", "truncation");
+        }
     }
 
     Json out = Json::object();
+    if (const auto model = body.find("model"); model != body.end() && !model->is_null()) {
+        out["model"] = *model;
+    }
     Json messages = Json::array();
 
     if (const auto instr = body.find("instructions"); instr != body.end() && !instr->is_null()) {
@@ -422,7 +463,6 @@ Json responses_to_chat_body(const Json& body) {
             if ((!type || *type == "message") && role) {
                 const std::string mapped_role = (*role == "developer") ? "system" : *role;
                 if (mapped_role == "assistant") {
-                    if (!pending_calls.empty()) flush_pending_turn();
                     flush_tool_images();
                 } else {
                     flush_pending_turn();
@@ -523,7 +563,7 @@ Json responses_to_chat_body(const Json& body) {
         if (!tools->is_array()) throw BadRequest("'tools' must be an array", "tools");
         Json mapped = Json::array();
         for (const Json& t : *tools) {
-            if (!t.is_object()) continue;
+            if (!t.is_object()) throw BadRequest("each tool entry must be an object", "tools");
             const std::string* type = str_at(t, "type");
             if (type && *type != "function") {
                 if (*type == "namespace" || *type == "web_search" || *type == "web_search_preview") {
@@ -546,17 +586,31 @@ Json responses_to_chat_body(const Json& body) {
         out["tool_choice"] = name ? make_named_tool_choice(*name) : *tc;
     }
 
-    if (const auto r = body.find("reasoning"); r != body.end() && r->is_object()) {
-        if (const std::string* effort = str_at(*r, "effort")) {
-            out["reasoning_effort"] = *effort;
-            if (*effort == "none") out["enable_thinking"] = false;
+    if (const auto r = body.find("reasoning"); r != body.end() && !r->is_null()) {
+        if (!r->is_object()) throw BadRequest("'reasoning' must be an object", "reasoning");
+        if (const auto eff_it = r->find("effort"); eff_it != r->end() && !eff_it->is_null()) {
+            if (!eff_it->is_string()) {
+                throw BadRequest("'reasoning.effort' must be a string", "reasoning");
+            }
+            const std::string& effort = eff_it->get_ref<const std::string&>();
+            const std::string lower_effort = parse::ascii_lower(parse::trim_ascii(effort));
+            out["reasoning_effort"] = effort;
+            if (lower_effort == "none" || lower_effort == "off") out["enable_thinking"] = false;
+        }
+        if (const auto sum_it = r->find("summary"); sum_it != r->end() && !sum_it->is_null()) {
+            if (!sum_it->is_string()) {
+                throw BadRequest("'reasoning.summary' must be a string", "reasoning");
+            }
         }
     }
 
-    if (const auto text = body.find("text"); text != body.end() && text->is_object()) {
-        if (const auto fmt = text->find("format"); fmt != text->end() && fmt->is_object()) {
+    if (const auto text = body.find("text"); text != body.end() && !text->is_null()) {
+        if (!text->is_object()) throw BadRequest("'text' must be an object", "text");
+        if (const auto fmt = text->find("format"); fmt != text->end() && !fmt->is_null()) {
+            if (!fmt->is_object()) throw BadRequest("'text.format' must be an object", "text");
             const std::string* type = str_at(*fmt, "type");
-            if (type && *type == "json_schema") {
+            if (!type) throw BadRequest("'text.format.type' must be a string", "text");
+            if (*type == "json_schema") {
                 const auto schema_it = fmt->find("schema");
                 if (schema_it == fmt->end() || !schema_it->is_object()) {
                     throw BadRequest(
@@ -566,9 +620,12 @@ Json responses_to_chat_body(const Json& body) {
                 Json js{{"schema", *schema_it}};
                 if (const std::string* name = str_at(*fmt, "name")) js["name"] = *name;
                 if (fmt->contains("strict")) js["strict"] = (*fmt)["strict"];
-                out["response_format"] = Json{{"type", "json_schema"}, {"json_schema", std::move(js)}};
-            } else if (type) {
+                out["response_format"] =
+                    Json{{"type", "json_schema"}, {"json_schema", std::move(js)}};
+            } else if (*type == "json_object" || *type == "text") {
                 out["response_format"] = Json{{"type", *type}};
+            } else {
+                throw BadRequest("unsupported 'text.format.type': " + *type, "text");
             }
         }
     }
@@ -579,7 +636,7 @@ Json responses_to_chat_body(const Json& body) {
     }
     for (const char* k :
          {"temperature", "top_p", "top_k", "min_p", "presence_penalty", "frequency_penalty",
-          "repeat_penalty", "repetition_penalty", "repeat_last_n", "seed", "stop",
+          "repeat_penalty", "repetition_penalty", "repeat_last_n", "logit_bias", "seed", "stop",
           "parallel_tool_calls", "stream", "store"}) {
         if (const auto it = body.find(k); it != body.end() && !it->is_null()) out[k] = *it;
     }

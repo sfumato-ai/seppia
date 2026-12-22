@@ -1,6 +1,9 @@
 #include "core/perf.h"
 #include "models/common/spec/round.h"
+#include "models/deepseek/prompt.h"
+#include "models/muse_glimmer/prompt.h"
 #include "models/nemochonk/prompt.h"
+#include "models/qwen35/prompt.h"
 #include "text/chat.h"
 #include "text/grammar.h"
 #include "inkling2_chat_fixture.h"
@@ -1771,6 +1774,198 @@ void test_g6_mistral5_grammar_reliability_pack() {
     }
 }
 
+void test_wave_r5_utf8_ebnf_and_parallel_loop() {
+    const nlohmann::ordered_json tools = nlohmann::ordered_json::parse(R"([
+      {"type":"function","function":{"name":"read","parameters":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}}},
+      {"type":"function","function":{"name":"write","parameters":{"type":"object","properties":{"content":{"type":"string"}},"required":["content"]}}},
+      {"type":"function","function":{"name":"del","parameters":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}}}
+    ])");
+
+    {
+        const ChatFormat qwen = seppia::test::make_qwen4_chat_format();
+        GrammarEngine ge(qwen);
+        const ToolChoice tc{ToolChoiceKind::named, "write"};
+        auto c = ge.create_tool_constraint(tc, tools, false, false, qwen.no_thinking_prefill());
+        SEPPIA_TEST_CHECK(c != nullptr);
+        const int mark = c->checkpoint();
+        SEPPIA_TEST_CHECK(accept_sequence(
+            *c, qwen.tokenizer(),
+            "<tool_call><function=write>\n<parameter=content>\n<svg></path></package></param></svg>\n</parameter>\n</function></tool_call><|im_end|>"));
+        SEPPIA_TEST_CHECK(!c->is_active());
+
+        c->rollback_to(mark);
+        SEPPIA_TEST_CHECK(!accept_sequence(
+            *c, qwen.tokenizer(),
+            "<tool_call><function=write>\n<parameter=content>\nbad</parameter>more\n</parameter>\n</function></tool_call><|im_end|>"));
+    }
+
+    {
+        const auto& ds_d = seppia::models::deepseek::chat_dialect();
+        const std::array<std::string_view, 5> ds_specials = {
+            "<｜begin▁of▁sentence｜>", "<｜end▁of▁sentence｜>", "<think>", "</think>", "<｜image｜>",
+        };
+        const ChatFormat ds = seppia::test::make_chat_format(ds_specials, ds_d.fallback_template, ds_d);
+        GrammarEngine ge(ds);
+        const ToolChoice tc{ToolChoiceKind::named, "write"};
+        auto c = ge.create_tool_constraint(tc, tools, false, false, ds.no_thinking_prefill());
+        SEPPIA_TEST_CHECK(c != nullptr);
+        const int mark = c->checkpoint();
+        SEPPIA_TEST_CHECK(accept_sequence(
+            *c, ds.tokenizer(),
+            "<｜DSML｜function_calls><｜DSML｜invoke name=\"write\">\n"
+            "<｜DSML｜parameter name=\"content\" string=\"true\">a｜b</｜DSML｜other></｜DSML｜parameter>\n"
+            "</｜DSML｜invoke></｜DSML｜function_calls><｜end▁of▁sentence｜>"));
+        SEPPIA_TEST_CHECK(!c->is_active());
+
+        c->rollback_to(mark);
+        SEPPIA_TEST_CHECK(!accept_sequence(
+            *c, ds.tokenizer(),
+            "<｜DSML｜function_calls><｜DSML｜invoke name=\"write\">\n"
+            "<｜DSML｜parameter name=\"content\" string=\"true\">bad</｜DSML｜parameter>x</｜DSML｜parameter>\n"
+            "</｜DSML｜invoke></｜DSML｜function_calls><｜end▁of▁sentence｜>"));
+    }
+
+    struct DialectParallelCase {
+        const char* name;
+        ChatFormat fmt;
+        std::vector<int32_t> prefill;
+        std::string call_read;
+        std::string call_write;
+        std::string call_del;
+        std::string eos;
+    };
+    const auto make_qwen35_fmt = [] {
+        const auto& d = seppia::models::qwen35::chat_dialect();
+        const std::array<std::string_view, 6> specials = {
+            "<|im_start|>", "<|im_end|>", "<think>", "</think>", "<tool_call>", "</tool_call>",
+        };
+        return seppia::test::make_chat_format(specials, "{{ messages[0].content }}", d);
+    };
+    const auto make_ds_fmt = [] {
+        const auto& d = seppia::models::deepseek::chat_dialect();
+        const std::array<std::string_view, 5> specials = {
+            "<｜begin▁of▁sentence｜>", "<｜end▁of▁sentence｜>", "<think>", "</think>", "<｜image｜>",
+        };
+        return seppia::test::make_chat_format(specials, d.fallback_template, d);
+    };
+    const auto make_mg_fmt = [] {
+        const auto& d = seppia::models::muse_glimmer::chat_dialect();
+        const std::array<std::string_view, 5> specials = {
+            "<|start|>", "<|eom|>", "<|eot|>", "<|end_of_text|>", "<|message|>",
+        };
+        return seppia::test::make_chat_format(specials, "{{ messages[0].content }}", d);
+    };
+
+    std::vector<DialectParallelCase> dialect_cases;
+    {
+        ChatFormat q4 = seppia::test::make_qwen4_chat_format();
+        auto pf = q4.no_thinking_prefill();
+        dialect_cases.push_back(DialectParallelCase{
+            "qwen4", std::move(q4), std::move(pf),
+            "<tool_call><function=read>\n<parameter=path>\n/a\n</parameter>\n</function></tool_call>",
+            "<tool_call><function=write>\n<parameter=content>\nhi\n</parameter>\n</function></tool_call>",
+            "<tool_call><function=del>\n<parameter=path>\n/x\n</parameter>\n</function></tool_call>",
+            "<|im_end|>",
+        });
+    }
+    {
+        ChatFormat q35 = make_qwen35_fmt();
+        auto pf = q35.no_thinking_prefill();
+        dialect_cases.push_back(DialectParallelCase{
+            "qwen35", std::move(q35), std::move(pf),
+            "<tool_call><function=read>\n<parameter=path>\n/a\n</parameter>\n</function></tool_call>",
+            "<tool_call><function=write>\n<parameter=content>\nhi\n</parameter>\n</function></tool_call>",
+            "<tool_call><function=del>\n<parameter=path>\n/x\n</parameter>\n</function></tool_call>",
+            "<|im_end|>",
+        });
+    }
+    {
+        ChatFormat nemo = seppia::test::make_nemochonk_chat_format();
+        dialect_cases.push_back(DialectParallelCase{
+            "nemochonk", std::move(nemo), {},
+            "[TOOL_CALLS]read[ARGS]{\"path\":\"/a\"}",
+            "[TOOL_CALLS]write[ARGS]{\"content\":\"hi\"}",
+            "[TOOL_CALLS]del[ARGS]{\"path\":\"/x\"}",
+            "</s>",
+        });
+    }
+    {
+        ChatFormat ds = make_ds_fmt();
+        auto pf = ds.no_thinking_prefill();
+        dialect_cases.push_back(DialectParallelCase{
+            "deepseek", std::move(ds), std::move(pf),
+            "<｜DSML｜function_calls><｜DSML｜invoke name=\"read\">\n<｜DSML｜parameter name=\"path\" string=\"true\">/a</｜DSML｜parameter>\n</｜DSML｜invoke></｜DSML｜function_calls>",
+            "<｜DSML｜function_calls><｜DSML｜invoke name=\"write\">\n<｜DSML｜parameter name=\"content\" string=\"true\">hi</｜DSML｜parameter>\n</｜DSML｜invoke></｜DSML｜function_calls>",
+            "<｜DSML｜function_calls><｜DSML｜invoke name=\"del\">\n<｜DSML｜parameter name=\"path\" string=\"true\">/x</｜DSML｜parameter>\n</｜DSML｜invoke></｜DSML｜function_calls>",
+            "<｜end▁of▁sentence｜>",
+        });
+    }
+    {
+        ChatFormat ink = seppia::test::make_inkling2_chat_format("{{ messages[0].content }}");
+        dialect_cases.push_back(DialectParallelCase{
+            "inkling2", std::move(ink), {},
+            "<|message_model|><|content_invoke_tool_json|>{\"name\":\"read\",\"args\":{\"path\":\"/a\"}}<|end_message|>",
+            "<|message_model|><|content_invoke_tool_json|>{\"name\":\"write\",\"args\":{\"content\":\"hi\"}}<|end_message|>",
+            "<|message_model|><|content_invoke_tool_json|>{\"name\":\"del\",\"args\":{\"path\":\"/x\"}}<|end_message|>",
+            "<|content_model_end_sampling|>",
+        });
+    }
+    {
+        ChatFormat mg = make_mg_fmt();
+        dialect_cases.push_back(DialectParallelCase{
+            "muse_glimmer", std::move(mg), {},
+            "<atem:function_calls><atem:invoke name=\"read\">\n<atem:parameter name=\"path\">\n/a\n</atem:parameter>\n</atem:invoke></atem:function_calls>",
+            "<atem:function_calls><atem:invoke name=\"write\">\n<atem:parameter name=\"content\">\nhi\n</atem:parameter>\n</atem:invoke></atem:function_calls>",
+            "<atem:function_calls><atem:invoke name=\"del\">\n<atem:parameter name=\"path\">\n/x\n</atem:parameter>\n</atem:invoke></atem:function_calls>",
+            "<|eot|>",
+        });
+    }
+
+    for (const DialectParallelCase& dc : dialect_cases) {
+        GrammarEngine ge(dc.fmt);
+        const ToolChoice allowed_req{
+            .kind = ToolChoiceKind::allowed_tools,
+            .function_name = {},
+            .allowed_names = {"read", "write"},
+            .require_tool = true,
+        };
+        auto c = ge.create_tool_constraint(allowed_req, tools, true, false, dc.prefill);
+        SEPPIA_TEST_CHECK(c != nullptr);
+        SEPPIA_TEST_CHECK(accept_sequence(*c, dc.fmt.tokenizer(), dc.call_read));
+        SEPPIA_TEST_CHECK(c->is_active());
+        const int after_call1 = c->checkpoint();
+
+        SEPPIA_TEST_CHECK(accept_sequence(*c, dc.fmt.tokenizer(), dc.eos));
+        SEPPIA_TEST_CHECK(!c->is_active());
+
+        c->rollback_to(after_call1);
+        SEPPIA_TEST_CHECK(c->is_active());
+        SEPPIA_TEST_CHECK(accept_sequence(*c, dc.fmt.tokenizer(), dc.call_write + dc.eos));
+        SEPPIA_TEST_CHECK(!c->is_active());
+
+        c->rollback_to(after_call1);
+        SEPPIA_TEST_CHECK(!accept_sequence(*c, dc.fmt.tokenizer(), dc.call_del + dc.eos));
+
+        c->rollback_to(after_call1);
+        SEPPIA_TEST_CHECK(!accept_sequence(*c, dc.fmt.tokenizer(), "free prose after call" + dc.eos));
+
+        const ToolChoice allowed_auto{
+            .kind = ToolChoiceKind::allowed_tools,
+            .function_name = {},
+            .allowed_names = {"read"},
+            .require_tool = false,
+        };
+        auto c_auto = ge.create_tool_constraint(allowed_auto, tools, true, false, dc.prefill);
+        SEPPIA_TEST_CHECK(c_auto != nullptr);
+        const int mark_auto = c_auto->checkpoint();
+        SEPPIA_TEST_CHECK(accept_sequence(*c_auto, dc.fmt.tokenizer(), "just prose" + dc.eos));
+        c_auto->rollback_to(mark_auto);
+        SEPPIA_TEST_CHECK(accept_sequence(*c_auto, dc.fmt.tokenizer(), dc.call_read + dc.eos));
+        c_auto->rollback_to(mark_auto);
+        SEPPIA_TEST_CHECK(!accept_sequence(*c_auto, dc.fmt.tokenizer(), dc.call_del + dc.eos));
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -1792,5 +1987,6 @@ int main() {
         test_strict_empty_properties_open_object();
         test_v26_thinking_guard_loop_may_activate_and_branch_rollback();
         test_g6_mistral5_grammar_reliability_pack();
+        test_wave_r5_utf8_ebnf_and_parallel_loop();
     });
 }

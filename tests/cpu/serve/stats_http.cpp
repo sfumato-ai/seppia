@@ -440,8 +440,11 @@ void test_adversarial_http_and_sse_boundaries() {
     throw_on_generate = false;
 
     emit_deep_tool = true;
-    const auto deep_sse = post_raw(ts.cli, "/v1/chat/completions",
-                                   chat_req("inkling-2-mini-adv", "hi", {{"stream", true}}).dump(), 200);
+    const Json deep_tools = Json::array({{{"type", "function"}, {"function", {{"name", "fn"}}}}});
+    const auto deep_sse = post_raw(
+        ts.cli, "/v1/chat/completions",
+        chat_req("inkling-2-mini-adv", "hi", {{"stream", true}, {"tools", deep_tools}}).dump(),
+        200);
     const SseResult deep_res = collect_sse(deep_sse.body);
     SEPPIA_TEST_CHECK(deep_res.done && deep_sse.body.find("x_completion_tokens") == std::string::npos);
     SEPPIA_TEST_EQ(deep_res.tool_calls.size(), std::size_t{1});
@@ -540,8 +543,9 @@ void test_qwen_tool_calls_http() {
     Json no_tools = request;
     no_tools["tool_choice"] = "none";
     no_tools["stream"] = false;
-    (void)post_json(ts.cli, "/v1/chat/completions", no_tools);
-    SEPPIA_TEST_CHECK(rendered.find("<tools>") == std::string::npos);
+    const Json no_tools_resp = post_json(ts.cli, "/v1/chat/completions", no_tools);
+    SEPPIA_TEST_CHECK(rendered.find("<tools>") != std::string::npos);
+    SEPPIA_TEST_CHECK(!no_tools_resp.at("choices")[0].at("message").contains("tool_calls"));
 }
 
 void test_inkling_tool_calls_http() {

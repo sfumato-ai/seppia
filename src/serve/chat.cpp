@@ -780,7 +780,8 @@ bool ChatService::parse_protocol_request(
                 parsed.tool_choice, parsed.tools, parsed.parallel_tool_calls,
                 parsed.enable_thinking, parsed.prefill_ids);
         }
-        const bool has_tools = parsed.tools.is_array() && !parsed.tools.empty();
+        const bool has_tools = parsed.tools.is_array() && !parsed.tools.empty() &&
+                               parsed.tool_choice.kind != text::ToolChoiceKind::none;
         const int budget = effective_thinking_budget(
             parsed.max_new_tokens, parsed.thinking_budget_tokens,
             thinking_answer_reserve_tokens_, has_tools, thinking_max_tokens_);
@@ -1001,13 +1002,14 @@ struct ChatService::JobSession {
                                       "cancelled");
                 recorded = true;
             }
-            writer->fail("request cancelled by admin", out_tok);
+            writer->fail("request cancelled by admin", out_tok, 503);
         } else if (failure.has_value()) {
             const int status = (failure_status == 400) ? 400 : 500;
             const RejectReason reason =
                 status == 400 ? RejectReason::bad_request : RejectReason::internal_error;
             svc->metrics_.record_rejection(status, reason);
-            writer->fail(svc->zdr_ ? log::sanitize_error_for_log(*failure) : *failure, out_tok);
+            writer->fail(svc->zdr_ ? log::sanitize_error_for_log(*failure) : *failure, out_tok,
+                         status);
             recorded = true;
         } else {
             if (!lp_rows.empty()) {
@@ -1099,13 +1101,16 @@ struct ChatService::JobSession {
                                                       first_token_at, "cancelled");
                                 recorded = true;
                             }
-                            const Json body{
-                                {"error",
-                                 {{"message", "request cancelled by admin"},
-                                  {"type", "server_error"},
-                                  {"param", nullptr},
-                                  {"code", "request_cancelled"}}},
-                            };
+                            const Json body =
+                                protocol == ApiProtocol::anthropic_messages
+                                    ? anthropic_error_body(503, "request cancelled by admin")
+                                    : Json{
+                                          {"error",
+                                           {{"message", "request cancelled by admin"},
+                                            {"type", "server_error"},
+                                            {"param", nullptr},
+                                            {"code", "request_cancelled"}}},
+                                      };
                             response_to_send = make_json_response(503, body, std::move(base_headers));
                         } else if (failure.has_value()) {
                             const int st = (failure_status == 400) ? 400 : 500;
@@ -1230,6 +1235,10 @@ void ChatService::launch_session(
     stream_opts.stop = std::move(request.stop);
     stream_opts.accumulate = !request.stream;
     stream_opts.parallel_tool_calls = request.parallel_tool_calls;
+    stream_opts.raw_passthrough = request.is_legacy_completions;
+    stream_opts.parse_tool_calls =
+        !request.is_legacy_completions && request.tools.is_array() && !request.tools.empty() &&
+        request.tool_choice.kind != text::ToolChoiceKind::none;
     stream_opts.tools = std::move(request.tools);
     text::StreamParser parser =
         request.is_legacy_completions

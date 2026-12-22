@@ -10,6 +10,8 @@
 namespace seppia::text {
 namespace {
 
+constexpr std::size_t k_max_template_steps = 1000000;
+
 struct Raised {
     std::string message;
 };
@@ -67,6 +69,12 @@ RenderedParts JinjaTemplate::render_parts(const nlohmann::ordered_json& input) c
     if (!input.is_object()) throw std::invalid_argument("template context must be an object");
     try {
         jinja::context context(impl_->source);
+        std::size_t step_count = 0;
+        context.checkpoint = [&step_count] {
+            if (++step_count > k_max_template_steps) {
+                throw Raised{"template execution step limit exceeded"};
+            }
+        };
         for (const auto& item : input.items()) {
             const bool is_literal = item.key() != "bos_token" && item.key() != "eos_token";
             context.set_val(item.key(), convert_json(item.value(), is_literal));

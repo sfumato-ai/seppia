@@ -83,12 +83,6 @@ std::string decode_name_literal(std::string_view literal) {
     return {};
 }
 
-std::size_t args_emit_len(std::string_view tail) {
-    tail = uni::py_rstrip(tail);
-    if (!tail.empty() && tail.back() == '}') tail.remove_suffix(1);
-    return tail.size();
-}
-
 std::optional<ParsedJsonToolCall> parse_json_tool_call(std::string_view body,
                                                        std::string_view fallback_name,
                                                        bool allow_prefix_recovery) {
@@ -244,28 +238,100 @@ std::pair<std::string_view, std::optional<bool>> strip_param_string_attr(
     return {parse::trim_ascii(raw), is_string_attr};
 }
 
-bool is_string_schema(const Json& schema) {
+struct StringSchemaKind {
+    bool is_string = false;
+    bool is_nullable = false;
+};
+
+bool is_null_only_schema(const Json& schema) {
+    if (!schema.is_object()) return false;
     const Json* type = get_field(schema, "type");
-    if (type != nullptr && type->is_string()) return *type == "string";
+    if (type != nullptr && type->is_string()) return *type == "null";
     if (type != nullptr && type->is_array()) {
-        bool any = false;
+        return !type->empty() &&
+               std::all_of(type->begin(), type->end(), [](const Json& t) { return t == "null"; });
+    }
+    if (const Json* c = get_field(schema, "const"); c != nullptr) return c->is_null();
+    if (const Json* values = get_field(schema, "enum");
+        values != nullptr && values->is_array() && !values->empty()) {
+        return std::all_of(values->begin(), values->end(),
+                           [](const Json& v) { return v.is_null(); });
+    }
+    return false;
+}
+
+StringSchemaKind classify_string_schema(const Json& schema, int depth = 0) {
+    if (!schema.is_object() || depth > 16) return {};
+    const Json* nullable_field = get_field(schema, "nullable");
+    const bool nullable_flag =
+        nullable_field != nullptr && nullable_field->is_boolean() && nullable_field->get<bool>();
+
+    const Json* type = get_field(schema, "type");
+    if (type != nullptr && type->is_string()) {
+        return {*type == "string", *type == "string" && nullable_flag};
+    }
+    if (type != nullptr && type->is_array()) {
+        bool has_str = false;
+        bool has_null = nullable_flag;
         for (const Json& t : *type) {
-            if (t == "null") continue;
-            if (t != "string") return false;
-            any = true;
+            if (t == "null") {
+                has_null = true;
+            } else if (t == "string") {
+                has_str = true;
+            } else {
+                return {};
+            }
         }
-        return any;
+        return {has_str, has_str && has_null};
+    }
+    for (const char* union_key : {"anyOf", "oneOf"}) {
+        const Json* branches = get_field(schema, union_key);
+        if (branches == nullptr || !branches->is_array() || branches->empty()) continue;
+        bool has_str = false;
+        bool has_null = nullable_flag;
+        for (const Json& branch : *branches) {
+            if (!branch.is_object()) return {};
+            if (is_null_only_schema(branch)) {
+                has_null = true;
+                continue;
+            }
+            const StringSchemaKind sub = classify_string_schema(branch, depth + 1);
+            if (!sub.is_string) return {};
+            has_str = true;
+            has_null = has_null || sub.is_nullable;
+        }
+        return {has_str, has_str && has_null};
+    }
+    if (const Json* c = get_field(schema, "const"); c != nullptr && c->is_string()) {
+        return {true, nullable_flag};
     }
     const Json* values = get_field(schema, "enum");
-    return type == nullptr && values != nullptr && values->is_array() && !values->empty() &&
-           std::all_of(values->begin(), values->end(), [](const Json& v) { return v.is_string(); });
+    if (type == nullptr && values != nullptr && values->is_array() && !values->empty()) {
+        bool has_str = false;
+        bool has_null = nullable_flag;
+        for (const Json& v : *values) {
+            if (v.is_null()) {
+                has_null = true;
+            } else if (v.is_string()) {
+                has_str = true;
+            } else {
+                return {};
+            }
+        }
+        return {has_str, has_str && has_null};
+    }
+    return {};
 }
+
+bool is_string_schema(const Json& schema) { return classify_string_schema(schema).is_string; }
 
 bool is_known_string_param(const Json& tools, std::string_view function, std::string_view param,
                            std::optional<bool> attr) {
     if (attr.has_value()) return *attr;
     const Json* schema = param_schema(tools, function, param);
-    return schema != nullptr && is_string_schema(*schema);
+    if (schema == nullptr) return false;
+    const StringSchemaKind sk = classify_string_schema(*schema);
+    return sk.is_string && !sk.is_nullable;
 }
 
 std::size_t trim_trailing_utf8_split(std::string_view buf, std::size_t cut) noexcept {
@@ -281,18 +347,24 @@ std::size_t trim_trailing_utf8_split(std::string_view buf, std::size_t cut) noex
 std::string coerce_param(const Json& tools, std::string_view function, std::string_view param,
                          std::string_view raw, bool force_non_string) {
     const Json* schema = force_non_string ? nullptr : param_schema(tools, function, param);
-    if (schema == nullptr || !is_string_schema(*schema)) {
-        const std::string_view lit = parse::trim_ascii(raw);
-        if (lit == "True") return "true";
-        if (lit == "False") return "false";
-        if (lit == "None") return "null";
-        try {
-            const Json value = py::json_loads(raw);
-            if (!value.is_number_float() || std::isfinite(value.get<double>())) {
-                return py::json_dumps(value);
-            }
-        } catch (const py::JsonDecodeError&) {
+    const StringSchemaKind sk = schema != nullptr ? classify_string_schema(*schema) : StringSchemaKind{};
+    if (sk.is_string) {
+        if (sk.is_nullable) {
+            const std::string_view lit = parse::trim_ascii(raw);
+            if (lit == "null" || lit == "None") return "null";
         }
+        return py::json_dumps(Json(std::string(raw)));
+    }
+    const std::string_view lit = parse::trim_ascii(raw);
+    if (lit == "True") return "true";
+    if (lit == "False") return "false";
+    if (lit == "None") return "null";
+    try {
+        const Json value = py::json_loads(raw);
+        if (!value.is_number_float() || std::isfinite(value.get<double>())) {
+            return py::json_dumps(value);
+        }
+    } catch (const py::JsonDecodeError&) {
     }
     return py::json_dumps(Json(std::string(raw)));
 }
@@ -322,44 +394,66 @@ JsonToolParser::JsonToolParser(std::string fallback_name, std::string_view close
 void JsonToolParser::reset() {
     call_index_ = -1;
     prefix_buf_.clear();
-    pending_args_.clear();
     close_hold_.clear();
     json_str_.reset();
     close_scan_str_.reset();
+    args_str_.reset();
     is_prefix_matched_ = false;
+    defer_to_full_parse_ = false;
+    args_object_closed_ = false;
     has_open_brace_ = false;
     brace_depth_ = 0;
+    args_brace_depth_ = 0;
 }
 
-void JsonToolParser::flush_pending_args(const ToolSink& sink) {
-    if (call_index_ < 0) return;
-    const std::size_t emit_len = args_emit_len(pending_args_);
-    if (emit_len > 0) {
-        sink.append_args(call_index_, std::string_view(pending_args_).substr(0, emit_len));
-        pending_args_.erase(0, emit_len);
+void JsonToolParser::stream_args_object(std::string_view chunk, const ToolSink& sink) {
+    if (chunk.empty() || args_object_closed_ || call_index_ < 0) return;
+    std::size_t emit_end = chunk.size();
+    for (std::size_t i = 0; i < chunk.size(); ++i) {
+        const char ch = chunk[i];
+        const bool was_in_str = args_str_.is_in_string;
+        args_str_.feed(ch);
+        if (!was_in_str) {
+            if (ch == '{') {
+                ++args_brace_depth_;
+            } else if (ch == '}' && args_brace_depth_ > 0) {
+                --args_brace_depth_;
+                if (args_brace_depth_ == 0) {
+                    emit_end = i + 1;
+                    args_object_closed_ = true;
+                    break;
+                }
+            }
+        }
     }
+    if (emit_end > 0) sink.append_args(call_index_, chunk.substr(0, emit_end));
 }
 
 void JsonToolParser::consume_payload(std::string_view payload, const ToolSink& sink) {
     if (payload.empty()) return;
     json_str_.feed(payload);
-    if (!is_prefix_matched_) {
-        prefix_buf_.append(payload);
-        const auto match = match_tool_prefix(prefix_buf_);
-        if (!match) return;
-        std::string name = decode_name_literal(match->name_literal);
-        if (name.empty()) name = fallback_name_;
-        if (name.empty()) return;
-        is_prefix_matched_ = true;
-        pending_args_.assign(prefix_buf_, match->end, std::string::npos);
-        prefix_buf_.clear();
-        prefix_buf_.shrink_to_fit();
-        call_index_ = sink.open_call(name);
-        flush_pending_args(sink);
+    if (is_prefix_matched_) {
+        stream_args_object(payload, sink);
         return;
     }
-    pending_args_.append(payload);
-    flush_pending_args(sink);
+    prefix_buf_.append(payload);
+    if (defer_to_full_parse_) return;
+    const auto match = match_tool_prefix(prefix_buf_);
+    if (!match) return;
+    if (match->end >= prefix_buf_.size()) return;
+    if (prefix_buf_[match->end] != '{') {
+        defer_to_full_parse_ = true;
+        return;
+    }
+    std::string name = decode_name_literal(match->name_literal);
+    if (name.empty()) name = fallback_name_;
+    if (name.empty()) return;
+    is_prefix_matched_ = true;
+    const std::string tail = prefix_buf_.substr(match->end);
+    prefix_buf_.clear();
+    prefix_buf_.shrink_to_fit();
+    call_index_ = sink.open_call(name);
+    stream_args_object(tail, sink);
 }
 
 ToolParseResult JsonToolParser::feed(std::string_view chunk, const ToolSink& sink) {
@@ -432,15 +526,14 @@ ToolParseResult JsonToolParser::feed(std::string_view chunk, const ToolSink& sin
     return {};
 }
 
-bool JsonToolParser::flush(const ToolSink& sink) {
+bool JsonToolParser::flush(const ToolSink& sink, bool is_truncated) {
     if (!close_hold_.empty()) {
         const std::string tail = std::move(close_hold_);
         close_hold_.clear();
         consume_payload(tail, sink);
     }
     if (is_prefix_matched_) {
-        flush_pending_args(sink);
-        const bool hit_limit = sink.finish_call();
+        const bool hit_limit = !is_truncated && sink.finish_call();
         reset();
         return hit_limit;
     }
@@ -453,7 +546,7 @@ bool JsonToolParser::flush(const ToolSink& sink) {
     }
     const int idx = sink.open_call(parsed->name);
     sink.append_args(idx, parsed->arguments);
-    const bool hit_limit = sink.finish_call();
+    const bool hit_limit = !is_truncated && sink.finish_call();
     reset();
     return hit_limit;
 }
@@ -917,7 +1010,10 @@ TagToolParser::CloseVerdict TagToolParser::classify_value_close(std::size_t pos,
 
     if (nested_active || scan_.inner_param_depth > 0) return CloseVerdict::reject_literal;
     const std::size_t value_start =
-        (!is_streaming_string_ && !buf_.empty() && buf_[0] == '\n') ? 1u : 0u;
+        (!is_streaming_string_ && tag_spec_.unwrap_param_newlines && !buf_.empty() &&
+         buf_[0] == '\n')
+            ? 1u
+            : 0u;
     if (pos <= value_start && scan_.last_flushed_char == '\0') return CloseVerdict::reject_literal;
     const char prev_ch = pos > 0 ? buf_[pos - 1u] : scan_.last_flushed_char;
     if (prev_ch != '\n') return CloseVerdict::reject_literal;
@@ -956,7 +1052,8 @@ TagToolParser::CloseVerdict TagToolParser::classify_value_close(std::size_t pos,
 }
 
 TagToolParser::StepOutcome TagToolParser::step_value(const ToolSink& sink, bool is_eof) {
-    if (is_streaming_string_ && !has_checked_leading_nl_ && !buf_.empty()) {
+    if (is_streaming_string_ && tag_spec_.unwrap_param_newlines && !has_checked_leading_nl_ &&
+        !buf_.empty()) {
         has_checked_leading_nl_ = true;
         if (buf_[0] == '\n') buf_.erase(0, 1);
     }
@@ -1012,7 +1109,9 @@ TagToolParser::StepOutcome TagToolParser::step_value(const ToolSink& sink, bool 
                 if (is_streaming_string_) {
                     finish_streaming_string(std::string_view(buf_).substr(0, end), sink);
                 } else {
-                    emit_param(unwrap_newlines(std::string_view(buf_).substr(0, end)), sink);
+                    const std::string_view raw_val(buf_.data(), end);
+                    emit_param(
+                        tag_spec_.unwrap_param_newlines ? unwrap_newlines(raw_val) : raw_val, sink);
                 }
                 buf_.erase(0, end + (matched_tag == tag_spec_.param_close ? matched_tag.size() : 0));
                 phase_ = Phase::invoke;
@@ -1126,7 +1225,7 @@ TagToolParser::StepOutcome TagToolParser::step_invoke(const ToolSink& sink) {
     return buf_.empty() ? StepOutcome::need_more : StepOutcome::continue_loop;
 }
 
-bool TagToolParser::flush(const ToolSink& sink) {
+bool TagToolParser::flush(const ToolSink& sink, bool is_truncated) {
     while (true) {
         StepOutcome outcome = StepOutcome::need_more;
         switch (phase_) {
@@ -1146,7 +1245,7 @@ bool TagToolParser::flush(const ToolSink& sink) {
         if (outcome == StepOutcome::continue_loop) continue;
         if (outcome == StepOutcome::limit_reached) {
             reset();
-            return true;
+            return !is_truncated;
         }
         if (outcome == StepOutcome::closed) {
             std::string rem = std::move(pending_remainder_);
@@ -1159,32 +1258,61 @@ bool TagToolParser::flush(const ToolSink& sink) {
     bool hit_limit = false;
     if (phase_ == Phase::value) {
         std::string_view value = buf_;
+        bool had_explicit_close_tag = false;
         if (!close_tag_.empty()) {
             const std::string_view trimmed = uni::py_rstrip(value);
             if (trimmed.ends_with(close_tag_)) {
                 value = trimmed.substr(0, trimmed.size() - close_tag_.size());
+                had_explicit_close_tag = true;
             }
         }
         if (!tag_spec_.param_close.empty()) {
             value.remove_suffix(partial_tag_suffix(value, tag_spec_.param_close));
         }
-        if (is_streaming_string_) {
-            if (!has_checked_leading_nl_ && value.starts_with('\n')) value.remove_prefix(1);
-            finish_streaming_string(value, sink);
+        if (is_truncated && !had_explicit_close_tag) {
+            if (is_streaming_string_) {
+                if (tag_spec_.unwrap_param_newlines && !has_checked_leading_nl_ &&
+                    value.starts_with('\n')) {
+                    value.remove_prefix(1);
+                }
+                if (!value.empty() && active_call_index_.has_value()) {
+                    std::string out;
+                    out.reserve(value.size() + 8u);
+                    py::append_json_escaped(out, value);
+                    sink.append_args(*active_call_index_, out);
+                }
+            } else if (active_call_index_.has_value()) {
+                if (tag_spec_.unwrap_param_newlines && value.starts_with('\n')) {
+                    value.remove_prefix(1);
+                }
+                std::string args = has_any_param_ ? "," : "{";
+                args += py::json_dumps(Json(param_key_));
+                args += ":\"";
+                py::append_json_escaped(args, value);
+                sink.append_args(*active_call_index_, args);
+            }
         } else {
-            emit_param(unwrap_newlines(value), sink);
+            if (is_streaming_string_) {
+                if (tag_spec_.unwrap_param_newlines && !has_checked_leading_nl_ &&
+                    value.starts_with('\n')) {
+                    value.remove_prefix(1);
+                }
+                finish_streaming_string(value, sink);
+            } else {
+                emit_param(tag_spec_.unwrap_param_newlines ? unwrap_newlines(value) : value, sink);
+            }
+            hit_limit = close_invoke(sink);
         }
-        hit_limit = close_invoke(sink);
     } else if (phase_ == Phase::invoke) {
-        hit_limit = close_invoke(sink);
+        if (!is_truncated) hit_limit = close_invoke(sink);
     } else if (phase_ == Phase::raw) {
-        hit_limit = close_raw(buf_, sink);
+        hit_limit = close_raw(buf_, sink) && !is_truncated;
     } else if (phase_ == Phase::open) {
         const std::string_view leftover = uni::py_strip(buf_);
         if (!leftover.empty()) sink.emit_fallback_content(leftover);
     }
     reset();
-    return hit_limit;
+    return is_truncated ? false : hit_limit;
 }
 
 void TagToolParser::open_invoke(std::string_view name, const ToolSink& sink) {
@@ -1209,7 +1337,7 @@ void TagToolParser::begin_streaming_string(const ToolSink& sink) {
 }
 
 void TagToolParser::finish_streaming_string(std::string_view tail, const ToolSink& sink) {
-    if (tail.ends_with('\n')) tail.remove_suffix(1);
+    if (tag_spec_.unwrap_param_newlines && tail.ends_with('\n')) tail.remove_suffix(1);
     std::string out;
     out.reserve(tail.size() + 9u);
     py::append_json_escaped(out, tail);
@@ -1286,12 +1414,16 @@ void TokenToolParser::feed_control(ToolControlToken token) {
     }
 }
 
-bool TokenToolParser::commit_call(const ToolSink& sink, bool& hit_limit) {
+bool TokenToolParser::commit_call(const ToolSink& sink, bool& hit_limit, bool is_truncated) {
     if (phase_ != Phase::args || fn_name_.empty()) return false;
     const std::string_view trimmed = uni::py_strip(args_buf_);
     const int idx = sink.open_call(fn_name_, call_id_);
-    if (!trimmed.empty()) sink.append_args(idx, trimmed);
-    hit_limit = sink.finish_call();
+    if (!trimmed.empty()) {
+        sink.append_args(idx, trimmed);
+    } else if (!is_truncated) {
+        sink.append_args(idx, "{}");
+    }
+    hit_limit = !is_truncated && sink.finish_call();
     reset();
     phase_ = Phase::between_calls;
     return true;
@@ -1366,13 +1498,13 @@ ToolParseResult TokenToolParser::feed(std::string_view chunk, const ToolSink& si
     return {};
 }
 
-bool TokenToolParser::flush(const ToolSink& sink) {
+bool TokenToolParser::flush(const ToolSink& sink, bool is_truncated) {
     bool hit_limit = false;
     if (phase_ != Phase::between_calls) {
-        if (!commit_call(sink, hit_limit)) emit_fallback(sink);
+        if (!commit_call(sink, hit_limit, is_truncated)) emit_fallback(sink);
     }
     reset();
-    return hit_limit;
+    return is_truncated ? false : hit_limit;
 }
 
 }  // namespace seppia::text::detail

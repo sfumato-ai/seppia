@@ -1618,7 +1618,18 @@ void test_tag_tool_incremental_string_streaming() {
         const Completion trunc_c =
             assert_chunk_invariance_oracle(k_tag_specials, d, truncated, opts);
         SEPPIA_TEST_EQ(trunc_c.tool_calls.size(), std::size_t{1});
-        SEPPIA_TEST_EQ(OJson::parse(trunc_c.tool_calls[0].arguments).at("content").get<std::string>(),
+        SEPPIA_TEST_EQ(*trunc_c.finish_reason, "length");
+        SEPPIA_TEST_CHECK(!OJson::accept(trunc_c.tool_calls[0].arguments));
+        const std::vector<TokenPiece> eos_recovered = {
+            {false, "<tool_call><function=write_file>\n<parameter=content>\n" +
+                        payload.substr(0, 512) + "\n</param"},
+            {true, "<|eos|>"},
+        };
+        const Completion eos_c =
+            assert_chunk_invariance_oracle(k_tag_specials, d, eos_recovered, opts);
+        SEPPIA_TEST_EQ(eos_c.tool_calls.size(), std::size_t{1});
+        SEPPIA_TEST_EQ(*eos_c.finish_reason, "tool_calls");
+        SEPPIA_TEST_EQ(OJson::parse(eos_c.tool_calls[0].arguments).at("content").get<std::string>(),
                        payload.substr(0, 512));
     }
 
@@ -1989,6 +2000,15 @@ void test_tag_tool_streaming_adversarial_torture() {
                 run_and_verify_accumulate_parity(enc.fmt, enc.ids, {}, qwen_opts, true);
             SEPPIA_TEST_EQ(*c.finish_reason, "length");
             for (const ToolCall& tc : c.tool_calls) {
+                SEPPIA_TEST_CHECK(unicode::is_valid_utf8(tc.arguments));
+                SEPPIA_TEST_CHECK(!OJson::accept(tc.arguments));
+            }
+            auto split_eos = split_pieces({{false, raw}, {true, "<|eos|>"}}, SplitMode::fixed_1);
+            const EncodedStream enc_eos =
+                encode_pieces(k_tag_specials, "{{ messages[0].content }}", qwen_d, split_eos);
+            const Completion c_eos =
+                run_and_verify_accumulate_parity(enc_eos.fmt, enc_eos.ids, {}, qwen_opts, true);
+            for (const ToolCall& tc : c_eos.tool_calls) {
                 const OJson parsed = OJson::parse(tc.arguments);
                 SEPPIA_TEST_CHECK(parsed.is_object());
             }

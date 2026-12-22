@@ -28,7 +28,7 @@ struct FrameSink {
     void on_content(std::string_view chunk) const;
     void on_tool_begin(ToolFraming framing, std::string_view fallback_name = {}) const;
     void on_tool_chunk(std::string_view chunk) const;
-    void on_tool_end() const;
+    void on_tool_end(bool is_truncated = false) const;
     void on_body_end() const;
     void on_post_think_close() const;
     void adjust_reasoning_tokens(int delta) const;
@@ -36,6 +36,7 @@ struct FrameSink {
     std::string detok_push(int32_t token) const;
     std::string detok_flush() const;
     bool has_tools() const noexcept;
+    bool parse_tool_calls() const noexcept;
     bool is_stopped() const noexcept;
     bool is_in_think_tag() const noexcept;
     bool is_in_xml_param_value() const noexcept;
@@ -57,6 +58,17 @@ struct ThinkBacktickState {
                    ? pending_run
                    : uint8_t{0};
     }
+    bool in_code_span_before_non_tick() const noexcept {
+        if (pending_run > 0u) {
+            if (pending_run >= 3u && at_line_start) return !in_fence;
+            if (!in_fence && (pending_run == 1u || pending_run == 2u)) {
+                if (inline_ticks == 0u) return true;
+                if (inline_ticks == pending_run) return false;
+                return true;
+            }
+        }
+        return in_fence || inline_ticks > 0u;
+    }
 };
 
 static_assert(std::is_trivially_copyable_v<ThinkBacktickState>);
@@ -67,7 +79,7 @@ class HeaderFramer {
 
     void feed_token(int32_t token, const FrameSink& sink);
     void feed(std::string_view chunk, const FrameSink& sink);
-    void flush(const FrameSink& sink);
+    void flush(const FrameSink& sink, bool is_truncated = false);
     void on_tool_closed();
     std::size_t pending_bytes() const noexcept { return 0; }
 
@@ -75,7 +87,7 @@ class HeaderFramer {
     enum class State : uint8_t { outside, header, body };
     enum class BodyKind : uint8_t { none, thinking, content, tool };
 
-    void close_body(const FrameSink& sink);
+    void close_body(const FrameSink& sink, bool is_truncated = false);
 
     const FormatData* fmt_ = nullptr;
     State state_ = State::outside;
@@ -93,7 +105,7 @@ class TagFramer {
     void flush_probe(const FrameSink& sink);
     void feed_token(int32_t token, const FrameSink& sink);
     void feed(std::string_view chunk, const FrameSink& sink);
-    void flush(const FrameSink& sink);
+    void flush(const FrameSink& sink, bool is_truncated = false);
     void on_tool_closed();
     std::size_t pending_bytes() const noexcept {
         std::size_t bytes = tool_tag_buf_.size();
@@ -122,12 +134,13 @@ class TagFramer {
     void release_probe(const FrameSink& sink);
     void commit_probe_as_tool(const FrameSink& sink);
     void flush_tool_tag_buf(const FrameSink& sink);
-    void close_body(const FrameSink& sink);
+    void close_body(const FrameSink& sink, bool is_truncated = false);
     void route_content(std::string_view chunk, const FrameSink& sink);
 
     const FormatData* fmt_ = nullptr;
     BodyKind body_kind_ = BodyKind::content;
     ThinkBacktickState think_bt_{};
+    ThinkBacktickState content_bt_{};
     std::string tool_tag_buf_;
     std::optional<TagProbe> probe_;
 };
@@ -138,7 +151,7 @@ class RecipientFramer {
 
     void feed_token(int32_t token, const FrameSink& sink);
     void feed(std::string_view chunk, const FrameSink& sink);
-    void flush(const FrameSink& sink);
+    void flush(const FrameSink& sink, bool is_truncated = false);
     void on_tool_closed();
     std::size_t pending_bytes() const noexcept {
         return candidate_buf_.size() + inter_turn_whitespace_.size();
@@ -176,7 +189,7 @@ class RecipientFramer {
                                               std::string_view failed_piece, const FrameSink& sink);
     void emit_literal(std::string_view chunk, const FrameSink& sink);
     void commit_header(const FrameSink& sink);
-    void close_turn(const FrameSink& sink);
+    void close_turn(const FrameSink& sink, bool is_truncated = false);
     void flush_inter_turn_whitespace(const FrameSink& sink);
     void clear_candidate() noexcept;
     void update_word_boundary(std::string_view emitted) noexcept;
@@ -198,6 +211,7 @@ class RecipientFramer {
     std::size_t modifier_bytes_ = 0;
     std::string candidate_buf_;
     std::string inter_turn_whitespace_;
+    ThinkBacktickState content_bt_{};
 };
 
 using Framer = std::variant<HeaderFramer, TagFramer, RecipientFramer>;

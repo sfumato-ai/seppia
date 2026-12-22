@@ -74,8 +74,13 @@ bool convert_anthropic_user_blocks(const Json& blocks, Json& out_messages, int& 
                                    ? std::string{}
                                    : flatten_text_blocks(*content_it, "messages");
             if (const auto err_it = block.find("is_error");
-                err_it != block.end() && err_it->is_boolean() && err_it->get<bool>()) {
-                text = "[Tool Error]\n" + text;
+                err_it != block.end() && !err_it->is_null()) {
+                if (!err_it->is_boolean()) {
+                    throw BadRequest("tool_result 'is_error' must be a boolean", "messages");
+                }
+                if (err_it->get<bool>()) {
+                    text = "[Tool Error]\n" + text;
+                }
             }
             out_messages.push_back(
                 Json{{"role", "tool"}, {"tool_call_id", *call_id}, {"content", std::move(text)}});
@@ -141,11 +146,17 @@ bool convert_anthropic_assistant_blocks(const Json& blocks, Json& out_messages,
             const std::string* t = str_at(block, "thinking");
             if (!t) throw BadRequest("thinking block requires string 'thinking'", "messages");
             thinking += *t;
+        } else if (type && *type == "redacted_thinking") {
+            const std::string* data = str_at(block, "data");
+            if (!data) throw BadRequest("redacted_thinking block requires string 'data'", "messages");
         } else if (type && *type == "tool_use") {
             const std::string* id = str_at(block, "id");
             const std::string* name = str_at(block, "name");
             if (!id || !name) throw BadRequest("tool_use block requires 'id' and 'name'", "messages");
             const auto input_it = block.find("input");
+            if (input_it != block.end() && !input_it->is_null() && !input_it->is_object()) {
+                throw BadRequest("tool_use 'input' must be an object", "messages");
+            }
             const std::string args =
                 input_it == block.end() || input_it->is_null() ? "{}" : input_it->dump();
             tool_calls.push_back(Json{{"id", *id},
@@ -295,9 +306,9 @@ class AnthropicSseWriter final : public SseWriter {
         sink_.write(sse_event_frame("message_stop", Json{{"type", "message_stop"}}));
     }
 
-    void fail(std::string_view message, int) override {
+    void fail(std::string_view message, int, int status) override {
         close_block();
-        sink_.write(sse_event_frame("error", anthropic_error_body(500, message)));
+        sink_.write(sse_event_frame("error", anthropic_error_body(status, message)));
     }
 
   private:
@@ -364,11 +375,30 @@ Json anthropic_to_chat_body(const Json& body, bool require_max_tokens,
         throw BadRequest("'max_tokens' is required", "max_tokens");
     }
 
+    for (const char* unsupported : {"container", "mcp_servers", "context_management"}) {
+        if (const auto it = body.find(unsupported); it != body.end() && !it->is_null()) {
+            throw BadRequest(std::string("'") + unsupported + "' is not supported", unsupported);
+        }
+    }
+    if (const auto meta = body.find("metadata"); meta != body.end() && !meta->is_null()) {
+        if (!meta->is_object()) throw BadRequest("'metadata' must be an object", "metadata");
+    }
+    if (const auto tier = body.find("service_tier"); tier != body.end() && !tier->is_null()) {
+        if (!tier->is_string()) throw BadRequest("'service_tier' must be a string", "service_tier");
+    }
+
     Json messages = Json::array();
     bool sys_bp = false;
     if (const auto sys = body.find("system"); sys != body.end() && !sys->is_null()) {
         if (sys->is_array()) {
             for (const Json& block : *sys) {
+                if (block.is_object()) {
+                    if (const std::string* bt = str_at(block, "type");
+                        bt && (*bt == "image" || *bt == "image_url" || *bt == "input_image")) {
+                        throw BadRequest("image content blocks are not supported in 'system'",
+                                         "system");
+                    }
+                }
                 if (check_cache_control(block, total_breakpoints)) sys_bp = true;
             }
         }
@@ -384,7 +414,14 @@ Json anthropic_to_chat_body(const Json& body, bool require_max_tokens,
         Json mapped = Json::array();
         bool tool_bp = false;
         for (const Json& t : *tools) {
-            if (!t.is_object()) continue;
+            if (!t.is_object()) throw BadRequest("each tool entry must be an object", "tools");
+            if (const auto tt = t.find("type"); tt != t.end() && !tt->is_null()) {
+                if (!tt->is_string()) throw BadRequest("'tools[].type' must be a string", "tools");
+                const std::string& type_str = tt->get_ref<const std::string&>();
+                if (type_str != "custom" && type_str != "function") {
+                    throw BadRequest("unsupported tool type: " + type_str, "tools");
+                }
+            }
             if (check_cache_control(t, total_breakpoints)) tool_bp = true;
             if (t.contains("function")) {
                 mapped.push_back(t);
@@ -471,6 +508,10 @@ Json anthropic_to_chat_body(const Json& body, bool require_max_tokens,
         const std::string* type = str_at(*th, "type");
         if (!type) throw BadRequest("'thinking.type' must be a string", "thinking");
         if (*type == "disabled") {
+            if (const auto bt = th->find("budget_tokens"); bt != th->end() && !bt->is_null()) {
+                throw BadRequest("'thinking.budget_tokens' cannot be set when thinking is disabled",
+                                 "thinking");
+            }
             out["enable_thinking"] = false;
         } else if (*type == "enabled" || *type == "adaptive") {
             out["enable_thinking"] = true;
@@ -485,6 +526,12 @@ Json anthropic_to_chat_body(const Json& body, bool require_max_tokens,
     if (const auto oc = body.find("output_config"); oc != body.end() && !oc->is_null()) {
         if (!oc->is_object()) {
             throw BadRequest("'output_config' must be an object", "output_config");
+        }
+        if (const auto eff = oc->find("effort"); eff != oc->end() && !eff->is_null()) {
+            if (!eff->is_string()) {
+                throw BadRequest("'output_config.effort' must be a string", "output_config");
+            }
+            out["reasoning_effort"] = *eff;
         }
         if (const auto fmt = oc->find("format"); fmt != oc->end() && !fmt->is_null()) {
             if (!fmt->is_object()) {
@@ -514,6 +561,10 @@ Json anthropic_to_chat_body(const Json& body, bool require_max_tokens,
     }
 
     if (const auto stop = body.find("stop_sequences"); stop != body.end() && !stop->is_null()) {
+        if (!stop->is_array() ||
+            !std::all_of(stop->begin(), stop->end(), [](const Json& s) { return s.is_string(); })) {
+            throw BadRequest("'stop_sequences' must be an array of strings", "stop_sequences");
+        }
         out["stop"] = *stop;
     }
     for (const char* k :
@@ -579,9 +630,10 @@ Json anthropic_message_json(std::string_view id, std::string_view model_id,
 }
 
 Json anthropic_error_body(int status, std::string_view message) {
-    const char* kind = status == 400 ? "invalid_request_error"
+    const char* kind = status == 400   ? "invalid_request_error"
                        : status == 401 ? "authentication_error"
                        : status == 404 ? "not_found_error"
+                       : status == 405 ? "invalid_request_error"
                        : status == 413 ? "request_too_large"
                        : status == 429 ? "rate_limit_error"
                        : status == 503 ? "overloaded_error"

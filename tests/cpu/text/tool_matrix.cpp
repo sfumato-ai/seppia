@@ -431,7 +431,9 @@ void test_nemochonk_truncated_and_invalid_fallbacks() {
                 const Completion& c = parsed.accumulated;
                 SEPPIA_TEST_EQ(c.tool_calls.size(), std::size_t{1});
                 SEPPIA_TEST_EQ(c.tool_calls[0].name, tc.name);
-                SEPPIA_TEST_EQ(c.tool_calls[0].arguments, tc.args);
+                const std::string expect_args =
+                    (tc.args.empty() && with_eos) ? std::string("{}") : tc.args;
+                SEPPIA_TEST_EQ(c.tool_calls[0].arguments, expect_args);
                 SEPPIA_TEST_EQ(c.content, "");
                 SEPPIA_TEST_EQ(*c.finish_reason, with_eos ? "tool_calls" : "length");
             }
@@ -1576,6 +1578,7 @@ void test_inline_xml_special_tokens_all_schema_classes() {
             return out;
         };
 
+        const std::string pnl = spec.unwrap_param_newlines ? "\n" : "";
         for (int schema_kind = 0; schema_kind < 4; ++schema_kind) {
             StreamOptions opts;
             opts.tools = make_tools_for_schema(schema_kind);
@@ -1583,7 +1586,7 @@ void test_inline_xml_special_tokens_all_schema_classes() {
             {
                 std::vector<TokenPart> seq = {
                     {true, std::string(c.tool_open)},
-                    {false, open_fn("emit") + "\n" + open_param("payload", schema_kind) + "\n"},
+                    {false, open_fn("emit") + "\n" + open_param("payload", schema_kind) + pnl},
                 };
                 if (schema_kind == 1) {
                     seq.push_back({false, R"({"k":"path\\to\\file \"a )"});
@@ -1608,7 +1611,7 @@ void test_inline_xml_special_tokens_all_schema_classes() {
                     seq.push_back({true, std::string(c.stray_special)});
                     seq.push_back({false, " post"});
                 }
-                seq.push_back({false, "\n" + std::string(spec.param_close) + "\n" +
+                seq.push_back({false, pnl + std::string(spec.param_close) + "\n" +
                                           std::string(spec.invoke_close) + "\n"});
                 seq.push_back({true, std::string(c.tool_close)});
                 seq.push_back({true, std::string(c.eos)});
@@ -1654,7 +1657,7 @@ void test_inline_xml_special_tokens_all_schema_classes() {
             {
                 std::vector<TokenPart> blank_fn_seq = {
                     {true, std::string(c.tool_open)},
-                    {false, open_fn("emit") + "\n" + open_param("payload", schema_kind) + "\n"},
+                    {false, open_fn("emit") + "\n" + open_param("payload", schema_kind) + pnl},
                 };
                 if (schema_kind == 1) {
                     blank_fn_seq.push_back({false, R"({"s":")"});
@@ -1665,7 +1668,7 @@ void test_inline_xml_special_tokens_all_schema_classes() {
                     blank_fn_seq.push_back({true, std::string(c.tool_open)});
                     blank_fn_seq.push_back({false, open_fn("   ") + " tail"});
                 }
-                blank_fn_seq.push_back({false, "\n" + std::string(spec.param_close) + "\n" +
+                blank_fn_seq.push_back({false, pnl + std::string(spec.param_close) + "\n" +
                                                    std::string(spec.invoke_close) + "\n"});
                 blank_fn_seq.push_back({true, std::string(c.tool_close)});
                 blank_fn_seq.push_back({true, std::string(c.eos)});
@@ -1696,10 +1699,10 @@ void test_inline_xml_special_tokens_all_schema_classes() {
             {
                 std::vector<TokenPart> recover_seq = {
                     {true, std::string(c.tool_open)},
-                    {false, open_fn("emit") + "\n" + open_param("payload", schema_kind) + "\n"},
+                    {false, open_fn("emit") + "\n" + open_param("payload", schema_kind) + pnl},
                     {false, schema_kind == 1 ? R"({"a":1})" : "partial"},
                     {true, std::string(c.tool_open)},
-                    {false, open_fn("bash") + "\n" + open_param("cmd", 0) + "\nls\n" +
+                    {false, open_fn("bash") + "\n" + open_param("cmd", 0) + pnl + "ls" + pnl +
                                 std::string(spec.param_close) + "\n" +
                                 std::string(spec.invoke_close) + "\n"},
                     {true, std::string(c.tool_close)},
@@ -2231,10 +2234,8 @@ void test_xml_literal_inner_tags_matrix() {
                     split_parts(eof_after_param_close, regime, 46604u));
                 const ParsedPair parsed = parse_both_modes(enc.fmt, enc.ids, {}, opts);
                 SEPPIA_TEST_EQ(parsed.accumulated.tool_calls.size(), std::size_t{1});
-                SEPPIA_TEST_EQ(OJson::parse(parsed.accumulated.tool_calls[0].arguments)
-                                   .at("content")
-                                   .get<std::string>(),
-                               "hello");
+                SEPPIA_TEST_EQ(parsed.accumulated.tool_calls[0].arguments,
+                               R"({"content":"hello")");
                 SEPPIA_TEST_EQ(*parsed.accumulated.finish_reason, "length");
             }
             {
@@ -2243,9 +2244,8 @@ void test_xml_literal_inner_tags_matrix() {
                     split_parts(eof_mid_second_param, regime, 46605u));
                 const ParsedPair parsed = parse_both_modes(enc.fmt, enc.ids, {}, opts);
                 SEPPIA_TEST_EQ(parsed.accumulated.tool_calls.size(), std::size_t{1});
-                const OJson args = OJson::parse(parsed.accumulated.tool_calls[0].arguments);
-                SEPPIA_TEST_EQ(args.at("content").get<std::string>(), "A</parameter>B");
-                SEPPIA_TEST_EQ(args.at("path").get<std::string>(), "out.txt");
+                SEPPIA_TEST_EQ(parsed.accumulated.tool_calls[0].arguments,
+                               R"({"content":"A</parameter>B","path":"out.txt)");
                 SEPPIA_TEST_EQ(*parsed.accumulated.finish_reason, "length");
             }
         }
@@ -2703,10 +2703,16 @@ void test_exhaustive_combinatorial_delimiter_fuzzer() {
             SEPPIA_TEST_EQ(*got.finish_reason, tc.expect_finish);
             SEPPIA_TEST_EQ(got.tool_calls.size(), std::size_t{tc.expect_second_read ? 2u : 1u});
             SEPPIA_TEST_EQ(got.tool_calls[0].name, "write");
-            const OJson args = OJson::parse(got.tool_calls[0].arguments);
-            SEPPIA_TEST_EQ(args.at("content").get<std::string>(), tc.expect_content);
-            if (!tc.expect_path.empty()) {
-                SEPPIA_TEST_EQ(args.at("path").get<std::string>(), tc.expect_path);
+            if (tc.expect_finish == "length") {
+                SEPPIA_TEST_CHECK(!OJson::accept(got.tool_calls[0].arguments));
+                SEPPIA_TEST_CHECK(got.tool_calls[0].arguments.find(tc.expect_content) !=
+                                  std::string::npos);
+            } else {
+                const OJson args = OJson::parse(got.tool_calls[0].arguments);
+                SEPPIA_TEST_EQ(args.at("content").get<std::string>(), tc.expect_content);
+                if (!tc.expect_path.empty()) {
+                    SEPPIA_TEST_EQ(args.at("path").get<std::string>(), tc.expect_path);
+                }
             }
             if (tc.expect_second_read) {
                 SEPPIA_TEST_EQ(got.tool_calls[1].name, "read");
@@ -2808,6 +2814,114 @@ void test_exhaustive_combinatorial_delimiter_fuzzer() {
     SEPPIA_TEST_CHECK(total_runs >= std::size_t{6000});
 }
 
+void test_wave_r5_coercion_and_parsers() {
+    {
+        const ChatDialect& ds_d = models::deepseek::chat_dialect();
+        SEPPIA_TEST_CHECK(!ds_d.tag_tools.unwrap_param_newlines);
+        const std::array<std::string_view, 5> ds_specials = {
+            "<｜begin▁of▁sentence｜>", "<｜end▁of▁sentence｜>", "<think>", "</think>", "<｜image｜>",
+        };
+        const ChatFormat ds = test::make_chat_format(ds_specials, ds_d.fallback_template, ds_d);
+        const std::string raw =
+            "<｜DSML｜function_calls><｜DSML｜invoke name=\"write_file\">\n"
+            "<｜DSML｜parameter name=\"content\" string=\"true\">\nleading and trailing\n</｜DSML｜parameter>\n"
+            "</｜DSML｜invoke></｜DSML｜function_calls><｜end▁of▁sentence｜>";
+        const Completion c = parse_both_modes(
+            ds, ds.tokenizer().encode(raw, true), ds.no_thinking_prefill(), {}).accumulated;
+        SEPPIA_TEST_EQ(c.tool_calls.size(), std::size_t{1});
+        SEPPIA_TEST_EQ(OJson::parse(c.tool_calls[0].arguments).at("content").get<std::string>(),
+                       "\nleading and trailing\n");
+    }
+
+    {
+        const ChatFormat qwen = test::make_qwen4_chat_format();
+        StreamOptions opts;
+        opts.tools = OJson::parse(R"([{
+            "type": "function",
+            "function": {
+                "name": "update",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "any_null": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+                        "any_num": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+                        "one_null": {"oneOf": [{"type": "string"}, {"type": "null"}]},
+                        "one_bool": {"oneOf": [{"type": "string"}, {"type": "null"}]},
+                        "oa_null": {"type": "string", "nullable": true},
+                        "arr_null": {"type": ["string", "null"]},
+                        "strict_str": {"type": "string"}
+                    }
+                }
+            }
+        }])");
+        const std::string raw =
+            "<tool_call>\n<function=update>\n"
+            "<parameter=any_null>\nnull\n</parameter>\n"
+            "<parameter=any_num>\n123\n</parameter>\n"
+            "<parameter=one_null>\nNone\n</parameter>\n"
+            "<parameter=one_bool>\ntrue\n</parameter>\n"
+            "<parameter=oa_null>\nnull\n</parameter>\n"
+            "<parameter=arr_null>\nNone\n</parameter>\n"
+            "<parameter=strict_str>\nnull\n</parameter>\n"
+            "</function>\n</tool_call><|im_end|>";
+        const Completion c = parse_both_modes(
+            qwen, qwen.tokenizer().encode(raw, true), qwen.no_thinking_prefill(), opts).accumulated;
+        SEPPIA_TEST_EQ(c.tool_calls.size(), std::size_t{1});
+        const OJson args = OJson::parse(c.tool_calls[0].arguments);
+        SEPPIA_TEST_CHECK(args.at("any_null").is_null());
+        SEPPIA_TEST_EQ(args.at("any_num").get<std::string>(), "123");
+        SEPPIA_TEST_CHECK(args.at("one_null").is_null());
+        SEPPIA_TEST_EQ(args.at("one_bool").get<std::string>(), "true");
+        SEPPIA_TEST_CHECK(args.at("oa_null").is_null());
+        SEPPIA_TEST_CHECK(args.at("arr_null").is_null());
+        SEPPIA_TEST_EQ(args.at("strict_str").get<std::string>(), "null");
+    }
+
+    {
+        const ChatFormat ink = test::make_inkling2_chat_format("{{ messages[0].content }}");
+        const std::string stringified =
+            "<|message_model|>read<|content_invoke_tool_json|>"
+            R"({"name":"read","args":"{\"path\":\"/a.txt\",\"n\":2}"})"
+            "<|end_message|><|content_model_end_sampling|>";
+        const Completion c1 =
+            parse_both_modes(ink, ink.tokenizer().encode(stringified, true)).accumulated;
+        SEPPIA_TEST_EQ(c1.tool_calls.size(), std::size_t{1});
+        SEPPIA_TEST_EQ(c1.tool_calls[0].name, "read");
+        SEPPIA_TEST_EQ(OJson::parse(c1.tool_calls[0].arguments).at("path").get<std::string>(), "/a.txt");
+        SEPPIA_TEST_EQ(OJson::parse(c1.tool_calls[0].arguments).at("n").get<int>(), 2);
+
+        const std::string trailing =
+            "<|message_model|>read<|content_invoke_tool_json|>"
+            R"({"name":"read","args":{"path":"/b.txt"},"id":"call_99","extra":{"k":1}})"
+            "<|end_message|><|content_model_end_sampling|>";
+        const Completion c2 =
+            parse_both_modes(ink, ink.tokenizer().encode(trailing, true)).accumulated;
+        SEPPIA_TEST_EQ(c2.tool_calls.size(), std::size_t{1});
+        SEPPIA_TEST_EQ(c2.tool_calls[0].name, "read");
+        SEPPIA_TEST_EQ(c2.tool_calls[0].arguments, R"({"path":"/b.txt"})");
+    }
+
+    {
+        const ChatFormat nemo = test::make_nemochonk_chat_format();
+        const std::string single_empty = "[TOOL_CALLS]noop[ARGS]</s>";
+        const Completion c1 =
+            parse_both_modes(nemo, nemo.tokenizer().encode(single_empty, true)).accumulated;
+        SEPPIA_TEST_EQ(c1.tool_calls.size(), std::size_t{1});
+        SEPPIA_TEST_EQ(c1.tool_calls[0].name, "noop");
+        SEPPIA_TEST_EQ(c1.tool_calls[0].arguments, "{}");
+
+        const std::string chained =
+            "[TOOL_CALLS]noop[ARGS][TOOL_CALLS]read[ARGS]{\"path\":\"/x\"}</s>";
+        const Completion c2 =
+            parse_both_modes(nemo, nemo.tokenizer().encode(chained, true)).accumulated;
+        SEPPIA_TEST_EQ(c2.tool_calls.size(), std::size_t{2});
+        SEPPIA_TEST_EQ(c2.tool_calls[0].name, "noop");
+        SEPPIA_TEST_EQ(c2.tool_calls[0].arguments, "{}");
+        SEPPIA_TEST_EQ(c2.tool_calls[1].name, "read");
+        SEPPIA_TEST_EQ(c2.tool_calls[1].arguments, R"({"path":"/x"})");
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -2824,5 +2938,6 @@ int main() {
         test_write_file_with_literal_tool_and_think_tags();
         test_xml_literal_inner_tags_matrix();
         test_exhaustive_combinatorial_delimiter_fuzzer();
+        test_wave_r5_coercion_and_parsers();
     });
 }

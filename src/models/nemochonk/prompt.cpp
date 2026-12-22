@@ -5,19 +5,10 @@ namespace seppia::models::nemochonk {
 namespace {
 
 inline constexpr std::string_view k_nemochonk_default_template =
-    R"jinja({%- macro rstrip_spaces(s) -%}
-    {%- set ns_r = namespace(end=s | length) -%}
-    {%- for _ in range(s | length) -%}
-        {%- if ns_r.end > 0 and s[ns_r.end - 1] == ' ' -%}
-            {%- set ns_r.end = ns_r.end - 1 -%}
-        {%- endif -%}
-    {%- endfor -%}
-    {{- s[:ns_r.end] -}}
-{%- endmacro -%}
-{%- macro content(message, state, trim_tail=false, keep_think=true) -%}
+    R"jinja({%- macro content(message, state, trim_tail=false, keep_think=true) -%}
     {%- set state.sep = '\n\n' if state.text else '' -%}
     {%- if message.content is string and message.content -%}
-        {{- state.sep + (rstrip_spaces(message.content) if trim_tail else message.content) -}}
+        {{- state.sep + (message.content.rstrip(' ') if trim_tail else message.content) -}}
         {%- set state.text = true -%}
     {%- elif message.content -%}
         {%- set ns_c = namespace(last_text=-1) -%}
@@ -29,7 +20,7 @@ inline constexpr std::string_view k_nemochonk_default_template =
         {%- for part in message.content -%}
             {%- if part.type == 'text' -%}
                 {%- if part.text -%}
-                    {%- set t = rstrip_spaces(part.text) if (trim_tail and loop.index0 == ns_c.last_text) else part.text -%}
+                    {%- set t = part.text.rstrip(' ') if (trim_tail and loop.index0 == ns_c.last_text) else part.text -%}
                     {{- state.sep + t -}}
                     {%- set state.sep = '' -%}
                     {%- set state.text = true -%}

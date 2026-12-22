@@ -103,11 +103,19 @@ std::vector<ImagePart> collect_images(const Json& messages) {
     for (std::size_t i = 0; i < messages.size(); ++i) {
         const Json& message = messages[i];
         if (!message.is_object()) continue;
+        const std::string* role = string_at(message, "role");
         const auto content = message.find("content");
         if (content == message.end() || !content->is_array()) continue;
         for (std::size_t j = 0; j < content->size(); ++j) {
             const Json& part = (*content)[j];
             if (!is_image_part(part)) continue;
+
+            if (role != nullptr && *role != "user" && *role != "tool") {
+                throw BadRequest(
+                    "image content parts are only supported in user and tool messages (got role '" +
+                        *role + "')",
+                    "messages");
+            }
 
             ImagePart found;
             found.where = "messages[" + std::to_string(i) + "].content[" + std::to_string(j) + "]";
@@ -136,10 +144,16 @@ std::vector<ImagePart> collect_images(const Json& messages) {
     return parts;
 }
 
+struct ExpandedImageSpan {
+    int start_pos = 0;
+    int token_count = 0;
+};
+
 void expand_images(const std::vector<ImagePart>& parts, const ImageOptions& options,
                    int32_t placeholder_id, int32_t image_start_id, int32_t image_end_id,
                    CancelToken cancel, std::vector<int32_t>& ids,
-                   std::vector<PromptImage>& images) {
+                   std::vector<PromptImage>& images,
+                   std::vector<ExpandedImageSpan>& spans_out) {
     const auto placeholders = std::count(ids.begin(), ids.end(), placeholder_id);
     if (placeholders != static_cast<std::ptrdiff_t>(parts.size())) {
         throw BadRequest(
@@ -221,6 +235,8 @@ void expand_images(const std::vector<ImagePart>& parts, const ImageOptions& opti
         static_cast<std::size_t>((image_start_id >= 0 ? 1 : 0) + (image_end_id >= 0 ? 1 : 0)) *
         decoded.size();
     expanded.reserve(ids.size() + static_cast<std::size_t>(total_image_tokens) + extra_wrap);
+    spans_out.clear();
+    spans_out.reserve(decoded.size());
     std::size_t next = 0;
     for (const int32_t id : ids) {
         if (id != placeholder_id) {
@@ -228,6 +244,7 @@ void expand_images(const std::vector<ImagePart>& parts, const ImageOptions& opti
             continue;
         }
         image::Image& img = decoded[next++];
+        const int wrap_start = static_cast<int>(expanded.size());
         if (image_start_id >= 0) expanded.push_back(image_start_id);
         PromptImage entry;
         entry.token_pos = static_cast<int>(expanded.size());
@@ -236,10 +253,38 @@ void expand_images(const std::vector<ImagePart>& parts, const ImageOptions& opti
         const int count = img.tokens();
         for (int k = 0; k < count; ++k) expanded.push_back(image::token_id(img.hash, k));
         if (image_end_id >= 0) expanded.push_back(image_end_id);
+        spans_out.push_back(ExpandedImageSpan{
+            .start_pos = wrap_start,
+            .token_count = static_cast<int>(expanded.size()) - wrap_start,
+        });
         entry.rgb = std::make_shared<const std::vector<uint8_t>>(std::move(img.rgb));
         images.push_back(std::move(entry));
     }
     ids = std::move(expanded);
+}
+
+void expand_prefix_images(std::vector<int32_t>& prefix_ids, int32_t placeholder_id,
+                          const std::vector<int32_t>& full_expanded_ids,
+                          const std::vector<ExpandedImageSpan>& spans) {
+    if (spans.empty()) return;
+    std::vector<int32_t> expanded;
+    expanded.reserve(prefix_ids.size() + 64);
+    std::size_t img_idx = 0;
+    for (const int32_t id : prefix_ids) {
+        if (id != placeholder_id) {
+            expanded.push_back(id);
+            continue;
+        }
+        if (img_idx >= spans.size()) {
+            expanded.push_back(id);
+            continue;
+        }
+        const ExpandedImageSpan span = spans[img_idx++];
+        const auto first = full_expanded_ids.begin() + static_cast<std::ptrdiff_t>(span.start_pos);
+        expanded.insert(expanded.end(), first,
+                        first + static_cast<std::ptrdiff_t>(span.token_count));
+    }
+    prefix_ids = std::move(expanded);
 }
 
 Json usage_json(int prompt_tokens, int completion_tokens, int cached_tokens,
@@ -346,6 +391,19 @@ text::ToolChoice parse_tool_choice(const Json& body, const Json* tools_ptr,
     const Json* tc = find_non_null(body, "tool_choice");
     if (tc == nullptr) return choice;
 
+    const auto collect_tool_names = [](const Json* tools) {
+        std::vector<std::string> names;
+        if (tools == nullptr || !tools->is_array()) return names;
+        for (const Json& t : *tools) {
+            if (!t.is_object()) continue;
+            const auto fn = t.find("function");
+            const Json* obj = (fn != t.end() && fn->is_object()) ? &*fn : &t;
+            const std::string* name = string_at(*obj, "name");
+            if (name != nullptr && !name->empty()) names.push_back(*name);
+        }
+        return names;
+    };
+
     if (tc->is_string()) {
         const std::string& s = tc->get_ref<const std::string&>();
         if (s == "auto") {
@@ -359,49 +417,91 @@ text::ToolChoice parse_tool_choice(const Json& body, const Json* tools_ptr,
         }
     } else if (tc->is_object()) {
         const std::string* type = string_at(*tc, "type");
-        const auto fn = tc->find("function");
-        const std::string* name =
-            (fn != tc->end() && fn->is_object()) ? string_at(*fn, "name") : nullptr;
-        if (type == nullptr || *type != "function" || name == nullptr || name->empty()) {
-            throw BadRequest(
-                R"('tool_choice' object must be {"type": "function", "function": {"name": "..."}})",
-                "tool_choice");
+        if (type != nullptr && *type == "allowed_tools") {
+            const std::string* mode = string_at(*tc, "mode");
+            if (mode == nullptr || (*mode != "auto" && *mode != "required")) {
+                throw BadRequest("'tool_choice.mode' must be 'auto' or 'required'", "tool_choice");
+            }
+            const auto allowed_it = tc->find("tools");
+            if (allowed_it == tc->end() || !allowed_it->is_array()) {
+                throw BadRequest("'tool_choice.tools' must be an array", "tool_choice");
+            }
+            const std::vector<std::string> available = collect_tool_names(tools_ptr);
+            std::vector<std::string> subset;
+            subset.reserve(allowed_it->size());
+            for (const Json& entry : *allowed_it) {
+                if (!entry.is_object()) {
+                    throw BadRequest("each entry in 'tool_choice.tools' must be an object",
+                                     "tool_choice");
+                }
+                const std::string* entry_type = string_at(entry, "type");
+                if (entry_type == nullptr || *entry_type != "function") {
+                    throw BadRequest("each entry in 'tool_choice.tools' must have type 'function'",
+                                     "tool_choice");
+                }
+                const auto fn = entry.find("function");
+                const std::string* name =
+                    (fn != entry.end() && fn->is_object()) ? string_at(*fn, "name")
+                                                           : string_at(entry, "name");
+                if (name == nullptr || name->empty()) {
+                    throw BadRequest("each entry in 'tool_choice.tools' requires a function name",
+                                     "tool_choice");
+                }
+                if (std::find(available.begin(), available.end(), *name) == available.end()) {
+                    throw BadRequest("tool_choice allowed tool '" + *name + "' is not in 'tools'",
+                                     "tool_choice");
+                }
+                if (std::find(subset.begin(), subset.end(), *name) == subset.end()) {
+                    subset.push_back(*name);
+                }
+            }
+            if (subset.empty()) {
+                if (*mode == "required") {
+                    throw BadRequest(
+                        "'tool_choice' allowed_tools with mode='required' requires at least one tool",
+                        "tool_choice");
+                }
+                choice.kind = text::ToolChoiceKind::none;
+            } else {
+                choice.kind = text::ToolChoiceKind::allowed_tools;
+                choice.require_tool = (*mode == "required");
+                choice.allowed_names = std::move(subset);
+            }
+        } else {
+            const auto fn = tc->find("function");
+            const std::string* name =
+                (fn != tc->end() && fn->is_object()) ? string_at(*fn, "name") : nullptr;
+            if (type == nullptr || *type != "function" || name == nullptr || name->empty()) {
+                throw BadRequest(
+                    R"('tool_choice' object must be {"type": "function", "function": {"name": "..."}})",
+                    "tool_choice");
+            }
+            choice.kind = text::ToolChoiceKind::named;
+            choice.function_name = *name;
         }
-        choice.kind = text::ToolChoiceKind::named;
-        choice.function_name = *name;
     } else {
         throw BadRequest("'tool_choice' must be a string or an object", "tool_choice");
     }
 
     if (!choice.is_constrained()) return choice;
 
+    const std::vector<std::string> available = collect_tool_names(tools_ptr);
     if (tools_ptr == nullptr || !tools_ptr->is_array() || tools_ptr->empty()) {
         throw BadRequest("'tool_choice' requires a non-empty 'tools' list", "tool_choice");
     }
-    bool found_any = false;
-    bool found_named = false;
-    for (const Json& t : *tools_ptr) {
-        if (!t.is_object()) continue;
-        const auto fn = t.find("function");
-        const Json* obj = (fn != t.end() && fn->is_object()) ? &*fn : &t;
-        const std::string* name = string_at(*obj, "name");
-        if (name == nullptr || name->empty()) continue;
-        found_any = true;
-        if (choice.kind == text::ToolChoiceKind::named && *name == choice.function_name) {
-            found_named = true;
-        }
-    }
-    if (!found_any) {
+    if (available.empty()) {
         throw BadRequest("'tool_choice' requires at least one valid function in 'tools'",
                          "tool_choice");
     }
-    if (choice.kind == text::ToolChoiceKind::named && !found_named) {
+    if (choice.kind == text::ToolChoiceKind::named &&
+        std::find(available.begin(), available.end(), choice.function_name) == available.end()) {
         throw BadRequest("tool_choice function '" + choice.function_name + "' is not in 'tools'",
                          "tool_choice");
     }
     if (!structured_outputs) {
-        throw BadRequest("constrained 'tool_choice' requires structured outputs (--structured-outputs on)",
-                         "tool_choice");
+        throw BadRequest(
+            "constrained 'tool_choice' requires structured outputs (--structured-outputs on)",
+            "tool_choice");
     }
     return choice;
 }
@@ -718,16 +818,15 @@ ChatRequest parse_request(const Json& body, const text::ChatFormat& fmt, int max
     chat_opts.reasoning_effort = std::move(effort);
     chat_opts.enable_thinking = enable_thinking;
     chat_opts.template_kwargs = std::move(kwargs);
-    chat_opts.force_tool_call = tool_choice.is_constrained();
+    chat_opts.force_tool_call = tool_choice.forces_tool_call();
     chat_opts.constrain_json = response_format.is_constrained();
     if (response_format.kind == text::ResponseFormatKind::json_schema) {
         chat_opts.response_json_schema = response_format.schema_json;
     }
 
     static const Json k_absent;
-    const bool tools_none = tool_choice.kind == text::ToolChoiceKind::none;
     const Json& msg_ref = messages == body.end() ? k_absent : *messages;
-    const Json& tools_ref = (tools_ptr == nullptr || tools_none) ? k_absent : *tools_ptr;
+    const Json& tools_ref = (tools_ptr == nullptr) ? k_absent : *tools_ptr;
 
     std::vector<ImagePart> image_parts = collect_images(msg_ref);
     if (!image_parts.empty() && !image_options.enabled) {
@@ -748,10 +847,11 @@ ChatRequest parse_request(const Json& body, const text::ChatFormat& fmt, int max
 
     text::RenderedPrompt rendered = fmt.render(*render_messages, tools_ref, chat_opts);
     ChatRequest req;
+    std::vector<ExpandedImageSpan> image_spans;
+    const int32_t placeholder_id = fmt.image_placeholder_id();
     if (!image_parts.empty()) {
-        const int32_t placeholder_id = fmt.image_placeholder_id();
         expand_images(image_parts, image_options, placeholder_id, fmt.image_start_id(),
-                      fmt.image_end_id(), options.cancel, rendered.ids, req.images);
+                      fmt.image_end_id(), options.cancel, rendered.ids, req.images, image_spans);
     }
 
     const int64_t room = static_cast<int64_t>(max_model_len) - static_cast<int64_t>(rendered.ids.size());
@@ -801,6 +901,9 @@ ChatRequest parse_request(const Json& body, const text::ChatFormat& fmt, int max
             prefix_r = fmt.render(slice, tools_ref, chat_opts);
         } catch (const text::ChatError&) {
             return;
+        }
+        if (!image_spans.empty()) {
+            expand_prefix_images(prefix_r.ids, placeholder_id, rendered.ids, image_spans);
         }
         const int split_pos = static_cast<int>(prefix_r.ids.size()) - prefix_r.gen_prompt_tokens;
         if (split_pos <= prev_split || split_pos >= max_split_exclusive ||
@@ -870,6 +973,9 @@ Json error_body(int status, std::string_view message, const std::optional<std::s
     const char* kind = status == 400   ? "invalid_request_error"
                        : status == 401 ? "authentication_error"
                        : status == 404 ? "not_found_error"
+                       : status == 405 ? "invalid_request_error"
+                       : status == 413 ? "invalid_request_error"
+                       : status == 429 ? "rate_limit_error"
                        : status == 503 ? "server_busy"
                                        : "server_error";
     return Json{{"error",
