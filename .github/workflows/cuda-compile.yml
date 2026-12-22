@@ -41,7 +41,7 @@ jobs:
   linux-cuda:
     name: Linux CUDA ${{ matrix.cuda_ver }} (${{ matrix.label }})
     runs-on: ubuntu-22.04
-    timeout-minutes: 45
+    timeout-minutes: 75
     strategy:
       fail-fast: false
       matrix:
@@ -199,7 +199,7 @@ jobs:
   windows-cu128:
     name: Windows MSVC 2022 + CUDA 12.8 (${{ matrix.label }})
     runs-on: windows-2022
-    timeout-minutes: 45
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
