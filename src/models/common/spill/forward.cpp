@@ -1893,12 +1893,6 @@ int SpillMoe::crossover_tokens() const noexcept {
     return impl_ != nullptr ? impl_->crossover_tokens : 0;
 }
 
-int SpillMoe::min_prefill_split_tokens() const noexcept {
-    if (impl_ == nullptr) return 0;
-    return compute_spilled_prefill_split_tokens(impl_->current_off_gpu_bytes(),
-                                                impl_->measured_pcie_gbps);
-}
-
 double SpillMoe::measured_pcie_gbps() const noexcept {
     return impl_ != nullptr ? impl_->measured_pcie_gbps : 0.0;
 }

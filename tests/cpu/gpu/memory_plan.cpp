@@ -3057,8 +3057,9 @@ void test_v083_1m_reject_hints_and_ckpt2_non_elastic_gate() {
         SEPPIA_TEST_CHECK(int8_max > 0);
         SEPPIA_TEST_CHECK(int8_max < 1048576);
         SEPPIA_TEST_CHECK(seal2_max > int8_max);
-        SEPPIA_TEST_CHECK(plan.reject_reason.find("--kv ") != std::string::npos ||
+        SEPPIA_TEST_CHECK(plan.reject_reason.find("--quant kv=") != std::string::npos ||
                           plan.reject_reason.find("--ctx ") != std::string::npos);
+        SEPPIA_TEST_CHECK(plan.reject_reason.find("--kv ") == std::string::npos);
     }
 
     {

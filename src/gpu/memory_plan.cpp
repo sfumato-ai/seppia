@@ -989,18 +989,18 @@ std::string format_kv_fit_hint(const std::array<int, kv::k_format_count>& max_by
     }
     if (fit_fmt.has_value()) {
         if (cur_ctx > 0) {
-            return "; try --ctx " + std::to_string(cur_ctx) + " or --kv " +
+            return "; try --ctx " + std::to_string(cur_ctx) + " or --quant kv=" +
                    std::string(kv::name_of(*fit_fmt));
         }
-        return "; try --kv " + std::string(kv::name_of(*fit_fmt));
+        return "; try --quant kv=" + std::string(kv::name_of(*fit_fmt));
     }
     if (best_ctx > 0) {
         if (best_fmt != cur_fmt && cur_ctx > 0) {
-            return "; max context is " + std::to_string(cur_ctx) + " tokens with --kv " +
+            return "; max context is " + std::to_string(cur_ctx) + " tokens with --quant kv=" +
                    std::string(kv::name_of(cur_fmt)) + " or " + std::to_string(best_ctx) +
-                   " tokens with --kv " + std::string(kv::name_of(best_fmt));
+                   " tokens with --quant kv=" + std::string(kv::name_of(best_fmt));
         }
-        return "; max context is " + std::to_string(best_ctx) + " tokens with --kv " +
+        return "; max context is " + std::to_string(best_ctx) + " tokens with --quant kv=" +
                std::string(kv::name_of(best_fmt));
     }
     return {};

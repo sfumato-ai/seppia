@@ -274,7 +274,6 @@ class SpillMoe {
     int live_slots(int layer_index) const noexcept;
     int max_slots(int layer_index) const noexcept;
     int crossover_tokens() const noexcept;
-    int min_prefill_split_tokens() const noexcept;
     double measured_pcie_gbps() const noexcept;
     std::size_t lent_bytes() const noexcept;
     bool is_fallback_vmm() const noexcept;
