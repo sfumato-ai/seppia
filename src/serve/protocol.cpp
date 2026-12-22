@@ -6,7 +6,6 @@
 
 #include <atomic>
 #include <cstdio>
-#include <random>
 
 #include <string>
 #include <utility>
@@ -346,14 +345,6 @@ uint64_t load_le64(const uint8_t* p) noexcept {
     return v;
 }
 
-std::string random_req_id() {
-    thread_local std::mt19937_64 rng{
-        std::random_device{}() ^ (static_cast<uint64_t>(std::random_device{}()) << 32)};
-    char buf[24];
-    std::snprintf(buf, sizeof(buf), "req_%016llx", static_cast<unsigned long long>(rng()));
-    return std::string(buf, 20);
-}
-
 }  // namespace
 
 uint64_t siphash24(uint64_t k0, uint64_t k1, std::span<const uint8_t> data) noexcept {
@@ -434,16 +425,16 @@ std::string compute_prefix_hash_hex(std::string_view model_id, uint64_t tenant_n
 
 std::string resolve_request_id(std::string_view incoming, bool& invalid_crlf) {
     invalid_crlf = false;
-    if (incoming.empty()) return random_req_id();
+    if (incoming.empty()) return random_request_id();
     for (unsigned char c : incoming) {
         if (c == '\r' || c == '\n') {
             invalid_crlf = true;
             return {};
         }
     }
-    if (incoming.size() > 128) return random_req_id();
+    if (incoming.size() > 128) return random_request_id();
     for (unsigned char c : incoming) {
-        if (c < 0x21 || c > 0x7E) return random_req_id();
+        if (c < 0x21 || c > 0x7E) return random_request_id();
     }
     return std::string(incoming);
 }

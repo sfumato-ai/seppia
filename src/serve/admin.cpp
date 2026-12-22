@@ -36,6 +36,11 @@ bool is_path_within(const std::filesystem::path& base, const std::filesystem::pa
     return true;
 }
 
+int retry_after_seconds(double deficit, int limit_per_min) noexcept {
+    const double rate_s = static_cast<double>(limit_per_min) / 60.0;
+    return std::max(1, static_cast<int>(std::ceil(deficit / std::max(rate_s, 1e-9))));
+}
+
 bool has_safetensors_ext(const std::filesystem::path& p) {
     return parse::iequals_ascii(os::path_utf8(p.extension()), ".safetensors");
 }
@@ -230,10 +235,8 @@ AdmitResult RateLimiter::try_admit_rpm() {
     if (rpm_limit_ == 0) return {AdmitStatus::ok, true, 0};
     refill_locked(now_ms_locked());
     if (rpm_tokens_ < 1.0) {
-        const double deficit = 1.0 - rpm_tokens_;
-        const double rate_s = static_cast<double>(rpm_limit_) / 60.0;
-        const int retry_s = static_cast<int>(std::ceil(deficit / std::max(rate_s, 1e-9)));
-        return {AdmitStatus::rate_limited, false, std::max(1, retry_s)};
+        return {AdmitStatus::rate_limited, false,
+                retry_after_seconds(1.0 - rpm_tokens_, rpm_limit_)};
     }
     rpm_tokens_ = std::max(0.0, rpm_tokens_ - 1.0);
     return {AdmitStatus::ok, true, 0};
@@ -248,10 +251,8 @@ AdmitResult RateLimiter::try_admit_tpm(int prompt_tokens) {
     refill_locked(now_ms_locked());
     const double need_tok = static_cast<double>(prompt_tokens);
     if (tpm_tokens_ < need_tok) {
-        const double deficit = need_tok - tpm_tokens_;
-        const double rate_s = static_cast<double>(tpm_limit_) / 60.0;
-        const int retry_s = static_cast<int>(std::ceil(deficit / std::max(rate_s, 1e-9)));
-        return {AdmitStatus::rate_limited, false, std::max(1, retry_s)};
+        return {AdmitStatus::rate_limited, false,
+                retry_after_seconds(need_tok - tpm_tokens_, tpm_limit_)};
     }
     tpm_tokens_ = std::max(0.0, tpm_tokens_ - need_tok);
     return {AdmitStatus::ok, true, 0};
@@ -268,16 +269,12 @@ AdmitResult RateLimiter::try_admit(int prompt_tokens) {
     const double need_tok = static_cast<double>(std::max(0, prompt_tokens));
     int retry_s = 0;
     if (rpm_limit_ > 0 && rpm_tokens_ < 1.0) {
-        const double deficit = 1.0 - rpm_tokens_;
-        const double rate_s = static_cast<double>(rpm_limit_) / 60.0;
-        retry_s = std::max(retry_s, static_cast<int>(std::ceil(deficit / std::max(rate_s, 1e-9))));
+        retry_s = std::max(retry_s, retry_after_seconds(1.0 - rpm_tokens_, rpm_limit_));
     }
     if (tpm_limit_ > 0 && tpm_tokens_ < need_tok) {
-        const double deficit = need_tok - tpm_tokens_;
-        const double rate_s = static_cast<double>(tpm_limit_) / 60.0;
-        retry_s = std::max(retry_s, static_cast<int>(std::ceil(deficit / std::max(rate_s, 1e-9))));
+        retry_s = std::max(retry_s, retry_after_seconds(need_tok - tpm_tokens_, tpm_limit_));
     }
-    if (retry_s > 0) return {AdmitStatus::rate_limited, false, std::max(1, retry_s)};
+    if (retry_s > 0) return {AdmitStatus::rate_limited, false, retry_s};
 
     if (rpm_limit_ > 0) rpm_tokens_ = std::max(0.0, rpm_tokens_ - 1.0);
     if (tpm_limit_ > 0) tpm_tokens_ = std::max(0.0, tpm_tokens_ - need_tok);
@@ -389,7 +386,7 @@ bool resolve_lora_path(const std::filesystem::path& canonical_lora_dir, std::str
         return true;
     }
     http_status_out = 400;
-    err_out = "LoRA path must be a .safetensors file or PEFT directory";
+    err_out = "LoRA path must be a .safetensors/.gguf file or PEFT directory";
     return false;
 }
 

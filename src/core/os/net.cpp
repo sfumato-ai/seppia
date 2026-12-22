@@ -168,7 +168,8 @@ SocketHandle listen_tcp(std::string_view host, int port, int backlog, int& bound
         (void)::setsockopt(to_native(fd), SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
 #endif
         if (cur->ai_family == AF_INET6) {
-            const int v6only = (host_str == "::") ? 0 : 1;
+            const auto* sin6 = reinterpret_cast<const sockaddr_in6*>(cur->ai_addr);
+            const int v6only = IN6_IS_ADDR_UNSPECIFIED(&sin6->sin6_addr) ? 0 : 1;
 #ifdef _WIN32
             (void)::setsockopt(to_native(fd), IPPROTO_IPV6, IPV6_V6ONLY,
                                reinterpret_cast<const char*>(&v6only), sizeof(v6only));
@@ -968,7 +969,12 @@ struct NetReactor::Impl {
             if (has_mask(e.mask, NetEventMask::writable)) p.events |= POLLWRNORM;
             pfds.push_back(p);
         }
-        if (pfds.empty()) return 0;
+        if (pfds.empty()) {
+            if (timeout_ms > 0) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(std::min(timeout_ms, 25)));
+            }
+            return 0;
+        }
         const int n = ::WSAPoll(pfds.data(), static_cast<ULONG>(pfds.size()), timeout_ms);
         if (n <= 0) return n < 0 ? -1 : 0;
         const std::size_t entry_base = poll_wake ? 1u : 0u;

@@ -245,6 +245,7 @@ void decode_stb_to_rgb(std::span<const std::uint8_t> bytes, const Limits& limits
     const std::unique_ptr<std::uint8_t, void (*)(void*)> guard(
         pixels, +[](void* p) { stbi_image_free(p); });
     if (channels < 1 || channels > 4) throw Error("image has an unsupported number of channels");
+    check_dimensions(width_px, height_px, channels, limits);
     if (flip_top_down_bmp && height_px > 1) {
         const std::size_t row_bytes = std::size_t(width_px) * std::size_t(channels);
         for (int y = 0; y < height_px / 2; ++y) {

@@ -574,21 +574,30 @@ class DiskStore final : public Store {
         math::Checksum64 checksum{};
         bool io_failed = false;
         if (total_bytes > 0) {
+            FileHandleGuard fh{};
             try {
-                FileHandleGuard fh{os::open_readonly(file_path)};
+                fh.handle = os::open_readonly(file_path);
+            } catch (const std::exception&) {
+                io_failed = true;
+            }
+            if (!io_failed) {
                 const std::size_t chunk_cap = std::min(total_bytes, k_restore_chunk_bytes);
                 std::vector<std::byte> chunk_buf(chunk_cap);
                 for (std::size_t off = 0; off < total_bytes;) {
                     if (cancel.is_requested()) return false;
                     const std::size_t take = std::min(chunk_cap, total_bytes - off);
-                    os::pread_all(fh.handle, payload_offset_bytes + off, take, chunk_buf.data());
+                    try {
+                        os::pread_all(fh.handle, payload_offset_bytes + off, take,
+                                      chunk_buf.data());
+                    } catch (const std::exception&) {
+                        io_failed = true;
+                        break;
+                    }
                     checksum.update(chunk_buf.data(), take);
                     if (cancel.is_requested()) return false;
                     if (!read_chunk(off, take, chunk_buf.data(), false, stream)) return false;
                     off += take;
                 }
-            } catch (const std::exception&) {
-                io_failed = true;
             }
         }
         if (cancel.is_requested()) return false;

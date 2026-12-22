@@ -805,7 +805,15 @@ void Loop::handle_control_cmds() {
                 }
             }
         }
+    } catch (const DeviceError& e) {
+        if (e.is_fatal() || check_device_fatal_noexcept()) {
+            fatal_device_error_.store(true, std::memory_order_release);
+        }
+        cmd->error = std::current_exception();
     } catch (...) {
+        if (check_device_fatal_noexcept()) {
+            fatal_device_error_.store(true, std::memory_order_release);
+        }
         cmd->error = std::current_exception();
     }
     {
@@ -857,60 +865,39 @@ void Loop::try_admit_waiting() {
             cand->done_cv.notify_all();
             continue;
         }
+        auto fail_admit_front = [&](const std::exception_ptr& ep, bool known_fatal) {
+            if (known_fatal || check_device_fatal_noexcept()) {
+                fatal_device_error_.store(true, std::memory_order_release);
+            }
+            if (ops_.drain_stream) {
+                try {
+                    ops_.drain_stream();
+                } catch (...) {
+                }
+            }
+            {
+                std::lock_guard lock(mu_);
+                if (!waiting_.empty() && waiting_.front() == cand) {
+                    waiting_.pop_front();
+                    waiting_count_.store(static_cast<int>(waiting_.size()),
+                                         std::memory_order_release);
+                }
+            }
+            {
+                std::lock_guard dlk(cand->done_mu);
+                cand->error = ep;
+                cand->done = true;
+            }
+            cand->done_cv.notify_all();
+        };
         bool admitted = false;
         try {
             admitted = admit_one(cand);
         } catch (const DeviceError& e) {
-            const std::exception_ptr ep = std::current_exception();
-            if (e.is_fatal() || check_device_fatal_noexcept()) {
-                fatal_device_error_.store(true, std::memory_order_release);
-            }
-            if (ops_.drain_stream) {
-                try {
-                    ops_.drain_stream();
-                } catch (...) {
-                }
-            }
-            {
-                std::lock_guard lock(mu_);
-                if (!waiting_.empty() && waiting_.front() == cand) {
-                    waiting_.pop_front();
-                    waiting_count_.store(static_cast<int>(waiting_.size()),
-                                         std::memory_order_release);
-                }
-            }
-            {
-                std::lock_guard dlk(cand->done_mu);
-                cand->error = ep;
-                cand->done = true;
-            }
-            cand->done_cv.notify_all();
+            fail_admit_front(std::current_exception(), e.is_fatal());
             continue;
         } catch (...) {
-            const std::exception_ptr ep = std::current_exception();
-            if (check_device_fatal_noexcept()) {
-                fatal_device_error_.store(true, std::memory_order_release);
-            }
-            if (ops_.drain_stream) {
-                try {
-                    ops_.drain_stream();
-                } catch (...) {
-                }
-            }
-            {
-                std::lock_guard lock(mu_);
-                if (!waiting_.empty() && waiting_.front() == cand) {
-                    waiting_.pop_front();
-                    waiting_count_.store(static_cast<int>(waiting_.size()),
-                                         std::memory_order_release);
-                }
-            }
-            {
-                std::lock_guard dlk(cand->done_mu);
-                cand->error = ep;
-                cand->done = true;
-            }
-            cand->done_cv.notify_all();
+            fail_admit_front(std::current_exception(), false);
             continue;
         }
         if (!admitted) return;
@@ -1161,6 +1148,9 @@ bool Loop::admit_one(std::shared_ptr<Request> req) {
                 ok = ops_.restore_pages(
                     active_hit.id, restore_pids, models::SlotRef{slot_id, models::SlotKind::active},
                     req->cancel);
+            } catch (const DeviceError& e) {
+                if (e.is_fatal()) throw;
+                perf::state().note("tier_restore_failed", e.what());
             } catch (const std::bad_alloc& e) {
                 perf::state().note("tier_restore_failed", e.what());
             } catch (const std::exception& e) {

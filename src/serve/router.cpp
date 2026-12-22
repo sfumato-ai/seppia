@@ -197,8 +197,8 @@ void ModelRouter::apply_max_batch_override(Engine& engine) const noexcept {
 void ModelRouter::adopt_loaded(const std::string& id, std::unique_ptr<Engine> engine,
                                text::ChatFormat fmt) {
     if (!engine) throw std::invalid_argument("ModelRouter::adopt_loaded: engine is null");
-    apply_max_batch_override(*engine);
     std::lock_guard lk(router_mu_);
+    apply_max_batch_override(*engine);
     auto slot = find_slot_locked(id);
     if (!slot) throw std::invalid_argument("ModelRouter::adopt_loaded: unknown model " + id);
     auto handle = std::make_shared<ModelHandle>(
@@ -517,6 +517,7 @@ AcquireResult ModelRouter::acquire(std::string_view id, CancelToken cancel) {
         {
             std::unique_lock lk(router_mu_);
             if (committed && !draining_ && !closed_) {
+                if (committed->engine) apply_max_batch_override(*committed->engine);
                 if (woken_sched) old_sched = std::exchange(committed->scheduler, std::move(woken_sched));
                 target->handle = committed;
                 target->parked_bytes = 0;
@@ -695,8 +696,15 @@ RouterResult ModelRouter::sleep(std::string_view id) {
     {
         std::lock_guard lk(router_mu_);
         aborted_for_drain = draining_ || closed_;
-        handle = target->handle;
-        sched = handle ? handle->scheduler : nullptr;
+        if (aborted_for_drain) {
+            if (!closed_ && target->state == ModelState::draining) {
+                target->state = ModelState::ready;
+            }
+            router_cv_.notify_all();
+        } else {
+            handle = target->handle;
+            sched = handle ? handle->scheduler : nullptr;
+        }
     }
     if (aborted_for_drain) {
         return {RouterError::server_draining, "server is draining"};
@@ -729,12 +737,22 @@ RouterResult ModelRouter::sleep(std::string_view id) {
             *handle->engine, handle->fmt.stop_ids(), max_queue_.load(std::memory_order_acquire));
         std::shared_ptr<Scheduler> old_sched;
         std::shared_ptr<Scheduler> rejected_sched;
+        std::shared_ptr<ModelHandle> evicted_handle;
         bool was_draining = false;
         {
             std::lock_guard lk(router_mu_);
             if (draining_ || closed_) {
                 was_draining = true;
                 rejected_sched = std::move(new_sched);
+                for (int dev : target->spec.device_indices) {
+                    if (const auto it = card_owner_.find(dev);
+                        it != card_owner_.end() && it->second == target->id) {
+                        card_owner_.erase(it);
+                    }
+                }
+                evicted_handle = std::move(target->handle);
+                if (evicted_handle) old_sched = std::move(evicted_handle->scheduler);
+                target->state = ModelState::unloaded;
             } else {
                 old_sched = std::exchange(handle->scheduler, std::move(new_sched));
                 target->state = ModelState::ready;
@@ -744,25 +762,32 @@ RouterResult ModelRouter::sleep(std::string_view id) {
         if (rejected_sched) rejected_sched->close();
         rejected_sched.reset();
         old_sched.reset();
+        evicted_handle.reset();
         handle.reset();
         if (was_draining) return {RouterError::server_draining, "server is draining"};
         return {RouterError::unsupported, "model runtime does not support RAM parking"};
     }
     std::shared_ptr<Scheduler> old_sched;
+    std::shared_ptr<ModelHandle> evicted_handle;
     {
         std::unique_lock lk(router_mu_);
         old_sched = std::move(handle->scheduler);
-        if (draining_ || closed_) {
-            lk.unlock();
-            old_sched.reset();
-            handle.reset();
-            return {RouterError::server_draining, "server is draining"};
-        }
         for (int dev : target->spec.device_indices) {
             if (const auto it = card_owner_.find(dev);
                 it != card_owner_.end() && it->second == target->id) {
                 card_owner_.erase(it);
             }
+        }
+        if (draining_ || closed_) {
+            evicted_handle = std::move(target->handle);
+            target->parked_bytes = 0;
+            target->state = ModelState::unloaded;
+            router_cv_.notify_all();
+            lk.unlock();
+            old_sched.reset();
+            evicted_handle.reset();
+            handle.reset();
+            return {RouterError::server_draining, "server is draining"};
         }
         target->parked_bytes = vram_bytes;
         parked_total_bytes_.fetch_add(vram_bytes, std::memory_order_acq_rel);
@@ -994,6 +1019,7 @@ RouterResult ModelRouter::reload_with_loras_serialized(const std::shared_ptr<Mod
                 slot->handle.reset();
                 slot->state = ModelState::unloaded;
             } else {
+                if (committed->engine) apply_max_batch_override(*committed->engine);
                 slot->spec.engine_options.loras = std::move(loras);
                 slot->handle = std::move(committed);
                 slot->state = ModelState::ready;
@@ -1037,6 +1063,7 @@ RouterResult ModelRouter::reload_with_loras_serialized(const std::shared_ptr<Mod
     {
         std::lock_guard lk(router_mu_);
         if (restored && !draining_ && !closed_) {
+            if (restored->engine) apply_max_batch_override(*restored->engine);
             slot->handle = std::move(restored);
             slot->state = ModelState::ready;
         } else {
@@ -1128,17 +1155,15 @@ int ModelRouter::effective_max_batch() const noexcept {
 
 bool ModelRouter::set_max_batch_limit(int max_batch) noexcept {
     if (max_batch < 1) return false;
+    std::lock_guard lk(router_mu_);
     std::vector<std::shared_ptr<ModelHandle>> handles;
-    {
-        std::lock_guard lk(router_mu_);
-        for (const auto& s : catalog_) {
-            if (s->state == ModelState::ready && s->handle && s->handle->engine) {
-                if (max_batch > std::max(1, s->handle->engine->max_batch())) return false;
-                handles.push_back(s->handle);
-            }
+    for (const auto& s : catalog_) {
+        if (s->state == ModelState::ready && s->handle && s->handle->engine) {
+            if (max_batch > std::max(1, s->handle->engine->max_batch())) return false;
+            handles.push_back(s->handle);
         }
-        if (handles.empty() && max_batch != 1) return false;
     }
+    if (handles.empty() && max_batch != 1) return false;
     for (const auto& h : handles) {
         const int clamped = std::min(max_batch, std::max(1, h->engine->max_batch()));
         if (!h->engine->set_max_batch_limit(clamped)) return false;

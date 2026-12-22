@@ -71,14 +71,6 @@ std::string json_quote_string(std::string_view s) {
     return out;
 }
 
-std::string random_reactor_req_id() {
-    thread_local std::mt19937_64 rng{
-        std::random_device{}() ^ (static_cast<uint64_t>(std::random_device{}()) << 32)};
-    char buf[24];
-    std::snprintf(buf, sizeof(buf), "req_%016llx", static_cast<unsigned long long>(rng()));
-    return std::string(buf, 20);
-}
-
 std::string format_http_response(const HttpResponse& res, bool keep_alive) {
     const bool close_conn = res.close_connection || !keep_alive;
     std::string out;
@@ -726,7 +718,7 @@ struct AsyncServer::Impl {
         HttpResponse res;
         res.status = status;
         res.close_connection = true;
-        res.set_header("X-Request-Id", random_reactor_req_id());
+        res.set_header("X-Request-Id", random_request_id());
         if (status == 503) res.set_header("Retry-After", "1");
         res.body = "{\"error\":{\"message\":" + json_quote_string(safe_msg) +
                    ",\"type\":\"invalid_request_error\",\"param\":null,\"code\":" +
@@ -971,7 +963,7 @@ struct AsyncServer::Impl {
                 const std::string wire =
                     "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\n"
                     "Retry-After: 1\r\nX-Request-Id: " +
-                    random_reactor_req_id() +
+                    random_request_id() +
                     "\r\nConnection: close\r\nContent-Length: 82\r\n\r\n"
                     "{\"error\":{\"message\":\"max connections reached\",\"type\":\"server_busy\",\"code\":503}}";
                 bool wb = false;
@@ -1333,5 +1325,13 @@ int AsyncServer::max_connections() const noexcept {
 }
 
 ServerStats AsyncServer::stats() const noexcept { return impl_->stats(); }
+
+std::string random_request_id() {
+    thread_local std::mt19937_64 rng{
+        std::random_device{}() ^ (static_cast<uint64_t>(std::random_device{}()) << 32)};
+    char buf[24];
+    std::snprintf(buf, sizeof(buf), "req_%016llx", static_cast<unsigned long long>(rng()));
+    return std::string(buf, 20);
+}
 
 }  // namespace seppia::serve

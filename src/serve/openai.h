@@ -43,6 +43,7 @@ struct Bound {
 
 struct ImageOptions {
     bool enabled = true;
+    bool allow_remote_urls = true;
     image::Limits limits{};
     int max_images = 16;
     int max_total_tokens = 32768;

@@ -162,7 +162,7 @@ void expand_images(const std::vector<ImagePart>& parts, const ImageOptions& opti
                 if (parse::starts_with_icase(*part.uri, "data:")) {
                     decoded.push_back(image::decode_data_uri(*part.uri, options.limits));
                 } else if (parse::starts_with_icase(*part.uri, "https://")) {
-                    if (log::is_zdr()) {
+                    if (log::is_zdr() || !options.allow_remote_urls) {
                         throw BadRequest(part.where + ": remote image URLs are disabled in ZDR mode",
                                          "messages");
                     }

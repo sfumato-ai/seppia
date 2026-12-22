@@ -264,10 +264,15 @@ void test_l3_to_l2_chunked_promote_cancel_and_eof_checksum_rollback() {
 
     std::atomic<uint8_t> cancel_flag{0};
     int chunks_seen = 0;
+    bool mid_promote_saw_l2 = false;
     const bool cancelled = store->restore_chunked(
         disk_hit->id, k_blob_bytes,
         [&](std::size_t off, std::size_t len, const std::byte* src, bool, Stream s) {
             ++chunks_seen;
+            const auto mid = store->find_prefix(std::array<int32_t, 4>{700, 701, 702, 703}, 2);
+            if (mid.has_value() && mid->resident == tier::Location::host_ram) {
+                mid_promote_saw_l2 = true;
+            }
             CUDA_CHECK(cudaMemcpyAsync(static_cast<std::byte*>(dev_buf.data()) + off, src, len,
                                        cudaMemcpyHostToDevice, s));
             cancel_flag.store(static_cast<uint8_t>(CancelReason::client_disconnect),
@@ -276,8 +281,38 @@ void test_l3_to_l2_chunked_promote_cancel_and_eof_checksum_rollback() {
         },
         stream.get(), CancelToken{&cancel_flag});
     SEPPIA_TEST_CHECK(!cancelled);
+    SEPPIA_TEST_CHECK(!mid_promote_saw_l2);
     SEPPIA_TEST_EQ(chunks_seen, 1);
     SEPPIA_TEST_EQ(store->stats().host->slots_used, 0);
+
+    cuda::DeviceBuffer dst_buf(k_blob_bytes);
+    CUDA_CHECK(cudaMemsetAsync(dst_buf.data(), 0, k_blob_bytes, stream.get()));
+    const std::array<DeviceSpan, 2> dst_spans{
+        DeviceSpan{dst_buf.data(), std::size_t{10} << 20, std::size_t{10} << 20, 1},
+        DeviceSpan{static_cast<std::byte*>(dst_buf.data()) + (std::size_t{10} << 20),
+                   k_blob_bytes - (std::size_t{10} << 20),
+                   k_blob_bytes - (std::size_t{10} << 20), 1},
+    };
+    SEPPIA_TEST_CHECK(store->restore(disk_hit->id, dst_spans, stream.get()));
+    std::vector<std::byte> got(k_blob_bytes);
+    CUDA_CHECK(cudaMemcpyAsync(got.data(), dst_buf.data(), k_blob_bytes, cudaMemcpyDeviceToHost,
+                               stream.get()));
+    cuda::sync_download(stream.get());
+    SEPPIA_TEST_CHECK(got == pat);
+
+    const auto promoted_hit = store->find_prefix(std::array<int32_t, 4>{700, 701, 702, 703}, 2);
+    SEPPIA_TEST_CHECK(promoted_hit.has_value());
+    SEPPIA_TEST_CHECK(promoted_hit->resident == tier::Location::host_ram);
+    CUDA_CHECK(cudaMemsetAsync(dst_buf.data(), 0, k_blob_bytes, stream.get()));
+    SEPPIA_TEST_CHECK(store->restore(promoted_hit->id, dst_spans, stream.get()));
+    std::fill(got.begin(), got.end(), std::byte{0});
+    CUDA_CHECK(cudaMemcpyAsync(got.data(), dst_buf.data(), k_blob_bytes, cudaMemcpyDeviceToHost,
+                               stream.get()));
+    cuda::sync_download(stream.get());
+    SEPPIA_TEST_CHECK(got == pat);
+    store->clear(tier::TierMask::l2_ram);
+    SEPPIA_TEST_EQ(store->stats().host->slots_used, 0);
+    dst_buf.reset();
 
     std::filesystem::path kv_file;
     for (const auto& de : std::filesystem::directory_iterator(tmp.path())) {

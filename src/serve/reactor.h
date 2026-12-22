@@ -171,4 +171,6 @@ class AsyncServer {
     std::unique_ptr<Impl> impl_;
 };
 
+std::string random_request_id();
+
 }  // namespace seppia::serve

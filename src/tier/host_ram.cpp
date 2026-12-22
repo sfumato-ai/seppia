@@ -96,9 +96,9 @@ class HostRam final : public Store {
         const std::size_t dst_bytes = validate_spans(dst, "HostRam", "restore");
         return restore_chunked(
             id, dst_bytes,
-            [&dst](std::size_t, std::size_t, const std::byte* host_src, bool host_is_pinned,
-                   Stream s) {
-                copy_spans_h2d(host_src, dst, s);
+            [&dst](std::size_t offset_bytes, std::size_t chunk_bytes, const std::byte* host_src,
+                   bool host_is_pinned, Stream s) {
+                copy_spans_h2d_slice(host_src, offset_bytes, chunk_bytes, dst, s);
                 if (!host_is_pinned) cuda::sync_setup(s);
                 return true;
             },
@@ -196,7 +196,7 @@ class HostRam final : public Store {
             }
             Entry promoted = disk_meta->entry;
             std::vector<SlabEvicted> evicted;
-            auto alloc = slab_.alloc(promoted, total_bytes, &evicted, 0);
+            auto alloc = slab_.alloc(promoted, total_bytes, &evicted, 0, false);
             drain_and_spill_locked(evicted, disk_id);
             if (alloc) {
                 SlabPinGuard pin_guard(slab_, alloc->id);
@@ -247,6 +247,7 @@ class HostRam final : public Store {
                 if (!ok || cancel.is_requested()) return false;
 
                 lock.lock();
+                slab_.mark_restorable(alloc->id);
                 record_event_locked(alloc->id, stream);
                 pin_guard.reset();
                 promote_guard.committed = true;

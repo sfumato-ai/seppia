@@ -599,7 +599,8 @@ void ChatService::handle_count_tokens(
         }
         if (handle.is_closed()) return;
         try {
-            const ImageOptions img_opts = effective_image_options(image_options_, *acq.lease->engine);
+            ImageOptions img_opts = effective_image_options(image_options_, *acq.lease->engine);
+            img_opts.allow_remote_urls = img_opts.allow_remote_urls && !zdr_;
             const ParseOptions opts{
                 .structured_outputs = structured_outputs_,
                 .check_room = false,
@@ -757,7 +758,8 @@ bool ChatService::parse_protocol_request(
             : protocol == ApiProtocol::openai_responses ? responses_to_chat_body(body)
                                                         : Json();
         const Json& chat_body = needs_xlate ? translated : body;
-        const ImageOptions img_opts = effective_image_options(image_options_, *lease->engine);
+        ImageOptions img_opts = effective_image_options(image_options_, *lease->engine);
+        img_opts.allow_remote_urls = img_opts.allow_remote_urls && !zdr_;
         const ParseOptions opts{
             .structured_outputs = structured_outputs_,
             .check_room = true,
@@ -1266,6 +1268,11 @@ void ChatService::launch_session(
     session->echo_prefix = std::move(request.echo_prefix);
     session->suffix = std::move(request.suffix);
 
+    if (handle.is_closed()) {
+        job->release_completion_sentinel();
+        return;
+    }
+
     if (mode == JobSession::DeliveryMode::sse) {
         session->sink.target = &session->initial_frames;
         session->writer = make_sse_writer(
@@ -1275,17 +1282,6 @@ void ChatService::launch_session(
             session->want_logprobs ? &keepalive->lease->fmt.tokenizer() : nullptr,
             session->echo_prefix, session->suffix);
         session->sink.target = nullptr;
-        session->job->set_wake_callback([handle] { handle.wake_sse(); });
-    } else {
-        handle.set_disconnect_callback([session] { session->on_disconnect(); });
-        if (handle.is_closed()) {
-            job->release_completion_sentinel();
-            return;
-        }
-        std::weak_ptr<JobSession> weak_session(session);
-        session->job->set_wake_callback([weak_session = std::move(weak_session)] {
-            if (auto s = weak_session.lock()) JobSession::schedule_sync_drain(s);
-        });
     }
 
     if (!keepalive->lease->scheduler->submit(session->job)) {
@@ -1312,6 +1308,15 @@ void ChatService::launch_session(
         sse.pump = [session](std::string& out) { return session->pump_sse(out); };
         sse.on_disconnect = [session] { session->on_disconnect(); };
         handle.start_sse(std::move(sse));
+        session->job->set_wake_callback([handle] { handle.wake_sse(); });
+        if (handle.is_closed()) session->on_disconnect();
+    } else {
+        handle.set_disconnect_callback([session] { session->on_disconnect(); });
+        std::weak_ptr<JobSession> weak_session(session);
+        session->job->set_wake_callback([weak_session = std::move(weak_session)] {
+            if (auto s = weak_session.lock()) JobSession::schedule_sync_drain(s);
+        });
+        if (handle.is_closed()) session->on_disconnect();
     }
 }
 

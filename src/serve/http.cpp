@@ -24,6 +24,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -99,15 +100,21 @@ std::string build_cors_allow_headers(std::string_view requested_headers) {
         "x-stainless-package-version, x-stainless-retry-count, x-stainless-runtime, "
         "x-stainless-runtime-version, x-stainless-timeout";
     if (requested_headers.empty()) return out;
-    const std::string lower_base = parse::ascii_lower(out);
+    std::unordered_set<std::string> seen;
+    for (std::string_view base_tok : parse::split(out, ',')) {
+        seen.insert(parse::ascii_lower(parse::trim_ascii(base_tok)));
+    }
+    int added = 0;
     for (std::string_view tok : parse::split(requested_headers, ',')) {
+        if (added >= 16) break;
         tok = parse::trim_ascii(tok);
         if (!valid_header_token(tok)) continue;
         const std::string low = parse::ascii_lower(tok);
         if (!low.starts_with("x-stainless-")) continue;
-        if (lower_base.find(low) != std::string::npos) continue;
+        if (!seen.insert(low).second) continue;
         out += ", ";
         out += low;
+        ++added;
     }
     return out;
 }

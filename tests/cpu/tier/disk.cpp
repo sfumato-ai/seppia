@@ -1157,6 +1157,20 @@ void test_wave_r4_chunked_restore_cancel_and_eof_checksum_rollback() {
         Stream{}, CancelToken{}));
     SEPPIA_TEST_CHECK(restored_after_cancel == payload);
 
+    bool propagated_device_error = false;
+    try {
+        (void)store->restore_chunked(
+            *id, k_blob_bytes,
+            [](std::size_t, std::size_t, const std::byte*, bool, Stream) -> bool {
+                throw DeviceError(700, true, "injected fatal device error");
+            },
+            Stream{}, CancelToken{});
+    } catch (const DeviceError& e) {
+        propagated_device_error = e.is_fatal() && e.code() == 700;
+    }
+    SEPPIA_TEST_CHECK(propagated_device_error);
+    SEPPIA_TEST_EQ(count_kv_files(tmp.path()), std::size_t{1});
+
     std::filesystem::path kv_path;
     for (const auto& de : std::filesystem::directory_iterator(tmp.path())) {
         if (de.path().extension() == ".kv") {

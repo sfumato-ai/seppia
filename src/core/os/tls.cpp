@@ -407,7 +407,6 @@ struct TlsStream::Impl {
     SecPkgContext_StreamSizes sizes{};
     bool has_cred = false;
     bool has_ctx = false;
-    bool is_ip_host = false;
     std::wstring target_name;
     SocketHandle fd = k_invalid_socket;
     std::vector<std::byte> enc_buf;
@@ -523,13 +522,19 @@ struct TlsStream::Impl {
             st = ::InitializeSecurityContextW(&cred, &ctx, target_name.data(), req_flags, 0, 0,
                                               &in_desc, 0, nullptr, &step_out_desc, &out_flags,
                                               &expiry);
-            if (st == SEC_E_INCOMPLETE_MESSAGE) continue;
+            if (st == SEC_E_INCOMPLETE_MESSAGE) {
+                if (step_out.pvBuffer != nullptr) ::FreeContextBuffer(step_out.pvBuffer);
+                continue;
+            }
             send_and_free_token(step_out, deadline);
             if (st != SEC_E_OK && st != SEC_I_CONTINUE_NEEDED) {
                 throw std::runtime_error("tls: handshake failed");
             }
             if (in_bufs[1].BufferType == SECBUFFER_EXTRA && in_bufs[1].cbBuffer > 0) {
                 const std::size_t keep = static_cast<std::size_t>(in_bufs[1].cbBuffer);
+                if (keep > enc_buf.size()) {
+                    throw std::runtime_error("tls: invalid extra handshake buffer");
+                }
                 std::memmove(enc_buf.data(), enc_buf.data() + (enc_buf.size() - keep), keep);
                 enc_buf.resize(keep);
             } else {
@@ -545,9 +550,8 @@ struct TlsStream::Impl {
     }
 
     void handshake(std::string_view server_name, bool is_ip, Clock::time_point deadline) {
-        is_ip_host = is_ip;
         std::string_view clean_host = server_name;
-        if (is_ip_host) {
+        if (is_ip) {
             if (clean_host.size() >= 2 && clean_host.front() == '[' && clean_host.back() == ']') {
                 clean_host = clean_host.substr(1, clean_host.size() - 2);
             }
@@ -658,6 +662,9 @@ struct TlsStream::Impl {
                 }
             }
             if (extra_len > 0 && extra_ptr != nullptr) {
+                if (extra_len > enc_buf.size()) {
+                    throw std::runtime_error("tls: invalid extra decrypt buffer");
+                }
                 std::memmove(enc_buf.data(), extra_ptr, extra_len);
                 enc_buf.resize(extra_len);
             } else {

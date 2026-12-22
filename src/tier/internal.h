@@ -6,6 +6,7 @@
 
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <cstddef>
 #include <limits>
 #include <memory>
@@ -69,6 +70,62 @@ inline void copy_spans_h2d(const std::byte* src, std::span<const DeviceSpan> dst
                                          s.row_bytes, s.rows, cudaMemcpyDefault, stream));
         }
         src += packed;
+    }
+}
+
+inline void copy_spans_h2d_slice(const std::byte* src, std::size_t offset_bytes,
+                                 std::size_t chunk_bytes, std::span<const DeviceSpan> dst,
+                                 Stream stream) {
+    if (chunk_bytes == 0) return;
+    const std::size_t chunk_end = offset_bytes + chunk_bytes;
+    std::size_t span_start = 0;
+    for (const DeviceSpan& s : dst) {
+        const std::size_t packed = s.packed_bytes();
+        if (packed == 0) continue;
+        const std::size_t span_end = span_start + packed;
+        if (span_end <= offset_bytes) {
+            span_start = span_end;
+            continue;
+        }
+        if (span_start >= chunk_end) break;
+
+        const std::size_t lo = std::max(span_start, offset_bytes);
+        const std::size_t hi = std::min(span_end, chunk_end);
+        const std::size_t local_off = lo - span_start;
+        const std::size_t copy_bytes = hi - lo;
+        const std::byte* src_ptr = src + (lo - offset_bytes);
+        auto* dst_base = static_cast<std::byte*>(s.ptr);
+        const std::size_t stride = s.effective_stride_bytes();
+
+        if (s.rows == 1 || stride == s.row_bytes) {
+            CUDA_CHECK(cudaMemcpyAsync(dst_base + local_off, src_ptr, copy_bytes,
+                                       cudaMemcpyDefault, stream));
+        } else {
+            std::size_t rem = copy_bytes;
+            std::size_t cur_off = local_off;
+            while (rem > 0) {
+                const std::size_t row = cur_off / s.row_bytes;
+                const std::size_t col = cur_off % s.row_bytes;
+                if (col == 0 && rem >= s.row_bytes) {
+                    const std::size_t full_rows = rem / s.row_bytes;
+                    CUDA_CHECK(cudaMemcpy2DAsync(dst_base + row * stride, stride, src_ptr,
+                                                 s.row_bytes, s.row_bytes, full_rows,
+                                                 cudaMemcpyDefault, stream));
+                    const std::size_t step = full_rows * s.row_bytes;
+                    src_ptr += step;
+                    cur_off += step;
+                    rem -= step;
+                } else {
+                    const std::size_t take = std::min(rem, s.row_bytes - col);
+                    CUDA_CHECK(cudaMemcpyAsync(dst_base + row * stride + col, src_ptr, take,
+                                               cudaMemcpyDefault, stream));
+                    src_ptr += take;
+                    cur_off += take;
+                    rem -= take;
+                }
+            }
+        }
+        span_start = span_end;
     }
 }
 

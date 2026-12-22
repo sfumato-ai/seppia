@@ -34,12 +34,13 @@ class Slab {
 
     std::optional<SlabAllocation> alloc(Entry& entry, std::size_t payload_bytes,
                                         std::vector<SlabEvicted>* evicted_out = nullptr,
-                                        uint64_t protected_id = 0);
+                                        uint64_t protected_id = 0, bool restorable = true);
     std::optional<SlabAllocation> alloc(Entry&& entry, std::size_t payload_bytes,
                                         std::vector<SlabEvicted>* evicted_out = nullptr,
-                                        uint64_t protected_id = 0) {
-        return alloc(entry, payload_bytes, evicted_out, protected_id);
+                                        uint64_t protected_id = 0, bool restorable = true) {
+        return alloc(entry, payload_bytes, evicted_out, protected_id, restorable);
     }
+    void mark_restorable(uint64_t id) noexcept;
     std::optional<SlabEvicted> free(uint64_t id);
     std::optional<SlabEvicted> evict_lru(uint64_t protected_id = 0);
     std::vector<SlabEvicted> clear();
@@ -68,6 +69,7 @@ class Slab {
         std::size_t aligned_bytes = 0;
         uint64_t last_used_tick = 0;
         uint32_t in_flight_pins = 0;
+        bool is_restorable = true;
         std::shared_ptr<const Meta> meta;
     };
 
