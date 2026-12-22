@@ -15,16 +15,10 @@
 namespace seppia::models::muse_glimmer::kernels_mg {
 namespace {
 
-__device__ __forceinline__ void copy_kv_row_u4(const uint16_t* __restrict__ k_src,
-                                               const uint16_t* __restrict__ v_src,
-                                               uint16_t* __restrict__ k_dst,
-                                               uint16_t* __restrict__ v_dst, int row_elems,
-                                               int tid) {
+__device__ __forceinline__ void copy_row_u4_warp(const uint16_t* __restrict__ src,
+                                                 uint16_t* __restrict__ dst, int row_elems,
+                                                 int lane) {
     const int n_u4 = row_elems >> 3;
-    const int warp = tid >> 5;
-    const int lane = tid & 31;
-    const uint16_t* src = (warp == 0) ? k_src : v_src;
-    uint16_t* dst = (warp == 0) ? k_dst : v_dst;
     const auto* src4 = reinterpret_cast<const uint4*>(src);
     auto* dst4 = reinterpret_cast<uint4*>(dst);
     for (int i = lane; i < n_u4; i += 32) {
@@ -34,6 +28,16 @@ __device__ __forceinline__ void copy_kv_row_u4(const uint16_t* __restrict__ k_sr
     for (int i = tail_start + lane; i < row_elems; i += 32) {
         dst[i] = src[i];
     }
+}
+
+__device__ __forceinline__ void copy_kv_row_u4(const uint16_t* __restrict__ k_src,
+                                               const uint16_t* __restrict__ v_src,
+                                               uint16_t* __restrict__ k_dst,
+                                               uint16_t* __restrict__ v_dst, int row_elems,
+                                               int tid) {
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    copy_row_u4_warp((warp == 0) ? k_src : v_src, (warp == 0) ? k_dst : v_dst, row_elems, lane);
 }
 
 __global__ void __launch_bounds__(64)
@@ -60,29 +64,33 @@ swa_ring_stage_tail_and_new_kernel(const uint16_t* __restrict__ k_ring,
                                    int row_elems) {
     const int64_t p0 = (pos_dev != nullptr) ? *pos_dev : pos0;
     if (p0 < 0 || window <= 0) return;
-    const int64_t max_tail = static_cast<int64_t>(window - 1);
+    const int64_t win64 = static_cast<int64_t>(window);
+    const int64_t max_tail = win64 - 1;
     const int64_t tail_len = (p0 < max_tail) ? p0 : max_tail;
     if (blockIdx.x == 0 && threadIdx.x == 0 && staged_pos_dev != nullptr) {
         staged_pos_dev[0] = tail_len;
         staged_pos_dev[1] = tail_len;
     }
     const int64_t total_rows = tail_len + static_cast<int64_t>(tokens);
+    const int64_t base_slot = (p0 - tail_len) % win64;
     const int tid = static_cast<int>(threadIdx.x);
+    const bool is_k = (tid < 32);
+    const int lane = tid & 31;
+    const uint16_t* const ring_base = is_k ? k_ring : v_ring;
+    const uint16_t* const new_base = is_k ? k_new : v_new;
+    uint16_t* const stage_base = is_k ? k_stage : v_stage;
     for (int64_t row = static_cast<int64_t>(blockIdx.x); row < total_rows;
          row += static_cast<int64_t>(gridDim.x)) {
         const int64_t dst_off = row * static_cast<int64_t>(row_elems);
+        const uint16_t* src = nullptr;
         if (row < tail_len) {
-            const int64_t orig_pos = p0 - tail_len + row;
-            const int64_t src_slot = orig_pos % static_cast<int64_t>(window);
-            const int64_t src_off = src_slot * static_cast<int64_t>(row_elems);
-            copy_kv_row_u4(k_ring + src_off, v_ring + src_off, k_stage + dst_off,
-                           v_stage + dst_off, row_elems, tid);
+            const int64_t s = base_slot + row;
+            const int64_t src_slot = (s >= win64) ? (s - win64) : s;
+            src = ring_base + src_slot * static_cast<int64_t>(row_elems);
         } else {
-            const int64_t new_row = row - tail_len;
-            const int64_t src_off = new_row * static_cast<int64_t>(row_elems);
-            copy_kv_row_u4(k_new + src_off, v_new + src_off, k_stage + dst_off, v_stage + dst_off,
-                           row_elems, tid);
+            src = new_base + (row - tail_len) * static_cast<int64_t>(row_elems);
         }
+        copy_row_u4_warp(src, stage_base + dst_off, row_elems, lane);
     }
 }
 

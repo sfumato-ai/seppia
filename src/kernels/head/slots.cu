@@ -536,6 +536,7 @@ verify_coupled_commit_kernel(int bucket_slots, int vocab, const SlotInput* __res
     if (out_commits != nullptr) {
         const int cnt = min(emitted, k_max_tree_nodes);
         out_commits[b].count = static_cast<int8_t>(cnt);
+#pragma unroll 1
         for (int j = 0; j < k_max_tree_nodes; ++j) {
             out_commits[b].path[j] = (j < cnt) ? static_cast<int8_t>(j) : int8_t{0};
         }

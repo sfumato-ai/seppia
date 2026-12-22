@@ -164,34 +164,35 @@ s8tc_tiled_gemm_q8_kernel(const uint8_t* __restrict__ w_tiles, const int32_t* __
             const uint32_t b0 = static_cast<uint32_t>(qptr[0]);
             const uint32_t b1 = static_cast<uint32_t>(qptr[4]);
             const int m0 = oct * 8 + 2 * gth;
-            const float2 ds0 = ds_buf[m0 * k_s8tc_tiled_ds_stride + k];
-            const float2 ds1 = ds_buf[(m0 + 1) * k_s8tc_tiled_ds_stride + k];
 
             if constexpr (Fmt == weights::DenseFormat::q6_k || Fmt == weights::DenseFormat::q3_k) {
+                const float ds0x = ds_buf[m0 * k_s8tc_tiled_ds_stride + k].x;
+                const float ds1x = ds_buf[(m0 + 1) * k_s8tc_tiled_ds_stride + k].x;
                 int32_t s[4] = {0, 0, 0, 0};
                 const uint32_t a_lo[4] = {a0, a1, 0u, 0u};
                 mma_m16n8k32_s8(s, a_lo, b0, 0u);
-                int32_t h[4] = {0, 0, 0, 0};
+                acc[oct][0] = fmaf(dw0 * ds0x, static_cast<float>(s[0]), acc[oct][0]);
+                acc[oct][1] = fmaf(dw0 * ds1x, static_cast<float>(s[1]), acc[oct][1]);
+                acc[oct][2] = fmaf(dw1 * ds0x, static_cast<float>(s[2]), acc[oct][2]);
+                acc[oct][3] = fmaf(dw1 * ds1x, static_cast<float>(s[3]), acc[oct][3]);
+                s[0] = 0;
+                s[1] = 0;
+                s[2] = 0;
+                s[3] = 0;
                 const uint32_t a_hi[4] = {0u, 0u, a2, a3};
-                mma_m16n8k32_s8(h, a_hi, 0u, b1);
-                acc[oct][0] = fmaf(
-                    ds0.x, fmaf(dw0, static_cast<float>(s[0]), dm0 * static_cast<float>(h[0])),
-                    acc[oct][0]);
-                acc[oct][1] = fmaf(
-                    ds1.x, fmaf(dw0, static_cast<float>(s[1]), dm0 * static_cast<float>(h[1])),
-                    acc[oct][1]);
-                acc[oct][2] = fmaf(
-                    ds0.x, fmaf(dw1, static_cast<float>(s[2]), dm1 * static_cast<float>(h[2])),
-                    acc[oct][2]);
-                acc[oct][3] = fmaf(
-                    ds1.x, fmaf(dw1, static_cast<float>(s[3]), dm1 * static_cast<float>(h[3])),
-                    acc[oct][3]);
+                mma_m16n8k32_s8(s, a_hi, 0u, b1);
+                acc[oct][0] = fmaf(dm0 * ds0x, static_cast<float>(s[0]), acc[oct][0]);
+                acc[oct][1] = fmaf(dm0 * ds1x, static_cast<float>(s[1]), acc[oct][1]);
+                acc[oct][2] = fmaf(dm1 * ds0x, static_cast<float>(s[2]), acc[oct][2]);
+                acc[oct][3] = fmaf(dm1 * ds1x, static_cast<float>(s[3]), acc[oct][3]);
             } else {
                 int32_t s[4] = {0, 0, 0, 0};
                 const uint32_t af[4] = {a0, a1, a2, a3};
                 mma_m16n8k32_s8(s, af, b0, b1);
                 if constexpr (Fmt == weights::DenseFormat::q4_k ||
                               Fmt == weights::DenseFormat::q5_k) {
+                    const float2 ds0 = ds_buf[m0 * k_s8tc_tiled_ds_stride + k];
+                    const float2 ds1 = ds_buf[(m0 + 1) * k_s8tc_tiled_ds_stride + k];
                     acc[oct][0] = fmaf(dw0 * ds0.x, static_cast<float>(s[0]),
                                        fmaf(-dm0, ds0.y, acc[oct][0]));
                     acc[oct][1] = fmaf(dw0 * ds1.x, static_cast<float>(s[1]),
@@ -201,10 +202,12 @@ s8tc_tiled_gemm_q8_kernel(const uint8_t* __restrict__ w_tiles, const int32_t* __
                     acc[oct][3] = fmaf(dw1 * ds1.x, static_cast<float>(s[3]),
                                        fmaf(-dm1, ds1.y, acc[oct][3]));
                 } else {
-                    acc[oct][0] = fmaf(dw0 * ds0.x, static_cast<float>(s[0]), acc[oct][0]);
-                    acc[oct][1] = fmaf(dw0 * ds1.x, static_cast<float>(s[1]), acc[oct][1]);
-                    acc[oct][2] = fmaf(dw1 * ds0.x, static_cast<float>(s[2]), acc[oct][2]);
-                    acc[oct][3] = fmaf(dw1 * ds1.x, static_cast<float>(s[3]), acc[oct][3]);
+                    const float ds0x = ds_buf[m0 * k_s8tc_tiled_ds_stride + k].x;
+                    const float ds1x = ds_buf[(m0 + 1) * k_s8tc_tiled_ds_stride + k].x;
+                    acc[oct][0] = fmaf(dw0 * ds0x, static_cast<float>(s[0]), acc[oct][0]);
+                    acc[oct][1] = fmaf(dw0 * ds1x, static_cast<float>(s[1]), acc[oct][1]);
+                    acc[oct][2] = fmaf(dw1 * ds0x, static_cast<float>(s[2]), acc[oct][2]);
+                    acc[oct][3] = fmaf(dw1 * ds1x, static_cast<float>(s[3]), acc[oct][3]);
                 }
             }
         }

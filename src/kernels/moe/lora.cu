@@ -54,6 +54,7 @@ __device__ __forceinline__ float dot_b_row_chunk(const uint16_t* __restrict__ b_
     if (vec8) {
         const int n8 = r_end >> 3;
         const auto* b4 = reinterpret_cast<const uint4*>(b_ptr);
+#pragma unroll 1
         for (int v = lane8; v < n8; v += k_b_group) {
             const uint4 bv = __ldg(b4 + v);
             const int k0 = v << 3;
@@ -67,6 +68,7 @@ __device__ __forceinline__ float dot_b_row_chunk(const uint16_t* __restrict__ b_
             acc = fmaf(bf16_hi_to_f32(bv.w), sh_z[k0 + 7], acc);
         }
     } else {
+#pragma unroll 1
         for (int k = lane8; k < r_end; k += k_b_group) {
             acc = fmaf(bf16_bits_to_f32(__ldg(b_ptr + k)), sh_z[k], acc);
         }
@@ -169,8 +171,12 @@ proj_b_gu_dual_kernel(const float* __restrict__ z1, const float* __restrict__ z3
     const int pos = static_cast<int>(blockIdx.y);
     const int slot = k_routed ? __ldg(pair_dst + pos) : pos;
     const int e = __ldg(idx + slot);
-    const int e_safe = (e >= 0) ? e : 0;
-    const int eff_rank = (e >= 0) ? rank : 0;
+    if (e < 0) {
+        if (lane8 == 0 && col < inter) {
+            delta_gu[static_cast<std::size_t>(pos) * inter + col] = make_float2(0.0f, 0.0f);
+        }
+        return;
+    }
     const int tok = k_routed ? __ldg(pair_token + pos) : (pos / top_k);
     const std::size_t z_off = static_cast<std::size_t>(tok) * rank;
     const bool vec8 = ((rank & 7) == 0);
@@ -178,8 +184,8 @@ proj_b_gu_dual_kernel(const float* __restrict__ z1, const float* __restrict__ z3
     float acc1 = 0.0f;
     float acc3 = 0.0f;
 #pragma unroll 1
-    for (int r0 = 0; r0 < eff_rank; r0 += k_z_tile) {
-        const int r_end = min(eff_rank - r0, k_z_tile);
+    for (int r0 = 0; r0 < rank; r0 += k_z_tile) {
+        const int r_end = min(rank - r0, k_z_tile);
         if (tid < r_end) {
             sh_z1[tid] = __ldg(z1 + z_off + r0 + tid);
             sh_z3[tid] = __ldg(z3 + z_off + r0 + tid);
@@ -187,12 +193,10 @@ proj_b_gu_dual_kernel(const float* __restrict__ z1, const float* __restrict__ z3
         __syncthreads();
         if (col < inter) {
             const std::size_t b1_off =
-                (static_cast<std::size_t>((b1_experts == 1) ? 0 : e_safe) * inter + col) * rank +
-                r0;
+                (static_cast<std::size_t>((b1_experts == 1) ? 0 : e) * inter + col) * rank + r0;
             acc1 += dot_b_row_chunk(b1 + b1_off, sh_z1, r_end, lane8, vec8);
             const std::size_t b3_off =
-                (static_cast<std::size_t>((b3_experts == 1) ? 0 : e_safe) * inter + col) * rank +
-                r0;
+                (static_cast<std::size_t>((b3_experts == 1) ? 0 : e) * inter + col) * rank + r0;
             acc3 += dot_b_row_chunk(b3 + b3_off, sh_z3, r_end, lane8, vec8);
         }
         __syncthreads();

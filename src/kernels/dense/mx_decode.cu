@@ -692,15 +692,10 @@ mx_ksplit_mma_kernel(const __nv_bfloat16* __restrict__ x, int active_m,
 
     const uint8_t* loader_w[k_mw][k_iters_per_tile];
     bool loader_valid[k_mw][k_iters_per_tile];
-    int loader_row[k_iters_per_tile];
-    int loader_chunk[k_iters_per_tile];
 #pragma unroll
     for (int it = 0; it < k_iters_per_tile; ++it) {
         const int item = lane + it * 32;
         const int lr = warp * k_rows_per_warp + (item / k_chunks_per_row);
-        const int chunk = item & (k_chunks_per_row - 1);
-        loader_row[it] = lr;
-        loader_chunk[it] = chunk;
 #pragma unroll
         for (int mw_i = 0; mw_i < k_mw; ++mw_i) {
             const bool is_up = k_pair && (lr >= 8);
@@ -716,12 +711,12 @@ mx_ksplit_mma_kernel(const __nv_bfloat16* __restrict__ x, int active_m,
         const std::size_t group_byte_off =
             k_is_nvfp4 ? (static_cast<std::size_t>(group_k0) >> 1)
                        : static_cast<std::size_t>(group_k0);
+        const int chunk = lane & (k_chunks_per_row - 1);
 #pragma unroll
         for (int mw_i = 0; mw_i < k_mw; ++mw_i) {
 #pragma unroll
             for (int it = 0; it < k_iters_per_tile; ++it) {
-                const int lr = loader_row[it];
-                const int chunk = loader_chunk[it];
+                const int lr = warp * k_rows_per_warp + ((lane + it * 32) / k_chunks_per_row);
                 const int swz = chunk ^ (lr & 7);
                 void* dst = &code_sm[mw_i * 16 + lr][swz * 16];
                 const void* src = loader_w[mw_i][it] + group_byte_off + chunk * 16;
@@ -855,35 +850,28 @@ mx_ksplit_mma_kernel(const __nv_bfloat16* __restrict__ x, int active_m,
             }
         } else {
             const int blk0 = (group_k0 + warp_k0) >> 5;
-            float s0_0[k_mw], s0_1[k_mw], s1_0[k_mw], s1_1[k_mw];
-#pragma unroll
-            for (int mw_i = 0; mw_i < k_mw; ++mw_i) {
-                load_block_scale_pair<k_fmt>(sc0_base, r0_idx[mw_i], r0_ok[mw_i], n_blks, n_k128,
-                                             blk0, s0_0[mw_i], s0_1[mw_i]);
-                load_block_scale_pair<k_fmt>(sc1_base, r1_idx[mw_i], r1_ok[mw_i], n_blks, n_k128,
-                                             blk0, s1_0[mw_i], s1_1[mw_i]);
-            }
             auto load_pair = [&](int r, int c) -> uint32_t {
                 const int off = (((warp_k0 + c) >> 4) ^ (r & 7)) * 16 + (c & 15);
                 return static_cast<uint32_t>(*reinterpret_cast<const uint16_t*>(&code_sm[r][off]));
             };
 #pragma unroll
-            for (int blk_i = 0; blk_i < 2; ++blk_i) {
-                float t_acc[k_mw][k_m_tiles][4] = {};
+            for (int mw_i = 0; mw_i < k_mw; ++mw_i) {
+                float s0_0 = 0.0f;
+                float s0_1 = 0.0f;
+                float s1_0 = 0.0f;
+                float s1_1 = 0.0f;
+                load_block_scale_pair<k_fmt>(sc0_base, r0_idx[mw_i], r0_ok[mw_i], n_blks, n_k128,
+                                             blk0, s0_0, s0_1);
+                load_block_scale_pair<k_fmt>(sc1_base, r1_idx[mw_i], r1_ok[mw_i], n_blks, n_k128,
+                                             blk0, s1_0, s1_1);
+                const int sm_r0 = mw_i * 16 + gid;
 #pragma unroll
-                for (int sub = 0; sub < 2; ++sub) {
-                    const int k_step = blk_i * 2 + sub;
-                    const int code_col = k_step * 16 + lid * 2;
-                    uint32_t b_cache[k_mw == 2 ? k_m_tiles : 1][2];
-                    if constexpr (k_mw == 2) {
+                for (int blk_i = 0; blk_i < 2; ++blk_i) {
+                    float t_acc[k_m_tiles][4] = {};
 #pragma unroll
-                        for (int mt = 0; mt < k_m_tiles; ++mt) {
-                            if (mt * 8 < active_m) load_b_tile(mt, k_step, b_cache[mt]);
-                        }
-                    }
-#pragma unroll
-                    for (int mw_i = 0; mw_i < k_mw; ++mw_i) {
-                        const int sm_r0 = mw_i * 16 + gid;
+                    for (int sub = 0; sub < 2; ++sub) {
+                        const int k_step = blk_i * 2 + sub;
+                        const int code_col = k_step * 16 + lid * 2;
                         const uint32_t a[4] = {
                             fp8x::e4m3x2_to_bf16x2(load_pair(sm_r0, code_col)),
                             fp8x::e4m3x2_to_bf16x2(load_pair(sm_r0 + 8, code_col)),
@@ -894,24 +882,16 @@ mx_ksplit_mma_kernel(const __nv_bfloat16* __restrict__ x, int active_m,
                         for (int mt = 0; mt < k_m_tiles; ++mt) {
                             if (mt * 8 < active_m) {
                                 uint32_t b[2];
-                                if constexpr (k_mw == 2) {
-                                    b[0] = b_cache[mt][0];
-                                    b[1] = b_cache[mt][1];
-                                } else {
-                                    load_b_tile(mt, k_step, b);
-                                }
-                                mma_m16n8k16_bf16(t_acc[mw_i][mt], a, b[0], b[1]);
+                                load_b_tile(mt, k_step, b);
+                                mma_m16n8k16_bf16(t_acc[mt], a, b[0], b[1]);
                             }
                         }
                     }
-                }
-#pragma unroll
-                for (int mw_i = 0; mw_i < k_mw; ++mw_i) {
-                    const float sa = (blk_i == 0) ? s0_0[mw_i] : s0_1[mw_i];
-                    const float sb = (blk_i == 0) ? s1_0[mw_i] : s1_1[mw_i];
+                    const float sa = (blk_i == 0) ? s0_0 : s0_1;
+                    const float sb = (blk_i == 0) ? s1_0 : s1_1;
 #pragma unroll
                     for (int mt = 0; mt < k_m_tiles; ++mt) {
-                        if (mt * 8 < active_m) accum_scaled(acc[mw_i][mt], t_acc[mw_i][mt], sa, sb);
+                        if (mt * 8 < active_m) accum_scaled(acc[mw_i][mt], t_acc[mt], sa, sb);
                     }
                 }
             }
