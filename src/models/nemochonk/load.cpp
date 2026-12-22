@@ -14,6 +14,7 @@
 #include "lora/lora.h"
 #include "models/common/exl3_load.h"
 #include "models/common/qcache.h"
+#include "models/common/spill/host.h"
 #include "models/common/stage.h"
 #include "models/common/moe_lora.h"
 #include "models/common/weight_layout.h"
@@ -780,10 +781,15 @@ std::shared_ptr<RepackedMxfp4Owner> open_or_build_repacked_mxfp4_mmap(
     uint64_t bhash = k_fnv_offset;
     for (int b : spilled_blocks) bhash = hash_mix(bhash, static_cast<uint64_t>(b));
 
+    const bool use_w2_col_g32 =
+        (ctx.arch.moe_latent_dim % 128) == 0 && (ctx.arch.moe_inter_size % 32) == 0;
     RepackedMxfp4Header hdr{};
     hdr.num_layers = static_cast<uint32_t>(spilled_blocks.size());
     hdr.experts = static_cast<uint32_t>(num_experts);
-    hdr.fingerprint = qcache::fingerprint(cfg.model_path, cfg.extra_weights);
+    hdr.w2_layout = static_cast<uint32_t>(
+        use_w2_col_g32 ? weights::ExpertLayout::mxfp4_col_g32 : weights::ExpertLayout::row_major);
+    hdr.fingerprint = hash_mix(qcache::fingerprint(cfg.model_path, cfg.extra_weights),
+                               static_cast<uint64_t>(hdr.w2_layout));
     hdr.blocks_hash = bhash;
     hdr.w1_stride_bytes = w1_exp_bytes;
     hdr.w2_stride_bytes = w2_exp_bytes;
@@ -865,7 +871,8 @@ std::shared_ptr<RepackedMxfp4Owner> open_or_build_repacked_mxfp4_mmap(
             auto repack_plane = [&](const std::vector<const checkpoint::TensorInfo*>& w_tis,
                                     const std::vector<const checkpoint::TensorInfo*>& s_tis,
                                     std::size_t exp_bytes, int rows, int cols,
-                                    std::size_t aligned_bytes, std::size_t file_off) {
+                                    std::size_t aligned_bytes, std::size_t file_off,
+                                    bool col_g32) {
                 parallel_for_chunks(num_experts, n_threads, [&](int beg, int end) {
                     std::vector<uint8_t> raw_w;
                     std::vector<uint8_t> raw_s;
@@ -885,9 +892,14 @@ std::shared_ptr<RepackedMxfp4Owner> open_or_build_repacked_mxfp4_mmap(
                             w_ptr = raw_w.data();
                             s_ptr = raw_s.data();
                         }
-                        repack_mxfp4_even_odd_to_split_half(
-                            w_ptr, s_ptr,
-                            plane_buf.get() + static_cast<std::size_t>(e) * exp_bytes, rows, cols);
+                        std::byte* const dst_e =
+                            plane_buf.get() + static_cast<std::size_t>(e) * exp_bytes;
+                        if (col_g32) {
+                            repack_mxfp4_even_odd_to_col_g32(
+                                w_ptr, s_ptr, reinterpret_cast<uint8_t*>(dst_e), rows, cols);
+                        } else {
+                            repack_mxfp4_even_odd_to_split_half(w_ptr, s_ptr, dst_e, rows, cols);
+                        }
                     }
                 });
                 const std::size_t used = static_cast<std::size_t>(num_experts) * exp_bytes;
@@ -909,9 +921,10 @@ std::shared_ptr<RepackedMxfp4Owner> open_or_build_repacked_mxfp4_mmap(
             };
 
             repack_plane(w1_tis, s1_tis, w1_exp_bytes, ctx.arch.moe_inter_size,
-                         ctx.arch.moe_latent_dim, w1_aligned, layer_base);
+                         ctx.arch.moe_latent_dim, w1_aligned, layer_base, false);
             repack_plane(w2_tis, s2_tis, w2_exp_bytes, ctx.arch.moe_latent_dim,
-                         ctx.arch.moe_inter_size, w2_aligned, layer_base + w1_aligned);
+                         ctx.arch.moe_inter_size, w2_aligned, layer_base + w1_aligned,
+                         use_w2_col_g32);
         }
 
         writer.truncate_and_close(total_file_bytes);
@@ -1556,6 +1569,8 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
     std::vector<std::shared_ptr<const void>> spill_host_owners;
     std::vector<MmapAdviseEntry> mmap_advise_entries;
     bool noted_unpinned_host = false;
+    bool noted_gguf_mmap_row_major_w2 = false;
+    const int repack_threads = std::clamp(os::probe_cpu_topology().usable_physical_cores, 1, 16);
 
     const std::size_t st_w1_exp_bytes =
         static_cast<std::size_t>(arch.moe_inter_size) *
@@ -2026,10 +2041,21 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
                     const std::size_t w2_stride = dn_ti->bytes / static_cast<std::size_t>(m.experts);
                     if (!layer_elastic && use_file_mmap_spill && up_ti->data != nullptr &&
                         dn_ti->data != nullptr) {
+                        exp.w2_layout = resolve_spilled_mxfp4_w2_layout(
+                            true, true, exp.w2_format, arch.moe_latent_dim, arch.moe_inter_size,
+                            noted_gguf_mmap_row_major_w2);
                         register_hybrid_mmap_layer(lw, exp, up_ti->mapped, up_ti->data, w1_stride,
                                                    dn_ti->mapped, dn_ti->data, w2_stride,
                                                    spill_plan.layer_vram_slots[moe_idx]);
                     } else {
+                        const bool repack_w2_col =
+                            use_hybrid_spill && !layer_elastic &&
+                            resolve_spilled_mxfp4_w2_layout(true, false, exp.w2_format,
+                                                            arch.moe_latent_dim,
+                                                            arch.moe_inter_size,
+                                                            noted_gguf_mmap_row_major_w2) ==
+                                weights::ExpertLayout::mxfp4_col_g32;
+                        if (repack_w2_col) exp.w2_layout = weights::ExpertLayout::mxfp4_col_g32;
                         init_spilled_expert_cache(
                             lw, exp, w1_stride, w2_stride,
                             layer_elastic ? m.experts : spill_plan.layer_vram_slots[moe_idx],
@@ -2037,6 +2063,11 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
                             [&](std::byte* h_w1, std::byte* h_w2) {
                                 bundle.read_bytes(up_ti->name, h_w1, up_ti->bytes);
                                 bundle.read_bytes(dn_ti->name, h_w2, dn_ti->bytes);
+                                if (repack_w2_col) {
+                                    repack_mxfp4_experts_col_g32_inplace(
+                                        reinterpret_cast<uint8_t*>(h_w2), m.experts,
+                                        arch.moe_latent_dim, arch.moe_inter_size, repack_threads);
+                                }
                             },
                             layer_elastic);
                     }
@@ -2078,7 +2109,8 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
 
                 std::vector<uint8_t> raw_u8;
                 std::vector<uint8_t> raw_sc;
-                auto repack_expert = [&](int e, std::byte* dst_w1_e, std::byte* dst_w2_e) {
+                auto repack_expert = [&](int e, std::byte* dst_w1_e, std::byte* dst_w2_e,
+                                         bool w2_col_g32) {
                     const std::string ep = pfx + "experts." + std::to_string(e) + ".";
                     const checkpoint::TensorInfo* w1_ti = ctx.find_canonical(ep + "w1.weight");
                     const checkpoint::TensorInfo* s1_ti = ctx.find_canonical(ep + "w1.weight_scale");
@@ -2098,8 +2130,15 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
                     raw_sc.resize(s2_ti->bytes);
                     bundle.read_bytes(w2_ti->name, raw_u8.data(), raw_u8.size());
                     bundle.read_bytes(s2_ti->name, raw_sc.data(), raw_sc.size());
-                    repack_mxfp4_even_odd_to_split_half(raw_u8.data(), raw_sc.data(), dst_w2_e,
-                                                        arch.moe_latent_dim, arch.moe_inter_size);
+                    if (w2_col_g32) {
+                        repack_mxfp4_even_odd_to_col_g32(
+                            raw_u8.data(), raw_sc.data(), reinterpret_cast<uint8_t*>(dst_w2_e),
+                            arch.moe_latent_dim, arch.moe_inter_size);
+                    } else {
+                        repack_mxfp4_even_odd_to_split_half(raw_u8.data(), raw_sc.data(), dst_w2_e,
+                                                            arch.moe_latent_dim,
+                                                            arch.moe_inter_size);
+                    }
                 };
 
                 const std::size_t moe_idx = static_cast<std::size_t>(bs.moe_index);
@@ -2108,6 +2147,9 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
                     spill_experts && spill_plan.layer_vram_slots[moe_idx] < m.experts;
                 if (layer_spilled || layer_elastic) {
                     if (!layer_elastic && use_file_mmap_spill && repacked_st_mmap != nullptr) {
+                        exp.w2_layout = resolve_spilled_mxfp4_w2_layout(
+                            false, true, exp.w2_format, arch.moe_latent_dim, arch.moe_inter_size,
+                            noted_gguf_mmap_row_major_w2);
                         const std::size_t layer_base =
                             sizeof(RepackedMxfp4Header) +
                             repacked_layer_cursor * repacked_layer_stride;
@@ -2118,6 +2160,14 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
                                                    base_ptr + repacked_w2_off, w2_exp_bytes,
                                                    spill_plan.layer_vram_slots[moe_idx]);
                     } else {
+                        const bool repack_w2_col =
+                            use_hybrid_spill && !layer_elastic &&
+                            resolve_spilled_mxfp4_w2_layout(false, false, exp.w2_format,
+                                                            arch.moe_latent_dim,
+                                                            arch.moe_inter_size,
+                                                            noted_gguf_mmap_row_major_w2) ==
+                                weights::ExpertLayout::mxfp4_col_g32;
+                        if (repack_w2_col) exp.w2_layout = weights::ExpertLayout::mxfp4_col_g32;
                         init_spilled_expert_cache(
                             lw, exp, w1_exp_bytes, w2_exp_bytes,
                             layer_elastic ? m.experts : spill_plan.layer_vram_slots[moe_idx],
@@ -2126,7 +2176,8 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
                                 for (int e = 0; e < m.experts; ++e) {
                                     repack_expert(
                                         e, h_w1 + static_cast<std::size_t>(e) * w1_exp_bytes,
-                                        h_w2 + static_cast<std::size_t>(e) * w2_exp_bytes);
+                                        h_w2 + static_cast<std::size_t>(e) * w2_exp_bytes,
+                                        repack_w2_col);
                                 }
                             },
                             layer_elastic);
@@ -2141,7 +2192,7 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
                     auto* dst_w2 =
                         static_cast<std::byte*>(w->heap.alloc(w2_total, model::k_align_bytes));
                     for (int e = 0; e < m.experts; ++e) {
-                        repack_expert(e, bounce_w1.data(), bounce_w2.data());
+                        repack_expert(e, bounce_w1.data(), bounce_w2.data(), false);
                         CUDA_CHECK(cudaMemcpyAsync(
                             dst_w1 + static_cast<std::size_t>(e) * w1_exp_bytes, bounce_w1.data(),
                             w1_exp_bytes, cudaMemcpyHostToDevice, stream));
@@ -2171,6 +2222,8 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
             }
             h = hash_mix(h, static_cast<uint64_t>(exp.w13_format));
             h = hash_mix(h, static_cast<uint64_t>(exp.w2_format));
+            h = hash_mix(h, static_cast<uint64_t>(exp.w13_layout));
+            h = hash_mix(h, static_cast<uint64_t>(exp.w2_layout));
         }
     }
 

@@ -408,7 +408,9 @@ inline bool is_moe_aux_meta_tensor(std::string_view name) noexcept {
 
 constexpr bool supports_cpu_miss_compute_format(weights::ExpertFormat fmt,
                                                 weights::ExpertLayout layout) noexcept {
-    return fmt == weights::ExpertFormat::mxfp4 && layout == weights::ExpertLayout::row_major;
+    return fmt == weights::ExpertFormat::mxfp4 &&
+           (layout == weights::ExpertLayout::row_major ||
+            layout == weights::ExpertLayout::mxfp4_col_g32);
 }
 
 inline bool is_lowbit_gguf_storage(weights::Storage st) noexcept {

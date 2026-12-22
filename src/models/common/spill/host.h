@@ -165,10 +165,60 @@ void convert_row_bf16(const float* src, int cols, uint16_t* dst) noexcept;
 float eval_up_act_host(kernels::UpActMode mode, float gate, float up, float swiglu_limit,
                        float act_clamp) noexcept;
 
+void repack_mxfp4_row_to_col_g32(const uint8_t* src_row_major, uint8_t* dst_col_g32, int hidden,
+                                 int inter);
+void repack_mxfp4_even_odd_to_col_g32(const uint8_t* raw_u8, const uint8_t* raw_sc,
+                                      uint8_t* dst_col_g32, int hidden, int inter);
+void repack_mxfp4_experts_col_g32_inplace(uint8_t* base, int experts, int hidden, int inter,
+                                          int threads);
+
 namespace detail {
 
 inline constexpr std::size_t k_mxfp4_block_bytes = 17;
 inline constexpr int k_mxfp4_qk = 32;
+inline constexpr int k_max_fused_parts = 4;
+
+struct FusedColG32Scratch {
+    float* out_even = nullptr;
+    float* out_odd = nullptr;
+    float* grp_even = nullptr;
+    float* grp_odd = nullptr;
+};
+static_assert(std::is_trivially_copyable_v<FusedColG32Scratch>);
+
+inline int gather_col_g32_active_cols(const uint8_t* grp_cols, int half_d,
+                                      const float (&act_row)[k_mxfp4_qk], uint32_t mask,
+                                      const uint8_t* (&col_ptrs)[k_mxfp4_qk],
+                                      float (&act_vals)[k_mxfp4_qk]) noexcept {
+    int count = 0;
+    while (mask != 0u) {
+        const int k = std::countr_zero(mask);
+        mask &= (mask - 1u);
+        col_ptrs[count] = grp_cols + static_cast<std::size_t>(k) * half_d;
+        act_vals[count] = act_row[k];
+        ++count;
+    }
+    return count;
+}
+
+inline int gather_active_tokens(const uint32_t (&nz_mask_t)[k_spill_tile_nt], int nt, int k,
+                                int (&active_ts)[k_spill_tile_nt]) noexcept {
+    int count = 0;
+    const uint32_t k_bit = uint32_t{1} << static_cast<unsigned>(k);
+    for (int t = 0; t < nt; ++t) {
+        if ((nz_mask_t[t] & k_bit) != 0u) active_ts[count++] = t;
+    }
+    return count;
+}
+
+inline int gather_flagged_tokens(const bool (&flags)[k_spill_tile_nt], int nt,
+                                 int (&out_ts)[k_spill_tile_nt]) noexcept {
+    int count = 0;
+    for (int t = 0; t < nt; ++t) {
+        if (flags[t]) out_ts[count++] = t;
+    }
+    return count;
+}
 
 constexpr std::array<float, 256> make_e8m0_lut() noexcept {
     std::array<float, 256> lut{};
@@ -214,6 +264,27 @@ void mxfp4_matvec_avx512_bf16(const uint8_t* w_base, int row_begin, int row_end,
                               int y_stride) noexcept;
 void eval_up_act_row_avx2(kernels::UpActMode mode, const float* gate, const float* up, int count,
                           float swiglu_limit, float act_clamp, float* dst) noexcept;
+
+void fused_sqrelu_mxfp4_col_g32_scalar(const uint8_t* w1_e, const uint8_t* w2_e, int hidden,
+                                       int g_begin, int g_end, float act_clamp,
+                                       const uint16_t* x_bf16, int nt,
+                                       const FusedColG32Scratch& scratch, float* out_f32,
+                                       int out_stride) noexcept;
+void fused_sqrelu_mxfp4_col_g32_avx2(const uint8_t* w1_e, const uint8_t* w2_e, int hidden,
+                                     int g_begin, int g_end, float act_clamp,
+                                     const float* x_f32, int nt,
+                                     const FusedColG32Scratch& scratch, float* out_f32,
+                                     int out_stride) noexcept;
+void fused_sqrelu_mxfp4_col_g32_avx512_f32(const uint8_t* w1_e, const uint8_t* w2_e, int hidden,
+                                           int g_begin, int g_end, float act_clamp,
+                                           const float* x_f32, int nt,
+                                           const FusedColG32Scratch& scratch, float* out_f32,
+                                           int out_stride) noexcept;
+void fused_sqrelu_mxfp4_col_g32_avx512_bf16(const uint8_t* w1_e, const uint8_t* w2_e, int hidden,
+                                            int g_begin, int g_end, float act_clamp,
+                                            const uint16_t* x_bf16, int nt,
+                                            const FusedColG32Scratch& scratch, float* out_f32,
+                                            int out_stride) noexcept;
 
 bool warm_down_until_ready(const uint8_t* ptr, std::size_t bytes,
                            const std::atomic<uint8_t>& ready,

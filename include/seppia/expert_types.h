@@ -64,6 +64,7 @@ constexpr int w13_rows(GateUpLayout layout, int inter) noexcept {
 enum class ExpertLayout : uint8_t {
     row_major = 0,
     s8tc_16x256 = 1,
+    mxfp4_col_g32 = 2,
 };
 
 enum class MoeAct : uint8_t {

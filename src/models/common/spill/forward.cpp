@@ -1159,8 +1159,9 @@ std::unique_ptr<SpillMoe> SpillMoe::create(const SpillMoeConfig& cfg, const gpu:
         SEPPIA_CHECK(d.host_experts.w13_format == kernels::ExpertFormat::mxfp4 &&
                          d.host_experts.w2_format == kernels::ExpertFormat::mxfp4 &&
                          d.host_experts.w13_layout == kernels::ExpertLayout::row_major &&
-                         d.host_experts.w2_layout == kernels::ExpertLayout::row_major,
-                     "SpillMoe::create: requires MXFP4 row-major experts");
+                         (d.host_experts.w2_layout == kernels::ExpertLayout::row_major ||
+                          d.host_experts.w2_layout == kernels::ExpertLayout::mxfp4_col_g32),
+                     "SpillMoe::create: requires MXFP4 row_major or mxfp4_col_g32 experts");
         SEPPIA_CHECK(kernels::is_supported_moe_act_layout(d.host_experts.gate_up, d.shape.act),
                      "SpillMoe::create: unsupported gate_up / MoeAct combination");
         SEPPIA_CHECK(d.w13_stride_bytes > 0 && d.w2_stride_bytes > 0,

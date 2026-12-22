@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/os.h"
+#include "kernels/common/expert_types.h"
 #include "models/nemochonk/arch.h"
 #include "seppia/memory_plan.h"
 
@@ -29,10 +30,10 @@ struct MoeSpillSlotPlan {
 
 struct alignas(4096) RepackedMxfp4Header {
     char magic[8]{'S', 'P', 'M', 'X', 'F', 'P', '4', '\0'};
-    uint32_t version = 1;
+    uint32_t version = 2;
     uint32_t num_layers = 0;
     uint32_t experts = 0;
-    uint32_t reserved = 0;
+    uint32_t w2_layout = static_cast<uint32_t>(kernels::ExpertLayout::mxfp4_col_g32);
     uint64_t fingerprint = 0;
     uint64_t blocks_hash = 0;
     uint64_t w1_stride_bytes = 0;
@@ -43,6 +44,11 @@ struct alignas(4096) RepackedMxfp4Header {
     uint8_t pad[4096 - 80]{};
 };
 static_assert(sizeof(RepackedMxfp4Header) == 4096);
+
+kernels::ExpertLayout resolve_spilled_mxfp4_w2_layout(bool is_gguf, bool is_file_mmap,
+                                                      kernels::ExpertFormat w2_format, int hidden,
+                                                      int inter,
+                                                      bool& noted_gguf_mmap_fallback) noexcept;
 
 std::string repacked_mxfp4_cache_filename(uint64_t fingerprint);
 

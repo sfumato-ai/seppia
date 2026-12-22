@@ -73,6 +73,7 @@ float round_bf16_host(float x) noexcept { return bf16_to_f32(f32_to_bf16(x)); }
 
 struct alignas(64) ExpertEpochState {
     std::atomic<int> gu_left{0};
+    std::atomic<int> parts_left{0};
     std::atomic<uint8_t> ready{0};
     int expert_id = -1;
     int pair_count = 0;
@@ -85,6 +86,7 @@ struct alignas(64) WorkerScratch {
     AlignedBuffer x_f32_buf;
     AlignedBuffer temp_gu_buf;
     AlignedBuffer temp_down_buf;
+    AlignedBuffer fused_acc_buf;
 };
 
 void dispatch_matvec_bf16(CpuMoeIsa isa, const uint8_t* w_base, int row_begin, int row_end,
@@ -676,6 +678,122 @@ float eval_up_act_host(kernels::UpActMode mode, float gate, float up, float swig
     return (g * sig) * u;
 }
 
+void repack_mxfp4_row_to_col_g32(const uint8_t* src_row_major, uint8_t* dst_col_g32, int hidden,
+                                 int inter) {
+    SEPPIA_CHECK(src_row_major != nullptr && dst_col_g32 != nullptr && hidden > 0 && inter > 0 &&
+                     (hidden % 128) == 0 && (inter % k_mxfp4_qk) == 0,
+                 "repack_mxfp4_row_to_col_g32: invalid dimensions or null pointer");
+    const int n_groups = inter / k_mxfp4_qk;
+    const int half_d = hidden / 2;
+    const std::size_t group_bytes = static_cast<std::size_t>(hidden) * k_mxfp4_block_bytes;
+    for (int g = 0; g < n_groups; ++g) {
+        uint8_t* const dst_sc = dst_col_g32 + static_cast<std::size_t>(g) * group_bytes;
+        uint8_t* const dst_cols = dst_sc + hidden;
+        for (int j = 0; j < half_d; ++j) {
+            const int d0 = 2 * j;
+            const int d1 = d0 + 1;
+            const uint8_t* const blk0 =
+                src_row_major +
+                (static_cast<std::size_t>(d0) * static_cast<std::size_t>(n_groups) +
+                 static_cast<std::size_t>(g)) *
+                    k_mxfp4_block_bytes;
+            const uint8_t* const blk1 =
+                src_row_major +
+                (static_cast<std::size_t>(d1) * static_cast<std::size_t>(n_groups) +
+                 static_cast<std::size_t>(g)) *
+                    k_mxfp4_block_bytes;
+            dst_sc[d0] = blk0[0];
+            dst_sc[d1] = blk1[0];
+            const uint8_t* const qs0 = blk0 + 1;
+            const uint8_t* const qs1 = blk1 + 1;
+            for (int m = 0; m < 16; ++m) {
+                dst_cols[static_cast<std::size_t>(m) * half_d + j] =
+                    static_cast<uint8_t>((qs0[m] & 0x0Fu) | ((qs1[m] & 0x0Fu) << 4));
+                dst_cols[static_cast<std::size_t>(16 + m) * half_d + j] =
+                    static_cast<uint8_t>((qs0[m] >> 4) | (qs1[m] & 0xF0u));
+            }
+        }
+    }
+}
+
+void repack_mxfp4_even_odd_to_col_g32(const uint8_t* raw_u8, const uint8_t* raw_sc,
+                                      uint8_t* dst_col_g32, int hidden, int inter) {
+    SEPPIA_CHECK(raw_u8 != nullptr && raw_sc != nullptr && dst_col_g32 != nullptr && hidden > 0 &&
+                     inter > 0 && (hidden % 128) == 0 && (inter % k_mxfp4_qk) == 0,
+                 "repack_mxfp4_even_odd_to_col_g32: invalid dimensions or null pointer");
+    const int n_groups = inter / k_mxfp4_qk;
+    const int half_d = hidden / 2;
+    const std::size_t group_bytes = static_cast<std::size_t>(hidden) * k_mxfp4_block_bytes;
+    for (int g = 0; g < n_groups; ++g) {
+        uint8_t* const dst_sc = dst_col_g32 + static_cast<std::size_t>(g) * group_bytes;
+        uint8_t* const dst_cols = dst_sc + hidden;
+        for (int j = 0; j < half_d; ++j) {
+            const int d0 = 2 * j;
+            const int d1 = d0 + 1;
+            const std::size_t idx0 =
+                static_cast<std::size_t>(d0) * static_cast<std::size_t>(n_groups) +
+                static_cast<std::size_t>(g);
+            const std::size_t idx1 =
+                static_cast<std::size_t>(d1) * static_cast<std::size_t>(n_groups) +
+                static_cast<std::size_t>(g);
+            dst_sc[d0] = raw_sc[idx0];
+            dst_sc[d1] = raw_sc[idx1];
+            const uint8_t* const in0 = raw_u8 + idx0 * 16u;
+            const uint8_t* const in1 = raw_u8 + idx1 * 16u;
+            for (int b = 0; b < 16; ++b) {
+                dst_cols[static_cast<std::size_t>(2 * b) * half_d + j] =
+                    static_cast<uint8_t>((in0[b] & 0x0Fu) | ((in1[b] & 0x0Fu) << 4));
+                dst_cols[static_cast<std::size_t>(2 * b + 1) * half_d + j] =
+                    static_cast<uint8_t>((in0[b] >> 4) | (in1[b] & 0xF0u));
+            }
+        }
+    }
+}
+
+void repack_mxfp4_experts_col_g32_inplace(uint8_t* base, int experts, int hidden, int inter,
+                                          int threads) {
+    SEPPIA_CHECK(base != nullptr && experts > 0 && hidden > 0 && inter > 0 &&
+                     (hidden % 128) == 0 && (inter % k_mxfp4_qk) == 0,
+                 "repack_mxfp4_experts_col_g32_inplace: invalid dimensions or null pointer");
+    const std::size_t exp_bytes =
+        static_cast<std::size_t>(hidden) * static_cast<std::size_t>(inter / k_mxfp4_qk) *
+        k_mxfp4_block_bytes;
+    const int n_threads = std::clamp(threads, 1, std::min(experts, k_max_pool_workers));
+    if (n_threads <= 1) {
+        std::vector<uint8_t> scratch(exp_bytes);
+        for (int e = 0; e < experts; ++e) {
+            uint8_t* const ep = base + static_cast<std::size_t>(e) * exp_bytes;
+            repack_mxfp4_row_to_col_g32(ep, scratch.data(), hidden, inter);
+            std::memcpy(ep, scratch.data(), exp_bytes);
+        }
+        return;
+    }
+    std::mutex err_mu;
+    std::exception_ptr err;
+    std::vector<std::thread> pool;
+    pool.reserve(static_cast<std::size_t>(n_threads));
+    for (int t = 0; t < n_threads; ++t) {
+        const int beg = (experts * t) / n_threads;
+        const int end = (experts * (t + 1)) / n_threads;
+        if (beg >= end) continue;
+        pool.emplace_back([&, beg, end]() {
+            try {
+                std::vector<uint8_t> scratch(exp_bytes);
+                for (int e = beg; e < end; ++e) {
+                    uint8_t* const ep = base + static_cast<std::size_t>(e) * exp_bytes;
+                    repack_mxfp4_row_to_col_g32(ep, scratch.data(), hidden, inter);
+                    std::memcpy(ep, scratch.data(), exp_bytes);
+                }
+            } catch (...) {
+                std::lock_guard lk(err_mu);
+                if (!err) err = std::current_exception();
+            }
+        });
+    }
+    for (std::thread& th : pool) th.join();
+    if (err) std::rethrow_exception(err);
+}
+
 namespace detail {
 
 void mxfp4_matvec_scalar_bf16(const uint8_t* w_base, int row_begin, int row_end, int cols,
@@ -746,6 +864,116 @@ void mxfp4_matvec_scalar_f32(const uint8_t* w_base, int row_begin, int row_end, 
     }
 }
 
+template <class MatvecFn>
+void fused_sqrelu_mxfp4_col_g32_scalar_impl(const uint8_t* w2_e, int hidden, int g_begin,
+                                            int g_end, float act_clamp, int nt,
+                                            const FusedColG32Scratch& scratch, float* out_f32,
+                                            int out_stride, MatvecFn&& matvec_fn) noexcept {
+    const int half_d = hidden / 2;
+    const std::size_t group_bytes = static_cast<std::size_t>(hidden) * k_mxfp4_block_bytes;
+    float raw_g[k_spill_tile_nt][k_mxfp4_qk];
+    float act_g[k_spill_tile_nt][k_mxfp4_qk];
+    bool out_init[k_spill_tile_nt]{};
+
+    for (int g = g_begin; g < g_end; ++g) {
+        matvec_fn(g * k_mxfp4_qk, (g + 1) * k_mxfp4_qk, &raw_g[0][0]);
+
+        uint32_t nz_mask_t[k_spill_tile_nt]{};
+        uint32_t nz_mask_union = 0u;
+        for (int t = 0; t < nt; ++t) {
+            uint32_t m = 0u;
+            for (int k = 0; k < k_mxfp4_qk; ++k) {
+                const float a = round_bf16_host(eval_up_act_host(
+                    kernels::UpActMode::nongated_sqrelu_tanh, raw_g[t][k], 0.0f, 0.0f, act_clamp));
+                act_g[t][k] = a;
+                if (a != 0.0f || std::isnan(a)) m |= (uint32_t{1} << static_cast<unsigned>(k));
+            }
+            nz_mask_t[t] = m;
+            nz_mask_union |= m;
+        }
+        if (nz_mask_union == 0u) continue;
+
+        const uint8_t* const grp_base = w2_e + static_cast<std::size_t>(g) * group_bytes;
+        const uint8_t* const grp_scales = grp_base;
+        const uint8_t* const grp_cols = grp_base + hidden;
+
+        bool grp_init[k_spill_tile_nt]{};
+        uint32_t mask = nz_mask_union;
+        while (mask != 0u) {
+            const int k = std::countr_zero(mask);
+            mask &= (mask - 1u);
+            const uint8_t* const col_k = grp_cols + static_cast<std::size_t>(k) * half_d;
+            const uint32_t k_bit = uint32_t{1} << static_cast<unsigned>(k);
+            for (int t = 0; t < nt; ++t) {
+                if ((nz_mask_t[t] & k_bit) == 0u) continue;
+                const float a = act_g[t][k];
+                float* const ge = scratch.grp_even + static_cast<std::size_t>(t) * half_d;
+                float* const go = scratch.grp_odd + static_cast<std::size_t>(t) * half_d;
+                if (!grp_init[t]) {
+                    for (int j = 0; j < half_d; ++j) {
+                        const uint8_t byte = col_k[j];
+                        ge[j] = a * static_cast<float>(k_mxfp4_s8_lut[byte & 0x0Fu]);
+                        go[j] = a * static_cast<float>(k_mxfp4_s8_lut[byte >> 4]);
+                    }
+                    grp_init[t] = true;
+                } else {
+                    for (int j = 0; j < half_d; ++j) {
+                        const uint8_t byte = col_k[j];
+                        ge[j] += a * static_cast<float>(k_mxfp4_s8_lut[byte & 0x0Fu]);
+                        go[j] += a * static_cast<float>(k_mxfp4_s8_lut[byte >> 4]);
+                    }
+                }
+            }
+        }
+
+        for (int t = 0; t < nt; ++t) {
+            if (!grp_init[t]) continue;
+            const float* const ge = scratch.grp_even + static_cast<std::size_t>(t) * half_d;
+            const float* const go = scratch.grp_odd + static_cast<std::size_t>(t) * half_d;
+            float* const oe = scratch.out_even + static_cast<std::size_t>(t) * half_d;
+            float* const oo = scratch.out_odd + static_cast<std::size_t>(t) * half_d;
+            if (!out_init[t]) {
+                for (int j = 0; j < half_d; ++j) {
+                    oe[j] = ge[j] * k_e8m0_half_lut[grp_scales[2 * j]];
+                    oo[j] = go[j] * k_e8m0_half_lut[grp_scales[2 * j + 1]];
+                }
+                out_init[t] = true;
+            } else {
+                for (int j = 0; j < half_d; ++j) {
+                    oe[j] += ge[j] * k_e8m0_half_lut[grp_scales[2 * j]];
+                    oo[j] += go[j] * k_e8m0_half_lut[grp_scales[2 * j + 1]];
+                }
+            }
+        }
+    }
+
+    for (int t = 0; t < nt; ++t) {
+        float* const dst = out_f32 + static_cast<std::size_t>(t) * out_stride;
+        if (!out_init[t]) {
+            std::memset(dst, 0, static_cast<std::size_t>(hidden) * sizeof(float));
+            continue;
+        }
+        const float* const oe = scratch.out_even + static_cast<std::size_t>(t) * half_d;
+        const float* const oo = scratch.out_odd + static_cast<std::size_t>(t) * half_d;
+        for (int j = 0; j < half_d; ++j) {
+            dst[2 * j] = oe[j];
+            dst[2 * j + 1] = oo[j];
+        }
+    }
+}
+
+void fused_sqrelu_mxfp4_col_g32_scalar(const uint8_t* w1_e, const uint8_t* w2_e, int hidden,
+                                       int g_begin, int g_end, float act_clamp,
+                                       const uint16_t* x_bf16, int nt,
+                                       const FusedColG32Scratch& scratch, float* out_f32,
+                                       int out_stride) noexcept {
+    fused_sqrelu_mxfp4_col_g32_scalar_impl(
+        w2_e, hidden, g_begin, g_end, act_clamp, nt, scratch, out_f32, out_stride,
+        [&](int r0, int r1, float* dst) noexcept {
+            mxfp4_matvec_scalar_bf16(w1_e, r0, r1, hidden, x_bf16, nt, dst, k_mxfp4_qk);
+        });
+}
+
 #if !defined(__x86_64__) && !defined(_M_X64)
 void mxfp4_matvec_avx2(const uint8_t* w_base, int row_begin, int row_end, int cols,
                        const float* x_f32, int nt, float* y_out, int y_stride) noexcept {
@@ -766,6 +994,35 @@ void mxfp4_matvec_avx512_bf16(const uint8_t* w_base, int row_begin, int row_end,
 void eval_up_act_row_avx2(kernels::UpActMode mode, const float* gate, const float* up, int count,
                           float swiglu_limit, float act_clamp, float* dst) noexcept {
     eval_up_act_row_scalar(mode, gate, up, count, swiglu_limit, act_clamp, dst);
+}
+
+void fused_sqrelu_mxfp4_col_g32_avx2(const uint8_t* w1_e, const uint8_t* w2_e, int hidden,
+                                     int g_begin, int g_end, float act_clamp, const float* x_f32,
+                                     int nt, const FusedColG32Scratch& scratch, float* out_f32,
+                                     int out_stride) noexcept {
+    fused_sqrelu_mxfp4_col_g32_scalar_impl(
+        w2_e, hidden, g_begin, g_end, act_clamp, nt, scratch, out_f32, out_stride,
+        [&](int r0, int r1, float* dst) noexcept {
+            mxfp4_matvec_scalar_f32(w1_e, r0, r1, hidden, x_f32, nt, dst, k_mxfp4_qk);
+        });
+}
+
+void fused_sqrelu_mxfp4_col_g32_avx512_f32(const uint8_t* w1_e, const uint8_t* w2_e, int hidden,
+                                           int g_begin, int g_end, float act_clamp,
+                                           const float* x_f32, int nt,
+                                           const FusedColG32Scratch& scratch, float* out_f32,
+                                           int out_stride) noexcept {
+    fused_sqrelu_mxfp4_col_g32_avx2(w1_e, w2_e, hidden, g_begin, g_end, act_clamp, x_f32, nt,
+                                    scratch, out_f32, out_stride);
+}
+
+void fused_sqrelu_mxfp4_col_g32_avx512_bf16(const uint8_t* w1_e, const uint8_t* w2_e, int hidden,
+                                            int g_begin, int g_end, float act_clamp,
+                                            const uint16_t* x_bf16, int nt,
+                                            const FusedColG32Scratch& scratch, float* out_f32,
+                                            int out_stride) noexcept {
+    fused_sqrelu_mxfp4_col_g32_scalar(w1_e, w2_e, hidden, g_begin, g_end, act_clamp, x_bf16, nt,
+                                      scratch, out_f32, out_stride);
 }
 #endif
 
@@ -900,6 +1157,7 @@ struct alignas(64) ExpertPool::Impl {
     AlignedBuffer x_bf16_all;
     AlignedBuffer act_f32_all;
     AlignedBuffer act_bf16_all;
+    AlignedBuffer fused_partial_buf;
 
     struct EpochJob {
         kernels::Expert host_expert{};
@@ -910,9 +1168,11 @@ struct alignas(64) ExpertPool::Impl {
         int n_missed = 0;
         int pg = 1;
         int pd = 1;
+        int pf = 1;
         int total_tasks = 0;
         CpuMoeIsa isa = CpuMoeIsa::scalar;
         bool use_avx2_act = false;
+        bool use_fused_col_g32 = false;
         const float* x_host = nullptr;
         float* out_host = nullptr;
     };
@@ -964,7 +1224,10 @@ struct alignas(64) ExpertPool::Impl {
           expert_states(static_cast<std::size_t>(max_pairs)),
           x_bf16_all(static_cast<std::size_t>(max_decode_rows) * max_hidden * sizeof(uint16_t)),
           act_f32_all(static_cast<std::size_t>(max_pairs) * max_inter * sizeof(float)),
-          act_bf16_all(static_cast<std::size_t>(max_pairs) * max_inter * sizeof(uint16_t)) {
+          act_bf16_all(static_cast<std::size_t>(max_pairs) * max_inter * sizeof(uint16_t)),
+          fused_partial_buf(static_cast<std::size_t>(detail::k_max_fused_parts) *
+                            static_cast<std::size_t>(max_pairs) *
+                            static_cast<std::size_t>(max_hidden) * sizeof(float)) {
         const int max_dim = std::max(max_hidden, max_inter);
         for (int w = 0; w <= worker_count; ++w) {
             WorkerScratch& ws = scratches[static_cast<std::size_t>(w)];
@@ -976,6 +1239,8 @@ struct alignas(64) ExpertPool::Impl {
                                            max_inter * sizeof(float));
             ws.temp_down_buf = AlignedBuffer(static_cast<std::size_t>(k_spill_tile_nt) *
                                              max_hidden * sizeof(float));
+            ws.fused_acc_buf = AlignedBuffer(static_cast<std::size_t>(k_spill_tile_nt) * 2u *
+                                             static_cast<std::size_t>(max_hidden) * sizeof(float));
         }
 
         workers.reserve(static_cast<std::size_t>(worker_count));
@@ -1019,6 +1284,19 @@ struct alignas(64) ExpertPool::Impl {
         }
     }
 
+    template <class T>
+    static const T* gather_x_tile(const T* all_rows, T* tile_buf, const ExpertEpochState& st,
+                                  int p0, int nt, int hidden) noexcept {
+        const std::size_t hidden_u = static_cast<std::size_t>(hidden);
+        if (nt == 1) return all_rows + static_cast<std::size_t>(st.row_indices[p0]) * hidden_u;
+        for (int t = 0; t < nt; ++t) {
+            std::memcpy(tile_buf + static_cast<std::size_t>(t) * hidden_u,
+                        all_rows + static_cast<std::size_t>(st.row_indices[p0 + t]) * hidden_u,
+                        hidden_u * sizeof(T));
+        }
+        return tile_buf;
+    }
+
     void run_gate_up_task(int worker_idx, int exp_slot, int part_idx) {
         const EpochJob& job = job_line.job;
         ExpertEpochState& st = expert_states[static_cast<std::size_t>(exp_slot)];
@@ -1040,41 +1318,15 @@ struct alignas(64) ExpertPool::Impl {
 
             for (int p0 = 0; p0 < st.pair_count; p0 += k_spill_tile_nt) {
                 const int nt = std::min(k_spill_tile_nt, st.pair_count - p0);
-                const uint16_t* x_bf16_ptr = nullptr;
-                const float* x_f32_ptr = nullptr;
-                if (is_bf16_path) {
-                    if (nt == 1) {
-                        x_bf16_ptr = x_bf16_all.as<uint16_t>() +
-                                     static_cast<std::size_t>(st.row_indices[p0]) *
-                                         job.shape.hidden;
-                    } else {
-                        auto* x_tile = ws.x_bf16_buf.as<uint16_t>();
-                        for (int t = 0; t < nt; ++t) {
-                            const int row_id = st.row_indices[p0 + t];
-                            std::memcpy(
-                                x_tile + static_cast<std::size_t>(t) * job.shape.hidden,
-                                x_bf16_all.as<uint16_t>() +
-                                    static_cast<std::size_t>(row_id) * job.shape.hidden,
-                                static_cast<std::size_t>(job.shape.hidden) * sizeof(uint16_t));
-                        }
-                        x_bf16_ptr = x_tile;
-                    }
-                } else {
-                    if (nt == 1) {
-                        x_f32_ptr = job.x_host +
-                                    static_cast<std::size_t>(st.row_indices[p0]) * job.shape.hidden;
-                    } else {
-                        auto* x_tile = ws.x_f32_buf.as<float>();
-                        for (int t = 0; t < nt; ++t) {
-                            const int row_id = st.row_indices[p0 + t];
-                            std::memcpy(x_tile + static_cast<std::size_t>(t) * job.shape.hidden,
-                                        job.x_host +
-                                            static_cast<std::size_t>(row_id) * job.shape.hidden,
-                                        static_cast<std::size_t>(job.shape.hidden) * sizeof(float));
-                        }
-                        x_f32_ptr = x_tile;
-                    }
-                }
+                const uint16_t* x_bf16_ptr =
+                    is_bf16_path ? gather_x_tile(x_bf16_all.as<uint16_t>(),
+                                                 ws.x_bf16_buf.as<uint16_t>(), st, p0, nt,
+                                                 job.shape.hidden)
+                                 : nullptr;
+                const float* x_f32_ptr =
+                    is_bf16_path ? nullptr
+                                 : gather_x_tile(job.x_host, ws.x_f32_buf.as<float>(), st, p0, nt,
+                                                 job.shape.hidden);
 
                 float* gu_tmp = ws.temp_gu_buf.as<float>();
                 if (job.host_expert.gate_up == kernels::GateUpLayout::nongated) {
@@ -1235,8 +1487,121 @@ struct alignas(64) ExpertPool::Impl {
         }
     }
 
+    void run_fused_col_g32_task(int worker_idx, int exp_slot, int part_idx) {
+        const EpochJob& job = job_line.job;
+        ExpertEpochState& st = expert_states[static_cast<std::size_t>(exp_slot)];
+        const int e = st.expert_id;
+        SEPPIA_CHECK(e >= 0 && e < job.shape.experts,
+                     "ExpertPool: missed expert_id out of range");
+        SEPPIA_CHECK(job.host_expert.w13 != nullptr && job.host_expert.w2 != nullptr,
+                     "ExpertPool: null host expert weight pointer");
+
+        const int total_groups = job.shape.inter / k_mxfp4_qk;
+        const int g0 = (total_groups * part_idx) / job.pf;
+        const int g1 = (total_groups * (part_idx + 1)) / job.pf;
+        const auto* const w1_e = static_cast<const uint8_t*>(job.host_expert.w13) +
+                                 static_cast<std::size_t>(e) * job.w13_stride_bytes;
+        const auto* const w2_e = static_cast<const uint8_t*>(job.host_expert.w2) +
+                                 static_cast<std::size_t>(e) * job.w2_stride_bytes;
+
+        WorkerScratch& ws = scratches[static_cast<std::size_t>(worker_idx)];
+        const std::size_t half_d = static_cast<std::size_t>(job.shape.hidden / 2);
+        const std::size_t plane_floats = static_cast<std::size_t>(k_spill_tile_nt) * half_d;
+        float* const acc_base = ws.fused_acc_buf.as<float>();
+        const detail::FusedColG32Scratch fsc{
+            .out_even = acc_base,
+            .out_odd = acc_base + plane_floats,
+            .grp_even = acc_base + 2u * plane_floats,
+            .grp_odd = acc_base + 3u * plane_floats,
+        };
+
+        const bool is_bf16_path =
+            (job.isa == CpuMoeIsa::avx512_bf16 || job.isa == CpuMoeIsa::scalar);
+        const std::size_t part_base_pairs =
+            static_cast<std::size_t>(part_idx) * static_cast<std::size_t>(max_pairs);
+
+        for (int p0 = 0; p0 < st.pair_count; p0 += k_spill_tile_nt) {
+            const int nt = std::min(k_spill_tile_nt, st.pair_count - p0);
+            const uint16_t* x_bf16_ptr =
+                is_bf16_path
+                    ? gather_x_tile(x_bf16_all.as<uint16_t>(), ws.x_bf16_buf.as<uint16_t>(), st, p0,
+                                    nt, job.shape.hidden)
+                    : nullptr;
+            const float* x_f32_ptr =
+                is_bf16_path ? nullptr
+                             : gather_x_tile(job.x_host, ws.x_f32_buf.as<float>(), st, p0, nt,
+                                             job.shape.hidden);
+
+            const bool direct_out = (job.pf == 1 && nt == 1);
+            float* const dst_tile =
+                direct_out ? (job.out_host +
+                              static_cast<std::size_t>(st.pair_indices[p0]) * job.shape.hidden)
+                           : ws.temp_down_buf.as<float>();
+
+            if (job.isa == CpuMoeIsa::avx512_bf16) {
+                detail::fused_sqrelu_mxfp4_col_g32_avx512_bf16(
+                    w1_e, w2_e, job.shape.hidden, g0, g1, job.shape.act_clamp, x_bf16_ptr, nt, fsc,
+                    dst_tile, job.shape.hidden);
+            } else if (job.isa == CpuMoeIsa::avx512_vnni) {
+                detail::fused_sqrelu_mxfp4_col_g32_avx512_f32(
+                    w1_e, w2_e, job.shape.hidden, g0, g1, job.shape.act_clamp, x_f32_ptr, nt, fsc,
+                    dst_tile, job.shape.hidden);
+            } else if (job.isa == CpuMoeIsa::avx2) {
+                detail::fused_sqrelu_mxfp4_col_g32_avx2(
+                    w1_e, w2_e, job.shape.hidden, g0, g1, job.shape.act_clamp, x_f32_ptr, nt, fsc,
+                    dst_tile, job.shape.hidden);
+            } else {
+                detail::fused_sqrelu_mxfp4_col_g32_scalar(
+                    w1_e, w2_e, job.shape.hidden, g0, g1, job.shape.act_clamp, x_bf16_ptr, nt, fsc,
+                    dst_tile, job.shape.hidden);
+            }
+
+            if (!direct_out) {
+                for (int t = 0; t < nt; ++t) {
+                    const int pid = st.pair_indices[p0 + t];
+                    const float* const src = dst_tile + static_cast<std::size_t>(t) * job.shape.hidden;
+                    float* const dst =
+                        (job.pf == 1)
+                            ? (job.out_host + static_cast<std::size_t>(pid) * job.shape.hidden)
+                            : (fused_partial_buf.as<float>() +
+                               (part_base_pairs + static_cast<std::size_t>(pid)) *
+                                   static_cast<std::size_t>(job.shape.hidden));
+                    std::memcpy(dst, src,
+                                static_cast<std::size_t>(job.shape.hidden) * sizeof(float));
+                }
+            }
+        }
+
+        if (job.pf > 1 && st.parts_left.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+            const float* const partials = fused_partial_buf.as<float>();
+            const std::size_t hidden_u = static_cast<std::size_t>(job.shape.hidden);
+            for (int p = 0; p < st.pair_count; ++p) {
+                const int pid = st.pair_indices[p];
+                float* const out = job.out_host + static_cast<std::size_t>(pid) * hidden_u;
+                const float* const first = partials + static_cast<std::size_t>(pid) * hidden_u;
+                std::memcpy(out, first, hidden_u * sizeof(float));
+                for (int part = 1; part < job.pf; ++part) {
+                    const float* const add_src =
+                        partials +
+                        (static_cast<std::size_t>(part) * static_cast<std::size_t>(max_pairs) +
+                         static_cast<std::size_t>(pid)) *
+                            hidden_u;
+                    for (int d = 0; d < job.shape.hidden; ++d) out[d] += add_src[d];
+                }
+            }
+        }
+    }
+
     void execute_epoch(int worker_idx) {
         const EpochJob& job = job_line.job;
+        if (job.use_fused_col_g32) {
+            for (;;) {
+                if (done_line.epoch_abort.load(std::memory_order_acquire) != 0) return;
+                const int task = ticket_line.next_task.fetch_add(1, std::memory_order_relaxed);
+                if (task >= job.total_tasks) return;
+                run_fused_col_g32_task(worker_idx, task / job.pf, task % job.pf);
+            }
+        }
         const int gu_total = job.n_missed * job.pg;
         for (;;) {
             if (done_line.epoch_abort.load(std::memory_order_acquire) != 0) return;
@@ -1350,8 +1715,17 @@ void ExpertPool::run_layer(const kernels::Expert& host_expert, const kernels::Mo
     SEPPIA_CHECK(host_expert.w13_format == kernels::ExpertFormat::mxfp4 &&
                      host_expert.w2_format == kernels::ExpertFormat::mxfp4 &&
                      host_expert.w13_layout == kernels::ExpertLayout::row_major &&
-                     host_expert.w2_layout == kernels::ExpertLayout::row_major,
-                 "ExpertPool::run_layer: only MXFP4 row_major supported");
+                     (host_expert.w2_layout == kernels::ExpertLayout::row_major ||
+                      host_expert.w2_layout == kernels::ExpertLayout::mxfp4_col_g32),
+                 "ExpertPool::run_layer: unsupported MXFP4 expert layout");
+    const bool use_fused_col_g32 = host_expert.w2_layout == kernels::ExpertLayout::mxfp4_col_g32;
+    if (use_fused_col_g32) {
+        SEPPIA_CHECK(host_expert.gate_up == kernels::GateUpLayout::nongated &&
+                         shape.act == kernels::MoeAct::squared_relu_tanh &&
+                         (shape.hidden % 128) == 0,
+                     "ExpertPool::run_layer: mxfp4_col_g32 requires nongated squared_relu_tanh and "
+                     "hidden % 128 == 0");
+    }
     SEPPIA_CHECK(kernels::is_supported_moe_act_layout(host_expert.gate_up, shape.act),
                  "ExpertPool::run_layer: unsupported gate_up/act combination");
 
@@ -1407,14 +1781,34 @@ void ExpertPool::run_layer(const kernels::Expert& host_expert, const kernels::Mo
     }
 
     const int active_threads = impl_->worker_count + 1;
-    const int pg = std::clamp(std::max(1, (active_threads * 2 + n_missed - 1) / n_missed), 1,
-                              std::max(1, shape.inter / 16));
-    const int pd = std::clamp(std::max(1, (active_threads * 2 + n_missed - 1) / n_missed), 1,
-                              std::max(1, shape.hidden / 16));
-    for (int m = 0; m < n_missed; ++m) {
-        ExpertEpochState& st = impl_->expert_states[static_cast<std::size_t>(m)];
-        st.gu_left.store(pg, std::memory_order_relaxed);
-        st.ready.store(0, std::memory_order_relaxed);
+    int pg = 1;
+    int pd = 1;
+    int pf = 1;
+    int total_tasks = 0;
+    if (use_fused_col_g32) {
+        const int total_groups = shape.inter / k_mxfp4_qk;
+        if (n_missed >= active_threads && (n_missed % active_threads) == 0) {
+            pf = 1;
+        } else {
+            pf = std::clamp((active_threads * 3 + n_missed - 1) / n_missed, 1,
+                            std::min(detail::k_max_fused_parts, total_groups));
+        }
+        for (int m = 0; m < n_missed; ++m) {
+            ExpertEpochState& st = impl_->expert_states[static_cast<std::size_t>(m)];
+            st.parts_left.store(pf, std::memory_order_relaxed);
+        }
+        total_tasks = n_missed * pf;
+    } else {
+        pg = std::clamp(std::max(1, (active_threads * 2 + n_missed - 1) / n_missed), 1,
+                        std::max(1, shape.inter / 16));
+        pd = std::clamp(std::max(1, (active_threads * 2 + n_missed - 1) / n_missed), 1,
+                        std::max(1, shape.hidden / 16));
+        for (int m = 0; m < n_missed; ++m) {
+            ExpertEpochState& st = impl_->expert_states[static_cast<std::size_t>(m)];
+            st.gu_left.store(pg, std::memory_order_relaxed);
+            st.ready.store(0, std::memory_order_relaxed);
+        }
+        total_tasks = n_missed * (pg + pd);
     }
 
     const bool use_avx2_act =
@@ -1428,9 +1822,11 @@ void ExpertPool::run_layer(const kernels::Expert& host_expert, const kernels::Mo
         .n_missed = n_missed,
         .pg = pg,
         .pd = pd,
-        .total_tasks = n_missed * (pg + pd),
+        .pf = pf,
+        .total_tasks = total_tasks,
         .isa = isa,
         .use_avx2_act = use_avx2_act,
+        .use_fused_col_g32 = use_fused_col_g32,
         .x_host = x_host.data(),
         .out_host = out_host.data(),
     };

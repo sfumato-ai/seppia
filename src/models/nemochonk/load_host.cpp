@@ -1,6 +1,7 @@
 #include "models/nemochonk/load_host.h"
 
 #include "core/convert.h"
+#include "core/perf.h"
 #include "models/nemochonk/arch.h"
 
 #include <algorithm>
@@ -178,12 +179,32 @@ bool validate_repacked_mxfp4_header(const os::MappedFile& mf,
     std::memcpy(&got, mf.data(), sizeof(got));
     return std::memcmp(got.magic, want.magic, sizeof(want.magic)) == 0 &&
            got.version == want.version && got.num_layers == want.num_layers &&
-           got.experts == want.experts && got.fingerprint == want.fingerprint &&
-           got.blocks_hash == want.blocks_hash && got.w1_stride_bytes == want.w1_stride_bytes &&
+           got.experts == want.experts && got.w2_layout == want.w2_layout &&
+           got.fingerprint == want.fingerprint && got.blocks_hash == want.blocks_hash &&
+           got.w1_stride_bytes == want.w1_stride_bytes &&
            got.w2_stride_bytes == want.w2_stride_bytes &&
            got.w2_plane_offset_bytes == want.w2_plane_offset_bytes &&
            got.layer_stride_bytes == want.layer_stride_bytes &&
            got.total_file_bytes == want.total_file_bytes;
+}
+
+kernels::ExpertLayout resolve_spilled_mxfp4_w2_layout(bool is_gguf, bool is_file_mmap,
+                                                      kernels::ExpertFormat w2_format, int hidden,
+                                                      int inter,
+                                                      bool& noted_gguf_mmap_fallback) noexcept {
+    if (w2_format != kernels::ExpertFormat::mxfp4 || hidden <= 0 || inter <= 0 ||
+        (hidden % 128) != 0 || (inter % 32) != 0) {
+        return kernels::ExpertLayout::row_major;
+    }
+    if (is_gguf && is_file_mmap) {
+        if (!noted_gguf_mmap_fallback) {
+            noted_gguf_mmap_fallback = true;
+            perf::state().note("spill_gguf_mmap_row_major_w2",
+                               "GGUF read-only file-mmap keeps row_major w2");
+        }
+        return kernels::ExpertLayout::row_major;
+    }
+    return kernels::ExpertLayout::mxfp4_col_g32;
 }
 
 std::vector<std::filesystem::path> repacked_mxfp4_cache_dirs(
