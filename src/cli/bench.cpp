@@ -1,6 +1,7 @@
 #include "cli/args.h"
 #include "cli/bench_suite.h"
 #include "cli/commands.h"
+#include "core/os.h"
 #include "core/parse.h"
 #include "seppia/engine.h"
 #include "models/common/registry.h"
@@ -114,22 +115,12 @@ int run_smoke(Engine& engine, const text::ChatFormat& fmt, int tokens, int runs,
         std::fflush(stdout);
     }
 
-    if (!json_out.empty()) bench::write_json(json_out, report);
-    std::printf("%s\n", report.dump().c_str());
-    return 0;
-}
-
-std::vector<int> parse_concurrency_list(std::string_view spec) {
-    std::vector<int> out;
-    for (std::string_view part : parse::split(spec, ',')) {
-        const std::string_view t = parse::trim_ascii(part);
-        if (t.empty()) continue;
-        const int c = parse::number<int>("--concurrency", spec, t);
-        if (c < 1 || c > 256) throw std::invalid_argument("--concurrency entries must be in 1..256");
-        out.push_back(c);
+    if (!json_out.empty()) {
+        bench::write_json(json_out, report);
+    } else {
+        std::printf("%s\n", report.dump().c_str());
     }
-    if (out.empty()) throw std::invalid_argument("--concurrency list is empty");
-    return out;
+    return 0;
 }
 
 int run_concurrent_bench(Engine& engine, const text::ChatFormat& fmt, const BenchFlags& f) {
@@ -266,7 +257,7 @@ int run_concurrent_bench(Engine& engine, const text::ChatFormat& fmt, const Benc
             {"spec_accepted_tokens", total_spec_acc},
         };
     }
-    if (!f.json_out.empty()) bench::write_json(f.json_out, report);
+    if (!f.json_out.empty()) bench::write_json(os::path_from_utf8(f.json_out), report);
     return 0;
 }
 
@@ -293,7 +284,11 @@ int bench(int argc, char** argv) {
             std::cerr << ap.usage() << "seppia bench: error: MODEL path is required\n";
             return 2;
         }
-        if (f.engine.gpu_plan) return run_gpu_plan_dry_run(options, !f.json_out.empty());
+        if (f.engine.gpu_plan) {
+            return run_gpu_plan_dry_run(
+                options, !f.json_out.empty(),
+                f.json_out.empty() ? std::filesystem::path{} : os::path_from_utf8(f.json_out));
+        }
 
         const bool run_conc = !f.concurrency.empty() || f.par_test;
         std::filesystem::path resolved_dir;
@@ -317,7 +312,9 @@ int bench(int argc, char** argv) {
             return run_concurrent_bench(*engine, fmt, f);
         }
         if (mask.smoke) {
-            return run_smoke(*engine, fmt, f.tokens, f.runs, f.temperature, f.effort, f.json_out);
+            return run_smoke(*engine, fmt, f.tokens, f.runs, f.temperature, f.effort,
+                             f.json_out.empty() ? std::filesystem::path{}
+                                                : os::path_from_utf8(f.json_out));
         }
 
         const bench::LongItem* warmup_long = suite_data.long_items.empty() ? nullptr : &suite_data.long_items[0];
@@ -354,7 +351,7 @@ int bench(int argc, char** argv) {
 
         bench::print_report(report);
         if (!f.json_out.empty()) {
-            bench::write_json(f.json_out, bench::report_json(report));
+            bench::write_json(os::path_from_utf8(f.json_out), bench::report_json(report));
         }
         return 0;
     } catch (const std::exception& e) {

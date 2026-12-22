@@ -57,6 +57,9 @@ struct FamilyCaps {
     bool supports_ablation = false;
     bool supports_vision_resident = false;
     bool supports_tier_parking = true;
+    bool supports_per_layer_policy = false;
+    bool supports_embed_policy = false;
+    bool supports_quant_override_dir = false;
     int max_verify_nodes = 16;
     int max_dflash2_cascade_passes = 1;
 };
@@ -97,6 +100,8 @@ text::ChatFormat load_chat_format(const std::filesystem::path& model_path);
 void register_factory(ArchFamily family, RuntimeFactory factory);
 
 void validate_family_plan(ArchFamily family, const gpu::MemoryPlan& plan);
+void validate_family_plan(ArchFamily family, const gpu::MemoryPlan& plan,
+                          const weights::Policy& policy, weights::DenseFormat base_dense);
 
 std::unique_ptr<ModelRuntime> open_model(const RuntimeConfig& cfg, edit::Plan edit_plan);
 

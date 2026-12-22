@@ -102,6 +102,8 @@ int run_plan_options(const Options& options, bool as_json, const PlanHardwarePro
             resolve_options(options, hw.devices[0].facts, detected.config);
         const MemoryPlanResult mem =
             plan_model_memory(resolved, detected, hw.devices, hw.host, hw.vmm_supported, true);
+        models::validate_family_plan(detected.family, mem.plan, resolved.weight_policy,
+                                     resolved.profile.precision.dense);
         gpu::MemoryPlan plan = mem.plan;
         plan.mem_bw_gbps = hw.devices[0].facts.mem_bw_gbps;
         if (plan.is_feasible) {

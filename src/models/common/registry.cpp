@@ -324,6 +324,35 @@ void validate_family_plan(ArchFamily family, const gpu::MemoryPlan& plan) {
     }
 }
 
+void validate_family_plan(ArchFamily family, const gpu::MemoryPlan& plan,
+                          const weights::Policy& policy, weights::DenseFormat base_dense) {
+    validate_family_plan(family, plan);
+    const Family* fam = find_family(family);
+    if (fam == nullptr) return;
+    if (!fam->caps.supports_quant_override_dir && policy.quant_override_dir.has_value() &&
+        !policy.quant_override_dir->empty()) {
+        throw std::invalid_argument(std::string(fam->name) +
+                                    ": --quant-override-dir is not supported on this model family");
+    }
+    if (!fam->caps.supports_embed_policy && policy.embed != weights::DenseFormat::bf16) {
+        throw std::invalid_argument(
+            std::string(fam->name) +
+            ": --layer-policy embed override is not supported on this model family");
+    }
+    if (!fam->caps.supports_per_layer_policy) {
+        const auto has_override = [&](const std::vector<weights::DenseFormat>& fmts) {
+            return std::any_of(fmts.begin(), fmts.end(),
+                               [&](weights::DenseFormat f) { return f != base_dense; });
+        };
+        if (has_override(policy.wproj) || has_override(policy.wo)) {
+            throw std::invalid_argument(
+                std::string(fam->name) +
+                ": per-layer --layer-policy overrides are not supported on this model family "
+                "(only head:<fmt> is supported)");
+        }
+    }
+}
+
 std::unique_ptr<ModelRuntime> open_model(const RuntimeConfig& cfg, edit::Plan edit_plan) {
     const DetectedModel detected = detect_model(cfg.model_path);
     RuntimeFactory fn = nullptr;
@@ -340,7 +369,8 @@ std::unique_ptr<ModelRuntime> open_model(const RuntimeConfig& cfg, edit::Plan ed
     }
     RuntimeConfig effective = cfg;
     if (effective.model.hidden == 0) effective.model = detected.config;
-    validate_family_plan(detected.family, effective.memory_plan);
+    validate_family_plan(detected.family, effective.memory_plan, effective.policy,
+                         effective.profile.precision.dense);
     return fn(effective, std::move(edit_plan));
 }
 

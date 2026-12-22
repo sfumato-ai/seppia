@@ -1,5 +1,7 @@
 #pragma once
 
+#include "seppia/engine.h"
+
 #include <nlohmann/json.hpp>
 
 #include <cstddef>
@@ -56,5 +58,7 @@ uint64_t digest_tokens(std::span<const int32_t> ids) noexcept;
 std::string format_hex64(uint64_t value);
 std::vector<EvalSpan> plan_spans(std::size_t seq_tokens, std::size_t eval_start,
                                  const WindowPlan& plan);
+Options make_ppl_options(const Options& base, bool vision_flag_given,
+                         bool vision_path_flag_given);
 
 }  // namespace seppia::cli::ppl_eval

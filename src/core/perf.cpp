@@ -28,7 +28,6 @@ struct PerfSinkState {
     std::mutex mu;
     Sink sink;
     std::atomic<bool> echo{true};
-    std::atomic<bool> strict_fastpath{false};
 };
 
 PerfSinkState& active_sink() {
@@ -134,7 +133,8 @@ std::string format_summary_line(const Summary& s, std::string_view decode_str,
     return line;
 }
 
-void emit_formatted(const Summary& s, const std::string& summary_line, const std::string& warns) {
+void emit_formatted(const Summary& s, const std::string& summary_line, const std::string& warns,
+                    bool strict_fastpath) {
     Sink cb;
     bool echo = true;
     {
@@ -145,7 +145,7 @@ void emit_formatted(const Summary& s, const std::string& summary_line, const std
     }
     if (cb) cb(s);
     if (log::is_zdr()) {
-        if (!warns.empty() && active_sink().strict_fastpath.load(std::memory_order_acquire)) {
+        if (!warns.empty() && strict_fastpath) {
             throw std::runtime_error("seppia: strict_fastpath violated: " + warns);
         }
         return;
@@ -163,9 +163,34 @@ void emit_formatted(const Summary& s, const std::string& summary_line, const std
     } else if (!warns.empty()) {
         log::warn("[seppia:perf:warn] " + warns);
     }
-    if (!warns.empty() && active_sink().strict_fastpath.load(std::memory_order_acquire)) {
+    if (!warns.empty() && strict_fastpath) {
         throw std::runtime_error("seppia: strict_fastpath violated: " + warns);
     }
+}
+
+void upsert_note_map(std::unordered_map<std::string, NoteEntry>& dst, const char* tag,
+                     const char* reason, NoteSeverity severity, bool persist) {
+    const std::string key = (tag && *tag) ? std::string(tag) : std::string("unknown");
+    auto it = dst.find(key);
+    if (it == dst.end() && dst.size() >= k_max_perf_note_tags) {
+        auto& other = dst["other"];
+        other.tag = "other";
+        ++other.count;
+        if (other.reason.empty()) other.reason = "fallback tag cap reached";
+        if (severity == NoteSeverity::warn) other.severity = NoteSeverity::warn;
+        if (persist) other.persist = true;
+        return;
+    }
+    auto& entry = dst[key];
+    if (entry.tag.empty()) {
+        entry.tag = key;
+        entry.severity = severity;
+    } else if (severity == NoteSeverity::warn) {
+        entry.severity = NoteSeverity::warn;
+    }
+    ++entry.count;
+    if (entry.reason.empty() && reason && *reason) entry.reason = reason;
+    if (persist) entry.persist = true;
 }
 
 void add_capped_count(std::unordered_map<std::string, uint64_t>& counts, std::string_view tag,
@@ -197,13 +222,16 @@ RequestScope::~RequestScope() noexcept { t_current_scope = prev_; }
 RequestScope* RequestScope::current() noexcept { return t_current_scope; }
 
 void RequestScope::record_note(const char* tag, const char* reason, std::size_t delta,
-                               bool already_counted) {
+                               bool already_counted, NoteSeverity severity) {
     if (delta == 0) return;
     const std::string_view key = (tag && *tag) ? std::string_view(tag) : std::string_view("unknown");
     for (int i = 0; i < note_count; ++i) {
         if (notes[static_cast<std::size_t>(i)].tag == key) {
             notes[static_cast<std::size_t>(i)].count += delta;
             if (!already_counted) notes[static_cast<std::size_t>(i)].already_counted = false;
+            if (severity == NoteSeverity::warn) {
+                notes[static_cast<std::size_t>(i)].severity = NoteSeverity::warn;
+            }
             if (notes[static_cast<std::size_t>(i)].reason.empty() && reason && *reason) {
                 notes[static_cast<std::size_t>(i)].reason = reason;
             }
@@ -211,14 +239,17 @@ void RequestScope::record_note(const char* tag, const char* reason, std::size_t 
         }
     }
     if (note_count >= k_max_notes) {
-        if (already_counted) dropped_counted_notes += static_cast<int>(delta);
-        else dropped_notes += static_cast<int>(delta);
+        if (severity == NoteSeverity::warn) {
+            if (already_counted) dropped_counted_notes += static_cast<int>(delta);
+            else dropped_notes += static_cast<int>(delta);
+        }
         return;
     }
     NoteEntry& entry = notes[static_cast<std::size_t>(note_count++)];
     entry.tag = std::string(key);
     entry.count = delta;
     entry.reason = (reason && *reason) ? std::string(reason) : std::string();
+    entry.severity = severity;
     entry.already_counted = already_counted;
 }
 
@@ -323,27 +354,62 @@ void EnginePerf::record_fallback(std::string_view tag, uint64_t delta) {
     add_capped_count(fallback_counts, tag, delta);
 }
 
-void EnginePerf::record_worker_note(const char* tag, const char* reason) {
+void EnginePerf::note_engine(const char* tag, const char* reason, NoteSeverity severity) {
+    std::lock_guard<std::mutex> lk(fallback_mu);
+    upsert_note_map(engine_notes, tag, reason, severity, true);
+    if (severity == NoteSeverity::warn) {
+        const std::string_view key =
+            (tag && *tag) ? std::string_view(tag) : std::string_view("unknown");
+        add_capped_count(fallback_counts, key, 1);
+    }
+}
+
+std::size_t EnginePerf::engine_note_count(std::string_view tag) const {
+    std::lock_guard<std::mutex> lk(fallback_mu);
+    const auto it = engine_notes.find(std::string(tag));
+    return (it != engine_notes.end() && it->second.persist) ? it->second.count : 0;
+}
+
+std::vector<NoteEntry> EnginePerf::snapshot_engine_notes() const {
+    std::vector<NoteEntry> out;
+    {
+        std::lock_guard<std::mutex> lk(fallback_mu);
+        out.reserve(engine_notes.size());
+        for (const auto& [tag, entry] : engine_notes) {
+            (void)tag;
+            out.push_back(entry);
+        }
+    }
+    std::sort(out.begin(), out.end(),
+              [](const NoteEntry& a, const NoteEntry& b) { return a.tag < b.tag; });
+    return out;
+}
+
+void EnginePerf::record_worker_note(const char* tag, const char* reason, NoteSeverity severity) {
     const std::string_view key =
         (tag && *tag) ? std::string_view(tag) : std::string_view("unknown");
     std::lock_guard<std::mutex> lk(fallback_mu);
-    add_capped_count(fallback_counts, key, 1);
+    if (severity == NoteSeverity::warn) {
+        add_capped_count(fallback_counts, key, 1);
+    }
     for (NoteEntry& e : pending_worker_notes) {
         if (e.tag == key) {
             ++e.count;
+            if (severity == NoteSeverity::warn) e.severity = NoteSeverity::warn;
             if (e.reason.empty() && reason && *reason) e.reason = reason;
             return;
         }
     }
     if (pending_worker_notes.size() >= k_max_perf_note_tags) {
-        ++dropped_worker_notes;
+        if (severity == NoteSeverity::warn) ++dropped_worker_notes;
         return;
     }
     NoteEntry entry{};
     entry.tag = std::string(key);
     entry.count = 1;
     entry.reason = (reason && *reason) ? std::string(reason) : std::string();
-    entry.already_counted = true;
+    entry.severity = severity;
+    entry.already_counted = (severity == NoteSeverity::warn);
     pending_worker_notes.push_back(std::move(entry));
 }
 
@@ -358,7 +424,7 @@ void EnginePerf::drain_worker_notes(RequestScope& dst) {
         dropped_worker_notes = 0;
     }
     for (const NoteEntry& e : drained) {
-        dst.record_note(e.tag.c_str(), e.reason.c_str(), e.count, true);
+        dst.record_note(e.tag.c_str(), e.reason.c_str(), e.count, e.already_counted, e.severity);
     }
     dst.dropped_counted_notes += dropped;
 }
@@ -417,44 +483,26 @@ void State::record_batch_tree(bool active, std::string_view off_reason, bool is_
     record_fast_path(batch_tree, active, off_reason, is_warn);
 }
 
-void State::note(const char* tag, const char* reason) {
+void State::note(const char* tag, const char* reason, NoteSeverity severity) {
     if (RequestScope* sc = t_current_scope; sc != nullptr) {
         if (sc->forward_notes_to_engine && sc->engine_perf != nullptr) {
-            sc->engine_perf->record_worker_note(tag, reason);
+            sc->engine_perf->record_worker_note(tag, reason, severity);
             return;
         }
-        sc->record_note(tag, reason);
+        sc->record_note(tag, reason, 1, false, severity);
         return;
     }
     std::lock_guard<std::mutex> lk(notes_mu);
-    const std::string key = (tag && *tag) ? std::string(tag) : std::string("unknown");
-    auto it = notes.find(key);
-    if (it == notes.end() && notes.size() >= k_max_perf_note_tags) {
-        auto& other = notes["other"];
-        ++other.count;
-        if (other.reason.empty()) other.reason = "fallback tag cap reached";
-        return;
-    }
-    auto& entry = notes[key];
-    ++entry.count;
-    if (entry.reason.empty() && reason && *reason) entry.reason = reason;
+    upsert_note_map(notes, tag, reason, severity, false);
 }
 
-void State::note_engine(const char* tag, const char* reason) {
-    std::lock_guard<std::mutex> lk(notes_mu);
-    const std::string key = (tag && *tag) ? std::string(tag) : std::string("unknown");
-    auto it = notes.find(key);
-    if (it == notes.end() && notes.size() >= k_max_perf_note_tags) {
-        auto& other = notes["other"];
-        ++other.count;
-        if (other.reason.empty()) other.reason = "fallback tag cap reached";
-        other.persist = true;
+void State::note_engine(const char* tag, const char* reason, NoteSeverity severity) {
+    if (RequestScope* sc = t_current_scope; sc != nullptr && sc->engine_perf != nullptr) {
+        sc->engine_perf->note_engine(tag, reason, severity);
         return;
     }
-    auto& entry = notes[key];
-    ++entry.count;
-    if (entry.reason.empty() && reason && *reason) entry.reason = reason;
-    entry.persist = true;
+    std::lock_guard<std::mutex> lk(notes_mu);
+    upsert_note_map(notes, tag, reason, severity, true);
 }
 
 std::vector<std::pair<std::string, uint64_t>> State::snapshot_notes() const {
@@ -470,6 +518,9 @@ std::vector<std::pair<std::string, uint64_t>> State::snapshot_notes() const {
 }
 
 std::size_t State::engine_note_count(std::string_view tag) const {
+    if (RequestScope* sc = t_current_scope; sc != nullptr && sc->engine_perf != nullptr) {
+        return sc->engine_perf->engine_note_count(tag);
+    }
     std::lock_guard<std::mutex> lk(notes_mu);
     const auto it = notes.find(std::string(tag));
     return (it != notes.end() && it->second.persist) ? it->second.count : 0;
@@ -483,14 +534,6 @@ void set_sink(Sink sink) {
 
 void set_console_echo(bool enabled) {
     active_sink().echo.store(enabled, std::memory_order_release);
-}
-
-void set_strict_fastpath(bool enabled) noexcept {
-    active_sink().strict_fastpath.store(enabled, std::memory_order_release);
-}
-
-bool strict_fastpath() noexcept {
-    return active_sink().strict_fastpath.load(std::memory_order_acquire);
 }
 
 std::string State::format_summary(const Summary& s) const {
@@ -533,6 +576,7 @@ std::string State::format_warnings() const {
                   [](const auto* a, const auto* b) { return a->first < b->first; });
         for (const auto* kv : entries) {
             const NoteEntry& info = kv->second;
+            if (info.severity != NoteSeverity::warn) continue;
             add_warn(std::format("{}(x{}: {})", kv->first, info.count,
                                  info.reason.empty() ? std::string_view("fallback")
                                                      : std::string_view(info.reason)));
@@ -541,8 +585,8 @@ std::string State::format_warnings() const {
     return warns;
 }
 
-void State::emit(const Summary& s) const {
-    emit_formatted(s, format_summary(s), format_warnings());
+void State::emit(const Summary& s, bool strict_fastpath) const {
+    emit_formatted(s, format_summary(s), format_warnings(), strict_fastpath);
 }
 
 std::string format_summary(const RequestScope& scope, const Summary& s) {
@@ -609,13 +653,23 @@ std::string format_warnings(const RequestScope& scope) {
             }
         }
     }
-    {
+    if (scope.engine_perf != nullptr) {
+        const std::vector<NoteEntry> engine_entries = scope.engine_perf->snapshot_engine_notes();
+        for (const NoteEntry& info : engine_entries) {
+            if (!info.persist || info.severity != NoteSeverity::warn) continue;
+            add_warn(std::format("{}(x{}: {})", info.tag, info.count,
+                                 info.reason.empty() ? std::string_view("fallback")
+                                                     : std::string_view(info.reason)));
+        }
+    } else {
         const State& g = state();
         std::lock_guard<std::mutex> lk(g.notes_mu);
         std::vector<const std::pair<const std::string, NoteEntry>*> entries;
         entries.reserve(g.notes.size());
         for (const auto& kv : g.notes) {
-            if (kv.second.persist) entries.push_back(&kv);
+            if (kv.second.persist && kv.second.severity == NoteSeverity::warn) {
+                entries.push_back(&kv);
+            }
         }
         std::sort(entries.begin(), entries.end(),
                   [](const auto* a, const auto* b) { return a->first < b->first; });
@@ -628,6 +682,7 @@ std::string format_warnings(const RequestScope& scope) {
     }
     for (int i = 0; i < scope.note_count; ++i) {
         const NoteEntry& e = scope.notes[static_cast<std::size_t>(i)];
+        if (e.severity != NoteSeverity::warn) continue;
         add_warn(std::format("{}(x{}: {})", e.tag, e.count,
                              e.reason.empty() ? std::string_view("fallback")
                                               : std::string_view(e.reason)));
@@ -640,10 +695,12 @@ std::string format_warnings(const RequestScope& scope) {
 }
 
 void emit(const RequestScope& scope, const Summary& s) {
+    bool is_strict = false;
     if (scope.engine_perf != nullptr) {
+        is_strict = scope.engine_perf->strict_fastpath.load(std::memory_order_acquire);
         for (int i = 0; i < scope.note_count; ++i) {
             const NoteEntry& e = scope.notes[static_cast<std::size_t>(i)];
-            if (!e.already_counted) {
+            if (e.severity == NoteSeverity::warn && !e.already_counted) {
                 scope.engine_perf->record_fallback(e.tag, static_cast<uint64_t>(e.count));
             }
         }
@@ -660,15 +717,23 @@ void emit(const RequestScope& scope, const Summary& s) {
                     ? std::string("other")
                     : e.tag;
             auto& dst = g.notes[key];
+            if (dst.tag.empty()) {
+                dst.tag = key;
+                dst.severity = e.severity;
+            } else if (e.severity == NoteSeverity::warn) {
+                dst.severity = NoteSeverity::warn;
+            }
             dst.count += e.count;
             if (dst.reason.empty() && !e.reason.empty()) dst.reason = e.reason;
         }
         if (scope.dropped_notes > 0) {
             auto& dst = g.notes["other"];
+            dst.tag = "other";
+            dst.severity = NoteSeverity::warn;
             dst.count += static_cast<std::size_t>(scope.dropped_notes);
         }
     }
-    emit_formatted(s, format_summary(scope, s), format_warnings(scope));
+    emit_formatted(s, format_summary(scope, s), format_warnings(scope), is_strict);
 }
 
 }  // namespace seppia::perf

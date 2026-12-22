@@ -92,7 +92,6 @@ models::RuntimeConfig make_runtime_config(const ResolvedOptions& resolved, const
     cfg.max_ctx_tokens = ctx_tokens;
     cfg.cap_ctx_tokens = ctx_tokens;
     cfg.use_cuda_graphs = resolved.options.use_cuda_graphs;
-    perf::set_strict_fastpath(resolved.options.strict_fastpath);
     cfg.use_pruned_unembed = allow_pruned_unembed;
     cfg.kv_grow = resolved.options.kv_grow;
     if (cfg.kv_grow && !cuda::vmm_supported()) {
@@ -148,9 +147,11 @@ gpu::MemoryPlan plan_engine_memory(const Options& options, bool enable_spec,
     resolved.profile.is_embed_host = plan.is_embed_host;
     resolved.profile.vision_mode = plan.vision_mode;
     resolved.profile.precision.kv = plan.resolved_kv_format;
-    resolved.weight_policy =
-        weights::resolve(resolved.profile.precision.dense, plan.is_embed_host, options.weight_overrides);
+    resolved.weight_policy = resolve_weight_policy(
+        options, resolved.profile.precision.dense, plan.is_embed_host, detected.config);
     resolved.weight_policy.dense_fp8_repack = plan.dense_fp8_repack;
+    models::validate_family_plan(detected.family, plan, resolved.weight_policy,
+                                 resolved.profile.precision.dense);
 
     if (resolved_out != nullptr) *resolved_out = std::move(resolved);
     if (facts_out != nullptr) *facts_out = devices[0].facts;
@@ -183,6 +184,7 @@ std::string derive_model_id(std::string_view base_id, edit::Kind edit_kind) {
 class LiveEngine final : public Engine {
   public:
     explicit LiveEngine(const Options& options) {
+        engine_perf_.strict_fastpath.store(options.strict_fastpath, std::memory_order_release);
         perf::RequestScope init_scope(&engine_perf_);
         Engine::device_index_ = options.device_index;
         const auto t_start = std::chrono::steady_clock::now();
@@ -205,10 +207,14 @@ class LiveEngine final : public Engine {
         }
         if (plan.is_embed_host && !options.overrides.is_embed_host.has_value()) {
             perf::state().note_engine("auto_embed_host",
-                                      "embeddings placed on pinned host RAM by memory planner");
+                                      "embeddings placed on pinned host RAM by memory planner",
+                                      perf::NoteSeverity::info);
         }
         if (!plan.spill_mode_fallback_reason.empty()) {
-            log::info("spill_mode=gpu (" + plan.spill_mode_fallback_reason + ")");
+            log::info("spill: " + plan.spill_mode_fallback_reason);
+            perf::state().note_engine("spill_mode_gpu_fallback",
+                                      plan.spill_mode_fallback_reason.c_str(),
+                                      perf::NoteSeverity::info);
         }
 
 #ifdef NDEBUG
@@ -487,6 +493,8 @@ class LiveEngine final : public Engine {
         loop_cfg.prefill_chunk_tokens = eff_prefill_chunk;
         loop_cfg.min_park_tokens = resolved.options.tier.min_park_tokens;
         loop_cfg.itl_target_ms = resolved.options.itl_target_ms;
+        loop_cfg.idle_vmm_reclaim_ms =
+            engine::resolve_idle_vmm_reclaim_ms(resolved.options.kv_idle_reclaim_ms);
         loop_cfg.vram_floor_bytes = vram_floor;
         loop_cfg.use_multi_slot_spec = resolved.options.use_multi_slot_spec;
         loop_cfg.cache_isolation = resolved.options.cache_isolation;
@@ -707,6 +715,7 @@ class LiveEngine final : public Engine {
         LiveStats st{};
         st.model_id = model_id_;
         st.gpu_name = std::string(facts.name.data());
+        st.gpu_pci_bus_id = std::string(facts.pci_bus_id.data());
         st.gpu_cc = facts.cc();
         st.gpu_has_sm120a = facts.has_block_scaled_mma;
         st.gpu_sms = facts.sms;

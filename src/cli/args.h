@@ -62,6 +62,7 @@ class ArgParser {
 
     void alias(std::string alias, std::string name, std::optional<std::string> value = std::nullopt);
     void exclusive(std::vector<std::string> names);
+    void positional_exclusive(std::vector<std::string> names);
 
     void parse_or_throw(int argc, char** argv);
     void parse(int argc, char** argv);
@@ -134,6 +135,7 @@ class ArgParser {
     std::vector<Alias> aliases_;
     std::vector<std::pair<std::size_t, std::string>> sections_;
     std::vector<Group> groups_;
+    std::vector<std::string> positional_exclusive_;
 };
 
 struct EngineFlags {
@@ -188,6 +190,7 @@ struct EngineFlags {
     std::string checkpoint_slots;
     std::string cache_isolation;
     int itl_target_ms = 0;
+    int kv_idle_reclaim_ms = 60000;
     std::string multi_slot_spec;
     std::string qcache_dir;
     std::string qcache;
@@ -307,12 +310,21 @@ struct DoctorFlags {
 bool is_toggle_token(std::string_view value);
 bool parse_toggle_bool(std::string_view key, std::string_view value);
 std::size_t parse_model_cache_bytes(std::string_view spec);
+std::vector<int> parse_concurrency_list(std::string_view spec);
+void validate_effort_value(std::string_view key, std::string_view value);
 
 std::filesystem::path default_kv_disk_dir();
 void add_engine_flags(ArgParser& ap, EngineFlags& flags);
 Options build_engine_options(const ArgParser& ap, const EngineFlags& flags, bool default_kv_disk = false);
 
+struct ServeEnvConfig {
+    std::string api_key;
+    std::string admin_api_key;
+    std::string resolved_lang;
+};
+
 void add_flags(ArgParser& ap, ServeFlags& flags);
+ServeEnvConfig resolve_serve_env(const ArgParser& ap, ServeFlags& flags);
 void check_flags(const ArgParser& ap, const ServeFlags& flags, int max_single_image_tokens);
 int parse_thinking_loop_guard(std::string_view value);
 std::pair<std::string, int> parse_listen_addr(std::string_view addr);

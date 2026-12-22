@@ -98,15 +98,6 @@ Qwen35Runtime::Qwen35Runtime(const RuntimeConfig& cfg, edit::Plan edit_plan)
             }
         }
     }
-    if (cfg_.policy.quant_override_dir.has_value() && !cfg_.policy.quant_override_dir->empty()) {
-        throw std::invalid_argument(
-            "qwen35: --quant-override-dir is not supported on Qwen3.5 models");
-    }
-    if (cfg_.policy.embed != weights::DenseFormat::bf16) {
-        throw std::invalid_argument(
-            "qwen35: --layer-policy embed override is not supported on Qwen3.5 models");
-    }
-
     state_->kv_fmt = require_kv_format(cfg_.profile.precision.kv);
     state_->aux_stream = cuda::OwnedStream::create(false);
     state_->fork_event = cuda::Event::create();
@@ -139,23 +130,12 @@ Qwen35Runtime::Qwen35Runtime(const RuntimeConfig& cfg, edit::Plan edit_plan)
         }
     }
 
-    const gpu::Paths& paths = cfg_.profile.precision.paths;
-    auto& ps = perf::state();
-    ps.decode_graph.hit(graphs_enabled_, "disabled by config", false);
-    const bool l2_on = paths.l2_hints == gpu::L2HintMode::evict_first;
-    ps.l2_hints.hit(l2_on, l2_on ? std::string{} : gpu::l2_hints_off_reason(cfg_.facts), false);
-    if (paths.prefill_gemm == gpu::PrefillGemmPath::pinned_algo) {
-        ps.prefill_gemm_pin.hit(true);
-    } else if (gpu::prefers_pinned_prefill_gemm(cfg_.facts)) {
-        ps.prefill_gemm_pin.hit(false, "heuristic cuBLASLt", false);
-    }
     const bool has_s8tc_moe = std::any_of(
         weights_->layers.begin(), weights_->layers.end(), [](const LayerWeights& lw) noexcept {
             return lw.moe.experts.w13_layout == weights::ExpertLayout::s8tc_16x256 ||
                    lw.moe.experts.w2_layout == weights::ExpertLayout::s8tc_16x256;
         });
-    ps.moe_mma.hit(paths.moe_mma == gpu::MoeMmaPath::block_scaled_120a || has_s8tc_moe,
-                   "bf16 dequant MMA", false);
+    init_perf_gates(cfg_.facts, cfg_.profile.precision.paths, graphs_enabled_, has_s8tc_moe, true);
 }
 
 Qwen35Runtime::~Qwen35Runtime() noexcept {
@@ -388,9 +368,10 @@ model::GraphCaptureResult Qwen35Runtime::run_step_graph(const StepGraphKey& key,
         return model::GraphCaptureResult{model::GraphReplay::fallback, nullptr};
     }
     const model::GraphCaptureResult res = model::capture_or_replay(step_graphs_, key, stream, emit);
-    if (res.status == model::GraphReplay::fallback) {
-        perf::state().note("decode_graph_fallback",
-                           res.error ? res.error : "qwen35: step graph capture failed");
+    const bool fb = (res.status == model::GraphReplay::fallback);
+    const char* const fb_reason = res.error ? res.error : "qwen35: step graph capture failed";
+    if (fb) {
+        perf::state().note("decode_graph_fallback", fb_reason);
         emit();
     }
     if (weights_->spill_moe != nullptr) {
@@ -398,8 +379,6 @@ model::GraphCaptureResult Qwen35Runtime::run_step_graph(const StepGraphKey& key,
         state_->pending_spill_settle_rows = static_cast<int>(key.bucket_rows);
     }
     model::record_graph_result(metric, res);
-    const bool fb = (res.status == model::GraphReplay::fallback);
-    const char* const fb_reason = res.error ? res.error : "capture_fallback";
     if (key.mode == StepKind::solo_drafter_mega) {
         perf::state().record_mega_graph(!fb, fb ? fb_reason : nullptr, fb);
     }

@@ -100,24 +100,6 @@ Qwen4Runtime::Qwen4Runtime(const RuntimeConfig& cfg, edit::Plan edit_plan)
             }
         }
     }
-    if (cfg_.policy.quant_override_dir.has_value() && !cfg_.policy.quant_override_dir->empty()) {
-        throw std::invalid_argument("qwen4: --quant-override-dir is not supported on Qwen4 models");
-    }
-    if (cfg_.policy.embed != weights::DenseFormat::bf16) {
-        throw std::invalid_argument(
-            "qwen4: --layer-policy embed override is not supported on Qwen4 models");
-    }
-    const auto has_layer_override = [&](const std::vector<weights::DenseFormat>& fmts) {
-        return std::any_of(fmts.begin(), fmts.end(), [&](weights::DenseFormat f) {
-            return f != cfg_.profile.precision.dense;
-        });
-    };
-    if (has_layer_override(cfg_.policy.wproj) || has_layer_override(cfg_.policy.wo)) {
-        throw std::invalid_argument(
-            "qwen4: per-layer --layer-policy overrides are not supported on Qwen4 models "
-            "(only head:<fmt> is supported)");
-    }
-
     state_->kv_fmt = require_kv_format(cfg_.profile.precision.kv);
     state_->aux_stream = cuda::OwnedStream::create(false);
     state_->fork_event = cuda::Event::create();
@@ -157,23 +139,13 @@ Qwen4Runtime::Qwen4Runtime(const RuntimeConfig& cfg, edit::Plan edit_plan)
         }
     }
 
-    const gpu::Paths& paths = cfg_.profile.precision.paths;
-    auto& ps = perf::state();
-    ps.decode_graph.hit(graphs_enabled_, "disabled by config", false);
-    const bool l2_on = paths.l2_hints == gpu::L2HintMode::evict_first;
-    ps.l2_hints.hit(l2_on, l2_on ? std::string{} : gpu::l2_hints_off_reason(cfg_.facts), false);
-    if (paths.prefill_gemm == gpu::PrefillGemmPath::pinned_algo) {
-        ps.prefill_gemm_pin.hit(true);
-    } else if (gpu::prefers_pinned_prefill_gemm(cfg_.facts)) {
-        ps.prefill_gemm_pin.hit(false, "heuristic cuBLASLt", false);
-    }
     const bool has_s8tc_moe = std::any_of(
         weights_->layers.begin(), weights_->layers.end(), [](const LayerWeights& lw) noexcept {
             return lw.moe.experts.w13_layout == weights::ExpertLayout::s8tc_16x256 ||
                    lw.moe.experts.w2_layout == weights::ExpertLayout::s8tc_16x256;
         });
-    ps.moe_mma.hit(paths.moe_mma == gpu::MoeMmaPath::block_scaled_120a || has_s8tc_moe,
-                   "bf16 dequant MMA", false);
+    init_perf_gates(cfg_.facts, cfg_.profile.precision.paths, graphs_enabled_, has_s8tc_moe, true);
+    auto& ps = perf::state();
     if (weights_->exl3_lru_disabled) {
         ps.note("exl3_no_lru", "EXL3 experts bypass GPU LRU cache and run resident/mapped");
     }

@@ -89,22 +89,7 @@ Runtime::Runtime(const RuntimeConfig& cfg, edit::Plan edit_plan)
 }
 
 void Runtime::record_perf_gates() const noexcept {
-    const gpu::Paths& p = cfg_.profile.precision.paths;
-    auto& ps = perf::state();
-    if (!ps.decode_graph.seen.load(std::memory_order_relaxed)) {
-        ps.decode_graph.hit(graphs_enabled_, "disabled by config", false);
-    }
-    if (!ps.l2_hints.seen.load(std::memory_order_relaxed)) {
-        const bool l2_on = p.l2_hints == gpu::L2HintMode::evict_first;
-        ps.l2_hints.hit(l2_on, l2_on ? std::string{} : gpu::l2_hints_off_reason(cfg_.facts), false);
-    }
-    if (!ps.prefill_gemm_pin.seen.load(std::memory_order_relaxed)) {
-        if (p.prefill_gemm == gpu::PrefillGemmPath::pinned_algo) {
-            ps.prefill_gemm_pin.hit(true);
-        } else if (gpu::prefers_pinned_prefill_gemm(cfg_.facts)) {
-            ps.prefill_gemm_pin.hit(false, "heuristic cuBLASLt", false);
-        }
-    }
+    init_perf_gates(cfg_.facts, cfg_.profile.precision.paths, graphs_enabled_, false, false);
 }
 
 image::GridSpec Runtime::vision_grid() const noexcept {

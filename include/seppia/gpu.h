@@ -15,6 +15,7 @@
 #include <string>
 #include <string_view>
 #include <utility>
+#include <vector>
 
 namespace seppia::gpu {
 
@@ -129,6 +130,7 @@ struct Profile {
 };
 
 Facts read(int device_index = 0);
+std::vector<std::string> device_pci_bus_ids();
 
 bool is_supported(kv::Format fmt, const Facts& facts) noexcept;
 bool is_supported(weights::DenseFormat fmt, const Facts& facts) noexcept;

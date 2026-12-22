@@ -48,11 +48,17 @@ struct LoopHostOps {
         restore_pages;
 };
 
+inline constexpr int k_idle_vmm_reclaim_disabled = -1;
+
+constexpr int resolve_idle_vmm_reclaim_ms(int option_ms) noexcept {
+    return option_ms <= 0 ? k_idle_vmm_reclaim_disabled : option_ms;
+}
+
 struct LoopConfig {
     int prefill_chunk_tokens = 2048;
     int min_park_tokens = 256;
     int itl_target_ms = 0;
-    int idle_vmm_reclaim_ms = 5000;
+    int idle_vmm_reclaim_ms = 60000;
     std::size_t vram_floor_bytes = 0;
     bool use_multi_slot_spec = true;
     tier::CacheIsolation cache_isolation = tier::CacheIsolation::global;

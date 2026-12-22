@@ -112,7 +112,7 @@ void require_unit_suffix(std::string_view key, std::string_view spec, bool allow
     const std::string lower = parse::ascii_lower(parse::trim_ascii(spec));
     if (lower.empty()) parse::fail(key, spec, "empty size");
     if (allow_auto && lower == "auto") return;
-    if (allow_off && (lower == "off" || lower == "none" || lower == "0")) return;
+    if (allow_off && is_off_token(lower)) return;
     if (!std::isalpha(static_cast<unsigned char>(lower.back()))) {
         parse::fail(key, spec, "explicit unit suffix required (e.g. 512M, 4G, 16GiB)");
     }
@@ -193,6 +193,10 @@ void ArgParser::alias(std::string alias, std::string name, std::optional<std::st
 
 void ArgParser::exclusive(std::vector<std::string> names) {
     groups_.push_back(Group{std::move(names)});
+}
+
+void ArgParser::positional_exclusive(std::vector<std::string> names) {
+    for (std::string& n : names) positional_exclusive_.push_back(std::move(n));
 }
 
 const ArgParser::Arg* ArgParser::lookup(std::string_view name) const noexcept {
@@ -388,13 +392,37 @@ void ArgParser::parse_or_throw(int argc, char** argv) {
                 }
                 return rem;
             };
+            auto has_positional_exclusive = [&]() -> bool {
+                if (positional_exclusive_.empty()) return false;
+                for (const std::string& name : positional_exclusive_) {
+                    if (given(name)) return true;
+                }
+                for (int j = i + 1; j < argc; ++j) {
+                    std::string_view t = argv[j];
+                    if (t == "--") break;
+                    if (!is_option_token(t)) continue;
+                    if (const std::size_t eq = t.find('=');
+                        t.starts_with("--") && eq != std::string_view::npos) {
+                        t = t.substr(0, eq);
+                    }
+                    const ResolvedOption next = resolve_option(t);
+                    if (!next.arg) continue;
+                    if (std::find(positional_exclusive_.begin(), positional_exclusive_.end(),
+                                  next.arg->name) != positional_exclusive_.end()) {
+                        return true;
+                    }
+                }
+                return false;
+            };
             bool take_next = false;
             if (i + 1 < argc) {
                 if (arg->accepts && arg->accepts(argv[i + 1])) {
                     take_next = true;
                 } else if (arg->positional_accepts && arg->positional_accepts(argv[i + 1])) {
                     const std::size_t need_pos =
-                        next_pos < positionals_.size() ? (positionals_.size() - next_pos) : 0;
+                        (!has_positional_exclusive() && next_pos < positionals_.size())
+                            ? (positionals_.size() - next_pos)
+                            : 0;
                     take_next = (need_pos == 0) || (count_remaining_positionals(i + 2) >= need_pos);
                 }
             }
@@ -483,7 +511,9 @@ std::vector<std::string> ArgParser::conflicts_with(std::string_view name) const 
     for (const Group& g : groups_) {
         if (std::find(g.names.begin(), g.names.end(), name) == g.names.end()) continue;
         for (const std::string& other : g.names) {
-            if (other != name) out.push_back(other);
+            if (other != name && std::find(out.begin(), out.end(), other) == out.end()) {
+                out.push_back(other);
+            }
         }
     }
     return out;
@@ -547,11 +577,19 @@ std::string ArgParser::help(bool all) const {
         }
         std::string help_text = a.help;
         const std::vector<std::string> conflicts = conflicts_with(a.name);
-        if (!conflicts.empty() && help_text.find("mutually exclusive") == std::string::npos) {
+        std::vector<std::string> missing_conflicts;
+        for (const std::string& c : conflicts) {
+            const Arg* other = lookup(c);
+            if (!all && other != nullptr && other->advanced) continue;
+            if (help_text.find("mutually exclusive with " + c) == std::string::npos) {
+                missing_conflicts.push_back(c);
+            }
+        }
+        if (!missing_conflicts.empty()) {
             help_text += " (mutually exclusive with ";
-            for (std::size_t idx = 0; idx < conflicts.size(); ++idx) {
+            for (std::size_t idx = 0; idx < missing_conflicts.size(); ++idx) {
                 if (idx > 0) help_text += ", ";
-                help_text += conflicts[idx];
+                help_text += missing_conflicts[idx];
             }
             help_text += ')';
         }
@@ -575,12 +613,30 @@ bool parse_toggle_bool(std::string_view key, std::string_view value) {
     parse::fail(key, value, "expected on, off, 1, 0, true, or false");
 }
 
-std::filesystem::path default_kv_disk_dir() {
-    if (const std::string env_dir = env::str("SEPPIA_KV_DISK_DIR"); !env_dir.empty()) {
-        const std::string lo = parse::ascii_lower(env_dir);
-        if (lo != "off" && lo != "auto") return env_dir;
+std::filesystem::path default_kv_disk_dir() { return seppia::default_kv_disk_dir(); }
+
+std::vector<int> parse_concurrency_list(std::string_view spec) {
+    std::vector<int> out;
+    for (const std::string_view part : parse::split(spec, ',')) {
+        const std::string_view t = parse::trim_ascii(part);
+        if (t.empty()) throw std::invalid_argument("--concurrency contains empty entry");
+        const int c = parse::number<int>("--concurrency", spec, t);
+        if (c < 1 || c > 256) throw std::invalid_argument("--concurrency entries must be in 1..256");
+        out.push_back(c);
     }
-    return os::home_dir() / ".cache" / "seppia" / "kv";
+    if (out.empty()) throw std::invalid_argument("--concurrency list is empty");
+    return out;
+}
+
+void validate_effort_value(std::string_view key, std::string_view value) {
+    const std::string_view trimmed = parse::trim_ascii(value);
+    if (trimmed.empty()) return;
+    const std::string lower = parse::ascii_lower(trimmed);
+    if (lower == "off") return;
+    for (const std::string_view level : text::k_effort_levels) {
+        if (lower == level) return;
+    }
+    parse::fail(key, value, "expected none, off, minimal, low, medium, high, xhigh, or max");
 }
 
 void add_engine_flags(ArgParser& ap, EngineFlags& f) {
@@ -738,8 +794,11 @@ void add_engine_flags(ArgParser& ap, EngineFlags& f) {
     ap.option("--cache-isolation", "{global,tenant,off}", "KV prefix cache isolation mode (default: global)",
               &f.cache_isolation, {"global", "tenant", "off"});
     ap.advanced_option("--itl-target-ms", "N",
-                       "target inter-token latency in ms for chunked prefill (0 = auto 100ms)",
+                       "target inter-token latency in ms for chunked prefill (0 = off)",
                        &f.itl_target_ms);
+    ap.advanced_option("--kv-idle-reclaim-ms", "MS",
+                       "idle delay in ms before elastic VMM KV shrink (default: 60000, 0 disables)",
+                       &f.kv_idle_reclaim_ms);
     ap.advanced_toggle("--multi-slot-spec", "on|off",
                        "multi-slot speculative decoding (default: on)", &f.multi_slot_spec, "on",
                        is_toggle_token);
@@ -760,7 +819,7 @@ void add_engine_flags(ArgParser& ap, EngineFlags& f) {
 Options build_engine_options(const ArgParser& ap, const EngineFlags& f, bool default_kv_disk) {
     Options opt = options_from_env();
 
-    if (!f.model.empty()) opt.model_path = f.model;
+    if (!f.model.empty()) opt.model_path = os::path_from_utf8(f.model);
     if (ap.given("--profile")) {
         opt.preset = parse::named("--profile", f.profile, gpu::k_preset_names);
     }
@@ -821,9 +880,13 @@ Options build_engine_options(const ArgParser& ap, const EngineFlags& f, bool def
     } else if (f.spec) {
         opt.overrides.drafter = draft::Kind::dspark;
     }
-    if (ap.given("--drafter-path")) opt.drafter.weights_path = f.drafter_path;
-    if (ap.given("--draft-shortlist")) opt.drafter.shortlist_path = f.draft_shortlist;
-    if (ap.given("--suffix-corpus")) opt.drafter.suffix_corpus_path = f.suffix_corpus;
+    if (ap.given("--drafter-path")) opt.drafter.weights_path = os::path_from_utf8(f.drafter_path);
+    if (ap.given("--draft-shortlist")) {
+        opt.drafter.shortlist_path = os::path_from_utf8(f.draft_shortlist);
+    }
+    if (ap.given("--suffix-corpus")) {
+        opt.drafter.suffix_corpus_path = os::path_from_utf8(f.suffix_corpus);
+    }
     if (opt.drafter.suffix_corpus_path.has_value() &&
         (opt.overrides.drafter == draft::Kind::none ||
          (opt.preset == gpu::Preset::none && !opt.overrides.drafter.has_value()))) {
@@ -863,7 +926,7 @@ Options build_engine_options(const ArgParser& ap, const EngineFlags& f, bool def
             opt.overrides.vision_mode = gpu::VisionMode::resident;
         }
     }
-    if (ap.given("--ple-path")) opt.ple_path = f.ple_path;
+    if (ap.given("--ple-path")) opt.ple_path = os::path_from_utf8(f.ple_path);
     if (ap.given("--ple-io")) opt.ple_io = parse_ple_io("--ple-io", f.ple_io);
     if (ap.given("--ple-cache")) opt.ple_cache_bytes = parse_ple_cache("--ple-cache", f.ple_cache);
     for (const std::string& raw : f.extra_weights) {
@@ -872,35 +935,20 @@ Options build_engine_options(const ArgParser& ap, const EngineFlags& f, bool def
     }
     if (f.verify_pack) opt.verify_pack = true;
     for (const std::string& raw : f.lora) {
-        std::string path = raw;
-        float scale = 1.0f;
-        const std::size_t colon = raw.rfind(':');
-        if (colon != std::string::npos && colon > 1 && colon + 1 < raw.size()) {
-            const std::string tail = raw.substr(colon + 1);
-            char* end = nullptr;
-            const float v = std::strtof(tail.c_str(), &end);
-            if (end != nullptr && end != tail.c_str() && *end == '\0') {
-                if (!std::isfinite(v)) parse::fail("--lora", raw, "scale must be finite");
-                path = raw.substr(0, colon);
-                scale = v;
-            }
-        }
-        if (path.empty()) parse::fail("--lora", raw, "expected PATH[:SCALE]");
-        const std::filesystem::path lp = os::path_from_utf8(path);
-        std::string id = os::path_utf8(lp.stem());
-        if (id.empty()) id = path;
-        opt.loras.push_back(LoraAdapterSpec{std::move(id), path, scale, LoraMode::folded});
+        const PathWithScale parsed = parse_scale_suffix("--lora", raw);
+        std::string id = os::path_utf8(parsed.path.stem());
+        if (id.empty()) id = os::path_utf8(parsed.path);
+        opt.loras.push_back(LoraAdapterSpec{std::move(id), parsed.path, parsed.scale, LoraMode::folded});
     }
     if (ap.given("--layer-policy")) {
-        auto saved_dir = opt.weight_overrides.quant_override_dir;
-        opt.weight_overrides = weights::parse_overrides(f.layer_policy);
-        if (!opt.weight_overrides.quant_override_dir.has_value()) {
-            opt.weight_overrides.quant_override_dir = std::move(saved_dir);
-        }
+        weights::validate_overrides_syntax(f.layer_policy);
+        opt.layer_policy_spec = f.layer_policy;
     }
-    if (ap.given("--quant-override-dir")) opt.weight_overrides.quant_override_dir = f.quant_override_dir;
-    if (ap.given("--ablate")) opt.edit.ablation_path = f.ablate;
-    if (ap.given("--steer")) opt.edit.steer_path = f.steer;
+    if (ap.given("--quant-override-dir")) {
+        opt.weight_overrides.quant_override_dir = os::path_from_utf8(f.quant_override_dir);
+    }
+    if (ap.given("--ablate")) opt.edit.ablation_path = os::path_from_utf8(f.ablate);
+    if (ap.given("--steer")) opt.edit.steer_path = os::path_from_utf8(f.steer);
     if (ap.given("--steer-scale")) opt.edit.steer_scale = static_cast<float>(f.steer_scale);
     if (ap.given("--control-vector")) {
         opt.edit.control_vectors.clear();
@@ -952,13 +1000,15 @@ Options build_engine_options(const ArgParser& ap, const EngineFlags& f, bool def
     }
     bool kv_disk_disabled = false;
     if (ap.given("--kv-disk")) {
-        const std::string v = parse::ascii_lower(f.kv_disk);
-        if (v == "off") {
+        const std::string_view trimmed = parse::trim_ascii(f.kv_disk);
+        const std::string v = parse::ascii_lower(trimmed);
+        if (trimmed.empty()) parse::fail("--kv-disk", f.kv_disk, "empty directory");
+        if (is_off_token(v)) {
             kv_disk_disabled = true;
             opt.tier.disk_dir.reset();
             opt.tier.disk_budget_bytes.reset();
         } else {
-            opt.tier.disk_dir = v == "auto" ? default_kv_disk_dir() : os::path_from_utf8(f.kv_disk);
+            opt.tier.disk_dir = v == "auto" ? default_kv_disk_dir() : os::path_from_utf8(trimmed);
         }
     }
     if (default_kv_disk && !kv_disk_disabled && !opt.tier.disk_dir.has_value()) {
@@ -968,8 +1018,7 @@ Options build_engine_options(const ArgParser& ap, const EngineFlags& f, bool def
         if (!opt.tier.disk_dir.has_value()) {
             throw ArgError("--kv-disk-budget requires --kv-disk (or SEPPIA_KV_DISK_DIR)");
         }
-        require_unit_suffix("--kv-disk-budget", f.kv_disk_budget, false);
-        opt.tier.disk_budget_bytes = parse::bytes("--kv-disk-budget", f.kv_disk_budget);
+        opt.tier.disk_budget_bytes = parse_disk_budget("--kv-disk-budget", f.kv_disk_budget);
     }
     if (opt.tier.disk_dir.has_value() && !opt.tier.disk_budget_bytes.has_value()) {
         opt.tier.disk_budget_bytes = tier::k_default_disk_budget_bytes;
@@ -993,9 +1042,30 @@ Options build_engine_options(const ArgParser& ap, const EngineFlags& f, bool def
         opt.cache_isolation =
             parse::named("--cache-isolation", f.cache_isolation, tier::k_cache_isolation_names);
     }
+    if (ap.given("--cache-isolation") && opt.cache_isolation == tier::CacheIsolation::off) {
+        if (ap.given("--kv-host-budget") && !is_off_token(f.kv_host_budget)) {
+            throw ArgError("--cache-isolation off cannot be combined with --kv-host-budget");
+        }
+        if (ap.given("--kv-disk") && !is_off_token(f.kv_disk)) {
+            throw ArgError("--cache-isolation off cannot be combined with --kv-disk");
+        }
+        if (ap.given("--kv-disk-budget")) {
+            throw ArgError("--cache-isolation off cannot be combined with --kv-disk-budget");
+        }
+        if (ap.given("--checkpoint-slots") &&
+            (!opt.checkpoint_slots.has_value() || *opt.checkpoint_slots > 0)) {
+            throw ArgError("--cache-isolation off cannot be combined with --checkpoint-slots");
+        }
+    }
     if (ap.given("--itl-target-ms")) {
         if (f.itl_target_ms < 0) parse::fail("--itl-target-ms", std::to_string(f.itl_target_ms), "must be >= 0");
         opt.itl_target_ms = f.itl_target_ms;
+    }
+    if (ap.given("--kv-idle-reclaim-ms")) {
+        if (f.kv_idle_reclaim_ms < 0) {
+            parse::fail("--kv-idle-reclaim-ms", std::to_string(f.kv_idle_reclaim_ms), "must be >= 0");
+        }
+        opt.kv_idle_reclaim_ms = f.kv_idle_reclaim_ms;
     }
     if (ap.given("--multi-slot-spec")) {
         opt.use_multi_slot_spec = parse_toggle_bool("--multi-slot-spec", f.multi_slot_spec);
@@ -1014,7 +1084,7 @@ Options build_engine_options(const ArgParser& ap, const EngineFlags& f, bool def
         qc.enabled = *env_qc;
     }
     qc.dir = qcache::default_dir();
-    if (ap.given("--qcache-dir")) qc.dir = f.qcache_dir;
+    if (ap.given("--qcache-dir")) qc.dir = os::path_from_utf8(f.qcache_dir);
     if (ap.given("--qcache")) qc.enabled = parse_toggle_bool("--qcache", f.qcache);
     qcache::configure(std::move(qc));
 
@@ -1050,6 +1120,11 @@ void check_flags(const BenchFlags& f) {
     if (f.limit < 0) throw std::invalid_argument("--limit must be >= 0");
     if (f.requests < 0) throw std::invalid_argument("--requests must be >= 0");
     check_range(f.temperature, 0.0, 2.0, "--temperature must be in [0, 2]");
+    validate_effort_value("--effort", f.effort);
+    if (!f.concurrency.empty()) (void)parse_concurrency_list(f.concurrency);
+    if (f.mixed_prefill && f.concurrency.empty()) {
+        throw std::invalid_argument("--mixed-prefill requires --concurrency");
+    }
 }
 
 void add_flags(ArgParser& ap, ValidateFlags& f) {
@@ -1085,6 +1160,7 @@ void check_flags(const ArgParser& ap, const ValidateFlags& f) {
     if (ap.given("--gen-tokens") && f.gen_tokens <= 0) throw std::invalid_argument("--gen-tokens must be > 0");
     if (ap.given("--path") && f.path_tokens <= 0) throw std::invalid_argument("--path must be > 0");
     check_range(f.temperature, 0.0, 2.0, "--temperature must be in [0, 2]");
+    validate_effort_value("--effort", f.effort);
     check_nonneg(f.tie_margin, "--tie-margin must be >= 0");
     if (ap.given("--max-gap-rate")) check_nonneg(f.max_gap_rate, "--max-gap-rate must be >= 0");
     check_nonneg(f.max_kl, "--max-kl must be >= 0");
@@ -1106,7 +1182,8 @@ void add_flags(ArgParser& ap, WarmupFlags& f) {
 
 void check_flags(const ArgParser& ap, const WarmupFlags& f, const Options& opt) {
     if (opt.model_path.empty()) throw std::invalid_argument("MODEL is required");
-    if (ap.given("--kv-disk") && parse::ascii_lower(f.engine.kv_disk) == "off") {
+    validate_effort_value("--effort", f.effort);
+    if (ap.given("--kv-disk") && is_off_token(f.engine.kv_disk)) {
         throw std::invalid_argument("--kv-disk off is not valid for warmup");
     }
 }

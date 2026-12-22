@@ -22,7 +22,7 @@ int parse_layer_index(std::string_view token, int num_layers, std::string_view f
     int value = -1;
     const auto [ptr, ec] = std::from_chars(token.data(), token.data() + token.size(), value);
     if (ec != std::errc{} || ptr != token.data() + token.size() || value < 0 ||
-        value >= num_layers) {
+        (num_layers > 0 && value >= num_layers)) {
         throw std::invalid_argument("weights::parse_overrides: layer index out of range in '" +
                                     std::string(full_entry) + "'");
     }
@@ -31,7 +31,7 @@ int parse_layer_index(std::string_view token, int num_layers, std::string_view f
 
 std::pair<int, int> parse_layer_range(std::string_view range_sv, int num_layers,
                                       std::string_view full_entry) {
-    if (range_sv.empty()) return {0, num_layers - 1};
+    if (range_sv.empty()) return {0, num_layers > 0 ? num_layers - 1 : 0};
     const std::size_t dash = range_sv.find('-');
     if (dash == std::string_view::npos) {
         const int idx = parse_layer_index(range_sv, num_layers, full_entry);
@@ -44,6 +44,69 @@ std::pair<int, int> parse_layer_range(std::string_view range_sv, int num_layers,
                                     std::string(full_entry) + "'");
     }
     return {lo, hi};
+}
+
+LayerOverrides parse_overrides_impl(std::string_view spec, int num_layers) {
+    LayerOverrides out{};
+    if (num_layers > 0) {
+        const auto n = static_cast<std::size_t>(num_layers);
+        out.dense.resize(n);
+        out.wproj.resize(n);
+        out.wo.resize(n);
+    }
+    spec = parse::trim_ascii(spec);
+    if (spec.empty()) return out;
+
+    for (const std::string_view raw_entry : parse::split(spec, ',')) {
+        const std::string_view entry = parse::trim_ascii(raw_entry);
+        if (entry.empty()) {
+            throw std::invalid_argument("weights::parse_overrides: empty entry in '" +
+                                        std::string(spec) + "'");
+        }
+        const std::size_t colon = entry.find(':');
+        if (colon == std::string_view::npos || colon == 0 || colon + 1 >= entry.size()) {
+            throw std::invalid_argument("weights::parse_overrides: expected target:format in '" +
+                                        std::string(entry) + "'");
+        }
+        const std::string target = parse::ascii_lower(parse::trim_ascii(entry.substr(0, colon)));
+        const std::string fmt_str = parse::ascii_lower(parse::trim_ascii(entry.substr(colon + 1)));
+        const auto fmt = parse_dense(fmt_str);
+        if (!fmt) {
+            throw std::invalid_argument("weights::parse_overrides: unknown dense format '" +
+                                        fmt_str + "'");
+        }
+
+        if (target == "all") {
+            if (num_layers > 0) std::fill(out.dense.begin(), out.dense.end(), *fmt);
+            out.head = *fmt;
+        } else if (target == "head") {
+            out.head = *fmt;
+        } else if (target == "embed") {
+            out.embed = *fmt;
+        } else if (target.starts_with("wproj")) {
+            const auto [lo, hi] =
+                parse_layer_range(std::string_view(target).substr(5), num_layers, entry);
+            if (num_layers > 0) {
+                for (int i = lo; i <= hi; ++i) out.wproj[static_cast<std::size_t>(i)] = *fmt;
+            }
+        } else if (target.starts_with("wo")) {
+            const auto [lo, hi] =
+                parse_layer_range(std::string_view(target).substr(2), num_layers, entry);
+            if (num_layers > 0) {
+                for (int i = lo; i <= hi; ++i) out.wo[static_cast<std::size_t>(i)] = *fmt;
+            }
+        } else if (target.size() >= 2 && target[0] == 'l') {
+            const auto [lo, hi] =
+                parse_layer_range(std::string_view(target).substr(1), num_layers, entry);
+            if (num_layers > 0) {
+                for (int i = lo; i <= hi; ++i) out.dense[static_cast<std::size_t>(i)] = *fmt;
+            }
+        } else {
+            throw std::invalid_argument("weights::parse_overrides: unknown target '" + target +
+                                        "'");
+        }
+    }
+    return out;
 }
 
 void append_runs(std::string& out, std::string_view prefix,
@@ -71,63 +134,15 @@ void append_runs(std::string& out, std::string_view prefix,
 
 }  // namespace
 
+void validate_overrides_syntax(std::string_view spec) {
+    (void)parse_overrides_impl(spec, 0);
+}
+
 LayerOverrides parse_overrides(std::string_view spec, const ModelConfig& cfg) {
     if (cfg.num_layers <= 0) {
         throw std::invalid_argument("weights::parse_overrides: num_layers must be positive");
     }
-    const auto n = static_cast<std::size_t>(cfg.num_layers);
-    LayerOverrides out{};
-    out.dense.resize(n);
-    out.wproj.resize(n);
-    out.wo.resize(n);
-    spec = parse::trim_ascii(spec);
-    if (spec.empty()) return out;
-
-    for (const std::string_view raw_entry : parse::split(spec, ',')) {
-        const std::string_view entry = parse::trim_ascii(raw_entry);
-        if (entry.empty()) {
-            throw std::invalid_argument("weights::parse_overrides: empty entry in '" +
-                                        std::string(spec) + "'");
-        }
-        const std::size_t colon = entry.find(':');
-        if (colon == std::string_view::npos || colon == 0 || colon + 1 >= entry.size()) {
-            throw std::invalid_argument("weights::parse_overrides: expected target:format in '" +
-                                        std::string(entry) + "'");
-        }
-        const std::string target = parse::ascii_lower(parse::trim_ascii(entry.substr(0, colon)));
-        const std::string fmt_str = parse::ascii_lower(parse::trim_ascii(entry.substr(colon + 1)));
-        const auto fmt = parse_dense(fmt_str);
-        if (!fmt) {
-            throw std::invalid_argument("weights::parse_overrides: unknown dense format '" +
-                                        fmt_str + "'");
-        }
-
-        if (target == "all") {
-            std::fill(out.dense.begin(), out.dense.end(), *fmt);
-            out.head = *fmt;
-        } else if (target == "head") {
-            out.head = *fmt;
-        } else if (target == "embed") {
-            out.embed = *fmt;
-        } else if (target.starts_with("wproj")) {
-            const auto [lo, hi] =
-                parse_layer_range(std::string_view(target).substr(5), cfg.num_layers, entry);
-            for (int i = lo; i <= hi; ++i) out.wproj[static_cast<std::size_t>(i)] = *fmt;
-        } else if (target.starts_with("wo")) {
-            const auto [lo, hi] =
-                parse_layer_range(std::string_view(target).substr(2), cfg.num_layers, entry);
-            for (int i = lo; i <= hi; ++i) out.wo[static_cast<std::size_t>(i)] = *fmt;
-        } else if (target.size() >= 2 && target[0] == 'l') {
-            const auto [lo, hi] =
-                parse_layer_range(std::string_view(target).substr(1), cfg.num_layers, entry);
-            for (int i = lo; i <= hi; ++i) out.dense[static_cast<std::size_t>(i)] = *fmt;
-        } else {
-            throw std::invalid_argument("weights::parse_overrides: unknown target '" + target +
-                                        "'");
-        }
-
-    }
-    return out;
+    return parse_overrides_impl(spec, cfg.num_layers);
 }
 
 Policy resolve(DenseFormat base_dense, bool is_embed_host, const LayerOverrides& overrides,

@@ -59,6 +59,7 @@ struct NvmlMemory {
 struct NvmlApi {
     std::array<void*, k_max_gpus> devices{};
     int device_count = 0;
+    int (*by_pci)(const char*, void**) = nullptr;
     int (*get_util)(void*, NvmlUtilization*) = nullptr;
     int (*get_power)(void*, unsigned int*) = nullptr;
     int (*get_power_limit)(void*, unsigned int*) = nullptr;
@@ -70,6 +71,19 @@ struct NvmlApi {
     mutable std::array<std::atomic<bool>, k_max_gpus> throttle_unsupported{};
     bool ready = false;
 };
+
+struct PciBusMap {
+    std::mutex mu;
+    std::array<std::string, k_max_gpus> ids{};
+    std::array<void*, k_max_gpus> handles{};
+    std::array<bool, k_max_gpus> resolved{};
+    int count = 0;
+};
+
+PciBusMap& pci_bus_map() {
+    static PciBusMap map;
+    return map;
+}
 
 void warn_nvml_unavailable() noexcept {
     static std::once_flag once;
@@ -113,6 +127,9 @@ const NvmlApi& nvml_api() noexcept {
             return ptr;
         }
         (void)load(by_uuid, "nvmlDeviceGetHandleByUUID");
+        if (!load(out.by_pci, "nvmlDeviceGetHandleByPciBusId_v2")) {
+            (void)load(out.by_pci, "nvmlDeviceGetHandleByPciBusId");
+        }
         if (!load(get_count, "nvmlDeviceGetCount_v2")) {
             (void)load(get_count, "nvmlDeviceGetCount");
         }
@@ -153,7 +170,7 @@ const NvmlApi& nvml_api() noexcept {
             }
         }
 
-        if (out.device_count == 0) return ptr;
+        if (out.device_count == 0 && out.by_pci == nullptr) return ptr;
 
         (void)load(out.get_util, "nvmlDeviceGetUtilizationRates");
         (void)load(out.get_power, "nvmlDeviceGetPowerUsage");
@@ -184,7 +201,51 @@ SystemMetrics sample_system() {
     return out;
 }
 
+void* resolve_nvml_device(const NvmlApi& nvml, int device_index) noexcept {
+    if (device_index < 0 || device_index >= k_max_gpus) return nullptr;
+    const auto idx = static_cast<std::size_t>(device_index);
+    if (nvml.by_pci != nullptr) {
+        auto& map = pci_bus_map();
+        std::lock_guard<std::mutex> lk(map.mu);
+        if (device_index < map.count && !map.ids[idx].empty()) {
+            if (!map.resolved[idx]) {
+                void* handle = nullptr;
+                if (nvml.by_pci(map.ids[idx].c_str(), &handle) == 0 && handle != nullptr) {
+                    map.handles[idx] = handle;
+                } else {
+                    map.handles[idx] = nullptr;
+                }
+                map.resolved[idx] = true;
+            }
+            if (map.handles[idx] != nullptr) return map.handles[idx];
+        }
+    }
+    return device_index < nvml.device_count ? nvml.devices[idx] : nullptr;
+}
+
 }  // namespace
+
+void set_device_pci_bus_ids(std::span<const std::string> pci_bus_ids) {
+    auto& map = pci_bus_map();
+    std::lock_guard<std::mutex> lk(map.mu);
+    const int n = std::min<int>(static_cast<int>(pci_bus_ids.size()), k_max_gpus);
+    map.count = n;
+    for (int i = 0; i < k_max_gpus; ++i) {
+        const auto idx = static_cast<std::size_t>(i);
+        map.ids[idx] = i < n ? std::string(parse::trim_ascii(pci_bus_ids[idx])) : std::string{};
+        map.handles[idx] = nullptr;
+        map.resolved[idx] = false;
+    }
+}
+
+std::optional<std::string> device_pci_bus_id(int device_index) {
+    if (device_index < 0 || device_index >= k_max_gpus) return std::nullopt;
+    auto& map = pci_bus_map();
+    std::lock_guard<std::mutex> lk(map.mu);
+    const auto idx = static_cast<std::size_t>(device_index);
+    if (device_index >= map.count || map.ids[idx].empty()) return std::nullopt;
+    return map.ids[idx];
+}
 
 void decode_throttle_mask(uint64_t mask, GpuMetrics& out) noexcept {
     out.throttle_reasons_mask = mask;
@@ -224,9 +285,9 @@ GpuMetrics sample_gpu(int device_index) noexcept {
     GpuMetrics out{};
     if (device_index < 0 || device_index >= k_max_gpus) return out;
     const NvmlApi& nvml = nvml_api();
-    if (!nvml.ready || device_index >= nvml.device_count) return out;
+    if (!nvml.ready) return out;
     const auto idx = static_cast<std::size_t>(device_index);
-    void* dev = nvml.devices[idx];
+    void* dev = resolve_nvml_device(nvml, device_index);
     if (!dev) return out;
 
     if (nvml.get_util) {

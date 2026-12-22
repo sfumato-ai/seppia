@@ -106,6 +106,8 @@ DeepSeekRuntime::DeepSeekRuntime(const RuntimeConfig& cfg, edit::Plan edit_plan)
     }
     h = math::hash_combine(h, weights_->active_lora_hash);
     model_hash_ = h;
+
+    init_perf_gates(cfg_.facts, cfg_.profile.precision.paths, cfg_.use_cuda_graphs, false, true);
 }
 
 DeepSeekRuntime::~DeepSeekRuntime() noexcept {
@@ -485,11 +487,17 @@ const float* DeepSeekRuntime::run_step_impl(int m, bool allow_graph, bool record
             run_forward(c, *weights_, *state_, edit_plan_, cfg_.facts, cfg_.profile.precision.paths,
                         fargs);
         };
-        if (state_->graphs.replay_or_capture(gkey, stream_.get(), launch)) {
-            perf::state().decode_graph.hit(true);
-            advance_state_after_graph();
-            return static_cast<const float*>(state_->logits_dev.data());
+        const model::GraphCaptureResult replay =
+            state_->graphs.replay_or_capture(gkey, stream_.get(), launch);
+        auto& metric = (m > 1) ? perf::state().spec_graph : perf::state().decode_graph;
+        model::record_graph_result(metric, replay, "deepseek: step graph capture failed");
+        if (replay.status == model::GraphReplay::fallback) {
+            perf::state().note("decode_graph_fallback",
+                               replay.error ? replay.error : "deepseek: step graph capture failed");
+            launch();
         }
+        advance_state_after_graph();
+        return static_cast<const float*>(state_->logits_dev.data());
     } else if (can_graph && !active_engrams.empty() && islands_clean()) {
         for (std::size_t i = 0; i < active_engrams.size(); ++i) {
             const auto& eng = active_engrams[i];
@@ -541,7 +549,16 @@ const float* DeepSeekRuntime::run_step_impl(int m, bool allow_graph, bool record
                 run_forward(c, *weights_, *state_, edit_plan_, cfg_.facts,
                             cfg_.profile.precision.paths, fargs);
             };
-            state_->graphs.replay_or_capture(gkey, stream_.get(), launch);
+            const model::GraphCaptureResult replay =
+                state_->graphs.replay_or_capture(gkey, stream_.get(), launch);
+            auto& metric = (m > 1) ? perf::state().spec_graph : perf::state().decode_graph;
+            model::record_graph_result(metric, replay, "deepseek: island graph capture failed");
+            if (replay.status == model::GraphReplay::fallback) {
+                perf::state().note("decode_graph_fallback",
+                                   replay.error ? replay.error
+                                                : "deepseek: island graph capture failed");
+                launch();
+            }
         };
 
         run_island(0, 0, active_engrams[0].layer_id, true, false, false);
@@ -562,7 +579,6 @@ const float* DeepSeekRuntime::run_step_impl(int m, bool allow_graph, bool record
             run_island(static_cast<int>(i + 1u), eng.layer_id, l_end, false, is_last, true);
         }
 
-        perf::state().decode_graph.hit(true);
         advance_state_after_graph();
         return static_cast<const float*>(state_->logits_dev.data());
     }

@@ -10,6 +10,7 @@
 #include <cstring>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 namespace seppia::gpu {
 
@@ -36,6 +37,11 @@ Facts read(int device_index) {
     const std::size_t name_len = std::min(std::strlen(prop.name), f.name.size() - 1);
     std::memcpy(f.name.data(), prop.name, name_len);
     f.name[name_len] = '\0';
+    if (cudaDeviceGetPCIBusId(f.pci_bus_id.data(), static_cast<int>(f.pci_bus_id.size()),
+                              device_index) != cudaSuccess) {
+        (void)cudaGetLastError();
+        f.pci_bus_id[0] = '\0';
+    }
     f.cc_major = prop.major;
     f.cc_minor = prop.minor;
     f.sms = prop.multiProcessorCount;
@@ -134,6 +140,27 @@ Facts read(int device_index) {
            });
 
     return f;
+}
+
+std::vector<std::string> device_pci_bus_ids() {
+    if (!cuda::has_driver()) return {};
+    int count = 0;
+    if (cudaGetDeviceCount(&count) != cudaSuccess || count <= 0) {
+        (void)cudaGetLastError();
+        return {};
+    }
+    std::vector<std::string> out;
+    out.reserve(static_cast<std::size_t>(count));
+    for (int i = 0; i < count; ++i) {
+        char buf[32]{};
+        if (cudaDeviceGetPCIBusId(buf, static_cast<int>(sizeof(buf)), i) == cudaSuccess) {
+            out.emplace_back(buf);
+        } else {
+            (void)cudaGetLastError();
+            out.emplace_back();
+        }
+    }
+    return out;
 }
 
 }  // namespace seppia::gpu

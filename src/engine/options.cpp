@@ -24,7 +24,6 @@ namespace {
 constexpr int k_default_auto_ctx_cap_tokens = 512000;
 constexpr int k_min_ctx_tokens = 16;
 constexpr int k_max_draft_tokens = 16;
-constexpr std::size_t k_max_vram_budget_bytes = std::size_t{1024} << 30;
 
 constexpr std::pair<std::string_view, gpu::L2HintMode> k_l2_hint_names[] = {
     {"off", gpu::L2HintMode::off},
@@ -47,27 +46,33 @@ constexpr std::array<std::pair<std::string_view, weights::DenseFormat>, 3> k_dra
     {"bf16", weights::DenseFormat::bf16},
 }};
 
-std::size_t parse_unit_bytes(std::string_view key, std::string_view spec, bool allow_off) {
+std::size_t parse_unit_bytes(std::string_view key, std::string_view spec, bool allow_off,
+                             std::size_t max_bytes) {
     const std::string lower = parse::ascii_lower(parse::trim_ascii(spec));
     if (lower.empty()) parse::fail(key, spec, "empty size");
-    if (allow_off && (lower == "off" || lower == "none" || lower == "0")) return 0;
+    if (allow_off && is_off_token(lower)) return 0;
     if (!std::isalpha(static_cast<unsigned char>(lower.back()))) {
         parse::fail(key, spec,
                     allow_off ? "explicit unit suffix required (e.g. 512M, 4G, 16GiB, or off)"
                               : "explicit unit suffix required (e.g. 512M, 4G, 16GiB)");
     }
-    return parse::bytes(key, spec);
+    const std::size_t bytes = parse::bytes(key, spec);
+    if (bytes > max_bytes) parse::fail(key, spec, "exceeds maximum allowed size");
+    return bytes;
 }
 
-std::optional<std::size_t> parse_unit_auto_off_bytes(std::string_view key, std::string_view spec) {
+std::optional<std::size_t> parse_unit_auto_off_bytes(std::string_view key, std::string_view spec,
+                                                     std::size_t max_bytes) {
     const std::string lower = parse::ascii_lower(parse::trim_ascii(spec));
     if (lower.empty()) parse::fail(key, spec, "empty budget");
     if (lower == "auto") return std::nullopt;
-    if (lower == "off" || lower == "none" || lower == "0") return std::size_t{0};
+    if (is_off_token(lower)) return std::size_t{0};
     if (!std::isalpha(static_cast<unsigned char>(lower.back()))) {
         parse::fail(key, spec, "explicit unit suffix required (e.g. 512M, 4G, 16GiB, auto, or off)");
     }
-    return parse::bytes(key, spec);
+    const std::size_t bytes = parse::bytes(key, spec);
+    if (bytes > max_bytes) parse::fail(key, spec, "exceeds maximum allowed size");
+    return bytes;
 }
 
 void apply_quant_spec(std::string_view key, std::string_view raw, gpu::Overrides& overrides) {
@@ -144,20 +149,91 @@ std::string first_non_empty_env(const char* a, const char* b) {
 }
 
 std::optional<std::size_t> parse_auto_off_mib_bytes(std::string_view key, std::string_view spec,
-                                                    std::string_view empty_label) {
+                                                    std::string_view empty_label,
+                                                    std::size_t max_bytes) {
     const std::string lower = parse::ascii_lower(parse::trim_ascii(spec));
     if (lower.empty()) parse::fail(key, spec, empty_label);
     if (lower == "auto") return std::nullopt;
-    if (lower == "off" || lower == "none" || lower == "0") return std::size_t{0};
+    if (is_off_token(lower)) return std::size_t{0};
     const bool is_mib = std::isdigit(static_cast<unsigned char>(lower.back())) != 0;
     const std::optional<std::size_t> bytes = parse::try_bytes(is_mib ? lower + "mb" : lower);
-    if (!bytes.has_value()) {
-        parse::fail(key, spec, "wanted auto, off, MiB, or a size with a unit (e.g. 512, 1gb)");
+    if (!bytes.has_value() || *bytes > max_bytes) {
+        parse::fail(key, spec, "wanted auto, off, MiB, or a bounded size with a unit (e.g. 512, 1gb)");
     }
     return *bytes;
 }
 
+bool looks_like_vision_path(std::string_view trimmed) noexcept {
+    if (trimmed.find('/') != std::string_view::npos ||
+        trimmed.find('\\') != std::string_view::npos) {
+        return true;
+    }
+    const std::string lower = parse::ascii_lower(trimmed);
+    if (lower.ends_with(".gguf") || lower.ends_with(".safetensors") ||
+        lower.ends_with(".seppia") || lower.ends_with(".basalt")) {
+        return true;
+    }
+    std::error_code ec;
+    return std::filesystem::exists(os::path_from_utf8(trimmed), ec);
+}
+
 }  // namespace
+
+bool is_off_token(std::string_view spec) {
+    const std::string lower = parse::ascii_lower(parse::trim_ascii(spec));
+    return lower == "off" || lower == "none" || lower == "0" || lower == "false";
+}
+
+std::filesystem::path default_kv_disk_dir() {
+    if (const std::string env_dir = env::str("SEPPIA_KV_DISK_DIR"); !env_dir.empty()) {
+        const std::string_view trimmed = parse::trim_ascii(env_dir);
+        const std::string lower = parse::ascii_lower(trimmed);
+        if (!trimmed.empty() && !is_off_token(trimmed) && lower != "auto") {
+            return os::path_from_utf8(trimmed);
+        }
+    }
+    if (const std::string xdg = env::str("XDG_CACHE_HOME"); !xdg.empty()) {
+        const std::string_view trimmed = parse::trim_ascii(xdg);
+        if (!trimmed.empty()) {
+            const std::filesystem::path xdg_path = os::path_from_utf8(trimmed);
+            if (xdg_path.is_absolute()) {
+                return xdg_path / "seppia" / "kv";
+            }
+        }
+    }
+    const std::filesystem::path home = os::home_dir();
+    if (home.empty() || !home.is_absolute()) {
+        throw std::invalid_argument(
+            "cannot resolve default KV disk cache directory: neither XDG_CACHE_HOME nor HOME is "
+            "set to an absolute path; pass --kv-disk DIR or SEPPIA_KV_DISK_DIR");
+    }
+    return home / ".cache" / "seppia" / "kv";
+}
+
+PathWithScale parse_scale_suffix(std::string_view key, std::string_view raw, bool require_scale) {
+    const std::string_view part = parse::trim_ascii(raw);
+    if (part.empty()) parse::fail(key, raw, "empty path entry");
+    const std::size_t colon = part.rfind(':');
+    bool has_scale = false;
+    if (colon != std::string_view::npos) {
+        const bool is_drive =
+            colon == 1 && std::isalpha(static_cast<unsigned char>(part[0])) != 0;
+        const std::string_view tail = part.substr(colon + 1);
+        const bool has_sep = tail.find('/') != std::string_view::npos ||
+                             tail.find('\\') != std::string_view::npos;
+        has_scale = !is_drive && !has_sep;
+    }
+    if (has_scale) {
+        const std::string_view path_sv = parse::trim_ascii(part.substr(0, colon));
+        const std::string_view scale_sv = parse::trim_ascii(part.substr(colon + 1));
+        if (path_sv.empty()) parse::fail(key, raw, "empty path before scale");
+        const float scale = parse::number<float>(key, raw, scale_sv);
+        if (!std::isfinite(scale)) parse::fail(key, raw, "scale must be finite");
+        return PathWithScale{os::path_from_utf8(path_sv), scale, true};
+    }
+    if (require_scale) parse::fail(key, raw, "expected PATH:SCALE");
+    return PathWithScale{os::path_from_utf8(part), 1.0f, false};
+}
 
 gpu::CtxLimit parse_ctx_limit(std::string_view spec) {
     const std::string lower = parse::ascii_lower(parse::trim_ascii(spec));
@@ -184,7 +260,7 @@ void parse_host_budget(std::string_view spec, tier::Settings& tier) {
         tier.host_budget_bytes = 0;
         return;
     }
-    if (lower == "off" || lower == "none" || lower == "0") {
+    if (is_off_token(lower)) {
         tier.host_mode = tier::HostMode::disabled;
         tier.host_budget_bytes = 0;
         return;
@@ -194,6 +270,9 @@ void parse_host_budget(std::string_view spec, tier::Settings& tier) {
                     "explicit unit suffix required (e.g. 512M, 4G, 16GiB, auto, or off)");
     }
     const std::size_t bytes = parse::bytes("--kv-host-budget", spec);
+    if (bytes > k_max_ram_budget_bytes) {
+        parse::fail("--kv-host-budget", spec, "exceeds maximum allowed size");
+    }
     if (bytes == 0) {
         tier.host_mode = tier::HostMode::disabled;
         tier.host_budget_bytes = 0;
@@ -201,6 +280,12 @@ void parse_host_budget(std::string_view spec, tier::Settings& tier) {
     }
     tier.host_mode = tier::HostMode::fixed_bytes;
     tier.host_budget_bytes = bytes;
+}
+
+std::size_t parse_disk_budget(std::string_view key, std::string_view spec) {
+    const std::size_t bytes = parse_unit_bytes(key, spec, false, k_max_disk_budget_bytes);
+    if (bytes == 0) parse::fail(key, spec, "must be positive");
+    return bytes;
 }
 
 std::optional<int> parse_checkpoint_slots(std::string_view key, std::string_view spec) {
@@ -212,7 +297,7 @@ std::optional<int> parse_checkpoint_slots(std::string_view key, std::string_view
 std::size_t parse_vram_budget(std::string_view key, std::string_view spec) {
     const std::string lower = parse::ascii_lower(parse::trim_ascii(spec));
     if (lower.empty()) parse::fail(key, spec, "empty VRAM budget");
-    if (lower == "auto" || lower == "off" || lower == "none" || lower == "0") return 0;
+    if (lower == "auto" || is_off_token(lower)) return 0;
     if (!std::isalpha(static_cast<unsigned char>(lower.back()))) {
         parse::fail(key, spec, "wanted auto or a size with a unit (e.g. 8gb, 12gb, 16gb, 12288mb)");
     }
@@ -226,7 +311,7 @@ std::size_t parse_vram_budget(std::string_view key, std::string_view spec) {
 std::size_t parse_vram_reserve(std::string_view key, std::string_view spec) {
     const std::string lower = parse::ascii_lower(parse::trim_ascii(spec));
     if (lower.empty()) parse::fail(key, spec, "empty VRAM reserve");
-    if (lower == "0" || lower == "off" || lower == "none") return 0;
+    if (is_off_token(lower)) return 0;
     const bool is_mib = std::isdigit(static_cast<unsigned char>(lower.back())) != 0;
     const std::optional<std::size_t> bytes = parse::try_bytes(is_mib ? lower + "mb" : lower);
     if (!bytes.has_value() || *bytes > k_max_vram_budget_bytes) {
@@ -236,7 +321,7 @@ std::size_t parse_vram_reserve(std::string_view key, std::string_view spec) {
 }
 
 std::optional<std::size_t> parse_moe_host(std::string_view key, std::string_view spec) {
-    return parse_auto_off_mib_bytes(key, spec, "empty MoE host budget");
+    return parse_auto_off_mib_bytes(key, spec, "empty MoE host budget", k_max_ram_budget_bytes);
 }
 
 std::vector<int> parse_peer_gpus(std::string_view key, std::string_view spec) {
@@ -294,6 +379,10 @@ void parse_vision_spec(std::string_view key, std::string_view spec,
         mode_out = gpu::VisionMode::dynamic;
         return;
     }
+    if (!looks_like_vision_path(trimmed)) {
+        parse::fail(key, spec,
+                    "expected auto, on, off, resident, dynamic, or a vision weights path");
+    }
     path_out = os::path_from_utf8(trimmed);
     if (!mode_out.has_value() || *mode_out == gpu::VisionMode::off) {
         mode_out = gpu::VisionMode::resident;
@@ -307,32 +396,13 @@ PleIoPreference parse_ple_io(std::string_view key, std::string_view spec) {
 }
 
 std::optional<std::size_t> parse_ple_cache(std::string_view key, std::string_view spec) {
-    return parse_auto_off_mib_bytes(key, spec, "empty PLE cache budget");
+    return parse_auto_off_mib_bytes(key, spec, "empty PLE cache budget", k_max_ram_budget_bytes);
 }
 
 edit::ControlVector parse_control_vector_item(std::string_view key, std::string_view raw,
                                               bool require_scale) {
-    const std::string_view part = parse::trim_ascii(raw);
-    if (part.empty()) parse::fail(key, raw, "empty control vector entry");
-    const std::size_t colon = part.rfind(':');
-    bool has_scale = false;
-    if (colon != std::string_view::npos) {
-        const bool is_drive =
-            colon == 1 && std::isalpha(static_cast<unsigned char>(part[0])) != 0;
-        const std::string_view tail = part.substr(colon + 1);
-        const bool has_sep = tail.find('/') != std::string_view::npos ||
-                             tail.find('\\') != std::string_view::npos;
-        has_scale = !is_drive && !has_sep;
-    }
-    if (has_scale) {
-        const std::string_view path_sv = parse::trim_ascii(part.substr(0, colon));
-        const std::string_view scale_sv = parse::trim_ascii(part.substr(colon + 1));
-        if (path_sv.empty()) parse::fail(key, raw, "empty control vector path");
-        const float scale = parse::number<float>(key, raw, scale_sv);
-        return edit::ControlVector{os::path_from_utf8(path_sv), scale};
-    }
-    if (require_scale) parse::fail(key, raw, "expected PATH:SCALE");
-    return edit::ControlVector{os::path_from_utf8(part), 1.0f};
+    const PathWithScale parsed = parse_scale_suffix(key, raw, require_scale);
+    return edit::ControlVector{parsed.path, parsed.scale};
 }
 
 void append_control_vectors(std::string_view key, std::string_view spec,
@@ -490,28 +560,23 @@ Options options_from_env(Options base) {
         base.vram_reserve_bytes = parse_vram_reserve("SEPPIA_VRAM_RESERVE_MIB", v);
     }
     if (const std::string v = env::str("SEPPIA_VRAM_RESERVE"); !v.empty()) {
-        const std::size_t bytes = parse_unit_bytes("SEPPIA_VRAM_RESERVE", v, true);
-        if (bytes > k_max_vram_budget_bytes) {
-            parse::fail("SEPPIA_VRAM_RESERVE", v, "wanted size in [0, 1024gb]");
-        }
-        base.vram_reserve_bytes = bytes;
+        base.vram_reserve_bytes =
+            parse_unit_bytes("SEPPIA_VRAM_RESERVE", v, true, k_max_vram_budget_bytes);
     }
     if (const std::string v = env::str("SEPPIA_MOE_HOST_MB"); !v.empty()) {
         base.moe_host_bytes = parse_moe_host("SEPPIA_MOE_HOST_MB", v);
     }
     if (const std::string v = env::str("SEPPIA_MOE_HOST_BUDGET"); !v.empty()) {
-        base.moe_host_bytes = parse_unit_auto_off_bytes("SEPPIA_MOE_HOST_BUDGET", v);
+        base.moe_host_bytes =
+            parse_unit_auto_off_bytes("SEPPIA_MOE_HOST_BUDGET", v, k_max_ram_budget_bytes);
     }
     apply_env_named("SEPPIA_SPILL_MODE", base.spill_mode, k_spill_mode_names);
     if (!env::str("SEPPIA_LM_HEAD_Q6").empty()) {
         base.lm_head_q6 = parse_env_bool("SEPPIA_LM_HEAD_Q6");
     }
     if (const std::string v = env::str("SEPPIA_LAYER_POLICY"); !v.empty()) {
-        auto saved_dir = base.weight_overrides.quant_override_dir;
-        base.weight_overrides = weights::parse_overrides(v);
-        if (!base.weight_overrides.quant_override_dir.has_value()) {
-            base.weight_overrides.quant_override_dir = std::move(saved_dir);
-        }
+        weights::validate_overrides_syntax(v);
+        base.layer_policy_spec = v;
     }
     if (const std::string v = env::str("SEPPIA_QUANT_OVERRIDE_DIR"); !v.empty()) {
         base.weight_overrides.quant_override_dir = os::path_from_utf8(v);
@@ -537,18 +602,19 @@ Options options_from_env(Options base) {
         parse_host_budget(v, base.tier);
     }
     if (const std::string v = env::str("SEPPIA_KV_DISK_DIR"); !v.empty()) {
-        const std::string lo = parse::ascii_lower(v);
-        if (lo == "off") {
+        const std::string_view trimmed = parse::trim_ascii(v);
+        const std::string lo = parse::ascii_lower(trimmed);
+        if (trimmed.empty() || is_off_token(lo)) {
             base.tier.disk_dir.reset();
             base.tier.disk_budget_bytes.reset();
         } else if (lo == "auto") {
-            base.tier.disk_dir = os::home_dir() / ".cache" / "seppia" / "kv";
+            base.tier.disk_dir = default_kv_disk_dir();
         } else {
-            base.tier.disk_dir = os::path_from_utf8(v);
+            base.tier.disk_dir = os::path_from_utf8(trimmed);
         }
     }
     if (const std::string v = env::str("SEPPIA_KV_DISK_BUDGET"); !v.empty()) {
-        base.tier.disk_budget_bytes = parse_unit_bytes("SEPPIA_KV_DISK_BUDGET", v, false);
+        base.tier.disk_budget_bytes = parse_disk_budget("SEPPIA_KV_DISK_BUDGET", v);
     }
     if (const std::string v = env::str("SEPPIA_MIN_PARK_TOKENS"); !v.empty()) {
         base.tier.min_park_tokens = parse::number<int>("SEPPIA_MIN_PARK_TOKENS", v, v);
@@ -588,6 +654,9 @@ Options options_from_env(Options base) {
     if (const std::string v = env::str("SEPPIA_ITL_TARGET_MS"); !v.empty()) {
         base.itl_target_ms = parse::number<int>("SEPPIA_ITL_TARGET_MS", v, v);
     }
+    if (const std::string v = env::str("SEPPIA_KV_IDLE_RECLAIM_MS"); !v.empty()) {
+        base.kv_idle_reclaim_ms = parse::number<int>("SEPPIA_KV_IDLE_RECLAIM_MS", v, v);
+    }
     apply_env_named("SEPPIA_L2_HINTS", base.overrides.paths.l2_hints, k_l2_hint_names);
     apply_env_named("SEPPIA_PDL", base.overrides.paths.pdl, k_pdl_names);
     apply_env_named("SEPPIA_MOE_MMA", base.overrides.paths.moe_mma, k_moe_mma_names);
@@ -607,14 +676,33 @@ void validate_options(const Options& options) {
     if (options.itl_target_ms < 0) {
         throw std::invalid_argument("--itl-target-ms must be non-negative");
     }
+    if (options.kv_idle_reclaim_ms < 0) {
+        throw std::invalid_argument("--kv-idle-reclaim-ms must be non-negative");
+    }
     if (options.cache_isolation != tier::CacheIsolation::global &&
         options.cache_isolation != tier::CacheIsolation::tenant &&
         options.cache_isolation != tier::CacheIsolation::off) {
         throw std::invalid_argument("--cache-isolation must be global, tenant, or off");
     }
+    if (options.vram_budget_bytes > k_max_vram_budget_bytes) {
+        throw std::invalid_argument("--vram-budget exceeds maximum allowed bound");
+    }
     if (options.vram_reserve_bytes.has_value() &&
         *options.vram_reserve_bytes > k_max_vram_budget_bytes) {
         throw std::invalid_argument("--vram-reserve exceeds maximum allowed bound");
+    }
+    if (options.moe_host_bytes.has_value() && *options.moe_host_bytes > k_max_ram_budget_bytes) {
+        throw std::invalid_argument("--moe-host-budget exceeds maximum allowed bound");
+    }
+    if (options.ple_cache_bytes.has_value() && *options.ple_cache_bytes > k_max_ram_budget_bytes) {
+        throw std::invalid_argument("--ple-cache exceeds maximum allowed bound");
+    }
+    if (options.vision_path.has_value() &&
+        options.overrides.vision_mode == gpu::VisionMode::off) {
+        throw std::invalid_argument("--vision-path cannot be combined with --vision off");
+    }
+    if (options.layer_policy_spec.has_value()) {
+        weights::validate_overrides_syntax(*options.layer_policy_spec);
     }
     std::unordered_set<int> peer_seen;
     for (int pid : options.peer_gpu_ids) {
@@ -762,11 +850,15 @@ void validate_options(const Options& options) {
         throw std::invalid_argument("--min-park-tokens must be non-negative");
     }
     if (options.tier.host_mode == tier::HostMode::fixed_bytes &&
-        options.tier.host_budget_bytes == 0) {
-        throw std::invalid_argument("--kv-host-budget must be positive for fixed_bytes mode");
+        (options.tier.host_budget_bytes == 0 ||
+         options.tier.host_budget_bytes > k_max_ram_budget_bytes)) {
+        throw std::invalid_argument(
+            "--kv-host-budget must be in (0, 16384gb] for fixed_bytes mode");
     }
-    if (options.tier.disk_budget_bytes.has_value() && *options.tier.disk_budget_bytes == 0) {
-        throw std::invalid_argument("--kv-disk-budget must be positive when set");
+    if (options.tier.disk_budget_bytes.has_value() &&
+        (*options.tier.disk_budget_bytes == 0 ||
+         *options.tier.disk_budget_bytes > k_max_disk_budget_bytes)) {
+        throw std::invalid_argument("--kv-disk-budget must be in (0, 65536gb] when set");
     }
     if (!std::isfinite(options.edit.steer_scale)) {
         throw std::invalid_argument("--steer-scale must be finite");
@@ -803,6 +895,24 @@ void validate_options(const Options& options) {
     }
 }
 
+weights::Policy resolve_weight_policy(const Options& options, weights::DenseFormat base_dense,
+                                      bool is_embed_host, const ModelConfig& model) {
+    const ModelConfig eff_model =
+        model.num_layers > 0 ? model : ModelConfig::inkling2_mini();
+    weights::LayerOverrides eff_overrides = options.weight_overrides;
+    if (options.layer_policy_spec.has_value()) {
+        auto saved_dir = eff_overrides.quant_override_dir;
+        eff_overrides = weights::parse_overrides(*options.layer_policy_spec, eff_model);
+        if (!eff_overrides.quant_override_dir.has_value()) {
+            eff_overrides.quant_override_dir = std::move(saved_dir);
+        }
+    }
+    if (options.lm_head_q6 && !eff_overrides.head.has_value()) {
+        eff_overrides.head = weights::DenseFormat::q6_k;
+    }
+    return weights::resolve(base_dense, is_embed_host, eff_overrides, eff_model);
+}
+
 ResolvedOptions resolve_options(const Options& options, const gpu::Facts& facts,
                                 const ModelConfig& model) {
     validate_options(options);
@@ -812,12 +922,8 @@ ResolvedOptions resolve_options(const Options& options, const gpu::Facts& facts,
             "--suffix-corpus needs a drafter: use --drafter auto|suffix|hybrid|dflash2, "
             "not --drafter none or --profile none");
     }
-    weights::LayerOverrides eff_overrides = options.weight_overrides;
-    if (options.lm_head_q6 && !eff_overrides.head.has_value()) {
-        eff_overrides.head = weights::DenseFormat::q6_k;
-    }
     const weights::Policy policy =
-        weights::resolve(profile.precision.dense, profile.is_embed_host, eff_overrides);
+        resolve_weight_policy(options, profile.precision.dense, profile.is_embed_host, model);
     return ResolvedOptions{options, profile, policy};
 }
 

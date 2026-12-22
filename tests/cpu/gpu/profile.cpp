@@ -467,5 +467,15 @@ int main() {
                           1024);
     }
 
+    {
+        SEPPIA_TEST_THROWS((void)pick(f3090, Preset::rtx_5090), std::invalid_argument);
+        Overrides safe_5090_on_3090{};
+        safe_5090_on_3090.dense = weights::DenseFormat::int8;
+        safe_5090_on_3090.kv = kv::Format::int8;
+        const Profile p = pick(f3090, Preset::rtx_5090, safe_5090_on_3090);
+        SEPPIA_TEST_EQ(p.precision.dense, weights::DenseFormat::int8);
+        SEPPIA_TEST_EQ(p.precision.kv, kv::Format::int8);
+    }
+
     });
 }

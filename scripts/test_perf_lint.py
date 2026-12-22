@@ -986,6 +986,77 @@ def test_wave_u_contract_rules() -> None:
         ], f"unchunked-s8tc-repack: {by_rule}"
 
 
+def test_wave_r3_graph_fallback_and_family_perf_gates() -> None:
+    with tempfile.TemporaryDirectory(prefix="perf_lint_r3_") as td:
+        root = Path(td)
+        write_case(
+            root,
+            "src/models/badfam/badfam.cpp",
+            "\n".join(
+                [
+                    "void register_family() {",
+                    "  register_factory(ArchFamily::unknown, nullptr);",
+                    "}",
+                ]
+            )
+            + "\n",
+        )
+        write_case(
+            root,
+            "src/models/badfam/forward.cpp",
+            "\n".join(
+                [
+                    "void step(cudaStream_t s) {",
+                    "  const auto replay = model::capture_or_replay(cache, key, s, emit);",
+                    "  if (replay.status == model::GraphReplay::fallback) emit();",
+                    "}",
+                ]
+            )
+            + "\n",
+        )
+        write_case(
+            root,
+            "src/models/goodfam/goodfam.cpp",
+            "\n".join(
+                [
+                    "void init(const RuntimeConfig& cfg) {",
+                    "  init_perf_gates(cfg.facts, cfg.profile.precision.paths, true, false, true);",
+                    "}",
+                    "void register_family() {",
+                    "  register_factory(ArchFamily::unknown, nullptr);",
+                    "}",
+                ]
+            )
+            + "\n",
+        )
+        write_case(
+            root,
+            "src/models/goodfam/forward.cpp",
+            "\n".join(
+                [
+                    "void step(cudaStream_t s) {",
+                    "  const auto replay = model::capture_or_replay(cache, key, s, emit);",
+                    "  if (replay.status == model::GraphReplay::fallback) {",
+                    '    perf::state().note("decode_graph_fallback", "capture failed");',
+                    "    emit();",
+                    "  }",
+                    "}",
+                ]
+            )
+            + "\n",
+        )
+        findings, _ = perf_lint.scan_tree(root)
+        by_rule: dict[str, list[tuple[str, int]]] = {}
+        for f in findings:
+            by_rule.setdefault(f.rule, []).append((f.file, f.line))
+        assert by_rule.get("silent-graph-fallback") == [
+            ("src/models/badfam/forward.cpp", 3)
+        ], f"silent-graph-fallback: {by_rule}"
+        assert by_rule.get("missing-family-perf-gates") == [
+            ("src/models/badfam/badfam.cpp", 1)
+        ], f"missing-family-perf-gates: {by_rule}"
+
+
 def test_empty_tree_fails_closed() -> None:
     with tempfile.TemporaryDirectory(prefix="perf_lint_empty_") as td:
         findings, counts = perf_lint.scan_tree(Path(td))
@@ -1017,9 +1088,10 @@ def main() -> int:
     test_dispatch_monotonicity_rules()
     test_silent_skip_test_loop_rules()
     test_wave_u_contract_rules()
+    test_wave_r3_graph_fallback_and_family_perf_gates()
     test_empty_tree_fails_closed()
     test_live_repo_clean()
-    print("PASS test_perf_lint (19/19)")
+    print("PASS test_perf_lint (20/20)")
     return 0
 
 

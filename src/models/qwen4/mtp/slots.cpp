@@ -249,6 +249,8 @@ draft::BatchProposeHandle MtpDrafter::propose_slots_begin(draft::Source source,
                                    replay.error ? replay.error : "capture_fallback");
                 run_pass();
             }
+            model::record_graph_result(perf::state().spec_graph, replay,
+                                       "qwen4::mtp: batch graph capture failed");
         } else {
             run_pass();
         }

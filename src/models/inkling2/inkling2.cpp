@@ -97,24 +97,14 @@ Inkling2Runtime::Inkling2Runtime(const RuntimeConfig& cfg, edit::Plan edit_plan)
         verify_widths_.assign(k_verify_widths.begin(), k_verify_widths.end());
     }
 
-    const gpu::Paths& paths = cfg_.profile.precision.paths;
-    auto& ps = perf::state();
-    ps.decode_graph.hit(cfg_.use_cuda_graphs, "disabled by config", false);
-    const bool l2_on = paths.l2_hints == gpu::L2HintMode::evict_first;
-    ps.l2_hints.hit(l2_on, l2_on ? std::string{} : gpu::l2_hints_off_reason(cfg_.facts), false);
-    if (paths.prefill_gemm == gpu::PrefillGemmPath::pinned_algo) {
-        ps.prefill_gemm_pin.hit(true);
-    } else if (gpu::prefers_pinned_prefill_gemm(cfg_.facts)) {
-        ps.prefill_gemm_pin.hit(false, "heuristic cuBLASLt", false);
-    }
-    ps.sliding_l2_split.hit(false, "whole chunk", false);
     const bool has_s8tc_moe = std::any_of(
         weights_->layers.begin(), weights_->layers.end(), [](const Layer& lw) noexcept {
             return lw.experts.w13_layout == weights::ExpertLayout::s8tc_16x256 ||
                    lw.experts.w2_layout == weights::ExpertLayout::s8tc_16x256;
         });
-    ps.moe_mma.hit(paths.moe_mma == gpu::MoeMmaPath::block_scaled_120a || has_s8tc_moe,
-                   "bf16 dequant MMA", false);
+    init_perf_gates(cfg_.facts, cfg_.profile.precision.paths, cfg_.use_cuda_graphs, has_s8tc_moe,
+                    true);
+    perf::state().sliding_l2_split.hit(false, "whole chunk", false);
 
     cuda::sync_setup(stream_.get());
 }

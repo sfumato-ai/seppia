@@ -3,6 +3,7 @@
 #include "cli/commands.h"
 #include "cli/ppl_eval.h"
 #include "core/math.h"
+#include "core/os.h"
 #include "engine/validate.h"
 #include "seppia/engine.h"
 #include "text/tokenizer.h"
@@ -88,6 +89,7 @@ void bind_ppl_flags(ArgParser& ap, EngineFlags& ef, PplArgs& args) {
     ap.option("--prefill-tail", "N",
               "prefill-conditioned decode mode: prefill prefix then score last N tokens (0 = off)",
               &args.prefill_tail_tokens);
+    ap.exclusive({"--prefill-eval", "--prefill-tail"});
     ap.option("--domains", "SUBSTR", "comma-separated domain substring filter",
               &args.domains_filter);
     ap.flag("--add-bos", "prepend model BOS token to text documents when missing", &args.add_bos);
@@ -95,8 +97,9 @@ void bind_ppl_flags(ArgParser& ap, EngineFlags& ef, PplArgs& args) {
             &args.allow_special);
 }
 
-bool validate_ppl_args(const ArgParser& ap, const Options& opt, const PplArgs& args) {
-    if (opt.model_path.empty() || args.corpus_path.empty()) {
+bool validate_ppl_args(const ArgParser& ap, const Options& opt, const PplArgs& args,
+                       bool gpu_plan) {
+    if (opt.model_path.empty() || (!gpu_plan && args.corpus_path.empty())) {
         std::cerr << ap.usage() << "seppia ppl: error: MODEL and --corpus FILE are required\n";
         return false;
     }
@@ -266,8 +269,8 @@ void emit_ppl_report(const Options& opt, const PplArgs& args, EvalResult& res) {
                 res.elapsed_s, tok_per_s, res.eval_mode.c_str(), res.window, res.stride);
 
     if (args.out_path.empty()) return;
-    bench::write_json(args.out_path,
-                      {{"model", opt.model_path.string()},
+    bench::write_json(os::path_from_utf8(args.out_path),
+                      {{"model", os::path_utf8(opt.model_path)},
                        {"corpus", args.corpus_path},
                        {"mode", res.eval_mode},
                        {"prefill_eval_stride", args.prefill_eval_stride},
@@ -300,12 +303,17 @@ int ppl(int argc, char** argv) {
 
     try {
         Options opt = build_engine_options(ap, ef);
-        if (!validate_ppl_args(ap, opt, args)) return 2;
+        if (!validate_ppl_args(ap, opt, args, ef.gpu_plan)) return 2;
 
-        opt.overrides.drafter = draft::Kind::none;
-        if (!ap.given("--vision")) opt.overrides.vision_mode = gpu::VisionMode::off;
+        opt = ppl_eval::make_ppl_options(opt, ap.given("--vision"), ap.given("--vision-path"));
+        if (ef.gpu_plan) {
+            return run_gpu_plan_dry_run(
+                opt, !args.out_path.empty(),
+                args.out_path.empty() ? std::filesystem::path{} : os::path_from_utf8(args.out_path));
+        }
 
-        const std::vector<ppl_eval::CorpusDoc> docs = ppl_eval::load_corpus(args.corpus_path);
+        const std::vector<ppl_eval::CorpusDoc> docs =
+            ppl_eval::load_corpus(os::path_from_utf8(args.corpus_path));
         const std::vector<std::string> filters = ppl_eval::split_csv(args.domains_filter);
         EvalResult res = evaluate_corpus(opt, args, docs, filters);
         if (res.total_tokens == 0) {

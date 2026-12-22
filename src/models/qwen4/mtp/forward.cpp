@@ -49,7 +49,13 @@ float topk_peak_prob(const float* vals, int k) noexcept {
 template <class Cache, class Key, class Fn>
 void replay_or_emit(Cache& cache, const Key& key, cudaStream_t s, Fn&& emit_body) {
     const auto replay = model::capture_or_replay(cache, key, s, emit_body);
-    if (replay.status == model::GraphReplay::fallback) emit_body();
+    if (replay.status == model::GraphReplay::fallback) {
+        perf::state().note("mtp_graph_fallback",
+                           replay.error ? replay.error : "qwen4::mtp: graph capture failed");
+        emit_body();
+    }
+    model::record_graph_result(perf::state().spec_graph, replay,
+                               "qwen4::mtp: graph capture failed");
 }
 
 }  // namespace

@@ -961,7 +961,10 @@ void Runtime::run_or_replay_step(const StepGraphKey& key,
         emit(c);
     });
     if (res.status == model::GraphReplay::fallback) {
-        metric.record_off(res.error ? res.error : "capture_fallback", true);
+        const char* const reason =
+            res.error ? res.error : "muse_glimmer: step graph capture failed";
+        perf::state().note("decode_graph_fallback", reason);
+        model::record_graph_result(metric, res, reason);
         nn::Ctx c = nn::Ctx::over(state_->decode_scratch.data(),
                                   state_->decode_scratch.capacity_bytes(), s);
         emit(c);

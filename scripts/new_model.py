@@ -421,11 +421,14 @@ def _internal_h(spec: ScaffoldSpec) -> str:
 
 def _family_cpp(spec: ScaffoldSpec) -> str:
     f = spec.family
+    is_moe = "true" if spec.is_moe else "false"
     body = f"""\
         Runtime::Runtime(const RuntimeConfig& cfg, edit::Plan edit_plan)
             : cfg_(cfg), edit_plan_(std::move(edit_plan)), stream_(cuda::OwnedStream::create()) {{
             load_weights();
             init_state();
+            init_perf_gates(cfg_.facts, cfg_.profile.precision.paths, cfg_.use_cuda_graphs, false,
+                            {is_moe});
         }}
 
         void register_family() {{

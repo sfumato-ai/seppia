@@ -353,6 +353,7 @@ static_assert(!std::is_polymorphic_v<SpillStats>);
 struct LiveStats {
     std::string model_id;
     std::string gpu_name;
+    std::string gpu_pci_bus_id;
     int gpu_cc = 0;
     bool gpu_has_sm120a = false;
     int gpu_sms = 0;
@@ -414,6 +415,7 @@ struct Options {
     int max_batch_slots = 0;
     tier::CacheIsolation cache_isolation = tier::CacheIsolation::global;
     int itl_target_ms = 0;
+    int kv_idle_reclaim_ms = 60000;
     bool use_multi_slot_spec = true;
     std::size_t vram_budget_bytes = 0;
     std::optional<std::size_t> vram_reserve_bytes;
@@ -426,6 +428,7 @@ struct Options {
     int kv_pool_floor_tokens = 0;
     gpu::Preset preset = gpu::Preset::auto_pick;
     gpu::Overrides overrides{};
+    std::optional<std::string> layer_policy_spec;
     weights::LayerOverrides weight_overrides{};
     draft::Settings drafter{};
     tier::Settings tier{};

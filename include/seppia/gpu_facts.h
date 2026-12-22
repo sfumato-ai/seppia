@@ -9,6 +9,7 @@ namespace seppia::gpu {
 
 struct Facts {
     std::array<char, 128> name{};
+    std::array<char, 32> pci_bus_id{};
     int cc_major = 0;
     int cc_minor = 0;
     int sms = 0;

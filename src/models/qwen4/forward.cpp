@@ -3307,10 +3307,13 @@ model::GraphCaptureResult Qwen4Runtime::run_step_graph(const StepGraphKey& key, 
                          "qwen4::run_step_graph: staged PLE graph requires ple_active_slot == 0");
         }
         replay = model::capture_or_replay(step_graphs_, key, s, emit_body);
-        if (replay.status == model::GraphReplay::fallback) emit_body();
-        model::record_graph_result(metric, replay);
         const bool fb = (replay.status == model::GraphReplay::fallback);
         const char* const fb_reason = replay.error ? replay.error : "capture_fallback";
+        if (fb) {
+            perf::state().note("decode_graph_fallback", fb_reason);
+            emit_body();
+        }
+        model::record_graph_result(metric, replay);
         if (key.mode == StepKind::solo_drafter_mega) {
             perf::state().record_mega_graph(!fb, fb ? fb_reason : nullptr, fb);
         }

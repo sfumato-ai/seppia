@@ -894,6 +894,7 @@ if(SEPPIA_ENABLE_CUDA)
       src/cli/bench.cpp
       src/cli/bench_suite.cpp
       src/cli/doctor.cpp
+      src/cli/doctor_core.cpp
       src/cli/history.cpp
       src/cli/hud.cpp
       src/cli/main.cpp
@@ -909,6 +910,7 @@ if(SEPPIA_ENABLE_CUDA)
       src/cli/sfumato_ui.cpp
       src/cli/suffix_build.cpp
       src/cli/validate.cpp
+      src/cli/validate_core.cpp
       src/cli/warm.cpp
       src/cli/warmup.cpp
     )
@@ -1216,6 +1218,23 @@ if(SEPPIA_BUILD_TESTS)
     "${PROJECT_SOURCE_DIR}/src/cli/banner.cpp"
     "${PROJECT_SOURCE_DIR}/src/cli/hud.cpp"
   )
+  seppia_add_test(cpu cli_subcommands_contract tests/cpu/cli/subcommands_contract.cpp
+                  seppia_gpu_host seppia_engine_host seppia_serve seppia_models_registry_host
+                  seppia_models_common_host seppia_model_qwen4_host seppia_model_qwen35_host
+                  seppia_model_nemochonk_host seppia_model_deepseek_host seppia_model_inkling2_host
+                  seppia_model_muse_glimmer_host seppia_text nlohmann_json::nlohmann_json)
+  target_sources(test_cli_subcommands_contract PRIVATE
+    "${PROJECT_SOURCE_DIR}/src/cli/args.cpp"
+    "${PROJECT_SOURCE_DIR}/src/cli/serve_args.cpp"
+    "${PROJECT_SOURCE_DIR}/src/cli/models_preset.cpp"
+    "${PROJECT_SOURCE_DIR}/src/cli/sampling_defaults.cpp"
+    "${PROJECT_SOURCE_DIR}/src/cli/ppl_eval.cpp"
+    "${PROJECT_SOURCE_DIR}/src/cli/validate_core.cpp"
+    "${PROJECT_SOURCE_DIR}/src/cli/doctor_core.cpp"
+  )
+  target_compile_definitions(test_cli_subcommands_contract PRIVATE
+    SEPPIA_SOURCE_DIR="${PROJECT_SOURCE_DIR}"
+  )
   target_sources(test_cli_ppl PRIVATE "${PROJECT_SOURCE_DIR}/src/cli/ppl_eval.cpp")
 
   set_tests_properties(text_multiturn_chat_matrix text_tool_matrix PROPERTIES TIMEOUT 180)
@@ -1272,6 +1291,7 @@ if(SEPPIA_BUILD_TESTS)
     models_kv_pool
     fastpath_contracts
     gpu_host_kv_budget_matrix
+    cli_subcommands_contract
     text_tokenizer
     text_tekken
     text_tool_matrix

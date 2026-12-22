@@ -2011,6 +2011,51 @@ void test_elastic_vmm_host_15k_fuzz() {
     SEPPIA_TEST_CHECK(regrow_hits > 0);
 }
 
+void test_issue523_idle_vmm_reclaim_disabled() {
+    SEPPIA_TEST_EQ(engine::resolve_idle_vmm_reclaim_ms(0), engine::k_idle_vmm_reclaim_disabled);
+    SEPPIA_TEST_EQ(engine::resolve_idle_vmm_reclaim_ms(5000), 5000);
+
+    auto run_idle_case = [](int option_ms) -> std::pair<int, int> {
+        HostAndDiskTierStore store(std::size_t{4} << 20, nullptr);
+        StrictVmmMockRuntime rt(/*max_slots=*/2, /*reserved_pages=*/256, /*init_pages=*/32,
+                                /*max_moe_slots=*/64, /*checkpoint_slots=*/0,
+                                models::BranchMode::any_page);
+        engine::LoopHostOps ops{};
+        ops.park_pages = [&](const tier::Entry& entry, std::span<const int32_t> pids,
+                             std::optional<models::SlotRef>, uint64_t prot,
+                             uint64_t& out_id) -> bool {
+            std::vector<std::byte> blob(pids.size() * 32u, std::byte{0x23});
+            auto id = store.park_bytes(entry, blob, prot);
+            if (!id.has_value()) return false;
+            out_id = *id;
+            return true;
+        };
+        engine::LoopConfig lcfg{};
+        lcfg.prefill_chunk_tokens = 256;
+        lcfg.min_park_tokens = 64;
+        lcfg.idle_vmm_reclaim_ms = engine::resolve_idle_vmm_reclaim_ms(option_ms);
+        engine::Loop loop(rt, nullptr, &store, lcfg, std::move(ops));
+
+        const std::vector<int32_t> long_prompt = make_conv_tokens(1024, 523 + option_ms);
+        (void)loop.generate(Prompt{long_prompt, {}}, 2, Sampling{}, {}, {});
+        const int grown_pages = rt.mapped_pages();
+        SEPPIA_TEST_CHECK(grown_pages > 32);
+
+        for (int iter = 0; iter < 30; ++iter) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            if (option_ms > 0 && rt.mapped_pages() == 32) break;
+        }
+        return {grown_pages, rt.mapped_pages()};
+    };
+
+    const auto [grown_off, after_off] = run_idle_case(0);
+    SEPPIA_TEST_EQ(after_off, grown_off);
+
+    const auto [grown_on, after_on] = run_idle_case(5);
+    SEPPIA_TEST_CHECK(grown_on > 32);
+    SEPPIA_TEST_EQ(after_on, 32);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -2028,6 +2073,7 @@ int main(int argc, char** argv) {
             test_three_tier_vram_ram_disk_roundtrip();
             test_randomized_vmm_tier_state_machine_property_suite();
             test_vision_bg_park_and_shrink_protected_id();
+            test_issue523_idle_vmm_reclaim_disabled();
             test_strict_vmm_mock_500step_fuzz();
             test_vmm_concurrent_stats_tsan();
         }

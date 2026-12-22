@@ -2,14 +2,13 @@
 
 #include "cli/args.h"
 #include "cli/commands.h"
+#include "cli/doctor_core.h"
 #include "cli/history.h"
 #include "cli/sfumato_ui.h"
-#include "core/checkpoint.h"
 #include "core/os.h"
 #include "core/parse.h"
 #include "kernels/common/l2.h"
 #include "models/common/qcache.h"
-#include "models/common/registry.h"
 #include "seppia/engine.h"
 #include "seppia/gpu.h"
 
@@ -91,55 +90,6 @@ DoctorCacheEntry scan_cache(std::string key, std::string label, const fs::path& 
     return out;
 }
 
-std::optional<fs::path> find_mmproj(const fs::path& model) {
-    std::error_code ec;
-    const fs::path dir = fs::is_directory(model, ec) ? model : model.parent_path();
-    for (const fs::path& root : {dir, dir.parent_path()}) {
-        if (root.empty()) continue;
-        for (fs::directory_iterator it(root, ec), end; !ec && it != end; it.increment(ec)) {
-            std::error_code f_ec;
-            if (!it->is_regular_file(f_ec)) continue;
-            const std::string name = parse::ascii_lower(os::path_utf8(it->path().filename()));
-            if (name.starts_with("mmproj") && name.ends_with(".gguf")) return it->path();
-        }
-        ec.clear();
-    }
-    return std::nullopt;
-}
-
-bool has_shard_mtp(const fs::path& dir) {
-    std::error_code ec;
-    const fs::path index = dir / "model.safetensors.index.json";
-    if (!fs::is_regular_file(index, ec)) return false;
-    try {
-        const nlohmann::json j = nlohmann::json::parse(os::read_text(index));
-        const auto it = j.find("weight_map");
-        if (it == j.end() || !it->is_object()) return false;
-        for (const auto& [name, shard] : it->items()) {
-            (void)shard;
-            if (name.starts_with("mtp.") || name.starts_with("model.mtp.")) return true;
-        }
-    } catch (...) {
-    }
-    return false;
-}
-
-std::string detect_chat_template(const fs::path& dir) {
-    std::error_code ec;
-    if (fs::is_regular_file(dir / "chat_template.jinja", ec)) return "chat_template.jinja";
-    if (fs::is_regular_file(dir / "tokenizer_config.json", ec)) {
-        try {
-            const auto j = nlohmann::json::parse(os::read_text(dir / "tokenizer_config.json"));
-            if (j.is_object() && j.contains("chat_template") && j["chat_template"].is_string() &&
-                !j["chat_template"].get_ref<const std::string&>().empty()) {
-                return "tokenizer_config.json";
-            }
-        } catch (...) {
-        }
-    }
-    return "builtin";
-}
-
 void probe_gpu_into(DoctorReport& r, int device) {
     r.device = device;
     try {
@@ -173,96 +123,6 @@ void probe_gpu_into(DoctorReport& r, int device) {
     }
 }
 
-DoctorModelReport probe_model_path(const fs::path& path) {
-    DoctorModelReport m{};
-    m.requested = true;
-    m.requested_path = path;
-    std::error_code ec;
-    if (!fs::exists(path, ec)) {
-        m.error = "not found";
-        return m;
-    }
-    m.exists = true;
-    fs::path resolved;
-    try {
-        resolved = checkpoint::resolve_model_path(path);
-    } catch (const std::exception& e) {
-        m.error = e.what();
-        return m;
-    }
-    const fs::path abs_path = fs::absolute(resolved, ec);
-    m.resolved_path = ec ? resolved : abs_path;
-    const bool is_dir = fs::is_directory(resolved, ec);
-    const bool is_ckpt_file = checkpoint::is_checkpoint_file(resolved);
-    if (!is_dir && !is_ckpt_file) {
-        m.error = "expected model directory or checkpoint file (.gguf, .safetensors, .seppia, .basalt)";
-        return m;
-    }
-    bool is_primary_gguf = false;
-    try {
-        is_primary_gguf = static_cast<bool>(checkpoint::open_primary_gguf(resolved));
-    } catch (const std::exception& e) {
-        m.error = e.what();
-        return m;
-    }
-    m.is_gguf = is_primary_gguf;
-    if (!m.is_gguf) {
-        const fs::path meta_dir = is_dir ? resolved : resolved.parent_path();
-        m.has_config = checkpoint::read_optional_meta_text(resolved, "config.json").has_value() ||
-                       checkpoint::read_optional_meta_text(resolved, "params.json").has_value();
-        const bool has_tok_json =
-            checkpoint::read_optional_meta_text(resolved, "tokenizer.json").has_value();
-        const bool has_tekken =
-            checkpoint::read_optional_meta_text(resolved, "tekken.json").has_value();
-        const bool has_tiktoken =
-            checkpoint::read_optional_meta_text(resolved, "tiktoken.model").has_value();
-        m.has_tokenizer = has_tok_json || has_tekken || has_tiktoken;
-        m.tokenizer = has_tok_json ? "tokenizer.json"
-                    : (has_tekken ? "tekken.json" : (has_tiktoken ? "tiktoken.model" : "missing"));
-        m.chat_template = detect_chat_template(meta_dir);
-        const bool mtp_sidecar = fs::is_regular_file(meta_dir / "mtp.safetensors", ec);
-        const bool mtp_inline = !mtp_sidecar && has_shard_mtp(meta_dir);
-        m.has_mtp = mtp_sidecar || mtp_inline;
-        m.mtp = mtp_sidecar ? "mtp.safetensors" : (mtp_inline ? "native" : "none");
-        if (!m.has_config) {
-            m.error = "missing config.json / params.json";
-        } else if (!m.has_tokenizer) {
-            m.error = "missing tokenizer.json / tekken.json / tiktoken.model";
-        }
-    }
-    if (m.error.empty()) {
-        try {
-            const models::DetectedModel det = models::detect_model(resolved);
-            const models::Family* fam = models::find_family(det.family);
-            m.family = fam != nullptr ? std::string(fam->name) : det.arch_name;
-            if (!m.has_mtp) {
-                if (det.config.has_mtp || det.config.num_nextn_predict_layers > 0) {
-                    m.has_mtp = true;
-                    m.mtp = "native";
-                } else if (auto sidecar = models::discover_sidecar_drafter(det.family, resolved);
-                           sidecar.has_value()) {
-                    m.has_mtp = true;
-                    m.mtp = os::path_utf8(sidecar->filename());
-                }
-            }
-            m.ok = true;
-        } catch (const std::exception& e) {
-            m.error = e.what();
-        }
-    }
-    const auto find_sidecar = [&](auto fn) -> fs::path {
-        if (auto p = fn(resolved)) return *p;
-        if (resolved != path) {
-            if (auto p = fn(path)) return *p;
-        }
-        return {};
-    };
-    m.dflash2_path = find_sidecar(find_dflash2);
-    m.mmproj_path = find_sidecar(find_mmproj);
-    m.ple_env = os::env_var("SEPPIA_PLE_PATH");
-    return m;
-}
-
 DoctorHistoryReport probe_history() {
     DoctorHistoryReport h{};
     std::error_code ec;
@@ -291,10 +151,18 @@ DoctorReport collect_doctor_report(int device, const fs::path& model_path) {
     probe_gpu_into(r, device);
     r.ram_total_bytes = os::ram_total_bytes();
     r.ram_avail_bytes = os::ram_available_bytes();
-    if (!model_path.empty()) r.model = probe_model_path(model_path);
-    r.caches.push_back(scan_cache("kv_disk", "kv disk", default_kv_disk_dir(), ".kv"));
+    if (!model_path.empty()) r.model = probe_doctor_model(model_path);
+    fs::path kv_dir;
+    try {
+        kv_dir = default_kv_disk_dir();
+    } catch (...) {
+    }
+    r.caches.push_back(scan_cache("kv_disk", "kv disk", kv_dir, ".kv"));
     r.caches.push_back(scan_cache("qcache", "qcache", qcache::default_dir(), ".qcache"));
-    r.caches.push_back(scan_cache("suffix", "suffix", os::home_dir() / ".cache" / "seppia", ".bin"));
+    const fs::path home = os::home_dir();
+    r.caches.push_back(
+        scan_cache("suffix", "suffix", home.empty() ? fs::path{} : (home / ".cache" / "seppia"),
+                   ".bin"));
     r.history = probe_history();
     return r;
 }

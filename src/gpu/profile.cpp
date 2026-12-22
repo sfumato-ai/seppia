@@ -259,27 +259,9 @@ Profile pick(const Facts& facts, Preset preset, const Overrides& overrides, cons
         p = build_preset(facts, preset, sup, model);
     }
 
-    if (overrides.dense) {
-        if (!is_supported(*overrides.dense, facts)) {
-            throw std::invalid_argument("gpu::pick: unsupported dense format '" +
-                                        std::string(weights::name_of(*overrides.dense)) + "'");
-        }
-        p.precision.dense = *overrides.dense;
-    }
-    if (overrides.kv) {
-        if (!is_supported(*overrides.kv, facts)) {
-            throw std::invalid_argument("gpu::pick: unsupported KV format '" +
-                                        std::string(kv::name_of(*overrides.kv)) + "'");
-        }
-        p.precision.kv = *overrides.kv;
-    }
-    if (overrides.vision) {
-        if (!is_supported(*overrides.vision, facts)) {
-            throw std::invalid_argument("gpu::pick: unsupported vision format '" +
-                                        std::string(name_of(*overrides.vision)) + "'");
-        }
-        p.precision.vision = *overrides.vision;
-    }
+    if (overrides.dense) p.precision.dense = *overrides.dense;
+    if (overrides.kv) p.precision.kv = *overrides.kv;
+    if (overrides.vision) p.precision.vision = *overrides.vision;
     if (overrides.exl3_dense) {
         p.precision.exl3_dense = *overrides.exl3_dense;
     }
@@ -315,6 +297,21 @@ Profile pick(const Facts& facts, Preset preset, const Overrides& overrides, cons
     if (po.l2_hints) p.precision.paths.l2_hints = *po.l2_hints;
     if (po.pdl) p.precision.paths.pdl = *po.pdl;
 
+    if (!is_supported(p.precision.dense, facts)) {
+        throw std::invalid_argument("gpu::pick: unsupported dense format '" +
+                                    std::string(weights::name_of(p.precision.dense)) +
+                                    "' on sm_" + std::to_string(facts.cc()));
+    }
+    if (!is_supported(p.precision.kv, facts)) {
+        throw std::invalid_argument("gpu::pick: unsupported KV format '" +
+                                    std::string(kv::name_of(p.precision.kv)) +
+                                    "' on sm_" + std::to_string(facts.cc()));
+    }
+    if (!is_supported(p.precision.vision, facts)) {
+        throw std::invalid_argument("gpu::pick: unsupported vision format '" +
+                                    std::string(name_of(p.precision.vision)) +
+                                    "' on sm_" + std::to_string(facts.cc()));
+    }
     if (p.precision.paths.l2_hints == L2HintMode::evict_first && !facts.has_l2_evict_first) {
         throw std::invalid_argument("gpu::pick: l2_hints=evict_first is unsupported (" +
                                     l2_hints_off_reason(facts) + ")");

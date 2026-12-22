@@ -16,14 +16,30 @@
 
 namespace seppia {
 
+inline constexpr std::size_t k_max_vram_budget_bytes = std::size_t{1024} << 30;
+inline constexpr std::size_t k_max_ram_budget_bytes = std::size_t{16384} << 30;
+inline constexpr std::size_t k_max_disk_budget_bytes = std::size_t{65536} << 30;
+
 struct ResolvedOptions {
     Options options{};
     gpu::Profile profile{};
     weights::Policy weight_policy{};
 };
 
+struct PathWithScale {
+    std::filesystem::path path;
+    float scale = 1.0f;
+    bool has_scale = false;
+};
+
+bool is_off_token(std::string_view spec);
+std::filesystem::path default_kv_disk_dir();
+PathWithScale parse_scale_suffix(std::string_view key, std::string_view raw,
+                                 bool require_scale = false);
+
 gpu::CtxLimit parse_ctx_limit(std::string_view spec);
 void parse_host_budget(std::string_view spec, tier::Settings& tier);
+std::size_t parse_disk_budget(std::string_view key, std::string_view spec);
 std::optional<int> parse_checkpoint_slots(std::string_view key, std::string_view spec);
 std::size_t parse_vram_budget(std::string_view key, std::string_view spec);
 std::size_t parse_vram_reserve(std::string_view key, std::string_view spec);
@@ -45,6 +61,8 @@ Options options_from_env(Options base = {});
 void validate_options(const Options& options);
 ResolvedOptions resolve_options(const Options& options, const gpu::Facts& facts,
                                 const ModelConfig& model = {});
+weights::Policy resolve_weight_policy(const Options& options, weights::DenseFormat base_dense,
+                                      bool is_embed_host, const ModelConfig& model = {});
 std::optional<std::filesystem::path> discover_drafter_path(const ResolvedOptions& resolved,
                                                            const models::DetectedModel& detected,
                                                            bool has_drafter,

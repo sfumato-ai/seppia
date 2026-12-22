@@ -68,6 +68,7 @@ Shared by `serve`, `bench`, `ppl`, `validate`, `warmup`, and `plan`. Flags marke
 | `--checkpoint-slots auto\|N` *(advanced)* | `SEPPIA_CHECKPOINT_SLOTS` | `auto` | Maximum recurrent checkpoints in VRAM per engine. `0` disables snapshots. `1..32` requests up to that many even with a single batch slot. |
 | `--cache-isolation {global,tenant,off}` | `SEPPIA_CACHE_ISOLATION` | `global` | KV prefix cache isolation mode |
 | `--itl-target-ms N` *(advanced)* | `SEPPIA_ITL_TARGET_MS` | `0` (auto 100ms) | Target inter-token latency in ms for chunked prefill (`0` = auto 100ms) |
+| `--kv-idle-reclaim-ms MS` *(advanced)* | `SEPPIA_KV_IDLE_RECLAIM_MS` | `60000` | Idle delay in ms before elastic VMM KV shrink (`0` disables automatic idle shrink; must be `>= 0`) |
 | `--ple-path PATH`, `--ple PATH` *(advanced)* | `SEPPIA_PLE_PATH` | Auto-discovered | External Qwen4 Per-Layer Embedding (PLE) n-gram table checkpoint path (`--ple` aliases `--ple-path`) |
 | `--ple-io {auto,direct,mmap,ram}` *(advanced)* | `SEPPIA_PLE_IO` | `auto` | Qwen4 PLE n-gram table I/O mode (`auto` prefers pinned UVA RAM -> `mmap` -> `direct`; `direct` forces batched async `O_DIRECT` SSD streaming; `mmap` uses OS page cache; `ram` pins in host RAM via UVA) |
 | `--ple-cache auto\|off\|SIZE` *(advanced)* | `SEPPIA_PLE_CACHE` | `auto` | Bounded direct-mapped host-RAM cache for `io=direct` SSD-streamed PLE tables (`auto` sizes up to `min(spare/4, 2 GiB, table/4)`, `off`/`none`/`0` disables, bare integer is MiB, or specify a unit like `512mb`/`1gb`) |
@@ -81,7 +82,7 @@ Shared by `serve`, `bench`, `ppl`, `validate`, `warmup`, and `plan`. Flags marke
 | `--qcache-dir DIR` *(advanced)* | `SEPPIA_QCACHE_DIR` | `~/.cache/seppia/qcache` | Directory for the on-disk quantized dense weight cache (`.qcache`) |
 | `--qcache [on\|off]`, `--no-qcache` *(advanced)* | `SEPPIA_QCACHE`, `SEPPIA_NO_QCACHE` | `on` | On-disk quantized dense weight cache (`--qcache on` overrides `SEPPIA_NO_QCACHE=1`) |
 | `--cuda-graphs [on\|off]`, `--no-cuda-graphs` *(advanced)* | `SEPPIA_CUDA_GRAPHS` | `on` | CUDA Graph capture and replay (`--cuda-graphs on` overrides `SEPPIA_CUDA_GRAPHS=0`) |
-| `--strict-fastpath [on\|off]`, `--no-strict-fastpath` *(advanced)* | `SEPPIA_STRICT_FASTPATH` | `off` | Fail on any `[seppia:perf:warn]` fast-path drop or fallback (`on/off/1/0/true/false`; bare `--strict-fastpath` sets `on`; `--no-strict-fastpath` aliases `off`) |
+| `--strict-fastpath [on\|off]`, `--no-strict-fastpath` *(advanced)* | `SEPPIA_STRICT_FASTPATH` | `off` | Fail the request if any `[seppia:perf:warn]` fast-path drop or runtime fallback fires (`on/off/1/0/true/false`; bare `--strict-fastpath` sets `on`; `--no-strict-fastpath` aliases `off`; intentional planner info notes like `auto_embed_host` and boot-only `spill_mode_gpu_fallback` never trigger) |
 
 ### `--quant` Components & Allowed Formats
 
@@ -105,6 +106,14 @@ The startup log reports the fitted count as `ckpt`. Model capacity, KV growth, a
 
 ```bash
 seppia serve "$MODEL" --max-batch 1 --checkpoint-slots 4 --cache-isolation tenant
+```
+
+### `--kv-idle-reclaim-ms` Example
+
+Disable automatic idle elastic-VMM KV shrink when keeping expanded long-context KV pages warm between turns (default is `5000` ms; set to `0` to disable automatic idle shrink, or a positive integer delay in milliseconds):
+
+```bash
+seppia serve "$MODEL" --kv-grow on --kv-idle-reclaim-ms 0
 ```
 
 ### `--layer-policy` Syntax
@@ -187,12 +196,12 @@ When `--profile auto` (the default) is active, `seppia` detects RTX 3090 (`sm_86
 
 | Profile | `dense` | `kv` | `ctx` | `prefill_chunk` | `drafter` | `embed_host` | `vision` | Notable Kernel Paths |
 |---|---|---|---|---:|---|---|---|---|
-| `3090` | `int8` | `k8v4` *(Inkling2)* / `int8` *(Qwen4)* | `auto` (`<= 512K`) | `2048` | `dspark` | `on` | `off` | `moe_down_nvfp4=split_k`, `moe_down_mxfp8=fused_persistent`, `prefill_gemm=heuristic`, `sliding_prefill=whole_chunk` |
-| `4090` | `int8` | `k8v4` *(Inkling2)* / `int8` *(Qwen4)* | `auto` (`<= 512K`) | `2048` | `dspark` | `on` | `off` | `moe_down_nvfp4=split_k`, `moe_down_mxfp8=split_k`, `prefill_gemm=pinned_algo`, `sliding_prefill=split_1024_l2` |
-| `5090` | `fp8` | `fp8` | `262144` | `4096` | `dspark` | `off` | `on` | `moe_down_*=fused_persistent`, `moe_mma=block_scaled_120a` (on `sm_120a`), `pdl=on`, `sliding_prefill=split_1024_l2` |
-| `auto` (`>= 30 GiB`) | `fp8` *(or `bf16`)* | `fp8` *(or `int8`)* | `65536` | `2048` on `30–47 GiB` / `4096` on `>= 48 GiB` | `dspark` | `off` | `on` | Auto-selected from GPU `Facts` (`has_fp8`, `has_clusters`, `has_pdl`, `l2_bytes`) |
-| `auto` (`< 30 GiB`) | `int8` | `k8v4` *(Inkling2)* / `int8` *(Qwen4)* | `auto` (`<= 512K`) | `2048` | `dspark` | `on` | `off` | Auto-selected from GPU `Facts` |
-| `none` | `bf16` | `fp8` *(or `int8`)* | `65536` | `2048` | `none` | `off` | `on` | Unoptimized baseline (`gates_router=non_coop`, `l2_hints` if supported) |
+| `3090` | `int8` | `k8v4` *(Inkling2)* / `int8` *(Qwen4)* | `auto` (`<= 512K`) | `2048` *(4096 for HC models)* | `dspark` | `on` | `resident` | `moe_down_nvfp4=split_k`, `moe_down_mxfp8=fused_persistent`, `prefill_gemm=heuristic`, `sliding_prefill=whole_chunk` |
+| `4090` | `int8` | `k8v4` *(Inkling2)* / `int8` *(Qwen4)* | `auto` (`<= 512K`) | `2048` *(4096 for HC models)* | `dspark` | `on` | `resident` | `moe_down_nvfp4=split_k`, `moe_down_mxfp8=split_k`, `prefill_gemm=pinned_algo`, `sliding_prefill=split_1024_l2` |
+| `5090` | `fp8` | `fp8` | `auto` (`<= 512K`) | `8192` | `dspark` | `off` | `resident` | `moe_down_*=fused_persistent`, `moe_mma=block_scaled_120a` (on `sm_120a`), `pdl=on`, `sliding_prefill=split_1024_l2` |
+| `auto` (`>= 30 GiB`) | `fp8` *(or `bf16`)* | `fp8` *(or `int8`)* | `auto` (`<= 512K` / `524K` on `>= 64 GiB`) | `2048` (`30–47 GiB`) / `4096` (`>= 48 GiB`) / `8192` (`sm_120+`) | `dspark` | `off` | `resident` | Auto-selected from GPU `Facts` (`has_fp8`, `has_clusters`, `has_pdl`, `l2_bytes`) |
+| `auto` (`< 30 GiB`) | `int8` *(or `fp8` on `sm_120+`)* | `k8v4` *(Inkling2)* / `int8` *(Qwen4)* | `auto` (`<= 512K`) | `2048` *(4096 for HC models)* | `dspark` | `on` | `resident` | Auto-selected from GPU `Facts` |
+| `none` | `bf16` | `fp8` *(or `int8`)* | `65536` | `2048` | `none` | `off` | `resident` | Unoptimized baseline (`gates_router=non_coop`, `l2_hints` if supported) |
 
 > **Per-model KV support:** `k8v4`, `int4`, `fp4`, `tq4`, and `tq3` are Inkling-2-Mini only. Qwen4, Qwen3.6, NemoChonk, and Muse-Glimmer-1.5-30B support `bf16`, `fp8`, `int8`, `seal4`, `seal42`, `seal3`, and `seal2` (defaulting to `int8` on `3090`/`4090` for Qwen4/NemoChonk, or `fp8` on `sm_89+` / `int8` on `sm_86` for Muse-Glimmer-1.5-30B when `--quant kv=...` is omitted).
 
@@ -498,8 +507,9 @@ All CLI flags take precedence over environment variables. Engine environment var
 | `SEPPIA_KV_DISK_BUDGET` | `--kv-disk-budget` | `16gb` *(when disk enabled)* | NVMe KV parking byte budget (`SIZE`, `> 0`) |
 | `SEPPIA_MIN_PARK_TOKENS` | `--min-park-tokens` | `256` | Minimum prompt tokens eligible for KV parking (`>= 0`) |
 | `SEPPIA_CUDA_GRAPHS` | `--cuda-graphs` | `1` (on) | Boolean; enable (`1`) or disable (`0`) CUDA Graph capture/replay |
-| `SEPPIA_STRICT_FASTPATH` | `--strict-fastpath` | `0` (off) | Boolean; fail on any `[seppia:perf:warn]` fast-path drop or fallback (`1` enables, `0` disables) |
+| `SEPPIA_STRICT_FASTPATH` | `--strict-fastpath` | `0` (off) | Boolean; fail requests on any `[seppia:perf:warn]` fast-path drop or runtime fallback |
 | `SEPPIA_KV_GROW` | `--kv-grow` | `1` (on) | Boolean; enable (`1`) or disable (`0`) elastic CUDA VMM KV cache growth |
+| `SEPPIA_KV_IDLE_RECLAIM_MS` | `--kv-idle-reclaim-ms` | `60000` | Idle delay in ms before elastic VMM KV shrink (`0` disables automatic idle shrink) |
 | `SEPPIA_PROMPT_SKIP` | `--prompt-skip` | `1` (on) | Boolean; enable (`1`) or disable (`0`) prefill tail-only prompt skip |
 | `SEPPIA_MULTI_SLOT_SPEC` | `--multi-slot-spec` | `1` (on) | Boolean; enable (`1`) or disable (`0`) multi-slot speculative decoding |
 | `SEPPIA_MAX_BATCH` | `--max-batch` | `auto` | Maximum concurrent batch slots (`auto` or `1..64`) |

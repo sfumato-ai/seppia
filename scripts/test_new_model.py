@@ -117,6 +117,8 @@ def assert_template_invariants(
     assert "const float* decode_logits(int32_t token_id, int pos_tokens) override;" in internal_h
     load_cpp = (fam_dir / "load.cpp").read_text(encoding="utf-8")
     assert '#include "models/common/stage.h"' in load_cpp, f"{family}: load.cpp must include shared stage.h"
+    family_cpp = (fam_dir / f"{family}.cpp").read_text(encoding="utf-8")
+    assert "init_perf_gates(" in family_cpp, f"{family}: {family}.cpp must call init_perf_gates()"
     state_cpp = (fam_dir / "state.cpp").read_text(encoding="utf-8")
     assert "slot_caps().max_neural_slots" in state_cpp, f"{family}: batch_spec must query dynamic slot_caps"
     prompt_cpp = (fam_dir / "prompt.cpp").read_text(encoding="utf-8")

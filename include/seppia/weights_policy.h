@@ -38,6 +38,7 @@ struct Policy {
     bool operator==(const Policy&) const = default;
 };
 
+void validate_overrides_syntax(std::string_view spec);
 LayerOverrides parse_overrides(std::string_view spec,
                                const ModelConfig& cfg = ModelConfig::inkling2_mini());
 

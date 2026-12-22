@@ -128,6 +128,13 @@ NemochonkRuntime::NemochonkRuntime(const RuntimeConfig& cfg, edit::Plan edit_pla
     if (weights_->spill_moe != nullptr) {
         weights_->spill_moe->set_reservoir(&state_->kv_reservoir);
     }
+
+    const bool has_s8tc_moe = std::any_of(
+        weights_->layers.begin(), weights_->layers.end(), [](const LayerWeights& lw) noexcept {
+            return lw.moe.experts.w13_layout == weights::ExpertLayout::s8tc_16x256 ||
+                   lw.moe.experts.w2_layout == weights::ExpertLayout::s8tc_16x256;
+        });
+    init_perf_gates(cfg_.facts, cfg_.profile.precision.paths, graphs_enabled_, has_s8tc_moe, true);
 }
 
 NemochonkRuntime::~NemochonkRuntime() noexcept {

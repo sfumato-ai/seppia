@@ -5,6 +5,8 @@
 #include "image/image.h"
 #include "models/common/registry.h"
 
+#include <nlohmann/json.hpp>
+
 #include <algorithm>
 #include <array>
 #include <cstdint>
@@ -299,10 +301,107 @@ void apply_zdr(Options& opts) {
     opts.tier.host_budget_bytes = 0;
     opts.tier.disk_dir.reset();
     opts.tier.disk_budget_bytes.reset();
+    opts.checkpoint_slots = 0;
     opts.cache_isolation = tier::CacheIsolation::off;
 }
 
+serve::ModelSpec parse_model_cli_spec(std::string_view raw, const ArgParser& ap,
+                                      const ServeFlags& f, const Options& base_opts) {
+    const std::size_t eq = raw.find('=');
+    if (eq == std::string_view::npos || eq == 0 || eq + 1 >= raw.size()) {
+        throw std::invalid_argument("--model expects ID=PATH[:cards=0]");
+    }
+    serve::ModelSpec spec;
+    spec.id = std::string(parse::trim_ascii(raw.substr(0, eq)));
+    std::string_view rest = parse::trim_ascii(raw.substr(eq + 1));
+    spec.engine_options = base_opts;
+    spec.device_indices = {base_opts.device_index};
+    spec.max_model_len = f.max_model_len;
+
+    const std::size_t cards_pos = rest.rfind(":cards=");
+    if (cards_pos != std::string_view::npos) {
+        const std::string_view cards_sv = rest.substr(cards_pos + 7);
+        rest = rest.substr(0, cards_pos);
+        spec.device_indices.clear();
+        for (const std::string_view item : parse::split(cards_sv, ',')) {
+            const int card = parse::number<int>("--model", raw, parse::trim_ascii(item));
+            if (card < 0) throw std::invalid_argument("--model :cards index must be non-negative");
+            spec.device_indices.push_back(card);
+        }
+    }
+    if (rest.empty()) throw std::invalid_argument("--model path must not be empty");
+    spec.engine_options.model_path = os::path_from_utf8(rest);
+    if (!spec.device_indices.empty()) spec.engine_options.device_index = spec.device_indices[0];
+    spec.sampling_defaults = resolve_sampling(ap, f, spec.engine_options).values;
+    return spec;
+}
+
+std::vector<serve::ModelSpec> load_models_config_file(const std::string& path_str,
+                                                      const ArgParser& ap, const ServeFlags& f,
+                                                      const Options& base_opts) {
+    const std::string content = os::read_text(os::path_from_utf8(path_str));
+    const auto doc = nlohmann::json::parse(content);
+    const nlohmann::json& arr = doc.is_object() && doc.contains("models") ? doc.at("models") : doc;
+    if (!arr.is_array() || arr.empty()) {
+        throw std::invalid_argument("--models-config must be a non-empty JSON array or {models:[...]}");
+    }
+    std::vector<serve::ModelSpec> specs;
+    for (const auto& entry : arr) {
+        if (!entry.is_object()) throw std::invalid_argument("--models-config entry must be an object");
+        serve::ModelSpec spec;
+        spec.id = entry.at("id").get<std::string>();
+        spec.engine_options = base_opts;
+        spec.engine_options.model_path = os::path_from_utf8(entry.at("path").get<std::string>());
+        spec.max_model_len = entry.value("max_model_len", f.max_model_len);
+        spec.device_indices = {base_opts.device_index};
+        if (entry.contains("cards") && entry.at("cards").is_array()) {
+            spec.device_indices.clear();
+            for (const auto& d : entry.at("cards")) spec.device_indices.push_back(d.get<int>());
+        } else if (entry.contains("device")) {
+            spec.device_indices = {entry.at("device").get<int>()};
+        }
+        if (!spec.device_indices.empty()) spec.engine_options.device_index = spec.device_indices[0];
+        spec.sampling_defaults = resolve_sampling(ap, f, spec.engine_options).values;
+        specs.push_back(std::move(spec));
+    }
+    return specs;
+}
+
+HudTarget select_hud_target(std::span<const serve::ModelSnapshot> snaps,
+                            std::string_view fallback_id, int fallback_device) {
+    const serve::ModelSnapshot* best = nullptr;
+    for (const serve::ModelSnapshot& s : snaps) {
+        if (s.state != serve::ModelState::ready) continue;
+        if (best == nullptr || s.active_leases > best->active_leases ||
+            (s.active_leases == best->active_leases && s.id == fallback_id)) {
+            best = &s;
+        }
+    }
+    if (best == nullptr) {
+        for (const serve::ModelSnapshot& s : snaps) {
+            if (s.id == fallback_id) {
+                best = &s;
+                break;
+            }
+        }
+    }
+    if (best == nullptr && !snaps.empty()) best = &snaps.front();
+
+    HudTarget target{};
+    target.model_id = best != nullptr ? best->id : std::string(fallback_id);
+    target.device_index =
+        (best != nullptr && !best->device_indices.empty()) ? best->device_indices[0] : fallback_device;
+    if (best != nullptr && best->live.has_value()) target.live = best->live;
+    return target;
+}
+
 namespace {
+
+bool is_zdr_overridden_preset_token(std::string_view tok) noexcept {
+    const std::string_view name = tok.substr(0, tok.find('='));
+    return name == "--kv-disk" || name == "--kv-disk-budget" || name == "--kv-host-budget" ||
+           name == "--checkpoint-slots" || name == "--cache-isolation";
+}
 
 serve::ModelSpec build_preset_spec(const PresetModel& pm, const std::vector<std::string>& cli_tokens,
                                    const ArgParser& cli, bool zdr) {
@@ -310,8 +409,18 @@ serve::ModelSpec build_preset_spec(const PresetModel& pm, const std::vector<std:
     ArgParser sap("seppia serve", "per-model preset");
     add_flags(sap, sf);
     std::vector<std::string> args{"seppia serve", pm.model};
-    args.insert(args.end(), pm.tokens.begin(), pm.tokens.end());
-    args.insert(args.end(), cli_tokens.begin(), cli_tokens.end());
+    for (const std::string& tok : pm.tokens) {
+        if (zdr && is_zdr_overridden_preset_token(tok)) continue;
+        args.push_back(tok);
+    }
+    for (std::size_t i = 0; i < cli_tokens.size(); ++i) {
+        const std::string_view tok = cli_tokens[i];
+        if (tok.substr(0, tok.find('=')) == "--models-preset") {
+            if (tok.find('=') == std::string_view::npos) ++i;
+            continue;
+        }
+        args.push_back(cli_tokens[i]);
+    }
     std::vector<char*> argv;
     argv.reserve(args.size());
     for (std::string& a : args) argv.push_back(a.data());

@@ -5,6 +5,7 @@
 #include "core/memory.h"
 #include "core/stream.h"
 #include "kernels/attn/mla.h"
+#include "models/common/graph.h"
 #include "models/common/host_table.h"
 #include "models/common/pruned_head.h"
 #include "models/deepseek/arch.h"
@@ -31,18 +32,24 @@ struct GraphCache {
     void clear() noexcept { entries.clear(); }
 
     template <class Fn>
-    bool replay_or_capture(uint64_t key, Stream stream, Fn&& body) {
+    model::GraphCaptureResult replay_or_capture(uint64_t key, Stream stream, Fn&& body) {
         auto it = entries.find(key);
         if (it != entries.end() && it->second.is_ready()) {
             it->second.launch(stream);
-            return true;
+            return {model::GraphReplay::hit, nullptr};
         }
-        cuda::Graph g;
-        g.capture(stream, std::forward<Fn>(body));
-        g.instantiate(stream);
-        g.launch(stream);
-        entries[key] = std::move(g);
-        return true;
+        try {
+            cuda::Graph g;
+            g.capture(stream, std::forward<Fn>(body));
+            g.instantiate(stream);
+            g.launch(stream);
+            entries[key] = std::move(g);
+            return {model::GraphReplay::captured, nullptr};
+        } catch (const std::exception& e) {
+            if (!model::detail::is_capture_exception(e)) throw;
+            (void)cudaGetLastError();
+            return {model::GraphReplay::fallback, "capture_failed"};
+        }
     }
 };
 

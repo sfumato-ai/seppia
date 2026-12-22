@@ -198,4 +198,16 @@ std::vector<EvalSpan> plan_spans(std::size_t seq_tokens, std::size_t eval_start,
     return spans;
 }
 
+Options make_ppl_options(const Options& base, bool vision_flag_given,
+                         bool vision_path_flag_given) {
+    Options opt = base;
+    opt.overrides.drafter = draft::Kind::none;
+    opt.drafter.weights_path.reset();
+    opt.drafter.suffix_corpus_path.reset();
+    if (!vision_flag_given && !vision_path_flag_given && !opt.vision_path.has_value()) {
+        opt.overrides.vision_mode = gpu::VisionMode::off;
+    }
+    return opt;
+}
+
 }  // namespace seppia::cli::ppl_eval

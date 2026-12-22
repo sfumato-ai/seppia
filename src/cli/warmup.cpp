@@ -78,7 +78,9 @@ int warmup(int argc, char** argv) {
     }
 
     try {
-        warm::Plan plan = f.messages.empty() ? warm::preset(f.preset) : warm::load(f.messages);
+        if (f.engine.gpu_plan) return run_gpu_plan_dry_run(opt, false);
+        warm::Plan plan =
+            f.messages.empty() ? warm::preset(f.preset) : warm::load(os::path_from_utf8(f.messages));
         if (ap.given("--effort")) plan.effort = f.effort;
         const text::ChatFormat fmt = models::load_chat_format(opt.model_path);
         const std::vector<int32_t> ids = warm::prefix(fmt, plan);

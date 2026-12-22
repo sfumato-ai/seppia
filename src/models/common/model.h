@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/dma_batch.h"
+#include "core/perf.h"
 #include "models/common/batch.h"
 #include "seppia/draft.h"
 #include "seppia/edit.h"
@@ -155,6 +156,25 @@ constexpr FinishReason finish_reason_of(bool cancel, bool stop, bool len,
          : ctx    ? FinishReason::ctx_limit
          : cancel ? FinishReason::cancelled
                   : FinishReason::ctx_limit;
+}
+
+inline void init_perf_gates(const gpu::Facts& facts, const gpu::Paths& paths, bool graphs_enabled,
+                            bool has_s8tc_moe, bool is_moe = true) {
+    auto& ps = perf::state();
+    ps.decode_graph.hit(graphs_enabled, "disabled by config", false);
+    const bool l2_on = paths.l2_hints == gpu::L2HintMode::evict_first;
+    ps.l2_hints.hit(l2_on, l2_on ? std::string{} : gpu::l2_hints_off_reason(facts), false);
+    if (paths.prefill_gemm == gpu::PrefillGemmPath::pinned_algo) {
+        ps.prefill_gemm_pin.hit(true);
+    } else if (gpu::prefers_pinned_prefill_gemm(facts)) {
+        ps.prefill_gemm_pin.hit(false, "heuristic cuBLASLt", false);
+    }
+    if (is_moe) {
+        ps.moe_mma.hit(paths.moe_mma == gpu::MoeMmaPath::block_scaled_120a || has_s8tc_moe,
+                       "bf16 dequant MMA", false);
+    } else {
+        ps.moe_mma.hit(false, "dense model", false);
+    }
 }
 
 class ModelRuntime {

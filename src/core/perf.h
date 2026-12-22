@@ -104,10 +104,16 @@ struct GraphStats : Gate {
 
 inline constexpr std::size_t k_max_perf_note_tags = 64;
 
+enum class NoteSeverity : uint8_t {
+    info,
+    warn,
+};
+
 struct NoteEntry {
     std::string tag;
     std::size_t count = 0;
     std::string reason;
+    NoteSeverity severity = NoteSeverity::warn;
     bool persist = false;
     bool already_counted = false;
 };
@@ -115,6 +121,7 @@ struct NoteEntry {
 class RequestScope;
 
 struct EnginePerf {
+    std::atomic<bool> strict_fastpath{false};
     GraphStats decode_graph;
     GraphStats spec_graph;
     GraphStats mega_graph;
@@ -127,11 +134,17 @@ struct EnginePerf {
     Gate moe_mma;
     mutable std::mutex fallback_mu;
     std::unordered_map<std::string, uint64_t> fallback_counts;
+    std::unordered_map<std::string, NoteEntry> engine_notes;
     std::vector<NoteEntry> pending_worker_notes;
     int dropped_worker_notes = 0;
 
     void record_fallback(std::string_view tag, uint64_t delta = 1);
-    void record_worker_note(const char* tag, const char* reason);
+    void note_engine(const char* tag, const char* reason,
+                     NoteSeverity severity = NoteSeverity::warn);
+    std::size_t engine_note_count(std::string_view tag) const;
+    std::vector<NoteEntry> snapshot_engine_notes() const;
+    void record_worker_note(const char* tag, const char* reason,
+                            NoteSeverity severity = NoteSeverity::warn);
     void drain_worker_notes(RequestScope& dst);
     std::vector<std::pair<std::string, uint64_t>> snapshot_fallbacks() const;
 };
@@ -166,7 +179,7 @@ class RequestScope {
     static RequestScope* current() noexcept;
 
     void record_note(const char* tag, const char* reason, std::size_t delta = 1,
-                     bool already_counted = false);
+                     bool already_counted = false, NoteSeverity severity = NoteSeverity::warn);
 
     EnginePerf* engine_perf = nullptr;
     bool forward_notes_to_engine = false;
@@ -198,8 +211,6 @@ using Sink = std::function<void(const struct Summary&)>;
 
 void set_sink(Sink sink);
 void set_console_echo(bool enabled);
-void set_strict_fastpath(bool enabled) noexcept;
-bool strict_fastpath() noexcept;
 
 struct Summary {
     std::string_view kv_format = "unknown";
@@ -253,13 +264,14 @@ struct State {
         record_batch_tree(active, off_reason ? std::string_view(off_reason) : std::string_view{},
                           is_warn);
     }
-    void note(const char* tag, const char* reason);
-    void note_engine(const char* tag, const char* reason);
+    void note(const char* tag, const char* reason, NoteSeverity severity = NoteSeverity::warn);
+    void note_engine(const char* tag, const char* reason,
+                     NoteSeverity severity = NoteSeverity::warn);
     std::size_t engine_note_count(std::string_view tag) const;
     std::vector<std::pair<std::string, uint64_t>> snapshot_notes() const;
     std::string format_summary(const Summary& summary) const;
     std::string format_warnings() const;
-    void emit(const Summary& summary) const;
+    void emit(const Summary& summary, bool strict_fastpath = false) const;
 };
 
 State& state();

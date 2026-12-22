@@ -7,6 +7,7 @@
 
 #include <filesystem>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -47,13 +48,26 @@ struct ResolvedSampling {
     bool cli = false;
 };
 
+struct HudTarget {
+    std::string model_id;
+    int device_index = 0;
+    std::optional<LiveStats> live;
+};
+
 PresetFile parse_preset_ini(std::string_view text);
 PresetFile load_preset_file(const std::filesystem::path& path);
 PresetPlan resolve_preset(const PresetFile& file, const ArgParser& cli);
 std::vector<std::string> strip_catalog_args(int argc, char** argv);
 ResolvedSampling resolve_sampling(const ArgParser& ap, const ServeFlags& f, const Options& opts);
 void apply_zdr(Options& opts);
+serve::ModelSpec parse_model_cli_spec(std::string_view raw, const ArgParser& ap,
+                                      const ServeFlags& f, const Options& base_opts);
+std::vector<serve::ModelSpec> load_models_config_file(const std::string& path_str,
+                                                      const ArgParser& ap, const ServeFlags& f,
+                                                      const Options& base_opts);
 std::vector<serve::ModelSpec> build_preset_specs(const PresetPlan& plan, const ArgParser& cli,
                                                  const std::vector<std::string>& cli_tokens, bool zdr);
+HudTarget select_hud_target(std::span<const serve::ModelSnapshot> snaps,
+                            std::string_view fallback_id, int fallback_device);
 
 }  // namespace seppia::cli

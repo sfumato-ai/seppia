@@ -278,6 +278,12 @@ GRAPH_TELEMETRY_TOKENS = (
 PINNED_REF_HINT_RE = re.compile(r"\b(?:pinned|stage_\w*|in_host|out_host|host_buf|step_io)\b", re.IGNORECASE)
 SET_SLOT_PAGES_OVERRIDE_RE = re.compile(r"\bset_slot_pages\s*\([^)]*\)\s*override\b")
 COPY_KV_PAGES_OVERRIDE_RE = re.compile(r"\bcopy_kv_pages\s*\([^)]*\)\s*override\b")
+GRAPH_FALLBACK_CHECK_RE = re.compile(r"\bGraphReplay::fallback\b")
+REGISTER_FACTORY_RE = re.compile(r"\bregister_factory\s*\(")
+INIT_PERF_GATES_CALL_RE = re.compile(r"\binit_perf_gates\s*\(")
+L2_HINTS_HIT_RE = re.compile(r"\bl2_hints\s*\.\s*hit\s*\(")
+PREFILL_GEMM_PIN_HIT_RE = re.compile(r"\bprefill_gemm_pin\s*\.\s*hit\s*\(")
+MOE_MMA_HIT_RE = re.compile(r"\bmoe_mma\s*\.\s*hit\s*\(")
 
 NEG_CAP_TERM_RE = re.compile(
     r"!\s*(?:"
@@ -1288,6 +1294,29 @@ def find_model_fastpath_hazards(
                     )
                 )
 
+    if norm_rel.startswith("src/models/") and norm_rel != "src/models/common/graph.h":
+        for m in GRAPH_FALLBACK_CHECK_RE.finditer(masked):
+            ln = masked.count("\n", 0, m.start()) + 1
+            if is_allowed(raw_lines, ln - 1):
+                continue
+            line_text = cf_lines[ln - 1] if ln - 1 < len(cf_lines) else ""
+            if re.search(r"\breturn\b", line_text):
+                continue
+            fn = _enclosing_host_func(host_funcs, m.start())
+            lo = max((fn.start_line - 1) if fn else 0, ln - 4)
+            hi = min(len(cf_lines), fn.end_line if fn else len(cf_lines), ln + 12)
+            window = "\n".join(cf_lines[lo:hi])
+            has_note = bool(re.search(r"\b(?:perf::state\(\)|ps)\s*\.\s*note\s*\(", window))
+            if not has_note:
+                findings.append(
+                    Finding(
+                        rel,
+                        ln,
+                        "silent-graph-fallback",
+                        "GraphReplay::fallback branch without perf::state().note(...) telemetry",
+                    )
+                )
+
     return findings
 
 
@@ -1335,6 +1364,28 @@ def find_family_tree_hazards(
                     ln = mk.count("\n", 0, m.start()) + 1
                     if not is_allowed(raw, ln - 1):
                         findings.append(Finding(r, ln, rule, msg_fn(m)))
+
+        if REGISTER_FACTORY_RE.search(fam_masked):
+            has_init_all = bool(INIT_PERF_GATES_CALL_RE.search(fam_masked))
+            has_explicit = (
+                bool(L2_HINTS_HIT_RE.search(fam_masked))
+                and bool(PREFILL_GEMM_PIN_HIT_RE.search(fam_masked))
+                and bool(MOE_MMA_HIT_RE.search(fam_masked))
+            )
+            if not (has_init_all or has_explicit):
+                target_rel = next(
+                    (r for r in sorted(rels) if REGISTER_FACTORY_RE.search(masked_by_file[r])),
+                    sorted(rels)[0],
+                )
+                findings.append(
+                    Finding(
+                        target_rel,
+                        1,
+                        "missing-family-perf-gates",
+                        f"model family '{fam}' must initialize l2_hints, prefill_gemm_pin, and moe_mma "
+                        "(call init_perf_gates() in runtime constructor)",
+                    )
+                )
     return findings
 
 

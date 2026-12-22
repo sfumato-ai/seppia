@@ -55,6 +55,10 @@ std::mutex& stderr_mutex() {
     return mu;
 }
 
+bool suppress_request_log() noexcept {
+    return sink_state().zdr.load(std::memory_order_acquire) && t_current_ctx != nullptr;
+}
+
 bool is_token_char(char c) noexcept {
     const unsigned char u = static_cast<unsigned char>(c);
     return (u >= 'a' && u <= 'z') || (u >= 'A' && u <= 'Z') || (u >= '0' && u <= '9') ||
@@ -254,6 +258,7 @@ void set_console_echo(bool enabled) { sink_state().echo.store(enabled, std::memo
 std::string sanitize_error_for_log(std::string_view msg) { return redact_secrets(msg); }
 
 void emit(std::string_view word, std::string_view fields) {
+    if (suppress_request_log()) return;
     std::string line(word);
     if (!fields.empty()) {
         line += ' ';
@@ -288,6 +293,7 @@ void emit(std::string_view word, std::string_view fields) {
 }
 
 void progress(std::string_view word, std::string_view fields) {
+    if (suppress_request_log()) return;
     Sink legacy_sink;
     {
         auto& st = sink_state();
@@ -303,6 +309,7 @@ void progress(std::string_view word, std::string_view fields) {
 }
 
 void info(std::string_view msg) {
+    if (suppress_request_log()) return;
     const Entry entry = make_entry("info", msg);
     if (!sink_state().echo.load(std::memory_order_acquire)) return;
     if (format() == Format::json) {
@@ -313,6 +320,7 @@ void info(std::string_view msg) {
 }
 
 void warn(std::string_view msg) {
+    if (suppress_request_log()) return;
     const Entry entry = make_entry("warn", msg);
     if (!sink_state().echo.load(std::memory_order_acquire)) return;
     if (format() == Format::json) {
@@ -323,6 +331,7 @@ void warn(std::string_view msg) {
 }
 
 void error(std::string_view msg) {
+    if (suppress_request_log()) return;
     const Entry entry = make_entry("error", msg);
     if (!sink_state().echo.load(std::memory_order_acquire)) return;
     if (format() == Format::json) {
@@ -332,7 +341,10 @@ void error(std::string_view msg) {
     spdlog::error("{}", entry.message);
 }
 
-void record(std::string_view level, std::string_view msg) { (void)make_entry(level, msg); }
+void record(std::string_view level, std::string_view msg) {
+    if (suppress_request_log()) return;
+    (void)make_entry(level, msg);
+}
 
 std::vector<Entry> recent(std::size_t max_entries) {
     auto& st = ring_state();

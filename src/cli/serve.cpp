@@ -11,10 +11,12 @@
 #include "image/image.h"
 #include "models/common/registry.h"
 #include "seppia/engine.h"
+#include "seppia/gpu.h"
 #include "serve/auth.h"
 #include "serve/http.h"
 #include "serve/i18n.h"
 #include "serve/router.h"
+#include "serve/telemetry.h"
 #include "text/chat.h"
 
 #include <nlohmann/json.hpp>
@@ -46,119 +48,6 @@ constexpr auto k_log_levels = std::to_array<std::pair<std::string_view, log::Lev
     {"off", log::Level::off},
 });
 
-std::string resolve_key_source(const ArgParser& ap, std::string_view flag_name,
-                               std::string_view file_flag, std::string_view inline_val,
-                               std::string_view file_val, const char* env_name,
-                               std::string& err_out) {
-    const bool has_inline = ap.given(flag_name);
-    const bool has_file = ap.given(file_flag);
-    if (has_inline && has_file) {
-        err_out = "pass " + std::string(flag_name) + " or " + std::string(file_flag) + ", not both";
-        return {};
-    }
-    std::string key(inline_val);
-    if (has_file) {
-        try {
-            key = os::read_text(os::path_from_utf8(file_val));
-        } catch (const std::exception& e) {
-            err_out = "cannot read " + std::string(file_flag) + ": " + e.what();
-            return {};
-        }
-    }
-    if (!has_inline && !has_file) key = env::str(env_name);
-    key = std::string(parse::trim_ascii(key));
-    if ((has_inline || has_file) && key.empty()) {
-        err_out = std::string(flag_name) + " is empty";
-        return {};
-    }
-    if (key.find_first_of("\r\n") != std::string::npos) {
-        err_out = std::string(flag_name) + " must not contain a newline";
-        return {};
-    }
-    return key;
-}
-
-std::string resolve_cli_lang(const ArgParser& ap, const ServeFlags& f) {
-    std::string raw = f.lang;
-    if (!ap.given("--lang")) {
-        if (const std::string env_lang = env::str("SEPPIA_LANG"); !env_lang.empty()) {
-            raw = env_lang;
-        }
-    }
-    if (parse::ascii_lower(parse::trim_ascii(raw)) == "auto") {
-        std::string sys = env::str("LC_ALL");
-        if (sys.empty()) sys = env::str("LANG");
-        const std::size_t dot = sys.find('.');
-        if (dot != std::string::npos) sys.resize(dot);
-        std::replace(sys.begin(), sys.end(), '_', '-');
-        const std::string_view m = serve::match_locale(sys);
-        return m.empty() ? std::string("en") : std::string(m);
-    }
-    const std::string_view m = serve::match_locale(raw);
-    return m.empty() ? std::string("en") : std::string(m);
-}
-
-serve::ModelSpec parse_model_cli_spec(std::string_view raw, const Options& base_opts,
-                                      int max_model_len, const Sampling& sampling_defaults) {
-    const std::size_t eq = raw.find('=');
-    if (eq == std::string_view::npos || eq == 0 || eq + 1 >= raw.size()) {
-        throw std::invalid_argument("--model expects ID=PATH[:cards=0]");
-    }
-    serve::ModelSpec spec;
-    spec.id = std::string(parse::trim_ascii(raw.substr(0, eq)));
-    std::string_view rest = parse::trim_ascii(raw.substr(eq + 1));
-    spec.engine_options = base_opts;
-    spec.device_indices = {base_opts.device_index};
-    spec.max_model_len = max_model_len;
-    spec.sampling_defaults = sampling_defaults;
-
-    const std::size_t cards_pos = rest.rfind(":cards=");
-    if (cards_pos != std::string_view::npos) {
-        const std::string_view cards_sv = rest.substr(cards_pos + 7);
-        rest = rest.substr(0, cards_pos);
-        spec.device_indices.clear();
-        for (const std::string_view item : parse::split(cards_sv, ',')) {
-            spec.device_indices.push_back(parse::number<int>("--model", raw, parse::trim_ascii(item)));
-        }
-    }
-    if (rest.empty()) throw std::invalid_argument("--model path must not be empty");
-    spec.engine_options.model_path = os::path_from_utf8(rest);
-    if (!spec.device_indices.empty()) spec.engine_options.device_index = spec.device_indices[0];
-    return spec;
-}
-
-std::vector<serve::ModelSpec> load_models_config_file(const std::string& path_str,
-                                                      const Options& base_opts,
-                                                      int max_model_len,
-                                                      const Sampling& sampling_defaults) {
-    const std::string content = os::read_text(os::path_from_utf8(path_str));
-    const auto doc = nlohmann::json::parse(content);
-    const nlohmann::json& arr = doc.is_object() && doc.contains("models") ? doc.at("models") : doc;
-    if (!arr.is_array() || arr.empty()) {
-        throw std::invalid_argument("--models-config must be a non-empty JSON array or {models:[...]}");
-    }
-    std::vector<serve::ModelSpec> specs;
-    for (const auto& entry : arr) {
-        if (!entry.is_object()) throw std::invalid_argument("--models-config entry must be an object");
-        serve::ModelSpec spec;
-        spec.id = entry.at("id").get<std::string>();
-        spec.engine_options = base_opts;
-        spec.engine_options.model_path = os::path_from_utf8(entry.at("path").get<std::string>());
-        spec.max_model_len = entry.value("max_model_len", max_model_len);
-        spec.sampling_defaults = sampling_defaults;
-        spec.device_indices = {base_opts.device_index};
-        if (entry.contains("cards") && entry.at("cards").is_array()) {
-            spec.device_indices.clear();
-            for (const auto& d : entry.at("cards")) spec.device_indices.push_back(d.get<int>());
-        } else if (entry.contains("device")) {
-            spec.device_indices = {entry.at("device").get<int>()};
-        }
-        if (!spec.device_indices.empty()) spec.engine_options.device_index = spec.device_indices[0];
-        specs.push_back(std::move(spec));
-    }
-    return specs;
-}
-
 }  // namespace
 
 int serve(int argc, char** argv) {
@@ -167,10 +56,13 @@ int serve(int argc, char** argv) {
     add_flags(ap, f);
     ap.parse(argc, argv);
 
+    ServeEnvConfig env_cfg{};
     int thinking_loop_ngram_tokens = 0;
     try {
+        env_cfg = resolve_serve_env(ap, f);
         check_flags(ap, f, image::k_max_tokens);
         thinking_loop_ngram_tokens = parse_thinking_loop_guard(f.thinking_loop_guard_opt);
+        if (!f.listen.empty()) std::tie(f.host, f.port) = parse_listen_addr(f.listen);
     } catch (const std::invalid_argument& e) {
         std::cerr << "seppia serve: error: " << e.what() << "\n";
         return 2;
@@ -195,54 +87,21 @@ int serve(int argc, char** argv) {
     log::set_format(lf == "json" ? log::Format::json : log::Format::text);
     log::set_zdr(f.zdr);
 
-    std::string key_err;
-    const std::string api_key = resolve_key_source(
-        ap, "--api-key", "--api-key-file", f.api_key, f.api_key_file, "SEPPIA_API_KEY", key_err);
-    if (!key_err.empty()) {
-        std::cerr << "seppia serve: error: " << key_err << "\n";
-        return 2;
-    }
-    const std::string admin_api_key = resolve_key_source(
-        ap, "--admin-api-key", "--admin-api-key-file", f.admin_api_key, f.admin_api_key_file,
-        "SEPPIA_ADMIN_API_KEY", key_err);
-    if (!key_err.empty()) {
-        std::cerr << "seppia serve: error: " << key_err << "\n";
-        return 2;
-    }
+    const std::string& api_key = env_cfg.api_key;
+    const std::string& admin_api_key = env_cfg.admin_api_key;
     if (f.admin_port > 0 && !serve::is_loopback_host(f.admin_host) && admin_api_key.empty() &&
         !f.unsafe_admin_no_auth) {
         std::cerr << "seppia serve: error: refusing to bind --admin-host " << f.admin_host
                   << " without --admin-api-key (pass --unsafe-admin-no-auth to override)\n";
         return 2;
     }
-    const std::string resolved_lang = resolve_cli_lang(ap, f);
-
-    if (!f.listen.empty()) {
-        std::tie(f.host, f.port) = parse_listen_addr(f.listen);
-    } else if (const std::string env_listen = env::str("SEPPIA_LISTEN");
-               !env_listen.empty() && !ap.given("--host") && !ap.given("--port")) {
-        std::tie(f.host, f.port) = parse_listen_addr(env_listen);
-    }
-    if (!ap.given("--cors-origin")) {
-        if (const std::string env_cors = env::str("SEPPIA_CORS_ORIGIN"); !env_cors.empty()) {
-            f.cors_origin = env_cors;
-        }
-    }
+    const std::string& resolved_lang = env_cfg.resolved_lang;
 
     try {
         Options base_options = build_engine_options(ap, f.engine);
         if (f.zdr) apply_zdr(base_options);
 
-        const bool has_catalog_args = !f.engine.model.empty() || !f.models.empty() || !f.models_config.empty();
-        if (f.models_preset.empty() && !ap.given("--models-preset") && !has_catalog_args) {
-            f.models_preset = env::str("SEPPIA_MODELS_PRESET");
-        }
         const bool use_preset = !f.models_preset.empty();
-        if (use_preset && has_catalog_args) {
-            std::cerr << "seppia serve: error: --models-preset cannot be combined with a positional MODEL, "
-                         "--model, or --models-config\n";
-            return 2;
-        }
         std::optional<PresetPlan> preset_plan;
         if (use_preset) {
             preset_plan = resolve_preset(load_preset_file(os::path_from_utf8(f.models_preset)), ap);
@@ -257,7 +116,6 @@ int serve(int argc, char** argv) {
                       << "seppia serve: error: MODEL path or --model/--models-config/--models-preset is required\n";
             return 2;
         }
-        if (f.engine.gpu_plan) return run_gpu_plan_dry_run(base_options, false);
 
         const auto t_start = std::chrono::steady_clock::now();
         const ResolvedSampling resolved = resolve_sampling(ap, f, base_options);
@@ -274,13 +132,25 @@ int serve(int argc, char** argv) {
             if (startup != specs.end()) std::rotate(specs.begin(), startup, startup + 1);
         } else {
             if (!f.models_config.empty()) {
-                specs = load_models_config_file(f.models_config, base_options, f.max_model_len,
-                                                default_sampling);
+                specs = load_models_config_file(f.models_config, ap, f, base_options);
             }
             for (const std::string& raw : f.models) {
-                specs.push_back(parse_model_cli_spec(raw, base_options, f.max_model_len, default_sampling));
+                specs.push_back(parse_model_cli_spec(raw, ap, f, base_options));
             }
         }
+
+        if (f.engine.gpu_plan) {
+            if (!multi_model_cli) return run_gpu_plan_dry_run(base_options, false);
+            int worst_rc = 0;
+            for (const serve::ModelSpec& spec : specs) {
+                std::cout << "== model: " << spec.id << "\n";
+                const int rc = run_gpu_plan_dry_run(spec.engine_options, false);
+                if (rc != 0) worst_rc = rc;
+            }
+            return worst_rc;
+        }
+
+        serve::telemetry::set_device_pci_bus_ids(gpu::device_pci_bus_ids());
 
         serve::RouterOptions router_opts;
         router_opts.max_loaded_models = f.max_loaded_models;
@@ -354,7 +224,7 @@ int serve(int argc, char** argv) {
             parse::ascii_lower(cors_trimmed) == "off" ? std::string{} : cors_trimmed;
         srv_opts.max_model_len = f.max_model_len;
         srv_opts.model_id = specs[0].id;
-        srv_opts.sampling = use_preset ? specs[0].sampling_defaults : default_sampling;
+        srv_opts.sampling = multi_model_cli ? specs[0].sampling_defaults : default_sampling;
         srv_opts.lazy_models = lazy_start;
         const bool explicit_vision_off =
             ap.given("--vision") && base_options.overrides.vision_mode == gpu::VisionMode::off;
@@ -402,15 +272,17 @@ int serve(int argc, char** argv) {
             const std::string key_mode = api_key.empty() ? "none" : "required";
             const bool schema_on = structured_outputs_enabled;
             const std::string hud_model_id = server.model_id();
-            const int hud_device = base_options.device_index;
+            const int hud_device =
+                (!specs.empty() && !specs[0].device_indices.empty()) ? specs[0].device_indices[0]
+                                                                     : base_options.device_index;
             panel.start(
                 [router_ptr, url, key_mode, schema_on, hud_model_id, resolved_lang,
                  hud_device](HudState& st) {
-                    if (auto snap = router_ptr->find(hud_model_id); snap && snap->live) {
-                        st.stats = *snap->live;
-                    }
-                    if (!hud_model_id.empty()) st.stats.model_id = hud_model_id;
-                    st.tel = serve::telemetry::sample(hud_device);
+                    const std::vector<serve::ModelSnapshot> snaps = router_ptr->list();
+                    const HudTarget target = select_hud_target(snaps, hud_model_id, hud_device);
+                    if (target.live.has_value()) st.stats = *target.live;
+                    if (!target.model_id.empty()) st.stats.model_id = target.model_id;
+                    st.tel = serve::telemetry::sample(target.device_index);
                     st.url = url;
                     st.key_mode = key_mode;
                     st.structured_outputs = schema_on;
@@ -433,7 +305,7 @@ int serve(int argc, char** argv) {
             log::info("seppia serve: ready model=" + server.model_id() + " url=" + url +
                       " ready_s=" + std::to_string(initial_stats.ready_s));
         }
-        if (use_preset) {
+        if (multi_model_cli) {
             for (const serve::ModelSpec& spec : specs) {
                 log::info("sampling defaults [" + spec.id + "]: " + sampling::describe(spec.sampling_defaults));
             }

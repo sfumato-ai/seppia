@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -47,6 +48,8 @@ struct Snapshot {
     SystemMetrics system;
 };
 
+void set_device_pci_bus_ids(std::span<const std::string> pci_bus_ids);
+std::optional<std::string> device_pci_bus_id(int device_index);
 void decode_throttle_mask(uint64_t mask, GpuMetrics& out) noexcept;
 std::vector<VisibleDevice> parse_visible_devices(std::string_view env_value);
 GpuMetrics sample_gpu(int device_index = 0) noexcept;

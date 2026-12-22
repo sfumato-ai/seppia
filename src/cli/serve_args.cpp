@@ -2,11 +2,13 @@
 
 #include "core/os.h"
 #include "core/parse.h"
+#include "engine/options.h"
 #include "serve/auth.h"
 #include "serve/i18n.h"
 #include "serve/protocol.h"
 #include "text/grammar.h"
 
+#include <algorithm>
 #include <cctype>
 #include <cmath>
 #include <filesystem>
@@ -66,6 +68,61 @@ void add_admin_and_obs_flags(ArgParser& ap, ServeFlags& f) {
               &f.tpm_limit);
 }
 
+std::string resolve_key_source(const ArgParser& ap, std::string_view flag_name,
+                               std::string_view file_flag, std::string_view inline_val,
+                               std::string_view file_val, const char* env_name) {
+    const bool has_inline = ap.given(flag_name);
+    const bool has_file = ap.given(file_flag);
+    if (has_inline && has_file) {
+        throw std::invalid_argument("pass " + std::string(flag_name) + " or " +
+                                    std::string(file_flag) + ", not both");
+    }
+    std::string raw(inline_val);
+    bool from_env = false;
+    if (has_file) {
+        try {
+            raw = os::read_text(os::path_from_utf8(file_val));
+        } catch (const std::exception& e) {
+            throw std::invalid_argument("cannot read " + std::string(file_flag) + ": " + e.what());
+        }
+    } else if (!has_inline) {
+        raw = env::str(env_name);
+        from_env = !raw.empty();
+    }
+    const std::string key(parse::trim_ascii(raw));
+    if ((has_inline || has_file) && key.empty()) {
+        throw std::invalid_argument(std::string(flag_name) + " is empty");
+    }
+    if (from_env && key.empty()) {
+        throw std::invalid_argument(std::string(env_name) +
+                                    " is set to whitespace only (refusing to disable auth)");
+    }
+    if (key.find_first_of("\r\n") != std::string::npos) {
+        throw std::invalid_argument(std::string(from_env ? env_name : flag_name) +
+                                    " must not contain a newline");
+    }
+    return key;
+}
+
+std::string resolve_locale(std::string_view raw) {
+    const std::string_view trimmed = parse::trim_ascii(raw);
+    if (parse::ascii_lower(trimmed) == "auto") {
+        std::string sys = env::str("LC_ALL");
+        if (sys.empty()) sys = env::str("LANG");
+        const std::size_t dot = sys.find('.');
+        if (dot != std::string::npos) sys.resize(dot);
+        std::replace(sys.begin(), sys.end(), '_', '-');
+        const std::string_view m = serve::match_locale(sys);
+        return m.empty() ? std::string("en") : std::string(m);
+    }
+    if (trimmed.empty()) return "en";
+    const std::string_view m = serve::match_locale(trimmed);
+    if (m.empty()) {
+        throw std::invalid_argument("unsupported --lang locale: " + std::string(trimmed));
+    }
+    return std::string(m);
+}
+
 void check_admin_and_obs_flags(const ArgParser& ap, const ServeFlags& f) {
     if (f.stats_history < 0 || f.stats_history > 4096) {
         throw std::invalid_argument("--stats-history must be in [0, 4096]");
@@ -123,6 +180,9 @@ void add_flags(ArgParser& ap, ServeFlags& f) {
               "llama.cpp-style INI preset: one [section] per model, [*] for shared options "
               "(env: SEPPIA_MODELS_PRESET)",
               &f.models_preset);
+    ap.exclusive({"--models-preset", "--model"});
+    ap.exclusive({"--models-preset", "--models-config"});
+    ap.positional_exclusive({"--model", "--models-config", "--models-preset"});
     ap.option("--max-loaded-models", "N", "maximum simultaneously loaded models (default: 1)",
               &f.max_loaded_models);
     ap.option("--model-cache", "SIZE|off",
@@ -139,6 +199,9 @@ void add_flags(ArgParser& ap, ServeFlags& f) {
     ap.flag("--zdr", "zero data retention: disable request logging and KV disk cache", &f.zdr);
     ap.advanced_option("--max-model-len", "N", "override API context limit", &f.max_model_len);
     ap.option("--model-id", "NAME", "model name reported by API", &f.model_id);
+    ap.exclusive({"--model-id", "--model"});
+    ap.exclusive({"--model-id", "--models-config"});
+    ap.exclusive({"--model-id", "--models-preset"});
     ap.option("--log-level", "LEVEL", "TRACE, DEBUG, INFO, WARN, ERROR, OFF (default: INFO)", &f.log_level);
     ap.advanced_toggle("--banner", "on|off", "startup banner and load progress HUD (default: on)",
                        &f.banner, "on", is_toggle_token);
@@ -191,6 +254,37 @@ void add_flags(ArgParser& ap, ServeFlags& f) {
                        &f.max_image_tokens);
 }
 
+ServeEnvConfig resolve_serve_env(const ArgParser& ap, ServeFlags& f) {
+    ServeEnvConfig out{};
+    out.api_key = resolve_key_source(ap, "--api-key", "--api-key-file", f.api_key, f.api_key_file,
+                                     "SEPPIA_API_KEY");
+    out.admin_api_key = resolve_key_source(ap, "--admin-api-key", "--admin-api-key-file",
+                                           f.admin_api_key, f.admin_api_key_file,
+                                           "SEPPIA_ADMIN_API_KEY");
+    if (!ap.given("--lang")) {
+        if (const std::string env_lang = env::str("SEPPIA_LANG"); !env_lang.empty()) {
+            f.lang = env_lang;
+        }
+    }
+    out.resolved_lang = resolve_locale(f.lang);
+    if (!ap.given("--listen") && !ap.given("--host") && !ap.given("--port")) {
+        if (const std::string env_listen = env::str("SEPPIA_LISTEN"); !env_listen.empty()) {
+            f.listen = env_listen;
+        }
+    }
+    if (!ap.given("--cors-origin")) {
+        if (const std::string env_cors = env::str("SEPPIA_CORS_ORIGIN"); !env_cors.empty()) {
+            f.cors_origin = env_cors;
+        }
+    }
+    const bool has_catalog_args =
+        !f.engine.model.empty() || !f.models.empty() || !f.models_config.empty();
+    if (f.models_preset.empty() && !ap.given("--models-preset") && !has_catalog_args) {
+        f.models_preset = env::str("SEPPIA_MODELS_PRESET");
+    }
+    return out;
+}
+
 void check_flags(const ArgParser& ap, const ServeFlags& f, int max_single_image_tokens) {
     if (f.image_max_tokens < 1 || f.image_max_tokens > max_single_image_tokens || f.max_images < 0 ||
         f.max_image_tokens < 0) {
@@ -224,6 +318,9 @@ void check_flags(const ArgParser& ap, const ServeFlags& f, int max_single_image_
     if (f.admin_port < 0 || f.admin_port > 65535) {
         throw std::invalid_argument("--admin-port must be in [0, 65535]");
     }
+    if (ap.given("--admin-host") && f.admin_port == 0) {
+        throw std::invalid_argument("--admin-host requires --admin-port");
+    }
     if (!f.listen.empty()) (void)parse_listen_addr(f.listen);
     if (f.max_connections < 1) throw std::invalid_argument("--max-connections must be >= 1");
     if (f.max_loaded_models < 1) throw std::invalid_argument("--max-loaded-models must be >= 1");
@@ -235,6 +332,17 @@ void check_flags(const ArgParser& ap, const ServeFlags& f, int max_single_image_
     }
     if (!f.engine.model.empty() && (!f.models.empty() || !f.models_config.empty())) {
         throw std::invalid_argument("positional MODEL cannot be combined with --model or --models-config");
+    }
+    if (!f.models_preset.empty() &&
+        (!f.engine.model.empty() || !f.models.empty() || !f.models_config.empty())) {
+        throw std::invalid_argument(
+            "--models-preset cannot be combined with a positional MODEL, --model, or --models-config");
+    }
+    const bool is_multi_model =
+        !f.models.empty() || !f.models_config.empty() || !f.models_preset.empty();
+    if (ap.given("--model-id") && is_multi_model) {
+        throw std::invalid_argument(
+            "--model-id cannot be combined with --model, --models-config, or --models-preset");
     }
     if (!f.model_cache.empty()) (void)parse_model_cache_bytes(f.model_cache);
     (void)parse_toggle_bool("--structured-outputs", f.structured_outputs_opt);
@@ -251,14 +359,24 @@ void check_flags(const ArgParser& ap, const ServeFlags& f, int max_single_image_
     }
     (void)parse_thinking_loop_guard(f.thinking_loop_guard_opt);
     if (f.zdr) {
-        if (ap.given("--kv-disk")) {
-            const std::string kv_val = parse::ascii_lower(parse::trim_ascii(f.engine.kv_disk));
-            if (kv_val != "off" && kv_val != "none" && kv_val != "0" && kv_val != "false") {
-                throw std::invalid_argument("--zdr cannot be combined with --kv-disk");
-            }
+        if (ap.given("--kv-disk") && !is_off_token(f.engine.kv_disk)) {
+            throw std::invalid_argument("--zdr cannot be combined with --kv-disk");
         }
         if (ap.given("--kv-disk-budget")) {
             throw std::invalid_argument("--zdr cannot be combined with --kv-disk-budget");
+        }
+        if (ap.given("--kv-host-budget") && !is_off_token(f.engine.kv_host_budget)) {
+            throw std::invalid_argument("--zdr cannot be combined with --kv-host-budget");
+        }
+        if (ap.given("--checkpoint-slots")) {
+            const auto ckpt = parse_checkpoint_slots("--checkpoint-slots", f.engine.checkpoint_slots);
+            if (!ckpt.has_value() || *ckpt > 0) {
+                throw std::invalid_argument("--zdr cannot be combined with --checkpoint-slots");
+            }
+        }
+        if (ap.given("--cache-isolation") &&
+            parse::ascii_lower(parse::trim_ascii(f.engine.cache_isolation)) != "off") {
+            throw std::invalid_argument("--zdr cannot be combined with --cache-isolation");
         }
     }
     check_admin_and_obs_flags(ap, f);
@@ -294,12 +412,16 @@ std::pair<std::string, int> parse_listen_addr(std::string_view addr) {
 std::size_t parse_model_cache_bytes(std::string_view spec) {
     const std::string lower = parse::ascii_lower(parse::trim_ascii(spec));
     if (lower.empty()) parse::fail("--model-cache", spec, "empty model cache budget");
-    if (lower == "off" || lower == "none" || lower == "0") return 0;
+    if (is_off_token(lower)) return 0;
     if (!std::isalpha(static_cast<unsigned char>(lower.back()))) {
         parse::fail("--model-cache", spec,
                     "explicit unit suffix required (e.g. 512M, 4G, 16GiB, or off)");
     }
-    return parse::bytes("--model-cache", spec);
+    const std::size_t bytes = parse::bytes("--model-cache", spec);
+    if (bytes > k_max_ram_budget_bytes) {
+        parse::fail("--model-cache", spec, "exceeds maximum allowed size");
+    }
+    return bytes;
 }
 
 int parse_thinking_loop_guard(std::string_view value) {
