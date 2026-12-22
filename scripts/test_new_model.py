@@ -114,6 +114,11 @@ def assert_template_invariants(
     assert '#include "models/common/batch.h"' in internal_h, f"{family}: must use shared models/common/batch.h"
     assert "pick_step_row_bucket" not in internal_h, f"{family}: must not define per-family pick_step_row_bucket"
     assert "BatchSpec batch_spec() const noexcept override;" in internal_h
+    assert "void warm_batch_graphs(" in internal_h
+    assert "std::string_view default_model_id() const noexcept override" in internal_h
+    assert "std::size_t finalize_reserve_bytes() const noexcept override" in internal_h
+    assert "void clear_caches() override" in internal_h
+    assert "KvMemoryStats kv_memory_stats() const noexcept override" in internal_h
     assert "PrefillResult prefill(const PrefillRequest& req, draft::Drafter* drafter = nullptr) override;" in internal_h
     assert "const float* decode_logits(int32_t token_id, int pos_tokens) override;" in internal_h
     load_cpp = (fam_dir / "load.cpp").read_text(encoding="utf-8")
@@ -122,6 +127,8 @@ def assert_template_invariants(
     assert "init_perf_gates(" in family_cpp, f"{family}: {family}.cpp must call init_perf_gates()"
     state_cpp = (fam_dir / "state.cpp").read_text(encoding="utf-8")
     assert "slot_caps().max_neural_slots" in state_cpp, f"{family}: batch_spec must query dynamic slot_caps"
+    assert "void Runtime::warm_batch_graphs(" in state_cpp, f"{family}: state.cpp must implement warm_batch_graphs"
+    assert "model::capture_only(" in state_cpp, f"{family}: warm_batch_graphs must use model::capture_only"
     prompt_cpp = (fam_dir / "prompt.cpp").read_text(encoding="utf-8")
     assert "text::ChatDialect d{};" in prompt_cpp, f"{family}: avoid -Wmissing-field-initializers on ChatDialect"
     cpu_test = (root / "tests" / "cpu" / "models" / f"{family}.cpp").read_text(encoding="utf-8")

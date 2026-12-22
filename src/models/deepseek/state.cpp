@@ -303,7 +303,6 @@ void RuntimeState::reset(Stream stream) {
         CUDA_CHECK(cudaMemsetAsync(src.compress_len_dev.data(), 0, sizeof(int32_t), stream));
         CUDA_CHECK(cudaMemsetAsync(src.post_compress_len_dev.data(), 0, sizeof(int32_t), stream));
     }
-    graphs.clear();
 }
 
 ParkedState RuntimeState::park(Stream stream) {
@@ -382,7 +381,6 @@ void RuntimeState::restore(const ParkedState& snap, Stream stream) {
         CUDA_CHECK(cudaMemcpyAsync(s.post_compress_len_dev.data(), &s.compress_len, sizeof(int32_t),
                                    cudaMemcpyHostToDevice, stream));
     }
-    graphs.clear();
 }
 
 }  // namespace seppia::models::deepseek

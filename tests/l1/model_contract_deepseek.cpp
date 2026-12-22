@@ -260,6 +260,7 @@ int main() {
     rcfg.model = detected.config;
     rcfg.facts = gpu::read(0);
     rcfg.profile = gpu::pick(rcfg.facts, gpu::Preset::auto_pick);
+    rcfg.profile.precision.kv = kv::Format::fp8;
     rcfg.max_ctx_tokens = 256;
     rcfg.cap_ctx_tokens = 256;
     rcfg.use_cuda_graphs = true;
@@ -274,6 +275,9 @@ int main() {
         SEPPIA_TEST_EQ(rt->vision_grid().image_extra_tokens, 2);
 
         rt->finalize_ctx_and_graphs(256);
+        const std::array<int, 1> warm_slots{1};
+        const std::array<int, 2> warm_verify{2, 4};
+        rt->warm_batch_graphs(warm_slots, warm_verify);
         const models::BatchSpec bs = rt->batch_spec();
         SEPPIA_TEST_EQ(bs.max_slots, 1);
         SEPPIA_TEST_CHECK(bs.kv_page_bytes > 0);

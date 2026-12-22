@@ -328,9 +328,44 @@ class ContractMockRuntime final : public models::ModelRuntime {
     std::span<const int> verify_widths() const noexcept override { return {}; }
     draft::SharedWeights shared_drafter_weights() const noexcept override { return {}; }
     void bind_drafter(draft::Drafter*) override {}
+    std::size_t finalize_reserve_bytes() const noexcept override { return 0; }
     models::BatchSpec batch_spec() const noexcept override {
         std::lock_guard lk(mu_);
         return spec_;
+    }
+    void warm_batch_graphs(std::span<const int> slot_buckets,
+                           std::span<const int> verify_row_buckets,
+                           std::size_t vram_floor_bytes = 0) override {
+        std::lock_guard lk(mu_);
+        ++warm_calls_;
+        last_warm_slots_.assign(slot_buckets.begin(), slot_buckets.end());
+        last_warm_verify_.assign(verify_row_buckets.begin(), verify_row_buckets.end());
+        last_warm_floor_ = vram_floor_bytes;
+    }
+    void clear_caches() override {
+        std::lock_guard lk(mu_);
+        ++clear_cache_calls_;
+    }
+    models::KvMemoryStats kv_memory_stats() const noexcept override { return {}; }
+    int warm_calls() const {
+        std::lock_guard lk(mu_);
+        return warm_calls_;
+    }
+    int clear_cache_calls() const {
+        std::lock_guard lk(mu_);
+        return clear_cache_calls_;
+    }
+    std::vector<int> last_warm_slots() const {
+        std::lock_guard lk(mu_);
+        return last_warm_slots_;
+    }
+    std::vector<int> last_warm_verify() const {
+        std::lock_guard lk(mu_);
+        return last_warm_verify_;
+    }
+    std::size_t last_warm_floor() const {
+        std::lock_guard lk(mu_);
+        return last_warm_floor_;
     }
 
     void init_batch_pool(const models::PoolConfig& cfg) override {
@@ -446,6 +481,11 @@ class ContractMockRuntime final : public models::ModelRuntime {
     int init_pages_ = 128;
     int max_ctx_ = 0;
     int grow_calls_ = 0;
+    int warm_calls_ = 0;
+    int clear_cache_calls_ = 0;
+    std::vector<int> last_warm_slots_;
+    std::vector<int> last_warm_verify_;
+    std::size_t last_warm_floor_ = 0;
     std::atomic<int> chunk_ceiling_{2048};
     std::atomic<int> max_seen_chunk_{0};
     std::atomic<int> image_prefill_chunks_{0};
@@ -898,6 +938,36 @@ void test_seam3_effective_image_options_and_multi_model_vision() {
     }
 }
 
+void test_model_runtime_pure_virtual_contract() {
+    static_assert(std::is_abstract_v<models::ModelRuntime>);
+    static_assert(!std::is_abstract_v<ContractMockRuntime>);
+
+    ContractMockRuntime rt(4, 256, 64, 512);
+    models::ModelRuntime& iface = rt;
+    const std::array<int, 3> slot_buckets{4, 2, 1};
+    const std::array<int, 3> verify_buckets{16, 8, 4};
+    constexpr std::size_t k_floor = std::size_t{256} << 20;
+    iface.warm_batch_graphs(slot_buckets, verify_buckets, k_floor);
+    SEPPIA_TEST_EQ(rt.warm_calls(), 1);
+    SEPPIA_TEST_EQ(rt.last_warm_slots().size(), slot_buckets.size());
+    SEPPIA_TEST_EQ(rt.last_warm_verify().size(), verify_buckets.size());
+    SEPPIA_TEST_EQ(rt.last_warm_floor(), k_floor);
+
+    iface.clear_caches();
+    SEPPIA_TEST_EQ(rt.clear_cache_calls(), 1);
+
+    const std::array<models::ArchFamily, 6> shipped = {
+        models::ArchFamily::inkling2,     models::ArchFamily::qwen4,
+        models::ArchFamily::qwen35,       models::ArchFamily::deepseek,
+        models::ArchFamily::nemochonk,    models::ArchFamily::muse_glimmer,
+    };
+    for (models::ArchFamily id : shipped) {
+        const models::Family* fam = models::find_family(id);
+        SEPPIA_TEST_CHECK(fam != nullptr);
+        SEPPIA_TEST_CHECK(!fam->name.empty());
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -909,5 +979,6 @@ int main() {
         test_banner_metrics_stats_truthfulness_under_kv_grow();
         test_sliced_vision_small_prefill_chunk_bounds();
         test_seam3_effective_image_options_and_multi_model_vision();
+        test_model_runtime_pure_virtual_contract();
     });
 }

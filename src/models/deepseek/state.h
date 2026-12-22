@@ -81,6 +81,21 @@ struct GraphCache {
 
     void clear() noexcept { entries.clear(); }
 
+    bool contains(const GraphKey& key) const noexcept {
+        auto it = entries.find(key);
+        return it != entries.end() && it->second.is_ready();
+    }
+
+    template <class Fn>
+    bool capture_only(const GraphKey& key, Stream stream, Fn&& body) {
+        if (contains(key)) return true;
+        cuda::Graph g;
+        g.capture(stream, std::forward<Fn>(body));
+        g.instantiate(stream);
+        entries[key] = std::move(g);
+        return true;
+    }
+
     template <class Fn>
     model::GraphCaptureResult replay_or_capture(const GraphKey& key, Stream stream, Fn&& body) {
         auto it = entries.find(key);

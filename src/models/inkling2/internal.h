@@ -661,6 +661,9 @@ class Inkling2Runtime final : public ModelRuntime {
     std::size_t finalize_reserve_bytes() const noexcept override;
     BatchSpec batch_spec() const noexcept override;
     void init_batch_pool(const PoolConfig& cfg) override;
+    void warm_batch_graphs(std::span<const int> slot_buckets,
+                           std::span<const int> verify_row_buckets,
+                           std::size_t vram_floor_bytes = 0) override;
     int grow_kv_pages(int target_pages) override;
     int shrink_kv_pages(int target_pages) override;
     void reset_state() override;
@@ -707,6 +710,8 @@ class Inkling2Runtime final : public ModelRuntime {
                               const SpecRoundHook* hook = nullptr) override;
 
     void copy_logits_to_host(const float* logits_dev, std::span<float> out_host) const override;
+    void clear_caches() override { invalidate_kv_graphs(); }
+    std::size_t step_graph_cache_size() const noexcept { return step_graphs_.entries.size(); }
     KvMemoryStats kv_memory_stats() const noexcept override {
         KvMemoryStats out{};
         if (!state_) return out;
@@ -873,7 +878,8 @@ class Inkling2Runtime final : public ModelRuntime {
 
     cuda::MappedHost chain_host_;
     std::array<cuda::Event, 2> chain_done_;
-    model::GraphCache<StepGraphKey, StepGraphPayload, 64> step_graphs_;
+    static constexpr std::size_t k_step_graph_cache_cap = 64;
+    model::GraphCache<StepGraphKey, StepGraphPayload, k_step_graph_cache_cap> step_graphs_;
     cuda::Graph verify_switch_graph_;
     bool has_verify_switch_ = false;
     std::array<bool, k_decode_widths.size()> width_enabled_{true, false, false, false, false};

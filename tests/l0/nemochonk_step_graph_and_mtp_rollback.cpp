@@ -1149,6 +1149,95 @@ void test_spilled_iq3_xxs_gguf_prefill_decode_and_policy(const GpuContext& gpu) 
         SEPPIA_TEST_CHECK(den_pre > 0.0 && std::sqrt(num_pre / den_pre) < 1e-3);
         SEPPIA_TEST_CHECK(den_dec > 0.0 && std::sqrt(num_dec / den_dec) < 1e-3);
     }
+
+    {
+        models::RuntimeConfig bcfg{};
+        bcfg.model_path = gguf_path;
+        bcfg.model = mcfg;
+        bcfg.facts = gpu.facts;
+        bcfg.profile = gpu::pick(gpu.facts, gpu::Preset::auto_pick);
+        bcfg.profile.precision.kv = kv::Format::int8;
+        bcfg.policy.wproj.assign(static_cast<std::size_t>(k_blocks), bcfg.profile.precision.dense);
+        bcfg.policy.wo.assign(static_cast<std::size_t>(k_blocks), bcfg.profile.precision.dense);
+        bcfg.policy.w13_expert.assign(static_cast<std::size_t>(k_blocks),
+                                      bcfg.profile.precision.w13_expert);
+        bcfg.policy.w2_expert.assign(static_cast<std::size_t>(k_blocks),
+                                     bcfg.profile.precision.w2_expert);
+        bcfg.max_ctx_tokens = 128;
+        bcfg.cap_ctx_tokens = 128;
+        bcfg.kv_grow = false;
+        bcfg.use_cuda_graphs = true;
+
+        nc::NemochonkRuntime rt(bcfg, edit::Plan{});
+        models::PoolConfig pcfg{};
+        pcfg.max_slots = 2;
+        pcfg.reserved_kv_pages = 16;
+        pcfg.initial_kv_pages = 16;
+        pcfg.checkpoint_slots = 1;
+        pcfg.max_spec_verify_rows = 8;
+        rt.init_batch_pool(pcfg);
+
+        const std::array<int, 2> slot_buckets{1, 2};
+        const std::array<int, 2> verify_buckets{4, 8};
+        rt.warm_batch_graphs(slot_buckets, verify_buckets);
+        const std::size_t warmed = rt.step_graph_cache_size();
+        SEPPIA_TEST_CHECK(warmed > 0);
+        SEPPIA_TEST_CHECK(rt.step_graph_captures() > 0);
+
+        const std::array<int32_t, 2> pages_s0{0, 1};
+        const std::array<int32_t, 2> pages_s1{2, 3};
+        rt.set_slot_pages(0, pages_s0);
+        rt.set_slot_pages(1, pages_s1);
+        for (int sid = 0; sid < 2; ++sid) {
+            models::PrefillRequest preq{};
+            preq.tokens = std::span<const int32_t>(prompt.data(), 8);
+            preq.slot_id = sid;
+            preq.page_ids = sid == 0 ? std::span<const int32_t>(pages_s0)
+                                     : std::span<const int32_t>(pages_s1);
+            preq.total_seq_tokens = 8;
+            (void)rt.prefill(preq);
+        }
+
+        models::SlotSampling greedy{};
+        greedy.params.temperature = 0.0f;
+        std::array<models::SlotInput, 2> slots{};
+        slots[0] = models::SlotInput{
+            .slot_id = 0, .token_id = 5, .seq_tokens = 8, .draft_tokens = 0, .offset_rows = 0};
+        slots[1] = models::SlotInput{
+            .slot_id = 1, .token_id = 7, .seq_tokens = 8, .draft_tokens = 0, .offset_rows = 1};
+        const std::array<models::SlotSampling, 2> samps{greedy, greedy};
+
+        models::BatchRequest req_c1{};
+        req_c1.bucket_slots = 1;
+        req_c1.active_slots = 1;
+        req_c1.total_rows = 1;
+        req_c1.slots = std::span<const models::SlotInput>(slots.data(), 1);
+        req_c1.sampling = std::span<const models::SlotSampling>(samps.data(), 1);
+        req_c1.allow_graph = true;
+        const models::BatchResult res_c1 = rt.step_batch(req_c1);
+        SEPPIA_TEST_CHECK(!res_c1.was_graph_capture);
+        SEPPIA_TEST_EQ(res_c1.slot_accepted_tokens.size(), std::size_t{1});
+        SEPPIA_TEST_EQ(res_c1.slot_accepted_tokens[0], 1);
+
+        slots[0].seq_tokens = 9;
+        models::BatchRequest req_c2{};
+        req_c2.bucket_slots = 2;
+        req_c2.active_slots = 2;
+        req_c2.total_rows = 2;
+        req_c2.slots = slots;
+        req_c2.sampling = samps;
+        req_c2.allow_graph = true;
+        const models::BatchResult res_c2 = rt.step_batch(req_c2);
+        SEPPIA_TEST_CHECK(!res_c2.was_graph_capture);
+        SEPPIA_TEST_EQ(res_c2.slot_accepted_tokens.size(), std::size_t{2});
+        SEPPIA_TEST_EQ(res_c2.slot_accepted_tokens[0], 1);
+        SEPPIA_TEST_EQ(res_c2.slot_accepted_tokens[1], 1);
+
+        rt.clear_caches();
+        SEPPIA_TEST_EQ(rt.step_graph_cache_size(), std::size_t{0});
+        rt.warm_batch_graphs(slot_buckets, verify_buckets, std::size_t{1} << 60);
+        SEPPIA_TEST_EQ(rt.step_graph_cache_size(), std::size_t{0});
+    }
 }
 
 }  // namespace

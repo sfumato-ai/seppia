@@ -193,7 +193,7 @@ class ModelRuntime {
     virtual const weights::Policy& resolved_policy() const noexcept = 0;
     virtual uint64_t model_hash() const noexcept = 0;
     virtual std::string_view family_name() const noexcept = 0;
-    virtual std::string_view default_model_id() const noexcept { return "inkling-2-mini"; }
+    virtual std::string_view default_model_id() const noexcept = 0;
     virtual draft::Kind default_drafter_kind() const noexcept { return draft::Kind::none; }
     virtual int vocab_size() const noexcept = 0;
     virtual int logits_row_stride() const noexcept { return vocab_size(); }
@@ -226,12 +226,12 @@ class ModelRuntime {
         return nullptr;
     }
     virtual void bind_drafter(draft::Drafter* drafter) = 0;
-    virtual std::size_t finalize_reserve_bytes() const noexcept { return 0; }
-    virtual BatchSpec batch_spec() const noexcept { return {}; }
+    virtual std::size_t finalize_reserve_bytes() const noexcept = 0;
+    virtual BatchSpec batch_spec() const noexcept = 0;
     virtual void init_batch_pool(const PoolConfig& cfg) = 0;
-    virtual void warm_batch_graphs(std::span<const int> /*slot_buckets*/,
-                                   std::span<const int> /*verify_row_buckets*/,
-                                   std::size_t /*vram_floor_bytes*/ = 0) {}
+    virtual void warm_batch_graphs(std::span<const int> slot_buckets,
+                                   std::span<const int> verify_row_buckets,
+                                   std::size_t vram_floor_bytes = 0) = 0;
     void finalize_ctx_and_graphs(int fitted_ctx_tokens, int initial_mapped_ctx_tokens = 0) {
         const BatchSpec spec = batch_spec();
         const int pt = spec.page_tokens > 0 ? spec.page_tokens : 16;
@@ -256,21 +256,16 @@ class ModelRuntime {
         return batch_spec().mapped_kv_pages;
     }
     virtual void reset_state() = 0;
-    virtual void reset_slot(int32_t slot_id) {
-        if (slot_id == 0) reset_state();
-    }
+    virtual void reset_slot(int32_t slot_id) = 0;
     virtual void set_slot_pages(int32_t /*slot_id*/, std::span<const int32_t> /*page_ids*/) {}
-    virtual void set_slot_modifiers(int32_t /*slot_id*/, const Sampling& /*sampling*/,
-                                    std::span<const int32_t> /*history_tokens*/) {}
-    virtual void copy_slot(SlotRef /*dst*/, SlotRef /*src*/) {}
+    virtual void set_slot_modifiers(int32_t slot_id, const Sampling& sampling,
+                                    std::span<const int32_t> history_tokens) = 0;
+    virtual void copy_slot(SlotRef dst, SlotRef src) = 0;
     virtual void copy_kv_pages(std::span<const int32_t> /*dst_pages*/,
                                std::span<const int32_t> /*src_pages*/) {}
-    virtual SlotSampleResult sample_slot_logits(int32_t /*slot_id*/,
-                                                const SlotSampling& /*sampling*/,
-                                                const uint32_t* /*bitmask_host*/ = nullptr,
-                                                int /*bitmask_stride_words*/ = 0) {
-        return {};
-    }
+    virtual SlotSampleResult sample_slot_logits(int32_t slot_id, const SlotSampling& sampling,
+                                                const uint32_t* bitmask_host = nullptr,
+                                                int bitmask_stride_words = 0) = 0;
     virtual SlotSampleResult sample_logits_row(int32_t /*slot_id*/, const float* /*logits_dev*/,
                                                int64_t /*logits_stride_elems*/, int /*row_idx*/,
                                                const SlotSampling& /*sampling*/,
@@ -278,7 +273,7 @@ class ModelRuntime {
                                                int /*bitmask_stride_words*/ = 0) {
         return {};
     }
-    virtual BatchResult step_batch(const BatchRequest& /*req*/) { return {}; }
+    virtual BatchResult step_batch(const BatchRequest& req) = 0;
     virtual void prepare_page_transfer(Stream /*stream*/, std::optional<SlotRef> /*state_slot*/) {}
     virtual bool describe_page_segments(std::span<const int32_t> /*page_ids*/,
                                         std::optional<SlotRef> /*state_slot*/,
@@ -332,8 +327,8 @@ class ModelRuntime {
     virtual bool can_sleep_to_ram() const noexcept { return false; }
     virtual bool sleep_to_ram(std::size_t /*ram_floor_bytes*/) { return false; }
     virtual bool wake_from_ram() { return false; }
-    virtual void clear_caches() {}
-    virtual KvMemoryStats kv_memory_stats() const noexcept { return {}; }
+    virtual void clear_caches() = 0;
+    virtual KvMemoryStats kv_memory_stats() const noexcept = 0;
     virtual SpillStats spill_stats() const noexcept { return {}; }
     virtual ElasticCacheState elastic_cache_state() const noexcept { return {}; }
     virtual int effective_prefill_chunk_tokens() const noexcept { return 0; }

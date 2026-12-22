@@ -246,6 +246,7 @@ class ConstrainedBatchRuntime final : public models::ModelRuntime {
     const weights::Policy& resolved_policy() const noexcept override { return policy_; }
     uint64_t model_hash() const noexcept override { return 0x8899AABBULL; }
     std::string_view family_name() const noexcept override { return "constrained_batch_fake"; }
+    std::string_view default_model_id() const noexcept override { return "constrained-batch-fake"; }
     int vocab_size() const noexcept override { return cfg_.vocab_size; }
     int max_ctx_tokens() const noexcept override { return 4096; }
     kv::Format kv_format() const noexcept override { return kv::Format::fp8; }
@@ -255,7 +256,12 @@ class ConstrainedBatchRuntime final : public models::ModelRuntime {
     std::span<const int> verify_widths() const noexcept override { return widths_; }
     draft::SharedWeights shared_drafter_weights() const noexcept override { return {}; }
     void bind_drafter(draft::Drafter* d) override { drafter_ = d; }
+    std::size_t finalize_reserve_bytes() const noexcept override { return 0; }
     models::BatchSpec batch_spec() const noexcept override { return spec_; }
+    void warm_batch_graphs(std::span<const int>, std::span<const int>, std::size_t = 0) override {}
+    void set_slot_modifiers(int32_t, const Sampling&, std::span<const int32_t>) override {}
+    void clear_caches() override {}
+    models::KvMemoryStats kv_memory_stats() const noexcept override { return {}; }
 
     void init_batch_pool(const models::PoolConfig& cfg) override {
         spec_.max_slots = cfg.max_slots;

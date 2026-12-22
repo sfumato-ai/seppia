@@ -783,6 +783,7 @@ class Qwen4Runtime final : public ModelRuntime {
                               const SpecRoundHook* hook = nullptr) override;
 
     void copy_logits_to_host(const float* logits_dev, std::span<float> out_host) const override;
+    void clear_caches() override { clear_all_graphs(); }
     SpillStats spill_stats() const noexcept override;
     ElasticCacheState elastic_cache_state() const noexcept override {
         return weights_ ? model::summarize_elastic_cache_state(weights_->moe_cache,

@@ -52,6 +52,7 @@ class FakeBatchRuntime final : public models::ModelRuntime {
     const weights::Policy& resolved_policy() const noexcept override { return policy_; }
     uint64_t model_hash() const noexcept override { return 0x12345678ULL; }
     std::string_view family_name() const noexcept override { return "fake_batch"; }
+    std::string_view default_model_id() const noexcept override { return "fake-batch"; }
     int vocab_size() const noexcept override { return cfg_.vocab_size; }
     int max_ctx_tokens() const noexcept override { return max_ctx_; }
     kv::Format kv_format() const noexcept override { return kv_format_override; }
@@ -70,6 +71,9 @@ class FakeBatchRuntime final : public models::ModelRuntime {
     }
     std::size_t finalize_reserve_bytes() const noexcept override { return finalize_reserve_override; }
     models::BatchSpec batch_spec() const noexcept override { return spec_; }
+    void warm_batch_graphs(std::span<const int>, std::span<const int>, std::size_t = 0) override {}
+    void clear_caches() override {}
+    models::KvMemoryStats kv_memory_stats() const noexcept override { return {}; }
     void init_batch_pool(const models::PoolConfig& cfg) override {
         ++init_batch_pool_calls;
         spec_.max_slots = cfg.max_slots;

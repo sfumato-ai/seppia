@@ -569,6 +569,9 @@ class NemochonkRuntime final : public ModelRuntime {
 
     BatchSpec batch_spec() const noexcept override;
     void init_batch_pool(const PoolConfig& cfg) override;
+    void warm_batch_graphs(std::span<const int> slot_buckets,
+                           std::span<const int> verify_row_buckets,
+                           std::size_t vram_floor_bytes = 0) override;
     int grow_kv_pages(int target_pages) override;
     int shrink_kv_pages(int target_pages) override;
 
@@ -648,6 +651,7 @@ class NemochonkRuntime final : public ModelRuntime {
     const RuntimeConfig& runtime_cfg() const noexcept { return cfg_; }
     bool graphs_enabled() const noexcept { return graphs_enabled_; }
     uint64_t step_graph_captures() const noexcept { return step_graph_captures_; }
+    std::size_t step_graph_cache_size() const noexcept { return step_graphs_.entries.size(); }
 
     void flush_pending_gdp_if_needed(Stream s);
     void invalidate_step_graphs() noexcept { step_graphs_.clear(); }

@@ -274,6 +274,7 @@ class StrictVmmMockRuntime final : public models::ModelRuntime {
     const weights::Policy& resolved_policy() const noexcept override { return policy_; }
     uint64_t model_hash() const noexcept override { return 0x43604350ULL; }
     std::string_view family_name() const noexcept override { return "strict_vmm_mock"; }
+    std::string_view default_model_id() const noexcept override { return "strict-vmm-mock"; }
     int vocab_size() const noexcept override { return cfg_.vocab_size; }
     int max_ctx_tokens() const noexcept override { return spec_.max_kv_pages * spec_.page_tokens; }
     kv::Format kv_format() const noexcept override { return kv::Format::fp8; }
@@ -288,10 +289,15 @@ class StrictVmmMockRuntime final : public models::ModelRuntime {
     std::span<const int> verify_widths() const noexcept override { return widths_; }
     draft::SharedWeights shared_drafter_weights() const noexcept override { return {}; }
     void bind_drafter(draft::Drafter* d) override { has_drafter_ = (d != nullptr); }
+    std::size_t finalize_reserve_bytes() const noexcept override { return 0; }
     models::BatchSpec batch_spec() const noexcept override {
         std::lock_guard lk(mu_);
         return spec_;
     }
+    void warm_batch_graphs(std::span<const int>, std::span<const int>, std::size_t = 0) override {}
+    void set_slot_modifiers(int32_t, const Sampling&, std::span<const int32_t>) override {}
+    void clear_caches() override {}
+    models::KvMemoryStats kv_memory_stats() const noexcept override { return {}; }
 
     void init_batch_pool(const models::PoolConfig& cfg) override {
         std::lock_guard lk(mu_);

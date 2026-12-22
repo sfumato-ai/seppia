@@ -378,6 +378,7 @@ def _internal_h(spec: ScaffoldSpec) -> str:
         "    const weights::Policy& resolved_policy() const noexcept override { return cfg_.policy; }\n"
         "    uint64_t model_hash() const noexcept override { return 0; }\n"
         "    std::string_view family_name() const noexcept override { return k_family_name; }\n"
+        "    std::string_view default_model_id() const noexcept override { return k_family_name; }\n"
         "    int vocab_size() const noexcept override { return cfg_.model.vocab_size; }\n"
         "    int max_ctx_tokens() const noexcept override { return state_.max_ctx_tokens; }\n"
         "    kv::Format kv_format() const noexcept override { return cfg_.memory_plan.resolved_kv_format; }\n"
@@ -387,9 +388,20 @@ def _internal_h(spec: ScaffoldSpec) -> str:
         "    std::span<const int> verify_widths() const noexcept override { return {}; }\n"
         "    draft::SharedWeights shared_drafter_weights() const noexcept override { return {}; }\n"
         "    void bind_drafter(draft::Drafter* drafter) override { bound_drafter_ = drafter; }\n"
+        "    std::size_t finalize_reserve_bytes() const noexcept override { return 0; }\n"
         "    BatchSpec batch_spec() const noexcept override;\n"
         "    void init_batch_pool(const PoolConfig&) override {}\n"
+        "    void warm_batch_graphs(std::span<const int> slot_buckets,\n"
+        "                           std::span<const int> verify_row_buckets,\n"
+        "                           std::size_t vram_floor_bytes = 0) override;\n"
         "    void reset_state() override { reset_slot(0); }\n"
+        "    void set_slot_modifiers(int32_t, const Sampling&, std::span<const int32_t>) override {}\n"
+        "    void copy_slot(SlotRef, SlotRef) override {}\n"
+        "    SlotSampleResult sample_slot_logits(int32_t, const SlotSampling&, const uint32_t* = nullptr,\n"
+        "                                        int = 0) override {\n"
+        "        return {};\n"
+        "    }\n"
+        "    BatchResult step_batch(const BatchRequest&) override { return {}; }\n"
         "    void set_inputs(std::span<const int32_t>, int) override {}\n"
         "    const float* run_step(int) override { return nullptr; }\n"
         "    const float* run_step_eager(int) override { return nullptr; }\n"
@@ -400,7 +412,9 @@ def _internal_h(spec: ScaffoldSpec) -> str:
         "        std::span<const int32_t> = {}, const SpecRoundHook* = nullptr) override {\n"
         "        return {};\n"
         "    }\n"
-        "    void copy_logits_to_host(const float*, std::span<float>) const override {}\n\n"
+        "    void copy_logits_to_host(const float*, std::span<float>) const override {}\n"
+        "    void clear_caches() override { state_.step_graphs.clear(stream_.get()); }\n"
+        "    KvMemoryStats kv_memory_stats() const noexcept override { return {}; }\n\n"
         "    void load_weights();\n"
         "    void init_state();\n"
         "    void reset_slot(int32_t slot_id) override;\n"
@@ -483,6 +497,25 @@ def _state_cpp(spec: ScaffoldSpec) -> str:
             nn::Ctx mc = nn::Ctx::measure();
             forward_step(mc, 1);
             state_.scratch.resize(mc.total_bytes());
+        }}
+
+        void Runtime::warm_batch_graphs(std::span<const int> slot_buckets,
+                                        std::span<const int> verify_row_buckets,
+                                        std::size_t vram_floor_bytes) {{
+            (void)verify_row_buckets;
+            (void)vram_floor_bytes;
+            if (!cfg_.use_cuda_graphs) return;
+            const Stream s = stream_.get();
+            for (int bucket : slot_buckets) {{
+                if (bucket <= 0) continue;
+                const StepGraphKey key{{.rows = bucket, .flags = 0}};
+                if (state_.step_graphs.contains(key)) continue;
+                (void)model::capture_only(state_.step_graphs, key, s, [&] {{
+                    nn::Ctx ctx =
+                        nn::Ctx::over(state_.scratch.at(0), state_.scratch.capacity_bytes(), s);
+                    forward_step(ctx, bucket);
+                }});
+            }}
         }}
 
         void Runtime::reset_slot(int32_t slot_id) {{

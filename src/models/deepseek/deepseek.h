@@ -63,6 +63,9 @@ class DeepSeekRuntime final : public ModelRuntime {
     std::size_t finalize_reserve_bytes() const noexcept override;
     BatchSpec batch_spec() const noexcept override;
     void init_batch_pool(const PoolConfig& cfg) override;
+    void warm_batch_graphs(std::span<const int> slot_buckets,
+                           std::span<const int> verify_row_buckets,
+                           std::size_t vram_floor_bytes = 0) override;
     void reset_state() override;
     void reset_slot(int32_t slot_id) override;
     void set_slot_modifiers(int32_t slot_id, const Sampling& sampling,
@@ -99,6 +102,9 @@ class DeepSeekRuntime final : public ModelRuntime {
     bool wake_from_ram() override;
     void clear_caches() override;
     KvMemoryStats kv_memory_stats() const noexcept override;
+    std::size_t graph_cache_size() const noexcept {
+        return state_ ? state_->graphs.entries.size() : 0;
+    }
 
   private:
     struct EncodedImageSlice {
