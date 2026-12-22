@@ -1371,6 +1371,164 @@ void test_wave_r2_tier_node_leak_bound_and_atomic_cow() {
     }
 }
 
+void test_admit_slot_rejects_stale_match_aba_and_allows_radix_split() {
+    for (kv::Format fmt : {kv::Format::fp8, kv::Format::seal4}) {
+        const bool is_sealed = kv::is_sealed(fmt);
+        const int prompt_toks = is_sealed ? 512 : 64;
+        const int prompt_pages = prompt_toks / 16;
+        KvPoolConfig cfg{};
+        cfg.page_tokens = 16;
+        cfg.min_prefix_align_tokens = 16;
+        cfg.max_slots = 4;
+        cfg.reserved_max_pages = prompt_pages;
+        cfg.mapped_pages = prompt_pages;
+        cfg.grow_step_pages = prompt_pages;
+        cfg.branch_mode = models::BranchMode::any_page;
+        cfg.kv_format = fmt;
+        KvPool pool(cfg);
+
+        const auto prompt_a = make_tokens(prompt_toks, 1000);
+        const int32_t s0 = pool.admit_slot(1, {}, prompt_pages, 0);
+        SEPPIA_TEST_CHECK(s0 >= 0);
+        (void)pool.seal_pages(s0, prompt_a);
+        pool.release_slot(s0);
+
+        auto query_a = prompt_a;
+        query_a.push_back(9999);
+        const KvMatchResult stale_match = pool.match_prefix(query_a);
+        SEPPIA_TEST_CHECK(!stale_match.page_ids.empty());
+
+        const auto prompt_b = make_tokens(prompt_toks, 50000);
+        const int32_t s1 = pool.admit_slot(2, {}, prompt_pages, 0);
+        SEPPIA_TEST_CHECK(s1 >= 0);
+        (void)pool.seal_pages(s1, prompt_b);
+        pool.release_slot(s1);
+
+        const int32_t stale_slot = pool.admit_slot(3, stale_match, 0, 0);
+        SEPPIA_TEST_EQ(stale_slot, -1);
+        pool.verify_invariants();
+    }
+
+    {
+        KvPoolConfig cfg{};
+        cfg.page_tokens = 16;
+        cfg.min_prefix_align_tokens = 16;
+        cfg.max_slots = 4;
+        cfg.reserved_max_pages = 80;
+        cfg.mapped_pages = 80;
+        cfg.grow_step_pages = 32;
+        cfg.checkpoint_slots = 1;
+        cfg.branch_mode = models::BranchMode::checkpointed;
+        cfg.kv_format = kv::Format::seal4;
+        KvPool pool(cfg);
+
+        const auto prompt_a = make_tokens(512, 2000);
+        const int32_t s0 = pool.admit_slot(1, {}, 32, 0);
+        SEPPIA_TEST_CHECK(s0 >= 0);
+        (void)pool.seal_pages(s0, prompt_a);
+        const auto ck_a = pool.attach_checkpoint(s0, prompt_a, {}, false, false);
+        SEPPIA_TEST_EQ(ck_a.checkpoint_slot, 0);
+        pool.release_slot(s0);
+
+        auto query_a = prompt_a;
+        query_a.push_back(7777);
+        const KvMatchResult stale_seal_match = pool.match_prefix(query_a);
+        SEPPIA_TEST_EQ(stale_seal_match.checkpoint_slot, 0);
+        SEPPIA_TEST_CHECK(!stale_seal_match.checkpoint_tail_pages.empty());
+
+        pool.discard_checkpoint(0);
+        const auto prompt_b = make_tokens(512, 60000);
+        const int32_t s1 = pool.admit_slot(2, {}, 32, 0);
+        SEPPIA_TEST_CHECK(s1 >= 0);
+        (void)pool.seal_pages(s1, prompt_b);
+        const auto ck_b = pool.attach_checkpoint(s1, prompt_b, {}, false, false);
+        SEPPIA_TEST_EQ(ck_b.checkpoint_slot, 0);
+        pool.release_slot(s1);
+
+        const int32_t stale_slot = pool.admit_slot(3, stale_seal_match, 0, 0);
+        SEPPIA_TEST_EQ(stale_slot, -1);
+        pool.verify_invariants();
+    }
+
+    {
+        KvPoolConfig cfg{};
+        cfg.page_tokens = 16;
+        cfg.min_prefix_align_tokens = 16;
+        cfg.max_slots = 4;
+        cfg.reserved_max_pages = 32;
+        cfg.mapped_pages = 32;
+        cfg.grow_step_pages = 16;
+        cfg.checkpoint_slots = 1;
+        cfg.branch_mode = models::BranchMode::checkpointed;
+        cfg.kv_format = kv::Format::fp8;
+        KvPool pool(cfg);
+
+        const auto prompt_a = make_tokens(64, 3000);
+        const int32_t s0 = pool.admit_slot(1, {}, 4, 0);
+        SEPPIA_TEST_CHECK(s0 >= 0);
+        (void)pool.seal_pages(s0, prompt_a);
+        const auto ck_a = pool.attach_checkpoint(s0, prompt_a, {}, false, false);
+        SEPPIA_TEST_EQ(ck_a.checkpoint_slot, 0);
+        pool.release_slot(s0);
+
+        auto query_a = prompt_a;
+        query_a.push_back(8888);
+        const KvMatchResult stale_ckpt_match = pool.match_prefix(query_a);
+        SEPPIA_TEST_EQ(stale_ckpt_match.checkpoint_slot, 0);
+        SEPPIA_TEST_EQ(stale_ckpt_match.page_ids.size(), std::size_t{4});
+
+        const auto prompt_b = make_tokens(64, 70000);
+        const int32_t s1 = pool.admit_slot(2, {}, 4, 0);
+        SEPPIA_TEST_CHECK(s1 >= 0);
+        (void)pool.seal_pages(s1, prompt_b);
+        const auto ck_b = pool.attach_checkpoint(s1, prompt_b, {}, false, false);
+        SEPPIA_TEST_EQ(ck_b.checkpoint_slot, 0);
+        pool.release_slot(s1);
+
+        const int32_t stale_slot = pool.admit_slot(3, stale_ckpt_match, 1, 0);
+        SEPPIA_TEST_EQ(stale_slot, -1);
+        pool.verify_invariants();
+    }
+
+    {
+        KvPoolConfig cfg{};
+        cfg.page_tokens = 16;
+        cfg.min_prefix_align_tokens = 16;
+        cfg.max_slots = 4;
+        cfg.reserved_max_pages = 32;
+        cfg.mapped_pages = 32;
+        cfg.grow_step_pages = 16;
+        cfg.branch_mode = models::BranchMode::any_page;
+        cfg.kv_format = kv::Format::fp8;
+        KvPool pool(cfg);
+
+        const auto prompt_a = make_tokens(64, 4000);
+        const int32_t s0 = pool.admit_slot(1, {}, 4, 0);
+        SEPPIA_TEST_CHECK(s0 >= 0);
+        (void)pool.seal_pages(s0, prompt_a);
+        pool.release_slot(s0);
+
+        auto query_a = prompt_a;
+        for (int i = 0; i < 16; ++i) query_a.push_back(9000 + i);
+        const KvMatchResult split_match = pool.match_prefix(query_a);
+        SEPPIA_TEST_EQ(split_match.page_ids.size(), std::size_t{4});
+
+        auto branch = prompt_a;
+        for (int i = 32; i < 64; ++i) branch[static_cast<std::size_t>(i)] = 80000 + i;
+        const int32_t s_branch = pool.admit_slot(2, {}, 4, 0);
+        SEPPIA_TEST_CHECK(s_branch >= 0);
+        (void)pool.seal_pages(s_branch, branch);
+        pool.release_slot(s_branch);
+
+        const int32_t s_admit = pool.admit_slot(3, split_match, 1, 0);
+        SEPPIA_TEST_CHECK(s_admit >= 0);
+        const KvSealResult sr = pool.seal_pages(s_admit, query_a);
+        SEPPIA_TEST_EQ(sr.newly_sealed_pages, 1);
+        pool.release_slot(s_admit);
+        pool.verify_invariants();
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -1391,5 +1549,6 @@ int main() {
         test_checkpoint_lifecycle_all_kv_formats();
         test_checkpoint_ancestry_ladder_and_evict_queue_skip();
         test_wave_r2_tier_node_leak_bound_and_atomic_cow();
+        test_admit_slot_rejects_stale_match_aba_and_allows_radix_split();
     });
 }

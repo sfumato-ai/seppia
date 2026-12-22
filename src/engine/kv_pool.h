@@ -37,6 +37,7 @@ struct KvMatchResult {
     uint64_t tier_store_id = 0;
     std::vector<int32_t> page_ids;
     std::vector<int32_t> checkpoint_tail_pages;
+    uint64_t match_epoch = 0;
 };
 
 struct KvStepReserveRequest {
@@ -242,6 +243,7 @@ class KvPool {
         int32_t refcount = 0;
         int32_t radix_node = k_invalid_node;
         int32_t checkpoint_slot = -1;
+        uint64_t epoch = 0;
         bool is_in_free_heap = false;
     };
 
@@ -393,6 +395,7 @@ class KvPool {
     int alive_radix_nodes_ = 0;
     uint64_t lru_clock_ = 0;
     uint64_t admit_clock_ = 0;
+    uint64_t page_epoch_ = 1;
     uint64_t prefix_queries_ = 0;
     uint64_t prefix_hit_tokens_ = 0;
     uint64_t prefix_query_tokens_ = 0;
@@ -407,6 +410,7 @@ class KvPool {
     std::priority_queue<EvictEntry, std::vector<EvictEntry>, std::greater<EvictEntry>> evict_heap_;
     std::vector<int32_t> free_checkpoint_slots_;
     std::vector<int32_t> checkpoint_owner_node_;
+    std::vector<uint64_t> checkpoint_epochs_;
     std::vector<SealCheckpoint> seal_checkpoints_;
     std::vector<TierNode> tier_nodes_;
     std::vector<int32_t> free_tier_nodes_;
