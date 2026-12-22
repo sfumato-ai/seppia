@@ -1347,7 +1347,30 @@ void test_lm_head_wide_no_dequant_fallback(Rng& rng, const GpuContext& gpu) {
                               std::string::npos);
             const auto got = d_logits.download();
             const auto ref = cpu_gemm_ref(x, w_bf, m, k_vocab, k_hidden);
-            SEPPIA_TEST_CHECK(rel_l2(got, ref) < 3e-2);
+            const nn::HeadPath hp = nn::pick_head_path(w_desc, m, gpu.facts, gpu.paths,
+                                                       kernels::blas::supports_mxfp8_gemm());
+            const bool quant_act =
+                (w_desc.format == weights::DenseFormat::fp8 && hp == nn::HeadPath::block_gemm_120a);
+            SEPPIA_TEST_CHECK(rel_l2(got, ref) < (quant_act ? 5e-2 : 3e-2));
+            if (quant_act) {
+                std::vector<__nv_bfloat16> x_exact(std::size_t(m) * k_hidden);
+                for (int r = 0; r < m; ++r) {
+                    for (int col = 0; col < k_hidden; ++col) {
+                        const uint8_t code = static_cast<uint8_t>(
+                            ((rng.next() & 1u) << 7) | ((4u + (rng.next() % 8u)) << 3) |
+                            (rng.next() & 7u));
+                        x_exact[std::size_t(r) * k_hidden + col] =
+                            __float2bfloat16_rn(fp8_e4m3_to_f32(code));
+                    }
+                }
+                DeviceArray<__nv_bfloat16> d_xe(x_exact);
+                DeviceArray<float> d_le(std::size_t(m) * k_vocab);
+                nn::Ctx ce = nn::Ctx::over(scratch.at(0), scratch.capacity_bytes(), gpu.stream.get());
+                head.forward(ce, {d_xe.get(), m, k_hidden}, {d_le.get(), m, k_vocab});
+                gpu.sync();
+                SEPPIA_TEST_CHECK(rel_l2(d_le.download(), cpu_gemm_ref(x_exact, w_bf, m, k_vocab, k_hidden)) <
+                                  3e-2);
+            }
         }
     }
 }

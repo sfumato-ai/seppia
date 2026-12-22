@@ -2772,10 +2772,14 @@ bool test_prefill_moe_nvfp4_120a(const GpuContext& ctx, Rng& rng) {
                 moe::wgemm_down(moe_nv.experts, pf.d_act.get(), tokens, pf.work, pf.d_down.get(), pol, ctx.stream.get());
                 moe::combine(pf.d_down.get(), pf.d_wts.get(), tokens, pf.d_out.get(), ctx.stream.get(), k_q4);
                 ctx.sync();
-                const double l2 = rel_l2(bf16_download(d_out_nv), to_f64_vec(bf16_download(pf.d_out)));
-                ok &= (std::isfinite(l2) && l2 < 0.015);
-                std::printf("%s nn::MoE::prefill end-to-end T=%d (nvfp4_bf16tc vs W4A16): rel_l2=%.6f\n",
-                            l2 < 0.015 ? "PASS" : "FAIL", tokens, l2);
+                const auto got_nv = bf16_download(d_out_nv);
+                const double l2_paths = rel_l2(got_nv, to_f64_vec(bf16_download(d_out_ref)));
+                const double l2_wgemm = rel_l2(got_nv, to_f64_vec(bf16_download(pf.d_out)));
+                const bool pass = (std::isfinite(l2_paths) && l2_paths < 1.0e-3 &&
+                                   std::isfinite(l2_wgemm) && l2_wgemm < 1.0e-2);
+                ok &= pass;
+                std::printf("%s nn::MoE::prefill end-to-end T=%d (W4A16): self_l2=%.6f vs_wgemm=%.6f\n",
+                            pass ? "PASS" : "FAIL", tokens, l2_paths, l2_wgemm);
             } else {
                 ctx.sync();
                 char tag[96];

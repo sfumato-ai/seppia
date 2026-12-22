@@ -152,7 +152,7 @@ void run_linear_parity(const GpuContext& gpu, Rng& rng, const char* tag, const w
             for (int r = 0; r < m; ++r) {
                 for (int c = 0; c < w.cols; ++c) {
                     const std::size_t idx = sz(r, w.cols) + sz(c);
-                    x_exact[idx] = (c == 0) ? 6.0f : k_e2m1_vals[rng.next() % 15u];
+                    x_exact[idx] = ((c % 16) == 0) ? 6.0f : k_e2m1_vals[rng.next() % 15u];
                 }
             }
             run_one(x_exact, " [exact-e2m1]", 5.0e-3, 0.9999);
