@@ -1,21 +1,21 @@
 #include "l0_common.h"
 
-#include "core/bump.h"
 #include "core/convert.h"
+#include "core/math.h"
 #include "core/memory.h"
 #include "kernels/blas/blas.h"
 #include "models/common/vision.h"
 
-#include <cuda_bf16.h>
 #include <cuda_runtime.h>
 
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
-#include <cstdio>
 #include <cstring>
 #include <stdexcept>
+#include <string_view>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -59,9 +59,14 @@ void test_stage_plan_and_guards(GpuContext& ctx) {
     cuda::DeviceBuffer ok_buf(16384u);
     const vh::StageBuffer ok_stage{static_cast<std::byte*>(ok_buf.data()), 8192u, 16384u};
     {
-        const auto pro = streamer.begin_prologue_and_layer0(storage, ok_stage, 0u, 4096u, 4096u,
-                                                            4096u, 2, ctx.stream.get());
-        SEPPIA_TEST_CHECK(pro.data() == ok_stage.slot(1));
+        auto pro = streamer.begin_prologue_and_layer0(storage, ok_stage, 0u, 4096u, 4096u, 4096u, 2,
+                                                      ctx.stream.get());
+        SEPPIA_TEST_CHECK(pro && pro.data() == ok_stage.slot(1));
+        auto moved_ctor(std::move(pro));
+        SEPPIA_TEST_CHECK(!pro && moved_ctor.data() == ok_stage.slot(1));
+        vh::LayerStreamer::Lease moved_assign;
+        moved_assign = std::move(moved_ctor);
+        SEPPIA_TEST_CHECK(!moved_ctor && moved_assign.data() == ok_stage.slot(1));
         SEPPIA_TEST_THROWS((void)streamer.acquire_layer(storage, 0, 2, ok_stage, 4096u, 4096u,
                                                         ctx.stream.get()),
                            std::runtime_error);
@@ -69,11 +74,16 @@ void test_stage_plan_and_guards(GpuContext& ctx) {
             (void)streamer.acquire_epilogue(storage, ok_stage, 12288u, 4096u, ctx.stream.get()),
             std::runtime_error);
     }
+    {
+        const auto ep =
+            streamer.acquire_epilogue(storage, ok_stage, 12288u, 4096u, ctx.stream.get());
+        SEPPIA_TEST_CHECK(ep && ep.data() == ok_stage.base);
+    }
     ctx.sync();
 }
 
 void run_streamer_case(GpuContext& ctx, int num_layers, int pro_k, int lay_k, int epi_k,
-                       bool skip_epilogue_first_pass) {
+                       bool skip_epilogue_first_pass, int repeat_passes) {
     constexpr int k_m = 512;
     constexpr int k_n = 128;
 
@@ -171,7 +181,7 @@ void run_streamer_case(GpuContext& ctx, int num_layers, int pro_k, int lay_k, in
     if (skip_epilogue_first_pass) {
         run_pass(stream_streamer, stream_storage, static_cast<uint16_t*>(got_out.data()), false);
     }
-    for (int pass = 0; pass < 3; ++pass) {
+    for (int pass = 0; pass < repeat_passes; ++pass) {
         run_pass(stream_streamer, stream_storage, static_cast<uint16_t*>(got_out.data()), true);
     }
     ctx.sync();
@@ -188,18 +198,24 @@ void run_streamer_case(GpuContext& ctx, int num_layers, int pro_k, int lay_k, in
 
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    bool fast = false;
+    for (int i = 1; i < argc; ++i) {
+        if (std::string_view(argv[i]) == "--fast") fast = true;
+    }
     if (skip_without_gpu()) return seppia::test::k_skip_code;
-    return seppia::test::run("models_vision_streamer", [] {
+    return seppia::test::run("models_vision_streamer", [fast] {
         GpuContext ctx;
-        run_streamer_case(ctx, 2, 256, 256, 256, false);
+        run_streamer_case(ctx, 2, 256, 256, 256, false, 1);
         ctx.sync();
 
         VramScope vram;
         test_stage_plan_and_guards(ctx);
-        for (int num_layers : {0, 1, 2, 3, 4}) {
-            run_streamer_case(ctx, num_layers, 512, 256, 256, false);
-            run_streamer_case(ctx, num_layers, 256, 256, 1536, true);
+        const int max_layers = fast ? 2 : 4;
+        const int repeat_passes = fast ? 2 : 3;
+        for (int num_layers = 0; num_layers <= max_layers; ++num_layers) {
+            run_streamer_case(ctx, num_layers, 512, 256, 256, false, repeat_passes);
+            run_streamer_case(ctx, num_layers, 256, 256, 1536, true, repeat_passes);
         }
         ctx.sync();
         vram.check_clean("models_vision_streamer");

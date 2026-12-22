@@ -113,6 +113,7 @@ class LayerStreamer {
                                          Stream compute_stream);
 
   private:
+    void wait_epilogue_if_recorded();
     void release_lease(Lease::Kind kind, Stream compute_stream) noexcept;
     void check_pending_error();
 

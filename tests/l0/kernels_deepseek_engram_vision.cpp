@@ -164,7 +164,7 @@ void test_vit_2d_rope_aligner_and_geometry(GpuContext& ctx) {
     }
 }
 
-void test_deepseek_vision_streaming_vs_resident_busy_stream(GpuContext& ctx) {
+void test_deepseek_vision_streaming_vs_resident_busy_stream(GpuContext& ctx, int iters) {
     test::TempDir tmp("ds_vision_stream_race_l0");
     const std::filesystem::path mmproj_path = tmp.child("deepseek-vit-2l.gguf");
 
@@ -251,7 +251,7 @@ void test_deepseek_vision_streaming_vs_resident_busy_stream(GpuContext& ctx) {
     std::vector<uint16_t> ref_emb(elems);
     CUDA_CHECK(cudaMemcpy(ref_emb.data(), ref_dev.data(), ref_dev.bytes(), cudaMemcpyDeviceToHost));
 
-    for (int iter = 0; iter < 4; ++iter) {
+    for (int iter = 0; iter < iters; ++iter) {
         const cuda::DeviceBuffer got_dev = enc_stream.encode(rgb.data(), k_img, k_img);
         ctx.sync();
         SEPPIA_TEST_EQ(got_dev.bytes(), ref_dev.bytes());
@@ -284,12 +284,12 @@ int main(int argc, char** argv) {
     }
     if (skip_without_gpu()) return 0;
     GpuContext ctx;
-    test_deepseek_vision_streaming_vs_resident_busy_stream(ctx);
+    test_deepseek_vision_streaming_vs_resident_busy_stream(ctx, 1);
     ctx.sync();
     VramScope vram;
     test_engram_gate_and_image_mask(ctx, fast);
     test_vit_2d_rope_aligner_and_geometry(ctx);
-    test_deepseek_vision_streaming_vs_resident_busy_stream(ctx);
+    test_deepseek_vision_streaming_vs_resident_busy_stream(ctx, fast ? 1 : 4);
     ctx.sync();
     vram.check_clean("kernels_deepseek_engram_vision");
     std::printf("[PASS] kernels_deepseek_engram_vision\n");

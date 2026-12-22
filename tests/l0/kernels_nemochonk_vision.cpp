@@ -306,7 +306,8 @@ void test_pixtral_vision_encoder_gguf_mmproj(const gpu::Facts& facts, Stream str
     SEPPIA_TEST_CHECK(l2 > 1e-4);
 }
 
-void test_pixtral_vision_streaming_vs_resident_busy_stream(const gpu::Facts& facts, Stream stream) {
+void test_pixtral_vision_streaming_vs_resident_busy_stream(const gpu::Facts& facts, Stream stream,
+                                                          bool fast_mode) {
     test::TempDir tmp("nc_vision_stream_race_l0");
     const std::filesystem::path mmproj_path = tmp.child("mmproj-2l-BF16.gguf");
 
@@ -414,7 +415,8 @@ void test_pixtral_vision_streaming_vs_resident_busy_stream(const gpu::Facts& fac
         static_cast<std::size_t>(ref_out.merged_h) * ref_out.merged_w * llm_hidden;
     const auto ref_emb = download<uint16_t>(ref_out.patch_embeddings, elems);
 
-    for (int iter = 0; iter < 4; ++iter) {
+    const int iters = fast_mode ? 1 : 4;
+    for (int iter = 0; iter < iters; ++iter) {
         const nc::EncodedVisionImage got_out = enc_stream.encode(rgb.data(), k_img, k_img);
         SEPPIA_TEST_EQ(got_out.merged_h, ref_out.merged_h);
         SEPPIA_TEST_EQ(got_out.merged_w, ref_out.merged_w);
@@ -449,6 +451,7 @@ int main(int argc, char** argv) {
         GpuContext gpu;
         test_pixtral_vision_kernels(fast_mode, gpu.stream.get());
         test_pixtral_vision_encoder_gguf_mmproj(gpu.facts, gpu.stream.get());
-        test_pixtral_vision_streaming_vs_resident_busy_stream(gpu.facts, gpu.stream.get());
+        test_pixtral_vision_streaming_vs_resident_busy_stream(gpu.facts, gpu.stream.get(),
+                                                              fast_mode);
     });
 }

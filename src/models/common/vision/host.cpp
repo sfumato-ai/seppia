@@ -121,6 +121,13 @@ void LayerStreamer::release_lease(Lease::Kind kind, Stream compute_stream) noexc
     has_active_lease_ = false;
 }
 
+void LayerStreamer::wait_epilogue_if_recorded() {
+    if (epilogue_recorded_) {
+        epilogue_done_.wait(copy_stream_.get());
+        epilogue_recorded_ = false;
+    }
+}
+
 void LayerStreamer::check_pending_error() {
     if (pending_release_error_ != cudaSuccess) {
         CUDA_CHECK(std::exchange(pending_release_error_, cudaSuccess));
@@ -154,10 +161,7 @@ LayerStreamer::Lease LayerStreamer::begin_prologue_and_layer0(
         SEPPIA_CHECK(layer_stride_bytes <= stage.slot_stride_bytes,
                      "LayerStreamer::begin_prologue_and_layer0: layer exceeds staging slot");
     }
-    if (epilogue_recorded_) {
-        epilogue_done_.wait(copy_stream_.get());
-        epilogue_recorded_ = false;
-    }
+    wait_epilogue_if_recorded();
     compute_done_[1].wait(copy_stream_.get());
     if (pro_bytes > 0) {
         CUDA_CHECK(cudaMemcpyAsync(stage.slot(1), st.host_base() + pro_off, pro_bytes,
@@ -202,6 +206,7 @@ LayerStreamer::Lease LayerStreamer::acquire_layer(const WeightStorage& st, int i
             layers_off + static_cast<std::size_t>(i + 1) * layer_stride_bytes;
         SEPPIA_CHECK(nxt_off <= st.total_bytes && layer_stride_bytes <= st.total_bytes - nxt_off,
                      "LayerStreamer::acquire_layer: next layer range out of bounds");
+        wait_epilogue_if_recorded();
         compute_done_[nxt].wait(copy_stream_.get());
         if (layer_stride_bytes > 0) {
             CUDA_CHECK(cudaMemcpyAsync(stage.slot(nxt), st.host_base() + nxt_off, layer_stride_bytes,
@@ -229,6 +234,7 @@ LayerStreamer::Lease LayerStreamer::acquire_epilogue(const WeightStorage& st,
     }
     SEPPIA_CHECK(stage.base != nullptr && ep_bytes <= stage.total_bytes,
                  "LayerStreamer::acquire_epilogue: epilogue exceeds staging buffer");
+    wait_epilogue_if_recorded();
     compute_done_[0].wait(copy_stream_.get());
     compute_done_[1].wait(copy_stream_.get());
     if (ep_bytes > 0) {

@@ -705,6 +705,9 @@ void VisionEncoder::run_forward(nn::Ctx& c, std::span<const float> rgb_norm_host
         return lin;
     };
 
+    const std::byte* const meas_base =
+        storage_.is_resident() ? storage_.resident_base() : storage_.host_base();
+
     auto x = c.alloc<__nv_bfloat16>(n_patches, d);
 
     {
@@ -716,7 +719,7 @@ void VisionEncoder::run_forward(nn::Ctx& c, std::span<const float> rgb_norm_host
         auto proj_out = c.alloc<__nv_bfloat16>(n_patches, d);
 
         vision_host::LayerStreamer::Lease pro_lease;
-        const std::byte* pro_base = storage_.host_base() + prologue_off_;
+        const std::byte* pro_base = meas_base + prologue_off_;
         if (!c.is_measuring()) {
             CUDA_CHECK(cudaMemcpyAsync(rgb_dev.data, rgb_norm_host.data(),
                                        rgb_norm_host.size() * sizeof(float), cudaMemcpyHostToDevice,
@@ -743,7 +746,7 @@ void VisionEncoder::run_forward(nn::Ctx& c, std::span<const float> rgb_norm_host
     for (int l = 0; l < cfg_.num_layers; ++l) {
         const LayerDesc& ld = layers_[static_cast<std::size_t>(l)];
         vision_host::LayerStreamer::Lease layer_lease;
-        const std::byte* lb = storage_.host_base() + ld.layer_off;
+        const std::byte* lb = meas_base + ld.layer_off;
         if (!c.is_measuring()) {
             layer_lease = streamer_.acquire_layer(storage_, l, cfg_.num_layers, stage, layers_off_,
                                                   max_layer_bytes_, c.stream);
@@ -825,7 +828,7 @@ void VisionEncoder::run_forward(nn::Ctx& c, std::span<const float> rgb_norm_host
     {
         auto ep_sc = c.scope();
         vision_host::LayerStreamer::Lease ep_lease;
-        const std::byte* eb = storage_.host_base() + epilogue_off_;
+        const std::byte* eb = meas_base + epilogue_off_;
         if (!c.is_measuring()) {
             ep_lease = streamer_.acquire_epilogue(storage_, stage, epilogue_off_, epilogue_bytes_,
                                                   c.stream);
