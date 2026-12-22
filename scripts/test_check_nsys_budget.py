@@ -340,7 +340,6 @@ def test_wave2a_kernel_classification() -> None:
 def test_startup_host_register_and_vmm_ioctl_storms() -> None:
     with tempfile.TemporaryDirectory(prefix="nsys_startup_") as td:
         tmp = Path(td)
-        # 5,600 ms cudaHostRegister occurring BEFORE KERNEL.MIN(start) = 1_000_000_000 ns
         pre_t = 100_000_000
         hr_db = _build_clean_trace(
             tmp / "host_reg.sqlite",
@@ -358,7 +357,6 @@ def test_startup_host_register_and_vmm_ioctl_storms() -> None:
             == 1
         )
 
-        # 23,226 cuMemCreate / cuMemMap / cuMemSetAccess calls during [trace_t0, decode_w0)
         vmm_calls: list[tuple[int, int, str]] = []
         base_t = 200_000_000
         for i in range(23_226):
@@ -374,7 +372,6 @@ def test_startup_host_register_and_vmm_ioctl_storms() -> None:
         assert any(v["gate"] == "startup_vmm_handles" for v in vrep["violations"])
         assert cnb.main(["--sqlite", str(vmm_db), "--layers", "4", "--max-vmm-handles", "500", "--strict"]) == 1
 
-        # Missing CUPTI_ACTIVITY_KIND_DRIVER fails closed under --strict-startup, passes gracefully when off
         no_drv_db = _build_clean_trace(tmp / "no_drv.sqlite", rounds=2, layers=4, include_driver_table=False)
         rep_soft = cnb.analyze_sqlite(no_drv_db, layers=4, strict_startup=False)
         assert rep_soft["passed"]
@@ -394,10 +391,8 @@ def test_arch_and_layer_mismatch_fail_closed_exit_2() -> None:
         saved = json.loads(base_89.read_text(encoding="utf-8"))
         assert saved["gpu_arch"] == "sm_89"
 
-        # sm_86 compared against sm_89 baseline MUST fail closed with exit 2
         assert cnb.main(["--sqlite", str(db_86), "--layers", "4", "--baseline", str(base_89)]) == 2
 
-        # sm_120 vs sm_120a distinguished cleanly via --arch override -> exit 2
         db_120 = _build_clean_trace(tmp / "sm120.sqlite", rounds=3, layers=4, gpu_cc=(12, 0))
         base_120a = tmp / "base_sm120a.json"
         assert (
@@ -406,16 +401,12 @@ def test_arch_and_layer_mismatch_fail_closed_exit_2() -> None:
         )
         assert cnb.main(["--sqlite", str(db_120), "--layers", "4", "--arch", "sm_120", "--baseline", str(base_120a)]) == 2
 
-        # layers / gdn_layers mismatch -> exit 2
         assert cnb.main(["--sqlite", str(db_89), "--layers", "4", "--gdn-layers", "20", "--baseline", str(base_89)]) == 2
 
 
 def test_per_kernel_regression_catches_diluted_q4_topk() -> None:
     with tempfile.TemporaryDirectory(prefix="nsys_kern_") as td:
         tmp = Path(td)
-        # dflash2 category is dominated by int4_g32_gemv (3.0ms), while q4_topk is 0.15ms.
-        # A +40% regression on q4_topk (+0.06ms) is only +1.9% of dflash2 (< 3% category bar!),
-        # so ONLY per-kernel hot_kernels diff catches it.
         base_db = _build_clean_trace(
             tmp / "base.sqlite", rounds=4, layers=4, q4_topk_us=150, dflash_bulk_us=3000
         )
@@ -440,11 +431,14 @@ def test_per_kernel_regression_catches_diluted_q4_topk() -> None:
             ]
         )
         assert rc == 1, f"diluted +40% q4_topk regression must fail, got rc={rc}"
-        diff = json.loads(out_json.read_text(encoding="utf-8"))["baseline_diff"]
+        out_data = json.loads(out_json.read_text(encoding="utf-8"))
+        diff = out_data["baseline_diff"]
         cat_status = {r["name"]: r["status"] for r in diff["rows"]}
         assert cat_status["dflash2"] == "OK", f"expected dflash2 category to be diluted OK, got {cat_status}"
         reg_names = {r["name"] for r in diff["regressions"]}
         assert "kernel:q4_topk_kernel" in reg_names, f"expected kernel:q4_topk_kernel regression, got {reg_names}"
+        report_txt = cnb.format_report(out_data, diff)
+        assert "kernel:q4_topk_kernel" in report_txt
 
 
 def main() -> int:

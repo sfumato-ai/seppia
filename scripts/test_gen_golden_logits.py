@@ -8,6 +8,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import gen_golden_logits as ggl  # noqa: E402
@@ -57,6 +58,7 @@ class GenGoldenLogitsTests(unittest.TestCase):
             lambda d: d.__setitem__("schema_version", 2),
             lambda d: d.__setitem__("family", "nonexistent_family"),
             lambda d: d.__setitem__("reference_oracle", "mystery_oracle"),
+            lambda d: d.__setitem__("prompts_sha256", "z" * 64),
             lambda d: d.__setitem__("max_kl_budget", -0.1),
             lambda d: d.__setitem__("min_top1_agreement", 1.5),
             lambda d: d["cases"][0]["prefill"].__setitem__("logsumexp", float("nan")),
@@ -104,6 +106,52 @@ class GenGoldenLogitsTests(unittest.TestCase):
         manifest_path = root / "tests" / "golden" / "hf_fixtures.json"
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
         self.assertEqual(len(manifest["files"]), 2)
+
+    def test_seppia_bf16_eager_baseline_stamps_prompts_sha256(self) -> None:
+        prompts = [{"name": "p1", "messages": [{"role": "user", "content": "hi"}]}]
+        fp = ggl.fingerprint_logits([0.1, 2.5, -0.3, 1.2], top_k=4)
+        raw_from_cli = {
+            "schema_version": 1,
+            "family": "unknown",
+            "checkpoint_id": "model.gguf",
+            "reference_oracle": "seppia_bf16_eager",
+            "max_kl_budget": 0.005,
+            "min_top1_agreement": 1.0,
+            "cases": [
+                {
+                    "name": "p1",
+                    "messages": prompts[0]["messages"],
+                    "prompt_ids": [1, 2, 3],
+                    "prefill": fp,
+                    "decode": [dict(fp, input_token=1, pos=3)],
+                    "greedy_tokens": [1, 1],
+                }
+            ],
+        }
+        with tempfile.TemporaryDirectory(prefix="seppia_eager_base_") as td:
+            tmp = Path(td)
+            prompts_path = tmp / "prompts.json"
+            out_path = tmp / "out.json"
+            prompts_path.write_text(json.dumps(prompts), encoding="utf-8")
+
+            def fake_run(cmd: list[str], **_kw: object) -> mock.Mock:
+                self.assertIn("--record-logits", cmd)
+                out_path.write_text(json.dumps(raw_from_cli), encoding="utf-8")
+                return mock.Mock(returncode=0, stdout="", stderr="")
+
+            with mock.patch.object(ggl.subprocess, "run", side_effect=fake_run):
+                ggl.run_seppia_bf16_eager_baseline(
+                    Path("seppia"),
+                    Path("model.gguf"),
+                    prompts_path,
+                    out_path,
+                    decode_steps=1,
+                    family="qwen4",
+                )
+            stamped = json.loads(out_path.read_text(encoding="utf-8"))
+            self.assertEqual(stamped["prompts_sha256"], ggl.compute_prompts_sha256(prompts))
+            self.assertEqual(stamped["family"], "qwen4")
+            ggl.validate_golden_doc(stamped)
 
 
 if __name__ == "__main__":

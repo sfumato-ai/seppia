@@ -1637,7 +1637,6 @@ class ReleaseGateGpuTests(unittest.TestCase):
         self.assertIn("KV reuse", errs)
 
     def test_v084_validate_json_fail_closed_pruned_head_and_host_kv_parity(self) -> None:
-        # 1. All 6 canonical ArchFamilies + deepseek/muse_glimmer/F1 slots exist
         self.assertEqual(
             set(gate.CANONICAL_ARCH_FAMILIES),
             {"inkling2", "qwen35", "qwen4", "deepseek", "nemochonk", "muse_glimmer"},
@@ -1647,7 +1646,6 @@ class ReleaseGateGpuTests(unittest.TestCase):
         self.assertTrue({"A6_deepseek_golden", "A7_muse_glimmer_golden", "F1_tiny_fixtures_golden"} <= case_ids)
         self.assertFalse(hasattr(gate, "LOGIT_KL_RE"))
 
-        # 2. parse_validate_json_doc passes valid JSON and fails closed on null/NaN/missing/non-finite
         good_val = {
             "pass": True,
             "max_kl": 0.0002,
@@ -1677,7 +1675,6 @@ class ReleaseGateGpuTests(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 gate.parse_validate_json_doc(mut)
 
-        # 3. evaluate_case_floors fails closed on null/NaN logit_kl_max, non_finite, prompt mismatch, pruned_unembed
         self.assertTrue(
             any("null or non-finite" in f for f in gate.evaluate_case_floors("E1_mem_leak_and_quality", {"logit_kl_max": None, "perf_warns": []}))
         )
@@ -1698,7 +1695,6 @@ class ReleaseGateGpuTests(unittest.TestCase):
             [],
         )
 
-        # 4. Z1 ±5% host-KV budget parity and pruned_unembed_active structural read
         gib = 1024 ** 3
         plan = {
             "is_feasible": True,
@@ -1736,6 +1732,22 @@ class ReleaseGateGpuTests(unittest.TestCase):
         )
         plan_with_reason = {"is_feasible": True, "host_kv_budget_bytes": 0, "host_kv_disable_reason": "cgroup memory.max tight"}
         self.assertEqual(gate.validate_plan_vs_stats_parity(plan_with_reason, stats_collapsed), [])
+
+        b1_spec = next(s for s in gate.CASE_SPECS if s["id"] == "B1_tight_20g_qwen4")
+        with mock.patch.object(
+            gate.subprocess,
+            "run",
+            return_value=mock.Mock(returncode=1, stdout="", stderr="plan error"),
+        ):
+            with self.assertRaises(RuntimeError):
+                gate._run_case(
+                    b1_spec,
+                    seppia_bin=Path("seppia"),
+                    manifest={"qwen4_iq4xs": Path("q4.gguf"), "qwen4_dflash2": Path("df")},
+                    port=19997,
+                    with_nsys=False,
+                    with_truetok=False,
+                )
 
 
 if __name__ == "__main__":

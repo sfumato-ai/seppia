@@ -107,20 +107,17 @@ class FetchHfFixturesTests(unittest.TestCase):
                 self.assertEqual(dest.read_bytes(), payload)
                 self.assertEqual(list(dest.parent.glob("*.tmp.*")), [])
 
-                # Offline verification passes when cached file is valid
                 rc_off_ok = fh.main(
                     ["--manifest", str(manifest), "--cache-dir", str(cache), "--offline"]
                 )
                 self.assertEqual(rc_off_ok, 0)
 
-                # Corrupt cached file -> offline mode fails closed with exit 2
                 dest.write_bytes(b"corrupt" + payload[7:])
                 rc_off_corrupt = fh.main(
                     ["--manifest", str(manifest), "--cache-dir", str(cache), "--offline"]
                 )
                 self.assertEqual(rc_off_corrupt, 2)
 
-                # Missing file -> offline mode via SEPPIA_OFFLINE=1 fails closed with exit 2
                 dest.unlink()
                 prev = os.environ.get("SEPPIA_OFFLINE")
                 os.environ["SEPPIA_OFFLINE"] = "1"
@@ -153,7 +150,6 @@ class FetchHfFixturesTests(unittest.TestCase):
                 tmp = Path(td)
                 cache = tmp / "cache"
 
-                # 1. SHA256 mismatch -> fails and cleans up .tmp.<pid>
                 m_sha = tmp / "bad_sha.json"
                 _write_manifest(
                     m_sha,
@@ -167,14 +163,12 @@ class FetchHfFixturesTests(unittest.TestCase):
                 self.assertEqual(list(cache.rglob("*.tmp.*")), [])
                 self.assertFalse((cache / VALID_SHA40 / relpath).exists())
 
-                # 2. HTTP 500 -> fails and leaves no tmp file
                 m_500 = tmp / "err500.json"
                 _write_manifest(m_500, revision=VALID_SHA40, relpath="tiny/err500.gguf", payload=payload)
                 with self.assertRaises(fh.FixtureError):
                     fh.fetch_fixtures(m_500, cache_dir=cache, base_url=base_url, max_retries=2, backoff_base_s=0.01)
                 self.assertEqual(list(cache.rglob("*.tmp.*")), [])
 
-                # 3. Truncated body -> size mismatch, cleans up tmp file
                 m_trunc = tmp / "trunc.json"
                 _write_manifest(m_trunc, revision=VALID_SHA40, relpath="tiny/trunc.gguf", payload=payload)
                 with self.assertRaises(fh.FixtureError):
@@ -198,6 +192,16 @@ class FetchHfFixturesTests(unittest.TestCase):
                 m = tmp / "bad_rel.json"
                 _write_manifest(m, revision=VALID_SHA40, relpath=bad_rel, payload=payload)
                 self.assertEqual(fh.main(["--manifest", str(m), "--verify-manifest-only"]), 2)
+
+            cache = tmp / "sym_cache"
+            cache.mkdir()
+            outside = tmp / "outside"
+            outside.mkdir()
+            (cache / VALID_SHA40).symlink_to(outside)
+            m_ok = tmp / "ok.json"
+            _write_manifest(m_ok, revision=VALID_SHA40, relpath="tiny/a.gguf", payload=payload)
+            with self.assertRaises(fh.FixtureError):
+                fh.fetch_fixtures(m_ok, cache_dir=cache, offline=True)
 
 
 if __name__ == "__main__":

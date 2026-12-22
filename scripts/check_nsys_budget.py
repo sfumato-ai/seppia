@@ -53,11 +53,6 @@ def _cols(con: sqlite3.Connection, name: str) -> set[str]:
     return {r[1] for r in con.execute(f"PRAGMA table_info({name})")}
 
 
-def baseline_path_for(arch: str, case_id: str, root: Path | None = None) -> Path:
-    base = root if root is not None else Path(__file__).resolve().parent.parent
-    return base / "tests" / "golden" / "nsys_baselines" / arch / f"{case_id}.json"
-
-
 def _detect_gpu_arch(con: sqlite3.Connection, arch_override: str | None = None) -> str:
     if arch_override and arch_override.strip():
         return arch_override.strip()
@@ -517,6 +512,12 @@ def format_report(r: dict[str, Any], diff: dict[str, Any] | None = None) -> str:
         for x in diff["rows"]:
             pct_s = "   +inf%" if x["delta_pct"] is None else f"{x['delta_pct']:+8.2f}%"
             out.append(f"  {x['name']:<12} {x['baseline_ms']:10.3f} {x['current_ms']:10.3f} {x['delta_ms']:+10.3f} {pct_s}  {x['status']}")
+        extra_regs = [x for x in (*diff.get("kernel_rows", ()), *diff.get("startup_rows", ())) if x.get("status") != "OK"]
+        if extra_regs:
+            out.append("  Kernel/Startup Deltas:")
+            for x in extra_regs:
+                pct_s = "   +inf%" if x["delta_pct"] is None else f"{x['delta_pct']:+8.2f}%"
+                out.append(f"    {x['name']:<48} {x['baseline_ms']:8.3f} -> {x['current_ms']:8.3f} ({x['delta_ms']:+8.3f}, {pct_s}) {x['status']}")
     out.append("\nHYGIENE & FORBIDDEN: PASS" if not r["violations"] else "\nVIOLATIONS:\n" + "\n".join(f"  FAIL [{v['gate']}] {v['detail']}" for v in r["violations"]))
     if diff is not None:
         out.append("BASELINE REGRESSION: PASS" if diff["passed"] else f"BASELINE REGRESSION: FAIL ({len(diff['regressions'])} regressed)")

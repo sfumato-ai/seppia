@@ -11,6 +11,7 @@ import argparse
 import hashlib
 import json
 import math
+import re
 import struct
 import subprocess
 import sys
@@ -18,6 +19,7 @@ from pathlib import Path
 from typing import Any
 
 ROOT = Path(__file__).resolve().parent.parent
+HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 
 CANONICAL_FAMILIES: tuple[str, ...] = (
     "inkling2",
@@ -195,8 +197,8 @@ def validate_golden_doc(doc: Any) -> None:
     if not isinstance(doc.get("checkpoint_id"), str) or not doc["checkpoint_id"]:
         raise ValueError("missing non-empty checkpoint_id")
     psha = doc.get("prompts_sha256")
-    if not isinstance(psha, str) or len(psha) != 64:
-        raise ValueError("prompts_sha256 must be 64-char hex sha256")
+    if not isinstance(psha, str) or not HEX64_RE.fullmatch(psha):
+        raise ValueError("prompts_sha256 must be 64-char lowercase hex sha256")
     max_kl = doc.get("max_kl_budget")
     if isinstance(max_kl, bool) or not isinstance(max_kl, (int, float)) or not math.isfinite(float(max_kl)) or float(max_kl) < 0.0:
         raise ValueError(f"invalid max_kl_budget: {max_kl!r}")
@@ -423,7 +425,7 @@ class GgufReader:
 
 
 def build_tiny_muse_glimmer_gguf(out_path: Path) -> Path:
-    """Build deterministic 2-layer dynamic-dim dense muse_glimmer GGUF (~2.5 MB, SWA+RoPE & full+NoPE)."""
+    """Build deterministic 2-layer dynamic-dim dense muse_glimmer GGUF (SWA+RoPE & full+NoPE)."""
     hidden = 256
     num_layers = 2
     q_heads = 4
@@ -495,10 +497,10 @@ def build_tiny_muse_glimmer_gguf(out_path: Path) -> Path:
 
 
 def build_tiny_qwen35_gguf(out_path: Path) -> Path:
-    """Build deterministic 2-layer dynamic-dim hybrid MoE+GDN qwen35 GGUF (~3.6 MB)."""
+    """Build deterministic 2-layer dynamic-dim hybrid MoE+GDN qwen35 GGUF."""
     hidden = 256
     num_layers = 2
-    full_interval = 2  # layer 0 = GDN, layer 1 = full GQA
+    full_interval = 2
     q_heads = 4
     kv_heads = 2
     head_dim = 128
@@ -608,11 +610,10 @@ def _rms_norm_torch(x: Any, w: Any | None, eps: float, torch_mod: Any) -> Any:
 
 
 def _rope_torch(x: Any, positions: Any, theta: float, rotary_dim: int, interleaved: bool, torch_mod: Any) -> Any:
-    # x: [T, H, D]
     half = rotary_dim // 2
     idx = torch_mod.arange(half, dtype=torch_mod.float32)
     freqs = theta ** (-2.0 * idx / float(rotary_dim))
-    angles = positions.to(torch_mod.float32)[:, None] * freqs[None, :]  # [T, half]
+    angles = positions.to(torch_mod.float32)[:, None] * freqs[None, :]
     cos = torch_mod.cos(angles)[:, None, :]
     sin = torch_mod.sin(angles)[:, None, :]
     out = x.clone()
@@ -630,13 +631,12 @@ def _rope_torch(x: Any, positions: Any, theta: float, rotary_dim: int, interleav
 
 
 def _gqa_causal_attn_torch(q: Any, k: Any, v: Any, gate: Any, scale: float, window: int | None, torch_mod: Any) -> Any:
-    # q: [T, Qh, D], k/v: [T, KVh, D], gate: [T, Qh, D]
     T, Qh, D = q.shape
     KVh = k.shape[1]
     gqa = Qh // KVh
-    k_rep = k.repeat_interleave(gqa, dim=1)  # [T, Qh, D]
-    v_rep = v.repeat_interleave(gqa, dim=1)  # [T, Qh, D]
-    scores = torch_mod.einsum("thd,shd->hts", q, k_rep) * scale  # [Qh, T, T]
+    k_rep = k.repeat_interleave(gqa, dim=1)
+    v_rep = v.repeat_interleave(gqa, dim=1)
+    scores = torch_mod.einsum("thd,shd->hts", q, k_rep) * scale
     rows = torch_mod.arange(T)[:, None]
     cols = torch_mod.arange(T)[None, :]
     mask = cols > rows
@@ -818,13 +818,12 @@ def run_pytorch_fp32_qwen35(
                 attn_out = _gqa_causal_attn_torch(q, k, v, gate, scale, None, torch)
                 h = h + (attn_out @ blk["wo"].T)
             else:
-                qkv_raw = xn @ blk["qkv"].T  # [T, qkv_dim]
+                qkv_raw = xn @ blk["qkv"].T
                 z = (xn @ blk["z"].T).reshape(T, gdn_vh, gdn_hd)
-                b_proj = xn @ blk["b"].T  # [T, gdn_vh]
-                a_proj = xn @ blk["a"].T  # [T, gdn_vh]
-                # Causal depthwise conv1d + SiLU with zero initial state
+                b_proj = xn @ blk["b"].T
+                a_proj = xn @ blk["a"].T
                 pad_z = torch.zeros((gdn_ck - 1, qkv_raw.shape[1]), dtype=torch.float32)
-                padded = torch.cat([pad_z, qkv_raw], dim=0)  # [T + ck - 1, C]
+                padded = torch.cat([pad_z, qkv_raw], dim=0)
                 conv_out = torch.zeros_like(qkv_raw)
                 for tap in range(gdn_ck):
                     conv_out = conv_out + padded[tap : tap + T, :] * blk["conv_w"][:, tap][None, :]
@@ -833,8 +832,8 @@ def run_pytorch_fp32_qwen35(
                 k_all = conv_out[:, key_dim : 2 * key_dim].reshape(T, gdn_kh, gdn_hd)
                 v_all = conv_out[:, 2 * key_dim :].reshape(T, gdn_vh, gdn_hd)
 
-                # GDN recurrent update (HeadMap::tiled: hk = hv % gdn_kh, a_is_neg_exp = True)
-                state = torch.zeros((gdn_vh, gdn_hd, gdn_hd), dtype=torch.float32)  # [hv, v_d, k_d]
+                # HeadMap::tiled: hk = hv % gdn_kh, a_is_neg_exp = True
+                state = torch.zeros((gdn_vh, gdn_hd, gdn_hd), dtype=torch.float32)
                 gdn_out = torch.zeros((T, gdn_vh, gdn_hd), dtype=torch.float32)
                 for t in range(T):
                     for hv in range(gdn_vh):
@@ -848,16 +847,15 @@ def run_pytorch_fp32_qwen35(
                         decay = torch.exp(g_val)
                         beta_t = torch.sigmoid(b_proj[t, hv])
                         s_dec = state[hv] * decay
-                        kv_mem = s_dec @ kv  # [v_d]
+                        kv_mem = s_dec @ kv
                         delta = (vv - kv_mem) * beta_t
                         state[hv] = s_dec + torch.outer(delta, kv)
                         gdn_out[t, hv] = state[hv] @ qv
                 gated = _rms_norm_torch(gdn_out, blk["norm_w"], rms_eps, torch) * torch.nn.functional.silu(z)
                 h = h + (gated.reshape(T, gdn_vh * gdn_hd) @ blk["out"].T)
 
-            # Post-attention norm + MoE + shared expert
             xn2 = _rms_norm_torch(h, blk["post_norm"], rms_eps, torch)
-            r_probs = torch.softmax(xn2 @ blk["router_w"].T, dim=-1)  # [T, E]
+            r_probs = torch.softmax(xn2 @ blk["router_w"].T, dim=-1)
             top_w, top_i = torch.topk(r_probs, moe_top_k, dim=-1)
             top_w = top_w / top_w.sum(dim=-1, keepdim=True)
             moe_out = torch.zeros_like(xn2)
@@ -939,6 +937,7 @@ def run_seppia_bf16_eager_baseline(
     prompts_path: Path,
     out_path: Path,
     decode_steps: int = 8,
+    family: str | None = None,
 ) -> None:
     """Record a quant/graph/spec regression baseline via real seppia validate flags."""
     cmd = [
@@ -960,10 +959,21 @@ def run_seppia_bf16_eager_baseline(
     proc = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True)
     if proc.returncode != 0:
         raise RuntimeError(f"seppia validate --record-logits failed (rc={proc.returncode}): {proc.stderr[-500:]}")
+    if out_path.suffix.lower() == ".json":
+        prompts = json.loads(prompts_path.read_text(encoding="utf-8"))
+        doc = json.loads(out_path.read_text(encoding="utf-8"))
+        doc["prompts_sha256"] = compute_prompts_sha256(prompts)
+        if family and doc.get("family") in (None, "", "unknown"):
+            doc["family"] = family
+        validate_golden_doc(doc)
+        out_path.write_text(json.dumps(doc, indent=2) + "\n", encoding="utf-8")
 
 
 def verify_committed_goldens(root: Path = ROOT) -> int:
     """Validate tests/golden/hf_fixtures.json and every JSON under tests/golden/logits/."""
+    scripts_dir = str(Path(__file__).resolve().parent)
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
     import fetch_hf_fixtures as fh
 
     hf_manifest = root / "tests" / "golden" / "hf_fixtures.json"
@@ -1017,7 +1027,12 @@ def main(argv: list[str] | None = None) -> int:
         out_p = Path(args.out)
         if args.oracle == "seppia_bf16_eager":
             run_seppia_bf16_eager_baseline(
-                Path(args.seppia_bin), Path(args.model), Path(args.prompts), out_p, args.decode_steps
+                Path(args.seppia_bin),
+                Path(args.model),
+                Path(args.prompts),
+                out_p,
+                args.decode_steps,
+                family=args.family,
             )
             return 0
         if args.oracle != "pytorch_fp32":

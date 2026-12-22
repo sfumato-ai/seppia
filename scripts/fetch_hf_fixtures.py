@@ -126,9 +126,11 @@ def load_manifest(path: Path) -> dict[str, Any]:
 
 def _safe_dest_path(cache_root: Path, revision: str, relpath: str) -> Path:
     norm_rel = validate_relpath(relpath)
-    rev_root = (cache_root / revision).resolve()
-    dest = cache_root / revision / norm_rel
     cur = cache_root / revision
+    if cur.is_symlink():
+        raise FixtureError(f"symlink rejected in fixture cache path: {cur}")
+    rev_root = cur.resolve()
+    dest = cur / norm_rel
     for part in norm_rel.split("/"):
         cur = cur / part
         if cur.is_symlink():

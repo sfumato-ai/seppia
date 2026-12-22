@@ -64,7 +64,6 @@ FORBIDDEN_ALWAYS_WARN_TAGS: frozenset[str] = frozenset(
     }
 )
 TIGHT_VRAM_ALLOWED_WARN_TAGS: frozenset[str] = frozenset({"auto_embed_host"})
-FORBIDDEN_BATCH_MTP_WARN_TAGS: frozenset[str] = FORBIDDEN_ALWAYS_WARN_TAGS
 CASE_ALLOWED_WARN_TAGS: dict[str, frozenset[str]] = {
     "B1_tight_20g_qwen4": TIGHT_VRAM_ALLOWED_WARN_TAGS,
     "B2_tight_12g_qwen4": TIGHT_VRAM_ALLOWED_WARN_TAGS,
@@ -1880,6 +1879,9 @@ def _run_case(
         }
 
     if cid == "F1_tiny_fixtures_golden":
+        scripts_dir = str(Path(__file__).resolve().parent)
+        if scripts_dir not in sys.path:
+            sys.path.insert(0, scripts_dir)
         import fetch_hf_fixtures as fh
 
         hf_manifest_path = ROOT / "tests" / "golden" / "hf_fixtures.json"
@@ -1930,7 +1932,11 @@ def _run_case(
             capture_output=True,
             text=True,
         )
-        plan_doc = json.loads(plan_proc.stdout) if plan_proc.returncode == 0 and plan_proc.stdout.strip() else None
+        if plan_proc.returncode != 0 or not plan_proc.stdout.strip():
+            raise RuntimeError(
+                f"{cid}: seppia plan --json failed (rc={plan_proc.returncode}): {plan_proc.stderr[-400:]}"
+            )
+        plan_doc = json.loads(plan_proc.stdout)
         res = _run_two_turn_reuse(
             seppia_bin,
             model_path,
@@ -1942,8 +1948,7 @@ def _run_case(
             include_stats_raw=True,
         )
         stats_raw = res.pop("_stats_raw", None)
-        if plan_doc is not None and stats_raw is not None:
-            res["plan_stats_parity_errors"] = validate_plan_vs_stats_parity(plan_doc, stats_raw)
+        res["plan_stats_parity_errors"] = validate_plan_vs_stats_parity(plan_doc, stats_raw)
         if res.get("pruned_unembed_active") is not None:
             res["require_pruned_unembed"] = True
         balloon_bin = seppia_bin.parent / "vram_balloon"
