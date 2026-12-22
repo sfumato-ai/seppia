@@ -207,8 +207,7 @@ class LiveEngine final : public Engine {
                                       "embeddings placed on pinned host RAM by memory planner");
         }
         if (!plan.spill_mode_fallback_reason.empty()) {
-            perf::state().note_engine("spill_mode_gpu_fallback",
-                                      plan.spill_mode_fallback_reason.c_str());
+            log::info("spill_mode=gpu (" + plan.spill_mode_fallback_reason + ")");
         }
 
 #ifdef NDEBUG
@@ -659,6 +658,7 @@ class LiveEngine final : public Engine {
         st.kv_vmm_reserved_bytes = kv_mem.reserved_bytes;
         st.edit_kind = runtime_->edit_plan().kind;
         st.has_vision = runtime_->has_vision();
+        st.pruned_unembed_active = runtime_->pruned_unembed_active();
         st.batch_size_max = std::max(1, bspec.max_slots);
         st.active_loras.reserve(resolved.options.loras.size());
         for (const LoraAdapterSpec& lora : resolved.options.loras) {
@@ -953,7 +953,10 @@ class LiveEngine final : public Engine {
             cached_stats_.preemptions = ls.preemptions;
         }
         if (store_) cached_stats_.parking = store_->stats();
-        if (runtime_) cached_stats_.spill = runtime_->spill_stats();
+        if (runtime_) {
+            cached_stats_.spill = runtime_->spill_stats();
+            cached_stats_.pruned_unembed_active = runtime_->pruned_unembed_active();
+        }
     }
 
     void finalize_request_metrics(const perf::RequestScope& perf_scope, const GenerateStats& stats) {

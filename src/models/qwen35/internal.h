@@ -495,6 +495,9 @@ class Qwen35Runtime final : public ModelRuntime {
         return total_kv_bytes(state_->kv_fmt, ctx_tokens, model_);
     }
     bool has_vision() const noexcept override { return vision_ != nullptr; }
+    bool pruned_unembed_active() const noexcept override {
+        return state_ != nullptr && state_->pruned_unembed.ready;
+    }
     image::GridSpec vision_grid() const noexcept override {
         return image::GridSpec{.tile_px = vision_kernels::k_tile_px};
     }

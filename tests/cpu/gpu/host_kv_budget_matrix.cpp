@@ -1,0 +1,371 @@
+#include "core/perf.h"
+#include "models/common/pruned_head.h"
+#include "seppia/kv.h"
+#include "seppia/memory_plan.h"
+#include "seppia/vram.h"
+#include "test_support.h"
+#include "tier/budget.h"
+
+#include <nlohmann/json.hpp>
+
+#include <array>
+#include <atomic>
+#include <barrier>
+#include <cstddef>
+#include <cstdio>
+#include <exception>
+#include <limits>
+#include <mutex>
+#include <optional>
+#include <span>
+#include <stdexcept>
+#include <string>
+#include <thread>
+#include <vector>
+
+namespace {
+
+using namespace seppia;
+
+constexpr std::size_t k_kib = std::size_t{1} << 10;
+constexpr std::size_t k_mib = std::size_t{1} << 20;
+constexpr std::size_t k_gib = std::size_t{1} << 30;
+constexpr std::size_t k_page_bytes = 4096;
+
+gpu::DeviceSnapshot make_device(std::size_t total_gib, std::size_t free_gib,
+                                bool is_unified_memory) {
+    gpu::DeviceSnapshot d{};
+    d.device_id = 0;
+    std::snprintf(d.facts.name.data(), d.facts.name.size(), "%s",
+                  is_unified_memory ? "Unified-Test" : "Discrete-Test");
+    d.facts.cc_major = 8;
+    d.facts.cc_minor = 6;
+    d.facts.sms = 82;
+    d.facts.vram_bytes = total_gib * k_gib;
+    d.facts.has_fp8 = false;
+    d.facts.has_l2_evict_first = true;
+    d.cuda_free_bytes = free_gib * k_gib;
+    d.nvml_free_bytes = free_gib * k_gib;
+    d.has_nvml_free = true;
+    d.total_vram_bytes = total_gib * k_gib;
+    d.is_unified_memory = is_unified_memory;
+    return d;
+}
+
+gpu::HostSnapshot make_host(std::size_t total_gib, std::size_t avail_gib,
+                            std::size_t pinned_gib, bool is_windows) {
+    gpu::HostSnapshot h{};
+    h.mem.total_bytes = total_gib * k_gib;
+    h.mem.available_bytes = avail_gib * k_gib;
+    h.mem.commit_available_bytes = avail_gib * k_gib;
+    h.pinned_bytes = pinned_gib * k_gib;
+    h.pin_limit_bytes = (total_gib / 2) * k_gib;
+    h.pin_headroom_bytes = 512 * k_mib;
+    h.page_bytes = k_page_bytes;
+    h.is_windows = is_windows;
+    h.supports_avx2 = true;
+    h.usable_physical_cores = 16;
+    return h;
+}
+
+gpu::ModelFootprint make_spilled_moe_footprint() {
+    gpu::ModelFootprint fp{};
+    fp.static_dense_bytes = 3 * k_gib;
+    fp.embed_bytes = 1 * k_gib;
+    fp.lm_head_bytes = 1 * k_gib;
+    fp.pruned_unembed_bytes = 96 * k_mib;
+    fp.decode_scratch_bytes = 128 * k_mib;
+    fp.prefill_peak_bytes = 256 * k_mib;
+    fp.graph_overhead_bytes = 64 * k_mib;
+    fp.bytes_per_slot_state = 16 * k_mib;
+    fp.bytes_per_checkpoint = 16 * k_mib;
+    fp.has_slot_checkpoints = true;
+    fp.default_kv_format = kv::Format::k8v4;
+    fp.moe_layers.resize(40);
+    for (std::size_t i = 0; i < fp.moe_layers.size(); ++i) {
+        gpu::LayerExpertFootprint& layer = fp.moe_layers[i];
+        layer.layer = static_cast<int>(i);
+        layer.experts = 256;
+        layer.top_k = 8;
+        layer.expert_slab_bytes = 1536 * k_kib;
+    }
+    for (std::size_t i = 0; i < kv::k_format_count; ++i) {
+        fp.kv_by_format[i].page_tokens = 16;
+        fp.kv_by_format[i].bytes_per_page = 64 * k_kib;
+        fp.kv_by_format[i].fixed_bytes = 4 * k_mib;
+        fp.kv_by_format[i].vmm_rounding_bytes = 16 * k_mib;
+    }
+    return fp;
+}
+
+gpu::ModelFootprint make_dense_footprint() {
+    gpu::ModelFootprint fp{};
+    fp.static_dense_bytes = 6 * k_gib;
+    fp.embed_bytes = 512 * k_mib;
+    fp.lm_head_bytes = 512 * k_mib;
+    fp.pruned_unembed_bytes = 64 * k_mib;
+    fp.decode_scratch_bytes = 96 * k_mib;
+    fp.prefill_peak_bytes = 192 * k_mib;
+    fp.graph_overhead_bytes = 64 * k_mib;
+    fp.bytes_per_slot_state = 8 * k_mib;
+    fp.bytes_per_checkpoint = 8 * k_mib;
+    fp.has_slot_checkpoints = true;
+    fp.default_kv_format = kv::Format::k8v4;
+    for (std::size_t i = 0; i < kv::k_format_count; ++i) {
+        fp.kv_by_format[i].page_tokens = 16;
+        fp.kv_by_format[i].bytes_per_page = 128 * k_kib;
+        fp.kv_by_format[i].fixed_bytes = 4 * k_mib;
+        fp.kv_by_format[i].vmm_rounding_bytes = 16 * k_mib;
+    }
+    return fp;
+}
+
+struct MatrixRow {
+    const char* name;
+    bool is_moe;
+    bool is_windows;
+    bool is_unified_memory;
+    std::size_t vram_gib;
+    std::size_t ram_total_gib;
+    std::size_t ram_avail_gib;
+    std::size_t pre_pinned_gib;
+    int ctx_tokens;
+    tier::HostMode kv_host_mode;
+    bool expect_enabled;
+    const char* expect_disable_reason;
+    std::size_t max_expected_bytes;
+};
+
+constexpr std::array<MatrixRow, 10> k_matrix_rows{{
+    {"linux_3090_moe_high_pinned_small_ctx", true, false, false, 20, 64, 52, 0, 8192,
+     tier::HostMode::auto_size, true, "", 256 * k_mib},
+    {"linux_3090_moe_high_pinned_large_ctx", true, false, false, 20, 64, 52, 0, 262144,
+     tier::HostMode::auto_size, true, "", 4 * k_gib},
+    {"linux_dense_low_pinned_small_ctx", false, false, false, 24, 64, 56, 0, 8192,
+     tier::HostMode::auto_size, true, "", 16 * k_gib},
+    {"windows_moe_high_pinned_small_ctx", true, true, false, 20, 64, 54, 0, 8192,
+     tier::HostMode::auto_size, true, "", 256 * k_mib},
+    {"windows_dense_moderate_ram_small_ctx", false, true, false, 24, 32, 24, 0, 8192,
+     tier::HostMode::auto_size, true, "", 8 * k_gib},
+    {"unified_memory_dense_auto_disabled", false, false, true, 24, 32, 28, 0, 8192,
+     tier::HostMode::auto_size, false, "unified_memory", 0},
+    {"linux_user_disabled", false, false, false, 24, 64, 56, 0, 8192,
+     tier::HostMode::disabled, false, "user_disabled", 0},
+    {"windows_user_disabled", false, true, false, 24, 64, 56, 0, 8192,
+     tier::HostMode::disabled, false, "user_disabled", 0},
+    {"linux_low_free_ram_disabled", false, false, false, 24, 32, 4, 0, 8192,
+     tier::HostMode::auto_size, false, "insufficient_free_ram", 0},
+    {"windows_low_free_ram_disabled", false, true, false, 24, 32, 8, 0, 8192,
+     tier::HostMode::auto_size, false, "insufficient_free_ram", 0},
+}};
+
+void verify_matrix_pass(const gpu::ModelFootprint& moe_fp, const gpu::ModelFootprint& dense_fp,
+                        bool check_json) {
+    for (const MatrixRow& row : k_matrix_rows) {
+        const gpu::ModelFootprint& fp = row.is_moe ? moe_fp : dense_fp;
+        const gpu::DeviceSnapshot dev =
+            make_device(row.vram_gib, row.vram_gib - 1, row.is_unified_memory);
+        const std::array<gpu::DeviceSnapshot, 1> devs{dev};
+        const gpu::HostSnapshot host =
+            make_host(row.ram_total_gib, row.ram_avail_gib, row.pre_pinned_gib, row.is_windows);
+
+        gpu::PlanRequest req{};
+        req.ctx = gpu::CtxLimit{gpu::CtxMode::fixed, row.ctx_tokens};
+        req.kv_format = kv::Format::k8v4;
+        req.is_kv_format_explicit = true;
+        req.kv_grow = true;
+        req.kv_host_mode = row.kv_host_mode;
+        req.is_embed_host = row.is_moe && !row.is_unified_memory;
+
+        const gpu::MemoryPlan plan = gpu::plan_memory(devs, host, fp, req);
+        SEPPIA_TEST_CHECK(plan.is_feasible);
+
+        if (check_json) {
+            const nlohmann::json j = nlohmann::json::parse(gpu::format_plan(plan, true));
+            SEPPIA_TEST_EQ(j.at("host_kv_budget_bytes").get<std::size_t>(),
+                           plan.host_kv_budget_bytes);
+            SEPPIA_TEST_EQ(j.at("host_kv_disable_reason").get<std::string>(),
+                           plan.host_kv_disable_reason);
+        }
+
+        const std::size_t already_pinned = vram::sat_add(
+            vram::sat_add(host.pinned_bytes, plan.is_embed_host ? fp.embed_bytes : 0),
+            vram::sat_add(plan.expert_ram_bytes, plan.ple_host_ram_bytes));
+        const std::size_t full_snapshot =
+            vram::sat_add(plan.cards[0].kv_reserved_bytes, fp.bytes_per_checkpoint);
+
+        if (row.expect_enabled) {
+            SEPPIA_TEST_CHECK(plan.host_kv_budget_bytes > 0);
+            SEPPIA_TEST_CHECK(plan.host_kv_budget_bytes <= row.max_expected_bytes);
+            SEPPIA_TEST_CHECK(plan.host_kv_disable_reason.empty());
+
+            const std::size_t stage2_unplanned = tier::detail::resolve_auto_host_budget(
+                tier::detail::AutoHostBudgetInput{
+                    .mem = host.mem,
+                    .currently_pinned_bytes = already_pinned,
+                    .pin_limit_bytes = host.pin_limit_bytes,
+                    .pin_headroom_bytes = host.pin_headroom_bytes,
+                    .page_bytes = host.page_bytes,
+                    .full_snapshot_bytes = full_snapshot,
+                    .planned_budget_bytes = std::nullopt,
+                    .has_pin_limit_override = host.has_pin_limit_override,
+                    .is_windows = host.is_windows,
+                });
+            SEPPIA_TEST_EQ(plan.host_kv_budget_bytes, stage2_unplanned);
+
+            const std::size_t stage2_handoff = tier::detail::resolve_auto_host_budget(
+                tier::detail::AutoHostBudgetInput{
+                    .mem = host.mem,
+                    .currently_pinned_bytes = already_pinned,
+                    .pin_limit_bytes = host.pin_limit_bytes,
+                    .pin_headroom_bytes = host.pin_headroom_bytes,
+                    .page_bytes = host.page_bytes,
+                    .full_snapshot_bytes = full_snapshot,
+                    .planned_budget_bytes = plan.host_kv_budget_bytes,
+                    .has_pin_limit_override = host.has_pin_limit_override,
+                    .is_windows = host.is_windows,
+                });
+            SEPPIA_TEST_EQ(stage2_handoff, plan.host_kv_budget_bytes);
+
+            std::size_t chosen_bytes = 0;
+            std::string last_err;
+            int attempts = 0;
+            const std::size_t fail_above =
+                std::max(full_snapshot, (stage2_handoff * 3u) / 4u);
+            auto ok_step = tier::detail::retry_auto_host(
+                stage2_handoff, full_snapshot, host.page_bytes,
+                [&](std::size_t b) -> std::optional<std::size_t> {
+                    ++attempts;
+                    if (b > fail_above) {
+                        throw std::runtime_error("simulated pin_host ceiling");
+                    }
+                    return b;
+                },
+                &chosen_bytes, &last_err);
+            SEPPIA_TEST_CHECK(ok_step.has_value());
+            SEPPIA_TEST_CHECK(chosen_bytes > 0 && chosen_bytes <= fail_above);
+            SEPPIA_TEST_CHECK(attempts >= 1);
+
+            std::size_t failed_chosen = 999;
+            std::string failed_err;
+            auto hard_fail = tier::detail::retry_auto_host(
+                stage2_handoff, full_snapshot, host.page_bytes,
+                [](std::size_t) -> std::optional<std::size_t> {
+                    throw std::runtime_error("simulated cudaHostRegister failure");
+                },
+                &failed_chosen, &failed_err);
+            SEPPIA_TEST_CHECK(!hard_fail.has_value());
+            SEPPIA_TEST_EQ(failed_chosen, std::size_t{0});
+            SEPPIA_TEST_CHECK(failed_err.find("cudaHostRegister") != std::string::npos);
+        } else {
+            SEPPIA_TEST_EQ(plan.host_kv_budget_bytes, std::size_t{0});
+            SEPPIA_TEST_EQ(plan.host_kv_disable_reason, std::string(row.expect_disable_reason));
+
+            const std::size_t stage2_zero = tier::detail::resolve_auto_host_budget(
+                tier::detail::AutoHostBudgetInput{
+                    .mem = host.mem,
+                    .currently_pinned_bytes = already_pinned,
+                    .pin_limit_bytes = host.pin_limit_bytes,
+                    .pin_headroom_bytes = host.pin_headroom_bytes,
+                    .page_bytes = host.page_bytes,
+                    .full_snapshot_bytes = full_snapshot,
+                    .planned_budget_bytes = plan.host_kv_budget_bytes,
+                    .has_pin_limit_override = host.has_pin_limit_override,
+                    .is_windows = host.is_windows,
+                });
+            SEPPIA_TEST_EQ(stage2_zero, std::size_t{0});
+        }
+    }
+}
+
+void test_host_kv_budget_matrix() {
+    const gpu::ModelFootprint moe_fp = make_spilled_moe_footprint();
+    const gpu::ModelFootprint dense_fp = make_dense_footprint();
+
+    verify_matrix_pass(moe_fp, dense_fp, true);
+
+    {
+        constexpr std::size_t k_total_ram = 64 * k_gib;
+        constexpr std::size_t k_pinned = 17 * k_gib;
+        constexpr std::size_t k_avail_pin = 16 * k_gib;
+        constexpr std::size_t k_snap = 50 * k_mib;
+        const std::size_t budget = vram::auto_host_kv_budget_bytes(
+            k_total_ram, k_pinned, k_avail_pin, k_snap, k_page_bytes);
+        SEPPIA_TEST_EQ(budget, 2 * k_snap);
+
+        const std::size_t tight_avail = 64 * k_mib;
+        const std::size_t tight_budget = vram::auto_host_kv_budget_bytes(
+            k_total_ram, k_pinned, tight_avail, k_snap, k_page_bytes);
+        SEPPIA_TEST_EQ(tight_budget, tight_avail);
+    }
+}
+
+void test_host_kv_budget_matrix_8_thread_concurrent() {
+    constexpr int k_threads = 8;
+    const gpu::ModelFootprint moe_fp = make_spilled_moe_footprint();
+    const gpu::ModelFootprint dense_fp = make_dense_footprint();
+
+    std::barrier sync_point(k_threads);
+    std::atomic<int> completed{0};
+    std::mutex err_mu;
+    std::exception_ptr first_err;
+
+    std::vector<std::thread> workers;
+    workers.reserve(k_threads);
+    for (int t = 0; t < k_threads; ++t) {
+        workers.emplace_back([&] {
+            try {
+                sync_point.arrive_and_wait();
+                for (int iter = 0; iter < 4; ++iter) {
+                    verify_matrix_pass(moe_fp, dense_fp, iter == 0);
+                }
+                completed.fetch_add(1, std::memory_order_relaxed);
+            } catch (...) {
+                std::lock_guard lock(err_mu);
+                if (!first_err) first_err = std::current_exception();
+            }
+        });
+    }
+    for (std::thread& w : workers) w.join();
+    if (first_err) std::rethrow_exception(first_err);
+    SEPPIA_TEST_EQ(completed.load(std::memory_order_relaxed), k_threads);
+}
+
+void test_pruned_head_ordering_and_non_silent_oom() {
+    constexpr std::size_t k_idx_bytes = 96 * k_mib;
+    constexpr std::size_t k_ws_bytes = 16 * k_mib;
+    constexpr std::size_t k_vram_floor = 768 * k_mib;
+    constexpr std::size_t k_headroom = 256 * k_mib;
+    constexpr std::size_t k_free_before_pool = 1280 * k_mib;
+    constexpr std::size_t k_batch_and_scratch = 460 * k_mib;
+
+    SEPPIA_TEST_CHECK(model::PrunedHead::fits_vram(
+        k_free_before_pool, k_free_before_pool, true, k_vram_floor, k_headroom, k_idx_bytes,
+        k_ws_bytes));
+    SEPPIA_TEST_CHECK(!model::PrunedHead::fits_vram(
+        k_free_before_pool - k_batch_and_scratch, k_free_before_pool - k_batch_and_scratch, true,
+        k_vram_floor, k_headroom, k_idx_bytes, k_ws_bytes));
+
+    perf::state().reset();
+    perf::EnginePerf engine_perf{};
+    {
+        perf::RequestScope init_scope(&engine_perf);
+        model::PrunedHead::report_oom("test: pruned unembed OOM inside init_scope");
+    }
+    SEPPIA_TEST_EQ(test::perf_engine_note_count("pruned_unembed_oom"), std::size_t{1});
+    SEPPIA_TEST_CHECK(test::perf_engine_note_reason("pruned_unembed_oom").find("init_scope") !=
+                      std::string::npos);
+    perf::state().reset_request();
+    SEPPIA_TEST_EQ(test::perf_engine_note_count("pruned_unembed_oom"), std::size_t{1});
+    perf::state().reset();
+}
+
+}  // namespace
+
+int main() {
+    return test::run("host_kv_budget_matrix", [] {
+        test_host_kv_budget_matrix();
+        test_host_kv_budget_matrix_8_thread_concurrent();
+        test_pruned_head_ordering_and_non_silent_oom();
+    });
+}

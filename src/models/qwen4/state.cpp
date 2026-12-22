@@ -595,10 +595,10 @@ void Qwen4Runtime::init_batch_pool(const PoolConfig& cfg) {
 
     const int total_ctx = bounds.reserved_ctx_tokens;
     const int init_ctx = cfg.initial_kv_pages > 0 ? bounds.initial_mapped_ctx_tokens : 0;
+    init_pruned_unembed();
     allocate_state(total_ctx, init_ctx);
     allocate_batch_state(cfg);
     allocate_scratch();
-    init_pruned_unembed();
     resize_mtp_drafter_ctx(drafter_, total_ctx);
     kernels::dense::q8_1_prewarm_scratch(stream_.get());
     state_->mapped_kv_pages = state_->mapped_ctx / kernels::attn::k_kv_page_tokens;

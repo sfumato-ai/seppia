@@ -58,4 +58,7 @@ void vmm_grow_elastic(Heap& heap, std::size_t target_bytes, VmmReservoir* reserv
 std::size_t vmm_shrink_elastic(Heap& heap, std::size_t target_bytes, Stream drain_stream,
                                VmmReservoir* reservoir = nullptr);
 
+std::size_t grow_vmm_plane(Heap& heap, std::size_t total_bytes, std::size_t floor_bytes,
+                           bool is_elastic, std::size_t elastic_chunk_bytes = 0);
+
 }  // namespace seppia::cuda

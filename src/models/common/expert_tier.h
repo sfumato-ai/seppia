@@ -116,6 +116,7 @@ class ExpertTier {
   private:
     struct PlaneRuntime {
         std::size_t stride_bytes = 0;
+        std::size_t vmm_chunk_bytes = 0;
         cuda::Heap vmm_heap;
         cuda::DeviceBuffer fallback_buf;
         cuda::DeviceBuffer peer_buf;

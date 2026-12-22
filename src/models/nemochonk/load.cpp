@@ -9,6 +9,7 @@
 #include "core/os.h"
 #include "core/perf.h"
 #include "core/uploader.h"
+#include "core/vmm.h"
 #include "kernels/dense/dense.h"
 #include "lora/lora.h"
 #include "models/common/exl3_load.h"
@@ -1741,6 +1742,12 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
                                     ? std::max(0, m.experts - 1 - fetch_scratch_slots)
                                     : m.experts;
             const int clamped_slots = std::clamp(layer_slots, 0, max_lru);
+            const int decode_m = cfg.enable_spec ? 8 : 1;
+            const int min_live_floor =
+                std::min(std::max(1, m.experts - 1), std::max(1, decode_m * std::max(1, m.top_k)));
+            const int layer_floor_slots = std::min(
+                clamped_slots,
+                fetch_scratch_slots > 0 ? 0 : std::max(spill_plan.floor_slots, min_live_floor));
             const std::size_t total_slots =
                 static_cast<std::size_t>(fetch_scratch_slots + clamped_slots);
             auto make_plane = [&](std::size_t stride) -> std::byte* {
@@ -1752,10 +1759,9 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
                 const std::size_t bytes = total_slots * stride;
                 std::byte* dst = nullptr;
                 if (!mp.heap.is_fallback()) {
-                    mp.heap.reserve(bytes);
-                    mp.chunk_bytes =
-                        std::max<std::size_t>(mp.heap.granularity_bytes(), std::size_t{2} << 20);
-                    mp.heap.grow(bytes, mp.chunk_bytes);
+                    const std::size_t floor_bytes =
+                        static_cast<std::size_t>(fetch_scratch_slots + layer_floor_slots) * stride;
+                    mp.chunk_bytes = cuda::grow_vmm_plane(mp.heap, bytes, floor_bytes, cfg.kv_grow);
                     dst = static_cast<std::byte*>(mp.heap.base());
                 } else {
                     mp.chunk_bytes = std::size_t{2} << 20;
@@ -1782,9 +1788,6 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
                 have_cache_layer ? std::min(w->moe_cache.max_slots, clamped_slots) : clamped_slots;
             have_cache_layer = true;
             w->moe_cache.live_slots = w->moe_cache.max_slots;
-            const int decode_m = cfg.enable_spec ? 8 : 1;
-            const int min_live_floor =
-                std::min(std::max(1, m.experts - 1), std::max(1, decode_m * std::max(1, m.top_k)));
             w->moe_cache.floor_slots = std::min(
                 w->moe_cache.max_slots,
                 fetch_scratch_slots > 0 ? 0 : std::max(spill_plan.floor_slots, min_live_floor));

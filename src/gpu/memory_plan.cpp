@@ -1503,6 +1503,8 @@ MemoryPlan plan_memory(std::span<const DeviceSnapshot> devices, const HostSnapsh
             return plan;
         }
         plan.host_kv_budget_bytes = req.kv_host_budget_bytes;
+        plan.host_kv_disable_reason =
+            plan.host_kv_budget_bytes == 0 ? std::string("user_disabled") : std::string{};
         rem_pin_cap -= req.kv_host_budget_bytes;
     }
 
@@ -1645,15 +1647,28 @@ MemoryPlan plan_memory(std::span<const DeviceSnapshot> devices, const HostSnapsh
     }
 
     if (req.kv_host_mode == tier::HostMode::auto_size) {
-        const std::size_t avail_for_kv_host = rem_pin_cap;
+        const std::size_t already_pinned_bytes = vram::sat_add(
+            vram::sat_add(host.pinned_bytes, fixed_host_bytes),
+            vram::sat_add(plan.expert_ram_bytes, plan.ple_host_ram_bytes));
         const std::size_t full_snapshot_bytes =
             vram::sat_add(kv_reserved_bytes, fp.bytes_per_checkpoint);
-        const std::size_t two_snap = vram::sat_add(full_snapshot_bytes, full_snapshot_bytes);
-        const std::size_t quarter_cap = std::min(host.mem.total_bytes / 4, 32 * k_gib);
-        const std::size_t capped = std::min(avail_for_kv_host, std::max(two_snap, quarter_cap));
-        plan.host_kv_budget_bytes = align_down_size(capped, host.page_bytes);
+        plan.host_kv_budget_bytes = vram::auto_host_kv_budget_bytes(
+            host.mem.total_bytes, already_pinned_bytes, rem_pin_cap, full_snapshot_bytes,
+            host.page_bytes);
+        if (plan.host_kv_budget_bytes > 0) {
+            plan.host_kv_disable_reason.clear();
+        } else if (primary.is_unified_memory) {
+            plan.host_kv_disable_reason = "unified_memory";
+        } else if (rem_pin_cap == 0 || rem_pin_cap < host.page_bytes) {
+            plan.host_kv_disable_reason = "insufficient_free_ram";
+        } else if (full_snapshot_bytes == 0) {
+            plan.host_kv_disable_reason = "no_kv_snapshot";
+        } else {
+            plan.host_kv_disable_reason = "insufficient_free_ram";
+        }
     } else if (req.kv_host_mode == tier::HostMode::disabled) {
         plan.host_kv_budget_bytes = 0;
+        plan.host_kv_disable_reason = "user_disabled";
     }
 
     plan.cards[0].static_weights_bytes = primary_static_bytes;
@@ -1793,6 +1808,7 @@ std::string format_plan(const MemoryPlan& plan, bool as_json) {
         j["checkpoint_slots"] = plan.checkpoint_slots;
         j["recommended_max_slots"] = plan.recommended_max_slots;
         j["host_kv_budget_bytes"] = plan.host_kv_budget_bytes;
+        j["host_kv_disable_reason"] = plan.host_kv_disable_reason;
         j["resolved_spill_mode"] = name_of(plan.resolved_spill_mode);
         j["has_spilled_experts"] = plan.has_spilled_experts;
         j["spill_mode_fallback_reason"] = plan.spill_mode_fallback_reason;

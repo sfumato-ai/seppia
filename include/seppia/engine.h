@@ -423,6 +423,7 @@ struct LiveStats {
     std::size_t drafter_workspace_bytes = 0;
     edit::Kind edit_kind = edit::Kind::none;
     bool has_vision = false;
+    bool pruned_unembed_active = false;
     int batch_size_current = 0;
     int batch_size_max = 1;
     uint64_t preemptions = 0;

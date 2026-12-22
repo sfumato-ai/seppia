@@ -248,6 +248,7 @@ struct MemoryPlan {
     int checkpoint_slots = 0;
     int recommended_max_slots = 1;
     std::size_t host_kv_budget_bytes = 0;
+    std::string host_kv_disable_reason;
     SpillMode resolved_spill_mode = SpillMode::gpu;
     bool has_spilled_experts = false;
     std::string spill_mode_fallback_reason;

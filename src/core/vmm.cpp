@@ -154,4 +154,31 @@ std::size_t vmm_shrink_elastic(Heap& heap, std::size_t target_bytes, Stream drai
     return before - heap.mapped_bytes();
 }
 
+std::size_t grow_vmm_plane(Heap& heap, std::size_t total_bytes, std::size_t floor_bytes,
+                           bool is_elastic, std::size_t elastic_chunk_bytes) {
+    if (total_bytes == 0) return 0;
+    heap.reserve(total_bytes);
+    if (heap.is_fallback()) {
+        heap.grow(total_bytes, total_bytes);
+        return std::size_t{2} << 20;
+    }
+    const std::size_t gran = heap.granularity_bytes();
+    const std::size_t aligned_total = math::align_up(total_bytes, gran);
+    if (!is_elastic || floor_bytes >= aligned_total) {
+        heap.grow(aligned_total, aligned_total);
+        return gran;
+    }
+    const std::size_t want_tail =
+        elastic_chunk_bytes > 0 ? math::align_up(elastic_chunk_bytes, gran) : 4u * gran;
+    const std::size_t tail_chunk = std::clamp(want_tail, gran, std::max(gran, aligned_total));
+    const std::size_t floor_handle_bytes = (floor_bytes / tail_chunk) * tail_chunk;
+    if (floor_handle_bytes > 0) {
+        heap.grow(floor_handle_bytes, floor_handle_bytes);
+    }
+    if (aligned_total > heap.mapped_bytes()) {
+        heap.grow(aligned_total, tail_chunk);
+    }
+    return tail_chunk;
+}
+
 }  // namespace seppia::cuda

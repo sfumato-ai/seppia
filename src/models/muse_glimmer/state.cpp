@@ -191,6 +191,12 @@ void Runtime::allocate_state_core(int max_ctx_tokens, int max_slots, int reserve
     st.max_slots = std::max(1, max_slots);
     st.checkpoint_slots = std::max(0, checkpoint_slots);
     const int total_slots = st.max_slots + st.checkpoint_slots;
+    if (cfg_.use_pruned_unembed && model::PrunedHead::supports(weights_->lm_head)) {
+        (void)st.pruned_unembed.init(weights_->lm_head, model_.vocab_size, cfg_.facts,
+                                     stream_.get(), std::size_t{64} << 20,
+                                     "muse_glimmer: pruned unembed skipped (low VRAM)",
+                                     cfg_.vram_floor_bytes);
+    }
 
     const bool vmm_ok = cuda::vmm_supported();
     const int res_pages = std::max(1, reserved_kv_pages);
@@ -528,12 +534,6 @@ void Runtime::allocate_state_core(int max_ctx_tokens, int max_slots, int reserve
     st.batch_sampler.init(model_.vocab_size, st.max_slots, st.batch_logits_rows, 0.0f,
                           kernels::head::pruned::k_max_batch_rows,
                           kernels::head::pruned::k_max_top_k);
-    if (cfg_.use_pruned_unembed && model::PrunedHead::supports(weights_->lm_head)) {
-        (void)st.pruned_unembed.init(weights_->lm_head, model_.vocab_size, cfg_.facts,
-                                     stream_.get(), std::size_t{64} << 20,
-                                     "muse_glimmer: pruned unembed skipped (low VRAM)",
-                                     cfg_.vram_floor_bytes);
-    }
 
     cuda::sync_setup(stream_.get());
     measure_and_alloc_decode_scratch();

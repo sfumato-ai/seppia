@@ -165,6 +165,19 @@ constexpr std::size_t probe_host_budget(const HostMemInfo& mem, std::size_t pinn
     return std::min(pin_rem_bytes, sat_sub(mem.effective_available_bytes(), ram_headroom_bytes));
 }
 
+constexpr std::size_t auto_host_kv_budget_bytes(std::size_t total_ram_bytes,
+                                                std::size_t pinned_bytes,
+                                                std::size_t avail_pin_bytes,
+                                                std::size_t full_snapshot_bytes,
+                                                std::size_t page_bytes) noexcept {
+    constexpr std::size_t k_max_quarter_cap_bytes = std::size_t{32} << 30;
+    const std::size_t two_snap = sat_add(full_snapshot_bytes, full_snapshot_bytes);
+    const std::size_t quarter_cap =
+        sat_sub(std::min(total_ram_bytes / 4, k_max_quarter_cap_bytes), pinned_bytes);
+    const std::size_t capped = std::min(avail_pin_bytes, std::max(two_snap, quarter_cap));
+    return page_bytes > 0 ? (capped / page_bytes) * page_bytes : capped;
+}
+
 std::size_t usable_bytes(int device_id, std::size_t owned_bytes, std::size_t cap_bytes,
                          std::size_t fixed_bytes = 0);
 

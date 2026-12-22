@@ -4,6 +4,7 @@
 #include "core/cuda_check.h"
 #include "core/math.h"
 #include "core/perf.h"
+#include "core/vmm.h"
 
 #include <cuda_runtime.h>
 
@@ -232,9 +233,14 @@ void ExpertTier::init(int primary_device_id, std::span<const ExpertLayerDesc> la
                 const std::size_t pool_bytes =
                     static_cast<std::size_t>(total_primary_slots) * pd.stride_bytes;
                 if (cuda::vmm_supported(primary_device_id_)) {
+                    const int min_live = lr.fetch_scratch_slots > 0 ? 0 : 1;
+                    const std::size_t floor_bytes =
+                        static_cast<std::size_t>(lr.fetch_scratch_slots + min_live) *
+                        pd.stride_bytes;
                     pr.vmm_heap.reserve(pool_bytes);
                     const std::size_t gran = pr.vmm_heap.granularity_bytes();
-                    pr.vmm_heap.grow(pool_bytes, gran);
+                    pr.vmm_chunk_bytes = cuda::grow_vmm_plane(pr.vmm_heap, pool_bytes, floor_bytes,
+                                                              true, 2u * gran);
                 } else {
                     pr.fallback_buf = cuda::DeviceBuffer(pool_bytes);
                 }
@@ -941,7 +947,10 @@ bool ExpertTier::set_cache_slots(int target_live_slots, Stream compute_stream) {
                 if (!pr.vmm_heap.is_fallback() && pr.stride_bytes > 0) {
                     const std::size_t need =
                         static_cast<std::size_t>(lr.fetch_scratch_slots + clamped) * pr.stride_bytes;
-                    pr.vmm_heap.grow(need, pr.vmm_heap.granularity_bytes());
+                    const std::size_t chunk = pr.vmm_chunk_bytes > 0
+                                                  ? pr.vmm_chunk_bytes
+                                                  : pr.vmm_heap.granularity_bytes();
+                    pr.vmm_heap.grow(need, chunk);
                 }
             }
             sync_layer_live_slots(lr, clamped, compute_stream);

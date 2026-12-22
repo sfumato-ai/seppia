@@ -1,5 +1,6 @@
 #pragma once
 
+#include "core/log.h"
 #include "core/memory.h"
 #include "core/perf.h"
 #include "kernels/head/pruned_unembed.h"
@@ -69,6 +70,11 @@ struct PrunedHead {
         return fits_usable_vram(usable, idx_bytes, ws_bytes);
     }
 
+    static void report_oom(const char* oom_msg) {
+        if (oom_msg != nullptr && oom_msg[0] != '\0') log::warn(oom_msg);
+        perf::state().note_engine("pruned_unembed_oom", oom_msg);
+    }
+
     bool init(const weights::Dense& w, int vocab_rows, const gpu::Facts& facts, Stream stream,
               std::size_t headroom_bytes, const char* oom_msg, std::size_t vram_floor_bytes = 0) {
         if (ready || !supports(w)) return ready;
@@ -81,7 +87,7 @@ struct PrunedHead {
         const std::size_t usable_vram = vram::usable_bytes_above_floor(
             -1, guard_floor_bytes(vram_floor_bytes, headroom_bytes));
         if (!fits_usable_vram(usable_vram, idx_bytes, ws_bytes)) {
-            perf::state().note("pruned_unembed_oom", oom_msg);
+            report_oom(oom_msg);
             return false;
         }
         cuda::DeviceBuffer next_idx(idx_bytes);

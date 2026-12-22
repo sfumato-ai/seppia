@@ -227,11 +227,12 @@ std::unique_ptr<Store> make(const Settings& settings, const Fingerprint& fingerp
             .is_windows = os::k_is_windows,
         });
     if (initial_budget_bytes == 0) {
-        perf::state().note_engine("tier_host_disabled",
-                                  settings.planned_host_budget_bytes.has_value() &&
-                                          *settings.planned_host_budget_bytes == 0
-                                      ? "planned host KV budget is 0; host tier skipped"
-                                      : "safe host pin budget is 0; host tier skipped");
+        const char* msg = settings.planned_host_budget_bytes.has_value() &&
+                                  *settings.planned_host_budget_bytes == 0
+                              ? "planned host KV budget is 0; host tier skipped"
+                              : "safe host pin budget is 0; host tier skipped";
+        log::info(std::string("auto host KV parking disabled (") + msg + ")");
+        perf::state().note_engine("tier_host_disabled", msg);
         return make_disk_tier();
     }
 

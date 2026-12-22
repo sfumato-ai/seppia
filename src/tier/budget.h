@@ -37,9 +37,8 @@ constexpr std::size_t resolve_auto_host_budget(const AutoHostBudgetInput& in) no
     if (in.planned_budget_bytes.has_value()) {
         return align_down_pages(std::min(*in.planned_budget_bytes, pin_cap), in.page_bytes);
     }
-    const std::size_t two_snap = vram::sat_add(in.full_snapshot_bytes, in.full_snapshot_bytes);
-    const std::size_t quarter_cap = std::min(in.mem.total_bytes / 4, std::size_t{32} << 30);
-    return align_down_pages(std::min(pin_cap, std::max(two_snap, quarter_cap)), in.page_bytes);
+    return vram::auto_host_kv_budget_bytes(in.mem.total_bytes, in.currently_pinned_bytes, pin_cap,
+                                           in.full_snapshot_bytes, in.page_bytes);
 }
 
 constexpr std::size_t step_auto_host_bytes(std::size_t current_bytes,

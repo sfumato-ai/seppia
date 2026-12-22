@@ -562,6 +562,12 @@ void Qwen35Runtime::init_batch_pool(const PoolConfig& cfg) {
     clear_all_graphs();
     Stream stream = stream_.get();
     state_->pending_gdn = {};
+    if (cfg_.use_pruned_unembed && !state_->pruned_unembed.ready) {
+        state_->pruned_unembed.init(weights_->lm_head, model_.vocab_size, cfg_.facts, stream,
+                                    std::size_t{256} << 20,
+                                    "qwen35: pruned unembed skipped (VRAM headroom)",
+                                    cfg_.vram_floor_bytes);
+    }
 
     const int page_tokens = kernels::attn::k_kv_page_tokens;
     const ElasticCtxBounds bounds = resolve_elastic_ctx_bounds(cfg, page_tokens);
@@ -897,12 +903,6 @@ void Qwen35Runtime::init_batch_pool(const PoolConfig& cfg) {
 
     if (num_taps_ > 0) ensure_taps_capacity(state_->batch_logits_rows, num_taps_);
     allocate_scratch();
-    if (cfg_.use_pruned_unembed && !state_->pruned_unembed.ready) {
-        state_->pruned_unembed.init(weights_->lm_head, model_.vocab_size, cfg_.facts, stream,
-                                    std::size_t{256} << 20,
-                                    "qwen35: pruned unembed skipped (VRAM headroom)",
-                                    cfg_.vram_floor_bytes);
-    }
     state_->batch_pool_initialized = true;
     cuda::sync_setup(stream);
 }

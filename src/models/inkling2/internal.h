@@ -646,6 +646,7 @@ class Inkling2Runtime final : public ModelRuntime {
     int max_ctx_tokens() const noexcept override { return cfg_.max_ctx_tokens; }
     kv::Format kv_format() const noexcept override { return state_->kv_format; }
     bool has_vision() const noexcept override { return vision_ != nullptr; }
+    bool pruned_unembed_active() const noexcept override { return pruned_unembed_.ready; }
     image::GridSpec vision_grid() const noexcept override { return image::GridSpec{.tile_px = 40}; }
     bool has_drafter() const noexcept override { return drafter_ != nullptr; }
     bool has_width(int m) const noexcept override;

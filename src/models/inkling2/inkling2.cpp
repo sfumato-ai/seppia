@@ -209,7 +209,8 @@ void Inkling2Runtime::finalize_single_stream_graphs(int reserved_ctx_tokens,
         constexpr std::size_t k_pruned_headroom_bytes = std::size_t{128} << 20;
         pruned_unembed_.init(weights_->unembed, k_vocab_unpadded, cfg_.facts, stream_.get(),
                              k_pruned_headroom_bytes,
-                             "inkling2: insufficient free VRAM for pruned unembed index");
+                             "inkling2: insufficient free VRAM for pruned unembed index",
+                             cfg_.vram_floor_bytes);
     }
 
     invalidate_kv_graphs();

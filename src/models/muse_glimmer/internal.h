@@ -392,6 +392,9 @@ class Runtime final : public ModelRuntime {
     kv::Format kv_format() const noexcept override { return state_->kv_fmt; }
     std::size_t kv_bytes_for(int ctx_tokens) const noexcept override;
     bool has_vision() const noexcept override { return vision_ != nullptr; }
+    bool pruned_unembed_active() const noexcept override {
+        return state_ != nullptr && state_->pruned_unembed.ready;
+    }
     image::GridSpec vision_grid() const noexcept override;
     bool has_drafter() const noexcept override { return drafter_ != nullptr; }
     bool has_width(int m) const noexcept override { return m >= 1 && m <= k_max_decode_m; }

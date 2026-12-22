@@ -123,6 +123,12 @@ void NemochonkRuntime::allocate_state_core(int max_ctx_tokens, int max_slots, in
     st.max_slots = std::max(1, max_slots);
     st.checkpoint_slots = std::max(0, checkpoint_slots);
     const int total_slots = st.max_slots + st.checkpoint_slots;
+    if (cfg_.use_pruned_unembed && model::PrunedHead::supports(weights_->lm_head)) {
+        (void)st.pruned_unembed.init(weights_->lm_head, model_.vocab_size, cfg_.facts,
+                                     stream_.get(), std::size_t{64} << 20,
+                                     "nemochonk: pruned unembed skipped (low VRAM)",
+                                     cfg_.vram_floor_bytes);
+    }
 
     const int res_pages = std::max(1, reserved_kv_pages);
     const int init_pages = std::clamp(initial_kv_pages > 0 ? initial_kv_pages : res_pages, 1, res_pages);
@@ -515,12 +521,6 @@ void NemochonkRuntime::allocate_state_core(int max_ctx_tokens, int max_slots, in
     st.batch_sampler.init(model_.vocab_size, st.max_slots, st.batch_logits_rows, 0.0f,
                           kernels::head::pruned::k_max_batch_rows,
                           kernels::head::pruned::k_max_top_k);
-    if (cfg_.use_pruned_unembed && model::PrunedHead::supports(weights_->lm_head)) {
-        (void)st.pruned_unembed.init(weights_->lm_head, model_.vocab_size, cfg_.facts,
-                                     stream_.get(), std::size_t{64} << 20,
-                                     "nemochonk: pruned unembed skipped (low VRAM)",
-                                     cfg_.vram_floor_bytes);
-    }
 
     if (weights_->moe_host_layers > 0 && weights_->spill_moe == nullptr &&
         st.prefetch_stream_.get() == nullptr) {
