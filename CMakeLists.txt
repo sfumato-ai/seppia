@@ -1139,6 +1139,8 @@ if(SEPPIA_BUILD_TESTS)
   target_sources(test_cli_sampling_defaults PRIVATE "${PROJECT_SOURCE_DIR}/src/cli/sampling_defaults.cpp")
   seppia_add_test(cpu engine_scheduler tests/cpu/engine/scheduler.cpp seppia_engine_host)
   seppia_add_test(cpu engine_loop tests/cpu/engine/loop.cpp seppia_engine_host)
+  seppia_add_test(cpu sealkv_split_evict tests/cpu/engine/sealkv_split_evict.cpp
+                  seppia_engine_host seppia_tier_host)
   seppia_add_test(cpu elastic_vmm_invariants tests/cpu/models/elastic_vmm_invariants.cpp
                   seppia_gpu_host seppia_engine_host seppia_models_common_host seppia_tier_host)
   seppia_add_test(cpu planner_properties tests/cpu/gpu/planner_properties.cpp
@@ -1290,6 +1292,7 @@ if(SEPPIA_BUILD_TESTS)
     scheduler_fairness_invariants
     grammar_async_spec_tsan
     models_kv_pool
+    sealkv_split_evict
     fastpath_contracts
     gpu_host_kv_budget_matrix
     cli_subcommands_contract

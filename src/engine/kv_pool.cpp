@@ -393,7 +393,7 @@ bool KvPool::node_has_active_pinned_seal_checkpoint_locked(int32_t node_id) cons
     for (int32_t c = 0; c < cfg_.checkpoint_slots; ++c) {
         const SealCheckpoint& ckpt = seal_checkpoints_[static_cast<std::size_t>(c)];
         if (ckpt.is_alive && ckpt.sealed_node_id == node_id &&
-            is_checkpoint_pinned_by_active_slot_locked(c)) {
+            is_seal_checkpoint_in_use_locked(c)) {
             return true;
         }
     }
@@ -481,7 +481,7 @@ int KvPool::evict_one_seal_checkpoint_locked(int32_t protected_ckpt, bool skip_a
         if (c == protected_ckpt) continue;
         const SealCheckpoint& ckpt = seal_checkpoints_[static_cast<std::size_t>(c)];
         if (!ckpt.is_alive) continue;
-        const bool is_pinned = is_checkpoint_pinned_by_active_slot_locked(c);
+        const bool is_pinned = is_seal_checkpoint_in_use_locked(c);
         if (skip_active_pinned && is_pinned) continue;
         const bool better =
             (victim < 0) || (!is_pinned && victim_pinned) ||
@@ -1253,6 +1253,18 @@ bool KvPool::is_checkpoint_pinned_by_active_slot_locked(int32_t ckpt_slot) const
     return false;
 }
 
+bool KvPool::is_seal_checkpoint_in_use_locked(int32_t ckpt_slot) const noexcept {
+    if (ckpt_slot < 0 || ckpt_slot >= cfg_.checkpoint_slots) return false;
+    if (is_checkpoint_pinned_by_active_slot_locked(ckpt_slot)) return true;
+    const SealCheckpoint& ckpt = seal_checkpoints_[static_cast<std::size_t>(ckpt_slot)];
+    if (!ckpt.is_alive || ckpt.sealed_node_id <= 0 || ckpt.sealed_pages <= 0) return false;
+    const std::size_t last = static_cast<std::size_t>(ckpt.sealed_pages - 1);
+    return std::any_of(slots_.begin(), slots_.end(), [&](const ActiveSlot& s) noexcept {
+        return s.is_active && last < s.pages.size() &&
+               pages_[static_cast<std::size_t>(s.pages[last])].radix_node == ckpt.sealed_node_id;
+    });
+}
+
 void KvPool::clear_prompt_end_pin_locked(int32_t ckpt_slot) noexcept {
     if (ckpt_slot < 0) return;
     for (ActiveSlot& s : slots_) {
@@ -1319,7 +1331,8 @@ KvCheckpointResult KvPool::attach_seal_checkpoint_locked(
                 .tokens = owner_len,
                 .is_intermediate = owner.is_intermediate,
                 .is_ancestor = is_ancestor,
-                .is_slot_prompt_end = is_checkpoint_pinned_by_active_slot_locked(c),
+                .is_slot_prompt_end = is_checkpoint_pinned_by_active_slot_locked(c) ||
+                                      (!is_ancestor && is_seal_checkpoint_in_use_locked(c)),
             });
         }
         mark_redundant_candidates(candidates, 4 * cfg_.page_tokens, [&](std::size_t i, std::size_t j) {

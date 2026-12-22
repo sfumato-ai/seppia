@@ -176,7 +176,7 @@ int KvPool::count_active_pinned_checkpoint_pages_locked() const {
     if (kv::is_sealed(cfg_.kv_format)) {
         for (int32_t c = 0; c < cfg_.checkpoint_slots; ++c) {
             const SealCheckpoint& ckpt = seal_checkpoints_[static_cast<std::size_t>(c)];
-            if (!ckpt.is_alive || !is_checkpoint_pinned_by_active_slot_locked(c)) continue;
+            if (!ckpt.is_alive || !is_seal_checkpoint_in_use_locked(c)) continue;
             pinned_pages += static_cast<int>(ckpt.tail_pages.size());
             mark_ancestors(ckpt.sealed_node_id);
         }

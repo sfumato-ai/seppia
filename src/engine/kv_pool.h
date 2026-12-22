@@ -346,6 +346,7 @@ class KvPool {
                                                      bool pin_as_prompt_end,
                                                      KvEvictPolicy evict_policy);
     bool is_checkpoint_pinned_by_active_slot_locked(int32_t ckpt_slot) const noexcept;
+    bool is_seal_checkpoint_in_use_locked(int32_t ckpt_slot) const noexcept;
     int count_active_pinned_checkpoint_pages_locked() const;
     void clear_prompt_end_pin_locked(int32_t ckpt_slot) noexcept;
     int32_t split_node_locked(int32_t node_id, int32_t split_pages);
