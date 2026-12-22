@@ -21,8 +21,36 @@
 namespace seppia::kernels::moe::detail {
 namespace {
 
-constexpr int k_mask_words = 5;
+constexpr int k_mask_words = 10;
 static_assert(k_mask_words * 32 >= k_mxfp4_max_slots);
+
+__device__ __forceinline__ uint32_t e2m1x4_to_s8x4_doubled(uint32_t nib4) {
+    constexpr uint32_t k_pos_lo = 0x03020100u;
+    constexpr uint32_t k_pos_hi = 0x0C080604u;
+    constexpr uint32_t k_neg_lo = 0xFDFEFF00u;
+    constexpr uint32_t k_neg_hi = 0xF4F8FAFCu;
+    const uint32_t sel7 = nib4 & 0x7777u;
+    const uint32_t pos = __byte_perm(k_pos_lo, k_pos_hi, sel7);
+    const uint32_t neg = __byte_perm(k_neg_lo, k_neg_hi, sel7);
+    return __byte_perm(pos, neg, 0x3210u | ((nib4 & 0x8888u) >> 1));
+}
+
+__device__ __forceinline__ uint16_t pdl_load_gpu_relaxed_u16(const uint16_t* ptr) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+    uint16_t v = 0;
+    asm volatile("ld.relaxed.gpu.global.u16 %0, [%1];" : "=h"(v) : "l"(ptr));
+    return v;
+#else
+    return *ptr;
+#endif
+}
+
+__device__ __forceinline__ uint32_t mask_any(const uint32_t (&m)[k_mask_words]) {
+    uint32_t acc = 0u;
+#pragma unroll
+    for (int i = 0; i < k_mask_words; ++i) acc |= m[i];
+    return acc;
+}
 
 __device__ __forceinline__ uint32_t mxfp4_pack_lo(uint32_t a, uint32_t b) {
     const uint32_t t0 = (a & 0x000F000Fu) | ((a >> 4) & 0x00F000F0u);
@@ -113,20 +141,31 @@ __device__ __forceinline__ void set4_at(T (&arr)[4], int idx, T val) {
     else arr[3] = val;
 }
 
-__device__ __forceinline__ bool mask160_test(const uint32_t (&m)[k_mask_words], int bit) {
+__device__ __forceinline__ bool mask_slots_test(const uint32_t (&m)[k_mask_words], int bit) {
     const int wi = bit >> 5;
-    const uint32_t w = (wi == 0) ? m[0] : ((wi == 1) ? m[1] : ((wi == 2) ? m[2] : ((wi == 3) ? m[3] : m[4])));
+    uint32_t w = 0u;
+#pragma unroll
+    for (int i = 0; i < k_mask_words; ++i) {
+        if (i == wi) w = m[i];
+    }
     return (w & (1u << (bit & 31))) != 0u;
 }
 
-__device__ __forceinline__ void mask160_set(uint32_t (&m)[k_mask_words], int bit) {
+__device__ __forceinline__ void mask_slots_set(uint32_t (&m)[k_mask_words], int bit) {
     const uint32_t b = 1u << (bit & 31);
     const int wi = bit >> 5;
-    if (wi == 0) m[0] |= b;
-    else if (wi == 1) m[1] |= b;
-    else if (wi == 2) m[2] |= b;
-    else if (wi == 3) m[3] |= b;
-    else m[4] |= b;
+#pragma unroll
+    for (int i = 0; i < k_mask_words; ++i) {
+        if (i == wi) m[i] |= b;
+    }
+}
+
+__device__ __forceinline__ void mask_slots_or_word(uint32_t (&m)[k_mask_words], int wi,
+                                                   uint32_t bits) {
+#pragma unroll
+    for (int i = 0; i < k_mask_words; ++i) {
+        if (i == wi) m[i] |= bits;
+    }
 }
 
 __device__ __forceinline__ void cp_async16_cg(void* smem_dst, const void* gmem_src) {
@@ -204,7 +243,7 @@ mxfp4_up_staged_768_kernel(const uint16_t* __restrict__ x, const int32_t* __rest
         return;
     }
 
-    uint32_t match_bits[k_mask_words] = {0u, 0u, 0u, 0u, 0u};
+    uint32_t match_bits[k_mask_words]{};
     if constexpr (!k_m1) {
 #pragma unroll
         for (int w_i = 0; w_i < k_mask_words; ++w_i) {
@@ -273,7 +312,7 @@ mxfp4_up_staged_768_kernel(const uint16_t* __restrict__ x, const int32_t* __rest
 #pragma unroll
     for (int i = 0; i < k_mask_words; ++i) rem[i] = match_bits[i];
 
-    while ((rem[0] | rem[1] | rem[2] | rem[3] | rem[4]) != 0u) {
+    while (mask_any(rem) != 0u) {
         int b_slots[4] = {0, 0, 0, 0};
         int b_toks[4] = {0, 0, 0, 0};
         int cnt = 0;
@@ -352,7 +391,7 @@ mxfp4_up_decode_kernel(const uint16_t* __restrict__ x, const int32_t* __restrict
         return;
     }
 
-    uint32_t match_bits[k_mask_words] = {0u, 0u, 0u, 0u, 0u};
+    uint32_t match_bits[k_mask_words]{};
     if constexpr (!k_m1) {
 #pragma unroll
         for (int w_i = 0; w_i < k_mask_words; ++w_i) {
@@ -430,7 +469,7 @@ mxfp4_up_decode_kernel(const uint16_t* __restrict__ x, const int32_t* __restrict
         uint32_t rem[k_mask_words];
 #pragma unroll
         for (int i = 0; i < k_mask_words; ++i) rem[i] = match_bits[i];
-        while ((rem[0] | rem[1] | rem[2] | rem[3] | rem[4]) != 0u) {
+        while (mask_any(rem) != 0u) {
             int b_slots[4] = {0, 0, 0, 0};
             int b_toks[4] = {0, 0, 0, 0};
             int cnt = 0;
@@ -510,7 +549,7 @@ mxfp4_down_decode_kernel(const uint16_t* __restrict__ act, const int32_t* __rest
                          float* __restrict__ split_partials, uint32_t* __restrict__ split_counters) {
     static_assert(Lanes == 16 || Lanes == 32);
     static_assert(SplitU == 1 || SplitU == 2 || SplitU == 4 || SplitU == 8);
-    static_assert(kMaxM == 4 || kMaxM == 8 || kMaxM == 16);
+    static_assert(kMaxM == 4 || kMaxM == 8 || kMaxM == 16 || kMaxM == 32);
     static_assert(SplitU == 1 || SplitU * (k_m1 ? 1 : kMaxM) <= 4 * k_max_decode_m);
     constexpr int k_rows_per_cta = 16;
     constexpr int k_nt = Lanes * k_rows_per_cta;
@@ -609,8 +648,8 @@ mxfp4_down_decode_kernel(const uint16_t* __restrict__ act, const int32_t* __rest
         __shared__ int32_t s_idx[k_mxfp4_max_slots];
         __shared__ float s_wts[k_mxfp4_max_slots];
         __shared__ int32_t s_uexp[k_mxfp4_max_slots];
-        __shared__ uint8_t s_uoff[k_mxfp4_max_slots + 1];
-        __shared__ uint8_t s_uslot[k_mxfp4_max_slots];
+        __shared__ uint16_t s_uoff[k_mxfp4_max_slots + 1];
+        __shared__ uint16_t s_uslot[k_mxfp4_max_slots];
         __shared__ float s_tok_acc[kMaxM][k_rows_per_cta];
         __shared__ int s_nuniq;
 
@@ -625,19 +664,19 @@ mxfp4_down_decode_kernel(const uint16_t* __restrict__ act, const int32_t* __rest
         __syncthreads();
 
         if (tid < 32) {
-            uint32_t seen[k_mask_words] = {0u, 0u, 0u, 0u, 0u};
+            uint32_t seen[k_mask_words]{};
             int nuniq = 0;
             int out_pos = 0;
             for (int s0 = 0; s0 < nslots; ++s0) {
-                if (mask160_test(seen, s0)) continue;
+                if (mask_slots_test(seen, s0)) continue;
                 const int e = s_idx[s0];
                 if (e < 0) {
-                    mask160_set(seen, s0);
+                    mask_slots_set(seen, s0);
                     continue;
                 }
                 if (tid == 0) {
                     s_uexp[nuniq] = e;
-                    s_uoff[nuniq] = static_cast<uint8_t>(out_pos);
+                    s_uoff[nuniq] = static_cast<uint16_t>(out_pos);
                 }
                 for (int base = s0 & ~31; base < nslots; base += 32) {
                     const int s = base + tid;
@@ -645,20 +684,15 @@ mxfp4_down_decode_kernel(const uint16_t* __restrict__ act, const int32_t* __rest
                     const uint32_t m_bits = __ballot_sync(0xFFFFFFFFu, match);
                     if (match) {
                         const int rank = __popc(m_bits & ((1u << tid) - 1u));
-                        s_uslot[out_pos + rank] = static_cast<uint8_t>(s);
+                        s_uslot[out_pos + rank] = static_cast<uint16_t>(s);
                     }
                     out_pos += __popc(m_bits);
-                    const int wi = base >> 5;
-                    if (wi == 0) seen[0] |= m_bits;
-                    else if (wi == 1) seen[1] |= m_bits;
-                    else if (wi == 2) seen[2] |= m_bits;
-                    else if (wi == 3) seen[3] |= m_bits;
-                    else seen[4] |= m_bits;
+                    mask_slots_or_word(seen, base >> 5, m_bits);
                 }
                 ++nuniq;
             }
             if (tid == 0) {
-                s_uoff[nuniq] = static_cast<uint8_t>(out_pos);
+                s_uoff[nuniq] = static_cast<uint16_t>(out_pos);
                 s_nuniq = nuniq;
             }
         }
@@ -857,14 +891,436 @@ void launch_mxfp4_down_lanes(const uint16_t* act_bf16, int m, const int32_t* idx
         }
         return;
     }
-    if (split_u == 2) {
-        CUDA_CHECK(pdl_launch(mxfp4_down_decode_kernel<Lanes, 2, false, 16>, grid, block, 0, stream,
-                              policy.pdl, act_bf16, idx, wts, w_ptr, m, shape.hidden, shape.inter,
-                              shape.top_k, out_f32, sp_buf, sp_cnt));
+    if (m <= 16) {
+        if (split_u == 2) {
+            CUDA_CHECK(pdl_launch(mxfp4_down_decode_kernel<Lanes, 2, false, 16>, grid, block, 0,
+                                  stream, policy.pdl, act_bf16, idx, wts, w_ptr, m, shape.hidden,
+                                  shape.inter, shape.top_k, out_f32, sp_buf, sp_cnt));
+        } else {
+            CUDA_CHECK(pdl_launch(mxfp4_down_decode_kernel<Lanes, 1, false, 16>, grid, block, 0,
+                                  stream, policy.pdl, act_bf16, idx, wts, w_ptr, m, shape.hidden,
+                                  shape.inter, shape.top_k, out_f32, nullptr, nullptr));
+        }
+        return;
+    }
+    CUDA_CHECK(pdl_launch(mxfp4_down_decode_kernel<Lanes, 1, false, 32>, grid, block, 0, stream,
+                          policy.pdl, act_bf16, idx, wts, w_ptr, m, shape.hidden, shape.inter,
+                          shape.top_k, out_f32, nullptr, nullptr));
+}
+
+template <int kSplitG>
+__global__ void __launch_bounds__(256, 2)
+mxfp4_down_sparse_col_m1_kernel(const uint16_t* __restrict__ act, const int32_t* __restrict__ idx,
+                                const float* __restrict__ wts, const uint8_t* __restrict__ w,
+                                int hidden, int inter, int top_k, float* __restrict__ out_f32,
+                                float* __restrict__ split_partials,
+                                uint32_t* __restrict__ split_counters) {
+    static_assert(kSplitG == 1 || kSplitG == 2);
+    constexpr int k_tile_d = 64;
+    constexpr int k_blk_bytes = static_cast<int>(sizeof(BlockMXFP4));
+
+    __shared__ float s_red[8][k_tile_d];
+    __shared__ uint32_t s_last;
+
+    pdl_wait();
+
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int d_tile = static_cast<int>(blockIdx.x);
+    const int part_idx = static_cast<int>(blockIdx.y);
+    const int total_parts = top_k * kSplitG;
+    const int slot = (kSplitG == 1) ? part_idx : (part_idx >> 1);
+    const int sg = (kSplitG == 1) ? 0 : (part_idx & 1);
+
+    const int d0 = d_tile * k_tile_d;
+    const int half_d = hidden >> 1;
+    const int j = (d0 >> 1) + lane;
+    const int n_groups = inter >> 5;
+    const std::size_t group_bytes = static_cast<std::size_t>(hidden) * k_blk_bytes;
+
+    const int e = pdl_load_dep_i32(idx + slot);
+    float t0 = 0.0f;
+    float t1 = 0.0f;
+
+    if (e >= 0) {
+        const int g_beg = (kSplitG == 1) ? 0 : (sg == 0 ? 0 : (n_groups >> 1));
+        const int g_end = (kSplitG == 1) ? n_groups : (sg == 0 ? (n_groups >> 1) : n_groups);
+        const uint8_t* const w_e =
+            w + static_cast<std::size_t>(e) * static_cast<std::size_t>(n_groups) * group_bytes;
+        const uint16_t* const a_row = act + static_cast<std::size_t>(slot) * inter;
+
+        for (int g = g_beg + warp; g < g_end; g += 8) {
+            const uint16_t bits = pdl_load_gpu_relaxed_u16(a_row + g * 32 + lane);
+            uint32_t nz = __ballot_sync(0xFFFFFFFFu, (bits & 0x7FFFu) != 0u);
+            if (nz == 0u) continue;
+            const float a_val = bf16_bits_to_f32(bits);
+            const uint8_t* const w_g = w_e + static_cast<std::size_t>(g) * group_bytes;
+            const uint16_t sc2 = *reinterpret_cast<const uint16_t*>(w_g + d0 + lane * 2);
+            const uint8_t* const cols = w_g + hidden;
+            float g0 = 0.0f;
+            float g1 = 0.0f;
+            while (nz != 0u) {
+                const int k = __ffs(static_cast<int>(nz)) - 1;
+                nz &= (nz - 1u);
+                const float ak = __shfl_sync(0xFFFFFFFFu, a_val, k);
+                const uint8_t q = ld_ro_weight_u8(cols + static_cast<std::size_t>(k) * half_d + j);
+                const uint32_t s8 = e2m1x4_to_s8x4_doubled(static_cast<uint32_t>(q));
+                g0 = fmaf(ak, static_cast<float>(static_cast<int8_t>(s8)), g0);
+                g1 = fmaf(ak, static_cast<float>(static_cast<int8_t>(s8 >> 8)), g1);
+            }
+            t0 = fmaf(g0, 0.5f * seppia::ue8m0_to_f32(static_cast<uint8_t>(sc2 & 0xFFu)), t0);
+            t1 = fmaf(g1, 0.5f * seppia::ue8m0_to_f32(static_cast<uint8_t>(sc2 >> 8)), t1);
+        }
+    }
+
+    s_red[warp][2 * lane] = t0;
+    s_red[warp][2 * lane + 1] = t1;
+    __syncthreads();
+
+    if (tid < k_tile_d) {
+        float sum = 0.0f;
+#pragma unroll
+        for (int w_i = 0; w_i < 8; ++w_i) sum += s_red[w_i][tid];
+        const float val = (e >= 0) ? (sum * pdl_load_dep_f32(wts + slot)) : 0.0f;
+        if (total_parts == 1) {
+            out_f32[d0 + tid] = val;
+        } else {
+            const std::size_t p_off =
+                (static_cast<std::size_t>(d_tile) * static_cast<std::size_t>(total_parts) +
+                 static_cast<std::size_t>(part_idx)) *
+                    k_tile_d +
+                static_cast<std::size_t>(tid);
+            __stcg(split_partials + p_off, val);
+        }
+    }
+    if (total_parts == 1) {
+        pdl_trigger();
+        return;
+    }
+    __syncthreads();
+
+    if (tid == 0) {
+        uint32_t ticket = 0u;
+        // Acquire-release atomic orders split_partials before last-CTA reduction & reset.
+        asm volatile("atom.add.acq_rel.gpu.global.u32 %0, [%1], 1;"
+                     : "=r"(ticket)
+                     : "l"(split_counters + d_tile)
+                     : "memory");
+        s_last = (ticket == static_cast<uint32_t>(total_parts - 1)) ? 1u : 0u;
+        if (s_last != 0u) st_gpu_relaxed_u32(split_counters + d_tile, 0u);
+    }
+    __syncthreads();
+
+    if (s_last != 0u && tid < k_tile_d) {
+        const std::size_t base =
+            static_cast<std::size_t>(d_tile) * static_cast<std::size_t>(total_parts) * k_tile_d +
+            static_cast<std::size_t>(tid);
+        float sum = 0.0f;
+        for (int p = 0; p < total_parts; ++p) {
+            sum += __ldcg(split_partials + base + static_cast<std::size_t>(p) * k_tile_d);
+        }
+        out_f32[d0 + tid] = sum;
+    }
+    pdl_trigger();
+}
+
+template <int SplitU, int kMaxM>
+__global__ void __launch_bounds__(256, 2)
+mxfp4_down_sparse_col_multi_kernel(const uint16_t* __restrict__ act, const int32_t* __restrict__ idx,
+                                   const float* __restrict__ wts, const uint8_t* __restrict__ w,
+                                   int m, int hidden, int inter, int top_k,
+                                   float* __restrict__ out_f32, float* __restrict__ split_partials,
+                                   uint32_t* __restrict__ split_counters) {
+    static_assert(SplitU == 1 || SplitU == 2 || SplitU == 4);
+    static_assert(kMaxM == 4 || kMaxM == 8 || kMaxM == 16 || kMaxM == 32);
+    constexpr int k_tile_d = 64;
+    constexpr int k_nt = 256;
+    constexpr int k_blk_bytes = static_cast<int>(sizeof(BlockMXFP4));
+
+    __shared__ int32_t s_idx[k_mxfp4_max_slots];
+    __shared__ float s_wts[k_mxfp4_max_slots];
+    __shared__ int32_t s_uexp[k_mxfp4_max_slots];
+    __shared__ uint16_t s_uoff[k_mxfp4_max_slots + 1];
+    __shared__ uint16_t s_uslot[k_mxfp4_max_slots];
+    __shared__ float s_tok_acc[kMaxM][k_tile_d];
+    __shared__ float s_red[8][k_tile_d];
+    __shared__ int s_nuniq;
+    __shared__ uint32_t s_last;
+
+    pdl_wait();
+
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int d_tile = static_cast<int>(blockIdx.x);
+    const int split = (SplitU > 1) ? static_cast<int>(blockIdx.y) : 0;
+    const int d0 = d_tile * k_tile_d;
+    const int half_d = hidden >> 1;
+    const int j = (d0 >> 1) + lane;
+    const int n_groups = inter >> 5;
+    const std::size_t group_bytes = static_cast<std::size_t>(hidden) * k_blk_bytes;
+
+    const int nslots = m * top_k;
+    for (int s = tid; s < nslots; s += k_nt) {
+        s_idx[s] = pdl_load_dep_i32(idx + s);
+        s_wts[s] = pdl_load_dep_f32(wts + s);
+    }
+    for (int i = tid; i < m * k_tile_d; i += k_nt) {
+        s_tok_acc[i >> 6][i & 63] = 0.0f;
+    }
+    __syncthreads();
+
+    if (tid < 32) {
+        uint32_t seen[k_mask_words]{};
+        int nuniq = 0;
+        int out_pos = 0;
+        for (int s0 = 0; s0 < nslots; ++s0) {
+            if (mask_slots_test(seen, s0)) continue;
+            const int e = s_idx[s0];
+            if (e < 0) {
+                mask_slots_set(seen, s0);
+                continue;
+            }
+            if (tid == 0) {
+                s_uexp[nuniq] = e;
+                s_uoff[nuniq] = static_cast<uint16_t>(out_pos);
+            }
+            for (int base = s0 & ~31; base < nslots; base += 32) {
+                const int s = base + tid;
+                const bool match = (s >= s0) && (s < nslots) && (s_idx[s] == e);
+                const uint32_t m_bits = __ballot_sync(0xFFFFFFFFu, match);
+                if (match) {
+                    const int rank = __popc(m_bits & ((1u << tid) - 1u));
+                    s_uslot[out_pos + rank] = static_cast<uint16_t>(s);
+                }
+                out_pos += __popc(m_bits);
+                mask_slots_or_word(seen, base >> 5, m_bits);
+            }
+            ++nuniq;
+        }
+        if (tid == 0) {
+            s_uoff[nuniq] = static_cast<uint16_t>(out_pos);
+            s_nuniq = nuniq;
+        }
+    }
+    __syncthreads();
+
+    const int nuniq = s_nuniq;
+    for (int wave = 0; wave * SplitU < nuniq; ++wave) {
+        const int u = wave * SplitU + ((wave & 1) ? (SplitU - 1 - split) : split);
+        if (u >= nuniq) continue;
+        const int e = s_uexp[u];
+        const int beg = static_cast<int>(s_uoff[u]);
+        const int end = static_cast<int>(s_uoff[u + 1]);
+        const uint8_t* const w_e =
+            w + static_cast<std::size_t>(e) * static_cast<std::size_t>(n_groups) * group_bytes;
+
+        for (int pos = beg; pos < end; pos += 4) {
+            const int cnt = (pos + 4 <= end) ? 4 : (end - pos);
+            int sl_arr[4] = {0, 0, 0, 0};
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                if (i < cnt) sl_arr[i] = static_cast<int>(s_uslot[pos + i]);
+            }
+            float t0[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+            float t1[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+
+            for (int g = warp; g < n_groups; g += 8) {
+                float a_val[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+                uint32_t nz[4] = {0u, 0u, 0u, 0u};
+                uint32_t union_nz = 0u;
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    if (i < cnt) {
+                        const uint16_t bits = pdl_load_gpu_relaxed_u16(
+                            act + static_cast<std::size_t>(sl_arr[i]) * inter + g * 32 + lane);
+                        nz[i] = __ballot_sync(0xFFFFFFFFu, (bits & 0x7FFFu) != 0u);
+                        union_nz |= nz[i];
+                        a_val[i] = bf16_bits_to_f32(bits);
+                    }
+                }
+                if (union_nz == 0u) continue;
+                const uint8_t* const w_g = w_e + static_cast<std::size_t>(g) * group_bytes;
+                const uint16_t sc2 = *reinterpret_cast<const uint16_t*>(w_g + d0 + lane * 2);
+                const uint8_t* const cols = w_g + hidden;
+                float g0[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+                float g1[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+                while (union_nz != 0u) {
+                    const int k = __ffs(static_cast<int>(union_nz)) - 1;
+                    union_nz &= (union_nz - 1u);
+                    const uint8_t q =
+                        ld_ro_weight_u8(cols + static_cast<std::size_t>(k) * half_d + j);
+                    const uint32_t s8 = e2m1x4_to_s8x4_doubled(static_cast<uint32_t>(q));
+                    const float w0 = static_cast<float>(static_cast<int8_t>(s8));
+                    const float w1 = static_cast<float>(static_cast<int8_t>(s8 >> 8));
+#pragma unroll
+                    for (int i = 0; i < 4; ++i) {
+                        if (i < cnt && ((nz[i] >> k) & 1u) != 0u) {
+                            const float ak = __shfl_sync(0xFFFFFFFFu, a_val[i], k);
+                            g0[i] = fmaf(ak, w0, g0[i]);
+                            g1[i] = fmaf(ak, w1, g1[i]);
+                        }
+                    }
+                }
+                const float sc0 = 0.5f * seppia::ue8m0_to_f32(static_cast<uint8_t>(sc2 & 0xFFu));
+                const float sc1 = 0.5f * seppia::ue8m0_to_f32(static_cast<uint8_t>(sc2 >> 8));
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    if (i < cnt) {
+                        t0[i] = fmaf(g0[i], sc0, t0[i]);
+                        t1[i] = fmaf(g1[i], sc1, t1[i]);
+                    }
+                }
+            }
+
+            for (int i = 0; i < cnt; ++i) {
+                s_red[warp][2 * lane] = t0[i];
+                s_red[warp][2 * lane + 1] = t1[i];
+                __syncthreads();
+                if (tid < k_tile_d) {
+                    float sum = 0.0f;
+#pragma unroll
+                    for (int w_i = 0; w_i < 8; ++w_i) sum += s_red[w_i][tid];
+                    const int sl = sl_arr[i];
+                    const int mi = sl / top_k;
+                    s_tok_acc[mi][tid] = fmaf(s_wts[sl], sum, s_tok_acc[mi][tid]);
+                }
+                __syncthreads();
+            }
+        }
+    }
+
+    if constexpr (SplitU == 1) {
+        for (int idx_out = tid; idx_out < m * k_tile_d; idx_out += k_nt) {
+            const int mi = idx_out >> 6;
+            const int r = idx_out & 63;
+            out_f32[static_cast<std::size_t>(mi) * hidden + d0 + r] = s_tok_acc[mi][r];
+        }
+        pdl_trigger();
     } else {
-        CUDA_CHECK(pdl_launch(mxfp4_down_decode_kernel<Lanes, 1, false, 16>, grid, block, 0, stream,
-                              policy.pdl, act_bf16, idx, wts, w_ptr, m, shape.hidden, shape.inter,
+        float* const tile_base =
+            split_partials +
+            static_cast<std::size_t>(d_tile) * SplitU * static_cast<std::size_t>(m) * k_tile_d;
+        for (int idx_out = tid; idx_out < m * k_tile_d; idx_out += k_nt) {
+            const int mi = idx_out >> 6;
+            const int r = idx_out & 63;
+            __stcg(tile_base +
+                       (static_cast<std::size_t>(split) * static_cast<std::size_t>(m) + mi) *
+                           k_tile_d +
+                       static_cast<std::size_t>(r),
+                   s_tok_acc[mi][r]);
+        }
+        __syncthreads();
+        if (tid == 0) {
+            uint32_t ticket = 0u;
+            // Acquire-release atomic orders split_partials before last-CTA reduction & reset.
+            asm volatile("atom.add.acq_rel.gpu.global.u32 %0, [%1], 1;"
+                         : "=r"(ticket)
+                         : "l"(split_counters + d_tile)
+                         : "memory");
+            s_last = (ticket == static_cast<uint32_t>(SplitU - 1)) ? 1u : 0u;
+            if (s_last != 0u) st_gpu_relaxed_u32(split_counters + d_tile, 0u);
+        }
+        __syncthreads();
+        if (s_last != 0u) {
+            for (int idx_out = tid; idx_out < m * k_tile_d; idx_out += k_nt) {
+                const int mi = idx_out >> 6;
+                const int r = idx_out & 63;
+                float sum = 0.0f;
+#pragma unroll
+                for (int sp = 0; sp < SplitU; ++sp) {
+                    sum += __ldcg(tile_base +
+                                  (static_cast<std::size_t>(sp) * static_cast<std::size_t>(m) +
+                                   mi) *
+                                      k_tile_d +
+                                  static_cast<std::size_t>(r));
+                }
+                out_f32[static_cast<std::size_t>(mi) * hidden + d0 + r] = sum;
+            }
+        }
+        pdl_trigger();
+    }
+}
+
+void launch_mxfp4_down_sparse_col(const uint16_t* act_bf16, int m, const int32_t* idx,
+                                  const float* wts, const uint8_t* w_ptr, float* out_f32,
+                                  const Workspace& ws, const LaunchPolicy& policy,
+                                  cudaStream_t stream, const Shape& shape) {
+    const int n_dtiles = shape.hidden / 64;
+    const std::size_t row_bytes = static_cast<std::size_t>(shape.hidden) * sizeof(float);
+    const bool has_counters =
+        ws.counters != nullptr &&
+        ws.counter_bytes >= static_cast<std::size_t>(n_dtiles) * sizeof(uint32_t);
+    auto* const sp_buf = static_cast<float*>(ws.scratch);
+    uint32_t* const sp_cnt = ws.counters;
+
+    if (m == 1) {
+        const std::size_t max_parts =
+            (ws.scratch != nullptr && has_counters) ? (ws.scratch_bytes / row_bytes) : 0u;
+        const bool can_split2 = (shape.inter >= 512) &&
+                                (max_parts >= static_cast<std::size_t>(shape.top_k * 2)) &&
+                                (n_dtiles * shape.top_k < policy.sms * 2);
+        const bool can_split1 =
+            (shape.top_k == 1) || (max_parts >= static_cast<std::size_t>(shape.top_k));
+        if (can_split2) {
+            const dim3 grid(static_cast<unsigned>(n_dtiles),
+                            static_cast<unsigned>(shape.top_k * 2));
+            CUDA_CHECK(pdl_launch(mxfp4_down_sparse_col_m1_kernel<2>, grid, dim3(256), 0, stream,
+                                  policy.pdl, act_bf16, idx, wts, w_ptr, shape.hidden, shape.inter,
+                                  shape.top_k, out_f32, sp_buf, sp_cnt));
+            return;
+        }
+        if (can_split1) {
+            const dim3 grid(static_cast<unsigned>(n_dtiles), static_cast<unsigned>(shape.top_k));
+            CUDA_CHECK(pdl_launch(mxfp4_down_sparse_col_m1_kernel<1>, grid, dim3(256), 0, stream,
+                                  policy.pdl, act_bf16, idx, wts, w_ptr, shape.hidden, shape.inter,
+                                  shape.top_k, out_f32, sp_buf, sp_cnt));
+            return;
+        }
+        const dim3 grid(static_cast<unsigned>(n_dtiles), 1u);
+        CUDA_CHECK(pdl_launch(mxfp4_down_sparse_col_multi_kernel<1, 4>, grid, dim3(256), 0, stream,
+                              policy.pdl, act_bf16, idx, wts, w_ptr, 1, shape.hidden, shape.inter,
                               shape.top_k, out_f32, nullptr, nullptr));
+        return;
+    }
+
+    int split_u = 1;
+    if (ws.scratch != nullptr && has_counters && policy.sms > 0) {
+        const std::size_t max_splits =
+            ws.scratch_bytes / (static_cast<std::size_t>(m) * row_bytes);
+        const int nslots = m * shape.top_k;
+        if (max_splits >= 4u && nslots >= 4 && n_dtiles * 4 <= policy.sms * 2) {
+            split_u = 4;
+        } else if (max_splits >= 2u && nslots >= 2 && n_dtiles * 2 <= policy.sms * 2) {
+            split_u = 2;
+        }
+    }
+    const dim3 grid(static_cast<unsigned>(n_dtiles), static_cast<unsigned>(split_u));
+    auto dispatch_split = [&](auto max_m_c) {
+        constexpr int k_mm = std::decay_t<decltype(max_m_c)>::value;
+        if (split_u == 4) {
+            CUDA_CHECK(pdl_launch(mxfp4_down_sparse_col_multi_kernel<4, k_mm>, grid, dim3(256), 0,
+                                  stream, policy.pdl, act_bf16, idx, wts, w_ptr, m, shape.hidden,
+                                  shape.inter, shape.top_k, out_f32, sp_buf, sp_cnt));
+        } else if (split_u == 2) {
+            CUDA_CHECK(pdl_launch(mxfp4_down_sparse_col_multi_kernel<2, k_mm>, grid, dim3(256), 0,
+                                  stream, policy.pdl, act_bf16, idx, wts, w_ptr, m, shape.hidden,
+                                  shape.inter, shape.top_k, out_f32, sp_buf, sp_cnt));
+        } else {
+            CUDA_CHECK(pdl_launch(mxfp4_down_sparse_col_multi_kernel<1, k_mm>, grid, dim3(256), 0,
+                                  stream, policy.pdl, act_bf16, idx, wts, w_ptr, m, shape.hidden,
+                                  shape.inter, shape.top_k, out_f32, nullptr, nullptr));
+        }
+    };
+    if (m <= 4) {
+        dispatch_split(std::integral_constant<int, 4>{});
+    } else if (m <= 8) {
+        dispatch_split(std::integral_constant<int, 8>{});
+    } else if (m <= 16) {
+        dispatch_split(std::integral_constant<int, 16>{});
+    } else {
+        dispatch_split(std::integral_constant<int, 32>{});
     }
 }
 
@@ -905,7 +1361,10 @@ bool supports_mxfp4_up_decode(const Expert& expert, int m, const Shape& shape,
 
 bool supports_mxfp4_down_decode(const Expert& expert, int m, const Shape& shape,
                                 const float* conv_w) noexcept {
-    if (expert.w2_format != ExpertFormat::mxfp4 || expert.w2_layout != ExpertLayout::row_major) {
+    if (expert.w2_format != ExpertFormat::mxfp4) return false;
+    if (expert.w2_layout == ExpertLayout::mxfp4_col_g32) {
+        if ((shape.hidden % 64) != 0) return false;
+    } else if (expert.w2_layout != ExpertLayout::row_major) {
         return false;
     }
     if (conv_w != nullptr) return false;
@@ -960,6 +1419,11 @@ void down_mxfp4_decode(const uint16_t* act_bf16, int m, const int32_t* idx, cons
     SEPPIA_CHECK(supports_mxfp4_down_decode(expert, m, shape, nullptr),
                  "moe::down_mxfp4_decode: unsupported shape or expert");
     const auto* w_ptr = static_cast<const uint8_t*>(expert.w2);
+    if (expert.w2_layout == ExpertLayout::mxfp4_col_g32) {
+        launch_mxfp4_down_sparse_col(act_bf16, m, idx, wts, w_ptr, out_f32, ws, policy, stream,
+                                     shape);
+        return;
+    }
     const int n_tiles = down_tiles(shape.hidden);
     const bool ws_ready = ws.scratch != nullptr &&
                           ws.scratch_bytes >= decode_split_u_bytes(shape.hidden) &&

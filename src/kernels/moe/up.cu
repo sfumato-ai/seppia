@@ -232,6 +232,47 @@ __global__ void dequant_mxfp8_kernel(const __nv_fp8_e4m3* __restrict__ codes,
     }
 }
 
+__global__ void dequant_mxfp4_col_g32_kernel(const uint8_t* __restrict__ codes,
+                                             const int32_t* __restrict__ experts, int rows,
+                                             int cols, uint16_t* __restrict__ out,
+                                             int64_t total_chunks) {
+    const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= total_chunks) return;
+    const int n_groups = cols >> 5;
+    const int64_t chunks_per_expert = static_cast<int64_t>(rows) * n_groups;
+    const int64_t slot = idx / chunks_per_expert;
+    const int64_t rem = idx % chunks_per_expert;
+    const int row = static_cast<int>(rem / n_groups);
+    const int g = static_cast<int>(rem % n_groups);
+    const int e = experts[slot];
+
+    const int half_d = rows >> 1;
+    const int j = row >> 1;
+    const bool is_odd = (row & 1) != 0;
+    const std::size_t group_bytes = static_cast<std::size_t>(rows) * sizeof(BlockMXFP4);
+    const uint8_t* const g_ptr =
+        codes + (static_cast<std::size_t>(e) * static_cast<std::size_t>(n_groups) +
+                 static_cast<std::size_t>(g)) *
+                    group_bytes;
+    const float sc = seppia::ue8m0_to_f32(g_ptr[row]);
+    const uint8_t* const col_base = g_ptr + rows + j;
+
+    alignas(16) uint16_t v[32];
+#pragma unroll
+    for (int k = 0; k < 32; ++k) {
+        const uint8_t packed = col_base[static_cast<std::size_t>(k) * half_d];
+        const uint8_t nib = is_odd ? static_cast<uint8_t>(packed >> 4)
+                                   : static_cast<uint8_t>(packed & 0x0Fu);
+        v[k] = f32_to_bf16_bits(k_e2m1_const[nib] * sc);
+    }
+    auto* dst = reinterpret_cast<uint4*>(out + idx * 32);
+    const auto* src_v = reinterpret_cast<const uint4*>(v);
+    dst[0] = src_v[0];
+    dst[1] = src_v[1];
+    dst[2] = src_v[2];
+    dst[3] = src_v[3];
+}
+
 template <ExpertFormat k_fmt, bool k_s8tc = false>
 __global__ void dequant_chunk32_kernel(const uint8_t* __restrict__ codes,
                                        const void* __restrict__ scales,
@@ -477,6 +518,17 @@ void dequant_experts(const void* codes, const void* scales, const float* factor,
                 <<<grid, k_threads, 0, stream>>>(c, nullptr, nullptr, experts, rows, cols, out_bf16,
                                                  total_chunks);
         });
+        CUDA_CHECK(cudaGetLastError());
+        return;
+    }
+
+    if (layout == ExpertLayout::mxfp4_col_g32) {
+        SEPPIA_CHECK(format == ExpertFormat::mxfp4 && (rows % 128) == 0 && (cols % 32) == 0,
+                     "moe::dequant_experts: unsupported mxfp4_col_g32 format or shape");
+        const int64_t total_chunks = static_cast<int64_t>(n) * rows * (cols / 32);
+        const unsigned grid = static_cast<unsigned>((total_chunks + k_threads - 1) / k_threads);
+        dequant_mxfp4_col_g32_kernel<<<grid, k_threads, 0, stream>>>(
+            static_cast<const uint8_t*>(codes), experts, rows, cols, out_bf16, total_chunks);
         CUDA_CHECK(cudaGetLastError());
         return;
     }

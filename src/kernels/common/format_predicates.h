@@ -85,8 +85,8 @@ inline bool supports_q8_tc_gemm_shape(const weights::Dense& w, const gpu::Facts&
 namespace moe {
 
 inline constexpr int k_max_decode_m = 8;
-inline constexpr int k_mxfp4_max_decode_m = 16;
-inline constexpr int k_mxfp4_max_slots = 160;
+inline constexpr int k_mxfp4_max_decode_m = 32;
+inline constexpr int k_mxfp4_max_slots = 320;
 inline constexpr int k_nvfp4_max_decode_m = 32;
 inline constexpr int k_nvfp4_max_slots = 256;
 inline constexpr int k_s8tc_max_decode_m = 64;
@@ -121,8 +121,10 @@ constexpr bool supports_mxfp4_decode_shape(const weights::Expert& expert,
     if (expert.w13_format != ExpertFormat::mxfp4 || expert.w2_format != ExpertFormat::mxfp4) {
         return false;
     }
-    if (expert.w13_layout != ExpertLayout::row_major ||
-        expert.w2_layout != ExpertLayout::row_major) {
+    if (expert.w13_layout != ExpertLayout::row_major) return false;
+    if (expert.w2_layout == ExpertLayout::mxfp4_col_g32) {
+        if ((shape.hidden % 64) != 0) return false;
+    } else if (expert.w2_layout != ExpertLayout::row_major) {
         return false;
     }
     return shape.hidden > 0 && shape.inter > 0 && shape.experts > 0 && shape.top_k > 0 &&

@@ -34,10 +34,35 @@ inline __m512 dot_mxfp4_block_avx512_nt1(const uint8_t* blk, __m128i lut, __m128
     return _mm512_fmadd_ps(prod, sc, acc);
 }
 
+inline __m512 dot_mxfp4_pair_avx512_nt1(const uint8_t* blk0, const uint8_t* blk1, __m512i lut512,
+                                        __m512i mask512, const float* xp, __m512 acc) noexcept {
+    const __m128i raw0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(blk0 + 1));
+    const __m128i raw1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(blk1 + 1));
+    const __m256i raw01 = _mm256_inserti128_si256(_mm256_castsi128_si256(raw0), raw1, 1);
+    const __m512i rep = _mm512_shuffle_i64x2(_mm512_castsi256_si512(raw01),
+                                             _mm512_castsi256_si512(raw01), _MM_SHUFFLE(1, 1, 0, 0));
+    const __m512i shifted = _mm512_mask_srli_epi16(rep, 0xFF00FF00u, rep, 4);
+    const __m512i s8 = _mm512_shuffle_epi8(lut512, _mm512_and_si512(shifted, mask512));
+    const __m256i s8_0 = _mm512_castsi512_si256(s8);
+    const __m256i s8_1 = _mm512_extracti64x4_epi64(s8, 1);
+    const __m512 w0_lo = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm256_castsi256_si128(s8_0)));
+    const __m512 w0_hi = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm256_extracti128_si256(s8_0, 1)));
+    const __m512 w1_lo = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm256_castsi256_si128(s8_1)));
+    const __m512 w1_hi = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm256_extracti128_si256(s8_1, 1)));
+    const __m512 p0 =
+        _mm512_fmadd_ps(w0_hi, _mm512_loadu_ps(xp + 16), _mm512_mul_ps(w0_lo, _mm512_loadu_ps(xp)));
+    const __m512 p1 = _mm512_fmadd_ps(w1_hi, _mm512_loadu_ps(xp + 48),
+                                      _mm512_mul_ps(w1_lo, _mm512_loadu_ps(xp + 32)));
+    acc = _mm512_fmadd_ps(p0, _mm512_set1_ps(k_e8m0_half_lut[blk0[0]]), acc);
+    return _mm512_fmadd_ps(p1, _mm512_set1_ps(k_e8m0_half_lut[blk1[0]]), acc);
+}
+
 void matvec_avx512_f32_nt1(const uint8_t* w_base, int row_begin, int row_end, int nblocks,
                            std::size_t row_bytes, const float* x_f32, float* y_out) noexcept {
     const __m128i lut = _mm_load_si128(reinterpret_cast<const __m128i*>(k_mxfp4_s8_lut));
     const __m128i mask = _mm_set1_epi8(0x0F);
+    const __m512i lut512 = _mm512_broadcast_i32x4(lut);
+    const __m512i mask512 = _mm512_set1_epi8(0x0F);
 
     int r = row_begin;
     for (; r + 3 < row_end; r += 4) {
@@ -49,7 +74,8 @@ void matvec_avx512_f32_nt1(const uint8_t* w_base, int row_begin, int row_end, in
         __m512 acc1 = _mm512_setzero_ps();
         __m512 acc2 = _mm512_setzero_ps();
         __m512 acc3 = _mm512_setzero_ps();
-        for (int b = 0; b < nblocks; ++b) {
+        int b = 0;
+        for (; b + 1 < nblocks; b += 2) {
             const std::size_t boff = static_cast<std::size_t>(b) * k_mxfp4_block_bytes;
             _mm_prefetch(reinterpret_cast<const char*>(w0 + boff + k_prefetch_ahead_bytes),
                          _MM_HINT_T0);
@@ -59,6 +85,18 @@ void matvec_avx512_f32_nt1(const uint8_t* w_base, int row_begin, int row_end, in
                          _MM_HINT_T0);
             _mm_prefetch(reinterpret_cast<const char*>(w3 + boff + k_prefetch_ahead_bytes),
                          _MM_HINT_T0);
+            const float* xp = x_f32 + static_cast<std::size_t>(b) * k_mxfp4_qk;
+            acc0 = dot_mxfp4_pair_avx512_nt1(w0 + boff, w0 + boff + k_mxfp4_block_bytes, lut512,
+                                             mask512, xp, acc0);
+            acc1 = dot_mxfp4_pair_avx512_nt1(w1 + boff, w1 + boff + k_mxfp4_block_bytes, lut512,
+                                             mask512, xp, acc1);
+            acc2 = dot_mxfp4_pair_avx512_nt1(w2 + boff, w2 + boff + k_mxfp4_block_bytes, lut512,
+                                             mask512, xp, acc2);
+            acc3 = dot_mxfp4_pair_avx512_nt1(w3 + boff, w3 + boff + k_mxfp4_block_bytes, lut512,
+                                             mask512, xp, acc3);
+        }
+        for (; b < nblocks; ++b) {
+            const std::size_t boff = static_cast<std::size_t>(b) * k_mxfp4_block_bytes;
             const float* xp = x_f32 + static_cast<std::size_t>(b) * k_mxfp4_qk;
             const __m512 x_lo = _mm512_loadu_ps(xp);
             const __m512 x_hi = _mm512_loadu_ps(xp + 16);
@@ -307,51 +345,43 @@ void accumulate_group_w2_col_avx512(const uint8_t* w2_e, int hidden, int g, int 
 
         float* const oe = scratch.out_even;
         float* const oo = scratch.out_odd;
+        const __m256i lut256 = _mm256_broadcastsi128_si256(lut);
+        const __m256i mask256 = _mm256_set1_epi8(0x0F);
         const bool first_group = !out_init[0];
         for (int j = 0; j < half_d; j += 32) {
-            const __m128i raw0a =
-                _mm_loadu_si128(reinterpret_cast<const __m128i*>(col_ptrs[0] + j));
-            const __m128i raw0b =
-                _mm_loadu_si128(reinterpret_cast<const __m128i*>(col_ptrs[0] + j + 16));
+            const __m256i raw0 =
+                _mm256_loadu_si256(reinterpret_cast<const __m256i*>(col_ptrs[0] + j));
+            const __m256i lo0 = _mm256_shuffle_epi8(lut256, _mm256_and_si256(raw0, mask256));
+            const __m256i hi0 =
+                _mm256_shuffle_epi8(lut256, _mm256_and_si256(_mm256_srli_epi16(raw0, 4), mask256));
             const __m512 va0 = _mm512_set1_ps(act_vals[0]);
-            __m512 acc_e0 = _mm512_mul_ps(
-                va0, _mm512_cvtepi32_ps(
-                         _mm512_cvtepi8_epi32(_mm_shuffle_epi8(lut, _mm_and_si128(raw0a, nib_mask)))));
-            __m512 acc_o0 = _mm512_mul_ps(
-                va0, _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(
-                         _mm_shuffle_epi8(lut, _mm_and_si128(_mm_srli_epi16(raw0a, 4), nib_mask)))));
+            __m512 acc_e0 =
+                _mm512_mul_ps(va0, _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm256_castsi256_si128(lo0))));
+            __m512 acc_o0 =
+                _mm512_mul_ps(va0, _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm256_castsi256_si128(hi0))));
             __m512 acc_e1 = _mm512_mul_ps(
-                va0, _mm512_cvtepi32_ps(
-                         _mm512_cvtepi8_epi32(_mm_shuffle_epi8(lut, _mm_and_si128(raw0b, nib_mask)))));
+                va0, _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm256_extracti128_si256(lo0, 1))));
             __m512 acc_o1 = _mm512_mul_ps(
-                va0, _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(
-                         _mm_shuffle_epi8(lut, _mm_and_si128(_mm_srli_epi16(raw0b, 4), nib_mask)))));
+                va0, _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm256_extracti128_si256(hi0, 1))));
 
             for (int ki = 1; ki < n_k; ++ki) {
-                const __m128i rawa =
-                    _mm_loadu_si128(reinterpret_cast<const __m128i*>(col_ptrs[ki] + j));
-                const __m128i rawb =
-                    _mm_loadu_si128(reinterpret_cast<const __m128i*>(col_ptrs[ki] + j + 16));
+                const __m256i raw =
+                    _mm256_loadu_si256(reinterpret_cast<const __m256i*>(col_ptrs[ki] + j));
+                const __m256i lo = _mm256_shuffle_epi8(lut256, _mm256_and_si256(raw, mask256));
+                const __m256i hi = _mm256_shuffle_epi8(
+                    lut256, _mm256_and_si256(_mm256_srli_epi16(raw, 4), mask256));
                 const __m512 va = _mm512_set1_ps(act_vals[ki]);
                 acc_e0 = _mm512_fmadd_ps(
-                    va,
-                    _mm512_cvtepi32_ps(
-                        _mm512_cvtepi8_epi32(_mm_shuffle_epi8(lut, _mm_and_si128(rawa, nib_mask)))),
+                    va, _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm256_castsi256_si128(lo))),
                     acc_e0);
                 acc_o0 = _mm512_fmadd_ps(
-                    va,
-                    _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(
-                        _mm_shuffle_epi8(lut, _mm_and_si128(_mm_srli_epi16(rawa, 4), nib_mask)))),
+                    va, _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm256_castsi256_si128(hi))),
                     acc_o0);
                 acc_e1 = _mm512_fmadd_ps(
-                    va,
-                    _mm512_cvtepi32_ps(
-                        _mm512_cvtepi8_epi32(_mm_shuffle_epi8(lut, _mm_and_si128(rawb, nib_mask)))),
+                    va, _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm256_extracti128_si256(lo, 1))),
                     acc_e1);
                 acc_o1 = _mm512_fmadd_ps(
-                    va,
-                    _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(
-                        _mm_shuffle_epi8(lut, _mm_and_si128(_mm_srli_epi16(rawb, 4), nib_mask)))),
+                    va, _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm256_extracti128_si256(hi, 1))),
                     acc_o1);
             }
 

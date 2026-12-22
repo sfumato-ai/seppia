@@ -2036,6 +2036,12 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
                     stream_tensor_to_dev(bundle, *dn_ti, w2_dev, ctx.uploader, stream);
                     exp.w13 = w1_dev;
                     exp.w2 = w2_dev;
+                    if (exp.w2_format == weights::ExpertFormat::mxfp4 &&
+                        (arch.moe_latent_dim % 128) == 0 && (arch.moe_inter_size % 32) == 0) {
+                        kernels::moe::repack_mxfp4_col_g32_inplace(
+                            w2_dev, m.experts, arch.moe_latent_dim, arch.moe_inter_size, stream);
+                        exp.w2_layout = weights::ExpertLayout::mxfp4_col_g32;
+                    }
                 } else {
                     const std::size_t w1_stride = up_ti->bytes / static_cast<std::size_t>(m.experts);
                     const std::size_t w2_stride = dn_ti->bytes / static_cast<std::size_t>(m.experts);
@@ -2049,7 +2055,7 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
                                                    spill_plan.layer_vram_slots[moe_idx]);
                     } else {
                         const bool repack_w2_col =
-                            use_hybrid_spill && !layer_elastic &&
+                            (use_hybrid_spill || layer_elastic) &&
                             resolve_spilled_mxfp4_w2_layout(true, false, exp.w2_format,
                                                             arch.moe_latent_dim,
                                                             arch.moe_inter_size,
@@ -2161,7 +2167,7 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
                                                    spill_plan.layer_vram_slots[moe_idx]);
                     } else {
                         const bool repack_w2_col =
-                            use_hybrid_spill && !layer_elastic &&
+                            (use_hybrid_spill || layer_elastic) &&
                             resolve_spilled_mxfp4_w2_layout(false, false, exp.w2_format,
                                                             arch.moe_latent_dim,
                                                             arch.moe_inter_size,
@@ -2183,6 +2189,8 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
                             layer_elastic);
                     }
                 } else {
+                    const bool w2_col_g32 =
+                        (arch.moe_latent_dim % 128) == 0 && (arch.moe_inter_size % 32) == 0;
                     const std::size_t w1_total = w1_exp_bytes * static_cast<std::size_t>(m.experts);
                     const std::size_t w2_total = w2_exp_bytes * static_cast<std::size_t>(m.experts);
                     std::vector<std::byte> bounce_w1(w1_exp_bytes);
@@ -2192,7 +2200,7 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
                     auto* dst_w2 =
                         static_cast<std::byte*>(w->heap.alloc(w2_total, model::k_align_bytes));
                     for (int e = 0; e < m.experts; ++e) {
-                        repack_expert(e, bounce_w1.data(), bounce_w2.data(), false);
+                        repack_expert(e, bounce_w1.data(), bounce_w2.data(), w2_col_g32);
                         CUDA_CHECK(cudaMemcpyAsync(
                             dst_w1 + static_cast<std::size_t>(e) * w1_exp_bytes, bounce_w1.data(),
                             w1_exp_bytes, cudaMemcpyHostToDevice, stream));
@@ -2204,6 +2212,7 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
                     cuda::sync_setup(stream);
                     exp.w13 = dst_w1;
                     exp.w2 = dst_w2;
+                    if (w2_col_g32) exp.w2_layout = weights::ExpertLayout::mxfp4_col_g32;
                 }
             }
             lw.moe.experts = exp;

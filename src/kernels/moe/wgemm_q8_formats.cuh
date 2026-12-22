@@ -88,12 +88,47 @@ __device__ __forceinline__ void load_w_mxfp4_half(unsigned char* ws, int tid, co
     }
 }
 
-template <ExpertFormat k_fmt, bool k_s8tc = false>
+__device__ __forceinline__ uint32_t mxfp4_pack4_nibs(uint32_t w, bool hi) {
+    const uint32_t v = hi ? (w >> 4) : w;
+    return (v & 0x0Fu) | ((v >> 4) & 0xF0u) | ((v >> 8) & 0x0F00u) | ((v >> 12) & 0xF000u);
+}
+
+__device__ __forceinline__ void load_w_mxfp4_col_g32_half(unsigned char* ws, int tid,
+                                                          const uint8_t* expert_base, int n0,
+                                                          int hidden, int ks) {
+    const std::size_t group_bytes = static_cast<std::size_t>(hidden) * sizeof(BlockMXFP4);
+    const std::size_t half_d = static_cast<std::size_t>(hidden >> 1);
+    const std::size_t n0_half = static_cast<std::size_t>(n0 >> 1);
+    if (tid < 32) {
+        const int kk = tid >> 3;
+        const int off16 = (tid & 7) * 16;
+        const uint8_t* src_sc =
+            expert_base + static_cast<std::size_t>(ks * 4 + kk) * group_bytes + n0 + off16;
+        cp_async16(ws + 8192 + kk * 128 + off16, src_sc);
+    }
+#pragma unroll
+    for (int iter = 0; iter < 2; ++iter) {
+        const int idx16 = tid + iter * 256;
+        const int kk = idx16 >> 7;
+        const int k = (idx16 >> 2) & 31;
+        const int off16 = (idx16 & 3) * 16;
+        const uint8_t* src_c = expert_base + static_cast<std::size_t>(ks * 4 + kk) * group_bytes +
+                               hidden + static_cast<std::size_t>(k) * half_d + n0_half + off16;
+        cp_async16(ws + idx16 * 16, src_c);
+    }
+}
+
+template <ExpertFormat k_fmt, bool k_s8tc = false, bool k_col_g32 = false>
 __device__ __forceinline__ void load_w_half_q8(unsigned char* w_smem, uint32_t slot, int tid,
                                                const uint8_t* wbase0, int w_half_bytes,
                                                int row_bytes, int ks) {
     constexpr int k_wstride = WgemmQ8Cfg<32, k_fmt>::k_wstride_bytes;
     unsigned char* ws = w_smem + slot;
+    if constexpr (k_col_g32) {
+        static_assert(k_fmt == ExpertFormat::mxfp4);
+        load_w_mxfp4_col_g32_half(ws, tid, wbase0, w_half_bytes, row_bytes, ks);
+        return;
+    }
     const int sb = ks >> 1;
     const int half = ks & 1;
 
@@ -259,10 +294,16 @@ __device__ __forceinline__ void load_w_half_q8(unsigned char* w_smem, uint32_t s
     }
 }
 
-template <ExpertFormat k_fmt, bool k_s8tc = false>
+template <ExpertFormat k_fmt, bool k_s8tc = false, bool k_col_g32 = false>
 __device__ __forceinline__ void decode_q8_scale(const unsigned char* ws, int col, int ib,
                                                 int kk_g, float& s_a, float& s_b) {
     constexpr int k_wstride = WgemmQ8Cfg<32, k_fmt>::k_wstride_bytes;
+    if constexpr (k_col_g32) {
+        static_assert(k_fmt == ExpertFormat::mxfp4);
+        s_a = quant_e8m0_to_f32_half(ws[8192 + kk_g * 128 + col]);
+        s_b = 0.0f;
+        return;
+    }
     if constexpr (k_s8tc && k_fmt == ExpertFormat::q3_k) {
         const int strip = col >> 4;
         const int r = col & 15;
@@ -320,11 +361,32 @@ __device__ __forceinline__ void decode_q8_scale(const unsigned char* ws, int col
     }
 }
 
-template <ExpertFormat k_fmt, WgemmMode k_mode, bool k_split, bool k_s8tc = false>
+template <ExpertFormat k_fmt, WgemmMode k_mode, bool k_split, bool k_s8tc = false,
+          bool k_col_g32 = false>
 __device__ __forceinline__ void decode_w_half_q8(const unsigned char* ws, int warp, int lane,
                                                  int g, int c, int kk, int ib, uint32_t (&b0)[2],
                                                  uint32_t (&b1)[2]) {
     constexpr int k_wstride = WgemmQ8Cfg<32, k_fmt>::k_wstride_bytes;
+    if constexpr (k_col_g32) {
+        static_assert(k_fmt == ExpertFormat::mxfp4 && k_mode == WgemmMode::down && !k_split);
+        const bool is_odd = (g & 1) != 0;
+        const int k_base = (is_odd ? 16 : 0) + c * 4;
+#pragma unroll
+        for (int nt = 0; nt < 2; ++nt) {
+            const int j = (warp * 16 + nt * 8 + g) >> 1;
+            const unsigned char* col_base = ws + (kk * 32 + k_base) * 64 + j;
+            const uint32_t my4 = static_cast<uint32_t>(col_base[0]) |
+                                 (static_cast<uint32_t>(col_base[64]) << 8) |
+                                 (static_cast<uint32_t>(col_base[128]) << 16) |
+                                 (static_cast<uint32_t>(col_base[192]) << 24);
+            const uint32_t peer4 = __shfl_xor_sync(0xFFFFFFFFu, my4, 4);
+            const uint32_t w_lo = is_odd ? peer4 : my4;
+            const uint32_t w_hi = is_odd ? my4 : peer4;
+            b0[nt] = mxfp4_sel_to_s8x4(mxfp4_pack4_nibs(w_lo, is_odd));
+            b1[nt] = mxfp4_sel_to_s8x4(mxfp4_pack4_nibs(w_hi, is_odd));
+        }
+        return;
+    }
     if constexpr (k_s8tc) {
         if constexpr (k_fmt == ExpertFormat::q3_k) {
             const auto* qs_u32 = reinterpret_cast<const uint32_t*>(ws);

@@ -1681,6 +1681,241 @@ void run_bench_or_ncu(const GpuContext& ctx, RunMode mode, int ncu_m, int ncu_in
     }
 }
 
+void test_mxfp4_col_g32_repack_and_dequant(const GpuContext& ctx) {
+    LockGen gen(0x4F4D6321ULL);
+    const int hidden = 768;
+    const int inter = 512;
+    const int experts = 12;
+    const auto h_w2 = make_mxfp4_matrix(gen, experts * hidden, inter, true);
+    DeviceArray<uint8_t> d_row(h_w2);
+    DeviceArray<uint8_t> d_col(h_w2);
+
+    std::size_t free_before = 0;
+    std::size_t total_vram = 0;
+    CUDA_CHECK(cudaMemGetInfo(&free_before, &total_vram));
+    kmoe::repack_mxfp4_col_g32_inplace(d_col.get(), experts, hidden, inter, ctx.stream.get());
+    ctx.sync();
+    std::size_t free_after = 0;
+    CUDA_CHECK(cudaMemGetInfo(&free_after, &total_vram));
+    SEPPIA_TEST_CHECK(free_after + (std::size_t{2} << 20) >= free_before);
+
+    std::vector<int32_t> h_exps(static_cast<std::size_t>(experts));
+    for (int e = 0; e < experts; ++e) h_exps[static_cast<std::size_t>(e)] = e;
+    DeviceArray<int32_t> d_exps(h_exps);
+    const std::size_t total_elems = static_cast<std::size_t>(experts) * hidden * inter;
+    DeviceArray<uint16_t> d_out_row(total_elems);
+    DeviceArray<uint16_t> d_out_col(total_elems);
+    kmoe::dequant_experts(d_row.get(), nullptr, nullptr, d_exps.get(), experts, hidden, inter,
+                          weights::ExpertFormat::mxfp4, d_out_row.get(), ctx.stream.get(),
+                          weights::ExpertLayout::row_major);
+    kmoe::dequant_experts(d_col.get(), nullptr, nullptr, d_exps.get(), experts, hidden, inter,
+                          weights::ExpertFormat::mxfp4, d_out_col.get(), ctx.stream.get(),
+                          weights::ExpertLayout::mxfp4_col_g32);
+    ctx.sync();
+    const auto ref_u16 = d_out_row.download();
+    const auto got_u16 = d_out_col.download();
+    SEPPIA_TEST_CHECK(got_u16 == ref_u16);
+}
+
+void test_mxfp4_down_sparse_col_bitexact(const GpuContext& ctx) {
+    LockGen gen(0x4F4D6322ULL);
+    const int hidden = 768;
+    const int inter = 512;
+    const int experts = 32;
+    const int top_k = 10;
+    const auto h_w2 = make_mxfp4_matrix(gen, experts * hidden, inter, true);
+    DeviceArray<uint8_t> d_w2_row(h_w2);
+    DeviceArray<uint8_t> d_w2_col(h_w2);
+    kmoe::repack_mxfp4_col_g32_inplace(d_w2_col.get(), experts, hidden, inter, ctx.stream.get());
+    ctx.sync();
+
+    weights::Expert ex_row{};
+    ex_row.w2 = d_w2_row.get();
+    ex_row.w2_format = weights::ExpertFormat::mxfp4;
+    ex_row.w2_layout = weights::ExpertLayout::row_major;
+    ex_row.gate_up = weights::GateUpLayout::nongated;
+
+    weights::Expert ex_col = ex_row;
+    ex_col.w2 = d_w2_col.get();
+    ex_col.w2_layout = weights::ExpertLayout::mxfp4_col_g32;
+
+    kmoe::Shape shape{};
+    shape.hidden = hidden;
+    shape.inter = inter;
+    shape.experts = experts;
+    shape.top_k = top_k;
+    shape.act = kmoe::MoeAct::squared_relu_tanh;
+    shape.act_clamp = 16.0f;
+
+    const kmoe::LaunchPolicy pol = nn::moe_policy(ctx.facts, ctx.paths);
+    const auto wb = kmoe::workspace_bytes(pol, 32, 0, shape);
+    const std::size_t scratch_b = std::max<std::size_t>(
+        wb.scratch_bytes, static_cast<std::size_t>(32) * 4u * hidden * sizeof(float));
+    DeviceArray<uint8_t> d_scratch(scratch_b);
+    DeviceArray<uint32_t> d_counters(std::max<std::size_t>(wb.counter_bytes / sizeof(uint32_t), 64));
+    d_counters.zero(ctx.stream.get());
+    kmoe::Workspace ws{d_scratch.get(), d_scratch.bytes(), d_counters.get(), d_counters.bytes()};
+
+    for (int sparsity_pct : {0, 82, 95, 100}) {
+        for (int m : {1, 2, 4, 8, 16, 32}) {
+            const int nslots = m * top_k;
+            std::vector<uint16_t> h_act(static_cast<std::size_t>(nslots) * inter, 0u);
+            if (sparsity_pct < 100) {
+                for (std::size_t i = 0; i < h_act.size(); ++i) {
+                    const uint32_t r = gen.next() % 100u;
+                    if (static_cast<int>(r) >= sparsity_pct) {
+                        const float v = (static_cast<float>(gen.next() & 1023u) / 1024.0f) * 3.0f;
+                        h_act[i] = f32_to_bf16(v);
+                    } else if ((i & 7u) == 0u) {
+                        h_act[i] = 0x8000u;
+                    }
+                }
+            }
+            std::vector<int32_t> h_idx(static_cast<std::size_t>(nslots));
+            std::vector<float> h_wts(static_cast<std::size_t>(nslots));
+            for (int t = 0; t < m; ++t) {
+                for (int k = 0; k < top_k; ++k) {
+                    const int sl = t * top_k + k;
+                    h_idx[static_cast<std::size_t>(sl)] =
+                        (k == 3 && (t & 1)) ? -1 : ((k * 7 + (t & 3) * 3) % experts);
+                    h_wts[static_cast<std::size_t>(sl)] = 0.05f + 0.01f * static_cast<float>(k);
+                }
+            }
+
+            DeviceArray<uint16_t> d_act(h_act);
+            DeviceArray<int32_t> d_idx(h_idx);
+            DeviceArray<float> d_wts(h_wts);
+            DeviceArray<float> d_ref(static_cast<std::size_t>(m) * hidden);
+            DeviceArray<float> d_got(static_cast<std::size_t>(m) * hidden);
+            d_ref.poison_nan(ctx.stream.get());
+            d_got.poison_nan(ctx.stream.get());
+
+            kmoe::down(d_act.get(), m, d_idx.get(), d_wts.get(), ex_row, nullptr, nullptr,
+                       d_ref.get(), nullptr, ws, pol, ctx.stream.get(), shape);
+            kmoe::down(d_act.get(), m, d_idx.get(), d_wts.get(), ex_col, nullptr, nullptr,
+                       d_got.get(), nullptr, ws, pol, ctx.stream.get(), shape);
+            ctx.sync();
+
+            const auto ref = d_ref.download();
+            const auto got = d_got.download();
+            double max_abs = 0.0;
+            for (std::size_t i = 0; i < ref.size(); ++i) {
+                if (sparsity_pct == 100) {
+                    SEPPIA_TEST_CHECK(got[i] == 0.0f);
+                } else {
+                    max_abs = std::max(max_abs, std::abs(static_cast<double>(got[i]) -
+                                                         static_cast<double>(ref[i])));
+                }
+            }
+            if (sparsity_pct < 100) {
+                SEPPIA_TEST_CHECK(max_abs < 1e-4);
+            }
+
+            if (sparsity_pct == 82 && (m == 1 || m == 4)) {
+                cuda::Graph graph;
+                graph.capture(ctx.stream.get(), [&] {
+                    kmoe::down(d_act.get(), m, d_idx.get(), d_wts.get(), ex_col, nullptr, nullptr,
+                               d_got.get(), nullptr, ws, pol, ctx.stream.get(), shape);
+                });
+                graph.instantiate(ctx.stream.get());
+                d_got.poison_nan(ctx.stream.get());
+                graph.launch(ctx.stream.get());
+                ctx.sync();
+                const auto graphed = d_got.download();
+                SEPPIA_TEST_CHECK(graphed == got);
+            }
+        }
+    }
+}
+
+void test_wgemm_mxfp4_col_g32_prefill(const GpuContext& ctx) {
+    LockGen gen(0x4F4D6323ULL);
+    const int hidden = 768;
+    const int inter = 512;
+    const int experts = 8;
+    const int top_k = 4;
+    const auto h_w2 = make_mxfp4_matrix(gen, experts * hidden, inter, true);
+    DeviceArray<uint8_t> d_w2_row(h_w2);
+    DeviceArray<uint8_t> d_w2_col(h_w2);
+    kmoe::repack_mxfp4_col_g32_inplace(d_w2_col.get(), experts, hidden, inter, ctx.stream.get());
+    ctx.sync();
+
+    weights::Expert ex_row{};
+    ex_row.w2 = d_w2_row.get();
+    ex_row.w2_format = weights::ExpertFormat::mxfp4;
+    ex_row.w2_layout = weights::ExpertLayout::row_major;
+    ex_row.gate_up = weights::GateUpLayout::nongated;
+
+    weights::Expert ex_col = ex_row;
+    ex_col.w2 = d_w2_col.get();
+    ex_col.w2_layout = weights::ExpertLayout::mxfp4_col_g32;
+
+    kmoe::Shape shape{};
+    shape.hidden = hidden;
+    shape.inter = inter;
+    shape.experts = experts;
+    shape.top_k = top_k;
+    shape.act = kmoe::MoeAct::squared_relu_tanh;
+    shape.act_clamp = 16.0f;
+
+    const kmoe::LaunchPolicy pol = nn::moe_policy(ctx.facts, ctx.paths);
+    for (int tokens : {17, 64, 160}) {
+        const int nslots = tokens * top_k;
+        const auto h_af = gen.vec_bf16(static_cast<std::size_t>(nslots) * inter, 0.5f);
+        std::vector<uint16_t> h_ab(h_af.size());
+        for (std::size_t i = 0; i < h_af.size(); ++i) h_ab[i] = f32_to_bf16(h_af[i]);
+        std::vector<int32_t> h_idx(static_cast<std::size_t>(nslots));
+        for (int p = 0; p < nslots; ++p) h_idx[static_cast<std::size_t>(p)] = (p * 5 + 1) % experts;
+
+        DeviceArray<uint16_t> d_act(h_ab);
+        DeviceArray<int32_t> d_idx(h_idx);
+        DeviceArray<uint8_t> d_rws(kmoe::route_scratch_bytes(tokens, shape));
+        kmoe::Workspace rws{d_rws.get(), d_rws.bytes(), nullptr, 0};
+        const kmoe::RouteWork rw = kmoe::bind_route_work(rws, tokens, shape);
+        kmoe::route(d_idx.get(), tokens, rw, ctx.stream.get());
+
+        DeviceArray<uint16_t> d_out_row(static_cast<std::size_t>(nslots) * hidden);
+        DeviceArray<uint16_t> d_out_col(static_cast<std::size_t>(nslots) * hidden);
+        kmoe::wgemm_down(ex_row, d_act.get(), tokens, rw, d_out_row.get(), pol, ctx.stream.get());
+        kmoe::wgemm_down(ex_col, d_act.get(), tokens, rw, d_out_col.get(), pol, ctx.stream.get());
+        ctx.sync();
+        SEPPIA_TEST_CHECK(d_out_col.download() == d_out_row.download());
+
+        if (kmoe::wgemm_q8_supported(weights::ExpertFormat::mxfp4, weights::GateUpLayout::nongated,
+                                     false, pol, shape)) {
+            DeviceArray<int8_t> d_i8(static_cast<std::size_t>(nslots) * inter);
+            DeviceArray<float> d_ds(static_cast<std::size_t>(nslots) * (inter / 32) * 2u);
+            kmoe::quantize_q8(d_act.get(), nslots, inter, d_i8.get(), d_ds.get(), ctx.stream.get());
+            d_out_row.poison(0xA5, ctx.stream.get());
+            d_out_col.poison(0x5A, ctx.stream.get());
+            kmoe::wgemm_down_q8(ex_row, d_i8.get(), d_ds.get(), tokens, rw, d_out_row.get(), pol,
+                                ctx.stream.get());
+            kmoe::wgemm_down_q8(ex_col, d_i8.get(), d_ds.get(), tokens, rw, d_out_col.get(), pol,
+                                ctx.stream.get());
+            ctx.sync();
+            const CompareMetrics cm = compare_bf16(d_out_col.download(), d_out_row.download());
+            SEPPIA_TEST_CHECK(cm.rel_l2 < 1e-4 && cm.cos_sim > 0.999999);
+        }
+
+        if (kmoe::wgemm_mxfp4_w4a8_supported(weights::ExpertFormat::mxfp4,
+                                             weights::GateUpLayout::nongated, false, pol, shape)) {
+            DeviceArray<uint8_t> d_mc(static_cast<std::size_t>(nslots) * inter);
+            DeviceArray<uint8_t> d_ms(static_cast<std::size_t>(nslots) * (inter / 32));
+            kernels::dense::quantize_mxfp8_rows(d_act.get(), nslots, inter, d_mc.get(), d_ms.get(),
+                                                ctx.stream.get());
+            d_out_row.poison(0xA5, ctx.stream.get());
+            d_out_col.poison(0x5A, ctx.stream.get());
+            kmoe::wgemm_down_mxfp4_w4a8(ex_row, d_mc.get(), d_ms.get(), tokens, rw,
+                                        d_out_row.get(), pol, ctx.stream.get());
+            kmoe::wgemm_down_mxfp4_w4a8(ex_col, d_mc.get(), d_ms.get(), tokens, rw,
+                                        d_out_col.get(), pol, ctx.stream.get());
+            ctx.sync();
+            const CompareMetrics cm = compare_bf16(d_out_col.download(), d_out_row.download());
+            SEPPIA_TEST_CHECK(cm.rel_l2 < 1e-4 && cm.cos_sim > 0.999999);
+        }
+    }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1748,6 +1983,9 @@ int main(int argc, char** argv) {
         }
         test_nn_moe_prefill_dispatch(ctx);
         test_nn_moe_decode_chunked(ctx);
+        test_mxfp4_col_g32_repack_and_dequant(ctx);
+        test_mxfp4_down_sparse_col_bitexact(ctx);
+        test_wgemm_mxfp4_col_g32_prefill(ctx);
         test_unhappy_paths(ctx);
     });
 }
