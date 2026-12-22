@@ -703,7 +703,7 @@ void launch_wgemm_bf16_s8tc_typed(int grid, cudaStream_t stream, const WgemmArgs
 }
 
 template <int k_tm>
-__global__ void __launch_bounds__(k_nt, 2)
+__global__ void __launch_bounds__(k_nt, k_tm <= 32 ? 2 : 1)
 wgemm_mxfp4_col_g32_down_kernel(const WgemmArgs g) {
     wgemm_generic_body<0, 0, ExpertFormat::mxfp4, WgemmMode::down, false, 0, k_tm, false, false,
                        false, false, true>(g);

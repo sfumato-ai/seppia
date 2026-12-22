@@ -176,94 +176,111 @@ __device__ __forceinline__ void mma_mxfp4_row_x4(float (&row_acc)[4][4], const u
 #endif
 }
 
+__device__ __forceinline__ uint32_t ld_shared_u32(uint32_t addr) {
+    uint32_t out = 0u;
+    asm("ld.shared.u32 %0, [%1];" : "=r"(out) : "r"(addr));
+    return out;
+}
+
+__device__ __forceinline__ void st_shared_u8(uint32_t addr, uint8_t v) {
+    asm("st.shared.u8 [%0], %1;" : : "r"(addr), "r"(static_cast<uint32_t>(v)));
+}
+
+__device__ __forceinline__ uint32_t ld_shared_u8x4_stride64(uint32_t addr) {
+    uint32_t b0, b1, b2, b3;
+    asm("ld.shared.u8 %0, [%4];\n\t"
+        "ld.shared.u8 %1, [%4+64];\n\t"
+        "ld.shared.u8 %2, [%4+128];\n\t"
+        "ld.shared.u8 %3, [%4+192];"
+        : "=r"(b0), "=r"(b1), "=r"(b2), "=r"(b3)
+        : "r"(addr));
+    return b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+}
+
 #if SEPPIA_HAS_SM120_FAMILY
-template <int k_kk, int k_mt, int k_nt, bool FullTile, bool k_col_g32 = false>
-__device__ __forceinline__ void mxfp4_w4a8_nstep(const uint32_t (&a0)[4], const uint32_t (&a1)[4],
-                                                 const uint32_t (&a2)[4],
-                                                 const unsigned char* w_smem, int warp_n, int g_id,
-                                                 int c, uint32_t sfa0, uint32_t sfa1, uint32_t sfb,
-                                                 int live_mt, float (&acc)[k_mt][4][4]) {
+template <int k_kk, int k_nt, bool k_col_g32>
+__device__ __forceinline__ void mxfp4_w4a8_load_b(const unsigned char* w_smem, uint32_t w_smem_base,
+                                                  int warp_n, int g_id, int c, uint32_t& b0,
+                                                  uint32_t& b1) {
     const int w_row = warp_n * 32 + k_nt * 8 + g_id;
-    uint32_t b0 = 0u;
-    uint32_t b1 = 0u;
     if constexpr (k_col_g32) {
+        (void)w_smem;
         const int j = w_row >> 1;
         const bool is_odd = (g_id & 1) != 0;
-        const int k_base = (is_odd ? 16 : 0) + c * 4;
-        const unsigned char* col_base = w_smem + (k_kk * 32 + k_base) * 64 + j;
-        const uint32_t my4 = static_cast<uint32_t>(col_base[0]) |
-                             (static_cast<uint32_t>(col_base[64]) << 8) |
-                             (static_cast<uint32_t>(col_base[128]) << 16) |
-                             (static_cast<uint32_t>(col_base[192]) << 24);
+        const uint32_t k_base = static_cast<uint32_t>((is_odd ? 16 : 0) + c * 4);
+        const uint32_t col_addr =
+            w_smem_base + (static_cast<uint32_t>(k_kk * 32) + k_base) * 64u +
+            static_cast<uint32_t>(j);
+        const uint32_t my4 = ld_shared_u8x4_stride64(col_addr);
         const uint32_t peer4 = __shfl_xor_sync(0xFFFFFFFFu, my4, 4);
         b0 = is_odd ? ((peer4 >> 2) & 0x3C3C3C3Cu) : ((my4 & 0x0F0F0F0Fu) << 2);
         b1 = is_odd ? ((my4 >> 2) & 0x3C3C3C3Cu) : ((peer4 & 0x0F0F0F0Fu) << 2);
     } else {
+        (void)w_smem_base;
         const uint32_t x =
             *reinterpret_cast<const uint32_t*>(w_smem + w_row * 64 + k_kk * 16 + c * 4);
         b0 = (x & 0x0F0F0F0Fu) << 2;
         b1 = (x >> 2) & 0x3C3C3C3Cu;
     }
-    mma_m16n8k32_w4a8<k_kk, 0, k_kk, k_nt>(acc[0][k_nt], a0, b0, b1, sfa0, sfb);
-    if constexpr (k_mt >= 2) {
-        if constexpr (FullTile) {
-            mma_m16n8k32_w4a8<k_kk, 1, k_kk, k_nt>(acc[1][k_nt], a1, b0, b1, sfa0, sfb);
-        } else if (live_mt >= 2) {
-            mma_m16n8k32_w4a8<k_kk, 1, k_kk, k_nt>(acc[1][k_nt], a1, b0, b1, sfa0, sfb);
-        }
-    } else {
-        (void)a1;
-    }
-    if constexpr (k_mt >= 3) {
-        if constexpr (FullTile) {
-            mma_m16n8k32_w4a8<k_kk, 0, k_kk, k_nt>(acc[2][k_nt], a2, b0, b1, sfa1, sfb);
-        } else if (live_mt >= 3) {
-            mma_m16n8k32_w4a8<k_kk, 0, k_kk, k_nt>(acc[2][k_nt], a2, b0, b1, sfa1, sfb);
-        }
-    } else {
-        (void)a2;
-        (void)sfa1;
-    }
-    if constexpr (FullTile) (void)live_mt;
+}
+
+template <int k_kk, int k_tid_a>
+__device__ __forceinline__ void mxfp4_w4a8_mma_row_x4(float (&row_acc)[4][4],
+                                                      const uint32_t (&a)[4],
+                                                      const uint32_t (&b0)[4],
+                                                      const uint32_t (&b1)[4], uint32_t sfa,
+                                                      uint32_t sfb) {
+    mma_m16n8k32_w4a8<k_kk, k_tid_a, k_kk, 0>(row_acc[0], a, b0[0], b1[0], sfa, sfb);
+    mma_m16n8k32_w4a8<k_kk, k_tid_a, k_kk, 1>(row_acc[1], a, b0[1], b1[1], sfa, sfb);
+    mma_m16n8k32_w4a8<k_kk, k_tid_a, k_kk, 2>(row_acc[2], a, b0[2], b1[2], sfa, sfb);
+    mma_m16n8k32_w4a8<k_kk, k_tid_a, k_kk, 3>(row_acc[3], a, b0[3], b1[3], sfa, sfb);
 }
 #endif
 
 template <int k_kk, int k_mt, bool FullTile, bool k_col_g32 = false>
 __device__ __forceinline__ void mxfp4_w4a8_kstep(uint32_t a_base, uint32_t a_off0,
-                                                 const unsigned char* w_smem, int warp_n, int g_id,
-                                                 int c, uint32_t sfa0, uint32_t sfa1, uint32_t sfb,
-                                                 int live_mt, float (&acc)[k_mt][4][4]) {
+                                                 const unsigned char* w_smem, uint32_t w_smem_base,
+                                                 int warp_n, int g_id, int c, uint32_t sfa0,
+                                                 uint32_t sfa1, uint32_t sfb, int live_mt,
+                                                 float (&acc)[k_mt][4][4]) {
     constexpr uint32_t k_xor = static_cast<uint32_t>(k_kk << 5);
     const uint32_t a_k = a_base + (a_off0 ^ k_xor);
-    uint32_t a0[4];
-    ldmatrix_x4(a0, a_k);
-    uint32_t a1[4];
+#if SEPPIA_HAS_SM120_FAMILY
+    uint32_t b0[4];
+    uint32_t b1[4];
+    mxfp4_w4a8_load_b<k_kk, 0, k_col_g32>(w_smem, w_smem_base, warp_n, g_id, c, b0[0], b1[0]);
+    mxfp4_w4a8_load_b<k_kk, 1, k_col_g32>(w_smem, w_smem_base, warp_n, g_id, c, b0[1], b1[1]);
+    mxfp4_w4a8_load_b<k_kk, 2, k_col_g32>(w_smem, w_smem_base, warp_n, g_id, c, b0[2], b1[2]);
+    mxfp4_w4a8_load_b<k_kk, 3, k_col_g32>(w_smem, w_smem_base, warp_n, g_id, c, b0[3], b1[3]);
+
+    uint32_t a[4];
+    ldmatrix_x4(a, a_k);
+    mxfp4_w4a8_mma_row_x4<k_kk, 0>(acc[0], a, b0, b1, sfa0, sfb);
     if constexpr (k_mt >= 2) {
         if constexpr (FullTile) {
-            ldmatrix_x4(a1, a_k + 2048u);
+            ldmatrix_x4(a, a_k + 2048u);
+            mxfp4_w4a8_mma_row_x4<k_kk, 1>(acc[1], a, b0, b1, sfa0, sfb);
         } else if (live_mt >= 2) {
-            ldmatrix_x4(a1, a_k + 2048u);
+            ldmatrix_x4(a, a_k + 2048u);
+            mxfp4_w4a8_mma_row_x4<k_kk, 1>(acc[1], a, b0, b1, sfa0, sfb);
         }
     }
-    uint32_t a2[4];
     if constexpr (k_mt >= 3) {
         if constexpr (FullTile) {
-            ldmatrix_x4(a2, a_k + 4096u);
+            ldmatrix_x4(a, a_k + 4096u);
+            mxfp4_w4a8_mma_row_x4<k_kk, 0>(acc[2], a, b0, b1, sfa1, sfb);
         } else if (live_mt >= 3) {
-            ldmatrix_x4(a2, a_k + 4096u);
+            ldmatrix_x4(a, a_k + 4096u);
+            mxfp4_w4a8_mma_row_x4<k_kk, 0>(acc[2], a, b0, b1, sfa1, sfb);
         }
+    } else {
+        (void)sfa1;
     }
-#if SEPPIA_HAS_SM120_FAMILY
-    mxfp4_w4a8_nstep<k_kk, k_mt, 0, FullTile, k_col_g32>(a0, a1, a2, w_smem, warp_n, g_id, c, sfa0,
-                                                         sfa1, sfb, live_mt, acc);
-    mxfp4_w4a8_nstep<k_kk, k_mt, 1, FullTile, k_col_g32>(a0, a1, a2, w_smem, warp_n, g_id, c, sfa0,
-                                                         sfa1, sfb, live_mt, acc);
-    mxfp4_w4a8_nstep<k_kk, k_mt, 2, FullTile, k_col_g32>(a0, a1, a2, w_smem, warp_n, g_id, c, sfa0,
-                                                         sfa1, sfb, live_mt, acc);
-    mxfp4_w4a8_nstep<k_kk, k_mt, 3, FullTile, k_col_g32>(a0, a1, a2, w_smem, warp_n, g_id, c, sfa0,
-                                                         sfa1, sfb, live_mt, acc);
+    if constexpr (FullTile) (void)live_mt;
 #else
+    (void)a_k;
     (void)w_smem;
+    (void)w_smem_base;
     (void)warp_n;
     (void)g_id;
     (void)c;
@@ -272,25 +289,37 @@ __device__ __forceinline__ void mxfp4_w4a8_kstep(uint32_t a_base, uint32_t a_off
     (void)sfb;
     (void)live_mt;
     (void)acc;
-    (void)a1;
-    (void)a2;
 #endif
 }
 
-template <int k_tm, bool FullTile>
+template <WgemmMode k_mode, int k_tm, bool FullTile>
 __device__ __forceinline__ void mxfp4_w4a8_load_a(uint32_t smem_base, uint32_t stage_off,
                                                   uint32_t a_dst0,
-                                                  const uint8_t* (&asrc)[k_tm / 32],
-                                                  uint32_t asz_mask, const uint8_t*& a_ssrc,
-                                                  int a_ssz, int tid) {
+                                                  const uint8_t* (&asrc)[k_mode == WgemmMode::up
+                                                                             ? (k_tm / 32)
+                                                                             : 1],
+                                                  uint32_t row32_stride, uint32_t asz_mask,
+                                                  const uint8_t*& a_ssrc, int a_ssz, int tid) {
     using C = WgemmMxfp4W4A8Cfg<k_tm>;
     constexpr int k_a_iters = k_tm / 32;
     const uint32_t base = smem_base + stage_off;
 #pragma unroll
     for (int i = 0; i < k_a_iters; ++i) {
-        const int sz = FullTile ? 16 : ((asz_mask & (1u << i)) ? 16 : 0);
-        cp_async16(base + a_dst0 + static_cast<uint32_t>(i * 4096), asrc[i], sz);
-        asrc[i] += C::k_bk;
+        const bool valid = FullTile || ((asz_mask & (1u << i)) != 0u);
+        const int sz = valid ? 16 : 0;
+        const uint8_t* src_p = nullptr;
+        if constexpr (k_mode == WgemmMode::up) {
+            src_p = asrc[i];
+            asrc[i] += C::k_bk;
+        } else {
+            src_p = valid ? (asrc[0] + static_cast<std::size_t>(i) * row32_stride) : asrc[0];
+        }
+        cp_async16(base + a_dst0 + static_cast<uint32_t>(i * 4096), src_p, sz);
+    }
+    if constexpr (k_mode == WgemmMode::down) {
+        asrc[0] += C::k_bk;
+    } else {
+        (void)row32_stride;
     }
     if (tid < k_tm) {
         cp_async4_z_u32(base + C::k_a_bytes + static_cast<uint32_t>(tid * 4), a_ssrc,
@@ -301,15 +330,18 @@ __device__ __forceinline__ void mxfp4_w4a8_load_a(uint32_t smem_base, uint32_t s
 
 template <WgemmMode k_mode, int k_tm, bool FullTile, bool k_col_g32 = false>
 __device__ __forceinline__ void mxfp4_w4a8_kloop(
-    unsigned char* smem, uint32_t smem_base, unsigned char* w_smem, uint8_t* w_sc_smem,
-    const WgemmMxArgs& g, int e, int n0, int ne, int pb, int n, int k_cols, std::size_t w_rb,
-    int tid, float (&acc)[WgemmMxfp4W4A8Cfg<k_tm>::k_mt][4][4]) {
+    unsigned char* smem, uint32_t smem_base, const WgemmMxArgs& g, int e, int n0, int ne, int pb,
+    int n, int k_cols, int tid, float (&acc)[WgemmMxfp4W4A8Cfg<k_tm>::k_mt][4][4]) {
     using C = WgemmMxfp4W4A8Cfg<k_tm>;
     constexpr bool k_is_up = (k_mode == WgemmMode::up);
     static_assert(!k_col_g32 || !k_is_up);
     constexpr int k_a_iters = k_tm / 32;
+    unsigned char* const w_smem = smem + C::k_off_w;
+    uint8_t* const w_sc_smem = smem + C::k_off_w_sc;
     const int n_ks = k_cols / C::k_bk;
     const int sc_cols = k_cols >> 5;
+    const std::size_t w_rb = static_cast<std::size_t>(sc_cols) * sizeof(BlockMXFP4);
+    const uint32_t row32_stride = static_cast<uint32_t>(k_cols) * 32u;
 
     const int lane = tid & 31;
     const int warp = tid >> 5;
@@ -324,7 +356,7 @@ __device__ __forceinline__ void mxfp4_w4a8_kloop(
 
     const int r_ld_w = tid >> 2;
     const int ch_ld_w = tid & 3;
-    const std::size_t col_grp_b = static_cast<std::size_t>(ne) * sizeof(BlockMXFP4);
+    const uint32_t col_grp_b = static_cast<uint32_t>(ne) * static_cast<uint32_t>(sizeof(BlockMXFP4));
     const uint8_t* w_col_src0 = nullptr;
     const uint8_t* w_sc_src0 = nullptr;
     const uint8_t* wrow0 = nullptr;
@@ -347,26 +379,29 @@ __device__ __forceinline__ void mxfp4_w4a8_kloop(
     }
 
     const uint32_t a_off0 = swizzle_128(warp_m * C::k_warp_m + (lane & 15), lane >> 4);
-    const uint32_t w_sc_off = static_cast<uint32_t>((warp_n * 32 + c * 8 + g_id) * 4);
-    const uint32_t a_sc_off0 =
-        (k_tm == 32)
-            ? static_cast<uint32_t>((warp_m * 16 + (c & 1) * 8 + g_id) * 4)
-            : static_cast<uint32_t>((warp_m * C::k_warp_m + (c >> 1) * 16 + (c & 1) * 8 + g_id) * 4);
-    const uint32_t a_sc_off1 =
-        static_cast<uint32_t>((warp_m * C::k_warp_m + 32 + (c & 1) * 8 + g_id) * 4);
 
-    const uint8_t* asrc[k_a_iters];
+    const uint8_t* asrc[k_is_up ? k_a_iters : 1];
     uint32_t asz_mask = 0u;
+    if constexpr (k_is_up) {
 #pragma unroll
-    for (int i = 0; i < k_a_iters; ++i) {
-        const int r = r_ld_a + i * 32;
-        const int rr = FullTile ? r : (r < n ? r : 0);
-        const uint8_t* arow =
-            k_is_up ? (g.a_codes + static_cast<std::size_t>(g.w.pair_token[pb + rr]) * k_cols)
-                    : (g.a_codes + static_cast<std::size_t>(pb + rr) * k_cols);
-        asrc[i] = arow + static_cast<std::size_t>(ch_ld_a) * 16u;
+        for (int i = 0; i < k_a_iters; ++i) {
+            const int r = r_ld_a + i * 32;
+            const int rr = FullTile ? r : (r < n ? r : 0);
+            asrc[i] = g.a_codes + static_cast<std::size_t>(g.w.pair_token[pb + rr]) * k_cols +
+                      static_cast<std::size_t>(ch_ld_a) * 16u;
+            if constexpr (!FullTile) {
+                if (r < n) asz_mask |= (1u << i);
+            }
+        }
+    } else {
+        const int rr0 = FullTile ? r_ld_a : (r_ld_a < n ? r_ld_a : 0);
+        asrc[0] = g.a_codes + static_cast<std::size_t>(pb + rr0) * k_cols +
+                  static_cast<std::size_t>(ch_ld_a) * 16u;
         if constexpr (!FullTile) {
-            if (r < n) asz_mask |= (1u << i);
+#pragma unroll
+            for (int i = 0; i < k_a_iters; ++i) {
+                if (r_ld_a + i * 32 < n) asz_mask |= (1u << i);
+            }
         }
     }
     const uint8_t* a_ssrc = nullptr;
@@ -384,8 +419,8 @@ __device__ __forceinline__ void mxfp4_w4a8_kloop(
     const int live_mt = FullTile ? C::k_mt : (warp_rows_valid > 0 ? ((warp_rows_valid + 15) >> 4) : 0);
 
     if (n_ks > 0) {
-        mxfp4_w4a8_load_a<k_tm, FullTile>(smem_base, 0u, a_dst0, asrc, asz_mask, a_ssrc, a_ssz,
-                                          tid);
+        mxfp4_w4a8_load_a<k_mode, k_tm, FullTile>(smem_base, 0u, a_dst0, asrc, row32_stride,
+                                                  asz_mask, a_ssrc, a_ssz, tid);
     }
     cp_async_commit();
 
@@ -398,9 +433,10 @@ __device__ __forceinline__ void mxfp4_w4a8_kloop(
             cp_async16(smem_base + static_cast<uint32_t>(C::k_off_w + tid * 16), w_col_src0, 16);
             cp_async16(smem_base + static_cast<uint32_t>(C::k_off_w + (tid + 256) * 16),
                        w_col_src0 + 2u * col_grp_b, 16);
-            const int sc_off = (tid >> 1) * 4 + (tid & 1) * 2;
-            w_sc_smem[sc_off + 0] = __ldg(w_sc_src0);
-            w_sc_smem[sc_off + 1] = __ldg(w_sc_src0 + col_grp_b);
+            const uint32_t sc_addr =
+                smem_base + static_cast<uint32_t>(C::k_off_w_sc + (tid >> 1) * 4 + (tid & 1) * 2);
+            st_shared_u8(sc_addr + 0u, __ldg(w_sc_src0));
+            st_shared_u8(sc_addr + 1u, __ldg(w_sc_src0 + col_grp_b));
             w_col_src0 += 4u * col_grp_b;
             w_sc_src0 += 4u * col_grp_b;
             cp_async_commit();
@@ -420,8 +456,8 @@ __device__ __forceinline__ void mxfp4_w4a8_kloop(
         cp_async_wait<0>();
         __syncthreads();
         if (ks + 1 < n_ks) {
-            mxfp4_w4a8_load_a<k_tm, FullTile>(smem_base, a_wr, a_dst0, asrc, asz_mask, a_ssrc,
-                                              a_ssz, tid);
+            mxfp4_w4a8_load_a<k_mode, k_tm, FullTile>(smem_base, a_wr, a_dst0, asrc, row32_stride,
+                                                      asz_mask, a_ssrc, a_ssz, tid);
             a_wr = ring_step(a_wr, static_cast<uint32_t>(C::k_a_stage_bytes), C::k_as);
         }
         cp_async_commit();
@@ -429,28 +465,39 @@ __device__ __forceinline__ void mxfp4_w4a8_kloop(
         const bool run_mma = FullTile || (live_mt > 0);
         if (run_mma) {
             const uint32_t a_base = smem_base + a_rd;
-            const unsigned char* a_ptr = smem + a_rd;
-            const uint32_t sfb = *reinterpret_cast<const uint32_t*>(w_sc_smem + w_sc_off);
+            const uint32_t w_sc_off = static_cast<uint32_t>((warp_n * 32 + c * 8 + g_id) * 4);
+            const uint32_t a_sc_off0 =
+                (k_tm == 32)
+                    ? static_cast<uint32_t>((warp_m * 16 + (c & 1) * 8 + g_id) * 4)
+                    : static_cast<uint32_t>(
+                          (warp_m * C::k_warp_m + (c >> 1) * 16 + (c & 1) * 8 + g_id) * 4);
+            const uint32_t sfb = ld_shared_u32(smem_base + static_cast<uint32_t>(C::k_off_w_sc) +
+                                               w_sc_off);
             const uint32_t sfa0 =
-                *reinterpret_cast<const uint32_t*>(a_ptr + C::k_a_bytes + a_sc_off0);
+                ld_shared_u32(a_base + static_cast<uint32_t>(C::k_a_bytes) + a_sc_off0);
             uint32_t sfa1 = 0u;
             if constexpr (C::k_mt >= 3) {
+                const uint32_t a_sc_off1 =
+                    static_cast<uint32_t>((warp_m * C::k_warp_m + 32 + (c & 1) * 8 + g_id) * 4);
                 if constexpr (FullTile) {
-                    sfa1 = *reinterpret_cast<const uint32_t*>(a_ptr + C::k_a_bytes + a_sc_off1);
+                    sfa1 = ld_shared_u32(a_base + static_cast<uint32_t>(C::k_a_bytes) + a_sc_off1);
                 } else if (live_mt >= 3) {
-                    sfa1 = *reinterpret_cast<const uint32_t*>(a_ptr + C::k_a_bytes + a_sc_off1);
+                    sfa1 = ld_shared_u32(a_base + static_cast<uint32_t>(C::k_a_bytes) + a_sc_off1);
                 }
-            } else {
-                (void)a_sc_off1;
             }
-            mxfp4_w4a8_kstep<0, C::k_mt, FullTile, k_col_g32>(a_base, a_off0, w_smem, warp_n, g_id,
-                                                              c, sfa0, sfa1, sfb, live_mt, acc);
-            mxfp4_w4a8_kstep<1, C::k_mt, FullTile, k_col_g32>(a_base, a_off0, w_smem, warp_n, g_id,
-                                                              c, sfa0, sfa1, sfb, live_mt, acc);
-            mxfp4_w4a8_kstep<2, C::k_mt, FullTile, k_col_g32>(a_base, a_off0, w_smem, warp_n, g_id,
-                                                              c, sfa0, sfa1, sfb, live_mt, acc);
-            mxfp4_w4a8_kstep<3, C::k_mt, FullTile, k_col_g32>(a_base, a_off0, w_smem, warp_n, g_id,
-                                                              c, sfa0, sfa1, sfb, live_mt, acc);
+            const uint32_t w_smem_base = smem_base + static_cast<uint32_t>(C::k_off_w);
+            mxfp4_w4a8_kstep<0, C::k_mt, FullTile, k_col_g32>(
+                a_base, a_off0, w_smem, w_smem_base, warp_n, g_id, c, sfa0, sfa1, sfb, live_mt,
+                acc);
+            mxfp4_w4a8_kstep<1, C::k_mt, FullTile, k_col_g32>(
+                a_base, a_off0, w_smem, w_smem_base, warp_n, g_id, c, sfa0, sfa1, sfb, live_mt,
+                acc);
+            mxfp4_w4a8_kstep<2, C::k_mt, FullTile, k_col_g32>(
+                a_base, a_off0, w_smem, w_smem_base, warp_n, g_id, c, sfa0, sfa1, sfb, live_mt,
+                acc);
+            mxfp4_w4a8_kstep<3, C::k_mt, FullTile, k_col_g32>(
+                a_base, a_off0, w_smem, w_smem_base, warp_n, g_id, c, sfa0, sfa1, sfb, live_mt,
+                acc);
         }
         a_rd = ring_step(a_rd, static_cast<uint32_t>(C::k_a_stage_bytes), C::k_as);
         __syncthreads();
@@ -521,7 +568,6 @@ wgemm_mxfp4_w4a8_120a_kernel(const WgemmMxArgs g) {
     const int k_cols = g.k;
     const int ne = k_is_up ? g.inter : g.hidden;
     const int ntiles_n = ne / k_tn;
-    const std::size_t w_rb = static_cast<std::size_t>(k_cols >> 5) * sizeof(BlockMXFP4);
 
     const int blk = static_cast<int>(blockIdx.x);
     const int tile_idx = blk / ntiles_n;
@@ -536,14 +582,6 @@ wgemm_mxfp4_w4a8_120a_kernel(const WgemmMxArgs g) {
 
     extern __shared__ __align__(128) unsigned char smem[];
     const uint32_t smem_base = smem_addr(smem);
-    unsigned char* const w_smem = smem + C::k_off_w;
-    uint8_t* const w_sc_smem = smem + C::k_off_w_sc;
-
-    const int tid = static_cast<int>(threadIdx.x);
-    const int lane = tid & 31;
-    const int warp = tid >> 5;
-    const int warp_m = warp >> 2;
-    const int warp_n = warp & 3;
 
     for (int m_sub = 0; m_sub < n_all; m_sub += k_tm) {
         const int pb = pb_all + m_sub;
@@ -560,17 +598,21 @@ wgemm_mxfp4_w4a8_120a_kernel(const WgemmMxArgs g) {
 
         // CTA-uniform branch keeps all warps entering identical __syncthreads() inside the K-loop.
         if (n >= C::k_tm) {
-            mxfp4_w4a8_kloop<k_mode, k_tm, true, k_col_g32>(smem, smem_base, w_smem, w_sc_smem, g,
-                                                            e, n0, ne, pb, n, k_cols, w_rb, tid,
+            mxfp4_w4a8_kloop<k_mode, k_tm, true, k_col_g32>(smem, smem_base, g, e, n0, ne, pb, n,
+                                                            k_cols, static_cast<int>(threadIdx.x),
                                                             acc);
         } else {
-            mxfp4_w4a8_kloop<k_mode, k_tm, false, k_col_g32>(smem, smem_base, w_smem, w_sc_smem, g,
-                                                             e, n0, ne, pb, n, k_cols, w_rb, tid,
-                                                             acc);
+            mxfp4_w4a8_kloop<k_mode, k_tm, false, k_col_g32>(
+                smem, smem_base, g, e, n0, ne, pb, n, k_cols, static_cast<int>(threadIdx.x), acc);
         }
 
         cp_async_wait<0>();
         __syncthreads();
+        const int tid = static_cast<int>(threadIdx.x);
+        const int lane = tid & 31;
+        const int warp = tid >> 5;
+        const int warp_m = warp >> 2;
+        const int warp_n = warp & 3;
         if constexpr (k_emit_mx8) {
             const int warp_rows_valid = n - warp_m * C::k_warp_m;
             const int live_mt = warp_rows_valid > 0 ? ((warp_rows_valid + 15) >> 4) : 0;
@@ -585,8 +627,10 @@ wgemm_mxfp4_w4a8_120a_kernel(const WgemmMxArgs g) {
         }
     }
     if constexpr (k_mode == WgemmMode::down) {
-        discard_down_tile_a_codes(smem, g.w.tiles, tile_idx, ntiles_n, g.a_codes, pb_all, n_all,
-                                  static_cast<std::size_t>(k_cols), tid, k_nt);
+        const int tid_end = static_cast<int>(threadIdx.x);
+        const int tile_idx_end = static_cast<int>(blockIdx.x) / ntiles_n;
+        discard_down_tile_a_codes(smem, g.w.tiles, tile_idx_end, ntiles_n, g.a_codes, pb_all, n_all,
+                                  static_cast<std::size_t>(k_cols), tid_end, k_nt);
     }
 }
 
