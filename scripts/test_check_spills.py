@@ -62,11 +62,15 @@ CASES = (
          ("could not be inspected", "--dump-resource-usage failed (rc=1)")),
     Case("sassdump-rc1-strict-all", "sassfail", ("--strict-all",), 1,
          ("could not be inspected", "--dump-sass failed (rc=1)", "**24**")),
-    Case("sassdump-clean-strict-all", "sassfail_clean", ("--strict-all",), 1,
+    Case("sassdump-clean-strict-all", "sassfail_clean", ("--full-sass", "--strict-all"), 1,
          ("could not be inspected", "--dump-sass failed (rc=1)", "cuobjdump: error: sass dump failed")),
-    Case("sassdump-clean-strict-hot", "sassfail_clean", ("--strict-hot",), 1,
+    Case("sassdump-clean-strict-hot", "sassfail_clean", ("--full-sass", "--strict-hot"), 1,
          ("could not be inspected", "--dump-sass failed (rc=1)", "cuobjdump: error: sass dump failed")),
-    Case("empty-strict-all", "empty", ("--strict-all",), 0, ("All inspected kernels",)),
+    Case("two-pass-clean-skips-sassfail", "sassfail_clean", ("--strict-all",), 0,
+         ("All inspected kernels compiled",)),
+    Case("empty-strict-all", "empty", ("--strict-all",), 1, ("0 functions parsed",)),
+    Case("empty-allow-unparsed", "empty", ("--strict-all", "--allow-unparsed"), 0,
+         ("All inspected kernels",)),
     Case("ceiling-strict-hot", "ceiling", ("--strict-hot",), 1,
          ("FAIL(hot)", "40/40", "256", "at their register budget")),
     Case("headroom-strict-hot", "headroom", ("--strict-hot",), 1,
@@ -114,6 +118,62 @@ def write_stub(work: Path, name: str, res: tuple[str, ...], sass: tuple[str, ...
         script.append("  printf -- '%s\\n' " + " ".join(shlex.quote(x) for x in elf))
     script += [f"  exit {elf_rc}", "  ;;", "esac", "exit 1"]
     path.write_text("\n".join(script) + "\n", encoding="utf-8")
+    path.chmod(0o755)
+    return str(path)
+
+
+def write_logging_stub(work: Path, name: str, log_path: Path,
+                       res: tuple[str, ...],
+                       sass_by_arch_fn: dict[tuple[str, str], tuple[str, ...]],
+                       res_rc: int = 0, sass_rc: int = 0) -> str:
+    py_body = work / f"{name}_impl.py"
+    cfg = {
+        "log_path": str(log_path),
+        "res": list(res),
+        "sass": [[a, f, list(lines)] for (a, f), lines in sass_by_arch_fn.items()],
+        "res_rc": res_rc,
+        "sass_rc": sass_rc,
+    }
+    cfg_path = work / f"{name}_cfg.json"
+    cfg_path.write_text(json.dumps(cfg), encoding="utf-8")
+    py_body.write_text(
+        "import json, sys\n"
+        f"cfg = json.loads(open({str(cfg_path)!r}, encoding='utf-8').read())\n"
+        "args = sys.argv[1:]\n"
+        "with open(cfg['log_path'], 'a', encoding='utf-8') as lf:\n"
+        "    lf.write(json.dumps(args) + '\\n')\n"
+        "if args and args[0] == '--dump-resource-usage':\n"
+        "    for ln in cfg['res']:\n"
+        "        print(ln)\n"
+        "    sys.exit(cfg['res_rc'])\n"
+        "if args and args[0] == '--dump-sass':\n"
+        "    wanted = None\n"
+        "    if '-fun' in args:\n"
+        "        idx = args.index('-fun')\n"
+        "        wanted = set(args[idx + 1].split(','))\n"
+        "    by_arch = {}\n"
+        "    for arch, fn, lines in cfg['sass']:\n"
+        "        if wanted is None or fn in wanted:\n"
+        "            by_arch.setdefault(arch, []).append((fn, lines))\n"
+        "    for arch, items in by_arch.items():\n"
+        "        print(f'arch = {arch}')\n"
+        "        for fn, lines in items:\n"
+        "            print(f'Function : {fn}')\n"
+        "            for ln in lines:\n"
+        "                print(ln)\n"
+        "    sys.exit(cfg['sass_rc'])\n"
+        "if args and args[0] == '--dump-elf':\n"
+        "    sys.exit(0)\n"
+        "sys.exit(1)\n",
+        encoding="utf-8",
+    )
+    if os.name == "nt":
+        path = work / f"{name}.cmd"
+        path.write_text(f'@echo off\r\n"{sys.executable}" "{py_body}" %*\r\n', encoding="ascii", newline="")
+        return str(path)
+    path = work / f"{name}.sh"
+    path.write_text(f'#!/bin/sh\nexec {shlex.quote(sys.executable)} {shlex.quote(str(py_body))} "$@"\n',
+                    encoding="utf-8")
     path.chmod(0o755)
     return str(path)
 
@@ -171,10 +231,10 @@ def main() -> int:
                 print(f"  missing={missing} leaked={leaked}")
                 print("\n".join("  | " + line for line in out.strip().splitlines()))
 
-        def run_json(cid: str, dumper: str, path: Path, predicate) -> None:
+        def run_json(cid: str, dumper: str, path: Path, predicate, extra_flags: tuple[str, ...] = ()) -> None:
             nonlocal failures, checks
             checks += 1
-            rc, _ = run_gate(stubs[dumper], ("--strict-all", "--json", str(path)), work)
+            rc, _ = run_gate(stubs[dumper], ("--strict-all", *extra_flags, "--json", str(path)), work)
             report = json.loads(path.read_text(encoding="utf-8")) if path.is_file() else {}
             ok, why = predicate(rc, report)
             print(f"{'PASS' if ok else 'FAIL'} {cid}: rc={rc} uninspected={len(report.get('uninspected') or [])} "
@@ -187,8 +247,8 @@ def main() -> int:
                  lambda rc, r: (rc == 0 and r.get("uninspected") == [] and r.get("empty_targets") == [],
                                 "expected rc=0 with empty uninspected/empty_targets"))
         run_json("json-report-empty", "empty", work / "report_empty.json",
-                 lambda rc, r: (rc == 0 and r.get("uninspected") == [] and len(r.get("empty_targets") or []) == 1,
-                                "expected rc=0, uninspected empty, empty_targets of length 1"))
+                 lambda rc, r: (rc == 1 and r.get("uninspected") == [] and len(r.get("empty_targets") or []) == 1,
+                                "expected rc=1 fail-closed on non-empty target with 0 parsed functions"))
         run_json("json-report-sassfail", "sassfail", work / "report_bad.json",
                  lambda rc, r: (rc == 1 and len(r.get("uninspected") or []) == 1
                                 and "dump-sass" in ((r.get("uninspected") or [{}])[0].get("error") or ""),
@@ -197,7 +257,8 @@ def main() -> int:
                  lambda rc, r: (rc == 1 and len(r.get("uninspected") or []) == 1
                                 and "dump-sass" in ((r.get("uninspected") or [{}])[0].get("error") or "")
                                 and all((x.get("stack") or 0) == 0 for x in (r.get("spills") or [])),
-                                "expected rc=1, one uninspected entry mentioning dump-sass, no spill rows"))
+                                "expected rc=1, one uninspected entry mentioning dump-sass, no spill rows"),
+                 extra_flags=("--full-sass",))
         run_json("json-report-register-ceiling", "ceiling", work / "report_ceiling.json",
                  lambda rc, r: (rc == 1 and r.get("register_ceiling_count") == 1
                                 and any(x.get("at_cap") and x.get("max_regs") == 40 and x.get("threads") == 256
@@ -335,6 +396,136 @@ def main() -> int:
         print(f"{'PASS' if ok else 'FAIL'} baseline-helpers")
         if not ok:
             failures += 1
+
+        def read_log(lp: Path) -> list[list[str]]:
+            if not lp.is_file():
+                return []
+            return [json.loads(line) for line in lp.read_text(encoding="utf-8").splitlines() if line.strip()]
+
+        # 1. Two-pass zero --dump-sass calls when all kernels have STACK:0 LOCAL:0
+        checks += 1
+        log_clean = work / "log_clean.jsonl"
+        clean_res = (
+            "arch = sm_89", "Function _Z5kernAv:", "  REG:32 STACK:0 SHARED:0 LOCAL:0",
+            "arch = sm_120", "Function _Z5kernAv:", "  REG:40 STACK:0 SHARED:0 LOCAL:0",
+        )
+        clean_sass = {
+            ("sm_89", "_Z5kernAv"): ("        /*0000*/       MOV R1, c[0x0][0x28] ;",),
+            ("sm_120", "_Z5kernAv"): ("        /*0000*/       MOV R1, c[0x0][0x28] ;",),
+        }
+        stub_clean_log = write_logging_stub(work, "log_clean", log_clean, clean_res, clean_sass)
+        rc, out = run_gate(stub_clean_log, ("--strict-hot",), work)
+        calls = read_log(log_clean)
+        sass_calls = [c for c in calls if c and c[0] == "--dump-sass"]
+        res_calls = [c for c in calls if c and c[0] == "--dump-resource-usage"]
+        ok = rc == 0 and len(res_calls) == 1 and len(sass_calls) == 0
+        print(f"{'PASS' if ok else 'FAIL'} two-pass-zero-sass-when-clean: rc={rc} res={len(res_calls)} sass={len(sass_calls)}")
+        if not ok:
+            failures += 1
+            print(f"  calls={calls}\n  out={out.strip()}")
+
+        # 2. --full-sass bypass forces full --dump-sass without -fun even when clean
+        checks += 1
+        log_full = work / "log_full.jsonl"
+        stub_full_log = write_logging_stub(work, "log_full", log_full, clean_res, clean_sass)
+        rc, out = run_gate(stub_full_log, ("--full-sass", "--strict-hot"), work)
+        calls = read_log(log_full)
+        sass_calls = [c for c in calls if c and c[0] == "--dump-sass"]
+        ok = rc == 0 and len(sass_calls) == 1 and "-fun" not in sass_calls[0]
+        print(f"{'PASS' if ok else 'FAIL'} full-sass-bypass: rc={rc} sass={sass_calls}")
+        if not ok:
+            failures += 1
+            print(f"  out={out.strip()}")
+
+        # 3. Independent (arch, symbol) tracking: sm_120-only spill is never masked by clean sm_89
+        checks += 1
+        log_arch = work / "log_arch.jsonl"
+        arch_res = (
+            "arch = sm_89",
+            "Function _Z6sharedPf:", "  REG:32 STACK:0 SHARED:0 LOCAL:0",
+            "Function _Z6untouchv:", "  REG:24 STACK:0 SHARED:0 LOCAL:0",
+            "arch = sm_120",
+            "Function _Z6sharedPf:", "  REG:64 STACK:24 SHARED:0 LOCAL:0",
+            "Function _Z6untouchv:", "  REG:24 STACK:0 SHARED:0 LOCAL:0",
+        )
+        arch_sass = {
+            ("sm_89", "_Z6sharedPf"): ("        /*0000*/       MOV R1, c[0x0][0x28] ;",),
+            ("sm_120", "_Z6sharedPf"): (
+                "        /*0000*/       STL [R1+0x8], R44 ;",
+                "        /*0010*/       LDL R16, [R1+0x8] ;",
+            ),
+            ("sm_89", "_Z6untouchv"): ("        /*0000*/       MOV R1, c[0x0][0x28] ;",),
+            ("sm_120", "_Z6untouchv"): ("        /*0000*/       MOV R1, c[0x0][0x28] ;",),
+        }
+        stub_arch = write_logging_stub(work, "log_arch", log_arch, arch_res, arch_sass)
+        arch_json = work / "report_arch.json"
+        rc, out = run_gate(stub_arch, ("--strict-hot", "--json", str(arch_json)), work)
+        rep = json.loads(arch_json.read_text(encoding="utf-8")) if arch_json.is_file() else {}
+        calls = read_log(log_arch)
+        sass_calls = [c for c in calls if c and c[0] == "--dump-sass"]
+        queried = [c[c.index("-fun") + 1] for c in sass_calls if "-fun" in c]
+        spills = rep.get("spills") or []
+        ok = (rc == 1 and len(sass_calls) == 1 and queried == ["_Z6sharedPf"]
+              and len(spills) == 1 and spills[0]["arch"] == "sm_120"
+              and spills[0]["mangled"] == "_Z6sharedPf"
+              and spills[0]["stl"] == 1 and spills[0]["ldl"] == 1
+              and rep.get("total_entries") == 4)
+        print(f"{'PASS' if ok else 'FAIL'} two-pass-independent-arch-tracking: rc={rc} queried={queried} spills={len(spills)}")
+        if not ok:
+            failures += 1
+            print(f"  calls={calls}\n  rep={json.dumps(rep)[:400]}")
+
+        # 4. -fun chunking <= 64 symbols per invocation when > 64 suspects exist
+        checks += 1
+        log_chunk = work / "log_chunk.jsonl"
+        n_suspects = 130
+        chunk_res_lines = ["arch = sm_89"]
+        chunk_sass_map: dict[tuple[str, str], tuple[str, ...]] = {}
+        expected_suspects = []
+        for idx in range(n_suspects):
+            fn = f"_Z7suspect{idx:03d}v"
+            expected_suspects.append(fn)
+            chunk_res_lines += [f"Function {fn}:", "  REG:48 STACK:16 SHARED:0 LOCAL:0"]
+            chunk_sass_map[("sm_89", fn)] = ("        /*0000*/       STL [R1+0x0], R8 ;",)
+        for idx in range(10):
+            fn = f"_Z5clean{idx:02d}v"
+            chunk_res_lines += [f"Function {fn}:", "  REG:24 STACK:0 SHARED:0 LOCAL:0"]
+            chunk_sass_map[("sm_89", fn)] = ("        /*0000*/       MOV R1, c[0x0][0x28] ;",)
+        stub_chunk = write_logging_stub(work, "log_chunk", log_chunk, tuple(chunk_res_lines), chunk_sass_map)
+        chunk_json = work / "report_chunk.json"
+        rc, out = run_gate(stub_chunk, ("--strict-hot", "--json", str(chunk_json)), work)
+        rep = json.loads(chunk_json.read_text(encoding="utf-8")) if chunk_json.is_file() else {}
+        calls = read_log(log_chunk)
+        sass_calls = [c for c in calls if c and c[0] == "--dump-sass"]
+        chunk_lists = [c[c.index("-fun") + 1].split(",") for c in sass_calls if "-fun" in c]
+        flat_queried = [sym for ch in chunk_lists for sym in ch]
+        ok = (rc == 1 and rep.get("hot_spill_count") == n_suspects
+              and len(sass_calls) == 3 and len(chunk_lists) == 3
+              and all(1 <= len(ch) <= 64 for ch in chunk_lists)
+              and sorted(flat_queried) == sorted(expected_suspects))
+        print(f"{'PASS' if ok else 'FAIL'} two-pass-fun-chunking-le-64: rc={rc} chunks={[len(c) for c in chunk_lists]} "
+              f"hot={rep.get('hot_spill_count')}")
+        if not ok:
+            failures += 1
+            print(f"  sass_calls={len(sass_calls)} flat={len(flat_queried)} out={out.strip()[:300]}")
+
+        # 5. Fail-closed on 0 parsed functions from non-empty binary (and 0-byte empty file allowed)
+        checks += 1
+        rc_info, out_info = run_gate(stubs["empty"], (), work)
+        zero_target = work / "zero_bytes.cu.o"
+        zero_target.write_bytes(b"")
+        p_zero = subprocess.run([sys.executable, str(GATE), str(zero_target), "--cuobjdump", stubs["empty"], "--strict-hot"],
+                                capture_output=True, text=True, cwd=work)
+        corrupt_stub = write_stub(work, "corrupt_res",
+                                  ("arch = sm_89", "Function _Z3foov:", "  CORRUPT_RESOURCE_LINE"), ())
+        rc_corrupt, out_corrupt = run_gate(corrupt_stub, ("--strict-hot",), work)
+        ok = (rc_info == 1 and "0 functions parsed" in out_info
+              and p_zero.returncode == 0
+              and rc_corrupt == 1)
+        print(f"{'PASS' if ok else 'FAIL'} fail-closed-zero-parsed: info_rc={rc_info} zero_rc={p_zero.returncode} corrupt_rc={rc_corrupt}")
+        if not ok:
+            failures += 1
+            print(f"  info_out={out_info.strip()}\n  corrupt_out={out_corrupt.strip()}")
 
     print(f"\n{checks - failures}/{checks} checks passed")
     return 1 if failures else 0

@@ -3,6 +3,7 @@
 #include "core/graph.h"
 #include "kernels/attn/mla.h"
 #include "kernels/attn/sparse_indexer.h"
+#include "kernels/dense/dense.h"
 #include "kernels/dense/grouped_proj.h"
 #include "kernels/rope/rope.h"
 
@@ -681,6 +682,232 @@ void test_dual_branch_prefill_parity_and_scored_compress(GpuContext& ctx, bool f
     }
 }
 
+void test_nonfinite_inputs_and_scales(GpuContext& ctx) {
+    constexpr uint16_t k_bf16_pos_inf = 0x7F80u;
+    constexpr uint16_t k_bf16_neg_inf = 0xFF80u;
+    constexpr uint16_t k_bf16_qnan = 0x7FC0u;
+
+    {
+        const int rows = 4;
+        std::vector<uint16_t> lat_bf(static_cast<std::size_t>(rows) * 512u, f32_to_bf16(0.5f));
+        for (int d = 0; d < 32; ++d) {
+            lat_bf[static_cast<std::size_t>(d)] = f32_to_bf16(1.0f);
+            lat_bf[512u + d] = f32_to_bf16(-1.0f);
+            lat_bf[1024u + d] = f32_to_bf16(1.0f);
+            lat_bf[1536u + d] = k_bf16_qnan;
+            lat_bf[1536u + 32u + d] = k_bf16_pos_inf;
+            lat_bf[1536u + 64u + d] = k_bf16_neg_inf;
+        }
+        lat_bf[0] = k_bf16_pos_inf;
+        lat_bf[512u] = k_bf16_neg_inf;
+        lat_bf[1024u] = k_bf16_qnan;
+
+        DeviceArray<uint16_t> lat_dev(lat_bf);
+        DeviceArray<uint8_t> win_dev(static_cast<std::size_t>(rows) * attn::mla::k_window_row_fp8_bytes);
+        attn::mla::pack_window_fp8(lat_dev.get(), rows, 0, rows, win_dev.get(), ctx.stream.get());
+        ctx.sync();
+
+        const auto win_h = win_dev.download();
+        SEPPIA_TEST_EQ(static_cast<int>(win_h[512u]), 253);
+        SEPPIA_TEST_EQ(static_cast<int>(win_h[528u + 512u]), 253);
+        SEPPIA_TEST_EQ(static_cast<int>(win_h[3u * 528u + 512u + 1u]), 253);
+        SEPPIA_TEST_EQ(static_cast<int>(win_h[3u * 528u + 512u + 2u]), 253);
+        for (int r = 0; r < rows; ++r) {
+            const uint8_t* row_ptr = win_h.data() + static_cast<std::size_t>(r) * 528u;
+            for (int blk = 0; blk < 16; ++blk) {
+                const uint8_t exp_b = row_ptr[512 + blk];
+                SEPPIA_TEST_CHECK(exp_b >= 1u && exp_b <= 253u);
+            }
+            const auto dec = dequant_window_fp8_row(row_ptr);
+            for (int d = 0; d < 512; ++d) {
+                SEPPIA_TEST_CHECK(std::isfinite(dec[static_cast<std::size_t>(d)]));
+            }
+        }
+        const auto dec_qnan_row = dequant_window_fp8_row(win_h.data() + 2u * 528u);
+        SEPPIA_TEST_CHECK(dec_qnan_row[0] == 0.0);
+        for (int d = 1; d < 32; ++d) {
+            SEPPIA_TEST_CHECK(std::abs(dec_qnan_row[static_cast<std::size_t>(d)] - 1.0) < 0.15);
+        }
+    }
+
+    {
+        const int rows = 3;
+        std::vector<uint16_t> k_bf(static_cast<std::size_t>(rows) * 128u, f32_to_bf16(1.0f));
+        k_bf[0] = k_bf16_pos_inf;
+        k_bf[128u] = k_bf16_neg_inf;
+        k_bf[256u] = k_bf16_qnan;
+
+        DeviceArray<uint16_t> k_dev(k_bf);
+        DeviceArray<uint8_t> ik_dev(static_cast<std::size_t>(rows) * 80u);
+        attn::sparse_indexer::PackKArgs pk{};
+        pk.k_unrot_bf16 = k_dev.get();
+        pk.count = rows;
+        pk.dst_offset = 0;
+        pk.compress_ratio = 2;
+        pk.cache_out = ik_dev.get();
+        pk.rope = attn::mla::RopeSpec{.theta = 160000.0f, .rotary_dim = 64};
+        attn::sparse_indexer::pack_k_mxfp4(pk, ctx.stream.get());
+        ctx.sync();
+
+        const auto ik_h = ik_dev.download();
+        SEPPIA_TEST_EQ(static_cast<int>(ik_h[64u]), 253);
+        SEPPIA_TEST_EQ(static_cast<int>(ik_h[80u + 64u]), 253);
+        SEPPIA_TEST_CHECK(ik_h[160u + 64u] >= 1u && ik_h[160u + 64u] <= 253u);
+        SEPPIA_TEST_EQ(static_cast<int>(ik_h[160u] & 0x0Fu), 0);
+    }
+
+    {
+        const int rows = 6;
+        const int cols = 64;
+        std::vector<uint16_t> w_bf(static_cast<std::size_t>(rows) * cols, f32_to_bf16(2.0f));
+        for (int k = 0; k < cols; ++k) {
+            w_bf[static_cast<std::size_t>(1 * cols + k)] = f32_to_bf16(-2.0f);
+            w_bf[static_cast<std::size_t>(3 * cols + k)] = k_bf16_pos_inf;
+            w_bf[static_cast<std::size_t>(4 * cols + k)] = k_bf16_neg_inf;
+            w_bf[static_cast<std::size_t>(5 * cols + k)] = k_bf16_qnan;
+        }
+        w_bf[0] = k_bf16_pos_inf;
+        w_bf[static_cast<std::size_t>(1 * cols)] = k_bf16_neg_inf;
+        w_bf[static_cast<std::size_t>(2 * cols)] = k_bf16_qnan;
+
+        DeviceArray<uint16_t> w_dev(w_bf);
+        DeviceArray<uint8_t> fp8_dev(static_cast<std::size_t>(rows) * cols);
+        DeviceArray<float> fp8_scales_dev(static_cast<std::size_t>(rows));
+        DeviceArray<uint16_t> fp8_deq_dev(static_cast<std::size_t>(rows) * cols);
+
+        dense::quantize_fp8_rows(w_dev.get(), rows, cols, fp8_dev.get(), fp8_scales_dev.get(),
+                                 ctx.stream.get());
+        weights::Dense wd_fp8{};
+        wd_fp8.data = fp8_dev.get();
+        wd_fp8.scales = fp8_scales_dev.get();
+        wd_fp8.rows = rows;
+        wd_fp8.cols = cols;
+        wd_fp8.format = weights::DenseFormat::fp8;
+        dense::dequant_rows(wd_fp8, fp8_deq_dev.get(), ctx.stream.get());
+        ctx.sync();
+
+        const auto fp8_scales = fp8_scales_dev.download();
+        const auto fp8_raw = fp8_dev.download();
+        const auto fp8_deq = fp8_deq_dev.download();
+        for (int r = 0; r < rows; ++r) {
+            SEPPIA_TEST_CHECK(std::isfinite(fp8_scales[static_cast<std::size_t>(r)]));
+            SEPPIA_TEST_CHECK(fp8_scales[static_cast<std::size_t>(r)] >= 0.0f);
+        }
+        for (int r = 0; r < 3; ++r) {
+            SEPPIA_TEST_CHECK(std::abs(fp8_scales[static_cast<std::size_t>(r)] - (2.0f / 448.0f)) <
+                              1e-4f);
+            SEPPIA_TEST_EQ(static_cast<int>(fp8_raw[static_cast<std::size_t>(r * cols)]), 0);
+            SEPPIA_TEST_CHECK(bf16_to_f32(fp8_deq[static_cast<std::size_t>(r * cols)]) == 0.0f);
+            const float expected = (r == 1) ? -2.0f : 2.0f;
+            for (int k = 1; k < cols; ++k) {
+                const float v = bf16_to_f32(fp8_deq[static_cast<std::size_t>(r * cols + k)]);
+                SEPPIA_TEST_CHECK(std::isfinite(v));
+                SEPPIA_TEST_CHECK(std::abs(v - expected) < 0.25f);
+            }
+        }
+        for (int r = 3; r < 6; ++r) {
+            SEPPIA_TEST_CHECK(fp8_scales[static_cast<std::size_t>(r)] == 0.0f);
+            for (int k = 0; k < cols; ++k) {
+                SEPPIA_TEST_EQ(static_cast<int>(fp8_raw[static_cast<std::size_t>(r * cols + k)]), 0);
+                SEPPIA_TEST_CHECK(bf16_to_f32(fp8_deq[static_cast<std::size_t>(r * cols + k)]) ==
+                                  0.0f);
+            }
+        }
+
+        DeviceArray<uint32_t> i8_dev(static_cast<std::size_t>(rows) * (cols / 4));
+        DeviceArray<float> i8_scales_dev(static_cast<std::size_t>(rows));
+        DeviceArray<uint16_t> i8_deq_dev(static_cast<std::size_t>(rows) * cols);
+
+        dense::quantize_int8_rows(w_dev.get(), rows, cols, i8_dev.get(), i8_scales_dev.get(),
+                                  ctx.stream.get());
+        weights::Dense wd_i8{};
+        wd_i8.data = i8_dev.get();
+        wd_i8.scales = i8_scales_dev.get();
+        wd_i8.rows = rows;
+        wd_i8.cols = cols;
+        wd_i8.format = weights::DenseFormat::int8;
+        dense::dequant_rows(wd_i8, i8_deq_dev.get(), ctx.stream.get());
+        ctx.sync();
+
+        const auto i8_scales = i8_scales_dev.download();
+        const auto i8_deq = i8_deq_dev.download();
+        for (int r = 0; r < rows; ++r) {
+            SEPPIA_TEST_CHECK(std::isfinite(i8_scales[static_cast<std::size_t>(r)]));
+            SEPPIA_TEST_CHECK(i8_scales[static_cast<std::size_t>(r)] >= 0.0f);
+        }
+        for (int r = 0; r < 3; ++r) {
+            SEPPIA_TEST_CHECK(std::abs(i8_scales[static_cast<std::size_t>(r)] - (2.0f / 127.0f)) <
+                              1e-4f);
+            SEPPIA_TEST_CHECK(bf16_to_f32(i8_deq[static_cast<std::size_t>(r * cols)]) == 0.0f);
+            const float expected = (r == 1) ? -2.0f : 2.0f;
+            for (int k = 1; k < cols; ++k) {
+                const float v = bf16_to_f32(i8_deq[static_cast<std::size_t>(r * cols + k)]);
+                SEPPIA_TEST_CHECK(std::isfinite(v));
+                SEPPIA_TEST_CHECK(std::abs(v - expected) < 0.1f);
+            }
+        }
+        for (int r = 3; r < 6; ++r) {
+            SEPPIA_TEST_CHECK(i8_scales[static_cast<std::size_t>(r)] == 0.0f);
+            for (int k = 0; k < cols; ++k) {
+                SEPPIA_TEST_CHECK(bf16_to_f32(i8_deq[static_cast<std::size_t>(r * cols + k)]) ==
+                                  0.0f);
+            }
+        }
+
+        const std::vector<float> bad_scales = {
+            std::numeric_limits<float>::infinity(),
+            -std::numeric_limits<float>::infinity(),
+            std::numeric_limits<float>::quiet_NaN(),
+            1.0f,
+        };
+        DeviceArray<float> bad_scales_dev(bad_scales);
+        std::vector<uint8_t> fp8_ones(4u * cols, 0x38u);
+        DeviceArray<uint8_t> fp8_ones_dev(fp8_ones);
+        DeviceArray<uint16_t> bad_out_dev(4u * cols);
+        weights::Dense wd_bad_fp8{};
+        wd_bad_fp8.data = fp8_ones_dev.get();
+        wd_bad_fp8.scales = bad_scales_dev.get();
+        wd_bad_fp8.rows = 4;
+        wd_bad_fp8.cols = cols;
+        wd_bad_fp8.format = weights::DenseFormat::fp8;
+        dense::dequant_rows(wd_bad_fp8, bad_out_dev.get(), ctx.stream.get());
+        ctx.sync();
+        const auto bad_fp8_h = bad_out_dev.download();
+        for (int r = 0; r < 3; ++r) {
+            for (int k = 0; k < cols; ++k) {
+                const float v = bf16_to_f32(bad_fp8_h[static_cast<std::size_t>(r * cols + k)]);
+                SEPPIA_TEST_CHECK(std::isfinite(v) && v == 0.0f);
+            }
+        }
+        for (int k = 0; k < cols; ++k) {
+            const float v = bf16_to_f32(bad_fp8_h[static_cast<std::size_t>(3 * cols + k)]);
+            SEPPIA_TEST_CHECK(std::abs(v - 1.0f) < 1e-3f);
+        }
+
+        std::vector<uint32_t> i8_ones(4u * (cols / 4), 0x01010101u);
+        DeviceArray<uint32_t> i8_ones_dev(i8_ones);
+        weights::Dense wd_bad_i8{};
+        wd_bad_i8.data = i8_ones_dev.get();
+        wd_bad_i8.scales = bad_scales_dev.get();
+        wd_bad_i8.rows = 4;
+        wd_bad_i8.cols = cols;
+        wd_bad_i8.format = weights::DenseFormat::int8;
+        dense::dequant_rows(wd_bad_i8, bad_out_dev.get(), ctx.stream.get());
+        ctx.sync();
+        const auto bad_i8_h = bad_out_dev.download();
+        for (int r = 0; r < 3; ++r) {
+            for (int k = 0; k < cols; ++k) {
+                const float v = bf16_to_f32(bad_i8_h[static_cast<std::size_t>(r * cols + k)]);
+                SEPPIA_TEST_CHECK(std::isfinite(v) && v == 0.0f);
+            }
+        }
+        for (int k = 0; k < cols; ++k) {
+            const float v = bf16_to_f32(bad_i8_h[static_cast<std::size_t>(3 * cols + k)]);
+            SEPPIA_TEST_CHECK(std::abs(v - 1.0f) < 1e-2f);
+        }
+    }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -696,6 +923,7 @@ int main(int argc, char** argv) {
     test_dual_branch_and_grouped_proj(ctx, fast);
     test_sparse_indexer_edges_and_graphs(ctx, fast);
     test_dual_branch_prefill_parity_and_scored_compress(ctx, fast);
+    test_nonfinite_inputs_and_scales(ctx);
     vram.check_clean("kernels_mla_dual_branch");
     std::printf("[PASS] kernels_mla_dual_branch\n");
     return 0;
