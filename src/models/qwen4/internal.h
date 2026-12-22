@@ -699,6 +699,8 @@ class Qwen4Runtime final : public ModelRuntime {
     image::GridSpec vision_grid() const noexcept override {
         return image::GridSpec{.tile_px = vision_kernels::k_tile_px};
     }
+    std::size_t vision_encode_scratch_bytes(
+        std::span<const PromptImage> images) const noexcept override;
     bool has_drafter() const noexcept override { return drafter_ != nullptr; }
     bool has_native_mtp() const noexcept override;
     bool has_width(int m) const noexcept override { return m >= 1 && m <= k_max_decode_m; }
@@ -743,6 +745,9 @@ class Qwen4Runtime final : public ModelRuntime {
     void unpack_pages(std::span<const int32_t> page_ids, std::optional<SlotRef> state_slot,
                       const void* src_dev, std::size_t src_bytes, std::size_t byte_offset = 0,
                       Stream aux_stream = nullptr) override;
+    std::vector<int32_t> pack_slot_metadata(SlotRef state_slot) const override;
+    void unpack_slot_metadata(SlotRef state_slot,
+                              std::span<const int32_t> metadata) override;
 
     void set_inputs(std::span<const int32_t> tokens, int position) override;
     const float* run_step(int m) override;

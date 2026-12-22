@@ -41,6 +41,7 @@ struct JobSpec {
     std::array<int, 4> checkpoint_splits{0, 0, 0, 0};
     int checkpoint_split_count = 0;
     uint64_t tenant_ns = 0;
+    bool cache_parkable = true;
     int max_new_tokens = 0;
     Sampling sampling{};
     std::string request_id;
@@ -88,6 +89,7 @@ class Job {
     const std::array<int, 4> checkpoint_splits;
     const int checkpoint_split_count;
     const uint64_t tenant_ns;
+    const bool cache_parkable;
     const int max_new_tokens;
     const Sampling sampling;
     const Clock::time_point submitted_at;

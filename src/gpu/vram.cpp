@@ -95,6 +95,13 @@ std::size_t usable_bytes(int device_id, std::size_t owned_bytes, std::size_t cap
     std::size_t nvml_free_bytes = 0;
     const bool has_nvml_free = query_nvml_free_bytes(dev, nvml_free_bytes);
     if (has_nvml_free) nvml_free_bytes = std::min(nvml_free_bytes, total_bytes);
+    int integrated = 0;
+    const bool is_uma =
+        cudaDeviceGetAttribute(&integrated, cudaDevAttrIntegrated, dev) == cudaSuccess &&
+        integrated != 0;
+    if (is_uma) {
+        free_bytes = std::min(free_bytes, os::host_mem_info().effective_available_bytes());
+    }
     return usable_from_free(free_bytes, nvml_free_bytes, has_nvml_free, owned_bytes, cap_bytes,
                             fixed_bytes);
 }
@@ -117,7 +124,13 @@ std::size_t usable_bytes_above_floor(int device_id, std::size_t floor_bytes) {
     std::size_t nvml_free_bytes = 0;
     const bool has_nvml_free = query_nvml_free_bytes(dev, nvml_free_bytes);
     if (has_nvml_free) nvml_free_bytes = std::min(nvml_free_bytes, total_bytes);
-    return usable_above_floor(free_bytes, nvml_free_bytes, has_nvml_free, floor_bytes);
+    int integrated = 0;
+    const bool is_uma =
+        cudaDeviceGetAttribute(&integrated, cudaDevAttrIntegrated, dev) == cudaSuccess &&
+        integrated != 0;
+    const std::size_t host_avail = is_uma ? os::host_mem_info().effective_available_bytes() : 0;
+    return usable_above_floor_uma(free_bytes, nvml_free_bytes, has_nvml_free, host_avail, is_uma,
+                                  floor_bytes);
 }
 
 }  // namespace vram

@@ -9,6 +9,7 @@
 #include "kernels/dense/dense.h"
 #include "kernels/head/head.h"
 #include "kernels/moe/moe.h"
+#include "models/common/vision_vram.h"
 #include "models/common/weight_layout.h"
 
 #include <cuda_runtime.h>
@@ -964,6 +965,15 @@ bool NemochonkRuntime::sleep_to_ram(std::size_t ram_floor_bytes) {
     invalidate_step_graphs();
     if (!weights_->heap.can_park_to_host()) return false;
     return weights_->heap.park_to_host(stream_.get(), ram_floor_bytes);
+}
+
+std::size_t NemochonkRuntime::vision_encode_scratch_bytes(
+    std::span<const PromptImage> images) const noexcept {
+    if (images.empty() || vision_ == nullptr) return 0;
+    return estimate_vision_encode_scratch_bytes(
+        images, model_.hidden, vision_grid(), [&](int h, int w) {
+            return vision_->measure_encode_scratch_bytes(h, w);
+        });
 }
 
 bool NemochonkRuntime::wake_from_ram() {

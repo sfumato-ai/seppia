@@ -89,6 +89,7 @@ class DeepSeekRuntime final : public ModelRuntime {
 
     void copy_logits_to_host(const float* logits_dev, std::span<float> out_host) const override;
 
+    bool can_sleep_to_ram() const noexcept override { return weights_ != nullptr; }
     bool sleep_to_ram(std::size_t ram_floor_bytes) override;
     bool wake_from_ram() override;
     void clear_caches() override;

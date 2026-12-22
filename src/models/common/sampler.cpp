@@ -342,7 +342,7 @@ void Sampler::init(int vocab_size, int max_slots, int max_rows, float default_so
 
     host_pinned_ = cuda::PinnedHost{};
     host_pageable_.clear();
-    auto pinned = cuda::try_pin(host.bytes, cuda::k_default_pin_headroom_bytes, nullptr,
+    auto pinned = cuda::try_pin(host.bytes, 0, nullptr,
                                 "slot_meta_pageable");
     if (pinned.has_value()) {
         host_pinned_ = std::move(*pinned);

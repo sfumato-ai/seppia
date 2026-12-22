@@ -44,6 +44,41 @@ std::vector<int32_t> KvPool::collect_path_tokens_locked(int32_t node_id) const {
     return tokens;
 }
 
+int32_t KvPool::alloc_tier_node_locked() {
+    int32_t id = k_invalid_node;
+    if (!free_tier_nodes_.empty()) {
+        id = free_tier_nodes_.back();
+        free_tier_nodes_.pop_back();
+        tier_nodes_[static_cast<std::size_t>(id)] = TierNode{};
+    } else {
+        id = static_cast<int32_t>(tier_nodes_.size());
+        tier_nodes_.emplace_back();
+    }
+    tier_nodes_[static_cast<std::size_t>(id)].is_alive = true;
+    return id;
+}
+
+void KvPool::prune_tier_node_locked(int32_t node_id) {
+    while (node_id > 0 && node_id < static_cast<int32_t>(tier_nodes_.size())) {
+        TierNode& node = tier_nodes_[static_cast<std::size_t>(node_id)];
+        if (!node.is_alive || node.tier_store_id != 0 || !node.children.empty()) break;
+        const int32_t parent_id = node.parent;
+        const uint64_t key = node.chain_hash;
+        if (parent_id >= 0 && parent_id < static_cast<int32_t>(tier_nodes_.size())) {
+            auto& parent_children = tier_nodes_[static_cast<std::size_t>(parent_id)].children;
+            auto it = parent_children.find(key);
+            if (it != parent_children.end()) {
+                auto& bucket = it->second;
+                bucket.erase(std::remove(bucket.begin(), bucket.end(), node_id), bucket.end());
+                if (bucket.empty()) parent_children.erase(it);
+            }
+        }
+        node = TierNode{};
+        free_tier_nodes_.push_back(node_id);
+        node_id = parent_id;
+    }
+}
+
 bool KvPool::attach_tier_entry(std::span<const int32_t> prefix_tokens,
                                std::span<const tier::ImageDigest> images, uint64_t tenant_ns,
                                uint64_t tier_store_id) {
@@ -59,7 +94,20 @@ bool KvPool::attach_tier_entry(std::span<const int32_t> prefix_tokens,
         prefix_tokens.subspan(0, static_cast<std::size_t>(aligned_tokens));
     const int32_t total_pages = aligned_tokens / cfg_.page_tokens;
 
-    if (tier_nodes_.empty()) tier_nodes_.emplace_back();
+    if (tier_nodes_.empty()) {
+        tier_nodes_.emplace_back();
+        tier_nodes_[0].is_alive = true;
+    }
+    if (const auto prev_it = tier_store_index_.find(tier_store_id);
+        prev_it != tier_store_index_.end()) {
+        const int32_t prev_nid = prev_it->second;
+        tier_store_index_.erase(prev_it);
+        if (prev_nid > 0 && prev_nid < static_cast<int32_t>(tier_nodes_.size()) &&
+            tier_nodes_[static_cast<std::size_t>(prev_nid)].tier_store_id == tier_store_id) {
+            tier_nodes_[static_cast<std::size_t>(prev_nid)].tier_store_id = 0;
+            prune_tier_node_locked(prev_nid);
+        }
+    }
 
     int32_t cur = 0;
     uint64_t cur_hash = 0;
@@ -78,7 +126,7 @@ bool KvPool::attach_tier_entry(std::span<const int32_t> prefix_tokens,
         if (it != tier_nodes_[static_cast<std::size_t>(cur)].children.end()) {
             for (int32_t cid : it->second) {
                 const TierNode& c = tier_nodes_[static_cast<std::size_t>(cid)];
-                if (c.tenant_ns == eff_tenant && c.has_image == has_img &&
+                if (c.is_alive && c.tenant_ns == eff_tenant && c.has_image == has_img &&
                     (!has_img || c.image_digest == img_dig) &&
                     static_cast<int32_t>(c.tokens.size()) == cfg_.page_tokens &&
                     std::equal(c.tokens.begin(), c.tokens.end(), page_toks.begin())) {
@@ -88,21 +136,25 @@ bool KvPool::attach_tier_entry(std::span<const int32_t> prefix_tokens,
             }
         }
         if (next_id == k_invalid_node) {
-            next_id = static_cast<int32_t>(tier_nodes_.size());
-            TierNode node{};
+            next_id = alloc_tier_node_locked();
+            TierNode& node = tier_nodes_[static_cast<std::size_t>(next_id)];
             node.parent = cur;
             node.tenant_ns = eff_tenant;
             node.chain_hash = h;
             node.has_image = has_img;
             node.image_digest = img_dig;
             node.tokens.assign(page_toks.begin(), page_toks.end());
-            tier_nodes_.push_back(std::move(node));
             tier_nodes_[static_cast<std::size_t>(cur)].children[h].push_back(next_id);
         }
         cur = next_id;
         cur_hash = h;
     }
-    tier_nodes_[static_cast<std::size_t>(cur)].tier_store_id = tier_store_id;
+    TierNode& leaf = tier_nodes_[static_cast<std::size_t>(cur)];
+    if (leaf.tier_store_id != 0 && leaf.tier_store_id != tier_store_id) {
+        tier_store_index_.erase(leaf.tier_store_id);
+    }
+    leaf.tier_store_id = tier_store_id;
+    tier_store_index_[tier_store_id] = cur;
 
     const int32_t l1_id = find_or_split_node_at_prefix_locked(aligned_prefix, images, eff_tenant);
     if (l1_id > 0) {
@@ -180,8 +232,16 @@ void KvPool::detach_tier_entry(uint64_t tier_store_id) {
     for (RadixNode& node : nodes_) {
         if (node.is_alive && node.tier_store_id == tier_store_id) node.tier_store_id = 0;
     }
-    for (TierNode& tnode : tier_nodes_) {
-        if (tnode.tier_store_id == tier_store_id) tnode.tier_store_id = 0;
+    const auto it = tier_store_index_.find(tier_store_id);
+    if (it == tier_store_index_.end()) return;
+    const int32_t nid = it->second;
+    tier_store_index_.erase(it);
+    if (nid > 0 && nid < static_cast<int32_t>(tier_nodes_.size())) {
+        TierNode& tnode = tier_nodes_[static_cast<std::size_t>(nid)];
+        if (tnode.is_alive && tnode.tier_store_id == tier_store_id) {
+            tnode.tier_store_id = 0;
+            prune_tier_node_locked(nid);
+        }
     }
 }
 
@@ -191,7 +251,15 @@ void KvPool::clear_tier_entries() {
         if (node.is_alive) node.tier_store_id = 0;
     }
     tier_nodes_.clear();
+    free_tier_nodes_.clear();
+    tier_store_index_.clear();
     tier_nodes_.emplace_back();
+    tier_nodes_[0].is_alive = true;
+}
+
+std::size_t KvPool::tier_node_count() const {
+    std::lock_guard lock(mu_);
+    return tier_nodes_.size();
 }
 
 std::pair<int32_t, uint64_t> KvPool::match_tier_prefix_locked(
@@ -220,7 +288,7 @@ std::pair<int32_t, uint64_t> KvPool::match_tier_prefix_locked(
         int32_t next_id = k_invalid_node;
         for (int32_t cid : it->second) {
             const TierNode& c = tier_nodes_[static_cast<std::size_t>(cid)];
-            if (c.tenant_ns == eff_tenant && c.has_image == has_img &&
+            if (c.is_alive && c.tenant_ns == eff_tenant && c.has_image == has_img &&
                 (!has_img || c.image_digest == img_dig) &&
                 static_cast<int32_t>(c.tokens.size()) == cfg_.page_tokens &&
                 std::equal(c.tokens.begin(), c.tokens.end(), page_toks.begin())) {

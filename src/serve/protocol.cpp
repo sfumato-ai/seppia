@@ -354,9 +354,10 @@ uint64_t siphash24(uint64_t k0, uint64_t k1, std::span<const uint8_t> data) noex
     return v0 ^ v1 ^ v2 ^ v3;
 }
 
-uint64_t derive_tenant_ns(std::string_view cache_ns_header, std::string_view presented_api_key,
-                          tier::CacheIsolation isolation) noexcept {
-    if (isolation == tier::CacheIsolation::off) return 0;
+tier::TenantKey derive_tenant_key(std::string_view cache_ns_header,
+                                  std::string_view presented_api_key,
+                                  tier::CacheIsolation isolation) noexcept {
+    if (isolation == tier::CacheIsolation::off) return tier::TenantKey{0, false};
     const std::string_view key = parse::trim_ascii(presented_api_key);
     std::string_view raw = parse::trim_ascii(cache_ns_header);
     if (raw.size() > k_max_cache_ns_bytes) raw = raw.substr(0, k_max_cache_ns_bytes);
@@ -373,23 +374,18 @@ uint64_t derive_tenant_ns(std::string_view cache_ns_header, std::string_view pre
         const uint64_t h = siphash24(
             k0, k1,
             std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(raw.data()), raw.size()));
-        return h != 0 ? h : 1ULL;
+        return tier::TenantKey{h != 0 ? h : 1ULL, true};
     }
     if (isolation == tier::CacheIsolation::tenant) {
         if (!key.empty()) {
             const uint64_t h = siphash24(
                 k_sip_k1, k_sip_k0,
                 std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(key.data()), key.size()));
-            return h != 0 ? h : 1ULL;
+            return tier::TenantKey{h != 0 ? h : 1ULL, true};
         }
-        static std::atomic<uint64_t> anon_seq{1};
-        const uint64_t seq = anon_seq.fetch_add(1, std::memory_order_relaxed);
-        uint8_t buf[8];
-        for (int i = 0; i < 8; ++i) buf[i] = static_cast<uint8_t>((seq >> (i * 8)) & 0xFFu);
-        const uint64_t h = siphash24(k_sip_k0 ^ 0x517CC1B727220A95ULL, k_sip_k1, buf);
-        return h != 0 ? h : (seq | 1ULL);
+        return tier::TenantKey{0, false};
     }
-    return 0;
+    return tier::TenantKey{0, true};
 }
 
 std::string compute_prefix_hash_hex(std::string_view model_id, uint64_t tenant_ns,

@@ -701,6 +701,7 @@ if(SEPPIA_ENABLE_CUDA)
     src/models/common/vision/host.cpp
     src/models/common/vision/vit_merger.cpp
     src/models/common/vision/kernels/vit_merger.cu
+    src/models/common/vision_vram.cpp
   )
   target_compile_definitions(seppia_models_common PUBLIC SEPPIA_HAS_CUDA=1)
   target_link_libraries(seppia_models_common PUBLIC
@@ -1303,6 +1304,7 @@ if(SEPPIA_BUILD_TESTS)
     seppia_add_test(cpu nn_ctx_exactness_invariants tests/cpu/nn/ctx_exactness_invariants.cpp seppia_nn)
     set_tests_properties(nn_ctx_exactness_invariants PROPERTIES LABELS "cpu;mt")
     seppia_add_test(l0 tier_disk_pinned tests/l0/tier_disk_pinned.cpp seppia_tier_cuda)
+    seppia_add_test(l0 tier_restore_stream_race tests/l0/tier_restore_stream_race.cpp seppia_tier_cuda)
     seppia_add_test(l0 core_dma_batch tests/l0/core_dma_batch.cpp seppia_core_cuda seppia_kernels_blas seppia_gpu_cuda)
     seppia_add_test(l0 models_expert_tier tests/l0/models_expert_tier.cpp seppia_models_common seppia_gpu_cuda)
     seppia_add_test(l0 models_hybrid_qkv_prep tests/l0/models_hybrid_qkv_prep.cpp seppia_models_common seppia_gpu_cuda)
@@ -1389,6 +1391,7 @@ if(SEPPIA_BUILD_TESTS)
       models_lora_fold
       models_logprob_capture_gpu
       tier_disk_pinned
+      tier_restore_stream_race
       vmm_elastic_kv
       vmm_elastic_roundtrip
       batch_invariance

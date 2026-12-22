@@ -208,8 +208,47 @@ std::unique_ptr<Store> make(const Settings& settings, const Fingerprint& fingerp
 
     if (settings.host_mode == HostMode::fixed_bytes) {
         if (settings.host_budget_bytes == 0) return make_disk_tier();
-        auto pinned = pin_host(settings.host_budget_bytes);
-        return open_host(std::move(pinned), make_disk_tier());
+        const std::size_t page_bytes = os::page_size_bytes();
+        std::string first_error;
+        try {
+            auto pinned = pin_host(settings.host_budget_bytes);
+            return open_host(std::move(pinned), make_disk_tier());
+        } catch (const std::exception& e) {
+            first_error = e.what();
+        }
+        const std::size_t safe_cap = detail::resolve_auto_host_budget(detail::AutoHostBudgetInput{
+            .mem = os::host_mem_info(),
+            .currently_pinned_bytes = cuda::PinnedHost::total_pinned_bytes(),
+            .pin_limit_bytes = os::host_pin_limit_bytes(),
+            .pin_headroom_bytes = os::host_pin_headroom_bytes(),
+            .page_bytes = page_bytes,
+            .full_snapshot_bytes = full_snapshot_bytes,
+            .planned_budget_bytes = settings.host_budget_bytes,
+            .has_pin_limit_override = os::has_host_pin_limit_override(),
+            .is_windows = os::k_is_windows,
+        });
+        if (safe_cap > 0 && safe_cap < settings.host_budget_bytes) {
+            std::size_t chosen_budget_bytes = 0;
+            std::string retry_error;
+            auto pinned = detail::retry_auto_host(
+                safe_cap, full_snapshot_bytes, page_bytes,
+                [&](std::size_t budget_bytes) { return pin_host(budget_bytes); },
+                &chosen_budget_bytes, &retry_error);
+            if (pinned) {
+                const std::string msg =
+                    "fixed --kv-host-budget stepped down from " +
+                    cuda::detail::format_mib(settings.host_budget_bytes) + " MiB to " +
+                    cuda::detail::format_mib(chosen_budget_bytes) + " MiB (" + first_error + ")";
+                log::warn(msg);
+                perf::state().note_engine("tier_host_budget_clamped", msg.c_str());
+                return open_host(std::move(pinned), make_disk_tier());
+            }
+            if (!retry_error.empty()) first_error = retry_error;
+        }
+        throw std::runtime_error(
+            "tier::make: --kv-host-budget " + cuda::detail::format_mib(settings.host_budget_bytes) +
+            " MiB could not be pinned (" + first_error +
+            "; lower --kv-host-budget, raise SEPPIA_HOST_PIN_LIMIT_MB, or pass --kv-host-budget off)");
     }
     if (settings.host_mode != HostMode::auto_size) return make_disk_tier();
 
@@ -219,8 +258,7 @@ std::unique_ptr<Store> make(const Settings& settings, const Fingerprint& fingerp
             .mem = os::host_mem_info(),
             .currently_pinned_bytes = cuda::PinnedHost::total_pinned_bytes(),
             .pin_limit_bytes = os::host_pin_limit_bytes(),
-            .pin_headroom_bytes =
-                std::max(os::host_pin_headroom_bytes(), cuda::k_default_pin_headroom_bytes),
+            .pin_headroom_bytes = os::host_pin_headroom_bytes(),
             .page_bytes = page_bytes,
             .full_snapshot_bytes = full_snapshot_bytes,
             .planned_budget_bytes = settings.planned_host_budget_bytes,

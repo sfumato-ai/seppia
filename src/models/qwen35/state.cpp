@@ -10,6 +10,7 @@
 #include "kernels/gdn/gdn.h"
 #include "kernels/moe/nvfp4_decode.h"
 #include "models/common/footprint.h"
+#include "models/common/vision_vram.h"
 #include "models/common/weight_layout.h"
 #include "nn/moe.h"
 #include "seppia/vram.h"
@@ -835,7 +836,7 @@ void Qwen35Runtime::init_batch_pool(const PoolConfig& cfg) {
     const int tok_cap = k_max_prefill_chunk_tokens;
     const std::size_t slot_bytes =
         math::align_up(static_cast<std::size_t>(tok_cap) * sizeof(int32_t), k_align);
-    if (auto p = cuda::try_pin(2u * slot_bytes, cuda::k_default_pin_headroom_bytes)) {
+    if (auto p = cuda::try_pin(2u * slot_bytes)) {
         state_->prefill_tok_pinned = std::move(*p);
         auto* tok_base = state_->prefill_tok_pinned.data();
         state_->host_prefill_tokens[0] = reinterpret_cast<int32_t*>(tok_base);
@@ -862,7 +863,7 @@ void Qwen35Runtime::init_batch_pool(const PoolConfig& cfg) {
         math::align_up(static_cast<std::size_t>(k_max_active_slots) * sizeof(int32_t), k_align);
     const std::size_t spec_io_bytes = sp_draft_b + sp_trees_b + sp_fslots_b + sp_facc_b +
                                       sp_fcommits_b + sp_ftree_b + sp_tmeta_b + sp_page_upd_b;
-    if (auto sp = cuda::try_pin(spec_io_bytes, cuda::k_default_pin_headroom_bytes)) {
+    if (auto sp = cuda::try_pin(spec_io_bytes)) {
         state_->spec_io_pinned = std::move(*sp);
     } else {
         perf::state().note("unpinned_host", "qwen35: spec IO staging fell back to pageable");
@@ -1249,6 +1250,30 @@ void Qwen35Runtime::unpack_pages(std::span<const int32_t> page_ids,
                          byte_offset, aux_stream);
 }
 
+namespace {
+constexpr int32_t k_qwen35_slot_meta_magic = 0x51354D01;
+}
+
+std::vector<int32_t> Qwen35Runtime::pack_slot_metadata(SlotRef state_slot) const {
+    const int phys = resolve_phys_slot(*state_, state_slot);
+    const uint64_t delta_bits =
+        static_cast<uint64_t>(state_->rope_pos_delta[static_cast<std::size_t>(phys)]);
+    return {
+        k_qwen35_slot_meta_magic,
+        static_cast<int32_t>(delta_bits & 0xFFFFFFFFULL),
+        static_cast<int32_t>((delta_bits >> 32) & 0xFFFFFFFFULL),
+    };
+}
+
+void Qwen35Runtime::unpack_slot_metadata(SlotRef state_slot, std::span<const int32_t> metadata) {
+    if (metadata.size() < 3u || metadata[0] != k_qwen35_slot_meta_magic) return;
+    const int phys = resolve_phys_slot(*state_, state_slot);
+    const uint64_t lo = static_cast<uint32_t>(metadata[1]);
+    const uint64_t hi = static_cast<uint32_t>(metadata[2]);
+    state_->rope_pos_delta[static_cast<std::size_t>(phys)] =
+        static_cast<int64_t>(lo | (hi << 32));
+}
+
 bool Qwen35Runtime::sleep_to_ram(std::size_t) {
     flush_pending_gdn_if_needed(stream_.get());
     return false;
@@ -1277,6 +1302,15 @@ KvMemoryStats Qwen35Runtime::kv_memory_stats() const noexcept {
         st.reserved_bytes = state_->kv_arena.capacity_bytes();
     }
     return st;
+}
+
+std::size_t Qwen35Runtime::vision_encode_scratch_bytes(
+    std::span<const PromptImage> images) const noexcept {
+    if (images.empty() || vision_ == nullptr) return 0;
+    return estimate_vision_encode_scratch_bytes(
+        images, model_.hidden, vision_grid(), [&](int h, int w) {
+            return vision_->measure_encode_scratch_bytes(h, w);
+        });
 }
 
 }  // namespace seppia::models::qwen35

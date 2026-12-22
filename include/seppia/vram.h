@@ -101,6 +101,17 @@ constexpr std::size_t usable_above_floor(std::size_t cuda_free_bytes, std::size_
     return sat_sub(free_bytes, floor_bytes > 0 ? floor_bytes : safety_bytes(free_bytes));
 }
 
+constexpr std::size_t usable_above_floor_uma(std::size_t cuda_free_bytes,
+                                             std::size_t nvml_free_bytes, bool has_nvml_free,
+                                             std::size_t host_effective_avail_bytes,
+                                             bool is_unified_memory,
+                                             std::size_t floor_bytes) noexcept {
+    std::size_t free_bytes =
+        has_nvml_free ? std::min(cuda_free_bytes, nvml_free_bytes) : cuda_free_bytes;
+    if (is_unified_memory) free_bytes = std::min(free_bytes, host_effective_avail_bytes);
+    return sat_sub(free_bytes, floor_bytes > 0 ? floor_bytes : safety_bytes(free_bytes));
+}
+
 constexpr std::size_t usable_from_free(std::size_t cuda_free_bytes, std::size_t nvml_free_bytes,
                                        bool has_nvml_free, std::size_t owned_bytes,
                                        std::size_t cap_bytes,

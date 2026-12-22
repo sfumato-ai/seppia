@@ -13,6 +13,10 @@
 #include <optional>
 #include <type_traits>
 
+namespace seppia::nn {
+struct Ctx;
+}
+
 namespace seppia::models::vision {
 
 struct VitMergerConfig {
@@ -114,6 +118,7 @@ class VitMergerEncoder {
                      VitMergerConfig cfg = VitMergerConfig::standard_27l());
 
     cuda::DeviceBuffer encode(const uint8_t* rgb, int height_px, int width_px);
+    std::size_t measure_encode_scratch_bytes(int height_px, int width_px) const;
 
     gpu::VisionFormat format() const noexcept { return weights_.format; }
     const VitMergerConfig& config() const noexcept { return weights_.config; }
@@ -128,6 +133,9 @@ class VitMergerEncoder {
     }
 
   private:
+    void emit_encode_pass(nn::Ctx& c, const uint8_t* rgb_src, int height_px, int width_px,
+                          uint16_t* out_dev, vision_host::LayerStreamer* streamer) const;
+
     Stream stream_ = nullptr;
     gpu::Facts facts_{};
     gpu::Paths paths_{};

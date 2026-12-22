@@ -18,6 +18,7 @@
 #include "kernels/moe/moe.h"
 #include "lora/lora.h"
 #include "models/common/nvfp4_reorder.h"
+#include "models/common/qcache.h"
 #include "models/common/stage.h"
 #include "models/common/weight_layout.h"
 #include "nn/moe.h"
@@ -812,7 +813,7 @@ class WeightLoader {
 
         auto alloc_host = [&](std::size_t bytes, std::string_view tag) -> cuda::PinnedHost& {
             std::string err;
-            auto pinned = cuda::try_pin(bytes, cuda::k_default_pin_headroom_bytes, &err);
+            auto pinned = cuda::try_pin(bytes, os::host_pin_headroom_bytes(), &err);
             void* dev = pinned ? pinned->device_ptr(&err) : nullptr;
             if (!pinned || dev == nullptr) {
                 char hdr[256];
@@ -2487,6 +2488,7 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
     h = math::fnv1a64(&model, sizeof(model), h);
     const std::string path_s = os::path_utf8(cfg.model_path);
     h = math::fnv1a64(path_s, h);
+    h = math::hash_combine(h, qcache::fingerprint(cfg.model_path, cfg.extra_weights));
     h = hash_extra_files(h, cfg.extra_weights, pack_ids);
     h = lora::hash_files(h, cfg.loras);
     h = math::hash_combine(h, static_cast<uint64_t>(dense_fmt));
@@ -2630,6 +2632,7 @@ std::unique_ptr<MtpWeights> load_mtp_weights(const RuntimeConfig& cfg, const Mod
     h = math::fnv1a64(&model, sizeof(model), h);
     const std::string path_s = os::path_utf8(cfg.model_path);
     h = math::fnv1a64(path_s, h);
+    h = math::hash_combine(h, qcache::fingerprint(cfg.model_path, cfg.extra_weights));
     h = hash_extra_files(h, cfg.extra_weights, pack_ids);
     h = math::fnv1a64(&mtp_idx, sizeof(mtp_idx), h);
     w->hash = h;

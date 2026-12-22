@@ -806,7 +806,8 @@ std::shared_ptr<RepackedMxfp4Owner> open_or_build_repacked_mxfp4_mmap(
     }
 
     const std::filesystem::path cache_dir =
-        choose_repack_cache_dir(cfg.model_path, qc.dir, total_file_bytes);
+        choose_repack_cache_dir(cfg.model_path, qc.enabled ? qc.dir : std::filesystem::path{},
+                                total_file_bytes);
     const std::filesystem::path final_path =
         cache_dir / repacked_mxfp4_cache_filename(hdr.fingerprint);
 
@@ -1795,6 +1796,7 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
 
     uint64_t h = k_fnv_offset;
     h = hash_mix(h, static_cast<uint64_t>(bundle.size()));
+    h = hash_mix(h, qcache::fingerprint(cfg.model_path, cfg.extra_weights));
     h = hash_mix(h, lora::hash_files(h, cfg.loras));
     h = hash_mix(h, static_cast<uint64_t>(w->lm_head.format));
     h = hash_mix(h, static_cast<uint64_t>(dense_pref));

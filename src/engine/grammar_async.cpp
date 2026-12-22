@@ -1,6 +1,7 @@
 #include "engine/grammar_async.h"
 
 #include "core/check.h"
+#include "core/os.h"
 
 #include <algorithm>
 #include <cstddef>
@@ -13,8 +14,8 @@ int resolve_worker_threads(int requested_threads) noexcept {
     if (requested_threads > 0) {
         return std::min(requested_threads, k_grammar_async_max_workers);
     }
-    const unsigned hw_threads = std::thread::hardware_concurrency();
-    return std::clamp(static_cast<int>(hw_threads / 4u), 1, k_grammar_async_max_workers);
+    const int hw_threads = os::effective_cpu_count();
+    return std::clamp(hw_threads / 4, 1, k_grammar_async_max_workers);
 }
 
 void ensure_bank_capacity(std::vector<uint32_t>& words, int stride_words) {

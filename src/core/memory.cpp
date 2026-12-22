@@ -28,7 +28,7 @@ std::size_t align_page_checked(std::size_t bytes) {
 }
 
 std::size_t effective_pin_headroom_bytes(std::size_t headroom_bytes) noexcept {
-    return headroom_bytes > 0 ? headroom_bytes : os::host_pin_headroom_bytes();
+    return std::max(headroom_bytes, os::host_pin_headroom_bytes());
 }
 
 detail::PinCheckResult check_pin_headroom(std::size_t span_bytes, std::size_t eff_headroom_bytes,

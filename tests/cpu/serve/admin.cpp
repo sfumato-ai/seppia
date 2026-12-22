@@ -359,14 +359,30 @@ void test_admin_host_zdr_count_tokens_and_tenant_isolation() {
     SEPPIA_TEST_CHECK(!serve::is_loopback_host_header("localhost:999999"));
     SEPPIA_TEST_CHECK(!serve::is_loopback_host_header("127.0.0.1:0"));
 
-    const uint64_t ns_k1 = serve::derive_tenant_ns("shared-ns", "key-alpha", tier::CacheIsolation::tenant);
-    const uint64_t ns_k2 = serve::derive_tenant_ns("shared-ns", "key-beta", tier::CacheIsolation::tenant);
-    SEPPIA_TEST_CHECK(ns_k1 != 0 && ns_k2 != 0 && ns_k1 != ns_k2);
-    SEPPIA_TEST_EQ(ns_k1, serve::derive_tenant_ns("shared-ns", "key-alpha", tier::CacheIsolation::tenant));
+    const tier::TenantKey tk1 =
+        serve::derive_tenant_key("shared-ns", "key-alpha", tier::CacheIsolation::tenant);
+    const tier::TenantKey tk2 =
+        serve::derive_tenant_key("shared-ns", "key-beta", tier::CacheIsolation::tenant);
+    SEPPIA_TEST_CHECK(tk1.parkable && tk2.parkable && tk1.ns != 0 && tk2.ns != 0 &&
+                      tk1.ns != tk2.ns);
+    SEPPIA_TEST_CHECK(
+        tk1 == serve::derive_tenant_key("shared-ns", "key-alpha", tier::CacheIsolation::tenant));
 
-    const uint64_t anon1 = serve::derive_tenant_ns("", "", tier::CacheIsolation::tenant);
-    const uint64_t anon2 = serve::derive_tenant_ns("", "", tier::CacheIsolation::tenant);
-    SEPPIA_TEST_CHECK(anon1 != 0 && anon2 != 0 && anon1 != anon2);
+    const tier::TenantKey anon1 = serve::derive_tenant_key("", "", tier::CacheIsolation::tenant);
+    const tier::TenantKey anon2 = serve::derive_tenant_key("", "", tier::CacheIsolation::tenant);
+    SEPPIA_TEST_CHECK(!anon1.parkable && anon1.ns == 0);
+    SEPPIA_TEST_CHECK(!anon2.parkable && anon2.ns == 0);
+
+    const tier::TenantKey off_tk =
+        serve::derive_tenant_key("shared-ns", "key-alpha", tier::CacheIsolation::off);
+    SEPPIA_TEST_CHECK(!off_tk.parkable && off_tk.ns == 0);
+
+    const tier::TenantKey glob_def =
+        serve::derive_tenant_key("", "key-alpha", tier::CacheIsolation::global);
+    SEPPIA_TEST_CHECK(glob_def.parkable && glob_def.ns == 0);
+    const tier::TenantKey glob_hdr =
+        serve::derive_tenant_key("ns-a", "key-alpha", tier::CacheIsolation::global);
+    SEPPIA_TEST_CHECK(glob_hdr.parkable && glob_hdr.ns != 0);
 
     const text::ChatFormat fmt = test::make_qwen4_chat_format();
     const std::string canary = "ZDR_CANARY_987654";

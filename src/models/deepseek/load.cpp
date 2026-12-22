@@ -5,8 +5,10 @@
 #include "core/cuda_check.h"
 #include "core/log.h"
 #include "core/math.h"
+#include "core/memory.h"
 #include "core/os.h"
 #include "core/perf.h"
+#include "seppia/vram.h"
 #include "kernels/blas/blas.h"
 #include "kernels/dense/dense.h"
 #include "lora/lora.h"
@@ -38,7 +40,6 @@ namespace {
 constexpr double k_gib_bytes = 1073741824.0;
 constexpr double k_mib_bytes = 1048576.0;
 constexpr std::size_t k_vram_runtime_reserve_bytes = std::size_t{2048} << 20;
-constexpr std::size_t k_min_host_headroom_bytes = std::size_t{10} << 30;
 
 void* alloc_and_upload(LoadedWeights& out, const void* src, std::size_t bytes, Stream stream) {
     if (bytes == 0) return nullptr;
@@ -882,11 +883,16 @@ std::unique_ptr<LoadedWeights> load_weights(const RuntimeConfig& cfg, const Sche
     } else {
         const std::size_t avail_vram_for_experts = vram::sat_sub(free_vram, vram_reserve);
         const os::HostMemInfo hmem = os::host_mem_info();
-        const std::size_t os_reserve =
-            std::max(hmem.total_bytes / 5u, std::min(k_min_host_headroom_bytes, hmem.total_bytes / 3u));
-        const std::size_t host_avail = hmem.effective_available_bytes();
+        const std::size_t safe_host_pin_bytes = vram::probe_host_budget(
+            hmem, cuda::PinnedHost::total_pinned_bytes(), os::host_pin_limit_bytes(),
+            os::host_pin_headroom_bytes(), os::has_host_pin_limit_override(), os::k_is_windows,
+            false);
         const std::size_t ram_budget_bytes =
-            (host_avail > os_reserve) ? (host_avail - os_reserve) : std::size_t{0};
+            (cfg.memory_plan.is_feasible && cfg.memory_plan.expert_ram_bytes > 0)
+                ? std::min(cfg.memory_plan.expert_ram_bytes, safe_host_pin_bytes)
+                : (cfg.memory_plan.is_feasible && !cfg.memory_plan.expert_layers.empty()
+                       ? std::size_t{0}
+                       : safe_host_pin_bytes);
 
         std::size_t per_slot_all_layers = 0;
         for (int l = 0; l < n_layers; ++l) {

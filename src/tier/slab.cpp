@@ -42,6 +42,26 @@ std::optional<std::size_t> Slab::find_gap(std::size_t need_bytes) const {
     return std::nullopt;
 }
 
+bool Slab::can_fit_around_immobile(std::size_t need_bytes, uint64_t protected_id) const {
+    if (need_bytes == 0) return true;
+    if (need_bytes > budget_bytes_) return false;
+    std::vector<std::pair<std::size_t, std::size_t>> spans;
+    spans.reserve(slots_.size());
+    for (const Slot& s : slots_) {
+        if (s.aligned_bytes > 0 && (s.id == protected_id || s.in_flight_pins > 0)) {
+            spans.emplace_back(s.offset_bytes, s.aligned_bytes);
+        }
+    }
+    if (spans.empty()) return true;
+    std::sort(spans.begin(), spans.end());
+    std::size_t cursor = 0;
+    for (const auto& [off, len] : spans) {
+        if (off >= cursor && off - cursor >= need_bytes) return true;
+        cursor = std::max(cursor, off + len);
+    }
+    return budget_bytes_ >= cursor && budget_bytes_ - cursor >= need_bytes;
+}
+
 SlabEvicted Slab::erase_at(std::size_t index, bool superseded) {
     Slot s = std::move(slots_[index]);
     slots_.erase(slots_.begin() + static_cast<std::ptrdiff_t>(index));
@@ -60,20 +80,11 @@ std::optional<SlabAllocation> Slab::alloc(Entry& entry, std::size_t payload_byte
                                           std::vector<SlabEvicted>* evicted_out,
                                           uint64_t protected_id) {
     const std::size_t need_bytes = align_size(payload_bytes);
-    if (need_bytes > budget_bytes_) return std::nullopt;
-    if (protected_id != 0) {
-        for (const Slot& s : slots_) {
-            if (s.id == protected_id) {
-                const std::size_t after = budget_bytes_ - (s.offset_bytes + s.aligned_bytes);
-                if (std::max(s.offset_bytes, after) < need_bytes) return std::nullopt;
-                break;
-            }
-        }
-    }
+    if (!can_fit_around_immobile(need_bytes, protected_id)) return std::nullopt;
 
     for (std::size_t i = slots_.size(); i > 0; --i) {
         const std::size_t idx = i - 1;
-        if (slots_[idx].id == protected_id) continue;
+        if (slots_[idx].id == protected_id || slots_[idx].in_flight_pins > 0) continue;
         if (is_superseded_by(slots_[idx].meta->entry, entry)) {
             SlabEvicted ev = erase_at(idx, true);
             if (evicted_out) evicted_out->push_back(std::move(ev));
@@ -95,14 +106,17 @@ std::optional<SlabAllocation> Slab::alloc(Entry& entry, std::size_t payload_byte
         payload_bytes,
         Location::host_ram,
     });
-    slots_.push_back(Slot{id, *gap, need_bytes, ++clock_, meta});
+    slots_.push_back(Slot{id, *gap, need_bytes, ++clock_, 0, meta});
     used_bytes_ += need_bytes;
     return SlabAllocation{id, *gap, payload_bytes, need_bytes, std::move(meta)};
 }
 
 std::optional<SlabEvicted> Slab::free(uint64_t id) {
     for (std::size_t i = 0; i < slots_.size(); ++i) {
-        if (slots_[i].id == id) return erase_at(i, false);
+        if (slots_[i].id == id) {
+            if (slots_[i].in_flight_pins > 0) return std::nullopt;
+            return erase_at(i, false);
+        }
     }
     return std::nullopt;
 }
@@ -110,7 +124,7 @@ std::optional<SlabEvicted> Slab::free(uint64_t id) {
 std::optional<SlabEvicted> Slab::evict_lru(uint64_t protected_id) {
     std::size_t best = slots_.size();
     for (std::size_t i = 0; i < slots_.size(); ++i) {
-        if (slots_[i].id == protected_id) continue;
+        if (slots_[i].id == protected_id || slots_[i].in_flight_pins > 0) continue;
         if (best == slots_.size() || slots_[i].last_used_tick < slots_[best].last_used_tick) {
             best = i;
         }
@@ -122,7 +136,14 @@ std::optional<SlabEvicted> Slab::evict_lru(uint64_t protected_id) {
 std::vector<SlabEvicted> Slab::clear() {
     std::vector<SlabEvicted> out;
     out.reserve(slots_.size());
+    std::vector<Slot> kept;
+    std::size_t kept_bytes = 0;
     for (Slot& s : slots_) {
+        if (s.in_flight_pins > 0) {
+            kept_bytes += s.aligned_bytes;
+            kept.push_back(std::move(s));
+            continue;
+        }
         out.push_back(SlabEvicted{
             s.id,
             s.offset_bytes,
@@ -132,9 +153,42 @@ std::vector<SlabEvicted> Slab::clear() {
             false,
         });
     }
-    slots_.clear();
-    used_bytes_ = 0;
+    slots_ = std::move(kept);
+    used_bytes_ = kept_bytes;
     return out;
+}
+
+bool Slab::pin(uint64_t id) noexcept {
+    for (Slot& s : slots_) {
+        if (s.id == id) {
+            ++s.in_flight_pins;
+            return true;
+        }
+    }
+    return false;
+}
+
+void Slab::unpin(uint64_t id) noexcept {
+    for (Slot& s : slots_) {
+        if (s.id == id) {
+            if (s.in_flight_pins > 0) --s.in_flight_pins;
+            return;
+        }
+    }
+}
+
+uint32_t Slab::pin_count(uint64_t id) const noexcept {
+    for (const Slot& s : slots_) {
+        if (s.id == id) return s.in_flight_pins;
+    }
+    return 0;
+}
+
+bool Slab::has_pinned_slots() const noexcept {
+    for (const Slot& s : slots_) {
+        if (s.in_flight_pins > 0) return true;
+    }
+    return false;
 }
 
 std::optional<PrefixMatch> Slab::find_prefix(std::span<const int32_t> prompt, int min_tokens,

@@ -73,8 +73,9 @@ bool resolve_multi_model_images_enabled(std::span<const ModelSpec> specs, bool i
                                         bool explicit_vision_off, bool use_preset) noexcept;
 
 uint64_t siphash24(uint64_t k0, uint64_t k1, std::span<const uint8_t> data) noexcept;
-uint64_t derive_tenant_ns(std::string_view cache_ns_header, std::string_view presented_api_key,
-                          tier::CacheIsolation isolation = tier::CacheIsolation::tenant) noexcept;
+tier::TenantKey derive_tenant_key(
+    std::string_view cache_ns_header, std::string_view presented_api_key,
+    tier::CacheIsolation isolation = tier::CacheIsolation::tenant) noexcept;
 std::string compute_prefix_hash_hex(std::string_view model_id, uint64_t tenant_ns,
                                     std::span<const int32_t> prompt_ids);
 std::string resolve_request_id(std::string_view incoming, bool& invalid_crlf);
@@ -142,7 +143,7 @@ class ChatService {
                       std::shared_ptr<ActiveGuard> active_guard);
     void complete_with_lease(ModelLease lease, ChatRequest request, ApiProtocol protocol,
                              AsyncResponseHandle handle, std::string req_id, TraceContext trace,
-                             std::string prefix_hash, uint64_t tenant_ns,
+                             std::string prefix_hash, tier::TenantKey tenant,
                              std::vector<std::pair<std::string, std::string>> base_headers,
                              std::shared_ptr<ActiveGuard> active_guard);
 

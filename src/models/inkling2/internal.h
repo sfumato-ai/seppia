@@ -648,6 +648,8 @@ class Inkling2Runtime final : public ModelRuntime {
     bool has_vision() const noexcept override { return vision_ != nullptr; }
     bool pruned_unembed_active() const noexcept override { return pruned_unembed_.ready; }
     image::GridSpec vision_grid() const noexcept override { return image::GridSpec{.tile_px = 40}; }
+    std::size_t vision_encode_scratch_bytes(
+        std::span<const PromptImage> images) const noexcept override;
     bool has_drafter() const noexcept override { return drafter_ != nullptr; }
     bool has_width(int m) const noexcept override;
     std::span<const int> verify_widths() const noexcept override { return verify_widths_; }

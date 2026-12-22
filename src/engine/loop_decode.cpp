@@ -125,6 +125,11 @@ bool Loop::try_admit_idle_slot0(const std::shared_ptr<Request>& req,
         release_idle_slot0();
         return false;
     }
+    if (!req->cache_parkable) {
+        if (store_ != nullptr) (void)park_idle_slot0_to_tier();
+        release_idle_slot0();
+        return false;
+    }
     const uint64_t effective_tenant_ns =
         tier::effective_tenant_ns(cfg_.cache_isolation, req->tenant_ns);
     const std::size_t cached_tokens = idle_slot0_.tokens.size();
@@ -284,6 +289,7 @@ bool Loop::step_solo_spec(ActiveReq& active_req) {
                 publish_live_decode(now_ns, static_cast<int>(committed.size()), dt_s);
             }
             active_req.seq_tokens = static_cast<int>(active_req.all_tokens.size());
+            active_req.kv_synced_tokens = std::max(0, active_req.seq_tokens - 1);
             used_ctx_tokens_.store(new_pos_tokens, std::memory_order_relaxed);
             const int full_pages = std::max(0, active_req.seq_tokens - 1) / page_tokens;
             if (full_pages >= last_sealed_pages + k_solo_page_chunk) {

@@ -541,6 +541,8 @@ class NemochonkRuntime final : public ModelRuntime {
         return vision_grid_spec(vision_ != nullptr ? vision_->config() : weights_->arch.vision);
     }
     bool supports_sliced_vision() const noexcept override { return true; }
+    std::size_t vision_encode_scratch_bytes(
+        std::span<const PromptImage> images) const noexcept override;
     bool has_drafter() const noexcept override { return drafter_ != nullptr; }
     bool has_native_mtp() const noexcept override { return weights_->has_embedded_mtp; }
     bool has_width(int m) const noexcept override { return m >= 1 && m <= k_max_decode_m; }
@@ -600,6 +602,9 @@ class NemochonkRuntime final : public ModelRuntime {
                               const SpecRoundHook* hook = nullptr) override;
 
     void copy_logits_to_host(const float* logits_dev, std::span<float> out_host) const override;
+    bool can_sleep_to_ram() const noexcept override {
+        return weights_ != nullptr && weights_->heap.can_park_to_host();
+    }
     bool sleep_to_ram(std::size_t ram_floor_bytes) override;
     bool wake_from_ram() override;
     void clear_caches() override;

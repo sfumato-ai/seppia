@@ -1258,6 +1258,38 @@ void test_prefill_chunk_ceiling_invariants() {
     SEPPIA_TEST_EQ(deeper_pressure.updated_ceiling, 512);
 }
 
+void test_repack_cache_dir_skips_readonly_and_honors_qcache_off() {
+    if (os::k_is_windows) return;
+    namespace fs = std::filesystem;
+    test::TempDir tmp("nc_ro_qcache");
+    const fs::path ro_qcache = tmp.child("ro_qcache");
+    const fs::path rw_model = tmp.child("rw_model");
+    fs::create_directories(ro_qcache);
+    fs::create_directories(rw_model);
+    const fs::path dummy_model = rw_model / "model.safetensors";
+    test::write_text_file(dummy_model, "dummy");
+
+    struct PermGuard {
+        fs::path p;
+        ~PermGuard() noexcept {
+            std::error_code ec;
+            fs::permissions(p, fs::perms::owner_all, fs::perm_options::add, ec);
+        }
+    } guard{ro_qcache};
+    fs::permissions(ro_qcache, fs::perms::owner_write | fs::perms::group_write |
+                                   fs::perms::others_write,
+                    fs::perm_options::remove);
+
+    if (os::open_file_write(ro_qcache / ".probe") == nullptr) {
+        const fs::path chosen = nc::choose_repack_cache_dir(dummy_model, ro_qcache, 4096);
+        SEPPIA_TEST_EQ(fs::weakly_canonical(chosen), fs::weakly_canonical(rw_model));
+
+        const fs::path qcache_off_chosen =
+            nc::choose_repack_cache_dir(dummy_model, fs::path{}, 4096);
+        SEPPIA_TEST_EQ(fs::weakly_canonical(qcache_off_chosen), fs::weakly_canonical(rw_model));
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -1276,5 +1308,6 @@ int main() {
     test_sparse_safetensors_footprint_and_mtp_qscale();
     test_gguf_vision_probe_and_mmproj_metadata();
     test_prefill_chunk_ceiling_invariants();
+    test_repack_cache_dir_skips_readonly_and_honors_qcache_off();
     return 0;
 }

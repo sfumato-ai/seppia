@@ -3,6 +3,7 @@
 #include "core/check.h"
 #include "core/log.h"
 #include "core/math.h"
+#include "core/os.h"
 #include "core/perf.h"
 
 #include <algorithm>
@@ -98,7 +99,7 @@ void dispatch_range(std::size_t count, Fn&& fn, std::size_t min_parallel = 1024,
         return;
     }
     const std::size_t threads = std::min<std::size_t>(
-        max_threads, std::max<std::size_t>(1, std::thread::hardware_concurrency()));
+        max_threads, static_cast<std::size_t>(std::max(1, os::effective_cpu_count())));
     if (threads <= 1) {
         fn(0, count);
         return;

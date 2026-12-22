@@ -284,7 +284,9 @@ gpu::ModelFootprint probe_footprint(const DetectedModel& detected, const Footpri
     if (eff.config.hidden == 0) eff.config = detected.config;
     if (const Family* fam = find_family(detected.family);
         fam != nullptr && fam->probe_footprint != nullptr) {
-        return fam->probe_footprint(eff);
+        gpu::ModelFootprint fp = fam->probe_footprint(eff);
+        fp.supports_tier_parking = fam->caps.supports_tier_parking;
+        return fp;
     }
     return probe_standard_footprint(eff);
 }

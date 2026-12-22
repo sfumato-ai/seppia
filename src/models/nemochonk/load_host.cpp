@@ -140,12 +140,27 @@ void quantize_q6_k_block(const float x[k_q6_k_block_elems], uint8_t* dst) {
     }
 }
 
+bool is_dir_writable(const std::filesystem::path& dir) noexcept {
+    try {
+        const std::filesystem::path probe = os::unique_temp_path(dir / ".seppia_write_probe");
+        std::FILE* fp = os::open_temp_file_exclusive(probe);
+        if (fp == nullptr) return false;
+        (void)std::fclose(fp);
+        std::error_code ec;
+        std::filesystem::remove(probe, ec);
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+
 bool has_disk_space_bytes(const std::filesystem::path& dir, std::size_t need_bytes) noexcept {
     std::error_code ec;
     std::filesystem::create_directories(dir, ec);
     if (ec) return false;
     const auto sp = std::filesystem::space(dir, ec);
-    return !ec && sp.available >= need_bytes;
+    if (ec || sp.available < need_bytes) return false;
+    return is_dir_writable(dir);
 }
 
 }  // namespace
@@ -219,6 +234,11 @@ std::filesystem::path choose_repack_cache_dir(const std::filesystem::path& model
                                                           : k_max;
     for (const std::filesystem::path& dir : repacked_mxfp4_cache_dirs(model_path, qcache_dir)) {
         if (has_disk_space_bytes(dir, need_bytes)) return dir;
+    }
+    if (qcache_dir.empty()) {
+        std::error_code ec;
+        const std::filesystem::path tmp_dir = std::filesystem::temp_directory_path(ec);
+        if (!ec && !tmp_dir.empty() && has_disk_space_bytes(tmp_dir, need_bytes)) return tmp_dir;
     }
     const std::size_t need_gib =
         (need_bytes >> 30) + ((need_bytes & ((std::size_t{1} << 30) - 1u)) != 0u ? 1u : 0u);

@@ -43,7 +43,7 @@ struct HostEmbedStageRing {
         const std::size_t cur_limit = os::host_pin_limit_bytes();
         if (pin_failed && cur_limit <= failed_pin_limit) return false;
         pin_failed = false;
-        auto p0 = cuda::try_pin(k_host_embed_stage_bytes, cuda::k_default_pin_headroom_bytes);
+        auto p0 = cuda::try_pin(k_host_embed_stage_bytes);
         if (!p0 || !p0->is_pinned()) {
             pin_failed = true;
             failed_pin_limit = cur_limit;
@@ -53,7 +53,7 @@ struct HostEmbedStageRing {
         slots[0].done = cuda::Event::create(cudaEventDisableTiming);
         slots[0].in_flight = false;
         active_slots = 1;
-        if (auto p1 = cuda::try_pin(k_host_embed_stage_bytes, cuda::k_default_pin_headroom_bytes);
+        if (auto p1 = cuda::try_pin(k_host_embed_stage_bytes);
             p1 && p1->is_pinned()) {
             slots[1].buf = std::move(*p1);
             slots[1].done = cuda::Event::create(cudaEventDisableTiming);

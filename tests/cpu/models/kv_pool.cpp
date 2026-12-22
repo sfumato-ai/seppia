@@ -1279,6 +1279,98 @@ void test_checkpoint_ancestry_ladder_and_evict_queue_skip() {
     }
 }
 
+void test_wave_r2_tier_node_leak_bound_and_atomic_cow() {
+    {
+        KvPoolConfig cfg{};
+        cfg.page_tokens = 16;
+        cfg.min_prefix_align_tokens = 16;
+        cfg.max_slots = 4;
+        cfg.reserved_max_pages = 64;
+        cfg.mapped_pages = 64;
+        cfg.grow_step_pages = 16;
+        cfg.isolation = tier::CacheIsolation::tenant;
+        KvPool pool(cfg);
+
+        for (int i = 0; i < 2000; ++i) {
+            const auto prefix = make_tokens(64, 10000 + i * 7);
+            const uint64_t id_a = static_cast<uint64_t>(20000 + i * 2);
+            const uint64_t id_b = id_a + 1;
+            SEPPIA_TEST_CHECK(pool.attach_tier_entry(prefix, {}, 1, id_a));
+            SEPPIA_TEST_CHECK(pool.attach_tier_entry(prefix, {}, 1, id_b));
+            pool.detach_tier_entry(id_a);
+            SEPPIA_TEST_EQ(pool.find_tier_entry_id(prefix, {}, 1), id_b);
+            pool.detach_tier_entry(id_b);
+            SEPPIA_TEST_EQ(pool.find_tier_entry_id(prefix, {}, 1), uint64_t{0});
+        }
+        SEPPIA_TEST_CHECK(pool.tier_node_count() <= std::size_t{64});
+        pool.verify_invariants();
+    }
+
+    {
+        KvPoolConfig cfg{};
+        cfg.page_tokens = 16;
+        cfg.min_prefix_align_tokens = 16;
+        cfg.max_slots = 4;
+        cfg.reserved_max_pages = 8;
+        cfg.mapped_pages = 8;
+        cfg.grow_step_pages = 4;
+        cfg.branch_mode = models::BranchMode::any_page;
+        cfg.kv_format = kv::Format::fp8;
+        KvPool pool(cfg);
+
+        const auto toks64 = make_tokens(64, 500);
+        const int32_t s0 = pool.admit_slot(1, {}, 4, 0);
+        SEPPIA_TEST_CHECK(s0 >= 0);
+        (void)pool.seal_pages(s0, toks64);
+        const auto s0_pages_before = pool.slot_pages(s0);
+
+        auto query = toks64;
+        query.push_back(999);
+        const KvMatchResult m = pool.match_prefix(query);
+        SEPPIA_TEST_EQ(m.page_ids.size(), std::size_t{4});
+        const int32_t s1 = pool.admit_slot(2, m, 0, 0);
+        SEPPIA_TEST_CHECK(s1 >= 0);
+        SEPPIA_TEST_EQ(pool.stats().free_pages, 4);
+
+        const KvCowResult cow = pool.cow_page(s1, 1, KvEvictPolicy::none);
+        SEPPIA_TEST_CHECK(cow.is_ok && cow.is_copied);
+        SEPPIA_TEST_EQ(cow.copies.size(), std::size_t{3});
+        const auto s0_pages_after = pool.slot_pages(s0);
+        const auto s1_pages_after = pool.slot_pages(s1);
+        SEPPIA_TEST_CHECK(s0_pages_before == s0_pages_after);
+        SEPPIA_TEST_EQ(s1_pages_after[0], s0_pages_after[0]);
+        for (int p = 1; p < 4; ++p) {
+            SEPPIA_TEST_CHECK(s1_pages_after[static_cast<std::size_t>(p)] !=
+                              s0_pages_after[static_cast<std::size_t>(p)]);
+            SEPPIA_TEST_EQ(pool.page_refcount(s1_pages_after[static_cast<std::size_t>(p)]), 1);
+            SEPPIA_TEST_EQ(cow.copies[static_cast<std::size_t>(p - 1)].old_page_id,
+                           s0_pages_after[static_cast<std::size_t>(p)]);
+            SEPPIA_TEST_EQ(cow.copies[static_cast<std::size_t>(p - 1)].new_page_id,
+                           s1_pages_after[static_cast<std::size_t>(p)]);
+        }
+        pool.verify_invariants();
+
+        auto mod_toks = toks64;
+        mod_toks[20] = 8888;
+        const KvSealResult sr = pool.seal_pages(s1, mod_toks);
+        SEPPIA_TEST_EQ(sr.newly_sealed_pages, 3);
+        pool.verify_invariants();
+
+        std::vector<int32_t> extra;
+        SEPPIA_TEST_CHECK(pool.reserve_slot_pages(s1, 1, extra, KvEvictPolicy::none));
+        SEPPIA_TEST_EQ(pool.stats().free_pages, 0);
+        const auto s0_snap = pool.slot_pages(s0);
+        const KvCowResult oom = pool.cow_page(s0, 1, KvEvictPolicy::none);
+        SEPPIA_TEST_CHECK(!oom.is_ok && !oom.is_copied && oom.copies.empty());
+        SEPPIA_TEST_CHECK(pool.slot_pages(s0) == s0_snap);
+        pool.verify_invariants();
+
+        pool.release_slot(s1);
+        pool.release_slot(s0);
+        pool.verify_invariants();
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -1298,5 +1390,6 @@ int main() {
         test_tier_index_longest_prefix_isolation_and_tsan_hammer();
         test_checkpoint_lifecycle_all_kv_formats();
         test_checkpoint_ancestry_ladder_and_evict_queue_skip();
+        test_wave_r2_tier_node_leak_bound_and_atomic_cow();
     });
 }

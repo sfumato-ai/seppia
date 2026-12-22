@@ -10,6 +10,7 @@
 #include "kernels/dense/dense.h"
 #include "kernels/gdn/gdn.h"
 #include "kernels/head/head.h"
+#include "models/common/vision_vram.h"
 #include "models/common/weight_layout.h"
 #include "models/qwen4/kernels.h"
 
@@ -950,6 +951,76 @@ void Qwen4Runtime::unpack_pages(std::span<const int32_t> page_ids,
                                 std::size_t src_bytes, std::size_t byte_offset, Stream aux_stream) {
     unpack_runtime_pages(*this, state_->park_dma, page_ids, state_slot, src_dev, src_bytes,
                          byte_offset, aux_stream);
+    if (state_slot.has_value()) {
+        cuda::PackPlan plan;
+        if (describe_page_segments(page_ids, state_slot, plan) &&
+            byte_offset + src_bytes >= plan.total_bytes) {
+            Stream s = aux_stream != nullptr ? aux_stream : stream_.get();
+            const int slot = resolve_phys_slot(*state_, *state_slot);
+            const std::size_t cb =
+                static_cast<std::size_t>(state_->gdn_conv_slot_stride) * sizeof(float);
+            for (int g = 0; g < state_->num_gdn; ++g) {
+                const auto gi = static_cast<std::size_t>(g);
+                const std::size_t off =
+                    static_cast<std::size_t>(slot) *
+                    static_cast<std::size_t>(state_->gdn_conv_slot_stride);
+                CUDA_CHECK(cudaMemcpyAsync(state_->gdn_conv[1][gi] + off,
+                                           state_->gdn_conv[0][gi] + off, cb,
+                                           cudaMemcpyDeviceToDevice, s));
+            }
+        }
+    }
+}
+
+namespace {
+constexpr int32_t k_qwen4_slot_meta_magic = 0x51344D01;
+}
+
+std::vector<int32_t> Qwen4Runtime::pack_slot_metadata(SlotRef state_slot) const {
+    const int slot = resolve_phys_slot(*state_, state_slot);
+    const uint64_t delta_bits =
+        static_cast<uint64_t>(state_->rope_pos_delta[static_cast<std::size_t>(slot)]);
+    std::vector<int32_t> out;
+    out.reserve(4u + k_max_ple_ngram);
+    out.push_back(k_qwen4_slot_meta_magic);
+    out.push_back(static_cast<int32_t>(delta_bits & 0xFFFFFFFFULL));
+    out.push_back(static_cast<int32_t>((delta_bits >> 32) & 0xFFFFFFFFULL));
+    const std::size_t ple_count =
+        static_cast<std::size_t>(slot) < state_->host_slot_ple_prev.size() ? k_max_ple_ngram : 0u;
+    out.push_back(static_cast<int32_t>(ple_count));
+    if (ple_count > 0) {
+        const auto& prev = state_->host_slot_ple_prev[static_cast<std::size_t>(slot)];
+        out.insert(out.end(), prev.begin(), prev.end());
+    }
+    return out;
+}
+
+void Qwen4Runtime::unpack_slot_metadata(SlotRef state_slot, std::span<const int32_t> metadata) {
+    if (metadata.size() < 4u || metadata[0] != k_qwen4_slot_meta_magic) return;
+    const int slot = resolve_phys_slot(*state_, state_slot);
+    const uint64_t lo = static_cast<uint32_t>(metadata[1]);
+    const uint64_t hi = static_cast<uint32_t>(metadata[2]);
+    state_->rope_pos_delta[static_cast<std::size_t>(slot)] =
+        static_cast<int64_t>(lo | (hi << 32));
+    const int32_t ple_count = metadata[3];
+    if (ple_count > 0 && static_cast<std::size_t>(ple_count) <= k_max_ple_ngram &&
+        metadata.size() >= 4u + static_cast<std::size_t>(ple_count) &&
+        static_cast<std::size_t>(slot) < state_->host_slot_ple_prev.size()) {
+        auto& prev = state_->host_slot_ple_prev[static_cast<std::size_t>(slot)];
+        prev.fill(-1);
+        for (int32_t i = 0; i < ple_count; ++i) {
+            prev[static_cast<std::size_t>(i)] = metadata[4u + static_cast<std::size_t>(i)];
+        }
+    }
+}
+
+std::size_t Qwen4Runtime::vision_encode_scratch_bytes(
+    std::span<const PromptImage> images) const noexcept {
+    if (images.empty() || vision_ == nullptr) return 0;
+    return estimate_vision_encode_scratch_bytes(
+        images, model_.hidden, vision_grid(), [&](int h, int w) {
+            return vision_->measure_encode_scratch_bytes(h, w);
+        });
 }
 
 }  // namespace seppia::models::qwen4

@@ -8,6 +8,7 @@
 #include "kernels/moe/cache.h"
 #include "kernels/moe/moe.h"
 #include "models/common/spill_moe.h"
+#include "models/common/vision_vram.h"
 #include "nn/ctx.h"
 #include "nn/moe.h"
 #include "seppia/gpu.h"
@@ -1087,6 +1088,37 @@ void test_spill_pcie_probe_4shot(GpuCtx& ctx) {
     SEPPIA_TEST_CHECK(st.crossover_tokens > 0);
 }
 
+void test_vision_vram_guard_spill_borrow_and_raii_restore(GpuCtx& ctx) {
+    if (!cuda::vmm_supported()) return;
+    SyntheticTwoLayerMoe syn(ctx.stream.get(), 1024, 512, 16, 4, 12);
+    cuda::VmmReservoir reservoir(std::size_t{64} << 20);
+    auto spill = SpillMoe::create(syn.make_config(true), ctx.facts, ctx.stream.get(), &reservoir);
+    SEPPIA_TEST_CHECK(spill != nullptr);
+    if (spill->is_fallback_vmm()) return;
+    const std::size_t initial_lent = spill->lent_bytes();
+    const int initial_live = spill->live_slots(0);
+    bool released_scratch = false;
+    {
+        VisionVramReclaimContext vctx{};
+        vctx.stream = ctx.stream.get();
+        vctx.reservoir = &reservoir;
+        vctx.spill_moe = spill.get();
+        vctx.release_prefill_scratch = [&] { released_scratch = true; };
+        vctx.query_free_vram_bytes = [&]() -> std::optional<std::size_t> {
+            return std::size_t{16} << 20;
+        };
+        VisionVramGuard guard = VisionVramGuard::acquire(vctx, std::size_t{48} << 20);
+        SEPPIA_TEST_CHECK(released_scratch);
+        SEPPIA_TEST_EQ(reservoir.cached_bytes(), std::size_t{0});
+        SEPPIA_TEST_CHECK(guard.borrowed_spill());
+        SEPPIA_TEST_CHECK(guard.borrowed_bytes() > 0);
+        SEPPIA_TEST_CHECK(spill->lent_bytes() > initial_lent);
+        SEPPIA_TEST_CHECK(spill->live_slots(0) < initial_live);
+    }
+    SEPPIA_TEST_EQ(spill->lent_bytes(), initial_lent);
+    SEPPIA_TEST_EQ(spill->live_slots(0), initial_live);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1108,5 +1140,6 @@ int main(int argc, char** argv) {
         test_vmm_lend_reclaim_zero_leak_and_two_plane_oom(ctx);
         test_abort_recover_and_inflight_teardown(ctx);
         test_spill_pcie_probe_4shot(ctx);
+        test_vision_vram_guard_spill_borrow_and_raii_restore(ctx);
     });
 }

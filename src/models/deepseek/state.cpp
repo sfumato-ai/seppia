@@ -265,7 +265,7 @@ void RuntimeState::stage_nvme_wave_h2d(void* dev_dst, const void* host_src, std:
     if (!nvme_wave_stage_tried) {
         nvme_wave_stage_tried = true;
         constexpr std::size_t k_nvme_wave_stage_bytes = std::size_t{256} << 10;
-        if (auto p = cuda::try_pin(k_nvme_wave_stage_bytes, cuda::k_default_pin_headroom_bytes);
+        if (auto p = cuda::try_pin(k_nvme_wave_stage_bytes);
             p && p->is_pinned()) {
             nvme_wave_stage_pinned = std::move(*p);
             nvme_wave_stage_done = cuda::Event::create(cudaEventDisableTiming);

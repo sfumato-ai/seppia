@@ -49,6 +49,7 @@ Job::Job(JobSpec spec)
       checkpoint_splits(spec.checkpoint_splits),
       checkpoint_split_count(std::clamp(spec.checkpoint_split_count, 0, 4)),
       tenant_ns(spec.tenant_ns),
+      cache_parkable(spec.cache_parkable),
       max_new_tokens(spec.max_new_tokens),
       sampling(std::move(spec.sampling)),
       submitted_at(Clock::now()) {}
@@ -531,7 +532,7 @@ void Scheduler::run_job(Job& job) {
 
     try {
         const Prompt prompt{job.prompt_ids, job.images, job.checkpoint_splits,
-                            job.checkpoint_split_count, job.tenant_ns};
+                            job.checkpoint_split_count, job.tenant_ns, job.cache_parkable};
         const auto on_prefill = [&](int reused, int created) {
             job.record_prefill(reused, created);
             char done[128];

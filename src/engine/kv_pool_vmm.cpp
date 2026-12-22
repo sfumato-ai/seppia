@@ -163,17 +163,42 @@ int KvPool::shrink_mapped(int desired_mapped_pages) {
     return mapped_pages_;
 }
 
-KvPoolStats KvPool::stats() const {
-    std::lock_guard lock(mu_);
-    int active_pinned_ckpt_pages = 0;
+int KvPool::count_active_pinned_checkpoint_pages_locked() const {
+    if (cfg_.checkpoint_slots <= 0 || cached_unpinned_page_count_ <= 0) return 0;
+    int pinned_pages = 0;
+    std::vector<uint8_t> pinned_node(nodes_.size(), 0);
+    const auto mark_ancestors = [&](int32_t nid) noexcept {
+        for (int32_t cur = nid; cur > 0 && !pinned_node[static_cast<std::size_t>(cur)];
+             cur = nodes_[static_cast<std::size_t>(cur)].parent) {
+            pinned_node[static_cast<std::size_t>(cur)] = 1;
+        }
+    };
     if (kv::is_sealed(cfg_.kv_format)) {
         for (int32_t c = 0; c < cfg_.checkpoint_slots; ++c) {
             const SealCheckpoint& ckpt = seal_checkpoints_[static_cast<std::size_t>(c)];
-            if (ckpt.is_alive && is_checkpoint_pinned_by_active_slot_locked(c)) {
-                active_pinned_ckpt_pages += static_cast<int>(ckpt.tail_pages.size());
+            if (!ckpt.is_alive || !is_checkpoint_pinned_by_active_slot_locked(c)) continue;
+            pinned_pages += static_cast<int>(ckpt.tail_pages.size());
+            mark_ancestors(ckpt.sealed_node_id);
+        }
+    } else {
+        for (int32_t c = 0; c < cfg_.checkpoint_slots; ++c) {
+            const int32_t owner_id = checkpoint_owner_node_[static_cast<std::size_t>(c)];
+            if (owner_id > 0 && is_checkpoint_pinned_by_active_slot_locked(c)) {
+                mark_ancestors(owner_id);
             }
         }
     }
+    for (std::size_t nid = 1; nid < nodes_.size(); ++nid) {
+        if (!pinned_node[nid] || !nodes_[nid].is_alive) continue;
+        for (int32_t pid : nodes_[nid].pages) {
+            if (pages_[static_cast<std::size_t>(pid)].refcount == 0) ++pinned_pages;
+        }
+    }
+    return std::min(pinned_pages, cached_unpinned_page_count_);
+}
+
+KvPoolStats KvPool::stats() const {
+    std::lock_guard lock(mu_);
     return KvPoolStats{
         cfg_.reserved_max_pages,
         mapped_pages_,
@@ -190,7 +215,7 @@ KvPoolStats KvPool::stats() const {
         prefix_query_tokens_,
         evictions_,
         preemptions_,
-        active_pinned_ckpt_pages,
+        count_active_pinned_checkpoint_pages_locked(),
     };
 }
 

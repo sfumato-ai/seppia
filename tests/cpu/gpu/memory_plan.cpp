@@ -8,6 +8,7 @@
 #include "models/common/footprint.h"
 #include "models/common/pruned_head.h"
 #include "models/common/registry.h"
+#include "models/common/vision_vram.h"
 #include "models/qwen35/arch.h"
 #include "models/qwen4/arch.h"
 #include "plan_fixtures.h"
@@ -3191,6 +3192,148 @@ void test_v083_b1_tight_20g_elastic_reclaim_sweep() {
     }
 }
 
+void test_wave_r2_pin_budget_conservation_uma_and_seal2_probe() {
+    for (bool is_win : {false, true}) {
+        for (std::size_t ram_gib : {std::size_t{32}, std::size_t{64}}) {
+            gpu::ModelFootprint fp = make_moe_footprint(40, 256, 8, 1600 * k_kib);
+            fp.supports_cpu_miss_compute = true;
+            fp.aux_mmap_bytes = 2 * k_gib;
+            fp.drafter_bytes = 128 * k_mib;
+            const std::array<gpu::DeviceSnapshot, 1> devs{make_dev(0, 16, 15, false, false, true)};
+            const gpu::HostSnapshot host = make_host(ram_gib, ram_gib - 4, is_win);
+            gpu::PlanRequest req{};
+            req.kv_format = kv::Format::fp8;
+            req.ctx = gpu::CtxLimit{gpu::CtxMode::fixed, 8192};
+            req.kv_grow = true;
+            req.max_decode_m = 4;
+            const auto plan = gpu::plan_memory(devs, host, fp, req);
+            assert_plan_conservation(plan, devs, fp);
+            SEPPIA_TEST_CHECK(plan.runtime_pin_overhead_bytes > 0);
+            const std::size_t pin_cap =
+                std::min(host.pin_limit_bytes,
+                         vram::sat_sub(host.mem.effective_available_bytes(), host.pin_headroom_bytes));
+            const std::size_t embed_pin = plan.is_embed_host ? fp.embed_bytes : std::size_t{0};
+            const std::size_t total_pinned =
+                embed_pin + plan.expert_ram_bytes + plan.ple_host_ram_bytes +
+                plan.host_kv_budget_bytes + plan.runtime_pin_overhead_bytes;
+            SEPPIA_TEST_CHECK(total_pinned <= pin_cap);
+            const auto j = nlohmann::json::parse(gpu::format_plan(plan, true));
+            SEPPIA_TEST_EQ(j.at("runtime_pin_overhead_bytes").get<std::size_t>(),
+                           plan.runtime_pin_overhead_bytes);
+        }
+    }
+
+    {
+        gpu::ModelFootprint fp = make_dense_footprint();
+        fp.supports_tier_parking = false;
+        const std::array<gpu::DeviceSnapshot, 1> devs{make_dev(0, 24, 22, false, false, true)};
+        const gpu::HostSnapshot host = make_host(64, 48, false);
+        gpu::PlanRequest req{};
+        req.kv_format = kv::Format::fp8;
+        req.ctx = gpu::CtxLimit{gpu::CtxMode::fixed, 8192};
+        const auto plan = gpu::plan_memory(devs, host, fp, req);
+        SEPPIA_TEST_CHECK(plan.is_feasible);
+        SEPPIA_TEST_EQ(plan.host_kv_budget_bytes, std::size_t{0});
+    }
+
+    {
+        SEPPIA_TEST_EQ(vram::usable_above_floor_uma(20 * k_gib, 18 * k_gib, true, 6 * k_gib, false,
+                                                    1 * k_gib),
+                       18 * k_gib - 1 * k_gib);
+        SEPPIA_TEST_EQ(vram::usable_above_floor_uma(20 * k_gib, 18 * k_gib, true, 6 * k_gib, true,
+                                                    2 * k_gib),
+                       4 * k_gib);
+        SEPPIA_TEST_EQ(vram::usable_above_floor_uma(20 * k_gib, 18 * k_gib, true, 1 * k_gib, true,
+                                                    2 * k_gib),
+                       std::size_t{0});
+    }
+
+    {
+        test::TempDir tmp("seppia_r2_seal2_probe");
+        const std::vector<std::byte> dummy_embed(16 * 16 * 2, std::byte{0});
+        const safetensors::WriteTensor wt{"model.embed_tokens.weight", weights::Storage::bf16,
+                                          {16, 16}, dummy_embed};
+        safetensors::write_file(tmp.child("model.safetensors"), std::span(&wt, 1));
+
+        ModelConfig ink_cfg{};
+        ink_cfg.hidden = 1536;
+        ink_cfg.num_layers = 12;
+        ink_cfg.q_heads = 8;
+        ink_cfg.kv_heads = 2;
+        ink_cfg.head_dim = 256;
+        ink_cfg.vocab_size = 65536;
+
+        models::DetectedModel det{};
+        det.family = models::ArchFamily::inkling2;
+        det.config = ink_cfg;
+        models::FootprintProbeInput in{};
+        in.model_path = tmp.path();
+        in.config = ink_cfg;
+        in.profile = gpu::pick(make_dev(0, 24, 22).facts, gpu::Preset::auto_pick, {}, ink_cfg);
+        in.profile.precision.kv = kv::Format::fp8;
+        const gpu::ModelFootprint fp_fp8 = models::probe_footprint(det, in);
+        in.profile.precision.kv = kv::Format::seal2;
+        const gpu::ModelFootprint fp_s2 = models::probe_footprint(det, in);
+        SEPPIA_TEST_CHECK(fp_s2.kv_by_format[static_cast<std::size_t>(kv::Format::seal2)].bytes_per_page >
+                          0);
+        SEPPIA_TEST_CHECK(fp_s2.bytes_per_slot_state > fp_fp8.bytes_per_slot_state);
+        SEPPIA_TEST_CHECK(fp_s2.bytes_per_checkpoint > fp_fp8.bytes_per_checkpoint);
+    }
+
+    {
+        bool saw_deepseek = false;
+        for (const models::Family& fam : models::families()) {
+            if (fam.id == models::ArchFamily::deepseek) {
+                saw_deepseek = true;
+                SEPPIA_TEST_CHECK(!fam.caps.supports_tier_parking);
+            } else {
+                SEPPIA_TEST_CHECK(fam.caps.supports_tier_parking);
+            }
+        }
+        SEPPIA_TEST_CHECK(saw_deepseek);
+    }
+
+    {
+        const auto noop = models::plan_vision_vram_reclaim(600 * k_mib, 500 * k_mib, 64 * k_mib,
+                                                           true, true, 128 * k_mib);
+        SEPPIA_TEST_EQ(noop.deficit_bytes, std::size_t{0});
+        SEPPIA_TEST_CHECK(!noop.should_clear_reservoir);
+        SEPPIA_TEST_CHECK(!noop.should_release_scratch);
+        SEPPIA_TEST_CHECK(!noop.should_borrow_spill);
+
+        const auto res_only = models::plan_vision_vram_reclaim(
+            400 * k_mib, 500 * k_mib, 128 * k_mib, true, true, 128 * k_mib);
+        SEPPIA_TEST_EQ(res_only.deficit_bytes, 100 * k_mib);
+        SEPPIA_TEST_CHECK(res_only.should_clear_reservoir);
+        SEPPIA_TEST_CHECK(!res_only.should_release_scratch);
+        SEPPIA_TEST_CHECK(!res_only.should_borrow_spill);
+
+        const auto full = models::plan_vision_vram_reclaim(100 * k_mib, 500 * k_mib, 64 * k_mib,
+                                                           true, true, 128 * k_mib);
+        SEPPIA_TEST_EQ(full.deficit_bytes, 400 * k_mib);
+        SEPPIA_TEST_CHECK(full.should_clear_reservoir);
+        SEPPIA_TEST_CHECK(full.should_release_scratch);
+        SEPPIA_TEST_CHECK(full.should_borrow_spill);
+        SEPPIA_TEST_EQ(full.target_spill_lent_bytes, 128 * k_mib + 336 * k_mib);
+
+        const auto no_spill = models::plan_vision_vram_reclaim(100 * k_mib, 500 * k_mib, 0, true,
+                                                               false, 0);
+        SEPPIA_TEST_CHECK(!no_spill.should_clear_reservoir);
+        SEPPIA_TEST_CHECK(no_spill.should_release_scratch);
+        SEPPIA_TEST_CHECK(!no_spill.should_borrow_spill);
+
+        const auto rgb = std::make_shared<std::vector<uint8_t>>(64u * 64u * 3u, 0u);
+        const std::array<PromptImage, 2> imgs{
+            PromptImage{0, 64, 64, rgb},
+            PromptImage{16, 128, 128, rgb},
+        };
+        const std::size_t est = models::estimate_vision_encode_scratch_bytes(
+            imgs, 4096, image::GridSpec{.tile_px = 32},
+            [](int h, int w) -> std::size_t { return static_cast<std::size_t>(h) * w * 16u; });
+        SEPPIA_TEST_CHECK(est >= (32 * k_mib) + (128u * 128u * 16u));
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -3221,5 +3364,6 @@ int main() {
         test_v083_auto_vision_dynamic_explicit_batch_and_hybrid_floor();
         test_v083_1m_reject_hints_and_ckpt2_non_elastic_gate();
         test_v083_b1_tight_20g_elastic_reclaim_sweep();
+        test_wave_r2_pin_budget_conservation_uma_and_seal2_probe();
     });
 }

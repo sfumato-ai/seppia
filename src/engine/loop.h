@@ -52,7 +52,8 @@ struct LoopConfig {
     int prefill_chunk_tokens = 2048;
     int min_park_tokens = 256;
     int itl_target_ms = 0;
-    int idle_vmm_reclaim_ms = 60000;
+    int idle_vmm_reclaim_ms = 5000;
+    std::size_t vram_floor_bytes = 0;
     bool use_multi_slot_spec = true;
     tier::CacheIsolation cache_isolation = tier::CacheIsolation::global;
     draft::SpecPolicyConfig spec_policy{};
@@ -108,6 +109,7 @@ class Loop {
         std::array<int, 4> checkpoint_splits{0, 0, 0, 0};
         int checkpoint_split_count = 0;
         uint64_t tenant_ns = 0;
+        bool cache_parkable = true;
         int max_new_tokens = 0;
         Sampling sampling{};
         std::vector<int32_t> forced_owned;
@@ -257,7 +259,10 @@ class Loop {
     bool try_admit_idle_slot0(const std::shared_ptr<Request>& req,
                               std::vector<int32_t>& full_tokens);
     int sync_shrink_kv_pages(int desired_pages, bool park_before_evict = false,
-                             uint64_t protected_id = 0);
+                             uint64_t protected_id = 0, bool force_evict_unparked = false);
+    void reclaim_kv_for_vision_scratch(std::span<const PromptImage> chunk_imgs);
+    KvEvictPolicy ensure_kv_capacity(int need_pages, uint64_t protected_id = 0,
+                                     int ratio_floor_pages = 0);
     int effective_prefill_chunk_tokens() const noexcept;
     bool try_grow_kv_pages(int min_needed_pages, int preferred_pages);
     void maybe_reclaim_idle_vmm(bool force_now);
@@ -379,7 +384,8 @@ class Loop {
     int park_prefix_for_slot(int32_t slot_id, std::span<const int32_t> tokens,
                              std::span<const tier::ImageDigest> image_digests, uint64_t eff_tenant,
                              int highest_saved_split, int prompt_tokens, bool warmed_prefix,
-                             uint64_t protected_id = 0, bool skip_live_checkpoint = false);
+                             uint64_t protected_id = 0, bool skip_live_checkpoint = false,
+                             bool allow_active_state = true);
     void park_evicted_checkpoint(const KvEvictedCheckpoint& evicted);
     bool park_active_to_tier(const ActiveReq& ar, bool warmed_prefix);
     std::size_t run_force_park_on_worker();

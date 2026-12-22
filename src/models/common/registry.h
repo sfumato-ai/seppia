@@ -56,6 +56,7 @@ struct FamilyCaps {
     bool supports_peer_vram_experts = false;
     bool supports_ablation = false;
     bool supports_vision_resident = false;
+    bool supports_tier_parking = true;
     int max_verify_nodes = 16;
     int max_dflash2_cascade_passes = 1;
 };

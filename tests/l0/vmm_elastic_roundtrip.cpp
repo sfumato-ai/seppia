@@ -13,6 +13,7 @@
 #include "kernels/moe/cache.h"
 #include "kernels/rope/rope.h"
 #include "models/common/elastic_vmm.h"
+#include "models/common/vision_vram.h"
 #include "models/inkling2/internal.h"
 #include "seppia/kv.h"
 
@@ -1034,6 +1035,69 @@ void test_park_async_followed_by_overwrite_and_vmm_shrink(const GpuContext& ctx)
                 plan.total_bytes);
 }
 
+void test_vision_vram_guard_reclaim_order(const GpuContext& ctx) {
+    if (!cuda::vmm_supported()) return;
+    cuda::Heap donor;
+    donor.reserve(16 * k_mib);
+    const std::size_t gran = std::max<std::size_t>(donor.granularity_bytes(), 2 * k_mib);
+    donor.grow(4 * gran, gran);
+    cuda::VmmReservoir reservoir(16 * gran);
+    (void)cuda::vmm_shrink_elastic(donor, gran, ctx.stream.get(), &reservoir);
+    SEPPIA_TEST_EQ(reservoir.cached_bytes(), 3 * gran);
+
+    {
+        bool released_scratch = false;
+        models::VisionVramReclaimContext vctx{};
+        vctx.stream = ctx.stream.get();
+        vctx.reservoir = &reservoir;
+        vctx.release_prefill_scratch = [&] { released_scratch = true; };
+        vctx.query_free_vram_bytes = [&]() -> std::optional<std::size_t> { return 512 * k_mib; };
+        models::VisionVramGuard g = models::VisionVramGuard::acquire(vctx, 256 * k_mib);
+        SEPPIA_TEST_EQ(reservoir.cached_bytes(), 3 * gran);
+        SEPPIA_TEST_CHECK(!released_scratch);
+        SEPPIA_TEST_CHECK(!g.borrowed_spill());
+    }
+
+    {
+        int query_n = 0;
+        bool released_scratch = false;
+        models::VisionVramReclaimContext vctx{};
+        vctx.stream = ctx.stream.get();
+        vctx.reservoir = &reservoir;
+        vctx.release_prefill_scratch = [&] { released_scratch = true; };
+        vctx.query_free_vram_bytes = [&]() -> std::optional<std::size_t> {
+            return (query_n++ == 0) ? (128 * k_mib) : (300 * k_mib);
+        };
+        models::VisionVramGuard g = models::VisionVramGuard::acquire(vctx, 256 * k_mib);
+        SEPPIA_TEST_EQ(reservoir.cached_bytes(), std::size_t{0});
+        SEPPIA_TEST_CHECK(!released_scratch);
+        SEPPIA_TEST_CHECK(!g.borrowed_spill());
+    }
+
+    (void)cuda::vmm_shrink_elastic(donor, 0, ctx.stream.get(), &reservoir);
+    SEPPIA_TEST_EQ(reservoir.cached_bytes(), gran);
+    {
+        bool released_scratch = false;
+        cuda::Arena fake_prefill_scratch(4 * k_mib);
+        models::VisionVramReclaimContext vctx{};
+        vctx.stream = ctx.stream.get();
+        vctx.reservoir = &reservoir;
+        vctx.release_prefill_scratch = [&] {
+            released_scratch = true;
+            fake_prefill_scratch = cuda::Arena{};
+        };
+        vctx.query_free_vram_bytes = [&]() -> std::optional<std::size_t> {
+            return released_scratch ? (400 * k_mib) : (64 * k_mib);
+        };
+        models::VisionVramGuard g = models::VisionVramGuard::acquire(vctx, 256 * k_mib);
+        SEPPIA_TEST_EQ(reservoir.cached_bytes(), std::size_t{0});
+        SEPPIA_TEST_CHECK(released_scratch);
+        SEPPIA_TEST_EQ(fake_prefill_scratch.capacity_bytes(), std::size_t{0});
+        SEPPIA_TEST_CHECK(!g.borrowed_spill());
+    }
+    donor.release();
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1052,6 +1116,7 @@ int main(int argc, char** argv) {
         test_graph_capture_oom_unwind_raii(ctx, fast_mode);
         test_long_ctx_512k_1m_rope_and_kv_offset_overflow(ctx);
         test_park_async_followed_by_overwrite_and_vmm_shrink(ctx);
+        test_vision_vram_guard_reclaim_order(ctx);
         ctx.sync();
     });
 }

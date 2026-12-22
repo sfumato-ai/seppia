@@ -2235,8 +2235,10 @@ void test_sidecar_mtp_auto_discovery_and_off_reasons() {
 
     {
         test::TempDir tmp("seppia_issue498_no_sibling");
-        const auto model_gguf = tmp.child("NemoChonk-Nano.gguf");
-        const auto bogus_path = tmp.child("not-a-drafter.gguf");
+        const auto isolated = tmp.child("isolated");
+        std::filesystem::create_directories(isolated);
+        const auto model_gguf = isolated / "NemoChonk-Nano.gguf";
+        const auto bogus_path = isolated / "not-a-drafter.gguf";
         write_nemochonk_base_gguf(model_gguf);
         test::write_text_file(bogus_path, "invalid");
 

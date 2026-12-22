@@ -11,6 +11,7 @@
 #include "kernels/head/pruned_unembed.h"
 #include "models/common/graph.h"
 #include "models/common/hybrid.h"
+#include "models/common/vision_vram.h"
 #include "models/common/weight_layout.h"
 #include "nn/embedding.h"
 #include "nn/head.h"
@@ -1121,13 +1122,24 @@ PrefillResult Runtime::prefill(const PrefillRequest& req, draft::Drafter* drafte
         max_pages = bt != nullptr ? state_->max_pages_per_slot : 0;
     }
 
-    const int chunk_sz = prefill_chunk_cap();
-    ensure_prefill_scratch(std::min(n_tok, chunk_sz));
-
     std::vector<EncodedVisionImage> enc_imgs;
     if (!req.images.empty()) {
         SEPPIA_CHECK(vision_ != nullptr,
                      "muse_glimmer::prefill: image supplied but vision encoder is not loaded");
+        VisionVramReclaimContext vis_ctx{};
+        vis_ctx.stream = s;
+        vis_ctx.reservoir = &state_->kv_reservoir;
+        vis_ctx.release_prefill_scratch = [&]() {
+            state_->prefill_io_arena = cuda::Arena{};
+            state_->prefill_tok_dev = nullptr;
+            state_->prefill_emb_dev = nullptr;
+            state_->prefill_chunk_cap = 0;
+            state_->prefill_taps_arena = cuda::Arena{};
+            state_->dev_prefill_taps = nullptr;
+            state_->dev_prefill_taps_cap_rows = 0;
+        };
+        VisionVramGuard vis_guard =
+            VisionVramGuard::acquire(vis_ctx, vision_encode_scratch_bytes(req.images));
         enc_imgs.reserve(req.images.size());
         for (const PromptImage& img : req.images) {
             SEPPIA_CHECK(img.rgb != nullptr && !img.rgb->empty(),
@@ -1135,6 +1147,9 @@ PrefillResult Runtime::prefill(const PrefillRequest& req, draft::Drafter* drafte
             enc_imgs.push_back(vision_->encode(img.rgb->data(), img.height_px, img.width_px));
         }
     }
+
+    const int chunk_sz = prefill_chunk_cap();
+    ensure_prefill_scratch(std::min(n_tok, chunk_sz));
 
     const bool want_taps = req.record_taps && drafter != nullptr && num_taps_ > 0;
     const int total_prompt = req.total_seq_tokens > 0 ? req.total_seq_tokens : (req.start_pos + n_tok);

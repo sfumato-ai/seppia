@@ -1469,7 +1469,7 @@ void Qwen35Runtime::run_prefill_chunk(std::span<const int32_t> tokens,
                 cuda::sync_stage(state_->ev_prefill_embed_done);
                 state_->prefill_embed_in_flight = false;
             }
-            if (auto p = cuda::try_pin(want_b, cuda::k_default_pin_headroom_bytes);
+            if (auto p = cuda::try_pin(want_b);
                 p && p->is_pinned()) {
                 state_->prefill_embed_pinned = std::move(*p);
                 state_->prefill_embed_cap_bytes = state_->prefill_embed_pinned.bytes();

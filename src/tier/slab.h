@@ -44,6 +44,11 @@ class Slab {
     std::optional<SlabEvicted> evict_lru(uint64_t protected_id = 0);
     std::vector<SlabEvicted> clear();
 
+    bool pin(uint64_t id) noexcept;
+    void unpin(uint64_t id) noexcept;
+    uint32_t pin_count(uint64_t id) const noexcept;
+    bool has_pinned_slots() const noexcept;
+
     std::optional<PrefixMatch> find_prefix(std::span<const int32_t> prompt, int min_tokens,
                                            uint64_t tenant_ns = 0,
                                            std::span<const ImageDigest> images = {}) const;
@@ -62,11 +67,13 @@ class Slab {
         std::size_t offset_bytes = 0;
         std::size_t aligned_bytes = 0;
         uint64_t last_used_tick = 0;
+        uint32_t in_flight_pins = 0;
         std::shared_ptr<const Meta> meta;
     };
 
     std::size_t align_size(std::size_t bytes) const noexcept;
     std::optional<std::size_t> find_gap(std::size_t need_bytes) const;
+    bool can_fit_around_immobile(std::size_t need_bytes, uint64_t protected_id) const;
     SlabEvicted erase_at(std::size_t index, bool superseded);
 
     std::size_t budget_bytes_ = 0;
@@ -75,6 +82,51 @@ class Slab {
     uint64_t next_id_ = 1;
     uint64_t clock_ = 0;
     std::vector<Slot> slots_;
+};
+
+class SlabPinGuard {
+  public:
+    SlabPinGuard() noexcept = default;
+    SlabPinGuard(Slab& slab, uint64_t id) noexcept : slab_(&slab), id_(id) {
+        if (!slab_->pin(id_)) {
+            slab_ = nullptr;
+            id_ = 0;
+        }
+    }
+    ~SlabPinGuard() noexcept { reset(); }
+
+    SlabPinGuard(const SlabPinGuard&) = delete;
+    SlabPinGuard& operator=(const SlabPinGuard&) = delete;
+    SlabPinGuard(SlabPinGuard&& other) noexcept
+        : slab_(other.slab_), id_(other.id_) {
+        other.slab_ = nullptr;
+        other.id_ = 0;
+    }
+    SlabPinGuard& operator=(SlabPinGuard&& other) noexcept {
+        if (this != &other) {
+            reset();
+            slab_ = other.slab_;
+            id_ = other.id_;
+            other.slab_ = nullptr;
+            other.id_ = 0;
+        }
+        return *this;
+    }
+
+    explicit operator bool() const noexcept { return slab_ != nullptr; }
+    uint64_t id() const noexcept { return id_; }
+
+    void reset() noexcept {
+        if (slab_ != nullptr) {
+            slab_->unpin(id_);
+            slab_ = nullptr;
+            id_ = 0;
+        }
+    }
+
+  private:
+    Slab* slab_ = nullptr;
+    uint64_t id_ = 0;
 };
 
 }  // namespace seppia::tier

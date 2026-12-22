@@ -700,6 +700,8 @@ struct SpillMoe::Impl {
                 sim_m2[bi] = a2;
             }
 
+            if (est_freed == 0) return lent_bytes;
+
             bool any_change = false;
             for (std::size_t i = 0; i < layers.size(); ++i) {
                 if (next_live[i] < layers[i].live_slots) {

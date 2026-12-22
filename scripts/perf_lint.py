@@ -1617,7 +1617,7 @@ def scan_file(
             if not has_nearby(lines, idx, ("ram_available_bytes", "ram_total_bytes", "host_mem_info", "budget", "try_pin", "try_map"), 25):
                 out.append(Finding(rel, ln, "unbounded-pin", "Pinned/mapped host alloc without host-RAM budget check or cuda::try_pin()"))
         if is_pin and has_zero_headroom_pin(code):
-            out.append(Finding(rel, ln, "zero-headroom-pin", "PinnedHost/try_pin/try_map with 0 headroom (use cuda::k_default_pin_headroom_bytes)"))
+            out.append(Finding(rel, ln, "zero-headroom-pin", "PinnedHost/try_pin/try_map with 0 headroom (use os::host_pin_headroom_bytes())"))
         if not rel.startswith("src/core/os/") and WIN32_NARROW_IO_RE.search(code):
             out.append(Finding(rel, ln, "win32-narrow-fopen-or-rename", "use os::open_file_write() / os::atomic_replace() instead of raw fopen/fs::rename"))
         if is_hot and (m := OPT_DATA_MEMCPY_RE.search(code)):

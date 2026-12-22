@@ -2,6 +2,7 @@
 
 #include "core/cuda_check.h"
 #include "core/math.h"
+#include "core/os.h"
 #include "core/perf.h"
 
 #include <cuda_runtime.h>
@@ -121,8 +122,8 @@ struct ExecSlotSync {
 Uploader::Uploader(std::size_t bounce_bytes, int reader_threads)
     : bounce_bytes_(std::max(bounce_bytes, k_min_chunk_bytes)),
       threads_(std::clamp(reader_threads, 1, 32)) {
-    const unsigned hw = std::thread::hardware_concurrency();
-    if (hw > 0) threads_ = std::min(threads_, static_cast<int>(hw));
+    const int hw = os::effective_cpu_count();
+    if (hw > 0) threads_ = std::min(threads_, hw);
     if (threads_ <= 1) return;
     workers_.reserve(static_cast<std::size_t>(threads_ - 1));
     try {

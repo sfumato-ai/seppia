@@ -2,6 +2,7 @@
 
 #include "core/check.h"
 #include "core/cuda_check.h"
+#include "core/os.h"
 #include "models/common/logprob_math.h"
 
 #include <algorithm>
@@ -26,7 +27,7 @@ bool LogprobCapture::init(int vocab, int k, int rows, int stride, std::string* e
     const std::size_t ring_bytes =
         static_cast<std::size_t>(rows_) * static_cast<std::size_t>(stride_) * sizeof(float);
     std::optional<cuda::PinnedHost> pinned =
-        cuda::try_pin(ring_bytes, cuda::k_default_pin_headroom_bytes, error_out);
+        cuda::try_pin(ring_bytes, os::host_pin_headroom_bytes(), error_out);
     if (!pinned.has_value()) {
         if (error_out != nullptr && error_out->empty()) *error_out = "pinned ring allocation failed";
         return false;

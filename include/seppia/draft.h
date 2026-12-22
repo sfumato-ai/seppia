@@ -346,6 +346,7 @@ class Drafter {
     }
     virtual bool adopt_checkpoint(std::span<const int32_t> ctx_tokens, Stream stream) = 0;
 
+    virtual bool can_sleep_to_ram() const noexcept { return false; }
     virtual bool sleep_to_ram(std::size_t /*ram_floor_bytes*/) { return false; }
     virtual bool wake_from_ram() { return false; }
     virtual void clear_caches() {}

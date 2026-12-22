@@ -6,13 +6,16 @@
 #include "test_support.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cstddef>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
 #include <limits>
+#include <mutex>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -484,6 +487,71 @@ int main() {
         SEPPIA_TEST_EQ(disk->stats().disk->slots_used, 1);
         disk->clear(seppia::tier::TierMask::l3_disk);
         SEPPIA_TEST_EQ(disk->stats().disk->slots_used, 0);
+    }
+
+    {
+        std::mutex mu;
+        Slab pin_slab(1024, 256);
+        std::vector<uint64_t> ids;
+        for (int i = 0; i < 4; ++i) {
+            const auto slot = pin_slab.alloc(make_entry({100 + i, 200 + i}), 256);
+            SEPPIA_TEST_CHECK(slot.has_value());
+            ids.push_back(slot->id);
+        }
+        {
+            SlabPinGuard guard(pin_slab, ids[0]);
+            SEPPIA_TEST_CHECK(static_cast<bool>(guard));
+            SEPPIA_TEST_EQ(pin_slab.pin_count(ids[0]), uint32_t{1});
+            SEPPIA_TEST_CHECK(!pin_slab.free(ids[0]));
+            const auto cleared = pin_slab.clear();
+            SEPPIA_TEST_EQ(pin_slab.usage().slots_used, 1);
+            SEPPIA_TEST_CHECK(pin_slab.meta(ids[0]) != nullptr);
+            SEPPIA_TEST_EQ(cleared.size(), std::size_t{3});
+        }
+        SEPPIA_TEST_EQ(pin_slab.pin_count(ids[0]), uint32_t{0});
+        SEPPIA_TEST_CHECK(pin_slab.free(ids[0]));
+        SEPPIA_TEST_EQ(pin_slab.usage().slots_used, 0);
+
+        std::atomic<int> violations{0};
+        std::atomic<int> ready{0};
+        std::atomic<bool> go{false};
+        std::vector<std::thread> workers;
+        for (int t = 0; t < 4; ++t) {
+            workers.emplace_back([&, t] {
+                ready.fetch_add(1, std::memory_order_acq_rel);
+                while (!go.load(std::memory_order_acquire)) std::this_thread::yield();
+                for (int i = 0; i < 120; ++i) {
+                    if ((t & 1) == 0) {
+                        uint64_t pinned_id = 0;
+                        {
+                            std::lock_guard lk(mu);
+                            auto m = pin_slab.find_prefix(
+                                std::vector<int32_t>{10 + (i % 4), 20 + (i % 4), 30}, 2);
+                            if (m.has_value() && pin_slab.pin(m->id)) pinned_id = m->id;
+                        }
+                        if (pinned_id != 0) {
+                            std::this_thread::yield();
+                            std::lock_guard lk(mu);
+                            if (pin_slab.meta(pinned_id) == nullptr) {
+                                violations.fetch_add(1, std::memory_order_relaxed);
+                            }
+                            pin_slab.unpin(pinned_id);
+                        }
+                    } else {
+                        std::lock_guard lk(mu);
+                        const int k = i % 4;
+                        std::vector<SlabEvicted> ev;
+                        (void)pin_slab.alloc(make_entry({10 + k, 20 + k}), 256, &ev);
+                        if ((i % 19) == 0) (void)pin_slab.clear();
+                    }
+                }
+            });
+        }
+        while (ready.load(std::memory_order_acquire) < 4) std::this_thread::yield();
+        go.store(true, std::memory_order_release);
+        for (auto& w : workers) w.join();
+        SEPPIA_TEST_EQ(violations.load(std::memory_order_acquire), 0);
+        SEPPIA_TEST_CHECK(!pin_slab.has_pinned_slots());
     }
 
     });

@@ -3,8 +3,10 @@
 #include "test_support.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cerrno>
 #include <chrono>
+#include <csignal>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -21,6 +23,11 @@
 #include <thread>
 #include <utility>
 #include <vector>
+
+#ifndef _WIN32
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 
 #ifdef __linux__
 #include <linux/filter.h>
@@ -226,6 +233,11 @@ void test_mapped_file_direct_and_cached() {
     mf.read_cached(1024, cached_buf.data(), cached_buf.size());
     SEPPIA_TEST_CHECK(std::memcmp(cached_buf.data(), payload.data() + 1024, cached_buf.size()) ==
                       0);
+#ifndef _WIN32
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
+
 #ifdef __linux__
     if (os::host_mem_info().effective_available_bytes() > (std::size_t{8} << 30) + k_size) {
         SEPPIA_TEST_CHECK(mf.prefers_cached_read_cold());
@@ -334,6 +346,11 @@ void test_page_size_and_ram_budget() {
     SEPPIA_TEST_CHECK(info.commit_available_bytes > 0);
     SEPPIA_TEST_CHECK(info.effective_available_bytes() > 0 &&
                       info.effective_available_bytes() <= info.total_bytes);
+#ifndef _WIN32
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
+
 #ifdef __linux__
     SEPPIA_TEST_CHECK(info.commit_available_bytes <= info.total_bytes);
 #endif
@@ -535,6 +552,11 @@ void test_async_prefaulter_lifecycle() {
 #if defined(__linux__) || defined(__APPLE__)
     SEPPIA_TEST_EQ(mf.resident_bytes(), k_bytes);
 #endif
+#ifndef _WIN32
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
+
 #ifdef __linux__
     const std::size_t pg = os::page_size_bytes();
     const std::size_t half_plus_partial = (k_bytes / 2) + 128;
@@ -975,6 +997,189 @@ void test_iommu_gpu_detection() {
 #endif
 }
 
+void test_wave_r2_durability_inode_cgroups_win_numa_env_and_signals() {
+    namespace fs = std::filesystem;
+    constexpr std::size_t k_gib = std::size_t{1} << 30;
+    test::TempDir tmp("os_wave_r2");
+
+    {
+        const fs::path p = tmp.child("durable.bin");
+        const uint64_t before = os::detail::direct_writer_sync_count();
+        os::DirectWriter w(p, os::DirectWriter::k_align_bytes);
+        alignas(4096) std::array<std::byte, 4096> buf{};
+        buf.fill(std::byte{0x5A});
+        w.write_at(0, buf.data(), buf.size());
+        w.truncate_and_close(1234);
+        SEPPIA_TEST_CHECK(os::detail::direct_writer_sync_count() >= before + 1);
+        SEPPIA_TEST_EQ(fs::file_size(p), std::size_t{1234});
+        SEPPIA_TEST_THROWS(os::DirectWriter(p, os::DirectWriter::k_align_bytes), std::runtime_error);
+#ifndef _WIN32
+        struct stat st {};
+        SEPPIA_TEST_EQ(::stat(p.c_str(), &st), 0);
+        SEPPIA_TEST_EQ(static_cast<unsigned>(st.st_mode & 0777u), 0600u);
+
+        const fs::path target = tmp.child("symlink_target.bin");
+        test::write_text_file(target, "original");
+        const fs::path link = tmp.child("symlink_link.bin");
+        fs::create_symlink(target, link);
+        SEPPIA_TEST_CHECK(os::open_temp_file_exclusive(link) == nullptr);
+        SEPPIA_TEST_CHECK(os::open_file_write(link) == nullptr);
+        SEPPIA_TEST_THROWS(os::DirectWriter(link, os::DirectWriter::k_align_bytes),
+                           std::runtime_error);
+        SEPPIA_TEST_EQ(os::read_text(target), std::string("original"));
+
+        const fs::path priv_dir = tmp.child("priv_sub");
+        os::create_dir_private(priv_dir);
+        struct stat dst {};
+        SEPPIA_TEST_EQ(::stat(priv_dir.c_str(), &dst), 0);
+        SEPPIA_TEST_EQ(static_cast<unsigned>(dst.st_mode & 0777u), 0700u);
+#endif
+    }
+
+    {
+        const fs::path file_p = tmp.child("inode_replace.bin");
+        const fs::path repl_p = tmp.child("inode_replace_new.bin");
+        constexpr std::size_t k_sz = 16384;
+        std::vector<std::byte> bytes_a(k_sz, std::byte{0x11});
+        std::vector<std::byte> bytes_b(k_sz, std::byte{0x22});
+        {
+            std::ofstream f(file_p, std::ios::binary);
+            f.write(reinterpret_cast<const char*>(bytes_a.data()),
+                    static_cast<std::streamsize>(bytes_a.size()));
+        }
+        {
+            std::ofstream f(repl_p, std::ios::binary);
+            f.write(reinterpret_cast<const char*>(bytes_b.data()),
+                    static_cast<std::streamsize>(bytes_b.size()));
+        }
+        os::MappedFile mf(file_p);
+        os::atomic_replace(repl_p, file_p, false);
+
+        alignas(4096) std::array<std::byte, k_sz> direct_out{};
+        std::vector<std::byte> cached_out(k_sz, std::byte{0});
+        mf.read_direct(0, direct_out.data(), direct_out.size());
+        mf.read_cached(0, cached_out.data(), cached_out.size());
+        SEPPIA_TEST_CHECK(std::equal(direct_out.begin(), direct_out.end(), bytes_a.begin()));
+        SEPPIA_TEST_CHECK(std::equal(cached_out.begin(), cached_out.end(), bytes_a.begin()));
+    }
+
+    {
+        const fs::path cg = tmp.child("cg_v2_high");
+        const fs::path proc_cg = tmp.child("proc_v2_high");
+        test::write_text_file(proc_cg, "0::/job\n");
+        test::write_text_file(cg / "job" / "memory.max", std::to_string(16 * k_gib) + "\n");
+        test::write_text_file(cg / "job" / "memory.high", std::to_string(6 * k_gib) + "\n");
+        test::write_text_file(cg / "job" / "memory.current", std::to_string(2 * k_gib) + "\n");
+        const auto cap = os::detail::read_cgroup_mem(proc_cg, cg);
+        SEPPIA_TEST_EQ(cap.limit_bytes, 6 * k_gib);
+        SEPPIA_TEST_EQ(cap.available_bytes, 4 * k_gib);
+    }
+
+    {
+        const fs::path cg = tmp.child("cg_v1_cpuacct");
+        const fs::path proc_cg = tmp.child("proc_v1_cpuacct");
+        test::write_text_file(proc_cg, "3:cpu,cpuacct:/docker/abc\n");
+        test::write_text_file(cg / "cpu,cpuacct" / "docker" / "abc" / "cpu.cfs_quota_us",
+                              "400000\n");
+        test::write_text_file(cg / "cpu,cpuacct" / "docker" / "abc" / "cpu.cfs_period_us",
+                              "100000\n");
+        SEPPIA_TEST_EQ(os::detail::read_cgroup_cpu_quota(proc_cg, cg), 4);
+        SEPPIA_TEST_CHECK(os::effective_cpu_count() >= 1);
+    }
+
+    {
+        std::vector<os::detail::WinNumaNodeRecord> numa_nodes{
+            os::detail::WinNumaNodeRecord{0, {{0, ~uint64_t{0}}}},
+            os::detail::WinNumaNodeRecord{1, {{1, ~uint64_t{0}}}},
+        };
+        std::vector<os::detail::WinCacheRecord> l3_caches{
+            os::detail::WinCacheRecord{std::size_t{32} << 20, {{0, ~uint64_t{0}}}},
+            os::detail::WinCacheRecord{std::size_t{32} << 20, {{1, ~uint64_t{0}}}},
+        };
+        std::vector<os::detail::WinCoreRecord> cores;
+        for (uint16_t grp = 0; grp < 2; ++grp) {
+            for (int c = 0; c < 32; ++c) {
+                const uint64_t mask = uint64_t{3} << (c * 2);
+                cores.push_back(os::detail::WinCoreRecord{0, {{grp, mask}}});
+            }
+        }
+        const os::CpuTopology full =
+            os::detail::build_win_cpu_topology(numa_nodes, l3_caches, cores);
+        SEPPIA_TEST_EQ(full.logical_cpus, 128);
+        SEPPIA_TEST_EQ(full.physical_cores, 64);
+        SEPPIA_TEST_EQ(full.usable_physical_cores, 64);
+        SEPPIA_TEST_EQ(full.numa_node_count, 2);
+        SEPPIA_TEST_EQ(full.l3_groups.size(), std::size_t{2});
+        SEPPIA_TEST_EQ(full.l3_groups[0].numa_node, 0);
+        SEPPIA_TEST_EQ(full.l3_groups[1].numa_node, 1);
+        SEPPIA_TEST_CHECK(full.l3_groups[1].physical_cpu_ids.front() >= 64);
+
+        const std::array<os::detail::WinGroupMask, 1> only_g1{{{1, ~uint64_t{0}}}};
+        SEPPIA_TEST_CHECK(!os::detail::is_win_numa_node_allowed(0, numa_nodes, only_g1));
+        SEPPIA_TEST_CHECK(os::detail::is_win_numa_node_allowed(1, numa_nodes, only_g1));
+        const os::CpuTopology restricted =
+            os::detail::build_win_cpu_topology(numa_nodes, l3_caches, cores, only_g1);
+        SEPPIA_TEST_EQ(restricted.usable_physical_cores, 32);
+    }
+
+    {
+        const char* key = "SEPPIA_WAVE_R2_EMPTY_ENV_TEST";
+        os::unset_env(key);
+        SEPPIA_TEST_CHECK(!os::has_env(key));
+        os::set_env(key, "");
+        SEPPIA_TEST_CHECK(os::has_env(key));
+        SEPPIA_TEST_EQ(os::env_var(key), std::string{});
+        os::unset_env(key);
+        SEPPIA_TEST_CHECK(!os::has_env(key));
+    }
+
+    {
+        for (int iter = 0; iter < 8; ++iter) {
+            auto waiter = std::make_unique<os::SignalWaiter>();
+            std::atomic<bool> stop_poke{false};
+            std::thread poker([&] {
+                while (!stop_poke.load(std::memory_order_acquire)) {
+                    waiter->trigger();
+                    std::this_thread::yield();
+                }
+            });
+            SEPPIA_TEST_CHECK(waiter->wait(50));
+            stop_poke.store(true, std::memory_order_release);
+            poker.join();
+            waiter.reset();
+        }
+#ifndef _WIN32
+        struct sigaction sa{};
+        struct sigaction prev_usr1{};
+        sa.sa_handler = [](int) noexcept {};
+        sigemptyset(&sa.sa_mask);
+        sa.sa_flags = 0;
+        SEPPIA_TEST_EQ(::sigaction(SIGUSR1, &sa, &prev_usr1), 0);
+        {
+            os::SignalWaiter sw;
+            std::atomic<bool> done{false};
+            const pthread_t main_tid = ::pthread_self();
+            std::thread kicker([&] {
+                for (int i = 0; i < 6 && !done.load(std::memory_order_acquire); ++i) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                    (void)::pthread_kill(main_tid, SIGUSR1);
+                }
+            });
+            const auto t0 = std::chrono::steady_clock::now();
+            const bool signaled = sw.wait(60);
+            const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                        std::chrono::steady_clock::now() - t0)
+                                        .count();
+            done.store(true, std::memory_order_release);
+            kicker.join();
+            SEPPIA_TEST_CHECK(!signaled);
+            SEPPIA_TEST_CHECK(elapsed_ms >= 40 && elapsed_ms < 500);
+        }
+        (void)::sigaction(SIGUSR1, &prev_usr1, nullptr);
+#endif
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -998,5 +1203,6 @@ int main() {
         test_atomic_replace();
         test_readonly_file_and_library();
         test_async_prefaulter_lifecycle();
+        test_wave_r2_durability_inode_cgroups_win_numa_env_and_signals();
     });
 }

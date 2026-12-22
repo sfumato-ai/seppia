@@ -1,6 +1,7 @@
 #include "models/common/nvfp4_reorder.h"
 
 #include "core/convert.h"
+#include "core/os.h"
 #include "kernels/common/iq_grids.h"
 #include "kernels/common/quant_blocks.cuh"
 
@@ -464,7 +465,7 @@ void parallel_experts(int experts, Fn&& fn) {
         fn(0, experts);
         return;
     }
-    const int hw = static_cast<int>(std::thread::hardware_concurrency());
+    const int hw = os::effective_cpu_count();
     const int threads = std::clamp(hw > 0 ? hw : 4, 1, std::min(experts, 8));
     if (threads <= 1) {
         fn(0, experts);

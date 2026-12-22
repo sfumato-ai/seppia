@@ -1,0 +1,110 @@
+#include "models/common/vision_vram.h"
+
+#include "core/cuda_check.h"
+#include "core/vmm.h"
+#include "models/common/spill_moe.h"
+
+#include <cuda_runtime.h>
+
+#include <utility>
+
+namespace seppia::models {
+namespace {
+
+std::optional<std::size_t> query_free_vram(const VisionVramReclaimContext& ctx) noexcept {
+    if (ctx.query_free_vram_bytes) {
+        try {
+            return ctx.query_free_vram_bytes();
+        } catch (...) {
+            return std::nullopt;
+        }
+    }
+    std::size_t free_bytes = 0;
+    std::size_t total_bytes = 0;
+    if (cudaMemGetInfo(&free_bytes, &total_bytes) != cudaSuccess) {
+        (void)cudaGetLastError();
+        return std::nullopt;
+    }
+    return free_bytes;
+}
+
+}  // namespace
+
+VisionVramGuard::~VisionVramGuard() noexcept { release(); }
+
+VisionVramGuard::VisionVramGuard(VisionVramGuard&& other) noexcept
+    : spill_moe_(std::exchange(other.spill_moe_, nullptr)),
+      stream_(std::exchange(other.stream_, nullptr)),
+      prev_lent_bytes_(std::exchange(other.prev_lent_bytes_, 0)),
+      lent_bytes_(std::exchange(other.lent_bytes_, 0)),
+      armed_(std::exchange(other.armed_, false)) {}
+
+VisionVramGuard& VisionVramGuard::operator=(VisionVramGuard&& other) noexcept {
+    if (this == &other) return *this;
+    release();
+    spill_moe_ = std::exchange(other.spill_moe_, nullptr);
+    stream_ = std::exchange(other.stream_, nullptr);
+    prev_lent_bytes_ = std::exchange(other.prev_lent_bytes_, 0);
+    lent_bytes_ = std::exchange(other.lent_bytes_, 0);
+    armed_ = std::exchange(other.armed_, false);
+    return *this;
+}
+
+void VisionVramGuard::release() noexcept {
+    if (!armed_ || spill_moe_ == nullptr) return;
+    armed_ = false;
+    try {
+        (void)spill_moe_->set_kv_lend_bytes(prev_lent_bytes_, stream_);
+    } catch (...) {
+        (void)cudaGetLastError();
+    }
+    spill_moe_ = nullptr;
+    stream_ = nullptr;
+    prev_lent_bytes_ = 0;
+    lent_bytes_ = 0;
+}
+
+VisionVramGuard VisionVramGuard::acquire(const VisionVramReclaimContext& ctx,
+                                         std::size_t need_bytes) {
+    VisionVramGuard guard{};
+    if (need_bytes == 0) return guard;
+    auto free_now = query_free_vram(ctx);
+    if (!free_now.has_value() || *free_now >= need_bytes) return guard;
+
+    if (ctx.reservoir != nullptr && ctx.reservoir->cached_bytes() > 0) {
+        ctx.reservoir->clear();
+        free_now = query_free_vram(ctx);
+        if (!free_now.has_value() || *free_now >= need_bytes) return guard;
+    }
+
+    if (ctx.release_prefill_scratch) {
+        if (ctx.stream != nullptr) cuda::sync_setup(ctx.stream);
+        ctx.release_prefill_scratch();
+        free_now = query_free_vram(ctx);
+        if (!free_now.has_value() || *free_now >= need_bytes) return guard;
+    }
+
+    if (ctx.spill_moe != nullptr && !ctx.spill_moe->is_fallback_vmm() && *free_now < need_bytes) {
+        if (ctx.pending_spill_settle_rows != nullptr && *ctx.pending_spill_settle_rows > 0) {
+            ctx.spill_moe->settle_accepted(*ctx.pending_spill_settle_rows);
+            *ctx.pending_spill_settle_rows = 0;
+        }
+        const std::size_t deficit = need_bytes - *free_now;
+        const std::size_t prev_lent = ctx.spill_moe->lent_bytes();
+        const std::size_t target_lent = vram::sat_add(prev_lent, deficit);
+        const std::size_t actual_lent = ctx.spill_moe->set_kv_lend_bytes(target_lent, ctx.stream);
+        if (ctx.reservoir != nullptr && ctx.reservoir->cached_bytes() > 0) {
+            ctx.reservoir->clear();
+        }
+        if (actual_lent > prev_lent) {
+            guard.spill_moe_ = ctx.spill_moe;
+            guard.stream_ = ctx.stream;
+            guard.prev_lent_bytes_ = prev_lent;
+            guard.lent_bytes_ = actual_lent;
+            guard.armed_ = true;
+        }
+    }
+    return guard;
+}
+
+}  // namespace seppia::models

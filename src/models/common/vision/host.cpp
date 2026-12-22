@@ -4,6 +4,7 @@
 #include "core/check.h"
 #include "core/convert.h"
 #include "core/math.h"
+#include "core/os.h"
 #include "core/perf.h"
 #include "seppia/vram.h"
 
@@ -542,7 +543,7 @@ void pack_matrix(const checkpoint::Bundle& b, std::initializer_list<std::string_
 void run_parallel_load(int num_layers, const std::function<void(int)>& load_layer,
                        const std::function<void()>& load_epilogue) {
     const unsigned n_threads =
-        std::min<unsigned>(8u, std::max(1u, std::thread::hardware_concurrency()));
+        std::min<unsigned>(8u, static_cast<unsigned>(std::max(1, os::effective_cpu_count())));
     std::atomic<int> next_job{0};
     std::mutex err_mu;
     std::exception_ptr err_ptr;

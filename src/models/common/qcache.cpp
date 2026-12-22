@@ -352,7 +352,7 @@ bool save(const std::filesystem::path& file_path, uint64_t cache_key,
     };
 
     {
-        FileGuard out(os::open_file_write(tmp_path));
+        FileGuard out(os::open_temp_file_exclusive(tmp_path));
         if (out.get() == nullptr) {
             log::warn("qcache: unable to write " + os::path_utf8(file_path));
             return false;

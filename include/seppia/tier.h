@@ -56,6 +56,15 @@ constexpr std::optional<CacheIsolation> parse_cache_isolation(std::string_view t
     return lookup_value(k_cache_isolation_names, text);
 }
 
+struct TenantKey {
+    uint64_t ns = 0;
+    bool parkable = true;
+
+    constexpr bool operator==(const TenantKey&) const noexcept = default;
+};
+static_assert(std::is_trivially_copyable_v<TenantKey>);
+static_assert(!std::is_polymorphic_v<TenantKey>);
+
 constexpr uint64_t effective_tenant_ns(CacheIsolation mode, uint64_t tenant_ns) noexcept {
     return mode == CacheIsolation::off ? 0ULL : tenant_ns;
 }
@@ -206,9 +215,12 @@ class Store {
     }
 
     virtual bool restore_chunked(uint64_t id, std::size_t total_bytes,
-                                 const ChunkReader& read_chunk, Stream stream) {
+                                 const ChunkReader& read_chunk, Stream stream,
+                                 CancelToken cancel = {}) {
+        if (cancel.is_requested()) return false;
         std::vector<std::byte> blob(total_bytes);
         if (!restore_bytes(id, blob)) return false;
+        if (cancel.is_requested()) return false;
         return total_bytes == 0 || read_chunk(0, total_bytes, blob.data(), false, stream);
     }
 

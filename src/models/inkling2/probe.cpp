@@ -216,8 +216,32 @@ gpu::ModelFootprint probe_inkling2_footprint(const FootprintProbeInput& in) {
     gpu::ModelFootprint fp = probe_standard_footprint(eff, k_inkling2_schema);
     fp.supports_nvme_experts = false;
     fill_gqa_kv_footprints(cfg, fp, kv::Format::k8v4, true);
+
+    constexpr std::size_t k_align = 256;
+    const std::size_t ring_b =
+        static_cast<std::size_t>(k_sliding_visits) * k_window * k_kv_dim * sizeof(uint16_t);
+    const std::size_t pos_b = static_cast<std::size_t>(k_sliding_visits) * k_window * sizeof(int64_t);
+    const std::size_t conv_kv_b =
+        static_cast<std::size_t>(k_visits) * (k_conv_k - 1) * k_kv_dim * sizeof(float);
+    const std::size_t conv_h_b =
+        static_cast<std::size_t>(k_visits) * (k_conv_k - 1) * k_hidden * sizeof(float);
+    const kv::Format probe_kv_fmt = in.profile.precision.kv;
+    const std::size_t seal_b =
+        kv::is_sealed(probe_kv_fmt)
+            ? (math::align_up(static_cast<std::size_t>(k_full_visits) * kv::seal_sink_visit_bytes(cfg),
+                              k_align) *
+                   2u +
+               math::align_up(static_cast<std::size_t>(k_full_visits) * kv::seal_win_visit_bytes(cfg),
+                              k_align) *
+                   2u)
+            : std::size_t{0};
+    const std::size_t slot_state_bytes =
+        math::align_up(ring_b, k_align) * 2u + math::align_up(pos_b, k_align) +
+        math::align_up(conv_kv_b, k_align) * 2u + math::align_up(conv_h_b, k_align) * 2u + seal_b;
+
     fp.has_slot_checkpoints = true;
-    fp.bytes_per_checkpoint = std::size_t{32} << 20;
+    fp.bytes_per_slot_state = slot_state_bytes;
+    fp.bytes_per_checkpoint = slot_state_bytes;
     return fp;
 }
 

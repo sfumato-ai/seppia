@@ -5,6 +5,7 @@
 #include "core/check.h"
 #include "core/perf.h"
 #include "models/common/registry.h"
+#include "models/common/vision_vram.h"
 #include "models/inkling2/dspark.h"
 #include "models/inkling2/internal.h"
 #include "models/inkling2/kernels/draft/draft.h"
@@ -135,6 +136,15 @@ Inkling2Runtime::~Inkling2Runtime() {
 bool Inkling2Runtime::has_width(int m) const noexcept {
     const int slot = width_slot(m);
     return slot >= 0 && width_enabled_[static_cast<std::size_t>(slot)];
+}
+
+std::size_t Inkling2Runtime::vision_encode_scratch_bytes(
+    std::span<const PromptImage> images) const noexcept {
+    if (images.empty() || vision_ == nullptr) return 0;
+    return estimate_vision_encode_scratch_bytes(
+        images, k_hidden, vision_grid(), [&](int h, int w) {
+            return vision_->measure_encode_scratch_bytes(h, w);
+        });
 }
 
 draft::SharedWeights Inkling2Runtime::shared_drafter_weights() const noexcept {

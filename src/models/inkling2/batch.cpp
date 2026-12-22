@@ -5,6 +5,8 @@
 #include "core/cuda_check.h"
 #include "core/math.h"
 #include "core/perf.h"
+#include "seppia/memory_plan.h"
+#include "seppia/vram.h"
 #include "kernels/dense/dense.h"
 #include "models/common/weight_layout.h"
 
@@ -308,8 +310,61 @@ void Inkling2Runtime::init_batch_pool(const PoolConfig& cfg) {
 }
 
 int Inkling2Runtime::grow_kv_pages(int target_pages) {
-    const int clamped = std::clamp(target_pages, 1, std::max(1, state_->max_kv_pages));
-    const int target_tokens = std::min(cfg_.max_ctx_tokens, clamped * k_page_tokens);
+    const int cur_pages = std::max(1, state_->max_ctx_tokens / k_page_tokens);
+    const int clamped = std::clamp(target_pages, cur_pages, std::max(cur_pages, state_->max_kv_pages));
+    if (clamped <= cur_pages) {
+        state_->mapped_kv_pages = cur_pages;
+        return cur_pages;
+    }
+
+    const std::size_t avail_above_floor = vram::usable_bytes_above_floor(-1, cfg_.vram_floor_bytes);
+    const std::size_t grow_headroom = gpu::k_kv_grow_headroom_bytes;
+    const std::size_t cur_k = kv::k_bytes(state_->kv_format, cur_pages * k_page_tokens);
+    const std::size_t cur_v = kv::v_bytes(state_->kv_format, cur_pages * k_page_tokens);
+    const std::size_t cur_a = kv::aux_bytes(state_->kv_format, cur_pages * k_page_tokens);
+    const std::size_t gran =
+        state_->k_heaps[0].is_fallback() ? std::size_t{256}
+                                         : std::max<std::size_t>(state_->k_heaps[0].granularity_bytes(),
+                                                                 std::size_t{2} << 20);
+    auto delta_bytes_for = [&](int pages) noexcept -> std::size_t {
+        const int tok = std::min(cfg_.max_ctx_tokens, pages * k_page_tokens);
+        const std::size_t nk = kv::k_bytes(state_->kv_format, tok);
+        const std::size_t nv = kv::v_bytes(state_->kv_format, tok);
+        const std::size_t na = kv::aux_bytes(state_->kv_format, tok);
+        const std::size_t dk =
+            math::align_up(nk, gran) > math::align_up(cur_k, gran)
+                ? (math::align_up(nk, gran) - math::align_up(cur_k, gran))
+                : std::size_t{0};
+        const std::size_t dv =
+            math::align_up(nv, gran) > math::align_up(cur_v, gran)
+                ? (math::align_up(nv, gran) - math::align_up(cur_v, gran))
+                : std::size_t{0};
+        const std::size_t da =
+            (na > 0 && math::align_up(na, gran) > math::align_up(cur_a, gran))
+                ? (math::align_up(na, gran) - math::align_up(cur_a, gran))
+                : std::size_t{0};
+        return static_cast<std::size_t>(k_full_visits) * (dk + dv + da);
+    };
+
+    const std::size_t budget = vram::sat_sub(avail_above_floor, grow_headroom);
+    int fit_pages = cur_pages;
+    int lo = cur_pages;
+    int hi = clamped;
+    while (lo <= hi) {
+        const int mid = lo + (hi - lo) / 2;
+        if (delta_bytes_for(mid) <= budget) {
+            fit_pages = mid;
+            lo = mid + 1;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    if (fit_pages < clamped) {
+        perf::state().note("kv_grow_vram_floor_clamped",
+                           "inkling2: VMM KV grow clamped to VRAM floor headroom");
+    }
+
+    const int target_tokens = std::min(cfg_.max_ctx_tokens, fit_pages * k_page_tokens);
     if (target_tokens > state_->max_ctx_tokens) {
         const bool va_may_move = state_->k_heaps[0].is_fallback();
         if (va_may_move) invalidate_kv_graphs();

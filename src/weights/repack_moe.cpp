@@ -1,6 +1,7 @@
 #include "weights/repack_moe.h"
 
 #include "core/check.h"
+#include "core/os.h"
 #include "kernels/common/s8tc_moe_layout.h"
 
 #include <algorithm>
@@ -60,8 +61,8 @@ void repack_moe_s8tc_host_inplace(void* data, int experts, int rows, int cols,
 
 void repack_moe_s8tc_host_batch(std::span<const MoeS8tcHostJob> jobs) {
     if (jobs.empty()) return;
-    const std::size_t hw =
-        std::max<std::size_t>(1u, std::min<std::size_t>(8u, std::thread::hardware_concurrency()));
+    const std::size_t hw = static_cast<std::size_t>(
+        std::clamp(os::effective_cpu_count(), 1, 8));
     const std::size_t n_threads = std::min(jobs.size(), hw);
     if (n_threads <= 1u) {
         for (const MoeS8tcHostJob& j : jobs) {

@@ -347,22 +347,21 @@ void test_failed_warm_replacement_keeps_snapshot() {
     const auto replacement = make_blob(original.size(), 2);
     auto entry = make_entry({10, 20, 30});
     entry.warmed_prefix = true;
-    auto store = disk::open(tmp.path(), original.size(), fp);
-    const auto first = disk::put(*store, entry, original);
-    SEPPIA_TEST_CHECK(first.has_value());
-    const auto target = std::filesystem::directory_iterator(tmp.path())->path();
-    const auto probe = os::unique_temp_path(target).string();
-    const auto separator = probe.rfind('.');
-    const auto sequence = std::stoull(probe.substr(separator + 1));
-    const auto blocker = probe.substr(0, separator + 1) + std::to_string(sequence + 1);
-    SEPPIA_TEST_CHECK(std::filesystem::create_directory(blocker));
+    {
+        auto store = disk::open(tmp.path(), original.size(), fp);
+        const auto first = disk::put(*store, entry, original);
+        SEPPIA_TEST_CHECK(first.has_value());
+    }
 
-    SEPPIA_TEST_CHECK(!disk::put(*store, entry, replacement));
-    SEPPIA_TEST_EQ(store->stats().disk->used_bytes, original.size());
-    expect_blob(*store, *first, original);
+    auto failing =
+        disk::open(tmp.path(), original.size(), fp, disk::OpenOptions{.fail_open_temp = true});
+    const auto loaded = failing->find_prefix(entry.tokens, 1);
+    SEPPIA_TEST_CHECK(loaded.has_value());
+    SEPPIA_TEST_CHECK(!disk::put(*failing, entry, replacement));
+    SEPPIA_TEST_EQ(failing->stats().disk->used_bytes, original.size());
+    expect_blob(*failing, loaded->id, original);
 
-    std::filesystem::remove(blocker);
-    store.reset();
+    failing.reset();
     auto reopened = disk::open(tmp.path(), original.size(), fp);
     const auto hit = reopened->find_prefix(entry.tokens, 1);
     SEPPIA_TEST_CHECK(hit.has_value());
@@ -570,9 +569,7 @@ void test_direct_io_large_blob_image_isolation_and_dir_lock() {
         auto lk1 = os::DirLock::try_lock_exclusive(tmp.path());
         SEPPIA_TEST_CHECK(lk1.has_value() && lk1->is_locked());
         auto lk2 = os::DirLock::try_lock_exclusive(tmp.path());
-        if (!os::k_is_windows) {
-            SEPPIA_TEST_CHECK(!lk2.has_value());
-        }
+        SEPPIA_TEST_CHECK(!lk2.has_value());
         lk1->unlock();
         SEPPIA_TEST_CHECK(!lk1->is_locked());
     }
@@ -1016,6 +1013,94 @@ void test_layout_v5_rejects_stale_v4_and_preserves_shallow_prefix() {
     }
 }
 
+void test_wave_r2_multi_fingerprint_dir_budget_and_multiprocess_reinspect() {
+    {
+        test::TempDir tmp("disk_multi_fp");
+        Fingerprint fp_a = make_fp(0xABCD0001ULL);
+        fp_a.kv_format = kv::Format::fp8;
+        fp_a.kv_page_tokens = 16;
+        fp_a.recurrent_state_dtype = RecurrentStateDtype::fp32;
+
+        Fingerprint fp_b = fp_a;
+        fp_b.kv_format = kv::Format::seal2;
+
+        Fingerprint fp_c = fp_a;
+        fp_c.kv_page_tokens = 32;
+
+        Fingerprint fp_d = fp_a;
+        fp_d.recurrent_state_dtype = RecurrentStateDtype::bf16;
+
+        auto sa = disk::open(tmp.path(), std::size_t{4} << 20, fp_a);
+        auto sb = disk::open(tmp.path(), std::size_t{4} << 20, fp_b);
+        auto sc = disk::open(tmp.path(), std::size_t{4} << 20, fp_c);
+        auto sd = disk::open(tmp.path(), std::size_t{4} << 20, fp_d);
+
+        const auto e = make_entry({10, 20, 30, 40});
+        const auto ba = make_blob(256, 1);
+        const auto bb = make_blob(256, 2);
+        const auto bc = make_blob(256, 3);
+        const auto bd = make_blob(256, 4);
+
+        const auto ida = disk::put(*sa, e, ba);
+        const auto idb = disk::put(*sb, e, bb);
+        const auto idc = disk::put(*sc, e, bc);
+        const auto idd = disk::put(*sd, e, bd);
+        SEPPIA_TEST_CHECK(ida.has_value() && idb.has_value() && idc.has_value() && idd.has_value());
+        SEPPIA_TEST_EQ(count_kv_files(tmp.path()), std::size_t{4});
+        expect_blob(*sa, *ida, ba);
+        expect_blob(*sb, *idb, bb);
+        expect_blob(*sc, *idc, bc);
+        expect_blob(*sd, *idd, bd);
+    }
+
+    {
+        test::TempDir tmp("disk_dir_wide_budget");
+        Fingerprint fp_a = make_fp(0x11110001ULL);
+        Fingerprint fp_b = make_fp(0x22220002ULL);
+        const auto blob = make_blob(512, 7);
+
+        auto sa = disk::open(tmp.path(), 1024, fp_a);
+        SEPPIA_TEST_CHECK(disk::put(*sa, make_entry({1, 2, 3}), blob).has_value());
+        SEPPIA_TEST_CHECK(disk::put(*sa, make_entry({4, 5, 6}), blob).has_value());
+        SEPPIA_TEST_EQ(count_kv_files(tmp.path()), std::size_t{2});
+
+        auto sb = disk::open(tmp.path(), 1024, fp_b);
+        SEPPIA_TEST_CHECK(disk::put(*sb, make_entry({7, 8, 9}), blob).has_value());
+        SEPPIA_TEST_EQ(count_kv_files(tmp.path()), std::size_t{2});
+        SEPPIA_TEST_CHECK(disk::put(*sb, make_entry({10, 11, 12}), blob).has_value());
+        SEPPIA_TEST_EQ(count_kv_files(tmp.path()), std::size_t{2});
+    }
+
+    {
+        test::TempDir tmp("disk_mp_reinspect");
+        const auto fp = make_fp(0x33330003ULL);
+        const auto entry = make_entry({50, 60, 70});
+        const auto blob_v1 = make_blob(256, 10);
+        const auto blob_v2 = make_blob(256, 99);
+
+        auto proc1 = disk::open(tmp.path(), std::size_t{4} << 20, fp);
+        const auto id1 = disk::put(*proc1, entry, blob_v1);
+        SEPPIA_TEST_CHECK(id1.has_value());
+
+        auto proc2 = disk::open(tmp.path(), std::size_t{4} << 20, fp);
+        const auto id2 = disk::put(*proc2, entry, blob_v2);
+        SEPPIA_TEST_CHECK(id2.has_value());
+
+        std::vector<std::byte> out(blob_v1.size());
+        SEPPIA_TEST_CHECK(disk::get(*proc1, *id1, out));
+        SEPPIA_TEST_CHECK(out == blob_v2);
+        SEPPIA_TEST_EQ(count_kv_files(tmp.path()), std::size_t{1});
+
+        const auto blob_v3 = make_blob(512, 77);
+        SEPPIA_TEST_CHECK(disk::put(*proc2, entry, blob_v3).has_value());
+        SEPPIA_TEST_CHECK(!disk::get(*proc1, *id1, out));
+        SEPPIA_TEST_EQ(count_kv_files(tmp.path()), std::size_t{1});
+        const auto hit_v3 = proc2->find_prefix(entry.tokens, 1);
+        SEPPIA_TEST_CHECK(hit_v3.has_value());
+        expect_blob(*proc2, hit_v3->id, blob_v3);
+    }
+}
+
 }
 
 int main() {
@@ -1039,5 +1124,6 @@ int main() {
         test_meta_checksum_and_stale_v4_self_heal();
         test_seam4_enospc_atomic_direct_and_buffered_and_tsan();
         test_layout_v5_rejects_stale_v4_and_preserves_shallow_prefix();
+        test_wave_r2_multi_fingerprint_dir_budget_and_multiprocess_reinspect();
     });
 }

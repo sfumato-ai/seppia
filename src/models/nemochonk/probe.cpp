@@ -283,11 +283,21 @@ gpu::ModelFootprint probe_nemochonk_footprint(const FootprintProbeInput& in) {
         };
     }
 
-    fp.bytes_per_slot_state = gdp_state_bytes(arch.schedule.num_gdp, cfg.gdn_k_heads,
-                                              cfg.gdn_head_dim, arch.gdp_v_head_dim,
-                                              cfg.gdn_conv_k, arch.num_householder);
+    const kv::Format probe_kv_fmt =
+        is_supported_kv_format(in.profile.precision.kv) ? in.profile.precision.kv : default_kv;
+    constexpr std::size_t k_slot_align = 256;
+    const std::size_t seal_slot_bytes =
+        kv::is_sealed(probe_kv_fmt)
+            ? dsa_layers * 2u *
+                  (math::align_up(kv::seal_sink_visit_bytes(cfg), k_slot_align) +
+                   math::align_up(kv::seal_win_visit_bytes(cfg), k_slot_align))
+            : std::size_t{0};
+    const std::size_t gdp_bytes = gdp_state_bytes(arch.schedule.num_gdp, cfg.gdn_k_heads,
+                                                  cfg.gdn_head_dim, arch.gdp_v_head_dim,
+                                                  cfg.gdn_conv_k, arch.num_householder);
+    fp.bytes_per_slot_state = gdp_bytes + seal_slot_bytes;
     fp.has_slot_checkpoints = true;
-    fp.bytes_per_checkpoint = std::max<std::size_t>(std::size_t{64} << 20, fp.bytes_per_slot_state * 2u);
+    fp.bytes_per_checkpoint = fp.bytes_per_slot_state;
     fp.graph_overhead_bytes = std::max(fp.graph_overhead_bytes, k_graph_reserve_bytes);
     if (has_mtp && cfg.hidden > 0) {
         const std::size_t prefill_chunk =

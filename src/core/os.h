@@ -263,7 +263,9 @@ class AsyncPrefaulter {
 std::vector<std::byte> read_file(const std::filesystem::path& path);
 std::string read_text(const std::filesystem::path& path);
 
-std::FILE* open_file_write(const std::filesystem::path& path) noexcept;
+std::FILE* open_file_write(const std::filesystem::path& path, bool exclusive = false) noexcept;
+std::FILE* open_temp_file_exclusive(const std::filesystem::path& path) noexcept;
+void create_dir_private(const std::filesystem::path& dir);
 void sync_file(std::FILE* fp, const std::filesystem::path& path);
 
 FileHandle open_readonly(const std::filesystem::path& path);
@@ -357,6 +359,31 @@ std::size_t pagefile_growth_bytes(std::span<const Pagefile> files) noexcept;
 bool is_translating_iommu_type(std::string_view type) noexcept;
 bool sysfs_gpu_has_translating_iommu(const std::filesystem::path& sysfs_pci_root) noexcept;
 
+uint64_t direct_writer_sync_count() noexcept;
+
+int read_cgroup_cpu_quota(const std::filesystem::path& proc_cgroup_path,
+                          const std::filesystem::path& cgroup_root) noexcept;
+
+struct WinGroupMask {
+    uint16_t group = 0;
+    uint64_t mask = 0;
+};
+
+struct WinNumaNodeRecord {
+    int node_number = 0;
+    std::vector<WinGroupMask> group_masks;
+};
+
+struct WinCacheRecord {
+    std::size_t size_bytes = 0;
+    std::vector<WinGroupMask> group_masks;
+};
+
+struct WinCoreRecord {
+    uint8_t efficiency_class = 0;
+    std::vector<WinGroupMask> group_masks;
+};
+
 }  // namespace detail
 
 bool within_pin_limit(std::size_t bytes) noexcept;
@@ -420,10 +447,22 @@ struct CpuTopology {
 
 CpuFeatures probe_cpu_features() noexcept;
 CpuTopology probe_cpu_topology() noexcept;
+int effective_cpu_count() noexcept;
 int pci_device_numa_node(std::string_view pci_bus_id) noexcept;
 std::size_t numa_node_free_bytes(int numa_node) noexcept;
 bool is_numa_node_allowed(int numa_node) noexcept;
 bool pin_current_thread(std::span<const int> cpu_ids) noexcept;
+
+namespace detail {
+
+CpuTopology build_win_cpu_topology(std::span<const WinNumaNodeRecord> numa_nodes,
+                                   std::span<const WinCacheRecord> l3_caches,
+                                   std::span<const WinCoreRecord> cores,
+                                   std::span<const WinGroupMask> allowed_groups = {}) noexcept;
+bool is_win_numa_node_allowed(int numa_node, std::span<const WinNumaNodeRecord> numa_nodes,
+                              std::span<const WinGroupMask> process_groups) noexcept;
+
+}  // namespace detail
 
 inline void cpu_relax() noexcept {
 #if defined(__x86_64__) || defined(_M_X64)
@@ -467,6 +506,7 @@ bool enable_utf8_output() noexcept;
 std::filesystem::path home_dir();
 
 std::string env_var(const char* name);
+bool has_env(const char* name) noexcept;
 void set_env(const char* name, const char* value);
 void unset_env(const char* name);
 

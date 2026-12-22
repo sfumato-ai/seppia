@@ -1,6 +1,7 @@
 #include "serve/reactor.h"
 
 #include "core/log.h"
+#include "core/os.h"
 #include "core/parse.h"
 #include "text/pyjson.h"
 
@@ -606,8 +607,8 @@ struct AsyncServer::Impl {
         if (opts.max_connections < 1) opts.max_connections = 1;
         max_connections_limit.store(opts.max_connections, std::memory_order_release);
         if (opts.parse_threads <= 0) {
-            const unsigned int cores = std::max(1U, std::thread::hardware_concurrency());
-            opts.parse_threads = static_cast<int>(std::min<unsigned int>(8U, cores));
+            const int cores = std::max(1, os::effective_cpu_count());
+            opts.parse_threads = std::min(8, cores);
         }
         opts.reactor_shards = std::clamp(opts.reactor_shards, 1, k_max_reactor_shards);
     }

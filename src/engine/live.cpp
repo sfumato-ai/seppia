@@ -461,8 +461,12 @@ class LiveEngine final : public Engine {
         fp.edit_hash = runtime_->edit_plan().hash;
         fp.drafter_hash = drafter_ ? drafter_->fingerprint_hash() : 0;
         fp.kv_format = kv_format_;
+        fp.kv_page_tokens = static_cast<uint32_t>(bspec.page_tokens > 0 ? bspec.page_tokens : 16);
+        fp.recurrent_state_dtype = runtime_->recurrent_state_dtype();
         fingerprint_ = fp;
 
+        const models::Family* fam = models::find_family(detected.family);
+        const bool supports_tier_parking = (fam == nullptr || fam->caps.supports_tier_parking);
         const std::size_t full_snapshot_bytes =
             static_cast<std::size_t>(std::max(1, bspec.max_kv_pages)) * bspec.kv_page_bytes +
             bspec.checkpoint_bytes;
@@ -470,7 +474,8 @@ class LiveEngine final : public Engine {
         if (tier_settings.host_mode == tier::HostMode::auto_size) {
             tier_settings.planned_host_budget_bytes = plan.host_kv_budget_bytes;
         }
-        if (resolved.options.cache_isolation != tier::CacheIsolation::off) {
+        if (supports_tier_parking &&
+            resolved.options.cache_isolation != tier::CacheIsolation::off) {
             store_ = tier::make(tier_settings, fp, full_snapshot_bytes);
         }
 
@@ -482,6 +487,7 @@ class LiveEngine final : public Engine {
         loop_cfg.prefill_chunk_tokens = eff_prefill_chunk;
         loop_cfg.min_park_tokens = resolved.options.tier.min_park_tokens;
         loop_cfg.itl_target_ms = resolved.options.itl_target_ms;
+        loop_cfg.vram_floor_bytes = vram_floor;
         loop_cfg.use_multi_slot_spec = resolved.options.use_multi_slot_spec;
         loop_cfg.cache_isolation = resolved.options.cache_isolation;
 
@@ -809,20 +815,31 @@ class LiveEngine final : public Engine {
             std::lock_guard lock(stats_mu_);
             if (parked_) return true;
         }
-        CUDA_CHECK(cudaSetDevice(device_index_));
-        if (loop_) loop_->clear_caches();
-        if (aux_park_stream_.get() != nullptr) cuda::drain_teardown(aux_park_stream_.get());
-        park_read_pending_ = false;
-        if (runtime_) cuda::drain_teardown(runtime_->stream());
-        if (!runtime_ || !runtime_->sleep_to_ram(ram_floor_bytes)) {
+        if (!runtime_ || !runtime_->can_sleep_to_ram()) {
             perf::state().note("ram_park_unsupported",
                                "model runtime does not support VMM RAM parking");
+            return false;
+        }
+        if (drafter_ && !drafter_->can_sleep_to_ram()) {
+            perf::state().note("ram_park_unsupported",
+                               "drafter does not support VMM RAM parking");
+            return false;
+        }
+        CUDA_CHECK(cudaSetDevice(device_index_));
+        if (loop_ && store_) (void)loop_->force_park_to_disk();
+        if (loop_) loop_->clear_caches(tier::TierMask::l1_vram);
+        if (aux_park_stream_.get() != nullptr) cuda::drain_teardown(aux_park_stream_.get());
+        park_read_pending_ = false;
+        cuda::drain_teardown(runtime_->stream());
+        if (!runtime_->sleep_to_ram(ram_floor_bytes)) {
+            perf::state().note("ram_park_unsupported",
+                               "model runtime failed VMM RAM parking");
             return false;
         }
         if (drafter_ && !drafter_->sleep_to_ram(ram_floor_bytes)) {
             (void)runtime_->wake_from_ram();
             perf::state().note("ram_park_unsupported",
-                               "drafter does not support VMM RAM parking");
+                               "drafter failed VMM RAM parking");
             return false;
         }
         {

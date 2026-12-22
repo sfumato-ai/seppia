@@ -1016,6 +1016,10 @@ uint64_t compute_model_hash(const checkpoint::Bundle& bundle, const weights::Pol
     h = math::hash_combine(h, static_cast<uint64_t>(bundle.container()));
     h = math::hash_combine(h, static_cast<uint64_t>(bundle.size()));
     h = math::hash_combine(h, weights::hash(resolved));
+    try {
+        h = math::hash_combine(h, qcache::fingerprint(bundle.path(), extra_weights));
+    } catch (...) {
+    }
     for (const auto& pid : bundle.pack_ids()) {
         h = math::fnv1a64(pid.data(), pid.size(), h);
     }

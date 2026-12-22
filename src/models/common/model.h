@@ -183,6 +183,14 @@ class ModelRuntime {
     virtual image::GridSpec vision_grid() const noexcept { return image::GridSpec{}; }
     virtual bool supports_sliced_vision() const noexcept { return false; }
     virtual int vision_tile_px() const noexcept { return vision_grid().tile_px; }
+    virtual std::size_t vision_encode_scratch_bytes(
+        std::span<const PromptImage> images) const noexcept {
+        if (images.empty() || !has_vision()) return 0;
+        return std::size_t{256} << 20;
+    }
+    virtual tier::RecurrentStateDtype recurrent_state_dtype() const noexcept {
+        return tier::RecurrentStateDtype::fp32;
+    }
     virtual bool has_drafter() const noexcept = 0;
     virtual bool has_native_mtp() const noexcept { return false; }
     virtual bool pruned_unembed_active() const noexcept { return false; }
@@ -259,6 +267,9 @@ class ModelRuntime {
                               std::optional<SlotRef> /*state_slot*/, const void* /*src_dev*/,
                               std::size_t /*src_bytes*/, std::size_t /*byte_offset*/ = 0,
                               Stream /*aux_stream*/ = nullptr) {}
+    virtual std::vector<int32_t> pack_slot_metadata(SlotRef /*state_slot*/) const { return {}; }
+    virtual void unpack_slot_metadata(SlotRef /*state_slot*/,
+                                      std::span<const int32_t> /*metadata*/) {}
 
     virtual void set_inputs(std::span<const int32_t> tokens, int position) = 0;
     virtual const float* run_step(int m) = 0;
@@ -288,6 +299,7 @@ class ModelRuntime {
 
     virtual void copy_logits_to_host(const float* logits_dev, std::span<float> out_host) const = 0;
 
+    virtual bool can_sleep_to_ram() const noexcept { return false; }
     virtual bool sleep_to_ram(std::size_t /*ram_floor_bytes*/) { return false; }
     virtual bool wake_from_ram() { return false; }
     virtual void clear_caches() {}

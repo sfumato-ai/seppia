@@ -27,7 +27,26 @@ constexpr std::size_t k_gib = std::size_t{1} << 30;
 constexpr std::size_t k_vmm_gran_bytes = std::size_t{2} << 20;
 constexpr std::size_t k_spilled_vmm_plane_rounding_bytes = 2 * k_vmm_gran_bytes;
 constexpr std::size_t k_spilled_hybrid_min_floor_bytes = std::size_t{1536} * k_mib;
+constexpr std::size_t k_spill_moe_pin_overhead_bytes = std::size_t{64} * k_mib;
+constexpr std::size_t k_drafter_pin_overhead_bytes = std::size_t{16} * k_mib;
+constexpr std::size_t k_ple_ring_pin_overhead_bytes = std::size_t{32} * k_mib;
+constexpr std::size_t k_park_stage_pin_overhead_bytes = std::size_t{16} * k_mib;
 constexpr int k_min_ctx_tokens = 16;
+
+constexpr std::size_t compute_runtime_pin_overhead_bytes(const ModelFootprint& fp,
+                                                         const PlanRequest& req,
+                                                         bool has_spilled_or_elastic_moe,
+                                                         bool is_unified_memory) noexcept {
+    if (is_unified_memory) return 0;
+    std::size_t total = 0;
+    if (has_spilled_or_elastic_moe) total = vram::sat_add(total, k_spill_moe_pin_overhead_bytes);
+    if (req.has_drafter) total = vram::sat_add(total, k_drafter_pin_overhead_bytes);
+    if (fp.aux_mmap_bytes > 0) total = vram::sat_add(total, k_ple_ring_pin_overhead_bytes);
+    if (fp.supports_tier_parking && req.kv_host_mode != tier::HostMode::disabled) {
+        total = vram::sat_add(total, k_park_stage_pin_overhead_bytes);
+    }
+    return total;
+}
 constexpr int k_default_kv_floor_tokens = 2048;
 constexpr int k_default_max_startable_cap_tokens = 512000;
 
@@ -1260,8 +1279,12 @@ MemoryPlan plan_memory(std::span<const DeviceSnapshot> devices, const HostSnapsh
             const bool fits_res =
                 try_full_resident_moe(active_devices, res_budgets, avail_moe_with_embed, fp,
                                       probe_layers, probe_cards);
+            const std::size_t base_pin_oh =
+                compute_runtime_pin_overhead_bytes(fp, req, !fp.moe_layers.empty(),
+                                                   primary.is_unified_memory);
             const bool host_can_take_embed =
-                pin_cap >= vram::sat_add(fp.embed_bytes, fp.aux_pinned_ram_bytes);
+                vram::sat_sub(pin_cap, base_pin_oh) >=
+                vram::sat_add(fp.embed_bytes, fp.aux_pinned_ram_bytes);
             if (!fits_res && host_can_take_embed) plan.is_embed_host = true;
         }
     }
@@ -1363,9 +1386,14 @@ MemoryPlan plan_memory(std::span<const DeviceSnapshot> devices, const HostSnapsh
         plan.cards[c].device_id = active_devices[c].device_id;
     }
 
+    const std::size_t pre_runtime_pin_oh = compute_runtime_pin_overhead_bytes(
+        fp, req, !fp.moe_layers.empty(), primary.is_unified_memory);
     const std::size_t pre_fixed_host = vram::sat_add(
-        vram::sat_add(plan.is_embed_host ? fp.embed_bytes : 0, fp.aux_pinned_ram_bytes),
-        vram::sat_add(req.kv_host_mode == tier::HostMode::fixed_bytes ? req.kv_host_budget_bytes : 0,
+        vram::sat_add(pre_runtime_pin_oh,
+                      vram::sat_add(plan.is_embed_host ? fp.embed_bytes : 0, fp.aux_pinned_ram_bytes)),
+        vram::sat_add((fp.supports_tier_parking && req.kv_host_mode == tier::HostMode::fixed_bytes)
+                          ? req.kv_host_budget_bytes
+                          : 0,
                       (fp.aux_mmap_bytes > 0 && req.ple_io == PleIoPreference::ram)
                           ? fp.aux_mmap_bytes
                           : 0));
@@ -1720,17 +1748,28 @@ MemoryPlan plan_memory(std::span<const DeviceSnapshot> devices, const HostSnapsh
     const std::size_t kv_initial_mapped_bytes = kv_bytes_for_pages(kvf, plan.kv_initial_mapped_pages);
     plan.checkpoint_slots = fp.has_slot_checkpoints ? 1 : 0;
 
+    const bool any_elastic_full =
+        std::any_of(plan.expert_layers.begin(), plan.expert_layers.end(),
+                    [](const LayerExpertPlan& lp) noexcept { return lp.is_elastic; });
+    plan.runtime_pin_overhead_bytes = compute_runtime_pin_overhead_bytes(
+        fp, req, plan.has_spilled_experts || any_elastic_full, primary.is_unified_memory);
+    const std::size_t avail_pin_cap = vram::sat_sub(pin_cap, plan.runtime_pin_overhead_bytes);
+
     const std::size_t fixed_host_bytes =
         vram::sat_add(plan.is_embed_host ? fp.embed_bytes : 0, fp.aux_pinned_ram_bytes);
-    if (!primary.is_unified_memory && fixed_host_bytes > pin_cap) {
+    if (!primary.is_unified_memory && fixed_host_bytes > 0 && fixed_host_bytes > avail_pin_cap) {
         plan.reject_reason = "host pinned RAM needed for embeddings/aux (" +
-                             format_mib(fixed_host_bytes) + " MiB) exceeds safe host pin budget (" +
+                             format_mib(fixed_host_bytes) + " MiB + " +
+                             format_mib(plan.runtime_pin_overhead_bytes) +
+                             " MiB runtime overhead) exceeds safe host pin budget (" +
                              format_mib(pin_cap) + " MiB)";
         return plan;
     }
-    std::size_t rem_pin_cap = vram::sat_sub(pin_cap, fixed_host_bytes);
+    std::size_t rem_pin_cap = vram::sat_sub(avail_pin_cap, fixed_host_bytes);
 
-    if (req.kv_host_mode == tier::HostMode::fixed_bytes) {
+    if (!fp.supports_tier_parking) {
+        plan.host_kv_budget_bytes = 0;
+    } else if (req.kv_host_mode == tier::HostMode::fixed_bytes) {
         if (req.kv_host_budget_bytes > rem_pin_cap) {
             plan.reject_reason = "requested --kv-host-budget (" +
                                  format_mib(req.kv_host_budget_bytes) +
@@ -1767,9 +1806,6 @@ MemoryPlan plan_memory(std::span<const DeviceSnapshot> devices, const HostSnapsh
     std::size_t disjoint_need_bytes = 0;
     std::size_t nvme_deficit_bytes = 0;
     bool has_nvme_spill = false;
-    const bool any_elastic_full =
-        std::any_of(plan.expert_layers.begin(), plan.expert_layers.end(),
-                    [](const LayerExpertPlan& lp) noexcept { return lp.is_elastic; });
     for (std::size_t i = 0; i < fp.moe_layers.size(); ++i) {
         const LayerExpertFootprint& l = fp.moe_layers[i];
         LayerExpertPlan& lp = plan.expert_layers[i];
@@ -1884,7 +1920,10 @@ MemoryPlan plan_memory(std::span<const DeviceSnapshot> devices, const HostSnapsh
         }
     }
 
-    if (req.kv_host_mode == tier::HostMode::auto_size) {
+    if (!fp.supports_tier_parking) {
+        plan.host_kv_budget_bytes = 0;
+        plan.host_kv_disable_reason = "unsupported_model";
+    } else if (req.kv_host_mode == tier::HostMode::auto_size) {
         const std::size_t already_pinned_bytes = vram::sat_add(
             vram::sat_add(host.pinned_bytes, fixed_host_bytes),
             vram::sat_add(plan.expert_ram_bytes, plan.ple_host_ram_bytes));
@@ -2045,6 +2084,7 @@ std::string format_plan(const MemoryPlan& plan, bool as_json) {
         j["recommended_max_slots"] = plan.recommended_max_slots;
         j["host_kv_budget_bytes"] = plan.host_kv_budget_bytes;
         j["host_kv_disable_reason"] = plan.host_kv_disable_reason;
+        j["runtime_pin_overhead_bytes"] = plan.runtime_pin_overhead_bytes;
         j["resolved_spill_mode"] = name_of(plan.resolved_spill_mode);
         j["has_spilled_experts"] = plan.has_spilled_experts;
         j["spill_mode_fallback_reason"] = plan.spill_mode_fallback_reason;

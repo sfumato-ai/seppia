@@ -644,6 +644,7 @@ const Family& family() noexcept {
                 .supports_peer_vram_experts = false,
                 .supports_ablation = false,
                 .supports_vision_resident = true,
+                .supports_tier_parking = false,
                 .max_verify_nodes = 8,
             },
         .drafter_for_path = &drafter_for_path,

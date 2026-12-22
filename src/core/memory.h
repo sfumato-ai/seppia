@@ -12,8 +12,6 @@
 
 namespace seppia::cuda {
 
-inline constexpr std::size_t k_default_pin_headroom_bytes = std::size_t{512} << 20;
-
 bool has_driver() noexcept;
 
 class DeviceBuffer {
@@ -193,11 +191,9 @@ PinCheckResult check_pin_headroom_with_trim(std::size_t span_bytes, std::size_t 
 
 }  // namespace detail
 
-std::optional<PinnedHost> try_pin(std::size_t bytes,
-                                  std::size_t headroom_bytes = k_default_pin_headroom_bytes,
+std::optional<PinnedHost> try_pin(std::size_t bytes, std::size_t headroom_bytes = 0,
                                   std::string* error_out = nullptr,
                                   const char* perf_key = "host_pin_pageable");
-std::optional<MappedHost> try_map(std::size_t bytes,
-                                  std::size_t headroom_bytes = k_default_pin_headroom_bytes);
+std::optional<MappedHost> try_map(std::size_t bytes, std::size_t headroom_bytes = 0);
 
 }  // namespace seppia::cuda

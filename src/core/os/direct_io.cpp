@@ -356,6 +356,14 @@ struct DirectAio {
 
 namespace detail {
 
+namespace {
+std::atomic<uint64_t> g_direct_writer_sync_count{0};
+}  // namespace
+
+uint64_t direct_writer_sync_count() noexcept {
+    return g_direct_writer_sync_count.load(std::memory_order_acquire);
+}
+
 #ifdef _WIN32
 std::size_t read_overlapped(void* handle, const std::string& label, const char* tag,
                             std::size_t offset_bytes, void* dst, std::size_t req_bytes,
@@ -536,12 +544,12 @@ DirectWriter::DirectWriter(const fs::path& path, std::size_t preallocate_bytes) 
 #ifdef _WIN32
     HANDLE h = CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE,
                            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
-                           CREATE_ALWAYS, FILE_FLAG_NO_BUFFERING, nullptr);
+                           CREATE_NEW, FILE_FLAG_NO_BUFFERING, nullptr);
     const bool direct = (h != INVALID_HANDLE_VALUE);
     if (!direct && GetLastError() == ERROR_INVALID_PARAMETER) {
         h = CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE,
                         FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
-                        CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+                        CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
     }
     if (h == INVALID_HANDLE_VALUE) {
         throw std::runtime_error("DirectWriter: cannot create " + path_utf8(path) +
@@ -559,16 +567,17 @@ DirectWriter::DirectWriter(const fs::path& path, std::size_t preallocate_bytes) 
     is_direct_.store(direct, std::memory_order_release);
 #else
     int fd = -1;
+    const int base_flags = O_CREAT | O_EXCL | O_NOFOLLOW | O_RDWR | O_CLOEXEC;
 #ifdef __linux__
-    fd = ::open(path.c_str(), O_CREAT | O_RDWR | O_TRUNC | O_CLOEXEC | O_DIRECT, 0600);
+    fd = ::open(path.c_str(), base_flags | O_DIRECT, 0600);
     if (fd >= 0) {
         is_direct_.store(true, std::memory_order_release);
     } else if (errno == EINVAL || errno == EOPNOTSUPP) {
-        fd = ::open(path.c_str(), O_CREAT | O_RDWR | O_TRUNC | O_CLOEXEC, 0600);
+        fd = ::open(path.c_str(), base_flags, 0600);
         is_direct_.store(false, std::memory_order_release);
     }
 #else
-    fd = ::open(path.c_str(), O_CREAT | O_RDWR | O_TRUNC | O_CLOEXEC, 0600);
+    fd = ::open(path.c_str(), base_flags, 0600);
     is_direct_.store(false, std::memory_order_release);
 #endif
     if (fd < 0) {
@@ -625,12 +634,19 @@ void DirectWriter::truncate_and_close(std::size_t exact_bytes) {
     }
     LARGE_INTEGER li{};
     li.QuadPart = static_cast<LONGLONG>(exact_bytes);
-    const bool ok =
-        SetFilePointerEx(h, li, nullptr, FILE_BEGIN) != 0 && SetEndOfFile(h) != 0;
-    const DWORD err = ok ? ERROR_SUCCESS : GetLastError();
+    bool ok = SetFilePointerEx(h, li, nullptr, FILE_BEGIN) != 0 && SetEndOfFile(h) != 0;
+    DWORD err = ok ? ERROR_SUCCESS : GetLastError();
+    if (ok) {
+        if (FlushFileBuffers(h) == 0) {
+            ok = false;
+            err = GetLastError();
+        } else {
+            detail::g_direct_writer_sync_count.fetch_add(1, std::memory_order_release);
+        }
+    }
     (void)CloseHandle(h);
     if (!ok) {
-        throw std::runtime_error("DirectWriter::truncate_and_close: SetEndOfFile failed for " +
+        throw std::runtime_error("DirectWriter::truncate_and_close: finalize failed for " +
                                  path_utf8(path_) + " (win32 error " + std::to_string(err) + ")");
     }
 #else
@@ -638,11 +654,23 @@ void DirectWriter::truncate_and_close(std::size_t exact_bytes) {
     const int fd = fd_;
     fd_ = -1;
     is_direct_.store(false, std::memory_order_release);
-    const bool ok = (::ftruncate(fd, static_cast<off_t>(exact_bytes)) == 0);
-    const int err = ok ? 0 : errno;
+    bool ok = (::ftruncate(fd, static_cast<off_t>(exact_bytes)) == 0);
+    int err = ok ? 0 : errno;
+    if (ok) {
+        for (;;) {
+            if (::fsync(fd) == 0) {
+                detail::g_direct_writer_sync_count.fetch_add(1, std::memory_order_release);
+                break;
+            }
+            if (errno == EINTR) continue;
+            ok = false;
+            err = errno;
+            break;
+        }
+    }
     (void)::close(fd);
     if (!ok) {
-        throw std::runtime_error("DirectWriter::truncate_and_close: ftruncate failed for " +
+        throw std::runtime_error("DirectWriter::truncate_and_close: finalize failed for " +
                                  path_utf8(path_) + ": " +
                                  std::generic_category().message(err));
     }

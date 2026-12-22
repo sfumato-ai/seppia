@@ -100,8 +100,15 @@ bool Loop::park_snapshot_to_tier(tier::Entry entry, std::span<const int32_t> pag
                                              exact_hit->id);
             return true;
         }
+        if (bg_park_has_matching_prefix(entry.tokens, entry.image_digests, entry.tenant_ns,
+                                        exact_len, true)) {
+            return true;
+        }
     }
 
+    if (state_slot.has_value()) {
+        entry.runtime_metadata = runtime_.pack_slot_metadata(*state_slot);
+    }
     const bool use_bg_disk =
         !sync_disk && store_->kind() == tier::Kind::disk &&
         ops_.snapshot_pages_to_bytes != nullptr && bg_park_worker_.joinable();
@@ -146,7 +153,7 @@ int Loop::park_prefix_for_slot(int32_t slot_id, std::span<const int32_t> tokens,
                                std::span<const tier::ImageDigest> image_digests,
                                uint64_t eff_tenant, int highest_saved_split, int prompt_tokens,
                                bool warmed_prefix, uint64_t protected_id,
-                               bool skip_live_checkpoint) {
+                               bool skip_live_checkpoint, bool allow_active_state) {
     if (store_ == nullptr || cfg_.cache_isolation == tier::CacheIsolation::off) return 0;
     const int page_tokens = kv_pool_.config().page_tokens;
     const int align = std::max(page_tokens, kv_pool_.config().min_prefix_align_tokens);
@@ -213,7 +220,7 @@ int Loop::park_prefix_for_slot(int32_t slot_id, std::span<const int32_t> tokens,
                 kv_pool_.find_checkpoint_slot(tokens, image_digests, eff_tenant) >= 0) {
                 return kv_tokens;
             }
-            const int parked = try_park_at(kv_tokens, true);
+            const int parked = try_park_at(kv_tokens, allow_active_state);
             if (parked > 0) return parked;
         }
         if (skip_live_checkpoint) return 0;
@@ -242,15 +249,25 @@ int Loop::park_prefix_for_slot(int32_t slot_id, std::span<const int32_t> tokens,
 }
 
 bool Loop::park_active_to_tier(const ActiveReq& ar, bool warmed_prefix) {
+    if (!ar.req->cache_parkable) return false;
     const int raw_kv = (ar.is_prefilling || ar.req->committed_gen.empty())
                            ? ar.seq_tokens
                            : std::max(0, ar.seq_tokens - 1);
-    const int kv_tokens = std::clamp(raw_kv, 0, static_cast<int>(ar.all_tokens.size()));
+    const bool active_kv_valid = ar.kv_synced_tokens >= 0;
+    const bool parks_slot_state = batch_spec_.branch_mode == models::BranchMode::checkpointed;
+    if (!active_kv_valid && (!parks_slot_state || ar.highest_saved_split <= 0)) return false;
+    const int kv_tokens =
+        active_kv_valid
+            ? std::clamp(std::min(raw_kv, ar.kv_synced_tokens), 0,
+                         static_cast<int>(ar.all_tokens.size()))
+            : std::clamp(ar.highest_saved_split, 0, static_cast<int>(ar.all_tokens.size()));
+    const bool allow_active_state = active_kv_valid && kv_tokens == ar.kv_synced_tokens;
     const uint64_t eff_tenant = tier::effective_tenant_ns(cfg_.cache_isolation, ar.req->tenant_ns);
     return park_prefix_for_slot(
                ar.slot_id,
                std::span<const int32_t>(ar.all_tokens.data(), static_cast<std::size_t>(kv_tokens)),
-               ar.req->image_digests, eff_tenant, ar.highest_saved_split, 0, warmed_prefix) > 0;
+               ar.req->image_digests, eff_tenant, ar.highest_saved_split, 0, warmed_prefix, 0,
+               false, allow_active_state) > 0;
 }
 
 int Loop::park_idle_slot0_to_tier(uint64_t protected_id, bool skip_live_checkpoint) {
@@ -303,6 +320,20 @@ bool Loop::park_cached_branches_above(int page_limit, uint64_t protected_id) {
                                             true) ||
                 store_->find_prefix(br.tokens, near_floor, eff_tenant, br.image_digests)
                     .has_value()) {
+                parked_branches.push_back(&br);
+                continue;
+            }
+        } else {
+            const int exact_len = static_cast<int>(br.tokens.size());
+            if (bg_park_has_matching_prefix(br.tokens, br.image_digests, eff_tenant, exact_len,
+                                            true)) {
+                parked_branches.push_back(&br);
+                continue;
+            }
+            if (const auto hit =
+                    store_->find_prefix(br.tokens, exact_len, eff_tenant, br.image_digests);
+                hit.has_value()) {
+                (void)kv_pool_.attach_tier_entry(br.tokens, br.image_digests, eff_tenant, hit->id);
                 parked_branches.push_back(&br);
                 continue;
             }

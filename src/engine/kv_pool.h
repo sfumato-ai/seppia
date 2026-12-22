@@ -55,11 +55,23 @@ struct KvSealResult {
     int deduplicated_pages = 0;
 };
 
+enum class KvEvictPolicy : uint8_t {
+    none = 0,
+    unpinned = 1,
+    all = 2,
+};
+
+struct KvCowCopy {
+    int32_t old_page_id = -1;
+    int32_t new_page_id = -1;
+};
+
 struct KvCowResult {
     int32_t old_page_id = -1;
     int32_t new_page_id = -1;
     bool is_copied = false;
     bool is_ok = false;
+    std::vector<KvCowCopy> copies;
 };
 
 struct KvEvictedCheckpoint {
@@ -86,6 +98,7 @@ struct KvCheckpointResult {
     int32_t checkpoint_slot = -1;
     bool is_newly_attached = false;
     std::optional<KvEvictedCheckpoint> evicted;
+    std::vector<KvEvictedCheckpoint> extra_evicted;
     std::vector<int32_t> tail_src_pages;
     std::vector<int32_t> tail_dst_pages;
 };
@@ -120,6 +133,12 @@ struct KvPoolStats {
     uint64_t evictions = 0;
     uint64_t preemptions = 0;
     int active_pinned_checkpoint_pages = 0;
+
+    int evictable_unpinned_pages() const noexcept {
+        return cached_unpinned_pages > active_pinned_checkpoint_pages
+                   ? (cached_unpinned_pages - active_pinned_checkpoint_pages)
+                   : 0;
+    }
 };
 
 std::array<uint64_t, 4> sha256_bytes(std::span<const uint8_t> data) noexcept;
@@ -147,21 +166,22 @@ class KvPool {
 
     int32_t admit_slot(uint64_t request_id, const KvMatchResult& match, int initial_extra_pages,
                        uint64_t tenant_ns = 0, int32_t preferred_slot_id = -1,
-                       bool allow_active_pinned = false);
+                       KvEvictPolicy evict_policy = KvEvictPolicy::all);
 
     void rebind_slot_request(int32_t slot_id, uint64_t request_id);
 
     bool try_reserve_step(std::span<const KvStepReserveRequest> requests,
                           std::vector<KvStepAllocation>& out_allocs,
-                          bool allow_active_pinned = false);
+                          KvEvictPolicy evict_policy = KvEvictPolicy::all);
 
     bool reserve_slot_pages(int32_t slot_id, int32_t extra_pages,
                             std::vector<int32_t>& out_new_pages,
-                            bool allow_active_pinned = false);
+                            KvEvictPolicy evict_policy = KvEvictPolicy::all);
 
     void trim_tail_pages(int32_t slot_id, int32_t keep_pages);
 
-    KvCowResult cow_page(int32_t slot_id, int32_t logical_page_idx);
+    KvCowResult cow_page(int32_t slot_id, int32_t logical_page_idx,
+                         KvEvictPolicy evict_policy = KvEvictPolicy::all);
 
     KvSealResult seal_pages(int32_t slot_id, std::span<const int32_t> all_tokens,
                             std::span<const tier::ImageDigest> images = {},
@@ -170,7 +190,8 @@ class KvPool {
     KvCheckpointResult attach_checkpoint(int32_t slot_id, std::span<const int32_t> prefix_tokens,
                                          std::span<const tier::ImageDigest> images = {},
                                          bool is_intermediate = false,
-                                         bool pin_as_prompt_end = false);
+                                         bool pin_as_prompt_end = false,
+                                         KvEvictPolicy evict_policy = KvEvictPolicy::all);
 
     void discard_checkpoint(int32_t checkpoint_slot);
 
@@ -188,6 +209,7 @@ class KvPool {
 
     void detach_tier_entry(uint64_t tier_store_id);
     void clear_tier_entries();
+    std::size_t tier_node_count() const;
 
     std::vector<KvCachedBranch> recent_unparked_branches(int min_tokens,
                                                          std::size_t max_branches = 8,
@@ -262,6 +284,7 @@ class KvPool {
         uint64_t tenant_ns = 0;
         uint64_t chain_hash = 0;
         uint64_t tier_store_id = 0;
+        bool is_alive = false;
         bool has_image = false;
         std::array<uint64_t, 4> image_digest{};
         std::vector<int32_t> tokens;
@@ -307,18 +330,23 @@ class KvPool {
                                     std::span<const tier::ImageDigest> actual) noexcept;
     void release_checkpoint_locked(RadixNode& node) noexcept;
     void release_seal_checkpoint_locked(int32_t ckpt_id);
-    void release_seal_checkpoints_for_node_locked(int32_t node_id);
+    void release_seal_checkpoints_for_node_locked(
+        int32_t node_id, std::vector<KvEvictedCheckpoint>* out_evicted = nullptr);
+    bool node_has_active_pinned_seal_checkpoint_locked(int32_t node_id) const noexcept;
     int32_t node_depth_tokens_locked(int32_t node_id) const noexcept;
     bool is_strict_ancestor_node_locked(int32_t ancestor_id, int32_t descendant_id) const noexcept;
     int32_t node_lca_depth_tokens_locked(int32_t a, int32_t b) const;
-    int evict_one_checkpoint_leaf_locked(int need_pages);
-    int evict_one_seal_checkpoint_locked(int32_t protected_ckpt, bool allow_active_pinned = false);
+    int evict_one_checkpoint_leaf_locked(int need_pages, bool skip_active_pinned);
+    int evict_one_seal_checkpoint_locked(int32_t protected_ckpt, bool skip_active_pinned,
+                                         std::vector<KvEvictedCheckpoint>* out_evicted = nullptr);
     KvCheckpointResult attach_seal_checkpoint_locked(int32_t slot_id,
                                                      std::span<const int32_t> prefix_tokens,
                                                      std::span<const tier::ImageDigest> images,
                                                      bool is_intermediate,
-                                                     bool pin_as_prompt_end);
+                                                     bool pin_as_prompt_end,
+                                                     KvEvictPolicy evict_policy);
     bool is_checkpoint_pinned_by_active_slot_locked(int32_t ckpt_slot) const noexcept;
+    int count_active_pinned_checkpoint_pages_locked() const;
     void clear_prompt_end_pin_locked(int32_t ckpt_slot) noexcept;
     int32_t split_node_locked(int32_t node_id, int32_t split_pages);
     void schedule_evict_if_eligible_locked(int32_t node_id);
@@ -328,9 +356,14 @@ class KvPool {
     int32_t pop_free_checkpoint_page_locked(int32_t ckpt_id);
     void push_free_page_locked(int32_t page_id);
     int evict_pages_locked(int need_pages, int32_t protected_ckpt = -1,
-                           bool allow_active_pinned = false);
-    void evict_leaf_node_locked(int32_t node_id);
-    void trim_leaf_tail_locked(int32_t node_id, int32_t trim_pages);
+                           KvEvictPolicy evict_policy = KvEvictPolicy::all,
+                           std::vector<KvEvictedCheckpoint>* out_evicted = nullptr);
+    void evict_leaf_node_locked(int32_t node_id,
+                                std::vector<KvEvictedCheckpoint>* out_evicted = nullptr);
+    void trim_leaf_tail_locked(int32_t node_id, int32_t trim_pages,
+                               std::vector<KvEvictedCheckpoint>* out_evicted = nullptr);
+    int32_t alloc_tier_node_locked();
+    void prune_tier_node_locked(int32_t node_id);
     void rebuild_free_heap_locked();
     int32_t find_or_split_node_at_prefix_locked(std::span<const int32_t> prefix_tokens,
                                                 std::span<const tier::ImageDigest> images,
@@ -375,6 +408,8 @@ class KvPool {
     std::vector<int32_t> checkpoint_owner_node_;
     std::vector<SealCheckpoint> seal_checkpoints_;
     std::vector<TierNode> tier_nodes_;
+    std::vector<int32_t> free_tier_nodes_;
+    std::unordered_map<uint64_t, int32_t> tier_store_index_;
 };
 
 }  // namespace seppia

@@ -13,6 +13,7 @@
 #include "kernels/moe/moe.h"
 #include "kernels/moe/nvfp4_decode.h"
 #include "kernels/norm/norm.h"
+#include "models/common/vision_vram.h"
 #include "models/common/weight_layout.h"
 #include "nn/moe.h"
 #include "kernels/rope/rope.h"
@@ -3770,6 +3771,25 @@ PrefillResult Qwen4Runtime::prefill(const PrefillRequest& req, draft::Drafter* d
     if (has_images) {
         std::vector<MropeImageSpan> mrope_imgs;
         mrope_imgs.reserve(req.images.size());
+        std::vector<PromptImage> active_imgs;
+        for (const PromptImage& im : req.images) {
+            const int ny = math::ceil_div(im.height_px, vision_kernels::k_tile_px);
+            const int nx = math::ceil_div(im.width_px, vision_kernels::k_tile_px);
+            const int n_im = ny * nx;
+            if (im.token_pos + n_im > req.start_pos && im.token_pos < full_len) {
+                active_imgs.push_back(im);
+            }
+        }
+        VisionVramGuard vis_guard;
+        if (!active_imgs.empty() && vision_ != nullptr) {
+            VisionVramReclaimContext vis_ctx{};
+            vis_ctx.stream = stream_.get();
+            vis_ctx.reservoir = &state_->kv_reservoir;
+            vis_ctx.spill_moe = weights_->spill_moe.get();
+            vis_ctx.pending_spill_settle_rows = &state_->pending_spill_settle_rows;
+            vis_ctx.release_prefill_scratch = [&]() { state_->prefill_scratch = cuda::Arena{}; };
+            vis_guard = VisionVramGuard::acquire(vis_ctx, vision_encode_scratch_bytes(active_imgs));
+        }
         for (const PromptImage& im : req.images) {
             const int ny = math::ceil_div(im.height_px, vision_kernels::k_tile_px);
             const int nx = math::ceil_div(im.width_px, vision_kernels::k_tile_px);
@@ -3783,6 +3803,7 @@ PrefillResult Qwen4Runtime::prefill(const PrefillRequest& req, draft::Drafter* d
                      vision_->encode(im.rgb->data(), im.height_px, im.width_px)});
             }
         }
+        vis_guard.release();
         const int64_t prev_delta =
             state_->rope_pos_delta[static_cast<std::size_t>(slot_id)];
         mrope_pos = build_mrope_positions(req.start_pos, total, prev_delta, mrope_imgs);
@@ -3812,14 +3833,47 @@ PrefillResult Qwen4Runtime::prefill(const PrefillRequest& req, draft::Drafter* d
             weights_->spill_moe->settle_accepted(state_->pending_spill_settle_rows);
             state_->pending_spill_settle_rows = 0;
         }
-        spill_guard = weights_->spill_moe->begin_prefill(total, 0, stream_.get());
+        const int est_chunk = std::min(total, std::max(64, chunk_cap));
+        const std::size_t est_scratch = measure_prefill_scratch_bytes(est_chunk);
+        const std::size_t cur_scratch = state_->prefill_scratch.capacity_bytes();
+        const std::size_t need_extra =
+            est_scratch > cur_scratch ? (est_scratch - cur_scratch) : std::size_t{0};
+        const std::size_t stream_bytes_per_tok =
+            static_cast<std::size_t>(std::max(1, model_.hc_count)) *
+            static_cast<std::size_t>(model_.hidden) * sizeof(uint16_t);
+        spill_guard = weights_->spill_moe->begin_prefill(total, need_extra, stream_.get(),
+                                                         est_chunk, stream_bytes_per_tok);
         if (spill_guard.is_staged()) {
             state_->active_spill_prefill = &spill_guard;
             spill_bind.st = state_.get();
+            std::size_t free_now = 0;
+            std::size_t total_now = 0;
+            if (cudaMemGetInfo(&free_now, &total_now) == cudaSuccess) {
+                const std::size_t avail = free_now + state_->prefill_scratch.capacity_bytes();
+                constexpr std::size_t k_headroom = std::size_t{64} << 20;
+                const std::size_t budget = avail > k_headroom ? (avail - k_headroom) : 0;
+                while (eff_chunk_cap > 128 &&
+                       measure_prefill_scratch_bytes(std::min(total, eff_chunk_cap)) > budget) {
+                    eff_chunk_cap = std::max(128, eff_chunk_cap / 2);
+                }
+                if (eff_chunk_cap < state_->prefill_chunk_cap) {
+                    state_->prefill_chunk_cap = eff_chunk_cap;
+                }
+            } else {
+                (void)cudaGetLastError();
+            }
         } else {
             eff_chunk_cap = std::min(
                 chunk_cap, std::min(k_spill_tile_nt, 128 / std::max(1, model_.top_k)));
+            if (eff_chunk_cap < state_->prefill_chunk_cap) {
+                state_->prefill_chunk_cap = eff_chunk_cap;
+            }
         }
+    }
+    const std::size_t need_prefill_scratch =
+        std::max(measure_prefill_scratch_bytes(std::min(total, eff_chunk_cap)), std::size_t{4096});
+    if (state_->prefill_scratch.capacity_bytes() < need_prefill_scratch) {
+        state_->prefill_scratch.resize(need_prefill_scratch);
     }
     int prefetched_slot = -1;
     int prefetched_done = -1;
@@ -3859,7 +3913,7 @@ PrefillResult Qwen4Runtime::prefill(const PrefillRequest& req, draft::Drafter* d
         const auto prefetch_next_ple = [&]() {
             if (done + n >= total) return;
             const int next_done = done + n;
-            const int next_n = std::min(chunk_cap, total - next_done);
+            const int next_n = std::min(eff_chunk_cap, total - next_done);
             if (!wants_ple_async(*state_, *weights_, next_n)) return;
             const int next_slot = state_->ple_ring_slot;
             state_->ple_ring_slot ^= 1;

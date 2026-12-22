@@ -143,6 +143,7 @@ struct ModelFootprint {
     bool supports_cpu_miss_compute = false;
     bool supports_kv_grow = true;
     bool supports_embed_host = true;
+    bool supports_tier_parking = true;
     int max_position_embeddings = 0;
 };
 
@@ -250,6 +251,7 @@ struct MemoryPlan {
     int recommended_max_slots = 1;
     std::size_t host_kv_budget_bytes = 0;
     std::string host_kv_disable_reason;
+    std::size_t runtime_pin_overhead_bytes = 0;
     SpillMode resolved_spill_mode = SpillMode::gpu;
     bool has_spilled_experts = false;
     std::string spill_mode_fallback_reason;

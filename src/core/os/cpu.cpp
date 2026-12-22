@@ -113,7 +113,6 @@ CpuFeatures detect_cpu_features_uncached() noexcept {
 CpuFeatures detect_cpu_features_uncached() noexcept { return {}; }
 #endif
 
-#if defined(__linux__)
 namespace fs = std::filesystem;
 
 std::optional<int64_t> parse_i64_sv(std::string_view sv) noexcept {
@@ -148,6 +147,19 @@ std::optional<int> read_sysfs_int(const fs::path& path) noexcept {
     return static_cast<int>(*v);
 }
 
+bool cgroup_has_controller(std::string_view controllers, std::string_view wanted) noexcept {
+    for (std::size_t pos = 0; pos <= controllers.size();) {
+        const std::size_t next = controllers.find(',', pos);
+        const std::size_t len =
+            (next == std::string_view::npos) ? (controllers.size() - pos) : (next - pos);
+        if (controllers.substr(pos, len) == wanted) return true;
+        if (next == std::string_view::npos) break;
+        pos = next + 1;
+    }
+    return false;
+}
+
+#if defined(__linux__)
 std::set<int> parse_cpu_list(std::string_view text) noexcept {
     std::set<int> out;
     text = parse::trim_ascii(text);
@@ -173,86 +185,8 @@ std::set<int> parse_cpu_list(std::string_view text) noexcept {
     return out;
 }
 
-bool cgroup_has_controller(std::string_view controllers, std::string_view wanted) noexcept {
-    for (std::size_t pos = 0; pos <= controllers.size();) {
-        const std::size_t next = controllers.find(',', pos);
-        const std::size_t len =
-            (next == std::string_view::npos) ? (controllers.size() - pos) : (next - pos);
-        if (controllers.substr(pos, len) == wanted) return true;
-        if (next == std::string_view::npos) break;
-        pos = next + 1;
-    }
-    return false;
-}
-
 int read_cgroup_cpu_quota_linux() noexcept {
-    try {
-        std::ifstream proc_cg(fs::path("/proc/self/cgroup"));
-        if (!proc_cg) return 0;
-        std::string v2_rel;
-        std::string v1_rel;
-        for (std::string line; std::getline(proc_cg, line);) {
-            const std::size_t c1 = line.find(':');
-            if (c1 == std::string::npos) continue;
-            const std::size_t c2 = line.find(':', c1 + 1);
-            if (c2 == std::string::npos) continue;
-            const std::string_view controllers =
-                std::string_view(line).substr(c1 + 1, c2 - c1 - 1);
-            const std::string_view rel = parse::trim_ascii(std::string_view(line).substr(c2 + 1));
-            if (controllers.empty()) {
-                v2_rel = std::string(rel);
-            } else if (cgroup_has_controller(controllers, "cpu")) {
-                v1_rel = std::string(rel);
-            }
-        }
-
-        int best_quota = 0;
-        auto apply_quota = [&](int64_t quota, int64_t period) noexcept {
-            if (quota <= 0 || period <= 0) return;
-            const int capped = static_cast<int>(std::max<int64_t>(1, quota / period));
-            best_quota = (best_quota == 0) ? capped : std::min(best_quota, capped);
-        };
-
-        if (!v2_rel.empty()) {
-            const fs::path root("/sys/fs/cgroup");
-            std::string rel = v2_rel;
-            while (!rel.empty() && rel.front() == '/') rel.erase(rel.begin());
-            fs::path cur = rel.empty() ? root : (root / path_from_utf8(rel));
-            for (int depth = 0; depth < 64; ++depth) {
-                if (const auto line = read_first_line(cur / "cpu.max"); line.has_value()) {
-                    const std::string_view sv = parse::trim_ascii(*line);
-                    const std::size_t sp = sv.find_first_of(" \t");
-                    if (sp != std::string_view::npos) {
-                        const std::string_view q_tok = sv.substr(0, sp);
-                        const std::string_view p_tok = parse::trim_ascii(sv.substr(sp + 1));
-                        if (q_tok != "max") {
-                            const auto q = parse_i64_sv(q_tok);
-                            const auto p = parse_i64_sv(p_tok);
-                            if (q.has_value() && p.has_value()) apply_quota(*q, *p);
-                        }
-                    }
-                }
-                if (cur == root || !cur.has_parent_path()) break;
-                cur = cur.parent_path();
-            }
-        }
-        if (best_quota == 0 && !v1_rel.empty()) {
-            const fs::path root("/sys/fs/cgroup/cpu");
-            std::string rel = v1_rel;
-            while (!rel.empty() && rel.front() == '/') rel.erase(rel.begin());
-            fs::path cur = rel.empty() ? root : (root / path_from_utf8(rel));
-            for (int depth = 0; depth < 64; ++depth) {
-                const auto q = read_sysfs_int(cur / "cpu.cfs_quota_us");
-                const auto p = read_sysfs_int(cur / "cpu.cfs_period_us");
-                if (q.has_value() && p.has_value()) apply_quota(*q, *p);
-                if (cur == root || !cur.has_parent_path()) break;
-                cur = cur.parent_path();
-            }
-        }
-        return best_quota;
-    } catch (...) {
-        return 0;
-    }
+    return detail::read_cgroup_cpu_quota("/proc/self/cgroup", "/sys/fs/cgroup");
 }
 
 std::size_t parse_cache_size_bytes(std::string_view sv) noexcept {
@@ -462,11 +396,24 @@ CpuTopology probe_cpu_topology_linux() noexcept {
 #endif
 
 #if defined(_WIN32)
-int first_set_bit(KAFFINITY mask) noexcept {
-    for (int bit = 0; bit < 64; ++bit) {
-        if ((mask & (KAFFINITY{1} << bit)) != 0) return bit;
+std::vector<detail::WinGroupMask> query_win_process_groups() {
+    std::vector<detail::WinGroupMask> out;
+    USHORT count = 0;
+    (void)GetProcessGroupAffinity(GetCurrentProcess(), &count, nullptr);
+    if (count == 0) return out;
+    std::vector<USHORT> groups(count);
+    if (!GetProcessGroupAffinity(GetCurrentProcess(), &count, groups.data())) return out;
+    groups.resize(count);
+    DWORD_PTR proc_mask = 0;
+    DWORD_PTR sys_mask = 0;
+    const bool has_single_mask =
+        (groups.size() == 1 && GetProcessAffinityMask(GetCurrentProcess(), &proc_mask, &sys_mask) &&
+         proc_mask != 0);
+    for (USHORT g : groups) {
+        const uint64_t mask = has_single_mask ? static_cast<uint64_t>(proc_mask) : ~uint64_t{0};
+        out.push_back(detail::WinGroupMask{static_cast<uint16_t>(g), mask});
     }
-    return -1;
+    return out;
 }
 
 CpuTopology probe_cpu_topology_windows() noexcept {
@@ -475,7 +422,7 @@ CpuTopology probe_cpu_topology_windows() noexcept {
         DWORD len = 0;
         (void)GetLogicalProcessorInformationEx(RelationAll, nullptr, &len);
         if (len == 0) {
-            const int hw = std::max(1, static_cast<int>(std::thread::hardware_concurrency()));
+            const int hw = std::max(1, static_cast<int>(GetActiveProcessorCount(ALL_PROCESSOR_GROUPS)));
             topo.logical_cpus = hw;
             topo.physical_cores = hw;
             topo.usable_physical_cores = hw;
@@ -485,27 +432,16 @@ CpuTopology probe_cpu_topology_windows() noexcept {
         if (!GetLogicalProcessorInformationEx(
                 RelationAll, reinterpret_cast<PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(buf.data()),
                 &len)) {
-            const int hw = std::max(1, static_cast<int>(std::thread::hardware_concurrency()));
+            const int hw = std::max(1, static_cast<int>(GetActiveProcessorCount(ALL_PROCESSOR_GROUPS)));
             topo.logical_cpus = hw;
             topo.physical_cores = hw;
             topo.usable_physical_cores = hw;
             return topo;
         }
 
-        struct CoreRec {
-            int encoded_cpu = 0;
-            uint8_t efficiency_class = 0;
-            int numa_node = 0;
-            int logical_count = 1;
-        };
-        std::vector<CoreRec> core_recs;
-        std::map<int, int> cpu_to_numa;
-        std::set<int> numa_nodes;
-        struct WinL3Mask {
-            std::size_t size_bytes = 0;
-            std::set<int> members;
-        };
-        std::vector<WinL3Mask> l3_masks;
+        std::vector<detail::WinNumaNodeRecord> numa_recs;
+        std::vector<detail::WinCacheRecord> cache_recs;
+        std::vector<detail::WinCoreRecord> core_recs;
 
         std::size_t off = 0;
         while (off < len) {
@@ -513,107 +449,57 @@ CpuTopology probe_cpu_topology_windows() noexcept {
                 reinterpret_cast<const SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX*>(buf.data() + off);
             if (rec->Size == 0) break;
             if (rec->Relationship == RelationNumaNode) {
-                const int node = static_cast<int>(rec->NumaNode.NodeNumber);
-                numa_nodes.insert(node);
-                const int grp = static_cast<int>(rec->NumaNode.GroupMask.Group);
-                const KAFFINITY mask = rec->NumaNode.GroupMask.Mask;
-                for (int bit = 0; bit < 64; ++bit) {
-                    if ((mask & (KAFFINITY{1} << bit)) != 0) {
-                        cpu_to_numa[grp * 64 + bit] = node;
+                detail::WinNumaNodeRecord nr{};
+                nr.node_number = static_cast<int>(rec->NumaNode.NodeNumber);
+                const WORD gcount = rec->NumaNode.GroupCount > 0 ? rec->NumaNode.GroupCount : WORD{1};
+                if (gcount == 1) {
+                    nr.group_masks.push_back(detail::WinGroupMask{
+                        static_cast<uint16_t>(rec->NumaNode.GroupMask.Group),
+                        static_cast<uint64_t>(rec->NumaNode.GroupMask.Mask)});
+                } else {
+                    for (WORD gi = 0; gi < gcount; ++gi) {
+                        nr.group_masks.push_back(detail::WinGroupMask{
+                            static_cast<uint16_t>(rec->NumaNode.GroupMasks[gi].Group),
+                            static_cast<uint64_t>(rec->NumaNode.GroupMasks[gi].Mask)});
                     }
                 }
+                numa_recs.push_back(std::move(nr));
             } else if (rec->Relationship == RelationCache && rec->Cache.Level == 3) {
-                std::set<int> members;
-                const int grp = static_cast<int>(rec->Cache.GroupMask.Group);
-                const KAFFINITY mask = rec->Cache.GroupMask.Mask;
-                for (int bit = 0; bit < 64; ++bit) {
-                    if ((mask & (KAFFINITY{1} << bit)) != 0) members.insert(grp * 64 + bit);
+                detail::WinCacheRecord cr{};
+                cr.size_bytes = static_cast<std::size_t>(rec->Cache.CacheSize);
+                const WORD gcount = rec->Cache.GroupCount > 0 ? rec->Cache.GroupCount : WORD{1};
+                if (gcount == 1) {
+                    cr.group_masks.push_back(detail::WinGroupMask{
+                        static_cast<uint16_t>(rec->Cache.GroupMask.Group),
+                        static_cast<uint64_t>(rec->Cache.GroupMask.Mask)});
+                } else {
+                    for (WORD gi = 0; gi < gcount; ++gi) {
+                        cr.group_masks.push_back(detail::WinGroupMask{
+                            static_cast<uint16_t>(rec->Cache.GroupMasks[gi].Group),
+                            static_cast<uint64_t>(rec->Cache.GroupMasks[gi].Mask)});
+                    }
                 }
-                if (!members.empty()) {
-                    l3_masks.push_back(WinL3Mask{static_cast<std::size_t>(rec->Cache.CacheSize),
-                                                 std::move(members)});
-                }
+                cache_recs.push_back(std::move(cr));
             } else if (rec->Relationship == RelationProcessorCore &&
                        rec->Processor.GroupCount > 0) {
-                const GROUP_AFFINITY& ga = rec->Processor.GroupMask[0];
-                const int bit = first_set_bit(ga.Mask);
-                if (bit >= 0) {
-                    int bits = 0;
-                    for (int b = 0; b < 64; ++b) {
-                        if ((ga.Mask & (KAFFINITY{1} << b)) != 0) ++bits;
-                    }
-                    CoreRec cr{};
-                    cr.encoded_cpu = static_cast<int>(ga.Group) * 64 + bit;
-                    cr.efficiency_class = rec->Processor.EfficiencyClass;
-                    cr.logical_count = std::max(1, bits);
-                    core_recs.push_back(cr);
+                detail::WinCoreRecord cr{};
+                cr.efficiency_class = rec->Processor.EfficiencyClass;
+                for (WORD gi = 0; gi < rec->Processor.GroupCount; ++gi) {
+                    cr.group_masks.push_back(detail::WinGroupMask{
+                        static_cast<uint16_t>(rec->Processor.GroupMask[gi].Group),
+                        static_cast<uint64_t>(rec->Processor.GroupMask[gi].Mask)});
                 }
+                core_recs.push_back(std::move(cr));
             }
             off += rec->Size;
         }
-
-        if (core_recs.empty()) {
-            const int hw = std::max(1, static_cast<int>(std::thread::hardware_concurrency()));
+        const auto proc_groups = query_win_process_groups();
+        topo = detail::build_win_cpu_topology(numa_recs, cache_recs, core_recs, proc_groups);
+        if (topo.physical_cores <= 0) {
+            const int hw = std::max(1, static_cast<int>(GetActiveProcessorCount(ALL_PROCESSOR_GROUPS)));
             topo.logical_cpus = hw;
             topo.physical_cores = hw;
             topo.usable_physical_cores = hw;
-            return topo;
-        }
-
-        int logical_total = 0;
-        uint8_t min_eff = 255;
-        uint8_t max_eff = 0;
-        for (CoreRec& cr : core_recs) {
-            logical_total += cr.logical_count;
-            min_eff = std::min(min_eff, cr.efficiency_class);
-            max_eff = std::max(max_eff, cr.efficiency_class);
-            if (const auto it = cpu_to_numa.find(cr.encoded_cpu); it != cpu_to_numa.end()) {
-                cr.numa_node = it->second;
-            }
-        }
-        topo.logical_cpus = std::max(1, logical_total);
-        topo.physical_cores = static_cast<int>(core_recs.size());
-        topo.usable_physical_cores = topo.physical_cores;
-        topo.numa_node_count = std::max(1, static_cast<int>(numa_nodes.size()));
-        if (max_eff > min_eff) {
-            for (const CoreRec& cr : core_recs) {
-                if (cr.efficiency_class == max_eff) ++topo.perf_cores;
-                else ++topo.eff_cores;
-            }
-        }
-
-        if (!l3_masks.empty()) {
-            for (const WinL3Mask& entry : l3_masks) {
-                CpuL3Group out{};
-                out.l3_size_bytes = entry.size_bytes;
-                bool has_node = false;
-                for (const CoreRec& cr : core_recs) {
-                    if (entry.members.contains(cr.encoded_cpu)) {
-                        if (!has_node) {
-                            out.numa_node = cr.numa_node;
-                            has_node = true;
-                        }
-                        out.physical_cpu_ids.push_back(cr.encoded_cpu);
-                    }
-                }
-                if (!out.physical_cpu_ids.empty()) {
-                    std::sort(out.physical_cpu_ids.begin(), out.physical_cpu_ids.end());
-                    topo.l3_groups.push_back(std::move(out));
-                }
-            }
-        }
-        if (topo.l3_groups.empty()) {
-            std::map<int, CpuL3Group> by_node;
-            for (const CoreRec& cr : core_recs) {
-                CpuL3Group& g = by_node[cr.numa_node];
-                g.numa_node = cr.numa_node;
-                g.physical_cpu_ids.push_back(cr.encoded_cpu);
-            }
-            for (auto& [node, g] : by_node) {
-                (void)node;
-                std::sort(g.physical_cpu_ids.begin(), g.physical_cpu_ids.end());
-                topo.l3_groups.push_back(std::move(g));
-            }
         }
         return topo;
     } catch (...) {
@@ -623,6 +509,244 @@ CpuTopology probe_cpu_topology_windows() noexcept {
 #endif
 
 }  // namespace
+
+namespace detail {
+
+int read_cgroup_cpu_quota(const fs::path& proc_cgroup_path, const fs::path& cgroup_root) noexcept {
+    try {
+        std::ifstream proc_cg(proc_cgroup_path);
+        if (!proc_cg) return 0;
+        std::string v2_rel;
+        std::string v1_rel;
+        for (std::string line; std::getline(proc_cg, line);) {
+            const std::size_t c1 = line.find(':');
+            if (c1 == std::string::npos) continue;
+            const std::size_t c2 = line.find(':', c1 + 1);
+            if (c2 == std::string::npos) continue;
+            const std::string_view controllers =
+                std::string_view(line).substr(c1 + 1, c2 - c1 - 1);
+            const std::string_view rel = parse::trim_ascii(std::string_view(line).substr(c2 + 1));
+            if (controllers.empty()) {
+                v2_rel = std::string(rel);
+            } else if (cgroup_has_controller(controllers, "cpu")) {
+                v1_rel = std::string(rel);
+            }
+        }
+
+        int best_quota = 0;
+        auto apply_quota = [&](int64_t quota, int64_t period) noexcept {
+            if (quota <= 0 || period <= 0) return;
+            const int capped = static_cast<int>(std::max<int64_t>(1, quota / period));
+            best_quota = (best_quota == 0) ? capped : std::min(best_quota, capped);
+        };
+
+        if (!v2_rel.empty()) {
+            std::string rel = v2_rel;
+            while (!rel.empty() && rel.front() == '/') rel.erase(rel.begin());
+            fs::path cur = rel.empty() ? cgroup_root : (cgroup_root / path_from_utf8(rel));
+            for (int depth = 0; depth < 64; ++depth) {
+                if (const auto line = read_first_line(cur / "cpu.max"); line.has_value()) {
+                    const std::string_view sv = parse::trim_ascii(*line);
+                    const std::size_t sp = sv.find_first_of(" \t");
+                    if (sp != std::string_view::npos) {
+                        const std::string_view q_tok = sv.substr(0, sp);
+                        const std::string_view p_tok = parse::trim_ascii(sv.substr(sp + 1));
+                        if (q_tok != "max") {
+                            const auto q = parse_i64_sv(q_tok);
+                            const auto p = parse_i64_sv(p_tok);
+                            if (q.has_value() && p.has_value()) apply_quota(*q, *p);
+                        }
+                    }
+                }
+                if (cur == cgroup_root || !cur.has_parent_path()) break;
+                cur = cur.parent_path();
+            }
+        }
+        if (best_quota == 0 && !v1_rel.empty()) {
+            const std::array<fs::path, 4> roots = {
+                cgroup_root / "cpu",
+                cgroup_root / "cpu,cpuacct",
+                cgroup_root / "cpuacct,cpu",
+                cgroup_root,
+            };
+            std::string rel = v1_rel;
+            while (!rel.empty() && rel.front() == '/') rel.erase(rel.begin());
+            std::error_code ec;
+            for (const fs::path& root : roots) {
+                if (!fs::is_directory(root, ec) || ec) continue;
+                fs::path cur = rel.empty() ? root : (root / path_from_utf8(rel));
+                for (int depth = 0; depth < 64; ++depth) {
+                    const auto q = read_sysfs_int(cur / "cpu.cfs_quota_us");
+                    const auto p = read_sysfs_int(cur / "cpu.cfs_period_us");
+                    if (q.has_value() && p.has_value()) apply_quota(*q, *p);
+                    if (cur == root || !cur.has_parent_path()) break;
+                    cur = cur.parent_path();
+                }
+                if (best_quota > 0) break;
+            }
+        }
+        return best_quota;
+    } catch (...) {
+        return 0;
+    }
+}
+
+CpuTopology build_win_cpu_topology(std::span<const WinNumaNodeRecord> numa_nodes,
+                                   std::span<const WinCacheRecord> l3_caches,
+                                   std::span<const WinCoreRecord> cores,
+                                   std::span<const WinGroupMask> allowed_groups) noexcept {
+    CpuTopology topo{};
+    try {
+        auto is_allowed_cpu = [&](uint16_t group, int bit) noexcept {
+            if (allowed_groups.empty()) return true;
+            const uint64_t bit_mask = uint64_t{1} << bit;
+            for (const WinGroupMask& gm : allowed_groups) {
+                if (gm.group == group && (gm.mask & bit_mask) != 0) return true;
+            }
+            return false;
+        };
+
+        std::map<int, int> cpu_to_numa;
+        std::set<int> numa_set;
+        for (const WinNumaNodeRecord& nr : numa_nodes) {
+            numa_set.insert(nr.node_number);
+            for (const WinGroupMask& gm : nr.group_masks) {
+                for (int bit = 0; bit < 64; ++bit) {
+                    if ((gm.mask & (uint64_t{1} << bit)) != 0) {
+                        cpu_to_numa[static_cast<int>(gm.group) * 64 + bit] = nr.node_number;
+                    }
+                }
+            }
+        }
+
+        struct CoreSummary {
+            int encoded_cpu = -1;
+            int allowed_cpu = -1;
+            uint8_t efficiency_class = 0;
+            int numa_node = 0;
+            int logical_count = 0;
+        };
+        std::vector<CoreSummary> core_recs;
+        core_recs.reserve(cores.size());
+        for (const WinCoreRecord& cr : cores) {
+            CoreSummary cs{};
+            cs.efficiency_class = cr.efficiency_class;
+            for (const WinGroupMask& gm : cr.group_masks) {
+                for (int bit = 0; bit < 64; ++bit) {
+                    if ((gm.mask & (uint64_t{1} << bit)) == 0) continue;
+                    const int id = static_cast<int>(gm.group) * 64 + bit;
+                    if (cs.encoded_cpu < 0 || id < cs.encoded_cpu) cs.encoded_cpu = id;
+                    if (is_allowed_cpu(gm.group, bit) &&
+                        (cs.allowed_cpu < 0 || id < cs.allowed_cpu)) {
+                        cs.allowed_cpu = id;
+                    }
+                    ++cs.logical_count;
+                }
+            }
+            if (cs.encoded_cpu >= 0) {
+                if (const auto it = cpu_to_numa.find(cs.encoded_cpu); it != cpu_to_numa.end()) {
+                    cs.numa_node = it->second;
+                }
+                core_recs.push_back(cs);
+            }
+        }
+
+        if (core_recs.empty()) return topo;
+
+        int logical_total = 0;
+        int usable_cores = 0;
+        uint8_t min_eff = 255;
+        uint8_t max_eff = 0;
+        for (const CoreSummary& cs : core_recs) {
+            logical_total += std::max(1, cs.logical_count);
+            if (cs.allowed_cpu >= 0) ++usable_cores;
+            min_eff = std::min(min_eff, cs.efficiency_class);
+            max_eff = std::max(max_eff, cs.efficiency_class);
+        }
+        topo.logical_cpus = std::max(1, logical_total);
+        topo.physical_cores = static_cast<int>(core_recs.size());
+        topo.usable_physical_cores = std::max(1, usable_cores);
+        topo.numa_node_count = std::max(1, static_cast<int>(numa_set.size()));
+        if (max_eff > min_eff) {
+            for (const CoreSummary& cs : core_recs) {
+                if (cs.allowed_cpu < 0) continue;
+                if (cs.efficiency_class == max_eff) ++topo.perf_cores;
+                else ++topo.eff_cores;
+            }
+        }
+
+        for (const WinCacheRecord& cache : l3_caches) {
+            std::set<int> members;
+            for (const WinGroupMask& gm : cache.group_masks) {
+                for (int bit = 0; bit < 64; ++bit) {
+                    if ((gm.mask & (uint64_t{1} << bit)) != 0) {
+                        members.insert(static_cast<int>(gm.group) * 64 + bit);
+                    }
+                }
+            }
+            if (members.empty()) continue;
+            CpuL3Group out{};
+            out.l3_size_bytes = cache.size_bytes;
+            bool has_node = false;
+            for (const CoreSummary& cs : core_recs) {
+                const int chosen = cs.allowed_cpu >= 0 ? cs.allowed_cpu : -1;
+                if (chosen < 0) continue;
+                if (members.contains(chosen) || members.contains(cs.encoded_cpu)) {
+                    if (!has_node) {
+                        out.numa_node = cs.numa_node;
+                        has_node = true;
+                    }
+                    out.physical_cpu_ids.push_back(chosen);
+                }
+            }
+            if (!out.physical_cpu_ids.empty()) {
+                std::sort(out.physical_cpu_ids.begin(), out.physical_cpu_ids.end());
+                topo.l3_groups.push_back(std::move(out));
+            }
+        }
+        if (topo.l3_groups.empty()) {
+            std::map<int, CpuL3Group> by_node;
+            for (const CoreSummary& cs : core_recs) {
+                if (cs.allowed_cpu < 0) continue;
+                CpuL3Group& g = by_node[cs.numa_node];
+                g.numa_node = cs.numa_node;
+                g.physical_cpu_ids.push_back(cs.allowed_cpu);
+            }
+            for (auto& [node, g] : by_node) {
+                (void)node;
+                std::sort(g.physical_cpu_ids.begin(), g.physical_cpu_ids.end());
+                topo.l3_groups.push_back(std::move(g));
+            }
+        }
+        std::sort(topo.l3_groups.begin(), topo.l3_groups.end(),
+                  [](const CpuL3Group& a, const CpuL3Group& b) {
+                      if (a.numa_node != b.numa_node) return a.numa_node < b.numa_node;
+                      return a.physical_cpu_ids.front() < b.physical_cpu_ids.front();
+                  });
+        return topo;
+    } catch (...) {
+        return topo;
+    }
+}
+
+bool is_win_numa_node_allowed(int numa_node, std::span<const WinNumaNodeRecord> numa_nodes,
+                              std::span<const WinGroupMask> process_groups) noexcept {
+    if (numa_node < 0) return false;
+    for (const WinNumaNodeRecord& nr : numa_nodes) {
+        if (nr.node_number != numa_node) continue;
+        if (process_groups.empty()) return !nr.group_masks.empty();
+        for (const WinGroupMask& ngm : nr.group_masks) {
+            if (ngm.mask == 0) continue;
+            for (const WinGroupMask& pgm : process_groups) {
+                if (pgm.group == ngm.group && (pgm.mask & ngm.mask) != 0) return true;
+            }
+        }
+        return false;
+    }
+    return numa_node == 0 && !process_groups.empty();
+}
+
+}  // namespace detail
 
 CpuFeatures probe_cpu_features() noexcept {
     static const CpuFeatures cached = detect_cpu_features_uncached();
@@ -646,6 +770,27 @@ CpuTopology probe_cpu_topology() noexcept {
     for (int i = 0; i < hw; ++i) grp.physical_cpu_ids.push_back(i);
     topo.l3_groups.push_back(std::move(grp));
     return topo;
+#endif
+}
+
+int effective_cpu_count() noexcept {
+#if defined(__linux__)
+    int cpus = static_cast<int>(std::thread::hardware_concurrency());
+    cpu_set_t allowed{};
+    CPU_ZERO(&allowed);
+    if (::sched_getaffinity(0, sizeof(allowed), &allowed) == 0) {
+        const int aff = CPU_COUNT(&allowed);
+        if (aff > 0) cpus = aff;
+    }
+    const int quota = read_cgroup_cpu_quota_linux();
+    if (quota > 0) cpus = (cpus > 0) ? std::min(cpus, quota) : quota;
+    return std::max(1, cpus);
+#elif defined(_WIN32)
+    int cpus = static_cast<int>(GetActiveProcessorCount(ALL_PROCESSOR_GROUPS));
+    if (cpus <= 0) cpus = static_cast<int>(std::thread::hardware_concurrency());
+    return std::max(1, cpus);
+#else
+    return std::max(1, static_cast<int>(std::thread::hardware_concurrency()));
 #endif
 }
 
@@ -719,6 +864,22 @@ bool is_numa_node_allowed(int numa_node) noexcept {
             }
         }
         return numa_node == 0;
+    } catch (...) {
+        return numa_node == 0;
+    }
+#elif defined(_WIN32)
+    try {
+        GROUP_AFFINITY node_ga{};
+        if (!GetNumaNodeProcessorMaskEx(static_cast<USHORT>(numa_node), &node_ga) ||
+            node_ga.Mask == 0) {
+            return numa_node == 0;
+        }
+        detail::WinNumaNodeRecord nr{};
+        nr.node_number = numa_node;
+        nr.group_masks.push_back(detail::WinGroupMask{
+            static_cast<uint16_t>(node_ga.Group), static_cast<uint64_t>(node_ga.Mask)});
+        const auto proc_groups = query_win_process_groups();
+        return detail::is_win_numa_node_allowed(numa_node, std::span(&nr, 1), proc_groups);
     } catch (...) {
         return numa_node == 0;
     }

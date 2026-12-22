@@ -11,6 +11,7 @@
 #include "kernels/blas/blas.h"
 #include "kernels/dense/dense.h"
 #include "lora/lora.h"
+#include "models/common/qcache.h"
 #include "models/common/stage.h"
 #include "models/common/weight_layout.h"
 #include "models/muse_glimmer/names.h"
@@ -1153,6 +1154,7 @@ std::unique_ptr<Weights> Runtime::load_weights_impl() {
     h = hash_mix(h, static_cast<uint64_t>(w->arch.num_layers));
     h = hash_mix(h, static_cast<uint64_t>(w->arch.vocab_size));
     h = hash_mix(h, static_cast<uint64_t>(bundle.size()));
+    h = hash_mix(h, qcache::fingerprint(cfg_.model_path, cfg_.extra_weights));
     h = lora::hash_files(h, cfg_.loras);
     w->hash = h;
 

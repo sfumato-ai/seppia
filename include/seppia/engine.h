@@ -148,48 +148,6 @@ static_assert(!std::is_polymorphic_v<GridSpec>);
 
 namespace seppia {
 
-enum class CancelReason : uint8_t {
-    none = 0,
-    stop_sequence,
-    client_disconnect,
-    admin_cancel,
-    timeout,
-    shutdown,
-};
-
-inline constexpr auto k_cancel_reason_names =
-    std::to_array<std::pair<std::string_view, CancelReason>>({
-        {"none", CancelReason::none},
-        {"stop_sequence", CancelReason::stop_sequence},
-        {"client_disconnect", CancelReason::client_disconnect},
-        {"admin", CancelReason::admin_cancel},
-        {"timeout", CancelReason::timeout},
-        {"shutdown", CancelReason::shutdown},
-    });
-
-constexpr std::string_view name_of(CancelReason r) noexcept {
-    return lookup_name(k_cancel_reason_names, r);
-}
-
-struct CancelToken {
-    const std::atomic<uint8_t>* reason = nullptr;
-
-    bool is_requested() const noexcept {
-        return reason != nullptr && reason->load(std::memory_order_acquire) != 0;
-    }
-
-    CancelReason cancel_reason() const noexcept {
-        if (reason == nullptr) return CancelReason::none;
-        return static_cast<CancelReason>(reason->load(std::memory_order_acquire));
-    }
-
-    bool is_stop_sequence() const noexcept {
-        return cancel_reason() == CancelReason::stop_sequence;
-    }
-};
-
-static_assert(!std::is_polymorphic_v<CancelToken>);
-
 class TokenConstraint {
   public:
     virtual ~TokenConstraint() = default;
@@ -251,6 +209,11 @@ struct Prompt {
     std::array<int, 4> checkpoint_splits{0, 0, 0, 0};
     int checkpoint_split_count = 0;
     uint64_t tenant_ns = 0;
+    bool cache_parkable = true;
+
+    constexpr tier::TenantKey tenant_key() const noexcept {
+        return tier::TenantKey{tenant_ns, cache_parkable};
+    }
 };
 
 enum class ReuseMode : uint8_t {

@@ -241,9 +241,9 @@ VisionEncoder::VisionEncoder(const std::filesystem::path& path, const gpu::Facts
       weights_(load_vision_weights(
           path, fmt == gpu::VisionFormat::auto_pick ? gpu::VisionFormat::int8 : fmt)) {}
 
-cuda::DeviceBuffer VisionEncoder::encode(const uint8_t* rgb, int height_px, int width_px) {
-    SEPPIA_CHECK(rgb != nullptr && height_px > 0 && width_px > 0,
-                 "VisionEncoder::encode: invalid image");
+void VisionEncoder::emit_encode_pass(nn::Ctx& c, const uint8_t* rgb_src, int height_px,
+                                     int width_px, uint16_t* out_dev,
+                                     vision_host::LayerStreamer* streamer) const {
     const VisionWeights& w = weights_;
     const int rows = math::ceil_div(height_px, vk::k_tile_px);
     const int cols = math::ceil_div(width_px, vk::k_tile_px);
@@ -256,137 +256,150 @@ cuda::DeviceBuffer VisionEncoder::encode(const uint8_t* rgb, int height_px, int 
     const vh::StagePlan stage_plan =
         vh::plan_stage(w.prologue_bytes, w.layer_stride_bytes, w.epilogue_bytes);
 
-    cuda::DeviceBuffer out(static_cast<std::size_t>(tiles_padded) * k_hidden * sizeof(uint16_t));
+    auto inv_freq = c.alloc<float>(1, vk::k_rope_freqs);
+    auto h = c.alloc<float>(sp, vk::k_hidden);
+    auto stage_ws = c.alloc_ws(stage_plan.total_bytes);
+    auto blas_ws = c.alloc_ws(vh::k_blas_ws_bytes);
+    auto gemm_f32 = c.alloc<float>(
+        1, static_cast<int>(std::max(static_cast<std::size_t>(ck) * vk::k_mlp_dim,
+                                     static_cast<std::size_t>(sp) * vk::k_hidden)));
+    auto w_bf16 = has_scales ? c.alloc<uint16_t>(vk::k_mlp_dim, vk::k_hidden)
+                             : nn::Tensor<uint16_t>{};
 
-    auto run_pass = [&](nn::Ctx& c) {
-        auto inv_freq = c.alloc<float>(1, vk::k_rope_freqs);
-        auto h = c.alloc<float>(sp, vk::k_hidden);
-        auto stage_ws = c.alloc_ws(stage_plan.total_bytes);
-        auto blas_ws = c.alloc_ws(vh::k_blas_ws_bytes);
-        auto gemm_f32 = c.alloc<float>(
-            1, static_cast<int>(std::max(static_cast<std::size_t>(ck) * vk::k_mlp_dim,
-                                         static_cast<std::size_t>(sp) * vk::k_hidden)));
-        auto w_bf16 = has_scales ? c.alloc<uint16_t>(vk::k_mlp_dim, vk::k_hidden)
-                                 : nn::Tensor<uint16_t>{};
-
-        const vh::StageBuffer stage{
-            static_cast<std::byte*>(stage_ws.data),
-            stage_plan.slot_stride_bytes,
-            stage_ws.bytes,
-        };
-
-        vk::BlasScratch blas{};
-        blas.workspace = blas_ws.data;
-        blas.workspace_bytes = blas_ws.bytes;
-        blas.gemm_path = paths_.prefill_gemm;
-        blas.sms = facts_.sms;
-
-        {
-            auto pro = c.scope();
-            auto pixels = c.alloc<uint8_t>(height_px, width_px * 3);
-            auto patch_buf = c.alloc<uint16_t>(sp, vk::k_patch_dim);
-            if (!c.is_measuring()) {
-                CUDA_CHECK(cudaMemcpyAsync(inv_freq.data, w.inv_freq.data(),
-                                           w.inv_freq.size() * sizeof(float),
-                                           cudaMemcpyHostToDevice, c.stream));
-                CUDA_CHECK(cudaMemcpyAsync(pixels.data, rgb,
-                                           static_cast<std::size_t>(height_px) * width_px * 3,
-                                           cudaMemcpyHostToDevice, c.stream));
-                const auto pro_lease = streamer_.begin_prologue_and_layer0(
-                    w.storage, stage, w.prologue_off, w.prologue_bytes, w.layers_off,
-                    w.layer_stride_bytes, vk::k_layers, c.stream);
-                const std::byte* pb = pro_lease.data();
-
-                const auto* patch_w = reinterpret_cast<const uint16_t*>(pb + w.prologue.patch_w);
-                const auto* pos = reinterpret_cast<const float*>(pb + w.prologue.pos);
-                const auto* cls = reinterpret_cast<const float*>(pb + w.prologue.cls);
-                const auto* ln_pre_w = reinterpret_cast<const float*>(pb + w.prologue.ln_pre_w);
-                const auto* ln_pre_b = reinterpret_cast<const float*>(pb + w.prologue.ln_pre_b);
-
-                vk::patchify(pixels.data, height_px, width_px, rows, cols, patch_buf.data, sp,
-                             c.stream);
-                vk::gemm_bf16(patch_buf.data, vk::k_patch_dim, patch_w, vk::k_patch_dim,
-                              gemm_f32.data, vk::k_hidden, true, sp, vk::k_hidden, vk::k_patch_dim,
-                              blas, c.stream);
-                vk::embed_assemble(gemm_f32.data, pos, cls, rows, cols, h.data, sp, c.stream);
-                nn::LayerNorm<float, float> ln_pre{ln_pre_w, ln_pre_b, vk::k_ln_eps};
-                ln_pre.forward(c, h, h);
-            }
-        }
-
-        {
-            auto layers_scope = c.scope();
-            auto xb_bf16 = c.alloc<uint16_t>(ck, vk::k_hidden);
-            auto qkv = c.alloc<uint16_t>(3 * vk::k_heads * sp, vk::k_head_dim);
-            auto act_bf16 = c.alloc<uint16_t>(ck, vk::k_mlp_dim);
-            if (!c.is_measuring()) {
-                uint16_t* q = qkv.data;
-                uint16_t* k = q + static_cast<std::size_t>(vk::k_heads) * sp * vk::k_head_dim;
-                uint16_t* v = k + static_cast<std::size_t>(vk::k_heads) * sp * vk::k_head_dim;
-
-                for (int i = 0; i < vk::k_layers; ++i) {
-                    const auto layer_lease = streamer_.acquire_layer(
-                        w.storage, i, vk::k_layers, stage, w.layers_off, w.layer_stride_bytes,
-                        c.stream);
-                    const std::byte* lb = layer_lease.data();
-                    auto sc = [&](std::size_t off) -> const float* {
-                        return has_scales ? reinterpret_cast<const float*>(lb + off) : nullptr;
-                    };
-                    vk::AttentionWeights aw{
-                        reinterpret_cast<const float*>(lb + w.layer.ln1_w),
-                        reinterpret_cast<const float*>(lb + w.layer.ln1_b),
-                        lb + w.layer.wqkv,
-                        sc(w.layer.wqkv_scale),
-                        reinterpret_cast<const float*>(lb + w.layer.bqkv),
-                        lb + w.layer.wo,
-                        sc(w.layer.wo_scale),
-                        reinterpret_cast<const float*>(lb + w.layer.bo),
-                        reinterpret_cast<const float*>(lb + w.layer.ls1),
-                        inv_freq.data,
-                    };
-                    vk::AttentionScratch as{xb_bf16.data, w_bf16.data, gemm_f32.data, q, k, v};
-                    vk::attention_block(h.data, rows, cols, sp, w.format, aw, as, blas, c.stream);
-
-                    vk::MlpWeights mw{
-                        reinterpret_cast<const float*>(lb + w.layer.ln2_w),
-                        reinterpret_cast<const float*>(lb + w.layer.ln2_b),
-                        lb + w.layer.fc,
-                        sc(w.layer.fc_scale),
-                        reinterpret_cast<const float*>(lb + w.layer.bfc),
-                        lb + w.layer.proj,
-                        sc(w.layer.proj_scale),
-                        reinterpret_cast<const float*>(lb + w.layer.bproj),
-                        reinterpret_cast<const float*>(lb + w.layer.ls2),
-                    };
-                    vk::MlpScratch ms{xb_bf16.data, w_bf16.data, gemm_f32.data, act_bf16.data};
-                    vk::mlp_block(h.data, sp, w.format, mw, ms, blas, c.stream);
-                }
-
-                {
-                    const auto ep_lease = streamer_.acquire_epilogue(
-                        w.storage, stage, w.epilogue_off, w.epilogue_bytes, c.stream);
-                    const std::byte* eb = ep_lease.data();
-                    vk::MergeWeights mgw{
-                        eb + w.epilogue.proj_in,
-                        has_scales ? reinterpret_cast<const float*>(eb + w.epilogue.proj_in_scale)
-                                   : nullptr,
-                        eb + w.epilogue.proj_out,
-                        has_scales ? reinterpret_cast<const float*>(eb + w.epilogue.proj_out_scale)
-                                   : nullptr,
-                    };
-                    vk::MergeScratch mgs{act_bf16.data, w_bf16.data, gemm_f32.data, act_bf16.data};
-                    vk::merge_project(h.data, n_tiles, tiles_padded, w.format, mgw, mgs,
-                                      static_cast<uint16_t*>(out.data()), blas, c.stream);
-                }
-            }
-        }
+    const vh::StageBuffer stage{
+        static_cast<std::byte*>(stage_ws.data),
+        stage_plan.slot_stride_bytes,
+        stage_ws.bytes,
     };
 
+    vk::BlasScratch blas{};
+    blas.workspace = blas_ws.data;
+    blas.workspace_bytes = blas_ws.bytes;
+    blas.gemm_path = paths_.prefill_gemm;
+    blas.sms = facts_.sms;
+
+    {
+        auto pro = c.scope();
+        auto pixels = c.alloc<uint8_t>(height_px, width_px * 3);
+        auto patch_buf = c.alloc<uint16_t>(sp, vk::k_patch_dim);
+        if (!c.is_measuring()) {
+            CUDA_CHECK(cudaMemcpyAsync(inv_freq.data, w.inv_freq.data(),
+                                       w.inv_freq.size() * sizeof(float),
+                                       cudaMemcpyHostToDevice, c.stream));
+            CUDA_CHECK(cudaMemcpyAsync(pixels.data, rgb_src,
+                                       static_cast<std::size_t>(height_px) * width_px * 3,
+                                       cudaMemcpyHostToDevice, c.stream));
+            const auto pro_lease = streamer->begin_prologue_and_layer0(
+                w.storage, stage, w.prologue_off, w.prologue_bytes, w.layers_off,
+                w.layer_stride_bytes, vk::k_layers, c.stream);
+            const std::byte* pb = pro_lease.data();
+
+            const auto* patch_w = reinterpret_cast<const uint16_t*>(pb + w.prologue.patch_w);
+            const auto* pos = reinterpret_cast<const float*>(pb + w.prologue.pos);
+            const auto* cls = reinterpret_cast<const float*>(pb + w.prologue.cls);
+            const auto* ln_pre_w = reinterpret_cast<const float*>(pb + w.prologue.ln_pre_w);
+            const auto* ln_pre_b = reinterpret_cast<const float*>(pb + w.prologue.ln_pre_b);
+
+            vk::patchify(pixels.data, height_px, width_px, rows, cols, patch_buf.data, sp,
+                         c.stream);
+            vk::gemm_bf16(patch_buf.data, vk::k_patch_dim, patch_w, vk::k_patch_dim,
+                          gemm_f32.data, vk::k_hidden, true, sp, vk::k_hidden, vk::k_patch_dim,
+                          blas, c.stream);
+            vk::embed_assemble(gemm_f32.data, pos, cls, rows, cols, h.data, sp, c.stream);
+            nn::LayerNorm<float, float> ln_pre{ln_pre_w, ln_pre_b, vk::k_ln_eps};
+            ln_pre.forward(c, h, h);
+        }
+    }
+
+    {
+        auto layers_scope = c.scope();
+        auto xb_bf16 = c.alloc<uint16_t>(ck, vk::k_hidden);
+        auto qkv = c.alloc<uint16_t>(3 * vk::k_heads * sp, vk::k_head_dim);
+        auto act_bf16 = c.alloc<uint16_t>(ck, vk::k_mlp_dim);
+        if (!c.is_measuring()) {
+            uint16_t* q = qkv.data;
+            uint16_t* k = q + static_cast<std::size_t>(vk::k_heads) * sp * vk::k_head_dim;
+            uint16_t* v = k + static_cast<std::size_t>(vk::k_heads) * sp * vk::k_head_dim;
+
+            for (int i = 0; i < vk::k_layers; ++i) {
+                const auto layer_lease = streamer->acquire_layer(
+                    w.storage, i, vk::k_layers, stage, w.layers_off, w.layer_stride_bytes,
+                    c.stream);
+                const std::byte* lb = layer_lease.data();
+                auto sc = [&](std::size_t off) -> const float* {
+                    return has_scales ? reinterpret_cast<const float*>(lb + off) : nullptr;
+                };
+                vk::AttentionWeights aw{
+                    reinterpret_cast<const float*>(lb + w.layer.ln1_w),
+                    reinterpret_cast<const float*>(lb + w.layer.ln1_b),
+                    lb + w.layer.wqkv,
+                    sc(w.layer.wqkv_scale),
+                    reinterpret_cast<const float*>(lb + w.layer.bqkv),
+                    lb + w.layer.wo,
+                    sc(w.layer.wo_scale),
+                    reinterpret_cast<const float*>(lb + w.layer.bo),
+                    reinterpret_cast<const float*>(lb + w.layer.ls1),
+                    inv_freq.data,
+                };
+                vk::AttentionScratch as{xb_bf16.data, w_bf16.data, gemm_f32.data, q, k, v};
+                vk::attention_block(h.data, rows, cols, sp, w.format, aw, as, blas, c.stream);
+
+                vk::MlpWeights mw{
+                    reinterpret_cast<const float*>(lb + w.layer.ln2_w),
+                    reinterpret_cast<const float*>(lb + w.layer.ln2_b),
+                    lb + w.layer.fc,
+                    sc(w.layer.fc_scale),
+                    reinterpret_cast<const float*>(lb + w.layer.bfc),
+                    lb + w.layer.proj,
+                    sc(w.layer.proj_scale),
+                    reinterpret_cast<const float*>(lb + w.layer.bproj),
+                    reinterpret_cast<const float*>(lb + w.layer.ls2),
+                };
+                vk::MlpScratch ms{xb_bf16.data, w_bf16.data, gemm_f32.data, act_bf16.data};
+                vk::mlp_block(h.data, sp, w.format, mw, ms, blas, c.stream);
+            }
+
+            {
+                const auto ep_lease = streamer->acquire_epilogue(
+                    w.storage, stage, w.epilogue_off, w.epilogue_bytes, c.stream);
+                const std::byte* eb = ep_lease.data();
+                vk::MergeWeights mgw{
+                    eb + w.epilogue.proj_in,
+                    has_scales ? reinterpret_cast<const float*>(eb + w.epilogue.proj_in_scale)
+                               : nullptr,
+                    eb + w.epilogue.proj_out,
+                    has_scales ? reinterpret_cast<const float*>(eb + w.epilogue.proj_out_scale)
+                               : nullptr,
+                };
+                vk::MergeScratch mgs{act_bf16.data, w_bf16.data, gemm_f32.data, act_bf16.data};
+                vk::merge_project(h.data, n_tiles, tiles_padded, w.format, mgw, mgs, out_dev, blas,
+                                  c.stream);
+            }
+        }
+    }
+}
+
+std::size_t VisionEncoder::measure_encode_scratch_bytes(int height_px, int width_px) const {
+    if (height_px <= 0 || width_px <= 0) return 0;
     nn::Ctx m = nn::Ctx::measure();
-    run_pass(m);
+    emit_encode_pass(m, nullptr, height_px, width_px, nullptr, nullptr);
+    return m.total_bytes();
+}
+
+cuda::DeviceBuffer VisionEncoder::encode(const uint8_t* rgb, int height_px, int width_px) {
+    SEPPIA_CHECK(rgb != nullptr && height_px > 0 && width_px > 0,
+                 "VisionEncoder::encode: invalid image");
+    const int rows = math::ceil_div(height_px, vk::k_tile_px);
+    const int cols = math::ceil_div(width_px, vk::k_tile_px);
+    const int tiles_padded = padded_tokens(rows * cols);
+
+    cuda::DeviceBuffer out(static_cast<std::size_t>(tiles_padded) * k_hidden * sizeof(uint16_t));
+
+    nn::Ctx m = nn::Ctx::measure();
+    emit_encode_pass(m, nullptr, height_px, width_px, nullptr, nullptr);
     cuda::DeviceBuffer work(m.total_bytes());
     nn::Ctx c = nn::Ctx::over(work.data(), work.bytes(), stream_);
-    run_pass(c);
+    emit_encode_pass(c, rgb, height_px, width_px, static_cast<uint16_t*>(out.data()), &streamer_);
     cuda::sync_setup(stream_);
     return out;
 }

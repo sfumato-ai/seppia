@@ -779,8 +779,8 @@ void ChatService::execute_protocol(HttpRequest req, AsyncResponseHandle handle,
         return;
     }
 
-    const uint64_t tenant_ns = derive_tenant_ns(req.header("X-Seppia-Cache-Namespace"),
-                                                presented_api_key, cache_isolation_);
+    const tier::TenantKey tenant = derive_tenant_key(req.header("X-Seppia-Cache-Namespace"),
+                                                     presented_api_key, cache_isolation_);
     ChatRequest parsed;
     if (!parse_protocol_request(acq.lease, protocol, body, handle, base_headers, parsed)) return;
 
@@ -802,10 +802,10 @@ void ChatService::execute_protocol(HttpRequest req, AsyncResponseHandle handle,
     }
 
     const std::string prefix_hash =
-        compute_prefix_hash_hex(acq.lease->model_id, tenant_ns, parsed.prompt_ids);
+        compute_prefix_hash_hex(acq.lease->model_id, tenant.ns, parsed.prompt_ids);
     base_headers.emplace_back("X-Seppia-Prefix-Hash", prefix_hash);
     complete_with_lease(std::move(acq.lease), std::move(parsed), protocol, std::move(handle),
-                        std::move(req_id), trace, prefix_hash, tenant_ns, std::move(base_headers),
+                        std::move(req_id), trace, prefix_hash, tenant, std::move(base_headers),
                         std::move(active_guard));
 }
 
@@ -1070,7 +1070,7 @@ void ChatService::complete_sse(ModelLease lease, std::shared_ptr<Job> job,
 
 void ChatService::complete_with_lease(
     ModelLease lease, ChatRequest request, ApiProtocol protocol, AsyncResponseHandle handle,
-    std::string req_id, TraceContext trace, std::string prefix_hash, uint64_t tenant_ns,
+    std::string req_id, TraceContext trace, std::string prefix_hash, tier::TenantKey tenant,
     std::vector<std::pair<std::string, std::string>> base_headers,
     std::shared_ptr<ActiveGuard> active_guard) {
     text::StreamOptions stream_opts;
@@ -1088,7 +1088,8 @@ void ChatService::complete_with_lease(
         .images = std::move(request.images),
         .checkpoint_splits = request.checkpoint_splits,
         .checkpoint_split_count = request.checkpoint_split_count,
-        .tenant_ns = tenant_ns,
+        .tenant_ns = tenant.ns,
+        .cache_parkable = tenant.parkable,
         .max_new_tokens = request.max_new_tokens,
         .sampling = request.sampling,
         .request_id = std::move(req_id),

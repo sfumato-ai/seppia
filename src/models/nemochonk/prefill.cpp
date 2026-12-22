@@ -8,6 +8,7 @@
 #include "core/l2_window.h"
 #include "core/math.h"
 #include "kernels/dense/dense.h"
+#include "models/common/vision_vram.h"
 #include "models/common/weight_layout.h"
 #include "models/nemochonk/kernels.h"
 
@@ -128,6 +129,27 @@ PrefillResult NemochonkRuntime::prefill(const PrefillRequest& req, draft::Drafte
     if (!req.images.empty()) {
         SEPPIA_CHECK(vision_ != nullptr,
                      "nemochonk::prefill: image supplied but vision encoder is not loaded");
+        const std::size_t vis_need = vision_encode_scratch_bytes(req.images);
+        VisionVramReclaimContext vis_ctx{};
+        vis_ctx.stream = s;
+        vis_ctx.reservoir = &state_->kv_reservoir;
+        vis_ctx.spill_moe = weights_->spill_moe.get();
+        vis_ctx.pending_spill_settle_rows = &state_->pending_spill_settle_rows;
+        vis_ctx.release_prefill_scratch = [&]() {
+            state_->prefill_scratch = cuda::Arena{};
+            state_->prefill_io_arena = cuda::Arena{};
+            state_->prefill_taps_arena = cuda::Arena{};
+            state_->prefill_tok_dev = nullptr;
+            state_->prefill_emb_dev = nullptr;
+            state_->prefill_y_dev = nullptr;
+            state_->vision_break_emb_dev = nullptr;
+            state_->vision_end_emb_dev = nullptr;
+            state_->vision_special_tok_dev = nullptr;
+            state_->prefill_scratch_hwm = 0;
+            state_->dev_prefill_taps = nullptr;
+            state_->dev_prefill_taps_cap_rows = 0;
+        };
+        VisionVramGuard vis_guard = VisionVramGuard::acquire(vis_ctx, vis_need);
         enc_imgs.reserve(req.images.size());
         for (const PromptImage& img : req.images) {
             SEPPIA_CHECK(img.rgb != nullptr && !img.rgb->empty(),

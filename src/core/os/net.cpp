@@ -351,7 +351,7 @@ void set_tcp_options(SocketHandle fd, int keepalive_idle_s, int keepalive_interv
 }
 
 int recommended_reactor_shards() noexcept {
-    const unsigned int cores = std::thread::hardware_concurrency();
+    const int cores = effective_cpu_count();
     if (cores <= 4) return 1;
     if (cores <= 12) return 2;
     return 4;

@@ -7,6 +7,7 @@
 #include "core/cuda_check.h"
 #include "core/log.h"
 #include "core/math.h"
+#include "core/os.h"
 #include "core/perf.h"
 #include "kernels/moe/nvfp4_decode.h"
 #include "models/common/footprint.h"

@@ -803,7 +803,13 @@ CgroupMemCap read_cgroup_mem(const fs::path& proc_cgroup_path,
         }
         for (std::size_t i = dirs.size(); i > 0; --i) {
             const fs::path& dir = dirs[i - 1];
-            if (const auto lim = read_cgroup_u64(dir / "memory.max")) {
+            const auto lim_max = read_cgroup_u64(dir / "memory.max");
+            const auto lim_high = read_cgroup_u64(dir / "memory.high");
+            std::optional<std::size_t> lim = lim_max;
+            if (lim_high.has_value()) {
+                lim = lim.has_value() ? std::min(*lim, *lim_high) : lim_high;
+            }
+            if (lim.has_value()) {
                 cap.limit_bytes = std::min(cap.limit_bytes, *lim);
                 const std::size_t cur = read_cgroup_u64(dir / "memory.current").value_or(0);
                 const fs::path stat_path = dir / "memory.stat";

@@ -945,6 +945,23 @@ bool Runtime::sleep_to_ram(std::size_t ram_floor_bytes) {
     return weights_->heap.park_to_host(stream_.get(), ram_floor_bytes);
 }
 
+std::size_t Runtime::vision_encode_scratch_bytes(
+    std::span<const PromptImage> images) const noexcept {
+    if (images.empty() || vision_ == nullptr) return 0;
+    const image::GridSpec gs = vision_grid();
+    std::size_t out_bytes = 0;
+    for (const PromptImage& img : images) {
+        if (img.height_px <= 0 || img.width_px <= 0) continue;
+        const int toks = gs.tokens(img.height_px, img.width_px);
+        out_bytes = vram::sat_add(out_bytes, static_cast<std::size_t>(std::max(0, toks)) *
+                                                 static_cast<std::size_t>(model_.hidden) *
+                                                 sizeof(uint16_t));
+    }
+    const std::size_t peak = vision_->is_resident() ? (std::size_t{128} << 20)
+                                                    : k_vision_dynamic_peak_bytes;
+    return vram::sat_add(out_bytes, peak);
+}
+
 bool Runtime::wake_from_ram() {
     if (!weights_->heap.is_parked()) return true;
     return weights_->heap.restore_from_host(stream_.get());

@@ -189,12 +189,26 @@ void ExpertTier::init(int primary_device_id, std::span<const ExpertLayerDesc> la
             pr.supports_p2p = desc.supports_p2p;
 
             if (desc.peer_vram_slots > 0 && desc.peer_device_id >= 0 && pd.stride_bytes > 0) {
+                if (pr.supports_p2p) {
+                    cuda::DeviceGuard primary_p2p(primary_device_id_);
+                    const cudaError_t p2p_err =
+                        cudaDeviceEnablePeerAccess(desc.peer_device_id, 0);
+                    if (p2p_err == cudaErrorPeerAccessAlreadyEnabled) {
+                        (void)cudaGetLastError();
+                    } else if (p2p_err != cudaSuccess) {
+                        (void)cudaGetLastError();
+                        pr.supports_p2p = false;
+                        supports_in_graph_fill_ = false;
+                    }
+                }
                 cuda::DeviceGuard peer_guard(desc.peer_device_id);
                 const std::size_t peer_bytes =
                     static_cast<std::size_t>(desc.peer_vram_slots) * pd.stride_bytes;
                 pr.peer_buf = cuda::DeviceBuffer(peer_bytes);
                 if (pd.host_src != nullptr) {
-                    pr.peer_buf.copy_from_host_async(pd.host_src, peer_bytes, copy_stream_.get());
+                    cuda::OwnedStream peer_stream = cuda::OwnedStream::create();
+                    pr.peer_buf.copy_from_host_async(pd.host_src, peer_bytes, peer_stream.get());
+                    cuda::sync_setup(peer_stream.get());
                 }
             }
 
@@ -249,12 +263,12 @@ void ExpertTier::init(int primary_device_id, std::span<const ExpertLayerDesc> la
 
             if (has_cache_table && pd.stride_bytes > 0) {
                 const std::byte* uva_src = nullptr;
-                if (pr.ram_pinned && pr.ram_pinned.device_ptr() != nullptr) {
+                if (pr.peer_buf && pr.supports_p2p) {
+                    uva_src = static_cast<const std::byte*>(pr.peer_buf.data());
+                } else if (pr.ram_pinned && pr.ram_pinned.device_ptr() != nullptr) {
                     uva_src = static_cast<const std::byte*>(pr.ram_pinned.device_ptr());
                 } else if (pr.external_host_src != nullptr) {
                     uva_src = pr.external_host_src;
-                } else if (pr.peer_buf && pr.supports_p2p) {
-                    uva_src = static_cast<const std::byte*>(pr.peer_buf.data());
                 }
                 if (uva_src != nullptr) {
                     lr.table.planes[static_cast<std::size_t>(lr.table.plane_count++)] =
@@ -344,14 +358,14 @@ ExpertTier::PlaneSourceKind ExpertTier::select_promote_source(const LayerRuntime
         return PlaneSourceKind::none;
     }
     const std::size_t end_bytes = static_cast<std::size_t>(expert_id + 1) * pr.stride_bytes;
+    if (pr.peer_buf && pr.peer_device_id >= 0 && expert_id < lr.peer_vram_slots) {
+        return PlaneSourceKind::peer_vram;
+    }
     if (pr.external_host_src != nullptr) return PlaneSourceKind::external_host;
     if (pr.nvme_file != nullptr) return PlaneSourceKind::nvme_file;
     if (pr.ram_pinned && end_bytes <= pr.ram_pinned.bytes()) return PlaneSourceKind::ram_pinned;
     if (!pr.ram_pageable.empty() && end_bytes <= pr.ram_pageable.size()) {
         return PlaneSourceKind::ram_pageable;
-    }
-    if (pr.peer_buf && pr.peer_device_id >= 0 && expert_id < lr.peer_vram_slots) {
-        return PlaneSourceKind::peer_vram;
     }
     return PlaneSourceKind::none;
 }

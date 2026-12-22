@@ -9,6 +9,7 @@
 #include "kernels/head/head.h"
 #include "kernels/norm/mhc.h"
 #include "kernels/norm/norm.h"
+#include "models/common/qcache.h"
 #include "models/common/registry.h"
 #include "models/common/spec/round.h"
 #include "models/deepseek/engram.h"
@@ -99,6 +100,7 @@ DeepSeekRuntime::DeepSeekRuntime(const RuntimeConfig& cfg, edit::Plan edit_plan)
     mix_i(mc.has_vision ? 1 : 0);
     mix_i(mc.has_mtp ? 1 : 0);
     h = math::fnv1a64(os::path_utf8(cfg_.model_path), h);
+    h = math::hash_combine(h, qcache::fingerprint(cfg_.model_path, cfg_.extra_weights));
     for (const auto& extra : cfg_.extra_weights) {
         h = math::fnv1a64(os::path_utf8(extra), h);
     }
