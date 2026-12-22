@@ -1051,6 +1051,7 @@ SpecStats Qwen35Runtime::run_spec_decode(
         const int wide_proposed = is_wide ? wide_k : 0;
 
         int raw_acc = 1;
+        int round_draft_tokens = 0;
         bool used_solo_deferred = false;
         bool tree_ctx_preproj = false;
         int ctx_preproj_rows = tree_m;
@@ -1058,6 +1059,7 @@ SpecStats Qwen35Runtime::run_spec_decode(
         const uint16_t* taps_dev = solo_taps_dev;
 
         if (use_mega) {
+            round_draft_tokens = std::max(0, tree_m - 1);
             if (state_->pending_gdn.batch_active) flush_pending_gdn_if_needed(stream);
             const int next_gdn_bank = state_->pending_gdn.cur_bank ^ 1;
             wait_step_in_consumed();
@@ -1153,6 +1155,7 @@ SpecStats Qwen35Runtime::run_spec_decode(
             used_solo_deferred = true;
         } else if (use_wide_verify) {
             const int k_draft = is_wide ? wide_k : cascade_k;
+            round_draft_tokens = std::max(0, k_draft);
             const int m = k_draft + 1;
             const uint8_t bucket_rows = step_row_bucket_for(m);
             const int exec_rows = static_cast<int>(bucket_rows);
@@ -1266,6 +1269,7 @@ SpecStats Qwen35Runtime::run_spec_decode(
             }
 
             const int m = k_draft + 1;
+            round_draft_tokens = std::max(0, k_draft);
             const std::span<const int32_t> draft_span(state_->host_draft_tokens,
                                                       static_cast<std::size_t>(k_draft));
             const bool masked =
@@ -1404,6 +1408,7 @@ SpecStats Qwen35Runtime::run_spec_decode(
         }
         const int keep_round_acc = std::max(0, round_len - 1);
         stats.rounds += 1;
+        stats.draft_tokens += round_draft_tokens;
         stats.accepted_tokens += keep_round_acc;
         stats.generated_tokens += emit_n;
 

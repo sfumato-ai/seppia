@@ -45,6 +45,7 @@ struct ModelSlot {
     uint64_t error_epoch = 0;
     std::shared_ptr<ModelHandle> handle;
 
+    mutable std::mutex lora_mu;
     mutable std::mutex mu;
     std::condition_variable drain_cv;
     int busy = 0;
@@ -186,9 +187,17 @@ ModelRouter::ModelRouter(std::vector<ModelSpec> specs, RouterOptions options, Mo
 
 ModelRouter::~ModelRouter() noexcept { close(); }
 
+void ModelRouter::apply_max_batch_override(Engine& engine) const noexcept {
+    const int override_limit = max_batch_override_.load(std::memory_order_acquire);
+    if (override_limit <= 0) return;
+    const int clamped = std::min(override_limit, std::max(1, engine.max_batch()));
+    (void)engine.set_max_batch_limit(clamped);
+}
+
 void ModelRouter::adopt_loaded(const std::string& id, std::unique_ptr<Engine> engine,
                                text::ChatFormat fmt) {
     if (!engine) throw std::invalid_argument("ModelRouter::adopt_loaded: engine is null");
+    apply_max_batch_override(*engine);
     std::lock_guard lk(router_mu_);
     auto slot = find_slot_locked(id);
     if (!slot) throw std::invalid_argument("ModelRouter::adopt_loaded: unknown model " + id);
@@ -475,6 +484,7 @@ AcquireResult ModelRouter::acquire(std::string_view id, CancelToken cancel) {
         try {
             if (was_parked && parked_handle && parked_handle->engine) {
                 if (parked_handle->engine->wake_from_ram()) {
+                    apply_max_batch_override(*parked_handle->engine);
                     woken_sched = std::make_shared<Scheduler>(
                         *parked_handle->engine, parked_handle->fmt.stop_ids(),
                         max_queue_.load(std::memory_order_acquire));
@@ -491,6 +501,7 @@ AcquireResult ModelRouter::acquire(std::string_view id, CancelToken cancel) {
                 if (!loaded.engine) {
                     throw std::runtime_error("model factory returned null engine for '" + target->id + "'");
                 }
+                apply_max_batch_override(*loaded.engine);
                 committed = std::make_shared<ModelHandle>(
                     target->id, target->spec.device_indices, target->spec.max_model_len,
                     target->created, target->spec.sampling_defaults, std::move(loaded.engine),
@@ -596,6 +607,7 @@ std::vector<ModelSnapshot> ModelRouter::list() const {
         snap.created = r.slot->created;
         snap.sampling_defaults = r.slot->spec.sampling_defaults;
         snap.has_vision = r.handle && r.handle->engine ? r.handle->engine->has_vision() : false;
+        snap.is_healthy = r.handle && r.handle->engine ? r.handle->engine->is_healthy() : true;
         snap.vision_grid = r.handle && r.handle->engine ? r.handle->engine->vision_grid()
                                                         : image::GridSpec{};
         snap.parked_bytes = r.parked_bytes;
@@ -654,9 +666,19 @@ RouterResult ModelRouter::unload(std::string_view id) {
 }
 
 RouterResult ModelRouter::sleep(std::string_view id) {
+    if (!supports_vmm_park_) {
+        return {RouterError::unsupported, "VMM RAM parking is unsupported on this platform"};
+    }
+    if (opts_.ram_park_budget_bytes == 0) {
+        return {RouterError::unsupported,
+                "RAM parking is disabled (configure --model-cache to enable)"};
+    }
     std::shared_ptr<ModelSlot> target;
     {
         std::lock_guard lk(router_mu_);
+        if (draining_ || closed_) {
+            return {RouterError::server_draining, "server is draining"};
+        }
         target = find_slot_locked(id);
         if (!target) return {RouterError::unknown_model, "unknown model '" + std::string(id) + "'"};
         if (target->state == ModelState::parked) return {RouterError::none, {}};
@@ -669,37 +691,71 @@ RouterResult ModelRouter::sleep(std::string_view id) {
 
     std::shared_ptr<ModelHandle> handle;
     std::shared_ptr<Scheduler> sched;
+    bool aborted_for_drain = false;
     {
         std::lock_guard lk(router_mu_);
+        aborted_for_drain = draining_ || closed_;
         handle = target->handle;
         sched = handle ? handle->scheduler : nullptr;
     }
+    if (aborted_for_drain) {
+        return {RouterError::server_draining, "server is draining"};
+    }
     if (!handle || !handle->engine) {
         std::lock_guard lk(router_mu_);
-        target->state = ModelState::unloaded;
+        if (!closed_) target->state = ModelState::unloaded;
         router_cv_.notify_all();
         return {RouterError::unsupported, "engine missing"};
     }
     const std::size_t vram_bytes = handle->engine->resident_vram_bytes();
+    const std::size_t cur_parked = parked_total_bytes_.load(std::memory_order_acquire);
+    const std::size_t avail = current_mem_avail_bytes();
+    if (vram_bytes > 0 &&
+        (cur_parked + vram_bytes > opts_.ram_park_budget_bytes ||
+         avail < opts_.ram_floor_bytes + vram_bytes)) {
+        {
+            std::lock_guard lk(router_mu_);
+            if (!draining_ && !closed_ && target->state == ModelState::draining) {
+                target->state = ModelState::ready;
+            }
+            router_cv_.notify_all();
+        }
+        return {RouterError::busy, "RAM park budget or host RAM floor exceeded"};
+    }
+
     if (sched) sched->close();
     if (!handle->engine->sleep_to_ram(opts_.ram_floor_bytes)) {
         auto new_sched = std::make_shared<Scheduler>(
             *handle->engine, handle->fmt.stop_ids(), max_queue_.load(std::memory_order_acquire));
         std::shared_ptr<Scheduler> old_sched;
+        std::shared_ptr<Scheduler> rejected_sched;
+        bool was_draining = false;
         {
             std::lock_guard lk(router_mu_);
-            old_sched = std::exchange(handle->scheduler, std::move(new_sched));
-            target->state = ModelState::ready;
+            if (draining_ || closed_) {
+                was_draining = true;
+                rejected_sched = std::move(new_sched);
+            } else {
+                old_sched = std::exchange(handle->scheduler, std::move(new_sched));
+                target->state = ModelState::ready;
+            }
             router_cv_.notify_all();
         }
+        if (rejected_sched) rejected_sched->close();
+        rejected_sched.reset();
+        old_sched.reset();
+        handle.reset();
+        if (was_draining) return {RouterError::server_draining, "server is draining"};
         return {RouterError::unsupported, "model runtime does not support RAM parking"};
     }
     std::shared_ptr<Scheduler> old_sched;
     {
         std::unique_lock lk(router_mu_);
         old_sched = std::move(handle->scheduler);
-        if (closed_) {
+        if (draining_ || closed_) {
             lk.unlock();
+            old_sched.reset();
+            handle.reset();
             return {RouterError::server_draining, "server is draining"};
         }
         for (int dev : target->spec.device_indices) {
@@ -712,6 +768,7 @@ RouterResult ModelRouter::sleep(std::string_view id) {
         parked_total_bytes_.fetch_add(vram_bytes, std::memory_order_acq_rel);
         target->state = ModelState::parked;
     }
+    old_sched.reset();
     router_cv_.notify_all();
     return {RouterError::none, {}};
 }
@@ -720,10 +777,11 @@ RouterResult ModelRouter::wake(std::string_view id) { return load(id); }
 
 RouterResult ModelRouter::for_each_ready_engine(std::string_view id,
                                                 const std::function<void(Engine&)>& fn) {
+    const bool explicit_target = !id.empty();
     std::vector<std::shared_ptr<ModelSlot>> targets;
     {
         std::lock_guard lk(router_mu_);
-        if (id.empty()) {
+        if (!explicit_target) {
             targets = catalog_;
         } else {
             auto s = find_slot_locked(id);
@@ -735,7 +793,14 @@ RouterResult ModelRouter::for_each_ready_engine(std::string_view id,
         std::shared_ptr<ModelHandle> handle;
         {
             std::lock_guard lk(router_mu_);
-            if (s->state != ModelState::ready || !s->handle) continue;
+            if (s->state != ModelState::ready || !s->handle) {
+                if (explicit_target) {
+                    return {RouterError::busy,
+                            "model '" + s->id + "' is not ready (state=" +
+                                std::string(name_of(s->state)) + ")"};
+                }
+                continue;
+            }
             s->state = ModelState::draining;
             handle = s->handle;
         }
@@ -775,9 +840,49 @@ std::vector<LoraAdapterSpec> ModelRouter::configured_loras(std::string_view id) 
     return s->spec.engine_options.loras;
 }
 
+RouterResult ModelRouter::mutate_loras(
+    std::string_view id,
+    const std::function<RouterResult(std::vector<LoraAdapterSpec>&)>& mutator) {
+    std::shared_ptr<ModelSlot> slot;
+    {
+        std::lock_guard lk(router_mu_);
+        if (draining_ || closed_) {
+            return {RouterError::server_draining, "server is draining"};
+        }
+        slot = find_slot_locked(id);
+    }
+    if (!slot) return {RouterError::unknown_model, "unknown model '" + std::string(id) + "'"};
+    std::lock_guard lora_lk(slot->lora_mu);
+    std::vector<LoraAdapterSpec> loras;
+    {
+        std::lock_guard lk(router_mu_);
+        if (draining_ || closed_) {
+            return {RouterError::server_draining, "server is draining"};
+        }
+        loras = slot->spec.engine_options.loras;
+    }
+    const RouterResult mut_res = mutator(loras);
+    if (!mut_res.ok()) return mut_res;
+    return reload_with_loras_serialized(slot, std::move(loras));
+}
+
 RouterResult ModelRouter::reload_with_loras(std::string_view id,
                                             std::vector<LoraAdapterSpec> loras) {
     std::shared_ptr<ModelSlot> slot;
+    {
+        std::lock_guard lk(router_mu_);
+        if (draining_ || closed_) {
+            return {RouterError::server_draining, "server is draining"};
+        }
+        slot = find_slot_locked(id);
+    }
+    if (!slot) return {RouterError::unknown_model, "unknown model '" + std::string(id) + "'"};
+    std::lock_guard lora_lk(slot->lora_mu);
+    return reload_with_loras_serialized(slot, std::move(loras));
+}
+
+RouterResult ModelRouter::reload_with_loras_serialized(const std::shared_ptr<ModelSlot>& slot,
+                                                       std::vector<LoraAdapterSpec> loras) {
     std::shared_ptr<ModelHandle> old_handle;
     std::shared_ptr<Scheduler> old_sched;
     ModelSpec prev_spec{};
@@ -785,8 +890,9 @@ RouterResult ModelRouter::reload_with_loras(std::string_view id,
     bool was_ready = false;
     {
         std::unique_lock lk(router_mu_);
-        slot = find_slot_locked(id);
-        if (!slot) return {RouterError::unknown_model, "unknown model '" + std::string(id) + "'"};
+        if (draining_ || closed_) {
+            return {RouterError::server_draining, "server is draining"};
+        }
         if (slot->state == ModelState::loading || slot->state == ModelState::draining) {
             return {RouterError::busy, "model is currently transitioning"};
         }
@@ -802,6 +908,9 @@ RouterResult ModelRouter::reload_with_loras(std::string_view id,
             }
             slot->spec.engine_options.loras = std::move(loras);
             lk.unlock();
+            if (old_sched) old_sched->close();
+            old_sched.reset();
+            old_handle.reset();
             return {RouterError::none, {}};
         }
         if (!factory_) {
@@ -816,23 +925,48 @@ RouterResult ModelRouter::reload_with_loras(std::string_view id,
     if (!was_ready) return {RouterError::none, {}};
 
     wait_slot_drained(slot);
+    bool aborted_for_drain = false;
     {
         std::lock_guard lk(router_mu_);
+        aborted_for_drain = draining_ || closed_;
         old_handle = std::move(slot->handle);
         if (old_handle) old_sched = std::move(old_handle->scheduler);
-        slot->state = ModelState::loading;
+        if (aborted_for_drain) {
+            for (int dev : slot->spec.device_indices) {
+                if (const auto it = card_owner_.find(dev);
+                    it != card_owner_.end() && it->second == slot->id) {
+                    card_owner_.erase(it);
+                }
+            }
+            slot->state = ModelState::unloaded;
+            router_cv_.notify_all();
+        } else {
+            slot->state = ModelState::loading;
+        }
     }
     if (old_sched) old_sched->close();
     old_sched.reset();
     old_handle.reset();
+    if (aborted_for_drain) {
+        return {RouterError::server_draining, "server is draining"};
+    }
 
     auto open_for = [&](const ModelSpec& sp) -> std::shared_ptr<ModelHandle> {
         LoadedModel loaded = factory_(sp);
         if (!loaded.engine) throw std::runtime_error("model factory returned null engine");
+        apply_max_batch_override(*loaded.engine);
         return std::make_shared<ModelHandle>(
             slot->id, sp.device_indices, sp.max_model_len, slot->created, sp.sampling_defaults,
             std::move(loaded.engine), std::move(loaded.fmt),
             max_queue_.load(std::memory_order_acquire));
+    };
+
+    auto destroy_outside_lock = [](std::shared_ptr<ModelHandle>& h) noexcept {
+        if (!h) return;
+        std::shared_ptr<Scheduler> sc = std::move(h->scheduler);
+        if (sc) sc->close();
+        sc.reset();
+        h.reset();
     };
 
     std::string err;
@@ -846,13 +980,50 @@ RouterResult ModelRouter::reload_with_loras(std::string_view id,
     }
 
     if (committed) {
-        std::lock_guard lk(router_mu_);
-        slot->spec.engine_options.loras = std::move(loras);
-        slot->handle = std::move(committed);
-        slot->state = ModelState::ready;
-        slot->last_error.clear();
-        router_cv_.notify_all();
+        std::shared_ptr<ModelHandle> rejected;
+        {
+            std::lock_guard lk(router_mu_);
+            if (draining_ || closed_) {
+                rejected = std::move(committed);
+                for (int dev : slot->spec.device_indices) {
+                    if (const auto it = card_owner_.find(dev);
+                        it != card_owner_.end() && it->second == slot->id) {
+                        card_owner_.erase(it);
+                    }
+                }
+                slot->handle.reset();
+                slot->state = ModelState::unloaded;
+            } else {
+                slot->spec.engine_options.loras = std::move(loras);
+                slot->handle = std::move(committed);
+                slot->state = ModelState::ready;
+                slot->last_error.clear();
+            }
+            router_cv_.notify_all();
+        }
+        if (rejected) {
+            destroy_outside_lock(rejected);
+            return {RouterError::server_draining, "server is draining"};
+        }
         return {RouterError::none, {}};
+    }
+
+    {
+        std::lock_guard lk(router_mu_);
+        if (draining_ || closed_) {
+            for (int dev : slot->spec.device_indices) {
+                if (const auto it = card_owner_.find(dev);
+                    it != card_owner_.end() && it->second == slot->id) {
+                    card_owner_.erase(it);
+                }
+            }
+            slot->handle.reset();
+            slot->state = ModelState::unloaded;
+            slot->last_error = err;
+            ++slot->error_epoch;
+            router_cv_.notify_all();
+            return {RouterError::server_draining, "server is draining"};
+        }
     }
 
     std::shared_ptr<ModelHandle> restored;
@@ -861,12 +1032,18 @@ RouterResult ModelRouter::reload_with_loras(std::string_view id,
     } catch (...) {
         restored.reset();
     }
+    std::shared_ptr<ModelHandle> rejected_restored;
+    bool drain_rejected = false;
     {
         std::lock_guard lk(router_mu_);
-        if (restored) {
+        if (restored && !draining_ && !closed_) {
             slot->handle = std::move(restored);
             slot->state = ModelState::ready;
         } else {
+            if (restored) {
+                rejected_restored = std::move(restored);
+                drain_rejected = true;
+            }
             for (int dev : slot->spec.device_indices) {
                 if (const auto it = card_owner_.find(dev);
                     it != card_owner_.end() && it->second == slot->id) {
@@ -880,6 +1057,8 @@ RouterResult ModelRouter::reload_with_loras(std::string_view id,
         }
         router_cv_.notify_all();
     }
+    if (rejected_restored) destroy_outside_lock(rejected_restored);
+    if (drain_rejected) return {RouterError::server_draining, "server is draining"};
     return {RouterError::load_failed, err};
 }
 
@@ -941,6 +1120,12 @@ int ModelRouter::active_max_batch() const noexcept {
     return limit;
 }
 
+int ModelRouter::effective_max_batch() const noexcept {
+    const int cap = active_max_batch();
+    const int ov = max_batch_override_.load(std::memory_order_acquire);
+    return ov > 0 ? std::min(cap, ov) : cap;
+}
+
 bool ModelRouter::set_max_batch_limit(int max_batch) noexcept {
     if (max_batch < 1) return false;
     std::vector<std::shared_ptr<ModelHandle>> handles;
@@ -955,8 +1140,10 @@ bool ModelRouter::set_max_batch_limit(int max_batch) noexcept {
         if (handles.empty() && max_batch != 1) return false;
     }
     for (const auto& h : handles) {
-        if (!h->engine->set_max_batch_limit(max_batch)) return false;
+        const int clamped = std::min(max_batch, std::max(1, h->engine->max_batch()));
+        if (!h->engine->set_max_batch_limit(clamped)) return false;
     }
+    max_batch_override_.store(max_batch, std::memory_order_release);
     return true;
 }
 
@@ -964,9 +1151,34 @@ int ModelRouter::ready_count() const noexcept {
     std::lock_guard lk(router_mu_);
     int count = 0;
     for (const auto& s : catalog_) {
-        if (s->state == ModelState::ready) ++count;
+        if (s->state == ModelState::ready &&
+            (!s->handle || !s->handle->engine || s->handle->engine->is_healthy())) {
+            ++count;
+        }
     }
     return count;
+}
+
+bool ModelRouter::has_unhealthy_model() const noexcept {
+    std::lock_guard lk(router_mu_);
+    for (const auto& s : catalog_) {
+        if (s->state == ModelState::ready && s->handle && s->handle->engine &&
+            !s->handle->engine->is_healthy()) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool ModelRouter::all_models_failed() const noexcept {
+    std::lock_guard lk(router_mu_);
+    if (catalog_.empty()) return false;
+    for (const auto& s : catalog_) {
+        if (s->state != ModelState::unloaded || s->error_epoch == 0 || s->last_error.empty()) {
+            return false;
+        }
+    }
+    return true;
 }
 
 void ModelRouter::begin_drain() noexcept {

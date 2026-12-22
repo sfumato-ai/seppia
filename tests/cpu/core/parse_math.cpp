@@ -184,6 +184,30 @@ void test_check_and_log() {
     log::emit("test", "suite=core_parse_math ok=1");
 }
 
+void test_json_depth_guard() {
+    auto make_nested = [](int depth, char open_ch, char close_ch) {
+        std::string s;
+        s.reserve(static_cast<std::size_t>(depth) * 2u + 2u);
+        s.append(static_cast<std::size_t>(depth), open_ch);
+        s.append(static_cast<std::size_t>(depth), close_ch);
+        return s;
+    };
+    SEPPIA_TEST_CHECK(parse::check_json_depth("{}", 64));
+    SEPPIA_TEST_CHECK(parse::check_json_depth(make_nested(64, '[', ']'), 64));
+    SEPPIA_TEST_CHECK(!parse::check_json_depth(make_nested(65, '[', ']'), 64));
+    SEPPIA_TEST_CHECK(!parse::check_json_depth(make_nested(2048, '[', ']'), 64));
+    SEPPIA_TEST_CHECK(!parse::check_json_depth(make_nested(50000, '{', '}'), 64));
+
+    std::string deep_in_string = R"({"s":")";
+    deep_in_string.append(500, '[');
+    deep_in_string.append(R"(\"[{{{\")");
+    deep_in_string.append(500, '}');
+    deep_in_string.append(R"("})");
+    SEPPIA_TEST_CHECK(parse::check_json_depth(deep_in_string, 64));
+    SEPPIA_TEST_CHECK(parse::check_json_depth(R"({"a":[{"b":[1,2,3]}]})", 4));
+    SEPPIA_TEST_CHECK(!parse::check_json_depth(R"({"a":[{"b":[1,2,3]}]})", 3));
+}
+
 }  // namespace
 
 int main() {
@@ -193,5 +217,6 @@ int main() {
         test_parse();
         test_os_and_env();
         test_check_and_log();
+        test_json_depth_guard();
     });
 }

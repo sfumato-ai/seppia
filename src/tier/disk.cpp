@@ -33,6 +33,7 @@ constexpr uint64_t k_max_runtime_metadata = uint64_t{1} << 20;
 constexpr uint64_t k_max_image_digests = uint64_t{1} << 16;
 constexpr std::size_t k_direct_io_min_bytes = std::size_t{64} << 10;
 constexpr std::size_t k_direct_io_chunk_bytes = std::size_t{4} << 20;
+constexpr std::size_t k_restore_chunk_bytes = std::size_t{16} << 20;
 
 enum class WriteStatus : uint8_t { ok, io_error, budget_exceeded };
 
@@ -547,6 +548,86 @@ class DiskStore final : public Store {
         std::filesystem::last_write_time(
             it->file_path, std::filesystem::file_time_type::clock::now(), ec);
         return true;
+    }
+
+    bool restore_chunked(uint64_t id, std::size_t total_bytes, const ChunkReader& read_chunk,
+                         Stream stream, CancelToken cancel = {}) override {
+        if (cancel.is_requested()) return false;
+
+        std::filesystem::path file_path;
+        uint64_t payload_offset_bytes = 0;
+        uint64_t expected_checksum = 0;
+        {
+            std::lock_guard lock(mu_);
+            const auto it = std::find_if(slots_.begin(), slots_.end(),
+                                         [id](const Slot& s) { return s.id == id; });
+            if (it == slots_.end() || !it->is_restorable) return false;
+            if (total_bytes != it->meta->payload_bytes) {
+                throw std::invalid_argument(
+                    "tier::disk::restore_chunked: total_bytes mismatch payload_bytes");
+            }
+            file_path = it->file_path;
+            payload_offset_bytes = it->payload_offset_bytes;
+            expected_checksum = it->payload_checksum;
+        }
+
+        math::Checksum64 checksum{};
+        bool io_failed = false;
+        if (total_bytes > 0) {
+            try {
+                FileHandleGuard fh{os::open_readonly(file_path)};
+                const std::size_t chunk_cap = std::min(total_bytes, k_restore_chunk_bytes);
+                std::vector<std::byte> chunk_buf(chunk_cap);
+                for (std::size_t off = 0; off < total_bytes;) {
+                    if (cancel.is_requested()) return false;
+                    const std::size_t take = std::min(chunk_cap, total_bytes - off);
+                    os::pread_all(fh.handle, payload_offset_bytes + off, take, chunk_buf.data());
+                    checksum.update(chunk_buf.data(), take);
+                    if (cancel.is_requested()) return false;
+                    if (!read_chunk(off, take, chunk_buf.data(), false, stream)) return false;
+                    off += take;
+                }
+            } catch (const std::exception&) {
+                io_failed = true;
+            }
+        }
+        if (cancel.is_requested()) return false;
+
+        if (!io_failed && checksum.finish() == expected_checksum) {
+            std::lock_guard lock(mu_);
+            const auto it = std::find_if(slots_.begin(), slots_.end(),
+                                         [id](const Slot& s) { return s.id == id; });
+            if (it != slots_.end()) it->last_used_tick = ++clock_;
+            std::error_code ec;
+            std::filesystem::last_write_time(
+                file_path, std::filesystem::file_time_type::clock::now(), ec);
+            return true;
+        }
+
+        std::lock_guard lock(mu_);
+        const auto it = std::find_if(slots_.begin(), slots_.end(),
+                                     [id](const Slot& s) { return s.id == id; });
+        if (it == slots_.end()) return false;
+        const std::size_t idx = static_cast<std::size_t>(it - slots_.begin());
+        InspectResult re = inspect_file(it->file_path);
+        if (re.status == InspectStatus::ok && re.entry.has_value()) {
+            it->payload_offset_bytes = re.entry->payload_offset_bytes;
+            it->payload_checksum = re.entry->payload_checksum;
+            it->last_used_tick = ++clock_;
+            const std::size_t old_bytes = it->meta->payload_bytes;
+            const std::size_t new_bytes = re.entry->payload_bytes;
+            it->meta = std::make_shared<const Meta>(
+                Meta{it->id, std::move(re.entry->entry), new_bytes, Location::disk});
+            used_bytes_ = used_bytes_ - old_bytes + new_bytes;
+            return false;
+        }
+        if (re.status == InspectStatus::corrupt || re.status == InspectStatus::unreadable) {
+            discard_at_locked(idx);
+            return false;
+        }
+        used_bytes_ -= it->meta->payload_bytes;
+        slots_.erase(slots_.begin() + static_cast<std::ptrdiff_t>(idx));
+        return false;
     }
 
     void remove(uint64_t id) override {

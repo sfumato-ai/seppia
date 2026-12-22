@@ -2,6 +2,7 @@
 
 #include "core/check.h"
 #include "core/math.h"
+#include "core/parse.h"
 #include "core/perf.h"
 
 #include <dlpack/dlpack.h>
@@ -158,6 +159,10 @@ void normalize_schema_node(nlohmann::ordered_json& node, bool strict, int depth)
 }
 
 std::string prepare_schema_json(const std::string& raw_schema, bool strict) {
+    if (!parse::check_json_depth(raw_schema)) {
+        throw GrammarError(
+            "invalid response_format json_schema: nesting depth exceeds maximum limit");
+    }
     nlohmann::ordered_json parsed;
     try {
         parsed = nlohmann::ordered_json::parse(raw_schema);

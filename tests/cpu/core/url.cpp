@@ -595,6 +595,24 @@ void test_offline_tls_fail_closed_no_downgrade() {
     run_bad_tls_responder(bad_tls_record);
 }
 
+void test_rfc3986_redirect_target_resolution() {
+    const url::ParsedUrl base = url::parse("https://cdn.example.com/assets/v1/img.png?orig=1");
+    SEPPIA_TEST_EQ(url::detail::resolve_redirect_target(base, "?next=https://evil.example/"),
+                   std::string("https://cdn.example.com/assets/v1/img.png?next=https://evil.example/"));
+    SEPPIA_TEST_EQ(url::detail::resolve_redirect_target(base, "/cb?url=https://evil.example/a"),
+                   std::string("https://cdn.example.com/cb?url=https://evil.example/a"));
+    SEPPIA_TEST_EQ(url::detail::resolve_redirect_target(base, "#https://evil.example/frag"),
+                   std::string("https://cdn.example.com/assets/v1/img.png?orig=1#https://evil.example/frag"));
+    SEPPIA_TEST_EQ(url::detail::resolve_redirect_target(base, "//other.example.com/p.png"),
+                   std::string("https://other.example.com/p.png"));
+    SEPPIA_TEST_EQ(url::detail::resolve_redirect_target(base, "https://allowed.example/x.png"),
+                   std::string("https://allowed.example/x.png"));
+    SEPPIA_TEST_EQ(url::detail::resolve_redirect_target(base, "1bad://not-a-scheme"),
+                   std::string("https://cdn.example.com/assets/v1/1bad://not-a-scheme"));
+    SEPPIA_TEST_EQ(url::detail::resolve_redirect_target(base, "rel/path?k=http://evil.example/"),
+                   std::string("https://cdn.example.com/assets/v1/rel/path?k=http://evil.example/"));
+}
+
 }  // namespace
 
 int main() {
@@ -606,5 +624,6 @@ int main() {
         test_openai_image_url_integration();
         test_multithreaded_url_stress();
         test_offline_tls_fail_closed_no_downgrade();
+        test_rfc3986_redirect_target_resolution();
     });
 }

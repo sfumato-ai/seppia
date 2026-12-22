@@ -143,6 +143,7 @@ struct ModelSnapshot {
     int64_t created = 0;
     Sampling sampling_defaults{};
     bool has_vision = false;
+    bool is_healthy = true;
     image::GridSpec vision_grid{};
     int active_leases = 0;
     std::size_t parked_bytes = 0;
@@ -179,6 +180,9 @@ class ModelRouter {
     RouterResult clear_caches(std::string_view id = {}, tier::TierMask mask = tier::TierMask::all);
     RouterResult force_park_caches(std::string_view id = {}, std::size_t* parked_out = nullptr);
     RouterResult reload_with_loras(std::string_view id, std::vector<LoraAdapterSpec> loras);
+    RouterResult mutate_loras(
+        std::string_view id,
+        const std::function<RouterResult(std::vector<LoraAdapterSpec>&)>& mutator);
     std::vector<LoraAdapterSpec> configured_loras(std::string_view id) const;
 
     bool cancel_request(std::string_view id, CancelReason reason = CancelReason::admin_cancel);
@@ -187,9 +191,12 @@ class ModelRouter {
     void set_max_queue(int max_queue) noexcept;
     int max_queue() const noexcept { return max_queue_.load(std::memory_order_acquire); }
     int active_max_batch() const noexcept;
+    int effective_max_batch() const noexcept;
     bool set_max_batch_limit(int max_batch) noexcept;
 
     int ready_count() const noexcept;
+    bool has_unhealthy_model() const noexcept;
+    bool all_models_failed() const noexcept;
     std::size_t parked_bytes() const noexcept {
         return parked_total_bytes_.load(std::memory_order_acquire);
     }
@@ -212,6 +219,9 @@ class ModelRouter {
     std::size_t current_mem_avail_bytes() const noexcept;
     RouterResult for_each_ready_engine(std::string_view id,
                                        const std::function<void(Engine&)>& fn);
+    RouterResult reload_with_loras_serialized(const std::shared_ptr<ModelSlot>& slot,
+                                              std::vector<LoraAdapterSpec> loras);
+    void apply_max_batch_override(Engine& engine) const noexcept;
 
     RouterOptions opts_;
     ModelFactory factory_;
@@ -224,6 +234,7 @@ class ModelRouter {
     std::unordered_map<std::string, int> pending_swaps_;
     uint64_t lru_clock_ = 0;
     std::atomic<int> max_queue_{64};
+    std::atomic<int> max_batch_override_{0};
     std::atomic<std::size_t> parked_total_bytes_{0};
     bool draining_ = false;
     bool closed_ = false;

@@ -113,6 +113,8 @@ class Job {
     CancelToken cancel_token() const noexcept { return CancelToken{&cancel_reason_}; }
 
     void set_wake_callback(std::function<void()> cb);
+    void set_completion_sentinel(std::shared_ptr<void> sentinel);
+    void release_completion_sentinel() noexcept;
 
     std::optional<Clock::time_point> started_at() const;
     int reused_tokens() const noexcept { return reused_tokens_.load(std::memory_order_acquire); }
@@ -161,6 +163,7 @@ class Job {
     mutable std::mutex mu_;
     mutable std::condition_variable cv_;
     std::function<void()> wake_cb_;
+    std::shared_ptr<void> completion_sentinel_;
     std::deque<int32_t> tokens_;
     std::deque<TokenLogprob> logprobs_;
     std::optional<std::string> failure_;

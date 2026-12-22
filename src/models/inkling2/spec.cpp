@@ -1250,6 +1250,7 @@ SpecStats Inkling2Runtime::run_spec_decode(
 
         const int keep_round_acc = std::max(0, round_len - 1);
         ++stats.rounds;
+        stats.draft_tokens += std::max(0, m - 1);
         stats.accepted_tokens += keep_round_acc;
         stats.generated_tokens += emit_n;
         const bool hit_len = stats.generated_tokens >= max_new_tokens;

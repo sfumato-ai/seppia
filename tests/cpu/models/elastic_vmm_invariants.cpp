@@ -726,7 +726,7 @@ void test_strict_vmm_mock_500step_fuzz() {
         return true;
     };
     ops.restore_pages = [&](uint64_t store_id, std::span<const int32_t> pids,
-                            std::optional<models::SlotRef>) -> bool {
+                            std::optional<models::SlotRef>, CancelToken) -> bool {
         std::vector<std::byte> buf(pids.size() * 64u);
         if (!store.restore_bytes(store_id, buf)) return false;
         rt.unpack_pages(pids, std::nullopt, buf.data(), buf.size(), 0, nullptr);
@@ -992,7 +992,7 @@ engine::LoopHostOps make_inmem_tier_ops(StrictVmmMockRuntime& rt, InMemTierStore
         };
     }
     ops.restore_pages = [&](uint64_t store_id, std::span<const int32_t> pids,
-                            std::optional<models::SlotRef>) -> bool {
+                            std::optional<models::SlotRef>, CancelToken) -> bool {
         std::vector<std::byte> buf(pids.size() * 64u);
         if (!store.restore_bytes(store_id, buf)) return false;
         rt.unpack_pages(pids, std::nullopt, buf.data(), buf.size(), 0, nullptr);
@@ -1205,11 +1205,11 @@ void test_single_conversation_growth_under_elastic_vmm() {
         std::atomic<int> restore_calls{0};
         auto real_restore = ops.restore_pages;
         ops.restore_pages = [&](uint64_t store_id, std::span<const int32_t> pids,
-                                std::optional<models::SlotRef> slot) -> bool {
+                                std::optional<models::SlotRef> slot, CancelToken cancel) -> bool {
             if (restore_calls.fetch_add(1, std::memory_order_acq_rel) == 0) {
                 return false;
             }
-            return real_restore(store_id, pids, slot);
+            return real_restore(store_id, pids, slot, cancel);
         };
         engine::LoopConfig lcfg{};
         lcfg.prefill_chunk_tokens = 2048;
@@ -1428,7 +1428,7 @@ void test_three_tier_vram_ram_disk_roundtrip() {
         return true;
     };
     ops.restore_pages = [&](uint64_t store_id, std::span<const int32_t> pids,
-                            std::optional<models::SlotRef>) -> bool {
+                            std::optional<models::SlotRef>, CancelToken) -> bool {
         const auto m = store.meta(store_id);
         std::vector<std::byte> buf(pids.size() * k_page_blob_bytes, std::byte{0});
         if (!store.restore_bytes(store_id, buf)) return false;
@@ -1592,7 +1592,7 @@ void test_randomized_vmm_tier_state_machine_property_suite() {
             return true;
         };
         ops.restore_pages = [&](uint64_t store_id, std::span<const int32_t> pids,
-                                std::optional<models::SlotRef>) -> bool {
+                                std::optional<models::SlotRef>, CancelToken) -> bool {
             if (inject_transient_refusal.exchange(false, std::memory_order_acq_rel)) {
                 transient_refusals_hit.fetch_add(1, std::memory_order_relaxed);
                 return false;
@@ -1782,7 +1782,7 @@ void test_vision_bg_park_and_shrink_protected_id() {
             return true;
         };
         ops.restore_pages = [&](uint64_t store_id, std::span<const int32_t> pids,
-                                std::optional<models::SlotRef>) -> bool {
+                                std::optional<models::SlotRef>, CancelToken) -> bool {
             std::vector<std::byte> buf(pids.size() * 32u);
             return store.restore_bytes(store_id, buf);
         };
@@ -1845,7 +1845,7 @@ void test_vision_bg_park_and_shrink_protected_id() {
             return true;
         };
         ops.restore_pages = [&](uint64_t store_id, std::span<const int32_t> pids,
-                                std::optional<models::SlotRef>) -> bool {
+                                std::optional<models::SlotRef>, CancelToken) -> bool {
             std::vector<std::byte> buf(pids.size() * k_page_bytes);
             return tight_store.restore_bytes(store_id, buf);
         };

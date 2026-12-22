@@ -586,6 +586,174 @@ void test_live_inflight_gauges_mid_stream() {
     SEPPIA_TEST_EQ(stats_idle.at("live").at("decode_tok_s").get<double>(), 0.0);
 }
 
+class SpecStatsEngine final : public Engine {
+  public:
+    SpecStatsEngine(std::string id, std::vector<int32_t> reply, bool flood_slow_loris = false)
+        : id_(std::move(id)), reply_(std::move(reply)), flood_slow_loris_(flood_slow_loris) {}
+
+    std::string_view model_id() const noexcept override { return id_; }
+    int max_ctx_tokens() const noexcept override { return 4096; }
+    bool has_vision() const noexcept override { return false; }
+    LiveStats live_stats() const override {
+        LiveStats st{};
+        st.model_id = id_;
+        st.max_ctx_tokens = 4096;
+        return st;
+    }
+    GenerateStats generate(
+        const Prompt& prompt, int, const Sampling&, std::span<const int32_t>,
+        const std::function<bool(std::span<const int32_t>)>& on_tokens, CancelToken cancel,
+        const std::function<void(int, int)>& on_prefill,
+        const std::function<void(std::span<const TokenLogprob>)>&,
+        const std::function<void(int, int)>&) override {
+        if (on_prefill) on_prefill(0, 0);
+        GenerateStats st{};
+        st.prompt_tokens = static_cast<int>(prompt.ids.size());
+        if (flood_slow_loris_) {
+            const std::vector<int32_t> chunk(1024, reply_.front());
+            for (int i = 0; i < 40 && !cancel.is_requested(); ++i) {
+                if (!on_tokens(chunk)) break;
+            }
+            st.finish = FinishReason::cancelled;
+            return st;
+        }
+        (void)on_tokens(reply_);
+        st.generated_tokens = static_cast<int>(reply_.size());
+        st.spec_rounds = 3;
+        st.spec_draft_tokens = 12;
+        st.spec_accepted_tokens = 9;
+        st.finish = FinishReason::stop;
+        return st;
+    }
+
+  private:
+    std::string id_;
+    std::vector<int32_t> reply_;
+    bool flood_slow_loris_ = false;
+};
+
+void test_wave_r4_rejection_metrics_spec_draft_tokens_and_slow_loris() {
+    const text::ChatFormat fmt = test::make_qwen4_chat_format();
+    const std::vector<int32_t> toks = fmt.tokenizer().encode("</think>ok<|im_end|>", true);
+
+    {
+        SpecStatsEngine eng("spec-m", toks, false);
+        serve::ServerOptions opts;
+        opts.model_id = "spec-m";
+        opts.http.max_body_bytes = 256;
+        opts.http.max_header_bytes = 512;
+        opts.http.max_connections = 2;
+        auto router = test::make_single_model_router(eng, fmt, opts);
+        serve::Server server(*router, opts);
+        SEPPIA_TEST_CHECK(server.bind("127.0.0.1", 0));
+        server.start();
+        const int port = server.port();
+
+        auto raw_req = [&](std::string_view req) {
+            test::SocketGuard s(test::connect_raw(port));
+            test::send_all(s.fd, req);
+            std::string out;
+            char buf[2048];
+            for (;;) {
+                const auto n = ::recv(s.fd, buf, static_cast<int>(sizeof(buf)), 0);
+                if (n <= 0) break;
+                out.append(buf, static_cast<std::size_t>(n));
+            }
+            return out;
+        };
+
+        const std::string r411 = raw_req(
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+        SEPPIA_TEST_CHECK(r411.find("HTTP/1.1 411") == 0);
+
+        const std::string big(400, 'x');
+        const std::string r413 = raw_req(
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: " +
+            std::to_string(big.size()) + "\r\nConnection: close\r\n\r\n" + big);
+        SEPPIA_TEST_CHECK(r413.find("HTTP/1.1 413") == 0);
+
+        const std::string big_hdr(600, 'a');
+        const std::string r431 =
+            raw_req("GET /livez HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Pad: " + big_hdr + "\r\n\r\n");
+        SEPPIA_TEST_CHECK(r431.find("HTTP/1.1 431") == 0);
+
+        {
+            test::SocketGuard h1(test::connect_raw(port));
+            test::SocketGuard h2(test::connect_raw(port));
+            const auto wait_conn = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+            while (server.stats().active_connections < 2 &&
+                   std::chrono::steady_clock::now() < wait_conn) {
+                std::this_thread::yield();
+            }
+            const std::string r503 = raw_req("GET /livez HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+            SEPPIA_TEST_CHECK(r503.find("HTTP/1.1 503") == 0);
+            SEPPIA_TEST_CHECK(r503.find("Retry-After: 1") != std::string::npos);
+            SEPPIA_TEST_CHECK(r503.find("X-Request-Id: ") != std::string::npos);
+        }
+
+        const auto wait_zero = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+        while (server.stats().active_connections > 0 &&
+               std::chrono::steady_clock::now() < wait_zero) {
+            std::this_thread::yield();
+        }
+
+        httplib::Client cli("127.0.0.1", port);
+        cli.set_read_timeout(5, 0);
+        const auto chat_res = test::post_json(cli, "/v1/chat/completions",
+                                              test::chat_req("spec-m", "hi"), 200);
+        SEPPIA_TEST_CHECK(chat_res.contains("choices"));
+
+        const auto prom = test::get_raw(cli, "/metrics", 200);
+        validate_prometheus_004(prom.body);
+        SEPPIA_TEST_CHECK(
+            prom.body.find(
+                "seppia_requests_rejected_total{code=\"411\",reason=\"length_required\"} 1") !=
+            std::string::npos);
+        SEPPIA_TEST_CHECK(
+            prom.body.find(
+                "seppia_requests_rejected_total{code=\"413\",reason=\"payload_too_large\"} 1") !=
+            std::string::npos);
+        SEPPIA_TEST_CHECK(
+            prom.body.find(
+                "seppia_requests_rejected_total{code=\"431\",reason=\"header_too_large\"} 1") !=
+            std::string::npos);
+        SEPPIA_TEST_CHECK(
+            prom.body.find(
+                "seppia_requests_rejected_total{code=\"503\",reason=\"server_busy\"} 1") !=
+            std::string::npos);
+        SEPPIA_TEST_CHECK(
+            prom.body.find("seppia_spec_draft_tokens_total{model=\"spec-m\"} 12") !=
+            std::string::npos);
+        SEPPIA_TEST_CHECK(
+            prom.body.find("seppia_spec_accepted_tokens_total{model=\"spec-m\"} 9") !=
+            std::string::npos);
+
+        server.stop();
+    }
+
+    {
+        SpecStatsEngine eng("slow-m", toks, true);
+        serve::ServerOptions opts;
+        opts.model_id = "slow-m";
+        auto router = test::make_single_model_router(eng, fmt, opts);
+        serve::Server server(*router, opts);
+        SEPPIA_TEST_CHECK(server.bind("127.0.0.1", 0));
+        server.start();
+        httplib::Client cli("127.0.0.1", server.port());
+        cli.set_read_timeout(5, 0);
+        (void)cli.Post("/v1/chat/completions",
+                       test::chat_req("slow-m", "flood", {{"stream", false}}).dump(),
+                       "application/json");
+        const auto prom = test::get_raw(cli, "/metrics", 200);
+        validate_prometheus_004(prom.body);
+        SEPPIA_TEST_CHECK(
+            prom.body.find(
+                "seppia_requests_cancelled_total{model=\"slow-m\",source=\"client_disconnect\"} 1") !=
+            std::string::npos);
+        server.stop();
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -594,5 +762,6 @@ int main() {
         test_probes_auth_admin_split_and_drain();
         test_cached_tokens_billing_tiers_and_perf_scope();
         test_live_inflight_gauges_mid_stream();
+        test_wave_r4_rejection_metrics_spec_draft_tokens_and_slow_loris();
     });
 }

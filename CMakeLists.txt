@@ -202,6 +202,7 @@ seppia_static_library(seppia_core_host
   src/core/os/term.cpp
   src/core/os/tls.cpp
   src/core/pack_v3.cpp
+  src/core/parse.cpp
   src/core/perf.cpp
   src/core/safetensors.cpp
   src/core/url.cpp

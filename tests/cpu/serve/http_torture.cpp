@@ -1,3 +1,4 @@
+#include "core/log.h"
 #include "core/os.h"
 #include "engine/fake.h"
 #include "serve/http.h"
@@ -83,6 +84,8 @@ class ControlledEngine final : public Engine {
     std::string_view model_id() const noexcept override { return id_; }
     int max_ctx_tokens() const noexcept override { return 16384; }
     bool has_vision() const noexcept override { return false; }
+    bool is_healthy() const noexcept override { return healthy_.load(std::memory_order_acquire); }
+    void set_healthy(bool v) noexcept { healthy_.store(v, std::memory_order_release); }
     LiveStats live_stats() const override {
         LiveStats st{};
         st.model_id = id_;
@@ -104,6 +107,7 @@ class ControlledEngine final : public Engine {
   private:
     GenerateFn fn_;
     std::string id_;
+    std::atomic<bool> healthy_{true};
 };
 
 std::vector<int32_t> make_reply_tokens(const text::ChatFormat& fmt, std::string_view text) {
@@ -558,6 +562,213 @@ void test_configure_socket_sets_tcp_nodelay() {
     SEPPIA_TEST_CHECK(nodelay != 0);
 }
 
+void test_wave_r4_depth_dos_dup_host_head_cors_zdr_rpm_and_readyz() {
+    const text::ChatFormat fmt = test::make_inkling2_test_format();
+    FakeConfig cfg;
+    cfg.model_id = "r4-http";
+    cfg.has_vision = true;
+    cfg.responder = [&](const Prompt&) { return make_reply_tokens(fmt, "ok"); };
+
+    serve::ServerOptions opts;
+    opts.model_id = "r4-http";
+    opts.cors_origin = "*";
+    opts.admin_api_key = "adm-r4";
+    opts.separate_admin_listener = true;
+    opts.admin_host = "127.0.0.1";
+    opts.admin_port = 0;
+    opts.http.max_body_bytes = 2u << 20;
+    test::TestServer ts(std::move(cfg), fmt, opts);
+    httplib::Client adm("127.0.0.1", ts.server.admin_port());
+    adm.set_read_timeout(5, 0);
+    const httplib::Headers adm_hdr{{"X-Admin-Key", "adm-r4"}};
+
+    auto make_deep_json = [](int depth) {
+        std::string s = R"({"x":)";
+        s.append(static_cast<std::size_t>(depth), '[');
+        s.append(static_cast<std::size_t>(depth), ']');
+        s += "}";
+        return s;
+    };
+    for (int depth : {2048, 16000, 50000}) {
+        const std::string payload = make_deep_json(depth);
+        for (const char* path : {"/v1/chat/completions", "/v1/messages", "/v1/responses",
+                                 "/v1/messages/count_tokens"}) {
+            const auto r = ts.cli.Post(path, payload, "application/json");
+            SEPPIA_TEST_CHECK(r != nullptr && r->status == 400);
+        }
+        const int expected_admin_status =
+            payload.size() > serve::k_admin_max_body_bytes ? 413 : 400;
+        const auto ar = adm.Post("/admin/cache/flush", adm_hdr, payload, "application/json");
+        SEPPIA_TEST_CHECK(ar != nullptr && ar->status == expected_admin_status);
+        const auto lr = adm.Patch("/admin/limits", adm_hdr, payload, "application/json");
+        SEPPIA_TEST_CHECK(lr != nullptr && lr->status == expected_admin_status);
+    }
+
+    {
+        std::string deep_schema = R"({"type":"object","properties":{"a":)";
+        for (int i = 0; i < 80; ++i) deep_schema += R"({"type":"object","properties":{"a":)";
+        deep_schema += R"({"type":"string"})";
+        for (int i = 0; i < 80; ++i) deep_schema += "}}";
+        deep_schema += "}}";
+        const std::string req =
+            R"({"model":"r4-http","messages":[{"role":"user","content":"hi"}],)"
+            R"("response_format":{"type":"json_schema","json_schema":{"name":"deep","schema":)" +
+            deep_schema + "}}}";
+        const auto r = ts.cli.Post("/v1/chat/completions", req, "application/json");
+        SEPPIA_TEST_CHECK(r != nullptr && r->status == 400);
+    }
+
+    {
+        const std::string dup_host = raw_send_and_drain(
+            ts.server.port(),
+            "GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nHost: evil.example\r\n"
+            "Connection: close\r\n\r\n");
+        SEPPIA_TEST_CHECK(dup_host.find("HTTP/1.1 400") == 0);
+    }
+
+    for (const char* path : {"/health", "/readyz", "/livez", "/v1/models"}) {
+        const auto g = ts.cli.Get(path);
+        const auto h = ts.cli.Head(path);
+        SEPPIA_TEST_CHECK(g != nullptr && g->status == 200);
+        SEPPIA_TEST_CHECK(h != nullptr && h->status == 200);
+        SEPPIA_TEST_CHECK(h->body.empty());
+        SEPPIA_TEST_EQ(h->get_header_value("Content-Length"), std::to_string(g->body.size()));
+    }
+
+    {
+        const auto opt = ts.cli.Options("/v1/messages");
+        SEPPIA_TEST_CHECK(opt != nullptr && opt->status == 204);
+        const std::string allow_hdrs = opt->get_header_value("Access-Control-Allow-Headers");
+        for (const char* needed : {"anthropic-beta", "anthropic-dangerous-direct-browser-access",
+                                   "openai-beta", "openai-organization", "openai-project",
+                                   "x-stainless-os"}) {
+            SEPPIA_TEST_CHECK(allow_hdrs.find(needed) != std::string::npos);
+        }
+    }
+
+    {
+        const Json ct_alias = {
+            {"model", "claude-sonnet-4-20250514"},
+            {"messages", Json::array({{{"role", "user"}, {"content", "hi"}}})},
+        };
+        const auto r = ts.cli.Post("/v1/messages/count_tokens", ct_alias.dump(), "application/json");
+        SEPPIA_TEST_CHECK(r != nullptr && r->status == 200);
+    }
+
+    {
+        int probe_port = 0;
+        const os::SocketHandle probe_fd = os::listen_tcp("127.0.0.1", 0, 8, probe_port);
+        SEPPIA_TEST_CHECK(probe_fd != os::k_invalid_socket && probe_port > 0);
+        std::atomic<int> accepted_conns{0};
+        std::atomic<bool> stop_probe{false};
+        std::thread probe_srv([&] {
+            while (!stop_probe.load(std::memory_order_acquire)) {
+                if (os::wait_socket(probe_fd, true, false, 20)) {
+                    const os::SocketHandle c = os::accept_nonblock(probe_fd);
+                    if (c != os::k_invalid_socket) {
+                        accepted_conns.fetch_add(1, std::memory_order_acq_rel);
+                        os::close_socket(c);
+                    }
+                }
+            }
+        });
+
+        const std::string img_url = "https://127.0.0.1:" + std::to_string(probe_port) + "/img.png";
+        const Json img_req = {
+            {"model", "r4-http"},
+            {"messages",
+             Json::array({{{"role", "user"},
+                           {"content", Json::array({{{"type", "image_url"},
+                                                     {"image_url", {{"url", img_url}}}}})}}})},
+        };
+
+        const auto p_rl = adm.Patch("/admin/limits", adm_hdr, R"({"rpm_limit":1})", "application/json");
+        SEPPIA_TEST_CHECK(p_rl != nullptr && p_rl->status == 200);
+        const auto ok1 = ts.cli.Post(
+            "/v1/chat/completions",
+            Json{{"model", "r4-http"},
+                 {"messages", Json::array({{{"role", "user"}, {"content", "consume rpm"}}})}}
+                .dump(),
+            "application/json");
+        SEPPIA_TEST_CHECK(ok1 != nullptr && ok1->status == 200);
+        const auto rej_429 = ts.cli.Post("/v1/chat/completions", img_req.dump(), "application/json");
+        SEPPIA_TEST_CHECK(rej_429 != nullptr && rej_429->status == 429);
+        SEPPIA_TEST_EQ(accepted_conns.load(std::memory_order_acquire), 0);
+
+        const auto p_clr = adm.Patch("/admin/limits", adm_hdr, R"({"rpm_limit":0})", "application/json");
+        SEPPIA_TEST_CHECK(p_clr != nullptr && p_clr->status == 200);
+
+        log::set_zdr(true);
+        const auto zdr_res = ts.cli.Post("/v1/chat/completions", img_req.dump(), "application/json");
+        log::set_zdr(false);
+        SEPPIA_TEST_CHECK(zdr_res != nullptr && zdr_res->status == 400);
+        SEPPIA_TEST_EQ(accepted_conns.load(std::memory_order_acquire), 0);
+
+        stop_probe.store(true, std::memory_order_release);
+        probe_srv.join();
+        os::close_socket(probe_fd);
+    }
+
+    {
+        ControlledEngine eng(
+            [&](const Prompt& prompt, int, const Sampling&, std::span<const int32_t>,
+                const std::function<bool(std::span<const int32_t>)>& on_tokens,
+                CancelToken) -> GenerateStats {
+                const auto toks = make_reply_tokens(fmt, "ok");
+                (void)on_tokens(toks);
+                GenerateStats st{};
+                st.prompt_tokens = static_cast<int>(prompt.ids.size());
+                st.generated_tokens = static_cast<int>(toks.size());
+                st.finish = FinishReason::stop;
+                return st;
+            },
+            "health-m");
+
+        serve::ServerOptions hopts;
+        hopts.model_id = "health-m";
+        auto router = test::make_single_model_router(eng, fmt, hopts);
+        serve::Server srv(*router, hopts);
+        SEPPIA_TEST_CHECK(srv.bind("127.0.0.1", 0));
+        srv.start();
+        httplib::Client cli("127.0.0.1", srv.port());
+        cli.set_read_timeout(5, 0);
+        const auto r0 = cli.Get("/readyz");
+        SEPPIA_TEST_CHECK(r0 != nullptr && r0->status == 200);
+        eng.set_healthy(false);
+        const auto r1 = cli.Get("/readyz");
+        SEPPIA_TEST_CHECK(r1 != nullptr && r1->status == 503);
+        const auto h1 = cli.Get("/health");
+        SEPPIA_TEST_CHECK(h1 != nullptr && h1->status == 200);
+        SEPPIA_TEST_CHECK(!Json::parse(h1->body).at("ready").get<bool>());
+        srv.stop();
+    }
+
+    {
+        serve::ModelSpec spec;
+        spec.id = "broken-lazy";
+        spec.device_indices = {0};
+        spec.max_model_len = 4096;
+        serve::RouterOptions ropts;
+        ropts.max_loaded_models = 1;
+        serve::ModelRouter router({spec}, ropts, [](const serve::ModelSpec&) -> serve::LoadedModel {
+            throw std::runtime_error("fatal load failure");
+        });
+        serve::ServerOptions lopts;
+        lopts.lazy_models = true;
+        serve::Server srv(router, lopts);
+        SEPPIA_TEST_CHECK(srv.bind("127.0.0.1", 0));
+        srv.start();
+        httplib::Client cli("127.0.0.1", srv.port());
+        cli.set_read_timeout(5, 0);
+        const auto before = cli.Get("/readyz");
+        SEPPIA_TEST_CHECK(before != nullptr && before->status == 200);
+        SEPPIA_TEST_CHECK(!router.load("broken-lazy").ok());
+        const auto after = cli.Get("/readyz");
+        SEPPIA_TEST_CHECK(after != nullptr && after->status == 503);
+        srv.stop();
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -567,5 +778,6 @@ int main() {
         test_torture_stop_with_active_sse_and_queued_jobs();
         test_torture_concurrent_backpressure_and_mixed_endpoints();
         test_configure_socket_sets_tcp_nodelay();
+        test_wave_r4_depth_dos_dup_host_head_cors_zdr_rpm_and_readyz();
     });
 }

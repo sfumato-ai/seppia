@@ -66,7 +66,50 @@ bool is_public_post_path(std::string_view path) noexcept {
 
 std::string_view allowed_public_methods(std::string_view path, bool cors_enabled) noexcept {
     if (is_public_post_path(path)) return cors_enabled ? "POST, OPTIONS" : "POST";
-    return cors_enabled ? "GET, OPTIONS" : "GET";
+    return cors_enabled ? "GET, HEAD, OPTIONS" : "GET, HEAD";
+}
+
+RejectReason reject_reason_for_reactor_status(int status) noexcept {
+    switch (status) {
+        case 411: return RejectReason::length_required;
+        case 413: return RejectReason::payload_too_large;
+        case 431: return RejectReason::header_too_large;
+        case 503: return RejectReason::server_busy;
+        default: return RejectReason::bad_request;
+    }
+}
+
+bool valid_header_token(std::string_view s) noexcept {
+    if (s.empty() || s.size() > 64) return false;
+    for (unsigned char c : s) {
+        const bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                        (c >= '0' && c <= '9') || c == '-' || c == '_';
+        if (!ok) return false;
+    }
+    return true;
+}
+
+std::string build_cors_allow_headers(std::string_view requested_headers) {
+    std::string out =
+        "Authorization, Content-Type, X-API-Key, X-Request-Id, "
+        "X-Seppia-Cache-Namespace, anthropic-version, anthropic-beta, "
+        "anthropic-dangerous-direct-browser-access, openai-beta, openai-organization, "
+        "openai-project, traceparent, x-stainless-arch, x-stainless-async, "
+        "x-stainless-helper-method, x-stainless-lang, x-stainless-os, "
+        "x-stainless-package-version, x-stainless-retry-count, x-stainless-runtime, "
+        "x-stainless-runtime-version, x-stainless-timeout";
+    if (requested_headers.empty()) return out;
+    const std::string lower_base = parse::ascii_lower(out);
+    for (std::string_view tok : parse::split(requested_headers, ',')) {
+        tok = parse::trim_ascii(tok);
+        if (!valid_header_token(tok)) continue;
+        const std::string low = parse::ascii_lower(tok);
+        if (!low.starts_with("x-stainless-")) continue;
+        if (lower_base.find(low) != std::string::npos) continue;
+        out += ", ";
+        out += low;
+    }
+    return out;
 }
 
 bool admin_path_needs_key(std::string_view path) noexcept {
@@ -83,8 +126,13 @@ ApiProtocol protocol_for_path(std::string_view path) noexcept {
 }
 
 bool hosts_collide(std::string_view a, std::string_view b) noexcept {
-    const std::string la = parse::ascii_lower(parse::trim_ascii(a));
-    const std::string lb = parse::ascii_lower(parse::trim_ascii(b));
+    auto norm = [](std::string_view s) {
+        s = parse::trim_ascii(s);
+        if (s.size() >= 2 && s.front() == '[' && s.back() == ']') s = s.substr(1, s.size() - 2);
+        return parse::ascii_lower(s);
+    };
+    const std::string la = norm(a);
+    const std::string lb = norm(b);
     return la == lb || la == "0.0.0.0" || lb == "0.0.0.0" || la == "::" || lb == "::";
 }
 
@@ -262,8 +310,12 @@ struct Server::Impl {
         admin = std::make_unique<Admin>(std::move(adeps));
 
         auto make_server = [&](bool is_admin_listener) {
+            AsyncServerOptions srv_http = http_opts;
+            srv_http.on_reject = [this](int status) {
+                metrics.record_rejection(status, reject_reason_for_reactor_status(status));
+            };
             return std::make_unique<AsyncServer>(
-                http_opts,
+                std::move(srv_http),
                 [this, is_admin_listener](const HttpRequest& req) {
                     return is_fast_route(req, is_admin_listener);
                 },
@@ -329,9 +381,12 @@ struct Server::Impl {
 
     bool is_fast_route(const HttpRequest& req, bool is_admin_listener) const noexcept {
         if (req.method == "OPTIONS") return true;
-        if (req.method != "GET") return false;
+        const bool is_get = (req.method == "GET");
+        const bool is_public_head = (!is_admin_listener && req.method == "HEAD");
+        if (!is_get && !is_public_head) return false;
         if (req.path == "/admin/events") return false;
         if (!route_allowed(req.path, is_admin_listener)) return true;
+        if (is_public_head && is_public_post_path(req.path)) return false;
         return req.path == "/livez" || req.path == "/readyz" || req.path == "/ready" ||
                req.path == "/health" || req.path == "/openapi.json" || req.path == "/metrics" ||
                req.path == "/v1/models" || req.path.starts_with("/v1/models/") || req.path == "/" ||
@@ -444,24 +499,23 @@ struct Server::Impl {
         return true;
     }
 
-    HttpResponse handle_options(std::string_view path,
+    HttpResponse handle_options(const HttpRequest& req,
                                 std::vector<std::pair<std::string, std::string>> hdrs) const {
         HttpResponse res;
         res.headers = std::move(hdrs);
         if (cors_origin.empty()) {
             res.status = 405;
-            if (route_allowed(path, false)) {
-                res.set_header("Allow", std::string(allowed_public_methods(path, false)));
+            if (route_allowed(req.path, false)) {
+                res.set_header("Allow", std::string(allowed_public_methods(req.path, false)));
             }
             res.body = dump(error_body(405, "CORS preflight disabled"));
             return res;
         }
         res.status = 204;
         res.set_header("Access-Control-Allow-Origin", cors_origin);
-        res.set_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
+        res.set_header("Access-Control-Allow-Methods", "GET, HEAD, POST, OPTIONS");
         res.set_header("Access-Control-Allow-Headers",
-                       "Authorization, Content-Type, X-API-Key, X-Request-Id, "
-                       "X-Seppia-Cache-Namespace, anthropic-version, traceparent");
+                       build_cors_allow_headers(req.header("Access-Control-Request-Headers")));
         res.set_header("Access-Control-Max-Age", "86400");
         return res;
     }
@@ -486,6 +540,14 @@ struct Server::Impl {
     }
 
     HttpResponse handle_fast(const HttpRequest& req, bool is_admin_listener) {
+        const bool is_head = (!is_admin_listener && req.method == "HEAD");
+        auto finalize_fast = [is_head](HttpResponse res) -> HttpResponse {
+            if (is_head && res.status != 204) {
+                res.set_header("Content-Length", std::to_string(res.body.size()));
+                res.body.clear();
+            }
+            return res;
+        };
         const std::string_view p = req.path;
         if (req.method != "OPTIONS" && !route_allowed(p, is_admin_listener)) {
             metrics.record_rejection(404, RejectReason::not_found);
@@ -494,8 +556,8 @@ struct Server::Impl {
                 h.emplace_back("X-Frame-Options", "DENY");
                 h.emplace_back("Content-Security-Policy", "frame-ancestors 'none'");
             }
-            return make_json_response(404, error_body(404, "no route for GET " + req.path),
-                                      std::move(h));
+            return finalize_fast(make_json_response(
+                404, error_body(404, "no route for " + req.method + " " + req.path), std::move(h)));
         }
         std::string req_id;
         std::string presented;
@@ -503,30 +565,38 @@ struct Server::Impl {
         std::vector<std::pair<std::string, std::string>> hdrs;
         HttpResponse reject;
         if (!prepare_request(req, is_admin_listener, req_id, trace, hdrs, reject, presented)) {
-            return reject;
+            return finalize_fast(std::move(reject));
         }
-        if (req.method == "OPTIONS") return handle_options(p, std::move(hdrs));
+        if (req.method == "OPTIONS") return handle_options(req, std::move(hdrs));
 
         const ServerPhase cur_phase = phase.load(std::memory_order_acquire);
         const bool is_draining =
             (cur_phase == ServerPhase::draining || cur_phase == ServerPhase::stopped);
+        const bool any_unhealthy = router.has_unhealthy_model();
+        const bool all_failed = router.all_models_failed();
         const int ready_models = router.ready_count();
-        const bool is_ready =
-            (cur_phase == ServerPhase::ready && (ready_models > 0 || lazy_models));
+        const bool is_ready = cur_phase == ServerPhase::ready && !any_unhealthy &&
+                              (ready_models > 0 || (lazy_models && !all_failed));
 
         if (p == "/livez") {
-            return make_json_response(200, Json{{"status", "ok"}, {"alive", true}}, std::move(hdrs));
+            return finalize_fast(
+                make_json_response(200, Json{{"status", "ok"}, {"alive", true}}, std::move(hdrs)));
         }
         if (p == "/ready" || p == "/readyz") {
             if (!is_ready) hdrs.emplace_back("Retry-After", "2");
-            const char* st = is_ready ? "ok" : (is_draining ? "draining" : "loading");
-            return make_json_response(
+            const char* st = is_ready        ? "ok"
+                             : is_draining   ? "draining"
+                             : any_unhealthy ? "unhealthy"
+                             : all_failed    ? "load_failed"
+                                             : "loading";
+            return finalize_fast(make_json_response(
                 is_ready ? 200 : 503,
                 Json{{"status", st}, {"ready", is_ready}, {"models_ready", ready_models}},
-                std::move(hdrs));
+                std::move(hdrs)));
         }
         if (p == "/health") {
-            return make_json_response(200, chat.health_json(is_ready, is_draining), std::move(hdrs));
+            return finalize_fast(
+                make_json_response(200, chat.health_json(is_ready, is_draining), std::move(hdrs)));
         }
         if (p == "/openapi.json") {
             HttpResponse res;
@@ -534,7 +604,7 @@ struct Server::Impl {
             res.content_type = "application/json; charset=utf-8";
             res.headers = std::move(hdrs);
             res.body = openapi_spec_json();
-            return res;
+            return finalize_fast(std::move(res));
         }
         if (p == "/metrics") {
             HttpResponse res;
@@ -542,35 +612,37 @@ struct Server::Impl {
             res.content_type = "text/plain; version=0.0.4; charset=utf-8";
             res.headers = std::move(hdrs);
             res.body = metrics.render_prometheus(&router);
-            return res;
+            return finalize_fast(std::move(res));
         }
         if (p == "/" || p == "/index.html") {
-            return serve_html(req, k_web_ui_html, false, std::move(hdrs));
+            return finalize_fast(serve_html(req, k_web_ui_html, false, std::move(hdrs)));
         }
         if (p == "/hud") {
-            return serve_html(req, k_admin_ui_html, !is_admin_listener, std::move(hdrs));
+            return finalize_fast(
+                serve_html(req, k_admin_ui_html, !is_admin_listener, std::move(hdrs)));
         }
         if (p == "/admin") {
-            return serve_html(req, k_admin_ui_html, false, std::move(hdrs));
+            return finalize_fast(serve_html(req, k_admin_ui_html, false, std::move(hdrs)));
         }
         if (p == "/v1/models") {
-            return make_json_response(200, chat.models_list_json(), std::move(hdrs));
+            return finalize_fast(make_json_response(200, chat.models_list_json(), std::move(hdrs)));
         }
         if (p.starts_with("/v1/models/")) {
             const std::string_view mid = p.substr(11);
             if (auto card = chat.model_card_by_id(mid)) {
-                return make_json_response(200, *card, std::move(hdrs));
+                return finalize_fast(make_json_response(200, *card, std::move(hdrs)));
             }
             metrics.record_rejection(404, RejectReason::unknown_model);
-            return make_json_response(
+            return finalize_fast(make_json_response(
                 404, error_body(404, "model not found: " + std::string(mid), "model"),
-                std::move(hdrs));
+                std::move(hdrs)));
         }
         if (p == "/v1/stats") {
-            return make_json_response(200, chat.live_stats_json(), std::move(hdrs));
+            return finalize_fast(make_json_response(200, chat.live_stats_json(), std::move(hdrs)));
         }
         if (p == "/v1/stats/history") {
-            return make_json_response(200, stats_history->history_json(&metrics), std::move(hdrs));
+            return finalize_fast(
+                make_json_response(200, stats_history->history_json(&metrics), std::move(hdrs)));
         }
         if (p == "/v1/logs") {
             Json arr = Json::array();
@@ -589,14 +661,15 @@ struct Server::Impl {
                     });
                 }
             }
-            return make_json_response(200, Json{{"logs", std::move(arr)}}, std::move(hdrs));
+            return finalize_fast(
+                make_json_response(200, Json{{"logs", std::move(arr)}}, std::move(hdrs)));
         }
         if (is_admin_listener && (p == "/admin/requests" || p == "/admin/limits")) {
             return admin->handle(req, std::move(hdrs));
         }
         metrics.record_rejection(404, RejectReason::not_found);
-        return make_json_response(404, error_body(404, "no route for GET " + req.path),
-                                  std::move(hdrs));
+        return finalize_fast(make_json_response(
+            404, error_body(404, "no route for " + req.method + " " + req.path), std::move(hdrs)));
     }
 
     void handle_async(HttpRequest req, AsyncResponseHandle handle, bool is_admin_listener) {
@@ -733,10 +806,10 @@ struct Server::Impl {
             ++drain_epoch;
             drain_cv.notify_all();
         }
-        chat.close();
         if (admin_server) admin_server->stop();
         if (public_server) public_server->stop();
         router.close();
+        chat.close();
     }
 };
 

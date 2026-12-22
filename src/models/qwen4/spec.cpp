@@ -738,6 +738,7 @@ SpecStats Qwen4Runtime::run_spec_decode(
         const bool paged_slot0 = (slot0_block_table() != nullptr);
 
         int accepted = 0;
+        int round_draft_tokens = 0;
         int32_t next_tok = 0;
         int wide_proposed = 0;
         bool tree_ctx_preproj = false;
@@ -746,6 +747,7 @@ SpecStats Qwen4Runtime::run_spec_decode(
         int next_gdn_bank = 0;
 
         if (is_tree) {
+            round_draft_tokens = std::max(0, tree_m - 1);
             ensure_kv_capacity(round_pos + tree_m);
             next_gdn_bank = state_->pending_gdn.cur_bank ^ 1;
             StepInDev& in = stage_deferred_in(round_pos, next_gdn_bank, tree_m);
@@ -881,6 +883,7 @@ SpecStats Qwen4Runtime::run_spec_decode(
                                                              static_cast<std::size_t>(k_draft)));
                 }
             }
+            round_draft_tokens = std::max(0, k_draft);
 
             if (k_draft == 0) {
                 flush_pending_gdn_if_needed(stream_.get());
@@ -1194,6 +1197,7 @@ SpecStats Qwen4Runtime::run_spec_decode(
             }
         }
         stats.rounds += 1;
+        stats.draft_tokens += round_draft_tokens;
         stats.accepted_tokens += keep_round_acc;
         stats.generated_tokens += emit_n;
 

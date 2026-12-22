@@ -71,7 +71,8 @@ Loop::Loop(models::ModelRuntime& runtime, draft::Drafter* drafter, tier::Store* 
       batch_spec_(runtime.batch_spec()),
       spec_gate_(config.spec_policy),
       kv_pool_(make_pool_config(batch_spec_, runtime.kv_format(), config.cache_isolation)),
-      init_mapped_pages_(kv_pool_.stats().mapped_pages) {
+      init_mapped_pages_(kv_pool_.stats().mapped_pages),
+      max_active_slots_(kv_pool_.config().max_slots) {
     refresh_elastic_cache_gauges();
     reload_tier_index();
     if (store_ != nullptr && ops_.snapshot_pages_to_bytes != nullptr) {
@@ -140,6 +141,9 @@ GenerateStats Loop::generate(
     {
         std::lock_guard lock(mu_);
         if (stopping_) throw std::runtime_error("engine::Loop: loop stopped");
+        if (fatal_device_error_.load(std::memory_order_acquire)) {
+            throw DeviceError(0, true, "engine::Loop: fatal device error");
+        }
         req->id = next_req_id_++;
         waiting_.push_back(req);
         waiting_count_.store(static_cast<int>(waiting_.size()), std::memory_order_release);
@@ -199,6 +203,13 @@ void Loop::clear_caches(tier::TierMask mask) {
     if (cmd->error) std::rethrow_exception(cmd->error);
 }
 
+bool Loop::set_max_active_slots(int max_slots) noexcept {
+    const int cap = kv_pool_.config().max_slots;
+    if (max_slots < 1 || max_slots > cap) return false;
+    max_active_slots_.store(max_slots, std::memory_order_release);
+    return true;
+}
+
 LoopStats Loop::stats() const {
     const KvPoolStats ks = kv_pool_.stats();
     const int active_slots = active_request_count_.load(std::memory_order_acquire);
@@ -212,7 +223,7 @@ LoopStats Loop::stats() const {
             : 0.0;
     return LoopStats{
         active_slots,
-        ks.max_slots,
+        max_active_slots_.load(std::memory_order_acquire),
         used_ctx_tokens_.load(std::memory_order_relaxed),
         ks.preemptions,
         ks,
@@ -614,6 +625,53 @@ bool Loop::ensure_pages_for_step(std::span<const KvStepReserveRequest> reqs,
     return false;
 }
 
+bool Loop::check_device_fatal_noexcept() const noexcept {
+    if (!ops_.is_device_fatal) return false;
+    try {
+        return ops_.is_device_fatal();
+    } catch (...) {
+        return false;
+    }
+}
+
+void Loop::handle_worker_exception(std::exception_ptr ep, bool known_fatal) noexcept {
+    if (known_fatal || check_device_fatal_noexcept()) {
+        fatal_device_error_.store(true, std::memory_order_release);
+    }
+    if (ops_.drain_stream) {
+        try {
+            ops_.drain_stream();
+        } catch (...) {
+        }
+    }
+    has_batch_prev_step_end_ = false;
+    discard_pending_batch_draft();
+    while (!active_.empty()) {
+        try {
+            fail_active(active_.size() - 1, ep);
+        } catch (...) {
+            if (!active_.empty()) active_.pop_back();
+            active_request_count_.store(static_cast<int>(active_.size()), std::memory_order_relaxed);
+        }
+    }
+    if (fatal_device_error_.load(std::memory_order_acquire)) {
+        std::deque<std::shared_ptr<Request>> failed_waiting;
+        {
+            std::lock_guard lock(mu_);
+            failed_waiting.swap(waiting_);
+            waiting_count_.store(0, std::memory_order_release);
+        }
+        for (auto& req : failed_waiting) {
+            {
+                std::lock_guard dlk(req->done_mu);
+                req->error = ep;
+                req->done = true;
+            }
+            req->done_cv.notify_all();
+        }
+    }
+}
+
 void Loop::worker_main() noexcept {
     try {
         if (ops_.on_worker_start) ops_.on_worker_start();
@@ -698,10 +756,10 @@ void Loop::worker_main() noexcept {
         }
         try {
             worker_tick();
+        } catch (const DeviceError& e) {
+            handle_worker_exception(std::current_exception(), e.is_fatal());
         } catch (...) {
-            if (ops_.drain_stream) ops_.drain_stream();
-            const std::exception_ptr ep = std::current_exception();
-            while (!active_.empty()) fail_active(active_.size() - 1, ep);
+            handle_worker_exception(std::current_exception(), false);
         }
     }
 }
@@ -781,11 +839,58 @@ void Loop::try_admit_waiting() {
             cand->done_cv.notify_all();
             continue;
         }
+        if (fatal_device_error_.load(std::memory_order_acquire)) {
+            {
+                std::lock_guard lock(mu_);
+                if (!waiting_.empty() && waiting_.front() == cand) {
+                    waiting_.pop_front();
+                    waiting_count_.store(static_cast<int>(waiting_.size()),
+                                         std::memory_order_release);
+                }
+            }
+            {
+                std::lock_guard dlk(cand->done_mu);
+                cand->error = std::make_exception_ptr(
+                    DeviceError(0, true, "engine::Loop: fatal device error"));
+                cand->done = true;
+            }
+            cand->done_cv.notify_all();
+            continue;
+        }
         bool admitted = false;
         try {
             admitted = admit_one(cand);
+        } catch (const DeviceError& e) {
+            const std::exception_ptr ep = std::current_exception();
+            if (e.is_fatal() || check_device_fatal_noexcept()) {
+                fatal_device_error_.store(true, std::memory_order_release);
+            }
+            if (ops_.drain_stream) {
+                try {
+                    ops_.drain_stream();
+                } catch (...) {
+                }
+            }
+            {
+                std::lock_guard lock(mu_);
+                if (!waiting_.empty() && waiting_.front() == cand) {
+                    waiting_.pop_front();
+                    waiting_count_.store(static_cast<int>(waiting_.size()),
+                                         std::memory_order_release);
+                }
+            }
+            {
+                std::lock_guard dlk(cand->done_mu);
+                cand->error = ep;
+                cand->done = true;
+            }
+            cand->done_cv.notify_all();
+            continue;
         } catch (...) {
             const std::exception_ptr ep = std::current_exception();
+            if (check_device_fatal_noexcept()) {
+                fatal_device_error_.store(true, std::memory_order_release);
+            }
             if (ops_.drain_stream) {
                 try {
                     ops_.drain_stream();
@@ -820,6 +925,9 @@ void Loop::try_admit_waiting() {
 }
 
 bool Loop::admit_one(std::shared_ptr<Request> req) {
+    if (static_cast<int>(active_.size()) >= max_active_slots_.load(std::memory_order_acquire)) {
+        return false;
+    }
     idle_reclaim_blocked_ = false;
     drain_store_evictions();
     std::vector<int32_t> full_tokens = req->prompt_ids;
@@ -1051,7 +1159,8 @@ bool Loop::admit_one(std::shared_ptr<Request> req) {
             if (entry_meta != nullptr) restored_runtime_meta = entry_meta->entry.runtime_metadata;
             try {
                 ok = ops_.restore_pages(
-                    active_hit.id, restore_pids, models::SlotRef{slot_id, models::SlotKind::active});
+                    active_hit.id, restore_pids, models::SlotRef{slot_id, models::SlotKind::active},
+                    req->cancel);
             } catch (const std::bad_alloc& e) {
                 perf::state().note("tier_restore_failed", e.what());
             } catch (const std::exception& e) {
@@ -1068,7 +1177,19 @@ bool Loop::admit_one(std::shared_ptr<Request> req) {
                                    "tier KV restore threw an unknown exception");
             }
             drain_store_evictions();
-            if (ok || corrupt_restore || store_->meta(active_hit.id) != nullptr) break;
+            if (ok || corrupt_restore || req->cancel.is_requested() ||
+                store_->meta(active_hit.id) != nullptr) {
+                break;
+            }
+        }
+        if (!ok && req->cancel.is_requested()) {
+            {
+                std::lock_guard dlk(req->done_mu);
+                req->stats.finish = FinishReason::cancelled;
+                req->done = true;
+            }
+            req->done_cv.notify_all();
+            return true;
         }
         if (ok) {
             runtime_.unpack_slot_metadata(models::SlotRef{slot_id, models::SlotKind::active},
@@ -1859,11 +1980,19 @@ void Loop::fail_active(std::size_t idx, std::exception_ptr ep) {
     active_.erase(active_.begin() + static_cast<std::ptrdiff_t>(idx));
     active_request_count_.store(static_cast<int>(active_.size()), std::memory_order_relaxed);
 
-    invalidate_pending_batch_draft_slot(ar->slot_id);
-    spec_gate_.release_slot(ar->slot_id);
-    kv_pool_.release_slot(ar->slot_id);
-    reset_slot_and_drafter(ar->slot_id);
-    if (active_.empty()) idle_reclaim_blocked_ = false;
+    if (ar->slot_id >= 0) {
+        invalidate_pending_batch_draft_slot(ar->slot_id);
+        spec_gate_.release_slot(ar->slot_id);
+        try {
+            kv_pool_.release_slot(ar->slot_id);
+        } catch (...) {
+        }
+        reset_slot_and_drafter(ar->slot_id);
+    }
+    if (active_.empty()) {
+        has_batch_prev_step_end_ = false;
+        idle_reclaim_blocked_ = false;
+    }
     {
         std::lock_guard dlk(ar->req->done_mu);
         ar->req->error = ep;

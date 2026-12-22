@@ -180,6 +180,11 @@ class CudaDisk final : public Store {
         return inner_->restore_bytes(id, out_blob);
     }
 
+    bool restore_chunked(uint64_t id, std::size_t total_bytes, const ChunkReader& read_chunk,
+                         Stream stream, CancelToken cancel = {}) override {
+        return inner_->restore_chunked(id, total_bytes, read_chunk, stream, cancel);
+    }
+
     void remove(uint64_t id) override { inner_->remove(id); }
     void clear(TierMask mask = TierMask::all) override { inner_->clear(mask); }
     Stats stats() const override { return inner_->stats(); }

@@ -40,6 +40,38 @@ bool has_safetensors_ext(const std::filesystem::path& p) {
     return parse::iequals_ascii(os::path_utf8(p.extension()), ".safetensors");
 }
 
+bool has_gguf_ext(const std::filesystem::path& p) {
+    return parse::iequals_ascii(os::path_utf8(p.extension()), ".gguf");
+}
+
+bool validate_gguf_header(const std::filesystem::path& path, std::string& err_out) {
+    std::error_code ec;
+    const auto fsize = std::filesystem::file_size(path, ec);
+    if (ec || fsize < 24) {
+        err_out = "invalid gguf file: file too small";
+        return false;
+    }
+    std::ifstream in(path, std::ios::binary);
+    if (!in.is_open()) {
+        err_out = "cannot open gguf file";
+        return false;
+    }
+    uint8_t hdr[8]{};
+    in.read(reinterpret_cast<char*>(hdr), 8);
+    if (in.gcount() != 8 || std::memcmp(hdr, "GGUF", 4) != 0) {
+        err_out = "invalid gguf file: missing GGUF magic";
+        return false;
+    }
+    const uint32_t ver = static_cast<uint32_t>(hdr[4]) | (static_cast<uint32_t>(hdr[5]) << 8) |
+                         (static_cast<uint32_t>(hdr[6]) << 16) |
+                         (static_cast<uint32_t>(hdr[7]) << 24);
+    if (ver < 2 || ver > 3) {
+        err_out = "invalid gguf file: unsupported GGUF version";
+        return false;
+    }
+    return true;
+}
+
 bool validate_safetensors_header(const std::filesystem::path& path, std::string& err_out) {
     std::error_code ec;
     const auto fsize = std::filesystem::file_size(path, ec);
@@ -70,6 +102,10 @@ bool validate_safetensors_header(const std::filesystem::path& path, std::string&
         err_out = "invalid safetensors file: truncated header";
         return false;
     }
+    if (!parse::check_json_depth(hdr)) {
+        err_out = "invalid safetensors file: JSON header nesting depth exceeded";
+        return false;
+    }
     try {
         const auto parsed = nlohmann::json::parse(hdr);
         if (!parsed.is_object()) {
@@ -78,30 +114,6 @@ bool validate_safetensors_header(const std::filesystem::path& path, std::string&
         }
     } catch (...) {
         err_out = "invalid safetensors file: malformed JSON header";
-        return false;
-    }
-    return true;
-}
-
-bool parse_json_body(std::string_view raw, bool allow_empty, Json& out, std::string& err,
-                     bool zdr) {
-    if (parse::trim_ascii(raw).empty()) {
-        if (!allow_empty) {
-            err = "request body must be a JSON object";
-            return false;
-        }
-        out = Json::object();
-        return true;
-    }
-    try {
-        out = Json::parse(raw);
-    } catch (const Json::parse_error& e) {
-        err = zdr ? std::string("invalid JSON body")
-                  : (std::string("invalid JSON body: ") + e.what());
-        return false;
-    }
-    if (!out.is_object()) {
-        err = "request body must be a JSON object";
         return false;
     }
     return true;
@@ -213,9 +225,44 @@ void RateLimiter::set_clock(ClockFn clock_fn) {
     initialized_ = false;
 }
 
+AdmitResult RateLimiter::try_admit_rpm() {
+    std::lock_guard lk(rate_mu_);
+    if (rpm_limit_ == 0) return {AdmitStatus::ok, true, 0};
+    refill_locked(now_ms_locked());
+    if (rpm_tokens_ < 1.0) {
+        const double deficit = 1.0 - rpm_tokens_;
+        const double rate_s = static_cast<double>(rpm_limit_) / 60.0;
+        const int retry_s = static_cast<int>(std::ceil(deficit / std::max(rate_s, 1e-9)));
+        return {AdmitStatus::rate_limited, false, std::max(1, retry_s)};
+    }
+    rpm_tokens_ = std::max(0.0, rpm_tokens_ - 1.0);
+    return {AdmitStatus::ok, true, 0};
+}
+
+AdmitResult RateLimiter::try_admit_tpm(int prompt_tokens) {
+    std::lock_guard lk(rate_mu_);
+    if (tpm_limit_ == 0 || prompt_tokens <= 0) return {AdmitStatus::ok, true, 0};
+    if (prompt_tokens > tpm_limit_) {
+        return {AdmitStatus::exceeds_tpm_limit, false, 0};
+    }
+    refill_locked(now_ms_locked());
+    const double need_tok = static_cast<double>(prompt_tokens);
+    if (tpm_tokens_ < need_tok) {
+        const double deficit = need_tok - tpm_tokens_;
+        const double rate_s = static_cast<double>(tpm_limit_) / 60.0;
+        const int retry_s = static_cast<int>(std::ceil(deficit / std::max(rate_s, 1e-9)));
+        return {AdmitStatus::rate_limited, false, std::max(1, retry_s)};
+    }
+    tpm_tokens_ = std::max(0.0, tpm_tokens_ - need_tok);
+    return {AdmitStatus::ok, true, 0};
+}
+
 AdmitResult RateLimiter::try_admit(int prompt_tokens) {
     std::lock_guard lk(rate_mu_);
-    if (rpm_limit_ == 0 && tpm_limit_ == 0) return {true, 0};
+    if (rpm_limit_ == 0 && tpm_limit_ == 0) return {AdmitStatus::ok, true, 0};
+    if (tpm_limit_ > 0 && prompt_tokens > tpm_limit_) {
+        return {AdmitStatus::exceeds_tpm_limit, false, 0};
+    }
     refill_locked(now_ms_locked());
 
     const double need_tok = static_cast<double>(std::max(0, prompt_tokens));
@@ -230,11 +277,11 @@ AdmitResult RateLimiter::try_admit(int prompt_tokens) {
         const double rate_s = static_cast<double>(tpm_limit_) / 60.0;
         retry_s = std::max(retry_s, static_cast<int>(std::ceil(deficit / std::max(rate_s, 1e-9))));
     }
-    if (retry_s > 0) return {false, std::max(1, retry_s)};
+    if (retry_s > 0) return {AdmitStatus::rate_limited, false, std::max(1, retry_s)};
 
     if (rpm_limit_ > 0) rpm_tokens_ = std::max(0.0, rpm_tokens_ - 1.0);
     if (tpm_limit_ > 0) tpm_tokens_ = std::max(0.0, tpm_tokens_ - need_tok);
-    return {true, 0};
+    return {AdmitStatus::ok, true, 0};
 }
 
 void RateLimiter::charge_completion(int completion_tokens) noexcept {
@@ -300,17 +347,25 @@ bool resolve_lora_path(const std::filesystem::path& canonical_lora_dir, std::str
         return false;
     }
     if (std::filesystem::is_regular_file(canon, ec)) {
-        if (!has_safetensors_ext(canon)) {
-            http_status_out = 400;
-            err_out = "LoRA file must have .safetensors extension";
-            return false;
+        if (has_safetensors_ext(canon)) {
+            if (!validate_safetensors_header(canon, err_out)) {
+                http_status_out = 400;
+                return false;
+            }
+            resolved_out = canon;
+            return true;
         }
-        if (!validate_safetensors_header(canon, err_out)) {
-            http_status_out = 400;
-            return false;
+        if (has_gguf_ext(canon)) {
+            if (!validate_gguf_header(canon, err_out)) {
+                http_status_out = 400;
+                return false;
+            }
+            resolved_out = canon;
+            return true;
         }
-        resolved_out = canon;
-        return true;
+        http_status_out = 400;
+        err_out = "LoRA file must have .safetensors or .gguf extension";
+        return false;
     }
     if (std::filesystem::is_directory(canon, ec)) {
         const std::filesystem::path adapter_file = canon / "adapter_model.safetensors";
@@ -408,7 +463,7 @@ HttpResponse Admin::handle_drain(const HttpRequest& req,
                                  std::vector<std::pair<std::string, std::string>> hdrs) {
     Json body;
     std::string err;
-    if (!parse_json_body(req.body, true, body, err, deps_.zdr)) {
+    if (!parse_json_object(req.body, true, deps_.zdr, body, err)) {
         return fail(400, err, std::move(hdrs));
     }
     bool wait = false;
@@ -454,7 +509,7 @@ HttpResponse Admin::handle_cache_flush(const HttpRequest& req,
                                        std::vector<std::pair<std::string, std::string>> hdrs) {
     Json body;
     std::string err;
-    if (!parse_json_body(req.body, true, body, err, deps_.zdr)) {
+    if (!parse_json_object(req.body, true, deps_.zdr, body, err)) {
         return fail(400, err, std::move(hdrs));
     }
     std::string model;
@@ -475,8 +530,9 @@ HttpResponse Admin::handle_cache_flush(const HttpRequest& req,
     const RouterResult r = deps_.router->clear_caches(model, *mask);
     if (!r.ok()) {
         const int code = map_router_status(r.error);
-        const RejectReason rr =
-            code == 404 ? RejectReason::unknown_model : RejectReason::internal_error;
+        const RejectReason rr = code == 404   ? RejectReason::unknown_model
+                                : code == 409 ? RejectReason::conflict
+                                              : RejectReason::internal_error;
         return fail(code, r.detail, std::move(hdrs), rr);
     }
     return make_json_response(
@@ -491,7 +547,7 @@ HttpResponse Admin::handle_cache_park(const HttpRequest& req,
                                       std::vector<std::pair<std::string, std::string>> hdrs) {
     Json body;
     std::string err;
-    if (!parse_json_body(req.body, true, body, err, deps_.zdr)) {
+    if (!parse_json_object(req.body, true, deps_.zdr, body, err)) {
         return fail(400, err, std::move(hdrs));
     }
     std::string model;
@@ -503,8 +559,9 @@ HttpResponse Admin::handle_cache_park(const HttpRequest& req,
     const RouterResult r = deps_.router->force_park_caches(model, &parked);
     if (!r.ok()) {
         const int code = map_router_status(r.error);
-        const RejectReason rr =
-            code == 404 ? RejectReason::unknown_model : RejectReason::internal_error;
+        const RejectReason rr = code == 404   ? RejectReason::unknown_model
+                                : code == 409 ? RejectReason::conflict
+                                              : RejectReason::internal_error;
         return fail(code, r.detail, std::move(hdrs), rr);
     }
     return make_json_response(
@@ -519,7 +576,7 @@ HttpResponse Admin::handle_model_op(const HttpRequest& req,
                                     std::vector<std::pair<std::string, std::string>> hdrs) {
     Json body;
     std::string err;
-    if (!parse_json_body(req.body, true, body, err, deps_.zdr)) {
+    if (!parse_json_object(req.body, true, deps_.zdr, body, err)) {
         return fail(400, err, std::move(hdrs));
     }
     std::string target;
@@ -556,7 +613,7 @@ HttpResponse Admin::handle_lora_load(const HttpRequest& req,
     }
     Json body;
     std::string err;
-    if (!parse_json_body(req.body, false, body, err, deps_.zdr)) {
+    if (!parse_json_object(req.body, false, deps_.zdr, body, err)) {
         return fail(400, err, std::move(hdrs));
     }
     std::string model;
@@ -598,28 +655,32 @@ HttpResponse Admin::handle_lora_load(const HttpRequest& req,
                                                      : RejectReason::bad_request;
         return fail(path_status, err, std::move(hdrs), rr);
     }
-    if (!validate_safetensors_header(resolved, err)) {
-        return fail(400, err, std::move(hdrs));
-    }
 
     const std::string adapter_id = id_f->get<std::string>();
-    std::vector<LoraAdapterSpec> loras = deps_.router->configured_loras(model);
-    for (const LoraAdapterSpec& existing : loras) {
-        if (existing.id == adapter_id) {
-            return fail(409, "duplicate adapter_id '" + adapter_id + "'", std::move(hdrs),
-                        RejectReason::conflict);
-        }
-    }
-    loras.push_back(LoraAdapterSpec{
-        .id = adapter_id,
-        .path = resolved,
-        .strength = static_cast<float>(strength),
-        .mode = LoraMode::folded,
-    });
-    const RouterResult r = deps_.router->reload_with_loras(model, std::move(loras));
+    bool duplicate = false;
+    const RouterResult r = deps_.router->mutate_loras(
+        model, [&](std::vector<LoraAdapterSpec>& loras) -> RouterResult {
+            for (const LoraAdapterSpec& existing : loras) {
+                if (existing.id == adapter_id) {
+                    duplicate = true;
+                    return {RouterError::busy, "duplicate adapter_id '" + adapter_id + "'"};
+                }
+            }
+            loras.push_back(LoraAdapterSpec{
+                .id = adapter_id,
+                .path = resolved,
+                .strength = static_cast<float>(strength),
+                .mode = LoraMode::folded,
+            });
+            return {RouterError::none, {}};
+        });
     if (!r.ok()) {
-        return fail(map_router_status(r.error), r.detail, std::move(hdrs),
-                    RejectReason::internal_error);
+        const int code = duplicate ? 409 : map_router_status(r.error);
+        const RejectReason rr = code == 409   ? RejectReason::conflict
+                                : code == 404 ? RejectReason::unknown_model
+                                : code == 503 ? RejectReason::draining
+                                              : RejectReason::internal_error;
+        return fail(code, r.detail, std::move(hdrs), rr);
     }
     return make_json_response(
         200, Json{{"status", "ok"}, {"model", model}, {"adapter_id", adapter_id}},
@@ -634,7 +695,7 @@ HttpResponse Admin::handle_lora_unload(const HttpRequest& req,
     }
     Json body;
     std::string err;
-    if (!parse_json_body(req.body, false, body, err, deps_.zdr)) {
+    if (!parse_json_object(req.body, false, deps_.zdr, body, err)) {
         return fail(400, err, std::move(hdrs));
     }
     std::string model;
@@ -652,19 +713,27 @@ HttpResponse Admin::handle_lora_unload(const HttpRequest& req,
         return fail(400, "'adapter_id' must be a non-empty string", std::move(hdrs));
     }
     const std::string adapter_id = id_f->get<std::string>();
-    std::vector<LoraAdapterSpec> loras = deps_.router->configured_loras(model);
-    const std::size_t before = loras.size();
-    loras.erase(std::remove_if(loras.begin(), loras.end(),
-                               [&](const LoraAdapterSpec& l) { return l.id == adapter_id; }),
-                loras.end());
-    if (loras.size() == before) {
-        return fail(404, "unknown adapter_id '" + adapter_id + "'", std::move(hdrs),
-                    RejectReason::not_found);
-    }
-    const RouterResult r = deps_.router->reload_with_loras(model, std::move(loras));
+    bool missing = false;
+    const RouterResult r = deps_.router->mutate_loras(
+        model, [&](std::vector<LoraAdapterSpec>& loras) -> RouterResult {
+            const std::size_t before = loras.size();
+            loras.erase(std::remove_if(loras.begin(), loras.end(),
+                                       [&](const LoraAdapterSpec& l) { return l.id == adapter_id; }),
+                        loras.end());
+            if (loras.size() == before) {
+                missing = true;
+                return {RouterError::unknown_model, "unknown adapter_id '" + adapter_id + "'"};
+            }
+            return {RouterError::none, {}};
+        });
     if (!r.ok()) {
-        return fail(map_router_status(r.error), r.detail, std::move(hdrs),
-                    RejectReason::internal_error);
+        const int code = missing ? 404 : map_router_status(r.error);
+        const RejectReason rr = missing       ? RejectReason::not_found
+                                : code == 409 ? RejectReason::conflict
+                                : code == 404 ? RejectReason::unknown_model
+                                : code == 503 ? RejectReason::draining
+                                              : RejectReason::internal_error;
+        return fail(code, r.detail, std::move(hdrs), rr);
     }
     return make_json_response(
         200, Json{{"status", "ok"}, {"model", model}, {"adapter_id", adapter_id}},
@@ -716,7 +785,7 @@ HttpResponse Admin::handle_patch_limits(const HttpRequest& req,
                                         std::vector<std::pair<std::string, std::string>> hdrs) {
     Json body;
     std::string err;
-    if (!parse_json_body(req.body, false, body, err, deps_.zdr)) {
+    if (!parse_json_object(req.body, false, deps_.zdr, body, err)) {
         return fail(400, err, std::move(hdrs));
     }
     static const std::unordered_set<std::string> k_allowed = {

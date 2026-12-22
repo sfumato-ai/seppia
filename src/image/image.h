@@ -19,7 +19,8 @@ inline constexpr int k_max_tokens = 10609;
 struct Limits {
     int max_tokens = 4096;
     int max_side_px = 16384;
-    std::int64_t max_pixels = std::int64_t(1) << 26;
+    std::int64_t max_pixels = std::int64_t(1) << 25;
+    std::size_t max_decoded_bytes = std::size_t{192} << 20;
     int tile_px = k_tile_px;
     GridSpec grid{};
 };

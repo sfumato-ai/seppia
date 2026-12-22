@@ -14,6 +14,7 @@
 #include <exception>
 #include <limits>
 #include <mutex>
+#include <random>
 #include <thread>
 #include <unordered_map>
 #include <utility>
@@ -68,6 +69,14 @@ std::string json_quote_string(std::string_view s) {
     text::py::append_json_escaped(out, s);
     out.push_back('"');
     return out;
+}
+
+std::string random_reactor_req_id() {
+    thread_local std::mt19937_64 rng{
+        std::random_device{}() ^ (static_cast<uint64_t>(std::random_device{}()) << 32)};
+    char buf[24];
+    std::snprintf(buf, sizeof(buf), "req_%016llx", static_cast<unsigned long long>(rng()));
+    return std::string(buf, 20);
 }
 
 std::string format_http_response(const HttpResponse& res, bool keep_alive) {
@@ -311,6 +320,7 @@ HttpHeadParseResult parse_http_request_head(std::string_view raw, std::size_t ma
     res.request.keep_alive = (res.request.version == "HTTP/1.1");
     std::optional<uint64_t> parsed_cl;
     bool has_te = false;
+    bool has_host = false;
 
     if (first_crlf != std::string_view::npos) {
         std::size_t pos = first_crlf + 2;
@@ -333,7 +343,15 @@ HttpHeadParseResult parse_http_request_head(std::string_view raw, std::size_t ma
                 res.error_message = "invalid HTTP header";
                 return res;
             }
-            if (parse::iequals_ascii(key, "Content-Length")) {
+            if (parse::iequals_ascii(key, "Host")) {
+                if (has_host) {
+                    res.status = HttpHeadParseResult::Status::error;
+                    res.http_error = 400;
+                    res.error_message = "duplicate Host header";
+                    return res;
+                }
+                has_host = true;
+            } else if (parse::iequals_ascii(key, "Content-Length")) {
                 if (val.empty() || val[0] < '0' || val[0] > '9') {
                     res.status = HttpHeadParseResult::Status::error;
                     res.http_error = 400;
@@ -410,6 +428,76 @@ HttpHeadParseResult parse_http_request_head(std::string_view raw, std::size_t ma
     return res;
 }
 
+namespace {
+
+class ParsePool {
+  public:
+    explicit ParsePool(int num_threads) {
+        const int n = std::max(1, num_threads);
+        threads_.reserve(static_cast<std::size_t>(n));
+        for (int i = 0; i < n; ++i) {
+            threads_.emplace_back([this] { worker(); });
+        }
+    }
+
+    ~ParsePool() noexcept { stop(); }
+
+    bool submit(std::function<void()> fn) {
+        {
+            std::lock_guard lk(mu_);
+            if (stopping_) return false;
+            tasks_.push_back(std::move(fn));
+        }
+        cv_.notify_one();
+        return true;
+    }
+
+    void stop() noexcept {
+        {
+            std::lock_guard lk(mu_);
+            if (stopping_) return;
+            stopping_ = true;
+            tasks_.clear();
+        }
+        cv_.notify_all();
+        for (std::thread& t : threads_) {
+            if (t.joinable()) t.join();
+        }
+        threads_.clear();
+    }
+
+    int thread_count() const noexcept { return static_cast<int>(threads_.size()); }
+
+  private:
+    void worker() {
+        for (;;) {
+            std::function<void()> fn;
+            {
+                std::unique_lock lk(mu_);
+                cv_.wait(lk, [&] { return stopping_ || !tasks_.empty(); });
+                if (stopping_) return;
+                fn = std::move(tasks_.front());
+                tasks_.pop_front();
+            }
+            try {
+                if (fn) fn();
+            } catch (const std::exception& e) {
+                log::error(std::string("async_server parse worker error: ") + e.what());
+            } catch (...) {
+                log::error("async_server parse worker error: unknown exception");
+            }
+        }
+    }
+
+    std::mutex mu_;
+    std::condition_variable cv_;
+    std::deque<std::function<void()>> tasks_;
+    bool stopping_ = false;
+    std::vector<std::thread> threads_;
+};
+
+}  // namespace
+
 struct AsyncResponseHandle::Inbox {
     enum class Kind : uint8_t {
         response,
@@ -429,8 +517,23 @@ struct AsyncResponseHandle::Inbox {
     };
 
     os::NetReactor reactor;
+    std::weak_ptr<ParsePool> parse_pool;
     std::mutex mu;
     std::deque<Item> queue;
+
+    ~Inbox() noexcept {
+        std::deque<Item> pending;
+        {
+            std::lock_guard lk(mu);
+            pending.swap(queue);
+        }
+        for (auto& item : pending) {
+            if (item.kind == Kind::adopt_conn && item.new_fd != os::k_invalid_socket) {
+                os::close_socket(item.new_fd);
+                item.new_fd = os::k_invalid_socket;
+            }
+        }
+    }
 
     void push(Item item) {
         {
@@ -480,6 +583,16 @@ void AsyncResponseHandle::wake_sse() const noexcept {
     if (auto in = inbox_.lock()) in->wake_conn(conn_id_);
 }
 
+bool AsyncResponseHandle::post_work(std::function<void()> fn) const {
+    if (!fn) return false;
+    if (auto in = inbox_.lock()) {
+        if (auto pool = in->parse_pool.lock()) {
+            return pool->submit(std::move(fn));
+        }
+    }
+    return false;
+}
+
 bool AsyncResponseHandle::is_closed() const noexcept {
     return closed_ == nullptr || closed_->load(std::memory_order_acquire);
 }
@@ -497,75 +610,6 @@ void AsyncResponseHandle::set_disconnect_callback(std::function<void()> cb) cons
         in->push(std::move(item));
     }
 }
-
-namespace {
-
-class ParsePool {
-  public:
-    explicit ParsePool(int num_threads) {
-        const int n = std::max(1, num_threads);
-        threads_.reserve(static_cast<std::size_t>(n));
-        for (int i = 0; i < n; ++i) {
-            threads_.emplace_back([this] { worker(); });
-        }
-    }
-
-    ~ParsePool() noexcept { stop(); }
-
-    void submit(std::function<void()> fn) {
-        {
-            std::lock_guard lk(mu_);
-            if (stopping_) return;
-            tasks_.push_back(std::move(fn));
-        }
-        cv_.notify_one();
-    }
-
-    void stop() noexcept {
-        {
-            std::lock_guard lk(mu_);
-            if (stopping_) return;
-            stopping_ = true;
-            tasks_.clear();
-        }
-        cv_.notify_all();
-        for (std::thread& t : threads_) {
-            if (t.joinable()) t.join();
-        }
-        threads_.clear();
-    }
-
-    int thread_count() const noexcept { return static_cast<int>(threads_.size()); }
-
-  private:
-    void worker() {
-        for (;;) {
-            std::function<void()> fn;
-            {
-                std::unique_lock lk(mu_);
-                cv_.wait(lk, [&] { return stopping_ || !tasks_.empty(); });
-                if (stopping_) return;
-                fn = std::move(tasks_.front());
-                tasks_.pop_front();
-            }
-            try {
-                if (fn) fn();
-            } catch (const std::exception& e) {
-                log::error(std::string("async_server parse worker error: ") + e.what());
-            } catch (...) {
-                log::error("async_server parse worker error: unknown exception");
-            }
-        }
-    }
-
-    std::mutex mu_;
-    std::condition_variable cv_;
-    std::deque<std::function<void()>> tasks_;
-    bool stopping_ = false;
-    std::vector<std::thread> threads_;
-};
-
-}  // namespace
 
 struct AsyncServer::Impl {
     static constexpr uint64_t k_listen_tag = 0;
@@ -596,7 +640,7 @@ struct AsyncServer::Impl {
     std::condition_variable stop_cv;
     bool stopping = false;
     std::vector<std::unique_ptr<Shard>> shards;
-    std::unique_ptr<ParsePool> parse_pool;
+    std::shared_ptr<ParsePool> parse_pool;
 
     Impl(AsyncServerOptions options, FastRoutePredicate fast_pred, FastRequestHandler fast_fn,
          AsyncRequestHandler async_fn)
@@ -676,11 +720,14 @@ struct AsyncServer::Impl {
     }
 
     void send_error_and_close(Shard& shard, ConnState& c, int status, std::string_view msg) {
+        if (opts.on_reject) opts.on_reject(status);
         const std::string safe_msg =
             log::is_zdr() ? log::sanitize_error_for_log(msg) : std::string(msg);
         HttpResponse res;
         res.status = status;
         res.close_connection = true;
+        res.set_header("X-Request-Id", random_reactor_req_id());
+        if (status == 503) res.set_header("Retry-After", "1");
         res.body = "{\"error\":{\"message\":" + json_quote_string(safe_msg) +
                    ",\"type\":\"invalid_request_error\",\"param\":null,\"code\":" +
                    std::to_string(status) + "}}";
@@ -920,15 +967,18 @@ struct AsyncServer::Impl {
             const int cur = total_conns.fetch_add(1, std::memory_order_acq_rel) + 1;
             if (cur > max_connections_limit.load(std::memory_order_acquire)) {
                 total_conns.fetch_sub(1, std::memory_order_acq_rel);
-                static constexpr std::string_view k_503 =
+                if (opts.on_reject) opts.on_reject(503);
+                const std::string wire =
                     "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\n"
-                    "Connection: close\r\nContent-Length: 82\r\n\r\n"
+                    "Retry-After: 1\r\nX-Request-Id: " +
+                    random_reactor_req_id() +
+                    "\r\nConnection: close\r\nContent-Length: 82\r\n\r\n"
                     "{\"error\":{\"message\":\"max connections reached\",\"type\":\"server_busy\",\"code\":503}}";
                 bool wb = false;
                 (void)os::send_nonblock(
                     fd,
-                    std::span<const std::byte>(reinterpret_cast<const std::byte*>(k_503.data()),
-                                               k_503.size()),
+                    std::span<const std::byte>(reinterpret_cast<const std::byte*>(wire.data()),
+                                               wire.size()),
                     wb);
                 os::close_socket(fd);
                 continue;
@@ -1063,6 +1113,35 @@ struct AsyncServer::Impl {
         shard.conn_bytes.store(mem_total, std::memory_order_relaxed);
     }
 
+    void drain_inbox_shutdown(Shard& shard) noexcept {
+        std::deque<AsyncResponseHandle::Inbox::Item> items;
+        {
+            std::lock_guard lk(shard.inbox->mu);
+            items.swap(shard.inbox->queue);
+        }
+        for (auto& item : items) {
+            if (item.kind == AsyncResponseHandle::Inbox::Kind::adopt_conn) {
+                if (item.new_fd != os::k_invalid_socket) {
+                    os::close_socket(item.new_fd);
+                    item.new_fd = os::k_invalid_socket;
+                    total_conns.fetch_sub(1, std::memory_order_relaxed);
+                }
+            } else if (item.kind == AsyncResponseHandle::Inbox::Kind::start_sse &&
+                       item.sse.on_disconnect) {
+                try {
+                    item.sse.on_disconnect();
+                } catch (...) {
+                }
+            } else if (item.kind == AsyncResponseHandle::Inbox::Kind::set_disconnect &&
+                       item.disconnect_cb) {
+                try {
+                    item.disconnect_cb();
+                } catch (...) {
+                }
+            }
+        }
+    }
+
     void shard_loop(std::size_t shard_idx) {
         Shard& shard = *shards[shard_idx];
         std::array<os::NetEvent, 128> events{};
@@ -1124,7 +1203,7 @@ struct AsyncServer::Impl {
         remaining.reserve(shard.conns.size());
         for (const auto& [cid, _] : shard.conns) remaining.push_back(cid);
         for (uint64_t cid : remaining) close_conn(shard, cid);
-        drain_inbox(shard);
+        drain_inbox_shutdown(shard);
         shard.active_conns.store(0, std::memory_order_relaxed);
         shard.conn_bytes.store(0, std::memory_order_relaxed);
     }
@@ -1137,11 +1216,13 @@ struct AsyncServer::Impl {
             throw std::logic_error("AsyncServer::start: bind() must succeed before start()");
         }
         stop_requested.store(false, std::memory_order_release);
-        parse_pool = std::make_unique<ParsePool>(opts.parse_threads);
+        parse_pool = std::make_shared<ParsePool>(opts.parse_threads);
         shards.clear();
         shards.reserve(static_cast<std::size_t>(opts.reactor_shards));
         for (int i = 0; i < opts.reactor_shards; ++i) {
-            shards.push_back(std::make_unique<Shard>());
+            auto s = std::make_unique<Shard>();
+            s->inbox->parse_pool = parse_pool;
+            shards.push_back(std::move(s));
         }
         if (!shards[0]->inbox->reactor.add(listen_fd, k_listen_tag, os::NetEventMask::readable)) {
             throw std::runtime_error("AsyncServer::start: failed to register listen socket");
@@ -1153,7 +1234,7 @@ struct AsyncServer::Impl {
     }
 
     void stop() noexcept {
-        std::unique_ptr<ParsePool> pool;
+        std::shared_ptr<ParsePool> pool;
         std::vector<std::unique_ptr<Shard>> local_shards;
         std::array<std::thread, k_max_reactor_shards> join_threads{};
         std::size_t join_count = 0;
@@ -1180,6 +1261,9 @@ struct AsyncServer::Impl {
             local_shards = std::move(shards);
             pool = std::move(parse_pool);
             lfd = std::exchange(listen_fd, os::k_invalid_socket);
+        }
+        for (auto& s : local_shards) {
+            if (s) drain_inbox_shutdown(*s);
         }
         if (pool) pool->stop();
         if (lfd != os::k_invalid_socket) os::close_socket(lfd);

@@ -21,8 +21,6 @@
 namespace seppia::serve {
 namespace {
 
-constexpr auto k_sync_poll_interval = std::chrono::milliseconds(20);
-
 double elapsed_s(Clock::duration d) noexcept { return std::chrono::duration<double>(d).count(); }
 
 }  // namespace
@@ -108,33 +106,6 @@ void send_protocol_error(const AsyncResponseHandle& handle, ApiProtocol protocol
         status, protocol_error_body(protocol, status, message, param), std::move(headers));
     res.close_connection = close_conn;
     handle.send(std::move(res));
-}
-
-void send_cancelled_error(const AsyncResponseHandle& handle,
-                          std::vector<std::pair<std::string, std::string>> headers) {
-    const Json body{
-        {"error",
-         {{"message", "request cancelled by admin"},
-          {"type", "server_error"},
-          {"param", nullptr},
-          {"code", "request_cancelled"}}},
-    };
-    handle.send(make_json_response(503, body, std::move(headers)));
-}
-
-bool parse_json_object(std::string_view body_str, bool zdr, Json& out, std::string& err) {
-    try {
-        out = Json::parse(body_str);
-    } catch (const Json::parse_error& e) {
-        err = zdr ? std::string("invalid JSON body")
-                  : (std::string("invalid JSON body: ") + e.what());
-        return false;
-    }
-    if (!out.is_object()) {
-        err = "request body must be a JSON object";
-        return false;
-    }
-    return true;
 }
 
 std::optional<std::string> extract_model_field(const Json& body, std::string& err) {
@@ -272,6 +243,27 @@ struct ChatService::ActiveGuard {
     }
     ActiveGuard(const ActiveGuard&) = delete;
     ActiveGuard& operator=(const ActiveGuard&) = delete;
+};
+
+struct ChatService::JobKeepalive {
+    ModelLease lease;
+    std::shared_ptr<ActiveGuard> active_guard;
+    ChatService* svc = nullptr;
+    std::string job_id;
+
+    JobKeepalive(ModelLease lease_in, std::shared_ptr<ActiveGuard> guard_in,
+                 ChatService* svc_in, std::string job_id_in) noexcept
+        : lease(std::move(lease_in)),
+          active_guard(std::move(guard_in)),
+          svc(svc_in),
+          job_id(std::move(job_id_in)) {}
+
+    JobKeepalive(const JobKeepalive&) = delete;
+    JobKeepalive& operator=(const JobKeepalive&) = delete;
+
+    ~JobKeepalive() noexcept {
+        if (svc && !job_id.empty()) svc->unregister_job_protocol(job_id);
+    }
 };
 
 struct ChatService::SwapPool {
@@ -422,8 +414,9 @@ void ChatService::record_completed(const Job& job, std::string_view model_id, Ap
         stats.spec_rounds > 0
             ? static_cast<double>(stats.spec_accepted_tokens) / static_cast<double>(stats.spec_rounds)
             : 0.0;
-    if (stats.spec_rounds > 0) {
-        metrics_.record_spec(model_id, stats.spec_rounds, stats.spec_accepted_tokens, spec_rate);
+    if (stats.spec_rounds > 0 || stats.spec_draft_tokens > 0) {
+        metrics_.record_spec(model_id, stats.spec_draft_tokens, stats.spec_accepted_tokens,
+                             spec_rate);
     }
     if (rate_limiter_ && output_tokens > 0) rate_limiter_->charge_completion(output_tokens);
 
@@ -537,7 +530,7 @@ void ChatService::handle_count_tokens(
     std::vector<std::pair<std::string, std::string>> base_headers) {
     Json body;
     std::string parse_err;
-    if (!parse_json_object(req.body, zdr_, body, parse_err)) {
+    if (!parse_json_object(req.body, false, zdr_, body, parse_err)) {
         metrics_.record_rejection(400, RejectReason::bad_request);
         send_protocol_error(handle, ApiProtocol::anthropic_messages, 400, parse_err,
                             std::move(base_headers));
@@ -550,26 +543,46 @@ void ChatService::handle_count_tokens(
     int status = 0;
     RejectReason rreason = RejectReason::bad_request;
     std::string merr;
-    if (!resolve_target_model(router_, body, false, target_model, status, rreason, merr)) {
+    if (!resolve_target_model(router_, body, true, target_model, status, rreason, merr)) {
         metrics_.record_rejection(status, rreason);
         send_protocol_error(handle, ApiProtocol::anthropic_messages, status, merr,
                             std::move(base_headers), "model");
         return;
     }
 
+    Json chat_body;
+    try {
+        chat_body = anthropic_to_chat_body(body, false);
+        validate_chat_body_cheap(chat_body, structured_outputs_);
+    } catch (const BadRequest& e) {
+        metrics_.record_rejection(e.status, RejectReason::bad_request);
+        send_protocol_error(handle, ApiProtocol::anthropic_messages, e.status,
+                            zdr_ ? log::sanitize_error_for_log(e.what()) : std::string(e.what()),
+                            std::move(base_headers), e.param);
+        return;
+    } catch (const std::invalid_argument& e) {
+        metrics_.record_rejection(400, RejectReason::bad_request);
+        send_protocol_error(handle, ApiProtocol::anthropic_messages, 400,
+                            zdr_ ? log::sanitize_error_for_log(e.what()) : std::string(e.what()),
+                            std::move(base_headers));
+        return;
+    }
+
     if (rate_limiter_) {
-        const AdmitResult adm = rate_limiter_->try_admit(0);
-        if (!adm.allowed) {
+        const AdmitResult adm = rate_limiter_->try_admit_rpm();
+        if (adm.status != AdmitStatus::ok) {
             metrics_.record_rejection(429, RejectReason::rate_limit);
-            base_headers.emplace_back("Retry-After", std::to_string(adm.retry_after_s));
+            base_headers.emplace_back("Retry-After", std::to_string(std::max(1, adm.retry_after_s)));
             send_protocol_error(handle, ApiProtocol::anthropic_messages, 429,
                                 "rate limit exceeded", std::move(base_headers));
             return;
         }
     }
 
+    if (handle.is_closed()) return;
+
     auto active_guard = std::make_shared<ActiveGuard>(this);
-    auto run = [this, body = std::move(body), target_model = std::move(target_model),
+    auto run = [this, chat_body = std::move(chat_body), target_model = std::move(target_model),
                 handle = std::move(handle), base_headers = std::move(base_headers),
                 active_guard = std::move(active_guard)]() mutable {
         if (handle.is_closed()) return;
@@ -584,20 +597,24 @@ void ChatService::handle_count_tokens(
                                 acq.status.detail, std::move(base_headers));
             return;
         }
+        if (handle.is_closed()) return;
         try {
-            const Json chat_body = anthropic_to_chat_body(body, false);
             const ImageOptions img_opts = effective_image_options(image_options_, *acq.lease->engine);
             const ParseOptions opts{
                 .structured_outputs = structured_outputs_,
                 .check_room = false,
                 .default_effort = default_effort_,
+                .cancel = CancelToken{cancel_reason.get()},
             };
             const ChatRequest parsed = parse_request(
-                chat_body, acq.lease->fmt, acq.lease->max_model_len, acq.lease->sampling_defaults, img_opts,
-                opts);
+                chat_body, acq.lease->fmt, acq.lease->max_model_len, acq.lease->sampling_defaults,
+                img_opts, opts);
+            if (handle.is_closed()) return;
             handle.send(make_json_response(
                 200, Json{{"input_tokens", static_cast<int>(parsed.prompt_ids.size())}},
                 std::move(base_headers)));
+        } catch (const RequestCancelled&) {
+            return;
         } catch (const BadRequest& e) {
             metrics_.record_rejection(e.status, RejectReason::bad_request);
             send_protocol_error(handle, ApiProtocol::anthropic_messages, e.status,
@@ -625,13 +642,47 @@ void ChatService::handle_count_tokens(
     else swap_pool_->submit(std::move(run));
 }
 
+bool ChatService::validate_protocol_cheap(
+    ApiProtocol protocol, const Json& body, AsyncResponseHandle& handle,
+    std::vector<std::pair<std::string, std::string>>& base_headers) {
+    try {
+        if (protocol == ApiProtocol::legacy_completions) {
+            validate_completions_body_cheap(body);
+            return true;
+        }
+        if (protocol == ApiProtocol::anthropic_messages) {
+            const Json translated = anthropic_to_chat_body(body, true);
+            validate_chat_body_cheap(translated, structured_outputs_);
+            return true;
+        }
+        if (protocol == ApiProtocol::openai_responses) {
+            const Json translated = responses_to_chat_body(body);
+            validate_chat_body_cheap(translated, structured_outputs_);
+            return true;
+        }
+        validate_chat_body_cheap(body, structured_outputs_);
+        return true;
+    } catch (const BadRequest& e) {
+        metrics_.record_rejection(e.status, RejectReason::bad_request);
+        send_protocol_error(handle, protocol, e.status,
+                            zdr_ ? log::sanitize_error_for_log(e.what()) : std::string(e.what()),
+                            std::move(base_headers), e.param);
+    } catch (const std::invalid_argument& e) {
+        metrics_.record_rejection(400, RejectReason::bad_request);
+        send_protocol_error(handle, protocol, 400,
+                            zdr_ ? log::sanitize_error_for_log(e.what()) : std::string(e.what()),
+                            std::move(base_headers));
+    }
+    return false;
+}
+
 void ChatService::handle_protocol(HttpRequest req, AsyncResponseHandle handle, ApiProtocol protocol,
                                   std::string req_id, TraceContext trace,
                                   std::vector<std::pair<std::string, std::string>> base_headers,
                                   std::string_view presented_api_key) {
     Json body;
     std::string parse_err;
-    if (!parse_json_object(req.body, zdr_, body, parse_err)) {
+    if (!parse_json_object(req.body, false, zdr_, body, parse_err)) {
         metrics_.record_rejection(400, RejectReason::bad_request);
         if (!zdr_) log::warn("chat bad JSON: " + parse_err);
         send_protocol_error(handle, protocol, 400, parse_err, std::move(base_headers));
@@ -649,6 +700,21 @@ void ChatService::handle_protocol(HttpRequest req, AsyncResponseHandle handle, A
         send_protocol_error(handle, protocol, status, merr, std::move(base_headers), "model");
         return;
     }
+
+    if (!validate_protocol_cheap(protocol, body, handle, base_headers)) return;
+
+    if (rate_limiter_) {
+        const AdmitResult adm = rate_limiter_->try_admit_rpm();
+        if (adm.status != AdmitStatus::ok) {
+            metrics_.record_rejection(429, RejectReason::rate_limit);
+            base_headers.emplace_back("Retry-After", std::to_string(std::max(1, adm.retry_after_s)));
+            send_protocol_error(handle, protocol, 429, "rate limit exceeded",
+                                std::move(base_headers));
+            return;
+        }
+    }
+
+    if (handle.is_closed()) return;
 
     auto active_guard = std::make_shared<ActiveGuard>(this);
     if (router_.is_ready(target_model)) {
@@ -672,8 +738,9 @@ void ChatService::handle_protocol(HttpRequest req, AsyncResponseHandle handle, A
 }
 
 bool ChatService::parse_protocol_request(
-    const ModelLease& lease, ApiProtocol protocol, const Json& body, AsyncResponseHandle& handle,
-    std::vector<std::pair<std::string, std::string>>& base_headers, ChatRequest& parsed) {
+    const ModelLease& lease, ApiProtocol protocol, const Json& body, CancelToken cancel,
+    AsyncResponseHandle& handle, std::vector<std::pair<std::string, std::string>>& base_headers,
+    ChatRequest& parsed) {
     try {
         if (protocol == ApiProtocol::legacy_completions) {
             parsed = parse_completions_request(body, lease->fmt, lease->max_model_len,
@@ -696,9 +763,12 @@ bool ChatService::parse_protocol_request(
             .check_room = true,
             .cache_plan = cache_plan.count > 0 ? &cache_plan : nullptr,
             .default_effort = default_effort_,
+            .cancel = cancel,
         };
         parsed = parse_request(chat_body, lease->fmt, lease->max_model_len, lease->sampling_defaults,
                                img_opts, opts);
+
+        if (cancel.is_requested()) return false;
 
         std::shared_ptr<TokenConstraint> inner;
         if (parsed.response_format.is_constrained()) {
@@ -726,6 +796,8 @@ bool ChatService::parse_protocol_request(
             parsed.sampling.constraint = std::move(inner);
         }
         return true;
+    } catch (const RequestCancelled&) {
+        return false;
     } catch (const BadRequest& e) {
         metrics_.record_rejection(e.status, RejectReason::bad_request);
         send_protocol_error(handle, protocol, e.status,
@@ -767,8 +839,10 @@ void ChatService::execute_protocol(HttpRequest req, AsyncResponseHandle handle,
     log::ScopedContext lctx(
         log::LogContext{req_id, trace_id_hex(trace), span_id_hex(trace), target_model});
 
+    if (handle.is_closed()) return;
     auto cancel_reason = attach_disconnect_cancel(handle);
-    AcquireResult acq = router_.acquire(target_model, CancelToken{cancel_reason.get()});
+    const CancelToken cancel{cancel_reason.get()};
+    AcquireResult acq = router_.acquire(target_model, cancel);
     if (!acq.status.ok()) {
         if (handle.is_closed()) return;
         const auto rm = map_router_err(acq.status.error);
@@ -778,11 +852,15 @@ void ChatService::execute_protocol(HttpRequest req, AsyncResponseHandle handle,
                             std::move(base_headers));
         return;
     }
+    if (handle.is_closed()) return;
 
     const tier::TenantKey tenant = derive_tenant_key(req.header("X-Seppia-Cache-Namespace"),
                                                      presented_api_key, cache_isolation_);
     ChatRequest parsed;
-    if (!parse_protocol_request(acq.lease, protocol, body, handle, base_headers, parsed)) return;
+    if (!parse_protocol_request(acq.lease, protocol, body, cancel, handle, base_headers, parsed)) {
+        return;
+    }
+    if (handle.is_closed()) return;
 
     if (parsed.want_logprobs && !acq.lease->engine->supports_logprobs()) {
         metrics_.record_rejection(400, RejectReason::bad_request);
@@ -791,121 +869,49 @@ void ChatService::execute_protocol(HttpRequest req, AsyncResponseHandle handle,
         return;
     }
     if (rate_limiter_) {
-        const AdmitResult adm = rate_limiter_->try_admit(static_cast<int>(parsed.prompt_ids.size()));
-        if (!adm.allowed) {
+        const AdmitResult adm =
+            rate_limiter_->try_admit_tpm(static_cast<int>(parsed.prompt_ids.size()));
+        if (adm.status == AdmitStatus::exceeds_tpm_limit) {
+            metrics_.record_rejection(400, RejectReason::bad_request);
+            send_protocol_error(handle, protocol, 400,
+                                "prompt token count exceeds configured tpm_limit",
+                                std::move(base_headers));
+            return;
+        }
+        if (adm.status == AdmitStatus::rate_limited) {
             metrics_.record_rejection(429, RejectReason::rate_limit);
-            base_headers.emplace_back("Retry-After", std::to_string(adm.retry_after_s));
+            base_headers.emplace_back("Retry-After", std::to_string(std::max(1, adm.retry_after_s)));
             send_protocol_error(handle, protocol, 429, "rate limit exceeded",
                                 std::move(base_headers));
             return;
         }
     }
+    if (handle.is_closed()) return;
 
     const std::string prefix_hash =
         compute_prefix_hash_hex(acq.lease->model_id, tenant.ns, parsed.prompt_ids);
     base_headers.emplace_back("X-Seppia-Prefix-Hash", prefix_hash);
-    complete_with_lease(std::move(acq.lease), std::move(parsed), protocol, std::move(handle),
-                        std::move(req_id), trace, prefix_hash, tenant, std::move(base_headers),
-                        std::move(active_guard));
+    launch_session(std::move(acq.lease), std::move(parsed), protocol, std::move(handle),
+                   std::move(req_id), trace, prefix_hash, tenant, std::move(base_headers),
+                   std::move(active_guard));
 }
 
-void ChatService::complete_sync(ModelLease lease, std::shared_ptr<Job> job,
-                                text::StreamParser parser, const ChatRequest& request,
-                                ApiProtocol protocol, AsyncResponseHandle handle,
-                                std::vector<std::pair<std::string, std::string>> base_headers) {
-    struct ProtoCleanup {
-        ChatService* svc;
-        std::string id;
-        ~ProtoCleanup() noexcept { svc->unregister_job_protocol(id); }
-    } cleanup{this, job->id};
+struct ChatService::JobSession {
+    enum class DeliveryMode : uint8_t {
+        sync = 0,
+        sse = 1,
+    };
 
-    if (!lease->scheduler->submit(job)) {
-        metrics_.record_rejection(503, RejectReason::server_busy);
-        base_headers.emplace_back("Retry-After", "1");
-        send_protocol_error(handle, protocol, 503, "server busy: request queue is full",
-                            std::move(base_headers));
-        return;
-    }
-    const SchedulerStats qst = lease->scheduler->stats();
-    metrics_.set_running(lease->model_id, qst.running);
-    metrics_.set_waiting(lease->model_id, qst.waiting);
-
-    handle.set_disconnect_callback([this, job] {
-        job->cancel(CancelReason::client_disconnect);
-        (void)router_.cancel_request(job->id, CancelReason::client_disconnect);
-    });
-
-    std::vector<TokenLogprob> lp_rows;
-    std::optional<Clock::time_point> first_token_at;
-    std::optional<Clock::time_point> last_token_at;
-    std::optional<std::string> failure;
-    int failure_status = 500;
-    std::vector<text::Delta> deltas;
-
-    for (;;) {
-        if (handle.is_closed()) {
-            lease->scheduler->withdraw(job, CancelReason::client_disconnect);
-            record_completed(*job, lease->model_id, protocol, job->wait_stats(),
-                             parser.num_tokens(), first_token_at, "cancelled");
-            return;
-        }
-        JobBatch batch = job->take(k_sync_poll_interval);
-        if (batch.empty()) continue;
-        feed_job_batch(batch, *job, parser, metrics_, first_token_at, last_token_at, lp_rows,
-                       deltas, failure, failure_status);
-        if (parser.finish_reason().has_value()) break;
-    }
-    if (handle.is_closed()) {
-        lease->scheduler->withdraw(job, CancelReason::client_disconnect);
-        record_completed(*job, lease->model_id, protocol, job->wait_stats(), parser.num_tokens(),
-                         first_token_at, "cancelled");
-        return;
-    }
-
-    const GenerateStats stats = job->wait_stats();
-    const int output_tokens = parser.num_tokens();
-    log::ScopedContext lctx(
-        log::LogContext{job->request_id, job->trace_id, job->span_id, lease->model_id});
-    log_completion(*job, output_tokens, parser.finish_reason(), first_token_at, zdr_);
-
-    if (job->cancel_reason() == CancelReason::admin_cancel) {
-        GenerateStats cstats = stats;
-        cstats.finish = FinishReason::cancelled;
-        record_completed(*job, lease->model_id, protocol, cstats, output_tokens, first_token_at,
-                         "cancelled");
-        send_cancelled_error(handle, std::move(base_headers));
-        return;
-    }
-    if (failure.has_value()) {
-        const int status = (failure_status == 400) ? 400 : 500;
-        const RejectReason reason =
-            status == 400 ? RejectReason::bad_request : RejectReason::internal_error;
-        metrics_.record_rejection(status, reason);
-        send_protocol_error(handle, protocol, status,
-                            zdr_ ? log::sanitize_error_for_log(*failure) : *failure,
-                            std::move(base_headers));
-        return;
-    }
-    record_completed(*job, lease->model_id, protocol, stats, output_tokens, first_token_at,
-                     parser.finish_reason());
-    const text::Completion result = parser.result();
-    const int input_tokens = static_cast<int>(job->prompt_ids.size());
-    const int created_tok = request.has_explicit_cache_control ? stats.cache_created_tokens : 0;
-    const Json body_json = protocol_completion_json(
-        protocol, job->id, static_cast<int64_t>(std::time(nullptr)), lease->model_id, result,
-        input_tokens, output_tokens, stats.reused_tokens, stats,
-        request.want_logprobs ? &lp_rows : nullptr, &lease->fmt.tokenizer(), created_tok,
-        request.echo_prefix, request.suffix);
-    handle.send(make_json_response(200, body_json, std::move(base_headers)));
-}
-
-struct ChatService::SseSession {
-    ModelLease lease;
-    std::shared_ptr<ActiveGuard> active_guard;
+    DeliveryMode mode = DeliveryMode::sync;
+    std::shared_ptr<JobKeepalive> keepalive;
     ChatService* svc = nullptr;
     ApiProtocol protocol = ApiProtocol::chat_completions;
     std::shared_ptr<Job> job;
     text::StreamParser parser;
+    AsyncResponseHandle handle;
+    std::vector<std::pair<std::string, std::string>> base_headers;
+    std::string echo_prefix;
+    std::string suffix;
     StringSseSink sink;
     std::unique_ptr<SseWriter> writer;
     std::vector<TokenLogprob> lp_rows;
@@ -921,28 +927,78 @@ struct ChatService::SseSession {
     bool recorded = false;
     std::string initial_frames;
 
-    SseSession(ModelLease l, std::shared_ptr<ActiveGuard> g, ChatService* s, ApiProtocol p,
-               std::shared_ptr<Job> j, text::StreamParser tp)
-        : lease(std::move(l)), active_guard(std::move(g)), svc(s), protocol(p),
-          job(std::move(j)), parser(std::move(tp)) {}
-    ~SseSession() noexcept {
-        if (svc && job) svc->unregister_job_protocol(job->id);
+    std::mutex sync_mu;
+    std::mutex session_mu;
+    bool sync_running = false;
+    bool sync_pending = false;
+
+    JobSession(DeliveryMode m, std::shared_ptr<JobKeepalive> ka, ChatService* s, ApiProtocol p,
+               std::shared_ptr<Job> j, text::StreamParser tp, AsyncResponseHandle h,
+               std::vector<std::pair<std::string, std::string>> hdrs)
+        : mode(m),
+          keepalive(std::move(ka)),
+          svc(s),
+          protocol(p),
+          job(std::move(j)),
+          parser(std::move(tp)),
+          handle(std::move(h)),
+          base_headers(std::move(hdrs)) {}
+
+    bool is_slow_loris_cancel() const noexcept {
+        return failure.has_value() && *failure == "slow_loris_cancel";
     }
 
-    bool finish_stream() {
+    void drain_batch_locked(bool emit_sse) {
+        if (emit_sse && !prefill_notified && job->prefill_done()) {
+            prefill_notified = true;
+            const int created = has_explicit_cache_control ? job->cache_created_tokens() : 0;
+            writer->on_prefill_ready(job->reused_tokens(), created);
+        }
+        if (JobBatch batch = job->try_take(); !batch.empty()) {
+            feed_job_batch(batch, *job, parser, svc->metrics_, first_token_at, last_token_at,
+                           lp_rows, deltas, failure, failure_status);
+            if (emit_sse && !deltas.empty()) {
+                const int created = has_explicit_cache_control ? job->cache_created_tokens() : 0;
+                writer->set_cache_usage(job->reused_tokens(), created);
+                if (!lp_rows.empty()) {
+                    writer->push_logprobs(lp_rows);
+                    lp_rows.clear();
+                }
+                const int n = parser.num_tokens();
+                for (const text::Delta& delta : text::merge_deltas(deltas)) {
+                    writer->write_delta(delta, n);
+                }
+            }
+        }
+    }
+
+    bool finish_sse_locked(const GenerateStats& stats) {
         finished = true;
+        const std::string& model_id = keepalive->lease->model_id;
         log::ScopedContext lctx(
-            log::LogContext{job->request_id, job->trace_id, job->span_id, lease->model_id});
+            log::LogContext{job->request_id, job->trace_id, job->span_id, model_id});
         log_completion(*job, parser.num_tokens(), parser.finish_reason(), first_token_at,
                        svc->zdr_);
-        const GenerateStats stats = job->wait_stats();
         const int out_tok = parser.num_tokens();
+        if (is_slow_loris_cancel() || job->cancel_reason() == CancelReason::client_disconnect) {
+            if (!recorded) {
+                GenerateStats cstats = stats;
+                cstats.finish = FinishReason::cancelled;
+                svc->record_completed(*job, model_id, protocol, cstats, out_tok, first_token_at,
+                                      "cancelled");
+                recorded = true;
+            }
+            sink.target = nullptr;
+            return false;
+        }
         if (job->cancel_reason() == CancelReason::admin_cancel) {
-            GenerateStats cstats = stats;
-            cstats.finish = FinishReason::cancelled;
-            svc->record_completed(*job, lease->model_id, protocol, cstats, out_tok,
-                                  first_token_at, "cancelled");
-            recorded = true;
+            if (!recorded) {
+                GenerateStats cstats = stats;
+                cstats.finish = FinishReason::cancelled;
+                svc->record_completed(*job, model_id, protocol, cstats, out_tok, first_token_at,
+                                      "cancelled");
+                recorded = true;
+            }
             writer->fail("request cancelled by admin", out_tok);
         } else if (failure.has_value()) {
             const int status = (failure_status == 400) ? 400 : 500;
@@ -956,9 +1012,11 @@ struct ChatService::SseSession {
                 writer->push_logprobs(lp_rows);
                 lp_rows.clear();
             }
-            svc->record_completed(*job, lease->model_id, protocol, stats, out_tok,
-                                  first_token_at, parser.finish_reason());
-            recorded = true;
+            if (!recorded) {
+                svc->record_completed(*job, model_id, protocol, stats, out_tok, first_token_at,
+                                      parser.finish_reason());
+                recorded = true;
+            }
             const int created = has_explicit_cache_control ? stats.cache_created_tokens : 0;
             writer->finish(parser.finish_reason(), parser.stop_sequence(), out_tok,
                            stats.reused_tokens, parser.reasoning_tokens(), stats, created);
@@ -967,7 +1025,8 @@ struct ChatService::SseSession {
         return false;
     }
 
-    bool pump(std::string& out) {
+    bool pump_sse(std::string& out) {
+        std::lock_guard lk(session_mu);
         if (finished) return false;
         sink.target = &out;
         if (!initial_frames.empty()) {
@@ -975,37 +1034,166 @@ struct ChatService::SseSession {
             initial_frames.clear();
             initial_frames.shrink_to_fit();
         }
-        if (!prefill_notified && job->prefill_done()) {
-            prefill_notified = true;
-            const int created = has_explicit_cache_control ? job->cache_created_tokens() : 0;
-            writer->on_prefill_ready(job->reused_tokens(), created);
-        }
-        if (JobBatch batch = job->try_take(); !batch.empty()) {
-            feed_job_batch(batch, *job, parser, svc->metrics_, first_token_at, last_token_at,
-                           lp_rows, deltas, failure, failure_status);
-            if (!deltas.empty()) {
-                const int created = has_explicit_cache_control ? job->cache_created_tokens() : 0;
-                writer->set_cache_usage(job->reused_tokens(), created);
-                if (!lp_rows.empty()) {
-                    writer->push_logprobs(lp_rows);
-                    lp_rows.clear();
-                }
-                const int n = parser.num_tokens();
-                for (const text::Delta& delta : text::merge_deltas(deltas)) {
-                    writer->write_delta(delta, n);
-                }
+        drain_batch_locked(true);
+        if (parser.finish_reason().has_value()) {
+            if (const auto stats = job->try_stats(); stats.has_value()) {
+                return finish_sse_locked(*stats);
             }
         }
-        if (parser.finish_reason().has_value()) return finish_stream();
         sink.target = nullptr;
         return true;
     }
 
+    void drain_sync_once() {
+        std::optional<HttpResponse> response_to_send;
+        bool should_withdraw = false;
+        {
+            std::lock_guard lk(session_mu);
+            if (finished) return;
+            if (handle.is_closed()) {
+                finished = true;
+                should_withdraw = true;
+                if (!recorded) {
+                    recorded = true;
+                    GenerateStats cstats = job->try_stats().value_or(GenerateStats{
+                        .prompt_tokens = static_cast<int>(job->prompt_ids.size()),
+                        .reused_tokens = job->reused_tokens(),
+                        .cache_created_tokens = job->cache_created_tokens(),
+                        .finish = FinishReason::cancelled,
+                    });
+                    cstats.finish = FinishReason::cancelled;
+                    svc->record_completed(*job, keepalive->lease->model_id, protocol, cstats,
+                                          parser.num_tokens(), first_token_at, "cancelled");
+                }
+            } else {
+                drain_batch_locked(false);
+                if (parser.finish_reason().has_value()) {
+                    if (const auto stats = job->try_stats(); stats.has_value()) {
+                        finished = true;
+                        const std::string& model_id = keepalive->lease->model_id;
+                        const int out_tok = parser.num_tokens();
+                        log::ScopedContext lctx(log::LogContext{
+                            job->request_id, job->trace_id, job->span_id, model_id});
+                        log_completion(*job, out_tok, parser.finish_reason(), first_token_at,
+                                       svc->zdr_);
+                        if (is_slow_loris_cancel() ||
+                            job->cancel_reason() == CancelReason::client_disconnect) {
+                            if (!recorded) {
+                                GenerateStats cstats = *stats;
+                                cstats.finish = FinishReason::cancelled;
+                                svc->record_completed(*job, model_id, protocol, cstats, out_tok,
+                                                      first_token_at, "cancelled");
+                                recorded = true;
+                            }
+                            response_to_send = make_json_response(
+                                503,
+                                protocol_error_body(protocol, 503, "client disconnected"),
+                                std::move(base_headers));
+                        } else if (job->cancel_reason() == CancelReason::admin_cancel) {
+                            if (!recorded) {
+                                GenerateStats cstats = *stats;
+                                cstats.finish = FinishReason::cancelled;
+                                svc->record_completed(*job, model_id, protocol, cstats, out_tok,
+                                                      first_token_at, "cancelled");
+                                recorded = true;
+                            }
+                            const Json body{
+                                {"error",
+                                 {{"message", "request cancelled by admin"},
+                                  {"type", "server_error"},
+                                  {"param", nullptr},
+                                  {"code", "request_cancelled"}}},
+                            };
+                            response_to_send = make_json_response(503, body, std::move(base_headers));
+                        } else if (failure.has_value()) {
+                            const int st = (failure_status == 400) ? 400 : 500;
+                            const RejectReason rr =
+                                st == 400 ? RejectReason::bad_request : RejectReason::internal_error;
+                            svc->metrics_.record_rejection(st, rr);
+                            recorded = true;
+                            response_to_send = make_json_response(
+                                st,
+                                protocol_error_body(
+                                    protocol, st,
+                                    svc->zdr_ ? log::sanitize_error_for_log(*failure) : *failure),
+                                std::move(base_headers));
+                        } else {
+                            if (!recorded) {
+                                svc->record_completed(*job, model_id, protocol, *stats, out_tok,
+                                                      first_token_at, parser.finish_reason());
+                                recorded = true;
+                            }
+                            const text::Completion result = parser.result();
+                            const int input_tokens = static_cast<int>(job->prompt_ids.size());
+                            const int created_tok =
+                                has_explicit_cache_control ? stats->cache_created_tokens : 0;
+                            const Json body_json = protocol_completion_json(
+                                protocol, job->id, static_cast<int64_t>(std::time(nullptr)),
+                                model_id, result, input_tokens, out_tok, stats->reused_tokens,
+                                *stats, want_logprobs ? &lp_rows : nullptr,
+                                &keepalive->lease->fmt.tokenizer(), created_tok, echo_prefix,
+                                suffix);
+                            response_to_send =
+                                make_json_response(200, body_json, std::move(base_headers));
+                        }
+                    }
+                }
+            }
+        }
+        if (should_withdraw && keepalive && keepalive->lease && keepalive->lease->scheduler) {
+            keepalive->lease->scheduler->withdraw(job, CancelReason::client_disconnect);
+        }
+        if (response_to_send.has_value()) {
+            handle.send(std::move(*response_to_send));
+        }
+    }
+
+    void run_sync_drain() {
+        for (;;) {
+            drain_sync_once();
+            std::lock_guard lk(sync_mu);
+            bool done = false;
+            {
+                std::lock_guard slk(session_mu);
+                done = finished;
+            }
+            if (done || !sync_pending) {
+                sync_running = false;
+                sync_pending = false;
+                return;
+            }
+            sync_pending = false;
+        }
+    }
+
+    static void schedule_sync_drain(const std::shared_ptr<JobSession>& self) noexcept {
+        {
+            std::lock_guard lk(self->sync_mu);
+            if (self->sync_running) {
+                self->sync_pending = true;
+                return;
+            }
+            self->sync_running = true;
+        }
+        try {
+            if (!self->handle.post_work([self] { self->run_sync_drain(); })) {
+                std::lock_guard lk(self->sync_mu);
+                self->sync_running = false;
+            }
+        } catch (...) {
+            std::lock_guard lk(self->sync_mu);
+            self->sync_running = false;
+        }
+    }
+
     void on_disconnect() {
         job->cancel(CancelReason::client_disconnect);
-        if (lease && lease->scheduler) {
-            lease->scheduler->withdraw(job, CancelReason::client_disconnect);
+        if (keepalive && keepalive->lease && keepalive->lease->scheduler) {
+            keepalive->lease->scheduler->withdraw(job, CancelReason::client_disconnect);
         }
+        std::lock_guard lk(session_mu);
+        const bool was_finished = finished;
+        finished = true;
         if (!recorded) {
             recorded = true;
             GenerateStats cstats{};
@@ -1017,12 +1205,12 @@ struct ChatService::SseSession {
                 cstats.cache_created_tokens = job->cache_created_tokens();
             }
             cstats.finish = FinishReason::cancelled;
-            svc->record_completed(*job, lease->model_id, protocol, cstats, parser.num_tokens(),
-                                  first_token_at, "cancelled");
+            svc->record_completed(*job, keepalive->lease->model_id, protocol, cstats,
+                                  parser.num_tokens(), first_token_at, "cancelled");
         }
-        if (!finished && !svc->zdr_) {
-            log::ScopedContext lctx(
-                log::LogContext{job->request_id, job->trace_id, job->span_id, lease->model_id});
+        if (!was_finished && !svc->zdr_) {
+            log::ScopedContext lctx(log::LogContext{
+                job->request_id, job->trace_id, job->span_id, keepalive->lease->model_id});
             char fields[192];
             std::snprintf(fields, sizeof(fields), "id=%s tokens=%d reason=client_disconnected",
                           job->id.c_str(), parser.num_tokens());
@@ -1031,44 +1219,7 @@ struct ChatService::SseSession {
     }
 };
 
-void ChatService::complete_sse(ModelLease lease, std::shared_ptr<Job> job,
-                               text::StreamParser parser, const ChatRequest& request,
-                               ApiProtocol protocol, AsyncResponseHandle handle,
-                               std::vector<std::pair<std::string, std::string>> base_headers,
-                               std::shared_ptr<ActiveGuard> active_guard) {
-    auto session = std::make_shared<SseSession>(std::move(lease), std::move(active_guard), this,
-                                                protocol, job, std::move(parser));
-    session->want_logprobs = request.want_logprobs;
-    session->has_explicit_cache_control = request.has_explicit_cache_control;
-    session->sink.target = &session->initial_frames;
-    session->writer = make_sse_writer(
-        protocol, session->sink, session->job->id, static_cast<int64_t>(std::time(nullptr)),
-        session->lease->model_id, static_cast<int>(session->job->prompt_ids.size()),
-        request.include_usage,
-        session->want_logprobs ? &session->lease->fmt.tokenizer() : nullptr, request.echo_prefix,
-        request.suffix);
-    session->sink.target = nullptr;
-
-    session->job->set_wake_callback([handle] { handle.wake_sse(); });
-    if (!session->lease->scheduler->submit(session->job)) {
-        metrics_.record_rejection(503, RejectReason::server_busy);
-        base_headers.emplace_back("Retry-After", "1");
-        send_protocol_error(handle, protocol, 503, "server busy: request queue is full",
-                            std::move(base_headers));
-        return;
-    }
-    const SchedulerStats qst = session->lease->scheduler->stats();
-    metrics_.set_running(session->lease->model_id, qst.running);
-    metrics_.set_waiting(session->lease->model_id, qst.waiting);
-
-    SseStreamHandler sse;
-    sse.headers = std::move(base_headers);
-    sse.pump = [session](std::string& out) { return session->pump(out); };
-    sse.on_disconnect = [session] { session->on_disconnect(); };
-    handle.start_sse(std::move(sse));
-}
-
-void ChatService::complete_with_lease(
+void ChatService::launch_session(
     ModelLease lease, ChatRequest request, ApiProtocol protocol, AsyncResponseHandle handle,
     std::string req_id, TraceContext trace, std::string prefix_hash, tier::TenantKey tenant,
     std::vector<std::pair<std::string, std::string>> base_headers,
@@ -1101,13 +1252,67 @@ void ChatService::complete_with_lease(
     auto job = std::make_shared<Job>(std::move(spec));
     register_job_protocol(job->id, protocol);
 
-    if (!request.stream) {
-        complete_sync(std::move(lease), std::move(job), std::move(parser), request, protocol,
-                      std::move(handle), std::move(base_headers));
+    auto keepalive = std::make_shared<JobKeepalive>(
+        std::move(lease), std::move(active_guard), this, job->id);
+    job->set_completion_sentinel(keepalive);
+
+    const auto mode =
+        request.stream ? JobSession::DeliveryMode::sse : JobSession::DeliveryMode::sync;
+    auto session = std::make_shared<JobSession>(
+        mode, keepalive, this, protocol, job, std::move(parser), handle,
+        request.stream ? std::vector<std::pair<std::string, std::string>>{} : std::move(base_headers));
+    session->want_logprobs = request.want_logprobs;
+    session->has_explicit_cache_control = request.has_explicit_cache_control;
+    session->echo_prefix = std::move(request.echo_prefix);
+    session->suffix = std::move(request.suffix);
+
+    if (mode == JobSession::DeliveryMode::sse) {
+        session->sink.target = &session->initial_frames;
+        session->writer = make_sse_writer(
+            protocol, session->sink, session->job->id, static_cast<int64_t>(std::time(nullptr)),
+            keepalive->lease->model_id, static_cast<int>(session->job->prompt_ids.size()),
+            request.include_usage,
+            session->want_logprobs ? &keepalive->lease->fmt.tokenizer() : nullptr,
+            session->echo_prefix, session->suffix);
+        session->sink.target = nullptr;
+        session->job->set_wake_callback([handle] { handle.wake_sse(); });
+    } else {
+        handle.set_disconnect_callback([session] { session->on_disconnect(); });
+        if (handle.is_closed()) {
+            job->release_completion_sentinel();
+            return;
+        }
+        std::weak_ptr<JobSession> weak_session(session);
+        session->job->set_wake_callback([weak_session = std::move(weak_session)] {
+            if (auto s = weak_session.lock()) JobSession::schedule_sync_drain(s);
+        });
+    }
+
+    if (!keepalive->lease->scheduler->submit(session->job)) {
+        job->release_completion_sentinel();
+        metrics_.record_rejection(503, RejectReason::server_busy);
+        if (mode == JobSession::DeliveryMode::sync) {
+            session->base_headers.emplace_back("Retry-After", "1");
+            send_protocol_error(handle, protocol, 503, "server busy: request queue is full",
+                                std::move(session->base_headers));
+        } else {
+            base_headers.emplace_back("Retry-After", "1");
+            send_protocol_error(handle, protocol, 503, "server busy: request queue is full",
+                                std::move(base_headers));
+        }
         return;
     }
-    complete_sse(std::move(lease), std::move(job), std::move(parser), request, protocol,
-                 std::move(handle), std::move(base_headers), std::move(active_guard));
+    const SchedulerStats qst = keepalive->lease->scheduler->stats();
+    metrics_.set_running(keepalive->lease->model_id, qst.running);
+    metrics_.set_waiting(keepalive->lease->model_id, qst.waiting);
+
+    if (mode == JobSession::DeliveryMode::sse) {
+        SseStreamHandler sse;
+        sse.headers = std::move(base_headers);
+        sse.pump = [session](std::string& out) { return session->pump_sse(out); };
+        sse.on_disconnect = [session] { session->on_disconnect(); };
+        handle.start_sse(std::move(sse));
+    }
 }
 
 }  // namespace seppia::serve

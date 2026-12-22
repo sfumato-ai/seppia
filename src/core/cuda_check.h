@@ -9,11 +9,45 @@
 
 namespace seppia::cuda {
 
+constexpr bool is_fatal_error(cudaError_t error) noexcept {
+    switch (error) {
+        case cudaErrorIllegalAddress:
+        case cudaErrorIllegalInstruction:
+        case cudaErrorLaunchFailure:
+        case cudaErrorMisalignedAddress:
+        case cudaErrorInvalidAddressSpace:
+        case cudaErrorInvalidPc:
+        case cudaErrorHardwareStackError:
+        case cudaErrorAssert:
+        case cudaErrorECCUncorrectable:
+        case cudaErrorDevicesUnavailable:
+        case cudaErrorNoDevice:
+        case cudaErrorUnknown:
+        case cudaErrorSystemNotReady:
+        case cudaErrorContextIsDestroyed:
+        case cudaErrorDeviceUninitialized:
+            return true;
+        default:
+            return false;
+    }
+}
+
+class Error : public seppia::DeviceError {
+  public:
+    Error(cudaError_t error, const std::string& message)
+        : DeviceError(static_cast<int>(error), is_fatal_error(error), message),
+          cuda_error_(error) {}
+
+    cudaError_t cuda_error() const noexcept { return cuda_error_; }
+
+  private:
+    cudaError_t cuda_error_ = cudaSuccess;
+};
+
 inline void check(cudaError_t error, const char* expr, const char* file, int line) {
     if (error != cudaSuccess) {
-        throw std::runtime_error(std::string(file) + ":" + std::to_string(line) + ": " + expr +
-                                 ": " + cudaGetErrorName(error) + ": " +
-                                 cudaGetErrorString(error));
+        throw Error(error, std::string(file) + ":" + std::to_string(line) + ": " + expr + ": " +
+                               cudaGetErrorName(error) + ": " + cudaGetErrorString(error));
     }
 }
 

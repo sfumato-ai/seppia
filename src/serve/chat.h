@@ -115,8 +115,9 @@ class ChatService {
 
   private:
     struct ActiveGuard;
+    struct JobKeepalive;
     struct SwapPool;
-    struct SseSession;
+    struct JobSession;
 
     void register_job_protocol(const std::string& job_id, ApiProtocol protocol);
     void unregister_job_protocol(const std::string& job_id);
@@ -125,8 +126,11 @@ class ChatService {
                           const std::optional<Clock::time_point>& first_token_at,
                           const std::optional<std::string>& finish_str);
 
+    bool validate_protocol_cheap(ApiProtocol protocol, const Json& body,
+                                 AsyncResponseHandle& handle,
+                                 std::vector<std::pair<std::string, std::string>>& base_headers);
     bool parse_protocol_request(const ModelLease& lease, ApiProtocol protocol, const Json& body,
-                                AsyncResponseHandle& handle,
+                                CancelToken cancel, AsyncResponseHandle& handle,
                                 std::vector<std::pair<std::string, std::string>>& base_headers,
                                 ChatRequest& out);
     void execute_protocol(HttpRequest req, AsyncResponseHandle handle, ApiProtocol protocol,
@@ -134,18 +138,11 @@ class ChatService {
                           std::vector<std::pair<std::string, std::string>> base_headers,
                           std::string_view presented_api_key, Json body, std::string target_model,
                           std::shared_ptr<ActiveGuard> active_guard);
-    void complete_sync(ModelLease lease, std::shared_ptr<Job> job, text::StreamParser parser,
-                       const ChatRequest& request, ApiProtocol protocol, AsyncResponseHandle handle,
-                       std::vector<std::pair<std::string, std::string>> base_headers);
-    void complete_sse(ModelLease lease, std::shared_ptr<Job> job, text::StreamParser parser,
-                      const ChatRequest& request, ApiProtocol protocol, AsyncResponseHandle handle,
-                      std::vector<std::pair<std::string, std::string>> base_headers,
-                      std::shared_ptr<ActiveGuard> active_guard);
-    void complete_with_lease(ModelLease lease, ChatRequest request, ApiProtocol protocol,
-                             AsyncResponseHandle handle, std::string req_id, TraceContext trace,
-                             std::string prefix_hash, tier::TenantKey tenant,
-                             std::vector<std::pair<std::string, std::string>> base_headers,
-                             std::shared_ptr<ActiveGuard> active_guard);
+    void launch_session(ModelLease lease, ChatRequest request, ApiProtocol protocol,
+                        AsyncResponseHandle handle, std::string req_id, TraceContext trace,
+                        std::string prefix_hash, tier::TenantKey tenant,
+                        std::vector<std::pair<std::string, std::string>> base_headers,
+                        std::shared_ptr<ActiveGuard> active_guard);
 
     ModelRouter& router_;
     Metrics& metrics_;

@@ -25,6 +25,7 @@ namespace seppia::tier {
 namespace {
 
 constexpr uint64_t k_spill_id_bit = uint64_t{1} << 63;
+constexpr std::size_t k_restore_chunk_bytes = std::size_t{16} << 20;
 
 constexpr bool is_spill_id(uint64_t id) noexcept { return (id & k_spill_id_bit) != 0; }
 constexpr uint64_t wrap_spill_id(uint64_t id) noexcept { return id | k_spill_id_bit; }
@@ -198,24 +199,63 @@ class HostRam final : public Store {
             auto alloc = slab_.alloc(promoted, total_bytes, &evicted, 0);
             drain_and_spill_locked(evicted, disk_id);
             if (alloc) {
-                SlabSlotGuard guard{slab_, alloc->id, stream, false};
-                const std::span<std::byte> slot_buf(pinned_.data() + alloc->offset_bytes,
-                                                    total_bytes);
-                if (cancel.is_requested() || !spill_tier_->restore_bytes(disk_id, slot_buf) ||
-                    cancel.is_requested()) {
+                SlabPinGuard pin_guard(slab_, alloc->id);
+                if (!pin_guard) {
+                    (void)slab_.free(alloc->id);
                     return false;
                 }
-                if (total_bytes > 0) {
-                    guard.dma_started = true;
-                    if (!read_chunk(0, total_bytes, slot_buf.data(), true, stream)) {
-                        return false;
+                std::byte* const slot_ptr = pinned_.data() + alloc->offset_bytes;
+                lock.unlock();
+
+                struct PromoteRollbackGuard {
+                    std::unique_lock<std::mutex>& lock;
+                    std::condition_variable& cv;
+                    Slab& slab;
+                    SlabPinGuard& pin;
+                    uint64_t slot_id = 0;
+                    Stream stream = nullptr;
+                    bool committed = false;
+                    bool dma_started = false;
+                    ~PromoteRollbackGuard() noexcept {
+                        if (!committed) {
+                            if (lock.owns_lock()) lock.unlock();
+                            if (dma_started) cuda::drain_teardown(stream);
+                            lock.lock();
+                            pin.reset();
+                            if (slot_id != 0) (void)slab.free(slot_id);
+                            cv.notify_all();
+                        }
                     }
-                }
+                } promote_guard{lock, pin_cv_, slab_, pin_guard, alloc->id, stream, false, false};
+
+                const bool ok = spill_tier_->restore_chunked(
+                    disk_id, total_bytes,
+                    [&](std::size_t offset_bytes, std::size_t chunk_bytes,
+                        const std::byte* host_src, bool, Stream s) {
+                        if (cancel.is_requested()) return false;
+                        if (chunk_bytes > 0) {
+                            std::memcpy(slot_ptr + offset_bytes, host_src, chunk_bytes);
+                            promote_guard.dma_started = true;
+                            if (!read_chunk(offset_bytes, chunk_bytes, slot_ptr + offset_bytes,
+                                            true, s)) {
+                                return false;
+                            }
+                        }
+                        return !cancel.is_requested();
+                    },
+                    stream, cancel);
+                if (!ok || cancel.is_requested()) return false;
+
+                lock.lock();
                 record_event_locked(alloc->id, stream);
-                guard.slot_id = 0;
+                pin_guard.reset();
+                promote_guard.committed = true;
+                pin_cv_.notify_all();
                 return true;
             }
-            return spill_tier_->restore_chunked(disk_id, total_bytes, read_chunk, stream, cancel);
+            Store* const spill = spill_tier_.get();
+            lock.unlock();
+            return spill->restore_chunked(disk_id, total_bytes, read_chunk, stream, cancel);
         }
         const auto alloc = slab_.lookup(id);
         if (!alloc) return false;
@@ -248,12 +288,14 @@ class HostRam final : public Store {
             }
         } unpin_guard{lock, pin_cv_, pin_guard, stream, false, false};
 
-        if (cancel.is_requested()) return false;
-        if (total_bytes > 0) {
+        for (std::size_t off = 0; off < total_bytes;) {
+            if (cancel.is_requested()) return false;
+            const std::size_t take = std::min(k_restore_chunk_bytes, total_bytes - off);
             unpin_guard.dma_started = true;
-            if (!read_chunk(0, total_bytes, slot_ptr, true, stream)) {
+            if (!read_chunk(off, take, slot_ptr + off, true, stream)) {
                 return false;
             }
+            off += take;
         }
         if (cancel.is_requested()) return false;
 

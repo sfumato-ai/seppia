@@ -260,7 +260,7 @@ int serve(int argc, char** argv) {
             initial_stats.ready_s =
                 std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count();
         }
-        const std::string url = "http://" + f.host + ":" + std::to_string(server.port());
+        const std::string url = "http://" + os::format_http_host_port(f.host, server.port());
         const bool use_hud = f.hud && os::is_tty_stdout();
         if (show_banner && !use_hud && !lazy_start) print_banner(initial_stats, url, has_colour());
 

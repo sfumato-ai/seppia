@@ -30,6 +30,25 @@ constexpr std::size_t k_max_header_bytes = 64u * 1024u;
 constexpr std::size_t k_max_chunk_line_bytes = 4096;
 constexpr std::size_t k_io_chunk_bytes = 16384;
 constexpr std::size_t k_max_initial_reserve_bytes = 256u * 1024u;
+constexpr int k_cancel_poll_slice_ms = 50;
+
+bool has_uri_scheme(std::string_view s) noexcept {
+    const std::size_t colon = s.find(':');
+    if (colon == std::string_view::npos || colon == 0) return false;
+    const std::size_t first_sep = s.find_first_of("/?#");
+    if (first_sep != std::string_view::npos && colon >= first_sep) return false;
+    const auto is_alpha = [](char c) noexcept {
+        return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
+    };
+    if (!is_alpha(s[0])) return false;
+    for (std::size_t i = 1; i < colon; ++i) {
+        const char c = s[i];
+        if (!is_alpha(c) && !(c >= '0' && c <= '9') && c != '+' && c != '-' && c != '.') {
+            return false;
+        }
+    }
+    return true;
+}
 
 uint32_t read_u32_be(const uint8_t* ptr) noexcept {
     return (static_cast<uint32_t>(ptr[0]) << 24) | (static_cast<uint32_t>(ptr[1]) << 16) |
@@ -221,12 +240,9 @@ std::string canonical_url_string(const ParsedUrl& u) {
     return u.scheme + "://" + format_host_header(u) + u.path_and_query;
 }
 
-std::string resolve_redirect_target(const ParsedUrl& base, std::string_view location) {
+std::string resolve_redirect_target_impl(const ParsedUrl& base, std::string_view location) {
     if (location.empty()) throw std::runtime_error("url: empty redirect location");
-    const std::size_t colon = location.find(':');
-    const std::size_t first_sep = location.find_first_of("/?#");
-    if (location.find("://") != std::string_view::npos ||
-        (colon != std::string_view::npos && (first_sep == std::string_view::npos || colon < first_sep))) {
+    if (has_uri_scheme(location)) {
         return std::string(location);
     }
     if (location.size() >= 2 && location[0] == '/' && location[1] == '/') {
@@ -241,6 +257,9 @@ std::string resolve_redirect_target(const ParsedUrl& base, std::string_view loca
                                    : std::string_view(base.path_and_query).substr(0, q);
         return origin + std::string(base_path) + std::string(location);
     }
+    if (location.front() == '#') {
+        return canonical_url_string(base) + std::string(location);
+    }
     const std::size_t q = base.path_and_query.find('?');
     const std::string_view base_path =
         q == std::string::npos ? std::string_view(base.path_and_query)
@@ -251,7 +270,8 @@ std::string resolve_redirect_target(const ParsedUrl& base, std::string_view loca
     return origin + std::string(dir) + std::string(location);
 }
 
-int deadline_remaining_ms(Clock::time_point deadline) {
+int deadline_remaining_ms(Clock::time_point deadline, CancelToken cancel = {}) {
+    if (cancel.is_requested()) throw std::runtime_error("url: request cancelled");
     const auto now = Clock::now();
     if (now >= deadline) throw std::runtime_error("url: request timed out");
     const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count();
@@ -260,10 +280,22 @@ int deadline_remaining_ms(Clock::time_point deadline) {
     return static_cast<int>(ms);
 }
 
+bool wait_socket_cancellable(os::SocketHandle fd, bool want_read, bool want_write,
+                             Clock::time_point deadline, CancelToken cancel) {
+    for (;;) {
+        const int rem = deadline_remaining_ms(deadline, cancel);
+        const int slice = cancel.reason != nullptr ? std::min(rem, k_cancel_poll_slice_ms) : rem;
+        if (os::wait_socket(fd, want_read, want_write, slice)) return true;
+        if (cancel.is_requested()) throw std::runtime_error("url: request cancelled");
+        if (Clock::now() >= deadline) return false;
+    }
+}
+
 struct Connection {
     os::SocketHandle fd = os::k_invalid_socket;
     bool use_tls = false;
     os::TlsStream tls;
+    CancelToken cancel{};
 
     Connection() noexcept = default;
     ~Connection() noexcept {
@@ -275,7 +307,8 @@ struct Connection {
     Connection(Connection&& other) noexcept
         : fd(std::exchange(other.fd, os::k_invalid_socket)),
           use_tls(std::exchange(other.use_tls, false)),
-          tls(std::move(other.tls)) {}
+          tls(std::move(other.tls)),
+          cancel(other.cancel) {}
     Connection& operator=(Connection&& other) noexcept {
         if (this != &other) {
             tls.close();
@@ -283,17 +316,19 @@ struct Connection {
             fd = std::exchange(other.fd, os::k_invalid_socket);
             use_tls = std::exchange(other.use_tls, false);
             tls = std::move(other.tls);
+            cancel = other.cancel;
         }
         return *this;
     }
 
     void write_all(std::span<const std::byte> data, Clock::time_point deadline) {
         if (use_tls) {
-            tls.write_all(data, deadline_remaining_ms(deadline));
+            tls.write_all(data, deadline_remaining_ms(deadline, cancel));
             return;
         }
         std::size_t sent = 0;
         while (sent < data.size()) {
+            if (cancel.is_requested()) throw std::runtime_error("url: request cancelled");
             bool would_block = false;
             const int64_t n = os::send_nonblock(fd, data.subspan(sent), would_block);
             if (n > 0) {
@@ -302,22 +337,21 @@ struct Connection {
             }
             if (n == 0) throw std::runtime_error("url: peer closed during write");
             if (!would_block) throw std::runtime_error("url: write failed");
-            const int rem = deadline_remaining_ms(deadline);
-            if (!os::wait_socket(fd, false, true, rem)) {
+            if (!wait_socket_cancellable(fd, false, true, deadline, cancel)) {
                 throw std::runtime_error("url: write timed out");
             }
         }
     }
 
     int64_t read_some(std::span<std::byte> dst, Clock::time_point deadline) {
-        if (use_tls) return tls.read_some(dst, deadline_remaining_ms(deadline));
+        if (use_tls) return tls.read_some(dst, deadline_remaining_ms(deadline, cancel));
         for (;;) {
+            if (cancel.is_requested()) throw std::runtime_error("url: request cancelled");
             bool would_block = false;
             const int64_t n = os::recv_nonblock(fd, dst, would_block);
             if (n >= 0) return n;
             if (!would_block) throw std::runtime_error("url: read failed");
-            const int rem = deadline_remaining_ms(deadline);
-            if (!os::wait_socket(fd, true, false, rem)) {
+            if (!wait_socket_cancellable(fd, true, false, deadline, cancel)) {
                 throw std::runtime_error("url: read timed out");
             }
         }
@@ -520,22 +554,24 @@ std::vector<uint8_t> read_response_body(BufferedStream& stream, const HttpRespon
 }
 
 Connection open_pinned_connection(const ParsedUrl& target, const std::vector<std::string>& pinned_ips,
-                                  Clock::time_point deadline) {
+                                  Clock::time_point deadline, CancelToken cancel) {
     const bool is_ip_host = os::parse_ip_literal(target.host).has_value();
     std::string last_err = "url: connection failed";
     for (const std::string& ip : pinned_ips) {
+        if (cancel.is_requested()) throw std::runtime_error("url: request cancelled");
         try {
             Connection conn;
-            conn.fd = os::connect_tcp_ip(ip, target.port, deadline_remaining_ms(deadline));
+            conn.cancel = cancel;
+            conn.fd = os::connect_tcp_ip(ip, target.port, deadline_remaining_ms(deadline, cancel));
             if (target.scheme == "https") {
                 conn.use_tls = true;
                 conn.tls = os::TlsStream::connect(conn.fd, target.host, is_ip_host,
-                                                  deadline_remaining_ms(deadline));
+                                                  deadline_remaining_ms(deadline, cancel));
             }
             return conn;
         } catch (const std::exception& e) {
             last_err = e.what();
-            if (Clock::now() >= deadline) throw;
+            if (cancel.is_requested() || Clock::now() >= deadline) throw;
         }
     }
     throw std::runtime_error(last_err);
@@ -691,6 +727,10 @@ std::vector<std::string> resolve(std::string_view host, uint16_t port) {
 
 namespace detail {
 
+std::string resolve_redirect_target(const ParsedUrl& base, std::string_view location) {
+    return resolve_redirect_target_impl(base, location);
+}
+
 FetchResult fetch_with(std::string_view raw, const FetchOptions& opts, ResolveFn resolver) {
     if (opts.timeout_ms <= 0) throw std::invalid_argument("url: timeout_ms must be positive");
     if (opts.max_redirects < 0) throw std::invalid_argument("url: max_redirects must be non-negative");
@@ -701,6 +741,7 @@ FetchResult fetch_with(std::string_view raw, const FetchOptions& opts, ResolveFn
     std::string current_raw(raw);
 
     for (int hop = 0;; ++hop) {
+        if (opts.cancel.is_requested()) throw std::runtime_error("url: request cancelled");
         const ParsedUrl target = parse(current_raw, opts.allow_http);
         if (is_blocked_host(target.host)) {
             throw std::runtime_error("url: host is private or forbidden");
@@ -710,7 +751,7 @@ FetchResult fetch_with(std::string_view raw, const FetchOptions& opts, ResolveFn
             throw std::runtime_error("url: DNS returned zero addresses");
         }
 
-        Connection conn = open_pinned_connection(target, pinned_ips, deadline);
+        Connection conn = open_pinned_connection(target, pinned_ips, deadline, opts.cancel);
         const std::string request = "GET " + target.path_and_query + " HTTP/1.1\r\n" +
                                     "Host: " + format_host_header(target) + "\r\n" +
                                     "User-Agent: seppia/1.0\r\n" +
@@ -729,7 +770,7 @@ FetchResult fetch_with(std::string_view raw, const FetchOptions& opts, ResolveFn
             if (hop >= opts.max_redirects) {
                 throw std::runtime_error("url: too many redirects");
             }
-            current_raw = resolve_redirect_target(target, head.location);
+            current_raw = resolve_redirect_target_impl(target, head.location);
             continue;
         }
         if (head.status < 200 || head.status >= 300) {

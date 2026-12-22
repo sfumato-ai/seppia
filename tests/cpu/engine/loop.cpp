@@ -1169,7 +1169,7 @@ void test_loop_3tier_warm_bg_park_force_park_and_restart() {
             return true;
         };
         ops.restore_pages = [&](uint64_t id, std::span<const int32_t> pids,
-                                std::optional<models::SlotRef>) {
+                                std::optional<models::SlotRef>, CancelToken) {
             ++restores;
             std::vector<std::byte> blob(pids.size() * 64u);
             return st.restore_bytes(id, blob);
@@ -1271,7 +1271,7 @@ void test_loop_disk_park_slot_state_stands_at_parked_length() {
         return true;
     };
     ops.restore_pages = [&](uint64_t id, std::span<const int32_t> pids,
-                            std::optional<models::SlotRef>) {
+                            std::optional<models::SlotRef>, CancelToken) {
         std::vector<std::byte> blob(pids.size() * 64u);
         return store->restore_bytes(id, blob);
     };
@@ -1494,7 +1494,7 @@ void test_loop_host_ram_demotion_and_no_periodic_thrash() {
         return true;
     };
     ops.restore_pages = [&](uint64_t id, std::span<const int32_t> pids,
-                            std::optional<models::SlotRef>) {
+                            std::optional<models::SlotRef>, CancelToken) {
         ++restore_calls;
         std::vector<std::byte> blob(pids.size() * 16u);
         return store.restore_bytes(id, blob);
@@ -2811,7 +2811,7 @@ void test_loop_namespace_isolation_matrix() {
             return true;
         };
         ops.restore_pages = [&](uint64_t id, std::span<const int32_t> pids,
-                                std::optional<models::SlotRef>) {
+                                std::optional<models::SlotRef>, CancelToken) {
             std::vector<std::byte> blob(pids.size() * 64u);
             return store->restore_bytes(id, blob);
         };
@@ -3100,7 +3100,7 @@ void test_loop_l123_host_spill_disk_restore_and_restart() {
             return true;
         };
         ops.restore_pages = [&, payload_byte_for](uint64_t id, std::span<const int32_t> pids,
-                                                  std::optional<models::SlotRef>) {
+                                                  std::optional<models::SlotRef>, CancelToken) {
             const auto meta = st.meta(id);
             std::vector<std::byte> blob(pids.size() * 64u, std::byte{0});
             if (!st.restore_bytes(id, blob)) return false;
@@ -3304,7 +3304,7 @@ void test_loop_l123_concurrent_tsan() {
         return true;
     };
     ops.restore_pages = [&](uint64_t id, std::span<const int32_t> pids,
-                            std::optional<models::SlotRef>) {
+                            std::optional<models::SlotRef>, CancelToken) {
         std::vector<std::byte> blob(pids.size() * 64u);
         return store.restore_bytes(id, blob);
     };
@@ -4238,7 +4238,7 @@ void test_loop_admit_error_isolation_raii_and_tier_restore_fallback() {
         std::atomic<int> restore_attempts{0};
         engine::LoopHostOps ops{};
         ops.restore_pages = [&](uint64_t, std::span<const int32_t>,
-                                std::optional<models::SlotRef>) -> bool {
+                                std::optional<models::SlotRef>, CancelToken) -> bool {
             restore_attempts.fetch_add(1, std::memory_order_acq_rel);
             throw std::invalid_argument("tier::HostRam::restore: dst bytes mismatch payload_bytes");
         };
@@ -4529,7 +4529,7 @@ void test_loop_tier_restore_kv_grow_budget() {
     std::atomic<int> restore_calls{0};
     engine::LoopHostOps ops{};
     ops.restore_pages = [&](uint64_t id, std::span<const int32_t> pids,
-                            std::optional<models::SlotRef>) {
+                            std::optional<models::SlotRef>, CancelToken) {
         restore_calls.fetch_add(1, std::memory_order_acq_rel);
         std::vector<std::byte> out(pids.size() * 64u);
         return store.restore_bytes(id, out);
@@ -4756,7 +4756,7 @@ void test_loop_host_and_disk_async_bg_park_and_fast_stop() {
             out_blob.assign(pids.size() * 64u, std::byte{0x77});
             return !out_blob.empty();
         };
-        ops.restore_pages = [](uint64_t, std::span<const int32_t>, std::optional<models::SlotRef>) {
+        ops.restore_pages = [](uint64_t, std::span<const int32_t>, std::optional<models::SlotRef>, CancelToken) {
             return false;
         };
         ops.on_worker_stop = [&] { store.unblock_first_park(); };
@@ -4805,7 +4805,7 @@ void test_loop_host_and_disk_async_bg_park_and_fast_stop() {
             snapshot_calls.fetch_add(1, std::memory_order_acq_rel);
             return false;
         };
-        ops.restore_pages = [](uint64_t, std::span<const int32_t>, std::optional<models::SlotRef>) {
+        ops.restore_pages = [](uint64_t, std::span<const int32_t>, std::optional<models::SlotRef>, CancelToken) {
             return false;
         };
 
@@ -5956,7 +5956,7 @@ void test_checkpoint_idle_park_and_supersede_matrix() {
                         return !out_blob.empty();
                     };
                     ops.restore_pages = [&](uint64_t id, std::span<const int32_t> pids,
-                                            std::optional<models::SlotRef>) -> bool {
+                                            std::optional<models::SlotRef>, CancelToken) -> bool {
                         std::vector<std::byte> blob(pids.size() * sizeof(uint32_t));
                         if (!store->restore_bytes(id, blob)) return false;
                         std::lock_guard<std::mutex> lk(page_mu);
@@ -6078,7 +6078,7 @@ void test_idle_reclaim_zero_disabled_and_partial_park_abort() {
             return true;
         };
         ops.restore_pages = [&](uint64_t id, std::span<const int32_t> pids,
-                                std::optional<models::SlotRef>) {
+                                std::optional<models::SlotRef>, CancelToken) {
             std::vector<std::byte> blob(pids.size() * 32u);
             return store.restore_bytes(id, blob);
         };
@@ -6134,7 +6134,7 @@ void test_idle_reclaim_zero_disabled_and_partial_park_abort() {
             return true;
         };
         ops.restore_pages = [&](uint64_t id, std::span<const int32_t> pids,
-                                std::optional<models::SlotRef>) {
+                                std::optional<models::SlotRef>, CancelToken) {
             std::vector<std::byte> blob(pids.size() * 32u);
             return store.restore_bytes(id, blob);
         };
@@ -6221,7 +6221,7 @@ void test_tier_evict_and_replace_detaches_kv_pool() {
             return true;
         };
         ops.restore_pages = [&](uint64_t id, std::span<const int32_t> pids,
-                                std::optional<models::SlotRef>) {
+                                std::optional<models::SlotRef>, CancelToken) {
             std::vector<std::byte> blob(pids.size() * 64u);
             return disk->restore_bytes(id, blob);
         };
@@ -6287,7 +6287,7 @@ void test_tier_evict_and_replace_detaches_kv_pool() {
             return true;
         };
         ops.restore_pages = [&](uint64_t id, std::span<const int32_t> pids,
-                                std::optional<models::SlotRef>) {
+                                std::optional<models::SlotRef>, CancelToken) {
             std::vector<std::byte> blob(pids.size() * 64u);
             return store.restore_bytes(id, blob);
         };
@@ -6389,7 +6389,7 @@ void test_loop_turn2_no_redundant_idle_ckpt_park_or_cross_slot_fence() {
         return true;
     };
     ops.restore_pages = [&](uint64_t id, std::span<const int32_t> pids,
-                            std::optional<models::SlotRef>) -> bool {
+                            std::optional<models::SlotRef>, CancelToken) -> bool {
         std::vector<std::byte> blob(pids.size() * sizeof(uint32_t));
         return store.restore_bytes(id, blob);
     };
@@ -6878,7 +6878,7 @@ void test_wave_r2_kv_integrity_vision_shrink_and_tight_budget() {
             return true;
         };
         ops.restore_pages = [&](uint64_t store_id, std::span<const int32_t> pids,
-                                std::optional<models::SlotRef>) -> bool {
+                                std::optional<models::SlotRef>, CancelToken) -> bool {
             std::vector<std::byte> buf(pids.size() * 64);
             return disk_store->restore_bytes(store_id, buf);
         };
@@ -6948,7 +6948,7 @@ void test_wave_r2_kv_integrity_vision_shrink_and_tight_budget() {
                         };
                     }
                     ops.restore_pages = [&](uint64_t store_id, std::span<const int32_t> pids,
-                                            std::optional<models::SlotRef>) -> bool {
+                                            std::optional<models::SlotRef>, CancelToken) -> bool {
                         std::vector<std::byte> buf(pids.size() * 64);
                         return store->restore_bytes(store_id, buf);
                     };
@@ -6986,6 +6986,136 @@ void test_wave_r2_kv_integrity_vision_shrink_and_tight_budget() {
     }
 }
 
+void test_wave_r4_device_error_health_cancel_restore_and_max_active_slots() {
+    auto sink = [](std::span<const int32_t>) { return true; };
+    auto make_prompt = [](int n, int32_t base) {
+        std::vector<int32_t> out(static_cast<std::size_t>(n));
+        for (int i = 0; i < n; ++i) out[static_cast<std::size_t>(i)] = base + i;
+        return out;
+    };
+
+    {
+        const models::BatchSpec spec{.branch_mode = models::BranchMode::any_page,
+                                     .page_tokens = 16,
+                                     .min_prefix_align_tokens = 16,
+                                     .max_slots = 2,
+                                     .recommended_max_slots = 2,
+                                     .max_kv_pages = 64,
+                                     .mapped_kv_pages = 64,
+                                     .checkpoint_slots = 0};
+        FakeBatchRuntime runtime(spec, 1024);
+        runtime.init_batch_pool({2, 64, 64, 0, 0});
+        std::atomic<bool> drain_threw{false};
+        runtime.on_prefill = [](const models::PrefillRequest&) {
+            throw DeviceError(700, true, "simulated cudaErrorIllegalAddress");
+        };
+
+        engine::LoopHostOps ops{};
+        ops.drain_stream = [&]() {
+            drain_threw.store(true, std::memory_order_release);
+            throw DeviceError(700, true, "drain_stream saw sticky device error");
+        };
+        engine::LoopConfig cfg{};
+        cfg.prefill_chunk_tokens = 256;
+        engine::Loop loop(runtime, nullptr, nullptr, cfg, std::move(ops));
+        SEPPIA_TEST_CHECK(loop.is_healthy());
+
+        bool caught_device_error = false;
+        try {
+            (void)loop.generate(Prompt{.ids = make_prompt(32, 10)}, 4, Sampling{}, {}, sink);
+        } catch (const DeviceError& e) {
+            caught_device_error = e.is_fatal() && e.code() == 700;
+        }
+        SEPPIA_TEST_CHECK(caught_device_error);
+        SEPPIA_TEST_CHECK(drain_threw.load(std::memory_order_acquire));
+        SEPPIA_TEST_CHECK(!loop.is_healthy());
+
+        bool subsequent_failed_closed = false;
+        try {
+            (void)loop.generate(Prompt{.ids = make_prompt(16, 20)}, 2, Sampling{}, {}, sink);
+        } catch (const std::exception&) {
+            subsequent_failed_closed = true;
+        }
+        SEPPIA_TEST_CHECK(subsequent_failed_closed);
+        SEPPIA_TEST_CHECK(!loop.is_healthy());
+    }
+
+    {
+        const models::BatchSpec spec{.branch_mode = models::BranchMode::any_page,
+                                     .page_tokens = 16,
+                                     .min_prefix_align_tokens = 16,
+                                     .max_slots = 2,
+                                     .recommended_max_slots = 2,
+                                     .max_kv_pages = 64,
+                                     .mapped_kv_pages = 64,
+                                     .checkpoint_slots = 1};
+        FakeBatchRuntime runtime(spec, 1024);
+        runtime.init_batch_pool({2, 64, 64, 1, 0});
+        SlabAndDiskStore store(4096, nullptr);
+        const std::vector<int32_t> p_a = make_prompt(64, 500);
+        const std::vector<std::byte> blob(4u * 64u, std::byte{0x33});
+        tier::Entry entry{};
+        entry.tokens = p_a;
+        entry.tenant_ns = 0;
+        SEPPIA_TEST_CHECK(store.park_bytes(entry, blob).has_value());
+
+        std::atomic<uint8_t> cancel_flag{0};
+        std::atomic<bool> saw_cancel{false};
+        engine::LoopHostOps ops{};
+        ops.restore_pages = [&](uint64_t, std::span<const int32_t>,
+                                std::optional<models::SlotRef>, CancelToken cancel) -> bool {
+            cancel_flag.store(static_cast<uint8_t>(CancelReason::client_disconnect),
+                              std::memory_order_release);
+            saw_cancel.store(cancel.is_requested(), std::memory_order_release);
+            return false;
+        };
+        engine::LoopConfig cfg{};
+        cfg.prefill_chunk_tokens = 256;
+        engine::Loop loop(runtime, nullptr, &store, cfg, std::move(ops));
+
+        auto query = p_a;
+        query.push_back(99);
+        const GenerateStats st = loop.generate(Prompt{.ids = query}, 4, Sampling{}, {}, sink,
+                                               CancelToken{&cancel_flag});
+        SEPPIA_TEST_CHECK(saw_cancel.load(std::memory_order_acquire));
+        SEPPIA_TEST_EQ(st.finish, FinishReason::cancelled);
+        SEPPIA_TEST_EQ(st.reused_tokens, 0);
+        SEPPIA_TEST_EQ(loop.kv_pool().stats().active_slots, 0);
+        SEPPIA_TEST_EQ(loop.kv_pool().stats().active_pages, 0);
+        loop.kv_pool().verify_invariants();
+    }
+
+    {
+        const models::BatchSpec spec{.branch_mode = models::BranchMode::any_page,
+                                     .page_tokens = 16,
+                                     .min_prefix_align_tokens = 16,
+                                     .max_slots = 4,
+                                     .recommended_max_slots = 4,
+                                     .max_kv_pages = 128,
+                                     .mapped_kv_pages = 128,
+                                     .checkpoint_slots = 0};
+        FakeBatchRuntime runtime(spec, 1024);
+        runtime.init_batch_pool({4, 128, 128, 0, 0});
+        engine::LoopConfig cfg{};
+        cfg.prefill_chunk_tokens = 256;
+        engine::Loop loop(runtime, nullptr, nullptr, cfg);
+        SEPPIA_TEST_EQ(loop.max_active_slots(), 4);
+        SEPPIA_TEST_CHECK(loop.set_max_active_slots(2));
+        SEPPIA_TEST_EQ(loop.max_active_slots(), 2);
+        SEPPIA_TEST_CHECK(!loop.set_max_active_slots(99));
+        SEPPIA_TEST_EQ(loop.max_active_slots(), 2);
+        SEPPIA_TEST_CHECK(!loop.set_max_active_slots(0));
+        SEPPIA_TEST_EQ(loop.max_active_slots(), 2);
+        SEPPIA_TEST_CHECK(loop.set_max_active_slots(4));
+        SEPPIA_TEST_EQ(loop.max_active_slots(), 4);
+        SEPPIA_TEST_CHECK(loop.set_max_active_slots(1));
+        SEPPIA_TEST_EQ(loop.max_active_slots(), 1);
+        const GenerateStats st =
+            loop.generate(Prompt{.ids = make_prompt(16, 42)}, 2, Sampling{}, {}, sink);
+        SEPPIA_TEST_EQ(st.generated_tokens, 2);
+        loop.kv_pool().verify_invariants();
+    }
+}
 
 }  // namespace
 
@@ -7040,5 +7170,6 @@ int main() {
         test_loop_turn2_no_redundant_idle_ckpt_park_or_cross_slot_fence();
         test_spilled_prefill_ladder_cartesian_matrix();
         test_wave_r2_kv_integrity_vision_shrink_and_tight_budget();
+        test_wave_r4_device_error_health_cancel_restore_and_max_active_slots();
     });
 }

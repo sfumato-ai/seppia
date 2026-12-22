@@ -83,6 +83,21 @@ std::vector<ResolvedAddr> resolve_host(std::string_view host, uint16_t port);
 bool wait_socket(SocketHandle fd, bool want_read, bool want_write, int timeout_ms) noexcept;
 SocketHandle connect_tcp_ip(std::string_view ip_literal, uint16_t port, int timeout_ms);
 int recommended_reactor_shards() noexcept;
+std::string format_http_host_port(std::string_view host, int port);
+
+namespace detail {
+
+inline constexpr int k_max_tls_renegotiations_per_read = 8;
+
+struct TlsRenegotiateBudget {
+    int count = 0;
+
+    bool try_consume() noexcept { return ++count <= k_max_tls_renegotiations_per_read; }
+};
+
+bool verify_loopback_peer_match(SocketHandle reader, SocketHandle writer) noexcept;
+
+}  // namespace detail
 
 class TlsStream {
   public:

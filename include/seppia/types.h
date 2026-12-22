@@ -6,6 +6,8 @@
 #include <cstddef>
 #include <cstdint>
 #include <optional>
+#include <stdexcept>
+#include <string>
 #include <string_view>
 #include <type_traits>
 #include <utility>
@@ -175,5 +177,18 @@ struct CancelToken {
 };
 
 static_assert(!std::is_polymorphic_v<CancelToken>);
+
+class DeviceError : public std::runtime_error {
+  public:
+    DeviceError(int code, bool fatal, const std::string& message)
+        : std::runtime_error(message), code_(code), fatal_(fatal) {}
+
+    int code() const noexcept { return code_; }
+    bool is_fatal() const noexcept { return fatal_; }
+
+  private:
+    int code_ = 0;
+    bool fatal_ = false;
+};
 
 }  // namespace seppia

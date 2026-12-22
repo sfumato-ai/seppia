@@ -15,6 +15,7 @@
 #include <nlohmann/json.hpp>
 
 #include <atomic>
+#include <barrier>
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
@@ -491,6 +492,167 @@ void test_admin_host_zdr_count_tokens_and_tenant_isolation() {
     }
 }
 
+void write_minimal_gguf(const std::filesystem::path& p) {
+    std::ofstream f(p, std::ios::binary | std::ios::trunc);
+    const char magic[4] = {'G', 'G', 'U', 'F'};
+    const uint32_t version = 3;
+    const uint64_t zero = 0;
+    f.write(magic, 4);
+    f.write(reinterpret_cast<const char*>(&version), sizeof(version));
+    f.write(reinterpret_cast<const char*>(&zero), sizeof(zero));
+    f.write(reinterpret_cast<const char*>(&zero), sizeof(zero));
+}
+
+void test_wave_r4_two_phase_rl_gguf_lora_concurrency_cache_409_and_max_batch() {
+    {
+        int64_t now_ms = 1000;
+        serve::RateLimiter rl(2, 50, [&] { return now_ms; });
+        const auto rpm1 = rl.try_admit_rpm();
+        SEPPIA_TEST_EQ(rpm1.status, serve::AdmitStatus::ok);
+        const auto tpm1 = rl.try_admit_tpm(20);
+        SEPPIA_TEST_EQ(tpm1.status, serve::AdmitStatus::ok);
+
+        const auto rpm2 = rl.try_admit_rpm();
+        SEPPIA_TEST_EQ(rpm2.status, serve::AdmitStatus::ok);
+        const auto tpm_too_big = rl.try_admit_tpm(60);
+        SEPPIA_TEST_EQ(tpm_too_big.status, serve::AdmitStatus::exceeds_tpm_limit);
+
+        const auto rpm3 = rl.try_admit_rpm();
+        SEPPIA_TEST_EQ(rpm3.status, serve::AdmitStatus::rate_limited);
+    }
+
+    const auto lora_root = std::filesystem::temp_directory_path() / "seppia_r4_lora_test";
+    std::filesystem::remove_all(lora_root);
+    std::filesystem::create_directories(lora_root);
+    write_minimal_gguf(lora_root / "good.gguf");
+    write_minimal_safetensors(lora_root / "good.safetensors");
+    {
+        std::ofstream bad(lora_root / "bad.gguf", std::ios::binary | std::ios::trunc);
+        bad << "NOT_GGUF_HEADER_AT_ALL";
+    }
+    const auto canon_root = std::filesystem::weakly_canonical(lora_root);
+    std::filesystem::path resolved;
+    int st_code = 0;
+    std::string err;
+    SEPPIA_TEST_CHECK(serve::resolve_lora_path(canon_root, "good.gguf", resolved, st_code, err));
+    SEPPIA_TEST_CHECK(!serve::resolve_lora_path(canon_root, "bad.gguf", resolved, st_code, err));
+    SEPPIA_TEST_EQ(st_code, 400);
+
+    const text::ChatFormat fmt = test::make_qwen4_chat_format();
+    serve::ModelSpec spec_a;
+    spec_a.id = "r4-a";
+    spec_a.device_indices = {0};
+    spec_a.max_model_len = 4096;
+    serve::ModelSpec spec_b;
+    spec_b.id = "r4-b";
+    spec_b.device_indices = {0};
+    spec_b.max_model_len = 4096;
+
+    serve::RouterOptions ropts;
+    ropts.max_loaded_models = 1;
+    ropts.queue_timeout_s = 5.0;
+    serve::ModelRouter router({spec_a, spec_b}, ropts, [&](const serve::ModelSpec& s) {
+        FakeConfig cfg = test::make_reply_cfg(s.id, fmt, "</think>ok<|im_end|>");
+        cfg.supports_ram_park = true;
+        return serve::LoadedModel{std::make_unique<FakeEngine>(std::move(cfg)), fmt};
+    });
+    SEPPIA_TEST_CHECK(router.load("r4-a").ok());
+
+    serve::ServerOptions opts;
+    opts.admin_api_key = "adm-r4-key";
+    opts.separate_admin_listener = true;
+    opts.admin_host = "127.0.0.1";
+    opts.admin_port = 0;
+    opts.lora_dir = lora_root;
+    serve::Server server(router, opts);
+    SEPPIA_TEST_CHECK(server.bind("127.0.0.1", 0));
+    server.start();
+
+    httplib::Client pub("127.0.0.1", server.port());
+    httplib::Client adm("127.0.0.1", server.admin_port());
+    pub.set_read_timeout(5, 0);
+    adm.set_read_timeout(5, 0);
+    const httplib::Headers adm_hdr{{"X-Admin-Key", "adm-r4-key"}};
+
+    const auto lim_tpm =
+        adm.Patch("/admin/limits", adm_hdr, R"({"rpm_limit":10,"tpm_limit":2})", "application/json");
+    SEPPIA_TEST_CHECK(lim_tpm != nullptr && lim_tpm->status == 200);
+    const auto tpm_400 = test::post_raw(
+        pub, "/v1/chat/completions",
+        test::chat_req("r4-a", "this prompt definitely exceeds two tokens in length").dump(), 400);
+    SEPPIA_TEST_CHECK(tpm_400.body.find("tpm_limit") != std::string::npos);
+    const auto lim_reset = adm.Patch("/admin/limits", adm_hdr, R"({"rpm_limit":0,"tpm_limit":0})",
+                                     "application/json");
+    SEPPIA_TEST_CHECK(lim_reset != nullptr && lim_reset->status == 200);
+
+    (void)test::post_raw(pub, "/v1/chat/completions", R"({"model":"r4-b","messages":"bad"})", 400);
+    SEPPIA_TEST_CHECK(router.is_ready("r4-a"));
+    SEPPIA_TEST_CHECK(!router.is_ready("r4-b"));
+
+    const auto lim_rpm1 =
+        adm.Patch("/admin/limits", adm_hdr, R"({"rpm_limit":1,"tpm_limit":0})", "application/json");
+    SEPPIA_TEST_CHECK(lim_rpm1 != nullptr && lim_rpm1->status == 200);
+    (void)test::post_json(pub, "/v1/chat/completions", test::chat_req("r4-a", "hi"), 200);
+    (void)test::post_raw(pub, "/v1/chat/completions", test::chat_req("r4-b", "hi").dump(), 429);
+    SEPPIA_TEST_CHECK(router.is_ready("r4-a"));
+    SEPPIA_TEST_CHECK(!router.is_ready("r4-b"));
+    const auto lim_rpm0 =
+        adm.Patch("/admin/limits", adm_hdr, R"({"rpm_limit":0,"tpm_limit":0})", "application/json");
+    SEPPIA_TEST_CHECK(lim_rpm0 != nullptr && lim_rpm0->status == 200);
+
+    std::atomic<uint8_t> pre_cancelled{static_cast<uint8_t>(CancelReason::client_disconnect)};
+    const auto cancelled_acq = router.acquire("r4-b", CancelToken{&pre_cancelled});
+    SEPPIA_TEST_CHECK(!cancelled_acq.status.ok());
+    SEPPIA_TEST_CHECK(router.is_ready("r4-a"));
+    SEPPIA_TEST_CHECK(!router.is_ready("r4-b"));
+
+    (void)test::post_raw(adm, "/admin/cache/flush", R"({"model":"r4-b","tier":"l1_vram"})", 409,
+                         adm_hdr);
+    (void)test::post_raw(adm, "/admin/cache/park", R"({"model":"r4-b"})", 409, adm_hdr);
+
+    const auto load_gguf = test::post_json(
+        adm, "/admin/lora/load",
+        {{"model", "r4-a"}, {"adapter_id", "g1"}, {"path", "good.gguf"}, {"strength", 0.5}}, 200,
+        adm_hdr);
+    SEPPIA_TEST_EQ(load_gguf.at("status").get<std::string>(), std::string("ok"));
+
+    constexpr int k_threads = 8;
+    std::barrier gate(k_threads);
+    std::atomic<int> unexpected_errors{0};
+    std::vector<std::thread> workers;
+    workers.reserve(k_threads);
+    for (int t = 0; t < k_threads; ++t) {
+        workers.emplace_back([&, t] {
+            httplib::Client cli("127.0.0.1", server.admin_port());
+            cli.set_read_timeout(5, 0);
+            gate.arrive_and_wait();
+            const std::string aid = "a" + std::to_string(t % 4);
+            const auto r1 = cli.Post(
+                "/admin/lora/load", adm_hdr,
+                Json{{"model", "r4-a"}, {"adapter_id", aid}, {"path", "good.safetensors"}}.dump(),
+                "application/json");
+            if (!r1 || (r1->status != 200 && r1->status != 409 && r1->status != 503)) {
+                unexpected_errors.fetch_add(1, std::memory_order_acq_rel);
+            }
+            const auto r2 = cli.Post(
+                "/admin/lora/unload", adm_hdr,
+                Json{{"model", "r4-a"}, {"adapter_id", aid}}.dump(), "application/json");
+            if (!r2 || (r2->status != 200 && r2->status != 404 && r2->status != 409)) {
+                unexpected_errors.fetch_add(1, std::memory_order_acq_rel);
+            }
+        });
+    }
+    for (auto& th : workers) th.join();
+    SEPPIA_TEST_EQ(unexpected_errors.load(std::memory_order_acquire), 0);
+
+    const auto lim_mb = adm.Patch("/admin/limits", adm_hdr, R"({"max_batch":1})", "application/json");
+    SEPPIA_TEST_CHECK(lim_mb != nullptr && lim_mb->status == 200);
+    SEPPIA_TEST_EQ(Json::parse(lim_mb->body).at("max_batch").get<int>(), 1);
+
+    server.stop();
+    std::filesystem::remove_all(lora_root);
+}
+
 }  // namespace
 
 int main() {
@@ -500,5 +662,6 @@ int main() {
         test_admin_auth_cors_csrf_body_cap_and_controls();
         test_admin_cancel_inflight_sync_and_sse();
         test_admin_host_zdr_count_tokens_and_tenant_isolation();
+        test_wave_r4_two_phase_rl_gguf_lora_concurrency_cache_409_and_max_batch();
     });
 }

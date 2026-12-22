@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <charconv>
+#include <chrono>
 #include <climits>
 #include <cmath>
 #include <cstdint>
@@ -137,7 +138,8 @@ std::vector<ImagePart> collect_images(const Json& messages) {
 
 void expand_images(const std::vector<ImagePart>& parts, const ImageOptions& options,
                    int32_t placeholder_id, int32_t image_start_id, int32_t image_end_id,
-                   std::vector<int32_t>& ids, std::vector<PromptImage>& images) {
+                   CancelToken cancel, std::vector<int32_t>& ids,
+                   std::vector<PromptImage>& images) {
     const auto placeholders = std::count(ids.begin(), ids.end(), placeholder_id);
     if (placeholders != static_cast<std::ptrdiff_t>(parts.size())) {
         throw BadRequest(
@@ -145,24 +147,52 @@ void expand_images(const std::vector<ImagePart>& parts, const ImageOptions& opti
             "messages");
     }
 
+    const auto fetch_deadline =
+        std::chrono::steady_clock::now() +
+        std::chrono::milliseconds(std::max(1, options.fetch_total_timeout_ms));
     std::vector<image::Image> decoded;
     decoded.reserve(parts.size());
     int64_t total_image_tokens = 0;
     for (const ImagePart& part : parts) {
+        if (cancel.is_requested()) {
+            throw RequestCancelled("request cancelled during image expansion");
+        }
         try {
             if (part.uri) {
                 if (parse::starts_with_icase(*part.uri, "data:")) {
                     decoded.push_back(image::decode_data_uri(*part.uri, options.limits));
                 } else if (parse::starts_with_icase(*part.uri, "https://")) {
+                    if (log::is_zdr()) {
+                        throw BadRequest(part.where + ": remote image URLs are disabled in ZDR mode",
+                                         "messages");
+                    }
+                    const auto now = std::chrono::steady_clock::now();
+                    if (now >= fetch_deadline) {
+                        throw BadRequest(part.where + ": image URL fetch deadline exceeded",
+                                         "messages");
+                    }
+                    const auto rem_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                            fetch_deadline - now)
+                                            .count();
+                    url::FetchOptions fopts{};
+                    fopts.timeout_ms = static_cast<int>(
+                        std::clamp<int64_t>(rem_ms, 1, std::numeric_limits<int>::max()));
+                    fopts.cancel = cancel;
                     url::FetchResult fetched;
                     try {
-                        fetched = url::fetch(*part.uri);
+                        fetched = url::fetch(*part.uri, fopts);
                     } catch (const std::exception& e) {
+                        if (cancel.is_requested()) {
+                            throw RequestCancelled("request cancelled during image URL fetch");
+                        }
                         if (!log::is_zdr()) {
                             log::warn("serve: image URL fetch rejected (" + part.where + "): " +
                                       e.what());
                         }
                         throw BadRequest(part.where + ": failed to fetch image URL", "messages");
+                    }
+                    if (cancel.is_requested()) {
+                        throw RequestCancelled("request cancelled after image URL fetch");
                     }
                     const std::span<const uint8_t> view(fetched.body.data(), fetched.body.size());
                     decoded.push_back(image::decode(view, options.limits));
@@ -555,6 +585,74 @@ void parse_stream_options(const Json& body, bool& stream, bool& include_usage) {
     }
 }
 
+void validate_chat_body_cheap(const Json& body, bool structured_outputs) {
+    reject_unsupported_fields(body);
+    if (parse_int_field(body, "n", Bound{1, "1"}, Bound{1, "1"}).value_or(1) != 1) {
+        throw BadRequest("only n=1 is supported", "n");
+    }
+    if (parse_int_field(body, "best_of", Bound{1, "1"}, Bound{1, "1"}).value_or(1) != 1) {
+        throw BadRequest("only best_of=1 is supported", "best_of");
+    }
+    const auto messages = body.find("messages");
+    if (messages == body.end() || !messages->is_array() || messages->empty()) {
+        throw BadRequest("'messages' must be a non-empty list", "messages");
+    }
+    const Json* tools_ptr = find_non_null(body, "tools");
+    if (tools_ptr != nullptr && !tools_ptr->is_array()) {
+        throw BadRequest("'tools' must be a list", "tools");
+    }
+    const text::ToolChoice tc = parse_tool_choice(body, tools_ptr, structured_outputs);
+    const text::ResponseFormat rf = parse_response_format(body, structured_outputs);
+    if (tc.is_constrained() && rf.is_constrained()) {
+        throw BadRequest("'tool_choice' cannot be combined with constrained 'response_format'",
+                         "tool_choice");
+    }
+    (void)parse_int_field(body, "max_completion_tokens", Bound{1, "1"});
+    (void)parse_int_field(body, "max_tokens", Bound{1, "1"});
+    (void)parse_float_field(body, "temperature", Bound{0.0, "0.0"}, Bound{2.0, "2.0"});
+    const auto top_p = parse_float_field(body, "top_p", Bound{0.0, "0.0"}, Bound{1.0, "1.0"});
+    if (top_p.has_value() && *top_p <= 0.0) throw BadRequest("'top_p' must be in (0, 1]", "top_p");
+    (void)parse_int_field(body, "top_k", Bound{-1, "-1"});
+    (void)parse_float_field(body, "min_p", Bound{0.0, "0.0"}, Bound{1.0, "1.0"});
+    (void)parse_float_field(body, "presence_penalty", Bound{-2.0, "-2.0"}, Bound{2.0, "2.0"});
+    (void)parse_float_field(body, "frequency_penalty", Bound{-2.0, "-2.0"}, Bound{2.0, "2.0"});
+    if (const auto rp = parse_float_field(body, "repeat_penalty", Bound{0.0, "0.0"}, std::nullopt);
+        rp.has_value() && *rp <= 0.0) {
+        throw BadRequest("'repeat_penalty' must be > 0", "repeat_penalty");
+    }
+    if (const auto rep_p =
+            parse_float_field(body, "repetition_penalty", Bound{0.0, "0.0"}, std::nullopt);
+        rep_p.has_value() && *rep_p <= 0.0) {
+        throw BadRequest("'repetition_penalty' must be > 0", "repetition_penalty");
+    }
+    (void)parse_stop_field(body);
+    bool stream = false;
+    bool include_usage = false;
+    parse_stream_options(body, stream, include_usage);
+}
+
+void validate_completions_body_cheap(const Json& body) {
+    const Json* prompt = find_non_null(body, "prompt");
+    if (prompt == nullptr) throw BadRequest("'prompt' is required", "prompt");
+    if (!prompt->is_string() && !prompt->is_array()) {
+        throw BadRequest("'prompt' must be a string or an array", "prompt");
+    }
+    if (parse_int_field(body, "n", Bound{1, "1"}, Bound{1, "1"}).value_or(1) != 1) {
+        throw BadRequest("only n=1 is supported", "n");
+    }
+    if (parse_int_field(body, "best_of", Bound{1, "1"}, Bound{1, "1"}).value_or(1) != 1) {
+        throw BadRequest("only best_of=1 is supported", "best_of");
+    }
+    (void)parse_int_field(body, "max_tokens", Bound{1, "1"});
+    (void)parse_float_field(body, "temperature", Bound{0.0, "0.0"}, Bound{2.0, "2.0"});
+    const auto top_p = parse_float_field(body, "top_p", Bound{0.0, "0.0"}, Bound{1.0, "1.0"});
+    if (top_p.has_value() && *top_p <= 0.0) throw BadRequest("'top_p' must be in (0, 1]", "top_p");
+    (void)parse_stop_field(body);
+    bool stream = false;
+    bool include_usage = false;
+    parse_stream_options(body, stream, include_usage);
+}
+
 ChatRequest parse_request(const Json& body, const text::ChatFormat& fmt, int max_model_len,
                           const Sampling& defaults, const ImageOptions& image_options,
                           ParseOptions options) {
@@ -653,7 +751,7 @@ ChatRequest parse_request(const Json& body, const text::ChatFormat& fmt, int max
     if (!image_parts.empty()) {
         const int32_t placeholder_id = fmt.image_placeholder_id();
         expand_images(image_parts, image_options, placeholder_id, fmt.image_start_id(),
-                      fmt.image_end_id(), rendered.ids, req.images);
+                      fmt.image_end_id(), options.cancel, rendered.ids, req.images);
     }
 
     const int64_t room = static_cast<int64_t>(max_model_len) - static_cast<int64_t>(rendered.ids.size());

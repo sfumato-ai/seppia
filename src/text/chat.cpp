@@ -3,6 +3,7 @@
 #include "core/checkpoint.h"
 #include "core/gguf.h"
 #include "core/os.h"
+#include "core/parse.h"
 #include "text/pyjson.h"
 #include "text/unicode.h"
 
@@ -869,6 +870,10 @@ RenderedPrompt ChatFormat::render(const Json& messages, const Json& tools,
     }
 
     if (!options.response_json_schema.empty()) {
+        if (!parse::check_json_depth(options.response_json_schema)) {
+            throw ChatError("response_json_schema exceeds maximum JSON nesting depth",
+                            "response_format");
+        }
         Json parsed_schema;
         try {
             parsed_schema = Json::parse(options.response_json_schema);

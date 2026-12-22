@@ -27,6 +27,7 @@ struct AsyncServerOptions {
     std::size_t write_ring_bytes = 12288;
     int parse_threads = 0;
     int reactor_shards = 1;
+    std::function<void(int status)> on_reject;
 };
 
 struct ServerStats {
@@ -131,6 +132,7 @@ class AsyncResponseHandle {
     void send(HttpResponse response) const;
     void start_sse(SseStreamHandler handler) const;
     void wake_sse() const noexcept;
+    bool post_work(std::function<void()> fn) const;
     bool is_closed() const noexcept;
     void set_disconnect_callback(std::function<void()> cb) const;
 

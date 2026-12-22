@@ -8,6 +8,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstddef>
+#include <future>
 #include <memory>
 #include <mutex>
 #include <stdexcept>
@@ -448,6 +449,175 @@ void test_router_concurrent_sleep_lora_reload_and_error_epoch() {
     }
 }
 
+class BatchCapEngine final : public Engine {
+  public:
+    BatchCapEngine(std::string id, int cap, std::atomic<int>* applied_out,
+                   bool fail_sleep = false, std::size_t vram_bytes = std::size_t{256} << 20)
+        : id_(std::move(id)),
+          cap_(cap),
+          applied_out_(applied_out),
+          fail_sleep_(fail_sleep),
+          vram_bytes_(vram_bytes) {}
+
+    std::string_view model_id() const noexcept override { return id_; }
+    int max_ctx_tokens() const noexcept override { return 4096; }
+    int max_batch() const noexcept override { return cap_; }
+    int max_batch_slots() const noexcept override { return cap_; }
+    bool has_vision() const noexcept override { return false; }
+    std::size_t resident_vram_bytes() const noexcept override { return vram_bytes_; }
+    bool set_max_batch_limit(int limit) noexcept override {
+        const int eff = (limit > 0) ? std::min(limit, cap_) : cap_;
+        if (applied_out_ != nullptr) applied_out_->store(eff, std::memory_order_release);
+        return true;
+    }
+    bool sleep_to_ram(std::size_t) override {
+        if (fail_sleep_) {
+            if (on_sleep_entered) on_sleep_entered();
+            return false;
+        }
+        return true;
+    }
+    bool wake_from_ram() override { return true; }
+    LiveStats live_stats() const override {
+        LiveStats st{};
+        st.model_id = id_;
+        st.max_ctx_tokens = 4096;
+        return st;
+    }
+    GenerateStats generate(const Prompt&, int, const Sampling&, std::span<const int32_t>,
+                           const std::function<bool(std::span<const int32_t>)>&, CancelToken,
+                           const std::function<void(int, int)>&,
+                           const std::function<void(std::span<const TokenLogprob>)>&,
+                           const std::function<void(int, int)>&) override {
+        return {};
+    }
+
+    std::function<void()> on_sleep_entered;
+
+  private:
+    std::string id_;
+    int cap_ = 4;
+    std::atomic<int>* applied_out_ = nullptr;
+    bool fail_sleep_ = false;
+    std::size_t vram_bytes_ = 0;
+};
+
+void test_wave_r4_reload_sleep_close_races_park_budget_and_max_batch_clamp() {
+    const text::ChatFormat fmt = test::make_qwen4_chat_format();
+
+    {
+        std::atomic<int> applied_a{0};
+        std::atomic<int> applied_b{0};
+        serve::RouterOptions opts;
+        opts.max_loaded_models = 1;
+        serve::ModelRouter router(
+            {make_spec("cap-a", {0}), make_spec("cap-b", {0})}, opts,
+            [&](const serve::ModelSpec& spec) -> serve::LoadedModel {
+                if (spec.id == "cap-a") {
+                    return {std::make_unique<BatchCapEngine>("cap-a", 4, &applied_a), fmt};
+                }
+                return {std::make_unique<BatchCapEngine>("cap-b", 2, &applied_b), fmt};
+            });
+
+        SEPPIA_TEST_CHECK(router.load("cap-a").ok());
+        SEPPIA_TEST_CHECK(router.set_max_batch_limit(3));
+        SEPPIA_TEST_EQ(applied_a.load(std::memory_order_acquire), 3);
+
+        SEPPIA_TEST_CHECK(router.load("cap-b").ok());
+        SEPPIA_TEST_EQ(applied_b.load(std::memory_order_acquire), 2);
+
+        SEPPIA_TEST_CHECK(router.load("cap-a").ok());
+        SEPPIA_TEST_EQ(applied_a.load(std::memory_order_acquire), 3);
+        router.close();
+    }
+
+    {
+        std::promise<void> in_reload_p;
+        auto in_reload_f = in_reload_p.get_future();
+        std::promise<void> release_reload_p;
+        auto release_reload_f = release_reload_p.get_future().share();
+        std::atomic<int> loads{0};
+
+        serve::RouterOptions opts;
+        opts.max_loaded_models = 1;
+        serve::ModelRouter router(
+            {make_spec("rl-close", {0})}, opts,
+            [&](const serve::ModelSpec& spec) -> serve::LoadedModel {
+                const int n = loads.fetch_add(1, std::memory_order_acq_rel);
+                if (n == 1) {
+                    in_reload_p.set_value();
+                    (void)release_reload_f.wait_for(std::chrono::seconds(5));
+                    throw std::runtime_error("injected reload failure");
+                }
+                return make_fake_loaded(spec, fmt);
+            });
+        SEPPIA_TEST_CHECK(router.load("rl-close").ok());
+
+        serve::RouterResult reload_st{};
+        std::thread reloader([&] { reload_st = router.reload_with_loras("rl-close", {}); });
+        SEPPIA_TEST_CHECK(in_reload_f.wait_for(std::chrono::seconds(5)) ==
+                          std::future_status::ready);
+
+        router.begin_drain();
+        std::thread closer([&] { router.close(); });
+        release_reload_p.set_value();
+        reloader.join();
+        closer.join();
+        SEPPIA_TEST_CHECK(!reload_st.ok());
+        SEPPIA_TEST_EQ(loads.load(std::memory_order_acquire), 2);
+    }
+
+    if (os::supports_vmm_ram_parking()) {
+        serve::RouterOptions opts;
+        opts.max_loaded_models = 1;
+        opts.ram_park_budget_bytes = std::size_t{128} << 20;
+        serve::ModelRouter router(
+            {make_spec("budget-m", {0})}, opts,
+            [&](const serve::ModelSpec& spec) -> serve::LoadedModel {
+                return make_fake_loaded(spec, fmt, std::size_t{256} << 20);
+            });
+        SEPPIA_TEST_CHECK(router.load("budget-m").ok());
+        const auto sleep_res = router.sleep("budget-m");
+        SEPPIA_TEST_CHECK(!sleep_res.ok());
+        SEPPIA_TEST_EQ(sleep_res.error, serve::RouterError::busy);
+        SEPPIA_TEST_CHECK(router.is_ready("budget-m"));
+        router.close();
+    }
+
+    if (os::supports_vmm_ram_parking()) {
+        std::promise<void> in_sleep_p;
+        auto in_sleep_f = in_sleep_p.get_future();
+        std::promise<void> release_sleep_p;
+        auto release_sleep_f = release_sleep_p.get_future().share();
+        std::atomic<int> applied{0};
+
+        serve::RouterOptions opts;
+        opts.max_loaded_models = 1;
+        opts.ram_park_budget_bytes = std::size_t{1} << 30;
+        serve::ModelRouter router(
+            {make_spec("sleep-close", {0})}, opts,
+            [&](const serve::ModelSpec&) -> serve::LoadedModel {
+                auto eng = std::make_unique<BatchCapEngine>("sleep-close", 2, &applied, true,
+                                                            std::size_t{64} << 20);
+                eng->on_sleep_entered = [&] {
+                    in_sleep_p.set_value();
+                    (void)release_sleep_f.wait_for(std::chrono::seconds(5));
+                };
+                return {std::move(eng), fmt};
+            });
+        SEPPIA_TEST_CHECK(router.load("sleep-close").ok());
+        serve::RouterResult sleep_st{};
+        std::thread sleeper([&] { sleep_st = router.sleep("sleep-close"); });
+        SEPPIA_TEST_CHECK(in_sleep_f.wait_for(std::chrono::seconds(5)) ==
+                          std::future_status::ready);
+        std::thread closer([&] { router.close(); });
+        release_sleep_p.set_value();
+        sleeper.join();
+        closer.join();
+        SEPPIA_TEST_CHECK(!sleep_st.ok());
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -459,5 +629,6 @@ int main() {
         test_validate_router_options_wddm_and_duplicates();
         test_concurrent_16_thread_tsan_hammer();
         test_router_concurrent_sleep_lora_reload_and_error_epoch();
+        test_wave_r4_reload_sleep_close_races_park_budget_and_max_batch_clamp();
     });
 }

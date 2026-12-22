@@ -144,6 +144,7 @@ static_assert(std::is_trivially_copyable_v<ElasticCacheState> &&
 struct SpecStats {
     int generated_tokens = 0;
     int rounds = 0;
+    int draft_tokens = 0;
     int accepted_tokens = 0;
     FinishReason finish = FinishReason::stop;
     bool drafter_synced = true;

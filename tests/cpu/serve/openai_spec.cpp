@@ -2570,7 +2570,7 @@ void test_openapi_spec_endpoint() {
         verify_openapi_refs(doc, schemas);
 
         const auto post_res = post_raw(ts.cli, "/openapi.json", "{}", 405);
-        SEPPIA_TEST_EQ(post_res.get_header_value("Allow"), std::string("GET, OPTIONS"));
+        SEPPIA_TEST_EQ(post_res.get_header_value("Allow"), std::string("GET, HEAD, OPTIONS"));
         const auto opt_res = ts.cli.Options("/openapi.json");
         SEPPIA_TEST_CHECK(opt_res != nullptr && opt_res->status == 204);
         SEPPIA_TEST_EQ(opt_res->get_header_value("Access-Control-Allow-Origin"), std::string("*"));
@@ -2609,10 +2609,10 @@ void test_openapi_spec_endpoint() {
         cors_off_opts.cors_origin = "";
         TestServer ts(make_reply_cfg("openapi-nocors", fmt, ""), fmt, cors_off_opts);
         const auto post_res = post_raw(ts.cli, "/openapi.json", "{}", 405);
-        SEPPIA_TEST_EQ(post_res.get_header_value("Allow"), std::string("GET"));
+        SEPPIA_TEST_EQ(post_res.get_header_value("Allow"), std::string("GET, HEAD"));
         const auto opt_res = ts.cli.Options("/openapi.json");
         SEPPIA_TEST_CHECK(opt_res != nullptr && opt_res->status == 405);
-        SEPPIA_TEST_EQ(opt_res->get_header_value("Allow"), std::string("GET"));
+        SEPPIA_TEST_EQ(opt_res->get_header_value("Allow"), std::string("GET, HEAD"));
     }
     {
         SEPPIA_TEST_CHECK(!serve::public_route_needs_key("/openapi.json"));

@@ -21,20 +21,22 @@ namespace {
 constexpr std::uint8_t k_hash_version = 1;
 constexpr std::uint64_t k_hash_gamma = 0x9E3779B97F4A7C15ull;
 
-struct DecodedRaw {
-    int width_px = 0;
-    int height_px = 0;
-    int channels = 0;
-    std::unique_ptr<std::uint8_t, void (*)(void*)> pixels{nullptr, +[](void*) {}};
-};
-
-void check_dimensions(int width_px, int height_px, const Limits& limits) {
+void check_dimensions(int width_px, int height_px, int raw_channels, const Limits& limits) {
     if (width_px < 1 || height_px < 1) throw Error("image has no pixels");
+    const std::int64_t pixels = std::int64_t(width_px) * height_px;
     if (width_px > limits.max_side_px || height_px > limits.max_side_px ||
-        std::int64_t(width_px) * height_px > limits.max_pixels) {
+        pixels > limits.max_pixels) {
         throw Error("image of " + std::to_string(width_px) + "x" + std::to_string(height_px) +
-                    " pixels is too large (at most " + std::to_string(limits.max_side_px) + " per side and " +
-                    std::to_string(limits.max_pixels) + " in all)");
+                    " pixels is too large (at most " + std::to_string(limits.max_side_px) +
+                    " per side and " + std::to_string(limits.max_pixels) + " in all)");
+    }
+    const std::size_t bytes_per_pixel =
+        static_cast<std::size_t>(std::clamp(raw_channels, 1, 4)) + 3u;
+    if (limits.max_decoded_bytes > 0 &&
+        static_cast<std::uint64_t>(pixels) > limits.max_decoded_bytes / bytes_per_pixel) {
+        throw Error("image of " + std::to_string(width_px) + "x" + std::to_string(height_px) +
+                    " exceeds decoded memory limit of " +
+                    std::to_string(limits.max_decoded_bytes) + " bytes");
     }
 }
 
@@ -103,107 +105,16 @@ void apply_exif_orientation(std::vector<std::uint8_t>& rgb, int& width_px, int& 
     height_px = dh;
 }
 
-DecodedRaw decode_webp(std::span<const std::uint8_t> bytes, const Limits& limits) {
-    WebPBitstreamFeatures features;
-    if (WebPGetFeatures(bytes.data(), bytes.size(), &features) != VP8_STATUS_OK) {
-        throw Error("image is not a valid WebP file");
-    }
-    check_dimensions(features.width, features.height, limits);
-    DecodedRaw raw;
-    raw.width_px = features.width;
-    raw.height_px = features.height;
-    raw.channels = features.has_alpha ? 4 : 3;
-    if (features.has_animation) {
-        WebPAnimDecoderOptions options;
-        if (!WebPAnimDecoderOptionsInit(&options)) throw Error("WebP image could not be decoded");
-        options.color_mode = MODE_RGBA;
-        options.use_threads = 0;
-        const WebPData data{bytes.data(), bytes.size()};
-        const std::unique_ptr<WebPAnimDecoder, void (*)(WebPAnimDecoder*)> decoder(
-            WebPAnimDecoderNew(&data, &options), &WebPAnimDecoderDelete);
-        std::uint8_t* canvas = nullptr;
-        int timestamp = 0;
-        if (!decoder || !WebPAnimDecoderGetNext(decoder.get(), &canvas, &timestamp)) {
-            throw Error("WebP image could not be decoded");
-        }
-        const std::size_t pixel_count = std::size_t(raw.width_px) * raw.height_px;
-        auto* copy = static_cast<std::uint8_t*>(std::malloc(pixel_count * std::size_t(raw.channels)));
-        if (!copy) throw Error("image is too large");
-        if (raw.channels == 4) {
-            std::memcpy(copy, canvas, pixel_count * 4);
-        } else {
-            for (std::size_t i = 0; i < pixel_count; ++i) {
-                copy[i * 3 + 0] = canvas[i * 4 + 0];
-                copy[i * 3 + 1] = canvas[i * 4 + 1];
-                copy[i * 3 + 2] = canvas[i * 4 + 2];
-            }
-        }
-        raw.pixels = {copy, &std::free};
-    } else {
-        int width_px = 0;
-        int height_px = 0;
-        std::uint8_t* pixels = features.has_alpha ? WebPDecodeRGBA(bytes.data(), bytes.size(), &width_px, &height_px)
-                                                  : WebPDecodeRGB(bytes.data(), bytes.size(), &width_px, &height_px);
-        if (!pixels) throw Error("WebP image could not be decoded");
-        raw.pixels = {pixels, &WebPFree};
-        if (width_px != raw.width_px || height_px != raw.height_px) throw Error("WebP image could not be decoded");
-    }
-    return raw;
-}
-
-DecodedRaw decode_stb(std::span<const std::uint8_t> bytes, const Limits& limits) {
-    std::vector<std::uint8_t> bmp_copy;
-    bool flip_top_down_bmp = false;
-    if (bytes.size() >= 26 && bytes[0] == 'B' && bytes[1] == 'M') {
-        auto rd32 = [&](std::size_t o) noexcept {
-            return std::uint32_t(bytes[o]) | (std::uint32_t(bytes[o + 1]) << 8) |
-                   (std::uint32_t(bytes[o + 2]) << 16) | (std::uint32_t(bytes[o + 3]) << 24);
-        };
-        const auto bi_h = static_cast<std::int32_t>(rd32(22));
-        if (rd32(14) >= 40 && bi_h < 0) {
-            if (bi_h == std::numeric_limits<std::int32_t>::min()) throw Error("image has invalid BMP height");
-            const auto pos_h = static_cast<std::uint32_t>(-static_cast<std::int64_t>(bi_h));
-            bmp_copy.assign(bytes.begin(), bytes.end());
-            for (std::size_t i = 0; i < 4; ++i) bmp_copy[22 + i] = static_cast<std::uint8_t>(pos_h >> (i * 8));
-            bytes = bmp_copy;
-            flip_top_down_bmp = true;
-        }
-    }
-    const int length = int(bytes.size());
-    DecodedRaw raw;
-    if (!stbi_info_from_memory(bytes.data(), length, &raw.width_px, &raw.height_px, &raw.channels)) {
-        throw Error("image is not a supported PNG, JPEG, WebP, GIF or BMP file");
-    }
-    check_dimensions(raw.width_px, raw.height_px, limits);
-    stbi_uc* pixels = stbi_load_from_memory(bytes.data(), length, &raw.width_px, &raw.height_px, &raw.channels, 0);
-    if (!pixels) {
-        const char* reason = stbi_failure_reason();
-        throw Error(std::string("image could not be decoded") + (reason ? std::string(": ") + reason : std::string()));
-    }
-    raw.pixels = {pixels, +[](void* p) { stbi_image_free(p); }};
-    if (raw.channels < 1 || raw.channels > 4) throw Error("image has an unsupported number of channels");
-    if (flip_top_down_bmp && raw.height_px > 1) {
-        const std::size_t row_bytes = std::size_t(raw.width_px) * std::size_t(raw.channels);
-        for (int y = 0; y < raw.height_px / 2; ++y) {
-            std::swap_ranges(pixels + std::size_t(y) * row_bytes, pixels + std::size_t(y + 1) * row_bytes,
-                             pixels + std::size_t(raw.height_px - 1 - y) * row_bytes);
-        }
-    }
-    return raw;
-}
-
-void composite_to_rgb(const DecodedRaw& raw, std::vector<std::uint8_t>& rgb, AlphaBg alpha_bg) {
-    const int width_px = raw.width_px;
-    const int height_px = raw.height_px;
-    const std::uint8_t* src = raw.pixels.get();
+void composite_to_rgb(const std::uint8_t* src, int width_px, int height_px, int channels,
+                      std::vector<std::uint8_t>& rgb, AlphaBg alpha_bg) {
     std::uint8_t* dst = rgb.data();
     const bool white_bg = (alpha_bg == AlphaBg::white);
 
-    if (raw.channels == 3) {
+    if (channels == 3) {
         std::memcpy(dst, src, rgb.size());
         return;
     }
-    if (raw.channels == 1) {
+    if (channels == 1) {
         const std::size_t pixel_count = std::size_t(width_px) * height_px;
         for (std::size_t i = 0; i < pixel_count; ++i, dst += 3) {
             const std::uint8_t g = src[i];
@@ -213,7 +124,7 @@ void composite_to_rgb(const DecodedRaw& raw, std::vector<std::uint8_t>& rgb, Alp
         }
         return;
     }
-    if (raw.channels == 2) {
+    if (channels == 2) {
         for (int y = 0; y < height_px; ++y) {
             const int y_tile = y >> 3;
             for (int x = 0; x < width_px; ++x, src += 2, dst += 3) {
@@ -238,6 +149,114 @@ void composite_to_rgb(const DecodedRaw& raw, std::vector<std::uint8_t>& rgb, Alp
             dst[2] = std::uint8_t((int(src[2]) * a + bg_term) / 255);
         }
     }
+}
+
+void decode_webp_to_rgb(std::span<const std::uint8_t> bytes, const Limits& limits, int& width_out,
+                        int& height_out, std::vector<std::uint8_t>& rgb) {
+    WebPBitstreamFeatures features;
+    if (WebPGetFeatures(bytes.data(), bytes.size(), &features) != VP8_STATUS_OK) {
+        throw Error("image is not a valid WebP file");
+    }
+    const int raw_channels = (features.has_animation || features.has_alpha) ? 4 : 3;
+    check_dimensions(features.width, features.height, raw_channels, limits);
+    width_out = features.width;
+    height_out = features.height;
+    rgb.resize(std::size_t(width_out) * height_out * 3);
+
+    if (features.has_animation) {
+        WebPAnimDecoderOptions options;
+        if (!WebPAnimDecoderOptionsInit(&options)) throw Error("WebP image could not be decoded");
+        options.color_mode = MODE_RGBA;
+        options.use_threads = 0;
+        const WebPData data{bytes.data(), bytes.size()};
+        const std::unique_ptr<WebPAnimDecoder, void (*)(WebPAnimDecoder*)> decoder(
+            WebPAnimDecoderNew(&data, &options), &WebPAnimDecoderDelete);
+        std::uint8_t* canvas = nullptr;
+        int timestamp = 0;
+        if (!decoder || !WebPAnimDecoderGetNext(decoder.get(), &canvas, &timestamp)) {
+            throw Error("WebP image could not be decoded");
+        }
+        if (features.has_alpha) {
+            composite_to_rgb(canvas, width_out, height_out, 4, rgb, limits.grid.alpha_bg);
+        } else {
+            const std::size_t pixel_count = std::size_t(width_out) * height_out;
+            std::uint8_t* dst = rgb.data();
+            for (std::size_t i = 0; i < pixel_count; ++i, dst += 3) {
+                dst[0] = canvas[i * 4 + 0];
+                dst[1] = canvas[i * 4 + 1];
+                dst[2] = canvas[i * 4 + 2];
+            }
+        }
+        return;
+    }
+
+    int decoded_w = 0;
+    int decoded_h = 0;
+    std::uint8_t* pixels =
+        features.has_alpha ? WebPDecodeRGBA(bytes.data(), bytes.size(), &decoded_w, &decoded_h)
+                           : WebPDecodeRGB(bytes.data(), bytes.size(), &decoded_w, &decoded_h);
+    if (!pixels) throw Error("WebP image could not be decoded");
+    const std::unique_ptr<std::uint8_t, void (*)(void*)> guard(pixels, &WebPFree);
+    if (decoded_w != width_out || decoded_h != height_out) {
+        throw Error("WebP image could not be decoded");
+    }
+    composite_to_rgb(pixels, width_out, height_out, features.has_alpha ? 4 : 3, rgb,
+                     limits.grid.alpha_bg);
+}
+
+void decode_stb_to_rgb(std::span<const std::uint8_t> bytes, const Limits& limits, int& width_out,
+                       int& height_out, std::vector<std::uint8_t>& rgb) {
+    std::vector<std::uint8_t> bmp_copy;
+    bool flip_top_down_bmp = false;
+    if (bytes.size() >= 26 && bytes[0] == 'B' && bytes[1] == 'M') {
+        auto rd32 = [&](std::size_t o) noexcept {
+            return std::uint32_t(bytes[o]) | (std::uint32_t(bytes[o + 1]) << 8) |
+                   (std::uint32_t(bytes[o + 2]) << 16) | (std::uint32_t(bytes[o + 3]) << 24);
+        };
+        const auto bi_h = static_cast<std::int32_t>(rd32(22));
+        if (rd32(14) >= 40 && bi_h < 0) {
+            if (bi_h == std::numeric_limits<std::int32_t>::min()) {
+                throw Error("image has invalid BMP height");
+            }
+            const auto pos_h = static_cast<std::uint32_t>(-static_cast<std::int64_t>(bi_h));
+            bmp_copy.assign(bytes.begin(), bytes.end());
+            for (std::size_t i = 0; i < 4; ++i) {
+                bmp_copy[22 + i] = static_cast<std::uint8_t>(pos_h >> (i * 8));
+            }
+            bytes = bmp_copy;
+            flip_top_down_bmp = true;
+        }
+    }
+    const int length = int(bytes.size());
+    int width_px = 0;
+    int height_px = 0;
+    int channels = 0;
+    if (!stbi_info_from_memory(bytes.data(), length, &width_px, &height_px, &channels)) {
+        throw Error("image is not a supported PNG, JPEG, WebP, GIF or BMP file");
+    }
+    check_dimensions(width_px, height_px, channels, limits);
+    stbi_uc* pixels =
+        stbi_load_from_memory(bytes.data(), length, &width_px, &height_px, &channels, 0);
+    if (!pixels) {
+        const char* reason = stbi_failure_reason();
+        throw Error(std::string("image could not be decoded") +
+                    (reason ? std::string(": ") + reason : std::string()));
+    }
+    const std::unique_ptr<std::uint8_t, void (*)(void*)> guard(
+        pixels, +[](void* p) { stbi_image_free(p); });
+    if (channels < 1 || channels > 4) throw Error("image has an unsupported number of channels");
+    if (flip_top_down_bmp && height_px > 1) {
+        const std::size_t row_bytes = std::size_t(width_px) * std::size_t(channels);
+        for (int y = 0; y < height_px / 2; ++y) {
+            std::swap_ranges(pixels + std::size_t(y) * row_bytes,
+                             pixels + std::size_t(y + 1) * row_bytes,
+                             pixels + std::size_t(height_px - 1 - y) * row_bytes);
+        }
+    }
+    width_out = width_px;
+    height_out = height_px;
+    rgb.resize(std::size_t(width_out) * height_out * 3);
+    composite_to_rgb(pixels, width_out, height_out, channels, rgb, limits.grid.alpha_bg);
 }
 
 }  // namespace
@@ -333,14 +352,16 @@ std::int32_t token_id(std::uint64_t hash, int index) noexcept {
 Image decode(std::span<const std::uint8_t> bytes, const Limits& limits) {
     if (bytes.empty()) throw Error("image is empty");
     if (bytes.size() > std::size_t(0x7FFFFFFF)) throw Error("image is too large");
-    DecodedRaw raw = is_webp(bytes) ? decode_webp(bytes, limits) : decode_stb(bytes, limits);
-    int width_px = raw.width_px;
-    int height_px = raw.height_px;
+    int width_px = 0;
+    int height_px = 0;
+    std::vector<std::uint8_t> rgb;
+    if (is_webp(bytes)) {
+        decode_webp_to_rgb(bytes, limits, width_px, height_px, rgb);
+    } else {
+        decode_stb_to_rgb(bytes, limits, width_px, height_px, rgb);
+    }
 
     Image image;
-    std::vector<std::uint8_t> rgb(std::size_t(width_px) * height_px * 3);
-    composite_to_rgb(raw, rgb, limits.grid.alpha_bg);
-    raw.pixels.reset();
     apply_exif_orientation(rgb, width_px, height_px, parse_jpeg_exif_orientation(bytes));
     image.source_width_px = width_px;
     image.source_height_px = height_px;

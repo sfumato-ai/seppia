@@ -155,6 +155,8 @@ class BorrowedEngine final : public Engine {
     bool supports_batched_submit() const noexcept override {
         return inner_.supports_batched_submit();
     }
+    int max_batch_slots() const noexcept override { return inner_.max_batch_slots(); }
+    bool is_healthy() const noexcept override { return inner_.is_healthy(); }
     image::GridSpec vision_grid() const noexcept override { return inner_.vision_grid(); }
     bool supports_sliced_vision() const noexcept override {
         return inner_.supports_sliced_vision();

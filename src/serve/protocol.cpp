@@ -158,6 +158,34 @@ const std::string* str_at(const Json& obj, const char* key) {
     return it != obj.end() && it->is_string() ? &it->get_ref<const std::string&>() : nullptr;
 }
 
+bool parse_json_object(std::string_view raw, bool allow_empty, bool zdr, Json& out,
+                       std::string& err, int max_depth) {
+    if (parse::trim_ascii(raw).empty()) {
+        if (!allow_empty) {
+            err = "request body must be a JSON object";
+            return false;
+        }
+        out = Json::object();
+        return true;
+    }
+    if (!parse::check_json_depth(raw, max_depth)) {
+        err = "JSON nesting depth exceeds maximum limit";
+        return false;
+    }
+    try {
+        out = Json::parse(raw);
+    } catch (const Json::parse_error& e) {
+        err = zdr ? std::string("invalid JSON body")
+                  : (std::string("invalid JSON body: ") + e.what());
+        return false;
+    }
+    if (!out.is_object()) {
+        err = "request body must be a JSON object";
+        return false;
+    }
+    return true;
+}
+
 std::string flatten_text_blocks(const Json& content, const char* param) {
     if (content.is_string()) return content.get<std::string>();
     if (content.is_null()) return {};

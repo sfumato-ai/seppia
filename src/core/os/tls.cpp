@@ -385,12 +385,30 @@ TlsStream TlsStream::connect(SocketHandle fd, std::string_view server_name, bool
 
 #else
 
+namespace {
+
+std::wstring utf8_to_wide_strict(std::string_view input) {
+    if (input.empty()) return {};
+    const int needed = ::MultiByteToWideChar(
+        CP_UTF8, MB_ERR_INVALID_CHARS, input.data(), static_cast<int>(input.size()), nullptr, 0);
+    if (needed <= 0) throw std::runtime_error("tls: invalid UTF-8 server name");
+    std::wstring out(static_cast<std::size_t>(needed), L'\0');
+    const int wrote = ::MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, input.data(),
+                                            static_cast<int>(input.size()), out.data(), needed);
+    if (wrote != needed) throw std::runtime_error("tls: failed converting server name");
+    return out;
+}
+
+}  // namespace
+
 struct TlsStream::Impl {
     CredHandle cred{};
     CtxtHandle ctx{};
     SecPkgContext_StreamSizes sizes{};
     bool has_cred = false;
     bool has_ctx = false;
+    bool is_ip_host = false;
+    std::wstring target_name;
     SocketHandle fd = k_invalid_socket;
     std::vector<std::byte> enc_buf;
     std::vector<std::byte> dec_buf;
@@ -441,54 +459,70 @@ struct TlsStream::Impl {
         ::FreeContextBuffer(token.pvBuffer);
     }
 
-    void handshake(std::string_view server_name, Clock::time_point deadline) {
-        SCHANNEL_CRED sc{};
-        sc.dwVersion = SCHANNEL_CRED_VERSION;
-#ifdef SP_PROT_TLS1_3_CLIENT
-        sc.grbitEnabledProtocols = SP_PROT_TLS1_2_CLIENT | SP_PROT_TLS1_3_CLIENT;
-#else
-        sc.grbitEnabledProtocols = SP_PROT_TLS1_2_CLIENT;
-#endif
-        sc.dwFlags =
+    void acquire_client_credentials(TimeStamp& expiry) {
+        constexpr DWORD k_cred_flags =
             SCH_CRED_NO_DEFAULT_CREDS | SCH_CRED_AUTO_CRED_VALIDATION | SCH_USE_STRONG_CRYPTO;
-        TimeStamp expiry{};
-        SECURITY_STATUS st = ::AcquireCredentialsHandleA(
-            nullptr, const_cast<LPSTR>(UNISP_NAME_A), SECPKG_CRED_OUTBOUND, nullptr, &sc, nullptr,
-            nullptr, &cred, &expiry);
-        if (st != SEC_E_OK) throw std::runtime_error("tls: AcquireCredentialsHandle failed");
+#ifdef SCH_CREDENTIALS_VERSION
+        {
+            TLS_PARAMETERS tls_params{};
+            tls_params.grbitDisabledProtocols = SP_PROT_SSL2_CLIENT | SP_PROT_SSL3_CLIENT |
+                                                SP_PROT_TLS1_0_CLIENT | SP_PROT_TLS1_1_CLIENT;
+            SCH_CREDENTIALS sc{};
+            sc.dwVersion = SCH_CREDENTIALS_VERSION;
+            sc.dwFlags = k_cred_flags;
+            sc.cTlsParameters = 1;
+            sc.pTlsParameters = &tls_params;
+            if (::AcquireCredentialsHandleW(nullptr, const_cast<LPWSTR>(UNISP_NAME_W),
+                                            SECPKG_CRED_OUTBOUND, nullptr, &sc, nullptr, nullptr,
+                                            &cred, &expiry) == SEC_E_OK) {
+                has_cred = true;
+                return;
+            }
+        }
+#endif
+        SCHANNEL_CRED legacy{};
+        legacy.dwVersion = SCHANNEL_CRED_VERSION;
+#ifdef SP_PROT_TLS1_3_CLIENT
+        legacy.grbitEnabledProtocols = SP_PROT_TLS1_2_CLIENT | SP_PROT_TLS1_3_CLIENT;
+#else
+        legacy.grbitEnabledProtocols = SP_PROT_TLS1_2_CLIENT;
+#endif
+        legacy.dwFlags = k_cred_flags;
+        if (::AcquireCredentialsHandleW(nullptr, const_cast<LPWSTR>(UNISP_NAME_W),
+                                        SECPKG_CRED_OUTBOUND, nullptr, &legacy, nullptr, nullptr,
+                                        &cred, &expiry) != SEC_E_OK) {
+            throw std::runtime_error("tls: AcquireCredentialsHandle failed");
+        }
         has_cred = true;
+    }
 
-        std::string target(server_name);
+    void drive_handshake_loop(SECURITY_STATUS st, bool allow_empty_first_step,
+                              Clock::time_point deadline) {
         const ULONG req_flags = ISC_REQ_SEQUENCE_DETECT | ISC_REQ_REPLAY_DETECT |
                                 ISC_REQ_CONFIDENTIALITY | ISC_REQ_ALLOCATE_MEMORY | ISC_REQ_STREAM;
         ULONG out_flags = 0;
-
-        SecBuffer out_buf{0, SECBUFFER_TOKEN, nullptr};
-        SecBufferDesc out_desc{SECBUFFER_VERSION, 1, &out_buf};
-        st = ::InitializeSecurityContextA(&cred, nullptr, target.data(), req_flags, 0, 0, nullptr,
-                                          0, &ctx, &out_desc, &out_flags, &expiry);
-        if (st != SEC_I_CONTINUE_NEEDED && st != SEC_E_OK) {
-            throw std::runtime_error("tls: initial handshake failed");
-        }
-        has_ctx = true;
-        send_and_free_token(out_buf, deadline);
-
+        TimeStamp expiry{};
+        bool first_step = allow_empty_first_step;
         while (st == SEC_I_CONTINUE_NEEDED || st == SEC_E_INCOMPLETE_MESSAGE) {
-            if (enc_buf.empty() || st == SEC_E_INCOMPLETE_MESSAGE) {
+            if ((!first_step && enc_buf.empty()) || st == SEC_E_INCOMPLETE_MESSAGE) {
                 if (!recv_into_enc(deadline)) {
                     throw std::runtime_error("tls: EOF during handshake");
                 }
             }
+            first_step = false;
             SecBuffer in_bufs[2] = {
-                {static_cast<ULONG>(enc_buf.size()), SECBUFFER_TOKEN, enc_buf.data()},
+                {static_cast<ULONG>(enc_buf.size()),
+                 enc_buf.empty() ? SECBUFFER_EMPTY : SECBUFFER_TOKEN,
+                 enc_buf.empty() ? nullptr : enc_buf.data()},
                 {0, SECBUFFER_EMPTY, nullptr},
             };
             SecBufferDesc in_desc{SECBUFFER_VERSION, 2, in_bufs};
             SecBuffer step_out{0, SECBUFFER_TOKEN, nullptr};
             SecBufferDesc step_out_desc{SECBUFFER_VERSION, 1, &step_out};
 
-            st = ::InitializeSecurityContextA(&cred, &ctx, target.data(), req_flags, 0, 0, &in_desc,
-                                              0, nullptr, &step_out_desc, &out_flags, &expiry);
+            st = ::InitializeSecurityContextW(&cred, &ctx, target_name.data(), req_flags, 0, 0,
+                                              &in_desc, 0, nullptr, &step_out_desc, &out_flags,
+                                              &expiry);
             if (st == SEC_E_INCOMPLETE_MESSAGE) continue;
             send_and_free_token(step_out, deadline);
             if (st != SEC_E_OK && st != SEC_I_CONTINUE_NEEDED) {
@@ -502,10 +536,49 @@ struct TlsStream::Impl {
                 enc_buf.clear();
             }
         }
+    }
 
-        if (::QueryContextAttributesA(&ctx, SECPKG_ATTR_STREAM_SIZES, &sizes) != SEC_E_OK) {
+    void query_stream_sizes() {
+        if (::QueryContextAttributesW(&ctx, SECPKG_ATTR_STREAM_SIZES, &sizes) != SEC_E_OK) {
             throw std::runtime_error("tls: QueryContextAttributes failed");
         }
+    }
+
+    void handshake(std::string_view server_name, bool is_ip, Clock::time_point deadline) {
+        is_ip_host = is_ip;
+        std::string_view clean_host = server_name;
+        if (is_ip_host) {
+            if (clean_host.size() >= 2 && clean_host.front() == '[' && clean_host.back() == ']') {
+                clean_host = clean_host.substr(1, clean_host.size() - 2);
+            }
+            const auto parsed_ip = parse_ip_literal(clean_host);
+            if (!parsed_ip.has_value()) {
+                throw std::runtime_error("tls: invalid IP verify target");
+            }
+            target_name = utf8_to_wide_strict(parsed_ip->literal);
+        } else {
+            target_name = utf8_to_wide_strict(clean_host);
+        }
+
+        TimeStamp expiry{};
+        acquire_client_credentials(expiry);
+
+        const ULONG req_flags = ISC_REQ_SEQUENCE_DETECT | ISC_REQ_REPLAY_DETECT |
+                                ISC_REQ_CONFIDENTIALITY | ISC_REQ_ALLOCATE_MEMORY | ISC_REQ_STREAM;
+        ULONG out_flags = 0;
+
+        SecBuffer out_buf{0, SECBUFFER_TOKEN, nullptr};
+        SecBufferDesc out_desc{SECBUFFER_VERSION, 1, &out_buf};
+        const SECURITY_STATUS st = ::InitializeSecurityContextW(
+            &cred, nullptr, target_name.data(), req_flags, 0, 0, nullptr, 0, &ctx, &out_desc,
+            &out_flags, &expiry);
+        if (st != SEC_I_CONTINUE_NEEDED && st != SEC_E_OK) {
+            throw std::runtime_error("tls: initial handshake failed");
+        }
+        has_ctx = true;
+        send_and_free_token(out_buf, deadline);
+        drive_handshake_loop(st, false, deadline);
+        query_stream_sizes();
     }
 
     void write_all(std::span<const std::byte> data, int timeout_ms) {
@@ -539,6 +612,7 @@ struct TlsStream::Impl {
     int64_t read_some(std::span<std::byte> dst, int timeout_ms) {
         if (dst.empty()) return 0;
         const auto deadline = Clock::now() + std::chrono::milliseconds(std::max(0, timeout_ms));
+        detail::TlsRenegotiateBudget reneg_budget{};
         for (;;) {
             if (dec_off < dec_buf.size()) {
                 const std::size_t avail = dec_buf.size() - dec_off;
@@ -567,7 +641,9 @@ struct TlsStream::Impl {
                 continue;
             }
             if (st == SEC_I_CONTEXT_EXPIRED) return 0;
-            if (st != SEC_E_OK) throw std::runtime_error("tls: DecryptMessage failed");
+            if (st != SEC_E_OK && st != SEC_I_RENEGOTIATE) {
+                throw std::runtime_error("tls: DecryptMessage failed");
+            }
 
             std::size_t extra_len = 0;
             const std::byte* extra_ptr = nullptr;
@@ -575,7 +651,8 @@ struct TlsStream::Impl {
                 if (b.BufferType == SECBUFFER_DATA && b.cbBuffer > 0 && b.pvBuffer != nullptr) {
                     const auto* p = static_cast<const std::byte*>(b.pvBuffer);
                     dec_buf.insert(dec_buf.end(), p, p + b.cbBuffer);
-                } else if (b.BufferType == SECBUFFER_EXTRA && b.cbBuffer > 0 && b.pvBuffer != nullptr) {
+                } else if (b.BufferType == SECBUFFER_EXTRA && b.cbBuffer > 0 &&
+                           b.pvBuffer != nullptr) {
                     extra_ptr = static_cast<const std::byte*>(b.pvBuffer);
                     extra_len = static_cast<std::size_t>(b.cbBuffer);
                 }
@@ -586,18 +663,26 @@ struct TlsStream::Impl {
             } else {
                 enc_buf.clear();
             }
+            if (st == SEC_I_RENEGOTIATE) {
+                if (!reneg_budget.try_consume()) {
+                    throw std::runtime_error("tls: renegotiation limit exceeded");
+                }
+                drive_handshake_loop(SEC_I_CONTINUE_NEEDED, true, deadline);
+                query_stream_sizes();
+            }
         }
     }
 };
 
-TlsStream TlsStream::connect(SocketHandle fd, std::string_view server_name, bool, int timeout_ms) {
+TlsStream TlsStream::connect(SocketHandle fd, std::string_view server_name, bool is_ip_host,
+                             int timeout_ms) {
     if (fd == k_invalid_socket || server_name.empty()) {
         throw std::runtime_error("tls: invalid connection parameters");
     }
     auto impl = std::make_unique<Impl>();
     impl->fd = fd;
     const auto deadline = Clock::now() + std::chrono::milliseconds(std::max(0, timeout_ms));
-    impl->handshake(server_name, deadline);
+    impl->handshake(server_name, is_ip_host, deadline);
     TlsStream stream;
     stream.impl_ = std::move(impl);
     return stream;

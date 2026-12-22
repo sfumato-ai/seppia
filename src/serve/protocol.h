@@ -48,6 +48,8 @@ class SseWriter {
 };
 
 const std::string* str_at(const Json& obj, const char* key);
+bool parse_json_object(std::string_view raw, bool allow_empty, bool zdr, Json& out,
+                       std::string& err, int max_depth = 64);
 std::string flatten_text_blocks(const Json& content, const char* param);
 Json make_function_tool(const Json& t, const char* schema_key, const char* param);
 Json make_named_tool_choice(std::string_view name);

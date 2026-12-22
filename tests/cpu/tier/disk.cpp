@@ -1101,6 +1101,89 @@ void test_wave_r2_multi_fingerprint_dir_budget_and_multiprocess_reinspect() {
     }
 }
 
+void test_wave_r4_chunked_restore_cancel_and_eof_checksum_rollback() {
+    test::TempDir tmp("disk_chunked_restore_r4");
+    const auto fp = make_fp(0x44440004ULL);
+    auto store = disk::open(tmp.path(), std::size_t{64} << 20, fp);
+
+    constexpr std::size_t k_blob_bytes = (std::size_t{18} << 20) + 1234u;
+    const auto entry = make_entry({101, 102, 103, 104});
+    std::vector<std::byte> payload(k_blob_bytes);
+    for (std::size_t i = 0; i < k_blob_bytes; ++i) {
+        payload[i] = static_cast<std::byte>((i * 31u + 7u) & 0xFFu);
+    }
+    const auto id = disk::put(*store, entry, payload);
+    SEPPIA_TEST_CHECK(id.has_value());
+
+    std::vector<std::byte> restored(k_blob_bytes);
+    int chunk_count = 0;
+    std::size_t max_chunk = 0;
+    const bool ok_full = store->restore_chunked(
+        *id, k_blob_bytes,
+        [&](std::size_t offset, std::size_t len, const std::byte* data, bool, Stream) -> bool {
+            ++chunk_count;
+            max_chunk = std::max(max_chunk, len);
+            std::memcpy(restored.data() + offset, data, len);
+            return true;
+        },
+        Stream{}, CancelToken{});
+    SEPPIA_TEST_CHECK(ok_full);
+    SEPPIA_TEST_CHECK(chunk_count >= 2);
+    SEPPIA_TEST_CHECK(max_chunk <= (std::size_t{16} << 20));
+    SEPPIA_TEST_CHECK(restored == payload);
+
+    std::atomic<uint8_t> cancel_flag{0};
+    int cancel_chunks = 0;
+    const bool ok_cancelled = store->restore_chunked(
+        *id, k_blob_bytes,
+        [&](std::size_t, std::size_t, const std::byte*, bool, Stream) -> bool {
+            ++cancel_chunks;
+            cancel_flag.store(static_cast<uint8_t>(CancelReason::client_disconnect),
+                              std::memory_order_release);
+            return true;
+        },
+        Stream{}, CancelToken{&cancel_flag});
+    SEPPIA_TEST_CHECK(!ok_cancelled);
+    SEPPIA_TEST_EQ(cancel_chunks, 1);
+    SEPPIA_TEST_EQ(count_kv_files(tmp.path()), std::size_t{1});
+
+    std::vector<std::byte> restored_after_cancel(k_blob_bytes);
+    SEPPIA_TEST_CHECK(store->restore_chunked(
+        *id, k_blob_bytes,
+        [&](std::size_t offset, std::size_t len, const std::byte* data, bool, Stream) -> bool {
+            std::memcpy(restored_after_cancel.data() + offset, data, len);
+            return true;
+        },
+        Stream{}, CancelToken{}));
+    SEPPIA_TEST_CHECK(restored_after_cancel == payload);
+
+    std::filesystem::path kv_path;
+    for (const auto& de : std::filesystem::directory_iterator(tmp.path())) {
+        if (de.path().extension() == ".kv") {
+            kv_path = de.path();
+            break;
+        }
+    }
+    SEPPIA_TEST_CHECK(!kv_path.empty());
+    {
+        std::fstream f(kv_path, std::ios::in | std::ios::out | std::ios::binary);
+        SEPPIA_TEST_CHECK(f.good());
+        f.seekg(-128, std::ios::end);
+        char b = 0;
+        f.read(&b, 1);
+        b = static_cast<char>(b ^ 0x5A);
+        f.seekp(-128, std::ios::end);
+        f.write(&b, 1);
+        f.flush();
+    }
+
+    const bool ok_corrupt = store->restore_chunked(
+        *id, k_blob_bytes,
+        [](std::size_t, std::size_t, const std::byte*, bool, Stream) -> bool { return true; },
+        Stream{}, CancelToken{});
+    SEPPIA_TEST_CHECK(!ok_corrupt);
+}
+
 }
 
 int main() {
@@ -1125,5 +1208,6 @@ int main() {
         test_seam4_enospc_atomic_direct_and_buffered_and_tsan();
         test_layout_v5_rejects_stale_v4_and_preserves_shallow_prefix();
         test_wave_r2_multi_fingerprint_dir_budget_and_multiprocess_reinspect();
+        test_wave_r4_chunked_restore_cancel_and_eof_checksum_rollback();
     });
 }

@@ -11,6 +11,8 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <memory>
 #include <thread>
 #include <vector>
@@ -225,6 +227,95 @@ void test_try_pin_and_try_map_headroom_ssot() {
     SEPPIA_TEST_CHECK(!cuda::try_map(huge).has_value());
 }
 
+void test_l3_to_l2_chunked_promote_cancel_and_eof_checksum_rollback() {
+    test::l0::VramScope vram_guard;
+    test::TempDir tmp("tier_l3_promote_rollback");
+    constexpr std::size_t k_blob_bytes = (std::size_t{18} << 20) + 4096u;
+
+    tier::Settings settings{};
+    settings.host_mode = tier::HostMode::fixed_bytes;
+    settings.host_budget_bytes = std::size_t{40} << 20;
+    settings.disk_dir = tmp.path();
+    settings.disk_budget_bytes = std::size_t{64} << 20;
+    tier::Fingerprint fp{};
+    fp.model_hash = 0x517A0009ULL;
+
+    auto store = tier::make(settings, fp, k_blob_bytes);
+    SEPPIA_TEST_CHECK(store != nullptr);
+
+    cuda::OwnedStream stream = cuda::OwnedStream::create();
+    cuda::DeviceBuffer dev_buf(k_blob_bytes);
+    const auto pat = make_bytes(k_blob_bytes, 0x3C);
+    CUDA_CHECK(cudaMemcpyAsync(dev_buf.data(), pat.data(), k_blob_bytes, cudaMemcpyHostToDevice,
+                               stream.get()));
+    cuda::sync_setup(stream.get());
+
+    const std::array<ConstDeviceSpan, 1> src_spans{
+        ConstDeviceSpan{dev_buf.data(), k_blob_bytes, k_blob_bytes, 1}};
+    const auto id = store->park(make_entry(700), src_spans, stream.get());
+    SEPPIA_TEST_CHECK(id.has_value());
+    cuda::sync_setup(stream.get());
+    SEPPIA_TEST_CHECK(store->flush_to_disk() >= 1);
+    store->clear(tier::TierMask::l2_ram);
+    SEPPIA_TEST_EQ(store->stats().host->slots_used, 0);
+
+    const auto disk_hit = store->find_prefix(std::array<int32_t, 4>{700, 701, 702, 703}, 2);
+    SEPPIA_TEST_CHECK(disk_hit.has_value());
+
+    std::atomic<uint8_t> cancel_flag{0};
+    int chunks_seen = 0;
+    const bool cancelled = store->restore_chunked(
+        disk_hit->id, k_blob_bytes,
+        [&](std::size_t off, std::size_t len, const std::byte* src, bool, Stream s) {
+            ++chunks_seen;
+            CUDA_CHECK(cudaMemcpyAsync(static_cast<std::byte*>(dev_buf.data()) + off, src, len,
+                                       cudaMemcpyHostToDevice, s));
+            cancel_flag.store(static_cast<uint8_t>(CancelReason::client_disconnect),
+                              std::memory_order_release);
+            return true;
+        },
+        stream.get(), CancelToken{&cancel_flag});
+    SEPPIA_TEST_CHECK(!cancelled);
+    SEPPIA_TEST_EQ(chunks_seen, 1);
+    SEPPIA_TEST_EQ(store->stats().host->slots_used, 0);
+
+    std::filesystem::path kv_file;
+    for (const auto& de : std::filesystem::directory_iterator(tmp.path())) {
+        if (de.path().extension() == ".kv") {
+            kv_file = de.path();
+            break;
+        }
+    }
+    SEPPIA_TEST_CHECK(!kv_file.empty());
+    {
+        std::fstream f(kv_file, std::ios::in | std::ios::out | std::ios::binary);
+        SEPPIA_TEST_CHECK(f.good());
+        f.seekg(-256, std::ios::end);
+        char b = 0;
+        f.read(&b, 1);
+        b = static_cast<char>(b ^ 0xA5);
+        f.seekp(-256, std::ios::end);
+        f.write(&b, 1);
+        f.flush();
+    }
+
+    const bool corrupt_ok = store->restore_chunked(
+        disk_hit->id, k_blob_bytes,
+        [&](std::size_t off, std::size_t len, const std::byte* src, bool, Stream s) {
+            CUDA_CHECK(cudaMemcpyAsync(static_cast<std::byte*>(dev_buf.data()) + off, src, len,
+                                       cudaMemcpyHostToDevice, s));
+            return true;
+        },
+        stream.get(), CancelToken{});
+    SEPPIA_TEST_CHECK(!corrupt_ok);
+    SEPPIA_TEST_EQ(store->stats().host->slots_used, 0);
+
+    dev_buf.reset();
+    store.reset();
+    cuda::sync_setup(stream.get());
+    vram_guard.check_clean("l3_to_l2_chunked_promote_rollback");
+}
+
 }  // namespace
 
 int main() {
@@ -233,5 +324,6 @@ int main() {
         test_cross_stream_handoff_and_chunked_rollback();
         test_concurrent_host_ram_restore_vs_park_remove_clear();
         test_try_pin_and_try_map_headroom_ssot();
+        test_l3_to_l2_chunked_promote_cancel_and_eof_checksum_rollback();
     });
 }

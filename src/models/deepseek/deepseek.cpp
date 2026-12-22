@@ -1169,6 +1169,7 @@ SpecStats DeepSeekRuntime::run_spec_decode(
         }
 
         ++stats.rounds;
+        stats.draft_tokens += n_draft;
         drafter.finish_round(accepted, nullptr,
                              reinterpret_cast<const uint16_t*>(state_->taps_dev.data()), pos,
                              stream_.get());

@@ -333,7 +333,7 @@ engine::LoopHostOps make_mock_host_ops(tier::Store& store,
     };
     ops.restore_pages = [&store, transient_restore_fail_budget](
                             uint64_t store_id, std::span<const int32_t> page_ids,
-                            std::optional<models::SlotRef>) -> bool {
+                            std::optional<models::SlotRef>, CancelToken) -> bool {
         if (transient_restore_fail_budget != nullptr) {
             int rem = transient_restore_fail_budget->load(std::memory_order_acquire);
             while (rem > 0) {
@@ -419,8 +419,8 @@ void test_transient_restore_refusal_preserves_parked_entry(AuditReport& rep) {
     auto base_restore = std::move(ops.restore_pages);
     ops.restore_pages = [base_restore = std::move(base_restore), &cancel_after_refusal](
                             uint64_t store_id, std::span<const int32_t> page_ids,
-                            std::optional<models::SlotRef> ref) -> bool {
-        const bool ok = base_restore(store_id, page_ids, ref);
+                            std::optional<models::SlotRef> ref, CancelToken cancel) -> bool {
+        const bool ok = base_restore(store_id, page_ids, ref, cancel);
         if (!ok) cancel_after_refusal.store(uint8_t{1}, std::memory_order_release);
         return ok;
     };

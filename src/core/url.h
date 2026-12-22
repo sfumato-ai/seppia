@@ -1,5 +1,7 @@
 #pragma once
 
+#include "seppia/types.h"
+
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -14,6 +16,7 @@ struct FetchOptions {
     int max_redirects = 3;
     int timeout_ms = 10000;
     bool allow_http = false;
+    CancelToken cancel{};
 };
 
 struct ParsedUrl {
@@ -38,6 +41,9 @@ struct FetchResult {
 namespace detail {
 
 using ResolveFn = std::function<std::vector<std::string>(std::string_view, uint16_t)>;
+
+[[nodiscard]] std::string resolve_redirect_target(const ParsedUrl& base,
+                                                  std::string_view location);
 
 [[nodiscard]] FetchResult fetch_with(std::string_view raw, const FetchOptions& opts,
                                      ResolveFn resolver);

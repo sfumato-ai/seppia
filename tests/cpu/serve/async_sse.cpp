@@ -1,3 +1,4 @@
+#include "core/log.h"
 #include "core/os.h"
 #include "engine/fake.h"
 #include "qwen4_chat_fixture.h"
@@ -19,7 +20,10 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <future>
 #include <mutex>
+#include <set>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -449,6 +453,391 @@ void test_read_timeout_and_non_starving_parse_pool() {
     }
 }
 
+class LatchEngine final : public Engine {
+  public:
+    using GenerateFn = std::function<GenerateStats(
+        const Prompt&, int, const Sampling&, std::span<const int32_t>,
+        const std::function<bool(std::span<const int32_t>)>&, CancelToken)>;
+
+    LatchEngine(std::string id, int slots, GenerateFn fn)
+        : id_(std::move(id)), max_slots_(slots), fn_(std::move(fn)) {}
+
+    std::string_view model_id() const noexcept override { return id_; }
+    int max_ctx_tokens() const noexcept override { return 4096; }
+    int max_batch() const noexcept override { return max_slots_; }
+    int max_batch_slots() const noexcept override { return max_slots_; }
+    bool has_vision() const noexcept override { return false; }
+    LiveStats live_stats() const override {
+        LiveStats st{};
+        st.model_id = id_;
+        st.max_ctx_tokens = 4096;
+        return st;
+    }
+
+    GenerateStats generate(
+        const Prompt& prompt, int max_new_tokens, const Sampling& sampling,
+        std::span<const int32_t> stop_ids,
+        const std::function<bool(std::span<const int32_t>)>& on_tokens, CancelToken cancel,
+        const std::function<void(int, int)>& on_prefill,
+        const std::function<void(std::span<const TokenLogprob>)>&,
+        const std::function<void(int, int)>&) override {
+        if (on_prefill) on_prefill(0, 0);
+        return fn_(prompt, max_new_tokens, sampling, stop_ids, on_tokens, cancel);
+    }
+
+  private:
+    std::string id_;
+    int max_slots_ = 1;
+    GenerateFn fn_;
+};
+
+void test_single_shard_stop_sequence_teardown_latch() {
+    const text::ChatFormat fmt = test::make_qwen4_chat_format();
+    const std::vector<int32_t> toks =
+        fmt.tokenizer().encode("</think>hello STOP_NOW trailing<|im_end|>", true);
+
+    std::promise<void> in_teardown_p;
+    auto in_teardown_f = in_teardown_p.get_future();
+    std::promise<void> release_teardown_p;
+    auto release_teardown_f = release_teardown_p.get_future().share();
+    std::atomic<bool> promised{false};
+
+    LatchEngine eng(
+        "stop-latch", 1,
+        [&](const Prompt& prompt, int, const Sampling&, std::span<const int32_t>,
+            const std::function<bool(std::span<const int32_t>)>& on_tokens,
+            CancelToken) -> GenerateStats {
+            (void)on_tokens(toks);
+            if (!promised.exchange(true, std::memory_order_acq_rel)) {
+                in_teardown_p.set_value();
+            }
+            (void)release_teardown_f.wait_for(std::chrono::seconds(5));
+            GenerateStats st{};
+            st.prompt_tokens = static_cast<int>(prompt.ids.size());
+            st.generated_tokens = static_cast<int>(toks.size());
+            st.finish = FinishReason::stop;
+            return st;
+        });
+
+    serve::ServerOptions opts;
+    opts.model_id = "stop-latch";
+    opts.http.reactor_shards = 1;
+    opts.http.parse_threads = 2;
+    auto router = test::make_single_model_router(eng, fmt, opts);
+    serve::Server server(*router, opts);
+    SEPPIA_TEST_CHECK(server.bind("127.0.0.1", 0));
+    server.start();
+    const int port = server.port();
+
+    std::atomic<int> sse_status{0};
+    std::thread sse_client([&] {
+        httplib::Client cli("127.0.0.1", port);
+        cli.set_read_timeout(5, 0);
+        const Json req = test::chat_req("stop-latch", "hi",
+                                        {{"stream", true}, {"stop", Json::array({"STOP_NOW"})}});
+        const auto r = cli.Post("/v1/chat/completions", req.dump(), "application/json");
+        if (r) sse_status.store(r->status, std::memory_order_release);
+    });
+
+    SEPPIA_TEST_CHECK(in_teardown_f.wait_for(std::chrono::seconds(5)) == std::future_status::ready);
+
+    httplib::Client probe("127.0.0.1", port);
+    probe.set_read_timeout(2, 0);
+    const auto livez = probe.Get("/livez");
+    SEPPIA_TEST_CHECK(livez != nullptr && livez->status == 200);
+
+    release_teardown_p.set_value();
+    sse_client.join();
+    SEPPIA_TEST_EQ(sse_status.load(std::memory_order_acquire), 200);
+    server.stop();
+}
+
+void test_job_session_parse_pool_saturation_and_thread_affinity() {
+    const text::ChatFormat fmt = test::make_qwen4_chat_format();
+    const std::vector<int32_t> ok_toks = fmt.tokenizer().encode("</think>done<|im_end|>", true);
+
+    std::mutex mu;
+    std::condition_variable cv;
+    int held_sync_in_engine = 0;
+    bool release_sync = false;
+    std::set<std::thread::id> worker_tids;
+
+    LatchEngine eng(
+        "sat-model", 6,
+        [&](const Prompt& prompt, int max_new_tokens, const Sampling&, std::span<const int32_t>,
+            const std::function<bool(std::span<const int32_t>)>& on_tokens,
+            CancelToken) -> GenerateStats {
+            {
+                std::lock_guard lk(mu);
+                worker_tids.insert(std::this_thread::get_id());
+            }
+            if (max_new_tokens == 77) {
+                std::unique_lock lk(mu);
+                ++held_sync_in_engine;
+                cv.notify_all();
+                cv.wait_for(lk, std::chrono::seconds(5), [&] { return release_sync; });
+            }
+            (void)on_tokens(ok_toks);
+            GenerateStats st{};
+            st.prompt_tokens = static_cast<int>(prompt.ids.size());
+            st.generated_tokens = static_cast<int>(ok_toks.size());
+            st.finish = FinishReason::stop;
+            return st;
+        });
+
+    std::mutex log_mu;
+    std::vector<std::thread::id> chat_finish_tids;
+    log::set_sink([&](std::string_view word, std::string_view) {
+        if (word == "chat") {
+            std::lock_guard lk(log_mu);
+            chat_finish_tids.push_back(std::this_thread::get_id());
+        }
+    });
+
+    serve::ServerOptions opts;
+    opts.model_id = "sat-model";
+    opts.max_queue = 16;
+    opts.http.reactor_shards = 1;
+    opts.http.parse_threads = 2;
+    auto router = test::make_single_model_router(eng, fmt, opts);
+    serve::Server server(*router, opts);
+    SEPPIA_TEST_CHECK(server.bind("127.0.0.1", 0));
+    server.start();
+    const int port = server.port();
+
+    constexpr int k_sync_latched = 4;
+    std::vector<std::thread> sync_clients;
+    std::atomic<int> sync_ok{0};
+    sync_clients.reserve(k_sync_latched);
+    for (int i = 0; i < k_sync_latched; ++i) {
+        sync_clients.emplace_back([&] {
+            httplib::Client cli("127.0.0.1", port);
+            cli.set_read_timeout(5, 0);
+            const auto r = cli.Post(
+                "/v1/chat/completions",
+                test::chat_req("sat-model", "hold", {{"max_tokens", 77}, {"stream", false}}).dump(),
+                "application/json");
+            if (r && r->status == 200) sync_ok.fetch_add(1, std::memory_order_acq_rel);
+        });
+    }
+
+    {
+        std::unique_lock lk(mu);
+        SEPPIA_TEST_CHECK(cv.wait_for(lk, std::chrono::seconds(5),
+                                      [&] { return held_sync_in_engine == k_sync_latched; }));
+    }
+
+    httplib::Client probe("127.0.0.1", port);
+    probe.set_read_timeout(5, 0);
+    const auto sse_res = probe.Post(
+        "/v1/chat/completions",
+        test::chat_req("sat-model", "fast", {{"max_tokens", 16}, {"stream", true}}).dump(),
+        "application/json");
+    SEPPIA_TEST_CHECK(sse_res != nullptr && sse_res->status == 200);
+
+    const auto ct_res = probe.Post(
+        "/v1/messages/count_tokens",
+        Json{{"model", "sat-model"},
+             {"messages", Json::array({{{"role", "user"}, {"content", "hello"}}})}}
+            .dump(),
+        "application/json");
+    SEPPIA_TEST_CHECK(ct_res != nullptr && ct_res->status == 200);
+
+    {
+        std::lock_guard lk(mu);
+        release_sync = true;
+    }
+    cv.notify_all();
+    for (auto& th : sync_clients) th.join();
+    server.stop();
+    log::set_sink({});
+
+    SEPPIA_TEST_EQ(sync_ok.load(std::memory_order_acquire), k_sync_latched);
+    SEPPIA_TEST_CHECK(!chat_finish_tids.empty());
+    for (const auto& tid : chat_finish_tids) {
+        SEPPIA_TEST_CHECK(worker_tids.find(tid) == worker_tids.end());
+    }
+}
+
+void test_multi_shard_accept_flood_shutdown_zero_fd_leak() {
+#ifdef __linux__
+    auto count_open_fds = []() -> int {
+        int n = 0;
+        std::error_code ec;
+        for (const auto& entry : std::filesystem::directory_iterator("/proc/self/fd", ec)) {
+            (void)entry;
+            ++n;
+        }
+        return n;
+    };
+    const int baseline_fds = count_open_fds();
+#endif
+
+    const text::ChatFormat fmt = test::make_qwen4_chat_format();
+    serve::ServerOptions opts;
+    opts.model_id = "shard-leak";
+    opts.http.reactor_shards = 2;
+    opts.http.parse_threads = 2;
+    opts.http.max_connections = 256;
+    FakeEngine eng(test::make_reply_cfg("shard-leak", fmt, "</think>ok<|im_end|>"));
+    auto router = test::make_single_model_router(eng, fmt, opts);
+    serve::Server server(*router, opts);
+    SEPPIA_TEST_CHECK(server.bind("127.0.0.1", 0));
+    server.start();
+    const int port = server.port();
+
+    std::vector<test::SocketGuard> conns;
+    conns.reserve(64);
+    for (int i = 0; i < 64; ++i) {
+        const socket_t fd = test::connect_raw(port);
+        if (fd != INVALID_SOCKET) conns.emplace_back(fd);
+    }
+    server.stop();
+    conns.clear();
+    router->close();
+
+#ifdef __linux__
+    const int after_fds = count_open_fds();
+    SEPPIA_TEST_CHECK(after_fds <= baseline_fds + 2);
+#endif
+}
+
+void test_sse_rst_holds_lease_until_worker_exits_and_swap_pool_drain() {
+    const text::ChatFormat fmt = test::make_qwen4_chat_format();
+    const std::vector<int32_t> first_toks = fmt.tokenizer().encode("</think>hi ", true);
+
+    {
+        std::promise<void> saw_cancel_p;
+        auto saw_cancel_f = saw_cancel_p.get_future();
+        std::promise<void> release_worker_p;
+        auto release_worker_f = release_worker_p.get_future().share();
+        std::atomic<bool> worker_exited{false};
+        std::atomic<bool> promised{false};
+
+        LatchEngine eng(
+            "rst-lease", 1,
+            [&](const Prompt& prompt, int, const Sampling&, std::span<const int32_t>,
+                const std::function<bool(std::span<const int32_t>)>& on_tokens,
+                CancelToken cancel) -> GenerateStats {
+                (void)on_tokens(first_toks);
+                const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+                while (!cancel.is_requested() && std::chrono::steady_clock::now() < deadline) {
+                    std::this_thread::yield();
+                }
+                if (!promised.exchange(true, std::memory_order_acq_rel)) {
+                    saw_cancel_p.set_value();
+                }
+                (void)release_worker_f.wait_for(std::chrono::seconds(5));
+                worker_exited.store(true, std::memory_order_release);
+                GenerateStats st{};
+                st.prompt_tokens = static_cast<int>(prompt.ids.size());
+                st.finish = FinishReason::cancelled;
+                return st;
+            });
+
+        serve::ServerOptions opts;
+        opts.model_id = "rst-lease";
+        opts.http.reactor_shards = 1;
+        auto router = test::make_single_model_router(eng, fmt, opts);
+        serve::Server server(*router, opts);
+        SEPPIA_TEST_CHECK(server.bind("127.0.0.1", 0));
+        server.start();
+        const int port = server.port();
+
+        const std::string body =
+            test::chat_req("rst-lease", "hi", {{"stream", true}, {"max_tokens", 128}}).dump();
+        const std::string req =
+            "POST /v1/chat/completions HTTP/1.1\r\n"
+            "Host: 127.0.0.1\r\n"
+            "Content-Type: application/json\r\n"
+            "Content-Length: " +
+            std::to_string(body.size()) + "\r\nConnection: close\r\n\r\n" + body;
+        {
+            test::SocketGuard sock(test::connect_raw(port));
+            test::send_all(sock.fd, req);
+            std::string buf;
+            char tmp[512];
+            while (buf.find("data: ") == std::string::npos) {
+                const auto n = ::recv(sock.fd, tmp, static_cast<int>(sizeof(tmp)), 0);
+                if (n <= 0) break;
+                buf.append(tmp, static_cast<std::size_t>(n));
+            }
+        }
+
+        SEPPIA_TEST_CHECK(saw_cancel_f.wait_for(std::chrono::seconds(5)) ==
+                          std::future_status::ready);
+
+        std::atomic<bool> drain_done{false};
+        std::atomic<bool> drained_before_exit{false};
+        std::thread drainer([&] {
+            (void)server.begin_drain(5.0);
+            if (!worker_exited.load(std::memory_order_acquire)) {
+                drained_before_exit.store(true, std::memory_order_release);
+            }
+            drain_done.store(true, std::memory_order_release);
+        });
+
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        SEPPIA_TEST_CHECK(!drain_done.load(std::memory_order_acquire));
+
+        release_worker_p.set_value();
+        drainer.join();
+        SEPPIA_TEST_CHECK(drain_done.load(std::memory_order_acquire));
+        SEPPIA_TEST_CHECK(!drained_before_exit.load(std::memory_order_acquire));
+        server.stop();
+    }
+
+    {
+        std::promise<void> in_factory_p;
+        auto in_factory_f = in_factory_p.get_future();
+        std::promise<void> release_factory_p;
+        auto release_factory_f = release_factory_p.get_future().share();
+        std::atomic<bool> promised{false};
+
+        serve::ModelSpec spec;
+        spec.id = "lazy-drain";
+        spec.device_indices = {0};
+        spec.max_model_len = 4096;
+        serve::RouterOptions ropts;
+        ropts.max_loaded_models = 1;
+        ropts.queue_timeout_s = 5.0;
+
+        serve::ModelRouter router({spec}, ropts, [&](const serve::ModelSpec& s) {
+            if (!promised.exchange(true, std::memory_order_acq_rel)) {
+                in_factory_p.set_value();
+            }
+            (void)release_factory_f.wait_for(std::chrono::seconds(5));
+            return serve::LoadedModel{
+                std::make_unique<FakeEngine>(
+                    test::make_reply_cfg(s.id, fmt, "</think>ok<|im_end|>")),
+                fmt};
+        });
+
+        serve::ServerOptions opts;
+        opts.http.parse_threads = 2;
+        serve::Server server(router, opts);
+        SEPPIA_TEST_CHECK(server.bind("127.0.0.1", 0));
+        server.start();
+        const int port = server.port();
+
+        std::thread lazy_client([&] {
+            httplib::Client cli("127.0.0.1", port);
+            cli.set_read_timeout(5, 0);
+            (void)cli.Post("/v1/chat/completions", test::chat_req("lazy-drain", "hi").dump(),
+                           "application/json");
+        });
+
+        SEPPIA_TEST_CHECK(in_factory_f.wait_for(std::chrono::seconds(5)) ==
+                          std::future_status::ready);
+
+        std::thread drainer([&] { (void)server.begin_drain(5.0); });
+        release_factory_p.set_value();
+        drainer.join();
+        lazy_client.join();
+        server.stop();
+    }
+}
+
 int run_bench_server(int port, double token_delay_ms, int max_queue, int max_conns) {
     const text::ChatFormat fmt = test::make_qwen4_chat_format();
     FakeConfig cfg;
@@ -513,5 +902,9 @@ int main(int argc, char** argv) {
         test_128_concurrent_sse_streams_and_fast_cancel();
         test_rfc9112_smuggling_pipelining_and_limits();
         test_read_timeout_and_non_starving_parse_pool();
+        test_single_shard_stop_sequence_teardown_latch();
+        test_job_session_parse_pool_saturation_and_thread_affinity();
+        test_multi_shard_accept_flood_shutdown_zero_fd_leak();
+        test_sse_rst_holds_lease_until_worker_exits_and_swap_pool_drain();
     });
 }

@@ -258,6 +258,7 @@ struct GenerateStats {
     double ttft_s = 0.0;
     double queue_wait_s = 0.0;
     int spec_rounds = 0;
+    int spec_draft_tokens = 0;
     int spec_accepted_tokens = 0;
     ReuseMode reuse = ReuseMode::none;
     tier::Location reuse_location = tier::Location::host_ram;
@@ -463,6 +464,7 @@ class Engine {
     virtual std::size_t flush_kv_to_disk() { return 0; }
     virtual int max_batch() const noexcept { return 1; }
     virtual bool set_max_batch_limit(int max_batch) noexcept { return max_batch == 1; }
+    virtual bool is_healthy() const noexcept { return true; }
     virtual LiveStats live_stats() const = 0;
 
     virtual GenerateStats generate(

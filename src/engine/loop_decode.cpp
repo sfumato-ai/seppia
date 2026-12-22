@@ -329,6 +329,7 @@ bool Loop::step_solo_spec(ActiveReq& active_req) {
         active_req.req->prompt_ids, &hook);
 
     active_req.req->stats.spec_rounds += spec_stats.rounds;
+    active_req.req->stats.spec_draft_tokens += spec_stats.draft_tokens;
     active_req.req->stats.spec_accepted_tokens += spec_stats.accepted_tokens;
     active_req.req->stats.generated_tokens = static_cast<int>(active_req.req->committed_gen.size());
     active_req.kv_synced_tokens = std::max(0, active_req.seq_tokens - 1);
@@ -960,6 +961,7 @@ void Loop::commit_batch_results(std::span<const std::size_t> decode_indices,
                                            : spec_gate_.slot(active_req.slot_id, active_req.req->id);
         if (used_spec && slot_inputs[didx].draft_tokens > 0) {
             ++active_req.req->stats.spec_rounds;
+            active_req.req->stats.spec_draft_tokens += slot_inputs[didx].draft_tokens;
             const int effective_accepted =
                 emit.grammar_rejected ? committed_tokens : accepted_tokens;
             const int accepted_drafts = std::max(0, effective_accepted - 1);

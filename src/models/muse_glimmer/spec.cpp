@@ -790,6 +790,7 @@ SpecStats Runtime::run_spec_decode(const float* first_logits_dev, int start_pos,
 
         if (k_draft > 0) {
             ++stats.rounds;
+            stats.draft_tokens += k_draft;
             stats.accepted_tokens += keep_acc;
         }
         stats.generated_tokens += kept;

@@ -515,6 +515,10 @@ class LiveEngine final : public Engine {
             park_read_done_ev_.wait(runtime_->stream());
             park_read_pending_ = false;
         };
+        host_ops.is_device_fatal = [dev = device_index_]() -> bool {
+            cuda::NothrowDeviceGuard dev_guard(dev);
+            return cuda::is_fatal_error(cudaPeekAtLastError());
+        };
         host_ops.query_vram_bytes = [dev = device_index_]() -> std::pair<std::size_t, std::size_t> {
             cuda::NothrowDeviceGuard dev_guard(dev);
             std::size_t f = 0;
@@ -640,8 +644,9 @@ class LiveEngine final : public Engine {
         };
         host_ops.restore_pages = [this, ensure_park_bounce, ensure_park_pinned_stage](
                                      uint64_t store_id, std::span<const int32_t> page_ids,
-                                     std::optional<models::SlotRef> state_slot) -> bool {
-            if (!store_ || !runtime_) return false;
+                                     std::optional<models::SlotRef> state_slot,
+                                     CancelToken cancel) -> bool {
+            if (!store_ || !runtime_ || cancel.is_requested()) return false;
             runtime_->prepare_page_transfer(runtime_->stream(), state_slot);
             cuda::PackPlan plan;
             if (!runtime_->describe_page_segments(page_ids, state_slot, plan) ||
@@ -654,6 +659,7 @@ class LiveEngine final : public Engine {
                 store_id, plan.total_bytes,
                 [&](std::size_t offset_bytes, std::size_t chunk_bytes, const std::byte* host_src,
                     bool host_is_pinned, Stream stream) {
+                    if (cancel.is_requested()) return false;
                     const std::size_t chunk_cap_bytes = ensure_park_bounce(chunk_bytes);
                     if (chunk_cap_bytes == 0) return false;
                     std::byte* const stage_ptr =
@@ -665,6 +671,7 @@ class LiveEngine final : public Engine {
                     std::vector<cuda::DmaCopy> dma_ops;
                     dma_ops.reserve(std::min<std::size_t>(plan.segments.size(), 256u));
                     for (std::size_t copied = 0; copied < chunk_bytes;) {
+                        if (cancel.is_requested()) return false;
                         const std::size_t take_bytes =
                             std::min(chunk_cap_bytes, chunk_bytes - copied);
                         if (host_is_pinned) {
@@ -685,13 +692,12 @@ class LiveEngine final : public Engine {
                         if (!host_is_pinned) cuda::sync_setup(stream);
                         copied += take_bytes;
                     }
-                    return true;
+                    return !cancel.is_requested();
                 },
-                aux_park_stream_.get());
+                aux_park_stream_.get(), cancel);
             if (!restored) {
                 if (aux_submitted) {
-                    park_read_done_ev_.record(aux_park_stream_.get());
-                    park_read_done_ev_.wait(runtime_->stream());
+                    cuda::drain_teardown(aux_park_stream_.get());
                     park_read_pending_ = false;
                 }
                 return false;
@@ -803,6 +809,13 @@ class LiveEngine final : public Engine {
         return runtime_ ? runtime_->batch_spec().max_slots : 1;
     }
     int max_batch() const noexcept override { return max_batch_slots(); }
+    bool set_max_batch_limit(int max_batch) noexcept override {
+        return loop_ ? loop_->set_max_active_slots(max_batch) : (max_batch == 1);
+    }
+    bool is_healthy() const noexcept override {
+        return !fatal_device_error_.load(std::memory_order_acquire) &&
+               (!loop_ || loop_->is_healthy());
+    }
     image::GridSpec vision_grid() const noexcept override { return runtime_->vision_grid(); }
     bool supports_sliced_vision() const noexcept override {
         return runtime_ && runtime_->supports_sliced_vision();
@@ -968,9 +981,14 @@ class LiveEngine final : public Engine {
             engine_perf_.wide_suffix.replays.load(std::memory_order_relaxed);
         const int batch_tree_replays_before =
             engine_perf_.batch_tree.replays.load(std::memory_order_relaxed);
-        GenerateStats stats =
-            loop_->generate(prompt, max_new_tokens, sampling, stop_ids, on_tokens, cancel,
-                            on_prefill, on_token_logprobs, on_prefill_progress);
+        GenerateStats stats{};
+        try {
+            stats = loop_->generate(prompt, max_new_tokens, sampling, stop_ids, on_tokens, cancel,
+                                    on_prefill, on_token_logprobs, on_prefill_progress);
+        } catch (const DeviceError& e) {
+            if (e.is_fatal()) fatal_device_error_.store(true, std::memory_order_release);
+            throw;
+        }
         if (!perf_scope.decode_seen &&
             engine_perf_.decode_graph.seen.load(std::memory_order_acquire)) {
             const int dec_replays_after =
@@ -1130,6 +1148,7 @@ class LiveEngine final : public Engine {
     mutable std::mutex stats_mu_;
     LiveStats cached_stats_{};
     bool parked_ = false;
+    std::atomic<bool> fatal_device_error_{false};
 
     std::unique_ptr<engine::Loop> loop_;
 };

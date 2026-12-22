@@ -9,6 +9,7 @@
 #include <cstring>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -124,6 +125,9 @@ SocketHandle listen_tcp(std::string_view host, int port, int backlog, int& bound
         return k_invalid_socket;
     }
 #endif
+    if (host.size() >= 2 && host.front() == '[' && host.back() == ']') {
+        host = host.substr(1, host.size() - 2);
+    }
     const std::string host_str(host);
     const std::string port_str = std::to_string(port);
     addrinfo hints{};
@@ -356,6 +360,52 @@ int recommended_reactor_shards() noexcept {
     if (cores <= 12) return 2;
     return 4;
 }
+
+std::string format_http_host_port(std::string_view host, int port) {
+    if (host.size() >= 2 && host.front() == '[' && host.back() == ']') {
+        host = host.substr(1, host.size() - 2);
+    }
+    const bool is_v6 = host.find(':') != std::string_view::npos;
+    std::string out;
+    out.reserve(host.size() + 10);
+    if (is_v6) out.push_back('[');
+    out.append(host);
+    if (is_v6) out.push_back(']');
+    out.push_back(':');
+    out.append(std::to_string(port));
+    return out;
+}
+
+namespace detail {
+
+bool verify_loopback_peer_match(SocketHandle reader, SocketHandle writer) noexcept {
+    if (reader == k_invalid_socket || writer == k_invalid_socket) return false;
+    sockaddr_storage peer{};
+    socklen_t peer_len = sizeof(peer);
+    sockaddr_storage local{};
+    socklen_t local_len = sizeof(local);
+    if (::getpeername(to_native(reader), reinterpret_cast<sockaddr*>(&peer), &peer_len) != 0) {
+        return false;
+    }
+    if (::getsockname(to_native(writer), reinterpret_cast<sockaddr*>(&local), &local_len) != 0) {
+        return false;
+    }
+    if (peer.ss_family != local.ss_family) return false;
+    if (peer.ss_family == AF_INET) {
+        const auto* p4 = reinterpret_cast<const sockaddr_in*>(&peer);
+        const auto* l4 = reinterpret_cast<const sockaddr_in*>(&local);
+        return p4->sin_port == l4->sin_port && p4->sin_addr.s_addr == l4->sin_addr.s_addr;
+    }
+    if (peer.ss_family == AF_INET6) {
+        const auto* p6 = reinterpret_cast<const sockaddr_in6*>(&peer);
+        const auto* l6 = reinterpret_cast<const sockaddr_in6*>(&local);
+        return p6->sin6_port == l6->sin6_port &&
+               std::memcmp(&p6->sin6_addr, &l6->sin6_addr, sizeof(in6_addr)) == 0;
+    }
+    return false;
+}
+
+}  // namespace detail
 
 std::optional<ResolvedAddr> parse_ip_literal(std::string_view text) noexcept {
     if (text.empty() || text.size() > 64) return std::nullopt;
@@ -664,11 +714,15 @@ struct NetReactor::Impl {
             };
         }
         if (saw_wake) {
-            // Drain eventfd before releasing wake_pending fence to avoid lost wakeups.
+            wake_pending.store(false, std::memory_order_seq_cst);
             uint64_t val = 0;
             while (::read(efd, &val, sizeof(val)) == sizeof(val)) {
             }
-            wake_pending.store(false, std::memory_order_seq_cst);
+            if (wake_pending.load(std::memory_order_seq_cst)) {
+                const uint64_t one = 1;
+                const ssize_t r = ::write(efd, &one, sizeof(one));
+                (void)r;
+            }
         }
         return written;
     }
@@ -804,13 +858,15 @@ struct NetReactor::Impl {
     SocketHandle wake_read = k_invalid_socket;
     SocketHandle wake_write = k_invalid_socket;
     std::atomic<bool> wake_pending{false};
+    std::mutex wake_mu;
+    bool wake_broken = false;
     std::vector<Entry> entries;
     std::vector<WSAPOLLFD> pfds;
 
     Impl() {
         ensure_wsa();
         int port = 0;
-        const SocketHandle listener = listen_tcp("127.0.0.1", 0, 1, port);
+        const SocketHandle listener = listen_tcp("127.0.0.1", 0, 4, port);
         if (listener == k_invalid_socket || port <= 0) {
             throw std::runtime_error("os::NetReactor: win32 wakeup listener failed");
         }
@@ -828,10 +884,24 @@ struct NetReactor::Impl {
             close_socket(listener);
             throw std::runtime_error("os::NetReactor: win32 wakeup connect failed");
         }
+        const SocketHandle writer_handle = from_native(writer);
         SocketHandle reader = k_invalid_socket;
-        for (int tries = 0; tries < 64 && reader == k_invalid_socket; ++tries) {
-            reader = accept_nonblock(listener);
-            if (reader == k_invalid_socket) std::this_thread::yield();
+        const auto accept_deadline =
+            std::chrono::steady_clock::now() + std::chrono::milliseconds(1000);
+        for (int tries = 0; tries < 16 && reader == k_invalid_socket; ++tries) {
+            const auto now = std::chrono::steady_clock::now();
+            if (now >= accept_deadline) break;
+            const int rem_ms = static_cast<int>(
+                std::chrono::duration_cast<std::chrono::milliseconds>(accept_deadline - now)
+                    .count());
+            if (!wait_socket(listener, true, false, std::max(1, rem_ms))) break;
+            const SocketHandle cand = accept_nonblock(listener);
+            if (cand == k_invalid_socket) continue;
+            if (detail::verify_loopback_peer_match(cand, writer_handle)) {
+                reader = cand;
+                break;
+            }
+            close_socket(cand);
         }
         close_socket(listener);
         if (reader == k_invalid_socket) {
@@ -839,15 +909,18 @@ struct NetReactor::Impl {
             throw std::runtime_error("os::NetReactor: win32 wakeup accept failed");
         }
         wake_read = reader;
-        wake_write = from_native(writer);
+        wake_write = writer_handle;
         (void)set_nonblocking(wake_write);
         set_tcp_options(wake_read);
         set_tcp_options(wake_write);
     }
 
     ~Impl() noexcept {
+        std::lock_guard lk(wake_mu);
         close_socket(wake_read);
         close_socket(wake_write);
+        wake_read = k_invalid_socket;
+        wake_write = k_invalid_socket;
     }
 
     bool add(SocketHandle fd, uint64_t tag, NetEventMask mask) {
@@ -880,11 +953,14 @@ struct NetReactor::Impl {
 
     int wait(std::span<NetEvent> out, int timeout_ms) {
         pfds.clear();
-        pfds.reserve(entries.size() + 1);
-        WSAPOLLFD w{};
-        w.fd = to_native(wake_read);
-        w.events = POLLRDNORM;
-        pfds.push_back(w);
+        const bool poll_wake = !wake_broken && wake_read != k_invalid_socket;
+        pfds.reserve(entries.size() + (poll_wake ? 1u : 0u));
+        if (poll_wake) {
+            WSAPOLLFD w{};
+            w.fd = to_native(wake_read);
+            w.events = POLLRDNORM;
+            pfds.push_back(w);
+        }
         for (const Entry& e : entries) {
             WSAPOLLFD p{};
             p.fd = to_native(e.fd);
@@ -892,19 +968,33 @@ struct NetReactor::Impl {
             if (has_mask(e.mask, NetEventMask::writable)) p.events |= POLLWRNORM;
             pfds.push_back(p);
         }
+        if (pfds.empty()) return 0;
         const int n = ::WSAPoll(pfds.data(), static_cast<ULONG>(pfds.size()), timeout_ms);
         if (n <= 0) return n < 0 ? -1 : 0;
-        if (pfds[0].revents != 0) {
+        const std::size_t entry_base = poll_wake ? 1u : 0u;
+        if (poll_wake && pfds[0].revents != 0) {
+            if ((pfds[0].revents & (POLLERR | POLLHUP | POLLNVAL)) != 0) {
+                wake_broken = true;
+                return -1;
+            }
+            wake_pending.store(false, std::memory_order_seq_cst);
             std::byte buf[64];
             bool wb = false;
             while (recv_nonblock(wake_read, buf, wb) > 0) {
             }
-            wake_pending.store(false, std::memory_order_seq_cst);
+            if (wake_pending.load(std::memory_order_seq_cst)) {
+                std::lock_guard lk(wake_mu);
+                if (wake_write != k_invalid_socket) {
+                    const std::byte b{1};
+                    bool swb = false;
+                    (void)send_nonblock(wake_write, std::span<const std::byte>(&b, 1), swb);
+                }
+            }
         }
         int written = 0;
         for (std::size_t i = 0; i < entries.size() && static_cast<std::size_t>(written) < out.size();
              ++i) {
-            const SHORT rev = pfds[i + 1].revents;
+            const SHORT rev = pfds[i + entry_base].revents;
             if (rev == 0) continue;
             NetEventMask m = NetEventMask::none;
             if (rev & (POLLRDNORM | POLLIN)) m = m | NetEventMask::readable;
@@ -917,8 +1007,9 @@ struct NetReactor::Impl {
     }
 
     void wake() noexcept {
-        if (wake_write == k_invalid_socket) return;
         if (!wake_pending.exchange(true, std::memory_order_seq_cst)) {
+            std::lock_guard lk(wake_mu);
+            if (wake_write == k_invalid_socket) return;
             const std::byte b{1};
             bool wb = false;
             (void)send_nonblock(wake_write, std::span<const std::byte>(&b, 1), wb);
@@ -997,10 +1088,15 @@ struct NetReactor::Impl {
         }
         if (n <= 0) return n < 0 ? -1 : 0;
         if (pfds[0].revents != 0) {
+            wake_pending.store(false, std::memory_order_seq_cst);
             char buf[64];
             while (::read(pipe_fd[0], buf, sizeof(buf)) > 0) {
             }
-            wake_pending.store(false, std::memory_order_seq_cst);
+            if (wake_pending.load(std::memory_order_seq_cst)) {
+                const char b = 1;
+                const ssize_t r = ::write(pipe_fd[1], &b, 1);
+                (void)r;
+            }
         }
         int written = 0;
         for (std::size_t i = 0; i < entries.size() && static_cast<std::size_t>(written) < out.size();

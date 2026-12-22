@@ -34,6 +34,7 @@ struct LoopHostOps {
     std::function<void()> on_worker_stop;
     std::function<void()> drain_stream;
     std::function<void()> fence_park_reads;
+    std::function<bool()> is_device_fatal;
     std::function<std::pair<std::size_t, std::size_t>()> query_vram_bytes;
     std::function<bool(const tier::Entry& entry, std::span<const int32_t> page_ids,
                        std::optional<models::SlotRef> state_slot, uint64_t protected_id,
@@ -44,7 +45,7 @@ struct LoopHostOps {
                        std::vector<std::byte>& out_blob)>
         snapshot_pages_to_bytes;
     std::function<bool(uint64_t store_id, std::span<const int32_t> page_ids,
-                       std::optional<models::SlotRef> state_slot)>
+                       std::optional<models::SlotRef> state_slot, CancelToken cancel)>
         restore_pages;
 };
 
@@ -102,6 +103,13 @@ class Loop {
 
     void clear_caches(tier::TierMask mask = tier::TierMask::all);
     std::size_t force_park_to_disk();
+    bool set_max_active_slots(int max_slots) noexcept;
+    int max_active_slots() const noexcept {
+        return max_active_slots_.load(std::memory_order_acquire);
+    }
+    bool is_healthy() const noexcept {
+        return !fatal_device_error_.load(std::memory_order_acquire);
+    }
 
     LoopStats stats() const;
     const KvPool& kv_pool() const noexcept { return kv_pool_; }
@@ -319,6 +327,8 @@ class Loop {
     void clear_live_decode() noexcept;
     void refresh_elastic_cache_gauges() noexcept;
     void worker_main() noexcept;
+    void handle_worker_exception(std::exception_ptr ep, bool known_fatal) noexcept;
+    bool check_device_fatal_noexcept() const noexcept;
     void worker_tick();
     void handle_control_cmds();
     void try_admit_waiting();
@@ -448,6 +458,8 @@ class Loop {
 
     std::atomic<int> waiting_count_{0};
     std::atomic<int> active_request_count_{0};
+    std::atomic<int> max_active_slots_{1};
+    std::atomic<bool> fatal_device_error_{false};
     std::atomic<int> used_ctx_tokens_{0};
     std::atomic<int> moe_cache_live_slots_{0};
     std::atomic<int> moe_cache_max_slots_{0};

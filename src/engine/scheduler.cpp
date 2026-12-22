@@ -71,6 +71,20 @@ void Job::set_wake_callback(std::function<void()> cb) {
     if (should_fire && fire_cb) fire_cb();
 }
 
+void Job::set_completion_sentinel(std::shared_ptr<void> sentinel) {
+    std::lock_guard lock(mu_);
+    completion_sentinel_ = std::move(sentinel);
+}
+
+void Job::release_completion_sentinel() noexcept {
+    std::shared_ptr<void> local;
+    {
+        std::lock_guard lock(mu_);
+        local = std::move(completion_sentinel_);
+    }
+    local.reset();
+}
+
 std::optional<Clock::time_point> Job::started_at() const {
     std::lock_guard lock(mu_);
     return started_at_;
@@ -298,7 +312,10 @@ void Scheduler::withdraw(const std::shared_ptr<Job>& job, CancelReason reason) {
             removed = true;
         }
     }
-    if (removed) job->finish();
+    if (removed) {
+        job->finish();
+        job->release_completion_sentinel();
+    }
 }
 
 bool Scheduler::cancel_by_id(std::string_view id, CancelReason reason) {
@@ -340,6 +357,7 @@ bool Scheduler::cancel_by_id(std::string_view id, CancelReason reason) {
         removed_queued->cancel(reason);
         removed_queued->fail("request cancelled by admin");
         removed_queued->finish();
+        removed_queued->release_completion_sentinel();
         return true;
     }
     return false;
@@ -393,6 +411,7 @@ void Scheduler::close() {
         job->cancel(CancelReason::shutdown);
         job->fail("server shutting down");
         job->finish();
+        job->release_completion_sentinel();
     }
     cv_.notify_all();
     for (std::thread& w : workers_) {
@@ -428,6 +447,7 @@ void Scheduler::worker_loop() {
                 auto it = std::find(active_.begin(), active_.end(), job);
                 if (it != active_.end()) active_.erase(it);
             }
+            job->release_completion_sentinel();
         }
     } catch (const std::exception& e) {
         log::error(std::string("scheduler fatal worker error: ") + e.what());

@@ -286,4 +286,6 @@ inline std::size_t bytes(std::string_view key, std::string_view value) {
 
 inline std::size_t bytes(std::string_view value) { return bytes("bytes", value); }
 
+[[nodiscard]] bool check_json_depth(std::string_view raw, int max_depth = 64) noexcept;
+
 }  // namespace seppia::parse
