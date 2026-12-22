@@ -168,18 +168,6 @@ class HostRam final : public Store {
             }
             return std::nullopt;
         }
-        struct SlabSlotGuard {
-            Slab& slab;
-            uint64_t slot_id = 0;
-            Stream stream = nullptr;
-            bool dma_started = false;
-            ~SlabSlotGuard() noexcept {
-                if (slot_id != 0) {
-                    if (dma_started) cuda::drain_teardown(stream);
-                    (void)slab.free(slot_id);
-                }
-            }
-        };
         SlabSlotGuard guard{slab_, alloc->id, stream, false};
         if (total_bytes > 0) {
             guard.dma_started = true;
@@ -210,18 +198,6 @@ class HostRam final : public Store {
             auto alloc = slab_.alloc(promoted, total_bytes, &evicted, 0);
             drain_and_spill_locked(evicted, disk_id);
             if (alloc) {
-                struct SlabSlotGuard {
-                    Slab& slab;
-                    uint64_t slot_id = 0;
-                    Stream stream = nullptr;
-                    bool dma_started = false;
-                    ~SlabSlotGuard() noexcept {
-                        if (slot_id != 0) {
-                            if (dma_started) cuda::drain_teardown(stream);
-                            (void)slab.free(slot_id);
-                        }
-                    }
-                };
                 SlabSlotGuard guard{slab_, alloc->id, stream, false};
                 const std::span<std::byte> slot_buf(pinned_.data() + alloc->offset_bytes,
                                                     total_bytes);
@@ -255,7 +231,7 @@ class HostRam final : public Store {
         lock.unlock();
 
         struct UnlockPinGuard {
-            std::mutex& mu;
+            std::unique_lock<std::mutex>& lock;
             std::condition_variable& cv;
             SlabPinGuard& pin;
             Stream stream;
@@ -263,13 +239,14 @@ class HostRam final : public Store {
             bool dma_started = false;
             ~UnlockPinGuard() noexcept {
                 if (!committed) {
+                    if (lock.owns_lock()) lock.unlock();
                     if (dma_started) cuda::drain_teardown(stream);
-                    std::lock_guard lk(mu);
+                    lock.lock();
                     pin.reset();
                     cv.notify_all();
                 }
             }
-        } unpin_guard{mu_, pin_cv_, pin_guard, stream, false, false};
+        } unpin_guard{lock, pin_cv_, pin_guard, stream, false, false};
 
         if (cancel.is_requested()) return false;
         if (total_bytes > 0) {
@@ -374,6 +351,19 @@ class HostRam final : public Store {
     }
 
   private:
+    struct SlabSlotGuard {
+        Slab& slab;
+        uint64_t slot_id = 0;
+        Stream stream = nullptr;
+        bool dma_started = false;
+        ~SlabSlotGuard() noexcept {
+            if (slot_id != 0) {
+                if (dma_started) cuda::drain_teardown(stream);
+                (void)slab.free(slot_id);
+            }
+        }
+    };
+
     void record_event_locked(uint64_t id, Stream stream) {
         auto& evs = events_[id];
         std::erase_if(evs, [](const cuda::Event& ev) noexcept {

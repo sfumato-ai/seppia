@@ -1280,7 +1280,9 @@ void test_repack_cache_dir_skips_readonly_and_honors_qcache_off() {
                                    fs::perms::others_write,
                     fs::perm_options::remove);
 
-    if (os::open_file_write(ro_qcache / ".probe") == nullptr) {
+    if (std::FILE* probe = os::open_file_write(ro_qcache / ".probe"); probe != nullptr) {
+        (void)std::fclose(probe);
+    } else {
         const fs::path chosen = nc::choose_repack_cache_dir(dummy_model, ro_qcache, 4096);
         SEPPIA_TEST_EQ(fs::weakly_canonical(chosen), fs::weakly_canonical(rw_model));
 

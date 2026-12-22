@@ -21,6 +21,7 @@ namespace {
 constexpr double k_mixed_decode_to_prefill_ratio = 1.0;
 constexpr double k_max_decode_credit_ms = 250.0;
 constexpr double k_min_credit_eps_ms = 1e-6;
+constexpr std::size_t k_max_sync_park_branches = 8;
 
 struct CheckpointSave {
     KvPool& pool;
@@ -303,7 +304,6 @@ void Loop::fence_park_slot(models::SlotRef dst_slot) noexcept {
 
 int Loop::sync_shrink_kv_pages(int desired_pages, bool park_before_evict, uint64_t protected_id,
                                bool force_evict_unparked) {
-    constexpr std::size_t k_max_sync_park_branches = 8;
     const int floor_pages = std::max(desired_pages, init_mapped_pages_);
     if (park_before_evict && !force_evict_unparked) {
         const auto unparked = kv_pool_.recent_unparked_branches(
@@ -425,10 +425,9 @@ void Loop::maybe_reclaim_idle_vmm(bool force_now) {
             return;
         }
     }
-    constexpr std::size_t k_max_idle_park_branches = 8;
-    if (kv_pool_.recent_unparked_branches(cfg_.min_park_tokens, k_max_idle_park_branches + 1,
+    if (kv_pool_.recent_unparked_branches(cfg_.min_park_tokens, k_max_sync_park_branches + 1,
                                           init_mapped_pages_)
-            .size() > k_max_idle_park_branches ||
+            .size() > k_max_sync_park_branches ||
         !park_cached_branches_above(init_mapped_pages_)) {
         idle_reclaim_blocked_ = true;
         has_idle_since_ = false;
@@ -555,12 +554,9 @@ struct GrowPageTargets {
     int pref_target = 0;
 };
 
-GrowPageTargets grow_target_pages(const KvPoolStats& ks, int need_pages, int grow_step_pages,
-                                  int min_floor_target = 0) noexcept {
-    const int evictable_cached =
-        std::max(0, ks.cached_unpinned_pages - ks.active_pinned_checkpoint_pages);
-    const int avail = std::max(0, ks.free_pages + evictable_cached);
-    const int deficit = std::max(0, need_pages - avail);
+GrowPageTargets grow_target_pages(const KvPoolStats& ks, int need_pages, int avail_pages,
+                                  int grow_step_pages, int min_floor_target = 0) noexcept {
+    const int deficit = std::max(0, need_pages - std::max(0, avail_pages));
     const int min_add = (min_floor_target > 0) ? deficit : std::max(1, deficit);
     const int min_target =
         std::min(ks.reserved_max_pages, std::max(min_floor_target, ks.mapped_pages + min_add));
@@ -571,24 +567,14 @@ GrowPageTargets grow_target_pages(const KvPoolStats& ks, int need_pages, int gro
 
 }  // namespace
 
-KvEvictPolicy Loop::ensure_kv_capacity(int need_pages, uint64_t protected_id,
-                                       int ratio_floor_pages) {
+KvEvictPolicy Loop::ensure_kv_capacity(int need_pages, uint64_t protected_id) {
     if (need_pages <= 0) return KvEvictPolicy::none;
     KvPoolStats ks = kv_pool_.stats();
-    if (ks.free_pages >= need_pages &&
-        (ratio_floor_pages <= 0 || ks.mapped_pages >= ratio_floor_pages)) {
-        return KvEvictPolicy::none;
-    }
+    if (ks.free_pages >= need_pages) return KvEvictPolicy::none;
     if (ks.mapped_pages < ks.reserved_max_pages) {
-        const int deficit = std::max(0, need_pages - ks.free_pages);
-        const int min_add = (ratio_floor_pages > 0) ? deficit : std::max(1, deficit);
-        const int min_target =
-            std::min(ks.reserved_max_pages,
-                     std::max(ratio_floor_pages, ks.mapped_pages + min_add));
-        const int pref_target = std::min(
-            ks.reserved_max_pages,
-            std::max(min_target, ks.mapped_pages + std::max(1, kv_pool_.config().grow_step_pages)));
-        (void)try_grow_kv_pages(min_target, pref_target);
+        const GrowPageTargets gt =
+            grow_target_pages(ks, need_pages, ks.free_pages, kv_pool_.config().grow_step_pages);
+        (void)try_grow_kv_pages(gt.min_target, gt.pref_target);
         ks = kv_pool_.stats();
         if (ks.free_pages >= need_pages) return KvEvictPolicy::none;
     }
@@ -980,8 +966,9 @@ bool Loop::admit_one(std::shared_ptr<Request> req) {
                     static_cast<double>(ks.reserved_max_pages),
                     std::ceil(static_cast<double>(active_after) / k_max_active_kv_ratio) + 1.0));
             }
-            const GrowPageTargets gt =
-                grow_target_pages(ks, need_pages, kv_pool_.config().grow_step_pages, ratio_floor);
+            const GrowPageTargets gt = grow_target_pages(
+                ks, need_pages, ks.free_pages + ks.evictable_unpinned_pages(),
+                kv_pool_.config().grow_step_pages, ratio_floor);
             (void)try_grow_kv_pages(gt.min_target, gt.pref_target);
             ks = kv_pool_.stats();
         }

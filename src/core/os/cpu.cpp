@@ -689,8 +689,8 @@ CpuTopology build_win_cpu_topology(std::span<const WinNumaNodeRecord> numa_nodes
             out.l3_size_bytes = cache.size_bytes;
             bool has_node = false;
             for (const CoreSummary& cs : core_recs) {
-                const int chosen = cs.allowed_cpu >= 0 ? cs.allowed_cpu : -1;
-                if (chosen < 0) continue;
+                if (cs.allowed_cpu < 0) continue;
+                const int chosen = cs.allowed_cpu;
                 if (members.contains(chosen) || members.contains(cs.encoded_cpu)) {
                     if (!has_node) {
                         out.numa_node = cs.numa_node;

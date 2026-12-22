@@ -12,6 +12,7 @@
 #include <optional>
 #include <span>
 #include <type_traits>
+#include <vector>
 
 namespace seppia::cuda {
 class VmmReservoir;
@@ -21,31 +22,43 @@ namespace seppia::models {
 
 class SpillMoe;
 
-struct VisionVramDeficit {
-    std::size_t deficit_bytes = 0;
-    std::size_t target_spill_lent_bytes = 0;
-    bool should_clear_reservoir = false;
-    bool should_release_scratch = false;
-    bool should_borrow_spill = false;
+enum class VisionReclaimAction : uint8_t {
+    none = 0,
+    clear_reservoir,
+    release_scratch,
+    borrow_spill,
 };
 
-constexpr VisionVramDeficit plan_vision_vram_reclaim(std::size_t free_vram_bytes,
-                                                     std::size_t need_bytes,
-                                                     std::size_t reservoir_bytes,
-                                                     bool has_release_scratch,
-                                                     bool can_borrow_spill,
-                                                     std::size_t prev_spill_lent_bytes) noexcept {
-    VisionVramDeficit out{};
-    if (need_bytes == 0 || free_vram_bytes >= need_bytes) return out;
-    out.deficit_bytes = need_bytes - free_vram_bytes;
-    out.should_clear_reservoir = reservoir_bytes > 0;
-    const std::size_t after_reservoir = vram::sat_add(free_vram_bytes, reservoir_bytes);
-    if (after_reservoir >= need_bytes) return out;
-    out.should_release_scratch = has_release_scratch;
+struct VisionVramStep {
+    VisionReclaimAction action = VisionReclaimAction::none;
+    std::size_t deficit_bytes = 0;
+    std::size_t target_spill_lent_bytes = 0;
+};
+
+constexpr VisionVramStep next_vision_vram_step(std::size_t free_vram_bytes, std::size_t need_bytes,
+                                               std::size_t reservoir_bytes,
+                                               bool can_release_scratch, bool can_borrow_spill,
+                                               std::size_t prev_spill_lent_bytes) noexcept {
+    if (need_bytes == 0 || free_vram_bytes >= need_bytes) return {};
+    const std::size_t deficit = need_bytes - free_vram_bytes;
+    if (reservoir_bytes > 0) return {VisionReclaimAction::clear_reservoir, deficit, 0};
+    if (can_release_scratch) return {VisionReclaimAction::release_scratch, deficit, 0};
     if (can_borrow_spill) {
-        out.should_borrow_spill = true;
-        out.target_spill_lent_bytes =
-            vram::sat_add(prev_spill_lent_bytes, need_bytes - after_reservoir);
+        return {VisionReclaimAction::borrow_spill, deficit,
+                vram::sat_add(prev_spill_lent_bytes, deficit)};
+    }
+    return {VisionReclaimAction::none, deficit, 0};
+}
+
+inline std::vector<PromptImage> filter_active_prompt_images(std::span<const PromptImage> images,
+                                                            const image::GridSpec& grid,
+                                                            int start_pos, int end_pos) {
+    std::vector<PromptImage> out;
+    for (const PromptImage& img : images) {
+        const int n_tokens = grid.tokens(img.height_px, img.width_px);
+        if (img.token_pos + n_tokens > start_pos && img.token_pos < end_pos) {
+            out.push_back(img);
+        }
     }
     return out;
 }

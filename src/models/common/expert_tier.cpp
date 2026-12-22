@@ -263,7 +263,7 @@ void ExpertTier::init(int primary_device_id, std::span<const ExpertLayerDesc> la
 
             if (has_cache_table && pd.stride_bytes > 0) {
                 const std::byte* uva_src = nullptr;
-                if (pr.peer_buf && pr.supports_p2p) {
+                if (pr.peer_buf && pr.supports_p2p && desc.peer_vram_slots >= desc.experts) {
                     uva_src = static_cast<const std::byte*>(pr.peer_buf.data());
                 } else if (pr.ram_pinned && pr.ram_pinned.device_ptr() != nullptr) {
                     uva_src = static_cast<const std::byte*>(pr.ram_pinned.device_ptr());

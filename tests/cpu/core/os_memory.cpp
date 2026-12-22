@@ -233,11 +233,6 @@ void test_mapped_file_direct_and_cached() {
     mf.read_cached(1024, cached_buf.data(), cached_buf.size());
     SEPPIA_TEST_CHECK(std::memcmp(cached_buf.data(), payload.data() + 1024, cached_buf.size()) ==
                       0);
-#ifndef _WIN32
-#include <sys/stat.h>
-#include <unistd.h>
-#endif
-
 #ifdef __linux__
     if (os::host_mem_info().effective_available_bytes() > (std::size_t{8} << 30) + k_size) {
         SEPPIA_TEST_CHECK(mf.prefers_cached_read_cold());
@@ -346,11 +341,6 @@ void test_page_size_and_ram_budget() {
     SEPPIA_TEST_CHECK(info.commit_available_bytes > 0);
     SEPPIA_TEST_CHECK(info.effective_available_bytes() > 0 &&
                       info.effective_available_bytes() <= info.total_bytes);
-#ifndef _WIN32
-#include <sys/stat.h>
-#include <unistd.h>
-#endif
-
 #ifdef __linux__
     SEPPIA_TEST_CHECK(info.commit_available_bytes <= info.total_bytes);
 #endif
@@ -552,11 +542,6 @@ void test_async_prefaulter_lifecycle() {
 #if defined(__linux__) || defined(__APPLE__)
     SEPPIA_TEST_EQ(mf.resident_bytes(), k_bytes);
 #endif
-#ifndef _WIN32
-#include <sys/stat.h>
-#include <unistd.h>
-#endif
-
 #ifdef __linux__
     const std::size_t pg = os::page_size_bytes();
     const std::size_t half_plus_partial = (k_bytes / 2) + 128;

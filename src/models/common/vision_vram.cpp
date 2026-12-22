@@ -68,43 +68,57 @@ VisionVramGuard VisionVramGuard::acquire(const VisionVramReclaimContext& ctx,
                                          std::size_t need_bytes) {
     VisionVramGuard guard{};
     if (need_bytes == 0) return guard;
-    auto free_now = query_free_vram(ctx);
-    if (!free_now.has_value() || *free_now >= need_bytes) return guard;
-
-    if (ctx.reservoir != nullptr && ctx.reservoir->cached_bytes() > 0) {
-        ctx.reservoir->clear();
-        free_now = query_free_vram(ctx);
-        if (!free_now.has_value() || *free_now >= need_bytes) return guard;
-    }
-
-    if (ctx.release_prefill_scratch) {
-        if (ctx.stream != nullptr) cuda::sync_setup(ctx.stream);
-        ctx.release_prefill_scratch();
-        free_now = query_free_vram(ctx);
-        if (!free_now.has_value() || *free_now >= need_bytes) return guard;
-    }
-
-    if (ctx.spill_moe != nullptr && !ctx.spill_moe->is_fallback_vmm() && *free_now < need_bytes) {
-        if (ctx.pending_spill_settle_rows != nullptr && *ctx.pending_spill_settle_rows > 0) {
-            ctx.spill_moe->settle_accepted(*ctx.pending_spill_settle_rows);
-            *ctx.pending_spill_settle_rows = 0;
+    bool reservoir_cleared = false;
+    bool scratch_released = false;
+    bool spill_borrowed = false;
+    for (;;) {
+        const auto free_now = query_free_vram(ctx);
+        if (!free_now.has_value()) return guard;
+        const std::size_t reservoir_bytes =
+            (!reservoir_cleared && ctx.reservoir != nullptr) ? ctx.reservoir->cached_bytes() : 0;
+        const bool can_release_scratch =
+            !scratch_released && static_cast<bool>(ctx.release_prefill_scratch);
+        const bool can_borrow_spill =
+            !spill_borrowed && ctx.spill_moe != nullptr && !ctx.spill_moe->is_fallback_vmm();
+        const std::size_t prev_lent = can_borrow_spill ? ctx.spill_moe->lent_bytes() : 0;
+        const VisionVramStep step = next_vision_vram_step(
+            *free_now, need_bytes, reservoir_bytes, can_release_scratch, can_borrow_spill,
+            prev_lent);
+        switch (step.action) {
+            case VisionReclaimAction::none:
+                return guard;
+            case VisionReclaimAction::clear_reservoir:
+                ctx.reservoir->clear();
+                reservoir_cleared = true;
+                break;
+            case VisionReclaimAction::release_scratch:
+                if (ctx.stream != nullptr) cuda::sync_setup(ctx.stream);
+                ctx.release_prefill_scratch();
+                scratch_released = true;
+                break;
+            case VisionReclaimAction::borrow_spill: {
+                spill_borrowed = true;
+                if (ctx.pending_spill_settle_rows != nullptr &&
+                    *ctx.pending_spill_settle_rows > 0) {
+                    ctx.spill_moe->settle_accepted(*ctx.pending_spill_settle_rows);
+                    *ctx.pending_spill_settle_rows = 0;
+                }
+                const std::size_t actual_lent =
+                    ctx.spill_moe->set_kv_lend_bytes(step.target_spill_lent_bytes, ctx.stream);
+                if (ctx.reservoir != nullptr && ctx.reservoir->cached_bytes() > 0) {
+                    ctx.reservoir->clear();
+                }
+                if (actual_lent > prev_lent) {
+                    guard.spill_moe_ = ctx.spill_moe;
+                    guard.stream_ = ctx.stream;
+                    guard.prev_lent_bytes_ = prev_lent;
+                    guard.lent_bytes_ = actual_lent;
+                    guard.armed_ = true;
+                }
+                return guard;
+            }
         }
-        const std::size_t deficit = need_bytes - *free_now;
-        const std::size_t prev_lent = ctx.spill_moe->lent_bytes();
-        const std::size_t target_lent = vram::sat_add(prev_lent, deficit);
-        const std::size_t actual_lent = ctx.spill_moe->set_kv_lend_bytes(target_lent, ctx.stream);
-        if (ctx.reservoir != nullptr && ctx.reservoir->cached_bytes() > 0) {
-            ctx.reservoir->clear();
-        }
-        if (actual_lent > prev_lent) {
-            guard.spill_moe_ = ctx.spill_moe;
-            guard.stream_ = ctx.stream;
-            guard.prev_lent_bytes_ = prev_lent;
-            guard.lent_bytes_ = actual_lent;
-            guard.armed_ = true;
-        }
     }
-    return guard;
 }
 
 }  // namespace seppia::models

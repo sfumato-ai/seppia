@@ -304,8 +304,9 @@ bool write_atomic(const std::filesystem::path& file_path, const FileHeader& hdr,
     WriteStatus st = WriteStatus::io_error;
     if (meta_prefix.size() + blob.size() >= k_direct_io_min_bytes) {
         try { st = write_direct_file(tmp_path, meta_prefix, blob, options.fail_write_after_bytes); }
-        catch (const std::exception&) { (void)fail(); }
+        catch (const std::exception&) { st = WriteStatus::io_error; }
         if (st == WriteStatus::budget_exceeded) return fail();
+        if (st != WriteStatus::ok) (void)fail();
     }
     if (st != WriteStatus::ok &&
         write_buffered_file(tmp_path, meta_prefix, blob, options.fail_write_after_bytes) != WriteStatus::ok) return fail();
@@ -511,26 +512,25 @@ class DiskStore final : public Store {
 
         if (!read_and_verify()) {
             const std::size_t idx = static_cast<std::size_t>(it - slots_.begin());
-            const InspectResult re = inspect_file(it->file_path);
+            InspectResult re = inspect_file(it->file_path);
             if (re.status == InspectStatus::ok && re.entry.has_value()) {
                 it->payload_offset_bytes = re.entry->payload_offset_bytes;
                 it->payload_checksum = re.entry->payload_checksum;
                 it->last_used_tick = ++clock_;
-                if (re.entry->payload_bytes == out_blob.size() && read_and_verify()) {
-                    std::error_code ec;
-                    std::filesystem::last_write_time(
-                        it->file_path, std::filesystem::file_time_type::clock::now(), ec);
-                    return true;
-                }
                 const std::size_t old_bytes = it->meta->payload_bytes;
-                it->meta = std::make_shared<const Meta>(Meta{
-                    it->id, std::move(re.entry->entry), re.entry->payload_bytes, Location::disk});
-                used_bytes_ = used_bytes_ - old_bytes + re.entry->payload_bytes;
-                return false;
-            }
-            if (re.status == InspectStatus::foreign) {
-                used_bytes_ -= it->meta->payload_bytes;
-                slots_.erase(slots_.begin() + static_cast<std::ptrdiff_t>(idx));
+                const std::size_t new_bytes = re.entry->payload_bytes;
+                it->meta = std::make_shared<const Meta>(
+                    Meta{it->id, std::move(re.entry->entry), new_bytes, Location::disk});
+                used_bytes_ = used_bytes_ - old_bytes + new_bytes;
+                if (new_bytes == out_blob.size()) {
+                    if (read_and_verify()) {
+                        std::error_code ec;
+                        std::filesystem::last_write_time(
+                            it->file_path, std::filesystem::file_time_type::clock::now(), ec);
+                        return true;
+                    }
+                    discard_at_locked(idx);
+                }
                 return false;
             }
             if (re.status == InspectStatus::corrupt || re.status == InspectStatus::unreadable) {
@@ -655,6 +655,27 @@ class DiskStore final : public Store {
                        os::hex_u64(hash_entry_key(tokens, tenant_ns, images)) + suffix);
     }
 
+    static void sort_foreign_files(std::vector<ForeignFile>& files) noexcept {
+        std::sort(files.begin(), files.end(), [](const ForeignFile& a, const ForeignFile& b) noexcept {
+            if (a.warmed_prefix != b.warmed_prefix) return !a.warmed_prefix;
+            if (a.mtime_ticks != b.mtime_ticks) return a.mtime_ticks < b.mtime_ticks;
+            return a.file_path < b.file_path;
+        });
+    }
+
+    bool should_evict_foreign_locked(std::size_t best_own, const ForeignFile& foreign) const {
+        if (best_own >= slots_.size()) return true;
+        const bool own_warmed =
+            slots_[best_own].is_restorable && slots_[best_own].meta->entry.warmed_prefix;
+        if (foreign.warmed_prefix != own_warmed) return !foreign.warmed_prefix;
+        std::error_code mtime_ec;
+        const auto own_mtime =
+            std::filesystem::last_write_time(slots_[best_own].file_path, mtime_ec);
+        const int64_t own_ticks =
+            mtime_ec ? 0 : static_cast<int64_t>(own_mtime.time_since_epoch().count());
+        return foreign.mtime_ticks <= own_ticks;
+    }
+
     std::vector<ForeignFile> collect_foreign_files_locked(
         const std::filesystem::path& exclude_path = {}) const {
         std::vector<ForeignFile> out;
@@ -675,11 +696,7 @@ class DiskStore final : public Store {
                                           res.foreign_warmed_prefix});
             }
         }
-        std::sort(out.begin(), out.end(), [](const ForeignFile& a, const ForeignFile& b) noexcept {
-            if (a.warmed_prefix != b.warmed_prefix) return !a.warmed_prefix;
-            if (a.mtime_ticks != b.mtime_ticks) return a.mtime_ticks < b.mtime_ticks;
-            return a.file_path < b.file_path;
-        });
+        sort_foreign_files(out);
         return out;
     }
 
@@ -717,26 +734,8 @@ class DiskStore final : public Store {
                 (entry.warmed_prefix || !foreign_files[foreign_cursor].warmed_prefix);
             const bool has_own = (best_own < slots_.size());
             if (!has_own && !has_foreign) return std::nullopt;
-
-            bool pick_foreign = false;
-            if (has_foreign && !has_own) {
-                pick_foreign = true;
-            } else if (has_foreign && has_own) {
-                const bool own_warm =
-                    slots_[best_own].is_restorable && slots_[best_own].meta->entry.warmed_prefix;
-                const bool for_warm = foreign_files[foreign_cursor].warmed_prefix;
-                if (for_warm != own_warm) {
-                    pick_foreign = !for_warm;
-                } else {
-                    std::error_code m_ec;
-                    const auto own_mt =
-                        std::filesystem::last_write_time(slots_[best_own].file_path, m_ec);
-                    const int64_t own_ticks =
-                        m_ec ? 0 : static_cast<int64_t>(own_mt.time_since_epoch().count());
-                    pick_foreign = (foreign_files[foreign_cursor].mtime_ticks <= own_ticks);
-                }
-            }
-            if (pick_foreign) {
+            if (has_foreign &&
+                should_evict_foreign_locked(best_own, foreign_files[foreign_cursor])) {
                 const ForeignFile& ff = foreign_files[foreign_cursor++];
                 plan.foreign_victims.push_back(ff.file_path);
                 freed_bytes += ff.payload_bytes;
@@ -833,16 +832,17 @@ class DiskStore final : public Store {
             const auto hdr = decode_header(raw_hdr);
             if (!hdr.has_value()) return {InspectStatus::corrupt, std::nullopt};
             if (hdr->fingerprint != fingerprint_) {
-                const auto mt = std::filesystem::last_write_time(p, ec);
-                const int64_t mt_ticks =
-                    ec ? 0 : static_cast<int64_t>(mt.time_since_epoch().count());
-                const std::size_t f_payload =
+                const auto mtime = std::filesystem::last_write_time(p, ec);
+                const int64_t mtime_ticks =
+                    ec ? 0 : static_cast<int64_t>(mtime.time_since_epoch().count());
+                const std::size_t foreign_payload_bytes =
                     (hdr->payload_bytes <= file_bytes)
                         ? static_cast<std::size_t>(hdr->payload_bytes)
                         : static_cast<std::size_t>(file_bytes - k_header_bytes);
-                const bool f_warmed = os::path_utf8(p.filename()).ends_with(k_warm_prefix_suffix);
-                return InspectResult{InspectStatus::foreign, std::nullopt, f_payload, mt_ticks,
-                                     f_warmed};
+                const bool foreign_warmed =
+                    os::path_utf8(p.filename()).ends_with(k_warm_prefix_suffix);
+                return InspectResult{InspectStatus::foreign, std::nullopt, foreign_payload_bytes,
+                                     mtime_ticks, foreign_warmed};
             }
             if (hdr->token_count > k_max_tokens ||
                 hdr->drafter_context_count > k_max_drafter_context_tokens ||
@@ -986,12 +986,7 @@ class DiskStore final : public Store {
             if (a.header_tick != b.header_tick) return a.header_tick < b.header_tick;
             return os::path_utf8(a.file_path.filename()) < os::path_utf8(b.file_path.filename());
         });
-        std::sort(foreign_files.begin(), foreign_files.end(),
-                  [](const ForeignFile& a, const ForeignFile& b) noexcept {
-                      if (a.warmed_prefix != b.warmed_prefix) return !a.warmed_prefix;
-                      if (a.mtime_ticks != b.mtime_ticks) return a.mtime_ticks < b.mtime_ticks;
-                      return a.file_path < b.file_path;
-                  });
+        sort_foreign_files(foreign_files);
 
         for (LoadedEntry& item : found) {
             if (item.file_path.empty()) continue;
@@ -1014,26 +1009,8 @@ class DiskStore final : public Store {
             const bool has_own = (best_own < slots_.size());
             const bool has_foreign = (foreign_cursor < foreign_files.size());
             if (!has_own && !has_foreign) break;
-
-            bool pick_foreign = false;
-            if (has_foreign && !has_own) {
-                pick_foreign = true;
-            } else if (has_foreign && has_own) {
-                const bool own_warm =
-                    slots_[best_own].is_restorable && slots_[best_own].meta->entry.warmed_prefix;
-                const bool for_warm = foreign_files[foreign_cursor].warmed_prefix;
-                if (for_warm != own_warm) {
-                    pick_foreign = !for_warm;
-                } else {
-                    std::error_code m_ec;
-                    const auto own_mt =
-                        std::filesystem::last_write_time(slots_[best_own].file_path, m_ec);
-                    const int64_t own_ticks =
-                        m_ec ? 0 : static_cast<int64_t>(own_mt.time_since_epoch().count());
-                    pick_foreign = (foreign_files[foreign_cursor].mtime_ticks <= own_ticks);
-                }
-            }
-            if (pick_foreign) {
+            if (has_foreign &&
+                should_evict_foreign_locked(best_own, foreign_files[foreign_cursor])) {
                 const ForeignFile& ff = foreign_files[foreign_cursor++];
                 std::filesystem::remove(ff.file_path, ec);
                 if (!ec) {

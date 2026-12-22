@@ -750,11 +750,11 @@ int KvPool::evict_pages_locked(int need_pages, int32_t protected_ckpt, KvEvictPo
         }
     };
 
-    run_pass(/*skip_active_pinned=*/true);
+    run_pass(true);
     if (reclaimed < need_pages && evict_policy == KvEvictPolicy::all) {
         for (const EvictEntry& entry : pinned_deferred) evict_heap_.push(entry);
         pinned_deferred.clear();
-        run_pass(/*skip_active_pinned=*/false);
+        run_pass(false);
     }
     for (const EvictEntry& entry : pinned_deferred) evict_heap_.push(entry);
     for (const EvictEntry& entry : deferred) evict_heap_.push(entry);

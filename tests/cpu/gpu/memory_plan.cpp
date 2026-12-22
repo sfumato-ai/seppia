@@ -3294,39 +3294,42 @@ void test_wave_r2_pin_budget_conservation_uma_and_seal2_probe() {
     }
 
     {
-        const auto noop = models::plan_vision_vram_reclaim(600 * k_mib, 500 * k_mib, 64 * k_mib,
-                                                           true, true, 128 * k_mib);
+        const auto noop = models::next_vision_vram_step(600 * k_mib, 500 * k_mib, 64 * k_mib, true,
+                                                        true, 128 * k_mib);
+        SEPPIA_TEST_CHECK(noop.action == models::VisionReclaimAction::none);
         SEPPIA_TEST_EQ(noop.deficit_bytes, std::size_t{0});
-        SEPPIA_TEST_CHECK(!noop.should_clear_reservoir);
-        SEPPIA_TEST_CHECK(!noop.should_release_scratch);
-        SEPPIA_TEST_CHECK(!noop.should_borrow_spill);
 
-        const auto res_only = models::plan_vision_vram_reclaim(
-            400 * k_mib, 500 * k_mib, 128 * k_mib, true, true, 128 * k_mib);
-        SEPPIA_TEST_EQ(res_only.deficit_bytes, 100 * k_mib);
-        SEPPIA_TEST_CHECK(res_only.should_clear_reservoir);
-        SEPPIA_TEST_CHECK(!res_only.should_release_scratch);
-        SEPPIA_TEST_CHECK(!res_only.should_borrow_spill);
+        const auto tier1 = models::next_vision_vram_step(400 * k_mib, 500 * k_mib, 128 * k_mib,
+                                                         true, true, 128 * k_mib);
+        SEPPIA_TEST_CHECK(tier1.action == models::VisionReclaimAction::clear_reservoir);
+        SEPPIA_TEST_EQ(tier1.deficit_bytes, 100 * k_mib);
 
-        const auto full = models::plan_vision_vram_reclaim(100 * k_mib, 500 * k_mib, 64 * k_mib,
-                                                           true, true, 128 * k_mib);
-        SEPPIA_TEST_EQ(full.deficit_bytes, 400 * k_mib);
-        SEPPIA_TEST_CHECK(full.should_clear_reservoir);
-        SEPPIA_TEST_CHECK(full.should_release_scratch);
-        SEPPIA_TEST_CHECK(full.should_borrow_spill);
-        SEPPIA_TEST_EQ(full.target_spill_lent_bytes, 128 * k_mib + 336 * k_mib);
+        const auto tier2 = models::next_vision_vram_step(164 * k_mib, 500 * k_mib, 0, true, true,
+                                                         128 * k_mib);
+        SEPPIA_TEST_CHECK(tier2.action == models::VisionReclaimAction::release_scratch);
+        SEPPIA_TEST_EQ(tier2.deficit_bytes, 336 * k_mib);
 
-        const auto no_spill = models::plan_vision_vram_reclaim(100 * k_mib, 500 * k_mib, 0, true,
-                                                               false, 0);
-        SEPPIA_TEST_CHECK(!no_spill.should_clear_reservoir);
-        SEPPIA_TEST_CHECK(no_spill.should_release_scratch);
-        SEPPIA_TEST_CHECK(!no_spill.should_borrow_spill);
+        const auto tier3 = models::next_vision_vram_step(200 * k_mib, 500 * k_mib, 0, false, true,
+                                                         128 * k_mib);
+        SEPPIA_TEST_CHECK(tier3.action == models::VisionReclaimAction::borrow_spill);
+        SEPPIA_TEST_EQ(tier3.deficit_bytes, 300 * k_mib);
+        SEPPIA_TEST_EQ(tier3.target_spill_lent_bytes, 128 * k_mib + 300 * k_mib);
+
+        const auto exhausted =
+            models::next_vision_vram_step(200 * k_mib, 500 * k_mib, 0, false, false, 0);
+        SEPPIA_TEST_CHECK(exhausted.action == models::VisionReclaimAction::none);
+        SEPPIA_TEST_EQ(exhausted.deficit_bytes, 300 * k_mib);
 
         const auto rgb = std::make_shared<std::vector<uint8_t>>(64u * 64u * 3u, 0u);
         const std::array<PromptImage, 2> imgs{
             PromptImage{0, 64, 64, rgb},
             PromptImage{16, 128, 128, rgb},
         };
+        const auto active =
+            models::filter_active_prompt_images(imgs, image::GridSpec{.tile_px = 32}, 10, 40);
+        SEPPIA_TEST_EQ(active.size(), std::size_t{1});
+        SEPPIA_TEST_EQ(active[0].token_pos, 16);
+
         const std::size_t est = models::estimate_vision_encode_scratch_bytes(
             imgs, 4096, image::GridSpec{.tile_px = 32},
             [](int h, int w) -> std::size_t { return static_cast<std::size_t>(h) * w * 16u; });

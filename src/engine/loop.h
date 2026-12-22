@@ -261,8 +261,7 @@ class Loop {
     int sync_shrink_kv_pages(int desired_pages, bool park_before_evict = false,
                              uint64_t protected_id = 0, bool force_evict_unparked = false);
     void reclaim_kv_for_vision_scratch(std::span<const PromptImage> chunk_imgs);
-    KvEvictPolicy ensure_kv_capacity(int need_pages, uint64_t protected_id = 0,
-                                     int ratio_floor_pages = 0);
+    KvEvictPolicy ensure_kv_capacity(int need_pages, uint64_t protected_id = 0);
     int effective_prefill_chunk_tokens() const noexcept;
     bool try_grow_kv_pages(int min_needed_pages, int preferred_pages);
     void maybe_reclaim_idle_vmm(bool force_now);

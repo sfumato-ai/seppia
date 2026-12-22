@@ -264,7 +264,7 @@ std::FILE* open_file_write(const fs::path& path, bool exclusive) noexcept {
 }
 
 std::FILE* open_temp_file_exclusive(const fs::path& path) noexcept {
-    return open_file_write(path, /*exclusive=*/true);
+    return open_file_write(path, true);
 }
 
 void create_dir_private(const fs::path& dir) {

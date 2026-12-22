@@ -3771,15 +3771,8 @@ PrefillResult Qwen4Runtime::prefill(const PrefillRequest& req, draft::Drafter* d
     if (has_images) {
         std::vector<MropeImageSpan> mrope_imgs;
         mrope_imgs.reserve(req.images.size());
-        std::vector<PromptImage> active_imgs;
-        for (const PromptImage& im : req.images) {
-            const int ny = math::ceil_div(im.height_px, vision_kernels::k_tile_px);
-            const int nx = math::ceil_div(im.width_px, vision_kernels::k_tile_px);
-            const int n_im = ny * nx;
-            if (im.token_pos + n_im > req.start_pos && im.token_pos < full_len) {
-                active_imgs.push_back(im);
-            }
-        }
+        const std::vector<PromptImage> active_imgs =
+            filter_active_prompt_images(req.images, vision_grid(), req.start_pos, full_len);
         VisionVramGuard vis_guard;
         if (!active_imgs.empty() && vision_ != nullptr) {
             VisionVramReclaimContext vis_ctx{};
@@ -3856,18 +3849,12 @@ PrefillResult Qwen4Runtime::prefill(const PrefillRequest& req, draft::Drafter* d
                        measure_prefill_scratch_bytes(std::min(total, eff_chunk_cap)) > budget) {
                     eff_chunk_cap = std::max(128, eff_chunk_cap / 2);
                 }
-                if (eff_chunk_cap < state_->prefill_chunk_cap) {
-                    state_->prefill_chunk_cap = eff_chunk_cap;
-                }
             } else {
                 (void)cudaGetLastError();
             }
         } else {
             eff_chunk_cap = std::min(
                 chunk_cap, std::min(k_spill_tile_nt, 128 / std::max(1, model_.top_k)));
-            if (eff_chunk_cap < state_->prefill_chunk_cap) {
-                state_->prefill_chunk_cap = eff_chunk_cap;
-            }
         }
     }
     const std::size_t need_prefill_scratch =

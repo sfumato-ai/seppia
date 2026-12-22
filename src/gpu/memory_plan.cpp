@@ -1279,11 +1279,11 @@ MemoryPlan plan_memory(std::span<const DeviceSnapshot> devices, const HostSnapsh
             const bool fits_res =
                 try_full_resident_moe(active_devices, res_budgets, avail_moe_with_embed, fp,
                                       probe_layers, probe_cards);
-            const std::size_t base_pin_oh =
+            const std::size_t base_pin_overhead_bytes =
                 compute_runtime_pin_overhead_bytes(fp, req, !fp.moe_layers.empty(),
                                                    primary.is_unified_memory);
             const bool host_can_take_embed =
-                vram::sat_sub(pin_cap, base_pin_oh) >=
+                vram::sat_sub(pin_cap, base_pin_overhead_bytes) >=
                 vram::sat_add(fp.embed_bytes, fp.aux_pinned_ram_bytes);
             if (!fits_res && host_can_take_embed) plan.is_embed_host = true;
         }
@@ -1386,10 +1386,10 @@ MemoryPlan plan_memory(std::span<const DeviceSnapshot> devices, const HostSnapsh
         plan.cards[c].device_id = active_devices[c].device_id;
     }
 
-    const std::size_t pre_runtime_pin_oh = compute_runtime_pin_overhead_bytes(
+    const std::size_t pre_runtime_pin_overhead_bytes = compute_runtime_pin_overhead_bytes(
         fp, req, !fp.moe_layers.empty(), primary.is_unified_memory);
     const std::size_t pre_fixed_host = vram::sat_add(
-        vram::sat_add(pre_runtime_pin_oh,
+        vram::sat_add(pre_runtime_pin_overhead_bytes,
                       vram::sat_add(plan.is_embed_host ? fp.embed_bytes : 0, fp.aux_pinned_ram_bytes)),
         vram::sat_add((fp.supports_tier_parking && req.kv_host_mode == tier::HostMode::fixed_bytes)
                           ? req.kv_host_budget_bytes

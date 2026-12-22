@@ -510,11 +510,12 @@ std::atomic<bool> g_sig_flag{false};
 #ifdef _WIN32
 std::atomic<void*> g_sig_event{nullptr};
 std::atomic<int> g_sig_in_flight{0};
+static_assert(std::atomic<int>::is_always_lock_free);
 
 void win_crt_signal_handler(int) noexcept {
     g_sig_flag.store(true, std::memory_order_release);
-    g_sig_in_flight.fetch_add(1, std::memory_order_acq_rel);
-    if (void* ev = g_sig_event.load(std::memory_order_acquire)) {
+    g_sig_in_flight.fetch_add(1, std::memory_order_seq_cst);
+    if (void* ev = g_sig_event.load(std::memory_order_seq_cst)) {
         (void)SetEvent(static_cast<HANDLE>(ev));
     }
     g_sig_in_flight.fetch_sub(1, std::memory_order_release);
@@ -527,15 +528,18 @@ BOOL WINAPI win_console_ctrl_handler(DWORD) noexcept {
 #else
 std::atomic<int> g_sig_write_fd{-1};
 std::atomic<int> g_sig_in_flight{0};
+static_assert(std::atomic<int>::is_always_lock_free);
 
 void posix_signal_handler(int) noexcept {
     g_sig_flag.store(true, std::memory_order_release);
-    const int fd = g_sig_write_fd.load(std::memory_order_acquire);
+    g_sig_in_flight.fetch_add(1, std::memory_order_seq_cst);
+    const int fd = g_sig_write_fd.load(std::memory_order_seq_cst);
     if (fd >= 0) {
         const char ch = 's';
         const ssize_t r = ::write(fd, &ch, 1);
         (void)r;
     }
+    g_sig_in_flight.fetch_sub(1, std::memory_order_release);
 }
 #endif
 
@@ -564,8 +568,8 @@ struct SignalWaiter::Impl {
         (void)std::signal(SIGINT, prev_sigint);
         (void)std::signal(SIGTERM, prev_sigterm);
         if (ctrl_installed) (void)SetConsoleCtrlHandler(win_console_ctrl_handler, FALSE);
-        g_sig_event.store(nullptr, std::memory_order_release);
-        while (g_sig_in_flight.load(std::memory_order_acquire) > 0) cpu_relax();
+        g_sig_event.store(nullptr, std::memory_order_seq_cst);
+        while (g_sig_in_flight.load(std::memory_order_seq_cst) > 0) cpu_relax();
         if (event != nullptr) CloseHandle(event);
     }
 
@@ -580,8 +584,8 @@ struct SignalWaiter::Impl {
 
     void trigger() noexcept {
         g_sig_flag.store(true, std::memory_order_release);
-        g_sig_in_flight.fetch_add(1, std::memory_order_acq_rel);
-        if (void* ev = g_sig_event.load(std::memory_order_acquire)) {
+        g_sig_in_flight.fetch_add(1, std::memory_order_seq_cst);
+        if (void* ev = g_sig_event.load(std::memory_order_seq_cst)) {
             (void)SetEvent(static_cast<HANDLE>(ev));
         }
         g_sig_in_flight.fetch_sub(1, std::memory_order_release);
@@ -629,9 +633,9 @@ struct SignalWaiter::Impl {
             (void)::sigaction(SIGINT, &prev_sigint, nullptr);
             (void)::sigaction(SIGTERM, &prev_sigterm, nullptr);
         }
-        g_sig_write_fd.store(-1, std::memory_order_release);
-        local_write_fd.store(-1, std::memory_order_release);
-        while (g_sig_in_flight.load(std::memory_order_acquire) > 0) cpu_relax();
+        g_sig_write_fd.store(-1, std::memory_order_seq_cst);
+        local_write_fd.store(-1, std::memory_order_seq_cst);
+        while (g_sig_in_flight.load(std::memory_order_seq_cst) > 0) cpu_relax();
         if (pipe_fd[0] >= 0) ::close(pipe_fd[0]);
         if (pipe_fd[1] >= 0) ::close(pipe_fd[1]);
     }
@@ -645,15 +649,15 @@ struct SignalWaiter::Impl {
                                   : std::chrono::steady_clock::time_point{};
         pollfd pfd{pipe_fd[0], POLLIN, 0};
         for (;;) {
-            int rem_ms = timeout_ms;
+            int remaining_ms = timeout_ms;
             if (has_deadline) {
-                const auto rem = std::chrono::duration_cast<std::chrono::milliseconds>(
-                                     deadline - std::chrono::steady_clock::now())
-                                     .count();
-                if (rem <= 0) return g_sig_flag.load(std::memory_order_acquire);
-                rem_ms = static_cast<int>(rem);
+                const auto now = std::chrono::steady_clock::now();
+                if (now >= deadline) return g_sig_flag.load(std::memory_order_acquire);
+                const auto remaining =
+                    std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count();
+                remaining_ms = static_cast<int>(std::max<int64_t>(1, remaining));
             }
-            const int n = ::poll(&pfd, 1, rem_ms);
+            const int n = ::poll(&pfd, 1, remaining_ms);
             if (n < 0 && errno == EINTR) {
                 if (g_sig_flag.load(std::memory_order_acquire)) return true;
                 if (timeout_ms == 0) return false;
@@ -673,8 +677,8 @@ struct SignalWaiter::Impl {
 
     void trigger() noexcept {
         g_sig_flag.store(true, std::memory_order_release);
-        g_sig_in_flight.fetch_add(1, std::memory_order_acq_rel);
-        const int fd = local_write_fd.load(std::memory_order_acquire);
+        g_sig_in_flight.fetch_add(1, std::memory_order_seq_cst);
+        const int fd = local_write_fd.load(std::memory_order_seq_cst);
         if (fd >= 0) {
             const char ch = 's';
             const ssize_t r = ::write(fd, &ch, 1);
