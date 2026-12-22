@@ -22,6 +22,7 @@ namespace vc = vision_common;
 constexpr int k_row_threads = 256;
 
 struct InklingFaTraits {
+    static constexpr int k_fa_bc = 64;
     static constexpr int k_head_dim = seppia::kernels::vision::k_head_dim;
     static constexpr int k_head_dim_pad = k_head_dim;
     static constexpr int k_hidden = seppia::kernels::vision::k_hidden;

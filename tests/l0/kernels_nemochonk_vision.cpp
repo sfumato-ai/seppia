@@ -439,15 +439,14 @@ void test_pixtral_vision_streaming_vs_resident_busy_stream(const gpu::Facts& fac
     }
 }
 
-
 void test_pixtral_vision_attn_fa_parity(Stream stream) {
-    constexpr int kHeads = 16;
-    constexpr int kHeadDim = 128;
-    constexpr int kHidden = kHeads * kHeadDim;
-    constexpr int kTokens = 70;
-    constexpr int kSeqPadded = ((kTokens + 63) / 64) * 64;
+    constexpr int k_heads = 16;
+    constexpr int k_head_dim = 128;
+    constexpr int k_hidden = k_heads * k_head_dim;
+    constexpr int k_tokens = 70;
+    const int k_seq_padded = knc::pixtral_vit_attn_fa_seq_padded(k_tokens);
     Rng rng(977);
-    const std::size_t elems = static_cast<std::size_t>(kTokens) * kHidden;
+    const std::size_t elems = static_cast<std::size_t>(k_tokens) * k_hidden;
     std::vector<uint16_t> q(elems), k(elems), v(elems);
     for (std::size_t i = 0; i < elems; ++i) {
         q[i] = seppia::f32_to_bf16(0.5f * rng.normal());
@@ -459,19 +458,19 @@ void test_pixtral_vision_attn_fa_parity(Stream stream) {
     auto d_v = upload(v);
 
     cuda::DeviceBuffer d_ref(elems * sizeof(uint16_t));
-    knc::pixtral_vit_attn_bf16(d_q.data(), d_k.data(), d_v.data(), d_ref.data(), kTokens, kHeads,
-                               kHeadDim, stream);
+    knc::pixtral_vit_attn_bf16(d_q.data(), d_k.data(), d_v.data(), d_ref.data(), k_tokens, k_heads,
+                               k_head_dim, stream);
 
-    const std::size_t pad_elems = static_cast<std::size_t>(kHeads) * kSeqPadded * kHeadDim;
+    const std::size_t pad_elems = static_cast<std::size_t>(k_heads) * k_seq_padded * k_head_dim;
     cuda::DeviceBuffer d_qpad(pad_elems * sizeof(uint16_t));
     cuda::DeviceBuffer d_kpad(pad_elems * sizeof(uint16_t));
     cuda::DeviceBuffer d_vpad(pad_elems * sizeof(uint16_t));
-    const std::size_t out_elems = static_cast<std::size_t>(kSeqPadded) * kHidden;
+    const std::size_t out_elems = static_cast<std::size_t>(k_seq_padded) * k_hidden;
     cuda::DeviceBuffer d_out(out_elems * sizeof(uint16_t));
     CUDA_CHECK(cudaMemset(d_out.data(), 0xFF, d_out.bytes()));
     knc::pixtral_vit_attn_fa_bf16(d_q.data(), d_k.data(), d_v.data(), d_out.data(), d_qpad.data(),
-                                  d_kpad.data(), d_vpad.data(), kTokens, kSeqPadded, kHeads,
-                                  kHeadDim, stream);
+                                  d_kpad.data(), d_vpad.data(), k_tokens, k_seq_padded, k_heads,
+                                  k_head_dim, stream);
     CUDA_CHECK(cudaStreamSynchronize(static_cast<cudaStream_t>(stream)));
 
     const auto ref = download<uint16_t>(d_ref, elems);
@@ -491,7 +490,7 @@ void test_pixtral_vision_attn_fa_parity(Stream stream) {
     const int fb_hd = 16;
     const int fb_hidden = fb_heads * fb_hd;
     const int fb_tokens = 40;
-    const int fb_padded = 64;
+    const int fb_padded = knc::pixtral_vit_attn_fa_seq_padded(fb_tokens);
     const std::size_t fb_elems = static_cast<std::size_t>(fb_tokens) * fb_hidden;
     std::vector<uint16_t> fq(fb_elems), fk(fb_elems), fv(fb_elems);
     for (std::size_t i = 0; i < fb_elems; ++i) {

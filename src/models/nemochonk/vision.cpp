@@ -280,7 +280,7 @@ void VisionEncoder::run_encode_pass(nn::Ctx& c, int height_px, int width_px,
             auto q_dev = c.alloc<__nv_bfloat16>(p.n_patches, d);
             auto k_dev = c.alloc<__nv_bfloat16>(p.n_patches, d);
             auto v_dev = c.alloc<__nv_bfloat16>(p.n_patches, d);
-            const int seq_padded = ((p.n_patches + 63) / 64) * 64;
+            const int seq_padded = kernels_nc::pixtral_vit_attn_fa_seq_padded(p.n_patches);
             auto q_pad = c.alloc<__nv_bfloat16>(cfg_.heads * seq_padded, cfg_.head_dim);
             auto k_pad = c.alloc<__nv_bfloat16>(cfg_.heads * seq_padded, cfg_.head_dim);
             auto v_pad = c.alloc<__nv_bfloat16>(cfg_.heads * seq_padded, cfg_.head_dim);

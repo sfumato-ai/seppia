@@ -15,7 +15,6 @@ namespace seppia::kernels::vision_common {
 inline constexpr int k_fa_nw = 4;
 inline constexpr int k_fa_nt = k_fa_nw * 32;
 inline constexpr int k_fa_br = k_fa_nw * 16;
-inline constexpr int k_fa_bc = 64;
 
 struct FloatDD {
     float hi;
@@ -157,15 +156,15 @@ dequant_8bit_kernel(const void* __restrict__ w_q, const float* __restrict__ scal
 
 template <class Traits>
 struct FaSmem {
-    uint16_t k[2][k_fa_bc * Traits::k_fa_stride];
-    uint16_t v[2][k_fa_bc * Traits::k_fa_stride];
+    uint16_t k[2][Traits::k_fa_bc * Traits::k_fa_stride];
+    uint16_t v[2][Traits::k_fa_bc * Traits::k_fa_stride];
 };
 
 template <class Traits, int k_nt = k_fa_nt>
 __device__ __forceinline__ void fa_issue_tile(uint16_t* dst, const uint16_t* src_head,
                                               int seq_valid, int j0, int tid) {
     constexpr int k_dch = Traits::k_head_dim_pad / 8;
-    constexpr int k_total = k_fa_bc * k_dch;
+    constexpr int k_total = Traits::k_fa_bc * k_dch;
 #pragma unroll
     for (int id = tid; id < k_total; id += k_nt) {
         const int row = id / k_dch;
@@ -189,6 +188,9 @@ flash_attention_kernel(const uint16_t* __restrict__ q_all, const uint16_t* __res
     static_assert(sizeof(FaSmem<Traits>) <= 49152);
     constexpr int k_nt = k_nw * 32;
     constexpr int k_br = k_nw * 16;
+    constexpr int k_bc = Traits::k_fa_bc;
+    constexpr int k_q_slots = k_br / k_bc;
+    static_assert(k_bc % 16 == 0 && k_br % k_bc == 0 && k_q_slots >= 1 && k_q_slots <= 2);
     constexpr int k_dch = Traits::k_head_dim_pad / 8;
     constexpr int k_o_tiles = Traits::k_head_dim / 8;
 
@@ -206,19 +208,20 @@ flash_attention_kernel(const uint16_t* __restrict__ q_all, const uint16_t* __res
     const uint16_t* v_head = v_all + head_off;
 
     fa_issue_tile<Traits, k_nt>(s.k[0], q_head, seq_valid, q0, tid);
-    if constexpr (k_nw == 8) {
-        fa_issue_tile<Traits, k_nt>(s.v[0], q_head, seq_valid, q0 + k_fa_bc, tid);
+    if constexpr (k_q_slots == 2) {
+        fa_issue_tile<Traits, k_nt>(s.k[1], q_head, seq_valid, q0 + k_bc, tid);
     }
     cp_async_commit();
     cp_async_wait<0>();
     __syncthreads();
 
     uint32_t qf[k_dch / 2][4];
-    const uint16_t* q_smem = (k_nw == 8 && warp >= 4) ? s.v[0] : s.k[0];
-    const int q_r = (warp & 3) * 16 + (lane & 15);
+    const int q_r = warp * 16 + (lane & 15);
+    const uint16_t* q_smem = s.k[q_r / k_bc];
+    const int q_smem_r = q_r % k_bc;
 #pragma unroll
     for (int kk = 0; kk < k_dch / 2; ++kk) {
-        ldmatrix_x4(qf[kk], &q_smem[Traits::smem_off(q_r, kk * 2 + (lane >> 4))]);
+        ldmatrix_x4(qf[kk], &q_smem[Traits::smem_off(q_smem_r, kk * 2 + (lane >> 4))]);
     }
     __syncthreads();
 
@@ -228,7 +231,7 @@ flash_attention_kernel(const uint16_t* __restrict__ q_all, const uint16_t* __res
     float row_m[2] = {-INFINITY, -INFINITY};
     float row_l[2] = {0.0f, 0.0f};
 
-    const int ntiles = (seq_valid + k_fa_bc - 1) / k_fa_bc;
+    const int ntiles = (seq_valid + k_bc - 1) / k_bc;
     fa_issue_tile<Traits, k_nt>(s.k[0], k_head, seq_valid, 0, tid);
     fa_issue_tile<Traits, k_nt>(s.v[0], v_head, seq_valid, 0, tid);
     cp_async_commit();
@@ -238,7 +241,7 @@ flash_attention_kernel(const uint16_t* __restrict__ q_all, const uint16_t* __res
         const int stage = tile & 1;
         const int next = stage ^ 1;
         if (tile + 1 < ntiles) {
-            const int j_next = (tile + 1) * k_fa_bc;
+            const int j_next = (tile + 1) * k_bc;
             fa_issue_tile<Traits, k_nt>(s.k[next], k_head, seq_valid, j_next, tid);
             fa_issue_tile<Traits, k_nt>(s.v[next], v_head, seq_valid, j_next, tid);
             cp_async_commit();
@@ -248,16 +251,16 @@ flash_attention_kernel(const uint16_t* __restrict__ q_all, const uint16_t* __res
         }
         __syncthreads();
 
-        float sc[k_fa_bc / 8][4];
+        float sc[k_bc / 8][4];
 #pragma unroll
-        for (int nt = 0; nt < k_fa_bc / 8; ++nt) {
+        for (int nt = 0; nt < k_bc / 8; ++nt) {
             sc[nt][0] = sc[nt][1] = sc[nt][2] = sc[nt][3] = 0.0f;
         }
 
 #pragma unroll
         for (int kk = 0; kk < k_dch / 2; ++kk) {
 #pragma unroll
-            for (int np = 0; np < k_fa_bc / 16; ++np) {
+            for (int np = 0; np < k_bc / 16; ++np) {
                 uint32_t kb[4];
                 // Maps lanes 0..31 to two 8x16 K tiles matching mma.m16n8k16.row.col B layout.
                 ldmatrix_x4(kb, &s.k[stage][Traits::smem_off(
@@ -268,11 +271,11 @@ flash_attention_kernel(const uint16_t* __restrict__ q_all, const uint16_t* __res
             }
         }
 
-        const int j0 = tile * k_fa_bc;
-        const bool partial = (j0 + k_fa_bc > seq_valid);
+        const int j0 = tile * k_bc;
+        const bool partial = (j0 + k_bc > seq_valid);
         float m_tile[2] = {-INFINITY, -INFINITY};
 #pragma unroll
-        for (int nt = 0; nt < k_fa_bc / 8; ++nt) {
+        for (int nt = 0; nt < k_bc / 8; ++nt) {
             sc[nt][0] *= Traits::k_scale_log2;
             sc[nt][1] *= Traits::k_scale_log2;
             sc[nt][2] *= Traits::k_scale_log2;
@@ -315,10 +318,10 @@ flash_attention_kernel(const uint16_t* __restrict__ q_all, const uint16_t* __res
         row_m[0] = m_new0;
         row_m[1] = m_new1;
 
-        uint32_t pa[k_fa_bc / 16][4];
+        uint32_t pa[k_bc / 16][4];
         float l_tile[2] = {0.0f, 0.0f};
 #pragma unroll
-        for (int kk = 0; kk < k_fa_bc / 16; ++kk) {
+        for (int kk = 0; kk < k_bc / 16; ++kk) {
             const float p00 = exp2f(sc[2 * kk][0] - m_new0);
             const float p01 = exp2f(sc[2 * kk][1] - m_new0);
             const float p02 = exp2f(sc[2 * kk][2] - m_new1);
@@ -342,7 +345,7 @@ flash_attention_kernel(const uint16_t* __restrict__ q_all, const uint16_t* __res
         }
 
 #pragma unroll
-        for (int kk = 0; kk < k_fa_bc / 16; ++kk) {
+        for (int kk = 0; kk < k_bc / 16; ++kk) {
 #pragma unroll
             for (int dp = 0; dp < k_dch / 2; ++dp) {
                 uint32_t vb[4];
