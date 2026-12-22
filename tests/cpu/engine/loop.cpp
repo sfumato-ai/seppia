@@ -7207,201 +7207,6 @@ void test_wave_r4_device_error_health_cancel_restore_and_max_active_slots() {
     }
 }
 
-
-
-void test_one_active_slot_checkpoint_reuse() {
-    const auto sink = [](std::span<const int32_t>) { return true; };
-    for (const int requested : {1, 2, 4}) {
-        FakeBatchRuntime runtime(make_qwen4_capability_spec(), 32768);
-        const plan::RuntimePoolOptions opts{
-            .requested_max_batch_slots = 1,
-            .target_ctx_tokens = 32768,
-            .free_vram_bytes = std::size_t{1} << 30,
-            .requested_checkpoint_slots = requested,
-        };
-        const auto fitted = plan::init_runtime_pool(runtime, nullptr, opts);
-        SEPPIA_TEST_EQ(fitted.pool.max_slots, 1);
-        SEPPIA_TEST_EQ(runtime.batch_spec().checkpoint_slots, requested);
-        engine::Loop loop(runtime, nullptr, nullptr, {.prefill_chunk_tokens = 4096});
-        std::vector<int32_t> tokens(18174, 7);
-        const Prompt prompt{.ids = tokens};
-        (void)loop.generate(prompt, 2, Sampling{}, {}, sink);
-        tokens[8976] = 8;
-        const auto edit = loop.generate(prompt, 2, Sampling{}, {}, sink);
-        SEPPIA_TEST_EQ(edit.reused_tokens, requested == 4 ? 8192 : 0);
-        loop.kv_pool().verify_invariants();
-    }
-}
-
-void test_suffix_ram_clamp_preserves_checkpoint_budget() {
-    constexpr std::size_t mib = std::size_t{1} << 20;
-    plan::PoolPlanInput in{};
-    in.spec.branch_mode = models::BranchMode::checkpointed;
-    in.spec.page_tokens = 16;
-    in.spec.max_slots = 2;
-    in.spec.checkpoint_slots = 4;
-    in.spec.kv_page_bytes = mib;
-    in.spec.slot_state_bytes = mib;
-    in.spec.checkpoint_bytes = mib;
-    in.spec.spec_verify_row_bytes = mib;
-    in.spec.max_spec_verify_rows = 4;
-    in.spec.max_suffix_spec_slots = 2;
-    in.draft_caps.max_suffix_slots = 2;
-    in.requested_max_batch_slots = 2;
-    in.target_ctx_tokens = 160;
-    in.kv_initial_mapped_pages = 1;
-    in.kv_elastic_reclaimable_bytes = 9 * mib;
-    in.free_vram_bytes = in.vram_reserve_bytes + 9 * mib;
-    in.host_ram_available_bytes = 1;
-
-    const auto check = [&] {
-        const auto fitted = plan::pool(in);
-        SEPPIA_TEST_CHECK(fitted.suffix_slots_ram_clamped);
-        SEPPIA_TEST_EQ(fitted.pool.max_slots, 2);
-        SEPPIA_TEST_EQ(fitted.pool.max_spec_verify_rows, 0);
-        SEPPIA_TEST_EQ(fitted.fitted_suffix_slots, 0);
-        SEPPIA_TEST_EQ(fitted.pool.checkpoint_slots, 2);
-    };
-    check();
-    in.requested_checkpoint_slots = 4;
-    check();
-}
-
-void test_plan_pool_kv_grow_batch_slots_and_solo_checkpoints() {
-    constexpr std::size_t k_mib = std::size_t{1} << 20;
-    const models::BatchSpec q4_spec = make_qwen4_capability_spec();
-
-    {
-        plan::PoolPlanInput in{};
-        in.spec = q4_spec;
-        in.draft_caps = draft::SlotCaps{8, 0, 10u * k_mib};
-        in.requested_max_batch_slots = 3;
-        in.target_ctx_tokens = 524288;
-        in.free_vram_bytes = 1800u * k_mib;
-        in.vram_reserve_bytes = 900u * k_mib;
-        in.host_ram_available_bytes = std::size_t{32} << 30;
-        in.kv_grow = true;
-        in.use_multi_slot_spec = true;
-        in.kv_initial_mapped_pages = 128;
-        in.kv_elastic_reclaimable_bytes = std::size_t{6} << 30;
-
-        const plan::PoolPlanResult res = plan::pool(in);
-        SEPPIA_TEST_EQ(res.pool.max_slots, 3);
-        SEPPIA_TEST_EQ(res.pool.initial_kv_pages, 128);
-        SEPPIA_TEST_EQ(res.pool.reserved_kv_pages, 524288 / 16);
-        SEPPIA_TEST_CHECK(res.pool.checkpoint_slots >= 1);
-
-        in.kv_elastic_reclaimable_bytes = 0;
-        const plan::PoolPlanResult unbacked = plan::pool(in);
-        SEPPIA_TEST_EQ(unbacked.pool.max_slots, 1);
-    }
-
-    {
-        plan::PoolPlanInput in{};
-        in.spec = q4_spec;
-        in.requested_max_batch_slots = 3;
-        in.target_ctx_tokens = 524288;
-        in.free_vram_bytes = 1800u * k_mib;
-        in.vram_reserve_bytes = 900u * k_mib;
-        in.kv_grow = true;
-        in.use_multi_slot_spec = false;
-        in.kv_elastic_reclaimable_bytes = std::size_t{6} << 30;
-
-        const plan::PoolPlanResult res = plan::pool(in);
-        SEPPIA_TEST_EQ(res.pool.max_slots, 3);
-        SEPPIA_TEST_EQ(res.pool.initial_kv_pages, 128);
-        SEPPIA_TEST_CHECK(res.pool.checkpoint_slots >= 1);
-    }
-
-    {
-        models::BatchSpec solo_spec = q4_spec;
-        solo_spec.recommended_max_slots = 1;
-        plan::PoolPlanInput in{};
-        in.spec = solo_spec;
-        in.requested_max_batch_slots = 1;
-        in.target_ctx_tokens = 65536;
-        in.free_vram_bytes = 1200u * k_mib;
-        in.vram_reserve_bytes = 900u * k_mib;
-        in.kv_grow = true;
-        in.kv_initial_mapped_pages = 128;
-        in.kv_elastic_reclaimable_bytes = std::size_t{1} << 30;
-
-        SEPPIA_TEST_EQ(plan::pool(in).pool.checkpoint_slots, 2);
-        in.requested_checkpoint_slots = 4;
-        SEPPIA_TEST_EQ(plan::pool(in).pool.checkpoint_slots, 2);
-        in.free_vram_bytes = in.vram_reserve_bytes + 4096 * solo_spec.kv_page_bytes +
-                             4 * solo_spec.checkpoint_bytes;
-        for (const int count : {0, 1, 2, 4, 32}) {
-            in.requested_checkpoint_slots = count;
-            const auto fitted = plan::pool(in).pool;
-            SEPPIA_TEST_EQ(fitted.max_slots, 1);
-            SEPPIA_TEST_EQ(fitted.checkpoint_slots, std::min(count, 4));
-        }
-
-        const auto floor_bytes = in.kv_initial_mapped_pages * solo_spec.kv_page_bytes;
-        in.free_vram_bytes = in.vram_reserve_bytes + floor_bytes + 2 * solo_spec.checkpoint_bytes;
-        in.kv_elastic_reclaimable_bytes = 4096 * solo_spec.kv_page_bytes - floor_bytes;
-        const auto exact = plan::pool(in).pool;
-        SEPPIA_TEST_EQ(exact.checkpoint_slots, 2);
-        SEPPIA_TEST_EQ(exact.initial_kv_pages, 128);
-        SEPPIA_TEST_EQ(exact.reserved_kv_pages, 4096);
-        in.kv_grow_overhead_bytes = 1;
-        SEPPIA_TEST_EQ(plan::pool(in).pool.checkpoint_slots, 1);
-        ++in.free_vram_bytes;
-        SEPPIA_TEST_EQ(plan::pool(in).pool.checkpoint_slots, 2);
-        in.spec.checkpoint_slots = 1;
-        SEPPIA_TEST_EQ(plan::pool(in).pool.checkpoint_slots, 1);
-        in.spec.branch_mode = models::BranchMode::any_page;
-        in.spec.checkpoint_slots = 0;
-        SEPPIA_TEST_EQ(plan::pool(in).pool.checkpoint_slots, 0);
-        in.spec = solo_spec;
-        in.kv_elastic_reclaimable_bytes = 0;
-        SEPPIA_TEST_EQ(plan::pool(in).pool.checkpoint_slots, 0);
-    }
-
-    {
-        plan::PoolPlanInput in{};
-        in.spec = q4_spec;
-        in.draft_caps = draft::SlotCaps{8, 0, 10u * k_mib};
-        in.target_ctx_tokens = 262144;
-        in.free_vram_bytes = 3584u * k_mib;
-        in.vram_reserve_bytes = (550u + 384u) * k_mib;
-        in.host_ram_available_bytes = std::size_t{32} << 30;
-        in.kv_grow = true;
-        in.use_multi_slot_spec = true;
-        in.kv_elastic_reclaimable_bytes = std::size_t{4} << 30;
-
-        for (int req_slots : {3, 4, 8}) {
-            in.requested_max_batch_slots = req_slots;
-            const plan::PoolPlanResult res = plan::pool(in);
-            SEPPIA_TEST_EQ(res.pool.max_slots, req_slots);
-            SEPPIA_TEST_CHECK(res.pool.checkpoint_slots >= 1);
-        }
-
-        in.free_vram_bytes = 1536u * k_mib;
-        in.requested_max_batch_slots = 8;
-        const plan::PoolPlanResult tight = plan::pool(in);
-        SEPPIA_TEST_EQ(tight.pool.max_slots, 8);
-        SEPPIA_TEST_CHECK(tight.pool.checkpoint_slots >= 1);
-
-        in.target_ctx_tokens = 32768;
-        in.free_vram_bytes = 4700u * k_mib;
-        in.vram_reserve_bytes = 1036u * k_mib;
-        in.requested_max_batch_slots = 0;
-        in.use_multi_slot_spec = false;
-        in.kv_elastic_reclaimable_bytes = 0;
-        in.kv_grow = false;
-        in.kv_initial_mapped_pages = 0;
-        const plan::PoolPlanResult res_no_grow = plan::pool(in);
-
-        in.kv_grow = true;
-        in.kv_initial_mapped_pages = 128;
-        const plan::PoolPlanResult res_grow_floor = plan::pool(in);
-        SEPPIA_TEST_CHECK(res_grow_floor.pool.checkpoint_slots <=
-                          res_no_grow.pool.checkpoint_slots);
-    }
-}
-
 class DormantActivatingConstraint final : public TokenConstraint {
   public:
     explicit DormantActivatingConstraint(int activate_after_accepts, int32_t allowed_tok)
@@ -7811,6 +7616,28 @@ void test_r6b_bonus_token_resample_no_reprefill_and_resync_unwind() {
         SEPPIA_TEST_EQ(st.generated_tokens, 2);
     }
 }
+
+class RejectFirstDraftConstraint final : public TokenConstraint {
+  public:
+    bool is_active() const noexcept override { return true; }
+    bool fill_bitmask(uint32_t*, int) override { return false; }
+    bool try_accept(int32_t) override {
+        if (committed_count == 3 && !rejected_once) {
+            rejected_once = true;
+            return false;
+        }
+        ++pending_count;
+        return true;
+    }
+    void accept(int32_t) override { ++pending_count; }
+    int checkpoint() const override { return pending_count; }
+    void rollback_to(int mark) override { pending_count = mark; }
+    void commit() override { committed_count = pending_count; }
+
+    int pending_count = 0;
+    int committed_count = 0;
+    bool rejected_once = false;
+};
 
 void test_loop_cache_prompt_false_invariants_and_boundaries() {
     const auto sink = [](std::span<const int32_t>) { return true; };

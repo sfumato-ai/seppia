@@ -585,19 +585,22 @@ KvEvictPolicy Loop::ensure_kv_capacity(int need_pages, uint64_t protected_id) {
     if (need_pages <= 0) return KvEvictPolicy::none;
     KvPoolStats ks = kv_pool_.stats();
     if (ks.free_pages >= need_pages) return KvEvictPolicy::none;
-    if (ks.mapped_pages < ks.reserved_max_pages) {
+    const int avail = ks.free_pages + ks.evictable_unpinned_pages();
+    if (avail < need_pages && ks.mapped_pages < ks.reserved_max_pages) {
         const GrowPageTargets gt =
-            grow_target_pages(ks, need_pages, ks.free_pages, kv_pool_.config().grow_step_pages);
+            grow_target_pages(ks, need_pages, avail, kv_pool_.config().grow_step_pages);
         (void)try_grow_kv_pages(gt.min_target, gt.pref_target);
         ks = kv_pool_.stats();
         if (ks.free_pages >= need_pages) return KvEvictPolicy::none;
     }
-    if (store_ != nullptr && kv_pool_.needs_eviction_park(need_pages)) {
-        (void)park_cached_branches_above(0, protected_id);
-    }
-    ks = kv_pool_.stats();
     if (ks.free_pages + ks.evictable_unpinned_pages() >= need_pages) {
+        if (store_ != nullptr && kv_pool_.needs_eviction_park(need_pages, false)) {
+            (void)park_cached_branches_above(0, protected_id);
+        }
         return KvEvictPolicy::unpinned;
+    }
+    if (store_ != nullptr && kv_pool_.needs_eviction_park(need_pages, true)) {
+        (void)park_cached_branches_above(0, protected_id);
     }
     return KvEvictPolicy::all;
 }

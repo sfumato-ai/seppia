@@ -1688,7 +1688,7 @@ void test_modelopt_nvfp4_radixark_qwen4_bundle() {
     SEPPIA_TEST_EQ(fp.lm_head_bytes, head_bf16.size());
 
     q4::PleHostTable ple_tbl;
-    const q4::PleParams pp = q4::PleParams::from_config(ModelConfig::qwen4_35b_a3b());
+    const q4::PleParams pp = make_small_ple_params(32, 128);
     SEPPIA_TEST_CHECK(ple_tbl.load_from_bundle(pp, bundle, false));
     SEPPIA_TEST_CHECK(ple_tbl.storage() == weights::Storage::fp8_e4m3);
     SEPPIA_TEST_EQ(ple_tbl.total_rows(), uint64_t{32});

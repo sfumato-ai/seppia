@@ -118,6 +118,7 @@ nlohmann::ordered_json build_summary_json(bool pass, const Totals& totals,
 
 namespace seppia::cli {
 
+using validate_core::k_logits_magic;
 inline constexpr std::uint64_t k_max_logits_header_bytes = std::uint64_t{64} << 20;
 inline constexpr std::size_t k_max_logits_vocab_size = std::size_t{16} << 20;
 

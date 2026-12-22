@@ -1346,8 +1346,12 @@ void test_footprint_nvfp4_and_alphabetical_ordering() {
         w.emit_tensors();
         w.write_to(gguf_path);
 
-        const gpu::ModelFootprint fp = models::probe_standard_footprint(
-            gguf_path, cfg, profile, {}, std::nullopt, std::nullopt, std::nullopt, false, true);
+        models::FootprintProbeInput in{};
+        in.model_path = gguf_path;
+        in.config = cfg;
+        in.profile = profile;
+        in.use_pruned_unembed = true;
+        const gpu::ModelFootprint fp = models::probe_standard_footprint(in);
         SEPPIA_TEST_EQ(fp.embed_bytes, math::align_up(emb_raw.size(), std::size_t{256}));
         SEPPIA_TEST_EQ(fp.lm_head_bytes, math::align_up(head_raw.size(), std::size_t{256}));
         SEPPIA_TEST_EQ(fp.static_dense_bytes, math::align_up(attn_raw.size(), std::size_t{256}));
@@ -1391,8 +1395,12 @@ void test_footprint_nvfp4_and_alphabetical_ordering() {
         }
         safetensors::write_file(st_path, tensors);
 
-        const gpu::ModelFootprint fp = models::probe_standard_footprint(
-            st_path, cfg, profile, {}, std::nullopt, std::nullopt, std::nullopt, false, true);
+        models::FootprintProbeInput in{};
+        in.model_path = st_path;
+        in.config = cfg;
+        in.profile = profile;
+        in.use_pruned_unembed = true;
+        const gpu::ModelFootprint fp = models::probe_standard_footprint(in);
         SEPPIA_TEST_EQ(fp.lm_head_bytes,
                        math::align_up(bf16_head.size() * sizeof(uint16_t), std::size_t{256}));
         SEPPIA_TEST_EQ(fp.static_dense_bytes, std::size_t{0});
@@ -1420,7 +1428,11 @@ void test_footprint_nvfp4_and_alphabetical_ordering() {
         w.emit_tensors();
         w.write_to(mxf_path);
 
-        const gpu::ModelFootprint fp = models::probe_standard_footprint(mxf_path, cfg, profile, {});
+        models::FootprintProbeInput in{};
+        in.model_path = mxf_path;
+        in.config = cfg;
+        in.profile = profile;
+        const gpu::ModelFootprint fp = models::probe_standard_footprint(in);
         SEPPIA_TEST_CHECK(fp.supports_cpu_miss_compute);
     }
 }

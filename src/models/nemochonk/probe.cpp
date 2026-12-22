@@ -383,10 +383,10 @@ gpu::ModelFootprint probe_nemochonk_footprint(const FootprintProbeInput& in) {
             has_mtp && arch.mtp.is_moe && !fp.moe_layers.empty() && fp.supports_cpu_miss_compute;
         if (tier_mtp_experts) {
             std::size_t mtp_exp_file_bytes = 0;
-            if (bundle_opt.has_value()) {
+            if (has_bundle) {
                 const std::string mtp_blk_prefix =
                     "blk." + std::to_string(arch.schedule.num_blocks()) + ".";
-                for (std::string_view nm : bundle_opt->names()) {
+                for (std::string_view nm : bundle.names()) {
                     const bool is_st_mtp_exp =
                         (nm.find("mtp_layers.") != std::string_view::npos &&
                          nm.find(".experts.") != std::string_view::npos);
@@ -394,7 +394,7 @@ gpu::ModelFootprint probe_nemochonk_footprint(const FootprintProbeInput& in) {
                         (nm.starts_with(mtp_blk_prefix) &&
                          nm.find("_exps") != std::string_view::npos);
                     if (!is_st_mtp_exp && !is_gguf_mtp_exp) continue;
-                    if (const auto* ti = bundle_opt->find(nm); ti != nullptr) {
+                    if (const auto* ti = bundle.find(nm); ti != nullptr) {
                         mtp_exp_file_bytes += math::align_up(ti->bytes, std::size_t{256});
                     }
                 }

@@ -802,7 +802,7 @@ class Loader {
             }
             if (bundle_.contains(model::gguf_scale_name(t.name))) {
                 const std::vector<float> factors =
-                    read_gguf_nvfp4_factors_f32(bundle_, t.name, k_experts);
+                    model::read_gguf_nvfp4_expert_scales(bundle_, t.name, k_experts, false);
                 out_fac = upload_f32(factors);
             }
             if (is_float_storage(t.storage) && t.storage != weights::Storage::bf16) {

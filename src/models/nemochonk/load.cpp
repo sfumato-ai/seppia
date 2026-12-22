@@ -1731,7 +1731,7 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
                                          const std::byte*& dev_out) -> cuda::PinnedHost {
                 std::string pin_err;
                 const std::size_t pin_headroom =
-                    layer_use_hybrid ? k_host_ram_floor : cuda::k_default_pin_headroom_bytes;
+                    layer_use_hybrid ? k_host_ram_floor : os::host_pin_headroom_bytes();
                 auto pin = cuda::try_pin(bytes, pin_headroom, &pin_err);
                 if (layer_use_hybrid) {
                     if (pin.has_value()) {

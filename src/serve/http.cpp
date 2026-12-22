@@ -516,7 +516,7 @@ struct Server::Impl {
                 res.set_header("Allow", std::string(allowed_public_methods(req.path, false)));
             }
             res.body = dump(
-                protocol_error_body(protocol_for_path(path), 405, "CORS preflight disabled"));
+                protocol_error_body(protocol_for_path(req.path), 405, "CORS preflight disabled"));
             return res;
         }
         res.status = 204;

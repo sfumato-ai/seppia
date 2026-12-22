@@ -753,7 +753,7 @@ BatchResult Sampler::download_and_commit(const BatchRequest& req, Stream stream,
         if (logprob_row_pinned_.bytes() >= row_bytes) {
             lp_row_dst = reinterpret_cast<float*>(logprob_row_pinned_.data());
         } else if (host_logprob_row_.empty()) {
-            auto pinned = cuda::try_pin(row_bytes, cuda::k_default_pin_headroom_bytes, nullptr,
+            auto pinned = cuda::try_pin(row_bytes, 0, nullptr,
                                         "logprob_row_pageable");
             if (pinned.has_value()) {
                 logprob_row_pinned_ = std::move(*pinned);

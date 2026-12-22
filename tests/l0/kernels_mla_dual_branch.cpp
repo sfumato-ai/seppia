@@ -1148,6 +1148,7 @@ int main(int argc, char** argv) {
     test_sparse_indexer_edges_and_graphs(ctx, fast);
     test_dual_branch_prefill_parity_and_scored_compress(ctx, fast);
     test_nonfinite_inputs_and_scales(ctx);
+    test_mla_wave_r6a_graph_and_splitk(ctx, fast);
     vram.check_clean("kernels_mla_dual_branch");
     std::printf("[PASS] kernels_mla_dual_branch\n");
     return 0;

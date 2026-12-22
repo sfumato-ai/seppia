@@ -380,8 +380,19 @@ void test_pruned_head_ordering_and_non_silent_oom() {
         perf::RequestScope init_scope(&engine_perf);
         model::PrunedHead::report_oom("test: pruned unembed OOM inside init_scope");
     }
+    SEPPIA_TEST_EQ(engine_perf.engine_note_count("pruned_unembed_oom"), std::size_t{1});
+    {
+        perf::RequestScope req_scope(&engine_perf);
+        SEPPIA_TEST_EQ(perf::state().engine_note_count("pruned_unembed_oom"), std::size_t{1});
+        SEPPIA_TEST_CHECK(perf::format_warnings(req_scope).find("pruned_unembed_oom") !=
+                          std::string::npos);
+        SEPPIA_TEST_CHECK(perf::format_warnings(req_scope).find("init_scope") !=
+                          std::string::npos);
+    }
+    SEPPIA_TEST_EQ(test::perf_engine_note_count("pruned_unembed_oom"), std::size_t{0});
+    model::PrunedHead::report_oom("test: pruned unembed OOM outside scope");
     SEPPIA_TEST_EQ(test::perf_engine_note_count("pruned_unembed_oom"), std::size_t{1});
-    SEPPIA_TEST_CHECK(test::perf_engine_note_reason("pruned_unembed_oom").find("init_scope") !=
+    SEPPIA_TEST_CHECK(test::perf_engine_note_reason("pruned_unembed_oom").find("outside scope") !=
                       std::string::npos);
     perf::state().reset_request();
     SEPPIA_TEST_EQ(test::perf_engine_note_count("pruned_unembed_oom"), std::size_t{1});

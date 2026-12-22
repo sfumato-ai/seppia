@@ -659,10 +659,7 @@ inline gpu::ModelFootprint probe_standard_footprint(
                 if (static_cast<std::size_t>(l) >= layer_expert_total.size()) {
                     layer_expert_total.resize(static_cast<std::size_t>(l) + 1u, 0u);
                 }
-                if (!is_host_scalar_scale_tensor(name, *ti)) {
-                    layer_expert_total[static_cast<std::size_t>(l)] +=
-                        math::align_up(ti->bytes, std::size_t{256});
-                }
+                layer_expert_total[static_cast<std::size_t>(l)] += ti->bytes;
                 if (!is_moe_aux_meta_tensor(name)) {
                     has_moe_weight_tensor = true;
                     const auto fmt = model::storage_to_expert(ti->storage);

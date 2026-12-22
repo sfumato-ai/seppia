@@ -979,6 +979,7 @@ int main(int argc, char** argv) {
         test_split_tiles_preserves_cache(fx);
         test_resize_shrink_and_regrow(fx);
         test_wide_fast_hit_and_miss();
+        test_remap_two_warp_simultaneous_miss();
         test_fetch_scratch_zero_lru_and_overflow(fast);
     });
 }

@@ -1290,7 +1290,7 @@ void DeepSeekRuntime::ensure_spec_buffers() {
     const std::size_t h_tok = add_h(sizeof(int32_t));
 
     std::byte* hbase = nullptr;
-    if (auto pinned = cuda::try_pin(hb, cuda::k_default_pin_headroom_bytes, nullptr,
+    if (auto pinned = cuda::try_pin(hb, 0, nullptr,
                                     "deepseek_spec_pageable")) {
         spec_buf_host_ = std::move(*pinned);
         hbase = static_cast<std::byte*>(spec_buf_host_.data());
