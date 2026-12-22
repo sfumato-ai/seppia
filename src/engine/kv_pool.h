@@ -319,6 +319,7 @@ class KvPool {
                                                      bool is_intermediate,
                                                      bool pin_as_prompt_end);
     bool is_checkpoint_pinned_by_active_slot_locked(int32_t ckpt_slot) const noexcept;
+    bool is_seal_checkpoint_in_use_locked(const SealCheckpoint& ckpt) const noexcept;
     void clear_prompt_end_pin_locked(int32_t ckpt_slot) noexcept;
     int32_t split_node_locked(int32_t node_id, int32_t split_pages);
     void schedule_evict_if_eligible_locked(int32_t node_id);

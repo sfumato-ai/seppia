@@ -451,7 +451,7 @@ int KvPool::evict_one_seal_checkpoint_locked(int32_t protected_ckpt, bool allow_
             if (c == protected_ckpt) continue;
             const SealCheckpoint& ckpt = seal_checkpoints_[static_cast<std::size_t>(c)];
             if (!ckpt.is_alive) continue;
-            if (!include_active_pinned && is_checkpoint_pinned_by_active_slot_locked(c)) continue;
+            if (!include_active_pinned && is_seal_checkpoint_in_use_locked(ckpt)) continue;
             const bool better = (best < 0) || (ckpt.is_intermediate && !best_intermediate) ||
                                 (ckpt.is_intermediate == best_intermediate &&
                                  ckpt.last_used_tick < best_tick);
@@ -999,7 +999,7 @@ KvCowResult KvPool::cow_page(int32_t slot_id, int32_t logical_page_idx) {
     if (old_ps.refcount == 1 && old_ps.radix_node == k_invalid_node) {
         return KvCowResult{old_pid, old_pid, false, true};
     }
-    if (free_page_count_ < 1) evict_pages_locked(1);
+    if (free_page_count_ < 1) evict_pages_locked(1, -1, true);
     if (free_page_count_ < 1) return KvCowResult{old_pid, -1, false, false};
 
     const int32_t new_pid = pop_free_page_locked();
@@ -1167,6 +1167,15 @@ bool KvPool::is_checkpoint_pinned_by_active_slot_locked(int32_t ckpt_slot) const
     return false;
 }
 
+bool KvPool::is_seal_checkpoint_in_use_locked(const SealCheckpoint& ckpt) const noexcept {
+    if (ckpt.sealed_node_id <= 0) return false;
+    const std::size_t last = static_cast<std::size_t>(ckpt.sealed_pages - 1);
+    return std::any_of(slots_.begin(), slots_.end(), [&](const ActiveSlot& s) {
+        return s.is_active && last < s.pages.size() &&
+               pages_[static_cast<std::size_t>(s.pages[last])].radix_node == ckpt.sealed_node_id;
+    });
+}
+
 void KvPool::clear_prompt_end_pin_locked(int32_t ckpt_slot) noexcept {
     if (ckpt_slot < 0) return;
     for (ActiveSlot& s : slots_) {
@@ -1254,7 +1263,7 @@ KvCheckpointResult KvPool::attach_seal_checkpoint_locked(
     }
 
     if (free_page_count_ + victim_tail_pages < tail_count) {
-        evict_pages_locked(tail_count - (free_page_count_ + victim_tail_pages), victim_ckpt);
+        evict_pages_locked(tail_count - (free_page_count_ + victim_tail_pages), victim_ckpt, true);
     }
     const int32_t live_victim_pages =
         (victim_ckpt >= 0 && seal_checkpoints_[static_cast<std::size_t>(victim_ckpt)].is_alive)

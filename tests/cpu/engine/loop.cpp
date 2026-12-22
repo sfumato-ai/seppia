@@ -5290,6 +5290,34 @@ void test_loop_seal_elastic_vmm_no_prompt_end_ckpt_self_evict_or_park() {
     }
 }
 
+void test_loop_seal_elastic_vmm_keeps_split_ckpts_of_running_request() {
+    const models::BatchSpec spec{.branch_mode = models::BranchMode::checkpointed,
+                                 .page_tokens = 16,
+                                 .min_prefix_align_tokens = 16,
+                                 .max_slots = 1,
+                                 .recommended_max_slots = 1,
+                                 .max_kv_pages = 2048,
+                                 .mapped_kv_pages = 64,
+                                 .checkpoint_slots = 2};
+    FakeBatchRuntime runtime(spec, 16384);
+    runtime.kv_format_override = kv::Format::seal4;
+    runtime.init_batch_pool({1, 2048, 64, 2, 0});
+    engine::Loop loop(runtime, nullptr, nullptr, engine::LoopConfig{.prefill_chunk_tokens = 4096});
+
+    std::vector<int32_t> prompt(9225);
+    for (std::size_t i = 0; i < prompt.size(); ++i) prompt[i] = 1000 + static_cast<int32_t>(i);
+    Prompt p{.ids = prompt};
+    p.checkpoint_splits = {9152, 9216, 0, 0};
+    p.checkpoint_split_count = 2;
+    const GenerateStats st = loop.generate(p, 320, Sampling{.temperature = 0.0f}, {},
+                                           [](std::span<const int32_t>) { return true; });
+    SEPPIA_TEST_EQ(st.generated_tokens, 320);
+    const std::span<const int32_t> ids(prompt);
+    SEPPIA_TEST_CHECK(loop.kv_pool().find_checkpoint_slot(ids.first(9152), {}, 0) >= 0);
+    SEPPIA_TEST_CHECK(loop.kv_pool().find_checkpoint_slot(ids.first(9216), {}, 0) >= 0);
+    loop.kv_pool().verify_invariants();
+}
+
 void test_loop_two_conversations_exceed_kv_pool_no_livelock() {
     auto make_tokens = [](int32_t base, int count) {
         std::vector<int32_t> out(static_cast<std::size_t>(count));
@@ -6740,6 +6768,7 @@ int main() {
         test_loop_split_classification_dedup_mod16_and_mid_ladder();
         test_loop_host_and_disk_async_bg_park_and_fast_stop();
         test_loop_seal_elastic_vmm_no_prompt_end_ckpt_self_evict_or_park();
+        test_loop_seal_elastic_vmm_keeps_split_ckpts_of_running_request();
         test_loop_two_conversations_exceed_kv_pool_no_livelock();
         test_loop_decode_preemption_monotonic_progress_and_cancel();
         test_checkpoint_idle_park_and_supersede_matrix();
