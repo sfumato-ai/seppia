@@ -23,7 +23,7 @@ Usage: `seppia <command> [MODEL] [options]`
 | `serve` | OpenAI-compatible (`/v1/chat/completions`, `/v1/completions`, `/v1/responses`), Anthropic-compatible (`/v1/messages`), OpenAPI 3.1.0 (`/openapi.json`) HTTP/SSE server and offline built-in chat UI (`/`) |
 | `warmup` | Prefill an agent system prompt + tool schemas once and park the KV cache on NVMe for instant Turn-1 restore |
 | `suffix-build` | Build a read-only mmap Tier-2 suffix drafting corpus (`.bin`) from OpenCode / Claude Code history or local files |
-| `bench` | End-to-end throughput and `llm-serving-bench` v3.3 benchmark runner |
+| `bench` | Offline throughput and `llm-serving-bench` v3.3 harness (no HTTP server; use external [`truetok`](https://github.com/chenwainuo/truetok) against `seppia serve` for official quality + serving benchmarks) |
 | `ppl` | Exact teacher-forced cross-entropy NLL and perplexity evaluation via `LogitsSession` |
 | `validate` | Verify full-vocab logits, greedy generation paths, and speculative decoding invariance |
 | `plan` | Dry-run GPU/RAM/NVMe memory planner (reads checkpoint headers only) |
@@ -67,7 +67,7 @@ Shared by `serve`, `bench`, `ppl`, `validate`, `warmup`, and `plan`. Flags marke
 | `--max-batch auto\|N` | `SEPPIA_MAX_BATCH` | `auto` | Maximum concurrent batch slots (`auto` or `1..64`) |
 | `--checkpoint-slots auto\|N` *(advanced)* | `SEPPIA_CHECKPOINT_SLOTS` | `auto` | Maximum recurrent checkpoints in VRAM per engine. `0` disables snapshots. `1..32` requests up to that many even with a single batch slot. |
 | `--cache-isolation {global,tenant,off}` | `SEPPIA_CACHE_ISOLATION` | `global` | KV prefix cache isolation mode |
-| `--itl-target-ms N` *(advanced)* | `SEPPIA_ITL_TARGET_MS` | `0` (off) | Target inter-token latency in ms for chunked prefill (`0` disables) |
+| `--itl-target-ms N` *(advanced)* | `SEPPIA_ITL_TARGET_MS` | `0` (auto 100ms) | Target inter-token latency in ms for chunked prefill (`0` = auto 100ms) |
 | `--ple-path PATH`, `--ple PATH` *(advanced)* | `SEPPIA_PLE_PATH` | Auto-discovered | External Qwen4 Per-Layer Embedding (PLE) n-gram table checkpoint path (`--ple` aliases `--ple-path`) |
 | `--ple-io {auto,direct,mmap,ram}` *(advanced)* | `SEPPIA_PLE_IO` | `auto` | Qwen4 PLE n-gram table I/O mode (`auto` prefers pinned UVA RAM -> `mmap` -> `direct`; `direct` forces batched async `O_DIRECT` SSD streaming; `mmap` uses OS page cache; `ram` pins in host RAM via UVA) |
 | `--ple-cache auto\|off\|SIZE` *(advanced)* | `SEPPIA_PLE_CACHE` | `auto` | Bounded direct-mapped host-RAM cache for `io=direct` SSD-streamed PLE tables (`auto` sizes up to `min(spare/4, 2 GiB, table/4)`, `off`/`none`/`0` disables, bare integer is MiB, or specify a unit like `512mb`/`1gb`) |
@@ -81,6 +81,7 @@ Shared by `serve`, `bench`, `ppl`, `validate`, `warmup`, and `plan`. Flags marke
 | `--qcache-dir DIR` *(advanced)* | `SEPPIA_QCACHE_DIR` | `~/.cache/seppia/qcache` | Directory for the on-disk quantized dense weight cache (`.qcache`) |
 | `--qcache [on\|off]`, `--no-qcache` *(advanced)* | `SEPPIA_QCACHE`, `SEPPIA_NO_QCACHE` | `on` | On-disk quantized dense weight cache (`--qcache on` overrides `SEPPIA_NO_QCACHE=1`) |
 | `--cuda-graphs [on\|off]`, `--no-cuda-graphs` *(advanced)* | `SEPPIA_CUDA_GRAPHS` | `on` | CUDA Graph capture and replay (`--cuda-graphs on` overrides `SEPPIA_CUDA_GRAPHS=0`) |
+| `--strict-fastpath [on\|off]`, `--no-strict-fastpath` *(advanced)* | `SEPPIA_STRICT_FASTPATH` | `off` | Fail on any `[seppia:perf:warn]` fast-path drop or fallback (`on/off/1/0/true/false`; bare `--strict-fastpath` sets `on`; `--no-strict-fastpath` aliases `off`) |
 
 ### `--quant` Components & Allowed Formats
 
@@ -126,7 +127,7 @@ Shared engine flags controlling speculative decoding. `--drafter` and `--spec` a
 |---|---|---|---|
 | `--drafter {auto,none,dspark,dflash2,mtp,suffix,hybrid}` | `SEPPIA_DRAFTER` | `auto` | Speculative drafter backend (`auto`: GPU profile default + `DFlash2` auto-discovery) |
 | `--spec` | — | `false` | Shorthand for `--drafter dspark` (mutually exclusive with `--drafter`) |
-| `--drafter-path PATH` | `SEPPIA_DRAFTER_PATH` | `<MODEL>/dflash2` or `<MODEL>-DFlash2` | Path to external drafter weights (`DFlash2` / `DSpark`); fails fast if path does not exist or if combined with `--drafter none` |
+| `--drafter-path PATH` | `SEPPIA_DRAFTER_PATH` | `<MODEL>/dflash2`, `<MODEL>-DFlash2`, `<MODEL>-assistant`, or `dflash-*.gguf` | Path to external drafter weights (`DFlash2` / `DSpark`); fails fast if path does not exist or if combined with `--drafter none` |
 | `--draft-tokens N`, `--drafter-tokens` *(advanced)* | `SEPPIA_DRAFT_TOKENS` | `7` | Maximum speculative draft tokens per round in `[1, 16]` (clamped per drafter: `<= 7` for `dspark`/`mtp`/`suffix`, `<= block_size - 1` for `dflash2`) |
 | `--draft-shortlist PATH`, `--drafter-shortlist` *(advanced)* | `SEPPIA_DRAFT_SHORTLIST` | — | Custom `uint32` draft vocabulary shortlist binary for `DSpark` |
 | `--draft-experts N`, `--drafter-experts` *(advanced)* | `SEPPIA_DRAFT_EXPERTS` | `0` (all) | Active expert subset for native drafter (`0` keeps all, or `[3, 128]`) |
@@ -193,7 +194,7 @@ When `--profile auto` (the default) is active, `seppia` detects RTX 3090 (`sm_86
 | `auto` (`< 30 GiB`) | `int8` | `k8v4` *(Inkling2)* / `int8` *(Qwen4)* | `auto` (`<= 512K`) | `2048` | `dspark` | `on` | `off` | Auto-selected from GPU `Facts` |
 | `none` | `bf16` | `fp8` *(or `int8`)* | `65536` | `2048` | `none` | `off` | `on` | Unoptimized baseline (`gates_router=non_coop`, `l2_hints` if supported) |
 
-> **Per-model KV support:** `k8v4`, `int4`, `fp4`, `tq4`, and `tq3` are Inkling-2-Mini only. Qwen4 rejects `--quant kv=k8v4` and supports `bf16`, `fp8`, `int8`, `seal4`, `seal42`, `seal3`, and `seal2` (defaulting to `int8` on `3090`/`4090` when `--quant kv=...` is not passed).
+> **Per-model KV support:** `k8v4`, `int4`, `fp4`, `tq4`, and `tq3` are Inkling-2-Mini only. Qwen4, Qwen3.6, NemoChonk, and Muse-Glimmer-1.5-30B support `bf16`, `fp8`, `int8`, `seal4`, `seal42`, `seal3`, and `seal2` (defaulting to `int8` on `3090`/`4090` for Qwen4/NemoChonk, or `fp8` on `sm_89+` / `int8` on `sm_86` for Muse-Glimmer-1.5-30B when `--quant kv=...` is omitted).
 
 ### Warmup Prefix Presets (`seppia warmup --preset`)
 
@@ -341,6 +342,8 @@ temperature = 0.0
 ## 10. Subcommand-Specific Flags
 
 ### `seppia bench`
+
+Built-in offline throughput harness (`llm-serving-bench` v3.3 and synthetic smoke/long sweeps) with no HTTP server overhead. For published quality and live-serving comparisons, run [`truetok`](https://github.com/chenwainuo/truetok) (`truetok eval --tier core`) against `seppia serve`.
 
 Accepts all [Engine](#2-engine--model-loading-flags) flags plus:
 
@@ -495,13 +498,14 @@ All CLI flags take precedence over environment variables. Engine environment var
 | `SEPPIA_KV_DISK_BUDGET` | `--kv-disk-budget` | `16gb` *(when disk enabled)* | NVMe KV parking byte budget (`SIZE`, `> 0`) |
 | `SEPPIA_MIN_PARK_TOKENS` | `--min-park-tokens` | `256` | Minimum prompt tokens eligible for KV parking (`>= 0`) |
 | `SEPPIA_CUDA_GRAPHS` | `--cuda-graphs` | `1` (on) | Boolean; enable (`1`) or disable (`0`) CUDA Graph capture/replay |
+| `SEPPIA_STRICT_FASTPATH` | `--strict-fastpath` | `0` (off) | Boolean; fail on any `[seppia:perf:warn]` fast-path drop or fallback (`1` enables, `0` disables) |
 | `SEPPIA_KV_GROW` | `--kv-grow` | `1` (on) | Boolean; enable (`1`) or disable (`0`) elastic CUDA VMM KV cache growth |
 | `SEPPIA_PROMPT_SKIP` | `--prompt-skip` | `1` (on) | Boolean; enable (`1`) or disable (`0`) prefill tail-only prompt skip |
 | `SEPPIA_MULTI_SLOT_SPEC` | `--multi-slot-spec` | `1` (on) | Boolean; enable (`1`) or disable (`0`) multi-slot speculative decoding |
 | `SEPPIA_MAX_BATCH` | `--max-batch` | `auto` | Maximum concurrent batch slots (`auto` or `1..64`) |
 | `SEPPIA_CHECKPOINT_SLOTS` | `--checkpoint-slots` | `auto` | Recurrent checkpoint limit (`auto` or `0..32`) |
 | `SEPPIA_CACHE_ISOLATION` | `--cache-isolation` | `global` | KV prefix cache isolation mode: `global`, `tenant`, or `off` |
-| `SEPPIA_ITL_TARGET_MS` | `--itl-target-ms` | `0` (off) | Target inter-token latency in ms for chunked prefill (`>= 0`) |
+| `SEPPIA_ITL_TARGET_MS` | `--itl-target-ms` | `0` (auto 100ms) | Target inter-token latency in ms for chunked prefill (`>= 0`; `0` = auto 100ms) |
 | `SEPPIA_PRUNED_UNEMBED` | — | `1` (on) | Boolean; enable (`1`) or disable (`0`) exact Tensor Core pruned unembedding |
 | `SEPPIA_L2_HINTS` | — | GPU default | Override L2 cache hint policy: `off` or `evict_first` (requires CUDA 13.4+ build/runtime, driver 12.4+, `sm_80+`) |
 | `SEPPIA_PDL` | — | GPU default | Override Programmatic Dependent Launch: `off` or `on` (requires `sm_90+`) |
@@ -519,6 +523,7 @@ All CLI flags take precedence over environment variables. Engine environment var
 | `SEPPIA_DRAFT_TOKENS` | `--draft-tokens` | `7` | Maximum speculative draft tokens per round in `[1, 16]` |
 | `SEPPIA_DFLASH2_VOCAB` | — | `0` (auto) | Integer override for `DFlash2` draft unembedding vocabulary rows (clamped to `[selector_top_k, valid_vocab]`) |
 | `SEPPIA_DFLASH2_HOST_CODEBOOKS` | — | `1` (on) | Boolean; place `DFlash2` selector codebooks in pinned host RAM via zero-copy UVA (`1` = host RAM with automatic VRAM fallback, `0` = VRAM) |
+| `SEPPIA_DFLASH2_SUFFIX` | — | `1` (on) | Boolean; wrap `DFlash2` with suffix-hybrid drafting (`1` = enabled, `0` = pure `DFlash2`) |
 | `SEPPIA_MTP_TAU` | `--min-confidence` | `0.65` | Float fallback confidence cutoff for Qwen4 Native MTP when `--min-confidence` / `SEPPIA_MIN_CONFIDENCE` is not explicitly set |
 | `SEPPIA_MTP_STEPS` | `--draft-tokens` | `6` *(when `tau > 0`)* / `2` | Integer fallback draft step count for Qwen4 Native MTP when `--draft-tokens` / `SEPPIA_DRAFT_TOKENS` is not explicitly set |
 | `SEPPIA_MTP_VOCAB` | — | `0` (auto) | Integer override for Qwen4 MTP vocabulary shortlist size |
