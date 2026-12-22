@@ -48,8 +48,8 @@ quantize_bf16_to_nvfp4_swz_kernel(const uint16_t* __restrict__ x_bf16, int m, in
 
     const auto* xr = reinterpret_cast<const uint4*>(
         x_bf16 + static_cast<std::size_t>(r) * static_cast<std::size_t>(n_blks) * 16u);
-    const uint4 v0 = __ldg(xr + 2 * kb);
-    const uint4 v1 = __ldg(xr + 2 * kb + 1);
+    const uint4 v0 = pdl_load_gpu_relaxed_u4(xr + 2 * kb);
+    const uint4 v1 = pdl_load_gpu_relaxed_u4(xr + 2 * kb + 1);
     const float blk_amax = fmaxf(nvfp4::bf16x8_finite_amax(v0), nvfp4::bf16x8_finite_amax(v1));
     const float raw_sc = (blk_amax * inv_act_scale) * (1.0f / nvfp4::k_e2m1_max);
     const uint8_t sc = nvfp4::f32_to_ue4m3_rn(raw_sc);
@@ -115,10 +115,10 @@ swiglu_quantize_bf16_to_nvfp4_swz_kernel(const uint16_t* __restrict__ gate_up_bf
     const uint16_t* const row = gate_up_bf16 + static_cast<std::size_t>(r) * (2u * inter);
     const auto* gr = reinterpret_cast<const uint4*>(row);
     const auto* ur = reinterpret_cast<const uint4*>(row + inter);
-    const uint4 g0 = __ldg(gr + 2 * kb);
-    const uint4 g1 = __ldg(gr + 2 * kb + 1);
-    const uint4 u0 = __ldg(ur + 2 * kb);
-    const uint4 u1 = __ldg(ur + 2 * kb + 1);
+    const uint4 g0 = pdl_load_gpu_relaxed_u4(gr + 2 * kb);
+    const uint4 g1 = pdl_load_gpu_relaxed_u4(gr + 2 * kb + 1);
+    const uint4 u0 = pdl_load_gpu_relaxed_u4(ur + 2 * kb);
+    const uint4 u1 = pdl_load_gpu_relaxed_u4(ur + 2 * kb + 1);
 
     float y0[8];
     float y1[8];

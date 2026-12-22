@@ -328,7 +328,7 @@ void small_gemm_bf16(const void* x_bf16, int m, int cols, const weights::Dense& 
     const auto* ds = reinterpret_cast<const float2*>(static_cast<const std::byte*>(ws) + qs_bytes);
     const bool use_pdl = (paths.pdl == gpu::PdlMode::on) && facts.has_pdl;
     const bool use_l2 = (paths.l2_hints == gpu::L2HintMode::evict_first) && facts.has_l2_evict_first;
-    if (m > k_max_batch_decode_m) {
+    if (m > k_max_batch_decode_m || (m > 16 && epi.kind != DenseEpilogueKind::none)) {
         detail::s8tc_tiled_gemm_q8(w, m, qs, ds, out_bf16, facts, use_pdl, use_l2, stream, epi);
         return;
     }

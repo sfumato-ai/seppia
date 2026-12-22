@@ -44,7 +44,7 @@ quantize_8bit_row_kernel(const uint16_t* __restrict__ x, int rows, uint8_t* __re
     __nv_bfloat162 vmax = __float2bfloat162_rn(0.0f);
 #pragma unroll
     for (int i = 0; i < k_u4; ++i) {
-        const uint4 v = __ldg(xr + i * k_lanes + lane);
+        const uint4 v = pdl_load_gpu_relaxed_u4(xr + i * k_lanes + lane);
         buf[i] = v;
         vmax = __hmax2(vmax, __habs2(*reinterpret_cast<const __nv_bfloat162*>(&v.x)));
         vmax = __hmax2(vmax, __habs2(*reinterpret_cast<const __nv_bfloat162*>(&v.y)));
@@ -85,7 +85,7 @@ quantize_8bit_generic_kernel(const uint16_t* __restrict__ x, int rows, int cols,
     float amax = 0.0f;
     for (int i = lane; i < cols8; i += 32) {
         float f[8];
-        unpack_bf16x8(__ldg(xr + i), f);
+        unpack_bf16x8(pdl_load_gpu_relaxed_u4(xr + i), f);
 #pragma unroll
         for (int j = 0; j < 8; ++j) amax = fmaxf(amax, fabsf(f[j]));
     }
@@ -97,7 +97,7 @@ quantize_8bit_generic_kernel(const uint16_t* __restrict__ x, int rows, int cols,
     auto* qr = reinterpret_cast<uint2*>(out + static_cast<std::size_t>(row) * cols);
     for (int i = lane; i < cols8; i += 32) {
         float f[8];
-        unpack_bf16x8(__ldg(xr + i), f);
+        unpack_bf16x8(pdl_load_gpu_relaxed_u4(xr + i), f);
         qr[i] = pack_8bit_x8<k_is_fp8>(f, inv_s);
     }
 }

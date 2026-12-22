@@ -30,7 +30,7 @@ __device__ __forceinline__ float dot_bf16_vec(const uint16_t* __restrict__ a_row
     const auto* x4 = reinterpret_cast<const uint4*>(x_row);
     for (int i = tid; i < n8; i += k_threads) {
         const uint4 av = __ldg(a4 + i);
-        const uint4 xv = __ldg(x4 + i);
+        const uint4 xv = x4[i];
         acc = fmaf(bf16_lo_to_f32(av.x), bf16_lo_to_f32(xv.x), acc);
         acc = fmaf(bf16_hi_to_f32(av.x), bf16_hi_to_f32(xv.x), acc);
         acc = fmaf(bf16_lo_to_f32(av.y), bf16_lo_to_f32(xv.y), acc);
@@ -42,7 +42,7 @@ __device__ __forceinline__ float dot_bf16_vec(const uint16_t* __restrict__ a_row
     }
     const int tail_start = n8 << 3;
     for (int c = tail_start + tid; c < cols; c += k_threads) {
-        acc = fmaf(bf16_bits_to_f32(__ldg(a_row + c)), bf16_bits_to_f32(__ldg(x_row + c)), acc);
+        acc = fmaf(bf16_bits_to_f32(__ldg(a_row + c)), bf16_bits_to_f32(x_row[c]), acc);
     }
     return acc;
 }
@@ -140,9 +140,9 @@ proj_a_expert_kernel(const uint16_t* __restrict__ x, const int32_t* __restrict__
     const int r = static_cast<int>(blockIdx.x);
     const int pos = static_cast<int>(blockIdx.y);
     const int x_idx =
-        k_per_slot_x ? pos : (k_routed ? __ldg(pair_token + pos) : (pos / top_k));
+        k_per_slot_x ? pos : (k_routed ? pair_token[pos] : (pos / top_k));
     const int e =
-        (a_experts == 1) ? 0 : __ldg(idx + (k_routed ? __ldg(pair_dst + pos) : pos));
+        (a_experts == 1) ? 0 : idx[k_routed ? pair_dst[pos] : pos];
     if (e < 0) {
         if (threadIdx.x == 0) z[static_cast<std::size_t>(pos) * rank + r] = 0.0f;
         return;
@@ -169,15 +169,15 @@ proj_b_gu_dual_kernel(const float* __restrict__ z1, const float* __restrict__ z3
     const int lane8 = tid & (k_b_group - 1);
     const int col = static_cast<int>(blockIdx.x) * k_b_rows_per_block + row_local;
     const int pos = static_cast<int>(blockIdx.y);
-    const int slot = k_routed ? __ldg(pair_dst + pos) : pos;
-    const int e = __ldg(idx + slot);
+    const int slot = k_routed ? pair_dst[pos] : pos;
+    const int e = idx[slot];
     if (e < 0) {
         if (lane8 == 0 && col < inter) {
             delta_gu[static_cast<std::size_t>(pos) * inter + col] = make_float2(0.0f, 0.0f);
         }
         return;
     }
-    const int tok = k_routed ? __ldg(pair_token + pos) : (pos / top_k);
+    const int tok = k_routed ? pair_token[pos] : (pos / top_k);
     const std::size_t z_off = static_cast<std::size_t>(tok) * rank;
     const bool vec8 = ((rank & 7) == 0);
 
@@ -187,8 +187,8 @@ proj_b_gu_dual_kernel(const float* __restrict__ z1, const float* __restrict__ z3
     for (int r0 = 0; r0 < rank; r0 += k_z_tile) {
         const int r_end = min(rank - r0, k_z_tile);
         if (tid < r_end) {
-            sh_z1[tid] = __ldg(z1 + z_off + r0 + tid);
-            sh_z3[tid] = __ldg(z3 + z_off + r0 + tid);
+            sh_z1[tid] = z1[z_off + r0 + tid];
+            sh_z3[tid] = z3[z_off + r0 + tid];
         }
         __syncthreads();
         if (col < inter) {
@@ -223,9 +223,9 @@ proj_b_gu_kernel(const float* __restrict__ z, const int32_t* __restrict__ idx,
     const int lane8 = tid & (k_b_group - 1);
     const int col = static_cast<int>(blockIdx.x) * k_b_rows_per_block + row_local;
     const int pos = static_cast<int>(blockIdx.y);
-    const int tok = k_routed ? __ldg(pair_token + pos) : (pos / top_k);
-    const int slot = k_routed ? __ldg(pair_dst + pos) : pos;
-    const int e = (b_experts == 1) ? 0 : __ldg(idx + slot);
+    const int tok = k_routed ? pair_token[pos] : (pos / top_k);
+    const int slot = k_routed ? pair_dst[pos] : pos;
+    const int e = (b_experts == 1) ? 0 : idx[slot];
     if (e < 0) {
         if (lane8 == 0 && col < inter && !accum) {
             delta_gu[static_cast<std::size_t>(pos) * inter + col] = make_float2(0.0f, 0.0f);
@@ -241,7 +241,7 @@ proj_b_gu_kernel(const float* __restrict__ z, const int32_t* __restrict__ idx,
     float acc = 0.0f;
     for (int r0 = 0; r0 < rank; r0 += k_z_tile) {
         const int r_end = min(rank - r0, k_z_tile);
-        if (tid < r_end) sh_z[tid] = __ldg(z_row + r0 + tid);
+        if (tid < r_end) sh_z[tid] = z_row[r0 + tid];
         __syncthreads();
         if (b_row != nullptr) {
             acc += dot_b_row_chunk(b_row + r0, sh_z, r_end, lane8, vec8);
@@ -253,15 +253,19 @@ proj_b_gu_kernel(const float* __restrict__ z, const int32_t* __restrict__ idx,
     if (lane8 == 0 && col < inter) {
         const float val = acc * scale;
         const std::size_t oi = static_cast<std::size_t>(pos) * inter + col;
-        float2 cur = (accum || !zero_other) ? delta_gu[oi] : make_float2(0.0f, 0.0f);
-        if constexpr (k_field == 0) {
-            cur.x = accum ? (cur.x + val) : val;
-            if (zero_other) cur.y = 0.0f;
+        if (!accum && !zero_other) {
+            reinterpret_cast<float*>(delta_gu + oi)[k_field] = val;
         } else {
-            cur.y = accum ? (cur.y + val) : val;
-            if (zero_other) cur.x = 0.0f;
+            float2 cur = accum ? delta_gu[oi] : make_float2(0.0f, 0.0f);
+            if constexpr (k_field == 0) {
+                cur.x = accum ? (cur.x + val) : val;
+                if (zero_other) cur.y = 0.0f;
+            } else {
+                cur.y = accum ? (cur.y + val) : val;
+                if (zero_other) cur.x = 0.0f;
+            }
+            delta_gu[oi] = cur;
         }
-        delta_gu[oi] = cur;
     }
 }
 
@@ -269,7 +273,7 @@ __global__ void __launch_bounds__(k_threads)
 build_slot_to_pos_kernel(const int32_t* __restrict__ pair_dst, int total_pairs,
                          int32_t* __restrict__ slot_to_pos) {
     const int pos = static_cast<int>(blockIdx.x) * k_threads + static_cast<int>(threadIdx.x);
-    if (pos < total_pairs) slot_to_pos[__ldg(pair_dst + pos)] = pos;
+    if (pos < total_pairs) slot_to_pos[pair_dst[pos]] = pos;
 }
 
 template <bool k_routed>
@@ -284,8 +288,8 @@ weighted_sum_z_kernel(const float* __restrict__ z, const float* __restrict__ wts
     const int base_slot = tok * top_k;
     for (int k = 0; k < top_k; ++k) {
         const int slot = base_slot + k;
-        const int src_pos = k_routed ? __ldg(slot_to_pos + slot) : slot;
-        acc = fmaf(__ldg(wts + slot), __ldg(z + static_cast<std::size_t>(src_pos) * rank + r), acc);
+        const int src_pos = k_routed ? slot_to_pos[slot] : slot;
+        acc = fmaf(wts[slot], z[static_cast<std::size_t>(src_pos) * rank + r], acc);
     }
     z_sum[static_cast<std::size_t>(tok) * rank + r] = acc;
 }
@@ -316,7 +320,7 @@ down_b_broadcast_add_kernel(const float* __restrict__ z_sum, const uint16_t* __r
     float acc = 0.0f;
     for (int r0 = 0; r0 < rank; r0 += k_z_tile) {
         const int r_end = min(rank - r0, k_z_tile);
-        if (tid < r_end) sh_z[tid] = __ldg(z_row + r0 + tid);
+        if (tid < r_end) sh_z[tid] = z_row[r0 + tid];
         __syncthreads();
         if (b_row != nullptr) {
             acc += dot_b_row_chunk(b_row + r0, sh_z, r_end, lane8, vec8);
@@ -348,8 +352,8 @@ down_b_expert_add_kernel(const float* __restrict__ z, const int32_t* __restrict_
     const int base_slot = tok * top_k;
     for (int k = 0; k < top_k; ++k) {
         const int slot = base_slot + k;
-        const int src_pos = k_routed ? __ldg(slot_to_pos + slot) : slot;
-        const int e = __ldg(idx + slot);
+        const int src_pos = k_routed ? slot_to_pos[slot] : slot;
+        const int e = idx[slot];
         if (e < 0) continue;
         const uint16_t* b_row =
             (ch < hidden) ? (b + (static_cast<std::size_t>(e) * hidden + ch) * rank) : nullptr;
@@ -357,7 +361,7 @@ down_b_expert_add_kernel(const float* __restrict__ z, const int32_t* __restrict_
         for (int r0 = 0; r0 < rank; r0 += k_z_tile) {
             const int r_end = min(rank - r0, k_z_tile);
             if (tid < r_end) {
-                sh_z[tid] = __ldg(z + static_cast<std::size_t>(src_pos) * rank + r0 + tid);
+                sh_z[tid] = z[static_cast<std::size_t>(src_pos) * rank + r0 + tid];
             }
             __syncthreads();
             if (b_row != nullptr) {
@@ -365,7 +369,7 @@ down_b_expert_add_kernel(const float* __restrict__ z, const int32_t* __restrict_
             }
             __syncthreads();
         }
-        total = fmaf(__ldg(wts + slot), acc, total);
+        total = fmaf(wts[slot], acc, total);
     }
 
     total = reduce_group8(total);
@@ -392,17 +396,19 @@ __device__ __forceinline__ void apply_conv_ch(int ch, int m, int hidden, const f
             if (idx == 1) v = cs1;
             else if (idx == 2) v = cs2;
 #pragma unroll
-            for (int mm = 0; mm < k_max_m; ++mm) {
-                if (idx == 3 + mm) v = s[mm];
+            for (int k = 0; k < k_max_m; ++k) {
+                if (idx == 3 + k) v = s[k];
             }
             return v;
         };
-        for (int mm = 0; mm < m; ++mm) {
+#pragma unroll
+        for (int mm = 0; mm < k_max_m; ++mm) {
+            if (mm >= m) break;
             int i1 = 2;
             int i2 = 1;
             int i3 = 0;
-            decode_tree_ancestors(__ldg(tree_mask + mm), mm, i1, i2, i3);
-            const float v0 = load_e(3 + mm);
+            decode_tree_ancestors(tree_mask[mm], mm, i1, i2, i3);
+            const float v0 = s[mm];
             out[static_cast<std::size_t>(mm) * hidden + ch] =
                 conv4_residual(cw, load_e(i3), load_e(i2), load_e(i1), v0);
             if (conv_hist != nullptr) conv_hist[static_cast<std::size_t>(mm) * hidden + ch] = v0;
@@ -459,7 +465,7 @@ down_b_broadcast_conv_decode_kernel(const float* __restrict__ z_sum, const uint1
         const int r_end = min(rank - r0, k_z_tile);
         if (tid < r_end) {
             for (int mm = 0; mm < m; ++mm) {
-                sh_z[mm][tid] = __ldg(z_sum + static_cast<std::size_t>(mm) * rank + r0 + tid);
+                sh_z[mm][tid] = z_sum[static_cast<std::size_t>(mm) * rank + r0 + tid];
             }
         }
         __syncthreads();

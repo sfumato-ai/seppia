@@ -50,7 +50,7 @@ quantize_mxfp8_bf16_kernel(const uint16_t* __restrict__ x_bf16, int rows, int co
     float amax = 0.0f;
 #pragma unroll
     for (int q = 0; q < 4; ++q) {
-        v[q] = __ldg(src + q);
+        v[q] = pdl_load_gpu_relaxed_u4(src + q);
         amax = fmaxf(amax, nvfp4::bf16x8_finite_amax(v[q]));
     }
     uint8_t sc = 0x7Fu;

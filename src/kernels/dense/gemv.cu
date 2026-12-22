@@ -641,6 +641,11 @@ void run_gemv(const void* x_bf16, int m, int k, const weights::Dense& w, float* 
         const bool use_pdl = (paths.pdl == gpu::PdlMode::on) && facts.has_pdl;
         const bool use_l2 =
             (paths.l2_hints == gpu::L2HintMode::evict_first) && facts.has_l2_evict_first;
+        if (m > 16 && epi.kind != DenseEpilogueKind::none && out_bf16 != nullptr) {
+            detail::s8tc_tiled_gemm_q8(w, m, q8.qs, q8.ds, out_bf16, facts, use_pdl, use_l2,
+                                       stream, epi);
+            return;
+        }
         detail::s8tc_gemv_q8(w, m, q8.qs, q8.ds, out_bf16, out_f32, facts.sms, use_pdl, use_l2,
                              stream, q8.split_partial, q8.split_done, epi);
         return;

@@ -66,7 +66,6 @@ struct WgemmNvfp4Cfg256 {
     static constexpr int k_stages = 2;
     static constexpr int k_min_blocks = 1;
     static constexpr int k_warp_m = k_tm / 2;
-    static constexpr int k_mt = k_warp_m / 16;
     static constexpr int k_a_bytes = k_tm * (k_bk / 2);
     static constexpr int k_w_bytes = k_tn * (k_bk / 2);
     static constexpr int k_w_sc_bytes = k_tn * (k_bk / 16);
@@ -103,8 +102,8 @@ __device__ __forceinline__ void store_wgemm_2x4_smem_epilogue(
             const int row = m_base + mt * 16 + g_id + half * 8;
             if (row >= n) continue;
             const float a_factor =
-                k_is_up ? __ldg(g.a_factors + g.w.pair_token[pb + row])
-                        : __ldg(g.a_factors + (pb + row));
+                k_is_up ? pdl_load_gpu_relaxed_f32(g.a_factors + g.w.pair_token[pb + row])
+                        : pdl_load_gpu_relaxed_f32(g.a_factors + (pb + row));
             const float row_scale = a_factor * w_factor;
 #pragma unroll
             for (int nt = 0; nt < 4; ++nt) {
@@ -150,7 +149,7 @@ __device__ __forceinline__ void store_wgemm_2x4_dedicated_epilogue(
                 for (int half = 0; half < 2; ++half) {
                     const int row = warp_m * 64 + mt * 16 + g_id + half * 8;
                     if (row >= n) continue;
-                    const float row_scale = __ldg(g.a_factors + (pb + row)) * w_factor;
+                    const float row_scale = pdl_load_gpu_relaxed_f32(g.a_factors + (pb + row)) * w_factor;
                     const int s_row = warp_m * 32 + mt_loc * 16 + g_id + half * 8;
 #pragma unroll
                     for (int nt = 0; nt < 4; ++nt) {

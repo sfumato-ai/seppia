@@ -206,6 +206,7 @@ void run_moe_lora_case(const GpuContext& ctx, bool broadcast, bool softcap, bool
                    with_conv ? d_cw.get() : nullptr, with_conv ? d_cs.get() : nullptr, nullptr,
                    nullptr, with_tree ? d_tree.get() : nullptr, mws);
         cuda::DeviceBuffer arena_buf(std::max<std::size_t>(measure.peak_bytes, 256u));
+        CUDA_CHECK(cudaMemsetAsync(arena_buf.data(), 0xA5, arena_buf.bytes(), stream));
         nn::Ctx run_ctx = nn::Ctx::over(arena_buf.data(), arena_buf.bytes(), stream);
         mod.decode(run_ctx,
                    nn::Tensor<const __nv_bfloat16>{
@@ -277,6 +278,7 @@ void run_moe_lora_case(const GpuContext& ctx, bool broadcast, bool softcap, bool
         mod.prefill(measure, nn::Tensor<const __nv_bfloat16>{nullptr, prefill_tokens, kH},
                     d_rl.get(), nn::Tensor<__nv_bfloat16>{nullptr, prefill_tokens, kH});
         cuda::DeviceBuffer arena_buf(std::max<std::size_t>(measure.peak_bytes, 256u));
+        CUDA_CHECK(cudaMemsetAsync(arena_buf.data(), 0xA5, arena_buf.bytes(), stream));
         nn::Ctx run_ctx = nn::Ctx::over(arena_buf.data(), arena_buf.bytes(), stream);
         mod.prefill(run_ctx,
                     nn::Tensor<const __nv_bfloat16>{

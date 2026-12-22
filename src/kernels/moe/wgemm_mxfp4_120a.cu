@@ -62,10 +62,10 @@ quantize_mxfp4_bf16_kernel(const uint16_t* __restrict__ x_bf16, int rows, int co
         static_cast<std::size_t>(blockIdx.x) * 256u + static_cast<std::size_t>(threadIdx.x);
     if (bi >= total) return;
     const auto* src = reinterpret_cast<const uint4*>(x_bf16 + bi * 32u);
-    const uint4 v0 = __ldg(src + 0);
-    const uint4 v1 = __ldg(src + 1);
-    const uint4 v2 = __ldg(src + 2);
-    const uint4 v3 = __ldg(src + 3);
+    const uint4 v0 = pdl_load_gpu_relaxed_u4(src + 0);
+    const uint4 v1 = pdl_load_gpu_relaxed_u4(src + 1);
+    const uint4 v2 = pdl_load_gpu_relaxed_u4(src + 2);
+    const uint4 v3 = pdl_load_gpu_relaxed_u4(src + 3);
     const float amax =
         fmaxf(fmaxf(nvfp4::bf16x8_finite_amax(v0), nvfp4::bf16x8_finite_amax(v1)),
               fmaxf(nvfp4::bf16x8_finite_amax(v2), nvfp4::bf16x8_finite_amax(v3)));

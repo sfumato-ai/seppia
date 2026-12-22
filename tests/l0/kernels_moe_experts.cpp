@@ -2577,6 +2577,9 @@ bool test_quantize_nvfp4_120a(const GpuContext& ctx, Rng& rng) {
             x[sz(7, cols) + 0] = 1.1754944e-38f;
             x[sz(7, cols) + 16] = 1e-34f;
         }
+        for (int c = 0; c < cols; ++c) {
+            x[sz(8, cols) + sz(c)] *= 0.01f;
+        }
         std::vector<uint16_t> x_bf(x.size());
         for (std::size_t i = 0; i < x.size(); ++i) {
             x_bf[i] = std::isnan(x[i]) ? 0x7FC0u : (std::isinf(x[i]) ? (x[i] > 0 ? 0x7F80u : 0xFF80u) : f32_to_bf16(x[i]));
@@ -2598,13 +2601,19 @@ bool test_quantize_nvfp4_120a(const GpuContext& ctx, Rng& rng) {
         }
         std::vector<float> deq(sz(cols));
         double max_rel = 0.0;
-        for (int r : {0, 1, 6, 11}) {
+        bool nz_ok = true;
+        for (int r : {0, 1, 6, 8, 11}) {
+            std::size_t nz_bytes = 0;
+            for (int b = 0; b < cols / 2; ++b) {
+                nz_bytes += (codes[sz(r, cols / 2) + sz(b)] != 0u);
+            }
+            nz_ok &= (nz_bytes > 0);
             model::dequant_nvfp4_native_row_f32(&codes[sz(r, cols / 2)], &scales[sz(r, cols / 16)], cols, deq.data(), factors[sz(r)]);
             std::vector<double> ref(sz(cols));
             for (int c = 0; c < cols; ++c) ref[sz(c)] = x[sz(r, cols) + sz(c)];
             max_rel = std::max(max_rel, rel_l2(deq, ref));
         }
-        const bool pass = (bad_s == 0 && bad_f == 0 && sp_ok && max_rel < 0.14);
+        const bool pass = (bad_s == 0 && bad_f == 0 && sp_ok && nz_ok && max_rel < 0.14);
         std::printf("%s quantize_nvfp4 cols=%d: bad_sc=%d bad_f=%d special=%d rel_l2=%.4f\n",
                     pass ? "PASS" : "FAIL", cols, bad_s, bad_f, int(sp_ok), max_rel);
         ok &= pass;
@@ -2682,7 +2691,7 @@ bool test_prefill_moe_nvfp4_120a(const GpuContext& ctx, Rng& rng) {
         }
     };
     run_shape("qwen4", k_q4, {9, 16, 17, 31, 32, 33, 48, 64, 127, 128, 129, 256, 512, 513, 1024, 4096});
-    run_shape("inkling2", k_i2, {17, 64, 513, 1024});
+    run_shape("inkling2", k_i2, {17, 19, 64, 513, 1024});
     run_shape("generic", k_gen, {33, 129, 513});
 
     {
@@ -2734,8 +2743,9 @@ bool test_prefill_moe_nvfp4_120a(const GpuContext& ctx, Rng& rng) {
                 moe::combine(pf.d_down.get(), pf.d_wts.get(), tokens, pf.d_out.get(), ctx.stream.get(), k_q4);
                 ctx.sync();
                 const double l2 = rel_l2(bf16_download(d_out_nv), to_f64_vec(bf16_download(pf.d_out)));
-                ok &= (std::isfinite(l2) && l2 == 0.0);
-                std::printf("%s nn::MoE::prefill end-to-end T=%d (W4A16 exact): rel_l2=%.6f\n", l2 == 0.0 ? "PASS" : "FAIL", tokens, l2);
+                ok &= (std::isfinite(l2) && l2 < 0.015);
+                std::printf("%s nn::MoE::prefill end-to-end T=%d (nvfp4_bf16tc vs W4A16): rel_l2=%.6f\n",
+                            l2 < 0.015 ? "PASS" : "FAIL", tokens, l2);
             } else {
                 ctx.sync();
                 char tag[96];

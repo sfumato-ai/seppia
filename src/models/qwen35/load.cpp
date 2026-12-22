@@ -2164,6 +2164,7 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
                            .allow_s8tc = allow_head_s8tc,
                            .allow_fp8_repack = false,
                            .allow_nvfp4_swizzle = false});
+    w->lm_head.nvfp4_act_mode = weights::Nvfp4ActMode::a16_only;
 
     w->layers.resize(static_cast<std::size_t>(model.num_layers));
     w->resolved_policy.wproj.resize(static_cast<std::size_t>(model.num_layers), dense_fmt);
@@ -2416,6 +2417,9 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
                                         {.repack_nvfp4_to_fp8 = repack_shared_nvfp4});
             lw.moe.shared_down = ld.dense(mp + "shared_expert.down_proj.weight", hidden, sh_inter,
                                           {.repack_nvfp4_to_fp8 = repack_shared_nvfp4});
+            lw.moe.shared_gate.nvfp4_act_mode = weights::Nvfp4ActMode::a16_only;
+            lw.moe.shared_up.nvfp4_act_mode = weights::Nvfp4ActMode::a16_only;
+            lw.moe.shared_down.nvfp4_act_mode = weights::Nvfp4ActMode::a16_only;
             lw.moe.shared_gate_inp = ld.dense(mp + "shared_expert_gate.weight", 1, hidden,
                                               {.force_fmt = weights::DenseFormat::bf16});
         }

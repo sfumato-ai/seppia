@@ -527,6 +527,33 @@ def main() -> int:
             failures += 1
             print(f"  info_out={out_info.strip()}\n  corrupt_out={out_corrupt.strip()}")
 
+        # 6. Cross-arch CUDA ODR collision (same mangled kernel in sm_120 and sm_120a/sm_120f)
+        checks += 1
+        odr_stub = write_stub(
+            work, "odr_collide",
+            ("arch = sm_120", "Function _Z13quantize_kernPf:", "  REG:32 STACK:0 SHARED:0 LOCAL:0",
+             "arch = sm_120a", "Function _Z13quantize_kernPf:", "  REG:40 STACK:0 SHARED:0 LOCAL:0"),
+            (),
+        )
+        odr_json = work / "report_odr.json"
+        rc_odr, out_odr = run_gate(odr_stub, ("--strict-hot", "--json", str(odr_json)), work)
+        rep_odr = json.loads(odr_json.read_text(encoding="utf-8")) if odr_json.is_file() else {}
+        clean_multi_stub = write_stub(
+            work, "multi_arch_ok",
+            ("arch = sm_89", "Function _Z13quantize_kernPf:", "  REG:32 STACK:0 SHARED:0 LOCAL:0",
+             "arch = sm_120", "Function _Z13quantize_kernPf:", "  REG:32 STACK:0 SHARED:0 LOCAL:0",
+             "arch = sm_120a", "Function _Z18quantize_kern_120aPf:", "  REG:40 STACK:0 SHARED:0 LOCAL:0"),
+            (),
+        )
+        rc_multi, out_multi = run_gate(clean_multi_stub, ("--strict-hot",), work)
+        ok = (rc_odr == 1 and "Cross-arch CUDA ODR" in out_odr
+              and rep_odr.get("odr_collision_count") == 1
+              and rc_multi == 0)
+        print(f"{'PASS' if ok else 'FAIL'} cross-arch-odr-collision: odr_rc={rc_odr} multi_rc={rc_multi}")
+        if not ok:
+            failures += 1
+            print(f"  odr_out={out_odr.strip()[:300]}\n  multi_out={out_multi.strip()[:300]}")
+
     print(f"\n{checks - failures}/{checks} checks passed")
     return 1 if failures else 0
 

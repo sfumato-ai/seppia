@@ -284,8 +284,9 @@ __device__ __forceinline__ void store_wgemm_8bit_epilogue(
         for (int half = 0; half < 2; ++half) {
             const int row = mt * 16 + (lane >> 2) + half * 8;
             if (row >= n) continue;
-            const float xs = k_mode == WgemmMode::up ? __ldg(a_scales + w.pair_token[pb + row])
-                                                     : __ldg(a_scales + (pb + row));
+            const float xs = k_mode == WgemmMode::up
+                                 ? pdl_load_gpu_relaxed_f32(a_scales + w.pair_token[pb + row])
+                                 : pdl_load_gpu_relaxed_f32(a_scales + (pb + row));
             const float row_scale = xs * factor;
             const int dst = k_mode == WgemmMode::down ? w.pair_dst[pb + row] : 0;
 #pragma unroll
@@ -338,8 +339,8 @@ __device__ __forceinline__ void store_wgemm_smem_epilogue(
             if (row >= n) continue;
             float xs = 1.0f;
             if constexpr (k_has_a_scales) {
-                xs = k_is_up ? __ldg(a_scales + w.pair_token[pb + row])
-                             : __ldg(a_scales + (pb + row));
+                xs = k_is_up ? pdl_load_gpu_relaxed_f32(a_scales + w.pair_token[pb + row])
+                             : pdl_load_gpu_relaxed_f32(a_scales + (pb + row));
             }
             if constexpr (k_is_up && k_split) {
                 const float g0 = maybe_scale<k_has_a_scales>(acc[mt][0][2 * half], xs);

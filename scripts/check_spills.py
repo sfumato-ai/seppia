@@ -27,6 +27,7 @@ import sys
 from pathlib import Path
 
 ARCH_RE = re.compile(r"^\s*(?:arch\s*=\s*|code for\s+)(sm_\w+)\s*$")
+ARCH_FAMILY_RE = re.compile(r"^(sm_\d+)([af])$")
 RES_FUNC_RE = re.compile(r"^\s*Function\s+([^\s:]+)\s*:\s*$")
 RES_LINE_RE = re.compile(r"REG:(\d+).*?STACK:(\d+).*?SHARED:(\d+).*?LOCAL:(\d+)")
 SASS_FUNC_RE = re.compile(r"^\s*Function\s*:\s*(\S+)\s*$")
@@ -155,6 +156,33 @@ def elf_caps_of(cuobjdump: str, path: Path) -> dict[tuple[str | None, str], tupl
     """Best-effort `--dump-elf` caps; an unreadable dump leaves the annotation off, never fails the gate."""
     p = subprocess.run([cuobjdump, "--dump-elf", str(path)], capture_output=True, text=True)
     return parse_elf_caps(p.stdout) if p.returncode == 0 and p.stdout else {}
+
+
+def find_arch_odr_collisions(records: list[dict]) -> list[dict]:
+    by_sym: dict[str, dict[str, set[str]]] = {}
+    names: dict[str, str] = {}
+    for r in records:
+        sym = r["mangled"]
+        names[sym] = r["name"]
+        by_sym.setdefault(sym, {}).setdefault(r["arch"], set()).add(r["file"])
+    collisions: list[dict] = []
+    for sym, arch_files in sorted(by_sym.items()):
+        arches = sorted(arch_files)
+        base_set = set(arches)
+        hit_arches: set[str] = set()
+        for a in arches:
+            m = ARCH_FAMILY_RE.match(a)
+            if m and m.group(1) in base_set:
+                hit_arches.add(m.group(1))
+                hit_arches.add(a)
+        if hit_arches:
+            collisions.append({
+                "mangled": sym,
+                "name": names[sym],
+                "arches": sorted(hit_arches),
+                "files": sorted({f for a in hit_arches for f in arch_files[a]}),
+            })
+    return collisions
 
 
 def at_register_ceiling(r: dict) -> bool:
@@ -423,6 +451,7 @@ def main(argv: list[str] | None = None) -> int:
     hot_spills = [r for r in spilling if r["hot"]]
     frames = [r for r in records if has_frame(r)]
     arches = sorted({r["arch"] for r in records})
+    odr_collisions = find_arch_odr_collisions(records)
 
     capped: dict[str, dict[tuple[str | None, str], tuple[int | None, int | None]]] = {}
     need = {r["file"] for r in spilling} | ({r["file"] for r in records} if args.all else set())
@@ -485,6 +514,13 @@ def main(argv: list[str] | None = None) -> int:
         for r in ceiling_new:
             print(f"| `{r['arch']}` | `{r['name']}` | `{r['file']}` | {r['regs']}/{r['max_regs']} | {r['threads'] if r['threads'] is not None else '?'} |")
         print("")
+    if odr_collisions:
+        print(f"### Cross-arch CUDA ODR kernel collisions — same symbol compiled for base and family-specific SM ({len(odr_collisions)})\n")
+        print("| Arches | Kernel | Files |")
+        print("|---|---|---|")
+        for c in odr_collisions:
+            print(f"| `{', '.join(c['arches'])}` | `{c['name']}` | {', '.join(f'`{f}`' for f in c['files'])} |")
+        print("")
     known = f" (**{len(hot_spills) - len(new_debt)}** baselined, **{len(new_debt)}** new, **{len(regressions)}** regressed)" if baseline_entries else ""
     print(f"Summary: **{len(hot_spills)}** hot spill(s){known}, **{len(spilling) - len(hot_spills)}** allowlisted cold spill(s), "
           f"**{len(frames)}** reserved stack frame(s) without local traffic, **{len(records)}** total kernel-arch entries checked.")
@@ -527,6 +563,8 @@ def main(argv: list[str] | None = None) -> int:
                                if id(e) not in matched_baseline and e["arch"] in arches],
             "uninspected": [{"file": rel, "error": err} for rel, err in uninspected],
             "empty_targets": empty_targets,
+            "odr_collision_count": len(odr_collisions),
+            "odr_collisions": odr_collisions,
             "spills": spilling, "frames": frames, "all": records if args.all else None,
         }, indent=2) + "\n", encoding="utf-8")
 
@@ -534,6 +572,8 @@ def main(argv: list[str] | None = None) -> int:
     if zero_parsed_fail:
         return 1
     if uninspected and strict and not args.allow_unparsed:
+        return 1
+    if strict and odr_collisions:
         return 1
     if args.strict_all:
         return 1 if (spilling or frames) else 0

@@ -1,6 +1,7 @@
 #include "core/check.h"
 #include "core/cuda_check.h"
 #include "kernels/common/format_predicates.h"
+#include "kernels/common/pdl.cuh"
 #include "kernels/moe/wgemm_q8_formats.cuh"
 
 #include <cmath>
@@ -59,7 +60,7 @@ quantize_q8_kernel(const uint16_t* __restrict__ x, int64_t total_blocks, int8_t*
     float amax = 0.0f;
     if (active) {
         const auto* src = reinterpret_cast<const uint4*>(x + blk * 32 + gl * 8);
-        unpack_bf16x8(__ldg(src), f);
+        unpack_bf16x8(pdl_load_gpu_relaxed_u4(src), f);
 #pragma unroll
         for (int i = 0; i < 8; ++i) amax = fmaxf(amax, fabsf(f[i]));
     }

@@ -489,6 +489,7 @@ if(SEPPIA_ENABLE_CUDA)
 
   seppia_static_library(seppia_kernels_common
     src/kernels/common/l2.cu
+    src/kernels/common/nvfp4_quant_120a.cu
   )
   target_link_libraries(seppia_kernels_common PUBLIC seppia_core_cuda)
 
