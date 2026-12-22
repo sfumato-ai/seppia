@@ -1,10 +1,13 @@
 #include "core/arena.h"
 #include "core/convert.h"
+#include "core/gguf.h"
 #include "core/graph.h"
 #include "core/heap.h"
+#include "gguf_writer.h"
 #include "l0_common.h"
 #include "models/nemochonk/internal.h"
 #include "models/nemochonk/load.h"
+#include "models/nemochonk/probe.h"
 #include "nn/ctx.h"
 #include "nn/head.h"
 #include "nn/linear.h"
@@ -798,6 +801,353 @@ void test_mtp_step_graph_no_slot_overwrite(const GpuContext& gpu) {
     CUDA_CHECK(cudaStreamSynchronize(static_cast<cudaStream_t>(stream)));
 }
 
+void test_spilled_iq3_xxs_gguf_prefill_decode_and_policy(const GpuContext& gpu) {
+    struct TensorRec {
+        std::string name;
+        std::vector<uint64_t> dims;
+        uint32_t ggml_type;
+        std::vector<std::byte> data;
+    };
+    auto make_f32 = [](std::size_t n, float val, uint32_t salt = 0) {
+        std::vector<std::byte> out(n * 4);
+        for (std::size_t i = 0; i < n; ++i) {
+            const float v = salt == 0 ? val : (val * (0.9f + 0.1f * std::sin(float((i + salt) % 31))));
+            std::memcpy(out.data() + i * 4, &v, 4);
+        }
+        return out;
+    };
+    auto make_iq3_xxs = [](std::size_t rows, std::size_t cols, uint32_t salt) {
+        const std::size_t blocks = rows * (cols / 256);
+        std::vector<std::byte> out(blocks * 98);
+        const uint16_t d_f16 = seppia::f32_to_f16(0.0625f);
+        uint32_t s = 0x9E3779B9u ^ salt;
+        for (std::size_t b = 0; b < blocks; ++b) {
+            auto* p = reinterpret_cast<uint8_t*>(out.data() + b * 98);
+            for (std::size_t i = 0; i < 98; ++i) {
+                s = s * 1664525u + 1013904223u;
+                p[i] = static_cast<uint8_t>(s >> 24);
+            }
+            std::memcpy(p, &d_f16, 2);
+        }
+        return out;
+    };
+
+    constexpr int k_h = 512;
+    constexpr int k_vocab = 256;
+    constexpr int k_qh = 4;
+    constexpr int k_kvh = 1;
+    constexpr int k_hd = 256;
+    constexpr int k_gdp_h = 4;
+    constexpr int k_gdp_qk = 128;
+    constexpr int k_gdp_v = 64;
+    constexpr int k_gdp_r = 3;
+    constexpr int k_conv_k = 4;
+    constexpr int k_idx_h = 4;
+    constexpr int k_idx_d = 128;
+    constexpr int k_idx_topk = 32;
+    constexpr int k_dense_inter = 512;
+    constexpr int k_moe_inter = 256;
+    constexpr int k_moe_latent = 256;
+    constexpr int k_experts = 24;
+    constexpr int k_topk = 6;
+    constexpr int k_blocks = 4;
+    constexpr uint32_t k_iq3_xxs_type = 18;
+
+    std::vector<TensorRec> ts;
+    auto add = [&](std::string name, std::vector<uint64_t> dims, uint32_t tt, std::vector<std::byte> d) {
+        ts.push_back({std::move(name), std::move(dims), tt, std::move(d)});
+    };
+
+    add("token_embd.weight", {k_h, k_vocab}, k_iq3_xxs_type, make_iq3_xxs(k_vocab, k_h, 1));
+    add("output.weight", {k_h, k_vocab}, k_iq3_xxs_type, make_iq3_xxs(k_vocab, k_h, 2));
+    add("output_norm.weight", {k_h}, 0, make_f32(k_h, 1.0f));
+    add("hc_head_read.weight", {3}, 0, make_f32(3, 0.33f));
+
+    auto add_wide_hc = [&](const std::string& pfx, const std::string& kind) {
+        add(pfx + "hc_" + kind + "_read.weight", {3}, 0, make_f32(3, 0.33f));
+        add(pfx + "hc_" + kind + "_write.weight", {3}, 0, make_f32(3, 0.33f));
+        std::vector<float> mat(9, 0.0f);
+        mat[0] = mat[4] = mat[8] = 0.95f;
+        std::vector<std::byte> mb(9 * 4);
+        std::memcpy(mb.data(), mat.data(), mb.size());
+        add(pfx + "hc_" + kind + "_mix.weight", {3, 3}, 0, std::move(mb));
+    };
+
+    const int ch_gdp = k_gdp_h * k_gdp_qk + k_gdp_r * k_gdp_h * k_gdp_qk + k_gdp_r * k_gdp_h * k_gdp_v;
+    auto add_gdp = [&](int b, uint32_t salt) {
+        const std::string p = "blk." + std::to_string(b) + ".";
+        add_wide_hc(p, "attn");
+        add(p + "attn_norm.weight", {k_h}, 0, make_f32(k_h, 1.0f));
+        add(p + "attn_q.weight", {k_h, static_cast<uint64_t>(k_gdp_h * k_gdp_qk)}, k_iq3_xxs_type,
+            make_iq3_xxs(k_gdp_h * k_gdp_qk, k_h, salt + 1));
+        add(p + "attn_k.weight", {k_h, static_cast<uint64_t>(k_gdp_r * k_gdp_h * k_gdp_qk)},
+            k_iq3_xxs_type, make_iq3_xxs(k_gdp_r * k_gdp_h * k_gdp_qk, k_h, salt + 2));
+        add(p + "attn_v.weight", {k_h, static_cast<uint64_t>(k_gdp_r * k_gdp_h * k_gdp_v)},
+            k_iq3_xxs_type, make_iq3_xxs(k_gdp_r * k_gdp_h * k_gdp_v, k_h, salt + 3));
+        add(p + "attn_gate.weight", {k_h, static_cast<uint64_t>(k_gdp_h * k_gdp_v)}, k_iq3_xxs_type,
+            make_iq3_xxs(k_gdp_h * k_gdp_v, k_h, salt + 4));
+        add(p + "ssm_alpha.weight", {k_h, static_cast<uint64_t>(k_gdp_h)}, k_iq3_xxs_type,
+            make_iq3_xxs(k_gdp_h, k_h, salt + 5));
+        add(p + "ssm_beta.weight", {k_h, static_cast<uint64_t>(k_gdp_r * k_gdp_h)}, k_iq3_xxs_type,
+            make_iq3_xxs(k_gdp_r * k_gdp_h, k_h, salt + 6));
+        add(p + "attn_output.weight", {static_cast<uint64_t>(k_gdp_h * k_gdp_v), k_h}, k_iq3_xxs_type,
+            make_iq3_xxs(k_h, k_gdp_h * k_gdp_v, salt + 7));
+        add(p + "ssm_conv1d.weight", {k_conv_k, static_cast<uint64_t>(ch_gdp)}, 0,
+            make_f32(static_cast<std::size_t>(k_conv_k) * ch_gdp, 0.1f, salt + 8));
+        add(p + "ssm_a.weight", {static_cast<uint64_t>(k_gdp_h)}, 0, make_f32(k_gdp_h, -0.5f));
+        add(p + "ssm_dt.bias", {static_cast<uint64_t>(k_gdp_h)}, 0, make_f32(k_gdp_h, 0.1f));
+        add(p + "ssm_norm.weight", {static_cast<uint64_t>(k_gdp_h * k_gdp_v)}, 0,
+            make_f32(k_gdp_h * k_gdp_v, 1.0f));
+    };
+    auto add_dsa = [&](int b, uint32_t salt) {
+        const std::string p = "blk." + std::to_string(b) + ".";
+        add_wide_hc(p, "attn");
+        add(p + "attn_norm.weight", {k_h}, 0, make_f32(k_h, 1.0f));
+        add(p + "attn_q.weight", {k_h, static_cast<uint64_t>(k_qh * k_hd)}, k_iq3_xxs_type,
+            make_iq3_xxs(k_qh * k_hd, k_h, salt + 1));
+        add(p + "attn_k.weight", {k_h, static_cast<uint64_t>(k_kvh * k_hd)}, k_iq3_xxs_type,
+            make_iq3_xxs(k_kvh * k_hd, k_h, salt + 2));
+        add(p + "attn_v.weight", {k_h, static_cast<uint64_t>(k_kvh * k_hd)}, k_iq3_xxs_type,
+            make_iq3_xxs(k_kvh * k_hd, k_h, salt + 3));
+        add(p + "attn_output.weight", {static_cast<uint64_t>(k_qh * k_hd), k_h}, k_iq3_xxs_type,
+            make_iq3_xxs(k_h, k_qh * k_hd, salt + 4));
+        add(p + "indexer.attn_q_b.weight", {k_h, static_cast<uint64_t>(k_idx_h * k_idx_d)},
+            k_iq3_xxs_type, make_iq3_xxs(k_idx_h * k_idx_d, k_h, salt + 5));
+        add(p + "indexer.attn_k.weight", {k_h, static_cast<uint64_t>(k_idx_d)}, k_iq3_xxs_type,
+            make_iq3_xxs(k_idx_d, k_h, salt + 6));
+        add(p + "indexer.proj.weight", {k_h, static_cast<uint64_t>(k_idx_h)}, k_iq3_xxs_type,
+            make_iq3_xxs(k_idx_h, k_h, salt + 7));
+        add(p + "indexer.q_norm.weight", {k_h}, 0, make_f32(k_h, 1.0f));
+        add(p + "indexer.q_norm.bias", {k_h}, 0, make_f32(k_h, 0.0f));
+        add(p + "indexer.k_norm.weight", {static_cast<uint64_t>(k_idx_d)}, 0, make_f32(k_idx_d, 1.0f));
+        add(p + "indexer.k_norm.bias", {static_cast<uint64_t>(k_idx_d)}, 0, make_f32(k_idx_d, 0.0f));
+    };
+    auto add_dense = [&](int b, uint32_t salt) {
+        const std::string p = "blk." + std::to_string(b) + ".";
+        add_wide_hc(p, "ffn");
+        add(p + "ffn_norm.weight", {k_h}, 0, make_f32(k_h, 1.0f));
+        add(p + "ffn_up.weight", {k_h, static_cast<uint64_t>(k_dense_inter)}, k_iq3_xxs_type,
+            make_iq3_xxs(k_dense_inter, k_h, salt + 1));
+        add(p + "ffn_down.weight", {static_cast<uint64_t>(k_dense_inter), k_h}, k_iq3_xxs_type,
+            make_iq3_xxs(k_h, k_dense_inter, salt + 2));
+    };
+    auto add_moe = [&](int b, uint32_t salt) {
+        const std::string p = "blk." + std::to_string(b) + ".";
+        add_wide_hc(p, "ffn");
+        add(p + "ffn_norm.weight", {k_h}, 0, make_f32(k_h, 1.0f));
+        add(p + "hc_moe_read.weight", {3}, 0, make_f32(3, 0.33f));
+        add(p + "ffn_pre_exp_norm.weight", {k_h}, 0, make_f32(k_h, 1.0f));
+        add(p + "ffn_routed_norm.weight", {static_cast<uint64_t>(k_moe_latent)}, 0,
+            make_f32(k_moe_latent, 1.0f));
+        add(p + "ffn_gate_inp.weight", {k_h, static_cast<uint64_t>(k_experts)}, 0,
+            make_f32(static_cast<std::size_t>(k_experts) * k_h, 0.02f, salt + 1));
+        add(p + "exp_probs_b.bias", {static_cast<uint64_t>(k_experts)}, 0, make_f32(k_experts, 0.0f));
+        add(p + "ffn_latent_down.weight", {k_h, static_cast<uint64_t>(k_moe_latent)}, k_iq3_xxs_type,
+            make_iq3_xxs(k_moe_latent, k_h, salt + 2));
+        add(p + "ffn_latent_up.weight", {static_cast<uint64_t>(k_moe_latent), k_h}, k_iq3_xxs_type,
+            make_iq3_xxs(k_h, k_moe_latent, salt + 3));
+        add(p + "ffn_up_shexp.weight", {k_h, static_cast<uint64_t>(k_moe_inter)}, k_iq3_xxs_type,
+            make_iq3_xxs(k_moe_inter, k_h, salt + 4));
+        add(p + "ffn_down_shexp.weight", {static_cast<uint64_t>(k_moe_inter), k_h}, k_iq3_xxs_type,
+            make_iq3_xxs(k_h, k_moe_inter, salt + 5));
+        add(p + "ffn_up_exps.weight",
+            {static_cast<uint64_t>(k_moe_latent), static_cast<uint64_t>(k_moe_inter),
+             static_cast<uint64_t>(k_experts)},
+            k_iq3_xxs_type,
+            make_iq3_xxs(static_cast<std::size_t>(k_experts) * k_moe_inter, k_moe_latent, salt + 6));
+        add(p + "ffn_down_exps.weight",
+            {static_cast<uint64_t>(k_moe_inter), static_cast<uint64_t>(k_moe_latent),
+             static_cast<uint64_t>(k_experts)},
+            k_iq3_xxs_type,
+            make_iq3_xxs(static_cast<std::size_t>(k_experts) * k_moe_latent, k_moe_inter, salt + 7));
+    };
+
+    add_gdp(0, 100);
+    add_dense(0, 150);
+    add_dsa(1, 200);
+    add_moe(1, 250);
+    add_gdp(2, 300);
+    add_moe(2, 350);
+    add_gdp(3, 400);
+    add_moe(3, 450);
+
+    test::GgufWriter kv;
+    uint64_t kv_cnt = 0;
+    auto kv_str = [&](std::string_view k, std::string_view v) {
+        kv.kv_header(k, gguf::ValueType::string);
+        kv.str(v);
+        ++kv_cnt;
+    };
+    auto kv_u32 = [&](std::string_view k, uint32_t v) {
+        kv.kv_header(k, gguf::ValueType::uint32);
+        kv.pod<uint32_t>(v);
+        ++kv_cnt;
+    };
+    auto kv_f32 = [&](std::string_view k, float v) {
+        kv.kv_header(k, gguf::ValueType::float32);
+        kv.pod<float>(v);
+        ++kv_cnt;
+    };
+    auto kv_u32_arr = [&](std::string_view k, const std::vector<uint32_t>& vs) {
+        kv.kv_header(k, gguf::ValueType::array);
+        kv.pod<uint32_t>(static_cast<uint32_t>(gguf::ValueType::uint32));
+        kv.pod<uint64_t>(vs.size());
+        for (uint32_t x : vs) kv.pod<uint32_t>(x);
+        ++kv_cnt;
+    };
+
+    kv_str("general.architecture", "nemochonk");
+    kv_u32("general.alignment", 32);
+    kv_u32("nemochonk.block_count", k_blocks);
+    kv_u32("nemochonk.context_length", 4096);
+    kv_u32("nemochonk.embedding_length", k_h);
+    kv_u32("nemochonk.vocab_size", k_vocab);
+    kv_u32("nemochonk.attention.head_count", k_qh);
+    kv_u32_arr("nemochonk.attention.head_count_kv", {0, k_kvh, 0, 0});
+    kv_u32_arr("nemochonk.feed_forward_length", {k_dense_inter, 0, 0, 0});
+    kv_u32_arr("nemochonk.expert_feed_forward_length", {0, k_moe_inter, k_moe_inter, k_moe_inter});
+    kv_u32("nemochonk.attention.key_length", k_hd);
+    kv_u32("nemochonk.attention.value_length", k_hd);
+    kv_f32("nemochonk.attention.layer_norm_rms_epsilon", 1e-5f);
+    kv_f32("nemochonk.attention.layer_norm_epsilon", 1e-6f);
+    kv_u32("nemochonk.expert_count", k_experts);
+    kv_u32("nemochonk.expert_used_count", k_topk);
+    kv_u32("nemochonk.expert_shared_count", 1);
+    kv_f32("nemochonk.expert_weights_scale", 3.16f);
+    kv_u32("nemochonk.moe_latent_size", k_moe_latent);
+    kv_str("nemochonk.router_bias_space", "score");
+    kv_u32("nemochonk.hyper_connection.count", 3);
+    kv_u32("nemochonk.attention.indexer.head_count", k_idx_h);
+    kv_u32("nemochonk.attention.indexer.key_length", k_idx_d);
+    kv_u32("nemochonk.attention.indexer.top_k", k_idx_topk);
+    kv_u32("nemochonk.ssm.conv_kernel", k_conv_k);
+    kv_u32("nemochonk.ssm.group_count", k_gdp_h);
+    kv_u32("nemochonk.ssm.state_size", k_gdp_qk);
+    kv_u32("nemochonk.ssm.time_step_rank", k_gdp_h);
+    kv_u32("nemochonk.ssm.inner_size", k_gdp_h * k_gdp_v);
+
+    test::TempDir tmp("nemochonk_iq3_spill");
+    const auto gguf_path = tmp.path() / "nemochonk_iq3_xxs.gguf";
+    {
+        test::GgufWriter w;
+        w.raw("GGUF", 4);
+        w.pod<uint32_t>(3);
+        w.pod<uint64_t>(ts.size());
+        w.pod<uint64_t>(kv_cnt);
+        w.raw(kv.buf.data(), kv.buf.size());
+        std::size_t off = 0;
+        for (const auto& t : ts) {
+            w.str(t.name);
+            w.pod<uint32_t>(static_cast<uint32_t>(t.dims.size()));
+            for (uint64_t d : t.dims) w.pod<uint64_t>(d);
+            w.pod<uint32_t>(t.ggml_type);
+            w.pod<uint64_t>(off);
+            off = (off + t.data.size() + 31u) & ~std::size_t{31u};
+        }
+        w.pad_to(32);
+        const std::size_t data_base = w.buf.size();
+        std::size_t cur = 0;
+        for (const auto& t : ts) {
+            w.buf.resize(data_base + cur, std::byte{0});
+            w.raw(t.data.data(), t.data.size());
+            cur = (cur + t.data.size() + 31u) & ~std::size_t{31u};
+        }
+        w.write_to(gguf_path);
+    }
+
+    gguf::File gf(gguf_path);
+    ModelConfig mcfg = nc::family().default_config();
+    nc::family().parse_gguf(gf, "nemochonk", mcfg);
+
+    std::vector<int32_t> prompt(30);
+    for (int i = 0; i < 30; ++i) prompt[static_cast<std::size_t>(i)] = (i * 7 + 3) % k_vocab;
+
+    auto run_cfg = [&](bool spill, int slots, int fs) {
+        models::RuntimeConfig rcfg{};
+        rcfg.model_path = gguf_path;
+        rcfg.model = mcfg;
+        rcfg.facts = gpu.facts;
+        rcfg.profile = gpu::pick(gpu.facts, gpu::Preset::auto_pick);
+        rcfg.profile.precision.kv = kv::Format::int8;
+        rcfg.profile.is_embed_host = spill;
+        rcfg.policy.wproj.assign(static_cast<std::size_t>(k_blocks), rcfg.profile.precision.dense);
+        rcfg.policy.wo.assign(static_cast<std::size_t>(k_blocks), rcfg.profile.precision.dense);
+        rcfg.policy.w13_expert.assign(static_cast<std::size_t>(k_blocks),
+                                      rcfg.profile.precision.w13_expert);
+        rcfg.policy.w2_expert.assign(static_cast<std::size_t>(k_blocks),
+                                     rcfg.profile.precision.w2_expert);
+        rcfg.max_ctx_tokens = 128;
+        rcfg.cap_ctx_tokens = 128;
+        rcfg.kv_grow = false;
+        rcfg.use_cuda_graphs = true;
+        if (spill) {
+            rcfg.memory_plan.resolved_spill_mode = SpillMode::gpu;
+            rcfg.memory_plan.has_spilled_experts = true;
+            auto mk = [](int layer, int pv, int fslots, int ram) {
+                gpu::LayerExpertPlan lp{};
+                lp.layer = layer;
+                lp.primary_vram_slots = pv;
+                lp.fetch_scratch_slots = fslots;
+                lp.ram_slots = ram;
+                return lp;
+            };
+            rcfg.memory_plan.expert_layers = {
+                mk(1, k_experts, 0, 0),
+                mk(2, slots, fs, k_experts - slots),
+                mk(3, slots, fs, k_experts - slots),
+            };
+        }
+
+        nc::NemochonkRuntime rt(rcfg, edit::Plan{});
+        const auto& rp = rt.resolved_policy();
+        SEPPIA_TEST_EQ(rp.wproj.size(), static_cast<std::size_t>(k_blocks));
+        SEPPIA_TEST_EQ(rp.w13_expert.size(), static_cast<std::size_t>(k_blocks));
+        SEPPIA_TEST_EQ(rp.w2_expert.size(), static_cast<std::size_t>(k_blocks));
+        for (int b = 0; b < k_blocks; ++b) {
+            SEPPIA_TEST_CHECK(rp.wproj[static_cast<std::size_t>(b)] == weights::DenseFormat::iq3_xxs);
+            SEPPIA_TEST_CHECK(rp.wo[static_cast<std::size_t>(b)] == weights::DenseFormat::iq3_xxs);
+            SEPPIA_TEST_CHECK(rp.w13_expert[static_cast<std::size_t>(b)] ==
+                              weights::ExpertFormat::iq3_xxs);
+            SEPPIA_TEST_CHECK(rp.w2_expert[static_cast<std::size_t>(b)] ==
+                              weights::ExpertFormat::iq3_xxs);
+        }
+        SEPPIA_TEST_CHECK(rp.embed ==
+                          (spill ? weights::DenseFormat::bf16 : weights::DenseFormat::iq3_xxs));
+        SEPPIA_TEST_CHECK(rp.head == weights::DenseFormat::iq3_xxs);
+        SEPPIA_TEST_EQ(rp.is_embed_host, spill);
+
+        models::PrefillRequest req{};
+        req.tokens = prompt;
+        const auto pr = rt.prefill(req);
+        SEPPIA_TEST_EQ(pr.processed_tokens, static_cast<int>(prompt.size()));
+        std::vector<float> pre_logits(static_cast<std::size_t>(k_vocab));
+        rt.copy_logits_to_host(pr.last_logits_dev, pre_logits);
+        const float* dec0 = rt.decode_logits(5, static_cast<int>(prompt.size()));
+        std::vector<float> dec_logits(static_cast<std::size_t>(k_vocab));
+        rt.copy_logits_to_host(dec0, dec_logits);
+        for (float v : pre_logits) SEPPIA_TEST_CHECK(std::isfinite(v));
+        for (float v : dec_logits) SEPPIA_TEST_CHECK(std::isfinite(v));
+        return std::pair{std::move(pre_logits), std::move(dec_logits)};
+    };
+
+    const auto [ref_pre, ref_dec] = run_cfg(false, k_experts, 0);
+    for (auto [slots, fs] : std::array<std::pair<int, int>, 2>{{{6, 0}, {0, 6}}}) {
+        const auto [got_pre, got_dec] = run_cfg(true, slots, fs);
+        double num_pre = 0.0, den_pre = 0.0;
+        double num_dec = 0.0, den_dec = 0.0;
+        for (std::size_t i = 0; i < ref_pre.size(); ++i) {
+            const double dp = static_cast<double>(got_pre[i]) - static_cast<double>(ref_pre[i]);
+            num_pre += dp * dp;
+            den_pre += static_cast<double>(ref_pre[i]) * static_cast<double>(ref_pre[i]);
+            const double dd = static_cast<double>(got_dec[i]) - static_cast<double>(ref_dec[i]);
+            num_dec += dd * dd;
+            den_dec += static_cast<double>(ref_dec[i]) * static_cast<double>(ref_dec[i]);
+        }
+        SEPPIA_TEST_CHECK(den_pre > 0.0 && std::sqrt(num_pre / den_pre) < 1e-3);
+        SEPPIA_TEST_CHECK(den_dec > 0.0 && std::sqrt(num_dec / den_dec) < 1e-3);
+    }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -814,5 +1164,6 @@ int main(int argc, char** argv) {
         test_mtp_q4_s8tc_draft_head_graph_parity(gpu);
         test_dflash2_fused_tap_and_tree_compact_parity(gpu);
         test_mtp_step_graph_no_slot_overwrite(gpu);
+        test_spilled_iq3_xxs_gguf_prefill_decode_and_policy(gpu);
     });
 }

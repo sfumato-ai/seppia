@@ -1,5 +1,7 @@
 #include "l0_common.h"
+#include "l0_quant_helpers.h"
 
+#include "kernels/moe/cache.h"
 #include "kernels/moe/moe.h"
 #include "nn/moe.h"
 #include "seppia/weights.h"
@@ -272,6 +274,234 @@ void test_format(const GpuContext& ctx, weights::ExpertFormat fmt, weights::Gate
     SEPPIA_TEST_CHECK(rel_l2_err(got_down, ref_down) < 5e-3);
 }
 
+void test_spilled_nongated_gguf_formats(const GpuContext& ctx) {
+    namespace cache = seppia::kernels::moe::cache;
+    constexpr int k_hidden = 512;
+    constexpr int k_inter = 256;
+    constexpr int k_experts = 12;
+    constexpr int k_top_k = 4;
+    constexpr int k_prefill_tokens = 30;
+    const weights::ExpertFormat fmts[] = {
+        weights::ExpertFormat::q2_k,    weights::ExpertFormat::q3_k,
+        weights::ExpertFormat::q4_k,    weights::ExpertFormat::q5_k,
+        weights::ExpertFormat::q6_k,    weights::ExpertFormat::q8_0,
+        weights::ExpertFormat::iq1_s,   weights::ExpertFormat::iq1_m,
+        weights::ExpertFormat::iq2_xxs, weights::ExpertFormat::iq2_xs,
+        weights::ExpertFormat::iq2_s,   weights::ExpertFormat::iq3_xxs,
+        weights::ExpertFormat::iq3_s,   weights::ExpertFormat::iq4_nl,
+        weights::ExpertFormat::iq4_xs,  weights::ExpertFormat::mxfp4,
+    };
+
+    Rng rng(0x526526u);
+    const auto h_xf_pre = to_bf16(randn_bf16(rng, sz(k_prefill_tokens, k_hidden), 0.5));
+    const auto h_xf_dec = to_bf16(randn_bf16(rng, sz(1, k_hidden), 0.5));
+    std::vector<float> h_logits_pre(sz(k_prefill_tokens, k_experts));
+    for (int t = 0; t < k_prefill_tokens; ++t) {
+        for (int e = 0; e < k_experts; ++e) {
+            h_logits_pre[sz(t, k_experts) + e] = static_cast<float>(rng.normal());
+        }
+    }
+    const std::vector<int32_t> h_idx_dec{1, 5, 8, 11};
+    const std::vector<float> h_wts_dec(k_top_k, 1.0f / static_cast<float>(k_top_k));
+
+    DeviceArray<uint16_t> d_x_pre(h_xf_pre);
+    DeviceArray<uint16_t> d_x_dec(h_xf_dec);
+    DeviceArray<float> d_logits_pre(h_logits_pre);
+    DeviceArray<int32_t> d_idx_dec(h_idx_dec);
+    DeviceArray<int32_t> d_slot_dec(k_top_k);
+    DeviceArray<float> d_wts_dec(h_wts_dec);
+
+    kmoe::Shape shape{};
+    shape.hidden = k_hidden;
+    shape.inter = k_inter;
+    shape.experts = k_experts;
+    shape.top_k = k_top_k;
+    shape.act = kmoe::MoeAct::squared_relu_tanh;
+    shape.act_clamp = 16.0f;
+
+    for (weights::ExpertFormat fmt : fmts) {
+        const auto spec = weights::expert_spec(fmt);
+        const std::size_t w1_row_b = static_cast<std::size_t>(k_hidden / spec.qk) * spec.block_bytes;
+        const std::size_t w2_row_b = static_cast<std::size_t>(k_inter / spec.qk) * spec.block_bytes;
+        const std::size_t w1_stride = static_cast<std::size_t>(k_inter) * w1_row_b;
+        const std::size_t w2_stride = static_cast<std::size_t>(k_hidden) * w2_row_b;
+
+        std::vector<uint8_t> h_w1(static_cast<std::size_t>(k_experts) * w1_stride);
+        std::vector<uint8_t> h_w2(static_cast<std::size_t>(k_experts) * w2_stride);
+        const auto st = gguf_storage_of(fmt);
+        for (int r = 0; r < k_experts * k_inter; ++r) {
+            fill_gguf_row(rng, st, h_w1.data() + static_cast<std::size_t>(r) * w1_row_b, k_hidden,
+                          0.05, GgufProfile::moe);
+        }
+        for (int r = 0; r < k_experts * k_hidden; ++r) {
+            fill_gguf_row(rng, st, h_w2.data() + static_cast<std::size_t>(r) * w2_row_b, k_inter,
+                          0.05, GgufProfile::moe);
+        }
+
+        DeviceArray<uint8_t> d_w1(h_w1);
+        DeviceArray<uint8_t> d_w2(h_w2);
+
+        weights::Expert ref_ex{};
+        ref_ex.w13 = d_w1.get();
+        ref_ex.w2 = d_w2.get();
+        ref_ex.w13_format = fmt;
+        ref_ex.w2_format = fmt;
+        ref_ex.gate_up = weights::GateUpLayout::nongated;
+
+        nn::MoE ref_moe{};
+        ref_moe.shape = shape;
+        ref_moe.experts = ref_ex;
+        ref_moe.facts = &ctx.facts;
+        ref_moe.paths = &ctx.paths;
+
+        const auto ws_req = ref_moe.workspace_bytes(1, k_prefill_tokens);
+        DeviceArray<uint8_t> d_moe_ws(std::max<std::size_t>(ws_req.scratch_bytes, 4096u));
+        DeviceArray<uint32_t> d_ctr_ws(
+            std::max<std::size_t>(ws_req.counter_bytes / sizeof(uint32_t), 64u));
+        const kmoe::Workspace kws{d_moe_ws.get(), d_moe_ws.bytes(), d_ctr_ws.get(),
+                                  d_ctr_ws.bytes()};
+
+        DeviceArray<uint16_t> d_ref_pre(sz(k_prefill_tokens, k_hidden));
+        DeviceArray<float> d_ref_dec(k_hidden);
+        {
+            nn::Ctx m_pre = nn::Ctx::measure();
+            ref_moe.prefill(
+                m_pre,
+                nn::Tensor<const __nv_bfloat16>{
+                    reinterpret_cast<const __nv_bfloat16*>(d_x_pre.get()), k_prefill_tokens,
+                    k_hidden},
+                d_logits_pre.get(),
+                nn::Tensor<__nv_bfloat16>{reinterpret_cast<__nv_bfloat16*>(d_ref_pre.get()),
+                                          k_prefill_tokens, k_hidden},
+                kws, nullptr);
+            nn::Ctx m_dec = nn::Ctx::measure();
+            ref_moe.decode(
+                m_dec,
+                nn::Tensor<const __nv_bfloat16>{
+                    reinterpret_cast<const __nv_bfloat16*>(d_x_dec.get()), 1, k_hidden},
+                d_idx_dec.get(), d_wts_dec.get(), nullptr, nullptr, d_ref_dec.get(), nullptr,
+                nullptr, kws);
+            DeviceArray<uint8_t> ws(
+                std::max<std::size_t>({m_pre.peak_bytes, m_dec.peak_bytes, 4096u}));
+            nn::Ctx r_pre = nn::Ctx::over(ws.get(), ws.bytes(), ctx.stream.get());
+            ref_moe.prefill(
+                r_pre,
+                nn::Tensor<const __nv_bfloat16>{
+                    reinterpret_cast<const __nv_bfloat16*>(d_x_pre.get()), k_prefill_tokens,
+                    k_hidden},
+                d_logits_pre.get(),
+                nn::Tensor<__nv_bfloat16>{reinterpret_cast<__nv_bfloat16*>(d_ref_pre.get()),
+                                          k_prefill_tokens, k_hidden},
+                kws, nullptr);
+            nn::Ctx r_dec = nn::Ctx::over(ws.get(), ws.bytes(), ctx.stream.get());
+            ref_moe.decode(
+                r_dec,
+                nn::Tensor<const __nv_bfloat16>{
+                    reinterpret_cast<const __nv_bfloat16*>(d_x_dec.get()), 1, k_hidden},
+                d_idx_dec.get(), d_wts_dec.get(), nullptr, nullptr, d_ref_dec.get(), nullptr,
+                nullptr, kws);
+            ctx.sync();
+        }
+        const auto ref_pre_u16 = d_ref_pre.download();
+        std::vector<double> ref_pre_d(ref_pre_u16.size());
+        for (std::size_t i = 0; i < ref_pre_u16.size(); ++i) {
+            ref_pre_d[i] = static_cast<double>(bf16_to_f32(ref_pre_u16[i]));
+        }
+        const auto ref_dec_f = d_ref_dec.download();
+        std::vector<double> ref_dec_d(ref_dec_f.begin(), ref_dec_f.end());
+
+        auto pin_w1 = cuda::try_pin(h_w1.size());
+        auto pin_w2 = cuda::try_pin(h_w2.size());
+        SEPPIA_TEST_CHECK(pin_w1.has_value() && pin_w2.has_value());
+        std::memcpy(pin_w1->data(), h_w1.data(), h_w1.size());
+        std::memcpy(pin_w2->data(), h_w2.data(), h_w2.size());
+        const void* dev_w1 = pin_w1->device_ptr();
+        const void* dev_w2 = pin_w2->device_ptr();
+        SEPPIA_TEST_CHECK(dev_w1 != nullptr && dev_w2 != nullptr);
+
+        for (auto [slots, fs] : std::array<std::pair<int, int>, 2>{{{4, 0}, {0, 4}}}) {
+            const int total_slots = slots + fs;
+            cuda::DeviceBuffer pool_w1(static_cast<std::size_t>(total_slots) * w1_stride);
+            cuda::DeviceBuffer pool_w2(static_cast<std::size_t>(total_slots) * w2_stride);
+            cuda::DeviceBuffer tmem(cache::bytes(k_experts, slots, fs));
+            cache::Table tbl = cache::bind(tmem.data(), k_experts, slots, fs);
+            tbl.planes[0] = cache::Plane{static_cast<const std::byte*>(dev_w1),
+                                         static_cast<std::byte*>(pool_w1.data()), w1_stride};
+            tbl.planes[1] = cache::Plane{static_cast<const std::byte*>(dev_w2),
+                                         static_cast<std::byte*>(pool_w2.data()), w2_stride};
+            tbl.plane_count = 2;
+            cache::seed(tbl, ctx.stream.get());
+
+            weights::Expert sp_ex = ref_ex;
+            sp_ex.w13 = pool_w1.data();
+            sp_ex.w2 = pool_w2.data();
+
+            nn::MoE sp_moe{};
+            sp_moe.shape = shape;
+            sp_moe.experts = sp_ex;
+            sp_moe.facts = &ctx.facts;
+            sp_moe.paths = &ctx.paths;
+
+            DeviceArray<uint16_t> d_got_pre(sz(k_prefill_tokens, k_hidden));
+            DeviceArray<float> d_got_dec(k_hidden);
+            d_got_dec.poison_nan(ctx.stream.get());
+
+            nn::Ctx m_pre = nn::Ctx::measure();
+            sp_moe.prefill(
+                m_pre,
+                nn::Tensor<const __nv_bfloat16>{
+                    reinterpret_cast<const __nv_bfloat16*>(d_x_pre.get()), k_prefill_tokens,
+                    k_hidden},
+                d_logits_pre.get(),
+                nn::Tensor<__nv_bfloat16>{reinterpret_cast<__nv_bfloat16*>(d_got_pre.get()),
+                                          k_prefill_tokens, k_hidden},
+                kws, &tbl);
+            nn::Ctx m_dec = nn::Ctx::measure();
+            sp_moe.decode(
+                m_dec,
+                nn::Tensor<const __nv_bfloat16>{
+                    reinterpret_cast<const __nv_bfloat16*>(d_x_dec.get()), 1, k_hidden},
+                d_slot_dec.get(), d_wts_dec.get(), nullptr, nullptr, d_got_dec.get(), nullptr,
+                nullptr, kws);
+            DeviceArray<uint8_t> ws(
+                std::max<std::size_t>({m_pre.peak_bytes, m_dec.peak_bytes, 4096u}));
+            nn::Ctx r_pre = nn::Ctx::over(ws.get(), ws.bytes(), ctx.stream.get());
+            sp_moe.prefill(
+                r_pre,
+                nn::Tensor<const __nv_bfloat16>{
+                    reinterpret_cast<const __nv_bfloat16*>(d_x_pre.get()), k_prefill_tokens,
+                    k_hidden},
+                d_logits_pre.get(),
+                nn::Tensor<__nv_bfloat16>{reinterpret_cast<__nv_bfloat16*>(d_got_pre.get()),
+                                          k_prefill_tokens, k_hidden},
+                kws, &tbl);
+            cache::remap(tbl, d_idx_dec.get(), k_top_k, d_slot_dec.get(), ctx.stream.get());
+            cache::fill(tbl, ctx.facts.sms, ctx.stream.get());
+            nn::Ctx r_dec = nn::Ctx::over(ws.get(), ws.bytes(), ctx.stream.get());
+            sp_moe.decode(
+                r_dec,
+                nn::Tensor<const __nv_bfloat16>{
+                    reinterpret_cast<const __nv_bfloat16*>(d_x_dec.get()), 1, k_hidden},
+                d_slot_dec.get(), d_wts_dec.get(), nullptr, nullptr, d_got_dec.get(), nullptr,
+                nullptr, kws);
+            ctx.sync();
+
+            const auto got_pre_u16 = d_got_pre.download();
+            std::vector<float> got_pre(got_pre_u16.size());
+            for (std::size_t i = 0; i < got_pre_u16.size(); ++i) {
+                got_pre[i] = bf16_to_f32(got_pre_u16[i]);
+            }
+            const auto got_dec = d_got_dec.download();
+            SEPPIA_TEST_CHECK(std::all_of(got_pre.begin(), got_pre.end(),
+                                          [](float v) { return std::isfinite(v); }));
+            SEPPIA_TEST_CHECK(std::all_of(got_dec.begin(), got_dec.end(),
+                                          [](float v) { return std::isfinite(v); }));
+            SEPPIA_TEST_CHECK(rel_l2_err(got_pre, ref_pre_d) < 1e-4);
+            SEPPIA_TEST_CHECK(rel_l2_err(got_dec, ref_dec_d) < 1e-4);
+        }
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -292,5 +522,6 @@ int main() {
                     kmoe::MoeAct::swiglu, 0.0f);
         test_format(ctx, weights::ExpertFormat::iq2_s, weights::GateUpLayout::interleaved,
                     kmoe::MoeAct::swiglu, 0.0f);
+        test_spilled_nongated_gguf_formats(ctx);
     });
 }

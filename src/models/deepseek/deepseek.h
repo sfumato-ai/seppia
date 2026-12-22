@@ -33,7 +33,9 @@ class DeepSeekRuntime final : public ModelRuntime {
     const gpu::Paths& paths() const noexcept override { return cfg_.profile.precision.paths; }
     Stream stream() const noexcept override { return stream_.get(); }
     const edit::Plan& edit_plan() const noexcept override { return edit_plan_; }
-    const weights::Policy& resolved_policy() const noexcept override { return cfg_.policy; }
+    const weights::Policy& resolved_policy() const noexcept override {
+        return weights_ ? weights_->resolved_policy : cfg_.policy;
+    }
     uint64_t model_hash() const noexcept override { return model_hash_; }
     std::string_view family_name() const noexcept override { return "deepseek"; }
     std::string_view default_model_id() const noexcept override { return k_default_model_id; }

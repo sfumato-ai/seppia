@@ -534,8 +534,6 @@ Table bind(void* base, int experts, int slots, int fetch_scratch_slots) {
 
 void seed(const Table& t, cudaStream_t stream) {
     validate(t);
-    seed_kernel<<<1, block_threads(t.experts), 0, stream>>>(t);
-    CUDA_CHECK(cudaGetLastError());
     for (int p = 0; p < t.plane_count; ++p) {
         const Plane& pl = t.planes[static_cast<std::size_t>(p)];
         SEPPIA_CHECK(pl.src != nullptr && pl.dst != nullptr && pl.stride_bytes > 0,
@@ -543,6 +541,20 @@ void seed(const Table& t, cudaStream_t stream) {
         SEPPIA_CHECK((reinterpret_cast<std::uintptr_t>(pl.src) & 15u) == 0 &&
                          (reinterpret_cast<std::uintptr_t>(pl.dst) & 15u) == 0,
                      "moe::cache::seed: plane must be 16-byte aligned");
+        cudaPointerAttributes attr{};
+        const cudaError_t attr_err = cudaPointerGetAttributes(&attr, pl.src);
+        if (attr_err != cudaSuccess) (void)cudaGetLastError();
+        const bool gpu_readable =
+            attr_err == cudaSuccess &&
+            (attr.type == cudaMemoryTypeDevice || attr.type == cudaMemoryTypeManaged ||
+             (attr.type == cudaMemoryTypeHost && attr.devicePointer == pl.src));
+        SEPPIA_CHECK(gpu_readable,
+                     "moe::cache::seed: plane src must be a GPU-accessible device pointer");
+    }
+    seed_kernel<<<1, block_threads(t.experts), 0, stream>>>(t);
+    CUDA_CHECK(cudaGetLastError());
+    for (int p = 0; p < t.plane_count; ++p) {
+        const Plane& pl = t.planes[static_cast<std::size_t>(p)];
         if (t.slots > 0) {
             std::byte* lru_dst =
                 pl.dst + static_cast<std::size_t>(t.fetch_scratch_slots) * pl.stride_bytes;

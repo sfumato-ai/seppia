@@ -1020,6 +1020,40 @@ std::unique_ptr<LoadedWeights> load_weights(const RuntimeConfig& cfg, const Sche
         lora::verify_all_applied(stack, lora::Apply::fold, applied, "deepseek::load_weights");
     }
 
+    {
+        weights::Policy p = cfg.policy;
+        const std::size_t n = out->layers.size();
+        std::optional<weights::DenseFormat> first_dense;
+        std::optional<weights::ExpertFormat> first_w13;
+        std::optional<weights::ExpertFormat> first_w2;
+        for (const LayerWeights& lw : out->layers) {
+            if (!first_dense.has_value() && lw.wq_a.data != nullptr) first_dense = lw.wq_a.format;
+            if (!first_w13.has_value() && (lw.experts.w13 != nullptr || lw.experts_offloaded)) {
+                first_w13 = lw.experts.w13_format;
+                first_w2 = lw.experts.w2_format;
+            }
+        }
+        const weights::DenseFormat dense_def = first_dense.value_or(weights::DenseFormat::bf16);
+        const weights::ExpertFormat w13_def = first_w13.value_or(weights::ExpertFormat::bf16);
+        const weights::ExpertFormat w2_def = first_w2.value_or(w13_def);
+        p.wproj.assign(n, dense_def);
+        p.wo.assign(n, dense_def);
+        p.w13_expert.assign(n, w13_def);
+        p.w2_expert.assign(n, w2_def);
+        for (std::size_t i = 0; i < n; ++i) {
+            const LayerWeights& lw = out->layers[i];
+            if (lw.wq_a.data != nullptr) p.wproj[i] = lw.wq_a.format;
+            if (lw.wo_b.data != nullptr) p.wo[i] = lw.wo_b.format;
+            if (lw.experts.w13 != nullptr || lw.experts_offloaded) {
+                p.w13_expert[i] = lw.experts.w13_format;
+                p.w2_expert[i] = lw.experts.w2_format;
+            }
+        }
+        p.embed = out->embed.format;
+        p.head = out->lm_head.format;
+        out->resolved_policy = std::move(p);
+    }
+
     cuda::sync_setup(stream);
     return out;
 }

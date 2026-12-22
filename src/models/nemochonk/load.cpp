@@ -1674,30 +1674,55 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
             const std::size_t w1_total = w1_stride * static_cast<std::size_t>(m.experts);
             const std::size_t w2_total = w2_stride * static_cast<std::size_t>(m.experts);
             const std::size_t host_bytes = w1_total + w2_total;
-            SEPPIA_CHECK(os::has_ram_headroom(host_bytes, k_host_ram_floor),
-                         "nemochonk::load: insufficient host RAM headroom for spilled experts");
-            auto pin = cuda::try_pin(host_bytes, k_host_ram_floor);
-            cuda::PinnedHost host_buf;
-            bool is_unpinned = false;
-            if (pin.has_value()) {
-                host_buf = std::move(*pin);
-            } else if (layer_use_hybrid) {
-                host_buf = cuda::PinnedHost::unpinned(host_bytes);
-                is_unpinned = true;
-                if (!noted_unpinned_host) {
-                    noted_unpinned_host = true;
-                    perf::state().note(
-                        "spill_host_unpinned",
-                        "nemochonk: host pin budget reached; using unpinned host RAM for hybrid experts");
+
+            auto alloc_spilled_buf = [&](std::size_t bytes, const char* tag, bool& unpinned_out,
+                                         const std::byte*& dev_out) -> cuda::PinnedHost {
+                std::string pin_err;
+                const std::size_t pin_headroom =
+                    layer_use_hybrid ? k_host_ram_floor : cuda::k_default_pin_headroom_bytes;
+                auto pin = cuda::try_pin(bytes, pin_headroom, &pin_err);
+                if (layer_use_hybrid) {
+                    if (pin.has_value()) {
+                        dev_out = static_cast<const std::byte*>(pin->device_ptr());
+                        return std::move(*pin);
+                    }
+                    SEPPIA_CHECK(os::has_ram_headroom(bytes, k_host_ram_floor),
+                                 "nemochonk::load: insufficient host RAM headroom for spilled experts");
+                    unpinned_out = true;
+                    if (!noted_unpinned_host) {
+                        noted_unpinned_host = true;
+                        perf::state().note(
+                            "spill_host_unpinned",
+                            "nemochonk: host pin budget reached; using unpinned host RAM for hybrid experts");
+                    }
+                    dev_out = nullptr;
+                    return cuda::PinnedHost::unpinned(bytes);
                 }
-            } else {
-                SEPPIA_CHECK(false,
-                             "nemochonk::load: failed to pin host RAM for spilled experts");
-            }
-            auto* h_w1 = static_cast<std::byte*>(host_buf.data());
-            auto* h_w2 = h_w1 + w1_total;
+                void* dev = pin ? pin->device_ptr(&pin_err) : nullptr;
+                if (!pin.has_value() || dev == nullptr) {
+                    char hdr[256];
+                    std::snprintf(hdr, sizeof(hdr),
+                                  "nemochonk::load: failed to pin host RAM for spilled experts "
+                                  "(layer %d, %s, requested %.1f MiB): ",
+                                  lw.block_idx, tag,
+                                  static_cast<double>(bytes) / static_cast<double>(std::size_t{1} << 20));
+                    SEPPIA_CHECK(false, std::string(hdr) +
+                                            (pin_err.empty() ? "unknown error" : pin_err));
+                }
+                dev_out = static_cast<const std::byte*>(dev);
+                return std::move(*pin);
+            };
+
+            bool is_unpinned = false;
+            const std::byte* dev_w1 = nullptr;
+            const std::byte* dev_w2 = nullptr;
+            cuda::PinnedHost w1_buf = alloc_spilled_buf(w1_total, "w1", is_unpinned, dev_w1);
+            cuda::PinnedHost w2_buf = alloc_spilled_buf(w2_total, "w2", is_unpinned, dev_w2);
+            auto* h_w1 = static_cast<std::byte*>(w1_buf.data());
+            auto* h_w2 = static_cast<std::byte*>(w2_buf.data());
             fill_host(h_w1, h_w2);
-            w->moe_pinned.push_back(std::move(host_buf));
+            w->moe_pinned.push_back(std::move(w1_buf));
+            w->moe_pinned.push_back(std::move(w2_buf));
             w->moe_host_layers++;
             w->moe_host_bytes += host_bytes;
 
@@ -1722,15 +1747,17 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
                 mp.max_slots = clamped_slots;
                 mp.heap = cuda::vmm_supported() ? cuda::Heap{} : cuda::Heap::make_fallback();
                 const std::size_t bytes = total_slots * stride;
-                mp.chunk_bytes =
-                    std::max<std::size_t>(mp.heap.granularity_bytes(), std::size_t{2} << 20);
+                std::byte* dst = nullptr;
                 if (!mp.heap.is_fallback()) {
                     mp.heap.reserve(bytes);
+                    mp.chunk_bytes =
+                        std::max<std::size_t>(mp.heap.granularity_bytes(), std::size_t{2} << 20);
                     mp.heap.grow(bytes, mp.chunk_bytes);
+                    dst = static_cast<std::byte*>(mp.heap.base());
                 } else {
-                    (void)mp.heap.alloc(bytes, model::k_align_bytes);
+                    mp.chunk_bytes = std::size_t{2} << 20;
+                    dst = static_cast<std::byte*>(mp.heap.alloc(bytes, model::k_align_bytes));
                 }
-                auto* dst = static_cast<std::byte*>(mp.heap.base());
                 w->moe_cache.planes.push_back(std::move(mp));
                 return dst;
             };
@@ -1742,8 +1769,8 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
             lw.moe.cache =
                 kernels::moe::cache::bind(tmem, m.experts, clamped_slots, fetch_scratch_slots);
             lw.moe.cache.plane_count = 2;
-            lw.moe.cache.planes[0] = kernels::moe::cache::Plane{h_w1, d_w1, w1_stride};
-            lw.moe.cache.planes[1] = kernels::moe::cache::Plane{h_w2, d_w2, w2_stride};
+            lw.moe.cache.planes[0] = kernels::moe::cache::Plane{dev_w1, d_w1, w1_stride};
+            lw.moe.cache.planes[1] = kernels::moe::cache::Plane{dev_w2, d_w2, w2_stride};
             kernels::moe::cache::seed(lw.moe.cache, static_cast<cudaStream_t>(stream));
             w->moe_cache.tables.push_back(&lw.moe.cache);
             exp.w13 = d_w1;
@@ -2221,9 +2248,44 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
     if (!w->heap.is_fallback()) w->heap.trim();
     os::trim_working_set();
 
-    w->resolved_policy = cfg.policy;
-    w->resolved_policy.head = w->lm_head.format;
-    w->resolved_policy.is_embed_host = w->embed_on_host;
+    {
+        weights::Policy p = cfg.policy;
+        const std::size_t n = w->layers.size();
+        std::optional<weights::DenseFormat> first_dense;
+        std::optional<weights::ExpertFormat> first_w13;
+        std::optional<weights::ExpertFormat> first_w2;
+        for (const LayerWeights& lw : w->layers) {
+            if (!first_dense.has_value()) {
+                const auto& in = (lw.mixer == MixerKind::gdp) ? lw.gdp.in_proj : lw.dsa.in_proj;
+                if (!in.runs.empty()) first_dense = in.runs[0].format;
+            }
+            if (lw.ffn == FfnKind::moe && !first_w13.has_value()) {
+                first_w13 = lw.moe.experts.w13_format;
+                first_w2 = lw.moe.experts.w2_format;
+            }
+        }
+        const weights::DenseFormat dense_def = first_dense.value_or(weights::DenseFormat::bf16);
+        const weights::ExpertFormat w13_def = first_w13.value_or(weights::ExpertFormat::bf16);
+        const weights::ExpertFormat w2_def = first_w2.value_or(w13_def);
+        p.wproj.assign(n, dense_def);
+        p.wo.assign(n, dense_def);
+        p.w13_expert.assign(n, w13_def);
+        p.w2_expert.assign(n, w2_def);
+        for (std::size_t i = 0; i < n; ++i) {
+            const LayerWeights& lw = w->layers[i];
+            const auto& in = (lw.mixer == MixerKind::gdp) ? lw.gdp.in_proj : lw.dsa.in_proj;
+            if (!in.runs.empty()) p.wproj[i] = in.runs[0].format;
+            p.wo[i] = (lw.mixer == MixerKind::gdp) ? lw.gdp.wo.format : lw.dsa.wo.format;
+            if (lw.ffn == FfnKind::moe) {
+                p.w13_expert[i] = lw.moe.experts.w13_format;
+                p.w2_expert[i] = lw.moe.experts.w2_format;
+            }
+        }
+        p.embed = w->embed.format;
+        p.head = w->lm_head.format;
+        p.is_embed_host = (w->embed_residency != EmbedResidency::vram);
+        w->resolved_policy = std::move(p);
+    }
     w->hash = h;
 
     if (spill_experts && w->spill_moe == nullptr) {

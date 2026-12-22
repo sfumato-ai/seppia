@@ -87,6 +87,7 @@ struct LoadedWeights {
     bool has_offloaded_experts = false;
     bool supports_in_graph_experts = true;
     uint64_t active_lora_hash = 0;
+    weights::Policy resolved_policy{};
 
     void sleep_to_ram(Stream stream);
     void wake_from_ram(Stream stream);
