@@ -439,6 +439,87 @@ void test_pixtral_vision_streaming_vs_resident_busy_stream(const gpu::Facts& fac
     }
 }
 
+
+void test_pixtral_vision_attn_fa_parity(Stream stream) {
+    constexpr int kHeads = 16;
+    constexpr int kHeadDim = 128;
+    constexpr int kHidden = kHeads * kHeadDim;
+    constexpr int kTokens = 70;
+    constexpr int kSeqPadded = ((kTokens + 63) / 64) * 64;
+    Rng rng(977);
+    const std::size_t elems = static_cast<std::size_t>(kTokens) * kHidden;
+    std::vector<uint16_t> q(elems), k(elems), v(elems);
+    for (std::size_t i = 0; i < elems; ++i) {
+        q[i] = seppia::f32_to_bf16(0.5f * rng.normal());
+        k[i] = seppia::f32_to_bf16(0.5f * rng.normal());
+        v[i] = seppia::f32_to_bf16(0.5f * rng.normal());
+    }
+    auto d_q = upload(q);
+    auto d_k = upload(k);
+    auto d_v = upload(v);
+
+    cuda::DeviceBuffer d_ref(elems * sizeof(uint16_t));
+    knc::pixtral_vit_attn_bf16(d_q.data(), d_k.data(), d_v.data(), d_ref.data(), kTokens, kHeads,
+                               kHeadDim, stream);
+
+    const std::size_t pad_elems = static_cast<std::size_t>(kHeads) * kSeqPadded * kHeadDim;
+    cuda::DeviceBuffer d_qpad(pad_elems * sizeof(uint16_t));
+    cuda::DeviceBuffer d_kpad(pad_elems * sizeof(uint16_t));
+    cuda::DeviceBuffer d_vpad(pad_elems * sizeof(uint16_t));
+    const std::size_t out_elems = static_cast<std::size_t>(kSeqPadded) * kHidden;
+    cuda::DeviceBuffer d_out(out_elems * sizeof(uint16_t));
+    CUDA_CHECK(cudaMemset(d_out.data(), 0xFF, d_out.bytes()));
+    knc::pixtral_vit_attn_fa_bf16(d_q.data(), d_k.data(), d_v.data(), d_out.data(), d_qpad.data(),
+                                  d_kpad.data(), d_vpad.data(), kTokens, kSeqPadded, kHeads,
+                                  kHeadDim, stream);
+    CUDA_CHECK(cudaStreamSynchronize(static_cast<cudaStream_t>(stream)));
+
+    const auto ref = download<uint16_t>(d_ref, elems);
+    const auto out = download<uint16_t>(d_out, out_elems);
+    float max_diff = 0.0f;
+    for (std::size_t i = 0; i < elems; ++i) {
+        const float a = seppia::bf16_to_f32(out[i]);
+        const float b = seppia::bf16_to_f32(ref[i]);
+        const float diff = std::fabs(a - b);
+        if (diff > max_diff) max_diff = diff;
+        SEPPIA_TEST_NEAR(a, b, 5e-3f);
+    }
+    std::fprintf(stderr, "pixtral fa128 parity max_diff=%.6f\n", max_diff);
+    for (std::size_t i = elems; i < out_elems; ++i) SEPPIA_TEST_EQ(out[i], std::uint16_t{0});
+
+    const int fb_heads = 2;
+    const int fb_hd = 16;
+    const int fb_hidden = fb_heads * fb_hd;
+    const int fb_tokens = 40;
+    const int fb_padded = 64;
+    const std::size_t fb_elems = static_cast<std::size_t>(fb_tokens) * fb_hidden;
+    std::vector<uint16_t> fq(fb_elems), fk(fb_elems), fv(fb_elems);
+    for (std::size_t i = 0; i < fb_elems; ++i) {
+        fq[i] = seppia::f32_to_bf16(0.5f * rng.normal());
+        fk[i] = seppia::f32_to_bf16(0.5f * rng.normal());
+        fv[i] = seppia::f32_to_bf16(0.5f * rng.normal());
+    }
+    auto d_fq = upload(fq);
+    auto d_fk = upload(fk);
+    auto d_fv = upload(fv);
+    cuda::DeviceBuffer d_fref(fb_elems * sizeof(uint16_t));
+    knc::pixtral_vit_attn_bf16(d_fq.data(), d_fk.data(), d_fv.data(), d_fref.data(), fb_tokens,
+                               fb_heads, fb_hd, stream);
+    cuda::DeviceBuffer d_fpads(static_cast<std::size_t>(fb_heads) * fb_padded * fb_hd * 3u *
+                               sizeof(uint16_t));
+    cuda::DeviceBuffer d_fout(static_cast<std::size_t>(fb_padded) * fb_hidden * sizeof(uint16_t));
+    auto* pad_base = static_cast<uint16_t*>(d_fpads.data());
+    const std::size_t fb_pad_elems =
+        static_cast<std::size_t>(fb_heads) * fb_padded * fb_hd;
+    knc::pixtral_vit_attn_fa_bf16(d_fq.data(), d_fk.data(), d_fv.data(), d_fout.data(), pad_base,
+                                  pad_base + fb_pad_elems, pad_base + 2u * fb_pad_elems, fb_tokens,
+                                  fb_padded, fb_heads, fb_hd, stream);
+    CUDA_CHECK(cudaStreamSynchronize(static_cast<cudaStream_t>(stream)));
+    const auto fref = download<uint16_t>(d_fref, fb_elems);
+    const auto fout = download<uint16_t>(d_fout, fb_elems);
+    for (std::size_t i = 0; i < fb_elems; ++i) SEPPIA_TEST_EQ(fout[i], fref[i]);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -450,6 +531,7 @@ int main(int argc, char** argv) {
     return seppia::test::run("kernels_nemochonk_vision", [&] {
         GpuContext gpu;
         test_pixtral_vision_kernels(fast_mode, gpu.stream.get());
+        test_pixtral_vision_attn_fa_parity(gpu.stream.get());
         test_pixtral_vision_encoder_gguf_mmproj(gpu.facts, gpu.stream.get());
         test_pixtral_vision_streaming_vs_resident_busy_stream(gpu.facts, gpu.stream.get(),
                                                               fast_mode);

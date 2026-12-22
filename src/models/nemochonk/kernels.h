@@ -172,6 +172,10 @@ void pixtral_rope_2d_interleaved(void* q_bf16, void* k_bf16, int grid_h, int gri
 void pixtral_vit_attn_bf16(const void* q_bf16, const void* k_bf16, const void* v_bf16,
                            void* out_bf16, int tokens, int heads, int head_dim, Stream stream);
 
+void pixtral_vit_attn_fa_bf16(const void* q_bf16, const void* k_bf16, const void* v_bf16,
+                              void* out_bf16, void* q_pad, void* k_pad, void* v_pad, int tokens,
+                              int seq_padded, int heads, int head_dim, Stream stream);
+
 void pixtral_patch_merge_channel_major(const void* in_bf16, void* out_bf16, int grid_h, int grid_w,
                                        int hidden, int merge_size, Stream stream);
 
