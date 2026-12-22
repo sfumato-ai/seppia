@@ -166,7 +166,7 @@ void MtpDrafter::emit_single_step(nn::Ctx& c, const int32_t* tok_dev,
     const bool mtp_use_spill =
         (rt_.weights().spill_moe != nullptr && weights_->moe.spill_index >= 0);
     const bool fork_mtp_moe =
-        !is_prefill && pre_moe_shortcut && rt_.state().shared_stream_.get() != nullptr &&
+        pre_moe_shortcut && rt_.state().shared_stream_.get() != nullptr &&
         rows <= k_spill_max_decode_rows;
     if (pre_moe_shortcut) {
         x_moe_pre = c.alloc<__nv_bfloat16>(rows, dim);
@@ -726,7 +726,7 @@ void MtpDrafter::emit_batch_step(nn::Ctx& c, int rows, int bucket_slots, int ste
     const bool mtp_use_spill =
         (rt_.weights().spill_moe != nullptr && weights_->moe.spill_index >= 0);
     const bool fork_mtp_moe =
-        !is_prefill && pre_moe_shortcut && rt_.state().shared_stream_.get() != nullptr &&
+        pre_moe_shortcut && rt_.state().shared_stream_.get() != nullptr &&
         rows <= k_spill_max_decode_rows;
     if (pre_moe_shortcut) {
         x_moe_pre = c.alloc<__nv_bfloat16>(rows, dim);

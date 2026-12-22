@@ -1068,9 +1068,9 @@ void test_sparse_safetensors_footprint_and_mtp_qscale() {
         expected_dense_bf16 += a256(n);
         expected_dense_mxfp8 += a256(n / 2u);
     }
-    std::size_t expected_mtp_bytes = 0;
-    for (std::size_t idx = 11; idx < tensors.size(); ++idx) {
-        expected_mtp_bytes += a256(tensors[idx].data.size());
+    std::size_t expected_mtp_dense_bytes = 0;
+    for (std::size_t idx = 11; idx < 15; ++idx) {
+        expected_mtp_dense_bytes += a256(tensors[idx].data.size());
     }
     const std::size_t qat_bf16_bytes = tensors[4].data.size();
 
@@ -1103,7 +1103,10 @@ void test_sparse_safetensors_footprint_and_mtp_qscale() {
     in_mtp.has_drafter = true;
     const gpu::ModelFootprint fp_sm89_mtp = models::probe_footprint(det, in_mtp);
     SEPPIA_TEST_EQ(fp_sm89_mtp.static_dense_bytes, expected_dense_bf16);
-    SEPPIA_TEST_EQ(fp_sm89_mtp.drafter_bytes, expected_mtp_bytes);
+    SEPPIA_TEST_EQ(fp_sm89_mtp.drafter_bytes, expected_mtp_dense_bytes);
+    SEPPIA_TEST_EQ(fp_sm89_mtp.moe_layers.size(), std::size_t{29});
+    SEPPIA_TEST_EQ(fp_sm89_mtp.moe_layers.back().layer, 40);
+    SEPPIA_TEST_NEAR(fp_sm89_mtp.moe_layers.back().slot_weight, 1.9f, 1e-6f);
     const std::size_t fp8_idx = static_cast<std::size_t>(kv::Format::fp8);
     SEPPIA_TEST_EQ(fp_sm89_mtp.kv_by_format[fp8_idx].bytes_per_page * 8u,
                    fp_sm89_none.kv_by_format[fp8_idx].bytes_per_page * 9u);
@@ -1119,13 +1122,13 @@ void test_sparse_safetensors_footprint_and_mtp_qscale() {
     const gpu::ModelFootprint fp_120_fp8 = models::probe_footprint(det, in_120_fp8);
     const std::size_t expected_qat_saved = (qat_bf16_bytes * 15u) / 32u;
     SEPPIA_TEST_EQ(fp_120_fp8.static_dense_bytes, expected_dense_bf16 - expected_qat_saved);
-    SEPPIA_TEST_EQ(fp_120_fp8.drafter_bytes, expected_mtp_bytes);
+    SEPPIA_TEST_EQ(fp_120_fp8.drafter_bytes, expected_mtp_dense_bytes);
 
     models::FootprintProbeInput in_120_mx = in_120_fp8;
     in_120_mx.profile.precision.dense = weights::DenseFormat::mxfp8;
     const gpu::ModelFootprint fp_120_mx = models::probe_footprint(det, in_120_mx);
     SEPPIA_TEST_EQ(fp_120_mx.static_dense_bytes, expected_dense_mxfp8);
-    SEPPIA_TEST_EQ(fp_120_mx.drafter_bytes, expected_mtp_bytes);
+    SEPPIA_TEST_EQ(fp_120_mx.drafter_bytes, expected_mtp_dense_bytes);
 
     for (weights::DenseFormat fmt :
          {weights::DenseFormat::bf16, weights::DenseFormat::q8_0, weights::DenseFormat::q6_k}) {

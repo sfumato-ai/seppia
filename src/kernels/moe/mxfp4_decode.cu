@@ -141,30 +141,42 @@ __device__ __forceinline__ void set4_at(T (&arr)[4], int idx, T val) {
     else arr[3] = val;
 }
 
-__device__ __forceinline__ bool mask_slots_test(const uint32_t (&m)[k_mask_words], int bit) {
-    const int wi = bit >> 5;
-    uint32_t w = 0u;
-#pragma unroll
-    for (int i = 0; i < k_mask_words; ++i) {
-        if (i == wi) w = m[i];
+__device__ __forceinline__ void group_unique_experts_warp0(
+    const int32_t* s_idx, int nslots, uint32_t* s_seen, int32_t* s_uexp, uint16_t* s_uoff,
+    uint16_t* s_uslot, int* s_nuniq, int lane) {
+    if (lane < k_mask_words) s_seen[lane] = 0u;
+    __syncwarp();
+    int nuniq = 0;
+    int out_pos = 0;
+    for (int s0 = 0; s0 < nslots; ++s0) {
+        if ((s_seen[s0 >> 5] & (1u << (s0 & 31))) != 0u) continue;
+        const int e = s_idx[s0];
+        if (e < 0) {
+            if (lane == 0) s_seen[s0 >> 5] |= (1u << (s0 & 31));
+            __syncwarp();
+            continue;
+        }
+        if (lane == 0) {
+            s_uexp[nuniq] = e;
+            s_uoff[nuniq] = static_cast<uint16_t>(out_pos);
+        }
+        for (int base = s0 & ~31; base < nslots; base += 32) {
+            const int s = base + lane;
+            const bool match = (s >= s0) && (s < nslots) && (s_idx[s] == e);
+            const uint32_t m_bits = __ballot_sync(0xFFFFFFFFu, match);
+            if (match) {
+                const int rank = __popc(m_bits & ((1u << lane) - 1u));
+                s_uslot[out_pos + rank] = static_cast<uint16_t>(s);
+            }
+            out_pos += __popc(m_bits);
+            if (lane == 0) s_seen[base >> 5] |= m_bits;
+        }
+        __syncwarp();
+        ++nuniq;
     }
-    return (w & (1u << (bit & 31))) != 0u;
-}
-
-__device__ __forceinline__ void mask_slots_set(uint32_t (&m)[k_mask_words], int bit) {
-    const uint32_t b = 1u << (bit & 31);
-    const int wi = bit >> 5;
-#pragma unroll
-    for (int i = 0; i < k_mask_words; ++i) {
-        if (i == wi) m[i] |= b;
-    }
-}
-
-__device__ __forceinline__ void mask_slots_or_word(uint32_t (&m)[k_mask_words], int wi,
-                                                   uint32_t bits) {
-#pragma unroll
-    for (int i = 0; i < k_mask_words; ++i) {
-        if (i == wi) m[i] |= bits;
+    if (lane == 0) {
+        s_uoff[nuniq] = static_cast<uint16_t>(out_pos);
+        *s_nuniq = nuniq;
     }
 }
 
@@ -650,6 +662,7 @@ mxfp4_down_decode_kernel(const uint16_t* __restrict__ act, const int32_t* __rest
         __shared__ int32_t s_uexp[k_mxfp4_max_slots];
         __shared__ uint16_t s_uoff[k_mxfp4_max_slots + 1];
         __shared__ uint16_t s_uslot[k_mxfp4_max_slots];
+        __shared__ uint32_t s_seen[k_mask_words];
         __shared__ float s_tok_acc[kMaxM][k_rows_per_cta];
         __shared__ int s_nuniq;
 
@@ -664,37 +677,8 @@ mxfp4_down_decode_kernel(const uint16_t* __restrict__ act, const int32_t* __rest
         __syncthreads();
 
         if (tid < 32) {
-            uint32_t seen[k_mask_words]{};
-            int nuniq = 0;
-            int out_pos = 0;
-            for (int s0 = 0; s0 < nslots; ++s0) {
-                if (mask_slots_test(seen, s0)) continue;
-                const int e = s_idx[s0];
-                if (e < 0) {
-                    mask_slots_set(seen, s0);
-                    continue;
-                }
-                if (tid == 0) {
-                    s_uexp[nuniq] = e;
-                    s_uoff[nuniq] = static_cast<uint16_t>(out_pos);
-                }
-                for (int base = s0 & ~31; base < nslots; base += 32) {
-                    const int s = base + tid;
-                    const bool match = (s >= s0) && (s < nslots) && (s_idx[s] == e);
-                    const uint32_t m_bits = __ballot_sync(0xFFFFFFFFu, match);
-                    if (match) {
-                        const int rank = __popc(m_bits & ((1u << tid) - 1u));
-                        s_uslot[out_pos + rank] = static_cast<uint16_t>(s);
-                    }
-                    out_pos += __popc(m_bits);
-                    mask_slots_or_word(seen, base >> 5, m_bits);
-                }
-                ++nuniq;
-            }
-            if (tid == 0) {
-                s_uoff[nuniq] = static_cast<uint16_t>(out_pos);
-                s_nuniq = nuniq;
-            }
+            group_unique_experts_warp0(s_idx, nslots, s_seen, s_uexp, s_uoff, s_uslot, &s_nuniq,
+                                       tid);
         }
         __syncthreads();
 
@@ -903,7 +887,8 @@ void launch_mxfp4_down_lanes(const uint16_t* act_bf16, int m, const int32_t* idx
         }
         return;
     }
-    CUDA_CHECK(pdl_launch(mxfp4_down_decode_kernel<Lanes, 1, false, 32>, grid, block, 0, stream,
+    const dim3 grid1(static_cast<unsigned>(n_tiles), 1u);
+    CUDA_CHECK(pdl_launch(mxfp4_down_decode_kernel<Lanes, 1, false, 32>, grid1, block, 0, stream,
                           policy.pdl, act_bf16, idx, wts, w_ptr, m, shape.hidden, shape.inter,
                           shape.top_k, out_f32, nullptr, nullptr));
 }
@@ -969,8 +954,8 @@ mxfp4_down_sparse_col_m1_kernel(const uint16_t* __restrict__ act, const int32_t*
                 g0 = fmaf(ak, static_cast<float>(static_cast<int8_t>(s8)), g0);
                 g1 = fmaf(ak, static_cast<float>(static_cast<int8_t>(s8 >> 8)), g1);
             }
-            t0 = fmaf(g0, 0.5f * seppia::ue8m0_to_f32(static_cast<uint8_t>(sc2 & 0xFFu)), t0);
-            t1 = fmaf(g1, 0.5f * seppia::ue8m0_to_f32(static_cast<uint8_t>(sc2 >> 8)), t1);
+            t0 = fmaf(g0, seppia::ue8m0_to_f32_half(static_cast<uint8_t>(sc2 & 0xFFu)), t0);
+            t1 = fmaf(g1, seppia::ue8m0_to_f32_half(static_cast<uint8_t>(sc2 >> 8)), t1);
         }
     }
 
@@ -1043,6 +1028,7 @@ mxfp4_down_sparse_col_multi_kernel(const uint16_t* __restrict__ act, const int32
     __shared__ int32_t s_uexp[k_mxfp4_max_slots];
     __shared__ uint16_t s_uoff[k_mxfp4_max_slots + 1];
     __shared__ uint16_t s_uslot[k_mxfp4_max_slots];
+    __shared__ uint32_t s_seen[k_mask_words];
     __shared__ float s_tok_acc[kMaxM][k_tile_d];
     __shared__ float s_red[8][k_tile_d];
     __shared__ int s_nuniq;
@@ -1072,37 +1058,7 @@ mxfp4_down_sparse_col_multi_kernel(const uint16_t* __restrict__ act, const int32
     __syncthreads();
 
     if (tid < 32) {
-        uint32_t seen[k_mask_words]{};
-        int nuniq = 0;
-        int out_pos = 0;
-        for (int s0 = 0; s0 < nslots; ++s0) {
-            if (mask_slots_test(seen, s0)) continue;
-            const int e = s_idx[s0];
-            if (e < 0) {
-                mask_slots_set(seen, s0);
-                continue;
-            }
-            if (tid == 0) {
-                s_uexp[nuniq] = e;
-                s_uoff[nuniq] = static_cast<uint16_t>(out_pos);
-            }
-            for (int base = s0 & ~31; base < nslots; base += 32) {
-                const int s = base + tid;
-                const bool match = (s >= s0) && (s < nslots) && (s_idx[s] == e);
-                const uint32_t m_bits = __ballot_sync(0xFFFFFFFFu, match);
-                if (match) {
-                    const int rank = __popc(m_bits & ((1u << tid) - 1u));
-                    s_uslot[out_pos + rank] = static_cast<uint16_t>(s);
-                }
-                out_pos += __popc(m_bits);
-                mask_slots_or_word(seen, base >> 5, m_bits);
-            }
-            ++nuniq;
-        }
-        if (tid == 0) {
-            s_uoff[nuniq] = static_cast<uint16_t>(out_pos);
-            s_nuniq = nuniq;
-        }
+        group_unique_experts_warp0(s_idx, nslots, s_seen, s_uexp, s_uoff, s_uslot, &s_nuniq, tid);
     }
     __syncthreads();
 
@@ -1163,8 +1119,8 @@ mxfp4_down_sparse_col_multi_kernel(const uint16_t* __restrict__ act, const int32
                         }
                     }
                 }
-                const float sc0 = 0.5f * seppia::ue8m0_to_f32(static_cast<uint8_t>(sc2 & 0xFFu));
-                const float sc1 = 0.5f * seppia::ue8m0_to_f32(static_cast<uint8_t>(sc2 >> 8));
+                const float sc0 = seppia::ue8m0_to_f32_half(static_cast<uint8_t>(sc2 & 0xFFu));
+                const float sc1 = seppia::ue8m0_to_f32_half(static_cast<uint8_t>(sc2 >> 8));
 #pragma unroll
                 for (int i = 0; i < 4; ++i) {
                     if (i < cnt) {
@@ -1174,7 +1130,9 @@ mxfp4_down_sparse_col_multi_kernel(const uint16_t* __restrict__ act, const int32
                 }
             }
 
-            for (int i = 0; i < cnt; ++i) {
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                if (i >= cnt) break;
                 s_red[warp][2 * lane] = t0[i];
                 s_red[warp][2 * lane + 1] = t1[i];
                 __syncthreads();
@@ -1339,7 +1297,10 @@ int pick_mxfp4_down_split_u(int m, int n_tiles, int top_k, int sms, bool ws_read
     if (m <= 8) {
         return (nslots >= 4 && n_tiles < target_ctas) ? 4 : 1;
     }
-    return (nslots >= 2 && n_tiles < target_ctas) ? 2 : 1;
+    if (m <= 16) {
+        return (nslots >= 2 && n_tiles < target_ctas) ? 2 : 1;
+    }
+    return 1;
 }
 
 }  // namespace

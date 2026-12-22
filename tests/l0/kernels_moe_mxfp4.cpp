@@ -1,6 +1,7 @@
 #include "l0_common.h"
 
 #include "kernels/common/quant_blocks.cuh"
+#include "kernels/dense/dense.h"
 #include "kernels/moe/moe.h"
 #include "nn/moe.h"
 #include "seppia/weights.h"
@@ -723,7 +724,7 @@ void test_nn_moe_decode_chunked(GpuContext& ctx) {
     ex.w2_format = weights::ExpertFormat::mxfp4;
     ex.gate_up = weights::GateUpLayout::nongated;
 
-    SEPPIA_TEST_EQ(kmoe::decode_chunk_limit(ex, shape), 16);
+    SEPPIA_TEST_EQ(kmoe::decode_chunk_limit(ex, shape), 32);
 
     const nn::MoE moe{
         .experts = ex,
@@ -734,7 +735,7 @@ void test_nn_moe_decode_chunked(GpuContext& ctx) {
         .shape = shape,
     };
 
-    const int max_rows = 32;
+    const int max_rows = 48;
     const auto h_xf = gen.vec_bf16(static_cast<std::size_t>(max_rows) * k_hidden, 0.5f);
     std::vector<uint16_t> h_xb(h_xf.size());
     for (std::size_t i = 0; i < h_xf.size(); ++i) h_xb[i] = f32_to_bf16(h_xf[i]);
@@ -778,8 +779,8 @@ void test_nn_moe_decode_chunked(GpuContext& ctx) {
         }
     }
 
-    std::vector<float> got16;
-    for (int rows : {1, 2, 8, 9, 12, 16, 24, 32}) {
+    std::vector<float> got32;
+    for (int rows : {1, 2, 8, 9, 12, 16, 24, 32, 40, 48}) {
         nn::Ctx meas = nn::Ctx::measure();
         moe.decode_chunked(meas, nn::Tensor<const __nv_bfloat16>{nullptr, rows, k_hidden},
                            nullptr, nullptr, nullptr);
@@ -797,10 +798,10 @@ void test_nn_moe_decode_chunked(GpuContext& ctx) {
         const std::vector<double> ref_slice(ref_out.begin(),
                                             ref_out.begin() + static_cast<std::ptrdiff_t>(got.size()));
         SEPPIA_TEST_CHECK(rel_l2_err(got, ref_slice) < 1e-4);
-        if (rows == 16) got16 = got;
-        if (rows == 24 || rows == 32) {
+        if (rows == 32) got32 = got;
+        if (rows == 40 || rows == 48) {
             SEPPIA_TEST_CHECK(
-                std::equal(got16.begin(), got16.end(), got.begin()));
+                std::equal(got32.begin(), got32.end(), got.begin()));
         }
     }
 }
@@ -1901,8 +1902,8 @@ void test_wgemm_mxfp4_col_g32_prefill(const GpuContext& ctx) {
                                              weights::GateUpLayout::nongated, false, pol, shape)) {
             DeviceArray<uint8_t> d_mc(static_cast<std::size_t>(nslots) * inter);
             DeviceArray<uint8_t> d_ms(static_cast<std::size_t>(nslots) * (inter / 32));
-            kernels::dense::quantize_mxfp8_rows(d_act.get(), nslots, inter, d_mc.get(), d_ms.get(),
-                                                ctx.stream.get());
+            kernels::dense::quantize_mxfp8_rows(d_act.get(), nslots, nslots, inter, d_mc.get(),
+                                                d_ms.get(), nullptr, ctx.stream.get());
             d_out_row.poison(0xA5, ctx.stream.get());
             d_out_col.poison(0x5A, ctx.stream.get());
             kmoe::wgemm_down_mxfp4_w4a8(ex_row, d_mc.get(), d_ms.get(), tokens, rw,

@@ -254,7 +254,7 @@ __global__ void dequant_mxfp4_col_g32_kernel(const uint8_t* __restrict__ codes,
         codes + (static_cast<std::size_t>(e) * static_cast<std::size_t>(n_groups) +
                  static_cast<std::size_t>(g)) *
                     group_bytes;
-    const float sc = seppia::ue8m0_to_f32(g_ptr[row]);
+    const float sc = seppia::ue8m0_to_f32_half(g_ptr[row]);
     const uint8_t* const col_base = g_ptr + rows + j;
 
     alignas(16) uint16_t v[32];
@@ -263,7 +263,7 @@ __global__ void dequant_mxfp4_col_g32_kernel(const uint8_t* __restrict__ codes,
         const uint8_t packed = col_base[static_cast<std::size_t>(k) * half_d];
         const uint8_t nib = is_odd ? static_cast<uint8_t>(packed >> 4)
                                    : static_cast<uint8_t>(packed & 0x0Fu);
-        v[k] = f32_to_bf16_bits(k_e2m1_const[nib] * sc);
+        v[k] = f32_to_bf16_bits(static_cast<float>(mxfp4_value(nib)) * sc);
     }
     auto* dst = reinterpret_cast<uint4*>(out + idx * 32);
     const auto* src_v = reinterpret_cast<const uint4*>(v);
