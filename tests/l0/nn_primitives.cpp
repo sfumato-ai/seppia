@@ -40,6 +40,16 @@ std::vector<__nv_bfloat16> rand_bf16(Rng& rng, std::size_t n, double scale = 0.5
     return out;
 }
 
+std::vector<__nv_bfloat16> rand_exact_fp8_bf16(Rng& rng, std::size_t n) {
+    std::vector<__nv_bfloat16> out(n);
+    for (auto& v : out) {
+        const uint8_t code = static_cast<uint8_t>(
+            ((rng.next() & 1u) << 7) | ((4u + (rng.next() % 8u)) << 3) | (rng.next() & 7u));
+        v = __float2bfloat16_rn(fp8_e4m3_to_f32(code));
+    }
+    return out;
+}
+
 std::vector<__half> rand_f16(Rng& rng, std::size_t n, double scale = 0.5) {
     std::vector<__half> out(n);
     for (auto& v : out) v = __float2half_rn(static_cast<float>(scale * rng.normal()));
@@ -1241,16 +1251,7 @@ void test_linear_and_mlp_mx_paths(Rng& rng, const GpuContext& gpu) {
             (quant_act ? 6.0e-2 : 2e-2));
 
         if (quant_act) {
-            std::vector<__nv_bfloat16> x_exact(std::size_t(m) * k_in);
-            for (int r = 0; r < m; ++r) {
-                for (int col = 0; col < k_in; ++col) {
-                    const uint8_t code =
-                        static_cast<uint8_t>(((rng.next() & 1u) << 7) | ((4u + (rng.next() % 8u)) << 3) |
-                                             (rng.next() & 7u));
-                    x_exact[std::size_t(r) * k_in + col] =
-                        __float2bfloat16_rn(fp8_e4m3_to_f32(code));
-                }
-            }
+            const auto x_exact = rand_exact_fp8_bf16(rng, std::size_t(m) * k_in);
             DeviceArray<__nv_bfloat16> d_xe(x_exact), d_ye(std::size_t(m) * k_hid);
             nn::Ctx ce = nn::Ctx::over(scratch.at(0), scratch.capacity_bytes(), gpu.stream.get());
             lin_mx.forward(ce, {d_xe.get(), m, k_in}, {d_ye.get(), m, k_hid});
@@ -1353,16 +1354,7 @@ void test_lm_head_wide_no_dequant_fallback(Rng& rng, const GpuContext& gpu) {
                 (w_desc.format == weights::DenseFormat::fp8 && hp == nn::HeadPath::block_gemm_120a);
             SEPPIA_TEST_CHECK(rel_l2(got, ref) < (quant_act ? 5e-2 : 3e-2));
             if (quant_act) {
-                std::vector<__nv_bfloat16> x_exact(std::size_t(m) * k_hidden);
-                for (int r = 0; r < m; ++r) {
-                    for (int col = 0; col < k_hidden; ++col) {
-                        const uint8_t code = static_cast<uint8_t>(
-                            ((rng.next() & 1u) << 7) | ((4u + (rng.next() % 8u)) << 3) |
-                            (rng.next() & 7u));
-                        x_exact[std::size_t(r) * k_hidden + col] =
-                            __float2bfloat16_rn(fp8_e4m3_to_f32(code));
-                    }
-                }
+                const auto x_exact = rand_exact_fp8_bf16(rng, std::size_t(m) * k_hidden);
                 DeviceArray<__nv_bfloat16> d_xe(x_exact);
                 DeviceArray<float> d_le(std::size_t(m) * k_vocab);
                 nn::Ctx ce = nn::Ctx::over(scratch.at(0), scratch.capacity_bytes(), gpu.stream.get());

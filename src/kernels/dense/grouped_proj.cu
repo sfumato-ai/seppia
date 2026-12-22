@@ -8,7 +8,6 @@
 #include "kernels/common/fp8x.cuh"
 
 #include <cuda_bf16.h>
-#include <cuda_fp8.h>
 #include <cuda_runtime.h>
 
 #include <cstddef>
@@ -105,7 +104,7 @@ grouped_proj_fp8_block32_kernel(const __nv_bfloat16* __restrict__ x, const uint8
 
 __global__ void __launch_bounds__(k_threads)
 grouped_proj_nvfp4_kernel(const __nv_bfloat16* __restrict__ x, const uint8_t* __restrict__ w,
-                          const __nv_fp8_e4m3* __restrict__ scales, float global_scale,
+                          const uint8_t* __restrict__ scales, float global_scale,
                           __nv_bfloat16* __restrict__ out, int tokens, int groups, int group_out,
                           int group_in) {
     const int tok = static_cast<int>(blockIdx.z);
@@ -120,12 +119,12 @@ grouped_proj_nvfp4_kernel(const __nv_bfloat16* __restrict__ x, const uint8_t* __
     const std::size_t row_global = static_cast<std::size_t>(grp) * group_out + r;
     const int n_blk = group_in >> 4;
     const uint8_t* w_row = w + row_global * static_cast<std::size_t>(group_in >> 1);
-    const __nv_fp8_e4m3* s_row = scales + row_global * static_cast<std::size_t>(n_blk);
+    const uint8_t* s_row = scales + row_global * static_cast<std::size_t>(n_blk);
     const __nv_bfloat16* x_row = x + x_off;
 
     float acc = 0.0f;
     for (int blk = lane; blk < n_blk; blk += 32) {
-        const float sc = static_cast<float>(s_row[blk]) * global_scale;
+        const float sc = fp8x::e4m3x2_to_f32x2(static_cast<uint16_t>(s_row[blk])).x * global_scale;
         const uint8_t* wb = w_row + static_cast<std::size_t>(blk) * 8u;
         const __nv_bfloat16* xb = x_row + static_cast<std::size_t>(blk) * 16u;
         float bsum = 0.0f;
@@ -203,7 +202,7 @@ grouped_proj_fp8_row_kernel(const __nv_bfloat16* __restrict__ x, const uint8_t* 
     const __nv_bfloat16* x_row = x + x_off;
     float acc = 0.0f;
     for (int i = lane; i < group_in; i += 32) {
-        const float wv = static_cast<float>(*reinterpret_cast<const __nv_fp8_e4m3*>(&w_row[i]));
+        const float wv = fp8x::e4m3x2_to_f32x2(static_cast<uint16_t>(w_row[i])).x;
         acc = fmaf(__bfloat162float(x_row[i]), wv, acc);
     }
     acc = warp_reduce_sum(acc) * scales[row_global];
@@ -249,7 +248,7 @@ void grouped_proj(const GroupedProjArgs& args, Stream stream) {
                          "dense::grouped_proj: nvfp4 requires group_in % 16 and scales");
             grouped_proj_nvfp4_kernel<<<grid, k_threads, 0, stream>>>(
                 x, static_cast<const uint8_t*>(args.weight),
-                static_cast<const __nv_fp8_e4m3*>(args.scales), args.global_scale, out, args.tokens,
+                static_cast<const uint8_t*>(args.scales), args.global_scale, out, args.tokens,
                 args.groups, args.group_out, args.group_in);
             break;
         case weights::DenseFormat::mxfp4:

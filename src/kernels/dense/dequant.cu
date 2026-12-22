@@ -40,8 +40,7 @@ __global__ void __launch_bounds__(256) fp8_rows_kernel(const __nv_bfloat16* __re
     for (int k = lane; k < cols; k += 32) {
         const float x = __bfloat162float(wr[k]);
         q[static_cast<std::size_t>(row) * cols + k] =
-            (s > 0.0f && isfinite(x)) ? __nv_cvt_float_to_fp8(x / s, __NV_SATFINITE, __NV_E4M3)
-                                      : 0;
+            (s > 0.0f && isfinite(x)) ? fp8x::f32_to_e4m3(x / s) : uint8_t{0};
     }
 }
 

@@ -634,31 +634,33 @@ qsa_score_slots_paged_tc_kernel(const uint16_t* __restrict__ q_idx,
                 return __bfloat162float(__ushort_as_bfloat16(pdl_load_gpu_relaxed_u16(
                     q_weights_bf16 + static_cast<int64_t>(row_idx) * q_heads + h)));
             };
+            auto accum_head = [&](const uint16_t* s_q_h, int h) {
+                float dot[2][4] = {{0.0f, 0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f, 0.0f}};
+#pragma unroll
+                for (int kk = 0; kk < k_slot_tc_dch / 2; ++kk) {
+                    uint32_t qa[4];
+                    ldmatrix_x4(qa, s_q_h + swizzle_chunk<k_slot_tc_dch>(
+                                                lane & 15, kk * 2 + (lane >> 4)));
+                    uint32_t kb[4];
+                    ldmatrix_x4(kb, s_k + swizzle_chunk<k_slot_tc_dch>(
+                                              warp * 16 + (lane & 7) + ((lane >> 4) << 3),
+                                              kk * 2 + ((lane >> 3) & 1)));
+                    mma_m16n8k16_bf16(dot[0], qa, kb[0], kb[1]);
+                    mma_m16n8k16_bf16(dot[1], qa, kb[2], kb[3]);
+                }
+                const float wh[2] = {load_wh(gid, h), load_wh(gid + 8, h)};
+#pragma unroll
+                for (int nt = 0; nt < 2; ++nt) {
+#pragma unroll
+                    for (int e = 0; e < 4; ++e) {
+                        total[nt][e] = fmaf(wh[e >> 1], fmaxf(dot[nt][e], 0.0f), total[nt][e]);
+                    }
+                }
+            };
             if (q_resident) {
                 __syncthreads();
                 for (int h = 0; h < q_heads; ++h) {
-                    float dot[2][4] = {{0.0f, 0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f, 0.0f}};
-#pragma unroll
-                    for (int kk = 0; kk < k_slot_tc_dch / 2; ++kk) {
-                        uint32_t qa[4];
-                        ldmatrix_x4(qa, s_q[h] + swizzle_chunk<k_slot_tc_dch>(
-                                                     lane & 15, kk * 2 + (lane >> 4)));
-                        uint32_t kb[4];
-                        ldmatrix_x4(kb, s_k + swizzle_chunk<k_slot_tc_dch>(
-                                                  warp * 16 + (lane & 7) + ((lane >> 4) << 3),
-                                                  kk * 2 + ((lane >> 3) & 1)));
-                        mma_m16n8k16_bf16(dot[0], qa, kb[0], kb[1]);
-                        mma_m16n8k16_bf16(dot[1], qa, kb[2], kb[3]);
-                    }
-                    const float wh[2] = {load_wh(gid, h), load_wh(gid + 8, h)};
-#pragma unroll
-                    for (int nt = 0; nt < 2; ++nt) {
-#pragma unroll
-                        for (int e = 0; e < 4; ++e) {
-                            total[nt][e] =
-                                fmaf(wh[e >> 1], fmaxf(dot[nt][e], 0.0f), total[nt][e]);
-                        }
-                    }
+                    accum_head(s_q[h], h);
                 }
             } else {
                 stage_slot_q_head(s_q[0], q_idx, row_base, n_sub, q_heads, 0, tid);
@@ -670,28 +672,7 @@ qsa_score_slots_paged_tc_kernel(const uint16_t* __restrict__ q_idx,
                         stage_slot_q_head(s_q[cur ^ 1], q_idx, row_base, n_sub, q_heads, h + 1,
                                           tid);
                     }
-                    float dot[2][4] = {{0.0f, 0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f, 0.0f}};
-#pragma unroll
-                    for (int kk = 0; kk < k_slot_tc_dch / 2; ++kk) {
-                        uint32_t qa[4];
-                        ldmatrix_x4(qa, s_q[cur] + swizzle_chunk<k_slot_tc_dch>(
-                                                       lane & 15, kk * 2 + (lane >> 4)));
-                        uint32_t kb[4];
-                        ldmatrix_x4(kb, s_k + swizzle_chunk<k_slot_tc_dch>(
-                                                  warp * 16 + (lane & 7) + ((lane >> 4) << 3),
-                                                  kk * 2 + ((lane >> 3) & 1)));
-                        mma_m16n8k16_bf16(dot[0], qa, kb[0], kb[1]);
-                        mma_m16n8k16_bf16(dot[1], qa, kb[2], kb[3]);
-                    }
-                    const float wh[2] = {load_wh(gid, h), load_wh(gid + 8, h)};
-#pragma unroll
-                    for (int nt = 0; nt < 2; ++nt) {
-#pragma unroll
-                        for (int e = 0; e < 4; ++e) {
-                            total[nt][e] =
-                                fmaf(wh[e >> 1], fmaxf(dot[nt][e], 0.0f), total[nt][e]);
-                        }
-                    }
+                    accum_head(s_q[cur], h);
                     if (h + 1 < q_heads) {
                         cp_async_wait<0>();
                         __syncthreads();
@@ -720,6 +701,25 @@ qsa_score_slots_paged_tc_kernel(const uint16_t* __restrict__ q_idx,
     pdl_launch_dependents();
 }
 
+__device__ __forceinline__ void load_slot_row_meta(const SlotInput* __restrict__ slots_dev,
+                                                   int bucket_slots, int row_idx, int tid,
+                                                   int (&s_meta)[4]) {
+    if (tid == 0) {
+        const int b = qsa_find_slot_for_row(slots_dev, bucket_slots, row_idx);
+        if (b >= 0) {
+            const SlotInput s = slots_dev[b];
+            s_meta[0] = s.slot_id;
+            s_meta[1] = s.seq_tokens;
+            s_meta[2] = row_idx - s.offset_rows;
+        } else {
+            s_meta[0] = -1;
+            s_meta[1] = 0;
+            s_meta[2] = 0;
+        }
+    }
+    __syncthreads();
+}
+
 __global__ void __launch_bounds__(k_fused_topk_nt, 2)
 qsa_select_slots_hist_kernel(const float* __restrict__ scores,
                              const SlotInput* __restrict__ slots_dev, int bucket_slots,
@@ -743,20 +743,7 @@ qsa_select_slots_hist_kernel(const float* __restrict__ scores,
     const int lane = tid & 31;
 
     pdl_wait_fenced(zero_opaque);
-    if (tid == 0) {
-        const int b = qsa_find_slot_for_row(slots_dev, bucket_slots, row_idx);
-        if (b >= 0) {
-            const SlotInput s = slots_dev[b];
-            s_meta[0] = s.slot_id;
-            s_meta[1] = s.seq_tokens;
-            s_meta[2] = row_idx - s.offset_rows;
-        } else {
-            s_meta[0] = -1;
-            s_meta[1] = 0;
-            s_meta[2] = 0;
-        }
-    }
-    __syncthreads();
+    load_slot_row_meta(slots_dev, bucket_slots, row_idx, tid, s_meta);
 
     if (s_meta[0] < 0) {
         if (p == 0 && tid == 0 && selected_counts != nullptr) selected_counts[row_idx] = 0;
@@ -804,20 +791,7 @@ qsa_select_slots_emit_kernel(const float* __restrict__ scores,
     const int lane = tid & 31;
 
     pdl_wait_fenced(zero_opaque);
-    if (tid == 0) {
-        const int b = qsa_find_slot_for_row(slots_dev, bucket_slots, row_idx);
-        if (b >= 0) {
-            const SlotInput s = slots_dev[b];
-            s_meta[0] = s.slot_id;
-            s_meta[1] = s.seq_tokens;
-            s_meta[2] = row_idx - s.offset_rows;
-        } else {
-            s_meta[0] = -1;
-            s_meta[1] = 0;
-            s_meta[2] = 0;
-        }
-    }
-    __syncthreads();
+    load_slot_row_meta(slots_dev, bucket_slots, row_idx, tid, s_meta);
 
     if (s_meta[0] < 0) {
         pdl_launch_dependents();
@@ -863,20 +837,7 @@ qsa_select_slots_kernel(const float* __restrict__ scores, const SlotInput* __res
     const int lane = tid & 31;
 
     pdl_wait_fenced(zero_opaque);
-    if (tid == 0) {
-        const int b = qsa_find_slot_for_row(slots_dev, bucket_slots, row_idx);
-        if (b >= 0) {
-            const SlotInput s = slots_dev[b];
-            s_meta[0] = s.slot_id;
-            s_meta[1] = s.seq_tokens;
-            s_meta[2] = row_idx - s.offset_rows;
-        } else {
-            s_meta[0] = -1;
-            s_meta[1] = 0;
-            s_meta[2] = 0;
-        }
-    }
-    __syncthreads();
+    load_slot_row_meta(slots_dev, bucket_slots, row_idx, tid, s_meta);
 
     if (s_meta[0] < 0) {
         if (tid == 0 && selected_counts != nullptr) selected_counts[row_idx] = 0;
@@ -894,6 +855,15 @@ qsa_select_slots_kernel(const float* __restrict__ scores, const SlotInput* __res
                           selected_blocks + static_cast<int64_t>(row_idx) * top_blocks, hist,
                           top_items, cand_eq, warp_buf, meta, tid, warp, lane);
     pdl_launch_dependents();
+}
+
+int pick_par_select_parts(int sms, int blocks, int rows) noexcept {
+    const int target_parts = std::clamp(sms / 2, 16, k_par_max_parts);
+    int parts = std::clamp(blocks / 512, 2, target_parts);
+    if (rows > 16) {
+        parts = std::min(parts, std::max(2, (sms * 4) / rows));
+    }
+    return parts;
 }
 
 }  // namespace
@@ -985,11 +955,7 @@ void qsa_index_select(const QsaIndexSelect& args, Stream stream) {
     }
 
     if (has_fused_aux) {
-        const int target_parts = std::clamp(sms / 2, 16, k_par_max_parts);
-        int parts = std::clamp(grid_blocks / 512, 2, target_parts);
-        if (args.m > 16) {
-            parts = std::min(parts, std::max(2, (sms * 4) / args.m));
-        }
+        const int parts = pick_par_select_parts(sms, grid_blocks, args.m);
         const dim3 pgrid(static_cast<unsigned>(parts), static_cast<unsigned>(args.m));
         qsa_select_hist_kernel<<<pgrid, k_fused_topk_nt, 0, s>>>(
             scores, args.compress_ratio, top_blocks, args.pos0, args.pos_dev, max_blocks,
@@ -1078,11 +1044,7 @@ void qsa_index_select_slots(const QsaIndexSelectSlots& args, Stream stream) {
     }
 
     if (has_fused_aux) {
-        const int target_parts = std::clamp(sms / 2, 16, k_par_max_parts);
-        int parts = std::clamp(args.max_blocks / 512, 2, target_parts);
-        if (args.max_rows > 16) {
-            parts = std::min(parts, std::max(2, (sms * 4) / args.max_rows));
-        }
+        const int parts = pick_par_select_parts(sms, args.max_blocks, args.max_rows);
         const dim3 pgrid(static_cast<unsigned>(parts), static_cast<unsigned>(args.max_rows));
         CUDA_CHECK(pdl_launch(qsa_select_slots_hist_kernel, pgrid, dim3(k_fused_topk_nt), 0, s,
                               use_pdl, static_cast<const float*>(args.scratch), args.slots_dev,

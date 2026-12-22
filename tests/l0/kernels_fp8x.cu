@@ -4,7 +4,6 @@
 #include "kernels/common/fp8x.cuh"
 #include "kernels/common/nvfp4_quant.cuh"
 #include "kernels/dense/dense.h"
-#include "kernels/dense/grouped_proj.h"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>

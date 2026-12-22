@@ -924,12 +924,9 @@ void test_mla_wave_r6a_graph_and_splitk(GpuContext& ctx, bool fast) {
         DeviceArray<uint16_t> kv_dev(kv_bf), sc_dev(sc_bf);
         DeviceArray<float> nw_dev(nw);
         DeviceArray<float> st_kv(head_dim), st_sc(head_dim);
-        DeviceArray<int32_t> st_val(1), out_cnt(1);
-        DeviceArray<uint16_t> out_bf(static_cast<std::size_t>(n_tok) * head_dim);
         attn::mla::CompressState cst{};
         cst.state_kv = st_kv.get();
         cst.state_score = st_sc.get();
-        cst.state_valid = st_val.get();
         cst.dim = head_dim;
 
         DeviceArray<int32_t> st_val1(1), st_val2(1), st_val3(1);
