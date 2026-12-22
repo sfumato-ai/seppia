@@ -309,6 +309,646 @@ def run_gate(repo: Path, flags: tuple[str, ...], json_path: Path) -> tuple[int, 
     return proc.returncode, f"{proc.stdout}\n{proc.stderr}"
 
 
+def _git(repo: Path, *args: str) -> str:
+    proc = subprocess.run(
+        ["git", "-C", str(repo), *args],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=True,
+    )
+    return proc.stdout.strip()
+
+
+def _write_files(repo: Path, files: dict[str, str]) -> None:
+    for rel, content in files.items():
+        p = repo / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(content, encoding="utf-8")
+
+
+def _init_git_repo(repo: Path, base_files: dict[str, str]) -> str:
+    repo.mkdir(parents=True, exist_ok=True)
+    _git(repo, "init", "-b", "main")
+    _git(repo, "config", "user.name", "Seppia Test")
+    _git(repo, "config", "user.email", "test@seppia.local")
+    _git(repo, "config", "commit.gpgsign", "false")
+    _write_files(repo, base_files)
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-m", "base")
+    return _git(repo, "rev-parse", "HEAD")
+
+
+def _commit_files(repo: Path, files: dict[str, str], msg: str = "feat") -> str:
+    _write_files(repo, files)
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-m", msg)
+    return _git(repo, "rev-parse", "HEAD")
+
+
+def _base_cpp_repo() -> dict[str, str]:
+    return {
+        "CMakeLists.txt": (
+            "add_library(core STATIC src/core/calc.cpp src/core/main.cpp)\n"
+        ),
+        "src/core/calc.h": (
+            "#pragma once\n\n"
+            "namespace seppia {\n\n"
+            "struct Calc {\n"
+            "    int base_val = 0;\n"
+            "    int eval(int x) const;\n"
+            "};\n\n"
+            "int add_one(int x);\n\n"
+            "}  // namespace seppia\n"
+        ),
+        "src/core/calc.cpp": (
+            '#include "core/calc.h"\n\n'
+            "namespace seppia {\n\n"
+            "int Calc::eval(int x) const {\n"
+            "    return x + base_val;\n"
+            "}\n\n"
+            "int add_one(int x) {\n"
+            "    return x + 1;\n"
+            "}\n\n"
+            "}  // namespace seppia\n"
+        ),
+        "src/core/main.cpp": (
+            '#include "core/calc.h"\n\n'
+            "int main() {\n"
+            "    seppia::Calc c;\n"
+            "    return c.eval(seppia::add_one(1));\n"
+            "}\n"
+        ),
+    }
+
+
+def _run_dead_wiring_tests(base: Path) -> tuple[int, int]:
+    checks = 0
+    failures = 0
+
+    def run_dw(
+        cid: str,
+        base_files: dict[str, str],
+        delta_files: dict[str, str],
+        expected_rc: int,
+        expected_names: set[str],
+        flags_tpl: tuple[str, ...] = ("--include-tests", "--strict", "--check-dead-wiring", "{base}", "--json", "{json}"),
+        commit_delta: bool = True,
+        untracked_files: dict[str, str] | None = None,
+    ) -> None:
+        nonlocal checks, failures
+        checks += 1
+        repo = base / f"dw-{cid}"
+        base_sha = _init_git_repo(repo, base_files)
+        if delta_files:
+            if commit_delta:
+                _commit_files(repo, delta_files, "change")
+            else:
+                _write_files(repo, delta_files)
+        if untracked_files:
+            _write_files(repo, untracked_files)
+        json_path = base / f"dw-{cid}.json"
+        flags = tuple(base_sha if f == "{base}" else f for f in flags_tpl)
+        rc, out = run_gate(repo, flags, json_path)
+        report = json.loads(json_path.read_text(encoding="utf-8")) if json_path.is_file() else {}
+        got_names = {item["qualified_name"] for item in report.get("dead_wiring", [])}
+        got_rule = report.get("rule_counts", {}).get("dead_wiring", 0)
+        ok = rc == expected_rc and got_names == expected_names and got_rule == len(expected_names)
+        print(f"{'PASS' if ok else 'FAIL'} dw-{cid}: rc={rc} expected={expected_rc} dead={sorted(got_names)}")
+        if not ok:
+            failures += 1
+            print(f"  expected_names={sorted(expected_names)} got_rule={got_rule}\n  out={out[:500]}")
+
+    pr532_files = {
+        "src/core/calc.h": (
+            "#pragma once\n\n"
+            "namespace seppia {\n\n"
+            "struct Calc {\n"
+            "    int base_val = 0;\n"
+            "    int eval(int x) const;\n"
+            "};\n\n"
+            "int add_one(int x);\n"
+            "int pr532_orphan_helper(int x, int y);\n\n"
+            "}  // namespace seppia\n"
+        ),
+        "src/core/calc.cpp": (
+            '#include "core/calc.h"\n\n'
+            "namespace seppia {\n\n"
+            "int Calc::eval(int x) const {\n"
+            "    return x + base_val;\n"
+            "}\n\n"
+            "int add_one(int x) {\n"
+            "    return x + 1;\n"
+            "}\n\n"
+            "int pr532_orphan_helper(int x, int y) {\n"
+            "    return x * 3 + y;\n"
+            "}\n\n"
+            "}  // namespace seppia\n"
+        ),
+        "tests/cpu/core/calc.cpp": (
+            '#include "core/calc.h"\n\n'
+            "int test_pr532() {\n"
+            "    return seppia::pr532_orphan_helper(2, 5);\n"
+            "}\n"
+        ),
+        "CMakeLists.txt": (
+            "add_library(core STATIC src/core/calc.cpp src/core/main.cpp)\n"
+            "add_executable(test_calc tests/cpu/core/calc.cpp)\n"
+        ),
+    }
+    run_dw("pr532-helper-only-in-tests", _base_cpp_repo(), pr532_files, 1, {"pr532_orphan_helper"})
+
+    run_dw(
+        "dead-inline-header-helper",
+        _base_cpp_repo(),
+        {
+            "src/core/calc.h": (
+                _base_cpp_repo()["src/core/calc.h"].replace(
+                    "int add_one(int x);",
+                    "int add_one(int x);\nconstexpr int dead_inline_fn(int v) noexcept { return v * 2; }",
+                )
+            ),
+            "tests/cpu/core/calc.cpp": (
+                '#include "core/calc.h"\nint run_t() { return seppia::dead_inline_fn(4); }\n'
+            ),
+            "CMakeLists.txt": (
+                "add_library(core STATIC src/core/calc.cpp src/core/main.cpp)\n"
+                "add_executable(test_calc tests/cpu/core/calc.cpp)\n"
+            ),
+        },
+        1,
+        {"dead_inline_fn"},
+    )
+
+    run_dw(
+        "dead-member-method-hdr-and-cpp",
+        _base_cpp_repo(),
+        {
+            "src/core/calc.h": (
+                _base_cpp_repo()["src/core/calc.h"].replace(
+                    "int eval(int x) const;",
+                    "int eval(int x) const;\n    int unused_scale(int k) const;",
+                )
+            ),
+            "src/core/calc.cpp": (
+                _base_cpp_repo()["src/core/calc.cpp"]
+                + "\nint seppia::Calc::unused_scale(int k) const {\n    return base_val * k;\n}\n"
+            ),
+            "tests/cpu/core/calc.cpp": (
+                '#include "core/calc.h"\nint run_t() { seppia::Calc c; return c.unused_scale(3); }\n'
+            ),
+            "CMakeLists.txt": (
+                "add_library(core STATIC src/core/calc.cpp src/core/main.cpp)\n"
+                "add_executable(test_calc tests/cpu/core/calc.cpp)\n"
+            ),
+        },
+        1,
+        {"Calc::unused_scale"},
+    )
+
+    run_dw(
+        "dead-struct-field-only-in-tests",
+        _base_cpp_repo(),
+        {
+            "src/core/calc.h": (
+                _base_cpp_repo()["src/core/calc.h"].replace(
+                    "int base_val = 0;",
+                    "int base_val = 0;\n    bool enable_turbo_flux = false;",
+                )
+            ),
+            "tests/cpu/core/calc.cpp": (
+                '#include "core/calc.h"\nbool run_t() { seppia::Calc c; c.enable_turbo_flux = true; return c.enable_turbo_flux; }\n'
+            ),
+            "CMakeLists.txt": (
+                "add_library(core STATIC src/core/calc.cpp src/core/main.cpp)\n"
+                "add_executable(test_calc tests/cpu/core/calc.cpp)\n"
+            ),
+        },
+        1,
+        {"Calc::enable_turbo_flux"},
+    )
+
+    run_dw(
+        "dead-struct-field-variants",
+        _base_cpp_repo(),
+        {
+            "src/core/calc.h": (
+                _base_cpp_repo()["src/core/calc.h"].replace(
+                    "int base_val = 0;",
+                    "int base_val = 0;\n"
+                    "    int bucket_id{0};\n"
+                    "    unsigned char mask_arr[4]{};\n"
+                    "    int multi_a = 1, multi_b = 2;\n"
+                    "    void (*dead_cb)(int) = nullptr;",
+                )
+            ),
+        },
+        1,
+        {"Calc::bucket_id", "Calc::mask_arr", "Calc::multi_a", "Calc::multi_b", "Calc::dead_cb"},
+    )
+
+    base_two_tu = _base_cpp_repo()
+    base_two_tu["CMakeLists.txt"] = "add_library(core STATIC src/core/calc.cpp src/core/main.cpp src/core/other.cpp)\n"
+    base_two_tu["src/core/other.cpp"] = (
+        "namespace seppia {\n"
+        "int reset_cache() { return 0; }\n"
+        "int use_other() { return reset_cache(); }\n"
+        "}  // namespace seppia\n"
+    )
+    run_dw(
+        "dead-static-internal-name-collision",
+        base_two_tu,
+        {
+            "src/core/calc.cpp": (
+                base_two_tu["src/core/calc.cpp"].replace(
+                    "namespace seppia {\n",
+                    "namespace seppia {\n\nstatic int reset_cache() { return 42; }\n",
+                )
+            ),
+        },
+        1,
+        {"reset_cache"},
+    )
+
+    run_dw(
+        "dead-anon-ns-helper-and-field",
+        _base_cpp_repo(),
+        {
+            "src/core/calc.cpp": (
+                _base_cpp_repo()["src/core/calc.cpp"].replace(
+                    "namespace seppia {\n",
+                    "namespace seppia {\n"
+                    "namespace {\n"
+                    "struct LocalCfg {\n"
+                    "    int dead_limit = 8;\n"
+                    "};\n"
+                    "int dead_local_fn(int x) { return x + 7; }\n"
+                    "}\n",
+                )
+            ),
+        },
+        1,
+        {"LocalCfg::dead_limit", "dead_local_fn"},
+    )
+
+    run_dw(
+        "dead-recursive-and-chain",
+        _base_cpp_repo(),
+        {
+            "src/core/calc.cpp": (
+                _base_cpp_repo()["src/core/calc.cpp"].replace(
+                    "namespace seppia {\n",
+                    "namespace seppia {\n"
+                    "static int dead_fib(int n) { return n <= 1 ? n : dead_fib(n - 1) + dead_fib(n - 2); }\n"
+                    "static int dead_inner(int x) { return x * 5; }\n"
+                    "static int dead_outer(int x) { return dead_inner(x) + 1; }\n",
+                )
+            ),
+        },
+        1,
+        {"dead_fib", "dead_inner", "dead_outer"},
+    )
+
+    run_dw(
+        "dead-cuda-global-kernel",
+        _base_cpp_repo(),
+        {
+            "CMakeLists.txt": "add_library(core STATIC src/core/calc.cpp src/core/main.cpp src/kernels/ops.cu)\n",
+            "src/kernels/ops.cu": (
+                "namespace seppia {\n\n"
+                "__global__ void __launch_bounds__(256, 2) dead_warp_kernel(float* dst) {\n"
+                "    dst[0] = 1.0f;\n"
+                "}\n\n"
+                "}  // namespace seppia\n"
+            ),
+        },
+        1,
+        {"dead_warp_kernel"},
+    )
+
+    run_dw(
+        "dead-untracked-new-file-and-base-flag",
+        _base_cpp_repo(),
+        {},
+        1,
+        {"untracked_dead_fn"},
+        flags_tpl=("--include-tests", "--strict", "--base", "{base}", "--json", "{json}"),
+        untracked_files={
+            "CMakeLists.txt": "add_library(core STATIC src/core/calc.cpp src/core/main.cpp src/core/extra.cpp)\n",
+            "src/core/extra.cpp": (
+                "namespace seppia {\n\n"
+                "int untracked_dead_fn(int v) {\n"
+                "    return v + 9;\n"
+                "}\n\n"
+                "}  // namespace seppia\n"
+            ),
+        },
+    )
+
+    run_dw(
+        "comments-and-strings-do-not-mask-dead",
+        _base_cpp_repo(),
+        {
+            "src/core/calc.cpp": (
+                _base_cpp_repo()["src/core/calc.cpp"].replace(
+                    "return x + 1;",
+                    'const char* tag = "masked_dead_fn";\n    return x + (tag[0] != 0 ? 1 : 0);',
+                )
+                + "\nstatic int masked_dead_fn(int v) { return v; }\n"
+            ),
+        },
+        1,
+        {"masked_dead_fn"},
+    )
+
+    run_dw(
+        "dead-wiring-ok-empty-reason-rejected",
+        _base_cpp_repo(),
+        {
+            "src/core/calc.cpp": (
+                _base_cpp_repo()["src/core/calc.cpp"]
+                + "\nstatic int empty_ok_fn(int v) { return v; }  // dead-wiring-ok:\n"
+            ),
+        },
+        1,
+        {"empty_ok_fn"},
+    )
+
+    checks += 1
+    bad_repo = base / "dw-invalid-ref"
+    _init_git_repo(bad_repo, _base_cpp_repo())
+    rc, out = run_gate(bad_repo, ("--strict", "--check-dead-wiring", "nonexistent-ref-xyz"), base / "dw-bad.json")
+    ok = rc == 1 and "unable to resolve git base ref" in out
+    print(f"{'PASS' if ok else 'FAIL'} dw-invalid-ref-fails-closed: rc={rc}")
+    if not ok:
+        failures += 1
+        print(f"  out={out[:400]}")
+
+    run_dw(
+        "live-wired-helper-field-and-cuda",
+        _base_cpp_repo(),
+        {
+            "CMakeLists.txt": "add_library(core STATIC src/core/calc.cpp src/core/main.cpp src/kernels/ops.cu)\n",
+            "src/core/calc.h": (
+                "#pragma once\n\n"
+                "namespace seppia {\n\n"
+                "struct Calc {\n"
+                "    int base_val = 0;\n"
+                "    int scale_factor = 2;\n"
+                "    int eval(int x) const;\n"
+                "};\n\n"
+                "int add_one(int x);\n"
+                "int wired_helper(int x);\n\n"
+                "}  // namespace seppia\n"
+            ),
+            "src/core/calc.cpp": (
+                '#include "core/calc.h"\n\n'
+                "namespace seppia {\n\n"
+                "int Calc::eval(int x) const {\n"
+                "    return (x + base_val) * scale_factor;\n"
+                "}\n\n"
+                "int add_one(int x) {\n"
+                "    return x + 1;\n"
+                "}\n\n"
+                "int wired_helper(int x) {\n"
+                "    return x * 2;\n"
+                "}\n\n"
+                "}  // namespace seppia\n"
+            ),
+            "src/core/main.cpp": (
+                '#include "core/calc.h"\n\n'
+                "int main() {\n"
+                "    seppia::Calc c;\n"
+                "    return c.eval(seppia::wired_helper(seppia::add_one(1)));\n"
+                "}\n"
+            ),
+            "src/kernels/ops.cu": (
+                "namespace seppia {\n\n"
+                "__global__ void __launch_bounds__(256) live_warp_kernel(float* dst) {\n"
+                "    dst[0] = 1.0f;\n"
+                "}\n\n"
+                "void launch_ops(float* dst) {\n"
+                "    live_warp_kernel<<<1, 32>>>(dst);\n"
+                "}\n\n"
+                "int run_ops_entry(float* p) { launch_ops(p); return 0; }\n"
+                "static const int k_ops_hook = run_ops_entry(nullptr);\n\n"
+                "}  // namespace seppia\n"
+            ),
+        },
+        0,
+        set(),
+    )
+
+    run_dw(
+        "exempt-ctor-dtor-op-virtual-override-main",
+        _base_cpp_repo(),
+        {
+            "CMakeLists.txt": "add_library(core STATIC src/core/calc.cpp src/core/main.cpp src/core/poly.cpp)\n",
+            "src/core/poly.h": (
+                "#pragma once\n\n"
+                "namespace seppia {\n\n"
+                "struct BaseOp {\n"
+                "    virtual ~BaseOp() = default;\n"
+                "    virtual int run_step(int x) const = 0;\n"
+                "    virtual void flush() {}\n"
+                "};\n\n"
+                "struct DerivedOp final : BaseOp {\n"
+                "    int bias_ = 0;\n"
+                "    int scale_ = 1;\n"
+                "    explicit DerivedOp(int b);\n"
+                "    DerivedOp(const DerivedOp&) = delete;\n"
+                "    ~DerivedOp() override = default;\n"
+                "    int run_step(int x) const override;\n"
+                "    void flush() final {}\n"
+                "    bool operator==(const DerivedOp& o) const noexcept { return bias_ == o.bias_ && scale_ == o.scale_; }\n"
+                "    int operator()(int x) const noexcept { return x * scale_ + bias_; }\n"
+                "    explicit operator bool() const noexcept { return scale_ != 0; }\n"
+                "};\n\n"
+                "}  // namespace seppia\n"
+            ),
+            "src/core/poly.cpp": (
+                '#include "core/poly.h"\n\n'
+                "namespace seppia {\n\n"
+                "DerivedOp::DerivedOp(int b) : bias_(b), scale_{2} {}\n\n"
+                "int DerivedOp::run_step(int x) const {\n"
+                "    return x * scale_ + bias_;\n"
+                "}\n\n"
+                "}  // namespace seppia\n"
+            ),
+        },
+        0,
+        set(),
+    )
+
+    run_dw(
+        "exempt-reg-abi-maybe-unused-padding-protocol",
+        _base_cpp_repo(),
+        {
+            "CMakeLists.txt": "add_library(core STATIC src/core/calc.cpp src/core/main.cpp src/core/hooks.cpp)\n",
+            "include/seppia/pub_api.h": (
+                "#pragma once\n\n"
+                "namespace seppia {\n"
+                "int public_abi_entry(int x);\n"
+                "struct PublicStruct {\n"
+                "    int public_unused_field = 0;\n"
+                "};\n"
+                "}  // namespace seppia\n"
+            ),
+            "src/core/hooks.h": (
+                "#pragma once\n\n"
+                "namespace seppia {\n\n"
+                "struct LayoutPacket {\n"
+                "    int active = 0;\n"
+                "    unsigned int pad0 = 0;\n"
+                "    unsigned char reserved[4]{};\n"
+                "    unsigned int : 4;\n"
+                "    [[maybe_unused]] int opt_out_field = 0;\n"
+                "    int* begin() noexcept { return &active; }\n"
+                "    int* end() noexcept { return &active + 1; }\n"
+                "};\n\n"
+                "[[maybe_unused]] int maybe_unused_decl_fn(int x);\n\n"
+                "}  // namespace seppia\n"
+            ),
+            "src/core/hooks.cpp": (
+                '#include "core/hooks.h"\n'
+                '#include "seppia/pub_api.h"\n\n'
+                "namespace seppia {\n\n"
+                "int public_abi_entry(int x) {\n"
+                "    LayoutPacket p;\n"
+                "    p.active = x;\n"
+                "    return p.active;\n"
+                "}\n\n"
+                "int maybe_unused_decl_fn(int x) {\n"
+                "    return x + 1;\n"
+                "}\n\n"
+                'extern "C" int seppia_c_hook(int x) {\n'
+                "    return x;\n"
+                "}\n\n"
+                "__attribute__((constructor)) static void ctor_hook() {}\n\n"
+                "static int dead_ok_hook(int x) { return x; }  // dead-wiring-ok: invoked via dlsym\n\n"
+                "namespace {\n"
+                "struct Registrar {\n"
+                "    Registrar(const char*, int (*)(int)) {}\n"
+                "};\n"
+                "int registered_backend(int x) { return x + 2; }\n"
+                'const Registrar k_reg("demo", registered_backend);\n'
+                "}\n\n"
+                "}  // namespace seppia\n"
+            ),
+        },
+        0,
+        set(),
+    )
+
+    pre_dead = _base_cpp_repo()
+    pre_dead["src/core/calc.h"] = pre_dead["src/core/calc.h"].replace(
+        "int base_val = 0;",
+        "int base_val = 0;\n    int legacy_unused_field = 0;",
+    )
+    pre_dead["src/core/calc.cpp"] = (
+        pre_dead["src/core/calc.cpp"] + "\nstatic int legacy_dead_fn(int x) { return x; }\n"
+    )
+    run_dw(
+        "preexisting-dead-edited-not-flagged",
+        pre_dead,
+        {
+            "src/core/calc.h": pre_dead["src/core/calc.h"].replace(
+                "int legacy_unused_field = 0;",
+                "int legacy_unused_field = 7;",
+            ),
+            "src/core/calc.cpp": pre_dead["src/core/calc.cpp"].replace(
+                "static int legacy_dead_fn(int x) { return x; }",
+                "static int legacy_dead_fn(int x, int y = 0) { return x + y; }",
+            ),
+        },
+        0,
+        set(),
+    )
+
+    run_dw("clean-no-diff", _base_cpp_repo(), {}, 0, set())
+
+    checks += 1
+    md_repo = base / "dw-markdown-and-dedup"
+    md_base = _init_git_repo(md_repo, _base_cpp_repo())
+    _commit_files(md_repo, pr532_files, "pr532")
+    md_json = base / "dw-markdown-and-dedup.json"
+    rc_md, out_md = run_gate(
+        md_repo,
+        ("--include-tests", "--strict", "--markdown", "--check-dead-wiring", md_base, "--json", "{json}"),
+        md_json,
+    )
+    md_rep = json.loads(md_json.read_text(encoding="utf-8")) if md_json.is_file() else {}
+    dw_list = md_rep.get("dead_wiring", [])
+    ok_md = (
+        rc_md == 1
+        and len(dw_list) == 1
+        and dw_list[0]["file"] == "src/core/calc.cpp"
+        and "dead_wiring" in out_md
+        and "pr532_orphan_helper" in out_md
+    )
+    print(f"{'PASS' if ok_md else 'FAIL'} dw-markdown-and-dedup-prefers-def: rc={rc_md} file={dw_list[0]['file'] if dw_list else None}")
+    if not ok_md:
+        failures += 1
+        print(f"  dw_list={dw_list}\n  out={out_md[:400]}")
+
+    run_dw(
+        "template-out-of-line-and-digit-separators",
+        _base_cpp_repo(),
+        {
+            "src/core/calc.h": (
+                _base_cpp_repo()["src/core/calc.h"].replace(
+                    "int add_one(int x);",
+                    "int add_one(int x);\n"
+                    "template <typename T>\n"
+                    "struct Ring {\n"
+                    "    static constexpr int k_cap = 1'000;\n"
+                    "    int live_size() const { return k_cap; }\n"
+                    "    int dead_push(T v);\n"
+                    "};\n"
+                    "template <typename T>\n"
+                    "int Ring<T>::dead_push(T v) { return static_cast<int>(v) + 1'000; }\n",
+                )
+            ),
+            "src/core/main.cpp": (
+                '#include "core/calc.h"\n\n'
+                "int main() {\n"
+                "    seppia::Calc c;\n"
+                "    seppia::Ring<int> r;\n"
+                "    return c.eval(seppia::add_one(r.live_size()));\n"
+                "}\n"
+            ),
+        },
+        1,
+        {"Ring::dead_push"},
+    )
+
+    checks += 1
+    sys.path.insert(0, str(GATE.parent))
+    import premerge_gate as pg  # noqa: E402
+
+    pg_repo = base / "dw-premerge-autodetect"
+    pg_base = _init_git_repo(pg_repo, _base_cpp_repo())
+    _git(pg_repo, "update-ref", "refs/remotes/origin/main", pg_base)
+    orig_root = pg.ROOT
+    try:
+        pg.ROOT = pg_repo
+        clean_det = pg._detect_dead_wiring_base()
+        _write_files(pg_repo, {"src/core/calc.cpp": _base_cpp_repo()["src/core/calc.cpp"] + "\n"})
+        dirty_det = pg._detect_dead_wiring_base()
+        _git(pg_repo, "checkout", "--", "src/core/calc.cpp")
+        _commit_files(pg_repo, {"README.md": "hello\n"}, "diverge")
+        diverged_det = pg._detect_dead_wiring_base()
+    finally:
+        pg.ROOT = orig_root
+    ok_pg = clean_det is None and dirty_det == pg_base and diverged_det == pg_base
+    print(f"{'PASS' if ok_pg else 'FAIL'} dw-premerge-autodetect: clean={clean_det} dirty={dirty_det == pg_base} diverged={diverged_det == pg_base}")
+    if not ok_pg:
+        failures += 1
+
+    return checks, failures
+
+
 def main() -> int:
     failures = 0
     checks = 0
@@ -403,6 +1043,10 @@ def main() -> int:
         print(f"{'PASS' if ok else 'FAIL'} windows-backslash-paths: canonical={win_ok} subdir={win_sub_ok}")
         if not ok:
             failures += 1
+
+        dw_checks, dw_failures = _run_dead_wiring_tests(base)
+        checks += dw_checks
+        failures += dw_failures
 
     print(f"\n{checks - failures}/{checks} checks passed")
     return 1 if failures else 0

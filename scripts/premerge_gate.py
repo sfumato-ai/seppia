@@ -86,9 +86,58 @@ def _ctest_zero_skip(build_dir: Path, label: str, filt: str | None, repeat: int 
         raise SystemExit(1)
 
 
-def step_lint() -> None:
+def _detect_dead_wiring_base() -> str | None:
+    refs: list[str] = []
+    gh_base = os.environ.get("GITHUB_BASE_REF", "").strip()
+    if gh_base:
+        refs.append(f"origin/{gh_base}")
+    if "origin/main" not in refs:
+        refs.append("origin/main")
+
+    for ref in refs:
+        if subprocess.run(
+            ["git", "rev-parse", "--verify", "--quiet", ref],
+            cwd=ROOT,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        ).returncode != 0:
+            continue
+        mb = subprocess.run(
+            ["git", "merge-base", ref, "HEAD"],
+            cwd=ROOT,
+            capture_output=True,
+            text=True,
+        )
+        if mb.returncode != 0 or not mb.stdout.strip():
+            continue
+        merge_base = mb.stdout.strip()
+        head = subprocess.run(
+            ["git", "rev-parse", "HEAD"],
+            cwd=ROOT,
+            capture_output=True,
+            text=True,
+        )
+        if head.returncode == 0 and head.stdout.strip() != merge_base:
+            return merge_base
+        dirty = subprocess.run(
+            ["git", "status", "--porcelain", "-uall", "--", "src/"],
+            cwd=ROOT,
+            capture_output=True,
+            text=True,
+        )
+        if dirty.returncode == 0 and dirty.stdout.strip():
+            return merge_base
+        return None
+    return None
+
+
+def step_lint(base: str | None = None) -> None:
     py = sys.executable
-    _run([py, "scripts/style_scan.py", ".", "--include-tests", "--strict"])
+    dw_base = base or _detect_dead_wiring_base()
+    style_cmd = [py, "scripts/style_scan.py", ".", "--include-tests", "--strict"]
+    if dw_base:
+        style_cmd += ["--check-dead-wiring", dw_base]
+    _run(style_cmd)
     _run([py, "scripts/perf_lint.py", "--strict"])
     self_tests = [
         "scripts/test_perf_lint.py",
@@ -154,6 +203,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--build", default="build", help="CMake build directory (default: build)")
     ap.add_argument("--filter", default=None, help="Optional regex passed to ctest -R / cuda sanitizers")
     ap.add_argument("--baseline", default=None, help="Optional spills ratchet baseline JSON")
+    ap.add_argument("--base", default=None, help="Optional git base ref for diff-scoped dead-wiring lint check")
     ap.add_argument("--repeat", type=int, default=5, help="Repeat count for ctest-mt (default: 5)")
     ap.add_argument("--bin", dest="seppia_bin", default=None, help="seppia binary for --step release-gpu")
     ap.add_argument("--manifest", default=None, help="Checkpoint manifest JSON for --step release-gpu")
@@ -188,7 +238,7 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.step == "lint":
-        step_lint()
+        step_lint(args.base)
         return 0
     if args.step == "ctest-cpu":
         _ctest_zero_skip(build_dir, "cpu", args.filter, repeat=1, hide_gpu=True)
@@ -213,7 +263,7 @@ def main(argv: list[str] | None = None) -> int:
         step_gpu(build_dir, args.filter, args.baseline)
         return 0
 
-    step_lint()
+    step_lint(args.base)
     if args.mode == "lint":
         print("\nPREMERGE GATE OK (mode=lint)")
         return 0
