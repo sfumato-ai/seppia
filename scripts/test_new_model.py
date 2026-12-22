@@ -89,6 +89,7 @@ def test_validation_and_dry_run() -> None:
             "CMakeLists.txt",
             "seppia_models_common_host",
             "seppia_models_registry_host",
+            "tests/golden/logits/solaris/",
         ):
             assert marker in dry.stdout, f"missing registration snippet for {marker}"
 

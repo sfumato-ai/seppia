@@ -347,33 +347,43 @@ class ReleaseGateGpuTests(unittest.TestCase):
     def test_b1_b2_tight_vram_allowed_warns_fail_closed(self) -> None:
         base_b1 = json.loads(json.dumps(SAMPLE_BASELINE["cases"]["B1_tight_20g_qwen4"]))
         allowed_warns = [
-            "auto_embed_host(x1: embeddings placed on pinned host RAM by memory planner); "
-            "spill_mode_gpu_fallback(x1: hybrid->gpu)",
+            "auto_embed_host(x1: embeddings placed on pinned host RAM by memory planner)",
             "auto_embed_host(x1)",
-            "spill_mode_gpu_fallback(x1)",
         ]
         for cid in ("B1_tight_20g_qwen4", "B2_tight_12g_qwen4", "B3_tight_12g_mistral5"):
             m = dict(base_b1, perf_warns=allowed_warns)
             self.assertEqual(gate.evaluate_case_floors(cid, m), [])
 
-            mixed = dict(
-                base_b1,
-                perf_warns=[
-                    "auto_embed_host(x1: pinned host); pageable_h2d(x3: pin cap)"
-                ],
-            )
-            fails = gate.evaluate_case_floors(cid, mixed)
-            self.assertTrue(any("pageable_h2d" in f for f in fails))
+            # spill_mode_gpu_fallback, pruned_unembed_oom, tier_host_disabled MUST fail closed even on B1/B2
+            for forbidden_tag in (
+                "spill_mode_gpu_fallback",
+                "pruned_unembed_oom",
+                "tier_host_disabled",
+                "pageable_h2d",
+                "uncached_lt",
+                "dequant_fallback",
+            ):
+                bad_m = dict(
+                    base_b1,
+                    perf_warns=[f"auto_embed_host(x1: pinned host); {forbidden_tag}(x1: fallback)"],
+                )
+                fails = gate.evaluate_case_floors(cid, bad_m)
+                self.assertTrue(
+                    any(forbidden_tag in f for f in fails),
+                    f"{cid}: expected fail-closed on {forbidden_tag}, got {fails}",
+                )
 
             gate_off = dict(base_b1, perf_warns=["decode_graph=OFF(eager_fallback)"])
             self.assertTrue(
                 any("decode_graph=OFF" in f for f in gate.evaluate_case_floors(cid, gate_off))
             )
 
-        # Non-tight cases MUST still fail closed on auto_embed_host
+        # Non-tight cases (A1, Z1) MUST fail closed on auto_embed_host
         a1 = json.loads(json.dumps(SAMPLE_BASELINE["cases"]["A1_kv_8bit_reuse"]))
         a1["perf_warns"] = ["auto_embed_host(x1)"]
         self.assertTrue(any("auto_embed_host" in f for f in gate.evaluate_case_floors("A1_kv_8bit_reuse", a1)))
+        z1 = {"decode_graph": "ON(replays=32)", "perf_warns": ["auto_embed_host(x1)"]}
+        self.assertTrue(any("auto_embed_host" in f for f in gate.evaluate_case_floors("Z1_zero_flag_defaults", z1)))
 
     def test_b3_mistral5_vision_off_and_budgets(self) -> None:
         b3 = gate.build_b3_subcase_args()
@@ -1625,6 +1635,107 @@ class ReleaseGateGpuTests(unittest.TestCase):
         errs = "\n".join(gate.evaluate_case_floors("V1_vision_serve_matrix", bad_metrics))
         self.assertIn("determinism", errs)
         self.assertIn("KV reuse", errs)
+
+    def test_v084_validate_json_fail_closed_pruned_head_and_host_kv_parity(self) -> None:
+        # 1. All 6 canonical ArchFamilies + deepseek/muse_glimmer/F1 slots exist
+        self.assertEqual(
+            set(gate.CANONICAL_ARCH_FAMILIES),
+            {"inkling2", "qwen35", "qwen4", "deepseek", "nemochonk", "muse_glimmer"},
+        )
+        self.assertEqual(set(gate.FAMILY_MANIFEST_SLOTS), set(gate.CANONICAL_ARCH_FAMILIES))
+        case_ids = {s["id"] for s in gate.CASE_SPECS}
+        self.assertTrue({"A6_deepseek_golden", "A7_muse_glimmer_golden", "F1_tiny_fixtures_golden"} <= case_ids)
+        self.assertFalse(hasattr(gate, "LOGIT_KL_RE"))
+
+        # 2. parse_validate_json_doc passes valid JSON and fails closed on null/NaN/missing/non-finite
+        good_val = {
+            "pass": True,
+            "max_kl": 0.0002,
+            "mean_kl": 0.0001,
+            "top1_rate": 1.0,
+            "non_finite_stages": 0,
+            "prompt_ids_match": True,
+            "reference_oracle": "pytorch_fp32",
+            "stages": 9,
+        }
+        parsed = gate.parse_validate_json_doc(good_val)
+        self.assertEqual(parsed["max_kl"], 0.0002)
+        self.assertEqual(parsed["reference_oracle"], "pytorch_fp32")
+
+        for bad_mut in (
+            lambda d: d.pop("max_kl"),
+            lambda d: d.__setitem__("max_kl", None),
+            lambda d: d.__setitem__("max_kl", float("nan")),
+            lambda d: d.__setitem__("max_kl", float("inf")),
+            lambda d: d.__setitem__("non_finite_stages", 1),
+            lambda d: d.__setitem__("prompt_ids_match", False),
+            lambda d: d.__setitem__("pass", False),
+            lambda d: d.__setitem__("stages", 0),
+        ):
+            mut = dict(good_val)
+            bad_mut(mut)
+            with self.assertRaises(RuntimeError):
+                gate.parse_validate_json_doc(mut)
+
+        # 3. evaluate_case_floors fails closed on null/NaN logit_kl_max, non_finite, prompt mismatch, pruned_unembed
+        self.assertTrue(
+            any("null or non-finite" in f for f in gate.evaluate_case_floors("E1_mem_leak_and_quality", {"logit_kl_max": None, "perf_warns": []}))
+        )
+        self.assertTrue(
+            any("null or non-finite" in f for f in gate.evaluate_case_floors("E1_mem_leak_and_quality", {"logit_kl_max": float("nan"), "perf_warns": []}))
+        )
+        self.assertTrue(
+            any("logit_non_finite_stages" in f for f in gate.evaluate_case_floors("E1_mem_leak_and_quality", {"logit_non_finite_stages": 2, "perf_warns": []}))
+        )
+        self.assertTrue(
+            any("logit_prompt_ids_match" in f for f in gate.evaluate_case_floors("E1_mem_leak_and_quality", {"logit_prompt_ids_match": False, "perf_warns": []}))
+        )
+        self.assertTrue(
+            any("pruned_unembed_active" in f for f in gate.evaluate_case_floors("B1_tight_20g_qwen4", {"require_pruned_unembed": True, "pruned_unembed_active": False, "perf_warns": []}))
+        )
+        self.assertEqual(
+            gate.evaluate_case_floors("B1_tight_20g_qwen4", {"require_pruned_unembed": True, "pruned_unembed_active": True, "perf_warns": []}),
+            [],
+        )
+
+        # 4. Z1 ±5% host-KV budget parity and pruned_unembed_active structural read
+        gib = 1024 ** 3
+        plan = {
+            "is_feasible": True,
+            "host_kv_budget_bytes": 16 * gib,
+            "host_kv_disable_reason": "",
+        }
+        stats_within_5pct = {
+            "perf_gates": {"pruned_unembed_active": True, "fallback_notes": []},
+            "parking": {"host": {"budget_bytes": int(15.6 * gib)}},
+        }
+        pstats = gate.parse_server_stats(stats_within_5pct)
+        self.assertTrue(pstats["pruned_unembed_active"])
+        self.assertEqual(pstats["host_kv_budget_bytes"], int(15.6 * gib))
+        self.assertEqual(gate.validate_plan_vs_stats_parity(plan, stats_within_5pct), [])
+
+        stats_collapsed = {
+            "perf_gates": {"pruned_unembed_active": True, "fallback_notes": []},
+            "parking": {"host": {"budget_bytes": 0}},
+        }
+        self.assertTrue(
+            any("collapsed to 0" in e for e in gate.validate_plan_vs_stats_parity(plan, stats_collapsed))
+        )
+
+        stats_drift = {
+            "perf_gates": {"pruned_unembed_active": True, "fallback_notes": []},
+            "parking": {"host": {"budget_bytes": 10 * gib}},
+        }
+        self.assertTrue(
+            any("drift >5%" in e for e in gate.validate_plan_vs_stats_parity(plan, stats_drift))
+        )
+
+        plan_no_reason = {"is_feasible": True, "host_kv_budget_bytes": 0, "host_kv_disable_reason": ""}
+        self.assertTrue(
+            any("host_kv_disable_reason" in e for e in gate.validate_plan_vs_stats_parity(plan_no_reason, stats_collapsed))
+        )
+        plan_with_reason = {"is_feasible": True, "host_kv_budget_bytes": 0, "host_kv_disable_reason": "cgroup memory.max tight"}
+        self.assertEqual(gate.validate_plan_vs_stats_parity(plan_with_reason, stats_collapsed), [])
 
 
 if __name__ == "__main__":

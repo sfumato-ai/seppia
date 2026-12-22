@@ -1241,6 +1241,9 @@ if(SEPPIA_BUILD_TESTS)
     SEPPIA_SOURCE_DIR="${PROJECT_SOURCE_DIR}"
   )
   target_sources(test_cli_ppl PRIVATE "${PROJECT_SOURCE_DIR}/src/cli/ppl_eval.cpp")
+  seppia_add_test(cpu cli_validate_core tests/cpu/cli/validate_core.cpp seppia_core_host
+                  seppia_gpu_host seppia_engine_host seppia_text nlohmann_json::nlohmann_json)
+  target_sources(test_cli_validate_core PRIVATE "${PROJECT_SOURCE_DIR}/src/cli/validate_core.cpp")
 
   set_tests_properties(text_multiturn_chat_matrix text_tool_matrix PROPERTIES TIMEOUT 180)
 
@@ -1305,6 +1308,7 @@ if(SEPPIA_BUILD_TESTS)
     vision_matrix_and_edges
     stack_headroom
     fuzz_corpus_replay
+    cli_validate_core
     PROPERTIES LABELS "cpu;mt"
   )
 

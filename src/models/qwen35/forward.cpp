@@ -339,12 +339,16 @@ void Qwen35Runtime::run_linear_layer(nn::Ctx& c, const LayerWeights& lw, int gdn
             const auto bu = static_cast<std::size_t>(bank);
             float* conv_st = state_->gdn_conv[bu][gi];
             float* rec_st = state_->gdn_rec[gi];
-            if (tokens == 1 && !has_qkvz && !has_ba) {
-                out_q8_ready = kernels::gdn::recurrent_step_conv_norm_gated_q8(
+            bool ran_fused_conv = false;
+            if (tokens == 1 && !has_qkvz && !has_ba && out_q8.qs != nullptr &&
+                out_q8.ds != nullptr) {
+                ran_fused_conv = kernels::gdn::recurrent_step_conv_norm_gated_q8(
                     shape, qkv_ptr, gw.conv_w, conv_st, a_ptr, b_ptr, gw.a_log, gw.dt_bias,
                     gw.a_is_neg_exp, rec_st, rec_st, z_ptr, gw.norm_w, gated_out.data, out_q8.qs,
                     out_q8.ds, state_->dev_gdn_head_counters, c.stream);
-            } else {
+                out_q8_ready = ran_fused_conv;
+            }
+            if (!ran_fused_conv) {
                 kernels::gdn::conv1d_silu_strided(qkv_ptr, qkv_stride, gw.conv_w, conv_st, conv_st,
                                                   qkv_conv.data, tokens, qkv_dim, conv_k, c.stream);
                 const int key_dim = k_heads * head_dim;

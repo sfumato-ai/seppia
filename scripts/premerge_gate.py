@@ -102,6 +102,8 @@ def step_lint() -> None:
         "scripts/test_check_serve_identity.py",
         "scripts/test_deploy_pack.py",
         "scripts/test_resplit_pack.py",
+        "scripts/test_fetch_hf_fixtures.py",
+        "scripts/test_gen_golden_logits.py",
         "scripts/test_release_gate_gpu.py",
     ]
     if sys.platform.startswith("linux"):

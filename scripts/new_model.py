@@ -850,6 +850,10 @@ def format_registration_snippets(spec: ScaffoldSpec) -> str:
         f"   # Also add seppia_model_{f} to seppia_engine_cuda (PUBLIC).",
         "",
         f"   seppia_add_test(cpu models_{f} tests/cpu/models/{f}.cpp seppia_model_{f}_host seppia_models_common_host seppia_gpu_host)",
+        "",
+        f"6) Golden logit fingerprints (tests/golden/logits/{f}/ & scripts/release_gate_gpu.py):",
+        f"   # Generate independent oracle goldens into tests/golden/logits/{f}/<checkpoint_slug>.json",
+        f"   # using scripts/gen_golden_logits.py and register '{f}' in FAMILY_MANIFEST_SLOTS.",
     ])
 
 

@@ -18,6 +18,9 @@ def _make_nsys_db(
     kernels: list[tuple[int, int, str, str, int]],
     runtimes: list[tuple[int, int, str]],
     memcpys: list[tuple[int, int, int, int, int]] | None = None,
+    drivers: list[tuple[int, int, str]] | None = None,
+    gpu_cc: tuple[int, int] | None = (8, 9),
+    include_driver_table: bool = True,
 ) -> Path:
     con = sqlite3.connect(str(path))
     con.executescript(
@@ -38,6 +41,13 @@ def _make_nsys_db(
         );
         """
     )
+    if include_driver_table:
+        con.execute("CREATE TABLE CUPTI_ACTIVITY_KIND_DRIVER (start INTEGER, end INTEGER, nameId INTEGER)")
+    if gpu_cc is not None:
+        con.execute(
+            "CREATE TABLE TARGET_INFO_GPU (id INTEGER, computeCapabilityMajor INTEGER, computeCapabilityMinor INTEGER)"
+        )
+        con.execute("INSERT INTO TARGET_INFO_GPU VALUES (0, ?, ?)", (gpu_cc[0], gpu_cc[1]))
     str_map: dict[str, int] = {}
 
     def sid(val: str) -> int:
@@ -59,6 +69,9 @@ def _make_nsys_db(
             "INSERT INTO CUPTI_ACTIVITY_KIND_MEMCPY VALUES (?, ?, ?, ?, ?)",
             (s, e, nbytes, ckind, skind),
         )
+    if include_driver_table:
+        for s, e, api in drivers or []:
+            con.execute("INSERT INTO CUPTI_ACTIVITY_KIND_DRIVER VALUES (?, ?, ?)", (s, e, sid(api)))
     con.commit()
     con.close()
     return path
@@ -70,13 +83,20 @@ def _build_clean_trace(
     rounds: int = 4,
     layers: int = 4,
     moe_up_us: int = 500,
+    q4_topk_us: int = 120,
+    dflash_bulk_us: int = 0,
     extra_decode_kernels: list[tuple[str, str, int, int]] | None = None,
     extra_decode_apis: list[tuple[str, int]] | None = None,
     extra_decode_memcpys: list[tuple[int, int, int]] | None = None,
+    startup_runtimes: list[tuple[int, int, str]] | None = None,
+    startup_drivers: list[tuple[int, int, str]] | None = None,
+    gpu_cc: tuple[int, int] | None = (8, 9),
+    include_driver_table: bool = True,
     include_init_prefill: bool = True,
 ) -> Path:
     kernels: list[tuple[int, int, str, str, int]] = []
-    runtimes: list[tuple[int, int, str]] = []
+    runtimes: list[tuple[int, int, str]] = list(startup_runtimes or [])
+    drivers: list[tuple[int, int, str]] = list(startup_drivers or [])
     t = 1_000_000_000  # 1.0s
 
     # Warmup burst before a 300ms gap
@@ -112,8 +132,11 @@ def _build_clean_trace(
                 t += us * 1000
         kernels.append((t, t + 150_000, "pruned_head_kernel", "seppia::kernels::head::pruned::pruned_head_kernel", 1))
         t += 150_000
-        kernels.append((t, t + 120_000, "q4_topk_mma_kernel", "seppia::dflash2::kernels::q4_topk_mma_kernel", 1))
-        t += 120_000
+        kernels.append((t, t + q4_topk_us * 1000, "q4_topk_kernel", "seppia::dflash2::kernels::q4_topk_kernel", 1))
+        t += q4_topk_us * 1000
+        if dflash_bulk_us > 0:
+            kernels.append((t, t + dflash_bulk_us * 1000, "int4_g32_gemv_kernel", "seppia::dflash2::kernels::int4_g32_gemv_kernel", 1))
+            t += dflash_bulk_us * 1000
         # Small 80us gap between rounds to test gap accounting
         t += 80_000
 
@@ -127,7 +150,15 @@ def _build_clean_trace(
     for nbytes, ckind, skind in extra_decode_memcpys or []:
         memcpys.append((t - 400_000, t - 390_000, nbytes, ckind, skind))
 
-    return _make_nsys_db(path, kernels, runtimes, memcpys)
+    return _make_nsys_db(
+        path,
+        kernels,
+        runtimes,
+        memcpys,
+        drivers=drivers,
+        gpu_cc=gpu_cc,
+        include_driver_table=include_driver_table,
+    )
 
 
 def test_clean_pass_with_warmup_and_initial_prefill_trimmed() -> None:
@@ -182,7 +213,7 @@ def test_forbidden_fallback_kernels() -> None:
 
         # Custom --forbid-pattern and --allow-pattern
         clean_db = _build_clean_trace(Path(td) / "clean2.sqlite", rounds=2, layers=4)
-        assert cnb.main(["--sqlite", str(clean_db), "--layers", "4", "--forbid-pattern", "q4_topk_mma", "--strict"]) == 1
+        assert cnb.main(["--sqlite", str(clean_db), "--layers", "4", "--forbid-pattern", "q4_topk", "--strict"]) == 1
         assert (
             cnb.main(
                 [
@@ -191,9 +222,9 @@ def test_forbidden_fallback_kernels() -> None:
                     "--layers",
                     "4",
                     "--forbid-pattern",
-                    "q4_topk_mma",
+                    "q4_topk",
                     "--allow-pattern",
-                    "q4_topk_mma",
+                    "q4_topk",
                     "--strict",
                 ]
             )
@@ -302,6 +333,118 @@ def test_wave2a_kernel_classification() -> None:
     assert cnb.classify_kernel("moe_down_shared_s8tc_kernel") == "moe_down"
     assert cnb.classify_kernel("mtp_gather_slot_hc_kernel") == "dflash2"
     assert cnb.classify_kernel("mtp_sample_batch_step_tokens_kernel") == "dflash2"
+    assert cnb.classify_kernel("q4_topk_kernel") == "dflash2"
+    assert cnb.classify_kernel("q6k_topk_kernel") == "dflash2"
+
+
+def test_startup_host_register_and_vmm_ioctl_storms() -> None:
+    with tempfile.TemporaryDirectory(prefix="nsys_startup_") as td:
+        tmp = Path(td)
+        # 5,600 ms cudaHostRegister occurring BEFORE KERNEL.MIN(start) = 1_000_000_000 ns
+        pre_t = 100_000_000
+        hr_db = _build_clean_trace(
+            tmp / "host_reg.sqlite",
+            rounds=2,
+            layers=4,
+            startup_runtimes=[(pre_t, pre_t + 5_600_000_000, "cudaHostRegister_v4000")],
+        )
+        rep = cnb.analyze_sqlite(hr_db, layers=4, max_host_register_ms=1500.0)
+        assert rep["startup"]["host_register_calls"] == 1
+        assert rep["startup"]["host_register_ms"] >= 5599.0
+        assert not rep["passed"]
+        assert any(v["gate"] == "startup_host_register_ms" for v in rep["violations"])
+        assert (
+            cnb.main(["--sqlite", str(hr_db), "--layers", "4", "--max-host-register-ms", "1500", "--strict"])
+            == 1
+        )
+
+        # 23,226 cuMemCreate / cuMemMap / cuMemSetAccess calls during [trace_t0, decode_w0)
+        vmm_calls: list[tuple[int, int, str]] = []
+        base_t = 200_000_000
+        for i in range(23_226):
+            t0 = base_t + i * 10
+            vmm_calls.append((t0, t0 + 5, "cuMemCreate"))
+            vmm_calls.append((t0 + 5, t0 + 7, "cuMemMap"))
+            vmm_calls.append((t0 + 7, t0 + 9, "cuMemSetAccess"))
+        vmm_db = _build_clean_trace(tmp / "vmm_storm.sqlite", rounds=2, layers=4, startup_drivers=vmm_calls)
+        vrep = cnb.analyze_sqlite(vmm_db, layers=4, max_vmm_handles=500)
+        assert vrep["startup"]["vmm_create_calls"] == 23_226
+        assert vrep["startup"]["vmm_map_calls"] == 23_226
+        assert vrep["startup"]["vmm_set_access_calls"] == 23_226
+        assert any(v["gate"] == "startup_vmm_handles" for v in vrep["violations"])
+        assert cnb.main(["--sqlite", str(vmm_db), "--layers", "4", "--max-vmm-handles", "500", "--strict"]) == 1
+
+        # Missing CUPTI_ACTIVITY_KIND_DRIVER fails closed under --strict-startup, passes gracefully when off
+        no_drv_db = _build_clean_trace(tmp / "no_drv.sqlite", rounds=2, layers=4, include_driver_table=False)
+        rep_soft = cnb.analyze_sqlite(no_drv_db, layers=4, strict_startup=False)
+        assert rep_soft["passed"]
+        assert not rep_soft["startup"]["has_driver_table"]
+        assert rep_soft["startup"]["warnings"]
+        assert cnb.main(["--sqlite", str(no_drv_db), "--layers", "4", "--strict"]) == 0
+        assert cnb.main(["--sqlite", str(no_drv_db), "--layers", "4", "--strict-startup", "--strict"]) == 1
+
+
+def test_arch_and_layer_mismatch_fail_closed_exit_2() -> None:
+    with tempfile.TemporaryDirectory(prefix="nsys_arch_") as td:
+        tmp = Path(td)
+        db_89 = _build_clean_trace(tmp / "sm89.sqlite", rounds=3, layers=4, gpu_cc=(8, 9))
+        db_86 = _build_clean_trace(tmp / "sm86.sqlite", rounds=3, layers=4, gpu_cc=(8, 6))
+        base_89 = tmp / "base_sm89.json"
+        assert cnb.main(["--sqlite", str(db_89), "--layers", "4", "--save-baseline", str(base_89), "--strict"]) == 0
+        saved = json.loads(base_89.read_text(encoding="utf-8"))
+        assert saved["gpu_arch"] == "sm_89"
+
+        # sm_86 compared against sm_89 baseline MUST fail closed with exit 2
+        assert cnb.main(["--sqlite", str(db_86), "--layers", "4", "--baseline", str(base_89)]) == 2
+
+        # sm_120 vs sm_120a distinguished cleanly via --arch override -> exit 2
+        db_120 = _build_clean_trace(tmp / "sm120.sqlite", rounds=3, layers=4, gpu_cc=(12, 0))
+        base_120a = tmp / "base_sm120a.json"
+        assert (
+            cnb.main(["--sqlite", str(db_120), "--layers", "4", "--arch", "sm_120a", "--save-baseline", str(base_120a)])
+            == 0
+        )
+        assert cnb.main(["--sqlite", str(db_120), "--layers", "4", "--arch", "sm_120", "--baseline", str(base_120a)]) == 2
+
+        # layers / gdn_layers mismatch -> exit 2
+        assert cnb.main(["--sqlite", str(db_89), "--layers", "4", "--gdn-layers", "20", "--baseline", str(base_89)]) == 2
+
+
+def test_per_kernel_regression_catches_diluted_q4_topk() -> None:
+    with tempfile.TemporaryDirectory(prefix="nsys_kern_") as td:
+        tmp = Path(td)
+        # dflash2 category is dominated by int4_g32_gemv (3.0ms), while q4_topk is 0.15ms.
+        # A +40% regression on q4_topk (+0.06ms) is only +1.9% of dflash2 (< 3% category bar!),
+        # so ONLY per-kernel hot_kernels diff catches it.
+        base_db = _build_clean_trace(
+            tmp / "base.sqlite", rounds=4, layers=4, q4_topk_us=150, dflash_bulk_us=3000
+        )
+        reg_db = _build_clean_trace(
+            tmp / "reg.sqlite", rounds=4, layers=4, q4_topk_us=210, dflash_bulk_us=3000
+        )
+        base_json = tmp / "base.json"
+        out_json = tmp / "diff.json"
+        assert cnb.main(["--sqlite", str(base_db), "--layers", "4", "--save-baseline", str(base_json)]) == 0
+        rc = cnb.main(
+            [
+                "--sqlite",
+                str(reg_db),
+                "--layers",
+                "4",
+                "--baseline",
+                str(base_json),
+                "--max-regress-pct",
+                "3.0",
+                "--json",
+                str(out_json),
+            ]
+        )
+        assert rc == 1, f"diluted +40% q4_topk regression must fail, got rc={rc}"
+        diff = json.loads(out_json.read_text(encoding="utf-8"))["baseline_diff"]
+        cat_status = {r["name"]: r["status"] for r in diff["rows"]}
+        assert cat_status["dflash2"] == "OK", f"expected dflash2 category to be diluted OK, got {cat_status}"
+        reg_names = {r["name"] for r in diff["regressions"]}
+        assert "kernel:q4_topk_kernel" in reg_names, f"expected kernel:q4_topk_kernel regression, got {reg_names}"
 
 
 def main() -> int:
@@ -312,7 +455,10 @@ def main() -> int:
     test_middle_pct_and_error_handling()
     test_mega_graph_break_pageable_h2d_and_cuda_alloc()
     test_wave2a_kernel_classification()
-    print("PASS test_check_nsys_budget (7/7)")
+    test_startup_host_register_and_vmm_ioctl_storms()
+    test_arch_and_layer_mismatch_fail_closed_exit_2()
+    test_per_kernel_regression_catches_diluted_q4_topk()
+    print("PASS test_check_nsys_budget (10/10)")
     return 0
 
 

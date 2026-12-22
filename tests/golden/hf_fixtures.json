@@ -1,0 +1,34 @@
+{
+  "schema_version": 1,
+  "repo": "sfumato-ai/seppia-test-fixtures",
+  "revision": "8102d44c4f05d2feca024bb578a37664309a5d0c",
+  "files": [
+    {
+      "id": "tiny_muse_glimmer_2l",
+      "family": "muse_glimmer",
+      "traits": [
+        "dense",
+        "swa",
+        "rope",
+        "full_attn",
+        "softcap"
+      ],
+      "relpath": "tiny/tiny_muse_glimmer_2l.gguf",
+      "size_bytes": 3964608,
+      "sha256": "f587ceda667e15e18281333813c6e31ccb83d519e4457aedc3639ff11290a7e8"
+    },
+    {
+      "id": "tiny_qwen35_2l",
+      "family": "qwen35",
+      "traits": [
+        "moe",
+        "gdn",
+        "hybrid",
+        "qk_norm"
+      ],
+      "relpath": "tiny/tiny_qwen35_2l.gguf",
+      "size_bytes": 5958656,
+      "sha256": "1ad49f272fb9a5e2b904bd8cdab88d43feb8fcb39527f7c30946d1196d241502"
+    }
+  ]
+}
