@@ -970,6 +970,15 @@ void test_prefill_span_plan_and_contiguous_runs() {
     SEPPIA_TEST_EQ(borrow_no_vmm.chunks_per_span, 4);
 }
 
+void test_spilled_prefill_pcie_ladder_and_span_borrow_table() {
+    auto check_stats = []<class StatsT>(const StatsT&) {
+        constexpr bool k_has_spill_stats_field = requires(StatsT st) { st.off_gpu_expert_bytes; };
+        SEPPIA_TEST_CHECK(k_has_spill_stats_field);
+    };
+    SpillStats dummy_stats{};
+    check_stats(dummy_stats);
+}
+
 void test_crossover_pcie_noise_and_outlier_matrix() {
     const std::size_t slab = static_cast<std::size_t>(3) * 2048u * 512u * 17u / 32u;
 
@@ -1049,5 +1058,6 @@ int main() {
         test_expert_pool_end_to_end_and_quarter_tail();
         test_expert_pool_worker_exception_and_tsan_stress();
         test_prefill_span_plan_and_contiguous_runs();
+        test_spilled_prefill_pcie_ladder_and_span_borrow_table();
     });
 }

@@ -1,6 +1,7 @@
 #include "core/os.h"
 #include "core/safetensors.h"
 #include "kernels/common/format_predicates.h"
+#include "models/common/footprint.h"
 #include "models/common/registry.h"
 #include "models/common/weight_layout.h"
 #include "models/qwen4/arch.h"
@@ -1508,6 +1509,58 @@ void test_mrope_positions_and_incremental_delta() {
     SEPPIA_TEST_CHECK(full_list_resumed.thw == single.thw);
 }
 
+void test_qwen4_prefill_scratch_probe_finalize_allocate_parity() {
+    const models::Family* fam = models::find_family(models::ArchFamily::qwen4);
+    SEPPIA_TEST_CHECK(fam != nullptr);
+    auto check_caps = []<class CapsT>(const CapsT& caps) {
+        constexpr bool k_has_caps_cascade = requires(CapsT c) { c.max_dflash2_cascade_passes; };
+        SEPPIA_TEST_CHECK(k_has_caps_cascade);
+        if constexpr (k_has_caps_cascade) {
+            SEPPIA_TEST_EQ(caps.max_dflash2_cascade_passes, 2);
+        }
+    };
+    check_caps(fam->caps);
+
+    const ModelConfig cfg = ModelConfig::qwen4_35b_a3b();
+    models::FootprintProbeInput pin{};
+    pin.config = cfg;
+    pin.profile.prefill_chunk_tokens = 4096;
+    pin.profile.precision.kv = kv::Format::int8;
+    const gpu::ModelFootprint fp = fam->probe_footprint(pin);
+    const std::size_t expected_2k = std::size_t{2048} * static_cast<std::size_t>(cfg.hidden) * 64u;
+    SEPPIA_TEST_EQ(fp.prefill_peak_bytes, expected_2k);
+
+    const auto scratch_fn = [&](int chunk) noexcept -> std::size_t {
+        return std::max<std::size_t>(
+            std::size_t{64} << 20,
+            static_cast<std::size_t>(chunk) * static_cast<std::size_t>(cfg.hidden) * 64u);
+    };
+    const std::size_t scratch_3k = scratch_fn(3072);
+    const std::size_t vram_floor = std::size_t{256} << 20;
+    const std::size_t non_pf = std::size_t{128} << 20;
+    const std::size_t est_free = vram_floor + non_pf + scratch_3k + (std::size_t{16} << 20);
+    const models::ClampedPrefillChunk clamped = models::clamp_prefill_chunk_to_vram(
+        4096, q4::k_min_vram_clamped_chunk, est_free, 0, 0, vram_floor, non_pf, scratch_fn);
+    SEPPIA_TEST_EQ(clamped.chunk_tokens, 3072);
+    SEPPIA_TEST_EQ(clamped.scratch_bytes, scratch_3k);
+
+    q4::FinalizeReserveInput fin{};
+    fin.model = cfg;
+    fin.kv_fmt = kv::Format::int8;
+    fin.max_ctx_tokens = 65536;
+    fin.prefill_chunk_tokens = 4096;
+    fin.has_ple = true;
+    fin.enable_spec = true;
+    fin.kv_grow = true;
+    fin.vram_floor_bytes = vram_floor;
+    const std::size_t fin_non_pf = q4::estimate_non_prefill_reserve_bytes(fin);
+    fin.est_free_bytes = vram_floor + fin_non_pf + scratch_3k + (std::size_t{16} << 20);
+    SEPPIA_TEST_EQ(q4::resolve_finalize_prefill_chunk(fin), 3072);
+
+    fin.est_free_bytes = vram_floor + fin_non_pf + expected_2k + (std::size_t{16} << 20);
+    SEPPIA_TEST_EQ(q4::resolve_finalize_prefill_chunk(fin), 2048);
+}
+
 }  // namespace
 
 int main() {
@@ -1529,5 +1582,6 @@ int main() {
         test_device_drafts_need_gpu_side_token_tables();
         test_qwen4_mtp_window_and_batch_keys();
         test_mrope_positions_and_incremental_delta();
+        test_qwen4_prefill_scratch_probe_finalize_allocate_parity();
     });
 }

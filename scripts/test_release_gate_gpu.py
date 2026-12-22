@@ -1377,6 +1377,202 @@ class ReleaseGateGpuTests(unittest.TestCase):
             self.assertIn("--suite", nsys_cmd)
             self.assertEqual(nsys_cmd[nsys_cmd.index("--suite") + 1], "chat")
 
+    def test_c1_c2_forward_allow_fallback_notes_to_serve_identity(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="seppia_test_fwd_notes_") as tmp_s:
+            log_path = Path(tmp_s) / "srv.log"
+            log_path.write_text("", encoding="utf-8")
+            seen_cmds: list[list[str]] = []
+
+            @contextlib.contextmanager
+            def fake_server(_bin: Path, _model: Path, _extra: list[str], _port: int):
+                yield "http://127.0.0.1:19997", log_path
+
+            def fake_chat(_url: str, _prompt: str, max_tokens: int = 96) -> str:
+                with log_path.open("a", encoding="utf-8") as f:
+                    f.write(
+                        "[seppia:perf] decode_graph=ON(replays=10) spec_graph=ON(replays=10) "
+                        "kv_format=fp8 reuse=none reused=0 prefilled=40 generated=96 "
+                        "accept=0.72/rnd prefill=0.050s decode=1.200s ttft=0.060s total=1.250s\n"
+                    )
+                return "ok"
+
+            def fake_run(cmd: list[str], **_kwargs):
+                seen_cmds.append(list(cmd))
+                return mock.Mock(returncode=0, stdout="", stderr="")
+
+            def fake_http_json(_url: str, _payload=None, timeout_s: float = 10.0):
+                return {
+                    "batch": {"current": 0, "max": 4},
+                    "perf_gates": {
+                        "decode_graph": "N/A",
+                        "spec_graph": "ON(replays=20)",
+                        "fallback_notes": [{"tag": "auto_embed_host", "count": 1}],
+                    },
+                }
+
+            c2_spec = next(s for s in gate.CASE_SPECS if s["id"] == "C2_batch_matrix_nemochonk")
+            with (
+                mock.patch.object(gate, "managed_server", fake_server),
+                mock.patch.object(gate, "_chat_completion", fake_chat),
+                mock.patch.object(gate.subprocess, "run", fake_run),
+                mock.patch.object(gate, "_http_json", fake_http_json),
+            ):
+                gate._run_case(
+                    c2_spec,
+                    seppia_bin=Path("seppia"),
+                    manifest={"mistral5_mxfp4": Path("nemochonk")},
+                    port=19997,
+                    with_nsys=False,
+                    with_truetok=False,
+                )
+
+            id_cmd = next(c for c in seen_cmds if any("check_serve_identity.py" in str(a) for a in c))
+            self.assertIn("--allow-fallback-note", id_cmd)
+            self.assertIn("auto_embed_host", id_cmd)
+
+    def test_auto_baseline_discovery_fail_closed_and_comparison_table(self) -> None:
+        self.assertTrue(hasattr(gate, "detect_gpu_tag"))
+        self.assertTrue(hasattr(gate, "discover_latest_baseline"))
+        self.assertTrue(hasattr(gate, "format_baseline_comparison_table"))
+
+        self.assertEqual(gate.detect_gpu_tag({"gpu_name": "NVIDIA GeForce RTX 3090", "cc": "sm_86"}), "3090")
+        self.assertEqual(gate.detect_gpu_tag({"gpu_name": "NVIDIA GeForce RTX 4090", "cc": "sm_89"}), "4090")
+        self.assertEqual(gate.detect_gpu_tag({"gpu_name": "NVIDIA GeForce RTX 5090", "cc": "sm_120"}), "5090")
+        self.assertEqual(
+            gate.detect_gpu_tag({"gpu_name": "NVIDIA RTX PRO 6000 Blackwell Workstation Edition", "cc": "sm_120"}),
+            "pro6000",
+        )
+        self.assertEqual(gate.detect_gpu_tag({"gpu_name": "Unknown", "cc": "sm_120a"}), "pro6000")
+
+        with tempfile.TemporaryDirectory(prefix="seppia_test_auto_base_") as tmp_s:
+            tmp = Path(tmp_s)
+            base_dir = tmp / "ledger"
+            base_dir.mkdir()
+            older = base_dir / "v080_release_gate_4090_aaaa111.json"
+            newer = base_dir / "v081_release_gate_4090_10fd1ce.json"
+            other_gpu = base_dir / "v082_release_gate_3090_bbbb222.json"
+            dry_newer = base_dir / "v083_release_gate_4090_cccc333.json"
+
+            b_old = copy.deepcopy(SAMPLE_BASELINE)
+            b_old["tag"] = "v0.8.0"
+            older.write_text(json.dumps(b_old), encoding="utf-8")
+
+            b_new = copy.deepcopy(SAMPLE_BASELINE)
+            b_new["tag"] = "v0.8.1"
+            newer.write_text(json.dumps(b_new), encoding="utf-8")
+
+            b_3090 = copy.deepcopy(SAMPLE_BASELINE)
+            b_3090["tag"] = "v0.8.2"
+            b_3090["hardware"] = {"gpu_name": "NVIDIA GeForce RTX 3090", "cc": "sm_86"}
+            other_gpu.write_text(json.dumps(b_3090), encoding="utf-8")
+
+            b_dry = copy.deepcopy(SAMPLE_BASELINE)
+            b_dry["tag"] = "v0.8.3"
+            b_dry["dry_run"] = True
+            dry_newer.write_text(json.dumps(b_dry), encoding="utf-8")
+
+            picked = gate.discover_latest_baseline(
+                base_dir, {"gpu_name": "NVIDIA GeForce RTX 4090", "cc": "sm_89"}
+            )
+            self.assertEqual(picked, newer)
+            picked_3090 = gate.discover_latest_baseline(
+                base_dir, {"gpu_name": "NVIDIA GeForce RTX 3090", "cc": "sm_86"}
+            )
+            self.assertEqual(picked_3090, other_gpu)
+            self.assertIsNone(
+                gate.discover_latest_baseline(
+                    base_dir, {"gpu_name": "NVIDIA GeForce RTX 5090", "cc": "sm_120"}
+                )
+            )
+
+            table = gate.format_baseline_comparison_table(b_new["cases"], b_new)
+            self.assertIn("BEFORE", table)
+            self.assertIn("AFTER", table)
+            self.assertIn("A1_kv_8bit_reuse", table)
+
+            fake_bin = tmp / "seppia"
+            fake_bin.write_bytes(b"#!/bin/sh\n")
+            fake_model = tmp / "qwen4.gguf"
+            fake_model.write_bytes(b"GGUF")
+            fake_df = tmp / "dflash2"
+            fake_df.mkdir()
+            manifest_path = tmp / "manifest.json"
+            manifest_path.write_text(
+                json.dumps({"qwen4_iq4xs": str(fake_model), "qwen4_dflash2": str(fake_df)}),
+                encoding="utf-8",
+            )
+            empty_dir = tmp / "empty_ledger"
+            empty_dir.mkdir()
+
+            def fake_run_case(spec, **_kw):
+                return copy.deepcopy(SAMPLE_BASELINE["cases"]["A1_kv_8bit_reuse"])
+
+            with (
+                mock.patch.object(
+                    gate,
+                    "collect_hardware_metadata",
+                    return_value={"gpu_name": "NVIDIA GeForce RTX 4090", "cc": "sm_89", "vram_gib": 24.0},
+                ),
+                mock.patch.object(gate, "_run_case", side_effect=fake_run_case),
+            ):
+                rc_missing = gate.main(
+                    [
+                        "--bin", str(fake_bin),
+                        "--manifest", str(manifest_path),
+                        "--tier", "quick",
+                        "--cases", "A1_kv_8bit_reuse",
+                        "--baseline-dir", str(empty_dir),
+                    ]
+                )
+                self.assertEqual(rc_missing, 2)
+
+                rc_boot = gate.main(
+                    [
+                        "--bin", str(fake_bin),
+                        "--manifest", str(manifest_path),
+                        "--tier", "quick",
+                        "--cases", "A1_kv_8bit_reuse",
+                        "--baseline-dir", str(empty_dir),
+                        "--allow-no-baseline",
+                    ]
+                )
+                self.assertEqual(rc_boot, 0)
+
+                rc_ok = gate.main(
+                    [
+                        "--bin", str(fake_bin),
+                        "--manifest", str(manifest_path),
+                        "--tier", "quick",
+                        "--cases", "A1_kv_8bit_reuse",
+                        "--baseline-dir", str(base_dir),
+                    ]
+                )
+                self.assertEqual(rc_ok, 0)
+
+            def fake_run_case_slow(spec, **_kw):
+                slow = copy.deepcopy(SAMPLE_BASELINE["cases"]["A1_kv_8bit_reuse"])
+                slow["decode_tok_s"] = slow["decode_tok_s"] * 0.80
+                return slow
+
+            with (
+                mock.patch.object(
+                    gate,
+                    "collect_hardware_metadata",
+                    return_value={"gpu_name": "NVIDIA GeForce RTX 4090", "cc": "sm_89", "vram_gib": 24.0},
+                ),
+                mock.patch.object(gate, "_run_case", side_effect=fake_run_case_slow),
+            ):
+                rc_reg = gate.main(
+                    [
+                        "--bin", str(fake_bin),
+                        "--manifest", str(manifest_path),
+                        "--tier", "quick",
+                        "--cases", "A1_kv_8bit_reuse",
+                        "--baseline-dir", str(base_dir),
+                    ]
+                )
+                self.assertEqual(rc_reg, 1)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

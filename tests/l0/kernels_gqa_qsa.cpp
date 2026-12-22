@@ -2258,6 +2258,120 @@ void test_gqa_sparse_softmax_tile_skip(const GpuContext& gpu, kv::Format fmt, ui
     }
 }
 
+void test_qsa_wide_tree_paged_tie_parity(const GpuContext& gpu) {
+    constexpr int k_n_blocks = 21105;
+    constexpr int k_top_blocks = 512;
+    constexpr int k_budget = k_top_blocks * k_qsa_r;
+    constexpr int k_bpp = attn::k_kv_page_tokens / k_qsa_r;
+    const int n_pages = (k_n_blocks + k_bpp - 1) / k_bpp;
+    const int64_t pos0 = static_cast<int64_t>(k_n_blocks) * k_qsa_r;
+
+    std::vector<int32_t> bt_h(static_cast<std::size_t>(n_pages));
+    for (int i = 0; i < n_pages; ++i) bt_h[static_cast<std::size_t>(i)] = n_pages - 1 - i;
+
+    std::vector<uint8_t> pool_h(static_cast<std::size_t>(n_pages) * k_bpp * k_qsa_d, 0u);
+    std::vector<std::array<double, k_qsa_d>> ref_pool(static_cast<std::size_t>(k_n_blocks));
+    for (int b = 0; b < k_n_blocks; ++b) {
+        ref_pool[static_cast<std::size_t>(b)].fill(0.0);
+        float v = 0.0f;
+        if (b < 12800 && (b % 64) == 7) {
+            v = 4.0f;
+        } else if ((b % 4) == 1) {
+            v = 1.0f;
+        }
+        const uint8_t enc = f32_to_e4m3(v);
+        const int lp = b / k_bpp;
+        const int pb = bt_h[static_cast<std::size_t>(lp)] * k_bpp + (b % k_bpp);
+        pool_h[static_cast<std::size_t>(pb) * k_qsa_d] = enc;
+        ref_pool[static_cast<std::size_t>(b)][0] = fp8_e4m3_to_f32(enc);
+    }
+
+    DeviceArray<uint8_t> d_pool(pool_h);
+    DeviceArray<int32_t> d_bt(bt_h);
+    DeviceArray<int64_t> d_pos(std::vector<int64_t>{pos0});
+
+    for (const int m : {16, 48, 64, 96}) {
+        std::vector<float> q_h(static_cast<std::size_t>(m) * k_qsa_hq * k_qsa_d, 0.0f);
+        for (int mi = 0; mi < m; ++mi) {
+            for (int h = 0; h < k_qsa_hq; ++h) {
+                q_h[(static_cast<std::size_t>(mi) * k_qsa_hq + h) * k_qsa_d] = 1.0f;
+            }
+        }
+        const auto scored = score_qsa_row(q_h, ref_pool, 0, k_n_blocks, 1);
+        std::vector<int32_t> ref_ids(k_top_blocks);
+        for (int i = 0; i < k_top_blocks; ++i) {
+            ref_ids[static_cast<std::size_t>(i)] = scored[static_cast<std::size_t>(i)].second;
+        }
+        std::sort(ref_ids.begin(), ref_ids.end());
+
+        DeviceArray<uint16_t> d_q(to_bf16(q_h));
+        const std::size_t ws_sel_b = attn::qsa_index_select_scratch_bytes(m, k_n_blocks);
+        const std::size_t ws_slot_b = attn::qsa_index_select_slots_scratch_bytes(m, k_n_blocks);
+        DeviceArray<uint8_t> d_ws_sel(ws_sel_b);
+        DeviceArray<uint8_t> d_ws_slot(ws_slot_b);
+        DeviceArray<int32_t> d_sel(static_cast<std::size_t>(m) * k_top_blocks);
+        DeviceArray<int32_t> d_sel_slot(static_cast<std::size_t>(m) * k_top_blocks);
+
+        attn::QsaIndexSelect sel_args =
+            make_qsa_select(d_q.get(), d_pool.get(), m, k_qsa_r, k_budget, 0, d_pos.get(),
+                            k_n_blocks, d_ws_sel.get(), ws_sel_b, d_sel.get(), nullptr, false);
+        sel_args.tree_mode = true;
+        sel_args.block_table = d_bt.get();
+        sel_args.max_pages = n_pages;
+        attn::qsa_index_select(sel_args, gpu.stream.get());
+
+        kernels::SlotInput slot_h{};
+        slot_h.slot_id = 0;
+        slot_h.seq_tokens = static_cast<int32_t>(pos0);
+        slot_h.draft_tokens = m - 1;
+        slot_h.offset_rows = 0;
+        DeviceArray<kernels::SlotInput> d_slots(std::vector<kernels::SlotInput>{slot_h});
+        attn::QsaIndexSelectSlots slot_args{};
+        slot_args.q_idx = d_q.get();
+        slot_args.k_pool_fp8 = d_pool.get();
+        slot_args.block_tables = d_bt.get();
+        slot_args.max_pages_per_slot = n_pages;
+        slot_args.slots_dev = d_slots.get();
+        slot_args.bucket_slots = 1;
+        slot_args.max_rows = m;
+        slot_args.q_heads = k_qsa_hq;
+        slot_args.head_dim = k_qsa_d;
+        slot_args.compress_ratio = k_qsa_r;
+        slot_args.budget_tokens = k_budget;
+        slot_args.max_blocks = k_n_blocks;
+        slot_args.read_only_verify = true;
+        slot_args.scratch = d_ws_slot.get();
+        slot_args.scratch_bytes = ws_slot_b;
+        slot_args.selected_blocks = d_sel_slot.get();
+        slot_args.selected_counts = nullptr;
+        slot_args.sort_output = false;
+        attn::qsa_index_select_slots(slot_args, gpu.stream.get());
+        gpu.sync();
+
+        const auto got_sel = d_sel.download();
+        const auto got_slot = d_sel_slot.download();
+        for (int mi = 0; mi < m; ++mi) {
+            const std::size_t off = static_cast<std::size_t>(mi) * k_top_blocks;
+            std::vector<int32_t> row_sel(
+                got_sel.begin() + static_cast<std::ptrdiff_t>(off),
+                got_sel.begin() + static_cast<std::ptrdiff_t>(off + k_top_blocks));
+            std::vector<int32_t> row_slot(
+                got_slot.begin() + static_cast<std::ptrdiff_t>(off),
+                got_slot.begin() + static_cast<std::ptrdiff_t>(off + k_top_blocks));
+            std::sort(row_sel.begin(), row_sel.end());
+            std::sort(row_slot.begin(), row_slot.end());
+            for (int i = 0; i < k_top_blocks; ++i) {
+                SEPPIA_TEST_EQ(row_sel[static_cast<std::size_t>(i)],
+                               row_slot[static_cast<std::size_t>(i)]);
+                SEPPIA_TEST_EQ(row_sel[static_cast<std::size_t>(i)],
+                               ref_ids[static_cast<std::size_t>(i)]);
+            }
+        }
+        std::printf("  qsa_wide_tree_paged_tie_parity m=%d blocks=%d: PASS (bit-exact)\n", m,
+                    k_n_blocks);
+    }
+}
+
 void test_qsa_long_ctx_pos_dev_wide_select(GpuContext& gpu, int ctx_tokens, int m) {
     const int max_blocks = ctx_tokens / k_qsa_r;
     const int top_blocks = 512;
@@ -2614,6 +2728,100 @@ void test_qsa_radix_tie_shortcircuit_deterministic(const GpuContext& gpu) {
         std::iota(exp.begin(), exp.end(), 1000);
         for (bool single_cta : {true, false}) {
             run_case("mixed_nan", p, q_unit, qw_one, exp, single_cta, true);
+        }
+    }
+
+    {
+        const uint8_t e15 = f32_to_e4m3(1.5f);
+        auto run_nan_matrix = [&](const char* tag, int m_rows, uint8_t b0, uint8_t b1, uint8_t b2,
+                                  uint8_t b3, bool single_cta) {
+            std::vector<uint8_t> p(static_cast<std::size_t>(k_n_blocks) * k_qsa_d, 0u);
+            for (int b = 0; b < k_n_blocks; ++b) {
+                const std::size_t off = static_cast<std::size_t>(b) * k_qsa_d;
+                if (b < 1000) {
+                    p[off + 0] = b0;
+                    p[off + 1] = b1;
+                    p[off + 2] = b2;
+                    p[off + 3] = b3;
+                } else {
+                    p[off + 0] = e15;
+                    p[off + 1] = e15;
+                    p[off + 2] = e15;
+                    p[off + 3] = e15;
+                }
+            }
+            std::vector<uint16_t> q_vec(static_cast<std::size_t>(m_rows) * k_qsa_d, 0u);
+            const uint16_t one = f32_to_bf16(1.0f);
+            for (int mi = 0; mi < m_rows; ++mi) {
+                const std::size_t qoff = static_cast<std::size_t>(mi) * k_qsa_d;
+                q_vec[qoff + 0] = one;
+                q_vec[qoff + 1] = one;
+                q_vec[qoff + 2] = one;
+                q_vec[qoff + 3] = one;
+            }
+            std::vector<uint16_t> qw_vec(static_cast<std::size_t>(m_rows), one);
+            DeviceArray<uint8_t> d_pool(p);
+            DeviceArray<uint16_t> d_q(q_vec);
+            DeviceArray<uint16_t> d_qw(qw_vec);
+            const std::size_t score_b = static_cast<std::size_t>(m_rows) *
+                                        static_cast<std::size_t>(k_n_blocks) * sizeof(float);
+            const std::size_t ws_b =
+                single_cta ? score_b : attn::qsa_index_select_scratch_bytes(m_rows, k_n_blocks);
+            DeviceArray<uint8_t> d_ws(ws_b);
+            DeviceArray<int32_t> d_sel(static_cast<std::size_t>(m_rows) * k_top);
+            DeviceArray<int32_t> d_cnt(static_cast<std::size_t>(m_rows));
+
+            attn::QsaIndexSelect sel{};
+            sel.q_idx = d_q.get();
+            sel.k_pool_fp8 = d_pool.get();
+            sel.m = m_rows;
+            sel.q_heads = 1;
+            sel.head_dim = k_qsa_d;
+            sel.compress_ratio = k_ratio;
+            sel.budget_tokens = k_top * k_ratio;
+            sel.pos0 = k_n_blocks - 1;
+            sel.max_blocks = k_n_blocks;
+            sel.scratch = d_ws.get();
+            sel.scratch_bytes = ws_b;
+            sel.selected_blocks = d_sel.get();
+            sel.selected_counts = d_cnt.get();
+            sel.sort_output = true;
+            sel.q_weights_bf16 = d_qw.get();
+            sel.score_scale = 1.0f;
+            attn::qsa_index_select(sel, gpu.stream.get());
+            gpu.sync();
+
+            const auto got_cnt = d_cnt.download();
+            const auto got_sel = d_sel.download();
+            for (int mi = 0; mi < m_rows; ++mi) {
+                SEPPIA_TEST_EQ(got_cnt[static_cast<std::size_t>(mi)], k_top);
+                const std::size_t base = static_cast<std::size_t>(mi) * k_top;
+                for (int i = 0; i < k_top; ++i) {
+                    SEPPIA_TEST_EQ(got_sel[base + static_cast<std::size_t>(i)], 1000 + i);
+                }
+            }
+            std::printf("  qsa_radix_tie[%s] m=%d single=%d: PASS\n", tag, m_rows,
+                        int(single_cta));
+        };
+        struct NanQuad {
+            const char* name;
+            uint8_t b0;
+            uint8_t b1;
+            uint8_t b2;
+            uint8_t b3;
+        };
+        const NanQuad quads[] = {
+            {"qnan_pos_pair", 0x7Fu, 0x7Fu, 0x7Fu, 0x7Fu},
+            {"qnan_neg_pair", 0xFFu, 0xFFu, 0xFFu, 0xFFu},
+            {"asym_nan_lo_pos", 0x7Fu, e15, e15, e15},
+            {"asym_nan_hi_pos", e15, 0x7Fu, e15, e15},
+            {"asym_nan_lo_neg", e15, e15, 0xFFu, e15},
+            {"asym_nan_hi_neg", e15, e15, e15, 0xFFu},
+        };
+        for (int m_rows : {1, 8, 64}) {
+            for (const auto& qd : quads) {
+                run_nan_matrix(qd.name, m_rows, qd.b0, qd.b1, qd.b2, qd.b3, m_rows == 1);
+            }
         }
     }
 
@@ -3524,6 +3732,12 @@ int main(int argc, char** argv) {
                  {"radix_fallback_prefill_rows", 512, 20000, 512, 1, 264, true},
                  {"cand_eq_ties_prefill_rows", 512, 20000, 512, 2, 265, true},
                  {"all_zero_multi_cta", 8, 20000, 512, 3, 266, true},
+                 {"radix_fallback_m48", 48, 20000, 512, 1, 289, true},
+                 {"cand_eq_ties_m48", 48, 20000, 512, 2, 290, true},
+                 {"all_zero_m48", 48, 20000, 512, 3, 291, true},
+                 {"radix_fallback_m64", 64, 20000, 512, 1, 292, true},
+                 {"cand_eq_ties_m64", 64, 20000, 512, 2, 293, true},
+                 {"all_zero_m64", 64, 20000, 512, 3, 294, true},
                  {"small_300_unsorted", 4, 300, 512, 0, 275, false},
                  {"small_594_sorted", 8, 594, 512, 0, 267, true},
                  {"small_594_unsorted", 8, 594, 512, 0, 268, false},
@@ -3607,6 +3821,7 @@ int main(int argc, char** argv) {
         run_qsa_batch_append_parity(gpu, 4, 4, 17, 32, {32, 7, 1, 32, 19, 32}, true, 445);
         test_qsa_speculative_append_save_tail_false(gpu, 446);
         test_gqa_outlier_dynamic_range(gpu);
+        test_qsa_wide_tree_paged_tie_parity(gpu);
         test_qsa_long_ctx_pos_dev_wide_select(gpu, 310000, 33);
         test_gqa_paged_seal_b2_and_wide_commit(gpu, 461);
         test_gqa_head_dim_128_and_swa(gpu, 470);

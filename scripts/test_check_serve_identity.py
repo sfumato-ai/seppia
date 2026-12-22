@@ -921,6 +921,59 @@ def test_kv_reuse_single_and_alternating() -> None:
             s.server_close()
 
 
+def test_strict_perf_spec_covers_decode_na_and_allow_fallback_note() -> None:
+    def run_check(gates: dict, allowed: set[str] | None = None) -> tuple[bool, list[str]]:
+        failures: list[str] = []
+        kwargs = {
+            "expect_mega_graph": False,
+            "expect_l2_persist": False,
+            "failures": failures,
+        }
+        if allowed is not None:
+            kwargs["allowed_fallback_notes"] = allowed
+        ok = csi._check_strict_perf({"perf_gates": gates}, **kwargs)
+        return ok, failures
+
+    ok, fails = run_check(
+        {"decode_graph": "N/A", "spec_graph": "ON(replays=12)", "fallback_notes": []}
+    )
+    assert ok and not fails, (ok, fails)
+
+    ok, fails = run_check(
+        {"decode_graph": "N/A", "spec_graph": "OFF(eager)", "fallback_notes": []}
+    )
+    assert not ok and any("decode_graph" in f for f in fails), (ok, fails)
+
+    ok, fails = run_check(
+        {"decode_graph": "N/A", "spec_graph": "N/A", "fallback_notes": []}
+    )
+    assert not ok and any("decode_graph" in f for f in fails), (ok, fails)
+
+    ok, fails = run_check(
+        {"decode_graph": "OFF(eager)", "spec_graph": "ON(replays=12)", "fallback_notes": []}
+    )
+    assert not ok and any("decode_graph" in f for f in fails), (ok, fails)
+
+    notes_allowed = {
+        "decode_graph": "ON(replays=4)",
+        "spec_graph": "ON(replays=8)",
+        "fallback_notes": [{"tag": "auto_embed_host", "count": 1}],
+    }
+    ok, fails = run_check(notes_allowed, allowed={"auto_embed_host"})
+    assert ok and not fails, (ok, fails)
+
+    notes_unlisted = {
+        "decode_graph": "ON(replays=4)",
+        "spec_graph": "ON(replays=8)",
+        "fallback_notes": [
+            {"tag": "auto_embed_host", "count": 1},
+            {"tag": "batch_graph_bypass", "count": 2},
+        ],
+    }
+    ok, fails = run_check(notes_unlisted, allowed={"auto_embed_host"})
+    assert not ok and any("batch_graph_bypass" in f for f in fails), (ok, fails)
+
+
 def main() -> int:
     test_clean_pass_and_save_compare_ref()
     test_repeat_determinism_failure()
@@ -934,7 +987,8 @@ def main() -> int:
     test_adversarial_logprob_margin_edge_cases()
     test_vision_png_and_suite()
     test_kv_reuse_single_and_alternating()
-    print("PASS test_check_serve_identity (12/12)")
+    test_strict_perf_spec_covers_decode_na_and_allow_fallback_note()
+    print("PASS test_check_serve_identity (13/13)")
     return 0
 
 

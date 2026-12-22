@@ -1,18 +1,26 @@
+#include "gguf_writer.h"
 #include "l0_common.h"
 
 #include "core/cuda_check.h"
 #include "core/l2_window.h"
+#include "core/os.h"
 #include "core/perf.h"
 #include "core/stream.h"
 #include "kernels/attn/gqa_qsa.h"
 #include "models/common/graph.h"
 #include "models/qwen4/internal.h"
 #include "models/qwen4/kernels.h"
+#include "seppia/gpu.h"
+#include "seppia/weights.h"
 
 #include <cuda_runtime.h>
 
+#include <array>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
+#include <span>
 #include <string>
 #include <variant>
 #include <vector>
@@ -422,15 +430,450 @@ bool test_qsa_direct_kv_int8_parity(const GpuContext& ctx) {
     return ok;
 }
 
+ModelConfig make_synth_qwen4_config() {
+    ModelConfig m = ModelConfig::qwen4_35b_a3b();
+    m.num_layers = 2;
+    m.full_attn_interval = 2;
+    m.vocab_size = 2048;
+    m.experts = 16;
+    m.top_k = 8;
+    m.ple_layer_idx = 0;
+    m.ple_vocab_base = 512;
+    m.ple_eos_token_id = 2047;
+    m.ple_image_token_id = 2046;
+    m.num_nextn_predict_layers = 0;
+    m.has_mtp = false;
+    return m;
+}
+
+void write_synth_qwen4_gguf(const std::filesystem::path& path, const ModelConfig& m) {
+    test::GgufWriter w;
+    const std::array<uint64_t, 1> ple_layers = {static_cast<uint64_t>(m.ple_layer_idx)};
+    const int ple_heads = (m.ple_ngram_size - 1) * m.ple_heads_per_ngram;
+    const int ple_head_dim = m.ple_embed_dim / ple_heads;
+    std::vector<uint64_t> ple_offsets(static_cast<std::size_t>(ple_heads));
+    const std::vector<uint64_t> ple_vocab_sizes(static_cast<std::size_t>(ple_heads), 521u);
+    uint64_t total_rows = 0;
+    for (int h = 0; h < ple_heads; ++h) {
+        ple_offsets[static_cast<std::size_t>(h)] = total_rows;
+        total_rows += ple_vocab_sizes[static_cast<std::size_t>(h)];
+    }
+    const uint64_t ple_total_rows = ((total_rows + 511u) / 512u) * 512u;
+    const std::array<uint64_t, 3> ple_multipliers = {1315423911ULL, 2654435761ULL, 97531ULL};
+
+    w.header(0, 36);
+    w.kv_str("general.architecture", "qwen4exp");
+    w.kv_u32("qwen4exp.embedding_length", static_cast<uint32_t>(m.hidden));
+    w.kv_u32("qwen4exp.block_count", static_cast<uint32_t>(m.num_layers));
+    w.kv_u32("qwen4exp.attention.head_count", static_cast<uint32_t>(m.q_heads));
+    w.kv_u32("qwen4exp.attention.head_count_kv", static_cast<uint32_t>(m.kv_heads));
+    w.kv_u32("qwen4exp.attention.key_length", static_cast<uint32_t>(m.head_dim));
+    w.kv_u32("qwen4exp.expert_feed_forward_length", static_cast<uint32_t>(m.inter_size));
+    w.kv_u32("qwen4exp.expert_shared_feed_forward_length",
+             static_cast<uint32_t>(m.shared_inter_size));
+    w.kv_u32("qwen4exp.expert_count", static_cast<uint32_t>(m.experts));
+    w.kv_u32("qwen4exp.expert_used_count", static_cast<uint32_t>(m.top_k));
+    w.kv_u32("qwen4exp.vocab_size", static_cast<uint32_t>(m.vocab_size));
+    w.kv_u32("qwen4exp.rope.dimension_count", static_cast<uint32_t>(m.rotary_dim));
+    w.kv_f32("qwen4exp.rope.freq_base", m.rope_theta);
+    w.kv_f32("qwen4exp.attention.layer_norm_rms_epsilon", m.rms_norm_eps);
+    w.kv_u32("qwen4exp.full_attention_interval", static_cast<uint32_t>(m.full_attn_interval));
+    w.kv_u32("qwen4exp.hyper_connection.count", static_cast<uint32_t>(m.hc_count));
+    w.kv_u32("qwen4exp.hyper_connection.low_rank", static_cast<uint32_t>(m.hc_lowrank));
+    w.kv_u32("qwen4exp.ssm.conv_kernel", static_cast<uint32_t>(m.gdn_conv_k));
+    w.kv_u32("qwen4exp.ssm.state_size", static_cast<uint32_t>(m.gdn_head_dim));
+    w.kv_u32("qwen4exp.ssm.group_count", static_cast<uint32_t>(m.gdn_k_heads));
+    w.kv_u32("qwen4exp.ssm.time_step_rank", static_cast<uint32_t>(m.gdn_v_heads));
+    w.kv_u32("qwen4exp.ssm.inner_size", static_cast<uint32_t>(m.gdn_v_heads * m.gdn_head_dim));
+    w.kv_u32("qwen4exp.attention.indexer.head_count", static_cast<uint32_t>(m.indexer_q_heads));
+    w.kv_u32("qwen4exp.attention.indexer.head_count_kv",
+             static_cast<uint32_t>(m.indexer_kv_heads));
+    w.kv_u32("qwen4exp.attention.indexer.key_length", static_cast<uint32_t>(m.indexer_head_dim));
+    w.kv_u32("qwen4exp.context_length", 65536u);
+    w.kv_u64_array("qwen4exp.ple.layers", ple_layers);
+    w.kv_u32("qwen4exp.ple.ngram_size", static_cast<uint32_t>(m.ple_ngram_size));
+    w.kv_u32("qwen4exp.ple.heads_per_ngram", static_cast<uint32_t>(m.ple_heads_per_ngram));
+    w.kv_u32("qwen4exp.ple.conv_kernel", static_cast<uint32_t>(m.ple_conv_k));
+    w.kv_u32("qwen4exp.ple.eos_token_id", static_cast<uint32_t>(m.ple_eos_token_id));
+    w.kv_u32("qwen4exp.ple.image_token_id", static_cast<uint32_t>(m.ple_image_token_id));
+    w.kv_u32("qwen4exp.embedding_length_per_layer_input", static_cast<uint32_t>(ple_head_dim));
+    w.kv_u64_array("qwen4exp.ple.layer_multipliers", ple_multipliers);
+    w.kv_u64_array("qwen4exp.ple.head_offsets", ple_offsets);
+    w.kv_u64_array("qwen4exp.ple.head_vocab_sizes", ple_vocab_sizes);
+
+    uint64_t seed = 0x5150000987654321ULL;
+    const uint64_t h = static_cast<uint64_t>(m.hidden);
+    const uint64_t hc = static_cast<uint64_t>(m.hc_count);
+    const uint64_t hd = hc * h;
+    const uint64_t lr = static_cast<uint64_t>(m.hc_lowrank);
+    const uint64_t vocab = static_cast<uint64_t>(m.vocab_size);
+    const uint64_t q_heads = static_cast<uint64_t>(m.q_heads);
+    const uint64_t kv_heads = static_cast<uint64_t>(m.kv_heads);
+    const uint64_t head_dim = static_cast<uint64_t>(m.head_dim);
+    const uint64_t experts = static_cast<uint64_t>(m.experts);
+    const uint64_t inter = static_cast<uint64_t>(m.inter_size);
+    const uint64_t shared_inter = static_cast<uint64_t>(m.shared_inter_size);
+    const uint64_t gdn_k_dim = static_cast<uint64_t>(m.gdn_k_heads * m.gdn_head_dim);
+    const uint64_t gdn_v_dim = static_cast<uint64_t>(m.gdn_v_heads * m.gdn_head_dim);
+    const uint64_t gdn_qkv_dim = 2 * gdn_k_dim + gdn_v_dim;
+
+    auto add_hc = [&](const std::string& prefix, bool with_inject) {
+        w.add_det_f32_tensor(prefix + "_norm.weight", {hd}, seed, 0.1f, 1.0f);
+        w.add_det_q8_0_tensor(prefix + "_up.weight", {lr, hd}, seed, 0.04f);
+        w.add_det_q8_0_tensor(prefix + "_down.weight", {hd, lr}, seed, 0.04f);
+        if (with_inject) {
+            w.add_det_bf16_tensor(prefix + "_inject.weight", {hd, hc}, seed, 0.04f);
+        }
+    };
+
+    w.add_det_bf16_tensor("token_embd.weight", {h, vocab}, seed, 0.15f);
+    w.add_det_q8_0_tensor("output.weight", {h, vocab}, seed, 0.15f);
+    add_hc("output_hc", false);
+    w.add_det_q8_0_tensor("per_layer_token_embd.weight",
+                          {static_cast<uint64_t>(ple_head_dim), ple_total_rows}, seed, 0.05f);
+
+    for (int layer = 0; layer < m.num_layers; ++layer) {
+        const std::string layer_prefix = "blk." + std::to_string(layer) + ".";
+        add_hc(layer_prefix + "hc_attn", true);
+        add_hc(layer_prefix + "hc_ffn", true);
+        if (q4::is_full_attn(layer, m.full_attn_interval)) {
+            const uint64_t total_qkv = q_heads * head_dim * 2 + 2 * kv_heads * head_dim;
+            w.add_det_q8_0_tensor(layer_prefix + "attn_qkv.weight", {h, total_qkv}, seed, 0.04f);
+            w.add_det_q8_0_tensor(layer_prefix + "attn_output.weight", {q_heads * head_dim, h},
+                                  seed, 0.04f);
+            w.add_det_f32_tensor(layer_prefix + "attn_q_norm.weight", {head_dim}, seed, 0.1f, 1.0f);
+            w.add_det_f32_tensor(layer_prefix + "attn_k_norm.weight", {head_dim}, seed, 0.1f, 1.0f);
+            w.add_det_bf16_tensor(
+                layer_prefix + "indexer.q_proj.weight",
+                {h, static_cast<uint64_t>(m.indexer_q_heads * m.indexer_head_dim)}, seed, 0.04f);
+            w.add_det_bf16_tensor(
+                layer_prefix + "indexer.k_proj.weight",
+                {h, static_cast<uint64_t>(m.indexer_kv_heads * m.indexer_head_dim)}, seed, 0.04f);
+            w.add_det_f32_tensor(layer_prefix + "indexer.q_norm.weight",
+                                 {static_cast<uint64_t>(m.indexer_head_dim)}, seed, 0.1f, 1.0f);
+            w.add_det_f32_tensor(layer_prefix + "indexer.k_norm.weight",
+                                 {static_cast<uint64_t>(m.indexer_head_dim)}, seed, 0.1f, 1.0f);
+        } else {
+            w.add_det_q8_0_tensor(layer_prefix + "attn_qkv_gate.weight",
+                                  {h, gdn_qkv_dim + gdn_v_dim}, seed, 0.04f);
+            w.add_det_bf16_tensor(layer_prefix + "ssm_beta_alpha.weight",
+                                  {h, static_cast<uint64_t>(2 * m.gdn_v_heads)}, seed, 0.04f);
+            w.add_det_f32_tensor(layer_prefix + "ssm_conv1d.weight",
+                                 {static_cast<uint64_t>(m.gdn_conv_k), gdn_qkv_dim}, seed, 0.1f);
+            w.add_det_f32_tensor(layer_prefix + "ssm_a", {static_cast<uint64_t>(m.gdn_v_heads)},
+                                 seed, 0.1f, -0.5f);
+            w.add_det_f32_tensor(layer_prefix + "ssm_dt.bias",
+                                 {static_cast<uint64_t>(m.gdn_v_heads)}, seed, 0.1f);
+            w.add_det_f32_tensor(layer_prefix + "ssm_norm.weight",
+                                 {static_cast<uint64_t>(m.gdn_head_dim)}, seed, 0.1f, 1.0f);
+            w.add_det_q8_0_tensor(layer_prefix + "ssm_out.weight", {gdn_v_dim, h}, seed, 0.04f);
+        }
+        if (layer == m.ple_layer_idx) {
+            w.add_det_bf16_tensor(layer_prefix + "ple_key.weight",
+                                  {static_cast<uint64_t>(m.ple_embed_dim), hd}, seed, 0.04f);
+            w.add_det_bf16_tensor(layer_prefix + "ple_value.weight",
+                                  {static_cast<uint64_t>(m.ple_embed_dim), h}, seed, 0.04f);
+            w.add_det_f32_tensor(layer_prefix + "ple_norm_key.weight", {hd}, seed, 0.1f, 1.0f);
+            w.add_det_f32_tensor(layer_prefix + "ple_norm_query.weight", {hd}, seed, 0.1f, 1.0f);
+            w.add_det_f32_tensor(layer_prefix + "ple_norm_conv.weight", {hd}, seed, 0.1f, 1.0f);
+            w.add_det_f32_tensor(layer_prefix + "ple_conv1d.weight",
+                                 {static_cast<uint64_t>(m.ple_conv_k), hd}, seed, 0.1f);
+        }
+        w.add_det_bf16_tensor(layer_prefix + "ffn_gate_inp.weight", {h, experts}, seed, 0.08f);
+        w.add_det_q8_0_tensor(layer_prefix + "ffn_gate_exps.weight", {h, inter, experts}, seed,
+                              0.03f);
+        w.add_det_q8_0_tensor(layer_prefix + "ffn_up_exps.weight", {h, inter, experts}, seed,
+                              0.03f);
+        w.add_det_q8_0_tensor(layer_prefix + "ffn_down_exps.weight", {inter, h, experts}, seed,
+                              0.03f);
+        w.add_det_q8_0_tensor(layer_prefix + "ffn_gate_shexp.weight", {h, shared_inter}, seed,
+                              0.04f);
+        w.add_det_q8_0_tensor(layer_prefix + "ffn_up_shexp.weight", {h, shared_inter}, seed,
+                              0.04f);
+        w.add_det_q8_0_tensor(layer_prefix + "ffn_down_shexp.weight", {shared_inter, h}, seed,
+                              0.04f);
+        w.add_det_bf16_tensor(layer_prefix + "ffn_gate_inp_shexp.weight", {h, 1}, seed, 0.04f);
+    }
+
+    w.emit_tensors();
+    w.write_to(path);
+}
+
+models::RuntimeConfig make_synth_qwen4_rt_cfg(const std::filesystem::path& gguf_path,
+                                              const GpuContext& ctx, const ModelConfig& m,
+                                              kv::Format kv_fmt, bool use_graphs,
+                                              int prefill_chunk, int max_ctx,
+                                              PleIoPreference ple_io) {
+    models::RuntimeConfig cfg{};
+    cfg.model_path = gguf_path;
+    cfg.model = m;
+    cfg.facts = ctx.facts;
+    gpu::Overrides overrides{};
+    overrides.dense = weights::DenseFormat::q8_0;
+    overrides.kv = kv_fmt;
+    cfg.profile = gpu::pick(cfg.facts, gpu::Preset::auto_pick, overrides, m);
+    cfg.profile.prefill_chunk_tokens = prefill_chunk;
+    const auto layer_count = static_cast<std::size_t>(m.num_layers);
+    cfg.policy.wproj.assign(layer_count, weights::DenseFormat::q8_0);
+    cfg.policy.wo.assign(layer_count, weights::DenseFormat::q8_0);
+    cfg.policy.w13_expert.assign(layer_count, weights::ExpertFormat::q8_0);
+    cfg.policy.w2_expert.assign(layer_count, weights::ExpertFormat::q8_0);
+    cfg.policy.head = weights::DenseFormat::q8_0;
+    cfg.policy.embed = weights::DenseFormat::bf16;
+    cfg.max_ctx_tokens = max_ctx;
+    cfg.cap_ctx_tokens = max_ctx;
+    cfg.use_cuda_graphs = use_graphs;
+    cfg.use_pruned_unembed = false;
+    cfg.enable_spec = true;
+    cfg.ple_io = ple_io;
+    return cfg;
+}
+
+bool test_qwen4_prefill_scratch_estimate_vs_measure_parity(const GpuContext& ctx,
+                                                           const std::filesystem::path& gguf_path,
+                                                           const ModelConfig& m) {
+    auto run = [&]<class RtT>(const RtT& rt) -> bool {
+        constexpr bool k_has_measure_api =
+            requires(const RtT& r) { r.measure_prefill_scratch_bytes(2048); };
+        if constexpr (!k_has_measure_api) {
+            std::printf("FAIL qwen4_prefill_scratch_estimate_vs_measure_parity (missing measure API)\n");
+            return false;
+        } else {
+            bool ok = true;
+            for (int chunk : {2048, 3072, 4096}) {
+                q4::FinalizeReserveInput fin{};
+                fin.model = m;
+                fin.kv_fmt = kv::Format::int8;
+                fin.max_ctx_tokens = 8192;
+                fin.prefill_chunk_tokens = chunk;
+                fin.has_ple = true;
+                fin.enable_spec = true;
+                fin.kv_grow = true;
+                const std::size_t est = q4::estimate_finalize_reserve_bytes(fin) -
+                                        q4::estimate_non_prefill_reserve_bytes(fin);
+                const std::size_t actual = rt.measure_prefill_scratch_bytes(chunk);
+                const double ratio = static_cast<double>(est) / static_cast<double>(actual);
+                const bool in_band = (ratio >= 0.95 && ratio <= 1.20);
+                std::printf("  prefill_scratch_parity chunk=%d est=%.1fMiB actual=%.1fMiB ratio=%.3f %s\n",
+                            chunk, static_cast<double>(est) / 1048576.0,
+                            static_cast<double>(actual) / 1048576.0, ratio,
+                            in_band ? "PASS" : "FAIL");
+                ok &= in_band;
+            }
+            std::printf("%s qwen4_prefill_scratch_estimate_vs_measure_parity\n",
+                        ok ? "PASS" : "FAIL");
+            return ok;
+        }
+    };
+    q4::Qwen4Runtime rt(
+        make_synth_qwen4_rt_cfg(gguf_path, ctx, m, kv::Format::int8, false, 4096, 8192,
+                                PleIoPreference::auto_pick),
+        edit::Plan{});
+    return run(rt);
+}
+
+bool test_qwen4_qsa_measure_twin_parity(const GpuContext& ctx,
+                                        const std::filesystem::path& gguf_path,
+                                        const ModelConfig& m) {
+    auto run = [&]<class RtT>(RtT& rt) -> bool {
+        constexpr bool k_has_step_measure =
+            requires(const RtT& r, const q4::StepGraphKey& k) {
+                r.measure_step_scratch_bytes(k);
+            };
+        if constexpr (!k_has_step_measure) {
+            std::printf("FAIL qwen4_qsa_measure_twin_parity (missing measure_step_scratch_bytes)\n");
+            return false;
+        } else {
+            rt.init_batch_pool(models::PoolConfig{
+                .max_slots = 2,
+                .reserved_kv_pages = 512,
+                .initial_kv_pages = 32,
+                .checkpoint_slots = 1,
+                .max_spec_verify_rows = 32,
+            });
+
+            const q4::StepGraphKey batch_dense{16, q4::StepHeadKind::dense_logits,
+                                               q4::StepKind::batch_verify, q4::k_step_flag_paged, 2};
+            const q4::StepGraphKey batch_sparse{
+                16, q4::StepHeadKind::dense_logits, q4::StepKind::batch_verify,
+                static_cast<uint8_t>(q4::k_step_flag_paged | q4::k_step_flag_sparse_qsa), 2};
+            const std::size_t b_dense = rt.measure_step_scratch_bytes(batch_dense);
+            const std::size_t b_sparse = rt.measure_step_scratch_bytes(batch_sparse);
+
+            const q4::StepGraphKey wide_dense{16, q4::StepHeadKind::pruned_argmax,
+                                              q4::StepKind::solo_verify_only,
+                                              q4::k_step_flag_paged, 1};
+            const q4::StepGraphKey wide_sparse{
+                16, q4::StepHeadKind::pruned_argmax, q4::StepKind::solo_verify_only,
+                static_cast<uint8_t>(q4::k_step_flag_paged | q4::k_step_flag_sparse_qsa), 1};
+            const std::size_t w_dense = rt.measure_step_scratch_bytes(wide_dense);
+            const std::size_t w_sparse = rt.measure_step_scratch_bytes(wide_sparse);
+
+            const bool ok = (b_dense == b_sparse) && (w_dense == w_sparse);
+            std::printf(
+                "%s qwen4_qsa_measure_twin_parity (batch=%zu/%zu solo_seal_wide=%zu/%zu)\n",
+                ok ? "PASS" : "FAIL", b_dense, b_sparse, w_dense, w_sparse);
+            return ok;
+        }
+    };
+    q4::Qwen4Runtime rt(
+        make_synth_qwen4_rt_cfg(gguf_path, ctx, m, kv::Format::seal2, false, 2048, 8192,
+                                PleIoPreference::auto_pick),
+        edit::Plan{});
+    return run(rt);
+}
+
+bool test_qwen4_staged_ple_prefill_then_batch_graph_sync(const GpuContext& ctx,
+                                                         const std::filesystem::path& gguf_path,
+                                                         const ModelConfig& m) {
+    auto run_sequence = [&](bool use_graphs, std::vector<int32_t>& batch_toks,
+                            std::vector<float>& batch_lps, std::vector<float>& solo_logits,
+                            bool& saw_capture, bool& saw_replay, bool& saw_bypass) {
+        perf::state().reset();
+        q4::Qwen4Runtime rt(
+            make_synth_qwen4_rt_cfg(gguf_path, ctx, m, kv::Format::int8, use_graphs, 32, 4096,
+                                    PleIoPreference::mmap),
+            edit::Plan{});
+        rt.init_batch_pool(models::PoolConfig{
+            .max_slots = 2,
+            .reserved_kv_pages = 64,
+            .initial_kv_pages = 32,
+            .checkpoint_slots = 1,
+            .max_spec_verify_rows = 16,
+        });
+
+        const std::array<std::array<int32_t, 8>, 2> slot_pages{{
+            {0, 1, 2, 3, 4, 5, 6, 7},
+            {8, 9, 10, 11, 12, 13, 14, 15},
+        }};
+        std::vector<int32_t> p0(48);
+        std::vector<int32_t> p1(48);
+        for (int i = 0; i < 48; ++i) {
+            p0[static_cast<std::size_t>(i)] = 10 + i * 3;
+            p1[static_cast<std::size_t>(i)] = 200 + i * 5;
+        }
+        auto do_prefill = [&](int slot_id, std::span<const int32_t> toks) {
+            models::PrefillRequest req{};
+            req.tokens = toks;
+            req.start_pos = 0;
+            req.slot_id = slot_id;
+            req.page_ids = slot_pages[static_cast<std::size_t>(slot_id)];
+            req.total_seq_tokens = static_cast<int>(toks.size());
+            req.wants_logits = true;
+            const auto res = rt.prefill(req, nullptr);
+            SEPPIA_TEST_EQ(res.processed_tokens, static_cast<int>(toks.size()));
+        };
+        do_prefill(0, p0);
+        do_prefill(1, p1);
+        cuda::sync_setup(rt.stream());
+
+        perf::state().reset();
+        std::array<int, 2> seq_pos = {48, 48};
+        std::array<int32_t, 2> next_tok = {77, 133};
+        for (int step = 0; step < 3; ++step) {
+            std::array<kernels::SlotInput, 2> slots{{
+                {.slot_id = 0, .token_id = next_tok[0], .seq_tokens = seq_pos[0], .draft_tokens = 0,
+                 .offset_rows = 0},
+                {.slot_id = 1, .token_id = next_tok[1], .seq_tokens = seq_pos[1], .draft_tokens = 0,
+                 .offset_rows = 1},
+            }};
+            std::array<models::SlotSampling, 2> samp{};
+            for (int s = 0; s < 2; ++s) {
+                samp[static_cast<std::size_t>(s)].params.temperature = 0.0f;
+                samp[static_cast<std::size_t>(s)].want_logprobs = true;
+                samp[static_cast<std::size_t>(s)].logprobs_top_k = 1;
+            }
+            models::BatchRequest breq{};
+            breq.bucket_slots = 2;
+            breq.active_slots = 2;
+            breq.total_rows = 2;
+            breq.slots = slots;
+            breq.sampling = samp;
+            breq.allow_graph = use_graphs;
+            const models::BatchResult bres = rt.step_batch(breq);
+            if (step == 0) saw_capture = bres.was_graph_capture;
+            if (step == 1) saw_replay = !bres.was_graph_capture;
+            for (int s = 0; s < 2; ++s) {
+                const int32_t tok = bres.sampled_tokens[static_cast<std::size_t>(s)];
+                batch_toks.push_back(tok);
+                next_tok[static_cast<std::size_t>(s)] = tok;
+                seq_pos[static_cast<std::size_t>(s)] += 1;
+                if (static_cast<std::size_t>(s) < bres.logprobs.size()) {
+                    batch_lps.push_back(bres.logprobs[static_cast<std::size_t>(s)].logprob);
+                }
+            }
+        }
+
+        std::array<kernels::SlotInput, 1> solo_slot{{
+            {.slot_id = 0, .token_id = next_tok[0], .seq_tokens = seq_pos[0], .draft_tokens = 0,
+             .offset_rows = 0},
+        }};
+        std::array<models::SlotSampling, 1> solo_samp{};
+        solo_samp[0].params.temperature = 0.0f;
+        solo_samp[0].want_logprobs = true;
+        solo_samp[0].logprobs_top_k = 1;
+        models::BatchRequest sreq{};
+        sreq.bucket_slots = 1;
+        sreq.active_slots = 1;
+        sreq.total_rows = 1;
+        sreq.slots = solo_slot;
+        sreq.sampling = solo_samp;
+        sreq.allow_graph = use_graphs;
+        const models::BatchResult sres = rt.step_batch(sreq);
+        batch_toks.push_back(sres.sampled_tokens[0]);
+        seq_pos[0] += 1;
+
+        const float* d_logits = rt.decode_logits(sres.sampled_tokens[0], seq_pos[0]);
+        solo_logits.resize(static_cast<std::size_t>(m.vocab_size));
+        rt.copy_logits_to_host(d_logits, solo_logits);
+
+        saw_bypass = false;
+        for (const auto& [tag, cnt] : perf::state().snapshot_notes()) {
+            if (tag == "batch_graph_bypass" && cnt > 0) saw_bypass = true;
+        }
+        cuda::sync_download(rt.stream());
+    };
+
+    std::vector<int32_t> g_toks, e_toks;
+    std::vector<float> g_lps, e_lps;
+    std::vector<float> g_logits, e_logits;
+    bool g_cap = false, g_rep = false, g_bypass = false;
+    bool e_cap = false, e_rep = false, e_bypass = false;
+    run_sequence(true, g_toks, g_lps, g_logits, g_cap, g_rep, g_bypass);
+    run_sequence(false, e_toks, e_lps, e_logits, e_cap, e_rep, e_bypass);
+
+    float max_diff = 0.0f;
+    for (std::size_t i = 0; i < g_logits.size() && i < e_logits.size(); ++i) {
+        max_diff = std::max(max_diff, std::fabs(g_logits[i] - e_logits[i]));
+    }
+    for (std::size_t i = 0; i < g_lps.size() && i < e_lps.size(); ++i) {
+        max_diff = std::max(max_diff, std::fabs(g_lps[i] - e_lps[i]));
+    }
+    const bool ok = g_cap && g_rep && !g_bypass && (g_toks == e_toks) && (max_diff == 0.0f);
+    std::printf(
+        "%s qwen4_staged_ple_prefill_then_batch_graph_sync (cap=%d rep=%d bypass=%d max_diff=%.6g)\n",
+        ok ? "PASS" : "FAIL", int(g_cap), int(g_rep), int(g_bypass), max_diff);
+    return ok;
+}
+
 }  // namespace
 
 int main() {
     if (skip_without_gpu()) return seppia::test::k_skip_code;
     GpuContext ctx;
+    const ModelConfig m = make_synth_qwen4_config();
+    const test::TempDir tmp("seppia_qwen4_step_graph_b",
+                            std::filesystem::path(os::env_var("NVME_TMP")));
+    const std::filesystem::path gguf_path = tmp.child("model.gguf");
+    write_synth_qwen4_gguf(gguf_path, m);
+
     bool ok = true;
     ok &= test_step_graph_key_and_buckets(ctx);
     ok &= test_mapped_and_fallback_io(ctx);
     ok &= test_mask_inactive_router_rows(ctx);
     ok &= test_qsa_direct_kv_int8_parity(ctx);
+    ok &= test_qwen4_prefill_scratch_estimate_vs_measure_parity(ctx, gguf_path, m);
+    ok &= test_qwen4_qsa_measure_twin_parity(ctx, gguf_path, m);
+    ok &= test_qwen4_staged_ple_prefill_then_batch_graph_sync(ctx, gguf_path, m);
     return ok ? 0 : 1;
 }
