@@ -444,7 +444,8 @@ void Runtime::allocate_state_core(int max_ctx_tokens, int max_slots, int reserve
                                        static_cast<std::size_t>(v) * sizeof(float));
         const std::size_t vres_off =
             model::bump_offset(fb, static_cast<std::size_t>(v) * sizeof(float));
-        const std::size_t prop_off = model::bump_offset(fb, k_max_decode_m * sizeof(int32_t));
+        const std::size_t prop_off =
+            model::bump_offset(fb, static_cast<std::size_t>(k_max_step_rows) * sizeof(int32_t));
         const std::size_t bm_off =
             model::bump_offset(fb, static_cast<std::size_t>(k_max_decode_m) *
                                        static_cast<std::size_t>(st.bitmask_stride_words) *

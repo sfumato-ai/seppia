@@ -869,7 +869,10 @@ SpecStats Inkling2Runtime::run_spec_decode(
                                                          scratch_->out(1).logits, k_vocab_unpadded,
                                                          k_logits_stride, constraint, s);
         anchor = sample_host_token(masked_first, sp, rng, host_blk, dev_blk, chain_done_[0], s);
-        if (constraint != nullptr) constraint->accept(anchor);
+        if (constraint != nullptr) {
+            constraint->accept(anchor);
+            constraint->commit();
+        }
     }
     modifier.commit(std::span<const int32_t>(&anchor, 1), s);
 
@@ -905,14 +908,16 @@ SpecStats Inkling2Runtime::run_spec_decode(
     const TreeModeGuard tree_guard{drafter};
     bool dflash_tree_enabled = false;
     auto sync_tree_mode = [&](int cur_pos, int cur_gen) noexcept {
-        const bool constrain_now = (constraint != nullptr && constraint->is_active());
+        const SoloConstraintGate tree_gate = eval_solo_constraint_gate(
+            constraint, max_new_tokens - cur_gen, k_inkling2_max_tree_nodes,
+            wide_policy.min_wide_draft_tokens, 16);
         const int rem_ctx_now = cfg_.max_ctx_tokens - cur_pos;
-        const int rem_gen_now = max_new_tokens - cur_gen;
+        const int rem_spec_now = tree_gate.rem_spec;
         const bool hybrid_wide_ok =
             (drafter.kind() != draft::Kind::hybrid) ||
             (can_wide_verify && (!wide_.initialized || wide_.max_tokens >= 16) &&
-             rem_ctx_now >= 16 && rem_gen_now >= 16);
-        const bool want = supports_dflash_tree && !constrain_now &&
+             rem_ctx_now >= 16 && rem_spec_now >= 16);
+        const bool want = supports_dflash_tree && tree_gate.allow_mega &&
                           (rem_ctx_now >= k_inkling2_max_tree_nodes) && hybrid_wide_ok;
         if (want == dflash_tree_enabled) return;
         drafter.set_tree_config(draft::TreeConfig{
@@ -991,10 +996,121 @@ SpecStats Inkling2Runtime::run_spec_decode(
             tree_commit_pending = false;
         }
 
-        const bool constrain_round = (constraint != nullptr && constraint->is_active());
+        const std::span<const int32_t> forced_view =
+            constraint != nullptr ? constraint->pending_forced_tokens()
+                                  : std::span<const int32_t>{};
+        if (!forced_view.empty()) {
+            const std::vector<int32_t> forced_seq(forced_view.begin(), forced_view.end());
+            const ForcedClosePlan fp =
+                plan_forced_close(forced_seq, rem_gen, rem_ctx, stop_ids, cancel.is_requested());
+            if (!fp.continue_after) {
+                for (int i = 0; i < fp.emit_tokens; ++i) {
+                    constraint->accept(forced_seq[static_cast<std::size_t>(i)]);
+                    constraint->commit();
+                }
+                const std::span<const int32_t> fspan(forced_seq.data(),
+                                                     static_cast<std::size_t>(fp.emit_tokens));
+                modifier.commit(fspan, s);
+                stats.generated_tokens += fp.emit_tokens;
+                ++stats.rounds;
+                pos += fp.emit_tokens;
+                state_->length = pos;
+                const bool hit_len = stats.generated_tokens >= max_new_tokens;
+                const bool hit_ctx = pos >= cfg_.max_ctx_tokens;
+                const bool hit_cancel =
+                    cancel.is_requested() || (on_tokens && !fspan.empty() && !on_tokens(fspan));
+                stats.drafter_synced = false;
+                stats.finish = finish_reason_of(hit_cancel, fp.hit_stop, hit_len, hit_ctx);
+                break;
+            }
+            std::vector<int32_t> prefill_toks;
+            prefill_toks.reserve(static_cast<std::size_t>(fp.emit_tokens + 1));
+            prefill_toks.push_back(anchor);
+            prefill_toks.insert(prefill_toks.end(), forced_seq.begin(),
+                                forced_seq.begin() + fp.emit_tokens);
+            std::vector<int32_t> pages_copy;
+            if (!state_->host_slot_pages.empty()) {
+                pages_copy = state_->host_slot_pages[0];
+            }
+            const PrefillResult pr = prefill(
+                PrefillRequest{
+                    .tokens = prefill_toks,
+                    .start_pos = pos,
+                    .record_taps = drafter.has_taps(),
+                    .cancel = cancel,
+                    .slot_id = 0,
+                    .page_ids = pages_copy,
+                    .total_seq_tokens = pos + fp.emit_tokens + 1,
+                    .wants_logits = true,
+                },
+                &drafter);
+            if (pr.cancelled) {
+                stats.drafter_synced = false;
+                stats.finish = FinishReason::cancelled;
+                break;
+            }
+            for (int i = 0; i < fp.emit_tokens; ++i) {
+                constraint->accept(forced_seq[static_cast<std::size_t>(i)]);
+                constraint->commit();
+            }
+            modifier.commit(std::span<const int32_t>(forced_seq.data(),
+                                                     static_cast<std::size_t>(fp.emit_tokens)),
+                            s);
+            const float* modified_post = modifier.apply(pr.last_logits_dev, scratch_->out(1).logits,
+                                                        nullptr, 1, k_logits_stride, s);
+            const BitmaskBuf bm{scratch_->bitmask_rows_host, scratch_->bitmask_dev,
+                                scratch_->bitmask_words, scratch_->bitmask_stride_words};
+            const float* masked_post = apply_single_bitmask(bm, modified_post,
+                                                            scratch_->out(1).logits,
+                                                            k_vocab_unpadded, k_logits_stride,
+                                                            constraint, s);
+            const int32_t post_tok =
+                sample_host_token(masked_post, sp, rng, host_blk, dev_blk, chain_done_[0], s);
+            validate_sampled_token(post_tok, k_vocab_unpadded);
+            constraint->accept(post_tok);
+            constraint->commit();
+            modifier.commit(std::span<const int32_t>(&post_tok, 1), s);
+
+            std::vector<int32_t> emitted_forced;
+            emitted_forced.reserve(static_cast<std::size_t>(fp.emit_tokens + 1));
+            emitted_forced.insert(emitted_forced.end(), forced_seq.begin(),
+                                  forced_seq.begin() + fp.emit_tokens);
+            emitted_forced.push_back(post_tok);
+            const std::span<const int32_t> emit_fspan(emitted_forced);
+
+            stats.generated_tokens += fp.emit_tokens + 1;
+            ++stats.rounds;
+            pos += fp.emit_tokens + 1;
+            state_->length = pos;
+
+            const bool hit_stop = is_stop_token(post_tok, stop_ids);
+            const bool hit_len = stats.generated_tokens >= max_new_tokens;
+            const bool hit_ctx = pos >= cfg_.max_ctx_tokens;
+            const bool pre_cancel = cancel.is_requested();
+            if (pre_cancel || hit_stop || hit_len || hit_ctx) {
+                const bool hit_cancel = pre_cancel || (on_tokens && !on_tokens(emit_fspan));
+                stats.finish = finish_reason_of(hit_cancel, hit_stop, hit_len, hit_ctx);
+                break;
+            }
+            anchor = post_tok;
+            sync_tree_mode(pos, stats.generated_tokens);
+            prop = drafter.propose(anchor, pos, sp.temperature, next_draft_seed(), s);
+            if ((on_tokens && !on_tokens(emit_fspan)) ||
+                (hook != nullptr && hook->after_round && !hook->after_round(pos, emit_fspan))) {
+                stats.drafter_synced = false;
+                stats.finish = FinishReason::cancelled;
+                break;
+            }
+            continue;
+        }
+
+        const SoloConstraintGate pre_gate = eval_solo_constraint_gate(
+            constraint, rem_gen, k_inkling2_max_tree_nodes, wide_policy.min_wide_draft_tokens, 16);
+        const bool constrain_round = pre_gate.constrain_round;
+        const int rem_spec_ctx = std::min(rem_ctx, std::max(1, pre_gate.rem_spec));
 
         int wide_k = 0;
-        if (can_wide_verify) {
+        if (can_wide_verify && pre_gate.allow_wide) {
             const int cap_t =
                 wide_.initialized
                     ? std::min(wide_.max_tokens, scratch_->max_prefill_chunk)
@@ -1004,7 +1120,8 @@ SpecStats Inkling2Runtime::run_spec_decode(
                     drafter,
                     std::span<int32_t>(wide_batch.data() + 1,
                                        static_cast<std::size_t>(draft::k_suffix_wide_max_tokens)),
-                    cap_t, rem_ctx, rem_gen, sp.temperature, constrain_round ? constraint : nullptr);
+                    cap_t, rem_ctx, pre_gate.rem_spec, sp.temperature,
+                    constrain_round ? constraint : nullptr);
                 if (wide_k > 0) {
                     if (ensure_wide_verify(s)) {
                         const int max_d =
@@ -1018,7 +1135,7 @@ SpecStats Inkling2Runtime::run_spec_decode(
         }
 
         const bool is_wide = wide_k > 0;
-        const bool is_dflash_tree = !is_wide && !constrain_round && supports_dflash_tree &&
+        const bool is_dflash_tree = !is_wide && pre_gate.allow_mega && supports_dflash_tree &&
                                     (prop.tree_spec_dev != nullptr) &&
                                     (rem_ctx >= k_inkling2_max_tree_nodes);
 
@@ -1063,25 +1180,25 @@ SpecStats Inkling2Runtime::run_spec_decode(
                 }
             }
 
-            const bool can_switch = !constrain_round && has_verify_switch_ &&
-                                    (drafter_ == &drafter) && (rem_ctx >= max_verify_w) &&
-                                    (prop.host_count < 0);
+            const bool can_switch = !constrain_round && !pre_gate.may_activate_mega &&
+                                    has_verify_switch_ && (drafter_ == &drafter) &&
+                                    (rem_spec_ctx >= max_verify_w) && (prop.host_count < 0);
             const bool crossing_tree_edge =
                 use_device_overlap && !drafter.native_tree_enabled_at(pos) &&
                 drafter.native_tree_enabled_at(pos + max_verify_w + draft::Dspark::k_block);
             overlap = (constraint == nullptr) && can_switch && use_greedy_switch &&
                       use_device_overlap && !crossing_tree_edge &&
                       (rem_ctx >= max_verify_w + draft::Dspark::k_block);
-            const bool round_tree_active = !constrain_round && use_tree_spec &&
-                                           tree_spec_.accept_ready &&
+            const bool round_tree_active = !constrain_round && !pre_gate.may_activate_mega &&
+                                           use_tree_spec && tree_spec_.accept_ready &&
                                            drafter.native_tree_enabled_at(pos);
             const bool use_linear_pruned_topk =
                 supports_pruned_topk &&
                 (prop.mode != draft::Mode::distribution || prop.sparse_ids_dev != nullptr);
 
             if (constrain_round) {
-                verify_constrained_round(anchor, pos, rem_ctx, prop, sp, rng, modifier, constraint,
-                                         host_blk, dev_blk, s, m, acc, round_tokens);
+                verify_constrained_round(anchor, pos, rem_spec_ctx, prop, sp, rng, modifier,
+                                         constraint, host_blk, dev_blk, s, m, acc, round_tokens);
             } else if (can_switch && round_tree_active) {
                 tree_spec_.verify_graph.launch(s);
                 tree_spec_.accept_graph.launch(s);
@@ -1113,7 +1230,7 @@ SpecStats Inkling2Runtime::run_spec_decode(
                 m = rec.m;
                 acc = rec.accepted;
             } else {
-                verify_linear_round(rem_ctx, can_switch, greedy, forced, has_modifiers,
+                verify_linear_round(rem_spec_ctx, can_switch, greedy, forced, has_modifiers,
                                     use_linear_pruned_topk, stats.generated_tokens, sampling,
                                     widths, prop, sp, sp_topk, rng, modifier, host_blk, dev_blk, s,
                                     m, acc, round_tokens);
@@ -1121,40 +1238,21 @@ SpecStats Inkling2Runtime::run_spec_decode(
         }
 
         const int raw_round_len = acc + 1;
-        int round_len = raw_round_len;
-        if (constraint != nullptr && !constrain_round) {
-            for (int i = 0; i < raw_round_len; ++i) {
-                constraint->accept(round_tokens[static_cast<std::size_t>(i)]);
-                if (constraint->is_active() && i + 1 < raw_round_len) {
-                    round_len = i + 1;
-                    break;
-                }
-            }
-        }
+        const SpecRoundCommit rc = commit_spec_round_tokens(
+            std::span<const int32_t>(round_tokens.data(), static_cast<std::size_t>(raw_round_len)),
+            rem_gen, stop_ids, constraint, constrain_round);
+        const int round_len = rc.round_tokens;
+        const int emit_n = rc.emit_tokens;
+        const bool hit_stop = rc.hit_stop;
         if (round_len < raw_round_len && !greedy && (is_wide || round_is_dflash_tree)) {
             rng.counter -= static_cast<uint64_t>(raw_round_len - round_len);
         }
 
-        const int keep_round_acc = round_len - 1;
+        const int keep_round_acc = std::max(0, round_len - 1);
         ++stats.rounds;
         stats.accepted_tokens += keep_round_acc;
-
-        int emit_n = 0;
-        bool hit_stop = false;
-        bool hit_len = false;
-        while (emit_n < round_len) {
-            const int32_t tok = round_tokens[static_cast<std::size_t>(emit_n)];
-            ++emit_n;
-            ++stats.generated_tokens;
-            if (is_stop_token(tok, stop_ids)) {
-                hit_stop = true;
-                break;
-            }
-            if (stats.generated_tokens >= max_new_tokens) {
-                hit_len = true;
-                break;
-            }
-        }
+        stats.generated_tokens += emit_n;
+        const bool hit_len = stats.generated_tokens >= max_new_tokens;
 
         const std::span<const int32_t> emit_span(round_tokens.data(),
                                                  static_cast<std::size_t>(emit_n));
@@ -1167,7 +1265,7 @@ SpecStats Inkling2Runtime::run_spec_decode(
                                : nullptr;
 
         if (pre_terminal) {
-            const int keep_acc = emit_n - 1;
+            const int keep_acc = std::max(0, emit_n - 1);
             commit_round_state(pos, m, acc, keep_acc + 1, is_wide, round_is_tree,
                                round_is_dflash_tree, false, taps_m, round_path, tree_commit_pending,
                                s);
@@ -1193,11 +1291,6 @@ SpecStats Inkling2Runtime::run_spec_decode(
             break;
         }
 
-        if (constraint != nullptr && constrain_round) {
-            for (int i = 0; i < round_len; ++i) {
-                constraint->accept(round_tokens[static_cast<std::size_t>(i)]);
-            }
-        }
         modifier.commit(
             std::span<const int32_t>(round_tokens.data(), static_cast<std::size_t>(round_len)), s);
         commit_round_state(pos, m, acc, round_len, is_wide, round_is_tree, round_is_dflash_tree,
@@ -1206,10 +1299,19 @@ SpecStats Inkling2Runtime::run_spec_decode(
         const int next_pos = pos + round_len;
         sync_tree_mode(next_pos, stats.generated_tokens);
 
+        const bool has_pending_forced =
+            constraint != nullptr && !constraint->pending_forced_tokens().empty();
         if (overlap) {
             drafter.finish_overlapped(
                 std::span<const int32_t>(round_tokens.data(), static_cast<std::size_t>(round_len)),
                 round_len, s);
+        } else if (has_pending_forced) {
+            const int32_t* dev_ver =
+                stage_verified_tokens(host_blk, dev_blk, is_wide, round_tokens, keep_round_acc);
+            drafter.finish_round(
+                std::span<const int32_t>(round_tokens.data(),
+                                         static_cast<std::size_t>(keep_round_acc)),
+                dev_ver, taps_m, pos + 1, s);
         } else {
             const int32_t* dev_ver =
                 stage_verified_tokens(host_blk, dev_blk, is_wide, round_tokens, round_len);

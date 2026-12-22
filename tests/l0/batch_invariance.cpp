@@ -447,6 +447,158 @@ void test_paged_gqa_decode_batch_invariance(const GpuContext& gpu, Rng& rng) {
     }
 }
 
+void test_paged_gqa_decode_ragged_draft_equal_bucket_rows(const GpuContext& gpu, Rng& rng) {
+    namespace attn = kernels::attn;
+    constexpr int k_bucket_slots = 4;
+    constexpr int k_active_slots = 3;
+    constexpr int k_max_rows = 4;
+    constexpr int k_pages_per_slot = 4;
+    constexpr int k_total_pages = k_active_slots * k_pages_per_slot;
+    constexpr attn::GqaShape shape{16, 2, 128};
+    const float scale = 1.0f / std::sqrt(static_cast<float>(shape.head_dim));
+    const std::size_t q_row_elems = static_cast<std::size_t>(shape.q_heads * shape.head_dim);
+    const std::size_t kv_row_elems = static_cast<std::size_t>(shape.kv_heads * shape.head_dim);
+
+    const std::array<int, k_active_slots> slot_kv_lens{32, 48, 24};
+    const std::array<int, k_active_slots> slot_drafts{0, 1, 0};
+    const std::array<int, k_active_slots> slot_offsets{0, 1, 3};
+
+    std::vector<std::vector<__nv_bfloat16>> h_k(k_active_slots);
+    std::vector<std::vector<__nv_bfloat16>> h_v(k_active_slots);
+    for (int s = 0; s < k_active_slots; ++s) {
+        const std::size_t n = static_cast<std::size_t>(slot_kv_lens[static_cast<std::size_t>(s)]) *
+                              kv_row_elems;
+        h_k[static_cast<std::size_t>(s)] = rand_bf16(rng, n, 0.25 + 0.15 * static_cast<double>(s));
+        h_v[static_cast<std::size_t>(s)] = rand_bf16(rng, n, 0.25 + 0.15 * static_cast<double>(s));
+    }
+    const auto h_q = rand_bf16(rng, static_cast<std::size_t>(k_max_rows) * q_row_elems, 0.4);
+
+    std::vector<int32_t> bt(static_cast<std::size_t>(k_bucket_slots * k_pages_per_slot), -1);
+    for (int s = 0; s < k_active_slots; ++s) {
+        for (int p = 0; p < k_pages_per_slot; ++p) {
+            bt[static_cast<std::size_t>(s * k_pages_per_slot + p)] = s * k_pages_per_slot + p;
+        }
+    }
+
+    std::array<kernels::SlotInput, k_bucket_slots> batch_slots{};
+    for (int s = 0; s < k_active_slots; ++s) {
+        const auto su = static_cast<std::size_t>(s);
+        batch_slots[su].slot_id = s;
+        batch_slots[su].seq_tokens = slot_kv_lens[su] - 1 - slot_drafts[su];
+        batch_slots[su].offset_rows = slot_offsets[su];
+        batch_slots[su].draft_tokens = slot_drafts[su];
+        batch_slots[su].new_logical_page = -1;
+        batch_slots[su].new_page_id = -1;
+    }
+    batch_slots[3].slot_id = -1;
+
+    DeviceArray<int32_t> d_bt(bt);
+    DeviceArray<__nv_bfloat16> d_q(h_q);
+    DeviceArray<kernels::SlotInput> d_batch_slots(
+        std::vector<kernels::SlotInput>(batch_slots.begin(), batch_slots.end()));
+    const std::size_t scratch_b =
+        std::max<std::size_t>(attn::gqa_decode_paged_scratch_bytes(k_max_rows, shape), 4096u);
+    DeviceArray<uint8_t> d_scratch(scratch_b);
+
+    for (kv::Format fmt : {kv::Format::bf16, kv::Format::fp8, kv::Format::int8}) {
+        const std::size_t k_stride =
+            attn::gqa_k_bytes(fmt, attn::k_kv_page_tokens, shape.kv_heads, shape.head_dim);
+        const std::size_t v_stride =
+            attn::gqa_v_bytes(fmt, attn::k_kv_page_tokens, shape.kv_heads, shape.head_dim);
+        const std::size_t aux_stride = std::max<std::size_t>(
+            attn::gqa_aux_bytes(fmt, attn::k_kv_page_tokens, shape.kv_heads, shape.head_dim), 16u);
+
+        DeviceArray<uint8_t> d_k_cache(static_cast<std::size_t>(k_total_pages) * k_stride);
+        DeviceArray<uint8_t> d_v_cache(static_cast<std::size_t>(k_total_pages) * v_stride);
+        DeviceArray<uint8_t> d_aux_cache(static_cast<std::size_t>(k_total_pages) * aux_stride);
+
+        for (int s = 0; s < k_active_slots; ++s) {
+            const auto su = static_cast<std::size_t>(s);
+            DeviceArray<__nv_bfloat16> d_k(h_k[su]);
+            DeviceArray<__nv_bfloat16> d_v(h_v[su]);
+            attn::GqaPackKvPaged pack{};
+            pack.format = fmt;
+            pack.k = d_k.get();
+            pack.v = d_v.get();
+            pack.tokens = slot_kv_lens[su];
+            pack.pos0 = 0;
+            pack.block_table = d_bt.get() + s * k_pages_per_slot;
+            pack.max_pages = k_pages_per_slot;
+            pack.k_cache = d_k_cache.get();
+            pack.v_cache = d_v_cache.get();
+            pack.aux_cache = (fmt == kv::Format::bf16) ? nullptr : d_aux_cache.get();
+            pack.k_page_stride_bytes = static_cast<int64_t>(k_stride);
+            pack.v_page_stride_bytes = static_cast<int64_t>(v_stride);
+            pack.aux_page_stride_bytes = static_cast<int64_t>(aux_stride);
+            pack.shape = shape;
+            attn::gqa_pack_kv_paged(pack, gpu.stream.get());
+        }
+        gpu.sync();
+
+        DeviceArray<__nv_bfloat16> d_batch_out(static_cast<std::size_t>(k_max_rows) * q_row_elems);
+        d_batch_out.poison_nan(gpu.stream.get());
+        d_scratch.poison(0xA5, gpu.stream.get());
+        attn::GqaDecodePaged batch_args{};
+        batch_args.q = d_q.get();
+        batch_args.format = fmt;
+        batch_args.k_cache = d_k_cache.get();
+        batch_args.v_cache = d_v_cache.get();
+        batch_args.aux_cache = (fmt == kv::Format::bf16) ? nullptr : d_aux_cache.get();
+        batch_args.k_page_stride_bytes = static_cast<int64_t>(k_stride);
+        batch_args.v_page_stride_bytes = static_cast<int64_t>(v_stride);
+        batch_args.aux_page_stride_bytes = static_cast<int64_t>(aux_stride);
+        batch_args.block_tables = d_bt.get();
+        batch_args.max_pages_per_slot = k_pages_per_slot;
+        batch_args.slots_dev = d_batch_slots.get();
+        batch_args.bucket_slots = k_bucket_slots;
+        batch_args.max_rows = k_max_rows;
+        batch_args.scale = scale;
+        batch_args.scratch = d_scratch.get();
+        batch_args.scratch_bytes = scratch_b;
+        batch_args.out = d_batch_out.get();
+        batch_args.shape = shape;
+        batch_args.sms = gpu.facts.sms;
+        (void)attn::gqa_decode_paged(batch_args, gpu.stream.get());
+        gpu.sync();
+        const auto h_batch_out = d_batch_out.download();
+
+        for (const auto& v : h_batch_out) SEPPIA_TEST_CHECK(std::isfinite(to_f64(v)));
+
+        for (int s = 0; s < k_active_slots; ++s) {
+            const auto su = static_cast<std::size_t>(s);
+            const int slot_rows = 1 + slot_drafts[su];
+            kernels::SlotInput solo_slot = batch_slots[su];
+            solo_slot.offset_rows = 0;
+            DeviceArray<kernels::SlotInput> d_solo_slot(
+                std::vector<kernels::SlotInput>{solo_slot});
+            DeviceArray<__nv_bfloat16> d_solo_out(
+                static_cast<std::size_t>(slot_rows) * q_row_elems);
+            d_solo_out.poison_nan(gpu.stream.get());
+            d_scratch.poison(0x5A, gpu.stream.get());
+            attn::GqaDecodePaged solo_args = batch_args;
+            solo_args.q = d_q.get() + static_cast<std::size_t>(slot_offsets[su]) * q_row_elems;
+            solo_args.slots_dev = d_solo_slot.get();
+            solo_args.bucket_slots = 1;
+            solo_args.max_rows = slot_rows;
+            solo_args.out = d_solo_out.get();
+            (void)attn::gqa_decode_paged(solo_args, gpu.stream.get());
+            gpu.sync();
+            const auto h_solo_out = d_solo_out.download();
+
+            const auto* got_ptr =
+                h_batch_out.data() + static_cast<std::size_t>(slot_offsets[su]) * q_row_elems;
+            SEPPIA_TEST_EQ(
+                std::memcmp(got_ptr, h_solo_out.data(),
+                            static_cast<std::size_t>(slot_rows) * q_row_elems *
+                                sizeof(__nv_bfloat16)),
+                0);
+        }
+        std::printf(
+            "PASS paged_gqa_decode_ragged_draft_equal_bucket_rows[%s] active=3 bucket=4 rows=4\n",
+            kv::name_of(fmt).data());
+    }
+}
+
 void test_lora_and_steering_batch_and_graph_invariance(const GpuContext& gpu, Rng& rng) {
     constexpr int k_dim = 2304;
     constexpr int k_rank = 8;
@@ -1154,6 +1306,7 @@ int main() {
 
         test_rmsnorm_fp16_bf16_batch_invariance(gpu, rng);
         test_paged_gqa_decode_batch_invariance(gpu, rng);
+        test_paged_gqa_decode_ragged_draft_equal_bucket_rows(gpu, rng);
         test_lora_and_steering_batch_and_graph_invariance(gpu, rng);
         test_s8tc_decode_and_prefill_invariance(gpu, rng);
         test_s8tc_fused_invariance(gpu, rng);

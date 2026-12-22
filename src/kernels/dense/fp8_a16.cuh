@@ -762,7 +762,6 @@ fp8_a16_ksplit_mma_kernel(const __nv_bfloat16* __restrict__ x, WeightView w, int
 
     if (g_beg < g_end) stage_codes(0, g_beg * k_group_k);
     pdl_wait_fenced(zero_opaque);
-    if constexpr (!k_cluster) pdl_launch_dependents();
     const __nv_bfloat16* const act_coh = pdl_coherent(x);
 
     if (g_beg < g_end) {

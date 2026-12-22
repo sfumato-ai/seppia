@@ -153,7 +153,7 @@ bool Loop::try_admit_idle_slot0(const std::shared_ptr<Request>& req,
                     full_tokens, min_toks, effective_tenant_ns, req->image_digests)) {
                 protected_id = incoming_hit->id;
             }
-            (void)park_idle_slot0_to_tier(protected_id);
+            (void)park_idle_slot0_to_tier(protected_id, true);
         }
         release_idle_slot0();
         return false;

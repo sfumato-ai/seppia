@@ -410,6 +410,43 @@ class LiveEngine final : public Engine {
                 runtime_->warm_batch_graphs(warm_slot_buckets, warm_verify_buckets, vram_floor);
             }
         }
+        {
+            const int page_tokens = std::max(1, bspec.page_tokens);
+            const int max_warm_tokens =
+                bspec.mapped_kv_pages > 0
+                    ? std::min(runtime_->max_ctx_tokens(), bspec.mapped_kv_pages * page_tokens)
+                    : runtime_->max_ctx_tokens();
+            const int warm_tokens = std::min(32, max_warm_tokens);
+            if (warm_tokens > 0) {
+                std::vector<int32_t> warm_pages;
+                if (bspec.mapped_kv_pages > 0) {
+                    const int warm_page_count = math::ceil_div(warm_tokens, page_tokens);
+                    warm_pages.resize(static_cast<std::size_t>(warm_page_count));
+                    for (int p = 0; p < warm_page_count; ++p) {
+                        warm_pages[static_cast<std::size_t>(p)] = p;
+                    }
+                    runtime_->set_slot_pages(0, warm_pages);
+                }
+                const std::vector<int32_t> warm_toks(static_cast<std::size_t>(warm_tokens), 0);
+                {
+                    perf::RequestScope warm_scope(nullptr, false);
+                    (void)runtime_->prefill(
+                        models::PrefillRequest{
+                            .tokens = warm_toks,
+                            .start_pos = 0,
+                            .record_taps = false,
+                            .slot_id = 0,
+                            .page_ids = warm_pages,
+                            .total_seq_tokens = warm_tokens,
+                            .wants_logits = true,
+                        },
+                        nullptr);
+                }
+                runtime_->reset_slot(0);
+                if (bspec.mapped_kv_pages > 0) runtime_->set_slot_pages(0, {});
+                cuda::sync_setup(runtime_->stream());
+            }
+        }
         const weights::Policy& resolved_policy = runtime_->resolved_policy();
         gpu::Precision precision = resolved.profile.precision;
         if (!resolved_policy.w13_expert.empty()) precision.w13_expert = resolved_policy.w13_expert[0];

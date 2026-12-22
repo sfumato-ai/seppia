@@ -92,6 +92,14 @@ bool Loop::park_snapshot_to_tier(tier::Entry entry, std::span<const int32_t> pag
             if (store_->meta(existing_id) != nullptr) return true;
             kv_pool_.detach_tier_entry(existing_id);
         }
+        const int exact_len = static_cast<int>(entry.tokens.size());
+        if (const auto exact_hit =
+                store_->find_prefix(entry.tokens, exact_len, entry.tenant_ns, entry.image_digests);
+            exact_hit.has_value() && exact_hit->matched_tokens == exact_len) {
+            (void)kv_pool_.attach_tier_entry(entry.tokens, entry.image_digests, entry.tenant_ns,
+                                             exact_hit->id);
+            return true;
+        }
     }
 
     const bool use_bg_disk =
@@ -103,7 +111,9 @@ bool Loop::park_snapshot_to_tier(tier::Entry entry, std::span<const int32_t> pag
             return true;
         }
         std::vector<std::byte> blob;
-        if (!ops_.snapshot_pages_to_bytes(page_ids, state_slot, blob)) return false;
+        const bool snap_ok = ops_.snapshot_pages_to_bytes(page_ids, state_slot, blob);
+        record_park_read(state_slot);
+        if (!snap_ok) return false;
         enqueue_bg_park(std::move(entry), std::move(blob), protected_id);
         return true;
     }
@@ -111,6 +121,7 @@ bool Loop::park_snapshot_to_tier(tier::Entry entry, std::span<const int32_t> pag
     if (ops_.park_pages == nullptr) return false;
     uint64_t store_id = 0;
     const bool ok = ops_.park_pages(entry, page_ids, state_slot, protected_id, store_id);
+    record_park_read(state_slot);
     drain_store_evictions();
     if (!ok || store_id == 0) return false;
     (void)kv_pool_.attach_tier_entry(entry.tokens, entry.image_digests, entry.tenant_ns, store_id);
@@ -134,7 +145,8 @@ void Loop::park_evicted_checkpoint(const KvEvictedCheckpoint& evicted) {
 int Loop::park_prefix_for_slot(int32_t slot_id, std::span<const int32_t> tokens,
                                std::span<const tier::ImageDigest> image_digests,
                                uint64_t eff_tenant, int highest_saved_split, int prompt_tokens,
-                               bool warmed_prefix, uint64_t protected_id) {
+                               bool warmed_prefix, uint64_t protected_id,
+                               bool skip_live_checkpoint) {
     if (store_ == nullptr || cfg_.cache_isolation == tier::CacheIsolation::off) return 0;
     const int page_tokens = kv_pool_.config().page_tokens;
     const int align = std::max(page_tokens, kv_pool_.config().min_prefix_align_tokens);
@@ -197,9 +209,14 @@ int Loop::park_prefix_for_slot(int32_t slot_id, std::span<const int32_t> tokens,
     const int aligned_tokens = (kv_tokens / align) * align;
     if (parks_slot_state) {
         if ((kv_tokens % align) == 0) {
+            if (skip_live_checkpoint &&
+                kv_pool_.find_checkpoint_slot(tokens, image_digests, eff_tenant) >= 0) {
+                return kv_tokens;
+            }
             const int parked = try_park_at(kv_tokens, true);
             if (parked > 0) return parked;
         }
+        if (skip_live_checkpoint) return 0;
         if (highest_saved_split > 0) {
             const int parked = try_park_at((highest_saved_split / align) * align, false);
             if (parked > 0) return parked;
@@ -236,11 +253,12 @@ bool Loop::park_active_to_tier(const ActiveReq& ar, bool warmed_prefix) {
                ar.req->image_digests, eff_tenant, ar.highest_saved_split, 0, warmed_prefix) > 0;
 }
 
-int Loop::park_idle_slot0_to_tier(uint64_t protected_id) {
+int Loop::park_idle_slot0_to_tier(uint64_t protected_id, bool skip_live_checkpoint) {
     if (!idle_slot0_.active) return 0;
     return park_prefix_for_slot(0, idle_slot0_.tokens, idle_slot0_.image_digests,
                                 idle_slot0_.tenant_ns, idle_slot0_.saved_split,
-                                idle_slot0_.prompt_tokens, false, protected_id);
+                                idle_slot0_.prompt_tokens, false, protected_id,
+                                skip_live_checkpoint);
 }
 
 bool Loop::park_cached_branches_above(int page_limit, uint64_t protected_id) {

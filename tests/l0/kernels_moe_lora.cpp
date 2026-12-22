@@ -180,19 +180,19 @@ void run_moe_lora_case(const GpuContext& ctx, bool broadcast, bool softcap, bool
         }
         std::vector<float> conv_w_h(4 * kH, 0.0f);
         std::vector<float> conv_st_h(3 * kH, 0.0f);
-        std::vector<uint8_t> tree_h(m_dec, 0u);
+        std::vector<uint64_t> tree_h(m_dec, 0u);
         if (with_conv) {
             for (auto& v : conv_w_h) v = small(rng);
             for (auto& v : conv_st_h) v = small(rng);
         }
         if (with_tree) {
-            for (int t = 1; t < m_dec; ++t) tree_h[t] = static_cast<uint8_t>((1u << t) - 1u);
+            for (int t = 1; t < m_dec; ++t) tree_h[t] = (uint64_t{1} << t) - 1u;
         }
 
         DeviceArray<uint16_t> d_x(x_h);
         DeviceArray<int32_t> d_idx(idx_h);
         DeviceArray<float> d_wts(wts_h), d_cw(conv_w_h), d_cs(conv_st_h);
-        DeviceArray<uint8_t> d_tree(tree_h);
+        DeviceArray<uint64_t> d_tree(tree_h);
         DeviceArray<float> d_out(std::size_t(m_dec) * kH);
 
         const auto wb = mod.workspace_bytes(m_dec, 0);

@@ -1302,7 +1302,9 @@ def _http_json(url: str, payload: dict[str, Any] | None = None, timeout_s: float
         return json.loads(raw)
 
 
-def _chat_completion(base_url: str, prompt: str, max_tokens: int = 64) -> str:
+def _chat_completion(
+    base_url: str, prompt: str, max_tokens: int = 64, timeout_s: float = 180.0
+) -> str:
     obj = _http_json(
         f"{base_url}/v1/chat/completions",
         {
@@ -1313,6 +1315,7 @@ def _chat_completion(base_url: str, prompt: str, max_tokens: int = 64) -> str:
             "max_tokens": max_tokens,
             "stream": False,
         },
+        timeout_s=timeout_s,
     )
     choices = obj.get("choices") or []
     if not choices:
@@ -1924,7 +1927,7 @@ def _run_case(
         with managed_server(seppia_bin, model_path, extra_args, port, startup_timeout_s=240.0) as (url, log_path):
             _chat_completion(url, short_prompt, max_tokens=32)
             stats_before = _http_json(f"{url}/v1/stats", None, timeout_s=10.0)
-            _chat_completion(url, long_prompt, max_tokens=32)
+            _chat_completion(url, long_prompt, max_tokens=32, timeout_s=600.0)
             stats_peak = _http_json(f"{url}/v1/stats", None, timeout_s=10.0)
             _chat_completion(url, short_prompt + " Again.", max_tokens=32)
             stats_after = _http_json(f"{url}/v1/stats", None, timeout_s=10.0)

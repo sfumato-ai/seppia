@@ -164,6 +164,78 @@ std::size_t bf16_aligned_bytes(int64_t r, int64_t c) noexcept {
         detail::k_align_bytes);
 }
 
+bool tensor_is_all_zero(const SourceFile& src, std::string_view name) {
+    std::optional<weights::Storage> storage;
+    const std::byte* data = nullptr;
+    std::size_t bytes = 0;
+    if (src.gf) {
+        const gguf::TensorInfo& t = src.gf->require(name);
+        storage = t.storage;
+        data = t.data;
+        bytes = t.bytes;
+    } else {
+        const safetensors::TensorInfo& t = src.st->require(name);
+        storage = t.storage;
+        data = t.data;
+        bytes = t.bytes;
+    }
+    if (bytes == 0) return true;
+    if (data != nullptr && storage == weights::Storage::f32 && (bytes % sizeof(uint32_t)) == 0) {
+        const std::size_t count = bytes / sizeof(uint32_t);
+        for (std::size_t i = 0; i < count; ++i) {
+            uint32_t bits = 0;
+            std::memcpy(&bits, data + i * sizeof(uint32_t), sizeof(uint32_t));
+            if ((bits & 0x7FFFFFFFu) != 0u) return false;
+        }
+        return true;
+    }
+    if (data != nullptr &&
+        (storage == weights::Storage::f16 || storage == weights::Storage::bf16) &&
+        (bytes % sizeof(uint16_t)) == 0) {
+        const std::size_t count = bytes / sizeof(uint16_t);
+        for (std::size_t i = 0; i < count; ++i) {
+            uint16_t bits = 0;
+            std::memcpy(&bits, data + i * sizeof(uint16_t), sizeof(uint16_t));
+            if ((bits & 0x7FFFu) != 0u) return false;
+        }
+        return true;
+    }
+    for (float v : src.read_f32(name)) {
+        if (v != 0.0f || std::isnan(v)) return false;
+    }
+    return true;
+}
+
+bool is_zero_delta_entry(const SourceFile& src, const Entry& e) {
+    if (!e.dora_name.empty()) return false;
+    switch (e.kind) {
+        case AdapterKind::lora:
+            return tensor_is_all_zero(src, e.t0) || tensor_is_all_zero(src, e.t1) ||
+                   (!e.t2.empty() && tensor_is_all_zero(src, e.t2));
+        case AdapterKind::kron: {
+            const bool w1_zero = !e.t0.empty()
+                                     ? tensor_is_all_zero(src, e.t0)
+                                     : (tensor_is_all_zero(src, e.t2) ||
+                                        tensor_is_all_zero(src, e.t3));
+            if (w1_zero) return true;
+            return !e.t1.empty()
+                       ? tensor_is_all_zero(src, e.t1)
+                       : (tensor_is_all_zero(src, e.t4) || tensor_is_all_zero(src, e.t5) ||
+                          (!e.t6.empty() && tensor_is_all_zero(src, e.t6)));
+        }
+        case AdapterKind::loha: {
+            const bool b1_zero = tensor_is_all_zero(src, e.t0) || tensor_is_all_zero(src, e.t1) ||
+                                 (!e.t4.empty() && tensor_is_all_zero(src, e.t4));
+            if (!b1_zero) return false;
+            return tensor_is_all_zero(src, e.t2) || tensor_is_all_zero(src, e.t3) ||
+                   (!e.t5.empty() && tensor_is_all_zero(src, e.t5));
+        }
+        case AdapterKind::diff:
+            return tensor_is_all_zero(src, e.t0);
+    }
+    return false;
+}
+
 }  // namespace
 
 namespace detail {
@@ -378,6 +450,10 @@ Stack open(std::span<const File> files, std::span<const Linear> linears, KeyPoli
         }
         detail::ParsedAdapter parsed = detail::parse_adapter_file(file_idx, file, by_key, policy);
         for (auto& [target, entry] : parsed.entries) {
+            if (entry.dora_name.empty() && entry.scale != 0.0f &&
+                is_zero_delta_entry(parsed.source, entry)) {
+                entry.scale = 0.0f;
+            }
             stack.impl->by_target[target].push_back(std::move(entry));
         }
         for (auto& [target, bias] : parsed.bias_entries) {

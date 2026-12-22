@@ -3,6 +3,7 @@
 #include "core/check.h"
 #include "core/math.h"
 #include "core/perf.h"
+#include "models/common/spill_moe.h"
 
 #include <algorithm>
 #include <array>
@@ -258,11 +259,44 @@ int Loop::effective_prefill_chunk_tokens() const noexcept {
 }
 
 void Loop::fence_park_reads() noexcept {
+    if (!park_read_pending_) return;
+    park_read_active_mask_ = 0;
+    park_read_ckpt_mask_ = 0;
+    park_read_pending_ = false;
+    park_read_overflow_ = false;
     if (!ops_.fence_park_reads) return;
     try {
         ops_.fence_park_reads();
     } catch (...) {
     }
+}
+
+void Loop::record_park_read(std::optional<models::SlotRef> state_slot) noexcept {
+    park_read_pending_ = true;
+    if (!state_slot.has_value()) return;
+    if (state_slot->id < 0 || state_slot->id >= 64) {
+        park_read_overflow_ = true;
+        return;
+    }
+    const uint64_t bit = uint64_t{1} << static_cast<unsigned>(state_slot->id);
+    if (state_slot->kind == models::SlotKind::checkpoint) {
+        park_read_ckpt_mask_ |= bit;
+    } else {
+        park_read_active_mask_ |= bit;
+    }
+}
+
+void Loop::fence_park_slot(models::SlotRef dst_slot) noexcept {
+    if (!park_read_pending_) return;
+    const uint64_t mask = (dst_slot.kind == models::SlotKind::checkpoint)
+                              ? park_read_ckpt_mask_
+                              : park_read_active_mask_;
+    const bool overlaps = park_read_overflow_ ||
+                          ((dst_slot.id < 0 || dst_slot.id >= 64)
+                               ? (mask != 0)
+                               : ((mask & (uint64_t{1} << static_cast<unsigned>(dst_slot.id))) !=
+                                  0));
+    if (overlaps) fence_park_reads();
 }
 
 int Loop::sync_shrink_kv_pages(int desired_pages, bool park_before_evict, uint64_t protected_id) {
@@ -359,7 +393,7 @@ void Loop::maybe_reclaim_idle_vmm(bool force_now) {
 
 void Loop::reset_slot_and_drafter(int32_t slot_id) noexcept {
     if (slot_id < 0) return;
-    fence_park_reads();
+    fence_park_slot(models::SlotRef{slot_id, models::SlotKind::active});
     try {
         runtime_.reset_slot(slot_id);
     } catch (...) {
@@ -967,11 +1001,11 @@ bool Loop::admit_one(std::shared_ptr<Request> req) {
             if (kv_pool_.stats().evictions != ev_before_fallback) fence_park_reads();
             start_pos = 0;
             reuse = ReuseMode::none;
-            fence_park_reads();
+            fence_park_slot(models::SlotRef{slot_id, models::SlotKind::active});
             runtime_.reset_slot(slot_id);
         }
     } else if (match.checkpoint_slot >= 0) {
-        fence_park_reads();
+        fence_park_slot(models::SlotRef{slot_id, models::SlotKind::active});
         runtime_.copy_slot(models::SlotRef{slot_id, models::SlotKind::active},
                            models::SlotRef{match.checkpoint_slot, models::SlotKind::checkpoint});
         if (!match.checkpoint_tail_pages.empty()) {
@@ -982,7 +1016,7 @@ bool Loop::admit_one(std::shared_ptr<Request> req) {
                 match.checkpoint_tail_pages);
         }
     } else if (start_pos == 0) {
-        fence_park_reads();
+        fence_park_slot(models::SlotRef{slot_id, models::SlotKind::active});
         runtime_.reset_slot(slot_id);
     }
 
@@ -1090,6 +1124,7 @@ Loop::SplitPlan Loop::plan_prefill_split(const ActiveReq& active_req,
         active_req.req->max_new_tokens > 0 &&
         batch_spec_.branch_mode == models::BranchMode::checkpointed &&
         batch_spec_.checkpoint_slots >= 2) {
+        const SpillStats spill = runtime_.spill_stats();
         const int align = std::max(page_tokens, kv_pool_.config().min_prefix_align_tokens);
         int low_stride = math::align_up(k_mid_prefill_min_stride, align);
         if (aligned_end >= low_stride * 2) {
@@ -1110,6 +1145,15 @@ Loop::SplitPlan Loop::plan_prefill_split(const ActiveReq& active_req,
                     high_stride <<= 1;
                 }
             }
+            if (spill.is_active) {
+                const int spill_stride =
+                    (spill.off_gpu_expert_bytes > 0)
+                        ? models::compute_spilled_prefill_split_tokens(spill.off_gpu_expert_bytes,
+                                                                       spill.measured_pcie_gbps)
+                        : 32768;
+                high_stride = std::max(high_stride, math::align_up(spill_stride, align));
+                low_stride = high_stride;
+            }
             const bool use_low =
                 (low_stride == high_stride) || (active_req.prefill_pos < pivot);
             const int local_stride = use_low ? low_stride : high_stride;
@@ -1117,7 +1161,8 @@ Loop::SplitPlan Loop::plan_prefill_split(const ActiveReq& active_req,
                 use_low
                     ? ((active_req.prefill_pos / low_stride) + 1) * low_stride
                     : pivot + (((active_req.prefill_pos - pivot) / high_stride) + 1) * high_stride;
-            const int tail_margin = std::max(page_tokens * 2, local_stride / 4);
+            const int tail_margin = std::max(
+                page_tokens * 2, spill.is_active ? (local_stride / 4) * 3 : local_stride / 4);
             const int end_next = active_req.prefill_pos + std::min(chunk, remaining_tokens);
             const bool near_saved = active_req.highest_saved_split > 0 &&
                                     (next_ladder - active_req.highest_saved_split) <= local_stride / 4;
@@ -1243,7 +1288,7 @@ void Loop::finish_prefill_slot(ActiveReq& active_req, const SplitPlan& split,
                     park_evicted_checkpoint(*ck.evicted);
                 }
             }
-            fence_park_reads();
+            fence_park_slot(models::SlotRef{ck.checkpoint_slot, models::SlotKind::checkpoint});
             runtime_.copy_slot(models::SlotRef{ck.checkpoint_slot, models::SlotKind::checkpoint},
                                models::SlotRef{active_req.slot_id, models::SlotKind::active});
             if (!ck.tail_dst_pages.empty()) {

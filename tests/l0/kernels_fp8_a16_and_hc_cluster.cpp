@@ -107,6 +107,39 @@ bool test_store_bf16_and_f32(const GpuContext& ctx, Rng& rng, DeviceArray<uint8_
         }
     }
 
+    {
+        constexpr int k_rows = 8192;
+        constexpr int k_cols = 2048;
+        const DenseMat w = make_dense(rng, k_rows, k_cols, weights::DenseFormat::fp8, 0.04);
+        for (int m : {1, 8, 20}) {
+            const auto x = randn_bf16(rng, sz(m, k_cols), 1.0);
+            DeviceArray<uint16_t> dx(to_bf16(x));
+            DeviceArray<uint16_t> dy_bf(sz(m, k_rows));
+            DeviceArray<float> dy_f32(sz(m, k_rows));
+            dy_f32.poison_nan(ctx.stream.get());
+            const auto ws = make_ws(ws_buf, k_rows, k_cols, m, ctx.facts);
+
+            SEPPIA_TEST_CHECK(dense::supports_fp8_a16(w.desc(), m));
+            dense::fp8_a16_bf16(dx.get(), m, w.desc(), dy_bf.get(), k_rows, ws, ctx.facts,
+                                ctx.paths, ctx.stream.get());
+            dense::fp8_a16_f32(dx.get(), m, w.desc(), dy_f32.get(), k_rows, false, 0.0f, ws,
+                               ctx.facts, ctx.paths, ctx.stream.get());
+            ctx.sync();
+
+            const auto ref = dense_ref(w, x, m);
+            const auto got_f32 = dy_f32.download();
+            const auto got_bf = bf16_download(dy_bf);
+            double f32_norm = 0.0;
+            for (float v : got_f32) f32_norm += static_cast<double>(v) * static_cast<double>(v);
+            SEPPIA_TEST_CHECK(std::isfinite(f32_norm) && f32_norm > 1.0);
+            char label[96];
+            std::snprintf(label, sizeof(label), "fp8_a16_bf16 split0 M=%d [%d,%d]", m, k_rows, k_cols);
+            ok &= check_rel_l2(label, got_bf, ref);
+            std::snprintf(label, sizeof(label), "fp8_a16_f32  split0 M=%d [%d,%d]", m, k_rows, k_cols);
+            ok &= check_rel_l2(label, got_f32, ref, 1e-3);
+        }
+    }
+
     // Gather row_map + softcap + cols % 256 != 0 SIMT fallback check.
     {
         const int m = 8, src_rows = 300, mapped = 195, cols = 384;

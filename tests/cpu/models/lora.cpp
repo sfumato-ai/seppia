@@ -449,6 +449,85 @@ void test_verify_all_applied() {
     lora::verify_all_applied(st, lora::Apply::fold, applied, "qwen35 load");
 }
 
+void test_zero_delta_lora_noop() {
+    test::TempDir tmp("seppia_lora_zero_delta");
+    const std::filesystem::path p = tmp.child("zero_delta.safetensors");
+
+    const auto nz_a_f32 = to_bytes(std::vector<float>(static_cast<std::size_t>(2 * 8), 0.25f));
+    const auto nz_b_f32 = to_bytes(std::vector<float>(static_cast<std::size_t>(4 * 2), 0.5f));
+    const auto zero_b_neg_f32 =
+        to_bytes(std::vector<float>(static_cast<std::size_t>(4 * 2), -0.0f));
+    const auto zero_a_pos_bf16 =
+        to_bf16_bytes(std::vector<float>(static_cast<std::size_t>(2 * 8), 0.0f));
+    const auto zero_b_neg_bf16 =
+        to_bf16_bytes(std::vector<float>(static_cast<std::size_t>(4 * 2), -0.0f));
+    const auto zero_diff_f16 = [&] {
+        std::vector<uint16_t> raw(static_cast<std::size_t>(4 * 8), uint16_t{0x8000u});
+        std::vector<std::byte> out(raw.size() * sizeof(uint16_t));
+        std::memcpy(out.data(), raw.data(), out.size());
+        return out;
+    }();
+    const auto dora_scale = to_bytes(std::vector<float>(4, 1.25f));
+
+    const std::vector<safetensors::WriteTensor> tensors = {
+        {"layers.0.self_attn.q_proj.lora_A.weight", weights::Storage::f32, {2, 8}, nz_a_f32},
+        {"layers.0.self_attn.q_proj.lora_B.weight", weights::Storage::f32, {4, 2}, zero_b_neg_f32},
+        {"layers.0.self_attn.k_proj.lora_A.weight", weights::Storage::bf16, {2, 8}, zero_a_pos_bf16},
+        {"layers.0.self_attn.k_proj.lora_B.weight", weights::Storage::f32, {4, 2}, nz_b_f32},
+        {"layers.0.self_attn.v_proj.diff", weights::Storage::f16, {4, 8}, zero_diff_f16},
+        {"layers.0.self_attn.o_proj.lora_A.weight", weights::Storage::f32, {2, 8}, nz_a_f32},
+        {"layers.0.self_attn.o_proj.lora_B.weight", weights::Storage::bf16, {4, 2}, zero_b_neg_bf16},
+        {"layers.0.self_attn.o_proj.dora_scale", weights::Storage::f32, {4}, dora_scale},
+        {"layers.1.self_attn.q_proj.lora_A.weight", weights::Storage::f32, {2, 8}, nz_a_f32},
+        {"layers.1.self_attn.q_proj.lora_B.weight", weights::Storage::f32, {4, 2}, nz_b_f32},
+        {"layers.1.self_attn.k_proj.lora_A.weight", weights::Storage::f32, {2, 8}, nz_a_f32},
+        {"layers.1.self_attn.k_proj.lora_B.weight", weights::Storage::f32, {4, 2}, zero_b_neg_f32},
+    };
+    safetensors::write_file(p, tensors, {{"alpha", "2"}});
+
+    const lora::Linear linears[] = {
+        {"layers.0.self_attn.q_proj.weight", 4, 8},
+        {"layers.0.self_attn.k_proj.weight", 4, 8},
+        {"layers.0.self_attn.v_proj.weight", 4, 8},
+        {"layers.0.self_attn.o_proj.weight", 4, 8},
+        {"layers.1.self_attn.qkv_proj.weight", 8, 8},
+    };
+    lora::KeyPolicy policy{};
+    policy.alias = [](const void*, std::string_view raw_key) -> std::optional<lora::Alias> {
+        if (raw_key == "layers.1.self_attn.q_proj") {
+            return lora::Alias{"layers.1.self_attn.qkv_proj.weight", 0, false};
+        }
+        if (raw_key == "layers.1.self_attn.k_proj") {
+            return lora::Alias{"layers.1.self_attn.qkv_proj.weight", 4, false};
+        }
+        return std::nullopt;
+    };
+
+    const lora::File files[] = {{p, 1.0f, lora::Apply::fold}};
+    const lora::Stack st = lora::open(files, linears, policy);
+
+    SEPPIA_TEST_CHECK(!lora::has_entries(st, lora::Apply::fold, "layers.0.self_attn.q_proj.weight"));
+    SEPPIA_TEST_CHECK(!lora::has_entries(st, lora::Apply::fold, "layers.0.self_attn.k_proj.weight"));
+    SEPPIA_TEST_CHECK(!lora::has_entries(st, lora::Apply::fold, "layers.0.self_attn.v_proj.weight"));
+    SEPPIA_TEST_EQ(lora::factor_bytes(st, lora::Apply::fold, "layers.0.self_attn.q_proj.weight"),
+                   std::size_t{0});
+    SEPPIA_TEST_CHECK(lora::has_entries(st, lora::Apply::fold, "layers.0.self_attn.o_proj.weight"));
+    SEPPIA_TEST_CHECK(lora::has_entries(st, lora::Apply::fold, "layers.1.self_attn.qkv_proj.weight"));
+
+    const lora::HostFactors qkv_hf =
+        lora::read_host(st, lora::Apply::fold, "layers.1.self_attn.qkv_proj.weight");
+    SEPPIA_TEST_EQ(qkv_hf.items.size(), std::size_t{1});
+    SEPPIA_TEST_EQ(qkv_hf.items[0].row_offset, 0);
+
+    const auto targets = lora::matched_targets(st, lora::Apply::fold);
+    SEPPIA_TEST_EQ(targets.size(), std::size_t{2});
+    std::unordered_set<std::string> applied = {
+        "layers.0.self_attn.o_proj.weight",
+        "layers.1.self_attn.qkv_proj.weight",
+    };
+    lora::verify_all_applied(st, lora::Apply::fold, applied, "zero_delta_noop");
+}
+
 }  // namespace
 
 int main() {
@@ -461,5 +540,6 @@ int main() {
         test_metadata_alpha_fallback_and_precedence();
         test_invalid_metadata_alpha_rejected();
         test_verify_all_applied();
+        test_zero_delta_lora_noop();
     });
 }

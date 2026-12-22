@@ -372,10 +372,16 @@ class FakeBatchRuntime final : public models::ModelRuntime {
     }
 
     bool supports_logprobs() const noexcept override { return supports_logprobs_override; }
+    bool supports_sliced_vision() const noexcept override {
+        return supports_sliced_vision_override;
+    }
+    SpillStats spill_stats() const noexcept override { return spill_stats_override; }
     bool supports_paged_solo_spec() const noexcept override {
         return supports_paged_solo_spec_override;
     }
     bool has_vision_override = false;
+    bool supports_sliced_vision_override = true;
+    SpillStats spill_stats_override{};
     bool allow_solo_logits_override = true;
     bool supports_paged_solo_spec_override = false;
     int solo_spec_calls = 0;
@@ -1506,7 +1512,7 @@ void test_loop_host_ram_demotion_and_no_periodic_thrash() {
     SEPPIA_TEST_CHECK(restored_stats.reuse == ReuseMode::parked);
     SEPPIA_TEST_EQ(restored_stats.reused_tokens, 8992);
     SEPPIA_TEST_EQ(restore_calls, 1);
-    SEPPIA_TEST_EQ(park_calls, 3);
+    SEPPIA_TEST_EQ(park_calls, 2);
 
     (void)loop.force_park_to_disk();
     SEPPIA_TEST_EQ(park_calls, 3);
@@ -6301,6 +6307,395 @@ void test_tier_evict_and_replace_detaches_kv_pool() {
     }
 }
 
+void test_plan_pool_reserves_ckpt2_before_greedy_slots() {
+    constexpr std::size_t k_mib = std::size_t{1} << 20;
+    models::BatchSpec spec{};
+    spec.branch_mode = models::BranchMode::checkpointed;
+    spec.page_tokens = 16;
+    spec.min_prefix_align_tokens = 16;
+    spec.max_slots = 32;
+    spec.recommended_max_slots = 32;
+    spec.max_kv_pages = 4096;
+    spec.mapped_kv_pages = 128;
+    spec.checkpoint_slots = 8;
+    spec.kv_page_bytes = 256 * 1024;
+    spec.checkpoint_bytes = 128 * k_mib;
+    spec.slot_state_bytes = 128 * k_mib;
+    spec.max_spec_verify_rows = 32;
+    spec.spec_verify_row_bytes = 16 * k_mib;
+    spec.max_neural_spec_slots = 8;
+    spec.max_suffix_spec_slots = 8;
+
+    plan::PoolPlanInput in{};
+    in.spec = spec;
+    in.requested_max_batch_slots = 0;
+    in.target_ctx_tokens = 65536;
+    in.vram_reserve_bytes = 512 * k_mib;
+    in.kv_grow = true;
+    in.kv_initial_mapped_pages = 128;
+    in.use_multi_slot_spec = true;
+    in.draft_caps.max_neural_slots = 8;
+    in.draft_caps.max_suffix_slots = 8;
+    in.draft_caps.neural_slot_bytes = 8 * k_mib;
+    in.free_vram_bytes = 3700 * k_mib;
+
+    const plan::PoolPlanResult res = plan::pool(in);
+    SEPPIA_TEST_CHECK(res.pool.checkpoint_slots >= 2);
+    SEPPIA_TEST_CHECK(res.pool.max_slots >= 8);
+}
+
+void test_loop_turn2_no_redundant_idle_ckpt_park_or_cross_slot_fence() {
+    models::BatchSpec spec{};
+    spec.branch_mode = models::BranchMode::checkpointed;
+    spec.page_tokens = 16;
+    spec.min_prefix_align_tokens = 16;
+    spec.max_slots = 4;
+    spec.recommended_max_slots = 4;
+    spec.max_kv_pages = 512;
+    spec.mapped_kv_pages = 512;
+    spec.checkpoint_slots = 2;
+
+    FakeBatchRuntime runtime(spec, 4096);
+    runtime.init_batch_pool({4, 512, 512, 2, 0});
+
+    SlabAndDiskStore store(std::size_t{4} << 20, nullptr);
+    std::atomic<int> park_calls{0};
+    std::atomic<int> fence_calls{0};
+
+    engine::LoopHostOps ops{};
+    ops.fence_park_reads = [&] { fence_calls.fetch_add(1, std::memory_order_relaxed); };
+    ops.park_pages = [&](const tier::Entry& entry, std::span<const int32_t> pids,
+                         std::optional<models::SlotRef>, uint64_t prot, uint64_t& out_id) -> bool {
+        park_calls.fetch_add(1, std::memory_order_relaxed);
+        std::vector<std::byte> blob(pids.size() * sizeof(uint32_t), std::byte{1});
+        const auto id = store.park_bytes(entry, blob, prot);
+        if (!id.has_value()) return false;
+        out_id = *id;
+        return true;
+    };
+    ops.restore_pages = [&](uint64_t id, std::span<const int32_t> pids,
+                            std::optional<models::SlotRef>) -> bool {
+        std::vector<std::byte> blob(pids.size() * sizeof(uint32_t));
+        return store.restore_bytes(id, blob);
+    };
+
+    engine::LoopConfig cfg{
+        .prefill_chunk_tokens = 256,
+        .min_park_tokens = 64,
+        .idle_vmm_reclaim_ms = 0,
+    };
+    engine::Loop loop(runtime, nullptr, &store, cfg, std::move(ops));
+    const auto sink = [](std::span<const int32_t>) { return true; };
+
+    auto make_seq = [](int32_t base, int count) {
+        std::vector<int32_t> out(static_cast<std::size_t>(count));
+        for (int i = 0; i < count; ++i) out[static_cast<std::size_t>(i)] = base + i;
+        return out;
+    };
+
+    const std::vector<int32_t> p1 = make_seq(1000, 134);
+    (void)loop.generate(Prompt{.ids = p1}, 5, Sampling{}, {}, sink);
+    SEPPIA_TEST_EQ(park_calls.load(std::memory_order_acquire), 0);
+
+    std::vector<int32_t> p2(p1.begin(), p1.begin() + 128);
+    const std::vector<int32_t> tail2 = make_seq(2000, 65);
+    p2.insert(p2.end(), tail2.begin(), tail2.end());
+    const GenerateStats t2 = loop.generate(Prompt{.ids = p2}, 5, Sampling{}, {}, sink);
+    SEPPIA_TEST_EQ(t2.reuse, ReuseMode::checkpoint);
+    SEPPIA_TEST_EQ(park_calls.load(std::memory_order_acquire), 0);
+    SEPPIA_TEST_EQ(fence_calls.load(std::memory_order_acquire), 0);
+
+    const std::vector<int32_t> p3 = make_seq(5000, 141);
+    (void)loop.generate(Prompt{.ids = p3}, 5, Sampling{}, {}, sink);
+    SEPPIA_TEST_EQ(park_calls.load(std::memory_order_acquire), 1);
+
+    const int fences_after_evict = fence_calls.load(std::memory_order_acquire);
+    const std::vector<int32_t> p4(p2.begin(), p2.begin() + 192);
+    std::vector<int32_t> p4_full = p4;
+    p4_full.push_back(9999);
+    const GenerateStats t4 = loop.generate(Prompt{.ids = p4_full}, 3, Sampling{}, {}, sink);
+    SEPPIA_TEST_EQ(t4.reuse, ReuseMode::checkpoint);
+    SEPPIA_TEST_EQ(fence_calls.load(std::memory_order_acquire), fences_after_evict);
+    loop.kv_pool().verify_invariants();
+}
+
+void test_spilled_prefill_ladder_cartesian_matrix() {
+    constexpr std::size_t k_gib = std::size_t{1} << 30;
+    const auto sink = [](std::span<const int32_t>) { return true; };
+
+    struct PrefillTrace {
+        std::vector<int> starts;
+        std::vector<int> lengths;
+        std::vector<int> saved_splits;
+        int calls = 0;
+    };
+
+    auto run_trace = [&](FakeBatchRuntime& runtime, engine::Loop& loop, const Prompt& prompt,
+                         int max_new_tokens, int page_tokens) -> PrefillTrace {
+        PrefillTrace tr{};
+        int last_end = 0;
+        runtime.on_prefill = [&](const models::PrefillRequest& req) {
+            ++tr.calls;
+            tr.starts.push_back(req.start_pos);
+            tr.lengths.push_back(static_cast<int>(req.tokens.size()));
+            last_end = req.start_pos + static_cast<int>(req.tokens.size());
+        };
+        runtime.on_copy_slot = [&](models::SlotRef dst, models::SlotRef src) {
+            if (dst.kind == models::SlotKind::checkpoint && src.kind == models::SlotKind::active) {
+                tr.saved_splits.push_back(last_end);
+            }
+        };
+        (void)loop.generate(prompt, max_new_tokens, Sampling{}, {}, sink);
+        runtime.on_prefill = nullptr;
+        runtime.on_copy_slot = nullptr;
+
+        const int n = static_cast<int>(prompt.ids.size());
+        int cursor = 0;
+        for (std::size_t i = 0; i < tr.starts.size(); ++i) {
+            SEPPIA_TEST_EQ(tr.starts[i], cursor);
+            SEPPIA_TEST_CHECK(tr.lengths[i] > 0);
+            cursor += tr.lengths[i];
+        }
+        SEPPIA_TEST_EQ(cursor, n);
+
+        const int min_ckpt = (max_new_tokens == 0) ? page_tokens : std::max(page_tokens, 64);
+        const int full_aligned = (n / page_tokens) * page_tokens;
+        const int replay_aligned = (std::max(0, n - 1) / page_tokens) * page_tokens;
+        const int aligned_end =
+            (max_new_tokens > 0 && replay_aligned >= min_ckpt) ? replay_aligned : full_aligned;
+        for (int sp : tr.saved_splits) {
+            SEPPIA_TEST_EQ(sp % page_tokens, 0);
+            SEPPIA_TEST_CHECK(sp > 0 && sp <= aligned_end);
+        }
+        loop.clear_caches(tier::TierMask::all);
+        return tr;
+    };
+
+    std::vector<int32_t> master_prompt(524288);
+    int32_t prompt_salt = 1;
+    auto prompt_view = [&](int len) -> Prompt {
+        ++prompt_salt;
+        master_prompt[0] = 100000 + prompt_salt;
+        return Prompt{.ids = std::span<const int32_t>(master_prompt.data(),
+                                                      static_cast<std::size_t>(len))};
+    };
+    for (std::size_t i = 0; i < master_prompt.size(); ++i) {
+        master_prompt[i] = static_cast<int32_t>(100 + (i % 7919u));
+    }
+
+    auto make_spill = [](bool active, std::size_t off_gpu, double pcie) noexcept -> SpillStats {
+        SpillStats s{};
+        s.is_active = active;
+        s.off_gpu_expert_bytes = off_gpu;
+        s.measured_pcie_gbps = pcie;
+        return s;
+    };
+    const std::array<SpillStats, 13> regimes = {{
+        make_spill(false, 0, 0.0),
+        make_spill(true, 0, 0.0),
+        make_spill(true, 1u * k_gib, 25.0),
+        make_spill(true, 20u * k_gib, 25.0),
+        make_spill(true, 41u * k_gib, 14.0),
+        make_spill(true, 41u * k_gib, 12.0),
+        make_spill(true, 41u * k_gib, 50.0),
+        make_spill(true, 20u * k_gib, 0.0),
+        make_spill(true, 20u * k_gib, -1.0),
+        make_spill(true, 20u * k_gib, std::numeric_limits<double>::quiet_NaN()),
+        make_spill(true, 20u * k_gib, std::numeric_limits<double>::infinity()),
+        make_spill(true, 20u * k_gib, 1e9),
+        make_spill(true, std::numeric_limits<std::size_t>::max() / 2u, 12.0),
+    }};
+
+    {
+        models::BatchSpec spec{};
+        spec.branch_mode = models::BranchMode::checkpointed;
+        spec.page_tokens = 16;
+        spec.min_prefix_align_tokens = 16;
+        spec.max_slots = 2;
+        spec.recommended_max_slots = 2;
+        spec.max_kv_pages = 36864;
+        spec.mapped_kv_pages = 36864;
+        spec.checkpoint_slots = 4;
+
+        FakeBatchRuntime runtime(spec, 589824);
+        runtime.init_batch_pool({2, 36864, 36864, 4, 0});
+        engine::LoopConfig cfg{};
+        cfg.prefill_chunk_tokens = 65536;
+        engine::Loop loop(runtime, nullptr, nullptr, cfg);
+
+        runtime.spill_stats_override = regimes[0];
+        const PrefillTrace res_24k = run_trace(runtime, loop, prompt_view(24000), 2, 16);
+        SEPPIA_TEST_CHECK(res_24k.saved_splits.size() >= std::size_t{2});
+
+        runtime.spill_stats_override = regimes[1];
+        const PrefillTrace sp_24k = run_trace(runtime, loop, prompt_view(24000), 2, 16);
+        SEPPIA_TEST_EQ(sp_24k.starts.size(), std::size_t{2});
+        SEPPIA_TEST_EQ(sp_24k.starts[0], 0);
+        SEPPIA_TEST_EQ(sp_24k.starts[1], 23984);
+
+        const PrefillTrace sp_40k = run_trace(runtime, loop, prompt_view(40000), 2, 16);
+        SEPPIA_TEST_EQ(sp_40k.starts.size(), std::size_t{2});
+        SEPPIA_TEST_EQ(sp_40k.starts[0], 0);
+        SEPPIA_TEST_EQ(sp_40k.starts[1], 39984);
+
+        const PrefillTrace sp_60k = run_trace(runtime, loop, prompt_view(60000), 2, 16);
+        SEPPIA_TEST_EQ(sp_60k.starts.size(), std::size_t{3});
+        SEPPIA_TEST_EQ(sp_60k.starts[0], 0);
+        SEPPIA_TEST_EQ(sp_60k.starts[1], 32768);
+        SEPPIA_TEST_EQ(sp_60k.starts[2], 59984);
+
+        runtime.spill_stats_override = regimes[2];
+        const PrefillTrace tiny_60k = run_trace(runtime, loop, prompt_view(60000), 2, 16);
+        SEPPIA_TEST_CHECK(std::find(tiny_60k.saved_splits.begin(), tiny_60k.saved_splits.end(),
+                                    16384) != tiny_60k.saved_splits.end());
+
+        runtime.spill_stats_override = regimes[3];
+        const PrefillTrace med_60k = run_trace(runtime, loop, prompt_view(60000), 2, 16);
+        SEPPIA_TEST_EQ(med_60k.starts.size(), std::size_t{3});
+        SEPPIA_TEST_EQ(med_60k.starts[1], 32768);
+
+        runtime.spill_stats_override = regimes[4];
+        const PrefillTrace heavy_60k = run_trace(runtime, loop, prompt_view(60000), 2, 16);
+        SEPPIA_TEST_EQ(heavy_60k.starts.size(), std::size_t{2});
+        SEPPIA_TEST_EQ(heavy_60k.starts[1], 59984);
+        const PrefillTrace heavy_128k = run_trace(runtime, loop, prompt_view(131072), 2, 16);
+        SEPPIA_TEST_CHECK(std::find(heavy_128k.saved_splits.begin(), heavy_128k.saved_splits.end(),
+                                    65536) != heavy_128k.saved_splits.end());
+
+        constexpr std::array<int, 15> k_lengths = {128,   4096,  8192,  15360,  16384,
+                                                   24576, 32768, 40960, 57344,  61440,
+                                                   65536, 98304, 131072, 262144, 524288};
+        for (int len : k_lengths) {
+            runtime.spill_stats_override = regimes[0];
+            const PrefillTrace base = run_trace(runtime, loop, prompt_view(len), 2, 16);
+            for (std::size_t ri = 1; ri < regimes.size(); ++ri) {
+                runtime.spill_stats_override = regimes[ri];
+                const PrefillTrace cur = run_trace(runtime, loop, prompt_view(len), 2, 16);
+                SEPPIA_TEST_CHECK(cur.calls <= base.calls);
+            }
+        }
+    }
+
+    {
+        struct AxisRow {
+            models::BranchMode mode;
+            int ckpt_slots;
+            int page_tokens;
+            int align;
+            int chunk;
+            int max_new_tokens;
+        };
+        constexpr std::array<AxisRow, 14> k_axes = {{
+            {models::BranchMode::checkpointed, 0, 16, 16, 16384, 2},
+            {models::BranchMode::checkpointed, 1, 16, 16, 16384, 2},
+            {models::BranchMode::checkpointed, 2, 16, 16, 2048, 2},
+            {models::BranchMode::checkpointed, 2, 16, 16, 8192, 2},
+            {models::BranchMode::checkpointed, 4, 16, 16, 16384, 2},
+            {models::BranchMode::checkpointed, 4, 16, 16, 65536, 0},
+            {models::BranchMode::checkpointed, 8, 16, 16, 16384, 2},
+            {models::BranchMode::checkpointed, 4, 64, 64, 16384, 2},
+            {models::BranchMode::checkpointed, 4, 64, 256, 16384, 2},
+            {models::BranchMode::checkpointed, 4, 128, 128, 16384, 2},
+            {models::BranchMode::checkpointed, 4, 128, 256, 65536, 2},
+            {models::BranchMode::any_page, 0, 16, 16, 16384, 2},
+            {models::BranchMode::any_page, 4, 16, 16, 16384, 2},
+            {models::BranchMode::any_page, 4, 64, 64, 8192, 0},
+        }};
+        constexpr std::array<int, 4> k_axis_lens = {15360, 24576, 40960, 65536};
+        for (const AxisRow& ax : k_axes) {
+            const int pages = (131072 / ax.page_tokens) + 64;
+            models::BatchSpec spec{};
+            spec.branch_mode = ax.mode;
+            spec.page_tokens = ax.page_tokens;
+            spec.min_prefix_align_tokens = ax.align;
+            spec.max_slots = 2;
+            spec.recommended_max_slots = 2;
+            spec.max_kv_pages = pages;
+            spec.mapped_kv_pages = pages;
+            spec.checkpoint_slots = ax.ckpt_slots;
+
+            FakeBatchRuntime runtime(spec, 131072);
+            runtime.init_batch_pool({2, pages, pages, ax.ckpt_slots, 0});
+            engine::LoopConfig cfg{};
+            cfg.prefill_chunk_tokens = ax.chunk;
+            engine::Loop loop(runtime, nullptr, nullptr, cfg);
+
+            for (int len : k_axis_lens) {
+                runtime.spill_stats_override = regimes[0];
+                const PrefillTrace base =
+                    run_trace(runtime, loop, prompt_view(len), ax.max_new_tokens, ax.page_tokens);
+                for (std::size_t ri : {std::size_t{1}, std::size_t{3}, std::size_t{4}}) {
+                    runtime.spill_stats_override = regimes[ri];
+                    const PrefillTrace sp = run_trace(runtime, loop, prompt_view(len),
+                                                      ax.max_new_tokens, ax.page_tokens);
+                    SEPPIA_TEST_CHECK(sp.calls <= base.calls);
+                    if (ax.mode == models::BranchMode::any_page || ax.ckpt_slots < 2 ||
+                        ax.max_new_tokens == 0) {
+                        SEPPIA_TEST_CHECK(sp.saved_splits == base.saved_splits);
+                    }
+                }
+            }
+        }
+    }
+
+    {
+        models::BatchSpec spec{};
+        spec.branch_mode = models::BranchMode::checkpointed;
+        spec.page_tokens = 16;
+        spec.min_prefix_align_tokens = 16;
+        spec.max_slots = 2;
+        spec.recommended_max_slots = 2;
+        spec.max_kv_pages = 8192;
+        spec.mapped_kv_pages = 8192;
+        spec.checkpoint_slots = 4;
+
+        FakeBatchRuntime runtime(spec, 131072);
+        runtime.has_vision_override = true;
+        runtime.init_batch_pool({2, 8192, 8192, 4, 0});
+        engine::LoopConfig cfg{};
+        cfg.prefill_chunk_tokens = 65536;
+        engine::Loop loop(runtime, nullptr, nullptr, cfg);
+        runtime.spill_stats_override = regimes[1];
+
+        Prompt p_exp = prompt_view(60000);
+        p_exp.checkpoint_splits = {12000, 12005, 30000, 999999};
+        p_exp.checkpoint_split_count = 4;
+        const PrefillTrace tr_exp = run_trace(runtime, loop, p_exp, 2, 16);
+        SEPPIA_TEST_CHECK(std::find(tr_exp.saved_splits.begin(), tr_exp.saved_splits.end(),
+                                    12000) != tr_exp.saved_splits.end());
+        SEPPIA_TEST_CHECK(std::find(tr_exp.saved_splits.begin(), tr_exp.saved_splits.end(),
+                                    30000) != tr_exp.saved_splits.end());
+        SEPPIA_TEST_CHECK(std::find(tr_exp.saved_splits.begin(), tr_exp.saved_splits.end(),
+                                    32768) == tr_exp.saved_splits.end());
+
+        auto rgb = std::make_shared<const std::vector<uint8_t>>(std::size_t{256} * 256 * 3, 127);
+        const std::array<PromptImage, 1> vis_imgs = {
+            PromptImage{.token_pos = 32750, .height_px = 256, .width_px = 256, .rgb = rgb}};
+        const Prompt p_vis_base = prompt_view(60000);
+        std::vector<int32_t> vis_ids(p_vis_base.ids.begin(), p_vis_base.ids.end());
+        const int vis_toks = runtime.vision_grid().tokens(256, 256);
+        for (int k = 0; k < vis_toks; ++k) {
+            vis_ids[static_cast<std::size_t>(32750 + k)] = -1;
+        }
+        Prompt p_vis{};
+        p_vis.ids = vis_ids;
+        p_vis.images = vis_imgs;
+        p_vis.checkpoint_splits = {32768, 0, 0, 0};
+        p_vis.checkpoint_split_count = 1;
+
+        runtime.supports_sliced_vision_override = false;
+        const PrefillTrace tr_no_slice = run_trace(runtime, loop, p_vis, 2, 16);
+        SEPPIA_TEST_CHECK(std::find(tr_no_slice.saved_splits.begin(),
+                                    tr_no_slice.saved_splits.end(),
+                                    32768) == tr_no_slice.saved_splits.end());
+
+        runtime.supports_sliced_vision_override = true;
+        const PrefillTrace tr_slice = run_trace(runtime, loop, p_vis, 2, 16);
+        SEPPIA_TEST_CHECK(std::find(tr_slice.saved_splits.begin(), tr_slice.saved_splits.end(),
+                                    32768) != tr_slice.saved_splits.end());
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -6350,5 +6745,8 @@ int main() {
         test_checkpoint_idle_park_and_supersede_matrix();
         test_idle_reclaim_zero_disabled_and_partial_park_abort();
         test_tier_evict_and_replace_detaches_kv_pool();
+        test_plan_pool_reserves_ckpt2_before_greedy_slots();
+        test_loop_turn2_no_redundant_idle_ckpt_park_or_cross_slot_fence();
+        test_spilled_prefill_ladder_cartesian_matrix();
     });
 }

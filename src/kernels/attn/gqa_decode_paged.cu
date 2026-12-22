@@ -445,13 +445,7 @@ gqa_decode_paged_tc_kernel(GqaDecodePaged args, int splits, float scale_log2e, f
     const int sp = static_cast<int>(blockIdx.z);
 
     if (tid == 0) {
-        int b = -1;
-        if (!args.read_only_verify && args.max_rows == args.bucket_slots &&
-            row_idx < args.bucket_slots) {
-            b = row_idx;
-        } else {
-            b = find_slot_for_row(args.slots_dev, args.bucket_slots, row_idx);
-        }
+        const int b = find_slot_for_row(args.slots_dev, args.bucket_slots, row_idx);
         if (b >= 0) {
             const SlotInput s = args.slots_dev[b];
             const int dt_i = row_idx - s.offset_rows;

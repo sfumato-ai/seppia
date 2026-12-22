@@ -350,23 +350,26 @@ void test_inkling2_lora_mappings() {
         std::ofstream cfg(dir / "adapter_config.json", std::ios::binary);
         cfg << R"({"r": 4, "lora_alpha": 4, "use_rslora": false})";
     }
-    const std::vector<std::byte> a_h(static_cast<std::size_t>(4) * i2::k_hidden * 2u, std::byte{0});
-    const std::vector<std::byte> b_q(static_cast<std::size_t>(i2::k_q_heads * i2::k_head_dim) * 4u * 2u,
-                                     std::byte{0});
-    const std::vector<std::byte> b_k(static_cast<std::size_t>(i2::k_kv_dim) * 4u * 2u, std::byte{0});
-    const std::vector<std::byte> a_o(static_cast<std::size_t>(4) * (i2::k_q_heads * i2::k_head_dim) * 2u,
-                                     std::byte{0});
-    const std::vector<std::byte> b_o(static_cast<std::size_t>(i2::k_hidden) * 4u * 2u, std::byte{0});
+    const std::vector<std::byte> a_h(static_cast<std::size_t>(4) * i2::k_hidden * 2u,
+                                     std::byte{0x3F});
+    const std::vector<std::byte> b_q(
+        static_cast<std::size_t>(i2::k_q_heads * i2::k_head_dim) * 4u * 2u, std::byte{0x3F});
+    const std::vector<std::byte> b_k(static_cast<std::size_t>(i2::k_kv_dim) * 4u * 2u,
+                                     std::byte{0x3F});
+    const std::vector<std::byte> a_o(
+        static_cast<std::size_t>(4) * (i2::k_q_heads * i2::k_head_dim) * 2u, std::byte{0x3F});
+    const std::vector<std::byte> b_o(static_cast<std::size_t>(i2::k_hidden) * 4u * 2u,
+                                     std::byte{0x3F});
     const std::vector<std::byte> b_head(static_cast<std::size_t>(i2::k_vocab_padded) * 4u * 2u,
-                                        std::byte{0});
+                                        std::byte{0x3F});
     const std::vector<std::byte> a_w1(static_cast<std::size_t>(1) * 4u * i2::k_hidden * 2u,
-                                      std::byte{0});
-    const std::vector<std::byte> b_w1(static_cast<std::size_t>(i2::k_experts) * i2::k_inter * 4u * 2u,
-                                      std::byte{0});
-    const std::vector<std::byte> a_w2(static_cast<std::size_t>(i2::k_experts) * 4u * i2::k_inter * 2u,
-                                      std::byte{0});
+                                      std::byte{0x3F});
+    const std::vector<std::byte> b_w1(
+        static_cast<std::size_t>(i2::k_experts) * i2::k_inter * 4u * 2u, std::byte{0x3F});
+    const std::vector<std::byte> a_w2(
+        static_cast<std::size_t>(i2::k_experts) * 4u * i2::k_inter * 2u, std::byte{0x3F});
     const std::vector<std::byte> b_w2(static_cast<std::size_t>(1) * i2::k_hidden * 4u * 2u,
-                                      std::byte{0});
+                                      std::byte{0x3F});
 
     const std::vector<safetensors::WriteTensor> tensors = {
         {"language_model.layers.0.attn.wq_du.lora_A.weight", weights::Storage::bf16,

@@ -502,8 +502,17 @@ def _check_batch_equal(
     if not isinstance(lp_text, str) or not (isinstance(ref_lps, list) and ref_lps):
         return _check_equal(label, ref, got, failures), None
 
+    def _canon_lp_tok(tok: str) -> str:
+        if tok == "[THINK]":
+            return "<think>"
+        if tok == "[/THINK]":
+            return "</think>"
+        return tok
+
     lp_full = "".join(
-        e.get("token") for e in ref_lps if isinstance(e, dict) and isinstance(e.get("token"), str)
+        _canon_lp_tok(e.get("token"))
+        for e in ref_lps
+        if isinstance(e, dict) and isinstance(e.get("token"), str)
     )
     aligned_ref = ref["text"]
     aligned_got = got["text"]
@@ -519,15 +528,15 @@ def _check_batch_equal(
     for div_idx, ref_entry in enumerate(ref_lps):
         if not isinstance(ref_entry, dict):
             return _check_equal(label, ref, got, failures), None
-        tok_s = ref_entry.get("token")
-        if (
-            not isinstance(tok_s, str)
-            or not tok_s
-            or not aligned_ref[pos:].startswith(tok_s)
-            or not aligned_lp[pos:].startswith(tok_s)
-        ):
+        raw_tok_s = ref_entry.get("token")
+        if not isinstance(raw_tok_s, str) or not raw_tok_s:
             return _check_equal(label, ref, got, failures), None
-        if aligned_got[pos:].startswith(tok_s):
+        tok_s = _canon_lp_tok(raw_tok_s)
+        if not aligned_lp[pos:].startswith(tok_s):
+            return _check_equal(label, ref, got, failures), None
+        ref_matches_lp = aligned_ref[pos:].startswith(tok_s)
+        got_matches_lp = aligned_got[pos:].startswith(tok_s)
+        if ref_matches_lp and got_matches_lp:
             pos += len(tok_s)
             continue
 
@@ -554,30 +563,42 @@ def _check_batch_equal(
         if not _token_matches(top1_entry, ref_entry):
             return _check_equal(label, ref, got, failures), None
 
-        got_rem = aligned_got[pos:]
-        matched_lp: float | None = None
-        matched_tok = ""
-        for lp_val, cand in top2:
-            cand_tok = cand.get("token")
-            if not isinstance(cand_tok, str) or not cand_tok or cand_tok == tok_s:
-                continue
-            if got_rem.startswith(cand_tok) and len(cand_tok) > len(matched_tok):
-                matched_lp = lp_val
-                matched_tok = cand_tok
+        def _match_top2(rem: str) -> tuple[float | None, str]:
+            best_lp: float | None = None
+            best_tok = ""
+            for lp_val, cand in top2:
+                cand_tok = cand.get("token")
+                if not isinstance(cand_tok, str) or not cand_tok:
+                    continue
+                canon_cand = _canon_lp_tok(cand_tok)
+                if rem.startswith(canon_cand) and len(canon_cand) > len(best_tok):
+                    best_lp = lp_val
+                    best_tok = canon_cand
+            return best_lp, best_tok
 
-        if matched_lp is None:
+        ref_rem = aligned_ref[pos:]
+        got_rem = aligned_got[pos:]
+        ref_lp, ref_tok = _match_top2(ref_rem)
+        got_lp, got_tok = _match_top2(got_rem)
+
+        if ref_lp is None or got_lp is None:
             top2_desc = [(c.get("token"), round(lp, 4)) for lp, c in top2]
+            miss_side = "batch" if got_lp is None else "solo"
+            miss_rem = got_rem if got_lp is None else ref_rem
             failures.append(
-                f"{label}: token[{div_idx}] batch={got_rem[:24]!r} outside solo top-2 "
+                f"{label}: token[{div_idx}] {miss_side}={miss_rem[:24]!r} outside solo top-2 "
                 f"{top2_desc} ({_first_diff(ref['text'], got['text'])})"
             )
             return False, None
 
-        gap = top1_lp - matched_lp
+        if ref_tok == got_tok:
+            return _check_equal(label, ref, got, failures), None
+
+        gap = abs(ref_lp - got_lp)
         if not math.isfinite(gap) or gap < 0.0 or gap > max_logprob_gap:
             failures.append(
                 f"{label}: token[{div_idx}] logprob gap {gap:.4f} nats > {max_logprob_gap:.4f} "
-                f"(solo={top1_entry.get('token')!r}:{top1_lp:.4f} vs batch={matched_tok!r}:{matched_lp:.4f}) "
+                f"(solo={ref_tok!r}:{ref_lp:.4f} vs batch={got_tok!r}:{got_lp:.4f}) "
                 f"({_first_diff(ref['text'], got['text'])})"
             )
             return False, None
@@ -585,10 +606,10 @@ def _check_batch_equal(
         return True, {
             "slot": label,
             "token_index": div_idx,
-            "solo_token": top1_entry.get("token"),
-            "batch_token": matched_tok,
+            "solo_token": ref_tok,
+            "batch_token": got_tok,
             "solo_top1_logprob": round(top1_lp, 6),
-            "batch_in_solo_logprob": round(matched_lp, 6),
+            "batch_in_solo_logprob": round(got_lp, 6),
             "gap_nats": round(gap, 6),
         }
 

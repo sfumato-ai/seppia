@@ -775,6 +775,145 @@ bool place_spilled_moe(std::span<const DeviceSnapshot> devices, std::span<const 
         }
     }
 
+    if (layer_vmm_overhead > 0) {
+        std::size_t used_vram = 0;
+        std::size_t reclaimable_bytes = 0;
+        for (std::size_t idx : unplaced) {
+            const LayerExpertFootprint& l = fp.moe_layers[idx];
+            const LayerExpertPlan& lp = layers_out[idx];
+            const bool is_reclaimable = (lp.primary_vram_slots < l.experts) || lp.is_elastic;
+            const int slots_on_card = lp.fetch_scratch_slots + lp.primary_vram_slots;
+            const std::size_t slots_bytes = vram::mul_div_floor(
+                static_cast<std::size_t>(slots_on_card), l.expert_slab_bytes, 1);
+            used_vram = vram::sat_add(
+                used_vram, vram::sat_add(slots_bytes, is_reclaimable ? layer_vmm_overhead : 0));
+            if (is_reclaimable) {
+                const int floor_s = std::min(
+                    lp.primary_vram_slots,
+                    compute_reclaim_floor_slots(l, req.max_decode_m,
+                                                lp.is_elastic ? SpillMode::gpu : eff_spill_mode));
+                reclaimable_bytes = vram::sat_add(
+                    reclaimable_bytes,
+                    vram::mul_div_floor(static_cast<std::size_t>(lp.primary_vram_slots - floor_s),
+                                        l.expert_slab_bytes, 1));
+            }
+        }
+        std::size_t rem_budget = vram::sat_sub(primary_budget, used_vram);
+        bool promoted_any = false;
+        for (std::size_t idx : unplaced) {
+            const LayerExpertFootprint& l = fp.moe_layers[idx];
+            LayerExpertPlan& lp = layers_out[idx];
+            if (lp.primary_vram_slots >= l.experts || lp.is_elastic) continue;
+            const int floor_s = std::min(
+                lp.primary_vram_slots,
+                compute_reclaim_floor_slots(l, req.max_decode_m, eff_spill_mode));
+            const std::size_t layer_reclaim = vram::mul_div_floor(
+                static_cast<std::size_t>(lp.primary_vram_slots - floor_s), l.expert_slab_bytes, 1);
+            const std::size_t next_reclaim = vram::sat_sub(reclaimable_bytes, layer_reclaim);
+            if (min_kv_reclaim_bytes > 0 &&
+                align_down_size(next_reclaim, k_vmm_gran_bytes) < min_kv_reclaim_bytes) {
+                continue;
+            }
+            const int slots_on_card = lp.fetch_scratch_slots + lp.primary_vram_slots;
+            const std::size_t paid_b = vram::sat_add(
+                vram::mul_div_floor(static_cast<std::size_t>(slots_on_card), l.expert_slab_bytes,
+                                    1),
+                layer_vmm_overhead);
+            if (full_bytes[idx] > vram::sat_add(paid_b, rem_budget)) continue;
+            lp.fetch_scratch_slots = 0;
+            lp.primary_vram_slots = l.experts;
+            rem_budget = vram::sat_sub(vram::sat_add(rem_budget, paid_b), full_bytes[idx]);
+            reclaimable_bytes = next_reclaim;
+            promoted_any = true;
+        }
+        if (promoted_any && rem_budget > 0) {
+            std::vector<std::size_t> remaining_spilled;
+            remaining_spilled.reserve(unplaced.size());
+            for (std::size_t idx : unplaced) {
+                if (layers_out[idx].primary_vram_slots < fp.moe_layers[idx].experts) {
+                    remaining_spilled.push_back(idx);
+                }
+            }
+            if (!remaining_spilled.empty()) {
+                distribute_weighted_slots(remaining_spilled, fp, layers_out, rem_budget,
+                                          min_kv_reclaim_bytes == 0);
+            }
+        }
+    }
+
+    if (min_kv_reclaim_bytes > 0) {
+        std::size_t used_vram = 0;
+        std::size_t reclaimable_bytes = 0;
+        std::size_t host_need_bytes = 0;
+        for (std::size_t idx : unplaced) {
+            const LayerExpertFootprint& l = fp.moe_layers[idx];
+            const LayerExpertPlan& lp = layers_out[idx];
+            const bool is_reclaimable = (lp.primary_vram_slots < l.experts) || lp.is_elastic;
+            const int slots_on_card = lp.fetch_scratch_slots + lp.primary_vram_slots;
+            const std::size_t slots_bytes = vram::mul_div_floor(
+                static_cast<std::size_t>(slots_on_card), l.expert_slab_bytes, 1);
+            used_vram = vram::sat_add(
+                used_vram, vram::sat_add(slots_bytes, is_reclaimable ? layer_vmm_overhead : 0));
+            if (is_reclaimable) {
+                const int floor_s = std::min(
+                    lp.primary_vram_slots,
+                    compute_reclaim_floor_slots(l, req.max_decode_m,
+                                                lp.is_elastic ? SpillMode::gpu : eff_spill_mode));
+                reclaimable_bytes = vram::sat_add(
+                    reclaimable_bytes,
+                    vram::mul_div_floor(static_cast<std::size_t>(lp.primary_vram_slots - floor_s),
+                                        l.expert_slab_bytes, 1));
+                host_need_bytes = vram::sat_add(host_need_bytes, full_bytes[idx]);
+            }
+        }
+
+        for (std::size_t r = unplaced.size();
+             r > 0 && align_down_size(reclaimable_bytes, k_vmm_gran_bytes) < min_kv_reclaim_bytes;
+             --r) {
+            const std::size_t idx = unplaced[r - 1];
+            const LayerExpertFootprint& l = fp.moe_layers[idx];
+            LayerExpertPlan& lp = layers_out[idx];
+            if (lp.peer_vram_slots > 0 || lp.is_elastic || lp.primary_vram_slots < l.experts) {
+                continue;
+            }
+            const int floor_s = compute_reclaim_floor_slots(l, req.max_decode_m, SpillMode::gpu);
+            if (l.experts <= floor_s) continue;
+            if (must_fit_host_pin && vram::sat_add(host_need_bytes, full_bytes[idx]) > moe_host_cap) {
+                continue;
+            }
+            if (vram::sat_add(used_vram, layer_vmm_overhead) <= primary_budget) {
+                lp.is_elastic = true;
+                used_vram = vram::sat_add(used_vram, layer_vmm_overhead);
+                host_need_bytes = vram::sat_add(host_need_bytes, full_bytes[idx]);
+                reclaimable_bytes = vram::sat_add(
+                    reclaimable_bytes,
+                    vram::mul_div_floor(static_cast<std::size_t>(l.experts - floor_s),
+                                        l.expert_slab_bytes, 1));
+            } else if (l.expert_slab_bytes > 0) {
+                const std::size_t deficit =
+                    vram::sat_sub(vram::sat_add(used_vram, layer_vmm_overhead), primary_budget);
+                const int drop_slots =
+                    static_cast<int>(ceil_div_size(deficit, l.expert_slab_bytes));
+                const int spill_floor =
+                    compute_reclaim_floor_slots(l, req.max_decode_m, eff_spill_mode);
+                const int min_live = compute_min_live_slots(l, req.max_decode_m, eff_spill_mode);
+                const int new_slots = l.experts - drop_slots;
+                if (drop_slots > 0 && new_slots >= min_live && new_slots > spill_floor) {
+                    lp.primary_vram_slots = new_slots;
+                    const std::size_t freed_bytes = vram::mul_div_floor(
+                        static_cast<std::size_t>(drop_slots), l.expert_slab_bytes, 1);
+                    used_vram = vram::sat_sub(vram::sat_add(used_vram, layer_vmm_overhead),
+                                              freed_bytes);
+                    host_need_bytes = vram::sat_add(host_need_bytes, full_bytes[idx]);
+                    reclaimable_bytes = vram::sat_add(
+                        reclaimable_bytes,
+                        vram::mul_div_floor(static_cast<std::size_t>(new_slots - spill_floor),
+                                            l.expert_slab_bytes, 1));
+                }
+            }
+        }
+    }
+
     if (eff_spill_mode == SpillMode::hybrid) {
         for (std::size_t idx : unplaced) {
             if (layers_out[idx].primary_vram_slots <= 0) {
@@ -793,7 +932,7 @@ bool place_spilled_moe(std::span<const DeviceSnapshot> devices, std::span<const 
         const std::size_t slots_bytes =
             vram::mul_div_floor(static_cast<std::size_t>(slots_on_card), l.expert_slab_bytes, 1);
         const std::size_t layer_vram =
-            vram::sat_add(slots_bytes, is_spilled ? layer_vmm_overhead : 0);
+            vram::sat_add(slots_bytes, (is_spilled || lp.is_elastic) ? layer_vmm_overhead : 0);
         cards_out[0].expert_vram_bytes = vram::sat_add(cards_out[0].expert_vram_bytes, layer_vram);
         cards_out[0].expert_slots_total += slots_on_card;
     }
@@ -1261,10 +1400,40 @@ MemoryPlan plan_memory(std::span<const DeviceSnapshot> devices, const HostSnapsh
                 std::size_t cand_vmm_oh = 0;
                 std::size_t cand_host = 0;
                 std::size_t cand_reclaim = 0;
+                std::size_t pool_headroom = 0;
+                if (is_fixed_ctx && target_kv_pages > upfront_kv_pages) {
+                    if (!req.is_max_batch_explicit && fp.has_slot_checkpoints) {
+                        const int steady_step_pages = std::min(
+                            target_kv_pages - upfront_kv_pages,
+                            static_cast<int>(ceil_div_size(
+                                static_cast<std::size_t>(k_kv_grow_steady_tokens),
+                                static_cast<std::size_t>(kvf.page_tokens))));
+                        const std::size_t steady_delta_bytes = vram::mul_div_floor(
+                            static_cast<std::size_t>(steady_step_pages), kvf.bytes_per_page, 1);
+                        const std::size_t kv_growth_need =
+                            vram::sat_sub(need_full_kv_with_oh, upfront_kv_bytes);
+                        const std::size_t steady_reserve = std::min(
+                            kv_growth_need,
+                            vram::sat_add(steady_delta_bytes, k_kv_grow_headroom_bytes));
+                        pool_headroom = vram::sat_add(steady_reserve, fp.bytes_per_checkpoint);
+                    } else if (req.is_max_batch_explicit && extra_explicit_slots > 0 &&
+                               res_kv_avail_now < need_full_kv_with_oh) {
+                        pool_headroom = extra_explicit_slots;
+                    }
+                }
                 const std::size_t raw_spare = vram::sat_sub(res_kv_avail_now, upfront_kv_bytes);
-                const std::size_t pool_need = vram::sat_add(upfront_kv_bytes, min_pool_floor);
+                const std::size_t target_floor = std::max(min_pool_floor, pool_headroom);
+                const std::size_t pool_need = vram::sat_add(upfront_kv_bytes, target_floor);
                 const std::size_t spare_above_upfront =
                     (res_kv_avail_now >= pool_need) ? (res_kv_avail_now - pool_need) : raw_spare;
+                const std::size_t explicit_spec_spread_reserve =
+                    (req.is_max_batch_explicit && extra_explicit_slots > 0 && req.has_drafter)
+                        ? std::min<std::size_t>(std::size_t{128} << 20,
+                                                static_cast<std::size_t>(req.max_batch_slots) *
+                                                    (std::size_t{32} << 20))
+                        : std::size_t{0};
+                const std::size_t spread_vmm_cap =
+                    vram::sat_sub(spare_above_upfront, explicit_spec_spread_reserve);
                 for (std::size_t r = fp.moe_layers.size(); r > 0; --r) {
                     const std::size_t i = r - 1;
                     const LayerExpertFootprint& l = fp.moe_layers[i];
@@ -1280,6 +1449,10 @@ MemoryPlan plan_memory(std::span<const DeviceSnapshot> devices, const HostSnapsh
                     if (layer_reclaim_b <= layer_vmm_oh) continue;
                     if (vram::sat_add(cand_host, layer_full_b) > elastic_host_cap) continue;
                     if (vram::sat_add(cand_vmm_oh, layer_vmm_oh) > spare_above_upfront) break;
+                    if (covered_by_elastic && explicit_spec_spread_reserve > 0 &&
+                        vram::sat_add(cand_vmm_oh, layer_vmm_oh) > spread_vmm_cap) {
+                        break;
+                    }
                     cand_indices.push_back(i);
                     cand_host = vram::sat_add(cand_host, layer_full_b);
                     cand_vmm_oh = vram::sat_add(cand_vmm_oh, layer_vmm_oh);
@@ -1294,36 +1467,12 @@ MemoryPlan plan_memory(std::span<const DeviceSnapshot> devices, const HostSnapsh
                     is_fixed_ctx ? covered_by_elastic
                                  : (!cand_indices.empty() &&
                                     align_down_size(cand_reclaim, k_vmm_gran_bytes) > cand_vmm_oh);
-                bool starves_pool = false;
-                std::size_t pool_headroom = 0;
-                if (apply_elastic && is_fixed_ctx && target_kv_pages > upfront_kv_pages) {
-                    const std::size_t eff_free_after_kv =
-                        vram::sat_sub(vram::sat_sub(res_kv_avail_now, cand_vmm_oh),
-                                      upfront_kv_bytes);
-                    if (!req.is_max_batch_explicit && fp.has_slot_checkpoints) {
-                        const int steady_step_pages = std::min(
-                            target_kv_pages - upfront_kv_pages,
-                            static_cast<int>(ceil_div_size(
-                                static_cast<std::size_t>(k_kv_grow_steady_tokens),
-                                static_cast<std::size_t>(kvf.page_tokens))));
-                        const std::size_t steady_delta_bytes = vram::mul_div_floor(
-                            static_cast<std::size_t>(steady_step_pages), kvf.bytes_per_page, 1);
-                        const std::size_t kv_growth_need =
-                            vram::sat_sub(need_full_kv_with_oh, upfront_kv_bytes);
-                        const std::size_t steady_reserve = std::min(
-                            kv_growth_need,
-                            vram::sat_add(steady_delta_bytes, k_kv_grow_headroom_bytes));
-                        if (eff_free_after_kv < steady_reserve) {
-                            starves_pool = true;
-                            pool_headroom = steady_reserve;
-                        }
-                    } else if (req.is_max_batch_explicit && extra_explicit_slots > 0 &&
-                               res_kv_avail_now < need_full_kv_with_oh &&
-                               eff_free_after_kv < extra_explicit_slots) {
-                        starves_pool = true;
-                        pool_headroom = extra_explicit_slots;
-                    }
-                }
+                const std::size_t eff_free_after_kv =
+                    vram::sat_sub(vram::sat_sub(res_kv_avail_now, cand_vmm_oh), upfront_kv_bytes);
+                const bool starves_pool =
+                    pool_headroom > 0 &&
+                    ((apply_elastic && eff_free_after_kv < pool_headroom) ||
+                     (is_fixed_ctx && !covered_by_elastic && res_kv_avail_now >= pool_need));
                 if (apply_elastic && !starves_pool) {
                     for (std::size_t idx : cand_indices) {
                         plan.expert_layers[idx].is_elastic = true;
@@ -1640,7 +1789,9 @@ MemoryPlan plan_memory(std::span<const DeviceSnapshot> devices, const HostSnapsh
         for (std::size_t i = 0; i < fp.moe_layers.size(); ++i) {
             const LayerExpertFootprint& l = fp.moe_layers[i];
             LayerExpertPlan& lp = plan.expert_layers[i];
-            if (lp.peer_vram_slots > 0 || lp.primary_vram_slots >= l.experts) continue;
+            if (lp.peer_vram_slots > 0 || (lp.primary_vram_slots >= l.experts && !lp.is_elastic)) {
+                continue;
+            }
             lp.ram_slots = 0;
             lp.nvme_slots = l.experts;
         }

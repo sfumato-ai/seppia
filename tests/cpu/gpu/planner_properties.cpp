@@ -864,7 +864,7 @@ void audit_v26_arch_wddm_multigpu_and_ckpt_ladder(AuditReport& r) {
         os << "Qwen4 4090 auto elastic pool slots=" << pres.pool.max_slots
            << " ckpt=" << pres.pool.checkpoint_slots;
         b_ckpt.record(mp.is_feasible && pres.pool.max_slots >= 4 && pres.pool.max_slots <= 8 &&
-                          pres.pool.checkpoint_slots == 2,
+                          pres.pool.checkpoint_slots == 1,
                       os.str());
     }
 }

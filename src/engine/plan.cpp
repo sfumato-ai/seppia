@@ -135,6 +135,18 @@ PoolPlanResult pool(const PoolPlanInput& in) noexcept {
         rem_vram -= base_ckpt_bytes;
         rem_vram_no_elastic = vram::sat_sub(rem_vram_no_elastic, base_ckpt_bytes);
     }
+    const int min_slots_for_ckpt2 =
+        (req_slots > 1) ? (in.requested_max_batch_slots > 0 ? req_slots : 2) : 1;
+    const std::size_t min_slots_vram =
+        min_slots_for_ckpt2 > 1
+            ? static_cast<std::size_t>(min_slots_for_ckpt2 - 1) * sp.slot_state_bytes
+            : std::size_t{0};
+    if (has_ckpt_caps && checkpointed && ckpt_slots == 1 && ckpt_cap >= 2 &&
+        rem_vram_no_elastic >= vram::sat_add(sp.checkpoint_bytes, min_slots_vram)) {
+        ckpt_slots = 2;
+        rem_vram = vram::sat_sub(rem_vram, sp.checkpoint_bytes);
+        rem_vram_no_elastic -= sp.checkpoint_bytes;
+    }
 
     constexpr int k_elastic_auto_base_slots = 8;
     const bool is_explicit_batch = in.requested_max_batch_slots > 0;

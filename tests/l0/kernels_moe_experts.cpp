@@ -965,7 +965,7 @@ bool test_qwen4_decode_up_down(const GpuContext& ctx, Rng& rng, const ExpertMatr
         ok &= check_rel_l2("qwen4 moe::down M=1 (sms=188)", dout.download(), ref_out, 0.015);
     }
     if (m == 8) {
-        DeviceArray<uint8_t> dmask(std::vector<uint8_t>{0x01, 0x03, 0x05, 0x0B, 0x13, 0x25, 0x4B, 0x81});
+        DeviceArray<uint64_t> dmask(std::vector<uint64_t>{0x01, 0x03, 0x05, 0x0B, 0x13, 0x25, 0x4B, 0x81});
         DeviceArray<float> dconv_w(randn(rng, sz(k_sh.hidden, 4), 0.2)),
             dconv_st(randn(rng, sz(k_sh.hidden, 3), 0.2)), dconv_h82(sz(m, k_sh.hidden)),
             dconv_h188(sz(m, k_sh.hidden)), dout82(sz(m, k_sh.hidden)),
@@ -1096,7 +1096,7 @@ bool verify_qwen4_decode_grid(const GpuContext& ctx, Rng& rng, const ExpertMatri
             ok &= (rel_l2(got_out, ref_out_ex) <= l2_bar);
 
             if (sms == tree_sms && (m == 4 || (tree_m8 && m == 8))) {
-                DeviceArray<uint8_t> dtmask(std::vector<uint8_t>(sz(m), 0x01u));
+                DeviceArray<uint64_t> dtmask(std::vector<uint64_t>(sz(m), uint64_t{0x01u}));
                 DeviceArray<float> dout_tree(sz(m, k_q4.hidden));
                 dout_tree.poison_nan(ctx.stream.get());
                 moe::down_tree(dact2.get(), m, didx.get(), dwts.get(), ex, nullptr, nullptr,
@@ -2052,23 +2052,23 @@ bool test_moe_s8tc_suite(const GpuContext& ctx, Rng& rng) {
         return d;
     };
     auto make_conv_tree = [&](const moe::Shape& sh, int m, bool with_conv, bool with_tree,
-                              std::vector<float>& cw, std::vector<float>& cs0, std::vector<uint8_t>& tree) {
+                              std::vector<float>& cw, std::vector<float>& cs0, std::vector<uint64_t>& tree) {
         cw = with_conv ? rand_uniform_vec(rng, sz(sh.hidden, 4), -0.15, 0.15) : std::vector<float>(sz(sh.hidden, 4), 0.0f);
         cs0 = with_conv ? rand_uniform_vec(rng, sz(sh.hidden, 3), -0.2, 0.2) : std::vector<float>(sz(sh.hidden, 3), 0.0f);
         tree.assign(sz(m), 0u);
-        if (with_tree) for (int t = 1; t < m; ++t) tree[sz(t)] = static_cast<uint8_t>((1u << t) - 1u);
+        if (with_tree) for (int t = 1; t < m; ++t) tree[sz(t)] = (uint64_t{1} << t) - 1u;
     };
 
     auto compare_decode = [&](const moe::Shape& sh, const ExpertMatrix& w13, const DeviceArray<uint8_t>& w13_p,
                               const ExpertMatrix& w2, const DeviceArray<uint8_t>* w2_p,
                               weights::GateUpLayout gu, int m, bool with_conv, bool with_tree, bool no_sp) {
         std::vector<float> cw, cs0;
-        std::vector<uint8_t> tree;
+        std::vector<uint64_t> tree;
         make_conv_tree(sh, m, with_conv, with_tree, cw, cs0, tree);
         DeviceArray<uint16_t> dx(to_bf16(randn_bf16(rng, sz(m, sh.hidden), 1.0)));
         DeviceArray<int32_t> didx(make_routing(rng, m, sh.top_k, k_e_alloc));
         DeviceArray<float> dwts(rand_uniform_vec(rng, sz(m, sh.top_k), 0.05, 0.25)), dcw(cw);
-        DeviceArray<uint8_t> dtree(tree);
+        DeviceArray<uint64_t> dtree(tree);
         auto run_one = [&](bool use_s8, std::vector<float>& ao, std::vector<float>& dn, std::vector<float>& hi) {
             const weights::Expert ex = make_s8_ex(w13, use_s8 ? &w13_p : nullptr, w2, use_s8 ? w2_p : nullptr, gu);
             MoeWs ws(pol, m, 0, sh);
@@ -2141,12 +2141,12 @@ bool test_moe_s8tc_suite(const GpuContext& ctx, Rng& rng) {
                             int m, bool with_conv, bool with_tree, bool with_delta, bool test_graph) {
         const auto x = randn_bf16(rng, sz(m, sh.hidden), 1.0);
         std::vector<float> cw, cs0;
-        std::vector<uint8_t> tree;
+        std::vector<uint64_t> tree;
         make_conv_tree(sh, m, with_conv, with_tree, cw, cs0, tree);
         DeviceArray<uint16_t> dx(to_bf16(x));
         DeviceArray<int32_t> didx(make_routing(rng, m, sh.top_k, k_e_alloc));
         DeviceArray<float> dwts(rand_uniform_vec(rng, sz(m, sh.top_k), 0.05, 0.25)), dcw(cw);
-        DeviceArray<uint8_t> dtree(tree);
+        DeviceArray<uint64_t> dtree(tree);
         DeviceArray<float2> ddelta(make_deltas(sz(m, sh.top_k, sh.inter), with_delta));
         const weights::Expert ex = make_s8_ex(w13, &w13_p, w2, &w2_p, gu);
         MoeWs ws(pol, m, 0, sh);
@@ -2181,7 +2181,7 @@ bool test_moe_s8tc_suite(const GpuContext& ctx, Rng& rng) {
             for (std::size_t b = 0; b < nb; ++b) {
                 float amax = 0.0f;
                 for (int j = 0; j < 32; ++j) amax = std::max(amax, std::fabs(x[b * 32u + sz(j)]));
-                const float d = amax * (1.0f / 127.0f), inv_d = amax > 0.0f ? 127.0f * (1.0f / amax) : 0.0f;
+                const float d = amax * (1.0f / 127.0f), inv_d = amax > 0.0f ? (127.0f / amax) : 0.0f;
                 int sum_q = 0;
                 for (int j = 0; j < 32; ++j) {
                     const int q = std::clamp(static_cast<int>(std::nearbyint(x[b * 32u + sz(j)] * inv_d)), -127, 127);
@@ -2981,7 +2981,7 @@ bool test_nvfp4_and_s8tc_multilayer_pdl_graph_parity(const GpuContext& ctx, Rng&
                     amax = std::max(amax, std::fabs(src[b * 32u + static_cast<std::size_t>(j)]));
                 }
                 const float d = amax * (1.0f / 127.0f);
-                const float inv_d = amax > 0.0f ? (127.0f * (1.0f / amax)) : 0.0f;
+                const float inv_d = amax > 0.0f ? (127.0f / amax) : 0.0f;
                 for (int j = 0; j < 32; ++j) {
                     const int q = std::clamp(
                         static_cast<int>(std::nearbyint(

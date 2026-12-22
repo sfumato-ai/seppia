@@ -837,7 +837,8 @@ void run_draft_graph(const DraftView& v, nn::Ctx& c) {
                 }
             } else {
                 if (c.is_measuring() &&
-                    (pruned_hw.format == weights::DenseFormat::nvfp4 ||
+                    (pruned_hw.format == weights::DenseFormat::bf16 ||
+                     pruned_hw.format == weights::DenseFormat::nvfp4 ||
                      pruned_hw.format == weights::DenseFormat::mxfp8 ||
                      pruned_hw.format == weights::DenseFormat::mxfp8_block32 ||
                      pruned_hw.format == weights::DenseFormat::fp8_block)) {

@@ -266,6 +266,14 @@ moe_merge_kernel(SpillMergeArgs args, int warm_ctas, int ch_tiles, std::size_t s
                     }
                 }
                 gpu_store_release_u32(args.merge_state_dev, (expected << 2) | 2u | aborted);
+            } else if (aborted == 0u) {
+                while (bell_load_acquire_sys(&args.bell_dev->done_ticket) != expected) {
+                    if (bell_load_acquire_sys(&args.bell_dev->abort) != 0u) {
+                        aborted = 1u;
+                        break;
+                    }
+                    gpu_spin_pause();
+                }
             }
         }
         sh_abort = aborted;

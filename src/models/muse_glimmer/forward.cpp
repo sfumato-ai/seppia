@@ -627,7 +627,9 @@ void Runtime::forward_step(nn::Ctx& c, const StepGraphKey& key, int rows, int po
                             gp.tokens = active_rows;
                             gp.pos0 = pos0;
                             gp.pos_dev = pos_dev;
-                            gp.kv_len = pos_dev != nullptr ? st.max_ctx : (pos0 + active_rows);
+                            gp.kv_len = pos_dev != nullptr
+                                            ? (st.mapped_ctx > 0 ? st.mapped_ctx : (pos0 + active_rows))
+                                            : (pos0 + active_rows);
                             gp.scale = attn_scale;
                             gp.out = attn_out.data;
                             gp.shape = gqa_shape;

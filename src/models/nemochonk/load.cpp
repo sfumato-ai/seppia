@@ -1660,7 +1660,7 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
         for (const gpu::LayerExpertPlan& lp : cfg.memory_plan.expert_layers) {
             if (lp.layer == block_idx) {
                 return lp.peer_vram_slots == 0 && lp.primary_vram_slots >= m.experts &&
-                       lp.ram_slots > 0;
+                       (lp.is_elastic || lp.ram_slots > 0);
             }
         }
         return false;

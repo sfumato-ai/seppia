@@ -173,6 +173,87 @@ void test_mega_graph_head_policy_and_strict_fastpath() {
     SEPPIA_TEST_CHECK(!short_rem.allow_wide);
     SEPPIA_TEST_CHECK(!short_rem.allow_cascade);
 
+    {
+        const std::array<int32_t, 3> forced{10, 11, 12};
+        const std::array<int32_t, 1> stops{99};
+        const auto cont = models::plan_forced_close(forced, 10, 64, stops, false);
+        SEPPIA_TEST_EQ(cont.emit_tokens, 3);
+        SEPPIA_TEST_CHECK(!cont.hit_stop);
+        SEPPIA_TEST_CHECK(cont.continue_after);
+
+        const auto tight_gen = models::plan_forced_close(forced, 3, 64, stops, false);
+        SEPPIA_TEST_EQ(tight_gen.emit_tokens, 3);
+        SEPPIA_TEST_CHECK(!tight_gen.continue_after);
+
+        const auto cut_gen = models::plan_forced_close(forced, 2, 64, stops, false);
+        SEPPIA_TEST_EQ(cut_gen.emit_tokens, 2);
+        SEPPIA_TEST_CHECK(!cut_gen.continue_after);
+
+        const std::array<int32_t, 1> stop_mid{11};
+        const auto hit_stop = models::plan_forced_close(forced, 10, 64, stop_mid, false);
+        SEPPIA_TEST_EQ(hit_stop.emit_tokens, 2);
+        SEPPIA_TEST_CHECK(hit_stop.hit_stop);
+        SEPPIA_TEST_CHECK(!hit_stop.continue_after);
+    }
+
+    {
+        struct BudgetConstraint final : TokenConstraint {
+            int budget = 3;
+            int seen = 0;
+            std::array<int32_t, 2> forced{901, 902};
+            std::size_t forced_pos = 0;
+
+            bool is_active() const noexcept override { return seen >= budget && forced_pos < forced.size(); }
+            bool may_activate_mid_round() const noexcept override { return seen < budget; }
+            bool may_activate_within(int tokens) const noexcept override {
+                return seen < budget && (budget - seen) <= std::max(1, tokens);
+            }
+            int remaining_before_forced_close() const noexcept override {
+                return seen < budget ? (budget - seen) : -1;
+            }
+            std::span<const int32_t> pending_forced_tokens() const noexcept override {
+                if (seen >= budget && forced_pos < forced.size()) {
+                    return std::span<const int32_t>(forced.data() + forced_pos,
+                                                    forced.size() - forced_pos);
+                }
+                return {};
+            }
+            bool fill_bitmask(uint32_t*, int) override { return false; }
+            void accept(int32_t tok) override { (void)try_accept(tok); }
+            bool try_accept(int32_t tok) override {
+                if (seen < budget) {
+                    ++seen;
+                    return true;
+                }
+                if (forced_pos < forced.size()) {
+                    if (tok != forced[forced_pos]) return false;
+                    ++forced_pos;
+                    return true;
+                }
+                return true;
+            }
+            int checkpoint() const noexcept override { return seen * 100 + static_cast<int>(forced_pos); }
+            void rollback_to(int mark) override {
+                seen = mark / 100;
+                forced_pos = static_cast<std::size_t>(mark % 100);
+            }
+            void commit() override {}
+        } bc;
+
+        const auto g_before = models::eval_solo_constraint_gate(&bc, 64, 8, 15, 16);
+        SEPPIA_TEST_EQ(g_before.rem_force, 3);
+        SEPPIA_TEST_EQ(g_before.rem_spec, 3);
+        SEPPIA_TEST_CHECK(!g_before.allow_mega);
+        SEPPIA_TEST_CHECK(!g_before.allow_wide);
+
+        const std::array<int32_t, 5> proposed{5, 6, 7, 8, 9};
+        const auto rc = models::commit_spec_round_tokens(proposed, 64, {}, &bc, false);
+        SEPPIA_TEST_EQ(rc.emit_tokens, 3);
+        SEPPIA_TEST_EQ(rc.round_tokens, 3);
+        SEPPIA_TEST_CHECK(rc.constraint_truncated);
+        SEPPIA_TEST_EQ(bc.pending_forced_tokens().size(), std::size_t{2});
+    }
+
     models::HeadQuery hq{};
     hq.m = 8;
     hq.top_k = 1;

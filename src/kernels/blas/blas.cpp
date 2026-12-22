@@ -217,6 +217,85 @@ struct CachedAlgo {
     Descs descs{};
 };
 
+struct Bf16RefKey {
+    int device = 0;
+    int n = 0;
+    int k = 0;
+    int64_t ldw = 0;
+    int64_t ldx = 0;
+    int64_t ldy = 0;
+    int cd_type = 0;
+    int compute = 0;
+    bool trans_w = true;
+
+    bool operator==(const Bf16RefKey&) const = default;
+};
+
+struct Bf16RefKeyHash {
+    std::size_t operator()(const Bf16RefKey& a) const noexcept {
+        std::size_t h = 14695981039346656037ull;
+        auto mix = [&](uint64_t v) { h = (h ^ v) * 1099511628211ull; };
+        mix(static_cast<uint64_t>(a.device));
+        mix(static_cast<uint64_t>(static_cast<uint32_t>(a.n)) |
+            (static_cast<uint64_t>(static_cast<uint32_t>(a.k)) << 32));
+        mix(static_cast<uint64_t>(a.ldw));
+        mix(static_cast<uint64_t>(a.ldx));
+        mix(static_cast<uint64_t>(a.ldy));
+        mix((static_cast<uint64_t>(a.cd_type) << 16) | (static_cast<uint64_t>(a.compute) << 1) |
+            static_cast<uint64_t>(a.trans_w));
+        return h;
+    }
+};
+
+struct CachedBf16Ref {
+    bool found = false;
+    cublasLtMatmulAlgo_t algo{};
+};
+
+CachedBf16Ref lookup_bf16_ref_algo(cublasLtHandle_t lt_handle, int device, const Gemm& g,
+                                   const Descs& d, int64_t ldw, int64_t ldx, int64_t ldy) {
+    constexpr int64_t k_bf16_ref_m = 128;
+    const Bf16RefKey key{
+        device, g.n, g.k, ldw, ldx, ldy, static_cast<int>(g.cd_type),
+        static_cast<int>(g.compute), g.trans_w,
+    };
+    static std::mutex mu;
+    static std::unordered_map<Bf16RefKey, CachedBf16Ref, Bf16RefKeyHash> cache;
+    {
+        std::lock_guard lock(mu);
+        if (auto it = cache.find(key); it != cache.end()) return it->second;
+    }
+
+    CachedBf16Ref result{};
+    cublasLtMatrixLayout_t ref_x = nullptr;
+    cublasLtMatrixLayout_t ref_y = nullptr;
+    const bool use_existing = (g.m == k_bf16_ref_m);
+    const bool layouts_ok =
+        use_existing ||
+        (cublasLtMatrixLayoutCreate(&ref_x, g.ab_type, g.k, k_bf16_ref_m, ldx) ==
+             CUBLAS_STATUS_SUCCESS &&
+         cublasLtMatrixLayoutCreate(&ref_y, g.cd_type, g.n, k_bf16_ref_m, ldy) ==
+             CUBLAS_STATUS_SUCCESS);
+    if (layouts_ok) {
+        cublasLtMatrixLayout_t lx = use_existing ? d.x : ref_x;
+        cublasLtMatrixLayout_t ly = use_existing ? d.y : ref_y;
+        cublasLtMatmulHeuristicResult_t ref_pick{};
+        int ref_found = 0;
+        if (cublasLtMatmulAlgoGetHeuristic(lt_handle, d.op, d.w, lx, ly, ly, d.pref, 1, &ref_pick,
+                                           &ref_found) == CUBLAS_STATUS_SUCCESS &&
+            ref_found > 0) {
+            result.found = true;
+            result.algo = ref_pick.algo;
+        }
+    }
+    if (ref_y != nullptr) cublasLtMatrixLayoutDestroy(ref_y);
+    if (ref_x != nullptr) cublasLtMatrixLayoutDestroy(ref_x);
+
+    std::lock_guard lock(mu);
+    if (cache.size() >= k_max_cached_algos) cache.clear();
+    return cache.emplace(key, result).first->second;
+}
+
 struct BatchedF32Key {
     int device = 0;
     int m = 0;
@@ -393,8 +472,9 @@ bool pick_fp8_tile_candidate(const cublasLtMatmulHeuristicResult_t* picks, int f
     return false;
 }
 
-CachedAlgo select_algo(int device, int cc, const Gemm& g, Descs& d, std::size_t ws_bytes,
-                       bool want_pinned, const Int8Pin& sm86_pin) {
+CachedAlgo select_algo(int device, int cc, const Gemm& g, Descs& d, int64_t ldw, int64_t ldx,
+                       int64_t ldy, std::size_t ws_bytes, bool want_pinned,
+                       const Int8Pin& sm86_pin) {
     CachedAlgo entry{};
     cublasLtHandle_t lt_handle = handle(device);
     if (want_pinned && g.ab_type == CUDA_R_16BF) {
@@ -455,31 +535,21 @@ CachedAlgo select_algo(int device, int cc, const Gemm& g, Descs& d, std::size_t 
         set_workspace(0);
         set_reduction(CUBLASLT_REDUCTION_SCHEME_NONE);
         constexpr int64_t k_bf16_ref_m = 128;
-        if (g.m != k_bf16_ref_m) {
-            cublasLtMatrixLayout_t ref_x = nullptr;
-            cublasLtMatrixLayout_t ref_y = nullptr;
-            if (cublasLtMatrixLayoutCreate(&ref_x, g.ab_type, g.k, k_bf16_ref_m,
-                                           g.ldx > 0 ? g.ldx : g.k) == CUBLAS_STATUS_SUCCESS &&
-                cublasLtMatrixLayoutCreate(&ref_y, g.cd_type, g.n, k_bf16_ref_m,
-                                           g.ldy > 0 ? g.ldy : g.n) == CUBLAS_STATUS_SUCCESS) {
-                cublasLtMatmulHeuristicResult_t ref_pick{};
-                int ref_found = 0;
-                if (cublasLtMatmulAlgoGetHeuristic(lt_handle, d.op, d.w, ref_x, ref_y, ref_y,
-                                                   d.pref, 1, &ref_pick, &ref_found) ==
-                        CUBLAS_STATUS_SUCCESS &&
-                    ref_found > 0) {
-                    cublasLtMatmulHeuristicResult_t chk{};
-                    if (cublasLtMatmulAlgoCheck(lt_handle, d.op, d.w, d.x, d.y, d.y,
-                                                &ref_pick.algo, &chk) == CUBLAS_STATUS_SUCCESS &&
-                        chk.workspaceSize <= ws_bytes) {
-                        entry.algo = ref_pick.algo;
-                        entry.found = true;
-                    }
-                }
+        const CachedBf16Ref ref = lookup_bf16_ref_algo(lt_handle, device, g, d, ldw, ldx, ldy);
+        if (ref.found) {
+            if (g.m == k_bf16_ref_m) {
+                entry.algo = ref.algo;
+                entry.found = true;
+                return entry;
             }
-            if (ref_y) cublasLtMatrixLayoutDestroy(ref_y);
-            if (ref_x) cublasLtMatrixLayoutDestroy(ref_x);
-            if (entry.found) return entry;
+            cublasLtMatmulHeuristicResult_t chk{};
+            if (cublasLtMatmulAlgoCheck(lt_handle, d.op, d.w, d.x, d.y, d.y, &ref.algo, &chk) ==
+                    CUBLAS_STATUS_SUCCESS &&
+                chk.workspaceSize <= ws_bytes) {
+                entry.algo = ref.algo;
+                entry.found = true;
+                return entry;
+            }
         }
     }
     entry.found = query_heuristic();
@@ -562,7 +632,8 @@ bool run_gemm(const Gemm& g, Stream stream) {
     if (it == algo_cache.end()) {
         Descs built;
         build_descs(g, built, ldw, ldx, ldy);
-        CachedAlgo entry = select_algo(device, cc, g, built, ws_bytes, want_pinned, sm86_pin);
+        CachedAlgo entry =
+            select_algo(device, cc, g, built, ldw, ldx, ldy, ws_bytes, want_pinned, sm86_pin);
         if (entry.found) {
             if (built.pref != nullptr) {
                 cublasLtMatmulPreferenceDestroy(built.pref);

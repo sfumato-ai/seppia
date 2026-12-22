@@ -1015,8 +1015,19 @@ void test_spilled_prefill_pcie_ladder_and_span_borrow_table() {
         const std::size_t cap = prefill_span_borrow_cap_bytes(
             r.lendable_gib * k_gib, r.mapped_gib * k_gib, r.off_gpu_gib * k_gib);
         SEPPIA_TEST_EQ(cap, (r.lendable_gib * k_gib) / r.expected_divisor);
+        SEPPIA_TEST_CHECK(cap <= r.lendable_gib * k_gib);
     }
     SEPPIA_TEST_EQ(prefill_span_borrow_cap_bytes(0, 16u * k_gib, 28u * k_gib), std::size_t{0});
+    SEPPIA_TEST_EQ(prefill_span_borrow_cap_bytes(1u, 16u * k_gib, 28u * k_gib), std::size_t{0});
+    SEPPIA_TEST_EQ(prefill_span_borrow_cap_bytes(8u, 100u, 100u), std::size_t{1});
+    SEPPIA_TEST_EQ(prefill_span_borrow_cap_bytes(8u, 100u, 101u), std::size_t{2});
+    const std::size_t max_sz = std::numeric_limits<std::size_t>::max();
+    const std::size_t cap_max_off = prefill_span_borrow_cap_bytes(max_sz, 16u * k_gib, max_sz);
+    SEPPIA_TEST_EQ(cap_max_off, max_sz / 4u);
+    SEPPIA_TEST_CHECK(cap_max_off <= max_sz);
+    const std::size_t cap_max_eq = prefill_span_borrow_cap_bytes(max_sz, max_sz, max_sz);
+    SEPPIA_TEST_EQ(cap_max_eq, max_sz / 8u);
+    SEPPIA_TEST_CHECK(cap_max_eq <= max_sz);
 }
 
 void test_crossover_pcie_noise_and_outlier_matrix() {

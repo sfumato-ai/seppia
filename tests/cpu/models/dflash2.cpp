@@ -458,7 +458,9 @@ void test_nn_ctx_measure_sizing() {
     SEPPIA_TEST_CHECK(dflash2::kernels::supports_int4_gemv(w_i4, 8));
     SEPPIA_TEST_CHECK(dflash2::kernels::supports_int4_gemv(w_i4, 32));
     SEPPIA_TEST_CHECK(dflash2::kernels::supports_int4_gemv(w_i4, 64));
-    SEPPIA_TEST_CHECK(!dflash2::kernels::supports_int4_gemv(w_i4, 65));
+    SEPPIA_TEST_CHECK(dflash2::kernels::supports_int4_gemv(w_i4, dflash2::k_max_batch_draft_rows));
+    SEPPIA_TEST_CHECK(
+        !dflash2::kernels::supports_int4_gemv(w_i4, dflash2::k_max_batch_draft_rows + 1));
     const weights::Dense w_fc1_g128{nullptr, nullptr, nullptr, nullptr, 13824, 2304, 128,
                                     weights::DenseFormat::int4};
     const weights::Dense w_fc1_g32{nullptr, nullptr, nullptr, nullptr, 12288, 2048, 32,
@@ -480,9 +482,11 @@ void test_nn_ctx_measure_sizing() {
             SEPPIA_TEST_CHECK(dflash2::kernels::supports_q4_lm_head_topk(w_h, 1, 16));
             SEPPIA_TEST_CHECK(dflash2::kernels::supports_q4_lm_head_topk(w_h, 7, 16));
             SEPPIA_TEST_CHECK(dflash2::kernels::supports_q4_lm_head_topk(w_h, 7, 32));
-            SEPPIA_TEST_CHECK(dflash2::kernels::supports_q4_lm_head_topk(w_h, 64, 32));
+            SEPPIA_TEST_CHECK(
+                dflash2::kernels::supports_q4_lm_head_topk(w_h, dflash2::k_max_batch_draft_rows, 32));
             SEPPIA_TEST_CHECK(!dflash2::kernels::supports_q4_lm_head_topk(w_h, 0, 16));
-            SEPPIA_TEST_CHECK(!dflash2::kernels::supports_q4_lm_head_topk(w_h, 65, 16));
+            SEPPIA_TEST_CHECK(!dflash2::kernels::supports_q4_lm_head_topk(
+                w_h, dflash2::k_max_batch_draft_rows + 1, 16));
             SEPPIA_TEST_CHECK(!dflash2::kernels::supports_q4_lm_head_topk(w_h, 7, 33));
             weights::Dense w_mapped = w_h;
             w_mapped.row_map = dummy_map;
