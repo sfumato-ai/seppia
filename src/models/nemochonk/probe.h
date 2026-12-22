@@ -18,7 +18,8 @@ void parse_vision_gguf_metadata(const gguf::File& file, VisionConfig& vision) no
 
 bool has_vision_weights(const std::filesystem::path& path);
 
-std::optional<std::filesystem::path> find_mmproj_gguf(const std::filesystem::path& model_path);
+std::optional<std::filesystem::path> find_mmproj_gguf(const std::filesystem::path& model_path,
+                                                      const ModelConfig* model_cfg = nullptr);
 
 ArchConfig load_arch_config(const std::filesystem::path& model_path);
 

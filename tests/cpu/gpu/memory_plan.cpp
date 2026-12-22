@@ -738,11 +738,13 @@ void test_probe_footprint_and_cli_plan() {
     const gpu::ModelFootprint fp_ink = models::probe_footprint(det_ink, in_ink);
     SEPPIA_TEST_CHECK(fp_ink.moe_layers.empty());
     SEPPIA_TEST_CHECK(fp_ink.kv_by_format[static_cast<std::size_t>(kv::Format::k8v4)].bytes_per_page > 0);
-    SEPPIA_TEST_CHECK(
-        models::probe_standard_footprint(ink_dir, det_ink.config, in_ink.profile, {}, std::nullopt,
-                                         std::nullopt)
-            .kv_by_format[static_cast<std::size_t>(kv::Format::fp8)]
-            .bytes_per_page > 0);
+    models::FootprintProbeInput std_in{};
+    std_in.model_path = ink_dir;
+    std_in.config = det_ink.config;
+    std_in.profile = in_ink.profile;
+    SEPPIA_TEST_CHECK(models::probe_standard_footprint(std_in)
+                          .kv_by_format[static_cast<std::size_t>(kv::Format::fp8)]
+                          .bytes_per_page > 0);
 
     const std::string q4_str = q4_gguf.string();
     {
@@ -1263,9 +1265,9 @@ void test_external_drafter_path_probing() {
     const auto dflash_dir = tmp.child("dflash2");
     test::write_text_file(
         dflash_dir / "config.json",
-        R"({"architectures":["DFlash2DraftModel"],"hidden_size":256,"intermediate_size":512,
-            "num_hidden_layers":1,"num_attention_heads":4,"num_key_value_heads":2,"head_dim":64,
-            "vocab_size":1024,"dflash_config":{"block_size":8,"mask_token_id":1,
+        R"({"architectures":["DFlash2DraftModel"],"hidden_size":2048,"intermediate_size":512,
+            "num_hidden_layers":1,"num_attention_heads":16,"num_key_value_heads":2,"head_dim":128,
+            "vocab_size":248320,"dflash_config":{"block_size":8,"mask_token_id":1,
             "selector_rank":16,"selector_top_k":16,"target_layer_ids":[0]}})");
     const std::vector<std::byte> draft_blob(1024 * 1024 * 2, std::byte{0});
     const safetensors::WriteTensor dt{"layers.0.mlp.weight", weights::Storage::bf16, {1024, 1024},
@@ -1727,8 +1729,12 @@ void test_embedded_mtp_vmm_overhead_and_qwen4_probe_taxes() {
     gpu::Profile st_prof{};
     st_prof.precision.dense = weights::DenseFormat::bf16;
     st_prof.drafter = draft::Kind::none;
-    const gpu::ModelFootprint st_none = models::probe_standard_footprint(
-        st_dir, sparse_cfg, st_prof, {}, std::nullopt, std::nullopt, std::nullopt, false);
+    models::FootprintProbeInput st_in{};
+    st_in.model_path = st_dir;
+    st_in.config = sparse_cfg;
+    st_in.profile = st_prof;
+    st_in.has_drafter = false;
+    const gpu::ModelFootprint st_none = models::probe_standard_footprint(st_in);
     const std::size_t want_dense =
         math::align_up(d0.size(), std::size_t{256}) + math::align_up(d68.size(), std::size_t{256});
     const std::size_t want_mtp = math::align_up(mtp_w.size(), std::size_t{256}) +
@@ -1736,9 +1742,9 @@ void test_embedded_mtp_vmm_overhead_and_qwen4_probe_taxes() {
     SEPPIA_TEST_EQ(st_none.static_dense_bytes, want_dense);
     SEPPIA_TEST_EQ(st_none.drafter_bytes, std::size_t{0});
 
-    st_prof.drafter = draft::Kind::mtp;
-    const gpu::ModelFootprint st_mtp = models::probe_standard_footprint(
-        st_dir, sparse_cfg, st_prof, {}, std::nullopt, std::nullopt, std::nullopt, true);
+    st_in.profile.drafter = draft::Kind::mtp;
+    st_in.has_drafter = true;
+    const gpu::ModelFootprint st_mtp = models::probe_standard_footprint(st_in);
     SEPPIA_TEST_EQ(st_mtp.static_dense_bytes, want_dense);
     SEPPIA_TEST_EQ(st_mtp.drafter_bytes, want_mtp);
 }

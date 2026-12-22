@@ -468,23 +468,46 @@ ChatFormat load_from_gguf(const gguf::File& file, DialectArg&& dialect_arg) {
     }
 }
 
+std::string read_sidecar_chat_template(const std::filesystem::path& resolved) {
+    if (auto jinja = checkpoint::read_optional_meta_text(resolved, "chat_template.jinja");
+        jinja.has_value() && !jinja->empty()) {
+        return std::move(*jinja);
+    }
+    if (const auto tok_cfg =
+            checkpoint::read_optional_meta_text(resolved, "tokenizer_config.json")) {
+        const auto j = nlohmann::json::parse(*tok_cfg);
+        if (j.is_object() && j.contains("chat_template") && j["chat_template"].is_string()) {
+            return j["chat_template"].get<std::string>();
+        }
+    }
+    return {};
+}
+
 template <class DialectArg>
 ChatFormat load_from_path(const std::filesystem::path& model_path, DialectArg&& dialect_arg) {
     const std::filesystem::path resolved = checkpoint::resolve_model_path(model_path);
     if (auto pg = checkpoint::open_primary_gguf(resolved)) {
-        return ChatFormat::from_gguf(*pg, std::forward<DialectArg>(dialect_arg));
-    }
-    std::string tmpl =
-        checkpoint::read_optional_meta_text(resolved, "chat_template.jinja").value_or("");
-    if (tmpl.empty()) {
-        if (const auto tok_cfg =
-                checkpoint::read_optional_meta_text(resolved, "tokenizer_config.json")) {
-            const auto j = nlohmann::json::parse(*tok_cfg);
-            if (j.is_object() && j.contains("chat_template") && j["chat_template"].is_string()) {
-                tmpl = j["chat_template"].get<std::string>();
+        const auto gguf_tmpl = pg->kv_string("tokenizer.chat_template");
+        if (gguf_tmpl.has_value() && !gguf_tmpl->empty()) {
+            return ChatFormat::from_gguf(*pg, std::forward<DialectArg>(dialect_arg));
+        }
+        const std::string sidecar_tmpl = read_sidecar_chat_template(resolved);
+        if (!sidecar_tmpl.empty()) {
+            Tokenizer tok = Tokenizer::load(resolved);
+            if constexpr (std::is_same_v<std::decay_t<DialectArg>, ChatDialect>) {
+                return ChatFormat::from_parts(std::move(tok), sidecar_tmpl, dialect_arg);
+            } else {
+                const ChatDialect* matched = ChatFormat::match_dialect(tok, dialect_arg);
+                if (matched == nullptr) {
+                    throw std::invalid_argument(
+                        "tokenizer does not match any registered chat dialect");
+                }
+                return ChatFormat::from_parts(std::move(tok), sidecar_tmpl, *matched);
             }
         }
+        return ChatFormat::from_gguf(*pg, std::forward<DialectArg>(dialect_arg));
     }
+    const std::string tmpl = read_sidecar_chat_template(resolved);
     return ChatFormat::from_parts(Tokenizer::load(resolved), tmpl,
                                   std::forward<DialectArg>(dialect_arg));
 }

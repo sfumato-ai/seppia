@@ -91,6 +91,13 @@ int run_plan_options(const Options& options, bool as_json, const PlanHardwarePro
             return 2;
         }
         const models::DetectedModel detected = models::detect_model(options.model_path);
+        if (!models::has_runtime(detected.family)) {
+            const std::string label = detected.arch_name.empty()
+                                          ? std::string(models::name_of(detected.family))
+                                          : detected.arch_name;
+            err << "seppia plan: error: unsupported model architecture '" << label << "'\n";
+            return 2;
+        }
         const ResolvedOptions resolved =
             resolve_options(options, hw.devices[0].facts, detected.config);
         const MemoryPlanResult mem =

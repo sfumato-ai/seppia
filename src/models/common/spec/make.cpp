@@ -31,8 +31,14 @@ std::unique_ptr<Drafter> make(Kind kind, const Settings& settings, const gpu::Fa
                                          *shared_weights, max_ctx_tokens, stream);
         case Kind::mtp:
             throw std::invalid_argument("draft::make: mtp requires a model with native MTP weights");
-        case Kind::suffix:
-            return make_suffix_drafter(settings, max_ctx_tokens, stream);
+        case Kind::suffix: {
+            const int vocab_size =
+                (shared_weights != nullptr)
+                    ? (shared_weights->valid_vocab_size > 0 ? shared_weights->valid_vocab_size
+                                                            : shared_weights->embed.rows)
+                    : 0;
+            return make_suffix_drafter(settings, max_ctx_tokens, stream, vocab_size);
+        }
         case Kind::hybrid:
             SEPPIA_CHECK(shared_weights != nullptr,
                          "draft::make: hybrid requires shared target weights");

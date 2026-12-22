@@ -1169,11 +1169,12 @@ void test_gguf_vision_probe_and_mmproj_metadata() {
 
     {
         test::GgufWriter w;
-        w.header(1, 10);
+        w.header(1, 11);
         w.kv_str("general.architecture", "clip");
         w.kv_bool("clip.has_vision_encoder", true);
         w.kv_u32("clip.vision.block_count", 24);
         w.kv_u32("clip.vision.embedding_length", 1024);
+        w.kv_u32("clip.vision.projection_dim", 3072);
         w.kv_u32("clip.vision.attention.head_count", 16);
         w.kv_u32("clip.vision.feed_forward_length", 4096);
         w.kv_u32("clip.vision.patch_size", 14);

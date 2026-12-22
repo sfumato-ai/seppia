@@ -275,12 +275,19 @@ EngramParams EngramParams::from_bundle(const EngramHashConfig& cfg,
         const std::size_t n = std::min(p.compressed_vocab.size(), tok_map->size());
         int32_t max_id = 0;
         for (std::size_t i = 0; i < n; ++i) {
-            p.compressed_vocab[i] = (*tok_map)[i];
-            if ((*tok_map)[i] > max_id) max_id = (*tok_map)[i];
+            const int32_t mapped = (*tok_map)[i];
+            if (mapped < 0 || mapped >= std::numeric_limits<int32_t>::max()) {
+                throw std::runtime_error("deepseek::engram: token_map id out of range");
+            }
+            p.compressed_vocab[i] = mapped;
+            if (mapped > max_id) max_id = mapped;
         }
         p.compressed_vocab_size = max_id + 1;
-        if (const auto cv = gf->kv_u64(pfx + "engram.compressed_vocab_size");
-            cv.has_value() && *cv > 0) {
+        if (const auto cv = gf->kv_u64(pfx + "engram.compressed_vocab_size"); cv.has_value()) {
+            if (*cv == 0 || *cv > static_cast<uint64_t>(std::numeric_limits<int32_t>::max() - 1) ||
+                *cv < static_cast<uint64_t>(p.compressed_vocab_size)) {
+                throw std::runtime_error("deepseek::engram: compressed_vocab_size out of range");
+            }
             p.compressed_vocab_size = static_cast<int32_t>(*cv);
         }
         const int pad_idx =
@@ -411,8 +418,16 @@ std::size_t engram_storage_row_bytes(weights::Storage storage, int head_dim) {
         case weights::Storage::iq4_nl:
             return (d / 32u) * 18u;
         case weights::Storage::q5_k:
+            if (head_dim < 256 || (head_dim % 256) != 0) {
+                throw std::invalid_argument(
+                    "deepseek::engram_storage_row_bytes: q5_k requires head_dim >= 256 and divisible by 256");
+            }
             return (d / 256u) * 176u;
         case weights::Storage::q6_k:
+            if (head_dim < 256 || (head_dim % 256) != 0) {
+                throw std::invalid_argument(
+                    "deepseek::engram_storage_row_bytes: q6_k requires head_dim >= 256 and divisible by 256");
+            }
             return (d / 256u) * 210u;
         default:
             throw std::invalid_argument("deepseek::engram_storage_row_bytes: unsupported storage");
@@ -441,12 +456,23 @@ bool EngramHostTable::load_from_shards(const EngramParams& params, const checkpo
             const std::size_t rb = engram_storage_row_bytes(storage_, params_.cfg.head_dim);
             table_.set_row_bytes(rb);
             first = false;
+        } else if (ti->storage != storage_) {
+            throw std::runtime_error("deepseek::EngramHostTable: mixed shard storage in " + name);
         }
-        const uint64_t rows = (ti->source_container == weights::Container::gguf)
-                                  ? static_cast<uint64_t>(ti->shape[1])
-                                  : static_cast<uint64_t>(ti->shape[0]);
-        if (ti->bytes < rows * table_.row_bytes()) {
+        const int64_t raw_rows = (ti->source_container == weights::Container::gguf)
+                                     ? ti->shape[1]
+                                     : ti->shape[0];
+        if (raw_rows <= 0) {
+            throw std::runtime_error("deepseek::EngramHostTable: non-positive shard rows in " + name);
+        }
+        const uint64_t rows = static_cast<uint64_t>(raw_rows);
+        const std::size_t rb = table_.row_bytes();
+        if (rb == 0 || rows > std::numeric_limits<uint64_t>::max() / rb ||
+            static_cast<uint64_t>(ti->bytes) < rows * rb) {
             throw std::runtime_error("deepseek::EngramHostTable: truncated shard " + name);
+        }
+        if (accum_rows > std::numeric_limits<uint64_t>::max() - rows) {
+            throw std::runtime_error("deepseek::EngramHostTable: total shard rows overflow");
         }
         table_.append_mapped_shard(ti->file_path, ti->file_offset, rows);
         accum_rows += rows;

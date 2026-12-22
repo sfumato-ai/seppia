@@ -437,6 +437,26 @@ int main() {
         SEPPIA_TEST_CHECK(p_combo1.hash != p_steer.hash);
     }
 
+    {
+        const std::filesystem::path overflow_steer = tmp.path() / "steer_overflow.safetensors";
+        std::vector<uint16_t> mlp_vecs(k_v * k_h, f32_to_bf16(0.0f));
+        mlp_vecs[10 * k_h + 0] = f32_to_bf16(1.0f);
+        std::vector<float> mlp_alpha(k_v, 0.0f);
+        mlp_alpha[10] = 1.0e30f;
+
+        const std::vector<safetensors::WriteTensor> tensors = {
+            {"mlp_vecs", weights::Storage::bf16, {k_ink.effective_visits(), k_ink.hidden},
+             as_bytes(mlp_vecs)},
+            {"mlp_alpha", weights::Storage::f32, {k_ink.effective_visits()}, as_bytes(mlp_alpha)},
+        };
+        safetensors::write_file(overflow_steer, tensors);
+
+        Settings s_inf{};
+        s_inf.steer_path = overflow_steer;
+        s_inf.steer_scale = 1.0e20f;
+        SEPPIA_TEST_THROWS((void)parse(s_inf), std::runtime_error);
+    }
+
     test_gguf_control_vectors(tmp);
 
     });

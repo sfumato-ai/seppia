@@ -338,8 +338,8 @@ void test_plan_cli_json_and_text_fields() {
     const auto model_dir = tmp.child("dense_model");
     test::write_text_file(
         model_dir / "config.json",
-        R"({"model_type":"gemma4","hidden_size":1536,"num_hidden_layers":12,"num_attention_heads":8,
-            "num_key_value_heads":2,"head_dim":256,"intermediate_size":6144,"vocab_size":262144})");
+        R"({"model_type":"muse_glimmer","hidden_size":1536,"num_hidden_layers":12,"num_attention_heads":12,
+            "num_key_value_heads":2,"head_dim":128,"intermediate_size":6144,"vocab_size":262144})");
     const std::vector<std::byte> dummy_embed(16 * 16 * 2, std::byte{0});
     const safetensors::WriteTensor wt{"model.embed_tokens.weight", weights::Storage::bf16, {16, 16},
                                       dummy_embed};
@@ -349,9 +349,9 @@ void test_plan_cli_json_and_text_fields() {
     test::write_text_file(
         dflash_dir / "config.json",
         R"({"architectures":["DFlash2DraftModel"],"hidden_size":1536,"intermediate_size":3072,
-            "num_hidden_layers":4,"num_attention_heads":8,"num_key_value_heads":2,"head_dim":256,
+            "num_hidden_layers":4,"num_attention_heads":12,"num_key_value_heads":2,"head_dim":128,
             "vocab_size":262144,"num_target_layers":12,
-            "dflash_config":{"block_size":8,"mask_token_id":0,"target_layer_ids":[0,4,8,11]}})");
+            "dflash_config":{"block_size":8,"mask_token_id":0,"selector_rank":16,"selector_top_k":16,"target_layer_ids":[0,4,8,11]}})");
     const safetensors::WriteTensor dwt{"fc.weight", weights::Storage::bf16, {16, 16}, dummy_embed};
     safetensors::write_file(dflash_dir / "model.safetensors", std::span(&dwt, 1));
 
@@ -490,6 +490,15 @@ void test_plan_cli_json_and_text_fields() {
         R"({"model_type":"inkling2","hidden_size":256,"num_hidden_layers":4,"num_attention_heads":8,
             "num_key_value_heads":2,"head_dim":32,"intermediate_size":512,"vocab_size":1024})");
     safetensors::write_file(ink_dir / "model.safetensors", std::span(&wt, 1));
+    {
+        const std::vector<std::byte> ds_gate(4u * 2304u * 2u, std::byte{0});
+        const std::vector<std::byte> ds_fuse(16u * 2u, std::byte{0});
+        const std::array<safetensors::WriteTensor, 2> ds_tensors{{
+            {"layers.0.mlp.gate_proj.weight", weights::Storage::bf16, {4, 2304}, ds_gate},
+            {"fuse_weight", weights::Storage::bf16, {16}, ds_fuse},
+        }};
+        safetensors::write_file(ink_dir / "mtp.safetensors", ds_tensors);
+    }
     const auto j_ink = nlohmann::json::parse(run_cli({"seppia", ink_dir.string(), "--json"}));
     SEPPIA_TEST_CHECK(j_ink.at("is_feasible").get<bool>());
     SEPPIA_TEST_EQ(j_ink.at("spec").at("kind").get<std::string>(), std::string("dspark"));
@@ -698,8 +707,8 @@ void test_sidecar_mtp_plan_and_off_reason_banner() {
         const auto dense_dir = tmp.child("dense_tight");
         test::write_text_file(
             dense_dir / "config.json",
-            R"({"model_type":"gemma4","hidden_size":256,"num_hidden_layers":4,"num_attention_heads":4,
-                "num_key_value_heads":2,"head_dim":64,"intermediate_size":512,"vocab_size":1024})");
+            R"({"model_type":"muse_glimmer","hidden_size":2048,"num_hidden_layers":4,"num_attention_heads":16,
+                "num_key_value_heads":2,"head_dim":128,"intermediate_size":8192,"vocab_size":1024})");
         const std::vector<std::byte> small_embed(16 * 16 * 2, std::byte{0});
         const safetensors::WriteTensor wt{"model.embed_tokens.weight", weights::Storage::bf16,
                                           {16, 16}, small_embed};
@@ -717,10 +726,10 @@ void test_sidecar_mtp_plan_and_off_reason_banner() {
         const auto df_dir = dense_dir / "dflash2";
         test::write_text_file(
             df_dir / "config.json",
-            R"({"architectures":["DFlash2DraftModel"],"hidden_size":256,"intermediate_size":512,
-                "num_hidden_layers":2,"num_attention_heads":4,"num_key_value_heads":2,"head_dim":64,
+            R"({"architectures":["DFlash2DraftModel"],"hidden_size":2048,"intermediate_size":8192,
+                "num_hidden_layers":2,"num_attention_heads":16,"num_key_value_heads":2,"head_dim":128,
                 "vocab_size":1024,"num_target_layers":4,
-                "dflash_config":{"block_size":8,"mask_token_id":0,"target_layer_ids":[0,3]}})");
+                "dflash_config":{"block_size":8,"mask_token_id":0,"selector_rank":16,"selector_top_k":16,"target_layer_ids":[0,3]}})");
         const std::vector<std::byte> big_df(std::size_t{32} << 20, std::byte{0});
         const safetensors::WriteTensor dwt{"fc.weight", weights::Storage::bf16, {4096, 4096},
                                            big_df};

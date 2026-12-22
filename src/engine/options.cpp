@@ -831,16 +831,21 @@ std::optional<std::filesystem::path> discover_drafter_path(const ResolvedOptions
     if (!has_drafter || resolved.profile.drafter == draft::Kind::none) {
         return std::nullopt;
     }
+    const models::Family* fam = models::find_family(detected.family);
     const std::optional<draft::Kind> requested = options.overrides.drafter;
     const bool allow_dflash2 = !requested.has_value() || *requested == draft::Kind::dflash2 ||
                                *requested == draft::Kind::hybrid;
     if (allow_dflash2) {
-        if (auto path = dflash2::discover_checkpoint(options.model_path); path.has_value()) {
+        const dflash2::ArchMatcherFn arch_matcher = fam != nullptr ? fam->matches_arch : nullptr;
+        if (auto path = dflash2::discover_checkpoint(options.model_path, &detected.config,
+                                                     arch_matcher);
+            path.has_value()) {
             return path;
         }
     }
     const bool allow_sidecar = !has_native_mtp &&
                                (!requested.has_value() || *requested == draft::Kind::mtp ||
+                                *requested == draft::Kind::dspark ||
                                 *requested == draft::Kind::hybrid);
     if (allow_sidecar) {
         if (auto path = models::discover_sidecar_drafter(detected.family, options.model_path);

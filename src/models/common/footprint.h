@@ -6,6 +6,8 @@
 #include "core/parse.h"
 #include "kernels/head/pruned_unembed.h"
 #include "models/common/dflash2_config.h"
+#include "models/common/registry.h"
+#include "models/common/vision/probe.h"
 #include "models/common/weight_layout.h"
 #include "seppia/kv.h"
 #include "seppia/memory_plan.h"
@@ -20,6 +22,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -173,6 +176,21 @@ inline std::size_t s8tc_repacked_bytes(const checkpoint::TensorInfo& ti) noexcep
     return row_tiles * col_tiles * sp.s8tc_tile_bytes;
 }
 
+struct TensorNamingSchema {
+    std::span<const std::string_view> embed_stems{};
+    std::span<const std::string_view> head_stems{};
+    std::span<const std::string_view> vision_prefixes{};
+    std::span<const std::string_view> drafter_prefixes{};
+    std::span<const std::string_view> layer_prefixes{};
+    std::span<const std::string_view> expert_markers{};
+    std::span<const std::string_view> host_table_markers{};
+    std::span<const int> safetensors_sublayer_to_layer{};
+    bool auto_discover_mmproj = false;
+};
+
+static_assert(std::is_trivially_copyable_v<TensorNamingSchema>);
+static_assert(!std::is_polymorphic_v<TensorNamingSchema>);
+
 inline std::size_t storage_tensor_bytes(const checkpoint::TensorInfo& ti,
                                         weights::DenseFormat dense_fmt) noexcept {
     std::size_t b = ti.bytes;
@@ -183,7 +201,8 @@ inline std::size_t storage_tensor_bytes(const checkpoint::TensorInfo& ti,
                      dense_fmt == weights::DenseFormat::fp8 ||
                      dense_fmt == weights::DenseFormat::mxfp8)) {
         b /= 2;
-    } else if (is_float && dense_fmt == weights::DenseFormat::int4) {
+    } else if (is_float && (dense_fmt == weights::DenseFormat::int4 ||
+                            dense_fmt == weights::DenseFormat::nvfp4)) {
         b /= 4;
     } else if (!is_float) {
         b = std::max(b, s8tc_repacked_bytes(ti));
@@ -193,8 +212,9 @@ inline std::size_t storage_tensor_bytes(const checkpoint::TensorInfo& ti,
 
 inline std::string_view strip_tensor_weight_suffix(std::string_view name) noexcept {
     constexpr std::string_view k_sfxs[] = {
-        ".weight", ".weight_scale_2", ".weight_scale", ".weight_packed", ".weight_global_scale",
-        ".trellis",
+        ".weight",       ".weight_scale_2", ".weight_scale_inv", ".weight_scale",
+        ".weight_packed", ".weight_global_scale", ".scales",     ".trellis",
+        ".suh",          ".svh",            ".mcg",              ".mul1",
     };
     for (const std::string_view sfx : k_sfxs) {
         if (name.ends_with(sfx)) return name.substr(0, name.size() - sfx.size());
@@ -202,35 +222,65 @@ inline std::string_view strip_tensor_weight_suffix(std::string_view name) noexce
     return {};
 }
 
-inline bool is_embed_tensor_name(std::string_view name) noexcept {
+inline bool span_contains_exact(std::span<const std::string_view> list,
+                                std::string_view val) noexcept {
+    for (const std::string_view s : list) {
+        if (val == s) return true;
+    }
+    return false;
+}
+
+inline bool span_has_prefix(std::span<const std::string_view> list,
+                            std::string_view val) noexcept {
+    for (const std::string_view pfx : list) {
+        if (!pfx.empty() && val.starts_with(pfx)) return true;
+    }
+    return false;
+}
+
+inline bool span_has_substr(std::span<const std::string_view> list,
+                            std::string_view val) noexcept {
+    for (const std::string_view needle : list) {
+        if (!needle.empty() && val.find(needle) != std::string_view::npos) return true;
+    }
+    return false;
+}
+
+inline bool is_embed_tensor_name(std::string_view name,
+                                 const TensorNamingSchema& schema = {}) noexcept {
     const std::string_view stem = strip_tensor_weight_suffix(name);
     if (stem.empty()) return false;
+    if (span_contains_exact(schema.embed_stems, stem)) return true;
     return stem == "token_embd" || stem == "tok_embeddings" || stem == "model.embed_tokens" ||
            stem == "embed_tokens" || stem == "model.language_model.embed_tokens" ||
            stem == "language_model.tok_embeddings" || stem == "language_model.embed_tokens";
 }
 
-inline bool is_head_tensor_name(std::string_view name) noexcept {
+inline bool is_head_tensor_name(std::string_view name,
+                                const TensorNamingSchema& schema = {}) noexcept {
     const std::string_view stem = strip_tensor_weight_suffix(name);
     if (stem.empty()) return false;
+    if (span_contains_exact(schema.head_stems, stem)) return true;
     return stem == "output" || stem == "lm_head" || stem == "model.lm_head" ||
            stem == "model.language_model.lm_head" || stem == "language_model.output" ||
            stem == "language_model.lm_head";
 }
 
-inline bool is_vision_tensor_name(std::string_view name) noexcept {
+inline bool is_vision_tensor_name(std::string_view name,
+                                  const TensorNamingSchema& schema = {}) noexcept {
+    if (span_has_prefix(schema.vision_prefixes, name)) return true;
     return name.starts_with("model.visual.") || name.starts_with("visual.") ||
            name.starts_with("model.vision_tower.") || name.starts_with("model.vision_adapter.") ||
            name.starts_with("model.vision_projection.") || name == "model.vision_projection" ||
            name.starts_with("vision_tower.") || name.starts_with("vision_encoder.") ||
-           name.starts_with("vision_language_adapter.") || name.starts_with("patch_merger.") ||
+           name.starts_with("vision_language_adapter.") ||
+           name.starts_with("vision_language_projection.") || name.starts_with("patch_merger.") ||
            name.starts_with("pre_mm_projector_norm.") || name.starts_with("v.") ||
            name.starts_with("mm.");
 }
 
-template <typename Pred = bool (*)(std::string_view) noexcept>
-inline bool bundle_has_vision_tensors(const std::filesystem::path& path,
-                                      Pred pred = &is_vision_tensor_name) noexcept {
+template <typename Pred>
+inline bool bundle_has_vision_tensors(const std::filesystem::path& path, Pred pred) noexcept {
     if (path.empty()) return false;
     std::error_code ec;
     if (!std::filesystem::exists(path, ec) || ec) return false;
@@ -244,86 +294,47 @@ inline bool bundle_has_vision_tensors(const std::filesystem::path& path,
     return false;
 }
 
-template <typename Pred = bool (*)(std::string_view) noexcept>
-inline std::optional<std::filesystem::path> scan_dir_for_mmproj_gguf(
-    const std::filesystem::path& dir, Pred pred = &is_vision_tensor_name) {
-    namespace fs = std::filesystem;
-    std::error_code ec;
-    if (dir.empty() || !fs::is_directory(dir, ec) || ec) return std::nullopt;
-    std::vector<fs::path> matches;
-    for (fs::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec)) {
-        std::error_code f_ec;
-        if (!it->is_regular_file(f_ec) || f_ec) continue;
-        const std::string name = parse::ascii_lower(os::path_utf8(it->path().filename()));
-        if (name.find("mmproj") != std::string::npos && name.ends_with(".gguf")) {
-            matches.push_back(it->path());
-        }
-    }
-    auto rank = [](const fs::path& p) {
-        const std::string low = parse::ascii_lower(os::path_utf8(p.filename()));
-        if (low.find("bf16") != std::string::npos) return 0;
-        if (low.find("f16") != std::string::npos) return 1;
-        if (low.find("f32") != std::string::npos) return 2;
-        return 3;
-    };
-    std::sort(matches.begin(), matches.end(), [&](const auto& a, const auto& b) {
-        const int ra = rank(a);
-        const int rb = rank(b);
-        return ra != rb ? (ra < rb) : (os::path_utf8(a.filename()) < os::path_utf8(b.filename()));
-    });
-    for (const auto& cand : matches) {
-        if (bundle_has_vision_tensors(cand, pred)) return cand;
-    }
-    return std::nullopt;
-}
-
-template <typename Pred = bool (*)(std::string_view) noexcept>
-inline std::optional<std::filesystem::path> find_mmproj_gguf(
-    const std::filesystem::path& model_path, Pred pred = &is_vision_tensor_name) {
-    namespace fs = std::filesystem;
-    if (model_path.empty()) return std::nullopt;
-    fs::path resolved = model_path;
-    try {
-        resolved = checkpoint::resolve_model_path(model_path);
-    } catch (...) {
-    }
-    std::error_code ec;
-    fs::path dir = fs::is_directory(resolved, ec) ? resolved : resolved.parent_path();
-    if (dir.empty()) dir = fs::path(".");
-    const fs::path canon = fs::weakly_canonical(dir, ec);
-    if (!ec && !canon.empty()) {
-        dir = canon;
-    } else {
-        ec.clear();
-        const fs::path abs = fs::absolute(dir, ec);
-        if (!ec && !abs.empty()) dir = abs.lexically_normal();
-    }
-    if (auto found = scan_dir_for_mmproj_gguf(dir, pred)) return found;
-    if (dir.has_parent_path() && dir.parent_path() != dir) {
-        if (auto found = scan_dir_for_mmproj_gguf(dir.parent_path(), pred)) return found;
-    }
-    return std::nullopt;
-}
-
-inline bool is_drafter_tensor_name(std::string_view name) noexcept {
+inline bool is_drafter_tensor_name(std::string_view name,
+                                   const TensorNamingSchema& schema = {}) noexcept {
+    if (span_has_prefix(schema.drafter_prefixes, name)) return true;
     return name.starts_with("mtp.") || name.starts_with("model.mtp.") ||
            name.starts_with("language_model.mtp.") || name.starts_with("mtp_");
 }
 
-inline int parse_layer_index(std::string_view name) noexcept {
-    const std::string_view prefixes[] = {"blk.", "model.layers.", "model.language_model.layers.",
-                                         "layers."};
-    for (std::string_view pfx : prefixes) {
-        if (!name.starts_with(pfx)) continue;
-        std::size_t pos = pfx.size();
-        int val = 0;
-        bool any = false;
-        while (pos < name.size() && name[pos] >= '0' && name[pos] <= '9') {
-            val = val * 10 + (name[pos] - '0');
-            any = true;
-            ++pos;
-        }
-        if (any && pos < name.size() && name[pos] == '.') return val;
+inline bool is_host_table_tensor_name(std::string_view name,
+                                      const TensorNamingSchema& schema = {}) noexcept {
+    if (span_has_substr(schema.host_table_markers, name)) return true;
+    return name.find("per_layer_token_embd") != std::string_view::npos ||
+           name.find(".ple_embedding.") != std::string_view::npos;
+}
+
+inline int parse_layer_index_with_prefix(std::string_view name, std::string_view pfx) noexcept {
+    if (pfx.empty() || !name.starts_with(pfx)) return -1;
+    std::size_t pos = pfx.size();
+    int val = 0;
+    bool any = false;
+    while (pos < name.size() && name[pos] >= '0' && name[pos] <= '9') {
+        if (val > 1000000) return -1;
+        val = val * 10 + (name[pos] - '0');
+        any = true;
+        ++pos;
+    }
+    return (any && pos < name.size() && name[pos] == '.') ? val : -1;
+}
+
+inline int parse_layer_index(std::string_view name,
+                             const TensorNamingSchema& schema = {}) noexcept {
+    for (const std::string_view pfx : schema.layer_prefixes) {
+        if (const int idx = parse_layer_index_with_prefix(name, pfx); idx >= 0) return idx;
+    }
+    constexpr std::string_view k_prefixes[] = {
+        "blk.",
+        "model.layers.",
+        "model.language_model.layers.",
+        "layers.",
+    };
+    for (const std::string_view pfx : k_prefixes) {
+        if (const int idx = parse_layer_index_with_prefix(name, pfx); idx >= 0) return idx;
     }
     return -1;
 }
@@ -333,10 +344,21 @@ inline bool is_embedded_mtp_layer_tensor(std::string_view name, int num_layers) 
     return parse_layer_index(name) >= num_layers;
 }
 
-inline bool is_moe_expert_tensor_name(std::string_view name) noexcept {
+inline bool is_moe_expert_tensor_name(std::string_view name,
+                                      const TensorNamingSchema& schema = {}) noexcept {
+    if (span_has_substr(schema.expert_markers, name)) return true;
     return name.find("_exps.weight") != std::string_view::npos ||
+           name.find("_exps.scale") != std::string_view::npos ||
            name.find(".mlp.experts.") != std::string_view::npos ||
            name.find(".experts.") != std::string_view::npos;
+}
+
+inline bool is_moe_aux_meta_tensor(std::string_view name) noexcept {
+    return name.ends_with(".bias") || name.ends_with("_bias") || name.ends_with(".scale") ||
+           name.ends_with("_scale") || name.ends_with("_scale_inv") ||
+           name.ends_with("_scale_2") || name.ends_with("_amax") ||
+           name.ends_with("_denominator") || name.ends_with(".scales") || name.ends_with(".suh") ||
+           name.ends_with(".svh") || name.ends_with(".mcg") || name.ends_with(".mul1");
 }
 
 constexpr bool supports_cpu_miss_compute_format(weights::ExpertFormat fmt,
@@ -454,20 +476,17 @@ inline std::size_t estimate_pruned_unembed_bytes(int vocab_rows, int hidden,
 }
 
 inline gpu::ModelFootprint probe_standard_footprint(
-    const std::filesystem::path& model_path, const ModelConfig& cfg,
-    const gpu::Profile& profile,
-    std::span<const std::pair<std::filesystem::path, float>> loras,
-    const std::optional<std::filesystem::path>& vision_path = std::nullopt,
-    const std::optional<std::filesystem::path>& ple_path = std::nullopt,
-    const std::optional<std::filesystem::path>& drafter_path = std::nullopt,
-    bool has_drafter = false, bool use_pruned_unembed = true) {
+    const FootprintProbeInput& in, const TensorNamingSchema& schema = {},
+    checkpoint::Bundle* bundle_out = nullptr) {
+    const ModelConfig& cfg = in.config;
+    const gpu::Profile& profile = in.profile;
     gpu::ModelFootprint fp{};
     if (cfg.is_mla()) {
         fill_mla_kv_footprints(cfg, fp, kv::Format::fp8, true);
     } else {
         fill_gqa_kv_footprints(cfg, fp, kv::Format::fp8, true);
     }
-    fp.lora_bytes = sum_lora_bytes(loras);
+    fp.lora_bytes = sum_lora_bytes(in.loras);
 
     const std::size_t hidden = static_cast<std::size_t>(std::max(1, cfg.hidden));
     const std::size_t vocab = static_cast<std::size_t>(std::max(1, cfg.vocab_size));
@@ -481,22 +500,29 @@ inline gpu::ModelFootprint probe_standard_footprint(
     fp.bytes_per_slot_state = std::size_t{16} << 20;
 
     std::vector<std::filesystem::path> extras;
-    const bool has_ple_override = ple_path.has_value() && !ple_path->empty();
-    if (has_ple_override) extras.push_back(*ple_path);
+    extras.reserve(in.extra_weights.size() + 1u);
+    for (const std::filesystem::path& extra : in.extra_weights) {
+        if (!extra.empty()) extras.push_back(extra);
+    }
+    const bool has_ple_override = in.ple_path.has_value() && !in.ple_path->empty();
+    if (has_ple_override &&
+        std::find(extras.begin(), extras.end(), *in.ple_path) == extras.end()) {
+        extras.push_back(*in.ple_path);
+    }
 
-    if (model_path.empty()) {
+    if (in.model_path.empty()) {
         fp.embed_bytes = vocab * hidden * sizeof(uint16_t);
         fp.lm_head_bytes = vocab * hidden * sizeof(uint16_t);
         fp.pruned_unembed_bytes = estimate_pruned_unembed_bytes(
             cfg.vocab_size, cfg.hidden, weights::Storage::bf16, profile.precision.dense,
-            use_pruned_unembed);
-        if (has_drafter && drafter_path.has_value() && !drafter_path->empty()) {
-            fp.drafter_bytes = probe_external_drafter_bytes(*drafter_path, profile);
+            in.use_pruned_unembed);
+        if (in.has_drafter && in.drafter_path.has_value() && !in.drafter_path->empty()) {
+            fp.drafter_bytes = probe_external_drafter_bytes(*in.drafter_path, profile);
         }
         return fp;
     }
 
-    checkpoint::Bundle bundle(model_path, extras,
+    checkpoint::Bundle bundle(in.model_path, extras,
                               checkpoint::BundleOptions{.allow_override = has_ple_override});
     bool has_separate_head = false;
     bool has_embed = false;
@@ -512,38 +538,46 @@ inline gpu::ModelFootprint probe_standard_footprint(
     for (const std::string_view name : bundle.names()) {
         const checkpoint::TensorInfo* ti = bundle.find(name);
         if (ti == nullptr) continue;
-        if (name.find("per_layer_token_embd") != std::string_view::npos ||
-            name.find(".ple_embedding.") != std::string_view::npos) {
+        if (is_host_table_tensor_name(name, schema)) {
             fp.aux_mmap_bytes += ti->bytes;
             continue;
         }
-        if (is_vision_tensor_name(name)) {
+        if (is_vision_tensor_name(name, schema)) {
             fp.vision_bytes += math::align_up(ti->bytes, std::size_t{256});
             continue;
         }
-        if (is_drafter_tensor_name(name) || is_embedded_mtp_layer_tensor(name, cfg.num_layers)) {
+        if (is_drafter_tensor_name(name, schema) ||
+            is_embedded_mtp_layer_tensor(name, cfg.num_layers)) {
             embedded_drafter_bytes += math::align_up(ti->bytes, std::size_t{256});
             continue;
         }
-        if (is_embed_tensor_name(name)) {
+        if (is_embed_tensor_name(name, schema)) {
             has_embed = true;
             if (!embed_storage.has_value()) embed_storage = ti->storage;
             embed_raw += math::align_up(ti->bytes, std::size_t{256});
             continue;
         }
-        if (is_head_tensor_name(name)) {
+        if (is_head_tensor_name(name, schema)) {
             has_separate_head = true;
             if (!head_storage.has_value()) head_storage = ti->storage;
             fp.lm_head_bytes +=
                 math::align_up(std::max(ti->bytes, s8tc_repacked_bytes(*ti)), std::size_t{256});
             continue;
         }
-        if (cfg.experts > 0 && is_moe_expert_tensor_name(name)) {
-            const int l = parse_layer_index(name);
-            if (l >= 0 && static_cast<std::size_t>(l) < layer_expert_total.size()) {
+        if (cfg.experts > 0 && is_moe_expert_tensor_name(name, schema)) {
+            int l = parse_layer_index(name, schema);
+            if (l >= 0 && !schema.safetensors_sublayer_to_layer.empty() &&
+                !name.starts_with("blk.") &&
+                static_cast<std::size_t>(l) < schema.safetensors_sublayer_to_layer.size()) {
+                l = schema.safetensors_sublayer_to_layer[static_cast<std::size_t>(l)];
+            }
+            if (l >= 0 && l < 4096) {
+                if (static_cast<std::size_t>(l) >= layer_expert_total.size()) {
+                    layer_expert_total.resize(static_cast<std::size_t>(l) + 1u, 0u);
+                }
                 layer_expert_total[static_cast<std::size_t>(l)] +=
                     math::align_up(ti->bytes, std::size_t{256});
-                if (!name.ends_with(".bias") && !name.ends_with("_bias")) {
+                if (!is_moe_aux_meta_tensor(name)) {
                     has_moe_weight_tensor = true;
                     const auto fmt = model::storage_to_expert(ti->storage);
                     if (!fmt.has_value() ||
@@ -551,8 +585,8 @@ inline gpu::ModelFootprint probe_standard_footprint(
                         all_moe_mxfp4_row_major = false;
                     }
                 }
+                continue;
             }
-            continue;
         }
         fp.static_dense_bytes += storage_tensor_bytes(*ti, profile.precision.dense);
         if (bundle.gguf() != nullptr && ti->shape.size() == 2 &&
@@ -593,29 +627,28 @@ inline gpu::ModelFootprint probe_standard_footprint(
     if (eff_head_storage.has_value()) {
         fp.pruned_unembed_bytes = estimate_pruned_unembed_bytes(
             cfg.vocab_size, cfg.hidden, *eff_head_storage, profile.precision.dense,
-            use_pruned_unembed);
+            in.use_pruned_unembed);
     }
 
-    if (fp.vision_bytes == 0) {
-        std::optional<std::filesystem::path> eff_vision = vision_path;
-        if ((!eff_vision.has_value() || eff_vision->empty()) && !model_path.empty()) {
-            eff_vision = find_mmproj_gguf(model_path);
-        }
-        if (eff_vision.has_value() && !eff_vision->empty()) {
-            std::error_code ec;
-            if (std::filesystem::is_regular_file(*eff_vision, ec) && !ec) {
-                fp.vision_bytes =
-                    static_cast<std::size_t>(std::filesystem::file_size(*eff_vision, ec));
-            }
+    std::optional<std::filesystem::path> eff_vision_path = in.vision_path;
+    if ((!eff_vision_path.has_value() || eff_vision_path->empty()) && fp.vision_bytes == 0 &&
+        schema.auto_discover_mmproj) {
+        eff_vision_path = vision::find_compatible_mmproj(in.model_path, cfg);
+    }
+    if (eff_vision_path.has_value() && !eff_vision_path->empty() && fp.vision_bytes == 0) {
+        std::error_code ec;
+        if (std::filesystem::is_regular_file(*eff_vision_path, ec) && !ec) {
+            fp.vision_bytes =
+                static_cast<std::size_t>(std::filesystem::file_size(*eff_vision_path, ec));
         }
     }
     if (fp.vision_bytes > 0) {
         fp.vision_dynamic_peak_bytes = fp.vision_bytes + (std::size_t{128} << 20);
     }
-    if (has_drafter) {
+    if (in.has_drafter) {
         const std::size_t ext_drafter =
-            (drafter_path.has_value() && !drafter_path->empty())
-                ? probe_external_drafter_bytes(*drafter_path, profile)
+            (in.drafter_path.has_value() && !in.drafter_path->empty())
+                ? probe_external_drafter_bytes(*in.drafter_path, profile)
                 : std::size_t{0};
         if (ext_drafter > 0) {
             fp.drafter_bytes = ext_drafter;
@@ -627,13 +660,13 @@ inline gpu::ModelFootprint probe_standard_footprint(
     }
 
     if (cfg.experts > 0) {
-        for (int l = 0; l < cfg.num_layers; ++l) {
-            const std::size_t layer_bytes = layer_expert_total[static_cast<std::size_t>(l)];
+        for (std::size_t l = 0; l < layer_expert_total.size(); ++l) {
+            const std::size_t layer_bytes = layer_expert_total[l];
             if (layer_bytes == 0) continue;
             const std::size_t slab =
                 math::ceil_div(layer_bytes, static_cast<std::size_t>(cfg.experts));
             fp.moe_layers.push_back(gpu::LayerExpertFootprint{
-                .layer = l,
+                .layer = static_cast<int>(l),
                 .experts = cfg.experts,
                 .top_k = cfg.top_k,
                 .expert_slab_bytes = slab,
@@ -642,6 +675,10 @@ inline gpu::ModelFootprint probe_standard_footprint(
         }
         fp.supports_cpu_miss_compute =
             has_moe_weight_tensor && all_moe_mxfp4_row_major && !fp.moe_layers.empty();
+    }
+
+    if (bundle_out != nullptr) {
+        *bundle_out = std::move(bundle);
     }
     return fp;
 }

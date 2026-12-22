@@ -1,5 +1,6 @@
 #include "models/qwen4/probe.h"
 
+#include "models/common/dflash2_config.h"
 #include "models/common/footprint.h"
 #include "models/common/probe.h"
 #include "models/qwen4/arch.h"
@@ -7,7 +8,9 @@
 #include "seppia/vram.h"
 
 #include <algorithm>
+#include <array>
 #include <cstdint>
+#include <string_view>
 
 namespace seppia::models::qwen4 {
 namespace {
@@ -139,24 +142,70 @@ std::size_t estimate_checkpoint_state_bytes(const ModelConfig& cfg, kv::Format k
     return gdn_b + ple_b + seal_b + tail_b;
 }
 
+constexpr std::array<std::string_view, 3> k_qwen4_embed_stems = {
+    "token_embd",
+    "model.embed_tokens",
+    "model.language_model.embed_tokens",
+};
+constexpr std::array<std::string_view, 4> k_qwen4_head_stems = {
+    "output",
+    "lm_head",
+    "model.lm_head",
+    "model.language_model.lm_head",
+};
+constexpr std::array<std::string_view, 4> k_qwen4_vision_prefixes = {
+    "model.visual.",
+    "visual.",
+    "v.",
+    "mm.",
+};
+constexpr std::array<std::string_view, 2> k_qwen4_drafter_prefixes = {
+    "mtp.",
+    "model.mtp.",
+};
+constexpr std::array<std::string_view, 3> k_qwen4_layer_prefixes = {
+    "blk.",
+    "model.layers.",
+    "model.language_model.layers.",
+};
+constexpr std::array<std::string_view, 4> k_qwen4_expert_markers = {
+    "_exps.weight",
+    "_exps.scale",
+    ".mlp.experts.",
+    ".experts.",
+};
+constexpr std::array<std::string_view, 2> k_qwen4_host_table_markers = {
+    "per_layer_token_embd",
+    ".ple_embedding.",
+};
+
+constexpr TensorNamingSchema k_qwen4_schema{
+    .embed_stems = k_qwen4_embed_stems,
+    .head_stems = k_qwen4_head_stems,
+    .vision_prefixes = k_qwen4_vision_prefixes,
+    .drafter_prefixes = k_qwen4_drafter_prefixes,
+    .layer_prefixes = k_qwen4_layer_prefixes,
+    .expert_markers = k_qwen4_expert_markers,
+    .host_table_markers = k_qwen4_host_table_markers,
+    .auto_discover_mmproj = true,
+};
+
+draft::Kind drafter_for_path(const std::filesystem::path& path) {
+    return dflash2::is_dflash2_checkpoint(path) ? draft::Kind::dflash2 : draft::Kind::none;
+}
+
 gpu::ModelFootprint probe_qwen4_footprint(const FootprintProbeInput& in) {
-    const ModelConfig cfg = in.config.hidden > 0 ? in.config : default_config();
-    gpu::ModelFootprint fp =
-        probe_standard_footprint(in.model_path, cfg, in.profile, in.loras, in.vision_path,
-                                 in.ple_path, in.drafter_path, in.has_drafter,
-                                 in.use_pruned_unembed);
+    FootprintProbeInput eff = in;
+    if (eff.config.hidden == 0) eff.config = default_config();
+    const ModelConfig& cfg = eff.config;
+    checkpoint::Bundle bundle;
+    gpu::ModelFootprint fp = probe_standard_footprint(eff, k_qwen4_schema, &bundle);
     const int eff_prefill_chunk =
         std::clamp(in.profile.prefill_chunk_tokens, 1, k_max_prefill_chunk_tokens);
     fp.prefill_peak_bytes = estimate_prefill_scratch_bytes(
         std::min(eff_prefill_chunk, k_min_vram_clamped_chunk), cfg.hidden);
     fp.supports_nvme_experts = false;
-    bool is_safetensors = false;
-    if (!in.model_path.empty()) {
-        try {
-            is_safetensors = checkpoint::Bundle(in.model_path).gguf() == nullptr;
-        } catch (...) {
-        }
-    }
+    const bool is_safetensors = !in.model_path.empty() && bundle.gguf() == nullptr;
     const weights::DenseFormat dense_fmt = in.profile.precision.dense;
     if (is_safetensors &&
         (dense_fmt == weights::DenseFormat::fp8 || dense_fmt == weights::DenseFormat::mxfp8 ||
@@ -358,6 +407,7 @@ const Family& family() noexcept {
         .probe_footprint = &probe_qwen4_footprint,
         .caps =
             FamilyCaps{
+                .has_runtime = true,
                 .default_drafter = draft::Kind::mtp,
                 .default_drafter_requires_mtp = true,
                 .supports_peer_vram_experts = false,
@@ -366,6 +416,7 @@ const Family& family() noexcept {
                 .max_verify_nodes = 16,
                 .max_dflash2_cascade_passes = 2,
             },
+        .drafter_for_path = &drafter_for_path,
     };
     return k_family;
 }

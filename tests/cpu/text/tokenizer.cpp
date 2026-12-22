@@ -825,5 +825,99 @@ int main() {
             for (std::thread& th : threads) th.join();
             SEPPIA_TEST_EQ(errs.load(std::memory_order_acquire), 0);
         }
+
+        {
+            const seppia::test::TempDir btmp("seppia_tok_boundary");
+            const auto syms = byte_symbols();
+            const auto base_byte_vocab = [&]() {
+                Json v = Json::object();
+                for (int b = 0; b < 256; ++b) v[syms[static_cast<std::size_t>(b)]] = b;
+                return v;
+            };
+            const auto make_tok_json = [](Json vocab, Json added) {
+                return Json{
+                    {"model",
+                     {{"type", "BPE"}, {"vocab", std::move(vocab)}, {"merges", Json::array()}}},
+                    {"pre_tokenizer",
+                     {{"type", "Sequence"},
+                      {"pretokenizers",
+                       Json::array({{{"type", "Split"},
+                                     {"pattern", {{"Regex", std::string(k_split_pattern)}}},
+                                     {"behavior", "Isolated"},
+                                     {"invert", false}},
+                                    {{"type", "ByteLevel"},
+                                     {"add_prefix_space", false},
+                                     {"use_regex", false}}})}}},
+                    {"decoder", {{"type", "ByteLevel"}}},
+                    {"added_tokens", std::move(added)},
+                }
+                    .dump();
+            };
+
+            SEPPIA_TEST_THROWS(
+                (void)Tokenizer::from_json(make_tok_json(
+                    base_byte_vocab(),
+                    Json::array({{{"id", -1}, {"content", "<bad>"}, {"special", true}}}))),
+                std::invalid_argument);
+            SEPPIA_TEST_THROWS(
+                (void)Tokenizer::from_json(make_tok_json(
+                    base_byte_vocab(),
+                    Json::array({{{"id", 2147483647}, {"content", "<max>"}, {"special", true}}}))),
+                std::invalid_argument);
+            SEPPIA_TEST_THROWS(
+                (void)Tokenizer::from_json(make_tok_json(
+                    base_byte_vocab(),
+                    Json::array({{{"id", 16777217}, {"content", "<big>"}, {"special", true}}}))),
+                std::invalid_argument);
+
+            const std::filesystem::path str_dir = btmp.child("bos_eos_str");
+            std::filesystem::create_directories(str_dir);
+            Json str_vocab = base_byte_vocab();
+            str_vocab["<s>"] = 256;
+            seppia::test::write_text_file(
+                str_dir / "tokenizer.json",
+                make_tok_json(
+                    std::move(str_vocab),
+                    Json::array({{{"id", 257}, {"content", "</s>"}, {"special", true}}})));
+            seppia::test::write_text_file(str_dir / "tokenizer_config.json",
+                                          R"({"bos_token":"<s>","eos_token":"</s>"})");
+            const Tokenizer tok_str = Tokenizer::load(str_dir);
+            SEPPIA_TEST_CHECK(tok_str.bos_token_id().has_value() && *tok_str.bos_token_id() == 256);
+            SEPPIA_TEST_CHECK(tok_str.eos_token_id().has_value() && *tok_str.eos_token_id() == 257);
+
+            const std::filesystem::path obj_dir = btmp.child("bos_eos_obj");
+            std::filesystem::create_directories(obj_dir);
+            seppia::test::write_text_file(
+                obj_dir / "tokenizer.json",
+                make_tok_json(base_byte_vocab(),
+                              Json::array({{{"id", 256}, {"content", "<|bos|>"}, {"special", true}},
+                                           {{"id", 257}, {"content", "<|eos|>"}, {"special", true}}})));
+            seppia::test::write_text_file(
+                obj_dir / "tokenizer_config.json",
+                R"({"bos_token":{"content":"<|bos|>"},"eos_token":{"content":"<|eos|>"}})");
+            const Tokenizer tok_obj = Tokenizer::load(obj_dir);
+            SEPPIA_TEST_CHECK(tok_obj.bos_token_id().has_value() && *tok_obj.bos_token_id() == 256);
+            SEPPIA_TEST_CHECK(tok_obj.eos_token_id().has_value() && *tok_obj.eos_token_id() == 257);
+
+            const std::filesystem::path sp_gguf = btmp.child("sentencepiece_tok.gguf");
+            seppia::test::GgufWriter spw;
+            spw.header(0, 3);
+            spw.kv_str("general.architecture", "qwen35");
+            spw.kv_str("tokenizer.ggml.model", "llama");
+            const std::vector<std::string> sp_toks = {"<unk>", "<s>", "</s>", "hello"};
+            spw.kv_str_array("tokenizer.ggml.tokens", sp_toks);
+            spw.emit_tensors(32);
+            spw.write_to(sp_gguf);
+            bool sp_threw = false;
+            try {
+                const seppia::gguf::File gf(sp_gguf);
+                (void)Tokenizer::from_gguf(gf);
+            } catch (const std::exception& e) {
+                const std::string m = e.what();
+                sp_threw = m.find("SentencePiece") != std::string::npos ||
+                           m.find("unsupported") != std::string::npos;
+            }
+            SEPPIA_TEST_CHECK(sp_threw);
+        }
     });
 }

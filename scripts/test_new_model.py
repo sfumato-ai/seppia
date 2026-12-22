@@ -101,6 +101,13 @@ def assert_template_invariants(
     assert probe_cpp.index(".chat_dialect") < probe_cpp.index(".probe_footprint"), (
         f"{family}: Family designated initializers must match declaration order"
     )
+    assert "TensorNamingSchema" in probe_cpp, f"{family}: probe.cpp must emit TensorNamingSchema"
+    assert "probe_standard_footprint(eff, k_schema)" in probe_cpp, (
+        f"{family}: probe.cpp must call single-open probe_standard_footprint(eff, k_schema)"
+    )
+    assert "FamilyCaps{" in probe_cpp and ".has_runtime = true" in probe_cpp, (
+        f"{family}: probe.cpp must emit FamilyCaps with has_runtime = true"
+    )
     internal_h = (fam_dir / "internal.h").read_text(encoding="utf-8")
     assert "nn::RmsNorm<__nv_bfloat16>" in internal_h, f"{family}: RmsNorm must specify template arg"
     assert '#include "models/common/batch.h"' in internal_h, f"{family}: must use shared models/common/batch.h"

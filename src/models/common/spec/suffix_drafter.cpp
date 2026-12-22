@@ -24,15 +24,16 @@ namespace {
 
 class SuffixDrafter final : public Drafter {
   public:
-    SuffixDrafter(const Settings& settings, int max_ctx_tokens, Stream stream)
+    SuffixDrafter(const Settings& settings, int max_ctx_tokens, Stream stream, int vocab_size)
         : max_tokens_(std::clamp(settings.max_tokens, 1, k_suffix_max_tokens)),
           wide_max_tokens_(wide_max_tokens(settings.max_tokens_explicit, settings.max_tokens)),
           slot_pool_(k_suffix_placeholder_sentinel, std::max(max_ctx_tokens, k_suffix_hist_cap)),
           buf_dev_(static_cast<std::size_t>(max_tokens_ + 1) * sizeof(int32_t)),
           upload_done_(cuda::Event::create(cudaEventDisableTiming)),
           last_stream_(stream) {
+        if (vocab_size > 0) slot_pool_.slot(0).set_vocab_size(vocab_size);
         if (settings.suffix_corpus_path.has_value()) {
-            slot_pool_.slot(0).load_corpus(*settings.suffix_corpus_path);
+            slot_pool_.slot(0).load_corpus(*settings.suffix_corpus_path, vocab_size);
         }
         const std::size_t stage_bytes = static_cast<std::size_t>(max_tokens_ + 1) * sizeof(int32_t);
         stage_pinned_ = cuda::try_pin(stage_bytes);
@@ -235,8 +236,8 @@ class SuffixDrafter final : public Drafter {
 }  // namespace
 
 std::unique_ptr<Drafter> make_suffix_drafter(const Settings& settings, int max_ctx_tokens,
-                                             Stream stream) {
-    return std::make_unique<SuffixDrafter>(settings, max_ctx_tokens, stream);
+                                             Stream stream, int vocab_size) {
+    return std::make_unique<SuffixDrafter>(settings, max_ctx_tokens, stream, vocab_size);
 }
 
 }  // namespace seppia::draft

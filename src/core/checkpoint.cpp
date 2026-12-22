@@ -48,11 +48,72 @@ bool is_non_part1_pack_stem(const std::filesystem::path& path) {
     return !(d0 == '0' && d1 == '1');
 }
 
-bool is_sidecar_gguf(std::string_view lower_filename) noexcept {
-    return lower_filename.starts_with("mmproj") || lower_filename.starts_with("dspark") ||
-           lower_filename.starts_with("dflash-") || is_mtp_sidecar_gguf(lower_filename) ||
-           lower_filename == "ple.gguf" || lower_filename.starts_with("ple-") ||
-           lower_filename.starts_with("ple_");
+bool has_safetensors_in_dir(const std::filesystem::path& dir) {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    for (fs::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec)) {
+        std::error_code f_ec;
+        if (!it->is_regular_file(f_ec)) continue;
+        if (has_safetensors_extension(it->path())) return true;
+    }
+    return false;
+}
+
+bool is_safe_path_component(std::string_view comp) noexcept {
+    if (comp.empty() || comp == "." || comp == "..") return false;
+    for (const char c : comp) {
+        if (c == '/' || c == '\\' || c == '\0' || c == ':') return false;
+    }
+    return true;
+}
+
+bool is_safe_relative_subpath(std::string_view subpath) noexcept {
+    if (subpath.empty()) return true;
+    if (subpath.front() == '/' || subpath.front() == '\\') return false;
+    std::size_t pos = 0;
+    while (pos < subpath.size()) {
+        const std::size_t slash = subpath.find('/', pos);
+        const std::string_view comp =
+            (slash == std::string_view::npos) ? subpath.substr(pos)
+                                              : subpath.substr(pos, slash - pos);
+        if (slash == subpath.size() - 1 && comp.empty()) break;
+        if (!is_safe_path_component(comp)) return false;
+        if (slash == std::string_view::npos) break;
+        pos = slash + 1;
+    }
+    return true;
+}
+
+bool snapshot_has_model_files(const std::filesystem::path& snap_dir) {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    for (fs::directory_iterator it(snap_dir, ec), end; !ec && it != end; it.increment(ec)) {
+        std::error_code e_ec;
+        const fs::path p = it->path();
+        if (it->is_regular_file(e_ec)) {
+            const std::string name = parse::ascii_lower(os::path_utf8(p.filename()));
+            if (name == "config.json" || name == "params.json" || has_safetensors_extension(p) ||
+                has_gguf_extension(p) || has_pack_extension(p)) {
+                return true;
+            }
+            continue;
+        }
+        e_ec.clear();
+        if (!it->is_directory(e_ec)) continue;
+        const std::string dname = os::path_utf8(p.filename());
+        if (dname.empty() || dname.front() == '.') continue;
+        std::error_code sub_ec;
+        for (fs::directory_iterator sit(p, sub_ec), send; !sub_ec && sit != send;
+             sit.increment(sub_ec)) {
+            std::error_code sf_ec;
+            if (!sit->is_regular_file(sf_ec)) continue;
+            const fs::path sp = sit->path();
+            if (has_gguf_extension(sp) || has_safetensors_extension(sp) || has_pack_extension(sp)) {
+                return true;
+            }
+        }
+    }
+    return false;
 }
 
 std::filesystem::path make_gguf_shard_path(const std::filesystem::path& sample_path,
@@ -281,11 +342,40 @@ bool is_gguf_file(const std::filesystem::path& path) {
     }
 }
 
+bool is_mmproj_gguf(std::string_view lower_filename) noexcept {
+    return lower_filename.ends_with(".gguf") &&
+           lower_filename.find("mmproj") != std::string_view::npos;
+}
+
 bool is_mtp_sidecar_gguf(std::string_view lower_filename) noexcept {
     if (!lower_filename.ends_with(".gguf")) return false;
-    return lower_filename == "mtp.gguf" || lower_filename.starts_with("mtp-") ||
-           lower_filename.starts_with("mtp_") || lower_filename.ends_with("-mtp.gguf") ||
-           lower_filename.ends_with("_mtp.gguf");
+    return lower_filename.starts_with("mtp") || lower_filename.ends_with("-mtp.gguf") ||
+           lower_filename.ends_with("_mtp.gguf") ||
+           lower_filename.find("-mtp-") != std::string_view::npos ||
+           lower_filename.find("_mtp_") != std::string_view::npos;
+}
+
+bool is_sidecar_gguf(std::string_view lower_filename) noexcept {
+    if (!lower_filename.ends_with(".gguf")) return false;
+    return is_mmproj_gguf(lower_filename) || is_mtp_sidecar_gguf(lower_filename) ||
+           lower_filename.starts_with("dflash") || lower_filename.starts_with("dspark") ||
+           lower_filename.starts_with("ple");
+}
+
+bool is_sidecar_drafter_entry(std::string_view lower_filename, bool is_file) noexcept {
+    if (!is_file) return lower_filename == "mtp";
+    if (lower_filename == "mtp.safetensors") return true;
+    if (!lower_filename.ends_with(".gguf")) return false;
+    return is_mtp_sidecar_gguf(lower_filename) || lower_filename.starts_with("dspark");
+}
+
+int sidecar_quant_rank(const std::filesystem::path& path) noexcept {
+    const std::string lower = parse::ascii_lower(os::path_utf8(path.filename()));
+    if (lower.find("bf16") != std::string::npos) return 0;
+    if (lower.find("f16") != std::string::npos) return 1;
+    if (lower.find("q8_0") != std::string::npos) return 2;
+    if (lower.find("f32") != std::string::npos) return 3;
+    return 4;
 }
 
 bool is_checkpoint_file(const std::filesystem::path& path) noexcept {
@@ -403,9 +493,13 @@ std::filesystem::path resolve_hf_hub_entry(const std::filesystem::path& hub_root
         repo = repo_rev.substr(0, at);
         rev = repo_rev.substr(at + 1);
     }
-    if (repo.empty() || rev.empty() || org == "." || org == ".." || repo == "." || repo == "..") {
+    if (!is_safe_path_component(org) || !is_safe_path_component(repo) ||
+        !is_safe_path_component(rev) || !is_safe_relative_subpath(subpath)) {
         return {};
     }
+    const fs::path subpath_fs = subpath.empty() ? fs::path{} : os::path_from_utf8(subpath);
+    if (!subpath_fs.empty() && subpath_fs.is_absolute()) return {};
+
     const fs::path repo_dir =
         hub_root / os::path_from_utf8("models--" + std::string(org) + "--" + std::string(repo));
     std::error_code ec;
@@ -419,31 +513,41 @@ std::filesystem::path resolve_hf_hub_entry(const std::filesystem::path& hub_root
         const fs::path ref_file = repo_dir / "refs" / os::path_from_utf8(rev);
         if (fs::is_regular_file(ref_file, ec)) {
             const std::string sha = trim_ascii(os::read_text(ref_file));
-            if (!sha.empty()) {
-                const fs::path cand = repo_dir / "snapshots" / os::path_from_utf8(sha);
-                if (fs::is_directory(cand, ec)) snap_dir = cand;
-            }
+            if (!is_safe_path_component(sha)) return {};
+            const fs::path cand = repo_dir / "snapshots" / os::path_from_utf8(sha);
+            if (fs::is_directory(cand, ec)) snap_dir = cand;
         }
     }
-    if (snap_dir.empty()) {
+    if (snap_dir.empty() && rev == "main") {
         const fs::path snaps = repo_dir / "snapshots";
         if (fs::is_directory(snaps, ec)) {
             fs::file_time_type best_time{};
+            std::string best_name;
             bool have_best = false;
             for (fs::directory_iterator it(snaps, ec), end; !ec && it != end; it.increment(ec)) {
                 std::error_code d_ec;
                 if (!it->is_directory(d_ec)) continue;
+                const fs::path cand = it->path();
+                if (!snapshot_has_model_files(cand)) continue;
+                if (!subpath_fs.empty()) {
+                    std::error_code sub_ec;
+                    if (!fs::exists(cand / subpath_fs, sub_ec) || sub_ec) continue;
+                }
                 const auto wt = it->last_write_time(d_ec);
-                if (!have_best || (!d_ec && wt > best_time)) {
-                    snap_dir = it->path();
+                const std::string name = os::path_utf8(cand.filename());
+                const bool newer =
+                    !have_best || (!d_ec && (wt > best_time || (wt == best_time && name > best_name)));
+                if (newer) {
+                    snap_dir = cand;
                     if (!d_ec) best_time = wt;
+                    best_name = name;
                     have_best = true;
                 }
             }
         }
     }
     if (snap_dir.empty()) return {};
-    const fs::path target = subpath.empty() ? snap_dir : (snap_dir / os::path_from_utf8(subpath));
+    const fs::path target = subpath_fs.empty() ? snap_dir : (snap_dir / subpath_fs);
     return fs::exists(target, ec) ? target : fs::path{};
 }
 
@@ -512,8 +616,9 @@ std::filesystem::path resolve_model_path(const std::filesystem::path& path) {
         throw std::runtime_error("model path is not a regular file or directory: " +
                                  os::path_utf8(located));
     }
-    if (fs::is_regular_file(located / "config.json", ec) ||
-        fs::is_regular_file(located / "params.json", ec)) {
+    if ((fs::is_regular_file(located / "config.json", ec) ||
+         fs::is_regular_file(located / "params.json", ec)) &&
+        has_safetensors_in_dir(located)) {
         return located;
     }
 
@@ -539,6 +644,80 @@ std::filesystem::path resolve_model_path(const std::filesystem::path& path) {
                                    "pass the desired checkpoint file or subdirectory directly");
     }
     return located;
+}
+
+SidecarSearchDirs sidecar_search_dirs(const std::filesystem::path& model_path) {
+    namespace fs = std::filesystem;
+    SidecarSearchDirs out{};
+    if (model_path.empty()) return out;
+
+    fs::path resolved = model_path;
+    try {
+        resolved = resolve_model_path(model_path);
+    } catch (...) {
+    }
+    std::error_code ec;
+    fs::path abs = fs::weakly_canonical(resolved, ec);
+    if (ec || abs.empty()) {
+        ec.clear();
+        abs = fs::absolute(resolved, ec).lexically_normal();
+    }
+    const bool is_file = fs::is_regular_file(abs, ec);
+    ec.clear();
+    if (is_file) out.model_file = abs;
+    fs::path dir = fs::is_directory(abs, ec) ? abs : abs.parent_path();
+    ec.clear();
+    if (dir.empty()) dir = fs::current_path(ec);
+    out.primary_dir = dir;
+    if (!dir.empty() && dir.has_parent_path() && dir.parent_path() != dir) {
+        out.parent_dir = dir.parent_path();
+    }
+    return out;
+}
+
+std::vector<std::filesystem::path> discover_sidecar_ggufs(
+    const std::filesystem::path& model_path,
+    bool (*matcher)(std::string_view lower_filename) noexcept, bool search_parent) {
+    namespace fs = std::filesystem;
+    std::vector<fs::path> out;
+    if (model_path.empty() || matcher == nullptr) return out;
+
+    const SidecarSearchDirs dirs = sidecar_search_dirs(model_path);
+    auto append_dir = [&](const fs::path& dir) {
+        if (dir.empty()) return;
+        std::error_code ec;
+        if (!fs::is_directory(dir, ec) || ec) return;
+        std::vector<fs::path> matches;
+        for (fs::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec)) {
+            std::error_code f_ec;
+            if (!it->is_regular_file(f_ec) || f_ec) continue;
+            const fs::path cand = it->path();
+            if (!dirs.model_file.empty()) {
+                std::error_code eq_ec;
+                if (cand == dirs.model_file || (fs::equivalent(cand, dirs.model_file, eq_ec) && !eq_ec)) {
+                    continue;
+                }
+            }
+            const std::string lower = parse::ascii_lower(os::path_utf8(cand.filename()));
+            if (lower.ends_with(".gguf") && matcher(lower)) {
+                matches.push_back(cand);
+            }
+        }
+        std::sort(matches.begin(), matches.end(), [](const fs::path& a, const fs::path& b) {
+            const int ra = sidecar_quant_rank(a);
+            const int rb = sidecar_quant_rank(b);
+            return ra != rb ? (ra < rb)
+                            : (os::path_utf8(a.filename()) < os::path_utf8(b.filename()));
+        });
+        out.insert(out.end(), std::make_move_iterator(matches.begin()),
+                   std::make_move_iterator(matches.end()));
+    };
+
+    append_dir(dirs.primary_dir);
+    if (search_parent && !dirs.parent_dir.empty()) {
+        append_dir(dirs.parent_dir);
+    }
+    return out;
 }
 
 PrimaryGguf open_primary_gguf(const std::filesystem::path& resolved) {
@@ -574,10 +753,26 @@ std::optional<std::string> read_optional_meta_text(const std::filesystem::path& 
         }
     }
     std::error_code ec;
-    const fs::path dir = fs::is_directory(resolved, ec) ? resolved : resolved.parent_path();
-    const fs::path candidate = dir / os::path_from_utf8(filename);
-    if (fs::is_regular_file(candidate, ec)) {
-        return os::read_text(candidate);
+    const bool is_dir = fs::is_directory(resolved, ec);
+    ec.clear();
+    fs::path abs = fs::absolute(resolved, ec).lexically_normal();
+    if (ec || abs.empty()) abs = resolved;
+    const fs::path dir = is_dir ? abs : abs.parent_path();
+    const fs::path fname = os::path_from_utf8(filename);
+    if (!dir.empty()) {
+        ec.clear();
+        const fs::path candidate = dir / fname;
+        if (fs::is_regular_file(candidate, ec) && !ec) {
+            return os::read_text(candidate);
+        }
+        const bool allow_parent = !is_dir || has_safetensors_in_dir(dir);
+        if (allow_parent && dir.has_parent_path() && dir.parent_path() != dir) {
+            ec.clear();
+            const fs::path parent_candidate = dir.parent_path() / fname;
+            if (fs::is_regular_file(parent_candidate, ec) && !ec) {
+                return os::read_text(parent_candidate);
+            }
+        }
     }
     return std::nullopt;
 }
@@ -648,6 +843,8 @@ FingerprintSources collect_fingerprint_sources(const std::filesystem::path& mode
     }
     return out;
 }
+
+Bundle::Bundle() noexcept = default;
 
 Bundle::Bundle(const std::filesystem::path& path)
     : Bundle(path, std::span<const std::filesystem::path>{}, BundleOptions{}) {}

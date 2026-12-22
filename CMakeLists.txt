@@ -277,6 +277,7 @@ seppia_static_library(seppia_models_common_host
   src/models/common/spill/avx2.cpp
   src/models/common/spill/avx512.cpp
   src/models/common/spill/host.cpp
+  src/models/common/vision/probe.cpp
 )
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$")
   if(MSVC)
@@ -1073,6 +1074,17 @@ if(SEPPIA_BUILD_TESTS)
   seppia_add_test(cpu model_nvfp4_reorder tests/cpu/models/nvfp4_reorder.cpp seppia_models_common_host)
   seppia_add_test(cpu qcache tests/cpu/models/qcache.cpp seppia_model_inkling2_host seppia_models_common_host)
   seppia_add_test(cpu models_registry tests/cpu/models/registry.cpp seppia_models_registry_host seppia_models_common_host seppia_model_deepseek_host)
+  seppia_add_test(cpu models_footprint_conservation tests/cpu/models/footprint_conservation.cpp seppia_models_registry_host seppia_models_common_host seppia_gpu_host nlohmann_json::nlohmann_json)
+  seppia_add_test(cpu models_real_repo_layouts tests/cpu/models/real_repo_layouts.cpp seppia_gpu_host seppia_engine_host seppia_models_registry_host seppia_models_common_host seppia_text nlohmann_json::nlohmann_json)
+  target_sources(test_models_real_repo_layouts PRIVATE
+    "${PROJECT_SOURCE_DIR}/src/cli/args.cpp"
+    "${PROJECT_SOURCE_DIR}/src/cli/plan_core.cpp"
+  )
+  seppia_add_test(cpu models_plan_live_sidecar_parity tests/cpu/models/plan_live_sidecar_parity.cpp seppia_gpu_host seppia_engine_host seppia_models_registry_host seppia_models_common_host seppia_model_deepseek_host seppia_text nlohmann_json::nlohmann_json)
+  target_sources(test_models_plan_live_sidecar_parity PRIVATE
+    "${PROJECT_SOURCE_DIR}/src/cli/args.cpp"
+    "${PROJECT_SOURCE_DIR}/src/cli/plan_core.cpp"
+  )
   seppia_add_test(cpu models_exl3_helpers tests/cpu/models/exl3.cpp seppia_models_registry_host seppia_models_common_host seppia_gpu_host)
   seppia_add_test(cpu models_lora tests/cpu/models/lora.cpp seppia_lora_host)
   seppia_add_test(cpu models_qwen35 tests/cpu/models/qwen35.cpp seppia_model_qwen35_host seppia_models_registry_host seppia_models_common_host seppia_gpu_host)
@@ -1239,6 +1251,7 @@ if(SEPPIA_BUILD_TESTS)
     models_nemochonk
     models_muse_glimmer
     models_deepseek_engram
+    models_real_repo_layouts
     models_dflash2
     dispatch_matrix
     disk_tier

@@ -7,6 +7,6 @@
 namespace seppia::draft {
 
 std::unique_ptr<Drafter> make_suffix_drafter(const Settings& settings, int max_ctx_tokens,
-                                             Stream stream);
+                                             Stream stream, int vocab_size = 0);
 
 }  // namespace seppia::draft

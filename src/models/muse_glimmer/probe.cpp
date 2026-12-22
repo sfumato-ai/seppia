@@ -12,11 +12,13 @@
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <variant>
 #include <vector>
 
@@ -122,6 +124,38 @@ ArchParams arch_from_model_config(const ModelConfig& cfg) {
     return arch;
 }
 
+constexpr std::array<std::string_view, 3> k_muse_glimmer_embed_stems = {
+    "token_embd",
+    "model.embed_tokens",
+    "model.language_model.embed_tokens",
+};
+constexpr std::array<std::string_view, 2> k_muse_glimmer_head_stems = {
+    "output",
+    "lm_head",
+};
+constexpr std::array<std::string_view, 7> k_muse_glimmer_vision_prefixes = {
+    "model.vision_tower.",
+    "model.vision_adapter.",
+    "model.vision_projection.",
+    "model.vision_projection",
+    "vision_tower.",
+    "v.",
+    "mm.",
+};
+constexpr std::array<std::string_view, 3> k_muse_glimmer_layer_prefixes = {
+    "blk.",
+    "model.layers.",
+    "model.language_model.layers.",
+};
+
+constexpr TensorNamingSchema k_muse_glimmer_schema{
+    .embed_stems = k_muse_glimmer_embed_stems,
+    .head_stems = k_muse_glimmer_head_stems,
+    .vision_prefixes = k_muse_glimmer_vision_prefixes,
+    .layer_prefixes = k_muse_glimmer_layer_prefixes,
+    .auto_discover_mmproj = true,
+};
+
 gpu::ModelFootprint compute_footprint(const FootprintProbeInput& in) {
     ArchParams arch{};
     if (!in.model_path.empty()) {
@@ -135,10 +169,10 @@ gpu::ModelFootprint compute_footprint(const FootprintProbeInput& in) {
         arch = in.config.hidden > 0 ? arch_from_model_config(in.config) : default_arch_params();
     }
 
-    const ModelConfig cfg = arch.to_model_config();
-    gpu::ModelFootprint fp = probe_standard_footprint(
-        in.model_path, cfg, in.profile, in.loras, in.vision_path, in.ple_path, in.drafter_path,
-        in.has_drafter, in.use_pruned_unembed);
+    FootprintProbeInput eff = in;
+    eff.config = arch.to_model_config();
+    const ModelConfig& cfg = eff.config;
+    gpu::ModelFootprint fp = probe_standard_footprint(eff, k_muse_glimmer_schema);
     fp.supports_nvme_experts = false;
 
     const bool has_fp8 =
@@ -382,6 +416,7 @@ const Family& family() noexcept {
         .default_sampling = &default_sampling,
         .caps =
             FamilyCaps{
+                .has_runtime = true,
                 .default_drafter = draft::Kind::none,
                 .default_drafter_requires_mtp = false,
                 .supports_peer_vram_experts = false,

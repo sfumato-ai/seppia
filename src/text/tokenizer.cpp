@@ -5,6 +5,7 @@
 #include "core/gguf.h"
 #include "core/math.h"
 #include "core/os.h"
+#include "core/parse.h"
 #include "core/string_map.h"
 #include "text/pretokenize.h"
 #include "text/unicode.h"
@@ -48,7 +49,8 @@ constexpr std::string_view k_cjk_num_stage0_pattern = "\\p{N}{1,3}";
 constexpr std::int32_t k_gguf_token_control = 3;
 constexpr std::int32_t k_gguf_token_user_defined = 4;
 constexpr std::int32_t k_gguf_token_unused = 5;
-constexpr std::int32_t k_max_tiktoken_id = 16 * 1024 * 1024;
+constexpr std::int32_t k_max_vocab_id = 16 * 1024 * 1024;
+constexpr std::int32_t k_max_tiktoken_id = k_max_vocab_id;
 constexpr std::uint64_t k_vacant_key = 1ULL;
 constexpr std::uint16_t k_empty_bucket = 0xFFFFu;
 constexpr std::uint64_t k_safe_mask = 1ULL << 30U;
@@ -1659,10 +1661,29 @@ std::optional<std::string> parse_json_token_str(const Json& j, std::string_view 
 Tokenizer::Tokenizer(std::shared_ptr<const Impl> impl) noexcept : impl_(std::move(impl)) {}
 Tokenizer::~Tokenizer() = default;
 
+std::int32_t parse_checked_json_token_id(const Json& val, std::string_view context) {
+    if (!val.is_number_integer()) {
+        throw std::invalid_argument(std::string(context) + ": token id must be an integer");
+    }
+    const auto raw = val.get<std::int64_t>();
+    if (raw < 0 || raw >= static_cast<std::int64_t>(k_max_vocab_id)) {
+        throw std::invalid_argument(std::string(context) + ": token id out of range [0, " +
+                                    std::to_string(k_max_vocab_id - 1) + "]");
+    }
+    return static_cast<std::int32_t>(raw);
+}
+
 Tokenizer Tokenizer::load(const std::filesystem::path& model_path) {
     const std::filesystem::path resolved = checkpoint::resolve_model_path(model_path);
     if (auto pg = checkpoint::open_primary_gguf(resolved)) {
-        return from_gguf(*pg);
+        if (pg->kv_string_array("tokenizer.ggml.tokens") != nullptr) {
+            return from_gguf(*pg);
+        }
+        if (!checkpoint::read_optional_meta_text(resolved, "tokenizer.json").has_value() &&
+            !checkpoint::read_optional_meta_text(resolved, "tekken.json").has_value() &&
+            !checkpoint::read_optional_meta_text(resolved, "tiktoken.model").has_value()) {
+            return from_gguf(*pg);
+        }
     }
     Tokenizer tok = [&]() {
         if (const auto tok_json = checkpoint::read_optional_meta_text(resolved, "tokenizer.json")) {
@@ -1683,6 +1704,19 @@ Tokenizer Tokenizer::load(const std::filesystem::path& model_path) {
     auto* mut = const_cast<Impl*>(tok.impl_.get());
     if (mut == nullptr) return tok;
 
+    auto resolve_token_str_id = [&](std::string_view token_str) -> std::optional<std::int32_t> {
+        if (token_str.empty()) return std::nullopt;
+        if (const std::int32_t idx = mut->added_buckets.lookup_added_index(token_str); idx >= 0) {
+            return mut->added_tokens[static_cast<std::size_t>(idx)].id;
+        }
+        for (std::size_t id = 0; id < mut->vocab_count; ++id) {
+            if (mut->token_view(static_cast<std::int32_t>(id)) == token_str) {
+                return static_cast<std::int32_t>(id);
+            }
+        }
+        return std::nullopt;
+    };
+
     auto apply_meta_ids = [&](std::string_view filename) {
         const auto text = checkpoint::read_optional_meta_text(resolved, filename);
         if (!text.has_value()) return;
@@ -1698,22 +1732,22 @@ Tokenizer Tokenizer::load(const std::filesystem::path& model_path) {
                     mut->bos_id = parse_json_single_id(text_obj, "bos_token_id", mut->vocab_count);
                 }
                 if (!mut->bos_id.has_value()) {
-                    if (const auto bos_s = parse_json_token_str(root, "bos_token")) {
-                        if (const std::int32_t idx = mut->added_buckets.lookup_added_index(*bos_s);
-                            idx >= 0) {
-                            mut->bos_id = mut->added_tokens[static_cast<std::size_t>(idx)].id;
-                        }
+                    auto bos_s = parse_json_token_str(root, "bos_token");
+                    if (!bos_s.has_value()) {
+                        bos_s = parse_json_token_str(text_obj, "bos_token");
+                    }
+                    if (bos_s.has_value()) {
+                        mut->bos_id = resolve_token_str_id(*bos_s);
                     }
                 }
             }
             parse_json_token_id_list(root, "eos_token_id", mut->eos_ids, mut->vocab_count);
             parse_json_token_id_list(text_obj, "eos_token_id", mut->eos_ids, mut->vocab_count);
-            if (const auto eos_s = parse_json_token_str(root, "eos_token")) {
-                if (const std::int32_t idx = mut->added_buckets.lookup_added_index(*eos_s);
-                    idx >= 0) {
-                    append_unique_eos(mut->eos_ids,
-                                      mut->added_tokens[static_cast<std::size_t>(idx)].id,
-                                      mut->vocab_count);
+            for (const Json* obj : {&root, &text_obj}) {
+                if (const auto eos_s = parse_json_token_str(*obj, "eos_token")) {
+                    if (const auto id = resolve_token_str_id(*eos_s)) {
+                        append_unique_eos(mut->eos_ids, *id, mut->vocab_count);
+                    }
                 }
             }
         } catch (const Json::exception&) {
@@ -1970,16 +2004,29 @@ Tokenizer Tokenizer::from_json(std::string_view tokenizer_json) {
     impl->nfc_normalize = spec.nfc_normalize;
     impl->ignore_merges = spec.ignore_merges;
     const Json& vocab = model.at("vocab");
+    if (!vocab.is_object()) {
+        throw std::invalid_argument("tokenizer.json: model.vocab must be an object");
+    }
+    const Json& added_arr = root.at("added_tokens");
+    if (!added_arr.is_array()) {
+        throw std::invalid_argument("tokenizer.json: added_tokens must be an array");
+    }
     StringIdMap by_symbol;
     by_symbol.reserve(vocab.size());
     std::int32_t max_id = -1;
     for (const auto& item : vocab.items()) {
-        const auto id = item.value().get<std::int32_t>();
-        if (id < 0) throw std::invalid_argument("tokenizer.json: negative vocabulary id");
-        if (!by_symbol.emplace(item.key(), id).second) throw std::invalid_argument("tokenizer.json: duplicate token");
+        const std::int32_t id =
+            parse_checked_json_token_id(item.value(), "tokenizer.json: vocab");
+        if (!by_symbol.emplace(item.key(), id).second) {
+            throw std::invalid_argument("tokenizer.json: duplicate token");
+        }
         max_id = std::max(max_id, id);
     }
-    for (const Json& a : root.at("added_tokens")) max_id = std::max(max_id, a.at("id").get<std::int32_t>());
+    for (const Json& a : added_arr) {
+        const std::int32_t id =
+            parse_checked_json_token_id(a.at("id"), "tokenizer.json: added_tokens");
+        max_id = std::max(max_id, id);
+    }
     const auto size = static_cast<std::size_t>(max_id + 1);
     impl->special.assign(size, false);
     impl->added.assign(size, false);
@@ -1994,9 +2041,9 @@ Tokenizer Tokenizer::from_json(std::string_view tokenizer_json) {
         raw_tokens[idx] = byte_level_to_bytes(symbol, byte_decoder);
     }
 
-    for (const Json& a : root.at("added_tokens")) {
+    for (const Json& a : added_arr) {
         AddedToken t;
-        t.id = a.at("id").get<std::int32_t>();
+        t.id = parse_checked_json_token_id(a.at("id"), "tokenizer.json: added_tokens");
         t.content = a.at("content").get<std::string>();
         t.special = a.at("special").get<bool>();
         if (t.content.empty() || a.value("single_word", false) || a.value("lstrip", false) ||
@@ -2040,6 +2087,14 @@ Tokenizer Tokenizer::from_json(std::string_view tokenizer_json) {
 }
 
 Tokenizer Tokenizer::from_gguf(const gguf::File& file) {
+    if (const auto model_kind = file.kv_string("tokenizer.ggml.model")) {
+        const std::string low = parse::ascii_lower(*model_kind);
+        if (low != "gpt2" && low != "bpe") {
+            throw std::invalid_argument(
+                "gguf: unsupported tokenizer.ggml.model '" + std::string(*model_kind) +
+                "' (SentencePiece/non-BPE GGUF tokenizers are not supported; expected 'gpt2')");
+        }
+    }
     const auto* tokens = file.kv_string_array("tokenizer.ggml.tokens");
     if (tokens == nullptr || tokens->empty()) {
         throw std::invalid_argument("gguf: missing tokenizer.ggml.tokens");

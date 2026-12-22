@@ -1136,13 +1136,15 @@ MemoryPlan plan_memory(std::span<const DeviceSnapshot> devices, const HostSnapsh
                                                c == 0 && use_hybrid_spill_floor);
     }
 
+    const bool can_embed_host = fp.supports_embed_host && fp.embed_bytes > 0;
     const std::size_t uma_ple_ram_bytes =
         (primary.is_unified_memory && fp.aux_mmap_bytes > 0 && req.ple_io == PleIoPreference::ram)
             ? fp.aux_mmap_bytes
             : std::size_t{0};
     bool auto_downgraded_vision = false;
     if (!req.is_vision_explicit && req.vision_mode == VisionMode::resident && fp.vision_bytes > 0) {
-        const bool probe_embed_host = req.is_embed_host.value_or(!primary.is_unified_memory);
+        const bool probe_embed_host =
+            can_embed_host && req.is_embed_host.value_or(!primary.is_unified_memory);
         const std::size_t probe_uma =
             primary.is_unified_memory
                 ? vram::sat_add(vram::sat_add(fp.aux_pinned_ram_bytes, uma_ple_ram_bytes),
@@ -1195,7 +1197,7 @@ MemoryPlan plan_memory(std::span<const DeviceSnapshot> devices, const HostSnapsh
                primary.facts.has_fp8) {
         const std::size_t test_static_no_embed =
             vram::sat_add(base_static_no_embed, repack_reserve_bytes);
-        const bool test_embed_host = req.is_embed_host.value_or(false);
+        const bool test_embed_host = can_embed_host && req.is_embed_host.value_or(false);
         const std::size_t test_static =
             vram::sat_add(test_static_no_embed, test_embed_host ? 0 : fp.embed_bytes);
         const std::size_t test_uma_host =
@@ -1239,12 +1241,12 @@ MemoryPlan plan_memory(std::span<const DeviceSnapshot> devices, const HostSnapsh
     }
     const std::size_t static_no_embed =
         vram::sat_add(base_static_no_embed, plan.dense_fp8_repack_bytes);
-    if (primary.is_unified_memory) {
+    if (!can_embed_host) {
+        plan.is_embed_host = false;
+    } else if (primary.is_unified_memory) {
         plan.is_embed_host = req.is_embed_host.value_or(false);
     } else if (req.is_embed_host.has_value()) {
         plan.is_embed_host = *req.is_embed_host;
-    } else if (fp.embed_bytes == 0) {
-        plan.is_embed_host = false;
     } else {
         const std::size_t need_with_embed =
             vram::sat_add(vram::sat_add(static_no_embed, fp.embed_bytes), min_runtime_bytes);

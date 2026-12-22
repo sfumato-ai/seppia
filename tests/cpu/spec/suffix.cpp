@@ -1177,6 +1177,28 @@ void test_consensus_suffix_tier0_tier1_tier2() {
     }
 
     {
+        seppia::test::TempDir vtmp("seppia_suffix_vocab_bound");
+        const auto vbin = vtmp.child("vocab.bin");
+        const std::vector<int32_t> vcorpus = {
+            11, 12, 13, 14, 99, 98, -1,
+            11, 12, 13, 14, 99, 98, -1,
+        };
+        draft::SuffixIndex::build_corpus_file(vbin, vcorpus);
+        draft::SuffixIndex vocab_checked;
+        SEPPIA_TEST_THROWS(vocab_checked.load_corpus(vbin, 50), std::runtime_error);
+        vocab_checked.load_corpus(vbin, 200);
+        SEPPIA_TEST_CHECK(vocab_checked.has_corpus());
+
+        const std::vector<int32_t> oob_stream = {
+            10, 20, 30, 500, 501,
+            1,  10, 20, 30,
+        };
+        vocab_checked.append(0, oob_stream);
+        const draft::SuffixMatch m_filtered = vocab_checked.lookup();
+        SEPPIA_TEST_EQ(m_filtered.count, 0);
+    }
+
+    {
         draft::SuffixSlotPool pool;
         SEPPIA_TEST_EQ(pool.init(8), 8);
         const std::vector<int32_t> seed_seq = {

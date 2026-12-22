@@ -8,11 +8,12 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdio>
 #include <cstring>
-#include <fstream>
 #include <limits>
 #include <mutex>
 #include <string>
+#include <unordered_set>
 #include <utility>
 
 namespace seppia::qcache {
@@ -20,6 +21,72 @@ namespace {
 
 std::mutex g_cfg_mu;
 std::optional<Config> g_cfg;
+
+std::mutex g_active_temps_mu;
+std::unordered_set<std::string> g_active_temps;
+
+class ActiveTempGuard {
+  public:
+    explicit ActiveTempGuard(const std::filesystem::path& p) : key_(os::path_utf8(p)) {
+        std::lock_guard lock(g_active_temps_mu);
+        g_active_temps.insert(key_);
+    }
+    ~ActiveTempGuard() noexcept {
+        std::lock_guard lock(g_active_temps_mu);
+        g_active_temps.erase(key_);
+    }
+    ActiveTempGuard(const ActiveTempGuard&) = delete;
+    ActiveTempGuard& operator=(const ActiveTempGuard&) = delete;
+
+  private:
+    std::string key_;
+};
+
+class FileGuard {
+  public:
+    explicit FileGuard(std::FILE* fp) noexcept : fp_(fp) {}
+    ~FileGuard() noexcept {
+        if (fp_ != nullptr) (void)std::fclose(fp_);
+    }
+    FileGuard(const FileGuard&) = delete;
+    FileGuard& operator=(const FileGuard&) = delete;
+
+    std::FILE* get() const noexcept { return fp_; }
+    bool close() noexcept {
+        if (fp_ == nullptr) return true;
+        std::FILE* f = std::exchange(fp_, nullptr);
+        return std::fclose(f) == 0;
+    }
+
+  private:
+    std::FILE* fp_ = nullptr;
+};
+
+void sweep_stale_temps(const std::filesystem::path& dir) noexcept {
+    if (dir.empty()) return;
+    std::error_code ec;
+    if (!std::filesystem::is_directory(dir, ec) || ec) return;
+    std::optional<os::DirLock> dir_lock;
+    try {
+        dir_lock = os::DirLock::try_lock_exclusive(dir);
+    } catch (...) {
+        return;
+    }
+    if (!dir_lock.has_value()) return;
+    for (std::filesystem::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec)) {
+        std::error_code f_ec;
+        if (!it->is_regular_file(f_ec) || f_ec) continue;
+        const std::filesystem::path p = it->path();
+        const std::string name = os::path_utf8(p.filename());
+        if (name.find(".qcache.tmp.") == std::string::npos) continue;
+        {
+            std::lock_guard lock(g_active_temps_mu);
+            if (g_active_temps.contains(os::path_utf8(p))) continue;
+        }
+        std::error_code rm_ec;
+        std::filesystem::remove(p, rm_ec);
+    }
+}
 
 constexpr uint64_t entry_id(uint32_t role, int32_t layer) noexcept {
     return (static_cast<uint64_t>(role) << 32) | static_cast<uint64_t>(static_cast<uint32_t>(layer));
@@ -30,23 +97,29 @@ bool is_row_quant_format(weights::DenseFormat fmt) noexcept {
 }
 
 uint64_t hash_file_meta(uint64_t h, const std::filesystem::path& p) {
-    std::error_code ec;
-    const uint64_t sz = std::filesystem::file_size(p, ec);
-    const auto mtime = std::filesystem::last_write_time(p, ec);
-    const auto ticks = static_cast<uint64_t>(mtime.time_since_epoch().count());
+    std::error_code sz_ec;
+    const auto raw_sz = std::filesystem::file_size(p, sz_ec);
+    const uint64_t sz = sz_ec ? 0ull : static_cast<uint64_t>(raw_sz);
+    std::error_code mt_ec;
+    const auto mtime = std::filesystem::last_write_time(p, mt_ec);
+    const uint64_t ticks = mt_ec ? 0ull : static_cast<uint64_t>(mtime.time_since_epoch().count());
     h = math::hash_combine(h, math::fnv1a64(os::path_utf8(p.filename())));
     h = math::hash_combine(h, sz);
     h = math::hash_combine(h, ticks);
     return h;
 }
 
-bool write_zeros(std::ofstream& out, std::size_t count, math::Checksum64* cs = nullptr) {
+bool write_all(std::FILE* fp, const void* data, std::size_t bytes) noexcept {
+    if (bytes == 0) return true;
+    return std::fwrite(data, 1, bytes, fp) == bytes;
+}
+
+bool write_zeros(std::FILE* fp, std::size_t count, math::Checksum64* cs = nullptr) noexcept {
     if (count == 0) return true;
     static constexpr std::array<char, 64> k_zero{};
     while (count > 0) {
         const std::size_t chunk = std::min(count, k_zero.size());
-        out.write(k_zero.data(), static_cast<std::streamsize>(chunk));
-        if (!out.good()) return false;
+        if (!write_all(fp, k_zero.data(), chunk)) return false;
         if (cs != nullptr) cs->update(k_zero.data(), chunk);
         count -= chunk;
     }
@@ -98,11 +171,14 @@ void configure(Config cfg) {
 uint64_t fingerprint(const std::filesystem::path& model_path,
                      std::span<const std::filesystem::path> extra_weights) {
     namespace fs = std::filesystem;
-    std::error_code ec;
     fs::path normalized = model_path;
-    if (fs::exists(model_path, ec)) {
-        normalized = checkpoint::resolve_model_path(model_path);
+    try {
+        if (!model_path.empty()) {
+            normalized = checkpoint::resolve_model_path(model_path);
+        }
+    } catch (...) {
     }
+    std::error_code ec;
     const fs::path canonical = fs::weakly_canonical(normalized, ec);
     const fs::path& base = ec ? normalized : canonical;
     uint64_t h = math::fnv1a64(os::path_utf8(base.filename()));
@@ -117,7 +193,13 @@ uint64_t fingerprint(const std::filesystem::path& model_path,
     }
     for (const fs::path& extra : extra_weights) {
         if (extra.empty()) continue;
-        const checkpoint::FingerprintSources esrc = checkpoint::collect_fingerprint_sources(extra);
+        fs::path norm_extra = extra;
+        try {
+            norm_extra = checkpoint::resolve_model_path(extra);
+        } catch (...) {
+        }
+        const checkpoint::FingerprintSources esrc =
+            checkpoint::collect_fingerprint_sources(norm_extra);
         h = math::hash_combine(h, static_cast<uint64_t>(esrc.files.size()));
         for (const fs::path& ef : esrc.files) {
             h = hash_file_meta(h, ef);
@@ -144,6 +226,9 @@ std::filesystem::path path(const std::filesystem::path& dir, uint64_t cache_key)
 }
 
 std::optional<Archive> load(const std::filesystem::path& file_path, uint64_t expected_key) {
+    if (file_path.has_parent_path()) {
+        sweep_stale_temps(file_path.parent_path());
+    }
     std::error_code ec;
     if (!std::filesystem::is_regular_file(file_path, ec)) return std::nullopt;
 
@@ -274,6 +359,7 @@ bool save(const std::filesystem::path& file_path, uint64_t cache_key,
     hdr.entry_count = static_cast<uint32_t>(records.size());
 
     const std::filesystem::path tmp_path = os::unique_temp_path(file_path);
+    const ActiveTempGuard active_temp(tmp_path);
 
     auto fail_write = [&](std::string_view detail) {
         std::error_code rm_ec;
@@ -282,53 +368,82 @@ bool save(const std::filesystem::path& file_path, uint64_t cache_key,
         return false;
     };
 
-    std::ofstream out(tmp_path, std::ios::binary | std::ios::trunc);
-    if (!out.is_open()) {
-        log::warn("qcache: unable to write " + os::path_utf8(file_path));
-        return false;
-    }
-
-    math::Checksum64 cs{};
-    out.write(reinterpret_cast<const char*>(&hdr), sizeof(Header));
-    if (!records.empty()) {
-        out.write(reinterpret_cast<const char*>(records.data()),
-                  static_cast<std::streamsize>(records.size() * sizeof(EntryRecord)));
-        cs.update(records.data(), records.size() * sizeof(EntryRecord));
-    }
-    uint64_t written = sizeof(Header) + static_cast<uint64_t>(records.size()) * sizeof(EntryRecord);
-
-    for (std::size_t i = 0; i < blobs.size(); ++i) {
-        if (!write_zeros(out, static_cast<std::size_t>(records[i].data_offset_bytes - written), &cs)) {
-            return fail_write("write failed for");
+    {
+        FileGuard out(os::open_file_write(tmp_path));
+        if (out.get() == nullptr) {
+            log::warn("qcache: unable to write " + os::path_utf8(file_path));
+            return false;
         }
-        out.write(reinterpret_cast<const char*>(blobs[i].data.data()),
-                  static_cast<std::streamsize>(blobs[i].data.size()));
-        cs.update(blobs[i].data.data(), blobs[i].data.size());
-        written = records[i].data_offset_bytes + blobs[i].data.size();
+        auto close_and_fail = [&](std::string_view detail) {
+            (void)out.close();
+            return fail_write(detail);
+        };
 
-        if (!write_zeros(out, static_cast<std::size_t>(records[i].scales_offset_bytes - written), &cs)) {
-            return fail_write("write failed for");
+        math::Checksum64 cs{};
+        if (!write_all(out.get(), &hdr, sizeof(Header))) {
+            return close_and_fail("write failed for");
         }
-        out.write(reinterpret_cast<const char*>(blobs[i].scales.data()),
-                  static_cast<std::streamsize>(blobs[i].scales.size()));
-        cs.update(blobs[i].scales.data(), blobs[i].scales.size());
-        written = records[i].scales_offset_bytes + blobs[i].scales.size();
-    }
+        if (!records.empty()) {
+            const std::size_t rec_bytes = records.size() * sizeof(EntryRecord);
+            if (!write_all(out.get(), records.data(), rec_bytes)) {
+                return close_and_fail("write failed for");
+            }
+            cs.update(records.data(), rec_bytes);
+        }
+        uint64_t written =
+            sizeof(Header) + static_cast<uint64_t>(records.size()) * sizeof(EntryRecord);
 
-    if (!write_zeros(out, static_cast<std::size_t>(hdr.total_file_bytes - written), &cs) || !out.good()) {
-        return fail_write("write failed for");
-    }
-    hdr.payload_checksum = cs.finish();
-    out.seekp(0, std::ios::beg);
-    out.write(reinterpret_cast<const char*>(&hdr), sizeof(Header));
+        for (std::size_t i = 0; i < blobs.size(); ++i) {
+            if (!write_zeros(out.get(),
+                             static_cast<std::size_t>(records[i].data_offset_bytes - written),
+                             &cs)) {
+                return close_and_fail("write failed for");
+            }
+            if (!write_all(out.get(), blobs[i].data.data(), blobs[i].data.size())) {
+                return close_and_fail("write failed for");
+            }
+            cs.update(blobs[i].data.data(), blobs[i].data.size());
+            written = records[i].data_offset_bytes + blobs[i].data.size();
 
-    out.flush();
-    out.close();
-    if (!out.good()) return fail_write("flush failed for");
+            if (!write_zeros(out.get(),
+                             static_cast<std::size_t>(records[i].scales_offset_bytes - written),
+                             &cs)) {
+                return close_and_fail("write failed for");
+            }
+            if (!write_all(out.get(), blobs[i].scales.data(), blobs[i].scales.size())) {
+                return close_and_fail("write failed for");
+            }
+            cs.update(blobs[i].scales.data(), blobs[i].scales.size());
+            written = records[i].scales_offset_bytes + blobs[i].scales.size();
+        }
+
+        if (!write_zeros(out.get(), static_cast<std::size_t>(hdr.total_file_bytes - written),
+                         &cs)) {
+            return close_and_fail("write failed for");
+        }
+        hdr.payload_checksum = cs.finish();
+        if (std::fseek(out.get(), 0, SEEK_SET) != 0 ||
+            !write_all(out.get(), &hdr, sizeof(Header)) || std::fflush(out.get()) != 0) {
+            return close_and_fail("flush failed for");
+        }
+        try {
+            os::sync_file(out.get(), tmp_path);
+        } catch (const std::exception& ex) {
+            return close_and_fail(std::string("sync failed (") + ex.what() + ") for");
+        }
+        if (!out.close()) {
+            return fail_write("close failed for");
+        }
+    }
 
     try {
-        os::atomic_replace(tmp_path, file_path, true);
+        os::atomic_replace(tmp_path, file_path, false);
     } catch (const std::exception& ex) {
+        if (load(file_path, cache_key).has_value()) {
+            std::error_code rm_ec;
+            std::filesystem::remove(tmp_path, rm_ec);
+            return true;
+        }
         return fail_write(std::string("rename failed (") + ex.what() + ") for");
     }
     return true;

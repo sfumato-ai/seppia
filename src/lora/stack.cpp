@@ -671,6 +671,26 @@ void fold_bias(const Stack& stack, Apply apply, std::string_view key, std::span<
     }
 }
 
+uint64_t hash_file_contents(uint64_t h, const std::filesystem::path& file_path) noexcept {
+    std::error_code ec;
+    const auto sz = std::filesystem::file_size(file_path, ec);
+    h = math::hash_combine(h, ec ? 0u : static_cast<uint64_t>(sz));
+    try {
+        std::ifstream in(file_path, std::ios::binary);
+        if (in.is_open()) {
+            math::Checksum64 cs(h);
+            std::array<char, 16384> buf{};
+            while (in.read(buf.data(), static_cast<std::streamsize>(buf.size())) ||
+                   in.gcount() > 0) {
+                cs.update(buf.data(), static_cast<std::size_t>(in.gcount()));
+            }
+            h = cs.finish();
+        }
+    } catch (...) {
+    }
+    return h;
+}
+
 uint64_t hash_files(uint64_t seed,
                     std::span<const std::pair<std::filesystem::path, float>> loras) noexcept {
     uint64_t h = seed;
@@ -683,20 +703,15 @@ uint64_t hash_files(uint64_t seed,
         if (std::filesystem::is_directory(lora_path, ec)) {
             content_path = lora_path / "adapter_model.safetensors";
         }
-        const auto lora_file_bytes = std::filesystem::file_size(content_path, ec);
-        h = math::hash_combine(h, ec ? 0u : static_cast<uint64_t>(lora_file_bytes));
-        try {
-            std::ifstream in(content_path, std::ios::binary);
-            if (in.is_open()) {
-                math::Checksum64 cs(h);
-                std::array<char, 16384> buf{};
-                while (in.read(buf.data(), static_cast<std::streamsize>(buf.size())) ||
-                       in.gcount() > 0) {
-                    cs.update(buf.data(), static_cast<std::size_t>(in.gcount()));
-                }
-                h = cs.finish();
-            }
-        } catch (...) {
+        h = hash_file_contents(h, content_path);
+        const std::filesystem::path cfg_path =
+            content_path.parent_path() / "adapter_config.json";
+        ec.clear();
+        if (std::filesystem::is_regular_file(cfg_path, ec) && !ec) {
+            h = math::hash_combine(h, 1u);
+            h = hash_file_contents(h, cfg_path);
+        } else {
+            h = math::hash_combine(h, 0u);
         }
     }
     return h;

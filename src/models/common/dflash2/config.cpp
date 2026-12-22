@@ -28,6 +28,20 @@ bool is_dflash2_arch_name(std::string_view arch) noexcept {
     return arch.ends_with("DFlash2DraftModel") || arch.ends_with("DFlash2BeamDraftModel");
 }
 
+std::string extract_dflash2_arch_prefix(std::string_view arch) {
+    constexpr std::string_view k_sfxs[] = {"DFlash2BeamDraftModel", "DFlash2DraftModel"};
+    for (const std::string_view sfx : k_sfxs) {
+        if (arch.ends_with(sfx) && arch.size() > sfx.size()) {
+            return parse::ascii_lower(arch.substr(0, arch.size() - sfx.size()));
+        }
+    }
+    return {};
+}
+
+bool is_dflash_sidecar_gguf(std::string_view lower_filename) noexcept {
+    return lower_filename.starts_with("dflash") && lower_filename.ends_with(".gguf");
+}
+
 template <class T>
 T json_opt(const nlohmann::json& obj, const char* key, T fallback) {
     const auto it = obj.find(key);
@@ -208,6 +222,25 @@ Config parse_config_json(std::string_view json_text) {
         }
     }
 
+    if (dc.contains("target_architecture") && dc["target_architecture"].is_string()) {
+        cfg.target_architecture = parse::ascii_lower(dc["target_architecture"].get<std::string>());
+    } else if (dc.contains("target_model_type") && dc["target_model_type"].is_string()) {
+        cfg.target_architecture = parse::ascii_lower(dc["target_model_type"].get<std::string>());
+    } else if (j.contains("target_architecture") && j["target_architecture"].is_string()) {
+        cfg.target_architecture = parse::ascii_lower(j["target_architecture"].get<std::string>());
+    } else if (j.contains("target_model_type") && j["target_model_type"].is_string()) {
+        cfg.target_architecture = parse::ascii_lower(j["target_model_type"].get<std::string>());
+    } else if (j.contains("architectures") && j["architectures"].is_array()) {
+        for (const auto& a : j["architectures"]) {
+            if (!a.is_string()) continue;
+            std::string pfx = extract_dflash2_arch_prefix(a.get<std::string>());
+            if (!pfx.empty()) {
+                cfg.target_architecture = std::move(pfx);
+                break;
+            }
+        }
+    }
+
     cfg.validate();
     return cfg;
 }
@@ -366,6 +399,13 @@ Config parse_config_gguf(const gguf::File& file) {
         } else if (const auto* nr_u64 = std::get_if<std::vector<uint64_t>>(&nr->data)) {
             for (uint64_t id : *nr_u64) clear_rope(static_cast<int64_t>(id));
         }
+    }
+
+    if (const auto ta = file.kv_string("dflash.target_architecture"); ta.has_value() && !ta->empty()) {
+        cfg.target_architecture = parse::ascii_lower(*ta);
+    } else if (const auto tm = file.kv_string("dflash.target_model_type");
+               tm.has_value() && !tm->empty()) {
+        cfg.target_architecture = parse::ascii_lower(*tm);
     }
 
     cfg.validate();
@@ -555,17 +595,67 @@ CodebookLayout plan_codebook_layout(int rows, int cols, weights::DenseFormat fmt
     return out;
 }
 
-std::optional<std::filesystem::path> discover_checkpoint(const std::filesystem::path& model_path) {
+bool is_compatible(const Config& cfg, const ModelConfig& model_cfg,
+                   ArchMatcherFn arch_matcher) noexcept {
+    if (arch_matcher != nullptr && !cfg.target_architecture.empty()) {
+        if (!arch_matcher(cfg.target_architecture)) return false;
+    }
+    if (model_cfg.hidden > 0 && cfg.hidden_size != model_cfg.hidden) {
+        return false;
+    }
+    const int target_vocab = model_cfg.vocab_size;
+    const int target_embed_rows =
+        model_cfg.vocab_padded > 0 ? std::max(model_cfg.vocab_padded, target_vocab) : target_vocab;
+    if (target_vocab > 0) {
+        if (cfg.vocab_size < target_vocab) return false;
+        if (cfg.mask_token_id < 0 || cfg.mask_token_id >= target_embed_rows) return false;
+        if (cfg.valid_vocab_size > 0 && cfg.valid_vocab_size != target_vocab &&
+            cfg.valid_vocab_size != target_embed_rows) {
+            return false;
+        }
+        const int pad_slack = std::min(4096, target_embed_rows / 32);
+        if (cfg.vocab_size > target_embed_rows + pad_slack) return false;
+    }
+    if (model_cfg.num_layers > 0) {
+        const int target_layers = model_cfg.num_layers;
+        const int target_visits = model_cfg.effective_visits();
+        if (cfg.num_target_layers > 0 && cfg.num_target_layers != target_layers &&
+            cfg.num_target_layers != target_visits) {
+            return false;
+        }
+        const int max_tap_id =
+            (target_visits > target_layers) ? target_visits : (target_layers - 1);
+        for (const int lid : cfg.target_layer_ids) {
+            if (lid < 0 || lid > max_tap_id) return false;
+        }
+    }
+    return true;
+}
+
+std::optional<std::filesystem::path> discover_checkpoint(const std::filesystem::path& model_path,
+                                                         const ModelConfig* model_cfg,
+                                                         ArchMatcherFn arch_matcher) {
     namespace fs = std::filesystem;
     if (model_path.empty()) return std::nullopt;
-    std::error_code ec;
-    const fs::path abs = fs::absolute(model_path, ec).lexically_normal();
-    const bool is_file = fs::is_regular_file(abs, ec);
-    fs::path dir = fs::is_directory(abs, ec) ? abs : abs.parent_path();
-    if (dir.filename().empty()) dir = dir.parent_path();
+    const checkpoint::SidecarSearchDirs dirs = checkpoint::sidecar_search_dirs(model_path);
+    const fs::path& dir = dirs.primary_dir;
+    if (dir.empty()) return std::nullopt;
+    const fs::path& parent = dirs.parent_dir;
+    const bool is_file = !dirs.model_file.empty();
     const std::string dir_stem = parse::ascii_lower(os::path_utf8(dir.filename()));
-    const std::string file_stem = is_file ? parse::ascii_lower(os::path_utf8(abs.stem())) : dir_stem;
-    const fs::path parent = dir.parent_path();
+    const std::string file_stem =
+        is_file ? parse::ascii_lower(os::path_utf8(dirs.model_file.stem())) : dir_stem;
+
+    auto accept_candidate = [&](const fs::path& cand) -> bool {
+        if (!is_dflash2_checkpoint(cand)) return false;
+        if (model_cfg == nullptr) return true;
+        try {
+            const Config dcfg = load_config(cand);
+            return is_compatible(dcfg, *model_cfg, arch_matcher);
+        } catch (...) {
+            return false;
+        }
+    };
 
     std::vector<std::pair<fs::path, std::string>> wanted_dirs;
     wanted_dirs.reserve(10);
@@ -585,49 +675,30 @@ std::optional<std::filesystem::path> discover_checkpoint(const std::filesystem::
     }
     wanted_dirs.emplace_back(parent, "dflash2");
 
+    std::error_code ec;
     for (const auto& [root, name] : wanted_dirs) {
         if (root.empty() || name.empty()) continue;
         for (fs::directory_iterator it(root, ec), end; !ec && it != end; it.increment(ec)) {
-            if (!it->is_directory(ec)) continue;
+            std::error_code d_ec;
+            if (!it->is_directory(d_ec) || d_ec) continue;
             if (parse::ascii_lower(os::path_utf8(it->path().filename())) != name) continue;
-            if (is_dflash2_checkpoint(it->path())) return it->path();
+            if (accept_candidate(it->path())) return it->path();
         }
         ec.clear();
     }
 
-    auto scan_gguf_root = [&](const fs::path& root) -> std::optional<fs::path> {
-        if (root.empty()) return std::nullopt;
-        const std::string exact_file = "dflash-" + file_stem + ".gguf";
-        const std::string exact_dir = "dflash-" + dir_stem + ".gguf";
-        std::vector<fs::path> exact_hits;
-        std::vector<fs::path> prefix_hits;
-        for (fs::directory_iterator it(root, ec), end; !ec && it != end; it.increment(ec)) {
-            if (!it->is_regular_file(ec)) continue;
-            if (is_file && it->path() == abs) continue;
-            const std::string fname = parse::ascii_lower(os::path_utf8(it->path().filename()));
-            if (!fname.starts_with("dflash-") || !fname.ends_with(".gguf")) continue;
-            if (fname == exact_file || fname == exact_dir) {
-                exact_hits.push_back(it->path());
-            } else {
-                prefix_hits.push_back(it->path());
-            }
-        }
-        ec.clear();
-        auto cmp = [](const fs::path& a, const fs::path& b) {
-            return os::path_utf8(a) < os::path_utf8(b);
-        };
-        std::sort(exact_hits.begin(), exact_hits.end(), cmp);
-        std::sort(prefix_hits.begin(), prefix_hits.end(), cmp);
-        for (const fs::path& p : exact_hits) {
-            if (is_dflash2_checkpoint(p)) return p;
-        }
-        for (const fs::path& p : prefix_hits) {
-            if (is_dflash2_checkpoint(p)) return p;
-        }
-        return std::nullopt;
-    };
-
-    if (auto hit = scan_gguf_root(dir)) return hit;
+    const std::string exact_file = "dflash-" + file_stem + ".gguf";
+    const std::string exact_dir = "dflash-" + dir_stem + ".gguf";
+    const std::vector<fs::path> gguf_cands =
+        checkpoint::discover_sidecar_ggufs(model_path, &is_dflash_sidecar_gguf, true);
+    for (const fs::path& p : gguf_cands) {
+        const std::string fname = parse::ascii_lower(os::path_utf8(p.filename()));
+        if ((fname == exact_file || fname == exact_dir) && accept_candidate(p)) return p;
+    }
+    for (const fs::path& p : gguf_cands) {
+        const std::string fname = parse::ascii_lower(os::path_utf8(p.filename()));
+        if (fname != exact_file && fname != exact_dir && accept_candidate(p)) return p;
+    }
     return std::nullopt;
 }
 

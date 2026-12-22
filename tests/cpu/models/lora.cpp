@@ -528,6 +528,43 @@ void test_zero_delta_lora_noop() {
     lora::verify_all_applied(st, lora::Apply::fold, applied, "zero_delta_noop");
 }
 
+void test_hash_files_includes_sibling_adapter_config() {
+    test::TempDir tmp("seppia_lora_hash_cfg");
+    const std::filesystem::path dir = tmp.child("peft");
+    std::filesystem::create_directories(dir);
+    const std::filesystem::path st_file = dir / "adapter_model.safetensors";
+    const std::filesystem::path cfg_file = dir / "adapter_config.json";
+    write_standalone_lora(st_file, {});
+
+    const std::array<std::pair<std::filesystem::path, float>, 1> dir_files = {{{dir, 1.0f}}};
+    const std::array<std::pair<std::filesystem::path, float>, 1> direct_files = {{{st_file, 1.0f}}};
+
+    const uint64_t h_no_cfg_dir = lora::hash_files(42u, dir_files);
+    const uint64_t h_no_cfg_file = lora::hash_files(42u, direct_files);
+    SEPPIA_TEST_CHECK(h_no_cfg_dir != 0);
+    SEPPIA_TEST_CHECK(h_no_cfg_file != 0);
+
+    test::write_text_file(cfg_file, R"({"r": 2, "lora_alpha": 8, "use_rslora": false})");
+    const uint64_t h_a8_dir = lora::hash_files(42u, dir_files);
+    const uint64_t h_a8_file = lora::hash_files(42u, direct_files);
+    SEPPIA_TEST_CHECK(h_a8_dir != h_no_cfg_dir);
+    SEPPIA_TEST_CHECK(h_a8_file != h_no_cfg_file);
+
+    test::write_text_file(cfg_file, R"({"r": 2, "lora_alpha": 16, "use_rslora": false})");
+    const uint64_t h_a16 = lora::hash_files(42u, direct_files);
+    SEPPIA_TEST_CHECK(h_a16 != h_a8_file);
+
+    test::write_text_file(cfg_file, R"({"r": 2, "lora_alpha": 16, "use_rslora": true})");
+    const uint64_t h_rslora = lora::hash_files(42u, direct_files);
+    SEPPIA_TEST_CHECK(h_rslora != h_a16);
+
+    test::write_text_file(
+        cfg_file,
+        R"({"r": 2, "lora_alpha": 16, "use_rslora": true, "alpha_pattern": {"q_proj": 32}})");
+    const uint64_t h_pat = lora::hash_files(42u, direct_files);
+    SEPPIA_TEST_CHECK(h_pat != h_rslora);
+}
+
 }  // namespace
 
 int main() {
@@ -541,5 +578,6 @@ int main() {
         test_invalid_metadata_alpha_rejected();
         test_verify_all_applied();
         test_zero_delta_lora_noop();
+        test_hash_files_includes_sibling_adapter_config();
     });
 }

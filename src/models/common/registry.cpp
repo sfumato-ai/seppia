@@ -119,15 +119,6 @@ struct RegistryState {
 };
 static_assert(k_arch_family_names.size() > static_cast<std::size_t>(ArchFamily::muse_glimmer));
 
-int sidecar_drafter_rank(const std::filesystem::path& path) {
-    const std::string lower = parse::ascii_lower(os::path_utf8(path.filename()));
-    if (lower.find("bf16") != std::string::npos) return 0;
-    if (lower.find("f16") != std::string::npos) return 1;
-    if (lower.find("q8_0") != std::string::npos) return 2;
-    if (lower.find("f32") != std::string::npos) return 3;
-    return 4;
-}
-
 std::optional<std::filesystem::path> scan_sidecar_drafter_dir(
     const std::filesystem::path& root, const std::filesystem::path& model_file,
     const Family& family) {
@@ -152,14 +143,14 @@ std::optional<std::filesystem::path> scan_sidecar_drafter_dir(
             }
         }
         const std::string name = parse::ascii_lower(os::path_utf8(candidate.filename()));
-        if (is_file ? checkpoint::is_mtp_sidecar_gguf(name) : (name == "mtp")) {
+        if (checkpoint::is_sidecar_drafter_entry(name, is_file)) {
             matches.push_back(candidate);
         }
     }
 
     std::sort(matches.begin(), matches.end(), [](const fs::path& a, const fs::path& b) {
-        const int rank_a = sidecar_drafter_rank(a);
-        const int rank_b = sidecar_drafter_rank(b);
+        const int rank_a = checkpoint::sidecar_quant_rank(a);
+        const int rank_b = checkpoint::sidecar_quant_rank(b);
         return rank_a != rank_b ? (rank_a < rank_b)
                                 : (os::path_utf8(a.filename()) < os::path_utf8(b.filename()));
     });
@@ -231,6 +222,11 @@ const Family* probe_family(std::string_view arch_name) noexcept {
     return nullptr;
 }
 
+bool has_runtime(ArchFamily id) noexcept {
+    const Family* fam = find_family(id);
+    return fam != nullptr && fam->caps.has_runtime;
+}
+
 ArchFamily classify_arch(std::string_view name) noexcept {
     const Family* fam = probe_family(name);
     return fam != nullptr ? fam->id : ArchFamily::unknown;
@@ -260,43 +256,23 @@ DetectedModel detect_model(const std::filesystem::path& model_path) {
         return out;
     }
 
-    if (const Family* def = find_family(ArchFamily::inkling2)) {
-        out.family = def->id;
-        out.arch_name = std::string(def->name);
-        if (def->default_config != nullptr) out.config = def->default_config();
-    }
     return out;
 }
 
 std::optional<std::filesystem::path> discover_sidecar_drafter(
     ArchFamily family, const std::filesystem::path& model_path) {
-    namespace fs = std::filesystem;
     if (model_path.empty()) return std::nullopt;
     const Family* fam = find_family(family);
     if (fam == nullptr || fam->drafter_for_path == nullptr) return std::nullopt;
 
-    fs::path resolved = model_path;
-    try {
-        resolved = checkpoint::resolve_model_path(model_path);
-    } catch (...) {
-    }
-    std::error_code ec;
-    fs::path abs = fs::weakly_canonical(resolved, ec);
-    if (ec || abs.empty()) {
-        ec.clear();
-        abs = fs::absolute(resolved, ec).lexically_normal();
-    }
-    const bool is_file = fs::is_regular_file(abs, ec);
-    ec.clear();
-    const fs::path model_file = is_file ? abs : fs::path{};
-    fs::path dir = fs::is_directory(abs, ec) ? abs : abs.parent_path();
-    ec.clear();
-    if (dir.empty()) dir = fs::current_path(ec);
-    if (dir.empty()) return std::nullopt;
+    const checkpoint::SidecarSearchDirs dirs = checkpoint::sidecar_search_dirs(model_path);
+    if (dirs.primary_dir.empty()) return std::nullopt;
 
-    if (auto found = scan_sidecar_drafter_dir(dir, model_file, *fam)) return found;
-    if (dir.has_parent_path() && dir.parent_path() != dir) {
-        if (auto found = scan_sidecar_drafter_dir(dir.parent_path(), model_file, *fam)) {
+    if (auto found = scan_sidecar_drafter_dir(dirs.primary_dir, dirs.model_file, *fam)) {
+        return found;
+    }
+    if (!dirs.parent_dir.empty()) {
+        if (auto found = scan_sidecar_drafter_dir(dirs.parent_dir, dirs.model_file, *fam)) {
             return found;
         }
     }
@@ -310,9 +286,7 @@ gpu::ModelFootprint probe_footprint(const DetectedModel& detected, const Footpri
         fam != nullptr && fam->probe_footprint != nullptr) {
         return fam->probe_footprint(eff);
     }
-    return probe_standard_footprint(eff.model_path, eff.config, eff.profile, eff.loras,
-                                    eff.vision_path, eff.ple_path, eff.drafter_path,
-                                    eff.has_drafter, eff.use_pruned_unembed);
+    return probe_standard_footprint(eff);
 }
 
 text::ChatFormat load_chat_format(const std::filesystem::path& model_path) {
@@ -351,7 +325,7 @@ void validate_family_plan(ArchFamily family, const gpu::MemoryPlan& plan) {
 std::unique_ptr<ModelRuntime> open_model(const RuntimeConfig& cfg, edit::Plan edit_plan) {
     const DetectedModel detected = detect_model(cfg.model_path);
     RuntimeFactory fn = nullptr;
-    {
+    if (has_runtime(detected.family)) {
         const auto idx = static_cast<std::size_t>(detected.family);
         auto& st = registry_state();
         std::lock_guard lock(st.mu);

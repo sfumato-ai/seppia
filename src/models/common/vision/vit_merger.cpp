@@ -272,40 +272,6 @@ VitMergerWeights load_vision_weights(const std::filesystem::path& path, gpu::Vis
     return w;
 }
 
-int rank_mmproj_name(const std::filesystem::path& p) {
-    const std::string low = parse::ascii_lower(os::path_utf8(p.filename()));
-    if (low.find("bf16") != std::string::npos) return 0;
-    if (low.find("f16") != std::string::npos) return 1;
-    if (low.find("f32") != std::string::npos) return 2;
-    return 3;
-}
-
-std::optional<std::filesystem::path> scan_dir_for_mmproj(const std::filesystem::path& dir) {
-    std::error_code ec;
-    if (dir.empty() || !std::filesystem::is_directory(dir, ec)) return std::nullopt;
-    std::vector<std::filesystem::path> matches;
-    for (const auto& entry : std::filesystem::directory_iterator(dir, ec)) {
-        if (ec || !entry.is_regular_file(ec)) continue;
-        const std::string name = parse::ascii_lower(os::path_utf8(entry.path().filename()));
-        if (name.rfind("mmproj", 0) == 0 && name.size() > 5 &&
-            name.compare(name.size() - 5, 5, ".gguf") == 0) {
-            matches.push_back(entry.path());
-        }
-    }
-    std::sort(matches.begin(), matches.end(), [](const auto& a, const auto& b) {
-        const int ra = rank_mmproj_name(a);
-        const int rb = rank_mmproj_name(b);
-        return ra != rb ? (ra < rb) : (os::path_utf8(a.filename()) < os::path_utf8(b.filename()));
-    });
-    for (const auto& cand : matches) {
-        try {
-            if (has_vision_weights(cand)) return cand;
-        } catch (...) {
-        }
-    }
-    return std::nullopt;
-}
-
 }  // namespace
 
 bool has_vision_weights(const std::filesystem::path& path) {
@@ -317,16 +283,23 @@ bool has_vision_weights(const std::filesystem::path& path) {
 
 std::optional<std::filesystem::path> find_vision_weights(const std::filesystem::path& model_path) {
     std::error_code ec;
-    if (model_path.empty() || !std::filesystem::exists(model_path, ec)) return std::nullopt;
+    if (model_path.empty()) return std::nullopt;
+    std::filesystem::path resolved = model_path;
     try {
-        if (has_vision_weights(model_path)) return model_path;
+        resolved = checkpoint::resolve_model_path(model_path);
     } catch (...) {
     }
-    const std::filesystem::path dir =
-        std::filesystem::is_directory(model_path, ec) ? model_path : model_path.parent_path();
-    if (auto found = scan_dir_for_mmproj(dir)) return found;
-    if (dir.has_parent_path()) {
-        if (auto found = scan_dir_for_mmproj(dir.parent_path())) return found;
+    if (!std::filesystem::exists(resolved, ec) || ec) return std::nullopt;
+    try {
+        if (has_vision_weights(resolved)) return resolved;
+    } catch (...) {
+    }
+    for (const auto& cand :
+         checkpoint::discover_sidecar_ggufs(resolved, &checkpoint::is_mmproj_gguf, true)) {
+        try {
+            if (has_vision_weights(cand)) return cand;
+        } catch (...) {
+        }
     }
     return std::nullopt;
 }

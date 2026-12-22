@@ -6,6 +6,7 @@
 #include "models/common/spec/suffix.h"
 #include "seppia/draft.h"
 #include "seppia/gpu_facts.h"
+#include "seppia/model_config.h"
 #include "seppia/types.h"
 #include "seppia/weights.h"
 
@@ -15,6 +16,7 @@
 #include <filesystem>
 #include <optional>
 #include <span>
+#include <string>
 #include <string_view>
 #include <type_traits>
 #include <vector>
@@ -196,6 +198,7 @@ struct Config {
     std::vector<int> target_layer_ids;
     std::vector<uint8_t> layer_is_sliding;
     std::vector<uint8_t> layer_uses_rope;
+    std::string target_architecture;
 
     int num_taps() const noexcept { return static_cast<int>(target_layer_ids.size()); }
     int num_draft_tokens() const noexcept { return block_size > 1 ? block_size - 1 : 0; }
@@ -314,12 +317,18 @@ std::size_t estimate_dflash2_vram_bytes(const Config& cfg, weights::DenseFormat 
                                         int full_ring_cap = 0,
                                         const WeightFormatSpec* format_spec = nullptr) noexcept;
 
+using ArchMatcherFn = bool (*)(std::string_view lower_arch) noexcept;
+
 Config parse_config_json(std::string_view json_text);
 Config parse_config_gguf(const gguf::File& file);
 Config load_config(const std::filesystem::path& checkpoint_path);
+bool is_compatible(const Config& cfg, const ModelConfig& model_cfg,
+                   ArchMatcherFn arch_matcher = nullptr) noexcept;
 std::optional<std::filesystem::path> resolve_checkpoint_path(const std::filesystem::path& path);
 bool is_dflash2_checkpoint(const std::filesystem::path& path);
-std::optional<std::filesystem::path> discover_checkpoint(const std::filesystem::path& model_path);
+std::optional<std::filesystem::path> discover_checkpoint(
+    const std::filesystem::path& model_path, const ModelConfig* model_cfg = nullptr,
+    ArchMatcherFn arch_matcher = nullptr);
 bool wants_hybrid_dflash2(draft::Kind kind, const draft::Settings& settings,
                           const std::filesystem::path& model_path);
 

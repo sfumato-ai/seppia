@@ -121,12 +121,10 @@ void validate_ple_params_against_rows(const PleParams& params, uint64_t rows) {
                           std::any_of(params.head_offsets.begin(), params.head_offsets.begin() + n,
                                       [](uint32_t o) { return o != 0; });
     if (!any_head) return;
-    const bool check_table_cap = (params.total_rows > 0 && params.total_rows <= rows);
     for (int h = 0; h < n; ++h) {
         const uint64_t v = params.head_vocab_sizes[static_cast<std::size_t>(h)];
         const uint64_t o = params.head_offsets[static_cast<std::size_t>(h)];
-        if (v == 0 || v > k_max_ple_row_i32 || o > k_max_ple_row_i32 - v ||
-            (check_table_cap && o + v > rows)) {
+        if (v == 0 || v > k_max_ple_row_i32 || o > k_max_ple_row_i32 - v || o + v > rows) {
             throw std::runtime_error("ple: head offset/vocab_size out of table bounds");
         }
     }
@@ -344,7 +342,9 @@ bool PleHostTable::load_from_bundle(const PleParams& params, const checkpoint::B
         validate_ple_params_against_rows(params_, table_.total_rows());
         if (bundle.contains("per_layer_token_embd.scale")) {
             const std::vector<float> sc = bundle.read_f32("per_layer_token_embd.scale");
-            if (!sc.empty()) fp8_scale_ = sc[0];
+            SEPPIA_CHECK(!sc.empty() && std::isfinite(sc[0]) && sc[0] > 0.0f,
+                         "ple: invalid GGUF per_layer_token_embd.scale");
+            fp8_scale_ = sc[0];
         }
         if (auto_prefault) start_prefault();
         return true;

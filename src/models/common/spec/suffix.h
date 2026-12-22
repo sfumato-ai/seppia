@@ -115,7 +115,8 @@ class SuffixIndex {
     explicit SuffixIndex(int cap_tokens = k_suffix_hist_cap,
                          int32_t placeholder_id = k_suffix_placeholder_sentinel);
 
-    void load_corpus(const std::filesystem::path& path);
+    void load_corpus(const std::filesystem::path& path, int vocab_size = 0);
+    void set_vocab_size(int vocab_size) noexcept { vocab_size_ = vocab_size; }
     void share_corpus_from(const SuffixIndex& other) noexcept;
     bool has_corpus() const noexcept { return corpus_entries_ > 0; }
     uint64_t corpus_fingerprint() const noexcept { return corpus_fp_; }
@@ -200,6 +201,7 @@ class SuffixIndex {
     uint64_t corpus_tokens_n_ = 0;
     uint64_t corpus_entries_ = 0;
     uint64_t corpus_fp_ = 0;
+    int vocab_size_ = 0;
 };
 
 class SuffixSlotPool {

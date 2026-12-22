@@ -1,14 +1,17 @@
 #include "models/inkling2/probe.h"
 
+#include "models/common/dflash2_config.h"
 #include "models/common/footprint.h"
 #include "models/common/probe.h"
 #include "models/inkling2/arch.h"
 #include "models/inkling2/names.h"
 #include "models/inkling2/prompt.h"
 
+#include <array>
 #include <cstdint>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <type_traits>
 #include <utility>
 #include <variant>
@@ -27,6 +30,7 @@ void parse_json(const JsonProbeView& view, ModelConfig& cfg) {
     cfg.loop_start = json_int(view.text, "loop_start", cfg.loop_start);
     cfg.loop_end = json_int(view.text, "loop_end", cfg.loop_end);
     cfg.loop_passes = json_int(view.text, "loop_passes", cfg.loop_passes);
+    cfg.has_mtp = false;
 }
 
 void require_gguf_eq(std::string_view key, int got, int expected) {
@@ -167,14 +171,74 @@ void parse_gguf(const gguf::File& file, std::string_view pfx, ModelConfig& cfg) 
     cfg.full_visits = k_full_visits;
     cfg.sliding_visits = k_sliding_visits;
     cfg.rope_kind = RopeKind::alibi_rel;
+    cfg.has_mtp = false;
+}
+
+constexpr std::array<std::string_view, 2> k_inkling2_embed_stems = {
+    "model.llm.embed",
+    "token_embd",
+};
+constexpr std::array<std::string_view, 2> k_inkling2_head_stems = {
+    "model.llm.unembed",
+    "output",
+};
+constexpr std::array<std::string_view, 4> k_inkling2_vision_prefixes = {
+    "model.visual.",
+    "visual.",
+    "v.",
+    "mm.",
+};
+constexpr std::array<std::string_view, 2> k_inkling2_drafter_prefixes = {
+    "mtp.",
+    "dspark.",
+};
+constexpr std::array<std::string_view, 2> k_inkling2_layer_prefixes = {
+    "model.llm.layers.",
+    "blk.",
+};
+constexpr std::array<std::string_view, 3> k_inkling2_expert_markers = {
+    "_exps.weight",
+    "_exps.scale",
+    ".mlp.experts.",
+};
+
+constexpr TensorNamingSchema k_inkling2_schema{
+    .embed_stems = k_inkling2_embed_stems,
+    .head_stems = k_inkling2_head_stems,
+    .vision_prefixes = k_inkling2_vision_prefixes,
+    .drafter_prefixes = k_inkling2_drafter_prefixes,
+    .layer_prefixes = k_inkling2_layer_prefixes,
+    .expert_markers = k_inkling2_expert_markers,
+    .auto_discover_mmproj = true,
+};
+
+bool is_dspark_checkpoint(const std::filesystem::path& path) {
+    if (path.empty()) return false;
+    std::error_code ec;
+    if (!std::filesystem::exists(path, ec) || ec) return false;
+    try {
+        const checkpoint::Bundle bundle(path);
+        const checkpoint::TensorInfo* gate0 = bundle.find("layers.0.mlp.gate_proj.weight");
+        if (gate0 == nullptr || bundle.find("fuse_weight") == nullptr) return false;
+        if (gate0->shape.size() != 2) return false;
+        const int64_t cols =
+            (gate0->source_container == weights::Container::gguf) ? gate0->shape[0] : gate0->shape[1];
+        return cols == k_hidden;
+    } catch (...) {
+        return false;
+    }
+}
+
+draft::Kind drafter_for_path(const std::filesystem::path& path) {
+    if (dflash2::is_dflash2_checkpoint(path)) return draft::Kind::dflash2;
+    return is_dspark_checkpoint(path) ? draft::Kind::dspark : draft::Kind::none;
 }
 
 gpu::ModelFootprint probe_inkling2_footprint(const FootprintProbeInput& in) {
-    const ModelConfig cfg = in.config.hidden > 0 ? in.config : default_config();
-    gpu::ModelFootprint fp =
-        probe_standard_footprint(in.model_path, cfg, in.profile, in.loras, in.vision_path,
-                                 in.ple_path, in.drafter_path, in.has_drafter,
-                                 in.use_pruned_unembed);
+    FootprintProbeInput eff = in;
+    if (eff.config.hidden == 0) eff.config = default_config();
+    const ModelConfig& cfg = eff.config;
+    gpu::ModelFootprint fp = probe_standard_footprint(eff, k_inkling2_schema);
     fp.supports_nvme_experts = false;
     fill_gqa_kv_footprints(cfg, fp, kv::Format::k8v4, true);
     fp.has_slot_checkpoints = true;
@@ -204,13 +268,15 @@ const Family& family() noexcept {
         .probe_footprint = &probe_inkling2_footprint,
         .caps =
             FamilyCaps{
+                .has_runtime = true,
                 .default_drafter = draft::Kind::dspark,
-                .default_drafter_requires_mtp = false,
+                .default_drafter_requires_mtp = true,
                 .supports_peer_vram_experts = false,
                 .supports_ablation = true,
                 .supports_vision_resident = true,
                 .max_verify_nodes = 16,
             },
+        .drafter_for_path = &drafter_for_path,
     };
     return k_family;
 }

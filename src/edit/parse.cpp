@@ -211,6 +211,10 @@ void load_steer_into(const std::filesystem::path& path, float steer_scale, const
                 throw std::runtime_error("steer: non-finite alpha at visit " + std::to_string(v));
             }
             const float effective_alpha = alphas[v] * steer_scale;
+            if (!std::isfinite(effective_alpha)) {
+                throw std::runtime_error("steer: alpha * steer_scale overflowed at visit " +
+                                         std::to_string(v));
+            }
             if (effective_alpha == 0.0f) continue;
 
             VisitOffsets& vo = target[v];

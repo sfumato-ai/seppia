@@ -50,6 +50,7 @@ struct FootprintProbeInput {
 using RuntimeFactory = std::unique_ptr<ModelRuntime> (*)(const RuntimeConfig&, edit::Plan);
 
 struct FamilyCaps {
+    bool has_runtime = false;
     draft::Kind default_drafter = draft::Kind::none;
     bool default_drafter_requires_mtp = false;
     bool supports_peer_vram_experts = false;
@@ -83,6 +84,7 @@ static_assert(!std::is_polymorphic_v<Family>);
 std::span<const Family> families() noexcept;
 const Family* find_family(ArchFamily id) noexcept;
 const Family* probe_family(std::string_view arch_name) noexcept;
+bool has_runtime(ArchFamily id) noexcept;
 
 ArchFamily classify_arch(std::string_view name) noexcept;
 DetectedModel detect_model(const std::filesystem::path& model_path);

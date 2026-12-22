@@ -356,6 +356,18 @@ std::size_t write_bf16_ple_safetensors(const std::filesystem::path& path, int ro
     return data_bytes;
 }
 
+q4::PleParams make_small_ple_params(int total_rows, int head_dim = 128) {
+    q4::PleParams pp = q4::PleParams::from_config(ModelConfig::qwen4_35b_a3b());
+    pp.head_dim = head_dim;
+    pp.n_heads = 1;
+    pp.embed_dim = head_dim;
+    pp.total_rows = static_cast<uint64_t>(total_rows);
+    pp.head_offsets.fill(0u);
+    pp.head_vocab_sizes.fill(0u);
+    pp.head_vocab_sizes[0] = static_cast<uint32_t>(total_rows);
+    return pp;
+}
+
 void test_ple_host_table_gather_and_pretouch() {
     const test::ScopedEnv force_prefault("SEPPIA_PLE_PREFAULT", "1");
     const seppia::test::TempDir tmp("seppia_ple_test");
@@ -365,8 +377,7 @@ void test_ple_host_table_gather_and_pretouch() {
         write_bf16_ple_safetensors(tmp.child("model.safetensors"), k_rows, k_cols);
 
     const checkpoint::Bundle bundle(tmp.path());
-    const ModelConfig cfg = ModelConfig::qwen4_35b_a3b();
-    const q4::PleParams pp = q4::PleParams::from_config(cfg);
+    const q4::PleParams pp = make_small_ple_params(k_rows, k_cols);
     q4::PleHostTable table;
     SEPPIA_TEST_CHECK(table.load_from_bundle(pp, bundle));
     SEPPIA_TEST_EQ(table.total_rows(), uint64_t{k_rows});
@@ -500,8 +511,6 @@ void verify_direct_vs_mmap_parity(const q4::PleParams& pp, const checkpoint::Bun
 }
 
 void test_ple_direct_io_parity() {
-    const ModelConfig cfg = ModelConfig::qwen4_35b_a3b();
-    const q4::PleParams pp = q4::PleParams::from_config(cfg);
     const test::TempDir tmp("seppia_ple_direct", pick_direct_test_root());
     const std::filesystem::path& root = tmp.path();
 
@@ -516,6 +525,7 @@ void test_ple_direct_io_parity() {
         const std::filesystem::path gguf_path = root / filename;
         constexpr int k_rows = 300;
         constexpr int k_cols = 128;
+        const q4::PleParams pp = make_small_ple_params(k_rows, k_cols);
         const std::size_t rb = q4::storage_row_bytes(st, k_cols);
         SEPPIA_TEST_EQ(rb, want_rb);
 
@@ -580,6 +590,7 @@ void test_ple_direct_io_parity() {
 
         const checkpoint::Bundle bundle(st_dir);
         constexpr int k_total_rows = 45 + 37 + 61;
+        const q4::PleParams pp = make_small_ple_params(k_total_rows, k_cols);
 
         std::vector<int32_t> boundary_ids{0, 14, 15, 16, 44, 45, 60, 81, 82, 97, 98, 141, 142};
         verify_direct_vs_mmap_parity(pp, bundle, boundary_ids, false);
@@ -612,13 +623,12 @@ void test_ple_direct_io_parity() {
 }
 
 void test_ple_direct_cache_dedup_collision_and_concurrency() {
-    const ModelConfig cfg = ModelConfig::qwen4_35b_a3b();
-    const q4::PleParams pp = q4::PleParams::from_config(cfg);
     const test::TempDir tmp("seppia_ple_cache_stress", pick_direct_test_root());
     const std::filesystem::path gguf_path = tmp.child("ple_stress.gguf");
 
     constexpr int k_rows = 4096;
     constexpr int k_cols = 128;
+    const q4::PleParams pp = make_small_ple_params(k_rows, k_cols);
     const std::size_t rb = q4::storage_row_bytes(weights::Storage::iq4_nl, k_cols);
 
     write_ple_gguf(gguf_path, k_rows, k_cols, 20u, rb);
@@ -876,8 +886,8 @@ void test_ple_fp8_sharded_and_planes() {
                    std::size_t{0});
 
     const test::ScopedEnv force_prefault("SEPPIA_PLE_PREFAULT", "1");
-    const ModelConfig cfg = ModelConfig::qwen4_35b_a3b();
-    const q4::PleParams pp = q4::PleParams::from_config(cfg);
+    const q4::PleParams pp_sharded = make_small_ple_params(3 * 16, 128);
+    const q4::PleParams pp_small = make_small_ple_params(8, 128);
 
     auto write_st = [](const std::filesystem::path& path, const std::string& header,
                        const std::vector<std::byte>& payload) {
@@ -936,7 +946,7 @@ void test_ple_fp8_sharded_and_planes() {
 
         const checkpoint::Bundle bundle(tmp.path());
         q4::PleHostTable tbl;
-        SEPPIA_TEST_CHECK(tbl.load_from_bundle(pp, bundle, true));
+        SEPPIA_TEST_CHECK(tbl.load_from_bundle(pp_sharded, bundle, true));
         SEPPIA_TEST_CHECK(!tbl.is_single_shard());
         SEPPIA_TEST_CHECK(tbl.storage() == weights::Storage::fp8_e4m3);
         SEPPIA_TEST_EQ(tbl.total_rows(), uint64_t{k_shards * k_rows_per});
@@ -971,7 +981,7 @@ void test_ple_fp8_sharded_and_planes() {
         write_st(tmp.child("model.safetensors"), hdr, payload);
         const checkpoint::Bundle bundle(tmp.path());
         q4::PleHostTable tbl;
-        SEPPIA_TEST_THROWS(tbl.load_from_bundle(pp, bundle, false), std::exception);
+        SEPPIA_TEST_THROWS(tbl.load_from_bundle(pp_small, bundle, false), std::exception);
     }
 
     {
@@ -989,7 +999,7 @@ void test_ple_fp8_sharded_and_planes() {
         write_st(tmp.child("model.safetensors"), hdr, payload);
         const checkpoint::Bundle bundle(tmp.path());
         q4::PleHostTable tbl;
-        SEPPIA_TEST_THROWS(tbl.load_from_bundle(pp, bundle, false), std::exception);
+        SEPPIA_TEST_THROWS(tbl.load_from_bundle(pp_small, bundle, false), std::exception);
     }
 }
 
@@ -1003,9 +1013,7 @@ void test_ple_prefetch_worker_lifecycle() {
 
     const checkpoint::Bundle bundle(tmp.path());
     q4::PleHostTable tbl;
-    SEPPIA_TEST_CHECK(
-        tbl.load_from_bundle(q4::PleParams::from_config(ModelConfig::qwen4_35b_a3b()), bundle,
-                             false));
+    SEPPIA_TEST_CHECK(tbl.load_from_bundle(make_small_ple_params(k_rows, k_cols), bundle, false));
 
     std::array<std::vector<std::byte>, 2> host_slots = {
         std::vector<std::byte>(k_batch_rows * row_bytes),

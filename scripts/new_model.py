@@ -147,8 +147,55 @@ def _probe_cpp(spec: ScaffoldSpec) -> str:
         if spec.is_moe
         else ""
     )
+    default_drafter = {
+        "mtp": "draft::Kind::mtp",
+        "dspark": "draft::Kind::dspark",
+        "dflash2": "draft::Kind::none",
+        "none": "draft::Kind::none",
+    }[spec.drafter]
+    requires_mtp = "true" if spec.drafter in ("mtp", "dspark") else "false"
+    vision_resident = "true" if spec.vision else "false"
+    auto_mmproj = "true" if spec.vision else "false"
+    expert_field = (
+        "    .expert_markers = k_expert_markers,\n"
+        if spec.is_moe
+        else ""
+    )
+    expert_arr = (
+        'constexpr std::array<std::string_view, 4> k_expert_markers = {\n'
+        '    "_exps.weight",\n'
+        '    "_exps.scale",\n'
+        '    ".mlp.experts.",\n'
+        '    ".experts.",\n'
+        "};\n\n"
+        if spec.is_moe
+        else ""
+    )
     body = (
         "namespace {\n\n"
+        'constexpr std::array<std::string_view, 3> k_embed_stems = {\n'
+        '    "token_embd",\n'
+        '    "model.embed_tokens",\n'
+        '    "model.language_model.embed_tokens",\n'
+        "};\n"
+        'constexpr std::array<std::string_view, 3> k_head_stems = {\n'
+        '    "output",\n'
+        '    "lm_head",\n'
+        '    "model.lm_head",\n'
+        "};\n"
+        'constexpr std::array<std::string_view, 3> k_layer_prefixes = {\n'
+        '    "blk.",\n'
+        '    "model.layers.",\n'
+        '    "model.language_model.layers.",\n'
+        "};\n\n"
+        f"{expert_arr}"
+        "constexpr TensorNamingSchema k_schema{\n"
+        "    .embed_stems = k_embed_stems,\n"
+        "    .head_stems = k_head_stems,\n"
+        "    .layer_prefixes = k_layer_prefixes,\n"
+        f"{expert_field}"
+        f"    .auto_discover_mmproj = {auto_mmproj},\n"
+        "};\n\n"
         "bool matches_arch(std::string_view lower_arch) noexcept {\n"
         f'    return lower_arch.find("{f}") != std::string_view::npos;\n'
         "}\n\n"
@@ -164,14 +211,13 @@ def _probe_cpp(spec: ScaffoldSpec) -> str:
         "    finalize_standard_transformer(nullptr, cfg);\n"
         "}\n\n"
         "gpu::ModelFootprint compute_footprint(const FootprintProbeInput& in) {\n"
-        "    const ModelConfig cfg = in.config.hidden > 0 ? in.config : default_config();\n"
-        "    return probe_standard_footprint(\n"
-        "        in.model_path, cfg, in.profile, in.loras, in.vision_path, in.ple_path,\n"
-        "        in.drafter_path, in.has_drafter, in.use_pruned_unembed);\n"
+        "    FootprintProbeInput eff = in;\n"
+        "    if (eff.config.hidden == 0) eff.config = default_config();\n"
+        "    return probe_standard_footprint(eff, k_schema);\n"
         "}\n\n"
         "}  // namespace\n\n"
         "const Family& family() noexcept {\n"
-        "    static const Family k_family{\n"
+        "    static constexpr Family k_family{\n"
         f"        .id = ArchFamily::{f},\n"
         f'        .name = "{f}",\n'
         "        .matches_arch = &matches_arch,\n"
@@ -180,6 +226,16 @@ def _probe_cpp(spec: ScaffoldSpec) -> str:
         "        .parse_gguf = &parse_gguf,\n"
         "        .chat_dialect = &chat_dialect,\n"
         "        .probe_footprint = &compute_footprint,\n"
+        "        .caps =\n"
+        "            FamilyCaps{\n"
+        "                .has_runtime = true,\n"
+        f"                .default_drafter = {default_drafter},\n"
+        f"                .default_drafter_requires_mtp = {requires_mtp},\n"
+        "                .supports_peer_vram_experts = false,\n"
+        "                .supports_ablation = false,\n"
+        f"                .supports_vision_resident = {vision_resident},\n"
+        "                .max_verify_nodes = 16,\n"
+        "            },\n"
         "    };\n"
         "    return k_family;\n"
         "}"
@@ -193,7 +249,7 @@ def _probe_cpp(spec: ScaffoldSpec) -> str:
                 f"models/{f}/arch.h",
                 f"models/{f}/prompt.h",
             ],
-            ["string_view"],
+            ["array", "string_view"],
             f,
             body,
         )

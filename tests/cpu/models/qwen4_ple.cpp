@@ -211,6 +211,71 @@ void test_ple_from_bundle_and_load_reject_corrupt_metadata() {
         q4::PleParams bad_host = ok;
         bad_host.head_offsets[3] = 15;
         SEPPIA_TEST_THROWS((void)tbl.load_from_bundle(bad_host, bundle, false), std::runtime_error);
+
+        const std::filesystem::path trunc_st = tmp.child("truncated_ple.safetensors");
+        const std::vector<std::byte> trunc_payload(row_bytes * 12u, std::byte{0});
+        const safetensors::WriteTensor wt{
+            "model.layers.0.ple.ple_embedding.ngram_embedding.weight", weights::Storage::bf16,
+            {12, k_head_dim}, trunc_payload};
+        safetensors::write_file(trunc_st, std::span(&wt, 1));
+        const checkpoint::Bundle trunc_bundle(trunc_st);
+        q4::PleHostTable trunc_tbl;
+        SEPPIA_TEST_THROWS((void)trunc_tbl.load_from_bundle(ok, trunc_bundle, false),
+                           std::runtime_error);
+    }
+
+    {
+        auto write_fp8_ple_gguf = [&](const std::string& fname, float scale_val) {
+            const std::filesystem::path gp = tmp.child(fname);
+            constexpr uint32_t k_ggml_f8_e4m3 = 43u;
+            constexpr uint32_t k_ggml_f32 = 0u;
+            const std::vector<std::byte> fp8_data(static_cast<std::size_t>(k_rows * k_head_dim),
+                                                  std::byte{0x38});
+            std::vector<std::byte> sc_bytes(sizeof(float));
+            std::memcpy(sc_bytes.data(), &scale_val, sizeof(float));
+            test::GgufWriter w;
+            w.header(2, 0);
+            const std::array<uint64_t, 2> d_w = {static_cast<uint64_t>(k_head_dim),
+                                                 static_cast<uint64_t>(k_rows)};
+            const std::array<uint64_t, 1> d_s = {1u};
+            w.add_tensor("per_layer_token_embd.weight", d_w, k_ggml_f8_e4m3, fp8_data);
+            w.add_tensor("per_layer_token_embd.scale", d_s, k_ggml_f32, sc_bytes);
+            w.emit_tensors(32);
+            w.write_to(gp);
+            return gp;
+        };
+
+        q4::PleParams pp{};
+        pp.layer_idx = 0;
+        pp.ngram_size = 3;
+        pp.heads_per_ngram = 1;
+        pp.n_heads = 2;
+        pp.embed_dim = 2 * k_head_dim;
+        pp.head_dim = k_head_dim;
+        pp.conv_k = 4;
+        pp.total_rows = k_rows;
+        pp.head_offsets[0] = 0;
+        pp.head_vocab_sizes[0] = 8;
+        pp.head_offsets[1] = 8;
+        pp.head_vocab_sizes[1] = 8;
+
+        for (const auto& [fname, bad_scale] : {
+                 std::pair{"ple_scale_nan.gguf", std::numeric_limits<float>::quiet_NaN()},
+                 std::pair{"ple_scale_inf.gguf", std::numeric_limits<float>::infinity()},
+                 std::pair{"ple_scale_zero.gguf", 0.0f},
+                 std::pair{"ple_scale_neg.gguf", -0.5f},
+             }) {
+            const auto gp = write_fp8_ple_gguf(fname, bad_scale);
+            const checkpoint::Bundle b(gp);
+            q4::PleHostTable t;
+            SEPPIA_TEST_THROWS((void)t.load_from_bundle(pp, b, false), std::runtime_error);
+        }
+
+        const auto ok_gp = write_fp8_ple_gguf("ple_scale_ok.gguf", 0.25f);
+        const checkpoint::Bundle ok_b(ok_gp);
+        q4::PleHostTable ok_t;
+        SEPPIA_TEST_CHECK(ok_t.load_from_bundle(pp, ok_b, false));
+        SEPPIA_TEST_EQ(ok_t.fp8_scale(), 0.25f);
     }
 }
 

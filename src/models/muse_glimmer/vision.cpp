@@ -467,8 +467,17 @@ bool has_vision_weights(const std::filesystem::path& path) {
 
 std::optional<std::filesystem::path> find_vision_weights(const std::filesystem::path& model_path) {
     if (model_path.empty()) return std::nullopt;
-    if (has_vision_weights(model_path)) return model_path;
-    return models::find_mmproj_gguf(model_path, &is_vision_key);
+    std::filesystem::path resolved = model_path;
+    try {
+        resolved = checkpoint::resolve_model_path(model_path);
+    } catch (...) {
+    }
+    if (has_vision_weights(resolved)) return resolved;
+    for (const auto& cand :
+         checkpoint::discover_sidecar_ggufs(resolved, &checkpoint::is_mmproj_gguf, true)) {
+        if (has_vision_weights(cand)) return cand;
+    }
+    return std::nullopt;
 }
 
 VisionEncoder::VisionEncoder(const std::filesystem::path& path, const VisionConfig& cfg,
