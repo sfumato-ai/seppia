@@ -5053,11 +5053,15 @@ void test_worker_ready_context() {
                                                  : engine::WorkerRole::serving);
             started.push_back(std::this_thread::get_id());
             if (static_cast<int>(started.size()) == fail_at) throw StartFailure{fail_at};
+            if (role == engine::WorkerRole::serving) runtime.elastic_state_override = {9, 17, 0};
         };
         ops.on_worker_stop = [&] { stopping = std::this_thread::get_id(); };
         try {
             engine::Loop loop(runtime, nullptr, &store, {}, std::move(ops));
             SEPPIA_TEST_EQ(fail_at, 0);
+            const auto stats = loop.stats();
+            SEPPIA_TEST_EQ(stats.moe_cache_live_slots, 9);
+            SEPPIA_TEST_EQ(stats.moe_cache_max_slots, 17);
             SEPPIA_TEST_EQ(started.size(), 2u);
             SEPPIA_TEST_CHECK(started[0] != started[1]);
             SEPPIA_TEST_CHECK(started[1] != std::this_thread::get_id());

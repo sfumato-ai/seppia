@@ -470,10 +470,9 @@ class Loop {
     std::atomic<int> max_active_slots_{1};
     std::atomic<bool> fatal_device_error_{false};
     std::atomic<int> used_ctx_tokens_{0};
-    std::atomic<int> moe_cache_live_slots_{0};
-    std::atomic<int> moe_cache_max_slots_{0};
-    std::atomic<uint64_t> kv_vmm_committed_bytes_{0};
-    std::atomic<uint64_t> kv_vmm_reserved_bytes_{0};
+    mutable std::mutex gauges_mu_;
+    models::ElasticCacheState cache_state_{};
+    models::KvMemoryStats kv_memory_{};
     std::atomic<uint64_t> live_prefill_tok_s_bits_{0};
     std::atomic<uint64_t> live_decode_tok_s_bits_{0};
     std::thread worker_;

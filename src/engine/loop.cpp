@@ -90,7 +90,6 @@ Loop::Loop(models::ModelRuntime& runtime, draft::Drafter* drafter, tier::Store* 
       kv_pool_(make_pool_config(batch_spec_, runtime.kv_format(), config.cache_isolation)),
       init_mapped_pages_(kv_pool_.stats().mapped_pages),
       max_active_slots_(kv_pool_.config().max_slots) {
-    refresh_elastic_cache_gauges();
     reload_tier_index();
     const auto start = [this](std::thread& worker, WorkerRole role) {
         std::promise<void> startup;
@@ -98,6 +97,10 @@ Loop::Loop(models::ModelRuntime& runtime, draft::Drafter* drafter, tier::Store* 
         worker = std::thread([this, role, startup = std::move(startup)]() mutable {
             try {
                 if (ops_.on_worker_start) ops_.on_worker_start(role);
+                if (role == WorkerRole::serving) {
+                    batch_spec_.has_offloaded_experts = runtime_.batch_spec().has_offloaded_experts;
+                    refresh_elastic_cache_gauges();
+                }
             } catch (...) {
                 startup.set_exception(std::current_exception());
                 return;
@@ -262,18 +265,19 @@ LoopStats Loop::stats() const {
         active_slots > 0
             ? std::bit_cast<double>(live_decode_tok_s_bits_.load(std::memory_order_acquire))
             : 0.0;
+    std::lock_guard lock(gauges_mu_);
     return LoopStats{
         active_slots,
         max_active_slots_.load(std::memory_order_acquire),
         used_ctx_tokens_.load(std::memory_order_relaxed),
         ks.preemptions,
         ks,
-        moe_cache_live_slots_.load(std::memory_order_acquire),
-        moe_cache_max_slots_.load(std::memory_order_acquire),
+        cache_state_.live_slots,
+        cache_state_.max_slots,
         live_pf,
         live_dec,
-        static_cast<std::size_t>(kv_vmm_committed_bytes_.load(std::memory_order_acquire)),
-        static_cast<std::size_t>(kv_vmm_reserved_bytes_.load(std::memory_order_acquire)),
+        kv_memory_.committed_bytes,
+        kv_memory_.reserved_bytes,
     };
 }
 
@@ -299,13 +303,10 @@ void Loop::clear_live_decode() noexcept {
 
 void Loop::refresh_elastic_cache_gauges() noexcept {
     const models::ElasticCacheState ecs = runtime_.elastic_cache_state();
-    moe_cache_live_slots_.store(ecs.live_slots, std::memory_order_release);
-    moe_cache_max_slots_.store(ecs.max_slots, std::memory_order_release);
     const models::KvMemoryStats km = runtime_.kv_memory_stats();
-    kv_vmm_committed_bytes_.store(static_cast<uint64_t>(km.committed_bytes),
-                                  std::memory_order_release);
-    kv_vmm_reserved_bytes_.store(static_cast<uint64_t>(km.reserved_bytes),
-                                 std::memory_order_release);
+    std::lock_guard lock(gauges_mu_);
+    cache_state_ = ecs;
+    kv_memory_ = km;
 }
 
 int Loop::effective_prefill_chunk_tokens() const noexcept {
