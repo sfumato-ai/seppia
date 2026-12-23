@@ -5,6 +5,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <span>
 #include <utility>
 #include <vector>
@@ -108,6 +109,7 @@ class Heap {
     void* fallback_slab_alloc(std::size_t bytes, std::size_t align_bytes);
     void* bump_alloc(std::size_t bytes, std::size_t align_bytes, bool commit, const char* op);
     void unmap_from(std::size_t keep_chunks);
+    void attach_tail_chunks_impl(std::vector<VmmChunk>&& chunks, bool verify_ledger);
 
     std::uintptr_t base_ = 0;
     std::size_t reserved_bytes_ = 0;
@@ -118,6 +120,7 @@ class Heap {
     bool is_fallback_ = false;
     bool force_fallback_ = false;
     bool fallback_noted_ = false;
+    std::shared_ptr<admission::Ledger::State> ledger_;
     std::vector<VmmChunk> handles_;
     std::vector<std::size_t> chunk_bytes_;
     std::vector<Slab> slabs_;

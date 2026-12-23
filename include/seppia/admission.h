@@ -31,6 +31,7 @@ struct Account {
     std::size_t pending_owned_bytes = 0;
     std::size_t charged_bytes = 0;
     std::size_t returned_bytes = 0;
+    std::size_t observed_used_bytes = 0;
 
     [[nodiscard]] Shortfall check(std::size_t physical_bytes, std::size_t ownership_bytes) const;
 };

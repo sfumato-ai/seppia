@@ -2202,7 +2202,7 @@ void test_ledger_last_page_epoch() {
     std::atomic<bool> physical{false};
     const auto observe = [&](const Limit& limit) {
         const auto capacity = limit.resource == k_pin ? k_page : k_workers * k_page;
-        return Reading{capacity - limit.account.owned_bytes, 0};
+        return Reading{.free_bytes = capacity - limit.account.owned_bytes};
     };
     const auto check = [&](std::size_t pending, std::size_t owned, uint64_t epoch) {
         const auto state = ledger.snapshot();

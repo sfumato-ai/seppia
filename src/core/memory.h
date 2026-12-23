@@ -1,14 +1,12 @@
 #pragma once
 
 #include "core/admission.h"
-#include "core/math.h"
 #include "seppia/types.h"
 #include "seppia/vram.h"
 
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
-#include <limits>
 #include <optional>
 #include <string>
 
@@ -61,20 +59,22 @@ class PinnedHost {
 
     bool pin(std::size_t offset_bytes, std::size_t bytes, std::size_t headroom_bytes = 0,
              const char* perf_key = "host_pin_pageable", std::string* error_out = nullptr);
-    void unpin() noexcept;
+    void unpin();
 
     std::byte* data() const noexcept { return data_; }
     void* device_ptr() const noexcept;
     void* device_ptr(std::string* error_out) const;
     std::size_t bytes() const noexcept { return bytes_; }
-    bool is_pinned() const noexcept { return is_pinned_; }
+    bool is_pinned() const noexcept { return pinned_base_ != nullptr; }
     explicit operator bool() const noexcept { return data_ != nullptr; }
     void reset() noexcept;
 
   private:
-    struct UnpinnedTag {};
-
-    PinnedHost(std::size_t bytes, UnpinnedTag);
+    friend std::optional<PinnedHost> try_pin(std::size_t, std::size_t, std::string*, const char*);
+    PinnedHost(std::size_t bytes, std::size_t mapped_bytes, admission::Ledger::Grant backing);
+    void register_pages(std::byte* base, std::size_t span_bytes, admission::Ledger::Grant pin);
+    void unregister_pages();
+    void clear_views() noexcept;
 
     std::byte* data_ = nullptr;
     std::byte* pinned_base_ = nullptr;
@@ -82,13 +82,15 @@ class PinnedHost {
     std::size_t bytes_ = 0;
     std::size_t mapped_bytes_ = 0;
     std::size_t pinned_bytes_ = 0;
-    bool is_pinned_ = false;
+    int device_ = -1;
+    admission::Ledger::Grant backing_;
+    admission::Ledger::Grant pin_;
 };
 
 class MappedHost {
   public:
     MappedHost() noexcept = default;
-    explicit MappedHost(std::size_t bytes);
+    explicit MappedHost(std::size_t bytes, std::size_t headroom_bytes = 0);
     ~MappedHost() noexcept;
 
     MappedHost(const MappedHost&) = delete;
@@ -106,7 +108,8 @@ class MappedHost {
     void* data_ = nullptr;
     void* device_ptr_ = nullptr;
     std::size_t bytes_ = 0;
-    std::size_t reserved_bytes_ = 0;
+    int device_ = -1;
+    admission::Ledger::Grant grant_;
 };
 
 namespace detail {
@@ -122,68 +125,6 @@ constexpr bool fits_pin_quota(std::size_t bytes, std::size_t pinned_bytes, std::
                               std::size_t page_bytes) noexcept {
     const auto span = vram::align_pin_bytes(bytes, page_bytes);
     return span.has_value() && *span <= limit_bytes && pinned_bytes <= limit_bytes - *span;
-}
-
-inline std::string format_pin_quota_error(std::size_t span_bytes, std::size_t pinned_bytes,
-                                          std::size_t limit_bytes) {
-    return "requested " + format_mib(span_bytes) + " MiB + currently pinned " +
-           format_mib(pinned_bytes) + " MiB exceeds host pin limit " + format_mib(limit_bytes) +
-           " MiB (override via SEPPIA_HOST_PIN_LIMIT_MB)";
-}
-
-inline bool fits_ram_headroom(std::optional<std::size_t> avail_bytes, std::size_t span_bytes,
-                              std::size_t headroom_bytes, std::string* error_out) {
-    if (span_bytes == 0) {
-        if (error_out) *error_out = "requested 0 bytes";
-        return false;
-    }
-    if (!avail_bytes.has_value()) return true;
-    const std::size_t avail = *avail_bytes;
-    if (span_bytes > avail || headroom_bytes > avail - span_bytes) {
-        if (error_out) {
-            *error_out = "requested " + format_mib(span_bytes) +
-                         " MiB exceeds available host RAM " + format_mib(avail) +
-                         " MiB (headroom " + format_mib(headroom_bytes) + " MiB)";
-        }
-        return false;
-    }
-    return true;
-}
-
-enum class PinCheckResult : uint8_t {
-    ok,
-    low_host_ram,
-    pin_quota,
-};
-
-template <typename MeasureAvailFn, typename TrimFn>
-PinCheckResult check_pin_headroom_with_trim(std::size_t span_bytes, std::size_t headroom_bytes,
-                                            std::size_t pinned_bytes, std::size_t pin_limit_bytes,
-                                            std::size_t page_bytes,
-                                            MeasureAvailFn&& measure_avail_bytes, TrimFn&& trim_fn,
-                                            std::string* error_out = nullptr) {
-    if (error_out) error_out->clear();
-    if (span_bytes == 0) {
-        if (error_out) *error_out = "requested 0 bytes";
-        return PinCheckResult::low_host_ram;
-    }
-    const bool quota_ok = fits_pin_quota(span_bytes, pinned_bytes, pin_limit_bytes, page_bytes);
-    if (fits_ram_headroom(measure_avail_bytes(), span_bytes, headroom_bytes, error_out)) {
-        if (!quota_ok) {
-            if (error_out) {
-                *error_out = format_pin_quota_error(span_bytes, pinned_bytes, pin_limit_bytes);
-            }
-            return PinCheckResult::pin_quota;
-        }
-        return PinCheckResult::ok;
-    }
-    if (!quota_ok) return PinCheckResult::low_host_ram;
-    trim_fn();
-    if (fits_ram_headroom(measure_avail_bytes(), span_bytes, headroom_bytes, error_out)) {
-        if (error_out) error_out->clear();
-        return PinCheckResult::ok;
-    }
-    return PinCheckResult::low_host_ram;
 }
 
 }  // namespace detail

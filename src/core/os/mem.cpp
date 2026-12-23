@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cerrno>
 #include <charconv>
 #include <cstddef>
 #include <cstdint>
@@ -154,7 +155,7 @@ std::optional<std::size_t> parse_u64(std::string_view sv) noexcept {
     return val;
 }
 
-std::optional<std::size_t> read_cgroup_u64(const fs::path& path) noexcept {
+std::optional<std::size_t> read_limit(const fs::path& path) noexcept {
     try {
         std::ifstream in(path);
         std::string line;
@@ -273,6 +274,8 @@ std::size_t ram_override_bytes() noexcept {
 struct ProcMemInfo {
     std::size_t total = 0;
     std::size_t available = 0;
+    std::optional<std::size_t> commit_limit;
+    std::optional<std::size_t> committed;
     uint64_t swap_total = 0;
     uint64_t swap_free = 0;
 };
@@ -291,6 +294,10 @@ ProcMemInfo read_proc_meminfo() noexcept {
                 has_avail = true;
             } else if (line.rfind("MemFree:", 0) == 0) {
                 mem_free = std::strtoull(line.c_str() + 8, nullptr, 10) * 1024ULL;
+            } else if (line.rfind("CommitLimit:", 0) == 0) {
+                info.commit_limit = std::strtoull(line.c_str() + 12, nullptr, 10) * 1024ULL;
+            } else if (line.rfind("Committed_AS:", 0) == 0) {
+                info.committed = std::strtoull(line.c_str() + 13, nullptr, 10) * 1024ULL;
             } else if (line.rfind("SwapTotal:", 0) == 0) {
                 info.swap_total = std::strtoull(line.c_str() + 10, nullptr, 10) * 1024ULL;
             } else if (line.rfind("SwapFree:", 0) == 0) {
@@ -559,13 +566,19 @@ void* alloc_host(std::size_t bytes) {
     if (bytes == 0) throw std::invalid_argument("os::alloc_host: size must be nonzero");
 #ifdef _WIN32
     void* ptr = VirtualAlloc(nullptr, bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
-    if (!ptr) throw std::runtime_error(win_alloc_error("os::alloc_host", bytes));
+    if (!ptr) {
+        const DWORD error = GetLastError();
+        if (error == ERROR_COMMITMENT_LIMIT || error == ERROR_NOT_ENOUGH_MEMORY ||
+            error == ERROR_OUTOFMEMORY) throw std::bad_alloc();
+        throw std::runtime_error(win_alloc_error("os::alloc_host", bytes));
+    }
     return ptr;
 #else
     const std::size_t mapped = round_up_page_checked(bytes);
     void* ptr = ::mmap(nullptr, mapped, PROT_READ | PROT_WRITE,
                        MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
     if (ptr == MAP_FAILED) {
+        if (errno == ENOMEM) throw std::bad_alloc();
         throw std::runtime_error("os::alloc_host: mmap of " + std::to_string(mapped) +
                                  " bytes failed");
     }
@@ -610,14 +623,13 @@ void* alloc_host_huge(std::size_t bytes) {
 #endif
 }
 
-void free_host(void* ptr, std::size_t bytes) noexcept {
-    if (ptr == nullptr) return;
+bool free_host(void* ptr, std::size_t bytes) noexcept {
+    if (ptr == nullptr) return true;
 #ifdef _WIN32
     (void)bytes;
-    (void)VirtualFree(ptr, 0, MEM_RELEASE);
+    return VirtualFree(ptr, 0, MEM_RELEASE) != 0;
 #else
-    if (bytes == 0) return;
-    ::munmap(ptr, round_up_page(bytes));
+    return bytes && ::munmap(ptr, round_up_page(bytes)) == 0;
 #endif
 }
 
@@ -702,17 +714,42 @@ std::size_t page_size_bytes() noexcept {
     return pg;
 }
 
-HostMemInfo host_mem_info() noexcept {
-    HostMemInfo info{};
+namespace {
+
+std::size_t pin_limit_bytes(std::size_t total) noexcept {
+    if (const auto bytes = parse_env_mib("SEPPIA_HOST_PIN_LIMIT_MB")) return *bytes;
+    if (total == 0) return std::numeric_limits<std::size_t>::max();
+    return seppia::default_host_pin_limit_bytes(total, k_is_windows);
+}
+
+std::size_t pin_headroom_bytes(std::size_t total) noexcept {
+    if (const auto bytes = parse_env_mib("SEPPIA_HOST_PIN_HEADROOM_MB")) return *bytes;
+    if (total == 0) return 0;
+    constexpr std::size_t k_small_host_bytes = std::size_t{4} << 30;
+    if (total < k_small_host_bytes) return total / 4;
+#ifdef _WIN32
+    return std::clamp(total / 8, std::size_t{2} << 30, std::size_t{4} << 30);
+#else
+    return std::clamp(total / 16, std::size_t{1} << 30, std::size_t{2} << 30);
+#endif
+}
+
+HostCapacity read_host_capacity(bool live) noexcept {
+    HostCapacity host{};
+    auto& info = host.memory;
+    detail::CgroupMemCap cg;
 #ifdef _WIN32
     MEMORYSTATUSEX st{};
     st.dwLength = sizeof(st);
     if (GlobalMemoryStatusEx(&st)) {
         info.total_bytes = static_cast<std::size_t>(st.ullTotalPhys);
-        info.commit_available_bytes =
-            static_cast<std::size_t>(st.ullAvailPageFile) + query_pagefile_growth_bytes();
+        info.commit_available_bytes = static_cast<std::size_t>(st.ullAvailPageFile);
+        if (!live) {
+            info.commit_available_bytes =
+                saturating_add_bytes(info.commit_available_bytes, query_pagefile_growth_bytes());
+        }
         const std::size_t raw_avail = static_cast<std::size_t>(st.ullAvailPhys);
-        const std::size_t reclaim = query_reclaimable_ws_bytes();
+        const std::size_t reclaim = live ? 0 : query_reclaimable_ws_bytes();
         const std::size_t capped_reclaim =
             info.total_bytes > raw_avail ? std::min(reclaim, info.total_bytes - raw_avail) : 0;
         info.reclaimable_ws_bytes = capped_reclaim;
@@ -744,25 +781,42 @@ HostMemInfo host_mem_info() noexcept {
     info.commit_available_bytes = lm.available;
     info.reclaimable_ws_bytes = 0;
 #ifdef __linux__
-    detail::CgroupMemCap cg = detail::read_cgroup_mem("/proc/self/cgroup", "/sys/fs/cgroup");
+    if (live && read_limit("/proc/sys/vm/overcommit_memory") == 2) {
+        if (!lm.commit_limit || !lm.committed) return {};
+        info.commit_available_bytes = *lm.commit_limit > *lm.committed
+            ? *lm.commit_limit - *lm.committed : 0;
+    }
+    cg = detail::read_cgroup_mem("/proc/self/cgroup", "/sys/fs/cgroup");
     if (cg.limit_bytes == std::numeric_limits<std::size_t>::max()) {
         const std::size_t host_total =
             info.total_bytes > 0 ? info.total_bytes : std::numeric_limits<std::size_t>::max();
         cg = detail::read_cgroup_v1_mem("/proc/self/cgroup", "/sys/fs/cgroup", host_total);
     }
-    info = detail::clamp_cgroup_mem(info, cg);
 #endif
 #endif
+    if (!live) info = detail::clamp_cgroup_mem(info, cg);
     if (const std::size_t over = ram_override_bytes(); over > 0) {
-        info.total_bytes = over;
-        info.available_bytes =
-            info.available_bytes > 0 ? std::min(info.available_bytes, over) : over;
-        info.commit_available_bytes =
-            info.commit_available_bytes > 0 ? std::min(info.commit_available_bytes, over) : over;
+        info.total_bytes = live ? std::min(info.total_bytes, over) : over;
+        info.available_bytes = std::min(info.available_bytes, over);
+        info.commit_available_bytes = std::min(info.commit_available_bytes, over);
         info.reclaimable_ws_bytes = std::min(info.reclaimable_ws_bytes, info.available_bytes);
     }
-    return info;
+    if (live) {
+        const auto total = std::min(info.total_bytes, cg.limit_bytes);
+        if (cg.limit_bytes != std::numeric_limits<std::size_t>::max()) {
+            host.cgroup_available_bytes = cg.available_bytes;
+        }
+        host.pin_limit_bytes = pin_limit_bytes(total);
+        host.pin_headroom_bytes = pin_headroom_bytes(total);
+    }
+    return host;
 }
+
+}  // namespace
+
+HostMemInfo host_mem_info() noexcept { return read_host_capacity(false).memory; }
+
+HostCapacity host_capacity() noexcept { return read_host_capacity(true); }
 
 namespace detail {
 
@@ -803,15 +857,15 @@ CgroupMemCap read_cgroup_mem(const fs::path& proc_cgroup_path,
         }
         for (std::size_t i = dirs.size(); i > 0; --i) {
             const fs::path& dir = dirs[i - 1];
-            const auto lim_max = read_cgroup_u64(dir / "memory.max");
-            const auto lim_high = read_cgroup_u64(dir / "memory.high");
+            const auto lim_max = read_limit(dir / "memory.max");
+            const auto lim_high = read_limit(dir / "memory.high");
             std::optional<std::size_t> lim = lim_max;
             if (lim_high.has_value()) {
                 lim = lim.has_value() ? std::min(*lim, *lim_high) : lim_high;
             }
             if (lim.has_value()) {
                 cap.limit_bytes = std::min(cap.limit_bytes, *lim);
-                const std::size_t cur = read_cgroup_u64(dir / "memory.current").value_or(0);
+                const std::size_t cur = read_limit(dir / "memory.current").value_or(0);
                 const fs::path stat_path = dir / "memory.stat";
                 const std::size_t inactive_file = read_cgroup_stat_field(stat_path, "inactive_file");
                 const std::size_t active_file = read_cgroup_stat_field(stat_path, "active_file");
@@ -876,11 +930,11 @@ CgroupMemCap read_cgroup_v1_mem(const fs::path& proc_cgroup_path, const fs::path
         }
         for (std::size_t i = dirs.size(); i > 0; --i) {
             const fs::path& dir = dirs[i - 1];
-            if (const auto lim = read_cgroup_u64(dir / "memory.limit_in_bytes")) {
+            if (const auto lim = read_limit(dir / "memory.limit_in_bytes")) {
                 if (*lim > 0 && *lim < k_unlimited_sentinel && *lim < host_total_bytes) {
                     cap.limit_bytes = std::min(cap.limit_bytes, *lim);
                     const std::size_t cur =
-                        read_cgroup_u64(dir / "memory.usage_in_bytes").value_or(0);
+                        read_limit(dir / "memory.usage_in_bytes").value_or(0);
                     const std::size_t reclaim_file =
                         read_cgroup_v1_reclaimable_file(dir / "memory.stat");
                     const std::size_t used =
@@ -942,25 +996,9 @@ bool has_host_pin_limit_override() noexcept {
     return parse_env_mib("SEPPIA_HOST_PIN_LIMIT_MB").has_value();
 }
 
-std::size_t host_pin_limit_bytes() noexcept {
-    if (const auto bytes = parse_env_mib("SEPPIA_HOST_PIN_LIMIT_MB")) return *bytes;
-    const std::size_t total = ram_total_bytes();
-    if (total == 0) return std::numeric_limits<std::size_t>::max();
-    return seppia::default_host_pin_limit_bytes(total, k_is_windows);
-}
+std::size_t host_pin_limit_bytes() noexcept { return pin_limit_bytes(ram_total_bytes()); }
 
-std::size_t host_pin_headroom_bytes() noexcept {
-    if (const auto bytes = parse_env_mib("SEPPIA_HOST_PIN_HEADROOM_MB")) return *bytes;
-    const std::size_t total = ram_total_bytes();
-    if (total == 0) return 0;
-    constexpr std::size_t k_small_host_bytes = std::size_t{4} << 30;
-    if (total < k_small_host_bytes) return total / 4;
-#ifdef _WIN32
-    return std::clamp(total / 8, std::size_t{2} << 30, std::size_t{4} << 30);
-#else
-    return std::clamp(total / 16, std::size_t{1} << 30, std::size_t{2} << 30);
-#endif
-}
+std::size_t host_pin_headroom_bytes() noexcept { return pin_headroom_bytes(ram_total_bytes()); }
 
 void trim_working_set(std::size_t min_reclaimable_bytes) noexcept {
 #ifdef _WIN32

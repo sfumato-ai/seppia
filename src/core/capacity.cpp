@@ -8,6 +8,7 @@
 #include <nvml.h>
 
 #include <algorithm>
+#include <array>
 #include <limits>
 #include <stdexcept>
 #include <string>
@@ -80,6 +81,31 @@ Limit discover_device(Resource resource) {
     return {resource, Account{.free_bytes = free_device_bytes(resource.id)}, true, integrated != 0};
 }
 
+constexpr std::array k_host_scopes{Resource{ResourceKind::ram}, Resource{ResourceKind::commit},
+                                    Resource{ResourceKind::pin}, Resource{ResourceKind::cgroup}};
+
+std::optional<Reading> observe_host(const Limit& limit, const os::HostCapacity& host) {
+    const auto& mem = host.memory;
+    if (!mem.total_bytes || limit.resource.id != 0) return {};
+    const auto kind = limit.resource.kind;
+    const auto owned = limit.account.owned_bytes;
+    const auto remaining = mem.total_bytes > owned ? mem.total_bytes - owned : 0;
+    if (kind == ResourceKind::ram) {
+        return Reading{.free_bytes = std::min(mem.available_bytes, remaining),
+                       .cap_bytes = mem.total_bytes};
+    }
+    if (kind == ResourceKind::commit) return Reading{.free_bytes = mem.commit_available_bytes};
+    if (kind == ResourceKind::cgroup && host.cgroup_available_bytes) {
+        return Reading{.free_bytes = *host.cgroup_available_bytes};
+    }
+    if (kind == ResourceKind::pin) {
+        const auto cap = host.pin_limit_bytes;
+        return Reading{.free_bytes = cap > owned ? std::min(cap - owned, remaining) : 0,
+                       .cap_bytes = cap};
+    }
+    return {};
+}
+
 }  // namespace
 
 std::optional<std::size_t> nvml_free_bytes(int device) {
@@ -120,35 +146,49 @@ std::optional<Reading> observe_memory(const Limit& limit) {
     const auto id = limit.resource;
     const auto& account = limit.account;
     if (id.kind == ResourceKind::device) {
-        return Reading{free_device_bytes(id.id), 0};
+        return Reading{.free_bytes = free_device_bytes(id.id)};
     }
     if (id.kind == ResourceKind::process) {
         const auto usage = process_usage_bytes(id.id);
         if (!usage) return {};
-        return Reading{account.free_bytes, *usage};
+        const auto avail =
+            account.cap_bytes ? (*account.cap_bytes > *usage ? *account.cap_bytes - *usage : 0)
+                              : account.free_bytes;
+        return Reading{.free_bytes = avail, .used_bytes = *usage};
     }
-    if (id.kind == ResourceKind::pin) {
-        const auto limit_bytes = os::host_pin_limit_bytes();
-        return Reading{limit_bytes, account.owned_bytes};
-    }
-    const auto host = os::host_mem_info();
-    if (!host.total_bytes) return {};
-    if (id.kind == ResourceKind::ram) return Reading{host.available_bytes, account.floor_bytes};
-    if (id.kind == ResourceKind::commit) return Reading{host.commit_available_bytes, account.floor_bytes};
-    return {};
+    return observe_host(limit, os::host_capacity());
 }
 
 admission::Ledger& memory_ledger() {
     static admission::Ledger ledger([] {
-        const auto host = os::host_mem_info();
-        const auto pin = os::host_pin_limit_bytes();
-        return std::vector<Limit>{
-            {{ResourceKind::ram}, Account{.free_bytes = host.available_bytes}, host.total_bytes != 0},
-            {{ResourceKind::commit}, Account{.free_bytes = host.commit_available_bytes}, host.total_bytes != 0},
-            {{ResourceKind::pin}, Account{.free_bytes = pin, .cap_bytes = pin}},
-        };
+        const auto host = os::host_capacity();
+        std::vector<Limit> limits;
+        for (auto scope : k_host_scopes) {
+            if (scope.kind == ResourceKind::cgroup && !host.cgroup_available_bytes) continue;
+            Limit limit{scope, {}};
+            const auto reading = observe_host(limit, host);
+            limit.is_resolved = reading.has_value();
+            if (reading) {
+                limit.account.free_bytes = reading->free_bytes;
+                limit.account.cap_bytes = reading->cap_bytes;
+            }
+            limits.push_back(limit);
+        }
+        return limits;
     }(), discover_device);
     return ledger;
+}
+
+std::size_t refresh_host_memory() {
+    auto& ledger = memory_ledger();
+    const bool has_cgroup = ledger.inspect({ResourceKind::cgroup}).has_value();
+    const auto scopes = std::span(k_host_scopes).first(k_host_scopes.size() - !has_cgroup);
+    std::optional<os::HostCapacity> host;
+    ledger.refresh([&](const Limit& limit) {
+        if (!host) host = os::host_capacity();
+        return observe_host(limit, *host);
+    }, false, scopes);
+    return host->pin_headroom_bytes;
 }
 
 }  // namespace seppia::cuda

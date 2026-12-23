@@ -256,6 +256,7 @@ Heap::Heap(Heap&& other) noexcept
       is_fallback_(std::exchange(other.is_fallback_, false)),
       force_fallback_(std::exchange(other.force_fallback_, false)),
       fallback_noted_(std::exchange(other.fallback_noted_, false)),
+      ledger_(std::move(other.ledger_)),
       handles_(std::move(other.handles_)),
       chunk_bytes_(std::move(other.chunk_bytes_)),
       slabs_(std::move(other.slabs_)),
@@ -277,6 +278,7 @@ Heap& Heap::operator=(Heap&& other) noexcept {
         is_fallback_ = std::exchange(other.is_fallback_, false);
         force_fallback_ = std::exchange(other.force_fallback_, false);
         fallback_noted_ = std::exchange(other.fallback_noted_, false);
+        ledger_ = std::move(other.ledger_);
         handles_ = std::move(other.handles_);
         chunk_bytes_ = std::move(other.chunk_bytes_);
         slabs_ = std::move(other.slabs_);
@@ -323,6 +325,7 @@ void Heap::reserve(std::size_t bytes) {
     const std::size_t aligned = math::align_up(bytes, gran);
     CUdeviceptr ptr = 0;
     check_driver(cu.mem_address_reserve(&ptr, aligned, gran, 0, 0), "cuMemAddressReserve");
+    ledger_ = memory_ledger().state();
     granularity_bytes_ = gran;
     reserved_bytes_ = aligned;
     base_ = static_cast<std::uintptr_t>(ptr);
@@ -350,6 +353,7 @@ void Heap::ensure_reserved(std::size_t min_bytes) {
     for (;;) {
         const CUresult r = cu.mem_address_reserve(&ptr, target, gran, 0, 0);
         if (r == CUDA_SUCCESS) {
+            ledger_ = memory_ledger().state();
             granularity_bytes_ = gran;
             reserved_bytes_ = target;
             base_ = static_cast<std::uintptr_t>(ptr);
@@ -457,7 +461,7 @@ std::vector<VmmChunk> Heap::detach_tail_chunks(std::size_t min_keep_bytes,
         }
     } catch (...) {
         std::reverse(detached.begin(), detached.end());
-        attach_tail_chunks(std::move(detached));
+        attach_tail_chunks_impl(std::move(detached), false);
         throw;
     }
     std::reverse(detached.begin(), detached.end());
@@ -465,6 +469,10 @@ std::vector<VmmChunk> Heap::detach_tail_chunks(std::size_t min_keep_bytes,
 }
 
 void Heap::attach_tail_chunks(std::vector<VmmChunk>&& chunks) {
+    attach_tail_chunks_impl(std::move(chunks), true);
+}
+
+void Heap::attach_tail_chunks_impl(std::vector<VmmChunk>&& chunks, bool verify_ledger) {
     if (chunks.empty()) return;
     if (is_fallback_) {
         throw std::logic_error("cuda::Heap::attach_tail_chunks: unsupported on fallback heap");
@@ -497,7 +505,7 @@ void Heap::attach_tail_chunks(std::vector<VmmChunk>&& chunks) {
     handles_.reserve(total_chunks);
     chunk_bytes_.reserve(total_chunks);
     DeviceGuard guard(device_);
-    memory_ledger().verify();
+    if (verify_ledger) memory_ledger().verify();
     std::size_t mapped_count = 0;
     std::size_t cursor = mapped_bytes_;
     try {
@@ -536,7 +544,7 @@ void Heap::release() noexcept {
             check_driver(driver().mem_address_free(CUdeviceptr(base_), reserved_bytes_),
                          "cuMemAddressFree");
         } catch (const std::exception& error) {
-            memory_ledger().fail_cleanup(error.what());
+            admission::Ledger::fail_cleanup(ledger_, error.what());
             handles_.clear();
             chunk_bytes_.clear();
         }

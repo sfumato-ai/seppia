@@ -150,7 +150,7 @@ void test_overlap() {
     auto pending = ledger.reserve(twenty);
     {
         const Ledger::Budget second(ledger, {{k_gpu, 13, 30}});
-        ledger.refresh([](const Limit&) { return Reading{32, 0}; });
+        ledger.refresh([](const Limit&) { return Reading{.free_bytes = 32}; });
         SEPPIA_TEST_EQ(ledger.snapshot().limits[1].account.floor_bytes, 13u);
         SEPPIA_TEST_THROWS(pending.back([] {}), Exhausted);
     }
@@ -174,9 +174,9 @@ void test_scoped_refresh() {
         int samples = 0;
         const auto probe = [&](const Limit& limit) {
             ++samples;
-            if (limit.resource == k_pin) return Reading{8, 0, 8};
+            if (limit.resource == k_pin) return Reading{.free_bytes = 8, .cap_bytes = 8};
             SEPPIA_TEST_EQ(limit.resource, k_ram);
-            return Reading{49, limit.account.floor_bytes};
+            return Reading{.free_bytes = 49};
         };
         ledger.refresh(probe, false, std::array{k_ram, k_pin});
         SEPPIA_TEST_EQ(samples, 2);
@@ -257,7 +257,7 @@ void test_transactions() {
         SEPPIA_TEST_EQ(abandoned.snapshot().limits[0].account.pending_bytes, 12u);
     }
     auto grant = ledger.reserve(valid);
-    ledger.refresh([](const Limit&) { return Reading{30, 0}; }, true);
+    ledger.refresh([](const Limit&) { return Reading{.free_bytes = 30}; }, true);
     bool invoked = false;
     SEPPIA_TEST_THROWS(grant.back([&] { invoked = true; }), std::logic_error);
     SEPPIA_TEST_CHECK(!invoked);
@@ -268,11 +268,14 @@ void test_transactions() {
     SEPPIA_TEST_EQ(charged.limits[0].account.owned_bytes, 16u);
     SEPPIA_TEST_EQ(charged.limits[1].account.charged_bytes, 30u);
     SEPPIA_TEST_EQ(charged.limits[1].account.pending_owned_bytes, 0u);
-    ledger.refresh([](const Limit&) { return Reading{0, 1}; });
-    SEPPIA_TEST_THROWS((void)ledger.reserve(empty), Exhausted);
-    grant.release([] {});
-    SEPPIA_TEST_THROWS(grant.release([] {}), std::logic_error);
-    (void)ledger.reserve(empty);
+    {
+        const Ledger::Budget floor_budget(ledger, {{k_gpu, 1, {}}});
+        ledger.refresh([](const Limit&) { return Reading{.free_bytes = 0}; });
+        SEPPIA_TEST_THROWS((void)ledger.reserve(empty), Exhausted);
+        grant.release([] {});
+        SEPPIA_TEST_THROWS(grant.release([] {}), std::logic_error);
+        (void)ledger.reserve(empty);
+    }
     auto retained = ledger.reserve(std::array{Amount{k_gpu, 1}});
     retained.back([] {});
     SEPPIA_TEST_THROWS(retained.release([] { throw std::runtime_error("fence lost"); }),
@@ -286,14 +289,16 @@ void test_transactions() {
 void test_opaque_charge_attribution() {
     for (const int external : {-32, 0, 32}) {
         Ledger ledger({{k_gpu, Account{.free_bytes = 128, .owned_bytes = 48, .cap_bytes = 64}},
-                       {k_process, Account{.free_bytes = 64, .floor_bytes = 48, .owned_bytes = 48}}});
+                       {k_process, Account{.free_bytes = 16, .owned_bytes = 48, .cap_bytes = 64,
+                                           .observed_used_bytes = 48}}});
         int fences = 0;
         bool called = false;
         const auto probe = [&](const Limit& limit) -> std::optional<Reading> {
             if (limit.resource == k_gpu) {
-                return Reading{std::size_t(128 + (called ? external : 0)), 0};
+                return Reading{.free_bytes = std::size_t(128 + (called ? external : 0))};
             }
-            return Reading{64, called ? 80u : 48u};
+            const std::size_t used = called ? 80u : 48u;
+            return Reading{.free_bytes = used < 64u ? 64u - used : 0u, .used_bytes = used};
         };
         try {
             ledger.opaque([&] { ++fences; }, probe, [&] {
@@ -309,6 +314,7 @@ void test_opaque_charge_attribution() {
         SEPPIA_TEST_EQ(fences, 2);
         SEPPIA_TEST_CHECK(called);
         SEPPIA_TEST_EQ(ledger.snapshot().limits[0].account.owned_bytes, 48u);
+        SEPPIA_TEST_EQ(ledger.snapshot().limits[1].account.floor_bytes, 0u);
         called = false;
         const auto missing = [](const Limit&) -> std::optional<Reading> { return {}; };
         SEPPIA_TEST_THROWS(ledger.opaque([] {}, missing, [&] { called = true; }), std::runtime_error);
@@ -319,7 +325,8 @@ void test_opaque_charge_attribution() {
             throw LaunchError{};
         }), LaunchError);
         SEPPIA_TEST_EQ(fences, 4);
-        SEPPIA_TEST_EQ(ledger.snapshot().limits[1].account.floor_bytes, 80u);
+        SEPPIA_TEST_EQ(ledger.snapshot().limits[1].account.floor_bytes, 0u);
+        SEPPIA_TEST_EQ(ledger.snapshot().limits[1].account.observed_used_bytes, 80u);
     }
 }
 
@@ -332,8 +339,8 @@ void test_opaque_recovery() {
     std::size_t free_bytes = 32;
     const auto fence = [&] { ++fences; };
     const auto probe = [&](const Limit& limit) {
-        if (limit.resource == k_gpu) return Reading{free_bytes, 16};
-        return Reading{64, 0};
+        if (limit.resource == k_gpu) return Reading{.free_bytes = free_bytes};
+        return Reading{.free_bytes = 64};
     };
     SEPPIA_TEST_THROWS(ledger.opaque(fence, probe, [&] {
         SEPPIA_TEST_EQ(fences, 1);
@@ -341,6 +348,7 @@ void test_opaque_recovery() {
     }, k_gpu), Exhausted);
     SEPPIA_TEST_EQ(fences, 2);
     SEPPIA_TEST_EQ(ledger.snapshot().limits[1].account.free_bytes, 15u);
+    SEPPIA_TEST_EQ(ledger.snapshot().limits[1].account.floor_bytes, 16u);
     ledger.release_opaque(fence, probe, [&] {
         SEPPIA_TEST_EQ(fences, 3);
         SEPPIA_TEST_EQ(ledger.snapshot().limits[0].account.pending_bytes, 12u);

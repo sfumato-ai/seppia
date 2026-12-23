@@ -345,7 +345,7 @@ void free_aligned(void* ptr) noexcept;
 void* alloc_host(std::size_t bytes);
 void* alloc_host_huge(std::size_t bytes);
 bool has_translating_gpu_iommu() noexcept;
-void free_host(void* ptr, std::size_t bytes) noexcept;
+bool free_host(void* ptr, std::size_t bytes) noexcept;
 void* reserve_host(std::size_t bytes);
 void commit_host(void* base, std::size_t offset_bytes, std::size_t bytes);
 void decommit_host(void* base, std::size_t offset_bytes, std::size_t bytes) noexcept;
@@ -355,6 +355,14 @@ void copy_stream(void* dst, const void* src, std::size_t bytes) noexcept;
 void prefetch_read(const void* ptr) noexcept;
 std::size_t page_size_bytes() noexcept;
 
+struct HostCapacity {
+    HostMemInfo memory;
+    std::optional<std::size_t> cgroup_available_bytes;
+    std::size_t pin_limit_bytes = 0;
+    std::size_t pin_headroom_bytes = 0;
+};
+
+HostCapacity host_capacity() noexcept;
 HostMemInfo host_mem_info() noexcept;
 std::size_t host_pin_limit_bytes() noexcept;
 bool has_host_pin_limit_override() noexcept;

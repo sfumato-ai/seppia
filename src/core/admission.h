@@ -31,9 +31,9 @@ struct Amount {
 };
 
 struct Reading {
-    std::size_t free_bytes;
-    std::size_t floor_bytes;
+    std::size_t free_bytes = 0;
     std::optional<std::size_t> cap_bytes{};
+    std::size_t used_bytes = 0;
 };
 
 struct Balance {
@@ -43,9 +43,8 @@ struct Balance {
 };
 
 class Ledger {
-    struct State;
-
   public:
+    struct State;
     using Action = std::function<void()>;
     using Discover = std::function<Limit(Resource)>;
     using Probe = std::function<std::optional<Reading>(const Limit&)>;
@@ -104,14 +103,19 @@ class Ledger {
                  std::span<const Resource> resources = {});
     void opaque(const Action& fence, const Probe& observe, const Action& operation,
                 std::optional<Resource> target = {});
-    void release_opaque(const Action& fence, const Probe& observe, const Action& release);
+    void release_opaque(const Action& fence, const Probe& observe, const Action& release,
+                        std::optional<Resource> target = {});
     void verify() const;
     void fail_cleanup(const char* operation) noexcept;
 
+    std::shared_ptr<State> state() const noexcept { return shared_; }
+    static void release_opaque(const std::shared_ptr<State>& state, const Action& fence,
+                               const Probe& observe, const Action& release,
+                               std::optional<Resource> target = {});
+    static void fail_cleanup(const std::shared_ptr<State>& state, const char* operation) noexcept;
+
   private:
     void include(Resource resource);
-    void sample(const Probe& observe, bool invalidate_pending = false,
-                std::span<const Resource> resources = {});
     std::shared_ptr<State> shared_;
 };
 

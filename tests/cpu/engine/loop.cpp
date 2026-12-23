@@ -4699,7 +4699,7 @@ struct RestoreProbe {
                 if (scenario.event == RestoreEvent::device) throw DeviceError(17, false, "transfer");
                 if (scenario.event == RestoreEvent::reprice) {
                     ledger.refresh([](const admission::Limit&) {
-                        return admission::Reading{k_tail_bytes - 1, 0};
+                        return admission::Reading{.free_bytes = k_tail_bytes - 1};
                     });
                 }
                 if (scenario.event == RestoreEvent::cancel) interrupt();

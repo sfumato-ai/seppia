@@ -1,10 +1,12 @@
 #pragma once
 
+#include "core/admission.h"
 #include "seppia/types.h"
 
 #include <cuda_runtime.h>
 
 #include <functional>
+#include <memory>
 
 namespace seppia::cuda {
 
@@ -43,6 +45,7 @@ class Graph {
     int device_ = -1;
     mutable Stream last_stream_ = nullptr;
     mutable bool has_replayed_ = false;
+    std::shared_ptr<admission::Ledger::State> ledger_;
 };
 
 void trim_graph_mem_pool(Stream stream) noexcept;
