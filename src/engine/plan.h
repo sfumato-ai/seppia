@@ -24,7 +24,8 @@ namespace seppia::plan {
 models::PoolConfig target_pool(const models::BatchSpec& limits, const draft::SlotCaps& draft,
                                const gpu::MemoryPlan& layout, const Options& options,
                                int prefill_chunk_tokens,
-                               const std::function<bool(const models::PoolConfig&)>& accepts = {});
+                               const std::function<bool(const models::PoolConfig&)>& accepts = {},
+                               bool prepare_only = false);
 void bind_pool(models::ModelRuntime& runtime, draft::Drafter* drafter, const models::PoolConfig& pool);
 void validate_bound_pool(const models::ModelRuntime& runtime, const draft::Drafter* drafter,
                          const models::PoolConfig& pool);

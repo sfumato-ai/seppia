@@ -213,7 +213,8 @@ void audit_elastic_full_spread_and_post_1m_residency(AuditReport& r) {
 
     for (std::size_t vram_gib : {std::size_t{22}, std::size_t{24}}) {
         for (kv::Format fmt : {kv::Format::fp8, kv::Format::seal4, kv::Format::seal2}) {
-            const gpu::DeviceSnapshot dev = make_gpu_by_vram(vram_gib);
+            auto dev = make_gpu_by_vram(vram_gib);
+            dev.vmm_granularity_bytes = 2 * k_mib;
             gpu::PlanRequest req{};
             req.ctx = gpu::CtxLimit{gpu::CtxMode::fixed, 1048576};
             req.kv_format = fmt;
@@ -281,7 +282,8 @@ void audit_elastic_full_spread_and_post_1m_residency(AuditReport& r) {
         int prev_el = -1;
         for (std::size_t ram_gib : {std::size_t{24}, std::size_t{32}, std::size_t{48},
                                     std::size_t{64}, std::size_t{96}}) {
-            const gpu::DeviceSnapshot dev = make_gpu_by_vram(24);
+            auto dev = make_gpu_by_vram(24);
+            dev.vmm_granularity_bytes = 2 * k_mib;
             const gpu::HostSnapshot host = make_host(ram_gib, ram_gib - 4, false);
             gpu::PlanRequest req{};
             req.ctx = gpu::CtxLimit{gpu::CtxMode::fixed, 1048576};
@@ -379,7 +381,8 @@ void audit_elastic_full_spread_and_post_1m_residency(AuditReport& r) {
 
     {
         const ModelFixture small = make_tiny_4b_vision();
-        const gpu::DeviceSnapshot dev4090 = make_gpu_by_vram(24);
+        auto dev4090 = make_gpu_by_vram(24);
+        dev4090.vmm_granularity_bytes = 2 * k_mib;
         gpu::PlanRequest req{};
         req.ctx = gpu::CtxLimit{gpu::CtxMode::fixed, 32768};
         req.kv_format = kv::Format::fp8;
@@ -743,7 +746,8 @@ void audit_arch_wddm_multigpu_and_ckpt_ladder(AuditReport& r) {
     }
 
     for (const ModelFixture* fx : {&q4, &nc}) {
-        const gpu::DeviceSnapshot dev4090 = make_gpu_by_vram(24);
+        auto dev4090 = make_gpu_by_vram(24);
+        dev4090.vmm_granularity_bytes = 2 * k_mib;
         gpu::PlanRequest req{};
         req.ctx = gpu::CtxLimit{gpu::CtxMode::fixed, 65536};
         req.kv_format = kv::Format::fp8;
@@ -776,7 +780,8 @@ void audit_arch_wddm_multigpu_and_ckpt_ladder(AuditReport& r) {
     }
 
     {
-        const gpu::DeviceSnapshot dev4090 = make_gpu_by_vram(24);
+        auto dev4090 = make_gpu_by_vram(24);
+        dev4090.vmm_granularity_bytes = 2 * k_mib;
         gpu::PlanRequest req{};
         req.ctx = gpu::CtxLimit{gpu::CtxMode::fixed, 512000};
         req.kv_format = kv::Format::fp8;
@@ -1128,7 +1133,6 @@ void audit_dense_boundaries(AuditReport& r) {
     fp.drafter.storage = gpu::WorkingSet{17389};
     fp.prefill = gpu::WorkingSet{15013};
     fp.decode_scratch_bytes = 2431;
-    fp.graph_overhead_bytes = 851;
     fp.bytes_per_slot_state = 271;
     fp.has_slot_checkpoints = true;
     fp.bytes_per_checkpoint = 758;
@@ -1154,7 +1158,7 @@ void audit_dense_boundaries(AuditReport& r) {
                     const auto weights = k_gib + 3 + 5051 + (*req.is_embed_host ? 0u : 8093u) +
                                          (req.has_drafter ? 17389u : 0u) +
                                          (req.vision_mode == gpu::VisionMode::resident ? 3691u : 0u);
-                    const auto scratch = 15013u + 2431u + 851u + 271u + 758u;
+                    const auto scratch = 15013u + 2431u + 271u + 758u;
                     const auto live = weights + scratch + kv_bytes;
                     const auto peak = live + (req.vision_mode == gpu::VisionMode::dynamic ? 8129u : 0u);
                     for (int source = 0; source < 3; ++source) {

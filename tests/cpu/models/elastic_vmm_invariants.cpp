@@ -40,7 +40,9 @@ gpu::DeviceSnapshot make_dev(std::size_t total_gib, std::size_t free_mib) {
     const int cc_major = total_gib >= 32 ? 12 : 8;
     const int cc_minor = total_gib >= 32 ? 0 : (total_gib == 24 ? 6 : 9);
     const int sms = total_gib >= 96 ? 188 : (total_gib >= 32 ? 170 : 82);
-    return test_fixtures::make_device(0, total_gib, free_mib, cc_major, cc_minor, sms, 1008);
+    auto card = test_fixtures::make_device(0, total_gib, free_mib, cc_major, cc_minor, sms, 1008);
+    card.vmm_granularity_bytes = 2 * k_mib;
+    return card;
 }
 
 gpu::HostSnapshot make_host(std::size_t total_gib = 128, std::size_t avail_gib = 96) {

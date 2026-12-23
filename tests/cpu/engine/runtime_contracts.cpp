@@ -534,6 +534,7 @@ void test_six_families_five_presets_zero_flag_chain() {
             gpu::DeviceSnapshot dev{};
             dev.device_id = 0;
             dev.facts = env.facts;
+            dev.vmm_granularity_bytes = env.vmm_supported ? 2 * k_mib : 0;
             dev.total_vram_bytes = env.facts.vram_bytes;
             dev.cuda_free_bytes = env.free_mib * k_mib;
             dev.is_blas_prewarmed = true;

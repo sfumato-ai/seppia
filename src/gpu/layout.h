@@ -1,5 +1,6 @@
 #pragma once
 
+#include "gpu/placement.h"
 #include "gpu/pool.h"
 #include "seppia/memory_plan.h"
 #include "seppia/draft.h"
@@ -140,6 +141,13 @@ struct KvFormatFootprint {
     }
 };
 
+struct TierBytes {
+    std::size_t device_bytes = 0;
+    std::size_t pinned_bytes = 0;
+    std::size_t shared_stage_bytes = 0;
+    std::size_t shared_pinned_stage_bytes = 0;
+};
+
 struct LayerExpertFootprint {
     int layer = 0;
     int experts = 0;
@@ -151,6 +159,8 @@ struct LayerExpertFootprint {
     std::array<std::size_t, 6> plane_strides{};
     int fetch_slots = 0;
     bool resident_only = false;
+    TierBytes (*measure_tier)(const LayerExpertFootprint&, int, int,
+                              std::size_t, std::size_t) = nullptr;
 };
 
 struct WorkingSet {
@@ -231,6 +241,10 @@ struct ModelFootprint {
     int max_position_embeddings = 0;
 };
 
+struct MemoryPlan;
+
+using PoolCheck = std::function<bool(const PoolConfig&)>;
+
 struct PlanRequest {
     CtxLimit ctx{};
     int max_batch_slots = 1;
@@ -258,6 +272,10 @@ struct PlanRequest {
     bool has_dynamic_moe_lora = false;
     bool lm_head_q6 = false;
     bool is_vision_explicit = false;
+    std::function<PoolConfig(const MemoryPlan&, const PoolCheck&, bool)> select_pool{};
+    std::span<const Pressure> pressures{};
+    int preferred_prefill_tokens = 0;
+    bool fixed_prefill = false;
 
     constexpr CtxLimit context_limit(const ModelFootprint& fp) const noexcept {
         if (kv_pool_tokens) return {CtxMode::fixed, *kv_pool_tokens};
@@ -362,6 +380,11 @@ struct MemoryPlan {
     std::string spill_mode_fallback_reason;
     std::array<int, kv::k_format_count> max_startable_ctx_by_fmt{};
     std::optional<SpecPlanSummary> spec_plan;
+    Snapshot observed{};
+    Choice selected{};
+    Fit refusal{};
+    std::string adjustment;
+
 };
 
 DeviceSnapshot snapshot_device(int device_id, int primary_device_id = 0,

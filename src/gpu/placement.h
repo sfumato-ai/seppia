@@ -2,6 +2,7 @@
 
 #include "seppia/memory_plan.h"
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -45,6 +46,7 @@ struct Preference {
     std::size_t profile_order = 0;
     std::size_t working_set_order = 0;
     std::size_t dispatch_order = 0;
+    std::array<int, 7> protected_work{};
 };
 
 struct Capacity {
@@ -95,7 +97,7 @@ bool outranks(const Choice& a, const Choice& b) noexcept;
 class Frontier {
   public:
     explicit Frontier(Snapshot snapshot, std::span<const Pressure> history = {});
-    Fit consider(const Choice& choice);
+    Fit consider(const Choice& choice, bool publish = true);
     const std::optional<Choice>& winner() const noexcept { return winner_; }
 
   private:

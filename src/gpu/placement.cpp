@@ -37,7 +37,19 @@ std::optional<int> largest_fitting(std::span<const Interval> intervals,
     return best;
 }
 
-CacheSchedule::CacheSchedule(std::span<const CacheLayer> layers) : increments_(layers.size()) {
+CacheSchedule::CacheSchedule(std::span<const CacheLayer> layers) {
+    if (layers.empty()) return;
+    const auto& first = layers.front();
+    if (first.layer >= 0 && first.floor_slots >= 0 && first.max_slots >= first.floor_slots &&
+        first.weight && std::ranges::all_of(layers, [&](const auto& layer) {
+            return layer.floor_slots == first.floor_slots && layer.max_slots == first.max_slots &&
+                   layer.weight == first.weight;
+        }) && std::ranges::adjacent_find(layers, std::greater_equal{}, &CacheLayer::layer) == layers.end()) {
+        floors_.assign(layers.size(), first.floor_slots);
+        extra_slots_ = checked::mul(layers.size(), first.max_slots - first.floor_slots);
+        return;
+    }
+    increments_.resize(layers.size());
     struct Next {
         std::size_t index;
         int count;
@@ -74,6 +86,14 @@ CacheSchedule::CacheSchedule(std::span<const CacheLayer> layers) : increments_(l
 std::vector<int> CacheSchedule::prefix(std::size_t extra_slots) const {
     if (extra_slots > extra_slots_) throw std::out_of_range("cache prefix exceeds reservation");
     auto slots = floors_;
+    if (increments_.empty() && !slots.empty()) {
+        const auto whole = extra_slots / slots.size();
+        const auto partial = extra_slots % slots.size();
+        for (std::size_t i = 0; i < slots.size(); ++i) {
+            slots[i] = checked::narrow<int>(checked::add(slots[i], whole + (i < partial)));
+        }
+        return slots;
+    }
     for (std::size_t i = 0; i < slots.size(); ++i) {
         const auto& steps = increments_[i];
         const auto end = std::upper_bound(steps.begin(), steps.end(), extra_slots);
@@ -146,7 +166,8 @@ bool outranks(const Choice& a, const Choice& b) noexcept {
     const auto rank = [](const Choice& c) {
         const auto& p = c.preference;
         const auto& f = c.capacity;
-        return std::tuple{p.ctx_tokens, ~p.profile_order, ~p.working_set_order, ~p.dispatch_order,
+        return std::tuple{p.ctx_tokens, ~p.profile_order, p.protected_work,
+                          ~p.working_set_order, ~p.dispatch_order,
                           f.is_fully_resident, f.resident_experts, f.min_cached_slots,
                           f.active_slots, f.checkpoint_slots, ~c.id.path, ~c.id.preparation,
                           ~c.id.extension};
@@ -157,7 +178,7 @@ bool outranks(const Choice& a, const Choice& b) noexcept {
 Frontier::Frontier(Snapshot snapshot, std::span<const Pressure> history)
     : snapshot_(std::move(snapshot)), history_(history.begin(), history.end()) {}
 
-Fit Frontier::consider(const Choice& choice) {
+Fit Frontier::consider(const Choice& choice, bool publish) {
     Fit fit = evaluate(snapshot_, choice);
     if (!fit) return fit;
     std::vector<std::size_t> opaque;
@@ -175,6 +196,7 @@ Fit Frontier::consider(const Choice& choice) {
         }
         if (!pressure.shortfall_bytes) opaque.push_back(current ? current->demand_bytes : 0);
     }
+    if (!publish) return fit;
     if (opaque.empty()) {
         if (!winner() || outranks(choice, *winner())) winner_ = choice;
         return fit;

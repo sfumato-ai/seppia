@@ -1912,6 +1912,7 @@ void test_auto_batch_kv_budget_and_elastic_spec_parity() {
     dev.is_blas_prewarmed = true;
     dev.facts = make_gpu("RTX 4090", 8, 9, 128, 24, true, false, true, false);
     dev.facts.mem_bw_gbps = 1008;
+    dev.vmm_granularity_bytes = 2 * k_mib;
 
     gpu::HostSnapshot host{};
     host.mem.total_bytes = 64 * k_gib;
@@ -1946,7 +1947,8 @@ void test_auto_batch_kv_budget_and_elastic_spec_parity() {
     const gpu::PlanRequest exp_req = build_plan_request(exp_resolved, true);
     const gpu::MemoryPlan exp_plan = gpu::plan_memory(devs, host, fp, exp_req);
     SEPPIA_TEST_CHECK(exp_plan.is_feasible);
-    SEPPIA_TEST_CHECK(!exp_plan.has_spilled_experts);
+    SEPPIA_TEST_EQ(exp_plan.pool.max_slots, 64);
+    SEPPIA_TEST_CHECK(exp_plan.has_spilled_experts);
     SEPPIA_TEST_CHECK(exp_plan.expert_ram_bytes > 0);
     SEPPIA_TEST_CHECK(exp_plan.kv_elastic_reclaimable_bytes > 0);
 
@@ -1956,8 +1958,8 @@ void test_auto_batch_kv_budget_and_elastic_spec_parity() {
     mcfg.top_k = 8;
     const gpu::ResidencySummary exp_res =
         gpu::summarize_residency(exp_plan, mcfg.num_layers, mcfg.experts);
-    SEPPIA_TEST_CHECK(!exp_res.is_spilled);
-    SEPPIA_TEST_EQ(exp_res.resident_layers, 40);
+    SEPPIA_TEST_CHECK(exp_res.is_spilled);
+    SEPPIA_TEST_CHECK(exp_res.resident_layers < 40);
 
     auto frozen = exp_resolved;
     frozen.options.drafter.weight_format = weights::DenseFormat::int8;

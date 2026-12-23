@@ -25,7 +25,8 @@ constexpr int k_itl_chunk_align_tokens = 128;
 models::PoolConfig target_pool(const models::BatchSpec& limits, const draft::SlotCaps& caps,
                                const gpu::MemoryPlan& layout, const Options& options,
                                int prefill_chunk_tokens,
-                               const std::function<bool(const models::PoolConfig&)>& accepts) {
+                               const std::function<bool(const models::PoolConfig&)>& accepts,
+                               bool prepare_only) {
     if (limits.max_slots < 1 || limits.max_slots > models::k_max_active_slots ||
         options.max_batch_slots < 0 || limits.checkpoint_slots < 0 ||
         caps.max_neural_slots < 0 || caps.max_suffix_slots < 0 ||
@@ -85,7 +86,8 @@ models::PoolConfig target_pool(const models::BatchSpec& limits, const draft::Slo
         maximize(&models::PoolConfig::suffix_slots, std::min(caps.max_suffix_slots, cap));
     };
     fit_drafts();
-    if (accepts && !options.max_batch_slots && !layout.has_spilled_experts) {
+    if (prepare_only) return pool;
+    if (accepts && !options.max_batch_slots) {
         maximize(&models::PoolConfig::max_slots, std::min(limits.max_slots, limits.recommended_max_slots));
         fit_drafts();
     }

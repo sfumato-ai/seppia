@@ -611,7 +611,7 @@ void check_resident(const gpu::ModelFootprint& fp, const gpu::DeviceSnapshot& de
                    static_cast<std::size_t>(pages) * kv_cost.bytes + kv_cost.fixed);
     SEPPIA_TEST_EQ(alloc.kv_initial_mapped_bytes, alloc.kv_reserved_bytes);
     SEPPIA_TEST_EQ(alloc.scratch_and_graph_bytes,
-                   fp.decode_scratch_bytes + fp.prefill.minimum_bytes + fp.graph_overhead_bytes +
+                   fp.decode_scratch_bytes + fp.prefill.preferred_bytes +
                    fp.bytes_per_slot_state + (fp.has_slot_checkpoints ? fp.bytes_per_checkpoint : 0u));
     const std::size_t host_weights = shared + fp.aux_mmap_bytes + fp.aux_pinned_ram_bytes;
     check_card(dev, host, alloc, dev.is_unified_memory ? host_weights : 0u);
@@ -1617,8 +1617,14 @@ void test_tied_word_tables() {
                     auto req = fixed_request(kv::Format::seal3);
                     req.is_embed_host = host_requested;
                     const auto plan = gpu::plan_memory(std::span{&dev, 1u}, host, fp, req);
+                    if (host_requested && !can_host) {
+                        SEPPIA_TEST_CHECK(!plan.is_feasible);
+                        SEPPIA_TEST_CHECK(!plan.reject_reason.empty());
+                        ++cases;
+                        continue;
+                    }
                     require_feasible(plan);
-                    SEPPIA_TEST_EQ(plan.is_embed_host, host_requested && can_host);
+                    SEPPIA_TEST_EQ(plan.is_embed_host, host_requested);
                     SEPPIA_TEST_EQ(plan.cards.front().static_weights_bytes,
                                    head_bytes + pruned + (plan.is_embed_host ? 0u : embed_bytes));
                     ++cases;
