@@ -215,6 +215,33 @@ jobs:
             build_tests: "ON"
             build_targets: "seppia test_nvfp4_mma_probe_120a"
     steps:
+      - name: Configure Windows Defender exclusions and D-drive temp
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $fastTmp = "$env:RUNNER_TEMP\tmp"
+          New-Item -ItemType Directory -Force -Path $fastTmp | Out-Null
+          "TEMP=$fastTmp" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "TMP=$fastTmp" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          try {
+            foreach ($p in @(
+              $env:GITHUB_WORKSPACE,
+              $env:RUNNER_TEMP,
+              "C:\Program Files\NVIDIA GPU Computing Toolkit",
+              "C:\Program Files\Microsoft Visual Studio"
+            )) {
+              if ($p) { Add-MpPreference -ExclusionPath $p -ErrorAction SilentlyContinue }
+            }
+            foreach ($proc in @(
+              "nvcc.exe", "cicc.exe", "ptxas.exe", "cudafe++.exe", "fatbinary.exe",
+              "cl.exe", "link.exe", "lib.exe", "ninja.exe", "sccache.exe"
+            )) {
+              Add-MpPreference -ExclusionProcess $proc -ErrorAction SilentlyContinue
+            }
+          } catch {
+            Write-Warning "Skipping Windows Defender exclusions: $_"
+          }
+
       - name: Checkout
         uses: actions/checkout@v4
 
@@ -234,20 +261,21 @@ jobs:
           "CUDACXX=$cudaPath\bin\nvcc.exe" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
           "$cudaPath\bin" | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
 
-      - name: Install sccache
+      - name: Setup sccache
+        uses: mozilla-actions/sccache-action@v0.0.11
+        with:
+          version: "v0.22.0"
+          disable_annotations: "true"
+
+      - name: Configure sccache environment
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          $ver = "v0.10.0"
-          $zip = "$env:RUNNER_TEMP\sccache.zip"
-          $dst = "$env:RUNNER_TEMP\sccache-bin"
-          curl.exe -fsSL "https://github.com/mozilla/sccache/releases/download/$ver/sccache-$ver-x86_64-pc-windows-msvc.zip" -o $zip
-          Expand-Archive -Path $zip -DestinationPath $dst -Force
-          $exeDir = Join-Path $dst "sccache-$ver-x86_64-pc-windows-msvc"
-          & "$exeDir\sccache.exe" --version
-          "$exeDir" | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+          sccache --version
           "SCCACHE_DIR=$env:RUNNER_TEMP\sccache" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
           "SCCACHE_CACHE_SIZE=4G" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "SCCACHE_IDLE_TIMEOUT=0" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "SCCACHE_GHA_ENABLED=false" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
 
       - name: Setup MSVC 2022 environment
         uses: ilammy/msvc-dev-cmd@v1
@@ -259,9 +287,9 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: ${{ runner.temp }}\sccache
-          key: cuda-compile-v2-win-cu128-${{ matrix.cache_tag }}-${{ github.sha }}
+          key: cuda-compile-v3-win-cu128-${{ matrix.cache_tag }}-${{ github.sha }}
           restore-keys: |
-            cuda-compile-v2-win-cu128-${{ matrix.cache_tag }}-
+            cuda-compile-v3-win-cu128-${{ matrix.cache_tag }}-
 
       - name: Configure CMake (MSVC + ${{ matrix.archs }})
         shell: bash
@@ -303,4 +331,4 @@ jobs:
         uses: actions/cache/save@v4
         with:
           path: ${{ runner.temp }}\sccache
-          key: cuda-compile-v2-win-cu128-${{ matrix.cache_tag }}-${{ github.sha }}
+          key: cuda-compile-v3-win-cu128-${{ matrix.cache_tag }}-${{ github.sha }}
