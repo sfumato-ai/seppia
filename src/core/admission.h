@@ -44,6 +44,7 @@ struct Balance {
 class Ledger {
   public:
     using Action = std::function<void()>;
+    using Discover = std::function<Limit(Resource)>;
     using Probe = std::function<std::optional<Reading>(const Limit&)>;
 
     class Grant {
@@ -57,6 +58,7 @@ class Ledger {
 
         void back(const Action& acquire, const Action& undo = {});
         void release(const Action& fence_and_return);
+        void teardown(const Action& fence_and_return) noexcept;
 
       private:
         friend class Ledger;
@@ -68,7 +70,26 @@ class Ledger {
         bool backed_ = false;
     };
 
-    explicit Ledger(std::vector<Limit> limits);
+    struct Ceiling {
+        Resource resource;
+        std::size_t floor_bytes;
+        std::optional<std::size_t> cap_bytes;
+    };
+
+    class Budget {
+      public:
+        Budget(Ledger& ledger, std::vector<Ceiling> ceilings);
+        ~Budget() noexcept;
+        Budget(const Budget&) = delete;
+        Budget& operator=(const Budget&) = delete;
+
+      private:
+        friend class Ledger;
+        Ledger& ledger_;
+        std::vector<Ceiling> ceilings_;
+    };
+
+    explicit Ledger(std::vector<Limit> limits, Discover discover = {});
     [[nodiscard]] Grant reserve(std::span<const Amount> requests);
     Balance snapshot() const;
     void refresh(const Probe& observe, bool invalidate_pending = false);
@@ -76,6 +97,8 @@ class Ledger {
     void verify() const;
 
   private:
+    void include(Resource resource);
+    void update_ceilings() noexcept;
     void sample(const Probe& observe, bool invalidate_pending = false);
     void check_healthy() const;
     void poison() noexcept;
@@ -83,6 +106,9 @@ class Ledger {
     std::mutex transitions_;
     mutable std::mutex stats_;
     Balance state_;
+    Discover discover_;
+    std::vector<Ceiling> defaults_;
+    std::vector<Budget*> budgets_;
 };
 
 }  // namespace seppia::admission

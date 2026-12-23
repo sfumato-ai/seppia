@@ -1,5 +1,7 @@
 #include "l0_common.h"
 
+#include "core/arena.h"
+#include "core/capacity.h"
 #include "core/cuda_check.h"
 #include "core/dma_batch.h"
 #include "core/memory.h"
@@ -46,6 +48,51 @@ class StartGate {
     std::mutex mu_;
     std::condition_variable cv_;
 };
+
+void test_device_budget() {
+    using namespace admission;
+    int id = -1;
+    CUDA_CHECK(cudaGetDevice(&id));
+    const Resource device{ResourceKind::device, id};
+    auto& ledger = cuda::memory_ledger();
+    const auto owned = [&] {
+        for (const auto& limit : ledger.snapshot().limits) {
+            if (limit.resource == device) return limit.account.owned_bytes;
+        }
+        return std::size_t{0};
+    };
+    const auto before = owned();
+    {
+        const Ledger::Budget budget(ledger, {{device, 0, before + 4096}});
+        ledger.refresh(cuda::observe_memory);
+        cuda::Arena arena(4096);
+        void* const pointer = arena.data();
+        CUDA_CHECK(cudaMemset(pointer, 0x5a, arena.capacity_bytes()));
+        SEPPIA_TEST_EQ(owned(), before + 4096);
+        SEPPIA_TEST_THROWS((void)cuda::DeviceBuffer(1), Exhausted);
+        SEPPIA_TEST_THROWS(arena.resize(1), Exhausted);
+        SEPPIA_TEST_EQ(arena.data(), pointer);
+        unsigned char sentinel = 0;
+        CUDA_CHECK(cudaMemcpy(&sentinel, arena.at(4095), 1, cudaMemcpyDeviceToHost));
+        SEPPIA_TEST_EQ(sentinel, 0x5a);
+        std::atomic<int> refused{0};
+        std::thread worker([&] {
+            CUDA_CHECK(cudaSetDevice(id));
+            try {
+                (void)cuda::DeviceBuffer(1);
+            } catch (const Exhausted&) {
+                ++refused;
+            }
+        });
+        worker.join();
+        SEPPIA_TEST_EQ(refused.load(), 1);
+        arena.release();
+        cuda::DeviceBuffer reuse(4096);
+        SEPPIA_TEST_EQ(owned(), before + 4096);
+    }
+    SEPPIA_TEST_EQ(owned(), before);
+    ledger.verify();
+}
 
 void test_prewarm_and_snapshot_concurrent(bool fast) {
     cuda::OwnedStream warm_stream = cuda::OwnedStream::create();
@@ -379,6 +426,7 @@ int main(int argc, char** argv) {
     }
     if (skip_without_gpu()) return seppia::test::k_skip_code;
     return seppia::test::run("core_dma_batch", [fast] {
+        test_device_budget();
         test_prewarm_and_snapshot_concurrent(fast);
         test_dma_batch_and_pinned_freshness();
         test_pack_plan_coalesced_and_segment_cursor();

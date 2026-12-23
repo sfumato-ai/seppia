@@ -1,6 +1,7 @@
 #include "seppia/memory_plan.h"
 #include "seppia/vram.h"
 
+#include "core/capacity.h"
 #include "core/cuda_check.h"
 #include "core/heap.h"
 #include "core/memory.h"
@@ -16,66 +17,6 @@
 #include <type_traits>
 
 namespace seppia {
-namespace {
-
-struct NvmlMemory {
-    uint64_t total = 0;
-    uint64_t free = 0;
-    uint64_t used = 0;
-};
-
-struct NvmlApi {
-    int (*init_v2)() = nullptr;
-    int (*handle_by_pci)(const char*, void**) = nullptr;
-    int (*memory_info)(void*, NvmlMemory*) = nullptr;
-    bool ready = false;
-};
-
-const NvmlApi& nvml_api() noexcept {
-    static const NvmlApi api = []() noexcept {
-        NvmlApi out{};
-        void* lib = os::load_nvml_library();
-        if (lib == nullptr) return out;
-        auto load = [&](auto& fn, const char* sym) noexcept {
-            fn = reinterpret_cast<std::remove_reference_t<decltype(fn)>>(
-                os::library_symbol(lib, sym));
-            return fn != nullptr;
-        };
-        if (!load(out.init_v2, "nvmlInit_v2") ||
-            !load(out.handle_by_pci, "nvmlDeviceGetHandleByPciBusId_v2") ||
-            !load(out.memory_info, "nvmlDeviceGetMemoryInfo")) {
-            return out;
-        }
-        out.ready = (out.init_v2() == 0);
-        return out;
-    }();
-    return api;
-}
-
-bool query_nvml_free_bytes(int device_id, std::size_t& out_free_bytes) noexcept {
-    const NvmlApi& api = nvml_api();
-    if (!api.ready) return false;
-    int dev = device_id;
-    if (dev < 0 && cudaGetDevice(&dev) != cudaSuccess) {
-        (void)cudaGetLastError();
-        return false;
-    }
-    char pci_bus_id[64]{};
-    if (cudaDeviceGetPCIBusId(pci_bus_id, static_cast<int>(sizeof(pci_bus_id)), dev) !=
-        cudaSuccess) {
-        (void)cudaGetLastError();
-        return false;
-    }
-    void* handle = nullptr;
-    if (api.handle_by_pci(pci_bus_id, &handle) != 0 || handle == nullptr) return false;
-    NvmlMemory mem{};
-    if (api.memory_info(handle, &mem) != 0 || mem.total == 0) return false;
-    out_free_bytes = static_cast<std::size_t>(mem.free);
-    return true;
-}
-
-}  // namespace
-
 namespace vram {
 
 std::size_t usable_bytes(int device_id, std::size_t owned_bytes, std::size_t cap_bytes,
@@ -93,17 +34,14 @@ std::size_t usable_bytes(int device_id, std::size_t owned_bytes, std::size_t cap
     std::size_t free_bytes = 0;
     std::size_t total_bytes = 0;
     CUDA_CHECK(cudaMemGetInfo(&free_bytes, &total_bytes));
-    std::size_t nvml_free_bytes = 0;
-    const bool has_nvml_free = query_nvml_free_bytes(dev, nvml_free_bytes);
-    if (has_nvml_free) nvml_free_bytes = std::min(nvml_free_bytes, total_bytes);
+    const auto nvml = cuda::nvml_free_bytes(dev);
     int integrated = 0;
-    const bool is_uma =
-        cudaDeviceGetAttribute(&integrated, cudaDevAttrIntegrated, dev) == cudaSuccess &&
-        integrated != 0;
+    CUDA_CHECK(cudaDeviceGetAttribute(&integrated, cudaDevAttrIntegrated, dev));
+    const bool is_uma = integrated != 0;
     if (is_uma) {
         free_bytes = std::min(free_bytes, os::host_mem_info().effective_available_bytes());
     }
-    return usable_from_free(free_bytes, nvml_free_bytes, has_nvml_free, owned_bytes, cap_bytes,
+    return usable_from_free(free_bytes, nvml.value_or(0), nvml.has_value(), owned_bytes, cap_bytes,
                             fixed_bytes);
 }
 
@@ -122,15 +60,12 @@ std::size_t usable_bytes_above_floor(int device_id, std::size_t floor_bytes) {
     std::size_t free_bytes = 0;
     std::size_t total_bytes = 0;
     CUDA_CHECK(cudaMemGetInfo(&free_bytes, &total_bytes));
-    std::size_t nvml_free_bytes = 0;
-    const bool has_nvml_free = query_nvml_free_bytes(dev, nvml_free_bytes);
-    if (has_nvml_free) nvml_free_bytes = std::min(nvml_free_bytes, total_bytes);
+    const auto nvml = cuda::nvml_free_bytes(dev);
     int integrated = 0;
-    const bool is_uma =
-        cudaDeviceGetAttribute(&integrated, cudaDevAttrIntegrated, dev) == cudaSuccess &&
-        integrated != 0;
+    CUDA_CHECK(cudaDeviceGetAttribute(&integrated, cudaDevAttrIntegrated, dev));
+    const bool is_uma = integrated != 0;
     const std::size_t host_avail = is_uma ? os::host_mem_info().effective_available_bytes() : 0;
-    return usable_above_floor_uma(free_bytes, nvml_free_bytes, has_nvml_free, host_avail, is_uma,
+    return usable_above_floor_uma(free_bytes, nvml.value_or(0), nvml.has_value(), host_avail, is_uma,
                                   floor_bytes);
 }
 
@@ -157,31 +92,22 @@ DeviceSnapshot snapshot_device(int device_id, int primary_device_id, bool is_bla
     snap.facts = gpu::read(device_id);
     snap.vmm_granularity_bytes = cuda::vmm_granularity_bytes(device_id);
     CUDA_CHECK(cudaMemGetInfo(&snap.cuda_free_bytes, &snap.total_vram_bytes));
-    std::size_t nvml_free = 0;
-    if (query_nvml_free_bytes(device_id, nvml_free)) {
+    if (const auto free = cuda::nvml_free_bytes(device_id)) {
         snap.has_nvml_free = true;
-        snap.nvml_free_bytes = std::min(nvml_free, snap.total_vram_bytes);
+        snap.nvml_free_bytes = std::min(*free, snap.total_vram_bytes);
     }
     int integrated = 0;
-    if (cudaDeviceGetAttribute(&integrated, cudaDevAttrIntegrated, device_id) == cudaSuccess) {
-        snap.is_unified_memory = (integrated != 0);
-    } else {
-        (void)cudaGetLastError();
-    }
-    int tcc = 0;
-    if (cudaDeviceGetAttribute(&tcc, cudaDevAttrTccDriver, device_id) == cudaSuccess) {
-        snap.is_wddm = os::k_is_windows && (tcc == 0);
-    } else {
-        (void)cudaGetLastError();
-        snap.is_wddm = os::k_is_windows;
+    CUDA_CHECK(cudaDeviceGetAttribute(&integrated, cudaDevAttrIntegrated, device_id));
+    snap.is_unified_memory = integrated != 0;
+    if (os::k_is_windows) {
+        int tcc = 0;
+        CUDA_CHECK(cudaDeviceGetAttribute(&tcc, cudaDevAttrTccDriver, device_id));
+        snap.is_wddm = tcc == 0;
     }
     if (device_id != primary_device_id && primary_device_id >= 0 && primary_device_id < count) {
         int can_access = 0;
-        if (cudaDeviceCanAccessPeer(&can_access, primary_device_id, device_id) == cudaSuccess) {
-            snap.supports_p2p_to_primary = (can_access != 0);
-        } else {
-            (void)cudaGetLastError();
-        }
+        CUDA_CHECK(cudaDeviceCanAccessPeer(&can_access, primary_device_id, device_id));
+        snap.supports_p2p_to_primary = can_access != 0;
     }
     snap.is_blas_prewarmed = is_blas_prewarmed;
     return snap;

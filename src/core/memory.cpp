@@ -1,5 +1,6 @@
 #include "core/memory.h"
 
+#include "core/capacity.h"
 #include "core/cuda_check.h"
 #include "core/math.h"
 #include "core/os.h"
@@ -8,6 +9,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cstring>
 #include <new>
@@ -89,25 +91,36 @@ bool has_driver() noexcept {
 DeviceBuffer::DeviceBuffer(std::size_t bytes) : bytes_(bytes) {
     if (bytes == 0) return;
     if (!has_driver()) throw std::runtime_error("cuda::DeviceBuffer: NVIDIA CUDA driver not found");
+    CUDA_CHECK(cudaGetDevice(&device_));
+    const admission::Resource device{admission::ResourceKind::device, device_};
+    grant_ = memory_ledger().reserve(std::array{admission::Amount{device, bytes}});
     void* ptr = nullptr;
-    const cudaError_t err = cudaMalloc(&ptr, bytes);
-    if (err != cudaSuccess) {
-        (void)cudaGetLastError();
-        CUDA_CHECK(err);
-    }
+    grant_.back([&] {
+        const auto status = cudaMalloc(&ptr, bytes);
+        if (status == cudaErrorMemoryAllocation) {
+            (void)cudaGetLastError();
+            throw admission::Exhausted(device, "cudaMalloc");
+        }
+        CUDA_CHECK(status);
+    }, [&] {
+        if (ptr) CUDA_CHECK(cudaFree(ptr));
+    });
     data_ = ptr;
 }
 
 DeviceBuffer::~DeviceBuffer() noexcept { reset(); }
 
 DeviceBuffer::DeviceBuffer(DeviceBuffer&& other) noexcept
-    : data_(std::exchange(other.data_, nullptr)), bytes_(std::exchange(other.bytes_, 0)) {}
+    : data_(std::exchange(other.data_, nullptr)), bytes_(std::exchange(other.bytes_, 0)),
+      device_(other.device_), grant_(std::move(other.grant_)) {}
 
 DeviceBuffer& DeviceBuffer::operator=(DeviceBuffer&& other) noexcept {
     if (this != &other) {
         reset();
         data_ = std::exchange(other.data_, nullptr);
         bytes_ = std::exchange(other.bytes_, 0);
+        device_ = other.device_;
+        grant_ = std::move(other.grant_);
     }
     return *this;
 }
@@ -137,7 +150,10 @@ void DeviceBuffer::copy_from_host_async(const void* src, std::size_t count_bytes
 
 void DeviceBuffer::reset() noexcept {
     if (data_ != nullptr) {
-        (void)cudaFree(data_);
+        grant_.teardown([this] {
+            DeviceGuard guard(device_);
+            CUDA_CHECK(cudaFree(data_));
+        });
         data_ = nullptr;
     }
     bytes_ = 0;

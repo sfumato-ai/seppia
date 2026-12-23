@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/layout.h"
+#include "core/memory.h"
 
 #include <cstddef>
 
@@ -9,26 +10,23 @@ namespace seppia::cuda {
 class Arena {
   public:
     Arena() noexcept = default;
-    explicit Arena(std::size_t bytes);
-    ~Arena() noexcept;
+    explicit Arena(std::size_t bytes) : storage_(bytes) {}
 
-    Arena(const Arena&) = delete;
-    Arena& operator=(const Arena&) = delete;
-    Arena(Arena&& other) noexcept;
-    Arena& operator=(Arena&& other) noexcept;
+    void resize(std::size_t bytes) {
+        if (bytes != storage_.bytes()) storage_ = DeviceBuffer(bytes);
+    }
+    void resize(const layout::Placement& placement) { resize(placement.total_bytes); }
+    void release() noexcept { storage_.reset(); }
 
-    void resize(std::size_t bytes);
-    void resize(const layout::Placement& placement);
-    void release() noexcept;
-
-    std::byte* at(std::size_t offset_bytes) const noexcept { return base_ + offset_bytes; }
-    void* data() const noexcept { return base_; }
-    std::size_t capacity_bytes() const noexcept { return capacity_bytes_; }
-    explicit operator bool() const noexcept { return base_ != nullptr; }
+    std::byte* at(std::size_t offset_bytes) const noexcept {
+        return static_cast<std::byte*>(storage_.data()) + offset_bytes;
+    }
+    void* data() const noexcept { return storage_.data(); }
+    std::size_t capacity_bytes() const noexcept { return storage_.bytes(); }
+    explicit operator bool() const noexcept { return bool(storage_); }
 
   private:
-    std::byte* base_ = nullptr;
-    std::size_t capacity_bytes_ = 0;
+    DeviceBuffer storage_;
 };
 
 }  // namespace seppia::cuda

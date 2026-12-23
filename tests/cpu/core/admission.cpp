@@ -94,6 +94,36 @@ void test_initial_balances() {
     }
 }
 
+void test_overlap() {
+    int discovered = 0;
+    Ledger ledger({{k_ram, Account{.free_bytes = 40}}}, [&](Resource id) {
+        ++discovered;
+        return Limit{id, Account{.free_bytes = 32}, true, true};
+    });
+    const Ledger::Budget first(ledger, {{k_gpu, 4, 20}});
+    const auto twenty = std::array{Amount{k_gpu, 20}};
+    auto retained = ledger.reserve(twenty);
+    retained.back([] {});
+    {
+        const Ledger::Budget second(ledger, {{k_gpu, 0, 19}});
+        SEPPIA_TEST_THROWS(ledger.verify(), Exhausted);
+        SEPPIA_TEST_EQ(ledger.snapshot().limits[1].account.floor_bytes, 4u);
+        retained.release([] {});
+        SEPPIA_TEST_THROWS((void)ledger.reserve(twenty), Exhausted);
+    }
+    auto pending = ledger.reserve(twenty);
+    {
+        const Ledger::Budget second(ledger, {{k_gpu, 13, 30}});
+        ledger.refresh([](const Limit&) { return Reading{32, 0}; });
+        SEPPIA_TEST_EQ(ledger.snapshot().limits[1].account.floor_bytes, 13u);
+        SEPPIA_TEST_THROWS(pending.back([] {}), Exhausted);
+    }
+    ledger.verify();
+    SEPPIA_TEST_EQ(discovered, 1);
+    SEPPIA_TEST_EQ(ledger.snapshot().limits[1].account.cap_bytes.value(), 20u);
+    SEPPIA_TEST_EQ(ledger.snapshot().limits[0].account.pending_bytes, 0u);
+}
+
 void test_transactions() {
     Ledger ledger({{k_gpu, Account{.free_bytes = 40, .owned_bytes = 4, .cap_bytes = 20}, true, true},
                    {k_ram, Account{.free_bytes = 30, .owned_bytes = 4}}});
@@ -204,6 +234,7 @@ int main() {
         test_account();
         test_scopes();
         test_initial_balances();
+        test_overlap();
         test_transactions();
         test_opaque_charge_attribution();
     });

@@ -1,5 +1,6 @@
 #include "engine/live.h"
 
+#include "core/capacity.h"
 #include "core/cuda_check.h"
 #include "core/dma_batch.h"
 #include "core/heap.h"
@@ -135,6 +136,17 @@ class LiveEngine final : public Engine {
         if (!plan.is_feasible) {
             throw std::runtime_error("open_engine: " + plan.reject_reason);
         }
+        auto& ledger = cuda::memory_ledger();
+        std::vector<admission::Ledger::Ceiling> ceilings;
+        std::optional<std::size_t> cap;
+        if (resolved.options.vram_budget_bytes) cap = resolved.options.vram_budget_bytes;
+        for (const auto& card : plan.cards) {
+            ceilings.push_back({{admission::ResourceKind::device, card.device_id},
+                                resolved.options.vram_reserve_bytes.value_or(card.vram_floor_bytes), cap});
+        }
+        budget_ = std::make_unique<admission::Ledger::Budget>(ledger, std::move(ceilings));
+        ledger.refresh(cuda::observe_memory);
+        ledger.verify();
         if (selection.drafter_dropped_for_vram) {
             perf::state().note_engine("auto_drafter_vram_off",
                                       "auto drafter disabled due to insufficient VRAM");
@@ -533,6 +545,13 @@ class LiveEngine final : public Engine {
         std::size_t free_bytes = 0;
         std::size_t total_bytes = 0;
         CUDA_CHECK(cudaMemGetInfo(&free_bytes, &total_bytes));
+
+        ledger.refresh(cuda::observe_memory);
+        ledger.verify();
+        const auto process = cuda::process_usage_bytes(device_index_);
+        log::info("engine: device=" + std::to_string(device_index_) + " vram_budget_bytes=" +
+                  (cap ? std::to_string(*cap) : "unset") + " process_vram_bytes=" +
+                  (process ? std::to_string(*process) : "unavailable"));
 
         model_id_ = derive_model_id(runtime_->default_model_id(), runtime_->edit_plan().kind);
 
@@ -1020,6 +1039,7 @@ class LiveEngine final : public Engine {
     tier::Fingerprint fingerprint_{};
     perf::EnginePerf engine_perf_{};
     std::unique_ptr<perf::RequestScope> worker_perf_scope_;
+    std::unique_ptr<admission::Ledger::Budget> budget_;
     std::unique_ptr<models::ModelRuntime> runtime_;
     std::unique_ptr<draft::Drafter> drafter_;
     std::unique_ptr<tier::Store> store_;

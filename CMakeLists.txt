@@ -476,7 +476,7 @@ endif()
 
 if(SEPPIA_ENABLE_CUDA)
   seppia_static_library(seppia_core_cuda
-    src/core/arena.cpp
+    src/core/capacity.cpp
     src/core/dma_batch.cpp
     src/core/graph.cpp
     src/core/heap.cpp

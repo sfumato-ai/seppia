@@ -3,6 +3,7 @@
 #include "core/checked.h"
 
 #include <algorithm>
+#include <cstdio>
 #include <exception>
 #include <utility>
 
@@ -72,7 +73,8 @@ std::optional<Resource> invalid_limit(std::span<const Limit> limits) noexcept {
     return {};
 }
 
-Ledger::Ledger(std::vector<Limit> limits) : state_{std::move(limits)} {
+Ledger::Ledger(std::vector<Limit> limits, Discover discover)
+    : state_{std::move(limits)}, discover_(std::move(discover)) {
     if (state_.limits.empty() || invalid_limit(state_.limits)) {
         throw std::invalid_argument("invalid memory limits");
     }
@@ -81,6 +83,63 @@ Ledger::Ledger(std::vector<Limit> limits) : state_{std::move(limits)} {
             state_.limits.end()) {
         throw std::invalid_argument("missing shared memory resource");
     }
+    for (const auto& limit : state_.limits) {
+        defaults_.push_back({limit.resource, limit.account.floor_bytes, limit.account.cap_bytes});
+    }
+}
+
+void Ledger::include(Resource resource) {
+    auto& limits = state_.limits;
+    if (std::ranges::find(limits, resource, &Limit::resource) != limits.end()) return;
+    if (!discover_ || !valid(resource)) throw std::invalid_argument("unknown memory resource");
+    const auto fresh = discover_(resource);
+    if (fresh.resource != resource || resource.kind != ResourceKind::device ||
+        fresh.account.owned_bytes || fresh.account.pending_bytes || fresh.account.pending_owned_bytes ||
+        (fresh.is_unified_memory && std::ranges::find(limits, Resource{ResourceKind::ram},
+                                                      &Limit::resource) == limits.end())) {
+        throw std::invalid_argument("invalid new device limit");
+    }
+    std::lock_guard lock(stats_);
+    const auto size = checked::add(limits.size(), 1);
+    limits.reserve(size);
+    defaults_.reserve(size);
+    limits.push_back(fresh);
+    defaults_.push_back({resource, fresh.account.floor_bytes, fresh.account.cap_bytes});
+}
+
+void Ledger::update_ceilings() noexcept {
+    for (std::size_t i = 0; i < state_.limits.size(); ++i) {
+        auto& current = state_.limits[i];
+        auto& account = current.account;
+        account.floor_bytes = defaults_[i].floor_bytes;
+        account.cap_bytes = defaults_[i].cap_bytes;
+        for (const Budget* budget : budgets_) {
+            for (const auto& ceiling : budget->ceilings_) {
+                if (ceiling.resource != current.resource) continue;
+                account.floor_bytes = std::max(account.floor_bytes, ceiling.floor_bytes);
+                if (ceiling.cap_bytes && (!account.cap_bytes || *ceiling.cap_bytes < *account.cap_bytes)) {
+                    account.cap_bytes = ceiling.cap_bytes;
+                }
+            }
+        }
+    }
+}
+
+Ledger::Budget::Budget(Ledger& ledger, std::vector<Ceiling> ceilings)
+    : ledger_(ledger), ceilings_(std::move(ceilings)) {
+    std::lock_guard change(ledger_.transitions_);
+    for (const auto& limit : ceilings_) ledger_.include(limit.resource);
+    std::lock_guard lock(ledger_.stats_);
+    ledger_.check_healthy();
+    ledger_.budgets_.push_back(this);
+    ledger_.update_ceilings();
+}
+
+Ledger::Budget::~Budget() noexcept {
+    std::lock_guard change(ledger_.transitions_);
+    std::lock_guard lock(ledger_.stats_);
+    std::erase(ledger_.budgets_, this);
+    ledger_.update_ceilings();
 }
 
 Balance Ledger::snapshot() const {
@@ -118,6 +177,11 @@ void Ledger::sample(const Probe& observe, bool invalidate_pending) {
     std::lock_guard lock(stats_);
     if (invalidate_pending) state_.epoch = checked::add(state_.epoch, 1);
     state_.limits.swap(next.limits);
+    for (std::size_t i = 0; i < state_.limits.size(); ++i) {
+        const auto& current = state_.limits[i];
+        if (current.is_resolved) defaults_[i].floor_bytes = current.account.floor_bytes;
+    }
+    update_ceilings();
 }
 
 void Ledger::refresh(const Probe& observe, bool invalidate_pending) {
@@ -159,12 +223,12 @@ void Ledger::opaque(const Action& fence, const Probe& observe, const Action& ope
 Ledger::Grant Ledger::reserve(std::span<const Amount> requests) {
     if (requests.empty()) throw std::invalid_argument("empty memory reservation");
     std::lock_guard change(transitions_);
+    for (const auto& request : requests) include(request.resource);
     std::lock_guard lock(stats_);
     check_healthy();
     Grant grant;
     for (const auto& request : requests) {
         const auto source = std::ranges::find(state_.limits, request.resource, &Limit::resource);
-        if (source == state_.limits.end()) throw std::invalid_argument("unknown memory resource");
         for (std::size_t i = 0; i < state_.limits.size(); ++i) {
             if (!applies(*source, state_.limits[i].resource)) continue;
             const auto debit = std::ranges::find_if(grant.debits_, [i](const auto& entry) {
@@ -284,6 +348,16 @@ void Ledger::Grant::release(const Action& fence_and_return) {
         account.returned_bytes += bytes;
     }
     owner_ = nullptr;
+}
+
+void Ledger::Grant::teardown(const Action& fence_and_return) noexcept {
+    try {
+        release(fence_and_return);
+    } catch (const std::exception& error) {
+        std::fprintf(stderr, "memory teardown failed: %s\n", error.what());
+    } catch (...) {
+        std::fputs("memory teardown failed\n", stderr);
+    }
 }
 
 }  // namespace seppia::admission

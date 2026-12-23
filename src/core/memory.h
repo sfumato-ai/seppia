@@ -1,5 +1,6 @@
 #pragma once
 
+#include "core/admission.h"
 #include "core/math.h"
 #include "seppia/types.h"
 #include "seppia/vram.h"
@@ -40,6 +41,8 @@ class DeviceBuffer {
 
     void* data_ = nullptr;
     std::size_t bytes_ = 0;
+    int device_ = -1;
+    admission::Ledger::Grant grant_;
 };
 
 class PinnedHost {
