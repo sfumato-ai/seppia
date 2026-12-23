@@ -40,6 +40,14 @@ struct KvMatchResult {
     uint64_t match_epoch = 0;
 };
 
+struct KvRestoreTarget {
+    int32_t slot_id = -1;
+    uint64_t request_id = 0;
+    uint64_t admit_order = 0;
+    uint64_t page_epoch = 0;
+    std::vector<int32_t> page_ids;
+};
+
 struct KvStepReserveRequest {
     int32_t slot_id = -1;
     int32_t extra_pages = 0;
@@ -222,7 +230,10 @@ class KvPool {
 
     std::optional<KvPreemptedSlot> preempt_slot(int32_t slot_id);
     void release_slot(int32_t slot_id);
+    bool release_admission(int32_t slot_id, uint64_t admit_order);
 
+    KvRestoreTarget capture_restore(int32_t slot_id) const;
+    bool owns_restore(const KvRestoreTarget& target) const;
     std::vector<int32_t> slot_pages(int32_t slot_id) const;
     std::vector<int32_t> checkpoint_pages(int32_t ckpt_slot) const;
     std::vector<KvSlotSnapshot> active_slot_snapshots() const;

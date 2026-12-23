@@ -997,7 +997,7 @@ bool Loop::admit_one(std::shared_ptr<Request> req) {
         if (hit) {
             source = store_->meta(hit->id);
             if (!source || source->id != hit->id || source->entry.tenant_ns != eff_tenant ||
-                hit->matched_tokens <= 0 ||
+                !hit->id || hit->matched_tokens <= 0 || source->entry.tokens.size() >= full_tokens.size() ||
                 source->entry.tokens.size() != static_cast<std::size_t>(hit->matched_tokens) ||
                 !std::ranges::equal(source->entry.tokens,
                                     std::span(full_tokens).first(source->entry.tokens.size())) ||
@@ -1144,18 +1144,29 @@ bool Loop::admit_one(std::shared_ptr<Request> req) {
     tier::Location reuse_location = tier::Location::host_ram;
     if (source) {
         const models::SlotRef slot{slot_id, models::SlotKind::active};
-        const auto pages = kv_pool_.slot_pages(slot_id);
+        const auto target = kv_pool_.capture_restore(slot_id);
+        slot_guard.restore_order = target.admit_order;
         fence_park_slot(slot);
         bool restored = false;
         if (!req->cancel.is_requested() && is_current_source(*store_, *source)) {
             try {
-                restored = ops_.restore_pages(source->id, pages, slot, req->cancel);
+                restored = ops_.restore_pages(source->id, target.page_ids, slot, req->cancel);
             } catch (const admission::Exhausted& e) {
                 perf::state().note("tier_restore_pressure", e.what());
             }
         }
         drain_store_evictions();
-        const bool current = is_current_source(*store_, *source);
+        bool current = is_current_source(*store_, *source);
+        if (!kv_pool_.owns_restore(target)) {
+            throw std::logic_error("KV restore destination changed during transfer");
+        }
+        if (restored && current && !req->cancel.is_requested()) {
+            runtime_.unpack_slot_metadata(slot, source->entry.runtime_metadata);
+            current = is_current_source(*store_, *source);
+            if (!kv_pool_.owns_restore(target)) {
+                throw std::logic_error("KV restore destination changed during metadata unpack");
+            }
+        }
         if (req->cancel.is_requested()) {
             slot_guard.discard();
             {
@@ -1166,8 +1177,8 @@ bool Loop::admit_one(std::shared_ptr<Request> req) {
             req->done_cv.notify_all();
             return true;
         }
+        slot_guard.restore_order = 0;
         if (restored && current) {
-            runtime_.unpack_slot_metadata(slot, source->entry.runtime_metadata);
             start_pos = target_reused;
             reuse = ReuseMode::parked;
             reuse_location = source->resident;

@@ -1593,6 +1593,38 @@ void KvPool::release_slot(int32_t slot_id) {
     release_slot_locked(slot_id);
 }
 
+bool KvPool::release_admission(int32_t slot_id, uint64_t admit_order) {
+    std::lock_guard lock(mu_);
+    if (slot_id < 0 || slot_id >= cfg_.max_slots) return false;
+    const auto& slot = slots_[static_cast<std::size_t>(slot_id)];
+    if (!slot.is_active || slot.admit_order != admit_order) return false;
+    release_slot_locked(slot_id);
+    return true;
+}
+
+KvRestoreTarget KvPool::capture_restore(int32_t slot_id) const {
+    std::lock_guard lock(mu_);
+    check_slot_active_locked(slot_id, "capture_restore");
+    const auto& slot = slots_[static_cast<std::size_t>(slot_id)];
+    require_logic(!slot.pages.empty() && slot.sealed_pages == 0,
+                  "KV restore requires private destination pages");
+    return {slot_id, slot.request_id, slot.admit_order, page_epoch_, slot.pages};
+}
+
+bool KvPool::owns_restore(const KvRestoreTarget& target) const {
+    std::lock_guard lock(mu_);
+    if (target.slot_id < 0 || target.slot_id >= cfg_.max_slots) return false;
+    const auto& slot = slots_[static_cast<std::size_t>(target.slot_id)];
+    if (!slot.is_active || slot.request_id != target.request_id ||
+        slot.admit_order != target.admit_order || slot.sealed_pages != 0 ||
+        slot.pages.empty() || slot.pages != target.page_ids) return false;
+    return std::ranges::all_of(slot.pages, [&](int32_t id) {
+        const auto& page = pages_[static_cast<std::size_t>(id)];
+        return page.epoch <= target.page_epoch && page.refcount == 1 &&
+               page.radix_node == k_invalid_node && page.checkpoint_slot < 0;
+    });
+}
+
 std::vector<int32_t> KvPool::slot_pages(int32_t slot_id) const {
     std::lock_guard lock(mu_);
     check_slot_active_locked(slot_id, "slot_pages");

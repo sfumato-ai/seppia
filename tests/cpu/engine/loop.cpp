@@ -4825,6 +4825,39 @@ void check_restore(tier::Store& store, RestoreCase scenario) {
     loop.kv_pool().verify_invariants();
 }
 
+void test_restore_target_epochs() {
+    KvPool pool({.max_slots = 2, .reserved_max_pages = 16, .mapped_pages = 8});
+    SEPPIA_TEST_CHECK(!pool.owns_restore({}));
+    const auto slot = pool.admit_slot(1, {}, 4);
+    const auto original = pool.capture_restore(slot);
+    SEPPIA_TEST_CHECK(pool.owns_restore(original));
+    const auto other = pool.admit_slot(2, {}, 4);
+    pool.release_slot(other);
+    SEPPIA_TEST_CHECK(pool.owns_restore(original));
+
+    std::vector<int32_t> added;
+    pool.trim_tail_pages(slot, 3);
+    SEPPIA_TEST_CHECK(pool.reserve_slot_pages(slot, 1, added));
+    SEPPIA_TEST_CHECK(pool.slot_pages(slot) == original.page_ids);
+    SEPPIA_TEST_CHECK(!pool.owns_restore(original));
+    const auto rebound = pool.capture_restore(slot);
+    pool.rebind_slot_request(slot, 1);
+    SEPPIA_TEST_CHECK(!pool.owns_restore(rebound));
+    const auto prior = pool.capture_restore(slot);
+    pool.release_slot(slot);
+    SEPPIA_TEST_CHECK(!pool.owns_restore(prior));
+    SEPPIA_TEST_EQ(pool.admit_slot(1, {}, 4), slot);
+    SEPPIA_TEST_CHECK(pool.slot_pages(slot) == prior.page_ids);
+    SEPPIA_TEST_CHECK(!pool.owns_restore(prior));
+    SEPPIA_TEST_CHECK(!pool.release_admission(slot, prior.admit_order));
+    const auto current = pool.capture_restore(slot);
+    SEPPIA_TEST_CHECK(pool.owns_restore(current));
+    SEPPIA_TEST_CHECK(pool.release_admission(slot, current.admit_order));
+    SEPPIA_TEST_CHECK(!pool.release_admission(slot, current.admit_order));
+    SEPPIA_TEST_EQ(pool.stats().active_slots, 0);
+    pool.verify_invariants();
+}
+
 void test_loop_restore_boundaries() {
     constexpr auto k_chunk_bytes = RestoreProbe::k_chunk_bytes;
     SlabAndDiskStore restarted(2 * k_chunk_bytes, nullptr);
@@ -8463,6 +8496,7 @@ int main() {
         test_loop_solo_spec_policy_pause_and_paged_run2_renewal();
         test_loop_admit_error_isolation_raii_and_tier_restore_fallback();
         test_loop_tier_restore_kv_grow_budget();
+        test_restore_target_epochs();
         test_loop_restore_boundaries();
         test_loop_split_classification_dedup_mod16_and_mid_ladder();
         test_worker_ready_context();

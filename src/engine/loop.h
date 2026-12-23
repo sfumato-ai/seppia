@@ -219,14 +219,19 @@ class Loop {
         Loop& loop;
         int32_t slot_id = -1;
         bool spec_bound = false;
+        uint64_t restore_order = 0;
         void release() noexcept { slot_id = -1; }
         ~AdmitSlotGuard() noexcept { discard(); }
         void discard() noexcept {
             if (slot_id < 0) return;
-            loop.invalidate_pending_batch_draft_slot(slot_id);
-            if (spec_bound) loop.spec_gate_.release_slot(slot_id);
             try {
-                loop.kv_pool_.release_slot(slot_id);
+                if (restore_order && !loop.kv_pool_.release_admission(slot_id, restore_order)) {
+                    release();
+                    return;
+                }
+                loop.invalidate_pending_batch_draft_slot(slot_id);
+                if (spec_bound) loop.spec_gate_.release_slot(slot_id);
+                if (!restore_order) loop.kv_pool_.release_slot(slot_id);
             } catch (...) {
             }
             loop.reset_slot_and_drafter(slot_id);
