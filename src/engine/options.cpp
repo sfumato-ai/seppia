@@ -1149,6 +1149,9 @@ models::RuntimeConfig build_runtime_config(const MemoryPlanResult& selection,
     cfg.model = selection.detected.config;
     cfg.facts = selection.facts;
     cfg.profile = resolved.profile;
+    if (selection.pool.prefill_chunk_tokens > 0) {
+        cfg.profile.prefill_chunk_tokens = selection.pool.prefill_chunk_tokens;
+    }
     cfg.policy = resolved.weight_policy;
     cfg.memory_plan = memory_plan;
     cfg.has_user_vram_limit = resolved.options.vram_budget_bytes > 0 ||

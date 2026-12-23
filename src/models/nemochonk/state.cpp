@@ -609,6 +609,10 @@ void NemochonkRuntime::init_batch_pool(const PoolConfig& cfg) {
                         cfg.max_spec_verify_rows);
     state_->batch_pool_initialized = true;
     ensure_taps_buffers();
+    const int chunk = cfg.prefill_chunk_tokens > 0 ? cfg.prefill_chunk_tokens
+                                                  : cfg_.profile.prefill_chunk_tokens;
+    ensure_prefill_scratch(chunk);
+    ensure_prefill_taps_cap(chunk);
 }
 
 void NemochonkRuntime::ensure_taps_buffers() {

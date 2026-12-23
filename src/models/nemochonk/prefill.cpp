@@ -4,6 +4,7 @@
 
 #include "core/bump.h"
 #include "core/check.h"
+#include "core/checked.h"
 #include "core/cuda_check.h"
 #include "core/l2_window.h"
 #include "core/math.h"
@@ -37,14 +38,14 @@ struct PrefillIoLayout {
     std::size_t total_bytes = 0;
 };
 
-PrefillIoLayout layout_prefill_io(int target, int hidden) noexcept {
+PrefillIoLayout layout_prefill_io(int target, int hidden) {
     const int rows = std::max(target, 64);
-    const std::size_t row_bytes = static_cast<std::size_t>(hidden) * sizeof(uint16_t);
+    const std::size_t row_bytes = checked::mul(checked::narrow<std::size_t>(hidden), sizeof(uint16_t));
     Bump pb;
     PrefillIoLayout l{};
-    l.tok_off = model::bump_offset(pb, static_cast<std::size_t>(rows) * sizeof(int32_t));
-    l.emb_off = model::bump_offset(pb, static_cast<std::size_t>(rows) * row_bytes);
-    l.y_off = model::bump_offset(pb, static_cast<std::size_t>(rows) * row_bytes);
+    l.tok_off = model::bump_offset(pb, checked::mul(static_cast<std::size_t>(rows), sizeof(int32_t)));
+    l.emb_off = model::bump_offset(pb, checked::mul(static_cast<std::size_t>(rows), row_bytes));
+    l.y_off = model::bump_offset(pb, checked::mul(static_cast<std::size_t>(rows), row_bytes));
     l.brk_off = model::bump_offset(pb, row_bytes);
     l.end_off = model::bump_offset(pb, row_bytes);
     l.st_off = model::bump_offset(pb, 2u * sizeof(int32_t));
@@ -92,14 +93,10 @@ void NemochonkRuntime::ensure_prefill_scratch(int chunk_tokens) {
     }
     const int target = std::max(chunk_tokens, 64);
     const std::size_t need = measure_prefill_scratch_bytes(target);
-    if (state_->prefill_scratch.capacity_bytes() < need) {
-        state_->prefill_scratch = cuda::Arena{};
-        state_->prefill_scratch = cuda::Arena(need);
-    }
     const PrefillIoLayout io = layout_prefill_io(target, model_.hidden);
+    if (state_->prefill_scratch.capacity_bytes() < need) state_->prefill_scratch.resize(need);
     if (state_->prefill_io_arena.capacity_bytes() < io.total_bytes) {
-        state_->prefill_io_arena = cuda::Arena{};
-        state_->prefill_io_arena = cuda::Arena(io.total_bytes);
+        state_->prefill_io_arena.resize(io.total_bytes);
     }
     auto* base = static_cast<std::byte*>(state_->prefill_io_arena.data());
     state_->prefill_tok_dev = reinterpret_cast<int32_t*>(base + io.tok_off);
@@ -222,23 +219,9 @@ PrefillResult NemochonkRuntime::prefill(const PrefillRequest& req, draft::Drafte
         (weights_->spill_moe != nullptr && spill_guard.is_staged())
             ? std::min(staged_chunk_cap, std::max(64, cfg_.profile.prefill_chunk_tokens))
             : std::max(64, cfg_.profile.prefill_chunk_tokens);
-    int vram_fitted_cap = base_chunk_cap;
-    if (!unstaged_spill) {
-        std::size_t free_now = 0;
-        std::size_t total_now = 0;
-        if (cudaMemGetInfo(&free_now, &total_now) == cudaSuccess) {
-            const std::size_t avail = free_now + state_->prefill_scratch.capacity_bytes();
-            constexpr std::size_t k_headroom = std::size_t{64} << 20;
-            const std::size_t budget = avail > k_headroom ? (avail - k_headroom) : 0;
-            while (vram_fitted_cap > 128 &&
-                   measure_prefill_scratch_bytes(std::min(n_tok, vram_fitted_cap)) > budget) {
-                vram_fitted_cap = std::max(128, vram_fitted_cap / 2);
-            }
-        }
-    }
     const int cur_ceiling = state_->prefill_chunk_ceiling.load(std::memory_order_acquire);
     const PrefillChunkDecision chunk_dec = resolve_prefill_chunk_decision(
-        cfg_.profile.prefill_chunk_tokens, vram_fitted_cap, cur_ceiling, unstaged_spill,
+        cfg_.profile.prefill_chunk_tokens, base_chunk_cap, cur_ceiling, unstaged_spill,
         k_spill_max_decode_rows);
     if (chunk_dec.updated_ceiling != cur_ceiling) {
         state_->prefill_chunk_ceiling.store(chunk_dec.updated_ceiling, std::memory_order_release);

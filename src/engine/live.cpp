@@ -1,6 +1,7 @@
 #include "engine/live.h"
 
 #include "core/capacity.h"
+#include "core/checked.h"
 #include "core/check.h"
 #include "core/cuda_check.h"
 #include "core/dma_batch.h"
@@ -40,6 +41,7 @@
 #include <filesystem>
 #include <memory>
 #include <mutex>
+#include <numeric>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -266,9 +268,9 @@ class LiveEngine final : public Engine {
 
         const models::Family* fam = models::find_family(detected.family);
         const bool supports_tier_parking = (fam == nullptr || fam->caps.supports_tier_parking);
-        const std::size_t full_snapshot_bytes =
-            static_cast<std::size_t>(std::max(1, bspec.max_kv_pages)) * bspec.kv_page_bytes +
-            bspec.checkpoint_bytes;
+        const std::size_t full_snapshot_bytes = checked::add(
+            checked::mul(checked::narrow<std::size_t>(bspec.max_kv_pages), bspec.kv_page_bytes),
+            bspec.checkpoint_bytes);
         tier::Settings tier_settings = resolved.options.tier;
         if (tier_settings.host_mode == tier::HostMode::auto_size) {
             tier_settings.planned_host_budget_bytes = plan.host_kv_budget_bytes;
@@ -331,37 +333,32 @@ class LiveEngine final : public Engine {
         park_src_ready_ev_ = cuda::Event::create(cudaEventDisableTiming);
         park_read_done_ev_ = cuda::Event::create(cudaEventDisableTiming);
 
-        auto ensure_park_bounce = [this](std::size_t need_bytes) -> std::size_t {
-            const std::size_t cap_bytes = std::min(need_bytes, k_max_park_bounce_bytes);
-            if (cap_bytes > 0 && park_bounce_.bytes() < cap_bytes) {
-                park_bounce_ = cuda::DeviceBuffer(cap_bytes);
-            }
-            return std::min(park_bounce_.bytes(), need_bytes);
-        };
-
-        auto ensure_park_pinned_stage = [this](std::size_t need_bytes) -> std::byte* {
-            const std::size_t want_bytes = std::min(need_bytes, k_max_park_bounce_bytes);
-            if (want_bytes == 0) return nullptr;
-            if (park_pinned_stage_.bytes() < want_bytes && !park_pinned_stage_failed_) {
-                if (auto pinned = cuda::try_pin(want_bytes)) {
-                    park_pinned_stage_ = std::move(*pinned);
+        if (store_ && full_snapshot_bytes) {
+            const auto chunk = std::min(full_snapshot_bytes, k_max_park_bounce_bytes);
+            park_bounce_ = cuda::DeviceBuffer(chunk);
+            if (store_->kind() != tier::Kind::host_ram) {
+                if (auto stage = cuda::try_pin(chunk)) {
+                    park_pinned_stage_ = std::move(*stage);
                 } else {
-                    park_pinned_stage_failed_ = true;
                     perf::state().note("kv_park_pageable_stage",
                                        "KV park chunk staging fell back to pageable host RAM");
                 }
             }
-            return park_pinned_stage_.bytes() >= want_bytes ? park_pinned_stage_.data() : nullptr;
+        }
+        auto park_capacity = [this](std::size_t need) {
+            return std::min(park_bounce_.bytes(), need);
         };
-
-        auto transfer_pages_d2h = [this, ensure_park_bounce, ensure_park_pinned_stage](
+        auto pinned_stage = [this](std::size_t need) {
+            return park_pinned_stage_.bytes() >= need ? park_pinned_stage_.data() : nullptr;
+        };
+        auto transfer_pages_d2h = [this, park_capacity, pinned_stage](
                                       const cuda::PackPlan& plan, std::size_t offset_bytes,
                                       std::size_t total_bytes, std::byte* host_dst,
                                       bool host_is_pinned, Stream stream) -> bool {
-            const std::size_t chunk_cap_bytes = ensure_park_bounce(total_bytes);
+            const std::size_t chunk_cap_bytes = park_capacity(total_bytes);
             if (chunk_cap_bytes == 0) return false;
             std::byte* const stage_ptr =
-                host_is_pinned ? nullptr : ensure_park_pinned_stage(chunk_cap_bytes);
+                host_is_pinned ? nullptr : pinned_stage(chunk_cap_bytes);
             park_src_ready_ev_.wait(stream);
             cuda::SegmentCursor cursor(plan.segments);
             cursor.seek(offset_bytes);
@@ -440,7 +437,7 @@ class LiveEngine final : public Engine {
             out_store_id = *id;
             return true;
         };
-        host_ops.restore_pages = [this, ensure_park_bounce, ensure_park_pinned_stage](
+        host_ops.restore_pages = [this, park_capacity, pinned_stage](
                                      uint64_t store_id, std::span<const int32_t> page_ids,
                                      std::optional<models::SlotRef> state_slot,
                                      CancelToken cancel) -> bool {
@@ -451,7 +448,7 @@ class LiveEngine final : public Engine {
                 plan.total_bytes == 0) {
                 return false;
             }
-            const std::size_t chunk_cap_bytes = ensure_park_bounce(plan.total_bytes);
+            const std::size_t chunk_cap_bytes = park_capacity(plan.total_bytes);
             if (chunk_cap_bytes == 0) return false;
             const Stream aux = aux_park_stream_.get();
             cuda::SegmentCursor cursor(plan.segments);
@@ -463,7 +460,7 @@ class LiveEngine final : public Engine {
                 SEPPIA_CHECK(stream == aux && host_src && offset_bytes == cursor.position() &&
                                  chunk_bytes > 0 && chunk_bytes <= plan.total_bytes - cursor.position(),
                              "invalid KV restore chunk");
-                auto* stage = host_is_pinned ? nullptr : ensure_park_pinned_stage(chunk_cap_bytes);
+                auto* stage = host_is_pinned ? nullptr : pinned_stage(chunk_cap_bytes);
                 for (std::size_t copied = 0; copied < chunk_bytes;) {
                     if (cancel.is_requested()) return false;
                     const std::size_t take_bytes = std::min(chunk_cap_bytes, chunk_bytes - copied);
@@ -881,41 +878,38 @@ class LiveEngine final : public Engine {
             }
         }
         {
-            const int page_tokens = std::max(1, bspec.page_tokens);
-            const int max_warm_tokens =
-                bspec.mapped_kv_pages > 0
-                    ? std::min(runtime_->max_ctx_tokens(), bspec.mapped_kv_pages * page_tokens)
-                    : runtime_->max_ctx_tokens();
-            const int warm_tokens = std::min(32, max_warm_tokens);
-            if (warm_tokens > 0) {
-                std::vector<int32_t> warm_pages;
-                if (bspec.mapped_kv_pages > 0) {
-                    const int warm_page_count = math::ceil_div(warm_tokens, page_tokens);
-                    warm_pages.resize(static_cast<std::size_t>(warm_page_count));
-                    for (int p = 0; p < warm_page_count; ++p) {
-                        warm_pages[static_cast<std::size_t>(p)] = p;
-                    }
-                    runtime_->set_slot_pages(0, warm_pages);
-                }
-                const std::vector<int32_t> warm_toks(static_cast<std::size_t>(warm_tokens), 0);
-                {
-                    perf::RequestScope warm_scope(nullptr, false);
-                    (void)runtime_->prefill(
-                        models::PrefillRequest{
-                            .tokens = warm_toks,
-                            .start_pos = 0,
-                            .record_taps = false,
-                            .slot_id = 0,
-                            .page_ids = warm_pages,
-                            .total_seq_tokens = warm_tokens,
-                            .wants_logits = true,
-                        },
-                        nullptr);
-                }
-                runtime_->reset_slot(0);
-                if (bspec.mapped_kv_pages > 0) runtime_->set_slot_pages(0, {});
-                cuda::sync_setup(runtime_->stream());
+            const int page_tokens = bspec.page_tokens;
+            const int pages = math::ceil_div(pool.prefill_chunk_tokens, page_tokens);
+            if (pages > bspec.mapped_kv_pages) {
+                throw std::logic_error("selected prefill chunk exceeds initial mapping");
             }
+            std::vector<int32_t> warm_pages(static_cast<std::size_t>(pages));
+            std::iota(warm_pages.begin(), warm_pages.end(), 0);
+            std::vector<int32_t> warm_tokens(static_cast<std::size_t>(pool.prefill_chunk_tokens));
+            perf::RequestScope warm_scope(nullptr, false);
+            auto prepare = [&](int count) {
+                const auto ids = std::span(warm_pages).first(
+                    static_cast<std::size_t>(math::ceil_div(count, page_tokens)));
+                runtime_->set_slot_pages(0, ids);
+                (void)runtime_->prefill(
+                    models::PrefillRequest{
+                        .tokens = std::span(warm_tokens).first(static_cast<std::size_t>(count)),
+                        .start_pos = 0,
+                        .record_taps = drafter_ != nullptr,
+                        .slot_id = 0,
+                        .page_ids = ids,
+                        .total_seq_tokens = count,
+                        .wants_logits = true,
+                    },
+                    nullptr);
+                runtime_->sync_pending_draft_prompt();
+                runtime_->reset_slot(0);
+                if (drafter_) drafter_->reset_slot(0, runtime_->stream());
+                runtime_->set_slot_pages(0, {});
+                cuda::sync_setup(runtime_->stream());
+            };
+            prepare(pool.prefill_chunk_tokens);
+            if (pool.prefill_chunk_tokens > 1) prepare(1);
         }
     }
 
@@ -1018,7 +1012,6 @@ class LiveEngine final : public Engine {
     cuda::DmaBatch park_dma_;
     cuda::DeviceBuffer park_bounce_;
     cuda::PinnedHost park_pinned_stage_;
-    bool park_pinned_stage_failed_ = false;
 
     mutable std::mutex stats_mu_;
     LiveStats cached_stats_{};

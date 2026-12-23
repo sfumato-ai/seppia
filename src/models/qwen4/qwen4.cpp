@@ -31,8 +31,6 @@ namespace seppia::models::qwen4 {
 namespace {
 
 constexpr std::size_t k_align_bytes = model::k_align_bytes;
-constexpr std::size_t k_prefill_vram_headroom_bytes = std::size_t{512} << 20;
-constexpr double k_mib_bytes = 1048576.0;
 
 std::unique_ptr<ModelRuntime> make_runtime(const RuntimeConfig& cfg, edit::Plan edit_plan) {
     return std::make_unique<Qwen4Runtime>(cfg, std::move(edit_plan));
@@ -832,34 +830,8 @@ void Qwen4Runtime::allocate_scratch() {
     if (state_->has_ple && state_->ple_max_stage_tokens > 0) {
         cap = std::min(cap, state_->ple_max_stage_tokens);
     }
-    auto measure_peak = [&](int cap_m) -> std::size_t {
-        return measure_prefill_peak_for_cap(
-            cap_m, [&](int m) { return measure_prefill_scratch_bytes(m); });
-    };
-    std::size_t peak_prefill = measure_peak(cap);
-    if (cap > k_min_vram_clamped_chunk) {
-        std::size_t free_bytes = 0;
-        std::size_t total_bytes = 0;
-        CUDA_CHECK(cudaMemGetInfo(&free_bytes, &total_bytes));
-        const std::size_t avail_bytes = free_bytes + state_->prefill_scratch.capacity_bytes();
-        const std::size_t headroom_bytes =
-            cfg_.vram_floor_bytes > 0 ? cfg_.vram_floor_bytes : k_prefill_vram_headroom_bytes;
-        const std::size_t reserve_bytes = pruned_unembed_reserve_bytes() + headroom_bytes;
-        const std::size_t budget_bytes =
-            avail_bytes > reserve_bytes ? (avail_bytes - reserve_bytes) : 0;
-        const int req_cap = cap;
-        while (cap > k_min_vram_clamped_chunk && peak_prefill > budget_bytes) {
-            cap = step_down_prefill_chunk(cap, k_min_vram_clamped_chunk);
-            peak_prefill = measure_peak(cap);
-        }
-        if (cap < req_cap) {
-            char msg[160];
-            std::snprintf(msg, sizeof(msg),
-                          "qwen4: clamped prefill_chunk %d -> %d to fit VRAM (scratch %.0f MiB)",
-                          req_cap, cap, static_cast<double>(peak_prefill) / k_mib_bytes);
-            log::info(msg);
-        }
-    }
+    const std::size_t peak_prefill = measure_prefill_peak_for_cap(
+        cap, [&](int m) { return measure_prefill_scratch_bytes(m); });
     state_->prefill_chunk_cap = cap;
     state_->prefill_scratch.resize(std::max(peak_prefill, std::size_t{4096}));
 }
