@@ -123,6 +123,33 @@ std::size_t check_scopes(unsigned topology, bool reverse, int guard) {
     return cases;
 }
 
+void check_fill_balance() {
+    const Snapshot base{{{k_device, Account{.free_bytes = 12, .owned_bytes = 4}, true, true},
+                         {k_ram, Account{.free_bytes = 12, .owned_bytes = 8}}}};
+    for (auto scope : {k_device, k_ram}) {
+        std::array costs{PhaseCost{Phase::fill, 1, scope, 4},
+                         PhaseCost{Phase::fill, 2, scope, 3},
+                         PhaseCost{Phase::fill, 3, scope, 0, 6},
+                         PhaseCost{Phase::fill, 4, scope, 0, 1},
+                         PhaseCost{Phase::fill, 5, scope, 0, 1}};
+        auto released = plan_memory(base, std::span(costs).first(4));
+        SEPPIA_TEST_CHECK(released);
+        SEPPIA_TEST_EQ(released.projection.limits.at(1).account.owned_bytes, 8u);
+        SEPPIA_TEST_EQ(plan_memory(base, costs).status, FitStatus::invalid);
+        costs[2].return_bytes = 4;
+        costs[3].return_bytes = 3;
+        SEPPIA_TEST_CHECK(plan_memory(base, std::span(costs).first(4)));
+        costs[3].return_bytes = 4;
+        const auto excess = plan_memory(base, std::span(costs).first(4));
+        SEPPIA_TEST_EQ(excess.status, FitStatus::invalid);
+        SEPPIA_TEST_EQ(excess.step, 4u);
+        const std::array interrupted{PhaseCost{Phase::fill, 1, scope, 1},
+                                     PhaseCost{Phase::decode, 2, scope},
+                                     PhaseCost{Phase::fill, 3, scope, 0, 1}};
+        SEPPIA_TEST_EQ(plan_memory(base, interrupted).status, FitStatus::invalid);
+    }
+}
+
 struct Geometry {
     bool unified;
     int rows, layers, first, last;
@@ -251,6 +278,7 @@ int main(int argc, char** argv) {
         return seppia::test::run("placement_frontier", check_frontier);
     }
     return seppia::test::run("ledger_origins", [] {
+        check_fill_balance();
         std::size_t count = 0;
         for (unsigned topology = 0; topology < 4; ++topology) {
             for (bool reverse : {false, true}) {
