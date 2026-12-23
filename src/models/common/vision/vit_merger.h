@@ -55,7 +55,7 @@ class VitMergerEncoder {
                      std::optional<vision_host::Layout> grant = std::nullopt);
 
     cuda::DeviceBuffer encode(const uint8_t* rgb, int height_px, int width_px);
-    std::size_t measure_encode_scratch_bytes(int height_px, int width_px) const;
+    vision_host::ImageMemory measure_image(int height_px, int width_px) const;
 
     gpu::VisionFormat format() const noexcept { return weights_.layout.format; }
     const VitMergerConfig& config() const noexcept { return weights_.config; }
@@ -65,12 +65,8 @@ class VitMergerEncoder {
     }
     double last_encode_ms() const noexcept { return last_encode_ms_; }
 
-    static constexpr int padded_tokens(int tokens) noexcept {
-        return (tokens + 15) / 16 * 16;
-    }
-
   private:
-    void emit_encode_pass(nn::Ctx& c, const uint8_t* rgb_src, int height_px, int width_px,
+    std::size_t emit_encode_pass(nn::Ctx& c, const uint8_t* rgb_src, int height_px, int width_px,
                           uint16_t* out_dev, vision_host::LayerStreamer* streamer) const;
 
     Stream stream_ = nullptr;

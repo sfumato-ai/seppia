@@ -262,7 +262,7 @@ void test_pixtral_vision_encoder_gguf_mmproj(const gpu::Facts& facts, Stream str
 
     nc::VisionEncoder enc_res(*found, nc::VisionConfig{}, llm_hidden, facts, paths, stream, true);
     SEPPIA_TEST_CHECK(enc_res.is_resident());
-    const std::size_t scratch_res_112 = enc_res.measure_encode_scratch_bytes(112, 112);
+    const std::size_t scratch_res_112 = enc_res.measure_image(112, 112).temporary_bytes;
     const std::size_t naive_112_no_stage =
         models::vision_host::k_blas_ws_bytes + (112u * 112u * 3u * sizeof(float)) +
         (6u * 64u * static_cast<std::size_t>(vcfg.hidden) * sizeof(uint16_t)) +

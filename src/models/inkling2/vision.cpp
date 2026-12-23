@@ -168,16 +168,13 @@ VisionEncoder::VisionEncoder(const std::filesystem::path& path, const gpu::Facts
     if (allow_resident) weights_.storage.promote_resident(stream_);
 }
 
-void VisionEncoder::emit_encode_pass(nn::Ctx& c, const uint8_t* rgb_src, int height_px,
+std::size_t VisionEncoder::emit_encode_pass(nn::Ctx& c, const uint8_t* rgb_src, int height_px,
                                      int width_px, uint16_t* out_dev,
                                      vision_host::LayerStreamer* streamer) const {
     const VisionWeights& w = weights_;
-    const int rows = math::ceil_div(height_px, vk::k_tile_px);
-    const int cols = math::ceil_div(width_px, vk::k_tile_px);
-    const int n_tiles = rows * cols;
-    const int seq_valid = 4 * n_tiles + 1;
-    const int sp = math::align_up(seq_valid, 64);
-    const int tiles_padded = padded_tokens(n_tiles);
+    const auto [rows, cols, n_tiles, sp, tiles_padded] =
+        vh::tile_grid(height_px, width_px, vk::k_tile_px, true);
+    (void)vh::area(sp, vk::k_hidden);
     const int ck = std::min(std::max(sp, tiles_padded), vk::k_token_chunk);
     const bool has_scales = (w.layout.format != gpu::VisionFormat::bf16);
     const vh::StagePlan stage_plan = w.layout.stage();
@@ -187,7 +184,7 @@ void VisionEncoder::emit_encode_pass(nn::Ctx& c, const uint8_t* rgb_src, int hei
     auto stage_ws = w.storage.is_resident() ? nn::Workspace{} : c.alloc_ws(stage_plan.total_bytes);
     auto blas_ws = c.alloc_ws(vh::k_blas_ws_bytes);
     auto gemm_f32 = c.alloc<float>(
-        1, static_cast<int>(std::max(static_cast<std::size_t>(ck) * vk::k_mlp_dim,
+        1, vh::dimension(std::max(static_cast<std::size_t>(ck) * vk::k_mlp_dim,
                                      static_cast<std::size_t>(sp) * vk::k_hidden)));
     auto w_bf16 = has_scales ? c.alloc<uint16_t>(vk::k_mlp_dim, vk::k_hidden)
                              : nn::Tensor<uint16_t>{};
@@ -303,27 +300,21 @@ void VisionEncoder::emit_encode_pass(nn::Ctx& c, const uint8_t* rgb_src, int hei
             }
         }
     }
+    return vh::embedding_bytes(tiles_padded, k_hidden);
 }
 
-std::size_t VisionEncoder::measure_encode_scratch_bytes(int height_px, int width_px) const {
-    if (height_px <= 0 || width_px <= 0) return 0;
+vh::ImageMemory VisionEncoder::measure_image(int height_px, int width_px) const {
     nn::Ctx m = nn::Ctx::measure();
-    emit_encode_pass(m, nullptr, height_px, width_px, nullptr, nullptr);
-    return m.total_bytes();
+    const auto output = emit_encode_pass(m, nullptr, height_px, width_px, nullptr, nullptr);
+    return {output, m.total_bytes()};
 }
 
 cuda::DeviceBuffer VisionEncoder::encode(const uint8_t* rgb, int height_px, int width_px) {
     SEPPIA_CHECK(rgb != nullptr && height_px > 0 && width_px > 0,
                  "VisionEncoder::encode: invalid image");
-    const int rows = math::ceil_div(height_px, vk::k_tile_px);
-    const int cols = math::ceil_div(width_px, vk::k_tile_px);
-    const int tiles_padded = padded_tokens(rows * cols);
-
-    cuda::DeviceBuffer out(static_cast<std::size_t>(tiles_padded) * k_hidden * sizeof(uint16_t));
-
-    nn::Ctx m = nn::Ctx::measure();
-    emit_encode_pass(m, nullptr, height_px, width_px, nullptr, nullptr);
-    cuda::DeviceBuffer work(m.total_bytes());
+    const auto memory = measure_image(height_px, width_px);
+    cuda::DeviceBuffer out(memory.output_bytes);
+    cuda::DeviceBuffer work(memory.temporary_bytes);
     nn::Ctx c = nn::Ctx::over(work.data(), work.bytes(), stream_);
     emit_encode_pass(c, rgb, height_px, width_px, static_cast<uint16_t*>(out.data()), &streamer_);
     cuda::sync_setup(stream_);

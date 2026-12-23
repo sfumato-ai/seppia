@@ -65,4 +65,69 @@ inline VisionLayout plan_vision_weights(const VisionConfig& cfg, int llm_hidden)
     return out;
 }
 
+struct VisionImagePlan {
+    vision_host::ImageMemory memory{};
+    int grid_h = 0;
+    int grid_w = 0;
+    int llm_h = 0;
+    int llm_w = 0;
+    int n_patches = 0;
+    int merged_tokens = 0;
+    std::size_t rgb = 0;
+    std::size_t stage = 0;
+    std::size_t blas = 0;
+    std::size_t patches = 0;
+    std::size_t hpos = 0;
+    std::size_t wpos = 0;
+    std::size_t x = 0;
+    std::size_t xn = 0;
+    std::size_t qkv = 0;
+    std::size_t attention = 0;
+    std::size_t gate_up = 0;
+    std::size_t activation = 0;
+    std::size_t merged = 0;
+    std::size_t fc1 = 0;
+    std::size_t fc2 = 0;
+};
+
+inline VisionImagePlan plan_vision_image(const VisionConfig& cfg, int llm_hidden,
+                                         std::size_t stage_bytes, int height, int width) {
+    namespace vh = vision_host;
+    const auto rgb = vh::area(height, width, 3);
+    const int patch = vh::dimension(cfg.patch_size);
+    const int merge = vh::dimension(cfg.merge_size);
+    const int d = cfg.hidden_size;
+    const int inter = cfg.intermediate_size;
+    VisionImagePlan p{};
+    p.grid_h = 1 + (height - 1) / patch;
+    p.grid_w = 1 + (width - 1) / patch;
+    p.llm_h = 1 + (p.grid_h - 1) / merge;
+    p.llm_w = 1 + (p.grid_w - 1) / merge;
+    p.n_patches = vh::area(p.grid_h, p.grid_w);
+    p.merged_tokens = vh::area(p.llm_h, p.llm_w);
+    const auto tokens = vh::dimension(vh::sum(vh::area(p.llm_h, p.llm_w + 1), 2));
+    p.memory.output_bytes = vh::embedding_bytes(tokens, llm_hidden);
+
+    Bump work = Bump::measure();
+    const auto alloc = [&](std::size_t bytes) { return vh::alloc_off(work, bytes); };
+    const auto matrix = [&](int rows, int cols) { return alloc(vh::embedding_bytes(rows, cols)); };
+    p.rgb = alloc(rgb);
+    if (stage_bytes) p.stage = alloc(stage_bytes);
+    p.blas = alloc(vh::k_blas_ws_bytes);
+    p.patches = matrix(p.n_patches, vh::area(patch, patch, 3));
+    p.hpos = alloc(vh::product(p.n_patches, sizeof(int32_t)));
+    p.wpos = alloc(vh::product(p.n_patches, sizeof(int32_t)));
+    p.x = matrix(p.n_patches, d);
+    p.xn = matrix(p.n_patches, d);
+    p.qkv = matrix(p.n_patches, vh::area(3, d));
+    p.attention = matrix(p.n_patches, d);
+    p.gate_up = matrix(p.n_patches, vh::area(2, inter));
+    p.activation = matrix(p.n_patches, inter);
+    p.merged = matrix(p.merged_tokens, vh::area(merge, merge, d));
+    p.fc1 = matrix(p.merged_tokens, llm_hidden);
+    p.fc2 = matrix(p.merged_tokens, llm_hidden);
+    p.memory.temporary_bytes = work.used_bytes(vh::k_align_bytes);
+    return p;
+}
+
 }  // namespace seppia::models::deepseek

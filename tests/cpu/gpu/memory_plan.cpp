@@ -3412,10 +3412,12 @@ void test_wave_r2_pin_budget_conservation_uma_and_seal2_probe() {
         SEPPIA_TEST_EQ(active.size(), std::size_t{1});
         SEPPIA_TEST_EQ(active[0].token_pos, 16);
 
-        const std::size_t est = models::estimate_vision_encode_scratch_bytes(
-            imgs, 4096, image::GridSpec{.tile_px = 32},
-            [](int h, int w) -> std::size_t { return static_cast<std::size_t>(h) * w * 16u; });
-        SEPPIA_TEST_CHECK(est >= (32 * k_mib) + (128u * 128u * 16u));
+        struct Encoder {
+            models::vision_host::ImageMemory measure_image(int h, int w) const {
+                return {4096, static_cast<std::size_t>(h) * w * 16u};
+            }
+        } encoder;
+        SEPPIA_TEST_EQ(models::measure_vision_request(imgs, &encoder), 8192u + 128u * 128u * 16u);
     }
 
     {

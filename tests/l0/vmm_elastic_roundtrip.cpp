@@ -1092,6 +1092,20 @@ void test_vision_vram_guard_reclaim_order(const GpuContext& ctx) {
         SEPPIA_TEST_EQ(fake_prefill_scratch.capacity_bytes(), std::size_t{0});
         SEPPIA_TEST_CHECK(!g.borrowed_spill());
     }
+    {
+        models::VisionVramReclaimContext vctx{};
+        vctx.required_floor = 8 * k_mib;
+        vctx.query_free_vram_bytes = [] { return std::nullopt; };
+        SEPPIA_TEST_THROWS((void)models::VisionVramGuard::acquire(vctx, 16 * k_mib), std::runtime_error);
+        vctx.query_free_vram_bytes = []() -> std::optional<std::size_t> {
+            throw std::runtime_error("injected query failure");
+        };
+        SEPPIA_TEST_THROWS((void)models::VisionVramGuard::acquire(vctx, 16 * k_mib), std::runtime_error);
+        vctx.query_free_vram_bytes = [] { return 24 * k_mib - 1; };
+        SEPPIA_TEST_THROWS((void)models::VisionVramGuard::acquire(vctx, 16 * k_mib), std::runtime_error);
+        vctx.query_free_vram_bytes = [] { return 24 * k_mib; };
+        SEPPIA_TEST_CHECK(!models::VisionVramGuard::acquire(vctx, 16 * k_mib).borrowed_spill());
+    }
     donor.release();
 }
 

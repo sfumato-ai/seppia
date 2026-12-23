@@ -19,6 +19,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace seppia::models::vision {
@@ -33,7 +34,7 @@ void validate_config(const VitMergerConfig& cfg) {
     SEPPIA_CHECK(cfg.layers == vk::k_layers && cfg.hidden == vk::k_hidden &&
                      cfg.heads == vk::k_heads && cfg.head_dim == vk::k_head_dim &&
                      cfg.patch_px == vk::k_patch_px &&
-                     cfg.merge_size * cfg.patch_px == vk::k_tile_px &&
+                     cfg.merge_size == vk::k_tile_px / vk::k_patch_px &&
                      cfg.mlp_dim == vk::k_mlp_dim && cfg.llm_hidden == vk::k_llm_hidden &&
                      cfg.pos_grid == vk::k_pos_grid,
                  "vit_merger: unsupported vision geometry");
@@ -198,16 +199,13 @@ VitMergerEncoder::VitMergerEncoder(const std::filesystem::path& path, const gpu:
               : fmt,
           allow_resident, stream, cfg, grant)) {}
 
-void VitMergerEncoder::emit_encode_pass(nn::Ctx& c, const uint8_t* rgb_src, int height_px,
+std::size_t VitMergerEncoder::emit_encode_pass(nn::Ctx& c, const uint8_t* rgb_src, int height_px,
                                         int width_px, uint16_t* out_dev,
                                         vision_host::LayerStreamer* streamer) const {
     const VitMergerWeights& w = weights_;
-    const int rows = math::ceil_div(height_px, vk::k_tile_px);
-    const int cols = math::ceil_div(width_px, vk::k_tile_px);
-    const int n_tiles = rows * cols;
-    const int seq_valid = 4 * n_tiles;
-    const int sp = math::align_up(seq_valid, 64);
-    const int tiles_padded = padded_tokens(n_tiles);
+    const auto [rows, cols, n_tiles, sp, tiles_padded] =
+        vh::tile_grid(height_px, width_px, vk::k_tile_px, false);
+    (void)vh::area(sp, vk::k_hidden);
     const int ck = std::min(sp, vk::k_token_chunk);
     const int merge_ck = std::min(tiles_padded, vk::k_token_chunk / 4);
     const bool has_scales = fmt_has_group_scales(w.layout.format);
@@ -236,7 +234,7 @@ void VitMergerEncoder::emit_encode_pass(nn::Ctx& c, const uint8_t* rgb_src, int 
         static_cast<std::size_t>(sp) * vk::k_hidden,
         static_cast<std::size_t>(merge_ck) * vk::k_merged,
     });
-    auto gemm_f32 = c.alloc<float>(1, static_cast<int>(gemm_elems));
+    auto gemm_f32 = c.alloc<float>(1, vh::dimension(gemm_elems));
     auto w_bf16 = need_w_scratch
                       ? c.alloc<uint16_t>(vk::k_merged, vk::k_merged)
                       : nn::Tensor<uint16_t>{};
@@ -380,26 +378,21 @@ void VitMergerEncoder::emit_encode_pass(nn::Ctx& c, const uint8_t* rgb_src, int 
                               c.stream);
         }
     }
+    return vh::embedding_bytes(tiles_padded, vk::k_llm_hidden);
 }
 
-std::size_t VitMergerEncoder::measure_encode_scratch_bytes(int height_px, int width_px) const {
-    if (height_px <= 0 || width_px <= 0) return 0;
+vh::ImageMemory VitMergerEncoder::measure_image(int height_px, int width_px) const {
     nn::Ctx m = nn::Ctx::measure();
-    emit_encode_pass(m, nullptr, height_px, width_px, nullptr, nullptr);
-    const std::size_t need = m.total_bytes();
-    if (weights_.is_resident() && work_.bytes() >= need) return 0;
-    return need;
+    const auto output = emit_encode_pass(m, nullptr, height_px, width_px, nullptr, nullptr);
+    if (weights_.is_resident()) return {output, 0, vh::growth(m.total_bytes(), work_.bytes())};
+    return {output, m.total_bytes()};
 }
 
 cuda::DeviceBuffer VitMergerEncoder::encode(const uint8_t* rgb, int height_px, int width_px) {
     SEPPIA_CHECK(rgb != nullptr && height_px > 0 && width_px > 0,
                  "vision::VitMergerEncoder::encode: invalid image");
     const auto t0 = std::chrono::steady_clock::now();
-    const int rows = math::ceil_div(height_px, vk::k_tile_px);
-    const int cols = math::ceil_div(width_px, vk::k_tile_px);
-    const int tiles_padded = padded_tokens(rows * cols);
-    const bool resident = weights_.is_resident();
-
+    const auto memory = measure_image(height_px, width_px);
     const std::size_t rgb_bytes = static_cast<std::size_t>(height_px) * width_px * 3;
     const uint8_t* rgb_src = rgb;
     if (rgb_stage_.bytes() < rgb_bytes) {
@@ -410,27 +403,14 @@ cuda::DeviceBuffer VitMergerEncoder::encode(const uint8_t* rgb, int height_px, i
         rgb_src = reinterpret_cast<const uint8_t*>(rgb_stage_.data());
     }
 
-    cuda::DeviceBuffer out(static_cast<std::size_t>(tiles_padded) * vk::k_llm_hidden *
-                           sizeof(uint16_t));
-
-    nn::Ctx m = nn::Ctx::measure();
-    emit_encode_pass(m, nullptr, height_px, width_px, nullptr, nullptr);
-    cuda::DeviceBuffer local_work;
-    void* work_ptr = nullptr;
-    std::size_t work_bytes = 0;
-    if (resident) {
-        if (work_.bytes() < m.total_bytes()) work_ = cuda::DeviceBuffer(m.total_bytes());
-        work_ptr = work_.data();
-        work_bytes = work_.bytes();
-    } else {
-        local_work = cuda::DeviceBuffer(m.total_bytes());
-        work_ptr = local_work.data();
-        work_bytes = local_work.bytes();
-    }
-    nn::Ctx c = nn::Ctx::over(work_ptr, work_bytes, stream_);
+    cuda::DeviceBuffer out(memory.output_bytes);
+    auto work = weights_.is_resident() ? vh::take_workspace(work_, memory.scratch_growth_bytes)
+                                       : cuda::DeviceBuffer(memory.temporary_bytes);
+    nn::Ctx c = nn::Ctx::over(work.data(), work.bytes(), stream_);
     emit_encode_pass(c, rgb_src, height_px, width_px, static_cast<uint16_t*>(out.data()),
                      &streamer_);
     cuda::sync_setup(stream_);
+    if (weights_.is_resident()) work_ = std::move(work);
     last_encode_ms_ =
         std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     return out;

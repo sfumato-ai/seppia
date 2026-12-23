@@ -1117,6 +1117,24 @@ void test_vision_vram_guard_spill_borrow_and_raii_restore(GpuCtx& ctx) {
     }
     SEPPIA_TEST_EQ(spill->lent_bytes(), initial_lent);
     SEPPIA_TEST_EQ(spill->live_slots(0), initial_live);
+    for (bool unknown : {false, true}) {
+        VisionVramReclaimContext vctx{};
+        vctx.stream = ctx.stream.get();
+        vctx.reservoir = &reservoir;
+        vctx.spill_moe = spill.get();
+        vctx.required_floor = std::size_t{4} << 20;
+        bool observed_borrow = false;
+        vctx.query_free_vram_bytes = [&]() -> std::optional<std::size_t> {
+            observed_borrow = spill->lent_bytes() > initial_lent;
+            if (observed_borrow && unknown) return std::nullopt;
+            return std::size_t{16} << 20;
+        };
+        SEPPIA_TEST_THROWS((void)VisionVramGuard::acquire(vctx, std::size_t{44} << 20),
+                           std::runtime_error);
+        SEPPIA_TEST_CHECK(observed_borrow);
+        SEPPIA_TEST_EQ(spill->lent_bytes(), initial_lent);
+        SEPPIA_TEST_EQ(spill->live_slots(0), initial_live);
+    }
 }
 
 }  // namespace

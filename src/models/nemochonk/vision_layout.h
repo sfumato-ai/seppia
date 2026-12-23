@@ -33,6 +33,10 @@ struct VisionLayout : vision_host::TowerLayout {
 
 inline VisionLayout plan_vision_weights(const VisionConfig& cfg, int llm_hidden) {
     validate_vision_config(cfg);
+    const int tile = vision_host::area(cfg.patch_size, cfg.spatial_merge);
+    const auto side = static_cast<std::size_t>(cfg.max_image_size / tile);
+    if (side > 0) (void)vision_host::dimension(vision_host::product(side, side + 1));
+
     VisionLayout out{};
     out.dims = vision_host::tower_dims(cfg.hidden, cfg.ffn_hidden, cfg.patch_size,
                                        cfg.spatial_merge, llm_hidden);

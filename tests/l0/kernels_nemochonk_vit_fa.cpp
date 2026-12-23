@@ -545,7 +545,7 @@ void test_vision_encoder_scratch_and_aspect_ratios(const gpu::Facts& facts, Stre
     SEPPIA_TEST_CHECK(!knc::pixtral_vit_attn_fa_supported(fb_enc.config().heads,
                                                           fb_enc.config().head_dim));
 
-    const std::size_t fb_scratch = fb_enc.measure_encode_scratch_bytes(56, 56);
+    const std::size_t fb_scratch = fb_enc.measure_image(56, 56).temporary_bytes;
     const int n_patches_56 = 16;
     const int seq_pad_56 = knc::pixtral_vit_attn_fa_seq_padded(n_patches_56);
     const std::size_t pad_overhead =
@@ -574,7 +574,7 @@ void test_vision_encoder_scratch_and_aspect_ratios(const gpu::Facts& facts, Stre
     SEPPIA_TEST_CHECK(
         knc::pixtral_vit_attn_fa_supported(fa_enc.config().heads, fa_enc.config().head_dim));
 
-    const std::size_t fa_scratch_56 = fa_enc.measure_encode_scratch_bytes(56, 56);
+    const std::size_t fa_scratch_56 = fa_enc.measure_image(56, 56).temporary_bytes;
     const std::size_t fa_pad_min =
         models::vision_host::k_blas_ws_bytes +
         3u * static_cast<std::size_t>(fa_cfg.heads) * seq_pad_56 * fa_cfg.head_dim *

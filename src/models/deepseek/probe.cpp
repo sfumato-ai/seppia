@@ -150,7 +150,7 @@ void parse_schedule_json(const nlohmann::json& root, const nlohmann::json& text,
         s.vision.merge_size = json_int(*vcfg, "spatial_merge_size", s.vision.merge_size);
         s.vision.rms_norm_eps = json_float(*vcfg, "rms_norm_eps", s.vision.rms_norm_eps);
         s.vision.rope_theta = json_float(*vcfg, "rope_theta", s.vision.rope_theta);
-        s.vision.grid.tile_px = s.vision.patch_size * s.vision.merge_size;
+        s.vision.grid.tile_px = vision_host::area(s.vision.patch_size, s.vision.merge_size);
     }
     validate_schedule(s, num_layers);
 }
@@ -216,7 +216,7 @@ void parse_schedule_gguf(const gguf::File& file, std::string_view pfx, int num_l
     s.vision.rms_norm_eps =
         gguf_float(file, "clip.vision.", "attention.layer_norm_epsilon", s.vision.rms_norm_eps);
     s.vision.rope_theta = gguf_float(file, "clip.", "rope.freq_base", s.vision.rope_theta);
-    s.vision.grid.tile_px = s.vision.patch_size * s.vision.merge_size;
+    s.vision.grid.tile_px = vision_host::area(s.vision.patch_size, s.vision.merge_size);
     validate_schedule(s, num_layers);
 }
 
@@ -502,9 +502,12 @@ constexpr std::array<std::string_view, 2> k_deepseek_embed_stems = {
 constexpr std::array<std::string_view, 1> k_deepseek_head_stems = {
     "pack.lm_head",
 };
-constexpr std::array<std::string_view, 2> k_deepseek_vision_prefixes = {
+constexpr std::array<std::string_view, 5> k_deepseek_vision_prefixes = {
     "vision_model.",
     "aligner.",
+    "image_start",
+    "image_newline",
+    "image_end",
 };
 constexpr std::array<std::string_view, 1> k_deepseek_drafter_prefixes = {
     "dspark.",

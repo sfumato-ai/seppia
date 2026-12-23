@@ -2,15 +2,18 @@
 
 #include "core/bump.h"
 #include "core/checkpoint.h"
+#include "seppia/engine.h"
 #include "seppia/gpu_facts.h"
 
 #include <algorithm>
 #include <cstddef>
+#include <cstdint>
 #include <initializer_list>
 #include <limits>
 #include <optional>
 #include <stdexcept>
 #include <string_view>
+#include <utility>
 
 namespace seppia::models::vision_host {
 
@@ -47,6 +50,80 @@ constexpr int area(int height, int width, int channels = 1) {
         throw std::invalid_argument("vision: invalid dimensions");
     }
     return dimension(product(product(height, width), channels));
+}
+
+struct TileGrid {
+    int rows = 0;
+    int cols = 0;
+    int tiles = 0;
+    int sequence_padded = 0;
+    int tiles_padded = 0;
+};
+
+constexpr TileGrid tile_grid(int height, int width, int tile, bool has_cls) {
+    (void)area(height, width, 3);
+    (void)dimension(tile);
+    TileGrid grid{};
+    grid.rows = 1 + (height - 1) / tile;
+    grid.cols = 1 + (width - 1) / tile;
+    grid.tiles = area(grid.rows, grid.cols);
+    const auto sequence = sum(product(grid.tiles, 4), has_cls ? 1 : 0);
+    grid.sequence_padded = dimension((sequence + 63) / 64 * 64);
+    grid.tiles_padded = dimension((static_cast<std::size_t>(grid.tiles) + 15) / 16 * 16);
+    return grid;
+}
+
+struct EncodeGrid {
+    int merged_h = 0;
+    int merged_w = 0;
+    int grid_h = 0;
+    int grid_w = 0;
+    int target_h = 0;
+    int target_w = 0;
+    int n_patches = 0;
+    int merged_tokens = 0;
+    int total_tokens = 0;
+};
+
+constexpr EncodeGrid encode_grid(const image::GridSpec& spec, int height, int width, int merge,
+                                 int patch) {
+    (void)area(height, width, 3);
+    const auto gd = spec.dims(height, width);
+    EncodeGrid p{};
+    p.merged_h = gd.rows;
+    p.merged_w = gd.cols;
+    p.grid_h = area(gd.rows, merge);
+    p.grid_w = area(gd.cols, merge);
+    p.target_h = area(p.grid_h, patch);
+    p.target_w = area(p.grid_w, patch);
+    (void)area(p.target_h, p.target_w, 3);
+    p.n_patches = area(p.grid_h, p.grid_w);
+    p.merged_tokens = area(gd.rows, gd.cols);
+    p.total_tokens = gd.tokens;
+    return p;
+}
+
+struct ImageMemory {
+    std::size_t output_bytes = 0;
+    std::size_t temporary_bytes = 0;
+    std::size_t scratch_growth_bytes = 0;
+    std::size_t stage_growth_bytes = 0;
+};
+
+constexpr std::size_t growth(std::size_t needed, std::size_t capacity) {
+    return needed > capacity ? needed - capacity : 0;
+}
+
+template <class Buffer>
+Buffer take_workspace(Buffer& cached, std::size_t growth_bytes) {
+    if (growth_bytes == 0) return std::move(cached);
+    const auto needed = sum(cached.bytes(), growth_bytes);
+    cached.reset();
+    return Buffer(needed);
+}
+
+constexpr std::size_t embedding_bytes(int rows, int hidden) {
+    return product(area(rows, hidden), sizeof(uint16_t));
 }
 
 struct StagePlan {

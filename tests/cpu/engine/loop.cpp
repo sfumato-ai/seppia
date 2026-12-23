@@ -14,6 +14,7 @@
 #include <cstdint>
 #include <cstring>
 #include <future>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <stdexcept>
@@ -6802,7 +6803,8 @@ void test_spilled_prefill_ladder_cartesian_matrix() {
 }
 
 void test_wave_r2_kv_integrity_vision_shrink_and_tight_budget() {
-    {
+    constexpr std::size_t mib = std::size_t{1} << 20;
+    for (std::size_t available : {0u, 768u, 1023u, 1024u, 1025u}) {
         models::BatchSpec spec{};
         spec.branch_mode = models::BranchMode::any_page;
         spec.page_tokens = 16;
@@ -6827,7 +6829,8 @@ void test_wave_r2_kv_integrity_vision_shrink_and_tight_budget() {
 
         engine::LoopHostOps ops{};
         ops.query_vram_bytes = [&]() -> std::pair<std::size_t, std::size_t> {
-            return {std::size_t{768} << 20, std::size_t{24} << 30};
+            if (available == 0) return {0, 0};
+            return {available * mib, std::size_t{24} << 30};
         };
 
         engine::LoopConfig cfg{};
@@ -6850,7 +6853,14 @@ void test_wave_r2_kv_integrity_vision_shrink_and_tight_budget() {
         mp.images = mp_imgs;
         const GenerateStats ms = loop.generate(mp, 2, Sampling{}, {}, {});
         SEPPIA_TEST_EQ(ms.generated_tokens, 2);
-        SEPPIA_TEST_CHECK(mapped_at_vision_prefill > 0 && mapped_at_vision_prefill < grown_pages);
+        const int reclaimed = available && available < 1024
+                                  ? static_cast<int>((1024 - available + 63) / 64)
+                                  : 0;
+        SEPPIA_TEST_EQ(mapped_at_vision_prefill, grown_pages - reclaimed);
+        auto invalid = mp_imgs;
+        invalid[0].token_pos = std::numeric_limits<int>::max();
+        mp.images = invalid;
+        SEPPIA_TEST_THROWS((void)loop.generate(mp, 2, Sampling{}, {}, {}), std::invalid_argument);
         loop.kv_pool().verify_invariants();
     }
 

@@ -3977,6 +3977,7 @@ PrefillResult Qwen4Runtime::prefill(const PrefillRequest& req, draft::Drafter* d
         VisionVramGuard vis_guard;
         if (!active_imgs.empty() && vision_ != nullptr) {
             VisionVramReclaimContext vis_ctx{};
+            vis_ctx.required_floor = cfg_.required_vram_floor();
             vis_ctx.stream = stream_.get();
             vis_ctx.reservoir = &state_->kv_reservoir;
             vis_ctx.spill_moe = weights_->spill_moe.get();

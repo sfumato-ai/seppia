@@ -25,6 +25,7 @@ std::optional<std::size_t> query_free_vram(const VisionVramReclaimContext& ctx) 
         (void)cudaGetLastError();
         return std::nullopt;
     }
+    if (total_bytes == 0 || free_bytes > total_bytes) return std::nullopt;
     return free_bytes;
 }
 
@@ -73,7 +74,6 @@ VisionVramGuard VisionVramGuard::acquire(const VisionVramReclaimContext& ctx,
     bool spill_borrowed = false;
     for (;;) {
         const auto free_now = query_free_vram(ctx);
-        if (!free_now.has_value()) return guard;
         const std::size_t reservoir_bytes =
             (!reservoir_cleared && ctx.reservoir != nullptr) ? ctx.reservoir->cached_bytes() : 0;
         const bool can_release_scratch =
@@ -82,8 +82,8 @@ VisionVramGuard VisionVramGuard::acquire(const VisionVramReclaimContext& ctx,
             !spill_borrowed && ctx.spill_moe != nullptr && !ctx.spill_moe->is_fallback_vmm();
         const std::size_t prev_lent = can_borrow_spill ? ctx.spill_moe->lent_bytes() : 0;
         const VisionVramStep step = next_vision_vram_step(
-            *free_now, need_bytes, reservoir_bytes, can_release_scratch, can_borrow_spill,
-            prev_lent);
+            free_now, need_bytes, reservoir_bytes, can_release_scratch, can_borrow_spill,
+            prev_lent, ctx.required_floor);
         switch (step.action) {
             case VisionReclaimAction::none:
                 return guard;
@@ -105,9 +105,6 @@ VisionVramGuard VisionVramGuard::acquire(const VisionVramReclaimContext& ctx,
                 }
                 const std::size_t actual_lent =
                     ctx.spill_moe->set_kv_lend_bytes(step.target_spill_lent_bytes, ctx.stream);
-                if (ctx.reservoir != nullptr && ctx.reservoir->cached_bytes() > 0) {
-                    ctx.reservoir->clear();
-                }
                 if (actual_lent > prev_lent) {
                     guard.spill_moe_ = ctx.spill_moe;
                     guard.stream_ = ctx.stream;
@@ -115,7 +112,11 @@ VisionVramGuard VisionVramGuard::acquire(const VisionVramReclaimContext& ctx,
                     guard.lent_bytes_ = actual_lent;
                     guard.armed_ = true;
                 }
-                return guard;
+                if (ctx.reservoir != nullptr && ctx.reservoir->cached_bytes() > 0) {
+                    ctx.reservoir->clear();
+                }
+                if (!ctx.required_floor) return guard;
+                break;
             }
         }
     }

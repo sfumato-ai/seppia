@@ -2998,6 +2998,26 @@ void test_drafter_candidate_boundaries() {
     SEPPIA_TEST_THROWS((void)plan(opts), std::exception);
 }
 
+void test_runtime_vram_floor() {
+    for (std::size_t budget : {0u, 1024u}) {
+        for (std::size_t reserve : {0u, 256u}) {
+            MemoryPlanResult selected{};
+            selected.resolved.options.vram_budget_bytes = budget;
+            selected.resolved.options.vram_reserve_bytes = reserve;
+            if (budget || reserve) {
+                SEPPIA_TEST_THROWS((void)build_runtime_config(selected, false), std::invalid_argument);
+            }
+            for (std::size_t floor : {0u, 1u, 256u, 2048u}) {
+                selected.plan.cards = {{.vram_floor_bytes = floor}};
+                const auto cfg = build_runtime_config(selected, false);
+                SEPPIA_TEST_EQ(cfg.vram_floor_bytes, floor);
+                SEPPIA_TEST_EQ(cfg.required_vram_floor().has_value(), budget > 0 || reserve > 0);
+                if (budget || reserve) SEPPIA_TEST_EQ(cfg.required_vram_floor().value(), floor);
+            }
+        }
+    }
+}
+
 void test_build_runtime_config_ple_io_propagation() {
     const gpu::Facts f4090 = make_4090_facts();
     Options opt{};
@@ -3058,6 +3078,7 @@ int main() {
         test_planned_drafter_runtime_contract();
         test_embedded_drafter_discovery();
         test_drafter_candidate_boundaries();
+        test_runtime_vram_floor();
         test_build_runtime_config_ple_io_propagation();
     });
 }

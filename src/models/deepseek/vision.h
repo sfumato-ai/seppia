@@ -48,6 +48,7 @@ class VisionEncoder {
     VisionEncoder(const VisionEncoder&) = delete;
     VisionEncoder& operator=(const VisionEncoder&) = delete;
 
+    vision_host::ImageMemory measure_image(int height_px, int width_px) const;
     cuda::DeviceBuffer encode(const uint8_t* rgb, int height_px, int width_px);
 
     bool loaded() const noexcept { return has_weights_; }

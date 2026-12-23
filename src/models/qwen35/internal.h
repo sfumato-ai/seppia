@@ -503,7 +503,7 @@ class Qwen35Runtime final : public ModelRuntime {
         return image::GridSpec{.tile_px = vision_kernels::k_tile_px};
     }
     std::size_t vision_encode_scratch_bytes(
-        std::span<const PromptImage> images) const noexcept override;
+        std::span<const PromptImage> images) const override;
     bool has_drafter() const noexcept override { return drafter_ != nullptr; }
     bool has_native_mtp() const noexcept override;
     bool has_width(int m) const noexcept override { return m >= 1 && m <= k_max_decode_m; }

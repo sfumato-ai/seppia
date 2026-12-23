@@ -26,6 +26,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace seppia::models::muse_glimmer {
@@ -380,17 +381,17 @@ VisionEncoder::VisionEncoder(const std::filesystem::path& path, const VisionConf
     }
 }
 
-void VisionEncoder::run_forward(nn::Ctx& c, std::span<const float> rgb_norm_host, int grid_h,
-                                int grid_w, __nv_bfloat16* out_dev,
+void VisionEncoder::run_forward(nn::Ctx& c, std::span<const float> rgb_norm_host,
+                                const vision_host::EncodeGrid& p, __nv_bfloat16* out_dev,
                                 const vision_host::StageBuffer& stage) {
     auto outer = c.scope();
-    const int n_patches = grid_h * grid_w;
+    const int n_patches = p.n_patches;
+    const int grid_h = p.grid_h;
+    const int grid_w = p.grid_w;
     const int d = cfg_.hidden;
     const int inter = cfg_.inter_size;
     const int patch_in = 3 * cfg_.patch_size * cfg_.patch_size;
-    const int merged_h = grid_h / cfg_.merge_size;
-    const int merged_w = grid_w / cfg_.merge_size;
-    const int merged_tokens = merged_h * merged_w;
+    const int merged_tokens = p.merged_tokens;
     const int merge_in = cfg_.merge_size * cfg_.merge_size * d;
     const int adapter_d = cfg_.adapter_dim;
 
@@ -411,8 +412,8 @@ void VisionEncoder::run_forward(nn::Ctx& c, std::span<const float> rgb_norm_host
 
     {
         auto pro_sc = c.scope();
-        const int target_h = grid_h * cfg_.patch_size;
-        const int target_w = grid_w * cfg_.patch_size;
+        const int target_h = p.target_h;
+        const int target_w = p.target_w;
         auto rgb_dev = c.alloc<float>(target_h * target_w, 3);
         auto patches = c.alloc<__nv_bfloat16>(n_patches, patch_in);
         auto proj_out = c.alloc<__nv_bfloat16>(n_patches, d);
@@ -564,51 +565,40 @@ void VisionEncoder::run_forward(nn::Ctx& c, std::span<const float> rgb_norm_host
     }
 }
 
+vision_host::ImageMemory VisionEncoder::measure_image(int height_px, int width_px) {
+    const auto grid = vision_host::encode_grid(vision_grid_spec(cfg_), height_px, width_px,
+                                               cfg_.merge_size, cfg_.patch_size);
+    return measure_grid(grid);
+}
+
+vision_host::ImageMemory VisionEncoder::measure_grid(const vision_host::EncodeGrid& grid) {
+    const auto output = vision_host::embedding_bytes(grid.merged_tokens, llm_hidden_);
+    nn::Ctx m = nn::Ctx::measure();
+    run_forward(m, {}, grid, nullptr, {});
+    const auto stage = storage_.is_resident() ? 0u : layout_.stage().total_bytes;
+    return {output, 0, vision_host::growth(m.total_bytes(), scratch_buf_.bytes()),
+            vision_host::growth(stage, stage_buf_.bytes())};
+}
+
 EncodedVisionImage VisionEncoder::encode(const uint8_t* rgb, int height_px, int width_px) {
-    SEPPIA_CHECK(rgb != nullptr && height_px > 0 && width_px > 0,
-                 "muse_glimmer::VisionEncoder::encode: invalid image dimensions");
-    const image::GridSpec gs = vision_grid_spec(cfg_);
-    const image::GridDims gd = gs.dims(height_px, width_px);
-    const int merged_h = gd.rows;
-    const int merged_w = gd.cols;
-    const int grid_h = merged_h * cfg_.merge_size;
-    const int grid_w = merged_w * cfg_.merge_size;
-    const int target_h = grid_h * cfg_.patch_size;
-    const int target_w = grid_w * cfg_.patch_size;
-    const int merged_tokens = merged_h * merged_w;
-
-    const std::vector<float> rgb_norm =
-        resize_lanczos3_norm(rgb, height_px, width_px, target_h, target_w);
-
-    const vision_host::StagePlan stage_plan = layout_.stage();
-    if (!storage_.is_resident() && stage_buf_.bytes() < stage_plan.total_bytes) {
-        stage_buf_ = cuda::DeviceBuffer(stage_plan.total_bytes);
-    }
+    SEPPIA_CHECK(rgb != nullptr, "muse_glimmer::VisionEncoder::encode: null image");
+    const auto grid = vision_host::encode_grid(vision_grid_spec(cfg_), height_px, width_px,
+                                               cfg_.merge_size, cfg_.patch_size);
+    const auto memory = measure_grid(grid);
+    const auto rgb_norm = resize_lanczos3_norm(rgb, height_px, width_px, grid.target_h, grid.target_w);
+    auto stage_buffer = vision_host::take_workspace(stage_buf_, memory.stage_growth_bytes);
+    auto scratch = vision_host::take_workspace(scratch_buf_, memory.scratch_growth_bytes);
     const vision_host::StageBuffer stage{
-        storage_.is_resident() ? nullptr : static_cast<std::byte*>(stage_buf_.data()),
-        stage_plan.slot_stride_bytes,
-        stage_buf_.bytes(),
+        static_cast<std::byte*>(stage_buffer.data()), layout_.stage().slot_stride_bytes,
+        stage_buffer.bytes(),
     };
-
-    nn::Ctx mc = nn::Ctx::measure();
-    run_forward(mc, rgb_norm, grid_h, grid_w, nullptr, stage);
-    const std::size_t need_scratch = math::align_up(mc.peak_bytes, vision_host::k_align_bytes);
-    if (need_scratch > scratch_buf_.bytes()) {
-        scratch_buf_ = cuda::DeviceBuffer(need_scratch);
-    }
-
-    EncodedVisionImage out{};
-    out.merged_h = merged_h;
-    out.merged_w = merged_w;
-    out.total_tokens = merged_tokens;
-    out.embeddings = cuda::DeviceBuffer(static_cast<std::size_t>(merged_tokens) *
-                                        static_cast<std::size_t>(llm_hidden_) * sizeof(uint16_t));
-
-    nn::Ctx c = nn::Ctx::over(scratch_buf_.data(), scratch_buf_.bytes(), stream_);
-    run_forward(c, rgb_norm, grid_h, grid_w, static_cast<__nv_bfloat16*>(out.embeddings.data()),
-                stage);
+    cuda::DeviceBuffer out(memory.output_bytes);
+    nn::Ctx c = nn::Ctx::over(scratch.data(), scratch.bytes(), stream_);
+    run_forward(c, rgb_norm, grid, static_cast<__nv_bfloat16*>(out.data()), stage);
     cuda::sync_setup(stream_);
-    return out;
+    stage_buf_ = std::move(stage_buffer);
+    scratch_buf_ = std::move(scratch);
+    return {std::move(out), grid.merged_h, grid.merged_w, grid.total_tokens};
 }
 
 }  // namespace seppia::models::muse_glimmer

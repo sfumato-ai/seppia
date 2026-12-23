@@ -1126,6 +1126,7 @@ PrefillResult Runtime::prefill(const PrefillRequest& req, draft::Drafter* drafte
         SEPPIA_CHECK(vision_ != nullptr,
                      "muse_glimmer::prefill: image supplied but vision encoder is not loaded");
         VisionVramReclaimContext vis_ctx{};
+        vis_ctx.required_floor = cfg_.required_vram_floor();
         vis_ctx.stream = s;
         vis_ctx.reservoir = &state_->kv_reservoir;
         vis_ctx.release_prefill_scratch = [&]() {

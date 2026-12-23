@@ -397,7 +397,7 @@ class Runtime final : public ModelRuntime {
     }
     image::GridSpec vision_grid() const noexcept override;
     std::size_t vision_encode_scratch_bytes(
-        std::span<const PromptImage> images) const noexcept override;
+        std::span<const PromptImage> images) const override;
     bool has_drafter() const noexcept override { return drafter_ != nullptr; }
     bool has_width(int m) const noexcept override { return m >= 1 && m <= k_max_decode_m; }
     std::span<const int> verify_widths() const noexcept override { return verify_widths_; }

@@ -1075,6 +1075,8 @@ if(SEPPIA_BUILD_TESTS)
                   seppia_model_deepseek_host seppia_model_inkling2_host seppia_text nlohmann_json::nlohmann_json)
   target_sources(test_gpu_admission_regressions PRIVATE "${PROJECT_SOURCE_DIR}/src/cli/args.cpp"
                  "${PROJECT_SOURCE_DIR}/src/cli/plan_core.cpp")
+  seppia_add_test(cpu models_vision_request tests/cpu/models/vision_request.cpp
+                  seppia_models_common_host seppia_models_registry_host seppia_gpu_host)
   seppia_add_test(cpu models_vision_admission tests/cpu/models/vision_admission.cpp
                   seppia_gpu_host seppia_engine_host seppia_models_common_host seppia_models_registry_host
                   seppia_model_qwen4_host seppia_model_qwen35_host seppia_model_nemochonk_host

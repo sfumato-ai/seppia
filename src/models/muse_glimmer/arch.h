@@ -71,7 +71,6 @@ inline constexpr int k_vision_pos_emb_size = 32;
 inline constexpr int k_vision_max_tokens = 4096;
 inline constexpr float k_vision_rope_theta = 10000.0f;
 inline constexpr float k_vision_norm_eps = 1e-5f;
-inline constexpr std::size_t k_vision_dynamic_peak_bytes = std::size_t{294} << 20;
 
 inline constexpr bool k_final_norm_is_centered = false;
 inline constexpr int k_default_checkpoint_slots = 16;

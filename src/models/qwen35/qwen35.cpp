@@ -506,6 +506,7 @@ PrefillResult Qwen35Runtime::prefill(const PrefillRequest& req, draft::Drafter* 
         VisionVramGuard vis_guard;
         if (!active_imgs.empty() && vision_ != nullptr) {
             VisionVramReclaimContext vis_ctx{};
+            vis_ctx.required_floor = cfg_.required_vram_floor();
             vis_ctx.stream = stream;
             vis_ctx.reservoir = &state_->vmm_reservoir;
             vis_ctx.spill_moe = weights_->spill_moe.get();

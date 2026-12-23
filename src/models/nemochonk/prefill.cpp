@@ -131,6 +131,7 @@ PrefillResult NemochonkRuntime::prefill(const PrefillRequest& req, draft::Drafte
                      "nemochonk::prefill: image supplied but vision encoder is not loaded");
         const std::size_t vis_need = vision_encode_scratch_bytes(req.images);
         VisionVramReclaimContext vis_ctx{};
+        vis_ctx.required_floor = cfg_.required_vram_floor();
         vis_ctx.stream = s;
         vis_ctx.reservoir = &state_->kv_reservoir;
         vis_ctx.spill_moe = weights_->spill_moe.get();

@@ -1,9 +1,9 @@
 #pragma once
 
 #include "image/image.h"
+#include "models/common/vision/layout.h"
 #include "seppia/engine.h"
 #include "seppia/types.h"
-#include "seppia/vram.h"
 
 #include <algorithm>
 #include <cstddef>
@@ -11,6 +11,7 @@
 #include <functional>
 #include <optional>
 #include <span>
+#include <stdexcept>
 #include <type_traits>
 #include <vector>
 
@@ -35,18 +36,25 @@ struct VisionVramStep {
     std::size_t target_spill_lent_bytes = 0;
 };
 
-constexpr VisionVramStep next_vision_vram_step(std::size_t free_vram_bytes, std::size_t need_bytes,
-                                               std::size_t reservoir_bytes,
-                                               bool can_release_scratch, bool can_borrow_spill,
-                                               std::size_t prev_spill_lent_bytes) noexcept {
-    if (need_bytes == 0 || free_vram_bytes >= need_bytes) return {};
-    const std::size_t deficit = need_bytes - free_vram_bytes;
+constexpr VisionVramStep next_vision_vram_step(
+    std::optional<std::size_t> free_vram_bytes, std::size_t need_bytes,
+    std::size_t reservoir_bytes, bool can_release_scratch, bool can_borrow_spill,
+    std::size_t prev_spill_lent_bytes, std::optional<std::size_t> required_floor = std::nullopt) {
+    if (need_bytes == 0) return {};
+    if (!free_vram_bytes) {
+        if (required_floor) throw std::runtime_error("vision: cannot verify configured VRAM limit");
+        return {};
+    }
+    const auto required = vision_host::sum(need_bytes, required_floor.value_or(0));
+    if (*free_vram_bytes >= required) return {};
+    const std::size_t deficit = required - *free_vram_bytes;
     if (reservoir_bytes > 0) return {VisionReclaimAction::clear_reservoir, deficit, 0};
     if (can_release_scratch) return {VisionReclaimAction::release_scratch, deficit, 0};
     if (can_borrow_spill) {
         return {VisionReclaimAction::borrow_spill, deficit,
-                vram::sat_add(prev_spill_lent_bytes, deficit)};
+                vision_host::sum(prev_spill_lent_bytes, deficit)};
     }
+    if (required_floor) throw std::runtime_error("vision: image exceeds configured VRAM limit");
     return {VisionReclaimAction::none, deficit, 0};
 }
 
@@ -55,7 +63,8 @@ inline std::vector<PromptImage> filter_active_prompt_images(std::span<const Prom
                                                             int start_pos, int end_pos) {
     std::vector<PromptImage> out;
     for (const PromptImage& img : images) {
-        const int n_tokens = grid.tokens(img.height_px, img.width_px);
+        (void)vision_host::area(img.height_px, img.width_px, 3);
+        const int64_t n_tokens = grid.tokens(img.height_px, img.width_px);
         if (img.token_pos + n_tokens > start_pos && img.token_pos < end_pos) {
             out.push_back(img);
         }
@@ -63,33 +72,27 @@ inline std::vector<PromptImage> filter_active_prompt_images(std::span<const Prom
     return out;
 }
 
-template <class MeasureFn>
-std::size_t estimate_vision_encode_scratch_bytes(std::span<const PromptImage> images,
-                                                 int hidden_dim, const image::GridSpec& grid,
-                                                 MeasureFn&& measure_work_bytes) noexcept {
-    if (images.empty() || hidden_dim <= 0) return 0;
-    std::size_t out_bytes = 0;
-    std::size_t max_work_bytes = 0;
+template <class Encoder>
+std::size_t measure_vision_request(std::span<const PromptImage> images, Encoder* encoder) {
+    if (encoder == nullptr) return 0;
+    std::size_t outputs = 0;
+    std::size_t scratch = 0;
+    std::size_t stage = 0;
+    std::size_t peak = 0;
     for (const PromptImage& img : images) {
-        if (img.height_px <= 0 || img.width_px <= 0) continue;
-        const int toks = grid.tokens(img.height_px, img.width_px);
-        out_bytes = vram::sat_add(out_bytes, static_cast<std::size_t>(std::max(0, toks)) *
-                                                 static_cast<std::size_t>(hidden_dim) *
-                                                 sizeof(uint16_t));
-        try {
-            max_work_bytes = std::max(
-                max_work_bytes,
-                static_cast<std::size_t>(measure_work_bytes(img.height_px, img.width_px)));
-        } catch (...) {
-            max_work_bytes = std::max(max_work_bytes, std::size_t{256} << 20);
-        }
+        const auto m = encoder->measure_image(img.height_px, img.width_px);
+        outputs = vision_host::sum(outputs, m.output_bytes);
+        scratch = std::max(scratch, m.scratch_growth_bytes);
+        stage = std::max(stage, m.stage_growth_bytes);
+        const auto retained = vision_host::sum(outputs, vision_host::sum(scratch, stage));
+        peak = std::max(peak, vision_host::sum(retained, m.temporary_bytes));
     }
-    constexpr std::size_t k_margin_bytes = std::size_t{32} << 20;
-    return vram::sat_add(vram::sat_add(out_bytes, max_work_bytes), k_margin_bytes);
+    return peak;
 }
 
 struct VisionVramReclaimContext {
     Stream stream = nullptr;
+    std::optional<std::size_t> required_floor;
     cuda::VmmReservoir* reservoir = nullptr;
     SpillMoe* spill_moe = nullptr;
     int* pending_spill_settle_rows = nullptr;

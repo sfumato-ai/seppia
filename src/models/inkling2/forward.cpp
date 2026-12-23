@@ -7,6 +7,7 @@
 #include "core/perf.h"
 #include "kernels/attn/gqa_qsa.h"
 #include "kernels/head/topk_lm_head.h"
+#include "models/common/vision_vram.h"
 #include "models/inkling2/kernels/vision/vision.h"
 #include "nn/attn.h"
 #include "nn/head.h"
@@ -1533,6 +1534,14 @@ void Inkling2Runtime::prefill_embed_chunk(nn::Ctx& c, int t_len, const ResidualB
     if (!chunk_imgs.empty()) {
         if (vision_ == nullptr) {
             throw std::runtime_error("inkling2: prompt contains images but vision is disabled");
+        }
+        if (cfg_.has_user_vram_limit) {
+            std::vector<PromptImage> active;
+            active.reserve(chunk_imgs.size());
+            for (const auto& ci : chunk_imgs) active.push_back(*ci.img);
+            VisionVramReclaimContext ctx{};
+            ctx.required_floor = cfg_.required_vram_floor();
+            (void)VisionVramGuard::acquire(ctx, vision_encode_scratch_bytes(active));
         }
         encoded_imgs.reserve(chunk_imgs.size());
         for (const ChunkImageSpan& ci : chunk_imgs) {

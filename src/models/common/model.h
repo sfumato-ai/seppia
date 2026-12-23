@@ -23,6 +23,7 @@
 #include <optional>
 #include <random>
 #include <span>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <type_traits>
@@ -88,6 +89,7 @@ struct RuntimeConfig {
     weights::Policy policy{};
     gpu::MemoryPlan memory_plan{};
     std::size_t vram_floor_bytes = 0;
+    bool has_user_vram_limit = false;
     int max_ctx_tokens = 65536;
     int cap_ctx_tokens = 65536;
     bool use_cuda_graphs = true;
@@ -97,6 +99,11 @@ struct RuntimeConfig {
     bool enable_spec = false;
     std::vector<std::filesystem::path> extra_weights;
     bool verify_pack = false;
+
+    std::optional<std::size_t> required_vram_floor() const noexcept {
+        if (has_user_vram_limit) return vram_floor_bytes;
+        return std::nullopt;
+    }
 };
 
 struct PrefillRequest {
@@ -210,9 +217,9 @@ class ModelRuntime {
     virtual bool supports_sliced_vision() const noexcept { return false; }
     virtual int vision_tile_px() const noexcept { return vision_grid().tile_px; }
     virtual std::size_t vision_encode_scratch_bytes(
-        std::span<const PromptImage> images) const noexcept {
+        std::span<const PromptImage> images) const {
         if (images.empty() || !has_vision()) return 0;
-        return std::size_t{256} << 20;
+        throw std::logic_error("vision: missing image memory layout provider");
     }
     virtual tier::RecurrentStateDtype recurrent_state_dtype() const noexcept {
         return tier::RecurrentStateDtype::fp32;

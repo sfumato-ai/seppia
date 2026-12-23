@@ -1057,12 +1057,8 @@ void Qwen4Runtime::unpack_slot_metadata(SlotRef state_slot, std::span<const int3
 }
 
 std::size_t Qwen4Runtime::vision_encode_scratch_bytes(
-    std::span<const PromptImage> images) const noexcept {
-    if (images.empty() || vision_ == nullptr) return 0;
-    return estimate_vision_encode_scratch_bytes(
-        images, model_.hidden, vision_grid(), [&](int h, int w) {
-            return vision_->measure_encode_scratch_bytes(h, w);
-        });
+    std::span<const PromptImage> images) const {
+    return measure_vision_request(images, vision_.get());
 }
 
 }  // namespace seppia::models::qwen4

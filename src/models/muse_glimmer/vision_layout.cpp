@@ -140,7 +140,8 @@ bool can_fuse_qkv(const ResolvedLinear& q, const ResolvedLinear& k,
 VisionWeightPlan plan_vision_weights(const checkpoint::Bundle& bundle, const VisionConfig& cfg,
                                      int llm_hidden) {
     if (cfg.num_layers <= 0 || cfg.hidden <= 0 || cfg.inter_size <= 0 ||
-        cfg.adapter_dim <= 0 || llm_hidden <= 0 || cfg.hidden > std::numeric_limits<int>::max() / 3) {
+        cfg.adapter_dim <= 0 || llm_hidden <= 0 || cfg.hidden > std::numeric_limits<int>::max() / 3 ||
+        cfg.merge_size != 2 || cfg.max_tokens <= 0) {
         throw std::invalid_argument("muse_glimmer: invalid vision geometry");
     }
     VisionWeightPlan out{};
@@ -149,6 +150,7 @@ VisionWeightPlan plan_vision_weights(const checkpoint::Bundle& bundle, const Vis
     const int patch_in = vision_host::area(cfg.patch_size, cfg.patch_size, 3);
     const int pos_entries = vision_host::area(cfg.pos_emb_size, cfg.pos_emb_size);
     const int merge_in = vision_host::area(cfg.merge_size, cfg.merge_size, d);
+    (void)vision_host::area(patch_in, cfg.merge_size, cfg.merge_size);
     const int adapter_d = cfg.adapter_dim;
 
     Bump pro_b;

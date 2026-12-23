@@ -1,4 +1,5 @@
 #include "models/deepseek/deepseek.h"
+#include "models/common/vision_vram.h"
 
 #include "core/check.h"
 #include "core/cuda_check.h"
@@ -1069,6 +1070,11 @@ PrefillResult DeepSeekRuntime::prefill_layer_major(
     return res;
 }
 
+std::size_t DeepSeekRuntime::vision_encode_scratch_bytes(
+    std::span<const PromptImage> images) const {
+    return measure_vision_request(images, vision_.get());
+}
+
 PrefillResult DeepSeekRuntime::prefill(const PrefillRequest& req, draft::Drafter* drafter) {
     ensure_state();
     PrefillResult res{};
@@ -1081,12 +1087,14 @@ PrefillResult DeepSeekRuntime::prefill(const PrefillRequest& req, draft::Drafter
     std::vector<EncodedImageSlice> img_embs;
     if (!req.images.empty()) {
         SEPPIA_CHECK(has_vision(), "deepseek::prefill: prompt contains images but vision is disabled");
-        img_embs.reserve(req.images.size());
-        for (const auto& img : req.images) {
-            const int est_rows = k_vision_grid.tokens(img.height_px, img.width_px);
-            if (img.token_pos + est_rows <= req.start_pos || img.token_pos >= full_end) {
-                continue;
-            }
+        const auto active = filter_active_prompt_images(req.images, vision_grid(), req.start_pos, full_end);
+        if (cfg_.has_user_vram_limit) {
+            VisionVramReclaimContext ctx{};
+            ctx.required_floor = cfg_.required_vram_floor();
+            (void)VisionVramGuard::acquire(ctx, vision_encode_scratch_bytes(active));
+        }
+        img_embs.reserve(active.size());
+        for (const auto& img : active) {
             cuda::DeviceBuffer enc =
                 vision_->encode(img.rgb->data(), img.height_px, img.width_px);
             const int img_rows =

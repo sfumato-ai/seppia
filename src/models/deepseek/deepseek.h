@@ -47,7 +47,9 @@ class DeepSeekRuntime final : public ModelRuntime {
     kv::Format kv_format() const noexcept override { return kv_format_; }
     std::size_t kv_bytes_for(int ctx_tokens) const noexcept override;
     bool has_vision() const noexcept override { return vision_ != nullptr && vision_->loaded(); }
-    image::GridSpec vision_grid() const noexcept override { return k_vision_grid; }
+    image::GridSpec vision_grid() const noexcept override { return schedule_.vision.grid; }
+    std::size_t vision_encode_scratch_bytes(
+        std::span<const PromptImage> images) const override;
     bool has_drafter() const noexcept override { return bound_drafter_ != nullptr; }
     bool has_native_mtp() const noexcept override {
         return cfg_.model.has_mtp && weights_ != nullptr && weights_->has_dspark_weights;

@@ -32,16 +32,16 @@ class VisionEncoder {
                   bool allow_resident = false,
                   std::optional<vision_host::Layout> grant = std::nullopt);
 
+    vision_host::ImageMemory measure_image(int height_px, int width_px) const;
     EncodedVisionImage encode(const uint8_t* rgb, int height_px, int width_px);
-
-    std::size_t measure_encode_scratch_bytes(int height_px, int width_px) const;
 
     bool is_resident() const noexcept { return storage_.is_resident(); }
     const VisionConfig& config() const noexcept { return cfg_; }
     std::size_t host_bytes() const noexcept { return storage_.is_resident() ? 0 : layout_.total_bytes; }
 
   private:
-    void run_encode_pass(nn::Ctx& c, int height_px, int width_px, const float* resized_rgb,
+    vision_host::ImageMemory measure_grid(const vision_host::EncodeGrid& grid) const;
+    void run_encode_pass(nn::Ctx& c, const vision_host::EncodeGrid& grid, const float* resized_rgb,
                          std::size_t resized_elems, void* out_dev,
                          vision_host::LayerStreamer* streamer) const;
     VisionConfig cfg_{};

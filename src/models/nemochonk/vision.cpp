@@ -20,6 +20,7 @@
 #include <cstring>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace seppia::models::nemochonk {
@@ -150,40 +151,11 @@ namespace {
 
 constexpr int k_vision_mlp_chunk_patches = 2048;
 
-struct VisionEncodePlan {
-    int merged_h = 0;
-    int merged_w = 0;
-    int grid_h = 0;
-    int grid_w = 0;
-    int target_h = 0;
-    int target_w = 0;
-    int n_patches = 0;
-    int merged_tokens = 0;
-    int total_tokens = 0;
-};
-
-VisionEncodePlan make_encode_plan(const VisionConfig& cfg, int height_px, int width_px) {
-    const image::GridSpec gs = vision_grid_spec(cfg);
-    const image::GridDims gd = gs.dims(height_px, width_px);
-    VisionEncodePlan p{};
-    p.merged_h = gd.rows;
-    p.merged_w = gd.cols;
-    p.grid_h = p.merged_h * cfg.spatial_merge;
-    p.grid_w = p.merged_w * cfg.spatial_merge;
-    p.target_h = p.grid_h * cfg.patch_size;
-    p.target_w = p.grid_w * cfg.patch_size;
-    p.n_patches = p.grid_h * p.grid_w;
-    p.merged_tokens = p.merged_h * p.merged_w;
-    p.total_tokens = gd.tokens;
-    return p;
-}
-
 }  // namespace
 
-void VisionEncoder::run_encode_pass(nn::Ctx& c, int height_px, int width_px,
+void VisionEncoder::run_encode_pass(nn::Ctx& c, const vision_host::EncodeGrid& p,
                                     const float* resized_rgb, std::size_t resized_elems,
                                     void* out_dev, vision_host::LayerStreamer* streamer) const {
-    const VisionEncodePlan p = make_encode_plan(cfg_, height_px, width_px);
     const int d = cfg_.hidden;
     const int inter = cfg_.ffn_hidden;
     const int merge_in = cfg_.spatial_merge * cfg_.spatial_merge * d;
@@ -239,9 +211,9 @@ void VisionEncoder::run_encode_pass(nn::Ctx& c, int height_px, int width_px,
             nn::Tensor<__nv_bfloat16> k_pad{};
             nn::Tensor<__nv_bfloat16> v_pad{};
             if (use_fa) {
-                q_pad = c.alloc<__nv_bfloat16>(cfg_.heads * seq_padded, cfg_.head_dim);
-                k_pad = c.alloc<__nv_bfloat16>(cfg_.heads * seq_padded, cfg_.head_dim);
-                v_pad = c.alloc<__nv_bfloat16>(cfg_.heads * seq_padded, cfg_.head_dim);
+                q_pad = c.alloc<__nv_bfloat16>(vision_host::area(cfg_.heads, seq_padded), cfg_.head_dim);
+                k_pad = c.alloc<__nv_bfloat16>(vision_host::area(cfg_.heads, seq_padded), cfg_.head_dim);
+                v_pad = c.alloc<__nv_bfloat16>(vision_host::area(cfg_.heads, seq_padded), cfg_.head_dim);
             }
             auto attn_out = c.alloc<__nv_bfloat16>(seq_padded, d);
             if (!c.is_measuring()) {
@@ -345,40 +317,33 @@ void VisionEncoder::run_encode_pass(nn::Ctx& c, int height_px, int width_px,
     }
 }
 
-std::size_t VisionEncoder::measure_encode_scratch_bytes(int height_px, int width_px) const {
-    SEPPIA_CHECK(height_px > 0 && width_px > 0,
-                 "nemochonk::VisionEncoder::measure_encode_scratch_bytes: invalid dimensions");
+vision_host::ImageMemory VisionEncoder::measure_image(int height_px, int width_px) const {
+    const auto grid = vision_host::encode_grid(vision_grid_spec(cfg_), height_px, width_px,
+                                               cfg_.spatial_merge, cfg_.patch_size);
+    return measure_grid(grid);
+}
+
+vision_host::ImageMemory VisionEncoder::measure_grid(const vision_host::EncodeGrid& grid) const {
+    const auto output = vision_host::embedding_bytes(grid.merged_tokens, llm_hidden_);
     nn::Ctx m = nn::Ctx::measure();
-    run_encode_pass(m, height_px, width_px, nullptr, 0, nullptr, nullptr);
-    return m.total_bytes();
+    run_encode_pass(m, grid, nullptr, 0, nullptr, nullptr);
+    return {output, m.total_bytes()};
 }
 
 EncodedVisionImage VisionEncoder::encode(const uint8_t* rgb, int height_px, int width_px) {
-    SEPPIA_CHECK(rgb != nullptr && height_px > 0 && width_px > 0,
-                 "nemochonk::VisionEncoder::encode: invalid image dimensions");
-    const VisionEncodePlan p = make_encode_plan(cfg_, height_px, width_px);
-
+    SEPPIA_CHECK(rgb != nullptr, "nemochonk::VisionEncoder::encode: null image");
+    const auto grid = vision_host::encode_grid(vision_grid_spec(cfg_), height_px, width_px,
+                                               cfg_.spatial_merge, cfg_.patch_size);
+    const auto memory = measure_grid(grid);
     const std::vector<float> resized = image::resize_bicubic_opencv(
-        std::span<const uint8_t>(rgb, static_cast<std::size_t>(height_px) *
-                                          static_cast<std::size_t>(width_px) * 3u),
-        height_px, width_px, p.target_h, p.target_w);
-
-    cuda::DeviceBuffer out_dev(static_cast<std::size_t>(p.merged_tokens) *
-                               static_cast<std::size_t>(llm_hidden_) * sizeof(uint16_t));
-
-    const std::size_t work_bytes = measure_encode_scratch_bytes(height_px, width_px);
-    cuda::DeviceBuffer work(work_bytes);
-    nn::Ctx c = nn::Ctx::over(work.data(), work.bytes(), static_cast<cudaStream_t>(stream_));
-    run_encode_pass(c, height_px, width_px, resized.data(), resized.size(), out_dev.data(),
-                    &streamer_);
+        std::span<const uint8_t>(rgb, static_cast<std::size_t>(height_px) * width_px * 3u),
+        height_px, width_px, grid.target_h, grid.target_w);
+    cuda::DeviceBuffer out(memory.output_bytes);
+    cuda::DeviceBuffer work(memory.temporary_bytes);
+    nn::Ctx c = nn::Ctx::over(work.data(), work.bytes(), stream_);
+    run_encode_pass(c, grid, resized.data(), resized.size(), out.data(), &streamer_);
     cuda::sync_setup(stream_);
-
-    return EncodedVisionImage{
-        .patch_embeddings = std::move(out_dev),
-        .merged_h = p.merged_h,
-        .merged_w = p.merged_w,
-        .total_tokens = p.total_tokens,
-    };
+    return {std::move(out), grid.merged_h, grid.merged_w, grid.total_tokens};
 }
 
 }  // namespace seppia::models::nemochonk

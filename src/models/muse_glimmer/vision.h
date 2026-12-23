@@ -53,6 +53,7 @@ class VisionEncoder {
     bool is_resident() const noexcept { return storage_.is_resident(); }
     std::size_t scratch_capacity_bytes() const noexcept { return scratch_buf_.bytes(); }
 
+    vision_host::ImageMemory measure_image(int height_px, int width_px);
     EncodedVisionImage encode(const uint8_t* rgb, int height_px, int width_px);
 
     void release_scratch() noexcept {
@@ -61,8 +62,10 @@ class VisionEncoder {
     }
 
   private:
-    void run_forward(nn::Ctx& c, std::span<const float> rgb_norm_host, int grid_h, int grid_w,
-                     __nv_bfloat16* out_dev, const vision_host::StageBuffer& stage);
+    vision_host::ImageMemory measure_grid(const vision_host::EncodeGrid& grid);
+    void run_forward(nn::Ctx& c, std::span<const float> rgb_norm_host,
+                     const vision_host::EncodeGrid& grid, __nv_bfloat16* out_dev,
+                     const vision_host::StageBuffer& stage);
 
     VisionConfig cfg_{};
     int llm_hidden_ = k_default_hidden;

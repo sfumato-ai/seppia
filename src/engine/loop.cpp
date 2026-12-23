@@ -349,8 +349,8 @@ void Loop::reclaim_kv_for_vision_scratch(std::span<const PromptImage> chunk_imgs
     const std::size_t vis_need = runtime_.vision_encode_scratch_bytes(chunk_imgs);
     if (vis_need == 0) return;
     const auto [free_vram, total_vram] = ops_.query_vram_bytes();
-    (void)total_vram;
-    const std::size_t need_free = vram::sat_add(cfg_.vram_floor_bytes, vis_need);
+    if (total_vram == 0 || free_vram > total_vram) return;
+    const std::size_t need_free = models::vision_host::sum(cfg_.vram_floor_bytes, vis_need);
     if (free_vram >= need_free) return;
 
     const std::size_t deficit = need_free - free_vram;
@@ -358,7 +358,7 @@ void Loop::reclaim_kv_for_vision_scratch(std::span<const PromptImage> chunk_imgs
     int reclaim_pages = elastic_pages;
     if (batch_spec_.kv_page_bytes > 0) {
         const std::size_t pages_needed =
-            (deficit + batch_spec_.kv_page_bytes - 1) / batch_spec_.kv_page_bytes;
+            1 + (deficit - 1) / batch_spec_.kv_page_bytes;
         reclaim_pages = static_cast<int>(
             std::min<std::size_t>(static_cast<std::size_t>(elastic_pages), pages_needed));
     }
@@ -1715,7 +1715,8 @@ void Loop::step_prefill(ActiveReq& ar) {
 
     std::vector<PromptImage> chunk_imgs;
     for (const PromptImage& img : ar.req->images) {
-        const int end_i = img.token_pos + vision_grid.tokens(img.height_px, img.width_px);
+        const auto end_i = static_cast<int64_t>(img.token_pos) +
+                           vision_grid.tokens(img.height_px, img.width_px);
         const bool include = allow_sliced_vision
                                  ? (img.token_pos < split.next_pos && end_i > ar.prefill_pos)
                                  : (img.token_pos >= ar.prefill_pos && end_i <= split.next_pos);

@@ -121,12 +121,8 @@ bool Inkling2Runtime::has_width(int m) const noexcept {
 }
 
 std::size_t Inkling2Runtime::vision_encode_scratch_bytes(
-    std::span<const PromptImage> images) const noexcept {
-    if (images.empty() || vision_ == nullptr) return 0;
-    return estimate_vision_encode_scratch_bytes(
-        images, k_hidden, vision_grid(), [&](int h, int w) {
-            return vision_->measure_encode_scratch_bytes(h, w);
-        });
+    std::span<const PromptImage> images) const {
+    return measure_vision_request(images, vision_.get());
 }
 
 draft::SharedWeights Inkling2Runtime::shared_drafter_weights() const noexcept {

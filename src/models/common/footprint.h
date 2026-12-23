@@ -172,7 +172,7 @@ inline constexpr std::array<std::string_view, 6> k_default_head_stems = {
     "language_model.output",
     "language_model.lm_head",
 };
-inline constexpr std::array<std::string_view, 14> k_default_vision_prefixes = {
+inline constexpr std::array<std::string_view, 15> k_default_vision_prefixes = {
     "model.visual.",
     "visual.",
     "model.vision_tower.",
@@ -186,7 +186,8 @@ inline constexpr std::array<std::string_view, 14> k_default_vision_prefixes = {
     "pre_mm_projector_norm.",
     "v.",
     "mm.",
-    "model.vision_projection",
+    "vision_adapter.",
+    "vision_projection.",
 };
 inline constexpr std::array<std::string_view, 4> k_default_drafter_prefixes = {
     "mtp.",
