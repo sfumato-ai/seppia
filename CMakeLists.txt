@@ -388,6 +388,7 @@ seppia_static_library(seppia_engine_host
   src/engine/options.cpp
   src/engine/plan.cpp
   src/engine/scheduler.cpp
+  src/engine/sources.cpp
 )
 seppia_link(seppia_engine_host PUBLIC
   seppia_core_host
@@ -1190,6 +1191,7 @@ if(SEPPIA_BUILD_TESTS)
                  "${PROJECT_SOURCE_DIR}/src/cli/warm.cpp" "${PROJECT_SOURCE_DIR}/src/cli/opencode.cpp")
   seppia_add_test(cpu cli_sampling_defaults tests/cpu/cli/sampling_defaults.cpp seppia_core_host nlohmann_json::nlohmann_json)
   target_sources(test_cli_sampling_defaults PRIVATE "${PROJECT_SOURCE_DIR}/src/cli/sampling_defaults.cpp")
+  seppia_add_test(cpu engine_sources tests/cpu/engine/sources.cpp seppia_engine_host)
   seppia_add_test(cpu engine_scheduler tests/cpu/engine/scheduler.cpp seppia_engine_host)
   seppia_add_test(cpu engine_loop tests/cpu/engine/loop.cpp seppia_engine_host)
   seppia_add_test(cpu sealkv_split_evict tests/cpu/engine/sealkv_split_evict.cpp

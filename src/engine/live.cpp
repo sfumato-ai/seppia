@@ -512,6 +512,7 @@ class LiveEngine final : public Engine {
         const auto observed = ledger.inspect({admission::ResourceKind::device, device_index_});
         if (!observed || !observed->is_resolved) throw std::runtime_error("missing device budget");
         const auto process = cuda::process_usage_bytes(device_index_);
+        selection.sources.revalidate();
         log::info("engine: device=" + std::to_string(device_index_) + " vram_budget_bytes=" +
                   (cap ? std::to_string(*cap) : "unset") + " process_vram_bytes=" +
                   (process ? std::to_string(*process) : "unavailable") +

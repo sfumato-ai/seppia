@@ -1,5 +1,6 @@
 #pragma once
 
+#include "engine/sources.h"
 #include "models/common/dflash2_config.h"
 #include "models/common/registry.h"
 #include "models/common/spec/auto_budget.h"
@@ -102,6 +103,7 @@ struct PlanHardware {
 };
 
 struct MemoryPlanResult {
+    Sources sources{};
     gpu::MemoryPlan plan{};
     models::PoolConfig pool{};
     gpu::ModelFootprint footprint{};

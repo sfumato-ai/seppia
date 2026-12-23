@@ -1120,6 +1120,7 @@ models::RuntimeConfig build_runtime_config(const MemoryPlanResult& selection,
     if (selection.drafter_measurement_deferred) {
         throw std::runtime_error("DFlash2 placement requires a runtime measurement provider");
     }
+    selection.sources.revalidate();
     const ResolvedOptions& resolved = selection.resolved;
     const gpu::MemoryPlan& memory_plan = selection.plan;
     models::RuntimeConfig cfg{};
@@ -1291,6 +1292,7 @@ MemoryPlanResult plan_model_memory(const Options& options, models::DetectedModel
     }
     if (!wants_drafter) probe.drafter_path.reset();
     settings.weights_path = probe.drafter_path;
+    out.sources = Sources::capture(resolved, probe, vision);
     out.has_dflash2_path = settings.weights_path &&
                            dflash2::is_dflash2_checkpoint(*settings.weights_path);
     if (out.has_dflash2_path && hardware.measure_drafter) {
@@ -1388,6 +1390,7 @@ MemoryPlanResult plan_model_memory(const Options& options, models::DetectedModel
     resolved.weight_policy.dense_fp8_repack = plan.dense_fp8_repack;
     models::validate_family_plan(out.detected.family, plan, resolved.weight_policy,
                                  resolved.profile.precision.dense);
+    out.sources.revalidate();
     plan.mem_bw_gbps = out.facts.mem_bw_gbps;
     if (!plan.is_feasible) {
         plan.resident_ratio = 0.0;

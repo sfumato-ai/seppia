@@ -76,6 +76,7 @@ LogitsSession::LogitsSession(const Options& options, bool enable_multi_shape) {
         page_tokens_ = pt;
         reserved_kv_pages_ = pages;
     }
+    selection.sources.revalidate();
 }
 
 LogitsSession::~LogitsSession() noexcept {

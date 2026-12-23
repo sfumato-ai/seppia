@@ -740,7 +740,6 @@ PrimaryGguf open_primary_gguf(const std::filesystem::path& resolved) {
 
 std::optional<std::string> read_optional_meta_text(const std::filesystem::path& resolved,
                                                    std::string_view filename) {
-    namespace fs = std::filesystem;
     if (pack::is_pack_file(resolved)) {
         const pack::PackFile pf(resolved);
         const pack::Section* sec = pf.find_section(filename);
@@ -752,6 +751,13 @@ std::optional<std::string> read_optional_meta_text(const std::filesystem::path& 
                                static_cast<std::size_t>(sec->bytes));
         }
     }
+    if (const auto path = find_meta_file(resolved, filename)) return os::read_text(*path);
+    return std::nullopt;
+}
+
+std::optional<std::filesystem::path> find_meta_file(const std::filesystem::path& resolved,
+                                                    std::string_view filename) {
+    namespace fs = std::filesystem;
     std::error_code ec;
     const bool is_dir = fs::is_directory(resolved, ec);
     ec.clear();
@@ -763,21 +769,22 @@ std::optional<std::string> read_optional_meta_text(const std::filesystem::path& 
         ec.clear();
         const fs::path candidate = dir / fname;
         if (fs::is_regular_file(candidate, ec) && !ec) {
-            return os::read_text(candidate);
+            return candidate;
         }
         const bool allow_parent = !is_dir || has_safetensors_in_dir(dir);
         if (allow_parent && dir.has_parent_path() && dir.parent_path() != dir) {
             ec.clear();
             const fs::path parent_candidate = dir.parent_path() / fname;
             if (fs::is_regular_file(parent_candidate, ec) && !ec) {
-                return os::read_text(parent_candidate);
+                return parent_candidate;
             }
         }
     }
     return std::nullopt;
 }
 
-FingerprintSources collect_fingerprint_sources(const std::filesystem::path& model_path) {
+FingerprintSources collect_fingerprint_sources(const std::filesystem::path& model_path,
+                                               bool allow_partial_trailing) {
     namespace fs = std::filesystem;
     FingerprintSources out;
     std::error_code ec;
@@ -794,7 +801,7 @@ FingerprintSources collect_fingerprint_sources(const std::filesystem::path& mode
         return out;
     }
     if (is_gguf_file(resolved)) {
-        out.files = discover_split_gguf_all(resolved);
+        out.files = discover_split_gguf_all(resolved, allow_partial_trailing);
         return out;
     }
     if (fs::is_regular_file(resolved, ec)) {
