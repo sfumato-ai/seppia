@@ -4,9 +4,9 @@
 #include "seppia/gpu.h"
 #include "seppia/gpu_facts.h"
 #include "seppia/kv.h"
-#include "seppia/memory_cost.h"
 #include "seppia/tier.h"
 #include "seppia/types.h"
+#include "seppia/vram.h"
 
 #include <array>
 #include <cstddef>
@@ -174,6 +174,7 @@ enum class KvBacking : uint8_t { linear, vmm, vmm_when_growing };
 
 struct ModelFootprint {
     std::size_t static_dense_bytes = 0;
+    std::size_t load_workspace_bytes = 0;
     std::size_t embed_bytes = 0;
     std::size_t lm_head_bytes = 0;
     std::size_t lm_head_q6_bytes = 0;
@@ -184,6 +185,18 @@ struct ModelFootprint {
     std::size_t lora_bytes = 0;
     std::size_t aux_pinned_ram_bytes = 0;
     std::size_t aux_mmap_bytes = 0;
+    std::size_t embed_host_payload_bytes = 0;
+    bool supports_ple_ram = true;
+
+    constexpr std::size_t embed_host_bytes(std::size_t page_bytes) const noexcept {
+        const auto payload = embed_host_payload_bytes ? embed_host_payload_bytes : embed_bytes;
+        return vram::pin_charge(payload, page_bytes);
+    }
+
+    constexpr std::size_t ple_pin_bytes(std::size_t page_bytes) const noexcept {
+        return vram::pin_charge(aux_mmap_bytes, page_bytes);
+    }
+
     std::vector<LayerExpertFootprint> moe_layers;
     std::array<KvFormatFootprint, kv::k_format_count> kv_by_format{};
     kv::Format default_kv_format = kv::Format::fp8;

@@ -563,16 +563,37 @@ void test_async_prefaulter_lifecycle() {
 
 void test_pin_quota_page_alignment() {
     constexpr std::size_t k_page_bytes = 4096;
-    SEPPIA_TEST_CHECK(!cuda::detail::align_pin_bytes(0, k_page_bytes).has_value());
-    SEPPIA_TEST_CHECK(!cuda::detail::align_pin_bytes(4096, 0).has_value());
+    SEPPIA_TEST_CHECK(!vram::align_pin_bytes(0, k_page_bytes).has_value());
+    SEPPIA_TEST_CHECK(!vram::align_pin_bytes(4096, 0).has_value());
     SEPPIA_TEST_CHECK(
-        !cuda::detail::align_pin_bytes(std::numeric_limits<std::size_t>::max(), k_page_bytes)
+        !vram::align_pin_bytes(std::numeric_limits<std::size_t>::max(), k_page_bytes)
              .has_value());
-    SEPPIA_TEST_EQ(cuda::detail::align_pin_bytes(1, k_page_bytes).value_or(0), k_page_bytes);
-    SEPPIA_TEST_EQ(cuda::detail::align_pin_bytes(k_page_bytes, k_page_bytes).value_or(0),
+    SEPPIA_TEST_EQ(vram::align_pin_bytes(1, k_page_bytes).value_or(0), k_page_bytes);
+    SEPPIA_TEST_EQ(vram::align_pin_bytes(k_page_bytes, k_page_bytes).value_or(0),
                    k_page_bytes);
-    SEPPIA_TEST_EQ(cuda::detail::align_pin_bytes(k_page_bytes + 2048, k_page_bytes).value_or(0),
+    SEPPIA_TEST_EQ(vram::align_pin_bytes(k_page_bytes + 2048, k_page_bytes).value_or(0),
                    2 * k_page_bytes);
+
+    constexpr auto max = std::numeric_limits<std::size_t>::max();
+    for (std::size_t page = 1; page <= 4096; ++page) {
+        const auto last_page = (max / page) * page;
+        for (auto bytes : {std::size_t{1}, page, page + 1, last_page - 1, last_page, max}) {
+            const auto quota = vram::align_pin_bytes(bytes, page);
+            const auto pages = (bytes - 1) / page + 1;
+            const bool valid = pages <= max / page;
+            SEPPIA_TEST_EQ(quota.has_value(), valid);
+            if (!valid) continue;
+            const auto expected = pages * page;
+            SEPPIA_TEST_EQ(*quota, expected);
+            SEPPIA_TEST_EQ(vram::pin_charge(bytes, page), expected);
+            SEPPIA_TEST_CHECK(!cuda::detail::fits_pin_quota(bytes, 0, expected - 1, page));
+            SEPPIA_TEST_CHECK(cuda::detail::fits_pin_quota(bytes, 0, expected, page));
+            SEPPIA_TEST_CHECK(!cuda::detail::fits_pin_quota(bytes, 1, expected, page));
+            if (expected < max) {
+                SEPPIA_TEST_CHECK(cuda::detail::fits_pin_quota(bytes, 1, expected + 1, page));
+            }
+        }
+    }
 
     constexpr std::size_t k_win_total_bytes = std::size_t{8340749} * k_page_bytes;
     constexpr std::size_t k_win_half_bytes = k_win_total_bytes / 2;

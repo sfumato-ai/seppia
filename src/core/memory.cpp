@@ -22,7 +22,7 @@ std::atomic<std::size_t> g_pinned_bytes{0};
 
 std::size_t align_page_checked(std::size_t bytes) {
     if (bytes == 0) throw std::invalid_argument("cuda::PinnedHost: bytes must be nonzero");
-    const auto aligned = detail::align_pin_bytes(bytes, os::page_size_bytes());
+    const auto aligned = vram::align_pin_bytes(bytes, os::page_size_bytes());
     if (!aligned) throw std::bad_alloc();
     return *aligned;
 }
@@ -54,7 +54,7 @@ bool can_reserve_pin(std::size_t bytes, std::size_t headroom_bytes, std::string*
         if (error_out) *error_out = "requested 0 bytes";
         return false;
     }
-    const auto aligned = detail::align_pin_bytes(bytes, os::page_size_bytes());
+    const auto aligned = vram::align_pin_bytes(bytes, os::page_size_bytes());
     if (!aligned) {
         if (error_out) *error_out = "requested size overflows page alignment";
         return false;

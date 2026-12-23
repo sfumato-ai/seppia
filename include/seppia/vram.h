@@ -6,12 +6,26 @@
 #include <algorithm>
 #include <cstddef>
 #include <limits>
+#include <optional>
 #include <span>
 
 namespace seppia::vram {
 
 inline constexpr std::size_t k_min_safety_bytes = std::size_t{128} << 20;
 inline constexpr std::size_t k_max_safety_bytes = std::size_t{512} << 20;
+
+constexpr std::optional<std::size_t> align_pin_bytes(std::size_t bytes,
+                                                     std::size_t page_bytes) noexcept {
+    if (bytes == 0 || page_bytes == 0) return std::nullopt;
+    const auto remainder = bytes % page_bytes;
+    const auto padding = remainder == 0 ? 0 : page_bytes - remainder;
+    if (padding > k_size_max - bytes) return std::nullopt;
+    return bytes + padding;
+}
+
+constexpr std::size_t pin_charge(std::size_t bytes, std::size_t page_bytes) noexcept {
+    return bytes == 0 ? 0 : align_pin_bytes(bytes, page_bytes).value_or(k_size_max);
+}
 
 constexpr std::size_t mul_div_floor(std::size_t val, std::size_t num, std::size_t den) noexcept {
     if (den == 0 || val == 0 || num == 0) return 0;

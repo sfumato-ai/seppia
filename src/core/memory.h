@@ -2,6 +2,7 @@
 
 #include "core/math.h"
 #include "seppia/types.h"
+#include "seppia/vram.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -114,16 +115,9 @@ inline std::string format_mib(std::size_t bytes) {
     return buf;
 }
 
-constexpr std::optional<std::size_t> align_pin_bytes(std::size_t bytes,
-                                                     std::size_t page_bytes) noexcept {
-    if (bytes == 0 || page_bytes == 0) return std::nullopt;
-    if (bytes > std::numeric_limits<std::size_t>::max() - (page_bytes - 1)) return std::nullopt;
-    return math::align_up(bytes, page_bytes);
-}
-
 constexpr bool fits_pin_quota(std::size_t bytes, std::size_t pinned_bytes, std::size_t limit_bytes,
                               std::size_t page_bytes) noexcept {
-    const auto span = align_pin_bytes(bytes, page_bytes);
+    const auto span = vram::align_pin_bytes(bytes, page_bytes);
     return span.has_value() && *span <= limit_bytes && pinned_bytes <= limit_bytes - *span;
 }
 
