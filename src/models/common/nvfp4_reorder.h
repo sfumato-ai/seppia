@@ -125,5 +125,7 @@ std::vector<float> read_tensor_f32(const checkpoint::Bundle& bundle,
 std::vector<float> read_tensor_f32(const checkpoint::Bundle& bundle,
                                    std::string_view name,
                                    float global_scale = 1.0f);
+std::vector<float> read_norm_f32(const checkpoint::Bundle& bundle, std::string_view name,
+                                 std::size_t count, bool add_one);
 
 }  // namespace seppia::model

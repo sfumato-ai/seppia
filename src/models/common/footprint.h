@@ -359,12 +359,23 @@ inline bool stack_float_rows(DenseTensor& tensor, const checkpoint::Bundle& bund
                                [](const DenseTensor& member) { return member.floating(); });
 }
 
+inline bool f32_vector(std::string_view name) noexcept {
+    return name.ends_with("norm.weight") || name.ends_with("norm.bias") ||
+           name.ends_with(".ssm_conv1d.weight") || name.ends_with(".ssm_a") ||
+           name.ends_with(".ssm_dt.bias") || name.ends_with(".linear_attn.conv1d.weight") ||
+           name.ends_with(".linear_attn.A_log") || name.ends_with(".linear_attn.dt_bias");
+}
+
+inline bool router_matrix(std::string_view name) noexcept {
+    return name.ends_with(".mlp.gate.weight") || name.ends_with(".ffn_gate_inp.weight");
+}
+
 inline bool bf16_projection(std::string_view name) noexcept {
     return name.ends_with(".linear_attn.in_proj_a.weight") ||
            name.ends_with(".linear_attn.in_proj_b.weight") || name.ends_with(".ssm_alpha.weight") ||
            name.ends_with(".ssm_beta.weight") || name.ends_with(".ssm_beta_alpha.weight") ||
            name.ends_with(".shared_expert_gate.weight") || name.ends_with(".ffn_gate_inp_shexp.weight") ||
-           name.ends_with(".mlp.gate.weight") || name.ends_with(".ffn_gate_inp.weight");
+           router_matrix(name);
 }
 
 enum class ScaledProjection { nvfp4, nvfp4_and_fp8 };
@@ -436,6 +447,10 @@ inline model::DensePlanes stacked_projection_layout(DenseTensor& tensor,
                                                      ScaledProjection supported,
                                                      bool allow_tiles = true) {
     const std::string_view name = tensor.src.name;
+    if (tensor.role == DenseRole::dense) {
+        if (f32_vector(name)) return model::vector_planes<float>(tensor.src.numel());
+        if (router_matrix(name)) return model::vector_planes<uint16_t>(tensor.src.numel());
+    }
     if (!tensor.floating() && tensor.src.source_container == weights::Container::safetensors) {
         if (auto scaled = scaled_projection_layout(tensor, in, bundle, supported)) return *scaled;
     }

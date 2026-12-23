@@ -462,27 +462,13 @@ class WeightLoader {
     }
 
     const float* norm_f32(std::string_view name, std::size_t expect_numel, bool add_one_hf) {
-        std::vector<float> vals = model::read_tensor_f32(bundle_, name);
-        SEPPIA_CHECK(expect_numel == 0 || vals.size() == expect_numel,
-                     "qwen35 load: norm numel mismatch for " + std::string(name));
-        if (add_one_hf && !is_gguf_) {
-            for (float& v : vals) v += 1.0f;
-        }
-        return upload_f32(vals);
+        return upload_f32(model::read_norm_f32(bundle_, name, expect_numel, add_one_hf && !is_gguf_));
     }
 
     const __nv_bfloat16* bf16_matrix(std::string_view name, int rows, int cols) {
-        const checkpoint::TensorInfo& t = bundle_.require(name);
-        const std::size_t expect_elems = static_cast<std::size_t>(rows) * cols;
-        if (t.storage == weights::Storage::bf16) {
-            SEPPIA_CHECK(t.bytes == expect_elems * sizeof(uint16_t),
-                         "qwen35 load: bf16 matrix size mismatch for " + std::string(name));
-            return static_cast<const __nv_bfloat16*>(raw_upload(t));
-        }
-        const std::vector<float> vals = model::read_tensor_f32(bundle_, t);
-        SEPPIA_CHECK(vals.size() == expect_elems,
-                     "qwen35 load: bf16 matrix numel mismatch for " + std::string(name));
-        return upload_bf16_from_f32(vals);
+        return host_stage_.load_bf16_matrix<__nv_bfloat16>(
+            bundle_, name, rows, cols, heap_, uploader_, stream_,
+            [&](const auto& ti, void* dst) { queue_slice(ti, dst); });
     }
 
     struct StackedPart {

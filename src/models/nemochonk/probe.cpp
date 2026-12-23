@@ -212,14 +212,33 @@ gpu::ModelFootprint probe_nemochonk_footprint(const FootprintProbeInput& in) {
                       const checkpoint::Bundle& bundle) -> model::DensePlanes {
         using F = weights::DenseFormat;
         const auto& src = tensor.src;
-        if (src.source_container == weights::Container::gguf) return tensor.encoded(false, true);
+        const bool gguf = src.source_container == weights::Container::gguf;
         if (src.name.ends_with(".qscale_weight")) return {};
+        const auto key = gguf ? std::nullopt : map_safetensors_key(src.name, arch.schedule);
+        const std::string_view canonical = key ? key->canonical : src.name;
+        if (f32_vector(canonical) || canonical.ends_with(".ssm_a.weight") ||
+            canonical.ends_with(".exp_probs_b.bias")) {
+            return model::vector_planes<float>(src.numel());
+        }
+        if (gguf) return tensor.encoded(false, true);
+        if (canonical.ends_with("_conv1d.weight")) {
+            constexpr std::string_view suffix = "q_conv1d.weight";
+            const auto prefix = src.name.substr(0, src.name.size() - suffix.size());
+            const auto* q = bundle.find(prefix + std::string(suffix));
+            const auto* k = bundle.find(prefix + "k_conv1d.weight");
+            const auto* v = bundle.find(prefix + "v_conv1d.weight");
+            if (q && k && v) {
+                if (&src != q) return {};
+                const auto n = vram::sat_add(q->numel(), vram::sat_add(k->numel(), v->numel()));
+                return model::vector_planes<float>(n);
+            }
+            return model::vector_planes<float>(src.numel());
+        }
         if (!tensor.floating() || tensor.role == DenseRole::embed ||
             (tensor.weight.cols % 32) != 0) {
             return tensor.encoded();
         }
         const auto fmt = input.profile.precision.dense;
-        const auto key = map_safetensors_key(src.name, arch.schedule);
         const bool gdp = key && key->block_idx >= 0 &&
             arch.schedule.blocks[static_cast<std::size_t>(key->block_idx)].mixer == MixerKind::gdp &&
             src.name.find(".attention.") != std::string::npos;

@@ -83,6 +83,8 @@ struct TensorInfo {
     std::filesystem::path file_path;
     const os::MappedFile* mapped = nullptr;
     bool external = false;
+
+    std::size_t numel() const;
 };
 
 struct BundleOptions {

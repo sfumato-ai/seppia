@@ -1058,14 +1058,7 @@ std::vector<float> read_tensor_f32(const checkpoint::Bundle& bundle,
     }
 
     if (is_scalar_fp8_storage(info.storage)) {
-        std::size_t numel = 1;
-        for (int64_t dim : info.shape) {
-            if (dim <= 0 ||
-                numel > std::numeric_limits<std::size_t>::max() / static_cast<std::size_t>(dim)) {
-                throw std::runtime_error("read_tensor_f32: invalid shape for " + info.name);
-            }
-            numel *= static_cast<std::size_t>(dim);
-        }
+        const std::size_t numel = info.numel();
         std::vector<std::byte> owned;
         const std::byte* src = info.data;
         if (src == nullptr && info.bytes > 0) {
@@ -1130,6 +1123,17 @@ std::vector<float> read_tensor_f32(const checkpoint::Bundle& bundle,
                                    std::string_view name,
                                    float global_scale) {
     return read_tensor_f32(bundle, bundle.require(name), global_scale);
+}
+
+std::vector<float> read_norm_f32(const checkpoint::Bundle& bundle, std::string_view name,
+                                 std::size_t count, bool add_one) {
+    const auto& t = bundle.require(name);
+    SEPPIA_CHECK(count == 0 || count == t.numel(), "norm shape mismatch for " + t.name);
+    auto vals = read_tensor_f32(bundle, t);
+    if (add_one) {
+        for (auto& v : vals) v += 1.0f;
+    }
+    return vals;
 }
 
 }  // namespace seppia::model

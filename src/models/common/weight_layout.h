@@ -73,6 +73,13 @@ inline std::size_t matrix_elements(int rows, int cols) {
     return static_cast<std::size_t>(rows) * static_cast<std::size_t>(cols);
 }
 
+template <class Scalar>
+inline DensePlanes vector_planes(std::size_t elements) {
+    constexpr auto limit = std::numeric_limits<std::size_t>::max() - (k_align_bytes - 1);
+    SEPPIA_CHECK(elements <= limit / sizeof(Scalar), "resident tensor byte size overflow");
+    return {elements * sizeof(Scalar)};
+}
+
 inline DensePlanes row_quant_planes(int rows, int cols) {
     return {matrix_elements(rows, cols), static_cast<std::size_t>(rows) * sizeof(float)};
 }

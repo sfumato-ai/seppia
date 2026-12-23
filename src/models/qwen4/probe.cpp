@@ -156,6 +156,11 @@ gpu::ModelFootprint probe_qwen4_footprint(const FootprintProbeInput& in) {
         const auto& src = tensor.src;
         const std::string_view name = src.name;
         const bool tiles = tensor.weight.cols % 256 == 0 && (src.mapped || src.data);
+        if (name.ends_with(".ple_conv1d.weight") || name.ends_with(".ple.conv1d.weight") ||
+            name.ends_with("norm_key.weight") || name.ends_with("norm_query.weight") ||
+            name.ends_with("norm_conv.weight")) {
+            return model::vector_planes<float>(src.numel());
+        }
         if (tensor.floating() && tensor.role == DenseRole::dense) {
             if (name.ends_with(".indexer.index_qk_proj.weight") ||
                 name.ends_with(".indexer.q_proj.weight") || name.ends_with(".indexer.k_proj.weight") ||

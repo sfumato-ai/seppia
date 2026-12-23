@@ -5,6 +5,7 @@
 #include "core/checkpoint.h"
 #include "core/convert.h"
 #include "core/math.h"
+#include "models/common/nvfp4_reorder.h"
 #include "models/common/weight_layout.h"
 #include "seppia/weights.h"
 
@@ -40,9 +41,9 @@ class HostStage {
 
     const float* upload_f32(std::span<const float> vals, cuda::Heap& heap,
                             cuda::Uploader& uploader, Stream stream) {
-        const std::size_t bytes = vals.size() * sizeof(float);
-        void* d = heap.alloc(bytes, 256);
-        stage_bytes(d, vals.data(), bytes, uploader, stream);
+        const auto planes = vector_planes<float>(vals.size());
+        void* d = planes.bind(heap).data;
+        stage_bytes(d, vals.data(), planes.data_bytes, uploader, stream);
         return static_cast<const float*>(d);
     }
 
@@ -65,9 +66,29 @@ class HostStage {
     template <class T = uint16_t>
     const T* upload_bf16_from_f32(std::span<const float> vals, cuda::Heap& heap,
                                   cuda::Uploader& uploader, Stream stream) {
-        void* d = heap.alloc(vals.size() * sizeof(uint16_t), 256);
+        void* d = vector_planes<uint16_t>(vals.size()).bind(heap).data;
         upload_bf16_to(d, vals, uploader, stream);
         return static_cast<const T*>(d);
+    }
+
+    template <class T, class Upload>
+    const T* load_bf16_matrix(const checkpoint::Bundle& bundle, std::string_view name, int rows,
+                              int cols, cuda::Heap& heap, cuda::Uploader& uploader, Stream stream,
+                              Upload&& upload) {
+        const auto& t = bundle.require(name);
+        const auto n = matrix_elements(rows, cols);
+        SEPPIA_CHECK(t.numel() == n, "bf16 matrix shape mismatch for " + t.name);
+        const auto planes = vector_planes<uint16_t>(n);
+        auto* dst = static_cast<T*>(planes.bind(heap).data);
+        if (t.storage == weights::Storage::bf16) {
+            SEPPIA_CHECK(t.bytes == planes.data_bytes, "bf16 matrix size mismatch for " + t.name);
+            upload(t, dst);
+        } else {
+            const auto vals = read_tensor_f32(bundle, t);
+            SEPPIA_CHECK(vals.size() == n, "bf16 matrix numel mismatch for " + t.name);
+            upload_bf16_to(dst, vals, uploader, stream);
+        }
+        return dst;
     }
 
     void flush_to(std::vector<cuda::UploadSlice>& pending, cuda::Uploader& uploader,

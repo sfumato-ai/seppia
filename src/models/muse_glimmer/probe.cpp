@@ -143,6 +143,7 @@ gpu::ModelFootprint compute_footprint(const FootprintProbeInput& in) {
     auto select = [](DenseTensor& tensor, const FootprintProbeInput& input,
                      const checkpoint::Bundle&) {
         if (tensor.role == DenseRole::embed) return tensor.encoded();
+        if (f32_vector(tensor.src.name)) return model::vector_planes<float>(tensor.src.numel());
         if (tensor.floating() && tensor.role == DenseRole::dense) {
             return tensor.row_quant(input.profile.precision.dense);
         }

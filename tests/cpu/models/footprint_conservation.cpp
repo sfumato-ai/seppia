@@ -3,6 +3,7 @@
 #include "core/safetensors.h"
 #include "gguf_writer.h"
 #include "models/common/footprint.h"
+#include "models/common/nvfp4_reorder.h"
 #include "models/common/registry.h"
 #include "models/inkling2/arch.h"
 #include "plan_fixtures.h"
@@ -1061,6 +1062,88 @@ void test_tied_and_scale_storage() {
     }
 }
 
+void test_vector_storage() {
+    test::TempDir tmp("resident_vectors");
+    FootprintProbeInput in{};
+    in.model_path = tmp.child("checkpoint");
+    fs::create_directories(in.model_path);
+    in.profile.precision.dense = weights::DenseFormat::mxfp8;
+    in.facts = test_fixtures::make_device(0, 24, 24064, 12, 0, 82, 936).facts;
+    const auto file = in.model_path / "model.safetensors";
+    std::size_t count = 0;
+    for (const auto family : {ArchFamily::qwen4, ArchFamily::qwen35, ArchFamily::nemochonk,
+                              ArchFamily::muse_glimmer}) {
+        const auto* owner = find_family(family);
+        in.config = owner->default_config();
+        test::write_text_file(in.model_path / "config.json", fixture_for(family).json_config);
+        for (const auto storage : {Storage::bf16, Storage::f16, Storage::f32}) {
+            for (const int width : {1, 63, 64, 65, 127, 128, 129, 257}) {
+                const auto n = static_cast<std::size_t>(width);
+                const std::size_t bytes = storage == Storage::f32 ? 4u : 2u;
+                std::vector<std::byte> data(bytes * n * 32u);
+                std::vector<safetensors::WriteTensor> tensors;
+                std::size_t expected = 0;
+                const auto add = [&](std::string name, int rows = 1, bool charge = true) {
+                    const auto shape = rows == 1 ? std::vector<int64_t>{width}
+                                                 : std::vector<int64_t>{rows, 1, width};
+                    tensors.push_back({std::move(name), storage, shape,
+                                       std::span(data).first(n * rows * bytes)});
+                    if (charge) expected += expected_aligned(n * rows * 4u);
+                };
+                if (family == ArchFamily::nemochonk) {
+                    add("norm.weight");
+                    add("layers.0.attention_norm.weight");
+                    add("layers.0.attention.indexer.k_norm.bias");
+                    add("layers.0.attention.decay.A_log");
+                    add("layers.0.attention.decay.dt_bias");
+                    add("layers.0.attention.q_conv1d.weight", 2, false);
+                    add("layers.0.attention.k_conv1d.weight", 3, false);
+                    add("layers.0.attention.v_conv1d.weight", 4, false);
+                    expected += expected_aligned(n * 9 * 4u);
+                } else if (family == ArchFamily::muse_glimmer) {
+                    add("model.language_model.norm.weight");
+                    add("model.language_model.layers.0.input_layernorm.weight");
+                    add("model.language_model.layers.0.post_feedforward_layernorm.weight");
+                } else {
+                    add("model.layers.0.self_attn.k_norm.weight");
+                    add("model.layers.0.linear_attn.conv1d.weight", 4);
+                    add("model.layers.0.linear_attn.A_log");
+                    add("model.layers.0.linear_attn.dt_bias");
+                    if (family == ArchFamily::qwen4) {
+                        add("model.layers.0.attn_hyper_connection.hc_norm.weight");
+                        add("model.layers.0.ple.norm_key.weight");
+                        add("model.layers.0.ple.norm_conv.weight");
+                        add("model.layers.0.ple.conv1d.weight", 3);
+                    }
+                    tensors.push_back({"model.layers.0.mlp.gate.weight", storage, {32, width}, data});
+                    expected += expected_aligned(32u * n * 2u);
+                }
+                safetensors::write_file(file, tensors);
+                const checkpoint::Bundle bundle(file);
+                for (const auto& ti : tensors) {
+                    if (ti.shape.size() == 2) continue;
+                    const auto elements = ti.data.size() / bytes;
+                    const auto vals = model::read_norm_f32(bundle, ti.name, elements, true);
+                    SEPPIA_TEST_EQ(vals.size(), elements);
+                    SEPPIA_TEST_EQ(vals.front(), 1.f);
+                    check_dense_allocations(model::vector_planes<float>(vals.size()), {elements * 4});
+                    SEPPIA_TEST_THROWS(model::read_norm_f32(bundle, ti.name, elements + 1, false),
+                                       std::runtime_error);
+                }
+                SEPPIA_TEST_EQ(owner->probe_footprint(in).static_dense_bytes, expected);
+                ++count;
+            }
+        }
+    }
+    SEPPIA_TEST_EQ(count, 96u);
+    checkpoint::TensorInfo ti{};
+    ti.shape = {INT64_MAX, 3};
+    SEPPIA_TEST_THROWS(ti.numel(), std::overflow_error);
+    ti.shape = {0, 1};
+    SEPPIA_TEST_THROWS(ti.numel(), std::runtime_error);
+    SEPPIA_TEST_THROWS(model::vector_planes<float>(SIZE_MAX / 4), std::runtime_error);
+}
+
 void test_dense_boundaries() {
     using F = weights::DenseFormat;
     checkpoint::TensorInfo matrix{};
@@ -1631,6 +1714,7 @@ int main() {
         test_moe_placement_edges();
         test_tied_and_scale_storage();
         test_dense_boundaries();
+        test_vector_storage();
         test_pruned_layout();
         test_tied_word_tables();
         test_fp8_storage();

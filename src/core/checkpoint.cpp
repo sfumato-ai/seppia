@@ -257,19 +257,6 @@ bool section_has_gguf_magic(const pack::Section& sec) noexcept {
     return sec.bytes >= 4 && sec.data != nullptr && std::memcmp(sec.data, "GGUF", 4) == 0;
 }
 
-std::size_t checked_numel(const std::vector<int64_t>& shape, const std::string& name) {
-    std::size_t n = 1;
-    for (const int64_t d : shape) {
-        if (d <= 0) throw std::runtime_error("checkpoint: non-positive dimension in " + name);
-        const auto u = static_cast<std::size_t>(d);
-        if (n > std::numeric_limits<std::size_t>::max() / u) {
-            throw std::overflow_error("checkpoint: element count overflow in " + name);
-        }
-        n *= u;
-    }
-    return n;
-}
-
 void validate_split_gguf_metadata(const std::vector<const gguf::File*>& shards,
                                   bool allow_partial_trailing = false) {
     if (shards.size() <= 1) return;
@@ -1098,9 +1085,22 @@ std::vector<std::byte> Bundle::read_bytes(std::string_view name) const {
     return out;
 }
 
+std::size_t TensorInfo::numel() const {
+    std::size_t n = 1;
+    for (const int64_t d : shape) {
+        if (d <= 0) throw std::runtime_error("checkpoint: non-positive dimension in " + name);
+        const auto u = static_cast<std::size_t>(d);
+        if (n > std::numeric_limits<std::size_t>::max() / u) {
+            throw std::overflow_error("checkpoint: element count overflow in " + name);
+        }
+        n *= u;
+    }
+    return n;
+}
+
 std::vector<float> Bundle::read_f32(std::string_view name) const {
     const TensorInfo& t = require(name);
-    const std::size_t numel = checked_numel(t.shape, t.name);
+    const std::size_t numel = t.numel();
     return decode_scalar_f32(t.storage, t.data, t.bytes, numel,
                              "checkpoint " + os::path_utf8(path_) + ": tensor " + t.name,
                              t.source_container == weights::Container::safetensors);

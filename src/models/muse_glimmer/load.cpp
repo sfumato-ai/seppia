@@ -59,15 +59,6 @@ uint64_t hash_string(uint64_t h, std::string_view s) noexcept {
     return hash_mix(h, 0xffu);
 }
 
-std::size_t tensor_numel(const checkpoint::TensorInfo& ti) {
-    std::size_t n = 1;
-    for (int64_t d : ti.shape) {
-        SEPPIA_CHECK(d >= 0, "muse_glimmer::load: negative tensor dimension for " + ti.name);
-        n *= static_cast<std::size_t>(d);
-    }
-    return n;
-}
-
 std::size_t dense_data_bytes(weights::DenseFormat fmt, int rows, int cols) {
     SEPPIA_CHECK(rows > 0 && cols > 0, "muse_glimmer::load: invalid dense matrix shape");
     if (fmt == weights::DenseFormat::nvfp4) {
@@ -261,16 +252,10 @@ class Loader {
     }
 
     float* load_norm_f32(std::string_view name, int expected_elems, bool add_one) {
-        const checkpoint::TensorInfo& ti = bundle_.require(name);
-        SEPPIA_CHECK(tensor_numel(ti) == static_cast<std::size_t>(expected_elems),
-                     "muse_glimmer::load: norm shape mismatch for " + std::string(name));
-        std::vector<float> vals = model::read_tensor_f32(bundle_, ti);
-        if (add_one) {
-            for (float& v : vals) v += 1.0f;
-        }
-        const std::size_t bytes = vals.size() * sizeof(float);
-        auto* dst = static_cast<float*>(heap_.alloc(bytes, k_align));
-        CUDA_CHECK(cudaMemcpyAsync(dst, vals.data(), bytes, cudaMemcpyHostToDevice, stream_));
+        const auto vals = model::read_norm_f32(bundle_, name, expected_elems, add_one);
+        const auto planes = model::vector_planes<float>(vals.size());
+        auto* dst = static_cast<float*>(planes.bind(heap_).data);
+        CUDA_CHECK(cudaMemcpyAsync(dst, vals.data(), planes.data_bytes, cudaMemcpyHostToDevice, stream_));
         cuda::sync_setup(stream_);
         return dst;
     }

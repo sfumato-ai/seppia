@@ -99,9 +99,9 @@ std::vector<uint16_t> read_tensor_bf16(const checkpoint::Bundle& bundle, std::st
 }
 
 float* upload_f32_vec(cuda::Heap& heap, std::span<const float> vals, Stream stream) {
-    const std::size_t bytes = vals.size() * sizeof(float);
-    auto* dst = static_cast<float*>(heap.alloc(bytes, model::k_align_bytes));
-    CUDA_CHECK(cudaMemcpyAsync(dst, vals.data(), bytes, cudaMemcpyHostToDevice, stream));
+    const auto planes = model::vector_planes<float>(vals.size());
+    auto* dst = static_cast<float*>(planes.bind(heap).data);
+    CUDA_CHECK(cudaMemcpyAsync(dst, vals.data(), planes.data_bytes, cudaMemcpyHostToDevice, stream));
     return dst;
 }
 
