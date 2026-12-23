@@ -7,6 +7,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <set>
 #include <string>
 #include <vector>
@@ -98,6 +99,13 @@ void test_limits(const fs::path& fixtures) {
     SEPPIA_TEST_THROWS((void)image::decode(red, small), image::Error);
     small = {};
     small.max_side_px = 39;
+    SEPPIA_TEST_THROWS((void)image::decode(red, small), image::Error);
+    small = {};
+    small.grid.image_extra_tokens = std::numeric_limits<int>::max();
+    SEPPIA_TEST_THROWS((void)image::decode(red, small), image::Error);
+    small = {};
+    small.tile_px = std::numeric_limits<int>::max();
+    small.grid.row_extra_tokens = small.max_tokens;
     SEPPIA_TEST_THROWS((void)image::decode(red, small), image::Error);
     SEPPIA_TEST_THROWS((void)image::decode({}), image::Error);
 }
@@ -379,6 +387,18 @@ std::vector<std::uint8_t> make_solid_rgba_png(int width_px, int height_px, std::
         return png;
 }
 
+void test_deferred_smart_resize() {
+    const auto png = make_solid_rgba_png(2560, 1440, 80, 140, 210, 255);
+    image::Limits limits{};
+    limits.tile_px = 28;
+    limits.grid.tile_px = limits.tile_px;
+    limits.grid.resize_policy = image::ResizePolicy::smart_resize_deferred;
+    const auto decoded = image::decode(png, limits);
+    SEPPIA_TEST_EQ(decoded.height_px, 1440);
+    SEPPIA_TEST_EQ(decoded.width_px, 2560);
+    SEPPIA_TEST_CHECK(decoded.dims() == image::GridDims{48, 85, 4080});
+}
+
 void test_max_side_deferred_f32_resize_and_limits() {
 
     constexpr image::GridSpec k_deferred_grid{
@@ -569,6 +589,7 @@ int main() {
         test_reduce(fixtures);
         test_fixtures(fixtures);
         test_identity();
+        test_deferred_smart_resize();
         test_max_side_deferred_f32_resize_and_limits();
         test_high_compression_8192x8192_png_and_webp_bombs_rejected();
     });

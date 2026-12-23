@@ -8,8 +8,10 @@
 #include "seppia/types.h"
 #include "seppia/weights_policy.h"
 
+#include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
@@ -78,58 +80,34 @@ struct GridSpec {
     AlphaBg alpha_bg = AlphaBg::checkerboard;
 
     constexpr GridDims dims(int height_px, int width_px) const noexcept {
-        if (height_px <= 0 || width_px <= 0) return {};
+        if (height_px <= 0 || width_px <= 0 || row_extra_tokens < 0 || image_extra_tokens < 0) return {};
         const int step = tile_px > 0 ? tile_px : 40;
+        int rows, cols;
         if (resize_policy == ResizePolicy::smart_resize_deferred) {
-            const int64_t step64 = static_cast<int64_t>(step);
-            const int64_t min_px =
-                min_pixels > 0 ? static_cast<int64_t>(min_pixels) : (step64 * step64);
-            const int64_t max_px =
-                static_cast<int64_t>(max_tokens > 0 ? max_tokens : 4096) * step64 * step64;
-            int rows = round_half_even_pos(static_cast<double>(height_px) / static_cast<double>(step));
-            int cols = round_half_even_pos(static_cast<double>(width_px) / static_cast<double>(step));
-            if (rows < 1) rows = 1;
-            if (cols < 1) cols = 1;
-            const int64_t cur_px = static_cast<int64_t>(rows) * step64 *
-                                   static_cast<int64_t>(cols) * step64;
-            if (cur_px > max_px) {
-                const double beta = constexpr_sqrt_pos(
-                    (static_cast<double>(height_px) * static_cast<double>(width_px)) /
-                    static_cast<double>(max_px));
-                rows = static_cast<int>(static_cast<double>(height_px) / (beta * static_cast<double>(step)));
-                cols = static_cast<int>(static_cast<double>(width_px) / (beta * static_cast<double>(step)));
-                if (rows < 1) rows = 1;
-                if (cols < 1) cols = 1;
-            } else if (cur_px < min_px) {
-                const double beta = constexpr_sqrt_pos(
-                    static_cast<double>(min_px) /
-                    (static_cast<double>(height_px) * static_cast<double>(width_px)));
-                const double rh = static_cast<double>(height_px) * beta / static_cast<double>(step);
-                const double rw = static_cast<double>(width_px) * beta / static_cast<double>(step);
-                rows = static_cast<int>(rh);
-                if (static_cast<double>(rows) < rh) ++rows;
-                cols = static_cast<int>(rw);
-                if (static_cast<double>(cols) < rw) ++cols;
-                if (rows < 1) rows = 1;
-                if (cols < 1) cols = 1;
+            rows = round_axis(height_px, step);
+            cols = round_axis(width_px, step);
+            const int64_t tiles = int64_t{rows} * cols;
+            const int64_t cap = max_tokens > 0 ? max_tokens : 4096;
+            const int64_t tile_area = int64_t{step} * step;
+            if (tiles > cap) {
+                rows = std::max(1, floor_root(cap * height_px / width_px));
+                cols = std::max(1, floor_root(cap * width_px / height_px));
+            } else if (min_pixels > 0 && tiles <= (min_pixels - 1) / tile_area) {
+                rows = 1 + floor_root((int64_t{min_pixels} * height_px - 1) / width_px / tile_area);
+                cols = 1 + floor_root((int64_t{min_pixels} * width_px - 1) / height_px / tile_area);
             }
-            return GridDims{rows, cols, rows * (cols + row_extra_tokens) + image_extra_tokens};
-        }
-        int h = height_px;
-        int w = width_px;
-        if (max_side_px > 0) {
-            const int longest = h > w ? h : w;
-            if (longest > max_side_px) {
-                const double ratio = static_cast<double>(longest) / static_cast<double>(max_side_px);
-                h = round_half_even_pos(static_cast<double>(h) / ratio);
-                w = round_half_even_pos(static_cast<double>(w) / ratio);
-                if (h < 1) h = 1;
-                if (w < 1) w = 1;
+        } else {
+            const int longest = std::max(height_px, width_px);
+            if (max_side_px > 0 && longest > max_side_px) {
+                height_px = round_axis(int64_t{height_px} * max_side_px, longest);
+                width_px = round_axis(int64_t{width_px} * max_side_px, longest);
             }
+            rows = 1 + (height_px - 1) / step;
+            cols = 1 + (width_px - 1) / step;
         }
-        const int rows = (h + step - 1) / step;
-        const int cols = (w + step - 1) / step;
-        return GridDims{rows, cols, rows * (cols + row_extra_tokens) + image_extra_tokens};
+        const int64_t count = rows * (int64_t{cols} + row_extra_tokens) + image_extra_tokens;
+        if (!std::in_range<int>(count)) return {};
+        return {rows, cols, static_cast<int>(count)};
     }
 
     constexpr int tokens(int height_px, int width_px) const noexcept {
@@ -137,6 +115,22 @@ struct GridSpec {
     }
 
     constexpr bool operator==(const GridSpec&) const noexcept = default;
+
+  private:
+    static constexpr int round_axis(int64_t numerator, int denominator) noexcept {
+        const auto whole = numerator / denominator;
+        const auto twice_remainder = 2 * (numerator % denominator);
+        const bool round_up = twice_remainder > denominator ||
+                              (twice_remainder == denominator && whole % 2 != 0);
+        return std::max(1, static_cast<int>(whole + round_up));
+    }
+
+    static constexpr int floor_root(int64_t value) noexcept {
+        const auto bits = std::bit_width(static_cast<uint64_t>(value));
+        int64_t root = int64_t{1} << ((bits + 1) / 2);
+        while (root * root > value) root = (root + value / root) / 2;
+        return static_cast<int>(root);
+    }
 };
 
 static_assert(std::is_trivially_copyable_v<GridDims>);
