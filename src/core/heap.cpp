@@ -117,15 +117,6 @@ CUmemAllocationProp make_prop(int device) noexcept {
     return prop;
 }
 
-std::size_t query_granularity(const DriverApi& cu, int device) {
-    const CUmemAllocationProp prop = make_prop(device);
-    std::size_t gran = 0;
-    check_driver(cu.mem_get_granularity(&gran, &prop, CU_MEM_ALLOC_GRANULARITY_MINIMUM),
-                 "cuMemGetAllocationGranularity");
-    if (gran == 0) throw std::runtime_error("cuda::Heap: zero VMM allocation granularity");
-    return gran;
-}
-
 std::size_t fallback_padded_bytes(std::size_t bytes, std::size_t align_bytes) {
     const std::size_t pad = align_bytes > k_fallback_granularity_bytes ? align_bytes : 0;
     if (bytes > std::numeric_limits<std::size_t>::max() - pad) throw std::bad_alloc();
@@ -133,6 +124,9 @@ std::size_t fallback_padded_bytes(std::size_t bytes, std::size_t align_bytes) {
 }
 
 std::size_t probe_vmm(int device) {
+    int count = 0;
+    CUDA_CHECK(cudaGetDeviceCount(&count));
+    if (device >= count) throw std::invalid_argument("invalid CUDA device");
     const auto& cu = driver();
     check_driver(cu.init(0), "cuInit");
     CUdevice dev = 0;
@@ -141,7 +135,13 @@ std::size_t probe_vmm(int device) {
     check_driver(cu.device_get_attribute(&supported,
                  CU_DEVICE_ATTRIBUTE_VIRTUAL_MEMORY_MANAGEMENT_SUPPORTED, dev),
                  "cuDeviceGetAttribute");
-    return supported ? query_granularity(cu, dev) : 0;
+    if (!supported) return 0;
+    const CUmemAllocationProp prop = make_prop(dev);
+    std::size_t gran = 0;
+    check_driver(cu.mem_get_granularity(&gran, &prop, CU_MEM_ALLOC_GRANULARITY_MINIMUM),
+                 "cuMemGetAllocationGranularity");
+    if (gran == 0) throw std::runtime_error("cuda::Heap: zero VMM allocation granularity");
+    return gran;
 }
 
 }  // namespace
@@ -308,7 +308,8 @@ void Heap::reserve(std::size_t bytes) {
         throw std::logic_error("cuda::Heap::reserve: already allocated in fallback slab mode");
     }
     CUDA_CHECK(cudaGetDevice(&device_));
-    if (force_fallback_ || !vmm_supported(device_)) {
+    const std::size_t gran = force_fallback_ ? 0 : vmm_granularity_bytes(device_);
+    if (gran == 0) {
         contiguous_ = DeviceBuffer(bytes);
         base_ = reinterpret_cast<std::uintptr_t>(contiguous_.data());
         reserved_bytes_ = bytes;
@@ -317,7 +318,6 @@ void Heap::reserve(std::size_t bytes) {
         return;
     }
     const DriverApi& cu = driver();
-    const std::size_t gran = query_granularity(cu, device_);
     const std::size_t max_alignable = std::numeric_limits<std::size_t>::max() - (gran - 1);
     if (bytes > max_alignable) throw std::bad_alloc();
     const std::size_t aligned = math::align_up(bytes, gran);
@@ -331,12 +331,12 @@ void Heap::reserve(std::size_t bytes) {
 void Heap::ensure_reserved(std::size_t min_bytes) {
     if (base_ != 0 || (is_fallback_ && fallback_noted_)) return;
     CUDA_CHECK(cudaGetDevice(&device_));
-    if (force_fallback_ || is_fallback_ || !vmm_supported(device_)) {
+    const std::size_t gran = (force_fallback_ || is_fallback_) ? 0 : vmm_granularity_bytes(device_);
+    if (gran == 0) {
         enter_fallback();
         return;
     }
     const DriverApi& cu = driver();
-    const std::size_t gran = query_granularity(cu, device_);
     std::size_t free_bytes = 0;
     std::size_t total_bytes = 0;
     CUDA_CHECK(cudaMemGetInfo(&free_bytes, &total_bytes));
