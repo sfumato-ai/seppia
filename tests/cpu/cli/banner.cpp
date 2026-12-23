@@ -234,17 +234,12 @@ void test_dense_16g_embed_host_and_sub_tb_bw() {
 
 void test_user_override_and_spec_off() {
     draft::AutoSpecInput user_in{};
-    user_in.mem_bw_gbps = 1792.0;
-    user_in.vram_total_bytes = 96 * k_gib;
-    user_in.vram_headroom_bytes = 20 * k_gib;
-    user_in.num_experts = 512;
-    user_in.top_k = 8;
     user_in.drafter_kind = draft::Kind::hybrid;
     user_in.has_dflash2_checkpoint = true;
     user_in.checkpoint_block_size = 8;
     user_in.model_max_verify_nodes = 8;
     user_in.weight_format_explicit = true;
-    user_in.explicit_weight_format = weights::DenseFormat::int8;
+    user_in.drafter_format = weights::DenseFormat::int8;
     user_in.max_tokens_explicit = true;
     user_in.explicit_max_tokens = 5;
     const draft::AutoSpecPlan user_plan = draft::solve_auto_spec_budget(user_in);

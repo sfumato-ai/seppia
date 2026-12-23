@@ -429,7 +429,7 @@ std::vector<BuiltFixture> build_all_fixtures(const std::filesystem::path& dummy_
             fp.vision_bytes = 900 * k_mib;
             fp.vision_dynamic_peak_bytes = 1200 * k_mib;
         }
-        fp.drafter_bytes = spec.drafter_mib * k_mib;
+        fp.drafter.storage = gpu::WorkingSet{spec.drafter_mib * k_mib};
         fp.aux_mmap_bytes = spec.aux_mmap_mib * k_mib;
         fp.has_lowbit_gguf_dense = spec.has_lowbit_gguf_dense;
         fp.has_gguf_quant_dense = spec.has_gguf_quant_dense;
@@ -755,7 +755,7 @@ void test_ampere_seal3_host_ple(CheckLog& log, const std::vector<BuiltFixture>& 
     const auto cfg = dflash2::parse_config_json(k_qwen4_dflash2_json);
     const auto base = dflash2::estimate_dflash2_vram_bytes(cfg, weights::DenseFormat::int8,
                                                            cfg.sliding_window, false);
-    log.check(fp.drafter_bytes > base && fp.default_kv_format == kv::Format::int8,
+    log.check(fp.drafter.storage.minimum_bytes > base && fp.default_kv_format == kv::Format::int8,
               k_case, "sm86 probe lost DFlash2 runtime or selected FP8");
     auto req = make_plan_req(512000, kv::Format::seal3, true, 1);
     req.ctx.mode = gpu::CtxMode::auto_fit;
@@ -1139,7 +1139,7 @@ void test_invariant3_resident_moe_slot_floors(CheckLog& log,
                   "estimate_dflash2_vram_bytes int4+UVA=" + std::to_string(df_i4_uva / k_mib) +
                       " MiB out of [400, 440] MiB");
         gpu::ModelFootprint nc_df_fp = nc.footprint;
-        nc_df_fp.drafter_bytes = df_i4_uva;
+        nc_df_fp.drafter.storage = gpu::WorkingSet{df_i4_uva};
         for (std::string_view tier_name : {"24g_4090_sm89", "32g_5090_sm120"}) {
             const std::array<gpu::DeviceSnapshot, 1> d{make_device(find_vram(tier_name))};
             gpu::PlanRequest r_df = r_hyb;

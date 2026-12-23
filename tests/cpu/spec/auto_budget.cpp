@@ -1,11 +1,13 @@
 #include "models/common/spec/auto_budget.h"
 #include "test_support.h"
 
+#include <algorithm>
 #include <array>
 #include <barrier>
 #include <cstddef>
 #include <cstdint>
 #include <exception>
+#include <limits>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -16,121 +18,67 @@ namespace {
 using namespace seppia;
 using namespace seppia::draft;
 
-constexpr std::size_t gib(std::size_t g) noexcept { return g << 30; }
-constexpr std::size_t mib(std::size_t m) noexcept { return m << 20; }
+constexpr std::array formats{weights::DenseFormat::bf16, weights::DenseFormat::int8,
+                             weights::DenseFormat::int4};
 
-AutoSpecInput make_base_dflash(std::size_t vram_gb, double bw_gbps, int experts, int top_k,
-                               double resident_ratio, int block_size = 8) {
+AutoSpecInput make_base_dflash(int block, int cap, weights::DenseFormat format) {
     AutoSpecInput in{};
-    in.mem_bw_gbps = bw_gbps;
-    in.pcie_bw_gbps = 25.0;
-    in.vram_total_bytes = gib(vram_gb);
-    in.vram_headroom_bytes = (vram_gb >= 48) ? gib(20) : (vram_gb >= 24 ? gib(4) : mib(1100));
-    in.num_experts = experts;
-    in.top_k = top_k;
-    in.expert_bytes = (experts > 0) ? mib(88) : 0;
-    in.dense_bytes = (experts > 0) ? gib(3) : gib(16);
-    in.resident_ratio = resident_ratio;
-    in.is_spill_active = (experts > 1 && resident_ratio < 0.999);
     in.drafter_kind = Kind::hybrid;
     in.has_dflash2_checkpoint = true;
-    in.checkpoint_block_size = block_size;
-    in.model_max_verify_nodes = (experts > 256) ? 8 : 16;
-    in.drafter_bf16_bytes = mib(1758);
-    in.drafter_int8_bytes = mib(626);
-    in.preferred_format = weights::DenseFormat::int8;
+    in.checkpoint_block_size = block;
+    in.model_max_verify_nodes = cap;
+    in.drafter_format = format;
     return in;
 }
 
-void test_single_reserve_format_fit() {
-    AutoSpecInput in = make_base_dflash(24, 1008.0, 256, 8, 1.0, 8);
-    in.preferred_format = weights::DenseFormat::bf16;
-
-    in.vram_headroom_bytes = mib(2200);
-    SEPPIA_TEST_EQ(resolve_auto_drafter_format(in), weights::DenseFormat::bf16);
-
-    in.vram_headroom_bytes = mib(1400);
-    SEPPIA_TEST_EQ(resolve_auto_drafter_format(in), weights::DenseFormat::int8);
-
-    in.vram_headroom_bytes = mib(700);
-    SEPPIA_TEST_EQ(resolve_auto_drafter_format(in), weights::DenseFormat::int4);
-
-    in.is_spill_active = true;
-    in.resident_ratio = 0.50;
-    in.vram_headroom_bytes = mib(1400);
-    SEPPIA_TEST_EQ(resolve_auto_drafter_format(in), weights::DenseFormat::int8);
+void test_format_candidates() {
+    for (std::size_t i = 0; i < formats.size(); ++i) {
+        const auto automatic = dflash2_formats(formats[i], false);
+        const auto forced = dflash2_formats(formats[i], true);
+        SEPPIA_TEST_EQ(automatic.size(), formats.size() - i);
+        SEPPIA_TEST_EQ(forced.size(), 1u);
+        SEPPIA_TEST_EQ(forced.front(), formats[i]);
+        for (std::size_t j = 0; j < automatic.size(); ++j) {
+            SEPPIA_TEST_EQ(automatic[j], formats[i + j]);
+        }
+    }
+    for (const bool forced : {false, true}) {
+        SEPPIA_TEST_CHECK(dflash2_formats(weights::DenseFormat::exl3, forced).empty());
+    }
 }
 
-void test_hardware_vram_residency_matrix() {
-    constexpr std::array<std::size_t, 7> k_vrams = {12, 16, 24, 32, 48, 80, 96};
-    constexpr std::array<double, 6> k_bws = {255.0, 504.0, 760.0, 1008.0, 1555.0, 1792.0};
-    constexpr std::array<double, 5> k_res = {0.20, 0.40, 0.60, 0.80, 1.00};
-    struct Geom {
-        int experts;
-        int top_k;
-        int block;
-    };
-    constexpr std::array<Geom, 3> k_geoms = {{
-        {0, 0, 16},
-        {128, 8, 8},
-        {512, 10, 16},
-    }};
-
-    for (std::size_t vram : k_vrams) {
-        for (double bw : k_bws) {
-            for (double r : k_res) {
-                for (const Geom& g : k_geoms) {
-                    const AutoSpecInput in =
-                        make_base_dflash(vram, bw, g.experts, g.top_k, r, g.block);
-                    const AutoSpecPlan p = solve_auto_spec_budget(in);
-                    SEPPIA_TEST_CHECK(p.is_auto);
-                    SEPPIA_TEST_CHECK(p.max_verify_nodes >= 2 &&
-                                      p.max_verify_nodes <= in.model_max_verify_nodes);
-                    SEPPIA_TEST_EQ(p.max_verify_nodes,
-                                   std::min(g.block, in.model_max_verify_nodes));
-                    SEPPIA_TEST_CHECK(p.summary_label.find("auto") != std::string::npos);
-                    SEPPIA_TEST_CHECK(p.summary_label.find("Suffix") != std::string::npos);
-                    SEPPIA_TEST_EQ(p.drafter_format, weights::DenseFormat::int8);
+void test_width_format_matrix() {
+    constexpr int max = std::numeric_limits<int>::max();
+    for (const auto format : formats) {
+        for (int cap = 2; cap <= 16; ++cap) {
+            for (int block = 2; block <= 16; ++block) {
+                for (int passes : {1, 2, 3, max}) {
+                    AutoSpecInput in = make_base_dflash(block, cap, format);
+                    in.max_dflash2_cascade_passes = passes;
+                    const AutoSpecPlan automatic = solve_auto_spec_budget(in);
+                    SEPPIA_TEST_CHECK(automatic.is_auto);
+                    SEPPIA_TEST_EQ(automatic.max_verify_nodes,
+                                   std::min<int64_t>(cap, int64_t{block} * passes));
+                    SEPPIA_TEST_EQ(automatic.drafter_format, format);
+                    SEPPIA_TEST_CHECK(automatic.summary_label.find("Suffix") != std::string::npos);
+                    in.max_tokens_explicit = true;
+                    for (int limit = 1; limit <= 17; ++limit) {
+                        in.explicit_max_tokens = limit == 17 ? max : limit;
+                        const AutoSpecPlan forced = solve_auto_spec_budget(in);
+                        SEPPIA_TEST_CHECK(!forced.is_auto);
+                        SEPPIA_TEST_EQ(forced.max_verify_nodes, std::min(limit + 1, cap));
+                        SEPPIA_TEST_EQ(forced.drafter_format, format);
+                        SEPPIA_TEST_EQ(forced.initial_mtp_depth, 0);
+                    }
                 }
             }
         }
     }
-
-    const AutoSpecInput dense_32g = make_base_dflash(32, 1792.0, 0, 0, 1.0, 16);
-    const AutoSpecPlan p_dense = solve_auto_spec_budget(dense_32g);
-    SEPPIA_TEST_EQ(p_dense.max_verify_nodes, 16);
-
-    AutoSpecInput moe256_24g = make_base_dflash(24, 1008.0, 256, 8, 1.0, 8);
-    moe256_24g.expert_bytes = mib(65);
-    moe256_24g.dense_bytes = gib(3);
-    moe256_24g.drafter_int8_bytes = mib(336);
-    const AutoSpecPlan p_res256 = solve_auto_spec_budget(moe256_24g);
-    SEPPIA_TEST_EQ(p_res256.max_verify_nodes, 8);
-    SEPPIA_TEST_EQ(p_res256.drafter_format, weights::DenseFormat::int8);
-
-    AutoSpecInput moe512_96g = make_base_dflash(96, 1792.0, 512, 10, 1.0, 16);
-    moe512_96g.drafter_int8_bytes = mib(918);
-    const AutoSpecPlan p_res512 = solve_auto_spec_budget(moe512_96g);
-    SEPPIA_TEST_EQ(p_res512.max_verify_nodes, 8);
-    SEPPIA_TEST_EQ(p_res512.drafter_format, weights::DenseFormat::int8);
-
-    AutoSpecInput bf16_dense = make_base_dflash(48, 1008.0, 0, 0, 1.0, 16);
-    bf16_dense.preferred_format = weights::DenseFormat::bf16;
-    const AutoSpecPlan p_bf16 = solve_auto_spec_budget(bf16_dense);
-    SEPPIA_TEST_EQ(p_bf16.drafter_format, weights::DenseFormat::bf16);
-    SEPPIA_TEST_CHECK(p_bf16.summary_label.find("bf16") != std::string::npos);
 }
 
 void test_mtp_and_user_overrides() {
     AutoSpecInput mtp_res{};
-    mtp_res.mem_bw_gbps = 1792.0;
-    mtp_res.vram_total_bytes = gib(96);
-    mtp_res.vram_headroom_bytes = gib(24);
-    mtp_res.num_experts = 512;
-    mtp_res.top_k = 10;
-    mtp_res.expert_bytes = mib(88);
-    mtp_res.dense_bytes = gib(3);
-    mtp_res.resident_ratio = 1.0;
+    mtp_res.drafter_format = weights::DenseFormat::int4;
     mtp_res.drafter_kind = Kind::hybrid;
     mtp_res.has_dflash2_checkpoint = false;
     mtp_res.model_max_verify_nodes = 8;
@@ -153,7 +101,7 @@ void test_mtp_and_user_overrides() {
     mtp_user.max_tokens_explicit = true;
     mtp_user.explicit_max_tokens = 3;
     mtp_user.weight_format_explicit = true;
-    mtp_user.explicit_weight_format = weights::DenseFormat::bf16;
+    mtp_user.drafter_format = weights::DenseFormat::bf16;
     const AutoSpecPlan p_mtp_user = solve_auto_spec_budget(mtp_user);
     SEPPIA_TEST_CHECK(!p_mtp_user.is_auto);
     SEPPIA_TEST_EQ(p_mtp_user.initial_mtp_depth, 3);
@@ -161,9 +109,9 @@ void test_mtp_and_user_overrides() {
     SEPPIA_TEST_CHECK(p_mtp_user.summary_label.find("user") != std::string::npos);
     SEPPIA_TEST_CHECK(p_mtp_user.summary_label.find("bf16") != std::string::npos);
 
-    AutoSpecInput df_user = make_base_dflash(24, 1008.0, 512, 10, 0.30, 16);
+    AutoSpecInput df_user = make_base_dflash(16, 8, weights::DenseFormat::int8);
     df_user.weight_format_explicit = true;
-    df_user.explicit_weight_format = weights::DenseFormat::bf16;
+    df_user.drafter_format = weights::DenseFormat::bf16;
     df_user.max_tokens_explicit = true;
     df_user.explicit_max_tokens = 5;
     const AutoSpecPlan p_df_user = solve_auto_spec_budget(df_user);
@@ -185,7 +133,7 @@ void test_mtp_and_user_overrides() {
 }
 
 void test_dflash2_cascade_passes_capability() {
-    AutoSpecInput single_pass = make_base_dflash(24, 1008.0, 256, 8, 1.0, 8);
+    AutoSpecInput single_pass = make_base_dflash(8, 16, weights::DenseFormat::int8);
     single_pass.model_max_verify_nodes = 16;
     single_pass.max_dflash2_cascade_passes = 1;
     const AutoSpecPlan p1 = solve_auto_spec_budget(single_pass);
@@ -221,12 +169,9 @@ void test_concurrent_tsan() {
             sync_point.arrive_and_wait();
             try {
                 for (int r = 0; r < 64; ++r) {
-                    const double bw = 255.0 + 200.0 * ((t + r) % 8);
-                    const double res = 0.20 + 0.20 * ((t + r) % 5);
-                    const int exps = ((t + r) % 3 == 0) ? 0 : (((t + r) % 3 == 1) ? 128 : 512);
-                    const AutoSpecInput in =
-                        make_base_dflash(16u + 16u * ((t + r) % 5), bw, exps, exps > 0 ? 8 : 0, res,
-                                         16);
+                    const std::size_t i = static_cast<std::size_t>(t + r) % formats.size();
+                    const auto choices = dflash2_formats(formats[i], false);
+                    const auto in = make_base_dflash(2 + (t + r) % 15, 16, choices.front());
                     const AutoSpecPlan p = solve_auto_spec_budget(in);
                     SEPPIA_TEST_CHECK(p.max_verify_nodes >= 2 &&
                                       p.max_verify_nodes <= in.model_max_verify_nodes);
@@ -246,8 +191,8 @@ void test_concurrent_tsan() {
 
 int main() {
     return seppia::test::run("spec_auto_budget", [] {
-        test_single_reserve_format_fit();
-        test_hardware_vram_residency_matrix();
+        test_format_candidates();
+        test_width_format_matrix();
         test_mtp_and_user_overrides();
         test_dflash2_cascade_passes_capability();
         test_concurrent_tsan();

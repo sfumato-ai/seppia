@@ -213,7 +213,26 @@ gpu::ModelFootprint probe_inkling2_footprint(const FootprintProbeInput& in) {
     FootprintProbeInput eff = in;
     if (eff.config.hidden == 0) eff.config = default_config();
     const ModelConfig& cfg = eff.config;
-    gpu::ModelFootprint fp = probe_standard_footprint(eff, k_inkling2_schema);
+    auto select = [](DenseTensor& tensor, const FootprintProbeInput& input,
+                     const checkpoint::Bundle&) {
+        if (tensor.role == DenseRole::head && tensor.weight.rows >= k_vocab_unpadded &&
+            tensor.weight.cols == input.config.hidden) {
+            tensor.weight.rows = k_logits_stride;
+            if (!tensor.floating() && tensor.src.storage != weights::Storage::nvfp4_ggml) {
+                const auto bytes = weights::storage_bytes(tensor.src.storage, tensor.weight.cols,
+                                                          k_logits_stride);
+                SEPPIA_CHECK(bytes.has_value(), "inkling2 probe: invalid unembed stride");
+                return model::DensePlanes{*bytes};
+            }
+        }
+        if (!tensor.floating() || tensor.role == DenseRole::embed) return tensor.encoded();
+        auto fmt = input.profile.precision.dense;
+        if (tensor.role == DenseRole::head && fmt == weights::DenseFormat::mxfp8) {
+            fmt = weights::DenseFormat::fp8;
+        }
+        return tensor.row_quant(fmt);
+    };
+    gpu::ModelFootprint fp = probe_standard_footprint(eff, k_inkling2_schema, nullptr, select);
     fp.supports_nvme_experts = false;
     fill_gqa_kv_footprints(cfg, fp, kv::Format::k8v4, true);
 

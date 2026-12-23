@@ -1,8 +1,10 @@
 #pragma once
 
+#include "seppia/draft.h"
 #include "seppia/gpu.h"
 #include "seppia/gpu_facts.h"
 #include "seppia/kv.h"
+#include "seppia/memory_cost.h"
 #include "seppia/tier.h"
 #include "seppia/types.h"
 
@@ -20,38 +22,6 @@ namespace seppia::gpu {
 
 inline constexpr std::size_t k_cublas_prewarm_bytes = std::size_t{180} << 20;
 inline constexpr std::size_t k_dense_fp8_repack_reserve_bytes = std::size_t{564} << 20;
-inline constexpr std::size_t k_kv_grow_headroom_bytes = std::size_t{128} << 20;
-inline constexpr int k_kv_grow_steady_tokens = 8192;
-
-constexpr std::size_t kv_grow_overhead_bytes(std::size_t target_kv_bytes,
-                                             std::size_t initial_kv_bytes,
-                                             std::size_t vmm_rounding_bytes) noexcept {
-    if (target_kv_bytes <= initial_kv_bytes) return 0;
-    const std::size_t growth_bytes = target_kv_bytes - initial_kv_bytes;
-    const std::size_t headroom =
-        growth_bytes < k_kv_grow_headroom_bytes ? growth_bytes : k_kv_grow_headroom_bytes;
-    return headroom <= (static_cast<std::size_t>(-1) - vmm_rounding_bytes)
-               ? (headroom + vmm_rounding_bytes)
-               : static_cast<std::size_t>(-1);
-}
-
-constexpr std::size_t max_kv_bytes_for_grow_budget(std::size_t avail_max_bytes,
-                                                   std::size_t initial_kv_bytes,
-                                                   std::size_t vmm_rounding_bytes) noexcept {
-    const std::size_t init_plus_round =
-        initial_kv_bytes <= (static_cast<std::size_t>(-1) - vmm_rounding_bytes)
-            ? (initial_kv_bytes + vmm_rounding_bytes)
-            : static_cast<std::size_t>(-1);
-    if (avail_max_bytes <= init_plus_round) {
-        return avail_max_bytes < initial_kv_bytes ? avail_max_bytes : initial_kv_bytes;
-    }
-    const std::size_t rem = avail_max_bytes - init_plus_round;
-    if (rem >= k_kv_grow_headroom_bytes * 2u) {
-        return avail_max_bytes - k_kv_grow_headroom_bytes - vmm_rounding_bytes;
-    }
-    return initial_kv_bytes + rem / 2u;
-}
-
 enum class ExpertBacking : uint8_t {
     none = 0,
     pinned_ram = 1,
@@ -80,6 +50,7 @@ struct DeviceSnapshot {
     bool is_unified_memory = false;
     bool supports_p2p_to_primary = false;
     bool is_blas_prewarmed = false;
+    std::size_t vmm_granularity_bytes = 0;
 };
 
 struct HostSnapshot {
@@ -111,6 +82,28 @@ struct LayerExpertFootprint {
     bool is_resident_preferred = false;
 };
 
+struct WorkingSet {
+    std::size_t minimum_bytes = 0;
+    std::size_t preferred_bytes = 0;
+
+    constexpr WorkingSet() = default;
+    constexpr explicit WorkingSet(std::size_t fixed) noexcept : WorkingSet(fixed, fixed) {}
+    constexpr WorkingSet(std::size_t minimum, std::size_t preferred) noexcept
+        : minimum_bytes(minimum), preferred_bytes(preferred) {}
+
+    constexpr std::size_t upgrade_bytes() const noexcept {
+        return preferred_bytes > minimum_bytes ? preferred_bytes - minimum_bytes : 0;
+    }
+};
+
+struct DrafterLayout {
+    WorkingSet storage{};
+    std::size_t neural_slot_bytes = 0;
+    int max_neural_slots = 0;
+    weights::Dense unembed{};
+    std::vector<draft::Placement> choices;
+};
+
 struct ModelFootprint {
     std::size_t static_dense_bytes = 0;
     std::size_t embed_bytes = 0;
@@ -119,8 +112,7 @@ struct ModelFootprint {
     std::size_t pruned_unembed_bytes = 0;
     std::size_t vision_bytes = 0;
     std::size_t vision_dynamic_peak_bytes = 0;
-    std::size_t drafter_bytes = 0;
-    std::size_t drafter_headroom_bytes = 0;
+    DrafterLayout drafter{};
     std::size_t lora_bytes = 0;
     std::size_t aux_pinned_ram_bytes = 0;
     std::size_t aux_mmap_bytes = 0;
@@ -132,8 +124,7 @@ struct ModelFootprint {
     bool has_slot_checkpoints = false;
     std::size_t bytes_per_slot_state = 0;
     std::size_t bytes_per_checkpoint = 0;
-    std::size_t prefill_peak_bytes = 0;
-    std::size_t prefill_headroom_bytes = 0;
+    WorkingSet prefill{};
     std::size_t decode_scratch_bytes = 0;
     std::size_t graph_overhead_bytes = 0;
     std::size_t vmm_plane_overhead_per_layer_bytes = 0;
@@ -176,6 +167,15 @@ struct PlanRequest {
     bool has_dynamic_moe_lora = false;
     bool lm_head_q6 = false;
     bool is_vision_explicit = false;
+
+    constexpr CtxLimit context_limit(const ModelFootprint& fp) const noexcept {
+        if (kv_pool_tokens) return {CtxMode::fixed, *kv_pool_tokens};
+        if (ctx.mode == CtxMode::auto_fit && fp.max_position_embeddings > 0 &&
+            fp.max_position_embeddings < ctx.tokens) {
+            return {CtxMode::auto_fit, fp.max_position_embeddings};
+        }
+        return ctx;
+    }
 };
 
 struct LayerExpertPlan {
@@ -224,6 +224,7 @@ static_assert(!std::is_polymorphic_v<SpecPlanSummary>);
 
 struct MemoryPlan {
     bool is_feasible = false;
+    std::optional<draft::Placement> drafter_placement;
     std::string reject_reason;
     kv::Format resolved_kv_format = kv::Format::fp8;
     bool is_embed_host = false;

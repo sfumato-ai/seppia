@@ -36,7 +36,11 @@ std::size_t choose_default_reserve_bytes(std::size_t total_vram_bytes,
                                          std::size_t min_bytes = 0) noexcept;
 std::size_t next_reserve_retry_bytes(std::size_t current_bytes, std::size_t floor_bytes,
                                      std::size_t granularity_bytes) noexcept;
-bool vmm_supported(int device = -1) noexcept;
+std::size_t vmm_granularity_bytes(int device = -1) noexcept;
+
+inline bool vmm_supported(int device = -1) noexcept {
+    return vmm_granularity_bytes(device) != 0;
+}
 
 class Heap {
   public:

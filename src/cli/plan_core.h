@@ -1,20 +1,13 @@
 #pragma once
 
-#include "seppia/engine.h"
-#include "seppia/memory_plan.h"
+#include "engine/options.h"
 
 #include <functional>
 #include <iostream>
-#include <vector>
 
 namespace seppia::cli {
 
-struct PlanHardware {
-    std::vector<gpu::DeviceSnapshot> devices;
-    gpu::HostSnapshot host{};
-    bool vmm_supported = true;
-};
-
+using seppia::PlanHardware;
 using PlanHardwareProbe = std::function<PlanHardware(const Options&)>;
 
 int run_plan_options(const Options& options, bool as_json, const PlanHardwareProbe& probe_hw,

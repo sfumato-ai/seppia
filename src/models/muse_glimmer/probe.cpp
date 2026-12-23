@@ -141,7 +141,15 @@ gpu::ModelFootprint compute_footprint(const FootprintProbeInput& in) {
     FootprintProbeInput eff = in;
     eff.config = arch.to_model_config();
     const ModelConfig& cfg = eff.config;
-    gpu::ModelFootprint fp = probe_standard_footprint(eff, k_muse_glimmer_schema);
+    auto select = [](DenseTensor& tensor, const FootprintProbeInput& input,
+                     const checkpoint::Bundle&) {
+        if (tensor.role == DenseRole::embed) return tensor.encoded();
+        if (tensor.floating() && tensor.role == DenseRole::dense) {
+            return tensor.row_quant(input.profile.precision.dense);
+        }
+        return tensor.encoded(input.facts.cc_major >= 8, true);
+    };
+    gpu::ModelFootprint fp = probe_standard_footprint(eff, k_muse_glimmer_schema, nullptr, select);
     fp.supports_nvme_experts = false;
 
     const bool has_fp8 =

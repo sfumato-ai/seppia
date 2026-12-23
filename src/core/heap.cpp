@@ -115,27 +115,27 @@ CUmemAllocationProp make_prop(int device) noexcept {
     return prop;
 }
 
-bool probe_vmm(int device) noexcept {
+std::size_t probe_vmm(int device) noexcept {
     const DriverLoad& dl = load_driver();
-    if (!dl.loaded) return false;
-    if (dl.api.init(0) != CUDA_SUCCESS) return false;
+    if (!dl.loaded) return 0;
+    if (dl.api.init(0) != CUDA_SUCCESS) return 0;
     CUdevice cu_dev = 0;
-    if (dl.api.device_get(&cu_dev, device) != CUDA_SUCCESS) return false;
+    if (dl.api.device_get(&cu_dev, device) != CUDA_SUCCESS) return 0;
     int supported = 0;
     if (dl.api.device_get_attribute(
             &supported, CU_DEVICE_ATTRIBUTE_VIRTUAL_MEMORY_MANAGEMENT_SUPPORTED, cu_dev) !=
             CUDA_SUCCESS ||
         supported == 0) {
-        return false;
+        return 0;
     }
     const CUmemAllocationProp prop = make_prop(static_cast<int>(cu_dev));
     std::size_t gran = 0;
     if (dl.api.mem_get_granularity(&gran, &prop, CU_MEM_ALLOC_GRANULARITY_MINIMUM) !=
             CUDA_SUCCESS ||
         gran == 0) {
-        return false;
+        return 0;
     }
-    return true;
+    return gran;
 }
 
 std::size_t query_granularity(const DriverApi& cu, int device) {
@@ -190,22 +190,20 @@ std::size_t next_reserve_retry_bytes(std::size_t current_bytes, std::size_t floo
     return next < current_bytes ? next : 0;
 }
 
-bool vmm_supported(int device) noexcept {
-    if (device == -1) {
-        if (cudaGetDevice(&device) != cudaSuccess) {
-            (void)cudaGetLastError();
-            return false;
-        }
+std::size_t vmm_granularity_bytes(int device) noexcept {
+    if (device == -1 && cudaGetDevice(&device) != cudaSuccess) {
+        (void)cudaGetLastError();
+        return 0;
     }
-    if (device < 0) return false;
+    if (device < 0) return 0;
     if (device >= k_max_cached_devices) return probe_vmm(device);
-    static std::array<std::atomic<int8_t>, k_max_cached_devices> cache{};
-    const int8_t cached = cache[static_cast<std::size_t>(device)].load(std::memory_order_acquire);
-    if (cached != 0) return cached == 2;
-    const bool ok = probe_vmm(device);
-    cache[static_cast<std::size_t>(device)].store(ok ? int8_t{2} : int8_t{1},
-                                                  std::memory_order_release);
-    return ok;
+    static std::array<std::atomic<std::size_t>, k_max_cached_devices> cache{};
+    auto& entry = cache[static_cast<std::size_t>(device)];
+    const auto cached = entry.load(std::memory_order_relaxed);
+    if (cached != 0) return cached;
+    const auto granularity = probe_vmm(device);
+    if (granularity != 0) entry.store(granularity, std::memory_order_relaxed);
+    return granularity;
 }
 
 VmmChunk::~VmmChunk() noexcept { reset(); }

@@ -999,6 +999,17 @@ if(SEPPIA_BUILD_TESTS)
   enable_testing()
 
   add_custom_target(seppia_cpu_tests)
+
+  find_program(SEPPIA_CBMC_EXECUTABLE cbmc)
+  find_program(SEPPIA_PYTHON_EXECUTABLE python3)
+  if(SEPPIA_CBMC_EXECUTABLE AND SEPPIA_PYTHON_EXECUTABLE)
+    add_custom_target(prove_memory_layout
+      COMMAND "${SEPPIA_PYTHON_EXECUTABLE}" scripts/prove_memory_layout.py
+              --cbmc "${SEPPIA_CBMC_EXECUTABLE}"
+      WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+      SOURCES tests/formal/memory_cost.cpp include/seppia/memory_cost.h
+      VERBATIM)
+  endif()
   if(SEPPIA_ENABLE_CUDA)
     add_custom_target(seppia_l0_tests)
     add_custom_target(seppia_l1_tests)

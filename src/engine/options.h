@@ -1,5 +1,6 @@
 #pragma once
 
+#include "models/common/dflash2_config.h"
 #include "models/common/registry.h"
 #include "models/common/spec/auto_budget.h"
 #include "seppia/engine.h"
@@ -91,6 +92,13 @@ DrafterResolution resolve_drafter(const ResolvedOptions& resolved,
                                   bool dropped_for_vram = false);
 gpu::PlanRequest build_plan_request(const ResolvedOptions& resolved, bool has_drafter);
 
+struct PlanHardware {
+    std::vector<gpu::DeviceSnapshot> devices;
+    gpu::HostSnapshot host{};
+    bool vmm_supported = true;
+    dflash2::MeasurePlacementsFn measure_drafter = nullptr;
+};
+
 struct MemoryPlanResult {
     gpu::MemoryPlan plan{};
     gpu::ModelFootprint footprint{};
@@ -100,38 +108,22 @@ struct MemoryPlanResult {
     bool vmm_supported = false;
     bool drafter_dropped_for_vram = false;
     bool has_dflash2_path = false;
-    std::string probe_warning;
+    bool drafter_required = false;
+    bool drafter_measurement_deferred = false;
+    bool reduced_draft_format = false;
 
     bool has_drafter() const noexcept { return resolved.profile.drafter != draft::Kind::none; }
 };
 
 MemoryPlanResult plan_model_memory(const Options& options, models::DetectedModel detected,
-                                   std::span<const gpu::DeviceSnapshot> devices,
-                                   const gpu::HostSnapshot& host, bool vmm_supported,
-                                   bool enable_spec = true);
+                                   const PlanHardware& hardware, bool enable_spec = true);
 models::RuntimeConfig build_runtime_config(const MemoryPlanResult& selection,
                                            bool allow_pruned_unembed, bool enable_multi_shape = false);
 DrafterResolution validate_runtime_drafter(const MemoryPlanResult& selection,
                                            bool has_native_mtp, bool has_shared_embed);
 
-struct AutoSpecContext {
-    gpu::Facts facts{};
-    ModelConfig model{};
-    gpu::ResidencySummary residency{};
-    draft::Kind drafter_kind = draft::Kind::none;
-    std::optional<std::filesystem::path> dflash2_path;
-    bool has_dflash2_path = false;
-    bool is_spill_active = false;
-    std::size_t avail_vram_bytes = 0;
-    std::size_t vram_headroom_bytes = 0;
-    int draft_ctx_tokens = 0;
-    std::string* probe_warning = nullptr;
-    models::ArchFamily family = models::ArchFamily::unknown;
-    std::size_t drafter_budgeted_bytes = 0;
-    std::string drafter_off_reason;
-};
-
-draft::AutoSpecPlan plan_auto_spec(const ResolvedOptions& resolved, const gpu::MemoryPlan& plan,
-                                   const AutoSpecContext& ctx);
+draft::AutoSpecPlan plan_auto_spec(const ResolvedOptions& resolved,
+                                   const models::DetectedModel& detected,
+                                   const DrafterResolution& choice, int dflash2_block_size = 0);
 
 }  // namespace seppia

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "seppia/memory_cost.h"
 #include "seppia/types.h"
 
 #include <algorithm>
@@ -9,19 +10,8 @@
 
 namespace seppia::vram {
 
-inline constexpr std::size_t k_ctx_overhead_bytes = std::size_t{450} << 20;
 inline constexpr std::size_t k_min_safety_bytes = std::size_t{128} << 20;
 inline constexpr std::size_t k_max_safety_bytes = std::size_t{512} << 20;
-
-constexpr std::size_t sat_add(std::size_t a, std::size_t b) noexcept {
-    return a > std::numeric_limits<std::size_t>::max() - b
-               ? std::numeric_limits<std::size_t>::max()
-               : a + b;
-}
-
-constexpr std::size_t sat_sub(std::size_t a, std::size_t b) noexcept {
-    return a > b ? a - b : std::size_t{0};
-}
 
 constexpr std::size_t mul_div_floor(std::size_t val, std::size_t num, std::size_t den) noexcept {
     if (den == 0 || val == 0 || num == 0) return 0;
@@ -71,27 +61,6 @@ constexpr std::size_t safety_bytes(std::size_t raw_bytes) noexcept {
 
 constexpr std::size_t budget_from_raw(std::size_t raw_bytes) noexcept {
     return sat_sub(raw_bytes, safety_bytes(raw_bytes));
-}
-
-constexpr std::size_t budget_floor_bytes(std::size_t initial_free_bytes,
-                                         std::size_t budget_bytes) noexcept {
-    if (budget_bytes == 0) return 0;
-    return sat_sub(initial_free_bytes, sat_sub(budget_bytes, k_ctx_overhead_bytes));
-}
-
-constexpr std::size_t effective_floor_bytes(std::size_t os_floor_bytes,
-                                            std::size_t initial_free_bytes,
-                                            std::size_t budget_bytes) noexcept {
-    return std::max(os_floor_bytes, budget_floor_bytes(initial_free_bytes, budget_bytes));
-}
-
-constexpr std::size_t usable_with_floor(std::size_t hw_bytes, std::size_t os_floor,
-                                        std::size_t cap_bytes,
-                                        std::size_t fixed_bytes = 0) noexcept {
-    const std::size_t hw_limit = sat_sub(hw_bytes, os_floor);
-    const std::size_t cap_limit =
-        cap_bytes > 0 ? sat_sub(cap_bytes, k_ctx_overhead_bytes) : hw_limit;
-    return sat_sub(std::min(hw_limit, cap_limit), fixed_bytes);
 }
 
 constexpr std::size_t usable_above_floor(std::size_t cuda_free_bytes, std::size_t nvml_free_bytes,

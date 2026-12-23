@@ -1533,13 +1533,13 @@ void test_qwen4_prefill_scratch_probe_finalize_allocate_parity() {
     const gpu::ModelFootprint fp = fam->probe_footprint(pin);
     const std::size_t expected_2k = std::size_t{2048} * static_cast<std::size_t>(cfg.hidden) * 56u;
     const std::size_t expected_4k = std::size_t{4096} * static_cast<std::size_t>(cfg.hidden) * 56u;
-    SEPPIA_TEST_EQ(fp.prefill_peak_bytes, expected_2k);
-    SEPPIA_TEST_EQ(fp.prefill_headroom_bytes, expected_4k - expected_2k);
+    SEPPIA_TEST_EQ(fp.prefill.minimum_bytes, expected_2k);
+    SEPPIA_TEST_EQ(fp.prefill.upgrade_bytes(), expected_4k - expected_2k);
 
     models::FootprintProbeInput pin2k = pin;
     pin2k.profile.prefill_chunk_tokens = 2048;
     const gpu::ModelFootprint fp2k = fam->probe_footprint(pin2k);
-    SEPPIA_TEST_EQ(fp2k.prefill_headroom_bytes, std::size_t{0});
+    SEPPIA_TEST_EQ(fp2k.prefill.upgrade_bytes(), std::size_t{0});
 
     const auto scratch_fn = [&](int chunk) noexcept -> std::size_t {
         return std::max<std::size_t>(
@@ -1696,7 +1696,8 @@ void test_modelopt_nvfp4_radixark_qwen4_bundle() {
     SEPPIA_TEST_CHECK(!fp.moe_layers.empty());
     SEPPIA_TEST_CHECK(fp.moe_layers[0].expert_slab_bytes > 0);
     SEPPIA_TEST_EQ(fp.aux_mmap_bytes, ple_s0.size() + ple_s1.size() + ple_sc_bytes.size());
-    SEPPIA_TEST_EQ(fp.lm_head_bytes, head_bf16.size());
+    SEPPIA_TEST_EQ(fp_in.profile.precision.dense, weights::DenseFormat::int8);
+    SEPPIA_TEST_EQ(fp.lm_head_bytes, 512u * 256u + 512u * sizeof(float));
 
     q4::PleHostTable ple_tbl;
     const q4::PleParams pp = make_small_ple_params(32, 128);

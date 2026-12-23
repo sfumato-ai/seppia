@@ -108,18 +108,20 @@ bool bundle_has_mtp(const std::filesystem::path& path, int trunk_blocks) noexcep
 }
 
 std::size_t probe_extra_mtp_bytes(const FootprintProbeInput& in, int trunk_blocks,
-                                  bool& found_mtp) noexcept {
+                                  bool& found_mtp) {
     std::size_t total = 0;
     if (in.drafter_path.has_value() && !in.drafter_path->empty()) {
         if (bundle_has_mtp(*in.drafter_path, trunk_blocks)) found_mtp = true;
-        total += probe_external_drafter_footprint(*in.drafter_path, in.profile).bytes;
+        total = vram::sat_add(
+            total, probe_external_drafter_footprint(*in.drafter_path, in.profile).storage.minimum_bytes);
     }
     for (const auto& ew : in.extra_weights) {
         if (ew.empty()) continue;
         if (in.drafter_path.has_value() && ew == *in.drafter_path) continue;
         if (bundle_has_mtp(ew, trunk_blocks)) {
             found_mtp = true;
-            total += probe_external_drafter_footprint(ew, in.profile).bytes;
+            total = vram::sat_add(
+            total, probe_external_drafter_footprint(ew, in.profile).storage.minimum_bytes);
         }
     }
     return total;
@@ -160,32 +162,49 @@ gpu::ModelFootprint probe_nemochonk_footprint(const FootprintProbeInput& in) {
             ? in.facts.has_block_scaled_mma
             : (in.profile.precision.dense == weights::DenseFormat::mxfp8);
 
-    const bool is_safetensors_ckpt = [&]() {
-        if (in.model_path.empty()) return false;
-        const std::filesystem::path resolved = checkpoint::try_resolve_model_path(in.model_path);
-        std::error_code ec;
-        if (!std::filesystem::exists(resolved, ec) || ec) return false;
-        if (checkpoint::is_gguf_file(resolved)) return false;
-        try {
-            return !checkpoint::open_primary_gguf(resolved);
-        } catch (...) {
-            return false;
-        }
-    }();
-
-    const bool use_online_mxfp8_est =
-        is_safetensors_ckpt && has_block_scaled &&
-        in.profile.precision.dense == weights::DenseFormat::mxfp8;
-    const bool use_qat_only_mxfp8_est =
-        is_safetensors_ckpt && has_block_scaled &&
-        in.profile.precision.dense == weights::DenseFormat::fp8;
     FootprintProbeInput probe_in = in;
     probe_in.config = cfg;
-    if (is_safetensors_ckpt && !use_online_mxfp8_est &&
-        probe_in.profile.precision.dense != weights::DenseFormat::q8_0 &&
-        probe_in.profile.precision.dense != weights::DenseFormat::q6_k) {
-        probe_in.profile.precision.dense = weights::DenseFormat::bf16;
-    }
+    auto select = [&](DenseTensor& tensor, const FootprintProbeInput& input,
+                      const checkpoint::Bundle& bundle) -> model::DensePlanes {
+        using F = weights::DenseFormat;
+        const auto& src = tensor.src;
+        if (src.source_container == weights::Container::gguf) return tensor.encoded(false, true);
+        if (src.name.ends_with(".qscale_weight")) return {};
+        if (!tensor.floating() || tensor.role == DenseRole::embed ||
+            (tensor.weight.cols % 32) != 0) {
+            return tensor.encoded();
+        }
+        const auto fmt = input.profile.precision.dense;
+        const auto key = map_safetensors_key(src.name, arch.schedule);
+        const bool gdp = key && key->block_idx >= 0 &&
+            arch.schedule.blocks[static_cast<std::size_t>(key->block_idx)].mixer == MixerKind::gdp &&
+            src.name.find(".attention.") != std::string::npos;
+        const auto rows = tensor.weight.rows;
+        const auto cols = tensor.weight.cols;
+        if (gdp && (fmt == F::q8_0 || fmt == F::q6_k)) {
+            tensor.weight.format = F::q8_0;
+            return model::split_q8_planes(rows, cols);
+        }
+        if (!has_block_scaled || (fmt != F::mxfp8 && fmt != F::fp8)) return tensor.encoded();
+        const bool online = fmt == F::mxfp8 && (gdp || tensor.role == DenseRole::head);
+        if (!online) {
+            if (!key || !bundle.contains(std::string(strip_tensor_weight_suffix(src.name)) +
+                                           ".qscale_weight")) return tensor.encoded();
+            const auto stem = strip_tensor_weight_suffix(src.name);
+            const auto prefix = std::string(stem.substr(0, stem.rfind('.') + 1));
+            const bool missing_gates = gdp && (!bundle.contains(prefix + "wo_gate.qscale_weight") ||
+                !bundle.contains(prefix + "w_decay.qscale_weight") ||
+                !bundle.contains(prefix + "w_beta.qscale_weight"));
+            const auto& name = key->canonical;
+            const bool reordered = gdp && (name.ends_with(".attn_k.weight") ||
+                name.ends_with(".attn_v.weight") || name.ends_with(".ssm_beta.weight"));
+            if (reordered || is_bf16_excluded_from_mxfp8(name, gdp, missing_gates)) {
+                return tensor.encoded();
+            }
+        }
+        tensor.weight.format = F::mxfp8;
+        return model::mxfp8_planes(rows, cols, true);
+    };
 
     const TensorNamingSchema schema{
         .embed_stems = k_nemochonk_embed_stems,
@@ -195,7 +214,7 @@ gpu::ModelFootprint probe_nemochonk_footprint(const FootprintProbeInput& in) {
     };
 
     checkpoint::Bundle bundle;
-    gpu::ModelFootprint fp = probe_standard_footprint(probe_in, schema, &bundle);
+    gpu::ModelFootprint fp = probe_standard_footprint(probe_in, schema, &bundle, select);
     const bool has_bundle = !in.model_path.empty() && bundle.size() > 0;
     const bool bundle_is_safetensors = has_bundle && bundle.gguf() == nullptr;
     fp.supports_nvme_experts = false;
@@ -205,14 +224,14 @@ gpu::ModelFootprint probe_nemochonk_footprint(const FootprintProbeInput& in) {
         in.profile.drafter != draft::Kind::suffix && in.profile.drafter != draft::Kind::dflash2;
     bool has_mtp = false;
     if (wants_mtp_weights) {
-        has_mtp = arch.mtp.enabled || (fp.drafter_bytes > 0);
+        has_mtp = arch.mtp.enabled || (fp.drafter.storage.minimum_bytes > 0);
         if (has_bundle && !has_mtp) {
             has_mtp = bundle_has_mtp_keys(bundle, arch.schedule.num_blocks());
         }
         const std::size_t extra_mtp_bytes =
             probe_extra_mtp_bytes(in, arch.schedule.num_blocks(), has_mtp);
-        if (extra_mtp_bytes > fp.drafter_bytes) {
-            fp.drafter_bytes = extra_mtp_bytes;
+        if (extra_mtp_bytes > fp.drafter.storage.minimum_bytes) {
+            fp.drafter.storage = gpu::WorkingSet{extra_mtp_bytes};
         }
     }
 
@@ -298,7 +317,7 @@ gpu::ModelFootprint probe_nemochonk_footprint(const FootprintProbeInput& in) {
             static_cast<std::size_t>(std::clamp(in.profile.prefill_chunk_tokens, 64, 512));
         const std::size_t prefill_taps_bytes =
             prefill_chunk * std::size_t{6} * static_cast<std::size_t>(cfg.hidden) * sizeof(uint16_t);
-        fp.prefill_peak_bytes = vram::sat_add(fp.prefill_peak_bytes, prefill_taps_bytes);
+        fp.prefill = gpu::WorkingSet{vram::sat_add(fp.prefill.minimum_bytes, prefill_taps_bytes)};
     }
 
     if (!in.model_path.empty() && cfg.experts > 0) {
@@ -312,20 +331,7 @@ gpu::ModelFootprint probe_nemochonk_footprint(const FootprintProbeInput& in) {
         bool is_exl3 = false;
         bool has_mxfp4_scales = false;
         if (bundle_is_safetensors) {
-            std::size_t qat_bf16_bytes = 0;
             for (std::string_view nm : bundle.names()) {
-                if (use_qat_only_mxfp8_est && nm.ends_with(".qscale_weight") &&
-                    !is_drafter_tensor_name(nm, schema) && !is_vision_tensor_name(nm, schema)) {
-                    const std::string wname =
-                        std::string(nm.substr(0, nm.size() - std::string_view(".qscale_weight").size())) +
-                        ".weight";
-                    if (!is_head_tensor_name(wname, schema) && !is_embed_tensor_name(wname, schema)) {
-                        if (const auto* wti = bundle.find(wname);
-                            wti != nullptr && wti->storage == weights::Storage::bf16) {
-                            qat_bf16_bytes += wti->bytes;
-                        }
-                    }
-                }
                 if (!is_exl3 && nm.find(".experts.0.w1.trellis") != std::string_view::npos) {
                     is_exl3 = true;
                     if (const auto* ti = bundle.find(nm); ti != nullptr) {
@@ -341,10 +347,6 @@ gpu::ModelFootprint probe_nemochonk_footprint(const FootprintProbeInput& in) {
                 if (nm.find(".experts.0.w1.weight_scale") != std::string_view::npos) {
                     has_mxfp4_scales = true;
                 }
-            }
-            if (use_qat_only_mxfp8_est) {
-                const std::size_t saved = (qat_bf16_bytes * 15u) / 32u;
-                if (fp.static_dense_bytes > saved) fp.static_dense_bytes -= saved;
             }
         }
         const std::size_t expected_moe = static_cast<std::size_t>(arch.schedule.num_moe);
@@ -381,8 +383,8 @@ gpu::ModelFootprint probe_nemochonk_footprint(const FootprintProbeInput& in) {
                 : MtpExpertSource{};
         if (mtp_src.is_tierable_mxfp4 && mtp_src.expert_file_bytes > 0) {
             const std::size_t mtp_exp_bytes = mtp_src.expert_file_bytes;
-            fp.drafter_bytes =
-                (fp.drafter_bytes > mtp_exp_bytes) ? (fp.drafter_bytes - mtp_exp_bytes) : 0u;
+            fp.drafter.storage = gpu::WorkingSet{
+                vram::sat_sub(fp.drafter.storage.minimum_bytes, mtp_exp_bytes)};
             fp.moe_layers.push_back(gpu::LayerExpertFootprint{
                 .layer = arch.schedule.num_blocks(),
                 .experts = cfg.experts,

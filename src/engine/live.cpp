@@ -76,19 +76,18 @@ models::RuntimeConfig make_runtime_config(const MemoryPlanResult& selection,
     return build_runtime_config(selection, allow_pruned_unembed, enable_multi_shape);
 }
 
-MemoryPlanResult plan_engine_memory(const Options& options, bool enable_spec) {
-    validate_options(options);
-    kernels::blas::prewarm(options.device_index);
-
-    std::vector<gpu::DeviceSnapshot> devices;
-    devices.reserve(1 + options.peer_gpu_ids.size());
-    devices.push_back(gpu::snapshot_device(options.device_index, options.device_index, true));
-    for (int pid : options.peer_gpu_ids) {
-        devices.push_back(gpu::snapshot_device(pid, options.device_index, false));
+PlanHardware probe_live_hardware(const Options& opt) {
+    kernels::blas::prewarm(opt.device_index);
+    PlanHardware hw{};
+    hw.vmm_supported = cuda::vmm_supported(opt.device_index);
+    hw.devices.reserve(1 + opt.peer_gpu_ids.size());
+    hw.devices.push_back(gpu::snapshot_device(opt.device_index, opt.device_index, true));
+    for (int pid : opt.peer_gpu_ids) {
+        hw.devices.push_back(gpu::snapshot_device(pid, opt.device_index, false));
     }
     const os::CpuFeatures cpu_feat = os::probe_cpu_features();
     const os::CpuTopology cpu_topo = os::probe_cpu_topology();
-    const gpu::HostSnapshot host{
+    hw.host = gpu::HostSnapshot{
         .mem = os::host_mem_info(),
         .pinned_bytes = cuda::PinnedHost::total_pinned_bytes(),
         .pin_limit_bytes = os::host_pin_limit_bytes(),
@@ -99,10 +98,15 @@ MemoryPlanResult plan_engine_memory(const Options& options, bool enable_spec) {
         .supports_avx2 = cpu_feat.has_avx2 && cpu_feat.has_fma && cpu_feat.has_f16c,
         .usable_physical_cores = cpu_topo.usable_physical_cores,
     };
+    hw.measure_drafter = &dflash2::measure_placements;
+    return hw;
+}
 
+MemoryPlanResult plan_engine_memory(const Options& options, bool enable_spec) {
+    validate_options(options);
     register_builtin_models();
-    return plan_model_memory(options, models::detect_model(options.model_path), devices, host,
-                             cuda::vmm_supported(options.device_index), enable_spec);
+    return plan_model_memory(options, models::detect_model(options.model_path),
+                             probe_live_hardware(options), enable_spec);
 }
 
 namespace {
@@ -171,23 +175,13 @@ class LiveEngine final : public Engine {
         draft::Settings draft_settings = resolved.options.drafter;
         const std::size_t vram_floor = cfg.vram_floor_bytes;
         const int draft_ctx = plan.fitted_ctx_tokens;
-        std::size_t draft_reserve_bytes =
-            vram::sat_add(runtime_->finalize_reserve_bytes(), vram_floor);
-        if (!cfg.kv_grow) {
-            draft_reserve_bytes =
-                vram::sat_add(draft_reserve_bytes, runtime_->kv_bytes_for(draft_ctx));
+        if (drafter_kind != draft::Kind::none && !draft_settings.placement) {
+            auto& reserve = draft_settings.vram_reserve_bytes;
+            reserve = vram::sat_add(runtime_->finalize_reserve_bytes(), vram_floor);
+            if (!cfg.kv_grow) reserve = vram::sat_add(reserve, runtime_->kv_bytes_for(draft_ctx));
         }
-        draft_settings.vram_reserve_bytes = draft_reserve_bytes;
 
-        if (!selection.probe_warning.empty()) {
-            perf::state().note("dflash2_auto_quant_probe_failed", selection.probe_warning.c_str());
-            log::warn("dflash2: " + selection.probe_warning);
-        }
-        const auto preferred = resolved.profile.precision.dense == weights::DenseFormat::bf16
-                                   ? weights::DenseFormat::bf16
-                                   : weights::DenseFormat::int8;
-        if (selection.has_dflash2_path && drafter_kind != draft::Kind::none &&
-            !draft_settings.weight_format_explicit && draft_settings.weight_format != preferred) {
+        if (selection.reduced_draft_format && drafter_kind != draft::Kind::none) {
             const std::string note_msg =
                 "auto-selected " + std::string(weights::name_of(draft_settings.weight_format)) +
                 " drafter weights for VRAM budget";
@@ -206,8 +200,13 @@ class LiveEngine final : public Engine {
                                    &shared_weights, draft_ctx, runtime_->stream());
         }
         std::string drafter_off_reason = drafter_res.off_reason;
+        if (drafter_ && drafter_->kind() != drafter_kind) {
+            throw std::runtime_error("loaded drafter differs from the planned kind");
+        }
         if (drafter_kind != draft::Kind::none && !drafter_) {
-            if (options.overrides.drafter) throw std::runtime_error("requested drafter unavailable");
+            if (selection.drafter_required) {
+                throw std::runtime_error("requested drafter unavailable");
+            }
             drafter_off_reason = "runtime does not support planned drafter";
         }
         if (!drafter_off_reason.empty()) {

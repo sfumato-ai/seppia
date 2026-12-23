@@ -395,66 +395,54 @@ void audit_auto_spec_budget_and_mle(AuditReport& r) {
     auto& b_16g_cliff = r.bucket("A1_no_16gib_resident_magic_cliff");
     auto& b_outliers = r.bucket("A1_auto_budget_2000_outlier_fuzz");
 
-    struct GpuCase { const char* name; std::size_t vram_gb; double bw; std::size_t hd_mb; };
-    const std::array<GpuCase, 6> gpus = {{
-        {"3090_22gb", 22, 936.0, 1400},
-        {"3090_24gb", 24, 936.0, 2200},
-        {"4090_24gb", 24, 1008.0, 2400},
-        {"5090_32gb", 32, 1792.0, 9000},
-        {"48gb_ada", 48, 864.0, 24000},
-        {"pro6000_96", 96, 1792.0, 68000},
-    }};
-    for (const auto& g : gpus) {
+    const auto host = make_host(128, 112);
+    const auto cfg = make_dflash2_config();
+    const auto run = [&](const gpu::DeviceSnapshot& card, gpu::ModelFootprint fp,
+                         weights::DenseFormat preference, int block) {
+        fp.drafter = {};
+        for (const auto format : dflash2_formats(preference, false)) {
+            const auto bytes = dflash2::estimate_dflash2_vram_bytes(cfg, format, 2048, false);
+            fp.drafter.choices.push_back({.format = format, .device_bytes = bytes,
+                                          .load_peak_bytes = bytes});
+        }
+        gpu::PlanRequest req{};
+        req.has_drafter = true;
+        req.max_decode_m = 8;
+        req.ctx = {gpu::CtxMode::fixed, 2048};
+        const auto plan = gpu::plan_memory(std::span(&card, 1), host, fp, req);
+        if (!plan.is_feasible) return AutoSpecPlan{.max_verify_nodes = 0};
+        const auto& choice = plan.drafter_placement.value();
+        return solve_auto_spec_budget({.drafter_kind = Kind::hybrid,
+                                       .has_dflash2_checkpoint = true,
+                                       .checkpoint_block_size = block,
+                                       .drafter_format = choice.format});
+    };
+
+    for (const auto& dev : {make_device(0, 22, 22000, 8, 6, 82, 936),
+                            make_device(0, 24, 24000, 8, 6, 82, 936), make_gpu_by_vram(24),
+                            make_gpu_by_vram(32), make_gpu_by_vram(48), make_gpu_by_vram(96)}) {
         for (std::size_t dense_mb : {1800u, 2200u, 2600u}) {
             for (std::size_t exp_mb : {60u, 68u, 80u}) {
-                AutoSpecInput in{};
-                in.mem_bw_gbps = g.bw;
-                in.pcie_bw_gbps = 25.0;
-                in.vram_total_bytes = g.vram_gb * k_gib;
-                in.vram_headroom_bytes = g.hd_mb * k_mib;
-                in.num_experts = 256;
-                in.top_k = 8;
-                in.expert_bytes = exp_mb * k_mib;
-                in.dense_bytes = dense_mb * k_mib;
-                in.resident_ratio = 1.0;
-                in.drafter_kind = Kind::hybrid;
-                in.has_dflash2_checkpoint = true;
-                in.checkpoint_block_size = 8;
-                in.model_max_verify_nodes = 16;
-                in.drafter_bf16_bytes = 1758 * k_mib;
-                in.drafter_int8_bytes = 626 * k_mib;
-                in.preferred_format = weights::DenseFormat::int8;
-                const AutoSpecPlan p = solve_auto_spec_budget(in);
-                std::ostringstream os;
-                os << g.name << " dense=" << dense_mb << "M -> fmt="
-                   << weights::name_of(p.drafter_format) << " T=" << p.max_verify_nodes;
-                b_q4_t8.record(p.max_verify_nodes >= 8 && p.drafter_format != weights::DenseFormat::int4,
-                               os.str());
+                auto fp = make_qwen4_iq4xs().fp;
+                fp.static_dense_bytes = dense_mb * k_mib;
+                for (auto& layer : fp.moe_layers) {
+                    layer.expert_slab_bytes = exp_mb * k_mib / fp.moe_layers.size();
+                }
+                const auto p = run(dev, fp, weights::DenseFormat::int8, 8);
+                b_q4_t8.record(p.max_verify_nodes >= 8 && p.drafter_format == weights::DenseFormat::int8,
+                               "Qwen4 INT8/T8 placement regressed");
             }
         }
     }
 
-    for (double res : {0.25, 0.50, 1.00}) {
-        for (double bw : {936.0, 1008.0, 1792.0}) {
-            AutoSpecInput in{};
-            in.mem_bw_gbps = bw;
-            in.pcie_bw_gbps = 25.0;
-            in.vram_total_bytes = (res < 0.99 ? 24 : 96) * k_gib;
-            in.num_experts = 512;
-            in.top_k = 10;
-            in.expert_bytes = 100 * k_mib;
-            in.dense_bytes = 3200 * k_mib;
-            in.resident_ratio = res;
-            in.is_spill_active = (res < 0.999);
-            in.drafter_kind = Kind::hybrid;
-            in.has_dflash2_checkpoint = false;
-            in.model_max_verify_nodes = 8;
-            in.model_max_mtp_depth = 6;
-            const AutoSpecPlan p = solve_auto_spec_budget(in);
-            std::ostringstream os;
-            os << "res=" << res << " bw=" << bw << " -> init=" << p.initial_mtp_depth
-               << " max_verify=" << p.max_verify_nodes << " (want >=7)";
-            b_mtp6.record(p.max_verify_nodes >= 7, os.str());
+    for (int cap : {7, 8, 16}) {
+        for (int depth : {6, 7, 8}) {
+            const auto p = solve_auto_spec_budget({.drafter_kind = Kind::hybrid,
+                                                   .model_max_verify_nodes = cap,
+                                                   .model_max_mtp_depth = depth,
+                                                   .drafter_format = weights::DenseFormat::int4});
+            b_mtp6.record(p.max_verify_nodes == std::min(cap, depth + 1),
+                          "MTP depth limited below available verify width");
         }
     }
 
@@ -471,95 +459,47 @@ void audit_auto_spec_budget_and_mle(AuditReport& r) {
         }
     }
 
-    for (int E : {0, 128, 256, 512}) {
-        const int K = (E == 0) ? 0 : (E == 512 ? 10 : 8);
-        for (int blk : {4, 8, 16}) {
-            int prev_t = 0;
-            for (double res : {0.10, 0.25, 0.50, 0.75, 0.95, 1.00}) {
-                AutoSpecInput in{};
-                in.mem_bw_gbps = 1008.0;
-                in.vram_total_bytes = 48 * k_gib;
-                in.vram_headroom_bytes = 8 * k_gib;
-                in.num_experts = E;
-                in.top_k = K;
-                in.expert_bytes = E > 0 ? 70 * k_mib : 0;
-                in.dense_bytes = E > 0 ? 2500 * k_mib : 14 * k_gib;
-                in.resident_ratio = res;
-                in.is_spill_active = (E > 1 && res < 0.999);
-                in.drafter_kind = Kind::hybrid;
-                in.has_dflash2_checkpoint = true;
-                in.checkpoint_block_size = blk;
-                in.model_max_verify_nodes = 16;
-                in.drafter_bf16_bytes = 1758 * k_mib;
-                in.drafter_int8_bytes = 626 * k_mib;
-                in.preferred_format = weights::DenseFormat::bf16;
-                const AutoSpecPlan p = solve_auto_spec_budget(in);
-                if (prev_t > 0) {
-                    std::ostringstream os;
-                    os << "E=" << E << " blk=" << blk << " res=" << res
-                       << " dropped T " << prev_t << " -> " << p.max_verify_nodes;
-                    b_mono_res.record(p.max_verify_nodes >= prev_t, os.str());
+    for (int experts : {0, 128, 256, 512}) {
+        auto fp = make_qwen4_iq4xs().fp;
+        if (experts == 0) fp.moe_layers.clear();
+        for (auto& layer : fp.moe_layers) {
+            layer.experts = experts;
+            layer.top_k = experts == 512 ? 10 : 8;
+        }
+        for (int block : {4, 8, 16}) {
+            int prev_width = 0;
+            for (int percent : {10, 25, 50, 75, 95, 100}) {
+                auto card = make_gpu_by_vram(96);
+                card.cuda_free_bytes = card.total_vram_bytes * static_cast<std::size_t>(percent) / 100u;
+                const auto p = run(card, fp, weights::DenseFormat::bf16, block);
+                if (prev_width > 0) {
+                    b_mono_res.record(p.max_verify_nodes >= prev_width, "verify width fell as residency grew");
                 }
-                prev_t = p.max_verify_nodes;
+                prev_width = p.max_verify_nodes;
             }
 
             int prev_rank = -1;
-            for (std::size_t hd_mb : {0u, 300u, 700u, 1500u, 2200u, 8000u}) {
-                AutoSpecInput in{};
-                in.mem_bw_gbps = 1008.0;
-                in.vram_total_bytes = 24 * k_gib;
-                in.vram_headroom_bytes = hd_mb * k_mib;
-                in.num_experts = E;
-                in.top_k = K;
-                in.expert_bytes = E > 0 ? 68 * k_mib : 0;
-                in.dense_bytes = E > 0 ? 2400 * k_mib : 10 * k_gib;
-                in.resident_ratio = 1.0;
-                in.drafter_kind = Kind::hybrid;
-                in.has_dflash2_checkpoint = true;
-                in.checkpoint_block_size = blk;
-                in.model_max_verify_nodes = 16;
-                in.drafter_bf16_bytes = 1758 * k_mib;
-                in.drafter_int8_bytes = 626 * k_mib;
-                in.preferred_format = weights::DenseFormat::bf16;
-                const int rk = format_rank(solve_auto_spec_budget(in).drafter_format);
-                if (prev_rank >= 0) b_mono_hd.record(rk >= prev_rank, "headroom non-monotonic");
-                prev_rank = rk;
+            for (std::size_t free_mib = 1024; free_mib <= 23552; free_mib += 256) {
+                auto card = make_gpu_by_vram(24);
+                card.cuda_free_bytes = free_mib * k_mib;
+                const auto p = run(card, fp, weights::DenseFormat::bf16, block);
+                const int rank = p.max_verify_nodes == 0 ? 0 : format_rank(p.drafter_format);
+                if (prev_rank >= 0) b_mono_hd.record(rank >= prev_rank, "headroom non-monotonic");
+                prev_rank = rank;
             }
+            b_mono_hd.record(prev_rank == 3, "no feasible BF16 placement in headroom sweep");
 
-            int prev_vt = 0;
-            for (std::size_t v_gb = 12; v_gb <= 96; v_gb += 4) {
-                AutoSpecInput in{};
-                in.mem_bw_gbps = 900.0;
-                in.vram_total_bytes = v_gb * k_gib;
-                in.vram_headroom_bytes = 4 * k_gib;
-                in.num_experts = E;
-                in.top_k = K;
-                in.expert_bytes = E > 0 ? 68 * k_mib : 0;
-                in.dense_bytes = E > 0 ? 2400 * k_mib : 10 * k_gib;
-                in.resident_ratio = 1.0;
-                in.drafter_kind = Kind::hybrid;
-                in.has_dflash2_checkpoint = true;
-                in.checkpoint_block_size = blk;
-                in.model_max_verify_nodes = 16;
-                in.drafter_bf16_bytes = 1758 * k_mib;
-                in.drafter_int8_bytes = 626 * k_mib;
-                in.preferred_format = weights::DenseFormat::int8;
-                const AutoSpecPlan p = solve_auto_spec_budget(in);
-                if (prev_vt > 0) {
-                    std::ostringstream os;
-                    os << "E=" << E << " vram=" << v_gb << "G dropped T " << prev_vt << " -> "
-                       << p.max_verify_nodes;
-                    b_mono_vram.record(p.max_verify_nodes >= prev_vt, os.str());
+            prev_width = 0;
+            for (std::size_t gib = 12; gib <= 96; gib += 4) {
+                const auto p = run(make_gpu_by_vram(gib), fp, weights::DenseFormat::int8, block);
+                if (gib > 12) {
+                    b_mono_vram.record(p.max_verify_nodes >= prev_width, "VRAM increase reduced width");
                 }
-                prev_vt = p.max_verify_nodes;
-                if (v_gb == 16 && E == 128 && blk == 8) {
-                    AutoSpecInput in20 = in;
-                    in20.vram_total_bytes = 20 * k_gib;
-                    const AutoSpecPlan p20 = solve_auto_spec_budget(in20);
-                    std::ostringstream os;
-                    os << "16GB T=" << p.max_verify_nodes << " vs 20GB T=" << p20.max_verify_nodes;
-                    b_16g_cliff.record(p.max_verify_nodes == p20.max_verify_nodes, os.str());
+                if (gib == 20 && experts == 128 && block == 8) {
+                    b_16g_cliff.record(prev_width == 8 && p.max_verify_nodes == prev_width,
+                                       "16GB and 20GB should both support T8");
                 }
+                prev_width = p.max_verify_nodes;
             }
         }
     }
@@ -574,16 +514,11 @@ void audit_auto_spec_budget_and_mle(AuditReport& r) {
     std::mt19937 rng(42);
     for (int i = 0; i < 2000; ++i) {
         AutoSpecInput in{};
-        in.mem_bw_gbps = (i % 10 == 0) ? 0.0 : (i % 17 == 0 ? -50.0 : static_cast<double>(rng() % 5000));
-        in.pcie_bw_gbps = (i % 11 == 0) ? 0.0 : static_cast<double>(rng() % 128);
-        in.vram_total_bytes = static_cast<std::size_t>(rng() % 256) * k_gib;
-        in.vram_headroom_bytes = static_cast<std::size_t>(rng() % 64) * k_gib;
-        in.num_experts = static_cast<int>(rng() % 1025);
-        in.top_k = in.num_experts > 0 ? static_cast<int>(rng() % static_cast<unsigned>(in.num_experts + 2)) : 0;
-        in.expert_bytes = static_cast<std::size_t>(rng() % 256) * k_mib;
-        in.dense_bytes = static_cast<std::size_t>(rng() % 64) * k_gib;
-        in.resident_ratio = static_cast<double>(static_cast<int>(rng() % 140) - 20) / 100.0;
-        in.is_spill_active = (rng() & 1u) != 0;
+        in.max_tokens_explicit = (rng() & 1u) != 0;
+        in.explicit_max_tokens = i % 10 == 0 ? std::numeric_limits<int>::max()
+                                             : static_cast<int>(rng() % 64) - 16;
+        in.max_dflash2_cascade_passes = i % 11 == 0 ? std::numeric_limits<int>::max()
+                                                    : static_cast<int>(rng() % 8) - 2;
         const std::array<Kind, 5> kinds = {Kind::none, Kind::suffix, Kind::mtp, Kind::dflash2, Kind::hybrid};
         in.drafter_kind = kinds[rng() % kinds.size()];
         in.has_dflash2_checkpoint = (rng() & 1u) != 0;
@@ -1112,7 +1047,7 @@ void audit_conservation_and_monotonicity_sweep(AuditReport& r) {
     light_moe.embed_bytes = 256 * k_mib;
     light_moe.lm_head_bytes = 256 * k_mib;
     light_moe.decode_scratch_bytes = 64 * k_mib;
-    light_moe.prefill_peak_bytes = 128 * k_mib;
+    light_moe.prefill = gpu::WorkingSet{128 * k_mib};
     light_moe.graph_overhead_bytes = 32 * k_mib;
     light_moe.vmm_plane_overhead_per_layer_bytes = 4 * k_mib;
     light_moe.has_slot_checkpoints = true;
@@ -1196,8 +1131,8 @@ void audit_dense_boundaries(AuditReport& r) {
     fp.lm_head_bytes = 5051;
     fp.vision_bytes = 3691;
     fp.vision_dynamic_peak_bytes = 8129;
-    fp.drafter_bytes = 17389;
-    fp.prefill_peak_bytes = 15013;
+    fp.drafter.storage = gpu::WorkingSet{17389};
+    fp.prefill = gpu::WorkingSet{15013};
     fp.decode_scratch_bytes = 2431;
     fp.graph_overhead_bytes = 851;
     fp.bytes_per_slot_state = 271;
@@ -1330,7 +1265,7 @@ void audit_all_families_kv_ctx_feature_matrix(AuditReport& r, bool exhaustive) {
         fp.lm_head_bytes = 512 * k_mib;
         fp.vision_bytes = 400 * k_mib;
         fp.vision_dynamic_peak_bytes = 528 * k_mib;
-        fp.drafter_bytes = 626 * k_mib;
+        fp.drafter.storage = gpu::WorkingSet{626 * k_mib};
         fp.moe_layers.clear();
         for (int l = 0; l < moe_layers; ++l) {
             fp.moe_layers.push_back(gpu::LayerExpertFootprint{
@@ -1369,7 +1304,7 @@ void audit_all_families_kv_ctx_feature_matrix(AuditReport& r, bool exhaustive) {
                     weights += static_cast<std::size_t>(layer.experts) * layer.expert_slab_bytes;
                 }
                 const auto minimum = weights + layout.embed_bytes + layout.decode_scratch_bytes +
-                                     layout.prefill_peak_bytes + layout.graph_overhead_bytes +
+                                     layout.prefill.minimum_bytes + layout.graph_overhead_bytes +
                                      layout.bytes_per_slot_state + layout.bytes_per_checkpoint;
                 return env.is_uma && minimum + 700 * k_mib > dev.cuda_free_bytes;
             };

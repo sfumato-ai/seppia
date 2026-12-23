@@ -120,7 +120,7 @@ void test_arch_detection_and_kv_math() {
         const gpu::ModelFootprint fp_512k = models::probe_footprint(det, fpin_512k);
         const std::size_t min_score_scratch =
             static_cast<std::size_t>(k_prefill_chunk_tokens) * std::size_t{512000} * sizeof(float);
-        SEPPIA_TEST_CHECK(fp_512k.prefill_peak_bytes > min_score_scratch);
+        SEPPIA_TEST_CHECK(fp_512k.prefill.minimum_bytes > min_score_scratch);
     }
     for (kv::Format fmt : {kv::Format::int8, kv::Format::k8v4, kv::Format::int4, kv::Format::fp4,
                            kv::Format::tq4, kv::Format::tq3, kv::Format::seal4, kv::Format::seal42,

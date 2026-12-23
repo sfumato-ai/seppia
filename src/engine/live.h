@@ -11,6 +11,7 @@ void register_builtin_models();
 
 models::RuntimeConfig make_runtime_config(const MemoryPlanResult& selection,
                                           bool allow_pruned_unembed, bool enable_multi_shape = false);
+PlanHardware probe_live_hardware(const Options& options);
 MemoryPlanResult plan_engine_memory(const Options& options, bool enable_spec);
 
 }  // namespace seppia

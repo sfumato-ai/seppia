@@ -1,6 +1,6 @@
 # Memory layout and release regression contract
 
-Design for review against `aa4c755c`. This document describes the destination. Only paths with measured allocation parity may claim exactness.
+Design against `aa4c755c`. See [the proof and test report](memory-proof.md) for verified claims and remaining checks. Only paths with measured allocation parity may claim exactness.
 
 ## What escaped
 
@@ -24,31 +24,33 @@ Return the complete internal result through `plan_engine_memory`. Both CLI and l
 4. Use checked integer products, additions, subtraction, alignment and narrowing. Invalid granularity or overflow fails before allocation. For a plane with stride s and granularity g, mapped bytes for p pages are g × ceil(p × s / g) for minimal mapping. Apply actual heap chunk policy and retained chunks. Sum positive per-plane deltas, never align a combined logical size. Reserve virtual space separately. Preserve fallback allocations without pretending they can be reclaimed.
 5. Apply platform policy once. Compare incremental requests to free space after external reserve, total owned bytes to configured caps, and pin growth to remaining pin allowance. Do not subtract existing allocations twice. A policy floor is visible separately from a requested byte. Never infer that OS pressure, fragmentation, driver overhead, external processes or future throughput can be predicted exactly.
 
-## Selection and commit
+## From request to allocation
 
-Minimum and target are projections of legal choices. They cannot encode a continuum between two mutually exclusive placements. Require a feasible boot and a reachable fixed context with mandatory expert floors and all intermediate peaks. For auto context preserve the configured policy limit and expose the maximum reachable pages for the selected mode. Rank permitted choices deterministically by requested features, declared performance preference, attainable auto context, then optional expert cache and stable option order. Preserve existing explicit constraints. Test priority against throughput and context baselines.
+A layout describes the buffers an owner will allocate, their size, alignment, memory location and lifetime. For example, a drafter may use one smaller shortlist or one larger shortlist. Only the chosen shortlist occupies memory. A fixed request keeps its context, model, quantization and forced flags. The only internal alternatives are implementations compatible with that request. Explicitly requesting a component makes a missing checkpoint or unsupported format an error.
 
 ```text
-plan(inputs, snapshot, current):
-    best = none
-    for choice in legal_options(inputs):
-        fit(p) = best_feasible_whole_slot_placement(choice, p, current, snapshot)
-        # fit measures every permitted transition including host spill and peer constraints
-        pages = largest_legal_count_with_placement(fit, choice)
-        if pages >= required_pages(inputs):
-            best = prefer(best, fit(pages), ordered_key)
-    if best exists: return freeze(best)
-    return reject(first_binding_constraint)
+plan(request, device, host):
+    resolve explicit flags and model capabilities once
+    read metadata for the model, drafter and optional image encoder
+    measure buffers in the same order the owners will allocate them
+    for each compatible way to store those buffers, in owner preference order:
+        include weights, graph, slots and simultaneous scratch
+        count shared backing once, including unified host/device memory
+        check both the conversion peak and the running peak
+        for fixed context, keep the requested size or fail this attempt
+        for auto context, find the largest fitting whole-page capacity within its cap
+        keep the largest fitting context, breaking ties in owner order
+    if no attempt fits, report the limiting resource
+    return the chosen counts, offsets, backing and shapes
 
-commit(plan):
-    serialize_admission_and_check_generation()
-    stage_resources_using_selected_offsets_and_owners()
-    require_exact_match_of_requested_sizes_backing_and_lifetimes()
-    publish_after_all_devices_succeed()
-    on_failure: drain_and_unwind_then_replan_or_report_error()
+load(plan):
+    validate the checkpoint identity and the selected sizes
+    acquire memory and fill the measured buffers within their bounds
+    if any acquisition fails, release staged resources and report the failure
+    publish the runtime only after every required owner succeeds
 ```
 
-Search whole pages by binary search only inside a proven monotone option, otherwise enumerate all proven change points, falling back to all legal counts if necessary. Evaluate host spill and peer placement jointly, including an alternate placement if the first fails. Prune only dominated choices with identical constraints and no better ordered key. No greedy refusal without exhausting legal alternatives. Never silently change format, tier or placement during load. A failed pin disables that option for the retry. Retry once with a fresh snapshot after resource failure, fail closed on invalid layout, arithmetic failure or a second resource failure. Hold serialized admission through publication. A move-only RAII transaction owns staged handles, records detached chunks and invalidates affected graphs after fencing every participating stream. Publish stats and counters atomically with the generation. Retry allocation exhaustion only, propagate CUDA programming errors and rollback failures. Fence in-flight users before detach. Keep the old generation valid until publication, or restore it before accepting work. If restoration fails terminate that session safely. Evict eligible unpinned pages before returning capacity failure. Return a capacity error for an impossible request and retryable pressure for transient contention.
+Search by binary subdivision only when larger counts cannot become cheaper. Otherwise check the distinct allocation sizes, including any page, ring or expert transition. A loader cannot silently change a selected format or layout. Live memory pressure can change after the snapshot. Only resource exhaustion is eligible for a fresh admission attempt. Invalid metadata, arithmetic errors and CUDA programming failures must propagate. Keep previous owners alive until streams have finished using them. On rollback restore previous ownership before accepting further work or close the affected session safely.
 
 Proof obligation for fixed inputs. Starting with identical empty or recorded owners, each checked operation consumes the next selected slice or backing and updates the same offsets and lifetime set. Induction gives equality at every event, hence equality of peaks. Missing, extra or mismatched events fail the transaction. This depends on complete allocation interception and identical dispatch. Verify independently with traces at the underlying allocation and mapping boundary. No conclusion about other processes follows.
 

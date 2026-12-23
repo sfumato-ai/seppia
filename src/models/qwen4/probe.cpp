@@ -151,40 +151,41 @@ gpu::ModelFootprint probe_qwen4_footprint(const FootprintProbeInput& in) {
     FootprintProbeInput eff = in;
     if (eff.config.hidden == 0) eff.config = default_config();
     const ModelConfig& cfg = eff.config;
-    checkpoint::Bundle bundle;
-    gpu::ModelFootprint fp = probe_standard_footprint(eff, k_qwen4_schema, &bundle);
+    auto select = [](DenseTensor& tensor, const FootprintProbeInput& input,
+                     const checkpoint::Bundle& bundle) -> model::DensePlanes {
+        const auto& src = tensor.src;
+        const std::string_view name = src.name;
+        const bool tiles = tensor.weight.cols % 256 == 0 && (src.mapped || src.data);
+        if (tensor.floating() && tensor.role == DenseRole::dense) {
+            if (name.ends_with(".indexer.index_qk_proj.weight") ||
+                name.ends_with(".indexer.q_proj.weight") || name.ends_with(".indexer.k_proj.weight") ||
+                name.ends_with(".ple.key_proj.weight") || name.ends_with(".ple.value_proj.weight") ||
+                name.ends_with(".ple_key.weight") || name.ends_with(".ple_value.weight")) {
+                return tensor.encoded();
+            }
+            if (name.ends_with(".input_mix_weight_down.weight") ||
+                name.ends_with(".input_mix_weight_up.weight") ||
+                name.ends_with(".block_inject_weight.weight")) {
+                const bool combined = input.loras.empty() &&
+                    stack_float_rows(tensor, bundle, {".input_mix_weight_down.weight",
+                                                       ".block_inject_weight.weight"});
+                if (combined && tensor.weight.rows == 0) return {};
+                if (!combined && name.ends_with(".block_inject_weight.weight")) return tensor.encoded();
+                const auto fmt = model::resolve_head_format(input.profile.precision.dense, input.facts);
+                return tensor.stacked(fmt, false);
+            }
+        }
+        return stacked_projection_layout(tensor, input, bundle, tiles);
+    };
+    gpu::ModelFootprint fp = probe_standard_footprint(eff, k_qwen4_schema, nullptr, select);
     const int eff_prefill_chunk =
         std::clamp(in.profile.prefill_chunk_tokens, 1, k_max_prefill_chunk_tokens);
     const std::size_t full_prefill_bytes =
         estimate_prefill_scratch_bytes(eff_prefill_chunk, cfg.hidden);
-    fp.prefill_peak_bytes = estimate_prefill_scratch_bytes(
+    const std::size_t minimum = estimate_prefill_scratch_bytes(
         std::min(eff_prefill_chunk, k_min_vram_clamped_chunk), cfg.hidden);
-    fp.prefill_headroom_bytes = vram::sat_sub(full_prefill_bytes, fp.prefill_peak_bytes);
+    fp.prefill = {minimum, std::max(minimum, full_prefill_bytes)};
     fp.supports_nvme_experts = false;
-    const bool is_safetensors = !in.model_path.empty() && bundle.gguf() == nullptr;
-    const weights::DenseFormat dense_fmt = in.profile.precision.dense;
-    if (is_safetensors &&
-        (dense_fmt == weights::DenseFormat::fp8 || dense_fmt == weights::DenseFormat::mxfp8 ||
-         dense_fmt == weights::DenseFormat::int8 || dense_fmt == weights::DenseFormat::int4)) {
-        const int hidden = cfg.hidden > 0 ? cfg.hidden : k_hidden;
-        const int idx_qh = cfg.indexer_q_heads > 0 ? cfg.indexer_q_heads : k_idx_q_heads;
-        const int idx_kvh = cfg.indexer_kv_heads > 0 ? cfg.indexer_kv_heads : k_idx_kv_heads;
-        const int idx_hd = cfg.indexer_head_dim > 0 ? cfg.indexer_head_dim : k_idx_head_dim;
-        const std::size_t idx_elems =
-            static_cast<std::size_t>(num_full_layers(cfg)) *
-            static_cast<std::size_t>((idx_qh + idx_kvh) * idx_hd) *
-            static_cast<std::size_t>(hidden);
-        std::size_t ple_elems = 0;
-        if (cfg.ple_layer_idx >= 0) {
-            const int hc = cfg.hc_count > 0 ? cfg.hc_count : k_hc_count;
-            const int ple_dim = cfg.ple_embed_dim > 0 ? cfg.ple_embed_dim : k_ple_embed_dim;
-            ple_elems = static_cast<std::size_t>(hc * hidden + hidden) *
-                        static_cast<std::size_t>(ple_dim);
-        }
-        const std::size_t bf16_bytes = (idx_elems + ple_elems) * sizeof(uint16_t);
-        fp.static_dense_bytes +=
-            (dense_fmt == weights::DenseFormat::int4) ? (bf16_bytes * 3u / 4u) : (bf16_bytes / 2u);
-    }
     const bool has_fp8 =
         in.facts.cc_major > 0
             ? in.facts.has_fp8

@@ -1,11 +1,13 @@
 #pragma once
 
+#include "core/check.h"
 #include "core/checkpoint.h"
 #include "core/math.h"
 #include "core/os.h"
 #include "core/parse.h"
 #include "kernels/head/pruned_unembed.h"
 #include "models/common/dflash2_config.h"
+#include "models/common/exl3_host.h"
 #include "models/common/registry.h"
 #include "models/common/vision/probe.h"
 #include "models/common/weight_layout.h"
@@ -19,6 +21,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <limits>
 #include <span>
 #include <string>
 #include <string_view>
@@ -160,23 +163,6 @@ inline std::size_t sum_lora_bytes(
     return total;
 }
 
-inline std::size_t s8tc_repacked_bytes(const checkpoint::TensorInfo& ti) noexcept {
-    const std::span<const int64_t> shape = model::effective_tensor_shape(ti, 2);
-    if (shape.size() != 2 || shape[0] <= 0 || shape[1] <= 0) return 0;
-    const auto fmt = model::storage_to_dense(ti.storage);
-    if (!fmt.has_value()) return 0;
-    const weights::FormatSpec sp = weights::dense_spec(*fmt);
-    const std::size_t cols = static_cast<std::size_t>(shape[0]);
-    const std::size_t rows = static_cast<std::size_t>(shape[1]);
-    if (sp.s8tc_tile_bytes == 0 || (cols % 32u) != 0 ||
-        (cols % static_cast<std::size_t>(sp.qk)) != 0) {
-        return 0;
-    }
-    const std::size_t row_tiles = (rows + 15u) / 16u;
-    const std::size_t col_tiles = cols / 32u;
-    return row_tiles * col_tiles * sp.s8tc_tile_bytes;
-}
-
 struct TensorNamingSchema {
     std::span<const std::string_view> embed_stems{};
     std::span<const std::string_view> head_stems{};
@@ -261,25 +247,6 @@ constexpr TensorNamingSchema standard_tensor_schema(bool auto_discover_mmproj = 
     };
 }
 
-inline std::size_t storage_tensor_bytes(const checkpoint::TensorInfo& ti,
-                                        weights::DenseFormat dense_fmt) noexcept {
-    std::size_t b = ti.bytes;
-    const bool is_float =
-        ti.storage == weights::Storage::bf16 || ti.storage == weights::Storage::f16 ||
-        ti.storage == weights::Storage::f32;
-    if (is_float && (dense_fmt == weights::DenseFormat::int8 ||
-                     dense_fmt == weights::DenseFormat::fp8 ||
-                     dense_fmt == weights::DenseFormat::mxfp8)) {
-        b /= 2;
-    } else if (is_float && (dense_fmt == weights::DenseFormat::int4 ||
-                            dense_fmt == weights::DenseFormat::nvfp4)) {
-        b /= 4;
-    } else if (!is_float) {
-        b = std::max(b, s8tc_repacked_bytes(ti));
-    }
-    return math::align_up(b, std::size_t{256});
-}
-
 inline std::string_view strip_tensor_weight_suffix(std::string_view name) noexcept {
     constexpr std::string_view k_sfxs[] = {
         ".weight",       ".weight_scale_2", ".weight_scale_inv", ".weight_scale",
@@ -308,10 +275,153 @@ inline bool is_weight_payload_tensor_name(std::string_view name) noexcept {
            name.ends_with(".trellis");
 }
 
+enum class DenseRole { dense, embed, head };
+
+struct DenseTensor {
+    const checkpoint::TensorInfo& src;
+    DenseRole role;
+    weights::Dense weight{};
+
+    DenseTensor(const checkpoint::TensorInfo& ti, DenseRole role_) : src(ti), role(role_) {
+        const auto shape = model::effective_tensor_shape(src, 2);
+        if (shape.size() != 2 || (!src.name.empty() && !is_weight_payload_tensor_name(src.name))) {
+            return;
+        }
+        for (auto dim : shape) {
+            SEPPIA_CHECK(dim > 0 && dim <= std::numeric_limits<int>::max(),
+                         "invalid dense matrix dimension");
+        }
+        const bool reversed = src.source_container == weights::Container::gguf;
+        weight.rows = static_cast<int>(shape[reversed ? 1 : 0]);
+        weight.cols = static_cast<int>(shape[reversed ? 0 : 1]);
+        weight.format = model::storage_to_dense(src.storage).value_or(weights::DenseFormat::bf16);
+    }
+
+    bool floating() const noexcept {
+        return weight.rows > 0 && weights::is_float_storage(src.storage);
+    }
+
+    std::size_t tiled_bytes() const noexcept {
+        return kernels::dense::s8tc_matrix_bytes(weight.format, weight.rows, weight.cols);
+    }
+
+    model::DensePlanes encoded(bool allow_tiles = false, bool split_q8 = false) {
+        if (weight.rows == 0) return {src.bytes};
+        const int rows = weight.rows;
+        const int cols = weight.cols;
+        if (floating()) return {model::matrix_elements(rows, cols) * sizeof(uint16_t)};
+        if (src.storage == weights::Storage::nvfp4_ggml) {
+            weight.format = weights::DenseFormat::nvfp4;
+            return model::nvfp4_planes(rows, cols);
+        }
+        if (allow_tiles) {
+            const auto tiled = tiled_bytes();
+            if (tiled != 0) {
+                weight.layout = weights::DenseLayout::s8tc_16x32;
+                return {tiled};
+            }
+        }
+        if (split_q8 && src.storage == weights::Storage::q8_0) {
+            return model::split_q8_planes(rows, cols);
+        }
+        return {src.bytes};
+    }
+
+    model::DensePlanes stacked(weights::DenseFormat fmt, bool allow_tiles) {
+        if (!floating()) return encoded(allow_tiles);
+        const auto planes = model::stacked_float_planes(fmt, weight.rows, weight.cols);
+        if (planes.scale_bytes != 0) weight.format = fmt;
+        return planes;
+    }
+
+    model::DensePlanes row_quant(weights::DenseFormat fmt) {
+        if (fmt != weights::DenseFormat::fp8 && fmt != weights::DenseFormat::int8) {
+            return encoded();
+        }
+        weight.format = fmt;
+        return model::row_quant_planes(weight.rows, weight.cols);
+    }
+};
+
+inline model::DensePlanes stacked_layout(DenseTensor& tensor, const FootprintProbeInput& in,
+                                         bool allow_tiles = true) {
+    if (tensor.role == DenseRole::embed) return tensor.encoded();
+    const auto fmt = in.profile.precision.dense;
+    if (tensor.role == DenseRole::head) {
+        return tensor.stacked(model::resolve_head_format(fmt, in.facts),
+                              allow_tiles && tensor.src.storage == weights::Storage::q6_k);
+    }
+    return tensor.stacked(model::resolve_online_format(fmt, in.facts), allow_tiles);
+}
+
+inline bool stack_float_rows(DenseTensor& tensor, const checkpoint::Bundle& bundle,
+                             std::initializer_list<std::string_view> suffixes) {
+    const std::string_view name = tensor.src.name;
+    for (const auto part : suffixes) {
+        if (!name.ends_with(part)) continue;
+        const std::string prefix(name.substr(0, name.size() - part.size()));
+        int rows = 0;
+        for (const auto other : suffixes) {
+            const auto* ti = bundle.find(prefix + std::string(other));
+            if (!ti || !weights::is_float_storage(ti->storage)) return false;
+            const DenseTensor member(*ti, DenseRole::dense);
+            if (member.weight.cols != tensor.weight.cols) return false;
+            rows = model::add_matrix_rows(rows, member.weight.rows);
+        }
+        tensor.weight.rows = part == *suffixes.begin() ? rows : 0;
+        return true;
+    }
+    return false;
+}
+
+inline model::DensePlanes stacked_projection_layout(DenseTensor& tensor,
+                                                     const FootprintProbeInput& in,
+                                                     const checkpoint::Bundle& bundle,
+                                                     bool allow_tiles = true) {
+    const std::string_view name = tensor.src.name;
+    if (tensor.role != DenseRole::dense || !tensor.floating()) {
+        return stacked_layout(tensor, in, allow_tiles);
+    }
+    if (in.loras.empty() && tensor.src.source_container == weights::Container::safetensors) {
+        const bool stacked =
+            stack_float_rows(tensor, bundle, {".self_attn.q_proj.weight", ".self_attn.k_proj.weight",
+                                              ".self_attn.v_proj.weight"}) ||
+            stack_float_rows(tensor, bundle, {".linear_attn.in_proj_qkv.weight",
+                                              ".linear_attn.in_proj_z.weight",
+                                              ".linear_attn.in_proj_b.weight",
+                                              ".linear_attn.in_proj_a.weight"}) ||
+            stack_float_rows(tensor, bundle, {".linear_attn.in_proj_qkv.weight",
+                                              ".linear_attn.in_proj_z.weight"});
+        if (stacked) return tensor.weight.rows ? stacked_layout(tensor, in) : model::DensePlanes{};
+        if (stack_float_rows(tensor, bundle, {".linear_attn.in_proj_b.weight",
+                                              ".linear_attn.in_proj_a.weight"})) {
+            return tensor.weight.rows ? tensor.encoded() : model::DensePlanes{};
+        }
+    }
+    if (name.ends_with(".linear_attn.in_proj_a.weight") ||
+        name.ends_with(".linear_attn.in_proj_b.weight") || name.ends_with(".ssm_alpha.weight") ||
+        name.ends_with(".ssm_beta.weight") || name.ends_with(".ssm_beta_alpha.weight") ||
+        name.ends_with(".shared_expert_gate.weight") || name.ends_with(".ffn_gate_inp_shexp.weight")) {
+        return tensor.encoded();
+    }
+    return stacked_layout(tensor, in);
+}
+
+inline std::size_t s8tc_repacked_bytes(const checkpoint::TensorInfo& ti) {
+    return DenseTensor(ti, DenseRole::dense).tiled_bytes();
+}
+
+inline std::size_t storage_tensor_bytes(const checkpoint::TensorInfo& ti,
+                                        weights::DenseFormat dense_fmt) {
+    DenseTensor tensor(ti, DenseRole::dense);
+    return tensor.stacked(dense_fmt, true).reserved_bytes();
+}
+
 inline bool is_host_scalar_scale_tensor(std::string_view name,
                                         const checkpoint::TensorInfo& ti) noexcept {
     if (!name.ends_with(".scale") && !name.ends_with(".weight_scale_2") &&
-        !name.ends_with(".weight_global_scale")) {
+        !name.ends_with(".weight_global_scale") && !name.ends_with(".mcg") &&
+        !name.ends_with(".mul1")) {
         return false;
     }
     return ti.shape.empty() || (ti.shape.size() == 1u && ti.shape[0] == 1);
@@ -475,58 +585,34 @@ inline bool is_excluded_fp8_repack_tensor(std::string_view name) noexcept {
            name.find("hyper_connection_mixer") != std::string_view::npos;
 }
 
-using ExternalDrafterFootprint = dflash2::RuntimeFootprint;
-
-inline ExternalDrafterFootprint probe_external_drafter_footprint(
+inline gpu::DrafterLayout probe_external_drafter_footprint(
     const std::filesystem::path& drafter_path, const gpu::Profile& profile,
     int target_vocab = 0,
-    dflash2::ShortlistMode mode = dflash2::ShortlistMode::compact_q4) noexcept {
-    if (drafter_path.empty()) return {};
-    std::error_code ec;
-    if (!std::filesystem::exists(drafter_path, ec) || ec) return {};
-    const weights::DenseFormat draft_fmt =
-        profile.precision.draft.value_or(profile.precision.dense == weights::DenseFormat::bf16
-                                             ? weights::DenseFormat::bf16
-                                             : weights::DenseFormat::int8);
+    dflash2::ShortlistMode mode = dflash2::ShortlistMode::compact_q4, int vocab_override = 0) {
+    SEPPIA_CHECK(!drafter_path.empty(), "missing external drafter path");
+    const auto format = profile.precision.draft.value_or(
+        profile.precision.dense == weights::DenseFormat::bf16 ? weights::DenseFormat::bf16
+                                                              : weights::DenseFormat::int8);
+    gpu::DrafterLayout layout;
     if (dflash2::is_dflash2_checkpoint(drafter_path)) {
-        try {
-            const dflash2::Config cfg = dflash2::load_config(drafter_path);
-            return dflash2::estimate_dflash2_runtime_footprint(
-                cfg, draft_fmt, mode, env::integer_or("SEPPIA_DFLASH2_VOCAB", 0), target_vocab,
-                profile.ctx.tokens);
-        } catch (...) {
-        }
+        const auto cfg = dflash2::load_config(drafter_path);
+        const auto sizes = dflash2::estimate_dflash2_runtime_footprint(
+            cfg, format, mode, vocab_override, target_vocab, profile.ctx.tokens);
+        layout.storage = {sizes.bytes, vram::sat_add(sizes.bytes, sizes.headroom_bytes)};
+        layout.neural_slot_bytes = sizes.neural_slot_bytes;
+        layout.max_neural_slots = sizes.max_neural_slots;
+        return layout;
     }
-    try {
-        const checkpoint::Bundle bundle(drafter_path);
-        std::size_t total = 0;
-        for (const std::string_view name : bundle.names()) {
-            if (is_embed_tensor_name(name) || is_head_tensor_name(name)) continue;
-            if (const checkpoint::TensorInfo* ti = bundle.find(name); ti != nullptr) {
-                total += storage_tensor_bytes(*ti, draft_fmt);
-            }
-        }
-        if (!bundle.names().empty()) return ExternalDrafterFootprint{total, 0};
-    } catch (...) {
+
+    const checkpoint::Bundle bundle(drafter_path);
+    SEPPIA_CHECK(!bundle.names().empty(), "external drafter has no tensors");
+    std::size_t total = 0;
+    for (const auto name : bundle.names()) {
+        if (is_embed_tensor_name(name) || is_head_tensor_name(name)) continue;
+        total = vram::sat_add(total, storage_tensor_bytes(bundle.require(name), format));
     }
-    if (std::filesystem::is_regular_file(drafter_path, ec) && !ec) {
-        return ExternalDrafterFootprint{
-            static_cast<std::size_t>(std::filesystem::file_size(drafter_path, ec)), 0};
-    }
-    if (std::filesystem::is_directory(drafter_path, ec) && !ec) {
-        std::size_t total = 0;
-        for (const auto& entry : std::filesystem::directory_iterator(drafter_path, ec)) {
-            if (ec) break;
-            if (entry.is_regular_file(ec) && !ec) {
-                const std::string ext = entry.path().extension().string();
-                if (ext == ".safetensors" || ext == ".gguf") {
-                    total += static_cast<std::size_t>(entry.file_size(ec));
-                }
-            }
-        }
-        return ExternalDrafterFootprint{total, 0};
-    }
-    return {};
+    layout.storage = gpu::WorkingSet{total};
+    return layout;
 }
 
 inline std::size_t estimate_pruned_unembed_bytes(int vocab_rows, int hidden,
@@ -554,9 +640,17 @@ inline std::size_t estimate_pruned_unembed_bytes(int vocab_rows, int hidden,
     return kernels::head::pruned::reserve_bytes(vocab_rows, hidden);
 }
 
+struct StackedLayout {
+    model::DensePlanes operator()(DenseTensor& tensor, const FootprintProbeInput& in,
+                                  const checkpoint::Bundle&) const {
+        return stacked_layout(tensor, in);
+    }
+};
+
+template <class SelectLayout = StackedLayout>
 inline gpu::ModelFootprint probe_standard_footprint(
     const FootprintProbeInput& in, const TensorNamingSchema& schema = {},
-    checkpoint::Bundle* bundle_out = nullptr) {
+    checkpoint::Bundle* bundle_out = nullptr, SelectLayout select = {}) {
     const ModelConfig& cfg = in.config;
     const gpu::Profile& profile = in.profile;
     gpu::ModelFootprint fp{};
@@ -572,8 +666,8 @@ inline gpu::ModelFootprint probe_standard_footprint(
     const std::size_t prefill_chunk =
         static_cast<std::size_t>(std::max(1, profile.prefill_chunk_tokens));
     fp.decode_scratch_bytes = std::max<std::size_t>(std::size_t{64} << 20, hidden * 16384u);
-    fp.prefill_peak_bytes =
-        std::max<std::size_t>(std::size_t{128} << 20, prefill_chunk * hidden * 32u);
+    fp.prefill = gpu::WorkingSet{
+        std::max<std::size_t>(std::size_t{128} << 20, prefill_chunk * hidden * 32u)};
     fp.graph_overhead_bytes = std::size_t{32} << 20;
     fp.vmm_plane_overhead_per_layer_bytes = std::size_t{4} << 20;
     fp.bytes_per_slot_state = std::size_t{16} << 20;
@@ -596,11 +690,12 @@ inline gpu::ModelFootprint probe_standard_footprint(
             cfg.vocab_size, cfg.hidden, weights::Storage::bf16, profile.precision.dense,
             in.use_pruned_unembed);
         if (in.has_drafter && in.drafter_path.has_value() && !in.drafter_path->empty()) {
-            const ExternalDrafterFootprint ext =
-                probe_external_drafter_footprint(*in.drafter_path, profile, cfg.vocab_size);
-            fp.drafter_bytes = ext.bytes;
-            fp.drafter_headroom_bytes = ext.headroom_bytes;
+            fp.drafter = probe_external_drafter_footprint(
+                *in.drafter_path, profile, cfg.vocab_size, dflash2::ShortlistMode::compact_q4,
+                in.drafter_vocab_override);
         }
+        fp.drafter.unembed.rows = cfg.vocab_size;
+        fp.drafter.unembed.cols = cfg.hidden;
         return fp;
     }
 
@@ -610,6 +705,7 @@ inline gpu::ModelFootprint probe_standard_footprint(
     bool has_embed = false;
     std::optional<weights::Storage> head_storage;
     std::optional<weights::Storage> embed_storage;
+    weights::Dense selected_head{}, selected_embed{};
     std::size_t embed_raw = 0;
     std::size_t embedded_drafter_bytes = 0;
     std::vector<std::size_t> layer_expert_total(
@@ -634,25 +730,28 @@ inline gpu::ModelFootprint probe_standard_footprint(
             embedded_drafter_bytes += math::align_up(ti->bytes, std::size_t{256});
             continue;
         }
-        if (is_embed_tensor_name(name, schema)) {
-            has_embed = true;
-            if (!embed_storage.has_value() && is_weight_payload_tensor_name(name)) {
-                embed_storage = ti->storage;
+        const bool embed = is_embed_tensor_name(name, schema);
+        if (embed || is_head_tensor_name(name, schema)) {
+            if (is_host_scalar_scale_tensor(name, *ti)) continue;
+            DenseTensor tensor(*ti, embed ? DenseRole::embed : DenseRole::head);
+            const auto planes = select(tensor, in, bundle);
+            auto& storage = embed ? embed_storage : head_storage;
+            if (!storage && is_weight_payload_tensor_name(name)) {
+                storage = ti->storage;
+                auto& selected = embed ? selected_embed : selected_head;
+                selected = tensor.weight;
+                const auto stem = strip_tensor_weight_suffix(name);
+                if (name.ends_with(".trellis")) {
+                    selected = model::exl3_dense_layout(bundle, stem, cfg.vocab_size, cfg.hidden);
+                } else if (ti->storage == weights::Storage::u8 &&
+                           model::detect_nvfp4_dense(bundle, stem)) {
+                    selected.format = weights::DenseFormat::nvfp4;
+                    selected.cols = model::add_matrix_rows(selected.cols, selected.cols);
+                }
             }
-            if (!is_host_scalar_scale_tensor(name, *ti)) {
-                embed_raw += math::align_up(ti->bytes, std::size_t{256});
-            }
-            continue;
-        }
-        if (is_head_tensor_name(name, schema)) {
-            has_separate_head = true;
-            if (!head_storage.has_value() && is_weight_payload_tensor_name(name)) {
-                head_storage = ti->storage;
-            }
-            if (!is_host_scalar_scale_tensor(name, *ti)) {
-                fp.lm_head_bytes +=
-                    math::align_up(std::max(ti->bytes, s8tc_repacked_bytes(*ti)), std::size_t{256});
-            }
+            auto& total = embed ? embed_raw : fp.lm_head_bytes;
+            total = vram::sat_add(total, planes.reserved_bytes());
+            (embed ? has_embed : has_separate_head) = true;
             continue;
         }
         if (cfg.experts > 0 && is_moe_expert_tensor_name(name, schema)) {
@@ -679,30 +778,21 @@ inline gpu::ModelFootprint probe_standard_footprint(
             }
         }
         if (is_host_scalar_scale_tensor(name, *ti)) continue;
-        fp.static_dense_bytes += storage_tensor_bytes(*ti, profile.precision.dense);
-        if (bundle.gguf() != nullptr &&
-            model::effective_tensor_shape(*ti, 2).size() == 2 &&
-            !is_excluded_fp8_repack_tensor(name)) {
-            const bool is_float = ti->storage == weights::Storage::bf16 ||
-                                  ti->storage == weights::Storage::f16 ||
-                                  ti->storage == weights::Storage::f32;
-            const std::size_t cols =
-                ti->shape[0] > 0 ? static_cast<std::size_t>(ti->shape[0]) : 0u;
-            const std::size_t rows =
-                ti->shape[1] > 0 ? static_cast<std::size_t>(ti->shape[1]) : 0u;
-            if (!is_float && weights::can_repack_dense_to_fp8(ti->storage) && rows >= 32 &&
-                cols >= 16 && (cols % 16) == 0) {
-                fp.has_gguf_quant_dense = true;
-                if (is_lowbit_gguf_storage(ti->storage)) {
-                    fp.has_lowbit_gguf_dense = true;
-                    const std::size_t fp8_bytes =
-                        math::align_up(rows * cols, std::size_t{256}) +
-                        math::align_up(rows * sizeof(float), std::size_t{256});
-                    const std::size_t orig_bytes =
-                        storage_tensor_bytes(*ti, profile.precision.dense);
-                    if (fp8_bytes > orig_bytes) {
-                        fp.dense_fp8_repack_delta_bytes += (fp8_bytes - orig_bytes);
-                    }
+        DenseTensor tensor(*ti, DenseRole::dense);
+        const auto bytes = select(tensor, in, bundle).reserved_bytes();
+        fp.static_dense_bytes = vram::sat_add(fp.static_dense_bytes, bytes);
+        const int rows = tensor.weight.rows;
+        const int cols = tensor.weight.cols;
+        if (bundle.gguf() != nullptr && !tensor.floating() && rows >= 32 && cols >= 16 &&
+            (cols % 16) == 0 && !is_excluded_fp8_repack_tensor(name) &&
+            weights::can_repack_dense_to_fp8(ti->storage)) {
+            fp.has_gguf_quant_dense = true;
+            if (is_lowbit_gguf_storage(ti->storage)) {
+                fp.has_lowbit_gguf_dense = true;
+                const auto fp8_bytes = model::row_quant_planes(rows, cols).reserved_bytes();
+                if (fp8_bytes > bytes) {
+                    fp.dense_fp8_repack_delta_bytes =
+                        vram::sat_add(fp.dense_fp8_repack_delta_bytes, fp8_bytes - bytes);
                 }
             }
         }
@@ -716,9 +806,10 @@ inline gpu::ModelFootprint probe_standard_footprint(
     }
     const std::optional<weights::Storage> eff_head_storage =
         has_separate_head ? head_storage : embed_storage;
+    const auto& effective_head = has_separate_head ? selected_head : selected_embed;
     if (eff_head_storage.has_value()) {
         fp.pruned_unembed_bytes = estimate_pruned_unembed_bytes(
-            cfg.vocab_size, cfg.hidden, *eff_head_storage, profile.precision.dense,
+            cfg.vocab_size, cfg.hidden, *eff_head_storage, effective_head.format,
             in.use_pruned_unembed);
     }
 
@@ -738,21 +829,20 @@ inline gpu::ModelFootprint probe_standard_footprint(
         fp.vision_dynamic_peak_bytes = fp.vision_bytes + (std::size_t{128} << 20);
     }
     if (in.has_drafter) {
-        const auto mode = eff_head_storage == weights::Storage::i16
+        const auto mode = effective_head.format == weights::DenseFormat::exl3
                               ? dflash2::ShortlistMode::strips
                               : dflash2::ShortlistMode::compact_q4;
-        const ExternalDrafterFootprint ext_drafter =
-            (in.drafter_path.has_value() && !in.drafter_path->empty())
-                ? probe_external_drafter_footprint(*in.drafter_path, profile, cfg.vocab_size, mode)
-                : ExternalDrafterFootprint{};
-        if (ext_drafter.bytes > 0) {
-            fp.drafter_bytes = ext_drafter.bytes;
-            fp.drafter_headroom_bytes = ext_drafter.headroom_bytes;
-        } else if (profile.drafter != draft::Kind::none &&
-                   profile.drafter != draft::Kind::suffix &&
+        if (in.drafter_path && !in.drafter_path->empty()) {
+            fp.drafter = probe_external_drafter_footprint(
+                *in.drafter_path, profile, cfg.vocab_size, mode, in.drafter_vocab_override);
+        } else if (profile.drafter != draft::Kind::none && profile.drafter != draft::Kind::suffix &&
                    profile.drafter != draft::Kind::dflash2) {
-            fp.drafter_bytes = embedded_drafter_bytes;
+            fp.drafter.storage = gpu::WorkingSet{embedded_drafter_bytes};
         }
+        auto& head = fp.drafter.unembed;
+        head = effective_head;
+        if (head.rows <= 0) head.rows = cfg.vocab_size;
+        if (head.cols <= 0) head.cols = cfg.hidden;
     }
 
     if (cfg.experts > 0) {

@@ -77,11 +77,8 @@ weights::Dense exl3_load_dense(const checkpoint::Bundle& bundle, cuda::Uploader&
     const checkpoint::TensorInfo& tr = bundle.require(s + ".trellis");
     const checkpoint::TensorInfo& suh = bundle.require(s + ".suh");
     const checkpoint::TensorInfo& svh = bundle.require(s + ".svh");
-    const int bits = parse_exl3_trellis_bits(tr, rows, cols, stem);
-    check_exl3_vec(suh, cols, s + ".suh");
-    check_exl3_vec(svh, rows, s + ".svh");
-    const weights::Exl3Codebook cb = detect_exl3_codebook(bundle, stem);
-    if (cb == weights::Exl3Codebook::mcg) {
+    weights::Dense out = exl3_dense_layout(bundle, stem, rows, cols);
+    if (out.exl3_codebook == static_cast<uint8_t>(weights::Exl3Codebook::mcg)) {
         verify_exl3_mcg_scalar(bundle.require(s + ".mcg"), uploader, stem);
     }
 
@@ -97,7 +94,7 @@ weights::Dense exl3_load_dense(const checkpoint::Bundle& bundle, cuda::Uploader&
         stage_ptr = local_stage.data();
     }
     upload_tensor(tr, stage_ptr, uploader, stream);
-    kernels::dense::exl3_repack_strips(stage_ptr, d_tr, rows, cols, bits, stream);
+    kernels::dense::exl3_repack_strips(stage_ptr, d_tr, rows, cols, out.exl3_bits, stream);
     if (local_stage) cuda::sync_setup(stream);
 
     void* d_suh = alloc_gpu(suh.bytes);
@@ -113,18 +110,9 @@ weights::Dense exl3_load_dense(const checkpoint::Bundle& bundle, cuda::Uploader&
                           math::align_up(svh.bytes, std::size_t{256});
     }
 
-    weights::Dense out{};
     out.data = d_tr;
     out.scales = d_suh;
     out.zeros = d_svh;
-    out.row_map = nullptr;
-    out.rows = rows;
-    out.cols = cols;
-    out.group_elems = 128;
-    out.format = weights::DenseFormat::exl3;
-    out.exl3_bits = static_cast<uint8_t>(bits);
-    out.exl3_codebook = static_cast<uint8_t>(cb);
-    out.exl3_flags = weights::k_exl3_flag_strips;
     return out;
 }
 

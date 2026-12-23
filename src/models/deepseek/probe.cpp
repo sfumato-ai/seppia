@@ -538,7 +538,10 @@ gpu::ModelFootprint probe_deepseek_footprint(const FootprintProbeInput& in) {
     FootprintProbeInput eff = in;
     if (eff.config.hidden == 0) eff.config = default_config();
     const ModelConfig& cfg = eff.config;
-    gpu::ModelFootprint fp = probe_standard_footprint(eff, k_deepseek_schema);
+    auto select = [](DenseTensor& tensor, const FootprintProbeInput&, const checkpoint::Bundle&) {
+        return tensor.encoded();
+    };
+    gpu::ModelFootprint fp = probe_standard_footprint(eff, k_deepseek_schema, nullptr, select);
     fp.supports_nvme_experts = true;
     fp.supports_kv_grow = false;
     fp.supports_embed_host = false;
@@ -573,9 +576,9 @@ gpu::ModelFootprint probe_deepseek_footprint(const FootprintProbeInput& in) {
         static_cast<std::size_t>(cfg.num_layers) * 8u * 1024u +
         static_cast<std::size_t>(8) * static_cast<std::size_t>(std::max(0, cfg.vocab_size)) *
             sizeof(float);
-    fp.prefill_peak_bytes = vram::sat_add(
-        fp.prefill_peak_bytes,
-        vram::sat_add(score_scratch, vram::sat_add(mask_bytes, state_misc_bytes)));
+    fp.prefill = gpu::WorkingSet{vram::sat_add(
+        fp.prefill.minimum_bytes,
+        vram::sat_add(score_scratch, vram::sat_add(mask_bytes, state_misc_bytes)))};
     fp.default_kv_format = kv::Format::fp8;
     for (std::size_t i = 0; i < kv::k_format_count; ++i) {
         const auto fmt = static_cast<kv::Format>(i);

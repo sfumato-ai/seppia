@@ -30,6 +30,9 @@ bool has_exl3_module(const checkpoint::Bundle& bundle, std::string_view stem);
 weights::Exl3Codebook detect_exl3_codebook(const checkpoint::Bundle& bundle,
                                            std::string_view stem);
 
+weights::Dense exl3_dense_layout(const checkpoint::Bundle& bundle, std::string_view stem,
+                                 int rows, int cols);
+
 int parse_exl3_trellis_bits(const checkpoint::TensorInfo& tr, int rows, int cols,
                             std::string_view tag);
 

@@ -113,9 +113,9 @@ std::vector<FamilyCase> make_six_families() {
         f.fp.static_dense_bytes = 2400 * k_mib;
         f.fp.embed_bytes = 960 * k_mib;
         f.fp.lm_head_bytes = 960 * k_mib;
-        f.fp.drafter_bytes = 320 * k_mib;
+        f.fp.drafter.storage = gpu::WorkingSet{320 * k_mib};
         f.fp.decode_scratch_bytes = 128 * k_mib;
-        f.fp.prefill_peak_bytes = 256 * k_mib;
+        f.fp.prefill = gpu::WorkingSet{256 * k_mib};
         f.fp.graph_overhead_bytes = 96 * k_mib;
         f.fp.vmm_plane_overhead_per_layer_bytes = 4 * k_mib;
         f.fp.bytes_per_slot_state = 64 * k_mib;
@@ -149,7 +149,7 @@ std::vector<FamilyCase> make_six_families() {
         f.fp.embed_bytes = 960 * k_mib;
         f.fp.lm_head_bytes = 960 * k_mib;
         f.fp.decode_scratch_bytes = 128 * k_mib;
-        f.fp.prefill_peak_bytes = 256 * k_mib;
+        f.fp.prefill = gpu::WorkingSet{256 * k_mib};
         f.fp.graph_overhead_bytes = 96 * k_mib;
         f.fp.vmm_plane_overhead_per_layer_bytes = 4 * k_mib;
         f.fp.bytes_per_slot_state = 64 * k_mib;
@@ -183,7 +183,7 @@ std::vector<FamilyCase> make_six_families() {
         f.fp.embed_bytes = 1024 * k_mib;
         f.fp.lm_head_bytes = 1024 * k_mib;
         f.fp.decode_scratch_bytes = 160 * k_mib;
-        f.fp.prefill_peak_bytes = 320 * k_mib;
+        f.fp.prefill = gpu::WorkingSet{320 * k_mib};
         f.fp.graph_overhead_bytes = 96 * k_mib;
         f.fp.vmm_plane_overhead_per_layer_bytes = 4 * k_mib;
         f.fp.bytes_per_slot_state = 96 * k_mib;
@@ -206,9 +206,9 @@ std::vector<FamilyCase> make_six_families() {
         f.fp.static_dense_bytes = 15000 * k_mib;
         f.fp.embed_bytes = 880 * k_mib;
         f.fp.lm_head_bytes = 880 * k_mib;
-        f.fp.drafter_bytes = 320 * k_mib;
+        f.fp.drafter.storage = gpu::WorkingSet{320 * k_mib};
         f.fp.decode_scratch_bytes = 128 * k_mib;
-        f.fp.prefill_peak_bytes = 256 * k_mib;
+        f.fp.prefill = gpu::WorkingSet{256 * k_mib};
         f.fp.graph_overhead_bytes = 64 * k_mib;
         f.fp.bytes_per_slot_state = 128 * k_mib;
         f.fp.has_slot_checkpoints = true;
@@ -240,7 +240,7 @@ std::vector<FamilyCase> make_six_families() {
         f.fp.embed_bytes = 512 * k_mib;
         f.fp.lm_head_bytes = 512 * k_mib;
         f.fp.decode_scratch_bytes = 128 * k_mib;
-        f.fp.prefill_peak_bytes = 320 * k_mib;
+        f.fp.prefill = gpu::WorkingSet{320 * k_mib};
         f.fp.graph_overhead_bytes = 96 * k_mib;
         f.fp.vmm_plane_overhead_per_layer_bytes = 4 * k_mib;
         f.fp.bytes_per_slot_state = 96 * k_mib;
@@ -272,7 +272,7 @@ std::vector<FamilyCase> make_six_families() {
         f.fp.embed_bytes = 1500 * k_mib;
         f.fp.lm_head_bytes = 1500 * k_mib;
         f.fp.decode_scratch_bytes = 160 * k_mib;
-        f.fp.prefill_peak_bytes = 320 * k_mib;
+        f.fp.prefill = gpu::WorkingSet{320 * k_mib};
         f.fp.graph_overhead_bytes = 96 * k_mib;
         f.fp.bytes_per_slot_state = 64 * k_mib;
         f.fp.has_slot_checkpoints = true;
@@ -523,7 +523,7 @@ void test_six_families_five_presets_zero_flag_chain() {
             const models::FootprintProbeInput pin_probe =
                 build_footprint_probe_input(resolved, det, true);
             const bool eff_drafter = has_attachable_drafter(resolved, det, pin_probe, fx.fp);
-            const bool expect_drafter = fx.cfg.has_mtp || fx.fp.drafter_bytes > 0;
+            const bool expect_drafter = fx.cfg.has_mtp || fx.fp.drafter.storage.minimum_bytes > 0;
             SEPPIA_TEST_EQ(eff_drafter, expect_drafter);
 
             gpu::PlanRequest req = build_plan_request(resolved, eff_drafter);

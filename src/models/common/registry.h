@@ -45,6 +45,7 @@ struct FootprintProbeInput {
     bool has_drafter = false;
     bool use_pruned_unembed = true;
     gpu::Facts facts{};
+    int drafter_vocab_override = 0;
 };
 
 using RuntimeFactory = std::unique_ptr<ModelRuntime> (*)(const RuntimeConfig&, edit::Plan);

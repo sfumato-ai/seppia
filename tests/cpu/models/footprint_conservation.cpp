@@ -97,7 +97,7 @@ FamilyFixtureSpec fixture_for(ArchFamily id) {
                     R"({"model_type":"nemochonk","architectures":["NemochonkForConditionalGeneration"],"hidden_size":256,"intermediate_size":512,"num_hidden_layers":2,"num_attention_heads":4,"num_key_value_heads":2,"head_dim":64,"vocab_size":1024,"hybrid_layer_pattern":"ME","num_experts":4,"num_experts_per_tok":2,"gdp":{"enabled":true},"residual":{"wide_residual":{"enabled":true}}})",
                 .st_embed = "mm_embeddings.tok_embeddings.weight",
                 .st_head = "output.weight",
-                .st_dense = "layers.0.mixer.in_proj.weight",
+                .st_dense = "layers.0.attention.wq.weight",
                 .st_vision = "mm_embeddings.vision_language_projection.weight",
                 .st_drafter = "mtp.proj.weight",
                 .st_expert = "layers.1.experts.0.w1.weight",
@@ -243,11 +243,18 @@ struct EncodedRow {
     std::size_t bytes_per_256;
     std::size_t tile_16x32 = 0;
 
-    constexpr std::size_t dense_rows() const { return storage == Storage::nvfp4_ggml ? 32u : 33u; }
+    constexpr std::size_t dense_rows() const { return storage == Storage::nvfp4_ggml ? 17u : 33u; }
 
-    constexpr std::size_t matrix_bytes(std::size_t rows) const {
-        const std::size_t tiles = ((rows + 15u) / 16u) * 8u;
-        return expected_aligned(std::max(rows * bytes_per_256, tiles * tile_16x32));
+    constexpr std::size_t matrix_bytes(std::size_t rows, bool tiled, bool split_q8 = false) const {
+        if (storage == Storage::f32) return expected_aligned(rows * 512u);
+        if (storage == Storage::nvfp4_ggml) {
+            return expected_aligned(rows * 128u) + expected_aligned(rows * 16u);
+        }
+        if (tiled && tile_16x32) return expected_aligned(((rows + 15u) / 16u) * 8u * tile_16x32);
+        if (split_q8 && storage == Storage::q8_0) {
+            return expected_aligned(rows * 256u) + expected_aligned(rows * 16u);
+        }
+        return expected_aligned(rows * bytes_per_256);
     }
 };
 
@@ -354,9 +361,13 @@ void write_family_gguf(const fs::path& path, const FamilyFixtureSpec& spec,
 
 void check_weights(const FamilyFixtureSpec& spec, EncodedRow row,
                    const gpu::ModelFootprint& fp, std::size_t rows_per_expert = 2) {
-    SEPPIA_TEST_EQ(fp.embed_bytes, expected_aligned(32u * row.bytes_per_256));
-    SEPPIA_TEST_EQ(fp.lm_head_bytes, row.matrix_bytes(24));
-    SEPPIA_TEST_EQ(fp.static_dense_bytes, row.matrix_bytes(row.dense_rows()));
+    const bool qwen = spec.id == ArchFamily::qwen4 || spec.id == ArchFamily::qwen35;
+    const bool muse = spec.id == ArchFamily::muse_glimmer;
+    const bool split_q8 = spec.id == ArchFamily::nemochonk;
+    const bool tiled_head = muse || (qwen && row.storage == Storage::q6_k);
+    SEPPIA_TEST_EQ(fp.embed_bytes, row.matrix_bytes(32, false, split_q8));
+    SEPPIA_TEST_EQ(fp.lm_head_bytes, row.matrix_bytes(24, tiled_head, split_q8));
+    SEPPIA_TEST_EQ(fp.static_dense_bytes, row.matrix_bytes(row.dense_rows(), qwen || muse, split_q8));
     SEPPIA_TEST_EQ(fp.has_gguf_quant_dense, row.storage == Storage::q8_0);
     SEPPIA_TEST_EQ(fp.aux_mmap_bytes, spec.has_host_table ? 1024u : 0u);
     SEPPIA_TEST_EQ(fp.pruned_unembed_bytes, 0u);
@@ -504,7 +515,7 @@ void check_resident(const gpu::ModelFootprint& fp, const gpu::DeviceSnapshot& de
                    static_cast<std::size_t>(pages) * kv_cost.bytes + kv_cost.fixed);
     SEPPIA_TEST_EQ(alloc.kv_initial_mapped_bytes, alloc.kv_reserved_bytes);
     SEPPIA_TEST_EQ(alloc.scratch_and_graph_bytes,
-                   fp.decode_scratch_bytes + fp.prefill_peak_bytes + fp.graph_overhead_bytes +
+                   fp.decode_scratch_bytes + fp.prefill.minimum_bytes + fp.graph_overhead_bytes +
                    fp.bytes_per_slot_state + (fp.has_slot_checkpoints ? fp.bytes_per_checkpoint : 0u));
     const std::size_t host_weights = shared + fp.aux_mmap_bytes + fp.aux_pinned_ram_bytes;
     check_card(dev, host, alloc, dev.is_unified_memory ? host_weights : 0u);
@@ -594,6 +605,8 @@ void test_encoded_checkpoint_matrix() {
                 in.facts = dev.facts;
                 in.profile = gpu::pick(dev.facts, gpu::Preset::auto_pick, {}, detected.config);
                 in.use_pruned_unembed = false;
+                in.has_drafter = true;
+                in.profile.drafter = draft::Kind::suffix;
                 auto& precision = in.profile.precision;
                 precision.dense =
                     model::storage_to_dense(row.storage).value_or(weights::DenseFormat::bf16);
@@ -606,6 +619,16 @@ void test_encoded_checkpoint_matrix() {
                         const auto fp = probe_footprint(detected, in);
                         ++counts.probes;
                         check_weights(spec, row, fp);
+                        if (row.storage == Storage::q6_k) {
+                            const bool tiled = fam.id == ArchFamily::qwen4 ||
+                                fam.id == ArchFamily::qwen35 || fam.id == ArchFamily::muse_glimmer;
+                            const auto& head = fp.drafter.unembed;
+                            SEPPIA_TEST_EQ(head.format, weights::DenseFormat::q6_k);
+                            SEPPIA_TEST_EQ(head.rows, 24);
+                            SEPPIA_TEST_EQ(head.cols, 256);
+                            SEPPIA_TEST_EQ(head.layout, tiled ? weights::DenseLayout::s8tc_16x32
+                                                            : weights::DenseLayout::row_major);
+                        }
                         const auto& observed = fp.kv_by_format[static_cast<std::size_t>(fmt)];
                         const auto cost = expected_kv(fam.id, fmt);
                         SEPPIA_TEST_EQ(observed.page_tokens, cost.tokens);
@@ -779,11 +802,12 @@ void check_safetensors_formats(const FamilyFixtureSpec& spec, const DetectedMode
     for (const auto& [storage, bytes] : k_types) {
         const std::vector<std::byte> payload(17u * 256u * bytes);
         const std::array<safetensors::WriteTensor, 1> tensors{{
-            {"layers.0.extra_norm.weight", storage, {17, 256}, payload},
+            {"layers.0.extra_proj.weight", storage, {17, 256}, payload},
         }};
         safetensors::write_file(path, tensors);
         const auto fp = probe_footprint(detected, in);
-        SEPPIA_TEST_EQ(fp.static_dense_bytes, 64u * 256u * 2u + expected_aligned(payload.size()));
+        const std::size_t resident = storage == Storage::f32 ? 17u * 256u * 2u : payload.size();
+        SEPPIA_TEST_EQ(fp.static_dense_bytes, 64u * 256u * 2u + expected_aligned(resident));
         SEPPIA_TEST_EQ(fp.embed_bytes, baseline.embed_bytes);
         SEPPIA_TEST_EQ(fp.lm_head_bytes, baseline.lm_head_bytes);
     }
@@ -804,16 +828,30 @@ void check_safetensors_formats(const FamilyFixtureSpec& spec, const DetectedMode
             const auto base = probe_footprint(detected, in);
             in.extra_weights = {extra};
             const auto extended = probe_footprint(detected, in);
-            const bool is_nemo = spec.id == ArchFamily::nemochonk;
-            const bool is_byte = is_nemo ? (fmt == mxfp8 && dev.facts.has_block_scaled_mma) :
-                                           (fmt == fp8 || fmt == int8 || fmt == mxfp8);
-            const bool is_nibble = !is_nemo && (fmt == nvfp4 || fmt == int4);
-            const std::size_t divisor = is_byte ? 2u : is_nibble ? 4u : 1u;
-            const std::size_t extra_bytes = 32u * 256u * 2u / divisor;
-            SEPPIA_TEST_EQ(extended.static_dense_bytes, base.static_dense_bytes + extra_bytes);
-            if (spec.id != ArchFamily::qwen4 || (!is_byte && fmt != int4)) {
-                SEPPIA_TEST_EQ(base.static_dense_bytes, 64u * 256u * 2u / divisor);
-            }
+            const bool qwen = spec.id == ArchFamily::qwen4 || spec.id == ArchFamily::qwen35;
+            const bool inkling = spec.id == ArchFamily::inkling2;
+            const bool nemo = spec.id == ArchFamily::nemochonk;
+            const bool block = fmt == mxfp8 && dev.facts.has_block_scaled_mma;
+            const bool row = fmt == fp8 || fmt == int8;
+            auto expected = [&](std::size_t rows, bool gdp) {
+                const auto n = rows * 256u;
+                if (qwen) return stacked_oracle(fmt == mxfp8 && !block ? fp8 : fmt, rows, 256);
+                if ((inkling || spec.id == ArchFamily::muse_glimmer) && row) {
+                    return PlaneOracle{n, rows * 4u};
+                }
+                if (nemo && gdp && block) return PlaneOracle{n, n / 32u, 1024u};
+                if (nemo && gdp && (fmt == q8_0 || fmt == q6_k)) return PlaneOracle{n, n / 16u};
+                return PlaneOracle{2u * n};
+            };
+            const auto dense = expected(64, true).bytes();
+            SEPPIA_TEST_EQ(base.static_dense_bytes, dense);
+            SEPPIA_TEST_EQ(extended.static_dense_bytes, dense + expected(32, false).bytes());
+            const PlaneOracle head = inkling && (row || fmt == mxfp8)
+                                         ? PlaneOracle{6144, 96}
+                                         : nemo && block ? PlaneOracle{6144, 192, 1024}
+                                                         : PlaneOracle{12288};
+            SEPPIA_TEST_EQ(base.lm_head_bytes, head.bytes());
+            SEPPIA_TEST_EQ(base.embed_bytes, 16384u);
             SEPPIA_TEST_EQ(extended.moe_layers.size(), baseline.moe_layers.size());
             if (!baseline.moe_layers.empty()) {
                 SEPPIA_TEST_EQ(extended.moe_layers[0].expert_slab_bytes,
@@ -843,7 +881,7 @@ void test_all_families_safetensors_and_gguf_conservation() {
     const fs::path extra_path = tmp.child("extra_dense.safetensors");
     {
         const std::vector<safetensors::WriteTensor> extra_t = {
-            {"layers.0.extra_norm.weight", weights::Storage::bf16, {32, 256}, extra_dense_b},
+            {"layers.0.extra_proj.weight", weights::Storage::bf16, {32, 256}, extra_dense_b},
         };
         safetensors::write_file(extra_path, extra_t);
     }
@@ -909,7 +947,7 @@ void test_all_families_safetensors_and_gguf_conservation() {
         in_st_draft.has_drafter = true;
         in_st_draft.profile.drafter = draft::Kind::mtp;
         const gpu::ModelFootprint fp_st_draft = probe_footprint(det_st, in_st_draft);
-        SEPPIA_TEST_EQ(fp_st_draft.drafter_bytes, expected_aligned(drafter_b.size()));
+        SEPPIA_TEST_EQ(fp_st_draft.drafter.storage.minimum_bytes, expected_aligned(drafter_b.size()));
 
         check_safetensors_formats(spec, det_st, in_st, fp_st);
 
@@ -970,6 +1008,8 @@ void test_tied_and_scale_storage() {
     in.config.hidden = 256;
     in.config.num_layers = 1;
     in.config.vocab_size = 71;
+    in.has_drafter = true;
+    in.profile.drafter = draft::Kind::suffix;
     in.profile.precision.dense = weights::DenseFormat::bf16;
     const auto codes = std::vector<std::byte>(71u * 128u);
     const auto scales = std::vector<std::byte>(71u * 16u);
@@ -991,7 +1031,134 @@ void test_tied_and_scale_storage() {
         SEPPIA_TEST_EQ(fp.embed_bytes, 0u);
         SEPPIA_TEST_EQ(fp.lm_head_bytes, expected_aligned(codes.size()) + expected_aligned(scales.size()));
         SEPPIA_TEST_EQ(fp.static_dense_bytes, width == 1 ? 0u : expected_aligned(group.size()));
+        SEPPIA_TEST_EQ(fp.drafter.unembed.format, weights::DenseFormat::nvfp4);
+        SEPPIA_TEST_EQ(fp.drafter.unembed.rows, 71);
+        SEPPIA_TEST_EQ(fp.drafter.unembed.cols, 256);
     }
+}
+
+void test_dense_boundaries() {
+    using F = weights::DenseFormat;
+    checkpoint::TensorInfo matrix{};
+    matrix.name = "layers.0.proj.weight";
+    matrix.storage = Storage::f32;
+    matrix.bytes = 33u * 256u * 4u;
+    matrix.shape = {33, 256};
+    SEPPIA_TEST_EQ(storage_tensor_bytes(matrix, F::fp8), 33u * 256u + 256u);
+    matrix.source_container = weights::Container::gguf;
+    matrix.shape = {256, 33, 1, 1};
+    SEPPIA_TEST_EQ(storage_tensor_bytes(matrix, F::int8), 33u * 256u + 256u);
+    matrix.name = "layers.0.proj.weight_scale_inv";
+    SEPPIA_TEST_EQ(storage_tensor_bytes(matrix, F::int8), matrix.bytes);
+    matrix.name = "layers.0.proj.weight";
+    for (const int64_t n : std::array<int64_t, 4>{-1, 0, int64_t{1} << 31, INT64_MAX}) {
+        for (const int dim : {0, 1}) {
+            matrix.shape = {256, 33};
+            matrix.shape[dim] = n;
+            SEPPIA_TEST_THROWS(storage_tensor_bytes(matrix, F::int8), std::runtime_error);
+        }
+    }
+
+    test::TempDir tmp("stacked_layout");
+    FootprintProbeInput in{};
+    in.model_path = tmp.child("stacked.safetensors");
+    in.profile.precision.dense = F::mxfp8;
+    in.has_drafter = true;
+    in.profile.drafter = draft::Kind::suffix;
+    in.facts = test_fixtures::make_device(0, 24, 24064, 8, 6, 82, 936).facts;
+    const auto data = make_bf16_bytes(64u * 256u);
+    for (const auto family : {ArchFamily::qwen35, ArchFamily::qwen4}) {
+        const auto* owner = find_family(family);
+        in.config = owner->default_config();
+        std::vector<safetensors::WriteTensor> tensors;
+        const auto add = [&](std::string suffix, int rows) {
+            tensors.push_back({"model.layers.0." + suffix + ".weight", Storage::bf16, {rows, 256},
+                               std::span(data).first(static_cast<std::size_t>(rows) * 512u)});
+        };
+        auto probe = [&] {
+            safetensors::write_file(in.model_path, tensors);
+            return owner->probe_footprint(in);
+        };
+        add("self_attn.q_proj", 16);
+        add("self_attn.k_proj", 8);
+        SEPPIA_TEST_EQ(probe().static_dense_bytes, 24u * 512u);
+        add("self_attn.v_proj", 8);
+        constexpr auto stacked = 32u * 256u + 256u;
+        SEPPIA_TEST_EQ(probe().static_dense_bytes, stacked);
+        add("linear_attn.in_proj_a", 4);
+        add("linear_attn.in_proj_b", 4);
+        SEPPIA_TEST_EQ(probe().static_dense_bytes, stacked + 8u * 512u);
+        add("linear_attn.in_proj_qkv", 16);
+        add("linear_attn.in_proj_z", 8);
+        SEPPIA_TEST_EQ(probe().static_dense_bytes, 2u * stacked);
+        if (family == ArchFamily::qwen4) {
+            add("self_attn.indexer.index_qk_proj", 64);
+            add("ple.key_proj", 64);
+            SEPPIA_TEST_EQ(probe().static_dense_bytes, 2u * stacked + 2u * data.size());
+        }
+        tensors.push_back({"lm_head.weight", Storage::bf16, {64, 256}, data});
+        const auto fp = probe();
+        SEPPIA_TEST_EQ(fp.drafter.unembed.format, F::int8);
+        SEPPIA_TEST_EQ(fp.drafter.unembed.rows, 64);
+        SEPPIA_TEST_EQ(fp.drafter.unembed.cols, 256);
+        SEPPIA_TEST_EQ(fp.lm_head_bytes, 64u * (256u + 4u));
+    }
+    const auto* owner = find_family(ArchFamily::inkling2);
+    in.config = owner->default_config();
+    in.config.hidden = 1;
+    in.profile.precision.dense = F::bf16;
+    for (const int n : {inkling2::k_vocab_unpadded, inkling2::k_logits_stride, inkling2::k_vocab_padded}) {
+        const auto payload = make_bf16_bytes(n);
+        const safetensors::WriteTensor head{"model.llm.unembed.weight", Storage::bf16, {n, 1}, payload};
+        safetensors::write_file(in.model_path, std::span{&head, 1u});
+        const auto fp = owner->probe_footprint(in);
+        SEPPIA_TEST_EQ(fp.lm_head_bytes, expected_aligned(200064u * 2u));
+        SEPPIA_TEST_EQ(fp.drafter.unembed.rows, 200064);
+    }
+}
+
+void test_exl3_head() {
+    test::TempDir tmp("exl3_head");
+    FootprintProbeInput in{};
+    in.model_path = tmp.child("exl3.safetensors");
+    in.config.hidden = 128;
+    in.config.vocab_size = 256;
+    in.has_drafter = true;
+    in.profile.drafter = draft::Kind::suffix;
+    const auto suh = make_bf16_bytes(128);
+    const auto svh = make_bf16_bytes(256);
+    const std::array<uint32_t, 1> marker{weights::k_exl3_mcg_mult};
+    using C = weights::Exl3Codebook;
+    for (const int bits : {2, 3, 4, 6, 8}) {
+        const auto trellis = std::vector<std::byte>(4096u * bits);
+        for (const std::string stem : {"lm_head", "model.embed_tokens"}) {
+            for (const auto codebook : {C::inst3, C::mcg, C::mul1}) {
+                std::vector<safetensors::WriteTensor> tensors{
+                    {stem + ".trellis", Storage::i16, {8, 16, 16 * bits}, trellis},
+                    {stem + ".suh", Storage::f16, {128}, suh},
+                    {stem + ".svh", Storage::f16, {256}, svh},
+                };
+                if (codebook != C::inst3) {
+                    const auto suffix = codebook == C::mcg ? ".mcg" : ".mul1";
+                    tensors.push_back({stem + suffix, Storage::i32, {1}, std::as_bytes(std::span(marker))});
+                }
+                safetensors::write_file(in.model_path, tensors);
+                const auto fp = probe_standard_footprint(in);
+                SEPPIA_TEST_EQ(fp.lm_head_bytes, trellis.size() + suh.size() + svh.size());
+                SEPPIA_TEST_EQ(fp.embed_bytes, 0u);
+                const auto& head = fp.drafter.unembed;
+                SEPPIA_TEST_EQ(head.format, weights::DenseFormat::exl3);
+                SEPPIA_TEST_EQ(head.exl3_bits, bits);
+                SEPPIA_TEST_EQ(head.exl3_codebook, static_cast<uint8_t>(codebook));
+                SEPPIA_TEST_EQ(head.exl3_flags, weights::k_exl3_flag_strips);
+                SEPPIA_TEST_EQ(head.group_elems, 128);
+                SEPPIA_TEST_EQ(head.rows, 256);
+                SEPPIA_TEST_EQ(head.cols, 128);
+            }
+        }
+    }
+    in.config.hidden = 256;
+    SEPPIA_TEST_THROWS(probe_standard_footprint(in), std::runtime_error);
 }
 
 void test_tensor_conservation_zero_silent_drops() {
@@ -1028,6 +1195,8 @@ int main() {
         test_encoded_checkpoint_matrix();
         test_moe_placement_edges();
         test_tied_and_scale_storage();
+        test_dense_boundaries();
+        test_exl3_head();
         test_tensor_conservation_zero_silent_drops();
     });
 }

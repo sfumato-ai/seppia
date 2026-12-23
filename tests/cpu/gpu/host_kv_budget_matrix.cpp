@@ -75,7 +75,7 @@ gpu::ModelFootprint make_spilled_moe_footprint() {
     fp.lm_head_bytes = 1 * k_gib;
     fp.pruned_unembed_bytes = 96 * k_mib;
     fp.decode_scratch_bytes = 128 * k_mib;
-    fp.prefill_peak_bytes = 256 * k_mib;
+    fp.prefill = gpu::WorkingSet{256 * k_mib};
     fp.graph_overhead_bytes = 64 * k_mib;
     fp.bytes_per_slot_state = 16 * k_mib;
     fp.bytes_per_checkpoint = 16 * k_mib;
@@ -105,7 +105,7 @@ gpu::ModelFootprint make_dense_footprint() {
     fp.lm_head_bytes = 512 * k_mib;
     fp.pruned_unembed_bytes = 64 * k_mib;
     fp.decode_scratch_bytes = 96 * k_mib;
-    fp.prefill_peak_bytes = 192 * k_mib;
+    fp.prefill = gpu::WorkingSet{192 * k_mib};
     fp.graph_overhead_bytes = 64 * k_mib;
     fp.bytes_per_slot_state = 8 * k_mib;
     fp.bytes_per_checkpoint = 8 * k_mib;

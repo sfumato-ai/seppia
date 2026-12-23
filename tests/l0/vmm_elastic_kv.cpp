@@ -42,6 +42,9 @@ void verify_vmm_reservoir_and_dual_heap_elasticity(const GpuContext& ctx) {
     cuda::Heap moe_heap;
     kv_heap.reserve(16 * k_mib);
     moe_heap.reserve(16 * k_mib);
+    SEPPIA_TEST_EQ(cuda::vmm_granularity_bytes(), kv_heap.granularity_bytes());
+    SEPPIA_TEST_EQ(cuda::vmm_granularity_bytes(), moe_heap.granularity_bytes());
+    SEPPIA_TEST_EQ(cuda::vmm_granularity_bytes(-2), 0u);
 
     const std::size_t gran = std::max<std::size_t>(kv_heap.granularity_bytes(), 2 * k_mib);
     void* const kv_base = kv_heap.base();

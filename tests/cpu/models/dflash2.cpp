@@ -1379,9 +1379,13 @@ void test_external_ring_cap() {
         SEPPIA_TEST_EQ(rf.neural_slot_bytes, (4u * 4096u + rows) * 4096u);
         SEPPIA_TEST_EQ(rf.max_neural_slots, k_max_batch_draft_slots);
     }
-    const auto missing = models::probe_external_drafter_footprint({}, profile);
-    SEPPIA_TEST_EQ(missing.neural_slot_bytes, 0u);
-    SEPPIA_TEST_EQ(missing.max_neural_slots, 0);
+    SEPPIA_TEST_THROWS(models::probe_external_drafter_footprint({}, profile), std::runtime_error);
+    SEPPIA_TEST_THROWS(models::probe_external_drafter_footprint(tmp.child("missing"), profile),
+                       std::exception);
+    const auto malformed = tmp.child("invalid.gguf");
+    test::write_text_file(malformed, "GGUF");
+    SEPPIA_TEST_THROWS(models::probe_external_drafter_footprint(malformed, profile),
+                       std::exception);
 }
 
 void test_mixed_rings_nope_and_vram_ssot() {
@@ -1463,24 +1467,15 @@ void test_mixed_rings_nope_and_vram_ssot() {
     SEPPIA_TEST_EQ(q4_rf_no_q4.headroom_bytes, 0u);
     const RuntimeFootprint wide = estimate_dflash2_runtime_footprint(cfg, weights::DenseFormat::int8);
     SEPPIA_TEST_EQ(wide.headroom_bytes, 196096u * 96u * 18u);
-    draft::AutoSpecInput fmt_in{};
-    fmt_in.drafter_kind = draft::Kind::dflash2;
-    fmt_in.has_dflash2_checkpoint = true;
-    fmt_in.drafter_bf16_bytes = bf16_b;
-    fmt_in.drafter_int8_bytes = i8_b;
-    fmt_in.preferred_format = weights::DenseFormat::bf16;
-    fmt_in.vram_headroom_bytes = std::size_t{38} << 30;
-    SEPPIA_TEST_EQ(draft::resolve_auto_drafter_format(fmt_in), weights::DenseFormat::bf16);
-    fmt_in.vram_headroom_bytes = std::size_t{1500} << 20;
-    SEPPIA_TEST_EQ(draft::resolve_auto_drafter_format(fmt_in), weights::DenseFormat::int8);
-    fmt_in.vram_headroom_bytes = std::size_t{700} << 20;
-    SEPPIA_TEST_EQ(draft::resolve_auto_drafter_format(fmt_in), weights::DenseFormat::int4);
-    fmt_in.vram_headroom_bytes = std::size_t{38} << 30;
-    fmt_in.is_spill_active = true;
-    SEPPIA_TEST_EQ(draft::resolve_auto_drafter_format(fmt_in), weights::DenseFormat::bf16);
-    fmt_in.is_spill_active = false;
-    fmt_in.preferred_format = weights::DenseFormat::int8;
-    SEPPIA_TEST_EQ(draft::resolve_auto_drafter_format(fmt_in), weights::DenseFormat::int8);
+    const auto choices = draft::dflash2_formats(weights::DenseFormat::bf16, false);
+    SEPPIA_TEST_EQ(choices.size(), 3u);
+    SEPPIA_TEST_EQ(estimate_dflash2_vram_bytes(cfg, choices[0], 0, false), bf16_b);
+    SEPPIA_TEST_EQ(estimate_dflash2_vram_bytes(cfg, choices[1], 0, false), i8_b);
+    const auto i4_b = estimate_dflash2_vram_bytes(cfg, choices[2], 0, false);
+    SEPPIA_TEST_CHECK(i4_b > 0 && i4_b < i8_b && i8_b < bf16_b);
+    const auto forced = draft::dflash2_formats(weights::DenseFormat::int8, true);
+    SEPPIA_TEST_EQ(forced.size(), 1u);
+    SEPPIA_TEST_EQ(estimate_dflash2_vram_bytes(cfg, forced.front(), 0, false), i8_b);
 
     SEPPIA_TEST_THROWS(
         parse_config_json(R"({

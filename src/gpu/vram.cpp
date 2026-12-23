@@ -2,6 +2,7 @@
 #include "seppia/vram.h"
 
 #include "core/cuda_check.h"
+#include "core/heap.h"
 #include "core/memory.h"
 #include "core/os.h"
 
@@ -154,6 +155,7 @@ DeviceSnapshot snapshot_device(int device_id, int primary_device_id, bool is_bla
     DeviceSnapshot snap{};
     snap.device_id = device_id;
     snap.facts = gpu::read(device_id);
+    snap.vmm_granularity_bytes = cuda::vmm_granularity_bytes(device_id);
     CUDA_CHECK(cudaMemGetInfo(&snap.cuda_free_bytes, &snap.total_vram_bytes));
     std::size_t nvml_free = 0;
     if (query_nvml_free_bytes(device_id, nvml_free)) {

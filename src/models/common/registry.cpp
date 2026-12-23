@@ -282,13 +282,12 @@ std::optional<std::filesystem::path> discover_sidecar_drafter(
 gpu::ModelFootprint probe_footprint(const DetectedModel& detected, const FootprintProbeInput& in) {
     FootprintProbeInput eff = in;
     if (eff.config.hidden == 0) eff.config = detected.config;
-    if (const Family* fam = find_family(detected.family);
-        fam != nullptr && fam->probe_footprint != nullptr) {
-        gpu::ModelFootprint fp = fam->probe_footprint(eff);
-        fp.supports_tier_parking = fam->caps.supports_tier_parking;
-        return fp;
-    }
-    return probe_standard_footprint(eff);
+    const Family* fam = find_family(detected.family);
+    SEPPIA_CHECK(fam != nullptr && fam->probe_footprint != nullptr,
+                 "no memory layout provider registered for model family");
+    gpu::ModelFootprint fp = fam->probe_footprint(eff);
+    fp.supports_tier_parking = fam->caps.supports_tier_parking;
+    return fp;
 }
 
 text::ChatFormat load_chat_format(const std::filesystem::path& model_path) {

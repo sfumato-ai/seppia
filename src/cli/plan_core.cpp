@@ -36,7 +36,10 @@ int run_plan_options(const Options& options, bool as_json, const PlanHardwarePro
             return 2;
         }
         const MemoryPlanResult selection =
-            plan_model_memory(options, std::move(detected), hw.devices, hw.host, hw.vmm_supported);
+            plan_model_memory(options, std::move(detected), hw);
+        if (selection.drafter_measurement_deferred) {
+            err << "seppia plan: DFlash2 placement deferred until runtime measurement\n";
+        }
         const gpu::MemoryPlan& plan = selection.plan;
         out << gpu::format_plan(plan, as_json) << "\n";
         if (!plan.is_feasible) {
