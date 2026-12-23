@@ -1,0 +1,84 @@
+#include "seppia/memory_plan.h"
+
+#include "core/checked.h"
+
+#include <algorithm>
+#include <stdexcept>
+
+namespace seppia::gpu {
+inline namespace v084 {
+namespace {
+
+bool valid(Resource resource) noexcept {
+    return resource.id >= 0 && resource.kind <= ResourceKind::graph_keys;
+}
+
+bool project(Limit& limit, const PhaseCost& cost, std::size_t protected_bytes, Fit& fit) {
+    fit.resource = limit.resource;
+    if (!limit.is_resolved) {
+        fit.status = FitStatus::unresolved;
+        return false;
+    }
+
+    auto& account = limit.account;
+    if (cost.return_bytes > account.owned_bytes) return false;
+    account.owned_bytes -= cost.return_bytes;
+    if (cost.phase == Phase::fill && cost.return_bytes && account.owned_bytes < protected_bytes) {
+        return false;
+    }
+    account.returned_bytes = checked::add(account.returned_bytes, cost.return_bytes);
+    const auto gap = account.check(cost.acquire_bytes, cost.acquire_bytes);
+    if (cost.return_bytes && !cost.acquire_bytes) return true;
+    if (gap.physical_shortfall_bytes || gap.ownership_shortfall_bytes) {
+        fit.status = FitStatus::exhausted;
+        fit.is_ownership = gap.ownership_shortfall_bytes > gap.physical_shortfall_bytes;
+        fit.shortfall_bytes = std::max(gap.physical_shortfall_bytes, gap.ownership_shortfall_bytes);
+        return false;
+    }
+    account.owned_bytes = checked::add(account.owned_bytes, cost.acquire_bytes);
+    account.charged_bytes = checked::add(account.charged_bytes, cost.acquire_bytes);
+    return true;
+}
+
+}  // namespace
+
+Fit plan_memory(const Snapshot& snapshot, std::span<const PhaseCost> costs) {
+    Fit fit{.status = FitStatus::invalid};
+    if (snapshot.limits.empty()) return fit;
+    Snapshot next = snapshot;
+    const auto find = [&](Resource target) {
+        return std::ranges::find(next.limits, target, &Limit::resource);
+    };
+    for (auto it = next.limits.begin(); it != next.limits.end(); ++it) {
+        fit.resource = it->resource;
+        if (!valid(it->resource) || find(it->resource) != it) return fit;
+        if (it->is_unified_memory && it->resource.kind != ResourceKind::device) return fit;
+    }
+    try {
+        for (const PhaseCost& cost : costs) {
+            fit.phase = cost.phase;
+            fit.step = cost.step;
+            fit.resource = cost.resource;
+            if (cost.phase > Phase::release || !valid(cost.resource)) return fit;
+            const auto source = find(cost.resource);
+            if (source == next.limits.end() ||
+                (source->is_unified_memory && find({ResourceKind::ram}) == next.limits.end())) {
+                fit.status = FitStatus::unresolved;
+                if (source != next.limits.end()) fit.resource = {ResourceKind::ram};
+                return fit;
+            }
+            for (std::size_t i = 0; i < next.limits.size(); ++i) {
+                auto& limit = next.limits[i];
+                if (!admission::applies(*source, limit.resource)) continue;
+                if (!project(limit, cost, snapshot.limits[i].account.owned_bytes, fit)) return fit;
+            }
+        }
+    } catch (const std::overflow_error&) {
+        fit.status = FitStatus::overflow;
+        return fit;
+    }
+    return {.status = FitStatus::fits, .projection = std::move(next)};
+}
+
+}  // namespace v084
+}  // namespace seppia::gpu
