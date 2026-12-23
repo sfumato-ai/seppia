@@ -320,7 +320,10 @@ void Loop::fence_park_reads() noexcept {
     if (!ops_.fence_park_reads) return;
     try {
         ops_.fence_park_reads();
+    } catch (const std::exception& error) {
+        perf::state().note("park_read_fence_error", error.what());
     } catch (...) {
+        perf::state().note("park_read_fence_error", "unknown error while fencing KV park reads");
     }
 }
 

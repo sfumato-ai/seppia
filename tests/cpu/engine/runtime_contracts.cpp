@@ -329,7 +329,6 @@ class ContractMockRuntime final : public models::ModelRuntime {
     std::span<const int> verify_widths() const noexcept override { return {}; }
     draft::SharedWeights shared_drafter_weights() const noexcept override { return {}; }
     void bind_drafter(draft::Drafter*) override {}
-    std::size_t finalize_reserve_bytes() const noexcept override { return 0; }
     models::BatchSpec batch_spec() const noexcept override {
         std::lock_guard lk(mu_);
         return spec_;
@@ -521,11 +520,7 @@ void test_six_families_five_presets_zero_flag_chain() {
             models::DetectedModel det{};
             det.family = fx.family;
             det.config = fx.cfg;
-            const models::FootprintProbeInput pin_probe =
-                build_footprint_probe_input(resolved, det, true);
-            const bool eff_drafter = has_attachable_drafter(resolved, det, pin_probe, fx.fp);
-            const bool expect_drafter = fx.cfg.has_mtp || fx.fp.drafter.storage.minimum_bytes > 0;
-            SEPPIA_TEST_EQ(eff_drafter, expect_drafter);
+            const bool eff_drafter = fx.cfg.has_mtp || fx.fp.drafter.storage.minimum_bytes > 0;
 
             gpu::PlanRequest req = build_plan_request(resolved, eff_drafter);
             SEPPIA_TEST_EQ(req.max_decode_m, eff_drafter ? 8 : 1);
@@ -635,7 +630,11 @@ void test_bug1_chunk_ceiling_not_poisoned_by_short_turn_and_dynamic_clamp() {
 
 void test_bug4_finalize_ctx_preserves_initial_mapped_floor() {
     ContractMockRuntime rt(1, 512, 128, 2048);
-    rt.finalize_ctx_and_graphs(131072, 2048);
+    models::PoolConfig init_cfg{};
+    init_cfg.max_slots = 1;
+    init_cfg.reserved_kv_pages = 8192;
+    init_cfg.initial_kv_pages = 128;
+    rt.init_batch_pool(init_cfg);
     const models::PoolConfig cfg = rt.last_pool_cfg();
     SEPPIA_TEST_EQ(cfg.reserved_kv_pages, 8192);
     SEPPIA_TEST_EQ(cfg.initial_kv_pages, 128);

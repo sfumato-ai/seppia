@@ -168,7 +168,7 @@ void test_prewarm_and_snapshot_concurrent(bool fast) {
                             (snap.has_nvml_free && snap.nvml_free_bytes > snap.total_vram_bytes)) {
                             failures.fetch_add(1, std::memory_order_relaxed);
                         }
-                        const std::size_t usable = vram::usable_bytes(0, 0, 0, 0);
+                        const std::size_t usable = cuda::available_vram_above_floor(0, 0);
                         if (usable > snap.total_vram_bytes) {
                             failures.fetch_add(1, std::memory_order_relaxed);
                         }
@@ -189,7 +189,7 @@ void test_prewarm_and_snapshot_concurrent(bool fast) {
 
         SEPPIA_TEST_THROWS((void)gpu::snapshot_device(-1, 0, true), std::invalid_argument);
         SEPPIA_TEST_THROWS((void)gpu::snapshot_device(999, 0, true), std::invalid_argument);
-        SEPPIA_TEST_THROWS((void)vram::usable_bytes(999, 0, 0, 0), std::invalid_argument);
+        SEPPIA_TEST_THROWS((void)cuda::available_vram_above_floor(999, 0), std::invalid_argument);
     }
     vram.check_clean("core_dma_batch_prewarm_snapshot");
 }

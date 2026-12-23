@@ -66,12 +66,25 @@ const Nvml& nvml() {
     return api;
 }
 
-std::size_t free_device_bytes(int device) {
+DeviceVramInfo query_vram_locked(int device) {
+    int count = 0;
+    CUDA_CHECK(cudaGetDeviceCount(&count));
+    if (device < 0 || device >= count) {
+        throw std::invalid_argument("invalid CUDA device ordinal " + std::to_string(device));
+    }
     DeviceGuard guard(device);
-    std::size_t free = 0, total = 0;
-    CUDA_CHECK(cudaMemGetInfo(&free, &total));
-    if (total == 0 || free > total) throw std::runtime_error("invalid CUDA memory reading");
-    return std::min(free, nvml_free_bytes(device).value_or(free));
+    std::size_t free_bytes = 0;
+    std::size_t total_bytes = 0;
+    CUDA_CHECK(cudaMemGetInfo(&free_bytes, &total_bytes));
+    if (total_bytes == 0 || free_bytes > total_bytes) {
+        throw std::runtime_error("invalid CUDA memory reading");
+    }
+    return {free_bytes, total_bytes};
+}
+
+std::size_t free_device_bytes(int device) {
+    const auto info = query_vram_locked(device);
+    return std::min(info.free_bytes, nvml_free_bytes(device).value_or(info.free_bytes));
 }
 
 Limit discover_device(Resource resource) {
@@ -107,6 +120,43 @@ std::optional<Reading> observe_host(const Limit& limit, const os::HostCapacity& 
 }
 
 }  // namespace
+
+DeviceVramInfo device_vram_info(int device) {
+    if (device == -1) CUDA_CHECK(cudaGetDevice(&device));
+    return query_vram_locked(device);
+}
+
+std::optional<DeviceVramInfo> try_device_vram_info(int device) noexcept {
+    try {
+        return device_vram_info(device);
+    } catch (...) {
+        (void)cudaGetLastError();
+        return {};
+    }
+}
+
+std::size_t available_vram_above_floor(int device, std::size_t floor_bytes) {
+    if (device == -1) CUDA_CHECK(cudaGetDevice(&device));
+    const auto free_bytes = free_device_bytes(device);
+    auto& ledger = memory_ledger();
+    const Resource target{ResourceKind::device, device};
+    if (const auto inspected = ledger.inspect(target)) {
+        ledger.refresh(observe_memory, false, std::span(&target, 1));
+        const auto current = ledger.inspect(target).value();
+        const auto& account = current.account;
+        const auto available = checked::add(account.free_bytes, account.returned_bytes);
+        const auto effective_floor = std::max(account.floor_bytes, floor_bytes);
+        const auto committed =
+            checked::add(effective_floor, checked::add(account.charged_bytes, account.pending_bytes));
+        const auto physical_headroom = available > committed ? available - committed : 0;
+        if (!account.cap_bytes) return physical_headroom;
+        const auto owned = checked::add(std::max(account.owned_bytes, account.observed_used_bytes),
+                                        account.pending_owned_bytes);
+        const auto cap_headroom = *account.cap_bytes > owned ? *account.cap_bytes - owned : 0;
+        return std::min(physical_headroom, cap_headroom);
+    }
+    return free_bytes > floor_bytes ? free_bytes - floor_bytes : 0;
+}
 
 std::optional<std::size_t> nvml_free_bytes(int device) {
     const auto& api = nvml();

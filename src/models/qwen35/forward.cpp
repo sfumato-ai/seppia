@@ -1,6 +1,7 @@
 #include "models/qwen35/internal.h"
 
 #include "core/check.h"
+#include "core/capacity.h"
 #include "core/cuda_check.h"
 #include "core/log.h"
 #include "core/math.h"
@@ -1790,9 +1791,7 @@ void Qwen35Runtime::allocate_scratch() {
     };
     std::size_t peak_prefill = measure_peak(cap);
     if (cap > k_min_vram_clamped_chunk) {
-        std::size_t free_bytes = 0;
-        std::size_t total_bytes = 0;
-        CUDA_CHECK(cudaMemGetInfo(&free_bytes, &total_bytes));
+        const std::size_t free_bytes = cuda::device_vram_info().free_bytes;
         const std::size_t avail_bytes = free_bytes + state_->prefill_scratch.capacity_bytes();
         constexpr std::size_t k_prefill_headroom_bytes = std::size_t{256} << 20;
         const std::size_t reserve_bytes =

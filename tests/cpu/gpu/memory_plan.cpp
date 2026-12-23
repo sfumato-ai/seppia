@@ -2283,94 +2283,6 @@ void test_probe_vs_finalize_reserve_vs_pool_ssot() {
                             if (!mp.is_feasible) continue;
                             assert_plan_conservation(mp, devs, fp);
 
-                            std::size_t finalize_res = 0;
-                            if (is_qwen4) {
-                                models::qwen4::FinalizeReserveInput fin{};
-                                fin.model = cfg;
-                                fin.kv_fmt = fmt;
-                                fin.max_ctx_tokens = mp.fitted_ctx_tokens;
-                                fin.prefill_chunk_tokens = pin.profile.prefill_chunk_tokens;
-                                fin.est_free_bytes = mp.cards[0].estimated_free_vram_bytes;
-                                fin.plan_scratch_bytes = mp.cards[0].scratch_and_graph_bytes;
-                                fin.vram_floor_bytes = mp.cards[0].vram_floor_bytes;
-                                fin.pruned_unembed_bytes = fp.pruned_unembed_bytes;
-                                fin.has_ple = ple_on;
-                                fin.enable_spec = true;
-                                finalize_res =
-                                    models::qwen4::estimate_finalize_reserve_bytes(fin);
-                            } else {
-                                models::qwen35::FinalizeReserveInput fin{};
-                                fin.model = cfg;
-                                fin.kv_fmt = fmt;
-                                fin.max_ctx_tokens = mp.fitted_ctx_tokens;
-                                fin.prefill_chunk_tokens = pin.profile.prefill_chunk_tokens;
-                                fin.est_free_bytes = mp.cards[0].estimated_free_vram_bytes;
-                                fin.plan_scratch_bytes = mp.cards[0].scratch_and_graph_bytes;
-                                fin.vram_floor_bytes = mp.cards[0].vram_floor_bytes;
-                                fin.pruned_unembed_bytes = fp.pruned_unembed_bytes;
-                                fin.enable_spec = true;
-                                fin.use_cuda_graphs = true;
-                                finalize_res =
-                                    models::qwen35::estimate_finalize_reserve_bytes(fin);
-                            }
-
-                            const std::size_t probe_ceiling =
-                                mp.cards[0].scratch_and_graph_bytes + fp.pruned_unembed_bytes +
-                                vram::sat_sub(mp.cards[0].estimated_free_vram_bytes,
-                                              mp.cards[0].vram_floor_bytes) +
-                                64 * k_mib;
-                            SEPPIA_TEST_CHECK(finalize_res <= probe_ceiling);
-
-                            if (ctx >= 8192) {
-                                if (is_qwen4) {
-                                    models::qwen4::FinalizeReserveInput fin_c{};
-                                    fin_c.model = cfg;
-                                    fin_c.kv_fmt = fmt;
-                                    fin_c.max_ctx_tokens = ctx;
-                                    fin_c.prefill_chunk_tokens = 4096;
-                                    fin_c.est_free_bytes = mp.cards[0].vram_floor_bytes + 2 * k_gib;
-                                    fin_c.plan_scratch_bytes = mp.cards[0].scratch_and_graph_bytes;
-                                    fin_c.vram_floor_bytes = mp.cards[0].vram_floor_bytes;
-                                    fin_c.pruned_unembed_bytes = fp.pruned_unembed_bytes;
-                                    fin_c.has_ple = ple_on;
-                                    fin_c.enable_spec = true;
-                                    SEPPIA_TEST_EQ(
-                                        models::qwen4::resolve_finalize_prefill_chunk(fin_c), 4096);
-                                    fin_c.est_free_bytes = mp.cards[0].vram_floor_bytes;
-                                    SEPPIA_TEST_EQ(
-                                        models::qwen4::resolve_finalize_prefill_chunk(fin_c), 2048);
-                                    const std::size_t est_non_prefill =
-                                        models::qwen4::estimate_non_prefill_reserve_bytes(fin_c);
-                                    const std::size_t est_total =
-                                        models::qwen4::estimate_finalize_reserve_bytes(fin_c);
-                                    SEPPIA_TEST_CHECK(est_total >= est_non_prefill + 200 * k_mib);
-                                    fin_c.plan_scratch_bytes = 180 * k_mib;
-                                    SEPPIA_TEST_EQ(
-                                        models::qwen4::resolve_finalize_prefill_chunk(fin_c), 2048);
-                                    fin_c.prefill_chunk_tokens = 1024;
-                                    SEPPIA_TEST_EQ(
-                                        models::qwen4::resolve_finalize_prefill_chunk(fin_c), 1024);
-                                } else {
-                                    models::qwen35::FinalizeReserveInput fin_c{};
-                                    fin_c.model = cfg;
-                                    fin_c.kv_fmt = fmt;
-                                    fin_c.max_ctx_tokens = ctx;
-                                    fin_c.prefill_chunk_tokens = 2048;
-                                    fin_c.est_free_bytes = mp.cards[0].vram_floor_bytes + 64 * k_mib;
-                                    fin_c.plan_scratch_bytes = mp.cards[0].scratch_and_graph_bytes;
-                                    fin_c.vram_floor_bytes = mp.cards[0].vram_floor_bytes;
-                                    fin_c.pruned_unembed_bytes = fp.pruned_unembed_bytes;
-                                    fin_c.enable_spec = true;
-                                    fin_c.use_cuda_graphs = true;
-                                    SEPPIA_TEST_EQ(
-                                        models::qwen35::resolve_finalize_prefill_chunk(fin_c), 2048);
-                                    fin_c.est_free_bytes = mp.cards[0].vram_floor_bytes;
-                                    fin_c.plan_scratch_bytes = 180 * k_mib;
-                                    SEPPIA_TEST_EQ(
-                                        models::qwen35::resolve_finalize_prefill_chunk(fin_c), 512);
-                                }
-                            }
-
                             const std::size_t free_before_pool =
                                 mp.cards[0].estimated_free_vram_bytes +
                                 mp.cards[0].scratch_and_graph_bytes + fp.pruned_unembed_bytes +
@@ -2727,52 +2639,11 @@ void test_qwen35_finalize_reserve_vmm_graph_and_resident_pool_parity() {
     const gpu::ModelFootprint fp = models::probe_footprint(det, pin);
 
     SEPPIA_TEST_CHECK(fp.prefill.minimum_bytes >= 192 * k_mib);
-    SEPPIA_TEST_CHECK(fp.graph_overhead_bytes >= 120 * k_mib);
     SEPPIA_TEST_EQ(
         fp.bytes_per_checkpoint,
         models::qwen35::estimate_slot_state_bytes(cfg, kv::Format::fp8, 1) - sizeof(int32_t));
-
-    models::qwen35::FinalizeReserveInput base{};
-    base.model = cfg;
-    base.kv_fmt = kv::Format::fp8;
-    base.max_ctx_tokens = 262144;
-    base.prefill_chunk_tokens = 2048;
-    base.est_free_bytes = 700 * k_mib;
-    base.plan_scratch_bytes = fp.decode_scratch_bytes + fp.prefill.minimum_bytes +
-                              fp.graph_overhead_bytes + fp.bytes_per_slot_state +
-                              fp.bytes_per_checkpoint;
-    base.vram_floor_bytes = 512 * k_mib;
-    base.pruned_unembed_bytes = fp.pruned_unembed_bytes;
-    base.enable_spec = true;
-    base.use_cuda_graphs = true;
-
-    const std::size_t non_pf_grow = models::qwen35::estimate_non_prefill_reserve_bytes(base);
     SEPPIA_TEST_CHECK(fp.uses_vmm(true));
     SEPPIA_TEST_CHECK(!fp.uses_vmm(false));
-
-    models::qwen35::FinalizeReserveInput no_graphs = base;
-    no_graphs.use_cuda_graphs = false;
-    const std::size_t non_pf_no_graphs =
-        models::qwen35::estimate_non_prefill_reserve_bytes(no_graphs);
-    SEPPIA_TEST_EQ(non_pf_grow - non_pf_no_graphs, 120 * k_mib);
-
-    models::qwen35::FinalizeReserveInput measured = base;
-    measured.measured_decode_scratch_bytes = 96 * k_mib;
-    measured.measured_prefill_scratch_bytes = 185 * k_mib;
-    measured.measured_fixed_overhead_bytes = 6 * k_mib;
-    const std::size_t total_measured = models::qwen35::estimate_finalize_reserve_bytes(measured);
-    SEPPIA_TEST_EQ(total_measured,
-                   models::qwen35::estimate_non_prefill_reserve_bytes(measured) + 185 * k_mib);
-    SEPPIA_TEST_CHECK(total_measured >= 700 * k_mib);
-
-    models::qwen35::FinalizeReserveInput tight = base;
-    tight.est_free_bytes = 512 * k_mib;
-    tight.plan_scratch_bytes = 200 * k_mib;
-    SEPPIA_TEST_EQ(models::qwen35::resolve_finalize_prefill_chunk(tight),
-                   models::qwen35::k_min_vram_clamped_chunk);
-    models::qwen35::FinalizeReserveInput short_ctx = base;
-    short_ctx.max_ctx_tokens = 1024;
-    SEPPIA_TEST_EQ(models::qwen35::resolve_finalize_prefill_chunk(short_ctx), 1024);
 
     const auto& kvf = fp.kv_by_format[static_cast<std::size_t>(kv::Format::fp8)];
     testing::PoolCase p_res{};

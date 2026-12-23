@@ -560,12 +560,16 @@ struct Search {
     MemoryPlan best;
     std::array<int, kv::k_format_count> maxima{};
     Fit refusal;
-    std::string reason;
+    bool minimum_only = false;
 
     Search(std::span<const DeviceSnapshot> d, const HostSnapshot& h,
            const ModelFootprint& f, const PlanRequest& r)
         : devices(d), host(h), fp(f), request(r), observed(observe(d, h, r)),
-          frontier(observed, request.pressures) {}
+          frontier(observed, request.pressures) {
+        minimum_only = std::ranges::any_of(request.pressures, [](auto& failure) {
+            return !failure.shortfall_bytes;
+        });
+    }
 
     bool consider(const Policy& path, const Placement& placement, const Inventory& inventory,
                   kv::Format format, std::size_t priority, int context, int prefix,
@@ -628,7 +632,8 @@ struct Search {
             plan.host_kv_budget_bytes = pinned(request.kv_host_budget_bytes);
         }
         Choice choice;
-        choice.id.path = add(mul(path.path, std::size_t{1} << 32), placement.elastic ? 0 : prefix);
+        const auto dispatch = add(mul(path.path, 2), request.has_drafter ? 1 : 0);
+        choice.id.path = add(mul(dispatch, std::size_t{1} << 32), placement.elastic ? 0 : prefix);
         choice.id.extension = checked::narrow<std::uint64_t>(prefix);
         choice.preference = {context, add(mul(priority, kv::k_format_count), path.profile), 0,
                              path.dispatch};
@@ -770,6 +775,9 @@ struct Search {
             pool = *stable;
         } else if (request.select_pool) {
             pool = request.select_pool(plan, [&](const auto& candidate) {
+                if (minimum_only && (candidate.max_slots > 1 || candidate.checkpoint_slots > 0 ||
+                                     candidate.max_spec_verify_rows > 0 || candidate.neural_slots > 1 ||
+                                     candidate.suffix_slots > 1)) return false;
                 return score(candidate, false);
             }, !optimize || stable);
             if (!pool.max_slots) return false;
@@ -814,7 +822,8 @@ struct Search {
                 }
                 return false;
             };
-            const Interval lengths{begin, target.tokens, true};
+            const int end = minimum_only && target.mode == CtxMode::auto_fit ? begin : target.tokens;
+            const Interval lengths{begin, end, true};
             const auto context = largest_fitting({&lengths, 1}, check);
             if (!context) continue;
             maximum = std::max(maximum, *context);

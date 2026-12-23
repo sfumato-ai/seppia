@@ -629,36 +629,6 @@ models::RuntimeConfig make_synth_qwen4_rt_cfg(const std::filesystem::path& gguf_
     return cfg;
 }
 
-bool test_qwen4_prefill_scratch_estimate_vs_measure_parity(const GpuContext& ctx,
-                                                           const std::filesystem::path& gguf_path,
-                                                           const ModelConfig& m) {
-    q4::Qwen4Runtime rt(
-        make_synth_qwen4_rt_cfg(gguf_path, ctx, m, kv::Format::int8, false, 4096, 8192,
-                                PleIoPreference::auto_pick),
-        edit::Plan{});
-    bool ok = true;
-    for (int chunk : {2048, 3072, 4096}) {
-        q4::FinalizeReserveInput fin{};
-        fin.model = m;
-        fin.kv_fmt = kv::Format::int8;
-        fin.max_ctx_tokens = 8192;
-        fin.prefill_chunk_tokens = chunk;
-        fin.has_ple = true;
-        fin.enable_spec = true;
-        const std::size_t est = q4::estimate_finalize_reserve_bytes(fin) -
-                                q4::estimate_non_prefill_reserve_bytes(fin);
-        const std::size_t actual = rt.measure_prefill_scratch_bytes(chunk);
-        const double ratio = static_cast<double>(est) / static_cast<double>(actual);
-        const bool in_band = (ratio >= 0.95 && ratio <= 1.20);
-        std::printf("  prefill_scratch_parity chunk=%d est=%.1fMiB actual=%.1fMiB ratio=%.3f %s\n",
-                    chunk, static_cast<double>(est) / 1048576.0,
-                    static_cast<double>(actual) / 1048576.0, ratio, in_band ? "PASS" : "FAIL");
-        ok &= in_band;
-    }
-    std::printf("%s qwen4_prefill_scratch_estimate_vs_measure_parity\n", ok ? "PASS" : "FAIL");
-    return ok;
-}
-
 bool test_qwen4_qsa_measure_twin_parity(const GpuContext& ctx,
                                         const std::filesystem::path& gguf_path,
                                         const ModelConfig& m) {
@@ -901,7 +871,6 @@ int main() {
     ok &= test_mapped_and_fallback_io(ctx);
     ok &= test_mask_inactive_router_rows(ctx);
     ok &= test_qsa_direct_kv_int8_parity(ctx);
-    ok &= test_qwen4_prefill_scratch_estimate_vs_measure_parity(ctx, gguf_path, m);
     ok &= test_qwen4_qsa_measure_twin_parity(ctx, gguf_path, m);
     ok &= test_qwen4_staged_ple_prefill_then_batch_graph_sync(ctx, gguf_path, m);
     ok &= test_qwen4_pack_unpack_slot_metadata_ple_prev(ctx, gguf_path, m);

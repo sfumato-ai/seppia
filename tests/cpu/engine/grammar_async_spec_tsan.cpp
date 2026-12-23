@@ -256,7 +256,6 @@ class ConstrainedBatchRuntime final : public models::ModelRuntime {
     std::span<const int> verify_widths() const noexcept override { return widths_; }
     draft::SharedWeights shared_drafter_weights() const noexcept override { return {}; }
     void bind_drafter(draft::Drafter* d) override { drafter_ = d; }
-    std::size_t finalize_reserve_bytes() const noexcept override { return 0; }
     models::BatchSpec batch_spec() const noexcept override { return spec_; }
     void warm_batch_graphs(std::span<const int>, std::span<const int>, std::size_t = 0) override {}
     void set_slot_modifiers(int32_t, const Sampling&, std::span<const int32_t>) override {}

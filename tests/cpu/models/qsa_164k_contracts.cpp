@@ -185,19 +185,6 @@ void test_qwen4_164k_int8_qsa_plan_contracts() {
     const std::size_t verify_i8 = q4::estimate_spec_verify_row_bytes(m, Format::int8, true, 5);
     SEPPIA_TEST_CHECK(slot_i8 > 0 && slot_s4 > 0 && verify_i8 > 0);
 
-    q4::FinalizeReserveInput fin{};
-    fin.model = m;
-    fin.kv_fmt = Format::int8;
-    fin.max_ctx_tokens = 167936;
-    fin.prefill_chunk_tokens = 2048;
-    fin.has_ple = true;
-    fin.enable_spec = true;
-    fin.slot_state_bytes = slot_i8;
-    fin.spec_verify_row_bytes = verify_i8;
-    const std::size_t non_pf = q4::estimate_non_prefill_reserve_bytes(fin);
-    const std::size_t full = q4::estimate_finalize_reserve_bytes(fin);
-    SEPPIA_TEST_CHECK(non_pf > 0 && full > non_pf);
-
     const q4::MropePositions mrope = q4::build_mrope_positions(163832, 16, 0, {});
     SEPPIA_TEST_EQ(mrope.base_pos, 163832);
     SEPPIA_TEST_EQ(mrope.rope_pos_delta, int64_t{0});

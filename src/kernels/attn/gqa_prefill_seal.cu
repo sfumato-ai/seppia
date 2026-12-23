@@ -1,5 +1,6 @@
 #include "kernels/attn/gqa_prefill_device.cuh"
 
+#include "core/capacity.h"
 #include "core/memory.h"
 #include "core/perf.h"
 
@@ -135,13 +136,12 @@ UnpackScratchView seal_unpack_scratch_ex(std::size_t min_bytes, std::size_t want
     const std::size_t cur_cap = bufs[d].bytes();
     if (bufs[d] && cur_cap >= want_bytes) return {bufs[d].data(), cur_cap};
 
-    std::size_t free_b = 0;
-    std::size_t total_b = 0;
-    if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) {
-        (void)cudaGetLastError();
+    const auto vram_info = cuda::try_device_vram_info(dev);
+    if (!vram_info) {
         if (bufs[d] && cur_cap >= min_bytes) return {bufs[d].data(), cur_cap};
         return {};
     }
+    const std::size_t free_b = vram_info->free_bytes;
     const std::size_t avail_total = free_b + cur_cap;
     const std::size_t max_base_b =
         avail_total > k_unpack_min_headroom_bytes ? (avail_total - k_unpack_min_headroom_bytes) : 0;

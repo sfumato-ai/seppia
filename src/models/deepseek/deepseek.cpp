@@ -2,6 +2,7 @@
 #include "models/common/vision_vram.h"
 
 #include "core/check.h"
+#include "core/capacity.h"
 #include "core/cuda_check.h"
 #include "core/math.h"
 #include "core/os.h"
@@ -198,14 +199,6 @@ std::size_t DeepSeekRuntime::estimate_state_non_kv_bytes(int ctx_tokens) const n
     } catch (...) {
     }
     return total;
-}
-
-std::size_t DeepSeekRuntime::finalize_reserve_bytes() const noexcept {
-    if (state_ != nullptr) return 0;
-    const int eff_ctx = (cfg_.memory_plan.fitted_ctx_tokens > 0)
-                            ? std::min(max_ctx_, cfg_.memory_plan.fitted_ctx_tokens)
-                            : max_ctx_;
-    return estimate_state_non_kv_bytes(std::max(16, eff_ctx));
 }
 
 void DeepSeekRuntime::ensure_state() {
@@ -697,9 +690,7 @@ PrefillResult DeepSeekRuntime::prefill_layer_major(
         schedule_.kv_source_layer_ids.empty() ? -1 : schedule_.kv_source_layer_ids.back();
     const int mask_stride = state_->l20_block_mask_stride;
 
-    std::size_t free_vram = 0;
-    std::size_t total_vram = 0;
-    CUDA_CHECK(cudaMemGetInfo(&free_vram, &total_vram));
+    const std::size_t free_vram = cuda::device_vram_info().free_bytes;
     const std::size_t per_tok_bytes =
         static_cast<std::size_t>(hc_count) * hidden * sizeof(__nv_bfloat16) +
         static_cast<std::size_t>(hc_count) * sizeof(float) +

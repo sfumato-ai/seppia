@@ -266,15 +266,26 @@ gpu::ModelFootprint probe_qwen4_footprint(const FootprintProbeInput& in) {
     fp.has_slot_checkpoints = num_gdn_layers(cfg) > 0 || has_ple || kv::is_sealed(probe_kv_fmt);
     fp.bytes_per_checkpoint = fp.has_slot_checkpoints ? ckpt_bytes : std::size_t{0};
     fp.bytes_per_slot_state = std::max(fp.bytes_per_slot_state, ckpt_bytes);
-    FinalizeReserveInput fin{};
-    fin.model = cfg;
-    fin.kv_fmt = probe_kv_fmt;
-    fin.prefill_chunk_tokens = std::min(eff_prefill_chunk, k_min_vram_clamped_chunk);
-    fin.has_ple = has_ple;
-    fin.enable_spec = in.has_drafter;
-    fin.slot_state_bytes = fp.bytes_per_slot_state;
+    const int base_stash_rows = in.has_drafter ? k_max_decode_m : 1;
+    const std::size_t verify_row_bytes =
+        estimate_spec_verify_row_bytes(cfg, probe_kv_fmt, has_ple, 0);
+    const std::size_t hidden_bytes = static_cast<std::size_t>(std::max(1, cfg.hidden));
+    const std::size_t decode_bytes =
+        std::max<std::size_t>(std::size_t{64} << 20, hidden_bytes * 16384u);
+    std::size_t ple_dev_bytes = 0;
+    if (has_ple) {
+        const std::size_t ple_dim =
+            static_cast<std::size_t>(cfg.ple_embed_dim > 0 ? cfg.ple_embed_dim : k_ple_embed_dim);
+        const int ple_chunk = std::max(
+            64, std::clamp(std::min(eff_prefill_chunk, k_min_vram_clamped_chunk), 1,
+                           k_max_prefill_chunk_tokens));
+        const std::size_t want_ring = std::min(
+            k_max_ple_ring_bytes, static_cast<std::size_t>(ple_chunk) * ple_dim * sizeof(uint16_t));
+        ple_dev_bytes = 2u * math::align_up(want_ring, std::size_t{256});
+    }
     const std::size_t non_prefill_extra =
-        vram::sat_sub(estimate_non_prefill_reserve_bytes(fin), fp.bytes_per_slot_state);
+        vram::sat_add(static_cast<std::size_t>(base_stash_rows) * verify_row_bytes,
+                      vram::sat_add(decode_bytes, ple_dev_bytes));
     fp.decode_scratch_bytes = std::max(fp.decode_scratch_bytes, non_prefill_extra);
     return fp;
 }
@@ -321,69 +332,6 @@ std::size_t estimate_spec_verify_row_bytes(const ModelConfig& cfg, kv::Format kv
                            sizeof(uint16_t)
                      : std::size_t{0};
     return gdn_row + ple_row + qsa_row + seal_row + logits_row + taps_row;
-}
-
-std::size_t estimate_non_prefill_reserve_bytes(const FinalizeReserveInput& in) noexcept {
-    const ModelConfig& m = in.model;
-    const std::size_t hidden = static_cast<std::size_t>(std::max(1, m.hidden));
-    const int max_pages = in.max_ctx_tokens > 0
-                              ? math::ceil_div(in.max_ctx_tokens, kernels::attn::k_kv_page_tokens)
-                              : 1;
-    const std::size_t slot0_bytes =
-        in.slot_state_bytes > 0 ? in.slot_state_bytes
-                                : estimate_slot_state_bytes(m, in.kv_fmt, in.has_ple, max_pages);
-    const int base_stash_rows = in.enable_spec ? k_max_decode_m : 1;
-    const std::size_t verify_row_bytes =
-        in.spec_verify_row_bytes > 0
-            ? in.spec_verify_row_bytes
-            : estimate_spec_verify_row_bytes(m, in.kv_fmt, in.has_ple, 0);
-    const std::size_t decode_bytes =
-        in.measured_decode_scratch_bytes > 0
-            ? in.measured_decode_scratch_bytes
-            : std::max<std::size_t>(std::size_t{64} << 20, hidden * 16384u);
-
-    std::size_t ple_dev_bytes = 0;
-    if (in.has_ple) {
-        const std::size_t ple_dim =
-            static_cast<std::size_t>(m.ple_embed_dim > 0 ? m.ple_embed_dim : k_ple_embed_dim);
-        const std::size_t per_tok_bytes = ple_dim * sizeof(uint16_t);
-        const int ple_chunk =
-            std::max(64, std::clamp(in.prefill_chunk_tokens, 1, k_max_prefill_chunk_tokens));
-        const std::size_t want_ring =
-            std::min(k_max_ple_ring_bytes, static_cast<std::size_t>(ple_chunk) * per_tok_bytes);
-        ple_dev_bytes = 2u * math::align_up(want_ring, std::size_t{256});
-    }
-
-    std::size_t total = in.pruned_unembed_bytes;
-    total = vram::sat_add(total, slot0_bytes);
-    total = vram::sat_add(total, static_cast<std::size_t>(base_stash_rows) * verify_row_bytes);
-    total = vram::sat_add(total, decode_bytes);
-    total = vram::sat_add(total, ple_dev_bytes);
-    return total;
-}
-
-int resolve_finalize_prefill_chunk(const FinalizeReserveInput& in) noexcept {
-    int target_chunk = std::clamp(in.prefill_chunk_tokens, 1, k_max_prefill_chunk_tokens);
-    if (in.max_ctx_tokens > 0) target_chunk = std::min(target_chunk, in.max_ctx_tokens);
-    if (in.has_ple && in.ple_max_stage_tokens > 0) {
-        target_chunk = std::min(target_chunk, in.ple_max_stage_tokens);
-    }
-    return clamp_prefill_chunk_to_vram(
-               target_chunk, k_min_vram_clamped_chunk, in.est_free_bytes, in.plan_scratch_bytes,
-               in.pruned_unembed_bytes, in.vram_floor_bytes, estimate_non_prefill_reserve_bytes(in),
-               [&](int c) noexcept { return estimate_prefill_scratch_bytes(c, in.model.hidden); })
-        .chunk_tokens;
-}
-
-std::size_t estimate_finalize_reserve_bytes(const FinalizeReserveInput& in) noexcept {
-    if (in.batch_pool_initialized) return in.pruned_unembed_bytes;
-
-    const int target_chunk = resolve_finalize_prefill_chunk(in);
-    const std::size_t prefill_bytes =
-        in.measured_prefill_scratch_bytes > 0
-            ? in.measured_prefill_scratch_bytes
-            : estimate_prefill_scratch_bytes(target_chunk, in.model.hidden);
-    return vram::sat_add(estimate_non_prefill_reserve_bytes(in), prefill_bytes);
 }
 
 const Family& family() noexcept {

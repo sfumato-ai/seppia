@@ -513,7 +513,6 @@ class Qwen35Runtime final : public ModelRuntime {
     std::vector<gpu::Backing> working_arenas() const override {
         return arena_backings(state_->decode_scratch, state_->prefill_scratch, state_->fixed_arena);
     }
-    std::size_t finalize_reserve_bytes() const noexcept override;
     void init_batch_pool(const PoolConfig& cfg) override;
     void warm_batch_graphs(std::span<const int> slot_buckets,
                            std::span<const int> verify_row_buckets,
@@ -543,12 +542,6 @@ class Qwen35Runtime final : public ModelRuntime {
                                 std::optional<SlotRef> state_slot,
                                 cuda::PackPlan& plan) const override;
     void finalize_page_unpack(Stream stream, std::optional<SlotRef> state_slot) override;
-    std::size_t pack_pages(std::span<const int32_t> page_ids, std::optional<SlotRef> state_slot,
-                           void* dst_dev, std::size_t dst_cap_bytes, std::size_t byte_offset = 0,
-                           Stream aux_stream = nullptr) override;
-    void unpack_pages(std::span<const int32_t> page_ids, std::optional<SlotRef> state_slot,
-                      const void* src_dev, std::size_t src_bytes, std::size_t byte_offset = 0,
-                      Stream aux_stream = nullptr) override;
     std::vector<int32_t> pack_slot_metadata(SlotRef state_slot) const override;
     void unpack_slot_metadata(SlotRef state_slot,
                               std::span<const int32_t> metadata) override;
@@ -609,7 +602,6 @@ class Qwen35Runtime final : public ModelRuntime {
     std::size_t measure_spec_verify_row_bytes() const noexcept;
     std::size_t pruned_unembed_reserve_bytes() const noexcept;
     std::size_t measure_fixed_overhead_bytes() const noexcept;
-    FinalizeReserveInput build_finalize_reserve_input() const noexcept;
     int prefill_chunk_cap() const noexcept;
     bool can_overlap_draft_ctx_proj(int rows) const noexcept;
     uint8_t current_step_flags(bool paged, bool has_mods = false, bool has_mask = false,

@@ -161,11 +161,6 @@ bool Inkling2Runtime::can_use_pruned_unembed() const noexcept {
            model::PrunedHead::supports(weights_->unembed);
 }
 
-std::size_t Inkling2Runtime::finalize_reserve_bytes() const noexcept {
-    if (!can_use_pruned_unembed()) return 0;
-    return pruned_unembed_.reserve_bytes(weights_->unembed, k_vocab_unpadded);
-}
-
 void Inkling2Runtime::invalidate_kv_graphs() {
     verify_switch_graph_.reset();
     has_verify_switch_ = false;

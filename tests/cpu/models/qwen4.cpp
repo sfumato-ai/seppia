@@ -1537,37 +1537,6 @@ void test_qwen4_prefill_scratch_probe_finalize_allocate_parity() {
     models::FootprintProbeInput pin2k = pin;
     pin2k.profile.prefill_chunk_tokens = 2048;
     const gpu::ModelFootprint fp2k = fam->probe_footprint(pin2k);
-    SEPPIA_TEST_EQ(fp2k.prefill.upgrade_bytes(), std::size_t{0});
-
-    const auto scratch_fn = [&](int chunk) noexcept -> std::size_t {
-        return std::max<std::size_t>(
-            std::size_t{64} << 20,
-            static_cast<std::size_t>(chunk) * static_cast<std::size_t>(cfg.hidden) * 56u);
-    };
-    const std::size_t scratch_3k = scratch_fn(3072);
-    const std::size_t vram_floor = std::size_t{256} << 20;
-    const std::size_t non_pf = std::size_t{128} << 20;
-    const std::size_t est_free = vram_floor + non_pf + scratch_3k + (std::size_t{16} << 20);
-    const models::ClampedPrefillChunk clamped = models::clamp_prefill_chunk_to_vram(
-        4096, q4::k_min_vram_clamped_chunk, est_free, 0, 0, vram_floor, non_pf, scratch_fn);
-    SEPPIA_TEST_EQ(clamped.chunk_tokens, 3072);
-    SEPPIA_TEST_EQ(clamped.scratch_bytes, scratch_3k);
-
-    q4::FinalizeReserveInput fin{};
-    fin.model = cfg;
-    fin.kv_fmt = kv::Format::int8;
-    fin.max_ctx_tokens = 65536;
-    fin.prefill_chunk_tokens = 4096;
-    fin.has_ple = true;
-    fin.enable_spec = true;
-    fin.vram_floor_bytes = vram_floor;
-    const std::size_t fin_non_pf = q4::estimate_non_prefill_reserve_bytes(fin);
-    fin.est_free_bytes = vram_floor + fin_non_pf + scratch_3k + (std::size_t{16} << 20);
-    SEPPIA_TEST_EQ(q4::resolve_finalize_prefill_chunk(fin), 3072);
-
-    fin.est_free_bytes = vram_floor + fin_non_pf + expected_2k + (std::size_t{16} << 20);
-    SEPPIA_TEST_EQ(q4::resolve_finalize_prefill_chunk(fin), 2048);
-
     SEPPIA_TEST_EQ(models::step_down_prefill_chunk(4096, 512), 3072);
     SEPPIA_TEST_EQ(models::step_down_prefill_chunk(3072, 512), 2048);
     SEPPIA_TEST_EQ(models::step_down_prefill_chunk(2048, 512), 1024);

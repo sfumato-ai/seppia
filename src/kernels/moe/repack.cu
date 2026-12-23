@@ -1,4 +1,5 @@
 #include "core/check.h"
+#include "core/capacity.h"
 #include "core/cuda_check.h"
 #include "core/memory.h"
 #include "kernels/common/quant_blocks.cuh"
@@ -158,15 +159,11 @@ void repack_mxfp4_col_g32_inplace(void* data, int experts, int rows, int cols,
         static_cast<std::size_t>(rows) * static_cast<std::size_t>(n_groups) * sizeof(BlockMXFP4);
 
     int batch = 1;
-    std::size_t free_vram = 0;
-    std::size_t total_vram = 0;
-    if (cudaMemGetInfo(&free_vram, &total_vram) == cudaSuccess) {
+    if (const auto vram_info = cuda::try_device_vram_info()) {
         constexpr std::size_t k_headroom = std::size_t{256} << 20;
-        if (free_vram > k_headroom + 8u * exp_bytes) {
+        if (vram_info->free_bytes > k_headroom + 8u * exp_bytes) {
             batch = std::min(experts, 8);
         }
-    } else {
-        (void)cudaGetLastError();
     }
 
     cuda::DeviceBuffer scratch;

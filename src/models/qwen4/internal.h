@@ -657,7 +657,6 @@ class Qwen4Runtime final : public ModelRuntime {
     std::unique_ptr<draft::Drafter> make_native_drafter(
         draft::Kind kind, const draft::Settings& settings, int max_ctx_tokens) override;
     void bind_drafter(draft::Drafter* drafter) override;
-    std::size_t finalize_reserve_bytes() const noexcept override;
     void reset_state() override;
     void reset_slot(int32_t slot_id) override;
     void recover() override;
@@ -695,12 +694,7 @@ class Qwen4Runtime final : public ModelRuntime {
     bool describe_page_segments(std::span<const int32_t> page_ids,
                                 std::optional<SlotRef> state_slot,
                                 cuda::PackPlan& plan) const override;
-    std::size_t pack_pages(std::span<const int32_t> page_ids, std::optional<SlotRef> state_slot,
-                           void* dst_dev, std::size_t dst_cap_bytes,
-                           std::size_t byte_offset = 0, Stream aux_stream = nullptr) override;
-    void unpack_pages(std::span<const int32_t> page_ids, std::optional<SlotRef> state_slot,
-                      const void* src_dev, std::size_t src_bytes, std::size_t byte_offset = 0,
-                      Stream aux_stream = nullptr) override;
+    void finalize_page_unpack(Stream stream, std::optional<SlotRef> state_slot) override;
     std::vector<int32_t> pack_slot_metadata(SlotRef state_slot) const override;
     void unpack_slot_metadata(SlotRef state_slot,
                               std::span<const int32_t> metadata) override;

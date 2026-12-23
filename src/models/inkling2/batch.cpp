@@ -1,6 +1,7 @@
 #include "models/inkling2/internal.h"
 
 #include "core/bump.h"
+#include "core/capacity.h"
 #include "core/check.h"
 #include "core/cuda_check.h"
 #include "core/math.h"
@@ -318,7 +319,7 @@ int Inkling2Runtime::grow_kv_pages(int target_pages) {
         return cur_pages;
     }
 
-    const std::size_t avail_above_floor = vram::usable_bytes_above_floor(-1, cfg_.vram_floor_bytes);
+    const std::size_t avail_above_floor = cuda::available_vram_above_floor(-1, cfg_.vram_floor_bytes);
     const auto& layout = cfg_.memory_plan.kv_layout;
     const auto budget = vram::sat_add(layout.mapped_bytes(cur_pages), avail_above_floor);
     const int fit_pages = std::max(cur_pages, layout.fitting_pages(budget, clamped));
@@ -333,7 +334,7 @@ int Inkling2Runtime::grow_kv_pages(int target_pages) {
         if (va_may_move) invalidate_kv_graphs();
         try {
             state_->map_ctx(target_tokens, stream_.get());
-        } catch (...) {
+        } catch (const admission::Exhausted&) {
             (void)cudaGetLastError();
             perf::state().note("kv_grow_oom_clamped",
                                "inkling2: VMM KV grow hit VRAM ceiling; kept prior mapping");
@@ -514,22 +515,6 @@ bool Inkling2Runtime::describe_page_segments(std::span<const int32_t> page_ids,
                                              cuda::PackPlan& plan) const {
     describe_inkling2_segments(*state_, page_ids, state_slot, plan);
     return true;
-}
-
-std::size_t Inkling2Runtime::pack_pages(std::span<const int32_t> page_ids,
-                                        std::optional<SlotRef> state_slot, void* dst_dev,
-                                        std::size_t dst_cap_bytes, std::size_t byte_offset,
-                                        Stream aux_stream) {
-    return pack_runtime_pages(*this, park_dma_, page_ids, state_slot, dst_dev, dst_cap_bytes,
-                              byte_offset, aux_stream);
-}
-
-void Inkling2Runtime::unpack_pages(std::span<const int32_t> page_ids,
-                                   std::optional<SlotRef> state_slot, const void* src_dev,
-                                   std::size_t src_bytes, std::size_t byte_offset,
-                                   Stream aux_stream) {
-    unpack_runtime_pages(*this, park_dma_, page_ids, state_slot, src_dev, src_bytes, byte_offset,
-                         aux_stream);
 }
 
 std::size_t Inkling2Runtime::measure_batch_scratch_bytes(int max_rows) {

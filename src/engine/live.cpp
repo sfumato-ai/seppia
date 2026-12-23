@@ -41,6 +41,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <exception>
 #include <filesystem>
 #include <memory>
 #include <mutex>
@@ -105,11 +106,13 @@ PlanHardware probe_live_hardware(const Options& opt) {
     return hw;
 }
 
-MemoryPlanResult plan_engine_memory(const Options& options, bool enable_spec) {
+MemoryPlanResult plan_engine_memory(const Options& options, bool enable_spec,
+                                    std::span<const gpu::Pressure> pressures) {
     validate_options(options);
     register_builtin_models();
-    return plan_model_memory(options, models::detect_model(options.model_path),
-                             probe_live_hardware(options), enable_spec);
+    auto hardware = probe_live_hardware(options);
+    hardware.pressures = pressures;
+    return plan_model_memory(options, models::detect_model(options.model_path), hardware, enable_spec);
 }
 
 }  // namespace v084
@@ -132,20 +135,26 @@ std::string derive_model_id(std::string_view base_id, edit::Kind edit_kind) {
 
 class LiveEngine final : public Engine {
   public:
-    explicit LiveEngine(const Options& options) {
+    LiveEngine(const Options& options, const MemoryPlanResult& selection, gpu::Phase& phase) {
         engine_perf_.strict_fastpath.store(options.strict_fastpath, std::memory_order_release);
         perf::RequestScope init_scope(&engine_perf_);
         Engine::device_index_ = options.device_index;
         const auto t_start = std::chrono::steady_clock::now();
-        CUDA_CHECK(cudaSetDevice(device_index_));
 
-        const MemoryPlanResult selection = plan_engine_memory(options, true);
+        const models::RuntimeConfig cfg = admit_base(options, selection);
+        engine::LoopConfig loop_cfg{};
+        engine::LoopHostOps host_ops{};
+        bind_pool_and_tiers(selection, cfg, phase, loop_cfg, host_ops);
+        prepare_and_publish(selection, loop_cfg, std::move(host_ops), t_start);
+    }
+
+  private:
+    models::RuntimeConfig admit_base(const Options& options, const MemoryPlanResult& selection) {
         const auto& resolved = selection.resolved;
         const auto& facts = selection.facts;
-        const auto& detected = selection.detected;
         const auto& plan = selection.plan;
-        if (!plan.is_feasible) {
-            throw std::runtime_error("open_engine: " + plan.reject_reason);
+        if (!plan.adjustment.empty()) {
+            perf::state().note_engine("startup_pressure", plan.adjustment.c_str());
         }
         auto& ledger = cuda::memory_ledger();
         std::vector<admission::Ledger::Ceiling> ceilings;
@@ -184,16 +193,14 @@ class LiveEngine final : public Engine {
         runtime_ = models::open_model(cfg, std::move(edit_plan));
 
         const draft::SharedWeights shared_weights = runtime_->shared_drafter_weights();
-        const auto& spec = plan.spec_plan.value();
         const DrafterResolution drafter_res = validate_runtime_drafter(
             selection, runtime_->has_native_mtp(), shared_weights.embed.data != nullptr);
         const draft::Kind drafter_kind = drafter_res.kind;
         draft::Settings draft_settings = resolved.options.drafter;
-        const std::size_t vram_floor = cfg.vram_floor_bytes;
         const int draft_ctx = plan.fitted_ctx_tokens;
         if (drafter_kind != draft::Kind::none && !draft_settings.placement) {
             auto& reserve = draft_settings.vram_reserve_bytes;
-            reserve = vram::sat_add(runtime_->finalize_reserve_bytes(), vram_floor);
+            reserve = cfg.vram_floor_bytes;
             if (!cfg.kv_grow) reserve = vram::sat_add(reserve, runtime_->kv_bytes_for(draft_ctx));
         }
 
@@ -215,7 +222,7 @@ class LiveEngine final : public Engine {
                                    resolved.options.use_cuda_graphs, resolved.options.model_path,
                                    &shared_weights, draft_ctx, runtime_->stream());
         }
-        std::string drafter_off_reason = drafter_res.off_reason;
+        drafter_off_reason_ = drafter_res.off_reason;
         if (drafter_ && drafter_->kind() != drafter_kind) {
             throw std::runtime_error("loaded drafter differs from the planned kind");
         }
@@ -223,17 +230,29 @@ class LiveEngine final : public Engine {
             if (selection.drafter_required) {
                 throw std::runtime_error("requested drafter unavailable");
             }
-            drafter_off_reason = "runtime does not support planned drafter";
+            drafter_off_reason_ = "runtime does not support planned drafter";
         }
-        if (!drafter_off_reason.empty()) {
-            perf::state().note_engine("auto_drafter_unavailable", drafter_off_reason.c_str());
+        if (!drafter_off_reason_.empty()) {
+            perf::state().note_engine("auto_drafter_unavailable", drafter_off_reason_.c_str());
         }
         runtime_->bind_drafter(drafter_.get());
+        return cfg;
+    }
+
+    void bind_pool_and_tiers(const MemoryPlanResult& selection, const models::RuntimeConfig& cfg,
+                             gpu::Phase& phase, engine::LoopConfig& loop_cfg,
+                             engine::LoopHostOps& host_ops) {
+        const auto& resolved = selection.resolved;
+        const auto& detected = selection.detected;
+        const auto& plan = selection.plan;
+        const std::size_t vram_floor = cfg.vram_floor_bytes;
 
         log::progress("load", "done=0 total=0 label=warmup");
 
+        auto& ledger = cuda::memory_ledger();
         ledger.refresh(cuda::observe_memory);
         ledger.verify();
+        phase = gpu::Phase::prepare;
         const auto& pool = plan.pool;
         plan::bind_pool(*runtime_, drafter_.get(), pool);
         log::info("engine: batch pool slots=" + std::to_string(pool.max_slots) +
@@ -252,12 +271,7 @@ class LiveEngine final : public Engine {
         }
         const models::BatchSpec bspec = runtime_->batch_spec();
         const weights::Policy& resolved_policy = runtime_->resolved_policy();
-        gpu::Precision precision = resolved.profile.precision;
-        if (!resolved_policy.w13_expert.empty()) precision.w13_expert = resolved_policy.w13_expert[0];
-        if (!resolved_policy.w2_expert.empty()) precision.w2_expert = resolved_policy.w2_expert[0];
-        if (!resolved_policy.wproj.empty()) precision.dense = resolved_policy.wproj[0];
-        precision.kv = runtime_->kv_format();
-        kv_format_ = precision.kv;
+        kv_format_ = runtime_->kv_format();
 
         tier::Fingerprint fp{};
         fp.model_hash = runtime_->model_hash();
@@ -284,9 +298,7 @@ class LiveEngine final : public Engine {
             store_ = tier::make(tier_settings, fp, full_snapshot_bytes);
         }
 
-        const int eff_prefill_chunk = pool.prefill_chunk_tokens;
-        engine::LoopConfig loop_cfg{};
-        loop_cfg.prefill_chunk_tokens = eff_prefill_chunk;
+        loop_cfg.prefill_chunk_tokens = pool.prefill_chunk_tokens;
         loop_cfg.min_park_tokens = resolved.options.tier.min_park_tokens;
         loop_cfg.itl_target_ms = resolved.options.itl_target_ms;
         loop_cfg.idle_vmm_reclaim_ms =
@@ -295,8 +307,8 @@ class LiveEngine final : public Engine {
         loop_cfg.use_multi_slot_spec = resolved.options.use_multi_slot_spec;
         loop_cfg.cache_isolation = resolved.options.cache_isolation;
 
-        engine::LoopHostOps host_ops{};
-        host_ops.on_worker_start = [this, selected = plan, vram_floor, use_graphs = cfg.use_cuda_graphs](
+        committed_plan_ = plan;
+        host_ops.on_worker_start = [this, vram_floor, use_graphs = cfg.use_cuda_graphs](
                                        engine::WorkerRole role) mutable {
             CUDA_CHECK(cudaSetDevice(device_index_));
             if (role == engine::WorkerRole::parking) return;
@@ -306,26 +318,30 @@ class LiveEngine final : public Engine {
             auto* cache = runtime_->expert_cache();
             const auto observe = [&](std::string_view stage) {
                 cuda::sync_setup(runtime_->stream());
-                plan::validate_bound_pool(*runtime_, drafter_.get(), selected.pool);
+                plan::validate_bound_pool(*runtime_, drafter_.get(), committed_plan_.pool);
                 auto& charges = cuda::memory_ledger();
                 charges.refresh(cuda::observe_memory);
                 charges.verify();
-                const auto device = charges.inspect({admission::ResourceKind::device, device_index_});
-                if (!device || !device->is_resolved) throw std::runtime_error("missing device budget");
-                if (cache) cache->report(selected.expert_layers);
+                const auto device =
+                    charges.inspect({admission::ResourceKind::device, device_index_});
+                if (!device || !device->is_resolved) {
+                    throw std::runtime_error("missing device budget");
+                }
+                if (cache) cache->report(committed_plan_.expert_layers);
                 auto arenas = runtime_->working_arenas();
                 if (park_bounce_) arenas.push_back({park_bounce_.data(), park_bounce_.bytes()});
                 log::info("engine: layout_v1 " +
-                          gpu::format_layout(selected, stage, generation, arenas, device->account));
+                          gpu::format_layout(committed_plan_, stage, generation, arenas,
+                                             device->account));
                 return arenas;
             };
             observe("bound");
-            prepare_worker(selected.pool, vram_floor, use_graphs);
+            prepare_worker(committed_plan_.pool, vram_floor, use_graphs);
             const auto base = observe("protected");
             if (cache) {
                 cache->fill(device_index_, runtime_->stream(), [&](bool direct) {
                     runtime_->bind_expert_dispatch(direct);
-                    if (direct) prepare_worker(selected.pool, vram_floor, use_graphs);
+                    if (direct) prepare_worker(committed_plan_.pool, vram_floor, use_graphs);
                 });
             }
             if (observe("committed") != base) {
@@ -349,14 +365,9 @@ class LiveEngine final : public Engine {
             return cuda::is_fatal_error(cudaPeekAtLastError());
         };
         host_ops.query_vram_bytes = [dev = device_index_]() -> std::pair<std::size_t, std::size_t> {
-            cuda::NothrowDeviceGuard dev_guard(dev);
-            std::size_t f = 0;
-            std::size_t t = 0;
-            if (cudaMemGetInfo(&f, &t) != cudaSuccess) {
-                (void)cudaGetLastError();
-                return {0, 0};
-            }
-            return {f, t};
+            const auto info = cuda::try_device_vram_info(dev);
+            return info ? std::pair{info->free_bytes, info->total_bytes}
+                        : std::pair<std::size_t, std::size_t>{0, 0};
         };
         aux_park_stream_ = cuda::OwnedStream::create(true);
         park_src_ready_ev_ = cuda::Event::create(cudaEventDisableTiming);
@@ -542,20 +553,29 @@ class LiveEngine final : public Engine {
             park_read_pending_ = false;
             return restored && !cancel.is_requested();
         };
+    }
+
+    void prepare_and_publish(const MemoryPlanResult& selection, const engine::LoopConfig& loop_cfg,
+                             engine::LoopHostOps&& host_ops,
+                             std::chrono::steady_clock::time_point t_start) {
+        const auto& resolved = selection.resolved;
+        const auto& facts = selection.facts;
+        const auto& plan = selection.plan;
+        const auto& spec = plan.spec_plan.value();
 
         loop_ = std::make_unique<engine::Loop>(*runtime_, drafter_.get(), store_.get(), loop_cfg,
                                                std::move(host_ops));
 
-        std::size_t free_bytes = 0;
-        std::size_t total_bytes = 0;
-        CUDA_CHECK(cudaMemGetInfo(&free_bytes, &total_bytes));
-
+        const auto vram_info = cuda::device_vram_info(device_index_);
+        auto& ledger = cuda::memory_ledger();
         ledger.refresh(cuda::observe_memory);
         ledger.verify();
         const auto observed = ledger.inspect({admission::ResourceKind::device, device_index_});
         if (!observed || !observed->is_resolved) throw std::runtime_error("missing device budget");
         const auto process = cuda::process_usage_bytes(device_index_);
         selection.sources.revalidate();
+        std::optional<std::size_t> cap;
+        if (resolved.options.vram_budget_bytes) cap = resolved.options.vram_budget_bytes;
         log::info("engine: device=" + std::to_string(device_index_) + " vram_budget_bytes=" +
                   (cap ? std::to_string(*cap) : "unset") + " process_vram_bytes=" +
                   (process ? std::to_string(*process) : "unavailable") +
@@ -563,6 +583,13 @@ class LiveEngine final : public Engine {
                   " observed_pending_bytes=" + std::to_string(observed->account.pending_bytes));
 
         model_id_ = derive_model_id(runtime_->default_model_id(), runtime_->edit_plan().kind);
+        const models::BatchSpec bspec = runtime_->batch_spec();
+        const weights::Policy& resolved_policy = runtime_->resolved_policy();
+        gpu::Precision precision = resolved.profile.precision;
+        if (!resolved_policy.w13_expert.empty()) precision.w13_expert = resolved_policy.w13_expert[0];
+        if (!resolved_policy.w2_expert.empty()) precision.w2_expert = resolved_policy.w2_expert[0];
+        if (!resolved_policy.wproj.empty()) precision.dense = resolved_policy.wproj[0];
+        precision.kv = kv_format_;
 
         LiveStats st{};
         st.model_id = model_id_;
@@ -572,16 +599,25 @@ class LiveEngine final : public Engine {
         st.gpu_has_sm120a = facts.has_block_scaled_mma;
         st.gpu_sms = facts.sms;
         st.mem_bw_gbps = facts.mem_bw_gbps;
-        st.vram_used_bytes = total_bytes - free_bytes;
-        st.vram_total_bytes = total_bytes;
+        st.vram_used_bytes = vram_info.total_bytes - vram_info.free_bytes;
+        st.vram_total_bytes = vram_info.total_bytes;
         st.ready_s = seconds_since(t_start);
         st.precision_name = gpu::describe(precision);
         if (resolved_policy.head == weights::DenseFormat::exl3) {
             st.precision_name.append(" head=exl3");
         }
         st.dense_summary = weights::summarize(resolved_policy);
-        st.resident_layers = plan.resident_layers;
-        st.total_layers = plan.total_layers;
+        if (!committed_plan_.expert_layers.empty()) {
+            const auto residency = gpu::summarize_residency(
+                committed_plan_, checked::narrow<int>(selection.footprint.moe_layers.size()),
+                selection.footprint.moe_layers.empty() ? 0
+                                                       : selection.footprint.moe_layers.front().experts);
+            st.resident_layers = residency.resident_layers;
+            st.total_layers = residency.total_layers;
+        } else {
+            st.resident_layers = plan.resident_layers;
+            st.total_layers = plan.total_layers;
+        }
         st.embed_on_host = plan.is_embed_host;
         st.kv_format = kv_format_;
         st.kv_bytes = bspec.kv_page_bytes > 0
@@ -590,7 +626,7 @@ class LiveEngine final : public Engine {
                           : runtime_->kv_bytes_for(runtime_->max_ctx_tokens());
         st.max_ctx_tokens = runtime_->max_ctx_tokens();
         st.used_ctx_tokens = 0;
-        st.prefill_chunk_tokens = eff_prefill_chunk;
+        st.prefill_chunk_tokens = loop_cfg.prefill_chunk_tokens;
         st.active_slots = 0;
         st.max_slots = bspec.max_slots;
         st.preemptions = 0;
@@ -600,8 +636,8 @@ class LiveEngine final : public Engine {
         if (drafter_) {
             if (st.drafter_label.empty()) st.drafter_label = drafter_->display_name();
             st.drafter_workspace_bytes = drafter_->workspace_bytes();
-        } else if (!drafter_off_reason.empty()) {
-            st.drafter_label = "off (" + drafter_off_reason + ")";
+        } else if (!drafter_off_reason_.empty()) {
+            st.drafter_label = "off (" + drafter_off_reason_ + ")";
         }
         st.drafter_min_confidence = resolved.options.drafter.min_confidence;
         const models::KvMemoryStats kv_mem = runtime_->kv_memory_stats();
@@ -626,6 +662,8 @@ class LiveEngine final : public Engine {
         std::lock_guard lock(stats_mu_);
         cached_stats_ = std::move(st);
     }
+
+  public:
 
     ~LiveEngine() noexcept override {
         if (loop_) {
@@ -977,19 +1015,14 @@ class LiveEngine final : public Engine {
     }
 
     void refresh_vram_cache() noexcept {
-        cuda::NothrowDeviceGuard dev_guard(device_index_);
-        std::size_t free_bytes = 0;
-        std::size_t total_bytes = 0;
-        if (cudaMemGetInfo(&free_bytes, &total_bytes) != cudaSuccess) {
-            (void)cudaGetLastError();
-            return;
-        }
+        const auto vram_info = cuda::try_device_vram_info(device_index_);
+        if (!vram_info) return;
         const models::KvMemoryStats kv_mem =
             runtime_ ? runtime_->kv_memory_stats() : models::KvMemoryStats{};
         const std::size_t draft_ws = drafter_ ? drafter_->workspace_bytes() : 0;
         std::lock_guard lock(stats_mu_);
-        cached_stats_.vram_used_bytes = total_bytes - free_bytes;
-        cached_stats_.vram_total_bytes = total_bytes;
+        cached_stats_.vram_used_bytes = vram_info->total_bytes - vram_info->free_bytes;
+        cached_stats_.vram_total_bytes = vram_info->total_bytes;
         cached_stats_.kv_vmm_committed_bytes = kv_mem.committed_bytes;
         cached_stats_.kv_vmm_reserved_bytes = kv_mem.reserved_bytes;
         cached_stats_.drafter_workspace_bytes = draft_ws;
@@ -1044,6 +1077,8 @@ class LiveEngine final : public Engine {
     }
 
     std::string model_id_;
+    std::string drafter_off_reason_;
+    gpu::MemoryPlan committed_plan_{};
     kv::Format kv_format_ = kv::Format::int8;
     tier::Fingerprint fingerprint_{};
     perf::EnginePerf engine_perf_{};
@@ -1075,7 +1110,53 @@ std::optional<std::filesystem::path> find_dflash2(const std::filesystem::path& m
 }
 
 std::unique_ptr<Engine> open_engine(const Options& options) {
-    return std::make_unique<LiveEngine>(options);
+    validate_options(options);
+    CUDA_CHECK(cudaSetDevice(options.device_index));
+    std::vector<gpu::Pressure> history;
+    std::optional<Sources> sources;
+    std::exception_ptr failure;
+    std::string adjustment;
+    for (;;) {
+        auto selected = plan_engine_memory(options, true, history);
+        auto& plan = selected.plan;
+        if (!plan.is_feasible) {
+            if (failure) std::rethrow_exception(failure);
+            throw std::runtime_error("open_engine: " + plan.reject_reason);
+        }
+        if (!sources) sources = selected.sources;
+        sources->revalidate();
+        if (sources->id() != selected.sources.id()) {
+            throw std::runtime_error("engine sources changed during preparation");
+        }
+        plan.adjustment = adjustment;
+        auto phase = gpu::Phase::load;
+        try {
+            return std::make_unique<LiveEngine>(options, selected, phase);
+        } catch (const admission::Exhausted& e) {
+            failure = std::current_exception();
+            auto& ledger = cuda::memory_ledger();
+            ledger.refresh(cuda::observe_memory);
+            ledger.verify();
+            sources->revalidate();
+            const auto constraint = gpu::record_pressure(plan.observed, plan.selected, phase,
+                                                        0, e.resource, e.shortfall_bytes);
+            if (!constraint) throw;
+            const auto& id = constraint->attempted;
+            if (std::ranges::any_of(history, [&](const auto& previous) {
+                    return previous.attempted.path == id.path &&
+                           previous.attempted.preparation == id.preparation;
+                })) throw;
+            history.push_back(*constraint);
+            adjustment = std::string(phase == gpu::Phase::load ? "load" : "prepare") +
+                " pressure resource=" + std::to_string(static_cast<int>(e.resource.kind)) +
+                " id=" + std::to_string(e.resource.id) +
+                " path=" + std::to_string(id.path) + " shape=" + std::to_string(id.preparation) +
+                " demand_bytes=" + std::to_string(e.demand_bytes) +
+                " projected_bytes=" + std::to_string(constraint->demand_bytes) +
+                " shortfall_bytes=" + (e.shortfall_bytes ? std::to_string(*e.shortfall_bytes) : "unknown");
+            log::info("engine: " + adjustment);
+        }
+    }
 }
 
 }  // namespace seppia

@@ -73,7 +73,11 @@ LogitsSession::LogitsSession(const Options& options, bool enable_multi_shape) {
         page_tokens_ = pt;
         reserved_kv_pages_ = pages;
     } else {
-        runtime_->finalize_ctx_and_graphs(plan.fitted_ctx_tokens, init_pages * pt);
+        models::PoolConfig pool_cfg{};
+        pool_cfg.max_slots = 1;
+        pool_cfg.reserved_kv_pages = pages;
+        pool_cfg.initial_kv_pages = init_pages;
+        runtime_->init_batch_pool(pool_cfg);
         page_tokens_ = pt;
         reserved_kv_pages_ = pages;
     }

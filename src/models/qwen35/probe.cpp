@@ -247,58 +247,6 @@ std::size_t estimate_spec_verify_row_bytes(const ModelConfig& cfg, kv::Format kv
     return gdn_row + seal_row + logits_row + taps_row;
 }
 
-std::size_t estimate_non_prefill_reserve_bytes(const FinalizeReserveInput& in) noexcept {
-    const ModelConfig& m = in.model;
-    const std::size_t hidden = static_cast<std::size_t>(std::max(1, m.hidden));
-    const int page_tokens = kernels::attn::k_kv_page_tokens;
-    const int max_pages =
-        in.max_ctx_tokens > 0 ? math::ceil_div(in.max_ctx_tokens, page_tokens) : 1;
-    const std::size_t slot0_bytes =
-        in.slot_state_bytes > 0 ? in.slot_state_bytes
-                                : estimate_slot_state_bytes(m, in.kv_fmt, max_pages);
-    const int base_stash_rows = in.enable_spec ? k_max_decode_m : 1;
-    const std::size_t verify_row_bytes =
-        in.spec_verify_row_bytes > 0 ? in.spec_verify_row_bytes
-                                     : estimate_spec_verify_row_bytes(m, in.kv_fmt, 0);
-    const std::size_t decode_bytes =
-        in.measured_decode_scratch_bytes > 0
-            ? in.measured_decode_scratch_bytes
-            : std::max<std::size_t>(std::size_t{64} << 20, hidden * 16384u);
-
-    const std::size_t graph_bytes =
-        in.use_cuda_graphs ? estimate_graph_overhead_bytes(m.num_layers, in.enable_spec)
-                           : std::size_t{0};
-
-    std::size_t total = in.pruned_unembed_bytes;
-    total = vram::sat_add(total, slot0_bytes);
-    total = vram::sat_add(total, static_cast<std::size_t>(base_stash_rows) * verify_row_bytes);
-    total = vram::sat_add(total, decode_bytes);
-    total = vram::sat_add(total, graph_bytes);
-    total = vram::sat_add(total, in.measured_fixed_overhead_bytes);
-    return total;
-}
-
-int resolve_finalize_prefill_chunk(const FinalizeReserveInput& in) noexcept {
-    int target_chunk = std::clamp(in.prefill_chunk_tokens, 64, k_max_prefill_chunk_tokens);
-    if (in.max_ctx_tokens > 0) target_chunk = std::min(target_chunk, in.max_ctx_tokens);
-    return clamp_prefill_chunk_to_vram(
-               target_chunk, k_min_vram_clamped_chunk, in.est_free_bytes, in.plan_scratch_bytes,
-               in.pruned_unembed_bytes, in.vram_floor_bytes, estimate_non_prefill_reserve_bytes(in),
-               [&](int c) noexcept { return estimate_prefill_scratch_bytes(c, in.model.hidden); })
-        .chunk_tokens;
-}
-
-std::size_t estimate_finalize_reserve_bytes(const FinalizeReserveInput& in) noexcept {
-    if (in.batch_pool_initialized) return in.pruned_unembed_bytes;
-
-    const int target_chunk = resolve_finalize_prefill_chunk(in);
-    const std::size_t prefill_bytes =
-        in.measured_prefill_scratch_bytes > 0
-            ? in.measured_prefill_scratch_bytes
-            : estimate_prefill_scratch_bytes(target_chunk, in.model.hidden);
-    return vram::sat_add(estimate_non_prefill_reserve_bytes(in), prefill_bytes);
-}
-
 const Family& family() noexcept {
     static constexpr Family k_family{
         .id = ArchFamily::qwen35,

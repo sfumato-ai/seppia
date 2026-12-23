@@ -179,9 +179,4 @@ constexpr std::size_t auto_host_kv_budget_bytes(std::size_t total_ram_bytes,
     return page_bytes > 0 ? (capped / page_bytes) * page_bytes : capped;
 }
 
-std::size_t usable_bytes(int device_id, std::size_t owned_bytes, std::size_t cap_bytes,
-                         std::size_t fixed_bytes = 0);
-
-std::size_t usable_bytes_above_floor(int device_id, std::size_t floor_bytes);
-
 }  // namespace seppia::vram

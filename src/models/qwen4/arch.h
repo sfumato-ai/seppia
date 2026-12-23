@@ -395,32 +395,10 @@ inline MropePositions build_mrope_positions(int start_pos, int total_tokens, int
     return out;
 }
 
-struct FinalizeReserveInput {
-    ModelConfig model{};
-    kv::Format kv_fmt = kv::Format::fp8;
-    int max_ctx_tokens = 0;
-    int prefill_chunk_tokens = 2048;
-    int ple_max_stage_tokens = 0;
-    std::size_t est_free_bytes = 0;
-    std::size_t plan_scratch_bytes = 0;
-    std::size_t vram_floor_bytes = 0;
-    std::size_t pruned_unembed_bytes = 0;
-    std::size_t slot_state_bytes = 0;
-    std::size_t spec_verify_row_bytes = 0;
-    std::size_t measured_decode_scratch_bytes = 0;
-    std::size_t measured_prefill_scratch_bytes = 0;
-    bool batch_pool_initialized = false;
-    bool has_ple = false;
-    bool enable_spec = false;
-};
-
 std::size_t estimate_slot_state_bytes(const ModelConfig& cfg, kv::Format kv_fmt, bool has_ple,
                                       int max_pages_per_slot = 1) noexcept;
 std::size_t estimate_spec_verify_row_bytes(const ModelConfig& cfg, kv::Format kv_fmt, bool has_ple,
                                            int num_taps = 0) noexcept;
-std::size_t estimate_non_prefill_reserve_bytes(const FinalizeReserveInput& in) noexcept;
-int resolve_finalize_prefill_chunk(const FinalizeReserveInput& in) noexcept;
-std::size_t estimate_finalize_reserve_bytes(const FinalizeReserveInput& in) noexcept;
 
 namespace kernels_q4 {
 

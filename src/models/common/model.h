@@ -249,28 +249,12 @@ class ModelRuntime {
         return nullptr;
     }
     virtual void bind_drafter(draft::Drafter* drafter) = 0;
-    virtual std::size_t finalize_reserve_bytes() const noexcept = 0;
     virtual BatchSpec batch_spec() const noexcept = 0;
     virtual std::vector<gpu::Backing> working_arenas() const { return {}; }
     virtual void init_batch_pool(const PoolConfig& cfg) = 0;
     virtual void warm_batch_graphs(std::span<const int> slot_buckets,
                                    std::span<const int> verify_row_buckets,
                                    std::size_t vram_floor_bytes = 0) = 0;
-    void finalize_ctx_and_graphs(int fitted_ctx_tokens, int initial_mapped_ctx_tokens = 0) {
-        const BatchSpec spec = batch_spec();
-        const int pt = spec.page_tokens > 0 ? spec.page_tokens : 16;
-        const int pages = (fitted_ctx_tokens + pt - 1) / pt;
-        const int init_pages = initial_mapped_ctx_tokens > 0
-                                   ? std::clamp((initial_mapped_ctx_tokens + pt - 1) / pt, 1, pages)
-                                   : pages;
-        PoolConfig cfg{};
-        cfg.max_slots = 1;
-        cfg.reserved_kv_pages = pages;
-        cfg.initial_kv_pages = init_pages;
-        cfg.checkpoint_slots = 0;
-        cfg.max_spec_verify_rows = 0;
-        init_batch_pool(cfg);
-    }
     virtual int grow_kv_pages(int target_pages) {
         (void)target_pages;
         return batch_spec().mapped_kv_pages;
@@ -305,17 +289,6 @@ class ModelRuntime {
         return false;
     }
     virtual void finalize_page_unpack(Stream /*stream*/, std::optional<SlotRef> /*state_slot*/) {}
-    virtual std::size_t pack_pages(std::span<const int32_t> /*page_ids*/,
-                                   std::optional<SlotRef> /*state_slot*/, void* /*dst_dev*/,
-                                   std::size_t /*dst_cap_bytes*/,
-                                   std::size_t /*byte_offset*/ = 0,
-                                   Stream /*aux_stream*/ = nullptr) {
-        return 0;
-    }
-    virtual void unpack_pages(std::span<const int32_t> /*page_ids*/,
-                              std::optional<SlotRef> /*state_slot*/, const void* /*src_dev*/,
-                              std::size_t /*src_bytes*/, std::size_t /*byte_offset*/ = 0,
-                              Stream /*aux_stream*/ = nullptr) {}
     virtual std::vector<int32_t> pack_slot_metadata(SlotRef /*state_slot*/) const { return {}; }
     virtual void unpack_slot_metadata(SlotRef /*state_slot*/,
                                       std::span<const int32_t> /*metadata*/) {}
@@ -359,39 +332,6 @@ class ModelRuntime {
     virtual ElasticCacheState elastic_cache_state() const noexcept { return {}; }
     virtual int effective_prefill_chunk_tokens() const noexcept { return 0; }
 };
-
-inline std::size_t pack_runtime_pages(ModelRuntime& rt, cuda::DmaBatch& dma,
-                                      std::span<const int32_t> page_ids,
-                                      std::optional<SlotRef> state_slot, void* dst_dev,
-                                      std::size_t dst_cap_bytes, std::size_t byte_offset = 0,
-                                      Stream aux_stream = nullptr) {
-    const bool measure_only = (dst_dev == nullptr || dst_cap_bytes == 0);
-    if (!measure_only && (aux_stream == nullptr || aux_stream == rt.stream())) {
-        rt.prepare_page_transfer(rt.stream(), state_slot);
-    }
-    cuda::PackPlan plan;
-    if (!rt.describe_page_segments(page_ids, state_slot, plan)) return 0;
-    if (measure_only) return plan.total_bytes;
-    Stream s = aux_stream != nullptr ? aux_stream : rt.stream();
-    return cuda::pack_segments_window(dma, plan.segments, dst_dev, dst_cap_bytes, byte_offset, s);
-}
-
-inline void unpack_runtime_pages(ModelRuntime& rt, cuda::DmaBatch& dma,
-                                 std::span<const int32_t> page_ids,
-                                 std::optional<SlotRef> state_slot, const void* src_dev,
-                                 std::size_t src_bytes, std::size_t byte_offset = 0,
-                                 Stream aux_stream = nullptr) {
-    if (aux_stream == nullptr || aux_stream == rt.stream()) {
-        rt.prepare_page_transfer(rt.stream(), state_slot);
-    }
-    cuda::PackPlan plan;
-    if (!rt.describe_page_segments(page_ids, state_slot, plan)) return;
-    Stream s = aux_stream != nullptr ? aux_stream : rt.stream();
-    cuda::unpack_segments_window(dma, plan.segments, src_dev, src_bytes, byte_offset, s);
-    if (byte_offset + src_bytes >= plan.total_bytes) {
-        rt.finalize_page_unpack(s, state_slot);
-    }
-}
 
 inline uint64_t resolve_seed(std::optional<uint64_t> seed) {
     if (seed.has_value()) return *seed;

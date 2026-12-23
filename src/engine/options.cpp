@@ -1001,19 +1001,6 @@ models::FootprintProbeInput build_footprint_probe_input(const ResolvedOptions& r
     };
 }
 
-bool has_attachable_drafter(const ResolvedOptions& resolved, const models::DetectedModel& detected,
-                            const models::FootprintProbeInput& probe_in,
-                            const gpu::ModelFootprint& footprint) noexcept {
-    if (resolved.profile.drafter == draft::Kind::none) return false;
-    if (resolved.profile.drafter == draft::Kind::suffix ||
-        resolved.options.drafter.suffix_corpus_path.has_value()) {
-        return true;
-    }
-    if (probe_in.drafter_path.has_value() && !probe_in.drafter_path->empty()) return true;
-    if (detected.config.has_mtp || detected.config.num_nextn_predict_layers > 0) return true;
-    return footprint.drafter.storage.minimum_bytes > 0;
-}
-
 DrafterResolution resolve_drafter(const ResolvedOptions& resolved,
                                   const models::DetectedModel& detected,
                                   const draft::Settings& draft_settings, bool has_dflash2_path,
@@ -1395,6 +1382,7 @@ MemoryPlanResult plan_model_memory(const Options& options, models::DetectedModel
     auto request = [&](bool with_drafter) {
         auto req = build_plan_request(resolved, with_drafter);
         req.kv_grow = req.kv_grow && hardware.vmm_supported;
+        req.pressures = hardware.pressures;
         req.preferred_prefill_tokens = resolved.profile.prefill_chunk_tokens;
         req.select_pool = [&, with_drafter](const gpu::MemoryPlan& plan,
                                              const gpu::PoolCheck& accepts, bool prepare_only) {

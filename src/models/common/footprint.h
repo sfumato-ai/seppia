@@ -37,11 +37,6 @@
 
 namespace seppia::models {
 
-struct ClampedPrefillChunk {
-    int chunk_tokens = 1;
-    std::size_t scratch_bytes = 0;
-};
-
 constexpr int step_down_prefill_chunk(int chunk, int min_chunk) noexcept {
     const int floor_chunk = std::max(1, min_chunk);
     if (chunk <= floor_chunk) return floor_chunk;
@@ -50,28 +45,6 @@ constexpr int step_down_prefill_chunk(int chunk, int min_chunk) noexcept {
         return std::max(floor_chunk, next);
     }
     return std::max(floor_chunk, chunk / 2);
-}
-
-template <class MeasureFn>
-ClampedPrefillChunk clamp_prefill_chunk_to_vram(
-    int target_chunk, int min_chunk, std::size_t est_free_bytes, std::size_t plan_scratch_bytes,
-    std::size_t pruned_unembed_bytes, std::size_t vram_floor_bytes,
-    std::size_t non_prefill_reserve_bytes,
-    MeasureFn&& measure_fn) noexcept(noexcept(measure_fn(1))) {
-    int chunk = std::max(1, target_chunk);
-    std::size_t scratch = measure_fn(chunk);
-    const std::size_t pre_pool_raw =
-        vram::sat_add(vram::sat_add(est_free_bytes, plan_scratch_bytes), pruned_unembed_bytes);
-    if (pre_pool_raw == 0 || chunk <= min_chunk) {
-        return {chunk, scratch};
-    }
-    const std::size_t pre_pool_avail = vram::sat_sub(pre_pool_raw, vram_floor_bytes);
-    const std::size_t prefill_budget = vram::sat_sub(pre_pool_avail, non_prefill_reserve_bytes);
-    while (chunk > min_chunk && scratch > prefill_budget) {
-        chunk = step_down_prefill_chunk(chunk, min_chunk);
-        scratch = measure_fn(chunk);
-    }
-    return {chunk, scratch};
 }
 
 inline void fill_gqa_kv_footprints(const ModelConfig& cfg, gpu::ModelFootprint& fp,

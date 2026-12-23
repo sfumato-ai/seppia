@@ -928,60 +928,6 @@ std::size_t Qwen4Runtime::pruned_unembed_reserve_bytes() const noexcept {
     return state_->pruned_unembed.reserve_bytes(weights_->lm_head, model_.vocab_size);
 }
 
-std::size_t Qwen4Runtime::finalize_reserve_bytes() const noexcept {
-    FinalizeReserveInput in{};
-    in.model = model_;
-    in.kv_fmt = state_->kv_fmt;
-    in.max_ctx_tokens = std::max(state_->max_ctx, cfg_.max_ctx_tokens);
-    in.prefill_chunk_tokens = cfg_.profile.prefill_chunk_tokens;
-    in.ple_max_stage_tokens = state_->ple_max_stage_tokens;
-    in.est_free_bytes = !cfg_.memory_plan.cards.empty()
-                            ? cfg_.memory_plan.cards[0].estimated_free_vram_bytes
-                            : (cfg_.facts.vram_bytes / 4u);
-    in.plan_scratch_bytes = !cfg_.memory_plan.cards.empty()
-                                ? cfg_.memory_plan.cards[0].scratch_and_graph_bytes
-                                : std::size_t{0};
-    in.vram_floor_bytes = cfg_.vram_floor_bytes;
-    in.pruned_unembed_bytes = pruned_unembed_reserve_bytes();
-    in.batch_pool_initialized = state_->batch_pool_initialized;
-    in.has_ple = state_->has_ple;
-    in.enable_spec = cfg_.enable_spec;
-
-    if (!in.batch_pool_initialized) {
-        in.slot_state_bytes = measure_slot_state_bytes();
-        in.spec_verify_row_bytes = measure_spec_verify_row_bytes();
-        const std::size_t pre_pool_avail = vram::sat_sub(
-            vram::sat_add(in.est_free_bytes, in.plan_scratch_bytes), in.vram_floor_bytes);
-        const bool tight_vram =
-            cfg_.memory_plan.has_spilled_experts || pre_pool_avail < (std::size_t{2} << 30);
-        const int planned_slots = std::max(1, cfg_.memory_plan.recommended_max_slots);
-        const int solo_rows = cfg_.enable_spec ? k_max_decode_m : 1;
-        const int max_verify_cap =
-            std::min(k_max_spec_verify_rows, draft::k_batch_max_verify_rows);
-        int reserve_decode_rows = tight_vram ? solo_rows : std::max(solo_rows, planned_slots);
-        if (weights_ != nullptr && weights_->spill_moe != nullptr) {
-            reserve_decode_rows = std::min(reserve_decode_rows, k_spill_max_decode_rows);
-        }
-        reserve_decode_rows = std::min(reserve_decode_rows, max_verify_cap);
-        try {
-            in.measured_decode_scratch_bytes = measure_decode_scratch_bytes(reserve_decode_rows);
-            const int chunk = resolve_finalize_prefill_chunk(in);
-            auto measure_peak = [&](int cap_m) -> std::size_t {
-                return measure_prefill_peak_for_cap(
-                    cap_m, [&](int m) { return measure_prefill_scratch_bytes(m); });
-            };
-            in.measured_prefill_scratch_bytes =
-                clamp_prefill_chunk_to_vram(chunk, k_min_vram_clamped_chunk, in.est_free_bytes,
-                                            in.plan_scratch_bytes, in.pruned_unembed_bytes,
-                                            in.vram_floor_bytes,
-                                            estimate_non_prefill_reserve_bytes(in), measure_peak)
-                    .scratch_bytes;
-        } catch (...) {
-        }
-    }
-    return estimate_finalize_reserve_bytes(in);
-}
-
 void Qwen4Runtime::init_pruned_unembed() {
     if (!can_use_pruned_unembed()) return;
     constexpr std::size_t k_pruned_headroom_bytes = std::size_t{256} << 20;

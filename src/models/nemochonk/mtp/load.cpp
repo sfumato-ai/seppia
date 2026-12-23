@@ -1,5 +1,6 @@
 #include "models/nemochonk/mtp.h"
 #include "core/bump.h"
+#include "core/capacity.h"
 #include "core/perf.h"
 #include "seppia/vram.h"
 #include <cuda_bf16.h>
@@ -913,7 +914,7 @@ const weights::Dense& MtpDrafter::ensure_draft_lm_head(Stream stream) {
     const std::size_t need_bytes = n_blocks * 18u;
     constexpr std::size_t k_headroom_bytes = std::size_t{256} << 20;
     const std::size_t usable =
-        vram::usable_bytes_above_floor(-1, rt_.runtime_cfg().vram_floor_bytes + k_headroom_bytes);
+        cuda::available_vram_above_floor(-1, rt_.runtime_cfg().vram_floor_bytes + k_headroom_bytes);
     if (usable < need_bytes) {
         perf::state().note("mtp_q4_head_oom", "nemochonk::mtp: Q4_0 draft head skipped (low VRAM)");
         return src_full;

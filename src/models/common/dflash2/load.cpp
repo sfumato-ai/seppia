@@ -1,6 +1,7 @@
 #include "models/common/dflash2/internal.h"
 
 #include "core/bump.h"
+#include "core/capacity.h"
 #include "core/check.h"
 #include "core/checkpoint.h"
 #include "core/convert.h"
@@ -900,7 +901,7 @@ DFlash2::DFlash2(const draft::Settings& settings, const gpu::Facts& facts, bool 
     if (grant) {
         full_ring_cap_ = grant->full_ring_cap;
     } else {
-        free_above_floor = vram::usable_bytes_above_floor(-1, settings.vram_reserve_bytes);
+        free_above_floor = cuda::available_vram_above_floor(-1, settings.vram_reserve_bytes);
         if (cfg_.has_full_attention_layer()) {
             full_ring_cap_ = default_full_ring_cap(free_above_floor,
                                                    cfg_.full_attention_ring_bytes_per_token(),

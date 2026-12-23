@@ -1,6 +1,7 @@
 #include "models/common/head_policy.h"
 #include "models/qwen4/internal.h"
 
+#include "core/capacity.h"
 #include "core/cuda_check.h"
 #include "core/check.h"
 #include "core/math.h"
@@ -4040,18 +4041,15 @@ PrefillResult Qwen4Runtime::prefill(const PrefillRequest& req, draft::Drafter* d
         if (spill_guard.is_staged()) {
             state_->active_spill_prefill = &spill_guard;
             spill_bind.st = state_.get();
-            std::size_t free_now = 0;
-            std::size_t total_now = 0;
-            if (cudaMemGetInfo(&free_now, &total_now) == cudaSuccess) {
-                const std::size_t avail = free_now + state_->prefill_scratch.capacity_bytes();
+            if (const auto vram_info = cuda::try_device_vram_info()) {
+                const std::size_t avail =
+                    vram_info->free_bytes + state_->prefill_scratch.capacity_bytes();
                 constexpr std::size_t k_headroom = std::size_t{64} << 20;
                 const std::size_t budget = avail > k_headroom ? (avail - k_headroom) : 0;
                 while (eff_chunk_cap > 128 &&
                        measure_prefill_scratch_bytes(std::min(total, eff_chunk_cap)) > budget) {
                     eff_chunk_cap = std::max(128, eff_chunk_cap / 2);
                 }
-            } else {
-                (void)cudaGetLastError();
             }
         } else {
             eff_chunk_cap = std::min(

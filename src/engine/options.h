@@ -73,9 +73,6 @@ std::optional<std::filesystem::path> discover_drafter_path(const ResolvedOptions
 models::FootprintProbeInput build_footprint_probe_input(const ResolvedOptions& resolved,
                                                         const models::DetectedModel& detected,
                                                         bool has_drafter);
-bool has_attachable_drafter(const ResolvedOptions& resolved, const models::DetectedModel& detected,
-                            const models::FootprintProbeInput& probe_in,
-                            const gpu::ModelFootprint& footprint) noexcept;
 
 struct DrafterResolution {
     draft::Kind kind = draft::Kind::none;
@@ -101,6 +98,7 @@ struct PlanHardware {
     gpu::HostSnapshot host{};
     bool vmm_supported = true;
     dflash2::MeasurePlacementsFn measure_drafter = nullptr;
+    std::span<const gpu::Pressure> pressures{};
 
     uint64_t snapshot_id() const noexcept;
 };

@@ -959,22 +959,6 @@ void NemochonkRuntime::finalize_page_unpack(Stream, std::optional<SlotRef> state
     }
 }
 
-std::size_t NemochonkRuntime::pack_pages(std::span<const int32_t> page_ids,
-                                         std::optional<SlotRef> state_slot, void* dst_dev,
-                                         std::size_t dst_cap_bytes, std::size_t byte_offset,
-                                         Stream aux_stream) {
-    return pack_runtime_pages(*this, state_->park_dma, page_ids, state_slot, dst_dev, dst_cap_bytes,
-                              byte_offset, aux_stream);
-}
-
-void NemochonkRuntime::unpack_pages(std::span<const int32_t> page_ids,
-                                    std::optional<SlotRef> state_slot, const void* src_dev,
-                                    std::size_t src_bytes, std::size_t byte_offset,
-                                    Stream aux_stream) {
-    unpack_runtime_pages(*this, state_->park_dma, page_ids, state_slot, src_dev, src_bytes,
-                         byte_offset, aux_stream);
-}
-
 bool NemochonkRuntime::sleep_to_ram(std::size_t ram_floor_bytes) {
     flush_pending_gdp_if_needed(stream_.get());
     invalidate_step_graphs();

@@ -181,28 +181,6 @@ draft::SharedWeights NemochonkRuntime::shared_drafter_weights() const noexcept {
     };
 }
 
-std::size_t NemochonkRuntime::finalize_reserve_bytes() const noexcept {
-    std::size_t total = 0;
-    if (cfg_.use_pruned_unembed) {
-        total += state_->pruned_unembed.reserve_bytes(weights_->lm_head, model_.vocab_size);
-    }
-    const int chunk = std::clamp(cfg_.profile.prefill_chunk_tokens, 64, 512);
-    if (num_taps_ > 0 && state_->dev_prefill_taps_cap_rows < chunk) {
-        total += static_cast<std::size_t>(chunk) * static_cast<std::size_t>(num_taps_) *
-                 static_cast<std::size_t>(model_.hidden) * sizeof(uint16_t);
-    }
-    if (graphs_enabled_) {
-        total += k_graph_reserve_bytes;
-    }
-    try {
-        const std::size_t need = measure_prefill_scratch_bytes(chunk);
-        const std::size_t have = state_->prefill_scratch.capacity_bytes();
-        if (need > have) total += (need - have);
-    } catch (...) {
-    }
-    return total;
-}
-
 SpillStats NemochonkRuntime::spill_stats() const noexcept {
     if (weights_ == nullptr) return {};
     return model::summarize_spill_stats(weights_->moe_cache, weights_->spill_moe.get(),

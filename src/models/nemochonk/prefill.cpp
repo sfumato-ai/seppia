@@ -5,6 +5,7 @@
 #include "core/bump.h"
 #include "core/check.h"
 #include "core/checked.h"
+#include "core/capacity.h"
 #include "core/cuda_check.h"
 #include "core/l2_window.h"
 #include "core/math.h"
@@ -354,20 +355,15 @@ PrefillResult NemochonkRuntime::prefill(const PrefillRequest& req, draft::Drafte
                 : 0u;
 
         std::size_t avail_span_bytes = 0;
-        {
-            std::size_t free_now = 0;
-            std::size_t total_now = 0;
-            if (cudaMemGetInfo(&free_now, &total_now) == cudaSuccess) {
-                constexpr std::size_t k_span_headroom = std::size_t{128} << 20;
-                const std::size_t free_above =
-                    free_now > k_span_headroom ? (free_now - k_span_headroom) : 0u;
-                if (weights_->spill_moe != nullptr && spill_guard.is_staged()) {
-                    avail_span_bytes = std::min(spill_guard.span_plan().state_bytes, free_above);
-                } else {
-                    avail_span_bytes = free_above / 2u;
-                }
+        if (const auto vram_info = cuda::try_device_vram_info()) {
+            constexpr std::size_t k_span_headroom = std::size_t{128} << 20;
+            const std::size_t free_above = vram_info->free_bytes > k_span_headroom
+                                               ? (vram_info->free_bytes - k_span_headroom)
+                                               : 0u;
+            if (weights_->spill_moe != nullptr && spill_guard.is_staged()) {
+                avail_span_bytes = std::min(spill_guard.span_plan().state_bytes, free_above);
             } else {
-                (void)cudaGetLastError();
+                avail_span_bytes = free_above / 2u;
             }
         }
         const PrefillSpanPlan span_plan = plan_prefill_span(

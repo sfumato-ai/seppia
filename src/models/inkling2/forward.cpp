@@ -199,7 +199,7 @@ void run_prefill_gates(nn::Ctx& c, const dense::GateRows& rows, int num_gates, i
 }  // namespace
 
 const float* Inkling2Runtime::run_step(int m) {
-    if (state_->max_ctx_tokens == 0) finalize_ctx_and_graphs(cfg_.max_ctx_tokens);
+    if (state_->max_ctx_tokens == 0) bind_single_stream(cfg_.max_ctx_tokens, cfg_.max_ctx_tokens);
     if (!cfg_.use_cuda_graphs) return run_step_eager(m);
     const int slot = width_slot(m);
     SEPPIA_CHECK(slot >= 0 && width_enabled_[static_cast<std::size_t>(slot)],
@@ -221,7 +221,7 @@ const float* Inkling2Runtime::run_step(int m) {
 }
 
 const float* Inkling2Runtime::run_step_eager(int m) {
-    if (state_->max_ctx_tokens == 0) finalize_ctx_and_graphs(cfg_.max_ctx_tokens);
+    if (state_->max_ctx_tokens == 0) bind_single_stream(cfg_.max_ctx_tokens, cfg_.max_ctx_tokens);
     const int slot = width_slot(m);
     SEPPIA_CHECK(slot >= 0 && width_enabled_[static_cast<std::size_t>(slot)],
                  "Inkling2Runtime::run_step_eager: width not enabled");
@@ -232,7 +232,7 @@ const float* Inkling2Runtime::run_step_eager(int m) {
 }
 
 void Inkling2Runtime::run_greedy_step1() {
-    if (state_->max_ctx_tokens == 0) finalize_ctx_and_graphs(cfg_.max_ctx_tokens);
+    if (state_->max_ctx_tokens == 0) bind_single_stream(cfg_.max_ctx_tokens, cfg_.max_ctx_tokens);
     const bool record_taps = (drafter_ != nullptr && drafter_->has_taps());
     const StepGraphKey key{
         .kind = StepKind::solo_decode,
@@ -278,7 +278,7 @@ void Inkling2Runtime::emit_topk_head1(nn::Ctx& c, int top_k, bool use_pruned, in
 
 void Inkling2Runtime::run_topk_step1(int top_k, bool use_pruned, const head::SamplingParams& params,
                                      head::SamplerRng& rng) {
-    if (state_->max_ctx_tokens == 0) finalize_ctx_and_graphs(cfg_.max_ctx_tokens);
+    if (state_->max_ctx_tokens == 0) bind_single_stream(cfg_.max_ctx_tokens, cfg_.max_ctx_tokens);
     const Stream s = stream_.get();
     const bool record_taps = (drafter_ != nullptr && drafter_->has_taps());
     const StepGraphKey key{
@@ -1277,7 +1277,7 @@ std::size_t Inkling2Runtime::measure_decode_scratch(int max_m) {
 }
 
 PrefillResult Inkling2Runtime::prefill(const PrefillRequest& req, draft::Drafter* drafter) {
-    if (state_->max_ctx_tokens == 0) finalize_ctx_and_graphs(cfg_.max_ctx_tokens);
+    if (state_->max_ctx_tokens == 0) bind_single_stream(cfg_.max_ctx_tokens, cfg_.max_ctx_tokens);
     draft::Drafter* active_drafter = drafter;
     const int total = static_cast<int>(req.tokens.size());
     const int slot_id = req.slot_id;

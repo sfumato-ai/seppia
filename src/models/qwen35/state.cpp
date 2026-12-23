@@ -256,73 +256,6 @@ std::size_t Qwen35Runtime::measure_fixed_overhead_bytes() const noexcept {
     return vram::sat_add(layout.total_bytes, sampler_single_logits);
 }
 
-FinalizeReserveInput Qwen35Runtime::build_finalize_reserve_input() const noexcept {
-    FinalizeReserveInput in{};
-    in.model = model_;
-    in.kv_fmt = state_->kv_fmt;
-    in.max_ctx_tokens = std::max(state_->max_ctx, cfg_.max_ctx_tokens);
-    in.prefill_chunk_tokens = cfg_.profile.prefill_chunk_tokens;
-    in.est_free_bytes = !cfg_.memory_plan.cards.empty()
-                            ? cfg_.memory_plan.cards[0].estimated_free_vram_bytes
-                            : (cfg_.facts.vram_bytes / 4u);
-    in.plan_scratch_bytes = !cfg_.memory_plan.cards.empty()
-                                ? cfg_.memory_plan.cards[0].scratch_and_graph_bytes
-                                : std::size_t{0};
-    in.vram_floor_bytes = cfg_.vram_floor_bytes;
-    in.pruned_unembed_bytes = pruned_unembed_reserve_bytes();
-    in.batch_pool_initialized = state_->batch_pool_initialized;
-    in.enable_spec = cfg_.enable_spec;
-    in.use_cuda_graphs = graphs_enabled_;
-    if (!in.batch_pool_initialized) {
-        in.slot_state_bytes = measure_slot_state_bytes();
-        in.spec_verify_row_bytes = measure_spec_verify_row_bytes();
-        in.measured_fixed_overhead_bytes = measure_fixed_overhead_bytes();
-    }
-    return in;
-}
-
-std::size_t Qwen35Runtime::finalize_reserve_bytes() const noexcept {
-    FinalizeReserveInput in = build_finalize_reserve_input();
-    if (!in.batch_pool_initialized && weights_ != nullptr) {
-        const std::size_t pre_pool_avail = vram::sat_sub(
-            vram::sat_add(in.est_free_bytes, in.plan_scratch_bytes), in.vram_floor_bytes);
-        const bool tight_vram =
-            cfg_.memory_plan.has_spilled_experts || pre_pool_avail < (std::size_t{2} << 30);
-        const int planned_slots = std::max(1, cfg_.memory_plan.recommended_max_slots);
-        const int solo_rows = cfg_.enable_spec ? k_max_decode_m : 1;
-        const int max_verify_cap =
-            std::min(k_max_spec_verify_rows, draft::k_batch_max_verify_rows);
-        int reserve_decode_rows =
-            tight_vram ? std::max(solo_rows, std::min(32, max_verify_cap))
-                       : std::max(solo_rows, planned_slots);
-        if (weights_->spill_moe != nullptr) {
-            reserve_decode_rows = std::min(reserve_decode_rows, k_spill_max_decode_rows);
-        }
-        reserve_decode_rows = std::min(reserve_decode_rows, max_verify_cap);
-        try {
-            in.measured_decode_scratch_bytes = measure_decode_scratch_bytes(reserve_decode_rows);
-            const int chunk = resolve_finalize_prefill_chunk(in);
-            const int probe_kv_len =
-                in.max_ctx_tokens > 0 ? std::min(in.max_ctx_tokens, 4096) : 4096;
-            auto measure_peak = [&](int cap_m) -> std::size_t {
-                std::size_t peak = 0;
-                for (int g : nn::prefill_measure_grid(cap_m)) {
-                    peak = std::max(peak, measure_prefill_scratch_bytes(g, probe_kv_len));
-                }
-                return peak;
-            };
-            in.measured_prefill_scratch_bytes =
-                clamp_prefill_chunk_to_vram(chunk, k_min_vram_clamped_chunk, in.est_free_bytes,
-                                            in.plan_scratch_bytes, in.pruned_unembed_bytes,
-                                            in.vram_floor_bytes,
-                                            estimate_non_prefill_reserve_bytes(in), measure_peak)
-                    .scratch_bytes;
-        } catch (...) {
-        }
-    }
-    return estimate_finalize_reserve_bytes(in);
-}
-
 void Qwen35Runtime::allocate_gdn_stash(int max_rows) {
     max_rows = std::max(max_rows, k_max_decode_m);
     const int k_heads = model_.gdn_k_heads > 0 ? model_.gdn_k_heads : k_gdn_k_heads;
@@ -1241,24 +1174,6 @@ void Qwen35Runtime::finalize_page_unpack(Stream stream, std::optional<SlotRef> s
         });
     }
     state_->dma_batch.copy_async(ops, stream);
-}
-
-std::size_t Qwen35Runtime::pack_pages(std::span<const int32_t> page_ids,
-                                      std::optional<SlotRef> state_slot, void* dst_dev,
-                                      std::size_t dst_cap_bytes, std::size_t byte_offset,
-                                      Stream aux_stream) {
-    return pack_runtime_pages(*this, state_->dma_batch, page_ids, state_slot, dst_dev,
-                              dst_cap_bytes, byte_offset, aux_stream);
-}
-
-void Qwen35Runtime::unpack_pages(std::span<const int32_t> page_ids,
-                                 std::optional<SlotRef> state_slot, const void* src_dev,
-                                 std::size_t src_bytes, std::size_t byte_offset,
-                                 Stream aux_stream) {
-    SEPPIA_CHECK(state_->batch_pool_initialized && src_dev != nullptr,
-                 "qwen35::unpack_pages: invalid state or source");
-    unpack_runtime_pages(*this, state_->dma_batch, page_ids, state_slot, src_dev, src_bytes,
-                         byte_offset, aux_stream);
 }
 
 namespace {

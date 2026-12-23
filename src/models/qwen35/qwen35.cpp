@@ -5,6 +5,7 @@
 
 #include "core/bump.h"
 #include "core/check.h"
+#include "core/capacity.h"
 #include "core/cuda_check.h"
 #include "core/log.h"
 #include "core/math.h"
@@ -222,7 +223,11 @@ int Qwen35Runtime::prefill_chunk_cap() const noexcept {
     if (state_ != nullptr && state_->prefill_chunk_cap > 0) {
         return state_->prefill_chunk_cap;
     }
-    return resolve_finalize_prefill_chunk(build_finalize_reserve_input());
+    const int planned = cfg_.memory_plan.pool.prefill_chunk_tokens > 0
+                            ? cfg_.memory_plan.pool.prefill_chunk_tokens
+                            : cfg_.profile.prefill_chunk_tokens;
+    const int requested = planned > 0 ? planned : 2048;
+    return std::max(1, std::min(requested, std::max(1, max_ctx_tokens())));
 }
 
 bool Qwen35Runtime::can_overlap_draft_ctx_proj(int rows) const noexcept {
@@ -264,7 +269,13 @@ void Qwen35Runtime::set_l2_window_suspended(bool suspend) noexcept {
 
 void Qwen35Runtime::ensure_pool_initialized() {
     if (state_->batch_pool_initialized) return;
-    finalize_ctx_and_graphs(std::max(16, cfg_.max_ctx_tokens));
+    const int pt = kernels::attn::k_kv_page_tokens;
+    const int pages = math::ceil_div(std::max(16, cfg_.max_ctx_tokens), pt);
+    PoolConfig pool{};
+    pool.max_slots = 1;
+    pool.reserved_kv_pages = pages;
+    pool.initial_kv_pages = pages;
+    init_batch_pool(pool);
 }
 
 void Qwen35Runtime::ensure_taps_capacity(int rows, int slots) {
@@ -597,10 +608,9 @@ PrefillResult Qwen35Runtime::prefill(const PrefillRequest& req, draft::Drafter* 
         if (spill_guard.is_staged()) {
             state_->active_spill_prefill = &spill_guard;
             spill_bind.st = state_.get();
-            std::size_t free_now = 0;
-            std::size_t total_now = 0;
-            if (cudaMemGetInfo(&free_now, &total_now) == cudaSuccess) {
-                const std::size_t avail = free_now + state_->prefill_scratch.capacity_bytes();
+            if (const auto vram_info = cuda::try_device_vram_info()) {
+                const std::size_t avail =
+                    vram_info->free_bytes + state_->prefill_scratch.capacity_bytes();
                 constexpr std::size_t k_headroom = std::size_t{64} << 20;
                 const std::size_t budget = avail > k_headroom ? (avail - k_headroom) : 0;
                 while (eff_chunk_cap > 128 &&
@@ -608,8 +618,6 @@ PrefillResult Qwen35Runtime::prefill(const PrefillRequest& req, draft::Drafter* 
                            budget) {
                     eff_chunk_cap = std::max(128, eff_chunk_cap / 2);
                 }
-            } else {
-                (void)cudaGetLastError();
             }
         } else {
             eff_chunk_cap = std::min(

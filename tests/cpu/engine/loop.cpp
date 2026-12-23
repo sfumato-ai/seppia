@@ -73,7 +73,6 @@ class FakeBatchRuntime final : public models::ModelRuntime {
         if (draft_prompt_pending) ++draft_prompt_joins;
         draft_prompt_pending = false;
     }
-    std::size_t finalize_reserve_bytes() const noexcept override { return finalize_reserve_override; }
     models::BatchSpec batch_spec() const noexcept override { return spec_; }
     void warm_batch_graphs(std::span<const int>, std::span<const int>, std::size_t = 0) override {}
     void clear_caches() override {}
@@ -1076,7 +1075,11 @@ void test_init_runtime_pool_single_shot_no_poison() {
     options.cache_isolation = tier::CacheIsolation::off;
     SEPPIA_TEST_EQ(choose().checkpoint_slots, 0);
     FakeBatchRuntime poisoned(make_qwen4_capability_spec(), k_ctx_140k);
-    poisoned.finalize_ctx_and_graphs(k_ctx_140k);
+    models::PoolConfig single_pool{};
+    single_pool.max_slots = 1;
+    single_pool.reserved_kv_pages = k_pages_140k;
+    single_pool.initial_kv_pages = k_pages_140k;
+    poisoned.init_batch_pool(single_pool);
     SEPPIA_TEST_THROWS(plan::bind_pool(poisoned, &drafter, pool), std::logic_error);
     SEPPIA_TEST_EQ(poisoned.init_batch_pool_calls, 1);
     runtime.grow_kv_pages(pool.initial_kv_pages + 1);

@@ -454,14 +454,22 @@ int main() {
             static_cast<std::size_t>(n_pages) * bs.kv_page_bytes + bs.slot_state_bytes;
         cuda::DeviceBuffer packed_dev(pack_bytes);
         rt->copy_slot(slot0, ckpt0);
-        const std::size_t written = rt->pack_pages(
-            std::span<const int32_t>(pages0.data(), static_cast<std::size_t>(n_pages)), slot0,
-            packed_dev.data(), pack_bytes);
+        const auto page_span =
+            std::span<const int32_t>(pages0.data(), static_cast<std::size_t>(n_pages));
+        rt->prepare_page_transfer(rt->stream(), slot0);
+        cuda::PackPlan pack_plan;
+        SEPPIA_TEST_CHECK(rt->describe_page_segments(page_span, slot0, pack_plan));
+        cuda::DmaBatch dma;
+        const std::size_t written = cuda::pack_segments_window(
+            dma, pack_plan.segments, packed_dev.data(), pack_bytes, 0, rt->stream());
         SEPPIA_TEST_EQ(written, pack_bytes);
         rt->reset_slot(0);
-        rt->unpack_pages(
-            std::span<const int32_t>(pages0.data(), static_cast<std::size_t>(n_pages)), slot0,
-            packed_dev.data(), pack_bytes);
+        rt->prepare_page_transfer(rt->stream(), slot0);
+        cuda::PackPlan unpack_plan;
+        SEPPIA_TEST_CHECK(rt->describe_page_segments(page_span, slot0, unpack_plan));
+        cuda::unpack_segments_window(dma, unpack_plan.segments, packed_dev.data(), pack_bytes, 0,
+                                     rt->stream());
+        rt->finalize_page_unpack(rt->stream(), slot0);
         rt->set_inputs(std::span<const int32_t>(&tok, 1), 6);
         std::vector<float> l_unpacked(static_cast<std::size_t>(rt->vocab_size()));
         rt->copy_logits_to_host(rt->run_step_eager(1), l_unpacked);
@@ -530,7 +538,11 @@ int main() {
         mcfg.model = mtp_det.config;
         auto mrt = models::open_model(mcfg, edit::Plan{});
         SEPPIA_TEST_CHECK(mrt->default_drafter_kind() == draft::Kind::mtp);
-        mrt->finalize_ctx_and_graphs(256);
+        models::PoolConfig mtp_pool{};
+        mtp_pool.max_slots = 1;
+        mtp_pool.reserved_kv_pages = 16;
+        mtp_pool.initial_kv_pages = 16;
+        mrt->init_batch_pool(mtp_pool);
 
         const std::vector<int32_t> prompt = {1, 10, 20, 30, 40, 50};
         models::PrefillRequest req{};

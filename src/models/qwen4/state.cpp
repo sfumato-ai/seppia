@@ -979,37 +979,17 @@ bool Qwen4Runtime::describe_page_segments(std::span<const int32_t> page_ids,
     return true;
 }
 
-std::size_t Qwen4Runtime::pack_pages(std::span<const int32_t> page_ids,
-                                     std::optional<SlotRef> state_slot, void* dst_dev,
-                                     std::size_t dst_cap_bytes, std::size_t byte_offset,
-                                     Stream aux_stream) {
-    return pack_runtime_pages(*this, state_->park_dma, page_ids, state_slot, dst_dev, dst_cap_bytes,
-                              byte_offset, aux_stream);
-}
-
-void Qwen4Runtime::unpack_pages(std::span<const int32_t> page_ids,
-                                std::optional<SlotRef> state_slot, const void* src_dev,
-                                std::size_t src_bytes, std::size_t byte_offset, Stream aux_stream) {
-    unpack_runtime_pages(*this, state_->park_dma, page_ids, state_slot, src_dev, src_bytes,
-                         byte_offset, aux_stream);
-    if (state_slot.has_value()) {
-        cuda::PackPlan plan;
-        if (describe_page_segments(page_ids, state_slot, plan) &&
-            byte_offset + src_bytes >= plan.total_bytes) {
-            Stream s = aux_stream != nullptr ? aux_stream : stream_.get();
-            const int slot = resolve_phys_slot(*state_, *state_slot);
-            const std::size_t cb =
-                static_cast<std::size_t>(state_->gdn_conv_slot_stride) * sizeof(float);
-            for (int g = 0; g < state_->num_gdn; ++g) {
-                const auto gi = static_cast<std::size_t>(g);
-                const std::size_t off =
-                    static_cast<std::size_t>(slot) *
-                    static_cast<std::size_t>(state_->gdn_conv_slot_stride);
-                CUDA_CHECK(cudaMemcpyAsync(state_->gdn_conv[1][gi] + off,
-                                           state_->gdn_conv[0][gi] + off, cb,
-                                           cudaMemcpyDeviceToDevice, s));
-            }
-        }
+void Qwen4Runtime::finalize_page_unpack(Stream stream, std::optional<SlotRef> state_slot) {
+    if (!state_slot.has_value()) return;
+    Stream s = stream != nullptr ? stream : stream_.get();
+    const int slot = resolve_phys_slot(*state_, *state_slot);
+    const std::size_t cb = static_cast<std::size_t>(state_->gdn_conv_slot_stride) * sizeof(float);
+    for (int g = 0; g < state_->num_gdn; ++g) {
+        const auto gi = static_cast<std::size_t>(g);
+        const std::size_t off =
+            static_cast<std::size_t>(slot) * static_cast<std::size_t>(state_->gdn_conv_slot_stride);
+        CUDA_CHECK(cudaMemcpyAsync(state_->gdn_conv[1][gi] + off, state_->gdn_conv[0][gi] + off,
+                                   cb, cudaMemcpyDeviceToDevice, s));
     }
 }
 

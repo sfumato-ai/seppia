@@ -3,6 +3,7 @@
 #include "core/check.h"
 #include "core/checkpoint.h"
 #include "core/convert.h"
+#include "core/capacity.h"
 #include "core/cuda_check.h"
 #include "core/log.h"
 #include "core/math.h"
@@ -508,7 +509,7 @@ class Loader {
         bool place_on_host = cfg_.policy.is_embed_host;
         if (!place_on_host && !has_lora_embed) {
             const std::size_t usable_vram =
-                vram::usable_bytes_above_floor(-1, cfg_.vram_floor_bytes);
+                cuda::available_vram_above_floor(-1, cfg_.vram_floor_bytes);
             if (usable_vram > 0 &&
                 embed_bytes + remaining_model_bytes + k_tight_vram_headroom_bytes > usable_vram &&
                 remaining_model_bytes + (std::size_t{256} << 20) <= usable_vram) {
@@ -924,10 +925,9 @@ std::unique_ptr<Weights> Runtime::load_weights_impl() {
         const std::size_t total_swz_bytes =
             static_cast<std::size_t>(w->arch.num_layers) * (gu_swz + dn_swz);
         constexpr std::size_t k_swz_vram_headroom_bytes = std::size_t{3} << 30;
-        std::size_t free_b = 0;
-        std::size_t total_b = 0;
-        if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess &&
-            free_b >= non_embed_est + total_swz_bytes + k_swz_vram_headroom_bytes) {
+        if (const auto vram_info = cuda::try_device_vram_info();
+            vram_info &&
+            vram_info->free_bytes >= non_embed_est + total_swz_bytes + k_swz_vram_headroom_bytes) {
             ld.set_preswizzle_nvfp4_scales(true);
         }
     }

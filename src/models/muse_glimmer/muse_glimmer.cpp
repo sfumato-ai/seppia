@@ -154,19 +154,4 @@ int Runtime::effective_prefill_chunk_tokens() const noexcept {
     return std::max(1, cfg_.profile.prefill_chunk_tokens);
 }
 
-std::size_t Runtime::finalize_reserve_bytes() const noexcept {
-    std::size_t total = std::size_t{256} << 20;
-    if (cfg_.use_pruned_unembed && !state_->pruned_unembed.ready) {
-        total += state_->pruned_unembed.reserve_bytes(weights_->lm_head, model_.vocab_size);
-    }
-    try {
-        const int chunk = effective_prefill_chunk_tokens();
-        const std::size_t need = measure_prefill_scratch_bytes(chunk);
-        const std::size_t have = state_->decode_scratch.capacity_bytes();
-        if (need > have) total += (need - have);
-    } catch (...) {
-    }
-    return total;
-}
-
 }  // namespace seppia::models::muse_glimmer

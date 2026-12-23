@@ -2,6 +2,7 @@
 
 #include "core/bump.h"
 #include "core/check.h"
+#include "core/capacity.h"
 #include "core/cuda_check.h"
 #include "core/log.h"
 #include "core/math.h"
@@ -355,9 +356,7 @@ bool Inkling2Runtime::ensure_wide_verify(Stream s) {
 
     const int chunk_cap =
         std::min(draft::k_suffix_wide_max_tokens + 1, scratch_->max_prefill_chunk);
-    std::size_t free_bytes = 0;
-    std::size_t total_bytes = 0;
-    CUDA_CHECK(cudaMemGetInfo(&free_bytes, &total_bytes));
+    const std::size_t free_bytes = cuda::device_vram_info().free_bytes;
 
     int chosen_t = 0;
     std::size_t chosen_scratch = 0;
@@ -816,7 +815,7 @@ SpecStats Inkling2Runtime::run_spec_decode(
     const std::function<bool(std::span<const int32_t>)>& on_tokens, CancelToken cancel,
     std::span<const int32_t> prompt_ids, const SpecRoundHook* hook) {
     SEPPIA_CHECK(first_logits_dev != nullptr, "inkling2::run_spec_decode: null logits");
-    if (state_->max_ctx_tokens == 0) finalize_ctx_and_graphs(cfg_.max_ctx_tokens);
+    if (state_->max_ctx_tokens == 0) bind_single_stream(cfg_.max_ctx_tokens, cfg_.max_ctx_tokens);
     SEPPIA_CHECK(cfg_.enable_spec && !verify_widths_.empty(),
                  "inkling2::run_spec_decode: speculation not enabled");
 
