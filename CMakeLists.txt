@@ -1005,7 +1005,7 @@ if(SEPPIA_BUILD_TESTS)
   add_custom_target(seppia_cpu_tests)
 
   find_program(SEPPIA_CBMC_EXECUTABLE cbmc)
-  find_program(SEPPIA_PYTHON_EXECUTABLE python3)
+  find_program(SEPPIA_PYTHON_EXECUTABLE NAMES python3 python)
   if(SEPPIA_CBMC_EXECUTABLE AND SEPPIA_PYTHON_EXECUTABLE)
     add_custom_target(prove_memory_layout
       COMMAND "${SEPPIA_PYTHON_EXECUTABLE}" scripts/prove_memory_layout.py
@@ -1070,6 +1070,10 @@ if(SEPPIA_BUILD_TESTS)
   seppia_add_test(cpu weights_policy tests/cpu/weights/policy.cpp seppia_weights)
   seppia_add_test(cpu gpu_fit tests/cpu/gpu/fit.cpp seppia_gpu_host)
   seppia_add_test(cpu gpu_placement tests/cpu/gpu/placement.cpp seppia_gpu_host)
+  seppia_add_test(cpu ledger_origins tests/cpu/gpu/frontier.cpp seppia_gpu_host)
+  add_test(NAME placement_frontier COMMAND "${SEPPIA_PYTHON_EXECUTABLE}"
+           "${PROJECT_SOURCE_DIR}/tests/cpu/gpu/frontier.py" "$<TARGET_FILE:test_ledger_origins>")
+  set_tests_properties(placement_frontier PROPERTIES LABELS "cpu" TIMEOUT 360)
   seppia_add_test(cpu gpu_profile tests/cpu/gpu/profile.cpp seppia_gpu_host)
   seppia_add_test(cpu gpu_kv_mapping tests/cpu/gpu/kv_mapping.cpp seppia_gpu_host seppia_engine_host)
   seppia_add_test(cpu gpu_host_kv_budget_matrix tests/cpu/gpu/host_kv_budget_matrix.cpp seppia_gpu_host nlohmann_json::nlohmann_json)
