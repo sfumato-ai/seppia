@@ -200,6 +200,11 @@ constexpr std::optional<weights::DenseFormat> storage_to_dense(weights::Storage 
     }
 }
 
+constexpr std::optional<weights::DenseFormat> host_embedding_format(weights::Storage s) noexcept {
+    if (weights::is_float_storage(s)) return weights::DenseFormat::bf16;
+    return storage_to_dense(s);
+}
+
 constexpr std::optional<weights::ExpertFormat> storage_to_expert(weights::Storage s) noexcept {
     switch (s) {
         case weights::Storage::bf16: return weights::ExpertFormat::bf16;
@@ -318,6 +323,24 @@ inline std::optional<Nvfp4DenseNames> detect_nvfp4_dense(const checkpoint::Bundl
                                std::move(ct->input_global_scale), true};
     }
     return std::nullopt;
+}
+
+inline bool has_dense_weight(const checkpoint::Bundle& bundle, std::string_view name) {
+    constexpr std::string_view suffix = ".weight";
+    if (bundle.contains(name)) return true;
+    if (!name.ends_with(suffix)) return false;
+    return detect_ct_nvfp4(bundle, name.substr(0, name.size() - suffix.size())).has_value();
+}
+
+template <class HasLinear>
+inline std::string output_weight_name(bool gguf, const std::string& hf_prefix,
+                                       const std::string& embed, HasLinear has_linear) {
+    if (gguf) return has_linear("output.weight") ? "output.weight" : embed;
+    if (has_linear("lm_head.weight")) return "lm_head.weight";
+    if (!hf_prefix.empty() && has_linear(hf_prefix + "lm_head.weight")) {
+        return hf_prefix + "lm_head.weight";
+    }
+    return embed;
 }
 
 struct Nvfp4DenseScales {

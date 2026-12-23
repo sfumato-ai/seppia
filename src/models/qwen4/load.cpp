@@ -87,9 +87,8 @@ using model::has_exl3_module;
 using model::parse_exl3_trellis_bits;
 
 bool has_hf_linear(const checkpoint::Bundle& bundle, std::string_view weight_name) {
-    if (bundle.contains(weight_name)) return true;
-    const std::string_view stem = lora::strip_weight_suffix(weight_name);
-    return has_exl3_module(bundle, stem) || model::detect_ct_nvfp4(bundle, stem).has_value();
+    return model::has_dense_weight(bundle, weight_name) ||
+           has_exl3_module(bundle, lora::strip_weight_suffix(weight_name));
 }
 
 struct LoraMap {
@@ -428,7 +427,7 @@ class Loader {
           allow_nvfp4_lt_(allow_nvfp4_lt),
           is_gguf_(bundle.container() == weights::Container::gguf) {
         if (!is_gguf_) {
-            if (bundle_.contains("model.language_model.embed_tokens.weight")) {
+            if (has_hf_linear(bundle_, "model.language_model.embed_tokens.weight")) {
                 hf_prefix_ = "model.language_model.";
             } else {
                 hf_prefix_ = "model.";
@@ -2822,10 +2821,9 @@ CheckpointLoad load_checkpoint_weights(const RuntimeConfig& cfg, const ModelConf
 
     const std::string embed_name =
         ld.is_gguf() ? std::string("token_embd.weight") : (ld.hf_prefix() + "embed_tokens.weight");
-    const std::string head_name =
-        ld.is_gguf() ? (bundle.contains("output.weight") ? std::string("output.weight") : embed_name)
-                     : (has_hf_linear(bundle, "lm_head.weight") ? std::string("lm_head.weight")
-                                                                : embed_name);
+    const auto head_name = model::output_weight_name(
+        ld.is_gguf(), ld.hf_prefix(), embed_name,
+        [&](std::string_view name) { return has_hf_linear(bundle, name); });
 
     std::unique_ptr<lora::Stack> lora_stack;
     if (!cfg.loras.empty()) {
@@ -2864,12 +2862,10 @@ CheckpointLoad load_checkpoint_weights(const RuntimeConfig& cfg, const ModelConf
         ld.set_lora(lora_stack.get());
     }
 
-    const checkpoint::TensorInfo& embed_ti = bundle.require(embed_name);
     if (cfg.policy.is_embed_host) {
+        const checkpoint::TensorInfo& embed_ti = bundle.require(embed_name);
         const bool native_quant = !is_float_storage(embed_ti.storage);
-        const std::optional<weights::DenseFormat> efmt_opt =
-            native_quant ? model::storage_to_dense(embed_ti.storage)
-                         : std::optional<weights::DenseFormat>{weights::DenseFormat::bf16};
+        const auto efmt_opt = model::host_embedding_format(embed_ti.storage);
         SEPPIA_CHECK(efmt_opt.has_value(), "qwen4 load: unsupported quantized embed storage");
         const weights::DenseFormat efmt = *efmt_opt;
         const std::size_t host_bytes =

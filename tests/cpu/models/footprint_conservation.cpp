@@ -359,12 +359,19 @@ void write_family_gguf(const fs::path& path, const FamilyFixtureSpec& spec,
     w.write_to(path);
 }
 
+constexpr bool qwen_host_embedding(Storage storage) {
+    return storage != Storage::i8 && storage != Storage::i16 && storage != Storage::i32 &&
+           storage != Storage::i64 && storage != Storage::fp8_e4m3 &&
+           storage != Storage::mxfp8_ggml && storage != Storage::nvfp4_ggml;
+}
+
 void check_weights(const FamilyFixtureSpec& spec, EncodedRow row,
                    const gpu::ModelFootprint& fp, std::size_t rows_per_expert = 2) {
     const bool qwen = spec.id == ArchFamily::qwen4 || spec.id == ArchFamily::qwen35;
     const bool muse = spec.id == ArchFamily::muse_glimmer;
     const bool split_q8 = spec.id == ArchFamily::nemochonk;
     const bool tiled_head = muse || (qwen && row.storage == Storage::q6_k);
+    if (qwen) SEPPIA_TEST_EQ(fp.supports_embed_host, qwen_host_embedding(row.storage));
     SEPPIA_TEST_EQ(fp.embed_bytes, row.matrix_bytes(32, false, split_q8));
     SEPPIA_TEST_EQ(fp.lm_head_bytes, row.matrix_bytes(24, tiled_head, split_q8));
     SEPPIA_TEST_EQ(fp.static_dense_bytes, row.matrix_bytes(row.dense_rows(), qwen || muse, split_q8));
@@ -666,7 +673,9 @@ void test_encoded_checkpoint_matrix() {
     SEPPIA_TEST_EQ(counts.unsupported, (4u * 5u + 10u) * cross * k_host_gib.size());
     SEPPIA_TEST_EQ(counts.no_vram, counts.resident / k_host_gib.size());
     SEPPIA_TEST_EQ(counts.auto_fit, 3u * counts.no_vram);
-    SEPPIA_TEST_EQ(counts.no_pin, 2u * (4u * 7u + 12u) * k_gguf_rows.size());
+    const auto host_rows = std::count_if(k_gguf_rows.begin(), k_gguf_rows.end(),
+                                         [](auto r) { return qwen_host_embedding(r.storage); });
+    SEPPIA_TEST_EQ(counts.no_pin, 2u * ((2u * 7u + 12u) * k_gguf_rows.size() + 2u * 7u * host_rows));
     std::printf("GGUF probes=%zu resident=%zu unsupported=%zu auto_fit=%zu vram_refused=%zu pin_refused=%zu\n",
                 counts.probes, counts.resident, counts.unsupported, counts.auto_fit, counts.no_vram,
                 counts.no_pin);
@@ -1234,6 +1243,107 @@ void test_pruned_layout() {
     }
 }
 
+void test_tied_word_tables() {
+    using F = weights::DenseFormat;
+    using L = weights::DenseLayout;
+    test::TempDir tmp("tied_tables");
+    const auto gguf = tmp.child("checkpoint/tied.gguf");
+    const auto st = tmp.child("checkpoint/tied.safetensors");
+    fs::create_directories(gguf.parent_path());
+    const auto dev = test_fixtures::make_gpu_by_vram(24);
+    const auto host = test_fixtures::make_host();
+    FootprintProbeInput in{};
+    in.has_drafter = true;
+    in.profile.drafter = draft::Kind::suffix;
+    in.profile.precision.dense = F::fp8;
+    in.profile.precision.kv = kv::Format::seal3;
+    in.facts = dev.facts;
+    constexpr int cols = 512;
+    std::size_t cases = 0;
+    for (const auto family : {ArchFamily::qwen4, ArchFamily::qwen35}) {
+        const auto* owner = find_family(family);
+        in.config = owner->default_config();
+        in.config.hidden = cols;
+        for (const int rows : {31, 32, 63, 64, 65, 127, 128, 129}) {
+            in.config.vocab_size = rows;
+            const auto n = static_cast<std::size_t>(rows) * cols;
+            const auto check = [&](std::size_t embed_bytes, std::size_t head_bytes, F fmt, L layout,
+                                   bool can_host) {
+                const auto fp = owner->probe_footprint(in);
+                SEPPIA_TEST_EQ(fp.embed_bytes, embed_bytes);
+                SEPPIA_TEST_EQ(fp.lm_head_bytes, head_bytes);
+                SEPPIA_TEST_EQ(fp.static_dense_bytes, 0u);
+                SEPPIA_TEST_EQ(fp.supports_embed_host, can_host);
+                SEPPIA_TEST_EQ(fp.drafter.unembed.format, fmt);
+                SEPPIA_TEST_EQ(fp.drafter.unembed.layout, layout);
+                SEPPIA_TEST_EQ(fp.drafter.unembed.rows, rows);
+                SEPPIA_TEST_EQ(fp.drafter.unembed.cols, cols);
+                const auto pruned = pruned_oracle(rows, cols).total();
+                SEPPIA_TEST_EQ(fp.pruned_unembed_bytes, pruned);
+                for (const bool host_requested : {false, true}) {
+                    auto req = fixed_request(kv::Format::seal3);
+                    req.is_embed_host = host_requested;
+                    const auto plan = gpu::plan_memory(std::span{&dev, 1u}, host, fp, req);
+                    require_feasible(plan);
+                    SEPPIA_TEST_EQ(plan.is_embed_host, host_requested && can_host);
+                    SEPPIA_TEST_EQ(plan.cards.front().static_weights_bytes,
+                                   head_bytes + pruned + (plan.is_embed_host ? 0u : embed_bytes));
+                    ++cases;
+                }
+            };
+            in.model_path = gguf;
+            for (const EncodedRow row : {k_bf16, EncodedRow{14, Storage::q6_k, 210, 448},
+                                         EncodedRow{8, Storage::q8_0, 272},
+                                         EncodedRow{40, Storage::nvfp4_ggml, 144}}) {
+                test::GgufWriter w;
+                w.header(1, 1);
+                w.kv_str("general.architecture", owner->name);
+                const auto raw = 2 * row.bytes_per_256 * rows;
+                w.add_tensor("token_embd.weight", std::array<uint64_t, 2>{cols, static_cast<uint64_t>(rows)},
+                             row.ggml, std::vector<std::byte>(raw));
+                w.emit_tensors();
+                w.write_to(gguf);
+                if (row.storage == Storage::bf16) {
+                    check(2 * n, stacked_oracle(F::fp8, rows, cols).bytes(),
+                          rows >= 32 ? F::fp8 : F::bf16, L::row_major, true);
+                } else if (row.storage == Storage::q6_k) {
+                    check(expected_aligned(raw), ((rows + 15) / 16) * 16u * 448u,
+                          F::q6_k, L::s8tc_16x32, true);
+                } else if (row.storage == Storage::q8_0) {
+                    check(expected_aligned(raw), expected_aligned(raw), F::q8_0, L::row_major, true);
+                } else {
+                    const auto bytes = expected_aligned(n / 2) + expected_aligned(n / 16);
+                    check(bytes, bytes, F::nvfp4, L::row_major, false);
+                }
+            }
+
+            in.model_path = st;
+            const std::string prefix = "model.language_model.";
+            const std::string embed = prefix + "embed_tokens";
+            const std::vector<std::byte> data(2 * n);
+            const float scalar = 1.0f;
+            const auto global = std::as_bytes(std::span{&scalar, 1u});
+            for (const auto& output : {std::string{}, std::string("lm_head"), prefix + "lm_head"}) {
+                const bool tied = output.empty();
+                const auto& stem = tied ? embed : output;
+                std::vector<safetensors::WriteTensor> tensors{
+                    {stem + ".weight_packed", Storage::u8, {rows, cols / 2}, std::span(data).first(n / 2)},
+                    {stem + ".weight_scale", Storage::fp8_e4m3, {rows, cols / 16}, std::span(data).first(n / 16)},
+                    {stem + ".weight_global_scale", Storage::f32, {1}, global}};
+                if (!tied) tensors.push_back({embed + ".weight", Storage::bf16, {rows, cols}, data});
+                safetensors::write_file(st, tensors);
+                const checkpoint::Bundle bundle(st);
+                const auto head = model::output_weight_name(false, prefix, embed + ".weight",
+                    [&](std::string_view name) { return model::has_dense_weight(bundle, name); });
+                SEPPIA_TEST_EQ(head, stem + ".weight");
+                const auto bytes = expected_aligned(n / 2) + expected_aligned(n / 16);
+                check(tied ? bytes : data.size(), bytes, F::nvfp4, L::row_major, !tied);
+            }
+        }
+    }
+    SEPPIA_TEST_EQ(cases, 224u);
+}
+
 void test_fp8_storage() {
     using F = weights::DenseFormat;
     test::TempDir tmp("fp8_storage");
@@ -1522,6 +1632,7 @@ int main() {
         test_tied_and_scale_storage();
         test_dense_boundaries();
         test_pruned_layout();
+        test_tied_word_tables();
         test_fp8_storage();
         test_nvfp4_storage();
         test_exl3_head();

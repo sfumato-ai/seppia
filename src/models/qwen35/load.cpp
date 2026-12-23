@@ -80,11 +80,11 @@ constexpr Fp8BlockPlanes measure_fp8_block_planes(int num_experts, int inter, in
 }
 
 std::string detect_hf_prefix(const checkpoint::Bundle& b) {
-    if (b.contains("model.language_model.embed_tokens.weight") ||
+    if (model::has_dense_weight(b, "model.language_model.embed_tokens.weight") ||
         b.contains("model.language_model.layers.0.input_layernorm.weight")) {
         return "model.language_model.";
     }
-    if (b.contains("model.embed_tokens.weight") ||
+    if (model::has_dense_weight(b, "model.embed_tokens.weight") ||
         b.contains("model.layers.0.input_layernorm.weight")) {
         return "model.";
     }
@@ -1846,13 +1846,9 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
     const std::string hf_pfx = is_gguf ? std::string{} : detect_hf_prefix(bundle);
 
     const std::string embed_name = is_gguf ? "token_embd.weight" : (hf_pfx + "embed_tokens.weight");
-    const std::string head_name =
-        is_gguf ? (bundle.contains("output.weight") ? "output.weight" : "token_embd.weight")
-                : (bundle.contains("lm_head.weight")
-                       ? "lm_head.weight"
-                       : (bundle.contains(hf_pfx + "lm_head.weight")
-                              ? (hf_pfx + "lm_head.weight")
-                              : embed_name));
+    const auto head_name = model::output_weight_name(
+        is_gguf, hf_pfx, embed_name,
+        [&](std::string_view name) { return model::has_dense_weight(bundle, name); });
     const std::string final_norm_name = is_gguf ? "output_norm.weight" : (hf_pfx + "norm.weight");
 
     const int hidden = model.hidden;
@@ -1909,14 +1905,10 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
     WeightLoader ld(bundle, uploader, w->heap, stream, dense_fmt, dense_fp8_repack,
                     allow_nvfp4_lt, lora_stack.get());
 
-    const checkpoint::TensorInfo& emb_ti = bundle.require(embed_name);
     if (cfg.policy.is_embed_host) {
-        SEPPIA_CHECK(emb_ti.storage != weights::Storage::nvfp4_ggml,
-                     "qwen35 load: host-UVA embedding is unsupported for GGUF NVFP4");
+        const checkpoint::TensorInfo& emb_ti = bundle.require(embed_name);
         const bool native_quant = !is_float_storage(emb_ti.storage);
-        const std::optional<weights::DenseFormat> efmt_opt =
-            native_quant ? model::storage_to_dense(emb_ti.storage)
-                         : std::optional<weights::DenseFormat>{weights::DenseFormat::bf16};
+        const auto efmt_opt = model::host_embedding_format(emb_ti.storage);
         SEPPIA_CHECK(efmt_opt.has_value(), "qwen35 load: unsupported quantized embed storage");
         const weights::DenseFormat efmt = *efmt_opt;
         const std::size_t emb_bytes =

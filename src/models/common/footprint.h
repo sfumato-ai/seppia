@@ -677,10 +677,16 @@ struct StackedLayout {
     }
 };
 
+struct WordTablePolicy {
+    bool reload_tied_head = false;
+    bool native_host_only = false;
+};
+
 template <class SelectLayout = StackedLayout>
 inline gpu::ModelFootprint probe_standard_footprint(
     const FootprintProbeInput& in, const TensorNamingSchema& schema = {},
-    checkpoint::Bundle* bundle_out = nullptr, SelectLayout select = {}) {
+    checkpoint::Bundle* bundle_out = nullptr, SelectLayout select = {},
+    WordTablePolicy tables = {}) {
     const ModelConfig& cfg = in.config;
     const gpu::Profile& profile = in.profile;
     gpu::ModelFootprint fp{};
@@ -732,8 +738,7 @@ inline gpu::ModelFootprint probe_standard_footprint(
 
     checkpoint::Bundle bundle(in.model_path, extras,
                               checkpoint::BundleOptions{.allow_override = has_ple_override});
-    bool has_separate_head = false;
-    bool has_embed = false;
+    const checkpoint::TensorInfo* embed_source = nullptr;
     weights::Dense selected_head{}, selected_embed{};
     std::size_t embed_raw = 0;
     std::size_t embedded_drafter_bytes = 0;
@@ -766,6 +771,7 @@ inline gpu::ModelFootprint probe_standard_footprint(
             const auto planes = select(tensor, in, bundle);
             auto& selected = embed ? selected_embed : selected_head;
             if (selected.rows == 0 && is_weight_payload_tensor_name(name)) {
+                if (embed) embed_source = ti;
                 selected = tensor.weight;
                 const auto stem = strip_tensor_weight_suffix(name);
                 if (name.ends_with(".trellis")) {
@@ -779,7 +785,6 @@ inline gpu::ModelFootprint probe_standard_footprint(
             }
             auto& total = embed ? embed_raw : fp.lm_head_bytes;
             total = vram::sat_add(total, planes.reserved_bytes());
-            (embed ? has_embed : has_separate_head) = true;
             continue;
         }
         if (cfg.experts > 0 && is_moe_expert_tensor_name(name, schema)) {
@@ -826,16 +831,24 @@ inline gpu::ModelFootprint probe_standard_footprint(
         }
     }
 
-    if (has_separate_head) {
-        fp.embed_bytes = embed_raw;
-    } else if (has_embed) {
-        fp.embed_bytes = 0;
-        fp.lm_head_bytes = embed_raw;
+    fp.embed_bytes = embed_raw;
+    if (embed_source && tables.native_host_only) {
+        fp.supports_embed_host = model::host_embedding_format(embed_source->storage).has_value();
     }
-    const auto& effective_head = has_separate_head ? selected_head : selected_embed;
+    if (embed_source && !selected_head.rows) {
+        if (tables.reload_tied_head && selected_embed.format != weights::DenseFormat::exl3) {
+            DenseTensor head(*embed_source, DenseRole::head);
+            fp.lm_head_bytes = select(head, in, bundle).reserved_bytes();
+            selected_head = head.weight;
+        } else {
+            if (!tables.reload_tied_head) fp.embed_bytes = 0;
+            fp.lm_head_bytes = embed_raw;
+            selected_head = selected_embed;
+        }
+    }
     if (in.use_pruned_unembed) {
         fp.pruned_unembed_bytes =
-            kernels::head::pruned::reserve_bytes(effective_head, cfg.vocab_size);
+            kernels::head::pruned::reserve_bytes(selected_head, cfg.vocab_size);
     }
 
     std::optional<std::filesystem::path> eff_vision_path = in.vision_path;
@@ -854,7 +867,7 @@ inline gpu::ModelFootprint probe_standard_footprint(
         fp.vision_dynamic_peak_bytes = fp.vision_bytes + (std::size_t{128} << 20);
     }
     if (in.has_drafter) {
-        const auto mode = effective_head.format == weights::DenseFormat::exl3
+        const auto mode = selected_head.format == weights::DenseFormat::exl3
                               ? dflash2::ShortlistMode::strips
                               : dflash2::ShortlistMode::compact_q4;
         if (in.drafter_path && !in.drafter_path->empty()) {
@@ -865,7 +878,7 @@ inline gpu::ModelFootprint probe_standard_footprint(
             fp.drafter.storage = gpu::WorkingSet{embedded_drafter_bytes};
         }
         auto& head = fp.drafter.unembed;
-        head = effective_head;
+        head = selected_head;
         if (head.rows <= 0) head.rows = cfg.vocab_size;
         if (head.cols <= 0) head.cols = cfg.hidden;
     }

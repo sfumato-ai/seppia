@@ -177,7 +177,8 @@ gpu::ModelFootprint probe_qwen4_footprint(const FootprintProbeInput& in) {
         }
         return stacked_projection_layout(tensor, input, bundle, ScaledProjection::nvfp4, tiles);
     };
-    gpu::ModelFootprint fp = probe_standard_footprint(eff, k_qwen4_schema, nullptr, select);
+    gpu::ModelFootprint fp = probe_standard_footprint(
+        eff, k_qwen4_schema, nullptr, select, {.reload_tied_head = true, .native_host_only = true});
     const int eff_prefill_chunk =
         std::clamp(in.profile.prefill_chunk_tokens, 1, k_max_prefill_chunk_tokens);
     const std::size_t full_prefill_bytes =
