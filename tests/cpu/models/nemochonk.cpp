@@ -825,6 +825,7 @@ void test_moe_spill_slots_match_memory_plan() {
         for (std::size_t i = 0; i < plan.expert_layers.size(); ++i) {
             SEPPIA_TEST_EQ(plan.expert_layers[i].fetch_scratch_slots, 0);
             SEPPIA_TEST_EQ(resolved.layer_fetch_scratch_slots[i], 0);
+            SEPPIA_TEST_EQ(resolved.layer_vram_slots[i], plan.expert_layers[i].primary_vram_slots);
             SEPPIA_TEST_CHECK(plan.expert_layers[i].primary_vram_slots >= min_live);
             SEPPIA_TEST_CHECK(resolved.layer_vram_slots[i] < k_experts);
             planned_total += static_cast<std::size_t>(plan.expert_layers[i].primary_vram_slots);
@@ -851,6 +852,22 @@ void test_moe_spill_slots_match_memory_plan() {
         SEPPIA_TEST_EQ(zero_lru.layer_vram_slots[static_cast<std::size_t>(i)], 0);
         SEPPIA_TEST_EQ(zero_lru.layer_fetch_scratch_slots[static_cast<std::size_t>(i)], 80);
     }
+
+    auto reordered = zero_lru_plan;
+    for (std::size_t i = 0; i < reordered.expert_layers.size(); ++i) {
+        reordered.expert_layers[i].primary_vram_slots = static_cast<int>(i + 1);
+    }
+    std::ranges::reverse(reordered.expert_layers);
+    const auto bound = nc::resolve_moe_spill_slots(reordered, sched, k_experts, k_top_k);
+    for (int i = 0; i < sched.num_moe; ++i) {
+        SEPPIA_TEST_EQ(bound.layer_vram_slots[static_cast<std::size_t>(i)], i + 1);
+    }
+    reordered.expert_layers.push_back(reordered.expert_layers.front());
+    SEPPIA_TEST_THROWS(nc::resolve_moe_spill_slots(reordered, sched, k_experts, k_top_k),
+                      std::invalid_argument);
+    reordered.expert_layers.resize(1);
+    SEPPIA_TEST_THROWS(nc::resolve_moe_spill_slots(reordered, sched, k_experts, k_top_k),
+                      std::invalid_argument);
 
     gpu::ModelFootprint hybrid_fp = make_fp();
     hybrid_fp.supports_cpu_miss_compute = true;
@@ -882,6 +899,7 @@ void test_moe_spill_slots_match_memory_plan() {
         for (std::size_t i = 0; i < plan.expert_layers.size(); ++i) {
             SEPPIA_TEST_EQ(plan.expert_layers[i].fetch_scratch_slots, 0);
             SEPPIA_TEST_EQ(resolved.layer_fetch_scratch_slots[i], 0);
+            SEPPIA_TEST_EQ(resolved.layer_vram_slots[i], plan.expert_layers[i].primary_vram_slots);
             planned_total += static_cast<std::size_t>(plan.expert_layers[i].primary_vram_slots);
             resolved_total += static_cast<std::size_t>(resolved.layer_vram_slots[i]);
         }
