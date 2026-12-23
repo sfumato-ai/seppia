@@ -1,5 +1,7 @@
 #include "models/common/elastic_vmm_host.h"
 
+#include "core/checked.h"
+
 #include "core/math.h"
 #include "seppia/vram.h"
 
@@ -66,6 +68,34 @@ std::size_t moe_plane_target_bytes(const MoePlaneSpec& plane, int slots) {
     const auto count = static_cast<std::size_t>(capped) +
                        static_cast<std::size_t>(plane.fetch_scratch_slots);
     return mapped_target_bytes(plane, count, plane.stride_bytes);
+}
+
+std::vector<int> fit_cache_prefix(const gpu::Snapshot& snapshot, int device,
+                                  std::span<const gpu::CacheLayer> layers,
+                                  std::span<const MoePlaneSpec> planes) {
+    const gpu::CacheSchedule schedule(layers);
+    const gpu::Interval range{0, checked::narrow<int>(schedule.extra_slots()), true};
+    const auto best = gpu::largest_fitting(std::span(&range, 1), [&](int n) {
+        const auto counts = schedule.prefix(static_cast<std::size_t>(n));
+        gpu::PhaseCost cost{gpu::Phase::fill, 1, {gpu::ResourceKind::device, device}};
+        for (const auto& plane : planes) {
+            const auto idx = plane.layer_index;
+            if (idx >= layers.size() || plane.max_slots != layers[idx].max_slots ||
+                moe_plane_target_bytes(plane, layers[idx].floor_slots) > plane.mapped_bytes) {
+                throw std::logic_error("unbacked expert cache floor");
+            }
+            const auto target = moe_plane_target_bytes(plane, counts[idx]);
+            if (target > plane.mapped_bytes) {
+                cost.acquire_bytes = checked::add(cost.acquire_bytes, target - plane.mapped_bytes);
+            }
+        }
+        const auto fit = gpu::plan_memory(snapshot, std::span(&cost, 1));
+        if (fit.status == gpu::FitStatus::exhausted) return false;
+        if (!fit) throw std::runtime_error("invalid expert cache constraints");
+        return true;
+    });
+    if (!best) throw std::runtime_error("base cache exceeds the observed device budget");
+    return schedule.prefix(static_cast<std::size_t>(*best));
 }
 
 std::size_t moe_planes_regrow_delta_bytes(std::span<const MoePlaneSpec> planes, int next_slots) {

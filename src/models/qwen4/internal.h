@@ -724,6 +724,9 @@ class Qwen4Runtime final : public ModelRuntime {
     void copy_logits_to_host(const float* logits_dev, std::span<float> out_host) const override;
     void clear_caches() override { clear_all_graphs(); }
     SpillStats spill_stats() const noexcept override;
+    model::MoeCacheBank* expert_cache() noexcept override {
+        return weights_ ? &weights_->moe_cache : nullptr;
+    }
     ElasticCacheState elastic_cache_state() const noexcept override {
         return weights_ ? model::summarize_elastic_cache_state(weights_->moe_cache,
                                                                weights_->spill_moe.get())

@@ -17,6 +17,7 @@
 #include "image/image.h"
 #include "kernels/blas/blas.h"
 #include "models/common/dflash2_config.h"
+#include "models/common/elastic_vmm.h"
 #include "models/common/model.h"
 #include "models/common/registry.h"
 #include "models/common/spec/policy.h"
@@ -339,6 +340,7 @@ class LiveEngine final : public Engine {
             if (role == engine::WorkerRole::parking) return;
             auto scope = std::make_unique<perf::RequestScope>(&engine_perf_, true);
             prepare_worker(plan_res, vram_floor, use_graphs);
+            if (auto* cache = runtime_->expert_cache()) cache->fill(device_index_, runtime_->stream());
             worker_perf_scope_ = std::move(scope);
         };
         host_ops.on_worker_stop = [this] { worker_perf_scope_.reset(); };

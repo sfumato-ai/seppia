@@ -894,7 +894,7 @@ void Qwen35Runtime::run_moe_block(nn::Ctx& c, const MoeWeights& mw,
             ? (is_prefill && (spill_staged_prefill || c.is_measuring() ||
                               tokens > k_spill_max_decode_rows))
             : use_prefill_moe_path(is_prefill, tokens, decode_limit, cache.active(),
-                                   weights_->moe_cache.live_slots, cache.fetch_scratch_slots,
+                                   cache.min_occupied_slots, cache.fetch_scratch_slots,
                                    shape.experts, shape.top_k, allow_chunked_decode);
 
     if (!use_prefill_path) {

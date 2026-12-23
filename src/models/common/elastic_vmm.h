@@ -6,6 +6,7 @@
 #include "models/common/elastic_vmm_host.h"
 #include "seppia/engine.h"
 #include "gpu/layout.h"
+#include "seppia/expert_types.h"
 #include "seppia/types.h"
 
 #include <algorithm>
@@ -30,6 +31,7 @@ struct MoeCachePlane {
     std::size_t chunk_bytes = 0;
     int fetch_scratch_slots = 0;
     int max_slots = 0;
+    std::size_t layer_index = 0;
 
     MoePlaneSpec spec() const noexcept {
         return MoePlaneSpec{
@@ -42,12 +44,14 @@ struct MoeCachePlane {
             .used_bytes = heap.used_bytes(),
             .chunks = heap.chunk_sizes(),
             .reserved_bytes = heap.reserved_bytes(),
+            .layer_index = layer_index,
         };
     }
 };
 
 struct MoeCacheBank {
     std::vector<MoeCachePlane> planes;
+    std::vector<gpu::CacheLayer> layers;
     std::vector<kernels::moe::cache::Table*> tables;
     int max_slots = 0;
     int live_slots = 0;
@@ -56,6 +60,11 @@ struct MoeCacheBank {
     bool has_planes() const noexcept { return !planes.empty() && max_slots > 0; }
     bool is_degraded() const noexcept { return has_planes() && live_slots < max_slots; }
 
+    std::size_t add_layer(int id, int experts, int slots, int fetch, int floor, bool elastic,
+                          kernels::Expert& weights, kernels::moe::cache::Table& table,
+                          std::span<const cuda::PinnedHost> pinned, cuda::Heap& storage,
+                          Stream stream);
+    void fill(int device, Stream stream);
     bool set_slots(int target_slots, Stream stream, cuda::VmmReservoir* reservoir = nullptr,
                    Stream aux_sync_stream = nullptr);
 };

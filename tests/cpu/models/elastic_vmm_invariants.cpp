@@ -2007,6 +2007,36 @@ void test_retained_chunks() {
     }
 }
 
+void test_cache_prefix_fit() {
+    constexpr std::array<gpu::CacheLayer, 2> layers{{{2, 1, 4, 1}, {4, 1, 4, 1}}};
+    constexpr std::array<model::MoePlaneSpec, 3> planes{{
+        {.mapped_bytes = 16, .stride_bytes = 9, .granularity_bytes = 16, .max_slots = 4},
+        {.mapped_bytes = 8, .stride_bytes = 4, .granularity_bytes = 8, .max_slots = 4},
+        {.mapped_bytes = 8, .stride_bytes = 8, .granularity_bytes = 8, .max_slots = 4,
+         .layer_index = 1},
+    }};
+    for (std::size_t spare = 0; spare <= 80; ++spare) {
+        for (bool capped : {false, true}) {
+            const gpu::Snapshot observed{{{{gpu::ResourceKind::device, 7},
+                                           {.free_bytes = (capped ? 80 : spare) + 10,
+                                            .floor_bytes = 10,
+                                            .owned_bytes = 32,
+                                            .cap_bytes = (capped ? spare : 80) + 34,
+                                            .pending_owned_bytes = 2}}}};
+            std::vector<int> expected{1, 1};
+            for (int n = 1; n <= 6; ++n) {
+                const int a = 1 + (n + 1) / 2;
+                const int b = 1 + n / 2;
+                const auto bytes = static_cast<std::size_t>(
+                    16 * ((a * 9 + 15) / 16) + 8 * ((a * 4 + 7) / 8) + b * 8);
+                if (bytes - 32 <= spare) expected = {a, b};
+            }
+            const auto actual = model::fit_cache_prefix(observed, 7, layers, planes);
+            SEPPIA_TEST_CHECK(actual == expected);
+        }
+    }
+}
+
 void test_multi_plane_edges() {
     constexpr std::size_t k_pages = 16;
     constexpr std::size_t k_strides = 33;
@@ -2430,6 +2460,7 @@ int main(int argc, char** argv) {
             test_moe_slot_conservation_policy_math();
             test_elastic_vmm_limits();
             test_retained_chunks();
+            test_cache_prefix_fit();
             test_multi_plane_edges();
             test_elastic_vmm_host_15k_fuzz();
             test_kv_grow_admits_reserved_ctx_above_initial_floor();

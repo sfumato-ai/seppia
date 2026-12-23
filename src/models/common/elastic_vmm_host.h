@@ -2,6 +2,7 @@
 
 #include "seppia/engine.h"
 #include "gpu/layout.h"
+#include "gpu/placement.h"
 
 #include <cstddef>
 #include <limits>
@@ -20,6 +21,7 @@ struct MoePlaneSpec {
     std::size_t used_bytes = 0;
     std::span<const std::size_t> chunks{};
     std::size_t reserved_bytes = std::numeric_limits<std::size_t>::max();
+    std::size_t layer_index = 0;
 };
 static_assert(std::is_trivially_copyable_v<MoePlaneSpec>);
 static_assert(!std::is_polymorphic_v<MoePlaneSpec>);
@@ -67,6 +69,9 @@ static_assert(!std::is_polymorphic_v<ElasticStepPlan>);
 
 std::size_t kv_plane_target_bytes(const KvPlaneSpec& plane, int pages);
 std::size_t moe_plane_target_bytes(const MoePlaneSpec& plane, int slots);
+std::vector<int> fit_cache_prefix(const gpu::Snapshot& snapshot, int device,
+                                  std::span<const gpu::CacheLayer> layers,
+                                  std::span<const MoePlaneSpec> planes);
 std::size_t moe_planes_regrow_delta_bytes(std::span<const MoePlaneSpec> planes, int next_slots);
 std::size_t moe_planes_shrink_release_bytes(std::span<const MoePlaneSpec> planes, int next_slots);
 int plan_moe_regrow_slots(std::span<const MoePlaneSpec> planes, int live_slots, int max_slots,

@@ -1,5 +1,7 @@
 #include "models/common/elastic_vmm.h"
 
+#include "core/capacity.h"
+#include "core/checked.h"
 #include "core/cuda_check.h"
 #include "core/log.h"
 #include "core/perf.h"
@@ -11,6 +13,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <array>
 #include <cstdio>
 #include <vector>
 
@@ -56,6 +59,119 @@ std::vector<MoePlaneSpec> snapshot_moe_specs(const MoeCacheBank& bank) {
 }
 
 }  // namespace
+
+std::size_t MoeCacheBank::add_layer(int id, int experts, int slots, int fetch, int floor,
+                                    bool elastic, kernels::Expert& ex,
+                                    kernels::moe::cache::Table& table,
+                                    std::span<const cuda::PinnedHost> pinned,
+                                    cuda::Heap& storage, Stream stream) {
+    namespace cache = kernels::moe::cache;
+    const auto metadata = cache::bytes(experts, slots, fetch);
+    const auto count = checked::add(slots, fetch);
+    std::array<const void*, cache::k_max_planes> pointers{
+        ex.w13, ex.w13_scale, ex.w13_factor, ex.w2, ex.w2_scale, ex.w2_factor};
+    std::array<std::size_t, cache::k_max_planes> stride{};
+    for (std::size_t i = 0; i < pointers.size(); ++i) {
+        if (!pointers[i]) continue;
+        if (i == 2 || i == 5) {
+            stride[i] = sizeof(float);
+            continue;
+        }
+        const auto source = std::ranges::find_if(
+            pinned, [&](const auto& allocation) { return allocation.device_ptr() == pointers[i]; });
+        if (source == pinned.end() || source->bytes() == 0 || source->bytes() % experts) return 0;
+        stride[i] = source->bytes() / experts;
+    }
+    const auto granularity = elastic ? cuda::vmm_granularity_bytes() : 0;
+    const auto can_lend = [&](std::size_t step) {
+        return granularity && checked::mul(count, step) >= granularity;
+    };
+    const int live = std::ranges::any_of(stride, can_lend) ? floor : slots;
+    table = cache::bind(storage.alloc(metadata, 256), experts, slots, fetch, live);
+    auto backed = metadata;
+    for (std::size_t i = 0; i < pointers.size(); ++i) {
+        if (!pointers[i]) continue;
+        const auto total = checked::mul(count, stride[i]);
+        void* dst;
+        if (can_lend(stride[i])) {
+            auto& plane = planes.emplace_back();
+            plane.layer_index = layers.size();
+            plane.max_slots = slots;
+            plane.fetch_scratch_slots = fetch;
+            plane.stride_bytes = stride[i];
+            plane.chunk_bytes = granularity;
+            plane.heap.reserve(total);
+            const auto base = checked::mul(checked::add(fetch, live), stride[i]);
+            plane.heap.grow(base, checked::round_up(base, granularity));
+            dst = plane.heap.base();
+            backed = checked::add(backed, plane.heap.mapped_bytes());
+        } else {
+            dst = storage.alloc(total, 256);
+            backed = checked::add(backed, total);
+        }
+        table.planes[table.plane_count++] = {
+            static_cast<const std::byte*>(pointers[i]), static_cast<std::byte*>(dst), stride[i]};
+        pointers[i] = dst;
+    }
+    ex.w13 = pointers[0];
+    ex.w13_scale = pointers[1];
+    ex.w13_factor = static_cast<const float*>(pointers[2]);
+    ex.w2 = pointers[3];
+    ex.w2_scale = pointers[4];
+    ex.w2_factor = static_cast<const float*>(pointers[5]);
+    cache::seed(table, stream);
+    floor_slots = live_slots = tables.empty() ? live : std::min(live_slots, live);
+    max_slots = tables.empty() ? slots : std::min(max_slots, slots);
+    layers.push_back({id, live, slots, 1});
+    tables.push_back(&table);
+    return backed;
+}
+
+void MoeCacheBank::fill(int device, Stream stream) {
+    if (planes.empty() || layers.empty()) return;
+    namespace cache = kernels::moe::cache;
+    auto& ledger = cuda::memory_ledger();
+    const auto verify = [&] {
+        cuda::sync_setup(stream);
+        ledger.refresh(cuda::observe_memory);
+        ledger.verify();
+    };
+    verify();
+    const auto base = snapshot_moe_specs(*this);
+    const auto snapshot = ledger.snapshot();
+    auto counts = fit_cache_prefix({snapshot.limits, snapshot.epoch}, device, layers, base);
+    const auto seed = [&] {
+        for (std::size_t i = 0; i < tables.size(); ++i) {
+            auto& table = *tables[i];
+            if (table.live_slots == counts[i]) continue;
+            cache::resize(table, counts[i], stream);
+            cache::seed(table, stream);
+        }
+    };
+    try {
+        for (auto& plane : planes) {
+            const auto target = moe_plane_target_bytes(plane.spec(), counts.at(plane.layer_index));
+            if (target > plane.heap.mapped_bytes()) plane.heap.grow(target, plane.chunk_bytes);
+        }
+        seed();
+        verify();
+    } catch (const admission::Exhausted&) {
+        for (std::size_t i = 0; i < layers.size(); ++i) counts[i] = layers[i].floor_slots;
+        seed();
+        cuda::sync_setup(stream);
+        for (std::size_t i = 0; i < planes.size(); ++i) {
+            auto& heap = planes[i].heap;
+            if (heap.mapped_bytes() > base[i].mapped_bytes) heap.shrink(base[i].mapped_bytes);
+            if (heap.mapped_bytes() != base[i].mapped_bytes) {
+                throw std::logic_error("failed to restore the protected cache");
+            }
+        }
+        verify();
+        perf::state().note_engine("expert_fill_pressure", "retained the prepared cache");
+    }
+    for (std::size_t i = 0; i < layers.size(); ++i) layers[i].max_slots = counts[i];
+    live_slots = max_slots = *std::ranges::min_element(counts);
+}
 
 bool MoeCacheBank::set_slots(int target_slots, Stream stream, cuda::VmmReservoir* reservoir,
                              Stream aux_sync_stream) {

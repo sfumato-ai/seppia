@@ -30,6 +30,10 @@
 #include <utility>
 #include <vector>
 
+namespace seppia::model {
+struct MoeCacheBank;
+}
+
 namespace seppia::draft {
 class SpecPolicy;
 }
@@ -344,6 +348,7 @@ class ModelRuntime {
     virtual void clear_caches() = 0;
     virtual KvMemoryStats kv_memory_stats() const noexcept = 0;
     virtual SpillStats spill_stats() const noexcept { return {}; }
+    virtual model::MoeCacheBank* expert_cache() noexcept { return nullptr; }
     virtual ElasticCacheState elastic_cache_state() const noexcept { return {}; }
     virtual int effective_prefill_chunk_tokens() const noexcept { return 0; }
 };

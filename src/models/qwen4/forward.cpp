@@ -2467,7 +2467,7 @@ void Qwen4Runtime::run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw,
             ? (is_prefill && (spill_staged_prefill || c.is_measuring() ||
                               tokens > k_spill_max_decode_rows))
             : should_use_prefill_moe(is_prefill, tokens, decode_limit, cache.active(),
-                                     cache.live_slots, cache.fetch_scratch_slots, shape.experts,
+                                     cache.min_occupied_slots, cache.fetch_scratch_slots, shape.experts,
                                      shape.top_k, allow_chunked_decode);
     const bool piggyback_gate =
         !use_prefill_moe && lw.moe.shared_gate_inp.format == weights::DenseFormat::bf16 &&

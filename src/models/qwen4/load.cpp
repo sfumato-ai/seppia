@@ -2485,71 +2485,6 @@ void repack_moe_s8tc_weights(Weights& w, int experts, int inter, int hidden, Str
     cuda::sync_setup(stream);
 }
 
-constexpr std::size_t k_vmm_plane_min_bytes = std::size_t{2} << 20;
-
-std::size_t cache_layer(Weights& w, LayerWeights& lw, int experts, int lru_slots,
-                        int fetch_scratch_slots, int floor_slots, bool is_elastic, Stream stream) {
-    namespace cache = kernels::moe::cache;
-    weights::Expert& ex = lw.moe.experts;
-    if (ex.w13_format == weights::ExpertFormat::exl3 ||
-        ex.w2_format == weights::ExpertFormat::exl3) {
-        w.exl3_lru_disabled = true;
-        return 0;
-    }
-    const auto e = static_cast<std::size_t>(experts);
-    const std::array<const void*, cache::k_max_planes> src{
-        ex.w13, ex.w13_scale, ex.w13_factor, ex.w2, ex.w2_scale, ex.w2_factor};
-    const std::array<std::size_t, cache::k_max_planes> total{
-        pinned_bytes(w.moe_pinned, ex.w13),
-        pinned_bytes(w.moe_pinned, ex.w13_scale),
-        ex.w13_factor != nullptr ? e * sizeof(float) : 0,
-        pinned_bytes(w.moe_pinned, ex.w2),
-        pinned_bytes(w.moe_pinned, ex.w2_scale),
-        ex.w2_factor != nullptr ? e * sizeof(float) : 0,
-    };
-    for (std::size_t i = 0; i < src.size(); ++i) {
-        if (src[i] != nullptr && (total[i] == 0 || total[i] % e != 0)) return 0;
-    }
-    const int total_slots = fetch_scratch_slots + lru_slots;
-    if (total_slots <= 0) return 0;
-    std::size_t vram = cache::bytes(experts, lru_slots, fetch_scratch_slots);
-    cache::Table t = cache::bind(w.heap.alloc(vram, 256), experts, lru_slots, fetch_scratch_slots);
-    std::array<void*, cache::k_max_planes> dst{};
-    for (std::size_t i = 0; i < src.size(); ++i) {
-        if (src[i] == nullptr) continue;
-        const std::size_t stride = total[i] / e;
-        const std::size_t pool = static_cast<std::size_t>(total_slots) * stride;
-        if (cuda::vmm_supported() && pool >= k_vmm_plane_min_bytes) {
-            model::MoeCachePlane mp{};
-            mp.stride_bytes = stride;
-            mp.fetch_scratch_slots = fetch_scratch_slots;
-            mp.max_slots = lru_slots;
-            const std::size_t floor_bytes =
-                static_cast<std::size_t>(fetch_scratch_slots + std::clamp(floor_slots, 0, lru_slots)) *
-                stride;
-            mp.chunk_bytes = cuda::grow_vmm_plane(mp.heap, pool, floor_bytes, is_elastic);
-            dst[i] = mp.heap.base();
-            vram += mp.heap.mapped_bytes();
-            w.moe_cache.planes.push_back(std::move(mp));
-        } else {
-            dst[i] = w.heap.alloc(pool, 256);
-            vram += pool;
-        }
-        t.planes[static_cast<std::size_t>(t.plane_count++)] = cache::Plane{
-            static_cast<const std::byte*>(src[i]), static_cast<std::byte*>(dst[i]), stride};
-    }
-    ex.w13 = dst[0] != nullptr ? dst[0] : ex.w13;
-    ex.w13_scale = dst[1] != nullptr ? dst[1] : ex.w13_scale;
-    ex.w13_factor = dst[2] != nullptr ? static_cast<const float*>(dst[2]) : ex.w13_factor;
-    ex.w2 = dst[3] != nullptr ? dst[3] : ex.w2;
-    ex.w2_scale = dst[4] != nullptr ? dst[4] : ex.w2_scale;
-    ex.w2_factor = dst[5] != nullptr ? static_cast<const float*>(dst[5]) : ex.w2_factor;
-    cache::seed(t, stream);
-    lw.moe.cache = t;
-    w.moe_cache.tables.push_back(&lw.moe.cache);
-    return vram;
-}
-
 void build_caches(Weights& w, const RuntimeConfig& cfg, const ModelConfig& model, Stream stream) {
     const gpu::MemoryPlan& mem_plan = cfg.memory_plan;
     const int experts = model.experts;
@@ -2613,8 +2548,6 @@ void build_caches(Weights& w, const RuntimeConfig& cfg, const ModelConfig& model
 
     std::size_t vram = 0;
     int cached = 0;
-    int min_lru_slots = 0;
-    bool has_fetch_scratch = false;
     const int decode_m = cfg.enable_spec ? k_max_decode_m : 1;
     const int min_live_floor =
         std::min(std::max(1, experts - 1), std::max(1, decode_m * std::max(1, model.top_k)));
@@ -2627,28 +2560,28 @@ void build_caches(Weights& w, const RuntimeConfig& cfg, const ModelConfig& model
         if (lp.primary_vram_slots <= 0 && lp.fetch_scratch_slots <= 0) continue;
         const int layer_floor_slots =
             lp.fetch_scratch_slots > 0 ? 0 : std::min(lp.primary_vram_slots, min_live_floor);
-        const std::size_t b =
-            cache_layer(w, w.layers[il], experts, lp.primary_vram_slots, lp.fetch_scratch_slots,
-                        layer_floor_slots, cfg.kv_grow, stream);
+        auto& moe = w.layers[il].moe;
+        if (moe.experts.w13_format == weights::ExpertFormat::exl3 ||
+            moe.experts.w2_format == weights::ExpertFormat::exl3) {
+            w.exl3_lru_disabled = true;
+            continue;
+        }
+        const auto b = w.moe_cache.add_layer(static_cast<int>(il), experts, lp.primary_vram_slots,
+                                           lp.fetch_scratch_slots, layer_floor_slots, cfg.kv_grow,
+                                           moe.experts, moe.cache, w.moe_pinned, w.heap, stream);
         if (b == 0) {
             perf::state().note("moe_cache", "unsupported expert layout: layer stays zero-copy");
             continue;
         }
         vram += b;
-        min_lru_slots =
-            (cached == 0) ? lp.primary_vram_slots : std::min(min_lru_slots, lp.primary_vram_slots);
-        if (lp.fetch_scratch_slots > 0) has_fetch_scratch = true;
         ++cached;
     }
     cuda::sync_setup(stream);
     if (cached == 0) return;
-    w.moe_cache.max_slots = min_lru_slots;
-    w.moe_cache.live_slots = min_lru_slots;
-    w.moe_cache.floor_slots = has_fetch_scratch ? 0 : std::min(min_lru_slots, min_live_floor);
     char msg[224];
     std::snprintf(msg, sizeof(msg),
                   "qwen4: moe-cache %d/%d slots x %d layers (%.2f GiB VRAM), %.2f GiB pinned host",
-                  min_lru_slots, experts, cached, static_cast<double>(vram) / k_gib_bytes,
+                  w.moe_cache.live_slots, experts, cached, static_cast<double>(vram) / k_gib_bytes,
                   static_cast<double>(cuda::PinnedHost::total_pinned_bytes()) / k_gib_bytes);
     log::info(msg);
 }
