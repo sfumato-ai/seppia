@@ -297,27 +297,6 @@ gpu::ModelFootprint probe_nemochonk_footprint(const FootprintProbeInput& in) {
         }
     }
 
-    if (in.use_pruned_unembed) {
-        weights::Storage head_storage = weights::Storage::bf16;
-        if (has_bundle) {
-            for (const std::string_view nm : {"output.weight", "lm_head.weight",
-                                              "language_model.output.weight",
-                                              "language_model.lm_head.weight"}) {
-                if (const auto* ti = bundle.find(nm); ti != nullptr) {
-                    head_storage = ti->storage;
-                    break;
-                }
-            }
-        }
-        const weights::DenseFormat head_fmt =
-            (has_block_scaled && in.profile.precision.dense == weights::DenseFormat::mxfp8)
-                ? weights::DenseFormat::mxfp8
-                : probe_in.profile.precision.dense;
-        const std::size_t est_pruned = models::estimate_pruned_unembed_bytes(
-            cfg.vocab_size, cfg.hidden, head_storage, head_fmt, true);
-        if (est_pruned > fp.pruned_unembed_bytes) fp.pruned_unembed_bytes = est_pruned;
-    }
-
     const std::size_t dsa_layers =
         static_cast<std::size_t>(arch.schedule.num_dsa) + (has_mtp ? std::size_t{1} : std::size_t{0});
     ModelConfig kv_cfg = cfg;

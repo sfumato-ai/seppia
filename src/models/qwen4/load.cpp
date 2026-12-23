@@ -982,38 +982,11 @@ class Loader {
         if (!is_gguf_) {
             const std::string_view stem = lora::strip_weight_suffix(name);
             if (const auto nv = model::detect_nvfp4_dense(bundle_, stem); nv.has_value()) {
-                SEPPIA_CHECK(rows > 0 && cols > 0 && (cols % 16) == 0,
-                             "qwen4 load: nvfp4 dense requires cols % 16 == 0 for " +
-                                 std::string(name));
-                const checkpoint::TensorInfo& tp = bundle_.require(nv->weight);
-                const checkpoint::TensorInfo& ts = bundle_.require(nv->weight_scale);
-                const std::size_t expect_w =
-                    static_cast<std::size_t>(rows) * static_cast<std::size_t>(cols / 2);
-                const std::size_t expect_s =
-                    static_cast<std::size_t>(rows) * static_cast<std::size_t>(cols / 16);
-                SEPPIA_CHECK(tp.bytes == expect_w && ts.bytes == expect_s,
-                             "qwen4 load: nvfp4 dense size mismatch for " + std::string(name));
-                const model::Nvfp4DenseScales scales = model::read_nvfp4_dense_scales(bundle_, *nv);
-                void* d_ptr = raw_upload(tp);
-                void* sc_ptr = raw_upload(ts);
-                weights::Dense out{};
-                out.data = d_ptr;
-                out.scales = sc_ptr;
-                out.rows = rows;
-                out.cols = cols;
-                out.format = weights::DenseFormat::nvfp4;
-                out.global_scale = scales.global_scale;
-                out.act_scale = scales.act_scale;
-                if (allow_nvfp4_swizzle &&
-                    model::should_swizzle_nvfp4_dense(rows, cols, out.act_scale, out.nvfp4_act_mode,
-                                                      allow_nvfp4_lt_)) {
-                    auto* swz = static_cast<uint8_t*>(
-                        heap_.alloc(kernels::dense::nvfp4_swizzled_scale_bytes(rows, cols), 256));
-                    out.swizzled_scales = swz;
-                    pending_nvfp4_swizzle_.push_back(model::Nvfp4SwizzleJob{
-                        static_cast<const uint8_t*>(sc_ptr), swz, rows, cols});
-                }
-                return out;
+                const auto src = model::read_nvfp4_dense_source(bundle_, *nv, rows, cols);
+                const auto layout = model::nvfp4_layout(rows, cols, src.factors.act_scale,
+                                                         allow_nvfp4_swizzle && allow_nvfp4_lt_);
+                return src.upload(rows, cols, layout.planes.bind(heap_), pending_nvfp4_swizzle_,
+                                  [&](const auto& t, void* d) { queue_slice(t, d); });
             }
             if (!bundle_.contains(name) && has_exl3_module(bundle_, stem)) {
                 if (allow_exl3_transcode && exl3_dense_mode_ == weights::Exl3DenseMode::q8_0) {

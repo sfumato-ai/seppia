@@ -1251,6 +1251,7 @@ MemoryPlanResult plan_model_memory(const Options& options, models::DetectedModel
     const bool wants_drafter = enable_spec && resolved.profile.drafter != draft::Kind::none;
     auto probe = build_footprint_probe_input(resolved, out.detected, wants_drafter);
     probe.facts = out.facts;
+    probe.supports_nvfp4_gemm = primary.supports_nvfp4_gemm;
     if (!wants_drafter) probe.drafter_path.reset();
     settings.weights_path = probe.drafter_path;
     out.has_dflash2_path = settings.weights_path &&

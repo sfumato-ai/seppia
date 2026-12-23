@@ -81,7 +81,10 @@ PlanHardware probe_live_hardware(const Options& opt) {
     PlanHardware hw{};
     hw.devices.reserve(1 + opt.peer_gpu_ids.size());
     hw.devices.push_back(gpu::snapshot_device(opt.device_index, opt.device_index, true));
-    hw.vmm_supported = hw.devices.front().vmm_granularity_bytes != 0;
+    auto& primary = hw.devices.front();
+    hw.vmm_supported = primary.vmm_granularity_bytes != 0;
+    primary.supports_nvfp4_gemm =
+        primary.facts.has_block_scaled_mma && kernels::blas::supports_nvfp4_gemm(opt.device_index);
     for (int pid : opt.peer_gpu_ids) {
         hw.devices.push_back(gpu::snapshot_device(pid, opt.device_index, false));
     }

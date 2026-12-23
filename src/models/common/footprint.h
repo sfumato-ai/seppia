@@ -332,8 +332,9 @@ inline model::DensePlanes stacked_layout(DenseTensor& tensor, const FootprintPro
     return tensor.stacked(model::resolve_online_format(fmt, in.facts), allow_tiles);
 }
 
-inline bool stack_float_rows(DenseTensor& tensor, const checkpoint::Bundle& bundle,
-                             std::initializer_list<std::string_view> suffixes) {
+template <class Eligible>
+inline bool stack_matching_rows(DenseTensor& tensor, const checkpoint::Bundle& bundle,
+                                std::initializer_list<std::string_view> suffixes, Eligible eligible) {
     const std::string_view name = tensor.src.name;
     for (const auto part : suffixes) {
         if (!name.ends_with(part)) continue;
@@ -341,9 +342,9 @@ inline bool stack_float_rows(DenseTensor& tensor, const checkpoint::Bundle& bund
         int rows = 0;
         for (const auto other : suffixes) {
             const auto* ti = bundle.find(prefix + std::string(other));
-            if (!ti || !weights::is_float_storage(ti->storage)) return false;
+            if (!ti) return false;
             const DenseTensor member(*ti, DenseRole::dense);
-            if (member.weight.cols != tensor.weight.cols) return false;
+            if (member.weight.cols != tensor.weight.cols || !eligible(member)) return false;
             rows = model::add_matrix_rows(rows, member.weight.rows);
         }
         tensor.weight.rows = part == *suffixes.begin() ? rows : 0;
@@ -352,11 +353,92 @@ inline bool stack_float_rows(DenseTensor& tensor, const checkpoint::Bundle& bund
     return false;
 }
 
+inline bool stack_float_rows(DenseTensor& tensor, const checkpoint::Bundle& bundle,
+                             std::initializer_list<std::string_view> suffixes) {
+    return stack_matching_rows(tensor, bundle, suffixes,
+                               [](const DenseTensor& member) { return member.floating(); });
+}
+
+inline bool bf16_projection(std::string_view name) noexcept {
+    return name.ends_with(".linear_attn.in_proj_a.weight") ||
+           name.ends_with(".linear_attn.in_proj_b.weight") || name.ends_with(".ssm_alpha.weight") ||
+           name.ends_with(".ssm_beta.weight") || name.ends_with(".ssm_beta_alpha.weight") ||
+           name.ends_with(".shared_expert_gate.weight") || name.ends_with(".ffn_gate_inp_shexp.weight") ||
+           name.ends_with(".mlp.gate.weight") || name.ends_with(".ffn_gate_inp.weight");
+}
+
+enum class ScaledProjection { nvfp4, nvfp4_and_fp8 };
+
+inline std::optional<model::DensePlanes> scaled_projection_layout(
+    DenseTensor& tensor, const FootprintProbeInput& in, const checkpoint::Bundle& bundle,
+    ScaledProjection supported) {
+    using F = weights::DenseFormat;
+    using S = weights::Storage;
+    const auto& src = tensor.src;
+    const std::string_view name = src.name;
+    const bool fp8 = supported == ScaledProjection::nvfp4_and_fp8;
+    if (name.ends_with(".weight_scale") || name.ends_with(".weight_scale_inv")) {
+        const auto stem = strip_tensor_weight_suffix(name);
+        if (name.ends_with(".weight_scale") && model::detect_nvfp4_dense(bundle, stem)) {
+            return model::DensePlanes{};
+        }
+        const auto* payload = fp8 ? bundle.find(std::string(stem) + ".weight") : nullptr;
+        if (payload && payload->storage == S::fp8_e4m3 && payload->shape.size() == 2) {
+            return model::DensePlanes{};
+        }
+    }
+    auto& w = tensor.weight;
+    if (!w.rows) return std::nullopt;
+    const bool dense = tensor.role == DenseRole::dense;
+    if (src.storage == S::u8) {
+        const auto names = model::detect_nvfp4_dense(bundle, strip_tensor_weight_suffix(name));
+        if (!names || names->weight != name) return std::nullopt;
+        w.cols = model::add_matrix_rows(w.cols, w.cols);
+        const auto source = model::read_nvfp4_dense_source(bundle, *names, w.rows, w.cols);
+        const bool shared = name.find(".mlp.shared_expert.") != std::string_view::npos;
+        const bool swizzle = dense && !shared && in.facts.has_block_scaled_mma &&
+                             in.supports_nvfp4_gemm;
+        const bool repack = fp8 && shared && !in.facts.has_block_scaled_mma && in.facts.has_fp8;
+        const auto layout = model::nvfp4_layout(w.rows, w.cols, source.factors.act_scale, swizzle,
+                                                repack);
+        w.format = layout.format;
+        return layout.planes;
+    }
+    if (!fp8 || src.storage != S::fp8_e4m3) return std::nullopt;
+    const auto source = model::detect_fp8_dense(bundle, src, w.rows, w.cols);
+    if (!source) return std::nullopt;
+    if (dense && in.loras.empty() && source->stackable(w.rows, w.cols)) {
+        auto accepts = [&](const DenseTensor& member) {
+            const auto part = model::detect_fp8_dense(bundle, member.src, member.weight.rows,
+                                                      member.weight.cols);
+            return part && part->format == source->format &&
+                   part->stackable(member.weight.rows, member.weight.cols);
+        };
+        if (!stack_matching_rows(tensor, bundle, {".self_attn.q_proj.weight",
+                                                  ".self_attn.k_proj.weight",
+                                                  ".self_attn.v_proj.weight"}, accepts)) {
+            stack_matching_rows(tensor, bundle, {".linear_attn.in_proj_qkv.weight",
+                                                 ".linear_attn.in_proj_z.weight"}, accepts);
+        }
+        if (!w.rows) return model::DensePlanes{};
+    }
+    const auto target = dense && !bf16_projection(name)
+                            ? model::resolve_online_format(in.profile.precision.dense, in.facts)
+                            : F::bf16;
+    const auto layout = model::fp8_layout(source->format, target, w.rows, w.cols);
+    w.format = layout.format;
+    return layout.planes;
+}
+
 inline model::DensePlanes stacked_projection_layout(DenseTensor& tensor,
                                                      const FootprintProbeInput& in,
                                                      const checkpoint::Bundle& bundle,
+                                                     ScaledProjection supported,
                                                      bool allow_tiles = true) {
     const std::string_view name = tensor.src.name;
+    if (!tensor.floating() && tensor.src.source_container == weights::Container::safetensors) {
+        if (auto scaled = scaled_projection_layout(tensor, in, bundle, supported)) return *scaled;
+    }
     if (tensor.role != DenseRole::dense || !tensor.floating()) {
         return stacked_layout(tensor, in, allow_tiles);
     }
@@ -376,12 +458,7 @@ inline model::DensePlanes stacked_projection_layout(DenseTensor& tensor,
             return tensor.weight.rows ? tensor.encoded() : model::DensePlanes{};
         }
     }
-    if (name.ends_with(".linear_attn.in_proj_a.weight") ||
-        name.ends_with(".linear_attn.in_proj_b.weight") || name.ends_with(".ssm_alpha.weight") ||
-        name.ends_with(".ssm_beta.weight") || name.ends_with(".ssm_beta_alpha.weight") ||
-        name.ends_with(".shared_expert_gate.weight") || name.ends_with(".ffn_gate_inp_shexp.weight")) {
-        return tensor.encoded();
-    }
+    if (bf16_projection(name)) return tensor.encoded();
     return stacked_layout(tensor, in);
 }
 
@@ -593,31 +670,6 @@ inline gpu::DrafterLayout probe_external_drafter_footprint(
     return layout;
 }
 
-inline std::size_t estimate_pruned_unembed_bytes(int vocab_rows, int hidden,
-                                                 weights::Storage head_storage,
-                                                 weights::DenseFormat dense_fmt,
-                                                 bool use_pruned_unembed) noexcept {
-    if (!use_pruned_unembed || vocab_rows <= 0 ||
-        !kernels::head::pruned::is_supported_cols(hidden)) {
-        return 0;
-    }
-    if (head_storage == weights::Storage::i16) return 0;
-    weights::DenseFormat eff_fmt = dense_fmt;
-    if (weights::is_float_storage(head_storage)) {
-        if (!kernels::head::pruned::supports_format(eff_fmt)) {
-            eff_fmt = weights::DenseFormat::bf16;
-        }
-    } else if (head_storage == weights::Storage::nvfp4_ggml) {
-        eff_fmt = weights::DenseFormat::nvfp4;
-    } else {
-        const auto mapped = model::storage_to_dense(head_storage);
-        if (!mapped.has_value()) return 0;
-        eff_fmt = *mapped;
-    }
-    if (!kernels::head::pruned::supports_format(eff_fmt)) return 0;
-    return kernels::head::pruned::reserve_bytes(vocab_rows, hidden);
-}
-
 struct StackedLayout {
     model::DensePlanes operator()(DenseTensor& tensor, const FootprintProbeInput& in,
                                   const checkpoint::Bundle&) const {
@@ -664,9 +716,10 @@ inline gpu::ModelFootprint probe_standard_footprint(
     if (in.model_path.empty()) {
         fp.embed_bytes = vocab * hidden * sizeof(uint16_t);
         fp.lm_head_bytes = vocab * hidden * sizeof(uint16_t);
-        fp.pruned_unembed_bytes = estimate_pruned_unembed_bytes(
-            cfg.vocab_size, cfg.hidden, weights::Storage::bf16, profile.precision.dense,
-            in.use_pruned_unembed);
+        if (in.use_pruned_unembed) {
+            const weights::Dense head{.rows = cfg.vocab_size, .cols = cfg.hidden};
+            fp.pruned_unembed_bytes = kernels::head::pruned::reserve_bytes(head, cfg.vocab_size);
+        }
         if (in.has_drafter && in.drafter_path.has_value() && !in.drafter_path->empty()) {
             fp.drafter = probe_external_drafter_footprint(
                 *in.drafter_path, profile, cfg.vocab_size, dflash2::ShortlistMode::compact_q4,
@@ -681,8 +734,6 @@ inline gpu::ModelFootprint probe_standard_footprint(
                               checkpoint::BundleOptions{.allow_override = has_ple_override});
     bool has_separate_head = false;
     bool has_embed = false;
-    std::optional<weights::Storage> head_storage;
-    std::optional<weights::Storage> embed_storage;
     weights::Dense selected_head{}, selected_embed{};
     std::size_t embed_raw = 0;
     std::size_t embedded_drafter_bytes = 0;
@@ -713,15 +764,14 @@ inline gpu::ModelFootprint probe_standard_footprint(
             if (is_host_scalar_scale_tensor(name, *ti)) continue;
             DenseTensor tensor(*ti, embed ? DenseRole::embed : DenseRole::head);
             const auto planes = select(tensor, in, bundle);
-            auto& storage = embed ? embed_storage : head_storage;
-            if (!storage && is_weight_payload_tensor_name(name)) {
-                storage = ti->storage;
-                auto& selected = embed ? selected_embed : selected_head;
+            auto& selected = embed ? selected_embed : selected_head;
+            if (selected.rows == 0 && is_weight_payload_tensor_name(name)) {
                 selected = tensor.weight;
                 const auto stem = strip_tensor_weight_suffix(name);
                 if (name.ends_with(".trellis")) {
                     selected = model::exl3_dense_layout(bundle, stem, cfg.vocab_size, cfg.hidden);
-                } else if (ti->storage == weights::Storage::u8 &&
+                } else if (selected.format != weights::DenseFormat::nvfp4 &&
+                           ti->storage == weights::Storage::u8 &&
                            model::detect_nvfp4_dense(bundle, stem)) {
                     selected.format = weights::DenseFormat::nvfp4;
                     selected.cols = model::add_matrix_rows(selected.cols, selected.cols);
@@ -782,13 +832,10 @@ inline gpu::ModelFootprint probe_standard_footprint(
         fp.embed_bytes = 0;
         fp.lm_head_bytes = embed_raw;
     }
-    const std::optional<weights::Storage> eff_head_storage =
-        has_separate_head ? head_storage : embed_storage;
     const auto& effective_head = has_separate_head ? selected_head : selected_embed;
-    if (eff_head_storage.has_value()) {
-        fp.pruned_unembed_bytes = estimate_pruned_unembed_bytes(
-            cfg.vocab_size, cfg.hidden, *eff_head_storage, effective_head.format,
-            in.use_pruned_unembed);
+    if (in.use_pruned_unembed) {
+        fp.pruned_unembed_bytes =
+            kernels::head::pruned::reserve_bytes(effective_head, cfg.vocab_size);
     }
 
     std::optional<std::filesystem::path> eff_vision_path = in.vision_path;

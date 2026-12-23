@@ -27,13 +27,15 @@ LogitsSession::LogitsSession(const Options& options, bool enable_multi_shape) {
     CUDA_CHECK(cudaSetDevice(options.device_index));
 
     Options plan_opts = options;
+    plan_opts.use_pruned_unembed = false;
     if (enable_multi_shape && plan_opts.max_batch_slots < k_validate_batch_slots) {
         plan_opts.max_batch_slots = k_validate_batch_slots;
     }
     MemoryPlanResult selection = plan_engine_memory(plan_opts, false);
     if (!selection.plan.is_feasible && enable_multi_shape &&
         plan_opts.max_batch_slots != options.max_batch_slots) {
-        selection = plan_engine_memory(options, false);
+        plan_opts.max_batch_slots = options.max_batch_slots;
+        selection = plan_engine_memory(plan_opts, false);
     }
     const gpu::MemoryPlan& plan = selection.plan;
     if (!plan.is_feasible) {

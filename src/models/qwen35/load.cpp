@@ -580,130 +580,63 @@ class WeightLoader {
         return 0;
     }
 
-    bool can_stack_fp8_block(std::initializer_list<StackedPart> parts, int cols) const {
-        if (is_gguf_ || parts.size() == 0 || cols <= 0 || (cols % 128) != 0) return false;
-        const std::size_t col_blocks = static_cast<std::size_t>(cols / 128);
-        for (const StackedPart& p : parts) {
-            if (p.rows <= 0 || (p.rows % 128) != 0 || has_lora(p.name)) return false;
-            const checkpoint::TensorInfo* ti = bundle_.find(p.name);
-            if (ti == nullptr || ti->storage != weights::Storage::fp8_e4m3) return false;
-            if (ti->bytes != static_cast<std::size_t>(p.rows) * static_cast<std::size_t>(cols)) {
-                return false;
+    weights::Dense try_load_fp8(std::initializer_list<StackedPart> parts, int cols,
+                                std::optional<weights::DenseFormat> force_fmt = std::nullopt,
+                                bool block_only = false) {
+        using F = weights::DenseFormat;
+        if (is_gguf_ || parts.size() == 0 || cols <= 0) return {};
+        int rows = 0;
+        F source = F::bf16;
+        std::vector<const checkpoint::TensorInfo*> scale_parts;
+        for (const auto& p : parts) {
+            if (p.rows <= 0 || has_lora(p.name)) return {};
+            const auto* t = bundle_.find(p.name);
+            if (!t) return {};
+            const auto fp8 = model::detect_fp8_dense(bundle_, *t, p.rows, cols);
+            if (!fp8 || (block_only && fp8->format != F::fp8_block) ||
+                (parts.size() > 1 && !fp8->stackable(p.rows, cols)) ||
+                (rows && source != fp8->format)) {
+                return {};
             }
-            const std::string sc_name = std::string(lora::strip_weight_suffix(p.name)) +
-                                        ".weight_scale_inv";
-            const checkpoint::TensorInfo* sc = bundle_.find(sc_name);
-            if (sc == nullptr) return false;
-            const std::size_t eb = float_storage_elem_bytes(sc->storage);
-            if (eb == 0) return false;
-            const std::size_t expect_sc = static_cast<std::size_t>(p.rows / 128) * col_blocks * eb;
-            if (sc->bytes != expect_sc) return false;
+            source = fp8->format;
+            scale_parts.push_back(&fp8->scales);
+            rows = model::add_matrix_rows(rows, p.rows);
         }
-        return true;
-    }
 
-    weights::Dense load_stacked_fp8_block(std::initializer_list<StackedPart> parts, int cols) {
-        int total_rows = 0;
-        for (const StackedPart& p : parts) total_rows = model::add_matrix_rows(total_rows, p.rows);
-        SEPPIA_CHECK(total_rows > 0 && cols > 0 && (total_rows % 128) == 0 && (cols % 128) == 0,
-                     "qwen35 load: invalid stacked fp8_block dims");
-        const std::size_t total_elems =
-            static_cast<std::size_t>(total_rows) * static_cast<std::size_t>(cols);
-        const std::size_t col_blocks = static_cast<std::size_t>(cols / 128);
-        if (wants_mxfp8_repack(total_rows, cols)) {
+        const auto layout = model::fp8_layout(source, force_fmt.value_or(target_dense_), rows, cols);
+        const auto dst = layout.planes.bind(heap_);
+        const bool direct = layout.format == F::fp8_block && parts.size() == 1 &&
+                            scale_parts.front()->storage == weights::Storage::f32;
+        if (direct) {
+            queue_slice(*scale_parts.front(), dst.scales);
+        } else {
+            const auto count = model::fp8_scale_count(source, rows, cols);
             std::vector<float> scales;
-            scales.reserve(static_cast<std::size_t>(total_rows / 128) * col_blocks);
-            for (const StackedPart& p : parts) {
-                const std::string sc_name =
-                    std::string(lora::strip_weight_suffix(p.name)) + ".weight_scale_inv";
-                const std::vector<float> part_sc = bundle_.read_f32(sc_name);
-                const std::size_t expect_elems = static_cast<std::size_t>(p.rows / 128) * col_blocks;
-                SEPPIA_CHECK(part_sc.size() == expect_elems,
-                             "qwen35 load: stacked fp8_block scale size mismatch for " +
-                                 std::string(p.name));
-                scales.insert(scales.end(), part_sc.begin(), part_sc.end());
+            scales.reserve(count);
+            std::size_t part = 0;
+            for (const auto& p : parts) {
+                const auto& scale = *scale_parts[part++];
+                if (source == F::fp8_block) {
+                    const auto values = bundle_.read_f32(scale.name);
+                    scales.insert(scales.end(), values.begin(), values.end());
+                } else {
+                    append_fp8_row_scales(scale.name, p.rows, p.name, scales);
+                }
             }
-            return upload_fp8_to_mxfp8(parts, total_rows, cols, scales,
-                                       weights::DenseFormat::fp8_block);
-        }
-        auto* dst_w = static_cast<std::byte*>(heap_.alloc(total_elems, 256));
-        std::vector<float> scales;
-        scales.reserve(static_cast<std::size_t>(total_rows / 128) * col_blocks);
-        std::size_t w_off = 0;
-        for (const StackedPart& p : parts) {
-            const checkpoint::TensorInfo& tw = bundle_.require(p.name);
-            const std::size_t part_bytes =
-                static_cast<std::size_t>(p.rows) * static_cast<std::size_t>(cols);
-            SEPPIA_CHECK(tw.storage == weights::Storage::fp8_e4m3 && tw.bytes == part_bytes,
-                         "qwen35 load: stacked fp8_block size mismatch for " + std::string(p.name));
-            queue_slice(tw, dst_w + w_off);
-            w_off += part_bytes;
-            const std::string sc_name = std::string(lora::strip_weight_suffix(p.name)) +
-                                        ".weight_scale_inv";
-            const std::vector<float> part_sc = bundle_.read_f32(sc_name);
-            const std::size_t expect_elems = static_cast<std::size_t>(p.rows / 128) * col_blocks;
-            SEPPIA_CHECK(part_sc.size() == expect_elems,
-                         "qwen35 load: stacked fp8_block scale size mismatch for " +
-                             std::string(p.name));
-            scales.insert(scales.end(), part_sc.begin(), part_sc.end());
-        }
-        const float* dst_sc = upload_f32(scales);
-        return weights::Dense{dst_w, dst_sc, nullptr, nullptr, total_rows, cols, 0,
-                              weights::DenseFormat::fp8_block};
-    }
-
-    bool can_stack_fp8(std::initializer_list<StackedPart> parts, int cols) const {
-        if (is_gguf_ || parts.size() == 0 || cols <= 0) return false;
-        for (const StackedPart& p : parts) {
-            if (p.rows <= 0 || has_lora(p.name)) return false;
-            const checkpoint::TensorInfo* ti = bundle_.find(p.name);
-            if (ti == nullptr || ti->storage != weights::Storage::fp8_e4m3) return false;
-            const std::size_t expect_w = static_cast<std::size_t>(p.rows) * cols;
-            if (ti->bytes != expect_w) return false;
-            const std::string sc_name = std::string(lora::strip_weight_suffix(p.name)) +
-                                        ".weight_scale";
-            const checkpoint::TensorInfo* sc = bundle_.find(sc_name);
-            if (sc == nullptr || !is_float_storage(sc->storage)) return false;
-        }
-        return true;
-    }
-
-    weights::Dense load_stacked_fp8(std::initializer_list<StackedPart> parts, int cols) {
-        int total_rows = 0;
-        for (const StackedPart& p : parts) total_rows = model::add_matrix_rows(total_rows, p.rows);
-        SEPPIA_CHECK(total_rows > 0 && cols > 0, "qwen35 load: invalid stacked fp8 dims");
-        const std::size_t total_elems =
-            static_cast<std::size_t>(total_rows) * static_cast<std::size_t>(cols);
-        if (wants_mxfp8_repack(total_rows, cols)) {
-            std::vector<float> row_scales;
-            row_scales.reserve(static_cast<std::size_t>(total_rows));
-            for (const StackedPart& p : parts) {
-                const std::string sc_name =
-                    std::string(lora::strip_weight_suffix(p.name)) + ".weight_scale";
-                append_fp8_row_scales(sc_name, p.rows, p.name, row_scales);
+            SEPPIA_CHECK(scales.size() == count, "qwen35 load: FP8 scale count mismatch");
+            if (layout.format == F::mxfp8) {
+                return upload_fp8_to_mxfp8(parts, rows, cols, scales, source, dst);
             }
-            return upload_fp8_to_mxfp8(parts, total_rows, cols, row_scales,
-                                       weights::DenseFormat::fp8);
+            host_stage_.stage_bytes(dst.scales, scales.data(), layout.planes.scale_bytes,
+                                    uploader_, stream_);
         }
-        auto* dst_w = static_cast<std::byte*>(heap_.alloc(total_elems, 256));
-        std::vector<float> row_scales;
-        row_scales.reserve(static_cast<std::size_t>(total_rows));
-        std::size_t w_off = 0;
-        for (const StackedPart& p : parts) {
-            const checkpoint::TensorInfo& tw = bundle_.require(p.name);
-            const std::size_t part_bytes =
-                static_cast<std::size_t>(p.rows) * static_cast<std::size_t>(cols);
-            SEPPIA_CHECK(tw.storage == weights::Storage::fp8_e4m3 && tw.bytes == part_bytes,
-                         "qwen35 load: stacked fp8 size mismatch for " + std::string(p.name));
-            queue_slice(tw, dst_w + w_off);
-            w_off += part_bytes;
-            const std::string sc_name = std::string(lora::strip_weight_suffix(p.name)) +
-                                        ".weight_scale";
-            append_fp8_row_scales(sc_name, p.rows, p.name, row_scales);
+        auto* codes = static_cast<std::byte*>(dst.data);
+        for (const auto& p : parts) {
+            const auto& t = bundle_.require(p.name);
+            queue_slice(t, codes);
+            codes += t.bytes;
         }
-        const float* dst_sc = upload_f32(row_scales);
-        return weights::Dense{dst_w, dst_sc, nullptr, nullptr, total_rows, cols, 0,
-                              weights::DenseFormat::fp8};
+        return {dst.data, dst.scales, nullptr, nullptr, rows, cols, 0, source};
     }
 
     weights::Dense dense(std::string_view name, int rows, int cols,
@@ -714,22 +647,12 @@ class WeightLoader {
         if (!is_gguf_) {
             const std::string_view stem = lora::strip_weight_suffix(name);
             if (const auto nv = model::detect_nvfp4_dense(bundle_, stem); nv.has_value()) {
-                return load_nvfp4_dense(*nv, rows, cols, name, opts.repack_nvfp4_to_fp8,
+                return load_nvfp4_dense(*nv, rows, cols, opts.repack_nvfp4_to_fp8,
                                         opts.allow_nvfp4_swizzle);
             }
-            if (bundle_.contains(name)) {
-                const std::string s(stem);
-                const checkpoint::TensorInfo& ti = bundle_.require(name);
-                if (ti.storage == weights::Storage::fp8_e4m3 &&
-                    bundle_.contains(s + ".weight_scale_inv")) {
-                    return load_fp8_block_dense(ti, bundle_.require(s + ".weight_scale_inv"), rows,
-                                                cols, name, opts.force_fmt);
-                }
-                if (ti.storage == weights::Storage::fp8_e4m3 &&
-                    bundle_.contains(s + ".weight_scale")) {
-                    return load_fp8_dense(ti, s + ".weight_scale", rows, cols, name,
-                                          opts.force_fmt);
-                }
+            if (const auto* t = bundle_.find(name); t && t->storage == weights::Storage::fp8_e4m3) {
+                auto fp8 = try_load_fp8({{name, rows}}, cols, opts.force_fmt);
+                if (fp8.data) return fp8;
             }
         }
 
@@ -1066,32 +989,10 @@ class WeightLoader {
         out.insert(out.end(), sc.begin(), sc.end());
     }
 
-    bool wants_mxfp8_repack(int rows, int cols,
-                            std::optional<weights::DenseFormat> force_fmt = std::nullopt) const
-        noexcept {
-        const weights::DenseFormat req = force_fmt.value_or(target_dense_);
-        return req == weights::DenseFormat::mxfp8 && model::can_quantize_mxfp8_rows(rows, cols);
-    }
-
-    weights::Dense repack_fp8_stage_to_mxfp8(const weights::Dense& staged_src) {
-        const std::size_t elems = static_cast<std::size_t>(staged_src.rows) *
-                                  static_cast<std::size_t>(staged_src.cols);
-        cuda::DeviceBuffer temp_bf16;
-        void* bf16_ptr = acquire_stage(quant_stage_, elems * sizeof(uint16_t),
-                                       k_quant_stage_cap_bytes, temp_bf16);
-        kernels::dense::dequant_rows(staged_src, bf16_ptr, stream_);
-        const auto planes = model::stacked_float_planes(weights::DenseFormat::mxfp8,
-                                                         staged_src.rows, staged_src.cols);
-        const auto out = model::quantize_dense_rows(bf16_ptr, weights::DenseFormat::mxfp8,
-                                                    staged_src.rows, staged_src.cols,
-                                                    planes.bind(heap_), stream_);
-        if (temp_bf16) cuda::sync_setup(stream_);
-        return out;
-    }
-
     weights::Dense upload_fp8_to_mxfp8(std::initializer_list<StackedPart> parts, int total_rows,
                                        int cols, std::span<const float> scales,
-                                       weights::DenseFormat src_fmt) {
+                                       weights::DenseFormat src_fmt,
+                                       model::DensePlanes::Buffers dst) {
         const std::size_t total_elems =
             static_cast<std::size_t>(total_rows) * static_cast<std::size_t>(cols);
         const std::size_t w_aligned = math::align_up(total_elems, std::size_t{256});
@@ -1117,62 +1018,13 @@ class WeightLoader {
         uploader_.upload(slices, stream_);
         const weights::Dense staged{raw_base, raw_base + w_aligned, nullptr, nullptr, total_rows,
                                     cols, 0, src_fmt};
-        weights::Dense out = repack_fp8_stage_to_mxfp8(staged);
-        if (temp_raw) cuda::sync_setup(stream_);
-        return out;
-    }
-
-    weights::Dense load_fp8_dense(const checkpoint::TensorInfo& tw, std::string_view sc_name,
-                                  int rows, int cols, std::string_view name,
-                                  std::optional<weights::DenseFormat> force_fmt = std::nullopt) {
-        const std::size_t expect_w = static_cast<std::size_t>(rows) * cols;
-        SEPPIA_CHECK(tw.bytes == expect_w,
-                     "qwen35 load: fp8 dense size mismatch for " + std::string(name));
-        std::vector<float> row_scales;
-        row_scales.reserve(static_cast<std::size_t>(rows));
-        append_fp8_row_scales(sc_name, rows, name, row_scales);
-        if (wants_mxfp8_repack(rows, cols, force_fmt)) {
-            return upload_fp8_to_mxfp8({{tw.name, rows}}, rows, cols, row_scales,
-                                       weights::DenseFormat::fp8);
-        }
-        weights::Dense out{};
-        out.data = raw_upload(tw);
-        out.scales = upload_f32(row_scales);
-        out.rows = rows;
-        out.cols = cols;
-        out.format = weights::DenseFormat::fp8;
-        return out;
-    }
-
-    weights::Dense load_fp8_block_dense(
-        const checkpoint::TensorInfo& tw, const checkpoint::TensorInfo& ts, int rows, int cols,
-        std::string_view name, std::optional<weights::DenseFormat> force_fmt = std::nullopt) {
-        const std::size_t expect_w = static_cast<std::size_t>(rows) * cols;
-        const std::size_t expect_elems = static_cast<std::size_t>(math::ceil_div(rows, 128)) *
-                                         static_cast<std::size_t>(math::ceil_div(cols, 128));
-        const std::size_t eb = float_storage_elem_bytes(ts.storage);
-        SEPPIA_CHECK(tw.bytes == expect_w && eb > 0 && ts.bytes == expect_elems * eb,
-                     "qwen35 load: fp8_block dense size mismatch for " + std::string(name));
-        if (wants_mxfp8_repack(rows, cols, force_fmt)) {
-            const std::vector<float> vals = bundle_.read_f32(ts.name);
-            SEPPIA_CHECK(vals.size() == expect_elems,
-                         "qwen35 load: fp8_block scale numel mismatch for " + std::string(name));
-            return upload_fp8_to_mxfp8({{tw.name, rows}}, rows, cols, vals,
-                                       weights::DenseFormat::fp8_block);
-        }
-        weights::Dense out{};
-        out.data = raw_upload(tw);
-        if (ts.storage == weights::Storage::f32) {
-            out.scales = raw_upload(ts);
-        } else {
-            const std::vector<float> vals = bundle_.read_f32(ts.name);
-            SEPPIA_CHECK(vals.size() == expect_elems,
-                         "qwen35 load: fp8_block scale numel mismatch for " + std::string(name));
-            out.scales = upload_f32(vals);
-        }
-        out.rows = rows;
-        out.cols = cols;
-        out.format = weights::DenseFormat::fp8_block;
+        cuda::DeviceBuffer temp_bf16;
+        void* bf16 = acquire_stage(quant_stage_, total_elems * sizeof(uint16_t),
+                                   k_quant_stage_cap_bytes, temp_bf16);
+        kernels::dense::dequant_rows(staged, bf16, stream_);
+        const auto out = model::quantize_dense_rows(bf16, weights::DenseFormat::mxfp8, total_rows,
+                                                    cols, dst, stream_);
+        if (temp_bf16 || temp_raw) cuda::sync_setup(stream_);
         return out;
     }
 
@@ -1200,71 +1052,31 @@ class WeightLoader {
         return src;
     }
 
-    model::Nvfp4DenseScales validate_nvfp4_tensors(const model::Nvfp4DenseNames& nv, int rows,
-                                                   int cols, std::string_view tag,
-                                                   const checkpoint::TensorInfo*& out_tp,
-                                                   const checkpoint::TensorInfo*& out_ts) {
-        SEPPIA_CHECK(rows > 0 && cols > 0 && (cols % 16) == 0,
-                     "qwen35 load: nvfp4 dense requires cols % 16 == 0 for " + std::string(tag));
-        const checkpoint::TensorInfo& tp = bundle_.require(nv.weight);
-        const checkpoint::TensorInfo& ts = bundle_.require(nv.weight_scale);
-        const std::size_t expect_w =
-            static_cast<std::size_t>(rows) * static_cast<std::size_t>(cols / 2);
-        const std::size_t expect_s =
-            static_cast<std::size_t>(rows) * static_cast<std::size_t>(cols / 16);
-        SEPPIA_CHECK(tp.bytes == expect_w && ts.bytes == expect_s,
-                     "qwen35 load: nvfp4 dense size mismatch for " + std::string(tag));
-        out_tp = &tp;
-        out_ts = &ts;
-        return model::read_nvfp4_dense_scales(bundle_, nv);
-    }
-
     weights::Dense load_nvfp4_dense(const model::Nvfp4DenseNames& nv, int rows, int cols,
-                                    std::string_view tag, bool repack_to_fp8 = false,
-                                    bool allow_swizzle = true) {
-        const checkpoint::TensorInfo* tp = nullptr;
-        const checkpoint::TensorInfo* ts = nullptr;
-        const model::Nvfp4DenseScales scales = validate_nvfp4_tensors(nv, rows, cols, tag, tp, ts);
-        if (repack_to_fp8 && rows >= 32 && (cols % 16) == 0) {
-            const std::size_t elems = static_cast<std::size_t>(rows) * static_cast<std::size_t>(cols);
+                                    bool repack_to_fp8, bool allow_swizzle) {
+        const auto src = model::read_nvfp4_dense_source(bundle_, nv, rows, cols);
+        const auto layout = model::nvfp4_layout(rows, cols, src.factors.act_scale,
+                                                allow_swizzle && allow_nvfp4_lt_, repack_to_fp8);
+        const auto dst = layout.planes.bind(heap_);
+        if (layout.format == weights::DenseFormat::fp8) {
             cuda::DeviceBuffer temp_raw;
-            const weights::Dense src = stage_nvfp4_dense(*tp, *ts, rows, cols, scales.global_scale,
-                                                         s8tc_stage_, temp_raw);
-            void* fp8_w = heap_.alloc(elems, 256);
-            void* fp8_sc = heap_.alloc(static_cast<std::size_t>(rows) * sizeof(float), 256);
-            kernels::dense::dequant_fp8_rows(src, fp8_w, static_cast<float*>(fp8_sc), stream_);
+            const auto staged = stage_nvfp4_dense(src.packed, src.scales, rows, cols,
+                                                   src.factors.global_scale, s8tc_stage_, temp_raw);
+            kernels::dense::dequant_fp8_rows(staged, dst.data, static_cast<float*>(dst.scales),
+                                             stream_);
             if (temp_raw) cuda::sync_setup(stream_);
-            return weights::Dense{fp8_w, fp8_sc, nullptr, nullptr, rows, cols, 0,
-                                  weights::DenseFormat::fp8};
+            return {dst.data, dst.scales, nullptr, nullptr, rows, cols, 0, layout.format};
         }
-        weights::Dense out{};
-        out.data = raw_upload(*tp);
-        out.scales = raw_upload(*ts);
-        out.rows = rows;
-        out.cols = cols;
-        out.format = weights::DenseFormat::nvfp4;
-        out.global_scale = scales.global_scale;
-        out.act_scale = scales.act_scale;
-        if (allow_swizzle &&
-            model::should_swizzle_nvfp4_dense(rows, cols, out.act_scale, out.nvfp4_act_mode,
-                                              allow_nvfp4_lt_)) {
-            auto* swz = static_cast<uint8_t*>(
-                heap_.alloc(kernels::dense::nvfp4_swizzled_scale_bytes(rows, cols), 256));
-            out.swizzled_scales = swz;
-            pending_nvfp4_swizzle_.push_back(
-                model::Nvfp4SwizzleJob{static_cast<const uint8_t*>(out.scales), swz, rows, cols});
-        }
-        return out;
+        return src.upload(rows, cols, dst, pending_nvfp4_swizzle_,
+                          [&](const auto& t, void* d) { queue_slice(t, d); });
     }
 
     void dequant_nvfp4_to_bf16(const model::Nvfp4DenseNames& nv, int rows, int cols,
-                               std::string_view tag, void* wbf_ptr, cuda::DeviceBuffer& temp_raw) {
-        const checkpoint::TensorInfo* tp = nullptr;
-        const checkpoint::TensorInfo* ts = nullptr;
-        const model::Nvfp4DenseScales scales = validate_nvfp4_tensors(nv, rows, cols, tag, tp, ts);
-        const weights::Dense src = stage_nvfp4_dense(*tp, *ts, rows, cols, scales.global_scale,
-                                                     lora_raw_stage_, temp_raw);
-        kernels::dense::dequant_rows(src, wbf_ptr, stream_);
+                               void* wbf_ptr, cuda::DeviceBuffer& temp_raw) {
+        const auto src = model::read_nvfp4_dense_source(bundle_, nv, rows, cols);
+        const auto staged = stage_nvfp4_dense(src.packed, src.scales, rows, cols,
+                                               src.factors.global_scale, lora_raw_stage_, temp_raw);
+        kernels::dense::dequant_rows(staged, wbf_ptr, stream_);
     }
 
     void dequant_fp8_to_bf16(const checkpoint::TensorInfo& tw, int rows, int cols,
@@ -1304,7 +1116,7 @@ class WeightLoader {
         if (const auto nv = !is_gguf_ ? model::detect_nvfp4_dense(bundle_, stem_sv)
                                       : std::optional<model::Nvfp4DenseNames>{};
             nv.has_value()) {
-            dequant_nvfp4_to_bf16(*nv, rows, cols, name, wbf_ptr, temp_raw);
+            dequant_nvfp4_to_bf16(*nv, rows, cols, wbf_ptr, temp_raw);
         } else {
             const checkpoint::TensorInfo& t = bundle_.require(name);
             const std::string stem(stem_sv);
@@ -2319,22 +2131,12 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
                                                          {ap + "k_proj.weight", kv_rows},
                                                          {ap + "v_proj.weight", kv_rows}},
                                                         hidden);
-                } else if (ld.can_stack_fp8_block({{ap + "q_proj.weight", q_rows},
-                                                   {ap + "k_proj.weight", kv_rows},
-                                                   {ap + "v_proj.weight", kv_rows}},
-                                                  hidden)) {
-                    lw.attn.qkv = ld.load_stacked_fp8_block({{ap + "q_proj.weight", q_rows},
+                } else if (const auto qkv = ld.try_load_fp8({{ap + "q_proj.weight", q_rows},
                                                              {ap + "k_proj.weight", kv_rows},
                                                              {ap + "v_proj.weight", kv_rows}},
                                                             hidden);
-                } else if (ld.can_stack_fp8({{ap + "q_proj.weight", q_rows},
-                                             {ap + "k_proj.weight", kv_rows},
-                                             {ap + "v_proj.weight", kv_rows}},
-                                            hidden)) {
-                    lw.attn.qkv = ld.load_stacked_fp8({{ap + "q_proj.weight", q_rows},
-                                                       {ap + "k_proj.weight", kv_rows},
-                                                       {ap + "v_proj.weight", kv_rows}},
-                                                      hidden);
+                           qkv.data) {
+                    lw.attn.qkv = qkv;
                 } else {
                     lw.attn.q = ld.dense(ap + "q_proj.weight", q_rows, hidden);
                     lw.attn.k = ld.dense(ap + "k_proj.weight", kv_rows, hidden);
@@ -2411,19 +2213,12 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
                     lw.gdn.qkv_z = ld.load_stacked_float({{lp + "in_proj_qkv.weight", gdn_qkv_dim},
                                                           {lp + "in_proj_z.weight", gdn_val_dim}},
                                                          hidden);
-                } else if (ld.can_stack_fp8_block({{lp + "in_proj_qkv.weight", gdn_qkv_dim},
-                                                   {lp + "in_proj_z.weight", gdn_val_dim}},
-                                                  hidden)) {
-                    lw.gdn.qkv_z = ld.load_stacked_fp8_block(
-                        {{lp + "in_proj_qkv.weight", gdn_qkv_dim},
-                         {lp + "in_proj_z.weight", gdn_val_dim}},
-                        hidden);
-                } else if (ld.can_stack_fp8({{lp + "in_proj_qkv.weight", gdn_qkv_dim},
-                                             {lp + "in_proj_z.weight", gdn_val_dim}},
-                                            hidden)) {
-                    lw.gdn.qkv_z = ld.load_stacked_fp8({{lp + "in_proj_qkv.weight", gdn_qkv_dim},
-                                                        {lp + "in_proj_z.weight", gdn_val_dim}},
-                                                       hidden);
+                } else if (const auto fused = ld.try_load_fp8(
+                               {{lp + "in_proj_qkv.weight", gdn_qkv_dim},
+                                {lp + "in_proj_z.weight", gdn_val_dim}},
+                               hidden);
+                           fused.data) {
+                    lw.gdn.qkv_z = fused;
                 } else {
                     lw.gdn.qkv = ld.dense(lp + "in_proj_qkv.weight", gdn_qkv_dim, hidden);
                     lw.gdn.z = ld.dense(lp + "in_proj_z.weight", gdn_val_dim, hidden);
@@ -2657,14 +2452,12 @@ std::unique_ptr<MtpWeights> load_mtp_weights(const RuntimeConfig& cfg, const Mod
                                                  {ap + "k_proj.weight", kv_rows},
                                                  {ap + "v_proj.weight", kv_rows}},
                                                 hidden);
-        } else if (ld.can_stack_fp8_block({{ap + "q_proj.weight", q_rows},
-                                           {ap + "k_proj.weight", kv_rows},
-                                           {ap + "v_proj.weight", kv_rows}},
-                                          hidden)) {
-            lw.attn.qkv = ld.load_stacked_fp8_block({{ap + "q_proj.weight", q_rows},
+        } else if (const auto qkv = ld.try_load_fp8({{ap + "q_proj.weight", q_rows},
                                                      {ap + "k_proj.weight", kv_rows},
                                                      {ap + "v_proj.weight", kv_rows}},
-                                                    hidden);
+                                                    hidden, std::nullopt, true);
+                   qkv.data) {
+            lw.attn.qkv = qkv;
         } else {
             lw.attn.q = ld.dense(ap + "q_proj.weight", q_rows, hidden);
             lw.attn.k = ld.dense(ap + "k_proj.weight", kv_rows, hidden);

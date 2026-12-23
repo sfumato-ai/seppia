@@ -536,6 +536,7 @@ draft::Kind drafter_for_path(const std::filesystem::path& path) {
 
 gpu::ModelFootprint probe_deepseek_footprint(const FootprintProbeInput& in) {
     FootprintProbeInput eff = in;
+    eff.use_pruned_unembed = false;
     if (eff.config.hidden == 0) eff.config = default_config();
     const ModelConfig& cfg = eff.config;
     auto select = [](DenseTensor& tensor, const FootprintProbeInput&, const checkpoint::Bundle&) {

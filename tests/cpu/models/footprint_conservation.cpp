@@ -1076,7 +1076,8 @@ void test_dense_boundaries() {
 
     test::TempDir tmp("stacked_layout");
     FootprintProbeInput in{};
-    in.model_path = tmp.child("stacked.safetensors");
+    in.model_path = tmp.child("checkpoint/stacked.safetensors");
+    fs::create_directories(in.model_path.parent_path());
     in.profile.precision.dense = F::mxfp8;
     in.has_drafter = true;
     in.profile.drafter = draft::Kind::suffix;
@@ -1130,6 +1131,315 @@ void test_dense_boundaries() {
         SEPPIA_TEST_EQ(fp.lm_head_bytes, expected_aligned(200064u * 2u));
         SEPPIA_TEST_EQ(fp.drafter.unembed.rows, 200064);
     }
+}
+
+struct PrunedOracle {
+    std::size_t index;
+    std::size_t scratch;
+    std::size_t total() const { return index + scratch; }
+};
+
+PrunedOracle pruned_oracle(std::size_t rows, std::size_t cols) {
+    // Two bitplanes have padded rows, two are compact. Metadata has five aligned arrays.
+    const auto padded = (rows + 15) / 16 * 16;
+    const auto index = expected_aligned(padded * cols / 4) + 2 * expected_aligned(rows * cols / 8) +
+                       expected_aligned(16 * rows) + expected_aligned(8 * rows) +
+                       3 * expected_aligned(4 * rows) + 12 * cols;
+    // Fixed header and two top-64 buffers for eight rows across 512 CTAs.
+    const auto scratch = expected_aligned(804032) + 2 * 8 * 512 * 64 * 4 +
+                         expected_aligned(32 * rows) + 2 * expected_aligned(12 * rows);
+    return {index, scratch};
+}
+
+void test_pruned_layout() {
+    namespace pruned = kernels::head::pruned;
+    using F = weights::DenseFormat;
+    using L = weights::DenseLayout;
+    for (const int width : {256, 511, 512, 513, 768, 2304, 8192, 8448}) {
+        for (const int rows : {0, 1, 15, 16, 17, 63, 64, 65, 200058, 200064, 201024}) {
+            for (const int vocab : {0, 16, 65, 200058, 210000}) {
+                for (const auto fmt : {F::fp8, F::fp8_block, F::nvfp4, F::q6_k, F::exl3}) {
+                    for (const auto layout : {L::row_major, L::s8tc_16x32}) {
+                        const weights::Dense head{.rows = rows, .cols = width, .format = fmt,
+                                                  .layout = layout};
+                        const auto alloc = pruned::allocation(head, vocab);
+                        const bool eligible = width >= 512 && width <= 8192 && width % 256 == 0 &&
+                            (fmt == F::q6_k ||
+                             ((fmt == F::fp8 || fmt == F::nvfp4) && layout == L::row_major));
+                        const int count = eligible ? std::min(vocab, rows) : 0;
+                        const auto expected = count ? pruned_oracle(count, width) : PrunedOracle{};
+                        SEPPIA_TEST_EQ(alloc.rows, count);
+                        SEPPIA_TEST_EQ(alloc.index_bytes, expected.index);
+                        SEPPIA_TEST_EQ(alloc.workspace_bytes, expected.scratch);
+                        SEPPIA_TEST_EQ(pruned::reserve_bytes(head, vocab), expected.total());
+                    }
+                }
+            }
+        }
+    }
+
+    const auto* deepseek = find_family(ArchFamily::deepseek);
+    FootprintProbeInput ds{};
+    ds.config = deepseek->default_config();
+    ds.use_pruned_unembed = true;
+    SEPPIA_TEST_EQ(deepseek->probe_footprint(ds).pruned_unembed_bytes, 0u);
+
+    test::TempDir tmp("pruned_ple_host");
+    const auto* family = find_family(ArchFamily::qwen4);
+    FootprintProbeInput in{};
+    in.config = family->default_config();
+    in.model_path = tmp.child("checkpoint/head.gguf");
+    fs::create_directories(in.model_path.parent_path());
+    in.has_drafter = true;
+    in.profile.drafter = draft::Kind::suffix;
+    in.config.vocab_size = 63;
+    const auto width = static_cast<std::size_t>(in.config.hidden);
+    const auto dev = test_fixtures::make_device(0, 24, 24064, 8, 6, 82, 936);
+    in.facts = dev.facts;
+    in.profile.precision.kv = kv::Format::seal3;
+    auto req = fixed_request(kv::Format::seal3);
+    const auto host = test_fixtures::make_host();
+    for (const bool ple : {false, true}) {
+        test::GgufWriter w;
+        w.header(ple ? 3 : 2, 1);
+        w.kv_str("general.architecture", "qwen4");
+        w.add_tensor("token_embd.weight", std::array<uint64_t, 2>{width, 64}, 30,
+                     std::vector<std::byte>(width * 64 * 2));
+        w.add_tensor("output.weight", std::array<uint64_t, 2>{width, 64}, 14,
+                     std::vector<std::byte>(width / 256 * 64 * 210));
+        if (ple) {
+            w.add_tensor("per_layer_token_embd.weight", std::array<uint64_t, 2>{128, 16}, 30,
+                         std::vector<std::byte>(4096));
+        }
+        w.emit_tensors();
+        w.write_to(in.model_path);
+        for (const bool enabled : {false, true}) {
+            in.use_pruned_unembed = enabled;
+            const auto fp = family->probe_footprint(in);
+            SEPPIA_TEST_EQ(fp.drafter.unembed.format, F::q6_k);
+            SEPPIA_TEST_EQ(fp.drafter.unembed.layout, L::s8tc_16x32);
+            SEPPIA_TEST_EQ(fp.aux_mmap_bytes, ple ? 4096u : 0u);
+            const auto pruned_bytes = enabled ? pruned_oracle(63, width).total() : 0u;
+            SEPPIA_TEST_EQ(fp.pruned_unembed_bytes, pruned_bytes);
+            for (const bool host_embed : {false, true}) {
+                req.is_embed_host = host_embed;
+                const auto plan = gpu::plan_memory(std::span{&dev, 1u}, host, fp, req);
+                require_feasible(plan);
+                SEPPIA_TEST_EQ(plan.is_embed_host, host_embed);
+                SEPPIA_TEST_EQ(plan.ple_host_ram_bytes, fp.aux_mmap_bytes);
+                SEPPIA_TEST_EQ(plan.cards.front().static_weights_bytes,
+                               fp.lm_head_bytes + (host_embed ? 0u : fp.embed_bytes) + pruned_bytes);
+            }
+        }
+    }
+}
+
+void test_fp8_storage() {
+    using F = weights::DenseFormat;
+    test::TempDir tmp("fp8_storage");
+    const auto* family = find_family(ArchFamily::qwen35);
+    FootprintProbeInput in{};
+    in.config = family->default_config();
+    in.model_path = tmp.child("checkpoint/scaled.safetensors");
+    fs::create_directories(in.model_path.parent_path());
+    in.has_drafter = true;
+    in.profile.drafter = draft::Kind::suffix;
+    in.use_pruned_unembed = true;
+    const auto cards = matrix_devices();
+    const std::vector<std::byte> data(1152u * 1024u);
+    std::size_t cases = 0;
+    for (const auto& [rows, cols] : std::array<std::pair<int, int>, 10>{
+             {{16, 16}, {31, 32}, {32, 48}, {63, 128}, {64, 256}, {65, 288},
+              {127, 256}, {128, 128}, {129, 512}, {256, 256}}}) {
+        for (const auto storage : {Storage::bf16, Storage::f16, Storage::f32}) {
+            for (const auto mode : {0, 1, 2}) {
+                const bool block = mode == 2;
+                const auto source = block ? F::fp8_block : F::fp8;
+                std::vector<safetensors::WriteTensor> tensors;
+                const auto add = [&](std::string stem, bool blocks) {
+                    const auto n = static_cast<std::size_t>(rows) * cols;
+                    const int scale_rows = blocks ? (rows + 127) / 128 : (mode ? rows : 1);
+                    const int scale_cols = blocks ? (cols + 127) / 128 : 1;
+                    const auto bytes = (storage == Storage::f32 ? 4u : 2u) * scale_rows * scale_cols;
+                    tensors.push_back({stem + ".weight", Storage::fp8_e4m3, {rows, cols},
+                                       std::span(data).first(n)});
+                    tensors.push_back({stem + (blocks ? ".weight_scale_inv" : ".weight_scale"),
+                                       storage, {scale_rows, scale_cols}, std::span(data).first(bytes)});
+                };
+                for (const auto part : {"q_proj", "k_proj", "v_proj"}) {
+                    add("model.layers.0.self_attn." + std::string(part), block);
+                }
+                add("model.layers.0.linear_attn.in_proj_qkv", block);
+                add("model.layers.0.linear_attn.in_proj_z", block);
+                add("model.layers.1.linear_attn.in_proj_qkv", false);
+                add("model.layers.1.linear_attn.in_proj_z", true);
+                add("lm_head", block);
+                safetensors::write_file(in.model_path, tensors);
+                for (const int gpu : {0, 6, 7}) {
+                    in.facts = cards[gpu].facts;
+                    for (const auto target : {F::bf16, F::fp8, F::mxfp8}) {
+                        in.profile.precision.dense = target;
+                        const auto fp = family->probe_footprint(in);
+                        const auto expected = [&](int parts, bool blocks, bool body) {
+                            const std::size_t r = static_cast<std::size_t>(parts) * rows;
+                            if (body && gpu == 7 && target == F::mxfp8 && r >= 32 && cols % 32 == 0) {
+                                return stacked_oracle(F::mxfp8, r, cols);
+                            }
+                            const auto scales = blocks ? ((r + 127) / 128) * ((cols + 127) / 128) : r;
+                            return PlaneOracle{r * cols, scales * 4};
+                        };
+                        const bool fuse = !block || (rows % 128 == 0 && cols % 128 == 0);
+                        const auto single = expected(1, block, true);
+                        const auto head = expected(1, block, false);
+                        const auto grouped = fuse ? expected(3, block, true).bytes() +
+                                                      expected(2, block, true).bytes()
+                                                  : 5 * single.bytes();
+                        const auto mixed = expected(1, false, true).bytes() +
+                                           expected(1, true, true).bytes();
+                        SEPPIA_TEST_EQ(fp.static_dense_bytes, grouped + mixed);
+                        SEPPIA_TEST_EQ(fp.lm_head_bytes, head.bytes());
+                        SEPPIA_TEST_EQ(fp.drafter.unembed.format, source);
+                        SEPPIA_TEST_EQ(fp.drafter.unembed.rows, rows);
+                        SEPPIA_TEST_EQ(fp.drafter.unembed.cols, cols);
+                        const bool eligible = cols == 512 && !block;
+                        SEPPIA_TEST_EQ(fp.pruned_unembed_bytes,
+                                       eligible ? pruned_oracle(rows, cols).total() : 0u);
+                        const auto requested = gpu == 7 ? target : F::bf16;
+                        check_dense_allocations(model::fp8_layout(source, requested, rows, cols).planes,
+                                                single);
+                        ++cases;
+                    }
+                }
+            }
+        }
+    }
+    SEPPIA_TEST_EQ(cases, 810u);
+
+    // Crossing 64 block scales changes the aligned FP32 allocation even for BF16 metadata.
+    in.profile.precision.dense = F::bf16;
+    std::vector<safetensors::WriteTensor> tensors{
+        {"model.layers.0.self_attn.o_proj.weight", Storage::fp8_e4m3, {1152, 1024}, data},
+        {"model.layers.0.self_attn.o_proj.weight_scale_inv", Storage::bf16, {9, 8},
+         std::span(data).first(144)}};
+    safetensors::write_file(in.model_path, tensors);
+    SEPPIA_TEST_EQ(family->probe_footprint(in).static_dense_bytes, data.size() + 512u);
+    tensors.back().shape = {71};
+    tensors.back().data = std::span(data).first(142);
+    for (const auto suffix : {"weight_scale_inv", "weight_scale"}) {
+        tensors.back().name = "model.layers.0.self_attn.o_proj." + std::string(suffix);
+        safetensors::write_file(in.model_path, tensors);
+        SEPPIA_TEST_THROWS(family->probe_footprint(in), std::runtime_error);
+    }
+}
+
+void check_nvfp4_upload(const fs::path& path, int rows, int cols, bool ct, float activation) {
+    checkpoint::Bundle bundle(path);
+    const auto names = model::detect_nvfp4_dense(bundle, "model.layers.0.self_attn.o_proj");
+    SEPPIA_TEST_CHECK(names.has_value());
+    const auto src = model::read_nvfp4_dense_source(bundle, *names, rows, cols);
+    const auto layout = model::nvfp4_layout(rows, cols, src.factors.act_scale, true);
+    alignas(256) static std::array<std::byte, 65536> backing{};
+    auto heap = Bump::over(backing.data(), backing.size());
+    const auto dst = layout.planes.bind(heap);
+    std::vector<model::Nvfp4SwizzleJob> jobs;
+    std::size_t offset = 0;
+    int calls = 0;
+    const auto dense = src.upload(rows, cols, dst, jobs, [&](const auto& t, void* target) {
+        SEPPIA_TEST_EQ(t.name, calls++ == 0 ? names->weight : names->weight_scale);
+        SEPPIA_TEST_EQ(target, backing.data() + offset);
+        offset += expected_aligned(t.bytes);
+    });
+    SEPPIA_TEST_EQ(calls, 2);
+    SEPPIA_TEST_EQ(dense.format, weights::DenseFormat::nvfp4);
+    SEPPIA_TEST_EQ(dense.global_scale, ct ? 0.5f : 2.0f);
+    SEPPIA_TEST_EQ(dense.act_scale, activation <= 0 ? 0.0f : (ct ? 2.0f : 0.5f));
+    SEPPIA_TEST_EQ(dense.data, dst.data);
+    SEPPIA_TEST_EQ(dense.scales, dst.scales);
+    const bool swizzle = activation > 0 && rows % 16 == 0 && cols % 32 == 0;
+    SEPPIA_TEST_EQ(jobs.size(), swizzle ? 1u : 0u);
+    SEPPIA_TEST_EQ(dense.swizzled_scales, swizzle ? backing.data() + offset : nullptr);
+    if (swizzle) {
+        SEPPIA_TEST_EQ(jobs.front().src_scales, dense.scales);
+        SEPPIA_TEST_EQ(jobs.front().dst_swizzled, dense.swizzled_scales);
+        SEPPIA_TEST_EQ(jobs.front().rows, rows);
+        SEPPIA_TEST_EQ(jobs.front().cols, cols);
+    }
+    SEPPIA_TEST_EQ(heap.used_bytes(), offset + layout.planes.swizzled_bytes);
+}
+
+void test_nvfp4_storage() {
+    using F = weights::DenseFormat;
+    test::TempDir tmp("nvfp4_storage");
+    FootprintProbeInput in{};
+    in.model_path = tmp.child("checkpoint/packed.safetensors");
+    fs::create_directories(in.model_path.parent_path());
+    in.has_drafter = true;
+    in.profile.drafter = draft::Kind::suffix;
+    in.use_pruned_unembed = true;
+    in.profile.precision.dense = F::mxfp8;
+    const auto cards = matrix_devices();
+    const float global = 2.0f;
+    const auto weight_scale = std::as_bytes(std::span{&global, 1u});
+    std::size_t cases = 0;
+    for (const auto& [rows, cols] : std::array<std::pair<int, int>, 10>{
+             {{16, 16}, {16, 32}, {31, 32}, {32, 48}, {32, 64}, {63, 96}, {64, 96},
+              {127, 128}, {128, 512}, {144, 288}}}) {
+        const auto n = static_cast<std::size_t>(rows) * cols;
+        const std::vector<std::byte> codes(n / 2);
+        const std::vector<std::byte> scales(n / 16);
+        const PlaneOracle raw{n / 2, n / 16};
+        for (const bool ct : {false, true}) {
+            for (const float activation : {-1.0f, 0.0f, 0.5f}) {
+                std::vector<safetensors::WriteTensor> tensors;
+                for (const std::string stem : {"model.layers.0.self_attn.o_proj",
+                                               "model.layers.0.mlp.shared_expert.gate_proj",
+                                               "lm_head", "model.embed_tokens"}) {
+                    tensors.push_back({stem + (ct ? ".weight_packed" : ".weight"), Storage::u8,
+                                       {rows, cols / 2}, codes});
+                    tensors.push_back({stem + ".weight_scale", Storage::fp8_e4m3,
+                                       {rows, cols / 16}, scales});
+                    tensors.push_back({stem + (ct ? ".weight_global_scale" : ".weight_scale_2"),
+                                       Storage::f32, {}, weight_scale});
+                    if (activation >= 0.0f) {
+                        tensors.push_back({stem + (ct ? ".input_global_scale" : ".input_scale"),
+                                           Storage::f32, {1}, std::as_bytes(std::span{&activation, 1u})});
+                    }
+                }
+                safetensors::write_file(in.model_path, tensors);
+                check_nvfp4_upload(in.model_path, rows, cols, ct, activation);
+                for (const auto id : {ArchFamily::qwen4, ArchFamily::qwen35}) {
+                    const auto* family = find_family(id);
+                    in.config = family->default_config();
+                    for (const int gpu : {0, 6, 7}) {
+                        in.facts = cards[gpu].facts;
+                        const bool repack = id == ArchFamily::qwen35 && gpu == 6 && rows >= 32;
+                        const PlaneOracle shared = repack ? PlaneOracle{n, 4u * rows} : raw;
+                        for (const bool ready : {false, true}) {
+                            in.supports_nvfp4_gemm = ready;
+                            const auto fp = family->probe_footprint(in);
+                            PlaneOracle linear = raw;
+                            if (gpu == 7 && ready && activation > 0 && rows % 16 == 0 && cols % 32 == 0) {
+                                linear.swizzled = 512u * ((rows + 127) / 128) * ((cols + 63) / 64);
+                            }
+                            SEPPIA_TEST_EQ(fp.static_dense_bytes, shared.bytes() + linear.bytes());
+                            SEPPIA_TEST_EQ(fp.embed_bytes, raw.bytes());
+                            SEPPIA_TEST_EQ(fp.lm_head_bytes, raw.bytes());
+                            SEPPIA_TEST_EQ(fp.drafter.unembed.format, F::nvfp4);
+                            SEPPIA_TEST_EQ(fp.drafter.unembed.rows, rows);
+                            SEPPIA_TEST_EQ(fp.drafter.unembed.cols, cols);
+                            SEPPIA_TEST_EQ(fp.pruned_unembed_bytes,
+                                           cols == 512 ? pruned_oracle(rows, cols).total() : 0u);
+                            const auto layout = model::nvfp4_layout(rows, cols, activation,
+                                                                    gpu == 7 && ready);
+                            check_dense_allocations(layout.planes, linear);
+                            ++cases;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    SEPPIA_TEST_EQ(cases, 720u);
 }
 
 void test_exl3_head() {
@@ -1211,6 +1521,9 @@ int main() {
         test_moe_placement_edges();
         test_tied_and_scale_storage();
         test_dense_boundaries();
+        test_pruned_layout();
+        test_fp8_storage();
+        test_nvfp4_storage();
         test_exl3_head();
         test_tensor_conservation_zero_silent_drops();
     });

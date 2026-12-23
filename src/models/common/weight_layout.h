@@ -124,6 +124,54 @@ inline DensePlanes stacked_float_planes(weights::DenseFormat fmt, int rows, int 
     return {matrix_elements(rows, cols) * sizeof(uint16_t)};
 }
 
+struct ScaledDenseLayout {
+    weights::DenseFormat format;
+    DensePlanes planes;
+};
+
+inline std::size_t fp8_scale_count(weights::DenseFormat src, int rows, int cols) {
+    if (src == weights::DenseFormat::fp8) return static_cast<std::size_t>(rows);
+    SEPPIA_CHECK(src == weights::DenseFormat::fp8_block, "expected row or block FP8");
+    return ((static_cast<std::size_t>(rows) + 127) / 128) *
+           ((static_cast<std::size_t>(cols) + 127) / 128);
+}
+
+inline ScaledDenseLayout fp8_layout(weights::DenseFormat src, weights::DenseFormat target,
+                                     int rows, int cols) {
+    if (target == weights::DenseFormat::mxfp8 && can_quantize_mxfp8_rows(rows, cols)) {
+        return {target, stacked_float_planes(target, rows, cols)};
+    }
+    return {src, {matrix_elements(rows, cols), fp8_scale_count(src, rows, cols) * sizeof(float)}};
+}
+
+struct Fp8DenseSource {
+    weights::DenseFormat format;
+    const checkpoint::TensorInfo& scales;
+
+    bool stackable(int rows, int cols) const noexcept {
+        return format == weights::DenseFormat::fp8 || (rows % 128 == 0 && cols % 128 == 0);
+    }
+};
+
+inline std::optional<Fp8DenseSource> detect_fp8_dense(const checkpoint::Bundle& bundle,
+                                                      const checkpoint::TensorInfo& weight,
+                                                      int rows, int cols) {
+    using F = weights::DenseFormat;
+    if (weight.storage != weights::Storage::fp8_e4m3) return std::nullopt;
+    const auto* scale = bundle.find(weight.name + "_scale_inv");
+    const auto fmt = scale ? F::fp8_block : F::fp8;
+    if (!scale) scale = bundle.find(weight.name + "_scale");
+    if (!scale) return std::nullopt;
+    SEPPIA_CHECK(weight.bytes == matrix_elements(rows, cols),
+                 "FP8 dense size mismatch for " + weight.name);
+    const auto n = fp8_scale_count(fmt, rows, cols);
+    SEPPIA_CHECK(weights::is_float_storage(scale->storage) &&
+                     (scale->bytes == weights::storage_bytes(scale->storage, n) ||
+                      (fmt == F::fp8 && scale->bytes == weights::storage_bytes(scale->storage, 1))),
+                 "FP8 scale size mismatch for " + weight.name);
+    return Fp8DenseSource{fmt, *scale};
+}
+
 constexpr std::optional<weights::DenseFormat> storage_to_dense(weights::Storage s) noexcept {
     switch (s) {
         case weights::Storage::bf16: return weights::DenseFormat::bf16;
@@ -361,6 +409,53 @@ inline Nvfp4DenseScales read_nvfp4_dense_scales(const checkpoint::Bundle& bundle
                      names.weight_global_scale);
     out.act_scale = read_nvfp4_input_scale(bundle, names.input_scale, names.invert_global);
     return out;
+}
+
+inline ScaledDenseLayout nvfp4_layout(int rows, int cols, float act_scale, bool allow_swizzle,
+                                      bool repack_to_fp8 = false) {
+    if (repack_to_fp8 && rows >= 32 && cols % 16 == 0) {
+        return {weights::DenseFormat::fp8, row_quant_planes(rows, cols)};
+    }
+    auto planes = nvfp4_planes(rows, cols);
+    if (should_swizzle_nvfp4_dense(rows, cols, act_scale, weights::Nvfp4ActMode::auto_pick,
+                                    allow_swizzle)) {
+        planes.swizzled_bytes = kernels::dense::nvfp4_swizzled_scale_bytes(rows, cols);
+    }
+    return {weights::DenseFormat::nvfp4, planes};
+}
+
+struct Nvfp4DenseSource {
+    const checkpoint::TensorInfo& packed;
+    const checkpoint::TensorInfo& scales;
+    Nvfp4DenseScales factors;
+
+    template <class Queue>
+    weights::Dense upload(int rows, int cols, DensePlanes::Buffers dst,
+                          std::vector<Nvfp4SwizzleJob>& pending, Queue&& queue) const {
+        queue(packed, dst.data);
+        queue(scales, dst.scales);
+        weights::Dense out{dst.data, dst.scales, nullptr, nullptr, rows, cols, 0,
+                           weights::DenseFormat::nvfp4};
+        out.global_scale = factors.global_scale;
+        out.act_scale = factors.act_scale;
+        if (dst.swizzled) {
+            out.swizzled_scales = dst.swizzled;
+            pending.push_back({static_cast<const uint8_t*>(dst.scales),
+                               static_cast<uint8_t*>(dst.swizzled), rows, cols});
+        }
+        return out;
+    }
+};
+
+inline Nvfp4DenseSource read_nvfp4_dense_source(const checkpoint::Bundle& bundle,
+                                                 const Nvfp4DenseNames& names,
+                                                 int rows, int cols) {
+    const auto& packed = bundle.require(names.weight);
+    const auto& scales = bundle.require(names.weight_scale);
+    const auto planes = nvfp4_planes(rows, cols);
+    SEPPIA_CHECK(packed.bytes == planes.data_bytes && scales.bytes == planes.scale_bytes,
+                 "NVFP4 dense size mismatch for " + names.weight);
+    return {packed, scales, read_nvfp4_dense_scales(bundle, names)};
 }
 
 inline std::vector<uint64_t> gguf_u64_array(const gguf::File& file, std::string_view key) {

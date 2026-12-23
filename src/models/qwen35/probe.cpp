@@ -145,7 +145,7 @@ gpu::ModelFootprint probe_footprint(const FootprintProbeInput& in) {
     const ModelConfig& cfg = eff.config;
     auto select = [](DenseTensor& tensor, const FootprintProbeInput& input,
                      const checkpoint::Bundle& bundle) {
-        return stacked_projection_layout(tensor, input, bundle);
+        return stacked_projection_layout(tensor, input, bundle, ScaledProjection::nvfp4_and_fp8);
     };
     gpu::ModelFootprint fp = probe_standard_footprint(eff, k_qwen35_schema, nullptr, select);
     const int eff_prefill_chunk =

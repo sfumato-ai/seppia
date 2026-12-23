@@ -8,6 +8,7 @@
 #include "core/math.h"
 #include "core/os.h"
 #include "core/perf.h"
+#include "core/safetensors.h"
 #include "engine/options.h"
 #include "gguf_writer.h"
 #include "inkling2_chat_fixture.h"
@@ -27,6 +28,7 @@
 #include <functional>
 #include <limits>
 #include <optional>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -2578,6 +2580,37 @@ void write_drafter_config(const std::filesystem::path& dir, const ModelConfig& m
     test::write_text_file(dir / "config.json", config.dump());
 }
 
+void test_nvfp4_snapshot() {
+    using weights::Storage;
+    test::TempDir tmp("seppia_nvfp4_snapshot");
+    Options opts{};
+    opts.model_path = tmp.child("checkpoint/scaled.safetensors");
+    std::filesystem::create_directories(opts.model_path.parent_path());
+    opts.overrides.ctx = parse_ctx_limit("1024");
+    const std::string stem = "model.layers.0.self_attn.o_proj.";
+    const std::vector<std::byte> codes(128u * 96u / 2u);
+    const std::vector<std::byte> scales(128u * 96u / 16u);
+    const float one = 1.0f;
+    const auto scalar = std::as_bytes(std::span{&one, 1u});
+    const std::vector<safetensors::WriteTensor> tensors{
+        {stem + "weight", Storage::u8, {128, 48}, codes},
+        {stem + "weight_scale", Storage::fp8_e4m3, {128, 6}, scales},
+        {stem + "weight_scale_2", Storage::f32, {}, scalar},
+        {stem + "input_scale", Storage::f32, {}, scalar}};
+    safetensors::write_file(opts.model_path, tensors);
+    PlanHardware hw{{test_fixtures::make_gpu_by_vram(96)}, test_fixtures::make_host()};
+    for (const auto id : {models::ArchFamily::qwen4, models::ArchFamily::qwen35}) {
+        const auto* family = models::find_family(id);
+        const models::DetectedModel detected{.family = id, .config = family->default_config()};
+        for (const bool ready : {false, true}) {
+            hw.devices.front().supports_nvfp4_gemm = ready;
+            const auto planned = plan_model_memory(opts, detected, hw, false);
+            SEPPIA_TEST_EQ(planned.footprint.static_dense_bytes,
+                           codes.size() + scales.size() + (ready ? 1024u : 0u));
+        }
+    }
+}
+
 void test_planned_drafter_runtime_contract() {
     test::TempDir tmp("seppia_planned_dflash");
     const auto dir = tmp.child("config.json").parent_path();
@@ -3021,6 +3054,7 @@ int main() {
         test_sidecar_mtp_auto_discovery_and_off_reasons();
         test_cli_mutual_exclusion_help_parity();
         test_dense_native_policy_resolution();
+        test_nvfp4_snapshot();
         test_planned_drafter_runtime_contract();
         test_embedded_drafter_discovery();
         test_drafter_candidate_boundaries();

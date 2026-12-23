@@ -50,6 +50,7 @@ struct DeviceSnapshot {
     bool is_unified_memory = false;
     bool supports_p2p_to_primary = false;
     bool is_blas_prewarmed = false;
+    bool supports_nvfp4_gemm = false;
     std::size_t vmm_granularity_bytes = 0;
 };
 

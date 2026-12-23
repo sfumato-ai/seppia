@@ -1359,10 +1359,10 @@ void test_footprint_nvfp4_and_alphabetical_ordering() {
         const std::size_t expect_layer =
             math::align_up(2u * exp_raw.size() + 2u * 4u * sizeof(float), std::size_t{256});
         SEPPIA_TEST_EQ(fp.moe_layers[0].expert_slab_bytes, math::ceil_div(expect_layer, 4u));
+        const weights::Dense head{.rows = cfg.vocab_size, .cols = cfg.hidden,
+                                  .format = weights::DenseFormat::nvfp4};
         SEPPIA_TEST_EQ(fp.pruned_unembed_bytes,
-                       models::estimate_pruned_unembed_bytes(cfg.vocab_size, cfg.hidden,
-                                                             weights::Storage::nvfp4_ggml,
-                                                             profile.precision.dense, true));
+                       kernels::head::pruned::reserve_bytes(head, cfg.vocab_size));
     }
 
     {
@@ -1408,10 +1408,10 @@ void test_footprint_nvfp4_and_alphabetical_ordering() {
         const std::size_t raw_layer = 4u * (exp_u8.size() + exp_sc.size() + sizeof(float));
         SEPPIA_TEST_EQ(fp.moe_layers[0].expert_slab_bytes,
                        math::ceil_div(math::align_up(raw_layer, std::size_t{256}), 4u));
+        const weights::Dense head{.rows = cfg.vocab_size, .cols = cfg.hidden,
+                                  .format = weights::DenseFormat::bf16};
         SEPPIA_TEST_EQ(fp.pruned_unembed_bytes,
-                       models::estimate_pruned_unembed_bytes(cfg.vocab_size, cfg.hidden,
-                                                             weights::Storage::bf16,
-                                                             profile.precision.dense, true));
+                       kernels::head::pruned::reserve_bytes(head, cfg.vocab_size));
     }
 
     {
