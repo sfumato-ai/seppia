@@ -443,12 +443,10 @@ __device__ __forceinline__ void decode_row_chunk32(const uint8_t* row_data, cons
 #pragma unroll
         for (int i = 0; i < 16; ++i) {
             const float ds = (i < 8) ? ds0 : ds1;
-            const uint32_t qpair = load_u16_unaligned(q + 2 * i);
-            const uint32_t hpair = load_u16_unaligned(hm + 2 * i);
             const int q0 =
-                static_cast<int>((qpair >> shift) & 3u) - ((hpair & m_bit) ? 0 : 4);
+                static_cast<int>((q[2 * i] >> shift) & 3u) - ((hm[2 * i] & m_bit) ? 0 : 4);
             const int q1 =
-                static_cast<int>((qpair >> (shift + 8)) & 3u) - (((hpair >> 8) & m_bit) ? 0 : 4);
+                static_cast<int>((q[2 * i + 1] >> shift) & 3u) - ((hm[2 * i + 1] & m_bit) ? 0 : 4);
             out_bf16x2[i] = pack_bf16x2(ds * static_cast<float>(q0), ds * static_cast<float>(q1));
         }
     } else if constexpr (k_fmt == ExpertFormat::q4_k || k_fmt == ExpertFormat::q5_k) {

@@ -1102,7 +1102,6 @@ int audit_linear_reachability_2d() {
         {P::block_gemm_120a, F::mxfp8},
         {P::block_gemm_120a, F::mxfp8_block32},
         {P::block_gemm_120a, F::fp8_block},
-        {P::block_gemm_120a, F::fp8},
 #endif
         {P::mx_mma, F::nvfp4},
         {P::mx_mma, F::mxfp8},
@@ -1139,8 +1138,8 @@ int audit_block_gemm_120a_reachability_2d() {
     using F = weights::DenseFormat;
     const DummyBuffers buf{};
     const auto profiles = make_gpu_profiles();
-    constexpr std::array<F, 5> k_fmts{
-        F::nvfp4, F::mxfp8, F::mxfp8_block32, F::fp8_block, F::fp8};
+    constexpr std::array<F, 4> k_fmts{
+        F::nvfp4, F::mxfp8, F::mxfp8_block32, F::fp8_block};
     constexpr std::array<std::pair<int, int>, 5> k_shapes{{
         {512, 2048},
         {2048, 2048},
@@ -1177,7 +1176,6 @@ int audit_block_gemm_120a_reachability_2d() {
         {P::mxfp8_tile128, F::mxfp8},
         {P::mxfp8_tile128, F::mxfp8_block32},
         {P::mxfp8_tile128, F::fp8_block},
-        {P::mxfp8_tile128, F::fp8},
     };
     return verify_reachability_2d("block_gemm_120a", hits, expected, block_gemm_120a_path_name,
                                   [](F f) { return weights::name_of(f); });

@@ -1040,20 +1040,35 @@ def run_identity_suite(
         and repeat_out.get("cached_tokens", 0) != solo[repeat_name].get("cached_tokens", 0)
     ):
         repeat2 = call(repeat_prompt)
-        if not _check_equal(f"repeat[{repeat_name}]", repeat_out, repeat2, failures):
+        det_a, det_b = repeat_out, repeat2
+        extra_to_verify: list[dict[str, Any]] = [repeat_out]
+        if repeat2.get("cached_tokens", 0) != repeat_out.get("cached_tokens", 0):
+            repeat3 = call(repeat_prompt)
+            det_a, det_b = repeat2, repeat3
+            extra_to_verify.append(repeat2)
+        if not _check_equal(f"repeat[{repeat_name}]", det_a, det_b, failures):
             checks["repeat"] = "FAIL"
         else:
-            rep_ok, rep_tie = _check_batch_equal(
-                f"repeat[{repeat_name}]",
-                solo[repeat_name],
-                repeat_out,
-                strict_batch_exact=False,
-                max_logprob_gap=max_logprob_gap,
-                fetch_solo_logprobs=lambda: fetch_solo_logprobs_for(repeat_name, repeat_prompt),
-                failures=failures,
-            )
-            if rep_tie is not None:
-                total_near_ties.append(rep_tie)
+            rep_ok = True
+            for cand in extra_to_verify:
+                if (
+                    cand["text"] == solo[repeat_name]["text"]
+                    and cand["finish_reason"] == solo[repeat_name]["finish_reason"]
+                ):
+                    continue
+                ok_c, rep_tie = _check_batch_equal(
+                    f"repeat[{repeat_name}]",
+                    solo[repeat_name],
+                    cand,
+                    strict_batch_exact=False,
+                    max_logprob_gap=max_logprob_gap,
+                    fetch_solo_logprobs=lambda: fetch_solo_logprobs_for(repeat_name, repeat_prompt),
+                    failures=failures,
+                )
+                if rep_tie is not None:
+                    total_near_ties.append(rep_tie)
+                if not ok_c:
+                    rep_ok = False
             checks["repeat"] = "PASS" if rep_ok else "FAIL"
     else:
         checks["repeat"] = (

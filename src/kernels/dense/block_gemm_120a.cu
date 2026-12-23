@@ -556,10 +556,8 @@ block_gemm_mxfp8_120a_kernel(const BlockGemmArgs g) {
     cp_async_wait<0>();
     __syncthreads();
 
-    const float* col_scales =
-        (k_fmt == DenseFormat::fp8) ? static_cast<const float*>(g.w_scales) : nullptr;
     store_dense_epilogue<k_tm, C::k_mt, k_epi>(smem, acc, m0, n0, g.m, g.n, tid, warp_m, warp_n,
-                                               lane, nullptr, col_scales, 1.0f, g.epi.act_clamp,
+                                               lane, nullptr, nullptr, 1.0f, g.epi.act_clamp,
                                                g.out_bf16);
     pdl_trigger();
 }
@@ -811,7 +809,7 @@ void launch_nvfp4_gemm_epi(int m, int n, bool use_pdl, cudaStream_t stream,
 
 bool is_block_gemm_120a_format(DenseFormat fmt) noexcept {
     return fmt == DenseFormat::mxfp8 || fmt == DenseFormat::mxfp8_block32 ||
-           fmt == DenseFormat::fp8_block || fmt == DenseFormat::fp8 || fmt == DenseFormat::nvfp4;
+           fmt == DenseFormat::fp8_block || fmt == DenseFormat::nvfp4;
 }
 
 bool nvfp4_prefers_mx_decode(int rows, int m, int sms) noexcept {
@@ -861,8 +859,6 @@ BlockGemm120aPath pick_block_gemm_120a_path(const weights::Dense& w, int m, cons
         if (supports_mxfp8_cublaslt_shape(w, m, facts)) return BlockGemm120aPath::none;
     } else if (w.format == DenseFormat::fp8_block) {
         if (m <= k_max_decode_m) return BlockGemm120aPath::none;
-    } else {
-        if (m <= k_fp8_a16_max_m || m >= 64) return BlockGemm120aPath::none;
     }
     return (m <= 32) ? BlockGemm120aPath::mxfp8_tile32 : BlockGemm120aPath::mxfp8_tile128;
 }
@@ -975,9 +971,6 @@ void block_gemm_120a(const void* x_bf16, int m, const weights::Dense& w, void* o
                     return;
                 case DenseFormat::fp8_block:
                     launch_mxfp8_gemm<DenseFormat::fp8_block>(m, w.rows, use_pdl, stream, g);
-                    return;
-                case DenseFormat::fp8:
-                    launch_mxfp8_gemm<DenseFormat::fp8>(m, w.rows, use_pdl, stream, g);
                     return;
                 default:
                     SEPPIA_UNREACHABLE();

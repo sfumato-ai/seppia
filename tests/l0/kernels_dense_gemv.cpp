@@ -2214,7 +2214,7 @@ bool test_mx_decode_and_block_formats(const GpuContext& ctx, Rng& rng) {
         weights::Dense fp8_w = dummy;
         fp8_w.format = F::fp8;
         SEPPIA_TEST_CHECK(!dense::supports_block_gemm_120a(fp8_w, 32, sm120_facts, sm120_paths));
-        SEPPIA_TEST_CHECK(dense::supports_block_gemm_120a(fp8_w, 48, sm120_facts, sm120_paths));
+        SEPPIA_TEST_CHECK(!dense::supports_block_gemm_120a(fp8_w, 48, sm120_facts, sm120_paths));
         SEPPIA_TEST_CHECK(!dense::supports_block_gemm_120a(fp8_w, 64, sm120_facts, sm120_paths));
         SEPPIA_TEST_CHECK(!dense::supports_block_gemm_120a(fp8_w, 4096, sm120_facts, sm120_paths));
         SEPPIA_TEST_CHECK(dense::supports_block_gemm_120a(dummy, 4096, sm120_facts, sm120_paths));

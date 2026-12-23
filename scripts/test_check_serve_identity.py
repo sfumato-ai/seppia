@@ -154,6 +154,8 @@ def _start_mock(mode: str = "clean") -> tuple[ThreadingHTTPServer, str, MockStat
                     "near_tie_bool_lp",
                     "near_tie_micro_0001",
                     "repeat_micro_tie",
+                    "repeat_cache_shift_tie",
+                    "repeat_cache_shift_drift",
                     "post_batch_micro_tie",
                     "logprobs_unsupported",
                     "vision_repeat_drift",
@@ -281,6 +283,23 @@ def _start_mock(mode: str = "clean") -> tuple[ThreadingHTTPServer, str, MockStat
                                 _tok_row(" tail", -0.02, [(" tail", -0.02)]),
                             ]
                         }
+                elif state.mode in ("repeat_cache_shift_tie", "repeat_cache_shift_drift"):
+                    prefix_tok = "ok "
+                    if not concurrent and call_num == 2:
+                        chosen = "beta"
+                    elif state.mode == "repeat_cache_shift_drift" and not concurrent and call_num == 4:
+                        chosen = "gamma"
+                    else:
+                        chosen = "alpha"
+                    text = f"{prefix_tok}{chosen} tail"
+                    if req.get("logprobs"):
+                        logprobs_obj = {
+                            "content": [
+                                _tok_row(prefix_tok, -0.01, [(prefix_tok, -0.01)]),
+                                _tok_row(chosen, -0.5, [("alpha", -0.5), ("beta", -0.52)]),
+                                _tok_row(" tail", -0.02, [(" tail", -0.02)]),
+                            ]
+                        }
                 elif state.mode == "post_batch_micro_tie":
                     prefix_tok = "ok "
                     chosen = "beta" if after_batch else "alpha"
@@ -340,6 +359,8 @@ def _start_mock(mode: str = "clean") -> tuple[ThreadingHTTPServer, str, MockStat
                         reuse_mode = "none"
                     elif state.mode == "kv_reuse_none_stat" and (is_single_followup or is_alt_followup):
                         reuse_mode = "none"
+                    if state.mode in ("repeat_cache_shift_tie", "repeat_cache_shift_drift") and not concurrent:
+                        cached_toks = {1: 0, 2: 160, 3: 176}.get(call_num, 176)
                     state.seen_prefixes.append(prompt)
                     state.last_reuse = reuse_mode
                 self._send_json(
@@ -1114,6 +1135,24 @@ def test_think_end_stripped_whitespace_logprob_alignment() -> None:
     assert abs(info["gap_nats"] - 0.03) < 1e-4, info
 
 
+def test_repeat_cache_shift_tie_and_drift() -> None:
+    srv, url, _ = _start_mock("repeat_cache_shift_tie")
+    try:
+        rep = csi.run_identity_suite(url, concurrency=2, run_long_prompt=False)
+        assert rep["passed"] and rep["checks"]["repeat"] == "PASS", rep
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+    srv2, url2, _ = _start_mock("repeat_cache_shift_drift")
+    try:
+        rep2 = csi.run_identity_suite(url2, concurrency=2, run_long_prompt=False)
+        assert not rep2["passed"] and rep2["checks"]["repeat"] == "FAIL", rep2
+    finally:
+        srv2.shutdown()
+        srv2.server_close()
+
+
 def main() -> int:
     test_clean_pass_and_save_compare_ref()
     test_repeat_determinism_failure()
@@ -1131,7 +1170,8 @@ def main() -> int:
     test_symmetric_bf16_zero_nat_tie_when_lp_matches_batch()
     test_tekken_think_tag_logprob_tie_alignment()
     test_think_end_stripped_whitespace_logprob_alignment()
-    print("PASS test_check_serve_identity (16/16)")
+    test_repeat_cache_shift_tie_and_drift()
+    print("PASS test_check_serve_identity (17/17)")
     return 0
 
 

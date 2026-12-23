@@ -217,22 +217,25 @@ struct CachedAlgo {
     Descs descs{};
 };
 
-struct Bf16RefKey {
+struct RefAlgoKey {
     int device = 0;
     int n = 0;
     int k = 0;
     int64_t ldw = 0;
     int64_t ldx = 0;
     int64_t ldy = 0;
+    int ab_type = 0;
     int cd_type = 0;
     int compute = 0;
+    bool fast_accum = false;
     bool trans_w = true;
+    bool prefer_fp8_pin = false;
 
-    bool operator==(const Bf16RefKey&) const = default;
+    bool operator==(const RefAlgoKey&) const = default;
 };
 
-struct Bf16RefKeyHash {
-    std::size_t operator()(const Bf16RefKey& a) const noexcept {
+struct RefAlgoKeyHash {
+    std::size_t operator()(const RefAlgoKey& a) const noexcept {
         std::size_t h = 14695981039346656037ull;
         auto mix = [&](uint64_t v) { h = (h ^ v) * 1099511628211ull; };
         mix(static_cast<uint64_t>(a.device));
@@ -241,51 +244,89 @@ struct Bf16RefKeyHash {
         mix(static_cast<uint64_t>(a.ldw));
         mix(static_cast<uint64_t>(a.ldx));
         mix(static_cast<uint64_t>(a.ldy));
-        mix((static_cast<uint64_t>(a.cd_type) << 16) | (static_cast<uint64_t>(a.compute) << 1) |
-            static_cast<uint64_t>(a.trans_w));
+        mix((static_cast<uint64_t>(a.ab_type) << 20) | (static_cast<uint64_t>(a.cd_type) << 12) |
+            (static_cast<uint64_t>(a.compute) << 3) | (static_cast<uint64_t>(a.fast_accum) << 2) |
+            (static_cast<uint64_t>(a.prefer_fp8_pin) << 1) | static_cast<uint64_t>(a.trans_w));
         return h;
     }
 };
 
-struct CachedBf16Ref {
+struct CachedRefAlgo {
     bool found = false;
+    bool used_pinned = false;
     cublasLtMatmulAlgo_t algo{};
 };
 
-CachedBf16Ref lookup_bf16_ref_algo(cublasLtHandle_t lt_handle, int device, const Gemm& g,
-                                   const Descs& d, int64_t ldw, int64_t ldx, int64_t ldy) {
-    constexpr int64_t k_bf16_ref_m = 128;
-    const Bf16RefKey key{
-        device, g.n, g.k, ldw, ldx, ldy, static_cast<int>(g.cd_type),
-        static_cast<int>(g.compute), g.trans_w,
+bool is_streamk_algo(const cublasLtMatmulAlgo_t& algo) noexcept {
+    int32_t splitk = 0;
+    std::size_t sz = 0;
+    return cublasLtMatmulAlgoConfigGetAttribute(&algo, CUBLASLT_ALGO_CONFIG_SPLITK_NUM, &splitk,
+                                                sizeof(splitk), &sz) == CUBLAS_STATUS_SUCCESS &&
+           splitk < 0;
+}
+
+bool pick_first_non_streamk(const cublasLtMatmulHeuristicResult_t* picks, int found,
+                            std::size_t max_ws, cublasLtMatmulAlgo_t& out_algo,
+                            bool* fell_back_streamk = nullptr) noexcept {
+    int fallback_idx = -1;
+    for (int i = 0; i < found; ++i) {
+        if (picks[i].state != CUBLAS_STATUS_SUCCESS || picks[i].workspaceSize > max_ws) continue;
+        if (fallback_idx < 0) fallback_idx = i;
+        if (is_streamk_algo(picks[i].algo)) continue;
+        out_algo = picks[i].algo;
+        if (fell_back_streamk != nullptr) *fell_back_streamk = false;
+        return true;
+    }
+    if (fallback_idx >= 0) {
+        out_algo = picks[fallback_idx].algo;
+        if (fell_back_streamk != nullptr) *fell_back_streamk = true;
+        return true;
+    }
+    return false;
+}
+
+bool pick_fp8_tile_candidate(const cublasLtMatmulHeuristicResult_t* picks, int found,
+                             std::size_t ws_bytes, cublasLtMatmulAlgo_t& out_algo);
+
+CachedRefAlgo lookup_ref_algo(cublasLtHandle_t lt_handle, int device, const Gemm& g, const Descs& d,
+                              int64_t ldw, int64_t ldx, int64_t ldy, bool prefer_fp8_pin) {
+    constexpr int64_t k_ref_m = 128;
+    const RefAlgoKey key{
+        device, g.n, g.k, ldw, ldx, ldy, static_cast<int>(g.ab_type), static_cast<int>(g.cd_type),
+        static_cast<int>(g.compute), g.fast_accum, g.trans_w, prefer_fp8_pin,
     };
     static std::mutex mu;
-    static std::unordered_map<Bf16RefKey, CachedBf16Ref, Bf16RefKeyHash> cache;
+    static std::unordered_map<RefAlgoKey, CachedRefAlgo, RefAlgoKeyHash> cache;
     {
         std::lock_guard lock(mu);
         if (auto it = cache.find(key); it != cache.end()) return it->second;
     }
 
-    CachedBf16Ref result{};
+    CachedRefAlgo result{};
     cublasLtMatrixLayout_t ref_x = nullptr;
     cublasLtMatrixLayout_t ref_y = nullptr;
-    const bool use_existing = (g.m == k_bf16_ref_m);
+    const bool use_existing = (g.m == k_ref_m);
     const bool layouts_ok =
         use_existing ||
-        (cublasLtMatrixLayoutCreate(&ref_x, g.ab_type, g.k, k_bf16_ref_m, ldx) ==
+        (cublasLtMatrixLayoutCreate(&ref_x, g.ab_type, g.k, k_ref_m, ldx) ==
              CUBLAS_STATUS_SUCCESS &&
-         cublasLtMatrixLayoutCreate(&ref_y, g.cd_type, g.n, k_bf16_ref_m, ldy) ==
+         cublasLtMatrixLayoutCreate(&ref_y, g.cd_type, g.n, k_ref_m, ldy) ==
              CUBLAS_STATUS_SUCCESS);
     if (layouts_ok) {
         cublasLtMatrixLayout_t lx = use_existing ? d.x : ref_x;
         cublasLtMatrixLayout_t ly = use_existing ? d.y : ref_y;
-        cublasLtMatmulHeuristicResult_t ref_pick{};
+        cublasLtMatmulHeuristicResult_t ref_picks[k_heuristic_candidates]{};
         int ref_found = 0;
-        if (cublasLtMatmulAlgoGetHeuristic(lt_handle, d.op, d.w, lx, ly, ly, d.pref, 1, &ref_pick,
+        if (cublasLtMatmulAlgoGetHeuristic(lt_handle, d.op, d.w, lx, ly, ly, d.pref,
+                                           k_heuristic_candidates, ref_picks,
                                            &ref_found) == CUBLAS_STATUS_SUCCESS &&
             ref_found > 0) {
-            result.found = true;
-            result.algo = ref_pick.algo;
+            if (prefer_fp8_pin && pick_fp8_tile_candidate(ref_picks, ref_found, 0, result.algo)) {
+                result.found = true;
+                result.used_pinned = true;
+            } else {
+                result.found = pick_first_non_streamk(ref_picks, ref_found, 0, result.algo);
+            }
         }
     }
     if (ref_y != nullptr) cublasLtMatrixLayoutDestroy(ref_y);
@@ -511,10 +552,11 @@ CachedAlgo select_algo(int device, int cc, const Gemm& g, Descs& d, int64_t ldw,
                                                    &mask, sizeof(mask)),
               "PREF_REDUCTION");
     };
-    // Ada sm_89 FP8 TC accumulates in ~FP22; variable split-K shifts K-truncation across M.
-    const bool ada_fp8_no_splitk =
-        (cc == 89) && g.ab_type == CUDA_R_8F_E4M3 && g.block_scale == BlockScaleMode::none;
-    if (ada_fp8_no_splitk) {
+    // sm_89/sm_120 FP8 TC accumulates in ~FP22; variable split-K shifts K-truncation across M.
+    const bool fp8_no_splitk =
+        (cc >= 89) && g.ab_type == CUDA_R_8F_E4M3 && g.block_scale == BlockScaleMode::none;
+    const bool lock_ref_algo = (g.ab_type == CUDA_R_16BF) || fp8_no_splitk;
+    if (lock_ref_algo) {
         set_workspace(0);
         set_reduction(CUBLASLT_REDUCTION_SCHEME_NONE);
     } else if (ws_bytes > 0) {
@@ -523,7 +565,8 @@ CachedAlgo select_algo(int device, int cc, const Gemm& g, Descs& d, int64_t ldw,
     const bool scan_fp8 = want_pinned && g.ab_type == CUDA_R_8F_E4M3;
     const bool scan_nvfp4 = (g.block_scale == BlockScaleMode::nvfp4_vec16);
     const bool scan_mxfp8 = (g.block_scale == BlockScaleMode::mxfp8_vec32);
-    const int req_count = (scan_fp8 || scan_nvfp4 || scan_mxfp8) ? k_heuristic_candidates : 1;
+    const int req_count =
+        (lock_ref_algo || scan_fp8 || scan_nvfp4 || scan_mxfp8) ? k_heuristic_candidates : 1;
     cublasLtMatmulHeuristicResult_t picks[k_heuristic_candidates]{};
     int found = 0;
     auto query_heuristic = [&]() {
@@ -532,14 +575,18 @@ CachedAlgo select_algo(int device, int cc, const Gemm& g, Descs& d, int64_t ldw,
                                                                  d.pref, req_count, picks, &found);
         return st == CUBLAS_STATUS_SUCCESS && found > 0;
     };
-    if (g.ab_type == CUDA_R_16BF) {
-        set_workspace(0);
-        set_reduction(CUBLASLT_REDUCTION_SCHEME_NONE);
-        constexpr int64_t k_bf16_ref_m = 128;
-        const CachedBf16Ref ref = lookup_bf16_ref_algo(lt_handle, device, g, d, ldw, ldx, ldy);
+    if (lock_ref_algo) {
+        constexpr int64_t k_ref_m = 128;
+        const bool prefer_fp8_pin =
+            (cc < 120) && fp8_no_splitk && g.trans_w &&
+            g.gemm_path == gpu::PrefillGemmPath::pinned_algo && g.k >= k_pinned_min_k &&
+            g.n >= 256;
+        const CachedRefAlgo ref =
+            lookup_ref_algo(lt_handle, device, g, d, ldw, ldx, ldy, prefer_fp8_pin);
         if (ref.found) {
-            if (g.m == k_bf16_ref_m) {
+            if (g.m == k_ref_m) {
                 entry.algo = ref.algo;
+                entry.used_pinned = ref.used_pinned;
                 entry.found = true;
                 return entry;
             }
@@ -548,19 +595,20 @@ CachedAlgo select_algo(int device, int cc, const Gemm& g, Descs& d, int64_t ldw,
                     CUBLAS_STATUS_SUCCESS &&
                 chk.workspaceSize <= ws_bytes) {
                 entry.algo = ref.algo;
+                entry.used_pinned = ref.used_pinned;
                 entry.found = true;
                 return entry;
             }
         }
     }
     entry.found = query_heuristic();
-    if (!entry.found && ada_fp8_no_splitk) {
+    if (!entry.found && fp8_no_splitk) {
         set_workspace(ws_bytes);
         set_reduction(CUBLASLT_REDUCTION_SCHEME_MASK);
         entry.found = query_heuristic();
         if (entry.found) {
             perf::state().note("cublaslt_fp8_splitk_fallback",
-                               "Ada FP8 GEMM fell back to split-K cuBLASLt heuristic");
+                               "FP8 GEMM fell back to split-K cuBLASLt heuristic");
         }
     } else if (!entry.found && g.ab_type == CUDA_R_16BF) {
         set_workspace(ws_bytes);
@@ -588,31 +636,15 @@ CachedAlgo select_algo(int device, int cc, const Gemm& g, Descs& d, int64_t ldw,
                 }
             }
         } else if (scan_mxfp8) {
-            entry.found = false;
-            int fallback_idx = -1;
-            for (int i = 0; i < found; ++i) {
-                if (picks[i].state != CUBLAS_STATUS_SUCCESS || picks[i].workspaceSize > ws_bytes) {
-                    continue;
-                }
-                if (fallback_idx < 0) fallback_idx = i;
-                int32_t splitk = 0;
-                std::size_t sz = 0;
-                if (cublasLtMatmulAlgoConfigGetAttribute(
-                        &picks[i].algo, CUBLASLT_ALGO_CONFIG_SPLITK_NUM, &splitk, sizeof(splitk),
-                        &sz) == CUBLAS_STATUS_SUCCESS &&
-                    splitk < 0) {
-                    continue;
-                }
-                entry.algo = picks[i].algo;
-                entry.found = true;
-                break;
-            }
-            if (!entry.found && fallback_idx >= 0) {
+            bool fell_back = false;
+            entry.found =
+                pick_first_non_streamk(picks, found, ws_bytes, entry.algo, &fell_back);
+            if (entry.found && fell_back) {
                 perf::state().note("cublaslt_mxfp8_streamk_fallback",
                                    "MXFP8 GEMM had only negative SPLITK_NUM cuBLASLt tactics");
-                entry.algo = picks[fallback_idx].algo;
-                entry.found = true;
             }
+        } else if (lock_ref_algo) {
+            entry.found = pick_first_non_streamk(picks, found, ws_bytes, entry.algo);
         } else {
             entry.algo = picks[0].algo;
         }

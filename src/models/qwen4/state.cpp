@@ -1025,8 +1025,9 @@ std::vector<int32_t> Qwen4Runtime::pack_slot_metadata(SlotRef state_slot) const 
     out.push_back(k_qwen4_slot_meta_magic);
     out.push_back(static_cast<int32_t>(delta_bits & 0xFFFFFFFFULL));
     out.push_back(static_cast<int32_t>((delta_bits >> 32) & 0xFFFFFFFFULL));
+    const bool has_ple_prev = static_cast<std::size_t>(slot) < state_->host_slot_ple_prev.size();
     const std::size_t ple_count =
-        static_cast<std::size_t>(slot) < state_->host_slot_ple_prev.size() ? k_max_ple_ngram : 0u;
+        has_ple_prev ? state_->host_slot_ple_prev[static_cast<std::size_t>(slot)].size() : 0u;
     out.push_back(static_cast<int32_t>(ple_count));
     if (ple_count > 0) {
         const auto& prev = state_->host_slot_ple_prev[static_cast<std::size_t>(slot)];
@@ -1043,13 +1044,14 @@ void Qwen4Runtime::unpack_slot_metadata(SlotRef state_slot, std::span<const int3
     state_->rope_pos_delta[static_cast<std::size_t>(slot)] =
         static_cast<int64_t>(lo | (hi << 32));
     const int32_t ple_count = metadata[3];
-    if (ple_count > 0 && static_cast<std::size_t>(ple_count) <= k_max_ple_ngram &&
-        metadata.size() >= 4u + static_cast<std::size_t>(ple_count) &&
-        static_cast<std::size_t>(slot) < state_->host_slot_ple_prev.size()) {
+    if (ple_count > 0 && static_cast<std::size_t>(slot) < state_->host_slot_ple_prev.size()) {
         auto& prev = state_->host_slot_ple_prev[static_cast<std::size_t>(slot)];
-        prev.fill(-1);
-        for (int32_t i = 0; i < ple_count; ++i) {
-            prev[static_cast<std::size_t>(i)] = metadata[4u + static_cast<std::size_t>(i)];
+        if (static_cast<std::size_t>(ple_count) <= prev.size() &&
+            metadata.size() >= 4u + static_cast<std::size_t>(ple_count)) {
+            prev.fill(-1);
+            for (int32_t i = 0; i < ple_count; ++i) {
+                prev[static_cast<std::size_t>(i)] = metadata[4u + static_cast<std::size_t>(i)];
+            }
         }
     }
 }

@@ -789,29 +789,18 @@ void test_nn_quant_act_fused_invariant_sweep() {
         for (int m : {33, 48, 49, 63, 64}) {
             const bool block_wins =
                 kernels::dense::supports_block_gemm_120a(w_fp8, m, profiles[3].facts, profiles[3].paths);
-#ifdef SEPPIA_HAS_SM120A
-            SEPPIA_TEST_EQ(block_wins, m < 64);
-#else
             SEPPIA_TEST_CHECK(!block_wins);
-#endif
             const nn::QuantActKind pref =
                 nn::preferred_quant_act_kind(w_fp8, m, profiles[3].facts, profiles[3].paths);
-            SEPPIA_TEST_EQ(pref, block_wins ? nn::QuantActKind::none : nn::QuantActKind::fp8);
-            SEPPIA_TEST_EQ(nn::supports_fused_quant_act(w_fp8, m, nn::QuantActKind::fp8,
-                                                        profiles[3].facts, profiles[3].paths),
-                           !block_wins);
+            SEPPIA_TEST_EQ(pref, nn::QuantActKind::fp8);
+            SEPPIA_TEST_CHECK(nn::supports_fused_quant_act(w_fp8, m, nn::QuantActKind::fp8,
+                                                           profiles[3].facts, profiles[3].paths));
 
             nn::Ctx mc = nn::Ctx::measure();
             nn::Linear lin{.w = w_fp8, .facts = &profiles[3].facts, .paths = &profiles[3].paths};
             const auto y = mc.alloc<__nv_bfloat16>(m, w_fp8.rows);
             const nn::QuantAct qa = nn::QuantAct::fused(nn::QuantActKind::fp8, d0, s0, m, w_fp8.cols);
-            if (block_wins) {
-                SEPPIA_TEST_THROWS(lin.forward(mc, {nullptr, m, w_fp8.cols}, y, &qa),
-                                   std::runtime_error);
-                lin.forward(mc, {reinterpret_cast<const __nv_bfloat16*>(d0), m, w_fp8.cols}, y);
-            } else {
-                lin.forward(mc, {nullptr, m, w_fp8.cols}, y, &qa);
-            }
+            lin.forward(mc, {nullptr, m, w_fp8.cols}, y, &qa);
 
             SEPPIA_TEST_EQ(nn::preferred_quant_act_kind(w_fp8, m, profiles[2].facts, profiles[2].paths),
                            nn::QuantActKind::fp8);

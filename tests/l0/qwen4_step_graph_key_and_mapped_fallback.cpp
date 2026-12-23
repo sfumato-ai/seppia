@@ -830,6 +830,62 @@ bool test_qwen4_staged_ple_prefill_then_batch_graph_sync(const GpuContext& ctx,
     return ok;
 }
 
+bool test_qwen4_pack_unpack_slot_metadata_ple_prev(const GpuContext& ctx,
+                                                   const std::filesystem::path& gguf_path,
+                                                   const ModelConfig& m) {
+    q4::Qwen4Runtime rt(
+        make_synth_qwen4_rt_cfg(gguf_path, ctx, m, kv::Format::int8, false, 32, 4096,
+                                PleIoPreference::mmap),
+        edit::Plan{});
+    rt.init_batch_pool(models::PoolConfig{
+        .max_slots = 2,
+        .reserved_kv_pages = 32,
+        .initial_kv_pages = 16,
+        .checkpoint_slots = 1,
+        .max_spec_verify_rows = 8,
+    });
+    const std::array<int32_t, 4> pages0 = {0, 1, 2, 3};
+    const std::array<int32_t, 4> pages1 = {4, 5, 6, 7};
+    const std::array<int32_t, 6> p0 = {11, 22, 33, 44, 55, 66};
+    const std::array<int32_t, 6> p1 = {101, 102, 103, 104, 105, 106};
+    auto prefill_slot = [&](int sid, std::span<const int32_t> pages, std::span<const int32_t> toks) {
+        models::PrefillRequest req{};
+        req.tokens = toks;
+        req.start_pos = 0;
+        req.slot_id = sid;
+        req.page_ids = pages;
+        req.total_seq_tokens = static_cast<int>(toks.size());
+        req.wants_logits = false;
+        const auto res = rt.prefill(req, nullptr);
+        SEPPIA_TEST_EQ(res.processed_tokens, static_cast<int>(toks.size()));
+    };
+    prefill_slot(0, pages0, p0);
+    prefill_slot(1, pages1, p1);
+    cuda::sync_setup(rt.stream());
+
+    const models::SlotRef s0{0, models::SlotKind::active};
+    const models::SlotRef s1{1, models::SlotKind::active};
+    const std::vector<int32_t> meta0 = rt.pack_slot_metadata(s0);
+    const std::vector<int32_t> meta1_before = rt.pack_slot_metadata(s1);
+    constexpr std::size_t k_prev_len = static_cast<std::size_t>(q4::k_max_ple_ngram - 1);
+    bool ok = (meta0.size() == 4u + k_prev_len) &&
+              (meta0[3] == static_cast<int32_t>(k_prev_len)) && (meta0 != meta1_before);
+
+    rt.unpack_slot_metadata(s1, meta0);
+    const std::vector<int32_t> meta1_after = rt.pack_slot_metadata(s1);
+    ok &= (meta1_after == meta0);
+
+    std::vector<int32_t> bad_meta = meta0;
+    bad_meta[3] = q4::k_max_ple_ngram;
+    bad_meta.push_back(999);
+    rt.unpack_slot_metadata(s1, bad_meta);
+    ok &= (rt.pack_slot_metadata(s1) == meta0);
+
+    std::printf("%s qwen4_pack_unpack_slot_metadata_ple_prev (size=%zu count=%d)\n",
+                ok ? "PASS" : "FAIL", meta0.size(), meta0.size() > 3 ? meta0[3] : -1);
+    return ok;
+}
+
 }  // namespace
 
 int main() {
@@ -849,5 +905,6 @@ int main() {
     ok &= test_qwen4_prefill_scratch_estimate_vs_measure_parity(ctx, gguf_path, m);
     ok &= test_qwen4_qsa_measure_twin_parity(ctx, gguf_path, m);
     ok &= test_qwen4_staged_ple_prefill_then_batch_graph_sync(ctx, gguf_path, m);
+    ok &= test_qwen4_pack_unpack_slot_metadata_ple_prev(ctx, gguf_path, m);
     return ok ? 0 : 1;
 }
