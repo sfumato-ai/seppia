@@ -117,7 +117,6 @@ constexpr std::size_t spilled_layer_vmm_overhead_bytes(const ModelFootprint& fp)
 struct CardBudget {
     std::size_t base_free_bytes = 0;
     std::size_t reclaim_bytes = 0;
-    std::size_t blas_delta_bytes = 0;
     std::size_t floor_bytes = 0;
     std::size_t usable_bytes = 0;
 };
@@ -138,14 +137,12 @@ CardBudget compute_card_budget(const DeviceSnapshot& snap, const HostSnapshot& h
             ? *reserve_override
             : std::max(vram::safety_bytes(hw_bytes),
                        os_tier_floor_bytes(snap, has_spilled_moe, use_hybrid_spill_floor));
-    const std::size_t blas_delta = snap.is_blas_prewarmed ? 0 : k_cublas_prewarm_bytes;
 
     CardBudget out{};
     out.base_free_bytes = base_free;
     out.reclaim_bytes = reclaim_bytes;
-    out.blas_delta_bytes = blas_delta;
-    out.usable_bytes = vram::usable_with_floor(hw_bytes, os_floor, cap_bytes, blas_delta);
-    out.floor_bytes = vram::effective_floor_bytes(os_floor, hw_bytes, cap_bytes);
+    out.usable_bytes = vram::usable_with_floor(hw_bytes, os_floor, cap_bytes);
+    out.floor_bytes = os_floor;
     return out;
 }
 
@@ -1178,7 +1175,7 @@ MemoryPlan plan_layout(std::span<const DeviceSnapshot> devices, const HostSnapsh
     std::vector<CardBudget> spill_budgets(active_devices.size());
     for (std::size_t c = 0; c < active_devices.size(); ++c) {
         const std::size_t rec = find_reclaim_bytes(req, active_devices[c].device_id);
-        const std::size_t cap = (c == 0) ? primary_cap : 0;
+        const std::size_t cap = primary_cap;
         res_budgets[c] = compute_card_budget(active_devices[c], host, rec, cap,
                                              req.vram_reserve_bytes, false, false);
         spill_budgets[c] = compute_card_budget(active_devices[c], host, rec, cap,
@@ -1744,17 +1741,13 @@ MemoryPlan plan_layout(std::span<const DeviceSnapshot> devices, const HostSnapsh
             plan.kv_reserved_pages = static_cast<int>(ceil_div_size(
                 static_cast<std::size_t>(plan.fitted_ctx_tokens), static_cast<std::size_t>(kvf.page_tokens)));
         }
-        int init_pages = std::min(plan.kv_floor_pages, plan.kv_reserved_pages);
-        const std::size_t steady_budget =
-            any_layer_spilled ? (primary_kv_avail_now / 8u) : (primary_kv_avail_now / 4u);
         const int want_pages = std::min(
             plan.kv_reserved_pages,
             static_cast<int>(ceil_div_size(static_cast<std::size_t>(k_kv_grow_steady_tokens),
                                            static_cast<std::size_t>(kvf.page_tokens))));
-        if (want_pages > init_pages && kvf.mapped_bytes(want_pages) <= steady_budget) {
-            init_pages = want_pages;
-        }
-        plan.kv_initial_mapped_pages = std::max(1, init_pages);
+        const int floor_pages = std::min(plan.kv_floor_pages, plan.kv_reserved_pages);
+        plan.kv_initial_mapped_pages =
+            std::max(floor_pages, kvf.fitting_pages(primary_kv_avail_now, want_pages));
     }
 
     const auto reserved = kvf.extent(plan.kv_reserved_pages, kvf.granularity_bytes);
@@ -2015,10 +2008,9 @@ MemoryPlan plan_layout(std::span<const DeviceSnapshot> devices, const HostSnapsh
                                  ": simultaneous allocations exceed the usable budget";
             return plan;
         }
-        const std::size_t card_blas_delta = (c == 0 || allocated > 0) ? cb.blas_delta_bytes : 0;
         ca.estimated_free_vram_bytes =
             vram::sat_sub(vram::sat_add(cb.base_free_bytes, cb.reclaim_bytes),
-                          vram::sat_add(card_blas_delta, vram::sat_add(allocated, card_uma_host)));
+                          vram::sat_add(allocated, card_uma_host));
     }
 
     if (req.vision_mode == VisionMode::dynamic) {

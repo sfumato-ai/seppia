@@ -2745,9 +2745,8 @@ void test_vram_budget_post_load_pool_cap_sweep() {
         const std::size_t initial_free = c.initial_free_mib * k_mib;
         const std::size_t weights = c.weights_mib * k_mib;
         const std::size_t budget = c.budget_gib * k_gib;
-        const std::size_t effective_floor =
-            vram::effective_floor_bytes(k_os_floor, initial_free, budget);
-        const std::size_t free_before_pool = vram::sat_sub(initial_free, weights);
+        const std::size_t free_before_pool = vram::usable_with_floor(
+            vram::sat_sub(initial_free, weights), k_os_floor, budget, 0, weights);
 
         plan::PoolPlanInput in{};
         in.spec = spec;
@@ -2755,7 +2754,7 @@ void test_vram_budget_post_load_pool_cap_sweep() {
         in.requested_max_batch_slots = 0;
         in.target_ctx_tokens = k_ctx;
         in.free_vram_bytes = free_before_pool;
-        in.vram_reserve_bytes = vram::sat_add(effective_floor, k_finalize_reserve);
+        in.vram_reserve_bytes = k_finalize_reserve;
         in.kv_grow = true;
         in.use_multi_slot_spec = true;
 
@@ -2775,7 +2774,7 @@ void test_vram_budget_post_load_pool_cap_sweep() {
         const std::size_t pool_total =
             pool_kv + pool_slots + pool_verify + pool_ckpt + pool_neural;
         const std::size_t total_process_vram =
-            weights + pool_total + k_finalize_reserve + vram::k_ctx_overhead_bytes;
+            weights + pool_total + k_finalize_reserve;
         SEPPIA_TEST_CHECK(total_process_vram <= budget);
     }
 }

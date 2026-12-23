@@ -111,7 +111,7 @@ void check_auto_boundary(const cli::PlanHardware& hw) {
             fp.kv_by_format[static_cast<std::size_t>(kv::Format::fp8)] = {width, stride, 137};
             for (int pages : {32, 63, 64, 65, 257}) {
                 for (int edge : {-1, 0, 1}) {
-                    const auto threshold = vram::k_ctx_overhead_bytes + fp.static_dense_bytes +
+                    const auto threshold = fp.static_dense_bytes +
                                            151 + 73 + 137 + pages * stride;
                     req.vram_budget_bytes = edge < 0 ? threshold - 1 : threshold + edge;
                     const auto p = gpu::plan_memory(hw.devices, hw.host, fp, req);

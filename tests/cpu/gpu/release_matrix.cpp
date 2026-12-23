@@ -519,16 +519,13 @@ void check_memory_conservation(CheckLog& log, std::string_view label, const gpu:
                 ? std::min(devs[i].cuda_free_bytes,
                            std::min(devs[i].nvml_free_bytes, devs[i].total_vram_bytes))
                 : devs[i].cuda_free_bytes;
-        const std::size_t blas_delta =
-            devs[i].is_blas_prewarmed ? 0 : gpu::k_cublas_prewarm_bytes;
         const std::size_t used = vram::sat_add(
             vram::sat_add(card.static_weights_bytes, card.expert_vram_bytes),
             vram::sat_add(card.kv_initial_mapped_bytes, card.scratch_and_graph_bytes));
         const std::size_t total_needed = vram::sat_add(used, card.vram_floor_bytes);
-        const std::size_t eff_free = vram::sat_sub(raw_free, blas_delta);
-        log.check(total_needed <= eff_free, "inv1_conservation",
+        log.check(total_needed <= raw_free, "inv1_conservation",
                   std::string(label) + ": used+floor (" + std::to_string(total_needed / k_mib) +
-                      " MiB) > eff_free (" + std::to_string(eff_free / k_mib) + " MiB)");
+                      " MiB) > eff_free (" + std::to_string(raw_free / k_mib) + " MiB)");
     }
 
     log.check(plan.expert_layers.size() == fp.moe_layers.size(), "inv1_conservation",

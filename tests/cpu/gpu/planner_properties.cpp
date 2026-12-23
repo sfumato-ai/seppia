@@ -921,9 +921,7 @@ void audit_conservation_and_monotonicity_sweep(AuditReport& r) {
 
                 for (const std::size_t reclaim : {std::size_t{0}, 2 * k_gib}) {
                     const std::size_t hw = vram::sat_add(base_free, reclaim);
-                    for (const bool blas_warm : {false, true}) {
-                        const std::size_t blas_delta =
-                            blas_warm ? 0 : gpu::k_cublas_prewarm_bytes;
+                    for (const std::size_t fixed : {std::size_t{0}, 180 * k_mib}) {
                         for (const bool spilled : {false, true}) {
                             const bool hybrid = spilled;
                             const std::size_t tier_fl =
@@ -945,17 +943,15 @@ void audit_conservation_and_monotonicity_sweep(AuditReport& r) {
                                                 "UMA lost conservative floor");
                             }
 
-                            const std::size_t knee =
-                                vram::sat_add(vram::sat_sub(hw, default_os_fl),
-                                              vram::k_ctx_overhead_bytes);
+                            const std::size_t knee = vram::sat_sub(hw, default_os_fl);
                             const std::array<std::size_t, 28> caps{{
                                 0,
                                 1,
                                 200 * k_mib,
                                 400 * k_mib,
-                                vram::k_ctx_overhead_bytes - 1,
-                                vram::k_ctx_overhead_bytes,
-                                vram::k_ctx_overhead_bytes + 1,
+                                450 * k_mib - 1,
+                                450 * k_mib,
+                                450 * k_mib + 1,
                                 4 * k_gib,
                                 8 * k_gib,
                                 (std::size_t{17} << 29) - k_mib,
@@ -980,7 +976,7 @@ void audit_conservation_and_monotonicity_sweep(AuditReport& r) {
                             }};
 
                             const std::size_t unset_usable =
-                                vram::usable_with_floor(hw, default_os_fl, 0, blas_delta);
+                                vram::usable_with_floor(hw, default_os_fl, 0, fixed);
                             std::vector<std::size_t> pos_caps;
                             pos_caps.reserve(caps.size() + 2);
                             for (std::size_t c : caps) {
@@ -996,16 +992,9 @@ void audit_conservation_and_monotonicity_sweep(AuditReport& r) {
                             bool have_prev = false;
                             for (std::size_t cap : pos_caps) {
                                 const std::size_t u =
-                                    vram::usable_with_floor(hw, default_os_fl, cap, blas_delta);
-                                const std::size_t fl =
-                                    vram::effective_floor_bytes(default_os_fl, hw, cap);
-                                const std::size_t raw_u = std::min(
-                                    vram::sat_sub(hw, default_os_fl),
-                                    vram::sat_sub(cap, vram::k_ctx_overhead_bytes));
-                                const bool cons_ok =
-                                    (raw_u >= blas_delta && hw >= fl)
-                                        ? (vram::sat_add(vram::sat_add(u, fl), blas_delta) == hw)
-                                        : (u == 0);
+                                    vram::usable_with_floor(hw, default_os_fl, cap, fixed);
+                                const auto raw = std::min(vram::sat_sub(hw, default_os_fl), cap);
+                                const bool cons_ok = u == (raw > fixed ? raw - fixed : 0);
                                 b_cons.record(cons_ok, om.name);
                                 if (have_prev) {
                                     b_cap_mono.record(u >= prev_u, om.name);
@@ -1023,13 +1012,12 @@ void audit_conservation_and_monotonicity_sweep(AuditReport& r) {
                                 if (!res_opt.has_value()) continue;
                                 const std::size_t res = *res_opt;
                                 const std::size_t u =
-                                    vram::usable_with_floor(hw, res, 0, blas_delta);
-                                const std::size_t fl =
-                                    vram::effective_floor_bytes(res, hw, 0);
+                                    vram::usable_with_floor(hw, res, 0, fixed);
+                                const std::size_t fl = res;
                                 const std::size_t raw_u = vram::sat_sub(hw, res);
                                 const bool cons_ok =
-                                    (raw_u >= blas_delta && hw >= fl)
-                                        ? (vram::sat_add(vram::sat_add(u, fl), blas_delta) == hw)
+                                    (raw_u >= fixed && hw >= fl)
+                                        ? (vram::sat_add(vram::sat_add(u, fl), fixed) == hw)
                                         : (u == 0);
                                 b_cons.record(cons_ok, om.name);
                                 b_res_mono.record(u <= prev_res_u, om.name);
@@ -1037,7 +1025,7 @@ void audit_conservation_and_monotonicity_sweep(AuditReport& r) {
                                 ++points_checked;
                             }
                             const std::size_t over_u = vram::usable_with_floor(
-                                hw, vram::sat_add(hw, k_gib), 0, blas_delta);
+                                hw, vram::sat_add(hw, k_gib), 0, fixed);
                             b_res_mono.record(over_u == 0, om.name);
                             ++points_checked;
                         }
@@ -1113,9 +1101,8 @@ void audit_conservation_and_monotonicity_sweep(AuditReport& r) {
                     const std::size_t alloc =
                         mp.cards[0].static_weights_bytes + mp.cards[0].expert_vram_bytes +
                         mp.cards[0].kv_initial_mapped_bytes + mp.cards[0].scratch_and_graph_bytes;
-                    const std::size_t bd = blas_warm ? 0 : gpu::k_cublas_prewarm_bytes;
                     const bool ok =
-                        (alloc + mp.cards[0].estimated_free_vram_bytes + bd ==
+                        (alloc + mp.cards[0].estimated_free_vram_bytes ==
                          dev.cuda_free_bytes) &&
                         (mp.cards[0].estimated_free_vram_bytes >= mp.cards[0].vram_floor_bytes) &&
                         (prev_slots < 0 || mp.cards[0].expert_slots_total >= prev_slots);
@@ -1177,7 +1164,7 @@ void audit_dense_boundaries(AuditReport& r) {
                             dev.has_nvml_free = source == 1;
                             dev.nvml_free_bytes = dev.has_nvml_free ? budget : 0;
                             req.vram_budget_bytes.reset();
-                            if (source == 2) req.vram_budget_bytes = budget + vram::k_ctx_overhead_bytes;
+                            if (source == 2) req.vram_budget_bytes = budget;
                             const auto mp = gpu::plan_memory(std::span(&dev, 1), host, fp, req);
                             const auto free = source == 2 ? dev.cuda_free_bytes : budget;
                             const bool ok = delta < 0
@@ -1365,8 +1352,7 @@ void audit_all_families_kv_ctx_feature_matrix(AuditReport& r, bool exhaustive) {
                                 static_cast<std::size_t>(pages) * kv.bytes_per_page() &&
                             mp.cards[0].estimated_free_vram_bytes >= mp.cards[0].vram_floor_bytes &&
                             (env.is_wddm || env.is_uma || mp.cards[0].vram_floor_bytes <=
-                                std::max(512 * k_mib, cap ? dev.cuda_free_bytes -
-                                    (cap * k_gib - vram::k_ctx_overhead_bytes) : std::size_t{0}));
+                                512 * k_mib);
                         b_matrix.record(ok, ok ? "" : tag + " fmt=" + std::to_string(fi) +
                             " ctx=" + std::to_string(ctx) + " variant=" + std::to_string(variant));
                     }

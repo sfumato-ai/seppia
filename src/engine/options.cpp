@@ -1149,7 +1149,7 @@ models::RuntimeConfig build_runtime_config(const MemoryPlanResult& selection,
     cfg.policy = resolved.weight_policy;
     cfg.memory_plan = memory_plan;
     cfg.has_user_vram_limit = resolved.options.vram_budget_bytes > 0 ||
-                              resolved.options.vram_reserve_bytes.value_or(0) > 0;
+                              resolved.options.vram_reserve_bytes.has_value();
     if (cfg.has_user_vram_limit && memory_plan.cards.empty()) {
         throw std::invalid_argument("runtime: missing planned VRAM floor");
     }

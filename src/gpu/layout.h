@@ -22,7 +22,6 @@
 namespace seppia::gpu {
 inline namespace v084 {
 
-inline constexpr std::size_t k_cublas_prewarm_bytes = std::size_t{180} << 20;
 inline constexpr std::size_t k_dense_fp8_repack_reserve_bytes = std::size_t{564} << 20;
 enum class ExpertBacking : uint8_t {
     none = 0,

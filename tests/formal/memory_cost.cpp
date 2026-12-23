@@ -31,13 +31,13 @@ int main() {
     const Wide usable = seppia::vram::usable_with_floor(a, b, c, d);
     const Wide cost = static_cast<Wide>(e) + d;
     const bool admissible = cost + b <= a &&
-                            (c == 0 || cost + seppia::vram::k_ctx_overhead_bytes <= c);
+                            (c == 0 || cost <= c);
     __CPROVER_assert(e == 0 || (e <= usable) == admissible,
                      "floor and budget cap admit exactly the positive affordable requests");
-    const std::size_t floor = seppia::vram::effective_floor_bytes(b, a, c);
-    __CPROVER_assert(floor >= b && usable == (static_cast<Wide>(floor) + d <= a
-                                                 ? a - floor - d : static_cast<std::size_t>(0)),
-                     "available bytes reflect one effective floor and one fixed charge");
+    const Wide after_owned = seppia::vram::usable_with_floor(a, b, c, 0, d);
+    const bool admissible_owned = static_cast<Wide>(e) + b <= a && (c == 0 || cost <= c);
+    __CPROVER_assert(e == 0 || (e <= after_owned) == admissible_owned,
+                     "owned bytes constrain only the cap and never increase physical free");
     const std::size_t deficit = seppia::gpu::unbacked_growth_bytes(a, b, c);
     const Wide covered = static_cast<Wide>(b) + c;
     const Wide due = covered < a ? static_cast<Wide>(a) - covered : zero;

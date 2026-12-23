@@ -657,7 +657,7 @@ void test_sidecar_mtp_plan_and_off_reason_banner() {
             c0.at("kv_initial_mapped_bytes").get<std::size_t>() +
             c0.at("scratch_and_graph_bytes").get<std::size_t>();
         const std::string tight_budget =
-            std::to_string((base_need + vram::k_ctx_overhead_bytes + (std::size_t{12} << 20)) >> 20) +
+            std::to_string((base_need + (std::size_t{12} << 20)) >> 20) +
             "M";
 
         std::string tight_json;
@@ -750,7 +750,7 @@ void test_sidecar_mtp_plan_and_off_reason_banner() {
             dc0.at("kv_initial_mapped_bytes").get<std::size_t>() +
             dc0.at("scratch_and_graph_bytes").get<std::size_t>();
         const std::string d_tight_budget =
-            std::to_string((d_need + vram::k_ctx_overhead_bytes + (std::size_t{12} << 20)) >> 20) +
+            std::to_string((d_need + (std::size_t{12} << 20)) >> 20) +
             "M";
 
         std::string df_tight_json;

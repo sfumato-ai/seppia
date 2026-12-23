@@ -148,7 +148,7 @@ void check_admission(const gpu::ModelFootprint& measured, const Expected& expect
     req.kv_host_mode = tier::HostMode::disabled;
     req.vram_reserve_bytes = 0;
     req.is_vision_explicit = true;
-    const auto base = vram::k_ctx_overhead_bytes + fp.static_dense_bytes + 512;
+    const auto base = fp.static_dense_bytes + 512;
     for (const auto mode : {VisionMode::resident, VisionMode::dynamic}) {
         req.vision_mode = mode;
         const auto threshold = base + (mode == VisionMode::resident ? expected.resident : expected.staged);

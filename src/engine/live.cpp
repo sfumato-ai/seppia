@@ -146,7 +146,7 @@ class LiveEngine final : public Engine {
         if (resolved.options.vram_budget_bytes) cap = resolved.options.vram_budget_bytes;
         for (const auto& card : plan.cards) {
             ceilings.push_back({{admission::ResourceKind::device, card.device_id},
-                                resolved.options.vram_reserve_bytes.value_or(card.vram_floor_bytes), cap});
+                                card.vram_floor_bytes, cap});
         }
         budget_ = std::make_unique<admission::Ledger::Budget>(ledger, std::move(ceilings));
         ledger.refresh(cuda::observe_memory);
@@ -225,19 +225,22 @@ class LiveEngine final : public Engine {
 
         log::progress("load", "done=0 total=0 label=warmup");
 
-        std::size_t free_before_pool = 0;
-        std::size_t total_before_pool = 0;
-        if (cudaMemGetInfo(&free_before_pool, &total_before_pool) != cudaSuccess) {
-            (void)cudaGetLastError();
-            free_before_pool = 0;
-        }
+        ledger.refresh(cuda::observe_memory);
+        ledger.verify();
+        const auto limit = ledger.inspect({admission::ResourceKind::device, device_index_});
+        if (!limit || !limit->is_resolved) throw std::runtime_error("missing device budget");
+        const auto& account = limit->account;
+        const std::size_t free_before_pool = account.free_bytes;
+        const std::size_t headroom = vram::usable_with_floor(
+            vram::sat_sub(free_before_pool, account.pending_bytes), account.floor_bytes,
+            account.cap_bytes.value_or(0), 0,
+            vram::sat_add(account.owned_bytes, account.pending_owned_bytes));
 
         const plan::RuntimePoolOptions pool_opts{
             .requested_max_batch_slots = resolved.options.max_batch_slots,
             .plan_recommended_max_slots = plan.recommended_max_slots,
             .target_ctx_tokens = plan.fitted_ctx_tokens,
-            .free_vram_bytes = free_before_pool,
-            .vram_floor_bytes = vram_floor,
+            .free_vram_bytes = headroom,
             .host_ram_available_bytes = os::ram_available_bytes(),
             .kv_grow = cfg.kv_grow,
             .use_multi_slot_spec = resolved.options.use_multi_slot_spec,
