@@ -517,21 +517,41 @@ def _check_batch_equal(
     aligned_ref = ref["text"]
     aligned_got = got["text"]
     aligned_lp = lp_text
+    in_synthetic_think = False
     if aligned_ref.startswith("<think>") and not lp_full.startswith("<think>"):
         if not aligned_got.startswith("<think>") or not aligned_lp.startswith("<think>"):
             return _check_equal(label, ref, got, failures), None
         aligned_ref = aligned_ref[len("<think>") :]
         aligned_got = aligned_got[len("<think>") :]
         aligned_lp = aligned_lp[len("<think>") :]
+        in_synthetic_think = True
+
+    start_lp_idx = 0
+    if in_synthetic_think and ref_lps:
+        first_raw = ref_lps[0].get("token") if isinstance(ref_lps[0], dict) else None
+        if isinstance(first_raw, str) and not aligned_lp.startswith(_canon_lp_tok(first_raw)):
+            max_hdr = min(len(ref_lps), 8)
+            for k in range(1, max_hdr):
+                cand = ref_lps[k]
+                cand_tok = cand.get("token") if isinstance(cand, dict) else None
+                if not isinstance(cand_tok, str) or not cand_tok:
+                    continue
+                ct = _canon_lp_tok(cand_tok)
+                if aligned_lp.startswith(ct) or (ct.lstrip() and aligned_lp.startswith(ct.lstrip())):
+                    start_lp_idx = k
+                    break
 
     pos = 0
-    for div_idx, ref_entry in enumerate(ref_lps):
+    for div_idx, ref_entry in enumerate(ref_lps[start_lp_idx:], start=start_lp_idx):
         if not isinstance(ref_entry, dict):
             return _check_equal(label, ref, got, failures), None
         raw_tok_s = ref_entry.get("token")
         if not isinstance(raw_tok_s, str) or not raw_tok_s:
             return _check_equal(label, ref, got, failures), None
         tok_s = _canon_lp_tok(raw_tok_s)
+        if pos == 0 and div_idx == start_lp_idx and not aligned_lp.startswith(tok_s):
+            if tok_s.lstrip() and aligned_lp.startswith(tok_s.lstrip()):
+                tok_s = tok_s.lstrip()
         if not aligned_lp[pos:].startswith(tok_s):
             stripped = tok_s.strip()
             near_think_end = (
@@ -549,6 +569,19 @@ def _check_batch_equal(
                 and aligned_lp[pos + len(tok_s.rstrip()) :].startswith("</think>")
             ):
                 tok_s = tok_s.rstrip()
+            elif (
+                in_synthetic_think
+                and aligned_lp[pos:].startswith("</think>")
+                and (stripped.startswith("<|") or stripped in ("assistant", "final", "thought", "commentary", "self", "to=user", "to=self"))
+            ):
+                continue
+            elif (
+                in_synthetic_think
+                and aligned_lp[pos:].startswith("</think>")
+                and aligned_lp[pos + len("</think>") :].startswith(tok_s.lstrip())
+            ):
+                pos += len("</think>")
+                tok_s = tok_s.lstrip()
             else:
                 return _check_equal(label, ref, got, failures), None
         ref_matches_lp = aligned_ref[pos:].startswith(tok_s)

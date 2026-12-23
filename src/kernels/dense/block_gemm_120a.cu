@@ -758,7 +758,7 @@ block_gemm_nvfp4_120a_kernel(const BlockGemmArgs g) {
 template <DenseFormat k_fmt, DenseEpilogueKind k_epi>
 void launch_mxfp8_gemm_epi(int m, int n, bool use_pdl, cudaStream_t stream,
                            const BlockGemmArgs& g) {
-    if (m <= 32) {
+    if (m <= 64) {
         constexpr std::size_t k_smem = static_cast<std::size_t>(Mxfp8GemmCfg<32>::k_smem_bytes);
         const dim3 grid(static_cast<unsigned>((n + k_tn - 1) / k_tn),
                         static_cast<unsigned>((m + 31) / 32));
@@ -855,12 +855,12 @@ BlockGemm120aPath pick_block_gemm_120a_path(const weights::Dense& w, int m, cons
         if (w.scales != nullptr && (reinterpret_cast<std::uintptr_t>(w.scales) & 3u) != 0u) {
             return BlockGemm120aPath::none;
         }
-        if (m <= k_max_decode_m) return BlockGemm120aPath::none;
+        if (m <= k_max_batch_decode_m) return BlockGemm120aPath::none;
         if (supports_mxfp8_cublaslt_shape(w, m, facts)) return BlockGemm120aPath::none;
     } else if (w.format == DenseFormat::fp8_block) {
-        if (m <= k_max_decode_m) return BlockGemm120aPath::none;
+        if (m <= k_max_batch_decode_m) return BlockGemm120aPath::none;
     }
-    return (m <= 32) ? BlockGemm120aPath::mxfp8_tile32 : BlockGemm120aPath::mxfp8_tile128;
+    return (m <= 64) ? BlockGemm120aPath::mxfp8_tile32 : BlockGemm120aPath::mxfp8_tile128;
 }
 
 bool supports_block_gemm_120a(const weights::Dense& w, int m, const gpu::Facts& facts,

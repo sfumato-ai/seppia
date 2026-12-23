@@ -1733,6 +1733,38 @@ class ReleaseGateGpuTests(unittest.TestCase):
         plan_with_reason = {"is_feasible": True, "host_kv_budget_bytes": 0, "host_kv_disable_reason": "cgroup memory.max tight"}
         self.assertEqual(gate.validate_plan_vs_stats_parity(plan_with_reason, stats_collapsed), [])
 
+        mib = 1024 ** 2
+        layer_ram = 416 * mib
+        plan_partial_el = {
+            "is_feasible": True,
+            "total_layers": 40,
+            "elastic_layers": 25,
+            "expert_ram_bytes": 25 * layer_ram,
+            "host_kv_budget_bytes": 2067 * mib,
+            "host_kv_disable_reason": "",
+        }
+        stats_jitter_ok = {
+            "spill": {"elastic_layers": 24},
+            "parking": {"host": {"budget_bytes": 2458 * mib}},
+        }
+        self.assertEqual(gate.validate_plan_vs_stats_parity(plan_partial_el, stats_jitter_ok), [])
+
+        stats_jitter_wrong_dir = {
+            "spill": {"elastic_layers": 24},
+            "parking": {"host": {"budget_bytes": 1650 * mib}},
+        }
+        errs_wrong = gate.validate_plan_vs_stats_parity(plan_partial_el, stats_jitter_wrong_dir)
+        self.assertTrue(any("elastic_layers" in e for e in errs_wrong))
+        self.assertTrue(any("drift >5%" in e for e in errs_wrong))
+
+        stats_jitter_two_layers = {
+            "spill": {"elastic_layers": 23},
+            "parking": {"host": {"budget_bytes": 2067 * mib + 2 * layer_ram}},
+        }
+        self.assertTrue(
+            any("elastic_layers" in e for e in gate.validate_plan_vs_stats_parity(plan_partial_el, stats_jitter_two_layers))
+        )
+
         b1_spec = next(s for s in gate.CASE_SPECS if s["id"] == "B1_tight_20g_qwen4")
         with mock.patch.object(
             gate.subprocess,
@@ -2117,6 +2149,25 @@ class ReleaseGateGpuTests(unittest.TestCase):
             with mock.patch.object(gate.subprocess, "run", side_effect=fake_run):
                 out = gate.run_self_validate_checkpoint(Path("seppia"), model, gen_tokens=2)
             self.assertTrue(out["self_validate_determinism_ok"])
+
+    def test_a6_deepseek_nvme_offload_allows_decode_graph_off(self) -> None:
+        ok = {
+            "model_id": "deepseek_checkpoint",
+            "logit_validate_pass": True,
+            "logit_non_finite_stages": 0,
+            "self_validate_determinism_ok": True,
+            "decode_graph": "OFF(tier3_nvme_experts)",
+            "spec_graph": "N/A",
+            "backing_tier": "nvme_mmap",
+            "perf_warns": [
+                "decode_graph_off_offload_tier(x1: decode graph disabled: Tier-3 NVMe or non-P2P/pageable expert offload active)"
+            ],
+        }
+        self.assertEqual(gate.evaluate_case_floors("A6_deepseek_golden", ok), [])
+        bad_non_nvme = dict(ok, backing_tier="resident")
+        self.assertTrue(any("decode_graph" in f for f in gate.evaluate_case_floors("A6_deepseek_golden", bad_non_nvme)))
+        bad_other_off = dict(ok, decode_graph="OFF(eager_fallback)")
+        self.assertTrue(any("decode_graph" in f for f in gate.evaluate_case_floors("A6_deepseek_golden", bad_other_off)))
 
 
 if __name__ == "__main__":

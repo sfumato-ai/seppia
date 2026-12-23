@@ -886,13 +886,16 @@ void Qwen35Runtime::run_moe_block(nn::Ctx& c, const MoeWeights& mw,
         !has_expert_lora && kernels::moe::supports_fused_s8tc_decode(mw.experts, tokens, shape);
     const bool can_nvfp4 =
         !has_expert_lora && kernels::moe::supports_nvfp4_bf16tc_decode(mw.experts, tokens, shape);
+    const bool allow_chunked_decode =
+        (mw.experts.w13_format == weights::ExpertFormat::nvfp4 ||
+         mw.experts.w13_format == weights::ExpertFormat::mxfp4);
     const bool use_prefill_path =
         use_spill_moe
             ? (is_prefill && (spill_staged_prefill || c.is_measuring() ||
                               tokens > k_spill_max_decode_rows))
             : use_prefill_moe_path(is_prefill, tokens, decode_limit, cache.active(),
                                    weights_->moe_cache.live_slots, cache.fetch_scratch_slots,
-                                   shape.experts, shape.top_k);
+                                   shape.experts, shape.top_k, allow_chunked_decode);
 
     if (!use_prefill_path) {
         auto top_idx = c.alloc<int32_t>(tokens, shape.top_k);
@@ -953,21 +956,27 @@ void Qwen35Runtime::run_moe_block(nn::Ctx& c, const MoeWeights& mw,
             launch_forked_shared();
         }
 
-        kernels::dense::router(
-            {.x_bf16 = x.data,
-             .m = tokens,
-             .w_bf16 = mw.router_w,
-             .idx = top_idx.data,
-             .wts = top_wts.data,
-             .hidden = shape.hidden,
-             .experts = shape.experts,
-             .top_k = shape.top_k,
-             .workspace = {state_->router_scratch, state_->router_scratch_bytes,
-                           state_->router_counters, state_->router_counter_bytes},
-             .score = RouterScore::softmax,
-             .extra_row_w_bf16 = piggyback_gate ? mw.shared_gate_inp.data : nullptr,
-             .extra_row_out_bf16 = piggyback_gate ? shared_gate_logit.data : nullptr},
-            cfg_.facts, cfg_.profile.precision.paths, c.stream);
+        constexpr int k_router_strip = kernels::dense::k_max_batch_decode_m;
+        for (int off = 0; off < tokens; off += k_router_strip) {
+            const int n = std::min(k_router_strip, tokens - off);
+            kernels::dense::router(
+                {.x_bf16 = x.data + static_cast<std::size_t>(off) * static_cast<std::size_t>(shape.hidden),
+                 .m = n,
+                 .w_bf16 = mw.router_w,
+                 .idx = top_idx.data + static_cast<std::size_t>(off) * static_cast<std::size_t>(shape.top_k),
+                 .wts = top_wts.data + static_cast<std::size_t>(off) * static_cast<std::size_t>(shape.top_k),
+                 .hidden = shape.hidden,
+                 .experts = shape.experts,
+                 .top_k = shape.top_k,
+                 .workspace = {state_->router_scratch, state_->router_scratch_bytes,
+                               state_->router_counters, state_->router_counter_bytes},
+                 .score = RouterScore::softmax,
+                 .extra_row_w_bf16 = piggyback_gate ? mw.shared_gate_inp.data : nullptr,
+                 .extra_row_out_bf16 =
+                     piggyback_gate ? (shared_gate_logit.data + static_cast<std::size_t>(off))
+                                    : nullptr},
+                cfg_.facts, cfg_.profile.precision.paths, c.stream);
+        }
         if (active_rows_dev != nullptr && tokens > 1 && !cache.active()) {
             hybrid_ops::mask_inactive_router_rows(top_idx.data, top_wts.data, tokens, shape.top_k,
                                                   active_rows_dev, c.stream);

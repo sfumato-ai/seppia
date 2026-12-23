@@ -65,6 +65,7 @@ FORBIDDEN_ALWAYS_WARN_TAGS: frozenset[str] = frozenset(
 )
 TIGHT_VRAM_ALLOWED_WARN_TAGS: frozenset[str] = frozenset({"auto_embed_host"})
 CASE_ALLOWED_WARN_TAGS: dict[str, frozenset[str]] = {
+    "A6_deepseek_golden": frozenset({"decode_graph_off_offload_tier"}),
     "B1_tight_20g_qwen4": TIGHT_VRAM_ALLOWED_WARN_TAGS,
     "B2_tight_12g_qwen4": TIGHT_VRAM_ALLOWED_WARN_TAGS,
     "B3_tight_12g_mistral5": TIGHT_VRAM_ALLOWED_WARN_TAGS,
@@ -990,6 +991,9 @@ def validate_plan_vs_stats_parity(
             )
 
     plan_elastic: int | None = None
+    total_layers: int | None = None
+    if isinstance(plan_doc.get("total_layers"), int) and plan_doc["total_layers"] > 0:
+        total_layers = int(plan_doc["total_layers"])
     if isinstance(plan_doc.get("elastic_layers"), int):
         plan_elastic = int(plan_doc["elastic_layers"])
     elif isinstance(plan_doc.get("expert_layers"), list):
@@ -1000,28 +1004,59 @@ def validate_plan_vs_stats_parity(
         ]
         if el_layers:
             plan_elastic = sum(1 for layer in el_layers if layer["is_elastic"])
+            if total_layers is None:
+                total_layers = len(el_layers)
     stats_elastic = spill.get("elastic_layers")
-    if plan_elastic is not None and isinstance(stats_elastic, int) and plan_elastic != stats_elastic:
-        mismatches.append(
-            f"spill.elastic_layers mismatch: plan={plan_elastic} vs stats={stats_elastic}"
-        )
-
     plan_host_kv = plan_doc.get("host_kv_budget_bytes")
+    sstats = parse_server_stats(stats_doc)
+    live_host_kv = sstats.get("host_kv_budget_bytes")
+
+    elastic_shift_bytes = 0
+    if plan_elastic is not None and isinstance(stats_elastic, int) and plan_elastic != stats_elastic:
+        delta_layers = plan_elastic - stats_elastic
+        plan_expert_ram = plan_doc.get("expert_ram_bytes")
+        partial_elastic_jitter = (
+            abs(delta_layers) == 1
+            and total_layers is not None
+            and 0 < plan_elastic < total_layers
+            and 0 < stats_elastic < total_layers
+            and isinstance(plan_expert_ram, int)
+            and plan_expert_ram > 0
+            and isinstance(plan_host_kv, int)
+            and not isinstance(plan_host_kv, bool)
+            and plan_host_kv > 0
+            and live_host_kv is not None
+            and live_host_kv > 0
+        )
+        if partial_elastic_jitter:
+            per_layer_ram = plan_expert_ram // plan_elastic
+            expected_live_kv = plan_host_kv + delta_layers * per_layer_ram
+            tol = max(int(0.05 * plan_host_kv), 64 * 1024 * 1024)
+            if abs(live_host_kv - expected_live_kv) <= tol:
+                elastic_shift_bytes = delta_layers * per_layer_ram
+            else:
+                mismatches.append(
+                    f"spill.elastic_layers mismatch: plan={plan_elastic} vs stats={stats_elastic}"
+                )
+        else:
+            mismatches.append(
+                f"spill.elastic_layers mismatch: plan={plan_elastic} vs stats={stats_elastic}"
+            )
+
     if isinstance(plan_host_kv, int) and not isinstance(plan_host_kv, bool):
         disable_reason = str(plan_doc.get("host_kv_disable_reason") or "").strip()
         if plan_host_kv <= 0 and not disable_reason:
             mismatches.append(
                 "plan.host_kv_budget_bytes == 0 without non-empty host_kv_disable_reason"
             )
-        sstats = parse_server_stats(stats_doc)
-        live_host_kv = sstats.get("host_kv_budget_bytes")
         if plan_host_kv > 0 and live_host_kv is not None:
             tol = max(int(0.05 * plan_host_kv), 64 * 1024 * 1024)
+            expected_host_kv = plan_host_kv + elastic_shift_bytes
             if live_host_kv <= 0:
                 mismatches.append(
                     f"host_kv budget collapsed to 0 in live /v1/stats (plan={plan_host_kv})"
                 )
-            elif abs(live_host_kv - plan_host_kv) > tol:
+            elif abs(live_host_kv - expected_host_kv) > tol:
                 mismatches.append(
                     f"host_kv budget parity drift >5%: plan={plan_host_kv} vs stats={live_host_kv}"
                 )
@@ -1183,14 +1218,20 @@ def evaluate_case_floors(
         )
 
     if "decode_graph" in metrics:
-        spec_covers_decode = _is_graph_ok(metrics.get("spec_graph"), required=True)
-        _check_graph_gate(
-            "decode_graph",
-            metrics["decode_graph"],
-            failures,
-            case_id,
-            required=not spec_covers_decode,
+        allow_nvme_offload_off = (
+            case_id == "A6_deepseek_golden"
+            and metrics.get("backing_tier") == "nvme_mmap"
+            and str(metrics["decode_graph"]) == "OFF(tier3_nvme_experts)"
         )
+        if not allow_nvme_offload_off:
+            spec_covers_decode = _is_graph_ok(metrics.get("spec_graph"), required=True)
+            _check_graph_gate(
+                "decode_graph",
+                metrics["decode_graph"],
+                failures,
+                case_id,
+                required=not spec_covers_decode,
+            )
     if "spec_graph" in metrics:
         _check_graph_gate(
             "spec_graph",

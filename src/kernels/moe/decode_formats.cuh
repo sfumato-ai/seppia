@@ -435,19 +435,33 @@ __device__ __forceinline__ void decode_row_chunk32(const uint8_t* row_data, cons
         const int half = sub >> 2;
         const int shift = 2 * (sub & 3);
         const uint8_t m_bit = static_cast<uint8_t>(1u << sub);
-        const float d = quant_f16_to_f32(load_u16_unaligned(blk + 108));
-        const float ds0 = d * static_cast<float>(q3_k_scale_at(blk + 96, 2 * sub + 0));
-        const float ds1 = d * static_cast<float>(q3_k_scale_at(blk + 96, 2 * sub + 1));
         const uint8_t* hm = blk;
         const uint8_t* q = blk + 32 + half * 32;
+        {
+            const float ds = quant_f16_to_f32(load_u16_unaligned(blk + 108)) *
+                             static_cast<float>(q3_k_scale_at(blk + 96, 2 * sub + 0));
 #pragma unroll
-        for (int i = 0; i < 16; ++i) {
-            const float ds = (i < 8) ? ds0 : ds1;
-            const int q0 =
-                static_cast<int>((q[2 * i] >> shift) & 3u) - ((hm[2 * i] & m_bit) ? 0 : 4);
-            const int q1 =
-                static_cast<int>((q[2 * i + 1] >> shift) & 3u) - ((hm[2 * i + 1] & m_bit) ? 0 : 4);
-            out_bf16x2[i] = pack_bf16x2(ds * static_cast<float>(q0), ds * static_cast<float>(q1));
+            for (int i = 0; i < 8; ++i) {
+                const int q0 =
+                    static_cast<int>((q[2 * i] >> shift) & 3u) - ((hm[2 * i] & m_bit) ? 0 : 4);
+                const int q1 = static_cast<int>((q[2 * i + 1] >> shift) & 3u) -
+                               ((hm[2 * i + 1] & m_bit) ? 0 : 4);
+                out_bf16x2[i] =
+                    pack_bf16x2(ds * static_cast<float>(q0), ds * static_cast<float>(q1));
+            }
+        }
+        {
+            const float ds = quant_f16_to_f32(load_u16_unaligned(blk + 108)) *
+                             static_cast<float>(q3_k_scale_at(blk + 96, 2 * sub + 1));
+#pragma unroll
+            for (int i = 8; i < 16; ++i) {
+                const int q0 =
+                    static_cast<int>((q[2 * i] >> shift) & 3u) - ((hm[2 * i] & m_bit) ? 0 : 4);
+                const int q1 = static_cast<int>((q[2 * i + 1] >> shift) & 3u) -
+                               ((hm[2 * i + 1] & m_bit) ? 0 : 4);
+                out_bf16x2[i] =
+                    pack_bf16x2(ds * static_cast<float>(q0), ds * static_cast<float>(q1));
+            }
         }
     } else if constexpr (k_fmt == ExpertFormat::q4_k || k_fmt == ExpertFormat::q5_k) {
         constexpr bool k_q5 = (k_fmt == ExpertFormat::q5_k);

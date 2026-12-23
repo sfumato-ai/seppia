@@ -254,10 +254,13 @@ constexpr bool moe_cache_fits_decode(bool cache_active, int live_slots, int fetc
 
 constexpr bool should_use_prefill_moe(bool is_prefill, int tokens, int decode_limit,
                                       bool cache_active, int live_slots, int fetch_scratch_slots,
-                                      int experts, int top_k) noexcept {
+                                      int experts, int top_k,
+                                      bool allow_chunked_decode = false) noexcept {
     const bool fits_cache =
         moe_cache_fits_decode(cache_active, live_slots, fetch_scratch_slots, experts, tokens, top_k);
-    return is_prefill || !fits_cache || tokens > decode_limit;
+    if (is_prefill || !fits_cache) return true;
+    if (allow_chunked_decode && tokens <= 64) return false;
+    return tokens > decode_limit;
 }
 
 struct MropeImageSpan {

@@ -515,15 +515,15 @@ int main() {
         lt_mxfp8.rows = 2048;
         lt_mxfp8.cols = 2048;
         lt_mxfp8.format = DenseFormat::mxfp8;
-        static_assert(kernels::dense::k_mxfp8_lt_min_m == 16);
+        static_assert(kernels::dense::k_mxfp8_lt_min_m == 33);
         static_assert(kernels::dense::k_mxfp8_lt_mid_min_m == 48);
         static_assert(kernels::dense::k_mxfp8_lt_wide_min_m == 96);
         for (const gpu::Facts& f : {sm120_facts, pro6000_facts}) {
-            SEPPIA_TEST_EQ(kernels::dense::mxfp8_cublaslt_min_m(lt_mxfp8, f), 16);
-            for (int m : {1, 8, 9, 12, 15}) {
+            SEPPIA_TEST_EQ(kernels::dense::mxfp8_cublaslt_min_m(lt_mxfp8, f), 33);
+            for (int m : {1, 8, 9, 12, 16, 24, 32}) {
                 SEPPIA_TEST_CHECK(!kernels::dense::supports_mxfp8_cublaslt_shape(lt_mxfp8, m, f));
             }
-            for (int m : {16, 20, 24, 32, 48, 64}) {
+            for (int m : {33, 40, 48, 64}) {
                 SEPPIA_TEST_CHECK(kernels::dense::supports_mxfp8_cublaslt_shape(lt_mxfp8, m, f));
                 SEPPIA_TEST_CHECK(
                     !kernels::dense::supports_mxfp8_cublaslt_shape(lt_mxfp8, m, non_sm120_facts));

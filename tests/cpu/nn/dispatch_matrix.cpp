@@ -829,6 +829,11 @@ void test_split_mlp_dispatch_matrix() {
                         }
                         if (packed && fmt == weights::DenseFormat::mxfp8 && hidden == 2048 &&
                             m == 32) {
+                            SEPPIA_TEST_EQ(lin_chosen[k_sm120a_5090], nn::LinearPath::mx_mma);
+                            SEPPIA_TEST_EQ(lin_chosen[k_sm120a_pro6000], nn::LinearPath::mx_mma);
+                        }
+                        if (packed && fmt == weights::DenseFormat::mxfp8 && hidden == 2048 &&
+                            m == 64) {
                             SEPPIA_TEST_EQ(lin_chosen[k_sm120a_5090], nn::LinearPath::mxfp8_lt);
                             SEPPIA_TEST_EQ(lin_chosen[k_sm120a_pro6000], nn::LinearPath::mxfp8_lt);
                             SEPPIA_TEST_EQ(chosen[k_sm120a_5090],
@@ -838,7 +843,7 @@ void test_split_mlp_dispatch_matrix() {
                         }
 #ifdef SEPPIA_HAS_SM120A
                         if (packed && fmt == weights::DenseFormat::mxfp8 && hidden == 9984 &&
-                            m == 32) {
+                            m == 64) {
                             SEPPIA_TEST_EQ(lin_chosen[k_sm120a_5090],
                                            nn::LinearPath::block_gemm_120a);
                             SEPPIA_TEST_EQ(lin_chosen[k_sm120a_pro6000],

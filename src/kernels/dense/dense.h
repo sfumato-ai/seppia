@@ -17,7 +17,7 @@ namespace seppia::kernels::dense {
 
 inline constexpr int k_max_decode_m = 8;
 inline constexpr int k_mx_mma_max_m = 63;
-inline constexpr int k_mxfp8_lt_min_m = 16;
+inline constexpr int k_mxfp8_lt_min_m = 33;
 inline constexpr int k_mxfp8_lt_mid_min_m = 48;
 inline constexpr int k_mxfp8_lt_wide_min_m = 96;
 inline constexpr int k_max_batch_decode_m = 32;

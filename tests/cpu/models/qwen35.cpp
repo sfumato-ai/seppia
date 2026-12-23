@@ -410,6 +410,14 @@ void test_spilled_moe_split_fill_eligibility() {
     SEPPIA_TEST_CHECK(s8tc_m2 && s8tc_m8 && !s8tc_q6k);
     SEPPIA_TEST_CHECK(
         !q35::use_prefill_moe_path(false, 8, 64, true, 64, 64, cfg.experts, cfg.top_k));
+    SEPPIA_TEST_CHECK(
+        q35::use_prefill_moe_path(false, 64, 32, false, 256, 0, cfg.experts, cfg.top_k, false));
+    SEPPIA_TEST_CHECK(
+        !q35::use_prefill_moe_path(false, 64, 32, false, 256, 0, cfg.experts, cfg.top_k, true));
+    SEPPIA_TEST_CHECK(
+        q35::use_prefill_moe_path(false, 65, 32, false, 256, 0, cfg.experts, cfg.top_k, true));
+    SEPPIA_TEST_CHECK(
+        q35::use_prefill_moe_path(true, 64, 32, false, 256, 0, cfg.experts, cfg.top_k, true));
 
     SEPPIA_TEST_CHECK(
         kernels::moe::can_split_moe_fill(2, 64, cfg.experts, 2, s8tc_m2, true, false));

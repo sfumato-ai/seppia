@@ -2435,13 +2435,16 @@ void Qwen4Runtime::run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw,
     const bool can_nvfp4 =
         !is_prefill && !has_expert_lora &&
         kernels::moe::supports_nvfp4_bf16tc_decode(lw.moe.experts, tokens, shape);
+    const bool allow_chunked_decode =
+        (lw.moe.experts.w13_format == weights::ExpertFormat::nvfp4 ||
+         lw.moe.experts.w13_format == weights::ExpertFormat::mxfp4);
     const bool use_prefill_moe =
         use_spill_moe
             ? (is_prefill && (spill_staged_prefill || c.is_measuring() ||
                               tokens > k_spill_max_decode_rows))
             : should_use_prefill_moe(is_prefill, tokens, decode_limit, cache.active(),
                                      cache.live_slots, cache.fetch_scratch_slots, shape.experts,
-                                     shape.top_k);
+                                     shape.top_k, allow_chunked_decode);
     const bool piggyback_gate =
         !use_prefill_moe && lw.moe.shared_gate_inp.format == weights::DenseFormat::bf16 &&
         lw.moe.shared_gate_inp.rows == 1 && lw.moe.shared_gate_inp.cols == shape.hidden &&

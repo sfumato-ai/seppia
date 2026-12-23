@@ -1187,15 +1187,9 @@ MemoryPlan plan_memory(std::span<const DeviceSnapshot> devices, const HostSnapsh
         if (keep_vision_resident && !fp.moe_layers.empty()) {
             std::vector<LayerExpertPlan> probe_layers;
             std::vector<CardAllocation> probe_cards(active_devices.size());
-            const bool fits_without_vis =
-                probe_usable >= base_need_no_vis &&
-                try_full_resident_moe(active_devices, res_budgets, probe_usable - base_need_no_vis,
-                                      fp, probe_layers, probe_cards);
-            if (fits_without_vis) {
-                keep_vision_resident = try_full_resident_moe(
-                    active_devices, res_budgets, probe_usable - base_need_vis, fp, probe_layers,
-                    probe_cards);
-            }
+            keep_vision_resident = try_full_resident_moe(
+                active_devices, res_budgets, probe_usable - base_need_vis, fp, probe_layers,
+                probe_cards);
         }
         if (!keep_vision_resident) {
             const bool can_dynamic =
@@ -1432,10 +1426,24 @@ MemoryPlan plan_memory(std::span<const DeviceSnapshot> devices, const HostSnapsh
         const std::size_t res_kv_after_pool = vram::sat_sub(res_kv_avail_now, min_pool_floor);
         if (need_full_kv_with_oh > res_kv_after_pool) {
             bool covered_by_elastic = false;
+            std::size_t all_elastic_moe_bytes = 0;
+            for (std::size_t i = 0; i < fp.moe_layers.size(); ++i) {
+                const LayerExpertFootprint& l = fp.moe_layers[i];
+                const LayerExpertPlan& lp = plan.expert_layers[i];
+                if (lp.peer_vram_slots > 0 || lp.primary_vram_slots < l.experts) continue;
+                all_elastic_moe_bytes = vram::sat_add(
+                    all_elastic_moe_bytes,
+                    vram::mul_div_floor(static_cast<std::size_t>(l.experts), l.expert_slab_bytes,
+                                        1));
+            }
+            const bool auto_ple_fits_with_elastic =
+                !is_fixed_ctx
+                    ? (fp.aux_mmap_bytes <= moe_host_cap)
+                    : (vram::sat_add(all_elastic_moe_bytes, fp.aux_mmap_bytes) <= moe_host_cap);
             const std::size_t elastic_ple_reserve =
                 (fp.aux_mmap_bytes > 0 && !primary.is_unified_memory &&
                  (req.ple_io == PleIoPreference::ram ||
-                  (req.ple_io == PleIoPreference::auto_pick && fp.aux_mmap_bytes <= moe_host_cap)))
+                  (req.ple_io == PleIoPreference::auto_pick && auto_ple_fits_with_elastic)))
                     ? fp.aux_mmap_bytes
                     : std::size_t{0};
             const std::size_t moe_host_after_ple = vram::sat_sub(moe_host_cap, elastic_ple_reserve);
@@ -1819,22 +1827,21 @@ MemoryPlan plan_memory(std::span<const DeviceSnapshot> devices, const HostSnapsh
         (!req.moe_host_bytes.has_value() ||
          *req.moe_host_bytes <= vram::sat_sub(rem_pin_cap, fp.aux_mmap_bytes))) {
         std::size_t required_moe_ram = 0;
-        if (!fp.supports_nvme_experts) {
-            for (std::size_t i = 0; i < fp.moe_layers.size(); ++i) {
-                const LayerExpertFootprint& l = fp.moe_layers[i];
-                const LayerExpertPlan& lp = plan.expert_layers[i];
-                if (lp.peer_vram_slots > 0 ||
-                    (lp.primary_vram_slots >= l.experts && !lp.is_elastic)) {
-                    continue;
-                }
-                required_moe_ram = vram::sat_add(
-                    required_moe_ram,
-                    vram::mul_div_floor(static_cast<std::size_t>(l.experts), l.expert_slab_bytes,
-                                        1));
+        for (std::size_t i = 0; i < fp.moe_layers.size(); ++i) {
+            const LayerExpertFootprint& l = fp.moe_layers[i];
+            const LayerExpertPlan& lp = plan.expert_layers[i];
+            if (lp.peer_vram_slots > 0 ||
+                (lp.primary_vram_slots >= l.experts && !lp.is_elastic)) {
+                continue;
             }
+            required_moe_ram = vram::sat_add(
+                required_moe_ram,
+                vram::mul_div_floor(static_cast<std::size_t>(l.experts), l.expert_slab_bytes, 1));
         }
         const std::size_t moe_budget_left = vram::sat_sub(rem_pin_cap, fp.aux_mmap_bytes);
-        if (fp.supports_nvme_experts || required_moe_ram <= moe_budget_left) {
+        const bool allow_nvme_tradeoff =
+            fp.supports_nvme_experts && !is_fixed_ctx && !any_elastic_full;
+        if (required_moe_ram <= moe_budget_left || allow_nvme_tradeoff) {
             plan.resolved_ple_io = PleIoPreference::ram;
             plan.ple_host_ram_bytes = fp.aux_mmap_bytes;
             rem_pin_cap -= fp.aux_mmap_bytes;

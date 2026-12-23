@@ -1034,7 +1034,7 @@ def build_tiny_deepseek_gguf(out_path: Path) -> Path:
         w.add_tensor_bf16(p + "attn_o_a.weight", (o_groups * o_lora, group_in), _det_weight_list(o_groups * o_lora * group_in, 0.04, s + 14))
         w.add_tensor_bf16(p + "attn_o_b.weight", (hidden, o_groups * o_lora), _det_weight_list(hidden * o_groups * o_lora, 0.06, s + 15))
         w.add_tensor_f32(p + "attn_sinks.weight", (q_heads,), [0.10 + 0.02 * (i % 4) for i in range(q_heads)])
-        w.add_tensor_bf16(p + "ffn_gate_inp.weight", (experts, hidden), _det_weight_list(experts * hidden, 0.70, s + 21))
+        w.add_tensor_bf16(p + "ffn_gate_inp.weight", (experts, hidden), _det_weight_list(experts * hidden, 1.50, s + 21))
         w.add_tensor_f32(p + "exp_probs_b.bias", (experts,), [0.02 * ((i % 4) - 1.5) for i in range(experts)])
         w.add_tensor_bf16(p + "ffn_gate_shexp.weight", (sh_inter, hidden), _det_weight_list(sh_inter * hidden, 0.06, s + 22))
         w.add_tensor_bf16(p + "ffn_up_shexp.weight", (sh_inter, hidden), _det_weight_list(sh_inter * hidden, 0.06, s + 23))

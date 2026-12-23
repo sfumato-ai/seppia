@@ -1324,6 +1324,10 @@ void test_spilled_moe_decode_routing_sweep() {
     SEPPIA_TEST_CHECK(q4::should_use_prefill_moe(false, 16, 32, true, 19, 64, k_exp, k_tk));
     SEPPIA_TEST_CHECK(q4::should_use_prefill_moe(false, 32, 32, true, 191, 64, k_exp, k_tk));
     SEPPIA_TEST_CHECK(!q4::should_use_prefill_moe(false, 32, 32, true, 192, 64, k_exp, k_tk));
+    SEPPIA_TEST_CHECK(q4::should_use_prefill_moe(false, 64, 32, false, 256, 0, k_exp, k_tk, false));
+    SEPPIA_TEST_CHECK(!q4::should_use_prefill_moe(false, 64, 32, false, 256, 0, k_exp, k_tk, true));
+    SEPPIA_TEST_CHECK(q4::should_use_prefill_moe(false, 65, 32, false, 256, 0, k_exp, k_tk, true));
+    SEPPIA_TEST_CHECK(q4::should_use_prefill_moe(true, 64, 32, false, 256, 0, k_exp, k_tk, true));
 }
 
 void test_device_drafts_need_gpu_side_token_tables() {

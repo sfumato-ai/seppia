@@ -1153,6 +1153,38 @@ def test_repeat_cache_shift_tie_and_drift() -> None:
         srv2.server_close()
 
 
+def test_recipient_header_think_logprob_alignment() -> None:
+    def _row(tok: str, lp: float, tops: list[tuple[str, float]]) -> dict[str, Any]:
+        return {
+            "token": tok,
+            "logprob": lp,
+            "top_logprobs": [{"token": t, "logprob": p} for t, p in tops],
+        }
+
+    lp_payload = {
+        "text": "<think>We need to define convention:</think>",
+        "logprobs": [
+            _row("<|channel>", -0.001, [("<|channel>", -0.001)]),
+            _row("thought", -0.001, [("thought", -0.001)]),
+            _row("\n", -0.001, [("\n", -0.001)]),
+            _row("We need to define ", -0.01, [("We need to define ", -0.01)]),
+            _row("convention:", -0.50, [("convention:", -0.50), ("what", -0.51)]),
+        ],
+    }
+    failures: list[str] = []
+    ok, info = csi._check_batch_equal(
+        "repeat[code]",
+        {"text": "<think>We need to define convention:</think>", "finish_reason": "length"},
+        {"text": "<think>We need to define what</think>", "finish_reason": "length"},
+        strict_batch_exact=False,
+        max_logprob_gap=0.15,
+        fetch_solo_logprobs=lambda: lp_payload,
+        failures=failures,
+    )
+    assert ok and not failures and info is not None, (ok, failures, info)
+    assert abs(info["gap_nats"] - 0.01) < 1e-4, info
+
+
 def main() -> int:
     test_clean_pass_and_save_compare_ref()
     test_repeat_determinism_failure()
@@ -1171,7 +1203,8 @@ def main() -> int:
     test_tekken_think_tag_logprob_tie_alignment()
     test_think_end_stripped_whitespace_logprob_alignment()
     test_repeat_cache_shift_tie_and_drift()
-    print("PASS test_check_serve_identity (17/17)")
+    test_recipient_header_think_logprob_alignment()
+    print("PASS test_check_serve_identity (18/18)")
     return 0
 
 
