@@ -1152,6 +1152,8 @@ if(SEPPIA_BUILD_TESTS)
                   seppia_models_registry_host seppia_model_qwen4_host seppia_model_qwen35_host
                   seppia_model_nemochonk_host seppia_model_deepseek_host seppia_model_inkling2_host
                   seppia_text nlohmann_json::nlohmann_json)
+  add_test(NAME planner_exhaustive COMMAND test_planner_properties --exhaustive)
+  set_tests_properties(planner_exhaustive PROPERTIES LABELS "cpu" TIMEOUT 360)
   seppia_add_test(cpu mixed_prefill_decode_fairness tests/cpu/engine/mixed_prefill_decode_fairness.cpp
                   seppia_serve seppia_engine_host seppia_models_common_host seppia_model_qwen4_host
                   httplib::httplib nlohmann_json::nlohmann_json)
