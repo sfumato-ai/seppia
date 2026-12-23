@@ -3203,11 +3203,11 @@ void Qwen4Runtime::forward_step(nn::Ctx& c, const StepGraphKey& key,
                                               state_->pruned_unembed.index, ids_dst + off, pws,
                                               c.stream, nullptr, 0.0f);
             } else {
-                kernels::head::pruned::topk(h_ptr, slice_m, top_k, state_->pruned_unembed.weights,
-                                            state_->pruned_unembed.index,
-                                            row_ptr(ids_dst, off, top_k),
-                                            row_ptr(vals_dst, off, top_k), pws, c.stream, nullptr,
-                                            false);
+                kernels::head::pruned::topk(
+                    h_ptr, slice_m, top_k, state_->pruned_unembed.weights,
+                    state_->pruned_unembed.index, row_ptr(ids_dst, off, top_k),
+                    row_ptr(vals_dst, off, top_k), pws, c.stream, nullptr, false,
+                    is_solo_mega ? &state_->step_in_dev->solo_args.top_k : nullptr);
             }
         }
     };

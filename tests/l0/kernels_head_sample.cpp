@@ -1,14 +1,18 @@
 #include "test_gpu_utils.h"
 
 #include "kernels/head/head.h"
+#include "kernels/head/pruned_unembed.h"
+#include "models/common/hybrid.h"
 #include "models/common/sampler.h"
 #include "models/common/spec/round.h"
 #include "models/inkling2/arch.h"
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <numeric>
 #include <string_view>
 #include <vector>
@@ -139,6 +143,157 @@ std::vector<double> probs_oracle(const float* logits, int n, const head::Samplin
         for (double& v : pr) v /= kept;
     }
     return pr;
+}
+
+void test_active_topk_graph(const GpuContext& ctx) {
+    using models::hybrid_ops::SoloStepArgs;
+    constexpr int m = 8;
+    constexpr int rows = 257;
+    constexpr int cols = 512;
+    constexpr int stride = head::pruned::k_max_top_k;
+    std::vector<uint8_t> qs(sz(rows, cols));
+    for (int r = 0; r < rows; ++r) {
+        std::fill_n(qs.data() + sz(r, cols), cols, static_cast<uint8_t>((r / 2) % 113 - 56));
+    }
+    const DeviceArray<uint8_t> data(qs);
+    const DeviceArray<uint16_t> scales(std::vector<uint16_t>(sz(rows, cols / 32), 0x3800));
+    weights::Dense w{};
+    w.data = data.get();
+    w.scales = scales.get();
+    w.rows = rows;
+    w.cols = cols;
+    w.format = weights::DenseFormat::q8_0;
+    std::vector<float> x(sz(m, cols), 1.0f / cols);
+    x[0] = 1.5f / cols;
+    std::fill_n(x.data() + sz(5, cols), cols, -1.0f / cols);
+    std::fill_n(x.data() + sz(6, cols), cols, -0.0f);
+    x[sz(7, cols)] = std::numeric_limits<float>::quiet_NaN();
+    const DeviceArray<uint16_t> input(to_bf16(x));
+    DeviceArray<uint8_t> index(head::pruned::index_bytes(rows, cols).total_bytes);
+    DeviceArray<uint8_t> scratch(head::pruned::workspace_bytes(m, rows));
+    auto idx = head::pruned::bind_index(index.get(), index.bytes(), rows, cols, ctx.facts.sms,
+                                        head::pruned::default_mma_mode(ctx.facts.cc_major));
+    const head::pruned::Workspace ws{scratch.get(), scratch.bytes()};
+    head::pruned::build(w, idx, ctx.stream.get());
+    ctx.sync();
+
+    auto chain = kernels::make_linear_tree_spec(m);
+    for (int i = 1; i < m; ++i) chain.tokens[i] = 224;
+    const DeviceArray<kernels::TreeSpec> spec(std::vector<kernels::TreeSpec>{chain});
+    DeviceArray<SoloStepArgs> args(1);
+    cuda::PinnedHost staged(sizeof(SoloStepArgs));
+    const void* mapped = staged.device_ptr();
+    cuda::Event consumed = cuda::Event::create();
+    struct Output {
+        DeviceArray<int32_t> ids{sz(m, stride)};
+        DeviceArray<float> vals{sz(m, stride)};
+        DeviceArray<head::pruned::Stats> stats{1};
+        DeviceArray<head::AcceptResult> accept{1};
+        DeviceArray<kernels::TreeCommit> commit{1};
+        DeviceArray<int32_t> emitted{m};
+    } full, prefix;
+    DeviceArray<int32_t> packed_ids(sz(m, stride));
+    DeviceArray<float> packed_vals(sz(m, stride));
+    bool reduced = false;
+    for (const bool rounded : {false, true}) {
+        const auto verify = [&](Output& out, const int32_t* limit) {
+            head::pruned::topk(input.get(), m, stride, w, idx, out.ids.get(), out.vals.get(), ws,
+                                ctx.stream.get(), out.stats.get(), rounded, limit);
+        };
+        const bool capture_input = rounded && mapped != nullptr;
+        cuda::Graph graph;
+        graph.capture(ctx.stream.get(), [&] {
+            if (capture_input) {
+                CUDA_CHECK(cudaMemcpyAsync(args.get(), mapped, sizeof(SoloStepArgs),
+                                           cudaMemcpyDefault, ctx.stream.get()));
+                consumed.record_external(ctx.stream.get());
+            }
+            verify(full, nullptr);
+            verify(prefix, &args.get()->top_k);
+            models::hybrid_ops::verify_accept_tree_topk_dev(
+                prefix.ids.get(), prefix.vals.get(), stride, spec.get(), args.get(),
+                prefix.accept.get(), prefix.commit.get(), prefix.emitted.get(), ctx.stream.get());
+        });
+        graph.instantiate(ctx.stream.get());
+        for (int i = -2; i <= stride; ++i) {
+            SoloStepArgs a{};
+            a.top_k = i < 1 ? (i == -2 ? stride + 1 : i)
+                            : (i % 2 == 0 ? stride + 1 - i / 2 : (i + 1) / 2);
+            a.rng_seed = 42u + static_cast<uint64_t>(i + 2);
+            a.rng_counter = rounded ? ~uint64_t{3} : a.rng_seed * 17;
+            a.temperature = 0.85f;
+            a.top_p = rounded ? 0.95f : 1.0f;
+            a.min_p = rounded ? 0.01f : 0.0f;
+            a.softcap = rounded ? 30.0f : 0.0f;
+            std::memcpy(staged.data(), &a, sizeof(a));
+            if (!capture_input) {
+                CUDA_CHECK(cudaMemcpyAsync(args.get(), staged.data(), sizeof(a),
+                                           cudaMemcpyHostToDevice, ctx.stream.get()));
+                consumed.record(ctx.stream.get());
+            }
+            prefix.ids.poison(rounded ? 0x00 : 0xFF, ctx.stream.get());
+            prefix.vals.poison(rounded ? 0x7F : 0xFF, ctx.stream.get());
+            graph.launch(ctx.stream.get());
+            cuda::sync_stage(consumed);
+            std::memset(staged.data(), 0xFF, sizeof(a));
+            const int k = a.top_k >= 1 && a.top_k <= stride ? a.top_k : stride;
+            CUDA_CHECK(cudaMemcpy2DAsync(packed_ids.get(), sz(k) * sizeof(int32_t), full.ids.get(),
+                                         stride * sizeof(int32_t), sz(k) * sizeof(int32_t), m,
+                                         cudaMemcpyDeviceToDevice, ctx.stream.get()));
+            CUDA_CHECK(cudaMemcpy2DAsync(packed_vals.get(), sz(k) * sizeof(float), full.vals.get(),
+                                         stride * sizeof(float), sz(k) * sizeof(float), m,
+                                         cudaMemcpyDeviceToDevice, ctx.stream.get()));
+            head::verify_accept_tree_topk(
+                packed_ids.get(), packed_vals.get(), k, spec.get(),
+                {a.temperature, k, a.top_p, a.softcap, a.min_p}, a.rng_seed, a.rng_counter,
+                full.accept.get(), full.commit.get(), full.emitted.get(), ctx.stream.get());
+            ctx.sync();
+            const auto full_ids = full.ids.download();
+            const auto ids = prefix.ids.download();
+            const auto full_vals = full.vals.download();
+            const auto vals = prefix.vals.download();
+            SEPPIA_TEST_EQ(ids[0], 224);
+            SEPPIA_TEST_EQ(vals[0], rounded ? 28.0f : 28.0f * (1.0f + 0.5f / cols));
+            if (k > 1) SEPPIA_TEST_EQ(ids[1], 225);
+            for (int j = 0; j < k; ++j) {
+                SEPPIA_TEST_EQ(ids[sz(6, stride) + sz(j)], j);
+                SEPPIA_TEST_EQ(std::bit_cast<uint32_t>(vals[sz(6, stride) + sz(j)]), 0u);
+                SEPPIA_TEST_EQ(ids[sz(7, stride) + sz(j)], -1);
+                SEPPIA_TEST_EQ(vals[sz(7, stride) + sz(j)], -std::numeric_limits<float>::infinity());
+            }
+            for (int row = 0; row < m; ++row) {
+                for (int j = 0; j < stride; ++j) {
+                    const auto off = sz(row, stride) + sz(j);
+                    SEPPIA_TEST_EQ(ids[off], j < k ? full_ids[off] : (rounded ? 0 : -1));
+                    const uint32_t bits = std::bit_cast<uint32_t>(full_vals[off]);
+                    const uint32_t tail = rounded ? 0x7F7F7F7Fu : 0xFFFFFFFFu;
+                    SEPPIA_TEST_EQ(std::bit_cast<uint32_t>(vals[off]), j < k ? bits : tail);
+                }
+            }
+            const auto ref = full.accept.download()[0];
+            const auto actual = prefix.accept.download()[0];
+            const auto a_path = full.commit.download()[0];
+            const auto b_path = prefix.commit.download()[0];
+            const auto a_tokens = full.emitted.download();
+            const auto b_tokens = prefix.emitted.download();
+            SEPPIA_TEST_EQ(actual.accepted, ref.accepted);
+            SEPPIA_TEST_EQ(actual.next, ref.next);
+            SEPPIA_TEST_EQ(b_path.count, a_path.count);
+            SEPPIA_TEST_EQ(b_path.count, actual.accepted + 1);
+            if (k == 1) SEPPIA_TEST_EQ(actual.accepted, 5);
+            for (int j = 0; j < b_path.count; ++j) {
+                SEPPIA_TEST_EQ(b_path.path[j], a_path.path[j]);
+                SEPPIA_TEST_EQ(b_tokens[sz(j)], a_tokens[sz(j)]);
+            }
+            const auto before = full.stats.download()[0];
+            const auto after = prefix.stats.download()[0];
+            SEPPIA_TEST_CHECK(after.surv3_rows <= before.surv3_rows);
+            SEPPIA_TEST_CHECK(after.surv4_rows <= before.surv4_rows);
+            reduced |= after.surv4_rows < before.surv4_rows;
+        }
+    }
+    SEPPIA_TEST_CHECK(reduced);
+    std::printf("PASS active_topk_graph K=1..64, invalid limits, ties, NaN, RNG and commits\n");
 }
 
 bool test_argmax(const GpuContext& ctx, Rng& rng) {
@@ -1922,6 +2077,7 @@ int main(int argc, char** argv) {
         GpuContext ctx;
         Rng rng(2026);
         bool ok = true;
+        test_active_topk_graph(ctx);
         ok &= test_argmax(ctx, rng);
         ok &= test_probs_and_softcap(ctx, rng);
         ok &= test_sample_seed_and_uniform(ctx, rng);

@@ -15,6 +15,10 @@ namespace seppia::kernels::common {
 inline constexpr int k_max_generic_topk_experts = 65536;
 inline constexpr int k_max_generic_topk = 32;
 
+__device__ __forceinline__ int effective_top_k(int requested, int row_stride) {
+    return requested > 0 && requested < row_stride ? requested : row_stride;
+}
+
 __device__ __forceinline__ bool topk_better(float v_a, int32_t id_a, float v_b, int32_t id_b) {
     if (v_a != v_b) return v_a > v_b;
     return id_a < id_b;

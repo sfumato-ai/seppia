@@ -88,7 +88,7 @@ struct PrunedHead {
         }
         cuda::DeviceBuffer next_idx(idx_bytes);
         cuda::DeviceBuffer next_ws(ws_bytes);
-        const kernels::head::pruned::Index next_index = kernels::head::pruned::bind_index(
+        auto next_index = kernels::head::pruned::bind_index(
             next_idx.data(), idx_bytes, rows, w.cols, facts.sms,
             kernels::head::pruned::default_mma_mode(facts.cc_major));
         const kernels::head::pruned::Workspace next_workspace{next_ws.data(), ws_bytes};

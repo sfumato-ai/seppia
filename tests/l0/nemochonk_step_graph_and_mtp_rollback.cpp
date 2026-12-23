@@ -663,8 +663,8 @@ void test_mtp_step_graph_no_slot_overwrite(const GpuContext& gpu) {
     cuda::Arena idx_arena(idx_bytes.total_bytes);
     cuda::Arena ws_arena(ws_bytes);
     const auto mode = kernels::head::pruned::default_mma_mode(gpu.facts.cc_major);
-    const auto idx = kernels::head::pruned::bind_index(idx_arena.data(), idx_arena.capacity_bytes(),
-                                                       vocab, hidden, gpu.facts.sms, mode);
+    auto idx = kernels::head::pruned::bind_index(idx_arena.data(), idx_arena.capacity_bytes(),
+                                                 vocab, hidden, gpu.facts.sms, mode);
     const kernels::head::pruned::Workspace pws{ws_arena.data(), ws_arena.capacity_bytes()};
     kernels::head::pruned::build(w_unembed, idx, stream);
     CUDA_CHECK(cudaStreamSynchronize(static_cast<cudaStream_t>(stream)));

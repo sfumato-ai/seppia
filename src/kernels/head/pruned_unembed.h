@@ -169,7 +169,11 @@ struct Index {
     int rows = 0;
     int cols = 0;
     int pass1_ctas = 0;
+    int topk_ctas = 0;
+    int device = -1;
     MmaMode mma_mode = MmaMode::auto_select;
+    weights::DenseFormat format{};
+    weights::DenseLayout layout{};
 };
 
 struct Workspace {
@@ -301,7 +305,7 @@ inline Index bind_index(void* base, std::size_t bytes, int rows, int cols = 2304
     return idx;
 }
 
-void build(const weights::Dense& w, const Index& idx, Stream stream);
+void build(const weights::Dense& w, Index& idx, Stream stream);
 
 void argmax(const void* x_bf16, int m, const weights::Dense& w, const Index& idx, int32_t* out,
             const Workspace& ws, Stream stream, Stats* stats_dev = nullptr, float softcap = 30.0f,
@@ -309,6 +313,7 @@ void argmax(const void* x_bf16, int m, const weights::Dense& w, const Index& idx
 
 void topk(const void* x_bf16, int m, int top_k, const weights::Dense& w, const Index& idx,
           int32_t* ids_out, float* vals_out, const Workspace& ws, Stream stream,
-          Stats* stats_dev = nullptr, bool round_bf16_out = true);
+          Stats* stats_dev = nullptr, bool round_bf16_out = true,
+          const int32_t* active_k_dev = nullptr);
 
 }  // namespace seppia::kernels::head::pruned

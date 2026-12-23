@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <string_view>
@@ -58,10 +59,8 @@ struct PrunedHarness {
           cols(cols_) {}
 
     head::pruned::Index idx(int sms = 0,
-                            head::pruned::MmaMode mode = head::pruned::MmaMode::b1_xor) {
-        return sms > 0 ? head::pruned::bind_index(idx_buf.get(), idx_buf.bytes(), rows, cols, sms,
-                                                  mode)
-                       : head::pruned::bind_index(idx_buf.get(), idx_buf.bytes(), rows, cols);
+                            head::pruned::MmaMode mode = head::pruned::MmaMode::auto_select) {
+        return head::pruned::bind_index(idx_buf.get(), idx_buf.bytes(), rows, cols, sms, mode);
     }
 
     head::pruned::Workspace ws() { return {ws_buf.get(), ws_buf.bytes()}; }
@@ -306,9 +305,7 @@ void run_synthetic_suite(const GpuContext& ctx, bool fast) {
 
     DeviceArray<uint16_t> w_bf16(to_bf16(w_host));
     PrunedHarness h(rows, k_hidden);
-    const auto idx_b1 = h.idx(ctx.facts.sms, head::pruned::MmaMode::b1_xor);
-    const auto idx_s8 = h.idx(128, head::pruned::MmaMode::s8);
-    const auto idx_s8_wide = h.idx(188, head::pruned::MmaMode::s8);
+    auto idx_s8 = h.idx(128, head::pruned::MmaMode::s8);
 
     struct CtaExpect { int sms; head::pruned::MmaMode mode; int want; };
     for (const CtaExpect& c : {CtaExpect{82, head::pruned::MmaMode::b1_xor, 164},
@@ -319,12 +316,16 @@ void run_synthetic_suite(const GpuContext& ctx, bool fast) {
         SEPPIA_TEST_EQ(head::pruned::default_pass1_ctas(c.sms, c.mode), c.want);
     }
     SEPPIA_TEST_EQ(idx_s8.pass1_ctas, 256);
-    SEPPIA_TEST_EQ(idx_s8_wide.pass1_ctas, 376);
+    SEPPIA_TEST_EQ(h.idx(188, head::pruned::MmaMode::s8).pass1_ctas, 376);
 
     for (weights::DenseFormat fmt :
          {weights::DenseFormat::int8, weights::DenseFormat::fp8, weights::DenseFormat::bf16}) {
         WeightBundle wb = make_native_weights(w_bf16, rows, k_hidden, fmt, ctx.stream.get());
         head::pruned::build(wb.desc, idx_s8, ctx.stream.get());
+        auto idx_s8_wide = h.idx(188, head::pruned::MmaMode::s8);
+        head::pruned::build(wb.desc, idx_s8_wide, ctx.stream.get());
+        auto idx_b1 = h.idx(ctx.facts.sms, head::pruned::MmaMode::b1_xor);
+        if (ctx.facts.cc_major < 10) head::pruned::build(wb.desc, idx_b1, ctx.stream.get());
         ctx.sync();
         const std::vector<int> m_list = fast ? std::vector<int>{1, 8} : std::vector<int>{1, 2, 3, 4, 5, 6, 7, 8};
         const std::vector<int> k_list = fast ? std::vector<int>{1, 16} : std::vector<int>{1, 8, 16, 32, 64};
@@ -415,7 +416,7 @@ void run_synthetic_q6k_2048_suite(const GpuContext& ctx, bool fast) {
                              w_s8_f32 = decode_s8tc_ref_f32(weights::DenseFormat::q6_k, dm.raw_host, rows, cols);
 
     PrunedHarness h(rows, cols, false);
-    const auto idx = h.idx();
+    auto idx = h.idx();
     head::pruned::build(w_desc, idx, ctx.stream.get());
     ctx.sync();
 
@@ -537,8 +538,254 @@ void run_synthetic_q6k_2048_suite(const GpuContext& ctx, bool fast) {
     std::printf("PASS adversarial NaN/Inf s8tc_q6k_topk sentinel (-1, never INT_MAX)\n");
 }
 
+void verify_active_prefix(const GpuContext& ctx, const DeviceArray<uint16_t>& x, int m,
+                          const weights::Dense& w, const head::pruned::Index& idx,
+                          PrunedHarness& h, bool fast, const std::vector<float>* exact = nullptr) {
+    constexpr int stride = head::pruned::k_max_top_k;
+    DeviceArray<int32_t> active(1);
+    auto run = [&](const int32_t* limit) {
+        head::pruned::topk(x.get(), m, stride, w, idx, h.got_topk_ids.get(),
+                            h.got_topk_vals.get(), h.ws(), ctx.stream.get(), nullptr, false, limit);
+    };
+    run(nullptr);
+    ctx.sync();
+    const auto full_ids = h.got_topk_ids.download();
+    const auto full_vals = h.got_topk_vals.download();
+    if (exact) verify_topk_rows(m, w.rows, stride, *exact, full_ids, full_vals, 0.0f);
+    cuda::Graph graph;
+    graph.capture(ctx.stream.get(), [&] { run(active.get()); });
+    graph.instantiate(ctx.stream.get());
+    for (int k = 1; k <= stride; ++k) {
+        if (fast && k != 1 && k != 20 && k != stride) continue;
+        active.upload(std::vector<int32_t>{k});
+        h.got_topk_ids.poison(0xFF, ctx.stream.get());
+        h.got_topk_vals.poison_nan(ctx.stream.get());
+        graph.launch(ctx.stream.get());
+        ctx.sync();
+        const auto ids = h.got_topk_ids.download();
+        const auto vals = h.got_topk_vals.download();
+        for (int row = 0; row < m; ++row) {
+            const auto off = sz(row, stride);
+            SEPPIA_TEST_EQ(std::memcmp(ids.data() + off, full_ids.data() + off,
+                                       sz(k) * sizeof(int32_t)), 0);
+            SEPPIA_TEST_EQ(std::memcmp(vals.data() + off, full_vals.data() + off,
+                                       sz(k) * sizeof(float)), 0);
+            for (int j = k; j < stride; ++j) {
+                SEPPIA_TEST_EQ(ids[off + sz(j)], -1);
+                SEPPIA_TEST_CHECK(std::isnan(vals[off + sz(j)]));
+            }
+        }
+    }
+}
+
+void test_active_topk_formats(const GpuContext& ctx, bool fast) {
+    using F = weights::DenseFormat;
+    constexpr int rows = 257;
+    constexpr int cols = 512;
+    constexpr int m = 8;
+    Rng rng(20261222);
+    PrunedHarness h(rows, cols, false, m);
+    const DeviceArray<uint16_t> x(to_bf16(randn(rng, sz(m, cols), 0.3)));
+    auto verify = [&](const weights::Dense& w) {
+        auto idx = h.idx();
+        head::pruned::build(w, idx, ctx.stream.get());
+        verify_active_prefix(ctx, x, m, w, idx, h, fast);
+    };
+    for (F fmt : {F::bf16, F::fp8, F::int8, F::int4, F::q4_0, F::q5_0, F::q8_0, F::q2_k, F::q3_k,
+                  F::q4_k, F::q5_k, F::q6_k, F::iq4_nl, F::iq4_xs, F::mxfp4, F::nvfp4, F::mxfp8,
+                  F::mxfp8_block32}) {
+        const auto dm = make_dense(rng, rows, cols, fmt, 0.03, true, 13, 77, GgufProfile::pruned);
+        verify(dm.desc());
+        if (head::pruned::supports_format(fmt, weights::DenseLayout::s8tc_16x32)) {
+            const auto tiles = repack_s8tc_weight(ctx, dm.desc());
+            verify(tiles.desc);
+        }
+    }
+    std::printf("PASS active top-k graph across 18 row-major and 9 tiled formats\n");
+}
+
+cudaKernelNodeParams captured_finalizer(Stream stream) {
+    cudaStreamCaptureStatus status{};
+    cudaGraph_t graph = nullptr;
+    const cudaGraphNode_t* deps = nullptr;
+    std::size_t count = 0;
+#if CUDART_VERSION >= 13000
+    CUDA_CHECK(cudaStreamGetCaptureInfo(stream, &status, nullptr, &graph, &deps, nullptr, &count));
+#else
+    CUDA_CHECK(cudaStreamGetCaptureInfo(stream, &status, nullptr, &graph, &deps, &count));
+#endif
+    SEPPIA_TEST_CHECK(status == cudaStreamCaptureStatusActive && graph && deps && count == 1);
+    cudaKernelNodeParams node{};
+    CUDA_CHECK(cudaGraphKernelNodeGetParams(deps[0], &node));
+    return node;
+}
+
+void test_pruned_topk_plan(const GpuContext& ctx, const DeviceArray<uint16_t>& x,
+                           const weights::Dense& w, const std::vector<float>& exact,
+                           PrunedHarness& h) {
+    auto idx = h.idx();
+    idx.pass1_ctas = 2;
+    head::pruned::build(w, idx, ctx.stream.get());
+    ctx.sync();
+
+    h.ws_buf.poison(0xA5, ctx.stream.get());
+    h.got_topk_ids.poison(0xFF, ctx.stream.get());
+    h.got_topk_vals.poison(0x00, ctx.stream.get());
+    const auto reject = [&](const head::pruned::Index& plan, head::pruned::Workspace ws) {
+        SEPPIA_TEST_THROWS(head::pruned::topk(x.get(), 8, 37, w, plan, h.got_topk_ids.get(),
+                                              h.got_topk_vals.get(), ws, ctx.stream.get()),
+                           std::runtime_error);
+    };
+    for (auto field : {&head::pruned::Index::device, &head::pruned::Index::rows,
+                       &head::pruned::Index::cols, &head::pruned::Index::pass1_ctas,
+                       &head::pruned::Index::topk_ctas}) {
+        auto bad = idx;
+        bad.*field = -1;
+        reject(bad, h.ws());
+    }
+    auto bad = idx;
+    bad.format = weights::DenseFormat::bf16;
+    reject(bad, h.ws());
+    bad = idx;
+    bad.layout = weights::DenseLayout::s8tc_16x32;
+    reject(bad, h.ws());
+    for (int grid : {idx.pass1_ctas - 1, (w.rows + 15) / 16 + 1, head::pruned::k_max_ctas + 1}) {
+        bad = idx;
+        bad.topk_ctas = grid;
+        reject(bad, h.ws());
+    }
+    reject(idx, {h.ws_buf.get(), head::pruned::workspace_bytes(8, w.rows) - 1});
+    ctx.sync();
+    for (int32_t id : h.got_topk_ids.download()) SEPPIA_TEST_EQ(id, -1);
+    for (float val : h.got_topk_vals.download()) SEPPIA_TEST_EQ(val, 0.0f);
+    const auto untouched = h.ws_buf.download();
+    SEPPIA_TEST_CHECK(std::all_of(untouched.begin(), untouched.end(),
+                                  [](uint8_t b) { return b == 0xA5; }));
+
+    struct Replay {
+        int m;
+        int stride;
+        cuda::OwnedStream stream = cuda::OwnedStream::create();
+        DeviceArray<int32_t> active{1};
+        DeviceArray<int32_t> ids;
+        DeviceArray<float> vals;
+        DeviceArray<uint8_t> scratch;
+        cuda::Graph graph;
+
+        Replay(int count, int width, int rows)
+            : m(count), stride(width), ids(sz(m, stride)), vals(sz(m, stride)),
+              scratch(head::pruned::workspace_bytes(m, rows)) {}
+    };
+    Replay jobs[] = {{1, 8, w.rows}, {8, 37, w.rows}};
+    for (auto& job : jobs) {
+        const auto stream = job.stream.get();
+        cudaKernelNodeParams node{};
+        job.graph.capture(stream, [&] {
+            head::pruned::topk(x.get(), job.m, job.stride, w, idx, job.ids.get(), job.vals.get(),
+                               {job.scratch.get(), job.scratch.bytes()}, stream, nullptr, false,
+                               job.active.get());
+            node = captured_finalizer(stream);
+        });
+        SEPPIA_TEST_EQ(node.blockDim.x, 256u);
+        int resident = 0;
+        CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(
+            &resident, node.func, static_cast<int>(node.blockDim.x), node.sharedMemBytes));
+        const int cap = std::min(head::pruned::k_max_ctas, (w.rows + 15) / 16);
+        const int expected = std::max(idx.pass1_ctas, std::min(cap, ctx.facts.sms * resident));
+        SEPPIA_TEST_CHECK(expected > idx.pass1_ctas);
+        SEPPIA_TEST_EQ(idx.topk_ctas, expected);
+        SEPPIA_TEST_EQ(static_cast<int>(node.gridDim.x), job.m == 1 ? idx.pass1_ctas : expected);
+        job.graph.instantiate(stream);
+    }
+    for (int k : {1, 20, 8, 0, 37, 38, -1}) {
+        for (auto& job : jobs) {
+            job.active.upload(std::vector<int32_t>{job.m == 1 ? 9 - k : k});
+        }
+        for (auto& job : jobs) {
+            job.ids.poison(0xFF, job.stream.get());
+            job.vals.poison_nan(job.stream.get());
+            job.graph.launch(job.stream.get());
+        }
+        for (auto& job : jobs) {
+            cuda::sync_download(job.stream.get());
+            const int request = job.m == 1 ? 9 - k : k;
+            const int n = request >= 1 && request <= job.stride ? request : job.stride;
+            const auto ids = job.ids.download();
+            const auto vals = job.vals.download();
+            std::vector<int32_t> active_ids;
+            std::vector<float> active_vals;
+            for (int row = 0; row < job.m; ++row) {
+                for (int j = 0; j < job.stride; ++j) {
+                    const auto off = sz(row, job.stride) + sz(j);
+                    if (j < n) {
+                        active_ids.push_back(ids[off]);
+                        active_vals.push_back(vals[off]);
+                    } else {
+                        SEPPIA_TEST_EQ(ids[off], -1);
+                        SEPPIA_TEST_CHECK(std::isnan(vals[off]));
+                    }
+                }
+            }
+            verify_topk_rows(job.m, w.rows, n, exact, active_ids, active_vals, 0.0f);
+        }
+    }
+    std::printf("PASS top-k launch plans, failed inputs, shared index and concurrent replay\n");
+}
+
+void test_active_topk_row_matrix(const GpuContext& ctx, bool fast) {
+    constexpr int rows = 4099;
+    constexpr int cols = 512;
+    constexpr int max_m = head::pruned::k_max_batch_rows;
+    Rng rng(0x1afebadULL);
+    std::vector<int8_t> qs(sz(rows, cols));
+    for (int r = 0; r < rows; ++r) {
+        for (int j = 0; j < cols; ++j) {
+            qs[sz(r, cols) + sz(j)] = (r & 1) != 0
+                ? qs[sz(r - 1, cols) + sz(j)]
+                : static_cast<int8_t>(static_cast<int>(rng.next() % 127) - 63);
+        }
+    }
+    const DeviceArray<int8_t> data(qs);
+    const DeviceArray<uint16_t> scales(std::vector<uint16_t>(sz(rows, cols / 32), 0x3800));
+    weights::Dense w{};
+    w.data = data.get();
+    w.scales = scales.get();
+    w.rows = rows;
+    w.cols = cols;
+    w.format = weights::DenseFormat::q8_0;
+
+    std::vector<float> x(sz(max_m, cols));
+    for (float& v : x) v = static_cast<float>(static_cast<int>(rng.next() % 13) - 6);
+    std::fill_n(x.data() + sz(max_m - 2, cols), cols, 0.0f);
+    std::copy_n(x.data(), cols, x.data() + sz(max_m - 1, cols));
+    std::vector<float> exact(sz(max_m, rows));
+    for (int m = 0; m < max_m; ++m) {
+        for (int r = 0; r < rows; ++r) {
+            int sum = 0;
+            for (int j = 0; j < cols; ++j) {
+                sum += static_cast<int>(x[sz(m, cols) + sz(j)]) * qs[sz(r, cols) + sz(j)];
+            }
+            exact[sz(m, rows) + sz(r)] = 0.5f * static_cast<float>(sum);
+        }
+    }
+    const DeviceArray<uint16_t> input(to_bf16(x));
+    PrunedHarness h(rows, cols, false, max_m);
+    test_pruned_topk_plan(ctx, input, w, exact, h);
+    for (auto mode : {head::pruned::MmaMode::b1_xor, head::pruned::MmaMode::s8}) {
+        if (mode == head::pruned::MmaMode::b1_xor && ctx.facts.cc_major >= 10) continue;
+        auto idx = h.idx(ctx.facts.sms, mode);
+        head::pruned::build(w, idx, ctx.stream.get());
+        ctx.sync();
+        for (int m = 1; m <= max_m; ++m) {
+            if (fast && m != 1 && m != 8 && m != 17 && m != max_m) continue;
+            verify_active_prefix(ctx, input, m, w, idx, h, false, &exact);
+        }
+    }
+    std::printf("PASS active top-k graph K=1..64 vs exact signed Q8 integer reference\n");
+}
+
 void verify_pruned_exactness(const GpuContext& ctx, Rng& rng, const weights::Dense& desc,
-                             const std::vector<float>& ref_w, const head::pruned::Index& idx,
+                             const std::vector<float>& ref_w, head::pruned::Index& idx,
                              PrunedHarness& h, float tol, bool fast = false) {
     const int rows = desc.rows, cols = desc.cols;
     head::pruned::build(desc, idx, ctx.stream.get());
@@ -577,7 +824,7 @@ void run_synthetic_all_formats_suite(const GpuContext& ctx, bool fast) {
     const std::vector<int> col_list = fast ? std::vector<int>{2048} : std::vector<int>{2048, 2304};
     for (int cols : col_list) {
         PrunedHarness h(rows, cols, false);
-        const auto idx = h.idx();
+        auto idx = h.idx();
         for (bool with_zeros : (fast ? std::vector<bool>{true} : std::vector<bool>{false, true})) {
             const DenseMat dm = make_dense(rng, rows, cols, F::int4, 0.01, with_zeros, 13, 77, GgufProfile::pruned);
             verify_pruned_exactness(ctx, rng, dm.desc(), dm.ref_f32(), idx, h, 1e-4f, fast);
@@ -599,7 +846,7 @@ void run_synthetic_all_formats_suite(const GpuContext& ctx, bool fast) {
                         if (mode == head::pruned::MmaMode::b1_xor && ctx.facts.cc_major >= 10) {
                             continue;
                         }
-                        const auto idx_m = h_wide.idx(0, mode);
+                        auto idx_m = h_wide.idx(0, mode);
                         head::pruned::build(dm.desc(), idx_m, ctx.stream.get());
                         for (int m_w : {1, 4, 8, 16}) {
                             const auto x_bf16 = to_bf16(make_boosted_queries(
@@ -638,7 +885,8 @@ void run_synthetic_all_formats_suite(const GpuContext& ctx, bool fast) {
     exl3_w.format = F::exl3;
     PrunedHarness h_ex(1024, 2048, false);
     SEPPIA_TEST_CHECK(!head::pruned::supports_weights(exl3_w));
-    SEPPIA_TEST_THROWS(head::pruned::build(exl3_w, h_ex.idx(), ctx.stream.get()),
+    auto idx_ex = h_ex.idx();
+    SEPPIA_TEST_THROWS(head::pruned::build(exl3_w, idx_ex, ctx.stream.get()),
                        std::runtime_error);
     std::printf(
         "PASS synthetic all-formats cols=2048+2304 (int4, q4_0, q5_0, q8_0 raw+split, q4_k, q5_k, "
@@ -693,7 +941,7 @@ void run_real_inkling_suite(const GpuContext& ctx) {
     SEPPIA_TEST_CHECK(n_vecs >= 8);
 
     PrunedHarness h(rows, k_hidden);
-    const auto idx = h.idx();
+    auto idx = h.idx();
     cuda::Event ev0 = cuda::Event::create(0);
     cuda::Event ev1 = cuda::Event::create(0);
     std::printf("Inkling-2-Mini real unembed: rows=%d cols=%d n_hidden=%d index=%.1f MiB ws=%.1f MiB\n",
@@ -815,7 +1063,7 @@ void run_all_formats_bench(const GpuContext& ctx) {
     Rng rng(20261215);
     constexpr int rows = 248320, cols = 2048;
     PrunedHarness h(rows, cols);
-    const auto idx = h.idx(ctx.facts.sms, head::pruned::default_mma_mode(ctx.facts.cc_major));
+    auto idx = h.idx(ctx.facts.sms, head::pruned::default_mma_mode(ctx.facts.cc_major));
     cuda::Event ev0 = cuda::Event::create(0);
     cuda::Event ev1 = cuda::Event::create(0);
 
@@ -991,7 +1239,7 @@ void run_unspecialized_width_batch_suite(const GpuContext& ctx) {
             for (head::pruned::MmaMode mode :
                  {head::pruned::MmaMode::b1_xor, head::pruned::MmaMode::s8}) {
                 if (mode == head::pruned::MmaMode::b1_xor && ctx.facts.cc_major >= 10) continue;
-                const auto idx = h.idx(ctx.facts.sms, mode);
+                auto idx = h.idx(ctx.facts.sms, mode);
                 head::pruned::build(wb.desc, idx, ctx.stream.get());
                 ctx.sync();
 
@@ -1075,7 +1323,7 @@ void run_wide_batch_suite(const GpuContext& ctx, bool fast) {
         for (head::pruned::MmaMode mode :
              {head::pruned::MmaMode::s8, head::pruned::MmaMode::b1_xor}) {
             if (mode == head::pruned::MmaMode::b1_xor && ctx.facts.cc_major >= 10) continue;
-            const auto idx = h.idx(ctx.facts.sms, mode);
+            auto idx = h.idx(ctx.facts.sms, mode);
             head::pruned::build(desc, idx, ctx.stream.get());
             ctx.sync();
             for (int m : (fast ? std::vector<int>{16} : std::vector<int>{16, 24, 32})) {
@@ -1449,7 +1697,7 @@ void test_pruned_argmax_max_prob_matrix(const GpuContext& ctx, bool fast) {
         DeviceArray<float> got_probs(16);
 
         for (head::pruned::MmaMode mode : modes) {
-            const auto idx = h.idx(ctx.facts.sms, mode);
+            auto idx = h.idx(ctx.facts.sms, mode);
             head::pruned::build(wb.desc, idx, ctx.stream.get());
             ctx.sync();
 
@@ -1625,7 +1873,7 @@ void test_pruned_argmax_vocab_limit(const GpuContext& ctx) {
     DeviceArray<float> d_prob(4);
     const auto mode = ctx.facts.cc_major < 10 ? head::pruned::MmaMode::b1_xor
                                               : head::pruned::MmaMode::s8;
-    const auto idx = h.idx(ctx.facts.sms, mode);
+    auto idx = h.idx(ctx.facts.sms, mode);
     head::pruned::build(wb.desc, idx, ctx.stream.get());
 
     head::pruned::argmax(x_dev.get(), 1, wb.desc, idx, h.ref_out.get(), h.ws(), ctx.stream.get(),
@@ -1661,6 +1909,8 @@ int main(int argc, char** argv) {
         run_multi_width_suite(ctx);
         run_unspecialized_width_batch_suite(ctx);
         run_wide_batch_suite(ctx, fast);
+        test_active_topk_row_matrix(ctx, fast);
+        test_active_topk_formats(ctx, fast);
         run_wide_non_mult4_and_graph_stress_suite(ctx, fast);
         run_adversarial_nonfinite_suite(ctx);
         test_pruned_argmax_max_prob_matrix(ctx, fast);

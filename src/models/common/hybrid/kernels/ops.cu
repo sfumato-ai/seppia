@@ -10,6 +10,7 @@
 #include "kernels/common/l2.cuh"
 #include "kernels/common/pdl.cuh"
 #include "kernels/common/quant_blocks.cuh"
+#include "kernels/common/topk.cuh"
 #include "kernels/head/head_device.cuh"
 
 #include <cuda_fp16.h>
@@ -1842,7 +1843,7 @@ verify_accept_tree_topk_dev_kernel(const int32_t* __restrict__ topk_ids,
     __shared__ float probs[kernels::head::k_max_pruned_topk];
     if (threadIdx.x != 0) return;
     const int n_nodes = tree_spec->num_nodes;
-    const int eff_k = (args->top_k > 0 && args->top_k < row_stride) ? args->top_k : row_stride;
+    const int eff_k = kernels::common::effective_top_k(args->top_k, row_stride);
     const float temperature = args->temperature;
     const float top_p = args->top_p;
     const float min_p = args->min_p;

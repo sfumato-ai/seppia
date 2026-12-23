@@ -1281,7 +1281,8 @@ void Qwen35Runtime::forward_step(nn::Ctx& c, const StepGraphKey& key,
                             state_->pruned_unembed.index,
                             state_->dev_topk_ids + static_cast<std::size_t>(off) * want_k,
                             state_->dev_topk_vals + static_cast<std::size_t>(off) * want_k, pws,
-                            c.stream, nullptr, false);
+                            c.stream, nullptr, false,
+                            solo_tree_spec ? &state_->dev_step_in->solo_args.top_k : nullptr);
                     }
                 }
             }
