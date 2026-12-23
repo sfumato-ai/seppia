@@ -61,77 +61,6 @@ inline constexpr int k_lm_head_strip_rows = 8;
 inline constexpr int k_evict_tree_m = draft::DraftPolicy::k_evict_tree_rows;
 inline constexpr int k_graph_top_k = kernels::head::pruned::k_max_top_k;
 inline constexpr int k_step_graph_cache_cap = 160;
-inline constexpr std::array<uint8_t, 9> k_step_row_buckets_24g = {1, 4, 8, 16, 20, 24, 32, 48, 64};
-inline constexpr std::array<uint8_t, 9> k_step_row_buckets_48g = {1, 4, 8, 16, 20, 24, 32, 48, 64};
-
-constexpr uint8_t pick_step_row_bucket(int rows, std::size_t vram_bytes) noexcept {
-    (void)vram_bytes;
-    if (rows <= 1) return 1;
-    if (rows <= 4) return 4;
-    if (rows <= 8) return 8;
-    if (rows <= 16) return 16;
-    if (rows <= 20) return 20;
-    if (rows <= 24) return 24;
-    if (rows <= 32) return 32;
-    if (rows <= 48) return 48;
-    return 64;
-}
-
-constexpr uint8_t pick_solo_verify_rows(int rows, std::size_t vram_bytes) noexcept {
-    if (rows <= k_max_decode_m) {
-        return static_cast<uint8_t>(rows > 1 ? rows : 1);
-    }
-    return pick_step_row_bucket(rows, vram_bytes);
-}
-
-enum class StepHeadKind : uint8_t {
-    pruned_argmax = 0,
-    pruned_topk = 1,
-    dense_logits = 2,
-    prefill_last = 3,
-};
-
-enum class StepKind : uint8_t {
-    linear_decode = 0,
-    solo_verify_only = 1,
-    solo_drafter_mega = 2,
-    batch_verify = 3,
-};
-
-inline constexpr uint8_t k_step_flag_paged = 1u << 0;
-inline constexpr uint8_t k_step_flag_cvec_steer = 1u << 1;
-inline constexpr uint8_t k_step_flag_has_modifiers = 1u << 2;
-inline constexpr uint8_t k_step_flag_has_bitmask = 1u << 3;
-inline constexpr uint8_t k_step_flag_sparse_qsa = 1u << 4;
-inline constexpr uint8_t k_step_flag_draft_ctx_proj = 1u << 5;
-inline constexpr uint8_t k_step_flag_batch_tree = 1u << 6;
-
-struct StepGraphKey {
-    uint8_t bucket_rows = 1;
-    StepHeadKind head_kind = StepHeadKind::dense_logits;
-    StepKind mode = StepKind::linear_decode;
-    uint8_t flags = 0;
-    uint8_t bucket_slots = 1;
-
-    constexpr bool paged() const noexcept { return (flags & k_step_flag_paged) != 0u; }
-    constexpr bool has_cvec_steer() const noexcept {
-        return (flags & k_step_flag_cvec_steer) != 0u;
-    }
-    constexpr bool has_modifiers() const noexcept {
-        return (flags & k_step_flag_has_modifiers) != 0u;
-    }
-    constexpr bool has_bitmask() const noexcept {
-        return (flags & k_step_flag_has_bitmask) != 0u;
-    }
-    constexpr bool sparse_qsa() const noexcept {
-        return (flags & k_step_flag_sparse_qsa) != 0u;
-    }
-    constexpr bool draft_ctx_proj() const noexcept {
-        return (flags & k_step_flag_draft_ctx_proj) != 0u;
-    }
-    constexpr bool batch_tree() const noexcept { return (flags & k_step_flag_batch_tree) != 0u; }
-    constexpr bool operator==(const StepGraphKey&) const noexcept = default;
-};
 
 struct StepInDev {
     int32_t tokens[k_max_step_rows]{};
@@ -506,6 +435,17 @@ struct State {
     int32_t* dev_flush_gdn_accepted = nullptr;
     kernels::SlotTreeCommit* dev_flush_gdn_commits = nullptr;
     PendingGdnState pending_gdn{};
+
+    bool has_solo_stash(int rows) const noexcept {
+        if (rows < 1 || rows > gdn_stash_max_rows || num_full < 1 ||
+            num_full > static_cast<int>(seal_kv_stash.size()) || !dev_block_tables ||
+            max_pages_per_slot < 1 || !dev_flush_gdn_slots || !host_flush_gdn_slots_pinned ||
+            !dev_flush_gdn_accepted || !host_flush_gdn_accepted_pinned) return false;
+        for (int i = 0; i < num_full; ++i) {
+            if (!seal_kv_stash[static_cast<std::size_t>(i)]) return false;
+        }
+        return true;
+    }
 
     int max_slots = 1;
     int max_kv_pages = 0;
@@ -896,6 +836,7 @@ class Qwen4Runtime final : public ModelRuntime {
 
     struct DeferredStash {
         bool use_banks = false;
+        bool solo_stash = false;
         __nv_bfloat16* ple_conv_in = nullptr;
         __nv_bfloat16* const* qsa_k_idx = nullptr;
         const kernels::TreeSpec* tree_spec = nullptr;

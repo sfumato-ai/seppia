@@ -93,7 +93,7 @@ void Qwen4Runtime::warm_batch_graphs(std::span<const int> slot_buckets,
         }
     }
     if (pairs.empty()) {
-        for (uint8_t b : k_step_row_buckets_24g) push_pair(static_cast<int>(b), static_cast<int>(b));
+        for (uint8_t b : k_step_row_buckets) push_pair(static_cast<int>(b), static_cast<int>(b));
     }
 
     const bool has_fast_head =
@@ -159,8 +159,10 @@ void Qwen4Runtime::warm_batch_graphs(std::span<const int> slot_buckets,
                             }
                         }
                     }
-                    for (const int wide_rows : {draft::DraftPolicy::k_cascade_bucket_rows, 32, 48}) {
-                        if (wide_rows > state_->gdn_stash_max_rows) continue;
+                    for (const int wide_rows : k_step_row_buckets) {
+                        if (wide_rows <= k_max_decode_m || wide_rows > state_->gdn_stash_max_rows) {
+                            continue;
+                        }
                         const uint8_t wide_flags = current_step_flags(
                             true, sparse_qsa, can_overlap_draft_ctx_proj(wide_rows));
                         if (!warm_key(StepGraphKey{static_cast<uint8_t>(wide_rows), hk,

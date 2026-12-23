@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/math.h"
+#include "models/qwen4/kernels/ple_tree.h"
 #include "kernels/attn/gqa_qsa.h"
 #include "seppia/gpu_facts.h"
 #include "seppia/kv.h"
@@ -8,6 +9,7 @@
 #include "seppia/weights.h"
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
@@ -264,6 +266,82 @@ constexpr bool should_use_prefill_moe(bool is_prefill, int tokens, int decode_li
 }
 
 inline constexpr int k_max_step_rows = 64;
+
+inline constexpr std::array<uint8_t, 9> k_step_row_buckets = {1, 4, 8, 16, 20, 24, 32, 48, 64};
+
+constexpr uint8_t pick_step_row_bucket(int rows, std::size_t) noexcept {
+    for (auto bucket : k_step_row_buckets) {
+        if (rows <= bucket) return bucket;
+    }
+    return k_step_row_buckets.back();
+}
+
+constexpr uint8_t pick_solo_verify_rows(int rows, std::size_t vram_bytes) noexcept {
+    if (rows <= k_max_decode_m) {
+        return static_cast<uint8_t>(rows > 1 ? rows : 1);
+    }
+    return pick_step_row_bucket(rows, vram_bytes);
+}
+
+enum class StepHeadKind : uint8_t {
+    pruned_argmax = 0,
+    pruned_topk = 1,
+    dense_logits = 2,
+    prefill_last = 3,
+};
+
+enum class StepKind : uint8_t {
+    linear_decode = 0,
+    solo_verify_only = 1,
+    solo_drafter_mega = 2,
+    batch_verify = 3,
+};
+
+inline constexpr uint8_t k_step_flag_paged = 1u << 0;
+inline constexpr uint8_t k_step_flag_cvec_steer = 1u << 1;
+inline constexpr uint8_t k_step_flag_has_modifiers = 1u << 2;
+inline constexpr uint8_t k_step_flag_has_bitmask = 1u << 3;
+inline constexpr uint8_t k_step_flag_sparse_qsa = 1u << 4;
+inline constexpr uint8_t k_step_flag_draft_ctx_proj = 1u << 5;
+inline constexpr uint8_t k_step_flag_batch_tree = 1u << 6;
+
+struct StepGraphKey {
+    uint8_t bucket_rows = 1;
+    StepHeadKind head_kind = StepHeadKind::dense_logits;
+    StepKind mode = StepKind::linear_decode;
+    uint8_t flags = 0;
+    uint8_t bucket_slots = 1;
+
+    constexpr bool paged() const noexcept { return (flags & k_step_flag_paged) != 0u; }
+    constexpr bool uses_solo_stash(kv::Format format, int full_layers) const noexcept {
+        return mode == StepKind::solo_verify_only && bucket_rows > k_qwen4_max_tree_nodes &&
+               paged() && kv::is_sealed(format) && full_layers > 0;
+    }
+    constexpr bool has_cvec_steer() const noexcept {
+        return (flags & k_step_flag_cvec_steer) != 0u;
+    }
+    constexpr bool has_modifiers() const noexcept {
+        return (flags & k_step_flag_has_modifiers) != 0u;
+    }
+    constexpr bool has_bitmask() const noexcept {
+        return (flags & k_step_flag_has_bitmask) != 0u;
+    }
+    constexpr bool sparse_qsa() const noexcept {
+        return (flags & k_step_flag_sparse_qsa) != 0u;
+    }
+    constexpr bool draft_ctx_proj() const noexcept {
+        return (flags & k_step_flag_draft_ctx_proj) != 0u;
+    }
+    constexpr bool batch_tree() const noexcept { return (flags & k_step_flag_batch_tree) != 0u; }
+    constexpr bool operator==(const StepGraphKey&) const noexcept = default;
+};
+
+static_assert(k_qwen4_max_tree_nodes == k_max_decode_m);
+static_assert(k_step_row_buckets.back() == k_max_step_rows);
+
+constexpr bool valid_solo_commit(int live_rows, int keep_rows) noexcept {
+    return keep_rows > 0 && keep_rows <= live_rows && live_rows <= k_max_step_rows;
+}
 
 constexpr bool should_chunk_fp8_decode_a16(bool is_prefill, bool is_fp8, int rows,
                                            int fp8_a16_max_m) noexcept {

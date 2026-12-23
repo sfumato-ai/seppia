@@ -721,7 +721,7 @@ std::size_t Qwen4Runtime::measure_decode_scratch_bytes(int max_batch_rows) const
         }
     }
 
-    for (uint8_t br : k_step_row_buckets_48g) {
+    for (uint8_t br : k_step_row_buckets) {
         if (static_cast<int>(br) > cap_rows) continue;
         const uint8_t probe_slots = static_cast<uint8_t>(
             std::min<int>(std::max(1, state_->max_slots), static_cast<int>(br)));

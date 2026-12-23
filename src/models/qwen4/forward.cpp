@@ -2223,8 +2223,10 @@ nn::Tensor<__nv_bfloat16> Qwen4Runtime::run_qsa_layer(
                    ? mx_no_splitk(lw.qsa.qkv, tokens, cfg_.facts, cfg_.profile.precision.paths)
                    : dense_no_splitk_non_fp8(lw.qsa.qkv, tokens,
                                              cfg_.facts.sms > 0 ? cfg_.facts.sms : 128));
+    const bool solo_seal_wide = deferred && deferred->solo_stash;
     const bool fork_idx =
-        !is_prefill && (batch_slots != nullptr || tokens <= kernels::attn::k_gqa_max_m) &&
+        !is_prefill && !solo_seal_wide &&
+        (batch_slots != nullptr || tokens <= kernels::attn::k_gqa_max_m) &&
         !c.is_measuring() && state_->aux_stream && merged_qkv && qkv_no_splitk &&
         (kernels::dense::is_native_format(lw.qsa.qkv.format) || q8_x) &&
         dense_has_fast_decode(lw.qsa.qkv, tokens, cfg_.facts, cfg_.profile.precision.paths) &&
@@ -2322,12 +2324,6 @@ nn::Tensor<__nv_bfloat16> Qwen4Runtime::run_qsa_layer(
     bool attn_q8_ready = false;
     const bool want_o_q8 =
         !is_prefill && hc_write == nullptr && kernels::dense::can_prepare_q8_1(lw.qsa.o, tokens);
-    const bool solo_seal_wide =
-        !is_prefill && batch_slots == nullptr && tokens > kernels::attn::k_gqa_max_m &&
-        deferred != nullptr && kv::is_sealed(state_->kv_fmt) &&
-        (c.is_measuring() ||
-         (block_table != nullptr && state_->dev_flush_gdn_slots != nullptr &&
-          state_->seal_kv_stash[static_cast<std::size_t>(full_idx)] != nullptr));
     if (!is_prefill && batch_slots != nullptr) {
         const auto q8 = q8_scratch_if(want_o_q8 && !c.is_measuring());
         attn_q8_ready = qsa_run_batch_decode(
@@ -3010,6 +3006,10 @@ void Qwen4Runtime::forward_step(nn::Ctx& c, const StepGraphKey& key,
     const bool is_solo_mega = (key.mode == StepKind::solo_drafter_mega);
     const bool is_deferred = (key.mode != StepKind::linear_decode);
     const bool use_tree_spec = (!is_batch && is_deferred && rows <= k_qwen4_max_tree_nodes);
+    const bool solo_stash = key.uses_solo_stash(state_->kv_fmt, state_->num_full);
+    if (solo_stash && !c.is_measuring()) {
+        SEPPIA_CHECK(state_->has_solo_stash(rows), "qwen4: incomplete solo verification storage");
+    }
     const int capture_slots =
         is_batch ? std::min<int>({state_->max_slots, rows,
                                   std::max<int>(1, static_cast<int>(key.bucket_slots))})
@@ -3058,6 +3058,7 @@ void Qwen4Runtime::forward_step(nn::Ctx& c, const StepGraphKey& key,
 
     const DeferredStash def{
         .use_banks = true,
+        .solo_stash = solo_stash,
         .ple_conv_in = state_->ple_conv_in_stash,
         .qsa_k_idx = state_->qsa_k_idx_stash.data(),
         .tree_spec = use_tree_spec ? state_->dev_tree_spec : nullptr,
@@ -3141,12 +3142,7 @@ void Qwen4Runtime::forward_step(nn::Ctx& c, const StepGraphKey& key,
     }
 
     static_assert(k_max_decode_m <= kernels::attn::k_gqa_max_m);
-    const bool solo_seal_wide =
-        !is_batch && is_deferred && kv::is_sealed(state_->kv_fmt) && rows > k_max_decode_m &&
-        key.paged() && state_->num_full > 0 && state_->dev_block_tables != nullptr &&
-        state_->max_pages_per_slot > 0 && state_->dev_flush_gdn_slots != nullptr &&
-        state_->seal_kv_stash[0] != nullptr;
-    if (!is_batch && !solo_seal_wide && !c.is_measuring()) {
+    if (!is_batch && !solo_stash && !c.is_measuring()) {
         seal_step_all_layers(rows, bt0, c.stream);
     }
 
