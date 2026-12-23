@@ -890,6 +890,40 @@ class LiveEngine final : public Engine {
                         bool use_graphs) {
         kernels::blas::prewarm(device_index_, runtime_->stream());
         const models::BatchSpec bspec = runtime_->batch_spec();
+        {
+            const int page_tokens = bspec.page_tokens;
+            const int pages = math::ceil_div(pool.prefill_chunk_tokens, page_tokens);
+            if (pages > bspec.mapped_kv_pages) {
+                throw std::logic_error("selected prefill chunk exceeds initial mapping");
+            }
+            std::vector<int32_t> warm_pages(static_cast<std::size_t>(pages));
+            std::iota(warm_pages.begin(), warm_pages.end(), 0);
+            std::vector<int32_t> warm_tokens(static_cast<std::size_t>(pool.prefill_chunk_tokens));
+            perf::RequestScope warm_scope(nullptr, false);
+            auto prepare = [&](int count) {
+                const auto ids = std::span(warm_pages).first(
+                    static_cast<std::size_t>(math::ceil_div(count, page_tokens)));
+                runtime_->set_slot_pages(0, ids);
+                (void)runtime_->prefill(
+                    models::PrefillRequest{
+                        .tokens = std::span(warm_tokens).first(static_cast<std::size_t>(count)),
+                        .start_pos = 0,
+                        .record_taps = drafter_ != nullptr,
+                        .slot_id = 0,
+                        .page_ids = ids,
+                        .total_seq_tokens = count,
+                        .wants_logits = true,
+                    },
+                    drafter_.get());
+                runtime_->sync_pending_draft_prompt();
+                runtime_->reset_slot(0);
+                if (drafter_) drafter_->reset_slot(0, runtime_->stream());
+                runtime_->set_slot_pages(0, {});
+                cuda::sync_setup(runtime_->stream());
+            };
+            prepare(pool.prefill_chunk_tokens);
+            if (pool.prefill_chunk_tokens > 1) prepare(1);
+        }
         if (use_graphs) {
             const int max_verify_rows =
                 models::floor_verify_bucket_rows(pool.max_spec_verify_rows);
@@ -918,40 +952,6 @@ class LiveEngine final : public Engine {
             if (!warm_slot_buckets.empty()) {
                 runtime_->warm_batch_graphs(warm_slot_buckets, warm_verify_buckets, vram_floor);
             }
-        }
-        {
-            const int page_tokens = bspec.page_tokens;
-            const int pages = math::ceil_div(pool.prefill_chunk_tokens, page_tokens);
-            if (pages > bspec.mapped_kv_pages) {
-                throw std::logic_error("selected prefill chunk exceeds initial mapping");
-            }
-            std::vector<int32_t> warm_pages(static_cast<std::size_t>(pages));
-            std::iota(warm_pages.begin(), warm_pages.end(), 0);
-            std::vector<int32_t> warm_tokens(static_cast<std::size_t>(pool.prefill_chunk_tokens));
-            perf::RequestScope warm_scope(nullptr, false);
-            auto prepare = [&](int count) {
-                const auto ids = std::span(warm_pages).first(
-                    static_cast<std::size_t>(math::ceil_div(count, page_tokens)));
-                runtime_->set_slot_pages(0, ids);
-                (void)runtime_->prefill(
-                    models::PrefillRequest{
-                        .tokens = std::span(warm_tokens).first(static_cast<std::size_t>(count)),
-                        .start_pos = 0,
-                        .record_taps = drafter_ != nullptr,
-                        .slot_id = 0,
-                        .page_ids = ids,
-                        .total_seq_tokens = count,
-                        .wants_logits = true,
-                    },
-                    nullptr);
-                runtime_->sync_pending_draft_prompt();
-                runtime_->reset_slot(0);
-                if (drafter_) drafter_->reset_slot(0, runtime_->stream());
-                runtime_->set_slot_pages(0, {});
-                cuda::sync_setup(runtime_->stream());
-            };
-            prepare(pool.prefill_chunk_tokens);
-            if (pool.prefill_chunk_tokens > 1) prepare(1);
         }
     }
 
