@@ -348,17 +348,26 @@ seppia_static_library(seppia_model_muse_glimmer_host
 target_link_libraries(seppia_model_muse_glimmer_host PUBLIC seppia_core_host seppia_gpu_host seppia_weights seppia_text)
 target_link_libraries(seppia_model_muse_glimmer_host PRIVATE seppia_models_common_host nlohmann_json::nlohmann_json)
 
+set(SEPPIA_RUNTIME_FAMILIES inkling2 qwen4 qwen35 deepseek nemochonk muse_glimmer)
+foreach(family IN LISTS SEPPIA_RUNTIME_FAMILIES)
+  list(APPEND seppia_family_hosts seppia_model_${family}_host)
+  list(APPEND seppia_family_runtimes seppia_model_${family})
+  string(APPEND probe_headers "#include \"models/${family}/probe.h\"\n")
+  string(APPEND runtime_headers "#include \"models/${family}/${family}.h\"\n")
+  string(APPEND probe_entries "${family}::family(),\n")
+  string(APPEND runtime_entries "models::${family}::register_family();\n")
+endforeach()
+foreach(part IN ITEMS probe_headers runtime_headers probe_entries runtime_entries)
+  file(GENERATE OUTPUT "${CMAKE_BINARY_DIR}/generated/${part}.inc" CONTENT "${${part}}")
+endforeach()
+
 seppia_static_library(seppia_models_registry_host
   src/models/common/registry.cpp
 )
+target_include_directories(seppia_models_registry_host PRIVATE "${CMAKE_BINARY_DIR}/generated")
 target_link_libraries(seppia_models_registry_host PUBLIC seppia_models_common_host)
 target_link_libraries(seppia_models_registry_host PRIVATE
-  seppia_model_inkling2_host
-  seppia_model_qwen35_host
-  seppia_model_qwen4_host
-  seppia_model_deepseek_host
-  seppia_model_nemochonk_host
-  seppia_model_muse_glimmer_host
+  ${seppia_family_hosts}
   nlohmann_json::nlohmann_json
 )
 
@@ -386,12 +395,7 @@ seppia_link(seppia_engine_host PUBLIC
   seppia_tier_host
   seppia_models_common_host
   seppia_models_registry_host
-  seppia_model_inkling2_host
-  seppia_model_qwen35_host
-  seppia_model_qwen4_host
-  seppia_model_deepseek_host
-  seppia_model_nemochonk_host
-  seppia_model_muse_glimmer_host
+  ${seppia_family_hosts}
   seppia_weights
 )
 
@@ -879,18 +883,14 @@ if(SEPPIA_ENABLE_CUDA)
     src/engine/live.cpp
     src/engine/validate.cpp
   )
+  target_include_directories(seppia_engine_cuda PRIVATE "${CMAKE_BINARY_DIR}/generated")
   seppia_link(seppia_engine_cuda PUBLIC
     seppia_engine_host
     seppia_edit
     seppia_tier_cuda
     seppia_gpu_cuda
     seppia_models_common
-    seppia_model_inkling2
-    seppia_model_qwen35
-    seppia_model_qwen4
-    seppia_model_deepseek
-    seppia_model_nemochonk
-    seppia_model_muse_glimmer
+    ${seppia_family_runtimes}
   )
 
   if(SEPPIA_BUILD_CLI)

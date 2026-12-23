@@ -7,13 +7,9 @@
 #include "core/parse.h"
 #include "models/common/footprint.h"
 #include "models/common/probe.h"
-#include "models/deepseek/probe.h"
-#include "models/inkling2/probe.h"
-#include "models/muse_glimmer/probe.h"
-#include "models/nemochonk/probe.h"
-#include "models/qwen35/probe.h"
-#include "models/qwen4/probe.h"
 #include "text/chat.h"
+
+#include "probe_headers.inc"
 
 #include <nlohmann/json.hpp>
 
@@ -117,7 +113,6 @@ struct RegistryState {
     std::mutex mu;
     std::array<RuntimeFactory, k_arch_family_names.size()> factories{};
 };
-static_assert(k_arch_family_names.size() > static_cast<std::size_t>(ArchFamily::muse_glimmer));
 
 std::optional<std::filesystem::path> scan_sidecar_drafter_dir(
     const std::filesystem::path& root, const std::filesystem::path& model_file,
@@ -172,9 +167,7 @@ RegistryState& registry_state() {
 
 std::span<const Family> families() noexcept {
     static const Family k_families[] = {
-        inkling2::family(),
-        qwen4::family(),
-        qwen35::family(),
+#include "probe_entries.inc"
         Family{
             .id = ArchFamily::qwen3,
             .name = "qwen3",
@@ -199,10 +192,8 @@ std::span<const Family> families() noexcept {
             .parse_json = &standard_transformer_json,
             .parse_gguf = &standard_transformer_gguf,
         },
-        deepseek::family(),
-        nemochonk::family(),
-        muse_glimmer::family(),
     };
+    static_assert(std::size(k_families) + 1 == k_arch_family_names.size());
     return k_families;
 }
 

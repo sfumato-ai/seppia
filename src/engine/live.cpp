@@ -19,15 +19,11 @@
 #include "models/common/model.h"
 #include "models/common/registry.h"
 #include "models/common/spec/policy.h"
-#include "models/deepseek/deepseek.h"
-#include "models/inkling2/inkling2.h"
-#include "models/muse_glimmer/muse_glimmer.h"
-#include "models/nemochonk/nemochonk.h"
-#include "models/qwen35/qwen35.h"
-#include "models/qwen4/qwen4.h"
 #include "seppia/engine.h"
 #include "seppia/memory_plan.h"
 #include "seppia/vram.h"
+
+#include "runtime_headers.inc"
 
 #include <cuda_runtime.h>
 
@@ -53,12 +49,7 @@ namespace seppia {
 void register_builtin_models() {
     static std::once_flag once;
     std::call_once(once, [] {
-        models::inkling2::register_family();
-        models::qwen35::register_family();
-        models::qwen4::register_family();
-        models::deepseek::register_family();
-        models::nemochonk::register_family();
-        models::muse_glimmer::register_family();
+#include "runtime_entries.inc"
     });
 }
 

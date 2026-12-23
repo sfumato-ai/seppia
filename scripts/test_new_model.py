@@ -84,8 +84,7 @@ def test_validation_and_dry_run() -> None:
         for marker in (
             "include/seppia/types.h",
             "src/models/common/model.h",
-            "src/models/common/registry.cpp",
-            "src/engine/live.cpp",
+            "SEPPIA_RUNTIME_FAMILIES",
             "CMakeLists.txt",
             "seppia_models_common_host",
             "seppia_models_registry_host",

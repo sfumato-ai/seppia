@@ -43,7 +43,7 @@ Rules of thumb:
 python3 scripts/new_model.py <family> --arch <dense|moe> [--drafter mtp|dflash2|dspark|none] [--vision] [--multi-phase-forward]
 ```
 
-This creates the exact `_host` files (`arch.h`, `probe.{h,cpp}`, `prompt.{h,cpp}`, `names.{h,cpp}`, plus `load_host.{h,cpp}` for `--arch moe`), CUDA files (`<family>.{h,cpp}`, `internal.h`, `load.cpp`, `state.cpp`, `forward.cpp` or `{decode,prefill}.cpp`, optional `mtp.h` + `mtp/{load,forward,slots}.cpp` or `dspark.h` + `dspark/{load,forward}.cpp` + `spec.cpp`, optional `vision.{h,cpp}`), and `tests/cpu/models/<family>.cpp`, and prints exact copy-pasteable registration snippets for `include/seppia/types.h`, `src/models/common/model.h`, `src/models/common/registry.cpp`, `src/engine/live.cpp`, and `CMakeLists.txt`. Put **all** family-only `.cu`/`.cuh` files inside `src/models/<family>/kernels/`.
+This creates the exact `_host` files (`arch.h`, `probe.{h,cpp}`, `prompt.{h,cpp}`, `names.{h,cpp}`, plus `load_host.{h,cpp}` for `--arch moe`), CUDA files (`<family>.{h,cpp}`, `internal.h`, `load.cpp`, `state.cpp`, `forward.cpp` or `{decode,prefill}.cpp`, optional `mtp.h` + `mtp/{load,forward,slots}.cpp` or `dspark.h` + `dspark/{load,forward}.cpp` + `spec.cpp`, optional `vision.{h,cpp}`), and `tests/cpu/models/<family>.cpp`, and prints exact copy-pasteable registration snippets for `include/seppia/types.h`, `src/models/common/model.h`, and `CMakeLists.txt`. Add the family to `SEPPIA_RUNTIME_FAMILIES` once. CMake generates both host probe and runtime factory registrations in that order. Put **all** family-only `.cu`/`.cuh` files inside `src/models/<family>/kernels/`.
 2. **Use `nn::Ctx` for single-source-of-truth scratch sizing and execution.** Run the exact same forward function once with `nn::Ctx::measure()` to compute peak bytes, allocate once in a `cuda::Arena`, and execute with `nn::Ctx::over(ptr, bytes, stream)`:
 
 ```cpp
@@ -70,7 +70,7 @@ nn::Ctx ctx = nn::Ctx::over(arena.at(0), arena.capacity_bytes(), stream);
 run_block(ctx, live_blk, h);
 ```
 
-3. **Reuse `src/models/common/`** for CUDA Graph capture and LRU replay via `model::GraphCache` and `model::capture_or_replay` (`src/models/common/graph.h`), and register the family in `src/models/common/registry.cpp`.
+3. **Reuse `src/models/common/`** for CUDA Graph capture and LRU replay via `model::GraphCache` and `model::capture_or_replay` (`src/models/common/graph.h`), and register the family in `SEPPIA_RUNTIME_FAMILIES`.
 4. **Register explicit CMake targets** (`seppia_model_<family>_host`, `seppia_model_<family>`) in [CMakeLists.txt](../CMakeLists.txt) and add CPU tests in `tests/cpu/` plus L0 GPU parity tests in `tests/l0/`.
 
 ## Build and Verification Commands (`CMakePresets.json`)
