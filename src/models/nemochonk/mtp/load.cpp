@@ -83,16 +83,16 @@ weights::Dense upload_dense_bf16_or_raw(cuda::Heap& heap, const checkpoint::Bund
     d.cols = cols;
     d.layout = weights::DenseLayout::row_major;
 
-    const auto fmt = model::storage_to_dense(ti.storage);
-    if (fmt.has_value() && *fmt != weights::DenseFormat::bf16) {
-        if (*fmt == weights::DenseFormat::q8_0) {
+    d.format = model::storage_to_dense(ti.storage).value_or(weights::DenseFormat::bf16);
+    const auto planes = mtp_native_planes(d, ti.bytes);
+    if (d.format != weights::DenseFormat::bf16) {
+        if (d.format == weights::DenseFormat::q8_0) {
             const std::size_t elems = checked_mul_bytes(
                 static_cast<std::size_t>(rows), static_cast<std::size_t>(cols), "mtp q8_0 elems");
             const std::size_t n_blk = elems / 32u;
             SEPPIA_CHECK(ti.bytes == n_blk * 34u,
                          "nemochonk::mtp: q8_0 byte size mismatch for " + ti.name);
-            void* qs_dst = heap.alloc(elems, k_align);
-            void* ds_dst = heap.alloc(n_blk * sizeof(uint16_t), k_align);
+            const auto dst = planes.bind(heap);
             std::vector<std::byte> host_raw;
             checkpoint::TensorInfo part_ti = ti;
             if (part_ti.mapped == nullptr && part_ti.data == nullptr) {
@@ -102,17 +102,15 @@ weights::Dense upload_dense_bf16_or_raw(cuda::Heap& heap, const checkpoint::Bund
             }
             const model::TensorUploadPart part{&part_ti, rows};
             model::upload_split_q8_0_chunked(
-                std::span<const model::TensorUploadPart>(&part, 1), rows, cols, qs_dst, ds_dst,
-                uploader, stream);
-            d.format = weights::DenseFormat::q8_0;
-            d.data = qs_dst;
-            d.scales = ds_dst;
+                std::span<const model::TensorUploadPart>(&part, 1), rows, cols, dst.data,
+                dst.scales, uploader, stream);
+            d.data = dst.data;
+            d.scales = dst.scales;
             return d;
         }
         std::vector<std::byte> raw(ti.bytes);
         b.read_bytes(ti.name, raw.data(), raw.size());
-        d.format = *fmt;
-        void* dst = heap.alloc(raw.size(), k_align);
+        void* dst = planes.bind(heap).data;
         CUDA_CHECK(cudaMemcpyAsync(dst, raw.data(), raw.size(), cudaMemcpyHostToDevice, stream));
         cuda::sync_setup(stream);
         d.data = dst;
@@ -131,28 +129,12 @@ weights::Dense upload_dense_bf16_or_raw(cuda::Heap& heap, const checkpoint::Bund
         const std::vector<float> tmp = model::read_tensor_f32(b, ti);
         for (std::size_t i = 0; i < n; ++i) bf16[i] = seppia::f32_to_bf16(tmp[i]);
     }
-    d.format = weights::DenseFormat::bf16;
-    void* dst = heap.alloc(n * sizeof(uint16_t), k_align);
+    void* dst = planes.bind(heap).data;
     CUDA_CHECK(cudaMemcpyAsync(dst, bf16.data(), n * sizeof(uint16_t), cudaMemcpyHostToDevice,
                                stream));
     cuda::sync_setup(stream);
     d.data = dst;
     return d;
-}
-
-bool can_pack_mtp_dense_body(const weights::Dense& src) noexcept {
-    if (src.data == nullptr || src.rows < 256 || src.cols < 256) return false;
-    if ((src.rows % 16) != 0 || (src.cols % 128) != 0) return false;
-    if (src.layout != weights::DenseLayout::row_major || src.row_map != nullptr) return false;
-    switch (src.format) {
-        case weights::DenseFormat::bf16:
-        case weights::DenseFormat::mxfp8:
-        case weights::DenseFormat::fp8:
-        case weights::DenseFormat::q8_0:
-            return true;
-        default:
-            return false;
-    }
 }
 
 bool storage_packable_mtp_body(weights::Storage st) noexcept {
@@ -162,8 +144,11 @@ bool storage_packable_mtp_body(weights::Storage st) noexcept {
 
 std::optional<weights::Dense> pack_mtp_body_dense(const NemochonkRuntime& rt, cuda::Heap& dst_heap,
                                                   const weights::Dense& src, Stream stream) {
-    if (!can_pack_mtp_dense_body(src)) return std::nullopt;
-    if (rt.facts().has_block_scaled_mma) {
+    const auto pack = mtp_body_pack(src, rt.facts());
+    if (!src.data || !pack) return std::nullopt;
+    const auto dst = pack->planes.bind(dst_heap);
+    weights::Dense out{dst.data, dst.scales, nullptr, nullptr, src.rows, src.cols, 0, pack->format};
+    if (pack->format == weights::DenseFormat::nvfp4) {
         const std::size_t elems = static_cast<std::size_t>(src.rows) *
                                   static_cast<std::size_t>(src.cols);
         cuda::DeviceBuffer bf16_tmp;
@@ -173,40 +158,16 @@ std::optional<weights::Dense> pack_mtp_body_dense(const NemochonkRuntime& rt, cu
             kernels::dense::dequant_rows(src, static_cast<__nv_bfloat16*>(bf16_tmp.data()), stream);
             bf16_ptr = bf16_tmp.data();
         }
-        auto* codes = static_cast<uint8_t*>(dst_heap.alloc(elems / 2u, k_align));
-        auto* scales = static_cast<uint8_t*>(dst_heap.alloc(elems / 16u, k_align));
-        float global_scale = 1.0f;
-        kernels_nc::pack_bf16_to_nvfp4(bf16_ptr, src.rows, src.cols, codes, scales, &global_scale,
-                                       stream);
+        kernels_nc::pack_bf16_to_nvfp4(bf16_ptr, src.rows, src.cols,
+                                       static_cast<uint8_t*>(dst.data),
+                                       static_cast<uint8_t*>(dst.scales), &out.global_scale, stream);
         cuda::sync_setup(stream);
-        weights::Dense out{};
-        out.data = codes;
-        out.scales = scales;
-        out.rows = src.rows;
-        out.cols = src.cols;
-        out.group_elems = 0;
-        out.global_scale = global_scale;
-        out.format = weights::DenseFormat::nvfp4;
-        out.layout = weights::DenseLayout::row_major;
-        return out;
+    } else {
+        kernels::dense::pack_dense_to_q4_0_s8tc_chunked(src, dst.data, stream);
+        kernels::dense::q8_1_prewarm_scratch(stream);
+        out.layout = weights::DenseLayout::s8tc_16x32;
     }
-    if (rt.facts().cc_major >= 8) {
-        const std::size_t s8tc_bytes =
-            kernels::dense::s8tc_matrix_bytes(weights::DenseFormat::q4_0, src.rows, src.cols);
-        if (s8tc_bytes > 0) {
-            void* dst = dst_heap.alloc(s8tc_bytes, k_align);
-            kernels::dense::pack_dense_to_q4_0_s8tc_chunked(src, dst, stream);
-            kernels::dense::q8_1_prewarm_scratch(stream);
-            weights::Dense out{};
-            out.data = dst;
-            out.rows = src.rows;
-            out.cols = src.cols;
-            out.format = weights::DenseFormat::q4_0;
-            out.layout = weights::DenseLayout::s8tc_16x32;
-            return out;
-        }
-    }
-    return std::nullopt;
+    return out;
 }
 
 void parse_mtp_json_override(const std::filesystem::path& path, MtpConfig& cfg) {

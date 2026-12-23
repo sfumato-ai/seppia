@@ -2,6 +2,7 @@
 
 #include "core/checkpoint.h"
 #include "core/os.h"
+#include "models/common/weight_layout.h"
 #include "seppia/expert_types.h"
 #include "models/nemochonk/arch.h"
 #include "seppia/memory_plan.h"
@@ -32,6 +33,14 @@ struct MoeSpillSlotPlan {
     std::vector<int> layer_vram_slots;
     std::vector<int> layer_fetch_scratch_slots;
 };
+
+struct MtpBodyPack {
+    weights::DenseFormat format;
+    model::DensePlanes planes;
+};
+
+model::DensePlanes mtp_native_planes(const weights::Dense& src, std::size_t raw_bytes);
+std::optional<MtpBodyPack> mtp_body_pack(const weights::Dense& src, const gpu::Facts& facts);
 
 struct MtpExpertSource {
     bool is_tierable_mxfp4 = false;

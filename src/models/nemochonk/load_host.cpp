@@ -725,6 +725,36 @@ MoeSpillSlotPlan resolve_moe_spill_slots(const gpu::MemoryPlan& plan, const Sche
     return out;
 }
 
+model::DensePlanes mtp_native_planes(const weights::Dense& src, std::size_t raw_bytes) {
+    if (src.format == weights::DenseFormat::bf16) {
+        return {model::matrix_elements(src.rows, src.cols) * sizeof(uint16_t)};
+    }
+    if (src.format == weights::DenseFormat::q8_0) {
+        return model::split_q8_planes(src.rows, src.cols);
+    }
+    return {raw_bytes};
+}
+
+std::optional<MtpBodyPack> mtp_body_pack(const weights::Dense& src, const gpu::Facts& facts) {
+    using F = weights::DenseFormat;
+    if (src.rows < 256 || src.cols < 256 || src.rows % 16 != 0 || src.cols % 128 != 0 ||
+        src.layout != weights::DenseLayout::row_major || src.row_map != nullptr) {
+        return std::nullopt;
+    }
+    if (src.format != F::bf16 && src.format != F::mxfp8 && src.format != F::fp8 &&
+        src.format != F::q8_0) {
+        return std::nullopt;
+    }
+    if (facts.has_block_scaled_mma) {
+        return MtpBodyPack{F::nvfp4, model::nvfp4_planes(src.rows, src.cols)};
+    }
+    if (facts.cc_major >= 8) {
+        const auto bytes = kernels::dense::s8tc_matrix_bytes(F::q4_0, src.rows, src.cols);
+        if (bytes != 0) return MtpBodyPack{F::q4_0, {bytes}};
+    }
+    return std::nullopt;
+}
+
 bool bundle_has_mtp_keys(const checkpoint::Bundle& bundle, int trunk_blocks) noexcept {
     for (const std::string_view name : bundle.names()) {
         if (is_mtp_key(name, trunk_blocks)) return true;
