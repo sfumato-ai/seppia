@@ -1749,6 +1749,328 @@ class ReleaseGateGpuTests(unittest.TestCase):
                     with_truetok=False,
                 )
 
+    def test_resolve_family_golden_path_never_returns_tiny_for_real_weights(self) -> None:
+        root = Path(__file__).resolve().parent.parent
+        for fam in gate.CANONICAL_ARCH_FAMILIES:
+            tiny_json = root / "tests" / "golden" / "logits" / fam / f"tiny_{fam}_2l.json"
+            self.assertTrue(tiny_json.is_file(), f"expected committed tiny golden {tiny_json}")
+            self.assertIsNone(
+                gate.resolve_family_golden_path(fam, {}),
+                f"{fam}: resolve_family_golden_path returned tiny golden without manifest ref",
+            )
+            self.assertIsNone(
+                gate.resolve_family_golden_path(fam, {}, model_path=Path(f"/models/{fam}-30b-q4.gguf")),
+                f"{fam}: resolve_family_golden_path returned tiny golden for real-weight model",
+            )
+
+        with tempfile.TemporaryDirectory(prefix="seppia_golden_resolve_") as td:
+            tmp = Path(td)
+            ckpt_dir = tmp / "muse-glimmer-30b"
+            ckpt_dir.mkdir()
+            (ckpt_dir / "config.json").write_text(
+                json.dumps({"vocab_size": 128000, "num_hidden_layers": 40}),
+                encoding="utf-8",
+            )
+            tiny_mg = root / "tests" / "golden" / "logits" / "muse_glimmer" / "tiny_muse_glimmer_2l.json"
+            with self.assertRaisesRegex(RuntimeError, "refusing tiny fixture golden"):
+                gate.resolve_family_golden_path(
+                    "muse_glimmer",
+                    {"muse_glimmer_logits_ref": tiny_mg},
+                    model_path=ckpt_dir,
+                )
+
+            renamed_tiny = tmp / "custom_ref.json"
+            renamed_tiny.write_text(tiny_mg.read_text(encoding="utf-8"), encoding="utf-8")
+            with self.assertRaisesRegex(RuntimeError, "refusing tiny fixture golden"):
+                gate.resolve_family_golden_path(
+                    "muse_glimmer",
+                    {"muse_glimmer_logits_ref": renamed_tiny},
+                    model_path=ckpt_dir,
+                )
+
+            wrong_fam = tmp / "wrong_fam.json"
+            wrong_fam.write_text(
+                json.dumps({"schema_version": 1, "family": "qwen4", "checkpoint_id": "qwen4_30b", "cases": []}),
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(RuntimeError, "does not match expected family"):
+                gate.resolve_family_golden_path(
+                    "muse_glimmer",
+                    {"muse_glimmer_logits_ref": wrong_fam},
+                    model_path=ckpt_dir,
+                )
+
+            bad_vocab = tmp / "bad_vocab.json"
+            bad_vocab.write_text(
+                json.dumps(
+                    {
+                        "schema_version": 1,
+                        "family": "muse_glimmer",
+                        "checkpoint_id": "muse_glimmer_30b",
+                        "cases": [{"name": "p", "prompt_ids": [1, 200000], "prefill": {"top_ids": [5]}, "decode": []}],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(RuntimeError, "vocab_size"):
+                gate.resolve_family_golden_path(
+                    "muse_glimmer",
+                    {"muse_glimmer_logits_ref": bad_vocab},
+                    model_path=ckpt_dir,
+                )
+
+            bad_layers = tmp / "bad_layers.json"
+            bad_layers.write_text(
+                json.dumps(
+                    {
+                        "schema_version": 1,
+                        "family": "muse_glimmer",
+                        "checkpoint_id": "muse_glimmer_30b",
+                        "num_hidden_layers": 2,
+                        "cases": [{"name": "p", "prompt_ids": [1, 2], "prefill": {"top_ids": [5]}, "decode": []}],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(RuntimeError, "checkpoint layers"):
+                gate.resolve_family_golden_path(
+                    "muse_glimmer",
+                    {"muse_glimmer_logits_ref": bad_layers},
+                    model_path=ckpt_dir,
+                )
+
+            with self.assertRaisesRegex(RuntimeError, "not found"):
+                gate.resolve_family_golden_path(
+                    "deepseek",
+                    {"deepseek_logits_ref": tmp / "missing.json"},
+                    model_path=ckpt_dir,
+                )
+
+            good_ref = tmp / "muse_glimmer_30b_ref.json"
+            good_ref.write_text(
+                json.dumps(
+                    {
+                        "schema_version": 1,
+                        "family": "muse_glimmer",
+                        "checkpoint_id": "muse_glimmer_30b_bf16",
+                        "num_hidden_layers": 40,
+                        "vocab_size": 128000,
+                        "cases": [{"name": "p", "prompt_ids": [1, 42], "prefill": {"top_ids": [7]}, "decode": []}],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            self.assertEqual(
+                gate.resolve_family_golden_path(
+                    "muse_glimmer",
+                    {"muse_glimmer_logits_ref": good_ref},
+                    model_path=ckpt_dir,
+                ),
+                good_ref,
+            )
+
+    def test_a6_a7_external_ref_vs_self_validate_no_external_ref(self) -> None:
+        a6_spec = next(s for s in gate.CASE_SPECS if s["id"] == "A6_deepseek_golden")
+        a7_spec = next(s for s in gate.CASE_SPECS if s["id"] == "A7_muse_glimmer_golden")
+
+        with tempfile.TemporaryDirectory(prefix="seppia_a6_a7_") as td:
+            tmp = Path(td)
+            ds_model = tmp / "deepseek-v4.gguf"
+            mg_model = tmp / "muse-glimmer-30b.gguf"
+            ds_model.write_bytes(b"stub")
+            mg_model.write_bytes(b"stub")
+            mg_ref = tmp / "muse_glimmer_30b_ref.json"
+            mg_ref.write_text(
+                json.dumps(
+                    {
+                        "schema_version": 1,
+                        "family": "muse_glimmer",
+                        "checkpoint_id": "muse_glimmer_30b_bf16",
+                        "cases": [{"name": "p", "prompt_ids": [1, 2], "prefill": {"top_ids": [3]}, "decode": []}],
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            seen_cmds: list[list[str]] = []
+
+            def fake_ext_run(cmd: list[str], **_kw):
+                seen_cmds.append(cmd)
+                out_p = Path(cmd[cmd.index("--json") + 1])
+                out_p.write_text(
+                    json.dumps(
+                        {
+                            "pass": True,
+                            "max_kl": 0.0001,
+                            "mean_kl": 0.00005,
+                            "top1_rate": 1.0,
+                            "non_finite_stages": 0,
+                            "prompt_ids_match": True,
+                            "reference_oracle": "seppia_bf16_eager",
+                            "stages": 9,
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                return mock.Mock(returncode=0, stdout="", stderr="")
+
+            with mock.patch.object(gate.subprocess, "run", side_effect=fake_ext_run):
+                ext_res = gate._run_case(
+                    a7_spec,
+                    seppia_bin=Path("seppia"),
+                    manifest={"muse_glimmer_checkpoint": mg_model, "muse_glimmer_logits_ref": mg_ref},
+                    port=19996,
+                    with_nsys=False,
+                    with_truetok=False,
+                )
+            self.assertEqual(ext_res["logit_oracle_mode"], "external_golden_ref")
+            self.assertEqual(ext_res["golden_ref_path"], str(mg_ref))
+            self.assertIn("--compare-logits", seen_cmds[0])
+            self.assertEqual(gate.evaluate_case_floors("A7_muse_glimmer_golden", ext_res), [])
+
+            def make_self_val_runner(
+                *,
+                decode_graph: str = "ON(replays=15)",
+                stderr_warn: str = "",
+                non_argmax: int = 0,
+                non_finite: int = 0,
+            ):
+                def _runner(cmd: list[str], **_kw):
+                    self.assertNotIn("--compare-logits", cmd)
+                    out_p = Path(cmd[cmd.index("--json") + 1])
+                    if "--gen-tokens" in cmd:
+                        out_p.write_text(
+                            json.dumps([{"id": "arith_short", "prompt_ids": [1, 2], "gen_ids": [3, 4]}]),
+                            encoding="utf-8",
+                        )
+                        stderr = (
+                            f"[seppia:perf] decode_graph={decode_graph} spec_graph=N/A "
+                            "prefilled=8 generated=16 prefill=0.010s decode=0.050s ttft=0.011s total=0.060s\n"
+                        )
+                        if stderr_warn:
+                            stderr += f"[seppia:perf:warn] {stderr_warn}\n"
+                        return mock.Mock(returncode=0, stdout="", stderr=stderr)
+                    self.assertIn("--verify-path", cmd)
+                    out_p.write_text(
+                        json.dumps(
+                            {
+                                "pass": non_argmax == 0 and non_finite == 0,
+                                "tokens": 16,
+                                "non_argmax": non_argmax,
+                                "over_margin": non_argmax,
+                                "max_gap": 0.0 if non_argmax == 0 else 0.42,
+                                "non_finite_stages": non_finite,
+                            }
+                        ),
+                        encoding="utf-8",
+                    )
+                    return mock.Mock(returncode=0, stdout="", stderr="")
+
+                return _runner
+
+            for spec, slot_key, model_p in (
+                (a6_spec, "deepseek_checkpoint", ds_model),
+                (a7_spec, "muse_glimmer_checkpoint", mg_model),
+            ):
+                with mock.patch.object(gate.subprocess, "run", side_effect=make_self_val_runner()):
+                    res_ok = gate._run_case(
+                        spec,
+                        seppia_bin=Path("seppia"),
+                        manifest={slot_key: model_p},
+                        port=19995,
+                        with_nsys=False,
+                        with_truetok=False,
+                    )
+                self.assertEqual(res_ok["logit_oracle_mode"], "self_validate_no_external_ref")
+                self.assertEqual(res_ok["reference_oracle"], "self_validate_no_external_ref")
+                self.assertTrue(res_ok["self_validate_determinism_ok"])
+                self.assertEqual(res_ok["logit_non_finite_stages"], 0)
+                self.assertEqual(gate.evaluate_case_floors(spec["id"], res_ok), [])
+
+            for label, kwargs, expected_substr in (
+                ("graph_off", {"decode_graph": "OFF(eager)"}, "decode_graph"),
+                ("forbidden_warn", {"stderr_warn": "dequant_fallback(x1)"}, "non-zero perf warnings"),
+                ("nondeterministic", {"non_argmax": 1}, "self_validate_determinism_ok"),
+                ("non_finite", {"non_finite": 1}, "logit_non_finite_stages"),
+            ):
+                with mock.patch.object(gate.subprocess, "run", side_effect=make_self_val_runner(**kwargs)):
+                    res_bad = gate._run_case(
+                        a6_spec,
+                        seppia_bin=Path("seppia"),
+                        manifest={"deepseek_checkpoint": ds_model},
+                        port=19994,
+                        with_nsys=False,
+                        with_truetok=False,
+                    )
+                fails = "\n".join(gate.evaluate_case_floors("A6_deepseek_golden", res_bad))
+                self.assertIn(expected_substr, fails, f"expected failure for {label}, got: {fails}")
+
+    def test_f1_tiny_fixtures_golden_covers_hf_local_and_fixed_dim_all6(self) -> None:
+        f1_spec = next(s for s in gate.CASE_SPECS if s["id"] == "F1_tiny_fixtures_golden")
+        scripts_dir = str(Path(__file__).resolve().parent)
+        if scripts_dir not in sys.path:
+            sys.path.insert(0, scripts_dir)
+        import fetch_hf_fixtures as fh  # noqa: E402
+
+        validated: dict[str, tuple[bytes, Path]] = {}
+
+        def fake_validate(_bin: Path, model_path: Path, golden_path: Path, *, extra_args=None):
+            self.assertTrue(model_path.is_file(), f"missing model {model_path}")
+            self.assertTrue(golden_path.is_file(), f"missing golden {golden_path}")
+            self.assertIn("--drafter", extra_args or [])
+            validated[golden_path.stem] = (model_path.read_bytes()[:4], golden_path)
+            return {
+                "pass": True,
+                "max_kl": 0.0001,
+                "mean_kl": 0.00005,
+                "top1_rate": 1.0,
+                "non_finite_stages": 0,
+                "prompt_ids_match": True,
+                "reference_oracle": "pytorch_fp32",
+                "stages": 9,
+                "perf_warns": [],
+            }
+
+        with tempfile.TemporaryDirectory(prefix="seppia_f1_test_") as td:
+            tmp = Path(td)
+            fake_hf = {}
+            for fid in ("tiny_muse_glimmer_2l", "tiny_qwen35_2l"):
+                p = tmp / f"{fid}.gguf"
+                p.write_bytes(b"GGUF_HF_STUB")
+                fake_hf[fid] = p
+
+            with (
+                mock.patch.object(fh, "fetch_fixtures", return_value=fake_hf),
+                mock.patch.object(gate, "run_validate_logits_json", side_effect=fake_validate),
+            ):
+                res = gate._run_case(
+                    f1_spec,
+                    seppia_bin=Path("seppia"),
+                    manifest={},
+                    port=19993,
+                    with_nsys=False,
+                    with_truetok=False,
+                )
+
+        self.assertEqual(
+            set(res["sub_cases"].keys()),
+            {
+                "tiny_muse_glimmer_2l",
+                "tiny_qwen35_2l",
+                "tiny_qwen4_2l",
+                "tiny_nemochonk_2l",
+                "tiny_deepseek_2l",
+            },
+        )
+        for fid, (magic, gpath) in validated.items():
+            self.assertEqual(magic, b"GGUF", f"{fid}: generated/fetched model missing GGUF magic")
+            self.assertTrue(gpath.name.startswith("tiny_"))
+        self.assertEqual(
+            res["fixed_dim_schema_only_families"],
+            {"inkling2": "verified_schema_only_fixed_dim_runtime"},
+        )
+        self.assertEqual(gate.evaluate_case_floors("F1_tiny_fixtures_golden", res), [])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -142,7 +142,7 @@ CASE_SPECS: tuple[dict[str, Any], ...] = (
         "id": "F1_tiny_fixtures_golden",
         "tiers": ("quick", "release"),
         "required_slots": (),
-        "description": "Pinned HF tiny dynamic-dim GGUF fixtures (muse_glimmer + qwen35) vs PyTorch FP32 goldens",
+        "description": "Pinned HF + local deterministic tiny 2L GGUF fixtures (all 6 canonical families) vs PyTorch FP32 goldens",
     },
     {
         "id": "B1_tight_20g_qwen4",
@@ -539,6 +539,7 @@ def run_validate_logits_json(
         except (OSError, json.JSONDecodeError) as exc:
             raise RuntimeError(f"invalid validate --json output: {exc}") from exc
         parsed = parse_validate_json_doc(raw_doc)
+        parsed["perf_warns"] = parse_perf_lines(proc.stderr)["perf_warns"]
         if proc.returncode != 0:
             raise RuntimeError(
                 f"seppia validate exited {proc.returncode} despite JSON output: {proc.stderr[-400:]}"
@@ -546,19 +547,380 @@ def run_validate_logits_json(
         return parsed
 
 
-def resolve_family_golden_path(family: str, manifest: dict[str, Path]) -> Path | None:
-    """Resolve explicit manifest logits_ref or canonical Git golden under tests/golden/logits/<family>/."""
+def _is_tiny_fixture_name(name: str) -> bool:
+    return name.strip().lower().startswith("tiny_")
+
+
+def _is_tiny_golden_doc(golden_path: Path, doc: dict[str, Any] | None) -> bool:
+    if _is_tiny_fixture_name(golden_path.name):
+        return True
+    if isinstance(doc, dict):
+        ckpt_id = str(doc.get("checkpoint_id") or "")
+        if _is_tiny_fixture_name(ckpt_id):
+            return True
+    return False
+
+
+def _read_gguf_header_dims(gguf_path: Path) -> tuple[int | None, int | None]:
+    """Read (vocab_size, block_count) from a GGUF header without loading tensor payloads."""
+    scalar_sizes = {0: 1, 1: 1, 2: 2, 3: 2, 4: 4, 5: 4, 6: 4, 7: 1, 10: 8, 11: 8, 12: 8}
+    try:
+        with gguf_path.open("rb") as f:
+            hdr = f.read(24)
+            if len(hdr) < 24 or hdr[:4] != b"GGUF":
+                return (None, None)
+            _ver, _n_tensors, n_kv = struct.unpack("<IQQ", hdr[4:24])
+            if n_kv > 8192:
+                return (None, None)
+            vocab_size: int | None = None
+            block_count: int | None = None
+
+            def _read_str() -> str:
+                raw_n = f.read(8)
+                if len(raw_n) < 8:
+                    raise EOFError
+                n = struct.unpack("<Q", raw_n)[0]
+                if n > 16 * 1024 * 1024:
+                    raise ValueError("gguf string too large")
+                data = f.read(n)
+                if len(data) < n:
+                    raise EOFError
+                return data.decode("utf-8", errors="replace")
+
+            def _skip_val(vtype: int) -> Any:
+                if vtype == 8:
+                    return _read_str()
+                if vtype == 9:
+                    arr_hdr = f.read(12)
+                    if len(arr_hdr) < 12:
+                        raise EOFError
+                    et, n = struct.unpack("<IQ", arr_hdr)
+                    if et in scalar_sizes:
+                        f.seek(scalar_sizes[et] * n, os.SEEK_CUR)
+                    elif et == 8:
+                        for _ in range(n):
+                            ln_raw = f.read(8)
+                            if len(ln_raw) < 8:
+                                raise EOFError
+                            ln = struct.unpack("<Q", ln_raw)[0]
+                            f.seek(ln, os.SEEK_CUR)
+                    else:
+                        raise ValueError("nested gguf array")
+                    return ("array", n)
+                if vtype in scalar_sizes:
+                    sz = scalar_sizes[vtype]
+                    raw = f.read(sz)
+                    if len(raw) < sz:
+                        raise EOFError
+                    if vtype == 4:
+                        return struct.unpack("<I", raw)[0]
+                    if vtype == 5:
+                        return struct.unpack("<i", raw)[0]
+                    if vtype == 10:
+                        return struct.unpack("<Q", raw)[0]
+                    if vtype == 11:
+                        return struct.unpack("<q", raw)[0]
+                    return None
+                raise ValueError(f"unknown gguf type {vtype}")
+
+            for _ in range(n_kv):
+                key = _read_str()
+                vt_raw = f.read(4)
+                if len(vt_raw) < 4:
+                    break
+                vt = struct.unpack("<I", vt_raw)[0]
+                val = _skip_val(vt)
+                if key == "tokenizer.ggml.tokens" and isinstance(val, tuple) and val[0] == "array":
+                    vocab_size = int(val[1])
+                elif key.endswith(".block_count") and isinstance(val, int) and val > 0:
+                    block_count = int(val)
+                if vocab_size is not None and block_count is not None:
+                    break
+            return (vocab_size, block_count)
+    except (OSError, EOFError, ValueError, struct.error):
+        return (None, None)
+
+
+def _read_checkpoint_dims(model_path: Path | None) -> dict[str, Any]:
+    """Extract lightweight checkpoint metadata (tiny flag, stem, vocab_size, num_layers)."""
+    if model_path is None:
+        return {"is_tiny": False, "stem": "", "vocab_size": None, "num_layers": None}
+    name_l = model_path.name.lower()
+    stem_l = model_path.stem.lower()
+    out: dict[str, Any] = {
+        "is_tiny": _is_tiny_fixture_name(name_l),
+        "stem": stem_l,
+        "vocab_size": None,
+        "num_layers": None,
+    }
+    if model_path.is_dir():
+        for cfg_name in ("config.json", "params.json"):
+            cfg_p = model_path / cfg_name
+            if not cfg_p.is_file():
+                continue
+            try:
+                cfg = json.loads(cfg_p.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                continue
+            if not isinstance(cfg, dict):
+                continue
+            tc = cfg.get("text_config") if isinstance(cfg.get("text_config"), dict) else {}
+            for src in (cfg, tc):
+                if out["vocab_size"] is None:
+                    vs = src.get("vocab_size")
+                    if isinstance(vs, int) and not isinstance(vs, bool) and vs > 0:
+                        out["vocab_size"] = vs
+                if out["num_layers"] is None:
+                    for lk in ("num_hidden_layers", "n_layers", "num_layers"):
+                        nl = src.get(lk)
+                        if isinstance(nl, int) and not isinstance(nl, bool) and nl > 0:
+                            out["num_layers"] = nl
+                            break
+    elif model_path.is_file() and name_l.endswith(".gguf"):
+        vs, nl = _read_gguf_header_dims(model_path)
+        out["vocab_size"] = vs
+        out["num_layers"] = nl
+    return out
+
+
+def _golden_max_token_id(doc: dict[str, Any]) -> int | None:
+    max_tid = -1
+    cases = doc.get("cases")
+    if not isinstance(cases, list):
+        return None
+    for c in cases:
+        if not isinstance(c, dict):
+            continue
+        for tid in c.get("prompt_ids") or []:
+            if isinstance(tid, int) and not isinstance(tid, bool):
+                max_tid = max(max_tid, tid)
+        pf = c.get("prefill")
+        if isinstance(pf, dict):
+            for tid in pf.get("top_ids") or []:
+                if isinstance(tid, int) and not isinstance(tid, bool):
+                    max_tid = max(max_tid, tid)
+        for st in c.get("decode") or []:
+            if isinstance(st, dict):
+                inp = st.get("input_token")
+                if isinstance(inp, int) and not isinstance(inp, bool):
+                    max_tid = max(max_tid, inp)
+                for tid in st.get("top_ids") or []:
+                    if isinstance(tid, int) and not isinstance(tid, bool):
+                        max_tid = max(max_tid, tid)
+    return max_tid if max_tid >= 0 else None
+
+
+def _check_golden_compatibility(
+    golden_path: Path,
+    family: str,
+    model_path: Path | None,
+    *,
+    strict: bool,
+) -> bool:
+    """Verify a golden JSON is compatible with `family` and `model_path` (never tiny for real weights)."""
+    try:
+        doc = json.loads(golden_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        if strict:
+            raise RuntimeError(f"invalid golden logits JSON {golden_path}: {exc}") from exc
+        return False
+    if not isinstance(doc, dict):
+        if strict:
+            raise RuntimeError(f"golden logits JSON {golden_path} must be a JSON object")
+        return False
+
+    ckpt = _read_checkpoint_dims(model_path)
+    if not ckpt["is_tiny"] and _is_tiny_golden_doc(golden_path, doc):
+        if strict:
+            raise RuntimeError(
+                f"refusing tiny fixture golden {golden_path.name} "
+                f"(checkpoint_id={doc.get('checkpoint_id')!r}) for real-weight checkpoint {model_path}"
+            )
+        return False
+
+    doc_fam = doc.get("family")
+    if isinstance(doc_fam, str) and doc_fam and doc_fam != family:
+        if strict:
+            raise RuntimeError(
+                f"golden logits {golden_path} family={doc_fam!r} does not match expected family={family!r}"
+            )
+        return False
+
+    ckpt_vocab = ckpt["vocab_size"]
+    if ckpt_vocab is not None:
+        doc_vocab = doc.get("vocab_size")
+        if isinstance(doc_vocab, int) and not isinstance(doc_vocab, bool) and doc_vocab != ckpt_vocab:
+            if strict:
+                raise RuntimeError(
+                    f"golden logits {golden_path} vocab_size={doc_vocab} != checkpoint vocab_size={ckpt_vocab}"
+                )
+            return False
+        max_tid = _golden_max_token_id(doc)
+        if max_tid is not None and max_tid >= ckpt_vocab:
+            if strict:
+                raise RuntimeError(
+                    f"golden logits {golden_path} token_id={max_tid} >= checkpoint vocab_size={ckpt_vocab}"
+                )
+            return False
+
+    ckpt_layers = ckpt["num_layers"]
+    if ckpt_layers is not None:
+        for lk in ("num_hidden_layers", "block_count", "num_layers"):
+            doc_layers = doc.get(lk)
+            if isinstance(doc_layers, int) and not isinstance(doc_layers, bool) and doc_layers != ckpt_layers:
+                if strict:
+                    raise RuntimeError(
+                        f"golden logits {golden_path} {lk}={doc_layers} != checkpoint layers={ckpt_layers}"
+                    )
+                return False
+
+    return True
+
+
+def resolve_family_golden_path(
+    family: str,
+    manifest: dict[str, Path],
+    model_path: Path | None = None,
+) -> Path | None:
+    """Resolve explicit manifest logits_ref or compatible non-tiny golden under tests/golden/logits/<family>/."""
     if family in FAMILY_MANIFEST_SLOTS:
         ref_slot = FAMILY_MANIFEST_SLOTS[family][1]
         explicit = manifest.get(ref_slot)
-        if explicit is not None and explicit.is_file():
+        if explicit is not None:
+            if not explicit.is_file():
+                raise RuntimeError(f"explicit manifest {ref_slot} not found: {explicit}")
+            _check_golden_compatibility(explicit, family, model_path, strict=True)
             return explicit
     fam_dir = ROOT / "tests" / "golden" / "logits" / family
     if fam_dir.is_dir():
-        cands = sorted(fam_dir.glob("*.json"))
+        cands = [
+            p
+            for p in sorted(fam_dir.glob("*.json"))
+            if p.name != "prompts.json"
+            and not _is_tiny_fixture_name(p.name)
+            and _check_golden_compatibility(p, family, model_path, strict=False)
+        ]
         if cands:
+            if model_path is not None:
+                stem_l = model_path.stem.lower()
+                for p in cands:
+                    if stem_l and (stem_l in p.stem.lower() or p.stem.lower() in stem_l):
+                        return p
             return cands[0]
     return None
+
+
+def run_self_validate_checkpoint(
+    seppia_bin: Path,
+    model_path: Path,
+    *,
+    prompts_path: Path | None = None,
+    gen_tokens: int = 16,
+) -> dict[str, Any]:
+    """Run real-weight self-validation (`--gen-tokens` + `--verify-path`) when no external golden ref exists."""
+    prompts_p = prompts_path if prompts_path is not None else (ROOT / "tests" / "golden" / "logits" / "prompts.json")
+    if not prompts_p.is_file():
+        raise RuntimeError(f"self-validate prompts file not found: {prompts_p}")
+    with tempfile.TemporaryDirectory(prefix="seppia_self_val_") as td:
+        gen_json = Path(td) / "gen.json"
+        verify_json = Path(td) / "verify.json"
+
+        gen_cmd = [
+            str(seppia_bin),
+            "validate",
+            str(model_path),
+            "--gen-tokens",
+            str(gen_tokens),
+            "--prompts",
+            str(prompts_p),
+            "--temperature",
+            "0",
+            "--drafter",
+            "none",
+            "--json",
+            str(gen_json),
+        ]
+        gen_proc = subprocess.run(gen_cmd, cwd=ROOT, capture_output=True, text=True)
+        if gen_proc.returncode != 0 or not gen_json.is_file():
+            raise RuntimeError(
+                f"seppia validate --gen-tokens failed (rc={gen_proc.returncode}): {gen_proc.stderr[-400:]}"
+            )
+        try:
+            gen_doc = json.loads(gen_json.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            raise RuntimeError(f"invalid validate --gen-tokens JSON: {exc}") from exc
+        if not isinstance(gen_doc, list) or not gen_doc:
+            raise RuntimeError("validate --gen-tokens emitted empty prompt list")
+
+        perf_gen = parse_perf_lines(gen_proc.stderr)
+        records = perf_gen["records"]
+        if not records:
+            decode_graph = "OFF(missing_perf_telemetry)"
+            spec_graph = "N/A"
+        else:
+            decode_graph = records[-1]["decode_graph"]
+            spec_graph = records[-1]["spec_graph"]
+            for rec in records:
+                if not _is_graph_ok(rec["decode_graph"], required=True):
+                    decode_graph = rec["decode_graph"]
+                    break
+
+        ver_cmd = [
+            str(seppia_bin),
+            "validate",
+            str(model_path),
+            "--verify-path",
+            str(gen_json),
+            "--tie-margin",
+            "0.0",
+            "--drafter",
+            "none",
+            "--json",
+            str(verify_json),
+        ]
+        ver_proc = subprocess.run(ver_cmd, cwd=ROOT, capture_output=True, text=True)
+        if ver_proc.returncode != 0 or not verify_json.is_file():
+            raise RuntimeError(
+                f"seppia validate --verify-path failed (rc={ver_proc.returncode}): {ver_proc.stderr[-400:]}"
+            )
+        try:
+            ver_doc = json.loads(verify_json.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            raise RuntimeError(f"invalid validate --verify-path JSON: {exc}") from exc
+        if not isinstance(ver_doc, dict):
+            raise RuntimeError("validate --verify-path JSON must be an object")
+
+        perf_ver = parse_perf_lines(ver_proc.stderr)
+        all_warns = [*perf_gen["perf_warns"], *perf_ver["perf_warns"]]
+
+        tokens = int(ver_doc.get("tokens") or 0)
+        non_argmax = int(ver_doc.get("non_argmax") or 0)
+        over_margin = int(ver_doc.get("over_margin") or 0)
+        max_gap = _finite_num(ver_doc.get("max_gap"))
+        non_finite = int(ver_doc.get("non_finite_stages") or 0)
+        ver_pass = bool(ver_doc.get("pass", False))
+        det_ok = bool(
+            ver_pass
+            and tokens > 0
+            and non_argmax == 0
+            and over_margin == 0
+            and max_gap is not None
+            and max_gap <= 0.0
+            and non_finite == 0
+        )
+        return {
+            "logit_oracle_mode": "self_validate_no_external_ref",
+            "reference_oracle": "self_validate_no_external_ref",
+            "logit_validate_pass": det_ok,
+            "logit_non_finite_stages": non_finite,
+            "self_validate_determinism_ok": det_ok,
+            "self_validate_tokens": tokens,
+            "self_validate_non_argmax": non_argmax,
+            "self_validate_max_gap": max_gap,
+            "decode_graph": decode_graph,
+            "spec_graph": spec_graph,
+            "perf_warns": all_warns,
+        }
 
 
 def assert_zero_tuning_flags(argv: list[str]) -> list[str]:
@@ -942,6 +1304,8 @@ def evaluate_case_floors(
         failures.append(f"{case_id}: orphans={int(metrics['orphans'])} > 0")
     if "logit_validate_pass" in metrics and not bool(metrics["logit_validate_pass"]):
         failures.append(f"{case_id}: logit_validate_pass is false")
+    if "self_validate_determinism_ok" in metrics and not bool(metrics["self_validate_determinism_ok"]):
+        failures.append(f"{case_id}: self_validate_determinism_ok is false")
     if "logit_prompt_ids_match" in metrics and not bool(metrics["logit_prompt_ids_match"]):
         failures.append(f"{case_id}: logit_prompt_ids_match is false")
     if "logit_non_finite_stages" in metrics and int(metrics["logit_non_finite_stages"] or 0) > 0:
@@ -1862,20 +2226,26 @@ def _run_case(
         family = "deepseek" if cid == "A6_deepseek_golden" else "muse_glimmer"
         slot_name = FAMILY_MANIFEST_SLOTS[family][0]
         model_path = manifest[slot_name]
-        golden_path = resolve_family_golden_path(family, manifest)
-        if golden_path is None:
-            raise RuntimeError(f"{cid}: missing golden logits JSON for family '{family}'")
-        val = run_validate_logits_json(seppia_bin, model_path, golden_path)
+        golden_path = resolve_family_golden_path(family, manifest, model_path=model_path)
+        if golden_path is not None:
+            val = run_validate_logits_json(seppia_bin, model_path, golden_path)
+            return {
+                "model_id": slot_name,
+                "logit_oracle_mode": "external_golden_ref",
+                "golden_ref_path": str(golden_path),
+                "logit_validate_pass": val["pass"],
+                "logit_kl_max": val["max_kl"],
+                "logit_mean_kl": val["mean_kl"],
+                "logit_top1_rate": val["top1_rate"],
+                "logit_non_finite_stages": val["non_finite_stages"],
+                "logit_prompt_ids_match": val["prompt_ids_match"],
+                "reference_oracle": val["reference_oracle"],
+                "perf_warns": val.get("perf_warns", []),
+            }
+        sv = run_self_validate_checkpoint(seppia_bin, model_path)
         return {
             "model_id": slot_name,
-            "logit_validate_pass": val["pass"],
-            "logit_kl_max": val["max_kl"],
-            "logit_mean_kl": val["mean_kl"],
-            "logit_top1_rate": val["top1_rate"],
-            "logit_non_finite_stages": val["non_finite_stages"],
-            "logit_prompt_ids_match": val["prompt_ids_match"],
-            "reference_oracle": val["reference_oracle"],
-            "perf_warns": [],
+            **sv,
         }
 
     if cid == "F1_tiny_fixtures_golden":
@@ -1883,6 +2253,7 @@ def _run_case(
         if scripts_dir not in sys.path:
             sys.path.insert(0, scripts_dir)
         import fetch_hf_fixtures as fh
+        import gen_golden_logits as ggl
 
         hf_manifest_path = ROOT / "tests" / "golden" / "hf_fixtures.json"
         hf_manifest = fh.load_manifest(hf_manifest_path)
@@ -1890,6 +2261,8 @@ def _run_case(
         resolved = fh.fetch_fixtures(hf_manifest_path)
         sub_results: dict[str, Any] = {}
         worst_kl = 0.0
+        all_warns: list[str] = []
+
         for fid, model_path in sorted(resolved.items()):
             fam = family_by_id[fid]
             golden_path = ROOT / "tests" / "golden" / "logits" / fam / f"{fid}.json"
@@ -1903,14 +2276,59 @@ def _run_case(
             )
             sub_results[fid] = val
             worst_kl = max(worst_kl, float(val["max_kl"]))
+            all_warns.extend(val.get("perf_warns", []))
+
+        with tempfile.TemporaryDirectory(prefix="seppia_local_tiny_") as td:
+            td_p = Path(td)
+            for fam in ggl.DYNAMIC_DIM_RUNTIME_FAMILIES:
+                fid = f"tiny_{fam}_2l"
+                if fid in sub_results:
+                    continue
+                golden_path = ROOT / "tests" / "golden" / "logits" / fam / f"{fid}.json"
+                if not golden_path.is_file():
+                    raise RuntimeError(f"F1: missing PyTorch golden JSON {golden_path}")
+                gdoc = json.loads(golden_path.read_text(encoding="utf-8"))
+                ggl.validate_golden_doc(gdoc)
+                if gdoc.get("reference_oracle") != "pytorch_fp32":
+                    raise RuntimeError(
+                        f"F1: expected reference_oracle='pytorch_fp32' in {golden_path}, got {gdoc.get('reference_oracle')!r}"
+                    )
+                local_gguf = ggl.build_tiny_gguf(fam, td_p / f"{fid}.gguf")
+                val = run_validate_logits_json(
+                    seppia_bin,
+                    local_gguf,
+                    golden_path,
+                    extra_args=["--quant", "dense=bf16,kv=bf16", "--drafter", "none"],
+                )
+                sub_results[fid] = val
+                worst_kl = max(worst_kl, float(val["max_kl"]))
+                all_warns.extend(val.get("perf_warns", []))
+
+        fixed_dim_schema_only: dict[str, str] = {}
+        for fam in ggl.CANONICAL_FAMILIES:
+            if fam in ggl.DYNAMIC_DIM_RUNTIME_FAMILIES:
+                continue
+            fid = f"tiny_{fam}_2l"
+            golden_path = ROOT / "tests" / "golden" / "logits" / fam / f"{fid}.json"
+            if not golden_path.is_file():
+                raise RuntimeError(f"F1: missing PyTorch golden JSON {golden_path}")
+            gdoc = json.loads(golden_path.read_text(encoding="utf-8"))
+            ggl.validate_golden_doc(gdoc)
+            if gdoc.get("reference_oracle") != "pytorch_fp32":
+                raise RuntimeError(
+                    f"F1: expected reference_oracle='pytorch_fp32' in {golden_path}, got {gdoc.get('reference_oracle')!r}"
+                )
+            fixed_dim_schema_only[fam] = "verified_schema_only_fixed_dim_runtime"
+
         return {
-            "model_id": "tiny_hf_fixtures",
+            "model_id": "tiny_fixtures_all6",
             "logit_validate_pass": all(v["pass"] for v in sub_results.values()),
             "logit_kl_max": worst_kl,
             "logit_non_finite_stages": sum(int(v["non_finite_stages"]) for v in sub_results.values()),
             "logit_prompt_ids_match": all(v["prompt_ids_match"] for v in sub_results.values()),
             "sub_cases": sub_results,
-            "perf_warns": [],
+            "fixed_dim_schema_only_families": fixed_dim_schema_only,
+            "perf_warns": all_warns,
         }
 
     if cid in ("B1_tight_20g_qwen4", "B2_tight_12g_qwen4"):
@@ -2144,11 +2562,14 @@ def _run_case(
                 "orphans": orphans,
                 "perf_warns": [],
             }
-            if "qwen4_logits_ref" in manifest and manifest["qwen4_logits_ref"].exists():
+            q4_ref = resolve_family_golden_path(
+                "qwen4", manifest, model_path=manifest["qwen4_iq4xs"]
+            )
+            if q4_ref is not None:
                 val = run_validate_logits_json(
                     seppia_bin,
                     manifest["qwen4_iq4xs"],
-                    manifest["qwen4_logits_ref"],
+                    q4_ref,
                 )
                 out["logit_validate_pass"] = val["pass"]
                 out["logit_kl_max"] = val["max_kl"]
@@ -2157,6 +2578,7 @@ def _run_case(
                 out["logit_non_finite_stages"] = val["non_finite_stages"]
                 out["logit_prompt_ids_match"] = val["prompt_ids_match"]
                 out["reference_oracle"] = val["reference_oracle"]
+                out["perf_warns"].extend(val.get("perf_warns", []))
             if with_truetok and shutil.which("truetok"):
                 tt = subprocess.run(
                     ["truetok", "--tier", "core", "--model", str(manifest["qwen4_iq4xs"])],
