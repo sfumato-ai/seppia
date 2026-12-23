@@ -5,7 +5,7 @@
 #include "core/cuda_check.h"
 #include "core/math.h"
 #include "core/perf.h"
-#include "seppia/memory_plan.h"
+#include "gpu/layout.h"
 #include "seppia/vram.h"
 #include "kernels/dense/dense.h"
 #include "models/common/head_policy.h"

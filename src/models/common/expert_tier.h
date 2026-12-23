@@ -7,7 +7,7 @@
 #include "core/stream.h"
 #include "kernels/moe/cache.h"
 #include "models/common/expert_tier_policy.h"
-#include "seppia/memory_plan.h"
+#include "gpu/layout.h"
 #include "seppia/types.h"
 
 #include <array>

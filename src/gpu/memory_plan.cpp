@@ -1,5 +1,5 @@
 #include "core/parse.h"
-#include "seppia/memory_plan.h"
+#include "gpu/layout.h"
 #include "seppia/vram.h"
 
 #include <nlohmann/json.hpp>
@@ -20,6 +20,8 @@
 #include <vector>
 
 namespace seppia::gpu {
+inline namespace v084 {
+
 namespace {
 
 constexpr std::size_t k_mib = std::size_t{1} << 20;
@@ -1077,6 +1079,11 @@ MemoryPlan plan_layout(std::span<const DeviceSnapshot> devices, const HostSnapsh
         return plan;
     }
 
+    if (fp.embed_host_bytes(host.page_bytes) == vram::k_size_max ||
+        fp.ple_pin_bytes(host.page_bytes) == vram::k_size_max) {
+        plan.reject_reason = "invalid host page extent";
+        return plan;
+    }
     if (choice && (choice->load_peak_bytes < choice->device_bytes ||
                    choice->max_neural_slots < 0 || choice->device_bytes == 0)) {
         plan.reject_reason = "invalid drafter placement";
@@ -2296,5 +2303,7 @@ std::string format_plan(const MemoryPlan& plan, bool as_json) {
     }
     return out;
 }
+
+}  // namespace v084
 
 }  // namespace seppia::gpu

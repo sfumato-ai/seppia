@@ -5,7 +5,7 @@
 #include "core/vmm.h"
 #include "models/common/elastic_vmm_host.h"
 #include "seppia/engine.h"
-#include "seppia/memory_plan.h"
+#include "gpu/layout.h"
 #include "seppia/types.h"
 
 #include <algorithm>

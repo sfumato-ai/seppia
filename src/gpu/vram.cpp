@@ -1,4 +1,4 @@
-#include "seppia/memory_plan.h"
+#include "gpu/layout.h"
 #include "seppia/vram.h"
 
 #include "core/capacity.h"
@@ -73,6 +73,8 @@ std::size_t usable_bytes_above_floor(int device_id, std::size_t floor_bytes) {
 
 namespace gpu {
 
+inline namespace v084 {
+
 DeviceSnapshot snapshot_device(int device_id, int primary_device_id, bool is_blas_prewarmed) {
     if (!cuda::has_driver()) {
         throw std::runtime_error("gpu::snapshot_device: NVIDIA CUDA driver not found");
@@ -112,6 +114,8 @@ DeviceSnapshot snapshot_device(int device_id, int primary_device_id, bool is_bla
     snap.is_blas_prewarmed = is_blas_prewarmed;
     return snap;
 }
+
+}  // namespace v084
 
 }  // namespace gpu
 }  // namespace seppia

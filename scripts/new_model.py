@@ -283,7 +283,7 @@ def _load_host_h(spec: ScaffoldSpec) -> str:
 
         MoeSpillPlan resolve_spill_plan(const gpu::MemoryPlan& plan, const ArchParams& params);
     """
-    return _unit([f"models/{spec.family}/arch.h", "seppia/memory_plan.h"], ["vector"], spec.family, body, header=True)
+    return _unit([f"models/{spec.family}/arch.h", "gpu/layout.h"], ["vector"], spec.family, body, header=True)
 
 
 def _load_host_cpp(spec: ScaffoldSpec) -> str:

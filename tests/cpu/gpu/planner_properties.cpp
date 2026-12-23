@@ -8,7 +8,7 @@
 #include "models/common/spec/policy.h"
 #include "plan_fixtures.h"
 #include "seppia/gpu.h"
-#include "seppia/memory_plan.h"
+#include "gpu/layout.h"
 #include "seppia/vram.h"
 #include "test_support.h"
 

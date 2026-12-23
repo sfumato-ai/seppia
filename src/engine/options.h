@@ -4,7 +4,7 @@
 #include "models/common/registry.h"
 #include "models/common/spec/auto_budget.h"
 #include "seppia/engine.h"
-#include "seppia/memory_plan.h"
+#include "gpu/layout.h"
 
 #include <cstddef>
 #include <filesystem>
@@ -90,6 +90,8 @@ DrafterResolution resolve_drafter(const ResolvedOptions& resolved,
                                   const draft::Settings& draft_settings, bool has_dflash2_path,
                                   bool has_native_mtp = true, bool has_shared_embed = true,
                                   bool dropped_for_vram = false);
+inline namespace v084 {
+
 gpu::PlanRequest build_plan_request(const ResolvedOptions& resolved, bool has_drafter);
 
 struct PlanHardware {
@@ -121,6 +123,8 @@ models::RuntimeConfig build_runtime_config(const MemoryPlanResult& selection,
                                            bool allow_pruned_unembed, bool enable_multi_shape = false);
 DrafterResolution validate_runtime_drafter(const MemoryPlanResult& selection,
                                            bool has_native_mtp, bool has_shared_embed);
+
+}  // namespace v084
 
 draft::AutoSpecPlan plan_auto_spec(const ResolvedOptions& resolved,
                                    const models::DetectedModel& detected,

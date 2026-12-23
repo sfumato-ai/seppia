@@ -35,6 +35,25 @@ Rules of thumb:
 - List sources explicitly in [CMakeLists.txt](../CMakeLists.txt) for `seppia_core_{host,cuda}`, `seppia_edit_{host,}`, `seppia_lora_{host,}`, `seppia_kernels_{common,attn,gdn,head,norm,rope}`, `seppia_nn`, `seppia_models_common{_host,}`, and every model target (`seppia_model_<family>{_host,}`). Never use `GLOB` or `GLOB_RECURSE` on `src/nn/`, `src/lora/`, `src/edit/`, or `src/models/`.
 - See [docs/CODING_STYLE.md](CODING_STYLE.md) for Code Judo, naming, RAII, portability, and comment hygiene.
 
+## Host SDK memory checks
+
+Rebuild beta SDK consumers with matching 0.8.4 headers and archives. CMake consumers can use
+`find_package(Seppia 0.8.4 EXACT REQUIRED)` and link `seppia::sdk`. The library exports the changed
+memory API in the inline namespace `seppia::gpu::v084`. The previous aggregate model estimator has
+left the SDK. Executable plans and model layouts are private to the engine.
+
+`<seppia/memory_plan.h>` exposes `gpu::plan_memory(snapshot, costs)`. Supply an observed limit per
+resource and an ordered sequence of physical acquisitions and completed returns. Each acquisition
+increases ownership. A detached handle stays charged until its physical return. Charge each device
+once and include its process limit, if applicable. Unified memory devices also debit shared host
+limits. Express each direct host quota independently. Supply rounded byte counts and unique owner
+steps that identify an acquisition in diagnostics.
+
+A successful `Fit` contains the projected balances. A refusal names the limiting phase, step,
+resource and shortfall where known. `FitStatus::unresolved` indicates a missing observation.
+This host operation checks only the supplied geometry. A live engine must separately load,
+exercise its dispatches, fence and verify its backing before reporting readiness.
+
 ## Adding a New LLM Family
 
 1. **Scaffold the canonical family skeleton first** using `scripts/new_model.py` (mandatory — enforces the **[Canonical `src/models/<family>/` File Map](CODING_STYLE.md#2-architecture--layer-boundaries)** and passes `style_scan.py --strict` + `perf_lint.py --strict` out of the box):

@@ -1,4 +1,5 @@
 #include "core/bump.h"
+#include "gpu/layout.h"
 #include "gpu/placement.h"
 #include "test_support.h"
 

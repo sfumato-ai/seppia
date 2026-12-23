@@ -21,7 +21,7 @@
 #include "plan_fixtures.h"
 #include "qwen4_chat_fixture.h"
 #include "seppia/gpu.h"
-#include "seppia/memory_plan.h"
+#include "gpu/layout.h"
 #include "serve/history.h"
 #include "serve/http.h"
 #include "serve/metrics.h"

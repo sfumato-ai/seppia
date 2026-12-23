@@ -1071,6 +1071,8 @@ DrafterResolution resolve_drafter(const ResolvedOptions& resolved,
     return {kind, std::move(off_reason)};
 }
 
+inline namespace v084 {
+
 gpu::PlanRequest build_plan_request(const ResolvedOptions& resolved, bool has_drafter) {
     gpu::PlanRequest req{};
     req.ctx = resolved.profile.ctx;
@@ -1418,6 +1420,8 @@ DrafterResolution validate_runtime_drafter(const MemoryPlanResult& selection,
     if (selection.drafter_required) throw std::runtime_error("requested drafter: " + reason);
     return {draft::Kind::none, reason};
 }
+
+}  // namespace v084
 
 draft::AutoSpecPlan plan_auto_spec(const ResolvedOptions& resolved,
                                    const models::DetectedModel& detected,

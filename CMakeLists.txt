@@ -954,7 +954,11 @@ target_include_directories(seppia_headers INTERFACE
 add_library(seppia::headers ALIAS seppia_headers)
 
 add_library(seppia_sdk INTERFACE)
-set_target_properties(seppia_sdk PROPERTIES EXPORT_NAME sdk)
+set_target_properties(seppia_sdk PROPERTIES
+  EXPORT_NAME sdk
+  INTERFACE_SEPPIA_SDK_ABI "0.8.4"
+  COMPATIBLE_INTERFACE_STRING SEPPIA_SDK_ABI
+)
 target_link_libraries(seppia_sdk INTERFACE
   seppia_headers
   seppia_core_host
@@ -993,7 +997,13 @@ configure_package_config_file(
   "${CMAKE_CURRENT_BINARY_DIR}/SeppiaConfig.cmake"
   INSTALL_DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/Seppia
 )
+write_basic_package_version_file(
+  "${CMAKE_CURRENT_BINARY_DIR}/SeppiaConfigVersion.cmake"
+  VERSION 0.8.4
+  COMPATIBILITY ExactVersion
+)
 install(FILES "${CMAKE_CURRENT_BINARY_DIR}/SeppiaConfig.cmake"
+              "${CMAKE_CURRENT_BINARY_DIR}/SeppiaConfigVersion.cmake"
   DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/Seppia
   COMPONENT sdk
 )

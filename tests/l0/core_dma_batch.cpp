@@ -9,7 +9,7 @@
 #include "core/perf.h"
 #include "core/stream.h"
 #include "kernels/blas/blas.h"
-#include "seppia/memory_plan.h"
+#include "gpu/layout.h"
 #include "seppia/vram.h"
 
 #include <cuda_runtime.h>

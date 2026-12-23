@@ -1,7 +1,7 @@
 #include "core/perf.h"
 #include "models/common/pruned_head.h"
 #include "seppia/kv.h"
-#include "seppia/memory_plan.h"
+#include "gpu/layout.h"
 #include "seppia/vram.h"
 #include "test_support.h"
 #include "tier/budget.h"

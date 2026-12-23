@@ -21,7 +21,7 @@
 #include "models/common/registry.h"
 #include "models/common/spec/policy.h"
 #include "seppia/engine.h"
-#include "seppia/memory_plan.h"
+#include "gpu/layout.h"
 #include "seppia/vram.h"
 
 #include "runtime_headers.inc"
@@ -53,6 +53,8 @@ void register_builtin_models() {
 #include "runtime_entries.inc"
     });
 }
+
+inline namespace v084 {
 
 models::RuntimeConfig make_runtime_config(const MemoryPlanResult& selection,
                                           bool allow_pruned_unembed, bool enable_multi_shape) {
@@ -102,6 +104,8 @@ MemoryPlanResult plan_engine_memory(const Options& options, bool enable_spec) {
     return plan_model_memory(options, models::detect_model(options.model_path),
                              probe_live_hardware(options), enable_spec);
 }
+
+}  // namespace v084
 
 namespace {
 

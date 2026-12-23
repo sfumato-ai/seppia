@@ -11,7 +11,7 @@
 #include "models/deepseek/probe.h"
 #include "models/inkling2/arch.h"
 #include "plan_fixtures.h"
-#include "seppia/memory_plan.h"
+#include "gpu/layout.h"
 #include "test_support.h"
 
 #include <nlohmann/json.hpp>

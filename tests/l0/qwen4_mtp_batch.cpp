@@ -6,7 +6,7 @@
 #include "models/qwen4/internal.h"
 #include "models/qwen4/mtp.h"
 #include "seppia/gpu.h"
-#include "seppia/memory_plan.h"
+#include "gpu/layout.h"
 #include "seppia/weights.h"
 
 #include <cuda_bf16.h>

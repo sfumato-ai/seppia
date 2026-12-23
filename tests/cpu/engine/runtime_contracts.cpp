@@ -11,7 +11,7 @@
 #include "qwen4_chat_fixture.h"
 #include "seppia/gpu.h"
 #include "seppia/kv.h"
-#include "seppia/memory_plan.h"
+#include "gpu/layout.h"
 #include "seppia/model_config.h"
 #include "seppia/vram.h"
 #include "serve/chat.h"

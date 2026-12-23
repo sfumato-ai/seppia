@@ -4,7 +4,7 @@
 #include "models/common/model.h"
 #include "models/common/spec/policy.h"
 #include "models/common/spec/suffix.h"
-#include "seppia/memory_plan.h"
+#include "gpu/layout.h"
 #include "seppia/vram.h"
 
 #include <algorithm>

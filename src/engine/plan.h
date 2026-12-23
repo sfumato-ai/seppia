@@ -4,7 +4,7 @@
 #include "models/common/batch.h"
 #include "seppia/draft.h"
 #include "seppia/engine.h"
-#include "seppia/memory_plan.h"
+#include "gpu/layout.h"
 
 #include <chrono>
 #include <cstddef>

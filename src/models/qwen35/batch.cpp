@@ -7,7 +7,7 @@
 #include "models/common/footprint.h"
 #include "models/common/spec/draft_io.h"
 #include "models/common/spec/round.h"
-#include "seppia/memory_plan.h"
+#include "gpu/layout.h"
 #include "seppia/vram.h"
 
 #include <cuda_runtime.h>

@@ -6,7 +6,7 @@
 #include "core/memory.h"
 #include "core/stream.h"
 #include "core/vmm.h"
-#include "seppia/memory_plan.h"
+#include "gpu/layout.h"
 #include "seppia/tier.h"
 
 #include <cuda_runtime.h>
