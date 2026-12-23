@@ -1,17 +1,20 @@
 #include "core/checkpoint.h"
-#include "core/math.h"
+#include "core/gguf.h"
 #include "core/safetensors.h"
 #include "gguf_writer.h"
 #include "models/common/footprint.h"
 #include "models/common/registry.h"
 #include "models/inkling2/arch.h"
+#include "plan_fixtures.h"
 #include "test_support.h"
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <filesystem>
-#include <numeric>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -143,30 +146,59 @@ FamilyFixtureSpec fixture_for(ArchFamily id) {
     }
 }
 
-std::size_t expected_aligned(std::size_t raw_bytes, weights::DenseFormat fmt = weights::DenseFormat::bf16) {
-    checkpoint::TensorInfo ti{};
-    ti.storage = weights::Storage::bf16;
-    ti.bytes = raw_bytes;
-    return storage_tensor_bytes(ti, fmt);
+constexpr std::size_t expected_aligned(std::size_t bytes) {
+    return ((bytes + 255u) / 256u) * 256u;
+}
+
+using weights::Storage;
+struct EncodedRow {
+    uint32_t ggml;
+    Storage storage;
+    std::size_t bytes_per_256;
+    std::size_t tile_16x32 = 0;
+
+    constexpr std::size_t dense_rows() const { return storage == Storage::nvfp4_ggml ? 32u : 33u; }
+
+    constexpr std::size_t matrix_bytes(std::size_t rows) const {
+        const std::size_t tiles = ((rows + 15u) / 16u) * 8u;
+        return expected_aligned(std::max(rows * bytes_per_256, tiles * tile_16x32));
+    }
+};
+
+constexpr EncodedRow k_bf16{30, Storage::bf16, 512};
+constexpr EncodedRow k_mxfp4{39, Storage::mxfp4, 136};
+constexpr auto k_gguf_rows = std::to_array<EncodedRow>({
+    {0, Storage::f32, 1024},       {1, Storage::f16, 512},        {2, Storage::q4_0, 144, 288},
+    {3, Storage::q4_1, 160},       {6, Storage::q5_0, 176, 352},  {7, Storage::q5_1, 192},
+    {8, Storage::q8_0, 272, 544},  {10, Storage::q2_k, 84},       {11, Storage::q3_k, 110, 256},
+    {12, Storage::q4_k, 144, 320}, {13, Storage::q5_k, 176, 384}, {14, Storage::q6_k, 210, 448},
+    {16, Storage::iq2_xxs, 66},    {17, Storage::iq2_xs, 74},     {18, Storage::iq3_xxs, 98, 256},
+    {19, Storage::iq1_s, 50},      {20, Storage::iq4_nl, 144, 288},
+    {21, Storage::iq3_s, 110, 288}, {22, Storage::iq2_s, 82},     {23, Storage::iq4_xs, 136, 320},
+    {24, Storage::i8, 256},        {25, Storage::i16, 512},       {26, Storage::i32, 1024},
+    {27, Storage::i64, 2048},      {29, Storage::iq1_m, 56},      k_bf16,
+    k_mxfp4,                       {40, Storage::nvfp4_ggml, 144},
+    {42, Storage::q2_0, 72},       {43, Storage::fp8_e4m3, 256},  {46, Storage::mxfp8_ggml, 264},
+});
+
+std::size_t gguf_experts(const FamilyFixtureSpec& spec) {
+    if (spec.id == ArchFamily::inkling2) return inkling2::k_experts;
+    return spec.has_experts ? 4u : 0u;
 }
 
 void write_family_gguf(const fs::path& path, const FamilyFixtureSpec& spec,
-                       const std::vector<std::byte>& embed_b,
-                       const std::vector<std::byte>& head_b,
-                       const std::vector<std::byte>& dense_b,
-                       const std::vector<std::byte>& expert_b,
-                       const std::vector<std::byte>& host_b) {
+                       EncodedRow row, std::size_t rows_per_expert = 2) {
     test::GgufWriter w;
-    const std::size_t n_tensors = 3u + (spec.has_experts ? 1u : 0u) + (spec.has_host_table ? 1u : 0u);
+    const std::size_t experts = gguf_experts(spec);
+    const std::size_t n_tensors = 3u + (experts > 0 ? 1u : 0u) + (spec.has_host_table ? 1u : 0u);
     std::size_t n_kv = 8u;
     if (spec.id == ArchFamily::inkling2) n_kv += 6u;
-    if (spec.id == ArchFamily::deepseek) n_kv += 4u;
+    if (spec.id == ArchFamily::deepseek) n_kv += 5u;
     if (spec.id == ArchFamily::qwen35 || spec.id == ArchFamily::qwen4 ||
         spec.id == ArchFamily::nemochonk) {
-        n_kv += 2u;
+        n_kv += 3u;
     }
-    if (spec.id == ArchFamily::nemochonk) n_kv += 1u;
-    if (spec.id == ArchFamily::muse_glimmer) n_kv += 1u;
+    if (spec.id == ArchFamily::muse_glimmer) n_kv += 2u;
     w.header(n_tensors, n_kv);
     const std::string pfx = spec.gguf_arch + ".";
     w.kv_str("general.architecture", spec.gguf_arch);
@@ -187,9 +219,10 @@ void write_family_gguf(const fs::path& path, const FamilyFixtureSpec& spec,
     } else {
         w.kv_u32(pfx + "embedding_length", 256u);
         w.kv_u32(pfx + "block_count", 2u);
-        w.kv_u32(pfx + "attention.head_count", 4u);
-        w.kv_u32(pfx + "attention.head_count_kv", 2u);
-        w.kv_u32(pfx + "attention.key_length", 64u);
+        const bool is_dsa = spec.id == ArchFamily::nemochonk;
+        w.kv_u32(pfx + "attention.head_count", is_dsa ? 1u : 2u);
+        w.kv_u32(pfx + "attention.head_count_kv", is_dsa ? 1u : 2u);
+        w.kv_u32(pfx + "attention.key_length", is_dsa ? 256u : 128u);
         w.kv_u32(pfx + "feed_forward_length", 512u);
         w.kv_u32(pfx + "vocab_size", 1024u);
     }
@@ -203,28 +236,425 @@ void write_family_gguf(const fs::path& path, const FamilyFixtureSpec& spec,
         w.kv_u32(pfx + "expert_used_count", 2u);
         w.kv_u32(pfx + "attention.kv_lora_rank", 64u);
         w.kv_u32(pfx + "attention.q_lora_rank", 64u);
+        w.kv_i32_array(pfx + "attention.compress_ratios", std::array<int32_t, 2>{1, 2});
     } else if (spec.id == ArchFamily::nemochonk) {
-        w.kv_str(pfx + "hybrid_layer_pattern", "ME");
+        w.kv_str(pfx + "hybrid_layer_pattern", "*EM-");
+    } else if (spec.id == ArchFamily::qwen4 || spec.id == ArchFamily::qwen35) {
+        w.kv_u32(pfx + "full_attention_interval", 2u);
     } else if (spec.id == ArchFamily::muse_glimmer) {
         w.kv_u32(pfx + "attention.sliding_window", 128u);
+        w.kv_bool_array(pfx + "attention.sliding_window_pattern", std::array<bool, 2>{true, false});
     }
 
-    const std::array<uint64_t, 2> d_embed = {256u, 32u};
-    const std::array<uint64_t, 2> d_head = {256u, 24u};
-    const std::array<uint64_t, 2> d_dense = {256u, 16u};
-    const std::array<uint64_t, 2> d_exp = {128u, 16u};
-    const std::array<uint64_t, 2> d_host = {64u, 8u};
-    w.add_tensor("token_embd.weight", d_embed, test::GgufWriter::k_ggml_bf16, embed_b);
-    w.add_tensor("output.weight", d_head, test::GgufWriter::k_ggml_bf16, head_b);
-    w.add_tensor(spec.gguf_extra_dense, d_dense, test::GgufWriter::k_ggml_bf16, dense_b);
-    if (spec.has_experts) {
-        w.add_tensor("blk.0.ffn_gate_exps.weight", d_exp, test::GgufWriter::k_ggml_bf16, expert_b);
+    auto add = [&](std::string_view name, std::size_t rows) {
+        w.add_tensor(name, std::array<uint64_t, 2>{256, rows}, row.ggml,
+                     std::vector<std::byte>(rows * row.bytes_per_256));
+    };
+    add("token_embd.weight", 32);
+    add("output.weight", 24);
+    add(spec.gguf_extra_dense, row.dense_rows());
+    if (experts > 0) {
+        w.add_tensor("blk.0.ffn_gate_exps.weight",
+                     std::array<uint64_t, 3>{256, rows_per_expert, experts}, row.ggml,
+                     std::vector<std::byte>(experts * rows_per_expert * row.bytes_per_256));
     }
     if (spec.has_host_table) {
-        w.add_tensor("per_layer_token_embd.weight", d_host, test::GgufWriter::k_ggml_bf16, host_b);
+        w.add_tensor("per_layer_token_embd.weight", std::array<uint64_t, 2>{64, 8},
+                     test::GgufWriter::k_ggml_bf16, make_bf16_bytes(64u * 8u));
     }
     w.emit_tensors(32);
     w.write_to(path);
+}
+
+void check_weights(const FamilyFixtureSpec& spec, EncodedRow row,
+                   const gpu::ModelFootprint& fp, std::size_t rows_per_expert = 2) {
+    SEPPIA_TEST_EQ(fp.embed_bytes, expected_aligned(32u * row.bytes_per_256));
+    SEPPIA_TEST_EQ(fp.lm_head_bytes, row.matrix_bytes(24));
+    SEPPIA_TEST_EQ(fp.static_dense_bytes, row.matrix_bytes(row.dense_rows()));
+    SEPPIA_TEST_EQ(fp.has_gguf_quant_dense, row.storage == Storage::q8_0);
+    SEPPIA_TEST_EQ(fp.aux_mmap_bytes, spec.has_host_table ? 1024u : 0u);
+    SEPPIA_TEST_EQ(fp.pruned_unembed_bytes, 0u);
+    const std::size_t experts = gguf_experts(spec);
+    SEPPIA_TEST_EQ(fp.moe_layers.size(), experts > 0 ? 1u : 0u);
+    if (experts > 0) {
+        const gpu::LayerExpertFootprint& layer = fp.moe_layers.front();
+        SEPPIA_TEST_EQ(layer.layer, 0);
+        SEPPIA_TEST_EQ(layer.experts, static_cast<int>(experts));
+        SEPPIA_TEST_EQ(layer.expert_slab_bytes * experts,
+                       expected_aligned(row.bytes_per_256 * rows_per_expert * experts));
+        SEPPIA_TEST_EQ(fp.supports_cpu_miss_compute, row.storage == Storage::mxfp4);
+    }
+}
+
+struct PageCost {
+    int tokens = 0;
+    std::size_t bytes = 0;
+    std::size_t fixed = 0;
+};
+
+constexpr PageCost expected_kv(ArchFamily family, kv::Format format) {
+    using enum kv::Format;
+    if (family == ArchFamily::deepseek) {
+        if (format == bf16) return {16, 16u * (1280u + 640u), 2u * 136u * 1024u};
+        if (format == fp8) return {16, 16u * (368u + 184u), 2u * 136u * 528u};
+        return {};
+    }
+    const bool is_inkling = family == ArchFamily::inkling2;
+    const bool is_dsa = family == ArchFamily::nemochonk;
+    const std::size_t heads = is_inkling ? 8u * 8u : is_dsa ? 1u : 2u;
+    const std::size_t width = is_dsa ? 256u : 128u;
+    const std::size_t pool = family == ArchFamily::qwen4 ? 4u * 128u : is_dsa ? 16u * 128u : 0u;
+    const int tokens = is_inkling && (format == bf16 || format == fp8) ? 1 : 16;
+    const std::size_t positions = static_cast<std::size_t>(tokens) * heads;
+    switch (format) {
+        case bf16: return {tokens, positions * width * 4u + pool};
+        case fp8: return {tokens, positions * (2u * width + (is_inkling ? 0u : 8u)) + pool};
+        case int8: {
+            const std::size_t group = is_inkling ? 128u : 32u;
+            return {16, positions * (2u * width + 4u * (width / group)) + pool};
+        }
+        case k8v4:
+        case int4:
+        case fp4:
+        case tq4:
+        case tq3: {
+            if (!is_inkling) return {};
+            const std::size_t bits = format == k8v4 ? 12u : format == tq3 ? 6u : 8u;
+            const std::size_t scales = format == fp4 ? 256u : 32u;
+            return {16, heads * (2u * bits * width + scales)};
+        }
+        case seal4:
+        case seal42:
+        case seal3:
+        case seal2: {
+            const std::size_t bits = format == seal4 ? 8u : format == seal2 ? 4u : 6u;
+            const std::size_t groups = heads * (width / 128u);
+            const std::size_t encoded = groups * (256u * bits + 2u * 32u + 144u);
+            return {16, encoded + pool, heads * width * (128u + 256u) * 4u};
+        }
+    }
+    return {};
+}
+
+gpu::PlanRequest fixed_request(kv::Format format) {
+    gpu::PlanRequest req{};
+    req.ctx = {gpu::CtxMode::fixed, 2049};
+    req.kv_format = format;
+    req.is_kv_format_explicit = true;
+    req.kv_grow = false;
+    req.dense_repack = gpu::DenseRepackMode::native;
+    req.is_embed_host = false;
+    req.ple_io = PleIoPreference::ram;
+    req.kv_host_mode = tier::HostMode::disabled;
+    return req;
+}
+
+auto matrix_devices() {
+    using test_fixtures::make_device;
+    return std::array{
+        make_device(0, 6, 5632, 8, 6, 30, 336),
+        make_device(0, 8, 7680, 8, 9, 24, 272, true),
+        make_device(0, 12, 11776, 8, 6, 28, 360),
+        make_device(0, 16, 15872, 8, 9, 76, 717),
+        make_device(0, 24, 24064, 8, 6, 82, 936),
+        make_device(0, 24, 24064, 8, 6, 82, 936, true, false, true, 22528),
+        make_device(0, 24, 24064, 8, 9, 128, 1008),
+        make_device(0, 32, 32256, 12, 0, 170, 1792),
+        make_device(0, 48, 48640, 8, 9, 142, 960),
+        make_device(0, 96, 97792, 12, 0, 188, 1792),
+        make_device(0, 64, 65024, 12, 1, 48, 273, false, true),
+    };
+}
+
+struct Coverage {
+    std::size_t probes = 0;
+    std::size_t resident = 0;
+    std::size_t unsupported = 0;
+    std::size_t auto_fit = 0;
+    std::size_t no_vram = 0;
+    std::size_t no_pin = 0;
+};
+
+void require_feasible(const gpu::MemoryPlan& plan) {
+    if (!plan.is_feasible) test::fail_at(__FILE__, __LINE__, plan.reject_reason);
+    SEPPIA_TEST_CHECK(plan.reject_reason.empty());
+}
+
+void check_card(const gpu::DeviceSnapshot& card, const gpu::HostSnapshot& host,
+                const gpu::CardAllocation& alloc, std::size_t shared_bytes = 0) {
+    std::size_t available = card.cuda_free_bytes;
+    if (card.has_nvml_free) available = std::min(available, card.nvml_free_bytes);
+    if (card.is_unified_memory) {
+        available = std::min({available, host.mem.available_bytes, host.mem.commit_available_bytes});
+    }
+    const std::size_t used = alloc.static_weights_bytes + alloc.expert_vram_bytes +
+                             alloc.kv_initial_mapped_bytes + alloc.scratch_and_graph_bytes;
+    SEPPIA_TEST_CHECK(alloc.estimated_free_vram_bytes >= alloc.vram_floor_bytes);
+    SEPPIA_TEST_EQ(used + shared_bytes + alloc.estimated_free_vram_bytes, available);
+}
+
+void check_resident(const gpu::ModelFootprint& fp, const gpu::DeviceSnapshot& dev,
+                    const gpu::HostSnapshot& host, const gpu::PlanRequest& req,
+                    const gpu::MemoryPlan& plan, PageCost kv_cost) {
+    require_feasible(plan);
+    SEPPIA_TEST_EQ(plan.cards.size(), 1u);
+    SEPPIA_TEST_EQ(plan.fitted_ctx_tokens, req.ctx.tokens);
+    SEPPIA_TEST_EQ(plan.resolved_kv_format, req.kv_format);
+    SEPPIA_TEST_EQ(plan.is_embed_host, req.is_embed_host.value());
+    SEPPIA_TEST_EQ(plan.ple_host_ram_bytes, fp.aux_mmap_bytes);
+    SEPPIA_TEST_CHECK(!plan.has_spilled_experts && !plan.dense_fp8_repack);
+    SEPPIA_TEST_EQ(plan.expert_ram_bytes + plan.expert_mmap_bytes + plan.host_kv_budget_bytes, 0u);
+    const auto& alloc = plan.cards.front();
+    const std::size_t shared = plan.is_embed_host ? fp.embed_bytes : 0u;
+    SEPPIA_TEST_EQ(alloc.static_weights_bytes,
+                   fp.embed_bytes - shared + fp.lm_head_bytes + fp.static_dense_bytes);
+    const std::size_t expert_bytes = fp.moe_layers.empty() ? 0u :
+        static_cast<std::size_t>(fp.moe_layers[0].experts) * fp.moe_layers[0].expert_slab_bytes;
+    SEPPIA_TEST_EQ(alloc.expert_vram_bytes, expert_bytes);
+    const int pages = (req.ctx.tokens - 1) / kv_cost.tokens + 1;
+    SEPPIA_TEST_EQ(plan.kv_reserved_pages, pages);
+    SEPPIA_TEST_EQ(plan.kv_initial_mapped_pages, pages);
+    SEPPIA_TEST_EQ(alloc.kv_reserved_bytes,
+                   static_cast<std::size_t>(pages) * kv_cost.bytes + kv_cost.fixed);
+    SEPPIA_TEST_EQ(alloc.kv_initial_mapped_bytes, alloc.kv_reserved_bytes);
+    SEPPIA_TEST_EQ(alloc.scratch_and_graph_bytes,
+                   fp.decode_scratch_bytes + fp.prefill_peak_bytes + fp.graph_overhead_bytes +
+                   fp.bytes_per_slot_state + (fp.has_slot_checkpoints ? fp.bytes_per_checkpoint : 0u));
+    const std::size_t host_weights = shared + fp.aux_mmap_bytes + fp.aux_pinned_ram_bytes;
+    check_card(dev, host, alloc, dev.is_unified_memory ? host_weights : 0u);
+}
+
+constexpr std::array<std::size_t, 11> k_host_gib = {8, 12, 16, 24, 32, 48, 64, 96, 128, 192, 256};
+
+void check_budgets(const gpu::ModelFootprint& fp, const gpu::DeviceSnapshot& dev,
+                   gpu::PlanRequest req, PageCost kv_cost, Coverage& counts) {
+    const auto cards = std::span{&dev, 1u};
+    req.is_embed_host = dev.is_wddm && fp.supports_embed_host;
+    for (const std::size_t ram : k_host_gib) {
+        const auto host = test_fixtures::make_host(ram, ram - 2u, dev.is_wddm, ram - 3u);
+        const auto plan = gpu::plan_memory(cards, host, fp, req);
+        if (!kv_cost.tokens) {
+            SEPPIA_TEST_CHECK(!plan.is_feasible);
+            SEPPIA_TEST_CHECK(plan.reject_reason.find("unsupported by model") != std::string::npos);
+            ++counts.unsupported;
+            continue;
+        }
+        check_resident(fp, dev, host, req, plan, kv_cost);
+        ++counts.resident;
+        if (ram != k_host_gib.front()) continue;
+        auto tight = dev;
+        tight.cuda_free_bytes = plan.cards[0].static_weights_bytes - 1u;
+        const auto refused = gpu::plan_memory(std::span{&tight, 1u}, host, fp, req);
+        SEPPIA_TEST_CHECK(!refused.is_feasible && refused.reject_reason.find("VRAM") != std::string::npos);
+        ++counts.no_vram;
+        auto fit = req;
+        fit.ctx.mode = gpu::CtxMode::auto_fit;
+        fit.vram_reserve_bytes = 0;
+        const auto& alloc = plan.cards.front();
+        const std::size_t exact = alloc.static_weights_bytes + alloc.expert_vram_bytes +
+                                  alloc.kv_reserved_bytes + alloc.scratch_and_graph_bytes +
+                                  (dev.is_unified_memory ? fp.aux_mmap_bytes : 0u);
+        for (const std::size_t bytes : {exact - 1u, exact, exact + 1u}) {
+            tight.cuda_free_bytes = bytes;
+            const auto planned = gpu::plan_memory(std::span{&tight, 1u}, host, fp, fit);
+            require_feasible(planned);
+            SEPPIA_TEST_EQ(planned.fitted_ctx_tokens, bytes < exact ? 2048 : 2049);
+            SEPPIA_TEST_EQ(planned.cards.front().kv_reserved_bytes,
+                           alloc.kv_reserved_bytes - (bytes < exact ? kv_cost.bytes : 0u));
+            SEPPIA_TEST_EQ(planned.cards.front().estimated_free_vram_bytes,
+                           bytes < exact ? kv_cost.bytes - 1u : bytes - exact);
+            ++counts.auto_fit;
+        }
+        if (!plan.is_embed_host) continue;
+        auto pinned = host;
+        pinned.has_pin_limit_override = true;
+        pinned.pin_limit_bytes = plan.runtime_pin_overhead_bytes + fp.embed_bytes + fp.aux_mmap_bytes;
+        check_resident(fp, dev, pinned, req, gpu::plan_memory(cards, pinned, fp, req), kv_cost);
+        --pinned.pin_limit_bytes;
+        const auto over = gpu::plan_memory(cards, pinned, fp, req);
+        SEPPIA_TEST_CHECK(!over.is_feasible);
+        SEPPIA_TEST_CHECK(over.reject_reason.find("host pin budget") != std::string::npos);
+        ++counts.no_pin;
+    }
+}
+
+void test_encoded_checkpoint_matrix() {
+    test::TempDir tmp("seppia_encoded_matrix");
+    const auto path = tmp.child("checkpoint/matrix.gguf");
+    fs::create_directories(path.parent_path());
+    const auto devices = matrix_devices();
+    std::size_t known = 0;
+    for (uint32_t id = 0; id < 256; ++id) {
+        const auto storage = gguf::storage_from_ggml_type(id);
+        if (!storage) continue;
+        SEPPIA_TEST_CHECK(known < k_gguf_rows.size());
+        SEPPIA_TEST_EQ(k_gguf_rows[known].ggml, id);
+        SEPPIA_TEST_EQ(k_gguf_rows[known].storage, *storage);
+        ++known;
+    }
+    SEPPIA_TEST_EQ(known, k_gguf_rows.size());
+    Coverage counts{};
+    for (const Family& fam : families()) {
+        if (!fam.caps.has_runtime) continue;
+        const FamilyFixtureSpec spec = fixture_for(fam.id);
+        for (const auto& row : k_gguf_rows) {
+            write_family_gguf(path, spec, row);
+            const auto detected = detect_model(path);
+            SEPPIA_TEST_EQ(detected.family, fam.id);
+            for (const auto& dev : devices) {
+                FootprintProbeInput in{};
+                in.model_path = path;
+                in.config = detected.config;
+                in.facts = dev.facts;
+                in.profile = gpu::pick(dev.facts, gpu::Preset::auto_pick, {}, detected.config);
+                in.use_pruned_unembed = false;
+                auto& precision = in.profile.precision;
+                precision.dense =
+                    model::storage_to_dense(row.storage).value_or(weights::DenseFormat::bf16);
+                precision.w13_expert =
+                    model::storage_to_expert(row.storage).value_or(weights::ExpertFormat::bf16);
+                precision.w2_expert = precision.w13_expert;
+                for (const auto& [name, fmt] : kv::k_format_names) {
+                    try {
+                        precision.kv = fmt;
+                        const auto fp = probe_footprint(detected, in);
+                        ++counts.probes;
+                        check_weights(spec, row, fp);
+                        const auto& observed = fp.kv_by_format[static_cast<std::size_t>(fmt)];
+                        const auto cost = expected_kv(fam.id, fmt);
+                        SEPPIA_TEST_EQ(observed.page_tokens, cost.tokens);
+                        SEPPIA_TEST_EQ(observed.bytes_per_page, cost.bytes);
+                        SEPPIA_TEST_EQ(observed.fixed_bytes, cost.fixed);
+                        check_budgets(fp, dev, fixed_request(fmt), cost, counts);
+                    } catch (...) {
+                        std::fprintf(stderr, "family=%s ggml=%u kv=%s vram=%zu sm=%d%d wddm=%d\n",
+                                     spec.gguf_arch.c_str(), row.ggml, name.data(), dev.total_vram_bytes,
+                                     dev.facts.cc_major, dev.facts.cc_minor, dev.is_wddm);
+                        throw;
+                    }
+                }
+            }
+        }
+    }
+    const std::size_t cross = k_gguf_rows.size() * devices.size();
+    SEPPIA_TEST_EQ(counts.probes, 6u * kv::k_format_count * cross);
+    SEPPIA_TEST_EQ(counts.resident, (4u * 7u + 2u + 12u) * cross * k_host_gib.size());
+    SEPPIA_TEST_EQ(counts.unsupported, (4u * 5u + 10u) * cross * k_host_gib.size());
+    SEPPIA_TEST_EQ(counts.no_vram, counts.resident / k_host_gib.size());
+    SEPPIA_TEST_EQ(counts.auto_fit, 3u * counts.no_vram);
+    SEPPIA_TEST_EQ(counts.no_pin, 2u * (4u * 7u + 12u) * k_gguf_rows.size());
+    std::printf("GGUF probes=%zu resident=%zu unsupported=%zu auto_fit=%zu vram_refused=%zu pin_refused=%zu\n",
+                counts.probes, counts.resident, counts.unsupported, counts.auto_fit, counts.no_vram,
+                counts.no_pin);
+}
+
+void test_moe_placement_edges() {
+    test::TempDir tmp("seppia_moe_edges");
+    const auto path = tmp.child("checkpoint/matrix.gguf");
+    fs::create_directories(path.parent_path());
+    const auto host = test_fixtures::make_host(8, 6);
+    constexpr std::size_t k_total_rows = 65536;
+    constexpr std::size_t k_experts_bytes = k_total_rows * k_mxfp4.bytes_per_256;
+    constexpr std::size_t k_planes_bytes = 4u * test_fixtures::k_mib;
+    std::size_t tested = 0;
+    for (const Family& fam : families()) {
+        if (!fam.caps.has_runtime) continue;
+        const FamilyFixtureSpec spec = fixture_for(fam.id);
+        const std::size_t experts = gguf_experts(spec);
+        if (!experts) continue;
+        const std::size_t rows = k_total_rows / experts;
+        write_family_gguf(path, spec, k_mxfp4, rows);
+        const auto detected = detect_model(path);
+        auto dev = test_fixtures::make_device(0, 24, 24064, 8, 6, 82, 936);
+        FootprintProbeInput in{};
+        in.model_path = path;
+        in.config = detected.config;
+        in.facts = dev.facts;
+        in.profile = gpu::pick(dev.facts, gpu::Preset::auto_pick, {}, detected.config);
+        in.profile.precision.kv = kv::Format::bf16;
+        in.profile.precision.dense = weights::DenseFormat::mxfp4;
+        in.profile.precision.w13_expert = weights::ExpertFormat::mxfp4;
+        in.profile.precision.w2_expert = weights::ExpertFormat::mxfp4;
+        in.use_pruned_unembed = false;
+        const auto fp = probe_footprint(detected, in);
+        check_weights(spec, k_mxfp4, fp, rows);
+        const auto cost = expected_kv(fam.id, kv::Format::bf16);
+        auto req = fixed_request(kv::Format::bf16);
+        req.spill_mode = SpillMode::hybrid;
+        req.vram_reserve_bytes = 0;
+        const auto cards = std::span{&dev, 1u};
+        const auto reference = gpu::plan_memory(cards, host, fp, req);
+        check_resident(fp, dev, host, req, reference, cost);
+        dev.cuda_free_bytes -= reference.cards[0].estimated_free_vram_bytes;
+        for (std::size_t extra : {1u, 0u}) {
+            dev.cuda_free_bytes += extra;
+            const auto full = gpu::plan_memory(cards, host, fp, req);
+            check_resident(fp, dev, host, req, full, cost);
+            SEPPIA_TEST_EQ(full.cards[0].estimated_free_vram_bytes, extra);
+            dev.cuda_free_bytes -= extra;
+        }
+
+        --dev.cuda_free_bytes;
+        const auto spill = gpu::plan_memory(cards, host, fp, req);
+        require_feasible(spill);
+        SEPPIA_TEST_CHECK(spill.has_spilled_experts);
+        SEPPIA_TEST_EQ(spill.resolved_spill_mode, SpillMode::hybrid);
+        SEPPIA_TEST_EQ(spill.expert_backing, gpu::ExpertBacking::pinned_ram);
+        SEPPIA_TEST_EQ(spill.expert_ram_bytes, k_experts_bytes);
+        SEPPIA_TEST_EQ(spill.expert_layers.size(), 1u);
+        const std::size_t slab = k_experts_bytes / experts;
+        const std::size_t fit = (k_experts_bytes - 1u - k_planes_bytes) / slab;
+        SEPPIA_TEST_EQ(spill.expert_layers[0].primary_vram_slots, static_cast<int>(fit));
+        SEPPIA_TEST_EQ(spill.expert_disjoint_host_bytes, (experts - fit) * slab);
+        SEPPIA_TEST_EQ(spill.cards[0].expert_vram_bytes, fit * slab + k_planes_bytes);
+        check_card(dev, host, spill.cards[0]);
+
+        auto limited = req;
+        limited.moe_host_bytes = k_experts_bytes - 1u;
+        const auto under = gpu::plan_memory(cards, host, fp, limited);
+        if (fam.id == ArchFamily::nemochonk) {
+            require_feasible(under);
+            SEPPIA_TEST_EQ(under.expert_backing, gpu::ExpertBacking::file_mmap);
+            SEPPIA_TEST_EQ(under.expert_mmap_bytes, k_experts_bytes);
+            SEPPIA_TEST_EQ(under.expert_ram_bytes, 0u);
+        } else {
+            SEPPIA_TEST_CHECK(!under.is_feasible && !under.reject_reason.empty());
+        }
+        for (const auto& unsuitable : {test_fixtures::make_host(8, 6, false, 0, false),
+                                       test_fixtures::make_host(8, 6, false, 0, true, 3)}) {
+            const auto unsupported = gpu::plan_memory(cards, unsuitable, fp, req);
+            SEPPIA_TEST_CHECK(!unsupported.is_feasible);
+            SEPPIA_TEST_CHECK(unsupported.reject_reason.starts_with("requested --spill-mode hybrid"));
+        }
+        auto unified = dev;
+        unified.is_unified_memory = true;
+        const auto uma = gpu::plan_memory(std::span{&unified, 1u}, host, fp, req);
+        SEPPIA_TEST_CHECK(!uma.is_feasible && uma.reject_reason.find("unified") != std::string::npos);
+
+        auto peer = test_fixtures::make_device(1, 24, 24064, 8, 9, 128, 1008);
+        peer.supports_p2p_to_primary = true;
+        peer.cuda_free_bytes = k_experts_bytes;
+        req.peer_gpu_ids = {peer.device_id};
+        const auto remote = gpu::plan_memory(std::array{dev, peer}, host, fp, req);
+        require_feasible(remote);
+        SEPPIA_TEST_EQ(remote.cards.size(), 2u);
+        SEPPIA_TEST_CHECK(!remote.has_spilled_experts);
+        SEPPIA_TEST_EQ(remote.cards[0].expert_vram_bytes, 0u);
+        SEPPIA_TEST_EQ(remote.cards[1].expert_vram_bytes, k_experts_bytes);
+        SEPPIA_TEST_EQ(remote.expert_ram_bytes + remote.expert_mmap_bytes, 0u);
+        SEPPIA_TEST_EQ(remote.expert_layers[0].peer_vram_slots, static_cast<int>(experts));
+        check_card(dev, host, remote.cards[0]);
+        check_card(peer, host, remote.cards[1]);
+        --peer.cuda_free_bytes;
+        const auto short_peer = gpu::plan_memory(std::array{dev, peer}, host, fp, req);
+        require_feasible(short_peer);
+        SEPPIA_TEST_CHECK(short_peer.has_spilled_experts);
+        SEPPIA_TEST_EQ(short_peer.expert_ram_bytes, k_experts_bytes);
+        SEPPIA_TEST_EQ(short_peer.cards[1].expert_vram_bytes, 0u);
+        ++tested;
+    }
+    SEPPIA_TEST_EQ(tested, 5u);
+    std::printf("MXFP4 exact residency / hybrid / peer boundaries=%zu families\n", tested);
 }
 
 void test_registry_caps_ssot() {
@@ -250,22 +680,84 @@ void test_registry_caps_ssot() {
     SEPPIA_TEST_CHECK(!has_runtime(ArchFamily::gemma));
 }
 
+void check_safetensors_formats(const FamilyFixtureSpec& spec, const DetectedModel& detected,
+                               FootprintProbeInput in, const gpu::ModelFootprint& baseline) {
+    constexpr auto k_types = std::to_array<std::pair<Storage, std::size_t>>({
+        {Storage::u8, 1}, {Storage::i8, 1}, {Storage::i16, 2}, {Storage::i32, 4},
+        {Storage::i64, 8}, {Storage::bf16, 2}, {Storage::f16, 2}, {Storage::f32, 4},
+        {Storage::fp8_e4m3, 1}, {Storage::fp8_e5m2, 1}, {Storage::fp8_e8m0, 1},
+    });
+    const auto extra = in.extra_weights.front();
+    const auto path = extra.parent_path() / "extra_typed.safetensors";
+    in.extra_weights = {path};
+    for (const auto& [storage, bytes] : k_types) {
+        const std::vector<std::byte> payload(17u * 256u * bytes);
+        const std::array<safetensors::WriteTensor, 1> tensors{{
+            {"layers.0.extra_norm.weight", storage, {17, 256}, payload},
+        }};
+        safetensors::write_file(path, tensors);
+        const auto fp = probe_footprint(detected, in);
+        SEPPIA_TEST_EQ(fp.static_dense_bytes, 64u * 256u * 2u + expected_aligned(payload.size()));
+        SEPPIA_TEST_EQ(fp.embed_bytes, baseline.embed_bytes);
+        SEPPIA_TEST_EQ(fp.lm_head_bytes, baseline.lm_head_bytes);
+    }
+
+    using enum weights::DenseFormat;
+    std::size_t profiles = 0;
+    for (const auto& dev : matrix_devices()) {
+        in.facts = dev.facts;
+        in.profile = gpu::pick(dev.facts, gpu::Preset::auto_pick, {}, detected.config);
+        std::size_t expert_formats = 0;
+        for (const auto& [name, fmt] : weights::k_dense_names) {
+            const auto expert = weights::parse_expert(name);
+            if (expert) ++expert_formats;
+            in.profile.precision.dense = fmt;
+            in.profile.precision.w13_expert = expert.value_or(weights::ExpertFormat::bf16);
+            in.profile.precision.w2_expert = in.profile.precision.w13_expert;
+            in.extra_weights.clear();
+            const auto base = probe_footprint(detected, in);
+            in.extra_weights = {extra};
+            const auto extended = probe_footprint(detected, in);
+            const bool is_nemo = spec.id == ArchFamily::nemochonk;
+            const bool is_byte = is_nemo ? (fmt == mxfp8 && dev.facts.has_block_scaled_mma) :
+                                           (fmt == fp8 || fmt == int8 || fmt == mxfp8);
+            const bool is_nibble = !is_nemo && (fmt == nvfp4 || fmt == int4);
+            const std::size_t divisor = is_byte ? 2u : is_nibble ? 4u : 1u;
+            const std::size_t extra_bytes = 32u * 256u * 2u / divisor;
+            SEPPIA_TEST_EQ(extended.static_dense_bytes, base.static_dense_bytes + extra_bytes);
+            if (spec.id != ArchFamily::qwen4 || (!is_byte && fmt != int4)) {
+                SEPPIA_TEST_EQ(base.static_dense_bytes, 64u * 256u * 2u / divisor);
+            }
+            SEPPIA_TEST_EQ(extended.moe_layers.size(), baseline.moe_layers.size());
+            if (!baseline.moe_layers.empty()) {
+                SEPPIA_TEST_EQ(extended.moe_layers[0].expert_slab_bytes,
+                               baseline.moe_layers[0].expert_slab_bytes);
+            }
+            ++profiles;
+        }
+        SEPPIA_TEST_EQ(expert_formats, weights::k_expert_names.size());
+    }
+    SEPPIA_TEST_EQ(profiles, matrix_devices().size() * weights::k_dense_names.size());
+    std::printf("%s SafeTensors storages=%zu precision_profiles=%zu\n",
+                spec.gguf_arch.c_str(), k_types.size(), profiles);
+}
+
 void test_all_families_safetensors_and_gguf_conservation() {
     test::TempDir tmp("seppia_footprint_conservation");
 
     const std::vector<std::byte> embed_b = make_bf16_bytes(256u * 32u);
     const std::vector<std::byte> head_b = make_bf16_bytes(256u * 24u);
-    const std::vector<std::byte> dense_b = make_bf16_bytes(256u * 16u);
+    const std::vector<std::byte> dense_b = make_bf16_bytes(256u * 64u);
     const std::vector<std::byte> vision_b = make_bf16_bytes(256u * 12u);
     const std::vector<std::byte> drafter_b = make_bf16_bytes(256u * 10u);
     const std::vector<std::byte> expert_b = make_bf16_bytes(128u * 16u);
     const std::vector<std::byte> host_b = make_bf16_bytes(64u * 8u);
-    const std::vector<std::byte> extra_dense_b = make_bf16_bytes(256u * 6u);
+    const std::vector<std::byte> extra_dense_b = make_bf16_bytes(256u * 32u);
 
     const fs::path extra_path = tmp.child("extra_dense.safetensors");
     {
         const std::vector<safetensors::WriteTensor> extra_t = {
-            {"layers.0.extra_norm.weight", weights::Storage::bf16, {6, 256}, extra_dense_b},
+            {"layers.0.extra_norm.weight", weights::Storage::bf16, {32, 256}, extra_dense_b},
         };
         safetensors::write_file(extra_path, extra_t);
     }
@@ -282,7 +774,7 @@ void test_all_families_safetensors_and_gguf_conservation() {
             std::vector<safetensors::WriteTensor> tensors = {
                 {spec.st_embed, weights::Storage::bf16, {32, 256}, embed_b},
                 {spec.st_head, weights::Storage::bf16, {24, 256}, head_b},
-                {spec.st_dense, weights::Storage::bf16, {16, 256}, dense_b},
+                {spec.st_dense, weights::Storage::bf16, {64, 256}, dense_b},
                 {spec.st_vision, weights::Storage::bf16, {12, 256}, vision_b},
                 {spec.st_drafter, weights::Storage::bf16, {10, 256}, drafter_b},
             };
@@ -319,7 +811,7 @@ void test_all_families_safetensors_and_gguf_conservation() {
             exp_sum += static_cast<std::size_t>(le.experts) * le.expert_slab_bytes;
         }
         if (spec.has_experts) {
-            SEPPIA_TEST_CHECK(exp_sum >= expected_aligned(expert_b.size()));
+            SEPPIA_TEST_EQ(exp_sum, expected_aligned(expert_b.size()));
         } else {
             SEPPIA_TEST_EQ(exp_sum, std::size_t{0});
         }
@@ -333,38 +825,12 @@ void test_all_families_safetensors_and_gguf_conservation() {
         const gpu::ModelFootprint fp_st_draft = probe_footprint(det_st, in_st_draft);
         SEPPIA_TEST_EQ(fp_st_draft.drafter_bytes, expected_aligned(drafter_b.size()));
 
-        in_st.profile.precision.dense = weights::DenseFormat::fp8;
-        const gpu::ModelFootprint fp_fp8 = probe_footprint(det_st, in_st);
-        const std::size_t exp_fp8_dense =
-            expected_aligned(dense_b.size(), weights::DenseFormat::fp8) +
-            expected_aligned(extra_dense_b.size(), weights::DenseFormat::fp8);
-        if (fam.id == ArchFamily::qwen4) {
-            SEPPIA_TEST_CHECK(fp_fp8.static_dense_bytes >= exp_fp8_dense);
-        } else if (fam.id == ArchFamily::nemochonk) {
-            SEPPIA_TEST_EQ(fp_fp8.static_dense_bytes, expected_dense);
-        } else {
-            SEPPIA_TEST_EQ(fp_fp8.static_dense_bytes, exp_fp8_dense);
-            SEPPIA_TEST_CHECK(fp_fp8.static_dense_bytes < fp_st.static_dense_bytes);
-        }
-
-        in_st.profile.precision.dense = weights::DenseFormat::nvfp4;
-        const gpu::ModelFootprint fp_nvfp4 = probe_footprint(det_st, in_st);
-        const std::size_t exp_nvfp4_dense =
-            expected_aligned(dense_b.size(), weights::DenseFormat::nvfp4) +
-            expected_aligned(extra_dense_b.size(), weights::DenseFormat::nvfp4);
-        if (fam.id == ArchFamily::qwen4) {
-            SEPPIA_TEST_CHECK(fp_nvfp4.static_dense_bytes >= exp_nvfp4_dense);
-        } else if (fam.id == ArchFamily::nemochonk) {
-            SEPPIA_TEST_EQ(fp_nvfp4.static_dense_bytes, expected_dense);
-        } else {
-            SEPPIA_TEST_EQ(fp_nvfp4.static_dense_bytes, exp_nvfp4_dense);
-            SEPPIA_TEST_CHECK(fp_nvfp4.static_dense_bytes < fp_fp8.static_dense_bytes);
-        }
+        check_safetensors_formats(spec, det_st, in_st, fp_st);
 
         const fs::path gguf_dir = tmp.child(std::string(fam.name) + "_gguf");
         fs::create_directories(gguf_dir);
-        const fs::path gguf_path = gguf_dir / "model-Q4_K_M.gguf";
-        write_family_gguf(gguf_path, spec, embed_b, head_b, dense_b, expert_b, host_b);
+        const fs::path gguf_path = gguf_dir / "model-BF16.gguf";
+        write_family_gguf(gguf_path, spec, k_bf16);
         if (spec.auto_mmproj) {
             write_mmproj_gguf(gguf_dir / "mmproj-BF16.gguf", 256);
         }
@@ -379,26 +845,66 @@ void test_all_families_safetensors_and_gguf_conservation() {
         in_g.use_pruned_unembed = false;
 
         const gpu::ModelFootprint fp_g = probe_footprint(det_g, in_g);
-        SEPPIA_TEST_EQ(fp_g.embed_bytes, expected_aligned(embed_b.size()));
-        SEPPIA_TEST_EQ(fp_g.lm_head_bytes, expected_aligned(head_b.size()));
-        SEPPIA_TEST_EQ(fp_g.static_dense_bytes, expected_aligned(dense_b.size()));
-        std::size_t g_exp_sum = 0;
-        for (const gpu::LayerExpertFootprint& le : fp_g.moe_layers) {
-            g_exp_sum += static_cast<std::size_t>(le.experts) * le.expert_slab_bytes;
-        }
-        if (spec.has_experts) {
-            SEPPIA_TEST_CHECK(g_exp_sum >= expected_aligned(expert_b.size()));
-        } else {
-            SEPPIA_TEST_EQ(g_exp_sum, std::size_t{0});
-        }
+        check_weights(spec, k_bf16, fp_g);
         if (spec.auto_mmproj) {
-            SEPPIA_TEST_CHECK(fp_g.vision_bytes > 0);
+            const auto payload = fs::file_size(gguf_dir / "mmproj-BF16.gguf");
+            SEPPIA_TEST_EQ(fp_g.vision_bytes, payload);
+            const auto dev = test_fixtures::make_device(0, 24, 24064, 8, 6, 82, 936);
+            const auto cards = std::span{&dev, 1u};
+            const auto host = test_fixtures::make_host();
+            auto req = fixed_request(kv::Format::bf16);
+            req.is_vision_explicit = true;
+            const auto off = gpu::plan_memory(cards, host, fp_g, req);
+            require_feasible(off);
+            for (const auto mode : {gpu::VisionMode::resident, gpu::VisionMode::dynamic}) {
+                req.vision_mode = mode;
+                const auto plan = gpu::plan_memory(cards, host, fp_g, req);
+                require_feasible(plan);
+                SEPPIA_TEST_EQ(plan.vision_mode, mode);
+                SEPPIA_TEST_EQ(plan.cards[0].static_weights_bytes,
+                               off.cards[0].static_weights_bytes +
+                                   (mode == gpu::VisionMode::resident ? payload : 0u));
+            }
+        } else {
+            SEPPIA_TEST_EQ(fp_g.vision_bytes, 0u);
         }
 
         FootprintProbeInput in_pruned = in_g;
         in_pruned.use_pruned_unembed = true;
         const gpu::ModelFootprint fp_pruned = probe_footprint(det_g, in_pruned);
         SEPPIA_TEST_CHECK(fp_pruned.pruned_unembed_bytes >= fp_g.pruned_unembed_bytes);
+    }
+}
+
+void test_tied_and_scale_storage() {
+    test::TempDir tmp("seppia_scale_storage");
+    FootprintProbeInput in{};
+    in.model_path = tmp.child("tied.safetensors");
+    in.use_pruned_unembed = false;
+    in.config.hidden = 256;
+    in.config.num_layers = 1;
+    in.config.vocab_size = 71;
+    in.profile.precision.dense = weights::DenseFormat::bf16;
+    const auto codes = std::vector<std::byte>(71u * 128u);
+    const auto scales = std::vector<std::byte>(71u * 16u);
+    const std::array<float, 1> one{1.0f};
+    const auto scalar = std::as_bytes(std::span{one});
+    for (const int width : {1, 2, 63, 64, 65, 127, 128, 129, 255, 256, 257}) {
+        const auto group = std::vector<std::byte>(static_cast<std::size_t>(width) * 4u);
+        const std::vector<safetensors::WriteTensor> tensors{
+            {"model.embed_tokens.weight_packed", Storage::u8, {71, 128}, codes},
+            {"model.embed_tokens.weight_scale", Storage::fp8_e4m3, {71, 16}, scales},
+            {"model.embed_tokens.weight_global_scale", Storage::f32, {1}, scalar},
+            {"model.embed_tokens.input_global_scale", Storage::f32, {1}, scalar},
+            {"layers.0.proj.input_scale", Storage::f32, {1}, scalar},
+            {"layers.0.proj.weight_scale_2", Storage::f32, {1}, scalar},
+            {"layers.0.proj.scale", Storage::f32, {width}, group},
+        };
+        safetensors::write_file(in.model_path, tensors);
+        const auto fp = probe_standard_footprint(in);
+        SEPPIA_TEST_EQ(fp.embed_bytes, 0u);
+        SEPPIA_TEST_EQ(fp.lm_head_bytes, expected_aligned(codes.size()) + expected_aligned(scales.size()));
+        SEPPIA_TEST_EQ(fp.static_dense_bytes, width == 1 ? 0u : expected_aligned(group.size()));
     }
 }
 
@@ -432,6 +938,9 @@ int main() {
     return seppia::test::run("models_footprint_conservation", [] {
         test_registry_caps_ssot();
         test_all_families_safetensors_and_gguf_conservation();
+        test_encoded_checkpoint_matrix();
+        test_moe_placement_edges();
+        test_tied_and_scale_storage();
         test_tensor_conservation_zero_silent_drops();
     });
 }
