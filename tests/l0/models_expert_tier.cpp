@@ -1,5 +1,6 @@
 #include "l0_common.h"
 
+#include "core/capacity.h"
 #include "core/cuda_check.h"
 #include "core/memory.h"
 #include "core/os.h"
@@ -343,11 +344,70 @@ void run_coalesced_split_nvme_and_lru(GpuContext& ctx, bool fast) {
     std::filesystem::remove_all(dir, ec);
 }
 
+void run_swap_staging(GpuContext& ctx) {
+    constexpr std::array<std::size_t, 2> k_strides_bytes{4096, 16384};
+    auto src = cuda::try_map(2 * k_strides_bytes.back());
+    SEPPIA_TEST_CHECK(src.has_value());
+    std::memset(src->data(), 0x31, k_strides_bytes.back());
+    std::memset(static_cast<std::byte*>(src->data()) + k_strides_bytes.back(), 0x85,
+                k_strides_bytes.back());
+    auto second = cuda::OwnedStream::create();
+    const auto owned = [] {
+        const auto limit = cuda::memory_ledger().inspect({admission::ResourceKind::device, 0});
+        return limit ? limit->account.owned_bytes : std::size_t{0};
+    };
+    const auto before = owned();
+    std::size_t expected = k_strides_bytes.back();
+    const auto gran = cuda::vmm_granularity_bytes(0);
+    std::array<ExpertLayerDesc, 2> descs{};
+    for (int l = 0; l < 2; ++l) {
+        auto& desc = descs[l];
+        desc.layer = l;
+        desc.experts = 2;
+        desc.lru_slots = 2;
+        desc.plane_count = 1;
+        desc.planes[0].stride_bytes = k_strides_bytes[l];
+        desc.planes[0].host_src = static_cast<const std::byte*>(src->device_ptr());
+        const auto payload = 2 * k_strides_bytes[l];
+        expected += gran ? ((payload + gran - 1) / gran) * gran : payload;
+    }
+    ExpertTier tier;
+    tier.init(0, descs, 0, 0, ctx.stream.get());
+    SEPPIA_TEST_EQ(owned() - before, expected);
+    SEPPIA_TEST_CHECK(tier.begin_async_swap({.layer = 1}, second.get()));
+    SEPPIA_TEST_CHECK(tier.step_async_swap(second.get()) == SwapState::demote_copy);
+    SEPPIA_TEST_CHECK(tier.step_async_swap(second.get()) == SwapState::promote_copy);
+    tier.unwind_active_swap(second.get());
+    for (int l = 0; l < 2; ++l) {
+        const ExpertSwapJob job{.layer = l, .promote_expert = l};
+        const ExpertSwapJob conflict{.layer = 1 - l};
+        const auto stream = l == 0 ? ctx.stream.get() : second.get();
+        SEPPIA_TEST_CHECK(tier.begin_async_swap(job, stream));
+        for (auto phase : {SwapState::demote_copy, SwapState::promote_copy,
+                           SwapState::finalize, SwapState::idle}) {
+            SEPPIA_TEST_CHECK(!tier.begin_async_swap(conflict, second.get()));
+            SEPPIA_TEST_CHECK(tier.step_async_swap(stream) == phase);
+        }
+    }
+    ctx.sync();
+    cuda::sync_setup(second.get());
+    for (int l = 0; l < 2; ++l) {
+        std::vector<uint8_t> got(k_strides_bytes[l]);
+        CUDA_CHECK(cudaMemcpy(got.data(), tier.plane_gpu_base(l, 0), got.size(),
+                              cudaMemcpyDeviceToHost));
+        for (auto byte : got) SEPPIA_TEST_EQ(byte, l == 0 ? 0x31 : 0x85);
+    }
+    tier.release();
+    SEPPIA_TEST_EQ(owned(), before);
+}
+
 void test_expert_tier_lifecycle(bool fast) {
     GpuContext ctx;
+    run_swap_staging(ctx);
     run_expert_tier_lifecycle(ctx, fast);
     run_coalesced_split_nvme_and_lru(ctx, fast);
     VramScope vram;
+    run_swap_staging(ctx);
     run_expert_tier_lifecycle(ctx, fast);
     run_coalesced_split_nvme_and_lru(ctx, fast);
     vram.check_clean("models_expert_tier");

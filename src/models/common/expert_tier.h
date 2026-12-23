@@ -120,7 +120,6 @@ class ExpertTier {
         cuda::Heap vmm_heap;
         cuda::DeviceBuffer fallback_buf;
         cuda::DeviceBuffer peer_buf;
-        cuda::DeviceBuffer swap_stage_dev;
         cuda::PinnedHost ram_pinned;
         std::vector<std::byte> ram_pageable;
         const std::byte* external_host_src = nullptr;
@@ -183,6 +182,7 @@ class ExpertTier {
     cuda::Event compute_done_ev_;
     cuda::Event copy_done_ev_;
     cuda::DmaBatch dma_batch_;
+    cuda::DeviceBuffer swap_stage_dev_;
     ExpertTierPolicy policy_;
 
     cuda::PinnedHost nvme_stage_pinned_;
