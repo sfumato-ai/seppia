@@ -5046,7 +5046,7 @@ void test_plan_pool_kv_grow_batch_slots_and_solo_checkpoints() {
         SEPPIA_TEST_EQ(exact.reserved_kv_pages, 4096);
         in.free_vram_bytes = in.vram_reserve_bytes + 4096 * solo_spec.kv_page_bytes +
                              2 * solo_spec.checkpoint_bytes;
-        in.kv_grow_overhead_bytes = 1;
+        --in.free_vram_bytes;
         SEPPIA_TEST_EQ(plan::pool(in).pool.checkpoint_slots, 1);
         ++in.free_vram_bytes;
         SEPPIA_TEST_EQ(plan::pool(in).pool.checkpoint_slots, 2);

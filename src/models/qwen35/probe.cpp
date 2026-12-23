@@ -167,6 +167,7 @@ gpu::ModelFootprint probe_footprint(const FootprintProbeInput& in) {
     const kv::Format default_kv = has_fp8 ? kv::Format::fp8 : kv::Format::int8;
     fp.default_kv_format = default_kv;
     fp.prefer_default_kv_format = true;
+    fp.kv_backing = gpu::KvBacking::vmm_when_growing;
     const std::size_t full_layers = static_cast<std::size_t>(full_layer_count(cfg));
     for (std::size_t i = 0; i < kv::k_format_count; ++i) {
         const auto fmt = static_cast<kv::Format>(i);
@@ -177,19 +178,13 @@ gpu::ModelFootprint probe_footprint(const FootprintProbeInput& in) {
         }
         const int page_tokens = kernels::attn::k_kv_page_tokens;
         const KvPlaneBytes page_pb = layer_kv_bytes(fmt, page_tokens, cfg);
-        const std::size_t page_bytes = full_layers * page_pb.total();
-        const std::size_t planes_per_layer = page_pb.aux > 0 ? 3u : 2u;
-        fp.kv_by_format[i] = gpu::KvFormatFootprint{
-            .page_tokens = page_tokens,
-            .bytes_per_page = page_bytes,
-            .fixed_bytes = kv::fixed_bytes(fmt, cfg),
-            .vmm_rounding_bytes = kv_vmm_rounding_bytes(full_layer_count(cfg), planes_per_layer),
-        };
+        fp.kv_by_format[i] = gpu::KvFormatFootprint::layered(
+            page_tokens, full_layers, page_pb.k, page_pb.v, page_pb.aux);
     }
     const kv::Format probe_kv_fmt =
         supports_kv_format(in.profile.precision.kv) ? in.profile.precision.kv : fp.default_kv_format;
     const std::size_t ckpt_bytes = estimate_checkpoint_state_bytes(cfg, probe_kv_fmt);
-    fp.has_slot_checkpoints = (gdn_layer_count(cfg) > 0);
+    fp.has_slot_checkpoints = gdn_layer_count(cfg) > 0 || kv::is_sealed(probe_kv_fmt);
     fp.bytes_per_checkpoint = fp.has_slot_checkpoints ? ckpt_bytes : std::size_t{0};
     fp.bytes_per_slot_state = std::max(fp.bytes_per_slot_state, ckpt_bytes);
     return fp;
@@ -248,21 +243,6 @@ std::size_t estimate_non_prefill_reserve_bytes(const FinalizeReserveInput& in) n
             ? in.measured_decode_scratch_bytes
             : std::max<std::size_t>(std::size_t{64} << 20, hidden * 16384u);
 
-    std::size_t kv_init_vmm_round_bytes = 0;
-    const int full_layers = full_layer_count(m);
-    if (in.kv_grow && full_layers > 0) {
-        const int init_pages =
-            in.kv_initial_mapped_pages > 0
-                ? in.kv_initial_mapped_pages
-                : std::min(max_pages, math::ceil_div(2048, page_tokens));
-        const int eff_init = std::max(1, init_pages);
-        const std::size_t raw = static_cast<std::size_t>(full_layers) *
-                                static_cast<std::size_t>(eff_init) *
-                                layer_kv_bytes(in.kv_fmt, page_tokens, m).total();
-        kv_init_vmm_round_bytes = vram::sat_sub(
-            kv_vmm_mapped_bytes(in.kv_fmt, eff_init, m, k_kv_vmm_granularity_bytes), raw);
-    }
-
     const std::size_t graph_bytes =
         in.use_cuda_graphs ? estimate_graph_overhead_bytes(m.num_layers, in.enable_spec)
                            : std::size_t{0};
@@ -271,7 +251,6 @@ std::size_t estimate_non_prefill_reserve_bytes(const FinalizeReserveInput& in) n
     total = vram::sat_add(total, slot0_bytes);
     total = vram::sat_add(total, static_cast<std::size_t>(base_stash_rows) * verify_row_bytes);
     total = vram::sat_add(total, decode_bytes);
-    total = vram::sat_add(total, kv_init_vmm_round_bytes);
     total = vram::sat_add(total, graph_bytes);
     total = vram::sat_add(total, in.measured_fixed_overhead_bytes);
     return total;

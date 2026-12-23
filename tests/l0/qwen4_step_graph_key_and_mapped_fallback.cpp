@@ -645,7 +645,6 @@ bool test_qwen4_prefill_scratch_estimate_vs_measure_parity(const GpuContext& ctx
         fin.prefill_chunk_tokens = chunk;
         fin.has_ple = true;
         fin.enable_spec = true;
-        fin.kv_grow = true;
         const std::size_t est = q4::estimate_finalize_reserve_bytes(fin) -
                                 q4::estimate_non_prefill_reserve_bytes(fin);
         const std::size_t actual = rt.measure_prefill_scratch_bytes(chunk);

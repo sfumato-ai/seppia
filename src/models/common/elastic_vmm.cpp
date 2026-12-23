@@ -138,7 +138,6 @@ ElasticVmmResult ElasticVmmController::grow(const ElasticVmmContext& ctx, int ta
     step_in.usable_vram_above_floor_bytes =
         ctx.is_initial_map ? 0 : vram::usable_bytes_above_floor(-1, ctx.vram_floor_bytes);
     step_in.reservoir_cached_bytes = ctx.reservoir ? ctx.reservoir->cached_bytes() : 0;
-    step_in.grow_headroom_bytes = ctx.grow_headroom_bytes;
     step_in.spill_lent_bytes = prev_spill_lent;
     step_in.has_spill_moe = (ctx.spill_moe != nullptr);
     step_in.moe_live_slots = prev_moe;

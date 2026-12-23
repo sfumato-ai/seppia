@@ -31,14 +31,6 @@
 
 namespace seppia::models {
 
-inline constexpr std::size_t k_kv_vmm_granularity_bytes = std::size_t{2} << 20;
-
-constexpr std::size_t kv_vmm_rounding_bytes(int full_layers,
-                                            std::size_t planes_per_layer) noexcept {
-    if (full_layers <= 0 || planes_per_layer == 0) return 0;
-    return static_cast<std::size_t>(full_layers) * planes_per_layer * k_kv_vmm_granularity_bytes;
-}
-
 struct ClampedPrefillChunk {
     int chunk_tokens = 1;
     std::size_t scratch_bytes = 0;
@@ -93,22 +85,12 @@ inline void fill_gqa_kv_footprints(const ModelConfig& cfg, gpu::ModelFootprint& 
             continue;
         }
         const int page_tokens = std::max(1, sp.block_tokens);
-        const std::size_t per_visit =
-            static_cast<std::size_t>(cfg.kv_heads) *
-            (sp.k_block_bytes + sp.v_block_bytes + sp.aux_block_bytes);
-        const std::size_t page_bytes =
-            static_cast<std::size_t>(cfg.effective_full_visits()) * per_visit +
-            extra_bytes_per_token * static_cast<std::size_t>(page_tokens);
-        const std::size_t planes_per_visit =
-            2u + (sp.aux_block_bytes > 0 ? 1u : 0u) + (extra_bytes_per_token > 0 ? 1u : 0u);
-        const std::size_t vmm_rounding =
-            kv_vmm_rounding_bytes(cfg.effective_full_visits(), planes_per_visit);
-        fp.kv_by_format[i] = gpu::KvFormatFootprint{
-            .page_tokens = page_tokens,
-            .bytes_per_page = page_bytes,
-            .fixed_bytes = kv::fixed_bytes(fmt, cfg),
-            .vmm_rounding_bytes = vmm_rounding,
-        };
+        const auto heads = static_cast<std::size_t>(cfg.kv_heads);
+        auto& layout = fp.kv_by_format[i];
+        layout = gpu::KvFormatFootprint::layered(
+            page_tokens, static_cast<std::size_t>(cfg.effective_full_visits()),
+            heads * sp.k_block_bytes, heads * sp.v_block_bytes, heads * sp.aux_block_bytes);
+        layout.index = {extra_bytes_per_token * static_cast<std::size_t>(page_tokens), 1};
     }
 }
 
@@ -128,15 +110,11 @@ inline void fill_mla_kv_footprints(const ModelConfig& cfg, gpu::ModelFootprint& 
             continue;
         }
         const kv::MlaSpec mla = kv::mla_spec(fmt, cfg);
-        const std::size_t page_bytes =
-            static_cast<std::size_t>(cfg.effective_full_visits()) * mla.page_bytes();
-        const std::size_t vmm_rounding = kv_vmm_rounding_bytes(cfg.effective_full_visits(), 2u);
-        fp.kv_by_format[i] = gpu::KvFormatFootprint{
-            .page_tokens = mla.page_tokens,
-            .bytes_per_page = page_bytes,
-            .fixed_bytes = 0,
-            .vmm_rounding_bytes = vmm_rounding,
-        };
+        const auto page = static_cast<std::size_t>(mla.page_tokens);
+        fp.kv_by_format[i] = gpu::KvFormatFootprint::layered(
+            mla.page_tokens, static_cast<std::size_t>(cfg.effective_full_visits()),
+            page * mla.latent_pos_bytes, page * mla.compressed_pos_bytes,
+            page * mla.indexer_pos_bytes);
     }
 }
 

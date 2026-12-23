@@ -319,47 +319,9 @@ int Inkling2Runtime::grow_kv_pages(int target_pages) {
     }
 
     const std::size_t avail_above_floor = vram::usable_bytes_above_floor(-1, cfg_.vram_floor_bytes);
-    const std::size_t grow_headroom = gpu::k_kv_grow_headroom_bytes;
-    const std::size_t cur_k = kv::k_bytes(state_->kv_format, cur_pages * k_page_tokens);
-    const std::size_t cur_v = kv::v_bytes(state_->kv_format, cur_pages * k_page_tokens);
-    const std::size_t cur_a = kv::aux_bytes(state_->kv_format, cur_pages * k_page_tokens);
-    const std::size_t gran =
-        state_->k_heaps[0].is_fallback() ? std::size_t{256}
-                                         : std::max<std::size_t>(state_->k_heaps[0].granularity_bytes(),
-                                                                 std::size_t{2} << 20);
-    auto delta_bytes_for = [&](int pages) noexcept -> std::size_t {
-        const int tok = std::min(cfg_.max_ctx_tokens, pages * k_page_tokens);
-        const std::size_t nk = kv::k_bytes(state_->kv_format, tok);
-        const std::size_t nv = kv::v_bytes(state_->kv_format, tok);
-        const std::size_t na = kv::aux_bytes(state_->kv_format, tok);
-        const std::size_t dk =
-            math::align_up(nk, gran) > math::align_up(cur_k, gran)
-                ? (math::align_up(nk, gran) - math::align_up(cur_k, gran))
-                : std::size_t{0};
-        const std::size_t dv =
-            math::align_up(nv, gran) > math::align_up(cur_v, gran)
-                ? (math::align_up(nv, gran) - math::align_up(cur_v, gran))
-                : std::size_t{0};
-        const std::size_t da =
-            (na > 0 && math::align_up(na, gran) > math::align_up(cur_a, gran))
-                ? (math::align_up(na, gran) - math::align_up(cur_a, gran))
-                : std::size_t{0};
-        return static_cast<std::size_t>(k_full_visits) * (dk + dv + da);
-    };
-
-    const std::size_t budget = vram::sat_sub(avail_above_floor, grow_headroom);
-    int fit_pages = cur_pages;
-    int lo = cur_pages;
-    int hi = clamped;
-    while (lo <= hi) {
-        const int mid = lo + (hi - lo) / 2;
-        if (delta_bytes_for(mid) <= budget) {
-            fit_pages = mid;
-            lo = mid + 1;
-        } else {
-            hi = mid - 1;
-        }
-    }
+    const auto& layout = cfg_.memory_plan.kv_layout;
+    const auto budget = vram::sat_add(layout.mapped_bytes(cur_pages), avail_above_floor);
+    const int fit_pages = std::max(cur_pages, layout.fitting_pages(budget, clamped));
     if (fit_pages < clamped) {
         perf::state().note("kv_grow_vram_floor_clamped",
                            "inkling2: VMM KV grow clamped to VRAM floor headroom");

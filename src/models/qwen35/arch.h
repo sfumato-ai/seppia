@@ -89,20 +89,6 @@ constexpr std::size_t total_kv_bytes(kv::Format fmt, int max_ctx_tokens,
            kv::fixed_bytes(fmt, cfg);
 }
 
-constexpr std::size_t kv_vmm_mapped_bytes(kv::Format fmt, int pages, const ModelConfig& cfg,
-                                          std::size_t gran_bytes) noexcept {
-    const int full_layers = full_layer_count(cfg);
-    if (full_layers <= 0 || pages <= 0 || gran_bytes == 0) return 0;
-    const KvPlaneBytes pb = layer_kv_bytes(fmt, kernels::attn::k_kv_page_tokens, cfg);
-    const auto map_plane = [&](std::size_t stride) noexcept -> std::size_t {
-        return stride > 0
-                   ? math::align_up(static_cast<std::size_t>(pages) * stride, gran_bytes)
-                   : std::size_t{0};
-    };
-    return static_cast<std::size_t>(full_layers) *
-           (map_plane(pb.k) + map_plane(pb.v) + map_plane(pb.aux));
-}
-
 constexpr std::size_t gdn_conv_elems(const ModelConfig& cfg) noexcept {
     const int kh = cfg.gdn_k_heads > 0 ? cfg.gdn_k_heads : k_gdn_k_heads;
     const int vh = cfg.gdn_v_heads > 0 ? cfg.gdn_v_heads : k_gdn_v_heads;
@@ -146,7 +132,6 @@ struct FinalizeReserveInput {
     kv::Format kv_fmt = kv::Format::fp8;
     int max_ctx_tokens = 0;
     int prefill_chunk_tokens = 2048;
-    int kv_initial_mapped_pages = 0;
     std::size_t est_free_bytes = 0;
     std::size_t plan_scratch_bytes = 0;
     std::size_t vram_floor_bytes = 0;
@@ -158,7 +143,6 @@ struct FinalizeReserveInput {
     std::size_t measured_fixed_overhead_bytes = 0;
     bool batch_pool_initialized = false;
     bool enable_spec = false;
-    bool kv_grow = true;
     bool use_cuda_graphs = true;
 };
 

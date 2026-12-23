@@ -110,9 +110,9 @@ void test_arch_detection_and_kv_math() {
     fpin.model_path = td.path;
     fpin.config = det.config;
     const gpu::ModelFootprint fp = models::probe_footprint(det, fpin);
-    SEPPIA_TEST_EQ(fp.kv_by_format[static_cast<std::size_t>(kv::Format::fp8)].bytes_per_page,
+    SEPPIA_TEST_EQ(fp.kv_by_format[static_cast<std::size_t>(kv::Format::fp8)].bytes_per_page(),
                    std::size_t{920} * 16u);
-    SEPPIA_TEST_EQ(fp.kv_by_format[static_cast<std::size_t>(kv::Format::bf16)].bytes_per_page,
+    SEPPIA_TEST_EQ(fp.kv_by_format[static_cast<std::size_t>(kv::Format::bf16)].bytes_per_page(),
                    std::size_t{3200} * 16u);
     {
         models::FootprintProbeInput fpin_512k = fpin;
@@ -125,7 +125,7 @@ void test_arch_detection_and_kv_math() {
     for (kv::Format fmt : {kv::Format::int8, kv::Format::k8v4, kv::Format::int4, kv::Format::fp4,
                            kv::Format::tq4, kv::Format::tq3, kv::Format::seal4, kv::Format::seal42,
                            kv::Format::seal3, kv::Format::seal2}) {
-        SEPPIA_TEST_EQ(fp.kv_by_format[static_cast<std::size_t>(fmt)].bytes_per_page,
+        SEPPIA_TEST_EQ(fp.kv_by_format[static_cast<std::size_t>(fmt)].bytes_per_page(),
                        std::size_t{0});
     }
 

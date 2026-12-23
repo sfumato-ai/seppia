@@ -6,6 +6,7 @@
 #include "core/memory.h"
 #include "core/stream.h"
 #include "core/vmm.h"
+#include "seppia/memory_plan.h"
 #include "seppia/tier.h"
 
 #include <cuda_runtime.h>
@@ -31,6 +32,47 @@ std::vector<std::byte> make_pattern(std::size_t bytes, uint8_t seed) {
         out[i] = static_cast<std::byte>((i * 37u + seed) & 0xFFu);
     }
     return out;
+}
+
+void verify_driver_mapping() {
+    if (!cuda::vmm_supported()) return;
+    const auto gran = cuda::vmm_granularity_bytes();
+    SEPPIA_TEST_CHECK(gran > 0);
+    constexpr int cap = 33;
+    constexpr int layers = 3;
+    constexpr int tokens = 16;
+    std::array<std::size_t, 4> strides{gran / 16, gran / 9 + 1, 257, gran / 32 + 3};
+    auto layout = gpu::KvFormatFootprint::layered(
+        tokens, layers, strides[0], strides[1], strides[2], strides[3]);
+    layout.granularity_bytes = gran;
+    std::array<std::array<cuda::Heap, 4>, layers> heaps{};
+    for (auto& layer : heaps) {
+        for (std::size_t i = 0; i < layer.size(); ++i) {
+            layer[i].reserve(cap * strides[i]);
+            SEPPIA_TEST_CHECK(!layer[i].is_fallback());
+        }
+    }
+    std::array<std::size_t, cap + 1> observed{};
+    for (int p = 1; p <= cap; ++p) {
+        for (auto& layer : heaps) {
+            for (std::size_t i = 0; i < layer.size(); ++i) {
+                layer[i].grow(static_cast<std::size_t>(p) * strides[i]);
+                observed[p] += layer[i].mapped_bytes();
+            }
+        }
+        SEPPIA_TEST_EQ(layout.mapped_bytes(p), observed[p]);
+    }
+    for (int p = 1; p <= cap; ++p) {
+        for (const auto budget : {observed[p] - 1, observed[p], observed[p] + 1}) {
+            int best = 0;
+            for (int q = 1; q <= cap; ++q) {
+                if (observed[q] <= budget) best = q;
+            }
+            SEPPIA_TEST_EQ(gpu::largest_context(budget, layout, cap * tokens), best * tokens);
+        }
+    }
+    std::printf("CUDA KV planes=%zu granularity=%zu observed_peak=%zu capacity_checks=%d\n",
+                heaps.size() * strides.size(), gran, observed.back(), cap * 3);
 }
 
 void verify_vmm_reservoir_and_dual_heap_elasticity(const GpuContext& ctx) {
@@ -254,10 +296,12 @@ int main() {
     if (skip_without_gpu()) return seppia::test::k_skip_code;
     return seppia::test::run("vmm_elastic_kv", [] {
         GpuContext ctx;
+        verify_driver_mapping();
         verify_vmm_reservoir_and_dual_heap_elasticity(ctx);
         ctx.sync();
 
         VramScope vram;
+        verify_driver_mapping();
         verify_vmm_reservoir_and_dual_heap_elasticity(ctx);
         verify_64bit_va_span_and_chunked_dma_pack(ctx);
         verify_3tier_gpu_l1_l2_l3_flush_and_reopen(ctx);

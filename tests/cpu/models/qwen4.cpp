@@ -323,11 +323,9 @@ void test_memory_math_and_profiles() {
 
     const std::size_t q4_seal2_fixed = kv::fixed_bytes(kv::Format::seal2, cfg) + q4::qsa_index_bytes(0, cfg);
     const gpu::KvFormatFootprint q4_seal2{
-        .page_tokens = 16,
-        .bytes_per_page = (q4::kv_cache_bytes(kv::Format::seal2, 16, cfg) -
+        16, (q4::kv_cache_bytes(kv::Format::seal2, 16, cfg) -
                            kv::fixed_bytes(kv::Format::seal2, cfg)) +
-                          (q4::qsa_index_bytes(16, cfg) - q4::qsa_index_bytes(0, cfg)),
-        .fixed_bytes = q4_seal2_fixed,
+                          (q4::qsa_index_bytes(16, cfg) - q4::qsa_index_bytes(0, cfg)), q4_seal2_fixed,
     };
     const int fitted_4090 = gpu::largest_context(
         (std::size_t{4} << 30) - (std::size_t{320} << 20), q4_seal2, 131072);
@@ -1562,7 +1560,6 @@ void test_qwen4_prefill_scratch_probe_finalize_allocate_parity() {
     fin.prefill_chunk_tokens = 4096;
     fin.has_ple = true;
     fin.enable_spec = true;
-    fin.kv_grow = true;
     fin.vram_floor_bytes = vram_floor;
     const std::size_t fin_non_pf = q4::estimate_non_prefill_reserve_bytes(fin);
     fin.est_free_bytes = vram_floor + fin_non_pf + scratch_3k + (std::size_t{16} << 20);

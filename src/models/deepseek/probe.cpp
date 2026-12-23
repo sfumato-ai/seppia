@@ -543,7 +543,7 @@ gpu::ModelFootprint probe_deepseek_footprint(const FootprintProbeInput& in) {
     };
     gpu::ModelFootprint fp = probe_standard_footprint(eff, k_deepseek_schema, nullptr, select);
     fp.supports_nvme_experts = true;
-    fp.supports_kv_grow = false;
+    fp.kv_backing = gpu::KvBacking::linear;
     fp.supports_embed_host = false;
     if (cfg.max_position_embeddings > 0) {
         fp.max_position_embeddings = cfg.max_position_embeddings;
@@ -586,11 +586,8 @@ gpu::ModelFootprint probe_deepseek_footprint(const FootprintProbeInput& in) {
         const bool supported = is_16 || fmt == kv::Format::fp8;
         fp.kv_fallback[i] = is_16 ? kv::Format::bf16 : kv::Format::fp8;
         fp.kv_by_format[i] = supported
-                                 ? gpu::KvFormatFootprint{
-                                       .page_tokens = 16,
-                                       .bytes_per_page = (is_16 ? bpt_fp16 : bpt_fp8) * 16u,
-                                       .fixed_bytes = is_16 ? ring_fp16 : ring_fp8,
-                                   }
+                                 ? gpu::KvFormatFootprint{16, (is_16 ? bpt_fp16 : bpt_fp8) * 16u,
+                                                          is_16 ? ring_fp16 : ring_fp8}
                                  : gpu::KvFormatFootprint{};
     }
     const bool is_bf16_kv = (eff.profile.precision.kv == kv::Format::bf16);

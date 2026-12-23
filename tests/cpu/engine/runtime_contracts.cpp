@@ -235,7 +235,7 @@ std::vector<FamilyCase> make_six_families() {
         f.cfg.vocab_size = 129280;
         f.cfg.max_position_embeddings = 131072;
         models::fill_mla_kv_footprints(f.cfg, f.fp, kv::Format::fp8, true);
-        f.fp.supports_kv_grow = false;
+        f.fp.kv_backing = gpu::KvBacking::linear;
         f.fp.static_dense_bytes = 2600 * k_mib;
         f.fp.embed_bytes = 512 * k_mib;
         f.fp.lm_head_bytes = 512 * k_mib;
@@ -550,7 +550,7 @@ void test_six_families_five_presets_zero_flag_chain() {
                 SEPPIA_TEST_CHECK(mp.fitted_ctx_tokens <= fx.cfg.max_position_embeddings);
             }
 
-            const bool expect_grow = req.kv_grow && fx.fp.supports_kv_grow;
+            const bool expect_grow = req.kv_grow && fx.fp.supports_kv_grow();
             if (!expect_grow) {
                 SEPPIA_TEST_EQ(mp.kv_initial_mapped_pages, mp.kv_reserved_pages);
                 SEPPIA_TEST_EQ(mp.kv_elastic_reclaimable_bytes, std::size_t{0});
@@ -562,7 +562,7 @@ void test_six_families_five_presets_zero_flag_chain() {
             bspec.max_slots = 8;
             bspec.recommended_max_slots = std::min(8, mp.recommended_max_slots);
             bspec.page_tokens = kvf.page_tokens;
-            bspec.kv_page_bytes = kvf.bytes_per_page;
+            bspec.kv_page_bytes = kvf.bytes_per_page();
             bspec.max_kv_pages = mp.kv_reserved_pages;
             bspec.slot_state_bytes = fx.fp.bytes_per_slot_state;
             bspec.checkpoint_slots = fx.fp.has_slot_checkpoints ? 2 : 0;
@@ -579,11 +579,7 @@ void test_six_families_five_presets_zero_flag_chain() {
             ppin.kv_grow = expect_grow;
             ppin.kv_initial_mapped_pages = mp.kv_initial_mapped_pages;
             ppin.kv_elastic_reclaimable_bytes = mp.kv_elastic_reclaimable_bytes;
-            ppin.kv_grow_overhead_bytes =
-                expect_grow ? gpu::kv_grow_overhead_bytes(mp.cards[0].kv_reserved_bytes,
-                                                          mp.cards[0].kv_initial_mapped_bytes,
-                                                          mp.kv_vmm_rounding_bytes)
-                            : std::size_t{0};
+            ppin.kv_layout = mp.kv_layout;
             const plan::PoolPlanResult pres = plan::pool(ppin);
             const models::ElasticCtxBounds bounds = models::resolve_elastic_ctx_bounds(
                 pres.pool, bspec.page_tokens, mp.fitted_ctx_tokens);

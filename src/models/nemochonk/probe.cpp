@@ -332,16 +332,8 @@ gpu::ModelFootprint probe_nemochonk_footprint(const FootprintProbeInput& in) {
         }
         const int page_tokens = kernels::attn::k_kv_page_tokens;
         const KvLayerBytes page_lb = single_layer_kv_bytes(fmt, page_tokens, kv_cfg);
-        const std::size_t page_bytes = dsa_layers * page_lb.sum();
-        const std::size_t planes_per_layer =
-            2u + (page_lb.aux > 0 ? 1u : 0u) + (page_lb.pool > 0 ? 1u : 0u);
-        fp.kv_by_format[i] = gpu::KvFormatFootprint{
-            .page_tokens = page_tokens,
-            .bytes_per_page = page_bytes,
-            .fixed_bytes = kv::fixed_bytes(fmt, kv_cfg),
-            .vmm_rounding_bytes =
-                kv_vmm_rounding_bytes(static_cast<int>(dsa_layers), planes_per_layer),
-        };
+        fp.kv_by_format[i] = gpu::KvFormatFootprint::layered(
+            page_tokens, dsa_layers, page_lb.k, page_lb.v, page_lb.aux, page_lb.pool);
     }
 
     const kv::Format probe_kv_fmt =

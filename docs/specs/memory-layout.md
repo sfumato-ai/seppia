@@ -73,3 +73,26 @@ Proof obligation for fixed inputs. Starting with identical empty or recorded own
 Keep `Family::probe_footprint` as the single NVCC-free family entry. Require it for every registered runtime. Replace independent drafter and prefill byte fields with named working sets. A fixed layout has equal minimum and preferred extents. A scalable layout returns a minimum and a concrete preferred extent with its owner’s choices. The hard floor uses the minimum. The elastic placement attempt uses only the difference and includes real additional slot cost. Define zero as a valid empty layout (e.g. suffix), never a reason to synthesize a reserve. Treat non-resolved metadata as an error or explicit unavailability. Test the same protocol with a new family with no planner branch. The engine passes its resolved values by ownership rather than nullable output pointers. One planning function supplies the speculative decision for CLI and live, validating actual runtime capabilities before attaching a drafter. Keep policy reserves named and separate from allocation sizes.
 
 The release matrix enumerates family × format × device/OS × context length × embedding policy × drafter × vision × context policy × batch × growth × cap. Run the normal subset on the thread gate and the entire Cartesian product as `planner_exhaustive` on CPU. Exercise a separate unmodified probe for each family, format and device. An empty bucket fails. The synthetic placements stress the planner and do not substitute for matching real allocations.
+
+## Placement review after the first 4090 replay
+
+The same B1 request at 20 GiB placed 245 expert slots per layer at `aa4c755c` and 249 at `adac48cb`. The latter saved drafter workspace but left enough free memory for only 12 of the previous 48 verification rows. The engine reduced the prefill chunk from 4,096 to 3,072. A passing capacity test alone therefore misses a throughput regression. Keep the 20 GiB request as a performance and allocation test.
+
+### Physical allocations
+
+A layer declares the ordered storage of its expert matrices, scales and factors in their final formats. Store the stride of each independently backed buffer and the expert count. A host conversion describes its destination and the time when its input can be released. The resident tensor, the host backing and the GPU cache can have different physical costs. Layers with no cache use their direct allocations.
+
+The cache owner gives both planning and loading a function of the selected slot count. It accounts for the control table, fetch slots, individual rounded mappings, ordinary allocations below the mapping threshold and the actual retained handles at the minimum working set. Shrink can reclaim only whole releasable handles. Neither an ordinary allocation nor the last partially live handle can be counted as reclaimable. A full allocation without a host copy has zero reclaimable bytes. A layer that needs host data while the GPU evicts experts must have a valid source before the first eviction.
+
+### Runtime requirements
+
+The model reports the fixed cost of slot zero, the cost of each extra slot, the checkpoint bytes, any per-page block table, and the verify storage for its supported row counts. One counting operation supplies both the plan and the pre-allocation check. Exactly one component owns the SEAL sink and window per slot. The page cost covers the paged storage for KV, auxiliary state and indices. Graph capture is a separate phase. Unknown driver allocations and the user's configured floor remain explicit constraints.
+
+Resolve the requested quantization, drafter, context, vision mode and batch policy first. An explicit setting stays fixed. Use the already supported runtime row and prefill sizes. Fit the preferred working set before spending its space on additional cache slots. If the preferred size cannot fit even at the cache minimum, test progressively smaller supported working sets where the request permits it. The cache mapping and the planned initial KV mapping must both fit on startup. The entire requested context must fit when the cache reaches its actual floor. Check each constraint on every device and check the independent pinned and pageable host budgets. A fit at the peak of one phase need not cover any different phase.
+
+### Independent acceptance evidence
+
+- Compare per-buffer host reference records with the real retained and released handles, including threshold−1, threshold and threshold+1 byte cases, different strides and mixed layers.
+- Exhaust small configurations by direct enumeration of finite cache and working-set sizes. Compare the chosen frontier to the set of feasible points. Check full promotion separately because removing a cache table can create a discontinuity.
+- Force allocation failure after each acquisition in a test instance. Check resource release, subsequent success, unchanged explicit settings and no partial publication.
+- Replay B1 at a fixed budget and inspect prefill width, the verification row capacity actually bound, steady KV growth, first-request latency, verified tokens and output identity. Preserve the baseline thresholds.

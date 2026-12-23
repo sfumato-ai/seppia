@@ -315,10 +315,10 @@ void test_json_and_gguf_probe() {
     const std::size_t expected_fp8_page =
         std::size_t{13} *
         kernels::attn::gqa_visit_bytes(kv::Format::fp8, kernels::attn::k_kv_page_tokens, 2, 128);
-    SEPPIA_TEST_EQ(fp.kv_by_format[fp8_idx].bytes_per_page, expected_fp8_page);
-    SEPPIA_TEST_EQ(fp.kv_by_format[static_cast<std::size_t>(kv::Format::k8v4)].bytes_per_page,
+    SEPPIA_TEST_EQ(fp.kv_by_format[fp8_idx].bytes_per_page(), expected_fp8_page);
+    SEPPIA_TEST_EQ(fp.kv_by_format[static_cast<std::size_t>(kv::Format::k8v4)].bytes_per_page(),
                    std::size_t{0});
-    SEPPIA_TEST_EQ(fp.kv_by_format[static_cast<std::size_t>(kv::Format::tq4)].bytes_per_page,
+    SEPPIA_TEST_EQ(fp.kv_by_format[static_cast<std::size_t>(kv::Format::tq4)].bytes_per_page(),
                    std::size_t{0});
 
     fpin.profile.precision.kv = kv::Format::seal4;

@@ -401,7 +401,7 @@ constexpr PageCost expected_kv(ArchFamily family, kv::Format format) {
     const std::size_t heads = is_inkling ? 8u * 8u : is_dsa ? 1u : 2u;
     const std::size_t width = is_dsa ? 256u : 128u;
     const std::size_t pool = family == ArchFamily::qwen4 ? 4u * 128u : is_dsa ? 16u * 128u : 0u;
-    const int tokens = is_inkling && (format == bf16 || format == fp8) ? 1 : 16;
+    constexpr int tokens = 16;
     const std::size_t positions = static_cast<std::size_t>(tokens) * heads;
     switch (format) {
         case bf16: return {tokens, positions * width * 4u + pool};
@@ -427,7 +427,7 @@ constexpr PageCost expected_kv(ArchFamily family, kv::Format format) {
             const std::size_t bits = format == seal4 ? 8u : format == seal2 ? 4u : 6u;
             const std::size_t groups = heads * (width / 128u);
             const std::size_t encoded = groups * (256u * bits + 2u * 32u + 144u);
-            return {16, encoded + pool, heads * width * (128u + 256u) * 4u};
+            return {16, encoded + pool};
         }
     }
     return {};
@@ -613,6 +613,7 @@ void test_encoded_checkpoint_matrix() {
                 precision.w13_expert =
                     model::storage_to_expert(row.storage).value_or(weights::ExpertFormat::bf16);
                 precision.w2_expert = precision.w13_expert;
+                std::optional<std::size_t> unsealed_checkpoint;
                 for (const auto& [name, fmt] : kv::k_format_names) {
                     try {
                         precision.kv = fmt;
@@ -632,8 +633,22 @@ void test_encoded_checkpoint_matrix() {
                         const auto& observed = fp.kv_by_format[static_cast<std::size_t>(fmt)];
                         const auto cost = expected_kv(fam.id, fmt);
                         SEPPIA_TEST_EQ(observed.page_tokens, cost.tokens);
-                        SEPPIA_TEST_EQ(observed.bytes_per_page, cost.bytes);
+                        SEPPIA_TEST_EQ(observed.bytes_per_page(), cost.bytes);
                         SEPPIA_TEST_EQ(observed.fixed_bytes, cost.fixed);
+                        if (cost.tokens > 0 && fam.id != ArchFamily::deepseek) {
+                            if (!unsealed_checkpoint && !kv::is_sealed(fmt)) {
+                                unsealed_checkpoint = fp.bytes_per_checkpoint;
+                            }
+                            if (kv::is_sealed(fmt)) {
+                                SEPPIA_TEST_CHECK(unsealed_checkpoint.has_value());
+                                const std::size_t features =
+                                    fam.id == ArchFamily::inkling2 ? 8u * 8u * 128u : 256u;
+                                const std::size_t seal_state = features * (128u + 256u) * 4u;
+                                SEPPIA_TEST_CHECK(fp.has_slot_checkpoints);
+                                SEPPIA_TEST_EQ(fp.bytes_per_checkpoint, *unsealed_checkpoint + seal_state);
+                                SEPPIA_TEST_CHECK(fp.bytes_per_slot_state >= fp.bytes_per_checkpoint);
+                            }
+                        }
                         check_budgets(fp, dev, fixed_request(fmt), cost, counts);
                     } catch (...) {
                         std::fprintf(stderr, "family=%s ggml=%u kv=%s vram=%zu sm=%d%d wddm=%d\n",

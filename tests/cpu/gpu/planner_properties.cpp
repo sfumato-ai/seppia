@@ -239,7 +239,7 @@ void audit_elastic_full_spread_and_post_1m_residency(AuditReport& r) {
                     const auto& kvf = q4.fp.kv_by_format[static_cast<std::size_t>(fmt)];
                     const std::size_t full_kv_bytes =
                         (std::size_t{1048576} / static_cast<std::size_t>(kvf.page_tokens)) *
-                        kvf.bytes_per_page;
+                        kvf.bytes_per_page();
                     const std::size_t free_boot = vram::sat_sub(
                         mp.cards[0].estimated_free_vram_bytes, mp.cards[0].vram_floor_bytes);
                     const std::size_t deficit = vram::sat_sub(full_kv_bytes, free_boot);
@@ -342,7 +342,7 @@ void audit_elastic_full_spread_and_post_1m_residency(AuditReport& r) {
             bspec.max_slots = 8;
             bspec.recommended_max_slots = std::min(8, mp.recommended_max_slots);
             bspec.page_tokens = kvf.page_tokens;
-            bspec.kv_page_bytes = kvf.bytes_per_page;
+            bspec.kv_page_bytes = kvf.bytes_per_page();
             bspec.max_kv_pages = mp.kv_reserved_pages;
             bspec.slot_state_bytes = q4.fp.bytes_per_slot_state;
             bspec.checkpoint_slots = 4;
@@ -354,18 +354,24 @@ void audit_elastic_full_spread_and_post_1m_residency(AuditReport& r) {
             pin.spec = bspec;
             pin.requested_max_batch_slots = 3;
             pin.target_ctx_tokens = mp.fitted_ctx_tokens;
-            pin.free_vram_bytes = vram::sat_add(mp.cards[0].estimated_free_vram_bytes,
-                                                mp.cards[0].kv_initial_mapped_bytes);
-            pin.vram_reserve_bytes = mp.cards[0].vram_floor_bytes;
+            const auto& card = mp.cards.front();
+            pin.free_vram_bytes = dev22.cuda_free_bytes - card.static_weights_bytes -
+                                  card.expert_vram_bytes;
+            pin.vram_reserve_bytes = card.vram_floor_bytes + q4.fp.decode_scratch_bytes +
+                                     q4.fp.prefill.minimum_bytes + q4.fp.graph_overhead_bytes +
+                                     q4.fp.bytes_per_slot_state;
             pin.host_ram_available_bytes = host64.mem.available_bytes;
             pin.kv_grow = true;
             pin.kv_initial_mapped_pages = mp.kv_initial_mapped_pages;
             pin.kv_elastic_reclaimable_bytes = mp.kv_elastic_reclaimable_bytes;
-            pin.kv_grow_overhead_bytes = gpu::kv_grow_overhead_bytes(
-                mp.cards[0].kv_reserved_bytes, mp.cards[0].kv_initial_mapped_bytes,
-                mp.kv_vmm_rounding_bytes);
+            pin.kv_layout = mp.kv_layout;
             const plan::PoolPlanResult pres = plan::pool(pin);
-            ok = (pres.pool.max_slots == 3 && pres.pool.checkpoint_slots >= 1);
+            const auto& pool = pres.pool;
+            const auto peak = pin.vram_reserve_bytes + card.kv_reserved_bytes +
+                              static_cast<std::size_t>(pool.max_slots - 1) * bspec.slot_state_bytes +
+                              static_cast<std::size_t>(pool.checkpoint_slots) * bspec.checkpoint_bytes;
+            ok = pool.max_slots == 3 && pool.checkpoint_slots >= 1 &&
+                 peak <= pin.free_vram_bytes + pin.kv_elastic_reclaimable_bytes;
         }
         b_pool.record(ok, "22GB max_batch=3 collapsed pool slots/checkpoints or spilled");
     }
@@ -669,7 +675,7 @@ void audit_arch_wddm_multigpu_and_ckpt_ladder(AuditReport& r) {
     {
         gpu::DeviceSnapshot d_novmm = make_device(0, 24, 23 * 1024, 8, 9, 128, 1008, false, false);
         gpu::ModelFootprint fp_novmm = q4.fp;
-        fp_novmm.supports_kv_grow = false;
+        fp_novmm.kv_backing = gpu::KvBacking::linear;
         gpu::PlanRequest req_on{};
         req_on.ctx = gpu::CtxLimit{gpu::CtxMode::fixed, 131072};
         req_on.kv_format = kv::Format::fp8;
@@ -751,7 +757,7 @@ void audit_arch_wddm_multigpu_and_ckpt_ladder(AuditReport& r) {
         pin.spec.max_slots = 64;
         pin.spec.recommended_max_slots = std::max(1, mp.recommended_max_slots);
         pin.spec.kv_page_bytes =
-            fx->fp.kv_by_format[static_cast<std::size_t>(kv::Format::fp8)].bytes_per_page;
+            fx->fp.kv_by_format[static_cast<std::size_t>(kv::Format::fp8)].bytes_per_page();
         pin.spec.slot_state_bytes = fx->fp.bytes_per_slot_state;
         pin.spec.checkpoint_bytes = fx->fp.bytes_per_checkpoint;
         pin.requested_max_batch_slots = 1;
@@ -785,7 +791,7 @@ void audit_arch_wddm_multigpu_and_ckpt_ladder(AuditReport& r) {
         pin.spec.page_tokens = kvf.page_tokens;
         pin.spec.max_slots = 64;
         pin.spec.recommended_max_slots = std::max(1, mp.recommended_max_slots);
-        pin.spec.kv_page_bytes = kvf.bytes_per_page;
+        pin.spec.kv_page_bytes = kvf.bytes_per_page();
         pin.spec.slot_state_bytes = 48 * k_mib;
         pin.spec.checkpoint_slots = 32;
         pin.spec.checkpoint_bytes = 48 * k_mib;
@@ -1056,8 +1062,7 @@ void audit_conservation_and_monotonicity_sweep(AuditReport& r) {
     light_moe.supports_cpu_miss_compute = true;
     light_moe.default_kv_format = kv::Format::fp8;
     for (std::size_t i = 0; i < kv::k_format_count; ++i) light_moe.kv_fallback[i] = kv::Format::fp8;
-    light_moe.kv_by_format[static_cast<std::size_t>(kv::Format::fp8)] = {16, 160 * k_kib, 0,
-                                                                         32 * k_mib};
+    light_moe.kv_by_format[static_cast<std::size_t>(kv::Format::fp8)] = {16, 160 * k_kib, 0};
     for (int l = 0; l < 8; ++l) {
         light_moe.moe_layers.push_back(gpu::LayerExpertFootprint{
             .layer = l,
@@ -1147,7 +1152,7 @@ void audit_dense_boundaries(AuditReport& r) {
     auto& kv = fp.kv_by_format[static_cast<std::size_t>(req.kv_format)];
     for (int page : {1, 16, 32, 127, 256}) {
         for (std::size_t stride : {1u, 255u, 256u, 257u, 65537u}) {
-            kv = {page, stride, 97, 0};
+            kv = {page, stride, 97};
             for (int ctx : {16, 31, 32, 33, 255, 256, 257, 8191, 8192, 8193, 411856, 501056}) {
                 req.ctx = {gpu::CtxMode::fixed, ctx};
                 const int pages = (ctx + page - 1) / page;
@@ -1279,7 +1284,7 @@ void audit_all_families_kv_ctx_feature_matrix(AuditReport& r, bool exhaustive) {
 
         std::vector<kv::Format> supported_fmts;
         for (std::size_t i = 0; i < kv::k_format_count; ++i) {
-            if (fp.kv_by_format[i].bytes_per_page > 0 && fp.kv_by_format[i].page_tokens > 0) {
+            if (fp.kv_by_format[i].bytes_per_page() > 0 && fp.kv_by_format[i].page_tokens > 0) {
                 supported_fmts.push_back(static_cast<kv::Format>(i));
             }
         }
@@ -1315,7 +1320,7 @@ void audit_all_families_kv_ctx_feature_matrix(AuditReport& r, bool exhaustive) {
                 req.is_kv_format_explicit = true;
                 req.max_decode_m = 8;
                 req.ctx = {gpu::CtxMode::fixed, 2048};
-                req.kv_grow = native.supports_kv_grow;
+                req.kv_grow = native.supports_kv_grow();
                 const auto raw = gpu::plan_memory(std::span(&dev, 1), host, native, req);
                 check_conservation(r, raw, std::span(&dev, 1), host, native, tag.c_str());
                 const bool impossible = requires_spill(native);
@@ -1357,7 +1362,7 @@ void audit_all_families_kv_ctx_feature_matrix(AuditReport& r, bool exhaustive) {
                                                                : mp.fitted_ctx_tokens <= ctx) &&
                             mp.kv_reserved_pages == pages &&
                             mp.cards[0].kv_reserved_bytes == kv.fixed_bytes +
-                                static_cast<std::size_t>(pages) * kv.bytes_per_page &&
+                                static_cast<std::size_t>(pages) * kv.bytes_per_page() &&
                             mp.cards[0].estimated_free_vram_bytes >= mp.cards[0].vram_floor_bytes &&
                             (env.is_wddm || env.is_uma || mp.cards[0].vram_floor_bytes <=
                                 std::max(512 * k_mib, cap ? dev.cuda_free_bytes -
@@ -1386,7 +1391,7 @@ void audit_all_families_kv_ctx_feature_matrix(AuditReport& r, bool exhaustive) {
                 req.ctx = gpu::CtxLimit{gpu::CtxMode::fixed, 8192};
                 req.kv_format = supported_fmts[0];
                 req.is_kv_format_explicit = true;
-                req.kv_grow = fp.supports_kv_grow;
+                req.kv_grow = fp.supports_kv_grow();
                 req.is_embed_host = true;
                 req.vram_budget_bytes = cap_gib * k_gib;
                 req.peer_gpu_ids = {1};

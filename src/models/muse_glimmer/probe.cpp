@@ -140,7 +140,6 @@ gpu::ModelFootprint compute_footprint(const FootprintProbeInput& in) {
 
     FootprintProbeInput eff = in;
     eff.config = arch.to_model_config();
-    const ModelConfig& cfg = eff.config;
     auto select = [](DenseTensor& tensor, const FootprintProbeInput& input,
                      const checkpoint::Bundle&) {
         if (tensor.role == DenseRole::embed) return tensor.encoded();
@@ -171,14 +170,11 @@ gpu::ModelFootprint compute_footprint(const FootprintProbeInput& in) {
             fp.kv_by_format[i] = gpu::KvFormatFootprint{};
             continue;
         }
-        const std::size_t page_bytes =
-            full_layers *
-            kernels::attn::gqa_visit_bytes(fmt, page_tokens, arch.kv_heads, arch.head_dim);
-        fp.kv_by_format[i] = gpu::KvFormatFootprint{
-            .page_tokens = page_tokens,
-            .bytes_per_page = page_bytes,
-            .fixed_bytes = kv::fixed_bytes(fmt, cfg),
-        };
+        fp.kv_by_format[i] = gpu::KvFormatFootprint::layered(
+            page_tokens, full_layers,
+            kernels::attn::gqa_k_bytes(fmt, page_tokens, arch.kv_heads, arch.head_dim),
+            kernels::attn::gqa_v_bytes(fmt, page_tokens, arch.kv_heads, arch.head_dim),
+            kernels::attn::gqa_aux_bytes(fmt, page_tokens, arch.kv_heads, arch.head_dim));
     }
 
     const kv::Format probe_kv_fmt =

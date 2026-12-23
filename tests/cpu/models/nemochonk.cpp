@@ -773,7 +773,7 @@ void test_moe_spill_slots_match_memory_plan() {
         fp.supports_nvme_experts = false;
         fp.default_kv_format = kv::Format::int8;
         fp.kv_by_format[static_cast<std::size_t>(kv::Format::int8)] =
-            gpu::KvFormatFootprint{.page_tokens = 16, .bytes_per_page = 64 * k_kib, .fixed_bytes = 0};
+            gpu::KvFormatFootprint{16, 64 * k_kib, 0};
         for (int b = 0; b < sched.num_blocks(); ++b) {
             if (sched.blocks[static_cast<std::size_t>(b)].ffn != nc::FfnKind::moe) continue;
             fp.moe_layers.push_back(gpu::LayerExpertFootprint{
@@ -1206,8 +1206,8 @@ void test_sparse_safetensors_footprint_and_mtp_qscale() {
     SEPPIA_TEST_EQ(fp_sm89_mtp.moe_layers.back().layer, 40);
     SEPPIA_TEST_NEAR(fp_sm89_mtp.moe_layers.back().slot_weight, nc::k_mtp_moe_slot_weight, 1e-6f);
     const std::size_t fp8_idx = static_cast<std::size_t>(kv::Format::fp8);
-    SEPPIA_TEST_EQ(fp_sm89_mtp.kv_by_format[fp8_idx].bytes_per_page * 8u,
-                   fp_sm89_none.kv_by_format[fp8_idx].bytes_per_page * 9u);
+    SEPPIA_TEST_EQ(fp_sm89_mtp.kv_by_format[fp8_idx].bytes_per_page() * 8u,
+                   fp_sm89_none.kv_by_format[fp8_idx].bytes_per_page() * 9u);
 
     gpu::Facts sm120 = sm89;
     sm120.cc_major = 12;

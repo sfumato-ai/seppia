@@ -909,7 +909,6 @@ model::ElasticVmmResult run_qwen4_elastic_kv(State& state, Weights& weights,
         .stream = stream,
         .aux_sync_stream = nullptr,
         .vram_floor_bytes = cfg.vram_floor_bytes,
-        .grow_headroom_bytes = gpu::k_kv_grow_headroom_bytes,
         .init_mapped_pages = std::max(1, state.init_mapped_ctx / pt),
         .max_pages = std::max(1, state.max_ctx / pt),
         .current_mapped_pages = state.mapped_ctx / pt,
@@ -981,7 +980,6 @@ std::size_t Qwen4Runtime::finalize_reserve_bytes() const noexcept {
     in.batch_pool_initialized = state_->batch_pool_initialized;
     in.has_ple = state_->has_ple;
     in.enable_spec = cfg_.enable_spec;
-    in.kv_grow = cfg_.kv_grow;
 
     if (!in.batch_pool_initialized) {
         in.slot_state_bytes = measure_slot_state_bytes();

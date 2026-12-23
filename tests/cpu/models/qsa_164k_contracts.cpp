@@ -162,7 +162,6 @@ void test_qwen4_164k_int8_qsa_plan_contracts() {
     fin.prefill_chunk_tokens = 2048;
     fin.has_ple = true;
     fin.enable_spec = true;
-    fin.kv_grow = true;
     fin.slot_state_bytes = slot_i8;
     fin.spec_verify_row_bytes = verify_i8;
     const std::size_t non_pf = q4::estimate_non_prefill_reserve_bytes(fin);

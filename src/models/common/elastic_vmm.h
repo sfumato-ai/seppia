@@ -76,7 +76,6 @@ struct ElasticVmmContext {
     Stream stream = nullptr;
     Stream aux_sync_stream = nullptr;
     std::size_t vram_floor_bytes = 0;
-    std::size_t grow_headroom_bytes = gpu::k_kv_grow_headroom_bytes;
     int init_mapped_pages = 1;
     int max_pages = 1;
     int current_mapped_pages = 0;

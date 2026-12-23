@@ -1147,7 +1147,7 @@ models::RuntimeConfig build_runtime_config(const MemoryPlanResult& selection,
     cfg.use_cuda_graphs = resolved.options.use_cuda_graphs;
     cfg.use_pruned_unembed = allow_pruned_unembed;
     cfg.kv_grow = resolved.options.kv_grow && selection.vmm_supported &&
-                  selection.footprint.supports_kv_grow;
+                  selection.footprint.supports_kv_grow();
     cfg.enable_spec = selection.has_drafter() || enable_multi_shape;
     cfg.extra_weights = resolved.options.extra_weights;
     cfg.verify_pack = resolved.options.verify_pack;

@@ -234,7 +234,14 @@ gpu::ModelFootprint probe_inkling2_footprint(const FootprintProbeInput& in) {
     };
     gpu::ModelFootprint fp = probe_standard_footprint(eff, k_inkling2_schema, nullptr, select);
     fp.supports_nvme_experts = false;
-    fill_gqa_kv_footprints(cfg, fp, kv::Format::k8v4, true);
+    fp.default_kv_format = kv::Format::k8v4;
+    for (std::size_t i = 0; i < kv::k_format_count; ++i) {
+        const auto format = static_cast<kv::Format>(i);
+        fp.kv_fallback[i] = fp.default_kv_format;
+        fp.kv_by_format[i] = gpu::KvFormatFootprint::layered(
+            k_page_tokens, k_full_visits, kv::k_bytes(format, k_page_tokens),
+            kv::v_bytes(format, k_page_tokens), kv::aux_bytes(format, k_page_tokens));
+    }
 
     constexpr std::size_t k_align = 256;
     const std::size_t ring_b =

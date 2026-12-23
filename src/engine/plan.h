@@ -4,6 +4,7 @@
 #include "models/common/batch.h"
 #include "seppia/draft.h"
 #include "seppia/engine.h"
+#include "seppia/memory_plan.h"
 
 #include <chrono>
 #include <cstddef>
@@ -33,7 +34,7 @@ struct PoolPlanInput {
     int kv_initial_mapped_pages = 0;
     std::optional<int> requested_checkpoint_slots{};
     std::size_t kv_elastic_reclaimable_bytes = 0;
-    std::size_t kv_grow_overhead_bytes = 0;
+    gpu::KvFormatFootprint kv_layout{};
 };
 
 struct PoolPlanResult {
@@ -57,7 +58,7 @@ struct RuntimePoolOptions {
     bool use_multi_slot_spec = true;
     int kv_initial_mapped_pages = 0;
     std::size_t kv_elastic_reclaimable_bytes = 0;
-    std::size_t kv_grow_overhead_bytes = 0;
+    gpu::KvFormatFootprint kv_layout{};
     std::optional<int> requested_checkpoint_slots{};
 };
 static_assert(std::is_trivially_copyable_v<RuntimePoolOptions>);

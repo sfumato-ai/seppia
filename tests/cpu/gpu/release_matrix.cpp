@@ -609,7 +609,7 @@ void test_invariant1_combinatorial_conservation(CheckLog& log,
     for (const BuiltFixture& fx : fixtures) {
         for (const auto& [kv_name, fmt] : kv::k_format_names) {
             const bool supported =
-                fx.footprint.kv_by_format[static_cast<std::size_t>(fmt)].bytes_per_page > 0;
+                fx.footprint.kv_by_format[static_cast<std::size_t>(fmt)].bytes_per_page() > 0;
             gpu::PlanRequest req_exp{};
             req_exp.ctx = gpu::CtxLimit{gpu::CtxMode::fixed, 65536};
             req_exp.kv_format = fmt;
@@ -661,7 +661,7 @@ void test_invariant1_combinatorial_conservation(CheckLog& log,
                 if (vt.is_wddm != ht.is_windows && vt.total_gib == 20) continue;
                 const gpu::HostSnapshot host = make_host(ht);
                 for (kv::Format fmt : k_sweep_kvs) {
-                    if (fx.footprint.kv_by_format[static_cast<std::size_t>(fmt)].bytes_per_page == 0) {
+                    if (fx.footprint.kv_by_format[static_cast<std::size_t>(fmt)].bytes_per_page() == 0) {
                         continue;
                     }
                     const int ctx = k_ctxs[(static_cast<std::size_t>(vt.total_gib) +
@@ -1414,7 +1414,7 @@ void test_invariant5_plan_pool_slots_and_checkpoints(CheckLog& log) {
         in.target_ctx_tokens = 1966080;
         in.free_vram_bytes = 3584 * k_mib;
         in.vram_reserve_bytes = k_vram_reserve;
-        in.kv_elastic_reclaimable_bytes = target_kv_1966k + gpu::k_kv_grow_headroom_bytes;
+        in.kv_elastic_reclaimable_bytes = target_kv_1966k;
         in.host_ram_available_bytes = 32 * k_gib;
         in.kv_grow = true;
         in.use_multi_slot_spec = true;
@@ -1457,7 +1457,7 @@ void test_invariant5_plan_pool_slots_and_checkpoints(CheckLog& log) {
         const std::size_t target_kv =
             static_cast<std::size_t>((ctx + q4_spec.page_tokens - 1) / q4_spec.page_tokens) *
             q4_spec.kv_page_bytes;
-        const std::size_t full_growth = target_kv + gpu::k_kv_grow_headroom_bytes;
+        const std::size_t full_growth = target_kv;
         for (bool kv_grow : {true, false}) {
             for (bool elastic_backed : {false, true}) {
                 if (!kv_grow && elastic_backed) continue;
@@ -1485,7 +1485,7 @@ void test_invariant5_plan_pool_slots_and_checkpoints(CheckLog& log) {
                             q4_spec.kv_page_bytes;
                         const std::size_t growth_need =
                             kv_grow && target_kv > init_kv
-                                ? (target_kv - init_kv + in.kv_grow_overhead_bytes)
+                                ? (target_kv - init_kv)
                                 : 0;
                         const std::size_t unbacked =
                             growth_need > in.kv_elastic_reclaimable_bytes

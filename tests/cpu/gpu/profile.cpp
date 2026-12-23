@@ -282,8 +282,7 @@ int main() {
 
     {
         const std::size_t one_block = kv::total_bytes(kv::Format::k8v4, 16);
-        const KvFormatFootprint ink_k8v4{.page_tokens = 16, .bytes_per_page = one_block,
-                                         .fixed_bytes = kv::fixed_bytes(kv::Format::k8v4)};
+        const KvFormatFootprint ink_k8v4{16, one_block, kv::fixed_bytes(kv::Format::k8v4)};
         SEPPIA_TEST_EQ(largest_context(one_block * 10, ink_k8v4, 512000), 160);
         SEPPIA_TEST_EQ(largest_context(one_block * 10, ink_k8v4, 159), 159);
         SEPPIA_TEST_EQ(largest_context(one_block * 10, ink_k8v4, 161), 160);
@@ -300,8 +299,7 @@ int main() {
         llama32.head_dim = 128;
         const std::size_t llama_block = kv::total_bytes(kv::Format::k8v4, 16, llama32);
         SEPPIA_TEST_CHECK(llama_block == one_block * 4);
-        const KvFormatFootprint llama_k8v4{.page_tokens = 16, .bytes_per_page = llama_block,
-                                           .fixed_bytes = kv::fixed_bytes(kv::Format::k8v4)};
+        const KvFormatFootprint llama_k8v4{16, llama_block, kv::fixed_bytes(kv::Format::k8v4)};
         SEPPIA_TEST_EQ(largest_context(llama_block * 5, llama_k8v4, 512000), 80);
     }
 

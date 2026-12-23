@@ -1883,15 +1883,15 @@ void test_auto_batch_kv_budget_and_elastic_spec_parity() {
     fp.bytes_per_slot_state = 64 * k_mib;
     fp.bytes_per_checkpoint = 64 * k_mib;
     fp.has_slot_checkpoints = true;
-    fp.supports_kv_grow = true;
+    fp.kv_backing = gpu::KvBacking::vmm;
     fp.supports_nvme_experts = false;
     fp.vmm_plane_overhead_per_layer_bytes = 4 * k_mib;
     fp.default_kv_format = kv::Format::fp8;
     for (std::size_t i = 0; i < kv::k_format_count; ++i) {
         fp.kv_fallback[i] = kv::Format::fp8;
     }
-    fp.kv_by_format[static_cast<std::size_t>(kv::Format::int8)] = {16, 179 * k_kib, 0, 20 * k_mib};
-    fp.kv_by_format[static_cast<std::size_t>(kv::Format::fp8)] = {16, 164 * k_kib, 0, 20 * k_mib};
+    fp.kv_by_format[static_cast<std::size_t>(kv::Format::int8)] = {16, 179 * k_kib, 0};
+    fp.kv_by_format[static_cast<std::size_t>(kv::Format::fp8)] = {16, 164 * k_kib, 0};
     fp.moe_layers.reserve(40);
     for (int l = 0; l < 40; ++l) {
         fp.moe_layers.push_back(gpu::LayerExpertFootprint{
@@ -2692,7 +2692,7 @@ void test_planned_drafter_runtime_contract() {
                     SEPPIA_TEST_EQ(cfg.drafter_path, opts.drafter.weights_path);
                     SEPPIA_TEST_EQ(cfg.facts.vram_bytes, hw.devices.front().total_vram_bytes);
                     SEPPIA_TEST_EQ(cfg.model.hidden, detected.config.hidden);
-                    SEPPIA_TEST_EQ(cfg.kv_grow, vmm && selected.footprint.supports_kv_grow);
+                    SEPPIA_TEST_EQ(cfg.kv_grow, vmm && selected.footprint.supports_kv_grow());
                     if (!cfg.kv_grow) {
                         SEPPIA_TEST_EQ(cfg.memory_plan.kv_initial_mapped_pages,
                                        cfg.memory_plan.kv_reserved_pages);

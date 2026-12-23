@@ -55,62 +55,40 @@ PoolPlanResult pool(const PoolPlanInput& in) noexcept {
         kv_check_slots > 1 ? static_cast<std::size_t>(kv_check_slots - 1) * sp.slot_state_bytes
                            : std::size_t{0},
         base_ckpt_bytes);
-    const std::size_t target_kv_bytes =
-        sp.kv_page_bytes > 0
-            ? vram::mul_div_floor(static_cast<std::size_t>(reserved_pages), sp.kv_page_bytes, 1)
-            : 0;
-    int initial_pages = reserved_pages;
-    std::size_t kv_budget = 0;
-    if (!in.kv_grow) {
-        kv_budget = std::min(avail_vram, target_kv_bytes);
-        if (sp.kv_page_bytes > 0) {
-            const int fit_pages = static_cast<int>(kv_budget / sp.kv_page_bytes);
-            reserved_pages = std::min(reserved_pages, std::max(1, fit_pages));
-            initial_pages = reserved_pages;
-        }
-    } else {
-        int floor_pages = reserved_pages;
+    const auto layout = in.kv_layout.page_tokens > 0
+                            ? in.kv_layout
+                            : gpu::KvFormatFootprint{page_tokens, sp.kv_page_bytes};
+    const std::size_t target_kv_bytes = layout.mapped_bytes(reserved_pages);
+    int floor_pages = reserved_pages;
+    if (in.kv_grow) {
         if (in.kv_initial_mapped_pages > 0) {
-            floor_pages = std::min(reserved_pages, std::max(1, in.kv_initial_mapped_pages));
+            floor_pages = std::min(reserved_pages, in.kv_initial_mapped_pages);
         } else if (vram::sat_add(target_kv_bytes, min_non_kv_reserve) > avail_vram) {
             const int floor_tok = std::min(std::max(page_tokens, in.target_ctx_tokens),
                                            k_default_kv_floor_tokens);
-            floor_pages = std::min(reserved_pages,
-                                   std::max(1, math::ceil_div(floor_tok, page_tokens)));
-        }
-        const std::size_t floor_kv_bytes =
-            sp.kv_page_bytes > 0
-                ? vram::mul_div_floor(static_cast<std::size_t>(floor_pages), sp.kv_page_bytes, 1)
-                : 0;
-        kv_budget = std::min(avail_vram, floor_kv_bytes);
-        if (sp.kv_page_bytes > 0) {
-            const int fit_pages = static_cast<int>(kv_budget / sp.kv_page_bytes);
-            initial_pages =
-                std::min(reserved_pages, std::max(1, std::min(floor_pages, fit_pages)));
-        } else {
-            initial_pages = floor_pages;
+            floor_pages = std::min(reserved_pages, math::ceil_div(floor_tok, page_tokens));
         }
     }
+    const auto kv_budget = std::min(avail_vram, layout.mapped_bytes(floor_pages));
+    const int initial_pages = layout.bytes_per_page() == 0
+                                  ? floor_pages
+                                  : std::max(1, layout.fitting_pages(kv_budget, floor_pages));
+    if (!in.kv_grow) reserved_pages = initial_pages;
     std::size_t kv_growth_need = 0;
     std::size_t kv_unbacked_growth_reserve = 0;
     if (in.kv_grow && target_kv_bytes > kv_budget) {
-        kv_growth_need =
-            vram::sat_add(target_kv_bytes - kv_budget, in.kv_grow_overhead_bytes);
-        kv_unbacked_growth_reserve =
-            vram::sat_sub(kv_growth_need, in.kv_elastic_reclaimable_bytes);
+        kv_growth_need = target_kv_bytes - kv_budget;
+        kv_unbacked_growth_reserve = gpu::unbacked_growth_bytes(
+            target_kv_bytes, kv_budget, in.kv_elastic_reclaimable_bytes);
         if (in.requested_max_batch_slots == 0 && !sp.has_offloaded_experts &&
             in.kv_elastic_reclaimable_bytes > 0 && sp.kv_page_bytes > 0 &&
             reserved_pages > initial_pages) {
             const int steady_step_pages =
                 std::min(reserved_pages - initial_pages,
                          math::ceil_div(gpu::k_kv_grow_steady_tokens, page_tokens));
-            const std::size_t steady_delta_bytes = vram::mul_div_floor(
-                static_cast<std::size_t>(steady_step_pages), sp.kv_page_bytes, 1);
-            const std::size_t resident_steady_reserve = std::min(
-                kv_growth_need,
-                vram::sat_add(steady_delta_bytes, gpu::k_kv_grow_headroom_bytes));
-            kv_unbacked_growth_reserve =
-                std::max(kv_unbacked_growth_reserve, resident_steady_reserve);
+            const std::size_t steady_delta_bytes = vram::sat_sub(
+                layout.mapped_bytes(initial_pages + steady_step_pages), kv_budget);
+            kv_unbacked_growth_reserve = std::max(kv_unbacked_growth_reserve, steady_delta_bytes);
         }
     }
     const std::size_t free_after_kv = avail_vram - kv_budget;
@@ -385,9 +363,20 @@ PoolPlanResult init_runtime_pool(models::ModelRuntime& runtime, draft::Drafter* 
     plan_in.kv_initial_mapped_pages = opts.kv_initial_mapped_pages;
     plan_in.requested_checkpoint_slots = opts.requested_checkpoint_slots;
     plan_in.kv_elastic_reclaimable_bytes = opts.kv_elastic_reclaimable_bytes;
-    plan_in.kv_grow_overhead_bytes = opts.kv_grow_overhead_bytes;
+    plan_in.kv_layout = opts.kv_layout;
 
     const PoolPlanResult res = pool(plan_in);
+    if (opts.kv_layout.page_tokens > 0) {
+        if (plan_in.spec.page_tokens != opts.kv_layout.page_tokens ||
+            plan_in.spec.kv_page_bytes != opts.kv_layout.bytes_per_page()) {
+            throw std::logic_error("KV page size changed between planning and pool setup");
+        }
+        if (res.pool.initial_kv_pages < opts.kv_initial_mapped_pages ||
+            opts.kv_layout.mapped_bytes(res.pool.initial_kv_pages) >
+                vram::sat_sub(plan_in.free_vram_bytes, plan_in.vram_reserve_bytes)) {
+            throw std::runtime_error("insufficient free VRAM for the initial KV mapping");
+        }
+    }
     runtime.init_batch_pool(res.pool);
     if (drafter != nullptr) {
         drafter->init_slots(res.fitted_neural_slots, res.fitted_suffix_slots, runtime.stream());

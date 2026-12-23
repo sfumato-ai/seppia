@@ -79,9 +79,9 @@ models::RuntimeConfig make_runtime_config(const MemoryPlanResult& selection,
 PlanHardware probe_live_hardware(const Options& opt) {
     kernels::blas::prewarm(opt.device_index);
     PlanHardware hw{};
-    hw.vmm_supported = cuda::vmm_supported(opt.device_index);
     hw.devices.reserve(1 + opt.peer_gpu_ids.size());
     hw.devices.push_back(gpu::snapshot_device(opt.device_index, opt.device_index, true));
+    hw.vmm_supported = hw.devices.front().vmm_granularity_bytes != 0;
     for (int pid : opt.peer_gpu_ids) {
         hw.devices.push_back(gpu::snapshot_device(pid, opt.device_index, false));
     }
@@ -234,12 +234,7 @@ class LiveEngine final : public Engine {
             .use_multi_slot_spec = resolved.options.use_multi_slot_spec,
             .kv_initial_mapped_pages = plan.kv_initial_mapped_pages,
             .kv_elastic_reclaimable_bytes = plan.kv_elastic_reclaimable_bytes,
-            .kv_grow_overhead_bytes =
-                (cfg.kv_grow && !plan.cards.empty())
-                    ? gpu::kv_grow_overhead_bytes(plan.cards[0].kv_reserved_bytes,
-                                                  plan.cards[0].kv_initial_mapped_bytes,
-                                                  plan.kv_vmm_rounding_bytes)
-                    : std::size_t{0},
+            .kv_layout = plan.kv_layout,
             .requested_checkpoint_slots = resolved.options.cache_isolation == tier::CacheIsolation::off
                                               ? 0
                                               : resolved.options.checkpoint_slots,

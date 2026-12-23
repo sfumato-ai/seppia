@@ -90,10 +90,7 @@ gpu::ModelFootprint make_spilled_moe_footprint() {
         layer.expert_slab_bytes = 1536 * k_kib;
     }
     for (std::size_t i = 0; i < kv::k_format_count; ++i) {
-        fp.kv_by_format[i].page_tokens = 16;
-        fp.kv_by_format[i].bytes_per_page = 64 * k_kib;
-        fp.kv_by_format[i].fixed_bytes = 4 * k_mib;
-        fp.kv_by_format[i].vmm_rounding_bytes = 16 * k_mib;
+        fp.kv_by_format[i] = {16, 64 * k_kib, 4 * k_mib};
     }
     return fp;
 }
@@ -112,10 +109,7 @@ gpu::ModelFootprint make_dense_footprint() {
     fp.has_slot_checkpoints = true;
     fp.default_kv_format = kv::Format::k8v4;
     for (std::size_t i = 0; i < kv::k_format_count; ++i) {
-        fp.kv_by_format[i].page_tokens = 16;
-        fp.kv_by_format[i].bytes_per_page = 128 * k_kib;
-        fp.kv_by_format[i].fixed_bytes = 4 * k_mib;
-        fp.kv_by_format[i].vmm_rounding_bytes = 16 * k_mib;
+        fp.kv_by_format[i] = {16, 128 * k_kib, 4 * k_mib};
     }
     return fp;
 }

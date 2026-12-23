@@ -125,11 +125,10 @@ ElasticStepPlan plan_elastic_grow_step(const ElasticStepInput& in,
     out.kv_delta_bytes = need_bytes;
 
     if (!in.is_initial_map && need_bytes > 0) {
-        const std::size_t want_total = add_bytes(need_bytes, in.grow_headroom_bytes);
         const std::size_t usable =
             vram::sat_add(in.usable_vram_above_floor_bytes, in.reservoir_cached_bytes);
-        if (usable < want_total) {
-            const std::size_t deficit = want_total - usable;
+        if (usable < need_bytes) {
+            const std::size_t deficit = need_bytes - usable;
             if (in.has_spill_moe) {
                 out.next_spill_lent_bytes = add_bytes(in.spill_lent_bytes, deficit);
             }

@@ -38,18 +38,12 @@ int main() {
     __CPROVER_assert(floor >= b && usable == (static_cast<Wide>(floor) + d <= a
                                                  ? a - floor - d : static_cast<std::size_t>(0)),
                      "available bytes reflect one effective floor and one fixed charge");
-    const std::size_t best = seppia::gpu::max_kv_bytes_for_grow_budget(a, b, c);
-    const Wide growth = best > b ? static_cast<Wide>(best) - b : zero;
-    const Wide limit = seppia::gpu::k_kv_grow_headroom_bytes;
-    const Wide charge = best + (growth == 0 ? zero : c + (growth < limit ? growth : limit));
-    __CPROVER_assert(charge <= a, "inverse growth budget always fits");
-    const Wide next = static_cast<Wide>(best) + 1;
-    const Wide delta = next > b ? next - b : zero;
-    const Wide next_charge = next + (delta == 0 ? zero : c + (delta < limit ? delta : limit));
-    __CPROVER_assert(next_charge > a, "no larger growth fits");
-    const Wide increase = a > b ? static_cast<Wide>(a) - b : zero;
-    const Wide overhead = increase == 0 ? zero : c + (increase < limit ? increase : limit);
-    __CPROVER_assert(seppia::gpu::kv_grow_overhead_bytes(a, b, c) ==
-                         (overhead > max_size ? max_size : overhead),
-                     "forward growth overhead matches its exact definition");
+    const std::size_t deficit = seppia::gpu::unbacked_growth_bytes(a, b, c);
+    const Wide covered = static_cast<Wide>(b) + c;
+    const Wide due = covered < a ? static_cast<Wide>(a) - covered : zero;
+    __CPROVER_assert(deficit == due, "growth charges exactly the uncovered mapped extent");
+    __CPROVER_assert((deficit <= d) == (a <= covered + d),
+                     "growth fits exactly when mapped plus reclaimed plus free covers the target");
+    __CPROVER_assert(deficit == 0 || covered + deficit - 1 < a,
+                     "one byte below the growth charge cannot satisfy the target");
 }

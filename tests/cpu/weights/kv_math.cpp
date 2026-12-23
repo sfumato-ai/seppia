@@ -193,9 +193,7 @@ void test_sealkv_specs_and_geometry() {
     const std::size_t free_bytes = std::size_t{6500} << 20;
     const std::size_t margin_bytes = std::size_t{320} << 20;
     const gpu::KvFormatFootprint seal2_fp{
-        .page_tokens = 16,
-        .bytes_per_page = kv::total_bytes(kv::Format::seal2, 16),
-        .fixed_bytes = kv::fixed_bytes(kv::Format::seal2),
+        16, kv::total_bytes(kv::Format::seal2, 16), kv::fixed_bytes(kv::Format::seal2),
     };
     const int fitted = gpu::largest_context(free_bytes - margin_bytes, seal2_fp, 1500000);
     SEPPIA_TEST_CHECK(fitted >= 1200000);
@@ -245,7 +243,7 @@ void test_mla_compressed_latent_kv_sizing() {
     models::fill_mla_kv_footprints(mla, fp, kv::Format::fp8, true);
     const auto& fp8_slot = fp.kv_by_format[static_cast<std::size_t>(kv::Format::fp8)];
     SEPPIA_TEST_EQ(fp8_slot.page_tokens, 64);
-    SEPPIA_TEST_EQ(fp8_slot.bytes_per_page, std::size_t{61} * std::size_t{920 * 64});
+    SEPPIA_TEST_EQ(fp8_slot.bytes_per_page(), std::size_t{61} * std::size_t{920 * 64});
     SEPPIA_TEST_EQ(fp8_slot.fixed_bytes, std::size_t{0});
 
     const std::size_t vram_56g = std::size_t{56} << 30;

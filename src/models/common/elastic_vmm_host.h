@@ -44,7 +44,6 @@ struct ElasticStepInput {
     bool is_initial_map = false;
     std::size_t usable_vram_above_floor_bytes = 0;
     std::size_t reservoir_cached_bytes = 0;
-    std::size_t grow_headroom_bytes = 0;
     std::size_t raw_free_vram_bytes = 0;
     std::size_t spill_lent_bytes = 0;
     bool has_spill_moe = false;

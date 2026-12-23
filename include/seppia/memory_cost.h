@@ -55,36 +55,11 @@ constexpr bool fits(std::size_t budget, std::size_t weights, std::size_t experts
 
 namespace gpu {
 
-inline constexpr std::size_t k_kv_grow_headroom_bytes = 128u << 20;
 inline constexpr int k_kv_grow_steady_tokens = 8192;
 
-constexpr std::size_t kv_grow_overhead_bytes(std::size_t target_kv_bytes,
-                                             std::size_t initial_kv_bytes,
-                                             std::size_t vmm_rounding_bytes) noexcept {
-    if (target_kv_bytes <= initial_kv_bytes) return 0;
-    const std::size_t growth_bytes = target_kv_bytes - initial_kv_bytes;
-    const std::size_t headroom =
-        growth_bytes < k_kv_grow_headroom_bytes ? growth_bytes : k_kv_grow_headroom_bytes;
-    return headroom <= (static_cast<std::size_t>(-1) - vmm_rounding_bytes)
-               ? (headroom + vmm_rounding_bytes)
-               : static_cast<std::size_t>(-1);
-}
-
-constexpr std::size_t max_kv_bytes_for_grow_budget(std::size_t avail_max_bytes,
-                                                   std::size_t initial_kv_bytes,
-                                                   std::size_t vmm_rounding_bytes) noexcept {
-    const std::size_t init_plus_round =
-        initial_kv_bytes <= (static_cast<std::size_t>(-1) - vmm_rounding_bytes)
-            ? (initial_kv_bytes + vmm_rounding_bytes)
-            : static_cast<std::size_t>(-1);
-    if (avail_max_bytes <= init_plus_round) {
-        return avail_max_bytes < initial_kv_bytes ? avail_max_bytes : initial_kv_bytes;
-    }
-    const std::size_t rem = avail_max_bytes - init_plus_round;
-    if (rem >= k_kv_grow_headroom_bytes * 2u) {
-        return avail_max_bytes - k_kv_grow_headroom_bytes - vmm_rounding_bytes;
-    }
-    return initial_kv_bytes + rem / 2u;
+constexpr std::size_t unbacked_growth_bytes(std::size_t target, std::size_t mapped,
+                                            std::size_t reclaimable) noexcept {
+    return vram::sat_sub(vram::sat_sub(target, mapped), reclaimable);
 }
 
 }  // namespace gpu

@@ -74,13 +74,10 @@ void Qwen35Runtime::warm_batch_graphs(std::span<const int> slot_buckets,
         const int steady_target_pages = std::min(
             state_->max_kv_pages,
             state_->mapped_kv_pages + math::ceil_div(gpu::k_kv_grow_steady_tokens, page_tokens));
+        const auto& layout = cfg_.memory_plan.kv_layout;
         const std::size_t steady_delta = vram::sat_sub(
-            kv_vmm_mapped_bytes(state_->kv_fmt, steady_target_pages, model_,
-                                k_kv_vmm_granularity_bytes),
-            kv_vmm_mapped_bytes(state_->kv_fmt, std::max(1, state_->mapped_kv_pages), model_,
-                                k_kv_vmm_granularity_bytes));
-        batch_stop_floor = vram::sat_add(
-            batch_stop_floor, vram::sat_add(steady_delta, gpu::k_kv_grow_headroom_bytes));
+            layout.mapped_bytes(steady_target_pages), layout.mapped_bytes(state_->mapped_kv_pages));
+        batch_stop_floor = vram::sat_add(batch_stop_floor, steady_delta);
     }
     auto has_headroom = [&](bool is_optional_batch) -> bool {
         std::size_t free_bytes = 0;

@@ -205,21 +205,15 @@ gpu::ModelFootprint probe_qwen4_footprint(const FootprintProbeInput& in) {
         }
         const int page_tokens = kernels::attn::k_kv_page_tokens;
         const KvLayerBytes page_lb = single_layer_kv_bytes(fmt, page_tokens, cfg);
-        const std::size_t page_bytes = full_layers * page_lb.sum();
-        const std::size_t planes_per_layer = page_lb.aux > 0 ? 4u : 3u;
-        fp.kv_by_format[i] = gpu::KvFormatFootprint{
-            .page_tokens = page_tokens,
-            .bytes_per_page = page_bytes,
-            .fixed_bytes = kv::fixed_bytes(fmt, cfg),
-            .vmm_rounding_bytes = kv_vmm_rounding_bytes(num_full_layers(cfg), planes_per_layer),
-        };
+        fp.kv_by_format[i] = gpu::KvFormatFootprint::layered(
+            page_tokens, full_layers, page_lb.k, page_lb.v, page_lb.aux, page_lb.pool);
     }
     const kv::Format probe_kv_fmt = is_supported_kv_format(in.profile.precision.kv)
                                         ? in.profile.precision.kv
                                         : fp.default_kv_format;
     const bool has_ple = cfg.ple_layer_idx >= 0;
     const std::size_t ckpt_bytes = estimate_checkpoint_state_bytes(cfg, probe_kv_fmt, has_ple);
-    fp.has_slot_checkpoints = (num_gdn_layers(cfg) > 0 || has_ple);
+    fp.has_slot_checkpoints = num_gdn_layers(cfg) > 0 || has_ple || kv::is_sealed(probe_kv_fmt);
     fp.bytes_per_checkpoint = fp.has_slot_checkpoints ? ckpt_bytes : std::size_t{0};
     fp.bytes_per_slot_state = std::max(fp.bytes_per_slot_state, ckpt_bytes);
     FinalizeReserveInput fin{};
@@ -228,7 +222,6 @@ gpu::ModelFootprint probe_qwen4_footprint(const FootprintProbeInput& in) {
     fin.prefill_chunk_tokens = std::min(eff_prefill_chunk, k_min_vram_clamped_chunk);
     fin.has_ple = has_ple;
     fin.enable_spec = in.has_drafter;
-    fin.kv_grow = true;
     fin.slot_state_bytes = fp.bytes_per_slot_state;
     const std::size_t non_prefill_extra =
         vram::sat_sub(estimate_non_prefill_reserve_bytes(fin), fp.bytes_per_slot_state);
@@ -311,20 +304,11 @@ std::size_t estimate_non_prefill_reserve_bytes(const FinalizeReserveInput& in) n
         ple_dev_bytes = 2u * math::align_up(want_ring, std::size_t{256});
     }
 
-    std::size_t vmm_round_bytes = 0;
-    if (!in.kv_grow) {
-        const KvLayerBytes page_lb =
-            single_layer_kv_bytes(in.kv_fmt, kernels::attn::k_kv_page_tokens, m);
-        const std::size_t planes_per_layer = page_lb.aux > 0 ? 4u : 3u;
-        vmm_round_bytes = kv_vmm_rounding_bytes(num_full_layers(m), planes_per_layer);
-    }
-
     std::size_t total = in.pruned_unembed_bytes;
     total = vram::sat_add(total, slot0_bytes);
     total = vram::sat_add(total, static_cast<std::size_t>(base_stash_rows) * verify_row_bytes);
     total = vram::sat_add(total, decode_bytes);
     total = vram::sat_add(total, ple_dev_bytes);
-    total = vram::sat_add(total, vmm_round_bytes);
     return total;
 }
 

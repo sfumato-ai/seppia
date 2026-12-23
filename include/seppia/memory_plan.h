@@ -66,10 +66,75 @@ struct HostSnapshot {
 };
 
 struct KvFormatFootprint {
+    struct Plane {
+        std::size_t stride_bytes = 0;
+        std::size_t copies = 1;
+    };
+
     int page_tokens = 0;
-    std::size_t bytes_per_page = 0;
     std::size_t fixed_bytes = 0;
-    std::size_t vmm_rounding_bytes = 0;
+    std::size_t granularity_bytes = 0;
+    Plane keys{}, values{}, auxiliary{}, index{};
+
+    constexpr KvFormatFootprint() = default;
+    constexpr KvFormatFootprint(int tokens, std::size_t stride, std::size_t fixed = 0) noexcept
+        : page_tokens(tokens), fixed_bytes(fixed), keys{stride, 1} {}
+
+    static constexpr KvFormatFootprint layered(int tokens, std::size_t layers, std::size_t k,
+                                                std::size_t v, std::size_t aux = 0,
+                                                std::size_t pool = 0) noexcept {
+        KvFormatFootprint result;
+        result.page_tokens = tokens;
+        result.keys = {k, layers};
+        result.values = {v, layers};
+        result.auxiliary = {aux, layers};
+        result.index = {pool, layers};
+        return result;
+    }
+
+    constexpr std::optional<std::size_t> extent(int pages, std::size_t granularity) const noexcept {
+        if (pages < 0) return std::nullopt;
+        const auto count = static_cast<std::size_t>(pages);
+        std::size_t total = fixed_bytes;
+        for (const Plane& plane : {keys, values, auxiliary, index}) {
+            if (plane.stride_bytes == 0) continue;
+            if (plane.copies == 0 || count > vram::k_size_max / plane.stride_bytes) {
+                return std::nullopt;
+            }
+            const auto bytes = count * plane.stride_bytes;
+            const auto rem = granularity > 1 ? bytes % granularity : 0;
+            const auto pad = rem ? granularity - rem : 0;
+            const auto available = (vram::k_size_max - total) / plane.copies;
+            if (bytes > available || pad > available - bytes) return std::nullopt;
+            total += (bytes + pad) * plane.copies;
+        }
+        return total;
+    }
+
+    constexpr std::size_t bytes_per_page() const noexcept {
+        const auto bytes = extent(1, 0);
+        return bytes ? *bytes - fixed_bytes : 0;
+    }
+
+    constexpr std::size_t mapped_bytes(int pages) const noexcept {
+        return extent(pages, granularity_bytes).value_or(vram::k_size_max);
+    }
+
+    constexpr int fitting_pages(std::size_t budget, int cap) const noexcept {
+        const auto stride = bytes_per_page();
+        if (cap <= 0 || stride == 0 || budget <= fixed_bytes) return 0;
+        const auto raw = (budget - fixed_bytes) / stride;
+        int hi = raw < static_cast<std::size_t>(cap) ? static_cast<int>(raw) : cap;
+        if (granularity_bytes <= 1) return hi;
+        int lo = 0;
+        while (lo < hi) {
+            const int mid = hi - (hi - lo) / 2;
+            const auto bytes = extent(mid, granularity_bytes);
+            if (bytes && *bytes <= budget) lo = mid;
+            else hi = mid - 1;
+        }
+        return lo;
+    }
 };
 
 struct LayerExpertFootprint {
@@ -104,6 +169,8 @@ struct DrafterLayout {
     std::vector<draft::Placement> choices;
 };
 
+enum class KvBacking : uint8_t { linear, vmm, vmm_when_growing };
+
 struct ModelFootprint {
     std::size_t static_dense_bytes = 0;
     std::size_t embed_bytes = 0;
@@ -134,7 +201,13 @@ struct ModelFootprint {
     bool supports_nvme_experts = false;
     bool supports_mmap_experts = false;
     bool supports_cpu_miss_compute = false;
-    bool supports_kv_grow = true;
+    KvBacking kv_backing = KvBacking::vmm;
+
+    constexpr bool supports_kv_grow() const noexcept { return kv_backing != KvBacking::linear; }
+    constexpr bool uses_vmm(bool grow) const noexcept {
+        return kv_backing == KvBacking::vmm || (grow && kv_backing == KvBacking::vmm_when_growing);
+    }
+
     bool supports_embed_host = true;
     bool supports_tier_parking = true;
     int max_position_embeddings = 0;
@@ -249,7 +322,7 @@ struct MemoryPlan {
     int kv_initial_mapped_pages = 0;
     int kv_floor_pages = 0;
     std::size_t kv_elastic_reclaimable_bytes = 0;
-    std::size_t kv_vmm_rounding_bytes = 0;
+    KvFormatFootprint kv_layout{};
     int checkpoint_slots = 0;
     int recommended_max_slots = 1;
     std::size_t host_kv_budget_bytes = 0;

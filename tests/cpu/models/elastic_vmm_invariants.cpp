@@ -81,18 +81,6 @@ std::vector<FamilyFixture> make_all_family_fixtures() {
     };
 }
 
-std::size_t expected_vmm_rounding_bytes(const ModelConfig& cfg, kv::Format fmt,
-                                        bool is_qwen4_extra) {
-    if (cfg.is_mla()) {
-        return static_cast<std::size_t>(cfg.effective_full_visits()) * 2u * (std::size_t{2} << 20);
-    }
-    const kv::Spec sp = kv::spec(fmt, cfg.head_dim);
-    const std::size_t planes_per_visit =
-        2u + (sp.aux_block_bytes > 0 ? 1u : 0u) + (is_qwen4_extra ? 1u : 0u);
-    return static_cast<std::size_t>(cfg.effective_full_visits()) * planes_per_visit *
-           (std::size_t{2} << 20);
-}
-
 void verify_plan_and_pool_conservation(const FamilyFixture& fx, std::size_t vram_gib,
                                        kv::Format fmt, bool kv_grow, int max_batch,
                                        gpu::CtxLimit ctx_limit,
@@ -114,7 +102,7 @@ void verify_plan_and_pool_conservation(const FamilyFixture& fx, std::size_t vram
     if (!mp.is_feasible) return;
 
     const gpu::KvFormatFootprint& kvf = fx.fp.kv_by_format[static_cast<std::size_t>(mp.resolved_kv_format)];
-    if (kvf.bytes_per_page == 0 || kvf.page_tokens <= 0) return;
+    if (kvf.bytes_per_page() == 0 || kvf.page_tokens <= 0) return;
 
     const std::size_t vram_floor = mp.cards[0].vram_floor_bytes;
     const std::size_t free_after_weights =
@@ -125,7 +113,7 @@ void verify_plan_and_pool_conservation(const FamilyFixture& fx, std::size_t vram
     bspec.max_slots = std::max(max_batch, 8);
     bspec.recommended_max_slots = std::min(bspec.max_slots, mp.recommended_max_slots);
     bspec.page_tokens = kvf.page_tokens;
-    bspec.kv_page_bytes = kvf.bytes_per_page;
+    bspec.kv_page_bytes = kvf.bytes_per_page();
     bspec.max_kv_pages = mp.kv_reserved_pages;
     bspec.slot_state_bytes = fx.fp.bytes_per_slot_state;
     bspec.checkpoint_slots = fx.fp.has_slot_checkpoints ? fx.max_checkpoint_slots : 0;
@@ -149,19 +137,15 @@ void verify_plan_and_pool_conservation(const FamilyFixture& fx, std::size_t vram
     pin.use_multi_slot_spec = true;
     pin.kv_initial_mapped_pages = mp.kv_initial_mapped_pages;
     pin.kv_elastic_reclaimable_bytes = mp.kv_elastic_reclaimable_bytes;
-    pin.kv_grow_overhead_bytes =
-        kv_grow ? gpu::kv_grow_overhead_bytes(mp.cards[0].kv_reserved_bytes,
-                                              mp.cards[0].kv_initial_mapped_bytes,
-                                              mp.kv_vmm_rounding_bytes)
-                : std::size_t{0};
+    pin.kv_layout = mp.kv_layout;
 
     const plan::PoolPlanResult pres = plan::pool(pin);
     ++checked_count;
 
     const std::size_t kv_initial_bytes =
-        static_cast<std::size_t>(pres.pool.initial_kv_pages) * kvf.bytes_per_page;
+        static_cast<std::size_t>(pres.pool.initial_kv_pages) * kvf.bytes_per_page();
     const std::size_t target_kv_bytes =
-        static_cast<std::size_t>(pres.pool.reserved_kv_pages) * kvf.bytes_per_page;
+        static_cast<std::size_t>(pres.pool.reserved_kv_pages) * kvf.bytes_per_page();
     const std::size_t pool_overhead_bytes =
         vram::sat_add(
             vram::sat_add(
@@ -177,14 +161,9 @@ void verify_plan_and_pool_conservation(const FamilyFixture& fx, std::size_t vram
                           pin.draft_caps.neural_slot_bytes
                     : std::size_t{0}));
 
-    const bool is_qwen4 = std::string_view(fx.name).starts_with("Qwen4");
-    const std::size_t vmm_round =
-        kv_grow ? expected_vmm_rounding_bytes(fx.cfg, mp.resolved_kv_format, is_qwen4) : 0;
-    const std::size_t kv_grow_oh =
-        kv_grow ? gpu::kv_grow_overhead_bytes(target_kv_bytes, kv_initial_bytes, vmm_round) : 0;
     const std::size_t kv_unbacked_growth_reserve =
         (kv_grow && target_kv_bytes > kv_initial_bytes)
-            ? vram::sat_sub(vram::sat_add(target_kv_bytes - kv_initial_bytes, kv_grow_oh),
+            ? vram::sat_sub(target_kv_bytes - kv_initial_bytes,
                             mp.kv_elastic_reclaimable_bytes)
             : 0;
 
@@ -201,7 +180,6 @@ void verify_plan_and_pool_conservation(const FamilyFixture& fx, std::size_t vram
                       << " target_kv=" << (target_kv_bytes / k_mib) << "MiB"
                       << " pool_oh=" << (pool_overhead_bytes / k_mib) << "MiB"
                       << " reclaim=" << (mp.kv_elastic_reclaimable_bytes / k_mib) << "MiB"
-                      << " grow_oh=" << (kv_grow_oh / k_mib) << "MiB"
                       << " unbacked=" << (kv_unbacked_growth_reserve / k_mib) << "MiB"
                       << " deficit=" << ((total_committed_plus_reserve - avail_vram) / k_mib)
                       << "MiB\n";
@@ -882,7 +860,7 @@ void test_kv_grow_admits_reserved_ctx_above_initial_floor() {
     for (const FamilyFixture& fx : families) {
         kv::Format fmt = kv::Format::int8;
         for (std::size_t fi = 0; fi < kv::k_format_count; ++fi) {
-            if (fx.fp.kv_by_format[fi].bytes_per_page > 0) {
+            if (fx.fp.kv_by_format[fi].bytes_per_page() > 0) {
                 fmt = static_cast<kv::Format>(fi);
                 break;
             }
@@ -905,7 +883,7 @@ void test_kv_grow_admits_reserved_ctx_above_initial_floor() {
         bspec.max_slots = 4;
         bspec.recommended_max_slots = std::min(4, mp.recommended_max_slots);
         bspec.page_tokens = kvf.page_tokens;
-        bspec.kv_page_bytes = kvf.bytes_per_page;
+        bspec.kv_page_bytes = kvf.bytes_per_page();
         bspec.max_kv_pages = mp.kv_reserved_pages;
         bspec.slot_state_bytes = fx.fp.bytes_per_slot_state;
         bspec.checkpoint_slots = fx.fp.has_slot_checkpoints ? fx.max_checkpoint_slots : 0;
@@ -923,9 +901,7 @@ void test_kv_grow_admits_reserved_ctx_above_initial_floor() {
         pin.kv_grow = true;
         pin.kv_initial_mapped_pages = mp.kv_initial_mapped_pages;
         pin.kv_elastic_reclaimable_bytes = mp.kv_elastic_reclaimable_bytes;
-        pin.kv_grow_overhead_bytes = gpu::kv_grow_overhead_bytes(
-            mp.cards[0].kv_reserved_bytes, mp.cards[0].kv_initial_mapped_bytes,
-            mp.kv_vmm_rounding_bytes);
+        pin.kv_layout = mp.kv_layout;
         const plan::PoolPlanResult pres = plan::pool(pin);
         const models::ElasticCtxBounds b = models::resolve_elastic_ctx_bounds(
             pres.pool, bspec.page_tokens, mp.fitted_ctx_tokens);
@@ -1906,9 +1882,6 @@ void test_elastic_vmm_limits() {
     SEPPIA_TEST_THROWS(model::plan_elastic_grow_step(in, kv, {}), std::overflow_error);
     kv[1].granularity_bytes = 1;
     SEPPIA_TEST_EQ(model::plan_elastic_grow_step(in, kv, {}).kv_delta_bytes, k_max_bytes - 1);
-    in.grow_headroom_bytes = 2;
-    SEPPIA_TEST_THROWS(model::plan_elastic_grow_step(in, kv, {}), std::overflow_error);
-    in.grow_headroom_bytes = 0;
     in.spill_lent_bytes = 2;
     SEPPIA_TEST_THROWS(model::plan_elastic_grow_step(in, kv, {}), std::overflow_error);
     kv[1].granularity_bytes = 0;
@@ -2019,7 +1992,6 @@ void test_multi_plane_edges() {
     constexpr std::size_t k_pages = 16;
     constexpr std::size_t k_strides = 33;
     constexpr std::size_t k_granularities = 19;
-    constexpr std::size_t k_headroom_bytes = 8;
     constexpr std::size_t k_previous_loan = 17;
     std::size_t checked = 0;
     for (std::size_t stride = 1; stride <= k_strides; ++stride) {
@@ -2044,13 +2016,12 @@ void test_multi_plane_edges() {
                     in.target_pages = target;
                     in.has_spill_moe = true;
                     in.spill_lent_bytes = k_previous_loan;
-                    in.grow_headroom_bytes = k_headroom_bytes;
 
                     const int grow_to = std::clamp(target, in.current_mapped_pages, in.max_pages);
                     const auto after = mapped(static_cast<std::size_t>(grow_to));
                     const std::size_t delta = after[0] + after[1] - before[0] - before[1];
-                    const std::size_t need = delta + k_headroom_bytes;
-                    for (std::size_t avail : {need - 1, need, need + 1}) {
+                    const std::size_t need = delta;
+                    for (std::size_t avail : {need ? need - 1 : 0, need, need + 1}) {
                         for (std::size_t cached : {std::size_t{0}, avail / 2, avail}) {
                             in.reservoir_cached_bytes = cached;
                             in.usable_vram_above_floor_bytes = avail - cached;
@@ -2166,7 +2137,6 @@ void test_elastic_vmm_host_15k_fuzz() {
         gin.max_pages = max_pages;
         gin.target_pages = grow_target;
         gin.usable_vram_above_floor_bytes = (trial % 3 == 0) ? 0 : (std::size_t{16} << 20);
-        gin.grow_headroom_bytes = std::size_t{4} << 20;
         gin.moe_live_slots = live_slots;
         gin.moe_floor_slots = floor_slots;
         gin.moe_max_slots = max_slots;

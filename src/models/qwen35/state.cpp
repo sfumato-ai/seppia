@@ -262,7 +262,6 @@ FinalizeReserveInput Qwen35Runtime::build_finalize_reserve_input() const noexcep
     in.kv_fmt = state_->kv_fmt;
     in.max_ctx_tokens = std::max(state_->max_ctx, cfg_.max_ctx_tokens);
     in.prefill_chunk_tokens = cfg_.profile.prefill_chunk_tokens;
-    in.kv_initial_mapped_pages = cfg_.memory_plan.kv_initial_mapped_pages;
     in.est_free_bytes = !cfg_.memory_plan.cards.empty()
                             ? cfg_.memory_plan.cards[0].estimated_free_vram_bytes
                             : (cfg_.facts.vram_bytes / 4u);
@@ -273,7 +272,6 @@ FinalizeReserveInput Qwen35Runtime::build_finalize_reserve_input() const noexcep
     in.pruned_unembed_bytes = pruned_unembed_reserve_bytes();
     in.batch_pool_initialized = state_->batch_pool_initialized;
     in.enable_spec = cfg_.enable_spec;
-    in.kv_grow = cfg_.kv_grow;
     in.use_cuda_graphs = graphs_enabled_;
     if (!in.batch_pool_initialized) {
         in.slot_state_bytes = measure_slot_state_bytes();
@@ -936,7 +934,6 @@ model::ElasticVmmResult run_qwen35_elastic_kv(State& state, Weights& weights,
         .stream = stream,
         .aux_sync_stream = nullptr,
         .vram_floor_bytes = cfg.vram_floor_bytes,
-        .grow_headroom_bytes = gpu::k_kv_grow_headroom_bytes,
         .init_mapped_pages = state.init_mapped_kv_pages,
         .max_pages = state.max_kv_pages,
         .current_mapped_pages = state.mapped_kv_pages,

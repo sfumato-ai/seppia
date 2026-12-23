@@ -177,7 +177,7 @@ void exercise_hot_stack_paths() {
         fp.graph_overhead_bytes = std::size_t{128} << 20;
         fp.default_kv_format = kv::Format::fp8;
         fp.kv_by_format[static_cast<std::size_t>(kv::Format::fp8)] = {
-            .page_tokens = 16, .bytes_per_page = std::size_t{160} << 10, .fixed_bytes = 0};
+            16, std::size_t{160} << 10, 0};
         fp.moe_layers.reserve(static_cast<std::size_t>(cfg.num_layers));
         for (int l = 0; l < cfg.num_layers; ++l) {
             fp.moe_layers.push_back(gpu::LayerExpertFootprint{

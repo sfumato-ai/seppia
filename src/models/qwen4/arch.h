@@ -334,7 +334,6 @@ struct FinalizeReserveInput {
     bool batch_pool_initialized = false;
     bool has_ple = false;
     bool enable_spec = false;
-    bool kv_grow = true;
 };
 
 std::size_t estimate_slot_state_bytes(const ModelConfig& cfg, kv::Format kv_fmt, bool has_ple,
