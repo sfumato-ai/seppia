@@ -34,10 +34,7 @@ bool is_current_source(const tier::Store& store, const tier::Meta& source) {
         source.resident != tier::Location::disk) return false;
     return current->id == source.id && current->resident == source.resident &&
            current->payload_bytes == source.payload_bytes &&
-           tier::is_superseded_by(current->entry, source.entry) &&
-           current->entry.runtime_metadata == source.entry.runtime_metadata &&
-           current->entry.drafter_context == source.entry.drafter_context &&
-           current->entry.warmed_prefix == source.entry.warmed_prefix;
+           tier::same_entry(current->entry, source.entry);
 }
 
 struct CheckpointSave {

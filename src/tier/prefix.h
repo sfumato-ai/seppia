@@ -18,6 +18,11 @@ inline bool is_superseded_by(const Entry& existing, const Entry& incoming) noexc
     return std::equal(existing.tokens.begin(), existing.tokens.end(), incoming.tokens.begin());
 }
 
+inline bool same_entry(const Entry& a, const Entry& b) noexcept {
+    return is_superseded_by(a, b) && a.runtime_metadata == b.runtime_metadata &&
+           a.drafter_context == b.drafter_context && a.warmed_prefix == b.warmed_prefix;
+}
+
 inline bool image_digests_match_prefix(std::span<const ImageDigest> stored,
                                        std::span<const ImageDigest> query,
                                        int64_t prefix_tokens) noexcept {

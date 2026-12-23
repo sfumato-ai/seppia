@@ -1101,6 +1101,56 @@ void test_wave_r2_multi_fingerprint_dir_budget_and_multiprocess_reinspect() {
     }
 }
 
+void test_chunked_restore_replaced_source() {
+    constexpr std::size_t k_bytes = (std::size_t{16} << 20) + 1;
+    const auto old_bytes = make_blob(k_bytes, 17);
+    const auto new_bytes = make_blob(k_bytes, 23);
+    for (const bool is_external : {false, true}) {
+        for (const auto& [after_chunk, metadata_only] :
+             {std::pair{1, false}, {2, false}, {1, true}, {2, true}}) {
+            test::TempDir tmp("disk_source_epoch");
+            auto reader = disk::open(tmp.path(), 2 * k_bytes, make_fp());
+            auto entry = make_entry({11, 12, 13}, {21});
+            entry.runtime_metadata = {4};
+            const auto& expected = metadata_only ? old_bytes : new_bytes;
+            const auto prior = disk::put(*reader, entry, old_bytes).value();
+            auto writer = is_external ? disk::open(tmp.path(), 2 * k_bytes, make_fp()) : nullptr;
+            auto& target = writer ? *writer : *reader;
+            uint64_t replacement = 0;
+            int chunks = 0;
+            const bool restored = reader->restore_chunked(
+                prior, k_bytes,
+                [&](std::size_t, std::size_t, const std::byte*, bool, Stream) {
+                    if (++chunks == after_chunk) {
+                        if (metadata_only) entry.runtime_metadata = {5};
+                        replacement = disk::put(target, entry, expected).value();
+                    }
+                    return true;
+                },
+                Stream{});
+            SEPPIA_TEST_CHECK(chunks >= after_chunk);
+            SEPPIA_TEST_CHECK(!restored);
+            SEPPIA_TEST_CHECK(target.meta(replacement)->entry.runtime_metadata ==
+                               entry.runtime_metadata);
+            std::vector<std::byte> bytes(k_bytes);
+            SEPPIA_TEST_CHECK(disk::get(target, replacement, bytes));
+            SEPPIA_TEST_CHECK(bytes == expected);
+            const auto hit = reader->find_prefix(entry.tokens, 1);
+            SEPPIA_TEST_CHECK(hit.has_value());
+            SEPPIA_TEST_CHECK(reader->meta(hit->id)->entry.runtime_metadata == entry.runtime_metadata);
+            std::fill(bytes.begin(), bytes.end(), std::byte{0});
+            SEPPIA_TEST_CHECK(reader->restore_chunked(
+                hit->id, k_bytes,
+                [&](std::size_t off, std::size_t len, const std::byte* ptr, bool, Stream) {
+                    std::memcpy(bytes.data() + off, ptr, len);
+                    return true;
+                },
+                Stream{}));
+            SEPPIA_TEST_CHECK(bytes == expected);
+        }
+    }
+}
+
 void test_wave_r4_chunked_restore_cancel_and_eof_checksum_rollback() {
     test::TempDir tmp("disk_chunked_restore_r4");
     const auto fp = make_fp(0x44440004ULL);
@@ -1179,6 +1229,14 @@ void test_wave_r4_chunked_restore_cancel_and_eof_checksum_rollback() {
         }
     }
     SEPPIA_TEST_CHECK(!kv_path.empty());
+    const auto hidden = tmp.child("away");
+    const auto saved = store->meta(*id);
+    std::filesystem::rename(kv_path, hidden);
+    const auto accept = [](std::size_t, std::size_t, const std::byte*, bool, Stream) { return true; };
+    SEPPIA_TEST_CHECK(!store->restore_chunked(*id, k_blob_bytes, accept, Stream{}));
+    SEPPIA_TEST_CHECK(store->meta(*id) == saved);
+    std::filesystem::rename(hidden, kv_path);
+    SEPPIA_TEST_CHECK(store->restore_chunked(*id, k_blob_bytes, accept, Stream{}));
     {
         std::fstream f(kv_path, std::ios::in | std::ios::out | std::ios::binary);
         SEPPIA_TEST_CHECK(f.good());
@@ -1196,6 +1254,8 @@ void test_wave_r4_chunked_restore_cancel_and_eof_checksum_rollback() {
         [](std::size_t, std::size_t, const std::byte*, bool, Stream) -> bool { return true; },
         Stream{}, CancelToken{});
     SEPPIA_TEST_CHECK(!ok_corrupt);
+    SEPPIA_TEST_CHECK(!store->meta(*id));
+    SEPPIA_TEST_EQ(count_kv_files(tmp.path()), std::size_t{0});
 }
 
 void test_issue544_stale_namespace_startup_sweep_and_user_file_safety() {
@@ -1338,6 +1398,7 @@ int main() {
         test_seam4_enospc_atomic_direct_and_buffered_and_tsan();
         test_layout_v5_rejects_stale_v4_and_preserves_shallow_prefix();
         test_wave_r2_multi_fingerprint_dir_budget_and_multiprocess_reinspect();
+        test_chunked_restore_replaced_source();
         test_wave_r4_chunked_restore_cancel_and_eof_checksum_rollback();
         test_issue544_stale_namespace_startup_sweep_and_user_file_safety();
     });
