@@ -23,9 +23,12 @@ std::vector<KvPlaneSpec> snapshot_kv_specs(std::span<const KvVmmPlane> planes) {
     for (const KvVmmPlane& p : planes) {
         specs.push_back(KvPlaneSpec{
             .mapped_bytes = p.heap ? p.heap->mapped_bytes() : 0,
-            .page_stride_bytes = p.page_stride_bytes,
+            .page_stride_bytes = p.heap ? p.page_stride_bytes : 0,
             .granularity_bytes = p.heap ? p.heap->granularity_bytes() : 0,
             .is_fallback = (p.heap == nullptr) || p.heap->is_fallback(),
+            .used_bytes = p.heap ? p.heap->used_bytes() : 0,
+            .chunks = p.heap ? p.heap->chunk_sizes() : std::span<const std::size_t>{},
+            .reserved_bytes = p.heap ? p.heap->reserved_bytes() : 0,
         });
     }
     return specs;
@@ -60,6 +63,16 @@ bool MoeCacheBank::set_slots(int target_slots, Stream stream, cuda::VmmReservoir
     target_slots = std::clamp(target_slots, floor_slots, max_slots);
     if (target_slots == live_slots) return false;
 
+    struct Resize {
+        std::size_t previous_bytes;
+        std::size_t target_bytes;
+    };
+    std::vector<Resize> sizes;
+    sizes.reserve(planes.size());
+    for (const auto& mp : planes) {
+        sizes.push_back({mp.heap.mapped_bytes(), moe_plane_target_bytes(mp.spec(), target_slots)});
+    }
+
     auto any_active = [&]() noexcept {
         for (const kernels::moe::cache::Table* t : tables) {
             if (t != nullptr && t->active()) return true;
@@ -77,9 +90,8 @@ bool MoeCacheBank::set_slots(int target_slots, Stream stream, cuda::VmmReservoir
         }
         cuda::sync_setup(stream);
         if (aux_sync_stream != nullptr) cuda::sync_setup(aux_sync_stream);
-        for (MoeCachePlane& mp : planes) {
-            const std::size_t keep_bytes = moe_plane_target_bytes(mp.spec(), target_slots);
-            (void)cuda::vmm_shrink_elastic(mp.heap, keep_bytes, nullptr, reservoir);
+        for (std::size_t i = 0; i < planes.size(); ++i) {
+            (void)cuda::vmm_shrink_elastic(planes[i].heap, sizes[i].target_bytes, nullptr, reservoir);
         }
         live_slots = target_slots;
     } else {
@@ -87,15 +99,13 @@ bool MoeCacheBank::set_slots(int target_slots, Stream stream, cuda::VmmReservoir
         try {
             for (; grown < planes.size(); ++grown) {
                 MoeCachePlane& mp = planes[grown];
-                const std::size_t target_bytes = moe_plane_target_bytes(mp.spec(), target_slots);
-                cuda::vmm_grow_elastic(mp.heap, target_bytes, reservoir, mp.chunk_bytes);
+                cuda::vmm_grow_elastic(mp.heap, sizes[grown].target_bytes, reservoir, mp.chunk_bytes);
             }
         } catch (...) {
             (void)cudaGetLastError();
             for (std::size_t i = 0; i <= grown && i < planes.size(); ++i) {
                 MoeCachePlane& mp = planes[i];
-                const std::size_t prev_bytes = moe_plane_target_bytes(mp.spec(), live_slots);
-                (void)cuda::vmm_shrink_elastic(mp.heap, prev_bytes, nullptr, reservoir);
+                (void)cuda::vmm_shrink_elastic(mp.heap, sizes[i].previous_bytes, nullptr, reservoir);
             }
             return false;
         }
@@ -147,11 +157,6 @@ ElasticVmmResult ElasticVmmController::grow(const ElasticVmmContext& ctx, int ta
     }
     const int target = step.clamped_target_pages;
 
-    std::vector<std::size_t> prev_mapped(ctx.kv_planes.size(), 0);
-    for (std::size_t i = 0; i < ctx.kv_planes.size(); ++i) {
-        prev_mapped[i] = kv_specs[i].mapped_bytes;
-    }
-
     bool graphs_invalidated = false;
     if (!ctx.is_initial_map && step.kv_delta_bytes > 0) {
         if (ctx.spill_moe != nullptr && step.next_spill_lent_bytes > prev_spill_lent) {
@@ -173,9 +178,9 @@ ElasticVmmResult ElasticVmmController::grow(const ElasticVmmContext& ctx, int ta
     }
 
     try {
-        for (const KvVmmPlane& p : ctx.kv_planes) {
-            const std::size_t target_b = static_cast<std::size_t>(target) * p.page_stride_bytes;
-            grow_and_zero_plane(p, target_b, ctx.stream, ctx.reservoir);
+        for (std::size_t i = 0; i < ctx.kv_planes.size(); ++i) {
+            grow_and_zero_plane(ctx.kv_planes[i], kv_plane_target_bytes(kv_specs[i], target),
+                                ctx.stream, ctx.reservoir);
         }
     } catch (...) {
         (void)cudaGetLastError();
@@ -184,8 +189,9 @@ ElasticVmmResult ElasticVmmController::grow(const ElasticVmmContext& ctx, int ta
         for (std::size_t i = 0; i < ctx.kv_planes.size(); ++i) {
             const KvVmmPlane& p = ctx.kv_planes[i];
             if (p.heap == nullptr || p.heap->is_fallback()) continue;
-            if (p.heap->mapped_bytes() > prev_mapped[i]) {
-                (void)cuda::vmm_shrink_elastic(*p.heap, prev_mapped[i], nullptr, ctx.reservoir);
+            if (p.heap->mapped_bytes() > kv_specs[i].mapped_bytes) {
+                (void)cuda::vmm_shrink_elastic(*p.heap, kv_specs[i].mapped_bytes, nullptr,
+                                               ctx.reservoir);
             }
         }
         try {
@@ -268,10 +274,10 @@ ElasticVmmResult ElasticVmmController::shrink(const ElasticVmmContext& ctx, int 
     if (ctx.aux_sync_stream != nullptr) cuda::sync_setup(ctx.aux_sync_stream);
 
     cuda::VmmReservoir* const res = pre_step.keep_reservoir_for_moe ? ctx.reservoir : nullptr;
-    for (const KvVmmPlane& p : ctx.kv_planes) {
-        if (p.heap == nullptr || p.heap->is_fallback()) continue;
-        const std::size_t keep_b = static_cast<std::size_t>(target) * p.page_stride_bytes;
-        (void)cuda::vmm_shrink_elastic(*p.heap, keep_b, nullptr, res);
+    for (std::size_t i = 0; i < ctx.kv_planes.size(); ++i) {
+        if (kv_specs[i].is_fallback) continue;
+        const std::size_t keep_bytes = kv_plane_target_bytes(kv_specs[i], target);
+        (void)cuda::vmm_shrink_elastic(*ctx.kv_planes[i].heap, keep_bytes, nullptr, res);
     }
 
     if (ctx.spill_moe != nullptr && ctx.spill_moe->lent_bytes() > 0) {

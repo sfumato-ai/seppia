@@ -1,39 +1,109 @@
 #include "models/common/elastic_vmm_host.h"
 
+#include "core/math.h"
 #include "seppia/vram.h"
 
 #include <algorithm>
 #include <cstddef>
+#include <limits>
+#include <numeric>
+#include <stdexcept>
 
 namespace seppia::model {
 namespace {
 
-std::size_t kv_plane_grow_delta(const KvPlaneSpec& plane, int target_pages) noexcept {
-    if (plane.is_fallback || target_pages <= 0 || plane.page_stride_bytes == 0) return 0;
-    const std::size_t target_bytes =
-        vram::mul_div_floor(static_cast<std::size_t>(target_pages), plane.page_stride_bytes, 1);
-    if (target_bytes <= plane.mapped_bytes) return 0;
-    const std::size_t aligned = plane.granularity_bytes > 0
-                                    ? math::align_up(target_bytes, plane.granularity_bytes)
-                                    : target_bytes;
-    return aligned > plane.mapped_bytes ? (aligned - plane.mapped_bytes) : 0;
+std::size_t add_bytes(std::size_t a, std::size_t b) {
+    if (b > std::numeric_limits<std::size_t>::max() - a) {
+        throw std::overflow_error("VMM: byte total overflow");
+    }
+    return a + b;
 }
 
-std::size_t kv_plane_shrink_release(const KvPlaneSpec& plane, int target_pages) noexcept {
-    if (plane.is_fallback || target_pages < 0 || plane.page_stride_bytes == 0) return 0;
-    const std::size_t keep_bytes =
-        vram::mul_div_floor(static_cast<std::size_t>(target_pages), plane.page_stride_bytes, 1);
-    const std::size_t aligned = plane.granularity_bytes > 0
-                                    ? math::align_up(keep_bytes, plane.granularity_bytes)
-                                    : keep_bytes;
-    return plane.mapped_bytes > aligned ? (plane.mapped_bytes - aligned) : 0;
+template <class Plane>
+std::size_t mapped_target_bytes(const Plane& plane, std::size_t count, std::size_t stride) {
+    if (stride == 0) return plane.mapped_bytes;
+    if (count > std::numeric_limits<std::size_t>::max() / stride) {
+        throw std::overflow_error("VMM: plane size overflow");
+    }
+    const std::size_t bytes = std::max(count * stride, plane.used_bytes);
+    const std::size_t gran = plane.is_fallback ? 1 : plane.granularity_bytes;
+    if (gran == 0) throw std::invalid_argument("VMM: zero granularity");
+    const std::size_t target = math::align_up(bytes, gran);
+    if (target < bytes) throw std::overflow_error("VMM: alignment overflow");
+    if (target > plane.reserved_bytes) throw std::length_error("VMM: plane exceeds reservation");
+    if (target >= plane.mapped_bytes || plane.chunks.empty()) return target;
+    std::size_t retained = plane.mapped_bytes;
+    for (auto it = plane.chunks.rbegin(); it != plane.chunks.rend(); ++it) {
+        if (*it > retained - target) break;
+        retained -= *it;
+    }
+    return retained;
+}
+
+template <class Predicate>
+int largest_slot_count(int lo, int hi, Predicate fits) {
+    while (lo < hi) {
+        const int mid = std::midpoint(hi, lo);
+        if (fits(mid)) lo = mid;
+        else hi = mid - 1;
+    }
+    return lo;
 }
 
 }  // namespace
 
+std::size_t kv_plane_target_bytes(const KvPlaneSpec& plane, int pages) {
+    if (pages < 0) throw std::invalid_argument("VMM: negative page count");
+    return mapped_target_bytes(plane, static_cast<std::size_t>(pages), plane.page_stride_bytes);
+}
+
+std::size_t moe_plane_target_bytes(const MoePlaneSpec& plane, int slots) {
+    if (plane.is_fallback) return plane.mapped_bytes;
+    if (slots < 0 || plane.fetch_scratch_slots < 0 || plane.max_slots < 0) {
+        throw std::invalid_argument("VMM: negative slot count");
+    }
+    const int capped = plane.max_slots > 0 ? std::min(slots, plane.max_slots) : slots;
+    const auto count = static_cast<std::size_t>(capped) +
+                       static_cast<std::size_t>(plane.fetch_scratch_slots);
+    return mapped_target_bytes(plane, count, plane.stride_bytes);
+}
+
+std::size_t moe_planes_regrow_delta_bytes(std::span<const MoePlaneSpec> planes, int next_slots) {
+    std::size_t sum = 0;
+    for (const auto& p : planes) {
+        sum = add_bytes(sum, vram::sat_sub(moe_plane_target_bytes(p, next_slots), p.mapped_bytes));
+    }
+    return sum;
+}
+
+std::size_t moe_planes_shrink_release_bytes(std::span<const MoePlaneSpec> planes, int next_slots) {
+    std::size_t sum = 0;
+    for (const auto& p : planes) {
+        sum = add_bytes(sum, vram::sat_sub(p.mapped_bytes, moe_plane_target_bytes(p, next_slots)));
+    }
+    return sum;
+}
+
+int plan_moe_regrow_slots(std::span<const MoePlaneSpec> planes, int live_slots, int max_slots,
+                          std::size_t avail_bytes) {
+    const int hi = std::max(0, max_slots);
+    return largest_slot_count(std::clamp(live_slots, 0, hi), hi, [&](int slots) {
+        return moe_planes_regrow_delta_bytes(planes, slots) <= avail_bytes;
+    });
+}
+
+int plan_moe_shrink_slots(std::span<const MoePlaneSpec> planes, int live_slots, int floor_slots,
+                          std::size_t deficit_bytes) {
+    const int hi = std::max(0, live_slots);
+    if (deficit_bytes == 0) return hi;
+    return largest_slot_count(std::clamp(floor_slots, 0, hi), hi - 1, [&](int slots) {
+        return moe_planes_shrink_release_bytes(planes, slots) >= deficit_bytes;
+    });
+}
+
 ElasticStepPlan plan_elastic_grow_step(const ElasticStepInput& in,
                                        std::span<const KvPlaneSpec> kv_planes,
-                                       std::span<const MoePlaneSpec> moe_planes) noexcept {
+                                       std::span<const MoePlaneSpec> moe_planes) {
     ElasticStepPlan out{};
     const int cur_pages = std::max(0, in.current_mapped_pages);
     const int clamped_max = std::max(cur_pages, in.max_pages);
@@ -49,18 +119,19 @@ ElasticStepPlan plan_elastic_grow_step(const ElasticStepInput& in,
 
     std::size_t need_bytes = 0;
     for (const KvPlaneSpec& p : kv_planes) {
-        need_bytes = vram::sat_add(need_bytes, kv_plane_grow_delta(p, target));
+        const std::size_t bytes = kv_plane_target_bytes(p, target);
+        if (!p.is_fallback) need_bytes = add_bytes(need_bytes, vram::sat_sub(bytes, p.mapped_bytes));
     }
     out.kv_delta_bytes = need_bytes;
 
     if (!in.is_initial_map && need_bytes > 0) {
-        const std::size_t want_total = vram::sat_add(need_bytes, in.grow_headroom_bytes);
+        const std::size_t want_total = add_bytes(need_bytes, in.grow_headroom_bytes);
         const std::size_t usable =
             vram::sat_add(in.usable_vram_above_floor_bytes, in.reservoir_cached_bytes);
         if (usable < want_total) {
             const std::size_t deficit = want_total - usable;
             if (in.has_spill_moe) {
-                out.next_spill_lent_bytes = vram::sat_add(in.spill_lent_bytes, deficit);
+                out.next_spill_lent_bytes = add_bytes(in.spill_lent_bytes, deficit);
             }
             if (!moe_planes.empty() && in.moe_live_slots > in.moe_floor_slots) {
                 out.next_moe_slots = plan_moe_shrink_slots(moe_planes, in.moe_live_slots,
@@ -73,10 +144,10 @@ ElasticStepPlan plan_elastic_grow_step(const ElasticStepInput& in,
 
 ElasticStepPlan plan_elastic_shrink_step(const ElasticStepInput& in,
                                          std::span<const KvPlaneSpec> kv_planes,
-                                         std::span<const MoePlaneSpec> moe_planes) noexcept {
+                                         std::span<const MoePlaneSpec> moe_planes) {
     ElasticStepPlan out{};
     const int cur_pages = std::max(0, in.current_mapped_pages);
-    const int min_pages = std::clamp(std::max(1, in.init_mapped_pages), 1, std::max(1, cur_pages));
+    const int min_pages = std::min(cur_pages, std::max(1, in.init_mapped_pages));
     const int target = std::clamp(in.target_pages, min_pages, cur_pages);
     out.clamped_target_pages = target;
     out.next_spill_lent_bytes = in.spill_lent_bytes;
@@ -93,7 +164,9 @@ ElasticStepPlan plan_elastic_shrink_step(const ElasticStepInput& in,
 
     std::size_t released_bytes = 0;
     for (const KvPlaneSpec& p : kv_planes) {
-        released_bytes = vram::sat_add(released_bytes, kv_plane_shrink_release(p, target));
+        if (p.is_fallback) continue;
+        const std::size_t keep = kv_plane_target_bytes(p, target);
+        released_bytes = add_bytes(released_bytes, vram::sat_sub(p.mapped_bytes, keep));
     }
     out.kv_delta_bytes = released_bytes;
 

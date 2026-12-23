@@ -35,9 +35,13 @@ struct MoeCachePlane {
         return MoePlaneSpec{
             .mapped_bytes = heap.mapped_bytes(),
             .stride_bytes = stride_bytes,
-            .granularity_bytes = std::max(heap.granularity_bytes(), chunk_bytes),
+            .granularity_bytes = heap.granularity_bytes(),
             .fetch_scratch_slots = fetch_scratch_slots,
             .max_slots = max_slots,
+            .is_fallback = heap.is_fallback(),
+            .used_bytes = heap.used_bytes(),
+            .chunks = heap.chunk_sizes(),
+            .reserved_bytes = heap.reserved_bytes(),
         };
     }
 };

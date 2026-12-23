@@ -4,6 +4,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <span>
 #include <utility>
 #include <vector>
 
@@ -65,6 +66,7 @@ class Heap {
     void* base() const noexcept { return reinterpret_cast<void*>(base_); }
     std::size_t reserved_bytes() const noexcept { return reserved_bytes_; }
     std::size_t mapped_bytes() const noexcept { return mapped_bytes_; }
+    std::span<const std::size_t> chunk_sizes() const noexcept { return chunk_bytes_; }
     std::size_t used_bytes() const noexcept { return used_bytes_; }
     std::size_t granularity_bytes() const noexcept { return granularity_bytes_; }
     int device() const noexcept { return device_; }
