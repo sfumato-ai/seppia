@@ -6,6 +6,7 @@ from __future__ import annotations
 import contextlib
 import copy
 import json
+import math
 import os
 import struct
 import sys
@@ -49,6 +50,8 @@ SAMPLE_BASELINE = {
         "B1_tight_20g_qwen4": {
             "model_id": "qwen4_iq4xs",
             "vram_budget_gb": 20,
+            "kv_format": "int8",
+            "prefill_tok_s": 14200.0,
             "moe_resident_slots": 218,
             "moe_total_experts": 256,
             "moe_slot_floor": 200,
@@ -144,6 +147,124 @@ class ReleaseGateGpuTests(unittest.TestCase):
         for cid, m in current.items():
             self.assertEqual(gate.evaluate_case_floors(cid, m), [])
         self.assertEqual(gate.compare_against_baseline(current, SAMPLE_BASELINE), [])
+
+    def test_locked_3090_regression_and_exact_floors(self) -> None:
+        cid = "A1_kv_8bit_reuse"
+        row = dict(SAMPLE_BASELINE["cases"][cid], model_id="cyber_q4_k_m", kv_format="seal3",
+                   verify_rounds_s=119.0, fitted_ctx_tokens=501056, accept_rate=2.70)
+        baseline = dict(SAMPLE_BASELINE, cases={cid: row})
+        slower = dict(row, verify_rounds_s=80.0, fitted_ctx_tokens=411856, accept_rate=3.33)
+        failures = gate.compare_against_baseline({cid: slower}, baseline)
+        self.assertEqual(len(failures), 2)
+        table = gate.format_baseline_comparison_table({cid: slower}, baseline)
+        self.assertEqual(table.count("FAIL"), 2)
+        for key in ("prefill_tok_s", "decode_tok_s", "verify_rounds_s", "fitted_ctx_tokens"):
+            limit = row[key] if key == "fitted_ctx_tokens" else row[key] * 0.95
+            below = limit - 1 if isinstance(limit, int) else math.nextafter(limit, 0)
+            for value in (below, limit, limit + 1):
+                with self.subTest(key=key, value=value):
+                    result = gate.compare_against_baseline({cid: dict(row, **{key: value})}, baseline)
+                    self.assertEqual(bool(result), value < limit, result)
+            missing = row.copy()
+            del missing[key]
+            self.assertIn(key, str(gate.compare_against_baseline({cid: missing}, baseline)))
+
+    def test_ratchet_rejects_invalid_numbers_on_both_sides(self) -> None:
+        cid = "A1_kv_8bit_reuse"
+        row = dict(SAMPLE_BASELINE["cases"][cid], verify_rounds_s=100, fitted_ctx_tokens=512,
+                   truetok_core_score=0.90)
+        invalid = (True, False, None, "99", [], {}, float("inf"), float("-inf"), float("nan"),
+                   -1, 10**400)
+        for key in ("prefill_tok_s", "decode_tok_s", "verify_rounds_s", "fitted_ctx_tokens",
+                    "accept_rate", "reused_pct", "truetok_core_score"):
+            for value in invalid:
+                with self.subTest(key=key, value=value):
+                    bad = dict(row, **{key: value})
+                    self.assertIn(key, str(gate.evaluate_case_floors(cid, bad)))
+                    for old, new in ((bad, row), (row, bad)):
+                        failures = gate.compare_against_baseline({cid: new}, dict(SAMPLE_BASELINE, cases={cid: old}))
+                        self.assertIn(key, str(failures))
+        for key in ("prefill_tok_s", "decode_tok_s", "verify_rounds_s", "fitted_ctx_tokens"):
+            self.assertIn(key, str(gate.evaluate_case_floors(cid, dict(row, **{key: 0}))))
+        self.assertTrue(gate.evaluate_case_floors(cid, dict(row, fitted_ctx_tokens=1.5)))
+
+    def test_malformed_baseline_and_wrong_workload(self) -> None:
+        cid = "A1_kv_8bit_reuse"
+        row = dict(SAMPLE_BASELINE["cases"][cid], drafter_kind="dflash2", expert_backing="pinned_ram")
+        baseline = dict(SAMPLE_BASELINE, cases={cid: row})
+        for key, value in (("model_id", "other"), ("kv_format", "seal3"), ("drafter_kind", "none"),
+                           ("expert_backing", "file_mmap")):
+            for new in (dict(row, **{key: value}), {k: v for k, v in row.items() if k != key}):
+                self.assertIn(key, str(gate.compare_against_baseline({cid: new}, baseline)))
+        for key, value in (("schema_version", "1"), ("schema_version", True),
+                           ("ratchet_policy", []), ("ratchet_policy", {"min_decode_ratio": 0}),
+                           ("ratchet_policy", {"min_verify_ratio": float("nan")}),
+                           ("cases", {}), ("cases", {cid: None}), ("cases", {cid: {}}),
+                           ("cases", {cid: dict(row, status="ERROR")})):
+            bad = dict(baseline, **{key: value})
+            self.assertTrue(gate.compare_against_baseline({cid: row}, bad), bad)
+        for status in ("PLANNED", "SKIPPED", "ERROR"):
+            self.assertTrue(gate.compare_against_baseline({cid: dict(row, status=status)}, baseline))
+        self.assertEqual(gate.compare_against_baseline({cid: dict(row, verify_rounds_s=120.0)},
+                                                       baseline), [])
+
+    def test_paired_request_telemetry_and_stale_stats(self) -> None:
+        turn = gate.parse_perf_lines(SAMPLE_STDERR)["records"][-1]
+        stats = {"kv": {"format": "int8", "max_tokens": 8192}, "drafter": {"kind": "dflash2"},
+                 "last_request": {"generated_tokens": 64, "decode_s": 0.3752, "spec_rounds": 15}}
+        metrics = gate._decode_measurements(stats, turn, "int8")
+        self.assertEqual(metrics["decode_tok_s"], round(63 / 0.3752, 2))
+        self.assertEqual(metrics["verify_rounds_s"], 15 / 0.3752)
+        self.assertEqual(metrics["fitted_ctx_tokens"], 8192)
+        self.assertEqual(metrics["spec_rounds"], 15)
+        self.assertEqual(metrics["decode_s"], 0.3752)
+        self.assertEqual(gate.evaluate_case_floors("paired", metrics), [])
+        for key, val in (("decode_s", 0), ("decode_s", 0.38), ("decode_s", float("nan")),
+                         ("spec_rounds", -1), ("spec_rounds", True), ("spec_rounds", 0),
+                         ("generated_tokens", 63), ("generated_tokens", 1)):
+            with self.subTest(key=key, val=val), self.assertRaises(ValueError):
+                bad = dict(stats, last_request=dict(stats["last_request"], **{key: val}))
+                gate._decode_measurements(bad, turn)
+        with self.assertRaises(ValueError):
+            gate._decode_measurements(stats, turn, "seal3")
+        with self.assertRaises(ValueError):
+            gate._decode_measurements(stats, dict(turn, kv_format="seal3"))
+        with self.assertRaises(KeyError):
+            gate._decode_measurements({"kv": stats["kv"]}, turn)
+        for key in ("spec_rounds", "decode_s", "verify_rounds_s"):
+            bad = dict(metrics, **{key: metrics[key] * 2})
+            self.assertIn("verify_rounds_s", str(gate.evaluate_case_floors("paired", bad)))
+        for key in ("generated_tokens", "decode_tok_s"):
+            bad = dict(metrics, **{key: metrics[key] * 2})
+            self.assertIn("decode_tok_s", str(gate.evaluate_case_floors("paired", bad)))
+        ar = dict(stats, last_request=dict(stats["last_request"], spec_rounds=0))
+        self.assertNotIn("verify_rounds_s", gate._decode_measurements(ar, dict(turn, accept_rate=0)))
+        rec = gate.parse_perf_lines("[seppia:perf] generated=1 decode=0.100s")["records"][0]
+        self.assertEqual(rec["decode_tok_s"], 0)
+        self.assertEqual(gate.parse_engine_telemetry("backing=file_mmap")["expert_backing"], "file_mmap")
+
+    def test_merged_subcase_regressions_cannot_hide_behind_minimum(self) -> None:
+        cid = "A4_kv_seal4_seal42"
+        first = dict(SAMPLE_BASELINE["cases"]["A1_kv_8bit_reuse"], kv_format="seal4",
+                     decode_tok_s=100.0)
+        second = dict(first, kv_format="seal42", decode_tok_s=200.0)
+        pair = gate._merge_two_turn_pair("qwen4_iq4xs", "seal4+seal42", "seal4", first, "seal42", second)
+        baseline = dict(SAMPLE_BASELINE, cases={cid: pair})
+        self.assertEqual(gate.compare_against_baseline({cid: pair}, baseline), [])
+        for changed in (170.0, float("nan")):
+            bad = copy.deepcopy(pair)
+            bad["sub_cases"]["seal42"]["decode_tok_s"] = changed
+            self.assertIn("seal42", str(gate.compare_against_baseline({cid: bad}, baseline)))
+        self.assertTrue(gate.compare_against_baseline({cid: dict(pair, sub_cases={})}, baseline))
+
+    def test_cuda_metadata_from_actual_binary_build(self) -> None:
+        with tempfile.TemporaryDirectory() as td, mock.patch.object(gate, "collect_hardware_metadata", return_value={}):
+            binary = Path(td) / "seppia"
+            info = Path(td) / "CMakeFiles/4.2/CMakeCUDACompiler.cmake"
+            info.parent.mkdir(parents=True)
+            info.write_text('set(CMAKE_CUDA_COMPILER_VERSION "13.4.92")')
+            with mock.patch.object(gate.platform, "release", return_value="6.6.1-microsoft-standard-WSL2"):
+                self.assertEqual(gate._build_hardware(binary), {"os": "WSL", "cuda_toolkit": "13.4"})
 
     def test_every_single_violation_fails_closed(self) -> None:
         def clone() -> dict[str, dict]:
@@ -998,7 +1119,8 @@ class ReleaseGateGpuTests(unittest.TestCase):
             },
         }
         stats_ok = {
-            "kv": {"format": "fp8", "mapped_pages": 64, "reserved_pages": 4096},
+            "kv": {"format": "fp8", "mapped_pages": 64, "reserved_pages": 4096, "max_tokens": 65536},
+            "last_request": {"generated_tokens": 64, "spec_rounds": 15, "decode_s": 0.3752},
             "batch": {"current": 0, "max": 4},
             "drafter": {
                 "kind": "dflash2",
@@ -1120,7 +1242,7 @@ class ReleaseGateGpuTests(unittest.TestCase):
         def fake_z1_server(_bin: Path, _model: Path, extra: list[str], _port: int, **_kw):
             seen_serve_args.extend(extra)
             with tempfile.NamedTemporaryFile("w", suffix=".log", delete=False) as tf:
-                tf.write(SAMPLE_STDERR)
+                tf.write(SAMPLE_STDERR.replace("kv_format=int8", "kv_format=fp8"))
                 p = Path(tf.name)
             try:
                 yield "http://127.0.0.1:19998", p
@@ -1147,6 +1269,8 @@ class ReleaseGateGpuTests(unittest.TestCase):
             )
         self.assertEqual(seen_serve_args, [])
         self.assertTrue(z1_res["zero_tuning_flags_ok"])
+        self.assertEqual(z1_res["verify_rounds_s"], 15 / 0.3752)
+        self.assertEqual(z1_res["fitted_ctx_tokens"], 65536)
         self.assertEqual(z1_res["plan_stats_parity_errors"], [])
         self.assertEqual(gate.evaluate_case_floors("Z1_zero_flag_defaults", z1_res), [])
 
@@ -1536,6 +1660,13 @@ class ReleaseGateGpuTests(unittest.TestCase):
                     ]
                 )
                 self.assertEqual(rc_missing, 2)
+
+                rc_wrong_gpu = gate.main([
+                    "--bin", str(fake_bin), "--manifest", str(manifest_path),
+                    "--tier", "quick", "--cases", "A1_kv_8bit_reuse",
+                    "--compare-baseline", str(other_gpu),
+                ])
+                self.assertEqual(rc_wrong_gpu, 2)
 
                 rc_boot = gate.main(
                     [

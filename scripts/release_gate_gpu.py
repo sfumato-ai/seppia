@@ -22,6 +22,7 @@ import glob
 import json
 import math
 import os
+import platform
 import re
 import shlex
 import shutil
@@ -41,6 +42,8 @@ SCHEMA_VERSION = 1
 DEFAULT_RATCHET_POLICY: dict[str, float] = {
     "min_prefill_ratio": 0.95,
     "min_decode_ratio": 0.95,
+    "min_verify_ratio": 0.95,
+    "min_ctx_ratio": 1.0,
     "min_accept_delta": -0.15,
     "min_reuse_pct": 95.0,
     "max_dflash2_ws_mib": 64.0,
@@ -303,8 +306,8 @@ def parse_perf_lines(stderr_text: str) -> dict[str, Any]:
         accept = _strip_suffix_float(fields.get("accept", ""), "/rnd")
         prefill_tok_s = round(prefilled / prefill_s, 2) if prefill_s > 0.0 and prefilled > 0 else 0.0
         decode_tok_s = (
-            round(max(1, generated - 1) / decode_s, 2)
-            if decode_s > 0.0 and generated > 0
+            round((generated - 1) / decode_s, 2)
+            if decode_s > 0.0 and generated > 1
             else 0.0
         )
         rec: dict[str, Any] = {
@@ -350,6 +353,9 @@ def parse_engine_telemetry(stderr_text: str) -> dict[str, Any]:
         res_s, tot_s = moe_matches[0]
         out["moe_resident_slots"] = int(res_s)
         out["moe_total_experts"] = int(tot_s)
+    backing = re.search(r"\bbacking=(file_mmap|pinned_ram)\b", stderr_text)
+    if backing:
+        out["expert_backing"] = backing.group(1)
     ws_matches = DFLASH2_WS_RE.findall(stderr_text)
     if ws_matches:
         d_ws, c_ws, sc_ws, hp_ws = ws_matches[-1]
@@ -1198,6 +1204,64 @@ def _check_graph_gate(name: str, val: Any, failures: list[str], case_id: str, re
         failures.append(f"{case_id}: {name}={s!r} dropped partially out of fast path")
 
 
+RATIO_METRICS = (
+    ("prefill_tok_s", "prefill (tok/s)", "min_prefill_ratio"),
+    ("decode_tok_s", "decode (tok/s)", "min_decode_ratio"),
+    ("verify_rounds_s", "verify (rounds/s)", "min_verify_ratio"),
+    ("fitted_ctx_tokens", "fitted context (tokens)", "min_ctx_ratio"),
+)
+WORKLOAD_KEYS = (
+    "model_id", "kv_format", "drafter_kind", "drafter_format", "expert_backing",
+    "requested_slots", "vram_budget_gb", "model_sha256", "drafter_sha256", "prompt_sha256",
+)
+PERFORMANCE_CASES = frozenset({
+    "A1_kv_8bit_reuse", "A2_kv_fp8_reuse", "A3_kv_seal2_1m", "A4_kv_seal4_seal42",
+    "A5_kv_k8v4_tq4", "B1_tight_20g_qwen4", "B2_tight_12g_qwen4",
+    "B3_tight_12g_mistral5", "L1_long_ctx_kv_grow", "Z1_zero_flag_defaults",
+    "V1_vision_serve_matrix",
+})
+
+
+def _measurement_errors(cid: str, row: dict[str, Any], *, require_rates: bool) -> list[str]:
+    errors: list[str] = []
+    if not isinstance(row, dict) or not row or row.get("status", "RUN") != "RUN":
+        return [f"{cid}: expected a measured case"]
+    if require_rates:
+        for key in ("model_id", "kv_format", "prefill_tok_s", "decode_tok_s"):
+            if key not in row:
+                errors.append(f"{cid}: missing {key}")
+    for key in WORKLOAD_KEYS:
+        if key in row and key not in ("requested_slots", "vram_budget_gb"):
+            if not isinstance(row[key], str) or not row[key].strip():
+                errors.append(f"{cid}: invalid {key}")
+    for key, _, _ in RATIO_METRICS:
+        if key in row and (_finite_num(row[key]) or 0) <= 0:
+            errors.append(f"{cid}: expected finite positive {key}")
+    for key in ("generated_tokens", "fitted_ctx_tokens", "requested_slots", "vram_budget_gb",
+                "actual_slots", "moe_slot_floor", "moe_resident_slots", "spec_rounds"):
+        if key in row and (type(row[key]) is not int or not 0 <= row[key] <= sys.maxsize):
+            errors.append(f"{cid}: invalid integer {key}")
+    for key in ("accept_rate", "c2_accept_rate", "post_c4_c2_accept_rate", "reused_pct",
+                "min_spill_hit_pct", "truetok_core_score", "decode_s"):
+        if key in row and (_finite_num(row[key]) is None or row[key] < 0):
+            errors.append(f"{cid}: invalid {key}")
+    for key in ("spill_hit_pct", "dflash2_draft_ws_mib", "vram_leak_mb", "fd_leak", "orphans",
+                "logit_non_finite_stages"):
+        if row.get(key) is not None and _finite_num(row[key]) is None:
+            errors.append(f"{cid}: nonfinite {key}")
+    if not errors and "spec_rounds" in row:
+        duration = row.get("decode_s")
+        rounds = row["spec_rounds"]
+        generated = row.get("generated_tokens", 0)
+        if not duration or generated < 2 or row.get("decode_tok_s") != round((generated - 1) / duration, 2):
+            errors.append(f"{cid}: decode_tok_s inconsistent with generated_tokens and decode_s")
+        if not duration or (rounds and row.get("verify_rounds_s") != rounds / duration):
+            errors.append(f"{cid}: verify_rounds_s inconsistent with spec_rounds / decode_s")
+        if rounds == 0 and ("verify_rounds_s" in row or row.get("accept_rate", 0) > 0):
+            errors.append(f"{cid}: positive speculation metrics with zero spec_rounds")
+    return errors
+
+
 def evaluate_case_floors(
     case_id: str,
     metrics: dict[str, Any],
@@ -1210,6 +1274,17 @@ def evaluate_case_floors(
     if metrics.get("status") == "ERROR":
         failures.append(f"{case_id}: execution error: {metrics.get('error', 'unknown')}")
         return failures
+
+    errors = _measurement_errors(
+        case_id, metrics, require_rates=metrics.get("status") == "RUN" and case_id in PERFORMANCE_CASES,
+    )
+    if errors:
+        return errors
+    if "sub_cases" in metrics and "decode_tok_s" in metrics:
+        if not isinstance(metrics["sub_cases"], dict) or not metrics["sub_cases"]:
+            return [f"{case_id}: invalid sub_cases"]
+        for key, row in metrics["sub_cases"].items():
+            failures.extend(_measurement_errors(f"{case_id}/{key}", row, require_rates=True))
 
     allowed_tags = CASE_ALLOWED_WARN_TAGS.get(case_id, frozenset()) - FORBIDDEN_ALWAYS_WARN_TAGS
     raw_warns = metrics.get("perf_warns") or []
@@ -1369,6 +1444,32 @@ def evaluate_case_floors(
     return failures
 
 
+def _baseline_errors(
+    baseline_doc: dict[str, Any], policy_override: dict[str, float] | None = None,
+) -> list[str]:
+    if not isinstance(baseline_doc, dict) or type(baseline_doc.get("schema_version")) is not int:
+        return ["invalid baseline schema_version"]
+    if baseline_doc["schema_version"] != SCHEMA_VERSION:
+        return [f"baseline schema_version={baseline_doc['schema_version']!r} != {SCHEMA_VERSION}"]
+    if baseline_doc.get("dry_run"):
+        return ["baseline JSON was produced by --dry-run (refusing non-measured baseline)"]
+    base_cases = baseline_doc.get("cases")
+    if not isinstance(base_cases, dict) or not base_cases:
+        return ["baseline JSON missing non-empty 'cases' object"]
+    if any(not isinstance(cid, str) or not cid.strip() for cid in base_cases):
+        return ["invalid baseline case ID"]
+    policy = baseline_doc.get("ratchet_policy", {})
+    if not isinstance(policy, dict):
+        return ["invalid baseline ratchet_policy"]
+    pol = {**DEFAULT_RATCHET_POLICY, **policy, **(policy_override or {})}
+    if any(_finite_num(v) is None for v in pol.values()) or any(
+        not 0 < pol[k] <= 1 for _, _, k in RATIO_METRICS
+    ):
+        return ["invalid numeric ratchet_policy"]
+
+    return []
+
+
 def compare_against_baseline(
     current_cases: dict[str, dict[str, Any]],
     baseline_doc: dict[str, Any],
@@ -1377,84 +1478,60 @@ def compare_against_baseline(
     require_all_baseline_cases: bool = True,
 ) -> list[str]:
     """Compare current run results against a previous-tag baseline JSON (fail closed)."""
-    if int(baseline_doc.get("schema_version") or 0) != SCHEMA_VERSION:
-        return [
-            f"baseline schema_version={baseline_doc.get('schema_version')!r} != {SCHEMA_VERSION}"
-        ]
-    if baseline_doc.get("dry_run"):
-        return ["baseline JSON was produced by --dry-run (refusing non-measured baseline)"]
-    base_cases = baseline_doc.get("cases")
-    if not isinstance(base_cases, dict) or not base_cases:
-        return ["baseline JSON missing non-empty 'cases' object"]
-
-    pol = {
-        **DEFAULT_RATCHET_POLICY,
-        **(baseline_doc.get("ratchet_policy") or {}),
-        **(policy_override or {}),
-    }
+    errors = _baseline_errors(baseline_doc, policy_override)
+    if errors:
+        return errors
+    base_cases = baseline_doc["cases"]
+    pol = {**DEFAULT_RATCHET_POLICY, **baseline_doc.get("ratchet_policy", {}), **(policy_override or {})}
     failures: list[str] = []
     compared = 0
-
     for cid, b in base_cases.items():
         if cid not in current_cases:
             if require_all_baseline_cases:
                 failures.append(f"{cid}: present in baseline but missing from current run")
             continue
         cur = current_cases[cid]
-        if cur.get("status") == "SKIPPED":
+        if isinstance(cur, dict) and cur.get("status") == "SKIPPED":
             if require_all_baseline_cases:
                 failures.append(f"{cid}: present in baseline but skipped in current run")
             continue
         compared += 1
-
-        if "prefill_tok_s" in b and float(b["prefill_tok_s"]) > 0.0:
-            base_v = float(b["prefill_tok_s"])
-            cur_v = float(cur.get("prefill_tok_s") or 0.0)
-            min_v = base_v * pol["min_prefill_ratio"]
-            if cur_v < min_v:
-                failures.append(
-                    f"{cid}: prefill_tok_s={cur_v:.1f} < {pol['min_prefill_ratio']:.2f}x baseline ({base_v:.1f}, min={min_v:.1f})"
-                )
-
-        if "decode_tok_s" in b and float(b["decode_tok_s"]) > 0.0:
-            base_v = float(b["decode_tok_s"])
-            cur_v = float(cur.get("decode_tok_s") or 0.0)
-            min_v = base_v * pol["min_decode_ratio"]
-            if cur_v < min_v:
-                failures.append(
-                    f"{cid}: decode_tok_s={cur_v:.1f} < {pol['min_decode_ratio']:.2f}x baseline ({base_v:.1f}, min={min_v:.1f})"
-                )
-
-        if "accept_rate" in b and float(b["accept_rate"]) > 0.0:
-            base_v = float(b["accept_rate"])
-            cur_v = float(cur.get("accept_rate") or 0.0)
-            min_v = base_v + pol["min_accept_delta"]
-            if cur_v < min_v:
-                failures.append(
-                    f"{cid}: accept_rate={cur_v:.2f} < baseline {base_v:.2f} + delta {pol['min_accept_delta']:.2f} (min={min_v:.2f})"
-                )
-
-        if "truetok_core_score" in b and b["truetok_core_score"] is not None:
-            base_v = float(b["truetok_core_score"])
-            cur_v = cur.get("truetok_core_score")
-            if cur_v is None:
-                failures.append(f"{cid}: missing truetok_core_score required by baseline")
-            elif float(cur_v) < base_v - pol["max_truetok_drop"]:
-                failures.append(
-                    f"{cid}: truetok_core_score={float(cur_v):.4f} < baseline {base_v:.4f} - {pol['max_truetok_drop']:.4f}"
-                )
-
-        if "moe_slot_floor" in b:
-            b_floor = int(b["moe_slot_floor"])
-            cur_slots = cur.get("moe_resident_slots")
-            if cur_slots is None or int(cur_slots) < b_floor:
-                failures.append(
-                    f"{cid}: moe_resident_slots={cur_slots!r} < baseline floor {b_floor}"
-                )
-
-    if not require_all_baseline_cases and compared == 0:
+        failures.extend(_compare_row(cid, b, cur, pol, require_rates=cid in PERFORMANCE_CASES))
+    if not compared:
         failures.append("baseline comparison matched 0 executed cases")
+    return failures
 
+
+def _compare_row(
+    cid: str, b: dict[str, Any], cur: dict[str, Any], pol: dict[str, float], *, require_rates: bool,
+) -> list[str]:
+    failures = _measurement_errors(f"{cid} baseline", b, require_rates=require_rates)
+    failures.extend(_measurement_errors(cid, cur, require_rates=require_rates))
+    if failures:
+        return failures
+    for key in WORKLOAD_KEYS:
+        if key in b and cur.get(key) != b[key]:
+            failures.append(f"{cid}: {key}={cur.get(key)!r} differs from baseline {b[key]!r}")
+    floors = {
+        key: b[key] * pol[ratio_key] for key, _, ratio_key in RATIO_METRICS if key in b
+    }
+    if "accept_rate" in b:
+        floors["accept_rate"] = b["accept_rate"] + pol["min_accept_delta"]
+    if "truetok_core_score" in b:
+        floors["truetok_core_score"] = b["truetok_core_score"] - pol["max_truetok_drop"]
+    if "moe_slot_floor" in b:
+        floors["moe_resident_slots"] = b["moe_slot_floor"]
+    for key, floor in floors.items():
+        if key not in cur or cur[key] < floor:
+            failures.append(f"{cid}: {key}={cur.get(key)!r} below baseline floor {floor:.4f}")
+    if "decode_tok_s" in b and "sub_cases" in b:
+        subs = b["sub_cases"]
+        actual = cur.get("sub_cases")
+        if not isinstance(subs, dict) or not subs or not isinstance(actual, dict) or actual.keys() != subs.keys():
+            failures.append(f"{cid}: missing or mismatched sub_cases")
+        else:
+            for key, row in subs.items():
+                failures.extend(_compare_row(f"{cid}/{key}", row, actual[key], pol, require_rates=True))
     return failures
 
 
@@ -1527,7 +1604,7 @@ def discover_latest_baseline(
                 continue
             if not isinstance(doc, dict) or doc.get("dry_run"):
                 continue
-            if int(doc.get("schema_version") or 0) != SCHEMA_VERSION:
+            if type(doc.get("schema_version")) is not int or doc["schema_version"] != SCHEMA_VERSION:
                 continue
             cases = doc.get("cases")
             if not isinstance(cases, dict) or not cases:
@@ -1548,7 +1625,10 @@ def format_baseline_comparison_table(
     policy_override: dict[str, float] | None = None,
 ) -> str:
     """Format a markdown BEFORE -> AFTER | delta % comparison table against a baseline."""
-    base_cases = baseline_doc.get("cases") if isinstance(baseline_doc.get("cases"), dict) else {}
+    errors = _baseline_errors(baseline_doc, policy_override)
+    if errors:
+        return "\n".join(errors)
+    base_cases = baseline_doc["cases"]
     pol = {
         **DEFAULT_RATCHET_POLICY,
         **(baseline_doc.get("ratchet_policy") or {}),
@@ -1563,10 +1643,7 @@ def format_baseline_comparison_table(
         b = base_cases.get(cid)
         if not isinstance(b, dict) or not isinstance(cur, dict) or cur.get("status") == "SKIPPED":
             continue
-        for key, label, ratio_key in (
-            ("prefill_tok_s", "prefill (tok/s)", "min_prefill_ratio"),
-            ("decode_tok_s", "decode (tok/s)", "min_decode_ratio"),
-        ):
+        for key, label, ratio_key in RATIO_METRICS:
             base_v = _finite_num(b.get(key))
             if base_v is None or base_v <= 0.0:
                 continue
@@ -2027,12 +2104,45 @@ def managed_server(
                 log_path.unlink()
 
 
+def _decode_measurements(
+    stats: dict[str, Any], turn: dict[str, Any], expected_kv: str | None = None,
+) -> dict[str, Any]:
+    kv = stats["kv"]
+    fmt = kv["format"]
+    if expected_kv and fmt != expected_kv:
+        raise ValueError(f"kv_format={fmt!r} differs from requested {expected_kv!r}")
+    if fmt != turn["kv_format"]:
+        raise ValueError(f"kv_format={fmt!r} differs from request log {turn['kv_format']!r}")
+    last = stats["last_request"]
+    generated = last["generated_tokens"]
+    rounds = last["spec_rounds"]
+    duration = _finite_num(last["decode_s"])
+    if type(generated) is not int or generated <= 1 or generated != turn["generated"]:
+        raise ValueError(f"invalid or stale last_request.generated_tokens={generated!r}")
+    if duration is None or duration <= 0 or not math.isclose(duration, turn["decode_s"], abs_tol=0.0005):
+        raise ValueError(f"invalid or stale last_request.decode_s={duration!r}")
+    if type(rounds) is not int or not 0 <= rounds <= sys.maxsize or (rounds == 0 and turn["accept_rate"] > 0):
+        raise ValueError(f"invalid last_request.spec_rounds={rounds!r}")
+    result = {
+        "kv_format": fmt,
+        "fitted_ctx_tokens": kv["max_tokens"],
+        "drafter_kind": stats["drafter"]["kind"],
+        "generated_tokens": generated,
+        "spec_rounds": rounds,
+        "decode_s": duration,
+        "decode_tok_s": round((generated - 1) / duration, 2),
+    }
+    if rounds:
+        result["verify_rounds_s"] = rounds / duration
+    return result
+
+
 def _run_two_turn_reuse(
     seppia_bin: Path,
     model_path: Path,
     extra_args: list[str],
     port: int,
-    kv_format: str,
+    kv_format: str | None,
     model_id: str,
     moe_slot_floor: int | None = None,
     include_stats_raw: bool = False,
@@ -2053,24 +2163,19 @@ def _run_two_turn_reuse(
     turn1, turn2 = recs[-2], recs[-1]
     res: dict[str, Any] = {
         "model_id": model_id,
-        "kv_format": kv_format,
+        **_decode_measurements(stats_raw, turn2, kv_format),
         "reuse_mode": turn2["reuse_mode"],
         "reused_pct": turn2["reused_pct"],
         "prefill_tok_s": turn1["prefill_tok_s"],
-        "decode_tok_s": turn2["decode_tok_s"],
         "ttft_ms": turn2["ttft_ms"],
         "accept_rate": turn2["accept_rate"],
         "decode_graph": turn2["decode_graph"],
         "spec_graph": turn2["spec_graph"],
         "perf_warns": sorted(set(perf["perf_warns"] + sstats["perf_warns"])),
     }
-    if "moe_resident_slots" in tel:
-        res["moe_resident_slots"] = tel["moe_resident_slots"]
-        res["moe_total_experts"] = tel["moe_total_experts"]
+    res.update(tel)
     if moe_slot_floor is not None:
         res["moe_slot_floor"] = moe_slot_floor
-    if "dflash2_draft_ws_mib" in tel:
-        res["dflash2_draft_ws_mib"] = tel["dflash2_draft_ws_mib"]
     if sstats.get("pruned_unembed_active") is not None:
         res["pruned_unembed_active"] = sstats["pruned_unembed_active"]
     if sstats.get("host_kv_budget_bytes") is not None:
@@ -2449,7 +2554,7 @@ def _run_case(
             manifest["mistral5_mxfp4"],
             b3_args["mxfp4_24g"],
             port,
-            "fp8",
+            None,
             "mistral5_mxfp4",
         )
         r_q4 = _run_two_turn_reuse(
@@ -2457,11 +2562,12 @@ def _run_case(
             manifest["mistral5_q4kxl"],
             b3_args["q4kxl_12g"],
             port,
-            "fp8",
+            None,
             "mistral5_q4kxl",
         )
         return _merge_two_turn_pair(
-            "mistral5_mxfp4+q4kxl", "fp8", "mxfp4_24g", r_mx, "q4kxl_12g", r_q4
+            "mistral5_mxfp4+q4kxl", "+".join(dict.fromkeys((r_mx["kv_format"], r_q4["kv_format"]))),
+            "mxfp4_24g", r_mx, "q4kxl_12g", r_q4
         )
 
     if cid == "C1_batch3_kvgrow_identity":
@@ -2710,7 +2816,7 @@ def _run_case(
         parity_errors = validate_plan_vs_stats_parity(plan_doc, stats_raw)
         return {
             "model_id": "qwen4_iq4xs",
-            "kv_format": sstats["kv_format"] or turn2["kv_format"],
+            **_decode_measurements(stats_raw, turn2),
             "zero_tuning_flags_ok": len(forbidden) == 0,
             "forbidden_tuning_flags": forbidden,
             "plan_stats_parity_errors": parity_errors,
@@ -2723,7 +2829,6 @@ def _run_case(
             "reuse_mode": turn2["reuse_mode"],
             "reused_pct": turn2["reused_pct"],
             "prefill_tok_s": turn1["prefill_tok_s"],
-            "decode_tok_s": turn2["decode_tok_s"],
             "accept_rate": turn2["accept_rate"],
             "perf_warns": sorted(set(perf["perf_warns"] + sstats["perf_warns"])),
         }
@@ -2753,11 +2858,10 @@ def _run_case(
             regrow_ok = s_after["min_layer_live_slots"] >= s_after["max_layer_slots"]
         return {
             "model_id": "qwen4_iq4xs",
-            "kv_format": s_peak["kv_format"] or "fp8",
+            **_decode_measurements(stats_after, recs[-1], "fp8"),
             "decode_graph": recs[-1]["decode_graph"],
             "spec_graph": recs[-1]["spec_graph"],
             "prefill_tok_s": recs[-2]["prefill_tok_s"],
-            "decode_tok_s": recs[-1]["decode_tok_s"],
             "kv_mapped_pages_before": s_before["kv_mapped_pages"],
             "kv_mapped_pages_peak": s_peak["kv_mapped_pages"],
             "kv_mapped_pages_after": s_after["kv_mapped_pages"],
@@ -2832,6 +2936,7 @@ def _run_case(
             r1a = _vision_chat(url, turn1_messages)
             r1b = _vision_chat(url, turn1_messages)
             _vision_chat(url, turn2_messages)
+            stats_raw = _http_json(f"{url}/v1/stats", None, timeout_s=10.0)
             log_text = log_path.read_text(encoding="utf-8", errors="replace")
         perf = parse_perf_lines(log_text)
         recs = perf["records"]
@@ -2848,7 +2953,7 @@ def _run_case(
             "reuse_mode": recs[-1]["reuse_mode"],
             "turn2_reused_pct": recs[-1]["reused_pct"],
             "prefill_tok_s": recs[-3]["prefill_tok_s"],
-            "decode_tok_s": recs[-1]["decode_tok_s"],
+            **_decode_measurements(stats_raw, recs[-1]),
             "perf_warns": sorted(set(perf["perf_warns"])),
         }
 
@@ -2890,6 +2995,20 @@ def collect_hardware_metadata() -> dict[str, Any]:
             hw["host_ram_gib"] = round(int(m.group(1)) / (1024.0 * 1024.0), 1)
     except OSError:
         pass
+    return hw
+
+
+def _build_hardware(binary: Path) -> dict[str, Any]:
+    hw = collect_hardware_metadata()
+    hw["os"] = "WSL" if "microsoft" in platform.release().lower() else platform.system()
+    versions = set()
+    for path in (binary.resolve().parent / "CMakeFiles").glob("*/CMakeCUDACompiler.cmake"):
+        text = _read_optional_text(path)
+        match = re.search(r'set\(CMAKE_CUDA_COMPILER_VERSION "(\d+\.\d+)', text or "")
+        if match:
+            versions.add(match[1])
+    if len(versions) == 1:
+        hw["cuda_toolkit"] = versions.pop()
     return hw
 
 
@@ -3196,7 +3315,10 @@ def detect_manifest_backing(
 def _finite_num(val: Any) -> float | None:
     if isinstance(val, bool) or not isinstance(val, (int, float)):
         return None
-    f = float(val)
+    try:
+        f = float(val)
+    except OverflowError:
+        return None
     return f if math.isfinite(f) else None
 
 
@@ -3288,8 +3410,9 @@ def build_receipt(
     policy: dict[str, float] | None = None,
     backing_tier: str | None = None,
     slot_backing: dict[str, dict[str, Any]] | None = None,
+    hardware: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    hw = collect_hardware_metadata()
+    hw = dict(hardware) if hardware is not None else collect_hardware_metadata()
     hw["backing_tier"] = backing_tier or "unknown"
     return {
         "schema_version": SCHEMA_VERSION,
@@ -3483,6 +3606,7 @@ def main(argv: list[str] | None = None) -> int:
         print("ERROR: --with-nsys set but 'nsys' is not installed", file=sys.stderr)
         return 2
 
+    hw_meta = _build_hardware(seppia_bin)
     baseline_doc: dict[str, Any] | None = None
     baseline_path: Path | None = None
     if args.compare_baseline:
@@ -3493,7 +3617,6 @@ def main(argv: list[str] | None = None) -> int:
     elif not args.dry_run and args.tier in ("quick", "release"):
         base_dir_str = args.baseline_dir or os.environ.get("SEPPIA_BASELINE_DIR") or str(DEFAULT_BASELINE_DIR)
         base_dir = Path(os.path.expanduser(os.path.expandvars(base_dir_str)))
-        hw_meta = collect_hardware_metadata()
         baseline_path = discover_latest_baseline(base_dir, hw_meta)
         if baseline_path is None:
             if not args.allow_no_baseline:
@@ -3515,6 +3638,24 @@ def main(argv: list[str] | None = None) -> int:
         except (OSError, json.JSONDecodeError) as exc:
             print(f"ERROR: invalid baseline JSON ({baseline_path}): {exc}", file=sys.stderr)
             return 2
+
+        errors = _baseline_errors(baseline_doc)
+        if errors:
+            print(f"ERROR: {errors[0]}", file=sys.stderr)
+            return 2
+        expected = baseline_doc.get("hardware")
+        if not isinstance(expected, dict) or detect_gpu_tag(expected) == "unknown":
+            print("ERROR: missing baseline GPU identity", file=sys.stderr)
+            return 2
+        if detect_gpu_tag(expected) != detect_gpu_tag(hw_meta):
+            print("ERROR: baseline GPU mismatch", file=sys.stderr)
+            return 2
+        for key in ("os", "cuda_toolkit", "cc"):
+            if expected.get(key) in (None, "unknown"):
+                print(f"NOTE: baseline missing {key}, unverified", file=sys.stderr)
+            elif expected[key] != hw_meta.get(key):
+                print(f"ERROR: baseline {key} mismatch", file=sys.stderr)
+                return 2
 
     try:
         manifest = load_and_resolve_manifest(manifest_path)
@@ -3577,6 +3718,7 @@ def main(argv: list[str] | None = None) -> int:
             cases_out["L0_multiarch_ctest"] = run_multiarch_l0_suite(l0_plan, dry_run=True)
         receipt = build_receipt(
             tag=args.tag,
+            hardware=hw_meta,
             tier=args.tier,
             dry_run=True,
             cases=cases_out,
@@ -3628,6 +3770,16 @@ def main(argv: list[str] | None = None) -> int:
         print(f"    -> {'PASS' if not l0_fails else 'FAIL'} ({len(l0_fails)} floor issues)", flush=True)
 
     if baseline_doc is not None:
+        for cid, row in cases_out.items():
+            prior = baseline_doc["cases"].get(cid)
+            if not isinstance(prior, dict) or row.get("status") != "RUN":
+                continue
+            if prior.get("backing_tier") != row.get("backing_tier"):
+                print(f"NOTE: {cid} backing tier estimate changed "
+                      f"{prior.get('backing_tier')} -> {row.get('backing_tier')}", file=sys.stderr)
+            for key in ("verify_rounds_s", "fitted_ctx_tokens"):
+                if key in row and key not in prior:
+                    print(f"NOTE: {cid} baseline lacks {key}, unverified", file=sys.stderr)
         print("\n" + format_baseline_comparison_table(cases_out, baseline_doc), flush=True)
         require_all = (args.tier == "release" and case_filter is None)
         failures.extend(
@@ -3640,6 +3792,7 @@ def main(argv: list[str] | None = None) -> int:
 
     receipt = build_receipt(
         tag=args.tag,
+        hardware=hw_meta,
         tier=args.tier,
         dry_run=False,
         cases=cases_out,
