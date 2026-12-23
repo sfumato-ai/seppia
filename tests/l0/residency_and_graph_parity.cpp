@@ -1,6 +1,7 @@
 #include "l0_common.h"
 
 #include "core/arena.h"
+#include "core/capacity.h"
 #include "core/cuda_check.h"
 #include "core/heap.h"
 #include "core/memory.h"
@@ -25,6 +26,7 @@
 #include <cstdio>
 #include <cstring>
 #include <memory>
+#include <optional>
 #include <variant>
 #include <vector>
 
@@ -38,6 +40,146 @@ struct GraphKey {
     int tag = 0;
     bool operator==(const GraphKey&) const noexcept = default;
 };
+
+void verify_graph_admission(const GpuContext& ctx) {
+    using admission::Exhausted;
+    using admission::Ledger;
+    using admission::ResourceKind;
+    using model::GraphReplay;
+    const auto stream = ctx.stream.get();
+    int device = -1;
+    std::size_t free_bytes = 0, total_bytes = 0;
+    CUDA_CHECK(cudaGetDevice(&device));
+    CUDA_CHECK(cudaMemGetInfo(&free_bytes, &total_bytes));
+    const admission::Resource gpu{ResourceKind::device, device};
+    const std::vector<Ledger::Ceiling> blocked{{gpu, checked::add(total_bytes, 1), {}}};
+    auto& ledger = cuda::memory_ledger();
+    auto account = [&] {
+        const auto balance = ledger.snapshot();
+        SEPPIA_TEST_CHECK(balance.healthy);
+        const auto it = std::ranges::find(balance.limits, gpu, &admission::Limit::resource);
+        SEPPIA_TEST_CHECK(it != balance.limits.end());
+        return it->account;
+    };
+    DeviceArray<uint8_t> marker(1);
+    auto emit = [&](uint8_t value) { marker.poison(value, stream); };
+    auto check_marker = [&](uint8_t value) {
+        ctx.sync();
+        SEPPIA_TEST_EQ(marker.download().front(), value);
+    };
+    const auto owned = account().owned_bytes;
+    cuda::Graph graph;
+    int captures = 0;
+    auto record = [&] {
+        ++captures;
+        emit(11);
+    };
+    {
+        const Ledger::Budget pressure(ledger, blocked);
+        SEPPIA_TEST_THROWS(graph.capture(stream, record), Exhausted);
+        SEPPIA_TEST_EQ(captures, 0);
+    }
+    graph.capture(stream, record);
+    cuda::Graph enclosing;
+    SEPPIA_TEST_THROWS(enclosing.capture(stream, [&] { graph.instantiate(stream); }),
+                       std::logic_error);
+    SEPPIA_TEST_CHECK(!graph.is_ready());
+    {
+        const Ledger::Budget pressure(ledger, blocked);
+        SEPPIA_TEST_THROWS(graph.instantiate(stream), Exhausted);
+        SEPPIA_TEST_CHECK(!graph.is_ready());
+    }
+    graph.instantiate(stream);
+    SEPPIA_TEST_THROWS(enclosing.capture(stream, [&] { graph.launch(stream); }),
+                       std::logic_error);
+    SEPPIA_TEST_THROWS(enclosing.capture(stream, [&] { graph.release(); }), std::logic_error);
+    SEPPIA_TEST_CHECK(graph.is_ready() && !graph.has_replayed());
+    SEPPIA_TEST_EQ(account().owned_bytes, owned);
+    {
+        const Ledger::Budget pressure(ledger, blocked);
+        SEPPIA_TEST_THROWS(graph.launch(stream), Exhausted);
+        check_marker(0);
+    }
+    graph.launch(stream);
+    check_marker(11);
+    emit(0);
+    SEPPIA_TEST_THROWS(graph.capture(stream, [&] {
+        emit(12);
+        throw std::logic_error("capture callback failed");
+    }), std::logic_error);
+    check_marker(0);
+    graph.launch(stream);
+    check_marker(11);
+    graph.release();
+    SEPPIA_TEST_EQ(account().owned_bytes, owned);
+
+    model::GraphCache<int, int, 2> cache;
+    model::GraphCacheEntry<int, int>* first = nullptr;
+    const auto unexpected = [] { throw std::logic_error("unexpected recapture"); };
+    auto result = model::prepare_graph(cache, 1, stream, [&] { emit(21); }, [] { return 73; }, &first);
+    SEPPIA_TEST_EQ(result.status, GraphReplay::captured);
+    SEPPIA_TEST_CHECK(first && first->is_required);
+    check_marker(21);
+    result = model::capture_or_replay(cache, 2, stream, [&] { emit(22); });
+    SEPPIA_TEST_EQ(result.status, GraphReplay::captured);
+    check_marker(22);
+    {
+        std::optional<Ledger::Budget> pressure;
+        SEPPIA_TEST_THROWS(model::prepare_graph(cache, 3, stream, [&] {
+            emit(23);
+            pressure.emplace(ledger, blocked);
+        }), Exhausted);
+        SEPPIA_TEST_CHECK(pressure.has_value());
+        SEPPIA_TEST_CHECK(cache.contains(1) && cache.contains(2) && !cache.contains(3));
+        check_marker(22);
+    }
+    SEPPIA_TEST_THROWS(model::capture_or_replay(cache, 3, stream, [&] {
+        emit(23);
+        throw std::logic_error("capture callback failed");
+    }), std::logic_error);
+    SEPPIA_TEST_EQ(model::capture_or_replay(cache, 2, stream, unexpected).status, GraphReplay::hit);
+    result = model::prepare_graph(cache, 3, stream, [&] { emit(23); });
+    SEPPIA_TEST_EQ(result.status, GraphReplay::captured);
+    SEPPIA_TEST_CHECK(cache.contains(1) && !cache.contains(2) && cache.contains(3));
+    check_marker(23);
+    try {
+        (void)model::prepare_graph(cache, 4, stream, unexpected);
+        SEPPIA_TEST_CHECK(false);
+    } catch (const Exhausted& error) {
+        SEPPIA_TEST_EQ(error.resource.kind, ResourceKind::graph_keys);
+    }
+    SEPPIA_TEST_THROWS(model::capture_or_replay(cache, 4, stream, unexpected), Exhausted);
+    SEPPIA_TEST_EQ(cache.entries.size(), 2u);
+    {
+        cuda::DeviceBuffer retained(256);
+        const auto before = account();
+        SEPPIA_TEST_CHECK(before.charged_bytes >= 256u);
+        model::GraphCacheEntry<int, int>* hit = nullptr;
+        result = model::capture_or_replay(cache, 1, stream, unexpected, [] { return 0; }, &hit);
+        SEPPIA_TEST_EQ(result.status, GraphReplay::hit);
+        SEPPIA_TEST_CHECK(hit == first);
+        SEPPIA_TEST_EQ(hit->payload, 73);
+        check_marker(21);
+        SEPPIA_TEST_EQ(account().charged_bytes, before.charged_bytes);
+    }
+    {
+        const Ledger::Budget pressure(ledger, blocked);
+        cache.clear(stream);
+    }
+    ledger.verify();
+    SEPPIA_TEST_EQ(account().owned_bytes, owned);
+    SEPPIA_TEST_CHECK(cache.entries.empty());
+    result = model::capture_only(cache, 4, stream, [&] { emit(24); });
+    SEPPIA_TEST_EQ(result.status, GraphReplay::captured);
+    check_marker(21);
+    result = model::prepare_graph(cache, 4, stream, unexpected);
+    SEPPIA_TEST_EQ(result.status, GraphReplay::hit);
+    check_marker(24);
+    emit(25);
+    result = model::prepare_graph(cache, 4, stream, unexpected);
+    SEPPIA_TEST_EQ(result.status, GraphReplay::hit);
+    check_marker(25);
+}
 
 void verify_vmm_heap_residency(const GpuContext& ctx) {
     constexpr std::size_t k_mib = std::size_t{1} << 20;
@@ -310,6 +452,7 @@ int main() {
         ctx.sync();
 
         VramScope vram;
+        verify_graph_admission(ctx);
         verify_vmm_heap_residency(ctx);
         verify_graph_and_park_restore_parity(ctx);
         ctx.sync();

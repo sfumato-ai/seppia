@@ -21,9 +21,11 @@ class Graph {
     void capture(Stream stream, const std::function<void()>& body);
     void instantiate(Stream upload_stream = nullptr);
     void launch(Stream stream) const;
+    void release();
     void reset() noexcept;
 
     bool is_ready() const noexcept { return exec_ != nullptr; }
+    bool has_replayed() const noexcept { return exec_ && has_replayed_; }
 
 #if CUDART_VERSION >= 12080
     using ConditionalHandle = cudaGraphConditionalHandle;
@@ -34,12 +36,15 @@ class Graph {
 #endif
 
   private:
+    static Graph create(Stream stream);
+
     cudaGraph_t graph_ = nullptr;
     cudaGraphExec_t exec_ = nullptr;
+    int device_ = -1;
+    mutable Stream last_stream_ = nullptr;
+    mutable bool has_replayed_ = false;
 };
 
-cudaError_t instantiate_graph_with_priority(cudaGraphExec_t* out_exec, cudaGraph_t graph) noexcept;
-
-void trim_graph_mem_pool(int device_id = -1) noexcept;
+void trim_graph_mem_pool(Stream stream) noexcept;
 
 }  // namespace seppia::cuda
