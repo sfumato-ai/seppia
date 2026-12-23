@@ -3407,6 +3407,42 @@ void test_wave_r2_pin_budget_conservation_uma_and_seal2_probe() {
         SEPPIA_TEST_EQ(elastic_count, 40);
         SEPPIA_TEST_EQ(plan_long.resolved_ple_io, PleIoPreference::mmap);
     }
+
+    {
+        gpu::ModelFootprint fp =
+            make_moe_footprint(40, 256, 8, 1704 * k_kib, 2700 * k_mib, 500 * k_mib);
+        fp.drafter_bytes = 475 * k_mib;
+        fp.drafter_headroom_bytes = 405 * k_mib;
+        fp.prefill_peak_bytes = 224 * k_mib;
+        fp.prefill_headroom_bytes = 224 * k_mib;
+        fp.kv_by_format[static_cast<std::size_t>(kv::Format::int8)] = {16, 180 * k_kib, 0};
+        fp.supports_tier_parking = true;
+        const std::array<gpu::DeviceSnapshot, 1> dev24{make_dev(0, 24, 24)};
+        const gpu::HostSnapshot host = make_host(64, 56);
+        gpu::PlanRequest req{};
+        req.ctx = gpu::CtxLimit{gpu::CtxMode::fixed, 65536};
+        req.kv_format = kv::Format::int8;
+        req.is_kv_format_explicit = true;
+        req.kv_grow = true;
+        req.has_drafter = true;
+        req.vram_budget_bytes = 12 * k_gib;
+        const gpu::MemoryPlan plan12 = gpu::plan_memory(dev24, host, fp, req);
+        SEPPIA_TEST_CHECK(plan12.is_feasible);
+        SEPPIA_TEST_CHECK(plan12.has_spilled_experts);
+        SEPPIA_TEST_EQ(plan12.kv_initial_mapped_pages, 512);
+        const std::size_t free_above_floor = vram::sat_sub(
+            plan12.cards[0].estimated_free_vram_bytes, plan12.cards[0].vram_floor_bytes);
+        SEPPIA_TEST_CHECK(free_above_floor >=
+                          fp.prefill_headroom_bytes + fp.drafter_headroom_bytes);
+
+        gpu::ModelFootprint fp_no_extra = fp;
+        fp_no_extra.drafter_headroom_bytes = 0;
+        fp_no_extra.prefill_headroom_bytes = 0;
+        const gpu::MemoryPlan plan12_compact = gpu::plan_memory(dev24, host, fp_no_extra, req);
+        SEPPIA_TEST_CHECK(plan12_compact.is_feasible);
+        SEPPIA_TEST_CHECK(plan12_compact.cards[0].expert_vram_bytes >
+                          plan12.cards[0].expert_vram_bytes);
+    }
 }
 
 }  // namespace

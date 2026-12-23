@@ -318,10 +318,22 @@ constexpr int default_full_ring_cap(std::size_t free_above_floor_bytes,
     return static_cast<int>(clamped & ~std::size_t{1023});
 }
 
+struct RuntimeFootprint {
+    std::size_t bytes = 0;
+    std::size_t headroom_bytes = 0;
+};
+
+static_assert(std::is_trivially_copyable_v<RuntimeFootprint>);
+static_assert(!std::is_polymorphic_v<RuntimeFootprint>);
+
 std::size_t estimate_dflash2_vram_bytes(const Config& cfg, weights::DenseFormat weight_fmt,
                                         int max_ctx_tokens, bool host_codebooks,
                                         int full_ring_cap = 0,
                                         const WeightFormatSpec* format_spec = nullptr) noexcept;
+
+RuntimeFootprint estimate_dflash2_runtime_footprint(const Config& cfg,
+                                                    weights::DenseFormat weight_fmt,
+                                                    bool compact_q4_supported = true) noexcept;
 
 using ArchMatcherFn = bool (*)(std::string_view lower_arch) noexcept;
 

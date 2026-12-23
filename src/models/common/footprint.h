@@ -475,13 +475,20 @@ inline bool is_excluded_fp8_repack_tensor(std::string_view name) noexcept {
            name.find("hyper_connection_mixer") != std::string_view::npos;
 }
 
-inline std::size_t probe_external_drafter_bytes(const std::filesystem::path& drafter_path,
-                                                const gpu::Profile& profile,
-                                                int max_ctx_tokens = 0,
-                                                bool host_codebooks = false) noexcept {
-    if (drafter_path.empty()) return 0;
+struct ExternalDrafterFootprint {
+    std::size_t bytes = 0;
+    std::size_t headroom_bytes = 0;
+};
+
+static_assert(std::is_trivially_copyable_v<ExternalDrafterFootprint>);
+static_assert(!std::is_polymorphic_v<ExternalDrafterFootprint>);
+
+inline ExternalDrafterFootprint probe_external_drafter_footprint(
+    const std::filesystem::path& drafter_path, const gpu::Profile& profile,
+    bool compact_q4_supported = true) noexcept {
+    if (drafter_path.empty()) return {};
     std::error_code ec;
-    if (!std::filesystem::exists(drafter_path, ec) || ec) return 0;
+    if (!std::filesystem::exists(drafter_path, ec) || ec) return {};
     const weights::DenseFormat draft_fmt =
         profile.precision.draft.value_or(profile.precision.dense == weights::DenseFormat::bf16
                                              ? weights::DenseFormat::bf16
@@ -489,8 +496,9 @@ inline std::size_t probe_external_drafter_bytes(const std::filesystem::path& dra
     if (dflash2::is_dflash2_checkpoint(drafter_path)) {
         try {
             const dflash2::Config cfg = dflash2::load_config(drafter_path);
-            return dflash2::estimate_dflash2_vram_bytes(cfg, draft_fmt, max_ctx_tokens,
-                                                        host_codebooks, 0);
+            const dflash2::RuntimeFootprint rf =
+                dflash2::estimate_dflash2_runtime_footprint(cfg, draft_fmt, compact_q4_supported);
+            return ExternalDrafterFootprint{rf.bytes, rf.headroom_bytes};
         } catch (...) {
         }
     }
@@ -503,11 +511,12 @@ inline std::size_t probe_external_drafter_bytes(const std::filesystem::path& dra
                 total += storage_tensor_bytes(*ti, draft_fmt);
             }
         }
-        if (!bundle.names().empty()) return total;
+        if (!bundle.names().empty()) return ExternalDrafterFootprint{total, 0};
     } catch (...) {
     }
     if (std::filesystem::is_regular_file(drafter_path, ec) && !ec) {
-        return static_cast<std::size_t>(std::filesystem::file_size(drafter_path, ec));
+        return ExternalDrafterFootprint{
+            static_cast<std::size_t>(std::filesystem::file_size(drafter_path, ec)), 0};
     }
     if (std::filesystem::is_directory(drafter_path, ec) && !ec) {
         std::size_t total = 0;
@@ -520,9 +529,33 @@ inline std::size_t probe_external_drafter_bytes(const std::filesystem::path& dra
                 }
             }
         }
-        return total;
+        return ExternalDrafterFootprint{total, 0};
     }
-    return 0;
+    return {};
+}
+
+inline std::size_t probe_external_drafter_bytes(const std::filesystem::path& drafter_path,
+                                                const gpu::Profile& profile,
+                                                int max_ctx_tokens = 0,
+                                                bool host_codebooks = false) noexcept {
+    if (max_ctx_tokens != 0 || host_codebooks) {
+        if (drafter_path.empty()) return 0;
+        std::error_code ec;
+        if (!std::filesystem::exists(drafter_path, ec) || ec) return 0;
+        const weights::DenseFormat draft_fmt =
+            profile.precision.draft.value_or(profile.precision.dense == weights::DenseFormat::bf16
+                                                 ? weights::DenseFormat::bf16
+                                                 : weights::DenseFormat::int8);
+        if (dflash2::is_dflash2_checkpoint(drafter_path)) {
+            try {
+                const dflash2::Config cfg = dflash2::load_config(drafter_path);
+                return dflash2::estimate_dflash2_vram_bytes(cfg, draft_fmt, max_ctx_tokens,
+                                                            host_codebooks, 0);
+            } catch (...) {
+            }
+        }
+    }
+    return probe_external_drafter_footprint(drafter_path, profile).bytes;
 }
 
 inline std::size_t estimate_pruned_unembed_bytes(int vocab_rows, int hidden,
@@ -592,7 +625,10 @@ inline gpu::ModelFootprint probe_standard_footprint(
             cfg.vocab_size, cfg.hidden, weights::Storage::bf16, profile.precision.dense,
             in.use_pruned_unembed);
         if (in.has_drafter && in.drafter_path.has_value() && !in.drafter_path->empty()) {
-            fp.drafter_bytes = probe_external_drafter_bytes(*in.drafter_path, profile);
+            const ExternalDrafterFootprint ext =
+                probe_external_drafter_footprint(*in.drafter_path, profile);
+            fp.drafter_bytes = ext.bytes;
+            fp.drafter_headroom_bytes = ext.headroom_bytes;
         }
         return fp;
     }
@@ -731,12 +767,15 @@ inline gpu::ModelFootprint probe_standard_footprint(
         fp.vision_dynamic_peak_bytes = fp.vision_bytes + (std::size_t{128} << 20);
     }
     if (in.has_drafter) {
-        const std::size_t ext_drafter =
+        const bool head_compact_q4 =
+            !head_storage.has_value() || *head_storage != weights::Storage::i16;
+        const ExternalDrafterFootprint ext_drafter =
             (in.drafter_path.has_value() && !in.drafter_path->empty())
-                ? probe_external_drafter_bytes(*in.drafter_path, profile)
-                : std::size_t{0};
-        if (ext_drafter > 0) {
-            fp.drafter_bytes = ext_drafter;
+                ? probe_external_drafter_footprint(*in.drafter_path, profile, head_compact_q4)
+                : ExternalDrafterFootprint{};
+        if (ext_drafter.bytes > 0) {
+            fp.drafter_bytes = ext_drafter.bytes;
+            fp.drafter_headroom_bytes = ext_drafter.headroom_bytes;
         } else if (profile.drafter != draft::Kind::none &&
                    profile.drafter != draft::Kind::suffix &&
                    profile.drafter != draft::Kind::dflash2) {

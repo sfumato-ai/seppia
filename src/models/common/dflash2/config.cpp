@@ -512,6 +512,72 @@ std::size_t estimate_dflash2_vram_bytes(const Config& cfg, weights::DenseFormat 
     return total;
 }
 
+RuntimeFootprint estimate_dflash2_runtime_footprint(const Config& cfg,
+                                                    weights::DenseFormat weight_fmt,
+                                                    bool compact_q4_supported) noexcept {
+    RuntimeFootprint out{};
+    if (cfg.hidden_size <= 0 || cfg.intermediate_size <= 0 || cfg.num_layers <= 0) return out;
+
+    const int ring_ctx =
+        (cfg.use_sliding_window && cfg.sliding_window > 0) ? cfg.sliding_window : 4096;
+    const int full_cap = cfg.has_full_attention_layer() ? 4096 : 0;
+    std::size_t total =
+        estimate_dflash2_vram_bytes(cfg, weight_fmt, ring_ctx, false, full_cap, nullptr);
+
+    const std::size_t hidden = static_cast<std::size_t>(cfg.hidden_size);
+    const std::size_t inter = static_cast<std::size_t>(cfg.intermediate_size);
+    const std::size_t q_dim = static_cast<std::size_t>(cfg.q_dim());
+    const std::size_t kv_dim = static_cast<std::size_t>(cfg.kv_dim());
+    const std::size_t tap_cols = static_cast<std::size_t>(cfg.num_taps()) * hidden;
+    const std::size_t stage_rows =
+        static_cast<std::size_t>(std::max(cfg.block_size, k_max_batch_draft_rows));
+    const std::size_t commit_taps_stage_bytes =
+        math::align_up(stage_rows * tap_cols * sizeof(uint16_t), std::size_t{256});
+    const std::size_t ctx_kv_proj_bytes = math::align_up(
+        static_cast<std::size_t>(cfg.num_layers) * stage_rows * 2u * kv_dim * sizeof(uint16_t),
+        std::size_t{256});
+    constexpr std::size_t k_blas_ws = std::size_t{4} << 20;
+    const std::size_t commit_ws_est =
+        static_cast<std::size_t>(k_ctx_chunk_rows) *
+            (tap_cols + 4u * hidden + q_dim + 2u * kv_dim + 2u * inter) * sizeof(uint16_t) +
+        k_blas_ws;
+    const std::size_t topk_stage_bytes =
+        static_cast<std::size_t>(k_q6k_topk_max_blocks) * stage_rows *
+        static_cast<std::size_t>(std::max(1, cfg.selector_top_k)) *
+        (sizeof(float) + sizeof(int32_t));
+    const std::size_t draft_ws_est =
+        stage_rows * (4u * hidden + q_dim + 2u * kv_dim + 2u * inter) * sizeof(uint16_t) +
+        topk_stage_bytes + k_blas_ws;
+    total += commit_taps_stage_bytes + ctx_kv_proj_bytes + std::max(commit_ws_est, draft_ws_est);
+
+    std::size_t compact_q4_bytes = 0;
+    if (compact_q4_supported && cfg.vocab_size > 0 && (cfg.hidden_size % 32) == 0 &&
+        cfg.selector_top_k <= k_q4_max_top_k) {
+        const int valid_vocab = cfg.valid_vocab_size > 0
+                                    ? std::min(cfg.vocab_size, cfg.valid_vocab_size)
+                                    : cfg.vocab_size;
+        const ShortlistTierPlan tiers = plan_shortlist_tiers(valid_vocab, cfg.selector_top_k);
+        if (tiers.count > 1) {
+            const int t0 = tiers.vocabs[0];
+            const int hot_off = t0 > k_shortlist_hot_slots ? (t0 - k_shortlist_hot_slots) : t0;
+            compact_q4_bytes = q4_lm_head_bytes(hot_off, cfg.hidden_size);
+        }
+    }
+    total += compact_q4_bytes;
+
+    std::size_t headroom = compact_q4_bytes > 0 ? k_compact_q4_vram_headroom_bytes : std::size_t{0};
+    if (cfg.vocab_size > 0 && cfg.selector_rank > 0) {
+        const std::size_t cb_extra = k_codebook_vram_headroom_bytes > compact_q4_bytes
+                                         ? (k_codebook_vram_headroom_bytes - compact_q4_bytes)
+                                         : std::size_t{0};
+        headroom = std::max(headroom, cb_extra);
+    }
+
+    out.bytes = total;
+    out.headroom_bytes = headroom;
+    return out;
+}
+
 Config load_config(const std::filesystem::path& checkpoint_path) {
     const auto resolved = resolve_checkpoint_path(checkpoint_path);
     if (resolved.has_value() && checkpoint::is_gguf_file(*resolved)) {

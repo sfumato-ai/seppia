@@ -161,8 +161,8 @@ int serve(int argc, char** argv) {
         }
 
         auto factory = [](const serve::ModelSpec& spec) -> serve::LoadedModel {
-            text::ChatFormat fmt = models::load_chat_format(spec.engine_options.model_path);
             std::unique_ptr<Engine> eng = open_engine(spec.engine_options);
+            text::ChatFormat fmt = models::load_chat_format(spec.engine_options.model_path);
             return serve::LoadedModel{std::move(eng), std::move(fmt)};
         };
 
@@ -172,7 +172,6 @@ int serve(int argc, char** argv) {
         bool has_vision = false;
 
         if (!multi_model_cli) {
-            const text::ChatFormat fmt = models::load_chat_format(base_options.model_path);
             std::unique_ptr<Engine> engine;
             {
                 const std::string load_label =
@@ -180,6 +179,7 @@ int serve(int argc, char** argv) {
                 LoadProgressHud loader(show_banner && os::is_tty_stdout(), load_label);
                 engine = open_engine(base_options);
             }
+            const text::ChatFormat fmt = models::load_chat_format(base_options.model_path);
             initial_stats = engine->live_stats();
             vision_grid = engine->vision_grid();
             has_vision = engine->has_vision();

@@ -1532,7 +1532,14 @@ void test_qwen4_prefill_scratch_probe_finalize_allocate_parity() {
     pin.profile.precision.kv = kv::Format::int8;
     const gpu::ModelFootprint fp = fam->probe_footprint(pin);
     const std::size_t expected_2k = std::size_t{2048} * static_cast<std::size_t>(cfg.hidden) * 56u;
+    const std::size_t expected_4k = std::size_t{4096} * static_cast<std::size_t>(cfg.hidden) * 56u;
     SEPPIA_TEST_EQ(fp.prefill_peak_bytes, expected_2k);
+    SEPPIA_TEST_EQ(fp.prefill_headroom_bytes, expected_4k - expected_2k);
+
+    models::FootprintProbeInput pin2k = pin;
+    pin2k.profile.prefill_chunk_tokens = 2048;
+    const gpu::ModelFootprint fp2k = fam->probe_footprint(pin2k);
+    SEPPIA_TEST_EQ(fp2k.prefill_headroom_bytes, std::size_t{0});
 
     const auto scratch_fn = [&](int chunk) noexcept -> std::size_t {
         return std::max<std::size_t>(

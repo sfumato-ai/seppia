@@ -1749,6 +1749,28 @@ class ReleaseGateGpuTests(unittest.TestCase):
         }
         self.assertEqual(gate.validate_plan_vs_stats_parity(plan_partial_el, stats_jitter_ok), [])
 
+        plan_z1_30 = {
+            "is_feasible": True,
+            "total_layers": 40,
+            "elastic_layers": 30,
+            "expert_ram_bytes": 30 * layer_ram,
+            "host_kv_budget_bytes": 2232365056,
+            "host_kv_disable_reason": "",
+        }
+        stats_z1_29 = {
+            "spill": {"elastic_layers": 29},
+            "parking": {"host": {"budget_bytes": 2539941888}},
+        }
+        self.assertEqual(gate.validate_plan_vs_stats_parity(plan_z1_30, stats_z1_29), [])
+
+        stats_z1_wrong_sign = {
+            "spill": {"elastic_layers": 29},
+            "parking": {"host": {"budget_bytes": 2232365056 + layer_ram + 100 * mib}},
+        }
+        errs_sign = gate.validate_plan_vs_stats_parity(plan_z1_30, stats_z1_wrong_sign)
+        self.assertTrue(any("elastic_layers" in e for e in errs_sign))
+        self.assertTrue(any("drift >5%" in e for e in errs_sign))
+
         stats_jitter_wrong_dir = {
             "spill": {"elastic_layers": 24},
             "parking": {"host": {"budget_bytes": 1650 * mib}},

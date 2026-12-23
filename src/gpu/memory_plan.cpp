@@ -1592,10 +1592,27 @@ MemoryPlan plan_memory(std::span<const DeviceSnapshot> devices, const HostSnapsh
                 : std::size_t{0};
         const std::size_t drafter_headroom =
             req.has_drafter
-                ? (fp.drafter_bytes > 0 ? (std::size_t{128} << 20) : (std::size_t{768} << 20))
+                ? (fp.drafter_bytes > 0
+                       ? std::max(fp.drafter_headroom_bytes, std::size_t{128} << 20)
+                       : (std::size_t{768} << 20))
                 : std::size_t{0};
+        const int steady_init_pages =
+            req.kv_grow
+                ? std::min(static_cast<int>(ceil_div_size(
+                               static_cast<std::size_t>(target_ctx_tokens),
+                               static_cast<std::size_t>(kvf.page_tokens))),
+                           static_cast<int>(ceil_div_size(
+                               static_cast<std::size_t>(k_kv_grow_steady_tokens),
+                               static_cast<std::size_t>(kvf.page_tokens))))
+                : 0;
+        const std::size_t kv_init_headroom =
+            (req.kv_grow && steady_init_pages > upfront_kv_pages)
+                ? vram::sat_sub(kv_bytes_for_pages(kvf, steady_init_pages), upfront_kv_bytes)
+                : std::size_t{0};
+        const std::size_t runtime_headroom = vram::sat_add(
+            vram::sat_add(drafter_headroom, fp.prefill_headroom_bytes), kv_init_headroom);
         const std::size_t want_headroom = std::max(
-            spill_pool_headroom, vram::sat_add(drafter_headroom, extra_explicit_slots));
+            spill_pool_headroom, vram::sat_add(runtime_headroom, extra_explicit_slots));
         std::vector<CardAllocation> spill_cards = plan.cards;
         std::vector<LayerExpertPlan> spill_layers;
         std::string spill_reject;
@@ -1606,7 +1623,7 @@ MemoryPlan plan_memory(std::span<const DeviceSnapshot> devices, const HostSnapsh
                                        min_kv_reclaim_bytes, fp, req, eff_spill_mode, spill_layers,
                                        spill_cards, spill_reject);
         }
-        if (!placed && extra_explicit_slots > spill_pool_headroom && drafter_headroom > 0 &&
+        if (!placed && extra_explicit_slots > spill_pool_headroom && runtime_headroom > 0 &&
             spill_moe_base > extra_explicit_slots) {
             spill_cards = plan.cards;
             spill_layers.clear();

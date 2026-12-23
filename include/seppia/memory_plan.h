@@ -120,6 +120,7 @@ struct ModelFootprint {
     std::size_t vision_bytes = 0;
     std::size_t vision_dynamic_peak_bytes = 0;
     std::size_t drafter_bytes = 0;
+    std::size_t drafter_headroom_bytes = 0;
     std::size_t lora_bytes = 0;
     std::size_t aux_pinned_ram_bytes = 0;
     std::size_t aux_mmap_bytes = 0;
@@ -132,6 +133,7 @@ struct ModelFootprint {
     std::size_t bytes_per_slot_state = 0;
     std::size_t bytes_per_checkpoint = 0;
     std::size_t prefill_peak_bytes = 0;
+    std::size_t prefill_headroom_bytes = 0;
     std::size_t decode_scratch_bytes = 0;
     std::size_t graph_overhead_bytes = 0;
     std::size_t vmm_plane_overhead_per_layer_bytes = 0;

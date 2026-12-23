@@ -1011,7 +1011,7 @@ def validate_plan_vs_stats_parity(
     sstats = parse_server_stats(stats_doc)
     live_host_kv = sstats.get("host_kv_budget_bytes")
 
-    elastic_shift_bytes = 0
+    elastic_jitter_ok = False
     if plan_elastic is not None and isinstance(stats_elastic, int) and plan_elastic != stats_elastic:
         delta_layers = plan_elastic - stats_elastic
         plan_expert_ram = plan_doc.get("expert_ram_bytes")
@@ -1030,10 +1030,16 @@ def validate_plan_vs_stats_parity(
         )
         if partial_elastic_jitter:
             per_layer_ram = plan_expert_ram // plan_elastic
-            expected_live_kv = plan_host_kv + delta_layers * per_layer_ram
-            tol = max(int(0.05 * plan_host_kv), 64 * 1024 * 1024)
-            if abs(live_host_kv - expected_live_kv) <= tol:
-                elastic_shift_bytes = delta_layers * per_layer_ram
+            plan_total_ram = plan_expert_ram + plan_host_kv
+            live_total_ram = stats_elastic * per_layer_ram + live_host_kv
+            delta_total = live_total_ram - plan_total_ram
+            total_tol = min(per_layer_ram, max(int(0.05 * plan_total_ram), 64 * 1024 * 1024))
+            dir_ok = (
+                (delta_layers > 0 and -total_tol <= delta_total <= 0 and live_host_kv >= plan_host_kv)
+                or (delta_layers < 0 and 0 <= delta_total <= total_tol and live_host_kv <= plan_host_kv)
+            )
+            if dir_ok:
+                elastic_jitter_ok = True
             else:
                 mismatches.append(
                     f"spill.elastic_layers mismatch: plan={plan_elastic} vs stats={stats_elastic}"
@@ -1049,14 +1055,13 @@ def validate_plan_vs_stats_parity(
             mismatches.append(
                 "plan.host_kv_budget_bytes == 0 without non-empty host_kv_disable_reason"
             )
-        if plan_host_kv > 0 and live_host_kv is not None:
+        if plan_host_kv > 0 and live_host_kv is not None and not elastic_jitter_ok:
             tol = max(int(0.05 * plan_host_kv), 64 * 1024 * 1024)
-            expected_host_kv = plan_host_kv + elastic_shift_bytes
             if live_host_kv <= 0:
                 mismatches.append(
                     f"host_kv budget collapsed to 0 in live /v1/stats (plan={plan_host_kv})"
                 )
-            elif abs(live_host_kv - expected_host_kv) > tol:
+            elif abs(live_host_kv - plan_host_kv) > tol:
                 mismatches.append(
                     f"host_kv budget parity drift >5%: plan={plan_host_kv} vs stats={live_host_kv}"
                 )

@@ -155,8 +155,11 @@ gpu::ModelFootprint probe_qwen4_footprint(const FootprintProbeInput& in) {
     gpu::ModelFootprint fp = probe_standard_footprint(eff, k_qwen4_schema, &bundle);
     const int eff_prefill_chunk =
         std::clamp(in.profile.prefill_chunk_tokens, 1, k_max_prefill_chunk_tokens);
+    const std::size_t full_prefill_bytes =
+        estimate_prefill_scratch_bytes(eff_prefill_chunk, cfg.hidden);
     fp.prefill_peak_bytes = estimate_prefill_scratch_bytes(
         std::min(eff_prefill_chunk, k_min_vram_clamped_chunk), cfg.hidden);
+    fp.prefill_headroom_bytes = vram::sat_sub(full_prefill_bytes, fp.prefill_peak_bytes);
     fp.supports_nvme_experts = false;
     const bool is_safetensors = !in.model_path.empty() && bundle.gguf() == nullptr;
     const weights::DenseFormat dense_fmt = in.profile.precision.dense;

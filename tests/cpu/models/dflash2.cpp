@@ -891,6 +891,22 @@ void test_mixed_rings_nope_and_vram_ssot() {
 
     const std::size_t bf16_b = estimate_dflash2_vram_bytes(cfg, weights::DenseFormat::bf16, 0, false);
     const std::size_t i8_b = estimate_dflash2_vram_bytes(cfg, weights::DenseFormat::int8, 0, false);
+    const Config q4_cfg = parse_config_json(k_qwen4_dflash2_json);
+    const std::size_t q4_static =
+        estimate_dflash2_vram_bytes(q4_cfg, weights::DenseFormat::int8, 0, false);
+    const RuntimeFootprint q4_rf =
+        estimate_dflash2_runtime_footprint(q4_cfg, weights::DenseFormat::int8, true);
+    const RuntimeFootprint q4_rf_no_q4 =
+        estimate_dflash2_runtime_footprint(q4_cfg, weights::DenseFormat::int8, false);
+    const ShortlistTierPlan q4_tiers =
+        plan_shortlist_tiers(q4_cfg.vocab_size, q4_cfg.selector_top_k);
+    const std::size_t q4_t0_bytes =
+        q4_lm_head_bytes(q4_tiers.vocabs[0] - k_shortlist_hot_slots, q4_cfg.hidden_size);
+    SEPPIA_TEST_CHECK(q4_rf_no_q4.bytes > q4_static + 2u * q4_cfg.total_kv_ring_bytes(2048, 0));
+    SEPPIA_TEST_EQ(q4_rf.bytes - q4_rf_no_q4.bytes, q4_t0_bytes);
+    SEPPIA_TEST_EQ(q4_rf.headroom_bytes, k_codebook_vram_headroom_bytes - q4_t0_bytes);
+    SEPPIA_TEST_EQ(q4_rf_no_q4.headroom_bytes, k_codebook_vram_headroom_bytes);
+    SEPPIA_TEST_CHECK(q4_rf.headroom_bytes >= k_compact_q4_vram_headroom_bytes);
     draft::AutoSpecInput fmt_in{};
     fmt_in.drafter_kind = draft::Kind::dflash2;
     fmt_in.has_dflash2_checkpoint = true;
