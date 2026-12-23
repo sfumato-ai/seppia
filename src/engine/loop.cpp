@@ -1,6 +1,8 @@
 #include "engine/loop.h"
 
+#include "core/admission.h"
 #include "core/check.h"
+#include "core/checked.h"
 #include "core/math.h"
 #include "core/perf.h"
 #include "models/common/spill_moe.h"
@@ -402,23 +404,28 @@ bool Loop::try_grow_kv_pages(int min_needed_pages, int preferred_pages) {
     const int min_target =
         std::min(ks.reserved_max_pages, std::max(ks.mapped_pages, min_needed_pages));
     const int want = std::min(ks.reserved_max_pages, std::max(min_target, preferred_pages));
-    if (want > ks.mapped_pages) {
-        const int grown = runtime_.grow_kv_pages(want);
-        if (grown > ks.mapped_pages) {
-            kv_pool_.grow_mapped(grown);
-            refresh_elastic_cache_gauges();
-            ks = kv_pool_.stats();
+    auto grow = [&](int target) {
+        int grown;
+        try {
+            grown = runtime_.grow_kv_pages(target);
+        } catch (const admission::Exhausted&) {
+            if (runtime_.batch_spec().mapped_kv_pages != ks.mapped_pages) {
+                throw std::logic_error("KV pressure changed the committed mapping");
+            }
+            if (target == min_target && !ks.active_slots) throw;
+            return;
         }
-        if (ks.mapped_pages >= min_target) return true;
-    }
-    if (ks.mapped_pages < min_target && want > min_target) {
-        const int grown = runtime_.grow_kv_pages(min_target);
-        if (grown > ks.mapped_pages) {
-            kv_pool_.grow_mapped(grown);
-            refresh_elastic_cache_gauges();
-            ks = kv_pool_.stats();
+        if (grown < ks.mapped_pages || grown > ks.reserved_max_pages ||
+            runtime_.batch_spec().mapped_kv_pages != grown) {
+            throw std::logic_error("invalid KV growth result");
         }
-    }
+        if (grown == ks.mapped_pages) return;
+        kv_pool_.grow_mapped(grown);
+        refresh_elastic_cache_gauges();
+        ks = kv_pool_.stats();
+    };
+    if (want > ks.mapped_pages) grow(want);
+    if (ks.mapped_pages < min_target && want > min_target) grow(min_target);
     return ks.mapped_pages >= min_target;
 }
 
@@ -585,20 +592,8 @@ models::SlotSampling Loop::build_slot_sampling(const ActiveReq& ar, bool has_gum
 
 namespace {
 
-struct GrowPageTargets {
-    int min_target = 0;
-    int pref_target = 0;
-};
-
-GrowPageTargets grow_target_pages(const KvPoolStats& ks, int need_pages, int avail_pages,
-                                  int grow_step_pages, int min_floor_target = 0) noexcept {
-    const int deficit = std::max(0, need_pages - std::max(0, avail_pages));
-    const int min_add = (min_floor_target > 0) ? deficit : std::max(1, deficit);
-    const int min_target =
-        std::min(ks.reserved_max_pages, std::max(min_floor_target, ks.mapped_pages + min_add));
-    const int pref_target = std::min(
-        ks.reserved_max_pages, std::max(min_target, ks.mapped_pages + std::max(1, grow_step_pages)));
-    return {min_target, pref_target};
+int preferred_pages(const KvPoolStats& ks, int step) noexcept {
+    return ks.mapped_pages + std::min(ks.reserved_max_pages - ks.mapped_pages, std::max(1, step));
 }
 
 }  // namespace
@@ -609,9 +604,9 @@ KvEvictPolicy Loop::ensure_kv_capacity(int need_pages, uint64_t protected_id) {
     if (ks.free_pages >= need_pages) return KvEvictPolicy::none;
     const int avail = ks.free_pages + ks.evictable_unpinned_pages();
     if (avail < need_pages && ks.mapped_pages < ks.reserved_max_pages) {
-        const GrowPageTargets gt =
-            grow_target_pages(ks, need_pages, avail, kv_pool_.config().grow_step_pages);
-        (void)try_grow_kv_pages(gt.min_target, gt.pref_target);
+        const int required = ks.mapped_pages +
+                             std::min(ks.reserved_max_pages - ks.mapped_pages, need_pages - avail);
+        (void)try_grow_kv_pages(required, preferred_pages(ks, kv_pool_.config().grow_step_pages));
         ks = kv_pool_.stats();
         if (ks.free_pages >= need_pages) return KvEvictPolicy::none;
     }
@@ -1022,13 +1017,12 @@ bool Loop::admit_one(std::shared_ptr<Request> req) {
                           ? (match.checkpoint_slot >= 0 ? ReuseMode::checkpoint : ReuseMode::extend)
                           : ReuseMode::none;
     const int target_reused = tier_hit ? tier_hit->matched_tokens : l1_reused;
-    const int tail_copy_tokens =
-        tier_hit ? 0 : (static_cast<int>(match.checkpoint_tail_pages.size()) * page_tokens);
-    const int initial_extra_pages =
-        tier_hit ? math::ceil_div(target_reused, page_tokens) : 1;
-    const int restore_tokens = tier_hit ? (initial_extra_pages * page_tokens) : 0;
-    const int unmatched = static_cast<int>(full_tokens.size()) - target_reused;
-    const int admit_need_tokens = unmatched + tail_copy_tokens + restore_tokens;
+    const int initial_extra_pages = tier_hit ? math::ceil_div(target_reused, page_tokens) : 1;
+    const auto copy_pages = tier_hit ? static_cast<std::size_t>(initial_extra_pages)
+                                     : match.checkpoint_tail_pages.size();
+    const int unmatched = checked::narrow<int>(full_tokens.size()) - target_reused;
+    const int admit_need_tokens =
+        checked::narrow<int>(checked::add(unmatched, checked::mul(copy_pages, page_tokens)));
 
     const int admit_headroom_tokens =
         256 + ((kv::is_sealed(runtime_.kv_format()) && batch_spec_.checkpoint_slots > 0)
@@ -1037,8 +1031,8 @@ bool Loop::admit_one(std::shared_ptr<Request> req) {
 
     if (l1_reused == 0 && active_.empty() && kv_pool_.stats().mapped_pages > init_mapped_pages_ &&
         runtime_.elastic_cache_state().is_degraded()) {
-        const int req_need_pages =
-            math::ceil_div(admit_need_tokens + admit_headroom_tokens, page_tokens);
+        const int req_need_pages = checked::narrow<int>(
+            checked::ceil_div(checked::add(admit_need_tokens, admit_headroom_tokens), page_tokens));
         if (req_need_pages <= init_mapped_pages_) {
             (void)sync_shrink_kv_pages(init_mapped_pages_, store_ != nullptr,
                                        tier_hit ? tier_hit->id : 0, true);
@@ -1079,49 +1073,31 @@ bool Loop::admit_one(std::shared_ptr<Request> req) {
     }
 
     KvPoolStats ks = kv_pool_.stats();
-    constexpr double k_max_active_kv_ratio = 0.92;
-    if (!plan::can_admit(ks, page_tokens, admit_need_tokens, admit_headroom_tokens,
-                         k_max_active_kv_ratio, active_pending_prefill_pages,
-                         newly_pinned_match_pages)) {
-        KvPoolStats ks_at_max = ks;
-        ks_at_max.free_pages += std::max(0, ks.reserved_max_pages - ks.mapped_pages);
-        ks_at_max.mapped_pages = ks.reserved_max_pages;
-        if (ks.active_slots < ks.max_slots && ks.mapped_pages < ks.reserved_max_pages &&
-            (active_.empty() ||
-             plan::can_admit(ks_at_max, page_tokens, admit_need_tokens, admit_headroom_tokens,
-                             k_max_active_kv_ratio, active_pending_prefill_pages,
-                             newly_pinned_match_pages))) {
-            const int64_t need_pages_64 =
-                static_cast<int64_t>(active_pending_prefill_pages) + newly_pinned_match_pages +
-                math::ceil_div(static_cast<int64_t>(admit_need_tokens) + admit_headroom_tokens,
-                               static_cast<int64_t>(page_tokens));
-            const int need_pages = static_cast<int>(
-                std::min<int64_t>(need_pages_64, std::numeric_limits<int>::max()));
-            int ratio_floor = 0;
-            if (ks.active_slots > 0) {
-                const int64_t active_after =
-                    static_cast<int64_t>(ks.active_pages) + active_pending_prefill_pages +
-                    newly_pinned_match_pages + math::ceil_div(admit_need_tokens, page_tokens);
-                ratio_floor = static_cast<int>(std::min<double>(
-                    static_cast<double>(ks.reserved_max_pages),
-                    std::ceil(static_cast<double>(active_after) / k_max_active_kv_ratio) + 1.0));
-            }
-            const GrowPageTargets gt = grow_target_pages(
-                ks, need_pages, ks.free_pages + ks.evictable_unpinned_pages(),
-                kv_pool_.config().grow_step_pages, ratio_floor);
-            (void)try_grow_kv_pages(gt.min_target, gt.pref_target);
-            ks = kv_pool_.stats();
+    auto fits = [&](int pages, int lookahead) {
+        auto after = ks;
+        after.free_pages += pages - after.mapped_pages;
+        after.mapped_pages = pages;
+        return plan::can_admit(after, page_tokens, admit_need_tokens, lookahead, 0.92,
+                               active_pending_prefill_pages, newly_pinned_match_pages);
+    };
+    if (!fits(ks.mapped_pages, admit_headroom_tokens)) {
+        if (!fits(ks.reserved_max_pages, 0)) {
+            if (ks.active_slots) return false;
+            throw std::runtime_error("engine::Loop::admit_one: prompt exceeds KV pool capacity");
         }
-        if (!plan::can_admit(ks, page_tokens, admit_need_tokens, admit_headroom_tokens,
-                             k_max_active_kv_ratio, active_pending_prefill_pages,
-                             newly_pinned_match_pages)) {
-            if (!active_.empty() || ks.active_slots > 0) {
-                return false;
-            }
-            if (!plan::can_admit(ks, page_tokens, admit_need_tokens, 0, k_max_active_kv_ratio, 0,
-                                 newly_pinned_match_pages)) {
-                throw std::runtime_error("engine::Loop::admit_one: prompt exceeds KV pool capacity");
-            }
+        int lo = ks.mapped_pages;
+        int hi = ks.reserved_max_pages;
+        while (lo < hi) {
+            const int mid = lo + (hi - lo) / 2;
+            if (fits(mid, 0)) hi = mid;
+            else lo = mid + 1;
+        }
+        (void)try_grow_kv_pages(lo, preferred_pages(ks, kv_pool_.config().grow_step_pages));
+        ks = kv_pool_.stats();
+        if (!fits(ks.mapped_pages, 0)) {
+            if (ks.active_slots) return false;
+            throw std::runtime_error("engine::Loop::admit_one: prompt exceeds KV pool capacity "
+                                     "after growth refusal");
         }
     }
 

@@ -1,3 +1,4 @@
+#include "core/admission.h"
 #include "core/perf.h"
 #include "engine/loop.h"
 #include "engine/plan.h"
@@ -88,6 +89,7 @@ class FakeBatchRuntime final : public models::ModelRuntime {
 
     int grow_kv_pages(int target_pages) override {
         grow_kv_pages_calls.fetch_add(1, std::memory_order_relaxed);
+        if (allow_kv_growth && !allow_kv_growth(target_pages)) return spec_.mapped_kv_pages;
         const int cap = grow_kv_pages_cap > 0 ? std::min(spec_.max_kv_pages, grow_kv_pages_cap)
                                               : spec_.max_kv_pages;
         spec_.mapped_kv_pages = std::min(cap, std::max(spec_.mapped_kv_pages, target_pages));
@@ -519,6 +521,7 @@ class FakeBatchRuntime final : public models::ModelRuntime {
     std::function<void(int32_t, const models::SlotSampling&)> on_sample_slot_logits;
     std::function<void(const models::BatchRequest&)> on_step_batch;
     int grow_kv_pages_cap = 0;
+    std::function<bool(int)> allow_kv_growth;
     std::atomic<int> grow_kv_pages_calls{0};
     std::atomic<int> shrink_kv_pages_calls{0};
     models::ElasticCacheState elastic_state_override{};
@@ -4539,6 +4542,55 @@ void test_loop_admit_error_isolation_raii_and_tier_restore_fallback() {
     }
 }
 
+void test_loop_required_pages_after_denial() {
+    const models::BatchSpec spec{.branch_mode = models::BranchMode::any_page,
+                                 .page_tokens = 16,
+                                 .min_prefix_align_tokens = 16,
+                                 .max_slots = 2,
+                                 .recommended_max_slots = 2,
+                                 .max_kv_pages = 64,
+                                 .mapped_kv_pages = 8};
+    for (int cap : {8, 9, 10, 64}) {
+        for (bool typed : {false, true}) {
+            FakeBatchRuntime runtime(spec);
+            runtime.init_batch_pool({2, 64, 8, 0, 0});
+            std::vector<int> attempts;
+            runtime.allow_kv_growth = [&](int target) {
+                attempts.push_back(target);
+                if (target <= cap) return true;
+                if (typed) throw admission::Exhausted({}, "test KV pressure");
+                return false;
+            };
+            std::vector<int32_t> pages;
+            runtime.on_prefill = [&](const models::PrefillRequest& req) {
+                pages.assign(req.page_ids.begin(), req.page_ids.end());
+            };
+            engine::Loop loop(runtime, nullptr, nullptr, {});
+            const auto run = [&](int tokens) {
+                const std::vector<int32_t> prompt(static_cast<std::size_t>(tokens), 13);
+                return loop.generate(Prompt{.ids = prompt}, 1, Sampling{}, {},
+                                     [](std::span<const int32_t>) { return true; });
+            };
+            if (cap == 8) {
+                if (typed) SEPPIA_TEST_THROWS(run(144), admission::Exhausted);
+                else SEPPIA_TEST_THROWS(run(144), std::runtime_error);
+                SEPPIA_TEST_CHECK(pages.empty());
+                SEPPIA_TEST_CHECK(attempts == std::vector<int>({64, 9}));
+                SEPPIA_TEST_EQ(loop.kv_pool().stats().active_pages, 0);
+                SEPPIA_TEST_EQ(loop.kv_pool().stats().mapped_pages, 8);
+                SEPPIA_TEST_EQ(run(32).generated_tokens, 1);
+            } else {
+                SEPPIA_TEST_EQ(run(144).generated_tokens, 1);
+                const std::vector<int> expected = cap == 64 ? std::vector<int>{64}
+                                                            : std::vector<int>{64, 9};
+                SEPPIA_TEST_CHECK(attempts == expected);
+                SEPPIA_TEST_EQ(pages.size(), 9u);
+            }
+            loop.kv_pool().verify_invariants();
+        }
+    }
+}
+
 void test_loop_tier_restore_kv_grow_budget() {
     const models::BatchSpec spec{.branch_mode = models::BranchMode::checkpointed,
                                  .page_tokens = 16,
@@ -8153,6 +8205,7 @@ void test_spill_mode_prefill_budget_gating() {
 
 int main() {
     return seppia::test::run("engine_loop", [] {
+        test_loop_required_pages_after_denial();
         test_select_head_path_crossover();
         test_plan_pure_functions();
         test_plan_pool_24g_and_32g_qwen4_footprints();
