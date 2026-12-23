@@ -3826,7 +3826,8 @@ PrefillResult Qwen4Runtime::prefill(const PrefillRequest& req, draft::Drafter* d
     const bool use_uva_ple = state_->has_ple && weights_->ple_uva_dev_ptr != nullptr;
     const int short_bucket_rows =
         static_cast<int>(pick_step_row_bucket(total, cfg_.facts.vram_bytes));
-    if (!has_images && paged && req.start_pos > 0 && total <= 16 && !req.cancel.is_requested() &&
+    if (!has_images && paged && req.start_pos > 0 && total <= k_short_prefill_tokens &&
+        !req.cancel.is_requested() &&
         state_->batch_pool_initialized && (!state_->has_ple || use_uva_ple) &&
         short_bucket_rows <= state_->batch_logits_rows && state_->dev_batch_tokens != nullptr &&
         state_->host_batch_tokens_pinned != nullptr) {

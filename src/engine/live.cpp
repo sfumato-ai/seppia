@@ -948,9 +948,9 @@ class LiveEngine final : public Engine {
                     drafter_->warm_slots(one_slot, neural_cap, runtime_->stream(), vram_floor);
                 }
             }
-            const int warm_verify_cap = draft::effective_verify_row_cap(
+            const int warm_verify_cap = std::min(max_verify_rows, draft::effective_verify_row_cap(
                 std::min(4, std::max(1, pool.max_slots)), max_verify_rows,
-                bspec.has_offloaded_experts);
+                bspec.has_offloaded_experts));
             std::vector<int> warm_verify_buckets;
             for (int rows : models::k_verify_bucket_rows) {
                 if (rows > 1 && rows <= warm_verify_cap) warm_verify_buckets.push_back(rows);

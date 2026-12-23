@@ -173,41 +173,42 @@ class MtpBatchStaging {
     static int collect_warm_buckets(std::span<const int> slot_counts,
                                     std::span<const int> base_buckets, int pool_slots,
                                     std::span<int> out_buckets) noexcept;
-    static bool has_warm_vram_headroom(std::size_t vram_floor_bytes,
-                                       const char* clamped_reason) noexcept;
     void stage_warm_inputs_and_upload(int exec_slots, int steps, Stream stream);
-    void clear_device_params(Stream stream);
+    void clear_warm_inputs(MtpSlotPool& pool, int touched_slots, Stream stream);
 
     template <class Cache, class KeyFn, class EmitFn>
     void warm_batch_graphs(Cache& cache, std::span<const int> slot_counts,
-                           std::span<const int> base_buckets, int pool_slots, int steps,
-                           std::size_t vram_floor_bytes, const char* clamped_reason, Stream stream,
-                           KeyFn&& make_key, EmitFn&& emit_pass) {
+                           std::span<const int> base_buckets, MtpSlotPool& pool, int steps,
+                           std::size_t vram_floor_bytes, Stream stream, KeyFn&& make_key,
+                           EmitFn&& emit_pass) {
         std::array<int, 8> bucket_list{};
         const int bucket_count =
-            collect_warm_buckets(slot_counts, base_buckets, pool_slots, bucket_list);
+            collect_warm_buckets(slot_counts, base_buckets, pool.slot_count(), bucket_list);
         if (bucket_count == 0) return;
 
-        auto s = static_cast<cudaStream_t>(stream);
-        bool warmed_any = false;
-        for (int bi = 0; bi < bucket_count; ++bi) {
-            const int exec_slots = bucket_list[static_cast<std::size_t>(bi)];
-            const auto key = make_key(exec_slots);
-            if (cache.contains(key)) continue;
-            if (!has_warm_vram_headroom(vram_floor_bytes, clamped_reason)) break;
-
-            stage_warm_inputs_and_upload(exec_slots, steps, stream);
-            auto run_pass = [&]() { emit_pass(exec_slots); };
-            run_pass();
-            cuda::sync_setup(stream);
-            const auto replay = model::capture_only(cache, key, s, run_pass);
-            if (replay.status == model::GraphReplay::fallback) {
-                perf::state().note("mtp_batch_graph_fallback",
-                                   replay.error ? replay.error : "warm_capture_fallback");
+        cache.prepare(vram_floor_bytes, [&] {
+            int touched_slots = 0;
+            try {
+                for (int bi = 0; bi < bucket_count; ++bi) {
+                    const int exec_slots = bucket_list[static_cast<std::size_t>(bi)];
+                    const auto key = make_key(exec_slots);
+                    const auto* entry = cache.find(key);
+                    if (entry && entry->is_required && entry->graph.has_replayed()) continue;
+                    touched_slots = std::max(touched_slots, exec_slots);
+                    stage_warm_inputs_and_upload(exec_slots, steps, stream);
+                    auto run_pass = [&] { emit_pass(exec_slots); };
+                    if (!entry) {
+                        run_pass();
+                        cuda::sync_setup(stream);
+                    }
+                    (void)model::prepare_graph(cache, key, stream, run_pass);
+                }
+            } catch (...) {
+                clear_warm_inputs(pool, touched_slots, stream);
+                throw;
             }
-            warmed_any = true;
-        }
-        if (warmed_any) clear_device_params(stream);
+            clear_warm_inputs(pool, touched_slots, stream);
+        });
     }
 
     int stage_propose_inputs(std::span<const draft::ProposeSlot> slots, const FilteredBatch& batch,

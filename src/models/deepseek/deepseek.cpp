@@ -142,8 +142,7 @@ std::unique_ptr<draft::Drafter> DeepSeekRuntime::make_native_drafter(
     const auto path = settings.weights_path.value_or(cfg_.model_path);
     auto dw = load_dspark_weights(path, weights_->cfg, settings, cfg_.facts, stream_.get());
     return std::make_unique<DeepSeekDSpark>(std::move(dw), shared_drafter_weights(), settings,
-                                            cfg_.facts, cfg_.profile.precision.paths, cfg_.use_cuda_graphs,
-                                            stream_.get());
+                                            cfg_.facts, cfg_.profile.precision.paths, stream_.get());
 }
 
 std::size_t DeepSeekRuntime::estimate_state_non_kv_bytes(int ctx_tokens) const noexcept {
@@ -152,7 +151,7 @@ std::size_t DeepSeekRuntime::estimate_state_non_kv_bytes(int ctx_tokens) const n
     const auto mla_fmt = (kv_format_ == kv::Format::bf16)
                              ? kernels::attn::mla::LatentKvFormat::fp16
                              : kernels::attn::mla::LatentKvFormat::fp8_fp4;
-    constexpr int k_max_b = 8;
+    constexpr int k_max_b = k_step_batch_tokens;
     const std::size_t win_row_b = kernels::attn::mla::window_row_bytes(mla_fmt);
     std::size_t total =
         static_cast<std::size_t>(mc.num_layers) *
@@ -214,8 +213,8 @@ void DeepSeekRuntime::ensure_state() {
     const std::size_t scratch_bytes =
         measure_scratch_bytes(*weights_, cfg_.facts, cfg_.profile.precision.paths,
                               k_prefill_chunk_tokens, max_ctx_);
-    state_ = std::make_unique<RuntimeState>(weights_->cfg, schedule_, kv_format_, max_ctx_, 8,
-                                            scratch_bytes, stream_.get());
+    state_ = std::make_unique<RuntimeState>(weights_->cfg, schedule_, kv_format_, max_ctx_,
+                                            k_step_batch_tokens, scratch_bytes, stream_.get());
     reserve_state_engram_stages();
     mapped_kv_pages_ = (max_ctx_ + 15) / 16;
 }
@@ -260,166 +259,42 @@ void DeepSeekRuntime::init_batch_pool(const PoolConfig& cfg) {
 void DeepSeekRuntime::warm_batch_graphs(std::span<const int> slot_buckets,
                                         std::span<const int> verify_row_buckets,
                                         std::size_t vram_floor_bytes) {
-    if (!cfg_.use_cuda_graphs || !batch_pool_initialized_ || !weights_->supports_in_graph_experts) {
+    if (!cfg_.use_cuda_graphs || !batch_pool_initialized_) return;
+    const bool decode = std::ranges::find(slot_buckets, 1) != slot_buckets.end();
+    if (!decode && verify_row_buckets.empty()) return;
+    ensure_state();
+    if (!weights_->supports_in_graph_experts) {
+        if (decode) prepare_batch(*this, {.slots = 1, .rows = 1, .allow_graph = false});
         return;
     }
-    ensure_state();
 
-    constexpr std::size_t k_min_free_bytes = std::size_t{256} << 20;
-    const std::size_t stop_floor = std::max(vram_floor_bytes, k_min_free_bytes);
-    auto has_headroom = [&]() -> bool {
-        std::size_t free_bytes = 0;
-        std::size_t total_bytes = 0;
-        if (cudaMemGetInfo(&free_bytes, &total_bytes) != cudaSuccess) {
-            (void)cudaGetLastError();
-            return false;
-        }
-        if (free_bytes < stop_floor) {
-            perf::state().note("graph_warm_clamped",
-                               "deepseek: stopped boot batch graph pre-warm at VRAM floor");
-            return false;
-        }
-        return true;
-    };
+    try {
+        state_->graphs.prepare(vram_floor_bytes, [&] {
+            if (decode) prepare_batch(*this, {1, 1});
+            for (int width : verify_widths_) {
+                const bool requested =
+                    std::ranges::find(verify_row_buckets, width) != verify_row_buckets.end();
+                if (width == 1 ? !decode : !requested && !bound_drafter_) continue;
 
-    struct LoadedEngram {
-        int stage_idx = 0;
-        int layer_id = 0;
-    };
-    std::vector<LoadedEngram> active_engrams;
-    for (std::size_t i = 0; i < schedule_.engram_layer_ids.size(); ++i) {
-        const int lid = schedule_.engram_layer_ids[i];
-        if (lid >= 0 && static_cast<std::size_t>(lid) < weights_->layers.size()) {
-            const auto& lw = weights_->layers[static_cast<std::size_t>(lid)];
-            if (lw.has_engram && lw.engram_host.loaded()) {
-                active_engrams.push_back(LoadedEngram{static_cast<int>(i), lid});
-            }
-        }
-    }
-    if (!active_engrams.empty()) {
-        if (active_engrams.size() > 2u) return;
-        for (const auto& eng : active_engrams) {
-            if (eng.layer_id <= 0 || eng.layer_id >= weights_->cfg.num_layers) return;
-            const int kv_src = schedule_.kv_source_of(eng.layer_id);
-            if (kv_src >= 0 && kv_src < eng.layer_id) return;
-        }
-    }
-
-    std::vector<int> widths;
-    auto push_width = [&](int m) {
-        if (m <= 0 || m > state_->max_batch || !has_width(m)) return;
-        if (std::find(widths.begin(), widths.end(), m) == widths.end()) widths.push_back(m);
-    };
-    for (int s : slot_buckets) {
-        if (s > 0) {
-            push_width(1);
-            break;
-        }
-    }
-    if (widths.empty()) push_width(1);
-    for (int r : verify_row_buckets) push_width(r);
-    if (bound_drafter_ != nullptr) {
-        for (int w : verify_widths_) push_width(w);
-    }
-
-    const bool record_taps = (bound_drafter_ != nullptr && bound_drafter_->has_taps());
-    const int saved_pos = pending_pos_;
-    std::vector<int> saved_comp_lens(state_->kv_sources.size(), 0);
-    for (std::size_t i = 0; i < state_->kv_sources.size(); ++i) {
-        saved_comp_lens[i] = state_->kv_sources[i].compress_len;
-    }
-    auto restore_host_state = [&]() noexcept {
-        pending_pos_ = saved_pos;
-        for (std::size_t i = 0; i < state_->kv_sources.size(); ++i) {
-            state_->kv_sources[i].compress_len = saved_comp_lens[i];
-        }
-    };
-    struct StateGuard {
-        decltype(restore_host_state)& fn;
-        ~StateGuard() noexcept { fn(); }
-    } state_guard{restore_host_state};
-
-    auto capture_one = [&](const GraphKey& key, int m, int pos_parity, int l0, int l1,
-                           bool do_embed, bool do_head, bool use_preuploaded) -> bool {
-        if (state_->graphs.contains(key)) return true;
-        if (!has_headroom()) return false;
-        try {
-            state_->graphs.capture_only(key, stream_.get(), [&] {
-                nn::Ctx c = nn::Ctx::over(state_->scratch.data(), state_->scratch.capacity_bytes(),
-                                          stream_.get());
-                ForwardArgs fargs{};
-                fargs.tokens = m;
-                fargs.pos_base = pos_parity;
-                fargs.start_layer = l0;
-                fargs.end_layer = l1;
-                fargs.do_embed = do_embed;
-                fargs.do_head = do_head;
-                fargs.use_preuploaded_engram = use_preuploaded;
-                fargs.record_verify_history = (m > 1);
-                fargs.pos_dev = static_cast<const int32_t*>(state_->pos_dev.data());
-                fargs.pos_i64_dev = static_cast<const int64_t*>(state_->pos_i64_dev.data());
-                fargs.tok_dev = static_cast<const int32_t*>(state_->tok_dev.data());
-                fargs.image_mask_dev = static_cast<const uint8_t*>(state_->image_mask_dev.data());
-                if (l0 > 0 || l1 >= 0) {
-                    fargs.carry_x_dev = static_cast<__nv_bfloat16*>(state_->carry_x_dev.data());
-                    fargs.carry_pre_dev = static_cast<float*>(state_->carry_pre_dev.data());
-                }
-                fargs.record_taps = record_taps;
-                fargs.compute_logits = do_head;
-                fargs.allow_prompt_skip = false;
-                fargs.update_cache = true;
-                fargs.taps_out_dev = static_cast<__nv_bfloat16*>(state_->taps_dev.data());
-                fargs.logits_out_dev =
-                    do_head ? static_cast<float*>(state_->logits_dev.data()) : nullptr;
-                run_forward(c, *weights_, *state_, edit_plan_, cfg_.facts,
-                            cfg_.profile.precision.paths, fargs);
-            });
-        } catch (const std::exception& exc) {
-            perf::state().note("graph_warm_capture_failed",
-                               exc.what() ? exc.what()
-                                          : "deepseek: boot step graph capture fallback");
-        }
-        restore_host_state();
-        return true;
-    };
-
-    for (int m : widths) {
-        if (!active_engrams.empty()) {
-            for (const auto& eng : active_engrams) {
-                const auto& lw = weights_->layers[static_cast<std::size_t>(eng.layer_id)];
-                const std::size_t stage_bytes = static_cast<std::size_t>(m) *
-                                                static_cast<std::size_t>(k_engram_total_heads) *
-                                                lw.engram_host.row_bytes();
-                auto& stage = state_->engram_stages[static_cast<std::size_t>(eng.stage_idx)];
-                if (stage.capacity_bytes() < stage_bytes) stage.reserve(stage_bytes);
-            }
-        }
-        for (int pos_parity : {0, 1}) {
-            pending_pos_ = pos_parity;
-            if (active_engrams.empty()) {
-                const GraphKey key = make_graph_key(m, record_taps, m > 1, -1);
-                if (!capture_one(key, m, pos_parity, 0, -1, true, true, false)) return;
-            } else {
-                const GraphKey k0 = make_graph_key(m, record_taps, m > 1, 0);
-                if (!capture_one(k0, m, pos_parity, 0, active_engrams[0].layer_id, true, false,
-                                 false)) {
-                    return;
-                }
-                for (std::size_t i = 0; i < active_engrams.size(); ++i) {
-                    const int l_end = (i + 1u < active_engrams.size())
-                                          ? active_engrams[i + 1u].layer_id
-                                          : weights_->cfg.num_layers;
-                    const bool is_last = (i + 1u == active_engrams.size());
-                    pending_pos_ = pos_parity;
-                    const GraphKey ki =
-                        make_graph_key(m, record_taps, m > 1, static_cast<int>(i + 1u));
-                    if (!capture_one(ki, m, pos_parity, active_engrams[i].layer_id, l_end, false,
-                                     is_last, true)) {
-                        return;
-                    }
+                // Decode at even position already ran through step_batch. An odd
+                // position needs one real prefix token in the compression state.
+                for (int pos = width == 1 ? 1 : 0; pos <= 1; ++pos) {
+                    prepare_solo(*this, pos + width, [&](std::span<const int32_t> tokens) {
+                        if (pos) {
+                            set_inputs(tokens.first(1), 0);
+                            (void)run_step_eager(1);
+                            cuda::sync_setup(stream_.get());
+                        }
+                        set_inputs(tokens.subspan(pos), pos);
+                        (void)run_step_impl(width, true, width > 1);
+                    });
                 }
             }
-        }
+        });
+    } catch (...) {
+        state_->engram_worker.cancel_noexcept();
+        cuda::drain_teardown(state_->engram_copy_stream.get());
+        throw;
     }
 }
 
@@ -597,7 +472,8 @@ GraphKey DeepSeekRuntime::make_graph_key(int m, bool record_taps, bool record_ve
 
 const float* DeepSeekRuntime::run_step_impl(int m, bool allow_graph, bool record_verify_history) {
     ensure_state();
-    SEPPIA_CHECK(m > 0 && m <= 8, "deepseek::DeepSeekRuntime::run_step: m out of range");
+    SEPPIA_CHECK(m > 0 && m <= state_->max_batch,
+                 "deepseek::DeepSeekRuntime::run_step: m out of range");
     const bool record_taps = bound_drafter_ != nullptr && bound_drafter_->has_taps();
 
     struct LoadedEngram {
@@ -616,7 +492,9 @@ const float* DeepSeekRuntime::run_step_impl(int m, bool allow_graph, bool record
     }
 
     auto islands_clean = [&]() -> bool {
-        if (active_engrams.size() > 2u || pending_tokens_.empty()) return false;
+        if (active_engrams.size() > state_->engram_ready_ev.size() || pending_tokens_.empty()) {
+            return false;
+        }
         for (const auto& eng : active_engrams) {
             if (eng.layer_id <= 0 || eng.layer_id >= weights_->cfg.num_layers) return false;
             const int kv_src = schedule_.kv_source_of(eng.layer_id);
@@ -652,15 +530,9 @@ const float* DeepSeekRuntime::run_step_impl(int m, bool allow_graph, bool record
     };
 
     auto run_graph = [&](const GraphKey& key, const char* fallback_msg, auto&& launch) {
-        const model::GraphCaptureResult replay =
-            state_->graphs.replay_or_capture(key, stream_.get(), launch);
         auto& metric = (m > 1) ? perf::state().spec_graph : perf::state().decode_graph;
-        const char* const reason = replay.error ? replay.error : fallback_msg;
-        model::record_graph_result(metric, replay, reason);
-        if (replay.status == model::GraphReplay::fallback) {
-            perf::state().note("decode_graph_fallback", reason);
-            launch();
-        }
+        model::replay_or_emit(state_->graphs, key, stream_.get(), metric,
+                              "decode_graph_fallback", fallback_msg, launch);
     };
 
     if (can_graph && active_engrams.empty()) {
@@ -696,7 +568,8 @@ const float* DeepSeekRuntime::run_step_impl(int m, bool allow_graph, bool record
                 static_cast<std::size_t>(m) * static_cast<std::size_t>(k_engram_total_heads);
             const std::size_t stage_bytes = total_rows * lw.engram_host.row_bytes();
             auto& stage = state_->engram_stages[static_cast<std::size_t>(eng.stage_idx)];
-            if (stage.capacity_bytes() < stage_bytes) stage.reserve(stage_bytes);
+            SEPPIA_CHECK(stage.capacity_bytes() >= stage_bytes,
+                         "deepseek::run_step: unbound Engram staging");
             HostTablePrefetchJob job{};
             job.slot = static_cast<int>(i);
             job.table = &lw.engram_host.host_table();

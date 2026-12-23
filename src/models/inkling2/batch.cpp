@@ -304,7 +304,7 @@ void Inkling2Runtime::init_batch_pool(const PoolConfig& cfg) {
     if (total_slots > 1) {
         state_->reallocate_fixed(total_slots, stream_.get());
     }
-    finalize_single_stream_graphs(bounds.reserved_ctx_tokens, bounds.initial_mapped_ctx_tokens);
+    bind_single_stream(bounds.reserved_ctx_tokens, bounds.initial_mapped_ctx_tokens);
     allocate_batch_state();
     state_->mapped_kv_pages = math::ceil_div(state_->max_ctx_tokens, k_page_tokens);
     state_->batch_pool_initialized = true;
@@ -700,121 +700,27 @@ void Inkling2Runtime::warm_batch_graphs(std::span<const int> slot_buckets,
                                         std::size_t vram_floor_bytes) {
     if (!cfg_.use_cuda_graphs || !state_->batch_pool_initialized) return;
 
-    constexpr std::size_t k_min_free_bytes = std::size_t{256} << 20;
-    const std::size_t stop_floor = std::max(vram_floor_bytes, k_min_free_bytes);
-    auto has_headroom = [&]() -> bool {
-        std::size_t free_bytes = 0;
-        std::size_t total_bytes = 0;
-        if (cudaMemGetInfo(&free_bytes, &total_bytes) != cudaSuccess) {
-            (void)cudaGetLastError();
-            return false;
-        }
-        if (free_bytes < stop_floor) {
-            perf::state().note("graph_warm_clamped",
-                               "inkling2: stopped boot batch graph pre-warm at VRAM floor");
-            return false;
-        }
-        return true;
-    };
-
-    std::vector<int> unique_slots;
-    for (int s : slot_buckets) {
-        if (s <= 0) continue;
-        const int sb = models::pick_slot_bucket(s, state_->max_slots);
-        if (std::find(unique_slots.begin(), unique_slots.end(), sb) == unique_slots.end()) {
-            unique_slots.push_back(sb);
-        }
-    }
-    if (unique_slots.empty()) {
-        for (int sb : {1, 2, 4, 8}) {
-            if (sb <= state_->max_slots) unique_slots.push_back(sb);
-        }
-    }
-
-    const bool has_taps = (drafter_ != nullptr && drafter_->has_taps());
-    const Stream stream = stream_.get();
-
-    auto warm_entry = [&](StepKind kind, int bucket_slots, int rows, bool is_spec, bool rec_taps,
-                          int requested_top_k) -> bool {
-        if (bucket_slots < 1 || bucket_slots > state_->max_slots || rows < bucket_slots ||
-            rows > state_->batch_logits_rows) {
-            return true;
-        }
-        if (is_spec && rows > state_->batch_stash_max_rows) return true;
-        if (step_graphs_.entries.size() >= k_step_graph_cache_cap) return false;
-
-        models::HeadQuery hq{};
-        hq.m = rows;
-        hq.top_k = requested_top_k;
-        hq.has_pruned = pruned_unembed_.ready;
-        hq.has_s8tc_q6k = dense::supports_s8tc_q6k_topk(weights_->unembed, rows, 1);
-        const models::HeadPath hp = models::select_head_path(hq);
-        const models::SamplerGraphKey sk{
-            .head_path = hp,
-            .pruned_top_k =
-                static_cast<uint16_t>(hp == models::HeadPath::dense_logits ? 0 : requested_top_k),
-        };
-        const StepGraphKey key{
-            .kind = kind,
-            .head = head_kind_from_sampler(sk),
-            .kv_format = state_->kv_format,
-            .bucket_slots = bucket_slots,
-            .rows = rows,
-            .top_k = static_cast<int>(sk.pruned_top_k),
-            .solo_slot_id = (kind == StepKind::batch_solo) ? 0 : -1,
-            .max_ctx_tokens = cfg_.max_ctx_tokens,
-            .history = false,
-            .record_taps = rec_taps,
-            .has_modifiers = false,
-            .has_bitmask = false,
-            .is_spec = is_spec,
-            .pruned_ws = pruned_unembed_.ready ? pruned_unembed_.ws.scratch : nullptr,
-        };
-        if (step_graphs_.contains(key)) return true;
-        if (!has_headroom()) return false;
-
-        BatchRequest warm_req{};
-        warm_req.bucket_slots = bucket_slots;
-        warm_req.verify_bucket_rows = is_spec ? rows : 0;
-        warm_req.active_slots = bucket_slots;
-        warm_req.total_rows = rows;
-        warm_req.record_taps = rec_taps;
-        warm_req.allow_graph = true;
-
-        StepGraphPayload local_payload{};
-        const auto replay = model::capture_only(
-            step_graphs_, key, stream,
-            [&] {
-                nn::Ctx c = nn::Ctx::over(state_->batch_scratch_arena.data(),
-                                          state_->batch_scratch_arena.capacity_bytes(), stream);
-                forward_step(c, key, &warm_req, &local_payload);
-            },
-            [&] { return local_payload; });
-        if (replay.status == model::GraphReplay::fallback) {
-            perf::state().note("graph_warm_capture_failed",
-                               replay.error ? replay.error
-                                            : "inkling2: boot batch graph capture fallback");
-        }
-        return true;
-    };
-
-    for (int sb : unique_slots) {
-        const StepKind kind = (sb == 1) ? StepKind::batch_solo : StepKind::batch_multi;
-        if (!warm_entry(kind, sb, sb, false, false, 1)) return;
-        if (!warm_entry(kind, sb, sb, false, false, 0)) return;
-        if (has_taps && !warm_entry(kind, sb, sb, false, true, 1)) return;
-    }
-
-    for (int sb : unique_slots) {
-        for (int r : verify_row_buckets) {
-            if (r < sb || r > sb * 8 || r > state_->batch_logits_rows ||
-                r > state_->batch_stash_max_rows) {
-                continue;
+    const bool taps = drafter_ && drafter_->has_taps();
+    step_graphs_.prepare(vram_floor_bytes, [&] {
+        prepare_single_stream_graphs();
+        for (int slots : slot_buckets) {
+            if (slots < 1 || slots > state_->max_slots) continue;
+            const bool fast = pruned_unembed_.ready ||
+                              dense::supports_s8tc_q6k_topk(weights_->unembed, slots, 1);
+            const int bindings = slots == 1 ? state_->max_slots : 1;
+            for (int first = 0; first < bindings; ++first) {
+                prepare_decode(*this, slots, fast, taps, first);
             }
-            if (!warm_entry(StepKind::batch_multi, sb, r, true, has_taps, 1)) return;
-            if (!warm_entry(StepKind::batch_multi, sb, r, true, has_taps, 0)) return;
+            for (int rows : verify_row_buckets) {
+                if (rows <= slots || rows > slots * kernels::control::k_max_decode_rows ||
+                    rows > state_->batch_logits_rows || rows > state_->batch_stash_max_rows) {
+                    continue;
+                }
+                prepare_batch(*this, {slots, rows, WarmHead::greedy, taps});
+                prepare_batch(*this, {slots, rows, WarmHead::dense, taps});
+            }
         }
-    }
+    });
 }
 
 }  // namespace seppia::models::inkling2

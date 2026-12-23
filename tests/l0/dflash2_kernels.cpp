@@ -651,6 +651,9 @@ void test_dflash2_host_codebooks_load_and_fallback(GpuContext& ctx) {
     const std::array<int32_t, 4> prompt_toks = {12, 34, 56, 78};
     struct ProposeOut { std::vector<int32_t> toks; int32_t cnt = 0; seppia::kernels::TreeSpec tree{}; };
     auto run_propose = [&](DFlash2& df, bool tree_mode) {
+        const std::array<int, 1> slots{1};
+        df.warm_slots(slots, 8, ctx.stream.get());
+        SEPPIA_TEST_EQ(df.length(), 0);
         df.reset(ctx.stream.get());
         df.set_tree_config(draft::TreeConfig{
             .enabled = tree_mode,
@@ -1532,6 +1535,14 @@ void test_compact_q4_vram_reserve_and_tiers(GpuContext& ctx) {
     SEPPIA_TEST_EQ(ok_df.num_shortlist_tiers(), 2);
     SEPPIA_TEST_EQ(ok_df.compact_q4_vocab(), k_shortlist_tier0 - k_shortlist_hot_slots);
     SEPPIA_TEST_EQ(test::perf_note_count("dflash2_compact_q4_skipped_vram"), std::size_t{0});
+    const std::array<int, 2> buckets{1, 2};
+    ok_df.init_slots(2, 0, ctx.stream.get());
+    SEPPIA_TEST_THROWS(ok_df.warm_slots(buckets, 8, ctx.stream.get(), std::size_t{1} << 60),
+                       admission::Exhausted);
+    ok_df.warm_slots(buckets, 8, ctx.stream.get());
+    SEPPIA_TEST_EQ(ok_df.length(), 0);
+    SEPPIA_TEST_THROWS(ok_df.warm_slots(buckets, 8, ctx.stream.get(), std::size_t{1} << 60),
+                       admission::Exhausted);
     ok_df.reset(ctx.stream.get());
     ok_df.note_prompt(prompt_toks, taps_d.get(), 0, ctx.stream.get());
     const draft::Proposal p_ok = ok_df.propose(55, 4, 0.0f, 1ULL, ctx.stream.get());
@@ -1550,6 +1561,7 @@ void test_compact_q4_vram_reserve_and_tiers(GpuContext& ctx) {
     SEPPIA_TEST_EQ(tight_df.num_shortlist_tiers(), 2);
     SEPPIA_TEST_EQ(tight_df.compact_q4_vocab(), 0);
     SEPPIA_TEST_EQ(test::perf_note_count("dflash2_compact_q4_skipped_vram"), std::size_t{1});
+    tight_df.warm_slots(std::span(buckets).first(1), 8, ctx.stream.get());
     tight_df.reset(ctx.stream.get());
     tight_df.note_prompt(prompt_toks, taps_d.get(), 0, ctx.stream.get());
     const draft::Proposal p_tight = tight_df.propose(55, 4, 0.0f, 1ULL, ctx.stream.get());
@@ -1563,25 +1575,25 @@ void test_compact_q4_vram_reserve_and_tiers(GpuContext& ctx) {
 void test_boot_graph_warm_budget_and_clean_state(GpuContext& ctx) {
     DeviceArray<int32_t> state_buf(std::vector<int32_t>{12345});
     DeviceArray<int32_t> src_buf(std::vector<int32_t>{99999});
-    model::GraphCache<int, std::monostate, 4> cache;
+    cuda::Graph graph;
 
     auto mutate_state = [&]() {
         CUDA_CHECK(cudaMemcpyAsync(state_buf.get(), src_buf.get(), sizeof(int32_t),
                                    cudaMemcpyDeviceToDevice, ctx.stream.get()));
     };
-    const auto cap = model::capture_only(cache, 1, ctx.stream.get(), mutate_state);
+    graph.capture(ctx.stream.get(), mutate_state);
     ctx.sync();
-    SEPPIA_TEST_CHECK(cap.status == model::GraphReplay::captured);
+    SEPPIA_TEST_CHECK(!graph.has_replayed());
     SEPPIA_TEST_EQ(state_buf.download()[0], 12345);
 
-    const auto hit = model::capture_only(cache, 1, ctx.stream.get(), mutate_state);
+    graph.instantiate(ctx.stream.get());
     ctx.sync();
-    SEPPIA_TEST_CHECK(hit.status == model::GraphReplay::hit);
+    SEPPIA_TEST_CHECK(graph.is_ready() && !graph.has_replayed());
     SEPPIA_TEST_EQ(state_buf.download()[0], 12345);
 
-    const auto replay = model::capture_or_replay(cache, 1, ctx.stream.get(), mutate_state);
+    graph.launch(ctx.stream.get());
     ctx.sync();
-    SEPPIA_TEST_CHECK(replay.status == model::GraphReplay::hit);
+    SEPPIA_TEST_CHECK(graph.has_replayed());
     SEPPIA_TEST_EQ(state_buf.download()[0], 99999);
 }
 

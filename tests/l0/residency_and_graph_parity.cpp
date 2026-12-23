@@ -169,11 +169,15 @@ void verify_graph_admission(const GpuContext& ctx) {
     ledger.verify();
     SEPPIA_TEST_EQ(account().owned_bytes, owned);
     SEPPIA_TEST_CHECK(cache.entries.empty());
-    result = model::capture_only(cache, 4, stream, [&] { emit(24); });
-    SEPPIA_TEST_EQ(result.status, GraphReplay::captured);
+    auto& uploaded = cache.entries.emplace_back();
+    uploaded.key = 4;
+    uploaded.graph.capture(stream, [&] { emit(24); });
+    uploaded.graph.instantiate(stream);
+    SEPPIA_TEST_CHECK(cache.contains(4) && !cache.prepared(4));
     check_marker(21);
     result = model::prepare_graph(cache, 4, stream, unexpected);
     SEPPIA_TEST_EQ(result.status, GraphReplay::hit);
+    SEPPIA_TEST_CHECK(cache.prepared(4));
     check_marker(24);
     emit(25);
     result = model::prepare_graph(cache, 4, stream, unexpected);
@@ -201,6 +205,10 @@ void verify_graph_admission(const GpuContext& ctx) {
     check_marker(32);
     SEPPIA_TEST_CHECK(cache.find(1)->is_required && cache.find(2)->is_required);
     SEPPIA_TEST_CHECK(cache.find(1)->graph.has_replayed() && cache.find(2)->graph.has_replayed());
+    SEPPIA_TEST_THROWS(cache.prepare(checked::add(total_bytes, 1), [&] {
+        (void)model::capture_or_replay(cache, 1, stream, unexpected);
+    }), Exhausted);
+    check_marker(32);
     SEPPIA_TEST_THROWS(cache.prepare(0, [&] {
         (void)model::capture_or_replay(cache, 3, stream, unexpected);
     }), Exhausted);

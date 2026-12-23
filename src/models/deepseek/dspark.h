@@ -1,14 +1,12 @@
 #pragma once
 
 #include "core/arena.h"
-#include "core/graph.h"
 #include "core/memory.h"
 #include "core/stream.h"
 #include "kernels/attn/mla.h"
 #include "models/common/pruned_head.h"
 #include "models/deepseek/arch.h"
 #include "models/deepseek/load.h"
-#include "models/deepseek/state.h"
 #include "seppia/draft.h"
 #include "seppia/gpu_facts.h"
 #include "seppia/model_config.h"
@@ -120,7 +118,7 @@ class DeepSeekDSpark final : public draft::Drafter {
   public:
     DeepSeekDSpark(std::unique_ptr<DSparkWeights> weights, const draft::SharedWeights& shared,
                    const draft::Settings& settings, const gpu::Facts& facts,
-                   const gpu::Paths& paths, bool use_cuda_graphs, Stream stream);
+                   const gpu::Paths& paths, Stream stream);
     ~DeepSeekDSpark() noexcept override;
 
     DeepSeekDSpark(const DeepSeekDSpark&) = delete;
@@ -173,7 +171,6 @@ class DeepSeekDSpark final : public draft::Drafter {
     draft::Settings settings_{};
     gpu::Facts facts_{};
     gpu::Paths paths_{};
-    bool use_cuda_graphs_ = true;
     int max_draft_tokens_ = k_dspark_max_draft;
     int ring_slots_ = k_window_ring_slots;
     uint64_t fingerprint_ = 0;
@@ -209,7 +206,6 @@ class DeepSeekDSpark final : public draft::Drafter {
     cuda::DeviceBuffer sparse_ids_dev_;
     cuda::DeviceBuffer sparse_probs_dev_;
     cuda::DeviceBuffer markov_feat_dev_;
-    GraphCache graphs_;
 
     std::vector<int32_t> ctx_tokens_;
     std::vector<std::vector<std::byte>> ckpt_rings_;

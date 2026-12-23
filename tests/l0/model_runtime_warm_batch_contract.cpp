@@ -315,8 +315,12 @@ void test_deepseek_warm_batch_graphs(const GpuContext& gpu, bool with_engram) {
 
     rt.clear_caches();
     SEPPIA_TEST_EQ(rt.graph_cache_size(), std::size_t{0});
-    rt.warm_batch_graphs(slot_buckets, verify_buckets, std::size_t{1} << 60);
+    SEPPIA_TEST_THROWS(
+        rt.warm_batch_graphs(slot_buckets, verify_buckets, std::size_t{1} << 60),
+        admission::Exhausted);
     SEPPIA_TEST_EQ(rt.graph_cache_size(), std::size_t{0});
+    rt.warm_batch_graphs(slot_buckets, verify_buckets);
+    SEPPIA_TEST_EQ(rt.graph_cache_size(), warmed);
 }
 
 }  // namespace

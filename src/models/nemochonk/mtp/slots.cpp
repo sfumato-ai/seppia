@@ -125,8 +125,7 @@ void MtpDrafter::warm_slots(std::span<const int> slot_counts, int verify_row_cap
         rt_.weights().spill_moe->begin_window(s);
     }
     batch_staging_.warm_batch_graphs(
-        batch_graphs_, slot_counts, k_base_buckets, slot_pool_.slot_count(), steps,
-        vram_floor_bytes, "nemochonk::mtp: stopped boot slot graph pre-warm at VRAM floor", stream,
+        batch_graphs_, slot_counts, k_base_buckets, slot_pool_, steps, vram_floor_bytes, stream,
         [&](int exec_slots) {
             return MtpGraphKey{MtpGraphMode::batch_propose, 0, steps, 0, nullptr, exec_slots, false,
                                bh.flags, 0};

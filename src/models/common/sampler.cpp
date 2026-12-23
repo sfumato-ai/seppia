@@ -27,9 +27,10 @@ struct BumpCalc {
 };
 
 template <class Fn>
-void prepare_slots(ModelRuntime& runtime, int slots, int rows, Fn&& dispatch) {
+void prepare_slots(ModelRuntime& runtime, int first_slot, int slots, int rows, Fn&& dispatch) {
     const auto spec = runtime.batch_spec();
-    if (slots < 1 || slots > std::min(spec.max_slots, k_max_active_slots) ||
+    if (first_slot < 0 || first_slot >= spec.max_slots ||
+        slots < 1 || slots > std::min(spec.max_slots - first_slot, k_max_active_slots) ||
         rows < slots || rows > k_max_spec_verify_rows || spec.page_tokens < 1) {
         throw std::invalid_argument("invalid preparation batch");
     }
@@ -39,8 +40,8 @@ void prepare_slots(ModelRuntime& runtime, int slots, int rows, Fn&& dispatch) {
     const auto clear = [&] {
         cuda::sync_setup(runtime.stream());
         for (int i = 0; i < slots; ++i) {
-            runtime.reset_slot(i);
-            runtime.set_slot_pages(i, {});
+            runtime.reset_slot(first_slot + i);
+            runtime.set_slot_pages(first_slot + i, {});
         }
         cuda::sync_setup(runtime.stream());
     };
@@ -53,9 +54,9 @@ void prepare_slots(ModelRuntime& runtime, int slots, int rows, Fn&& dispatch) {
             if (page + need > spec.mapped_kv_pages) {
                 throw std::logic_error("preparation batch exceeds mapped KV pages");
             }
-            runtime.reset_slot(i);
-            runtime.set_slot_pages(i, std::span(pages).subspan(page, need));
-            inputs[i] = {.slot_id = i, .draft_tokens = count - 1, .offset_rows = offset};
+            runtime.reset_slot(first_slot + i);
+            runtime.set_slot_pages(first_slot + i, std::span(pages).subspan(page, need));
+            inputs[i] = {.slot_id = first_slot + i, .draft_tokens = count - 1, .offset_rows = offset};
             offset += count;
             page += need;
         }
@@ -71,16 +72,15 @@ void prepare_slots(ModelRuntime& runtime, int slots, int rows, Fn&& dispatch) {
 
 void prepare_solo(ModelRuntime& runtime, int rows,
                   const std::function<void(std::span<const int32_t>)>& dispatch) {
-    prepare_slots(runtime, 1, rows, [&](const auto&) {
+    prepare_slots(runtime, 0, 1, rows, [&](const auto&) {
         const std::vector<int32_t> tokens(rows);
-        runtime.set_inputs(tokens, 0);
         dispatch(tokens);
     });
 }
 
 void prepare_batch(ModelRuntime& runtime, WarmBatch batch) {
-    const auto [slots, rows, head, record_taps, use_tree, allow_graph] = batch;
-    prepare_slots(runtime, slots, rows, [&](std::span<const SlotInput> inputs) {
+    const auto [slots, rows, head, record_taps, use_tree, allow_graph, first_slot] = batch;
+    prepare_slots(runtime, first_slot, slots, rows, [&](std::span<const SlotInput> inputs) {
         const bool masked = head == WarmHead::masked;
         const int stride = masked ? math::ceil_div(runtime.vocab_size(), 32) : 0;
         std::vector<uint32_t> masks(checked::mul(slots, stride), ~uint32_t{0});
@@ -113,14 +113,36 @@ void prepare_batch(ModelRuntime& runtime, WarmBatch batch) {
     });
 }
 
-void prepare_decode(ModelRuntime& runtime, int slots, bool fast_head, bool record_taps) {
-    prepare_batch(runtime, {slots, slots});
-    prepare_batch(runtime, {slots, slots, WarmHead::masked});
+void prepare_decode(ModelRuntime& runtime, int slots, bool fast_head, bool record_taps,
+                    int first_slot) {
+    WarmBatch batch{.slots = slots, .rows = slots, .first_slot = first_slot};
+    prepare_batch(runtime, batch);
+    batch.head = WarmHead::masked;
+    prepare_batch(runtime, batch);
     if (fast_head) {
-        prepare_batch(runtime, {slots, slots, WarmHead::dense});
-        prepare_batch(runtime, {slots, slots, WarmHead::topk});
+        batch.head = WarmHead::dense;
+        prepare_batch(runtime, batch);
+        batch.head = WarmHead::topk;
+        prepare_batch(runtime, batch);
     }
-    if (record_taps) prepare_batch(runtime, {slots, slots, WarmHead::greedy, true});
+    if (record_taps) {
+        batch.head = WarmHead::greedy;
+        batch.record_taps = true;
+        prepare_batch(runtime, batch);
+    }
+}
+
+void prepare_verify(ModelRuntime& runtime, int slots, int rows, bool fast_head, bool record_taps,
+                    bool use_tree) {
+    prepare_batch(runtime, {slots, rows, WarmHead::greedy, record_taps});
+    if (fast_head) {
+        prepare_batch(runtime, {slots, rows, WarmHead::topk, record_taps});
+        prepare_batch(runtime, {slots, rows, WarmHead::dense, record_taps});
+    }
+    if (use_tree) {
+        prepare_batch(runtime, {slots, rows, WarmHead::greedy, record_taps, true});
+        if (fast_head) prepare_batch(runtime, {slots, rows, WarmHead::topk, record_taps, true});
+    }
 }
 
 void LogitModifier::begin(const PenaltyBuf& buf, const Sampling& sampling,

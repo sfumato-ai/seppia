@@ -61,6 +61,7 @@ inline constexpr int k_lm_head_strip_rows = 8;
 inline constexpr int k_evict_tree_m = draft::DraftPolicy::k_evict_tree_rows;
 inline constexpr int k_graph_top_k = kernels::head::pruned::k_max_top_k;
 inline constexpr int k_step_graph_cache_cap = 160;
+inline constexpr int k_short_prefill_tokens = 16;
 
 struct StepInDev {
     int32_t tokens[k_max_step_rows]{};

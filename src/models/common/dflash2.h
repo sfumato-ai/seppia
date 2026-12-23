@@ -290,6 +290,8 @@ class DFlash2 final : public draft::Drafter {
     int resolved_tree_evict_nodes(int target_nodes) const noexcept;
     void launch_draft(int32_t anchor_token, const int32_t* anchor_dev, int token_pos,
                       float temperature, uint64_t seed, Stream stream);
+    void prepare_draft_buckets(std::span<const int> slot_counts, int verify_row_cap, Stream stream);
+    void prepare_commit_buckets(int verify_row_cap, Stream stream);
     void ensure_graph(Stream stream);
     void ensure_tree_graph(Stream stream, int max_nodes_tier);
     void launch_draft_graph(Stream stream);

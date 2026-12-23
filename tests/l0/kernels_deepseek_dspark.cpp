@@ -12,7 +12,6 @@
 #include <cstdint>
 #include <cstdio>
 #include <string_view>
-#include <unordered_map>
 #include <vector>
 
 using namespace seppia;
@@ -243,14 +242,13 @@ void test_r6b_graph_key_source_mask() {
     c.source_mode_mask = 0x154u;
     SEPPIA_TEST_CHECK(!(a == c));
 
-    std::unordered_map<GraphKey, int, GraphKeyHash> cache;
-    cache[a] = 1;
-    cache[b] = 2;
-    cache[c] = 3;
-    SEPPIA_TEST_EQ(cache.size(), std::size_t{3});
-    SEPPIA_TEST_EQ(cache[a], 1);
-    SEPPIA_TEST_EQ(cache[b], 2);
-    SEPPIA_TEST_EQ(cache[c], 3);
+    model::GraphCache<GraphKey, int> cache;
+    cache.entries.emplace_back().key = a;
+    cache.entries.emplace_back().key = b;
+    cache.entries.emplace_back().key = c;
+    SEPPIA_TEST_EQ(cache.find(a), &cache.entries[0]);
+    SEPPIA_TEST_EQ(cache.find(b), &cache.entries[1]);
+    SEPPIA_TEST_EQ(cache.find(c), &cache.entries[2]);
 }
 
 }  // namespace

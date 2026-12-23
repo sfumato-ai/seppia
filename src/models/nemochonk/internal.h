@@ -98,8 +98,6 @@ enum StepFlags : uint16_t {
     k_step_sparse_dsa = 1u << 1,
     k_step_mtp_sparse = 1u << 2,
     k_step_has_edit = 1u << 3,
-    k_step_has_modifiers = 1u << 4,
-    k_step_has_bitmask = 1u << 5,
     k_step_defer_gdp = 1u << 6,
     k_step_mtp_q4_head = 1u << 7,
     k_step_mtp_early_stop = 1u << 8,

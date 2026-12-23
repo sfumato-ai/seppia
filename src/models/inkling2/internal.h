@@ -777,7 +777,8 @@ class Inkling2Runtime final : public ModelRuntime {
                        bool emit_last_logits, int slot_id = 0,
                        const int32_t* block_table = nullptr, float* logits_dst = nullptr);
     std::size_t measure_prefill_scratch(int max_chunk);
-    void finalize_single_stream_graphs(int reserved_ctx_tokens, int initial_mapped_ctx_tokens);
+    void bind_single_stream(int reserved_ctx_tokens, int initial_mapped_ctx_tokens);
+    void prepare_single_stream_graphs();
     void invalidate_kv_graphs();
     void allocate_batch_state();
     std::size_t measure_batch_scratch_bytes(int max_rows);

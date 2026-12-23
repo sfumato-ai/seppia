@@ -112,60 +112,45 @@ void DFlash2::init_slots(int neural_slots, int suffix_slots, Stream stream) {
 void DFlash2::warm_slots(std::span<const int> slot_counts, int verify_row_cap, Stream stream,
                          std::size_t vram_floor_bytes) {
     last_stream_ = stream;
-    if (!use_cuda_graphs_ || cfg_.num_layers > k_max_batch_layers || slot_counts.empty()) return;
-    if (batch_io_pinned_.data() == nullptr || !batch_draft_done_) {
-        init_slots(slot_count_, 0, stream);
-    }
-
-    kernels::prewarm_topk_attributes();
-    sync_active_shortlist(stream);
-
-    constexpr std::size_t k_graph_warm_min_free_bytes = std::size_t{256} << 20;
-    const std::size_t stop_floor_bytes = std::max(vram_floor_bytes, k_graph_warm_min_free_bytes);
-    auto has_warm_headroom = [&]() -> bool {
-        std::size_t free_bytes = 0;
-        std::size_t total_bytes = 0;
-        if (cudaMemGetInfo(&free_bytes, &total_bytes) != cudaSuccess) {
-            (void)cudaGetLastError();
-            return false;
+    if (!use_cuda_graphs_ || slot_counts.empty()) return;
+    batch_draft_graphs_.prepare(vram_floor_bytes, [&] {
+        if (batch_io_pinned_.data() == nullptr || !batch_draft_done_) {
+            init_slots(slot_count_, 0, stream);
         }
-        if (free_bytes < stop_floor_bytes) {
-            perf::state().note("graph_warm_clamped",
-                               "dflash2: stopped boot slot graph pre-warm at VRAM floor");
-            return false;
-        }
-        return true;
-    };
+        kernels::prewarm_topk_attributes();
+        sync_active_shortlist(stream);
 
+        auto clear = [&] {
+            for (int i = 0; i < slot_count_; ++i) reset_slot(i, stream);
+            CUDA_CHECK(cudaMemsetAsync(params_dev_, 0, sizeof(DeviceParams), stream));
+            CUDA_CHECK(cudaMemsetAsync(batch_params_dev_, 0, sizeof(BatchDeviceParams), stream));
+            cuda::sync_setup(stream);
+        };
+        try {
+            ensure_graph(stream);
+            if (cfg_.num_layers <= k_max_batch_layers) {
+                prepare_draft_buckets(slot_counts, verify_row_cap, stream);
+                if (ctx_kv_proj_dev_ && commit_taps_stage_dev_) {
+                    batch_commit_graphs_.prepare(vram_floor_bytes, [&] {
+                        prepare_commit_buckets(verify_row_cap, stream);
+                    });
+                }
+            }
+        } catch (...) {
+            clear();
+            throw;
+        }
+        clear();
+    });
+}
+
+void DFlash2::prepare_draft_buckets(std::span<const int> slot_counts, int verify_row_cap,
+                                    Stream stream) {
     auto* host_params = reinterpret_cast<BatchDeviceParams*>(batch_io_pinned_.data());
     const int tier_count = std::max(1, num_tiers_);
-    bool warmed_any = false;
-    bool clamped = false;
-
-    std::array<int, 8> bucket_list{};
-    int bucket_count = 0;
-    auto push_bucket = [&](int raw_slots) {
-        const int b = bucket_batch_slots(raw_slots, slot_count_);
-        if (b <= 0 || b > slot_count_) return;
-        for (int i = 0; i < bucket_count; ++i) {
-            if (bucket_list[static_cast<std::size_t>(i)] == b) return;
-        }
-        if (bucket_count < static_cast<int>(bucket_list.size())) {
-            bucket_list[static_cast<std::size_t>(bucket_count++)] = b;
-        }
-    };
-    for (int base_b : {2, 4, 8}) {
-        if (base_b <= slot_count_) push_bucket(base_b);
-    }
-    for (int active_slot_count : slot_counts) {
-        if (active_slot_count > 0 && active_slot_count <= slot_count_) {
-            push_bucket(active_slot_count);
-        }
-    }
-
-    for (int bi = 0; bi < bucket_count; ++bi) {
-        if (clamped) break;
-        const int active_slot_count = bucket_list[static_cast<std::size_t>(bi)];
+    for (int count : slot_counts) {
+        if (count < 1 || count > slot_count_) continue;
+        const int active_slot_count = bucket_batch_slots(count, slot_count_);
         const int slot_row_cap =
             (active_slot_count >= 5 && verify_row_cap > 32) ? 32 : verify_row_cap;
         const int lin_block = batch_block_size(active_slot_count, slot_row_cap, cfg_.block_size);
@@ -198,7 +183,6 @@ void DFlash2::warm_slots(std::span<const int> slot_counts, int verify_row_cap, S
         }
         for (int ci = 0; ci < config_count; ++ci) {
             const auto [target_nodes, is_tree] = configs[static_cast<std::size_t>(ci)];
-            if (clamped) break;
             const int block_tokens = is_tree ? std::min(cfg_.block_size, target_nodes) : target_nodes;
             const int tree_tier = is_tree ? (target_nodes <= 16 ? 16 : 64) : 0;
             if (block_tokens < 2 || active_slot_count * block_tokens > k_max_batch_draft_rows) {
@@ -206,7 +190,7 @@ void DFlash2::warm_slots(std::span<const int> slot_counts, int verify_row_cap, S
             }
             bool need_any_tier = false;
             for (int tier = 0; tier < tier_count; ++tier) {
-                if (!batch_draft_graphs_.contains(
+                if (!batch_draft_graphs_.prepared(
                         BatchGraphKey{active_slot_count, block_tokens, tier, is_tree, tree_tier})) {
                     need_any_tier = true;
                     break;
@@ -239,82 +223,63 @@ void DFlash2::warm_slots(std::span<const int> slot_counts, int verify_row_cap, S
 
             for (int tier = 0; tier < tier_count; ++tier) {
                 const BatchGraphKey key{active_slot_count, block_tokens, tier, is_tree, tree_tier};
-                if (batch_draft_graphs_.contains(key)) continue;
-                if (!has_warm_headroom()) {
-                    clamped = true;
-                    break;
-                }
+                if (batch_draft_graphs_.prepared(key)) continue;
                 auto run_pass = [&]() {
                     nn::Ctx ctx = nn::Ctx::over(scratch_base_, scratch_bytes_, stream);
                     run_draft_pass(ctx, tier, is_tree, active_slot_count, block_tokens, tree_tier);
                 };
                 run_pass();
                 cuda::sync_setup(stream);
-                const auto replay = model::capture_only(batch_draft_graphs_, key, stream, run_pass);
-                if (replay.status == model::GraphReplay::fallback) {
-                    perf::state().note("graph_warm_capture_failed",
-                                       replay.error ? replay.error : "dflash2: boot capture fallback");
-                }
-                warmed_any = true;
+                (void)model::prepare_graph(batch_draft_graphs_, key, stream, run_pass);
             }
         }
     }
+}
 
-    if (warmed_any) {
-        CUDA_CHECK(cudaMemsetAsync(batch_params_dev_, 0, sizeof(BatchDeviceParams), stream));
+void DFlash2::prepare_commit_buckets(int verify_row_cap, Stream stream) {
+    const int stage_rows = std::min(ctx_kv_proj_max_rows_, k_max_batch_draft_rows);
+    const int rows = verify_row_cap > 0 ? std::min(stage_rows, verify_row_cap) : stage_rows;
+    if (rows <= 0) return;
+    const int stride = cfg_.num_taps() * cfg_.hidden_size;
+    CUDA_CHECK(cudaMemsetAsync(commit_taps_stage_dev_, 0,
+                               static_cast<std::size_t>(stage_rows) * stride * sizeof(uint16_t),
+                               stream));
+    const auto* taps = reinterpret_cast<const uint16_t*>(commit_taps_stage_dev_);
+    const std::vector<int32_t> tokens(rows, cfg_.mask_token_id);
+    std::array<draft::ObserveSlot, k_max_batch_draft_slots> slots{};
+    for (int first = 1; first <= rows;) {
+        const int bucket = pick_commit_proj_bucket(first, stage_rows);
+        const int n = std::min(rows, bucket);
+        first = bucket + 1;
+        const int count = std::min(slot_count_, n);
+        const bool direct = count == 1 && n <= cfg_.block_size && n <= ring_slots_;
+        const BatchCommitGraphKey projected{bucket, false};
+        const BatchCommitGraphKey fused{bucket, true};
+        const bool project = supports_bg_context_proj(n) &&
+                             !batch_commit_graphs_.prepared(projected);
+        const bool fuse = !direct && !batch_commit_graphs_.prepared(fused);
+        if (!project && !fuse) continue;
+
+        int offset = 0;
+        for (int i = 0; i < count; ++i) {
+            const int accepted = n / count + (i < n % count);
+            slots[i] = {i, 1, offset, accepted};
+            offset += accepted;
+        }
+        // The live store consumes actual ring descriptors. Project valid tap rows
+        // before replaying either the preprojected or the fused commit dispatch.
+        nn::Ctx ctx = nn::Ctx::over(scratch_base_, scratch_bytes_, stream);
+        run_commit_proj(ctx, commit_taps_stage_dev_, bucket);
         cuda::sync_setup(stream);
-    }
-
-    if (!clamped && ctx_kv_proj_dev_ != nullptr && commit_taps_stage_dev_ != nullptr) {
-        const int stage_rows = std::min(ctx_kv_proj_max_rows_, k_max_batch_draft_rows);
-        const std::size_t stage_bytes = static_cast<std::size_t>(stage_rows) *
-                                        static_cast<std::size_t>(cfg_.num_taps()) *
-                                        static_cast<std::size_t>(cfg_.hidden_size) *
-                                        sizeof(__nv_bfloat16);
-        CUDA_CHECK(cudaMemsetAsync(commit_taps_stage_dev_, 0, stage_bytes, stream));
-        if (batch_params_dev_ != nullptr && cfg_.num_layers <= k_max_batch_layers) {
-            CUDA_CHECK(cudaMemsetAsync(batch_params_dev_->commit_rings, 0,
-                                       sizeof(batch_params_dev_->commit_rings), stream));
+        const auto commit = [&] {
+            observe_slots(std::span(slots).first(count), std::span(tokens).first(n), taps,
+                          stride, stream);
+        };
+        if (project) {
+            note_context_preprojected(taps, n);
+            commit();
         }
-        for (bool include_proj : {false, true}) {
-            for (int b : {4, 8, 12, 16, 20, 24, 32, 48}) {
-                if (b > stage_rows) break;
-                const BatchCommitGraphKey key{b, include_proj};
-                if (batch_commit_graphs_.contains(key)) continue;
-                if (!has_warm_headroom()) break;
-                auto run_commit_graph = [&]() {
-                    if (include_proj) {
-                        nn::Ctx ctx = nn::Ctx::over(scratch_base_, scratch_bytes_, stream);
-                        run_commit_proj(ctx, commit_taps_stage_dev_, b);
-                    }
-                    if (batch_params_dev_ != nullptr && cfg_.num_layers <= k_max_batch_layers) {
-                        for (int l = 0; l < cfg_.num_layers; ++l) {
-                            const LayerWeights& ly = layers_[static_cast<std::size_t>(l)];
-                            const __nv_bfloat16* kv =
-                                ctx_kv_proj_dev_ +
-                                static_cast<std::size_t>(l) *
-                                    static_cast<std::size_t>(ctx_kv_proj_layer_stride_elems_);
-                            kernels::fused_kv_norm_rope_store_dev(
-                                kv, ly.k_norm.weight, &batch_params_dev_->commit_rings[l], b,
-                                cfg_.num_kv_heads, cfg_.head_dim, cfg_.rms_norm_eps,
-                                cfg_.rope_theta, layer_ring_slots_[static_cast<std::size_t>(l)],
-                                stream, cfg_.uses_rope(l));
-                        }
-                    }
-                };
-                if (include_proj) {
-                    run_commit_graph();
-                    cuda::sync_setup(stream);
-                }
-                const auto replay =
-                    model::capture_only(batch_commit_graphs_, key, stream, run_commit_graph);
-                if (replay.status == model::GraphReplay::fallback) {
-                    perf::state().note("graph_warm_capture_failed",
-                                       replay.error ? replay.error
-                                                    : "dflash2: batch commit graph capture fallback");
-                }
-            }
-        }
+        if (fuse) commit();
     }
 }
 

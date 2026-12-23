@@ -1310,6 +1310,7 @@ void Runtime::warm_batch_graphs(std::span<const int> slot_buckets,
             key.kv_generation = state_->kv_generation;
             key.edit_plan_hash = edit_plan_.hash;
             prepare_solo(*this, rows, [&](std::span<const int32_t> tokens) {
+                set_inputs(tokens, 0);
                 stage_step_in(stream);
                 if (weights_->embed_on_host) {
                     auto c = nn::Ctx::over(state_->decode_scratch.data(),

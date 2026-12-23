@@ -1057,7 +1057,6 @@ DFlash2::DFlash2(const draft::Settings& settings, const gpu::Facts& facts, bool 
     }
     fingerprint_hash_ = fp;
 
-    if (use_cuda_graphs_) ensure_graph(stream);
     drain_guard.armed = false;
 
     std::string exl3_note;

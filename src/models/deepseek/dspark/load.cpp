@@ -319,14 +319,12 @@ std::unique_ptr<DSparkWeights> load_dspark_weights(const std::filesystem::path& 
 
 DeepSeekDSpark::DeepSeekDSpark(std::unique_ptr<DSparkWeights> weights,
                                const draft::SharedWeights& shared, const draft::Settings& settings,
-                               const gpu::Facts& facts, const gpu::Paths& paths,
-                               bool use_cuda_graphs, Stream stream)
+                               const gpu::Facts& facts, const gpu::Paths& paths, Stream stream)
     : weights_(std::move(weights)),
       shared_(shared),
       settings_(settings),
       facts_(facts),
       paths_(paths),
-      use_cuda_graphs_(use_cuda_graphs),
       max_draft_tokens_(std::clamp(settings.max_tokens > 0 ? settings.max_tokens : k_dspark_max_draft,
                                    1, k_dspark_max_draft)),
       main_stream_(stream),
@@ -390,7 +388,6 @@ DeepSeekDSpark::DeepSeekDSpark(std::unique_ptr<DSparkWeights> weights,
 DeepSeekDSpark::~DeepSeekDSpark() noexcept {
     if (main_stream_ != nullptr) cuda::drain_teardown(main_stream_);
     if (side_stream_.get() != nullptr) cuda::drain_teardown(side_stream_.get());
-    graphs_.clear();
 }
 
 void DeepSeekDSpark::init_meta_storage() {

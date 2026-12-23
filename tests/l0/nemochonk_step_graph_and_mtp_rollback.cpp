@@ -1235,7 +1235,9 @@ void test_spilled_iq3_xxs_gguf_prefill_decode_and_policy(const GpuContext& gpu) 
 
         rt.clear_caches();
         SEPPIA_TEST_EQ(rt.step_graph_cache_size(), std::size_t{0});
-        rt.warm_batch_graphs(slot_buckets, verify_buckets, std::size_t{1} << 60);
+        SEPPIA_TEST_THROWS(
+            rt.warm_batch_graphs(slot_buckets, verify_buckets, std::size_t{1} << 60),
+            admission::Exhausted);
         SEPPIA_TEST_EQ(rt.step_graph_cache_size(), std::size_t{0});
     }
 }

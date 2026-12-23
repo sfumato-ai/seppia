@@ -81,8 +81,10 @@ struct GraphCache {
         int device = -1;
         CUDA_CHECK(cudaGetDevice(&device));
         auto& ledger = cuda::memory_ledger();
-        const admission::Ledger::Budget budget(
-            ledger, {{{admission::ResourceKind::device, device}, floor_bytes, {}}});
+        const admission::Resource target{admission::ResourceKind::device, device};
+        const admission::Ledger::Budget budget(ledger, {{target, floor_bytes, {}}});
+        ledger.refresh(cuda::observe_memory, false, {&target, 1});
+        ledger.verify();
         struct Restore {
             bool& active;
             ~Restore() { active = false; }
@@ -126,6 +128,11 @@ struct GraphCache {
         return it == entries.end() ? nullptr : &*it;
     }
 
+    bool prepared(const Key& key) {
+        const auto* entry = find(key);
+        return entry && entry->is_required && entry->graph.has_replayed();
+    }
+
     void touch(Entry& entry) {
         if (entry.is_required) return;
         if (preparing) entry.is_required = true;
@@ -150,7 +157,7 @@ struct GraphCache {
     std::size_t clock_ = 0;
 };
 
-enum class GraphUse { replay, upload, prepare };
+enum class GraphUse { replay, prepare };
 
 template <GraphUse mode = GraphUse::prepare, class Key, class Payload, std::size_t MaxEntries,
           class RunFn, class MakePayload = std::nullptr_t>
@@ -180,7 +187,7 @@ GraphCaptureResult prepare_graph(GraphCache<Key, Payload, MaxEntries>& cache, co
     }
     if constexpr (!std::is_same_v<MakePayload, std::nullptr_t>) next.payload = make_payload();
     next.graph.instantiate(stream);
-    if constexpr (mode != GraphUse::upload) next.graph.launch(stream);
+    next.graph.launch(stream);
 
     cache.touch(next);
     if (slot) {
@@ -204,19 +211,6 @@ GraphCaptureResult capture_or_replay(GraphCache<Key, Payload, MaxEntries>& cache
         return {GraphReplay::hit, nullptr};
     }
     return prepare_graph<GraphUse::replay>(cache, key, stream, std::forward<RunFn>(run_capture),
-                                          std::forward<MakePayload>(make_payload), out_entry);
-}
-
-template <class Key, class Payload, std::size_t MaxEntries, class RunFn, class MakePayload = std::nullptr_t>
-GraphCaptureResult capture_only(GraphCache<Key, Payload, MaxEntries>& cache, const Key& key,
-                                Stream stream, RunFn&& run_capture, MakePayload&& make_payload = nullptr,
-                                GraphCacheEntry<Key, Payload>** out_entry = nullptr) {
-    if (auto* hit = cache.find(key)) {
-        hit->is_required = true;
-        if (out_entry) *out_entry = hit;
-        return {GraphReplay::hit, nullptr};
-    }
-    return prepare_graph<GraphUse::upload>(cache, key, stream, std::forward<RunFn>(run_capture),
                                           std::forward<MakePayload>(make_payload), out_entry);
 }
 
