@@ -236,6 +236,44 @@ void test_dense_allocations() {
                        std::runtime_error);
     const model::DensePlanes overflow{std::numeric_limits<std::size_t>::max() - 255u, 256u};
     SEPPIA_TEST_THROWS(overflow.reserved_bytes(), std::overflow_error);
+    SEPPIA_TEST_THROWS(overflow.payload_bytes(), std::overflow_error);
+    auto cursor = Bump::measure();
+    cursor.offset = std::numeric_limits<std::size_t>::max() - 3;
+    SEPPIA_TEST_THROWS(model::bump_offset(cursor, 1, 8), std::overflow_error);
+    SEPPIA_TEST_EQ(cursor.offset, std::numeric_limits<std::size_t>::max() - 3);
+    SEPPIA_TEST_THROWS(model::bump_offset(cursor, 5, 1), std::overflow_error);
+    SEPPIA_TEST_EQ(cursor.offset, std::numeric_limits<std::size_t>::max() - 3);
+}
+
+void test_dense_cursor_alignment() {
+    alignas(256) std::array<std::byte, 4096> backing{};
+    constexpr std::size_t widths[] = {0, 1, 255, 256, 257, 511, 512, 513};
+    for (std::size_t prefix = 0; prefix < 256; ++prefix) {
+        for (auto data : widths) {
+            for (auto scales : widths) {
+                for (auto swizzled : widths) {
+                    const model::DensePlanes planes{data, scales, swizzled};
+                    const auto start = prefix ? 256u : 0u;
+                    const auto scale_at = start + expected_aligned(data);
+                    const auto swizzle_at = scale_at + expected_aligned(scales);
+                    const auto end = swizzled ? swizzle_at + swizzled
+                                            : (scales ? scale_at + scales : start + data);
+                    auto measured = Bump::measure();
+                    measured.alloc(prefix);
+                    planes.bind(measured);
+                    SEPPIA_TEST_EQ(measured.offset, end);
+                    SEPPIA_TEST_EQ(measured.used_bytes(), expected_aligned(end));
+                    auto bounded = Bump::over(backing.data(), end);
+                    bounded.alloc(prefix);
+                    const auto dst = planes.bind(bounded);
+                    SEPPIA_TEST_EQ(dst.data, backing.data() + start);
+                    SEPPIA_TEST_EQ(dst.scales, scales ? backing.data() + scale_at : nullptr);
+                    SEPPIA_TEST_EQ(dst.swizzled, swizzled ? backing.data() + swizzle_at : nullptr);
+                    SEPPIA_TEST_EQ(bounded.offset, end);
+                }
+            }
+        }
+    }
 }
 
 using weights::Storage;
@@ -275,6 +313,46 @@ constexpr auto k_gguf_rows = std::to_array<EncodedRow>({
     k_mxfp4,                       {40, Storage::nvfp4_ggml, 144},
     {42, Storage::q2_0, 72},       {43, Storage::fp8_e4m3, 256},  {46, Storage::mxfp8_ggml, 264},
 });
+
+void test_weight_axes() {
+    using C = weights::Container;
+    for (const auto& format : k_gguf_rows) {
+        for (const auto rows : {1, 15, 16, 17, 127, 128, 129, 512}) {
+            const auto payload = format.bytes_per_256 * rows;
+            checkpoint::TensorInfo t{.name = "matrix.weight", .storage = format.storage,
+                                     .source_container = C::gguf, .shape = {256, rows, 1, 1},
+                                     .bytes = payload};
+            const auto check = [&] { model::check_tensor(t, {rows, 256}); };
+            const auto embedding = [&] { return model::host_embedding_layout(t, rows, 256); };
+            check();
+            const bool is_native = !(format.ggml >= 24 && format.ggml <= 27) &&
+                                   format.ggml != 40 && format.ggml != 43 && format.ggml != 46;
+            SEPPIA_TEST_EQ(embedding().has_value(), is_native);
+            if (is_native) {
+                const auto bytes = format.storage == Storage::f32 ? payload / 2 : payload;
+                SEPPIA_TEST_EQ(embedding()->bytes, bytes);
+            }
+            for (const auto bytes : {payload - 1, payload + 1}) {
+                t.bytes = bytes;
+                SEPPIA_TEST_THROWS(check(), std::runtime_error);
+                SEPPIA_TEST_THROWS(DenseTensor(t, DenseRole::dense), std::runtime_error);
+                if (is_native) SEPPIA_TEST_THROWS(embedding(), std::runtime_error);
+            }
+            t.bytes = payload;
+            std::swap(t.shape[0], t.shape[1]);
+            SEPPIA_TEST_THROWS(check(), std::runtime_error);
+            if (is_native) SEPPIA_TEST_THROWS(embedding(), std::runtime_error);
+            t.source_container = C::safetensors;
+            SEPPIA_TEST_THROWS(check(), std::runtime_error);
+            t.shape.resize(2);
+            check();
+            SEPPIA_TEST_EQ(embedding().has_value(), is_native);
+        }
+    }
+    constexpr auto k_extent = std::numeric_limits<int64_t>::max();
+    const checkpoint::TensorInfo overflow{.shape = {k_extent, 3, 1}, .bytes = 1};
+    SEPPIA_TEST_THROWS(model::check_tensor(overflow, {k_extent, 3, 1}), std::overflow_error);
+}
 
 std::size_t gguf_experts(const FamilyFixtureSpec& spec) {
     if (spec.id == ArchFamily::inkling2) return inkling2::k_experts;
@@ -1851,6 +1929,61 @@ void test_exl3_head() {
     SEPPIA_TEST_THROWS(probe_standard_footprint(in), std::runtime_error);
 }
 
+void test_overlaid_weight_stream() {
+    test::TempDir tmp("overlaid_weights");
+    FootprintProbeInput in{};
+    in.model_path = tmp.child("base.safetensors");
+    in.ple_path = tmp.child("override.safetensors");
+    in.config.num_layers = 4097;
+    in.config.experts = 2;
+    in.config.top_k = 1;
+    in.config.hidden = 1;
+    in.config.vocab_size = 1;
+    in.use_pruned_unembed = false;
+    in.profile.precision.dense = weights::DenseFormat::bf16;
+    in.has_drafter = true;
+    in.profile.drafter = draft::Kind::mtp;
+
+    const auto one = make_bf16_bytes(1);
+    const auto two = make_bf16_bytes(129);
+    const auto large = make_bf16_bytes(2 * 128);
+    const auto small = make_bf16_bytes(2 * 64);
+    const std::array<safetensors::WriteTensor, 6> base{{
+        {"a.weight", Storage::bf16, {1, 1}, one},
+        {"b.weight", Storage::bf16, {1, 1}, one},
+        {"mtp.input.weight", Storage::bf16, {1, 1}, one},
+        {"mtp.output.weight", Storage::bf16, {129, 1}, two},
+        {"model.layers.4096.mlp.experts.up.weight", Storage::bf16, {2, 128, 1}, large},
+        {"model.layers.4095.mlp.experts.up.weight", Storage::bf16, {2, 64, 1}, small},
+    }};
+    const safetensors::WriteTensor overlay{"a.weight", Storage::bf16, {129, 1}, two};
+    safetensors::write_file(in.model_path, base);
+    safetensors::write_file(*in.ple_path, std::span{&overlay, 1u});
+    checkpoint::Bundle bundle;
+    const auto fp = probe_standard_footprint(in, {}, &bundle);
+    SEPPIA_TEST_EQ(bundle.tensors().size(), base.size());
+    for (const auto& ti : bundle.tensors()) SEPPIA_TEST_EQ(bundle.find(ti.name), &ti);
+    SEPPIA_TEST_EQ(bundle.require("a.weight").bytes, two.size());
+    SEPPIA_TEST_EQ(fp.static_dense_bytes, 512u + 256u);
+    SEPPIA_TEST_EQ(fp.drafter.storage.minimum_bytes, 256u + 512u);
+    SEPPIA_TEST_EQ(fp.drafter.storage.preferred_bytes, 256u + 512u);
+    SEPPIA_TEST_EQ(fp.moe_layers.size(), 2u);
+    SEPPIA_TEST_EQ(fp.moe_layers[0].layer, 4095);
+    SEPPIA_TEST_EQ(fp.moe_layers[0].expert_slab_bytes, 128u);
+    SEPPIA_TEST_EQ(fp.moe_layers[1].layer, 4096);
+    SEPPIA_TEST_EQ(fp.moe_layers[1].expert_slab_bytes, 256u);
+
+    const auto huge = [](DenseTensor&, const FootprintProbeInput&, const checkpoint::Bundle&) {
+        return model::DensePlanes{std::numeric_limits<std::size_t>::max() - 255u};
+    };
+    SEPPIA_TEST_THROWS(probe_standard_footprint(in, {}, nullptr, huge), std::overflow_error);
+    SEPPIA_TEST_EQ(parse_layer_index("layers.2147483647.weight"), std::numeric_limits<int>::max());
+    for (auto name : {"layers.2147483648.weight", "layers.-0.weight", "layers..weight",
+                      "layers.", "layers.7t.weight", "layers.3"}) {
+        SEPPIA_TEST_EQ(parse_layer_index(name), -1);
+    }
+}
+
 void test_tensor_conservation_zero_silent_drops() {
     test::TempDir tmp("seppia_footprint_zero_drops");
     const fs::path st_path = tmp.child("unknown_name_tensor.safetensors");
@@ -1880,6 +2013,8 @@ void test_tensor_conservation_zero_silent_drops() {
 int main() {
     return seppia::test::run("models_footprint_conservation", [] {
         test_dense_allocations();
+        test_dense_cursor_alignment();
+        test_weight_axes();
         test_registry_caps_ssot();
         test_all_families_safetensors_and_gguf_conservation();
         test_encoded_checkpoint_matrix();
@@ -1894,6 +2029,7 @@ int main() {
         test_fp8_storage();
         test_nvfp4_storage();
         test_exl3_head();
+        test_overlaid_weight_stream();
         test_tensor_conservation_zero_silent_drops();
     });
 }

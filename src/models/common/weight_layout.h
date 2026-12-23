@@ -2,6 +2,7 @@
 
 #include "core/bump.h"
 #include "core/check.h"
+#include "core/checked.h"
 #include "core/checkpoint.h"
 #include "core/gguf.h"
 #include "core/math.h"
@@ -18,6 +19,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <variant>
 #include <vector>
 
@@ -47,8 +49,8 @@ struct DensePlanes {
         return allocate([&](std::size_t n) { return heap.alloc(n, k_align_bytes); });
     }
 
-    constexpr std::size_t payload_bytes() const noexcept {
-        return data_bytes + scale_bytes + swizzled_bytes;
+    constexpr std::size_t payload_bytes() const {
+        return checked::add(checked::add(data_bytes, scale_bytes), swizzled_bytes);
     }
 
     std::size_t reserved_bytes() const {
@@ -78,6 +80,47 @@ inline DensePlanes vector_planes(std::size_t elements) {
     constexpr auto limit = std::numeric_limits<std::size_t>::max() - (k_align_bytes - 1);
     SEPPIA_CHECK(elements <= limit / sizeof(Scalar), "resident tensor byte size overflow");
     return {elements * sizeof(Scalar)};
+}
+
+inline std::span<const int64_t> effective_tensor_shape(const checkpoint::TensorInfo& info,
+                                                       std::size_t min_rank = 1) noexcept {
+    if (info.source_container == weights::Container::gguf) {
+        return weights::squeeze_trailing_ones(info.shape, min_rank);
+    }
+    return info.shape;
+}
+
+inline bool tensor_shape_matches(const checkpoint::TensorInfo& info,
+                                 std::span<const int64_t> want_row_major) noexcept {
+    const std::span<const int64_t> shape = effective_tensor_shape(info, want_row_major.size());
+    if (shape.size() != want_row_major.size()) return false;
+    const bool reversed = (info.source_container == weights::Container::gguf);
+    const std::size_t rank = want_row_major.size();
+    for (std::size_t idx = 0; idx < rank; ++idx) {
+        const std::size_t sidx = reversed ? (rank - 1u - idx) : idx;
+        if (shape[sidx] != want_row_major[idx]) return false;
+    }
+    return true;
+}
+
+inline bool tensor_shape_matches(const checkpoint::TensorInfo& info,
+                                 std::initializer_list<int64_t> want_row_major) noexcept {
+    return tensor_shape_matches(info,
+                                std::span<const int64_t>(want_row_major.begin(), want_row_major.size()));
+}
+
+inline void check_tensor(const checkpoint::TensorInfo& src,
+                         std::initializer_list<int64_t> row_major) {
+    SEPPIA_CHECK(row_major.size() && tensor_shape_matches(src, row_major),
+                 "weight shape mismatch for " + src.name);
+    std::size_t rows = 1;
+    for (auto it = row_major.begin(); it != row_major.end() - 1; ++it) {
+        rows = checked::mul(rows, *it);
+    }
+    const auto cols = checked::narrow<std::size_t>(row_major.end()[-1]);
+    const auto bytes = weights::storage_bytes(src.storage, cols, rows);
+    SEPPIA_CHECK(bytes && *bytes && *bytes == src.bytes,
+                 "invalid weight block geometry for " + src.name);
 }
 
 inline DensePlanes row_quant_planes(int rows, int cols) {
@@ -136,11 +179,17 @@ struct ScaledDenseLayout {
     DensePlanes planes;
 };
 
-inline std::size_t fp8_scale_count(weights::DenseFormat src, int rows, int cols) {
-    if (src == weights::DenseFormat::fp8) return static_cast<std::size_t>(rows);
+inline std::pair<int, int> fp8_scale_shape(weights::DenseFormat src, int rows, int cols) {
+    SEPPIA_CHECK(rows > 0 && cols > 0, "invalid FP8 matrix dimensions");
+    if (src == weights::DenseFormat::fp8) return {rows, 1};
     SEPPIA_CHECK(src == weights::DenseFormat::fp8_block, "expected row or block FP8");
-    return ((static_cast<std::size_t>(rows) + 127) / 128) *
-           ((static_cast<std::size_t>(cols) + 127) / 128);
+    const auto spec = weights::dense_spec(src);
+    return {math::ceil_div(rows, spec.group_rows), math::ceil_div(cols, spec.qk)};
+}
+
+inline std::size_t fp8_scale_count(weights::DenseFormat src, int rows, int cols) {
+    const auto [r, c] = fp8_scale_shape(src, rows, cols);
+    return checked::mul(r, c);
 }
 
 inline ScaledDenseLayout fp8_layout(weights::DenseFormat src, weights::DenseFormat target,
@@ -169,13 +218,15 @@ inline std::optional<Fp8DenseSource> detect_fp8_dense(const checkpoint::Bundle& 
     const auto fmt = scale ? F::fp8_block : F::fp8;
     if (!scale) scale = bundle.find(weight.name + "_scale");
     if (!scale) return std::nullopt;
-    SEPPIA_CHECK(weight.bytes == matrix_elements(rows, cols),
-                 "FP8 dense size mismatch for " + weight.name);
-    const auto n = fp8_scale_count(fmt, rows, cols);
-    SEPPIA_CHECK(weights::is_float_storage(scale->storage) &&
-                     (scale->bytes == weights::storage_bytes(scale->storage, n) ||
-                      (fmt == F::fp8 && scale->bytes == weights::storage_bytes(scale->storage, 1))),
-                 "FP8 scale size mismatch for " + weight.name);
+    check_tensor(weight, {rows, cols});
+    const auto [r, c] = fp8_scale_shape(fmt, rows, cols);
+    const auto count = checked::mul(r, c);
+    const bool scalar = fmt == F::fp8 && scale->numel() == 1 && scale->shape.size() <= 2;
+    const bool grid = tensor_shape_matches(*scale, {r, c}) ||
+                      tensor_shape_matches(*scale, {checked::narrow<int64_t>(count)});
+    SEPPIA_CHECK(weights::is_float_storage(scale->storage) && (scalar || grid) &&
+                     scale->bytes == weights::storage_bytes(scale->storage, scalar ? 1 : count),
+                 "FP8 scale shape mismatch for " + weight.name);
     return Fp8DenseSource{fmt, *scale};
 }
 
@@ -238,16 +289,11 @@ struct QuantizedProjection {
         layout.cols = cols;
         for (const auto& [t, rows] : parts) {
             if (!t || rows <= 0 || t->storage != storage) return std::nullopt;
+            check_tensor(*t, {rows, cols});
             layout.rows = add_matrix_rows(layout.rows, rows);
-            SEPPIA_CHECK(t->bytes <= std::numeric_limits<std::size_t>::max() - layout.raw_bytes,
-                         "quantized projection byte size overflow");
-            layout.raw_bytes += t->bytes;
+            layout.raw_bytes = checked::add(layout.raw_bytes, t->bytes);
         }
         const int rows = layout.rows;
-        if (*fmt == weights::DenseFormat::q8_0) {
-            SEPPIA_CHECK(layout.raw_bytes == split_q8_planes(rows, cols).payload_bytes(),
-                         "invalid Q8 projection size");
-        }
         layout.can_repack = opts.allow_fp8 && weights::can_repack_dense_to_fp8(*fmt) &&
                              rows >= 32 && cols >= 16 && cols % 16 == 0;
         const auto tiles = opts.allow_tiles ? kernels::dense::s8tc_matrix_bytes(*fmt, rows, cols) : 0;
@@ -321,9 +367,7 @@ inline std::optional<HostEmbeddingLayout> host_embedding_layout(const checkpoint
     const auto fmt = host_embedding_format(src.storage);
     if (!fmt || rows <= 0 || cols <= 0) return std::nullopt;
     const auto elements = matrix_elements(rows, cols);
-    SEPPIA_CHECK(src.numel() == elements, "host embedding shape mismatch for " + src.name);
-    const auto expected = weights::storage_bytes(src.storage, cols, rows);
-    SEPPIA_CHECK(expected && *expected == src.bytes, "host embedding size mismatch for " + src.name);
+    check_tensor(src, {rows, cols});
     const auto bytes = weights::is_float_storage(src.storage) ? elements * sizeof(uint16_t)
                                                               : src.bytes;
     return HostEmbeddingLayout{*fmt, bytes};
@@ -490,33 +534,6 @@ constexpr bool should_swizzle_nvfp4_dense(int rows, int cols, float act_scale,
            rows > 0 && (rows % 16) == 0 && cols > 0 && (cols % 32) == 0;
 }
 
-inline std::span<const int64_t> effective_tensor_shape(const checkpoint::TensorInfo& info,
-                                                       std::size_t min_rank = 1) noexcept {
-    if (info.source_container == weights::Container::gguf) {
-        return weights::squeeze_trailing_ones(info.shape, min_rank);
-    }
-    return info.shape;
-}
-
-inline bool tensor_shape_matches(const checkpoint::TensorInfo& info,
-                                 std::span<const int64_t> want_row_major) noexcept {
-    const std::span<const int64_t> shape = effective_tensor_shape(info, want_row_major.size());
-    if (shape.size() != want_row_major.size()) return false;
-    const bool reversed = (info.source_container == weights::Container::gguf);
-    const std::size_t rank = want_row_major.size();
-    for (std::size_t idx = 0; idx < rank; ++idx) {
-        const std::size_t sidx = reversed ? (rank - 1u - idx) : idx;
-        if (shape[sidx] != want_row_major[idx]) return false;
-    }
-    return true;
-}
-
-inline bool tensor_shape_matches(const checkpoint::TensorInfo& info,
-                                 std::initializer_list<int64_t> want_row_major) noexcept {
-    return tensor_shape_matches(info,
-                                std::span<const int64_t>(want_row_major.begin(), want_row_major.size()));
-}
-
 inline float read_scalar_f32(const checkpoint::Bundle& bundle, std::string_view name) {
     const checkpoint::TensorInfo& ti = bundle.require(name);
     SEPPIA_CHECK(weights::is_float_storage(ti.storage),
@@ -599,9 +616,11 @@ inline Nvfp4DenseSource read_nvfp4_dense_source(const checkpoint::Bundle& bundle
                                                  int rows, int cols) {
     const auto& packed = bundle.require(names.weight);
     const auto& scales = bundle.require(names.weight_scale);
-    const auto planes = nvfp4_planes(rows, cols);
-    SEPPIA_CHECK(packed.bytes == planes.data_bytes && scales.bytes == planes.scale_bytes,
-                 "NVFP4 dense size mismatch for " + names.weight);
+    SEPPIA_CHECK(cols > 0 && cols % 16 == 0 && packed.storage == weights::Storage::u8 &&
+                     scales.storage == weights::Storage::fp8_e4m3,
+                 "invalid NVFP4 encoding for " + names.weight);
+    check_tensor(packed, {rows, cols / 2});
+    check_tensor(scales, {rows, cols / 16});
     return {packed, scales, read_nvfp4_dense_scales(bundle, names)};
 }
 
@@ -625,8 +644,7 @@ inline std::vector<uint64_t> gguf_u64_array(const gguf::File& file, std::string_
 
 inline std::size_t bump_offset(Bump& b, std::size_t bytes,
                                std::size_t align_bytes = k_align_bytes) {
-    const std::size_t off = math::align_up(b.offset, align_bytes);
-    b.offset = off;
+    const std::size_t off = b.used_bytes(align_bytes);
     (void)b.alloc<std::byte>(bytes, align_bytes);
     return off;
 }

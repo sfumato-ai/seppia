@@ -111,6 +111,7 @@ class Bundle {
     weights::Container container() const noexcept { return container_; }
     const std::filesystem::path& path() const noexcept { return path_; }
     std::size_t size() const noexcept { return tensors_.size(); }
+    std::span<const TensorInfo> tensors() const noexcept { return tensors_; }
     std::vector<std::string_view> names() const;
 
     const TensorInfo* find(std::string_view name) const noexcept;
