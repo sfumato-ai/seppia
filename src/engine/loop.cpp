@@ -983,7 +983,8 @@ bool Loop::admit_one(std::shared_ptr<Request> req) {
     std::shared_ptr<const tier::Meta> source;
     if (allow_restore) {
         const int min_tokens =
-            std::max(kv_pool_.config().min_prefix_align_tokens, match.reused_tokens + 1);
+            std::max(kv_pool_.config().min_prefix_align_tokens,
+                     is_tier_match() ? 1 : match.reused_tokens + 1);
         auto hit = store_->find_prefix(full_tokens, min_tokens, eff_tenant, req->image_digests);
         if (hit && (hit->matched_tokens >= static_cast<int>(full_tokens.size()) ||
                     hit->matched_tokens % page_tokens != 0)) {
