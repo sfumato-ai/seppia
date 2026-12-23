@@ -637,6 +637,7 @@ class NemochonkRuntime final : public ModelRuntime {
     void clear_caches() override;
     KvMemoryStats kv_memory_stats() const noexcept override;
     SpillStats spill_stats() const noexcept override;
+    void bind_expert_dispatch(bool direct) override { step_graphs_.bind_experts(direct); }
     model::MoeCacheBank* expert_cache() noexcept override {
         return weights_ ? &weights_->moe_cache : nullptr;
     }
@@ -749,7 +750,7 @@ class NemochonkRuntime final : public ModelRuntime {
     int num_taps_ = 0;
     bool graphs_enabled_ = true;
     std::array<int, 8> verify_widths_{1, 2, 3, 4, 5, 6, 7, 8};
-    model::GraphCache<StepGraphKey, std::monostate, k_step_graph_cache_cap> step_graphs_;
+    model::GraphCache<StepGraphKey, std::monostate, 2 * k_step_graph_cache_cap> step_graphs_;
     uint64_t step_graph_captures_ = 0;
     LayerDumpCallback layer_dump_cb_;
 };

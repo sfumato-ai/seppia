@@ -580,6 +580,7 @@ class Qwen35Runtime final : public ModelRuntime {
     void clear_caches() override;
     KvMemoryStats kv_memory_stats() const noexcept override;
     SpillStats spill_stats() const noexcept override;
+    void bind_expert_dispatch(bool direct) override { step_graphs_.bind_experts(direct); }
     model::MoeCacheBank* expert_cache() noexcept override {
         return weights_ ? &weights_->moe_cache : nullptr;
     }
@@ -673,7 +674,7 @@ class Qwen35Runtime final : public ModelRuntime {
     int last_input_pos_ = 0;
     std::array<int32_t, k_max_step_rows> last_input_tokens_{};
     draft::DraftPolicy solo_draft_policy_{};
-    model::GraphCache<StepGraphKey, std::monostate, k_step_graph_cache_cap> step_graphs_;
+    model::GraphCache<StepGraphKey, std::monostate, 2 * k_step_graph_cache_cap> step_graphs_;
 };
 
 }  // namespace seppia::models::qwen35

@@ -373,7 +373,6 @@ void NemochonkRuntime::warm_batch_graphs(std::span<const int> slot_buckets,
         const int bs_i = std::min<int>(
             static_cast<int>(br), models::pick_slot_bucket(raw_slots, state_->max_slots));
         if (static_cast<int>(br) > state_->batch_logits_rows || bs_i <= 0) return true;
-        if (step_graphs_.entries.size() >= k_step_graph_cache_cap) return false;
         StepGraphKey key{};
         key.bucket_rows = br;
         key.bucket_slots = static_cast<uint8_t>(bs_i);
@@ -408,7 +407,6 @@ void NemochonkRuntime::warm_batch_graphs(std::span<const int> slot_buckets,
     auto warm_solo = [&](int rows, StepHeadKind hk, StepKind sk, bool defer_gdp, bool sparse_dsa,
                          bool with_taps) -> bool {
         if (rows <= 0 || rows > k_max_step_rows) return true;
-        if (step_graphs_.entries.size() >= k_step_graph_cache_cap) return false;
         StepGraphKey key{};
         key.bucket_rows = static_cast<uint8_t>(rows);
         key.bucket_slots = 1;

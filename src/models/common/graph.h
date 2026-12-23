@@ -54,6 +54,7 @@ struct GraphCacheEntry {
     cuda::Graph graph;
     std::size_t last_use = 0;
     bool is_required = false;
+    bool direct_experts = false;
 };
 
 template <class Key, class Payload = std::monostate, std::size_t MaxEntries = k_max_graph_entries>
@@ -64,6 +65,7 @@ struct GraphCache {
                   std::is_nothrow_move_assignable_v<Entry>);
 
     std::vector<Entry> entries;
+    bool direct_experts = false;
 
     GraphCache() { entries.reserve(MaxEntries); }
     ~GraphCache() noexcept { clear(); }
@@ -71,10 +73,22 @@ struct GraphCache {
     GraphCache& operator=(const GraphCache&) = delete;
 
     bool contains(const Key& key) const {
-        return std::ranges::find(entries, key, &Entry::key) != entries.end();
+        return std::ranges::any_of(entries, [&](const Entry& entry) {
+            return entry.direct_experts == direct_experts && entry.key == key;
+        });
+    }
+
+    void bind_experts(bool direct) {
+        direct_experts = direct;
+        if (direct) return;
+        for (auto& entry : entries) {
+            if (entry.direct_experts) entry.graph.release();
+        }
+        std::erase_if(entries, [](const Entry& entry) { return entry.direct_experts; });
     }
 
     void clear(Stream stream = nullptr) noexcept {
+        direct_experts = false;
         if (entries.empty()) return;
         entries.clear();
         clock_ = 0;
@@ -82,7 +96,9 @@ struct GraphCache {
     }
 
     Entry* find(const Key& key) {
-        const auto it = std::ranges::find(entries, key, &Entry::key);
+        const auto it = std::ranges::find_if(entries, [&](const Entry& entry) {
+            return entry.direct_experts == direct_experts && entry.key == key;
+        });
         return it == entries.end() ? nullptr : &*it;
     }
 
@@ -127,7 +143,8 @@ GraphCaptureResult prepare_graph(GraphCache<Key, Payload, MaxEntries>& cache, co
 
     auto* slot = cache.vacancy();
     GraphCacheEntry<Key, Payload> next{.key = key, .graph = {},
-                                       .is_required = mode != GraphUse::replay};
+                                       .is_required = mode != GraphUse::replay,
+                                       .direct_experts = cache.direct_experts};
     try {
         next.graph.capture(stream, std::forward<RunFn>(run_capture));
     } catch (const cuda::Error& error) {

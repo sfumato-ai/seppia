@@ -727,6 +727,7 @@ class Qwen4Runtime final : public ModelRuntime {
     void copy_logits_to_host(const float* logits_dev, std::span<float> out_host) const override;
     void clear_caches() override { clear_all_graphs(); }
     SpillStats spill_stats() const noexcept override;
+    void bind_expert_dispatch(bool direct) override { step_graphs_.bind_experts(direct); }
     model::MoeCacheBank* expert_cache() noexcept override {
         return weights_ ? &weights_->moe_cache : nullptr;
     }
@@ -921,7 +922,7 @@ class Qwen4Runtime final : public ModelRuntime {
     std::vector<int> tap_slot_;
     int num_taps_ = 0;
     bool wants_raw_hc_ = false;
-    model::GraphCache<StepGraphKey, std::monostate, k_step_graph_cache_cap> step_graphs_;
+    model::GraphCache<StepGraphKey, std::monostate, 2 * k_step_graph_cache_cap> step_graphs_;
     draft::DraftPolicy solo_draft_policy_{};
     std::vector<int> verify_widths_;
     bool graphs_enabled_ = true;

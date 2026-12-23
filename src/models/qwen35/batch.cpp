@@ -141,7 +141,6 @@ void Qwen35Runtime::warm_batch_graphs(std::span<const int> slot_buckets,
 
     Stream stream = stream_.get();
     auto warm_key = [&](const StepGraphKey& key, bool is_optional_batch = false) -> bool {
-        if (step_graphs_.entries.size() >= k_step_graph_cache_cap) return false;
         if (step_graphs_.contains(key)) return true;
         if (!has_headroom(is_optional_batch)) return false;
         const BatchStepSlots bs{

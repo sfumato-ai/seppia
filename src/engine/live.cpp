@@ -320,7 +320,12 @@ class LiveEngine final : public Engine {
             observe("bound");
             prepare_worker(selected.pool, vram_floor, use_graphs);
             const auto base = observe("protected");
-            if (cache) cache->fill(device_index_, runtime_->stream());
+            if (cache) {
+                cache->fill(device_index_, runtime_->stream(), [&](bool direct) {
+                    runtime_->bind_expert_dispatch(direct);
+                    if (direct) prepare_worker(selected.pool, vram_floor, use_graphs);
+                });
+            }
             if (observe("committed") != base) {
                 throw std::logic_error("expert fill displaced a protected arena");
             }

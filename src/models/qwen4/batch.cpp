@@ -107,7 +107,6 @@ void Qwen4Runtime::warm_batch_graphs(std::span<const int> slot_buckets,
 
     Stream stream = stream_.get();
     auto warm_key = [&](const StepGraphKey& key) -> bool {
-        if (step_graphs_.entries.size() >= k_step_graph_cache_cap) return false;
         if (step_graphs_.contains(key)) return true;
         if (!has_warm_headroom()) return false;
         const auto replay = model::capture_only(step_graphs_, key, stream, [&] {

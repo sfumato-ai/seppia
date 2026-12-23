@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <functional>
 #include <span>
 #include <type_traits>
 #include <vector>
@@ -65,7 +66,7 @@ struct MoeCacheBank {
                           std::span<const cuda::PinnedHost> pinned, cuda::Heap& storage,
                           Stream stream);
     void report(std::span<gpu::LayerExpertPlan> placement) const;
-    void fill(int device, Stream stream);
+    void fill(int device, Stream stream, const std::function<void(bool)>& bind_dispatch);
     bool set_slots(int target_slots, Stream stream, cuda::VmmReservoir* reservoir = nullptr,
                    Stream aux_sync_stream = nullptr);
 };
