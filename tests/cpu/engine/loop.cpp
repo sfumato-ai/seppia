@@ -1276,14 +1276,26 @@ void test_loop_3tier_warm_bg_park_force_park_and_restart() {
         auto store = tier::disk::open(tmp.path(), std::size_t{4} << 20, fp);
         FakeBatchRuntime runtime(spec);
         runtime.init_batch_pool({4, 64, 64, 2, 0});
+        runtime.supports_paged_solo_spec_override = true;
+        FakeMultiSlotDrafter drafter;
+        drafter.init_slots(4, 4, nullptr);
+        runtime.bind_drafter(&drafter);
         std::atomic<int> snaps{0}, restores{0};
-        auto loop_owner = std::make_unique<engine::Loop>(runtime, nullptr, store.get(), cfg,
+        auto loop_owner = std::make_unique<engine::Loop>(runtime, &drafter, store.get(), cfg,
                                                          make_ops(*store, snaps, restores));
         engine::Loop& loop = *loop_owner;
         SEPPIA_TEST_CHECK(loop.warm_prefix(warm_pfx, 101).parked);
         SEPPIA_TEST_EQ(store->stats().disk->slots_used, 1);
 
-        (void)loop.generate(Prompt{.ids = turn_prompt, .tenant_ns = 202}, 2, Sampling{}, {}, sink);
+        const auto stats = loop.generate(
+            Prompt{.ids = turn_prompt, .tenant_ns = 202}, 2, Sampling{}, {},
+            [remaining = 2](std::span<const int32_t> tokens) mutable {
+                remaining -= static_cast<int>(tokens.size());
+                return remaining > 0;
+            });
+        SEPPIA_TEST_EQ(runtime.solo_spec_calls, 1);
+        SEPPIA_TEST_EQ(stats.generated_tokens, 2);
+        SEPPIA_TEST_EQ(name_of(stats.finish), "length");
         SEPPIA_TEST_CHECK(loop.force_park_to_disk() >= 2);
         SEPPIA_TEST_CHECK(snaps.load() >= 1);
         SEPPIA_TEST_EQ(store->stats().disk->slots_used, 2);
@@ -3479,9 +3491,11 @@ void test_loop_terminal_finish_callback_false_matrix() {
         int return_false_at_gen_idx;
         FinishReason expect_reason;
         bool expect_extend;
+        bool is_solo_spec = false;
+        CancelReason cancel = CancelReason::none;
     };
 
-    const std::array<Case, 7> cases{{
+    const std::array<Case, 15> cases{{
         {"prefill_stop_cb_false", 256, 24, 8, 1, 1, FinishReason::stop, true},
         {"prefill_length_cb_false", 256, 24, 1, 0, 1, FinishReason::length, true},
         {"prefill_cancel_cb_false", 256, 24, 8, 0, 1, FinishReason::cancelled, false},
@@ -3489,15 +3503,33 @@ void test_loop_terminal_finish_callback_false_matrix() {
         {"decode_length_cb_false", 256, 24, 4, 0, 4, FinishReason::length, true},
         {"decode_ctx_limit_cb_false", 28, 24, 16, 0, 4, FinishReason::ctx_limit, true},
         {"decode_mid_cancel_cb_false", 256, 24, 8, 0, 3, FinishReason::cancelled, false},
+        {"solo_length", 256, 24, 5, 0, 5, FinishReason::length, true, true},
+        {"solo_stop", 256, 24, 4, 4, 4, FinishReason::stop, true, true},
+        {"solo_parser_stop", 256, 24, 4, 4, 4, FinishReason::stop, true, true,
+         CancelReason::stop_sequence},
+        {"solo_ctx_limit", 28, 24, 16, 0, 4, FinishReason::ctx_limit, true, true},
+        {"solo_mid_cancel", 256, 24, 8, 0, 3, FinishReason::cancelled, false, true},
+        {"solo_cancel_at_limit", 256, 24, 5, 0, 5, FinishReason::cancelled, false, true,
+         CancelReason::client_disconnect},
+        {"decode_cancel_at_limit", 256, 24, 4, 0, 4, FinishReason::cancelled, false, false,
+         CancelReason::admin_cancel},
+        {"prefill_cancel_at_limit", 256, 24, 1, 0, 1, FinishReason::cancelled, false, false,
+         CancelReason::timeout},
     }};
 
     for (std::size_t ci = 0; ci < cases.size(); ++ci) {
         const Case& tc = cases[ci];
         FakeBatchRuntime runtime(make_spec(), tc.max_ctx);
         runtime.init_batch_pool({4, 128, 128, 2, 0});
+        FakeMultiSlotDrafter drafter;
+        if (tc.is_solo_spec) {
+            drafter.init_slots(4, 4, nullptr);
+            runtime.bind_drafter(&drafter);
+        }
         engine::LoopConfig cfg{};
         cfg.prefill_chunk_tokens = 64;
-        auto loop_owner = std::make_unique<engine::Loop>(runtime, nullptr, nullptr, cfg);
+        auto loop_owner = std::make_unique<engine::Loop>(
+            runtime, tc.is_solo_spec ? &drafter : nullptr, nullptr, cfg);
         engine::Loop& loop = *loop_owner;
 
         const int32_t tag = 30 + static_cast<int32_t>(ci);
@@ -3507,15 +3539,20 @@ void test_loop_terminal_finish_callback_false_matrix() {
             stop_ids.push_back((tag * 10 + tc.prompt_len + (tc.stop_at_gen_idx - 1)) % 900 + 1);
         }
 
+        std::atomic<uint8_t> cancel{0};
         std::vector<int32_t> out;
         const GenerateStats st = loop.generate(
             Prompt{.ids = prompt}, tc.max_new, Sampling{.temperature = 0.0f}, stop_ids,
             [&](std::span<const int32_t> toks) {
                 out.insert(out.end(), toks.begin(), toks.end());
-                return static_cast<int>(out.size()) < tc.return_false_at_gen_idx;
-            });
-        SEPPIA_TEST_CHECK(st.finish == tc.expect_reason);
-        SEPPIA_TEST_CHECK(!out.empty());
+                if (static_cast<int>(out.size()) < tc.return_false_at_gen_idx) return true;
+                cancel.store(static_cast<uint8_t>(tc.cancel));
+                return false;
+            }, CancelToken{&cancel});
+        SEPPIA_TEST_EQ(runtime.solo_spec_calls, tc.is_solo_spec ? 1 : 0);
+        SEPPIA_TEST_EQ(name_of(st.finish), name_of(tc.expect_reason));
+        SEPPIA_TEST_EQ(st.generated_tokens, tc.return_false_at_gen_idx);
+        SEPPIA_TEST_EQ(static_cast<int>(out.size()), st.generated_tokens);
 
         std::vector<int32_t> follow_up = prompt;
         if (out.size() > 1) {
@@ -3529,7 +3566,7 @@ void test_loop_terminal_finish_callback_false_matrix() {
                 [](std::span<const int32_t>) { return true; });
             if (tc.expect_extend) {
                 SEPPIA_TEST_CHECK(st2.reuse == ReuseMode::extend);
-                SEPPIA_TEST_CHECK(st2.reused_tokens >= tc.prompt_len);
+                SEPPIA_TEST_EQ(st2.reused_tokens, tc.prompt_len + st.generated_tokens - 1);
             } else {
                 SEPPIA_TEST_CHECK(st2.reuse == ReuseMode::none);
                 SEPPIA_TEST_EQ(st2.reused_tokens, 0);

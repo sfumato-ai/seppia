@@ -29,6 +29,10 @@ bool is_stop_id(int32_t token_id, std::span<const int32_t> stop_ids) noexcept {
     return false;
 }
 
+bool is_abort(CancelReason reason) noexcept {
+    return reason != CancelReason::none && reason != CancelReason::stop_sequence;
+}
+
 double expected_accept_sum(const float* probs, int token_count) noexcept {
     if (probs == nullptr || token_count <= 0) return 0.0;
     double expected_tokens = 0.0;
@@ -355,14 +359,21 @@ bool Loop::step_solo_spec(ActiveReq& active_req) {
     const bool hit_stop_tail =
         !active_req.req->committed_gen.empty() &&
         is_stop_id(active_req.req->committed_gen.back(), active_req.req->stop_ids);
-    const bool hook_handoff_only =
-        handoff_to_batch && !hit_oom_ctx && !callback_cancelled &&
-        !active_req.req->cancel.is_requested();
-    if (hook_handoff_only && !hit_stop_tail && !forced_exhausted &&
-        active_req.seq_tokens < runtime_.max_ctx_tokens() &&
-        static_cast<int>(active_req.req->committed_gen.size()) < active_req.req->max_new_tokens &&
-        spec_stats.finish != FinishReason::stop &&
-        spec_stats.finish != FinishReason::ctx_limit) {
+    const CancelReason cancel = active_req.req->cancel.cancel_reason();
+    FinishReason reason = spec_stats.finish;
+    if (is_abort(cancel)) {
+        reason = FinishReason::cancelled;
+    } else if (hit_oom_ctx || active_req.seq_tokens >= runtime_.max_ctx_tokens()) {
+        reason = FinishReason::ctx_limit;
+    } else if (hit_stop_tail) {
+        reason = FinishReason::stop;
+    } else if (forced_exhausted ||
+               active_req.req->stats.generated_tokens >= active_req.req->max_new_tokens) {
+        reason = FinishReason::length;
+    } else if (callback_cancelled || cancel != CancelReason::none) {
+        reason = FinishReason::cancelled;
+    } else if (handoff_to_batch && reason != FinishReason::stop &&
+               reason != FinishReason::ctx_limit) {
         const std::vector<int32_t> penalty_history = plan::resume_penalties(
             active_req.req->prompt_ids, active_req.req->committed_gen,
             active_req.req->sampling.repeat_last_n);
@@ -371,22 +382,7 @@ bool Loop::step_solo_spec(ActiveReq& active_req) {
         return true;
     }
 
-    const FinishReason reason =
-        hit_oom_ctx || active_req.seq_tokens >= runtime_.max_ctx_tokens()
-            ? FinishReason::ctx_limit
-            : (hit_stop_tail
-                   ? FinishReason::stop
-                   : ((callback_cancelled || active_req.req->cancel.is_requested())
-                          ? FinishReason::cancelled
-                          : ((forced_exhausted ||
-                              static_cast<int>(active_req.req->committed_gen.size()) >=
-                                  active_req.req->max_new_tokens)
-                                 ? (active_req.hit_ctx_cap ? FinishReason::ctx_limit
-                                                           : FinishReason::length)
-                                 : ((active_req.hit_ctx_cap &&
-                                     spec_stats.finish == FinishReason::length)
-                                        ? FinishReason::ctx_limit
-                                        : spec_stats.finish))));
+    if (active_req.hit_ctx_cap && reason == FinishReason::length) reason = FinishReason::ctx_limit;
     finish_active(0, reason, reason != FinishReason::cancelled);
     return true;
 }
@@ -477,7 +473,8 @@ bool Loop::commit_tokens(ActiveReq& active_req, std::span<const int32_t> tokens,
         if (!valid_logprobs.empty() && active_req.req->on_token_logprobs) {
             active_req.req->on_token_logprobs(valid_logprobs);
         }
-        if (active_req.req->on_tokens && !active_req.req->on_tokens(valid_tokens) && keep_going) {
+        const bool stopped = active_req.req->on_tokens && !active_req.req->on_tokens(valid_tokens);
+        if ((stopped && keep_going) || is_abort(active_req.req->cancel.cancel_reason())) {
             out_reason = FinishReason::cancelled;
             keep_going = false;
         }
@@ -1190,8 +1187,8 @@ void Loop::commit_batch_results(std::span<const std::size_t> decode_indices,
                 if (!emit.logprobs.empty() && active_req.req->on_token_logprobs) {
                     active_req.req->on_token_logprobs(emit.logprobs);
                 }
-                if (active_req.req->on_tokens && !active_req.req->on_tokens(emit.tokens) &&
-                    emit.keep_going) {
+                const bool stopped = active_req.req->on_tokens && !active_req.req->on_tokens(emit.tokens);
+                if ((stopped && emit.keep_going) || is_abort(active_req.req->cancel.cancel_reason())) {
                     emit.reason = FinishReason::cancelled;
                     emit.keep_going = false;
                 }
