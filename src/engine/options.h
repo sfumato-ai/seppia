@@ -86,6 +86,11 @@ DrafterResolution resolve_drafter(const ResolvedOptions& resolved,
                                   bool dropped_for_vram = false);
 gpu::PlanRequest build_plan_request(const ResolvedOptions& resolved, bool has_drafter);
 
+models::RuntimeConfig build_runtime_config(const ResolvedOptions& resolved, const gpu::Facts& facts,
+                                           const gpu::MemoryPlan& memory_plan,
+                                           bool allow_pruned_unembed, bool enable_spec,
+                                           bool vmm_supported);
+
 struct MemoryPlanResult {
     gpu::MemoryPlan plan{};
     models::FootprintProbeInput probe_in{};

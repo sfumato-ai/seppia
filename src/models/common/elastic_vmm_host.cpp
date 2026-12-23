@@ -124,4 +124,38 @@ ElasticStepPlan plan_elastic_shrink_step(const ElasticStepInput& in,
     return out;
 }
 
+SpillStats summarize_spill_stats_host(const MoeCacheBankSnapshot& bank,
+                                      const SpillStats* spill_moe_stats,
+                                      const gpu::MemoryPlan& plan) noexcept {
+    int elastic = 0;
+    int planned_spilled = 0;
+    for (const gpu::LayerExpertPlan& lp : plan.expert_layers) {
+        if (lp.is_elastic) {
+            ++elastic;
+        } else if (lp.peer_vram_slots == 0 && (lp.ram_slots > 0 || lp.nvme_slots > 0)) {
+            ++planned_spilled;
+        }
+    }
+    if (spill_moe_stats != nullptr) {
+        SpillStats s = *spill_moe_stats;
+        s.elastic_layers = elastic;
+        return s;
+    }
+    SpillStats s{};
+    const bool bank_spilled = plan.has_spilled_experts || bank.is_degraded;
+    s.is_active = bank_spilled;
+    s.mode = SpillMode::gpu;
+    s.elastic_layers = elastic;
+    if (bank.is_degraded) {
+        s.spilled_layers = std::max(planned_spilled, bank.table_count);
+    } else if (plan.has_spilled_experts) {
+        s.spilled_layers = planned_spilled > 0 ? planned_spilled : bank.table_count;
+    }
+    if (bank.has_planes || bank.table_count > 0) {
+        s.min_layer_live_slots = bank.live_slots;
+        s.max_layer_slots = bank.max_slots;
+    }
+    return s;
+}
+
 }  // namespace seppia::model

@@ -65,41 +65,8 @@ void register_builtin_models() {
 models::RuntimeConfig make_runtime_config(const ResolvedOptions& resolved, const gpu::Facts& facts,
                                           const gpu::MemoryPlan& memory_plan,
                                           bool allow_pruned_unembed, bool enable_spec) {
-    models::RuntimeConfig cfg{};
-    cfg.model_path = resolved.options.model_path;
-    cfg.vision_path = resolved.options.vision_path;
-    cfg.ple_path = resolved.options.ple_path;
-    cfg.ple_io = resolved.options.ple_io;
-    cfg.ple_cache_bytes = resolved.options.ple_cache_bytes;
-    cfg.loras.reserve(resolved.options.loras.size());
-    for (const LoraAdapterSpec& lora : resolved.options.loras) {
-        cfg.loras.emplace_back(lora.path, lora.strength);
-    }
-    cfg.vision_mode = memory_plan.vision_mode;
-    cfg.is_vision_explicit =
-        (resolved.options.overrides.vision_mode.has_value() &&
-         *resolved.options.overrides.vision_mode != gpu::VisionMode::off) ||
-        (resolved.options.vision_path.has_value() && !resolved.options.vision_path->empty());
-    cfg.allow_prompt_skip = resolved.options.allow_prompt_skip;
-    cfg.model = ModelConfig{};
-    cfg.facts = facts;
-    cfg.profile = resolved.profile;
-    cfg.profile.precision.kv = memory_plan.resolved_kv_format;
-    cfg.profile.is_embed_host = memory_plan.is_embed_host;
-    cfg.profile.vision_mode = memory_plan.vision_mode;
-    cfg.policy = resolved.weight_policy;
-    cfg.memory_plan = memory_plan;
-    cfg.vram_floor_bytes =
-        !memory_plan.cards.empty() ? memory_plan.cards[0].vram_floor_bytes : std::size_t{0};
-    const int ctx_tokens =
-        memory_plan.fitted_ctx_tokens > 0 ? memory_plan.fitted_ctx_tokens : resolved.profile.ctx.tokens;
-    cfg.max_ctx_tokens = ctx_tokens;
-    cfg.cap_ctx_tokens = ctx_tokens;
-    cfg.use_cuda_graphs = resolved.options.use_cuda_graphs;
-    cfg.use_pruned_unembed = allow_pruned_unembed;
-    cfg.kv_grow = resolved.options.kv_grow;
-    if (cfg.kv_grow && !cuda::vmm_supported()) {
-        cfg.kv_grow = false;
+    const bool vmm_ok = !resolved.options.kv_grow || cuda::vmm_supported();
+    if (resolved.options.kv_grow && !vmm_ok) {
         static std::once_flag vmm_warn_once;
         std::call_once(vmm_warn_once, [] {
             log::info("cuda: VMM unavailable on device (e.g. Windows TCC); disabling --kv-grow "
@@ -108,10 +75,8 @@ models::RuntimeConfig make_runtime_config(const ResolvedOptions& resolved, const
         perf::state().note("vmm_fallback",
                            "cuda: VMM unavailable on device; disabled --kv-grow");
     }
-    cfg.enable_spec = enable_spec;
-    cfg.extra_weights = resolved.options.extra_weights;
-    cfg.verify_pack = resolved.options.verify_pack;
-    return cfg;
+    return build_runtime_config(resolved, facts, memory_plan, allow_pruned_unembed, enable_spec,
+                                vmm_ok);
 }
 
 gpu::MemoryPlan plan_engine_memory(const Options& options, bool enable_spec,
@@ -486,6 +451,7 @@ class LiveEngine final : public Engine {
         }
         if (supports_tier_parking &&
             resolved.options.cache_isolation != tier::CacheIsolation::off) {
+            os::trim_heap();
             store_ = tier::make(tier_settings, fp, full_snapshot_bytes);
         }
 

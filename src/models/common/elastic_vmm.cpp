@@ -337,24 +337,15 @@ models::ElasticCacheState summarize_elastic_cache_state(const MoeCacheBank& bank
 
 SpillStats summarize_spill_stats(const MoeCacheBank& bank, const models::SpillMoe* spill,
                                  const gpu::MemoryPlan& plan) noexcept {
-    SpillStats s = spill != nullptr ? spill->stats() : SpillStats{};
-    int elastic = 0;
-    for (const gpu::LayerExpertPlan& lp : plan.expert_layers) {
-        if (lp.is_elastic) ++elastic;
-    }
-    if (spill != nullptr) {
-        s.elastic_layers = std::max(elastic, s.spilled_layers);
-        return s;
-    }
-    if (bank.has_planes()) {
-        s.elastic_layers = std::max(elastic, static_cast<int>(bank.tables.size()));
-        s.spilled_layers = bank.is_degraded() ? static_cast<int>(bank.tables.size()) : 0;
-        s.min_layer_live_slots = bank.live_slots;
-        s.max_layer_slots = bank.max_slots;
-    } else {
-        s.elastic_layers = elastic;
-    }
-    return s;
+    const MoeCacheBankSnapshot snap{
+        .has_planes = bank.has_planes(),
+        .is_degraded = bank.is_degraded(),
+        .table_count = static_cast<int>(bank.tables.size()),
+        .live_slots = bank.live_slots,
+        .max_slots = bank.max_slots,
+    };
+    const SpillStats spill_stats = spill != nullptr ? spill->stats() : SpillStats{};
+    return summarize_spill_stats_host(snap, spill != nullptr ? &spill_stats : nullptr, plan);
 }
 
 }  // namespace seppia::model

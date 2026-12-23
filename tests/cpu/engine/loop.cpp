@@ -8113,6 +8113,54 @@ void test_loop_cache_prompt_mixed_12thread_tsan() {
 }
 
 
+void test_spill_mode_prefill_budget_gating() {
+    models::BatchSpec spec{};
+    spec.branch_mode = models::BranchMode::any_page;
+    spec.page_tokens = 16;
+    spec.min_prefix_align_tokens = 16;
+    spec.max_slots = 2;
+    spec.recommended_max_slots = 2;
+    spec.max_kv_pages = 2048;
+    spec.mapped_kv_pages = 2048;
+    spec.checkpoint_slots = 0;
+
+    std::vector<int32_t> prompt(12000);
+    for (std::size_t i = 0; i < prompt.size(); ++i) {
+        prompt[i] = static_cast<int32_t>(100 + (i % 4093u));
+    }
+
+    auto run_mode = [&](SpillMode mode) {
+        FakeBatchRuntime runtime(spec, 32768);
+        runtime.init_batch_pool({2, 2048, 2048, 0, 0});
+        SpillStats st{};
+        st.is_active = true;
+        st.mode = mode;
+        runtime.spill_stats_override = st;
+
+        engine::LoopConfig cfg{};
+        cfg.prefill_chunk_tokens = 2048;
+        engine::Loop loop(runtime, nullptr, nullptr, cfg);
+
+        std::vector<int> chunk_sizes;
+        runtime.on_prefill = [&](const models::PrefillRequest& req) {
+            chunk_sizes.push_back(static_cast<int>(req.tokens.size()));
+        };
+        (void)loop.generate(Prompt{prompt, {}}, 1, Sampling{}, {}, {});
+        runtime.on_prefill = nullptr;
+        return chunk_sizes;
+    };
+
+    const std::vector<int> gpu_chunks = run_mode(SpillMode::gpu);
+    SEPPIA_TEST_CHECK(gpu_chunks.size() >= std::size_t{6});
+    for (int c : gpu_chunks) {
+        SEPPIA_TEST_CHECK(c <= 2048);
+    }
+
+    const std::vector<int> hybrid_chunks = run_mode(SpillMode::hybrid);
+    SEPPIA_TEST_EQ(hybrid_chunks.size(), std::size_t{1});
+    SEPPIA_TEST_EQ(hybrid_chunks[0], static_cast<int>(prompt.size()));
+}
+
 }  // namespace
 
 int main() {
@@ -8165,6 +8213,7 @@ int main() {
         test_plan_pool_reserves_ckpt2_before_greedy_slots();
         test_loop_turn2_no_redundant_idle_ckpt_park_or_cross_slot_fence();
         test_spilled_prefill_ladder_cartesian_matrix();
+        test_spill_mode_prefill_budget_gating();
         test_wave_r2_kv_integrity_vision_shrink_and_tight_budget();
         test_wave_r4_device_error_health_cancel_restore_and_max_active_slots();
         test_r6b_round_h_and_wants_logprobs_ssot();

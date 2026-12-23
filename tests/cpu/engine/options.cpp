@@ -2326,6 +2326,29 @@ void test_sidecar_mtp_auto_discovery_and_off_reasons() {
                 resolve_drafter(res_off, det, res_off.options.drafter, true, true, true, false);
             SEPPIA_TEST_EQ(user_off.kind, draft::Kind::none);
             SEPPIA_TEST_CHECK(user_off.off_reason.empty());
+
+            Options opt_df = opt;
+            opt_df.overrides.drafter = draft::Kind::dflash2;
+            const ResolvedOptions res_df = resolve_options(opt_df, f4090, det.config);
+
+            draft::Settings df_suf = res_df.options.drafter;
+            df_suf.has_dflash2_suffix = true;
+            const DrafterResolution exp_df_hybrid =
+                resolve_drafter(res_df, det, df_suf, true, false, true, false);
+            SEPPIA_TEST_EQ(exp_df_hybrid.kind, draft::Kind::hybrid);
+            SEPPIA_TEST_CHECK(exp_df_hybrid.off_reason.empty());
+
+            draft::Settings df_no_suf = res_df.options.drafter;
+            df_no_suf.has_dflash2_suffix = false;
+            const DrafterResolution exp_df_plain =
+                resolve_drafter(res_df, det, df_no_suf, true, false, true, false);
+            SEPPIA_TEST_EQ(exp_df_plain.kind, draft::Kind::dflash2);
+            SEPPIA_TEST_CHECK(exp_df_plain.off_reason.empty());
+
+            const DrafterResolution exp_df_no_path =
+                resolve_drafter(res_df, det, df_suf, false, false, true, false);
+            SEPPIA_TEST_EQ(exp_df_no_path.kind, draft::Kind::dflash2);
+            SEPPIA_TEST_CHECK(exp_df_no_path.off_reason.empty());
         }
     }
 }
@@ -2469,6 +2492,33 @@ void test_dense_native_policy_resolution() {
     }
 }
 
+void test_build_runtime_config_ple_io_propagation() {
+    const gpu::Facts f4090 = make_4090_facts();
+    Options opt{};
+    opt.ple_io = PleIoPreference::auto_pick;
+    const ResolvedOptions res = resolve_options(opt, f4090);
+
+    for (PleIoPreference resolved_io :
+         {PleIoPreference::ram, PleIoPreference::mmap, PleIoPreference::direct}) {
+        gpu::MemoryPlan plan{};
+        plan.resolved_ple_io = resolved_io;
+        const models::RuntimeConfig cfg =
+            build_runtime_config(res, f4090, plan, true, true, true);
+        SEPPIA_TEST_EQ(cfg.ple_io, resolved_io);
+    }
+
+    for (PleIoPreference opt_io : {PleIoPreference::auto_pick, PleIoPreference::ram,
+                                   PleIoPreference::mmap, PleIoPreference::direct}) {
+        Options o{};
+        o.ple_io = opt_io;
+        const ResolvedOptions r = resolve_options(o, f4090);
+        gpu::MemoryPlan plan{};
+        plan.resolved_ple_io = PleIoPreference::auto_pick;
+        const models::RuntimeConfig cfg = build_runtime_config(r, f4090, plan, true, true, true);
+        SEPPIA_TEST_EQ(cfg.ple_io, opt_io);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -2497,5 +2547,6 @@ int main() {
         test_sidecar_mtp_auto_discovery_and_off_reasons();
         test_cli_mutual_exclusion_help_parity();
         test_dense_native_policy_resolution();
+        test_build_runtime_config_ple_io_propagation();
     });
 }

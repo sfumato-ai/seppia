@@ -1930,7 +1930,6 @@ SpillStats SpillMoe::stats() const noexcept {
     s.off_gpu_expert_bytes = impl_->current_off_gpu_bytes();
     const int n_layers = static_cast<int>(impl_->layers.size());
     s.spilled_layers = n_layers;
-    s.elastic_layers = n_layers;
     if (n_layers > 0) {
         int min_live = impl_->layers[0].live_slots;
         int max_cap = impl_->layers[0].max_slots;

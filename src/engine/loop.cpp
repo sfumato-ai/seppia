@@ -1672,8 +1672,9 @@ void Loop::step_prefill(ActiveReq& ar) {
     const image::GridSpec vision_grid = runtime_.vision_grid();
     const bool allow_sliced_vision = runtime_.supports_sliced_vision();
     const int chunk_cap = effective_prefill_chunk_tokens();
+    const SpillStats spill = runtime_.spill_stats();
     const int prefill_budget =
-        (decode_slots == 0 && runtime_.spill_stats().is_active)
+        (decode_slots == 0 && spill.is_active && spill.mode == SpillMode::hybrid)
             ? std::max(chunk_cap, ar.target_prefill_tokens - ar.prefill_pos)
             : chunk_cap;
     const int max_chunk = plan::chunk_tokens(plan::ChunkInput{

@@ -399,6 +399,18 @@ void test_pruned_head_ordering_and_non_silent_oom() {
     perf::state().reset();
 }
 
+void test_host_pin_headroom_ssot() {
+    SEPPIA_TEST_EQ(vram::host_pin_headroom_bytes(64 * k_gib, 2 * k_gib, false), 4352 * k_mib);
+    SEPPIA_TEST_EQ(vram::host_pin_headroom_bytes(16 * k_gib, 1 * k_gib, false), 2 * k_gib);
+    SEPPIA_TEST_EQ(vram::host_pin_headroom_bytes(64 * k_gib, 2 * k_gib, true), 8 * k_gib);
+    HostMemInfo mem{};
+    mem.total_bytes = 64 * k_gib;
+    mem.available_bytes = 10 * k_gib;
+    mem.commit_available_bytes = 10 * k_gib;
+    SEPPIA_TEST_EQ(vram::probe_host_budget(mem, 0, 32 * k_gib, 2 * k_gib, false, false, false),
+                   10 * k_gib - 4352 * k_mib);
+}
+
 }  // namespace
 
 int main() {
@@ -406,5 +418,6 @@ int main() {
         test_host_kv_budget_matrix();
         test_host_kv_budget_matrix_8_thread_concurrent();
         test_pruned_head_ordering_and_non_silent_oom();
+        test_host_pin_headroom_ssot();
     });
 }

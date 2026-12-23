@@ -1,6 +1,8 @@
 #pragma once
 
 #include "core/math.h"
+#include "seppia/engine.h"
+#include "seppia/memory_plan.h"
 
 #include <algorithm>
 #include <cstddef>
@@ -130,5 +132,19 @@ ElasticStepPlan plan_elastic_grow_step(const ElasticStepInput& in,
 ElasticStepPlan plan_elastic_shrink_step(const ElasticStepInput& in,
                                          std::span<const KvPlaneSpec> kv_planes,
                                          std::span<const MoePlaneSpec> moe_planes) noexcept;
+
+struct MoeCacheBankSnapshot {
+    bool has_planes = false;
+    bool is_degraded = false;
+    int table_count = 0;
+    int live_slots = 0;
+    int max_slots = 0;
+};
+static_assert(std::is_trivially_copyable_v<MoeCacheBankSnapshot>);
+static_assert(!std::is_polymorphic_v<MoeCacheBankSnapshot>);
+
+SpillStats summarize_spill_stats_host(const MoeCacheBankSnapshot& bank,
+                                      const SpillStats* spill_moe_stats,
+                                      const gpu::MemoryPlan& plan) noexcept;
 
 }  // namespace seppia::model

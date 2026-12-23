@@ -25,6 +25,7 @@
 #include "models/common/nvfp4_reorder.h"
 #include "nn/moe.h"
 #include "seppia/kv.h"
+#include "seppia/vram.h"
 #include "weights/repack_moe.h"
 
 #include <cuda_runtime.h>
@@ -3469,6 +3470,7 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
                       "running with PLE disabled (pass --ple-path to load external table)");
         } else {
             os::trim_working_set();
+            os::trim_heap();
             const bool can_uva = w->ple_table.loaded() &&
                                  kernels_q4::supports_ple_uva_storage(w->ple_table.storage()) &&
                                  (w->ple_table.params().head_dim % 32) == 0;
@@ -3477,43 +3479,70 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
             bool uva_ok = false;
             if (want_uva && can_uva) {
                 const std::size_t ple_bytes = w->ple_table.total_bytes();
-                const std::size_t headroom_bytes = os::host_pin_headroom_bytes();
+                std::size_t headroom_bytes = os::host_pin_headroom_bytes();
+                bool allow_pin = true;
                 std::string pin_err;
-                if (auto pinned = cuda::try_pin(ple_bytes, headroom_bytes, &pin_err);
-                    pinned.has_value()) {
-                    if (void* dev_ptr = pinned->device_ptr(&pin_err); dev_ptr != nullptr) {
-                        w->ple_table.copy_all_shards_to(pinned->data());
-                        w->ple_uva_pinned = std::move(*pinned);
-                        w->ple_uva_dev_ptr = dev_ptr;
-                        w->ple_table.adopt_external_contiguous(w->ple_uva_pinned.data());
-
-                        const PleParams& pp = w->ple_table.params();
-                        kernels_q4::PleDeviceParams dp{};
-                        for (int i = 0; i < k_max_ple_ngram; ++i) {
-                            dp.multipliers[i] = pp.multipliers[static_cast<std::size_t>(i)];
+                if (cfg.ple_io == PleIoPreference::auto_pick) {
+                    const os::HostMemInfo mem = os::host_mem_info();
+                    if (mem.total_bytes > 0) {
+                        int dev = 0;
+                        int integrated = 0;
+                        const bool is_uma =
+                            cudaGetDevice(&dev) == cudaSuccess &&
+                            cudaDeviceGetAttribute(&integrated, cudaDevAttrIntegrated, dev) ==
+                                cudaSuccess &&
+                            integrated != 0;
+                        headroom_bytes = vram::host_pin_headroom_bytes(
+                            mem.total_bytes, headroom_bytes, os::k_is_windows);
+                        const std::size_t safe_budget = vram::probe_host_budget(
+                            mem, cuda::PinnedHost::total_pinned_bytes(), os::host_pin_limit_bytes(),
+                            os::host_pin_headroom_bytes(), os::has_host_pin_limit_override(),
+                            os::k_is_windows, is_uma);
+                        if (ple_bytes > safe_budget) {
+                            allow_pin = false;
+                            pin_err = is_uma ? "unified memory; skipping auto PLE pin"
+                                             : "exceeds safe host pin budget";
                         }
-                        for (int h = 0; h < k_max_ple_heads; ++h) {
-                            dp.head_vocab_sizes[h] =
-                                pp.head_vocab_sizes[static_cast<std::size_t>(h)];
-                            dp.head_offsets[h] = pp.head_offsets[static_cast<std::size_t>(h)];
-                        }
-                        dp.total_rows = w->ple_table.total_rows();
-                        dp.ngram_size = pp.ngram_size;
-                        dp.heads_per_ngram = pp.heads_per_ngram;
-                        dp.n_heads = pp.n_heads;
-                        dp.head_dim = pp.head_dim;
-                        dp.eos_token_id = pp.eos_token_id;
-                        dp.fallback_token_id =
-                            pp.image_token_id != 0 ? pp.image_token_id : pp.eos_token_id;
-                        dp.fp8_scale = w->ple_table.fp8_scale();
-                        w->ple_dev_params = dp;
-                        uva_ok = true;
+                    }
+                }
+                if (allow_pin) {
+                    if (auto pinned = cuda::try_pin(ple_bytes, headroom_bytes, &pin_err);
+                        pinned.has_value()) {
+                        if (void* dev_ptr = pinned->device_ptr(&pin_err); dev_ptr != nullptr) {
+                            w->ple_table.copy_all_shards_to(pinned->data());
+                            w->ple_uva_pinned = std::move(*pinned);
+                            w->ple_uva_dev_ptr = dev_ptr;
+                            w->ple_table.adopt_external_contiguous(w->ple_uva_pinned.data());
 
-                        char msg[160];
-                        std::snprintf(msg, sizeof(msg),
-                                      "qwen4: PLE io=ram (UVA pinned %.2f GiB, zero-copy GPU gather)",
-                                      static_cast<double>(ple_bytes) / k_gib_bytes);
-                        log::info(msg);
+                            const PleParams& pp = w->ple_table.params();
+                            kernels_q4::PleDeviceParams dp{};
+                            for (int i = 0; i < k_max_ple_ngram; ++i) {
+                                dp.multipliers[i] = pp.multipliers[static_cast<std::size_t>(i)];
+                            }
+                            for (int h = 0; h < k_max_ple_heads; ++h) {
+                                dp.head_vocab_sizes[h] =
+                                    pp.head_vocab_sizes[static_cast<std::size_t>(h)];
+                                dp.head_offsets[h] = pp.head_offsets[static_cast<std::size_t>(h)];
+                            }
+                            dp.total_rows = w->ple_table.total_rows();
+                            dp.ngram_size = pp.ngram_size;
+                            dp.heads_per_ngram = pp.heads_per_ngram;
+                            dp.n_heads = pp.n_heads;
+                            dp.head_dim = pp.head_dim;
+                            dp.eos_token_id = pp.eos_token_id;
+                            dp.fallback_token_id =
+                                pp.image_token_id != 0 ? pp.image_token_id : pp.eos_token_id;
+                            dp.fp8_scale = w->ple_table.fp8_scale();
+                            w->ple_dev_params = dp;
+                            uva_ok = true;
+
+                            char msg[160];
+                            std::snprintf(
+                                msg, sizeof(msg),
+                                "qwen4: PLE io=ram (UVA pinned %.2f GiB, zero-copy GPU gather)",
+                                static_cast<double>(ple_bytes) / k_gib_bytes);
+                            log::info(msg);
+                        }
                     }
                 }
                 if (!uva_ok && !pin_err.empty()) {

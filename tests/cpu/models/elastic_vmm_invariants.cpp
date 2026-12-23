@@ -2063,6 +2063,180 @@ void test_issue523_idle_vmm_reclaim_disabled() {
     SEPPIA_TEST_EQ(after_on, 32);
 }
 
+void test_summarize_spill_stats_parity() {
+    auto make_layers = [](int total, int spilled, int vram_slots, int elastic) {
+        gpu::MemoryPlan plan{};
+        plan.has_spilled_experts = (spilled > 0);
+        plan.expert_layers.reserve(static_cast<std::size_t>(total));
+        for (int i = 0; i < total; ++i) {
+            gpu::LayerExpertPlan lp{};
+            lp.layer = i;
+            if (i < spilled) {
+                lp.primary_vram_slots = vram_slots;
+                lp.ram_slots = 256;
+                lp.is_elastic = false;
+            } else if (i < spilled + elastic) {
+                lp.primary_vram_slots = 256;
+                lp.ram_slots = 256;
+                lp.is_elastic = true;
+            } else {
+                lp.primary_vram_slots = 256;
+                lp.ram_slots = 0;
+                lp.is_elastic = false;
+            }
+            plan.expert_layers.push_back(lp);
+        }
+        return plan;
+    };
+
+    {
+        const gpu::MemoryPlan plan = make_layers(40, 0, 256, 0);
+        const model::MoeCacheBankSnapshot bank{};
+        const SpillStats s = model::summarize_spill_stats_host(bank, nullptr, plan);
+        SEPPIA_TEST_CHECK(!s.is_active);
+        SEPPIA_TEST_EQ(s.mode, SpillMode::gpu);
+        SEPPIA_TEST_EQ(s.elastic_layers, 0);
+        SEPPIA_TEST_EQ(s.spilled_layers, 0);
+        SEPPIA_TEST_EQ(s.min_layer_live_slots, 0);
+        SEPPIA_TEST_EQ(s.max_layer_slots, 0);
+    }
+
+    {
+        const gpu::MemoryPlan plan = make_layers(40, 0, 256, 12);
+        const model::MoeCacheBankSnapshot before{
+            .has_planes = true,
+            .is_degraded = false,
+            .table_count = 12,
+            .live_slots = 256,
+            .max_slots = 256,
+        };
+        const SpillStats s_before = model::summarize_spill_stats_host(before, nullptr, plan);
+        SEPPIA_TEST_CHECK(!s_before.is_active);
+        SEPPIA_TEST_EQ(s_before.mode, SpillMode::gpu);
+        SEPPIA_TEST_EQ(s_before.elastic_layers, 12);
+        SEPPIA_TEST_EQ(s_before.spilled_layers, 0);
+        SEPPIA_TEST_EQ(s_before.min_layer_live_slots, 256);
+        SEPPIA_TEST_EQ(s_before.max_layer_slots, 256);
+
+        const model::MoeCacheBankSnapshot shrunk{
+            .has_planes = true,
+            .is_degraded = true,
+            .table_count = 12,
+            .live_slots = 128,
+            .max_slots = 256,
+        };
+        const SpillStats s_shrunk = model::summarize_spill_stats_host(shrunk, nullptr, plan);
+        SEPPIA_TEST_CHECK(s_shrunk.is_active);
+        SEPPIA_TEST_EQ(s_shrunk.mode, SpillMode::gpu);
+        SEPPIA_TEST_EQ(s_shrunk.elastic_layers, 12);
+        SEPPIA_TEST_EQ(s_shrunk.spilled_layers, 12);
+        SEPPIA_TEST_EQ(s_shrunk.min_layer_live_slots, 128);
+        SEPPIA_TEST_EQ(s_shrunk.max_layer_slots, 256);
+    }
+
+    for (int slots : {246, 106}) {
+        const gpu::MemoryPlan plan = make_layers(40, 40, slots, 0);
+        const model::MoeCacheBankSnapshot bank{
+            .has_planes = true,
+            .is_degraded = false,
+            .table_count = 40,
+            .live_slots = slots,
+            .max_slots = slots,
+        };
+        const SpillStats s = model::summarize_spill_stats_host(bank, nullptr, plan);
+        SEPPIA_TEST_CHECK(s.is_active);
+        SEPPIA_TEST_EQ(s.mode, SpillMode::gpu);
+        SEPPIA_TEST_EQ(s.elastic_layers, 0);
+        SEPPIA_TEST_EQ(s.spilled_layers, 40);
+        SEPPIA_TEST_EQ(s.min_layer_live_slots, slots);
+        SEPPIA_TEST_EQ(s.max_layer_slots, slots);
+
+        const model::MoeCacheBankSnapshot degraded{
+            .has_planes = true,
+            .is_degraded = true,
+            .table_count = 40,
+            .live_slots = 64,
+            .max_slots = slots,
+        };
+        const SpillStats s_deg = model::summarize_spill_stats_host(degraded, nullptr, plan);
+        SEPPIA_TEST_CHECK(s_deg.is_active);
+        SEPPIA_TEST_EQ(s_deg.mode, SpillMode::gpu);
+        SEPPIA_TEST_EQ(s_deg.elastic_layers, 0);
+        SEPPIA_TEST_EQ(s_deg.spilled_layers, 40);
+        SEPPIA_TEST_EQ(s_deg.min_layer_live_slots, 64);
+        SEPPIA_TEST_EQ(s_deg.max_layer_slots, slots);
+    }
+
+    {
+        const gpu::MemoryPlan plan = make_layers(40, 20, 246, 10);
+        const model::MoeCacheBankSnapshot steady{
+            .has_planes = true,
+            .is_degraded = false,
+            .table_count = 30,
+            .live_slots = 246,
+            .max_slots = 246,
+        };
+        const SpillStats s_steady = model::summarize_spill_stats_host(steady, nullptr, plan);
+        SEPPIA_TEST_CHECK(s_steady.is_active);
+        SEPPIA_TEST_EQ(s_steady.mode, SpillMode::gpu);
+        SEPPIA_TEST_EQ(s_steady.elastic_layers, 10);
+        SEPPIA_TEST_EQ(s_steady.spilled_layers, 20);
+
+        const model::MoeCacheBankSnapshot shrunk{
+            .has_planes = true,
+            .is_degraded = true,
+            .table_count = 30,
+            .live_slots = 96,
+            .max_slots = 246,
+        };
+        const SpillStats s_shrunk = model::summarize_spill_stats_host(shrunk, nullptr, plan);
+        SEPPIA_TEST_CHECK(s_shrunk.is_active);
+        SEPPIA_TEST_EQ(s_shrunk.elastic_layers, 10);
+        SEPPIA_TEST_EQ(s_shrunk.spilled_layers, 30);
+    }
+
+    {
+        const gpu::MemoryPlan plan = make_layers(40, 40, 0, 0);
+        const model::MoeCacheBankSnapshot zero_copy{};
+        const SpillStats s = model::summarize_spill_stats_host(zero_copy, nullptr, plan);
+        SEPPIA_TEST_CHECK(s.is_active);
+        SEPPIA_TEST_EQ(s.mode, SpillMode::gpu);
+        SEPPIA_TEST_EQ(s.elastic_layers, 0);
+        SEPPIA_TEST_EQ(s.spilled_layers, 40);
+        SEPPIA_TEST_EQ(s.min_layer_live_slots, 0);
+        SEPPIA_TEST_EQ(s.max_layer_slots, 0);
+    }
+
+    {
+        const gpu::MemoryPlan plan_no_elastic = make_layers(40, 40, 106, 0);
+        SpillStats spill_moe{};
+        spill_moe.is_active = true;
+        spill_moe.mode = SpillMode::hybrid;
+        spill_moe.spilled_layers = 40;
+        spill_moe.min_layer_live_slots = 106;
+        spill_moe.max_layer_slots = 106;
+        const SpillStats s0 =
+            model::summarize_spill_stats_host(model::MoeCacheBankSnapshot{}, &spill_moe,
+                                              plan_no_elastic);
+        SEPPIA_TEST_CHECK(s0.is_active);
+        SEPPIA_TEST_EQ(s0.mode, SpillMode::hybrid);
+        SEPPIA_TEST_EQ(s0.spilled_layers, 40);
+        SEPPIA_TEST_EQ(s0.elastic_layers, 0);
+        SEPPIA_TEST_EQ(s0.min_layer_live_slots, 106);
+        SEPPIA_TEST_EQ(s0.max_layer_slots, 106);
+
+        const gpu::MemoryPlan plan_with_elastic = make_layers(40, 32, 106, 8);
+        spill_moe.spilled_layers = 32;
+        const SpillStats s1 =
+            model::summarize_spill_stats_host(model::MoeCacheBankSnapshot{}, &spill_moe,
+                                              plan_with_elastic);
+        SEPPIA_TEST_CHECK(s1.is_active);
+        SEPPIA_TEST_EQ(s1.mode, SpillMode::hybrid);
+        SEPPIA_TEST_EQ(s1.spilled_layers, 32);
+        SEPPIA_TEST_EQ(s1.elastic_layers, 8);
+    }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -2072,6 +2246,7 @@ int main(int argc, char** argv) {
             test_moe_slot_conservation_policy_math();
             test_elastic_vmm_host_15k_fuzz();
             test_kv_grow_admits_reserved_ctx_above_initial_floor();
+            test_summarize_spill_stats_parity();
         }
         if (argc <= 1 || std::string_view(argv[1]) == "vmm") {
             test_l1_flush_sync_and_moe_restore_invariants();

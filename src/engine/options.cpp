@@ -1025,7 +1025,7 @@ DrafterResolution resolve_drafter(const ResolvedOptions& resolved,
     std::string off_reason;
     if (!requested.has_value() && kind != draft::Kind::none) {
         if (has_dflash2_path) {
-            kind = draft_settings.has_dflash2_suffix ? draft::Kind::hybrid : draft::Kind::dflash2;
+            kind = draft::Kind::dflash2;
         } else {
             const models::Family* fam = models::find_family(detected.family);
             draft::Kind path_kind = draft::Kind::none;
@@ -1049,6 +1049,9 @@ DrafterResolution resolve_drafter(const ResolvedOptions& resolved,
                 off_reason = has_path ? "unsupported drafter" : "no drafter found";
             }
         }
+    }
+    if (kind == draft::Kind::dflash2 && has_dflash2_path && draft_settings.has_dflash2_suffix) {
+        kind = draft::Kind::hybrid;
     }
     if (draft_settings.suffix_corpus_path.has_value() &&
         (kind == draft::Kind::dflash2 || kind == draft::Kind::dspark || kind == draft::Kind::mtp)) {
@@ -1096,6 +1099,51 @@ gpu::PlanRequest build_plan_request(const ResolvedOptions& resolved, bool has_dr
     req.peer_gpu_ids = resolved.options.peer_gpu_ids;
     req.reclaim_bytes = resolved.options.plan_reclaim_bytes;
     return req;
+}
+
+models::RuntimeConfig build_runtime_config(const ResolvedOptions& resolved, const gpu::Facts& facts,
+                                           const gpu::MemoryPlan& memory_plan,
+                                           bool allow_pruned_unembed, bool enable_spec,
+                                           bool vmm_supported) {
+    models::RuntimeConfig cfg{};
+    cfg.model_path = resolved.options.model_path;
+    cfg.vision_path = resolved.options.vision_path;
+    cfg.ple_path = resolved.options.ple_path;
+    cfg.ple_io = (memory_plan.resolved_ple_io != PleIoPreference::auto_pick)
+                     ? memory_plan.resolved_ple_io
+                     : resolved.options.ple_io;
+    cfg.ple_cache_bytes = resolved.options.ple_cache_bytes;
+    cfg.loras.reserve(resolved.options.loras.size());
+    for (const LoraAdapterSpec& lora : resolved.options.loras) {
+        cfg.loras.emplace_back(lora.path, lora.strength);
+    }
+    cfg.vision_mode = memory_plan.vision_mode;
+    cfg.is_vision_explicit =
+        (resolved.options.overrides.vision_mode.has_value() &&
+         *resolved.options.overrides.vision_mode != gpu::VisionMode::off) ||
+        (resolved.options.vision_path.has_value() && !resolved.options.vision_path->empty());
+    cfg.allow_prompt_skip = resolved.options.allow_prompt_skip;
+    cfg.model = ModelConfig{};
+    cfg.facts = facts;
+    cfg.profile = resolved.profile;
+    cfg.profile.precision.kv = memory_plan.resolved_kv_format;
+    cfg.profile.is_embed_host = memory_plan.is_embed_host;
+    cfg.profile.vision_mode = memory_plan.vision_mode;
+    cfg.policy = resolved.weight_policy;
+    cfg.memory_plan = memory_plan;
+    cfg.vram_floor_bytes =
+        !memory_plan.cards.empty() ? memory_plan.cards[0].vram_floor_bytes : std::size_t{0};
+    const int ctx_tokens = memory_plan.fitted_ctx_tokens > 0 ? memory_plan.fitted_ctx_tokens
+                                                             : resolved.profile.ctx.tokens;
+    cfg.max_ctx_tokens = ctx_tokens;
+    cfg.cap_ctx_tokens = ctx_tokens;
+    cfg.use_cuda_graphs = resolved.options.use_cuda_graphs;
+    cfg.use_pruned_unembed = allow_pruned_unembed;
+    cfg.kv_grow = resolved.options.kv_grow && vmm_supported;
+    cfg.enable_spec = enable_spec;
+    cfg.extra_weights = resolved.options.extra_weights;
+    cfg.verify_pack = resolved.options.verify_pack;
+    return cfg;
 }
 
 MemoryPlanResult plan_model_memory(const ResolvedOptions& resolved,

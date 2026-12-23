@@ -137,23 +137,36 @@ inline constexpr int fit_resident(std::size_t avail_bytes, std::span<const std::
     return resident;
 }
 
+constexpr std::size_t host_pin_headroom_bytes(std::size_t total_ram_bytes,
+                                              std::size_t pin_headroom_bytes,
+                                              bool is_windows) noexcept {
+    if (is_windows) {
+        constexpr std::size_t k_win_min_headroom_bytes = std::size_t{2} << 30;
+        constexpr std::size_t k_win_max_headroom_bytes = std::size_t{8} << 30;
+        return std::max(pin_headroom_bytes,
+                        std::clamp(total_ram_bytes / 4, k_win_min_headroom_bytes,
+                                   k_win_max_headroom_bytes));
+    }
+    constexpr std::size_t k_linux_min_headroom_bytes = std::size_t{1} << 30;
+    constexpr std::size_t k_linux_max_headroom_bytes = std::size_t{4352} << 20;
+    return std::max(pin_headroom_bytes,
+                    std::clamp(total_ram_bytes / 8, k_linux_min_headroom_bytes,
+                               k_linux_max_headroom_bytes));
+}
+
 constexpr std::size_t probe_host_budget(const HostMemInfo& mem, std::size_t pinned_bytes,
                                         std::size_t pin_limit_bytes, std::size_t pin_headroom_bytes,
                                         bool has_pin_limit_override, bool is_windows,
                                         bool is_unified_memory) noexcept {
     if (is_unified_memory) return 0;
     const std::size_t pin_rem_bytes = sat_sub(pin_limit_bytes, pinned_bytes);
+    const std::size_t avail_headroom_bytes =
+        host_pin_headroom_bytes(mem.total_bytes, pin_headroom_bytes, is_windows);
     if (is_windows) {
-        constexpr std::size_t k_win_min_headroom_bytes = std::size_t{2} << 30;
-        constexpr std::size_t k_win_max_headroom_bytes = std::size_t{8} << 30;
         constexpr std::size_t k_win_commit_cap_bytes = std::size_t{4352} << 20;
         constexpr std::size_t k_win_48_gib = std::size_t{48} << 30;
         constexpr std::size_t k_win_16_gib = std::size_t{16} << 30;
 
-        const std::size_t avail_headroom_bytes =
-            std::max(pin_headroom_bytes,
-                     std::clamp(mem.total_bytes / 4, k_win_min_headroom_bytes,
-                                k_win_max_headroom_bytes));
         const std::size_t commit_headroom_bytes =
             std::min(k_win_commit_cap_bytes, mem.total_bytes / 4);
         const std::size_t avail_cap_bytes =
@@ -167,13 +180,7 @@ constexpr std::size_t probe_host_budget(const HostMemInfo& mem, std::size_t pinn
                        : sat_sub(mem.total_bytes / 2, pinned_bytes));
         return std::min({avail_cap_bytes, ratio_cap_bytes, pin_rem_bytes});
     }
-    constexpr std::size_t k_linux_min_headroom_bytes = std::size_t{1} << 30;
-    constexpr std::size_t k_linux_max_headroom_bytes = std::size_t{4352} << 20;
-    const std::size_t ram_headroom_bytes =
-        std::max(pin_headroom_bytes,
-                 std::clamp(mem.total_bytes / 8, k_linux_min_headroom_bytes,
-                            k_linux_max_headroom_bytes));
-    return std::min(pin_rem_bytes, sat_sub(mem.effective_available_bytes(), ram_headroom_bytes));
+    return std::min(pin_rem_bytes, sat_sub(mem.effective_available_bytes(), avail_headroom_bytes));
 }
 
 constexpr std::size_t auto_host_kv_budget_bytes(std::size_t total_ram_bytes,

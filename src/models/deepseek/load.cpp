@@ -1086,7 +1086,7 @@ std::unique_ptr<LoadedWeights> load_weights(const RuntimeConfig& cfg, const Sche
             const EngramParams ep = EngramParams::from_bundle(hcfg, bundle, vocab_pieces);
             lw.has_engram =
                 lw.engram_host.load_from_shards(ep, bundle, tm.engram_table_shards, false);
-            if (lw.has_engram) {
+            if (lw.has_engram && cfg.ple_io != PleIoPreference::mmap) {
                 const std::size_t tbl_bytes = lw.engram_host.total_bytes();
                 const std::optional<std::size_t> per_table_req =
                     cfg.ple_cache_bytes.has_value()
@@ -1094,9 +1094,7 @@ std::unique_ptr<LoadedWeights> load_weights(const RuntimeConfig& cfg, const Sche
                         : std::nullopt;
                 const std::size_t cache_bytes = select_host_table_cache_bytes(
                     tbl_bytes, per_table_req, "engram_cache_clamped", "deepseek_engram");
-                if (cfg.ple_io != PleIoPreference::mmap) {
-                    (void)lw.engram_host.enable_direct_io(cache_bytes);
-                }
+                (void)lw.engram_host.enable_direct_io(cache_bytes);
             }
             lw.engram_gpu.wkv = load_dense(*out, bundle, tm.engram_wkv, (hc + 1) * d,
                                            out->cfg.ple_embed_dim, stream, nv_stage, true, allow_nvfp4_lt,
