@@ -24,6 +24,21 @@
 
 namespace seppia::models {
 
+class ModelRuntime;
+
+enum class WarmHead { greedy, dense, topk, masked };
+
+struct WarmBatch {
+    int slots;
+    int rows;
+    WarmHead head = WarmHead::greedy;
+    bool record_taps = false;
+    bool use_tree = false;
+    bool allow_graph = true;
+};
+
+void prepare_batch(ModelRuntime& runtime, WarmBatch batch);
+
 inline constexpr int k_penalty_chunk_tokens = 1024;
 inline constexpr std::size_t k_penalty_align_bytes = 256;
 

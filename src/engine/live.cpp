@@ -22,6 +22,7 @@
 #include "models/common/elastic_vmm.h"
 #include "models/common/model.h"
 #include "models/common/registry.h"
+#include "models/common/sampler.h"
 #include "models/common/spec/policy.h"
 #include "seppia/engine.h"
 #include "gpu/layout.h"
@@ -924,6 +925,15 @@ class LiveEngine final : public Engine {
             prepare(pool.prefill_chunk_tokens);
             if (pool.prefill_chunk_tokens > 1) prepare(1);
         }
+        std::vector<int> warm_slot_buckets;
+        for (int bucket : models::k_slot_buckets) {
+            const int slots = std::min(bucket, pool.max_slots);
+            warm_slot_buckets.push_back(slots);
+            if (!use_graphs) {
+                models::prepare_batch(*runtime_, {.slots = slots, .rows = slots, .allow_graph = false});
+            }
+            if (slots == pool.max_slots) break;
+        }
         if (use_graphs) {
             const int max_verify_rows =
                 models::floor_verify_bucket_rows(pool.max_spec_verify_rows);
@@ -938,20 +948,14 @@ class LiveEngine final : public Engine {
                     drafter_->warm_slots(one_slot, neural_cap, runtime_->stream(), vram_floor);
                 }
             }
-            std::vector<int> warm_slot_buckets;
-            for (int bucket : {4, 2, 1, 8}) {
-                if (bucket <= pool.max_slots) warm_slot_buckets.push_back(bucket);
-            }
             const int warm_verify_cap = draft::effective_verify_row_cap(
                 std::min(4, std::max(1, pool.max_slots)), max_verify_rows,
                 bspec.has_offloaded_experts);
             std::vector<int> warm_verify_buckets;
-            for (int rows : {20, 32, 24, 16, 12, 8, 6, 4, 2, 48, 64}) {
-                if (rows <= warm_verify_cap) warm_verify_buckets.push_back(rows);
+            for (int rows : models::k_verify_bucket_rows) {
+                if (rows > 1 && rows <= warm_verify_cap) warm_verify_buckets.push_back(rows);
             }
-            if (!warm_slot_buckets.empty()) {
-                runtime_->warm_batch_graphs(warm_slot_buckets, warm_verify_buckets, vram_floor);
-            }
+            runtime_->warm_batch_graphs(warm_slot_buckets, warm_verify_buckets, vram_floor);
         }
     }
 

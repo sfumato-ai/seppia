@@ -190,6 +190,28 @@ void verify_graph_admission(const GpuContext& ctx) {
     result = model::capture_or_replay(cache, 4, stream, unexpected);
     SEPPIA_TEST_EQ(result.status, GraphReplay::hit);
     check_marker(24);
+    cache.clear(stream);
+    (void)model::capture_or_replay(cache, 1, stream, [&] { emit(31); });
+    SEPPIA_TEST_CHECK(!cache.find(1)->is_required);
+    cache.prepare(0, [&] {
+        (void)model::capture_or_replay(cache, 1, stream, unexpected);
+        (void)model::capture_or_replay(cache, 2, stream, [&] { emit(32); });
+        SEPPIA_TEST_THROWS(cache.prepare(0, unexpected), std::logic_error);
+    });
+    check_marker(32);
+    SEPPIA_TEST_CHECK(cache.find(1)->is_required && cache.find(2)->is_required);
+    SEPPIA_TEST_CHECK(cache.find(1)->graph.has_replayed() && cache.find(2)->graph.has_replayed());
+    SEPPIA_TEST_THROWS(cache.prepare(0, [&] {
+        (void)model::capture_or_replay(cache, 3, stream, unexpected);
+    }), Exhausted);
+    cache.clear(stream);
+    SEPPIA_TEST_THROWS(cache.prepare(checked::add(total_bytes, 1), [&] {
+        (void)model::capture_or_replay(cache, 3, stream, unexpected);
+    }), Exhausted);
+    SEPPIA_TEST_CHECK(cache.entries.empty());
+    (void)model::capture_or_replay(cache, 3, stream, [&] { emit(33); });
+    SEPPIA_TEST_CHECK(!cache.find(3)->is_required);
+    check_marker(33);
 }
 
 void verify_vmm_heap_residency(const GpuContext& ctx) {

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/admission.h"
+#include "core/capacity.h"
 #include "core/checked.h"
 #include "core/cuda_check.h"
 #include "core/graph.h"
@@ -12,6 +13,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <exception>
+#include <stdexcept>
 #include <type_traits>
 #include <utility>
 #include <variant>
@@ -66,11 +68,28 @@ struct GraphCache {
 
     std::vector<Entry> entries;
     bool direct_experts = false;
+    bool preparing = false;
 
     GraphCache() { entries.reserve(MaxEntries); }
     ~GraphCache() noexcept { clear(); }
     GraphCache(const GraphCache&) = delete;
     GraphCache& operator=(const GraphCache&) = delete;
+
+    template <class Fn>
+    void prepare(std::size_t floor_bytes, Fn&& dispatch) {
+        if (preparing) throw std::logic_error("recursive graph preparation");
+        int device = -1;
+        CUDA_CHECK(cudaGetDevice(&device));
+        auto& ledger = cuda::memory_ledger();
+        const admission::Ledger::Budget budget(
+            ledger, {{{admission::ResourceKind::device, device}, floor_bytes, {}}});
+        struct Restore {
+            bool& active;
+            ~Restore() { active = false; }
+        } restore{preparing};
+        preparing = true;
+        dispatch();
+    }
 
     bool contains(const Key& key) const {
         return std::ranges::any_of(entries, [&](const Entry& entry) {
@@ -103,7 +122,9 @@ struct GraphCache {
     }
 
     void touch(Entry& entry) {
-        if (!entry.is_required) entry.last_use = clock_ = checked::add(clock_, 1);
+        if (entry.is_required) return;
+        if (preparing) entry.is_required = true;
+        else entry.last_use = clock_ = checked::add(clock_, 1);
     }
 
     Entry* vacancy() {
@@ -148,7 +169,7 @@ GraphCaptureResult prepare_graph(GraphCache<Key, Payload, MaxEntries>& cache, co
     try {
         next.graph.capture(stream, std::forward<RunFn>(run_capture));
     } catch (const cuda::Error& error) {
-        if (mode != GraphUse::replay || !detail::is_capture_exception(error)) throw;
+        if (mode != GraphUse::replay || cache.preparing || !detail::is_capture_exception(error)) throw;
         (void)cudaGetLastError();
         return {GraphReplay::fallback, cudaGetErrorName(cudaErrorStreamCaptureUnsupported)};
     }

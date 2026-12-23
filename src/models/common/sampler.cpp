@@ -1,11 +1,14 @@
 #include "models/common/sampler.h"
 
 #include "core/perf.h"
+#include "kernels/head/pruned_unembed.h"
 #include "models/common/logprob_math.h"
+#include "models/common/model.h"
 
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <numeric>
 
 namespace seppia::models {
 namespace {
@@ -24,6 +27,73 @@ struct BumpCalc {
 };
 
 }  // namespace
+
+void prepare_batch(ModelRuntime& runtime, WarmBatch batch) {
+    const auto [slots, rows, head, record_taps, use_tree, allow_graph] = batch;
+    const auto spec = runtime.batch_spec();
+    if (slots < 1 || slots > std::min(spec.max_slots, k_max_active_slots) ||
+        rows < slots || rows > k_max_spec_verify_rows || spec.page_tokens < 1) {
+        throw std::invalid_argument("invalid preparation batch");
+    }
+    const bool masked = head == WarmHead::masked;
+    const int stride = masked ? math::ceil_div(runtime.vocab_size(), 32) : 0;
+    std::vector<uint32_t> masks(checked::mul(slots, stride), ~uint32_t{0});
+    std::vector<kernels::TreeSpec> trees(use_tree ? slots : 0);
+    std::vector<SlotInput> inputs(slots);
+    std::vector<SlotSampling> sampling(slots);
+    std::vector<int32_t> drafts(rows - slots);
+    std::vector<int32_t> pages(rows);
+    std::iota(pages.begin(), pages.end(), 0);
+    const auto clear = [&] {
+        cuda::sync_setup(runtime.stream());
+        for (int i = 0; i < slots; ++i) {
+            runtime.reset_slot(i);
+            runtime.set_slot_pages(i, {});
+        }
+        cuda::sync_setup(runtime.stream());
+    };
+    try {
+        int offset = 0;
+        int page = 0;
+        for (int i = 0; i < slots; ++i) {
+            const int count = rows / slots + (i < rows % slots);
+            const int need = math::ceil_div(count, spec.page_tokens);
+            if (page + need > spec.mapped_kv_pages) {
+                throw std::logic_error("preparation batch exceeds mapped KV pages");
+            }
+            runtime.reset_slot(i);
+            runtime.set_slot_pages(i, std::span(pages).subspan(page, need));
+            inputs[i] = {.slot_id = i, .draft_tokens = count - 1, .offset_rows = offset};
+            if (use_tree) trees[i] = kernels::make_linear_tree_spec(count);
+            if (head == WarmHead::greedy || masked) sampling[i].params.temperature = 0.0f;
+            if (head == WarmHead::topk) sampling[i].params.top_k = kernels::head::pruned::k_max_top_k;
+            sampling[i].has_bitmask = masked;
+            offset += count;
+            page += need;
+        }
+        const auto result = runtime.step_batch({
+            .bucket_slots = slots,
+            .verify_bucket_rows = rows > slots ? rows : 0,
+            .active_slots = slots,
+            .total_rows = rows,
+            .slots = inputs,
+            .sampling = sampling,
+            .draft_token_ids = drafts,
+            .slot_trees = trees,
+            .bitmasks_host = masked ? masks.data() : nullptr,
+            .bitmask_stride_words = stride,
+            .record_taps = record_taps,
+            .allow_graph = allow_graph,
+        });
+        if (std::ranges::any_of(result.slot_errors, [](auto e) { return e != SlotError::none; })) {
+            throw std::runtime_error("invalid decode result during graph preparation");
+        }
+    } catch (...) {
+        clear();
+        throw;
+    }
+    clear();
+}
 
 void LogitModifier::begin(const PenaltyBuf& buf, const Sampling& sampling,
                           std::span<const int32_t> prompt_ids, Stream stream) {
