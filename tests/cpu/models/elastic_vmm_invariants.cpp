@@ -1,6 +1,7 @@
 #include "core/math.h"
 #include "engine/loop.h"
 #include "engine/plan.h"
+#include "pool_case.h"
 #include "models/common/elastic_vmm_host.h"
 #include "models/common/footprint.h"
 #include "plan_fixtures.h"
@@ -123,7 +124,7 @@ void verify_plan_and_pool_conservation(const FamilyFixture& fx, std::size_t vram
     bspec.max_neural_spec_slots = fx.max_neural_spec_slots;
     bspec.max_suffix_spec_slots = fx.max_suffix_spec_slots;
 
-    plan::PoolPlanInput pin{};
+    testing::PoolCase pin{};
     pin.spec = bspec;
     pin.draft_caps.max_neural_slots = fx.max_neural_spec_slots;
     pin.draft_caps.max_suffix_slots = fx.max_suffix_spec_slots;
@@ -136,28 +137,28 @@ void verify_plan_and_pool_conservation(const FamilyFixture& fx, std::size_t vram
     pin.kv_grow = kv_grow;
     pin.use_multi_slot_spec = true;
     pin.kv_initial_mapped_pages = mp.kv_initial_mapped_pages;
-    pin.kv_elastic_reclaimable_bytes = mp.kv_elastic_reclaimable_bytes;
+    pin.returned_at_growth = mp.kv_elastic_reclaimable_bytes;
     pin.kv_layout = mp.kv_layout;
 
-    const plan::PoolPlanResult pres = plan::pool(pin);
+    const auto pres = testing::resolve(pin);
     ++checked_count;
 
     const std::size_t kv_initial_bytes =
-        static_cast<std::size_t>(pres.pool.initial_kv_pages) * kvf.bytes_per_page();
+        static_cast<std::size_t>(pres.initial_kv_pages) * kvf.bytes_per_page();
     const std::size_t target_kv_bytes =
-        static_cast<std::size_t>(pres.pool.reserved_kv_pages) * kvf.bytes_per_page();
+        static_cast<std::size_t>(pres.reserved_kv_pages) * kvf.bytes_per_page();
     const std::size_t pool_overhead_bytes =
         vram::sat_add(
             vram::sat_add(
-                pres.pool.max_slots > 1
-                    ? static_cast<std::size_t>(pres.pool.max_slots - 1) * bspec.slot_state_bytes
+                pres.max_slots > 1
+                    ? static_cast<std::size_t>(pres.max_slots - 1) * bspec.slot_state_bytes
                     : std::size_t{0},
-                static_cast<std::size_t>(pres.pool.checkpoint_slots) * bspec.checkpoint_bytes),
+                static_cast<std::size_t>(pres.checkpoint_slots) * bspec.checkpoint_bytes),
             vram::sat_add(
-                static_cast<std::size_t>(pres.pool.max_spec_verify_rows) *
+                static_cast<std::size_t>(pres.max_spec_verify_rows) *
                     bspec.spec_verify_row_bytes,
-                pres.fitted_neural_slots > 1
-                    ? static_cast<std::size_t>(pres.fitted_neural_slots - 1) *
+                pres.neural_slots > 1
+                    ? static_cast<std::size_t>(pres.neural_slots - 1) *
                           pin.draft_caps.neural_slot_bytes
                     : std::size_t{0}));
 
@@ -910,7 +911,7 @@ void test_kv_grow_admits_reserved_ctx_above_initial_floor() {
         bspec.max_spec_verify_rows = fx.max_spec_verify_rows;
         bspec.spec_verify_row_bytes = fx.spec_verify_row_bytes;
 
-        plan::PoolPlanInput pin{};
+        testing::PoolCase pin{};
         pin.spec = bspec;
         pin.requested_max_batch_slots = 1;
         pin.target_ctx_tokens = mp.fitted_ctx_tokens;
@@ -919,11 +920,11 @@ void test_kv_grow_admits_reserved_ctx_above_initial_floor() {
         pin.host_ram_available_bytes = host.mem.available_bytes;
         pin.kv_grow = true;
         pin.kv_initial_mapped_pages = mp.kv_initial_mapped_pages;
-        pin.kv_elastic_reclaimable_bytes = mp.kv_elastic_reclaimable_bytes;
+        pin.returned_at_growth = mp.kv_elastic_reclaimable_bytes;
         pin.kv_layout = mp.kv_layout;
-        const plan::PoolPlanResult pres = plan::pool(pin);
+        const auto pres = testing::resolve(pin);
         const models::ElasticCtxBounds b = models::resolve_elastic_ctx_bounds(
-            pres.pool, bspec.page_tokens, mp.fitted_ctx_tokens);
+            pres, bspec.page_tokens, mp.fitted_ctx_tokens);
         SEPPIA_TEST_CHECK(b.initial_mapped_ctx_tokens <= gpu::k_kv_grow_steady_tokens);
         SEPPIA_TEST_CHECK(b.initial_mapped_ctx_tokens < b.reserved_ctx_tokens);
         SEPPIA_TEST_CHECK(b.reserved_ctx_tokens >= 65536);

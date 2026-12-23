@@ -1,6 +1,7 @@
 #include "core/safetensors.h"
 #include "engine/options.h"
 #include "engine/plan.h"
+#include "pool_case.h"
 #include "models/common/dflash2_config.h"
 #include "models/common/elastic_vmm_host.h"
 #include "models/common/registry.h"
@@ -350,7 +351,7 @@ void audit_elastic_full_spread_and_post_1m_residency(AuditReport& r) {
             bspec.max_spec_verify_rows = 32;
             bspec.spec_verify_row_bytes = 2 * k_mib;
 
-            plan::PoolPlanInput pin{};
+            testing::PoolCase pin{};
             pin.spec = bspec;
             pin.requested_max_batch_slots = 3;
             pin.target_ctx_tokens = mp.fitted_ctx_tokens;
@@ -363,15 +364,15 @@ void audit_elastic_full_spread_and_post_1m_residency(AuditReport& r) {
             pin.host_ram_available_bytes = host64.mem.available_bytes;
             pin.kv_grow = true;
             pin.kv_initial_mapped_pages = mp.kv_initial_mapped_pages;
-            pin.kv_elastic_reclaimable_bytes = mp.kv_elastic_reclaimable_bytes;
+            pin.returned_at_growth = mp.kv_elastic_reclaimable_bytes;
             pin.kv_layout = mp.kv_layout;
-            const plan::PoolPlanResult pres = plan::pool(pin);
-            const auto& pool = pres.pool;
+            const auto pres = testing::resolve(pin);
+            const auto& pool = pres;
             const auto peak = pin.vram_reserve_bytes + card.kv_reserved_bytes +
                               static_cast<std::size_t>(pool.max_slots - 1) * bspec.slot_state_bytes +
                               static_cast<std::size_t>(pool.checkpoint_slots) * bspec.checkpoint_bytes;
             ok = pool.max_slots == 3 && pool.checkpoint_slots >= 1 &&
-                 peak <= pin.free_vram_bytes + pin.kv_elastic_reclaimable_bytes;
+                 peak <= pin.free_vram_bytes + pin.returned_at_growth;
         }
         b_pool.record(ok, "22GB max_batch=3 collapsed pool slots/checkpoints or spilled");
     }
@@ -751,7 +752,7 @@ void audit_arch_wddm_multigpu_and_ckpt_ladder(AuditReport& r) {
         req.max_batch_slots = 1;
         const gpu::MemoryPlan mp = gpu::plan_memory(std::span(&dev4090, 1), host64, fx->fp, req);
 
-        plan::PoolPlanInput pin{};
+        testing::PoolCase pin{};
         pin.spec.branch_mode = models::BranchMode::checkpointed;
         pin.spec.page_tokens = 16;
         pin.spec.max_slots = 64;
@@ -760,17 +761,18 @@ void audit_arch_wddm_multigpu_and_ckpt_ladder(AuditReport& r) {
             fx->fp.kv_by_format[static_cast<std::size_t>(kv::Format::fp8)].bytes_per_page();
         pin.spec.slot_state_bytes = fx->fp.bytes_per_slot_state;
         pin.spec.checkpoint_bytes = fx->fp.bytes_per_checkpoint;
+        pin.spec.checkpoint_slots = 2;
         pin.requested_max_batch_slots = 1;
         pin.target_ctx_tokens = 65536;
         pin.free_vram_bytes = std::size_t{4} << 30;
         pin.host_ram_available_bytes = std::size_t{32} << 30;
         pin.kv_grow = true;
         pin.kv_initial_mapped_pages = mp.kv_initial_mapped_pages;
-        const plan::PoolPlanResult pres = plan::pool(pin);
+        const auto pres = testing::resolve(pin);
         std::ostringstream os;
-        os << fx->name << " max_batch=1 pool.max_slots=" << pres.pool.max_slots
-           << " pool.checkpoint_slots=" << pres.pool.checkpoint_slots;
-        b_ckpt.record(mp.is_feasible && pres.pool.checkpoint_slots >= 2, os.str());
+        os << fx->name << " max_batch=1 pool.max_slots=" << pres.max_slots
+           << " pool.checkpoint_slots=" << pres.checkpoint_slots;
+        b_ckpt.record(mp.is_feasible && pres.checkpoint_slots >= 2, os.str());
     }
 
     {
@@ -786,7 +788,7 @@ void audit_arch_wddm_multigpu_and_ckpt_ladder(AuditReport& r) {
 
         const gpu::KvFormatFootprint& kvf =
             q4.fp.kv_by_format[static_cast<std::size_t>(kv::Format::fp8)];
-        plan::PoolPlanInput pin{};
+        testing::PoolCase pin{};
         pin.spec.branch_mode = models::BranchMode::checkpointed;
         pin.spec.page_tokens = kvf.page_tokens;
         pin.spec.max_slots = 64;
@@ -803,13 +805,13 @@ void audit_arch_wddm_multigpu_and_ckpt_ladder(AuditReport& r) {
         pin.host_ram_available_bytes = std::size_t{32} << 30;
         pin.kv_grow = true;
         pin.kv_initial_mapped_pages = mp.kv_initial_mapped_pages;
-        pin.kv_elastic_reclaimable_bytes = mp.kv_elastic_reclaimable_bytes;
-        const plan::PoolPlanResult pres = plan::pool(pin);
+        pin.returned_at_growth = mp.kv_elastic_reclaimable_bytes;
+        const auto pres = testing::resolve(pin);
         std::ostringstream os;
-        os << "Qwen4 4090 auto elastic pool slots=" << pres.pool.max_slots
-           << " ckpt=" << pres.pool.checkpoint_slots;
-        b_ckpt.record(mp.is_feasible && pres.pool.max_slots >= 4 && pres.pool.max_slots <= 8 &&
-                          pres.pool.checkpoint_slots == 1,
+        os << "Qwen4 4090 auto elastic pool slots=" << pres.max_slots
+           << " ckpt=" << pres.checkpoint_slots;
+        b_ckpt.record(mp.is_feasible && pres.max_slots == 2 &&
+                          pres.checkpoint_slots == 1,
                       os.str());
     }
 }

@@ -2,6 +2,7 @@
 #include "core/perf.h"
 #include "engine/loop.h"
 #include "engine/plan.h"
+#include "pool_case.h"
 #include "models/common/head_policy.h"
 #include "models/common/spec/round.h"
 #include "seppia/vram.h"
@@ -670,7 +671,7 @@ void test_plan_pure_functions() {
     spec.max_spec_verify_rows = 128;
     spec.spec_verify_row_bytes = 2u * 1024u * 1024u;
 
-    plan::PoolPlanInput in{};
+    testing::PoolCase in{};
     in.spec = spec;
     in.draft_caps = draft::SlotCaps{32, 64, 3};
     in.requested_max_batch_slots = 32;
@@ -679,16 +680,16 @@ void test_plan_pure_functions() {
     in.host_ram_available_bytes = std::size_t{8} << 30;
     in.use_multi_slot_spec = true;
 
-    const auto res = plan::pool(in);
-    SEPPIA_TEST_EQ(res.pool.max_slots, 32);
-    SEPPIA_TEST_CHECK(res.pool.reserved_kv_pages >= 256);
-    SEPPIA_TEST_CHECK(res.pool.max_spec_verify_rows > 0);
-    SEPPIA_TEST_CHECK(res.fitted_neural_slots > 0);
-    SEPPIA_TEST_CHECK(res.fitted_suffix_slots == 32);
+    const auto res = testing::resolve(in);
+    SEPPIA_TEST_EQ(res.max_slots, 32);
+    SEPPIA_TEST_CHECK(res.reserved_kv_pages >= 256);
+    SEPPIA_TEST_CHECK(res.max_spec_verify_rows > 0);
+    SEPPIA_TEST_CHECK(res.neural_slots > 0);
+    SEPPIA_TEST_CHECK(res.suffix_slots == 32);
 
     in.free_vram_bytes = std::size_t{340} << 20;
-    const auto tight = plan::pool(in);
-    SEPPIA_TEST_CHECK(tight.pool.max_slots <= 8);
+    const auto tight = testing::resolve(in);
+    SEPPIA_TEST_CHECK(tight.max_slots <= 8);
 
     plan::ChunkInput ci{};
     ci.start_pos = 0;
@@ -917,7 +918,7 @@ void test_plan_pool_24g_and_32g_qwen4_footprints() {
     const std::size_t finalize_reserve = 384u * k_mib;
 
     {
-        plan::PoolPlanInput in{};
+        testing::PoolCase in{};
         in.spec = q4_spec;
         in.draft_caps = dflash2_caps;
         in.requested_max_batch_slots = 0;
@@ -928,26 +929,26 @@ void test_plan_pool_24g_and_32g_qwen4_footprints() {
         in.kv_grow = true;
         in.use_multi_slot_spec = true;
 
-        const plan::PoolPlanResult r4090 = plan::pool(in);
-        SEPPIA_TEST_CHECK(r4090.pool.max_slots >= 8);
-        SEPPIA_TEST_EQ(r4090.pool.reserved_kv_pages, k_pages_140k);
-        SEPPIA_TEST_EQ(r4090.pool.initial_kv_pages, k_pages_140k);
-        SEPPIA_TEST_CHECK(r4090.pool.checkpoint_slots >= 1);
-        SEPPIA_TEST_CHECK(r4090.pool.max_spec_verify_rows >= 32);
-        SEPPIA_TEST_CHECK(!r4090.spec_verify_vram_clamped);
-        SEPPIA_TEST_EQ(r4090.fitted_neural_slots, 8);
+        const auto r4090 = testing::resolve(in);
+        SEPPIA_TEST_CHECK(r4090.max_slots >= 8);
+        SEPPIA_TEST_EQ(r4090.reserved_kv_pages, k_pages_140k);
+        SEPPIA_TEST_EQ(r4090.initial_kv_pages, k_pages_140k);
+        SEPPIA_TEST_CHECK(r4090.checkpoint_slots >= 1);
+        SEPPIA_TEST_CHECK(r4090.max_spec_verify_rows >= 32);
+        SEPPIA_TEST_CHECK(r4090.max_spec_verify_rows == 48);
+        SEPPIA_TEST_EQ(r4090.neural_slots, 8);
 
         const std::size_t used =
-            static_cast<std::size_t>(r4090.pool.initial_kv_pages) * q4_spec.kv_page_bytes +
-            static_cast<std::size_t>(r4090.pool.max_slots - 1) * q4_spec.slot_state_bytes +
-            static_cast<std::size_t>(r4090.pool.checkpoint_slots) * q4_spec.checkpoint_bytes +
-            static_cast<std::size_t>(r4090.pool.max_spec_verify_rows) * q4_spec.spec_verify_row_bytes +
-            static_cast<std::size_t>(r4090.fitted_neural_slots - 1) * dflash2_caps.neural_slot_bytes;
+            static_cast<std::size_t>(r4090.initial_kv_pages) * q4_spec.kv_page_bytes +
+            static_cast<std::size_t>(r4090.max_slots - 1) * q4_spec.slot_state_bytes +
+            static_cast<std::size_t>(r4090.checkpoint_slots) * q4_spec.checkpoint_bytes +
+            static_cast<std::size_t>(r4090.max_spec_verify_rows) * q4_spec.spec_verify_row_bytes +
+            static_cast<std::size_t>(r4090.neural_slots - 1) * dflash2_caps.neural_slot_bytes;
         SEPPIA_TEST_CHECK(used <= in.free_vram_bytes - in.vram_reserve_bytes);
     }
 
     {
-        plan::PoolPlanInput in{};
+        testing::PoolCase in{};
         in.spec = q4_spec;
         in.draft_caps = dflash2_caps;
         in.requested_max_batch_slots = 0;
@@ -958,15 +959,15 @@ void test_plan_pool_24g_and_32g_qwen4_footprints() {
         in.kv_grow = true;
         in.use_multi_slot_spec = true;
 
-        const plan::PoolPlanResult r3090 = plan::pool(in);
-        SEPPIA_TEST_CHECK(r3090.pool.max_slots >= 12);
-        SEPPIA_TEST_CHECK(r3090.pool.max_spec_verify_rows >= 48);
-        SEPPIA_TEST_CHECK(!r3090.spec_verify_vram_clamped);
-        SEPPIA_TEST_EQ(r3090.fitted_neural_slots, 8);
+        const auto r3090 = testing::resolve(in);
+        SEPPIA_TEST_CHECK(r3090.max_slots >= 12);
+        SEPPIA_TEST_CHECK(r3090.max_spec_verify_rows >= 48);
+        SEPPIA_TEST_CHECK(r3090.max_spec_verify_rows == 48);
+        SEPPIA_TEST_EQ(r3090.neural_slots, 8);
     }
 
     {
-        plan::PoolPlanInput in{};
+        testing::PoolCase in{};
         in.spec = q4_spec;
         in.draft_caps = dflash2_caps;
         in.requested_max_batch_slots = 0;
@@ -977,17 +978,17 @@ void test_plan_pool_24g_and_32g_qwen4_footprints() {
         in.kv_grow = true;
         in.use_multi_slot_spec = true;
 
-        const plan::PoolPlanResult r5090 = plan::pool(in);
-        SEPPIA_TEST_EQ(r5090.pool.max_slots, 32);
-        SEPPIA_TEST_EQ(r5090.pool.reserved_kv_pages, k_pages_140k);
-        SEPPIA_TEST_EQ(r5090.pool.initial_kv_pages, k_pages_140k);
-        SEPPIA_TEST_CHECK(r5090.pool.checkpoint_slots >= 8);
-        SEPPIA_TEST_EQ(r5090.pool.max_spec_verify_rows, 64);
-        SEPPIA_TEST_EQ(r5090.fitted_neural_slots, 8);
+        const auto r5090 = testing::resolve(in);
+        SEPPIA_TEST_EQ(r5090.max_slots, 32);
+        SEPPIA_TEST_EQ(r5090.reserved_kv_pages, k_pages_140k);
+        SEPPIA_TEST_EQ(r5090.initial_kv_pages, k_pages_140k);
+        SEPPIA_TEST_CHECK(r5090.checkpoint_slots >= 8);
+        SEPPIA_TEST_EQ(r5090.max_spec_verify_rows, draft::k_batch_max_verify_rows);
+        SEPPIA_TEST_EQ(r5090.neural_slots, 8);
     }
 
     {
-        plan::PoolPlanInput in{};
+        testing::PoolCase in{};
         in.spec = q4_spec;
         in.draft_caps = dflash2_caps;
         in.requested_max_batch_slots = 32;
@@ -997,14 +998,14 @@ void test_plan_pool_24g_and_32g_qwen4_footprints() {
         in.kv_grow = false;
         in.use_multi_slot_spec = true;
 
-        const plan::PoolPlanResult fixed = plan::pool(in);
-        SEPPIA_TEST_EQ(fixed.pool.reserved_kv_pages, k_pages_140k);
-        SEPPIA_TEST_EQ(fixed.pool.initial_kv_pages, k_pages_140k);
-        SEPPIA_TEST_CHECK(fixed.pool.max_slots >= 2 && fixed.pool.max_slots < 32);
+        const auto fixed = testing::resolve(in);
+        SEPPIA_TEST_EQ(fixed.reserved_kv_pages, k_pages_140k);
+        SEPPIA_TEST_EQ(fixed.initial_kv_pages, k_pages_140k);
+        SEPPIA_TEST_CHECK(fixed.max_slots >= 2 && fixed.max_slots < 32);
     }
 
     {
-        plan::PoolPlanInput in{};
+        testing::PoolCase in{};
         in.spec = q4_spec;
         in.draft_caps = dflash2_caps;
         in.requested_max_batch_slots = 0;
@@ -1014,18 +1015,18 @@ void test_plan_pool_24g_and_32g_qwen4_footprints() {
         in.kv_grow = true;
         in.use_multi_slot_spec = true;
 
-        const plan::PoolPlanResult zero_avail = plan::pool(in);
-        SEPPIA_TEST_EQ(zero_avail.pool.max_slots, 1);
-        SEPPIA_TEST_EQ(zero_avail.pool.checkpoint_slots, 0);
-        SEPPIA_TEST_EQ(zero_avail.pool.max_spec_verify_rows, 0);
-        SEPPIA_TEST_EQ(zero_avail.pool.reserved_kv_pages, k_pages_140k);
-        SEPPIA_TEST_EQ(zero_avail.pool.initial_kv_pages, 1);
+        const auto zero_avail = testing::resolve(in);
+        SEPPIA_TEST_EQ(zero_avail.max_slots, 0);
+        SEPPIA_TEST_EQ(zero_avail.checkpoint_slots, 0);
+        SEPPIA_TEST_EQ(zero_avail.max_spec_verify_rows, 0);
+        SEPPIA_TEST_EQ(zero_avail.reserved_kv_pages, 0);
+        SEPPIA_TEST_EQ(zero_avail.initial_kv_pages, 0);
 
         in.kv_grow = false;
-        const plan::PoolPlanResult zero_fixed = plan::pool(in);
-        SEPPIA_TEST_EQ(zero_fixed.pool.max_slots, 1);
-        SEPPIA_TEST_EQ(zero_fixed.pool.reserved_kv_pages, 1);
-        SEPPIA_TEST_EQ(zero_fixed.pool.initial_kv_pages, 1);
+        const auto zero_fixed = testing::resolve(in);
+        SEPPIA_TEST_EQ(zero_fixed.max_slots, 0);
+        SEPPIA_TEST_EQ(zero_fixed.reserved_kv_pages, 0);
+        SEPPIA_TEST_EQ(zero_fixed.initial_kv_pages, 0);
     }
 }
 
@@ -2750,7 +2751,7 @@ void test_vram_budget_post_load_pool_cap_sweep() {
         const std::size_t free_before_pool = vram::usable_with_floor(
             vram::sat_sub(initial_free, weights), k_os_floor, budget, 0, weights);
 
-        plan::PoolPlanInput in{};
+        testing::PoolCase in{};
         in.spec = spec;
         in.draft_caps = draft_caps;
         in.requested_max_batch_slots = 0;
@@ -2760,18 +2761,18 @@ void test_vram_budget_post_load_pool_cap_sweep() {
         in.kv_grow = true;
         in.use_multi_slot_spec = true;
 
-        const plan::PoolPlanResult res = plan::pool(in);
+        const auto res = testing::resolve(in);
         const std::size_t pool_kv =
-            static_cast<std::size_t>(res.pool.initial_kv_pages) * spec.kv_page_bytes;
+            static_cast<std::size_t>(res.initial_kv_pages) * spec.kv_page_bytes;
         const std::size_t pool_slots =
-            static_cast<std::size_t>(res.pool.max_slots - 1) * spec.slot_state_bytes;
+            static_cast<std::size_t>(res.max_slots - 1) * spec.slot_state_bytes;
         const std::size_t pool_verify =
-            static_cast<std::size_t>(res.pool.max_spec_verify_rows) * spec.spec_verify_row_bytes;
+            static_cast<std::size_t>(res.max_spec_verify_rows) * spec.spec_verify_row_bytes;
         const std::size_t pool_ckpt =
-            static_cast<std::size_t>(res.pool.checkpoint_slots) * spec.checkpoint_bytes;
+            static_cast<std::size_t>(res.checkpoint_slots) * spec.checkpoint_bytes;
         const std::size_t pool_neural =
-            res.fitted_neural_slots > 1
-                ? static_cast<std::size_t>(res.fitted_neural_slots - 1) * draft_caps.neural_slot_bytes
+            res.neural_slots > 1
+                ? static_cast<std::size_t>(res.neural_slots - 1) * draft_caps.neural_slot_bytes
                 : 0;
         const std::size_t pool_total =
             pool_kv + pool_slots + pool_verify + pool_ckpt + pool_neural;
@@ -5236,7 +5237,7 @@ void test_one_active_slot_checkpoint_reuse() {
 
 void test_suffix_ram_clamp_preserves_checkpoint_budget() {
     constexpr std::size_t mib = std::size_t{1} << 20;
-    plan::PoolPlanInput in{};
+    testing::PoolCase in{};
     in.spec.branch_mode = models::BranchMode::checkpointed;
     in.spec.page_tokens = 16;
     in.spec.max_slots = 2;
@@ -5251,17 +5252,17 @@ void test_suffix_ram_clamp_preserves_checkpoint_budget() {
     in.requested_max_batch_slots = 2;
     in.target_ctx_tokens = 160;
     in.kv_initial_mapped_pages = 1;
-    in.kv_elastic_reclaimable_bytes = 9 * mib;
+    in.returned_at_growth = 9 * mib;
     in.free_vram_bytes = in.vram_reserve_bytes + 13 * mib;
     in.host_ram_available_bytes = 1;
 
     const auto check = [&] {
-        const auto fitted = plan::pool(in);
-        SEPPIA_TEST_CHECK(fitted.suffix_slots_ram_clamped);
-        SEPPIA_TEST_EQ(fitted.pool.max_slots, 2);
-        SEPPIA_TEST_EQ(fitted.pool.max_spec_verify_rows, 0);
-        SEPPIA_TEST_EQ(fitted.fitted_suffix_slots, 0);
-        SEPPIA_TEST_EQ(fitted.pool.checkpoint_slots, 2);
+        const auto fitted = testing::resolve(in);
+        SEPPIA_TEST_CHECK(fitted.suffix_slots < in.draft_caps.max_suffix_slots);
+        SEPPIA_TEST_EQ(fitted.max_slots, 2);
+        SEPPIA_TEST_EQ(fitted.max_spec_verify_rows, 0);
+        SEPPIA_TEST_EQ(fitted.suffix_slots, 0);
+        SEPPIA_TEST_EQ(fitted.checkpoint_slots, 2);
     };
     check();
     in.requested_checkpoint_slots = 4;
@@ -5273,7 +5274,7 @@ void test_plan_pool_kv_grow_batch_slots_and_solo_checkpoints() {
     const models::BatchSpec q4_spec = make_qwen4_capability_spec();
 
     {
-        plan::PoolPlanInput in{};
+        testing::PoolCase in{};
         in.spec = q4_spec;
         in.draft_caps = draft::SlotCaps{8, 0, 10u * k_mib};
         in.requested_max_batch_slots = 3;
@@ -5284,21 +5285,21 @@ void test_plan_pool_kv_grow_batch_slots_and_solo_checkpoints() {
         in.kv_grow = true;
         in.use_multi_slot_spec = true;
         in.kv_initial_mapped_pages = 128;
-        in.kv_elastic_reclaimable_bytes = std::size_t{6} << 30;
+        in.returned_at_growth = std::size_t{6} << 30;
 
-        const plan::PoolPlanResult res = plan::pool(in);
-        SEPPIA_TEST_EQ(res.pool.max_slots, 3);
-        SEPPIA_TEST_EQ(res.pool.initial_kv_pages, 128);
-        SEPPIA_TEST_EQ(res.pool.reserved_kv_pages, 524288 / 16);
-        SEPPIA_TEST_CHECK(res.pool.checkpoint_slots >= 1);
+        const auto res = testing::resolve(in);
+        SEPPIA_TEST_EQ(res.max_slots, 3);
+        SEPPIA_TEST_EQ(res.initial_kv_pages, 128);
+        SEPPIA_TEST_EQ(res.reserved_kv_pages, 524288 / 16);
+        SEPPIA_TEST_CHECK(res.checkpoint_slots >= 1);
 
-        in.kv_elastic_reclaimable_bytes = 0;
-        const plan::PoolPlanResult unbacked = plan::pool(in);
-        SEPPIA_TEST_EQ(unbacked.pool.max_slots, 1);
+        in.returned_at_growth = 0;
+        const auto unbacked = testing::resolve(in);
+        SEPPIA_TEST_EQ(unbacked.max_slots, 0);
     }
 
     {
-        plan::PoolPlanInput in{};
+        testing::PoolCase in{};
         in.spec = q4_spec;
         in.requested_max_batch_slots = 3;
         in.target_ctx_tokens = 524288;
@@ -5306,18 +5307,18 @@ void test_plan_pool_kv_grow_batch_slots_and_solo_checkpoints() {
         in.vram_reserve_bytes = 900u * k_mib;
         in.kv_grow = true;
         in.use_multi_slot_spec = false;
-        in.kv_elastic_reclaimable_bytes = std::size_t{6} << 30;
+        in.returned_at_growth = std::size_t{6} << 30;
 
-        const plan::PoolPlanResult res = plan::pool(in);
-        SEPPIA_TEST_EQ(res.pool.max_slots, 3);
-        SEPPIA_TEST_EQ(res.pool.initial_kv_pages, 128);
-        SEPPIA_TEST_CHECK(res.pool.checkpoint_slots >= 1);
+        const auto res = testing::resolve(in);
+        SEPPIA_TEST_EQ(res.max_slots, 3);
+        SEPPIA_TEST_EQ(res.initial_kv_pages, gpu::k_kv_grow_steady_tokens / q4_spec.page_tokens);
+        SEPPIA_TEST_CHECK(res.checkpoint_slots >= 1);
     }
 
     {
         models::BatchSpec solo_spec = q4_spec;
         solo_spec.recommended_max_slots = 1;
-        plan::PoolPlanInput in{};
+        testing::PoolCase in{};
         in.spec = solo_spec;
         in.requested_max_batch_slots = 1;
         in.target_ctx_tokens = 65536;
@@ -5325,46 +5326,46 @@ void test_plan_pool_kv_grow_batch_slots_and_solo_checkpoints() {
         in.vram_reserve_bytes = 900u * k_mib;
         in.kv_grow = true;
         in.kv_initial_mapped_pages = 128;
-        in.kv_elastic_reclaimable_bytes = std::size_t{1} << 30;
+        in.returned_at_growth = std::size_t{1} << 30;
 
-        SEPPIA_TEST_EQ(plan::pool(in).pool.checkpoint_slots, 1);
+        SEPPIA_TEST_EQ(testing::resolve(in).checkpoint_slots, 1);
         in.requested_checkpoint_slots = 4;
-        SEPPIA_TEST_EQ(plan::pool(in).pool.checkpoint_slots, 1);
+        SEPPIA_TEST_EQ(testing::resolve(in).checkpoint_slots, 1);
         in.free_vram_bytes = in.vram_reserve_bytes + 4096 * solo_spec.kv_page_bytes +
                              4 * solo_spec.checkpoint_bytes;
         for (const int count : {0, 1, 2, 4, 32}) {
             in.requested_checkpoint_slots = count;
-            const auto fitted = plan::pool(in).pool;
+            const auto fitted = testing::resolve(in);
             SEPPIA_TEST_EQ(fitted.max_slots, 1);
             SEPPIA_TEST_EQ(fitted.checkpoint_slots, std::min(count, 4));
         }
 
         const auto floor_bytes = in.kv_initial_mapped_pages * solo_spec.kv_page_bytes;
         in.free_vram_bytes = in.vram_reserve_bytes + floor_bytes + 2 * solo_spec.checkpoint_bytes;
-        in.kv_elastic_reclaimable_bytes = 4096 * solo_spec.kv_page_bytes - floor_bytes;
-        const auto exact = plan::pool(in).pool;
+        in.returned_at_growth = 4096 * solo_spec.kv_page_bytes - floor_bytes;
+        const auto exact = testing::resolve(in);
         SEPPIA_TEST_EQ(exact.checkpoint_slots, 1);
         SEPPIA_TEST_EQ(exact.initial_kv_pages, 128);
         SEPPIA_TEST_EQ(exact.reserved_kv_pages, 4096);
         in.free_vram_bytes = in.vram_reserve_bytes + 4096 * solo_spec.kv_page_bytes +
                              2 * solo_spec.checkpoint_bytes;
         --in.free_vram_bytes;
-        SEPPIA_TEST_EQ(plan::pool(in).pool.checkpoint_slots, 1);
+        SEPPIA_TEST_EQ(testing::resolve(in).checkpoint_slots, 1);
         ++in.free_vram_bytes;
-        SEPPIA_TEST_EQ(plan::pool(in).pool.checkpoint_slots, 2);
+        SEPPIA_TEST_EQ(testing::resolve(in).checkpoint_slots, 2);
         in.spec.checkpoint_slots = 1;
-        SEPPIA_TEST_EQ(plan::pool(in).pool.checkpoint_slots, 1);
+        SEPPIA_TEST_EQ(testing::resolve(in).checkpoint_slots, 1);
         in.spec.branch_mode = models::BranchMode::any_page;
         in.spec.checkpoint_slots = 0;
-        SEPPIA_TEST_EQ(plan::pool(in).pool.checkpoint_slots, 0);
+        SEPPIA_TEST_EQ(testing::resolve(in).checkpoint_slots, 0);
         in.spec = solo_spec;
         in.free_vram_bytes = in.vram_reserve_bytes + floor_bytes + 2 * solo_spec.checkpoint_bytes;
-        in.kv_elastic_reclaimable_bytes = 0;
-        SEPPIA_TEST_EQ(plan::pool(in).pool.checkpoint_slots, 0);
+        in.returned_at_growth = 0;
+        SEPPIA_TEST_EQ(testing::resolve(in).checkpoint_slots, 0);
     }
 
     {
-        plan::PoolPlanInput in{};
+        testing::PoolCase in{};
         in.spec = q4_spec;
         in.draft_caps = draft::SlotCaps{8, 0, 10u * k_mib};
         in.target_ctx_tokens = 262144;
@@ -5373,36 +5374,36 @@ void test_plan_pool_kv_grow_batch_slots_and_solo_checkpoints() {
         in.host_ram_available_bytes = std::size_t{32} << 30;
         in.kv_grow = true;
         in.use_multi_slot_spec = true;
-        in.kv_elastic_reclaimable_bytes = std::size_t{4} << 30;
+        in.returned_at_growth = std::size_t{4} << 30;
 
         for (int req_slots : {3, 4, 8}) {
             in.requested_max_batch_slots = req_slots;
-            const plan::PoolPlanResult res = plan::pool(in);
-            SEPPIA_TEST_EQ(res.pool.max_slots, req_slots);
-            SEPPIA_TEST_CHECK(res.pool.checkpoint_slots >= 1);
+            const auto res = testing::resolve(in);
+            SEPPIA_TEST_EQ(res.max_slots, req_slots);
+            SEPPIA_TEST_CHECK(res.checkpoint_slots >= 1);
         }
 
         in.free_vram_bytes = 1536u * k_mib;
         in.requested_max_batch_slots = 8;
-        const plan::PoolPlanResult tight = plan::pool(in);
-        SEPPIA_TEST_EQ(tight.pool.max_slots, 8);
-        SEPPIA_TEST_CHECK(tight.pool.checkpoint_slots >= 1);
+        const auto tight = testing::resolve(in);
+        SEPPIA_TEST_EQ(tight.max_slots, 8);
+        SEPPIA_TEST_CHECK(tight.checkpoint_slots >= 1);
 
         in.target_ctx_tokens = 32768;
         in.free_vram_bytes = 4700u * k_mib;
         in.vram_reserve_bytes = 1036u * k_mib;
         in.requested_max_batch_slots = 0;
         in.use_multi_slot_spec = false;
-        in.kv_elastic_reclaimable_bytes = 0;
+        in.returned_at_growth = 0;
         in.kv_grow = false;
         in.kv_initial_mapped_pages = 0;
-        const plan::PoolPlanResult res_no_grow = plan::pool(in);
+        const auto res_no_grow = testing::resolve(in);
 
         in.kv_grow = true;
         in.kv_initial_mapped_pages = 128;
-        const plan::PoolPlanResult res_grow_floor = plan::pool(in);
-        SEPPIA_TEST_CHECK(res_grow_floor.pool.checkpoint_slots <=
-                          res_no_grow.pool.checkpoint_slots);
+        const auto res_grow_floor = testing::resolve(in);
+        SEPPIA_TEST_CHECK(res_grow_floor.checkpoint_slots <=
+                          res_no_grow.checkpoint_slots);
     }
 }
 
@@ -6696,7 +6697,7 @@ void test_tier_evict_and_replace_detaches_kv_pool() {
     }
 }
 
-void test_plan_pool_reserves_ckpt2_before_greedy_slots() {
+void test_plan_pool_ranks_active_before_extra_checkpoints() {
     constexpr std::size_t k_mib = std::size_t{1} << 20;
     models::BatchSpec spec{};
     spec.branch_mode = models::BranchMode::checkpointed;
@@ -6715,7 +6716,7 @@ void test_plan_pool_reserves_ckpt2_before_greedy_slots() {
     spec.max_neural_spec_slots = 8;
     spec.max_suffix_spec_slots = 8;
 
-    plan::PoolPlanInput in{};
+    testing::PoolCase in{};
     in.spec = spec;
     in.requested_max_batch_slots = 0;
     in.target_ctx_tokens = 65536;
@@ -6728,9 +6729,9 @@ void test_plan_pool_reserves_ckpt2_before_greedy_slots() {
     in.draft_caps.neural_slot_bytes = 8 * k_mib;
     in.free_vram_bytes = 3700 * k_mib;
 
-    const plan::PoolPlanResult res = plan::pool(in);
-    SEPPIA_TEST_CHECK(res.pool.checkpoint_slots >= 2);
-    SEPPIA_TEST_CHECK(res.pool.max_slots >= 8);
+    const auto res = testing::resolve(in);
+    SEPPIA_TEST_EQ(res.checkpoint_slots, 1);
+    SEPPIA_TEST_EQ(res.max_slots, 12);
 }
 
 void test_park_pressure_turn_two() {
@@ -8592,7 +8593,7 @@ int main() {
         test_checkpoint_idle_park_and_supersede_matrix();
         test_idle_reclaim_zero_disabled_and_partial_park_abort();
         test_tier_evict_and_replace_detaches_kv_pool();
-        test_plan_pool_reserves_ckpt2_before_greedy_slots();
+        test_plan_pool_ranks_active_before_extra_checkpoints();
         test_park_pressure_turn_two();
         test_loop_turn2_no_redundant_idle_ckpt_park_or_cross_slot_fence();
         test_spilled_prefill_ladder_cartesian_matrix();

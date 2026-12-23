@@ -9,6 +9,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <optional>
 #include <span>
 #include <type_traits>
@@ -20,38 +21,10 @@ class ModelRuntime;
 
 namespace seppia::plan {
 
-struct PoolPlanInput {
-    models::BatchSpec spec{};
-    draft::SlotCaps draft_caps{};
-    int requested_max_batch_slots = 0;
-    int target_ctx_tokens = 0;
-    std::size_t free_vram_bytes = 0;
-    std::size_t vram_reserve_bytes = std::size_t{320} << 20;
-    std::size_t host_ram_available_bytes = 0;
-    std::size_t host_ram_headroom_bytes = std::size_t{512} << 20;
-    bool kv_grow = true;
-    bool use_multi_slot_spec = true;
-    int kv_initial_mapped_pages = 0;
-    std::optional<int> requested_checkpoint_slots{};
-    std::size_t kv_elastic_reclaimable_bytes = 0;
-    gpu::KvFormatFootprint kv_layout{};
-};
-
-struct PoolPlanResult {
-    models::PoolConfig pool{};
-    int fitted_neural_slots = 0;
-    int fitted_suffix_slots = 0;
-    bool spec_verify_vram_clamped = false;
-    bool suffix_slots_ram_clamped = false;
-};
-static_assert(std::is_trivially_copyable_v<PoolPlanInput>);
-static_assert(std::is_trivially_copyable_v<PoolPlanResult>);
-
-PoolPlanResult pool(const PoolPlanInput& in) noexcept;
-
 models::PoolConfig target_pool(const models::BatchSpec& limits, const draft::SlotCaps& draft,
                                const gpu::MemoryPlan& layout, const Options& options,
-                               int prefill_chunk_tokens);
+                               int prefill_chunk_tokens,
+                               const std::function<bool(const models::PoolConfig&)>& accepts = {});
 void bind_pool(models::ModelRuntime& runtime, draft::Drafter* drafter, const models::PoolConfig& pool);
 void validate_bound_pool(const models::ModelRuntime& runtime, const draft::Drafter* drafter,
                          const models::PoolConfig& pool);

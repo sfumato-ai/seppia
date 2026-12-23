@@ -4,6 +4,7 @@
 #include "engine/loop.h"
 #include "engine/options.h"
 #include "engine/plan.h"
+#include "pool_case.h"
 #include "models/common/batch.h"
 #include "models/common/elastic_vmm.h"
 #include "models/common/footprint.h"
@@ -568,7 +569,7 @@ void test_six_families_five_presets_zero_flag_chain() {
             bspec.checkpoint_slots = fx.fp.has_slot_checkpoints ? 2 : 0;
             bspec.checkpoint_bytes = fx.fp.bytes_per_checkpoint;
 
-            plan::PoolPlanInput ppin{};
+            testing::PoolCase ppin{};
             ppin.spec = bspec;
             ppin.requested_max_batch_slots = 4;
             ppin.target_ctx_tokens = mp.fitted_ctx_tokens;
@@ -578,11 +579,11 @@ void test_six_families_five_presets_zero_flag_chain() {
             ppin.host_ram_available_bytes = host.mem.available_bytes;
             ppin.kv_grow = expect_grow;
             ppin.kv_initial_mapped_pages = mp.kv_initial_mapped_pages;
-            ppin.kv_elastic_reclaimable_bytes = mp.kv_elastic_reclaimable_bytes;
+            ppin.returned_at_growth = mp.kv_elastic_reclaimable_bytes;
             ppin.kv_layout = mp.kv_layout;
-            const plan::PoolPlanResult pres = plan::pool(ppin);
+            const auto pres = testing::resolve(ppin);
             const models::ElasticCtxBounds bounds = models::resolve_elastic_ctx_bounds(
-                pres.pool, bspec.page_tokens, mp.fitted_ctx_tokens);
+                pres, bspec.page_tokens, mp.fitted_ctx_tokens);
             SEPPIA_TEST_EQ(bounds.reserved_ctx_tokens, mp.fitted_ctx_tokens);
             if (expect_grow && mp.fitted_ctx_tokens >= gpu::k_kv_grow_steady_tokens) {
                 SEPPIA_TEST_CHECK(bounds.initial_mapped_ctx_tokens <=

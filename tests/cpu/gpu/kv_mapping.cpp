@@ -1,4 +1,5 @@
 #include "engine/plan.h"
+#include "pool_case.h"
 #include "plan_fixtures.h"
 #include "gpu/layout.h"
 #include "test_support.h"
@@ -156,7 +157,7 @@ void test_growth_and_pool_boundaries() {
                                     const int init = mp.kv_initial_mapped_pages;
                                     SEPPIA_TEST_CHECK(init > 0 && init <= expected);
                                     SEPPIA_TEST_EQ(mp.cards[0].kv_initial_mapped_bytes, sizes[init]);
-                                    plan::PoolPlanInput in{};
+                                    testing::PoolCase in{};
                                     in.spec.page_tokens = 16;
                                     in.spec.max_slots = 1;
                                     in.spec.max_kv_pages = expected;
@@ -171,11 +172,11 @@ void test_growth_and_pool_boundaries() {
                                     in.kv_layout = mp.kv_layout;
                                     const auto increase = sizes[expected] - sizes[init];
                                     for (const auto lend : {std::size_t{0}, increase / 2, increase}) {
-                                        in.kv_elastic_reclaimable_bytes = lend;
+                                        in.returned_at_growth = lend;
                                         const auto exact = reserve + sizes[expected] - lend + checkpt;
                                         for (const auto avail : {exact - 1, exact, exact + 1}) {
                                             in.free_vram_bytes = avail;
-                                            const auto pool = plan::pool(in).pool;
+                                            const auto pool = testing::resolve(in);
                                             SEPPIA_TEST_EQ(pool.initial_kv_pages, init);
                                             SEPPIA_TEST_EQ(pool.reserved_kv_pages, expected);
                                             SEPPIA_TEST_EQ(pool.checkpoint_slots, avail < exact ? 0 : 1);

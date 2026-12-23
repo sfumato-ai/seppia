@@ -3,6 +3,7 @@
 #include "engine/fake.h"
 #include "engine/options.h"
 #include "engine/plan.h"
+#include "pool_case.h"
 #include "inkling2_chat_fixture.h"
 #include "models/common/batch.h"
 #include "models/common/head_policy.h"
@@ -439,11 +440,11 @@ void test_batch_spec_contract_invariants() {
         shrunk.max_slots = 4;
         shrunk.recommended_max_slots = 32;
         SEPPIA_TEST_CHECK(models::validate_batch_spec(shrunk) == nullptr);
-        plan::PoolPlanInput in{};
+        testing::PoolCase in{};
         in.spec = shrunk;
         in.target_ctx_tokens = 1024;
         in.free_vram_bytes = std::size_t{1} << 30;
-        SEPPIA_TEST_CHECK(plan::pool(in).pool.max_slots <= shrunk.max_slots);
+        SEPPIA_TEST_CHECK(testing::resolve(in).max_slots <= shrunk.max_slots);
     }
     {
         models::BatchSpec bad = ok;

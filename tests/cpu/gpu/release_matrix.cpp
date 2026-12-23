@@ -2,6 +2,7 @@
 #include "core/safetensors.h"
 #include "engine/kv_pool.h"
 #include "engine/plan.h"
+#include "pool_case.h"
 #include "models/common/batch.h"
 #include "models/common/dflash2_config.h"
 #include "models/common/footprint.h"
@@ -1383,7 +1384,7 @@ void test_invariant5_plan_pool_slots_and_checkpoints(CheckLog& log) {
     constexpr std::size_t k_vram_reserve = (550 + 384) * k_mib;
 
     {
-        plan::PoolPlanInput in{};
+        testing::PoolCase in{};
         in.spec = mg_spec;
         in.draft_caps = dflash2_caps;
         in.requested_max_batch_slots = 4;
@@ -1393,10 +1394,10 @@ void test_invariant5_plan_pool_slots_and_checkpoints(CheckLog& log) {
         in.host_ram_available_bytes = 64 * k_gib;
         in.kv_grow = true;
         in.use_multi_slot_spec = true;
-        const auto res = plan::pool(in);
-        log.check(res.pool.max_slots == 4, "inv5_mg15_batch4",
-                  "mg15 batch=4 collapsed max_slots=" + std::to_string(res.pool.max_slots));
-        log.check(res.pool.checkpoint_slots >= 1, "inv5_mg15_batch4",
+        const auto res = testing::resolve(in);
+        log.check(res.max_slots == 4, "inv5_mg15_batch4",
+                  "mg15 batch=4 collapsed max_slots=" + std::to_string(res.max_slots));
+        log.check(res.checkpoint_slots >= 1, "inv5_mg15_batch4",
                   "mg15 batch=4 allocated 0 checkpoint slots");
     }
 
@@ -1404,31 +1405,31 @@ void test_invariant5_plan_pool_slots_and_checkpoints(CheckLog& log) {
         const std::size_t target_kv_1966k =
             static_cast<std::size_t>((1966080 + q4_spec.page_tokens - 1) / q4_spec.page_tokens) *
             q4_spec.kv_page_bytes;
-        plan::PoolPlanInput in{};
+        testing::PoolCase in{};
         in.spec = q4_spec;
         in.draft_caps = dflash2_caps;
         in.requested_max_batch_slots = 3;
         in.target_ctx_tokens = 1966080;
         in.free_vram_bytes = 3584 * k_mib;
         in.vram_reserve_bytes = k_vram_reserve;
-        in.kv_elastic_reclaimable_bytes = target_kv_1966k;
+        in.returned_at_growth = target_kv_1966k;
         in.host_ram_available_bytes = 32 * k_gib;
         in.kv_grow = true;
         in.use_multi_slot_spec = true;
-        const auto res = plan::pool(in);
-        log.check(res.pool.max_slots == 3, "inv5_batch3_kvgrow_1966k",
+        const auto res = testing::resolve(in);
+        log.check(res.max_slots == 3, "inv5_batch3_kvgrow_1966k",
                   "--max-batch 3 --kv-grow on ctx=1966080 collapsed fitted_slots to " +
-                      std::to_string(res.pool.max_slots) + " (expected 3)");
+                      std::to_string(res.max_slots) + " (expected 3)");
 
-        in.kv_elastic_reclaimable_bytes = 0;
-        const auto res_unbacked = plan::pool(in);
-        log.check(res_unbacked.pool.max_slots == 1, "inv5_batch3_kvgrow_1966k_unbacked",
+        in.returned_at_growth = 0;
+        const auto res_unbacked = testing::resolve(in);
+        log.check(res_unbacked.max_slots == 0, "inv5_batch3_kvgrow_1966k_unbacked",
                   "--max-batch 3 --kv-grow without elastic reclaim overcommitted max_slots=" +
-                      std::to_string(res_unbacked.pool.max_slots));
+                      std::to_string(res_unbacked.max_slots));
     }
 
     {
-        plan::PoolPlanInput in{};
+        testing::PoolCase in{};
         in.spec = q4_spec;
         in.draft_caps = dflash2_caps;
         in.requested_max_batch_slots = 1;
@@ -1438,13 +1439,13 @@ void test_invariant5_plan_pool_slots_and_checkpoints(CheckLog& log) {
         in.host_ram_available_bytes = 32 * k_gib;
         in.kv_grow = true;
         in.use_multi_slot_spec = true;
-        const auto res = plan::pool(in);
-        log.check(res.pool.max_slots == 1, "inv5_solo_checkpoint",
+        const auto res = testing::resolve(in);
+        log.check(res.max_slots == 1, "inv5_solo_checkpoint",
                   "requested_max_batch_slots=1 produced max_slots=" +
-                      std::to_string(res.pool.max_slots));
-        log.check(res.pool.checkpoint_slots >= 1, "inv5_solo_checkpoint",
+                      std::to_string(res.max_slots));
+        log.check(res.checkpoint_slots >= 1, "inv5_solo_checkpoint",
                   "fitted_slots==1 with spare VRAM allocated checkpoint_slots=" +
-                      std::to_string(res.pool.checkpoint_slots) + " (expected >= 1)");
+                      std::to_string(res.checkpoint_slots) + " (expected >= 1)");
     }
 
     constexpr std::size_t k_floor_kv_pages = 128;
@@ -1461,32 +1462,33 @@ void test_invariant5_plan_pool_slots_and_checkpoints(CheckLog& log) {
                 for (int req_slots : {1, 3, 4, 8}) {
                     for (std::size_t free_mib : {std::size_t{1536}, std::size_t{2560},
                                                  std::size_t{3584}, std::size_t{10240}}) {
-                        plan::PoolPlanInput in{};
+                        testing::PoolCase in{};
                         in.spec = q4_spec;
                         in.draft_caps = dflash2_caps;
                         in.requested_max_batch_slots = req_slots;
                         in.target_ctx_tokens = ctx;
                         in.free_vram_bytes = free_mib * k_mib;
                         in.vram_reserve_bytes = k_vram_reserve;
-                        in.kv_elastic_reclaimable_bytes = elastic_backed ? full_growth : 0;
+                        in.kv_initial_mapped_pages = k_floor_kv_pages;
+                        in.returned_at_growth = elastic_backed ? full_growth : 0;
                         in.host_ram_available_bytes = 32 * k_gib;
                         in.kv_grow = kv_grow;
                         in.use_multi_slot_spec = true;
 
-                        const auto res = plan::pool(in);
+                        const auto res = testing::resolve(in);
                         const std::size_t avail = in.free_vram_bytes > in.vram_reserve_bytes
                                                       ? (in.free_vram_bytes - in.vram_reserve_bytes)
                                                       : 0;
                         const std::size_t init_kv =
-                            static_cast<std::size_t>(res.pool.initial_kv_pages) *
+                            static_cast<std::size_t>(res.initial_kv_pages) *
                             q4_spec.kv_page_bytes;
                         const std::size_t growth_need =
                             kv_grow && target_kv > init_kv
                                 ? (target_kv - init_kv)
                                 : 0;
                         const std::size_t unbacked =
-                            growth_need > in.kv_elastic_reclaimable_bytes
-                                ? (growth_need - in.kv_elastic_reclaimable_bytes)
+                            growth_need > in.returned_at_growth
+                                ? (growth_need - in.returned_at_growth)
                                 : 0;
                         const std::size_t pool_avail =
                             avail > unbacked ? (avail - unbacked) : 0;
@@ -1501,24 +1503,24 @@ void test_invariant5_plan_pool_slots_and_checkpoints(CheckLog& log) {
                             static_cast<std::size_t>(req_slots - 1) * q4_spec.slot_state_bytes +
                             q4_spec.checkpoint_bytes;
                         if (kv_grow && req_slots > 1 && pool_avail >= need_for_req) {
-                            log.check(res.pool.max_slots == req_slots, "inv5_kvgrow_slot_reserve",
+                            log.check(res.max_slots == req_slots, "inv5_kvgrow_slot_reserve",
                                       tag + ": collapsed max_slots=" +
-                                          std::to_string(res.pool.max_slots) + " < req=" +
+                                          std::to_string(res.max_slots) + " < req=" +
                                           std::to_string(req_slots));
                         }
 
                         const std::size_t slot_b =
-                            static_cast<std::size_t>(std::max(0, res.pool.max_slots - 1)) *
+                            static_cast<std::size_t>(std::max(0, res.max_slots - 1)) *
                             q4_spec.slot_state_bytes;
                         const std::size_t ckpt_b =
-                            static_cast<std::size_t>(res.pool.checkpoint_slots) *
+                            static_cast<std::size_t>(res.checkpoint_slots) *
                             q4_spec.checkpoint_bytes;
                         const std::size_t ver_b =
-                            static_cast<std::size_t>(res.pool.max_spec_verify_rows) *
+                            static_cast<std::size_t>(res.max_spec_verify_rows) *
                             q4_spec.spec_verify_row_bytes;
                         const std::size_t neu_b =
-                            res.fitted_neural_slots > 1
-                                ? static_cast<std::size_t>(res.fitted_neural_slots - 1) *
+                            res.neural_slots > 1
+                                ? static_cast<std::size_t>(res.neural_slots - 1) *
                                       dflash2_caps.neural_slot_bytes
                                 : 0;
                         const std::size_t total_used = init_kv + slot_b + ckpt_b + ver_b + neu_b;
@@ -1535,9 +1537,9 @@ void test_invariant5_plan_pool_slots_and_checkpoints(CheckLog& log) {
                                           " MiB > avail=" + std::to_string(avail / k_mib) + " MiB");
                         }
 
-                        if (res.pool.max_slots == 1 &&
+                        if (res.max_slots == 1 &&
                             pool_avail >= init_kv + q4_spec.checkpoint_bytes) {
-                            log.check(res.pool.checkpoint_slots >= 1, "inv5_solo_checkpoint_sweep",
+                            log.check(res.checkpoint_slots >= 1, "inv5_solo_checkpoint_sweep",
                                       tag + ": max_slots==1 with spare VRAM has checkpoint_slots=0");
                         }
                     }
@@ -1777,7 +1779,7 @@ void test_invariant6_kvpool_all12_lifecycle(CheckLog& log) {
             }
         }
 
-        plan::PoolPlanInput solo_in{};
+        testing::PoolCase solo_in{};
         solo_in.spec = make_qwen4_batch_spec();
         solo_in.draft_caps = draft::SlotCaps{8, 0, 10 * k_mib};
         solo_in.requested_max_batch_slots = 1;
@@ -1786,11 +1788,11 @@ void test_invariant6_kvpool_all12_lifecycle(CheckLog& log) {
         solo_in.vram_reserve_bytes = (550 + 384) * k_mib;
         solo_in.host_ram_available_bytes = 32 * k_gib;
         solo_in.kv_grow = true;
-        const plan::PoolPlanResult solo_plan = plan::pool(solo_in);
+        const auto solo_plan = testing::resolve(solo_in);
 
         KvPool coupled_pool(make_kv_pool_cfg(fmt, models::BranchMode::checkpointed,
-                                             solo_plan.pool.max_slots, 1024, 64,
-                                             solo_plan.pool.checkpoint_slots));
+                                             solo_plan.max_slots, 1024, 64,
+                                             solo_plan.checkpoint_slots));
 
         const auto turn1 = make_seq(k_turn1_tokens, 6000);
         const int32_t s1 = coupled_pool.admit_slot(1, {}, k_turn1_pages, 0);
@@ -1808,7 +1810,7 @@ void test_invariant6_kvpool_all12_lifecycle(CheckLog& log) {
             100.0 * static_cast<double>(m2.reused_tokens) / static_cast<double>(k_turn1_tokens);
         log.check(m2.reused_tokens >= 4064 && pct >= 99.0, "inv6_coupled_solo_plan_reuse",
                   "kv=" + std::string(fmt_name) + " (plan::pool solo ckpt_slots=" +
-                      std::to_string(solo_plan.pool.checkpoint_slots) + "): 2-turn reused=" +
+                      std::to_string(solo_plan.checkpoint_slots) + "): 2-turn reused=" +
                       std::to_string(m2.reused_tokens) + "/" + std::to_string(k_turn1_tokens) +
                       " (" + std::to_string(pct) + "%) < 99%");
     }
