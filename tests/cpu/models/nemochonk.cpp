@@ -1106,7 +1106,7 @@ void test_sparse_safetensors_footprint_and_mtp_qscale() {
     SEPPIA_TEST_EQ(fp_sm89_mtp.drafter_bytes, expected_mtp_dense_bytes);
     SEPPIA_TEST_EQ(fp_sm89_mtp.moe_layers.size(), std::size_t{29});
     SEPPIA_TEST_EQ(fp_sm89_mtp.moe_layers.back().layer, 40);
-    SEPPIA_TEST_NEAR(fp_sm89_mtp.moe_layers.back().slot_weight, 1.9f, 1e-6f);
+    SEPPIA_TEST_NEAR(fp_sm89_mtp.moe_layers.back().slot_weight, nc::k_mtp_moe_slot_weight, 1e-6f);
     const std::size_t fp8_idx = static_cast<std::size_t>(kv::Format::fp8);
     SEPPIA_TEST_EQ(fp_sm89_mtp.kv_by_format[fp8_idx].bytes_per_page * 8u,
                    fp_sm89_none.kv_by_format[fp8_idx].bytes_per_page * 9u);

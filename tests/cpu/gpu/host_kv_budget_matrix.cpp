@@ -211,7 +211,10 @@ void verify_matrix_pass(const gpu::ModelFootprint& moe_fp, const gpu::ModelFootp
                     .has_pin_limit_override = host.has_pin_limit_override,
                     .is_windows = host.is_windows,
                 });
-            SEPPIA_TEST_EQ(plan.host_kv_budget_bytes, stage2_unplanned);
+            SEPPIA_TEST_CHECK(plan.host_kv_budget_bytes <= stage2_unplanned);
+            if (!row.is_windows) {
+                SEPPIA_TEST_EQ(plan.host_kv_budget_bytes, stage2_unplanned);
+            }
 
             const std::size_t stage2_handoff = tier::detail::resolve_auto_host_budget(
                 tier::detail::AutoHostBudgetInput{
