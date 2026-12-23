@@ -6733,6 +6733,91 @@ void test_plan_pool_reserves_ckpt2_before_greedy_slots() {
     SEPPIA_TEST_CHECK(res.pool.max_slots >= 8);
 }
 
+void test_park_pressure_turn_two() {
+    const models::BatchSpec spec{.branch_mode = models::BranchMode::checkpointed,
+                                 .page_tokens = 16,
+                                 .min_prefix_align_tokens = 16,
+                                 .max_slots = 2,
+                                 .recommended_max_slots = 2,
+                                 .max_kv_pages = 512,
+                                 .mapped_kv_pages = 512,
+                                 .checkpoint_slots = 8};
+    for (const bool background : {false, true}) {
+        FakeBatchRuntime runtime(spec, 8192);
+        runtime.init_batch_pool({2, 512, 512, 8, 0});
+        test::TempDir tmp("park_turn_two");
+        auto disk = tier::disk::open(tmp.path(), std::size_t{2} << 20, {});
+        SlabAndDiskStore host(std::size_t{2} << 20, nullptr);
+        tier::Store& store = background ? *disk : static_cast<tier::Store&>(host);
+        tier::Entry held;
+        held.tokens.assign(64, 37);
+        const std::vector<std::byte> sentinel(128, std::byte{0xac});
+        const auto id = store.park_bytes(std::move(held), sentinel).value();
+        std::atomic<int> direct{0}, snapshots{0}, fences{0};
+        enum class Fault { pressure, transfer, device, fence };
+        std::atomic<bool> pending{false};
+        std::atomic<Fault> fault{Fault::pressure};
+        engine::LoopHostOps ops{};
+        const auto refuse = [&]() -> bool {
+            pending = true;
+            if (fault == Fault::transfer) throw TransferFault{};
+            if (fault == Fault::device) throw DeviceError(17, false, "park");
+            constexpr admission::Resource gpu{admission::ResourceKind::device};
+            admission::Ledger ledger({{gpu, admission::Account{.free_bytes = 1016832}}});
+            auto grant = ledger.reserve(std::array{admission::Amount{gpu, std::size_t{16} << 20}});
+            return true;
+        };
+        ops.park_pages = [&](const tier::Entry&, std::span<const int32_t>,
+                             std::optional<models::SlotRef>, uint64_t, uint64_t&) {
+            ++direct;
+            return refuse();
+        };
+        ops.snapshot_pages_to_bytes = [&](std::span<const int32_t>,
+                                          std::optional<models::SlotRef>, std::vector<std::byte>&) {
+            ++snapshots;
+            return refuse();
+        };
+        ops.fence_park_reads = [&] {
+            if (pending.exchange(false)) ++fences;
+            if (fault == Fault::fence) throw DeviceError(17, false, "park fence");
+        };
+        runtime.on_prefill = [&](const models::PrefillRequest&) { SEPPIA_TEST_CHECK(!pending); };
+        const engine::LoopConfig cfg{.prefill_chunk_tokens = 512, .min_park_tokens = 64,
+                                     .idle_vmm_reclaim_ms = engine::k_idle_vmm_reclaim_disabled};
+        engine::Loop loop(runtime, nullptr, &store, cfg, std::move(ops));
+        const auto run = [&](const std::vector<int32_t>& tokens, int n) {
+            return loop.generate(Prompt{.ids = tokens}, n, Sampling{}, {},
+                                 [](std::span<const int32_t>) { return true; });
+        };
+        std::vector<int32_t> prompt(3905, 23);
+        SEPPIA_TEST_EQ(run(prompt, 64).generated_tokens, 64);
+        prompt.resize(3912, 91);
+        const auto second = run(prompt, 64);
+        SEPPIA_TEST_EQ(second.generated_tokens, 64);
+        SEPPIA_TEST_EQ(second.reuse, ReuseMode::checkpoint);
+        SEPPIA_TEST_CHECK(second.reused_tokens > 0 && second.reused_tokens <= 3905);
+        loop.clear_caches(tier::TierMask::none);
+        SEPPIA_TEST_CHECK(background ? snapshots > 0 : direct > 0);
+        SEPPIA_TEST_CHECK(!pending);
+        SEPPIA_TEST_EQ(fences.load(), direct.load() + snapshots.load());
+        SEPPIA_TEST_EQ(loop.force_park_to_disk(), background ? 1u : 0u);
+        fault = Fault::transfer;
+        SEPPIA_TEST_THROWS(loop.force_park_to_disk(), TransferFault);
+        fault = Fault::device;
+        SEPPIA_TEST_THROWS(loop.force_park_to_disk(), DeviceError);
+        fault = Fault::fence;
+        SEPPIA_TEST_THROWS(loop.force_park_to_disk(), DeviceError);
+        fault = Fault::pressure;
+        SEPPIA_TEST_CHECK(!pending);
+        SEPPIA_TEST_EQ(fences.load(), direct.load() + snapshots.load());
+        std::vector<std::byte> copy(sentinel.size());
+        SEPPIA_TEST_CHECK(store.restore_bytes(id, copy));
+        SEPPIA_TEST_CHECK(copy == sentinel);
+        SEPPIA_TEST_EQ(store.list_entries().size(), 1u);
+        loop.kv_pool().verify_invariants();
+    }
+}
+
 void test_loop_turn2_no_redundant_idle_ckpt_park_or_cross_slot_fence() {
     models::BatchSpec spec{};
     spec.branch_mode = models::BranchMode::checkpointed;
@@ -8508,6 +8593,7 @@ int main() {
         test_idle_reclaim_zero_disabled_and_partial_park_abort();
         test_tier_evict_and_replace_detaches_kv_pool();
         test_plan_pool_reserves_ckpt2_before_greedy_slots();
+        test_park_pressure_turn_two();
         test_loop_turn2_no_redundant_idle_ckpt_park_or_cross_slot_fence();
         test_spilled_prefill_ladder_cartesian_matrix();
         test_spill_mode_prefill_budget_gating();

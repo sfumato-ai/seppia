@@ -1,5 +1,6 @@
 #include "engine/loop.h"
 
+#include "core/admission.h"
 #include "core/math.h"
 #include "core/perf.h"
 
@@ -109,6 +110,22 @@ bool Loop::park_snapshot_to_tier(tier::Entry entry, std::span<const int32_t> pag
     if (state_slot.has_value()) {
         entry.runtime_metadata = runtime_.pack_slot_metadata(*state_slot);
     }
+    auto transfer = [&](auto&& submit) {
+        bool ok = false;
+        try {
+            ok = submit();
+        } catch (const admission::Exhausted& e) {
+            perf::state().note("tier_park_pressure", e.what());
+        } catch (...) {
+            if (ops_.fence_park_reads) ops_.fence_park_reads();
+            drain_store_evictions();
+            throw;
+        }
+        if (ok) record_park_read(state_slot);
+        else if (ops_.fence_park_reads) ops_.fence_park_reads();
+        drain_store_evictions();
+        return ok;
+    };
     const bool use_bg_disk =
         !sync_disk && store_->kind() == tier::Kind::disk &&
         ops_.snapshot_pages_to_bytes != nullptr && bg_park_worker_.joinable();
@@ -118,18 +135,18 @@ bool Loop::park_snapshot_to_tier(tier::Entry entry, std::span<const int32_t> pag
             return true;
         }
         std::vector<std::byte> blob;
-        const bool snap_ok = ops_.snapshot_pages_to_bytes(page_ids, state_slot, blob);
-        record_park_read(state_slot);
-        if (!snap_ok) return false;
+        if (!transfer([&] { return ops_.snapshot_pages_to_bytes(page_ids, state_slot, blob); })) {
+            return false;
+        }
         enqueue_bg_park(std::move(entry), std::move(blob), protected_id);
         return true;
     }
 
     if (ops_.park_pages == nullptr) return false;
     uint64_t store_id = 0;
-    const bool ok = ops_.park_pages(entry, page_ids, state_slot, protected_id, store_id);
-    record_park_read(state_slot);
-    drain_store_evictions();
+    const bool ok = transfer([&] {
+        return ops_.park_pages(entry, page_ids, state_slot, protected_id, store_id);
+    });
     if (!ok || store_id == 0) return false;
     (void)kv_pool_.attach_tier_entry(entry.tokens, entry.image_digests, entry.tenant_ns, store_id);
     return true;

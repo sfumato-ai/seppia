@@ -373,12 +373,34 @@ class LiveEngine final : public Engine {
         auto pinned_stage = [this](std::size_t need) {
             return park_pinned_stage_.bytes() >= need ? park_pinned_stage_.data() : nullptr;
         };
-        auto transfer_pages_d2h = [this, park_capacity, pinned_stage](
+        auto submit_park = [this, park_capacity](const cuda::PackPlan& plan,
+                                                     auto&& submit) -> bool {
+            if (park_capacity(plan.total_bytes) == 0) return false;
+            const Stream aux = aux_park_stream_.get();
+            park_src_ready_ev_.record(runtime_->stream());
+            try {
+                if (submit(aux)) {
+                    park_read_done_ev_.record(aux);
+                    park_read_pending_ = true;
+                    return true;
+                }
+            } catch (...) {
+                cuda::sync_setup(aux);
+                throw;
+            }
+            cuda::sync_setup(aux);
+            return false;
+        };
+
+        auto transfer_pages_d2h = [this, pinned_stage](
                                       const cuda::PackPlan& plan, std::size_t offset_bytes,
                                       std::size_t total_bytes, std::byte* host_dst,
                                       bool host_is_pinned, Stream stream) -> bool {
-            const std::size_t chunk_cap_bytes = park_capacity(total_bytes);
-            if (chunk_cap_bytes == 0) return false;
+            SEPPIA_CHECK(stream == aux_park_stream_.get() && host_dst &&
+                             offset_bytes <= plan.total_bytes &&
+                             total_bytes <= plan.total_bytes - offset_bytes,
+                         "invalid KV park chunk");
+            const std::size_t chunk_cap_bytes = std::min(total_bytes, park_bounce_.bytes());
             std::byte* const stage_ptr =
                 host_is_pinned ? nullptr : pinned_stage(chunk_cap_bytes);
             park_src_ready_ev_.wait(stream);
@@ -390,7 +412,7 @@ class LiveEngine final : public Engine {
                 const std::size_t take_bytes = std::min(chunk_cap_bytes, total_bytes - copied);
                 const std::size_t wrote_bytes =
                     cursor.next_pack_ops(park_bounce_.data(), take_bytes, dma_ops);
-                if (wrote_bytes == 0) return false;
+                SEPPIA_CHECK(wrote_bytes == take_bytes, "invalid KV park segments");
                 park_dma_.copy_async(dma_ops, stream);
                 if (host_is_pinned) {
                     CUDA_CHECK(cudaMemcpyAsync(host_dst + copied, park_bounce_.data(), wrote_bytes,
@@ -411,7 +433,7 @@ class LiveEngine final : public Engine {
         };
 
         host_ops.snapshot_pages_to_bytes =
-            [this, transfer_pages_d2h](std::span<const int32_t> page_ids,
+            [this, transfer_pages_d2h, submit_park](std::span<const int32_t> page_ids,
                                        std::optional<models::SlotRef> state_slot,
                                        std::vector<std::byte>& out_blob) -> bool {
             if (!runtime_) return false;
@@ -421,15 +443,12 @@ class LiveEngine final : public Engine {
                 plan.total_bytes == 0) {
                 return false;
             }
-            out_blob.resize(plan.total_bytes);
-            park_src_ready_ev_.record(runtime_->stream());
-            const bool ok = transfer_pages_d2h(plan, 0, plan.total_bytes, out_blob.data(), false,
-                                               aux_park_stream_.get());
-            park_read_done_ev_.record(aux_park_stream_.get());
-            park_read_pending_ = true;
-            return ok;
+            return submit_park(plan, [&](Stream aux) {
+                out_blob.resize(plan.total_bytes);
+                return transfer_pages_d2h(plan, 0, plan.total_bytes, out_blob.data(), false, aux);
+            });
         };
-        host_ops.park_pages = [this, transfer_pages_d2h](
+        host_ops.park_pages = [this, transfer_pages_d2h, submit_park](
                                   const tier::Entry& entry, std::span<const int32_t> page_ids,
                                   std::optional<models::SlotRef> state_slot, uint64_t protected_id,
                                   uint64_t& out_store_id) -> bool {
@@ -440,24 +459,19 @@ class LiveEngine final : public Engine {
                 plan.total_bytes == 0) {
                 return false;
             }
-            park_src_ready_ev_.record(runtime_->stream());
-            bool aux_submitted = false;
-            const auto id = store_->park_chunked(
-                entry, plan.total_bytes,
-                [&](std::size_t offset_bytes, std::size_t chunk_bytes, std::byte* host_dst,
-                    bool host_is_pinned, Stream stream) {
-                    aux_submitted = true;
-                    return transfer_pages_d2h(plan, offset_bytes, chunk_bytes, host_dst,
-                                              host_is_pinned, stream);
-                },
-                aux_park_stream_.get(), protected_id);
-            if (aux_submitted) {
-                park_read_done_ev_.record(aux_park_stream_.get());
-                park_read_pending_ = true;
-            }
-            if (!id.has_value()) return false;
-            out_store_id = *id;
-            return true;
+            return submit_park(plan, [&](Stream aux) {
+                const auto id = store_->park_chunked(
+                    entry, plan.total_bytes,
+                    [&](std::size_t offset_bytes, std::size_t chunk_bytes, std::byte* host_dst,
+                        bool host_is_pinned, Stream stream) {
+                        return transfer_pages_d2h(plan, offset_bytes, chunk_bytes, host_dst,
+                                                  host_is_pinned, stream);
+                    },
+                    aux, protected_id);
+                if (!id) return false;
+                out_store_id = *id;
+                return true;
+            });
         };
         host_ops.restore_pages = [this, park_capacity, pinned_stage](
                                      uint64_t store_id, std::span<const int32_t> page_ids,
