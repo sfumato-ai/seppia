@@ -186,6 +186,7 @@ macro(seppia_library name dir)
 endmacro()
 
 seppia_static_library(seppia_core_host
+  src/core/admission.cpp
   src/core/checkpoint.cpp
   src/core/gguf.cpp
   src/core/layout.cpp
@@ -1051,6 +1052,7 @@ if(SEPPIA_BUILD_TESTS)
     endif()
   endfunction()
 
+  seppia_add_test(cpu core_admission tests/cpu/core/admission.cpp seppia_core_host)
   seppia_add_test(cpu core_parse_math tests/cpu/core/parse_math.cpp seppia_core_host)
   seppia_add_test(cpu core_convert tests/cpu/core/convert.cpp seppia_core_host)
   seppia_add_test(cpu core_safetensors tests/cpu/core/safetensors.cpp seppia_core_host)
