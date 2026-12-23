@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <bit>
+#include <charconv>
 #include <cmath>
 #include <cstdint>
 #include <optional>
@@ -154,6 +155,21 @@ std::string_view strip_prefixes(std::string_view sv) noexcept {
         }
     }
     return sv;
+}
+
+bool parse_layer_key(std::string_view key, int layers, int& layer, std::string_view& part) noexcept {
+    if (key.starts_with("blk.")) key.remove_prefix(4);
+    else if (key.starts_with("layers.")) key.remove_prefix(7);
+    else return false;
+    const auto dot = key.find('.');
+    if (dot == 0 || dot == std::string_view::npos || dot + 1 == key.size()) return false;
+    int index = 0;
+    const auto* end = key.data() + dot;
+    const auto [pos, error] = std::from_chars(key.data(), end, index);
+    if (error != std::errc{} || pos != end || key.front() == '-' || index >= layers) return false;
+    layer = index;
+    part = key.substr(dot + 1);
+    return true;
 }
 
 std::optional<ParsedKey> parse_adapter_key(std::string_view name) noexcept {

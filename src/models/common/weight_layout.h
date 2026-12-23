@@ -179,6 +179,19 @@ struct ScaledDenseLayout {
     DensePlanes planes;
 };
 
+// Folded split Q8 data and scales share one allocation.
+inline ScaledDenseLayout folded_projection(int rows, int cols, weights::DenseFormat target,
+                                            bool quantized, bool repack_fp8) {
+    using F = weights::DenseFormat;
+    SEPPIA_CHECK(cols % 32 == 0, "LoRA target requires groups of 32");
+    if (quantized) {
+        if (repack_fp8 && rows >= 32) return {F::fp8, row_quant_planes(rows, cols)};
+        return {F::q8_0, {split_q8_planes(rows, cols).payload_bytes()}};
+    }
+    const auto planes = stacked_float_planes(target, rows, cols);
+    return {planes.scale_bytes ? target : F::bf16, planes};
+}
+
 inline std::pair<int, int> fp8_scale_shape(weights::DenseFormat src, int rows, int cols) {
     SEPPIA_CHECK(rows > 0 && cols > 0, "invalid FP8 matrix dimensions");
     if (src == weights::DenseFormat::fp8) return {rows, 1};

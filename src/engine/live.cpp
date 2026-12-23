@@ -13,6 +13,7 @@
 #include "core/parse.h"
 #include "core/perf.h"
 #include "core/stream.h"
+#include "edit/edit.h"
 #include "engine/loop.h"
 #include "engine/options.h"
 #include "engine/plan.h"
@@ -179,7 +180,7 @@ class LiveEngine final : public Engine {
 
         models::RuntimeConfig cfg =
             make_runtime_config(selection, resolved.options.use_pruned_unembed);
-        edit::Plan edit_plan = edit::load(resolved.options.edit, nullptr, cfg.model);
+        edit::Plan edit_plan = edit::upload(selection.edit, nullptr, cfg.model);
         runtime_ = models::open_model(cfg, std::move(edit_plan));
 
         const draft::SharedWeights shared_weights = runtime_->shared_drafter_weights();

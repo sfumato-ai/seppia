@@ -294,7 +294,7 @@ if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$")
   set_source_files_properties(src/models/common/spill/avx512.cpp PROPERTIES COMPILE_OPTIONS "${_sep_avx512_flags}")
   set_source_files_properties(src/models/common/spill/avx2.cpp   PROPERTIES COMPILE_OPTIONS "${_sep_avx2_flags}")
 endif()
-target_link_libraries(seppia_models_common_host PUBLIC seppia_core_host seppia_gpu_host seppia_edit_host seppia_weights seppia_text)
+target_link_libraries(seppia_models_common_host PUBLIC seppia_core_host seppia_gpu_host seppia_edit_host seppia_lora_host seppia_weights seppia_text)
 target_link_libraries(seppia_models_common_host PRIVATE nlohmann_json::nlohmann_json)
 
 seppia_static_library(seppia_model_inkling2_host
@@ -307,6 +307,7 @@ target_link_libraries(seppia_model_inkling2_host PUBLIC seppia_core_host seppia_
 target_link_libraries(seppia_model_inkling2_host PRIVATE seppia_models_common_host nlohmann_json::nlohmann_json)
 
 seppia_static_library(seppia_model_qwen35_host
+  src/models/qwen35/adapters.cpp
   src/models/qwen35/probe.cpp
   src/models/qwen35/prompt.cpp
 )
@@ -314,6 +315,7 @@ target_link_libraries(seppia_model_qwen35_host PUBLIC seppia_core_host seppia_gp
 target_link_libraries(seppia_model_qwen35_host PRIVATE seppia_models_common_host nlohmann_json::nlohmann_json)
 
 seppia_static_library(seppia_model_qwen4_host
+  src/models/qwen4/adapters.cpp
   src/models/qwen4/ple.cpp
   src/models/qwen4/probe.cpp
   src/models/qwen4/prompt.cpp

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "edit/edit.h"
 #include "engine/sources.h"
 #include "models/common/dflash2_config.h"
 #include "models/common/registry.h"
@@ -108,6 +109,7 @@ struct MemoryPlanResult {
     Sources sources{};
     gpu::MemoryPlan plan{};
     gpu::ModelFootprint footprint{};
+    edit::ParsedPlan edit{};
     ResolvedOptions resolved{};
     models::DetectedModel detected{};
     gpu::Facts facts{};

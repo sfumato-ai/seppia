@@ -9,6 +9,7 @@
 #include "models/common/footprint.h"
 #include "models/common/probe.h"
 #include "models/deepseek/expert_layout.h"
+#include "models/deepseek/names.h"
 #include "models/deepseek/prompt.h"
 
 #include <nlohmann/json.hpp>
@@ -21,6 +22,16 @@
 #include <string_view>
 
 namespace seppia::models::deepseek {
+
+draft::Kind sidecar_drafter(const checkpoint::Bundle& bundle) {
+    return bundle.contains("mtp.main_proj.weight") && bundle.contains("mtp.0.hc_attn.fn.weight")
+               ? draft::Kind::dspark : draft::Kind::none;
+}
+
+draft::Kind native_drafter(const checkpoint::Bundle& bundle, const ModelConfig& cfg) {
+    return cfg.has_mtp ? sidecar_drafter(bundle) : draft::Kind::none;
+}
+
 namespace {
 
 bool matches_arch(std::string_view lower_arch) noexcept {
@@ -530,10 +541,20 @@ constexpr TensorNamingSchema k_deepseek_schema{
     .drafter_prefixes = k_deepseek_drafter_prefixes,
     .layer_prefixes = k_deepseek_layer_prefixes,
     .host_table_markers = k_deepseek_host_table_markers,
+    .native_drafter = native_drafter,
+    .sidecar_drafter = sidecar_drafter,
 };
 
 draft::Kind drafter_for_path(const std::filesystem::path& path) {
-    return dflash2::is_dflash2_checkpoint(path) ? draft::Kind::dflash2 : draft::Kind::none;
+    if (dflash2::is_dflash2_checkpoint(path)) return draft::Kind::dflash2;
+    if (path.empty()) return draft::Kind::none;
+    std::error_code ec;
+    if (!std::filesystem::exists(path, ec) || ec) return draft::Kind::none;
+    try {
+        return sidecar_drafter(checkpoint::Bundle(path));
+    } catch (const std::exception&) {
+        return draft::Kind::none;
+    }
 }
 
 }  // namespace
@@ -547,8 +568,14 @@ gpu::ModelFootprint probe_deepseek_footprint(const FootprintProbeInput& in) {
         return tensor.encoded();
     };
     checkpoint::Bundle bundle;
-    gpu::ModelFootprint fp = probe_standard_footprint(eff, k_deepseek_schema, &bundle, select);
     const Schedule sched = Schedule::from_model_path(eff.model_path, cfg);
+    const auto adapters = [&](const checkpoint::Bundle& source) {
+        const auto gm = resolve_global_tensors(source);
+        const auto layers = resolve_layers(source, cfg, sched);
+        return open_adapters(gm, layers, cfg, sched, eff.loras);
+    };
+    gpu::ModelFootprint fp =
+        probe_standard_footprint(eff, k_deepseek_schema, &bundle, select, {}, adapters);
     if (!fp.moe_layers.empty()) {
         SEPPIA_CHECK(fp.moe_layers.size() == checked::narrow<std::size_t>(cfg.num_layers),
                      "deepseek: missing expert layer");

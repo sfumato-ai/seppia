@@ -614,10 +614,12 @@ struct Search {
         if (draft) plan.drafter_placement = *draft;
         const auto draft_bytes = draft ? draft->device_bytes : fp.drafter.storage.minimum_bytes;
         const auto ring = draft ? draft->neural_slot_bytes : fp.drafter.neural_slot_bytes;
-        const auto weights = sum({fp.static_dense_bytes, path.host_embed ? 0 : fp.embed_bytes,
+        const auto draft_weights = request.has_drafter ? draft_bytes : std::size_t{0};
+        const auto target_weights = sum({fp.static_dense_bytes, path.host_embed ? 0 : fp.embed_bytes,
             plan.lm_head_q6 ? fp.lm_head_q6_bytes : fp.lm_head_bytes,
             path.vision == VisionMode::resident ? fp.vision_bytes : 0, fp.pruned_unembed_bytes,
-            fp.lora_bytes, plan.dense_fp8_repack_bytes, request.has_drafter ? draft_bytes : 0});
+            plan.dense_fp8_repack_bytes});
+        const auto weights = add(target_weights, draft_weights);
         const auto pinned = [&](std::size_t bytes) { return checked::round_up(bytes, host.page_bytes); };
         const auto aux = sum({pinned(fp.aux_pinned_ram_bytes),
             path.host_embed ? fp.embed_host_bytes(host.page_bytes) : 0,
@@ -635,9 +637,16 @@ struct Search {
         host_charge(prepare, Phase::load, pinned(plan.ple_host_ram_bytes),
                     path.ple == PleIoPreference::ram);
         charge(prepare, Phase::load, file, add(inventory.mapped, fp.aux_mmap_bytes));
-        charge(prepare, Phase::load, primary, weights);
+        charge(prepare, Phase::load, primary, target_weights);
         for (std::size_t i = 0; i < devices.size(); ++i) {
             charge(prepare, Phase::load, observed.limits[i].resource, inventory.resident[i]);
+        }
+        if (fp.lora_stage_bytes > 0) {
+            charge(prepare, Phase::load, primary, fp.lora_stage_bytes);
+            charge(prepare, Phase::load, primary, 0, fp.lora_stage_bytes);
+        }
+        if (draft_weights > 0) {
+            charge(prepare, Phase::load, primary, draft_weights);
         }
         if (draft && draft->load_peak_bytes > draft->device_bytes) {
             const auto temp = draft->load_peak_bytes - draft->device_bytes;

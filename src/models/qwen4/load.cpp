@@ -1,3 +1,5 @@
+#include "models/qwen4/probe.h"
+#include "models/qwen4/adapters.h"
 #include "models/qwen4/mtp.h"
 #include "models/qwen4/internal.h"
 
@@ -16,7 +18,9 @@
 #include "kernels/dense/dense.h"
 #include "kernels/moe/cache.h"
 #include "kernels/moe/moe.h"
+#include "lora/fold_arena.h"
 #include "lora/lora.h"
+#include "models/common/adapter_stage.h"
 #include "models/common/exl3_host.h"
 #include "models/common/qcache.h"
 #include "models/common/stage.h"
@@ -86,331 +90,6 @@ using model::detect_exl3_codebook;
 using model::has_exl3_module;
 using model::parse_exl3_trellis_bits;
 
-bool has_hf_linear(const checkpoint::Bundle& bundle, std::string_view weight_name) {
-    return model::has_dense_weight(bundle, weight_name) ||
-           has_exl3_module(bundle, lora::strip_weight_suffix(weight_name));
-}
-
-struct LoraMap {
-    const checkpoint::Bundle* bundle = nullptr;
-    bool is_gguf = false;
-    std::string hf_prefix;
-    std::string embed_name;
-    std::string head_name;
-    int num_layers = 0;
-    int full_iv = 0;
-    int q_rows = 0;
-    int kv_rows = 0;
-    int gdn_qkv_dim = 0;
-    int gdn_val_dim = 0;
-    int gdn_v_heads = 0;
-    int idx_q_rows = 0;
-    int hc_lowrank = 0;
-};
-
-bool parse_layer_key(std::string_view key, int num_layers, int& out_layer,
-                     std::string_view& out_part) noexcept {
-    std::string_view rest;
-    if (key.starts_with("blk.")) {
-        rest = key.substr(4);
-    } else if (key.starts_with("layers.")) {
-        rest = key.substr(7);
-    } else {
-        return false;
-    }
-    const std::size_t dot = rest.find('.');
-    if (dot == std::string_view::npos || dot == 0 || dot + 1 >= rest.size()) return false;
-    int il = 0;
-    for (std::size_t i = 0; i < dot; ++i) {
-        const char ch = rest[i];
-        if (ch < '0' || ch > '9') return false;
-        il = il * 10 + (ch - '0');
-        if (il >= num_layers) return false;
-    }
-    out_layer = il;
-    out_part = rest.substr(dot + 1);
-    return true;
-}
-
-std::optional<lora::Alias> resolve_lora_alias(const void* ctx, std::string_view raw_key) {
-    const auto& m = *static_cast<const LoraMap*>(ctx);
-    const std::string_view key = lora::strip_weight_suffix(raw_key);
-
-    if (key == "lm_head" || key == "output") return lora::Alias{m.head_name, 0, false};
-    if (key == "embed_tokens" || key == "token_embd") return lora::Alias{m.embed_name, 0, false};
-    if (key == "output_hc_up" || key == "hyper_connection_mixer.input_mix_weight_up") {
-        return lora::Alias{m.is_gguf ? std::string("output_hc_up.weight")
-                                     : (m.hf_prefix + "hyper_connection_mixer.input_mix_weight_up.weight"),
-                           0, false};
-    }
-    if (key == "output_hc_down" || key == "hyper_connection_mixer.input_mix_weight_down") {
-        return lora::Alias{m.is_gguf ? std::string("output_hc_down.weight")
-                                     : (m.hf_prefix + "hyper_connection_mixer.input_mix_weight_down.weight"),
-                           0, false};
-    }
-
-    int il = 0;
-    std::string_view part;
-    if (!parse_layer_key(key, m.num_layers, il, part)) return std::nullopt;
-    const std::string gp = "blk." + std::to_string(il) + ".";
-    const std::string hp = m.hf_prefix + "layers." + std::to_string(il) + ".";
-    auto target = [&](std::string_view g, std::string_view h) -> std::string {
-        return m.is_gguf ? (gp + std::string(g)) : (hp + std::string(h));
-    };
-
-    if (is_full_attn(il, m.full_iv)) {
-        const bool fused_qkv = m.is_gguf && m.bundle->contains(gp + "attn_qkv.weight");
-        if (part == "attn_q" || part == "self_attn.q_proj") {
-            return lora::Alias{fused_qkv ? (gp + "attn_qkv.weight")
-                                         : target("attn_q.weight", "self_attn.q_proj.weight"),
-                               0, false};
-        }
-        if (part == "attn_k" || part == "self_attn.k_proj") {
-            return lora::Alias{fused_qkv ? (gp + "attn_qkv.weight")
-                                         : target("attn_k.weight", "self_attn.k_proj.weight"),
-                               fused_qkv ? m.q_rows : 0, false};
-        }
-        if (part == "attn_v" || part == "self_attn.v_proj") {
-            return lora::Alias{fused_qkv ? (gp + "attn_qkv.weight")
-                                         : target("attn_v.weight", "self_attn.v_proj.weight"),
-                               fused_qkv ? (m.q_rows + m.kv_rows) : 0, false};
-        }
-        if (part == "attn_output" || part == "self_attn.o_proj") {
-            return lora::Alias{target("attn_output.weight", "self_attn.o_proj.weight"), 0, false};
-        }
-        if (part == "indexer.q_proj" || part == "self_attn.indexer.q_proj") {
-            return lora::Alias{target("indexer.q_proj.weight", "self_attn.indexer.index_qk_proj.weight"),
-                               0, false};
-        }
-        if (part == "indexer.k_proj" || part == "self_attn.indexer.k_proj") {
-            return lora::Alias{target("indexer.k_proj.weight", "self_attn.indexer.index_qk_proj.weight"),
-                               m.is_gguf ? 0 : m.idx_q_rows, false};
-        }
-    } else {
-        const bool fused_qkv_z = m.is_gguf && m.bundle->contains(gp + "attn_qkv_gate.weight");
-        const bool fused_ba = m.is_gguf && m.bundle->contains(gp + "ssm_beta_alpha.weight");
-        if (part == "attn_qkv" || part == "linear_attn.in_proj_qkv") {
-            return lora::Alias{fused_qkv_z ? (gp + "attn_qkv_gate.weight")
-                                           : target("attn_qkv.weight", "linear_attn.in_proj_qkv.weight"),
-                               0, false};
-        }
-        if (part == "attn_gate" || part == "linear_attn.in_proj_z") {
-            return lora::Alias{fused_qkv_z ? (gp + "attn_qkv_gate.weight")
-                                           : target("attn_gate.weight", "linear_attn.in_proj_z.weight"),
-                               fused_qkv_z ? m.gdn_qkv_dim : 0, false};
-        }
-        if (part == "linear_attn.in_proj_qkvz" && fused_qkv_z) {
-            return lora::Alias{gp + "attn_qkv_gate.weight", 0, false};
-        }
-        if (part == "ssm_beta" || part == "linear_attn.in_proj_b") {
-            return lora::Alias{fused_ba ? (gp + "ssm_beta_alpha.weight")
-                                        : target("ssm_beta.weight", "linear_attn.in_proj_b.weight"),
-                               0, false};
-        }
-        if (part == "ssm_alpha" || part == "linear_attn.in_proj_a") {
-            return lora::Alias{fused_ba ? (gp + "ssm_beta_alpha.weight")
-                                        : target("ssm_alpha.weight", "linear_attn.in_proj_a.weight"),
-                               fused_ba ? m.gdn_v_heads : 0, false};
-        }
-        if (part == "ssm_out" || part == "linear_attn.out_proj") {
-            return lora::Alias{target("ssm_out.weight", "linear_attn.out_proj.weight"), 0, false};
-        }
-    }
-
-    if (part == "ffn_gate_shexp" || part == "mlp.shared_expert.gate_proj" ||
-        part == "mlp.gate_proj") {
-        return lora::Alias{target("ffn_gate_shexp.weight", "mlp.shared_expert.gate_proj.weight"),
-                           0, false};
-    }
-    if (part == "ffn_up_shexp" || part == "mlp.shared_expert.up_proj" || part == "mlp.up_proj") {
-        return lora::Alias{target("ffn_up_shexp.weight", "mlp.shared_expert.up_proj.weight"),
-                           0, false};
-    }
-    if (part == "ffn_down_shexp" || part == "mlp.shared_expert.down_proj" ||
-        part == "mlp.down_proj") {
-        return lora::Alias{target("ffn_down_shexp.weight", "mlp.shared_expert.down_proj.weight"),
-                           0, false};
-    }
-    if (part == "ffn_gate_inp_shexp" || part == "mlp.shared_expert_gate") {
-        return lora::Alias{target("ffn_gate_inp_shexp.weight", "mlp.shared_expert_gate.weight"),
-                           0, false};
-    }
-    if (part == "ffn_gate_exps" || part == "mlp.experts.gate_proj" || part == "mlp.experts.w1") {
-        return lora::Alias{gp + "ffn_gate_exps.weight", 0, false};
-    }
-    if (part == "ffn_up_exps" || part == "mlp.experts.up_proj" || part == "mlp.experts.w3") {
-        return lora::Alias{gp + "ffn_up_exps.weight", 0, false};
-    }
-    if (part == "ffn_down_exps" || part == "mlp.experts.down_proj" || part == "mlp.experts.w2") {
-        return lora::Alias{gp + "ffn_down_exps.weight", 0, false};
-    }
-    auto map_hc = [&](std::string_view g_pfx, std::string_view h_pfx) -> std::optional<lora::Alias> {
-        const std::string fused_name = gp + std::string(g_pfx) + "_down_inject.weight";
-        const bool fused_di = m.is_gguf && m.bundle->contains(fused_name);
-        if (part == std::string(g_pfx) + "_up" ||
-            part == std::string(h_pfx) + ".input_mix_weight_up") {
-            return lora::Alias{target(std::string(g_pfx) + "_up.weight",
-                                      std::string(h_pfx) + ".input_mix_weight_up.weight"),
-                               0, false};
-        }
-        if (part == std::string(g_pfx) + "_down" ||
-            part == std::string(h_pfx) + ".input_mix_weight_down") {
-            return lora::Alias{fused_di ? fused_name
-                                        : target(std::string(g_pfx) + "_down.weight",
-                                                 std::string(h_pfx) + ".input_mix_weight_down.weight"),
-                               0, false};
-        }
-        if (part == std::string(g_pfx) + "_inject" ||
-            part == std::string(h_pfx) + ".block_inject_weight") {
-            return lora::Alias{fused_di ? fused_name
-                                        : target(std::string(g_pfx) + "_inject.weight",
-                                                 std::string(h_pfx) + ".block_inject_weight.weight"),
-                               fused_di ? m.hc_lowrank : 0, false};
-        }
-        return std::nullopt;
-    };
-    if (auto a = map_hc("hc_attn", "attn_hyper_connection")) return a;
-    if (auto a = map_hc("hc_ffn", "mlp_hyper_connection")) return a;
-    return std::nullopt;
-}
-
-std::vector<lora::Linear> collect_dense_linears(const LoraMap& m, const ModelConfig& model,
-                                                bool is_embed_host) {
-    const int hidden = model.hidden;
-    const int vocab = model.vocab_size;
-    const int hc_count = model.hc_count > 0 ? model.hc_count : k_hc_count;
-    const int hc_dim = hc_count * hidden;
-    const int q_heads = model.q_heads;
-    const int head_dim = model.head_dim;
-    const int idx_kv_heads = model.indexer_kv_heads > 0 ? model.indexer_kv_heads : k_idx_kv_heads;
-    const int idx_hd = model.indexer_head_dim > 0 ? model.indexer_head_dim : k_idx_head_dim;
-    const int sh_inter = model.shared_inter_size > 0 ? model.shared_inter_size : k_shared_inter;
-    const int ple_embed_dim = model.ple_embed_dim > 0 ? model.ple_embed_dim : k_ple_embed_dim;
-
-    std::vector<lora::Linear> out;
-    out.reserve(static_cast<std::size_t>(m.num_layers) * 16 + 8);
-    if (!is_embed_host || m.head_name == m.embed_name) {
-        out.push_back({m.embed_name, vocab, hidden});
-    }
-    if (m.head_name != m.embed_name) {
-        out.push_back({m.head_name, vocab, hidden});
-    }
-    if (m.is_gguf) {
-        out.push_back({"output_hc_up.weight", hc_dim, m.hc_lowrank});
-        out.push_back({"output_hc_down.weight", m.hc_lowrank, hc_dim});
-    } else {
-        out.push_back({m.hf_prefix + "hyper_connection_mixer.input_mix_weight_up.weight", hc_dim,
-                       m.hc_lowrank});
-        out.push_back({m.hf_prefix + "hyper_connection_mixer.input_mix_weight_down.weight",
-                       m.hc_lowrank, hc_dim});
-    }
-
-    for (int il = 0; il < m.num_layers; ++il) {
-        const std::string gp = "blk." + std::to_string(il) + ".";
-        const std::string hp = m.hf_prefix + "layers." + std::to_string(il) + ".";
-        auto add_hc = [&](std::string_view g_pfx, std::string_view h_pfx) {
-            if (m.is_gguf) {
-                const std::string p = gp + std::string(g_pfx);
-                out.push_back({p + "_up.weight", hc_dim, m.hc_lowrank});
-                if (m.bundle->contains(p + "_down_inject.weight")) {
-                    out.push_back({p + "_down_inject.weight", m.hc_lowrank + hc_count, hc_dim});
-                } else {
-                    out.push_back({p + "_down.weight", m.hc_lowrank, hc_dim});
-                    out.push_back({p + "_inject.weight", hc_count, hc_dim});
-                }
-            } else {
-                const std::string p = hp + std::string(h_pfx) + ".";
-                out.push_back({p + "input_mix_weight_up.weight", hc_dim, m.hc_lowrank});
-                out.push_back({p + "input_mix_weight_down.weight", m.hc_lowrank, hc_dim});
-                out.push_back({p + "block_inject_weight.weight", hc_count, hc_dim});
-            }
-        };
-        add_hc("hc_attn", "attn_hyper_connection");
-        add_hc("hc_ffn", "mlp_hyper_connection");
-
-        if (is_full_attn(il, m.full_iv)) {
-            if (m.is_gguf) {
-                if (m.bundle->contains(gp + "attn_qkv.weight")) {
-                    out.push_back({gp + "attn_qkv.weight", m.q_rows + 2 * m.kv_rows, hidden});
-                } else {
-                    out.push_back({gp + "attn_q.weight", m.q_rows, hidden});
-                    out.push_back({gp + "attn_k.weight", m.kv_rows, hidden});
-                    out.push_back({gp + "attn_v.weight", m.kv_rows, hidden});
-                }
-                out.push_back({gp + "attn_output.weight", hidden, q_heads * head_dim});
-                out.push_back({gp + "indexer.q_proj.weight", m.idx_q_rows, hidden});
-                out.push_back({gp + "indexer.k_proj.weight", idx_kv_heads * idx_hd, hidden});
-            } else {
-                const std::string ap = hp + "self_attn.";
-                out.push_back({ap + "q_proj.weight", m.q_rows, hidden});
-                out.push_back({ap + "k_proj.weight", m.kv_rows, hidden});
-                out.push_back({ap + "v_proj.weight", m.kv_rows, hidden});
-                out.push_back({ap + "o_proj.weight", hidden, q_heads * head_dim});
-                out.push_back({ap + "indexer.index_qk_proj.weight",
-                               m.idx_q_rows + idx_kv_heads * idx_hd, hidden});
-            }
-        } else {
-            if (m.is_gguf) {
-                if (m.bundle->contains(gp + "attn_qkv_gate.weight")) {
-                    out.push_back({gp + "attn_qkv_gate.weight", m.gdn_qkv_dim + m.gdn_val_dim, hidden});
-                } else {
-                    out.push_back({gp + "attn_qkv.weight", m.gdn_qkv_dim, hidden});
-                    out.push_back({gp + "attn_gate.weight", m.gdn_val_dim, hidden});
-                }
-                if (m.bundle->contains(gp + "ssm_beta_alpha.weight")) {
-                    out.push_back({gp + "ssm_beta_alpha.weight", 2 * m.gdn_v_heads, hidden});
-                } else {
-                    out.push_back({gp + "ssm_beta.weight", m.gdn_v_heads, hidden});
-                    out.push_back({gp + "ssm_alpha.weight", m.gdn_v_heads, hidden});
-                }
-                out.push_back({gp + "ssm_out.weight", hidden, m.gdn_val_dim});
-            } else {
-                const std::string lp = hp + "linear_attn.";
-                out.push_back({lp + "in_proj_qkv.weight", m.gdn_qkv_dim, hidden});
-                out.push_back({lp + "in_proj_z.weight", m.gdn_val_dim, hidden});
-                out.push_back({lp + "in_proj_b.weight", m.gdn_v_heads, hidden});
-                out.push_back({lp + "in_proj_a.weight", m.gdn_v_heads, hidden});
-                out.push_back({lp + "out_proj.weight", hidden, m.gdn_val_dim});
-            }
-        }
-
-        if (il == model.ple_layer_idx) {
-            if (m.is_gguf && m.bundle->contains(gp + "ple_key.weight")) {
-                out.push_back({gp + "ple_key.weight", hc_dim, ple_embed_dim});
-                out.push_back({gp + "ple_value.weight", hidden, ple_embed_dim});
-            } else if (!m.is_gguf && has_hf_linear(*m.bundle, hp + "ple.key_proj.weight")) {
-                out.push_back({hp + "ple.key_proj.weight", hc_dim, ple_embed_dim});
-                out.push_back({hp + "ple.value_proj.weight", hidden, ple_embed_dim});
-            }
-        }
-
-        if (m.is_gguf) {
-            out.push_back({gp + "ffn_gate_shexp.weight", sh_inter, hidden});
-            out.push_back({gp + "ffn_up_shexp.weight", sh_inter, hidden});
-            out.push_back({gp + "ffn_down_shexp.weight", hidden, sh_inter});
-            out.push_back({gp + "ffn_gate_inp_shexp.weight", 1, hidden});
-        } else {
-            const std::string mp = hp + "mlp.";
-            out.push_back({mp + "shared_expert.gate_proj.weight", sh_inter, hidden});
-            out.push_back({mp + "shared_expert.up_proj.weight", sh_inter, hidden});
-            out.push_back({mp + "shared_expert.down_proj.weight", hidden, sh_inter});
-            out.push_back({mp + "shared_expert_gate.weight", 1, hidden});
-        }
-        if (model.experts > 0) {
-            const int moe_inter = model.inter_size > 0 ? model.inter_size : k_moe_inter;
-            out.push_back({gp + "ffn_gate_exps.weight", moe_inter, hidden, 0, false,
-                           model.experts});
-            out.push_back({gp + "ffn_up_exps.weight", moe_inter, hidden, 0, false,
-                           model.experts});
-            out.push_back({gp + "ffn_down_exps.weight", hidden, moe_inter, 0, false,
-                           model.experts});
-        }
-    }
-    return out;
-}
-
-
-
 class Loader {
     friend struct model::QuantizedProjection;
 
@@ -428,13 +107,7 @@ class Loader {
           dense_fp8_repack_(dense_fp8_repack),
           allow_nvfp4_lt_(allow_nvfp4_lt),
           is_gguf_(bundle.container() == weights::Container::gguf) {
-        if (!is_gguf_) {
-            if (has_hf_linear(bundle_, "model.language_model.embed_tokens.weight")) {
-                hf_prefix_ = "model.language_model.";
-            } else {
-                hf_prefix_ = "model.";
-            }
-        }
+        hf_prefix_ = detect_hf_prefix(bundle_);
     }
 
     bool is_gguf() const noexcept { return is_gguf_; }
@@ -453,8 +126,7 @@ class Loader {
 
     ~Loader() noexcept {
         if (quant_stage_ || q8_stage_ || exl3_stage_ || exl3_f32_stage_ || exl3_bad_cnt_ ||
-            lora_wbf_stage_ || lora_raw_stage_ || lora_factor_stage_ || lora_fold_scratch_ ||
-            mixed_stage_) {
+            fold_arena_ || mixed_stage_) {
             cuda::drain_teardown(stream_);
         }
     }
@@ -468,10 +140,7 @@ class Loader {
         exl3_stage_used_ = 0;
         exl3_f32_stage_.reset();
         exl3_bad_cnt_.reset();
-        lora_wbf_stage_.reset();
-        lora_raw_stage_.reset();
-        lora_factor_stage_.reset();
-        lora_fold_scratch_.reset();
+        fold_arena_.reset();
         mixed_stage_.reset();
         nvfp4_raw_.clear();
         nvfp4_raw_.shrink_to_fit();
@@ -552,7 +221,7 @@ class Loader {
 
             if (!pending_exl3_transcode_.empty()) {
                 if (!exl3_bad_cnt_) {
-                    exl3_bad_cnt_ = cuda::DeviceBuffer(256);
+                    exl3_bad_cnt_ = cuda::DeviceBuffer(model::k_align_bytes);
                     CUDA_CHECK(cudaMemsetAsync(exl3_bad_cnt_.data(), 0, sizeof(uint32_t), stream_));
                 }
                 auto* bad_ptr = static_cast<uint32_t*>(exl3_bad_cnt_.data());
@@ -1025,12 +694,12 @@ class Loader {
         const std::string nm(name);
         SEPPIA_CHECK(rows > 0 && cols > 0 && (cols % 32) == 0,
                      "qwen4 load: LoRA target needs cols % 32 == 0: " + nm);
-        const std::size_t elems = static_cast<std::size_t>(rows) * static_cast<std::size_t>(cols);
-        const std::size_t wbf_bytes = elems * sizeof(uint16_t);
-        cuda::DeviceBuffer temp_wbf;
-        cuda::DeviceBuffer temp_raw;
-        cuda::DeviceBuffer temp_fac;
-        void* wbf_ptr = acquire_stage(lora_wbf_stage_, wbf_bytes, k_quant_stage_retain_bytes, temp_wbf);
+        const auto stage = model::projection_fold_stage(bundle_, *lora_, name, rows, cols,
+                                                        k_lora_fold_scratch_bytes);
+        const auto buffers = fold_arena_.bind(stage, stream_);
+        const auto elems = model::matrix_elements(rows, cols);
+        const auto wbf_bytes = stage.bf16_bytes;
+        void* wbf_ptr = buffers.bf16;
 
         bool float_base = false;
         const std::string_view stem_sv = lora::strip_weight_suffix(name);
@@ -1050,8 +719,7 @@ class Loader {
             const model::Nvfp4DenseScales scales = model::read_nvfp4_dense_scales(bundle_, *nv);
             const std::size_t w_a = math::align_up(tp.bytes, std::size_t{256});
             const std::size_t s_a = math::align_up(ts.bytes, std::size_t{256});
-            auto* raw_base = static_cast<std::byte*>(
-                acquire_stage(lora_raw_stage_, w_a + s_a, k_quant_stage_retain_bytes, temp_raw));
+            auto* raw_base = buffers.source(w_a + s_a);
             const std::array<cuda::UploadSlice, 2> slices{
                 cuda::UploadSlice{tp.mapped, tp.file_offset, tp.bytes, raw_base,
                                   tp.mapped ? nullptr : tp.data},
@@ -1085,9 +753,7 @@ class Loader {
             const std::size_t tr_a = math::align_up(tr.bytes, std::size_t{256});
             const std::size_t suh_a = math::align_up(suh.bytes, std::size_t{256});
             const std::size_t svh_a = math::align_up(svh.bytes, std::size_t{256});
-            auto* raw_base = static_cast<std::byte*>(
-                acquire_stage(lora_raw_stage_, tr_a + suh_a + svh_a, k_quant_stage_retain_bytes,
-                              temp_raw));
+            auto* raw_base = buffers.source(tr_a + suh_a + svh_a);
             const std::array<cuda::UploadSlice, 3> slices{
                 cuda::UploadSlice{tr.mapped, tr.file_offset, tr.bytes, raw_base,
                                   tr.mapped ? nullptr : tr.data},
@@ -1131,9 +797,7 @@ class Loader {
                 const std::size_t w_a = math::align_up(t.bytes, std::size_t{256});
                 const std::size_t s_b = scales.size() * sizeof(float);
                 const std::size_t s_a = math::align_up(s_b, std::size_t{256});
-                auto* raw_base = static_cast<std::byte*>(
-                    acquire_stage(lora_raw_stage_, w_a + s_a, k_quant_stage_retain_bytes,
-                                  temp_raw));
+                auto* raw_base = buffers.source(w_a + s_a);
                 const cuda::UploadSlice sl{t.mapped, t.file_offset, t.bytes, raw_base,
                                            t.mapped ? nullptr : t.data};
                 uploader_.upload(std::span<const cuda::UploadSlice>(&sl, 1), stream_);
@@ -1159,10 +823,7 @@ class Loader {
             } else if (t.storage == weights::Storage::nvfp4_ggml) {
                 model::dequant_gguf_nvfp4_rows_to_bf16(
                     bundle_, t, 0, rows, cols,
-                    [&](std::size_t bytes) {
-                        return acquire_stage(lora_raw_stage_, bytes, k_quant_stage_retain_bytes,
-                                             temp_raw);
-                    },
+                    [&](std::size_t bytes) { return buffers.source(bytes); },
                     wbf_ptr, uploader_, stream_, nvfp4_raw_);
             } else {
                 const auto fmt = model::storage_to_dense(t.storage);
@@ -1172,9 +833,7 @@ class Loader {
                     (*fmt == weights::DenseFormat::q8_0)
                         ? math::align_up(elems + (elems / 32) * sizeof(uint16_t), std::size_t{256})
                         : 0;
-                auto* raw_base = static_cast<std::byte*>(
-                    acquire_stage(lora_raw_stage_, raw_a + split_a, k_quant_stage_retain_bytes,
-                                  temp_raw));
+                auto* raw_base = buffers.source(raw_a + split_a);
                 const cuda::UploadSlice sl{t.mapped, t.file_offset, t.bytes, raw_base,
                                            t.mapped ? nullptr : t.data};
                 uploader_.upload(std::span<const cuda::UploadSlice>(&sl, 1), stream_);
@@ -1192,55 +851,38 @@ class Loader {
             }
         }
 
-        const std::size_t fac_bytes = lora::factor_bytes(*lora_, lora::Apply::fold, name);
-        void* fac_ptr = acquire_stage(lora_factor_stage_, fac_bytes, k_quant_stage_retain_bytes,
-                                      temp_fac);
-        const std::vector<lora::Factors> factors =
-            lora::read_factors(*lora_, lora::Apply::fold, name, fac_ptr, stream_, &uploader_);
-        if (!lora_fold_scratch_) {
-            lora_fold_scratch_ = cuda::DeviceBuffer(k_lora_fold_scratch_bytes);
-        }
-        lora::fold_bf16(wbf_ptr, rows, cols, factors, stream_, lora_fold_scratch_.data(),
-                        lora_fold_scratch_.bytes());
+        const auto factors = lora::read_factors(*lora_, lora::Apply::fold, name,
+                                                buffers.factors, stream_, &uploader_);
+        lora::fold_bf16(wbf_ptr, rows, cols, factors, stream_, buffers.scratch, stage.scratch_bytes);
 
+        const bool quantized = !float_base && force_fmt != weights::DenseFormat::bf16;
+        const auto [fmt, planes] = model::folded_projection(
+            rows, cols, force_fmt.value_or(target_dense_), quantized,
+            dense_fp8_repack_ && allow_fp8_repack);
+        const auto dst = planes.bind(heap_);
         weights::Dense out{};
-        if (!float_base && force_fmt != weights::DenseFormat::bf16 && dense_fp8_repack_ &&
-            allow_fp8_repack && rows >= 32 && (cols % 16) == 0) {
-            const auto planes = model::row_quant_planes(rows, cols);
-            out = model::quantize_dense_rows(wbf_ptr, weights::DenseFormat::fp8, rows, cols,
-                                             planes.bind(heap_), stream_);
-            const auto bytes = planes.payload_bytes();
-            lora_bytes_ += bytes;
-            ++fp8_repack_count_;
-            fp8_repack_bytes_ += bytes;
-        } else if (!float_base && force_fmt != weights::DenseFormat::bf16) {
-            const std::size_t qs_b = elems;
-            const std::size_t ds_b = (elems / 32) * sizeof(uint16_t);
-            auto* d = static_cast<std::byte*>(heap_.alloc(qs_b + ds_b, 256));
+        if (fmt == weights::DenseFormat::q8_0) {
+            auto* d = static_cast<std::byte*>(dst.data);
             if (!exl3_bad_cnt_) {
-                exl3_bad_cnt_ = cuda::DeviceBuffer(256);
+                exl3_bad_cnt_ = cuda::DeviceBuffer(model::k_align_bytes);
                 CUDA_CHECK(cudaMemsetAsync(exl3_bad_cnt_.data(), 0, sizeof(uint32_t), stream_));
             }
             kernels::dense::exl3_quant_bf16_to_split_q8_0(
-                wbf_ptr, rows, cols, d, d + qs_b, static_cast<uint32_t*>(exl3_bad_cnt_.data()),
+                wbf_ptr, rows, cols, d, d + elems, static_cast<uint32_t*>(exl3_bad_cnt_.data()),
                 stream_);
-            out = weights::Dense{d, d + qs_b, nullptr, nullptr, rows, cols, 0,
-                                 weights::DenseFormat::q8_0};
-            lora_bytes_ += qs_b + ds_b;
-        } else {
-            const weights::DenseFormat req = force_fmt.value_or(target_dense_);
-            const auto planes = model::stacked_float_planes(req, rows, cols);
-            const auto dst = planes.bind(heap_);
-            if (planes.scale_bytes != 0) {
-                out = model::quantize_dense_rows(wbf_ptr, req, rows, cols, dst, stream_);
-            } else {
-                CUDA_CHECK(cudaMemcpyAsync(dst.data, wbf_ptr, wbf_bytes, cudaMemcpyDeviceToDevice, stream_));
-                out = weights::Dense{dst.data, nullptr, nullptr, nullptr, rows, cols, 0,
-                                     weights::DenseFormat::bf16};
+            out = weights::Dense{d, d + elems, nullptr, nullptr, rows, cols, 0, fmt};
+        } else if (planes.scale_bytes != 0) {
+            out = model::quantize_dense_rows(wbf_ptr, fmt, rows, cols, dst, stream_);
+            if (quantized) {
+                ++fp8_repack_count_;
+                fp8_repack_bytes_ += planes.payload_bytes();
             }
-            lora_bytes_ += planes.payload_bytes();
+        } else {
+            CUDA_CHECK(cudaMemcpyAsync(dst.data, wbf_ptr, wbf_bytes, cudaMemcpyDeviceToDevice, stream_));
+            out = weights::Dense{dst.data, nullptr, nullptr, nullptr, rows, cols, 0, fmt};
         }
-        if (temp_wbf || temp_raw || temp_fac) cuda::sync_setup(stream_);
+        lora_bytes_ += planes.payload_bytes();
+        fold_arena_.finish(stage, k_quant_stage_retain_bytes, stream_);
         lora_applied_.insert(std::string(lora::strip_prefixes(name)));
         ++lora_tensors_;
         return out;
@@ -2276,7 +1918,6 @@ class Loader {
     static constexpr std::size_t k_exl3_batch_bytes = std::size_t{64} << 20;
     static constexpr std::size_t k_nvfp4_chunk_bytes = std::size_t{32} << 20;
     static constexpr std::size_t k_quant_stage_retain_bytes = std::size_t{64} << 20;
-    static constexpr std::size_t k_lora_fold_scratch_bytes = std::size_t{32} << 20;
 
     struct Q8SplitJob {
         std::size_t src_off = 0;
@@ -2334,10 +1975,7 @@ class Loader {
     int lora_tensors_ = 0;
     std::size_t lora_bytes_ = 0;
     std::unordered_set<std::string> lora_applied_;
-    cuda::DeviceBuffer lora_wbf_stage_;
-    cuda::DeviceBuffer lora_raw_stage_;
-    cuda::DeviceBuffer lora_factor_stage_;
-    cuda::DeviceBuffer lora_fold_scratch_;
+    lora::FoldArena fold_arena_;
     cuda::DeviceBuffer mixed_stage_;
     std::vector<std::byte> nvfp4_raw_;
     std::vector<uint8_t> nvfp4_pack_codes_;
@@ -2666,38 +2304,8 @@ CheckpointLoad load_checkpoint_weights(const RuntimeConfig& cfg, const ModelConf
 
     std::unique_ptr<lora::Stack> lora_stack;
     if (!cfg.loras.empty()) {
-        LoraMap lmap{};
-        lmap.bundle = &bundle;
-        lmap.is_gguf = ld.is_gguf();
-        lmap.hf_prefix = ld.hf_prefix();
-        lmap.embed_name = embed_name;
-        lmap.head_name = head_name;
-        lmap.num_layers = model.num_layers;
-        lmap.full_iv = full_iv;
-        lmap.q_rows = q_heads * head_dim * 2;
-        lmap.kv_rows = kv_heads * head_dim;
-        lmap.gdn_qkv_dim = gdn_qkv_dim;
-        lmap.gdn_val_dim = gdn_val_dim;
-        lmap.gdn_v_heads = gdn_v_heads;
-        lmap.idx_q_rows = idx_q_heads * idx_hd;
-        lmap.hc_lowrank = hc_lowrank;
-
-        std::vector<lora::File> lfiles;
-        lfiles.reserve(cfg.loras.size());
-        for (const auto& [path, scale] : cfg.loras) {
-            lfiles.push_back(lora::File{path, scale, lora::Apply::fold});
-        }
-        const std::vector<lora::Linear> linears =
-            collect_dense_linears(lmap, model, cfg.policy.is_embed_host);
-        lora::KeyPolicy policy{};
-        policy.ctx = &lmap;
-        policy.alias = &resolve_lora_alias;
-        if (const gguf::File* gf = bundle.gguf()) {
-            if (const auto arch = gf->kv_string("general.architecture")) {
-                policy.expected_arch = std::string(*arch);
-            }
-        }
-        lora_stack = std::make_unique<lora::Stack>(lora::open(lfiles, linears, std::move(policy)));
+        lora_stack = std::make_unique<lora::Stack>(
+            open_adapters(bundle, model, cfg.loras, cfg.policy.is_embed_host));
         ld.set_lora(lora_stack.get());
     }
 
@@ -3094,22 +2702,14 @@ CheckpointLoad load_checkpoint_weights(const RuntimeConfig& cfg, const ModelConf
         w->has_ple_table = w->ple_table.load_from_bundle(ple_params, bundle, false);
     }
 
-    if (ld.is_gguf()) {
-        const std::string mtp_pfx = "blk." + std::to_string(model.num_layers) + ".";
-        w->has_mtp_tensors = bundle.contains(mtp_pfx + "nextn.eh_proj.weight") &&
-                             bundle.contains(mtp_pfx + "nextn.enorm.weight") &&
-                             bundle.contains(mtp_pfx + "nextn.hnorm.weight");
-    } else {
-        w->has_mtp_tensors = has_hf_linear(bundle, "mtp.fc_embedding.weight") &&
-                             has_hf_linear(bundle, "mtp.fc_hidden.weight") &&
-                             has_hf_linear(bundle, "mtp.layers.0.self_attn.q_proj.weight");
-        if (!w->has_mtp_tensors && ld.exl3_moe_layers() > 0) {
-            for (const std::string_view n : bundle.names()) {
-                if ((n.starts_with("mtp.") || n.starts_with("model.mtp.")) &&
-                    n.ends_with(".trellis")) {
-                    w->exl3_mtp_disabled = true;
-                    break;
-                }
+    w->has_mtp_tensors = native_drafter(bundle, model) == draft::Kind::mtp;
+    if (!ld.is_gguf() && !w->has_mtp_tensors && ld.exl3_moe_layers() > 0) {
+        for (const auto& tensor : bundle.tensors()) {
+            const auto& name = tensor.name;
+            if ((name.starts_with("mtp.") || name.starts_with("model.mtp.")) &&
+                name.ends_with(".trellis")) {
+                w->exl3_mtp_disabled = true;
+                break;
             }
         }
     }

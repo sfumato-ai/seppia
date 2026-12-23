@@ -8,6 +8,8 @@
 #include "core/os.h"
 #include "core/parse.h"
 #include "kernels/head/pruned_unembed.h"
+#include "lora/lora.h"
+#include "models/common/adapter_stage.h"
 #include "models/common/dflash2_config.h"
 #include "models/common/exl3_host.h"
 #include "models/common/registry.h"
@@ -122,28 +124,8 @@ inline void fill_mla_kv_footprints(const ModelConfig& cfg, gpu::ModelFootprint& 
     }
 }
 
-inline std::size_t sum_lora_bytes(
-    std::span<const std::pair<std::filesystem::path, float>> loras) {
-    std::size_t total = 0;
-    for (const auto& [path, scale] : loras) {
-        (void)scale;
-        std::error_code ec;
-        if (std::filesystem::is_regular_file(path, ec) && !ec) {
-            total = checked::add(total, std::filesystem::file_size(path));
-        } else if (std::filesystem::is_directory(path, ec) && !ec) {
-            for (const auto& entry : std::filesystem::directory_iterator(path, ec)) {
-                if (ec) break;
-                if (entry.is_regular_file(ec) && !ec) {
-                    const std::string ext = entry.path().extension().string();
-                    if (ext == ".safetensors" || ext == ".gguf") {
-                        total = checked::add(total, entry.file_size());
-                    }
-                }
-            }
-        }
-    }
-    return total;
-}
+using NativeDrafter = draft::Kind (*)(const checkpoint::Bundle&, const ModelConfig&);
+using SidecarDrafter = draft::Kind (*)(const checkpoint::Bundle&);
 
 struct TensorNamingSchema {
     std::span<const std::string_view> embed_stems{};
@@ -154,6 +136,8 @@ struct TensorNamingSchema {
     std::span<const std::string_view> expert_markers{};
     std::span<const std::string_view> host_table_markers{};
     std::span<const int> safetensors_sublayer_to_layer{};
+    NativeDrafter native_drafter = nullptr;
+    SidecarDrafter sidecar_drafter = nullptr;
 };
 
 static_assert(std::is_trivially_copyable_v<TensorNamingSchema>);
@@ -216,7 +200,7 @@ inline constexpr std::array<std::string_view, 2> k_default_host_table_markers = 
     ".ple_embedding.",
 };
 
-constexpr TensorNamingSchema standard_tensor_schema() noexcept {
+constexpr TensorNamingSchema standard_tensor_schema(NativeDrafter native_drafter = nullptr) noexcept {
     return TensorNamingSchema{
         .embed_stems = k_default_embed_stems,
         .head_stems = k_default_head_stems,
@@ -225,6 +209,7 @@ constexpr TensorNamingSchema standard_tensor_schema() noexcept {
         .layer_prefixes = k_default_layer_prefixes,
         .expert_markers = k_default_expert_markers,
         .host_table_markers = k_default_host_table_markers,
+        .native_drafter = native_drafter,
     };
 }
 
@@ -261,10 +246,13 @@ enum class DenseRole { dense, embed, head };
 struct DenseTensor {
     const checkpoint::TensorInfo& src;
     DenseRole role;
+    const lora::Stack* adapters;
     weights::Dense weight{};
     bool can_repack = false;
+    std::size_t fold_bytes = 0;
 
-    DenseTensor(const checkpoint::TensorInfo& ti, DenseRole role_) : src(ti), role(role_) {
+    DenseTensor(const checkpoint::TensorInfo& ti, DenseRole role_, const lora::Stack* stack = nullptr)
+        : src(ti), role(role_), adapters(stack) {
         const auto shape = model::effective_tensor_shape(src, 2);
         if (shape.size() != 2 || (!src.name.empty() && !is_weight_payload_tensor_name(src.name))) {
             return;
@@ -278,6 +266,20 @@ struct DenseTensor {
         weight.cols = static_cast<int>(shape[reversed ? 0 : 1]);
         model::check_tensor(src, {weight.rows, weight.cols});
         weight.format = model::storage_to_dense(src.storage).value_or(weights::DenseFormat::bf16);
+    }
+
+    bool adapted(std::string_view key) const {
+        return adapters && lora::has_entries(*adapters, lora::Apply::fold, key);
+    }
+
+    const lora::Linear* folded_linear() const {
+        if (!adapters) return nullptr;
+        const auto stem = strip_tensor_weight_suffix(src.name);
+        if (stem.empty()) return nullptr;
+        if (src.name.ends_with(".weight")) {
+            return lora::active_linear(*adapters, lora::Apply::fold, src.name);
+        }
+        return lora::active_linear(*adapters, lora::Apply::fold, std::string(stem) + ".weight");
     }
 
     bool floating() const noexcept {
@@ -348,7 +350,7 @@ inline bool stack_matching_rows(DenseTensor& tensor, const checkpoint::Bundle& b
         int rows = 0;
         for (const auto other : suffixes) {
             const auto* ti = bundle.find(prefix + std::string(other));
-            if (!ti) return false;
+            if (!ti || tensor.adapted(ti->name)) return false;
             const DenseTensor member(*ti, DenseRole::dense);
             if (member.weight.cols != tensor.weight.cols || !eligible(member)) return false;
             rows = model::add_matrix_rows(rows, member.weight.rows);
@@ -389,16 +391,59 @@ inline bool bf16_projection(std::string_view name) noexcept {
            router_matrix(name);
 }
 
-enum class ScaledProjection { nvfp4, nvfp4_and_fp8 };
+inline bool is_excluded_fp8_repack_tensor(std::string_view name) noexcept {
+    const auto stem = strip_tensor_weight_suffix(name);
+    return std::ranges::find(k_default_embed_stems, stem) != k_default_embed_stems.end() ||
+           std::ranges::find(k_default_head_stems, stem) != k_default_head_stems.end() ||
+           bf16_projection(name) || name.starts_with("output_hc_") ||
+           name.find("hyper_connection_mixer") != std::string_view::npos;
+}
+
+struct ProjectionPolicy {
+    bool native_fp8 = false;
+    bool retain_quantized_folds = false;
+    std::size_t fold_scratch = 0;
+};
+
+inline model::DensePlanes folded_layout(DenseTensor& tensor, const lora::Linear& target,
+                                         const FootprintProbeInput& in,
+                                         const checkpoint::Bundle& bundle, ProjectionPolicy policy) {
+    using F = weights::DenseFormat;
+    if (!is_weight_payload_tensor_name(tensor.src.name)) return {};
+    const int rows = target.rows, cols = target.cols;
+    const auto stage = model::projection_fold_stage(bundle, *tensor.adapters, target.key, rows,
+                                                     cols, policy.fold_scratch);
+    tensor.fold_bytes = stage.bytes();
+    const auto dense = in.profile.precision.dense;
+    const bool head = tensor.role == DenseRole::head;
+    const bool bf16 = tensor.role == DenseRole::embed || bf16_projection(target.key) ||
+                      target.key.ends_with(".block_inject_weight.weight");
+    const auto fmt = bf16 ? F::bf16
+                   : head ? model::resolve_head_format(in.weight_policy ? in.weight_policy->head
+                                                                         : dense, in.facts)
+                          : model::resolve_online_format(dense, in.facts);
+    const bool quantized = policy.retain_quantized_folds && !tensor.floating() &&
+                           !bf16 && !(head && fmt == F::bf16);
+    const bool repack = tensor.role == DenseRole::dense && !is_excluded_fp8_repack_tensor(target.key) &&
+                        in.dense_repack == gpu::DenseRepackMode::fp8 && in.facts.has_fp8;
+    const auto layout = model::folded_projection(rows, cols, fmt, quantized, repack);
+    if (layout.format == F::q8_0) {
+        tensor.fold_bytes = checked::add(tensor.fold_bytes, model::k_align_bytes);
+    }
+    tensor.weight.rows = rows;
+    tensor.weight.cols = cols;
+    tensor.weight.format = layout.format;
+    return layout.planes;
+}
 
 inline std::optional<model::DensePlanes> scaled_projection_layout(
     DenseTensor& tensor, const FootprintProbeInput& in, const checkpoint::Bundle& bundle,
-    ScaledProjection supported) {
+    ProjectionPolicy policy) {
     using F = weights::DenseFormat;
     using S = weights::Storage;
     const auto& src = tensor.src;
     const std::string_view name = src.name;
-    const bool fp8 = supported == ScaledProjection::nvfp4_and_fp8;
+    const bool fp8 = policy.native_fp8;
     if (name.ends_with(".weight_scale") || name.ends_with(".weight_scale_inv")) {
         const auto stem = strip_tensor_weight_suffix(name);
         if (name.ends_with(".weight_scale") && model::detect_nvfp4_dense(bundle, stem)) {
@@ -434,9 +479,8 @@ inline std::optional<model::DensePlanes> scaled_projection_layout(
     if (src.storage != S::fp8_e4m3) return std::nullopt;
     const auto source = model::detect_fp8_dense(bundle, src, w.rows, w.cols);
     if (!source) return std::nullopt;
-    SEPPIA_CHECK(fp8 || !in.loras.empty(), "unsupported native FP8 dense weight " + src.name);
-    if (!fp8) return std::nullopt;
-    if (dense && in.loras.empty() && source->stackable(w.rows, w.cols)) {
+    SEPPIA_CHECK(fp8, "unsupported native FP8 dense weight " + src.name);
+    if (dense && source->stackable(w.rows, w.cols)) {
         auto accepts = [&](const DenseTensor& member) {
             const auto part = model::detect_fp8_dense(bundle, member.src, member.weight.rows,
                                                       member.weight.cols);
@@ -457,14 +501,6 @@ inline std::optional<model::DensePlanes> scaled_projection_layout(
     const auto layout = model::fp8_layout(source->format, target, w.rows, w.cols);
     w.format = layout.format;
     return layout.planes;
-}
-
-inline bool is_excluded_fp8_repack_tensor(std::string_view name) noexcept {
-    const auto stem = strip_tensor_weight_suffix(name);
-    return std::ranges::find(k_default_embed_stems, stem) != k_default_embed_stems.end() ||
-           std::ranges::find(k_default_head_stems, stem) != k_default_head_stems.end() ||
-           bf16_projection(name) || name.starts_with("output_hc_") ||
-           name.find("hyper_connection_mixer") != std::string_view::npos;
 }
 
 inline model::DensePlanes gguf_projection_layout(DenseTensor& tensor,
@@ -488,7 +524,7 @@ inline model::DensePlanes gguf_projection_layout(DenseTensor& tensor,
             Projection::Part sources[N]{};
             for (std::size_t i = 0; i < N; ++i) {
                 const auto* t = bundle.find(prefix + std::string(parts[i]));
-                if (!t) return std::nullopt;
+                if (!t || tensor.adapted(t->name)) return std::nullopt;
                 const DenseTensor member(*t, DenseRole::dense);
                 if (member.weight.cols != tensor.weight.cols ||
                     (!raw && (member.weight.rows % 16) != 0)) return std::nullopt;
@@ -502,13 +538,11 @@ inline model::DensePlanes gguf_projection_layout(DenseTensor& tensor,
         }
         return std::nullopt;
     };
-    if (in.loras.empty()) {
-        if (auto qkv = stack({".attn_q.weight", ".attn_k.weight", ".attn_v.weight"}, true)) {
-            return *qkv;
-        }
-        if (auto gdn = stack({".attn_qkv_gate.weight", ".ssm_beta_alpha.weight"}, false)) {
-            return *gdn;
-        }
+    if (auto qkv = stack({".attn_q.weight", ".attn_k.weight", ".attn_v.weight"}, true)) {
+        return *qkv;
+    }
+    if (auto gdn = stack({".attn_qkv_gate.weight", ".ssm_beta_alpha.weight"}, false)) {
+        return *gdn;
     }
     const Projection::Part single[] = {{&src, tensor.weight.rows}};
     const auto layout = Projection::select(single, tensor.weight.cols,
@@ -535,8 +569,11 @@ inline bool has_merged_projection(const checkpoint::Bundle& bundle, std::string_
 inline model::DensePlanes stacked_projection_layout(DenseTensor& tensor,
                                                      const FootprintProbeInput& in,
                                                      const checkpoint::Bundle& bundle,
-                                                     ScaledProjection supported,
+                                                     ProjectionPolicy policy,
                                                      bool allow_tiles = true) {
+    if (const auto* target = tensor.folded_linear()) {
+        return folded_layout(tensor, *target, in, bundle, policy);
+    }
     const std::string_view name = tensor.src.name;
     if (tensor.role == DenseRole::dense) {
         if (tensor.src.source_container == weights::Container::gguf &&
@@ -550,12 +587,12 @@ inline model::DensePlanes stacked_projection_layout(DenseTensor& tensor,
         }
     }
     if (!tensor.floating() && tensor.src.source_container == weights::Container::safetensors) {
-        if (auto scaled = scaled_projection_layout(tensor, in, bundle, supported)) return *scaled;
+        if (auto scaled = scaled_projection_layout(tensor, in, bundle, policy)) return *scaled;
     }
     if (tensor.role != DenseRole::dense || !tensor.floating()) {
         return stacked_layout(tensor, in, allow_tiles);
     }
-    if (in.loras.empty() && tensor.src.source_container == weights::Container::safetensors) {
+    if (tensor.src.source_container == weights::Container::safetensors) {
         const bool stacked =
             stack_float_rows(tensor, bundle, {".self_attn.q_proj.weight", ".self_attn.k_proj.weight",
                                               ".self_attn.v_proj.weight"}) ||
@@ -717,7 +754,8 @@ constexpr bool supports_cpu_miss_compute_format(weights::ExpertFormat fmt,
 inline gpu::DrafterLayout probe_external_drafter_footprint(
     const std::filesystem::path& drafter_path, const gpu::Profile& profile,
     int target_vocab = 0,
-    dflash2::ShortlistMode mode = dflash2::ShortlistMode::compact_q4, int vocab_override = 0) {
+    dflash2::ShortlistMode mode = dflash2::ShortlistMode::compact_q4, int vocab_override = 0,
+    SidecarDrafter sidecar_drafter = nullptr) {
     SEPPIA_CHECK(!drafter_path.empty(), "missing external drafter path");
     const auto format = profile.precision.draft.value_or(
         profile.precision.dense == weights::DenseFormat::bf16 ? weights::DenseFormat::bf16
@@ -735,6 +773,7 @@ inline gpu::DrafterLayout probe_external_drafter_footprint(
 
     const checkpoint::Bundle bundle(drafter_path);
     SEPPIA_CHECK(!bundle.tensors().empty(), "external drafter has no tensors");
+    if (sidecar_drafter) layout.native = sidecar_drafter(bundle);
     std::size_t total = 0;
     for (const auto& tensor : bundle.tensors()) {
         if (is_embed_tensor_name(tensor.name) || is_head_tensor_name(tensor.name)) continue;
@@ -757,11 +796,11 @@ struct WordTablePolicy {
     void (*host_table)(const checkpoint::Bundle&, const ModelConfig&, gpu::ModelFootprint&) = nullptr;
 };
 
-template <class SelectLayout = StackedLayout>
+template <class SelectLayout = StackedLayout, class OpenAdapters = std::nullptr_t>
 inline gpu::ModelFootprint probe_standard_footprint(
     const FootprintProbeInput& in, const TensorNamingSchema& schema = {},
     checkpoint::Bundle* bundle_out = nullptr, SelectLayout select = {},
-    WordTablePolicy tables = {}) {
+    WordTablePolicy tables = {}, OpenAdapters open_adapters = {}) {
     const ModelConfig& cfg = in.config;
     const gpu::Profile& profile = in.profile;
     gpu::ModelFootprint fp{};
@@ -770,7 +809,7 @@ inline gpu::ModelFootprint probe_standard_footprint(
     } else {
         fill_gqa_kv_footprints(cfg, fp, kv::Format::fp8, true);
     }
-    fp.lora_bytes = sum_lora_bytes(in.loras);
+
 
     const std::size_t hidden = static_cast<std::size_t>(std::max(1, cfg.hidden));
     const std::size_t vocab = static_cast<std::size_t>(std::max(1, cfg.vocab_size));
@@ -795,6 +834,7 @@ inline gpu::ModelFootprint probe_standard_footprint(
     }
 
     if (in.model_path.empty()) {
+        SEPPIA_CHECK(in.loras.empty(), "LoRA requires a target checkpoint");
         fp.embed_bytes = vocab * hidden * sizeof(uint16_t);
         fp.lm_head_bytes = vocab * hidden * sizeof(uint16_t);
         if (in.use_pruned_unembed) {
@@ -804,7 +844,7 @@ inline gpu::ModelFootprint probe_standard_footprint(
         if (in.has_drafter && in.drafter_path.has_value() && !in.drafter_path->empty()) {
             fp.drafter = probe_external_drafter_footprint(
                 *in.drafter_path, profile, cfg.vocab_size, dflash2::ShortlistMode::compact_q4,
-                in.drafter_vocab_override);
+                in.drafter_vocab_override, schema.sidecar_drafter);
         }
         fp.drafter.unembed.rows = cfg.vocab_size;
         fp.drafter.unembed.cols = cfg.hidden;
@@ -813,6 +853,20 @@ inline gpu::ModelFootprint probe_standard_footprint(
 
     checkpoint::Bundle bundle(in.model_path, extras,
                               checkpoint::BundleOptions{.allow_override = has_ple_override});
+    std::optional<lora::Stack> adapters;
+    if (!in.loras.empty()) {
+        if constexpr (std::is_same_v<OpenAdapters, std::nullptr_t>) {
+            throw std::invalid_argument("target has no LoRA resolver");
+        } else {
+            adapters.emplace(open_adapters(bundle));
+        }
+    }
+    const auto* stack = adapters ? &*adapters : nullptr;
+    const auto measure = [&](DenseTensor& tensor) {
+        const auto planes = select(tensor, in, bundle);
+        fp.lora_stage_bytes = std::max(fp.lora_stage_bytes, tensor.fold_bytes);
+        return planes;
+    };
     const checkpoint::TensorInfo* embed_source = nullptr;
     weights::Dense selected_head{}, selected_embed{};
     auto embed = Bump::measure();
@@ -843,17 +897,17 @@ inline gpu::ModelFootprint probe_standard_footprint(
         const bool is_embed = is_embed_tensor_name(name, schema);
         if (is_embed || is_head_tensor_name(name, schema)) {
             if (is_host_scalar_scale_tensor(name, ti)) continue;
-            DenseTensor tensor(ti, is_embed ? DenseRole::embed : DenseRole::head);
-            const auto planes = select(tensor, in, bundle);
+            DenseTensor tensor(ti, is_embed ? DenseRole::embed : DenseRole::head, stack);
+            const auto planes = measure(tensor);
             auto& selected = is_embed ? selected_embed : selected_head;
             if (selected.rows == 0 && is_weight_payload_tensor_name(name)) {
                 if (is_embed) embed_source = &ti;
                 selected = tensor.weight;
                 const auto stem = strip_tensor_weight_suffix(name);
-                if (name.ends_with(".trellis")) {
+                if (name.ends_with(".trellis") && !tensor.folded_linear()) {
                     selected = model::exl3_dense_layout(bundle, stem, cfg.vocab_size, cfg.hidden);
                 } else if (selected.format != weights::DenseFormat::nvfp4 &&
-                           ti.storage == weights::Storage::u8 &&
+                           ti.storage == weights::Storage::u8 && !tensor.folded_linear() &&
                            model::detect_nvfp4_dense(bundle, stem)) {
                     selected.format = weights::DenseFormat::nvfp4;
                     selected.cols = model::add_matrix_rows(selected.cols, selected.cols);
@@ -901,14 +955,16 @@ inline gpu::ModelFootprint probe_standard_footprint(
             }
         }
         if (is_host_scalar_scale_tensor(name, ti)) continue;
-        DenseTensor tensor(ti, DenseRole::dense);
-        select(tensor, in, bundle).bind(dense);
+        DenseTensor tensor(ti, DenseRole::dense, stack);
+        measure(tensor).bind(dense);
         fp.has_gguf_quant_dense |= tensor.can_repack;
     }
 
     fp.embed_bytes = embed.used_bytes();
     fp.lm_head_bytes = head.used_bytes();
-    fp.static_dense_bytes = dense.used_bytes();
+    const auto factors = stack ? lora::factor_layout(*stack) : lora::FactorLayout{};
+    fp.static_dense_bytes = checked::add(dense.used_bytes(), factors.resident_bytes);
+    fp.lora_stage_bytes = std::max(fp.lora_stage_bytes, factors.stage_bytes);
     if (tables.host_table) tables.host_table(bundle, cfg, fp);
     if (embed_source && tables.native_host_only) {
         const auto layout = model::host_embedding_layout(*embed_source, selected_embed.rows,
@@ -918,8 +974,8 @@ inline gpu::ModelFootprint probe_standard_footprint(
     }
     if (embed_source && !selected_head.rows) {
         if (tables.reload_tied_head && selected_embed.format != weights::DenseFormat::exl3) {
-            DenseTensor tied(*embed_source, DenseRole::head);
-            fp.lm_head_bytes = select(tied, in, bundle).reserved_bytes();
+            DenseTensor tied(*embed_source, DenseRole::head, stack);
+            fp.lm_head_bytes = measure(tied).reserved_bytes();
             selected_head = tied.weight;
         } else {
             fp.lm_head_bytes = fp.embed_bytes;
@@ -938,10 +994,12 @@ inline gpu::ModelFootprint probe_standard_footprint(
                               : dflash2::ShortlistMode::compact_q4;
         if (in.drafter_path && !in.drafter_path->empty()) {
             fp.drafter = probe_external_drafter_footprint(
-                *in.drafter_path, profile, cfg.vocab_size, mode, in.drafter_vocab_override);
+                *in.drafter_path, profile, cfg.vocab_size, mode, in.drafter_vocab_override,
+                schema.sidecar_drafter);
         } else if (profile.drafter != draft::Kind::none && profile.drafter != draft::Kind::suffix &&
                    profile.drafter != draft::Kind::dflash2) {
             fp.drafter.storage = gpu::WorkingSet{drafter.used_bytes()};
+            if (schema.native_drafter) fp.drafter.native = schema.native_drafter(bundle, cfg);
         }
         auto& unembed = fp.drafter.unembed;
         unembed = selected_head;

@@ -341,11 +341,10 @@ std::unique_ptr<MtpWeights> load_mtp_weights(const NemochonkRuntime& rt,
             upload_f32(w->heap, *bundle, *hnorm_ti, static_cast<std::size_t>(m.hidden), stream);
     }
 
-    w->eh_proj = load_dense_or_exl3(
-        "mtp.eh_proj.weight",
-        {bp + "nextn.eh_proj.weight", mp + "eh_proj.weight", "language_model.mtp.eh_proj.weight",
-         ml + "eh_proj.weight", lml + "eh_proj.weight", bp + "eh_proj.weight"},
-        m.hidden, 2 * m.hidden);
+    const auto projection = mtp_projection_stem(*bundle, blk_idx);
+    SEPPIA_CHECK(projection, "nemochonk::mtp: missing eh_proj projection");
+    w->eh_proj = load_dense_or_exl3("mtp.eh_proj.weight", {*projection + ".weight"},
+                                    m.hidden, 2 * m.hidden);
 
     const auto* anorm_ti = find_canon_or(
         "mtp.blk.0.attn_norm.weight",

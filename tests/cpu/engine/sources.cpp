@@ -40,7 +40,7 @@ void write_tensor(const fs::path& path, Role role, bool reshaped, float value) {
         writer.kv_u32("nemochonk.attention.head_count_kv", 1);
         writer.kv_str("nemochonk.hybrid_layer_pattern", "M-ME*EM-");
     }
-    const auto* name = is_target ? "output_norm.weight" : "mtp.enorm.weight";
+    const auto* name = is_target ? "output_norm.weight" : "mtp.eh_proj.weight";
     if (reshaped) writer.add_f32_tensor(name, {64, 4}, payload);
     else writer.add_f32_tensor(name, {32, 8}, payload);
     writer.emit_tensors(32);

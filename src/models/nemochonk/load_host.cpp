@@ -15,6 +15,7 @@
 #include <limits>
 #include <stdexcept>
 #include <string>
+#include <utility>
 
 namespace seppia::models::nemochonk {
 namespace {
@@ -167,7 +168,91 @@ bool has_disk_space_bytes(const std::filesystem::path& dir, std::size_t need_byt
     return is_dir_writable(dir);
 }
 
+std::optional<lora::Alias> resolve_lora_alias_cb(const void* ctx, std::string_view raw_key) {
+    const auto* sched = static_cast<const Schedule*>(ctx);
+    const std::string_view stripped = lora::strip_prefixes(raw_key);
+    if (stripped.starts_with("blk.")) {
+        return lora::Alias{.target_key = std::string(stripped), .row_offset = 0};
+    }
+    const std::string with_w = std::string(stripped) + ".weight";
+    const auto mapped = map_safetensors_key(with_w, *sched);
+    if (mapped.has_value() && !mapped->is_ignored && !mapped->canonical.empty()) {
+        return lora::Alias{
+            .target_key = std::string(lora::strip_weight_suffix(mapped->canonical)),
+            .row_offset = 0,
+        };
+    }
+    return std::nullopt;
+}
+
+std::vector<lora::Linear> build_lora_linear_table(const ArchConfig& arch) {
+    std::vector<lora::Linear> out;
+    const int d = arch.base.hidden;
+    const int h = arch.base.gdn_k_heads;
+    const int qk = arch.base.gdn_head_dim;
+    const int vd = arch.gdp_v_head_dim;
+    const int r = arch.num_householder;
+    const int qh = arch.base.q_heads;
+    const int hd = arch.base.head_dim;
+    const int ih = arch.base.indexer_q_heads;
+    const int id = arch.base.indexer_head_dim;
+
+    for (int b = 0; b < arch.schedule.num_blocks(); ++b) {
+        const BlockSpec& blk = arch.schedule.blocks[static_cast<std::size_t>(b)];
+        const std::string pfx = "blk." + std::to_string(b) + ".";
+        if (blk.mixer == MixerKind::gdp) {
+            out.push_back({pfx + "attn_q", h * qk, d});
+            out.push_back({pfx + "attn_k", r * h * qk, d});
+            out.push_back({pfx + "attn_v", r * h * vd, d});
+            out.push_back({pfx + "attn_gate", h * vd, d});
+            out.push_back({pfx + "ssm_alpha", h, d});
+            out.push_back({pfx + "ssm_beta", r * h, d});
+            out.push_back({pfx + "attn_output", d, h * vd});
+        } else {
+            out.push_back({pfx + "attn_q", qh * hd, d});
+            out.push_back({pfx + "attn_k", hd, d});
+            out.push_back({pfx + "attn_v", hd, d});
+            out.push_back({pfx + "attn_output", d, qh * hd});
+            out.push_back({pfx + "indexer.attn_q_b", ih * id, d});
+            out.push_back({pfx + "indexer.attn_k", id, d});
+            out.push_back({pfx + "indexer.proj", ih, d});
+        }
+        if (blk.ffn == FfnKind::dense) {
+            out.push_back({pfx + "ffn_up", arch.dense_inter_size, d});
+            out.push_back({pfx + "ffn_down", d, arch.dense_inter_size});
+        } else if (blk.ffn == FfnKind::moe) {
+            out.push_back({pfx + "ffn_latent_down", arch.moe_latent_dim, d});
+            out.push_back({pfx + "ffn_latent_up", d, arch.moe_latent_dim});
+            out.push_back({pfx + "ffn_up_shexp", arch.moe_inter_size, d});
+            out.push_back({pfx + "ffn_down_shexp", d, arch.moe_inter_size});
+            if (arch.base.experts > 0) {
+                out.push_back({pfx + "ffn_up_exps", arch.moe_inter_size, arch.moe_latent_dim, 0,
+                               false, arch.base.experts});
+                out.push_back({pfx + "ffn_down_exps", arch.moe_latent_dim, arch.moe_inter_size, 0,
+                               false, arch.base.experts});
+            }
+        }
+    }
+    return out;
+}
+
 }  // namespace
+
+lora::Stack open_adapters(const ArchConfig& arch, lora::AdapterFiles files) {
+    lora::KeyPolicy policy{};
+    policy.ctx = &arch.schedule;
+    policy.alias = &resolve_lora_alias_cb;
+    policy.expected_arch = "nemochonk";
+    auto stack = lora::open_folded(files, build_lora_linear_table(arch), std::move(policy));
+    for (const auto& target : lora::matched_targets(stack, lora::Apply::fold)) {
+        if (target.find("ffn_up_exps") != std::string::npos ||
+            target.find(".experts.up_proj") != std::string::npos) {
+            throw std::invalid_argument(
+                "nemochonk: routed-expert up LoRA is not supported for non-gated experts");
+        }
+    }
+    return stack;
+}
 
 std::string repacked_mxfp4_cache_filename(uint64_t fingerprint) {
     return "moe_mxfp4_" + os::hex_u64(fingerprint) + ".bin";
@@ -685,11 +770,10 @@ std::optional<MtpBodyPack> mtp_body_pack(const weights::Dense& src, const gpu::F
     return std::nullopt;
 }
 
-bool bundle_has_mtp_keys(const checkpoint::Bundle& bundle, int trunk_blocks) noexcept {
-    for (const std::string_view name : bundle.names()) {
-        if (is_mtp_key(name, trunk_blocks)) return true;
-    }
-    return false;
+MtpSource::MtpSource(const checkpoint::Bundle& target,
+                     const std::optional<std::filesystem::path>& drafter_path)
+    : target_(target) {
+    if (drafter_path && !drafter_path->empty()) sidecar_.emplace(*drafter_path);
 }
 
 bool same_checkpoint_path(const std::filesystem::path& a,
@@ -706,85 +790,33 @@ bool same_checkpoint_path(const std::filesystem::path& a,
     return ca == cb;
 }
 
-MtpExpertSource inspect_mtp_mxfp4_bundle(const checkpoint::Bundle& bundle, int trunk_blocks,
-                                         const std::filesystem::path& source_path,
-                                         bool is_embedded) noexcept {
-    MtpExpertSource out{};
-    out.is_embedded = is_embedded;
-    out.path = source_path;
-    if (bundle.gguf() != nullptr) {
-        out.is_gguf = true;
-        const std::string mpfx = "blk." + std::to_string(trunk_blocks) + ".";
-        const checkpoint::TensorInfo* mu = bundle.find(mpfx + "ffn_up_exps.weight");
-        const checkpoint::TensorInfo* md = bundle.find(mpfx + "ffn_down_exps.weight");
-        if (mu != nullptr && md != nullptr && mu->storage == weights::Storage::mxfp4 &&
-            md->storage == weights::Storage::mxfp4 && mu->bytes > 0 && md->bytes > 0) {
-            out.is_tierable_mxfp4 = true;
-            out.packed_planes = {mu->bytes, md->bytes};
-            out.expert_file_bytes = checked::add(checked::align_up(mu->bytes, 256),
-                                                 checked::align_up(md->bytes, 256));
+MtpMxfp4Layout MtpSource::tierable_mxfp4(int trunk_blocks) const {
+    const auto aligned = [](std::size_t bytes) { return checked::align_up(bytes, 256); };
+    const auto& source = bundle();
+    if (source.gguf()) {
+        const std::string prefix = "blk." + std::to_string(trunk_blocks) + ".";
+        const auto* up = source.find(prefix + "ffn_up_exps.weight");
+        const auto* down = source.find(prefix + "ffn_down_exps.weight");
+        if (!up || !down || up->storage != weights::Storage::mxfp4 ||
+            down->storage != weights::Storage::mxfp4 || !up->bytes || !down->bytes) {
+            return {};
         }
-        return out;
+        return {checked::add(aligned(up->bytes), aligned(down->bytes)), {up->bytes, down->bytes}};
     }
 
-    bool has_mxfp4_scales = false;
-    bool is_exl3 = false;
+    bool has_scales = false;
     std::size_t bytes = 0;
-    for (const std::string_view nm : bundle.names()) {
-        if (nm.find("mtp_layers.") == std::string_view::npos ||
-            nm.find(".experts.") == std::string_view::npos) {
+    for (const auto& tensor : source.tensors()) {
+        const auto& name = tensor.name;
+        if (name.find("mtp_layers.") == std::string_view::npos ||
+            name.find(".experts.") == std::string_view::npos || name.ends_with(".qscale_act")) {
             continue;
         }
-        if (nm.ends_with(".qscale_act")) continue;
-        if (nm.ends_with(".trellis")) {
-            is_exl3 = true;
-            continue;
-        }
-        if (nm.ends_with(".weight_scale")) has_mxfp4_scales = true;
-        if (const checkpoint::TensorInfo* ti = bundle.find(nm); ti != nullptr) {
-            bytes += math::align_up(ti->bytes, std::size_t{256});
-        }
+        if (name.ends_with(".trellis")) return {};
+        has_scales |= name.ends_with(".weight_scale");
+        bytes = checked::add(bytes, aligned(tensor.bytes));
     }
-    if (has_mxfp4_scales && !is_exl3 && bytes > 0) {
-        out.is_tierable_mxfp4 = true;
-        out.expert_file_bytes = bytes;
-    }
-    return out;
-}
-
-MtpExpertSource resolve_mtp_mxfp4_source(
-    const checkpoint::Bundle* trunk_bundle, int trunk_blocks,
-    const std::optional<std::filesystem::path>& drafter_path,
-    std::span<const std::filesystem::path> extra_weights) noexcept {
-    if (trunk_bundle != nullptr && bundle_has_mtp_keys(*trunk_bundle, trunk_blocks)) {
-        return inspect_mtp_mxfp4_bundle(*trunk_bundle, trunk_blocks, {}, true);
-    }
-    auto inspect_path = [&](const std::filesystem::path& p) noexcept
-        -> std::optional<MtpExpertSource> {
-        if (p.empty()) return std::nullopt;
-        std::error_code ec;
-        if (!std::filesystem::exists(p, ec) || ec) return std::nullopt;
-        try {
-            const checkpoint::Bundle sidecar(p);
-            if (!bundle_has_mtp_keys(sidecar, trunk_blocks)) return std::nullopt;
-            return inspect_mtp_mxfp4_bundle(sidecar, trunk_blocks, p, false);
-        } catch (...) {
-        }
-        return std::nullopt;
-    };
-    if (drafter_path.has_value() && !drafter_path->empty()) {
-        if (auto res = inspect_path(*drafter_path); res.has_value()) {
-            return *res;
-        }
-    }
-    for (const std::filesystem::path& ew : extra_weights) {
-        if (ew.empty()) continue;
-        if (drafter_path.has_value() && same_checkpoint_path(ew, *drafter_path)) continue;
-        if (auto res = inspect_path(ew); res.has_value()) {
-            return *res;
-        }
-    }
-    return MtpExpertSource{};
+    return has_scales ? MtpMxfp4Layout{bytes, {}} : MtpMxfp4Layout{};
 }
 
 }  // namespace seppia::models::nemochonk

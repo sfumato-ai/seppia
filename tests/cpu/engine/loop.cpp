@@ -404,7 +404,8 @@ class FakeBatchRuntime final : public models::ModelRuntime {
                 break;
             }
             const int step = std::min(3, max_new_tokens - gen);
-            if (hook != nullptr && hook->before_round && !hook->before_round(pos, step)) {
+            const int capacity = std::max(step, solo_verify_capacity);
+            if (hook != nullptr && hook->before_round && !hook->before_round(pos, capacity)) {
                 st.finish = FinishReason::length;
                 break;
             }
@@ -487,6 +488,7 @@ class FakeBatchRuntime final : public models::ModelRuntime {
     bool allow_solo_logits_override = true;
     bool supports_paged_solo_spec_override = false;
     int solo_spec_calls = 0;
+    int solo_verify_capacity = 0;
     std::function<models::SpecStats(const float*, int, int, const Sampling&,
                                     std::span<const int32_t>, draft::Drafter&,
                                     const std::function<bool(std::span<const int32_t>)>&,
@@ -5407,6 +5409,50 @@ void test_plan_pool_kv_grow_batch_slots_and_solo_checkpoints() {
     }
 }
 
+void test_solo_verify_bucket_near_context_end() {
+    for (const int page_tokens : {8, 16, 32}) {
+        for (const int tail : {0, 1, 3}) {
+            const int limit = 512 - tail;
+            const int pages = (limit + page_tokens - 1) / page_tokens;
+            const models::BatchSpec spec{.branch_mode = models::BranchMode::checkpointed,
+                                         .page_tokens = page_tokens,
+                                         .min_prefix_align_tokens = page_tokens,
+                                         .max_slots = 1,
+                                         .recommended_max_slots = 1,
+                                         .max_kv_pages = pages,
+                                         .mapped_kv_pages = pages,
+                                         .checkpoint_slots = 0,
+                                         .max_neural_spec_slots = 1,
+                                         .max_spec_verify_rows = 48};
+            FakeBatchRuntime runtime(spec, limit);
+            runtime.supports_paged_solo_spec_override = true;
+            runtime.init_batch_pool({1, pages, pages, 0, 48});
+            PolicyTestDrafter drafter(8);
+            drafter.init_slots(1, 0, nullptr);
+            runtime.bind_drafter(&drafter);
+            engine::Loop loop(runtime, &drafter, nullptr, {.prefill_chunk_tokens = 128}, {});
+            for (const int width : {8, 9, 16, 32, 48}) {
+                runtime.solo_verify_capacity = width;
+                for (const int left : {2, 3, 7, 8, 9, 15, 16, 17, 31, 32, 33, 47, 48, 49}) {
+                    const std::vector<int32_t> ids(static_cast<std::size_t>(limit - left), 100 + left);
+                    const int calls = runtime.solo_spec_calls;
+                    int delivered = 0;
+                    const auto stats = loop.generate(
+                        Prompt{.ids = ids, .cache_prompt = false}, left, Sampling{.temperature = 0.0f}, {},
+                        [&](std::span<const int32_t> tokens) {
+                            delivered += static_cast<int>(tokens.size());
+                            return true;
+                        });
+                    SEPPIA_TEST_EQ(runtime.solo_spec_calls, calls + 1);
+                    SEPPIA_TEST_EQ(stats.generated_tokens, left);
+                    SEPPIA_TEST_EQ(delivered, left);
+                    loop.kv_pool().verify_invariants();
+                }
+            }
+        }
+    }
+}
+
 void test_loop_seal_elastic_vmm_no_prompt_end_ckpt_self_evict_or_park() {
     std::vector<int32_t> prompt1(9225);
     for (std::size_t i = 0; i < prompt1.size(); ++i) {
@@ -8587,6 +8633,7 @@ int main() {
         test_loop_split_classification_dedup_mod16_and_mid_ladder();
         test_worker_ready_context();
         test_loop_host_and_disk_async_bg_park_and_fast_stop();
+        test_solo_verify_bucket_near_context_end();
         test_loop_seal_elastic_vmm_no_prompt_end_ckpt_self_evict_or_park();
         test_loop_two_conversations_exceed_kv_pool_no_livelock();
         test_loop_decode_preemption_monotonic_progress_and_cancel();

@@ -208,7 +208,6 @@ struct TensorUploadPart {
 };
 
 inline constexpr std::size_t k_chunked_upload_stage_bytes = std::size_t{16} << 20;
-inline constexpr std::size_t k_nvfp4_chunk_bytes = std::size_t{32} << 20;
 
 void upload_repack_s8tc_chunked(std::span<const TensorUploadPart> parts, int total_rows, int cols,
                                 weights::DenseFormat fmt, void* dst_s8tc, cuda::Uploader& uploader,

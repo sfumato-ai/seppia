@@ -21,6 +21,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cmath>
 #include <cstring>
 #include <filesystem>
@@ -2112,17 +2113,44 @@ void test_sidecar_mtp_auto_discovery_and_off_reasons() {
         w.emit_tensors(32);
         w.write_to(p);
     };
-    auto write_nemochonk_mtp_gguf = [](const std::filesystem::path& p, std::size_t elems = 4) {
+    auto write_nemochonk_mtp_gguf = [](const std::filesystem::path& p,
+                                        std::string_view name = "mtp.eh_proj.weight") {
         test::GgufWriter w;
         w.header(1, 1);
         w.kv_str("general.architecture", "nemochonk");
-        const std::vector<float> dummy(elems, 1.0f);
-        w.add_f32_tensor("mtp.enorm.weight", {static_cast<uint64_t>(elems)}, dummy);
+        const std::array<float, 4> dummy{1, 1, 1, 1};
+        w.add_f32_tensor(name, {2, 2}, dummy);
         w.emit_tensors(32);
         w.write_to(p);
     };
 
     const gpu::Facts f4090 = make_4090_facts();
+
+    {
+        test::TempDir tmp("nemochonk_wrong_provider");
+        const auto model = tmp.child("nemochonk-Q4_K_M.gguf");
+        const auto mtp = tmp.child("mtp-Q8_0.gguf");
+        write_nemochonk_base_gguf(model);
+        const auto det = models::detect_model(model);
+        const PlanHardware hw{{test_fixtures::make_gpu_by_vram(24)}, test_fixtures::make_host()};
+        Options options{};
+        options.model_path = model;
+        options.overrides.ctx = parse_ctx_limit("1024");
+        options.max_batch_slots = 1;
+        for (const auto* decoy : {"mtp.enorm.weight", "blk.99.nextn.eh_proj.weight"}) {
+            write_nemochonk_mtp_gguf(mtp, decoy);
+            const auto automatic = plan_model_memory(options, det, hw);
+            SEPPIA_TEST_CHECK(automatic.plan.is_feasible && !automatic.has_drafter());
+            SEPPIA_TEST_EQ(automatic.footprint.drafter.storage.minimum_bytes, 0u);
+            SEPPIA_TEST_CHECK(!build_runtime_config(automatic, false).drafter_path);
+            for (const auto kind : {draft::Kind::mtp, draft::Kind::hybrid}) {
+                auto requested = options;
+                requested.drafter.weights_path = mtp;
+                requested.overrides.drafter = kind;
+                SEPPIA_TEST_THROWS((void)plan_model_memory(requested, det, hw), std::invalid_argument);
+            }
+        }
+    }
 
     {
         test::TempDir tmp("seppia_planned_sidecar");
@@ -2765,20 +2793,27 @@ void test_embedded_drafter_discovery() {
     const auto* family = models::find_family(models::ArchFamily::qwen35);
     SEPPIA_TEST_CHECK(family && family->default_config);
     models::DetectedModel detected{.family = family->id, .config = family->default_config()};
-    detected.config.has_mtp = false;
-    detected.config.num_nextn_predict_layers = 0;
+    const auto prefix = "blk." + std::to_string(detected.config.num_layers) + ".nextn.";
+    const auto corpus = tmp.child("suffix.txt");
+    test::write_text_file(corpus, "one two three four one two four\n");
     const PlanHardware hw{{test_fixtures::make_gpu_by_vram(24)}, test_fixtures::make_host()};
-    for (const bool embedded : {false, true}) {
+    for (unsigned mask = 0; mask < 16; ++mask) {
+        detected.config.has_mtp = (mask & 8u) != 0;
+        detected.config.num_nextn_predict_layers = detected.config.has_mtp ? 1 : 0;
+        const bool embedded = (mask & 3u) == 3u;
+        const auto count = static_cast<std::size_t>(std::popcount(mask & 7u));
         Options opts{};
-        opts.model_path = tmp.child(embedded ? "embedded.gguf" : "plain.gguf");
+        opts.model_path = tmp.child("model.gguf");
         opts.overrides.ctx = parse_ctx_limit("auto:8192");
         opts.max_batch_slots = 1;
         test::GgufWriter w;
-        w.header(embedded ? 2 : 1, 1);
+        w.header(count + 1, 1);
         w.kv_str("general.architecture", "qwen35");
         const std::array<float, 4> values{1, 1, 1, 1};
         w.add_f32_tensor("output_norm.weight", {4}, values);
-        if (embedded) w.add_f32_tensor("mtp.enorm.weight", {4}, values);
+        if (mask & 1u) w.add_f32_tensor(prefix + "eh_proj.weight", {2, 2}, values);
+        if (mask & 2u) w.add_f32_tensor(prefix + "enorm.weight", {4}, values);
+        if (mask & 4u) w.add_f32_tensor("mtp.enorm.weight", {4}, values);
         w.emit_tensors(32);
         w.write_to(opts.model_path);
         const auto automatic = plan_model_memory(opts, detected, hw);
@@ -2787,8 +2822,22 @@ void test_embedded_drafter_discovery() {
         const auto disabled = plan_model_memory(off, detected, hw);
         SEPPIA_TEST_CHECK(automatic.plan.is_feasible && disabled.plan.is_feasible);
         SEPPIA_TEST_EQ(automatic.has_drafter(), embedded);
-        SEPPIA_TEST_EQ(automatic.footprint.drafter.storage.minimum_bytes, embedded ? 256u : 0u);
+        SEPPIA_TEST_EQ(automatic.footprint.drafter.storage.minimum_bytes, embedded ? 256u * count : 0u);
         SEPPIA_TEST_EQ(disabled.footprint.drafter.storage.minimum_bytes, 0u);
+        for (const bool with_suffix : {false, true}) {
+            auto requested = opts;
+            if (with_suffix) requested.drafter.suffix_corpus_path = corpus;
+            requested.overrides.drafter = draft::Kind::dspark;
+            SEPPIA_TEST_THROWS((void)plan_model_memory(requested, detected, hw), std::invalid_argument);
+            requested.overrides.drafter = draft::Kind::mtp;
+            if (embedded) {
+                const auto selected = plan_model_memory(requested, detected, hw);
+                SEPPIA_TEST_EQ(selected.resolved.profile.drafter,
+                               with_suffix ? draft::Kind::hybrid : draft::Kind::mtp);
+            } else {
+                SEPPIA_TEST_THROWS((void)plan_model_memory(requested, detected, hw), std::invalid_argument);
+            }
+        }
         if (embedded) {
             SEPPIA_TEST_CHECK(automatic.footprint.graph_overhead_bytes >
                               disabled.footprint.graph_overhead_bytes);

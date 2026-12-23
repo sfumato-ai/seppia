@@ -9,6 +9,7 @@
 #include "models/common/footprint.h"
 #include "models/common/probe.h"
 #include "models/common/weight_layout.h"
+#include "models/muse_glimmer/names.h"
 #include "models/muse_glimmer/prompt.h"
 
 #include <nlohmann/json.hpp>
@@ -151,7 +152,11 @@ gpu::ModelFootprint compute_footprint(const FootprintProbeInput& in) {
         }
         return tensor.encoded(input.facts.cc_major >= 8, true);
     };
-    gpu::ModelFootprint fp = probe_standard_footprint(eff, k_muse_glimmer_schema, nullptr, select);
+    const auto adapters = [&](const checkpoint::Bundle& bundle) {
+        return open_adapters(arch, WeightNames(bundle, arch), eff.loras);
+    };
+    gpu::ModelFootprint fp =
+        probe_standard_footprint(eff, k_muse_glimmer_schema, nullptr, select, {}, adapters);
     fp.supports_nvme_experts = false;
 
     const bool has_fp8 =

@@ -245,7 +245,8 @@ bool Loop::step_solo_spec(ActiveReq& active_req) {
                                  static_cast<int>(active_req.req->forced_owned.size()) -
                                      static_cast<int>(active_req.req->committed_gen.size()));
     }
-    const int remaining_ctx_tokens = runtime_.max_ctx_tokens() - active_req.seq_tokens;
+    const int limit = runtime_.max_ctx_tokens();
+    const int remaining_ctx_tokens = limit - active_req.seq_tokens;
     if (budget_tokens > remaining_ctx_tokens) {
         active_req.hit_ctx_cap = true;
         budget_tokens = std::max(0, remaining_ctx_tokens);
@@ -265,18 +266,23 @@ bool Loop::step_solo_spec(ActiveReq& active_req) {
     hook.spec_policy = &solo_gate;
     hook.clock = [this]() { return now(); };
     hook.before_round = [&](int pos_tokens, int max_verify_tokens) -> bool {
-        const int needed_pages =
-            math::ceil_div(pos_tokens + std::max(1, max_verify_tokens), page_tokens);
+        if (pos_tokens < 0 || pos_tokens >= limit || max_verify_tokens < 1) {
+            throw std::logic_error("invalid solo verification range");
+        }
+        const int rows = std::min(max_verify_tokens, limit - pos_tokens);
+        const int needed_pages = math::ceil_div(pos_tokens + rows, page_tokens);
         if (needed_pages > current_pages) {
             const int exact_extra_pages = needed_pages - current_pages;
-            const int chunk_extra_pages = std::max(exact_extra_pages, k_solo_page_chunk);
+            const int chunk_extra_pages = std::min(math::ceil_div(limit, page_tokens) - current_pages,
+                                                   std::max(exact_extra_pages, k_solo_page_chunk));
             KvStepReserveRequest reserve_req{active_req.slot_id, chunk_extra_pages};
             std::vector<KvStepAllocation> allocs;
             if (!ensure_pages_for_step(std::span<const KvStepReserveRequest>(&reserve_req, 1),
                                        allocs)) {
                 reserve_req.extra_pages = exact_extra_pages;
                 allocs.clear();
-                if (!ensure_pages_for_step(std::span<const KvStepReserveRequest>(&reserve_req, 1),
+                if (chunk_extra_pages == exact_extra_pages ||
+                    !ensure_pages_for_step(std::span<const KvStepReserveRequest>(&reserve_req, 1),
                                            allocs)) {
                     hit_oom_ctx = true;
                     return false;

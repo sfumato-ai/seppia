@@ -1,10 +1,12 @@
 #pragma once
 
 #include "core/checkpoint.h"
+#include "core/checked.h"
 #include "core/convert.h"
 #include "core/math.h"
 #include "seppia/weights.h"
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -66,6 +68,26 @@ struct BlockNvfp4Ggml {
     uint8_t qs[32];
 };
 static_assert(sizeof(BlockNvfp4Ggml) == 36);
+
+inline constexpr std::size_t k_nvfp4_chunk_bytes = std::size_t{32} << 20;
+
+struct Nvfp4Chunk {
+    int rows;
+    std::size_t codes;
+    std::size_t scales;
+};
+
+inline Nvfp4Chunk nvfp4_chunk(int rows, int cols) {
+    if (rows <= 0 || cols <= 0 || cols % k_nvfp4_ggml_block_elems != 0) {
+        throw std::invalid_argument("invalid NVFP4 chunk dimensions");
+    }
+    const auto src = checked::mul(cols / k_nvfp4_ggml_block_elems, sizeof(BlockNvfp4Ggml));
+    const auto codes = cols / 2;
+    const auto scales = cols / k_nvfp4_subblock_elems;
+    const auto row = checked::add(src, checked::add(codes, scales));
+    const auto n = std::clamp(k_nvfp4_chunk_bytes / row, std::size_t{1}, std::size_t(rows));
+    return {checked::narrow<int>(n), checked::mul(n, codes), checked::mul(n, scales)};
+}
 
 inline constexpr std::array<float, 16> k_e2m1_values = {
     0.0f,  0.5f,  1.0f,  1.5f,  2.0f,  3.0f,  4.0f,  6.0f,

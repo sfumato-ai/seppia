@@ -1,3 +1,4 @@
+#include "models/deepseek/probe.h"
 #include "models/deepseek/load.h"
 
 #include "core/check.h"
@@ -224,28 +225,7 @@ bool try_narrow_f32_to_mxfp8_block32(const std::vector<float>& vals, int rows, i
 struct DeepSeekLoraCtx {
     const lora::Stack* stack = nullptr;
     std::unordered_set<std::string> applied;
-    std::unordered_map<std::string, std::string> alias_map;
 };
-
-std::string expert_lora_key(int layer, std::string_view proj) {
-    return "model.layers." + std::to_string(layer) + ".mlp.experts." + std::string(proj) +
-           ".weight";
-}
-
-std::optional<lora::Alias> resolve_deepseek_lora_alias(const void* ctx, std::string_view raw_key) {
-    const auto* lc = static_cast<const DeepSeekLoraCtx*>(ctx);
-    if (lc == nullptr) return std::nullopt;
-    const std::string_view stripped = lora::strip_prefixes(raw_key);
-    const std::string with_w =
-        stripped.ends_with(".weight") ? std::string(stripped) : (std::string(stripped) + ".weight");
-    if (auto it = lc->alias_map.find(with_w); it != lc->alias_map.end()) {
-        return lora::Alias{it->second, 0, false};
-    }
-    if (auto it = lc->alias_map.find(std::string(stripped)); it != lc->alias_map.end()) {
-        return lora::Alias{it->second, 0, false};
-    }
-    return std::nullopt;
-}
 
 void fold_deepseek_lora_bf16(DeepSeekLoraCtx& lora_ctx, std::string_view key, void* wbf_ptr,
                              int rows, int cols, Stream stream) {
@@ -706,103 +686,13 @@ std::unique_ptr<LoadedWeights> load_weights(const RuntimeConfig& cfg, const Sche
     const int v = out->cfg.vocab_size;
     Nvfp4Stage nv_stage{};
     const int n_layers = out->cfg.num_layers;
-    std::vector<LayerTensorMap> layer_maps(static_cast<std::size_t>(n_layers));
-    for (int l = 0; l < n_layers; ++l) {
-        layer_maps[static_cast<std::size_t>(l)] = resolve_layer_tensors(
-            bundle, l, sched.is_kv_source(l), sched.is_index_source(l), sched.is_engram_layer(l));
-    }
+    const auto layer_maps = resolve_layers(bundle, out->cfg, sched);
 
     DeepSeekLoraCtx lora_ctx{};
     std::unique_ptr<lora::Stack> lora_stack;
     if (!cfg.loras.empty()) {
-        std::vector<lora::File> lfiles;
-        lfiles.reserve(cfg.loras.size());
-        for (const auto& [p, s] : cfg.loras) {
-            lfiles.push_back(lora::File{p, s, lora::Apply::fold});
-        }
-        std::vector<lora::Linear> linears;
-        auto add_linear = [&](const std::string& key, int rows, int cols,
-                              std::initializer_list<std::string> aliases = {}) {
-            if (key.empty() || rows <= 0 || cols <= 0) return;
-            linears.push_back(lora::Linear{key, rows, cols});
-            lora_ctx.alias_map[key] = key;
-            lora_ctx.alias_map[std::string(lora::strip_prefixes(key))] = key;
-            for (const std::string& a : aliases) {
-                if (!a.empty()) lora_ctx.alias_map[a] = key;
-            }
-        };
-        add_linear(gm.embed.weight, v, d, {"token_embd.weight", "embed_tokens.weight"});
-        if (!gm.lm_head.weight.empty() && gm.lm_head.weight != gm.embed.weight) {
-            add_linear(gm.lm_head.weight, v, d, {"output.weight", "lm_head.weight"});
-        }
-        const int hc = out->cfg.hc_count;
-        const int hc_rows = 2 * hc + hc * hc;
-        for (int l = 0; l < n_layers; ++l) {
-            const LayerTensorMap& tm = layer_maps[static_cast<std::size_t>(l)];
-            const std::string gp = "blk." + std::to_string(l) + ".";
-            const std::string hp = "layers." + std::to_string(l) + ".";
-            add_linear(tm.hc_attn_fn.weight, hc_rows, hc * d);
-            add_linear(tm.hc_ffn_fn.weight, hc_rows, hc * d);
-            add_linear(tm.wq_a.weight, out->cfg.q_lora_rank, d,
-                       {gp + "attn_q_a.weight", hp + "self_attn.q_a_proj.weight"});
-            add_linear(tm.wq_b.weight, out->cfg.q_heads * out->cfg.head_dim, out->cfg.q_lora_rank,
-                       {gp + "attn_q_b.weight", hp + "self_attn.q_b_proj.weight"});
-            add_linear(tm.wkv_a.weight, out->cfg.head_dim, d,
-                       {gp + "attn_kv_a_mqa.weight", hp + "self_attn.kv_a_proj_with_mqa.weight"});
-            add_linear(tm.wo_a.weight, out->cfg.o_groups * out->cfg.o_lora_rank,
-                       (out->cfg.q_heads * out->cfg.head_dim) / out->cfg.o_groups);
-            add_linear(tm.wo_b.weight, d, out->cfg.o_groups * out->cfg.o_lora_rank,
-                       {gp + "attn_output.weight", hp + "self_attn.o_proj.weight"});
-            if (sched.is_kv_source(l)) {
-                add_linear(tm.compress_kv.weight, out->cfg.head_dim, d);
-                if (!tm.compress_kv.weight.empty()) {
-                    add_linear(tm.compress_gate.weight, out->cfg.head_dim, d);
-                }
-                add_linear(tm.indexer_wk.weight, out->cfg.indexer_head_dim, out->cfg.head_dim);
-            }
-            if (sched.is_kv_source(l) || sched.is_index_source(l)) {
-                add_linear(tm.indexer_wq.weight,
-                           out->cfg.indexer_q_heads * out->cfg.indexer_head_dim,
-                           out->cfg.q_lora_rank);
-                add_linear(tm.indexer_w_proj.weight, out->cfg.indexer_q_heads, d);
-            }
-            add_linear(tm.router_w.weight, out->cfg.experts, d,
-                       {gp + "ffn_gate_inp.weight", hp + "mlp.gate.weight"});
-            add_linear(tm.shared_gate.weight, out->cfg.shared_inter_size, d,
-                       {gp + "ffn_gate_shexp.weight", hp + "mlp.shared_experts.gate_proj.weight"});
-            add_linear(tm.shared_up.weight, out->cfg.shared_inter_size, d,
-                       {gp + "ffn_up_shexp.weight", hp + "mlp.shared_experts.up_proj.weight"});
-            add_linear(tm.shared_down.weight, d, out->cfg.shared_inter_size,
-                       {gp + "ffn_down_shexp.weight", hp + "mlp.shared_experts.down_proj.weight"});
-            if (sched.is_engram_layer(l)) {
-                add_linear(tm.engram_wkv.weight, (hc + 1) * d, out->cfg.ple_embed_dim);
-            }
-            if (out->cfg.experts > 0) {
-                const std::string k1 = expert_lora_key(l, "gate_proj");
-                const std::string k3 = expert_lora_key(l, "up_proj");
-                const std::string k2 = expert_lora_key(l, "down_proj");
-                linears.push_back(lora::Linear{k1, out->cfg.inter_size, d, 0, false,
-                                               out->cfg.experts});
-                linears.push_back(lora::Linear{k3, out->cfg.inter_size, d, 0, false,
-                                               out->cfg.experts});
-                linears.push_back(lora::Linear{k2, d, out->cfg.inter_size, 0, false,
-                                               out->cfg.experts});
-                lora_ctx.alias_map[gp + "ffn_gate_exps.weight"] = k1;
-                lora_ctx.alias_map[gp + "ffn_up_exps.weight"] = k3;
-                lora_ctx.alias_map[gp + "ffn_down_exps.weight"] = k2;
-                lora_ctx.alias_map[hp + "mlp.experts.w1.weight"] = k1;
-                lora_ctx.alias_map[hp + "mlp.experts.w3.weight"] = k3;
-                lora_ctx.alias_map[hp + "mlp.experts.w2.weight"] = k2;
-                lora_ctx.alias_map[hp + "mlp.experts.gate_proj.weight"] = k1;
-                lora_ctx.alias_map[hp + "mlp.experts.up_proj.weight"] = k3;
-                lora_ctx.alias_map[hp + "mlp.experts.down_proj.weight"] = k2;
-            }
-        }
-        lora::KeyPolicy policy{};
-        policy.ctx = &lora_ctx;
-        policy.alias = &resolve_deepseek_lora_alias;
-        policy.expected_arch = "deepseek_v41";
-        lora_stack = std::make_unique<lora::Stack>(lora::open(lfiles, linears, policy));
+        lora_stack = std::make_unique<lora::Stack>(
+            open_adapters(gm, layer_maps, out->cfg, sched, cfg.loras));
         lora_ctx.stack = lora_stack.get();
         out->active_lora_hash = lora::hash_files(14695981039346656037ULL, cfg.loras);
     }
@@ -1004,8 +894,7 @@ std::unique_ptr<LoadedWeights> load_weights(const RuntimeConfig& cfg, const Sche
         }
     }
 
-    out->has_dspark_weights = bundle.find("mtp.main_proj.weight") != nullptr &&
-                              bundle.find("mtp.0.hc_attn.fn.weight") != nullptr;
+    out->has_dspark_weights = native_drafter(bundle, cfg.model) == draft::Kind::dspark;
 
     nv_stage.drain();
     cuda::sync_setup(stream);

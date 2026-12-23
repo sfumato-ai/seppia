@@ -943,74 +943,6 @@ std::shared_ptr<RepackedMxfp4Owner> open_or_build_repacked_mxfp4_mmap(
     return owner;
 }
 
-std::optional<lora::Alias> resolve_lora_alias_cb(const void* ctx, std::string_view raw_key) {
-    const auto* sched = static_cast<const Schedule*>(ctx);
-    const std::string_view stripped = lora::strip_prefixes(raw_key);
-    if (stripped.starts_with("blk.")) {
-        return lora::Alias{.target_key = std::string(stripped), .row_offset = 0};
-    }
-    const std::string with_w = std::string(stripped) + ".weight";
-    const auto mapped = map_safetensors_key(with_w, *sched);
-    if (mapped.has_value() && !mapped->is_ignored && !mapped->canonical.empty()) {
-        return lora::Alias{
-            .target_key = std::string(lora::strip_weight_suffix(mapped->canonical)),
-            .row_offset = 0,
-        };
-    }
-    return std::nullopt;
-}
-
-std::vector<lora::Linear> build_lora_linear_table(const ArchConfig& arch) {
-    std::vector<lora::Linear> out;
-    const int d = arch.base.hidden;
-    const int h = arch.base.gdn_k_heads;
-    const int qk = arch.base.gdn_head_dim;
-    const int vd = arch.gdp_v_head_dim;
-    const int r = arch.num_householder;
-    const int qh = arch.base.q_heads;
-    const int hd = arch.base.head_dim;
-    const int ih = arch.base.indexer_q_heads;
-    const int id = arch.base.indexer_head_dim;
-
-    for (int b = 0; b < arch.schedule.num_blocks(); ++b) {
-        const BlockSpec& blk = arch.schedule.blocks[static_cast<std::size_t>(b)];
-        const std::string pfx = "blk." + std::to_string(b) + ".";
-        if (blk.mixer == MixerKind::gdp) {
-            out.push_back({pfx + "attn_q", h * qk, d});
-            out.push_back({pfx + "attn_k", r * h * qk, d});
-            out.push_back({pfx + "attn_v", r * h * vd, d});
-            out.push_back({pfx + "attn_gate", h * vd, d});
-            out.push_back({pfx + "ssm_alpha", h, d});
-            out.push_back({pfx + "ssm_beta", r * h, d});
-            out.push_back({pfx + "attn_output", d, h * vd});
-        } else {
-            out.push_back({pfx + "attn_q", qh * hd, d});
-            out.push_back({pfx + "attn_k", hd, d});
-            out.push_back({pfx + "attn_v", hd, d});
-            out.push_back({pfx + "attn_output", d, qh * hd});
-            out.push_back({pfx + "indexer.attn_q_b", ih * id, d});
-            out.push_back({pfx + "indexer.attn_k", id, d});
-            out.push_back({pfx + "indexer.proj", ih, d});
-        }
-        if (blk.ffn == FfnKind::dense) {
-            out.push_back({pfx + "ffn_up", arch.dense_inter_size, d});
-            out.push_back({pfx + "ffn_down", d, arch.dense_inter_size});
-        } else if (blk.ffn == FfnKind::moe) {
-            out.push_back({pfx + "ffn_latent_down", arch.moe_latent_dim, d});
-            out.push_back({pfx + "ffn_latent_up", d, arch.moe_latent_dim});
-            out.push_back({pfx + "ffn_up_shexp", arch.moe_inter_size, d});
-            out.push_back({pfx + "ffn_down_shexp", d, arch.moe_inter_size});
-            if (arch.base.experts > 0) {
-                out.push_back({pfx + "ffn_up_exps", arch.moe_inter_size, arch.moe_latent_dim, 0,
-                               false, arch.base.experts});
-                out.push_back({pfx + "ffn_down_exps", arch.moe_latent_dim, arch.moe_inter_size, 0,
-                               false, arch.base.experts});
-            }
-        }
-    }
-    return out;
-}
-
 }  // namespace
 
 bool can_stack_same_storage(const weights::Dense& a, const weights::Dense& b) noexcept {
@@ -1376,33 +1308,9 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
         ctx.st_map = build_safetensors_key_map(all_names, arch.schedule);
     }
 
-    for (std::string_view nm : bundle.names()) {
-        if (is_mtp_key(nm, arch.schedule.num_blocks())) {
-            w->has_embedded_mtp = true;
-            break;
-        }
-    }
+    w->has_embedded_mtp = mtp_projection_stem(bundle, arch.schedule.num_blocks()).has_value();
 
-    if (!cfg.loras.empty()) {
-        std::vector<lora::File> lfiles;
-        lfiles.reserve(cfg.loras.size());
-        for (const auto& [p, sc] : cfg.loras) {
-            lfiles.push_back(lora::File{.path = p, .strength = sc, .apply = lora::Apply::fold});
-        }
-        const auto linears = build_lora_linear_table(arch);
-        lora::KeyPolicy kp{};
-        kp.ctx = &arch.schedule;
-        kp.alias = &resolve_lora_alias_cb;
-        kp.expected_arch = "nemochonk";
-        ctx.lora_stack = lora::open(lfiles, linears, kp);
-        for (const std::string& tgt : lora::matched_targets(*ctx.lora_stack, lora::Apply::fold)) {
-            if (tgt.find("ffn_up_exps") != std::string::npos ||
-                tgt.find(".experts.up_proj") != std::string::npos) {
-                throw std::invalid_argument(
-                    "nemochonk: routed-expert up LoRA is not supported for non-gated experts");
-            }
-        }
-    }
+    if (!cfg.loras.empty()) ctx.lora_stack = open_adapters(arch, cfg.loras);
 
     const std::size_t reserve_bytes = cuda::choose_default_reserve_bytes(
         cfg.facts.vram_bytes > 0 ? cfg.facts.vram_bytes : (std::size_t{24} << 30));
@@ -2298,9 +2206,8 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
     std::filesystem::path mtp_spill_source_path;
     if (use_hybrid_spill && !spill_descs.empty() && spill_plan.mtp_vram_slots > 0 &&
         spill_plan.mtp_vram_slots < m.experts && arch.mtp.is_moe) {
-        const MtpExpertSource mtp_src =
-            resolve_mtp_mxfp4_source(&bundle, n_blocks, cfg.drafter_path, cfg.extra_weights);
-        if (mtp_src.is_tierable_mxfp4) {
+        const MtpSource mtp_source(bundle, cfg.drafter_path);
+        if (mtp_source.tierable_mxfp4_bytes(n_blocks) > 0) {
             const bool mtp_w2_col =
                 (arch.moe_latent_dim % 128) == 0 && (arch.moe_inter_size % 32) == 0;
             auto push_mtp_spill_desc = [&](std::shared_ptr<std::vector<std::byte>> h1,
@@ -2337,15 +2244,10 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
                 };
                 mtp_spill_idx = static_cast<int>(spill_descs.size());
                 spill_descs.push_back(desc);
-                if (!mtp_src.is_embedded) mtp_spill_source_path = mtp_src.path;
+                if (!mtp_source.embedded()) mtp_spill_source_path = mtp_source.bundle().path();
             };
-            std::unique_ptr<checkpoint::Bundle> sidecar_mtp_bundle;
-            const checkpoint::Bundle* mtp_bundle = &bundle;
-            if (!mtp_src.is_embedded) {
-                sidecar_mtp_bundle = std::make_unique<checkpoint::Bundle>(mtp_src.path);
-                mtp_bundle = sidecar_mtp_bundle.get();
-            }
-            if (mtp_src.is_gguf) {
+            const auto* mtp_bundle = &mtp_source.bundle();
+            if (mtp_bundle->gguf()) {
                 const std::string mpfx = "blk." + std::to_string(n_blocks) + ".";
                 const checkpoint::TensorInfo* mu = mtp_bundle->find(mpfx + "ffn_up_exps.weight");
                 const checkpoint::TensorInfo* md = mtp_bundle->find(mpfx + "ffn_down_exps.weight");
@@ -2367,7 +2269,7 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
             } else {
                 std::unordered_map<std::string, std::string> sidecar_st_map;
                 const std::unordered_map<std::string, std::string>* mtp_st_map = &ctx.st_map;
-                if (!mtp_src.is_embedded) {
+                if (!mtp_source.embedded()) {
                     std::vector<std::string_view> sidecar_names;
                     for (std::string_view nm : mtp_bundle->names()) sidecar_names.push_back(nm);
                     sidecar_st_map = build_safetensors_key_map(sidecar_names, arch.schedule);

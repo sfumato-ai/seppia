@@ -289,23 +289,29 @@ gpu::ModelFootprint probe_nemochonk_footprint(const FootprintProbeInput& in) {
         probe_in.profile.drafter = draft::Kind::none;
     }
     checkpoint::Bundle bundle;
-    gpu::ModelFootprint fp = probe_standard_footprint(probe_in, schema, &bundle, select);
+    const auto adapters = [&](const checkpoint::Bundle&) {
+        return open_adapters(arch, probe_in.loras);
+    };
+    gpu::ModelFootprint fp =
+        probe_standard_footprint(probe_in, schema, &bundle, select, {}, adapters);
     if (fp.embed_bytes) fp.embed_host_payload_bytes = host_embed;
     const bool has_bundle = !in.model_path.empty() && bundle.size() > 0;
     const bool bundle_is_safetensors = has_bundle && bundle.gguf() == nullptr;
     fp.supports_nvme_experts = false;
 
     bool has_mtp = false;
-    std::optional<checkpoint::Bundle> sidecar;
+    std::optional<MtpSource> mtp;
     if (wants_mtp_weights) {
-        if (in.drafter_path && !in.drafter_path->empty()) sidecar.emplace(*in.drafter_path);
-        if (sidecar || has_bundle) {
-            const auto& source = sidecar ? *sidecar : bundle;
+        mtp.emplace(bundle, in.drafter_path);
+        if (!mtp->embedded() || has_bundle) {
+            const auto& source = mtp->bundle();
             const auto bytes = mtp_weight_bytes(source, arch.schedule.num_blocks(), in);
             fp.drafter.storage = gpu::WorkingSet{bytes};
-            has_mtp = bytes > 0;
+            has_mtp = mtp_projection_stem(source, arch.schedule.num_blocks()).has_value();
+            if (has_mtp) fp.drafter.native = draft::Kind::mtp;
+        } else if (in.model_path.empty()) {
+            has_mtp = arch.mtp.enabled;
         }
-        has_mtp |= arch.mtp.enabled;
     }
 
     const kv::Format default_kv = has_fp8 ? kv::Format::fp8 : kv::Format::int8;
@@ -425,21 +431,19 @@ gpu::ModelFootprint probe_nemochonk_footprint(const FootprintProbeInput& in) {
             }
         }
 
-        const MtpExpertSource mtp_src =
+        const MtpMxfp4Layout mtp_mxfp4 =
             (has_mtp && arch.mtp.is_moe && !fp.moe_layers.empty() && fp.supports_cpu_miss_compute)
-                ? inspect_mtp_mxfp4_bundle(sidecar ? *sidecar : bundle, arch.schedule.num_blocks(),
-                                            in.drafter_path.value_or(std::filesystem::path{}),
-                                            !sidecar)
-                : MtpExpertSource{};
-        if (mtp_src.is_tierable_mxfp4 && mtp_src.expert_file_bytes > 0) {
-            const std::size_t mtp_exp_bytes = mtp_src.expert_file_bytes;
+                ? mtp->tierable_mxfp4(arch.schedule.num_blocks())
+                : MtpMxfp4Layout{};
+        if (mtp_mxfp4.expert_file_bytes > 0) {
+            const std::size_t mtp_exp_bytes = mtp_mxfp4.expert_file_bytes;
             const auto mtp_stride = [&](std::size_t bytes) {
                 if (!bytes) return stride;
                 if (bytes % cfg.experts) throw std::invalid_argument("incomplete MTP expert plane");
                 return bytes / cfg.experts;
             };
-            const auto w1 = mtp_stride(mtp_src.packed_planes[0]);
-            const auto w2 = mtp_stride(mtp_src.packed_planes[1]);
+            const auto w1 = mtp_stride(mtp_mxfp4.packed_planes[0]);
+            const auto w2 = mtp_stride(mtp_mxfp4.packed_planes[1]);
             fp.drafter.storage = gpu::WorkingSet{
                 vram::sat_sub(fp.drafter.storage.minimum_bytes, mtp_exp_bytes)};
             fp.moe_layers.push_back(gpu::LayerExpertFootprint{
@@ -822,23 +826,41 @@ ArchConfig load_arch_config(const std::filesystem::path& model_path) {
                              resolved.string());
 }
 
+std::optional<std::string> mtp_projection_stem(const checkpoint::Bundle& bundle, int trunk_blocks) {
+    if (bundle.contains("mtp_linear.weight")) return "mtp_linear";
+    // Discovery has no target yet. Selection must match the target's actual next block.
+    const auto block_projection = [&](std::string_view suffix) -> std::optional<std::string> {
+        if (trunk_blocks >= 0) {
+            auto stem = gguf_block_key(trunk_blocks, suffix);
+            if (bundle.contains(stem + ".weight")) return stem;
+        } else {
+            for (const auto& tensor : bundle.tensors()) {
+                if (!tensor.name.ends_with(".eh_proj.weight")) continue;
+                const int index = parse_layer_index_with_prefix(tensor.name, "blk.");
+                if (index < 0) continue;
+                auto stem = gguf_block_key(index, suffix);
+                if (tensor.name == stem + ".weight") return stem;
+            }
+        }
+        return std::nullopt;
+    };
+    if (auto stem = block_projection("nextn.eh_proj")) return stem;
+    for (const auto* stem : {"mtp.eh_proj", "language_model.mtp.eh_proj", "mtp.layers.0.eh_proj",
+                             "language_model.mtp.layers.0.eh_proj"}) {
+        if (bundle.contains(std::string(stem) + ".weight")) return stem;
+    }
+    if (auto stem = block_projection("eh_proj")) return stem;
+    if (model::has_exl3_module(bundle, "mtp_linear")) return "mtp_linear";
+    return std::nullopt;
+}
+
 bool is_nemochonk_mtp_checkpoint(const std::filesystem::path& path) {
     if (path.empty() || !std::filesystem::exists(path)) return false;
     try {
-        checkpoint::Bundle bundle(path);
-        for (std::string_view nm : bundle.names()) {
-            if (nm.starts_with("mtp.") || nm.starts_with("mtp_") ||
-                nm.starts_with("language_model.mtp.") || nm.starts_with("model.mtp.") ||
-                nm.find(".nextn.") != std::string_view::npos ||
-                nm.find("eh_proj") != std::string_view::npos ||
-                nm.find("enorm") != std::string_view::npos) {
-                return true;
-            }
-        }
+        return mtp_projection_stem(checkpoint::Bundle(path), -1).has_value();
     } catch (...) {
         return false;
     }
-    return false;
 }
 
 namespace {
@@ -881,6 +903,7 @@ const Family& family() noexcept {
                 .has_runtime = true,
                 .default_drafter = draft::Kind::mtp,
                 .default_drafter_requires_mtp = true,
+                .supports_native_hybrid = true,
                 .supports_peer_vram_experts = false,
                 .supports_ablation = false,
                 .supports_vision_resident = true,

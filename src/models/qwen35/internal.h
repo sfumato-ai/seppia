@@ -311,10 +311,6 @@ inline kernels::gdn::Shape make_gdn_shape(const ModelConfig& model, std::size_t 
     return shape;
 }
 
-inline int effective_full_interval(const ModelConfig& m) noexcept {
-    return m.full_attn_interval > 0 ? m.full_attn_interval : k_full_interval;
-}
-
 struct State {
     kv::Format kv_fmt = kv::Format::int8;
     int max_ctx = 0;

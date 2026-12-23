@@ -2,6 +2,7 @@
 
 #include "core/cuda_check.h"
 #include "core/stream.h"
+#include "edit/edit.h"
 #include "engine/live.h"
 #include "engine/options.h"
 #include "models/common/model.h"
@@ -47,7 +48,7 @@ LogitsSession::LogitsSession(const Options& options, bool enable_multi_shape) {
 #endif
 
     models::RuntimeConfig cfg = make_runtime_config(selection, false, enable_multi_shape);
-    edit::Plan edit_plan = edit::load(selection.resolved.options.edit, nullptr, cfg.model);
+    edit::Plan edit_plan = edit::upload(selection.edit, nullptr, cfg.model);
     runtime_ = models::open_model(cfg, std::move(edit_plan));
 
     const models::BatchSpec spec = runtime_->batch_spec();

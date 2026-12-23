@@ -5,6 +5,7 @@
 #include "models/common/footprint.h"
 #include "models/common/probe.h"
 #include "models/inkling2/arch.h"
+#include "models/inkling2/load_host.h"
 #include "models/inkling2/names.h"
 #include "models/inkling2/prompt.h"
 
@@ -180,33 +181,31 @@ constexpr std::array<std::string_view, 1> k_inkling2_head_stems = {"model.llm.un
 constexpr std::array<std::string_view, 1> k_inkling2_drafter_prefixes = {"dspark."};
 constexpr std::array<std::string_view, 1> k_inkling2_layer_prefixes = {"model.llm.layers."};
 
+draft::Kind sidecar_drafter(const checkpoint::Bundle& bundle) {
+    const auto* gate = bundle.find("layers.0.mlp.gate_proj.weight");
+    if (!gate || gate->shape.size() != 2 || !bundle.contains("fuse_weight")) return draft::Kind::none;
+    const auto cols = gate->shape[gate->source_container == weights::Container::gguf ? 0 : 1];
+    return cols == k_hidden ? draft::Kind::dspark : draft::Kind::none;
+}
+
 constexpr TensorNamingSchema k_inkling2_schema{
     .embed_stems = k_inkling2_embed_stems,
     .head_stems = k_inkling2_head_stems,
     .drafter_prefixes = k_inkling2_drafter_prefixes,
     .layer_prefixes = k_inkling2_layer_prefixes,
+    .sidecar_drafter = sidecar_drafter,
 };
-
-bool is_dspark_checkpoint(const std::filesystem::path& path) {
-    if (path.empty()) return false;
-    std::error_code ec;
-    if (!std::filesystem::exists(path, ec) || ec) return false;
-    try {
-        const checkpoint::Bundle bundle(path);
-        const checkpoint::TensorInfo* gate0 = bundle.find("layers.0.mlp.gate_proj.weight");
-        if (gate0 == nullptr || bundle.find("fuse_weight") == nullptr) return false;
-        if (gate0->shape.size() != 2) return false;
-        const int64_t cols =
-            (gate0->source_container == weights::Container::gguf) ? gate0->shape[0] : gate0->shape[1];
-        return cols == k_hidden;
-    } catch (...) {
-        return false;
-    }
-}
 
 draft::Kind drafter_for_path(const std::filesystem::path& path) {
     if (dflash2::is_dflash2_checkpoint(path)) return draft::Kind::dflash2;
-    return is_dspark_checkpoint(path) ? draft::Kind::dspark : draft::Kind::none;
+    if (path.empty()) return draft::Kind::none;
+    std::error_code ec;
+    if (!std::filesystem::exists(path, ec) || ec) return draft::Kind::none;
+    try {
+        return sidecar_drafter(checkpoint::Bundle(path));
+    } catch (...) {
+        return draft::Kind::none;
+    }
 }
 
 gpu::ModelFootprint probe_inkling2_footprint(const FootprintProbeInput& in) {
@@ -232,7 +231,12 @@ gpu::ModelFootprint probe_inkling2_footprint(const FootprintProbeInput& in) {
         }
         return tensor.row_quant(fmt);
     };
-    gpu::ModelFootprint fp = probe_standard_footprint(eff, k_inkling2_schema, nullptr, select);
+    const auto adapters = [&](const checkpoint::Bundle& bundle) {
+        const auto& embed = require_tensor(bundle, model::TensorRole::embed);
+        return open_adapters(bundle, embedding_shape(embed).rows, eff.loras);
+    };
+    gpu::ModelFootprint fp =
+        probe_standard_footprint(eff, k_inkling2_schema, nullptr, select, {}, adapters);
     fp.supports_nvme_experts = false;
     fp.default_kv_format = kv::Format::k8v4;
     for (std::size_t i = 0; i < kv::k_format_count; ++i) {
@@ -310,6 +314,7 @@ const Family& family() noexcept {
                 .has_runtime = true,
                 .default_drafter = draft::Kind::dspark,
                 .default_drafter_requires_mtp = true,
+                .supports_native_hybrid = true,
                 .supports_peer_vram_experts = false,
                 .supports_ablation = true,
                 .supports_vision_resident = true,

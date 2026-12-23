@@ -10,6 +10,9 @@
 #include "models/common/vision/probe.h"
 #include "models/deepseek/probe.h"
 #include "models/inkling2/arch.h"
+#include "models/nemochonk/probe.h"
+#include "models/qwen35/probe.h"
+#include "models/qwen4/probe.h"
 #include "plan_fixtures.h"
 #include "gpu/layout.h"
 #include "test_support.h"
@@ -267,12 +270,60 @@ void test_nemochonk_mtp_sidecar_discovery() {
     const fs::path mtp_f16 = dir / "nemochonk-mtp-F16.gguf";
     const fs::path mtp_bf16 = dir / "nemochonk-mtp-BF16.gguf";
     write_nc(model, "token_embd.weight");
-    write_nc(mtp_f16, "mtp.fc.weight");
-    write_nc(mtp_bf16, "mtp.fc.weight");
+    for (const auto* decoy : {"mtp.fc.weight", "mtp.enorm.weight", "mtp_linear.suh",
+                             "unrelated.eh_proj.weight", "blk.a.nextn.eh_proj.weight",
+                             "blk.7.nextn.bad.eh_proj.weight"}) {
+        write_nc(mtp_f16, decoy);
+        SEPPIA_TEST_CHECK(!models::nemochonk::is_nemochonk_mtp_checkpoint(mtp_f16));
+    }
+    write_nc(mtp_f16, "mtp.eh_proj.weight");
+    write_nc(mtp_bf16, "blk.2.nextn.eh_proj.weight");
 
     const auto found = models::discover_sidecar_drafter(models::ArchFamily::nemochonk, model);
     SEPPIA_TEST_CHECK(found.has_value());
     SEPPIA_TEST_EQ(*found, mtp_bf16);
+}
+
+void check_deepseek_sidecar(const fs::path& model, const models::DetectedModel& detected) {
+    test::TempDir tmp("deepseek_external_draft");
+    const auto path = tmp.child("external.safetensors");
+    const auto corpus = tmp.child("suffix.txt");
+    test::write_text_file(corpus, "one two three four one two four\n");
+    const std::array<float, 4> values{1, 2, 3, 4};
+    for (unsigned mask = 0; mask < 4; ++mask) {
+        std::vector<safetensors::WriteTensor> tensors;
+        const auto add = [&](std::string_view name) {
+            tensors.push_back({std::string(name), weights::Storage::f32, {2, 2},
+                               std::as_bytes(std::span(values))});
+        };
+        add("mtp.unrelated.weight");
+        if (mask & 1u) add("mtp.main_proj.weight");
+        if (mask & 2u) add("mtp.0.hc_attn.fn.weight");
+        safetensors::write_file(path, tensors);
+        Options opts{};
+        opts.model_path = model;
+        opts.overrides.vision_mode = gpu::VisionMode::off;
+        opts.overrides.ctx = gpu::CtxLimit{gpu::CtxMode::fixed, 1024};
+        opts.overrides.drafter = draft::Kind::dspark;
+        opts.drafter.weights_path = path;
+        for (const bool declared : {false, true}) {
+            auto target = detected;
+            target.config.has_mtp = declared;
+            const auto select = [&] { return plan_model_memory(opts, target, make_hw_24g()); };
+            if (mask == 3u) {
+                const auto plan = select();
+                SEPPIA_TEST_CHECK(plan.plan.is_feasible && plan.has_drafter());
+                SEPPIA_TEST_EQ(plan.resolved.profile.drafter, draft::Kind::dspark);
+                SEPPIA_TEST_EQ(build_runtime_config(plan, false).drafter_path.value(), path);
+                SEPPIA_TEST_EQ(validate_runtime_drafter(plan, false, true).kind, draft::Kind::dspark);
+            } else {
+                SEPPIA_TEST_THROWS((void)select(), std::invalid_argument);
+            }
+            opts.drafter.suffix_corpus_path = corpus;
+            SEPPIA_TEST_THROWS((void)select(), std::invalid_argument);
+            opts.drafter.suffix_corpus_path.reset();
+        }
+    }
 }
 
 void test_deepseek_probe_gguf_vision_ple_override_and_embed_host_ssot() {
@@ -332,6 +383,7 @@ void test_deepseek_probe_gguf_vision_ple_override_and_embed_host_ssot() {
     SEPPIA_TEST_EQ(sched.vision.intermediate_size, 3072);
     SEPPIA_TEST_EQ(sched.vision.patch_size, 16);
     SEPPIA_TEST_EQ(sched.vision.merge_size, 2);
+    check_deepseek_sidecar(gguf_path, det);
 
     models::FootprintProbeInput in{};
     in.model_path = gguf_path;
@@ -398,10 +450,78 @@ void test_deepseek_probe_gguf_vision_ple_override_and_embed_host_ssot() {
     SEPPIA_TEST_EQ(pack_sched.vision.hidden_size, 512);
 }
 
+void test_native_source_requirements() {
+    using draft::Kind;
+    test::TempDir tmp("native_sources");
+    const std::array<float, 4> weights{1, 2, 3, 4};
+    const auto check = [&](auto identify, Kind expected, bool gguf,
+                           const std::vector<std::string>& required) {
+        const auto path = tmp.child(gguf ? "draft.gguf" : "draft.safetensors");
+        const auto complete = (1u << required.size()) - 1;
+        for (unsigned mask = 0; mask <= complete; ++mask) {
+            std::vector<std::string> names{"mtp.unrelated.weight"};
+            for (std::size_t i = 0; i < required.size(); ++i) {
+                if (mask & (1u << i)) names.push_back(required[i]);
+            }
+            if (gguf) {
+                test::GgufWriter writer;
+                writer.header(names.size(), 0);
+                for (const auto& name : names) writer.add_f32_tensor(name, {2, 2}, weights);
+                writer.emit_tensors(32);
+                writer.write_to(path);
+            } else {
+                std::vector<safetensors::WriteTensor> tensors;
+                for (const auto& name : names) {
+                    tensors.push_back({name, seppia::weights::Storage::f32, {2, 2},
+                                       std::as_bytes(std::span(weights))});
+                }
+                safetensors::write_file(path, tensors);
+            }
+            const checkpoint::Bundle source(path);
+            for (const bool declared : {false, true}) {
+                ModelConfig config{};
+                config.num_layers = 7;
+                config.has_mtp = declared;
+                const bool present = mask == complete && (declared || expected != Kind::dspark);
+                SEPPIA_TEST_EQ(identify(source, config), present ? expected : Kind::none);
+                if (gguf && expected == Kind::mtp) {
+                    config.num_layers = 6;
+                    SEPPIA_TEST_EQ(identify(source, config), Kind::none);
+                }
+            }
+        }
+    };
+    check(models::qwen35::native_drafter, Kind::mtp, true,
+          {"blk.7.nextn.eh_proj.weight", "blk.7.nextn.enorm.weight"});
+    check(models::qwen35::native_drafter, Kind::mtp, false,
+          {"mtp.fc.weight", "mtp.pre_fc_norm_embedding.weight", "mtp.layers.0.input_layernorm.weight"});
+    check(models::qwen4::native_drafter, Kind::mtp, true,
+          {"blk.7.nextn.eh_proj.weight", "blk.7.nextn.enorm.weight", "blk.7.nextn.hnorm.weight"});
+    check(models::qwen4::native_drafter, Kind::mtp, false,
+          {"mtp.fc_embedding.weight", "mtp.fc_hidden.weight", "mtp.layers.0.self_attn.q_proj.weight"});
+    const auto nemo = [](const checkpoint::Bundle& source, const ModelConfig& config) {
+        return models::nemochonk::mtp_projection_stem(source, config.num_layers)
+                   ? Kind::mtp : Kind::none;
+    };
+    check(nemo, Kind::mtp, true, {"blk.7.nextn.eh_proj.weight"});
+    check(nemo, Kind::mtp, true, {"blk.7.eh_proj.weight"});
+    for (const auto* name : {"mtp_linear.weight", "mtp.eh_proj.weight",
+                             "language_model.mtp.eh_proj.weight", "mtp.layers.0.eh_proj.weight",
+                             "language_model.mtp.layers.0.eh_proj.weight"}) {
+        check(nemo, Kind::mtp, false, {name});
+    }
+    check(nemo, Kind::mtp, false, {"mtp_linear.trellis", "mtp_linear.suh", "mtp_linear.svh"});
+    for (const bool gguf : {false, true}) {
+        check(models::deepseek::native_drafter, Kind::dspark, gguf,
+              {"mtp.main_proj.weight", "mtp.0.hc_attn.fn.weight"});
+    }
+}
+
 }  // namespace
 
 int main() {
     return seppia::test::run("models_plan_live_sidecar_parity", [] {
+        test_native_source_requirements();
         test_dflash2_compatibility_and_discovery();
         test_mmproj_compatibility_and_discovery();
         test_inkling2_dspark_auto_degrade_and_sidecar_parity();

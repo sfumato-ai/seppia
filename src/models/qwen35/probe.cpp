@@ -4,6 +4,7 @@
 #include "models/common/dflash2_config.h"
 #include "models/common/footprint.h"
 #include "models/common/probe.h"
+#include "models/qwen35/adapters.h"
 #include "models/qwen35/arch.h"
 #include "models/qwen35/prompt.h"
 #include "seppia/vram.h"
@@ -13,6 +14,19 @@
 #include <string_view>
 
 namespace seppia::models::qwen35 {
+
+draft::Kind native_drafter(const checkpoint::Bundle& bundle, const ModelConfig& cfg) {
+    if (bundle.gguf()) {
+        const auto prefix = "blk." + std::to_string(cfg.num_layers) + ".nextn.";
+        return bundle.contains(prefix + "eh_proj.weight") && bundle.contains(prefix + "enorm.weight")
+                   ? draft::Kind::mtp : draft::Kind::none;
+    }
+    return (bundle.contains("mtp.fc.weight") || model::detect_ct_nvfp4(bundle, "mtp.fc")) &&
+                   bundle.contains("mtp.pre_fc_norm_embedding.weight") &&
+                   bundle.contains("mtp.layers.0.input_layernorm.weight")
+               ? draft::Kind::mtp : draft::Kind::none;
+}
+
 namespace {
 
 bool matches_arch(std::string_view lower_arch) noexcept {
@@ -133,7 +147,7 @@ std::size_t estimate_checkpoint_state_bytes(const ModelConfig& cfg, kv::Format k
     return gdn_b + seal_b;
 }
 
-constexpr TensorNamingSchema k_qwen35_schema = standard_tensor_schema();
+constexpr TensorNamingSchema k_qwen35_schema = standard_tensor_schema(native_drafter);
 
 draft::Kind drafter_for_path(const std::filesystem::path& path) {
     return dflash2::is_dflash2_checkpoint(path) ? draft::Kind::dflash2 : draft::Kind::none;
@@ -146,10 +160,16 @@ gpu::ModelFootprint probe_footprint(const FootprintProbeInput& in) {
     const ModelConfig& cfg = eff.config;
     auto select = [](DenseTensor& tensor, const FootprintProbeInput& input,
                      const checkpoint::Bundle& bundle) {
-        return stacked_projection_layout(tensor, input, bundle, ScaledProjection::nvfp4_and_fp8);
+        return stacked_projection_layout(tensor, input, bundle,
+                                          {.native_fp8 = true,
+                                           .fold_scratch = k_lora_fold_scratch_bytes});
+    };
+    const auto adapters = [&](const checkpoint::Bundle& bundle) {
+        return open_adapters(bundle, cfg, eff.loras,
+                             eff.weight_policy && eff.weight_policy->is_embed_host);
     };
     gpu::ModelFootprint fp = probe_standard_footprint(
-        eff, k_qwen35_schema, nullptr, select, {.reload_tied_head = true, .native_host_only = true});
+        eff, k_qwen35_schema, nullptr, select, {.reload_tied_head = true, .native_host_only = true}, adapters);
     const int eff_prefill_chunk =
         std::clamp(in.profile.prefill_chunk_tokens, 64, k_max_prefill_chunk_tokens);
     const std::size_t full_prefill_bytes =
@@ -294,6 +314,7 @@ const Family& family() noexcept {
                 .has_runtime = true,
                 .default_drafter = draft::Kind::hybrid,
                 .default_drafter_requires_mtp = true,
+                .supports_native_hybrid = true,
                 .supports_peer_vram_experts = false,
                 .supports_ablation = false,
                 .supports_vision_resident = true,

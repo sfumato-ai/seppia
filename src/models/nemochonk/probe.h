@@ -6,6 +6,7 @@
 
 #include <filesystem>
 #include <optional>
+#include <string>
 #include <string_view>
 
 namespace seppia::models::nemochonk {
@@ -24,6 +25,7 @@ std::optional<std::filesystem::path> find_mmproj_gguf(const std::filesystem::pat
 ArchConfig load_arch_config(const std::filesystem::path& model_path);
 
 bool is_nemochonk_mtp_checkpoint(const std::filesystem::path& path);
+std::optional<std::string> mtp_projection_stem(const checkpoint::Bundle& bundle, int trunk_blocks);
 
 const Family& family() noexcept;
 

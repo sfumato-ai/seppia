@@ -184,6 +184,7 @@ struct DrafterLayout {
     int max_neural_slots = 0;
     weights::Dense unembed{};
     std::vector<draft::Placement> choices;
+    draft::Kind native = draft::Kind::none;
 };
 
 enum class KvBacking : uint8_t { linear, vmm, vmm_when_growing };
@@ -197,7 +198,7 @@ struct ModelFootprint {
     std::size_t vision_bytes = 0;
     std::size_t vision_dynamic_peak_bytes = 0;
     DrafterLayout drafter{};
-    std::size_t lora_bytes = 0;
+    std::size_t lora_stage_bytes = 0;
     std::size_t aux_pinned_ram_bytes = 0;
     std::size_t aux_mmap_bytes = 0;
     std::size_t embed_host_payload_bytes = 0;

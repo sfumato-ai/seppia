@@ -1,5 +1,6 @@
 #include "edit/edit.h"
 
+#include "core/checked.h"
 #include "core/gguf.h"
 #include "core/math.h"
 #include "core/os.h"
@@ -64,9 +65,9 @@ void normalize_rows(std::vector<float>& dirs, std::size_t visit_count, std::size
 
 std::size_t append_aligned_floats(std::vector<std::byte>& blob, const float* src,
                                   std::size_t count) {
-    const std::size_t offset = math::align_up(blob.size(), k_vec_align_bytes);
-    const std::size_t bytes = count * sizeof(float);
-    blob.resize(offset + bytes, std::byte{0});
+    const std::size_t offset = checked::align_up(blob.size(), k_vec_align_bytes);
+    const std::size_t bytes = checked::mul(count, sizeof(float));
+    blob.resize(checked::add(offset, bytes), std::byte{0});
     if (bytes > 0) std::memcpy(blob.data() + offset, src, bytes);
     return offset;
 }
@@ -118,7 +119,7 @@ void load_ablation_into(const std::filesystem::path& path, const ModelConfig& cf
                         ParsedPlan& plan) {
     const std::size_t visit_count = static_cast<std::size_t>(cfg.effective_visits());
     const std::size_t hidden_elems = static_cast<std::size_t>(cfg.hidden);
-    const std::size_t dirs_elems = visit_count * hidden_elems;
+    const std::size_t dirs_elems = checked::mul(visit_count, hidden_elems);
 
     const safetensors::File file(path);
     const bool is_plain = file.contains("attn_w");
@@ -182,7 +183,7 @@ void load_steer_into(const std::filesystem::path& path, float steer_scale, const
     }
     const std::size_t visit_count = static_cast<std::size_t>(cfg.effective_visits());
     const std::size_t hidden_elems = static_cast<std::size_t>(cfg.hidden);
-    const std::size_t dirs_elems = visit_count * hidden_elems;
+    const std::size_t dirs_elems = checked::mul(visit_count, hidden_elems);
 
     const safetensors::File file(path);
     const bool has_attn_vecs = file.contains("attn_vecs");

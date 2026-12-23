@@ -1,5 +1,6 @@
 #include "engine/options.h"
 
+#include "core/checked.h"
 #include "core/math.h"
 #include "core/os.h"
 #include "core/parse.h"
@@ -1325,35 +1326,52 @@ MemoryPlanResult plan_model_memory(const Options& options, models::DetectedModel
     if (!wants_drafter) probe.drafter_path.reset();
     settings.weights_path = probe.drafter_path;
     out.sources = Sources::capture(resolved, probe, vision);
+    out.edit = edit::parse(resolved.options.edit, model);
     out.has_dflash2_path = settings.weights_path &&
                            dflash2::is_dflash2_checkpoint(*settings.weights_path);
     if (out.has_dflash2_path && hardware.measure_drafter) {
         probe.profile.drafter = draft::Kind::dflash2;
         probe.drafter_path.reset();
     }
-    auto without_drafter = [&] {
-        probe.has_drafter = false;
-        probe.profile.drafter = draft::Kind::none;
-        probe.drafter_path.reset();
-        return models::probe_footprint(out.detected, probe, vision);
+    const auto measure = [&](bool with_drafter) {
+        if (!with_drafter) {
+            probe.has_drafter = false;
+            probe.profile.drafter = draft::Kind::none;
+            probe.drafter_path.reset();
+        }
+        auto fp = models::probe_footprint(out.detected, probe, vision);
+        fp.static_dense_bytes = checked::add(fp.static_dense_bytes, out.edit.blob.size());
+        return fp;
     };
     const bool declared = model.has_mtp || model.num_nextn_predict_layers > 0;
     const bool may_have_weights = declared || settings.weights_path || !probe.model_path.empty() ||
                                   !probe.extra_weights.empty() || options.overrides.drafter;
-    out.footprint = wants_drafter && may_have_weights
-                        ? models::probe_footprint(out.detected, probe, vision) : without_drafter();
-    const bool native = declared ||
-                        (!settings.weights_path && out.footprint.drafter.storage.minimum_bytes > 0);
+    out.footprint = measure(wants_drafter && may_have_weights);
+    const bool known_source = !probe.model_path.empty() || settings.weights_path.has_value();
+    const auto native = out.footprint.drafter.native;
     DrafterResolution choice{};
     if (enable_spec) {
-        choice = resolve_drafter(resolved, out.detected, settings, out.has_dflash2_path, native);
+        const bool available = known_source ? native != draft::Kind::none : declared;
+        choice = resolve_drafter(resolved, out.detected, settings, out.has_dflash2_path, available);
+        if (known_source && !out.has_dflash2_path && choice.uses_native_loader(false)) {
+            const auto* family = models::find_family(out.detected.family);
+            const auto requested = options.overrides.drafter.value_or(choice.kind);
+            if (native == draft::Kind::none ||
+                (requested != draft::Kind::hybrid && requested != native) ||
+                (choice.kind == draft::Kind::hybrid && !family->caps.supports_native_hybrid)) {
+                choice = {draft::Kind::none, "incompatible native weights"};
+            }
+        }
     }
     resolved.profile.drafter = choice.kind;
     if (out.drafter_required && !out.has_drafter()) {
         if (choice.off_reason.empty()) choice.off_reason = "drafter disabled";
         throw std::invalid_argument("requested drafter unavailable: " + choice.off_reason);
     }
-    if (probe.has_drafter && !out.has_drafter()) out.footprint = without_drafter();
+    if (probe.has_drafter && !out.has_drafter()) {
+        out.footprint = measure(false);
+        settings.weights_path.reset();
+    }
     if (choice.kind == draft::Kind::dflash2 && !out.has_dflash2_path) {
         throw std::invalid_argument("requested DFlash2 checkpoint unavailable");
     }
@@ -1427,7 +1445,7 @@ MemoryPlanResult plan_model_memory(const Options& options, models::DetectedModel
         plan = gpu::plan_memory(hardware.devices, hardware.host, out.footprint, req);
     }
     if (!plan.is_feasible && out.has_drafter() && !out.drafter_required) {
-        auto footprint = without_drafter();
+        auto footprint = measure(false);
         auto retry = gpu::plan_memory(hardware.devices, hardware.host, footprint, request(false));
         if (retry.is_feasible) {
             plan = std::move(retry);

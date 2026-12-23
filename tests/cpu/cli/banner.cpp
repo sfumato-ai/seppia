@@ -472,6 +472,15 @@ void test_plan_cli_json_and_text_fields() {
             "num_key_value_heads":2,"head_dim":32,"intermediate_size":512,"vocab_size":1024,
             "mtp":{"num_nextn_predict_layers":1}})");
     safetensors::write_file(q4_dir / "model.safetensors", std::span(&wt, 1));
+    const auto metadata_only = nlohmann::json::parse(run_cli({"seppia", q4_dir.string(), "--json"}));
+    SEPPIA_TEST_EQ(metadata_only.at("spec").at("kind").get<std::string>(), std::string("none"));
+    const std::array<safetensors::WriteTensor, 4> q4_tensors{{
+        wt,
+        {"mtp.fc_embedding.weight", weights::Storage::bf16, {16, 16}, dummy_embed},
+        {"mtp.fc_hidden.weight", weights::Storage::bf16, {16, 16}, dummy_embed},
+        {"mtp.layers.0.self_attn.q_proj.weight", weights::Storage::bf16, {16, 16}, dummy_embed},
+    }};
+    safetensors::write_file(q4_dir / "model.safetensors", q4_tensors);
     const auto j_q4 = nlohmann::json::parse(run_cli({"seppia", q4_dir.string(), "--json"}));
     SEPPIA_TEST_CHECK(j_q4.at("is_feasible").get<bool>());
     SEPPIA_TEST_EQ(j_q4.at("spec").at("kind").get<std::string>(), std::string("mtp"));
@@ -615,8 +624,10 @@ void test_sidecar_mtp_plan_and_off_reason_banner() {
 
     {
         test::GgufWriter w;
-        w.header(1, 1);
+        w.header(2, 1);
         w.kv_str("general.architecture", "nemochonk");
+        const std::vector<float> projection(512u * 256u, 0.0f);
+        w.add_f32_tensor("mtp.eh_proj.weight", {512, 256}, projection);
         const std::vector<float> big_mtp(8u << 20, 0.0f);
         w.add_f32_tensor("mtp.enorm.weight", {static_cast<uint64_t>(big_mtp.size())}, big_mtp);
         w.emit_tensors(32);

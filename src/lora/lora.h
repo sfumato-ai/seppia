@@ -251,6 +251,7 @@ struct ParsedKey {
     KeyRole role = KeyRole::lora_down;
 };
 
+bool parse_layer_key(std::string_view key, int layers, int& layer, std::string_view& part) noexcept;
 std::optional<ParsedKey> parse_adapter_key(std::string_view name) noexcept;
 std::string_view strip_prefixes(std::string_view sv) noexcept;
 inline std::string_view strip_weight_suffix(std::string_view sv) noexcept {
@@ -264,8 +265,20 @@ float resolve_scale(const safetensors::File& map, const std::filesystem::path& p
                     std::string_view stem, std::string_view adapter_name, int rank,
                     float strength);
 
+struct FactorLayout {
+    std::size_t resident_bytes = 0;
+    std::size_t stage_bytes = 0;
+};
+
+using AdapterFiles = std::span<const std::pair<std::filesystem::path, float>>;
+
+Stack open_folded(AdapterFiles adapters, std::span<const Linear> linears, KeyPolicy policy = {});
+FactorLayout factor_layout(const Stack& stack, Apply apply = Apply::fold);
 Stack open(std::span<const File> files, std::span<const Linear> linears, KeyPolicy policy = {});
-bool has_entries(const Stack& stack, Apply apply, std::string_view key) noexcept;
+const Linear* active_linear(const Stack& stack, Apply apply, std::string_view key) noexcept;
+inline bool has_entries(const Stack& stack, Apply apply, std::string_view key) noexcept {
+    return active_linear(stack, apply, key) != nullptr;
+}
 bool has_bias_entries(const Stack& stack, Apply apply, std::string_view key) noexcept;
 std::vector<std::string> matched_targets(const Stack& stack, Apply apply);
 void verify_all_applied(const Stack& stack, Apply apply,

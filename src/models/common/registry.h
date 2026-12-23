@@ -67,6 +67,7 @@ struct FamilyCaps {
     bool has_runtime = false;
     draft::Kind default_drafter = draft::Kind::none;
     bool default_drafter_requires_mtp = false;
+    bool supports_native_hybrid = false;
     bool supports_peer_vram_experts = false;
     bool supports_ablation = false;
     bool supports_vision_resident = false;

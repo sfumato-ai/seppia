@@ -1494,18 +1494,28 @@ void test_sidecar_gguf_mtp_expert_tiering_ssot() {
     const checkpoint::Bundle trunk_bundle(trunk_gguf);
     const std::size_t expected_mxfp4_bytes =
         math::align_up(mxfp4_bytes, std::size_t{256}) * 2u;
-    const nc::MtpExpertSource src_mxfp4 = nc::resolve_mtp_mxfp4_source(
-        &trunk_bundle, sched.num_blocks(), sidecar_mxfp4_rel, {});
-    SEPPIA_TEST_CHECK(src_mxfp4.is_tierable_mxfp4);
-    SEPPIA_TEST_CHECK(!src_mxfp4.is_embedded);
-    SEPPIA_TEST_CHECK(src_mxfp4.is_gguf);
-    SEPPIA_TEST_CHECK(nc::same_checkpoint_path(src_mxfp4.path, sidecar_mxfp4));
-    SEPPIA_TEST_EQ(src_mxfp4.expert_file_bytes, expected_mxfp4_bytes);
-
-    const nc::MtpExpertSource src_q8 =
-        nc::resolve_mtp_mxfp4_source(&trunk_bundle, sched.num_blocks(), sidecar_q8, {});
-    SEPPIA_TEST_CHECK(!src_q8.is_tierable_mxfp4);
-    SEPPIA_TEST_EQ(src_q8.expert_file_bytes, std::size_t{0});
+    const checkpoint::Bundle embedded_mxfp4(sidecar_mxfp4);
+    const checkpoint::Bundle embedded_q8(sidecar_q8);
+    for (const auto* target : {&trunk_bundle, &embedded_mxfp4, &embedded_q8}) {
+        const nc::MtpSource automatic(*target, std::nullopt);
+        SEPPIA_TEST_CHECK(automatic.embedded() && &automatic.bundle() == target);
+        SEPPIA_TEST_EQ(automatic.tierable_mxfp4_bytes(sched.num_blocks()),
+                       target == &embedded_mxfp4 ? expected_mxfp4_bytes : 0u);
+        for (const auto& path : {fs::path{}, sidecar_mxfp4_rel, sidecar_q8}) {
+            const nc::MtpSource source(*target, path);
+            SEPPIA_TEST_EQ(source.embedded(), path.empty());
+            SEPPIA_TEST_EQ(&source.bundle() == target, path.empty());
+            SEPPIA_TEST_CHECK(source.bundle().gguf() != nullptr);
+            SEPPIA_TEST_CHECK(nc::same_checkpoint_path(source.bundle().path(),
+                                                       path.empty() ? target->path() : path));
+            const bool mxfp4 = path.empty() ? target == &embedded_mxfp4 : path == sidecar_mxfp4_rel;
+            SEPPIA_TEST_EQ(source.tierable_mxfp4_bytes(sched.num_blocks()),
+                           mxfp4 ? expected_mxfp4_bytes : 0u);
+            SEPPIA_TEST_EQ(source.tierable_mxfp4_bytes(sched.num_blocks() + 1), 0u);
+        }
+    }
+    SEPPIA_TEST_THROWS((void)nc::MtpSource(embedded_mxfp4, tmp.child("missing.gguf")),
+                       std::exception);
 
     const models::DetectedModel det = models::detect_model(trunk_gguf);
     SEPPIA_TEST_EQ(det.family, models::ArchFamily::nemochonk);

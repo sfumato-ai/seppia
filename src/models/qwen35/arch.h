@@ -31,6 +31,10 @@ inline constexpr int k_min_vram_clamped_chunk = 512;
 inline constexpr std::string_view k_supported_kv_formats =
     "bf16, fp8, int8, seal4, seal42, seal3, seal2";
 
+inline int effective_full_interval(const ModelConfig& m) noexcept {
+    return m.full_attn_interval > 0 ? m.full_attn_interval : k_full_interval;
+}
+
 constexpr bool is_full_layer(int layer, int interval = k_full_interval) noexcept {
     return interval > 0 && ((layer + 1) % interval) == 0;
 }
