@@ -253,9 +253,9 @@ void State::reallocate_fixed(int total_slots, Stream stream) {
 void State::map_ctx(int fitted_ctx_tokens, Stream stream) {
     SEPPIA_CHECK(fitted_ctx_tokens >= 16 && fitted_ctx_tokens <= cap_ctx_tokens,
                  "State::map_ctx: fitted_ctx_tokens out of [16, cap_ctx_tokens]");
-    const std::size_t kb = kv::k_bytes(kv_format, fitted_ctx_tokens);
-    const std::size_t vb = kv::v_bytes(kv_format, fitted_ctx_tokens);
-    const std::size_t ab = kv::aux_bytes(kv_format, fitted_ctx_tokens);
+    const std::size_t kb = kv::k_bytes(kv_format, math::align_up(fitted_ctx_tokens, k_page_tokens));
+    const std::size_t vb = kv::v_bytes(kv_format, math::align_up(fitted_ctx_tokens, k_page_tokens));
+    const std::size_t ab = kv::aux_bytes(kv_format, math::align_up(fitted_ctx_tokens, k_page_tokens));
 
     std::array<std::size_t, k_full_visits> prev_k{};
     std::array<std::size_t, k_full_visits> prev_v{};
@@ -313,9 +313,9 @@ void State::map_ctx(int fitted_ctx_tokens, Stream stream) {
 void State::shrink_ctx(int target_tokens, Stream stream) {
     const int clamped = std::clamp(target_tokens, 16, std::max(16, cap_ctx_tokens));
     if (clamped >= max_ctx_tokens) return;
-    const std::size_t kb = kv::k_bytes(kv_format, clamped);
-    const std::size_t vb = kv::v_bytes(kv_format, clamped);
-    const std::size_t ab = kv::aux_bytes(kv_format, clamped);
+    const std::size_t kb = kv::k_bytes(kv_format, math::align_up(clamped, k_page_tokens));
+    const std::size_t vb = kv::v_bytes(kv_format, math::align_up(clamped, k_page_tokens));
+    const std::size_t ab = kv::aux_bytes(kv_format, math::align_up(clamped, k_page_tokens));
     cuda::sync_setup(stream);
     for (int i = 0; i < k_full_visits; ++i) {
         const auto idx = static_cast<std::size_t>(i);
@@ -432,9 +432,9 @@ std::unique_ptr<State> State::create(int cap_ctx_tokens, kv::Format kv_format, S
     st->reset(stream);
 
     if (cuda::vmm_supported()) {
-        const std::size_t k_cap_bytes = kv::k_bytes(kv_format, cap_ctx_tokens);
-        const std::size_t v_cap_bytes = kv::v_bytes(kv_format, cap_ctx_tokens);
-        const std::size_t aux_cap_bytes = kv::aux_bytes(kv_format, cap_ctx_tokens);
+        const std::size_t k_cap_bytes = kv::k_bytes(kv_format, math::align_up(cap_ctx_tokens, k_page_tokens));
+        const std::size_t v_cap_bytes = kv::v_bytes(kv_format, math::align_up(cap_ctx_tokens, k_page_tokens));
+        const std::size_t aux_cap_bytes = kv::aux_bytes(kv_format, math::align_up(cap_ctx_tokens, k_page_tokens));
         for (int i = 0; i < k_full_visits; ++i) {
             const auto idx = static_cast<std::size_t>(i);
             st->k_heaps[idx].reserve(k_cap_bytes);

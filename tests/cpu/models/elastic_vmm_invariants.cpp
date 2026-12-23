@@ -836,7 +836,26 @@ void test_kv_grow_admits_reserved_ctx_above_initial_floor() {
     constexpr int k_reserved_pages = 32000;
     constexpr int k_page_tokens = 16;
 
-    for (int cap_ctx : {0, 131072, 262144, 512000, 1048576}) {
+    for (int tokens = 16; tokens <= 8193; ++tokens) {
+        models::PoolConfig cfg{};
+        cfg.reserved_kv_pages = (tokens + 15) / 16;
+        cfg.ctx_tokens = tokens;
+        for (int initial : {1, cfg.reserved_kv_pages}) {
+            cfg.initial_kv_pages = initial;
+            const auto b = models::resolve_elastic_ctx_bounds(cfg, 16);
+            SEPPIA_TEST_EQ(b.reserved_ctx_tokens, tokens);
+            SEPPIA_TEST_EQ(b.initial_mapped_ctx_tokens, std::min(tokens, initial * 16));
+            SEPPIA_TEST_EQ(b.initial_kv_pages, initial);
+            SEPPIA_TEST_EQ(b.reserved_kv_pages, cfg.reserved_kv_pages);
+        }
+        ++cfg.reserved_kv_pages;
+        SEPPIA_TEST_THROWS((void)models::resolve_elastic_ctx_bounds(cfg, 16), std::invalid_argument);
+    }
+    models::PoolConfig overflow{};
+    overflow.reserved_kv_pages = std::numeric_limits<int>::max();
+    SEPPIA_TEST_THROWS((void)models::resolve_elastic_ctx_bounds(overflow, 16), std::overflow_error);
+
+    for (int cap_ctx : {0, 8193, 131072, 262144, 512000, 1048576}) {
         models::PoolConfig pcfg{};
         pcfg.max_slots = 1;
         pcfg.reserved_kv_pages = k_reserved_pages;
@@ -850,7 +869,7 @@ void test_kv_grow_admits_reserved_ctx_above_initial_floor() {
         SEPPIA_TEST_EQ(b.initial_mapped_ctx_tokens, k_floor_pages * k_page_tokens);
         SEPPIA_TEST_EQ(b.reserved_ctx_tokens, expected_res);
         SEPPIA_TEST_CHECK(b.reserved_ctx_tokens > b.initial_mapped_ctx_tokens);
-        SEPPIA_TEST_EQ(b.reserved_kv_pages, expected_res / k_page_tokens);
+        SEPPIA_TEST_EQ(b.reserved_kv_pages, (expected_res + k_page_tokens - 1) / k_page_tokens);
     }
 
     const std::vector<FamilyFixture> families = make_all_family_fixtures();

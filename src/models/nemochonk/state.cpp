@@ -135,7 +135,7 @@ void NemochonkRuntime::allocate_state_core(int max_ctx_tokens, int max_slots, in
     const int init_pages = std::clamp(initial_kv_pages > 0 ? initial_kv_pages : res_pages, 1, res_pages);
     st.max_kv_pages = res_pages;
     st.mapped_kv_pages = init_pages;
-    st.max_ctx = std::max(max_ctx_tokens, res_pages * pt);
+    st.max_ctx = max_ctx_tokens;
     st.mapped_ctx = init_pages * pt;
     st.init_mapped_ctx = st.mapped_ctx;
     st.max_pages_per_slot = math::ceil_div(st.max_ctx, pt);

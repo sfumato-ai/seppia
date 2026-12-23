@@ -306,12 +306,12 @@ void Inkling2Runtime::init_batch_pool(const PoolConfig& cfg) {
     }
     finalize_single_stream_graphs(bounds.reserved_ctx_tokens, bounds.initial_mapped_ctx_tokens);
     allocate_batch_state();
-    state_->mapped_kv_pages = state_->max_ctx_tokens / k_page_tokens;
+    state_->mapped_kv_pages = math::ceil_div(state_->max_ctx_tokens, k_page_tokens);
     state_->batch_pool_initialized = true;
 }
 
 int Inkling2Runtime::grow_kv_pages(int target_pages) {
-    const int cur_pages = std::max(1, state_->max_ctx_tokens / k_page_tokens);
+    const int cur_pages = std::max(1, math::ceil_div(state_->max_ctx_tokens, k_page_tokens));
     const int clamped = std::clamp(target_pages, cur_pages, std::max(cur_pages, state_->max_kv_pages));
     if (clamped <= cur_pages) {
         state_->mapped_kv_pages = cur_pages;
@@ -339,7 +339,7 @@ int Inkling2Runtime::grow_kv_pages(int target_pages) {
                                "inkling2: VMM KV grow hit VRAM ceiling; kept prior mapping");
         }
     }
-    state_->mapped_kv_pages = state_->max_ctx_tokens / k_page_tokens;
+    state_->mapped_kv_pages = math::ceil_div(state_->max_ctx_tokens, k_page_tokens);
     return state_->mapped_kv_pages;
 }
 
@@ -352,7 +352,7 @@ int Inkling2Runtime::shrink_kv_pages(int target_pages) {
         if (va_may_move) invalidate_kv_graphs();
         state_->shrink_ctx(target_tokens, stream_.get());
     }
-    state_->mapped_kv_pages = state_->max_ctx_tokens / k_page_tokens;
+    state_->mapped_kv_pages = math::ceil_div(state_->max_ctx_tokens, k_page_tokens);
     return state_->mapped_kv_pages;
 }
 

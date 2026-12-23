@@ -1,10 +1,12 @@
 #pragma once
 
+#include "core/checked.h"
 #include "kernels/common/slot_input.h"
 #include "kernels/common/tree_spec.h"
 #include "kernels/head/head.h"
 #include "seppia/engine.h"
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -155,6 +157,7 @@ struct PoolConfig {
     int initial_kv_pages = 0;
     int checkpoint_slots = 0;
     int max_spec_verify_rows = 0;
+    int ctx_tokens = 0;
 };
 static_assert(std::is_trivially_copyable_v<PoolConfig>);
 static_assert(!std::is_polymorphic_v<PoolConfig>);
@@ -168,24 +171,21 @@ struct ElasticCtxBounds {
 static_assert(std::is_trivially_copyable_v<ElasticCtxBounds>);
 
 constexpr ElasticCtxBounds resolve_elastic_ctx_bounds(const PoolConfig& cfg, int page_tokens,
-                                                      int cap_ctx_tokens = 0) noexcept {
-    const int pt = page_tokens > 0 ? page_tokens : 16;
-    const int req_res_pages = cfg.reserved_kv_pages > 1 ? cfg.reserved_kv_pages : 1;
-    const int max_pages_for_cap =
-        (cap_ctx_tokens > 0) ? (cap_ctx_tokens / pt > 0 ? cap_ctx_tokens / pt : 1) : req_res_pages;
-    const int res_pages = req_res_pages < max_pages_for_cap ? req_res_pages : max_pages_for_cap;
-    const int raw_init = cfg.initial_kv_pages > 0 ? cfg.initial_kv_pages : res_pages;
-    const int init_pages = raw_init < 1 ? 1 : (raw_init > res_pages ? res_pages : raw_init);
-    int res_ctx = res_pages * pt;
-    if (cap_ctx_tokens > 0 && res_ctx > cap_ctx_tokens) res_ctx = cap_ctx_tokens;
-    int init_ctx = init_pages * pt;
-    if (init_ctx > res_ctx) init_ctx = res_ctx;
-    return ElasticCtxBounds{
-        .reserved_ctx_tokens = res_ctx,
-        .initial_mapped_ctx_tokens = init_ctx,
-        .reserved_kv_pages = res_pages,
-        .initial_kv_pages = init_pages,
-    };
+                                                      int cap_ctx_tokens = 0) {
+    if (page_tokens <= 0 || !math::is_pow2(page_tokens) || cfg.reserved_kv_pages <= 0 ||
+        cfg.initial_kv_pages < 0 || cfg.initial_kv_pages > cfg.reserved_kv_pages ||
+        cap_ctx_tokens < 0 || cfg.ctx_tokens < 0) {
+        throw std::invalid_argument("invalid KV page geometry");
+    }
+    const int physical = checked::narrow<int>(checked::mul(cfg.reserved_kv_pages, page_tokens));
+    const int limit = cap_ctx_tokens ? std::min(cap_ctx_tokens, physical) : physical;
+    const int ctx = cfg.ctx_tokens ? cfg.ctx_tokens : limit;
+    const int pages = math::ceil_div(ctx, page_tokens);
+    if (ctx > limit || (cfg.ctx_tokens && pages != cfg.reserved_kv_pages)) {
+        throw std::invalid_argument("logical context disagrees with KV reservation");
+    }
+    const int initial = cfg.initial_kv_pages ? std::min(pages, cfg.initial_kv_pages) : pages;
+    return {ctx, std::min(ctx, initial * page_tokens), pages, initial};
 }
 
 struct SlotSampleResult {

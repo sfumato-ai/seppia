@@ -252,7 +252,9 @@ void Qwen4Runtime::allocate_state(int ctx_tokens, int initial_ctx_tokens) {
 
     const kv::Format fmt = state_->kv_fmt;
     const bool sealed = kv::is_sealed(fmt);
-    const KvLayerBytes max_b = single_layer_kv_bytes(fmt, ctx_tokens, model_);
+    const int padded_ctx = checked::narrow<int>(
+        checked::round_up(ctx_tokens, kernels::attn::k_kv_page_tokens));
+    const KvLayerBytes max_b = single_layer_kv_bytes(fmt, padded_ctx, model_);
     const std::size_t sb = sealed ? kv::seal_sink_visit_bytes(model_) : 0;
     const std::size_t wb = sealed ? kv::seal_win_visit_bytes(model_) : 0;
     const int idx_hd = model_.indexer_head_dim > 0 ? model_.indexer_head_dim : k_idx_head_dim;
@@ -901,9 +903,9 @@ model::ElasticVmmResult run_qwen4_elastic_kv(State& state, Weights& weights,
         .stream = stream,
         .aux_sync_stream = nullptr,
         .vram_floor_bytes = cfg.vram_floor_bytes,
-        .init_mapped_pages = std::max(1, state.init_mapped_ctx / pt),
-        .max_pages = std::max(1, state.max_ctx / pt),
-        .current_mapped_pages = state.mapped_ctx / pt,
+        .init_mapped_pages = std::max(1, math::ceil_div(state.init_mapped_ctx, pt)),
+        .max_pages = std::max(1, math::ceil_div(state.max_ctx, pt)),
+        .current_mapped_pages = math::ceil_div(state.mapped_ctx, pt),
         .is_initial_map = is_initial,
         .log_prefix = "qwen4",
     };

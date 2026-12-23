@@ -329,6 +329,7 @@ PoolPlanResult pool(const PoolPlanInput& in) noexcept {
     }
 
     out.pool.max_slots = fitted_slots;
+    if (reserved_pages == target_pages) out.pool.ctx_tokens = in.target_ctx_tokens;
     out.pool.reserved_kv_pages = std::max(1, reserved_pages);
     out.pool.initial_kv_pages = std::clamp(initial_pages, 1, out.pool.reserved_kv_pages);
     out.pool.checkpoint_slots = ckpt_slots;

@@ -612,7 +612,7 @@ void Qwen4Runtime::init_batch_pool(const PoolConfig& cfg) {
     allocate_scratch();
     resize_mtp_drafter_ctx(drafter_, total_ctx);
     kernels::dense::q8_1_prewarm_scratch(stream_.get());
-    state_->mapped_kv_pages = state_->mapped_ctx / kernels::attn::k_kv_page_tokens;
+    state_->mapped_kv_pages = math::ceil_div(state_->mapped_ctx, kernels::attn::k_kv_page_tokens);
     state_->batch_pool_initialized = true;
 }
 
@@ -622,18 +622,18 @@ int Qwen4Runtime::grow_kv_pages(int target_pages) {
     if (target_tokens > state_->mapped_ctx) {
         grow_kv_mapped(target_tokens);
     }
-    state_->mapped_kv_pages = state_->mapped_ctx / kernels::attn::k_kv_page_tokens;
+    state_->mapped_kv_pages = math::ceil_div(state_->mapped_ctx, kernels::attn::k_kv_page_tokens);
     return state_->mapped_kv_pages;
 }
 
 int Qwen4Runtime::shrink_kv_pages(int target_pages) {
-    const int min_pages = std::max(1, state_->init_mapped_ctx / kernels::attn::k_kv_page_tokens);
+    const int min_pages = math::ceil_div(state_->init_mapped_ctx, kernels::attn::k_kv_page_tokens);
     const int clamped = std::clamp(target_pages, min_pages, std::max(1, state_->max_kv_pages));
     const int target_tokens = clamped * kernels::attn::k_kv_page_tokens;
     if (target_tokens < state_->mapped_ctx) {
         shrink_kv_mapped(target_tokens);
     }
-    state_->mapped_kv_pages = state_->mapped_ctx / kernels::attn::k_kv_page_tokens;
+    state_->mapped_kv_pages = math::ceil_div(state_->mapped_ctx, kernels::attn::k_kv_page_tokens);
     return state_->mapped_kv_pages;
 }
 

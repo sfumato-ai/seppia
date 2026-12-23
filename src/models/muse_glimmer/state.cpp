@@ -200,7 +200,7 @@ void Runtime::allocate_state_core(int max_ctx_tokens, int max_slots, int reserve
     st.max_kv_pages = res_pages;
     st.init_mapped_pages = vmm_ok ? init_pages : res_pages;
     st.mapped_kv_pages = st.init_mapped_pages;
-    st.max_ctx = std::max(max_ctx_tokens, res_pages * pt);
+    st.max_ctx = max_ctx_tokens;
     st.mapped_ctx = st.mapped_kv_pages * pt;
     st.init_mapped_ctx = st.mapped_ctx;
     st.max_pages_per_slot = math::ceil_div(st.max_ctx, pt);
@@ -599,10 +599,9 @@ void Runtime::init_batch_pool(const PoolConfig& cfg) {
     flush_pending_swa_if_needed(stream_.get());
     invalidate_step_graphs();
     const int pt = kernels::attn::k_kv_page_tokens;
-    const int res_pages = std::max(1, cfg.reserved_kv_pages);
-    const int init_pages = cfg.initial_kv_pages > 0 ? cfg.initial_kv_pages : res_pages;
-    allocate_state_core(res_pages * pt, std::max(1, cfg.max_slots), res_pages, init_pages,
-                        cfg.checkpoint_slots, cfg.max_spec_verify_rows);
+    const auto bounds = resolve_elastic_ctx_bounds(cfg, pt);
+    allocate_state_core(bounds.reserved_ctx_tokens, cfg.max_slots, bounds.reserved_kv_pages,
+                        bounds.initial_kv_pages, cfg.checkpoint_slots, cfg.max_spec_verify_rows);
     state_->batch_pool_initialized = true;
     ensure_taps_buffers();
 }
