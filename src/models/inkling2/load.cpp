@@ -247,9 +247,8 @@ class Loader {
     weights::Dense alloc_row_quant(weights::DenseFormat fmt, int rows, int cols) {
         SEPPIA_CHECK(fmt == weights::DenseFormat::fp8 || fmt == weights::DenseFormat::int8,
                      "weights: alloc_row_quant expects fp8 or int8");
-        void* q = heap_.alloc(static_cast<std::size_t>(rows) * cols, 256);
-        void* sc = heap_.alloc(static_cast<std::size_t>(rows) * sizeof(float), 256);
-        return weights::Dense{q, sc, nullptr, nullptr, rows, cols, 0, fmt};
+        const auto dst = model::row_quant_planes(rows, cols).bind(heap_);
+        return weights::Dense{dst.data, dst.scales, nullptr, nullptr, rows, cols, 0, fmt};
     }
 
     std::optional<weights::Dense> try_load_cached(TensorRole role, int layer, int rows, int cols,

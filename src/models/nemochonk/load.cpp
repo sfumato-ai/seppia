@@ -360,8 +360,7 @@ struct LoaderContext {
                         const std::size_t n_blk = elems / 32u;
                         SEPPIA_CHECK(ti->bytes == n_blk * 34u,
                                      "nemochonk::load: q8_0 byte size mismatch for " + raw_name);
-                        void* qs_dst = heap.alloc(elems, model::k_align_bytes);
-                        void* ds_dst = heap.alloc(n_blk * sizeof(uint16_t), model::k_align_bytes);
+                        const auto dst = model::split_q8_planes(rows, cols).bind(heap);
                         std::vector<std::byte> host_raw;
                         checkpoint::TensorInfo part_ti = *ti;
                         if (part_ti.mapped == nullptr && part_ti.data == nullptr) {
@@ -371,9 +370,9 @@ struct LoaderContext {
                         }
                         const model::TensorUploadPart part{&part_ti, rows};
                         model::upload_split_q8_0_chunked(
-                            std::span<const model::TensorUploadPart>(&part, 1), rows, cols, qs_dst,
-                            ds_dst, uploader, stream);
-                        return weights::Dense{qs_dst, ds_dst, nullptr, nullptr, rows, cols, 0,
+                            std::span<const model::TensorUploadPart>(&part, 1), rows, cols,
+                            dst.data, dst.scales, uploader, stream);
+                        return weights::Dense{dst.data, dst.scales, nullptr, nullptr, rows, cols, 0,
                                               weights::DenseFormat::q8_0};
                     }
                     void* dst = heap.alloc(ti->bytes, model::k_align_bytes);
@@ -464,6 +463,29 @@ struct LoaderContext {
                                         gdp_heads, gdp_head_dim);
         }
 
+        auto upload_mxfp8 = [&](const uint16_t* bf16, const float* qscale) {
+            const auto planes = model::mxfp8_planes(rows, cols, true);
+            std::vector<uint8_t> data(planes.data_bytes);
+            std::vector<uint8_t> linear(planes.scale_bytes);
+            std::vector<uint8_t> swizzled(planes.swizzled_bytes);
+            quantize_bf16_mxfp8(bf16, qscale, data.data(), linear.data(), rows, cols);
+            swizzle_mxfp8_scales_host(linear.data(), swizzled.data(), rows, cols);
+            const auto dst = planes.bind(heap);
+            const auto copy = [&](void* to, const std::vector<uint8_t>& from) {
+                CUDA_CHECK(cudaMemcpyAsync(to, from.data(), from.size(), cudaMemcpyHostToDevice,
+                                           stream));
+            };
+            copy(dst.data, data);
+            copy(dst.scales, linear);
+            copy(dst.swizzled, swizzled);
+            cuda::sync_setup(stream);
+            if (out_mxfp8_linear_scales) *out_mxfp8_linear_scales = std::move(linear);
+            weights::Dense out{dst.data, dst.scales, nullptr, nullptr, rows, cols, 0,
+                               weights::DenseFormat::mxfp8};
+            out.swizzled_scales = dst.swizzled;
+            return out;
+        };
+
         const bool bf16_excluded =
             is_bf16_excluded_from_mxfp8(canonical, is_gdp_block, gdp_lacks_gate_scales);
 
@@ -473,24 +495,7 @@ struct LoaderContext {
                                          static_cast<std::size_t>(cols / 32);
             const std::vector<float> qscale = read_tensor_f32(bundle, scale_ti->name, n_groups);
             const std::vector<uint16_t> w_bf16 = read_tensor_bf16(bundle, raw_name, rows, cols);
-            std::vector<uint8_t> fp8_buf(static_cast<std::size_t>(rows) *
-                                         static_cast<std::size_t>(cols));
-            std::vector<uint8_t> e8m0_lin(n_groups);
-            quantize_bf16_mxfp8(w_bf16.data(), qscale.data(), fp8_buf.data(), e8m0_lin.data(), rows,
-                                cols);
-            const std::size_t swz_bytes = kernels::dense::mxfp8_swizzled_scale_bytes(rows, cols);
-            std::vector<uint8_t> e8m0_swz(swz_bytes);
-            swizzle_mxfp8_scales_host(e8m0_lin.data(), e8m0_swz.data(), rows, cols);
-
-            void* data_dev = upload_raw_bytes(heap, fp8_buf.data(), fp8_buf.size(), stream);
-            void* lin_dev = upload_raw_bytes(heap, e8m0_lin.data(), e8m0_lin.size(), stream);
-            void* swz_dev = upload_raw_bytes(heap, e8m0_swz.data(), e8m0_swz.size(), stream);
-            cuda::sync_setup(stream);
-            if (out_mxfp8_linear_scales != nullptr) *out_mxfp8_linear_scales = std::move(e8m0_lin);
-            weights::Dense out{data_dev, lin_dev, nullptr, nullptr, rows, cols, 0,
-                               weights::DenseFormat::mxfp8};
-            out.swizzled_scales = swz_dev;
-            return out;
+            return upload_mxfp8(w_bf16.data(), qscale.data());
         }
 
         std::vector<uint16_t> bf16_host;
@@ -553,25 +558,7 @@ struct LoaderContext {
 
         if (!is_gguf && !lora_hit && use_online_mxfp8 && (is_gdp_block || allow_online_mxfp8) &&
             (cols % 32) == 0) {
-            const std::size_t n_groups =
-                static_cast<std::size_t>(rows) * static_cast<std::size_t>(cols / 32);
-            std::vector<uint8_t> fp8_buf(static_cast<std::size_t>(rows) *
-                                         static_cast<std::size_t>(cols));
-            std::vector<uint8_t> e8m0_lin(n_groups);
-            quantize_bf16_mxfp8(bf16_host.data(), nullptr, fp8_buf.data(), e8m0_lin.data(), rows,
-                                cols);
-            const std::size_t swz_bytes = kernels::dense::mxfp8_swizzled_scale_bytes(rows, cols);
-            std::vector<uint8_t> e8m0_swz(swz_bytes);
-            swizzle_mxfp8_scales_host(e8m0_lin.data(), e8m0_swz.data(), rows, cols);
-            void* data_dev = upload_raw_bytes(heap, fp8_buf.data(), fp8_buf.size(), stream);
-            void* lin_dev = upload_raw_bytes(heap, e8m0_lin.data(), e8m0_lin.size(), stream);
-            void* swz_dev = upload_raw_bytes(heap, e8m0_swz.data(), e8m0_swz.size(), stream);
-            cuda::sync_setup(stream);
-            if (out_mxfp8_linear_scales != nullptr) *out_mxfp8_linear_scales = std::move(e8m0_lin);
-            weights::Dense out{data_dev, lin_dev, nullptr, nullptr, rows, cols, 0,
-                               weights::DenseFormat::mxfp8};
-            out.swizzled_scales = swz_dev;
-            return out;
+            return upload_mxfp8(bf16_host.data(), nullptr);
         }
 
         if (!is_gguf && !lora_hit && use_online_gdp_q8 && is_gdp_block && (cols % 32) == 0) {

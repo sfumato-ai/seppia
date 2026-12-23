@@ -5,6 +5,7 @@
 #include "core/checkpoint.h"
 #include "core/convert.h"
 #include "core/math.h"
+#include "models/common/weight_layout.h"
 #include "seppia/weights.h"
 
 #include <array>
@@ -17,6 +18,9 @@
 #include <vector>
 
 namespace seppia::model {
+
+weights::Dense quantize_dense_rows(const void* bf16, weights::DenseFormat format, int rows,
+                                   int cols, DensePlanes::Buffers dst, Stream stream);
 
 class HostStage {
   public:

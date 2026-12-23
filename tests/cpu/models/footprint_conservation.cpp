@@ -14,6 +14,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <filesystem>
+#include <limits>
 #include <span>
 #include <string>
 #include <string_view>
@@ -148,6 +149,91 @@ FamilyFixtureSpec fixture_for(ArchFamily id) {
 
 constexpr std::size_t expected_aligned(std::size_t bytes) {
     return ((bytes + 255u) / 256u) * 256u;
+}
+
+struct PlaneOracle {
+    std::size_t data = 0;
+    std::size_t scales = 0;
+    std::size_t swizzled = 0;
+
+    constexpr std::size_t bytes() const {
+        return expected_aligned(data) + expected_aligned(scales) + expected_aligned(swizzled);
+    }
+};
+
+PlaneOracle stacked_oracle(weights::DenseFormat fmt, std::size_t rows, std::size_t cols) {
+    using enum weights::DenseFormat;
+    const auto elems = rows * cols;
+    if (fmt == mxfp8 && rows >= 32 && cols % 32 == 0) {
+        const auto tiles = ((rows + 127) / 128) * ((cols + 127) / 128);
+        const bool tiled = rows >= 64 && rows % 16 == 0 && cols >= 256;
+        return {elems, elems / 32, tiled ? tiles * 512u : 0u};
+    }
+    if ((fmt == int8 || fmt == fp8) && rows >= 32 && cols % 16 == 0) return {elems, rows * 4};
+    return {2 * elems};
+}
+
+void check_dense_allocations(model::DensePlanes planes, PlaneOracle expected) {
+    alignas(256) static std::array<std::byte, 256 * 1024> backing{};
+    SEPPIA_TEST_CHECK(expected.bytes() < backing.size());
+    std::array<std::size_t, 3> sizes{};
+    std::size_t calls = 0;
+    auto heap = Bump::over(backing.data(), expected.bytes());
+    const auto dst = planes.allocate([&](std::size_t n) {
+        sizes.at(calls++) = n;
+        return heap.alloc(n);
+    });
+    SEPPIA_TEST_EQ(calls, 1u + (expected.scales != 0) + (expected.swizzled != 0));
+    SEPPIA_TEST_EQ(sizes[0], expected.data);
+    SEPPIA_TEST_EQ(sizes[1], expected.scales);
+    SEPPIA_TEST_EQ(sizes[2], expected.swizzled);
+    SEPPIA_TEST_EQ(dst.data, backing.data());
+    auto* scales = backing.data() + expected_aligned(expected.data);
+    SEPPIA_TEST_EQ(dst.scales, expected.scales ? scales : nullptr);
+    SEPPIA_TEST_EQ(dst.swizzled, expected.swizzled ? scales + expected_aligned(expected.scales)
+                                                  : nullptr);
+    SEPPIA_TEST_EQ(heap.used_bytes(), expected.bytes());
+    SEPPIA_TEST_EQ(planes.reserved_bytes(), expected.bytes());
+    SEPPIA_TEST_EQ(planes.payload_bytes(), expected.data + expected.scales + expected.swizzled);
+    auto short_heap = Bump::over(backing.data(), heap.offset - 1);
+    SEPPIA_TEST_THROWS(planes.bind(short_heap), std::runtime_error);
+    auto exact = Bump::over(backing.data(), heap.offset);
+    planes.bind(exact);
+    SEPPIA_TEST_EQ(exact.offset, heap.offset);
+}
+
+void test_dense_allocations() {
+    constexpr int sizes[] = {1, 15, 16, 17, 31, 32, 33, 63, 64, 65, 80, 127, 128, 129, 144};
+    constexpr int widths[] = {1, 15, 16, 17, 31, 32, 33, 127, 128, 224, 240, 255, 256, 257, 288};
+    for (const int rows : sizes) {
+        for (const int cols : widths) {
+            for (const auto& [name, fmt] : weights::k_dense_names) {
+                check_dense_allocations(model::stacked_float_planes(fmt, rows, cols),
+                                        stacked_oracle(fmt, rows, cols));
+            }
+            const auto n = static_cast<std::size_t>(rows) * cols;
+            check_dense_allocations(model::row_quant_planes(rows, cols), {n, 4u * rows});
+            if (cols % 16 == 0) {
+                check_dense_allocations(model::nvfp4_planes(rows, cols), {n / 2, n / 16});
+            }
+            if (cols % 32 == 0) {
+                check_dense_allocations(model::split_q8_planes(rows, cols), {n, n / 16});
+                const auto tiles = ((rows + 127) / 128) * ((cols + 127) / 128);
+                check_dense_allocations(model::mxfp8_planes(rows, cols, true),
+                                        {n, n / 32, 512u * tiles});
+            }
+        }
+    }
+    SEPPIA_TEST_THROWS(model::matrix_elements(0, 4), std::runtime_error);
+    SEPPIA_TEST_THROWS(model::row_quant_planes(32, -1), std::runtime_error);
+    SEPPIA_TEST_THROWS(model::nvfp4_planes(16, 15), std::runtime_error);
+    SEPPIA_TEST_THROWS(model::mxfp8_planes(32, 16, true), std::runtime_error);
+    SEPPIA_TEST_THROWS(model::split_q8_planes(32, 31), std::runtime_error);
+    SEPPIA_TEST_THROWS(model::add_matrix_rows(-1, 32), std::runtime_error);
+    SEPPIA_TEST_THROWS(model::add_matrix_rows(std::numeric_limits<int>::max(), 1),
+                       std::runtime_error);
+    const model::DensePlanes overflow{std::numeric_limits<std::size_t>::max() - 255u, 256u};
+    SEPPIA_TEST_THROWS(overflow.reserved_bytes(), std::overflow_error);
 }
 
 using weights::Storage;
@@ -936,6 +1022,7 @@ void test_tensor_conservation_zero_silent_drops() {
 
 int main() {
     return seppia::test::run("models_footprint_conservation", [] {
+        test_dense_allocations();
         test_registry_caps_ssot();
         test_all_families_safetensors_and_gguf_conservation();
         test_encoded_checkpoint_matrix();

@@ -5,6 +5,7 @@
 #include "core/checkpoint.h"
 #include "core/gguf.h"
 #include "core/math.h"
+#include "kernels/dense/dense.h"
 #include "seppia/weights.h"
 #include "seppia/weights_policy.h"
 
@@ -12,6 +13,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <initializer_list>
+#include <limits>
 #include <optional>
 #include <span>
 #include <string>
@@ -22,6 +24,105 @@
 namespace seppia::model {
 
 inline constexpr std::size_t k_align_bytes = 256;
+
+struct DensePlanes {
+    std::size_t data_bytes = 0;
+    std::size_t scale_bytes = 0;
+    std::size_t swizzled_bytes = 0;
+
+    struct Buffers {
+        void* data;
+        void* scales;
+        void* swizzled;
+    };
+
+    template <class Alloc>
+    Buffers allocate(Alloc&& alloc) const {
+        return {alloc(data_bytes), scale_bytes ? alloc(scale_bytes) : nullptr,
+                swizzled_bytes ? alloc(swizzled_bytes) : nullptr};
+    }
+
+    template <class Heap>
+    Buffers bind(Heap& heap) const {
+        return allocate([&](std::size_t n) { return heap.alloc(n, k_align_bytes); });
+    }
+
+    constexpr std::size_t payload_bytes() const noexcept {
+        return data_bytes + scale_bytes + swizzled_bytes;
+    }
+
+    std::size_t reserved_bytes() const {
+        auto bump = Bump::measure();
+        bind(bump);
+        return bump.used_bytes(k_align_bytes);
+    }
+};
+
+inline int add_matrix_rows(int rows, int extra) {
+    SEPPIA_CHECK(rows >= 0 && extra >= 0 && extra <= std::numeric_limits<int>::max() - rows,
+                 "invalid stacked matrix rows");
+    return rows + extra;
+}
+
+inline std::size_t matrix_elements(int rows, int cols) {
+    SEPPIA_CHECK(rows > 0 && cols > 0, "dense matrix dimensions must be positive");
+    SEPPIA_CHECK(static_cast<std::size_t>(rows) <=
+                     std::numeric_limits<std::size_t>::max() / sizeof(float) /
+                         static_cast<std::size_t>(cols),
+                 "dense matrix size overflow");
+    return static_cast<std::size_t>(rows) * static_cast<std::size_t>(cols);
+}
+
+inline DensePlanes row_quant_planes(int rows, int cols) {
+    return {matrix_elements(rows, cols), static_cast<std::size_t>(rows) * sizeof(float)};
+}
+
+inline DensePlanes split_q8_planes(int rows, int cols) {
+    SEPPIA_CHECK((cols % 32) == 0, "q8_0 requires groups of 32");
+    const auto elems = matrix_elements(rows, cols);
+    return {elems, elems / 32u * sizeof(uint16_t)};
+}
+
+inline DensePlanes nvfp4_planes(int rows, int cols) {
+    SEPPIA_CHECK((cols % 16) == 0, "nvfp4 requires groups of 16");
+    const auto elems = matrix_elements(rows, cols);
+    return {elems / 2u, elems / 16u};
+}
+
+inline DensePlanes mxfp8_planes(int rows, int cols, bool has_swizzle) {
+    SEPPIA_CHECK((cols % 32) == 0, "mxfp8 requires groups of 32");
+    const auto elems = matrix_elements(rows, cols);
+    return {elems, elems / 32u,
+            has_swizzle ? kernels::dense::mxfp8_swizzled_scale_bytes(rows, cols) : 0u};
+}
+
+constexpr weights::DenseFormat resolve_online_format(weights::DenseFormat fmt,
+                                                      const gpu::Facts& facts) noexcept {
+    using F = weights::DenseFormat;
+    if (fmt == F::mxfp8 && !facts.has_block_scaled_mma) fmt = F::fp8;
+    return fmt == F::fp8 && !facts.has_fp8 ? F::int8 : fmt;
+}
+
+constexpr weights::DenseFormat resolve_head_format(weights::DenseFormat fmt,
+                                                    const gpu::Facts& facts) noexcept {
+    using F = weights::DenseFormat;
+    return resolve_online_format(fmt == F::mxfp8 ? F::fp8 : fmt, facts);
+}
+
+constexpr bool can_quantize_mxfp8_rows(int rows, int cols) noexcept {
+    return rows >= 32 && cols > 0 && (cols % 32) == 0;
+}
+
+inline DensePlanes stacked_float_planes(weights::DenseFormat fmt, int rows, int cols) {
+    using F = weights::DenseFormat;
+    if (fmt == F::mxfp8 && can_quantize_mxfp8_rows(rows, cols)) {
+        return mxfp8_planes(rows, cols, rows >= 64 && (rows % 16) == 0 && cols >= 256);
+    }
+    if (rows >= 32 && (cols % 16) == 0 && (fmt == F::fp8 || fmt == F::int8)) {
+        return row_quant_planes(rows, cols);
+    }
+    return {matrix_elements(rows, cols) * sizeof(uint16_t)};
+}
 
 constexpr std::optional<weights::DenseFormat> storage_to_dense(weights::Storage s) noexcept {
     switch (s) {

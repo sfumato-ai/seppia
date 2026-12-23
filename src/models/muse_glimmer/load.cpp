@@ -285,7 +285,7 @@ class Loader {
         SEPPIA_CHECK(names.size() == part_rows.size() && !names.empty(),
                      "muse_glimmer::load: invalid stacked dense parts");
         int total_rows = 0;
-        for (int r : part_rows) total_rows += r;
+        for (int r : part_rows) total_rows = model::add_matrix_rows(total_rows, r);
 
         const bool has_lora_target =
             lora_ != nullptr && !lora_key.empty() &&
@@ -587,23 +587,13 @@ class Loader {
                 return out;
             }
             if (fmt == weights::DenseFormat::q8_0) {
-                const std::size_t elems =
-                    static_cast<std::size_t>(total_rows) * static_cast<std::size_t>(cols);
-                const std::size_t n_blk = elems / 32u;
-                const std::vector<model::TensorUploadPart> parts =
-                    build_upload_parts(names, part_rows, cols, fmt);
-                void* qs = heap_.alloc(elems, k_align);
-                void* ds = heap_.alloc(n_blk * sizeof(uint16_t), k_align);
-                model::upload_split_q8_0_chunked(parts, total_rows, cols, qs, ds, uploader_,
-                                                 stream_);
-                weights::Dense out{};
-                out.data = qs;
-                out.scales = ds;
-                out.rows = total_rows;
-                out.cols = cols;
-                out.format = weights::DenseFormat::q8_0;
+                const auto parts = build_upload_parts(names, part_rows, cols, fmt);
+                const auto dst = model::split_q8_planes(total_rows, cols).bind(heap_);
+                model::upload_split_q8_0_chunked(parts, total_rows, cols, dst.data, dst.scales,
+                                                 uploader_, stream_);
                 record_format(fmt);
-                return out;
+                return weights::Dense{dst.data, dst.scales, nullptr, nullptr, total_rows, cols, 0,
+                                      fmt};
             }
             void* dst = heap_.alloc(total_raw, k_align);
             upload_parts_raw(names, part_rows, cols, fmt, static_cast<std::byte*>(dst));
@@ -639,25 +629,9 @@ class Loader {
         void* stage = ensure_stage(raw_stage_, bf16_bytes);
         upload_parts_as_bf16(names, part_rows, cols, stage);
         if (has_lora_target) fold_lora_bf16(lora_key, stage, total_rows, cols);
-        void* q_dst = heap_.alloc(static_cast<std::size_t>(total_rows) *
-                                      static_cast<std::size_t>(cols),
-                                  k_align);
-        void* s_dst = heap_.alloc(static_cast<std::size_t>(total_rows) * sizeof(float), k_align);
-        if (dst_fmt == weights::DenseFormat::fp8) {
-            kernels::dense::quantize_fp8_rows(stage, total_rows, cols, q_dst,
-                                              static_cast<float*>(s_dst), stream_);
-        } else {
-            kernels::dense::quantize_int8_rows(stage, total_rows, cols,
-                                               static_cast<uint8_t*>(q_dst),
-                                               static_cast<float*>(s_dst), stream_);
-        }
+        const auto dst = model::row_quant_planes(total_rows, cols).bind(heap_);
+        const auto out = model::quantize_dense_rows(stage, dst_fmt, total_rows, cols, dst, stream_);
         cuda::sync_setup(stream_);
-        weights::Dense out{};
-        out.data = q_dst;
-        out.scales = s_dst;
-        out.rows = total_rows;
-        out.cols = cols;
-        out.format = dst_fmt;
         record_format(dst_fmt);
         return out;
     }

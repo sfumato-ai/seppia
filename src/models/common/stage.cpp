@@ -96,6 +96,26 @@ const void* read_tensor_range(const checkpoint::Bundle& bundle, const checkpoint
 
 }  // namespace
 
+weights::Dense quantize_dense_rows(const void* bf16, weights::DenseFormat format, int rows,
+                                   int cols, DensePlanes::Buffers dst, Stream stream) {
+    SEPPIA_CHECK(dst.scales != nullptr, "missing dense quantization scales");
+    if (format == weights::DenseFormat::mxfp8) {
+        kernels::dense::quantize_mxfp8_rows(bf16, rows, rows, cols, static_cast<uint8_t*>(dst.data),
+                                            static_cast<uint8_t*>(dst.scales),
+                                            static_cast<uint8_t*>(dst.swizzled), stream);
+    } else if (format == weights::DenseFormat::int8) {
+        kernels::dense::quantize_int8_rows(bf16, rows, cols, dst.data,
+                                           static_cast<float*>(dst.scales), stream);
+    } else {
+        SEPPIA_CHECK(format == weights::DenseFormat::fp8, "unsupported dense quantization");
+        kernels::dense::quantize_fp8_rows(bf16, rows, cols, dst.data,
+                                          static_cast<float*>(dst.scales), stream);
+    }
+    weights::Dense out{dst.data, dst.scales, nullptr, nullptr, rows, cols, 0, format};
+    out.swizzled_scales = dst.swizzled;
+    return out;
+}
+
 void upload_repack_s8tc_chunked(std::span<const TensorUploadPart> parts, int total_rows, int cols,
                                 weights::DenseFormat fmt, void* dst_s8tc, cuda::Uploader& uploader,
                                 Stream stream, std::size_t max_stage_bytes) {
@@ -217,21 +237,21 @@ weights::Dense upload_gguf_nvfp4_dense_parts(
                          "parts (" +
                              ti->name + ")");
         }
-        copy_rows_total += parts[i].rows;
+        copy_rows_total = add_matrix_rows(copy_rows_total, parts[i].rows);
     }
     SEPPIA_CHECK(copy_rows_total <= total_rows,
                  "model::upload_gguf_nvfp4_dense_parts: part rows exceed total_rows");
 
-    const std::size_t total_code_bytes = static_cast<std::size_t>(total_rows) * code_row_bytes;
-    const std::size_t total_scale_bytes = static_cast<std::size_t>(total_rows) * scale_row_bytes;
-    auto* d_codes = static_cast<std::byte*>(alloc_dev(total_code_bytes));
-    auto* d_scales = static_cast<std::byte*>(alloc_dev(total_scale_bytes));
+    const DensePlanes planes = nvfp4_planes(total_rows, cols);
+    const auto dst = planes.allocate(alloc_dev);
+    auto* d_codes = static_cast<std::byte*>(dst.data);
+    auto* d_scales = static_cast<std::byte*>(dst.scales);
     if (copy_rows_total < total_rows) {
         const std::size_t copy_c = static_cast<std::size_t>(copy_rows_total) * code_row_bytes;
         const std::size_t copy_s = static_cast<std::size_t>(copy_rows_total) * scale_row_bytes;
-        CUDA_CHECK(cudaMemsetAsync(d_codes + copy_c, 0, total_code_bytes - copy_c,
+        CUDA_CHECK(cudaMemsetAsync(d_codes + copy_c, 0, planes.data_bytes - copy_c,
                                    static_cast<cudaStream_t>(stream)));
-        CUDA_CHECK(cudaMemsetAsync(d_scales + copy_s, 0, total_scale_bytes - copy_s,
+        CUDA_CHECK(cudaMemsetAsync(d_scales + copy_s, 0, planes.scale_bytes - copy_s,
                                    static_cast<cudaStream_t>(stream)));
     }
 

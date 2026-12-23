@@ -879,20 +879,16 @@ class Loader {
     weights::Dense load_stacked_float(std::initializer_list<StackedPart> parts, int cols,
                                       std::optional<weights::DenseFormat> force_fmt = std::nullopt) {
         int total_rows = 0;
-        for (const StackedPart& p : parts) total_rows += p.rows;
+        for (const StackedPart& p : parts) total_rows = model::add_matrix_rows(total_rows, p.rows);
         SEPPIA_CHECK(total_rows > 0 && cols > 0, "qwen4 load: invalid stacked float dims");
         const weights::DenseFormat req = force_fmt.value_or(target_dense_);
-        const bool is_mxfp8 =
-            (req == weights::DenseFormat::mxfp8) && total_rows >= 32 && (cols % 32) == 0;
-        const bool quantize =
-            is_mxfp8 || ((req == weights::DenseFormat::fp8 || req == weights::DenseFormat::int8) &&
-                         total_rows >= 32 && (cols % 16) == 0);
+        const auto planes = model::stacked_float_planes(req, total_rows, cols);
         const std::size_t row_b = static_cast<std::size_t>(cols) * sizeof(uint16_t);
         const std::size_t elems =
             static_cast<std::size_t>(total_rows) * static_cast<std::size_t>(cols);
 
-        if (!quantize) {
-            auto* d = static_cast<std::byte*>(heap_.alloc(elems * sizeof(uint16_t), 256));
+        if (planes.scale_bytes == 0) {
+            auto* d = static_cast<std::byte*>(planes.bind(heap_).data);
             int r_off = 0;
             for (const StackedPart& p : parts) {
                 const checkpoint::TensorInfo& ti = bundle_.require(p.name);
@@ -950,28 +946,10 @@ class Loader {
             host_stage_.flush(uploader_, stream_);
         };
 
-        void* q_dev = heap_.alloc(elems, 256);
-        const std::size_t sc_bytes =
-            is_mxfp8 ? (elems / 32u) : (static_cast<std::size_t>(total_rows) * sizeof(float));
-        void* sc_dev = heap_.alloc(sc_bytes, 256);
-        const bool want_swz = is_mxfp8 && total_rows >= 64 && (total_rows % 16) == 0 && cols >= 256;
-        void* sc_swz =
-            want_swz
-                ? heap_.alloc(kernels::dense::mxfp8_swizzled_scale_bytes(total_rows, cols), 256)
-                : nullptr;
+        const auto dst = planes.bind(heap_);
+        weights::Dense out{};
         auto run_quant = [&](const void* stage_ptr) {
-            if (is_mxfp8) {
-                kernels::dense::quantize_mxfp8_rows(stage_ptr, total_rows, total_rows, cols,
-                                                    static_cast<uint8_t*>(q_dev),
-                                                    static_cast<uint8_t*>(sc_dev),
-                                                    static_cast<uint8_t*>(sc_swz), stream_);
-            } else if (req == weights::DenseFormat::int8) {
-                kernels::dense::quantize_int8_rows(stage_ptr, total_rows, cols, q_dev,
-                                                   static_cast<float*>(sc_dev), stream_);
-            } else {
-                kernels::dense::quantize_fp8_rows(stage_ptr, total_rows, cols, q_dev,
-                                                  static_cast<float*>(sc_dev), stream_);
-            }
+            out = model::quantize_dense_rows(stage_ptr, req, total_rows, cols, dst, stream_);
         };
 
         if (stage_bytes <= k_quant_stage_retain_bytes) {
@@ -989,8 +967,6 @@ class Loader {
             run_quant(temp_stage.data());
             cuda::sync_setup(stream_);
         }
-        weights::Dense out{q_dev, sc_dev, nullptr, nullptr, total_rows, cols, 0, req};
-        out.swizzled_scales = sc_swz;
         return out;
     }
 
@@ -1294,13 +1270,10 @@ class Loader {
         weights::Dense out{};
         if (!float_base && force_fmt != weights::DenseFormat::bf16 && dense_fp8_repack_ &&
             allow_fp8_repack && rows >= 32 && (cols % 16) == 0) {
-            void* q_dev = heap_.alloc(elems, 256);
-            void* sc_dev = heap_.alloc(static_cast<std::size_t>(rows) * sizeof(float), 256);
-            kernels::dense::quantize_fp8_rows(wbf_ptr, rows, cols, q_dev,
-                                              static_cast<float*>(sc_dev), stream_);
-            out = weights::Dense{q_dev, sc_dev, nullptr, nullptr, rows, cols, 0,
-                                 weights::DenseFormat::fp8};
-            const std::size_t bytes = elems + static_cast<std::size_t>(rows) * sizeof(float);
+            const auto planes = model::row_quant_planes(rows, cols);
+            out = model::quantize_dense_rows(wbf_ptr, weights::DenseFormat::fp8, rows, cols,
+                                             planes.bind(heap_), stream_);
+            const auto bytes = planes.payload_bytes();
             lora_bytes_ += bytes;
             ++fp8_repack_count_;
             fp8_repack_bytes_ += bytes;
@@ -1320,44 +1293,16 @@ class Loader {
             lora_bytes_ += qs_b + ds_b;
         } else {
             const weights::DenseFormat req = force_fmt.value_or(target_dense_);
-            const bool is_mxfp8 =
-                (req == weights::DenseFormat::mxfp8) && rows >= 32 && (cols % 32) == 0;
-            const bool quantize =
-                is_mxfp8 || ((req == weights::DenseFormat::fp8 || req == weights::DenseFormat::int8) &&
-                             rows >= 32 && (cols % 16) == 0);
-            if (quantize) {
-                void* q_dev = heap_.alloc(elems, 256);
-                const std::size_t sc_bytes =
-                    is_mxfp8 ? (elems / 32u)
-                             : (static_cast<std::size_t>(rows) * sizeof(float));
-                void* sc_dev = heap_.alloc(sc_bytes, 256);
-                const bool want_swz =
-                    is_mxfp8 && rows >= 64 && (rows % 16) == 0 && cols >= 256;
-                const std::size_t swz_bytes =
-                    want_swz ? kernels::dense::mxfp8_swizzled_scale_bytes(rows, cols) : 0u;
-                void* sc_swz = want_swz ? heap_.alloc(swz_bytes, 256) : nullptr;
-                if (is_mxfp8) {
-                    kernels::dense::quantize_mxfp8_rows(wbf_ptr, rows, rows, cols,
-                                                        static_cast<uint8_t*>(q_dev),
-                                                        static_cast<uint8_t*>(sc_dev),
-                                                        static_cast<uint8_t*>(sc_swz), stream_);
-                } else if (req == weights::DenseFormat::int8) {
-                    kernels::dense::quantize_int8_rows(wbf_ptr, rows, cols, q_dev,
-                                                       static_cast<float*>(sc_dev), stream_);
-                } else {
-                    kernels::dense::quantize_fp8_rows(wbf_ptr, rows, cols, q_dev,
-                                                      static_cast<float*>(sc_dev), stream_);
-                }
-                out = weights::Dense{q_dev, sc_dev, nullptr, nullptr, rows, cols, 0, req};
-                out.swizzled_scales = sc_swz;
-                lora_bytes_ += elems + sc_bytes + swz_bytes;
+            const auto planes = model::stacked_float_planes(req, rows, cols);
+            const auto dst = planes.bind(heap_);
+            if (planes.scale_bytes != 0) {
+                out = model::quantize_dense_rows(wbf_ptr, req, rows, cols, dst, stream_);
             } else {
-                void* d = heap_.alloc(wbf_bytes, 256);
-                CUDA_CHECK(cudaMemcpyAsync(d, wbf_ptr, wbf_bytes, cudaMemcpyDeviceToDevice, stream_));
-                out = weights::Dense{d, nullptr, nullptr, nullptr, rows, cols, 0,
+                CUDA_CHECK(cudaMemcpyAsync(dst.data, wbf_ptr, wbf_bytes, cudaMemcpyDeviceToDevice, stream_));
+                out = weights::Dense{dst.data, nullptr, nullptr, nullptr, rows, cols, 0,
                                      weights::DenseFormat::bf16};
-                lora_bytes_ += wbf_bytes;
             }
+            lora_bytes_ += planes.payload_bytes();
         }
         if (temp_wbf || temp_raw || temp_fac) cuda::sync_setup(stream_);
         lora_applied_.insert(std::string(lora::strip_prefixes(name)));
@@ -1527,15 +1472,13 @@ class Loader {
         }
         kernels::dense::dequant_rows(src, bf16_ptr, stream_);
 
-        void* q_dev = heap_.alloc(elems, 256);
-        void* sc_dev = heap_.alloc(static_cast<std::size_t>(total_rows) * sizeof(float), 256);
-        kernels::dense::quantize_fp8_rows(bf16_ptr, total_rows, cols, q_dev,
-                                          static_cast<float*>(sc_dev), stream_);
+        const auto planes = model::row_quant_planes(total_rows, cols);
+        const auto out = model::quantize_dense_rows(bf16_ptr, weights::DenseFormat::fp8,
+                                                    total_rows, cols, planes.bind(heap_), stream_);
         if (temp_raw || temp_bf16) cuda::sync_setup(stream_);
         ++fp8_repack_count_;
-        fp8_repack_bytes_ += elems + static_cast<std::size_t>(total_rows) * sizeof(float);
-        return weights::Dense{q_dev, sc_dev, nullptr, nullptr, total_rows, cols, 0,
-                              weights::DenseFormat::fp8};
+        fp8_repack_bytes_ += planes.payload_bytes();
+        return out;
     }
 
     weights::Dense dense_stacked(std::initializer_list<StackedPart> spec, int cols,
@@ -1556,7 +1499,7 @@ class Loader {
                 return {};
             }
             parts.emplace_back(&ti, p.rows);
-            total_rows += p.rows;
+            total_rows = model::add_matrix_rows(total_rows, p.rows);
             total_bytes += ti.bytes;
         }
         const auto fmt = model::storage_to_dense(storage);
@@ -2872,13 +2815,7 @@ CheckpointLoad load_checkpoint_weights(const RuntimeConfig& cfg, const ModelConf
 
     auto w = std::make_unique<Weights>();
 
-    weights::DenseFormat dense_fmt = cfg.profile.precision.dense;
-    if (dense_fmt == weights::DenseFormat::mxfp8 && !cfg.facts.has_block_scaled_mma) {
-        dense_fmt = cfg.facts.has_fp8 ? weights::DenseFormat::fp8 : weights::DenseFormat::int8;
-    }
-    if (dense_fmt == weights::DenseFormat::fp8 && !cfg.facts.has_fp8) {
-        dense_fmt = weights::DenseFormat::int8;
-    }
+    const auto dense_fmt = model::resolve_online_format(cfg.profile.precision.dense, cfg.facts);
     const bool dense_fp8_repack = cfg.policy.dense_fp8_repack && cfg.facts.has_fp8;
     const bool allow_nvfp4_lt =
         cfg.facts.has_block_scaled_mma && kernels::blas::supports_nvfp4_gemm();
@@ -3073,12 +3010,7 @@ CheckpointLoad load_checkpoint_weights(const RuntimeConfig& cfg, const ModelConf
     const bool allow_head_s8tc =
         ld.is_gguf() && bundle.contains(head_name) &&
         bundle.require(head_name).storage == weights::Storage::q6_k;
-    weights::DenseFormat head_fmt =
-        (cfg.policy.head == weights::DenseFormat::mxfp8) ? weights::DenseFormat::fp8
-                                                         : cfg.policy.head;
-    if (head_fmt == weights::DenseFormat::fp8 && !cfg.facts.has_fp8) {
-        head_fmt = weights::DenseFormat::int8;
-    }
+    const auto head_fmt = model::resolve_head_format(cfg.policy.head, cfg.facts);
     w->lm_head =
         ld.dense(head_name, vocab, hidden, head_fmt, false, allow_head_s8tc, false, false);
     if (w->lm_head.format == weights::DenseFormat::nvfp4) {
@@ -3639,13 +3571,7 @@ std::unique_ptr<MtpWeights> load_mtp_weights(const RuntimeConfig& cfg, const Mod
 
     auto w = std::make_unique<MtpWeights>();
 
-    weights::DenseFormat dense_fmt = cfg.profile.precision.dense;
-    if (dense_fmt == weights::DenseFormat::mxfp8 && !cfg.facts.has_block_scaled_mma) {
-        dense_fmt = cfg.facts.has_fp8 ? weights::DenseFormat::fp8 : weights::DenseFormat::int8;
-    }
-    if (dense_fmt == weights::DenseFormat::fp8 && !cfg.facts.has_fp8) {
-        dense_fmt = weights::DenseFormat::int8;
-    }
+    const auto dense_fmt = model::resolve_online_format(cfg.profile.precision.dense, cfg.facts);
     const bool dense_fp8_repack = cfg.policy.dense_fp8_repack && cfg.facts.has_fp8;
     const bool allow_nvfp4_lt =
         cfg.facts.has_block_scaled_mma && kernels::blas::supports_nvfp4_gemm();
