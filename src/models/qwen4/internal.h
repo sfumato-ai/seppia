@@ -843,6 +843,8 @@ class Qwen4Runtime final : public ModelRuntime {
     void grow_kv_mapped(int target_tokens);
     void shrink_kv_mapped(int target_tokens);
     void stage_ple_from_slot(int slot, int slot_id, std::span<const int32_t> tokens);
+    void stage_ple_slot0_for_step(std::span<const int32_t> tokens);
+    bool allow_staged_ple_graph() const noexcept;
     void submit_ple_prefetch_rows(int slot, std::vector<int32_t> row_ids);
     void submit_ple_prefetch(int slot, std::span<const int32_t> tokens,
                              std::span<const int32_t> prev_tokens);

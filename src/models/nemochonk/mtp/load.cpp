@@ -570,9 +570,15 @@ std::unique_ptr<MtpWeights> load_mtp_weights(const NemochonkRuntime& rt,
         const auto* ed_ti = find_any(
             *bundle, {bp + "ffn_down_exps.weight", ml + "feed_forward.experts.w2.weight",
                       lml + "feed_forward.experts.w2.weight"});
+        const bool has_explicit_path =
+            settings.weights_path.has_value() && !settings.weights_path->empty();
+        const bool source_matches =
+            has_explicit_path
+                ? (!rt.weights().mtp_spill_source_path.empty() &&
+                   same_checkpoint_path(*settings.weights_path, rt.weights().mtp_spill_source_path))
+                : rt.weights().mtp_spill_source_path.empty();
         const bool use_tiered_mtp_spill =
-            (!settings.weights_path.has_value() || settings.weights_path->empty()) &&
-            rt.weights().mtp_spill_index >= 0 && rt.weights().spill_moe != nullptr;
+            rt.weights().mtp_spill_index >= 0 && rt.weights().spill_moe != nullptr && source_matches;
         if (use_tiered_mtp_spill) {
             w->moe.experts = rt.weights().spill_moe->layer_gpu_view(rt.weights().mtp_spill_index);
             w->moe.spill_index = rt.weights().mtp_spill_index;

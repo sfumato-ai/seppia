@@ -2358,109 +2358,140 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
     }
 
     int mtp_spill_idx = -1;
+    std::filesystem::path mtp_spill_source_path;
     if (use_hybrid_spill && !spill_descs.empty() && spill_plan.mtp_vram_slots > 0 &&
-        spill_plan.mtp_vram_slots < m.experts && w->has_embedded_mtp && arch.mtp.is_moe) {
-        const bool mtp_w2_col =
-            (arch.moe_latent_dim % 128) == 0 && (arch.moe_inter_size % 32) == 0;
-        auto push_mtp_spill_desc = [&](std::shared_ptr<std::vector<std::byte>> h1,
-                                       std::shared_ptr<std::vector<std::byte>> h2,
-                                       std::size_t w1_s, std::size_t w2_s) {
-            weights::Expert mexp{};
-            mexp.w13 = h1->data();
-            mexp.w2 = h2->data();
-            mexp.w13_format = weights::ExpertFormat::mxfp4;
-            mexp.w2_format = weights::ExpertFormat::mxfp4;
-            mexp.w2_layout = mtp_w2_col ? weights::ExpertLayout::mxfp4_col_g32
-                                        : weights::ExpertLayout::row_major;
-            mexp.gate_up = weights::GateUpLayout::nongated;
-            spill_host_owners.push_back(std::move(h1));
-            spill_host_owners.push_back(std::move(h2));
-            SpillMoeLayerDesc desc{};
-            desc.layer = n_blocks;
-            desc.vram_slots = std::clamp(spill_plan.mtp_vram_slots, 1, m.experts - 1);
-            desc.slot_weight = k_mtp_moe_slot_weight;
-            desc.w13_stride_bytes = w1_s;
-            desc.w2_stride_bytes = w2_s;
-            desc.host_experts = mexp;
-            desc.is_host_unpinned = true;
-            desc.is_drafter_layer = true;
-            desc.shape = kernels::MoeShape{
-                .hidden = arch.moe_latent_dim,
-                .inter = arch.moe_inter_size,
-                .experts = m.experts,
-                .top_k = m.top_k,
-                .softcap_act = false,
-                .swiglu_limit = 0.0f,
-                .act = kernels::MoeAct::squared_relu_tanh,
-                .act_clamp = arch.act_clamp,
+        spill_plan.mtp_vram_slots < m.experts && arch.mtp.is_moe) {
+        const MtpExpertSource mtp_src =
+            resolve_mtp_mxfp4_source(&bundle, n_blocks, cfg.drafter_path, cfg.extra_weights);
+        if (mtp_src.is_tierable_mxfp4) {
+            const bool mtp_w2_col =
+                (arch.moe_latent_dim % 128) == 0 && (arch.moe_inter_size % 32) == 0;
+            auto push_mtp_spill_desc = [&](std::shared_ptr<std::vector<std::byte>> h1,
+                                           std::shared_ptr<std::vector<std::byte>> h2,
+                                           std::size_t w1_s, std::size_t w2_s) {
+                weights::Expert mexp{};
+                mexp.w13 = h1->data();
+                mexp.w2 = h2->data();
+                mexp.w13_format = weights::ExpertFormat::mxfp4;
+                mexp.w2_format = weights::ExpertFormat::mxfp4;
+                mexp.w2_layout = mtp_w2_col ? weights::ExpertLayout::mxfp4_col_g32
+                                            : weights::ExpertLayout::row_major;
+                mexp.gate_up = weights::GateUpLayout::nongated;
+                spill_host_owners.push_back(std::move(h1));
+                spill_host_owners.push_back(std::move(h2));
+                SpillMoeLayerDesc desc{};
+                desc.layer = n_blocks;
+                desc.vram_slots = std::clamp(spill_plan.mtp_vram_slots, 1, m.experts - 1);
+                desc.slot_weight = k_mtp_moe_slot_weight;
+                desc.w13_stride_bytes = w1_s;
+                desc.w2_stride_bytes = w2_s;
+                desc.host_experts = mexp;
+                desc.is_host_unpinned = true;
+                desc.is_drafter_layer = true;
+                desc.shape = kernels::MoeShape{
+                    .hidden = arch.moe_latent_dim,
+                    .inter = arch.moe_inter_size,
+                    .experts = m.experts,
+                    .top_k = m.top_k,
+                    .softcap_act = false,
+                    .swiglu_limit = 0.0f,
+                    .act = kernels::MoeAct::squared_relu_tanh,
+                    .act_clamp = arch.act_clamp,
+                };
+                mtp_spill_idx = static_cast<int>(spill_descs.size());
+                spill_descs.push_back(desc);
+                if (!mtp_src.is_embedded) mtp_spill_source_path = mtp_src.path;
             };
-            mtp_spill_idx = static_cast<int>(spill_descs.size());
-            spill_descs.push_back(desc);
-        };
-        if (is_gguf) {
-            const std::string mpfx = "blk." + std::to_string(n_blocks) + ".";
-            const checkpoint::TensorInfo* mu = bundle.find(mpfx + "ffn_up_exps.weight");
-            const checkpoint::TensorInfo* md = bundle.find(mpfx + "ffn_down_exps.weight");
-            if (mu != nullptr && md != nullptr && mu->storage == weights::Storage::mxfp4 &&
-                md->storage == weights::Storage::mxfp4) {
-                const std::size_t w1_s = mu->bytes / static_cast<std::size_t>(m.experts);
-                const std::size_t w2_s = md->bytes / static_cast<std::size_t>(m.experts);
-                auto h1 = std::make_shared<std::vector<std::byte>>(mu->bytes);
-                auto h2 = std::make_shared<std::vector<std::byte>>(md->bytes);
-                bundle.read_bytes(mu->name, h1->data(), h1->size());
-                bundle.read_bytes(md->name, h2->data(), h2->size());
-                if (mtp_w2_col) {
-                    repack_mxfp4_experts_col_g32_inplace(
-                        reinterpret_cast<uint8_t*>(h2->data()), m.experts, arch.moe_latent_dim,
-                        arch.moe_inter_size, repack_threads);
-                }
-                push_mtp_spill_desc(std::move(h1), std::move(h2), w1_s, w2_s);
+            std::unique_ptr<checkpoint::Bundle> sidecar_mtp_bundle;
+            const checkpoint::Bundle* mtp_bundle = &bundle;
+            if (!mtp_src.is_embedded) {
+                sidecar_mtp_bundle = std::make_unique<checkpoint::Bundle>(mtp_src.path);
+                mtp_bundle = sidecar_mtp_bundle.get();
             }
-        } else if (ctx.find_canonical("mtp.blk.0.experts.0.w1.weight") != nullptr) {
-            const std::size_t w1_tot = st_w1_exp_bytes * static_cast<std::size_t>(m.experts);
-            const std::size_t w2_tot = st_w2_exp_bytes * static_cast<std::size_t>(m.experts);
-            auto h1 = std::make_shared<std::vector<std::byte>>(w1_tot);
-            auto h2 = std::make_shared<std::vector<std::byte>>(w2_tot);
-            parallel_for_chunks(m.experts, repack_threads, [&](int beg, int end) {
-                std::vector<uint8_t> raw_w;
-                std::vector<uint8_t> raw_s;
-                for (int e = beg; e < end; ++e) {
-                    const std::string ep = "mtp.blk.0.experts." + std::to_string(e) + ".";
-                    const checkpoint::TensorInfo* w1_ti = ctx.find_canonical(ep + "w1.weight");
-                    const checkpoint::TensorInfo* s1_ti =
-                        ctx.find_canonical(ep + "w1.weight_scale");
-                    const checkpoint::TensorInfo* w2_ti = ctx.find_canonical(ep + "w2.weight");
-                    const checkpoint::TensorInfo* s2_ti =
-                        ctx.find_canonical(ep + "w2.weight_scale");
-                    SEPPIA_CHECK(w1_ti && s1_ti && w2_ti && s2_ti,
-                                 "nemochonk::load: missing embedded MTP MXFP4 expert tensor");
-                    raw_w.resize(w1_ti->bytes);
-                    raw_s.resize(s1_ti->bytes);
-                    bundle.read_bytes(w1_ti->name, raw_w.data(), raw_w.size());
-                    bundle.read_bytes(s1_ti->name, raw_s.data(), raw_s.size());
-                    repack_mxfp4_even_odd_to_split_half(
-                        raw_w.data(), raw_s.data(),
-                        h1->data() + static_cast<std::size_t>(e) * st_w1_exp_bytes,
-                        arch.moe_inter_size, arch.moe_latent_dim);
-
-                    raw_w.resize(w2_ti->bytes);
-                    raw_s.resize(s2_ti->bytes);
-                    bundle.read_bytes(w2_ti->name, raw_w.data(), raw_w.size());
-                    bundle.read_bytes(s2_ti->name, raw_s.data(), raw_s.size());
-                    std::byte* const dst_w2 =
-                        h2->data() + static_cast<std::size_t>(e) * st_w2_exp_bytes;
+            if (mtp_src.is_gguf) {
+                const std::string mpfx = "blk." + std::to_string(n_blocks) + ".";
+                const checkpoint::TensorInfo* mu = mtp_bundle->find(mpfx + "ffn_up_exps.weight");
+                const checkpoint::TensorInfo* md = mtp_bundle->find(mpfx + "ffn_down_exps.weight");
+                if (mu != nullptr && md != nullptr && mu->storage == weights::Storage::mxfp4 &&
+                    md->storage == weights::Storage::mxfp4) {
+                    const std::size_t w1_s = mu->bytes / static_cast<std::size_t>(m.experts);
+                    const std::size_t w2_s = md->bytes / static_cast<std::size_t>(m.experts);
+                    auto h1 = std::make_shared<std::vector<std::byte>>(mu->bytes);
+                    auto h2 = std::make_shared<std::vector<std::byte>>(md->bytes);
+                    mtp_bundle->read_bytes(mu->name, h1->data(), h1->size());
+                    mtp_bundle->read_bytes(md->name, h2->data(), h2->size());
                     if (mtp_w2_col) {
-                        repack_mxfp4_even_odd_to_col_g32(
-                            raw_w.data(), raw_s.data(), reinterpret_cast<uint8_t*>(dst_w2),
-                            arch.moe_latent_dim, arch.moe_inter_size);
-                    } else {
-                        repack_mxfp4_even_odd_to_split_half(
-                            raw_w.data(), raw_s.data(), dst_w2, arch.moe_latent_dim,
-                            arch.moe_inter_size);
+                        repack_mxfp4_experts_col_g32_inplace(
+                            reinterpret_cast<uint8_t*>(h2->data()), m.experts, arch.moe_latent_dim,
+                            arch.moe_inter_size, repack_threads);
                     }
+                    push_mtp_spill_desc(std::move(h1), std::move(h2), w1_s, w2_s);
                 }
-            });
-            push_mtp_spill_desc(std::move(h1), std::move(h2), st_w1_exp_bytes, st_w2_exp_bytes);
+            } else {
+                std::unordered_map<std::string, std::string> sidecar_st_map;
+                const std::unordered_map<std::string, std::string>* mtp_st_map = &ctx.st_map;
+                if (!mtp_src.is_embedded) {
+                    std::vector<std::string_view> sidecar_names;
+                    for (std::string_view nm : mtp_bundle->names()) sidecar_names.push_back(nm);
+                    sidecar_st_map = build_safetensors_key_map(sidecar_names, arch.schedule);
+                    mtp_st_map = &sidecar_st_map;
+                }
+                auto find_mtp_canon = [&](std::string_view canon) -> const checkpoint::TensorInfo* {
+                    const auto it = mtp_st_map->find(std::string(canon));
+                    if (it == mtp_st_map->end()) return nullptr;
+                    return mtp_bundle->find(it->second);
+                };
+                if (find_mtp_canon("mtp.blk.0.experts.0.w1.weight") != nullptr &&
+                    find_mtp_canon("mtp.blk.0.experts.0.w1.weight_scale") != nullptr) {
+                    const std::size_t w1_tot = st_w1_exp_bytes * static_cast<std::size_t>(m.experts);
+                    const std::size_t w2_tot = st_w2_exp_bytes * static_cast<std::size_t>(m.experts);
+                    auto h1 = std::make_shared<std::vector<std::byte>>(w1_tot);
+                    auto h2 = std::make_shared<std::vector<std::byte>>(w2_tot);
+                    parallel_for_chunks(m.experts, repack_threads, [&](int beg, int end) {
+                        std::vector<uint8_t> raw_w;
+                        std::vector<uint8_t> raw_s;
+                        for (int e = beg; e < end; ++e) {
+                            const std::string ep = "mtp.blk.0.experts." + std::to_string(e) + ".";
+                            const checkpoint::TensorInfo* w1_ti =
+                                find_mtp_canon(ep + "w1.weight");
+                            const checkpoint::TensorInfo* s1_ti =
+                                find_mtp_canon(ep + "w1.weight_scale");
+                            const checkpoint::TensorInfo* w2_ti =
+                                find_mtp_canon(ep + "w2.weight");
+                            const checkpoint::TensorInfo* s2_ti =
+                                find_mtp_canon(ep + "w2.weight_scale");
+                            SEPPIA_CHECK(w1_ti && s1_ti && w2_ti && s2_ti,
+                                         "nemochonk::load: missing MTP MXFP4 expert tensor");
+                            raw_w.resize(w1_ti->bytes);
+                            raw_s.resize(s1_ti->bytes);
+                            mtp_bundle->read_bytes(w1_ti->name, raw_w.data(), raw_w.size());
+                            mtp_bundle->read_bytes(s1_ti->name, raw_s.data(), raw_s.size());
+                            repack_mxfp4_even_odd_to_split_half(
+                                raw_w.data(), raw_s.data(),
+                                h1->data() + static_cast<std::size_t>(e) * st_w1_exp_bytes,
+                                arch.moe_inter_size, arch.moe_latent_dim);
+
+                            raw_w.resize(w2_ti->bytes);
+                            raw_s.resize(s2_ti->bytes);
+                            mtp_bundle->read_bytes(w2_ti->name, raw_w.data(), raw_w.size());
+                            mtp_bundle->read_bytes(s2_ti->name, raw_s.data(), raw_s.size());
+                            std::byte* const dst_w2 =
+                                h2->data() + static_cast<std::size_t>(e) * st_w2_exp_bytes;
+                            if (mtp_w2_col) {
+                                repack_mxfp4_even_odd_to_col_g32(
+                                    raw_w.data(), raw_s.data(), reinterpret_cast<uint8_t*>(dst_w2),
+                                    arch.moe_latent_dim, arch.moe_inter_size);
+                            } else {
+                                repack_mxfp4_even_odd_to_split_half(
+                                    raw_w.data(), raw_s.data(), dst_w2, arch.moe_latent_dim,
+                                    arch.moe_inter_size);
+                            }
+                        }
+                    });
+                    push_mtp_spill_desc(std::move(h1), std::move(h2), st_w1_exp_bytes,
+                                        st_w2_exp_bytes);
+                }
+            }
         }
     }
 
@@ -2478,6 +2509,7 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
         scfg.host_owners = std::move(spill_host_owners);
         w->spill_moe = SpillMoe::create(scfg, cfg.facts, stream);
         w->mtp_spill_index = mtp_spill_idx;
+        w->mtp_spill_source_path = std::move(mtp_spill_source_path);
         int total_vram_slots = 0;
         for (std::size_t si = 0; si < spill_layer_blocks.size(); ++si) {
             LayerWeights& lw = w->layers[static_cast<std::size_t>(spill_layer_blocks[si])];

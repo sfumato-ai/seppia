@@ -3315,8 +3315,9 @@ model::GraphCaptureResult Qwen4Runtime::run_step_graph(const StepGraphKey& key, 
     model::GraphCaptureResult replay{};
     if (allow_graph && graphs_enabled_) {
         if (state_->has_ple && weights_->ple_uva_dev_ptr == nullptr) {
-            SEPPIA_CHECK(state_->ple_active_slot == 0,
-                         "qwen4::run_step_graph: staged PLE graph requires ple_active_slot == 0");
+            SEPPIA_CHECK(state_->ple_active_slot == 0 && state_->ple_dev_raw[0].data() != nullptr,
+                         "qwen4::run_step_graph: staged PLE graph requires ple_active_slot == 0 "
+                         "and non-null ple_dev_raw[0]");
         }
         replay = model::capture_or_replay(step_graphs_, key, s, emit_body);
         const bool fb = (replay.status == model::GraphReplay::fallback);

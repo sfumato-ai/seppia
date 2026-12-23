@@ -195,6 +195,10 @@ class LiveEngine final : public Engine {
         models::RuntimeConfig cfg = make_runtime_config(
             resolved, facts, plan, resolved.options.use_pruned_unembed, enable_drafter);
         cfg.model = detected.config;
+        const bool has_embedded_mtp =
+            detected.config.has_mtp || detected.config.num_nextn_predict_layers > 0;
+        cfg.drafter_path =
+            discover_drafter_path(resolved, detected, enable_drafter, has_embedded_mtp);
         edit::Plan edit_plan = edit::load(resolved.options.edit, nullptr, cfg.model);
         runtime_ = models::open_model(cfg, std::move(edit_plan));
 

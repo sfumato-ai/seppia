@@ -1295,6 +1295,156 @@ void test_repack_cache_dir_skips_readonly_and_honors_qcache_off() {
     }
 }
 
+void test_sidecar_gguf_mtp_expert_tiering_ssot() {
+    namespace fs = std::filesystem;
+    test::TempDir tmp("nc_sidecar_mtp_tier");
+    const fs::path trunk_dir = tmp.child("UD-Q4_K_XL");
+    fs::create_directories(trunk_dir);
+    const fs::path trunk_gguf = trunk_dir / "nemochonk-trunk.gguf";
+    const fs::path sidecar_mxfp4 = tmp.child("mtp-mxfp4.gguf");
+    const fs::path sidecar_q8 = tmp.child("mtp-q8.gguf");
+
+    constexpr uint32_t k_ggml_q8_0 = 8u;
+    constexpr uint32_t k_ggml_bf16 = 30u;
+    constexpr uint32_t k_ggml_mxfp4 = 39u;
+    constexpr int k_experts = 16;
+    constexpr int k_top_k = 4;
+    constexpr int k_lat = 64;
+    constexpr int k_inter = 64;
+
+    const nc::Schedule sched = nc::parse_hybrid_pattern(nc::k_nano_pattern);
+    const std::size_t mxfp4_bytes =
+        static_cast<std::size_t>(k_experts) * static_cast<std::size_t>(k_inter) *
+        static_cast<std::size_t>(k_lat / 32) * 17u;
+    const std::size_t q8_bytes =
+        static_cast<std::size_t>(k_experts) * static_cast<std::size_t>(k_inter) *
+        static_cast<std::size_t>(k_lat / 32) * 34u;
+    const std::size_t eh_bytes = std::size_t{64} * 64u * 2u;
+    const std::vector<std::byte> mxfp4_blob(mxfp4_bytes, std::byte{0});
+    const std::vector<std::byte> q8_blob(q8_bytes, std::byte{0});
+    const std::vector<std::byte> eh_blob(eh_bytes, std::byte{0});
+    const std::vector<float> norm_blob(4, 1.0f);
+    const std::array<uint64_t, 3> exp_dims = {static_cast<uint64_t>(k_lat),
+                                              static_cast<uint64_t>(k_inter),
+                                              static_cast<uint64_t>(k_experts)};
+    const std::array<uint64_t, 2> eh_dims = {64u, 64u};
+
+    {
+        test::GgufWriter w;
+        const uint64_t n_tensors = 1u + static_cast<uint64_t>(sched.num_moe) * 2u;
+        w.header(n_tensors, 10);
+        w.kv_str("general.architecture", "nemochonk");
+        w.kv_u32("nemochonk.embedding_length", 3072u);
+        w.kv_u32("nemochonk.block_count", static_cast<uint32_t>(sched.num_blocks()));
+        w.kv_u32("nemochonk.attention.head_count", 16u);
+        w.kv_u32("nemochonk.attention.head_count_kv", 1u);
+        w.kv_str("nemochonk.hybrid_layer_pattern", nc::k_nano_pattern);
+        w.kv_u32("nemochonk.expert_count", static_cast<uint32_t>(k_experts));
+        w.kv_u32("nemochonk.expert_used_count", static_cast<uint32_t>(k_top_k));
+        w.kv_u32("nemochonk.moe_latent_size", static_cast<uint32_t>(k_lat));
+        w.kv_u32("nemochonk.expert_feed_forward_length", static_cast<uint32_t>(k_inter));
+        w.add_f32_tensor("output_norm.weight", {4}, norm_blob);
+        for (int b = 0; b < sched.num_blocks(); ++b) {
+            if (sched.blocks[static_cast<std::size_t>(b)].ffn != nc::FfnKind::moe) continue;
+            const std::string pfx = "blk." + std::to_string(b) + ".";
+            w.add_tensor(pfx + "ffn_up_exps.weight", exp_dims, k_ggml_mxfp4, mxfp4_blob);
+            w.add_tensor(pfx + "ffn_down_exps.weight", exp_dims, k_ggml_mxfp4, mxfp4_blob);
+        }
+        w.emit_tensors(32);
+        w.write_to(trunk_gguf);
+    }
+
+    auto write_sidecar = [&](const fs::path& dst, uint32_t exp_type,
+                             const std::vector<std::byte>& exp_buf) {
+        test::GgufWriter w;
+        w.header(3, 1);
+        w.kv_str("general.architecture", "nemochonk");
+        const std::string mpfx = "blk." + std::to_string(sched.num_blocks()) + ".";
+        w.add_tensor(mpfx + "nextn.eh_proj.weight", eh_dims, k_ggml_bf16, eh_blob);
+        w.add_tensor(mpfx + "ffn_up_exps.weight", exp_dims, exp_type, exp_buf);
+        w.add_tensor(mpfx + "ffn_down_exps.weight", exp_dims, exp_type, exp_buf);
+        w.emit_tensors(32);
+        w.write_to(dst);
+    };
+    write_sidecar(sidecar_mxfp4, k_ggml_mxfp4, mxfp4_blob);
+    write_sidecar(sidecar_q8, k_ggml_q8_0, q8_blob);
+
+    const fs::path sidecar_mxfp4_rel = trunk_dir / ".." / "mtp-mxfp4.gguf";
+    SEPPIA_TEST_CHECK(nc::same_checkpoint_path(sidecar_mxfp4, sidecar_mxfp4_rel));
+    SEPPIA_TEST_CHECK(!nc::same_checkpoint_path(sidecar_mxfp4, sidecar_q8));
+    SEPPIA_TEST_CHECK(nc::same_checkpoint_path(fs::path{}, fs::path{}));
+    SEPPIA_TEST_CHECK(!nc::same_checkpoint_path(fs::path{}, sidecar_mxfp4));
+
+    const checkpoint::Bundle trunk_bundle(trunk_gguf);
+    const std::size_t expected_mxfp4_bytes =
+        math::align_up(mxfp4_bytes, std::size_t{256}) * 2u;
+    const nc::MtpExpertSource src_mxfp4 = nc::resolve_mtp_mxfp4_source(
+        &trunk_bundle, sched.num_blocks(), sidecar_mxfp4_rel, {});
+    SEPPIA_TEST_CHECK(src_mxfp4.is_tierable_mxfp4);
+    SEPPIA_TEST_CHECK(!src_mxfp4.is_embedded);
+    SEPPIA_TEST_CHECK(src_mxfp4.is_gguf);
+    SEPPIA_TEST_CHECK(nc::same_checkpoint_path(src_mxfp4.path, sidecar_mxfp4));
+    SEPPIA_TEST_EQ(src_mxfp4.expert_file_bytes, expected_mxfp4_bytes);
+
+    const nc::MtpExpertSource src_q8 =
+        nc::resolve_mtp_mxfp4_source(&trunk_bundle, sched.num_blocks(), sidecar_q8, {});
+    SEPPIA_TEST_CHECK(!src_q8.is_tierable_mxfp4);
+    SEPPIA_TEST_EQ(src_q8.expert_file_bytes, std::size_t{0});
+
+    const models::DetectedModel det = models::detect_model(trunk_gguf);
+    SEPPIA_TEST_EQ(det.family, models::ArchFamily::nemochonk);
+    gpu::Facts sm89{};
+    sm89.cc_major = 8;
+    sm89.cc_minor = 9;
+    sm89.has_fp8 = true;
+
+    models::FootprintProbeInput in_mxfp4{};
+    in_mxfp4.model_path = trunk_gguf;
+    in_mxfp4.drafter_path = sidecar_mxfp4_rel;
+    in_mxfp4.facts = sm89;
+    in_mxfp4.profile.precision.dense = weights::DenseFormat::bf16;
+    in_mxfp4.profile.drafter = draft::Kind::mtp;
+    in_mxfp4.has_drafter = true;
+    const gpu::ModelFootprint fp_mxfp4 = models::probe_footprint(det, in_mxfp4);
+    SEPPIA_TEST_CHECK(fp_mxfp4.supports_cpu_miss_compute);
+    SEPPIA_TEST_EQ(fp_mxfp4.moe_layers.size(), static_cast<std::size_t>(sched.num_moe + 1));
+    SEPPIA_TEST_EQ(fp_mxfp4.moe_layers.back().layer, sched.num_blocks());
+    SEPPIA_TEST_NEAR(fp_mxfp4.moe_layers.back().slot_weight, nc::k_mtp_moe_slot_weight, 1e-6f);
+    SEPPIA_TEST_EQ(fp_mxfp4.drafter_bytes, math::align_up(eh_bytes, std::size_t{256}));
+
+    auto make_plan_from_fp = [&](const gpu::ModelFootprint& fp, int trunk_slots, int mtp_slots) {
+        gpu::MemoryPlan plan{};
+        plan.resolved_spill_mode = SpillMode::hybrid;
+        for (const gpu::LayerExpertFootprint& lf : fp.moe_layers) {
+            const int vram_s = (lf.layer == sched.num_blocks()) ? mtp_slots : trunk_slots;
+            plan.expert_layers.push_back(gpu::LayerExpertPlan{
+                .layer = lf.layer,
+                .primary_vram_slots = vram_s,
+                .ram_slots = lf.experts - vram_s,
+            });
+        }
+        return plan;
+    };
+
+    const nc::MoeSpillSlotPlan slots_mxfp4 = nc::resolve_moe_spill_slots(
+        make_plan_from_fp(fp_mxfp4, 6, 10), sched, k_experts, k_top_k);
+    SEPPIA_TEST_CHECK(slots_mxfp4.is_spilled);
+    SEPPIA_TEST_EQ(slots_mxfp4.mtp_vram_slots, 10);
+
+    models::FootprintProbeInput in_q8 = in_mxfp4;
+    in_q8.drafter_path = sidecar_q8;
+    const gpu::ModelFootprint fp_q8 = models::probe_footprint(det, in_q8);
+    SEPPIA_TEST_EQ(fp_q8.moe_layers.size(), static_cast<std::size_t>(sched.num_moe));
+    SEPPIA_TEST_EQ(fp_q8.drafter_bytes,
+                   math::align_up(eh_bytes, std::size_t{256}) +
+                       math::align_up(q8_bytes, std::size_t{256}) * 2u);
+
+    const nc::MoeSpillSlotPlan slots_q8 = nc::resolve_moe_spill_slots(
+        make_plan_from_fp(fp_q8, 6, 10), sched, k_experts, k_top_k);
+    SEPPIA_TEST_CHECK(slots_q8.is_spilled);
+    SEPPIA_TEST_EQ(slots_q8.mtp_vram_slots, -1);
+}
+
 }  // namespace
 
 int main() {
@@ -1314,5 +1464,6 @@ int main() {
     test_gguf_vision_probe_and_mmproj_metadata();
     test_prefill_chunk_ceiling_invariants();
     test_repack_cache_dir_skips_readonly_and_honors_qcache_off();
+    test_sidecar_gguf_mtp_expert_tiering_ssot();
     return 0;
 }

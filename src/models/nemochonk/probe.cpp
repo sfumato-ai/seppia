@@ -95,12 +95,6 @@ constexpr std::array<std::string_view, 5> k_nemochonk_vision_prefixes = {
     "mm_embeddings.vision_language_projection.",
 };
 
-bool bundle_has_mtp_keys(const checkpoint::Bundle& bundle, int trunk_blocks) noexcept {
-    for (const std::string_view name : bundle.names()) {
-        if (is_mtp_key(name, trunk_blocks)) return true;
-    }
-    return false;
-}
 bool bundle_has_mtp(const std::filesystem::path& path, int trunk_blocks) noexcept {
     if (path.empty()) return false;
     std::error_code ec;
@@ -379,30 +373,14 @@ gpu::ModelFootprint probe_nemochonk_footprint(const FootprintProbeInput& in) {
             }
         }
 
-        const bool tier_mtp_experts =
-            has_mtp && arch.mtp.is_moe && !fp.moe_layers.empty() && fp.supports_cpu_miss_compute;
-        if (tier_mtp_experts) {
-            std::size_t mtp_exp_file_bytes = 0;
-            if (has_bundle) {
-                const std::string mtp_blk_prefix =
-                    "blk." + std::to_string(arch.schedule.num_blocks()) + ".";
-                for (std::string_view nm : bundle.names()) {
-                    const bool is_st_mtp_exp =
-                        (nm.find("mtp_layers.") != std::string_view::npos &&
-                         nm.find(".experts.") != std::string_view::npos);
-                    const bool is_gguf_mtp_exp =
-                        (nm.starts_with(mtp_blk_prefix) &&
-                         nm.find("_exps") != std::string_view::npos);
-                    if (!is_st_mtp_exp && !is_gguf_mtp_exp) continue;
-                    if (const auto* ti = bundle.find(nm); ti != nullptr) {
-                        mtp_exp_file_bytes += math::align_up(ti->bytes, std::size_t{256});
-                    }
-                }
-            }
-            const std::size_t mtp_exp_bytes =
-                (mtp_exp_file_bytes > 0)
-                    ? mtp_exp_file_bytes
-                    : static_cast<std::size_t>(cfg.experts) * est_slab;
+        const MtpExpertSource mtp_src =
+            (has_mtp && arch.mtp.is_moe && !fp.moe_layers.empty() && fp.supports_cpu_miss_compute)
+                ? resolve_mtp_mxfp4_source(has_bundle ? &bundle : nullptr,
+                                           arch.schedule.num_blocks(), in.drafter_path,
+                                           in.extra_weights)
+                : MtpExpertSource{};
+        if (mtp_src.is_tierable_mxfp4 && mtp_src.expert_file_bytes > 0) {
+            const std::size_t mtp_exp_bytes = mtp_src.expert_file_bytes;
             fp.drafter_bytes =
                 (fp.drafter_bytes > mtp_exp_bytes) ? (fp.drafter_bytes - mtp_exp_bytes) : 0u;
             fp.moe_layers.push_back(gpu::LayerExpertFootprint{

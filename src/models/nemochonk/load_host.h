@@ -1,5 +1,6 @@
 #pragma once
 
+#include "core/checkpoint.h"
 #include "core/os.h"
 #include "seppia/expert_types.h"
 #include "models/nemochonk/arch.h"
@@ -10,6 +11,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <optional>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -30,6 +32,28 @@ struct MoeSpillSlotPlan {
     std::vector<int> layer_vram_slots;
     std::vector<int> layer_fetch_scratch_slots;
 };
+
+struct MtpExpertSource {
+    bool is_tierable_mxfp4 = false;
+    bool is_embedded = false;
+    bool is_gguf = false;
+    std::filesystem::path path;
+    std::size_t expert_file_bytes = 0;
+};
+
+bool bundle_has_mtp_keys(const checkpoint::Bundle& bundle, int trunk_blocks) noexcept;
+
+bool same_checkpoint_path(const std::filesystem::path& a,
+                          const std::filesystem::path& b) noexcept;
+
+MtpExpertSource inspect_mtp_mxfp4_bundle(const checkpoint::Bundle& bundle, int trunk_blocks,
+                                         const std::filesystem::path& source_path,
+                                         bool is_embedded) noexcept;
+
+MtpExpertSource resolve_mtp_mxfp4_source(
+    const checkpoint::Bundle* trunk_bundle, int trunk_blocks,
+    const std::optional<std::filesystem::path>& drafter_path,
+    std::span<const std::filesystem::path> extra_weights) noexcept;
 
 struct alignas(4096) RepackedMxfp4Header {
     char magic[8]{'S', 'P', 'M', 'X', 'F', 'P', '4', '\0'};

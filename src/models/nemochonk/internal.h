@@ -45,6 +45,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <filesystem>
 #include <functional>
 #include <memory>
 #include <optional>
@@ -305,6 +306,7 @@ struct Weights {
     model::MoeCacheBank moe_cache;
     std::unique_ptr<SpillMoe> spill_moe;
     int mtp_spill_index = -1;
+    std::filesystem::path mtp_spill_source_path;
     int moe_host_layers = 0;
     std::size_t moe_host_bytes = 0;
 

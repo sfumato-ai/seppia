@@ -1109,6 +1109,7 @@ models::RuntimeConfig build_runtime_config(const ResolvedOptions& resolved, cons
     cfg.model_path = resolved.options.model_path;
     cfg.vision_path = resolved.options.vision_path;
     cfg.ple_path = resolved.options.ple_path;
+    cfg.drafter_path = resolved.options.drafter.weights_path;
     cfg.ple_io = (memory_plan.resolved_ple_io != PleIoPreference::auto_pick)
                      ? memory_plan.resolved_ple_io
                      : resolved.options.ple_io;

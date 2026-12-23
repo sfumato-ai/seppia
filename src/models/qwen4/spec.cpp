@@ -175,6 +175,19 @@ void Qwen4Runtime::set_inputs(std::span<const int32_t> tokens, int position) {
     state_->cur_pos = position;
 }
 
+bool Qwen4Runtime::allow_staged_ple_graph() const noexcept {
+    return !state_->has_ple || weights_->ple_uva_dev_ptr != nullptr ||
+           state_->ple_dev_raw[0].data() != nullptr;
+}
+
+void Qwen4Runtime::stage_ple_slot0_for_step(std::span<const int32_t> tokens) {
+    if (!state_->has_ple || weights_->ple_uva_dev_ptr != nullptr) return;
+    state_->ple_prefetch.drain();
+    stage_ple_from_slot(0, 0, tokens);
+    state_->ple_ready_event[0].wait(stream_.get());
+    state_->ple_active_slot = 0;
+}
+
 const float* Qwen4Runtime::run_step(int m) {
     SEPPIA_CHECK(m >= 1 && m <= k_max_decode_m, "qwen4::run_step: decode width out of range");
     sync_pending_draft_prompt();
@@ -185,16 +198,13 @@ const float* Qwen4Runtime::run_step(int m) {
                                             static_cast<std::size_t>(m));
     stage_embed_if_host(tok_span);
     const bool ple_uva = state_->has_ple && weights_->ple_uva_dev_ptr != nullptr;
-    if (state_->has_ple && !ple_uva) {
-        stage_ple_from_slot(0, 0, tok_span);
-        state_->ple_ready_event[0].wait(stream_.get());
-    }
+    stage_ple_slot0_for_step(tok_span);
     set_l2_window_suspended(false);
     const StepGraphKey key{
         static_cast<uint8_t>(m), StepHeadKind::dense_logits, StepKind::linear_decode,
         current_step_flags(slot0_block_table() != nullptr, wants_sparse_qsa(state_->cur_pos + m)),
         1};
-    (void)run_step_graph(key, !state_->has_ple || ple_uva);
+    (void)run_step_graph(key, allow_staged_ple_graph());
     if (state_->has_ple && !ple_uva) {
         state_->ple_consumed_event[0].record(stream_.get());
         state_->ple_dev_in_use[0] = true;
@@ -221,10 +231,7 @@ void Qwen4Runtime::run_greedy_step1() {
     const std::span<const int32_t> tok_span(state_->last_set_tokens.data(), 1);
     stage_embed_if_host(tok_span);
     const bool ple_uva = state_->has_ple && weights_->ple_uva_dev_ptr != nullptr;
-    if (state_->has_ple && !ple_uva) {
-        stage_ple_from_slot(0, 0, tok_span);
-        state_->ple_ready_event[0].wait(stream_.get());
-    }
+    stage_ple_slot0_for_step(tok_span);
     set_l2_window_suspended(false);
     const bool fast_greedy = kernels::dense::supports_s8tc_q6k_topk(weights_->lm_head, 1, 1) ||
                              state_->pruned_unembed.ready;
@@ -233,7 +240,7 @@ void Qwen4Runtime::run_greedy_step1() {
         StepKind::linear_decode,
         current_step_flags(slot0_block_table() != nullptr, wants_sparse_qsa(state_->cur_pos + 1)),
         1};
-    (void)run_step_graph(key, !state_->has_ple || ple_uva);
+    (void)run_step_graph(key, allow_staged_ple_graph());
     if (!fast_greedy) {
         nn::Ctx c = nn::Ctx::over(state_->decode_scratch.data(),
                                   state_->decode_scratch.capacity_bytes(), stream_.get());
@@ -800,7 +807,7 @@ SpecStats Qwen4Runtime::run_spec_decode(
                 snapshot_mega_rollback_state(round_pos, tree_m, stream_.get());
             }
             const auto verify_t0 = std::chrono::steady_clock::now();
-            const model::GraphCaptureResult replay = run_step_graph(key, true);
+            const model::GraphCaptureResult replay = run_step_graph(key, allow_staged_ple_graph());
             if (state_->has_ple && !ple_uva) {
                 state_->ple_consumed_event[0].record(stream_.get());
                 state_->ple_dev_in_use[0] = true;
@@ -898,10 +905,7 @@ SpecStats Qwen4Runtime::run_spec_decode(
                     set_inputs(tok_arr, round_pos);
                     ensure_kv_capacity(round_pos + 1);
                     stage_embed_if_host(tok_arr);
-                    if (state_->has_ple && !ple_uva) {
-                        stage_ple_from_slot(0, 0, tok_arr);
-                        state_->ple_ready_event[0].wait(stream_.get());
-                    }
+                    stage_ple_slot0_for_step(tok_arr);
                     const StepGraphKey key{
                         1,
                         use_fast_greedy ? StepHeadKind::pruned_argmax : StepHeadKind::pruned_topk,
@@ -909,7 +913,7 @@ SpecStats Qwen4Runtime::run_spec_decode(
                         current_step_flags(paged_slot0, wants_sparse_qsa(round_pos + 1), false),
                         1,
                     };
-                    (void)run_step_graph(key, !state_->has_ple || ple_uva);
+                    (void)run_step_graph(key, allow_staged_ple_graph());
                     if (use_fast_greedy) {
                         cuda::sync_download(stream_.get());
                         state_->step_in_in_flight = false;
@@ -1005,10 +1009,7 @@ SpecStats Qwen4Runtime::run_spec_decode(
             const std::span<const int32_t> tok_span(batch_tokens.data(),
                                                     static_cast<std::size_t>(exec_rows));
             stage_embed_if_host(tok_span);
-            if (state_->has_ple && !ple_uva) {
-                stage_ple_from_slot(0, 0, tok_span);
-                state_->ple_ready_event[0].wait(stream_.get());
-            }
+            stage_ple_slot0_for_step(tok_span);
             if (m <= k_max_decode_m) {
                 CUDA_CHECK(cudaMemcpyAsync(state_->dev_prop_tokens, state_->host_draft_tokens_pinned,
                                            static_cast<std::size_t>(k_draft) * sizeof(int32_t),
@@ -1047,7 +1048,7 @@ SpecStats Qwen4Runtime::run_spec_decode(
             const auto verify_t0 = std::chrono::steady_clock::now();
             const model::GraphCaptureResult replay = run_step_graph(
                 StepGraphKey{bucket_rows, head_kind, StepKind::solo_verify_only, step_flags, 1},
-                !state_->has_ple || ple_uva);
+                allow_staged_ple_graph());
             if (overlap_ctx_proj && drafter_ != nullptr && state_->dev_taps != nullptr) {
                 drafter_->note_context_preprojected(state_->dev_taps, exec_rows);
             }

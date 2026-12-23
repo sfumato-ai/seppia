@@ -1,8 +1,10 @@
 #include "models/nemochonk/load_host.h"
 
 #include "core/convert.h"
+#include "core/math.h"
 #include "core/perf.h"
 #include "models/nemochonk/arch.h"
+#include "models/nemochonk/names.h"
 
 #include <algorithm>
 #include <array>
@@ -721,6 +723,107 @@ MoeSpillSlotPlan resolve_moe_spill_slots(const gpu::MemoryPlan& plan, const Sche
         out.floor_slots = any_fetch_scratch ? 0 : std::min(final_min_lru, 1);
     }
     return out;
+}
+
+bool bundle_has_mtp_keys(const checkpoint::Bundle& bundle, int trunk_blocks) noexcept {
+    for (const std::string_view name : bundle.names()) {
+        if (is_mtp_key(name, trunk_blocks)) return true;
+    }
+    return false;
+}
+
+bool same_checkpoint_path(const std::filesystem::path& a,
+                          const std::filesystem::path& b) noexcept {
+    if (a.empty() && b.empty()) return true;
+    if (a.empty() || b.empty()) return false;
+    std::error_code ec;
+    if (std::filesystem::equivalent(a, b, ec) && !ec) return true;
+    ec.clear();
+    const std::filesystem::path ca = std::filesystem::weakly_canonical(a, ec);
+    if (ec) return a.lexically_normal() == b.lexically_normal();
+    const std::filesystem::path cb = std::filesystem::weakly_canonical(b, ec);
+    if (ec) return a.lexically_normal() == b.lexically_normal();
+    return ca == cb;
+}
+
+MtpExpertSource inspect_mtp_mxfp4_bundle(const checkpoint::Bundle& bundle, int trunk_blocks,
+                                         const std::filesystem::path& source_path,
+                                         bool is_embedded) noexcept {
+    MtpExpertSource out{};
+    out.is_embedded = is_embedded;
+    out.path = source_path;
+    if (bundle.gguf() != nullptr) {
+        out.is_gguf = true;
+        const std::string mpfx = "blk." + std::to_string(trunk_blocks) + ".";
+        const checkpoint::TensorInfo* mu = bundle.find(mpfx + "ffn_up_exps.weight");
+        const checkpoint::TensorInfo* md = bundle.find(mpfx + "ffn_down_exps.weight");
+        if (mu != nullptr && md != nullptr && mu->storage == weights::Storage::mxfp4 &&
+            md->storage == weights::Storage::mxfp4 && mu->bytes > 0 && md->bytes > 0) {
+            out.is_tierable_mxfp4 = true;
+            out.expert_file_bytes = math::align_up(mu->bytes, std::size_t{256}) +
+                                    math::align_up(md->bytes, std::size_t{256});
+        }
+        return out;
+    }
+
+    bool has_mxfp4_scales = false;
+    bool is_exl3 = false;
+    std::size_t bytes = 0;
+    for (const std::string_view nm : bundle.names()) {
+        if (nm.find("mtp_layers.") == std::string_view::npos ||
+            nm.find(".experts.") == std::string_view::npos) {
+            continue;
+        }
+        if (nm.ends_with(".qscale_act")) continue;
+        if (nm.ends_with(".trellis")) {
+            is_exl3 = true;
+            continue;
+        }
+        if (nm.ends_with(".weight_scale")) has_mxfp4_scales = true;
+        if (const checkpoint::TensorInfo* ti = bundle.find(nm); ti != nullptr) {
+            bytes += math::align_up(ti->bytes, std::size_t{256});
+        }
+    }
+    if (has_mxfp4_scales && !is_exl3 && bytes > 0) {
+        out.is_tierable_mxfp4 = true;
+        out.expert_file_bytes = bytes;
+    }
+    return out;
+}
+
+MtpExpertSource resolve_mtp_mxfp4_source(
+    const checkpoint::Bundle* trunk_bundle, int trunk_blocks,
+    const std::optional<std::filesystem::path>& drafter_path,
+    std::span<const std::filesystem::path> extra_weights) noexcept {
+    if (trunk_bundle != nullptr && bundle_has_mtp_keys(*trunk_bundle, trunk_blocks)) {
+        return inspect_mtp_mxfp4_bundle(*trunk_bundle, trunk_blocks, {}, true);
+    }
+    auto inspect_path = [&](const std::filesystem::path& p) noexcept
+        -> std::optional<MtpExpertSource> {
+        if (p.empty()) return std::nullopt;
+        std::error_code ec;
+        if (!std::filesystem::exists(p, ec) || ec) return std::nullopt;
+        try {
+            const checkpoint::Bundle sidecar(p);
+            if (!bundle_has_mtp_keys(sidecar, trunk_blocks)) return std::nullopt;
+            return inspect_mtp_mxfp4_bundle(sidecar, trunk_blocks, p, false);
+        } catch (...) {
+        }
+        return std::nullopt;
+    };
+    if (drafter_path.has_value() && !drafter_path->empty()) {
+        if (auto res = inspect_path(*drafter_path); res.has_value()) {
+            return *res;
+        }
+    }
+    for (const std::filesystem::path& ew : extra_weights) {
+        if (ew.empty()) continue;
+        if (drafter_path.has_value() && same_checkpoint_path(ew, *drafter_path)) continue;
+        if (auto res = inspect_path(ew); res.has_value()) {
+            return *res;
+        }
+    }
+    return MtpExpertSource{};
 }
 
 }  // namespace seppia::models::nemochonk
