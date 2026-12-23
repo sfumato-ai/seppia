@@ -292,6 +292,7 @@ class Loop {
     KvEvictPolicy ensure_kv_capacity(int need_pages, uint64_t protected_id = 0);
     int effective_prefill_chunk_tokens() const noexcept;
     bool try_grow_kv_pages(int min_needed_pages, int preferred_pages);
+    void restore_expert_cache(int mapped_pages);
     void maybe_reclaim_idle_vmm(bool force_now);
     struct LiveRateWindow {
         static constexpr int k_cap = 16;

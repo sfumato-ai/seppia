@@ -1,5 +1,7 @@
 #include "core/vmm.h"
 
+#include "core/capacity.h"
+#include "core/checked.h"
 #include "core/cuda_check.h"
 #include "core/math.h"
 
@@ -39,19 +41,21 @@ std::vector<VmmChunk> VmmReservoir::acquire(int device, std::size_t target_bytes
     if (target_bytes == 0 || granularity_bytes == 0) return out;
 
     std::lock_guard lock(mu_);
-    std::size_t remaining = target_bytes;
-    for (std::size_t i = pool_.size(); i > 0 && remaining > 0; --i) {
-        VmmChunk& cand = pool_[i - 1];
-        if (!cand || cand.device != device || cand.bytes == 0) continue;
-        if ((cand.bytes % granularity_bytes) != 0 || cand.bytes > remaining) continue;
-        remaining -= cand.bytes;
-        cached_bytes_ -= cand.bytes;
-        out.push_back(std::move(cand));
-        pool_.erase(pool_.begin() + static_cast<std::ptrdiff_t>(i - 1));
+    out.reserve(std::min(pool_.size(), target_bytes / granularity_bytes));
+    take_compatible(std::span(pool_), device, target_bytes, granularity_bytes, [&](std::size_t i) {
+        cached_bytes_ -= pool_[i].bytes;
+        out.push_back(std::move(pool_[i]));
         ++hits_;
-    }
+    });
+    std::erase_if(pool_, [](const auto& chunk) { return !chunk; });
     if (out.empty()) ++misses_;
     return out;
+}
+
+std::vector<VmmChunk> VmmReservoir::take_all() {
+    std::lock_guard lock(mu_);
+    cached_bytes_ = 0;
+    return std::exchange(pool_, {});
 }
 
 void VmmReservoir::trim_locked(std::size_t target_bytes) noexcept {
@@ -95,6 +99,101 @@ VmmReservoirStats VmmReservoir::stats() const noexcept {
     return VmmReservoirStats{cached_bytes_, pool_.size(), hits_, misses_, deposits_};
 }
 
+void transfer_vmm(std::span<Heap* const> heaps, std::span<const VmmTarget> targets,
+                  std::vector<VmmChunk>& pool) {
+    if (heaps.size() != targets.size()) throw std::logic_error("incomplete VMM plan");
+    const auto n = heaps.size();
+    std::vector<std::vector<VmmChunk>> chunks(n);
+    std::vector<std::size_t> before(n);
+    std::size_t capacity = pool.size();
+    for (std::size_t i = 0; i < n; ++i) {
+        auto* heap = heaps[i];
+        const auto& t = targets[i];
+        if (!heap || heap->is_fallback()) {
+            if (t.donated || t.cold || !t.borrowed.empty()) {
+                throw std::logic_error("unbacked VMM transfer");
+            }
+            continue;
+        }
+        before[i] = heap->mapped_bytes();
+        capacity = checked::add(capacity, t.donated);
+        const auto gran = heap->granularity_bytes();
+        if (t.bytes > heap->reserved_bytes() || t.bytes < heap->used_bytes() ||
+            !gran || t.cold % gran || t.bytes % gran ||
+            (t.bytes < before[i]) != (t.donated != 0) ||
+            (t.bytes > before[i]) != (t.cold != 0 || !t.borrowed.empty())) {
+            throw std::logic_error("invalid VMM transfer extent");
+        }
+        chunks[i].reserve(std::max(t.donated, checked::add(t.borrowed.size(), t.cold / gran)));
+        chunks[i].resize(t.borrowed.size());
+        for (auto bytes = t.cold; bytes; bytes -= gran) {
+            chunks[i].emplace_back(gran, heap->device());
+        }
+    }
+    pool.reserve(capacity);
+    if (std::ranges::any_of(targets, [](const auto& t) { return t.cold || !t.borrowed.empty(); })) {
+        memory_ledger().verify();
+    }
+    const auto cached = pool.size();
+    std::size_t bound = 0;
+    try {
+        for (std::size_t i = 0; i < n; ++i) {
+            if (!targets[i].donated) continue;
+            const auto keep = targets[i].bytes;
+            auto tail = heaps[i]->detach_tail_chunks(keep, before[i] - keep);
+            if (tail.size() != targets[i].donated || heaps[i]->mapped_bytes() != keep) {
+                heaps[i]->attach_tail_chunks(std::move(tail));
+                throw std::logic_error("VMM donor changed after planning");
+            }
+            for (auto& chunk : tail) pool.push_back(std::move(chunk));
+        }
+        for (; bound < n; ++bound) {
+            const auto& t = targets[bound];
+            auto& stage = chunks[bound];
+            if (stage.empty()) continue;
+            for (std::size_t j = 0; j < t.borrowed.size(); ++j) {
+                stage[j] = std::move(pool.at(t.borrowed[j]));
+            }
+            heaps[bound]->attach_tail_chunks(stage);
+        }
+        for (std::size_t i = 0; i < n; ++i) {
+            if (heaps[i] && !heaps[i]->is_fallback() && heaps[i]->mapped_bytes() != targets[i].bytes) {
+                throw std::logic_error("VMM transfer extent mismatch");
+            }
+        }
+    } catch (...) {
+        try {
+            for (std::size_t i = 0; i < n; ++i) {
+                auto& stage = chunks[i];
+                if (stage.empty()) continue;
+                if (i < bound) stage = heaps[i]->detach_tail_chunks(before[i], targets[i].bytes);
+                const auto& borrowed = targets[i].borrowed;
+                for (std::size_t j = 0; j < borrowed.size(); ++j) {
+                    if (stage.at(j)) pool.at(borrowed[j]) = std::move(stage[j]);
+                }
+                stage.clear();
+            }
+            std::size_t cursor = cached;
+            for (std::size_t i = 0; i < n; ++i) {
+                if (!heaps[i] || heaps[i]->is_fallback()) continue;
+                if (heaps[i]->mapped_bytes() < before[i]) {
+                    for (std::size_t j = 0; j < targets[i].donated; ++j) {
+                        chunks[i].push_back(std::move(pool.at(cursor++)));
+                    }
+                    heaps[i]->attach_tail_chunks(std::move(chunks[i]));
+                }
+                if (heaps[i]->mapped_bytes() != before[i]) {
+                    throw std::logic_error("VMM transfer rollback failed");
+                }
+            }
+            pool.resize(cached);
+        } catch (const admission::Exhausted&) {
+            throw std::logic_error("could not restore VMM donor backing");
+        }
+        throw;
+    }
+}
+
 void vmm_grow_elastic(Heap& heap, std::size_t target_bytes, VmmReservoir* reservoir,
                       std::size_t chunk_bytes) {
     const std::size_t prev_mapped = heap.mapped_bytes();
@@ -108,7 +207,7 @@ void vmm_grow_elastic(Heap& heap, std::size_t target_bytes, VmmReservoir* reserv
             std::vector<VmmChunk> warm = reservoir->acquire(heap.device(), need, gran);
             if (!warm.empty()) {
                 try {
-                    heap.attach_tail_chunks(std::move(warm));
+                    heap.attach_tail_chunks(warm);
                 } catch (...) {
                     reservoir->deposit(std::move(warm));
                     throw;
@@ -191,6 +290,7 @@ std::size_t grow_vmm_plane(Heap& heap, std::size_t total_bytes, std::size_t floo
             try {
                 heap.shrink(prev_mapped);
             } catch (...) {
+                memory_ledger().fail_cleanup("grow_vmm_plane rollback");
             }
         }
         throw;

@@ -1,6 +1,7 @@
 #include "l0_common.h"
 
 #include "core/arena.h"
+#include "core/capacity.h"
 #include "core/cuda_check.h"
 #include "core/dma_batch.h"
 #include "core/graph.h"
@@ -28,6 +29,7 @@
 #include <cstdio>
 #include <cstring>
 #include <limits>
+#include <optional>
 #include <stdexcept>
 #include <vector>
 
@@ -37,6 +39,58 @@ using namespace seppia;
 using namespace seppia::test::l0;
 
 constexpr std::size_t k_mib = std::size_t{1} << 20;
+
+void test_remapped_recovery(const GpuContext& ctx) {
+    if (!cuda::vmm_supported()) return;
+    namespace cache = kernels::moe::cache;
+    using admission::Ledger;
+    int device = 0;
+    CUDA_CHECK(cudaGetDevice(&device));
+    const admission::Resource resource{admission::ResourceKind::device, device};
+    auto& ledger = cuda::memory_ledger();
+    constexpr int experts = 4;
+    for (int target = 1; target <= experts; ++target) {
+        cuda::Arena arena(cache::bytes(experts, experts, 0));
+        auto table = cache::bind(arena.data(), experts, experts, 0, 1);
+        model::MoeCacheBank bank;
+        bank.layers.push_back({0, 1, experts, 1});
+        bank.tables.push_back(&table);
+        bank.layer_live_slots.push_back(1);
+        bank.layer_max_slots.push_back(experts);
+        auto& plane = bank.planes.emplace_back();
+        const auto unit = plane.heap.granularity_bytes();
+        plane.layer_index = 0;
+        plane.max_slots = experts;
+        plane.stride_bytes = plane.chunk_bytes = unit;
+        plane.heap.reserve(experts * unit);
+        plane.heap.grow(unit, unit);
+        bank.floor_slots = bank.live_slots = 1;
+        bank.max_slots = experts;
+        cache::seed(table, ctx.stream.get());
+        ctx.sync();
+        const auto owned = ledger.inspect(resource)->account.owned_bytes;
+        const auto after = owned + unit * (target - 1);
+        std::optional<Ledger::Budget> budget;
+        int attempts = 0;
+        int rollbacks = 0;
+        bank.fill(device, ctx.stream.get(), [&](bool direct) {
+            if (direct) {
+                ++attempts;
+                SEPPIA_TEST_EQ(table.live_slots, experts);
+                budget.emplace(ledger, std::vector<Ledger::Ceiling>{{resource, 0, after}});
+                throw admission::Exhausted(resource, "injected direct capture pressure", 1);
+            }
+            ++rollbacks;
+        });
+        SEPPIA_TEST_EQ(attempts, 1);
+        SEPPIA_TEST_EQ(rollbacks, 1);
+        SEPPIA_TEST_CHECK(table.active());
+        SEPPIA_TEST_EQ(table.live_slots, target);
+        SEPPIA_TEST_EQ(plane.heap.mapped_bytes(), unit * target);
+        SEPPIA_TEST_EQ(ledger.inspect(resource)->account.owned_bytes, after);
+        ledger.verify();
+    }
+}
 
 void test_elastic_vmm_roundtrip_and_oom_rollback(const GpuContext& ctx, bool skip_oom_inject) {
     if (!cuda::vmm_supported()) return;
@@ -89,8 +143,10 @@ void test_elastic_vmm_roundtrip_and_oom_rollback(const GpuContext& ctx, bool ski
             kernels::moe::cache::bind(table_arenas.back().data(), k_moe_experts, k_moe_max_slots, 0);
         kernels::moe::cache::seed(tables[static_cast<std::size_t>(l)], ctx.stream.get());
         bank.tables.push_back(&tables[static_cast<std::size_t>(l)]);
+        bank.layers.push_back({l, bank.floor_slots, k_moe_max_slots, 1});
         for (int p = 0; p < 2; ++p) {
             model::MoeCachePlane mp{};
+            mp.layer_index = static_cast<std::size_t>(l);
             mp.stride_bytes = k_moe_slot_stride;
             mp.fetch_scratch_slots = 0;
             mp.max_slots = k_moe_max_slots;
@@ -138,7 +194,30 @@ void test_elastic_vmm_roundtrip_and_oom_rollback(const GpuContext& ctx, bool ski
         .log_prefix = "l0_vmm",
     };
 
+    const auto denied = model::ElasticVmmController::grow(gctx, k_grow_pages);
+    SEPPIA_TEST_CHECK(denied.oom_clamped);
+    SEPPIA_TEST_EQ(denied.mapped_pages, k_init_pages);
+    SEPPIA_TEST_EQ(bank.live_slots, bank.max_slots);
+    SEPPIA_TEST_EQ(reservoir.cached_bytes(), std::size_t{0});
+
+    auto& ledger = cuda::memory_ledger();
+    const admission::Resource device{admission::ResourceKind::device, 0};
+    const auto owned = ledger.inspect(device).value().account.owned_bytes;
+    constexpr auto growth = k_kv_planes * (k_grow_pages - k_init_pages) * k_page_stride;
+    const auto lendable = 2 * k_moe_layers * (k_moe_max_slots - bank.floor_slots) * k_moe_slot_stride;
+    const auto cap = owned + growth - lendable;
+    gctx.vram_floor_bytes = free_baseline - growth;
+    {
+        admission::Ledger::Budget below(ledger, {{device, 0, cap - 1}});
+        const auto short_by_one = model::ElasticVmmController::grow(gctx, k_grow_pages);
+        SEPPIA_TEST_CHECK(short_by_one.oom_clamped);
+        SEPPIA_TEST_EQ(short_by_one.mapped_pages, k_init_pages);
+        SEPPIA_TEST_EQ(ledger.inspect(device).value().account.owned_bytes, owned);
+    }
+    admission::Ledger::Budget exact(ledger, {{device, 0, cap}});
     const model::ElasticVmmResult gres = model::ElasticVmmController::grow(gctx, k_grow_pages);
+    SEPPIA_TEST_EQ(ledger.inspect(device).value().account.owned_bytes, cap);
+    for (const auto& table : tables) SEPPIA_TEST_EQ(table.live_slots, bank.floor_slots);
     SEPPIA_TEST_CHECK(!gres.oom_clamped);
     SEPPIA_TEST_EQ(gres.mapped_pages, k_grow_pages);
     SEPPIA_TEST_CHECK(bank.live_slots < bank.max_slots);
@@ -164,6 +243,7 @@ void test_elastic_vmm_roundtrip_and_oom_rollback(const GpuContext& ctx, bool ski
     const model::ElasticVmmResult sres = model::ElasticVmmController::shrink(gctx, k_init_pages);
     SEPPIA_TEST_EQ(sres.mapped_pages, k_init_pages);
     SEPPIA_TEST_EQ(bank.live_slots, k_moe_max_slots);
+    SEPPIA_TEST_EQ(ledger.inspect(device).value().account.owned_bytes, owned);
     SEPPIA_TEST_EQ(reservoir.cached_bytes(), std::size_t{0});
 
     std::size_t free_after_shrink = 0;
@@ -238,6 +318,50 @@ void test_elastic_vmm_roundtrip_and_oom_rollback(const GpuContext& ctx, bool ski
 
     for (auto& h : kv_heaps) h.release();
     for (auto& mp : bank.planes) mp.heap.release();
+}
+
+void test_vmm_transfer_rollback(const GpuContext& ctx) {
+    if (!cuda::vmm_supported()) return;
+    const auto g = cuda::vmm_granularity_bytes();
+    cuda::Heap donor, first, second;
+    donor.reserve(3 * g);
+    donor.grow(3 * g, g);
+    first.reserve(g);
+    second.reserve(g);
+    const std::array<cuda::Heap*, 3> heaps{&donor, &first, &second};
+    std::vector<cuda::VmmChunk> pool;
+    auto* data = static_cast<std::byte*>(donor.base());
+    for (std::size_t i = 0; i < 3; ++i) {
+        CUDA_CHECK(cudaMemsetAsync(data + i * g, static_cast<int>(i + 1), g, ctx.stream.get()));
+    }
+    ctx.sync();
+    auto& ledger = cuda::memory_ledger();
+    const admission::Resource device{admission::ResourceKind::device, 0};
+    const auto owned = ledger.inspect(device).value().account.owned_bytes;
+    const auto verify = [&] {
+        SEPPIA_TEST_EQ(donor.mapped_bytes(), 3 * g);
+        SEPPIA_TEST_EQ(first.mapped_bytes(), std::size_t{0});
+        SEPPIA_TEST_EQ(second.mapped_bytes(), std::size_t{0});
+        SEPPIA_TEST_CHECK(pool.empty());
+        SEPPIA_TEST_EQ(ledger.inspect(device).value().account.owned_bytes, owned);
+        for (std::size_t i = 0; i < 3; ++i) {
+            std::uint8_t value = 0;
+            CUDA_CHECK(cudaMemcpy(&value, data + i * g, 1, cudaMemcpyDeviceToHost));
+            SEPPIA_TEST_EQ(value, i + 1);
+        }
+    };
+    std::array<cuda::VmmTarget, 3> targets{{
+        {.bytes = g, .donated = 2},
+        {.bytes = g, .borrowed = {1}},
+        {.bytes = g, .borrowed = {2}},
+    }};
+    SEPPIA_TEST_THROWS(cuda::transfer_vmm(heaps, targets, pool), std::out_of_range);
+    verify();
+    admission::Ledger::Budget cap(ledger, {{device, 0, owned + g}});
+    targets[1] = {.bytes = g, .cold = g};
+    targets[2] = {.bytes = g, .cold = g};
+    SEPPIA_TEST_THROWS(cuda::transfer_vmm(heaps, targets, pool), admission::Exhausted);
+    verify();
 }
 
 void test_fallback_heap_grow_and_zero(const GpuContext& ctx) {
@@ -428,8 +552,10 @@ void test_graphed_kv_replay_across_elastic_shrink_regrow(const GpuContext& ctx) 
             kernels::moe::cache::bind(table_arenas.back().data(), k_moe_experts, k_moe_max_slots, 0);
         kernels::moe::cache::seed(tables[static_cast<std::size_t>(l)], ctx.stream.get());
         bank.tables.push_back(&tables[static_cast<std::size_t>(l)]);
+        bank.layers.push_back({l, bank.floor_slots, k_moe_max_slots, 1});
         for (int p = 0; p < 2; ++p) {
             model::MoeCachePlane mp{};
+            mp.layer_index = static_cast<std::size_t>(l);
             mp.stride_bytes = k_moe_slot_stride;
             mp.max_slots = k_moe_max_slots;
             const std::size_t total_b = static_cast<std::size_t>(k_moe_max_slots) * k_moe_slot_stride;
@@ -1119,7 +1245,9 @@ int main(int argc, char** argv) {
     if (skip_without_gpu()) return seppia::test::k_skip_code;
     return seppia::test::run("vmm_elastic_roundtrip", [fast_mode] {
         GpuContext ctx;
+        test_remapped_recovery(ctx);
         test_elastic_vmm_roundtrip_and_oom_rollback(ctx, fast_mode);
+        test_vmm_transfer_rollback(ctx);
         test_fallback_heap_grow_and_zero(ctx);
         test_vmm_grow_elastic_partial_attach_oom_rollback(ctx, fast_mode);
         test_inkling2_state_vmm_grow_and_shrink(ctx, fast_mode);

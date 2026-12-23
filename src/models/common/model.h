@@ -151,9 +151,10 @@ struct ElasticCacheState {
     int live_slots = 0;
     int max_slots = 0;
     std::size_t spill_lent_bytes = 0;
+    bool partial = false;
 
     constexpr bool is_degraded() const noexcept {
-        return (max_slots > 0 && live_slots < max_slots) || spill_lent_bytes > 0;
+        return partial || (max_slots > 0 && live_slots < max_slots) || spill_lent_bytes > 0;
     }
 };
 

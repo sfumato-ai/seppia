@@ -97,13 +97,18 @@ struct GraphCache {
         });
     }
 
-    void bind_experts(bool direct) {
+    void bind_experts(bool direct, Stream stream = nullptr) {
         direct_experts = direct;
         if (direct) return;
+        bool released = false;
         for (auto& entry : entries) {
-            if (entry.direct_experts) entry.graph.release();
+            if (entry.direct_experts) {
+                entry.graph.release();
+                released = true;
+            }
         }
         std::erase_if(entries, [](const Entry& entry) { return entry.direct_experts; });
+        if (released) cuda::trim_graph_mem_pool(stream);
     }
 
     void clear(Stream stream = nullptr) noexcept {

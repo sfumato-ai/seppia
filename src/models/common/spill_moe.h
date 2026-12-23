@@ -19,6 +19,10 @@ namespace seppia::cuda {
 class VmmReservoir;
 }
 
+namespace seppia::model {
+struct MoeCacheView;
+}
+
 namespace seppia::models {
 
 struct PrefillSpanPlan {
@@ -198,6 +202,7 @@ struct SpillMoeLayerDesc {
     kernels::MoeShape shape{};
     bool is_host_unpinned = false;
     bool is_drafter_layer = false;
+    int initial_slots = 0;
 };
 
 struct SpillMoeConfig {
@@ -268,6 +273,10 @@ class SpillMoe {
     void recover(Stream compute_stream);
 
     std::size_t set_kv_lend_bytes(std::size_t target_lent_bytes, Stream compute_stream);
+    model::MoeCacheView cache_view(bool startup = false);
+    void fill(Stream stream);
+    void fence_lending();
+    void commit_slots(std::span<const int> counts, Stream stream);
     void set_reservoir(cuda::VmmReservoir* reservoir) noexcept;
     SpillStats stats() const noexcept;
 
@@ -280,6 +289,9 @@ class SpillMoe {
     bool is_fallback_vmm() const noexcept;
 
   private:
+    void restore_slots(std::span<const int> counts, Stream stream, cuda::VmmReservoir* reservoir);
+    void lend_slots(const model::MoeCacheView& view, std::span<const int> counts, Stream stream,
+                    cuda::VmmReservoir* reservoir);
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };

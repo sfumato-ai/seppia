@@ -1,8 +1,8 @@
 #include "models/common/elastic_vmm_host.h"
 
+#include "core/admission.h"
 #include "core/checked.h"
 
-#include "core/math.h"
 #include "seppia/vram.h"
 
 #include <algorithm>
@@ -14,24 +14,11 @@
 namespace seppia::model {
 namespace {
 
-std::size_t add_bytes(std::size_t a, std::size_t b) {
-    if (b > std::numeric_limits<std::size_t>::max() - a) {
-        throw std::overflow_error("VMM: byte total overflow");
-    }
-    return a + b;
-}
-
 template <class Plane>
 std::size_t mapped_target_bytes(const Plane& plane, std::size_t count, std::size_t stride) {
     if (stride == 0) return plane.mapped_bytes;
-    if (count > std::numeric_limits<std::size_t>::max() / stride) {
-        throw std::overflow_error("VMM: plane size overflow");
-    }
-    const std::size_t bytes = std::max(count * stride, plane.used_bytes);
-    const std::size_t gran = plane.is_fallback ? 1 : plane.granularity_bytes;
-    if (gran == 0) throw std::invalid_argument("VMM: zero granularity");
-    const std::size_t target = math::align_up(bytes, gran);
-    if (target < bytes) throw std::overflow_error("VMM: alignment overflow");
+    const std::size_t bytes = std::max(checked::mul(count, stride), plane.used_bytes);
+    const std::size_t target = checked::round_up(bytes, plane.is_fallback ? 1 : plane.granularity_bytes);
     if (target > plane.reserved_bytes) throw std::length_error("VMM: plane exceeds reservation");
     if (target >= plane.mapped_bytes || plane.chunks.empty()) return target;
     std::size_t retained = plane.mapped_bytes;
@@ -94,14 +81,16 @@ std::vector<int> fit_cache_prefix(const gpu::Snapshot& snapshot, int device,
         if (!fit) throw std::runtime_error("invalid expert cache constraints");
         return true;
     });
-    if (!best) throw std::runtime_error("base cache exceeds the observed device budget");
+    if (!best) {
+        throw admission::Exhausted({gpu::ResourceKind::device, device}, "expert cache floor");
+    }
     return schedule.prefix(static_cast<std::size_t>(*best));
 }
 
 std::size_t moe_planes_regrow_delta_bytes(std::span<const MoePlaneSpec> planes, int next_slots) {
     std::size_t sum = 0;
     for (const auto& p : planes) {
-        sum = add_bytes(sum, vram::sat_sub(moe_plane_target_bytes(p, next_slots), p.mapped_bytes));
+        sum = checked::add(sum, vram::sat_sub(moe_plane_target_bytes(p, next_slots), p.mapped_bytes));
     }
     return sum;
 }
@@ -109,7 +98,7 @@ std::size_t moe_planes_regrow_delta_bytes(std::span<const MoePlaneSpec> planes, 
 std::size_t moe_planes_shrink_release_bytes(std::span<const MoePlaneSpec> planes, int next_slots) {
     std::size_t sum = 0;
     for (const auto& p : planes) {
-        sum = add_bytes(sum, vram::sat_sub(p.mapped_bytes, moe_plane_target_bytes(p, next_slots)));
+        sum = checked::add(sum, vram::sat_sub(p.mapped_bytes, moe_plane_target_bytes(p, next_slots)));
     }
     return sum;
 }
@@ -131,98 +120,114 @@ int plan_moe_shrink_slots(std::span<const MoePlaneSpec> planes, int live_slots, 
     });
 }
 
-ElasticStepPlan plan_elastic_grow_step(const ElasticStepInput& in,
-                                       std::span<const KvPlaneSpec> kv_planes,
-                                       std::span<const MoePlaneSpec> moe_planes) {
-    ElasticStepPlan out{};
-    const int cur_pages = std::max(0, in.current_mapped_pages);
-    const int clamped_max = std::max(cur_pages, in.max_pages);
-    const int target = std::clamp(in.target_pages, cur_pages, clamped_max);
-    out.clamped_target_pages = target;
-    out.next_spill_lent_bytes = in.spill_lent_bytes;
-    out.next_moe_slots = in.moe_live_slots;
-    if (target <= cur_pages) {
-        out.is_noop = true;
-        return out;
+ElasticStepPlan plan_elastic_step(const ElasticStepInput& in,
+                                  std::span<const KvPlaneSpec> kv_planes,
+                                  std::span<const MoePlaneSpec> moe_planes) {
+    ElasticStepPlan out;
+    const auto cur = std::max(0, in.current_mapped_pages);
+    const auto floor = std::min(cur, std::max(1, in.init_mapped_pages));
+    const auto pages = in.shrink ? std::clamp(in.target_pages, floor, cur)
+                                 : std::clamp(in.target_pages, cur, std::max(cur, in.max_pages));
+    out.clamped_target_pages = pages;
+    if (in.layers.size() != in.live.size()) throw std::logic_error("incomplete cache counts");
+    std::size_t live_prefix = 0;
+    bool degraded = false;
+    for (std::size_t i = 0; i < in.layers.size(); ++i) {
+        const auto& layer = in.layers[i];
+        if (in.live[i] < layer.floor_slots || in.live[i] > layer.max_slots) {
+            throw std::logic_error("cache occupancy outside admitted bounds");
+        }
+        live_prefix = checked::add(live_prefix, in.live[i] - layer.floor_slots);
+        degraded |= in.live[i] < layer.max_slots;
     }
+    if (pages == cur && !degraded) return out;
     out.is_noop = false;
-
-    std::size_t need_bytes = 0;
-    for (const KvPlaneSpec& p : kv_planes) {
-        const std::size_t bytes = kv_plane_target_bytes(p, target);
-        if (!p.is_fallback) need_bytes = add_bytes(need_bytes, vram::sat_sub(bytes, p.mapped_bytes));
-    }
-    out.kv_delta_bytes = need_bytes;
-
-    if (!in.is_initial_map && need_bytes > 0) {
-        const std::size_t usable =
-            vram::sat_add(in.usable_vram_above_floor_bytes, in.reservoir_cached_bytes);
-        if (usable < need_bytes) {
-            const std::size_t deficit = need_bytes - usable;
-            if (in.has_spill_moe) {
-                out.next_spill_lent_bytes = add_bytes(in.spill_lent_bytes, deficit);
-            }
-            if (!moe_planes.empty() && in.moe_live_slots > in.moe_floor_slots) {
-                out.next_moe_slots = plan_moe_shrink_slots(moe_planes, in.moe_live_slots,
-                                                           in.moe_floor_slots, deficit);
-            }
+    std::vector<std::size_t> kv_targets;
+    for (const auto& plane : kv_planes) {
+        const auto target = kv_plane_target_bytes(plane, pages);
+        kv_targets.push_back(target);
+        if (!plane.is_fallback) {
+            const auto prior = plane.mapped_bytes;
+            out.kv_delta_bytes = checked::add(out.kv_delta_bytes,
+                                             target > prior ? target - prior : prior - target);
         }
     }
-    return out;
-}
 
-ElasticStepPlan plan_elastic_shrink_step(const ElasticStepInput& in,
-                                         std::span<const KvPlaneSpec> kv_planes,
-                                         std::span<const MoePlaneSpec> moe_planes) {
-    ElasticStepPlan out{};
-    const int cur_pages = std::max(0, in.current_mapped_pages);
-    const int min_pages = std::min(cur_pages, std::max(1, in.init_mapped_pages));
-    const int target = std::clamp(in.target_pages, min_pages, cur_pages);
-    out.clamped_target_pages = target;
-    out.next_spill_lent_bytes = in.spill_lent_bytes;
-    out.next_moe_slots = in.moe_live_slots;
-    if (target >= cur_pages) {
-        out.is_noop = true;
-        return out;
+    std::size_t unit = 0;
+    bool monotone = true;
+    const auto inspect = [&](std::size_t bytes) {
+        if (!unit) unit = bytes;
+        monotone &= unit == bytes;
+    };
+    for (const auto& chunk : in.reservoir) {
+        if (!chunk.bytes || chunk.device < 0) throw std::logic_error("invalid cached handle");
+        if (chunk.device == in.device) inspect(chunk.bytes);
     }
-    out.is_noop = false;
-
-    const bool moe_degraded =
-        !moe_planes.empty() && in.moe_max_slots > 0 && in.moe_live_slots < in.moe_max_slots;
-    out.keep_reservoir_for_moe = moe_degraded || (in.has_spill_moe && in.spill_lent_bytes > 0);
-
-    std::size_t released_bytes = 0;
-    for (const KvPlaneSpec& p : kv_planes) {
-        if (p.is_fallback) continue;
-        const std::size_t keep = kv_plane_target_bytes(p, target);
-        released_bytes = add_bytes(released_bytes, vram::sat_sub(p.mapped_bytes, keep));
-    }
-    out.kv_delta_bytes = released_bytes;
-
-    if (in.has_spill_moe && in.spill_lent_bytes > 0) {
-        out.next_spill_lent_bytes =
-            target <= min_pages ? std::size_t{0} : vram::sat_sub(in.spill_lent_bytes, released_bytes);
-    }
-    if (moe_degraded) {
-        const std::size_t avail = vram::sat_add(
-            in.usable_vram_above_floor_bytes,
-            vram::sat_add(in.reservoir_cached_bytes,
-                          out.keep_reservoir_for_moe ? released_bytes : std::size_t{0}));
-        int next_slots =
-            plan_moe_regrow_slots(moe_planes, in.moe_live_slots, in.moe_max_slots, avail);
-        if (target <= min_pages && next_slots < in.moe_max_slots && in.raw_free_vram_bytes > 0) {
-            constexpr std::size_t k_restore_guard_bytes = std::size_t{256} << 20;
-            const std::size_t restore_avail = vram::sat_add(
-                vram::sat_sub(in.raw_free_vram_bytes, k_restore_guard_bytes),
-                vram::sat_add(in.reservoir_cached_bytes,
-                              out.keep_reservoir_for_moe ? released_bytes : std::size_t{0}));
-            next_slots = std::max(
-                next_slots,
-                plan_moe_regrow_slots(moe_planes, in.moe_live_slots, in.moe_max_slots,
-                                      restore_avail));
+    for (const auto& plane : kv_planes) {
+        if (plane.is_fallback) continue;
+        inspect(plane.granularity_bytes);
+        if (in.shrink) {
+            for (auto bytes : plane.chunks) inspect(bytes);
         }
-        out.next_moe_slots = next_slots;
     }
+    for (const auto& plane : moe_planes) {
+        if (plane.layer_index >= in.layers.size()) throw std::logic_error("unplanned cache plane");
+        if (plane.is_fallback) continue;
+        inspect(plane.granularity_bytes);
+        auto tail = plane.mapped_bytes;
+        const auto base = moe_plane_target_bytes(plane, in.layers[plane.layer_index].floor_slots);
+        if (base > tail) throw std::logic_error("unbacked cache floor");
+        for (auto it = plane.chunks.rbegin(); it != plane.chunks.rend() && tail > base; ++it) {
+            if (!*it || *it > tail - base) throw std::logic_error("invalid cache tail extent");
+            inspect(*it);
+            tail -= *it;
+        }
+    }
+
+    const gpu::CacheSchedule schedule(in.layers);
+    const gpu::Interval range{in.shrink || pages == cur ? checked::narrow<int>(live_prefix) : 0,
+                              checked::narrow<int>(schedule.extra_slots()), monotone};
+    std::vector<cuda::VmmExtent> pool;
+    const auto price = [&](int prefix) {
+        out.counts = schedule.prefix(static_cast<std::size_t>(prefix));
+        out.targets.clear();
+        pool.assign(in.reservoir.begin(), in.reservoir.end());
+        const auto append = [&](const auto& plane, std::size_t bytes) {
+            const auto& target = out.targets.emplace_back(cuda::VmmTarget::for_plane(plane, bytes));
+            for (auto size : plane.chunks.last(target.donated)) pool.push_back({size, in.device});
+        };
+        for (std::size_t i = 0; i < kv_planes.size(); ++i) append(kv_planes[i], kv_targets[i]);
+        for (const auto& plane : moe_planes) {
+            append(plane, moe_plane_target_bytes(plane, out.counts.at(plane.layer_index)));
+        }
+
+        out.cold_bytes = 0;
+        std::size_t i = 0;
+        const auto acquire = [&](const auto& plane) {
+            auto& target = out.targets[i++];
+            if (plane.is_fallback || target.bytes <= plane.mapped_bytes) return;
+            target.cold = cuda::take_compatible(
+                std::span(pool), in.device, target.bytes - plane.mapped_bytes, plane.granularity_bytes,
+                [&](std::size_t index) {
+                    target.borrowed.push_back(index);
+                    pool[index].bytes = 0;
+                });
+            while (!pool.empty() && !pool.back().bytes) pool.pop_back();
+            out.cold_bytes = checked::add(out.cold_bytes, target.cold);
+        };
+        for (const auto& plane : kv_planes) acquire(plane);
+        for (const auto& plane : moe_planes) acquire(plane);
+        const gpu::PhaseCost cost{in.shrink ? gpu::Phase::restore : gpu::Phase::grow, 1,
+                                  {gpu::ResourceKind::device, in.device}, out.cold_bytes};
+        out.fit = gpu::plan_memory(in.budget, std::span(&cost, 1));
+        if (out.fit.status == gpu::FitStatus::overflow) throw std::overflow_error("VMM budget overflow");
+        if (out.fit.status == gpu::FitStatus::exhausted) return false;
+        if (!out.fit) throw std::runtime_error("unresolved or invalid VMM budget");
+        return true;
+    };
+    const auto best = gpu::largest_fitting(std::span(&range, 1), price);
+    if (best && !out.fit) price(*best);
+    out.is_noop = pages == cur && (!best || std::ranges::equal(out.counts, in.live));
     return out;
 }
 

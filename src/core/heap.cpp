@@ -461,18 +461,22 @@ std::vector<VmmChunk> Heap::detach_tail_chunks(std::size_t min_keep_bytes,
         }
     } catch (...) {
         std::reverse(detached.begin(), detached.end());
-        attach_tail_chunks_impl(std::move(detached), false);
+        attach_tail_chunks_impl(detached, false);
         throw;
     }
     std::reverse(detached.begin(), detached.end());
     return detached;
 }
 
-void Heap::attach_tail_chunks(std::vector<VmmChunk>&& chunks) {
-    attach_tail_chunks_impl(std::move(chunks), true);
+void Heap::attach_tail_chunks(std::vector<VmmChunk>& chunks) {
+    attach_tail_chunks_impl(chunks, true);
 }
 
-void Heap::attach_tail_chunks_impl(std::vector<VmmChunk>&& chunks, bool verify_ledger) {
+void Heap::attach_tail_chunks(std::vector<VmmChunk>&& chunks) {
+    attach_tail_chunks_impl(chunks, true);
+}
+
+void Heap::attach_tail_chunks_impl(std::vector<VmmChunk>& chunks, bool verify_ledger) {
     if (chunks.empty()) return;
     if (is_fallback_) {
         throw std::logic_error("cuda::Heap::attach_tail_chunks: unsupported on fallback heap");
@@ -522,6 +526,7 @@ void Heap::attach_tail_chunks_impl(std::vector<VmmChunk>&& chunks, bool verify_l
         chunk_bytes_.push_back(chunk.bytes);
         handles_.push_back(std::move(chunk));
     }
+    chunks.clear();
     mapped_bytes_ = cursor;
 }
 

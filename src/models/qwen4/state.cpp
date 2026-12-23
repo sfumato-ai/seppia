@@ -630,7 +630,8 @@ int Qwen4Runtime::shrink_kv_pages(int target_pages) {
     const int min_pages = math::ceil_div(state_->init_mapped_ctx, kernels::attn::k_kv_page_tokens);
     const int clamped = std::clamp(target_pages, min_pages, std::max(1, state_->max_kv_pages));
     const int target_tokens = clamped * kernels::attn::k_kv_page_tokens;
-    if (target_tokens < state_->mapped_ctx) {
+    if (target_tokens < state_->mapped_ctx ||
+        (target_tokens == state_->mapped_ctx && elastic_cache_state().is_degraded())) {
         shrink_kv_mapped(target_tokens);
     }
     state_->mapped_kv_pages = math::ceil_div(state_->mapped_ctx, kernels::attn::k_kv_page_tokens);

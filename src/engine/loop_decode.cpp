@@ -1,5 +1,6 @@
 #include "engine/loop.h"
 
+#include "core/checked.h"
 #include "core/math.h"
 #include "core/perf.h"
 #include "engine/grammar_async.h"
@@ -183,6 +184,11 @@ bool Loop::try_admit_idle_slot0(const std::shared_ptr<Request>& req,
     if (grammar_worker_ != nullptr) grammar_worker_->cancel_slot(0);
 
     kv_pool_.rebind_slot_request(0, req->id);
+    const auto mapped = kv_pool_.stats().mapped_pages;
+    if (!req->cancel.is_requested() &&
+        full_tokens.size() <= checked::mul(mapped, kv_pool_.config().page_tokens)) {
+        restore_expert_cache(mapped);
+    }
     sync_slot_pages(0);
     spec_gate_.bind_slot(0, req->id);
     slot_guard.spec_bound = true;

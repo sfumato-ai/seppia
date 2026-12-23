@@ -75,6 +75,7 @@ class Heap {
 
     std::vector<VmmChunk> detach_tail_chunks(std::size_t min_keep_bytes,
                                              std::size_t max_detach_bytes);
+    void attach_tail_chunks(std::vector<VmmChunk>& chunks);
     void attach_tail_chunks(std::vector<VmmChunk>&& chunks);
 
     void* alloc(std::size_t bytes, std::size_t align_bytes = 256);
@@ -109,7 +110,7 @@ class Heap {
     void* fallback_slab_alloc(std::size_t bytes, std::size_t align_bytes);
     void* bump_alloc(std::size_t bytes, std::size_t align_bytes, bool commit, const char* op);
     void unmap_from(std::size_t keep_chunks);
-    void attach_tail_chunks_impl(std::vector<VmmChunk>&& chunks, bool verify_ledger);
+    void attach_tail_chunks_impl(std::vector<VmmChunk>& chunks, bool verify_ledger);
 
     std::uintptr_t base_ = 0;
     std::size_t reserved_bytes_ = 0;

@@ -637,7 +637,9 @@ class NemochonkRuntime final : public ModelRuntime {
     void clear_caches() override;
     KvMemoryStats kv_memory_stats() const noexcept override;
     SpillStats spill_stats() const noexcept override;
-    void bind_expert_dispatch(bool direct) override { step_graphs_.bind_experts(direct); }
+    void bind_expert_dispatch(bool direct) override {
+        step_graphs_.bind_experts(direct, stream_.get());
+    }
     model::MoeCacheBank* expert_cache() noexcept override {
         return weights_ ? &weights_->moe_cache : nullptr;
     }

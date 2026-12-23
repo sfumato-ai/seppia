@@ -26,6 +26,16 @@ class SpillMoe;
 
 namespace seppia::model {
 
+struct MoeCacheView {
+    std::vector<gpu::CacheLayer> layers;
+    std::vector<int> live;
+    std::vector<MoePlaneSpec> planes;
+    std::vector<cuda::Heap*> heaps;
+
+    ElasticStepPlan apply(ElasticStepInput input, std::span<const KvPlaneSpec> kv,
+                          std::span<cuda::Heap* const> ordered, cuda::VmmReservoir* reservoir) const;
+};
+
 struct MoeCachePlane {
     cuda::Heap heap;
     std::size_t stride_bytes = 0;
@@ -54,21 +64,39 @@ struct MoeCacheBank {
     std::vector<MoeCachePlane> planes;
     std::vector<gpu::CacheLayer> layers;
     std::vector<kernels::moe::cache::Table*> tables;
+    std::vector<int> layer_live_slots;
+    std::vector<int> layer_max_slots;
     int max_slots = 0;
     int live_slots = 0;
     int floor_slots = 0;
+    models::SpillMoe* spill = nullptr;
+    bool partial = false;
 
-    bool has_planes() const noexcept { return !planes.empty() && max_slots > 0; }
-    bool is_degraded() const noexcept { return has_planes() && live_slots < max_slots; }
+    bool has_planes() const noexcept { return !planes.empty(); }
+    bool is_degraded() const noexcept {
+        if (!has_planes()) return false;
+        if (partial) return true;
+        if (layer_live_slots.size() == layer_max_slots.size() && !layer_live_slots.empty()) {
+            for (std::size_t i = 0; i < layer_live_slots.size(); ++i) {
+                if (layer_live_slots[i] < layer_max_slots[i]) return true;
+            }
+            return false;
+        }
+        return live_slots < max_slots;
+    }
 
     std::size_t add_layer(int id, int experts, int slots, int fetch, int floor, bool elastic,
                           kernels::Expert& weights, kernels::moe::cache::Table& table,
                           std::span<const cuda::PinnedHost> pinned, cuda::Heap& storage,
                           Stream stream);
+    void bind_spill(models::SpillMoe& owner);
     void report(std::span<gpu::LayerExpertPlan> placement) const;
     void fill(int device, Stream stream, const std::function<void(bool)>& bind_dispatch);
-    bool set_slots(int target_slots, Stream stream, cuda::VmmReservoir* reservoir = nullptr,
-                   Stream aux_sync_stream = nullptr);
+    MoeCacheView cache_view();
+    void commit_slots(std::span<const int> counts, Stream stream);
+
+  private:
+    void sync_slot_summary() noexcept;
 };
 
 struct KvVmmPlane {

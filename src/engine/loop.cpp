@@ -441,6 +441,17 @@ bool Loop::try_grow_kv_pages(int min_needed_pages, int preferred_pages) {
     return ks.mapped_pages >= min_target;
 }
 
+void Loop::restore_expert_cache(int mapped_pages) {
+    if (!runtime_.elastic_cache_state().is_degraded() ||
+        kv_pool_.stats().mapped_pages != mapped_pages) return;
+    fence_park_reads();
+    if (runtime_.shrink_kv_pages(mapped_pages) != mapped_pages ||
+        runtime_.batch_spec().mapped_kv_pages != mapped_pages) {
+        throw std::logic_error("expert restoration changed the committed KV mapping");
+    }
+    refresh_elastic_cache_gauges();
+}
+
 void Loop::maybe_reclaim_idle_vmm(bool force_now) {
     if (!active_.empty()) {
         has_idle_since_ = false;
@@ -1027,13 +1038,16 @@ bool Loop::admit_one(std::shared_ptr<Request> req) {
                    ? kv::k_seal_eff_tail_tokens
                    : 0);
 
-    if (l1_reused == 0 && active_.empty() && kv_pool_.stats().mapped_pages > init_mapped_pages_ &&
+    const int mapped_on_entry = kv_pool_.stats().mapped_pages;
+    bool tried_restore = false;
+    if (l1_reused == 0 && active_.empty() && mapped_on_entry > init_mapped_pages_ &&
         runtime_.elastic_cache_state().is_degraded()) {
         const int req_need_pages = checked::narrow<int>(
             checked::ceil_div(checked::add(admit_need_tokens, admit_headroom_tokens), page_tokens));
         if (req_need_pages <= init_mapped_pages_) {
             (void)sync_shrink_kv_pages(init_mapped_pages_, store_ != nullptr,
                                        source ? source->id : 0, true);
+            tried_restore = true;
             const KvPoolStats post_shrink = kv_pool_.stats();
             if (post_shrink.mapped_pages <= init_mapped_pages_ &&
                 post_shrink.free_pages < req_need_pages) {
@@ -1214,6 +1228,7 @@ bool Loop::admit_one(std::shared_ptr<Request> req) {
         runtime_.reset_slot(slot_id);
     }
 
+    if (!tried_restore && !req->cancel.is_requested()) restore_expert_cache(mapped_on_entry);
     sync_slot_pages(slot_id);
     spec_gate_.bind_slot(slot_id, req->id);
     slot_guard.spec_bound = true;
