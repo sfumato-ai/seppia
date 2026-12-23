@@ -819,7 +819,11 @@ inline gpu::ModelFootprint probe_standard_footprint(
     auto head = Bump::measure();
     auto dense = Bump::measure();
     auto drafter = Bump::measure();
-    std::map<int, std::size_t> layer_expert_total;
+    struct ExpertTensors {
+        std::size_t bytes = 0;
+        std::array<std::size_t, 6> planes{};
+    };
+    std::map<int, ExpertTensors> experts;
     bool has_moe_weight_tensor = false;
     bool all_moe_mxfp4_row_major = true;
 
@@ -866,8 +870,25 @@ inline gpu::ModelFootprint probe_standard_footprint(
                 l = schema.safetensors_sublayer_to_layer[static_cast<std::size_t>(l)];
             }
             if (l >= 0) {
-                auto& bytes = layer_expert_total[l];
-                bytes = checked::add(bytes, ti.bytes);
+                auto& tensors = experts[l];
+                tensors.bytes = checked::add(tensors.bytes, ti.bytes);
+                if (name.starts_with("blk.") && !is_moe_aux_meta_tensor(name)) {
+                    const auto first = name.ends_with("ffn_down_exps.weight") ? 3 : 0;
+                    if (ti.storage == weights::Storage::nvfp4_ggml) {
+                        auto& codes = tensors.planes[first];
+                        auto& scales = tensors.planes[first + 1];
+                        const auto units = ti.numel();
+                        if (units % checked::mul(cfg.experts, 16)) {
+                            throw std::invalid_argument("incomplete NVFP4 expert plane");
+                        }
+                        codes = checked::add(codes, units / 2);
+                        scales = checked::add(scales, units / 16);
+                        tensors.planes[first + 2] = checked::mul(cfg.experts, sizeof(float));
+                    } else {
+                        auto& plane = tensors.planes[first];
+                        plane = checked::add(plane, ti.bytes);
+                    }
+                }
                 if (!is_moe_aux_meta_tensor(name)) {
                     has_moe_weight_tensor = true;
                     const auto fmt = model::storage_to_expert(ti.storage);
@@ -929,16 +950,22 @@ inline gpu::ModelFootprint probe_standard_footprint(
     }
 
     if (cfg.experts > 0) {
-        for (const auto& [layer, bytes] : layer_expert_total) {
-            const std::size_t layer_bytes = checked::align_up(bytes, model::k_align_bytes);
-            if (layer_bytes == 0) continue;
-            const std::size_t slab = checked::ceil_div(layer_bytes, cfg.experts);
+        for (const auto& [layer, tensors] : experts) {
+            if (tensors.bytes == 0) continue;
+            auto strides = tensors.planes;
+            const auto payload = checked::align_up(tensors.bytes, model::k_align_bytes);
+            const auto slab = checked::ceil_div(payload, cfg.experts);
+            for (auto& plane : strides) {
+                if (plane % cfg.experts) throw std::invalid_argument("incomplete expert plane");
+                plane /= cfg.experts;
+            }
             fp.moe_layers.push_back(gpu::LayerExpertFootprint{
                 .layer = layer,
                 .experts = cfg.experts,
                 .top_k = cfg.top_k,
                 .expert_slab_bytes = slab,
                 .size_class_id = 0,
+                .plane_strides = strides,
             });
         }
         fp.supports_cpu_miss_compute =

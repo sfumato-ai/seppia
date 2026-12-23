@@ -1,6 +1,7 @@
 #include "models/nemochonk/probe.h"
 #include "models/nemochonk/vision_layout.h"
 
+#include "core/checked.h"
 #include "core/checkpoint.h"
 #include "core/os.h"
 #include "core/parse.h"
@@ -364,13 +365,10 @@ gpu::ModelFootprint probe_nemochonk_footprint(const FootprintProbeInput& in) {
     }
 
     if (!in.model_path.empty() && cfg.experts > 0) {
-        const std::size_t w1_slab =
-            static_cast<std::size_t>(arch.moe_inter_size) *
-            static_cast<std::size_t>(arch.moe_latent_dim) / 32u * 17u;
-        const std::size_t w2_slab =
-            static_cast<std::size_t>(arch.moe_latent_dim) *
-            static_cast<std::size_t>(arch.moe_inter_size) / 32u * 17u;
-        std::size_t est_slab = math::align_up(w1_slab + w2_slab, std::size_t{256});
+        const auto elements = checked::mul(arch.moe_inter_size, arch.moe_latent_dim);
+        const auto stride = checked::mul(checked::ceil_div(elements, 32), 17);
+        std::array<std::size_t, 6> planes{stride, 0, 0, stride};
+        auto slab = checked::add(stride, stride);
         bool is_exl3 = false;
         bool has_mxfp4_scales = false;
         if (bundle_is_safetensors) {
@@ -384,7 +382,8 @@ gpu::ModelFootprint probe_nemochonk_footprint(const FootprintProbeInput& in) {
                             arch.moe_inter_size, arch.moe_latent_dim, bits);
                         const std::size_t e2 = model::exl3_trellis_bytes(
                             arch.moe_latent_dim, arch.moe_inter_size, bits);
-                        est_slab = math::align_up(e1 + e2, std::size_t{256});
+                        planes = {e1, 0, 0, e2};
+                        slab = checked::add(e1, e2);
                     }
                 }
                 if (nm.find(".experts.0.w1.weight_scale") != std::string_view::npos) {
@@ -402,12 +401,20 @@ gpu::ModelFootprint probe_nemochonk_footprint(const FootprintProbeInput& in) {
                     .layer = b,
                     .experts = cfg.experts,
                     .top_k = cfg.top_k,
-                    .expert_slab_bytes = est_slab,
+                    .expert_slab_bytes = slab,
                     .size_class_id = 0,
+                    .plane_strides = planes,
+                    .resident_only = is_exl3,
                 });
             }
         }
         if (bundle_is_safetensors && !fp.moe_layers.empty()) {
+            for (auto& layer : fp.moe_layers) {
+                if (!is_exl3 && !has_mxfp4_scales) continue;
+                layer.expert_slab_bytes = slab;
+                layer.plane_strides = planes;
+                layer.resident_only = is_exl3;
+            }
             fp.supports_cpu_miss_compute = !is_exl3 && has_mxfp4_scales;
         }
         fp.supports_mmap_experts = fp.supports_cpu_miss_compute;
@@ -426,15 +433,23 @@ gpu::ModelFootprint probe_nemochonk_footprint(const FootprintProbeInput& in) {
                 : MtpExpertSource{};
         if (mtp_src.is_tierable_mxfp4 && mtp_src.expert_file_bytes > 0) {
             const std::size_t mtp_exp_bytes = mtp_src.expert_file_bytes;
+            const auto mtp_stride = [&](std::size_t bytes) {
+                if (!bytes) return stride;
+                if (bytes % cfg.experts) throw std::invalid_argument("incomplete MTP expert plane");
+                return bytes / cfg.experts;
+            };
+            const auto w1 = mtp_stride(mtp_src.packed_planes[0]);
+            const auto w2 = mtp_stride(mtp_src.packed_planes[1]);
             fp.drafter.storage = gpu::WorkingSet{
                 vram::sat_sub(fp.drafter.storage.minimum_bytes, mtp_exp_bytes)};
             fp.moe_layers.push_back(gpu::LayerExpertFootprint{
                 .layer = arch.schedule.num_blocks(),
                 .experts = cfg.experts,
                 .top_k = cfg.top_k,
-                .expert_slab_bytes = est_slab,
+                .expert_slab_bytes = checked::add(w1, w2),
                 .size_class_id = 0,
                 .slot_weight = k_mtp_moe_slot_weight,
+                .plane_strides = {w1, 0, 0, w2},
             });
         }
     }

@@ -148,6 +148,9 @@ struct LayerExpertFootprint {
     uint16_t size_class_id = 0;
     float slot_weight = 1.0f;
     bool is_resident_preferred = false;
+    std::array<std::size_t, 6> plane_strides{};
+    int fetch_slots = 0;
+    bool resident_only = false;
 };
 
 struct WorkingSet {

@@ -48,6 +48,7 @@ struct MtpExpertSource {
     bool is_gguf = false;
     std::filesystem::path path;
     std::size_t expert_file_bytes = 0;
+    std::array<std::size_t, 2> packed_planes{};
 };
 
 bool bundle_has_mtp_keys(const checkpoint::Bundle& bundle, int trunk_blocks) noexcept;

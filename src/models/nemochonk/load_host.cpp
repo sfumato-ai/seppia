@@ -1,5 +1,6 @@
 #include "models/nemochonk/load_host.h"
 
+#include "core/checked.h"
 #include "core/convert.h"
 #include "core/math.h"
 #include "core/perf.h"
@@ -719,8 +720,9 @@ MtpExpertSource inspect_mtp_mxfp4_bundle(const checkpoint::Bundle& bundle, int t
         if (mu != nullptr && md != nullptr && mu->storage == weights::Storage::mxfp4 &&
             md->storage == weights::Storage::mxfp4 && mu->bytes > 0 && md->bytes > 0) {
             out.is_tierable_mxfp4 = true;
-            out.expert_file_bytes = math::align_up(mu->bytes, std::size_t{256}) +
-                                    math::align_up(md->bytes, std::size_t{256});
+            out.packed_planes = {mu->bytes, md->bytes};
+            out.expert_file_bytes = checked::add(checked::align_up(mu->bytes, 256),
+                                                 checked::align_up(md->bytes, 256));
         }
         return out;
     }

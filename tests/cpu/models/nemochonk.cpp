@@ -1525,6 +1525,11 @@ void test_sidecar_gguf_mtp_expert_tiering_ssot() {
     SEPPIA_TEST_CHECK(fp_mxfp4.supports_cpu_miss_compute);
     SEPPIA_TEST_EQ(fp_mxfp4.moe_layers.size(), static_cast<std::size_t>(sched.num_moe + 1));
     SEPPIA_TEST_EQ(fp_mxfp4.moe_layers.back().layer, sched.num_blocks());
+    for (const auto& layer : fp_mxfp4.moe_layers) {
+        SEPPIA_TEST_EQ(layer.plane_strides[0], mxfp4_blob.size() / k_experts);
+        SEPPIA_TEST_EQ(layer.plane_strides[3], mxfp4_blob.size() / k_experts);
+        SEPPIA_TEST_EQ(layer.expert_slab_bytes, 2 * mxfp4_blob.size() / k_experts);
+    }
     SEPPIA_TEST_NEAR(fp_mxfp4.moe_layers.back().slot_weight, nc::k_mtp_moe_slot_weight, 1e-6f);
     SEPPIA_TEST_EQ(fp_mxfp4.drafter.storage.minimum_bytes, math::align_up(eh_bytes, std::size_t{256}));
 
