@@ -40,7 +40,6 @@ constexpr std::size_t k_kib = std::size_t{1} << 10;
 constexpr std::size_t k_mib = std::size_t{1} << 20;
 constexpr std::size_t k_gib = std::size_t{1} << 30;
 
-#ifdef SEPPIA_HAS_CUDA
 constexpr const char* k_qwen4_dflash2_json = R"({
   "hidden_size": 2048,
   "vocab_size": 248320,
@@ -98,6 +97,7 @@ constexpr const char* k_qwen4_dflash2_json = R"({
   "torch_dtype": "bfloat16"
 })";
 
+#ifdef SEPPIA_HAS_CUDA
 constexpr const char* k_inkling_dflash2_json = R"({
   "architectures": ["DFlash2DraftModel"],
   "attention_bias": false,
@@ -650,8 +650,9 @@ void test_invariant1_combinatorial_conservation(CheckLog& log,
 
     constexpr std::array<int, 4> k_ctxs{65536, 262144, 524288, 1048576};
     constexpr std::array<int, 4> k_batches{1, 3, 4, 8};
-    constexpr std::array<kv::Format, 5> k_sweep_kvs{
-        kv::Format::bf16, kv::Format::fp8, kv::Format::int8, kv::Format::seal4, kv::Format::seal2};
+    constexpr std::array<kv::Format, 7> k_sweep_kvs{
+        kv::Format::bf16, kv::Format::fp8, kv::Format::int8, kv::Format::seal4,
+        kv::Format::seal42, kv::Format::seal3, kv::Format::seal2};
 
     for (const BuiltFixture& fx : fixtures) {
         for (const VramTier& vt : k_vram_tiers) {
@@ -732,6 +733,61 @@ void test_invariant1_combinatorial_conservation(CheckLog& log,
     }
 }
 
+void test_ampere_seal3_host_ple(CheckLog& log, const std::vector<BuiltFixture>& fixtures) {
+    constexpr std::string_view k_case = "sm86_seal3_host_ple";
+    const std::array devs{make_device(find_vram("24g_3090_sm86"))};
+    const auto host = make_host(find_host("linux_64g"));
+    test::TempDir df("rm_sm86_dflash2");
+    test::write_text_file(df.child("config.json"), k_qwen4_dflash2_json);
+    models::DetectedModel detected{};
+    detected.family = models::ArchFamily::qwen4;
+    detected.config = family_model_config(detected.family);
+    models::FootprintProbeInput in{};
+    in.config = detected.config;
+    in.facts = devs[0].facts;
+    in.profile = gpu::pick(in.facts, gpu::Preset::auto_pick, {}, in.config);
+    in.profile.drafter = draft::Kind::dflash2;
+    in.profile.precision.draft = weights::DenseFormat::int8;
+    in.profile.precision.kv = kv::Format::seal3;
+    in.has_drafter = true;
+    in.drafter_path = df.path();
+    auto fp = models::probe_footprint(detected, in);
+    const auto cfg = dflash2::parse_config_json(k_qwen4_dflash2_json);
+    const auto base = dflash2::estimate_dflash2_vram_bytes(cfg, weights::DenseFormat::int8,
+                                                           cfg.sliding_window, false);
+    log.check(fp.drafter_bytes > base && fp.default_kv_format == kv::Format::int8,
+              k_case, "sm86 probe lost DFlash2 runtime or selected FP8");
+    auto req = make_plan_req(512000, kv::Format::seal3, true, 1);
+    req.ctx.mode = gpu::CtxMode::auto_fit;
+    req.is_embed_host = true;
+    req.vision_mode = gpu::VisionMode::dynamic;
+    req.is_vision_explicit = true;
+    const auto plain = gpu::plan_memory(devs, host, fp, req);
+    log.check(plain.is_feasible && plain.fitted_ctx_tokens == req.ctx.tokens,
+              k_case, "unmodified probe failed: " + plain.reject_reason);
+    const auto& weights = find_fixture(fixtures, "q4_q4km").footprint;
+    fp.static_dense_bytes = weights.static_dense_bytes;
+    fp.embed_bytes = weights.embed_bytes;
+    fp.lm_head_bytes = weights.lm_head_bytes;
+    fp.moe_layers = weights.moe_layers;
+    fp.vision_bytes = weights.vision_bytes;
+    fp.vision_dynamic_peak_bytes = weights.vision_dynamic_peak_bytes;
+    fp.aux_mmap_bytes = 10988u * k_mib;
+    for (const auto io : {PleIoPreference::auto_pick, PleIoPreference::ram}) {
+        req.ple_io = io;
+        const auto plan = gpu::plan_memory(devs, host, fp, req);
+        log.check(plan.is_feasible && plan.is_embed_host && !plan.dense_fp8_repack &&
+                      plan.resolved_kv_format == kv::Format::seal3 &&
+                      plan.vision_mode == gpu::VisionMode::dynamic &&
+                      plan.resolved_ple_io == PleIoPreference::ram &&
+                      plan.ple_host_ram_bytes == fp.aux_mmap_bytes &&
+                      plan.fitted_ctx_tokens == req.ctx.tokens,
+                  k_case, "host PLE / dynamic vision / DFlash2 lost at " +
+                              std::to_string(plan.fitted_ctx_tokens) + " tokens: " + plan.reject_reason);
+        check_memory_conservation(log, k_case, plan, devs, fp, req);
+    }
+}
+
 void test_invariant2_feasibility_contract(CheckLog& log,
                                           const std::vector<BuiltFixture>& fixtures) {
     auto run_plan = [](const BuiltFixture& fx, std::string_view vram_name,
@@ -752,7 +808,8 @@ void test_invariant2_feasibility_contract(CheckLog& log,
     }
 
     for (std::string_view gpu_name : {"24g_3090_sm86", "24g_4090_sm89"}) {
-        for (kv::Format fmt : {kv::Format::seal2, kv::Format::seal4, kv::Format::seal42}) {
+        for (kv::Format fmt : {kv::Format::seal2, kv::Format::seal3, kv::Format::seal4,
+                                kv::Format::seal42}) {
             const auto p = run_plan(find_fixture(fixtures, "q4_iq4xs"), gpu_name, "linux_64g",
                                     make_plan_req(1048576, fmt, true));
             log.check(p.is_feasible, "inv2_24g_1m_seal",
@@ -1075,12 +1132,11 @@ void test_invariant3_resident_moe_slot_floors(CheckLog& log,
                             "conv_group_size": 16, "selector_rank": 256, "selector_top_k": 32,
                             "tap_mode": "block_readout", "target_layer_ids": [0,10,19,29,39]}
         })");
-        gpu::Profile prof_i4{};
-        prof_i4.precision.draft = weights::DenseFormat::int4;
+        const dflash2::Config cfg = dflash2::load_config(df_tmp.path());
         const std::size_t df_i4_uva =
-            models::probe_external_drafter_bytes(df_tmp.path(), prof_i4, 0, true);
+            dflash2::estimate_dflash2_vram_bytes(cfg, weights::DenseFormat::int4, 0, true);
         log.check(df_i4_uva >= 400 * k_mib && df_i4_uva <= 440 * k_mib, "inv3_nc_dflash2_probe",
-                  "probe_external_drafter_bytes int4+UVA=" + std::to_string(df_i4_uva / k_mib) +
+                  "estimate_dflash2_vram_bytes int4+UVA=" + std::to_string(df_i4_uva / k_mib) +
                       " MiB out of [400, 440] MiB");
         gpu::ModelFootprint nc_df_fp = nc.footprint;
         nc_df_fp.drafter_bytes = df_i4_uva;
@@ -1777,6 +1833,7 @@ int main() {
         CheckLog log;
         test_invariant1_combinatorial_conservation(log, fixtures);
         test_invariant2_feasibility_contract(log, fixtures);
+        test_ampere_seal3_host_ple(log, fixtures);
         test_invariant3_resident_moe_slot_floors(log, fixtures);
         test_invariant4_dflash2_workspace_cap(log);
         test_invariant5_plan_pool_slots_and_checkpoints(log);

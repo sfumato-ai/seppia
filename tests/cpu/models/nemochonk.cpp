@@ -918,14 +918,14 @@ void test_external_drafter_probe_excludes_embed_and_head() {
     gpu::Profile bf16_prof{};
     bf16_prof.precision.dense = weights::DenseFormat::bf16;
     const std::size_t expected_bf16 = math::align_up(std::size_t{64} * 32u * 2u, std::size_t{256});
-    SEPPIA_TEST_EQ(models::probe_external_drafter_bytes(mtp_path, bf16_prof), expected_bf16);
-    SEPPIA_TEST_EQ(models::probe_external_drafter_bytes(dup_only_path, bf16_prof), std::size_t{0});
+    SEPPIA_TEST_EQ(models::probe_external_drafter_footprint(mtp_path, bf16_prof).bytes, expected_bf16);
+    SEPPIA_TEST_EQ(models::probe_external_drafter_footprint(dup_only_path, bf16_prof).bytes, std::size_t{0});
 
     gpu::Profile int8_prof{};
     int8_prof.precision.dense = weights::DenseFormat::int8;
     const std::size_t expected_int8 = math::align_up(std::size_t{64} * 32u, std::size_t{256});
-    SEPPIA_TEST_EQ(models::probe_external_drafter_bytes(mtp_path, int8_prof), expected_int8);
-    SEPPIA_TEST_EQ(models::probe_external_drafter_bytes(dup_only_path, int8_prof), std::size_t{0});
+    SEPPIA_TEST_EQ(models::probe_external_drafter_footprint(mtp_path, int8_prof).bytes, expected_int8);
+    SEPPIA_TEST_EQ(models::probe_external_drafter_footprint(dup_only_path, int8_prof).bytes, std::size_t{0});
 }
 
 void test_repacked_mxfp4_cache_probe_before_space_check() {

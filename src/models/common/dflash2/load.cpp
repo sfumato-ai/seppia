@@ -517,13 +517,8 @@ DFlash2::DFlash2(const draft::Settings& settings, const gpu::Facts& facts, bool 
 
     validate_shared_weights(cfg_, shared_weights);
 
-    valid_vocab_ = shared_weights.unembed.rows;
-    if (shared_weights.valid_vocab_size > 0) {
-        valid_vocab_ = std::min(valid_vocab_, shared_weights.valid_vocab_size);
-    }
-    if (cfg_.valid_vocab_size > 0) {
-        valid_vocab_ = std::min(valid_vocab_, cfg_.valid_vocab_size);
-    }
+    valid_vocab_ = std::min(shared_weights.unembed.rows,
+                            cfg_.effective_vocab(shared_weights.valid_vocab_size));
     SEPPIA_CHECK(valid_vocab_ >= cfg_.selector_top_k,
                  "dflash2: valid_vocab_size smaller than selector_top_k");
     cfg_.selector_top_k =
@@ -609,35 +604,41 @@ DFlash2::DFlash2(const draft::Settings& settings, const gpu::Facts& facts, bool 
         }
         return peak;
     };
-    std::size_t draft_ws = measure_shapes(false, 0, false);
-    if (kernels::supports_compact_q4_head(shared_weights.unembed)) {
-        draft_ws = std::max(draft_ws, measure_shapes(false, 0, true));
-    }
-    if (shared_weights.unembed.format != weights::DenseFormat::exl3) {
-        const ShortlistTierPlan plan = plan_shortlist_tiers(valid_vocab_, cfg_.selector_top_k);
-        if (plan.count > 1) {
-            static constexpr int32_t k_sentinel_row = 0;
-            weights::Dense mapped_unembed = shared_weights.unembed;
-            mapped_unembed.row_map = &k_sentinel_row;
-            for (int t = 0; t < plan.count - 1; ++t) {
-                const int tv = plan.vocabs[static_cast<std::size_t>(t)];
-                for (const auto& [slot_count, block_tokens] : k_measure_shapes) {
-                    if (slot_count > 0 && block_tokens < 2) continue;
-                    draft_ws = std::max(
-                        draft_ws,
-                        measure_draft_scratch_bytes(cfg_, weight_format_, mapped_unembed, tv, false,
-                                                    0, slot_count, block_tokens, false,
-                                                    &format_spec));
-                }
+    const auto& head = shared_.unembed;
+    const int override_rows = env::integer_or("SEPPIA_DFLASH2_VOCAB", 0);
+    ShortlistMode mode = ShortlistMode::full;
+    if (head.row_map == nullptr && override_rows <= 0) {
+        if (head.format == weights::DenseFormat::exl3) {
+            if (seppia::kernels::dense::exl3_supports_gemv_topk(head, max_tokens_, cfg_.selector_top_k)) {
+                mode = ShortlistMode::strips;
             }
+        } else {
+            mode = max_tokens_ >= 1 && kernels::supports_compact_q4_head(head)
+                       ? ShortlistMode::compact_q4
+                       : ShortlistMode::rows;
         }
     }
-    if (shared_weights.unembed.format == weights::DenseFormat::exl3) {
-        for (int tier_strips : {k_exl3_shortlist_tier0_strips, k_exl3_shortlist_tier1_strips,
-                                k_exl3_shortlist_tier2_strips}) {
-            if ((shared_weights.unembed.rows / 128) >= tier_strips) {
-                draft_ws = std::max(draft_ws, measure_shapes(true, tier_strips));
-            }
+    const auto plan = plan_shortlist_tiers(valid_vocab_, cfg_.selector_top_k, head.cols,
+                                           override_rows, mode);
+    std::size_t draft_ws = measure_shapes(false, 0, false);
+    if (plan.preferred().bytes > 0) {
+        draft_ws = std::max(draft_ws, measure_shapes(false, 0, true));
+    }
+    static constexpr int32_t k_sentinel_row = 0;
+    for (int t = 0; t < plan.count - 1; ++t) {
+        const int tv = plan.vocabs[static_cast<std::size_t>(t)];
+        if (plan.total_strips > 0) {
+            draft_ws = std::max(draft_ws, measure_shapes(true, tv / 128));
+            continue;
+        }
+        weights::Dense mapped_unembed = head;
+        mapped_unembed.row_map = &k_sentinel_row;
+        for (const auto& [slot_count, block_tokens] : k_measure_shapes) {
+            if (slot_count > 0 && block_tokens < 2) continue;
+            draft_ws = std::max(
+                draft_ws, measure_draft_scratch_bytes(cfg_, weight_format_, mapped_unembed, tv,
+                                                     false, 0, slot_count, block_tokens, false,
+                                                     &format_spec));
         }
     }
     constexpr std::size_t k_max_draft_ws_bytes = std::size_t{64} << 20;
@@ -1044,7 +1045,7 @@ DFlash2::DFlash2(const draft::Settings& settings, const gpu::Facts& facts, bool 
         cascade_io_pinned_ =
             pinned ? std::move(*pinned) : cuda::PinnedHost::unpinned(k_cascade_io_bytes);
     }
-    init_shortlist(stream);
+    init_shortlist(plan, stream);
     cuda::sync_setup(stream);
 
     uint64_t fp = math::fnv1a64("seppia.draft.dflash2.v1");
@@ -1109,194 +1110,72 @@ DFlash2::~DFlash2() noexcept {
     cuda::drain_teardown(last_stream_);
 }
 
-void DFlash2::init_shortlist(Stream stream) {
-    const int env_vocab = env::integer_or("SEPPIA_DFLASH2_VOCAB", 0);
-    if (env_vocab > 0) {
-        vocab_override_ = std::clamp(env_vocab, cfg_.selector_top_k, valid_vocab_);
-    }
-
-    num_tiers_ = 0;
-    active_tier_ = 0;
-    exl3_strip_mode_ = false;
-    total_strips_ = 0;
-    pinned_tail_begin_ = 0;
-    pinned_tail_count_ = 0;
-    shortlist_pin_phase_ = 0;
-
-    if (shared_.unembed.format == weights::DenseFormat::exl3) {
-        total_strips_ = std::min(shared_.unembed.rows / 128, (valid_vocab_ + 127) / 128);
-        pinned_tail_count_ = std::min(k_exl3_shortlist_tail_strips, total_strips_);
-        pinned_tail_begin_ = total_strips_ - pinned_tail_count_;
-        const bool allow_exl3_pruned =
-            (vocab_override_ == 0) && (shared_.unembed.row_map == nullptr) &&
-            seppia::kernels::dense::exl3_supports_gemv_topk(shared_.unembed, max_tokens_,
-                                                            cfg_.selector_top_k) &&
-            (k_exl3_shortlist_tier0_strips < total_strips_ - 32) &&
-            (k_exl3_shortlist_tier0_strips > pinned_tail_count_ + k_exl3_shortlist_hot_strips);
-        if (!allow_exl3_pruned) {
-            const int v = (vocab_override_ > 0) ? vocab_override_ : valid_vocab_;
-            const int s = std::min(shared_.unembed.rows / 128, (v + 127) / 128);
-            tiers_[0] = ShortlistTier{v, v, nullptr, 0, s, s, nullptr};
-            num_tiers_ = 1;
-            return;
-        }
-
-        constexpr std::array<int, 3> k_strip_candidates = {
-            k_exl3_shortlist_tier0_strips, k_exl3_shortlist_tier1_strips,
-            k_exl3_shortlist_tier2_strips};
-        std::size_t map_elems = 0;
-        for (int ts : k_strip_candidates) {
-            const int prefix = ts - pinned_tail_count_ - k_exl3_shortlist_hot_strips;
-            if (ts < total_strips_ - 32 && prefix > 0 &&
-                prefix + k_exl3_shortlist_hot_strips <= pinned_tail_begin_ &&
-                num_tiers_ < k_max_shortlist_tiers - 1) {
-                const int hot_off = prefix + pinned_tail_count_;
-                const int v_approx = std::min(valid_vocab_, ts * 128);
-                tiers_[static_cast<std::size_t>(num_tiers_)] =
-                    ShortlistTier{v_approx, hot_off, nullptr, 0, prefix, ts, nullptr};
-                map_elems += static_cast<std::size_t>(ts);
-                ++num_tiers_;
-            }
-        }
-        if (num_tiers_ == 0) {
-            tiers_[0] =
-                ShortlistTier{valid_vocab_, valid_vocab_, nullptr, 0, total_strips_, total_strips_,
-                              nullptr};
-            num_tiers_ = 1;
-            return;
-        }
-        tiers_[static_cast<std::size_t>(num_tiers_)] = ShortlistTier{
-            valid_vocab_, total_strips_, nullptr, 0, total_strips_, total_strips_, nullptr};
-        ++num_tiers_;
-        exl3_strip_mode_ = true;
-
-        const int pruned_tiers = num_tiers_ - 1;
-        shortlist_map_dev_ =
-            static_cast<int32_t*>(heap_.alloc(map_elems * sizeof(int32_t), 256));
-        const std::size_t hot_pin_bytes =
-            std::size_t{2} * static_cast<std::size_t>(pruned_tiers) *
-            k_exl3_shortlist_hot_strips * sizeof(int32_t);
-        auto pinned = cuda::try_pin(hot_pin_bytes);
-        if (!pinned) {
-            perf::state().note("unpinned_host", "dflash2: exl3 strip hot buffer fell back to pageable");
-        }
-        shortlist_hot_pinned_ =
-            pinned ? std::move(*pinned) : cuda::PinnedHost::unpinned(hot_pin_bytes);
-        hot_mask_.assign(static_cast<std::size_t>(total_strips_), 0u);
-
-        std::vector<int32_t> host_init(map_elems);
-        std::size_t off = 0;
-        for (int t = 0; t < pruned_tiers; ++t) {
-            ShortlistTier& st = tiers_[static_cast<std::size_t>(t)];
-            st.strip_map_dev = shortlist_map_dev_ + off;
-            for (int i = 0; i < st.prefix_strips; ++i) {
-                host_init[off + static_cast<std::size_t>(i)] = i;
-            }
-            for (int i = 0; i < pinned_tail_count_; ++i) {
-                host_init[off + static_cast<std::size_t>(st.prefix_strips + i)] =
-                    pinned_tail_begin_ + i;
-            }
-            const uint8_t bit = static_cast<uint8_t>(1u << t);
-            for (int s = 0; s < k_exl3_shortlist_hot_strips; ++s) {
-                const int32_t sid = st.prefix_strips + s;
-                host_init[off + static_cast<std::size_t>(st.hot_offset + s)] = sid;
-                hot_ring_[static_cast<std::size_t>(t)][static_cast<std::size_t>(s)] = sid;
-                hot_mask_[static_cast<std::size_t>(sid)] |= bit;
-            }
-            hot_cursor_[static_cast<std::size_t>(t)] = 0;
-            hot_gen_[static_cast<std::size_t>(t)] = 0;
-            off += static_cast<std::size_t>(st.map_strips);
-        }
-        CUDA_CHECK(cudaMemcpyAsync(shortlist_map_dev_, host_init.data(),
-                                   map_elems * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
-        cuda::sync_setup(stream);
-        return;
-    }
-
-    const ShortlistTierPlan plan =
-        (vocab_override_ == 0 && shared_.unembed.row_map == nullptr)
-            ? plan_shortlist_tiers(valid_vocab_, cfg_.selector_top_k)
-            : ShortlistTierPlan{{{vocab_override_ > 0 ? vocab_override_ : valid_vocab_}}, 1};
-    if (plan.count <= 1) {
-        const int v = plan.vocabs[0];
-        tiers_[0] = ShortlistTier{v, v, const_cast<int32_t*>(shared_.unembed.row_map), 0};
-        num_tiers_ = 1;
-        return;
-    }
-
-    const int pruned_tiers = plan.count - 1;
-    std::size_t map_elems = 0;
-    for (int t = 0; t < pruned_tiers; ++t) {
-        const int tv = plan.vocabs[static_cast<std::size_t>(t)];
-        tiers_[static_cast<std::size_t>(t)] =
-            ShortlistTier{tv, tv - k_shortlist_hot_slots, nullptr, 0};
-        map_elems += static_cast<std::size_t>(tv);
-    }
-    tiers_[static_cast<std::size_t>(pruned_tiers)] =
-        ShortlistTier{valid_vocab_, valid_vocab_, nullptr, 0};
+void DFlash2::init_shortlist(const ShortlistTierPlan& plan, Stream stream) {
+    SEPPIA_CHECK(plan.count > 0, "dflash2: empty shortlist");
     num_tiers_ = plan.count;
-    shortlist_map_dev_ =
-        static_cast<int32_t*>(heap_.alloc(map_elems * sizeof(int32_t), 256));
-    const std::size_t hot_pin_bytes =
-        static_cast<std::size_t>(pruned_tiers) * k_shortlist_hot_slots * sizeof(int32_t);
-    auto pinned = cuda::try_pin(hot_pin_bytes);
+    const int pruned_tiers = plan.count - 1;
+    const int vocab = plan.vocabs[static_cast<std::size_t>(pruned_tiers)];
+    const bool is_exl3 = shared_.unembed.format == weights::DenseFormat::exl3;
+    if (pruned_tiers == 0) {
+        const int strips = is_exl3 ? std::min(shared_.unembed.rows / 128, (vocab - 1) / 128 + 1) : 0;
+        auto* map = is_exl3 ? nullptr : const_cast<int32_t*>(shared_.unembed.row_map);
+        tiers_[0] = ShortlistTier{vocab, vocab, map, 0, strips, strips, nullptr};
+        return;
+    }
+    exl3_strip_mode_ = is_exl3;
+    total_strips_ = plan.total_strips;
+    pinned_tail_count_ = plan.tail_count();
+    pinned_tail_begin_ = total_strips_ - pinned_tail_count_;
+    const int keys = is_exl3 ? total_strips_ : vocab;
+    tiers_[static_cast<std::size_t>(pruned_tiers)] =
+        ShortlistTier{vocab, keys, nullptr, 0, total_strips_, total_strips_, nullptr};
+    shortlist_map_dev_ = static_cast<int32_t*>(heap_.alloc(plan.map_bytes(), 256));
+    auto pinned = cuda::try_pin(plan.hot_pin_bytes());
     if (!pinned) {
-        perf::state().note("unpinned_host", "dflash2: shortlist hot buffer fell back to pageable");
+        perf::state().note("unpinned_host", is_exl3
+            ? "dflash2: exl3 strip hot buffer fell back to pageable"
+            : "dflash2: shortlist hot buffer fell back to pageable");
     }
     shortlist_hot_pinned_ =
-        pinned ? std::move(*pinned) : cuda::PinnedHost::unpinned(hot_pin_bytes);
-    hot_mask_.assign(static_cast<std::size_t>(valid_vocab_), 0u);
+        pinned ? std::move(*pinned) : cuda::PinnedHost::unpinned(plan.hot_pin_bytes());
+    hot_mask_.assign(static_cast<std::size_t>(keys), 0u);
 
-    std::vector<int32_t> host_init(map_elems);
+    std::vector<int32_t> host_init(plan.map_elems);
+    plan.fill_map(host_init);
     std::size_t off = 0;
     for (int t = 0; t < pruned_tiers; ++t) {
-        ShortlistTier& st = tiers_[static_cast<std::size_t>(t)];
-        st.row_map_dev = shortlist_map_dev_ + off;
-        for (int i = 0; i < st.vocab; ++i) {
-            host_init[off + static_cast<std::size_t>(i)] = i;
-        }
+        const auto tier = static_cast<std::size_t>(t);
+        const int rows = plan.vocabs[tier];
+        const int elems = plan.map_length(tier);
+        const int hot = elems - plan.hot_slots();
+        const int prefix = hot - pinned_tail_count_;
+        int32_t* map = shortlist_map_dev_ + off;
+        tiers_[tier] = is_exl3 ? ShortlistTier{rows, hot, nullptr, 0, prefix, elems, map}
+                               : ShortlistTier{rows, hot, map, 0};
         const uint8_t bit = static_cast<uint8_t>(1u << t);
-        for (int s = 0; s < k_shortlist_hot_slots; ++s) {
-            const int32_t tok = st.hot_offset + s;
-            hot_ring_[static_cast<std::size_t>(t)][static_cast<std::size_t>(s)] = tok;
-            hot_mask_[static_cast<std::size_t>(tok)] |= bit;
+        for (int s = 0; s < plan.hot_slots(); ++s) {
+            const int32_t key = host_init[off + static_cast<std::size_t>(hot + s)];
+            hot_ring_[tier][static_cast<std::size_t>(s)] = key;
+            hot_mask_[static_cast<std::size_t>(key)] |= bit;
         }
-        hot_cursor_[static_cast<std::size_t>(t)] = 0;
-        hot_gen_[static_cast<std::size_t>(t)] = 0;
-        off += static_cast<std::size_t>(st.vocab);
+        off += static_cast<std::size_t>(elems);
     }
-    CUDA_CHECK(cudaMemcpyAsync(shortlist_map_dev_, host_init.data(), map_elems * sizeof(int32_t),
-                               cudaMemcpyHostToDevice, stream));
-    if (kernels::supports_compact_q4_head(shared_.unembed) && num_tiers_ > 1 && max_tokens_ >= 1 &&
-        cfg_.selector_top_k <= k_q4_max_top_k) {
-        const int pref_tier = std::min(1, num_tiers_ - 2);
+    if (plan.preferred().bytes > 0) {
         std::size_t free_bytes = 0;
         std::size_t total_bytes = 0;
         CUDA_CHECK(cudaMemGetInfo(&free_bytes, &total_bytes));
-        int chosen_tier = -1;
-        int chosen_vocab = 0;
-        std::size_t chosen_bytes = 0;
-        for (int t = pref_tier; t >= 0; --t) {
-            const int cand_vocab = tiers_[static_cast<std::size_t>(t)].hot_offset;
-            const std::size_t cand_bytes = q4_lm_head_bytes(cand_vocab, shared_.unembed.cols);
-            if (should_build_compact_q4(free_bytes, vram_reserve_bytes_, cand_bytes)) {
-                chosen_tier = t;
-                chosen_vocab = cand_vocab;
-                chosen_bytes = cand_bytes;
-                break;
-            }
-        }
-        if (chosen_vocab > 0) {
-            compact_q4_buf_ = cuda::DeviceBuffer(chosen_bytes);
-            kernels::repack_to_q4_tiles(shared_.unembed, chosen_vocab, compact_q4_buf_.data(),
+        const CompactQ4 chosen = select_compact_q4(plan, free_bytes, vram_reserve_bytes_);
+        if (chosen.bytes > 0) {
+            compact_q4_buf_ = cuda::DeviceBuffer(chosen.bytes);
+            kernels::repack_to_q4_tiles(shared_.unembed, chosen.rows, compact_q4_buf_.data(),
                                         stream);
-            compact_q4_vocab_ = chosen_vocab;
+            compact_q4_vocab_ = chosen.rows;
         } else {
             perf::state().note("dflash2_compact_q4_skipped_vram",
                                "tight VRAM headroom; skipping compact Q4 shortlist");
         }
         if (shared_.unembed.layout == weights::DenseLayout::s8tc_16x32) {
-            const int keep_pruned = (chosen_tier >= 0) ? (chosen_tier + 1) : 0;
+            const int keep_pruned = chosen.tier + 1;
             if (keep_pruned < pruned_tiers) {
                 tiers_[static_cast<std::size_t>(keep_pruned)] =
                     ShortlistTier{valid_vocab_, valid_vocab_, nullptr, 0};
@@ -1304,6 +1183,8 @@ void DFlash2::init_shortlist(Stream stream) {
             }
         }
     }
+    CUDA_CHECK(cudaMemcpyAsync(shortlist_map_dev_, host_init.data(), plan.map_bytes(),
+                               cudaMemcpyHostToDevice, stream));
     cuda::sync_setup(stream);
 }
 

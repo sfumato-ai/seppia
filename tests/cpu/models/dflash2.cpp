@@ -14,6 +14,7 @@
 #include "seppia/draft.h"
 #include "test_support.h"
 
+#include <algorithm>
 #include <array>
 #include <barrier>
 #include <cstddef>
@@ -374,6 +375,131 @@ void test_shortlist_tier_plan_and_compact_q4_policy() {
     SEPPIA_TEST_CHECK(should_build_compact_q4(exact, k_reserve, q4_2304));
     SEPPIA_TEST_CHECK(!should_build_compact_q4(exact - 1, k_reserve, q4_2304));
     SEPPIA_TEST_CHECK(!should_build_compact_q4(k_reserve / 2, k_reserve, q4_2304));
+}
+
+void check_shortlist_budget(int vocab, int top_k, int cols, int override_rows, bool mapped) {
+    constexpr std::size_t k_max_bytes = std::numeric_limits<std::size_t>::max();
+    const auto mode = mapped ? ShortlistMode::full : ShortlistMode::compact_q4;
+    const auto plan = plan_shortlist_tiers(vocab, top_k, cols, override_rows, mode);
+    const bool pruned = !mapped && override_rows == 0 && vocab > 102400;
+    const int base = vocab >= 200704 ? 196608 : 98304;
+    const int mid = static_cast<int>((int64_t{vocab} + base) / 8192) * 4096;
+    const int tail = mid >= base + 8192 ? mid : 0;
+    const int tiers = pruned ? 1 + (base == 196608) + (tail != 0) : 0;
+    SEPPIA_TEST_EQ(plan.count, tiers + 1);
+    const int final_rows = override_rows > 0 ? std::clamp(override_rows, top_k, vocab) : vocab;
+    SEPPIA_TEST_EQ(plan.vocabs[static_cast<std::size_t>(tiers)], final_rows);
+    const auto elems =
+        pruned ? 98304u + (base == 196608 ? 196608u : 0u) + static_cast<std::size_t>(tail) : 0u;
+    SEPPIA_TEST_EQ(plan.map_bytes(), elems * 4u);
+    const bool enabled = pruned && cols > 0 && cols % 32 == 0 && top_k <= 32;
+    const int preferred = enabled ? std::min(tiers - 1, 1) : -1;
+    SEPPIA_TEST_EQ(plan.preferred().tier, preferred);
+    const auto row_bytes = static_cast<std::size_t>(cols / 32) * 18u;
+    const int first_rows = enabled ? 97792 : 0;
+    const int second_rows = preferred == 1 ? (base == 196608 ? base : tail) - 512 : 0;
+    const auto first = static_cast<std::size_t>(first_rows) * row_bytes;
+    const auto second = static_cast<std::size_t>(second_rows) * row_bytes;
+    SEPPIA_TEST_EQ(plan.compact[0].bytes, first);
+    SEPPIA_TEST_EQ(plan.compact[1].bytes, second);
+    SEPPIA_TEST_EQ(select_compact_q4(plan, k_max_bytes, k_max_bytes).tier, -1);
+    for (const auto reserve : {std::size_t{0}, std::size_t{1} << 30}) {
+        const auto floor = reserve + k_compact_q4_vram_headroom_bytes;
+        for (const auto bound : {floor, floor + first, floor + second}) {
+            for (const auto free : {bound - 1, bound, bound + 1}) {
+                const auto chosen = select_compact_q4(plan, free, reserve);
+                const int expected = second && free >= floor + second ? 1
+                                   : first && free >= floor + first   ? 0
+                                                                     : -1;
+                SEPPIA_TEST_EQ(chosen.tier, expected);
+                SEPPIA_TEST_EQ(chosen.bytes, expected == 1 ? second : expected == 0 ? first : 0u);
+                SEPPIA_TEST_EQ(chosen.rows, expected == 1 ? second_rows
+                                                          : expected == 0 ? first_rows : 0);
+            }
+        }
+    }
+}
+
+void test_shortlist_layout_boundaries() {
+    constexpr int k_max = std::numeric_limits<int>::max();
+    constexpr auto k_full = plan_shortlist_tiers(262144, 16, 2048);
+    static_assert(k_full.compact[0].bytes == 112656384);
+    static_assert(k_full.compact[1].bytes - k_full.compact[0].bytes == (108u << 20));
+    static_assert(k_full.preferred().tier == 1);
+    static_assert(q4_lm_head_bytes(k_max, 32) == (std::size_t{1} << 27) * 288u);
+    static_assert(q4_topk_blocks(k_max) == k_q4_topk_max_blocks);
+    static_assert(q4_hot_tail_blocks(k_max) == 128);
+    static_assert(plan_shortlist_tiers(0, 16).count == 0);
+    static_assert(plan_shortlist_tiers(8, 16).count == 0);
+    static_assert(plan_shortlist_tiers(262144, 0).count == 0);
+    static_assert(plan_shortlist_tiers(262144, k_max).count == 0);
+    for (int vocab : {102399, 102400, 102401, 114687, 114688, 114689, 200703, 200704,
+                      200705, 212991, 212992, 212993, 248320, 262144, k_max}) {
+        for (int top_k : {1, 16, 32, 33}) {
+            for (int cols : {0, 31, 32, 63, 128, 2048, 2304, 3072, 6656}) {
+                for (int override_rows : {0, 1, 32768, k_max}) {
+                    for (bool mapped : {false, true}) {
+                        check_shortlist_budget(vocab, top_k, cols, override_rows, mapped);
+                    }
+                }
+            }
+        }
+    }
+}
+
+void test_shortlist_map_payloads() {
+    const auto cfg = parse_config_json(k_qwen4_dflash2_json);
+    const auto baseline = estimate_dflash2_runtime_footprint(
+        cfg, weights::DenseFormat::int8, ShortlistMode::full);
+    for (int vocab : {45568, 45569, 86016, 86017, 102400, 102401, 151551, 151552, 151553,
+                      200704, 212992, 248320}) {
+        for (const auto mode : {ShortlistMode::full, ShortlistMode::rows,
+                                ShortlistMode::compact_q4, ShortlistMode::strips}) {
+            const bool strips = mode == ShortlistMode::strips;
+            const auto plan = plan_shortlist_tiers(vocab, 16, 2048, 0, mode);
+            const auto rf = estimate_dflash2_runtime_footprint(
+                cfg, weights::DenseFormat::int8, mode, 0, vocab);
+            SEPPIA_TEST_EQ(rf.bytes - baseline.bytes, plan.map_bytes());
+            SEPPIA_TEST_EQ(plan.hot_pin_bytes(),
+                           static_cast<std::size_t>(plan.count - 1) * (strips ? 512u : 2048u));
+            if (strips) {
+                const auto expected = (vocab > 45568 ? 324u : 0u) +
+                                      (vocab > 86016 ? 640u : 0u) +
+                                      (vocab > 151552 ? 1152u : 0u);
+                SEPPIA_TEST_EQ(plan.map_elems, expected);
+                SEPPIA_TEST_EQ(plan.total_strips, (vocab + 127) / 128);
+                SEPPIA_TEST_EQ(plan.preferred().bytes, 0u);
+            }
+            const auto override_plan = plan_shortlist_tiers(vocab, 16, 2048, 32768, mode);
+            SEPPIA_TEST_EQ(override_plan.map_bytes(), 0u);
+            SEPPIA_TEST_EQ(override_plan.hot_pin_bytes(), 0u);
+            SEPPIA_TEST_EQ(override_plan.vocabs[0], 32768);
+            std::vector<int32_t> backing(plan.map_elems + 2, -1);
+            SEPPIA_TEST_THROWS(plan.fill_map(backing), std::runtime_error);
+            auto map = std::span(backing).subspan(1, plan.map_elems);
+            if (!map.empty()) {
+                SEPPIA_TEST_THROWS(plan.fill_map(map.subspan(1)), std::runtime_error);
+            }
+            plan.fill_map(map);
+            SEPPIA_TEST_EQ(backing.front(), -1);
+            SEPPIA_TEST_EQ(backing.back(), -1);
+            std::size_t pos = 0;
+            for (int t = 0; t < plan.count - 1; ++t) {
+                const int rows = plan.vocabs[static_cast<std::size_t>(t)];
+                const int entries = strips ? rows / 128 : rows;
+                for (int i = 0; i < entries; ++i) {
+                    int key = i;
+                    if (strips && i >= entries - 68) {
+                        key = i >= entries - 64 ? i - 4
+                                               : (vocab + 127) / 128 + i - entries + 64;
+                    }
+                    SEPPIA_TEST_EQ(map[pos], key);
+                    ++pos;
+                }
+            }
+            SEPPIA_TEST_EQ(pos, plan.map_elems);
+        }
+    }
 }
 
 #ifdef SEPPIA_HAS_CUDA
@@ -895,18 +1021,20 @@ void test_mixed_rings_nope_and_vram_ssot() {
     const std::size_t q4_static =
         estimate_dflash2_vram_bytes(q4_cfg, weights::DenseFormat::int8, 0, false);
     const RuntimeFootprint q4_rf =
-        estimate_dflash2_runtime_footprint(q4_cfg, weights::DenseFormat::int8, true);
+        estimate_dflash2_runtime_footprint(q4_cfg, weights::DenseFormat::int8);
     const RuntimeFootprint q4_rf_no_q4 =
-        estimate_dflash2_runtime_footprint(q4_cfg, weights::DenseFormat::int8, false);
-    const ShortlistTierPlan q4_tiers =
-        plan_shortlist_tiers(q4_cfg.vocab_size, q4_cfg.selector_top_k);
-    const std::size_t q4_t0_bytes =
-        q4_lm_head_bytes(q4_tiers.vocabs[0] - k_shortlist_hot_slots, q4_cfg.hidden_size);
-    SEPPIA_TEST_CHECK(q4_rf_no_q4.bytes > q4_static + 2u * q4_cfg.total_kv_ring_bytes(2048, 0));
-    SEPPIA_TEST_EQ(q4_rf.bytes - q4_rf_no_q4.bytes, q4_t0_bytes);
-    SEPPIA_TEST_EQ(q4_rf.headroom_bytes, k_codebook_vram_headroom_bytes - q4_t0_bytes);
+        estimate_dflash2_runtime_footprint(q4_cfg, weights::DenseFormat::int8, ShortlistMode::rows);
+    const RuntimeFootprint q4_single =
+        estimate_dflash2_runtime_footprint(q4_cfg, weights::DenseFormat::int8,
+                                           ShortlistMode::compact_q4, 32768);
+    SEPPIA_TEST_CHECK(q4_single.bytes > q4_static + 2u * q4_cfg.total_kv_ring_bytes(2048, 0));
+    SEPPIA_TEST_EQ(q4_rf.bytes - q4_single.bytes, (98304u + 196608u + 221184u) * sizeof(int32_t));
+    SEPPIA_TEST_EQ(q4_rf.bytes, q4_rf_no_q4.bytes);
+    SEPPIA_TEST_EQ(q4_rf.headroom_bytes, k_codebook_vram_headroom_bytes);
     SEPPIA_TEST_EQ(q4_rf_no_q4.headroom_bytes, k_codebook_vram_headroom_bytes);
-    SEPPIA_TEST_CHECK(q4_rf.headroom_bytes >= k_compact_q4_vram_headroom_bytes);
+    const RuntimeFootprint wide = estimate_dflash2_runtime_footprint(cfg, weights::DenseFormat::int8);
+    SEPPIA_TEST_EQ(wide.headroom_bytes,
+                   k_compact_q4_vram_headroom_bytes + 196096u * 96u * 18u);
     draft::AutoSpecInput fmt_in{};
     fmt_in.drafter_kind = draft::Kind::dflash2;
     fmt_in.has_dflash2_checkpoint = true;
@@ -1013,6 +1141,8 @@ int main() {
         test_codebook_layout_and_vram_policy();
         test_dflash2_discovery_and_suffix_policy();
         test_shortlist_tier_plan_and_compact_q4_policy();
+        test_shortlist_layout_boundaries();
+        test_shortlist_map_payloads();
         test_shared_weights_vocab_and_anchor_validation();
         test_weight_layout_modelopt_nvfp4();
         test_gguf_dflash2_config_and_discovery();

@@ -270,7 +270,7 @@ class DFlash2 final : public draft::Drafter {
         int32_t* strip_map_dev = nullptr;
     };
 
-    void init_shortlist(Stream stream);
+    void init_shortlist(const ShortlistTierPlan& plan, Stream stream);
     void observe_tokens(std::span<const int32_t> tokens) noexcept;
     void sync_active_shortlist(Stream stream);
     void run_draft_pass(nn::Ctx& c, int tier_idx, bool tree_mode = false, int num_slots = 0,
@@ -310,7 +310,6 @@ class DFlash2 final : public draft::Drafter {
     int base_max_tokens_ = 0;
     int max_verify_nodes_ = 0;
     int valid_vocab_ = 0;
-    int vocab_override_ = 0;
     int length_ = 0;
     int checkpoint_length_ = 0;
     bool has_checkpoint_ = false;

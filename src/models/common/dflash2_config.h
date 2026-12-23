@@ -10,6 +10,7 @@
 #include "seppia/types.h"
 #include "seppia/weights.h"
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -67,38 +68,89 @@ using seppia::kernels::head::q6k_topk_blocks;
 
 constexpr std::size_t q4_lm_head_bytes(int rows, int cols) noexcept {
     if (rows <= 0 || cols <= 0 || (cols % 32) != 0) return 0;
-    return static_cast<std::size_t>((rows + 15) / 16) * static_cast<std::size_t>(cols / 32) *
+    return ((static_cast<std::size_t>(rows) + 15) / 16) * static_cast<std::size_t>(cols / 32) *
            k_q4_tile_bytes;
 }
 
 constexpr int q4_topk_blocks(int prefix_vocab) noexcept {
     if (prefix_vocab <= 0) return 0;
-    const int tiles = (prefix_vocab + 15) / 16;
+    const int tiles = (prefix_vocab - 1) / 16 + 1;
     return tiles < k_q4_topk_max_blocks ? tiles : k_q4_topk_max_blocks;
 }
 
 constexpr int q4_hot_tail_blocks(int hot_count) noexcept {
     if (hot_count <= 0) return 0;
-    const int blocks = (hot_count + 3) / 4;
+    const int blocks = (hot_count - 1) / 4 + 1;
     return blocks < 128 ? blocks : 128;
 }
+
+enum class ShortlistMode : uint8_t { full, rows, compact_q4, strips };
+
+struct CompactQ4 {
+    int tier = -1;
+    int rows = 0;
+    std::size_t bytes = 0;
+};
 
 struct ShortlistTierPlan {
     std::array<int, k_max_shortlist_tiers> vocabs{};
     int count = 0;
+    std::size_t map_elems = 0;
+    int total_strips = 0;
+    std::array<CompactQ4, 2> compact{};
+
+    constexpr std::size_t map_bytes() const noexcept { return map_elems * sizeof(int32_t); }
+    constexpr int map_length(std::size_t tier) const noexcept {
+        return total_strips ? vocabs[tier] / 128 : vocabs[tier];
+    }
+    constexpr int tail_count() const noexcept {
+        return total_strips ? k_exl3_shortlist_tail_strips : 0;
+    }
+    void fill_map(std::span<int32_t> map) const;
+    constexpr int hot_slots() const noexcept {
+        return total_strips ? k_exl3_shortlist_hot_strips : k_shortlist_hot_slots;
+    }
+    constexpr std::size_t hot_pin_bytes() const noexcept {
+        return count > 1 ? static_cast<std::size_t>(count - 1) * (total_strips ? 2u : 1u) *
+                               static_cast<std::size_t>(hot_slots()) * sizeof(int32_t)
+                         : 0;
+    }
+    constexpr CompactQ4 preferred() const noexcept {
+        return compact[1].bytes ? compact[1] : compact[0];
+    }
 };
 
-constexpr ShortlistTierPlan plan_shortlist_tiers(int valid_vocab, int selector_top_k) noexcept {
+static_assert(std::is_trivially_copyable_v<ShortlistTierPlan>);
+
+constexpr ShortlistTierPlan plan_shortlist_tiers(int valid_vocab, int selector_top_k,
+                                                int cols = 0, int vocab_override = 0,
+                                                ShortlistMode mode = ShortlistMode::compact_q4) noexcept {
     ShortlistTierPlan plan{};
-    if (valid_vocab <= 0) return plan;
+    if (valid_vocab <= 0 || selector_top_k <= 0 || selector_top_k > valid_vocab) return plan;
     constexpr int k_min_margin = 4096;
     constexpr int k_min_step = 8192;
     constexpr int k_align = 4096;
-    const bool can_prune = (valid_vocab > k_shortlist_tier0 + k_min_margin) &&
-                           (k_shortlist_tier0 > k_shortlist_hot_slots + selector_top_k);
-    if (!can_prune) {
-        plan.vocabs[0] = valid_vocab;
+    if (vocab_override > 0 || mode == ShortlistMode::full ||
+        (mode != ShortlistMode::strips &&
+         (valid_vocab <= k_shortlist_tier0 + k_min_margin ||
+          selector_top_k >= k_shortlist_tier0 - k_shortlist_hot_slots))) {
+        plan.vocabs[0] = vocab_override > 0
+                             ? std::clamp(vocab_override, selector_top_k, valid_vocab)
+                             : valid_vocab;
         plan.count = 1;
+        return plan;
+    }
+    if (mode == ShortlistMode::strips) {
+        static_assert(k_exl3_shortlist_tier0_strips >
+                      k_exl3_shortlist_hot_strips + k_exl3_shortlist_tail_strips);
+        plan.total_strips = (valid_vocab - 1) / 128 + 1;
+        for (int strips : {k_exl3_shortlist_tier0_strips, k_exl3_shortlist_tier1_strips,
+                           k_exl3_shortlist_tier2_strips}) {
+            if (strips >= plan.total_strips - 32) break;
+            plan.vocabs[static_cast<std::size_t>(plan.count++)] = strips * 128;
+            plan.map_elems += static_cast<std::size_t>(strips);
+        }
+        plan.vocabs[static_cast<std::size_t>(plan.count++)] = valid_vocab;
         return plan;
     }
     auto push_tier = [&](int v) {
@@ -109,14 +161,23 @@ constexpr ShortlistTierPlan plan_shortlist_tiers(int valid_vocab, int selector_t
             v < plan.vocabs[static_cast<std::size_t>(plan.count - 1)] + k_min_step) {
             return;
         }
-        plan.vocabs[static_cast<std::size_t>(plan.count++)] = v;
+        const auto tier = static_cast<std::size_t>(plan.count);
+        plan.vocabs[tier] = v;
+        plan.map_elems += static_cast<std::size_t>(v);
+        if (mode == ShortlistMode::compact_q4 && tier < plan.compact.size() &&
+            selector_top_k <= k_q4_max_top_k) {
+            const int rows = v - k_shortlist_hot_slots;
+            const std::size_t bytes = q4_lm_head_bytes(rows, cols);
+            if (bytes > 0) plan.compact[tier] = {plan.count, rows, bytes};
+        }
+        ++plan.count;
     };
     const int t0 = k_shortlist_tier0;
     const int t1 = t0 * 2;
     push_tier(t0);
     push_tier(t1);
     const int prev = plan.vocabs[static_cast<std::size_t>(plan.count - 1)];
-    const int mid = ((prev + valid_vocab) / 2) & ~(k_align - 1);
+    const int mid = (prev + (valid_vocab - prev) / 2) & ~(k_align - 1);
     push_tier(mid);
     plan.vocabs[static_cast<std::size_t>(plan.count++)] = valid_vocab;
     return plan;
@@ -133,6 +194,14 @@ constexpr bool should_build_compact_q4(std::size_t avail_vram_bytes,
         rem -= need;
     }
     return true;
+}
+
+constexpr CompactQ4 select_compact_q4(const ShortlistTierPlan& plan, std::size_t free_bytes,
+                                      std::size_t reserve_bytes) noexcept {
+    for (auto it = plan.compact.rbegin(); it != plan.compact.rend(); ++it) {
+        if (should_build_compact_q4(free_bytes, reserve_bytes, it->bytes)) return *it;
+    }
+    return {};
 }
 
 constexpr int bucket_batch_slots(int active_slots, int max_slots) noexcept {
@@ -206,6 +275,10 @@ struct Config {
     std::vector<uint8_t> layer_uses_rope;
     std::string target_architecture;
 
+    int effective_vocab(int target_vocab) const noexcept {
+        const int rows = target_vocab > 0 ? std::min(vocab_size, target_vocab) : vocab_size;
+        return valid_vocab_size > 0 ? std::min(rows, valid_vocab_size) : rows;
+    }
     int num_taps() const noexcept { return static_cast<int>(target_layer_ids.size()); }
     int num_draft_tokens() const noexcept { return block_size > 1 ? block_size - 1 : 0; }
     int q_dim() const noexcept { return num_attention_heads * head_dim; }
@@ -333,7 +406,8 @@ std::size_t estimate_dflash2_vram_bytes(const Config& cfg, weights::DenseFormat 
 
 RuntimeFootprint estimate_dflash2_runtime_footprint(const Config& cfg,
                                                     weights::DenseFormat weight_fmt,
-                                                    bool compact_q4_supported = true) noexcept;
+                                                    ShortlistMode mode = ShortlistMode::compact_q4,
+                                                    int vocab_override = 0, int target_vocab = 0) noexcept;
 
 using ArchMatcherFn = bool (*)(std::string_view lower_arch) noexcept;
 

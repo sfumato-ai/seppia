@@ -17,6 +17,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <numeric>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -512,9 +513,26 @@ std::size_t estimate_dflash2_vram_bytes(const Config& cfg, weights::DenseFormat 
     return total;
 }
 
+void ShortlistTierPlan::fill_map(std::span<int32_t> map) const {
+    SEPPIA_CHECK(map.size() == map_elems, "dflash2: shortlist map extent mismatch");
+    for (int t = 0; t < count - 1; ++t) {
+        const int length = map_length(static_cast<std::size_t>(t));
+        const int hot = length - hot_slots();
+        const int prefix = hot - tail_count();
+        SEPPIA_CHECK(prefix > 0 && static_cast<std::size_t>(length) <= map.size(),
+                     "dflash2: invalid shortlist tier");
+        std::iota(map.data(), map.data() + prefix, 0);
+        std::iota(map.data() + prefix, map.data() + hot, total_strips - tail_count());
+        std::iota(map.data() + hot, map.data() + length, prefix);
+        map = map.subspan(static_cast<std::size_t>(length));
+    }
+    SEPPIA_CHECK(map.empty(), "dflash2: unused shortlist map capacity");
+}
+
 RuntimeFootprint estimate_dflash2_runtime_footprint(const Config& cfg,
                                                     weights::DenseFormat weight_fmt,
-                                                    bool compact_q4_supported) noexcept {
+                                                    ShortlistMode mode, int vocab_override,
+                                                    int target_vocab) noexcept {
     RuntimeFootprint out{};
     if (cfg.hidden_size <= 0 || cfg.intermediate_size <= 0 || cfg.num_layers <= 0) return out;
 
@@ -550,31 +568,15 @@ RuntimeFootprint estimate_dflash2_runtime_footprint(const Config& cfg,
         topk_stage_bytes + k_blas_ws;
     total += commit_taps_stage_bytes + ctx_kv_proj_bytes + std::max(commit_ws_est, draft_ws_est);
 
-    std::size_t compact_q4_bytes = 0;
-    if (compact_q4_supported && cfg.vocab_size > 0 && (cfg.hidden_size % 32) == 0 &&
-        cfg.selector_top_k <= k_q4_max_top_k) {
-        const int valid_vocab = cfg.valid_vocab_size > 0
-                                    ? std::min(cfg.vocab_size, cfg.valid_vocab_size)
-                                    : cfg.vocab_size;
-        const ShortlistTierPlan tiers = plan_shortlist_tiers(valid_vocab, cfg.selector_top_k);
-        if (tiers.count > 1) {
-            const int t0 = tiers.vocabs[0];
-            const int hot_off = t0 > k_shortlist_hot_slots ? (t0 - k_shortlist_hot_slots) : t0;
-            compact_q4_bytes = q4_lm_head_bytes(hot_off, cfg.hidden_size);
-        }
-    }
-    total += compact_q4_bytes;
-
-    std::size_t headroom = compact_q4_bytes > 0 ? k_compact_q4_vram_headroom_bytes : std::size_t{0};
-    if (cfg.vocab_size > 0 && cfg.selector_rank > 0) {
-        const std::size_t cb_extra = k_codebook_vram_headroom_bytes > compact_q4_bytes
-                                         ? (k_codebook_vram_headroom_bytes - compact_q4_bytes)
-                                         : std::size_t{0};
-        headroom = std::max(headroom, cb_extra);
-    }
-
-    out.bytes = total;
-    out.headroom_bytes = headroom;
+    const ShortlistTierPlan shortlist = plan_shortlist_tiers(
+        cfg.effective_vocab(target_vocab), cfg.selector_top_k, cfg.hidden_size, vocab_override, mode);
+    out.bytes = total + shortlist.map_bytes();
+    const std::size_t preferred = shortlist.preferred().bytes;
+    const std::size_t compact_budget =
+        preferred > 0 ? preferred + k_compact_q4_vram_headroom_bytes : 0;
+    out.headroom_bytes = cfg.vocab_size > 0 && cfg.selector_rank > 0
+                             ? std::max(k_codebook_vram_headroom_bytes, compact_budget)
+                             : compact_budget;
     return out;
 }
 
