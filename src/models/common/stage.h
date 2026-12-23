@@ -5,6 +5,7 @@
 #include "core/checkpoint.h"
 #include "core/convert.h"
 #include "core/math.h"
+#include "core/memory.h"
 #include "models/common/nvfp4_reorder.h"
 #include "models/common/weight_layout.h"
 #include "seppia/weights.h"
@@ -22,6 +23,41 @@ namespace seppia::model {
 
 weights::Dense quantize_dense_rows(const void* bf16, weights::DenseFormat format, int rows,
                                    int cols, DensePlanes::Buffers dst, Stream stream);
+
+template <class Owner, class Copy>
+void upload_host_embedding(Owner& out, const checkpoint::Bundle& bundle, std::string_view name,
+                           int rows, int cols, Copy&& copy) {
+    const auto& src = bundle.require(name);
+    const auto layout = host_embedding_layout(src, rows, cols);
+    SEPPIA_CHECK(layout, "unsupported host embedding storage for " + src.name);
+    const auto bytes = layout->bytes;
+    const auto headroom = os::host_pin_headroom_bytes();
+    void* host = nullptr;
+    void* device = nullptr;
+    if (auto mapped = cuda::try_map(bytes, headroom)) {
+        out.embed_mapped = std::move(*mapped);
+        host = out.embed_mapped.data();
+        device = out.embed_mapped.device_ptr();
+    } else {
+        std::string error;
+        auto pinned = cuda::try_pin(bytes, headroom, &error);
+        SEPPIA_CHECK(pinned, "unable to pin host embedding: " + error);
+        out.embed_pinned = std::move(*pinned);
+        host = out.embed_pinned.data();
+        device = out.embed_pinned.device_ptr(&error);
+        SEPPIA_CHECK(device || layout->format == weights::DenseFormat::bf16,
+                     "quantized host embedding requires a device mapping: " + error);
+    }
+    if (src.storage == weights::Storage::bf16 || !weights::is_float_storage(src.storage)) {
+        copy(src, host);
+    } else {
+        const auto vals = bundle.read_f32(name);
+        auto* dst = static_cast<uint16_t*>(host);
+        for (std::size_t i = 0; i < vals.size(); ++i) dst[i] = f32_to_bf16(vals[i]);
+    }
+    out.embed_on_host = !device;
+    out.embed = {device ? device : host, nullptr, nullptr, nullptr, rows, cols, 0, layout->format};
+}
 
 class HostStage {
   public:

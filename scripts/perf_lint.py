@@ -1140,34 +1140,44 @@ def find_model_fastpath_hazards(
     norm_rel = rel.replace("\\", "/")
     path_rel = PurePosixPath(norm_rel)
     parts = path_rel.parts
-    if not (len(parts) >= 4 and parts[0:2] == ("src", "models") and parts[2] != "common"):
+    if len(parts) < 4 or parts[0:2] != ("src", "models"):
         return []
     fname = path_rel.name
-    if path_rel.suffix != ".cpp":
+    family_cpp = parts[2] != "common" and path_rel.suffix == ".cpp"
+    shared_stage = norm_rel == "src/models/common/stage.h"
+    if not family_cpp and not shared_stage:
         return []
 
     findings: list[Finding] = []
-
-    # 1. host-embed-skip-trymap: load*.cpp pins host embeddings without trying UVA cuda::try_map() first
-    if fname.startswith("load"):
-        has_eoh = bool(re.search(r"\bembed_on_host\b", masked))
-        has_trymap = bool(re.search(r"\btry_map\s*\(", masked))
-        if has_eoh and not has_trymap:
-            pin_m = re.search(r"\btry_pin\s*\(", masked)
-            if pin_m is not None:
-                ln = masked.count("\n", 0, pin_m.start()) + 1
-                if not is_allowed(raw_lines, ln - 1):
-                    findings.append(
-                        Finding(
-                            rel,
-                            ln,
-                            "host-embed-skip-trymap",
-                            "host embedding load uses try_pin() without attempting UVA cuda::try_map() first; "
-                            "try_map() avoids embed_on_host=true and preserves device drafts / mega-graphs",
-                        )
-                    )
-
     host_funcs = index_host_functions(masked)
+
+    # Check each embedding owner independently. A PLE or expert pin is unrelated.
+    if shared_stage or fname.startswith("load"):
+        for fn in host_funcs:
+            body = masked[fn.body_start : fn.body_end]
+            if not re.search(r"\b(?:embed_on_host|embed_pinned)\b", body):
+                continue
+            if re.search(r"\bupload_host_embedding\s*\(", body) and not re.search(
+                r"\bembed_pinned\b|\bembed_on_host\b(?!\s*=\s*false\b)", body
+            ):
+                continue
+            pin = re.search(r"\btry_pin\s*\(", body)
+            if pin is None or re.search(r"\btry_map\s*\(", body[: pin.start()]):
+                continue
+            ln = fn.start_line + body.count("\n", 0, pin.start())
+            if not is_allowed(raw_lines, ln - 1):
+                findings.append(
+                    Finding(
+                        rel,
+                        ln,
+                        "host-embed-skip-trymap",
+                        "host embedding load uses try_pin() without attempting UVA cuda::try_map() first; "
+                        "try_map() avoids embed_on_host=true and preserves device drafts / mega-graphs",
+                    )
+                )
+    if shared_stage:
+        return findings
+
     cf_lines = comment_free.split("\n")
 
     is_model_hot = (len(parts) == 4 and fname in MODEL_HOT_BASENAMES) or (

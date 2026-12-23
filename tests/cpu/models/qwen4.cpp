@@ -1692,7 +1692,7 @@ void test_modelopt_nvfp4_radixark_qwen4_bundle() {
     const gpu::ModelFootprint fp = models::probe_footprint(det, fp_in);
     SEPPIA_TEST_CHECK(!fp.moe_layers.empty());
     SEPPIA_TEST_CHECK(fp.moe_layers[0].expert_slab_bytes > 0);
-    SEPPIA_TEST_EQ(fp.aux_mmap_bytes, ple_s0.size() + ple_s1.size() + ple_sc_bytes.size());
+    SEPPIA_TEST_EQ(fp.aux_mmap_bytes, ple_s0.size() + ple_s1.size());
     SEPPIA_TEST_EQ(fp_in.profile.precision.dense, weights::DenseFormat::int8);
     SEPPIA_TEST_EQ(fp.lm_head_bytes, 512u * 256u + 512u * sizeof(float));
 
@@ -1702,6 +1702,7 @@ void test_modelopt_nvfp4_radixark_qwen4_bundle() {
     SEPPIA_TEST_CHECK(ple_tbl.storage() == weights::Storage::fp8_e4m3);
     SEPPIA_TEST_EQ(ple_tbl.total_rows(), uint64_t{32});
     SEPPIA_TEST_EQ(ple_tbl.fp8_scale(), 0.005126953125f);
+    SEPPIA_TEST_EQ(ple_tbl.total_bytes(), fp.aux_mmap_bytes);
 }
 
 void test_fp8_decode_a16_chunk_policy() {

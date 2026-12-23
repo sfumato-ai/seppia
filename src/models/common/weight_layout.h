@@ -207,9 +207,126 @@ constexpr std::optional<weights::DenseFormat> storage_to_dense(weights::Storage 
     }
 }
 
+struct QuantizedProjection {
+    using Part = std::pair<const checkpoint::TensorInfo*, int>;
+
+    struct Options {
+        bool allow_tiles = true;
+        bool allow_fp8 = true;
+        bool repack_fp8 = false;
+        bool allow_raw = true;
+    };
+
+    enum class Encoding { raw, split_q8, tiled, fp8 };
+
+    weights::DenseFormat format{};
+    int rows = 0;
+    int cols = 0;
+    std::size_t raw_bytes = 0;
+    bool can_repack = false;
+    Encoding encoding = Encoding::raw;
+    DensePlanes planes{};
+
+    static std::optional<QuantizedProjection> select(std::span<const Part> parts, int cols,
+                                                      Options opts) {
+        if (parts.empty() || !parts.front().first) return std::nullopt;
+        const auto storage = parts.front().first->storage;
+        const auto fmt = storage_to_dense(storage);
+        if (!fmt || weights::is_float_storage(storage)) return std::nullopt;
+        QuantizedProjection layout{};
+        layout.format = *fmt;
+        layout.cols = cols;
+        for (const auto& [t, rows] : parts) {
+            if (!t || rows <= 0 || t->storage != storage) return std::nullopt;
+            layout.rows = add_matrix_rows(layout.rows, rows);
+            SEPPIA_CHECK(t->bytes <= std::numeric_limits<std::size_t>::max() - layout.raw_bytes,
+                         "quantized projection byte size overflow");
+            layout.raw_bytes += t->bytes;
+        }
+        const int rows = layout.rows;
+        if (*fmt == weights::DenseFormat::q8_0) {
+            SEPPIA_CHECK(layout.raw_bytes == split_q8_planes(rows, cols).payload_bytes(),
+                         "invalid Q8 projection size");
+        }
+        layout.can_repack = opts.allow_fp8 && weights::can_repack_dense_to_fp8(*fmt) &&
+                             rows >= 32 && cols >= 16 && cols % 16 == 0;
+        const auto tiles = opts.allow_tiles ? kernels::dense::s8tc_matrix_bytes(*fmt, rows, cols) : 0;
+        if (layout.can_repack && opts.repack_fp8) {
+            layout.encoding = Encoding::fp8;
+            layout.planes = row_quant_planes(rows, cols);
+        } else if (tiles) {
+            layout.encoding = Encoding::tiled;
+            layout.planes = {tiles};
+        } else if (*fmt == weights::DenseFormat::q8_0) {
+            layout.encoding = Encoding::split_q8;
+            layout.planes = {layout.raw_bytes};
+        } else if (opts.allow_raw) {
+            layout.planes = {layout.raw_bytes};
+        } else {
+            return std::nullopt;
+        }
+        return layout;
+    }
+
+    template <class Loader>
+    weights::Dense upload(Loader& loader, std::span<const Part> parts) const {
+        if (encoding == Encoding::fp8) return loader.upload_fp8_repack(parts, *this);
+        if (encoding == Encoding::tiled) return loader.upload_s8tc(parts, *this);
+        if (encoding == Encoding::split_q8) return loader.upload_q8_split(parts, *this);
+        auto* dst = static_cast<std::byte*>(planes.bind(loader.heap_).data);
+        std::size_t offset = 0;
+        for (const auto& part : parts) {
+            const auto& t = *part.first;
+            loader.queue_slice(t, dst + offset);
+            offset += t.bytes;
+        }
+        return {dst, nullptr, nullptr, nullptr, rows, cols, 0, format};
+    }
+
+    template <class Loader>
+    static weights::Dense single(Loader& loader, const checkpoint::TensorInfo& src,
+                                 int rows, int cols, Options opts) {
+        const Part parts[] = {{&src, rows}};
+        const auto layout = select(parts, cols, opts);
+        SEPPIA_CHECK(layout.has_value(), "unsupported quantized projection " + src.name);
+        return layout->upload(loader, parts);
+    }
+
+    template <class Loader, class Input>
+    static weights::Dense stacked(Loader& loader, std::initializer_list<Input> spec, int cols,
+                                  Options opts) {
+        std::vector<Part> parts;
+        parts.reserve(spec.size());
+        for (const auto& p : spec) {
+            if (loader.has_lora(p.name)) return {};
+            parts.emplace_back(&loader.bundle_.require(p.name), p.rows);
+        }
+        const auto layout = select(parts, cols, opts);
+        return layout ? layout->upload(loader, parts) : weights::Dense{};
+    }
+};
+
 constexpr std::optional<weights::DenseFormat> host_embedding_format(weights::Storage s) noexcept {
     if (weights::is_float_storage(s)) return weights::DenseFormat::bf16;
     return storage_to_dense(s);
+}
+
+struct HostEmbeddingLayout {
+    weights::DenseFormat format;
+    std::size_t bytes;
+};
+
+inline std::optional<HostEmbeddingLayout> host_embedding_layout(const checkpoint::TensorInfo& src,
+                                                                 int rows, int cols) {
+    const auto fmt = host_embedding_format(src.storage);
+    if (!fmt || rows <= 0 || cols <= 0) return std::nullopt;
+    const auto elements = matrix_elements(rows, cols);
+    SEPPIA_CHECK(src.numel() == elements, "host embedding shape mismatch for " + src.name);
+    const auto expected = weights::storage_bytes(src.storage, cols, rows);
+    SEPPIA_CHECK(expected && *expected == src.bytes, "host embedding size mismatch for " + src.name);
+    const auto bytes = weights::is_float_storage(src.storage) ? elements * sizeof(uint16_t)
+                                                              : src.bytes;
+    return HostEmbeddingLayout{*fmt, bytes};
 }
 
 constexpr std::optional<weights::ExpertFormat> storage_to_expert(weights::Storage s) noexcept {

@@ -389,6 +389,31 @@ def test_model_fastpath_contract_rules() -> None:
             + "\n",
         )
 
+        write_case(
+            root,
+            "src/models/common/stage.h",
+            "template <class W> void upload_host_embedding(W& w) {\n"
+            "  auto pin = cuda::try_pin(n); w.embed_pinned = std::move(*pin);\n"
+            "  auto late = cuda::try_map(n);\n"
+            "}\n"
+            "void unguarded(Weights& w) {\n"
+            "  auto pin = cuda::try_pin(n); w.embed_on_host = true;\n"
+            "}\n"
+            "void guarded(Weights& w) {\n"
+            "  if (auto map = cuda::try_map(n)) return;\n"
+            "  auto pin = cuda::try_pin(n); w.embed_on_host = true;\n"
+            "}\n",
+        )
+        write_case(
+            root,
+            "src/models/goodfam/load_shared.cpp",
+            "void load_shared(Weights& w) {\n"
+            "  if (on_host) model::upload_host_embedding(w); else w.embed_on_host = false;\n"
+            "  auto ple = cuda::try_pin(bytes);\n"
+            "}\n"
+            "void load_experts() { auto pin = cuda::try_pin(n); }\n",
+        )
+
         # 2 & 3. hot-stack-h2d and hot-device-buffer-alloc (bad hot functions vs good setup/pinned/noted paths)
         write_case(
             root,
@@ -512,7 +537,11 @@ def test_model_fastpath_contract_rules() -> None:
         for f in findings:
             by_rule.setdefault(f.rule, []).append((f.file, f.line))
 
-        assert by_rule.get("host-embed-skip-trymap") == [("src/models/badfam/load.cpp", 3)], by_rule
+        assert by_rule.get("host-embed-skip-trymap") == [
+            ("src/models/badfam/load.cpp", 3),
+            ("src/models/common/stage.h", 2),
+            ("src/models/common/stage.h", 6),
+        ], by_rule
         assert by_rule.get("hot-device-buffer-alloc") == [("src/models/badfam/forward.cpp", 7)], by_rule
         assert by_rule.get("hot-stack-h2d") == [
             ("src/models/badfam/forward.cpp", 9),

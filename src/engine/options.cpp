@@ -991,6 +991,8 @@ models::FootprintProbeInput build_footprint_probe_input(const ResolvedOptions& r
         .has_drafter = has_drafter,
         .use_pruned_unembed = options.use_pruned_unembed,
         .drafter_vocab_override = options.drafter.vocab_override,
+        .dense_repack = options.overrides.dense_repack,
+        .weight_policy = resolved.weight_policy,
     };
 }
 

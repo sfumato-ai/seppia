@@ -5,6 +5,7 @@
 #include "models/common/footprint.h"
 #include "models/common/probe.h"
 #include "models/qwen4/arch.h"
+#include "models/qwen4/ple.h"
 #include "models/qwen4/prompt.h"
 #include "seppia/vram.h"
 
@@ -148,6 +149,15 @@ draft::Kind drafter_for_path(const std::filesystem::path& path) {
     return dflash2::is_dflash2_checkpoint(path) ? draft::Kind::dflash2 : draft::Kind::none;
 }
 
+void measure_ple(const checkpoint::Bundle& bundle, const ModelConfig& cfg, gpu::ModelFootprint& fp) {
+    if (cfg.ple_layer_idx < 0) return;
+    const auto source = PleTableSource::find(bundle, cfg.ple_layer_idx);
+    if (source.shards.empty()) return;
+    const auto dim = PleParams::dimensions(cfg).head_dim;
+    fp.aux_mmap_bytes = source.bytes;
+    fp.supports_ple_ram = can_map_ple(source.shards.front()->storage, dim) && source.rows(dim);
+}
+
 gpu::ModelFootprint probe_qwen4_footprint(const FootprintProbeInput& in) {
     FootprintProbeInput eff = in;
     if (eff.config.hidden == 0) eff.config = default_config();
@@ -162,12 +172,23 @@ gpu::ModelFootprint probe_qwen4_footprint(const FootprintProbeInput& in) {
             name.ends_with("norm_conv.weight")) {
             return model::vector_planes<float>(src.numel());
         }
+        if (src.source_container == weights::Container::gguf &&
+            (name.find(".hc_attn_") != std::string_view::npos ||
+             name.find(".hc_ffn_") != std::string_view::npos)) {
+            const auto part = name.substr(name.rfind('_') + 1);
+            if ((part == "down.weight" || part == "inject.weight") &&
+                !name.ends_with("_down_inject.weight") &&
+                bundle.contains(std::string(name.substr(0, name.rfind('_'))) + "_down_inject.weight")) {
+                return {};
+            }
+        }
         if (tensor.floating() && tensor.role == DenseRole::dense) {
-            if (name.ends_with(".indexer.index_qk_proj.weight") ||
-                name.ends_with(".indexer.q_proj.weight") || name.ends_with(".indexer.k_proj.weight") ||
-                name.ends_with(".ple.key_proj.weight") || name.ends_with(".ple.value_proj.weight") ||
-                name.ends_with(".ple_key.weight") || name.ends_with(".ple_value.weight")) {
-                return tensor.encoded();
+            if (name.starts_with("output_hc_") || name.find(".hc_attn_") != std::string_view::npos ||
+                name.find(".hc_ffn_") != std::string_view::npos) {
+                if (f32_vector(name)) return model::vector_planes<float>(src.numel());
+                if (bf16_projection(name)) return tensor.encoded();
+                const auto fmt = model::resolve_head_format(input.profile.precision.dense, input.facts);
+                return tensor.stacked(fmt, false);
             }
             if (name.ends_with(".input_mix_weight_down.weight") ||
                 name.ends_with(".input_mix_weight_up.weight") ||
@@ -184,7 +205,8 @@ gpu::ModelFootprint probe_qwen4_footprint(const FootprintProbeInput& in) {
         return stacked_projection_layout(tensor, input, bundle, ScaledProjection::nvfp4, tiles);
     };
     gpu::ModelFootprint fp = probe_standard_footprint(
-        eff, k_qwen4_schema, nullptr, select, {.reload_tied_head = true, .native_host_only = true});
+        eff, k_qwen4_schema, nullptr, select,
+        {.reload_tied_head = true, .native_host_only = true, .host_table = measure_ple});
     const int eff_prefill_chunk =
         std::clamp(in.profile.prefill_chunk_tokens, 1, k_max_prefill_chunk_tokens);
     const std::size_t full_prefill_bytes =

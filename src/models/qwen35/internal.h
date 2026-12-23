@@ -276,7 +276,6 @@ struct Weights {
     cuda::Heap heap;
     cuda::MappedHost embed_mapped;
     cuda::PinnedHost embed_pinned;
-    std::vector<std::byte> embed_host_fallback;
     bool embed_on_host = false;
     std::vector<cuda::PinnedHost> moe_pinned;
     model::MoeCacheBank moe_cache;

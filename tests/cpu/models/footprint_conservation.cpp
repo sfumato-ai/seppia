@@ -6,6 +6,7 @@
 #include "models/common/nvfp4_reorder.h"
 #include "models/common/registry.h"
 #include "models/inkling2/arch.h"
+#include "models/qwen4/ple.h"
 #include "plan_fixtures.h"
 #include "test_support.h"
 
@@ -69,7 +70,7 @@ FamilyFixtureSpec fixture_for(ArchFamily id) {
                 .id = id,
                 .gguf_arch = "qwen4exp",
                 .json_config =
-                    R"({"model_type":"qwen4_moe","architectures":["Qwen4MoeForConditionalGeneration"],"hidden_size":256,"intermediate_size":512,"moe_intermediate_size":128,"num_hidden_layers":2,"num_attention_heads":4,"num_key_value_heads":2,"head_dim":64,"vocab_size":1024,"num_experts":4,"num_experts_per_tok":2})",
+                    R"({"model_type":"qwen4_moe","ple_layer_ids":[1],"architectures":["Qwen4MoeForConditionalGeneration"],"hidden_size":256,"intermediate_size":512,"moe_intermediate_size":128,"num_hidden_layers":2,"num_attention_heads":4,"num_key_value_heads":2,"head_dim":64,"vocab_size":1024,"num_experts":4,"num_experts_per_tok":2})",
                 .st_embed = "model.language_model.embed_tokens.weight",
                 .st_dense = "model.language_model.layers.0.self_attn.q_proj.weight",
                 .st_vision = "model.visual.patch_embed.proj.weight",
@@ -285,7 +286,7 @@ void write_family_gguf(const fs::path& path, const FamilyFixtureSpec& spec,
     test::GgufWriter w;
     const std::size_t experts = gguf_experts(spec);
     const std::size_t n_tensors = 3u + (experts > 0 ? 1u : 0u) + (spec.has_host_table ? 1u : 0u);
-    std::size_t n_kv = 8u;
+    std::size_t n_kv = 8u + (spec.has_host_table ? 1u : 0u);
     if (spec.id == ArchFamily::inkling2) n_kv += 6u;
     if (spec.id == ArchFamily::deepseek) n_kv += 5u;
     if (spec.id == ArchFamily::qwen35 || spec.id == ArchFamily::qwen4 ||
@@ -296,6 +297,7 @@ void write_family_gguf(const fs::path& path, const FamilyFixtureSpec& spec,
     w.header(n_tensors, n_kv);
     const std::string pfx = spec.gguf_arch + ".";
     w.kv_str("general.architecture", spec.gguf_arch);
+    if (spec.has_host_table) w.kv_i32_array(pfx + "ple.layers", std::array<int32_t, 1>{0});
     if (spec.id == ArchFamily::inkling2) {
         w.kv_u32(pfx + "embedding_length", static_cast<uint32_t>(inkling2::k_hidden));
         w.kv_u32(pfx + "block_count", static_cast<uint32_t>(inkling2::k_layers));
@@ -372,11 +374,19 @@ void check_weights(const FamilyFixtureSpec& spec, EncodedRow row,
     const bool muse = spec.id == ArchFamily::muse_glimmer;
     const bool split_q8 = spec.id == ArchFamily::nemochonk;
     const bool tiled_head = muse || (qwen && row.storage == Storage::q6_k);
-    if (qwen) SEPPIA_TEST_EQ(fp.supports_embed_host, qwen_host_embedding(row.storage));
+    if (qwen) {
+        SEPPIA_TEST_EQ(fp.supports_embed_host, qwen_host_embedding(row.storage));
+        if (fp.supports_embed_host) {
+            const auto raw = row.storage == Storage::f32 ? 32 * 512u : 32 * row.bytes_per_256;
+            SEPPIA_TEST_EQ(fp.embed_host_payload_bytes, raw);
+            SEPPIA_TEST_EQ(fp.embed_host_bytes(4096), ((raw + 4095u) / 4096u) * 4096u);
+        }
+    }
+    if (spec.id == ArchFamily::nemochonk) SEPPIA_TEST_EQ(fp.embed_host_bytes(4096), 32u * 512u);
     SEPPIA_TEST_EQ(fp.embed_bytes, row.matrix_bytes(32, false, split_q8));
     SEPPIA_TEST_EQ(fp.lm_head_bytes, row.matrix_bytes(24, tiled_head, split_q8));
     SEPPIA_TEST_EQ(fp.static_dense_bytes, row.matrix_bytes(row.dense_rows(), qwen || muse, split_q8));
-    SEPPIA_TEST_EQ(fp.has_gguf_quant_dense, row.storage == Storage::q8_0);
+    SEPPIA_TEST_EQ(fp.has_gguf_quant_dense, qwen && row.storage == Storage::q8_0);
     SEPPIA_TEST_EQ(fp.aux_mmap_bytes, spec.has_host_table ? 1024u : 0u);
     SEPPIA_TEST_EQ(fp.pruned_unembed_bytes, 0u);
     const std::size_t experts = gguf_experts(spec);
@@ -1130,6 +1140,182 @@ void test_vector_storage() {
     SEPPIA_TEST_THROWS(model::vector_planes<float>(SIZE_MAX / 4), std::runtime_error);
 }
 
+void test_host_table_layout() {
+    test::TempDir tmp("host_table_layout");
+    const auto* family = find_family(ArchFamily::qwen4);
+    FootprintProbeInput in{};
+    in.config = family->default_config();
+    in.config.ple_layer_idx = 0;
+    in.config.ple_ngram_size = 2;
+    in.config.ple_heads_per_ngram = 1;
+    in.model_path = tmp.child("checkpoint/tables.safetensors");
+    fs::create_directories(in.model_path.parent_path());
+    const std::string base = "model.layers.0.ple.ple_embedding.";
+    const std::string table = base + "ngram_embedding.";
+    const std::string other = "model.language_model.layers.0.ple.ple_embedding.ngram_embedding.";
+    const auto data = make_bf16_bytes(512 * 19);
+    const auto add_bytes = [&](std::size_t n) { return std::span(data).first(n); };
+    std::size_t cases = 0;
+    for (const int width : {16, 32, 63, 64, 128, 256}) {
+        in.config.ple_embed_dim = width;
+        const auto stride = static_cast<std::size_t>(width) * 2u;
+        std::vector<safetensors::WriteTensor> tensors = {
+            {table + "shard_0.weight", Storage::bf16, {2, width}, add_bytes(2 * stride)},
+            {table + "shard_1.weight", Storage::bf16, {3, width}, add_bytes(3 * stride)},
+            {base + "layer_multipliers", Storage::i64, {2}, add_bytes(16)},
+            {"model.layers.1.ple.ple_embedding.ngram_embedding.weight", Storage::bf16,
+             {9, width}, add_bytes(9 * stride)}};
+        for (const int rows : {5, 7, 11}) {
+            if (rows == 7) tensors.push_back({table + "weight", Storage::bf16, {rows, width},
+                                             add_bytes(rows * stride)});
+            if (rows == 11) tensors.push_back({other + "weight", Storage::bf16, {rows, width},
+                                              add_bytes(rows * stride)});
+            safetensors::write_file(in.model_path, tensors);
+            const auto fp = family->probe_footprint(in);
+            const auto bytes = rows * stride;
+            SEPPIA_TEST_EQ(fp.aux_mmap_bytes, bytes);
+            SEPPIA_TEST_EQ(fp.supports_ple_ram, (width % 32) == 0);
+            SEPPIA_TEST_EQ(fp.static_dense_bytes, 0u);
+            const checkpoint::Bundle bundle(in.model_path);
+            qwen4::PleHostTable actual;
+            const auto pp = qwen4::PleParams::dimensions(in.config);
+            SEPPIA_TEST_CHECK(actual.load_from_bundle(pp, bundle, false));
+            SEPPIA_TEST_EQ(actual.total_bytes(), bytes);
+            SEPPIA_TEST_EQ(actual.total_rows(), static_cast<uint64_t>(rows));
+            for (const std::size_t page : {1u, 3u, 256u, 4096u, 16384u, 65536u}) {
+                SEPPIA_TEST_EQ(fp.ple_pin_bytes(page), ((bytes - 1) / page + 1) * page);
+                ++cases;
+            }
+        }
+        in.config.ple_layer_idx = -1;
+        SEPPIA_TEST_EQ(family->probe_footprint(in).aux_mmap_bytes, 0u);
+        in.config.ple_layer_idx = 0;
+    }
+    SEPPIA_TEST_EQ(cases, 108u);
+    using S = Storage;
+    for (const auto& row : k_gguf_rows) {
+        const auto st = row.storage;
+        const bool ok = st == S::f32 || st == S::f16 || st == S::bf16 || st == S::fp8_e4m3 ||
+                        st == S::q4_0 || st == S::q4_1 || st == S::q5_0 || st == S::q5_1 ||
+                        st == S::q8_0 || st == S::iq4_nl;
+        SEPPIA_TEST_EQ(qwen4::can_map_ple(st, 256), ok);
+        SEPPIA_TEST_CHECK(!qwen4::can_map_ple(st, 0) && !qwen4::can_map_ple(st, 255));
+    }
+    gpu::ModelFootprint fp{};
+    fp.embed_bytes = 768;
+    fp.embed_host_payload_bytes = 513;
+    for (const std::size_t page : {1u, 3u, 256u, 4096u, 16384u, 65536u}) {
+        SEPPIA_TEST_EQ(fp.embed_host_bytes(page), (512u / page + 1) * page);
+    }
+    fp.aux_mmap_bytes = SIZE_MAX;
+    SEPPIA_TEST_EQ(fp.embed_host_bytes(0), SIZE_MAX);
+    SEPPIA_TEST_EQ(fp.ple_pin_bytes(65536), SIZE_MAX);
+}
+
+void test_qwen_gguf_grouping() {
+    using Mode = gpu::DenseRepackMode;
+    using Projection = model::QuantizedProjection;
+    constexpr EncodedRow q8{8, Storage::q8_0, 272, 544};
+    constexpr EncodedRow q4{2, Storage::q4_0, 144, 288};
+    constexpr EncodedRow q4_1{3, Storage::q4_1, 160};
+    test::TempDir tmp("gguf_grouping");
+    FootprintProbeInput in{};
+    in.model_path = tmp.child("checkpoint/groups.gguf");
+    fs::create_directories(in.model_path.parent_path());
+    std::size_t cases = 0, larger = 0, smaller = 0;
+    for (const auto family : {ArchFamily::qwen4, ArchFamily::qwen35}) {
+        const auto* owner = find_family(family);
+        in.config = owner->default_config();
+        for (const int cols : {32, 128, 256}) {
+            const std::size_t groups = static_cast<std::size_t>(cols / 32);
+            const bool tiles = family == ArchFamily::qwen35 || cols % 256 == 0;
+            for (const auto row : {q8, q4, q4_1}) {
+                for (const int q : {1, 15, 16, 17, 31, 32, 33, 64}) {
+                    test::GgufWriter w;
+                    w.header(14, 1);
+                    w.kv_str("general.architecture", family == ArchFamily::qwen4
+                                                         ? "qwen4exp" : "qwen35moe");
+                    auto add = [&](std::string_view name, int rows, EncodedRow fmt) {
+                        const auto n = static_cast<std::size_t>(rows);
+                        const auto bytes = n * groups * fmt.bytes_per_256 / 8;
+                        w.add_tensor(name, std::array<uint64_t, 2>{static_cast<uint64_t>(cols), n},
+                                     fmt.ggml, std::vector<std::byte>(bytes));
+                    };
+                    add("blk.0.attn_q.weight", q, row);
+                    add("blk.0.attn_k.weight", 8, row);
+                    add("blk.0.attn_v.weight", 8, row);
+                    add("blk.1.attn_qkv_gate.weight", 16, row);
+                    add("blk.1.ssm_beta_alpha.weight", 16, row);
+                    add("blk.1.ssm_alpha.weight", 8, q8);
+                    add("blk.1.ssm_beta.weight", 8, q8);
+                    add("blk.1.attn_qkv.weight", 16, q8);
+                    add("blk.1.attn_gate.weight", 16, q4);
+                    add("blk.2.attn_q.weight", q, row);
+                    add("blk.2.attn_k.weight", 8, q4);
+                    add("blk.2.attn_v.weight", 8, q8);
+                    add("blk.3.ssm_beta_alpha.weight", 32, q8);
+                    add("blk.3.ffn_gate_inp.weight", 32, q8);
+                    w.emit_tensors(32);
+                    w.write_to(in.model_path);
+                    const checkpoint::Bundle bundle(in.model_path);
+                    const Projection::Part parts[] = {{bundle.find("blk.0.attn_q.weight"), q},
+                        {bundle.find("blk.0.attn_k.weight"), 8},
+                        {bundle.find("blk.0.attn_v.weight"), 8}};
+                    for (const int sm : {86, 89, 120}) {
+                        in.facts = test_fixtures::make_device(0, 24, 24064, sm / 10, sm % 10, 82, 936).facts;
+                        for (const auto mode : {Mode::native, Mode::auto_pick, Mode::fp8}) {
+                            in.dense_repack = mode;
+                            const bool fp8 = mode == Mode::fp8 && sm != 86;
+                            const auto native = [&](EncodedRow fmt, int rows) {
+                                const auto r = static_cast<std::size_t>(rows);
+                                if (tiles && fmt.tile_16x32) {
+                                    return ((r + 15) / 16) * groups * fmt.tile_16x32;
+                                }
+                                return r * groups * fmt.bytes_per_256 / 8;
+                            };
+                            const auto planes = [&](int rows) -> PlaneOracle {
+                                if (row.storage != Storage::q8_0 || !fp8 || rows < 32) {
+                                    return {native(row, rows)};
+                                }
+                                const auto r = static_cast<std::size_t>(rows);
+                                return {r * cols, r * 4};
+                            };
+                            const auto layout = Projection::select(parts, cols,
+                                {.allow_tiles = tiles, .repack_fp8 = fp8});
+                            SEPPIA_TEST_CHECK(layout.has_value());
+                            const auto joined = planes(q + 16);
+                            check_dense_allocations(layout->planes, joined);
+                            const auto base = expected_aligned(native(row, q + 16));
+                            larger += joined.bytes() > base;
+                            smaller += joined.bytes() < base;
+                            const auto gate = row.storage == Storage::q8_0 ||
+                                              (tiles && row.tile_16x32)
+                                ? planes(32).bytes() : 2 * planes(16).bytes();
+                            const auto mixed = planes(q).bytes() + expected_aligned(native(q4, 8)) +
+                                               expected_aligned(native(q8, 8));
+                            const auto forced = expected_aligned(native(q8, 32)) + 32 * cols * 2u;
+                            const auto fp = owner->probe_footprint(in);
+                            SEPPIA_TEST_EQ(fp.static_dense_bytes,
+                                           joined.bytes() + gate + mixed + forced);
+                            SEPPIA_TEST_EQ(fp.has_gguf_quant_dense, row.storage == Storage::q8_0);
+                            ++cases;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    SEPPIA_TEST_EQ(cases, 1296u);
+    SEPPIA_TEST_CHECK(larger > 0 && smaller > 0);
+    checkpoint::TensorInfo ti{.storage = Storage::q8_0, .bytes = 33};
+    const Projection::Part malformed[] = {{&ti, 1}};
+    SEPPIA_TEST_THROWS(Projection::select(malformed, 32, {}), std::runtime_error);
+    ti.storage = Storage::q4_0;
+    ti.bytes = SIZE_MAX;
+    const Projection::Part doubled[] = {{&ti, 1}, {&ti, 1}};
+    SEPPIA_TEST_THROWS(Projection::select(doubled, 32, {}), std::runtime_error);
+}
+
 void test_dense_boundaries() {
     using F = weights::DenseFormat;
     checkpoint::TensorInfo matrix{};
@@ -1701,6 +1887,8 @@ int main() {
         test_tied_and_scale_storage();
         test_dense_boundaries();
         test_vector_storage();
+        test_qwen_gguf_grouping();
+        test_host_table_layout();
         test_pruned_layout();
         test_tied_word_tables();
         test_fp8_storage();

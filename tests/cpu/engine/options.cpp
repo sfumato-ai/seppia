@@ -2206,6 +2206,8 @@ void test_sidecar_mtp_auto_discovery_and_off_reasons() {
         const models::FootprintProbeInput pin =
             build_footprint_probe_input(res_auto, det, true);
         SEPPIA_TEST_CHECK(pin.drafter_path.has_value());
+        SEPPIA_TEST_CHECK(pin.weight_policy == res_auto.weight_policy);
+        SEPPIA_TEST_EQ(pin.dense_repack, opt_auto.overrides.dense_repack);
         SEPPIA_TEST_EQ(std::filesystem::weakly_canonical(*pin.drafter_path),
                        std::filesystem::weakly_canonical(mtp_gguf));
 

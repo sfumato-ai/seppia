@@ -258,6 +258,7 @@ struct DenseTensor {
     const checkpoint::TensorInfo& src;
     DenseRole role;
     weights::Dense weight{};
+    bool can_repack = false;
 
     DenseTensor(const checkpoint::TensorInfo& ti, DenseRole role_) : src(ti), role(role_) {
         const auto shape = model::effective_tensor_shape(src, 2);
@@ -325,7 +326,8 @@ inline model::DensePlanes stacked_layout(DenseTensor& tensor, const FootprintPro
     if (tensor.role == DenseRole::embed) return tensor.encoded();
     const auto fmt = in.profile.precision.dense;
     if (tensor.role == DenseRole::head) {
-        return tensor.stacked(model::resolve_head_format(fmt, in.facts),
+        const auto head = in.weight_policy ? in.weight_policy->head : fmt;
+        return tensor.stacked(model::resolve_head_format(head, in.facts),
                               allow_tiles && tensor.src.storage == weights::Storage::q6_k);
     }
     return tensor.stacked(model::resolve_online_format(fmt, in.facts), allow_tiles);
@@ -374,6 +376,11 @@ inline bool bf16_projection(std::string_view name) noexcept {
            name.ends_with(".linear_attn.in_proj_b.weight") || name.ends_with(".ssm_alpha.weight") ||
            name.ends_with(".ssm_beta.weight") || name.ends_with(".ssm_beta_alpha.weight") ||
            name.ends_with(".shared_expert_gate.weight") || name.ends_with(".ffn_gate_inp_shexp.weight") ||
+           name.ends_with(".indexer.index_qk_proj.weight") ||
+           name.ends_with(".indexer.q_proj.weight") || name.ends_with(".indexer.k_proj.weight") ||
+           name.ends_with(".ple.key_proj.weight") || name.ends_with(".ple.value_proj.weight") ||
+           name.ends_with(".ple_key.weight") || name.ends_with(".ple_value.weight") ||
+           name.ends_with(".hc_attn_inject.weight") || name.ends_with(".hc_ffn_inject.weight") ||
            router_matrix(name);
 }
 
@@ -440,6 +447,79 @@ inline std::optional<model::DensePlanes> scaled_projection_layout(
     return layout.planes;
 }
 
+inline bool is_excluded_fp8_repack_tensor(std::string_view name) noexcept {
+    const auto stem = strip_tensor_weight_suffix(name);
+    return std::ranges::find(k_default_embed_stems, stem) != k_default_embed_stems.end() ||
+           std::ranges::find(k_default_head_stems, stem) != k_default_head_stems.end() ||
+           bf16_projection(name) || name.starts_with("output_hc_") ||
+           name.find("hyper_connection_mixer") != std::string_view::npos;
+}
+
+inline model::DensePlanes gguf_projection_layout(DenseTensor& tensor,
+                                                const FootprintProbeInput& in,
+                                                const checkpoint::Bundle& bundle,
+                                                bool tiles, bool allow_fp8) {
+    using Projection = model::QuantizedProjection;
+    const auto& src = tensor.src;
+    const std::string_view name = src.name;
+    const bool repack = in.dense_repack == gpu::DenseRepackMode::fp8 && in.facts.has_fp8;
+    const auto accept = [&](const Projection& layout) {
+        tensor.can_repack = layout.can_repack;
+        tensor.weight.rows = layout.rows;
+        return layout.planes;
+    };
+    const auto stack = [&]<std::size_t N>(const std::string_view (&parts)[N], bool raw)
+        -> std::optional<model::DensePlanes> {
+        for (const auto part : parts) {
+            if (!name.ends_with(part)) continue;
+            const std::string prefix(name.substr(0, name.size() - part.size()));
+            Projection::Part sources[N]{};
+            for (std::size_t i = 0; i < N; ++i) {
+                const auto* t = bundle.find(prefix + std::string(parts[i]));
+                if (!t) return std::nullopt;
+                const DenseTensor member(*t, DenseRole::dense);
+                if (member.weight.cols != tensor.weight.cols ||
+                    (!raw && (member.weight.rows % 16) != 0)) return std::nullopt;
+                sources[i] = {t, member.weight.rows};
+            }
+            const auto layout = Projection::select(sources, tensor.weight.cols,
+                {.allow_tiles = tiles, .repack_fp8 = repack, .allow_raw = raw});
+            if (!layout) return std::nullopt;
+            if (part != parts[0]) return model::DensePlanes{};
+            return accept(*layout);
+        }
+        return std::nullopt;
+    };
+    if (in.loras.empty()) {
+        if (auto qkv = stack({".attn_q.weight", ".attn_k.weight", ".attn_v.weight"}, true)) {
+            return *qkv;
+        }
+        if (auto gdn = stack({".attn_qkv_gate.weight", ".ssm_beta_alpha.weight"}, false)) {
+            return *gdn;
+        }
+    }
+    const Projection::Part single[] = {{&src, tensor.weight.rows}};
+    const auto layout = Projection::select(single, tensor.weight.cols,
+        {.allow_tiles = tiles, .allow_fp8 = allow_fp8, .repack_fp8 = repack});
+    return layout ? accept(*layout) : tensor.encoded(tiles);
+}
+
+inline bool has_merged_projection(const checkpoint::Bundle& bundle, std::string_view name) {
+    if (!name.ends_with(".weight")) return false;
+    name.remove_suffix(7);
+    const auto pos = name.rfind('.');
+    if (pos == std::string_view::npos) return false;
+    const auto part = name.substr(pos + 1);
+    const auto has = [&](const char* suffix) {
+        return bundle.contains(std::string(name.substr(0, pos + 1)) + suffix);
+    };
+    if (part == "attn_q" || part == "attn_k" || part == "attn_v") return has("attn_qkv.weight");
+    if (part == "attn_qkv" || part == "attn_gate") return has("attn_qkv_gate.weight");
+    if (part == "ssm_beta" || part == "ssm_alpha") return has("ssm_beta_alpha.weight");
+    if (part == "ffn_norm") return has("post_attention_norm.weight");
+    return false;
+}
+
 inline model::DensePlanes stacked_projection_layout(DenseTensor& tensor,
                                                      const FootprintProbeInput& in,
                                                      const checkpoint::Bundle& bundle,
@@ -447,8 +527,15 @@ inline model::DensePlanes stacked_projection_layout(DenseTensor& tensor,
                                                      bool allow_tiles = true) {
     const std::string_view name = tensor.src.name;
     if (tensor.role == DenseRole::dense) {
+        if (tensor.src.source_container == weights::Container::gguf &&
+            has_merged_projection(bundle, name)) return {};
         if (f32_vector(name)) return model::vector_planes<float>(tensor.src.numel());
         if (router_matrix(name)) return model::vector_planes<uint16_t>(tensor.src.numel());
+        if (tensor.src.source_container == weights::Container::gguf && tensor.weight.rows &&
+            !tensor.floating()) {
+            return gguf_projection_layout(tensor, in, bundle, allow_tiles,
+                                          !is_excluded_fp8_repack_tensor(name));
+        }
     }
     if (!tensor.floating() && tensor.src.source_container == weights::Container::safetensors) {
         if (auto scaled = scaled_projection_layout(tensor, in, bundle, supported)) return *scaled;
@@ -618,42 +705,6 @@ constexpr bool supports_cpu_miss_compute_format(weights::ExpertFormat fmt,
             layout == weights::ExpertLayout::mxfp4_col_g32);
 }
 
-inline bool is_lowbit_gguf_storage(weights::Storage st) noexcept {
-    switch (st) {
-        case weights::Storage::q2_0:
-        case weights::Storage::q2_k:
-        case weights::Storage::q3_k:
-        case weights::Storage::q4_0:
-        case weights::Storage::q4_1:
-        case weights::Storage::q4_k:
-        case weights::Storage::q5_0:
-        case weights::Storage::q5_1:
-        case weights::Storage::q5_k:
-        case weights::Storage::q6_k:
-        case weights::Storage::iq1_s:
-        case weights::Storage::iq1_m:
-        case weights::Storage::iq2_xxs:
-        case weights::Storage::iq2_xs:
-        case weights::Storage::iq2_s:
-        case weights::Storage::iq3_xxs:
-        case weights::Storage::iq3_s:
-        case weights::Storage::iq4_xs:
-        case weights::Storage::iq4_nl:
-            return true;
-        default:
-            return false;
-    }
-}
-
-inline bool is_excluded_fp8_repack_tensor(std::string_view name) noexcept {
-    return is_embed_tensor_name(name) || is_head_tensor_name(name) ||
-           name.find("ffn_gate_inp") != std::string_view::npos ||
-           name.find(".mlp.gate.") != std::string_view::npos ||
-           name.find("shared_expert_gate") != std::string_view::npos ||
-           name.starts_with("output_hc_") ||
-           name.find("hyper_connection_mixer") != std::string_view::npos;
-}
-
 inline gpu::DrafterLayout probe_external_drafter_footprint(
     const std::filesystem::path& drafter_path, const gpu::Profile& profile,
     int target_vocab = 0,
@@ -694,6 +745,7 @@ struct StackedLayout {
 struct WordTablePolicy {
     bool reload_tied_head = false;
     bool native_host_only = false;
+    void (*host_table)(const checkpoint::Bundle&, const ModelConfig&, gpu::ModelFootprint&) = nullptr;
 };
 
 template <class SelectLayout = StackedLayout>
@@ -766,7 +818,7 @@ inline gpu::ModelFootprint probe_standard_footprint(
         const checkpoint::TensorInfo* ti = bundle.find(name);
         if (ti == nullptr) continue;
         if (is_host_table_tensor_name(name, schema)) {
-            fp.aux_mmap_bytes += ti->bytes;
+            if (!tables.host_table) fp.aux_mmap_bytes = vram::sat_add(fp.aux_mmap_bytes, ti->bytes);
             continue;
         }
         if (is_vision_tensor_name(name, schema)) continue;
@@ -825,26 +877,16 @@ inline gpu::ModelFootprint probe_standard_footprint(
         DenseTensor tensor(*ti, DenseRole::dense);
         const auto bytes = select(tensor, in, bundle).reserved_bytes();
         fp.static_dense_bytes = vram::sat_add(fp.static_dense_bytes, bytes);
-        const int rows = tensor.weight.rows;
-        const int cols = tensor.weight.cols;
-        if (bundle.gguf() != nullptr && !tensor.floating() && rows >= 32 && cols >= 16 &&
-            (cols % 16) == 0 && !is_excluded_fp8_repack_tensor(name) &&
-            weights::can_repack_dense_to_fp8(ti->storage)) {
-            fp.has_gguf_quant_dense = true;
-            if (is_lowbit_gguf_storage(ti->storage)) {
-                fp.has_lowbit_gguf_dense = true;
-                const auto fp8_bytes = model::row_quant_planes(rows, cols).reserved_bytes();
-                if (fp8_bytes > bytes) {
-                    fp.dense_fp8_repack_delta_bytes =
-                        vram::sat_add(fp.dense_fp8_repack_delta_bytes, fp8_bytes - bytes);
-                }
-            }
-        }
+        fp.has_gguf_quant_dense |= tensor.can_repack;
     }
 
+    if (tables.host_table) tables.host_table(bundle, cfg, fp);
     fp.embed_bytes = embed_raw;
     if (embed_source && tables.native_host_only) {
-        fp.supports_embed_host = model::host_embedding_format(embed_source->storage).has_value();
+        const auto layout = model::host_embedding_layout(*embed_source, selected_embed.rows,
+                                                           selected_embed.cols);
+        fp.supports_embed_host = layout.has_value();
+        if (layout) fp.embed_host_payload_bytes = layout->bytes;
     }
     if (embed_source && !selected_head.rows) {
         if (tables.reload_tied_head && selected_embed.format != weights::DenseFormat::exl3) {

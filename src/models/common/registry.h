@@ -48,6 +48,8 @@ struct FootprintProbeInput {
     gpu::Facts facts{};
     bool supports_nvfp4_gemm = false;
     int drafter_vocab_override = 0;
+    gpu::DenseRepackMode dense_repack = gpu::DenseRepackMode::auto_pick;
+    std::optional<weights::Policy> weight_policy;
 };
 
 struct VisionSource {

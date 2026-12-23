@@ -89,31 +89,6 @@ uint64_t validate_and_apply_ple_heads(std::span<const uint64_t> offs, std::span<
     return max_end;
 }
 
-std::optional<uint64_t> bundle_ple_table_rows(const checkpoint::Bundle& bundle, int layer_idx,
-                                              int head_dim) {
-    if (head_dim <= 0) return std::nullopt;
-    auto rows_of = [&](const checkpoint::TensorInfo* ti) -> std::optional<uint64_t> {
-        if (ti == nullptr) return std::nullopt;
-        const std::size_t rb = storage_row_bytes(ti->storage, head_dim);
-        return (rb > 0 && (ti->bytes % rb) == 0) ? std::optional<uint64_t>(ti->bytes / rb)
-                                                 : std::nullopt;
-    };
-    if (auto r = rows_of(bundle.find("per_layer_token_embd.weight"))) return r;
-    const std::string lyr_s = std::to_string(layer_idx >= 0 ? layer_idx : k_ple_layer);
-    for (const std::string& pfx : {"model.language_model.layers." + lyr_s + ".ple.ple_embedding.ngram_embedding.",
-                                   "model.layers." + lyr_s + ".ple.ple_embedding.ngram_embedding."}) {
-        if (auto r = rows_of(bundle.find(pfx + "weight"))) return r;
-        uint64_t total = 0;
-        for (int s = 0;; ++s) {
-            const auto r = rows_of(bundle.find(pfx + "shard_" + std::to_string(s) + ".weight"));
-            if (!r) break;
-            total += *r;
-        }
-        if (total > 0) return total;
-    }
-    return std::nullopt;
-}
-
 void validate_ple_params_against_rows(const PleParams& params, uint64_t rows) {
     const int n = std::min(params.n_heads, k_max_ple_heads);
     const bool any_head = std::any_of(params.head_vocab_sizes.begin(), params.head_vocab_sizes.begin() + n,
@@ -132,12 +107,60 @@ void validate_ple_params_against_rows(const PleParams& params, uint64_t rows) {
 
 }  // namespace
 
-PleParams PleParams::from_config(const ModelConfig& cfg, uint64_t seed, int ple_index) {
+PleTableSource PleTableSource::find(const checkpoint::Bundle& bundle, int layer_idx) {
+    PleTableSource src;
+    auto append = [&](const checkpoint::TensorInfo* t) {
+        SEPPIA_CHECK(src.shards.empty() || t->storage == src.shards.front()->storage,
+                     "ple: mixed shard storage");
+        SEPPIA_CHECK(t->bytes <= std::numeric_limits<std::size_t>::max() - src.bytes,
+                     "ple: table size overflow");
+        src.shards.push_back(t);
+        src.bytes += t->bytes;
+    };
+    if (const auto* gg = bundle.find("per_layer_token_embd.weight")) {
+        append(gg);
+        src.scale = bundle.find("per_layer_token_embd.scale");
+        return src;
+    }
+    const auto layer = std::to_string(layer_idx >= 0 ? layer_idx : k_ple_layer);
+    for (const auto& prefix : {"model.language_model.layers." + layer +
+                                   ".ple.ple_embedding.ngram_embedding.",
+                               "model.layers." + layer + ".ple.ple_embedding.ngram_embedding."}) {
+        if (const auto* single = bundle.find(prefix + "weight")) {
+            append(single);
+        } else {
+            for (std::size_t i = 0;; ++i) {
+                const auto* t = bundle.find(prefix + "shard_" + std::to_string(i) + ".weight");
+                if (!t) break;
+                append(t);
+            }
+        }
+        if (!src.shards.empty()) {
+            src.scale = bundle.find(prefix + "weight_scale");
+            break;
+        }
+    }
+    return src;
+}
+
+std::optional<uint64_t> PleTableSource::rows(int head_dim) const {
+    if (shards.empty() || head_dim <= 0) return std::nullopt;
+    const auto stride = storage_row_bytes(shards.front()->storage, head_dim);
+    for (const auto* shard : shards) {
+        if (!stride || shard->bytes % stride) return std::nullopt;
+    }
+    return bytes / stride;
+}
+
+PleParams PleParams::dimensions(const ModelConfig& cfg) {
     PleParams p{};
     p.layer_idx = cfg.ple_layer_idx;
     p.ngram_size = cfg.ple_ngram_size > 0 ? cfg.ple_ngram_size : k_ple_ngram_size;
     p.heads_per_ngram =
         cfg.ple_heads_per_ngram > 0 ? cfg.ple_heads_per_ngram : k_ple_heads_per_ngram;
+    SEPPIA_CHECK(p.ngram_size >= 2 && p.ngram_size <= k_max_ple_ngram, "ple: invalid ngram_size");
+    SEPPIA_CHECK(p.heads_per_ngram > 0 && p.heads_per_ngram <= k_max_ple_heads / (p.ngram_size - 1),
+                 "ple: invalid n_heads");
     p.n_heads = (p.ngram_size - 1) * p.heads_per_ngram;
     p.embed_dim = cfg.ple_embed_dim > 0 ? cfg.ple_embed_dim : k_ple_embed_dim;
     p.head_dim = p.n_heads > 0 ? (p.embed_dim / p.n_heads) : k_ple_head_dim;
@@ -145,8 +168,11 @@ PleParams PleParams::from_config(const ModelConfig& cfg, uint64_t seed, int ple_
     p.eos_token_id = cfg.ple_eos_token_id > 0 ? cfg.ple_eos_token_id : 248044;
     p.image_token_id = cfg.ple_image_token_id > 0 ? cfg.ple_image_token_id : p.eos_token_id;
 
-    SEPPIA_CHECK(p.ngram_size >= 2 && p.ngram_size <= k_max_ple_ngram, "ple: invalid ngram_size");
-    SEPPIA_CHECK(p.n_heads > 0 && p.n_heads <= k_max_ple_heads, "ple: invalid n_heads");
+    return p;
+}
+
+PleParams PleParams::from_config(const ModelConfig& cfg, uint64_t seed, int ple_index) {
+    PleParams p = dimensions(cfg);
 
     const uint64_t vocab =
         cfg.vocab_size > 0 ? static_cast<uint64_t>(cfg.vocab_size) : uint64_t{248320};
@@ -178,7 +204,8 @@ PleParams PleParams::from_config(const ModelConfig& cfg, uint64_t seed, int ple_
 
 PleParams PleParams::from_bundle(const ModelConfig& cfg, const checkpoint::Bundle& bundle) {
     PleParams p = from_config(cfg);
-    const std::optional<uint64_t> table_rows = bundle_ple_table_rows(bundle, p.layer_idx, p.head_dim);
+    const std::optional<uint64_t> table_rows =
+        PleTableSource::find(bundle, p.layer_idx).rows(p.head_dim);
     auto read_gguf_ple = [&](const gguf::File* gf) -> bool {
         if (gf == nullptr) return false;
         const gguf::File& f = *gf;
@@ -332,73 +359,28 @@ bool PleHostTable::load_from_bundle(const PleParams& params, const checkpoint::B
     params_ = params;
     fp8_scale_ = 1.0f;
 
-    if (const checkpoint::TensorInfo* gg = bundle.find("per_layer_token_embd.weight");
-        gg != nullptr) {
-        storage_ = gg->storage;
-        const std::size_t rb = storage_row_bytes(storage_, params.head_dim);
-        SEPPIA_CHECK(rb > 0 && (gg->bytes % rb) == 0, "ple: GGUF table byte size mismatch");
-        table_.set_row_bytes(rb);
-        table_.append_mapped_shard(gg->file_path, gg->file_offset, gg->bytes / rb);
-        validate_ple_params_against_rows(params_, table_.total_rows());
-        if (bundle.contains("per_layer_token_embd.scale")) {
-            const std::vector<float> sc = bundle.read_f32("per_layer_token_embd.scale");
-            SEPPIA_CHECK(!sc.empty() && std::isfinite(sc[0]) && sc[0] > 0.0f,
-                         "ple: invalid GGUF per_layer_token_embd.scale");
-            fp8_scale_ = sc[0];
-        }
-        if (auto_prefault) start_prefault();
-        return true;
+    const auto source = PleTableSource::find(bundle, params.layer_idx);
+    if (source.shards.empty()) return false;
+    SEPPIA_CHECK(source.rows(params.head_dim), "ple: table byte size mismatch");
+    storage_ = source.shards.front()->storage;
+    const auto stride = storage_row_bytes(storage_, params.head_dim);
+    table_.set_row_bytes(stride);
+    for (const auto* shard : source.shards) {
+        table_.append_mapped_shard(shard->file_path, shard->file_offset, shard->bytes / stride);
     }
-
-    const int lyr = params.layer_idx >= 0 ? params.layer_idx : k_ple_layer;
-    const std::string prefixes[2] = {
-        "model.language_model.layers." + std::to_string(lyr) +
-            ".ple.ple_embedding.ngram_embedding.",
-        "model.layers." + std::to_string(lyr) + ".ple.ple_embedding.ngram_embedding.",
-    };
-
-    for (const std::string& pfx : prefixes) {
-        if (const checkpoint::TensorInfo* single = bundle.find(pfx + "weight"); single != nullptr) {
-            storage_ = single->storage;
-            const std::size_t rb = storage_row_bytes(storage_, params.head_dim);
-            SEPPIA_CHECK(rb > 0 && (single->bytes % rb) == 0,
-                         "ple: safetensors table byte size mismatch");
-            table_.set_row_bytes(rb);
-            table_.append_mapped_shard(single->file_path, single->file_offset, single->bytes / rb);
-        } else if (bundle.contains(pfx + "shard_0.weight")) {
-            std::size_t rb = 0;
-            for (int s = 0;; ++s) {
-                const checkpoint::TensorInfo* ti =
-                    bundle.find(pfx + "shard_" + std::to_string(s) + ".weight");
-                if (ti == nullptr) break;
-                if (s == 0) {
-                    storage_ = ti->storage;
-                    rb = storage_row_bytes(storage_, params.head_dim);
-                    table_.set_row_bytes(rb);
-                } else {
-                    SEPPIA_CHECK(ti->storage == storage_, "ple: mixed shard storage");
-                }
-                SEPPIA_CHECK(rb > 0 && (ti->bytes % rb) == 0, "ple: shard byte size mismatch");
-                table_.append_mapped_shard(ti->file_path, ti->file_offset, ti->bytes / rb);
-            }
-        } else {
-            continue;
-        }
-
-        validate_ple_params_against_rows(params_, table_.total_rows());
-        if (bundle.contains(pfx + "weight_scale")) {
-            const std::vector<float> sc = bundle.read_f32(pfx + "weight_scale");
-            SEPPIA_CHECK(!sc.empty() && std::isfinite(sc[0]) && sc[0] > 0.0f,
-                         "ple: invalid safetensors weight_scale");
-            fp8_scale_ = sc[0];
-        } else if (storage_ == weights::Storage::fp8_e4m3) {
-            SEPPIA_CHECK(false, "ple: FP8 safetensors PLE table missing weight_scale");
-        }
-        if (table_.loaded() && auto_prefault) start_prefault();
-        return table_.loaded();
+    validate_ple_params_against_rows(params_, table_.total_rows());
+    if (source.scale) {
+        const auto scale = bundle.read_f32(source.scale->name);
+        SEPPIA_CHECK(!scale.empty() && std::isfinite(scale[0]) && scale[0] > 0.0f,
+                     "ple: invalid table scale");
+        fp8_scale_ = scale[0];
+    } else {
+        SEPPIA_CHECK(storage_ != weights::Storage::fp8_e4m3 ||
+                         source.shards.front()->source_container != weights::Container::safetensors,
+                     "ple: FP8 safetensors PLE table missing weight_scale");
     }
-
-    return false;
+    if (table_.loaded() && auto_prefault) start_prefault();
+    return table_.loaded();
 }
 
 }  // namespace seppia::models::qwen4

@@ -344,6 +344,22 @@ std::size_t estimate_non_prefill_reserve_bytes(const FinalizeReserveInput& in) n
 int resolve_finalize_prefill_chunk(const FinalizeReserveInput& in) noexcept;
 std::size_t estimate_finalize_reserve_bytes(const FinalizeReserveInput& in) noexcept;
 
+namespace kernels_q4 {
+
+constexpr bool supports_ple_uva_storage(weights::Storage storage) noexcept {
+    return storage == weights::Storage::f32 || storage == weights::Storage::f16 ||
+           storage == weights::Storage::bf16 || storage == weights::Storage::fp8_e4m3 ||
+           storage == weights::Storage::q4_0 || storage == weights::Storage::q4_1 ||
+           storage == weights::Storage::q5_0 || storage == weights::Storage::q5_1 ||
+           storage == weights::Storage::q8_0 || storage == weights::Storage::iq4_nl;
+}
+
+}  // namespace kernels_q4
+
+constexpr bool can_map_ple(weights::Storage storage, int head_dim) noexcept {
+    return head_dim > 0 && head_dim % 32 == 0 && kernels_q4::supports_ple_uva_storage(storage);
+}
+
 constexpr bool supports_device_drafts(bool embed_on_host, bool has_ple, bool ple_uva) noexcept {
     return !embed_on_host && (!has_ple || ple_uva);
 }

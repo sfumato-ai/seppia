@@ -31,8 +31,18 @@ struct PleParams {
     std::array<uint32_t, k_max_ple_heads> head_offsets{};
     uint64_t total_rows = 0;
 
+    static PleParams dimensions(const ModelConfig& cfg);
     static PleParams from_config(const ModelConfig& cfg, uint64_t seed = 42, int ple_index = 0);
     static PleParams from_bundle(const ModelConfig& cfg, const checkpoint::Bundle& bundle);
+};
+
+struct PleTableSource {
+    std::vector<const checkpoint::TensorInfo*> shards;
+    const checkpoint::TensorInfo* scale = nullptr;
+    std::size_t bytes = 0;
+
+    static PleTableSource find(const checkpoint::Bundle& bundle, int layer_idx);
+    std::optional<uint64_t> rows(int head_dim) const;
 };
 
 void hash_tokens(const PleParams& params, std::span<const int32_t> tokens,

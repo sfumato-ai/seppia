@@ -412,6 +412,8 @@ std::vector<lora::Linear> collect_dense_linears(const LoraMap& m, const ModelCon
 
 
 class Loader {
+    friend struct model::QuantizedProjection;
+
   public:
     Loader(const checkpoint::Bundle& bundle, cuda::Uploader& uploader, cuda::Heap& heap,
            Stream stream, weights::DenseFormat target_dense,
@@ -994,36 +996,12 @@ class Loader {
                                                   nvfp4_raw_);
         }
         if (!is_float_storage(t.storage)) {
-            const auto fmt = model::storage_to_dense(t.storage);
-            SEPPIA_CHECK(fmt.has_value(),
-                         "qwen4 load: unsupported quantized dense format for " + std::string(name));
-            if (dense_fp8_repack_ && allow_fp8_repack && force_fmt != weights::DenseFormat::bf16 &&
-                weights::can_repack_dense_to_fp8(*fmt) && rows >= 32 && cols >= 16 &&
-                (cols % 16) == 0) {
-                const std::array<std::pair<const checkpoint::TensorInfo*, int>, 1> part{
-                    std::pair{&t, rows}};
-                if (const auto repacked = upload_fp8_repack(part, rows, cols, *fmt, t.bytes)) {
-                    return *repacked;
-                }
-            }
-            if (allow_s8tc && kernels::dense::s8tc_matrix_bytes(*fmt, rows, cols) > 0) {
-                const std::array<std::pair<const checkpoint::TensorInfo*, int>, 1> part{
-                    std::pair{&t, rows}};
-                if (const auto packed = upload_s8tc(part, rows, cols, *fmt, t.bytes)) {
-                    return *packed;
-                }
-            }
-            if (*fmt == weights::DenseFormat::q8_0) {
-                const std::array<std::pair<const checkpoint::TensorInfo*, int>, 1> part{
-                    std::pair{&t, rows}};
-                if (const auto split = upload_q8_split(part, rows, cols, t.bytes)) {
-                    return *split;
-                }
-            }
-            void* d = raw_upload(t);
-            return weights::Dense{d, nullptr, nullptr, nullptr, rows, cols, 0, *fmt};
+            return model::QuantizedProjection::single(
+                *this, t, rows, cols,
+                {.allow_tiles = allow_s8tc && cols % 256 == 0,
+                 .allow_fp8 = allow_fp8_repack && force_fmt != weights::DenseFormat::bf16,
+                 .repack_fp8 = dense_fp8_repack_});
         }
-
         return load_stacked_float({{name, rows}}, cols, force_fmt);
     }
 
@@ -1290,17 +1268,14 @@ class Loader {
         return out;
     }
 
-    std::optional<weights::Dense> upload_s8tc(
-        std::span<const std::pair<const checkpoint::TensorInfo*, int>> parts, int total_rows,
-        int cols, weights::DenseFormat fmt, std::size_t total_bytes) {
-        const std::size_t dst_bytes = kernels::dense::s8tc_matrix_bytes(fmt, total_rows, cols);
-        if (dst_bytes == 0 || (cols % 256) != 0) return std::nullopt;
-        for (const auto& [tp, rp] : parts) {
-            if (tp == nullptr || (tp->mapped == nullptr && tp->data == nullptr) || rp < 0) {
-                return std::nullopt;
-            }
-        }
-        void* dst = heap_.alloc(dst_bytes, 256);
+    weights::Dense upload_s8tc(
+        std::span<const model::QuantizedProjection::Part> parts,
+        const model::QuantizedProjection& layout) {
+        const int total_rows = layout.rows;
+        const int cols = layout.cols;
+        const auto fmt = layout.format;
+        const std::size_t total_bytes = layout.raw_bytes;
+        void* dst = layout.planes.bind(heap_).data;
         const std::size_t aligned_need = math::align_up(total_bytes, std::size_t{256});
 
         if (aligned_need > k_q8_batch_bytes) {
@@ -1330,20 +1305,15 @@ class Loader {
                               weights::DenseLayout::s8tc_16x32};
     }
 
-    std::optional<weights::Dense> upload_q8_split(
-        std::span<const std::pair<const checkpoint::TensorInfo*, int>> parts, int total_rows,
-        int cols, std::size_t total_bytes) {
-        if (total_rows < 1 || (cols % 32) != 0) return std::nullopt;
-        const std::size_t n_blk =
-            static_cast<std::size_t>(total_rows) * static_cast<std::size_t>(cols / 32);
-        if (total_bytes != n_blk * 34) return std::nullopt;
-        for (const auto& [tp, rp] : parts) {
-            if (tp == nullptr || (tp->mapped == nullptr && tp->data == nullptr) || rp < 0) {
-                return std::nullopt;
-            }
-        }
+    weights::Dense upload_q8_split(
+        std::span<const model::QuantizedProjection::Part> parts,
+        const model::QuantizedProjection& layout) {
+        const int total_rows = layout.rows;
+        const int cols = layout.cols;
+        const std::size_t total_bytes = layout.raw_bytes;
+        const std::size_t n_blk = total_bytes / 34u;
         const std::size_t qs_bytes = static_cast<std::size_t>(total_rows) * cols;
-        void* d = heap_.alloc(total_bytes, 256);
+        void* d = layout.planes.bind(heap_).data;
         auto* ds_dst = static_cast<uint8_t*>(d) + qs_bytes;
         const std::size_t aligned_need = math::align_up(total_bytes, std::size_t{256});
 
@@ -1374,23 +1344,14 @@ class Loader {
                               weights::DenseFormat::q8_0};
     }
 
-    std::optional<weights::Dense> upload_fp8_repack(
-        std::span<const std::pair<const checkpoint::TensorInfo*, int>> parts, int total_rows,
-        int cols, weights::DenseFormat fmt, std::size_t total_bytes) {
-        if (total_rows < 32 || cols < 16 || (cols % 16) != 0) return std::nullopt;
-        if (!weights::can_repack_dense_to_fp8(fmt) || fmt == weights::DenseFormat::bf16) {
-            return std::nullopt;
-        }
-        const std::size_t elems =
-            static_cast<std::size_t>(total_rows) * static_cast<std::size_t>(cols);
-        if (fmt == weights::DenseFormat::q8_0 && total_bytes != (elems / 32) * 34) {
-            return std::nullopt;
-        }
-        for (const auto& [tp, rp] : parts) {
-            if (tp == nullptr || (tp->mapped == nullptr && tp->data == nullptr) || rp < 0) {
-                return std::nullopt;
-            }
-        }
+    weights::Dense upload_fp8_repack(
+        std::span<const model::QuantizedProjection::Part> parts,
+        const model::QuantizedProjection& layout) {
+        const int total_rows = layout.rows;
+        const int cols = layout.cols;
+        const auto fmt = layout.format;
+        const std::size_t total_bytes = layout.raw_bytes;
+        const std::size_t elems = static_cast<std::size_t>(total_rows) * cols;
         const std::size_t raw_a = math::align_up(total_bytes, std::size_t{256});
         const std::size_t split_a =
             (fmt == weights::DenseFormat::q8_0)
@@ -1430,7 +1391,7 @@ class Loader {
         }
         kernels::dense::dequant_rows(src, bf16_ptr, stream_);
 
-        const auto planes = model::row_quant_planes(total_rows, cols);
+        const auto& planes = layout.planes;
         const auto out = model::quantize_dense_rows(bf16_ptr, weights::DenseFormat::fp8,
                                                     total_rows, cols, planes.bind(heap_), stream_);
         if (temp_raw || temp_bf16) cuda::sync_setup(stream_);
@@ -1441,53 +1402,12 @@ class Loader {
 
     weights::Dense dense_stacked(std::initializer_list<StackedPart> spec, int cols,
                                  bool allow_raw_fallback = true, bool allow_fp8_repack = true) {
-        if (spec.size() == 0) return {};
-        std::vector<std::pair<const checkpoint::TensorInfo*, int>> parts;
-        parts.reserve(spec.size());
-        weights::Storage storage{};
-        int total_rows = 0;
-        std::size_t total_bytes = 0;
-        for (const StackedPart& p : spec) {
-            if (p.rows <= 0 || has_lora(p.name)) return {};
-            const checkpoint::TensorInfo& ti = bundle_.require(p.name);
-            if (is_float_storage(ti.storage)) return {};
-            if (parts.empty()) {
-                storage = ti.storage;
-            } else if (ti.storage != storage) {
-                return {};
-            }
-            parts.emplace_back(&ti, p.rows);
-            total_rows = model::add_matrix_rows(total_rows, p.rows);
-            total_bytes += ti.bytes;
-        }
-        const auto fmt = model::storage_to_dense(storage);
-        if (!fmt.has_value()) return {};
-        if (dense_fp8_repack_ && allow_fp8_repack && weights::can_repack_dense_to_fp8(*fmt) &&
-            total_rows >= 32 && cols >= 16 && (cols % 16) == 0) {
-            if (const auto repacked =
-                    upload_fp8_repack(parts, total_rows, cols, *fmt, total_bytes)) {
-                return *repacked;
-            }
-        }
-        if (kernels::dense::s8tc_matrix_bytes(*fmt, total_rows, cols) > 0) {
-            if (const auto packed = upload_s8tc(parts, total_rows, cols, *fmt, total_bytes)) {
-                return *packed;
-            }
-        }
-        if (*fmt == weights::DenseFormat::q8_0) {
-            if (const auto split = upload_q8_split(parts, total_rows, cols, total_bytes)) {
-                return *split;
-            }
-        }
-        if (!allow_raw_fallback) return {};
-        auto* d = static_cast<std::byte*>(heap_.alloc(total_bytes, 256));
-        std::size_t off = 0;
-        for (const auto& [tp, rp] : parts) {
-            (void)rp;
-            queue_slice(*tp, d + off);
-            off += tp->bytes;
-        }
-        return weights::Dense{d, nullptr, nullptr, nullptr, total_rows, cols, 0, *fmt};
+        return model::QuantizedProjection::stacked(
+            *this, spec, cols,
+            {.allow_tiles = cols % 256 == 0,
+             .allow_fp8 = allow_fp8_repack,
+             .repack_fp8 = dense_fp8_repack_,
+             .allow_raw = allow_raw_fallback});
     }
 
     weights::Expert experts_for_layer(int layer, int num_experts, int inter, int hidden,
@@ -2849,104 +2769,10 @@ CheckpointLoad load_checkpoint_weights(const RuntimeConfig& cfg, const ModelConf
     }
 
     if (cfg.policy.is_embed_host) {
-        const checkpoint::TensorInfo& embed_ti = bundle.require(embed_name);
-        const bool native_quant = !is_float_storage(embed_ti.storage);
-        const auto efmt_opt = model::host_embedding_format(embed_ti.storage);
-        SEPPIA_CHECK(efmt_opt.has_value(), "qwen4 load: unsupported quantized embed storage");
-        const weights::DenseFormat efmt = *efmt_opt;
-        const std::size_t host_bytes =
-            native_quant ? embed_ti.bytes
-                         : (static_cast<std::size_t>(vocab) * hidden * sizeof(uint16_t));
-        auto copy_embed_host = [&](void* dst) {
-            if (native_quant || embed_ti.storage == weights::Storage::bf16) {
-                uploader.read_host(dst, embed_ti.mapped, embed_ti.file_offset, host_bytes,
-                                   embed_ti.data);
-            } else {
-                const std::vector<float> vals = model::read_tensor_f32(bundle, embed_name);
-                auto* bf = static_cast<uint16_t*>(dst);
-                for (std::size_t i = 0; i < vals.size(); ++i) bf[i] = f32_to_bf16(vals[i]);
-            }
-        };
-        const std::size_t headroom_bytes = os::host_pin_headroom_bytes();
-        bool embed_uva_ok = false;
-        if (os::has_ram_headroom(host_bytes, headroom_bytes)) {
-            if (auto mapped = cuda::try_map(host_bytes, headroom_bytes)) {
-                copy_embed_host(mapped->data());
-                w->embed = weights::Dense{mapped->device_ptr(), nullptr, nullptr, nullptr, vocab,
-                                          hidden, 0, efmt};
-                w->embed_mapped = std::move(*mapped);
-                w->embed_on_host = false;
-                embed_uva_ok = true;
-            } else if (auto pinned = cuda::try_pin(host_bytes, headroom_bytes)) {
-                if (void* dev_ptr = pinned->device_ptr(); dev_ptr != nullptr) {
-                    copy_embed_host(pinned->data());
-                    w->embed = weights::Dense{dev_ptr, nullptr, nullptr, nullptr, vocab, hidden, 0,
-                                              efmt};
-                    w->embed_pinned = std::move(*pinned);
-                    w->embed_on_host = false;
-                    embed_uva_ok = true;
-                }
-            }
-        }
-        if (!embed_uva_ok) {
-            perf::state().note("embed_host_unmapped",
-                               "qwen4 load: embedding table fell back from UVA to host staging");
-            const std::size_t bf_bytes =
-                static_cast<std::size_t>(vocab) * hidden * sizeof(uint16_t);
-            auto pinned = os::has_ram_headroom(bf_bytes, headroom_bytes)
-                              ? cuda::try_pin(bf_bytes, headroom_bytes)
-                              : std::nullopt;
-            if (!pinned) {
-                perf::state().note("unpinned_host",
-                                   "qwen4 load: host embedding table fell back to pageable");
-            }
-            w->embed_pinned = pinned ? std::move(*pinned) : cuda::PinnedHost::unpinned(bf_bytes);
-            if (embed_ti.storage == weights::Storage::bf16) {
-                uploader.read_host(w->embed_pinned.data(), embed_ti.mapped, embed_ti.file_offset,
-                                   bf_bytes, embed_ti.data);
-            } else if (native_quant) {
-                SEPPIA_CHECK(vocab > 0 && (embed_ti.bytes % static_cast<std::size_t>(vocab)) == 0,
-                             "qwen4 load: quantized embed row stride mismatch");
-                const std::size_t row_q_bytes = embed_ti.bytes / static_cast<std::size_t>(vocab);
-                constexpr int k_chunk_rows = 4096;
-                const int max_chunk = std::min(vocab, k_chunk_rows);
-                cuda::DeviceBuffer d_raw(static_cast<std::size_t>(max_chunk) * row_q_bytes);
-                cuda::DeviceBuffer d_bf16(static_cast<std::size_t>(max_chunk) *
-                                          static_cast<std::size_t>(hidden) * sizeof(uint16_t));
-                auto* dst_bf = reinterpret_cast<uint16_t*>(w->embed_pinned.data());
-                for (int r0 = 0; r0 < vocab; r0 += max_chunk) {
-                    const int rows = std::min(max_chunk, vocab - r0);
-                    const std::size_t q_off = static_cast<std::size_t>(r0) * row_q_bytes;
-                    const std::size_t q_bytes = static_cast<std::size_t>(rows) * row_q_bytes;
-                    const cuda::UploadSlice sl{
-                        embed_ti.mapped,
-                        embed_ti.file_offset + q_off,
-                        q_bytes,
-                        d_raw.data(),
-                        embed_ti.mapped ? nullptr : (embed_ti.data ? (embed_ti.data + q_off) : nullptr),
-                    };
-                    uploader.upload(std::span<const cuda::UploadSlice>{&sl, 1}, stream);
-                    kernels::dense::dequant_rows(
-                        weights::Dense{d_raw.data(), nullptr, nullptr, nullptr, rows, hidden, 0,
-                                       efmt},
-                        d_bf16.data(), stream);
-                    CUDA_CHECK(cudaMemcpyAsync(
-                        dst_bf + static_cast<std::size_t>(r0) * static_cast<std::size_t>(hidden),
-                        d_bf16.data(),
-                        static_cast<std::size_t>(rows) * static_cast<std::size_t>(hidden) *
-                            sizeof(uint16_t),
-                        cudaMemcpyDeviceToHost, stream));
-                }
-                cuda::sync_setup(stream);
-            } else {
-                const std::vector<float> vals = model::read_tensor_f32(bundle, embed_name);
-                auto* bf = reinterpret_cast<uint16_t*>(w->embed_pinned.data());
-                for (std::size_t i = 0; i < vals.size(); ++i) bf[i] = f32_to_bf16(vals[i]);
-            }
-            w->embed = weights::Dense{w->embed_pinned.data(), nullptr, nullptr, nullptr, vocab,
-                                      hidden, 0, weights::DenseFormat::bf16};
-            w->embed_on_host = true;
-        }
+        model::upload_host_embedding(*w, bundle, embed_name, vocab, hidden,
+            [&](const checkpoint::TensorInfo& t, void* dst) {
+                uploader.read_host(dst, t.mapped, t.file_offset, t.bytes, t.data);
+            });
     } else {
         w->embed = ld.dense(embed_name, vocab, hidden, weights::DenseFormat::bf16, true, false,
                             false, false);
@@ -3271,7 +3097,6 @@ CheckpointLoad load_checkpoint_weights(const RuntimeConfig& cfg, const ModelConf
     ld.flush();
     uploader.drain();
     cuda::sync_setup(stream);
-    repack_moe_s8tc_weights(*w, experts, moe_inter, hidden, stream);
     if (lora_stack) {
         lora::verify_all_applied(*lora_stack, lora::Apply::fold, ld.lora_applied_targets(),
                                  "qwen4 load");
@@ -3326,9 +3151,10 @@ CheckpointLoad load_checkpoint_weights(const RuntimeConfig& cfg, const ModelConf
                       static_cast<double>(ld.mixed_gate_up_bytes()) / k_gib_bytes);
         log::info(msg);
     }
+    ld.release_scratch();
+    repack_moe_s8tc_weights(*w, experts, moe_inter, hidden, stream);
     build_caches(*w, cfg, model, stream);
     w->heap.trim();
-    ld.release_scratch();
 
     if (model.ple_layer_idx >= 0) {
         const PleParams ple_params = PleParams::from_bundle(model, bundle);
@@ -3367,107 +3193,69 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
 
     if (model.ple_layer_idx >= 0) {
         if (!w->has_ple_table) {
+            SEPPIA_CHECK(cfg.ple_io == PleIoPreference::auto_pick && !cfg.ple_path,
+                         "qwen4: requested PLE table is missing");
             log::warn("qwen4: PLE n-gram table not found in checkpoint; "
                       "running with PLE disabled (pass --ple-path to load external table)");
         } else {
             os::trim_working_set();
             os::trim_heap();
-            const bool can_uva = w->ple_table.loaded() &&
-                                 kernels_q4::supports_ple_uva_storage(w->ple_table.storage()) &&
-                                 (w->ple_table.params().head_dim % 32) == 0;
-            const bool want_uva =
-                cfg.ple_io == PleIoPreference::auto_pick || cfg.ple_io == PleIoPreference::ram;
-            bool uva_ok = false;
-            if (want_uva && can_uva) {
-                const std::size_t ple_bytes = w->ple_table.total_bytes();
-                std::size_t headroom_bytes = os::host_pin_headroom_bytes();
-                bool allow_pin = true;
+            const auto& plan = cfg.memory_plan;
+            const auto io = plan.resolved_ple_io == PleIoPreference::auto_pick
+                                ? cfg.ple_io : plan.resolved_ple_io;
+            const auto ple_bytes = w->ple_table.total_bytes();
+            if (io == PleIoPreference::ram) {
+                SEPPIA_CHECK(can_map_ple(w->ple_table.storage(), w->ple_table.params().head_dim),
+                             "qwen4: requested PLE RAM mapping is unsupported");
                 std::string pin_err;
-                if (cfg.ple_io == PleIoPreference::auto_pick) {
-                    const os::HostMemInfo mem = os::host_mem_info();
-                    if (mem.total_bytes > 0) {
-                        int dev = 0;
-                        int integrated = 0;
-                        const bool is_uma =
-                            cudaGetDevice(&dev) == cudaSuccess &&
-                            cudaDeviceGetAttribute(&integrated, cudaDevAttrIntegrated, dev) ==
-                                cudaSuccess &&
-                            integrated != 0;
-                        headroom_bytes = vram::host_pin_headroom_bytes(
-                            mem.total_bytes, headroom_bytes, os::k_is_windows);
-                        const std::size_t safe_budget = vram::probe_host_budget(
-                            mem, cuda::PinnedHost::total_pinned_bytes(), os::host_pin_limit_bytes(),
-                            os::host_pin_headroom_bytes(), os::has_host_pin_limit_override(),
-                            os::k_is_windows, is_uma);
-                        if (ple_bytes > safe_budget) {
-                            allow_pin = false;
-                            pin_err = is_uma ? "unified memory; skipping auto PLE pin"
-                                             : "exceeds safe host pin budget";
-                        }
-                    }
-                }
-                if (allow_pin) {
-                    if (auto pinned = cuda::try_pin(ple_bytes, headroom_bytes, &pin_err);
-                        pinned.has_value()) {
-                        if (void* dev_ptr = pinned->device_ptr(&pin_err); dev_ptr != nullptr) {
-                            w->ple_table.copy_all_shards_to(pinned->data());
-                            w->ple_uva_pinned = std::move(*pinned);
-                            w->ple_uva_dev_ptr = dev_ptr;
-                            w->ple_table.adopt_external_contiguous(w->ple_uva_pinned.data());
+                auto pinned = cuda::try_pin(ple_bytes, os::host_pin_headroom_bytes(), &pin_err);
+                SEPPIA_CHECK(pinned, "qwen4: cannot pin PLE table: " + pin_err);
+                void* dev_ptr = pinned->device_ptr(&pin_err);
+                SEPPIA_CHECK(dev_ptr, "qwen4: cannot map pinned PLE table: " + pin_err);
+                w->ple_table.copy_all_shards_to(pinned->data());
+                w->ple_uva_pinned = std::move(*pinned);
+                w->ple_uva_dev_ptr = dev_ptr;
+                w->ple_table.adopt_external_contiguous(w->ple_uva_pinned.data());
 
-                            const PleParams& pp = w->ple_table.params();
-                            kernels_q4::PleDeviceParams dp{};
-                            for (int i = 0; i < k_max_ple_ngram; ++i) {
-                                dp.multipliers[i] = pp.multipliers[static_cast<std::size_t>(i)];
-                            }
-                            for (int h = 0; h < k_max_ple_heads; ++h) {
-                                dp.head_vocab_sizes[h] =
-                                    pp.head_vocab_sizes[static_cast<std::size_t>(h)];
-                                dp.head_offsets[h] = pp.head_offsets[static_cast<std::size_t>(h)];
-                            }
-                            dp.total_rows = w->ple_table.total_rows();
-                            dp.ngram_size = pp.ngram_size;
-                            dp.heads_per_ngram = pp.heads_per_ngram;
-                            dp.n_heads = pp.n_heads;
-                            dp.head_dim = pp.head_dim;
-                            dp.eos_token_id = pp.eos_token_id;
-                            dp.fallback_token_id =
-                                pp.image_token_id != 0 ? pp.image_token_id : pp.eos_token_id;
-                            dp.fp8_scale = w->ple_table.fp8_scale();
-                            w->ple_dev_params = dp;
-                            uva_ok = true;
+                const PleParams& pp = w->ple_table.params();
+                kernels_q4::PleDeviceParams dp{};
+                for (int i = 0; i < k_max_ple_ngram; ++i) {
+                    dp.multipliers[i] = pp.multipliers[static_cast<std::size_t>(i)];
+                }
+                for (int h = 0; h < k_max_ple_heads; ++h) {
+                    dp.head_vocab_sizes[h] =
+                        pp.head_vocab_sizes[static_cast<std::size_t>(h)];
+                    dp.head_offsets[h] = pp.head_offsets[static_cast<std::size_t>(h)];
+                }
+                dp.total_rows = w->ple_table.total_rows();
+                dp.ngram_size = pp.ngram_size;
+                dp.heads_per_ngram = pp.heads_per_ngram;
+                dp.n_heads = pp.n_heads;
+                dp.head_dim = pp.head_dim;
+                dp.eos_token_id = pp.eos_token_id;
+                dp.fallback_token_id =
+                    pp.image_token_id != 0 ? pp.image_token_id : pp.eos_token_id;
+                dp.fp8_scale = w->ple_table.fp8_scale();
+                w->ple_dev_params = dp;
 
-                            char msg[160];
-                            std::snprintf(
-                                msg, sizeof(msg),
-                                "qwen4: PLE io=ram (UVA pinned %.2f GiB, zero-copy GPU gather)",
-                                static_cast<double>(ple_bytes) / k_gib_bytes);
-                            log::info(msg);
-                        }
-                    }
-                }
-                if (!uva_ok && !pin_err.empty()) {
-                    perf::state().note("ple_uva_fallback", pin_err.c_str());
-                    log::info("qwen4: PLE UVA pin skipped (" + pin_err + "); using host staging");
-                }
-            } else if (cfg.ple_io == PleIoPreference::ram && !can_uva) {
-                perf::state().note("ple_uva_fallback",
-                                   "qwen4: PLE table incompatible with UVA; using host staging");
-                log::info("qwen4: PLE io=ram requested but table incompatible with UVA; using host staging");
-            }
-            if (!uva_ok) {
-                const std::size_t ple_bytes = w->ple_table.total_bytes();
+                char msg[160];
+                std::snprintf(
+                    msg, sizeof(msg),
+                    "qwen4: PLE io=ram (UVA pinned %.2f GiB, zero-copy GPU gather)",
+                    static_cast<double>(ple_bytes) / k_gib_bytes);
+                log::info(msg);
+            } else {
                 const bool use_direct =
-                    cfg.ple_io == PleIoPreference::direct ||
-                    (cfg.ple_io == PleIoPreference::auto_pick &&
+                    io == PleIoPreference::direct ||
+                    (io == PleIoPreference::auto_pick &&
                      select_ple_host_io_mode(ple_bytes) == PleIoMode::direct);
                 if (use_direct) {
-                    const std::size_t cache_bytes =
-                        select_ple_cache_bytes(ple_bytes, cfg.ple_cache_bytes);
+                    const auto cache_bytes = plan.resolved_ple_io == PleIoPreference::direct
+                        ? plan.ple_host_ram_bytes : select_ple_cache_bytes(ple_bytes, cfg.ple_cache_bytes);
                     const bool unbuffered = w->ple_table.enable_direct_io(cache_bytes);
                     perf::state().note(
                         "ple_direct_io",
-                        cfg.ple_io == PleIoPreference::direct
+                        io == PleIoPreference::direct
                             ? "qwen4: streaming PLE table via direct SSD reads (--ple-io direct)"
                             : "qwen4: host RAM tight; streaming PLE table via direct SSD reads");
                     const char* io_desc = unbuffered ? "unbuffered SSD" : "O_DIRECT unavailable";
@@ -3642,11 +3430,14 @@ std::unique_ptr<MtpWeights> load_mtp_weights(const RuntimeConfig& cfg, const Mod
 
     ld.flush();
     uploader.drain();
+    cuda::sync_setup(stream);
+    SEPPIA_CHECK(ld.read_exl3_bad_count() == 0u,
+                 "qwen4 MTP load: nonfinite or FP16-overflow weight during EXL3 dense transcode");
+    ld.release_scratch();
     repack_moe_s8tc_layer(w->layer.moe.experts, nullptr, nullptr, experts, moe_inter, hidden,
                           stream);
     w->heap.trim();
     cuda::sync_setup(stream);
-    ld.release_scratch();
 
     uint64_t h = 14695981039346656037ULL;
     h = math::fnv1a64(&model, sizeof(model), h);
