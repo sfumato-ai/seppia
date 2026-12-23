@@ -102,7 +102,9 @@ class Ledger {
     Balance snapshot() const;
     void refresh(const Probe& observe, bool invalidate_pending = false,
                  std::span<const Resource> resources = {});
-    void opaque(const Action& fence, const Probe& observe, const Action& operation);
+    void opaque(const Action& fence, const Probe& observe, const Action& operation,
+                std::optional<Resource> target = {});
+    void release_opaque(const Action& fence, const Probe& observe, const Action& release);
     void verify() const;
     void fail_cleanup(const char* operation) noexcept;
 

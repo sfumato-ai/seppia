@@ -40,6 +40,15 @@ void cancel(Account& account, std::size_t bytes) noexcept {
     account.pending_owned_bytes -= bytes;
 }
 
+std::exception_ptr run_opaque(const Ledger::Action& operation) noexcept {
+    try {
+        operation();
+        return {};
+    } catch (...) {
+        return std::current_exception();
+    }
+}
+
 }  // namespace
 
 bool valid(Resource resource) noexcept {
@@ -241,8 +250,10 @@ void Ledger::refresh(const Probe& observe, bool invalidate_pending,
     sample(observe, invalidate_pending, resources);
 }
 
-void Ledger::opaque(const Action& fence, const Probe& observe, const Action& operation) {
+void Ledger::opaque(const Action& fence, const Probe& observe, const Action& operation,
+                    std::optional<Resource> target) {
     std::lock_guard change(shared_->transitions_);
+    if (target) include(*target);
     const auto boundary = [&] {
         try {
             fence();
@@ -254,12 +265,7 @@ void Ledger::opaque(const Action& fence, const Probe& observe, const Action& ope
     };
     boundary();
     verify();
-    std::exception_ptr error;
-    try {
-        operation();
-    } catch (...) {
-        error = std::current_exception();
-    }
+    const auto error = run_opaque(operation);
     boundary();
     if (error) {
         try {
@@ -270,6 +276,20 @@ void Ledger::opaque(const Action& fence, const Probe& observe, const Action& ope
         }
     }
     verify();
+}
+
+void Ledger::release_opaque(const Action& fence, const Probe& observe, const Action& release) {
+    std::lock_guard change(shared_->transitions_);
+    try {
+        fence();
+        const auto error = run_opaque(release);
+        fence();
+        sample(observe);
+        if (error) std::rethrow_exception(error);
+    } catch (...) {
+        shared_->poison();
+        throw;
+    }
 }
 
 Ledger::Grant Ledger::reserve(std::span<const Amount> requests) {

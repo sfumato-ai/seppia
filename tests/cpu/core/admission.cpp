@@ -287,6 +287,47 @@ void test_opaque_charge_attribution() {
     }
 }
 
+void test_opaque_recovery() {
+    Ledger ledger({{k_ram, Account{.free_bytes = 64}}}, [](Resource device) {
+        return Limit{device, Account{.free_bytes = 32, .floor_bytes = 16}};
+    });
+    auto pending = ledger.reserve(std::array{Amount{k_ram, 12}});
+    int fences = 0;
+    std::size_t free_bytes = 32;
+    const auto fence = [&] { ++fences; };
+    const auto probe = [&](const Limit& limit) {
+        if (limit.resource == k_gpu) return Reading{free_bytes, 16};
+        return Reading{64, 0};
+    };
+    SEPPIA_TEST_THROWS(ledger.opaque(fence, probe, [&] {
+        SEPPIA_TEST_EQ(fences, 1);
+        free_bytes = 15;
+    }, k_gpu), Exhausted);
+    SEPPIA_TEST_EQ(fences, 2);
+    SEPPIA_TEST_EQ(ledger.snapshot().limits[1].account.free_bytes, 15u);
+    ledger.release_opaque(fence, probe, [&] {
+        SEPPIA_TEST_EQ(fences, 3);
+        SEPPIA_TEST_EQ(ledger.snapshot().limits[0].account.pending_bytes, 12u);
+        free_bytes = 24;
+    });
+    SEPPIA_TEST_EQ(fences, 4);
+    ledger.verify();
+    const auto recovered = ledger.snapshot();
+    SEPPIA_TEST_EQ(recovered.limits[1].account.free_bytes, 24u);
+    SEPPIA_TEST_EQ(recovered.limits[1].account.returned_bytes, 0u);
+    SEPPIA_TEST_EQ(recovered.limits[1].account.owned_bytes, 0u);
+    SEPPIA_TEST_EQ(recovered.limits[0].account.pending_bytes, 12u);
+    struct ReleaseError {};
+    SEPPIA_TEST_THROWS(ledger.release_opaque(fence, probe, [&] {
+        free_bytes = 20;
+        throw ReleaseError{};
+    }), ReleaseError);
+    SEPPIA_TEST_EQ(fences, 6);
+    SEPPIA_TEST_EQ(ledger.snapshot().limits[1].account.free_bytes, 20u);
+    SEPPIA_TEST_CHECK(!ledger.snapshot().healthy);
+    SEPPIA_TEST_THROWS(ledger.verify(), std::runtime_error);
+}
+
 }  // namespace
 
 int main() {
@@ -300,5 +341,6 @@ int main() {
         test_grant_lifetime();
         test_transactions();
         test_opaque_charge_attribution();
+        test_opaque_recovery();
     });
 }
