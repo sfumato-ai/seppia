@@ -860,13 +860,9 @@ void Runtime::forward_step(nn::Ctx& c, const StepGraphKey& key, int rows, int po
 
 void Runtime::measure_and_alloc_decode_scratch() {
     std::size_t peak = 4096;
-    const int max_r = std::clamp(
-        std::max({k_max_decode_m, state_->max_slots, state_->batch_logits_rows}), k_max_decode_m,
-        k_max_step_rows);
-    const std::array<int, 8> probe_rows{1, 8, 12, k_max_decode_m, 32, 64, max_r, k_max_step_rows};
     const int64_t dummy_pos = 0;
     const kernels::SlotInput* const measure_slots = state_->batch_sampler.slot_inputs_dev();
-    for (int r : probe_rows) {
+    for (int r = 1; r <= k_max_step_rows; ++r) {
         for (bool paged : {false, true}) {
             if (paged && (measure_slots == nullptr || r > state_->batch_logits_rows)) {
                 continue;
@@ -886,11 +882,10 @@ void Runtime::measure_and_alloc_decode_scratch() {
             peak = std::max(peak, m.total_bytes());
         }
     }
-    const int chunk_sz = prefill_chunk_cap(true);
+    const int chunk_sz = effective_prefill_chunk_tokens();
     peak = std::max(peak, measure_prefill_scratch_bytes(chunk_sz));
     if (state_->decode_scratch.capacity_bytes() < peak) {
         invalidate_step_graphs();
-        state_->decode_scratch = cuda::Arena{};
         state_->decode_scratch = cuda::Arena(peak);
     }
 }
@@ -900,16 +895,7 @@ std::size_t Runtime::measure_prefill_scratch_bytes(int target) const {
     StepGraphKey key{};
     key.head_kind = StepHeadKind::prefill_last;
     std::size_t need = 4096;
-    const std::array<int, 9> probe_lens{t,
-                                        std::min(t, 256),
-                                        std::min(t, 128),
-                                        std::min(t, 127),
-                                        std::min(t, 64),
-                                        std::min(t, 33),
-                                        std::min(t, 17),
-                                        16,
-                                        1};
-    for (int p : probe_lens) {
+    for (int p = 1; p <= t; ++p) {
         const int probe_pos0 = weights_->arch.sliding_window_tokens;
         nn::Ctx m = nn::Ctx::measure();
         forward_step(m, key, p, probe_pos0, nullptr, nullptr, nullptr, nullptr, 1, true, false,
@@ -928,12 +914,10 @@ void Runtime::ensure_prefill_scratch(int chunk_tokens) {
     const std::size_t need = measure_prefill_scratch_bytes(target);
     if (state_->decode_scratch.capacity_bytes() < need) {
         invalidate_step_graphs();
-        state_->decode_scratch = cuda::Arena{};
         state_->decode_scratch = cuda::Arena(need);
     }
     const PrefillIoLayout io = layout_prefill_io(target, model_.hidden);
     if (state_->prefill_io_arena.capacity_bytes() < io.total_bytes) {
-        state_->prefill_io_arena = cuda::Arena{};
         state_->prefill_io_arena = cuda::Arena(io.total_bytes);
     }
     auto* base = static_cast<std::byte*>(state_->prefill_io_arena.data());
@@ -1129,15 +1113,6 @@ PrefillResult Runtime::prefill(const PrefillRequest& req, draft::Drafter* drafte
         vis_ctx.required_floor = cfg_.required_vram_floor();
         vis_ctx.stream = s;
         vis_ctx.reservoir = &state_->kv_reservoir;
-        vis_ctx.release_prefill_scratch = [&]() {
-            state_->prefill_io_arena = cuda::Arena{};
-            state_->prefill_tok_dev = nullptr;
-            state_->prefill_emb_dev = nullptr;
-            state_->prefill_chunk_cap = 0;
-            state_->prefill_taps_arena = cuda::Arena{};
-            state_->dev_prefill_taps = nullptr;
-            state_->dev_prefill_taps_cap_rows = 0;
-        };
         VisionVramGuard vis_guard =
             VisionVramGuard::acquire(vis_ctx, vision_encode_scratch_bytes(req.images));
         enc_imgs.reserve(req.images.size());
@@ -1148,7 +1123,7 @@ PrefillResult Runtime::prefill(const PrefillRequest& req, draft::Drafter* drafte
         }
     }
 
-    const int chunk_sz = prefill_chunk_cap();
+    const int chunk_sz = effective_prefill_chunk_tokens();
     ensure_prefill_scratch(std::min(n_tok, chunk_sz));
 
     const bool want_taps = req.record_taps && drafter != nullptr && num_taps_ > 0;

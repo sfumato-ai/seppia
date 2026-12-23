@@ -4,6 +4,7 @@
 
 #include "core/bump.h"
 #include "core/check.h"
+#include "core/checked.h"
 #include "core/cuda_check.h"
 #include "core/math.h"
 #include "core/perf.h"
@@ -533,6 +534,7 @@ void Runtime::allocate_state_core(int max_ctx_tokens, int max_slots, int reserve
 
     cuda::sync_setup(stream_.get());
     measure_and_alloc_decode_scratch();
+    ensure_prefill_scratch(effective_prefill_chunk_tokens());
 }
 
 void Runtime::ensure_mapped_ctx(int needed_tokens) {
@@ -596,14 +598,22 @@ BatchSpec Runtime::batch_spec() const noexcept {
 }
 
 void Runtime::init_batch_pool(const PoolConfig& cfg) {
+    if (state_->batch_pool_initialized && cfg == cfg_.memory_plan.pool) {
+        ensure_taps_buffers();
+        ensure_prefill_taps_cap(effective_prefill_chunk_tokens());
+        return;
+    }
+    if (cfg.prefill_chunk_tokens > 0) cfg_.profile.prefill_chunk_tokens = cfg.prefill_chunk_tokens;
     flush_pending_swa_if_needed(stream_.get());
     invalidate_step_graphs();
     const int pt = kernels::attn::k_kv_page_tokens;
     const auto bounds = resolve_elastic_ctx_bounds(cfg, pt);
     allocate_state_core(bounds.reserved_ctx_tokens, cfg.max_slots, bounds.reserved_kv_pages,
                         bounds.initial_kv_pages, cfg.checkpoint_slots, cfg.max_spec_verify_rows);
+    cfg_.memory_plan.pool = cfg;
     state_->batch_pool_initialized = true;
     ensure_taps_buffers();
+    ensure_prefill_taps_cap(effective_prefill_chunk_tokens());
 }
 
 void Runtime::ensure_taps_buffers() {
@@ -627,9 +637,8 @@ void Runtime::ensure_taps_buffers() {
 void Runtime::ensure_prefill_taps_cap(int rows) {
     if (state_ == nullptr || drafter_ == nullptr || num_taps_ <= 0 || rows <= 0) return;
     if (state_->dev_prefill_taps != nullptr && state_->dev_prefill_taps_cap_rows >= rows) return;
-    const std::size_t bytes = static_cast<std::size_t>(rows) *
-                              static_cast<std::size_t>(num_taps_) *
-                              static_cast<std::size_t>(model_.hidden) * sizeof(uint16_t);
+    const auto bytes = checked::mul(checked::mul(rows, num_taps_),
+                                    checked::mul(model_.hidden, sizeof(uint16_t)));
     state_->prefill_taps_arena = cuda::Arena(bytes);
     state_->dev_prefill_taps = static_cast<__nv_bfloat16*>(state_->prefill_taps_arena.data());
     state_->dev_prefill_taps_cap_rows = rows;

@@ -494,7 +494,7 @@ class Runtime final : public ModelRuntime {
     void allocate_state_core(int max_ctx_tokens, int max_slots, int reserved_kv_pages,
                              int initial_kv_pages, int checkpoint_slots, int max_verify_rows = 0);
     void ensure_mapped_ctx(int needed_tokens);
-    int prefill_chunk_cap(bool for_init = false) const noexcept;
+    int effective_prefill_chunk_tokens() const noexcept override;
     std::size_t measure_prefill_scratch_bytes(int target) const;
     void ensure_prefill_scratch(int chunk_tokens);
     void measure_and_alloc_decode_scratch();
