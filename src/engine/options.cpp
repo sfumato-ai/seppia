@@ -2,7 +2,10 @@
 
 #include "core/os.h"
 #include "core/parse.h"
+#include "engine/plan.h"
 #include "models/common/dflash2_config.h"
+#include "models/common/spec/window.h"
+#include "models/common/spill/host.h"
 
 #include <nlohmann/json.hpp>
 
@@ -1391,6 +1394,32 @@ MemoryPlanResult plan_model_memory(const Options& options, models::DetectedModel
     plan.resident_layers = residency.resident_layers;
     plan.total_layers = residency.total_layers;
     plan.resident_ratio = residency.resident_ratio;
+    const auto* family = models::find_family(out.detected.family);
+    if (!family) throw std::invalid_argument("missing runtime geometry");
+    auto limits = family->caps.batch;
+    if (!out.footprint.has_slot_checkpoints) limits.checkpoint_slots = 0;
+    if (plan.resolved_spill_mode == SpillMode::hybrid && plan.has_spilled_experts) {
+        limits.max_slots = std::min(limits.max_slots, models::k_spill_max_decode_rows);
+        limits.max_spec_verify_rows =
+            std::min(limits.max_spec_verify_rows, models::k_spill_max_decode_rows);
+    }
+    draft::SlotCaps slots{};
+    if (enable_spec && out.has_drafter() && limits.max_spec_verify_rows) {
+        if (choice.kind != draft::Kind::suffix) {
+            slots.max_neural_slots =
+                mtp ? models::k_mtp_max_neural_slots : out.footprint.drafter.max_neural_slots;
+            if (plan.drafter_placement) {
+                slots.max_neural_slots = plan.drafter_placement->max_neural_slots;
+            }
+        }
+        if (choice.kind == draft::Kind::suffix || choice.kind == draft::Kind::hybrid ||
+            (choice.kind == draft::Kind::dflash2 && settings.has_dflash2_suffix)) {
+            slots.max_suffix_slots = limits.max_slots;
+        }
+    }
+    out.pool = plan::target_pool(limits, slots, plan, resolved.options,
+                                 resolved.profile.prefill_chunk_tokens);
+    plan.checkpoint_slots = out.pool.checkpoint_slots;
     if (!enable_spec) return out;
     settings.placement = plan.drafter_placement;
     if (settings.placement) {

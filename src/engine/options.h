@@ -103,6 +103,7 @@ struct PlanHardware {
 
 struct MemoryPlanResult {
     gpu::MemoryPlan plan{};
+    models::PoolConfig pool{};
     gpu::ModelFootprint footprint{};
     ResolvedOptions resolved{};
     models::DetectedModel detected{};

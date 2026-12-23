@@ -228,63 +228,22 @@ class LiveEngine final : public Engine {
 
         ledger.refresh(cuda::observe_memory);
         ledger.verify();
-        const auto limit = ledger.inspect({admission::ResourceKind::device, device_index_});
-        if (!limit || !limit->is_resolved) throw std::runtime_error("missing device budget");
-        const auto& account = limit->account;
-        const std::size_t free_before_pool = account.free_bytes;
-        const std::size_t headroom = vram::usable_with_floor(
-            vram::sat_sub(free_before_pool, account.pending_bytes), account.floor_bytes,
-            account.cap_bytes.value_or(0), 0,
-            vram::sat_add(account.owned_bytes, account.pending_owned_bytes));
-
-        const plan::RuntimePoolOptions pool_opts{
-            .requested_max_batch_slots = resolved.options.max_batch_slots,
-            .plan_recommended_max_slots = plan.recommended_max_slots,
-            .target_ctx_tokens = plan.fitted_ctx_tokens,
-            .free_vram_bytes = headroom,
-            .host_ram_available_bytes = os::ram_available_bytes(),
-            .kv_grow = cfg.kv_grow,
-            .use_multi_slot_spec = resolved.options.use_multi_slot_spec,
-            .kv_initial_mapped_pages = plan.kv_initial_mapped_pages,
-            .kv_elastic_reclaimable_bytes = plan.kv_elastic_reclaimable_bytes,
-            .kv_layout = plan.kv_layout,
-            .requested_checkpoint_slots = resolved.options.cache_isolation == tier::CacheIsolation::off
-                                              ? 0
-                                              : resolved.options.checkpoint_slots,
-        };
-        const std::size_t finalize_reserve = runtime_->finalize_reserve_bytes();
-        const plan::PoolPlanResult plan_res =
-            plan::init_runtime_pool(*runtime_, drafter_.get(), pool_opts);
-        {
-            char msg[224];
-            constexpr double k_mib = 1048576.0;
-            std::snprintf(
-                msg, sizeof(msg),
-                "engine: batch pool slots=%d ckpt=%d verify_rows=%d neural=%d suffix=%d "
-                "kv_pages=%d/%d (free=%.0f MiB floor=%.0f MiB reserve=%.0f MiB)",
-                plan_res.pool.max_slots, plan_res.pool.checkpoint_slots,
-                plan_res.pool.max_spec_verify_rows, plan_res.fitted_neural_slots,
-                plan_res.fitted_suffix_slots, plan_res.pool.initial_kv_pages,
-                plan_res.pool.reserved_kv_pages, static_cast<double>(free_before_pool) / k_mib,
-                static_cast<double>(vram_floor) / k_mib,
-                static_cast<double>(finalize_reserve) / k_mib);
-            log::info(msg);
-        }
-        if (resolved.options.checkpoint_slots.value_or(0) > plan_res.pool.checkpoint_slots) {
+        const auto& pool = selection.pool;
+        plan::bind_pool(*runtime_, drafter_.get(), pool);
+        log::info("engine: batch pool slots=" + std::to_string(pool.max_slots) +
+                  " ckpt=" + std::to_string(pool.checkpoint_slots) +
+                  " verify_rows=" + std::to_string(pool.max_spec_verify_rows) +
+                  " neural=" + std::to_string(pool.neural_slots) +
+                  " suffix=" + std::to_string(pool.suffix_slots) +
+                  " kv_pages=" + std::to_string(pool.initial_kv_pages) + "/" +
+                  std::to_string(pool.reserved_kv_pages) +
+                  " prefill_chunk_tokens=" + std::to_string(pool.prefill_chunk_tokens));
+        if (resolved.options.checkpoint_slots.value_or(0) > pool.checkpoint_slots) {
             perf::state().note_engine("checkpoint_slots_clamped",
                 resolved.options.cache_isolation == tier::CacheIsolation::off
                     ? "checkpoint slots disabled by cache isolation"
                     : "checkpoint slots limited by runtime capacity or available VRAM");
         }
-        if (plan_res.spec_verify_vram_clamped) {
-            perf::state().note_engine("spec_verify_clamped",
-                                      "spec verify rows clamped to fit VRAM budget");
-        }
-        if (plan_res.suffix_slots_ram_clamped) {
-            perf::state().note_engine("suffix_slots_clamped",
-                                      "suffix slots clamped to fit host RAM budget");
-        }
-
         const models::BatchSpec bspec = runtime_->batch_spec();
         const weights::Policy& resolved_policy = runtime_->resolved_policy();
         gpu::Precision precision = resolved.profile.precision;
@@ -319,10 +278,7 @@ class LiveEngine final : public Engine {
             store_ = tier::make(tier_settings, fp, full_snapshot_bytes);
         }
 
-        const int rt_chunk = runtime_->effective_prefill_chunk_tokens();
-        const int eff_prefill_chunk =
-            rt_chunk > 0 ? std::min(resolved.profile.prefill_chunk_tokens, rt_chunk)
-                         : resolved.profile.prefill_chunk_tokens;
+        const int eff_prefill_chunk = pool.prefill_chunk_tokens;
         engine::LoopConfig loop_cfg{};
         loop_cfg.prefill_chunk_tokens = eff_prefill_chunk;
         loop_cfg.min_park_tokens = resolved.options.tier.min_park_tokens;
@@ -334,13 +290,15 @@ class LiveEngine final : public Engine {
         loop_cfg.cache_isolation = resolved.options.cache_isolation;
 
         engine::LoopHostOps host_ops{};
-        host_ops.on_worker_start = [this, plan_res, vram_floor, use_graphs = cfg.use_cuda_graphs](
+        host_ops.on_worker_start = [this, pool, vram_floor, use_graphs = cfg.use_cuda_graphs](
                                        engine::WorkerRole role) {
             CUDA_CHECK(cudaSetDevice(device_index_));
             if (role == engine::WorkerRole::parking) return;
             auto scope = std::make_unique<perf::RequestScope>(&engine_perf_, true);
-            prepare_worker(plan_res, vram_floor, use_graphs);
+            prepare_worker(pool, vram_floor, use_graphs);
+            plan::validate_bound_pool(*runtime_, drafter_.get(), pool);
             if (auto* cache = runtime_->expert_cache()) cache->fill(device_index_, runtime_->stream());
+            plan::validate_bound_pool(*runtime_, drafter_.get(), pool);
             worker_perf_scope_ = std::move(scope);
         };
         host_ops.on_worker_stop = [this] { worker_perf_scope_.reset(); };
@@ -892,16 +850,16 @@ class LiveEngine final : public Engine {
     }
 
   private:
-    void prepare_worker(const plan::PoolPlanResult& plan_res, std::size_t vram_floor,
+    void prepare_worker(const models::PoolConfig& pool, std::size_t vram_floor,
                         bool use_graphs) {
         kernels::blas::prewarm(device_index_, runtime_->stream());
         const models::BatchSpec bspec = runtime_->batch_spec();
         if (use_graphs) {
             const int max_verify_rows =
-                models::floor_verify_bucket_rows(plan_res.pool.max_spec_verify_rows);
-            if (drafter_ != nullptr && plan_res.fitted_neural_slots > 0 && max_verify_rows > 1) {
+                models::floor_verify_bucket_rows(pool.max_spec_verify_rows);
+            if (drafter_ != nullptr && pool.neural_slots > 0 && max_verify_rows > 1) {
                 for (int count : {4, 3, 2, 1, 8}) {
-                    if (count > plan_res.fitted_neural_slots) continue;
+                    if (count > pool.neural_slots) continue;
                     const int eff_cap = draft::effective_verify_row_cap(
                         count, max_verify_rows, bspec.has_offloaded_experts);
                     const int neural_cap = (count >= 5) ? std::min(eff_cap, 32) : eff_cap;
@@ -912,10 +870,10 @@ class LiveEngine final : public Engine {
             }
             std::vector<int> warm_slot_buckets;
             for (int bucket : {4, 2, 1, 8}) {
-                if (bucket <= plan_res.pool.max_slots) warm_slot_buckets.push_back(bucket);
+                if (bucket <= pool.max_slots) warm_slot_buckets.push_back(bucket);
             }
             const int warm_verify_cap = draft::effective_verify_row_cap(
-                std::min(4, std::max(1, plan_res.pool.max_slots)), max_verify_rows,
+                std::min(4, std::max(1, pool.max_slots)), max_verify_rows,
                 bspec.has_offloaded_experts);
             std::vector<int> warm_verify_buckets;
             for (int rows : {20, 32, 24, 16, 12, 8, 6, 4, 2, 48, 64}) {

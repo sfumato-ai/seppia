@@ -76,6 +76,7 @@ struct FamilyCaps {
     bool supports_quant_override_dir = false;
     int max_verify_nodes = 16;
     int max_dflash2_cascade_passes = 1;
+    BatchSpec batch{};
 };
 
 static_assert(std::is_trivially_copyable_v<FamilyCaps>);

@@ -3002,7 +3002,7 @@ void test_drafter_candidate_boundaries() {
 
 void test_runtime_vram_floor() {
     for (std::size_t budget : {0u, 1024u}) {
-        for (std::size_t reserve : {0u, 256u}) {
+        for (const auto reserve : std::array<std::optional<std::size_t>, 3>{std::nullopt, 0, 256}) {
             MemoryPlanResult selected{};
             selected.resolved.options.vram_budget_bytes = budget;
             selected.resolved.options.vram_reserve_bytes = reserve;
@@ -3013,7 +3013,7 @@ void test_runtime_vram_floor() {
                 selected.plan.cards = {{.vram_floor_bytes = floor}};
                 const auto cfg = build_runtime_config(selected, false);
                 SEPPIA_TEST_EQ(cfg.vram_floor_bytes, floor);
-                SEPPIA_TEST_EQ(cfg.required_vram_floor().has_value(), budget > 0 || reserve > 0);
+                SEPPIA_TEST_EQ(cfg.required_vram_floor().has_value(), budget > 0 || reserve.has_value());
                 if (budget || reserve) SEPPIA_TEST_EQ(cfg.required_vram_floor().value(), floor);
             }
         }

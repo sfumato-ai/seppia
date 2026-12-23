@@ -47,26 +47,14 @@ struct PoolPlanResult {
 static_assert(std::is_trivially_copyable_v<PoolPlanInput>);
 static_assert(std::is_trivially_copyable_v<PoolPlanResult>);
 
-struct RuntimePoolOptions {
-    int requested_max_batch_slots = 0;
-    int plan_recommended_max_slots = 0;
-    int target_ctx_tokens = 0;
-    std::size_t free_vram_bytes = 0;
-    std::size_t vram_floor_bytes = 0;
-    std::size_t host_ram_available_bytes = 0;
-    bool kv_grow = true;
-    bool use_multi_slot_spec = true;
-    int kv_initial_mapped_pages = 0;
-    std::size_t kv_elastic_reclaimable_bytes = 0;
-    gpu::KvFormatFootprint kv_layout{};
-    std::optional<int> requested_checkpoint_slots{};
-};
-static_assert(std::is_trivially_copyable_v<RuntimePoolOptions>);
-
 PoolPlanResult pool(const PoolPlanInput& in) noexcept;
 
-PoolPlanResult init_runtime_pool(models::ModelRuntime& runtime, draft::Drafter* drafter,
-                                 const RuntimePoolOptions& opts);
+models::PoolConfig target_pool(const models::BatchSpec& limits, const draft::SlotCaps& draft,
+                               const gpu::MemoryPlan& layout, const Options& options,
+                               int prefill_chunk_tokens);
+void bind_pool(models::ModelRuntime& runtime, draft::Drafter* drafter, const models::PoolConfig& pool);
+void validate_bound_pool(const models::ModelRuntime& runtime, const draft::Drafter* drafter,
+                         const models::PoolConfig& pool);
 
 void validate(const Prompt& prompt, int max_new_tokens, const Sampling& sampling,
               int max_ctx_tokens, int prefill_chunk_tokens, bool has_vision,

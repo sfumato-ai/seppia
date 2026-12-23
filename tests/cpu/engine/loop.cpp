@@ -1040,45 +1040,44 @@ void test_init_runtime_pool_single_shot_no_poison() {
     drafter.caps_override = draft::SlotCaps{8, 0, 10u * k_mib};
     runtime.bind_drafter(&drafter);
 
-    const plan::RuntimePoolOptions opts{
-        .requested_max_batch_slots = 0,
-        .plan_recommended_max_slots = 64,
-        .target_ctx_tokens = k_ctx_140k,
-        .free_vram_bytes = 3584u * k_mib,
-        .vram_floor_bytes = 550u * k_mib,
-        .host_ram_available_bytes = std::size_t{32} << 30,
-        .kv_grow = true,
-        .use_multi_slot_spec = true,
+    gpu::MemoryPlan layout{};
+    layout.fitted_ctx_tokens = k_ctx_140k;
+    layout.kv_reserved_pages = k_pages_140k;
+    layout.kv_initial_mapped_pages = 512;
+    Options options{};
+    const auto choose = [&] {
+        return plan::target_pool(make_qwen4_capability_spec(), drafter.slot_caps(), layout,
+                                 options, 4096);
     };
-    const plan::PoolPlanResult res = plan::init_runtime_pool(runtime, &drafter, opts);
+    const auto first = choose();
+    SEPPIA_TEST_EQ(first.max_slots, 2);
+    SEPPIA_TEST_EQ(first.checkpoint_slots, 1);
+    SEPPIA_TEST_EQ(first.max_spec_verify_rows, 48);
+    SEPPIA_TEST_EQ(first.neural_slots, 2);
+    SEPPIA_TEST_EQ(first.prefill_chunk_tokens, 4096);
+    options.max_batch_slots = 8;
+    const auto pool = choose();
+    plan::bind_pool(runtime, &drafter, pool);
     SEPPIA_TEST_EQ(runtime.init_batch_pool_calls, 1);
-    SEPPIA_TEST_CHECK(runtime.batch_spec().max_slots >= 8);
-    SEPPIA_TEST_CHECK(runtime.batch_spec().checkpoint_slots >= 1);
-    SEPPIA_TEST_CHECK(runtime.batch_spec().max_spec_verify_rows >= 16);
+    SEPPIA_TEST_EQ(runtime.batch_spec().max_slots, 8);
+    SEPPIA_TEST_EQ(runtime.batch_spec().checkpoint_slots, 1);
+    SEPPIA_TEST_EQ(runtime.batch_spec().max_spec_verify_rows, 48);
     SEPPIA_TEST_EQ(runtime.batch_spec().max_kv_pages, k_pages_140k);
+    SEPPIA_TEST_EQ(runtime.batch_spec().mapped_kv_pages, 512);
     SEPPIA_TEST_EQ(drafter.init_slots_calls, 1);
-    SEPPIA_TEST_EQ(drafter.last_neural_slots, res.fitted_neural_slots);
     SEPPIA_TEST_EQ(drafter.last_neural_slots, 8);
 
-    auto capped = opts;
-    capped.requested_checkpoint_slots = 32;
-    FakeBatchRuntime extra(make_qwen4_capability_spec(), k_ctx_140k);
-    extra.finalize_reserve_override = runtime.finalize_reserve_override;
-    const auto more = plan::init_runtime_pool(extra, &drafter, capped);
-    SEPPIA_TEST_EQ(more.pool.max_slots, res.pool.max_slots);
-    SEPPIA_TEST_EQ(more.pool.max_spec_verify_rows, res.pool.max_spec_verify_rows);
-    SEPPIA_TEST_EQ(more.fitted_neural_slots, res.fitted_neural_slots);
-    SEPPIA_TEST_EQ(more.fitted_suffix_slots, res.fitted_suffix_slots);
-    SEPPIA_TEST_EQ(more.pool.reserved_kv_pages, res.pool.reserved_kv_pages);
-    SEPPIA_TEST_EQ(more.pool.initial_kv_pages, res.pool.initial_kv_pages);
-
+    options.checkpoint_slots = 0;
+    SEPPIA_TEST_EQ(choose().checkpoint_slots, 0);
+    options.checkpoint_slots = 8;
+    options.cache_isolation = tier::CacheIsolation::off;
+    SEPPIA_TEST_EQ(choose().checkpoint_slots, 0);
     FakeBatchRuntime poisoned(make_qwen4_capability_spec(), k_ctx_140k);
-    poisoned.finalize_reserve_override = 384u * k_mib;
     poisoned.finalize_ctx_and_graphs(k_ctx_140k);
-    const plan::PoolPlanResult poisoned_res = plan::init_runtime_pool(poisoned, &drafter, opts);
-    SEPPIA_TEST_EQ(poisoned.init_batch_pool_calls, 2);
-    SEPPIA_TEST_EQ(poisoned_res.pool.max_slots, 1);
-    SEPPIA_TEST_EQ(poisoned_res.pool.max_spec_verify_rows, 0);
+    SEPPIA_TEST_THROWS(plan::bind_pool(poisoned, &drafter, pool), std::logic_error);
+    SEPPIA_TEST_EQ(poisoned.init_batch_pool_calls, 1);
+    runtime.grow_kv_pages(pool.initial_kv_pages + 1);
+    SEPPIA_TEST_THROWS(plan::validate_bound_pool(runtime, &drafter, pool), std::logic_error);
 }
 
 void test_loop_sequential_shared_prefix_solo_and_paged_spec() {
@@ -4961,14 +4960,14 @@ void test_one_active_slot_checkpoint_reuse() {
     const auto sink = [](std::span<const int32_t>) { return true; };
     for (const int requested : {1, 2, 4}) {
         FakeBatchRuntime runtime(make_qwen4_capability_spec(), 32768);
-        const plan::RuntimePoolOptions opts{
-            .requested_max_batch_slots = 1,
-            .target_ctx_tokens = 32768,
-            .free_vram_bytes = std::size_t{1} << 30,
-            .requested_checkpoint_slots = requested,
-        };
-        const auto fitted = plan::init_runtime_pool(runtime, nullptr, opts);
-        SEPPIA_TEST_EQ(fitted.pool.max_slots, 1);
+        models::PoolConfig committed{.max_slots = 1,
+                                     .reserved_kv_pages = 2048,
+                                     .initial_kv_pages = 2048,
+                                     .checkpoint_slots = requested,
+                                     .ctx_tokens = 32768,
+                                     .prefill_chunk_tokens = 4096};
+        plan::bind_pool(runtime, nullptr, committed);
+        SEPPIA_TEST_EQ(runtime.batch_spec().max_slots, 1);
         SEPPIA_TEST_EQ(runtime.batch_spec().checkpoint_slots, requested);
         engine::Loop loop(runtime, nullptr, nullptr, {.prefill_chunk_tokens = 4096});
         std::vector<int32_t> tokens(18174, 7);

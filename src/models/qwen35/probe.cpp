@@ -298,6 +298,8 @@ const Family& family() noexcept {
                 .supports_ablation = false,
                 .supports_vision_resident = true,
                 .max_verify_nodes = 16,
+                .batch = {.max_slots = 64, .recommended_max_slots = 32,
+                          .checkpoint_slots = 32, .max_spec_verify_rows = 128},
             },
         .drafter_for_path = &drafter_for_path,
         .probe_vision = &vision::probe_merger,

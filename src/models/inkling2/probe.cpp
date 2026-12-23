@@ -317,6 +317,8 @@ const Family& family() noexcept {
                 .supports_embed_policy = true,
                 .supports_quant_override_dir = true,
                 .max_verify_nodes = 16,
+                .batch = {.max_slots = 64, .recommended_max_slots = 16,
+                          .checkpoint_slots = 16, .max_spec_verify_rows = 64},
             },
         .drafter_for_path = &drafter_for_path,
         .probe_vision = &probe_vision,

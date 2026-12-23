@@ -339,50 +339,69 @@ PoolPlanResult pool(const PoolPlanInput& in) noexcept {
     return out;
 }
 
-PoolPlanResult init_runtime_pool(models::ModelRuntime& runtime, draft::Drafter* drafter,
-                                 const RuntimePoolOptions& opts) {
-    PoolPlanInput plan_in{};
-    plan_in.spec = runtime.batch_spec();
-    if (const char* const spec_err = models::validate_batch_spec(plan_in.spec);
-        spec_err != nullptr) {
-        throw std::invalid_argument(std::string("plan::init_runtime_pool: invalid BatchSpec: ") +
-                                    spec_err);
+models::PoolConfig target_pool(const models::BatchSpec& limits, const draft::SlotCaps& caps,
+                               const gpu::MemoryPlan& layout, const Options& options,
+                               int prefill_chunk_tokens) {
+    if (limits.max_slots < 1 || layout.kv_reserved_pages < 1 ||
+        layout.kv_initial_mapped_pages < 1 ||
+        layout.kv_initial_mapped_pages > layout.kv_reserved_pages ||
+        layout.fitted_ctx_tokens < 1 || prefill_chunk_tokens < 1) {
+        throw std::invalid_argument("invalid target pool dimensions");
     }
-    if (opts.plan_recommended_max_slots > 0) {
-        plan_in.spec.recommended_max_slots =
-            std::min(plan_in.spec.recommended_max_slots, opts.plan_recommended_max_slots);
+    models::PoolConfig pool{};
+    pool.ctx_tokens = layout.fitted_ctx_tokens;
+    pool.prefill_chunk_tokens = std::min(prefill_chunk_tokens, pool.ctx_tokens);
+    pool.max_slots = std::min(limits.max_slots, options.max_batch_slots ? options.max_batch_slots : 2);
+    pool.reserved_kv_pages = layout.kv_reserved_pages;
+    pool.initial_kv_pages = layout.kv_initial_mapped_pages;
+    if (options.cache_isolation != tier::CacheIsolation::off &&
+        options.checkpoint_slots.value_or(1) > 0 && limits.checkpoint_slots > 0) {
+        pool.checkpoint_slots = 1;
     }
-    plan_in.draft_caps = drafter ? drafter->slot_caps() : draft::SlotCaps{};
-    plan_in.requested_max_batch_slots = opts.requested_max_batch_slots;
-    plan_in.target_ctx_tokens = opts.target_ctx_tokens;
-    plan_in.free_vram_bytes = opts.free_vram_bytes;
-    plan_in.vram_reserve_bytes =
-        vram::sat_add(opts.vram_floor_bytes, runtime.finalize_reserve_bytes());
-    plan_in.host_ram_available_bytes = opts.host_ram_available_bytes;
-    plan_in.kv_grow = opts.kv_grow;
-    plan_in.use_multi_slot_spec = opts.use_multi_slot_spec;
-    plan_in.kv_initial_mapped_pages = opts.kv_initial_mapped_pages;
-    plan_in.requested_checkpoint_slots = opts.requested_checkpoint_slots;
-    plan_in.kv_elastic_reclaimable_bytes = opts.kv_elastic_reclaimable_bytes;
-    plan_in.kv_layout = opts.kv_layout;
+    const int draft_slots = options.use_multi_slot_spec ? pool.max_slots : 1;
+    pool.neural_slots = std::min(caps.max_neural_slots, draft_slots);
+    pool.suffix_slots = std::min(caps.max_suffix_slots, draft_slots);
+    if (draft_slots > 1 && (pool.neural_slots || pool.suffix_slots)) {
+        pool.max_spec_verify_rows = models::floor_verify_bucket_rows(
+            std::min(limits.max_spec_verify_rows, draft::k_batch_max_verify_rows));
+    }
+    return pool;
+}
 
-    const PoolPlanResult res = pool(plan_in);
-    if (opts.kv_layout.page_tokens > 0) {
-        if (plan_in.spec.page_tokens != opts.kv_layout.page_tokens ||
-            plan_in.spec.kv_page_bytes != opts.kv_layout.bytes_per_page()) {
-            throw std::logic_error("KV page size changed between planning and pool setup");
-        }
-        if (res.pool.initial_kv_pages < opts.kv_initial_mapped_pages ||
-            opts.kv_layout.mapped_bytes(res.pool.initial_kv_pages) >
-                vram::sat_sub(plan_in.free_vram_bytes, plan_in.vram_reserve_bytes)) {
-            throw std::runtime_error("insufficient free VRAM for the initial KV mapping");
-        }
+void validate_bound_pool(const models::ModelRuntime& runtime, const draft::Drafter* drafter,
+                         const models::PoolConfig& pool) {
+    const auto bound = runtime.batch_spec();
+    const auto draft = drafter ? drafter->slot_caps() : draft::SlotCaps{};
+    const int chunk = runtime.effective_prefill_chunk_tokens();
+    if (bound.max_slots != pool.max_slots || bound.max_kv_pages != pool.reserved_kv_pages ||
+        bound.mapped_kv_pages != pool.initial_kv_pages ||
+        bound.checkpoint_slots != pool.checkpoint_slots ||
+        bound.max_spec_verify_rows < pool.max_spec_verify_rows ||
+        draft.max_neural_slots < pool.neural_slots || draft.max_suffix_slots < pool.suffix_slots ||
+        (chunk && chunk < pool.prefill_chunk_tokens)) {
+        throw std::logic_error("bound capacity differs from selected pool");
     }
-    runtime.init_batch_pool(res.pool);
-    if (drafter != nullptr) {
-        drafter->init_slots(res.fitted_neural_slots, res.fitted_suffix_slots, runtime.stream());
+}
+
+void bind_pool(models::ModelRuntime& runtime, draft::Drafter* drafter, const models::PoolConfig& pool) {
+    const auto limits = runtime.batch_spec();
+    if (const char* reason = models::validate_batch_spec(limits)) {
+        throw std::invalid_argument(reason);
     }
-    return res;
+    const auto draft = drafter ? drafter->slot_caps() : draft::SlotCaps{};
+    if (pool.max_slots < 1 || pool.max_slots > limits.max_slots ||
+        pool.checkpoint_slots < 0 || pool.checkpoint_slots > limits.checkpoint_slots ||
+        pool.max_spec_verify_rows < 0 || pool.max_spec_verify_rows > limits.max_spec_verify_rows ||
+        pool.neural_slots < 0 || pool.neural_slots > std::min(pool.max_slots, draft.max_neural_slots) ||
+        pool.suffix_slots < 0 || pool.suffix_slots > std::min(pool.max_slots, draft.max_suffix_slots) ||
+        pool.ctx_tokens < 1 || pool.prefill_chunk_tokens < 1 ||
+        pool.initial_kv_pages < 1 || pool.initial_kv_pages > pool.reserved_kv_pages ||
+        math::ceil_div(pool.ctx_tokens, limits.page_tokens) != pool.reserved_kv_pages) {
+        throw std::logic_error("selected pool exceeds owner capacity");
+    }
+    runtime.init_batch_pool(pool);
+    if (drafter) drafter->init_slots(pool.neural_slots, pool.suffix_slots, runtime.stream());
+    validate_bound_pool(runtime, drafter, pool);
 }
 
 void validate(const Prompt& prompt, int max_new_tokens, const Sampling& sampling,
