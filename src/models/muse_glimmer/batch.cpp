@@ -253,8 +253,6 @@ BatchResult Runtime::step_batch(const BatchRequest& req) {
     key.step_kind = StepKind::batch_decode;
     key.flags = static_cast<uint16_t>(k_step_paged_kv) |
                 (edit_plan_.is_active() ? static_cast<uint16_t>(k_step_has_edit) : uint16_t{0}) |
-                (sk.has_modifiers ? static_cast<uint16_t>(k_step_has_modifiers) : uint16_t{0}) |
-                (sk.has_bitmask ? static_cast<uint16_t>(k_step_has_bitmask) : uint16_t{0}) |
                 (defer_swa ? static_cast<uint16_t>(k_step_defer_swa) : uint16_t{0}) |
                 (record_dflash_taps ? static_cast<uint16_t>(k_step_record_taps) : uint16_t{0}) |
                 (use_batch_tree ? static_cast<uint16_t>(k_step_batch_tree) : uint16_t{0});

@@ -19,6 +19,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <functional>
 #include <span>
 #include <vector>
 
@@ -38,6 +39,9 @@ struct WarmBatch {
 };
 
 void prepare_batch(ModelRuntime& runtime, WarmBatch batch);
+void prepare_decode(ModelRuntime& runtime, int slots, bool fast_head, bool record_taps);
+void prepare_solo(ModelRuntime& runtime, int rows,
+                  const std::function<void(std::span<const int32_t>)>& dispatch);
 
 inline constexpr int k_penalty_chunk_tokens = 1024;
 inline constexpr std::size_t k_penalty_align_bytes = 256;

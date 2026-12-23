@@ -26,22 +26,14 @@ struct BumpCalc {
     }
 };
 
-}  // namespace
-
-void prepare_batch(ModelRuntime& runtime, WarmBatch batch) {
-    const auto [slots, rows, head, record_taps, use_tree, allow_graph] = batch;
+template <class Fn>
+void prepare_slots(ModelRuntime& runtime, int slots, int rows, Fn&& dispatch) {
     const auto spec = runtime.batch_spec();
     if (slots < 1 || slots > std::min(spec.max_slots, k_max_active_slots) ||
         rows < slots || rows > k_max_spec_verify_rows || spec.page_tokens < 1) {
         throw std::invalid_argument("invalid preparation batch");
     }
-    const bool masked = head == WarmHead::masked;
-    const int stride = masked ? math::ceil_div(runtime.vocab_size(), 32) : 0;
-    std::vector<uint32_t> masks(checked::mul(slots, stride), ~uint32_t{0});
-    std::vector<kernels::TreeSpec> trees(use_tree ? slots : 0);
     std::vector<SlotInput> inputs(slots);
-    std::vector<SlotSampling> sampling(slots);
-    std::vector<int32_t> drafts(rows - slots);
     std::vector<int32_t> pages(rows);
     std::iota(pages.begin(), pages.end(), 0);
     const auto clear = [&] {
@@ -64,12 +56,42 @@ void prepare_batch(ModelRuntime& runtime, WarmBatch batch) {
             runtime.reset_slot(i);
             runtime.set_slot_pages(i, std::span(pages).subspan(page, need));
             inputs[i] = {.slot_id = i, .draft_tokens = count - 1, .offset_rows = offset};
-            if (use_tree) trees[i] = kernels::make_linear_tree_spec(count);
+            offset += count;
+            page += need;
+        }
+        dispatch(inputs);
+    } catch (...) {
+        clear();
+        throw;
+    }
+    clear();
+}
+
+}  // namespace
+
+void prepare_solo(ModelRuntime& runtime, int rows,
+                  const std::function<void(std::span<const int32_t>)>& dispatch) {
+    prepare_slots(runtime, 1, rows, [&](const auto&) {
+        const std::vector<int32_t> tokens(rows);
+        runtime.set_inputs(tokens, 0);
+        dispatch(tokens);
+    });
+}
+
+void prepare_batch(ModelRuntime& runtime, WarmBatch batch) {
+    const auto [slots, rows, head, record_taps, use_tree, allow_graph] = batch;
+    prepare_slots(runtime, slots, rows, [&](std::span<const SlotInput> inputs) {
+        const bool masked = head == WarmHead::masked;
+        const int stride = masked ? math::ceil_div(runtime.vocab_size(), 32) : 0;
+        std::vector<uint32_t> masks(checked::mul(slots, stride), ~uint32_t{0});
+        std::vector<kernels::TreeSpec> trees(use_tree ? slots : 0);
+        std::vector<SlotSampling> sampling(slots);
+        const std::vector<int32_t> drafts(rows - slots);
+        for (int i = 0; i < slots; ++i) {
+            if (use_tree) trees[i] = kernels::make_linear_tree_spec(1 + inputs[i].draft_tokens);
             if (head == WarmHead::greedy || masked) sampling[i].params.temperature = 0.0f;
             if (head == WarmHead::topk) sampling[i].params.top_k = kernels::head::pruned::k_max_top_k;
             sampling[i].has_bitmask = masked;
-            offset += count;
-            page += need;
         }
         const auto result = runtime.step_batch({
             .bucket_slots = slots,
@@ -88,11 +110,17 @@ void prepare_batch(ModelRuntime& runtime, WarmBatch batch) {
         if (std::ranges::any_of(result.slot_errors, [](auto e) { return e != SlotError::none; })) {
             throw std::runtime_error("invalid decode result during graph preparation");
         }
-    } catch (...) {
-        clear();
-        throw;
+    });
+}
+
+void prepare_decode(ModelRuntime& runtime, int slots, bool fast_head, bool record_taps) {
+    prepare_batch(runtime, {slots, slots});
+    prepare_batch(runtime, {slots, slots, WarmHead::masked});
+    if (fast_head) {
+        prepare_batch(runtime, {slots, slots, WarmHead::dense});
+        prepare_batch(runtime, {slots, slots, WarmHead::topk});
     }
-    clear();
+    if (record_taps) prepare_batch(runtime, {slots, slots, WarmHead::greedy, true});
 }
 
 void LogitModifier::begin(const PenaltyBuf& buf, const Sampling& sampling,

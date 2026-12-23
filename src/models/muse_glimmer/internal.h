@@ -83,8 +83,6 @@ enum class StepKind : uint8_t {
 enum StepFlags : uint16_t {
     k_step_paged_kv = 1u << 0,
     k_step_has_edit = 1u << 1,
-    k_step_has_modifiers = 1u << 2,
-    k_step_has_bitmask = 1u << 3,
     k_step_defer_swa = 1u << 4,
     k_step_tree_verify = 1u << 5,
     k_step_record_taps = 1u << 6,
