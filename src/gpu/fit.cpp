@@ -31,7 +31,7 @@ bool covers_sources(const Snapshot& snapshot, const Limit& scope, std::size_t di
     return true;
 }
 
-bool project(Limit& limit, const PhaseCost& cost, std::size_t protected_bytes, Fit& fit) {
+bool project(Limit& limit, const PhaseCost& cost, Fit& fit) {
     fit.resource = limit.resource;
     if (!limit.is_resolved) {
         fit.status = FitStatus::unresolved;
@@ -41,9 +41,6 @@ bool project(Limit& limit, const PhaseCost& cost, std::size_t protected_bytes, F
     auto& account = limit.account;
     if (cost.return_bytes > account.owned_bytes) return false;
     account.owned_bytes -= cost.return_bytes;
-    if (cost.phase == Phase::fill && cost.return_bytes && account.owned_bytes < protected_bytes) {
-        return false;
-    }
     account.returned_bytes = checked::add(account.returned_bytes, cost.return_bytes);
     const auto gap = account.check(cost.acquire_bytes, cost.acquire_bytes);
     if (cost.return_bytes && !cost.acquire_bytes) return true;
@@ -74,23 +71,34 @@ Fit plan_memory(const Snapshot& snapshot, std::span<const PhaseCost> costs) {
         if (it->is_unified_memory && it->resource.kind != ResourceKind::device) return fit;
     }
     try {
+        std::vector<std::size_t> fill_owned;
         for (const PhaseCost& cost : costs) {
             fit.phase = cost.phase;
             fit.step = cost.step;
             fit.resource = cost.resource;
             if (cost.phase > Phase::release || !valid(cost.resource)) return fit;
             const auto source = find(cost.resource);
-            if (source == next.limits.end() ||
-                (source->is_unified_memory && find({ResourceKind::ram}) == next.limits.end())) {
+            if (source == next.limits.end() || !source->is_resolved) {
                 fit.status = FitStatus::unresolved;
-                if (source != next.limits.end()) fit.resource = {ResourceKind::ram};
                 return fit;
             }
-            if (cost.return_bytes && !covers_sources(next, *source, cost.return_bytes)) return fit;
-            for (std::size_t i = 0; i < next.limits.size(); ++i) {
-                auto& limit = next.limits[i];
+            if (source->is_unified_memory && find({ResourceKind::ram}) == next.limits.end()) {
+                fit.status = FitStatus::unresolved;
+                fit.resource = {ResourceKind::ram};
+                return fit;
+            }
+            if (cost.phase == Phase::fill) {
+                if (fill_owned.empty()) fill_owned.resize(next.limits.size());
+                auto& extra = fill_owned[static_cast<std::size_t>(source - next.limits.begin())];
+                if (cost.return_bytes > extra) return fit;
+                extra = checked::add(extra - cost.return_bytes, cost.acquire_bytes);
+            } else {
+                fill_owned.clear();
+                if (cost.return_bytes && !covers_sources(next, *source, cost.return_bytes)) return fit;
+            }
+            for (auto& limit : next.limits) {
                 if (!admission::applies(*source, limit.resource)) continue;
-                if (!project(limit, cost, snapshot.limits[i].account.owned_bytes, fit)) return fit;
+                if (!project(limit, cost, fit)) return fit;
             }
         }
     } catch (const std::overflow_error&) {

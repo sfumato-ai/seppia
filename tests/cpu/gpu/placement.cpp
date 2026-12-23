@@ -115,6 +115,32 @@ void test_fill() {
     SEPPIA_TEST_EQ(fill.consider(choice).status, FitStatus::invalid);
 }
 
+void test_base_ownership() {
+    const Resource ram{ResourceKind::ram};
+    const Resource process{ResourceKind::process, k_device.id};
+    for (auto scope : {ram, process}) {
+        const Snapshot initial{{{k_device, Account{.free_bytes = 32}, true, scope == ram},
+                                {scope, Account{.free_bytes = 32}}}};
+        auto choice = prepare(1, 1, 0, 0);
+        choice.prepare = {{Phase::prepare, 1, scope, 16}};
+        choice.fill = {{Phase::fill, 2, k_device, 16}, {Phase::fill, 3, scope, 0, 16}};
+        Frontier frontier(initial);
+        SEPPIA_TEST_EQ(frontier.consider(choice).status, FitStatus::invalid);
+        SEPPIA_TEST_CHECK(!frontier.winner());
+        choice.fill.back().resource = k_device;
+        SEPPIA_TEST_CHECK(frontier.consider(choice));
+
+        const std::array merged{PhaseCost{Phase::prepare, 1, k_device, 16},
+                                PhaseCost{Phase::fill, 2, k_device, 0, 16},
+                                PhaseCost{Phase::fill, 3, k_device, 16}};
+        SEPPIA_TEST_EQ(plan_memory(initial, merged).status, FitStatus::invalid);
+        const auto base = plan_memory(initial, std::span(merged).first(1));
+        SEPPIA_TEST_CHECK(base);
+        SEPPIA_TEST_EQ(plan_memory(base.projection, std::span(merged).subspan(1)).status,
+                       FitStatus::invalid);
+    }
+}
+
 void test_pressure() {
     const Snapshot snapshot{{{k_device, Account{.free_bytes = 100, .floor_bytes = 10}}}};
     const auto failed = prepare(1, 1, 40, 30);
@@ -193,6 +219,7 @@ int main() {
         test_schedule();
         test_intervals();
         test_fill();
+        test_base_ownership();
         test_pressure();
         test_rank();
     });
