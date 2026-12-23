@@ -116,7 +116,7 @@ FamilyFixtureSpec fixture_for(ArchFamily id) {
                 .st_dense = "language_model.model.layers.0.self_attn.q_a_proj.weight",
                 .st_vision = "model.vision_tower.patch.weight",
                 .st_drafter = "language_model.mtp.0.proj.weight",
-                .st_expert = "pack.layers.0.experts.0.w1.weight",
+                .st_expert = "model.layers.0.mlp.experts.w13.weight",
                 .st_host_table = "language_model.model.layers.0.engram.table.weight",
                 .gguf_extra_dense = "blk.0.attn_q_a.weight",
                 .has_experts = true,
@@ -359,11 +359,28 @@ std::size_t gguf_experts(const FamilyFixtureSpec& spec) {
     return spec.has_experts ? 4u : 0u;
 }
 
+constexpr EncodedRow deepseek_expert_row(EncodedRow row) {
+    switch (row.storage) {
+        case Storage::f32:
+        case Storage::f16:
+        case Storage::i8:
+        case Storage::i16:
+        case Storage::i32:
+        case Storage::i64:
+        case Storage::fp8_e4m3:
+        case Storage::mxfp8_ggml:
+            return k_bf16;
+        default:
+            return row;
+    }
+}
+
 void write_family_gguf(const fs::path& path, const FamilyFixtureSpec& spec,
                        EncodedRow row, std::size_t rows_per_expert = 2) {
     test::GgufWriter w;
     const std::size_t experts = gguf_experts(spec);
-    const std::size_t n_tensors = 3u + (experts > 0 ? 1u : 0u) + (spec.has_host_table ? 1u : 0u);
+    const auto expert_tensors = spec.id == ArchFamily::deepseek ? 4u : (experts > 0 ? 1u : 0u);
+    const std::size_t n_tensors = 3u + expert_tensors + (spec.has_host_table ? 1u : 0u);
     std::size_t n_kv = 8u + (spec.has_host_table ? 1u : 0u);
     if (spec.id == ArchFamily::inkling2) n_kv += 6u;
     if (spec.id == ArchFamily::deepseek) n_kv += 5u;
@@ -427,7 +444,17 @@ void write_family_gguf(const fs::path& path, const FamilyFixtureSpec& spec,
     add("token_embd.weight", 32);
     add("output.weight", 24);
     add(spec.gguf_extra_dense, row.dense_rows());
-    if (experts > 0) {
+    if (spec.id == ArchFamily::deepseek) {
+        const auto ex = deepseek_expert_row(row);
+        for (const auto* prefix : {"blk.0.", "blk.1."}) {
+            w.add_tensor(std::string(prefix) + "ffn_gate_up_exps.weight",
+                         std::array<uint64_t, 3>{256, 1024, experts}, ex.ggml,
+                         std::vector<std::byte>(experts * 1024u * ex.bytes_per_256));
+            w.add_tensor(std::string(prefix) + "ffn_down_exps.weight",
+                         std::array<uint64_t, 3>{512, 256, experts}, ex.ggml,
+                         std::vector<std::byte>(experts * 512u * ex.bytes_per_256));
+        }
+    } else if (experts > 0) {
         w.add_tensor("blk.0.ffn_gate_exps.weight",
                      std::array<uint64_t, 3>{256, rows_per_expert, experts}, row.ggml,
                      std::vector<std::byte>(experts * rows_per_expert * row.bytes_per_256));
@@ -468,6 +495,20 @@ void check_weights(const FamilyFixtureSpec& spec, EncodedRow row,
     SEPPIA_TEST_EQ(fp.aux_mmap_bytes, spec.has_host_table ? 1024u : 0u);
     SEPPIA_TEST_EQ(fp.pruned_unembed_bytes, 0u);
     const std::size_t experts = gguf_experts(spec);
+    if (spec.id == ArchFamily::deepseek) {
+        const auto ex = deepseek_expert_row(row);
+        const auto factors = ex.storage == Storage::nvfp4_ggml ? 8u : 0u;
+        SEPPIA_TEST_EQ(fp.moe_layers.size(), 2u);
+        for (int l = 0; l < 2; ++l) {
+            const auto& layer = fp.moe_layers[l];
+            SEPPIA_TEST_EQ(layer.layer, l);
+            SEPPIA_TEST_EQ(layer.experts, 4);
+            SEPPIA_TEST_EQ(layer.expert_slab_bytes, 1536u * ex.bytes_per_256 + factors);
+            SEPPIA_TEST_CHECK(layer.resident_only);
+        }
+        SEPPIA_TEST_CHECK(!fp.supports_cpu_miss_compute);
+        return;
+    }
     SEPPIA_TEST_EQ(fp.moe_layers.size(), experts > 0 ? 1u : 0u);
     if (experts > 0) {
         const gpu::LayerExpertFootprint& layer = fp.moe_layers.front();
@@ -601,8 +642,10 @@ void check_resident(const gpu::ModelFootprint& fp, const gpu::DeviceSnapshot& de
     const std::size_t shared = plan.is_embed_host ? fp.embed_bytes : 0u;
     SEPPIA_TEST_EQ(alloc.static_weights_bytes,
                    fp.embed_bytes - shared + fp.lm_head_bytes + fp.static_dense_bytes);
-    const std::size_t expert_bytes = fp.moe_layers.empty() ? 0u :
-        static_cast<std::size_t>(fp.moe_layers[0].experts) * fp.moe_layers[0].expert_slab_bytes;
+    std::size_t expert_bytes = 0;
+    for (const auto& layer : fp.moe_layers) {
+        expert_bytes += static_cast<std::size_t>(layer.experts) * layer.expert_slab_bytes;
+    }
     SEPPIA_TEST_EQ(alloc.expert_vram_bytes, expert_bytes);
     const int pages = (req.ctx.tokens - 1) / kv_cost.tokens + 1;
     SEPPIA_TEST_EQ(plan.kv_reserved_pages, pages);
@@ -818,6 +861,19 @@ void test_moe_placement_edges() {
 
         --dev.cuda_free_bytes;
         const auto spill = gpu::plan_memory(cards, host, fp, req);
+        if (fam.id == ArchFamily::deepseek) {
+            SEPPIA_TEST_CHECK(!spill.is_feasible && !spill.reject_reason.empty());
+            req.spill_mode = SpillMode::gpu;
+            const auto narrow = gpu::plan_memory(cards, host, fp, req);
+            SEPPIA_TEST_CHECK(!narrow.is_feasible);
+            auto peer = test_fixtures::make_device(1, 24, 24064, 8, 9, 128, 1008);
+            peer.supports_p2p_to_primary = true;
+            req.peer_gpu_ids = {peer.device_id};
+            const auto remote = gpu::plan_memory(std::array{dev, peer}, host, fp, req);
+            SEPPIA_TEST_CHECK(!remote.is_feasible);
+            ++tested;
+            continue;
+        }
         require_feasible(spill);
         SEPPIA_TEST_CHECK(spill.has_spilled_experts);
         SEPPIA_TEST_EQ(spill.resolved_spill_mode, SpillMode::hybrid);
@@ -1015,7 +1071,15 @@ void test_all_families_safetensors_and_gguf_conservation() {
                 {spec.st_vision, weights::Storage::bf16, {12, 256}, vision_b},
                 {spec.st_drafter, weights::Storage::bf16, {10, 256}, drafter_b},
             };
-            if (spec.has_experts) {
+            std::vector<std::byte> up, down;
+            if (fam.id == ArchFamily::deepseek) {
+                up = make_bf16_bytes(4u * 256u * 256u);
+                down = make_bf16_bytes(4u * 256u * 128u);
+                for (const auto* prefix : {"model.layers.0.mlp.experts.", "model.layers.1.mlp.experts."}) {
+                    tensors.push_back({std::string(prefix) + "w13.weight", Storage::bf16, {4, 256, 256}, up});
+                    tensors.push_back({std::string(prefix) + "w2.weight", Storage::bf16, {4, 256, 128}, down});
+                }
+            } else if (spec.has_experts) {
                 tensors.push_back({spec.st_expert, weights::Storage::bf16, {16, 128}, expert_b});
             }
             if (spec.has_host_table) {
@@ -1048,7 +1112,9 @@ void test_all_families_safetensors_and_gguf_conservation() {
         for (const gpu::LayerExpertFootprint& le : fp_st.moe_layers) {
             exp_sum += static_cast<std::size_t>(le.experts) * le.expert_slab_bytes;
         }
-        if (spec.has_experts) {
+        if (fam.id == ArchFamily::deepseek) {
+            SEPPIA_TEST_EQ(exp_sum, 2u * 4u * 256u * (256u + 128u) * 2u);
+        } else if (spec.has_experts) {
             SEPPIA_TEST_EQ(exp_sum, expected_aligned(expert_b.size()));
         } else {
             SEPPIA_TEST_EQ(exp_sum, std::size_t{0});

@@ -8,6 +8,7 @@
 #include "models/common/dflash2_config.h"
 #include "models/common/footprint.h"
 #include "models/common/probe.h"
+#include "models/deepseek/expert_layout.h"
 #include "models/deepseek/prompt.h"
 
 #include <nlohmann/json.hpp>
@@ -545,14 +546,27 @@ gpu::ModelFootprint probe_deepseek_footprint(const FootprintProbeInput& in) {
     auto select = [](DenseTensor& tensor, const FootprintProbeInput&, const checkpoint::Bundle&) {
         return tensor.encoded();
     };
-    gpu::ModelFootprint fp = probe_standard_footprint(eff, k_deepseek_schema, nullptr, select);
+    checkpoint::Bundle bundle;
+    gpu::ModelFootprint fp = probe_standard_footprint(eff, k_deepseek_schema, &bundle, select);
+    const Schedule sched = Schedule::from_model_path(eff.model_path, cfg);
+    if (!fp.moe_layers.empty()) {
+        SEPPIA_CHECK(fp.moe_layers.size() == checked::narrow<std::size_t>(cfg.num_layers),
+                     "deepseek: missing expert layer");
+        for (int l = 0; l < cfg.num_layers; ++l) {
+            auto& layer = fp.moe_layers[static_cast<std::size_t>(l)];
+            SEPPIA_CHECK(layer.layer == l, "deepseek: unexpected expert layer");
+            const auto tm = resolve_layer_tensors(bundle, l, sched.is_kv_source(l),
+                                                  sched.is_index_source(l), sched.is_engram_layer(l));
+            layer = inspect_layer_experts(bundle, tm, cfg, l).layout;
+        }
+    }
+    fp.supports_cpu_miss_compute = false;
     fp.supports_nvme_experts = true;
     fp.kv_backing = gpu::KvBacking::linear;
     fp.supports_embed_host = false;
     if (cfg.max_position_embeddings > 0) {
         fp.max_position_embeddings = cfg.max_position_embeddings;
     }
-    const Schedule sched = Schedule::from_model_path(eff.model_path, cfg);
     const std::size_t bpt_fp8 = static_cast<std::size_t>(sched.kv_bytes_per_token(false));
     const std::size_t bpt_fp16 = static_cast<std::size_t>(sched.kv_bytes_per_token(true));
     const std::size_t ring_fp8 =

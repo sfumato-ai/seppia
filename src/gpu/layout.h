@@ -159,6 +159,7 @@ struct LayerExpertFootprint {
     std::array<std::size_t, 6> plane_strides{};
     int fetch_slots = 0;
     bool resident_only = false;
+    bool supports_peer_vram = true;
     TierBytes (*measure_tier)(const LayerExpertFootprint&, int, int,
                               std::size_t, std::size_t) = nullptr;
 };

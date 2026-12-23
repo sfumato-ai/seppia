@@ -1,15 +1,19 @@
 #include "core/os.h"
+#include "core/safetensors.h"
 #include "image/image.h"
 #include "kernels/common/format_predicates.h"
+#include "models/common/expert_tier_host.h"
 #include "models/common/registry.h"
 #include "models/common/weight_layout.h"
 #include "models/deepseek/arch.h"
+#include "models/deepseek/expert_layout.h"
 #include "models/deepseek/names.h"
 #include "models/deepseek/probe.h"
 #include "models/deepseek/prompt.h"
 #include "seppia/gpu.h"
 #include "seppia/kv.h"
 #include "gguf_writer.h"
+#include "pack_v3_writer.h"
 #include "test_support.h"
 #include "text/chat.h"
 #include "text/grammar.h"
@@ -49,6 +53,144 @@ void write_file(const fs::path& p, const std::string& content) {
     SEPPIA_TEST_CHECK(f.good());
     f.write(content.data(), static_cast<std::streamsize>(content.size()));
     f.close();
+}
+
+void test_expert_tier_geometry() {
+    gpu::LayerExpertFootprint layer{.experts = 384,
+                                    .expert_slab_bytes = 6912000,
+                                    .plane_strides = {4608000, 0, 0, 2304000},
+                                    .fetch_slots = 48,
+                                    .measure_tier = models::measure_expert_tier};
+    const auto floor = layer.measure_tier(layer, 0, 0, 2097152, 4096);
+    constexpr std::size_t k_table = 384 * 4 + 6 * 256;
+    SEPPIA_TEST_EQ(floor.device_bytes, (106u + 53u) * 2097152u + k_table);
+    SEPPIA_TEST_EQ(floor.pinned_bytes, 0u);
+    SEPPIA_TEST_EQ(floor.shared_stage_bytes, 4608000u);
+    const auto partial = layer.measure_tier(layer, 2, 1, 0, 4096);
+    SEPPIA_TEST_EQ(partial.device_bytes, 50u * 6912000u + k_table);
+    SEPPIA_TEST_EQ(partial.pinned_bytes, (1125u + 563u) * 4096u);
+    SEPPIA_TEST_THROWS(layer.measure_tier(layer, 336, 0, 0, 4096), std::invalid_argument);
+    SEPPIA_TEST_THROWS(layer.measure_tier(layer, 0, 385, 0, 4096), std::invalid_argument);
+    SEPPIA_TEST_THROWS(layer.measure_tier(layer, 0, 1, 0, 0), std::invalid_argument);
+    SEPPIA_TEST_THROWS(layer.measure_tier(layer, 0, 0, 1025, 4096), std::invalid_argument);
+    --layer.plane_strides[0];
+    SEPPIA_TEST_THROWS(layer.measure_tier(layer, 0, 0, 0, 4096), std::invalid_argument);
+    layer.plane_strides[0] = SIZE_MAX;
+    SEPPIA_TEST_THROWS(layer.measure_tier(layer, 0, 0, 0, 4096), std::overflow_error);
+}
+
+void test_expert_binding() {
+    gpu::LayerExpertFootprint layer{.layer = 0, .experts = 384, .fetch_slots = 48};
+    gpu::MemoryPlan plan{};
+    SEPPIA_TEST_EQ(expert_binding(plan, layer, 1).primary_vram_slots, 384);
+    plan.is_feasible = true;
+    SEPPIA_TEST_THROWS(expert_binding(plan, layer, 1), std::runtime_error);
+    auto& lp = plan.expert_layers.emplace_back();
+    lp.fetch_scratch_slots = 48;
+    lp.nvme_slots = 384;
+    SEPPIA_TEST_EQ(expert_binding(plan, layer, 1).primary_vram_slots, 0);
+    lp.primary_vram_slots = 2;
+    lp.ram_slots = 106;
+    lp.nvme_slots = 278;
+    const auto selected = expert_binding(plan, layer, 1);
+    SEPPIA_TEST_EQ(selected.primary_vram_slots, 2);
+    SEPPIA_TEST_EQ(selected.ram_slots, 106);
+    SEPPIA_TEST_EQ(selected.nvme_slots, 278);
+    --lp.fetch_scratch_slots;
+    SEPPIA_TEST_THROWS(expert_binding(plan, layer, 1), std::runtime_error);
+    ++lp.fetch_scratch_slots;
+    --lp.ram_slots;
+    SEPPIA_TEST_THROWS(expert_binding(plan, layer, 1), std::runtime_error);
+    ++lp.ram_slots;
+    layer.resident_only = true;
+    SEPPIA_TEST_THROWS(expert_binding(plan, layer, 1), std::runtime_error);
+    lp = {.primary_vram_slots = 384};
+    SEPPIA_TEST_EQ(expert_binding(plan, layer, 1).fetch_scratch_slots, 0);
+    lp.peer_device_id = 1;
+    SEPPIA_TEST_THROWS(expert_binding(plan, layer, 1), std::runtime_error);
+    lp = {.layer = 1, .primary_vram_slots = 384};
+    SEPPIA_TEST_THROWS(expert_binding(plan, layer, 1), std::runtime_error);
+}
+
+void test_checkpoint_expert_planes() {
+    test::TempDir tmp("seppia_ds_tier");
+    models::FootprintProbeInput in{};
+    in.config = default_config();
+    in.config.num_layers = 1;
+    in.config.hidden = 512;
+    in.config.inter_size = 256;
+    in.config.experts = 64;
+    in.config.top_k = 6;
+    auto probe = [&](const fs::path& path) {
+        in.model_path = path;
+        const auto fp = family().probe_footprint(in);
+        SEPPIA_TEST_EQ(fp.moe_layers.size(), 1u);
+        SEPPIA_TEST_CHECK(!fp.supports_cpu_miss_compute);
+        return fp.moe_layers.front();
+    };
+    const auto gguf = [&](bool transposed, bool mismatch) {
+        test::GgufWriter w;
+        w.header(3, 1);
+        w.kv_str("general.architecture", "deepseek41");
+        constexpr std::array<uint64_t, 3> k_up{512, 256, 64};
+        constexpr std::array<uint64_t, 3> k_down{256, 512, 64};
+        w.add_tensor("blk.0.ffn_gate_exps.weight", k_up, 19, std::vector<std::byte>(32768 * 50));
+        w.add_tensor("blk.0.ffn_up_exps.weight", k_up, mismatch ? 16 : 19,
+                     std::vector<std::byte>(32768 * (mismatch ? 66 : 50)));
+        w.add_tensor("blk.0.ffn_down_exps.weight", transposed ? k_up : k_down, 16,
+                     std::vector<std::byte>(32768 * 66));
+        w.emit_tensors();
+        return w;
+    };
+    const auto path = tmp.child("tier.gguf");
+    const auto pack = tmp.child("tier.seppia");
+    auto valid = gguf(false, false);
+    valid.write_to(path);
+    const std::vector<test::PackSectionSpec> sections{{"gguf", std::move(valid.buf)}};
+    (void)test::write_pack_v3_fixture(pack, sections);
+    for (const auto& source : {path, pack}) {
+        const auto layer = probe(source);
+        SEPPIA_TEST_EQ(layer.fetch_slots, 48);
+        SEPPIA_TEST_EQ(layer.plane_strides[0], 1024u * 50u);
+        SEPPIA_TEST_EQ(layer.plane_strides[3], 512u * 66u);
+        SEPPIA_TEST_EQ(layer.expert_slab_bytes, 1024u * 50u + 512u * 66u);
+        SEPPIA_TEST_CHECK(!layer.resident_only && layer.measure_tier != nullptr);
+    }
+    gguf(true, false).write_to(path);
+    SEPPIA_TEST_THROWS(probe(path), std::runtime_error);
+    gguf(false, true).write_to(path);
+    SEPPIA_TEST_THROWS(probe(path), std::runtime_error);
+
+    in.config.hidden = 128;
+    in.config.inter_size = 64;
+    const auto hf = tmp.child("tier.safetensors");
+    const std::vector<std::byte> up(64 * 128 * 128 * 2), down(64 * 128 * 64 * 2);
+    using S = weights::Storage;
+    std::array<safetensors::WriteTensor, 2> tensors{{
+        {"model.layers.0.mlp.experts.w13.weight", S::bf16, {64, 128, 128}, up},
+        {"model.layers.0.mlp.experts.w2.weight", S::bf16, {64, 128, 64}, down},
+    }};
+    safetensors::write_file(hf, tensors);
+    const auto bf16 = probe(hf);
+    SEPPIA_TEST_EQ(bf16.plane_strides[0], 32768u);
+    SEPPIA_TEST_EQ(bf16.plane_strides[3], 16384u);
+    tensors[1].shape = {64, 64, 128};
+    safetensors::write_file(hf, tensors);
+    SEPPIA_TEST_THROWS(probe(hf), std::runtime_error);
+    safetensors::write_file(hf, std::span{tensors}.first(1));
+    SEPPIA_TEST_THROWS(probe(hf), std::runtime_error);
+    const std::vector<std::byte> codes(64 * 128 * 64), scales(64 * 128 * 4);
+    const std::array<safetensors::WriteTensor, 3> mixed{{
+        {"model.layers.0.mlp.experts.w13.weight", S::u8, {64, 128, 64}, codes},
+        {"model.layers.0.mlp.experts.w13.weight_scale", S::u8, {64, 128, 4}, scales},
+        {"model.layers.0.mlp.experts.w2.weight", S::bf16, {64, 128, 64}, down},
+    }};
+    safetensors::write_file(hf, mixed);
+    const auto repack = probe(hf);
+    SEPPIA_TEST_CHECK(repack.resident_only);
+    SEPPIA_TEST_EQ(repack.fetch_slots, 0);
+    SEPPIA_TEST_EQ(repack.plane_strides[0], 128u * 4u * 17u);
+    SEPPIA_TEST_EQ(repack.expert_slab_bytes, 128u * 4u * 17u + 16384u);
 }
 
 void test_arch_detection_and_kv_math() {
@@ -500,6 +642,9 @@ void test_gguf_nvfp4_scale_slot_routing() {
 }  // namespace
 
 int main() {
+    test_expert_tier_geometry();
+    test_expert_binding();
+    test_checkpoint_expert_planes();
     test_arch_detection_and_kv_math();
     test_unhappy_configs();
     test_vision_grid_spec();

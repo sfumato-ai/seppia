@@ -390,6 +390,29 @@ Placement place(const Snapshot& snapshot, std::span<const DeviceSnapshot> device
     p.slots.resize(devices.size());
     auto available = std::min(request.moe_host_bytes.value_or(std::numeric_limits<std::size_t>::max()),
                               account(snapshot, pin).free_bytes);
+    if (backing != ExpertBacking::none && backing != ExpertBacking::file_mmap && path.uses_tier) {
+        std::size_t all_ram_need = 0;
+        std::size_t nvme_stage = 0;
+        for (std::size_t idx = 0; idx < fp.moe_layers.size(); ++idx) {
+            const auto& layer = fp.moe_layers[idx];
+            if (layer.resident_only || layer.experts == 1 || idx < promote || !layer.measure_tier) {
+                continue;
+            }
+            const auto full_ram =
+                layer.measure_tier(layer, 0, layer.experts, path.unit, host.page_bytes).pinned_bytes;
+            all_ram_need = add(all_ram_need, full_ram);
+            const auto stage_tier = layer.measure_tier(layer, 0, 0, path.unit, host.page_bytes);
+            nvme_stage = std::max(nvme_stage, stage_tier.shared_pinned_stage_bytes);
+        }
+        if (all_ram_need > available) {
+            if (nvme_stage > available) {
+                path.valid = false;
+                return path;
+            }
+            p.pinned_stage = nvme_stage;
+            available -= nvme_stage;
+        }
+    }
     std::size_t i = 0;
     for (const auto& layer : fp.moe_layers) {
         const auto all = mul(layer.experts, layer.expert_slab_bytes);
@@ -406,7 +429,7 @@ Placement place(const Snapshot& snapshot, std::span<const DeviceSnapshot> device
             p.slots[card] = checked::narrow<int>(add(p.slots[card], layer.experts));
             p.capacity.resident_experts = add(p.capacity.resident_experts, layer.experts);
         };
-        if (peers) {
+        if (peers && layer.supports_peer_vram && !layer.measure_tier) {
             for (std::size_t card = 1; card < devices.size(); ++card) {
                 const auto& d = devices[card];
                 if (!d.supports_p2p_to_primary ||

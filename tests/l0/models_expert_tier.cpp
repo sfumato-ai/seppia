@@ -313,6 +313,11 @@ void run_coalesced_split_nvme_and_lru(GpuContext& ctx, bool fast) {
     descs[0].planes[0].nvme_offset_hi_bytes = 4096u;
 
     ExpertTier tier;
+    const auto pinned_before = cuda::PinnedHost::total_pinned_bytes();
+    SEPPIA_TEST_THROWS(tier.init(0, descs, 4 * full_stride - 1, 0x3333ULL, ctx.stream.get()),
+                       admission::Exhausted);
+    tier.release();
+    SEPPIA_TEST_EQ(cuda::PinnedHost::total_pinned_bytes(), pinned_before);
     tier.init(0, descs, std::size_t{4} * full_stride, 0x3333ULL, ctx.stream.get());
     SEPPIA_TEST_CHECK(!tier.supports_in_graph_fill());
 

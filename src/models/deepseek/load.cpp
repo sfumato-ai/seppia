@@ -6,7 +6,6 @@
 #include "core/log.h"
 #include "core/math.h"
 #include "core/memory.h"
-#include "core/os.h"
 #include "core/perf.h"
 #include "core/uploader.h"
 #include "kernels/blas/blas.h"
@@ -17,8 +16,7 @@
 #include "models/common/nvfp4_reorder.h"
 #include "models/common/stage.h"
 #include "models/common/weight_layout.h"
-#include "models/deepseek/names.h"
-#include "seppia/vram.h"
+#include "models/deepseek/expert_layout.h"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -42,7 +40,6 @@ namespace {
 
 constexpr double k_gib_bytes = 1073741824.0;
 constexpr double k_mib_bytes = 1048576.0;
-constexpr std::size_t k_vram_runtime_reserve_bytes = std::size_t{2048} << 20;
 
 void* alloc_and_upload(LoadedWeights& out, const void* src, std::size_t bytes, Stream stream) {
     if (bytes == 0) return nullptr;
@@ -133,24 +130,6 @@ weights::DenseFormat resolve_dense_format(weights::Storage s, bool has_scale, bo
             return has_factor ? weights::DenseFormat::nvfp4 : weights::DenseFormat::fp8;
         default:
             throw std::runtime_error("deepseek::load: unsupported dense tensor storage");
-    }
-}
-
-weights::ExpertFormat resolve_expert_format(weights::Storage s, bool has_factor) {
-    if (const auto mapped = model::storage_to_expert(s); mapped.has_value()) {
-        return *mapped;
-    }
-    switch (s) {
-        case weights::Storage::nvfp4_ggml:
-            return weights::ExpertFormat::nvfp4;
-        case weights::Storage::u8:
-            return has_factor ? weights::ExpertFormat::nvfp4 : weights::ExpertFormat::mxfp4;
-        case weights::Storage::fp8_e4m3:
-            return weights::ExpertFormat::fp8;
-        case weights::Storage::fp8_e8m0:
-            return weights::ExpertFormat::mxfp8_block32;
-        default:
-            throw std::runtime_error("deepseek::load: unsupported expert tensor storage");
     }
 }
 
@@ -473,100 +452,16 @@ std::vector<std::string> load_vocab_pieces(const checkpoint::Bundle& bundle) {
     }
 }
 
-struct LayerExpertMeta {
-    bool present = false;
-    bool split_gate_up = false;
-    const checkpoint::TensorInfo* w13_ti = nullptr;
-    const checkpoint::TensorInfo* w1_ti = nullptr;
-    const checkpoint::TensorInfo* w3_ti = nullptr;
-    const checkpoint::TensorInfo* w2_ti = nullptr;
-    const checkpoint::TensorInfo* w13_scale_ti = nullptr;
-    const checkpoint::TensorInfo* w13_factor_ti = nullptr;
-    const checkpoint::TensorInfo* w2_scale_ti = nullptr;
-    const checkpoint::TensorInfo* w2_factor_ti = nullptr;
-    weights::ExpertFormat w13_fmt = weights::ExpertFormat::bf16;
-    weights::ExpertFormat w2_fmt = weights::ExpertFormat::bf16;
-    std::size_t w13_stride_bytes = 0;
-    std::size_t w2_stride_bytes = 0;
-    std::size_t total_layer_bytes = 0;
-    bool needs_hf_mxfp4_repack = false;
-    bool needs_gguf_nvfp4_reorder = false;
-};
-
-LayerExpertMeta inspect_layer_experts(const checkpoint::Bundle& b, const LayerTensorMap& tm,
-                                      int experts) {
-    LayerExpertMeta meta{};
-    meta.w2_ti = tm.experts_w2_packed.empty() ? nullptr : b.find(tm.experts_w2_packed);
-    if (meta.w2_ti == nullptr) return meta;
-    meta.w2_scale_ti = tm.experts_w2_scale.empty() ? nullptr : b.find(tm.experts_w2_scale);
-    meta.w2_factor_ti = tm.experts_w2_factor.empty() ? nullptr : b.find(tm.experts_w2_factor);
-
-    if (!tm.experts_w13_packed.empty()) {
-        meta.w13_ti = b.find(tm.experts_w13_packed);
-        if (meta.w13_ti == nullptr) return meta;
-        meta.w13_scale_ti = tm.experts_w13_scale.empty() ? nullptr : b.find(tm.experts_w13_scale);
-        meta.w13_factor_ti = tm.experts_w13_factor.empty() ? nullptr : b.find(tm.experts_w13_factor);
-        meta.present = true;
-        meta.split_gate_up = false;
-        meta.needs_hf_mxfp4_repack =
-            (meta.w13_ti->storage == weights::Storage::u8 && meta.w13_scale_ti != nullptr &&
-             meta.w13_factor_ti == nullptr) ||
-            (meta.w2_ti->storage == weights::Storage::u8 && meta.w2_scale_ti != nullptr &&
-             meta.w2_factor_ti == nullptr);
-        meta.needs_gguf_nvfp4_reorder =
-            meta.w13_ti->storage == weights::Storage::nvfp4_ggml ||
-            meta.w2_ti->storage == weights::Storage::nvfp4_ggml;
-        meta.w13_fmt = resolve_expert_format(meta.w13_ti->storage, meta.w13_factor_ti != nullptr);
-        meta.w2_fmt = resolve_expert_format(meta.w2_ti->storage, meta.w2_factor_ti != nullptr);
-        meta.w13_stride_bytes = meta.w13_ti->bytes / static_cast<std::size_t>(experts);
-        meta.w2_stride_bytes = meta.w2_ti->bytes / static_cast<std::size_t>(experts);
-        meta.total_layer_bytes = meta.w13_ti->bytes + meta.w2_ti->bytes;
-        if (meta.w13_scale_ti != nullptr) meta.total_layer_bytes += meta.w13_scale_ti->bytes;
-        if (meta.w2_scale_ti != nullptr) meta.total_layer_bytes += meta.w2_scale_ti->bytes;
-        return meta;
-    }
-
-    if (!tm.experts_w1_packed.empty() && !tm.experts_w3_packed.empty()) {
-        meta.w1_ti = b.find(tm.experts_w1_packed);
-        meta.w3_ti = b.find(tm.experts_w3_packed);
-        if (meta.w1_ti == nullptr || meta.w3_ti == nullptr) return meta;
-        SEPPIA_CHECK(meta.w1_ti->storage == meta.w3_ti->storage &&
-                         meta.w1_ti->bytes == meta.w3_ti->bytes,
-                     "deepseek::load: mismatched split gate/up expert storage or size");
-        meta.present = true;
-        meta.split_gate_up = true;
-        meta.needs_gguf_nvfp4_reorder =
-            meta.w1_ti->storage == weights::Storage::nvfp4_ggml ||
-            meta.w2_ti->storage == weights::Storage::nvfp4_ggml;
-        meta.w13_fmt = resolve_expert_format(meta.w1_ti->storage, false);
-        meta.w2_fmt = resolve_expert_format(meta.w2_ti->storage, meta.w2_factor_ti != nullptr);
-        const std::size_t half = meta.w1_ti->bytes / static_cast<std::size_t>(experts);
-        meta.w13_stride_bytes = half * 2u;
-        meta.w2_stride_bytes = meta.w2_ti->bytes / static_cast<std::size_t>(experts);
-        meta.total_layer_bytes = meta.w1_ti->bytes + meta.w3_ti->bytes + meta.w2_ti->bytes;
-    }
-    return meta;
-}
-
 weights::Expert load_experts_resident(LoadedWeights& out, const checkpoint::Bundle& b,
                                       const LayerExpertMeta& meta, int experts, int hidden,
                                       int inter, Stream stream, Nvfp4Stage& nv_stage) {
     weights::Expert ex{};
     ex.gate_up = weights::GateUpLayout::split;
-    if (!meta.present) {
-        ex.w13_format = weights::ExpertFormat::bf16;
-        ex.w2_format = weights::ExpertFormat::bf16;
-        ex.w13 = alloc_zeroed(
-            out, static_cast<std::size_t>(experts) * (2 * inter) * hidden * sizeof(uint16_t),
-            stream);
-        ex.w2 = alloc_zeroed(
-            out, static_cast<std::size_t>(experts) * hidden * inter * sizeof(uint16_t), stream);
-        return ex;
-    }
-
+    ex.w13_format = meta.w13_fmt;
+    ex.w2_format = meta.w2_fmt;
     auto upload_single = [&](const checkpoint::TensorInfo* ti, const checkpoint::TensorInfo* sti,
                              const checkpoint::TensorInfo* fti, int rows_per_e, int cols,
-                             bool is_gate_up, weights::ExpertFormat& fmt, const void*& wptr,
+                             bool is_gate_up, const void*& wptr,
                              const void*& sptr, const float*& fptr) {
         if (ti->storage == weights::Storage::nvfp4_ggml) {
             const auto raw = b.read_bytes(ti->name);
@@ -590,7 +485,6 @@ weights::Expert load_experts_resident(LoadedWeights& out, const checkpoint::Bund
                 model::read_gguf_nvfp4_expert_scales(b, ti->name, experts);
             fptr = static_cast<const float*>(
                 alloc_and_upload(out, factors.data(), factors.size() * sizeof(float), stream));
-            fmt = weights::ExpertFormat::nvfp4;
             return;
         }
         const auto raw = b.read_bytes(ti->name);
@@ -605,11 +499,9 @@ weights::Expert load_experts_resident(LoadedWeights& out, const checkpoint::Bund
                 std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(sraw.data()),
                                          sraw.size()),
                 ggml, total_rows, cols);
-            fmt = weights::ExpertFormat::mxfp4;
             wptr = alloc_and_upload(out, ggml.data(), ggml.size(), stream);
             return;
         }
-        fmt = resolve_expert_format(ti->storage, fti != nullptr);
         wptr = alloc_and_upload(out, raw.data(), raw.size(), stream);
         if (sti != nullptr) {
             const auto sraw = b.read_bytes(sti->name);
@@ -622,7 +514,7 @@ weights::Expert load_experts_resident(LoadedWeights& out, const checkpoint::Bund
         }
     };
 
-    if (meta.split_gate_up) {
+    if (meta.w1_ti) {
         if (meta.w1_ti->storage == weights::Storage::nvfp4_ggml) {
             const model::GgufNvfp4SeparateGateUpOut res =
                 model::upload_gguf_nvfp4_separate_gate_up_experts(
@@ -639,42 +531,33 @@ weights::Expert load_experts_resident(LoadedWeights& out, const checkpoint::Bund
             ex.w13_scale = res.w13_scale;
             ex.w13_factor = static_cast<const float*>(alloc_and_upload(
                 out, res.factors.data(), res.factors.size() * sizeof(float), stream));
-            ex.w13_format = weights::ExpertFormat::nvfp4;
             ex.gate_up = weights::GateUpLayout::interleaved;
         } else {
-            const std::size_t half = meta.w13_stride_bytes / 2u;
-            const std::size_t total_w13 = meta.w13_stride_bytes * static_cast<std::size_t>(experts);
+            const std::size_t half = meta.layout.plane_strides[0] / 2u;
+            const std::size_t total_w13 = meta.layout.plane_strides[0] * static_cast<std::size_t>(experts);
             cuda::DeviceBuffer w13_buf(total_w13);
             const auto g_raw = b.read_bytes(meta.w1_ti->name);
             const auto u_raw = b.read_bytes(meta.w3_ti->name);
             std::vector<std::byte> merged(total_w13);
             for (int e = 0; e < experts; ++e) {
                 const std::size_t src_off = static_cast<std::size_t>(e) * half;
-                const std::size_t dst_off = static_cast<std::size_t>(e) * meta.w13_stride_bytes;
+                const std::size_t dst_off = static_cast<std::size_t>(e) * meta.layout.plane_strides[0];
                 std::memcpy(merged.data() + dst_off, g_raw.data() + src_off, half);
                 std::memcpy(merged.data() + dst_off + half, u_raw.data() + src_off, half);
             }
             CUDA_CHECK(cudaMemcpyAsync(w13_buf.data(), merged.data(), total_w13,
                                        cudaMemcpyHostToDevice, stream));
             ex.w13 = w13_buf.data();
-            ex.w13_format = meta.w13_fmt;
             out.gpu_bufs.push_back(std::move(w13_buf));
         }
     } else {
         upload_single(meta.w13_ti, meta.w13_scale_ti, meta.w13_factor_ti, 2 * inter, hidden, true,
-                      ex.w13_format, ex.w13, ex.w13_scale, ex.w13_factor);
+                      ex.w13, ex.w13_scale, ex.w13_factor);
     }
 
     upload_single(meta.w2_ti, meta.w2_scale_ti, meta.w2_factor_ti, hidden, inter, false,
-                  ex.w2_format, ex.w2, ex.w2_scale, ex.w2_factor);
+                  ex.w2, ex.w2_scale, ex.w2_factor);
     return ex;
-}
-
-const gpu::LayerExpertPlan* find_layer_plan(const gpu::MemoryPlan& plan, int layer) noexcept {
-    for (const gpu::LayerExpertPlan& lp : plan.expert_layers) {
-        if (lp.layer == layer) return &lp;
-    }
-    return nullptr;
 }
 
 }  // namespace
@@ -940,7 +823,6 @@ std::unique_ptr<LoadedWeights> load_weights(const RuntimeConfig& cfg, const Sche
     out->layers.resize(static_cast<std::size_t>(n_layers));
 
     std::vector<LayerExpertMeta> expert_metas(static_cast<std::size_t>(n_layers));
-    std::size_t total_expert_bytes = 0;
     std::size_t fp8_narrow_saved_bytes = 0;
 
     int engram_ord = 0;
@@ -1069,8 +951,7 @@ std::unique_ptr<LoadedWeights> load_weights(const RuntimeConfig& cfg, const Sche
         }
 
         expert_metas[static_cast<std::size_t>(l)] =
-            inspect_layer_experts(bundle, tm, out->cfg.experts);
-        total_expert_bytes += expert_metas[static_cast<std::size_t>(l)].total_layer_bytes;
+            inspect_layer_experts(bundle, tm, out->cfg, l);
 
         if (is_eng && !tm.engram_table_shards.empty()) {
             EngramHashConfig hcfg{};
@@ -1129,181 +1010,91 @@ std::unique_ptr<LoadedWeights> load_weights(const RuntimeConfig& cfg, const Sche
     nv_stage.drain();
     cuda::sync_setup(stream);
 
-    std::size_t free_vram = 0;
-    std::size_t total_vram = 0;
-    CUDA_CHECK(cudaMemGetInfo(&free_vram, &total_vram));
-    const std::size_t plan_floor =
-        cfg.vram_floor_bytes > 0
-            ? cfg.vram_floor_bytes
-            : (!cfg.memory_plan.cards.empty() ? cfg.memory_plan.cards[0].vram_floor_bytes
-                                              : std::size_t{0});
-    const std::size_t plan_runtime =
-        !cfg.memory_plan.cards.empty()
-            ? vram::sat_add(cfg.memory_plan.cards[0].kv_initial_mapped_bytes,
-                            cfg.memory_plan.cards[0].scratch_and_graph_bytes)
-            : std::size_t{0};
-    const std::size_t tier_overhead =
-        static_cast<std::size_t>(std::max(1, n_layers)) * (std::size_t{8} << 20) +
-        (std::size_t{256} << 20);
-    const std::size_t vram_reserve =
-        (plan_floor > 0 || plan_runtime > 0)
-            ? vram::sat_add(vram::sat_add(plan_floor, tier_overhead),
-                            std::max(plan_runtime, k_vram_runtime_reserve_bytes / 2u))
-            : std::min(free_vram / 4u, k_vram_runtime_reserve_bytes);
-    const bool plan_requests_offload = [&]() {
-        for (const auto& lp : cfg.memory_plan.expert_layers) {
-            if (lp.ram_slots > 0 || lp.nvme_slots > 0) return true;
+    std::vector<ExpertLayerDesc> tier_descs;
+    tier_descs.reserve(expert_metas.size());
+    for (const auto& em : expert_metas) {
+        const auto lp = expert_binding(cfg.memory_plan, em.layout, expert_metas.size());
+        LayerWeights& lw = out->layers[static_cast<std::size_t>(lp.layer)];
+        if (lp.primary_vram_slots == em.layout.experts) {
+            lw.experts = load_experts_resident(*out, bundle, em, out->cfg.experts, d,
+                                               out->cfg.inter_size, stream, nv_stage);
+            continue;
         }
-        return false;
-    }();
-    const bool need_offload =
-        total_expert_bytes > 0 &&
-        (plan_requests_offload || total_expert_bytes + vram_reserve > free_vram);
+        ExpertLayerDesc desc{};
+        desc.layer = lp.layer;
+        desc.experts = em.layout.experts;
+        desc.fetch_scratch_slots = lp.fetch_scratch_slots;
+        desc.lru_slots = lp.primary_vram_slots;
+        desc.ram_slots = lp.ram_slots;
+        desc.nvme_slots = lp.nvme_slots;
+        desc.plane_count = 2;
 
-    if (!need_offload) {
-        for (int l = 0; l < n_layers; ++l) {
-            out->layers[static_cast<std::size_t>(l)].experts = load_experts_resident(
-                *out, bundle, expert_metas[static_cast<std::size_t>(l)], out->cfg.experts, d,
-                out->cfg.inter_size, stream, nv_stage);
+        desc.planes[0].stride_bytes = em.layout.plane_strides[0];
+        if (em.w1_ti) {
+            desc.planes[0].nvme_file = em.w1_ti->mapped;
+            desc.planes[0].nvme_offset_bytes = static_cast<std::size_t>(em.w1_ti->file_offset);
+            desc.planes[0].nvme_file_hi = em.w3_ti->mapped;
+            desc.planes[0].nvme_offset_hi_bytes =
+                static_cast<std::size_t>(em.w3_ti->file_offset);
+        } else {
+            desc.planes[0].nvme_file = em.w13_ti->mapped;
+            desc.planes[0].nvme_offset_bytes = static_cast<std::size_t>(em.w13_ti->file_offset);
         }
-    } else {
-        const std::size_t avail_vram_for_experts = vram::sat_sub(free_vram, vram_reserve);
-        const os::HostMemInfo hmem = os::host_mem_info();
-        const std::size_t safe_host_pin_bytes = vram::probe_host_budget(
-            hmem, cuda::PinnedHost::total_pinned_bytes(), os::host_pin_limit_bytes(),
-            os::host_pin_headroom_bytes(), os::has_host_pin_limit_override(), os::k_is_windows,
-            false);
-        const std::size_t ram_budget_bytes =
-            (cfg.memory_plan.is_feasible && cfg.memory_plan.expert_ram_bytes > 0)
-                ? std::min(cfg.memory_plan.expert_ram_bytes, safe_host_pin_bytes)
-                : (cfg.memory_plan.is_feasible && !cfg.memory_plan.expert_layers.empty()
-                       ? std::size_t{0}
-                       : safe_host_pin_bytes);
+        desc.planes[1].stride_bytes = em.layout.plane_strides[3];
+        desc.planes[1].nvme_file = em.w2_ti->mapped;
+        desc.planes[1].nvme_offset_bytes = static_cast<std::size_t>(em.w2_ti->file_offset);
 
-        std::size_t per_slot_all_layers = 0;
-        for (int l = 0; l < n_layers; ++l) {
-            const auto& em = expert_metas[static_cast<std::size_t>(l)];
-            if (em.present) per_slot_all_layers += em.w13_stride_bytes + em.w2_stride_bytes;
-        }
+        SEPPIA_CHECK(desc.planes[0].nvme_file && desc.planes[1].nvme_file &&
+                         (!em.w1_ti || desc.planes[0].nvme_file_hi),
+                     "deepseek: missing mapped expert planes");
+        lw.expert_tier_index = checked::narrow<int>(tier_descs.size());
+        lw.experts_offloaded = true;
+        tier_descs.push_back(desc);
+    }
 
-        const int min_fetch_slots = std::min(out->cfg.experts, std::max(out->cfg.top_k * 2, 12));
-        const int auto_total_vram_slots =
-            per_slot_all_layers > 0
-                ? std::clamp(static_cast<int>(avail_vram_for_experts / per_slot_all_layers),
-                             min_fetch_slots, out->cfg.experts)
-                : min_fetch_slots;
-        const int auto_ram_slots =
-            per_slot_all_layers > 0
-                ? std::clamp(static_cast<int>(ram_budget_bytes / per_slot_all_layers), 0,
-                             out->cfg.experts)
-                : 0;
+    if (!tier_descs.empty()) {
+        int active_dev = 0;
+        CUDA_CHECK(cudaGetDevice(&active_dev));
+        out->expert_tier = std::make_unique<ExpertTier>();
+        out->expert_tier->init(active_dev, tier_descs, cfg.memory_plan.expert_ram_bytes,
+                               0xD541ULL, stream);
+        out->has_offloaded_experts = true;
+        out->supports_in_graph_experts = out->expert_tier->supports_in_graph_fill();
 
-        std::vector<ExpertLayerDesc> tier_descs;
-        tier_descs.reserve(static_cast<std::size_t>(n_layers));
-        std::vector<int> tier_layer_map;
-        tier_layer_map.reserve(static_cast<std::size_t>(n_layers));
-
-        for (int l = 0; l < n_layers; ++l) {
-            const LayerExpertMeta& em = expert_metas[static_cast<std::size_t>(l)];
+        std::vector<int32_t> init_ids(static_cast<std::size_t>(out->cfg.experts));
+        std::iota(init_ids.begin(), init_ids.end(), 0);
+        for (std::size_t ti = 0; ti < tier_descs.size(); ++ti) {
+            const int l = tier_descs[ti].layer;
             LayerWeights& lw = out->layers[static_cast<std::size_t>(l)];
-            if (!em.present || em.needs_hf_mxfp4_repack || em.needs_gguf_nvfp4_reorder ||
-                em.w13_scale_ti != nullptr || em.w2_scale_ti != nullptr) {
-                lw.experts = load_experts_resident(*out, bundle, em, out->cfg.experts, d,
-                                                   out->cfg.inter_size, stream, nv_stage);
-                continue;
+            const LayerExpertMeta& em = expert_metas[static_cast<std::size_t>(l)];
+            lw.experts.gate_up = weights::GateUpLayout::split;
+            lw.experts.w13_format = em.w13_fmt;
+            lw.experts.w2_format = em.w2_fmt;
+            lw.experts.w13 = out->expert_tier->plane_gpu_base(ti, 0);
+            lw.experts.w2 = out->expert_tier->plane_gpu_base(ti, 1);
+            lw.moe_cache = out->expert_tier->table(ti);
+            lw.experts_in_graph_cache = out->supports_in_graph_experts && lw.moe_cache.is_backed();
+
+            if (tier_descs[ti].ram_slots > 0) {
+                const int r_cnt = tier_descs[ti].ram_slots;
+                out->expert_tier->seed_ram_from_nvme(
+                    ti, std::span<const int32_t>(init_ids.data(), static_cast<std::size_t>(r_cnt)));
             }
-
-            int fetch_slots = std::min(auto_total_vram_slots, min_fetch_slots);
-            int lru_slots = std::max(0, auto_total_vram_slots - fetch_slots);
-            int ram_slots = auto_ram_slots;
-            if (const auto* lp = find_layer_plan(cfg.memory_plan, l); lp != nullptr) {
-                const int plan_vram = lp->fetch_scratch_slots + lp->primary_vram_slots;
-                const int clamped_vram = std::clamp(plan_vram, min_fetch_slots, auto_total_vram_slots);
-                fetch_slots = std::min(clamped_vram, std::max(lp->fetch_scratch_slots, min_fetch_slots));
-                lru_slots = std::max(0, clamped_vram - fetch_slots);
-                ram_slots = std::min(lp->ram_slots, auto_ram_slots);
-            }
-            const int nvme_slots = std::max(0, out->cfg.experts - ram_slots);
-
-            ExpertLayerDesc desc{};
-            desc.layer = l;
-            desc.experts = out->cfg.experts;
-            desc.fetch_scratch_slots = fetch_slots;
-            desc.lru_slots = lru_slots;
-            desc.ram_slots = ram_slots;
-            desc.nvme_slots = nvme_slots;
-            desc.plane_count = 2;
-
-            desc.planes[0].stride_bytes = em.w13_stride_bytes;
-            if (em.split_gate_up) {
-                desc.planes[0].nvme_file = em.w1_ti->mapped;
-                desc.planes[0].nvme_offset_bytes = static_cast<std::size_t>(em.w1_ti->file_offset);
-                desc.planes[0].nvme_file_hi = em.w3_ti->mapped;
-                desc.planes[0].nvme_offset_hi_bytes =
-                    static_cast<std::size_t>(em.w3_ti->file_offset);
+            if (lw.experts_in_graph_cache) {
+                kernels::moe::cache::seed(lw.moe_cache, stream);
             } else {
-                desc.planes[0].nvme_file = em.w13_ti->mapped;
-                desc.planes[0].nvme_offset_bytes = static_cast<std::size_t>(em.w13_ti->file_offset);
+                const int v_cnt = tier_descs[ti].fetch_scratch_slots + tier_descs[ti].lru_slots;
+                out->expert_tier->seed_lru_experts(
+                    ti, std::span<const int32_t>(init_ids.data(), static_cast<std::size_t>(v_cnt)),
+                    stream);
             }
-            desc.planes[1].stride_bytes = em.w2_stride_bytes;
-            desc.planes[1].nvme_file = em.w2_ti->mapped;
-            desc.planes[1].nvme_offset_bytes = static_cast<std::size_t>(em.w2_ti->file_offset);
-
-            lw.expert_tier_index = static_cast<int>(tier_descs.size());
-            lw.experts_offloaded = true;
-            tier_descs.push_back(desc);
-            tier_layer_map.push_back(l);
         }
 
-        if (!tier_descs.empty()) {
-            int active_dev = 0;
-            CUDA_CHECK(cudaGetDevice(&active_dev));
-            out->expert_tier = std::make_unique<ExpertTier>();
-            out->expert_tier->init(active_dev, tier_descs, ram_budget_bytes, 0xD541ULL, stream);
-            out->has_offloaded_experts = true;
-            out->supports_in_graph_experts = out->expert_tier->supports_in_graph_fill();
-
-            std::vector<int32_t> init_ids(static_cast<std::size_t>(out->cfg.experts));
-            std::iota(init_ids.begin(), init_ids.end(), 0);
-            for (std::size_t ti = 0; ti < tier_descs.size(); ++ti) {
-                const int l = tier_layer_map[ti];
-                LayerWeights& lw = out->layers[static_cast<std::size_t>(l)];
-                const LayerExpertMeta& em = expert_metas[static_cast<std::size_t>(l)];
-                lw.experts.gate_up = weights::GateUpLayout::split;
-                lw.experts.w13_format = em.w13_fmt;
-                lw.experts.w2_format = em.w2_fmt;
-                lw.experts.w13 = out->expert_tier->plane_gpu_base(ti, 0);
-                lw.experts.w2 = out->expert_tier->plane_gpu_base(ti, 1);
-                lw.moe_cache = out->expert_tier->table(ti);
-                lw.experts_in_graph_cache = out->supports_in_graph_experts && lw.moe_cache.is_backed();
-
-                if (tier_descs[ti].ram_slots > 0) {
-                    const int r_cnt = std::min(tier_descs[ti].ram_slots, out->cfg.experts);
-                    out->expert_tier->seed_ram_from_nvme(
-                        ti, std::span<const int32_t>(init_ids.data(), static_cast<std::size_t>(r_cnt)));
-                }
-                if (lw.experts_in_graph_cache) {
-                    kernels::moe::cache::seed(lw.moe_cache, stream);
-                } else {
-                    const int v_cnt = std::min(
-                        tier_descs[ti].fetch_scratch_slots + tier_descs[ti].lru_slots,
-                        out->cfg.experts);
-                    out->expert_tier->seed_lru_experts(
-                        ti, std::span<const int32_t>(init_ids.data(), static_cast<std::size_t>(v_cnt)),
-                        stream);
-                }
-            }
-
-            char msg[256];
-            std::snprintf(
-                msg, sizeof(msg),
-                "deepseek: 3-tier experts active (%zu layers: %d VRAM slots, %d RAM slots, %d NVMe slots/layer; fp8 narrow saved %.1f MiB)",
-                tier_descs.size(),
-                tier_descs[0].fetch_scratch_slots + tier_descs[0].lru_slots,
-                tier_descs[0].ram_slots, tier_descs[0].nvme_slots,
-                static_cast<double>(fp8_narrow_saved_bytes) / k_mib_bytes);
-            log::info(msg);
-        }
+        char msg[160];
+        std::snprintf(msg, sizeof(msg),
+                      "deepseek: expert tiers active (%zu layers, fp8 narrow saved %.1f MiB)",
+                      tier_descs.size(), static_cast<double>(fp8_narrow_saved_bytes) / k_mib_bytes);
+        log::info(msg);
     }
 
     if (fp8_narrow_saved_bytes > 0 && !out->has_offloaded_experts) {
