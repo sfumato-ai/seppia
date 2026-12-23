@@ -304,6 +304,7 @@ struct Server::Impl {
         adeps.set_max_connections = [this](int n) {
             if (public_server) public_server->set_max_connections(n);
         };
+        adeps.on_cache_flush = [this] { chat.clear_image_cache(); };
         adeps.protocol_for_job = [this](std::string_view id) { return chat.protocol_for_job(id); };
         adeps.canonical_lora_dir = canon_lora;
         adeps.initial_limits = RuntimeLimits{

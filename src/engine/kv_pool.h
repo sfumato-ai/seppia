@@ -144,6 +144,10 @@ struct KvPoolStats {
 
 std::array<uint64_t, 4> sha256_bytes(std::span<const uint8_t> data) noexcept;
 
+std::array<uint64_t, 4> compute_image_rgb_digest(int width_px, int height_px,
+                                                 std::span<const uint8_t> rgb,
+                                                 const image::GridSpec& grid) noexcept;
+
 std::vector<tier::ImageDigest> compute_image_digests(std::span<const PromptImage> images,
                                                      const image::GridSpec& grid);
 

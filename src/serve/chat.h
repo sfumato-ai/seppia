@@ -3,6 +3,7 @@
 #include "engine/scheduler.h"
 #include "seppia/engine.h"
 #include "serve/admin.h"
+#include "serve/media.h"
 #include "serve/reactor.h"
 #include "serve/metrics.h"
 #include "serve/openai.h"
@@ -111,6 +112,7 @@ class ChatService {
 
     void wait_drained(double timeout_s) noexcept;
     int active_requests() const noexcept { return active_requests_.load(std::memory_order_acquire); }
+    void clear_image_cache() noexcept { image_cache_.clear(); }
     void close() noexcept;
 
   private:
@@ -168,6 +170,7 @@ class ChatService {
     std::condition_variable drain_cv_;
     mutable std::mutex job_proto_mu_;
     std::unordered_map<std::string, std::string> job_protocols_;
+    ImageCache image_cache_;
     std::unique_ptr<SwapPool> swap_pool_;
 };
 

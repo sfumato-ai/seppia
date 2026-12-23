@@ -399,6 +399,7 @@ seppia_static_library(seppia_serve
   src/serve/completions.cpp
   src/serve/http.cpp
   src/serve/i18n.cpp
+  src/serve/media.cpp
   src/serve/metrics.cpp
   src/serve/openai.cpp
   src/serve/openapi.cpp
@@ -1193,6 +1194,7 @@ if(SEPPIA_BUILD_TESTS)
   seppia_add_test(cpu serve_opencode_and_admin_torture tests/cpu/serve/opencode_and_admin_torture.cpp seppia_serve seppia_model_qwen4_host httplib::httplib nlohmann_json::nlohmann_json)
   seppia_add_test(cpu serve_tool_matrix tests/cpu/serve/tool_matrix.cpp seppia_serve seppia_model_nemochonk_host seppia_model_qwen4_host httplib::httplib nlohmann_json::nlohmann_json)
   seppia_add_test(cpu serve_multiturn_chat_matrix tests/cpu/serve/multiturn_chat_matrix.cpp seppia_serve seppia_model_nemochonk_host seppia_model_qwen4_host httplib::httplib nlohmann_json::nlohmann_json)
+  seppia_add_test(cpu serve_vision_kv_reuse tests/cpu/serve/vision_kv_reuse.cpp seppia_serve seppia_engine_host seppia_image seppia_model_nemochonk_host seppia_model_qwen4_host seppia_model_qwen35_host seppia_model_inkling2_host seppia_model_deepseek_host seppia_model_muse_glimmer_host httplib::httplib nlohmann_json::nlohmann_json)
   seppia_add_test(cpu serve_router tests/cpu/serve/router.cpp seppia_serve seppia_model_qwen4_host seppia_model_inkling2_host)
   seppia_add_test(cpu serve_async_sse tests/cpu/serve/async_sse.cpp seppia_serve seppia_model_qwen4_host seppia_model_inkling2_host httplib::httplib nlohmann_json::nlohmann_json)
   seppia_add_test(cpu serve_metrics tests/cpu/serve/metrics.cpp seppia_serve seppia_model_qwen4_host seppia_model_inkling2_host httplib::httplib nlohmann_json::nlohmann_json)
@@ -1269,6 +1271,7 @@ if(SEPPIA_BUILD_TESTS)
     serve_opencode_and_admin_torture
     serve_tool_matrix
     serve_multiturn_chat_matrix
+    serve_vision_kv_reuse
     serve_router
     serve_async_sse
     serve_metrics

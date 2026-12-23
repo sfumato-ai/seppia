@@ -546,6 +546,31 @@ int chunk_tokens(const ChunkInput& in) noexcept {
     return std::max(1, end - in.start_pos);
 }
 
+int snap_split_before_images(int split_pos, int align_tokens,
+                             std::span<const PromptImage> images,
+                             const image::GridSpec& vision_grid,
+                             bool allow_sliced_vision) noexcept {
+    if (align_tokens <= 0 || split_pos <= 0) return 0;
+    int snapped = (split_pos / align_tokens) * align_tokens;
+    if (allow_sliced_vision || images.empty() || snapped <= 0) return snapped;
+    for (;;) {
+        bool adjusted = false;
+        for (const PromptImage& img : images) {
+            const int img_toks = vision_grid.tokens(img.height_px, img.width_px);
+            if (img_toks <= 0) continue;
+            const int img_start = img.token_pos;
+            const int img_end = img_start + img_toks;
+            if (img_start < snapped && snapped < img_end) {
+                snapped = img_start > 0 ? (img_start / align_tokens) * align_tokens : 0;
+                adjusted = true;
+                break;
+            }
+        }
+        if (!adjusted || snapped <= 0) break;
+    }
+    return snapped;
+}
+
 bool should_yield(int active_remaining_tokens, int waiting_min_tokens, int yields_so_far,
                   int max_yields) noexcept {
     if (yields_so_far >= max_yields) return false;

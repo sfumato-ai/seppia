@@ -3,6 +3,7 @@
 #include "core/log.h"
 #include "core/parse.h"
 #include "core/url.h"
+#include "serve/media.h"
 #include "seppia/draft.h"
 #include "seppia/edit.h"
 #include "seppia/kv.h"
@@ -149,9 +150,19 @@ struct ExpandedImageSpan {
     int token_count = 0;
 };
 
+CachedImage decode_uncached_image(image::Image img) {
+    CachedImage out{};
+    out.width_px = img.width_px;
+    out.height_px = img.height_px;
+    out.token_count = img.tokens();
+    out.pixel_hash = img.hash;
+    out.rgb = std::make_shared<const std::vector<uint8_t>>(std::move(img.rgb));
+    return out;
+}
+
 void expand_images(const std::vector<ImagePart>& parts, const ImageOptions& options,
                    int32_t placeholder_id, int32_t image_start_id, int32_t image_end_id,
-                   CancelToken cancel, std::vector<int32_t>& ids,
+                   CancelToken cancel, ImageCache* image_cache, std::vector<int32_t>& ids,
                    std::vector<PromptImage>& images,
                    std::vector<ExpandedImageSpan>& spans_out) {
     const auto placeholders = std::count(ids.begin(), ids.end(), placeholder_id);
@@ -164,7 +175,7 @@ void expand_images(const std::vector<ImagePart>& parts, const ImageOptions& opti
     const auto fetch_deadline =
         std::chrono::steady_clock::now() +
         std::chrono::milliseconds(std::max(1, options.fetch_total_timeout_ms));
-    std::vector<image::Image> decoded;
+    std::vector<CachedImage> decoded;
     decoded.reserve(parts.size());
     int64_t total_image_tokens = 0;
     for (const ImagePart& part : parts) {
@@ -174,7 +185,12 @@ void expand_images(const std::vector<ImagePart>& parts, const ImageOptions& opti
         try {
             if (part.uri) {
                 if (parse::starts_with_icase(*part.uri, "data:")) {
-                    decoded.push_back(image::decode_data_uri(*part.uri, options.limits));
+                    if (image_cache != nullptr) {
+                        decoded.push_back(image_cache->decode_data_uri(*part.uri, options.limits));
+                    } else {
+                        decoded.push_back(
+                            decode_uncached_image(image::decode_data_uri(*part.uri, options.limits)));
+                    }
                 } else if (parse::starts_with_icase(*part.uri, "https://")) {
                     if (log::is_zdr() || !options.allow_remote_urls) {
                         throw BadRequest(part.where + ": remote image URLs are disabled in ZDR mode",
@@ -209,20 +225,29 @@ void expand_images(const std::vector<ImagePart>& parts, const ImageOptions& opti
                         throw RequestCancelled("request cancelled after image URL fetch");
                     }
                     const std::span<const uint8_t> view(fetched.body.data(), fetched.body.size());
-                    decoded.push_back(image::decode(view, options.limits));
+                    if (image_cache != nullptr) {
+                        decoded.push_back(image_cache->decode_bytes(view, options.limits));
+                    } else {
+                        decoded.push_back(decode_uncached_image(image::decode(view, options.limits)));
+                    }
                 } else {
                     throw BadRequest(part.where + ": image URL must be a data: URI or https:// URL",
                                      "messages");
                 }
             } else {
-                const std::string raw = image::decode_base64(*part.base64);
-                const std::span<const uint8_t> view(reinterpret_cast<const uint8_t*>(raw.data()), raw.size());
-                decoded.push_back(image::decode(view, options.limits));
+                if (image_cache != nullptr) {
+                    decoded.push_back(image_cache->decode_base64(*part.base64, options.limits));
+                } else {
+                    const std::string raw = image::decode_base64(*part.base64);
+                    const std::span<const uint8_t> view(
+                        reinterpret_cast<const uint8_t*>(raw.data()), raw.size());
+                    decoded.push_back(decode_uncached_image(image::decode(view, options.limits)));
+                }
             }
         } catch (const image::Error& e) {
             throw BadRequest(part.where + ": " + e.what(), "messages");
         }
-        total_image_tokens += decoded.back().tokens();
+        total_image_tokens += decoded.back().token_count;
     }
     if (total_image_tokens > options.max_total_tokens) {
         throw BadRequest("the images of the request take " + std::to_string(total_image_tokens) +
@@ -243,48 +268,63 @@ void expand_images(const std::vector<ImagePart>& parts, const ImageOptions& opti
             expanded.push_back(id);
             continue;
         }
-        image::Image& img = decoded[next++];
+        CachedImage& img = decoded[next++];
         const int wrap_start = static_cast<int>(expanded.size());
         if (image_start_id >= 0) expanded.push_back(image_start_id);
         PromptImage entry;
         entry.token_pos = static_cast<int>(expanded.size());
         entry.height_px = img.height_px;
         entry.width_px = img.width_px;
-        const int count = img.tokens();
-        for (int k = 0; k < count; ++k) expanded.push_back(image::token_id(img.hash, k));
+        for (int k = 0; k < img.token_count; ++k) {
+            expanded.push_back(image::token_id(img.pixel_hash, k));
+        }
         if (image_end_id >= 0) expanded.push_back(image_end_id);
         spans_out.push_back(ExpandedImageSpan{
             .start_pos = wrap_start,
             .token_count = static_cast<int>(expanded.size()) - wrap_start,
         });
-        entry.rgb = std::make_shared<const std::vector<uint8_t>>(std::move(img.rgb));
+        entry.rgb = std::move(img.rgb);
+        entry.cached_digest = img.digest;
         images.push_back(std::move(entry));
     }
     ids = std::move(expanded);
 }
 
-void expand_prefix_images(std::vector<int32_t>& prefix_ids, int32_t placeholder_id,
+bool expand_prefix_images(std::span<const int32_t> unexpanded_prefix, int32_t placeholder_id,
                           const std::vector<int32_t>& full_expanded_ids,
-                          const std::vector<ExpandedImageSpan>& spans) {
-    if (spans.empty()) return;
-    std::vector<int32_t> expanded;
-    expanded.reserve(prefix_ids.size() + 64);
-    std::size_t img_idx = 0;
-    for (const int32_t id : prefix_ids) {
-        if (id != placeholder_id) {
-            expanded.push_back(id);
-            continue;
-        }
-        if (img_idx >= spans.size()) {
-            expanded.push_back(id);
-            continue;
-        }
-        const ExpandedImageSpan span = spans[img_idx++];
-        const auto first = full_expanded_ids.begin() + static_cast<std::ptrdiff_t>(span.start_pos);
-        expanded.insert(expanded.end(), first,
-                        first + static_cast<std::ptrdiff_t>(span.token_count));
+                          std::span<const ExpandedImageSpan> spans,
+                          std::vector<int32_t>& expanded_out) {
+    expanded_out.clear();
+    if (spans.empty() || placeholder_id < 0) {
+        expanded_out.assign(unexpanded_prefix.begin(), unexpanded_prefix.end());
+        return true;
     }
-    prefix_ids = std::move(expanded);
+    std::size_t img_count = 0;
+    std::size_t total_len = unexpanded_prefix.size();
+    for (const int32_t id : unexpanded_prefix) {
+        if (id != placeholder_id) continue;
+        if (img_count >= spans.size()) return false;
+        const ExpandedImageSpan& span = spans[img_count++];
+        if (span.start_pos < 0 || span.token_count < 0 ||
+            static_cast<std::size_t>(span.start_pos) + static_cast<std::size_t>(span.token_count) >
+                full_expanded_ids.size()) {
+            return false;
+        }
+        total_len += static_cast<std::size_t>(span.token_count) - 1u;
+    }
+    expanded_out.reserve(total_len);
+    std::size_t img_idx = 0;
+    for (const int32_t id : unexpanded_prefix) {
+        if (id != placeholder_id) {
+            expanded_out.push_back(id);
+            continue;
+        }
+        const ExpandedImageSpan& span = spans[img_idx++];
+        const auto first = full_expanded_ids.begin() + static_cast<std::ptrdiff_t>(span.start_pos);
+        expanded_out.insert(expanded_out.end(), first,
+                            first + static_cast<std::ptrdiff_t>(span.token_count));
+    }
+    return true;
 }
 
 Json usage_json(int prompt_tokens, int completion_tokens, int cached_tokens,
@@ -855,11 +895,14 @@ ChatRequest parse_request(const Json& body, const text::ChatFormat& fmt, int max
 
     text::RenderedPrompt rendered = fmt.render(*render_messages, tools_ref, chat_opts);
     ChatRequest req;
+    req.cache_prompt = parse_bool_field(body, "cache_prompt").value_or(true);
     std::vector<ExpandedImageSpan> image_spans;
     const int32_t placeholder_id = fmt.image_placeholder_id();
     if (!image_parts.empty()) {
         expand_images(image_parts, image_options, placeholder_id, fmt.image_start_id(),
-                      fmt.image_end_id(), options.cancel, rendered.ids, req.images, image_spans);
+                      fmt.image_end_id(), options.cancel,
+                      req.cache_prompt ? options.image_cache : nullptr, rendered.ids, req.images,
+                      image_spans);
     }
 
     const int64_t room = static_cast<int64_t>(max_model_len) - static_cast<int64_t>(rendered.ids.size());
@@ -888,7 +931,6 @@ ChatRequest parse_request(const Json& body, const text::ChatFormat& fmt, int max
 
     req.stop = parse_stop_field(body);
     parse_stream_options(body, req.stream, req.include_usage);
-    req.cache_prompt = parse_bool_field(body, "cache_prompt").value_or(true);
 
     req.tool_choice = tool_choice;
     req.enable_thinking = enable_thinking;
@@ -897,6 +939,7 @@ ChatRequest parse_request(const Json& body, const text::ChatFormat& fmt, int max
     if (tools_ref.is_array()) req.tools = tools_ref;
 
     if (req.cache_prompt) {
+        std::vector<int32_t> expanded_prefix;
         auto append_prefix_split = [&](int msg_idx, int& prev_split, int max_split_exclusive) {
             if (req.checkpoint_split_count >= 4 || !render_messages->is_array() || msg_idx < 0 ||
                 static_cast<std::size_t>(msg_idx) >= render_messages->size()) {
@@ -912,17 +955,25 @@ ChatRequest parse_request(const Json& body, const text::ChatFormat& fmt, int max
             } catch (const text::ChatError&) {
                 return;
             }
-            if (!image_spans.empty()) {
-                expand_prefix_images(prefix_r.ids, placeholder_id, rendered.ids, image_spans);
+            int unexpanded_split = static_cast<int>(prefix_r.ids.size()) - prefix_r.gen_prompt_tokens;
+            if (prefix_r.gen_prompt_tokens > 0 && placeholder_id >= 0 &&
+                std::find(prefix_r.ids.begin() + std::max(0, unexpanded_split), prefix_r.ids.end(),
+                          placeholder_id) != prefix_r.ids.end()) {
+                unexpanded_split = static_cast<int>(prefix_r.ids.size());
             }
-            const int split_pos = static_cast<int>(prefix_r.ids.size()) - prefix_r.gen_prompt_tokens;
+            if (unexpanded_split <= 0) return;
+            const std::span<const int32_t> unexpanded_span(
+                prefix_r.ids.data(), static_cast<std::size_t>(unexpanded_split));
+            if (!expand_prefix_images(unexpanded_span, placeholder_id, rendered.ids, image_spans,
+                                      expanded_prefix)) {
+                return;
+            }
+            const int split_pos = static_cast<int>(expanded_prefix.size());
             if (split_pos <= prev_split || split_pos >= max_split_exclusive ||
                 static_cast<std::size_t>(split_pos) > rendered.ids.size()) {
                 return;
             }
-            if (std::equal(prefix_r.ids.begin(),
-                           prefix_r.ids.begin() + static_cast<std::ptrdiff_t>(split_pos),
-                           rendered.ids.begin())) {
+            if (std::equal(expanded_prefix.begin(), expanded_prefix.end(), rendered.ids.begin())) {
                 req.checkpoint_splits[static_cast<std::size_t>(req.checkpoint_split_count++)] =
                     split_pos;
                 prev_split = split_pos;

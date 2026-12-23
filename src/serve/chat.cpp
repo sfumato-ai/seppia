@@ -340,7 +340,9 @@ ChatService::ChatService(ModelRouter& router, Metrics& metrics, ServerOptions op
           thinking_loop_ngram_tokens_(options.thinking_loop_ngram_tokens),
           thinking_close_note_(std::move(options.thinking_close_note)),
           thinking_loop_note_(std::move(options.thinking_loop_note)), zdr_(options.zdr),
-          cache_isolation_(options.cache_isolation), swap_pool_(std::make_unique<SwapPool>(4)) {
+          cache_isolation_(options.cache_isolation),
+          image_cache_(ImageCacheConfig{.enabled = !options.zdr}),
+          swap_pool_(std::make_unique<SwapPool>(4)) {
     if (thinking_max_tokens_ < 0) {
         throw std::invalid_argument("thinking_max_tokens must be >= 0");
     }
@@ -358,6 +360,7 @@ ChatService::ChatService(ModelRouter& router, Metrics& metrics, ServerOptions op
 ChatService::~ChatService() { close(); }
 
 void ChatService::close() noexcept {
+    image_cache_.set_enabled(false);
     if (swap_pool_) swap_pool_->stop();
 }
 
@@ -522,6 +525,18 @@ Json ChatService::live_stats_json() const {
                          fallback_device < 0 ? 0 : fallback_device);
         out["sampling_defaults"] = sampling_defaults_json(sampling_defaults_);
     }
+    if (!zdr_) {
+        const ImageCacheStats img_stats = image_cache_.stats();
+        out["image_cache"] = Json{
+            {"enabled", image_cache_.is_enabled()},
+            {"entries", img_stats.entries},
+            {"bytes", img_stats.bytes},
+            {"hits", img_stats.hits},
+            {"misses", img_stats.misses},
+            {"evictions", img_stats.evictions},
+            {"bypasses", img_stats.bypasses},
+        };
+    }
     return out;
 }
 
@@ -606,6 +621,7 @@ void ChatService::handle_count_tokens(
                 .check_room = false,
                 .default_effort = default_effort_,
                 .cancel = CancelToken{cancel_reason.get()},
+                .image_cache = zdr_ ? nullptr : &image_cache_,
             };
             const ChatRequest parsed = parse_request(
                 chat_body, acq.lease->fmt, acq.lease->max_model_len, acq.lease->sampling_defaults,
@@ -766,6 +782,7 @@ bool ChatService::parse_protocol_request(
             .cache_plan = cache_plan.count > 0 ? &cache_plan : nullptr,
             .default_effort = default_effort_,
             .cancel = cancel,
+            .image_cache = zdr_ ? nullptr : &image_cache_,
         };
         parsed = parse_request(chat_body, lease->fmt, lease->max_model_len, lease->sampling_defaults,
                                img_opts, opts);

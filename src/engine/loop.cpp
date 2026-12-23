@@ -1314,13 +1314,10 @@ Loop::SplitPlan Loop::plan_prefill_split(const ActiveReq& active_req,
     int next_split_idx = active_req.next_checkpoint_split_idx;
     const int page_tokens = kv_pool_.config().page_tokens;
     const image::GridSpec vision_grid = runtime_.vision_grid();
-    const auto splits_any_image = [&](int pos) noexcept -> bool {
-        if (runtime_.supports_sliced_vision()) return false;
-        for (const PromptImage& img : active_req.req->images) {
-            const int end_i = img.token_pos + vision_grid.tokens(img.height_px, img.width_px);
-            if (img.token_pos < pos && pos < end_i) return true;
-        }
-        return false;
+    const bool allow_sliced_vision = runtime_.supports_sliced_vision();
+    const auto snap_split = [&](int pos, int align_tokens) noexcept -> int {
+        return plan::snap_split_before_images(pos, align_tokens, active_req.req->images,
+                                              vision_grid, allow_sliced_vision);
     };
     constexpr int k_min_implicit_checkpoint_tokens = 64;
     constexpr int k_min_prompt_end_pin_tokens = 1024;
@@ -1344,13 +1341,10 @@ Loop::SplitPlan Loop::plan_prefill_split(const ActiveReq& active_req,
         while (next_split_idx < active_req.req->checkpoint_split_count) {
             const int raw_split =
                 active_req.req->checkpoint_splits[static_cast<std::size_t>(next_split_idx)];
-            const int aligned_split = (raw_split / page_tokens) * page_tokens;
+            const int aligned_split = snap_split(raw_split, page_tokens);
             if (aligned_split < min_ckpt_tokens || aligned_split <= active_req.prefill_pos ||
+                aligned_split <= active_req.highest_saved_split ||
                 aligned_split >= active_req.target_prefill_tokens) {
-                ++next_split_idx;
-                continue;
-            }
-            if (splits_any_image(aligned_split)) {
                 ++next_split_idx;
                 continue;
             }
@@ -1401,10 +1395,11 @@ Loop::SplitPlan Loop::plan_prefill_split(const ActiveReq& active_req,
                 const bool use_low =
                     (low_stride == high_stride) || (active_req.prefill_pos < pivot);
                 const int local_stride = use_low ? low_stride : high_stride;
-                const int next_ladder =
+                const int raw_ladder =
                     use_low
                         ? ((active_req.prefill_pos / low_stride) + 1) * low_stride
                         : pivot + (((active_req.prefill_pos - pivot) / high_stride) + 1) * high_stride;
+                const int next_ladder = snap_split(raw_ladder, align);
                 const int tail_margin = std::max(
                     page_tokens * 2, spill.is_active ? (local_stride / 4) * 3 : local_stride / 4);
                 const int end_next = active_req.prefill_pos + std::min(chunk, remaining_tokens);
@@ -1412,18 +1407,16 @@ Loop::SplitPlan Loop::plan_prefill_split(const ActiveReq& active_req,
                                         (next_ladder - active_req.highest_saved_split) <= local_stride / 4;
                 bool near_upcoming_explicit = false;
                 if (next_split_idx < active_req.req->checkpoint_split_count) {
-                    const int upcoming =
-                        (active_req.req
-                             ->checkpoint_splits[static_cast<std::size_t>(next_split_idx)] /
-                         page_tokens) *
-                        page_tokens;
+                    const int upcoming = snap_split(
+                        active_req.req->checkpoint_splits[static_cast<std::size_t>(next_split_idx)],
+                        page_tokens);
                     if (upcoming >= next_ladder && (upcoming - next_ladder) <= local_stride / 4) {
                         near_upcoming_explicit = true;
                     }
                 }
                 if (next_ladder >= min_ckpt_tokens && next_ladder > active_req.prefill_pos &&
                     next_ladder <= aligned_end - tail_margin && next_ladder <= end_next &&
-                    !near_saved && !near_upcoming_explicit && !splits_any_image(next_ladder)) {
+                    !near_saved && !near_upcoming_explicit) {
                     if (next_ladder < end_next) chunk = next_ladder - active_req.prefill_pos;
                     split_to_save = next_ladder;
                     split_is_intermediate = true;
@@ -1433,18 +1426,19 @@ Loop::SplitPlan Loop::plan_prefill_split(const ActiveReq& active_req,
         if (split_to_save == 0 && !active_req.req->prefill_notified &&
             batch_spec_.branch_mode == models::BranchMode::checkpointed &&
             batch_spec_.checkpoint_slots > 0) {
-            const bool worth_implicit_split = (aligned_end >= min_ckpt_tokens);
+            const int snapped_end = snap_split(aligned_end, page_tokens);
+            const bool worth_implicit_split = (snapped_end >= min_ckpt_tokens);
             const bool not_near_saved =
                 active_req.highest_saved_split == 0 ||
-                (aligned_end - active_req.highest_saved_split) > page_tokens;
-            if (worth_implicit_split && aligned_end > active_req.prefill_pos && not_near_saved &&
-                !splits_any_image(aligned_end)) {
+                (snapped_end - active_req.highest_saved_split) > page_tokens;
+            if (worth_implicit_split && snapped_end > active_req.prefill_pos && not_near_saved) {
                 const int end_next = active_req.prefill_pos + std::min(chunk, remaining_tokens);
-                if (aligned_end <= end_next) {
-                    if (aligned_end < end_next) chunk = aligned_end - active_req.prefill_pos;
-                    split_to_save = aligned_end;
+                if (snapped_end <= end_next) {
+                    if (snapped_end < end_next) chunk = snapped_end - active_req.prefill_pos;
+                    split_to_save = snapped_end;
                     split_is_prompt_end =
-                        (active_req.req->max_new_tokens > 0 && aligned_end >= k_min_prompt_end_pin_tokens);
+                        (active_req.req->max_new_tokens > 0 &&
+                         snapped_end >= k_min_prompt_end_pin_tokens);
                 }
             }
         }

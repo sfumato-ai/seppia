@@ -101,6 +101,7 @@ struct AdminDeps {
     std::function<bool(uint64_t epoch, double timeout_s)> wait_drain;
     std::function<int()> in_flight_count;
     std::function<void(int)> set_max_connections;
+    std::function<void()> on_cache_flush;
     std::function<std::string(std::string_view job_id)> protocol_for_job;
     std::filesystem::path canonical_lora_dir;
     RuntimeLimits initial_limits{};

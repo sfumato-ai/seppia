@@ -196,11 +196,18 @@ struct Sampling {
     }
 };
 
+struct PromptImageDigest {
+    image::GridSpec grid{};
+    std::array<uint64_t, 4> sha256{};
+    bool valid = false;
+};
+
 struct PromptImage {
     int token_pos = 0;
     int height_px = 0;
     int width_px = 0;
     std::shared_ptr<const std::vector<uint8_t>> rgb;
+    PromptImageDigest cached_digest{};
 };
 
 struct Prompt {

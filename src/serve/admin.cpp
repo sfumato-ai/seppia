@@ -532,6 +532,7 @@ HttpResponse Admin::handle_cache_flush(const HttpRequest& req,
                                               : RejectReason::internal_error;
         return fail(code, r.detail, std::move(hdrs), rr);
     }
+    if (deps_.on_cache_flush) deps_.on_cache_flush();
     return make_json_response(
         200,
         Json{{"status", "ok"},

@@ -125,7 +125,7 @@ const text::ChatDialect& chat_dialect() noexcept {
         .trim_stream_text = true,
         .probe_token = k_user_token,
         .probe_token_alt = k_assistant_token,
-        .turn_open = {},
+        .turn_open = k_assistant_token,
         .turn_close = {},
         .text_channel = {},
         .thinking_channel = {},

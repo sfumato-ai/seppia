@@ -81,12 +81,15 @@ struct ChatRequest {
     bool cache_prompt = true;
 };
 
+class ImageCache;
+
 struct ParseOptions {
     bool structured_outputs = true;
     bool check_room = true;
     const CacheBreakpointPlan* cache_plan = nullptr;
     std::string_view default_effort{};
     CancelToken cancel{};
+    ImageCache* image_cache = nullptr;
 };
 
 void validate_chat_body_cheap(const Json& body, bool structured_outputs);

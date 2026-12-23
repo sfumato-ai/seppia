@@ -731,10 +731,13 @@ ChatFormat ChatFormat::from_parts(Tokenizer tokenizer, const std::string& chat_t
 
     switch (dialect.framing) {
         case ChatFraming::inline_tags: {
+            const bool inherit_probe_turn = dialect.effort_policy != EffortPolicy::three_tier_lhm;
             const std::string_view turn_open =
-                dialect.turn_open.empty() ? dialect.probe_token : dialect.turn_open;
+                (dialect.turn_open.empty() && inherit_probe_turn) ? dialect.probe_token
+                                                                  : dialect.turn_open;
             const std::string_view turn_close =
-                dialect.turn_close.empty() ? dialect.probe_token_alt : dialect.turn_close;
+                (dialect.turn_close.empty() && inherit_probe_turn) ? dialect.probe_token_alt
+                                                                   : dialect.turn_close;
             resolve_optional_id(tok, turn_open, data->turn_open_id);
             resolve_optional_id(tok, turn_close, data->turn_close_id);
             resolve_optional_id(tok, dialect.think_open, data->think_open_id);
@@ -1202,6 +1205,11 @@ RenderedPrompt ChatFormat::render(const Json& messages, const Json& tools,
                 break;
             }
         }
+    } else if (appended_gen_prompt && !prompt.prefill_ids.empty() &&
+               prompt.ids.size() > prompt.prefill_ids.size() &&
+               std::equal(prompt.prefill_ids.rbegin(), prompt.prefill_ids.rend(),
+                          prompt.ids.rbegin())) {
+        prompt.gen_prompt_tokens = static_cast<int>(prompt.prefill_ids.size());
     }
     return prompt;
 }

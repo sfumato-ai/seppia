@@ -92,6 +92,11 @@ struct ChunkInput {
 
 int chunk_tokens(const ChunkInput& in) noexcept;
 
+int snap_split_before_images(int split_pos, int align_tokens,
+                             std::span<const PromptImage> images,
+                             const image::GridSpec& vision_grid,
+                             bool allow_sliced_vision = false) noexcept;
+
 bool should_yield(int active_remaining_tokens, int waiting_min_tokens, int yields_so_far,
                   int max_yields = 2) noexcept;
 
