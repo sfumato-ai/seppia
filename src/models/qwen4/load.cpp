@@ -3081,6 +3081,9 @@ CheckpointLoad load_checkpoint_weights(const RuntimeConfig& cfg, const ModelConf
     }
     w->lm_head =
         ld.dense(head_name, vocab, hidden, head_fmt, false, allow_head_s8tc, false, false);
+    if (w->lm_head.format == weights::DenseFormat::nvfp4) {
+        w->lm_head.nvfp4_act_mode = weights::Nvfp4ActMode::a16_only;
+    }
 
     w->layers.resize(static_cast<std::size_t>(model.num_layers));
     w->resolved_policy.wproj.resize(static_cast<std::size_t>(model.num_layers), dense_fmt);
@@ -3351,9 +3354,20 @@ CheckpointLoad load_checkpoint_weights(const RuntimeConfig& cfg, const ModelConf
             const std::string mp = hp + "mlp.";
             lw.moe.router_w = ld.bf16_matrix(mp + "gate.weight", experts, hidden);
             lw.moe.experts = ld.experts_for_layer(il, experts, moe_inter, hidden, {}, host_pool);
-            lw.moe.shared_gate = ld.dense(mp + "shared_expert.gate_proj.weight", sh_inter, hidden);
-            lw.moe.shared_up = ld.dense(mp + "shared_expert.up_proj.weight", sh_inter, hidden);
-            lw.moe.shared_down = ld.dense(mp + "shared_expert.down_proj.weight", hidden, sh_inter);
+            auto load_shared_proj = [&](const std::string& name, int rows, int cols) {
+                weights::Dense proj =
+                    ld.dense(name, rows, cols, std::nullopt, true, true, true, false);
+                if (proj.format == weights::DenseFormat::nvfp4) {
+                    proj.nvfp4_act_mode = weights::Nvfp4ActMode::a16_only;
+                }
+                return proj;
+            };
+            lw.moe.shared_gate =
+                load_shared_proj(mp + "shared_expert.gate_proj.weight", sh_inter, hidden);
+            lw.moe.shared_up =
+                load_shared_proj(mp + "shared_expert.up_proj.weight", sh_inter, hidden);
+            lw.moe.shared_down =
+                load_shared_proj(mp + "shared_expert.down_proj.weight", hidden, sh_inter);
             lw.moe.shared_gate_inp = ld.dense(mp + "shared_expert_gate.weight", 1, hidden,
                                               weights::DenseFormat::bf16);
         }
@@ -3728,9 +3742,19 @@ std::unique_ptr<MtpWeights> load_mtp_weights(const RuntimeConfig& cfg, const Mod
         const std::string mp = lp + "mlp.";
         lw.moe.router_w = ld.bf16_matrix(mp + "gate.weight", experts, hidden);
         lw.moe.experts = ld.experts_for_layer(0, experts, moe_inter, hidden, lp);
-        lw.moe.shared_gate = ld.dense(mp + "shared_expert.gate_proj.weight", sh_inter, hidden);
-        lw.moe.shared_up = ld.dense(mp + "shared_expert.up_proj.weight", sh_inter, hidden);
-        lw.moe.shared_down = ld.dense(mp + "shared_expert.down_proj.weight", hidden, sh_inter);
+        auto load_shared_proj = [&](const std::string& name, int rows, int cols) {
+            weights::Dense proj =
+                ld.dense(name, rows, cols, std::nullopt, true, true, true, false);
+            if (proj.format == weights::DenseFormat::nvfp4) {
+                proj.nvfp4_act_mode = weights::Nvfp4ActMode::a16_only;
+            }
+            return proj;
+        };
+        lw.moe.shared_gate =
+            load_shared_proj(mp + "shared_expert.gate_proj.weight", sh_inter, hidden);
+        lw.moe.shared_up = load_shared_proj(mp + "shared_expert.up_proj.weight", sh_inter, hidden);
+        lw.moe.shared_down =
+            load_shared_proj(mp + "shared_expert.down_proj.weight", hidden, sh_inter);
         lw.moe.shared_gate_inp =
             ld.dense(mp + "shared_expert_gate.weight", 1, hidden, weights::DenseFormat::bf16);
     }

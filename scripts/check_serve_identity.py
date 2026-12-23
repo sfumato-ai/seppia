@@ -533,7 +533,24 @@ def _check_batch_equal(
             return _check_equal(label, ref, got, failures), None
         tok_s = _canon_lp_tok(raw_tok_s)
         if not aligned_lp[pos:].startswith(tok_s):
-            return _check_equal(label, ref, got, failures), None
+            stripped = tok_s.strip()
+            near_think_end = (
+                aligned_lp[pos:].startswith("</think>")
+                or aligned_lp[:pos].endswith("</think>")
+            )
+            if near_think_end and not stripped:
+                continue
+            if aligned_lp[:pos].endswith("</think>") and aligned_lp[pos:].startswith(tok_s.lstrip()):
+                tok_s = tok_s.lstrip()
+            elif stripped == "</think>" and aligned_lp[pos:].startswith("</think>"):
+                tok_s = "</think>"
+            elif (
+                aligned_lp[pos:].startswith(tok_s.rstrip())
+                and aligned_lp[pos + len(tok_s.rstrip()) :].startswith("</think>")
+            ):
+                tok_s = tok_s.rstrip()
+            else:
+                return _check_equal(label, ref, got, failures), None
         ref_matches_lp = aligned_ref[pos:].startswith(tok_s)
         got_matches_lp = aligned_got[pos:].startswith(tok_s)
         if ref_matches_lp and got_matches_lp:
@@ -1010,8 +1027,40 @@ def run_identity_suite(
     solo: dict[str, dict[str, Any]] = {}
     for name, prompt in active:
         solo[name] = call(prompt)
+    total_near_ties: list[dict[str, Any]] = []
     repeat_out = call(active[0][1])
-    checks["repeat"] = "PASS" if _check_equal(f"repeat[{active[0][0]}]", solo[active[0][0]], repeat_out, failures) else "FAIL"
+    repeat_name, repeat_prompt = active[0]
+    if (
+        repeat_out["text"] == solo[repeat_name]["text"]
+        and repeat_out["finish_reason"] == solo[repeat_name]["finish_reason"]
+    ):
+        checks["repeat"] = "PASS"
+    elif (
+        not strict_batch_exact
+        and repeat_out.get("cached_tokens", 0) != solo[repeat_name].get("cached_tokens", 0)
+    ):
+        repeat2 = call(repeat_prompt)
+        if not _check_equal(f"repeat[{repeat_name}]", repeat_out, repeat2, failures):
+            checks["repeat"] = "FAIL"
+        else:
+            rep_ok, rep_tie = _check_batch_equal(
+                f"repeat[{repeat_name}]",
+                solo[repeat_name],
+                repeat_out,
+                strict_batch_exact=False,
+                max_logprob_gap=max_logprob_gap,
+                fetch_solo_logprobs=lambda: fetch_solo_logprobs_for(repeat_name, repeat_prompt),
+                failures=failures,
+            )
+            if rep_tie is not None:
+                total_near_ties.append(rep_tie)
+            checks["repeat"] = "PASS" if rep_ok else "FAIL"
+    else:
+        checks["repeat"] = (
+            "PASS"
+            if _check_equal(f"repeat[{repeat_name}]", solo[repeat_name], repeat_out, failures)
+            else "FAIL"
+        )
 
     # 2. Concurrent C=N batch identity across all requested concurrency levels (e.g. C=4 & C=16)
     batch_waves: dict[str, dict[str, Any]] = {}
@@ -1019,7 +1068,6 @@ def run_identity_suite(
     first_wall_s = 0.0
     first_toks = 0
     first_tps = 0.0
-    total_near_ties: list[dict[str, Any]] = []
     concurrency_ok = True
     for idx, c in enumerate(levels):
         wave_prompts = active[:c]

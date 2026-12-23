@@ -27,7 +27,7 @@ HeadPath pick_head_path(const weights::Dense& w, int rows, const gpu::Facts& fac
     if (kernels::dense::supports_block_gemm_120a(w, rows, facts, paths)) {
         return HeadPath::block_gemm_120a;
     }
-    if (rows <= kernels::dense::k_max_decode_m &&
+    if (rows <= kernels::dense::k_mx_mma_max_m &&
         kernels::dense::supports_mx_mma(w, rows, facts, paths)) {
         return HeadPath::mx_mma;
     }
@@ -41,6 +41,11 @@ HeadPath pick_head_path(const weights::Dense& w, int rows, const gpu::Facts& fac
         kernels::dense::supports_small_gemm_q8(
             w, std::min(rows, kernels::dense::k_small_gemm_max_m))) {
         return HeadPath::small_gemm_q8_strip;
+    }
+    if (rows <= k_head_strip_max_rows &&
+        kernels::dense::supports_mx_mma(
+            w, std::min(rows, kernels::dense::k_mx_mma_max_m), facts, paths)) {
+        return HeadPath::mx_mma_strip;
     }
     if (w.format != weights::DenseFormat::bf16 && rows <= k_head_strip_max_rows &&
         kernels::dense::supports_gemv(w, std::min(rows, kernels::dense::k_max_decode_m))) {
@@ -153,6 +158,33 @@ void LmHead::forward(Ctx& c, Tensor<const __nv_bfloat16> x, Tensor<float> logits
                     kernels::dense::small_gemm_bf16(
                         x.data + static_cast<std::size_t>(off) * cols_u, chunk, in_features(), w,
                         y_bf16.data, qws.data, qws.bytes, false, f, p, c.stream);
+                    kernels::norm::bf16_to_f32(
+                        y_bf16.data, logits.data + static_cast<std::size_t>(off) * vocab_u,
+                        static_cast<std::size_t>(chunk) * vocab_u, c.stream);
+                }
+                return;
+            }
+            case HeadPath::mx_mma_strip: {
+                const int strip_rows = std::min(x.rows, kernels::dense::k_mx_mma_max_m);
+                auto tmp = c.scope();
+                auto y_bf16 = c.alloc<__nv_bfloat16>(strip_rows, vocab_size());
+                std::size_t mx_ws_bytes = 0;
+                for (int off = 0; off < x.rows; off += strip_rows) {
+                    const int chunk = std::min(strip_rows, x.rows - off);
+                    mx_ws_bytes = std::max(
+                        mx_ws_bytes,
+                        kernels::dense::mx_mma_scratch_bytes(w.rows, w.cols, chunk, f));
+                }
+                auto mx_ws = mx_ws_bytes > 0 ? c.alloc_ws(mx_ws_bytes) : Workspace{};
+                if (c.is_measuring()) return;
+                const kernels::dense::MxMmaWorkspace mws{mx_ws.data, mx_ws.bytes};
+                const auto cols_u = static_cast<std::size_t>(in_features());
+                const auto vocab_u = static_cast<std::size_t>(vocab_size());
+                for (int off = 0; off < x.rows; off += strip_rows) {
+                    const int chunk = std::min(strip_rows, x.rows - off);
+                    kernels::dense::mx_mma_bf16(
+                        x.data + static_cast<std::size_t>(off) * cols_u, chunk, w, y_bf16.data, f,
+                        p, c.stream, mws);
                     kernels::norm::bf16_to_f32(
                         y_bf16.data, logits.data + static_cast<std::size_t>(off) * vocab_u,
                         static_cast<std::size_t>(chunk) * vocab_u, c.stream);

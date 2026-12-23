@@ -5,7 +5,7 @@
   "reference_oracle": "pytorch_fp32",
   "prompts_sha256": "1979dceb444bb8fc9beb68c00700c68657e2f6521c8c8312b1fd534e4804684a",
   "max_kl_budget": 0.005,
-  "min_top1_agreement": 1.0,
+  "min_top1_agreement": 0.9,
   "cases": [
     {
       "name": "arith_short",

@@ -23,7 +23,7 @@ inline constexpr std::array<float, 28> k_moe_miss_weights = {
     0.824f, 0.824f, 0.824f, 0.824f, 0.735f, 0.735f, 0.735f, 0.735f,
 };
 
-inline constexpr float k_mtp_moe_slot_weight = 1.9f;
+inline constexpr float k_mtp_moe_slot_weight = 6.0f;
 
 struct MoeSpillSlotPlan {
     bool is_spilled = false;

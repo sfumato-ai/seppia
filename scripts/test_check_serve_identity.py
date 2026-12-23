@@ -1081,6 +1081,39 @@ def test_tekken_think_tag_logprob_tie_alignment() -> None:
     assert abs(info["gap_nats"] - 0.125) < 1e-4, info
 
 
+def test_think_end_stripped_whitespace_logprob_alignment() -> None:
+    def _row(tok: str, lp: float, alts: list[tuple[str, float]]) -> dict:
+        return {
+            "token": tok,
+            "logprob": lp,
+            "top_logprobs": [{"token": t, "logprob": v} for t, v in alts],
+        }
+
+    lp_payload = {
+        "text": "<think>ok</think>{\"k\":1}",
+        "logprobs": [
+            _row("ok", -0.001, [("ok", -0.001), ("no", -7.0)]),
+            _row("\n", -0.001, [("\n", -0.001), (" ", -7.0)]),
+            _row("</think>", -0.001, [("</think>", -0.001), (" ", -7.0)]),
+            _row("\n\n", -0.001, [("\n\n", -0.001), ("\n", -7.0)]),
+            _row("{\"k\":", -0.001, [("{\"k\":", -0.001), ("{\"x\":", -7.0)]),
+            _row("1}", -0.68, [("1}", -0.68), ("2}", -0.71)]),
+        ],
+    }
+    failures: list[str] = []
+    ok, info = csi._check_batch_equal(
+        "slot_json",
+        {"text": "<think>ok</think>{\"k\":1}", "finish_reason": "stop"},
+        {"text": "<think>ok</think>{\"k\":2}", "finish_reason": "stop"},
+        strict_batch_exact=False,
+        max_logprob_gap=0.15,
+        fetch_solo_logprobs=lambda: lp_payload,
+        failures=failures,
+    )
+    assert ok and not failures and info is not None, (ok, failures, info)
+    assert abs(info["gap_nats"] - 0.03) < 1e-4, info
+
+
 def main() -> int:
     test_clean_pass_and_save_compare_ref()
     test_repeat_determinism_failure()
@@ -1097,7 +1130,8 @@ def main() -> int:
     test_strict_perf_spec_covers_decode_na_and_allow_fallback_note()
     test_symmetric_bf16_zero_nat_tie_when_lp_matches_batch()
     test_tekken_think_tag_logprob_tie_alignment()
-    print("PASS test_check_serve_identity (15/15)")
+    test_think_end_stripped_whitespace_logprob_alignment()
+    print("PASS test_check_serve_identity (16/16)")
     return 0
 
 

@@ -325,6 +325,7 @@ constexpr int head_tier_rank(nn::HeadPath p) noexcept {
         case nn::HeadPath::bf16_dequant:        return 0;
         case nn::HeadPath::gemv_strip:          return 1;
         case nn::HeadPath::small_gemm_q8_strip: return 2;
+        case nn::HeadPath::mx_mma_strip:        return 3;
         case nn::HeadPath::gemv:                return 3;
         case nn::HeadPath::head_gemv:           return 3;
         case nn::HeadPath::fp8_a16:             return 3;
@@ -920,7 +921,7 @@ void test_head_dispatch_matrix() {
                     for (std::size_t gi = 0; gi < profiles.size(); ++gi) {
                         SEPPIA_TEST_CHECK(chosen[gi] != nn::HeadPath::bf16_dequant);
                     }
-                } else {
+                } else if (m > kernels::dense::k_mx_mma_max_m) {
                     for (std::size_t gi = 0; gi < profiles.size(); ++gi) {
                         SEPPIA_TEST_CHECK(chosen[gi] != nn::HeadPath::mx_mma);
                     }

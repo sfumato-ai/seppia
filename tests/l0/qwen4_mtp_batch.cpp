@@ -862,6 +862,84 @@ void run_r6b_qwen4_parity_contracts(const GpuContext& ctx, const std::filesystem
         mtp->reset_slot(0, rt.stream());
         CUDA_CHECK(cudaStreamSynchronize(rt.stream()));
     }
+    {
+        models::RuntimeConfig cfg{};
+        cfg.model_path = gguf_path;
+        cfg.model = m;
+        cfg.facts = ctx.facts;
+        cfg.profile = gpu::pick(ctx.facts, gpu::Preset::auto_pick, {});
+        cfg.profile.precision.kv = kv::Format::fp8;
+        cfg.max_ctx_tokens = 256;
+        cfg.vision_mode = gpu::VisionMode::off;
+        cfg.use_cuda_graphs = true;
+        cfg.enable_spec = true;
+        q4::Qwen4Runtime rt(cfg, {});
+
+        models::PoolConfig pcfg{};
+        pcfg.max_slots = 4;
+        pcfg.reserved_kv_pages = 32;
+        pcfg.initial_kv_pages = 32;
+        pcfg.checkpoint_slots = 4;
+        pcfg.max_spec_verify_rows = 32;
+        rt.init_batch_pool(pcfg);
+        draft::Settings ds{};
+        ds.max_tokens = 2;
+        auto mtp = rt.make_native_drafter(draft::Kind::mtp, ds, 256);
+        rt.bind_drafter(mtp.get());
+
+        constexpr std::array<int, 4> lens{48, 64, 40, 45};
+        std::array<std::vector<int32_t>, 4> prompts;
+        std::array<std::array<int32_t, 4>, 4> pages;
+        for (int s = 0; s < 4; ++s) {
+            prompts[static_cast<std::size_t>(s)].resize(static_cast<std::size_t>(lens[s]));
+            for (int i = 0; i < lens[s]; ++i) {
+                prompts[static_cast<std::size_t>(s)][static_cast<std::size_t>(i)] =
+                    10 + ((s * 37 + i * 13) % (m.vocab_size - 20));
+            }
+            pages[static_cast<std::size_t>(s)] = {s * 4, s * 4 + 1, s * 4 + 2, s * 4 + 3};
+        }
+
+        std::array<std::vector<float>, 4> solo_logits;
+        for (int s = 0; s < 4; ++s) {
+            rt.reset_slot(0);
+            mtp->reset_slot(0, rt.stream());
+            models::PrefillRequest pr{};
+            pr.slot_id = 0;
+            pr.tokens = prompts[static_cast<std::size_t>(s)];
+            pr.page_ids = pages[0];
+            pr.wants_logits = true;
+            pr.record_taps = true;
+            const auto res = rt.prefill(pr, mtp.get());
+            solo_logits[static_cast<std::size_t>(s)].resize(static_cast<std::size_t>(m.vocab_size));
+            rt.copy_logits_to_host(res.last_logits_dev, solo_logits[static_cast<std::size_t>(s)]);
+        }
+
+        for (int s = 0; s < 4; ++s) {
+            rt.reset_slot(s);
+            mtp->reset_slot(s, rt.stream());
+        }
+        std::array<models::PrefillRequest, 4> breqs{};
+        for (int s = 0; s < 4; ++s) {
+            breqs[static_cast<std::size_t>(s)].slot_id = s;
+            breqs[static_cast<std::size_t>(s)].tokens = prompts[static_cast<std::size_t>(s)];
+            breqs[static_cast<std::size_t>(s)].page_ids = pages[static_cast<std::size_t>(s)];
+            breqs[static_cast<std::size_t>(s)].wants_logits = true;
+            breqs[static_cast<std::size_t>(s)].record_taps = true;
+        }
+        const auto bres = rt.prefill_batch(breqs, mtp.get());
+        SEPPIA_TEST_EQ(bres.size(), std::size_t{4});
+        for (int s = 0; s < 4; ++s) {
+            std::vector<float> got(static_cast<std::size_t>(m.vocab_size));
+            rt.copy_logits_to_host(bres[static_cast<std::size_t>(s)].last_logits_dev, got);
+            const float diff = max_abs_diff_f32(solo_logits[static_cast<std::size_t>(s)], got);
+            if (diff >= 5e-2f) {
+                std::fprintf(stderr, "FAIL qwen4 4-slot packed prefill slot=%d len=%d diff=%.6f\n",
+                             s, lens[static_cast<std::size_t>(s)], diff);
+            }
+            SEPPIA_TEST_CHECK(diff < 5e-2f);
+        }
+        std::printf("PASS qwen4 4-slot (48,64,40,45) packed prefill_batch parity\n");
+    }
     std::printf("PASS qwen4 R6b vision fail-fast, sealed checkpoint & aux_stream reset_slot\n");
 }
 

@@ -2071,6 +2071,53 @@ class ReleaseGateGpuTests(unittest.TestCase):
         )
         self.assertEqual(gate.evaluate_case_floors("F1_tiny_fixtures_golden", res), [])
 
+    def test_v1_vision_turn2_reused_pct_does_not_trip_text_95_floor(self) -> None:
+        ok = {
+            "model_id": "qwen4_iq4xs",
+            "decode_graph": "ON(replays=16)",
+            "vision_repeat_exact": True,
+            "vision_reuse_ok": True,
+            "reuse_mode": "extend",
+            "turn2_reused_pct": 62.5,
+            "perf_warns": [],
+        }
+        self.assertEqual(gate.evaluate_case_floors("V1_vision_serve_matrix", ok), [])
+
+    def test_self_verify_accepts_items_dict_schema(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="seppia_sv_test_") as td:
+            model = Path(td) / "model.gguf"
+            model.write_bytes(b"GGUF")
+
+            def fake_run(cmd, **_kwargs):
+                if "--gen-tokens" in cmd:
+                    out_p = Path(cmd[cmd.index("--json") + 1])
+                    out_p.write_text(
+                        json.dumps({"model_id": "m", "items": [{"prompt": "hi", "tokens": [1, 2]}]}),
+                        encoding="utf-8",
+                    )
+                    return mock.Mock(
+                        returncode=0,
+                        stdout="",
+                        stderr="[seppia:perf] decode_graph=ON(replays=4) spec_graph=N/A kv_format=bf16 reuse=none reused=0 prefilled=4 generated=2 accept=N/A prefill=0.010s decode=0.020s ttft=0.010s total=0.030s\n",
+                    )
+                ver_p = Path(cmd[cmd.index("--json") + 1])
+                ver_p.write_text(
+                    json.dumps({
+                        "pass": True,
+                        "tokens": 2,
+                        "non_argmax": 0,
+                        "over_margin": 0,
+                        "max_gap": 0.0,
+                        "non_finite_stages": 0,
+                    }),
+                    encoding="utf-8",
+                )
+                return mock.Mock(returncode=0, stdout="", stderr="")
+
+            with mock.patch.object(gate.subprocess, "run", side_effect=fake_run):
+                out = gate.run_self_validate_checkpoint(Path("seppia"), model, gen_tokens=2)
+            self.assertTrue(out["self_validate_determinism_ok"])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

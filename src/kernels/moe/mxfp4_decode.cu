@@ -132,18 +132,17 @@ __device__ __forceinline__ void set4_at(T (&arr)[4], int idx, T val) {
 }
 
 __device__ __forceinline__ void group_unique_experts_warp0(
-    const int32_t* s_idx, int nslots, uint32_t* s_seen, int32_t* s_uexp, uint16_t* s_uoff,
+    const int32_t* s_idx, int nslots, int32_t* s_uexp, uint16_t* s_uoff,
     uint16_t* s_uslot, int* s_nuniq, int lane) {
-    if (lane < k_mask_words) s_seen[lane] = 0u;
-    __syncwarp();
+    uint32_t seen_word = 0u;
     int nuniq = 0;
     int out_pos = 0;
     for (int s0 = 0; s0 < nslots; ++s0) {
-        if ((s_seen[s0 >> 5] & (1u << (s0 & 31))) != 0u) continue;
+        const uint32_t w = __shfl_sync(0xFFFFFFFFu, seen_word, s0 >> 5);
+        if ((w & (1u << (s0 & 31))) != 0u) continue;
         const int e = s_idx[s0];
         if (e < 0) {
-            if (lane == 0) s_seen[s0 >> 5] |= (1u << (s0 & 31));
-            __syncwarp();
+            if (lane == (s0 >> 5)) seen_word |= (1u << (s0 & 31));
             continue;
         }
         if (lane == 0) {
@@ -159,9 +158,8 @@ __device__ __forceinline__ void group_unique_experts_warp0(
                 s_uslot[out_pos + rank] = static_cast<uint16_t>(s);
             }
             out_pos += __popc(m_bits);
-            if (lane == 0) s_seen[base >> 5] |= m_bits;
+            if (lane == (base >> 5)) seen_word |= m_bits;
         }
-        __syncwarp();
         ++nuniq;
     }
     if (lane == 0) {
@@ -652,7 +650,6 @@ mxfp4_down_decode_kernel(const uint16_t* __restrict__ act, const int32_t* __rest
         __shared__ int32_t s_uexp[k_mxfp4_max_slots];
         __shared__ uint16_t s_uoff[k_mxfp4_max_slots + 1];
         __shared__ uint16_t s_uslot[k_mxfp4_max_slots];
-        __shared__ uint32_t s_seen[k_mask_words];
         __shared__ float s_tok_acc[kMaxM][k_rows_per_cta];
         __shared__ int s_nuniq;
 
@@ -667,8 +664,7 @@ mxfp4_down_decode_kernel(const uint16_t* __restrict__ act, const int32_t* __rest
         __syncthreads();
 
         if (tid < 32) {
-            group_unique_experts_warp0(s_idx, nslots, s_seen, s_uexp, s_uoff, s_uslot, &s_nuniq,
-                                       tid);
+            group_unique_experts_warp0(s_idx, nslots, s_uexp, s_uoff, s_uslot, &s_nuniq, tid);
         }
         __syncthreads();
 
@@ -1018,7 +1014,6 @@ mxfp4_down_sparse_col_multi_kernel(const uint16_t* __restrict__ act, const int32
     __shared__ int32_t s_uexp[k_mxfp4_max_slots];
     __shared__ uint16_t s_uoff[k_mxfp4_max_slots + 1];
     __shared__ uint16_t s_uslot[k_mxfp4_max_slots];
-    __shared__ uint32_t s_seen[k_mask_words];
     __shared__ float s_tok_acc[kMaxM][k_tile_d];
     __shared__ float s_red[8][k_tile_d];
     __shared__ int s_nuniq;
@@ -1048,7 +1043,7 @@ mxfp4_down_sparse_col_multi_kernel(const uint16_t* __restrict__ act, const int32
     __syncthreads();
 
     if (tid < 32) {
-        group_unique_experts_warp0(s_idx, nslots, s_seen, s_uexp, s_uoff, s_uslot, &s_nuniq, tid);
+        group_unique_experts_warp0(s_idx, nslots, s_uexp, s_uoff, s_uslot, &s_nuniq, tid);
     }
     __syncthreads();
 

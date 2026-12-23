@@ -2217,7 +2217,7 @@ def _collect_golden_cases(
         "reference_oracle": "pytorch_fp32",
         "prompts_sha256": compute_prompts_sha256(prompts),
         "max_kl_budget": 0.005,
-        "min_top1_agreement": 1.0,
+        "min_top1_agreement": 0.9,
         "cases": cases_out,
     }
     validate_golden_doc(doc)

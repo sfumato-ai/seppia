@@ -849,7 +849,8 @@ def run_self_validate_checkpoint(
             gen_doc = json.loads(gen_json.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError) as exc:
             raise RuntimeError(f"invalid validate --gen-tokens JSON: {exc}") from exc
-        if not isinstance(gen_doc, list) or not gen_doc:
+        items = gen_doc.get("items") if isinstance(gen_doc, dict) else gen_doc
+        if not isinstance(items, list) or not items:
             raise RuntimeError("validate --gen-tokens emitted empty prompt list")
 
         perf_gen = parse_perf_lines(gen_proc.stderr)
@@ -2736,12 +2737,22 @@ def _run_case(
         img_uri = "data:image/png;base64," + base64.b64encode(fixture_path.read_bytes()).decode("ascii")
         turn1_messages = [
             {
+                "role": "system",
+                "content": (
+                    "You are a concise visual inspection assistant evaluating solid color test "
+                    "patches for automated multimodal prefix cache verification. Always inspect "
+                    "the attached image carefully, identify the single dominant color name in "
+                    "plain English, and reply with only that color word and a trailing period "
+                    "without any extra explanation or commentary."
+                ),
+            },
+            {
                 "role": "user",
                 "content": [
                     {"type": "image_url", "image_url": {"url": img_uri}},
                     {"type": "text", "text": "Name the dominant color of this image in one word."},
                 ],
-            }
+            },
         ]
         turn2_messages = turn1_messages + [
             {"role": "assistant", "content": "Red."},
@@ -2784,9 +2795,12 @@ def _run_case(
             "model_id": "qwen4_iq4xs",
             "decode_graph": recs[-1]["decode_graph"],
             "vision_repeat_exact": r1a == r1b and len(r1a) > 0,
-            "vision_reuse_ok": recs[-1]["reuse_mode"] not in ("none", "N/A", ""),
+            "vision_reuse_ok": (
+                recs[-1]["reuse_mode"] in ("extend", "checkpoint", "parked")
+                and float(recs[-1]["reused_pct"]) > 0.0
+            ),
             "reuse_mode": recs[-1]["reuse_mode"],
-            "reused_pct": recs[-1]["reused_pct"],
+            "turn2_reused_pct": recs[-1]["reused_pct"],
             "prefill_tok_s": recs[-3]["prefill_tok_s"],
             "decode_tok_s": recs[-1]["decode_tok_s"],
             "perf_warns": sorted(set(perf["perf_warns"])),

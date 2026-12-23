@@ -178,22 +178,23 @@ __device__ __forceinline__ void mma_mxfp4_row_x4(float (&row_acc)[4][4], const u
 
 __device__ __forceinline__ uint32_t ld_shared_u32(uint32_t addr) {
     uint32_t out = 0u;
-    asm("ld.shared.u32 %0, [%1];" : "=r"(out) : "r"(addr));
+    asm volatile("ld.shared.u32 %0, [%1];" : "=r"(out) : "r"(addr) : "memory");
     return out;
 }
 
 __device__ __forceinline__ void st_shared_u8(uint32_t addr, uint8_t v) {
-    asm("st.shared.u8 [%0], %1;" : : "r"(addr), "r"(static_cast<uint32_t>(v)));
+    asm volatile("st.shared.u8 [%0], %1;" : : "r"(addr), "r"(static_cast<uint32_t>(v)) : "memory");
 }
 
 __device__ __forceinline__ uint32_t ld_shared_u8x4_stride64(uint32_t addr) {
     uint32_t b0, b1, b2, b3;
-    asm("ld.shared.u8 %0, [%4];\n\t"
-        "ld.shared.u8 %1, [%4+64];\n\t"
-        "ld.shared.u8 %2, [%4+128];\n\t"
-        "ld.shared.u8 %3, [%4+192];"
-        : "=r"(b0), "=r"(b1), "=r"(b2), "=r"(b3)
-        : "r"(addr));
+    asm volatile("ld.shared.u8 %0, [%4];\n\t"
+                 "ld.shared.u8 %1, [%4+64];\n\t"
+                 "ld.shared.u8 %2, [%4+128];\n\t"
+                 "ld.shared.u8 %3, [%4+192];"
+                 : "=r"(b0), "=r"(b1), "=r"(b2), "=r"(b3)
+                 : "r"(addr)
+                 : "memory");
     return b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
 }
 

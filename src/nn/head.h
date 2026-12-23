@@ -25,6 +25,7 @@ enum class HeadPath : std::uint8_t {
     fp8_a16,
     gemv,
     small_gemm_q8_strip,
+    mx_mma_strip,
     gemv_strip,
     bf16_dequant,
 };

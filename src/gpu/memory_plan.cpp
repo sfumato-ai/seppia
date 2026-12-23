@@ -31,6 +31,7 @@ constexpr std::size_t k_spill_moe_pin_overhead_bytes = std::size_t{64} * k_mib;
 constexpr std::size_t k_drafter_pin_overhead_bytes = std::size_t{16} * k_mib;
 constexpr std::size_t k_ple_ring_pin_overhead_bytes = std::size_t{32} * k_mib;
 constexpr std::size_t k_park_stage_pin_overhead_bytes = std::size_t{16} * k_mib;
+constexpr std::size_t k_load_runtime_rss_bytes = std::size_t{1792} * k_mib;
 constexpr int k_min_ctx_tokens = 16;
 
 constexpr std::size_t compute_runtime_pin_overhead_bytes(const ModelFootprint& fp,
@@ -1098,8 +1099,16 @@ MemoryPlan plan_memory(std::span<const DeviceSnapshot> devices, const HostSnapsh
     const DeviceSnapshot& primary = active_devices[0];
     plan.mem_bw_gbps = primary.facts.mem_bw_gbps;
     const std::size_t primary_cap = req.vram_budget_bytes.value_or(0);
+    HostMemInfo plan_mem = host.mem;
+    if (!primary.is_unified_memory) {
+        const std::size_t rss_headroom =
+            std::min(k_load_runtime_rss_bytes, plan_mem.total_bytes / 16u);
+        plan_mem.available_bytes = vram::sat_sub(plan_mem.available_bytes, rss_headroom);
+        plan_mem.commit_available_bytes =
+            vram::sat_sub(plan_mem.commit_available_bytes, rss_headroom);
+    }
     const std::size_t pin_cap =
-        vram::probe_host_budget(host.mem, host.pinned_bytes, host.pin_limit_bytes,
+        vram::probe_host_budget(plan_mem, host.pinned_bytes, host.pin_limit_bytes,
                                 host.pin_headroom_bytes, host.has_pin_limit_override,
                                 host.is_windows, primary.is_unified_memory);
 
@@ -1423,12 +1432,19 @@ MemoryPlan plan_memory(std::span<const DeviceSnapshot> devices, const HostSnapsh
         const std::size_t res_kv_after_pool = vram::sat_sub(res_kv_avail_now, min_pool_floor);
         if (need_full_kv_with_oh > res_kv_after_pool) {
             bool covered_by_elastic = false;
+            const std::size_t elastic_ple_reserve =
+                (fp.aux_mmap_bytes > 0 && !primary.is_unified_memory &&
+                 (req.ple_io == PleIoPreference::ram ||
+                  (req.ple_io == PleIoPreference::auto_pick && fp.aux_mmap_bytes <= moe_host_cap)))
+                    ? fp.aux_mmap_bytes
+                    : std::size_t{0};
+            const std::size_t moe_host_after_ple = vram::sat_sub(moe_host_cap, elastic_ple_reserve);
             const std::size_t elastic_kv_host_reserve =
                 (req.kv_host_mode == tier::HostMode::auto_size && !primary.is_unified_memory)
-                    ? std::min(moe_host_cap / 4u, 2 * k_gib)
+                    ? std::min(moe_host_after_ple / 4u, 2 * k_gib)
                     : std::size_t{0};
             const std::size_t elastic_host_cap =
-                vram::sat_sub(moe_host_cap, elastic_kv_host_reserve);
+                vram::sat_sub(moe_host_after_ple, elastic_kv_host_reserve);
             if (!primary.is_unified_memory && elastic_host_cap > 0) {
                 const std::size_t layer_vmm_oh = spilled_layer_vmm_overhead_bytes(fp);
                 std::vector<std::size_t> cand_indices;
@@ -1567,7 +1583,9 @@ MemoryPlan plan_memory(std::span<const DeviceSnapshot> devices, const HostSnapsh
                                              kvf.vmm_rounding_bytes))
                 : std::size_t{0};
         const std::size_t drafter_headroom =
-            req.has_drafter ? (std::size_t{768} << 20) : std::size_t{0};
+            req.has_drafter
+                ? (fp.drafter_bytes > 0 ? (std::size_t{128} << 20) : (std::size_t{768} << 20))
+                : std::size_t{0};
         const std::size_t want_headroom = std::max(
             spill_pool_headroom, vram::sat_add(drafter_headroom, extra_explicit_slots));
         std::vector<CardAllocation> spill_cards = plan.cards;
@@ -1795,6 +1813,35 @@ MemoryPlan plan_memory(std::span<const DeviceSnapshot> devices, const HostSnapsh
         rem_pin_cap = vram::sat_sub(rem_pin_cap, fp.aux_mmap_bytes);
     }
 
+    bool ple_reserved_early = false;
+    if (fp.aux_mmap_bytes > 0 && req.ple_io == PleIoPreference::auto_pick &&
+        !primary.is_unified_memory && fp.aux_mmap_bytes <= rem_pin_cap &&
+        (!req.moe_host_bytes.has_value() ||
+         *req.moe_host_bytes <= vram::sat_sub(rem_pin_cap, fp.aux_mmap_bytes))) {
+        std::size_t required_moe_ram = 0;
+        if (!fp.supports_nvme_experts) {
+            for (std::size_t i = 0; i < fp.moe_layers.size(); ++i) {
+                const LayerExpertFootprint& l = fp.moe_layers[i];
+                const LayerExpertPlan& lp = plan.expert_layers[i];
+                if (lp.peer_vram_slots > 0 ||
+                    (lp.primary_vram_slots >= l.experts && !lp.is_elastic)) {
+                    continue;
+                }
+                required_moe_ram = vram::sat_add(
+                    required_moe_ram,
+                    vram::mul_div_floor(static_cast<std::size_t>(l.experts), l.expert_slab_bytes,
+                                        1));
+            }
+        }
+        const std::size_t moe_budget_left = vram::sat_sub(rem_pin_cap, fp.aux_mmap_bytes);
+        if (fp.supports_nvme_experts || required_moe_ram <= moe_budget_left) {
+            plan.resolved_ple_io = PleIoPreference::ram;
+            plan.ple_host_ram_bytes = fp.aux_mmap_bytes;
+            rem_pin_cap -= fp.aux_mmap_bytes;
+            ple_reserved_early = true;
+        }
+    }
+
     if (req.moe_host_bytes.has_value() && *req.moe_host_bytes > rem_pin_cap) {
         plan.reject_reason = "requested --moe-host-budget (" + format_mib(*req.moe_host_bytes) +
                              " MiB) exceeds remaining safe host pin budget (" +
@@ -1899,7 +1946,7 @@ MemoryPlan plan_memory(std::span<const DeviceSnapshot> devices, const HostSnapsh
     }
     rem_pin_cap = vram::sat_sub(rem_pin_cap, plan.expert_ram_bytes);
 
-    if (fp.aux_mmap_bytes > 0 && req.ple_io != PleIoPreference::ram) {
+    if (fp.aux_mmap_bytes > 0 && req.ple_io != PleIoPreference::ram && !ple_reserved_early) {
         if (req.ple_io == PleIoPreference::direct) {
             plan.resolved_ple_io = PleIoPreference::direct;
             plan.ple_host_ram_bytes =
