@@ -2,7 +2,7 @@
 
 #include "core/memory.h"
 #include "core/stream.h"
-#include "core/bump.h"
+#include "models/common/vision/layout.h"
 #include "core/checkpoint.h"
 #include "seppia/gpu_facts.h"
 #include "seppia/types.h"
@@ -19,26 +19,6 @@
 #include <vector>
 
 namespace seppia::models::vision_host {
-
-inline constexpr std::size_t k_align_bytes = 256;
-inline constexpr std::size_t k_blas_ws_bytes = std::size_t{8} << 20;
-inline constexpr std::size_t k_resident_headroom_bytes = std::size_t{1536} << 20;
-inline constexpr std::size_t k_weight_group_8bit = 128;
-inline constexpr std::size_t k_weight_group_mxfp8 = 32;
-inline constexpr std::size_t k_weight_group_int4 = 32;
-inline constexpr std::size_t k_weight_group_nvfp4 = 16;
-
-struct StagePlan {
-    std::size_t slot_stride_bytes = 0;
-    std::size_t total_bytes = 0;
-};
-
-constexpr StagePlan plan_stage(std::size_t prologue_bytes, std::size_t layer_stride_bytes,
-                               std::size_t epilogue_bytes) noexcept {
-    const std::size_t slot_stride = std::max(prologue_bytes, layer_stride_bytes);
-    const std::size_t total = std::max(std::size_t{2} * slot_stride, epilogue_bytes);
-    return {slot_stride, total};
-}
 
 struct StageBuffer {
     std::byte* base = nullptr;
@@ -58,7 +38,7 @@ struct WeightStorage {
     std::size_t total_bytes = 0;
 
     std::byte* alloc_host(std::size_t bytes, const char* note_reason, bool zero_init = false);
-    bool try_promote_resident(Stream stream, std::size_t headroom_bytes = k_resident_headroom_bytes);
+    void promote_resident(Stream stream);
 
     const std::byte* host_base() const noexcept {
         return host_pinned ? static_cast<const std::byte*>(host_pinned.data())
@@ -128,11 +108,6 @@ class LayerStreamer {
     bool has_active_lease_ = false;
 };
 
-std::size_t matrix_bytes(std::size_t rows, std::size_t cols, gpu::VisionFormat fmt) noexcept;
-std::size_t alloc_off(Bump& b, std::size_t bytes) noexcept;
-
-const checkpoint::TensorInfo* find_first(const checkpoint::Bundle& b,
-                                         std::initializer_list<std::string_view> names) noexcept;
 const checkpoint::TensorInfo& require_first(const checkpoint::Bundle& b,
                                             std::initializer_list<std::string_view> names,
                                             const char* prefix);
@@ -160,9 +135,5 @@ void pack_matrix(const checkpoint::Bundle& b, std::initializer_list<std::string_
 
 void run_parallel_load(int num_layers, const std::function<void(int)>& load_layer,
                        const std::function<void()>& load_epilogue);
-
-std::optional<std::filesystem::path> find_mmproj_weights(
-    const std::filesystem::path& model_path,
-    const std::function<bool(const std::filesystem::path&)>& has_weights);
 
 }

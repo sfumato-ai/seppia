@@ -1,4 +1,5 @@
 #include "models/nemochonk/probe.h"
+#include "models/nemochonk/vision_layout.h"
 
 #include "core/checkpoint.h"
 #include "core/os.h"
@@ -273,7 +274,6 @@ gpu::ModelFootprint probe_nemochonk_footprint(const FootprintProbeInput& in) {
         .embed_stems = k_nemochonk_embed_stems,
         .vision_prefixes = k_nemochonk_vision_prefixes,
         .safetensors_sublayer_to_layer = arch.schedule.sublayer_to_block,
-        .auto_discover_mmproj = true,
     };
 
     const bool wants_mtp_weights =
@@ -830,6 +830,20 @@ draft::Kind drafter_for_path(const std::filesystem::path& path) {
 
 }  // namespace
 
+static vision_host::Layout probe_vision(const checkpoint::Bundle& bundle,
+                                        const FootprintProbeInput& in) {
+    if (!vision_host::find_first(bundle, {"vision_encoder.patch_conv.weight",
+                                          "mm_embeddings.vision_encoder.patch_conv.weight",
+                                          "v.patch_embd.weight"})) return {};
+    if (!vision_host::has_projection(bundle, {"vision_language_adapter.w_out.weight",
+                                              "vision_language_projection.2.weight", "mm.2.weight"},
+                                     in.config.hidden, in.config.hidden)) return {};
+    auto arch = load_arch_config(in.model_path);
+    if (!arch.has_vision) return {};
+    if (const auto* gf = bundle.gguf()) parse_vision_gguf_metadata(*gf, arch.vision);
+    return plan_vision_weights(arch.vision, in.config.hidden).footprint();
+}
+
 const Family& family() noexcept {
     static constexpr Family k_family{
         .id = ArchFamily::nemochonk,
@@ -853,6 +867,7 @@ const Family& family() noexcept {
                 .max_verify_nodes = 8,
             },
         .drafter_for_path = &drafter_for_path,
+        .probe_vision = &probe_vision,
     };
     return k_family;
 }

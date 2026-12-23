@@ -128,19 +128,11 @@ Qwen4Runtime::Qwen4Runtime(const RuntimeConfig& cfg, edit::Plan edit_plan)
                       model_.ple_layer_idx < model_.num_layers &&
                       weights_->layers[static_cast<std::size_t>(model_.ple_layer_idx)].ple.valid();
 
-    if (cfg_.vision_mode != gpu::VisionMode::off) {
-        std::optional<std::filesystem::path> vpath = cfg_.vision_path;
-        if (!vpath.has_value() || vpath->empty()) vpath = vision::find_vision_weights(cfg_.model_path);
-        if (vpath.has_value()) {
-            const bool allow_resident = (cfg_.vision_mode == gpu::VisionMode::resident);
-            vision_ = std::make_unique<vision::VitMergerEncoder>(
-                *vpath, cfg_.facts, cfg_.profile.precision.paths, cfg_.profile.precision.vision,
-                stream_.get(), allow_resident);
-        } else if (cfg_.is_vision_explicit || cfg_.vision_path.has_value()) {
-            throw std::invalid_argument(
-                "qwen4: explicit vision requested (--vision/--vision-path) but no vision weights "
-                "were found");
-        }
+    if (cfg_.vision_mode != gpu::VisionMode::off && cfg_.vision_path) {
+        vision_ = std::make_unique<vision::VitMergerEncoder>(
+            *cfg_.vision_path, cfg_.facts, cfg_.profile.precision.paths, cfg_.profile.precision.vision,
+            stream_.get(), cfg_.vision_mode == gpu::VisionMode::resident,
+            vision::VitMergerConfig::standard_27l(), cfg_.vision_layout);
     }
 
     const bool has_s8tc_moe = std::any_of(

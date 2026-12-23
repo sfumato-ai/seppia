@@ -302,7 +302,8 @@ void test_json_and_gguf_probe() {
     SEPPIA_TEST_CHECK(fp.has_slot_checkpoints);
     SEPPIA_TEST_EQ(fp.bytes_per_slot_state, std::size_t{78} << 20);
     SEPPIA_TEST_EQ(fp.bytes_per_checkpoint, std::size_t{78} << 20);
-    SEPPIA_TEST_CHECK(fp.vision_dynamic_peak_bytes >= (std::size_t{294} << 20));
+    SEPPIA_TEST_EQ(fp.vision_dynamic_peak_bytes, 0u);
+    SEPPIA_TEST_EQ(fp.vision_bytes, 0u);
 
     models::FootprintProbeInput gguf_fpin = fpin;
     gguf_fpin.model_path = gguf_path;

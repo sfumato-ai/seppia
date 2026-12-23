@@ -1,4 +1,5 @@
 #include "models/qwen35/probe.h"
+#include "models/common/vision/probe.h"
 
 #include "models/common/dflash2_config.h"
 #include "models/common/footprint.h"
@@ -132,7 +133,7 @@ std::size_t estimate_checkpoint_state_bytes(const ModelConfig& cfg, kv::Format k
     return gdn_b + seal_b;
 }
 
-constexpr TensorNamingSchema k_qwen35_schema = standard_tensor_schema(true);
+constexpr TensorNamingSchema k_qwen35_schema = standard_tensor_schema();
 
 draft::Kind drafter_for_path(const std::filesystem::path& path) {
     return dflash2::is_dflash2_checkpoint(path) ? draft::Kind::dflash2 : draft::Kind::none;
@@ -299,6 +300,7 @@ const Family& family() noexcept {
                 .max_verify_nodes = 16,
             },
         .drafter_for_path = &drafter_for_path,
+        .probe_vision = &vision::probe_merger,
     };
     return k_family;
 }

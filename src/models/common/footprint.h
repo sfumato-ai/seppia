@@ -150,7 +150,6 @@ struct TensorNamingSchema {
     std::span<const std::string_view> expert_markers{};
     std::span<const std::string_view> host_table_markers{};
     std::span<const int> safetensors_sublayer_to_layer{};
-    bool auto_discover_mmproj = false;
 };
 
 static_assert(std::is_trivially_copyable_v<TensorNamingSchema>);
@@ -212,7 +211,7 @@ inline constexpr std::array<std::string_view, 2> k_default_host_table_markers = 
     ".ple_embedding.",
 };
 
-constexpr TensorNamingSchema standard_tensor_schema(bool auto_discover_mmproj = false) noexcept {
+constexpr TensorNamingSchema standard_tensor_schema() noexcept {
     return TensorNamingSchema{
         .embed_stems = k_default_embed_stems,
         .head_stems = k_default_head_stems,
@@ -221,7 +220,6 @@ constexpr TensorNamingSchema standard_tensor_schema(bool auto_discover_mmproj = 
         .layer_prefixes = k_default_layer_prefixes,
         .expert_markers = k_default_expert_markers,
         .host_table_markers = k_default_host_table_markers,
-        .auto_discover_mmproj = auto_discover_mmproj,
     };
 }
 
@@ -770,10 +768,7 @@ inline gpu::ModelFootprint probe_standard_footprint(
             fp.aux_mmap_bytes += ti->bytes;
             continue;
         }
-        if (is_vision_tensor_name(name, schema)) {
-            fp.vision_bytes += math::align_up(ti->bytes, std::size_t{256});
-            continue;
-        }
+        if (is_vision_tensor_name(name, schema)) continue;
         if (is_drafter_tensor_name(name, schema) ||
             is_embedded_mtp_layer_tensor(name, cfg.num_layers)) {
             embedded_drafter_bytes += math::align_up(ti->bytes, std::size_t{256});
@@ -866,21 +861,6 @@ inline gpu::ModelFootprint probe_standard_footprint(
             kernels::head::pruned::reserve_bytes(selected_head, cfg.vocab_size);
     }
 
-    std::optional<std::filesystem::path> eff_vision_path = in.vision_path;
-    if ((!eff_vision_path.has_value() || eff_vision_path->empty()) && fp.vision_bytes == 0 &&
-        schema.auto_discover_mmproj) {
-        eff_vision_path = vision::find_compatible_mmproj(in.model_path, cfg);
-    }
-    if (eff_vision_path.has_value() && !eff_vision_path->empty() && fp.vision_bytes == 0) {
-        std::error_code ec;
-        if (std::filesystem::is_regular_file(*eff_vision_path, ec) && !ec) {
-            const auto sz = std::filesystem::file_size(*eff_vision_path, ec);
-            if (!ec) fp.vision_bytes = static_cast<std::size_t>(sz);
-        }
-    }
-    if (fp.vision_bytes > 0) {
-        fp.vision_dynamic_peak_bytes = fp.vision_bytes + (std::size_t{128} << 20);
-    }
     if (in.has_drafter) {
         const auto mode = selected_head.format == weights::DenseFormat::exl3
                               ? dflash2::ShortlistMode::strips

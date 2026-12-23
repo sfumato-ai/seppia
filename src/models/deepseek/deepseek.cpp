@@ -53,23 +53,10 @@ DeepSeekRuntime::DeepSeekRuntime(const RuntimeConfig& cfg, edit::Plan edit_plan)
     schedule_ = Schedule::from_model_path(cfg_.model_path, cfg_.model);
 
     weights_ = load_weights(cfg_, schedule_, cfg_.facts, stream_.get());
-    if (cfg_.vision_mode != gpu::VisionMode::off) {
-        std::optional<std::filesystem::path> vpath;
-        if (cfg_.vision_path.has_value() && !cfg_.vision_path->empty()) {
-            vpath = *cfg_.vision_path;
-        } else {
-            vpath = find_vision_weights(cfg_.model_path);
-        }
-        if (vpath.has_value()) {
-            vision_ = std::make_unique<VisionEncoder>(
-                *vpath, schedule_.vision, weights_->cfg.hidden, cfg_.facts,
-                cfg_.profile.precision.paths, stream_.get(),
-                cfg_.vision_mode == gpu::VisionMode::resident);
-        } else if (cfg_.is_vision_explicit || cfg_.vision_path.has_value()) {
-            throw std::invalid_argument(
-                "deepseek: explicit vision requested (--vision/--vision-path) but no vision "
-                "weights were found");
-        }
+    if (cfg_.vision_mode != gpu::VisionMode::off && cfg_.vision_path) {
+        vision_ = std::make_unique<VisionEncoder>(
+            *cfg_.vision_path, schedule_.vision, weights_->cfg.hidden, cfg_.facts, cfg_.profile.precision.paths,
+            stream_.get(), cfg_.vision_mode == gpu::VisionMode::resident, cfg_.vision_layout);
     }
 
     ckpt_logits_dev_ =

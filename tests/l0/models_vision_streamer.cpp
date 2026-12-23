@@ -56,6 +56,11 @@ void test_stage_plan_and_guards(GpuContext& ctx) {
         (void)streamer.acquire_epilogue(storage, undersized, 0u, 16384u, ctx.stream.get()),
         std::runtime_error);
 
+    SEPPIA_TEST_THROWS(
+        (void)streamer.begin_prologue_and_layer0(storage, undersized, 0u, 4096u, 4096u, 4096u, 8,
+                                                 ctx.stream.get()), std::runtime_error);
+    SEPPIA_TEST_THROWS((void)streamer.acquire_layer(storage, 1, 2, undersized, SIZE_MAX - 1u, 2u,
+                                                    ctx.stream.get()), std::runtime_error);
     cuda::DeviceBuffer ok_buf(16384u);
     const vh::StageBuffer ok_stage{static_cast<std::byte*>(ok_buf.data()), 8192u, 16384u};
     {
@@ -113,7 +118,7 @@ void run_streamer_case(GpuContext& ctx, int num_layers, int pro_k, int lay_k, in
     std::byte* stream_host = stream_storage.alloc_host(total_bytes, "test_streamer_host", true);
     std::memcpy(stream_host, res_host, total_bytes);
 
-    SEPPIA_TEST_CHECK(res_storage.try_promote_resident(ctx.stream.get(), 0u));
+    res_storage.promote_resident(ctx.stream.get());
     SEPPIA_TEST_CHECK(res_storage.is_resident());
     SEPPIA_TEST_CHECK(!stream_storage.is_resident());
 
@@ -138,9 +143,10 @@ void run_streamer_case(GpuContext& ctx, int num_layers, int pro_k, int lay_k, in
     gpu::Paths paths{};
     auto run_pass = [&](vh::LayerStreamer& streamer, const vh::WeightStorage& st,
                         uint16_t* out_base, bool run_epilogue) {
+        const auto active = st.is_resident() ? vh::StageBuffer{} : stage;
         {
             const auto pro = streamer.begin_prologue_and_layer0(
-                st, stage, pro_off, pro_bytes, layers_off, lay_bytes, num_layers, ctx.stream.get());
+                st, active, pro_off, pro_bytes, layers_off, lay_bytes, num_layers, ctx.stream.get());
             for (int rep = 0; rep < 3; ++rep) {
                 kernels::blas::bf16_gemm(x_dev.get(), pro_k, pro.data(), pro_k, out_base, k_n,
                                          false, k_m, k_n, pro_k, blas_ws.data(), blas_ws.bytes(),
@@ -148,7 +154,7 @@ void run_streamer_case(GpuContext& ctx, int num_layers, int pro_k, int lay_k, in
             }
         }
         for (int l = 0; l < num_layers; ++l) {
-            const auto layer = streamer.acquire_layer(st, l, num_layers, stage, layers_off,
+            const auto layer = streamer.acquire_layer(st, l, num_layers, active, layers_off,
                                                       lay_bytes, ctx.stream.get());
             uint16_t* dst = out_base + static_cast<std::size_t>(l + 1) * stage_out_elems;
             for (int rep = 0; rep < 2; ++rep) {
@@ -159,7 +165,7 @@ void run_streamer_case(GpuContext& ctx, int num_layers, int pro_k, int lay_k, in
         }
         if (run_epilogue) {
             const auto ep =
-                streamer.acquire_epilogue(st, stage, epi_off, epi_bytes, ctx.stream.get());
+                streamer.acquire_epilogue(st, active, epi_off, epi_bytes, ctx.stream.get());
             uint16_t* dst = out_base + static_cast<std::size_t>(num_layers + 1) * stage_out_elems;
             for (int rep = 0; rep < 2; ++rep) {
                 kernels::blas::bf16_gemm(x_dev.get(), epi_k, ep.data(), epi_k, dst, k_n, false, k_m,

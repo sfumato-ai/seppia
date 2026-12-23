@@ -58,21 +58,10 @@ Inkling2Runtime::Inkling2Runtime(const RuntimeConfig& cfg, edit::Plan edit_plan)
     resolved_policy_ = weights_->resolved_policy;
     model_hash_ = weights_->model_hash;
 
-    if (cfg_.vision_mode != gpu::VisionMode::off) {
-        if (cfg_.vision_path.has_value()) {
-            vision_ = std::make_unique<VisionEncoder>(*cfg_.vision_path, cfg_.facts,
-                                                      cfg_.profile.precision.paths,
-                                                      cfg_.profile.precision.vision,
-                                                      stream_.get());
-        } else if (has_vision_weights(cfg_.model_path)) {
-            vision_ = std::make_unique<VisionEncoder>(cfg_.model_path, cfg_.facts,
-                                                      cfg_.profile.precision.paths,
-                                                      cfg_.profile.precision.vision,
-                                                      stream_.get());
-        } else if (cfg_.is_vision_explicit) {
-            throw std::invalid_argument(
-                "inkling2: explicit vision requested (--vision) but no vision weights were found");
-        }
+    if (cfg_.vision_mode != gpu::VisionMode::off && cfg_.vision_path) {
+        vision_ = std::make_unique<VisionEncoder>(
+            *cfg_.vision_path, cfg_.facts, cfg_.profile.precision.paths, cfg_.profile.precision.vision,
+            stream_.get(), cfg_.vision_mode == gpu::VisionMode::resident, cfg_.vision_layout);
     }
 
     state_ = State::create(cfg_.cap_ctx_tokens, cfg_.profile.precision.kv, stream_.get());

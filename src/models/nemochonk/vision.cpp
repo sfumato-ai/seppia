@@ -52,141 +52,94 @@ void load_f32_vec(const checkpoint::Bundle& b, std::initializer_list<std::string
 
 }  // namespace
 
-std::optional<std::filesystem::path> find_vision_weights(const std::filesystem::path& model_path) {
-    if (model_path.empty()) return std::nullopt;
-    std::filesystem::path resolved = model_path;
-    try {
-        resolved = checkpoint::resolve_model_path(model_path);
-    } catch (...) {
-    }
-    if (has_vision_weights(resolved)) return resolved;
-    return find_mmproj_gguf(resolved);
-}
-
 VisionEncoder::VisionEncoder(const std::filesystem::path& path, const VisionConfig& vcfg,
                              int llm_hidden, const gpu::Facts& facts, const gpu::Paths& paths,
-                             Stream stream, bool allow_resident)
+                             Stream stream, bool allow_resident,
+                             std::optional<vision_host::Layout> grant)
     : cfg_(vcfg), llm_hidden_(llm_hidden), facts_(facts), paths_(paths), stream_(stream) {
     checkpoint::Bundle bundle(path);
     if (const gguf::File* gf = bundle.gguf(); gf != nullptr) {
         parse_vision_gguf_metadata(*gf, cfg_);
     }
-    validate_vision_config(cfg_);
-    SEPPIA_CHECK(llm_hidden_ > 0, "nemochonk::VisionEncoder: invalid llm_hidden");
-    const std::size_t d = static_cast<std::size_t>(cfg_.hidden);
-    const std::size_t inter = static_cast<std::size_t>(cfg_.ffn_hidden);
-    const std::size_t patch_in = static_cast<std::size_t>(3 * cfg_.patch_size * cfg_.patch_size);
-    const std::size_t merge_in =
-        static_cast<std::size_t>(cfg_.spatial_merge * cfg_.spatial_merge) * d;
-    const std::size_t llm_d = static_cast<std::size_t>(llm_hidden_);
-
-    Bump pro_b;
-    (void)vision_host::alloc_off(pro_b, d * patch_in * sizeof(uint16_t));
-    ln_pre_off_ = vision_host::alloc_off(pro_b, d * sizeof(float));
-    prologue_off_ = 0;
-    prologue_bytes_ = pro_b.offset;
-
-    Bump lay_b;
-    layer_off_.ln1_w = vision_host::alloc_off(lay_b, d * sizeof(float));
-    layer_off_.ln2_w = vision_host::alloc_off(lay_b, d * sizeof(float));
-    layer_off_.wq = vision_host::alloc_off(lay_b, d * d * sizeof(uint16_t));
-    layer_off_.wk = vision_host::alloc_off(lay_b, d * d * sizeof(uint16_t));
-    layer_off_.wv = vision_host::alloc_off(lay_b, d * d * sizeof(uint16_t));
-    layer_off_.wo = vision_host::alloc_off(lay_b, d * d * sizeof(uint16_t));
-    layer_off_.w_gate = vision_host::alloc_off(lay_b, inter * d * sizeof(uint16_t));
-    layer_off_.w_up = vision_host::alloc_off(lay_b, inter * d * sizeof(uint16_t));
-    layer_off_.w_down = vision_host::alloc_off(lay_b, d * inter * sizeof(uint16_t));
-    layers_off_ = prologue_bytes_;
-    layer_stride_bytes_ = lay_b.offset;
-
-    Bump ep_b;
-    epi_off_.pre_mm_norm_w = vision_host::alloc_off(ep_b, d * sizeof(float));
-    epi_off_.patch_merge_w = vision_host::alloc_off(ep_b, d * merge_in * sizeof(uint16_t));
-    epi_off_.adapter_in_w = vision_host::alloc_off(ep_b, llm_d * d * sizeof(uint16_t));
-    epi_off_.adapter_out_w = vision_host::alloc_off(ep_b, llm_d * llm_d * sizeof(uint16_t));
-    epilogue_off_ = layers_off_ + static_cast<std::size_t>(cfg_.num_layers) * layer_stride_bytes_;
-    epilogue_bytes_ = ep_b.offset;
-    total_bytes_ = epilogue_off_ + epilogue_bytes_;
-
-    std::byte* host = storage_.alloc_host(total_bytes_, "nemochonk_vision_unpinned", true);
+    layout_ = plan_vision_weights(cfg_, llm_hidden_);
+    const auto& [d, inter, patch_in, merge_in, llm_d] = layout_.dims;
+    vision_host::verify_layout(layout_.footprint(), grant);
+    std::byte* host = storage_.alloc_host(layout_.total_bytes, "nemochonk_vision_unpinned", true);
     load_bf16_matrix(bundle,
                      {"vision_encoder.patch_conv.weight",
                       "mm_embeddings.vision_encoder.patch_conv.weight", "v.patch_embd.weight"},
-                     d, patch_in, host + prologue_off_);
+                     d, patch_in, host + layout_.prologue_off);
     load_f32_vec(bundle,
                  {"vision_encoder.ln_pre.weight", "mm_embeddings.vision_encoder.ln_pre.weight",
                   "v.pre_ln.weight"},
-                 d, 1.0f, host + prologue_off_ + ln_pre_off_);
+                 d, 1.0f, host + layout_.prologue_off + layout_.ln_pre_off);
 
     vision_host::run_parallel_load(
         cfg_.num_layers,
         [&](int l) {
             std::byte* lb =
-                host + layers_off_ + static_cast<std::size_t>(l) * layer_stride_bytes_;
+                host + layout_.layers_off + static_cast<std::size_t>(l) * layout_.layer_stride_bytes;
             const std::string p0 = "vision_encoder.transformer.layers." + std::to_string(l) + ".";
             const std::string p1 = "mm_embeddings." + p0;
             const std::string gp = "v.blk." + std::to_string(l) + ".";
             load_f32_vec(bundle, {p0 + "attention_norm.weight", p1 + "attention_norm.weight",
                                   gp + "ln1.weight"},
-                         d, 1.0f, lb + layer_off_.ln1_w);
+                         d, 1.0f, lb + layout_.layer_off.ln1_w);
             load_f32_vec(bundle, {p0 + "ffn_norm.weight", p1 + "ffn_norm.weight", gp + "ln2.weight"},
-                         d, 1.0f, lb + layer_off_.ln2_w);
+                         d, 1.0f, lb + layout_.layer_off.ln2_w);
             load_bf16_matrix(bundle,
                              {p0 + "attention.wq.weight", p1 + "attention.wq.weight",
                               gp + "attn_q.weight"},
-                             d, d, lb + layer_off_.wq);
+                             d, d, lb + layout_.layer_off.wq);
             load_bf16_matrix(bundle,
                              {p0 + "attention.wk.weight", p1 + "attention.wk.weight",
                               gp + "attn_k.weight"},
-                             d, d, lb + layer_off_.wk);
+                             d, d, lb + layout_.layer_off.wk);
             load_bf16_matrix(bundle,
                              {p0 + "attention.wv.weight", p1 + "attention.wv.weight",
                               gp + "attn_v.weight"},
-                             d, d, lb + layer_off_.wv);
+                             d, d, lb + layout_.layer_off.wv);
             load_bf16_matrix(bundle,
                              {p0 + "attention.wo.weight", p1 + "attention.wo.weight",
                               gp + "attn_out.weight"},
-                             d, d, lb + layer_off_.wo);
+                             d, d, lb + layout_.layer_off.wo);
             load_bf16_matrix(bundle,
                              {p0 + "feed_forward.w1.weight", p1 + "feed_forward.w1.weight",
                               gp + "ffn_gate.weight"},
-                             inter, d, lb + layer_off_.w_gate);
+                             inter, d, lb + layout_.layer_off.w_gate);
             load_bf16_matrix(bundle,
                              {p0 + "feed_forward.w3.weight", p1 + "feed_forward.w3.weight",
                               gp + "ffn_up.weight"},
-                             inter, d, lb + layer_off_.w_up);
+                             inter, d, lb + layout_.layer_off.w_up);
             load_bf16_matrix(bundle,
                              {p0 + "feed_forward.w2.weight", p1 + "feed_forward.w2.weight",
                               gp + "ffn_down.weight"},
-                             d, inter, lb + layer_off_.w_down);
+                             d, inter, lb + layout_.layer_off.w_down);
         },
         [&] {
-            std::byte* eb = host + epilogue_off_;
+            std::byte* eb = host + layout_.epilogue_off;
             load_f32_vec(bundle,
                          {"pre_mm_projector_norm.weight",
                           "mm_embeddings.pre_mm_projector_norm.weight", "v.post_ln.weight",
                           "mm.norm.weight", "mm.input_norm.weight"},
-                         d, 1.0f, eb + epi_off_.pre_mm_norm_w);
+                         d, 1.0f, eb + layout_.epi_off.pre_mm_norm_w);
             load_bf16_matrix(bundle,
                              {"patch_merger.merging_layer.weight",
                               "mm_embeddings.patch_merger.merging_layer.weight",
                               "mm.patch_merger.weight"},
-                             d, merge_in, eb + epi_off_.patch_merge_w);
+                             d, merge_in, eb + layout_.epi_off.patch_merge_w);
             load_bf16_matrix(bundle,
                              {"vision_language_adapter.w_in.weight",
                               "vision_language_projection.0.weight", "mm.0.weight", "mm.1.weight"},
-                             llm_d, d, eb + epi_off_.adapter_in_w);
+                             llm_d, d, eb + layout_.epi_off.adapter_in_w);
             load_bf16_matrix(bundle,
                              {"vision_language_adapter.w_out.weight",
                               "vision_language_projection.2.weight", "mm.2.weight"},
-                             llm_d, llm_d, eb + epi_off_.adapter_out_w);
+                             llm_d, llm_d, eb + layout_.epi_off.adapter_out_w);
         });
 
     if (allow_resident) {
-        if (!storage_.try_promote_resident(stream_)) {
-            perf::state().note("vision_streaming",
-                               "nemochonk: Pixtral ViT weights kept in host RAM (streaming mode)");
-        }
+        storage_.promote_resident(stream_);
     } else {
         perf::state().note("vision_streaming",
                            "nemochonk: Pixtral ViT running in host-streaming mode");
@@ -234,8 +187,7 @@ void VisionEncoder::run_encode_pass(nn::Ctx& c, int height_px, int width_px,
     const int d = cfg_.hidden;
     const int inter = cfg_.ffn_hidden;
     const int merge_in = cfg_.spatial_merge * cfg_.spatial_merge * d;
-    const vision_host::StagePlan stage_plan =
-        vision_host::plan_stage(prologue_bytes_, layer_stride_bytes_, epilogue_bytes_);
+    const vision_host::StagePlan stage_plan = layout_.stage();
 
     const nn::Workspace stage_ws =
         c.alloc_ws(storage_.is_resident() ? 0u : stage_plan.total_bytes);
@@ -256,12 +208,12 @@ void VisionEncoder::run_encode_pass(nn::Ctx& c, int height_px, int width_px,
             CUDA_CHECK(cudaMemcpyAsync(rgb_f32_dev.data, resized_rgb, resized_elems * sizeof(float),
                                        cudaMemcpyHostToDevice, c.stream));
             const auto pro = streamer->begin_prologue_and_layer0(
-                storage_, stage, prologue_off_, prologue_bytes_, layers_off_, layer_stride_bytes_,
+                storage_, stage, layout_.prologue_off, layout_.prologue_bytes, layout_.layers_off, layout_.layer_stride_bytes,
                 cfg_.num_layers, c.stream);
             kernels_nc::pixtral_patch_conv(rgb_f32_dev.data, pro.data(), xn_dev.data, p.target_h,
                                            p.target_w, cfg_.patch_size, d, true, c.stream);
             kernels::norm::rms_norm(xn_dev.data,
-                                    reinterpret_cast<const float*>(pro.data() + ln_pre_off_),
+                                    reinterpret_cast<const float*>(pro.data() + layout_.ln_pre_off),
                                     p.n_patches, d, cfg_.norm_eps, x_dev.data, c.stream);
         }
     }
@@ -271,8 +223,8 @@ void VisionEncoder::run_encode_pass(nn::Ctx& c, int height_px, int width_px,
         const auto layer =
             c.is_measuring()
                 ? vision_host::LayerStreamer::Lease{}
-                : streamer->acquire_layer(storage_, l, cfg_.num_layers, stage, layers_off_,
-                                          layer_stride_bytes_, c.stream);
+                : streamer->acquire_layer(storage_, l, cfg_.num_layers, stage, layout_.layers_off,
+                                          layout_.layer_stride_bytes, c.stream);
         const std::byte* lb = layer.data();
 
         {
@@ -294,15 +246,15 @@ void VisionEncoder::run_encode_pass(nn::Ctx& c, int height_px, int width_px,
             auto attn_out = c.alloc<__nv_bfloat16>(seq_padded, d);
             if (!c.is_measuring()) {
                 kernels::norm::rms_norm(x_dev.data,
-                                        reinterpret_cast<const float*>(lb + layer_off_.ln1_w),
+                                        reinterpret_cast<const float*>(lb + layout_.layer_off.ln1_w),
                                         p.n_patches, d, cfg_.norm_eps, xn_dev.data, c.stream);
-                kernels::blas::bf16_gemm(xn_dev.data, d, lb + layer_off_.wq, d, q_dev.data, d,
+                kernels::blas::bf16_gemm(xn_dev.data, d, lb + layout_.layer_off.wq, d, q_dev.data, d,
                                          false, p.n_patches, d, d, blas_ws.data, blas_ws.bytes,
                                          c.stream, paths_.prefill_gemm, facts_.sms);
-                kernels::blas::bf16_gemm(xn_dev.data, d, lb + layer_off_.wk, d, k_dev.data, d,
+                kernels::blas::bf16_gemm(xn_dev.data, d, lb + layout_.layer_off.wk, d, k_dev.data, d,
                                          false, p.n_patches, d, d, blas_ws.data, blas_ws.bytes,
                                          c.stream, paths_.prefill_gemm, facts_.sms);
-                kernels::blas::bf16_gemm(xn_dev.data, d, lb + layer_off_.wv, d, v_dev.data, d,
+                kernels::blas::bf16_gemm(xn_dev.data, d, lb + layout_.layer_off.wv, d, v_dev.data, d,
                                          false, p.n_patches, d, d, blas_ws.data, blas_ws.bytes,
                                          c.stream, paths_.prefill_gemm, facts_.sms);
                 kernels_nc::pixtral_rope_2d_interleaved(q_dev.data, k_dev.data, p.grid_h, p.grid_w,
@@ -312,7 +264,7 @@ void VisionEncoder::run_encode_pass(nn::Ctx& c, int height_px, int width_px,
                                                      attn_out.data, q_pad.data, k_pad.data,
                                                      v_pad.data, p.n_patches, seq_padded,
                                                      cfg_.heads, cfg_.head_dim, c.stream);
-                kernels::blas::bf16_gemm(attn_out.data, d, lb + layer_off_.wo, d, xn_dev.data, d,
+                kernels::blas::bf16_gemm(attn_out.data, d, lb + layout_.layer_off.wo, d, xn_dev.data, d,
                                          false, p.n_patches, d, d, blas_ws.data, blas_ws.bytes,
                                          c.stream, paths_.prefill_gemm, facts_.sms);
                 kernels::norm::add_inplace(x_dev.data, xn_dev.data,
@@ -327,22 +279,22 @@ void VisionEncoder::run_encode_pass(nn::Ctx& c, int height_px, int width_px,
             auto up_dev = c.alloc<__nv_bfloat16>(mlp_chunk, inter);
             if (!c.is_measuring()) {
                 kernels::norm::rms_norm(x_dev.data,
-                                        reinterpret_cast<const float*>(lb + layer_off_.ln2_w),
+                                        reinterpret_cast<const float*>(lb + layout_.layer_off.ln2_w),
                                         p.n_patches, d, cfg_.norm_eps, xn_dev.data, c.stream);
                 for (int row = 0; row < p.n_patches; row += mlp_chunk) {
                     const int cur = std::min(mlp_chunk, p.n_patches - row);
                     const std::size_t row_off = static_cast<std::size_t>(row) * d;
                     __nv_bfloat16* const xn_row = xn_dev.data + row_off;
-                    kernels::blas::bf16_gemm(xn_row, d, lb + layer_off_.w_gate, d, gate_dev.data,
+                    kernels::blas::bf16_gemm(xn_row, d, lb + layout_.layer_off.w_gate, d, gate_dev.data,
                                              inter, false, cur, inter, d, blas_ws.data,
                                              blas_ws.bytes, c.stream, paths_.prefill_gemm,
                                              facts_.sms);
-                    kernels::blas::bf16_gemm(xn_row, d, lb + layer_off_.w_up, d, up_dev.data, inter,
+                    kernels::blas::bf16_gemm(xn_row, d, lb + layout_.layer_off.w_up, d, up_dev.data, inter,
                                              false, cur, inter, d, blas_ws.data, blas_ws.bytes,
                                              c.stream, paths_.prefill_gemm, facts_.sms);
                     kernels::norm::swiglu_split(gate_dev.data, up_dev.data, gate_dev.data,
                                                 static_cast<std::size_t>(cur) * inter, c.stream);
-                    kernels::blas::bf16_gemm(gate_dev.data, inter, lb + layer_off_.w_down, inter,
+                    kernels::blas::bf16_gemm(gate_dev.data, inter, lb + layout_.layer_off.w_down, inter,
                                              xn_row, d, false, cur, d, inter, blas_ws.data,
                                              blas_ws.bytes, c.stream, paths_.prefill_gemm,
                                              facts_.sms);
@@ -359,20 +311,20 @@ void VisionEncoder::run_encode_pass(nn::Ctx& c, int height_px, int width_px,
         auto pm_dev = c.alloc<__nv_bfloat16>(p.merged_tokens, d);
         auto ad1_dev = c.alloc<__nv_bfloat16>(p.merged_tokens, llm_hidden_);
         if (!c.is_measuring()) {
-            const auto ep = streamer->acquire_epilogue(storage_, stage, epilogue_off_,
-                                                       epilogue_bytes_, c.stream);
+            const auto ep = streamer->acquire_epilogue(storage_, stage, layout_.epilogue_off,
+                                                       layout_.epilogue_bytes, c.stream);
             const std::byte* ep_base = ep.data();
             kernels::norm::rms_norm(
-                x_dev.data, reinterpret_cast<const float*>(ep_base + epi_off_.pre_mm_norm_w),
+                x_dev.data, reinterpret_cast<const float*>(ep_base + layout_.epi_off.pre_mm_norm_w),
                 p.n_patches, d, cfg_.norm_eps, xn_dev.data, c.stream);
             kernels_nc::pixtral_patch_merge_channel_major(xn_dev.data, merged_dev.data, p.grid_h,
                                                           p.grid_w, d, cfg_.spatial_merge,
                                                           c.stream);
-            kernels::blas::bf16_gemm(merged_dev.data, merge_in, ep_base + epi_off_.patch_merge_w,
+            kernels::blas::bf16_gemm(merged_dev.data, merge_in, ep_base + layout_.epi_off.patch_merge_w,
                                      merge_in, pm_dev.data, d, false, p.merged_tokens, d, merge_in,
                                      blas_ws.data, blas_ws.bytes, c.stream, paths_.prefill_gemm,
                                      facts_.sms);
-            kernels::blas::bf16_gemm(pm_dev.data, d, ep_base + epi_off_.adapter_in_w, d,
+            kernels::blas::bf16_gemm(pm_dev.data, d, ep_base + layout_.epi_off.adapter_in_w, d,
                                      ad1_dev.data, llm_hidden_, false, p.merged_tokens, llm_hidden_,
                                      d, blas_ws.data, blas_ws.bytes, c.stream, paths_.prefill_gemm,
                                      facts_.sms);
@@ -385,7 +337,7 @@ void VisionEncoder::run_encode_pass(nn::Ctx& c, int height_px, int width_px,
                                           static_cast<std::size_t>(p.merged_tokens) * llm_hidden_,
                                           c.stream);
             }
-            kernels::blas::bf16_gemm(ad1_dev.data, llm_hidden_, ep_base + epi_off_.adapter_out_w,
+            kernels::blas::bf16_gemm(ad1_dev.data, llm_hidden_, ep_base + layout_.epi_off.adapter_out_w,
                                      llm_hidden_, out_dev, llm_hidden_, false, p.merged_tokens,
                                      llm_hidden_, llm_hidden_, blas_ws.data, blas_ws.bytes,
                                      c.stream, paths_.prefill_gemm, facts_.sms);

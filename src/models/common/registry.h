@@ -2,6 +2,7 @@
 
 #include "seppia/memory_plan.h"
 #include "models/common/model.h"
+#include "models/common/vision/layout.h"
 
 #include <filesystem>
 #include <memory>
@@ -49,6 +50,11 @@ struct FootprintProbeInput {
     int drafter_vocab_override = 0;
 };
 
+struct VisionSource {
+    std::optional<std::filesystem::path> path;
+    vision_host::Layout layout{};
+};
+
 using RuntimeFactory = std::unique_ptr<ModelRuntime> (*)(const RuntimeConfig&, edit::Plan);
 
 struct FamilyCaps {
@@ -82,6 +88,7 @@ struct Family {
     Sampling (*default_sampling)() = nullptr;
     FamilyCaps caps{};
     draft::Kind (*drafter_for_path)(const std::filesystem::path&) = nullptr;
+    vision_host::Layout (*probe_vision)(const checkpoint::Bundle&, const FootprintProbeInput&) = nullptr;
 };
 
 static_assert(std::is_trivially_copyable_v<Family>);
@@ -96,6 +103,9 @@ ArchFamily classify_arch(std::string_view name) noexcept;
 DetectedModel detect_model(const std::filesystem::path& model_path);
 std::optional<std::filesystem::path> discover_sidecar_drafter(
     ArchFamily family, const std::filesystem::path& model_path);
+VisionSource resolve_vision(ArchFamily family, const FootprintProbeInput& in);
+gpu::ModelFootprint probe_footprint(const DetectedModel& detected, const FootprintProbeInput& in,
+                                    const VisionSource& vision);
 gpu::ModelFootprint probe_footprint(const DetectedModel& detected, const FootprintProbeInput& in);
 text::ChatFormat load_chat_format(const std::filesystem::path& model_path);
 

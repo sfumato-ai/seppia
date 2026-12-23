@@ -1097,7 +1097,8 @@ gpu::PlanRequest build_plan_request(const ResolvedOptions& resolved, bool has_dr
         [](const LoraAdapterSpec& l) noexcept { return l.mode == LoraMode::dynamic; });
     req.is_embed_host = resolved.options.overrides.is_embed_host;
     req.vision_mode = resolved.profile.vision_mode;
-    req.is_vision_explicit = resolved.options.overrides.vision_mode.has_value();
+    req.is_vision_explicit = resolved.options.overrides.vision_mode.has_value() ||
+                             resolved.options.vision_path.has_value();
     req.has_drafter = has_drafter;
     req.dense_repack = resolved.options.overrides.dense_repack;
     req.ple_io = resolved.options.ple_io;
@@ -1128,6 +1129,11 @@ models::RuntimeConfig build_runtime_config(const MemoryPlanResult& selection,
         cfg.loras.emplace_back(lora.path, lora.strength);
     }
     cfg.vision_mode = memory_plan.vision_mode;
+    if (cfg.vision_mode != gpu::VisionMode::off && selection.footprint.vision_bytes) {
+        cfg.vision_layout = models::vision_host::Layout{selection.footprint.vision_bytes,
+                                                       selection.footprint.vision_dynamic_peak_bytes,
+                                                       resolved.profile.precision.vision};
+    }
     cfg.is_vision_explicit =
         (resolved.options.overrides.vision_mode.has_value() &&
          *resolved.options.overrides.vision_mode != gpu::VisionMode::off) ||
@@ -1252,6 +1258,22 @@ MemoryPlanResult plan_model_memory(const Options& options, models::DetectedModel
     auto probe = build_footprint_probe_input(resolved, out.detected, wants_drafter);
     probe.facts = out.facts;
     probe.supports_nvfp4_gemm = primary.supports_nvfp4_gemm;
+    const auto vision = models::resolve_vision(out.detected.family, probe);
+    if (!vision.path) {
+        if (options.overrides.vision_mode && *options.overrides.vision_mode != gpu::VisionMode::off) {
+            throw std::invalid_argument("requested vision unavailable: no compatible checkpoint");
+        }
+        resolved.profile.vision_mode = gpu::VisionMode::off;
+    } else {
+        const auto family = out.detected.family;
+        if (!options.overrides.vision_mode &&
+            (family == models::ArchFamily::qwen4 || family == models::ArchFamily::qwen35) &&
+            env::flag("SEPPIA_VISION_RESIDENT").value_or(false)) {
+            resolved.options.overrides.vision_mode = gpu::VisionMode::resident;
+            resolved.profile.vision_mode = gpu::VisionMode::resident;
+        }
+        resolved.profile.precision.vision = vision.layout.format;
+    }
     if (!wants_drafter) probe.drafter_path.reset();
     settings.weights_path = probe.drafter_path;
     out.has_dflash2_path = settings.weights_path &&
@@ -1264,13 +1286,13 @@ MemoryPlanResult plan_model_memory(const Options& options, models::DetectedModel
         probe.has_drafter = false;
         probe.profile.drafter = draft::Kind::none;
         probe.drafter_path.reset();
-        return models::probe_footprint(out.detected, probe);
+        return models::probe_footprint(out.detected, probe, vision);
     };
     const bool declared = model.has_mtp || model.num_nextn_predict_layers > 0;
     const bool may_have_weights = declared || settings.weights_path || !probe.model_path.empty() ||
                                   !probe.extra_weights.empty() || options.overrides.drafter;
     out.footprint = wants_drafter && may_have_weights
-                        ? models::probe_footprint(out.detected, probe) : without_drafter();
+                        ? models::probe_footprint(out.detected, probe, vision) : without_drafter();
     const bool native = declared ||
                         (!settings.weights_path && out.footprint.drafter.storage.minimum_bytes > 0);
     DrafterResolution choice{};
@@ -1344,6 +1366,7 @@ MemoryPlanResult plan_model_memory(const Options& options, models::DetectedModel
     }
     resolved.profile.is_embed_host = plan.is_embed_host;
     resolved.profile.vision_mode = plan.vision_mode;
+    if (plan.vision_mode != gpu::VisionMode::off) resolved.options.vision_path = vision.path;
     resolved.profile.precision.kv = plan.resolved_kv_format;
     resolved.weight_policy = resolve_weight_policy(
         options, resolved.profile.precision.dense, plan.is_embed_host, model);

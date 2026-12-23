@@ -3,6 +3,7 @@
 #include "core/dma_batch.h"
 #include "core/perf.h"
 #include "models/common/batch.h"
+#include "models/common/vision/layout.h"
 #include "seppia/draft.h"
 #include "seppia/edit.h"
 #include "seppia/engine.h"
@@ -80,6 +81,7 @@ struct RuntimeConfig {
     std::vector<std::pair<std::filesystem::path, float>> loras;
     gpu::VisionMode vision_mode = gpu::VisionMode::resident;
     bool is_vision_explicit = false;
+    std::optional<vision_host::Layout> vision_layout;
     ModelConfig model = ModelConfig::inkling2_mini();
     gpu::Facts facts{};
     gpu::Profile profile{};

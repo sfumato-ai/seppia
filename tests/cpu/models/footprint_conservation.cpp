@@ -951,7 +951,8 @@ void test_all_families_safetensors_and_gguf_conservation() {
         SEPPIA_TEST_EQ(fp_st.pruned_unembed_bytes, std::size_t{0});
         SEPPIA_TEST_EQ(fp_st.embed_bytes, expected_aligned(embed_b.size()));
         SEPPIA_TEST_EQ(fp_st.lm_head_bytes, expected_aligned(head_b.size()));
-        SEPPIA_TEST_EQ(fp_st.vision_bytes, expected_aligned(vision_b.size()));
+        SEPPIA_TEST_EQ(fp_st.vision_bytes, 0u);
+        SEPPIA_TEST_EQ(fp_st.vision_dynamic_peak_bytes, 0u);
         if (spec.has_host_table) {
             SEPPIA_TEST_EQ(fp_st.aux_mmap_bytes, host_b.size());
         }
@@ -995,27 +996,12 @@ void test_all_families_safetensors_and_gguf_conservation() {
 
         const gpu::ModelFootprint fp_g = probe_footprint(det_g, in_g);
         check_weights(spec, k_bf16, fp_g);
+        SEPPIA_TEST_EQ(fp_g.vision_bytes, 0u);
+        SEPPIA_TEST_EQ(fp_g.vision_dynamic_peak_bytes, 0u);
         if (spec.auto_mmproj) {
-            const auto payload = fs::file_size(gguf_dir / "mmproj-BF16.gguf");
-            SEPPIA_TEST_EQ(fp_g.vision_bytes, payload);
-            const auto dev = test_fixtures::make_device(0, 24, 24064, 8, 6, 82, 936);
-            const auto cards = std::span{&dev, 1u};
-            const auto host = test_fixtures::make_host();
-            auto req = fixed_request(kv::Format::bf16);
-            req.is_vision_explicit = true;
-            const auto off = gpu::plan_memory(cards, host, fp_g, req);
-            require_feasible(off);
-            for (const auto mode : {gpu::VisionMode::resident, gpu::VisionMode::dynamic}) {
-                req.vision_mode = mode;
-                const auto plan = gpu::plan_memory(cards, host, fp_g, req);
-                require_feasible(plan);
-                SEPPIA_TEST_EQ(plan.vision_mode, mode);
-                SEPPIA_TEST_EQ(plan.cards[0].static_weights_bytes,
-                               off.cards[0].static_weights_bytes +
-                                   (mode == gpu::VisionMode::resident ? payload : 0u));
-            }
-        } else {
-            SEPPIA_TEST_EQ(fp_g.vision_bytes, 0u);
+            auto forced = in_g;
+            forced.vision_path = gguf_dir / "mmproj-BF16.gguf";
+            SEPPIA_TEST_THROWS((void)probe_footprint(det_g, forced), std::invalid_argument);
         }
 
         FootprintProbeInput in_pruned = in_g;

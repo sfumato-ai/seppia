@@ -2,6 +2,7 @@
 
 #include "core/memory.h"
 #include "models/common/vision.h"
+#include "models/deepseek/vision_layout.h"
 #include "models/deepseek/arch.h"
 #include "models/deepseek/probe.h"
 #include "seppia/gpu_facts.h"
@@ -37,29 +38,12 @@ void vit_pack_image_tokens(const void* merged_bf16, int llm_h, int llm_w, int ll
 
 }  // namespace vk
 
-struct VisionLayerLayout {
-    std::size_t ln1_w = 0;
-    std::size_t ln2_w = 0;
-    std::size_t wqkv = 0;
-    std::size_t wo = 0;
-    std::size_t w_gate_up = 0;
-    std::size_t w_down = 0;
-};
-
-struct VisionEpilogueLayout {
-    std::size_t post_ln_w = 0;
-    std::size_t aligner_fc1 = 0;
-    std::size_t aligner_fc2 = 0;
-    std::size_t img_start = 0;
-    std::size_t img_newline = 0;
-    std::size_t img_end = 0;
-};
-
 class VisionEncoder {
   public:
     VisionEncoder(const std::filesystem::path& path, const VisionConfig& vcfg, int llm_hidden,
                   const gpu::Facts& facts, const gpu::Paths& paths, Stream stream,
-                  bool allow_resident = false);
+                  bool allow_resident = false,
+                  std::optional<vision_host::Layout> grant = std::nullopt);
     ~VisionEncoder() noexcept = default;
     VisionEncoder(const VisionEncoder&) = delete;
     VisionEncoder& operator=(const VisionEncoder&) = delete;
@@ -69,7 +53,7 @@ class VisionEncoder {
     bool loaded() const noexcept { return has_weights_; }
     bool is_resident() const noexcept { return storage_.is_resident(); }
     const VisionConfig& config() const noexcept { return cfg_; }
-    std::size_t host_bytes() const noexcept { return is_resident() ? 0 : total_bytes_; }
+    std::size_t host_bytes() const noexcept { return is_resident() ? 0 : layout_.total_bytes; }
 
   private:
     VisionConfig cfg_{};
@@ -79,19 +63,8 @@ class VisionEncoder {
     Stream stream_ = nullptr;
     vision_host::WeightStorage storage_;
     vision_host::LayerStreamer streamer_;
-    std::size_t prologue_off_ = 0;
-    std::size_t prologue_bytes_ = 0;
-    std::size_t layers_off_ = 0;
-    std::size_t layer_stride_bytes_ = 0;
-    std::size_t epilogue_off_ = 0;
-    std::size_t epilogue_bytes_ = 0;
-    std::size_t total_bytes_ = 0;
-    VisionLayerLayout layer_off_{};
-    VisionEpilogueLayout epi_off_{};
+    VisionLayout layout_{};
     bool has_weights_ = false;
 };
-
-bool has_vision_weights(const std::filesystem::path& path);
-std::optional<std::filesystem::path> find_vision_weights(const std::filesystem::path& model_path);
 
 }  // namespace seppia::models::deepseek

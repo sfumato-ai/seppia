@@ -2,6 +2,8 @@
 
 #include "core/checkpoint.h"
 #include "core/gguf.h"
+#include "models/common/registry.h"
+#include "models/common/vision/vit_merger_layout.h"
 
 #include <array>
 #include <cstdint>
@@ -64,6 +66,15 @@ bool has_vision_markers(const gguf::File& file) noexcept {
 }
 
 }  // namespace
+
+vision_host::Layout probe_merger(const checkpoint::Bundle& bundle, const FootprintProbeInput& in) {
+    if (!has_merger(bundle, in.config.hidden)) return {};
+    auto fmt = in.profile.precision.vision;
+    if (fmt == gpu::VisionFormat::auto_pick) {
+        fmt = in.facts.has_fp8 ? gpu::VisionFormat::fp8 : gpu::VisionFormat::int8;
+    }
+    return plan_vision_weights(fmt).footprint();
+}
 
 int mmproj_out_hidden_size(const gguf::File& file) noexcept {
     for (const std::string_view key : k_out_hidden_kv_keys) {

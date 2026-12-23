@@ -339,6 +339,7 @@ target_link_libraries(seppia_model_nemochonk_host PRIVATE seppia_models_common_h
 seppia_static_library(seppia_model_muse_glimmer_host
   src/models/muse_glimmer/names.cpp
   src/models/muse_glimmer/probe.cpp
+  src/models/muse_glimmer/vision_layout.cpp
   src/models/muse_glimmer/prompt.cpp
 )
 target_link_libraries(seppia_model_muse_glimmer_host PUBLIC seppia_core_host seppia_gpu_host seppia_weights seppia_text)
@@ -1073,6 +1074,12 @@ if(SEPPIA_BUILD_TESTS)
                   seppia_model_qwen4_host seppia_model_qwen35_host seppia_model_nemochonk_host
                   seppia_model_deepseek_host seppia_model_inkling2_host seppia_text nlohmann_json::nlohmann_json)
   target_sources(test_gpu_admission_regressions PRIVATE "${PROJECT_SOURCE_DIR}/src/cli/args.cpp"
+                 "${PROJECT_SOURCE_DIR}/src/cli/plan_core.cpp")
+  seppia_add_test(cpu models_vision_admission tests/cpu/models/vision_admission.cpp
+                  seppia_gpu_host seppia_engine_host seppia_models_common_host seppia_models_registry_host
+                  seppia_model_qwen4_host seppia_model_qwen35_host seppia_model_nemochonk_host
+                  seppia_model_deepseek_host seppia_model_inkling2_host seppia_text nlohmann_json::nlohmann_json)
+  target_sources(test_models_vision_admission PRIVATE "${PROJECT_SOURCE_DIR}/src/cli/args.cpp"
                  "${PROJECT_SOURCE_DIR}/src/cli/plan_core.cpp")
   if(SEPPIA_ENABLE_CUDA)
     set(_seppia_rm_models_common seppia_models_common)

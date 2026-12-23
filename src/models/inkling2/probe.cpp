@@ -1,4 +1,5 @@
 #include "models/inkling2/probe.h"
+#include "models/inkling2/vision_layout.h"
 
 #include "models/common/dflash2_config.h"
 #include "models/common/footprint.h"
@@ -184,7 +185,6 @@ constexpr TensorNamingSchema k_inkling2_schema{
     .head_stems = k_inkling2_head_stems,
     .drafter_prefixes = k_inkling2_drafter_prefixes,
     .layer_prefixes = k_inkling2_layer_prefixes,
-    .auto_discover_mmproj = true,
 };
 
 bool is_dspark_checkpoint(const std::filesystem::path& path) {
@@ -281,6 +281,20 @@ void validate_gguf_metadata(const gguf::File& file) {
     parse_gguf(file, pfx, cfg);
 }
 
+static vision_host::Layout probe_vision(const checkpoint::Bundle& bundle,
+                                        const FootprintProbeInput& in) {
+    if (in.config.hidden != k_hidden ||
+        !vision_host::find_first(bundle, {"model.visual.backbone.embeddings.patch_embedding.weight",
+                                          "v.patch_embd.weight"}) ||
+        !vision_host::has_projection(bundle, {"model.visual.proj_out.weight", "mm.proj_out.weight",
+                                              "mm.2.weight"}, k_hidden, kernels::vision::k_merged)) {
+        return {};
+    }
+    const auto fmt = in.profile.precision.vision;
+    return plan_vision_weights(fmt == gpu::VisionFormat::auto_pick ? gpu::VisionFormat::int8 : fmt)
+        .footprint();
+}
+
 const Family& family() noexcept {
     static constexpr Family k_family{
         .id = ArchFamily::inkling2,
@@ -305,6 +319,7 @@ const Family& family() noexcept {
                 .max_verify_nodes = 16,
             },
         .drafter_for_path = &drafter_for_path,
+        .probe_vision = &probe_vision,
     };
     return k_family;
 }

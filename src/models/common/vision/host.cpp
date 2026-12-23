@@ -5,10 +5,8 @@
 #include "core/convert.h"
 #include "core/math.h"
 #include "core/os.h"
-#include "core/parse.h"
 #include "core/perf.h"
 #include "models/common/nvfp4_reorder.h"
-#include "seppia/vram.h"
 
 #include <cuda_runtime.h>
 
@@ -47,16 +45,7 @@ std::byte* WeightStorage::alloc_host(std::size_t bytes, const char* note_reason,
     return base;
 }
 
-bool WeightStorage::try_promote_resident(Stream stream, std::size_t headroom_bytes) {
-    std::size_t usable_vram = 0;
-    try {
-        usable_vram = vram::usable_bytes(-1, 0, 0);
-    } catch (...) {
-        return false;
-    }
-    if (usable_vram <= total_bytes + headroom_bytes) {
-        return false;
-    }
+void WeightStorage::promote_resident(Stream stream) {
     cuda::DeviceBuffer dev(total_bytes);
     CUDA_CHECK(cudaMemcpyAsync(dev.data(), host_base(), total_bytes, cudaMemcpyHostToDevice,
                                stream));
@@ -65,7 +54,6 @@ bool WeightStorage::try_promote_resident(Stream stream, std::size_t headroom_byt
     host_pinned = cuda::PinnedHost{};
     host_fallback.clear();
     host_fallback.shrink_to_fit();
-    return true;
 }
 
 LayerStreamer::Lease::Lease(LayerStreamer* owner, const std::byte* ptr, Kind kind,
@@ -148,8 +136,8 @@ LayerStreamer::Lease LayerStreamer::begin_prologue_and_layer0(
                  "LayerStreamer::begin_prologue_and_layer0: prologue range out of bounds");
     if (num_layers > 0) {
         SEPPIA_CHECK(layers_off <= st.total_bytes &&
-                         layer_stride_bytes <= st.total_bytes - layers_off,
-                     "LayerStreamer::begin_prologue_and_layer0: layer 0 range out of bounds");
+                         layer_stride_bytes <= (st.total_bytes - layers_off) / num_layers,
+                     "LayerStreamer::begin_prologue_and_layer0: layer range out of bounds");
     }
     if (st.is_resident()) {
         has_active_lease_ = true;
@@ -192,10 +180,11 @@ LayerStreamer::Lease LayerStreamer::acquire_layer(const WeightStorage& st, int i
     check_pending_error();
     SEPPIA_CHECK(!has_active_lease_, "LayerStreamer::acquire_layer: previous lease still active");
     SEPPIA_CHECK(i >= 0 && i < num_layers, "LayerStreamer::acquire_layer: layer index out of range");
-    const std::size_t cur_off = layers_off + static_cast<std::size_t>(i) * layer_stride_bytes;
-    SEPPIA_CHECK(cur_off <= st.total_bytes && layer_stride_bytes <= st.total_bytes - cur_off,
+    SEPPIA_CHECK(layers_off <= st.total_bytes &&
+                     layer_stride_bytes <= (st.total_bytes - layers_off) / num_layers,
                  "LayerStreamer::acquire_layer: layer range out of bounds");
     if (st.is_resident()) {
+        const std::size_t cur_off = layers_off + static_cast<std::size_t>(i) * layer_stride_bytes;
         has_active_lease_ = true;
         return Lease(this, st.resident_base() + cur_off, Lease::Kind::resident, nullptr);
     }
@@ -207,8 +196,6 @@ LayerStreamer::Lease LayerStreamer::acquire_layer(const WeightStorage& st, int i
     if (i + 1 < num_layers) {
         const std::size_t nxt_off =
             layers_off + static_cast<std::size_t>(i + 1) * layer_stride_bytes;
-        SEPPIA_CHECK(nxt_off <= st.total_bytes && layer_stride_bytes <= st.total_bytes - nxt_off,
-                     "LayerStreamer::acquire_layer: next layer range out of bounds");
         wait_epilogue_if_recorded();
         compute_done_[nxt].wait(copy_stream_.get());
         if (layer_stride_bytes > 0) {
@@ -248,27 +235,6 @@ LayerStreamer::Lease LayerStreamer::acquire_epilogue(const WeightStorage& st,
     h2d_done_[0].wait(compute_stream);
     has_active_lease_ = true;
     return Lease(this, stage.base, Lease::Kind::epilogue, compute_stream);
-}
-
-std::size_t matrix_bytes(std::size_t rows, std::size_t cols, gpu::VisionFormat fmt) noexcept {
-    if (fmt == gpu::VisionFormat::bf16) return rows * cols * sizeof(uint16_t);
-    if (fmt == gpu::VisionFormat::int4 || fmt == gpu::VisionFormat::nvfp4) return rows * (cols / 2);
-    return rows * cols;
-}
-
-std::size_t alloc_off(Bump& b, std::size_t bytes) noexcept {
-    const std::size_t off = math::align_up(b.offset, k_align_bytes);
-    b.offset = off;
-    (void)b.alloc<std::byte>(bytes, k_align_bytes);
-    return off;
-}
-
-const checkpoint::TensorInfo* find_first(const checkpoint::Bundle& b,
-                                         std::initializer_list<std::string_view> names) noexcept {
-    for (std::string_view n : names) {
-        if (const auto* t = b.find(n)) return t;
-    }
-    return nullptr;
 }
 
 const checkpoint::TensorInfo& require_first(const checkpoint::Bundle& b,
@@ -580,57 +546,6 @@ void run_parallel_load(int num_layers, const std::function<void(int)>& load_laye
     }
     for (auto& th : workers) th.join();
     if (err_ptr) std::rethrow_exception(err_ptr);
-}
-
-std::optional<std::filesystem::path> find_mmproj_weights(
-    const std::filesystem::path& model_path,
-    const std::function<bool(const std::filesystem::path&)>& has_weights) {
-    std::error_code ec;
-    if (model_path.empty() || !std::filesystem::exists(model_path, ec)) return std::nullopt;
-    try {
-        if (has_weights(model_path)) return model_path;
-    } catch (...) {
-    }
-    auto rank_mmproj = [](const std::filesystem::path& p) {
-        const std::string low = parse::ascii_lower(os::path_utf8(p.filename()));
-        if (low.find("bf16") != std::string::npos) return 0;
-        if (low.find("f16") != std::string::npos) return 1;
-        if (low.find("f32") != std::string::npos) return 2;
-        return 3;
-    };
-    auto scan_dir = [&](const std::filesystem::path& dir) -> std::optional<std::filesystem::path> {
-        std::error_code dir_ec;
-        if (dir.empty() || !std::filesystem::is_directory(dir, dir_ec)) return std::nullopt;
-        std::vector<std::filesystem::path> matches;
-        for (const auto& entry : std::filesystem::directory_iterator(dir, dir_ec)) {
-            if (dir_ec || !entry.is_regular_file(dir_ec)) continue;
-            const std::string name = parse::ascii_lower(os::path_utf8(entry.path().filename()));
-            if (name.rfind("mmproj", 0) == 0 && name.size() > 5 &&
-                name.compare(name.size() - 5, 5, ".gguf") == 0) {
-                matches.push_back(entry.path());
-            }
-        }
-        std::sort(matches.begin(), matches.end(), [&](const auto& a, const auto& b) {
-            const int ra = rank_mmproj(a);
-            const int rb = rank_mmproj(b);
-            return ra != rb ? (ra < rb)
-                            : (os::path_utf8(a.filename()) < os::path_utf8(b.filename()));
-        });
-        for (const auto& cand : matches) {
-            try {
-                if (has_weights(cand)) return cand;
-            } catch (...) {
-            }
-        }
-        return std::nullopt;
-    };
-    const std::filesystem::path dir =
-        std::filesystem::is_directory(model_path, ec) ? model_path : model_path.parent_path();
-    if (auto found = scan_dir(dir)) return found;
-    if (dir.has_parent_path()) {
-        if (auto found = scan_dir(dir.parent_path())) return found;
-    }
-    return std::nullopt;
 }
 
 }

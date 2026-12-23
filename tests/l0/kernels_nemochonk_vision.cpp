@@ -4,6 +4,7 @@
 #include "l0_common.h"
 #include "models/nemochonk/arch.h"
 #include "models/nemochonk/kernels.h"
+#include "models/nemochonk/probe.h"
 #include "models/nemochonk/vision.h"
 
 #include <cuda_bf16.h>
@@ -250,7 +251,7 @@ void test_pixtral_vision_encoder_gguf_mmproj(const gpu::Facts& facts, Stream str
         w.write_to(mmproj_path);
     }
 
-    const auto found = nc::find_vision_weights(dummy_model);
+    const auto found = nc::find_mmproj_gguf(dummy_model);
     SEPPIA_TEST_CHECK(found.has_value());
     SEPPIA_TEST_EQ(*found, mmproj_path);
 

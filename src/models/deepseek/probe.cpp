@@ -1,4 +1,5 @@
 #include "models/deepseek/probe.h"
+#include "models/deepseek/vision_layout.h"
 
 #include "core/check.h"
 #include "core/checkpoint.h"
@@ -525,7 +526,6 @@ constexpr TensorNamingSchema k_deepseek_schema{
     .drafter_prefixes = k_deepseek_drafter_prefixes,
     .layer_prefixes = k_deepseek_layer_prefixes,
     .host_table_markers = k_deepseek_host_table_markers,
-    .auto_discover_mmproj = true,
 };
 
 draft::Kind drafter_for_path(const std::filesystem::path& path) {
@@ -627,6 +627,18 @@ kv::Format validate_runtime_contract(kv::Format kv_fmt, const edit::Plan& edit_p
     return kv_fmt;
 }
 
+static vision_host::Layout probe_vision(const checkpoint::Bundle& bundle,
+                                        const FootprintProbeInput& in) {
+    if (!vision_host::find_first(bundle, {"vision_model.patch_embed.proj.weight",
+                                          "vision_tower.patch_embed.weight", "v.patch_embd.weight"})) {
+        return {};
+    }
+    if (!vision_host::has_projection(bundle, {"aligner.fc2.weight", "mm.2.weight"},
+                                     in.config.hidden, in.config.hidden)) return {};
+    const auto schedule = Schedule::from_model_path(in.model_path, in.config);
+    return plan_vision_weights(schedule.vision, in.config.hidden).footprint();
+}
+
 const Family& family() noexcept {
     static constexpr Family k_family{
         .id = ArchFamily::deepseek,
@@ -649,6 +661,7 @@ const Family& family() noexcept {
                 .max_verify_nodes = 8,
             },
         .drafter_for_path = &drafter_for_path,
+        .probe_vision = &probe_vision,
     };
     return k_family;
 }

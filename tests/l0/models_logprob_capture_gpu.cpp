@@ -3,7 +3,7 @@
 #include "core/perf.h"
 #include "models/common/logprob_capture.h"
 #include "models/common/sampler.h"
-#include "models/common/vision.h"
+#include "core/checkpoint.h"
 
 #include <cmath>
 #include <filesystem>
@@ -218,19 +218,15 @@ void test_r6b_sampler_zero_init_concurrent_bias_and_pinned_logprobs(GpuContext& 
             std::ofstream f(model_gguf, std::ios::binary);
             f << "GGUF";
         }
-        const auto is_mmproj_file = [](const fs::path& p) {
-            return p.filename().string().find("mmproj") != std::string::npos;
-        };
-        SEPPIA_TEST_CHECK(
-            !models::vision_host::find_mmproj_weights(model_gguf, is_mmproj_file).has_value());
+        SEPPIA_TEST_CHECK(checkpoint::discover_sidecar_ggufs(model_gguf, &checkpoint::is_mmproj_gguf).empty());
         const fs::path mmproj_gguf = tmp.child("mmproj-model-f16.gguf");
         {
             std::ofstream f(mmproj_gguf, std::ios::binary);
             f << "GGUF";
         }
-        const auto found = models::vision_host::find_mmproj_weights(model_gguf, is_mmproj_file);
-        SEPPIA_TEST_CHECK(found.has_value());
-        SEPPIA_TEST_EQ(found->filename().string(), std::string("mmproj-model-f16.gguf"));
+        const auto found = checkpoint::discover_sidecar_ggufs(model_gguf, &checkpoint::is_mmproj_gguf);
+        SEPPIA_TEST_EQ(found.size(), 1u);
+        SEPPIA_TEST_EQ(found.front(), mmproj_gguf);
     }
 }
 

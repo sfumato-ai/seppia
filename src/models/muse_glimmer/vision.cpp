@@ -159,138 +159,6 @@ std::vector<float> resize_lanczos3_norm(const uint8_t* rgb, int src_h, int src_w
     return out;
 }
 
-struct ResolvedLinear {
-    std::string weight_name;
-    std::string scale_name;
-    std::string scale2_name;
-    std::string bias_name;
-    weights::DenseFormat format = weights::DenseFormat::bf16;
-    bool is_ct_nvfp4 = false;
-    bool is_modelopt_nvfp4 = false;
-    bool is_mxfp8 = false;
-    bool is_raw_quant = false;
-    bool is_q8_0_split = false;
-    bool has_bias = false;
-    std::size_t data_bytes = 0;
-    std::size_t scales_bytes = 0;
-    std::size_t bias_bytes = 0;
-    int rows = 0;
-    int cols = 0;
-};
-
-std::string strip_weight_tail(std::string_view name) {
-    if (name.ends_with(".weight")) return std::string(name.substr(0, name.size() - 7u));
-    if (name.ends_with(".weight_packed")) return std::string(name.substr(0, name.size() - 14u));
-    return std::string(name);
-}
-
-ResolvedLinear inspect_linear(const checkpoint::Bundle& b,
-                              std::initializer_list<std::string_view> weight_candidates,
-                              std::initializer_list<std::string_view> bias_candidates, int rows,
-                              int cols) {
-    ResolvedLinear r{};
-    r.rows = rows;
-    r.cols = cols;
-
-    const checkpoint::TensorInfo* bias_ti = vision_host::find_first(b, bias_candidates);
-    if (bias_ti != nullptr) {
-        r.bias_name = bias_ti->name;
-        r.has_bias = true;
-        r.bias_bytes = static_cast<std::size_t>(rows) * sizeof(uint16_t);
-    }
-
-    const checkpoint::TensorInfo* w_ti = vision_host::find_first(b, weight_candidates);
-    if (w_ti == nullptr) {
-        for (std::string_view cand : weight_candidates) {
-            const std::string stem = strip_weight_tail(cand);
-            if (auto ct = model::detect_ct_nvfp4(b, stem); ct.has_value()) {
-                r.weight_name = ct->weight_packed;
-                r.scale_name = ct->weight_scale;
-                r.scale2_name = ct->weight_global_scale;
-                r.format = weights::DenseFormat::nvfp4;
-                r.is_ct_nvfp4 = true;
-                r.data_bytes = static_cast<std::size_t>(rows) * static_cast<std::size_t>(cols / 2);
-                r.scales_bytes =
-                    static_cast<std::size_t>(rows) * static_cast<std::size_t>(cols / 16);
-                return r;
-            }
-        }
-        SEPPIA_CHECK(false, "muse_glimmer::vision: missing required linear tensor");
-    }
-
-    r.weight_name = w_ti->name;
-    const std::string stem = strip_weight_tail(w_ti->name);
-
-    if (b.container() != weights::Container::gguf) {
-        if (auto mo = model::detect_modelopt_nvfp4(b, stem); mo.has_value()) {
-            r.weight_name = mo->weight;
-            r.scale_name = mo->weight_scale;
-            r.scale2_name = mo->weight_scale_2;
-            r.format = weights::DenseFormat::nvfp4;
-            r.is_modelopt_nvfp4 = true;
-            r.data_bytes = static_cast<std::size_t>(rows) * static_cast<std::size_t>(cols / 2);
-            r.scales_bytes = static_cast<std::size_t>(rows) * static_cast<std::size_t>(cols / 16);
-            return r;
-        }
-        if (w_ti->storage == weights::Storage::fp8_e4m3) {
-            const std::string s_inv = stem + ".weight_scale_inv";
-            const checkpoint::TensorInfo* sc_ti = b.find(s_inv);
-            if (sc_ti != nullptr && weights::is_e8m0_scale_storage(sc_ti->storage) &&
-                (cols % 32) == 0 &&
-                sc_ti->bytes ==
-                    static_cast<std::size_t>(rows) * static_cast<std::size_t>(cols / 32)) {
-                r.scale_name = s_inv;
-                r.format = weights::DenseFormat::mxfp8;
-                r.is_mxfp8 = true;
-                r.data_bytes = static_cast<std::size_t>(rows) * static_cast<std::size_t>(cols);
-                r.scales_bytes =
-                    static_cast<std::size_t>(rows) * static_cast<std::size_t>(cols / 32);
-                return r;
-            }
-        }
-    }
-
-    if (!weights::is_float_storage(w_ti->storage)) {
-        const auto fmt_opt = model::storage_to_dense(w_ti->storage);
-        SEPPIA_CHECK(fmt_opt.has_value(),
-                     "muse_glimmer::vision: unsupported quantized tensor " + w_ti->name);
-        r.format = *fmt_opt;
-        if (r.format == weights::DenseFormat::q8_0) {
-            const std::size_t elems =
-                static_cast<std::size_t>(rows) * static_cast<std::size_t>(cols);
-            SEPPIA_CHECK((cols % 32) == 0, "muse_glimmer::vision: q8_0 cols not multiple of 32");
-            r.is_q8_0_split = true;
-            r.data_bytes = elems;
-            r.scales_bytes = (elems / 32u) * sizeof(uint16_t);
-            return r;
-        }
-        r.is_raw_quant = true;
-        r.data_bytes = w_ti->bytes;
-        return r;
-    }
-
-    r.format = weights::DenseFormat::bf16;
-    r.data_bytes = static_cast<std::size_t>(rows) * static_cast<std::size_t>(cols) * sizeof(uint16_t);
-    return r;
-}
-
-VisionLinearSlot plan_linear_slot(Bump& b, const ResolvedLinear& r) noexcept {
-    VisionLinearSlot slot{};
-    slot.rows = r.rows;
-    slot.cols = r.cols;
-    slot.format = r.format;
-    slot.data_off = vision_host::alloc_off(b, r.data_bytes);
-    if (r.scales_bytes > 0) {
-        slot.scales_off = vision_host::alloc_off(b, r.scales_bytes);
-        slot.has_scales = true;
-    }
-    if (r.has_bias) {
-        slot.bias_off = vision_host::alloc_off(b, r.bias_bytes);
-        slot.has_bias = true;
-    }
-    return slot;
-}
-
 void pack_bf16_from_bundle(const checkpoint::Bundle& b, std::string_view name, std::size_t numel,
                            std::byte* dst) {
     const checkpoint::TensorInfo& ti = b.require(name);
@@ -308,51 +176,17 @@ void pack_bf16_from_bundle(const checkpoint::Bundle& b, std::string_view name, s
     }
 }
 
-VisionLinearSlot plan_fused_qkv_slot(Bump& b, const ResolvedLinear& q, const ResolvedLinear& k,
-                                     const ResolvedLinear& v) noexcept {
-    VisionLinearSlot slot{};
-    slot.rows = q.rows + k.rows + v.rows;
-    slot.cols = q.cols;
-    slot.format = q.format;
-    slot.data_off = vision_host::alloc_off(b, q.data_bytes + k.data_bytes + v.data_bytes);
-    if (q.scales_bytes > 0) {
-        slot.scales_off =
-            vision_host::alloc_off(b, q.scales_bytes + k.scales_bytes + v.scales_bytes);
-        slot.has_scales = true;
-    }
-    if (q.has_bias) {
-        slot.bias_off = vision_host::alloc_off(b, q.bias_bytes + k.bias_bytes + v.bias_bytes);
-        slot.has_bias = true;
-    }
-    return slot;
-}
-
-bool can_fuse_qkv(const ResolvedLinear& q, const ResolvedLinear& k,
-                  const ResolvedLinear& v) noexcept {
-    return q.format == k.format && k.format == v.format &&
-           q.format != weights::DenseFormat::nvfp4 && q.has_bias == k.has_bias &&
-           k.has_bias == v.has_bias && q.data_bytes == k.data_bytes &&
-           k.data_bytes == v.data_bytes && q.scales_bytes == k.scales_bytes &&
-           k.scales_bytes == v.scales_bytes && q.bias_bytes == k.bias_bytes &&
-           k.bias_bytes == v.bias_bytes;
-}
-
 void load_linear_slot(const checkpoint::Bundle& b, const ResolvedLinear& r, VisionLinearSlot& slot,
                       std::byte* base) {
-    if (r.is_modelopt_nvfp4) {
+    if (!r.scale2_name.empty() || r.is_mxfp8) {
         b.read_bytes(r.weight_name, base + slot.data_off, r.data_bytes);
         b.read_bytes(r.scale_name, base + slot.scales_off, r.scales_bytes);
-        slot.global_scale = model::read_scalar_f32(b, r.scale2_name);
-    } else if (r.is_ct_nvfp4) {
-        b.read_bytes(r.weight_name, base + slot.data_off, r.data_bytes);
-        b.read_bytes(r.scale_name, base + slot.scales_off, r.scales_bytes);
-        const float gs = model::read_scalar_f32(b, r.scale2_name);
-        SEPPIA_CHECK(gs > 0.0f && std::isfinite(gs),
-                     "muse_glimmer::vision: invalid CT-NVFP4 global scale");
-        slot.global_scale = 1.0f / gs;
-    } else if (r.is_mxfp8) {
-        b.read_bytes(r.weight_name, base + slot.data_off, r.data_bytes);
-        b.read_bytes(r.scale_name, base + slot.scales_off, r.scales_bytes);
+        if (!r.scale2_name.empty()) {
+            const float gs = model::read_scalar_f32(b, r.scale2_name);
+            SEPPIA_CHECK(gs > 0.0f && std::isfinite(gs),
+                         "muse_glimmer::vision: invalid NVFP4 global scale");
+            slot.global_scale = r.invert_global ? 1.0f / gs : gs;
+        }
     } else if (r.is_q8_0_split) {
         const std::vector<std::byte> raw = b.read_bytes(r.weight_name);
         const std::size_t n_blk =
@@ -462,138 +296,21 @@ void load_patch_weight_still(const checkpoint::Bundle& b, int hidden, int patch_
 
 }  // namespace
 
-bool has_vision_weights(const std::filesystem::path& path) {
-    return models::bundle_has_vision_tensors(path, &is_vision_key);
-}
-
-std::optional<std::filesystem::path> find_vision_weights(const std::filesystem::path& model_path) {
-    if (model_path.empty()) return std::nullopt;
-    const std::filesystem::path resolved = checkpoint::try_resolve_model_path(model_path);
-    if (has_vision_weights(resolved)) return resolved;
-    for (const auto& cand :
-         checkpoint::discover_sidecar_ggufs(resolved, &checkpoint::is_mmproj_gguf, true)) {
-        if (has_vision_weights(cand)) return cand;
-    }
-    return std::nullopt;
-}
-
 VisionEncoder::VisionEncoder(const std::filesystem::path& path, const VisionConfig& cfg,
                              int llm_hidden, const gpu::Facts& facts, const gpu::Paths& paths,
-                             Stream stream, bool allow_resident)
+                             Stream stream, bool allow_resident,
+                             std::optional<vision_host::Layout> grant)
     : cfg_(cfg), llm_hidden_(llm_hidden), facts_(facts), paths_(paths), stream_(stream) {
     checkpoint::Bundle bundle(path);
     interleaved_rope_ = (bundle.container() == weights::Container::gguf);
+    auto plan = plan_vision_weights(bundle, cfg_, llm_hidden_);
+    layout_ = std::move(plan.layout);
     const int d = cfg_.hidden;
-    const int inter = cfg_.inter_size;
-    const int patch_in = 3 * cfg_.patch_size * cfg_.patch_size;
-    const int pos_entries = cfg_.pos_emb_size * cfg_.pos_emb_size;
-    const int merge_in = cfg_.merge_size * cfg_.merge_size * d;
-    const int adapter_d = cfg_.adapter_dim;
+    const int pos_entries = vision_host::area(cfg_.pos_emb_size, cfg_.pos_emb_size);
+    vision_host::verify_layout(layout_.footprint(), grant);
+    std::byte* host = storage_.alloc_host(layout_.total_bytes, "muse_glimmer_vision_unpinned", true);
 
-    Bump pro_b;
-    patch_w_.rows = d;
-    patch_w_.cols = patch_in;
-    patch_w_.format = weights::DenseFormat::bf16;
-    patch_w_.data_off = vision_host::alloc_off(
-        pro_b, static_cast<std::size_t>(d) * static_cast<std::size_t>(patch_in) * sizeof(uint16_t));
-    pos_table_off_ = vision_host::alloc_off(
-        pro_b,
-        static_cast<std::size_t>(pos_entries) * static_cast<std::size_t>(d) * sizeof(uint16_t));
-    ln_pre_w_off_ = vision_host::alloc_off(pro_b, static_cast<std::size_t>(d) * sizeof(float));
-    ln_pre_b_off_ = vision_host::alloc_off(pro_b, static_cast<std::size_t>(d) * sizeof(float));
-    prologue_off_ = 0;
-    prologue_bytes_ = math::align_up(pro_b.offset, vision_host::k_align_bytes);
-
-    struct LayerPlan {
-        ResolvedLinear wq;
-        ResolvedLinear wk;
-        ResolvedLinear wv;
-        ResolvedLinear wo;
-        ResolvedLinear fc1;
-        ResolvedLinear fc2;
-    };
-    std::vector<LayerPlan> plans(static_cast<std::size_t>(cfg_.num_layers));
-    layers_.resize(static_cast<std::size_t>(cfg_.num_layers));
-    max_layer_bytes_ = 0;
-
-    for (int l = 0; l < cfg_.num_layers; ++l) {
-        const std::string p0 = "model.vision_tower.layers." + std::to_string(l) + ".";
-        const std::string p1 = "vision_tower.layers." + std::to_string(l) + ".";
-        const std::string gp = "v.blk." + std::to_string(l) + ".";
-
-        LayerPlan& lp = plans[static_cast<std::size_t>(l)];
-        lp.wq = inspect_linear(
-            bundle, {p0 + "attn.q_proj.weight", p1 + "attn.q_proj.weight", gp + "attn_q.weight"},
-            {p0 + "attn.q_proj.bias", p1 + "attn.q_proj.bias", gp + "attn_q.bias"}, d, d);
-        lp.wk = inspect_linear(
-            bundle, {p0 + "attn.k_proj.weight", p1 + "attn.k_proj.weight", gp + "attn_k.weight"},
-            {p0 + "attn.k_proj.bias", p1 + "attn.k_proj.bias", gp + "attn_k.bias"}, d, d);
-        lp.wv = inspect_linear(
-            bundle, {p0 + "attn.v_proj.weight", p1 + "attn.v_proj.weight", gp + "attn_v.weight"},
-            {p0 + "attn.v_proj.bias", p1 + "attn.v_proj.bias", gp + "attn_v.bias"}, d, d);
-        lp.wo = inspect_linear(
-            bundle, {p0 + "attn.proj.weight", p1 + "attn.proj.weight", gp + "attn_out.weight"},
-            {p0 + "attn.proj.bias", p1 + "attn.proj.bias", gp + "attn_out.bias"}, d, d);
-        lp.fc1 = inspect_linear(
-            bundle, {p0 + "mlp.fc1.weight", p1 + "mlp.fc1.weight", gp + "ffn_up.weight"},
-            {p0 + "mlp.fc1.bias", p1 + "mlp.fc1.bias", gp + "ffn_up.bias"}, inter, d);
-        lp.fc2 = inspect_linear(
-            bundle, {p0 + "mlp.fc2.weight", p1 + "mlp.fc2.weight", gp + "ffn_down.weight"},
-            {p0 + "mlp.fc2.bias", p1 + "mlp.fc2.bias", gp + "ffn_down.bias"}, d, inter);
-
-        Bump lb;
-        LayerDesc& ld = layers_[static_cast<std::size_t>(l)];
-        ld.ln1_w = vision_host::alloc_off(lb, static_cast<std::size_t>(d) * sizeof(float));
-        ld.ln1_b = vision_host::alloc_off(lb, static_cast<std::size_t>(d) * sizeof(float));
-        ld.ln2_w = vision_host::alloc_off(lb, static_cast<std::size_t>(d) * sizeof(float));
-        ld.ln2_b = vision_host::alloc_off(lb, static_cast<std::size_t>(d) * sizeof(float));
-        ld.has_fused_qkv = can_fuse_qkv(lp.wq, lp.wk, lp.wv);
-        if (ld.has_fused_qkv) {
-            ld.wqkv = plan_fused_qkv_slot(lb, lp.wq, lp.wk, lp.wv);
-        } else {
-            ld.wq = plan_linear_slot(lb, lp.wq);
-            ld.wk = plan_linear_slot(lb, lp.wk);
-            ld.wv = plan_linear_slot(lb, lp.wv);
-        }
-        ld.wo = plan_linear_slot(lb, lp.wo);
-        ld.fc1 = plan_linear_slot(lb, lp.fc1);
-        ld.fc2 = plan_linear_slot(lb, lp.fc2);
-        ld.layer_bytes = math::align_up(lb.offset, vision_host::k_align_bytes);
-        max_layer_bytes_ = std::max(max_layer_bytes_, ld.layer_bytes);
-    }
-
-    layers_off_ = prologue_bytes_;
-    for (int l = 0; l < cfg_.num_layers; ++l) {
-        layers_[static_cast<std::size_t>(l)].layer_off =
-            layers_off_ + static_cast<std::size_t>(l) * max_layer_bytes_;
-    }
-
-    const ResolvedLinear ep_fc1 = inspect_linear(
-        bundle, {"model.vision_adapter.fc1.weight", "vision_adapter.fc1.weight", "mm.0.weight"},
-        {"model.vision_adapter.fc1.bias", "vision_adapter.fc1.bias", "mm.0.bias"}, adapter_d,
-        merge_in);
-    const ResolvedLinear ep_fc2 = inspect_linear(
-        bundle, {"model.vision_adapter.fc2.weight", "vision_adapter.fc2.weight", "mm.1.weight"},
-        {"model.vision_adapter.fc2.bias", "vision_adapter.fc2.bias", "mm.1.bias"}, adapter_d,
-        adapter_d);
-    const ResolvedLinear ep_proj = inspect_linear(
-        bundle, {"model.vision_projection.weight", "vision_projection.weight", "mm.2.weight"},
-        {"model.vision_projection.bias", "vision_projection.bias", "mm.2.bias"}, llm_hidden_,
-        adapter_d);
-
-    Bump ep_b;
-    ln_post_w_off_ = vision_host::alloc_off(ep_b, static_cast<std::size_t>(d) * sizeof(float));
-    ln_post_b_off_ = vision_host::alloc_off(ep_b, static_cast<std::size_t>(d) * sizeof(float));
-    adapter_fc1_ = plan_linear_slot(ep_b, ep_fc1);
-    adapter_fc2_ = plan_linear_slot(ep_b, ep_fc2);
-    vision_proj_ = plan_linear_slot(ep_b, ep_proj);
-    epilogue_off_ = layers_off_ + static_cast<std::size_t>(cfg_.num_layers) * max_layer_bytes_;
-    epilogue_bytes_ = math::align_up(ep_b.offset, vision_host::k_align_bytes);
-    const std::size_t total_bytes = epilogue_off_ + epilogue_bytes_;
-
-    std::byte* host = storage_.alloc_host(total_bytes, "muse_glimmer_vision_unpinned", true);
-
-    load_patch_weight_still(bundle, d, cfg_.patch_size, host + prologue_off_ + patch_w_.data_off);
+    load_patch_weight_still(bundle, d, cfg_.patch_size, host + layout_.prologue_off + layout_.patch_w.data_off);
     {
         const checkpoint::TensorInfo& pos_ti = vision_host::require_first(
             bundle,
@@ -602,21 +319,21 @@ VisionEncoder::VisionEncoder(const std::filesystem::path& path, const VisionConf
             "muse_glimmer::vision");
         pack_bf16_from_bundle(bundle, pos_ti.name,
                               static_cast<std::size_t>(pos_entries) * static_cast<std::size_t>(d),
-                              host + prologue_off_ + pos_table_off_);
+                              host + layout_.prologue_off + layout_.pos_table_off);
     }
     load_f32_vec(bundle,
                  {"model.vision_tower.ln_pre.weight", "vision_tower.ln_pre.weight",
                   "v.pre_ln.weight"},
-                 static_cast<std::size_t>(d), 1.0f, host + prologue_off_ + ln_pre_w_off_);
+                 static_cast<std::size_t>(d), 1.0f, host + layout_.prologue_off + layout_.ln_pre_w_off);
     load_f32_vec(bundle,
                  {"model.vision_tower.ln_pre.bias", "vision_tower.ln_pre.bias", "v.pre_ln.bias"},
-                 static_cast<std::size_t>(d), 0.0f, host + prologue_off_ + ln_pre_b_off_);
+                 static_cast<std::size_t>(d), 0.0f, host + layout_.prologue_off + layout_.ln_pre_b_off);
 
     vision_host::run_parallel_load(
         cfg_.num_layers,
         [&](int l) {
-            LayerDesc& ld = layers_[static_cast<std::size_t>(l)];
-            const LayerPlan& lp = plans[static_cast<std::size_t>(l)];
+            VisionLayerDesc& ld = layout_.layers[static_cast<std::size_t>(l)];
+            const VisionLayerPlan& lp = plan.plans[static_cast<std::size_t>(l)];
             std::byte* lb = host + ld.layer_off;
             const std::string p0 = "model.vision_tower.layers." + std::to_string(l) + ".";
             const std::string p1 = "vision_tower.layers." + std::to_string(l) + ".";
@@ -641,25 +358,22 @@ VisionEncoder::VisionEncoder(const std::filesystem::path& path, const VisionConf
             load_linear_slot(bundle, lp.fc2, ld.fc2, lb);
         },
         [&] {
-            std::byte* eb = host + epilogue_off_;
+            std::byte* eb = host + layout_.epilogue_off;
             load_f32_vec(bundle,
                          {"model.vision_tower.ln_post.weight", "vision_tower.ln_post.weight",
                           "v.post_ln.weight"},
-                         static_cast<std::size_t>(d), 1.0f, eb + ln_post_w_off_);
+                         static_cast<std::size_t>(d), 1.0f, eb + layout_.ln_post_w_off);
             load_f32_vec(bundle,
                          {"model.vision_tower.ln_post.bias", "vision_tower.ln_post.bias",
                           "v.post_ln.bias"},
-                         static_cast<std::size_t>(d), 0.0f, eb + ln_post_b_off_);
-            load_linear_slot(bundle, ep_fc1, adapter_fc1_, eb);
-            load_linear_slot(bundle, ep_fc2, adapter_fc2_, eb);
-            load_linear_slot(bundle, ep_proj, vision_proj_, eb);
+                         static_cast<std::size_t>(d), 0.0f, eb + layout_.ln_post_b_off);
+            load_linear_slot(bundle, plan.ep_fc1, layout_.adapter_fc1, eb);
+            load_linear_slot(bundle, plan.ep_fc2, layout_.adapter_fc2, eb);
+            load_linear_slot(bundle, plan.ep_proj, layout_.vision_proj, eb);
         });
 
     if (allow_resident) {
-        if (!storage_.try_promote_resident(stream_)) {
-            perf::state().note("vision_streaming",
-                               "muse_glimmer: ViT-G/14 weights kept in host RAM (streaming mode)");
-        }
+        storage_.promote_resident(stream_);
     } else {
         perf::state().note("vision_streaming",
                            "muse_glimmer: ViT-G/14 running in host-streaming mode");
@@ -683,7 +397,7 @@ void VisionEncoder::run_forward(nn::Ctx& c, std::span<const float> rgb_norm_host
     auto make_lin = [&](const VisionLinearSlot& slot, const std::byte* base) -> nn::Linear {
         nn::Linear lin{};
         lin.w = slot.bind(base);
-        lin.bias = slot.bias(base);
+        lin.bias = slot.has_bias ? reinterpret_cast<const __nv_bfloat16*>(base + slot.bias_off) : nullptr;
         lin.facts = &facts_;
         lin.paths = &paths_;
         lin.chunk_rows = k_mlp_tile_rows;
@@ -704,7 +418,7 @@ void VisionEncoder::run_forward(nn::Ctx& c, std::span<const float> rgb_norm_host
         auto proj_out = c.alloc<__nv_bfloat16>(n_patches, d);
 
         vision_host::LayerStreamer::Lease pro_lease;
-        const std::byte* pro_base = meas_base + prologue_off_;
+        const std::byte* pro_base = meas_base + layout_.prologue_off;
         if (!c.is_measuring()) {
             CUDA_CHECK(cudaMemcpyAsync(rgb_dev.data, rgb_norm_host.data(),
                                        rgb_norm_host.size() * sizeof(float), cudaMemcpyHostToDevice,
@@ -712,29 +426,29 @@ void VisionEncoder::run_forward(nn::Ctx& c, std::span<const float> rgb_norm_host
             kernels_mg::vit_patchify_bf16(rgb_dev.data, patches.data, grid_h, grid_w,
                                           cfg_.patch_size, c.stream);
             pro_lease = streamer_.begin_prologue_and_layer0(
-                storage_, stage, prologue_off_, prologue_bytes_, layers_off_, max_layer_bytes_,
+                storage_, stage, layout_.prologue_off, layout_.prologue_bytes, layout_.layers_off, layout_.layer_stride_bytes,
                 cfg_.num_layers, c.stream);
             pro_base = pro_lease.data();
         }
-        make_lin(patch_w_, pro_base).forward(c, patches, proj_out);
+        make_lin(layout_.patch_w, pro_base).forward(c, patches, proj_out);
         if (!c.is_measuring()) {
             kernels_mg::vit_add_pos_emb_bilinear_bf16(
-                proj_out.data, pro_base + pos_table_off_, grid_h, grid_w, cfg_.pos_emb_size, d,
+                proj_out.data, pro_base + layout_.pos_table_off, grid_h, grid_w, cfg_.pos_emb_size, d,
                 c.stream);
         }
         nn::LayerNorm<__nv_bfloat16, float>{
-            reinterpret_cast<const float*>(pro_base + ln_pre_w_off_),
-            reinterpret_cast<const float*>(pro_base + ln_pre_b_off_), cfg_.norm_eps}
+            reinterpret_cast<const float*>(pro_base + layout_.ln_pre_w_off),
+            reinterpret_cast<const float*>(pro_base + layout_.ln_pre_b_off), cfg_.norm_eps}
             .forward(c, proj_out, x);
     }
 
     for (int l = 0; l < cfg_.num_layers; ++l) {
-        const LayerDesc& ld = layers_[static_cast<std::size_t>(l)];
+        const VisionLayerDesc& ld = layout_.layers[static_cast<std::size_t>(l)];
         vision_host::LayerStreamer::Lease layer_lease;
         const std::byte* lb = meas_base + ld.layer_off;
         if (!c.is_measuring()) {
-            layer_lease = streamer_.acquire_layer(storage_, l, cfg_.num_layers, stage, layers_off_,
-                                                  max_layer_bytes_, c.stream);
+            layer_lease = streamer_.acquire_layer(storage_, l, cfg_.num_layers, stage, layout_.layers_off,
+                                                  layout_.layer_stride_bytes, c.stream);
             lb = layer_lease.data();
         }
 
@@ -813,16 +527,16 @@ void VisionEncoder::run_forward(nn::Ctx& c, std::span<const float> rgb_norm_host
     {
         auto ep_sc = c.scope();
         vision_host::LayerStreamer::Lease ep_lease;
-        const std::byte* eb = meas_base + epilogue_off_;
+        const std::byte* eb = meas_base + layout_.epilogue_off;
         if (!c.is_measuring()) {
-            ep_lease = streamer_.acquire_epilogue(storage_, stage, epilogue_off_, epilogue_bytes_,
+            ep_lease = streamer_.acquire_epilogue(storage_, stage, layout_.epilogue_off, layout_.epilogue_bytes,
                                                   c.stream);
             eb = ep_lease.data();
         }
 
         auto xn = c.alloc<__nv_bfloat16>(n_patches, d);
-        nn::LayerNorm<__nv_bfloat16, float>{reinterpret_cast<const float*>(eb + ln_post_w_off_),
-                                            reinterpret_cast<const float*>(eb + ln_post_b_off_),
+        nn::LayerNorm<__nv_bfloat16, float>{reinterpret_cast<const float*>(eb + layout_.ln_post_w_off),
+                                            reinterpret_cast<const float*>(eb + layout_.ln_post_b_off),
                                             cfg_.norm_eps}
             .forward(c, x, xn);
 
@@ -833,19 +547,19 @@ void VisionEncoder::run_forward(nn::Ctx& c, std::span<const float> rgb_norm_host
         }
 
         auto a1 = c.alloc<__nv_bfloat16>(merged_tokens, adapter_d);
-        make_lin(adapter_fc1_, eb).forward(c, shuffled, a1);
+        make_lin(layout_.adapter_fc1, eb).forward(c, shuffled, a1);
         if (!c.is_measuring()) {
             kernels::norm::gelu_exact(a1.data, a1.numel(), c.stream);
         }
 
         auto a2 = c.alloc<__nv_bfloat16>(merged_tokens, adapter_d);
-        make_lin(adapter_fc2_, eb).forward(c, a1, a2);
+        make_lin(layout_.adapter_fc2, eb).forward(c, a1, a2);
         if (!c.is_measuring()) {
             kernels::norm::gelu_exact(a2.data, a2.numel(), c.stream);
         }
 
         nn::Tensor<__nv_bfloat16> out_t{out_dev, merged_tokens, llm_hidden_};
-        make_lin(vision_proj_, eb).forward(c, a2, out_t);
+        make_lin(layout_.vision_proj, eb).forward(c, a2, out_t);
         nn::RmsNorm<__nv_bfloat16, float>{nullptr, cfg_.norm_eps}.forward(c, out_t, out_t);
     }
 }
@@ -866,8 +580,7 @@ EncodedVisionImage VisionEncoder::encode(const uint8_t* rgb, int height_px, int 
     const std::vector<float> rgb_norm =
         resize_lanczos3_norm(rgb, height_px, width_px, target_h, target_w);
 
-    const vision_host::StagePlan stage_plan =
-        vision_host::plan_stage(prologue_bytes_, max_layer_bytes_, epilogue_bytes_);
+    const vision_host::StagePlan stage_plan = layout_.stage();
     if (!storage_.is_resident() && stage_buf_.bytes() < stage_plan.total_bytes) {
         stage_buf_ = cuda::DeviceBuffer(stage_plan.total_bytes);
     }

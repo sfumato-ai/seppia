@@ -1,4 +1,5 @@
 #include "models/muse_glimmer/probe.h"
+#include "models/muse_glimmer/vision_layout.h"
 
 #include "core/checkpoint.h"
 #include "core/gguf.h"
@@ -7,6 +8,7 @@
 #include "models/common/dflash2_config.h"
 #include "models/common/footprint.h"
 #include "models/common/probe.h"
+#include "models/common/weight_layout.h"
 #include "models/muse_glimmer/prompt.h"
 
 #include <nlohmann/json.hpp>
@@ -123,7 +125,7 @@ ArchParams arch_from_model_config(const ModelConfig& cfg) {
     return arch;
 }
 
-constexpr TensorNamingSchema k_muse_glimmer_schema = standard_tensor_schema(true);
+constexpr TensorNamingSchema k_muse_glimmer_schema = standard_tensor_schema();
 
 gpu::ModelFootprint compute_footprint(const FootprintProbeInput& in) {
     ArchParams arch{};
@@ -193,11 +195,6 @@ gpu::ModelFootprint compute_footprint(const FootprintProbeInput& in) {
     fp.bytes_per_slot_state = std::max(fp.bytes_per_slot_state, slot_state_bytes);
     fp.has_slot_checkpoints = (slot_state_bytes > 0);
     fp.bytes_per_checkpoint = slot_state_bytes;
-
-    if (fp.vision_bytes > 0 || arch.has_vision ||
-        (in.vision_path.has_value() && !in.vision_path->empty())) {
-        fp.vision_dynamic_peak_bytes = k_vision_dynamic_peak_bytes;
-    }
 
     return fp;
 }
@@ -376,6 +373,23 @@ draft::Kind drafter_for_path(const std::filesystem::path& path) {
 
 }  // namespace
 
+static vision_host::Layout probe_vision(const checkpoint::Bundle& bundle,
+                                        const FootprintProbeInput& in) {
+    if (!vision_host::find_first(bundle, {"model.vision_tower.patch_embedder.position_embedding_table.weight",
+                                          "vision_tower.patch_embedder.position_embedding_table.weight",
+                                          "v.position_embd.weight"})) return {};
+    const VisionConfig cfg{};
+    for (const char* stem : {"model.vision_projection", "vision_projection", "mm.2"}) {
+        const auto packed = model::detect_nvfp4_dense(bundle, stem);
+        const auto name = packed ? packed->weight : std::string(stem) + ".weight";
+        const int cols = packed ? cfg.adapter_dim / 2 : cfg.adapter_dim;
+        if (vision_host::has_projection(bundle, {name}, in.config.hidden, cols)) {
+            return plan_vision_weights(bundle, cfg, in.config.hidden).layout.footprint();
+        }
+    }
+    return {};
+}
+
 const Family& family() noexcept {
     static constexpr Family k_family{
         .id = ArchFamily::muse_glimmer,
@@ -399,6 +413,7 @@ const Family& family() noexcept {
                 .max_verify_nodes = 16,
             },
         .drafter_for_path = &drafter_for_path,
+        .probe_vision = &probe_vision,
     };
     return k_family;
 }

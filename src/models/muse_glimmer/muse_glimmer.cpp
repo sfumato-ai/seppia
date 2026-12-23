@@ -68,28 +68,10 @@ Runtime::Runtime(const RuntimeConfig& cfg, edit::Plan edit_plan)
     const int init_pages = std::clamp(math::ceil_div(init_tokens, pt), 1, res_pages);
     allocate_state_core(max_ctx, 1, res_pages, init_pages, 0);
 
-    if (cfg_.vision_mode != gpu::VisionMode::off) {
-        std::optional<std::filesystem::path> vpath;
-        if (cfg_.vision_path.has_value() && !cfg_.vision_path->empty()) {
-            if (has_vision_weights(*cfg_.vision_path)) {
-                vpath = *cfg_.vision_path;
-            } else {
-                throw std::invalid_argument(
-                    "muse_glimmer: explicit --vision-path has no valid vision weights");
-            }
-        } else {
-            vpath = find_vision_weights(cfg_.model_path);
-        }
-        if (vpath.has_value()) {
-            const bool allow_res = (cfg_.vision_mode == gpu::VisionMode::resident);
-            vision_ = std::make_unique<VisionEncoder>(*vpath, VisionConfig{}, model_.hidden,
-                                                      cfg_.facts, paths(), stream_.get(),
-                                                      allow_res);
-        } else if (cfg_.is_vision_explicit) {
-            throw std::invalid_argument(
-                "muse_glimmer: explicit vision requested (--vision) but no vision weights were "
-                "found");
-        }
+    if (cfg_.vision_mode != gpu::VisionMode::off && cfg_.vision_path) {
+        vision_ = std::make_unique<VisionEncoder>(
+            *cfg_.vision_path, VisionConfig{}, model_.hidden, cfg_.facts, paths(),
+            stream_.get(), cfg_.vision_mode == gpu::VisionMode::resident, cfg_.vision_layout);
     }
 
     init_perf_gates(cfg_.facts, cfg_.profile.precision.paths, graphs_enabled_, false, false);

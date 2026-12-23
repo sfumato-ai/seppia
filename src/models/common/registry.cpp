@@ -279,14 +279,60 @@ std::optional<std::filesystem::path> discover_sidecar_drafter(
     return std::nullopt;
 }
 
+VisionSource resolve_vision(ArchFamily family, const FootprintProbeInput& in) {
+    if (in.profile.vision_mode == gpu::VisionMode::off) return {};
+    const auto* fam = find_family(family);
+    if (!fam || !fam->probe_vision) {
+        if (in.vision_path) throw std::invalid_argument("model does not support vision");
+        return {};
+    }
+    const auto inspect = [&](const std::filesystem::path& path, bool optional = false) -> VisionSource {
+        checkpoint::Bundle bundle;
+        try {
+            bundle = checkpoint::Bundle(path);
+        } catch (const std::runtime_error&) {
+            if (optional) return {};
+            throw;
+        }
+        const auto layout = fam->probe_vision(bundle, in);
+        if (!layout.resident_bytes) return {};
+        const auto fmt = in.profile.precision.vision;
+        if (fmt != gpu::VisionFormat::auto_pick && fmt != layout.format) {
+            throw std::invalid_argument("requested vision format unsupported by model");
+        }
+        return {path, layout};
+    };
+    if (in.vision_path) {
+        if (in.vision_path->empty()) throw std::invalid_argument("empty vision path");
+        auto source = inspect(*in.vision_path);
+        if (!source.path) throw std::invalid_argument("incompatible vision checkpoint");
+        return source;
+    }
+    if (in.model_path.empty()) return {};
+    const auto model = checkpoint::resolve_model_path(in.model_path);
+    if (auto source = inspect(model); source.path) return source;
+    for (const auto& candidate :
+         checkpoint::discover_sidecar_ggufs(model, &checkpoint::is_mmproj_gguf, true)) {
+        if (auto source = inspect(candidate, true); source.path) return source;
+    }
+    return {};
+}
+
 gpu::ModelFootprint probe_footprint(const DetectedModel& detected, const FootprintProbeInput& in) {
-    FootprintProbeInput eff = in;
-    if (eff.config.hidden == 0) eff.config = detected.config;
+    FootprintProbeInput effective = in;
+    if (effective.config.hidden == 0) effective.config = detected.config;
+    return probe_footprint(detected, effective, resolve_vision(detected.family, effective));
+}
+
+gpu::ModelFootprint probe_footprint(const DetectedModel& detected, const FootprintProbeInput& in,
+                                    const VisionSource& vision) {
     const Family* fam = find_family(detected.family);
     SEPPIA_CHECK(fam != nullptr && fam->probe_footprint != nullptr,
                  "no memory layout provider registered for model family");
-    gpu::ModelFootprint fp = fam->probe_footprint(eff);
+    gpu::ModelFootprint fp = fam->probe_footprint(in);
     fp.supports_tier_parking = fam->caps.supports_tier_parking;
+    fp.vision_bytes = vision.layout.resident_bytes;
+    fp.vision_dynamic_peak_bytes = vision.layout.stage_bytes;
     return fp;
 }
 
@@ -368,6 +414,26 @@ std::unique_ptr<ModelRuntime> open_model(const RuntimeConfig& cfg, edit::Plan ed
     }
     RuntimeConfig effective = cfg;
     if (effective.model.hidden == 0) effective.model = detected.config;
+    if (effective.vision_mode != gpu::VisionMode::off && !effective.vision_layout) {
+        FootprintProbeInput in{};
+        in.model_path = effective.model_path;
+        in.vision_path = effective.vision_path;
+        in.config = effective.model;
+        in.profile = effective.profile;
+        in.profile.vision_mode = effective.vision_mode;
+        in.facts = effective.facts;
+        const auto source = resolve_vision(detected.family, in);
+        if (!source.path && effective.is_vision_explicit) {
+            throw std::invalid_argument("requested vision unavailable: no compatible checkpoint");
+        }
+        effective.vision_path = source.path;
+        if (source.path) {
+            effective.vision_layout = source.layout;
+            effective.profile.precision.vision = source.layout.format;
+        } else {
+            effective.vision_mode = gpu::VisionMode::off;
+        }
+    }
     validate_family_plan(detected.family, effective.memory_plan, effective.policy,
                          effective.profile.precision.dense);
     return fn(effective, std::move(edit_plan));
