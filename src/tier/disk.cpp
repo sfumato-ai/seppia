@@ -1,5 +1,6 @@
 #include "tier/disk.h"
 
+#include "core/log.h"
 #include "core/math.h"
 #include "core/os.h"
 #include "core/perf.h"
@@ -34,6 +35,26 @@ constexpr uint64_t k_max_image_digests = uint64_t{1} << 16;
 constexpr std::size_t k_direct_io_min_bytes = std::size_t{64} << 10;
 constexpr std::size_t k_direct_io_chunk_bytes = std::size_t{4} << 20;
 constexpr std::size_t k_restore_chunk_bytes = std::size_t{16} << 20;
+
+bool is_hex16(std::string_view s) noexcept {
+    if (s.size() != 16) return false;
+    for (const char ch : s) {
+        if (!((ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f'))) return false;
+    }
+    return true;
+}
+
+bool has_seppia_kv_filename(std::string_view name) noexcept {
+    if (name.ends_with(k_warm_prefix_suffix)) {
+        name.remove_suffix(sizeof(k_warm_prefix_suffix) - 1);
+    } else if (name.ends_with(".kv")) {
+        name.remove_suffix(3);
+    } else {
+        return false;
+    }
+    return name.size() == 33 && name[16] == '_' && is_hex16(name.substr(0, 16)) &&
+           is_hex16(name.substr(17, 16));
+}
 
 enum class WriteStatus : uint8_t { ok, io_error, budget_exceeded };
 
@@ -445,11 +466,6 @@ class DiskStore final : public Store {
             }
         }
         const std::vector<ForeignFile> foreign_files = collect_foreign_files_locked(target);
-        if (!entry.warmed_prefix) {
-            for (const ForeignFile& ff : foreign_files) {
-                if (ff.warmed_prefix) pinned_bytes += ff.payload_bytes;
-            }
-        }
         if (pinned_bytes > remaining_bytes) return std::nullopt;
 
         const auto plan =
@@ -776,7 +792,7 @@ class DiskStore final : public Store {
             const std::filesystem::path p = dir_ent.path();
             if (p == exclude_path || p.extension() != ".kv") continue;
             const std::string name = os::path_utf8(p.filename());
-            if (name.find(".tmp.") != std::string::npos) continue;
+            if (name.find(".kv.tmp.") != std::string::npos) continue;
             const bool owned = std::any_of(slots_.begin(), slots_.end(),
                                            [&](const Slot& s) { return s.file_path == p; });
             if (owned) continue;
@@ -819,9 +835,7 @@ class DiskStore final : public Store {
         while (total_live_bytes() > remaining_bytes) {
             const std::size_t best_own =
                 pick_lru_victim_locked(entry.warmed_prefix, target, protected_id, &planned);
-            const bool has_foreign =
-                foreign_cursor < foreign_files.size() &&
-                (entry.warmed_prefix || !foreign_files[foreign_cursor].warmed_prefix);
+            const bool has_foreign = foreign_cursor < foreign_files.size();
             const bool has_own = (best_own < slots_.size());
             if (!has_own && !has_foreign) return std::nullopt;
             if (has_foreign &&
@@ -898,7 +912,7 @@ class DiskStore final : public Store {
         return true;
     }
 
-    enum class InspectStatus : uint8_t { ok, foreign, corrupt, unreadable };
+    enum class InspectStatus : uint8_t { ok, foreign, corrupt, unreadable, unrelated };
 
     struct InspectResult {
         InspectStatus status = InspectStatus::unreadable;
@@ -912,28 +926,35 @@ class DiskStore final : public Store {
         std::error_code ec;
         const uint64_t file_bytes = std::filesystem::file_size(p, ec);
         if (ec) return {InspectStatus::unreadable, std::nullopt};
-        if (file_bytes < k_header_bytes) return {InspectStatus::corrupt, std::nullopt};
+        const std::string fname = os::path_utf8(p.filename());
+        const bool seppia_name = has_seppia_kv_filename(fname);
+        if (file_bytes < k_header_bytes) {
+            if (seppia_name) return {InspectStatus::corrupt, std::nullopt};
+            if (file_bytes >= k_magic.size()) {
+                try {
+                    FileHandleGuard fh{os::open_readonly(p)};
+                    std::array<std::byte, 4> head{};
+                    os::pread_all(fh.handle, 0, head.size(), head.data());
+                    if (std::memcmp(head.data(), k_magic.data(), 4) == 0) {
+                        return {InspectStatus::corrupt, std::nullopt};
+                    }
+                } catch (const std::exception&) {
+                    return {InspectStatus::unreadable, std::nullopt};
+                }
+            }
+            return {InspectStatus::unrelated, std::nullopt};
+        }
 
         try {
             FileHandleGuard fh{os::open_readonly(p)};
             std::array<std::byte, k_header_bytes> raw_hdr{};
             os::pread_all(fh.handle, 0, raw_hdr.size(), raw_hdr.data());
 
+            const bool has_magic = std::memcmp(raw_hdr.data(), k_magic.data(), 4) == 0;
+            if (!has_magic && !seppia_name) return {InspectStatus::unrelated, std::nullopt};
+
             const auto hdr = decode_header(raw_hdr);
             if (!hdr.has_value()) return {InspectStatus::corrupt, std::nullopt};
-            if (hdr->fingerprint != fingerprint_) {
-                const auto mtime = std::filesystem::last_write_time(p, ec);
-                const int64_t mtime_ticks =
-                    ec ? 0 : static_cast<int64_t>(mtime.time_since_epoch().count());
-                const std::size_t foreign_payload_bytes =
-                    (hdr->payload_bytes <= file_bytes)
-                        ? static_cast<std::size_t>(hdr->payload_bytes)
-                        : static_cast<std::size_t>(file_bytes - k_header_bytes);
-                const bool foreign_warmed =
-                    os::path_utf8(p.filename()).ends_with(k_warm_prefix_suffix);
-                return InspectResult{InspectStatus::foreign, std::nullopt, foreign_payload_bytes,
-                                     mtime_ticks, foreign_warmed};
-            }
             if (hdr->token_count > k_max_tokens ||
                 hdr->drafter_context_count > k_max_drafter_context_tokens ||
                 hdr->runtime_metadata_count > k_max_runtime_metadata ||
@@ -949,6 +970,20 @@ class DiskStore final : public Store {
                 k_header_bytes + tok_bytes + draft_bytes + rt_bytes + img_bytes;
             if (payload_offset > file_bytes || hdr->payload_bytes != file_bytes - payload_offset) {
                 return {InspectStatus::corrupt, std::nullopt};
+            }
+            if (hdr->fingerprint != fingerprint_) {
+                const std::string expected_prefix =
+                    os::hex_u64(fingerprint_digest(hdr->fingerprint)) + "_";
+                if (!seppia_name || !fname.starts_with(expected_prefix)) {
+                    return {InspectStatus::corrupt, std::nullopt};
+                }
+                const auto mtime = std::filesystem::last_write_time(p, ec);
+                const int64_t mtime_ticks =
+                    ec ? 0 : static_cast<int64_t>(mtime.time_since_epoch().count());
+                const bool foreign_warmed = fname.ends_with(k_warm_prefix_suffix);
+                return InspectResult{InspectStatus::foreign, std::nullopt,
+                                     static_cast<std::size_t>(hdr->payload_bytes), mtime_ticks,
+                                     foreign_warmed};
             }
 
             const uint64_t meta_bytes = payload_offset - k_header_bytes;
@@ -1048,12 +1083,20 @@ class DiskStore final : public Store {
         std::vector<LoadedEntry> found;
         std::vector<ForeignFile> foreign_files;
         std::size_t foreign_bytes = 0;
+        std::size_t swept_files = 0;
+        uint64_t swept_bytes = 0;
         for (const auto& entry : std::filesystem::directory_iterator(dir_, ec)) {
             if (!entry.is_regular_file(ec)) continue;
             const std::filesystem::path p = entry.path();
             const std::string name = os::path_utf8(p.filename());
-            if (name.find(".tmp.") != std::string::npos) {
-                std::filesystem::remove(p, ec);
+            if (name.find(".kv.tmp.") != std::string::npos) {
+                const uint64_t raw_sz = std::filesystem::file_size(p, ec);
+                const uint64_t sz = ec ? 0u : raw_sz;
+                ec.clear();
+                if (std::filesystem::remove(p, ec) && !ec) {
+                    ++swept_files;
+                    swept_bytes += sz;
+                }
                 continue;
             }
             if (p.extension() != ".kv") continue;
@@ -1066,7 +1109,13 @@ class DiskStore final : public Store {
                                                     inspected.foreign_mtime_ticks,
                                                     inspected.foreign_warmed_prefix});
             } else if (inspected.status == InspectStatus::corrupt) {
-                std::filesystem::remove(p, ec);
+                const uint64_t raw_sz = std::filesystem::file_size(p, ec);
+                const uint64_t sz = ec ? 0u : raw_sz;
+                ec.clear();
+                if (std::filesystem::remove(p, ec) && !ec) {
+                    ++swept_files;
+                    swept_bytes += sz;
+                }
             }
         }
 
@@ -1102,15 +1151,25 @@ class DiskStore final : public Store {
             if (has_foreign &&
                 should_evict_foreign_locked(best_own, foreign_files[foreign_cursor])) {
                 const ForeignFile& ff = foreign_files[foreign_cursor++];
+                const uint64_t raw_sz = std::filesystem::file_size(ff.file_path, ec);
+                const uint64_t sz = ec ? 0u : raw_sz;
+                ec.clear();
                 std::filesystem::remove(ff.file_path, ec);
                 if (!ec) {
                     foreign_bytes -= ff.payload_bytes;
+                    ++swept_files;
+                    swept_bytes += sz;
                     perf::state().note("tier_disk_lru_evict",
                                        "disk KV parking evicted LRU conversation");
                 }
             } else if (!evict_lru_locked(true)) {
                 break;
             }
+        }
+        if (swept_files > 0) {
+            log::info("kv-disk startup sweep reclaimed " + std::to_string(swept_files) +
+                      " stale/over-budget .kv artifact(s) (" + std::to_string(swept_bytes) +
+                      " bytes)");
         }
     }
 

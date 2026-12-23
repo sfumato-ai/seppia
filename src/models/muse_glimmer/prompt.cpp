@@ -43,6 +43,7 @@ const text::ChatDialect& chat_dialect() noexcept {
                 .param_close = "</atem:parameter>",
                 .param_string_true_attr = {},
                 .param_string_false_attr = {},
+                .unwrap_param_newlines = false,
             },
         .tool_framing = text::ToolFraming::inline_xml,
         .tool_args_sep = {},

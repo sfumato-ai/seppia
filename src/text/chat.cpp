@@ -1138,9 +1138,16 @@ ChatFormat::GrammarSpec ChatFormat::grammar_spec() const {
         case ChatFraming::recipient_header:
             spec.trigger_sequence = data_->trigger_sequence;
             spec.structured_trigger_sequence = data_->structured_trigger_sequence;
+            if (data_->turn_open_id >= 0) spec.turn_open_token = data_->turn_open_id;
             if (data_->turn_close_id >= 0) spec.soft_stop_token = data_->turn_close_id;
+            if (data_->message_sep_id >= 0) spec.message_sep_token = data_->message_sep_id;
             if (data_->tool_open_id >= 0) spec.tool_open_token = data_->tool_open_id;
             if (data_->tool_close_id >= 0) spec.tool_close_token = data_->tool_close_id;
+            spec.recipient_prefix = data_->dialect.recipient_prefix;
+            spec.thinking_channel = data_->dialect.thinking_channel;
+            spec.thinking_channel_alt = data_->dialect.thinking_channel_alt;
+            spec.text_channel = data_->dialect.text_channel;
+            spec.allow_bare_recipient_switch = data_->dialect.allow_bare_recipient_switch;
             return spec;
     }
     return spec;

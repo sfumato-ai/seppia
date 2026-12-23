@@ -1198,6 +1198,122 @@ void test_wave_r4_chunked_restore_cancel_and_eof_checksum_rollback() {
     SEPPIA_TEST_CHECK(!ok_corrupt);
 }
 
+void test_issue544_stale_namespace_startup_sweep_and_user_file_safety() {
+    {
+        test::TempDir tmp("disk_issue544_legacy_sweep");
+        const Fingerprint fp_old = make_fp(0x81dc000011223344ULL);
+        const Fingerprint fp_active = make_fp(0x3b85000055667788ULL);
+        const auto old_blob = make_blob(512, 11);
+        const auto active_blob = make_blob(512, 22);
+
+        {
+            auto active_seed = disk::open(tmp.path(), std::size_t{4} << 20, fp_active);
+            SEPPIA_TEST_CHECK(
+                disk::put(*active_seed, make_entry({10, 20, 30}), active_blob).has_value());
+        }
+        std::filesystem::path active_kv;
+        for (const auto& de : std::filesystem::directory_iterator(tmp.path())) {
+            if (de.is_regular_file() && de.path().extension() == ".kv") active_kv = de.path();
+        }
+        SEPPIA_TEST_CHECK(!active_kv.empty());
+
+        std::filesystem::path old_kv;
+        std::filesystem::path old_warm_kv;
+        std::filesystem::path trunc_foreign;
+        {
+            auto old_store = disk::open(tmp.path(), std::size_t{4} << 20, fp_old);
+            SEPPIA_TEST_CHECK(disk::put(*old_store, make_entry({1, 2, 3}), old_blob).has_value());
+            SEPPIA_TEST_CHECK(disk::put(*old_store, make_entry({7, 8, 9}), old_blob).has_value());
+            Entry warm = make_entry({4, 5, 6});
+            warm.warmed_prefix = true;
+            SEPPIA_TEST_CHECK(disk::put(*old_store, warm, old_blob).has_value());
+        }
+        for (const auto& de : std::filesystem::directory_iterator(tmp.path())) {
+            if (!de.is_regular_file() || de.path().extension() != ".kv" || de.path() == active_kv) {
+                continue;
+            }
+            const std::string name = os::path_utf8(de.path().filename());
+            if (name.ends_with(".warm.kv")) old_warm_kv = de.path();
+            else if (old_kv.empty()) old_kv = de.path();
+            else trunc_foreign = de.path();
+        }
+        SEPPIA_TEST_CHECK(!old_kv.empty() && !old_warm_kv.empty() && !trunc_foreign.empty());
+
+        const std::filesystem::path legacy_kv =
+            tmp.child(os::hex_u64(fp_old.model_hash) + "_1122334455667788.kv");
+        const std::filesystem::path legacy_warm_kv =
+            tmp.child(os::hex_u64(fp_old.model_hash) + "_8877665544332211.warm.kv");
+        std::filesystem::rename(old_kv, legacy_kv);
+        std::filesystem::rename(old_warm_kv, legacy_warm_kv);
+        std::filesystem::resize_file(trunc_foreign, 200);
+
+        const std::filesystem::path user_notes = tmp.child("notes.txt");
+        const std::filesystem::path user_kv = tmp.child("user_data.kv");
+        const std::filesystem::path user_tmp = tmp.child("keep.tmp.txt");
+        test::write_text_file(user_notes, "keep me");
+        test::write_text_file(user_kv, "custom key=value data");
+        test::write_text_file(user_tmp, "not a seppia kv temp");
+
+        SEPPIA_TEST_CHECK(std::filesystem::exists(legacy_kv));
+        SEPPIA_TEST_CHECK(std::filesystem::exists(legacy_warm_kv));
+        SEPPIA_TEST_CHECK(std::filesystem::exists(trunc_foreign));
+
+        auto reopened = disk::open(tmp.path(), std::size_t{4} << 20, fp_active);
+        SEPPIA_TEST_CHECK(!std::filesystem::exists(legacy_kv));
+        SEPPIA_TEST_CHECK(!std::filesystem::exists(legacy_warm_kv));
+        SEPPIA_TEST_CHECK(!std::filesystem::exists(trunc_foreign));
+
+        SEPPIA_TEST_CHECK(std::filesystem::exists(user_notes));
+        SEPPIA_TEST_CHECK(std::filesystem::exists(user_kv));
+        SEPPIA_TEST_CHECK(std::filesystem::exists(user_tmp));
+
+        SEPPIA_TEST_EQ(reopened->stats().disk->slots_used, 1);
+        SEPPIA_TEST_EQ(reopened->stats().disk->used_bytes, active_blob.size());
+        const auto hit = reopened->find_prefix(std::vector<int32_t>{10, 20, 30, 40}, 2);
+        SEPPIA_TEST_CHECK(hit.has_value());
+        expect_blob(*reopened, hit->id, active_blob);
+    }
+
+    {
+        test::TempDir tmp("disk_issue544_foreign_warm_evict");
+        const Fingerprint fp_old = make_fp(0x1111aaaaULL);
+        const Fingerprint fp_new = make_fp(0x2222bbbbULL);
+        const auto blob = make_blob(768, 5);
+
+        {
+            auto old_store = disk::open(tmp.path(), 1024, fp_old);
+            Entry warm = make_entry({1, 2, 3});
+            warm.warmed_prefix = true;
+            SEPPIA_TEST_CHECK(disk::put(*old_store, warm, blob).has_value());
+        }
+
+        auto new_store = disk::open(tmp.path(), 1024, fp_new);
+        const auto id = disk::put(*new_store, make_entry({4, 5, 6}), blob);
+        SEPPIA_TEST_CHECK(id.has_value());
+        SEPPIA_TEST_EQ(count_kv_files(tmp.path()), std::size_t{1});
+        expect_blob(*new_store, *id, blob);
+    }
+
+    {
+        test::TempDir tmp("disk_issue544_over_budget_startup_sweep");
+        const Fingerprint fp_old = make_fp(0x3333ccccULL);
+        const Fingerprint fp_new = make_fp(0x4444ddddULL);
+        const auto blob = make_blob(512, 9);
+
+        {
+            auto old_store = disk::open(tmp.path(), 2048, fp_old);
+            SEPPIA_TEST_CHECK(disk::put(*old_store, make_entry({1, 2}), blob).has_value());
+            SEPPIA_TEST_CHECK(disk::put(*old_store, make_entry({3, 4}), blob).has_value());
+            SEPPIA_TEST_CHECK(disk::put(*old_store, make_entry({5, 6}), blob).has_value());
+            SEPPIA_TEST_EQ(count_kv_files(tmp.path()), std::size_t{3});
+        }
+
+        auto new_store = disk::open(tmp.path(), 1024, fp_new);
+        SEPPIA_TEST_EQ(count_kv_files(tmp.path()), std::size_t{2});
+        SEPPIA_TEST_EQ(new_store->stats().disk->slots_used, 0);
+    }
+}
+
 }
 
 int main() {
@@ -1223,5 +1339,6 @@ int main() {
         test_layout_v5_rejects_stale_v4_and_preserves_shallow_prefix();
         test_wave_r2_multi_fingerprint_dir_budget_and_multiprocess_reinspect();
         test_wave_r4_chunked_restore_cancel_and_eof_checksum_rollback();
+        test_issue544_stale_namespace_startup_sweep_and_user_file_safety();
     });
 }

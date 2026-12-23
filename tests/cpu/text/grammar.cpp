@@ -6,6 +6,7 @@
 #include "models/qwen35/prompt.h"
 #include "text/chat.h"
 #include "text/grammar.h"
+#include "../models/muse_glimmer_chat_fixture.h"
 #include "inkling2_chat_fixture.h"
 #include "nemochonk_chat_fixture.h"
 #include "qwen4_chat_fixture.h"
@@ -1914,9 +1915,9 @@ void test_wave_r5_utf8_ebnf_and_parallel_loop() {
         ChatFormat mg = make_mg_fmt();
         dialect_cases.push_back(DialectParallelCase{
             "muse_glimmer", std::move(mg), {},
-            "<atem:function_calls><atem:invoke name=\"read\">\n<atem:parameter name=\"path\">\n/a\n</atem:parameter>\n</atem:invoke></atem:function_calls>",
-            "<atem:function_calls><atem:invoke name=\"write\">\n<atem:parameter name=\"content\">\nhi\n</atem:parameter>\n</atem:invoke></atem:function_calls>",
-            "<atem:function_calls><atem:invoke name=\"del\">\n<atem:parameter name=\"path\">\n/x\n</atem:parameter>\n</atem:invoke></atem:function_calls>",
+            " to=read<|message|><atem:function_calls>\n<atem:invoke name=\"read\">\n<atem:parameter name=\"path\">/a</atem:parameter>\n</atem:invoke>\n</atem:function_calls><|eom|>",
+            "<|start|>assistant to=write<|message|><atem:function_calls>\n<atem:invoke name=\"write\">\n<atem:parameter name=\"content\">hi</atem:parameter>\n</atem:invoke>\n</atem:function_calls><|eom|>",
+            " to=del<|message|><atem:function_calls>\n<atem:invoke name=\"del\">\n<atem:parameter name=\"path\">/x</atem:parameter>\n</atem:invoke>\n</atem:function_calls><|eom|>",
             "<|eot|>",
         });
     }
@@ -1986,6 +1987,213 @@ void test_wave_r5_utf8_ebnf_and_parallel_loop() {
     }
 }
 
+void test_issue547_recipient_header_constrained_tool_choice() {
+    using Json = nlohmann::ordered_json;
+
+    const ChatFormat fmt = seppia::test::make_muse_glimmer_chat_format();
+    const Tokenizer& tok = fmt.tokenizer();
+    const int32_t msg_id = *tok.token_id("<|message|>");
+    const int32_t eot_id = *tok.token_id("<|eot|>");
+    const int word_count = (static_cast<int>(tok.vocab_size()) + 31) / 32;
+
+    const Json tools = Json::array({
+        {{"type", "function"},
+         {"function",
+          {{"name", "get_weather"},
+           {"description", "Get current weather for a city"},
+           {"parameters",
+            {{"type", "object"},
+             {"properties", {{"city", {{"type", "string"}}}}},
+             {"required", Json::array({"city"})}}}}}},
+        {{"type", "function"},
+         {"function",
+          {{"name", "get_time"},
+           {"description", "Get current time for a timezone"},
+           {"parameters",
+            {{"type", "object"},
+             {"properties", {{"tz", {{"type", "string"}}}}},
+             {"required", Json::array({"tz"})}}}}}},
+    });
+    const Json msgs = Json::array({{{"role", "user"}, {"content", "What is the weather in Tokyo?"}}});
+
+    ChatOptions render_opts{};
+    render_opts.reasoning_effort = "low";
+    render_opts.force_tool_call = true;
+    render_opts.template_kwargs = Json{{"current_date", "2026-12-23"}};
+    const RenderedPrompt rendered = fmt.render(msgs, tools, render_opts);
+    SEPPIA_TEST_CHECK(rendered.text.ends_with("<|start|>assistant"));
+    SEPPIA_TEST_CHECK(rendered.prefill_ids.empty());
+
+    GrammarEngine engine(fmt);
+    const std::string weather_xml =
+        "<atem:function_calls>\n"
+        "<atem:invoke name=\"get_weather\">\n"
+        "<atem:parameter name=\"city\">Tokyo</atem:parameter>\n"
+        "</atem:invoke>\n"
+        "</atem:function_calls>";
+    const std::string time_xml =
+        "<atem:function_calls>\n"
+        "<atem:invoke name=\"get_time\">\n"
+        "<atem:parameter name=\"tz\">UTC</atem:parameter>\n"
+        "</atem:invoke>\n"
+        "</atem:function_calls>";
+
+    {
+        const ToolChoice req{.kind = ToolChoiceKind::required};
+        auto c = engine.create_tool_constraint(req, tools, true, true, rendered.prefill_ids);
+        SEPPIA_TEST_CHECK(c != nullptr);
+        SEPPIA_TEST_CHECK(c->is_active());
+        const int start_mark = c->checkpoint();
+
+        SEPPIA_TEST_CHECK(!accept_sequence(*c, tok, weather_xml + "<|eot|>"));
+        c->rollback_to(start_mark);
+
+        SEPPIA_TEST_CHECK(!accept_sequence(
+            *c, tok,
+            "<atem:function_calls>\n<atem:invoke name=\"get_weather\">\n"
+            "<atem:parameter name=\"city\">\nTokyo\n</atem:parameter>\n"
+            "</atem:invoke>\n</atem:function_calls><|eot|>"));
+        c->rollback_to(start_mark);
+
+        SEPPIA_TEST_CHECK(!accept_sequence(*c, tok, " to=user<|message|>Sunny<|eot|>"));
+        c->rollback_to(start_mark);
+
+        const std::string think_prefix = " to=self";
+        SEPPIA_TEST_CHECK(accept_sequence(*c, tok, think_prefix));
+        std::vector<uint32_t> mask(static_cast<std::size_t>(word_count), 0u);
+        SEPPIA_TEST_CHECK(c->fill_bitmask(mask.data(), word_count));
+        SEPPIA_TEST_CHECK(bit_allowed(mask, msg_id));
+        SEPPIA_TEST_CHECK(!bit_allowed(mask, eot_id));
+        SEPPIA_TEST_CHECK(c->try_accept(msg_id));
+
+        SEPPIA_TEST_CHECK(accept_sequence(*c, tok, "Check Tokyo weather."));
+        SEPPIA_TEST_CHECK(c->fill_bitmask(mask.data(), word_count));
+        SEPPIA_TEST_CHECK(!bit_allowed(mask, eot_id));
+        SEPPIA_TEST_CHECK(!bit_allowed(mask, msg_id));
+        SEPPIA_TEST_CHECK(!c->try_accept(eot_id));
+        SEPPIA_TEST_CHECK(!c->try_accept(msg_id));
+
+        const std::string think_tool_rest =
+            "<|eom|><|start|>assistant to=get_weather<|message|>" + weather_xml + "<|eot|>";
+        SEPPIA_TEST_CHECK(accept_sequence(*c, tok, think_tool_rest));
+        SEPPIA_TEST_CHECK(!c->is_active());
+
+        const std::string full_think_tool =
+            think_prefix + "<|message|>Check Tokyo weather." + think_tool_rest;
+        const Completion parsed = fmt.parse(tok.encode(full_think_tool, true), rendered.prefill_ids);
+        SEPPIA_TEST_EQ(parsed.finish_reason.value_or(""), std::string("tool_calls"));
+        SEPPIA_TEST_EQ(parsed.content, std::string(""));
+        SEPPIA_TEST_EQ(parsed.reasoning_content, std::string("Check Tokyo weather."));
+        SEPPIA_TEST_EQ(parsed.tool_calls.size(), std::size_t{1});
+        SEPPIA_TEST_EQ(parsed.tool_calls[0].name, std::string("get_weather"));
+        SEPPIA_TEST_EQ(Json::parse(parsed.tool_calls[0].arguments).at("city").get<std::string>(),
+                       std::string("Tokyo"));
+
+        c->rollback_to(start_mark);
+        const std::string direct_call = " to=get_weather<|message|>" + weather_xml + "<|eot|>";
+        SEPPIA_TEST_CHECK(accept_sequence(*c, tok, direct_call));
+        SEPPIA_TEST_CHECK(!c->is_active());
+        const Completion parsed_direct = fmt.parse(tok.encode(direct_call, true), rendered.prefill_ids);
+        SEPPIA_TEST_EQ(parsed_direct.finish_reason.value_or(""), std::string("tool_calls"));
+        SEPPIA_TEST_EQ(parsed_direct.content, std::string(""));
+        SEPPIA_TEST_EQ(parsed_direct.tool_calls.size(), std::size_t{1});
+        SEPPIA_TEST_EQ(parsed_direct.tool_calls[0].name, std::string("get_weather"));
+        SEPPIA_TEST_EQ(
+            Json::parse(parsed_direct.tool_calls[0].arguments).at("city").get<std::string>(),
+            std::string("Tokyo"));
+
+        c->rollback_to(start_mark);
+        const std::string parallel_calls =
+            " to=get_weather<|message|>" + weather_xml +
+            "<|eom|><|start|>assistant to=get_time<|message|>" + time_xml + "<|eot|>";
+        SEPPIA_TEST_CHECK(accept_sequence(*c, tok, parallel_calls));
+        SEPPIA_TEST_CHECK(!c->is_active());
+        const Completion parsed_par =
+            fmt.parse(tok.encode(parallel_calls, true), rendered.prefill_ids);
+        SEPPIA_TEST_EQ(parsed_par.finish_reason.value_or(""), std::string("tool_calls"));
+        SEPPIA_TEST_EQ(parsed_par.content, std::string(""));
+        SEPPIA_TEST_EQ(parsed_par.tool_calls.size(), std::size_t{2});
+        SEPPIA_TEST_EQ(parsed_par.tool_calls[0].name, std::string("get_weather"));
+        SEPPIA_TEST_EQ(parsed_par.tool_calls[1].name, std::string("get_time"));
+    }
+
+    {
+        const ToolChoice named{.kind = ToolChoiceKind::named, .function_name = "get_weather"};
+        auto c_no_think =
+            engine.create_tool_constraint(named, tools, false, false, rendered.prefill_ids);
+        SEPPIA_TEST_CHECK(c_no_think != nullptr);
+        const int mark = c_no_think->checkpoint();
+
+        SEPPIA_TEST_CHECK(!accept_sequence(*c_no_think, tok, " to=self<|message|>plan"));
+        c_no_think->rollback_to(mark);
+        SEPPIA_TEST_CHECK(!accept_sequence(*c_no_think, tok, " to=user<|message|>hi"));
+        c_no_think->rollback_to(mark);
+        SEPPIA_TEST_CHECK(!accept_sequence(*c_no_think, tok, " to=get_time<|message|>" + time_xml));
+        c_no_think->rollback_to(mark);
+        SEPPIA_TEST_CHECK(
+            !accept_sequence(*c_no_think, tok, " to=get_weather<|message|>" + time_xml));
+        c_no_think->rollback_to(mark);
+
+        const std::string named_direct = " to=get_weather<|message|>" + weather_xml + "<|eot|>";
+        SEPPIA_TEST_CHECK(accept_sequence(*c_no_think, tok, named_direct));
+        SEPPIA_TEST_CHECK(!c_no_think->is_active());
+
+        c_no_think->rollback_to(mark);
+        SEPPIA_TEST_CHECK(accept_sequence(
+            *c_no_think, tok, " to=get_weather<|message|>" + weather_xml + "<|eom|><|eot|>"));
+        SEPPIA_TEST_CHECK(!c_no_think->is_active());
+
+        c_no_think->rollback_to(mark);
+        SEPPIA_TEST_CHECK(!accept_sequence(
+            *c_no_think, tok,
+            " to=get_weather<|message|>" + weather_xml +
+                "<|eom|><|start|>assistant to=get_weather<|message|>" + weather_xml + "<|eot|>"));
+
+        const Completion parsed_named =
+            fmt.parse(tok.encode(named_direct, true), rendered.prefill_ids);
+        SEPPIA_TEST_EQ(parsed_named.finish_reason.value_or(""), std::string("tool_calls"));
+        SEPPIA_TEST_EQ(parsed_named.content, std::string(""));
+        SEPPIA_TEST_EQ(parsed_named.tool_calls.size(), std::size_t{1});
+        SEPPIA_TEST_EQ(parsed_named.tool_calls[0].name, std::string("get_weather"));
+        SEPPIA_TEST_EQ(
+            Json::parse(parsed_named.tool_calls[0].arguments).at("city").get<std::string>(),
+            std::string("Tokyo"));
+
+        auto c_think = engine.create_tool_constraint(named, tools, false, true, rendered.prefill_ids);
+        SEPPIA_TEST_CHECK(c_think != nullptr);
+        const int tmark = c_think->checkpoint();
+        SEPPIA_TEST_CHECK(accept_sequence(
+            *c_think, tok,
+            " to=self<|message|>Need weather.<|eom|><|start|>assistant to=get_weather<|message|>" +
+                weather_xml + "<|eot|>"));
+        SEPPIA_TEST_CHECK(!c_think->is_active());
+
+        c_think->rollback_to(tmark);
+        SEPPIA_TEST_CHECK(!accept_sequence(
+            *c_think, tok,
+            " to=self<|message|>Need time.<|eom|><|start|>assistant to=get_time<|message|>" +
+                time_xml + "<|eot|>"));
+    }
+
+    {
+        const ToolChoice auto_choice{.kind = ToolChoiceKind::auto_mode};
+        SEPPIA_TEST_CHECK(
+            engine.create_tool_constraint(auto_choice, tools, true, true, rendered.prefill_ids) ==
+            nullptr);
+        const std::string auto_out =
+            " to=self<|message|>Check Tokyo.<|eom|><|start|>assistant to=get_weather<|message|>" +
+            weather_xml + "<|eot|>";
+        const Completion parsed_auto = fmt.parse(tok.encode(auto_out, true), rendered.prefill_ids);
+        SEPPIA_TEST_EQ(parsed_auto.finish_reason.value_or(""), std::string("tool_calls"));
+        SEPPIA_TEST_EQ(parsed_auto.content, std::string(""));
+        SEPPIA_TEST_EQ(parsed_auto.tool_calls.size(), std::size_t{1});
+        SEPPIA_TEST_EQ(parsed_auto.tool_calls[0].name, std::string("get_weather"));
+        SEPPIA_TEST_EQ(
+            Json::parse(parsed_auto.tool_calls[0].arguments).at("city").get<std::string>(),
+            std::string("Tokyo"));
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -2008,5 +2216,6 @@ int main() {
         test_v26_thinking_guard_loop_may_activate_and_branch_rollback();
         test_g6_mistral5_grammar_reliability_pack();
         test_wave_r5_utf8_ebnf_and_parallel_loop();
+        test_issue547_recipient_header_constrained_tool_choice();
     });
 }
