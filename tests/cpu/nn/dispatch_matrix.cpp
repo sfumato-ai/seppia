@@ -1278,10 +1278,12 @@ int audit_moe_decode_reachability_2d() {
                 weights::Expert ex{};
                 ex.w13 = buf.data;
                 ex.w13_scale = buf.scales;
-                ex.w13_factor = reinterpret_cast<const float*>(buf.zeros);
+                ex.w13_factor =
+                    (fmt == F::nvfp4) ? reinterpret_cast<const float*>(buf.zeros) : nullptr;
                 ex.w2 = buf.data;
                 ex.w2_scale = buf.scales;
-                ex.w2_factor = reinterpret_cast<const float*>(buf.zeros);
+                ex.w2_factor =
+                    (fmt == F::nvfp4) ? reinterpret_cast<const float*>(buf.zeros) : nullptr;
                 ex.w13_format = fmt;
                 ex.w2_format = fmt;
                 ex.w13_layout = layout;
@@ -1331,6 +1333,26 @@ int audit_moe_decode_reachability_2d() {
     };
     SEPPIA_TEST_EQ(up_hits.count({UP::fast_tile, F::nvfp4}), std::size_t{0});
     SEPPIA_TEST_EQ(down_hits.count({DP::fast_tile, F::nvfp4}), std::size_t{0});
+    for (F scaled_fmt : {F::mxfp4, F::mxfp8, F::fp8_block}) {
+        weights::Expert scaled{};
+        scaled.w13 = buf.data;
+        scaled.w13_scale = buf.scales;
+        scaled.w13_factor = reinterpret_cast<const float*>(buf.zeros);
+        scaled.w2 = buf.data;
+        scaled.w2_scale = buf.scales;
+        scaled.w2_factor = reinterpret_cast<const float*>(buf.zeros);
+        scaled.w13_format = scaled_fmt;
+        scaled.w2_format = scaled_fmt;
+        scaled.w13_layout = weights::ExpertLayout::row_major;
+        scaled.w2_layout = weights::ExpertLayout::row_major;
+        scaled.gate_up = weights::GateUpLayout::split;
+        const UP expect_up = (scaled_fmt == F::mxfp4) ? UP::fast_tile : UP::runtime;
+        const DP expect_dp = (scaled_fmt == F::mxfp4) ? DP::fast_tile : DP::runtime;
+        SEPPIA_TEST_EQ(kernels::moe::pick_up_path(scaled, 1, k_shapes[0], nullptr, &ws),
+                       expect_up);
+        SEPPIA_TEST_EQ(kernels::moe::pick_down_path(scaled, 1, k_shapes[0], nullptr, ws),
+                       expect_dp);
+    }
     int dead = 0;
     dead += verify_reachability_2d("moe::up", up_hits, up_expected, moe_up_path_name,
                                    [](F f) { return weights::name_of(f); });
