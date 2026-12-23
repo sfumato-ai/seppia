@@ -36,6 +36,7 @@ namespace seppia::dflash2 {
 
 inline constexpr int k_max_block_size = 16;
 inline constexpr int k_max_batch_draft_slots = 16;
+inline constexpr int k_min_full_ring_tokens = 4096;
 inline constexpr int k_max_batch_draft_rows = 128;
 inline constexpr int k_max_batch_draft_graphs = 64;
 inline constexpr int k_max_batch_layers = 16;
@@ -243,6 +244,11 @@ enum class TapMode : uint8_t {
     block_readout = 1,
 };
 
+struct RingOffsets {
+    std::size_t k = 0;
+    std::size_t v = 0;
+};
+
 struct Config {
     int hidden_size = 0;
     int intermediate_size = 0;
@@ -308,17 +314,13 @@ struct Config {
         }
         return false;
     }
-    std::size_t full_attention_ring_bytes_per_token() const noexcept {
-        std::size_t full_layers = 0;
-        for (int l = 0; l < num_layers; ++l) {
-            if (!is_sliding_layer(l)) ++full_layers;
-        }
-        return full_layers * 4u * static_cast<std::size_t>(kv_dim()) * sizeof(uint16_t);
-    }
+    std::size_t full_attention_ring_bytes_per_token() const;
     int effective_ring_slots_for(int layer, int max_ctx_tokens,
                                  int full_ring_cap = 0) const noexcept;
     int effective_ring_slots(int max_ctx_tokens, int full_ring_cap = 0) const noexcept;
-    std::size_t total_kv_ring_bytes(int max_ctx_tokens, int full_ring_cap = 0) const noexcept;
+    std::size_t total_kv_ring_bytes(int max_ctx_tokens, int full_ring_cap = 0,
+                                    std::span<int> slots = {},
+                                    std::span<RingOffsets> offsets = {}) const;
     void validate() const;
 };
 
@@ -379,7 +381,6 @@ static_assert(!std::is_polymorphic_v<WeightFormatSpec>);
 constexpr int default_full_ring_cap(std::size_t free_above_floor_bytes,
                                     std::size_t full_ring_bytes_per_token = 0,
                                     int max_ctx_tokens = 0) noexcept {
-    if (free_above_floor_bytes == 0) return 0;
     const std::size_t ring_budget = free_above_floor_bytes / 4u;
     const std::size_t bpt =
         full_ring_bytes_per_token > 0 ? full_ring_bytes_per_token : std::size_t{8192};
@@ -387,13 +388,15 @@ constexpr int default_full_ring_cap(std::size_t free_above_floor_bytes,
     const std::size_t target =
         max_ctx_tokens > 0 ? static_cast<std::size_t>(max_ctx_tokens) : std::size_t{524288};
     if (fit_tokens >= target) return 0;
-    const std::size_t clamped = fit_tokens < std::size_t{4096} ? std::size_t{4096} : fit_tokens;
+    const std::size_t clamped = std::max<std::size_t>(k_min_full_ring_tokens, fit_tokens);
     return static_cast<int>(clamped & ~std::size_t{1023});
 }
 
 struct RuntimeFootprint {
     std::size_t bytes = 0;
     std::size_t headroom_bytes = 0;
+    std::size_t neural_slot_bytes = 0;
+    int max_neural_slots = 0;
 };
 
 static_assert(std::is_trivially_copyable_v<RuntimeFootprint>);
@@ -402,12 +405,12 @@ static_assert(!std::is_polymorphic_v<RuntimeFootprint>);
 std::size_t estimate_dflash2_vram_bytes(const Config& cfg, weights::DenseFormat weight_fmt,
                                         int max_ctx_tokens, bool host_codebooks,
                                         int full_ring_cap = 0,
-                                        const WeightFormatSpec* format_spec = nullptr) noexcept;
+                                        const WeightFormatSpec* format_spec = nullptr);
 
-RuntimeFootprint estimate_dflash2_runtime_footprint(const Config& cfg,
-                                                    weights::DenseFormat weight_fmt,
-                                                    ShortlistMode mode = ShortlistMode::compact_q4,
-                                                    int vocab_override = 0, int target_vocab = 0) noexcept;
+RuntimeFootprint estimate_dflash2_runtime_footprint(
+    const Config& cfg, weights::DenseFormat weight_fmt,
+    ShortlistMode mode = ShortlistMode::compact_q4, int vocab_override = 0, int target_vocab = 0,
+    int max_ctx_tokens = 0, int full_ring_cap = k_min_full_ring_tokens);
 
 using ArchMatcherFn = bool (*)(std::string_view lower_arch) noexcept;
 

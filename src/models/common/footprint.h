@@ -475,13 +475,7 @@ inline bool is_excluded_fp8_repack_tensor(std::string_view name) noexcept {
            name.find("hyper_connection_mixer") != std::string_view::npos;
 }
 
-struct ExternalDrafterFootprint {
-    std::size_t bytes = 0;
-    std::size_t headroom_bytes = 0;
-};
-
-static_assert(std::is_trivially_copyable_v<ExternalDrafterFootprint>);
-static_assert(!std::is_polymorphic_v<ExternalDrafterFootprint>);
+using ExternalDrafterFootprint = dflash2::RuntimeFootprint;
 
 inline ExternalDrafterFootprint probe_external_drafter_footprint(
     const std::filesystem::path& drafter_path, const gpu::Profile& profile,
@@ -497,9 +491,9 @@ inline ExternalDrafterFootprint probe_external_drafter_footprint(
     if (dflash2::is_dflash2_checkpoint(drafter_path)) {
         try {
             const dflash2::Config cfg = dflash2::load_config(drafter_path);
-            const dflash2::RuntimeFootprint rf = dflash2::estimate_dflash2_runtime_footprint(
-                cfg, draft_fmt, mode, env::integer_or("SEPPIA_DFLASH2_VOCAB", 0), target_vocab);
-            return ExternalDrafterFootprint{rf.bytes, rf.headroom_bytes};
+            return dflash2::estimate_dflash2_runtime_footprint(
+                cfg, draft_fmt, mode, env::integer_or("SEPPIA_DFLASH2_VOCAB", 0), target_vocab,
+                profile.ctx.tokens);
         } catch (...) {
         }
     }

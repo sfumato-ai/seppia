@@ -31,13 +31,12 @@ std::byte* DFlash2::slot_ring_base(int32_t slot_id) const noexcept {
 
 __nv_bfloat16* DFlash2::slot_layer_k_ring(int32_t slot_id, int layer) const noexcept {
     const auto lu = static_cast<std::size_t>(layer);
-    return reinterpret_cast<__nv_bfloat16*>(slot_ring_base(slot_id) + layer_kv_offset_[lu]);
+    return reinterpret_cast<__nv_bfloat16*>(slot_ring_base(slot_id) + layer_ring_offsets_[lu].k);
 }
 
 __nv_bfloat16* DFlash2::slot_layer_v_ring(int32_t slot_id, int layer) const noexcept {
     const auto lu = static_cast<std::size_t>(layer);
-    return reinterpret_cast<__nv_bfloat16*>(slot_ring_base(slot_id) + layer_kv_offset_[lu] +
-                                            layer_kv_bytes_[lu]);
+    return reinterpret_cast<__nv_bfloat16*>(slot_ring_base(slot_id) + layer_ring_offsets_[lu].v);
 }
 
 draft::SlotCaps DFlash2::slot_caps() const noexcept {

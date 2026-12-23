@@ -495,18 +495,9 @@ DFlash2::DFlash2(const draft::Settings& settings, const gpu::Facts& facts, bool 
     }
     ring_slots_ = cfg_.effective_ring_slots(max_ctx_tokens, full_ring_cap_);
     layer_ring_slots_.resize(static_cast<std::size_t>(cfg_.num_layers));
-    layer_kv_bytes_.resize(static_cast<std::size_t>(cfg_.num_layers));
-    layer_kv_offset_.resize(static_cast<std::size_t>(cfg_.num_layers));
-    std::size_t kv_ring_running_bytes = 0;
-    for (int l = 0; l < cfg_.num_layers; ++l) {
-        const auto lu = static_cast<std::size_t>(l);
-        layer_ring_slots_[lu] = cfg_.effective_ring_slots_for(l, max_ctx_tokens, full_ring_cap_);
-        layer_kv_bytes_[lu] = static_cast<std::size_t>(layer_ring_slots_[lu]) *
-                              static_cast<std::size_t>(cfg_.kv_dim()) * sizeof(uint16_t);
-        layer_kv_offset_[lu] = kv_ring_running_bytes;
-        kv_ring_running_bytes += 2u * layer_kv_bytes_[lu];
-    }
-    kv_ring_bytes_ = kv_ring_running_bytes;
+    layer_ring_offsets_.resize(layer_ring_slots_.size());
+    kv_ring_bytes_ = cfg_.total_kv_ring_bytes(max_ctx_tokens, full_ring_cap_, layer_ring_slots_,
+                                              layer_ring_offsets_);
     base_max_tokens_ = (settings.max_tokens_explicit || settings.max_tokens != 7)
                            ? std::clamp(settings.max_tokens, 1, cfg_.num_draft_tokens())
                            : cfg_.num_draft_tokens();
@@ -1029,11 +1020,8 @@ DFlash2::DFlash2(const draft::Settings& settings, const gpu::Facts& facts, bool 
                 format_spec.conv_proj, heap_, stage, uploader, stream);
         }
 
-        const auto lu = static_cast<std::size_t>(l);
-        ly.k_ring = reinterpret_cast<__nv_bfloat16*>(kv_ring_base_ + layer_kv_offset_[lu]);
-        ly.v_ring =
-            reinterpret_cast<__nv_bfloat16*>(kv_ring_base_ + layer_kv_offset_[lu] +
-                                             layer_kv_bytes_[lu]);
+        ly.k_ring = slot_layer_k_ring(0, l);
+        ly.v_ring = slot_layer_v_ring(0, l);
     }
 
     CUDA_CHECK(cudaMemsetAsync(kv_ring_base_, 0, kv_ring_bytes_, stream));

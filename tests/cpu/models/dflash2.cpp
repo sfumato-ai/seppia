@@ -4,6 +4,7 @@
 #include "core/safetensors.h"
 #include "gguf_writer.h"
 #include "models/common/dflash2_config.h"
+#include "models/common/footprint.h"
 #include "models/common/spec/auto_budget.h"
 #include "models/common/spec/round.h"
 #include "models/common/weight_layout.h"
@@ -955,6 +956,111 @@ void test_gguf_dflash2_config_and_discovery() {
     SEPPIA_TEST_EQ(discovered_asst->filename().string(), std::string("DenseModel-NVFP4-assistant"));
 }
 
+void test_ring_slot_layout() {
+    Config cfg = parse_config_json(k_mixed_ring_dflash2_json);
+    constexpr auto fmt = weights::DenseFormat::int8;
+    constexpr int k_max = std::numeric_limits<int>::max();
+    const auto probe = [&](int ctx, int cap) {
+        return estimate_dflash2_runtime_footprint(cfg, fmt, ShortlistMode::full, 0, 0, ctx, cap);
+    };
+    std::array<int, 5> slots{};
+    std::array<RingOffsets, 5> offsets{};
+    SEPPIA_TEST_THROWS(cfg.total_kv_ring_bytes(8192, 0, slots), std::runtime_error);
+    SEPPIA_TEST_THROWS(cfg.total_kv_ring_bytes(8192, 0, std::span(slots).first(4),
+                                              std::span(offsets).first(4)), std::runtime_error);
+    const auto check_shape = [&](std::size_t row, std::size_t weight_bytes, std::size_t base,
+                                 int ctx, int cap) {
+        const int count = std::max(cfg.block_size, cap && cap < ctx ? cap : ctx);
+        const auto bytes = cfg.total_kv_ring_bytes(ctx, cap, slots, offsets);
+        std::size_t end = 0;
+        int max_slots = cfg.block_size;
+        for (std::size_t l = 0; l < slots.size(); ++l) {
+            const int n = cfg.layer_is_sliding[l] ? cfg.sliding_window : count;
+            const auto plane = static_cast<std::size_t>(n) * row;
+            SEPPIA_TEST_EQ(slots[l], n);
+            SEPPIA_TEST_EQ(offsets[l].k, end);
+            SEPPIA_TEST_EQ(offsets[l].v, end + plane);
+            end += 2u * plane;
+            max_slots = std::max(max_slots, n);
+        }
+        const auto rf = probe(ctx, cap);
+        SEPPIA_TEST_EQ(cfg.effective_ring_slots(ctx, cap), max_slots);
+        SEPPIA_TEST_EQ(bytes, end);
+        SEPPIA_TEST_EQ(rf.neural_slot_bytes, end);
+        SEPPIA_TEST_EQ(rf.max_neural_slots, k_max_batch_draft_slots);
+        SEPPIA_TEST_EQ(rf.bytes, base + 2u * end);
+        SEPPIA_TEST_EQ(estimate_dflash2_vram_bytes(cfg, fmt, ctx, false, cap), weight_bytes + 2u * end);
+    };
+    std::size_t cases = 0;
+    for (int dim : {64, 128}) {
+        cfg.head_dim = dim;
+        for (int heads : {1, 2, 4, 8}) {
+            cfg.num_kv_heads = heads;
+            const auto row = static_cast<std::size_t>(dim * heads) * 2u;
+            const auto weight_bytes = estimate_dflash2_vram_bytes(cfg, fmt, 0, false);
+            for (int block : {2, 8, 16}) {
+                cfg.block_size = block;
+                cfg.layer_is_sliding.assign(5, 0u);
+                const auto base = probe(1, 0).bytes - 20u * row * static_cast<std::size_t>(block);
+                for (unsigned mask = 0; mask < 32; ++mask) {
+                    std::size_t full = 0;
+                    for (std::size_t l = 0; l < slots.size(); ++l) {
+                        cfg.layer_is_sliding[l] = static_cast<uint8_t>((mask >> l) & 1u);
+                        if (!cfg.layer_is_sliding[l]) ++full;
+                    }
+                    SEPPIA_TEST_EQ(cfg.full_attention_ring_bytes_per_token(), 4u * row * full);
+                    for (int window : {1, 17, 2048, 4096, 8193}) {
+                        cfg.sliding_window = window;
+                        for (int ctx : {1, 7, 8, 15, 16, 17, 4095, 4096, 4097, 65536, k_max}) {
+                            for (int cap : {0, 1, 7, 4095, 4096, 4097, k_max}) {
+                                check_shape(row, weight_bytes, base, ctx, cap);
+                                ++cases;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    SEPPIA_TEST_EQ(cases, 295680u);
+    cfg.layer_is_sliding.assign(5, 0u);
+    cfg.num_kv_heads = cfg.num_attention_heads = 1 << 22;
+    SEPPIA_TEST_THROWS(cfg.total_kv_ring_bytes(k_max), std::runtime_error);
+    cfg.num_layers = 3;
+    SEPPIA_TEST_THROWS(probe(k_max, 0), std::runtime_error);
+    cfg.num_layers = 5;
+    cfg.num_kv_heads = cfg.num_attention_heads = k_max;
+    SEPPIA_TEST_THROWS(cfg.validate(), std::runtime_error);
+    SEPPIA_TEST_THROWS(cfg.total_kv_ring_bytes(1), std::runtime_error);
+}
+
+void test_external_ring_cap() {
+    constexpr std::size_t k_row = 8192;
+    constexpr int k_ctx = 16384;
+    for (std::size_t tokens : {0u, 1u, 4095u, 4096u, 5119u, 5120u, 16383u, 16384u, 16385u}) {
+        const auto free = 4u * tokens * k_row;
+        for (auto bytes : {free ? free - 1 : 0, free, free + 1}) {
+            const auto fit = bytes / (4u * k_row);
+            const int cap = fit >= k_ctx ? 0 : std::max(4096, static_cast<int>(fit / 1024) * 1024);
+            SEPPIA_TEST_EQ(default_full_ring_cap(bytes, k_row, k_ctx), cap);
+        }
+    }
+    test::TempDir tmp("dflash2_ring_probe");
+    test::write_text_file(tmp.child("config.json"), k_mixed_ring_dflash2_json);
+    gpu::Profile profile{};
+    profile.precision.draft = weights::DenseFormat::int8;
+    for (int ctx : {0, 1, 15, 16, 17, 2048, 4095, 4096, 4097, 1048576}) {
+        profile.ctx.tokens = ctx;
+        const auto rf = models::probe_external_drafter_footprint(tmp.path(), profile);
+        const auto rows = static_cast<std::size_t>(ctx > 0 ? std::clamp(ctx, 16, 4096) : 4096);
+        SEPPIA_TEST_EQ(rf.neural_slot_bytes, (4u * 4096u + rows) * 4096u);
+        SEPPIA_TEST_EQ(rf.max_neural_slots, k_max_batch_draft_slots);
+    }
+    const auto missing = models::probe_external_drafter_footprint({}, profile);
+    SEPPIA_TEST_EQ(missing.neural_slot_bytes, 0u);
+    SEPPIA_TEST_EQ(missing.max_neural_slots, 0);
+}
+
 void test_mixed_rings_nope_and_vram_ssot() {
     const Config cfg = parse_config_json(k_mixed_ring_dflash2_json);
     SEPPIA_TEST_EQ(cfg.hidden_size, 3072);
@@ -1146,6 +1252,8 @@ int main() {
         test_shared_weights_vocab_and_anchor_validation();
         test_weight_layout_modelopt_nvfp4();
         test_gguf_dflash2_config_and_discovery();
+        test_ring_slot_layout();
+        test_external_ring_cap();
         test_mixed_rings_nope_and_vram_ssot();
         test_concurrent_dflash2_config_and_discovery();
 #ifdef SEPPIA_HAS_CUDA

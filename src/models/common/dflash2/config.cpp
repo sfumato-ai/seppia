@@ -28,6 +28,19 @@
 namespace seppia::dflash2 {
 namespace {
 
+std::size_t ring_row_bytes(const Config& cfg) {
+    SEPPIA_CHECK(cfg.num_kv_heads > 0 && cfg.head_dim > 0 &&
+                     cfg.num_kv_heads <= std::numeric_limits<int>::max() / cfg.head_dim,
+                 "dflash2: invalid KV width");
+    return 2u * static_cast<std::size_t>(cfg.kv_dim()) * sizeof(uint16_t);
+}
+
+std::size_t with_checkpoint(std::size_t base, std::size_t ring_bytes) {
+    SEPPIA_CHECK(ring_bytes <= (std::numeric_limits<std::size_t>::max() - base) / 2u,
+                 "dflash2: KV checkpoint size overflow");
+    return base + 2u * ring_bytes;
+}
+
 bool is_dflash2_arch_name(std::string_view arch) noexcept {
     return arch.ends_with("DFlash2DraftModel") || arch.ends_with("DFlash2BeamDraftModel");
 }
@@ -72,14 +85,35 @@ int Config::effective_ring_slots(int max_ctx_tokens, int full_ring_cap) const no
     return max_slots;
 }
 
-std::size_t Config::total_kv_ring_bytes(int max_ctx_tokens, int full_ring_cap) const noexcept {
-    const std::size_t row_bytes = static_cast<std::size_t>(kv_dim()) * sizeof(uint16_t);
+std::size_t Config::full_attention_ring_bytes_per_token() const {
+    const std::size_t row = ring_row_bytes(*this);
+    std::size_t bytes = 0;
+    for (int l = 0; l < num_layers; ++l) {
+        if (!is_sliding_layer(l)) bytes = with_checkpoint(bytes, row);
+    }
+    return bytes;
+}
+
+std::size_t Config::total_kv_ring_bytes(int max_ctx_tokens, int full_ring_cap,
+                                        std::span<int> slots,
+                                        std::span<RingOffsets> offsets) const {
+    SEPPIA_CHECK(slots.size() == offsets.size() &&
+                     (slots.empty() || slots.size() == static_cast<std::size_t>(num_layers)),
+                 "dflash2: KV ring layout extent mismatch");
+    const std::size_t row = ring_row_bytes(*this);
     std::size_t total = 0;
     for (int l = 0; l < num_layers; ++l) {
-        const std::size_t layer_bytes =
-            static_cast<std::size_t>(effective_ring_slots_for(l, max_ctx_tokens, full_ring_cap)) *
-            row_bytes;
-        total += 2u * layer_bytes;
+        const int count = effective_ring_slots_for(l, max_ctx_tokens, full_ring_cap);
+        SEPPIA_CHECK(count > 0 && static_cast<std::size_t>(count) <=
+                                      (std::numeric_limits<std::size_t>::max() - total) / row,
+                     "dflash2: KV ring size overflow");
+        const auto layer_bytes = static_cast<std::size_t>(count) * row;
+        if (!slots.empty()) {
+            const auto idx = static_cast<std::size_t>(l);
+            slots[idx] = count;
+            offsets[idx] = {total, total + layer_bytes / 2u};
+        }
+        total += layer_bytes;
     }
     return total;
 }
@@ -94,6 +128,9 @@ void Config::validate() const {
                  "dflash2: invalid attention head counts");
     SEPPIA_CHECK(head_dim == 64 || head_dim == 128,
                  "dflash2: head_dim must be 64 or 128");
+    SEPPIA_CHECK(num_attention_heads + 2LL * num_kv_heads <=
+                     std::numeric_limits<int>::max() / head_dim,
+                 "dflash2: attention projection width overflow");
     SEPPIA_CHECK(vocab_size > 0, "dflash2: vocab_size must be positive");
     SEPPIA_CHECK(block_size >= 2 && block_size <= k_max_block_size,
                  "dflash2: block_size out of supported range [2, 16]");
@@ -420,7 +457,7 @@ Config parse_config_gguf(const gguf::File& file) {
 
 std::size_t estimate_dflash2_vram_bytes(const Config& cfg, weights::DenseFormat weight_fmt,
                                         int max_ctx_tokens, bool host_codebooks, int full_ring_cap,
-                                        const WeightFormatSpec* format_spec) noexcept {
+                                        const WeightFormatSpec* format_spec) {
     auto mat_bytes = [](int rows, int cols, weights::DenseFormat fmt, int group_elems = 128) noexcept
         -> std::size_t {
         if (rows <= 0 || cols <= 0) return 0;
@@ -508,7 +545,7 @@ std::size_t estimate_dflash2_vram_bytes(const Config& cfg, weights::DenseFormat 
     }
 
     if (max_ctx_tokens > 0) {
-        total += 2u * cfg.total_kv_ring_bytes(max_ctx_tokens, full_ring_cap);
+        return with_checkpoint(total, cfg.total_kv_ring_bytes(max_ctx_tokens, full_ring_cap));
     }
     return total;
 }
@@ -529,18 +566,16 @@ void ShortlistTierPlan::fill_map(std::span<int32_t> map) const {
     SEPPIA_CHECK(map.empty(), "dflash2: unused shortlist map capacity");
 }
 
-RuntimeFootprint estimate_dflash2_runtime_footprint(const Config& cfg,
-                                                    weights::DenseFormat weight_fmt,
-                                                    ShortlistMode mode, int vocab_override,
-                                                    int target_vocab) noexcept {
+RuntimeFootprint estimate_dflash2_runtime_footprint(
+    const Config& cfg, weights::DenseFormat weight_fmt, ShortlistMode mode, int vocab_override,
+    int target_vocab, int max_ctx_tokens, int full_ring_cap) {
     RuntimeFootprint out{};
     if (cfg.hidden_size <= 0 || cfg.intermediate_size <= 0 || cfg.num_layers <= 0) return out;
 
-    const int ring_ctx =
-        (cfg.use_sliding_window && cfg.sliding_window > 0) ? cfg.sliding_window : 4096;
-    const int full_cap = cfg.has_full_attention_layer() ? 4096 : 0;
-    std::size_t total =
-        estimate_dflash2_vram_bytes(cfg, weight_fmt, ring_ctx, false, full_cap, nullptr);
+    const int ctx = max_ctx_tokens > 0 ? max_ctx_tokens : k_min_full_ring_tokens;
+    out.neural_slot_bytes = cfg.total_kv_ring_bytes(ctx, full_ring_cap);
+    out.max_neural_slots = k_max_batch_draft_slots;
+    std::size_t total = estimate_dflash2_vram_bytes(cfg, weight_fmt, 0, false);
 
     const std::size_t hidden = static_cast<std::size_t>(cfg.hidden_size);
     const std::size_t inter = static_cast<std::size_t>(cfg.intermediate_size);
@@ -570,7 +605,7 @@ RuntimeFootprint estimate_dflash2_runtime_footprint(const Config& cfg,
 
     const ShortlistTierPlan shortlist = plan_shortlist_tiers(
         cfg.effective_vocab(target_vocab), cfg.selector_top_k, cfg.hidden_size, vocab_override, mode);
-    out.bytes = total + shortlist.map_bytes();
+    out.bytes = with_checkpoint(total + shortlist.map_bytes(), out.neural_slot_bytes);
     const std::size_t preferred = shortlist.preferred().bytes;
     const std::size_t compact_budget =
         preferred > 0 ? preferred + k_compact_q4_vram_headroom_bytes : 0;

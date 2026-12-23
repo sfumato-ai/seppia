@@ -304,8 +304,7 @@ class DFlash2 final : public draft::Drafter {
     int ring_slots_ = 0;
     int full_ring_cap_ = 0;
     std::vector<int> layer_ring_slots_;
-    std::vector<std::size_t> layer_kv_bytes_;
-    std::vector<std::size_t> layer_kv_offset_;
+    std::vector<RingOffsets> layer_ring_offsets_;
     int max_tokens_ = 0;
     int base_max_tokens_ = 0;
     int max_verify_nodes_ = 0;
