@@ -52,6 +52,12 @@ SAMPLE_BASELINE = {
             "vram_budget_gb": 20,
             "kv_format": "int8",
             "prefill_tok_s": 14200.0,
+            "pool_slots": 2,
+            "server_batch_max": 2,
+            "checkpoint_slots": 1,
+            "verify_rows": 48,
+            "neural_slots": 2,
+            "suffix_slots": 2,
             "moe_resident_slots": 218,
             "moe_total_experts": 256,
             "moe_slot_floor": 200,
@@ -464,6 +470,96 @@ class ReleaseGateGpuTests(unittest.TestCase):
                 }
             )
             self.assertEqual(args_exp[:4], ["--drafter", "dflash2", "--drafter-path", str(explicit_df)])
+
+    def test_quality_gate_runs_the_server_and_checks_verified_measurements(self) -> None:
+        tracks = {
+            key: {"status": "completed", "tier": "core", "total": 3, "pass_pct": 66.67,
+                  ("solved" if key == "agentic_swe" else "passed"): 2}
+            for key in gate.QUALITY_TRACKS
+        }
+        tracks["multithread"] = {"status": "completed", "c1_agg_tps": 11.0, "c4_agg_tps": 12.0}
+        raw = {
+            "tracks": tracks,
+            "model": {"name": "q4", "quant": "IQ4_XS", "kv_dtype": "int8"},
+            "engine": {"name": "seppia", "version": "abcd1234", "drafter": "dflash2"},
+            "eval_manifest_sha256": "a" * 64, "receipt_sha256": "b" * 64,
+        }
+        expected = gate._quality_metrics(raw, "q4", "abcd1234")
+        self.assertEqual(expected["truetok_pass_rates"], dict.fromkeys(gate.QUALITY_TRACKS, 2 / 3))
+        for model, revision in (("bad", "abcd1234"), ("q4", "bad")):
+            with self.assertRaises(ValueError):
+                gate._quality_metrics(raw, model, revision)
+        for key in gate.QUALITY_TRACKS:
+            for field, value in (("status", "skipped"), ("total", 0), ("total", True),
+                                 ("pass_pct", 66.66), ("pass_pct", math.nan), ("tier", "full")):
+                with self.subTest(key=key, field=field, value=value):
+                    broken = copy.deepcopy(raw)
+                    broken["tracks"][key][field] = value
+                    with self.assertRaises(ValueError):
+                        gate._quality_metrics(broken, "q4", "abcd1234")
+            for bad in (0.5, None, math.inf, 1.1, True):
+                changed = copy.deepcopy(expected)
+                changed["truetok_pass_rates"][key] = bad
+                self.assertTrue(gate._compare_row("E1", expected, changed,
+                                                 gate.DEFAULT_RATCHET_POLICY, require_rates=False))
+        for key in ("truetok_counts", "truetok_manifest", "truetok_pass_rates"):
+            changed = copy.deepcopy(expected)
+            del changed[key]
+            self.assertTrue(gate._compare_row("E1", expected, changed,
+                                             gate.DEFAULT_RATCHET_POLICY, require_rates=False))
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "quality.json"
+            paths = {"qwen4_iq4xs": Path("my model.gguf"), "qwen4_dflash2": Path("draft")}
+            stats = {"model": "q4", "kv": {"format": "int8"},
+                     "drafter": {"kind": "hybrid", "label": "Tree-DFlash2 (int8) + Suffix"}}
+            out.write_text(json.dumps(raw), encoding="utf-8")
+            with mock.patch.object(gate, "managed_server", return_value=contextlib.nullcontext(
+                    ("http://127.0.0.1:8000", Path(tmp)))), mock.patch.object(
+                    gate, "_http_json", return_value=stats), mock.patch.object(gate.subprocess, "run") as run:
+                self.assertEqual(gate._run_quality(Path("seppia"), paths, 8000, "abcd1234", out), expected)
+                self.assertEqual(run.call_count, 2)
+                cmd = run.call_args_list[0].args[0]
+                self.assertEqual(cmd[:4], ["truetok", "eval", "--url", "http://127.0.0.1:8000/v1"])
+                self.assertEqual(cmd[cmd.index("--model") + 1], "q4")
+                self.assertEqual(run.call_args.args[0], ["truetok", "verify", str(out)])
+                self.assertTrue(all(call.kwargs["check"] for call in run.call_args_list))
+                stats["drafter"]["label"] = "MTP"
+                with self.assertRaises(ValueError):
+                    gate._run_quality(Path("seppia"), paths, 8000, "abcd1234", out)
+
+    def test_binary_digest_changes_on_same_size_replacement(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "seppia"
+            path.write_bytes(b"abc")
+            original = gate.binary_digest(path)
+            self.assertEqual(original, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+            path.write_bytes(b"abd")
+            self.assertNotEqual(gate.binary_digest(path), original)
+
+    def test_tight_pool_must_survive_loading(self) -> None:
+        case = "B1_tight_20g_qwen4"
+        row = dict(SAMPLE_BASELINE["cases"][case])
+        line = "engine: batch pool slots=2 ckpt=1 verify_rows=48 neural=2 suffix=2 kv_pages=512/4096"
+        self.assertEqual(gate.parse_engine_telemetry(line), {k: row[k] for k in gate.POOL_FIELDS})
+        for corrupted in ("", line + "\n" + line, line.replace("verify_rows=48", "verify_rows=48x"),
+                          line.replace("neural=2", "neural=-1"), line.replace("suffix=2", "suffix=2x")):
+            self.assertFalse(set(gate.parse_engine_telemetry(corrupted)).intersection(gate.POOL_FIELDS))
+        self.assertEqual(gate.evaluate_case_floors(case, row), [])
+        collapsed = "engine: batch pool slots=1 ckpt=1 verify_rows=0 neural=0 suffix=0 kv_pages=128/4096"
+        current = dict(row, **gate.parse_engine_telemetry(collapsed), server_batch_max=1)
+        self.assertTrue(any("multi-slot" in err for err in gate.evaluate_case_floors(case, current)))
+        for key in (*gate.POOL_FIELDS, "server_batch_max"):
+            for value in (None, True, 0.5, "", -1, 1 << 64):
+                with self.subTest(key=key, bad=value):
+                    self.assertTrue(gate.evaluate_case_floors(case, {**row, key: value}))
+            self.assertTrue(gate.evaluate_case_floors(case, {k: v for k, v in row.items() if k != key}))
+        for key in ("pool_slots", "server_batch_max", "neural_slots", "suffix_slots"):
+            self.assertTrue(gate.evaluate_case_floors(case, {**row, key: 3}))
+        for key in gate.POOL_FIELDS:
+            degraded = {**row, key: row[key] - 1}
+            for cid in (case, "B2_tight_12g_qwen4"):
+                self.assertTrue(any(key in e for e in gate._compare_row(
+                    cid, row, degraded, gate.DEFAULT_RATCHET_POLICY, require_rates=True)))
 
     def test_b1_b2_tight_vram_allowed_warns_fail_closed(self) -> None:
         base_b1 = json.loads(json.dumps(SAMPLE_BASELINE["cases"]["B1_tight_20g_qwen4"]))
@@ -1819,10 +1915,16 @@ class ReleaseGateGpuTests(unittest.TestCase):
             any("logit_prompt_ids_match" in f for f in gate.evaluate_case_floors("E1_mem_leak_and_quality", {"logit_prompt_ids_match": False, "perf_warns": []}))
         )
         self.assertTrue(
-            any("pruned_unembed_active" in f for f in gate.evaluate_case_floors("B1_tight_20g_qwen4", {"require_pruned_unembed": True, "pruned_unembed_active": False, "perf_warns": []}))
+            any("pruned_unembed_active" in f for f in gate.evaluate_case_floors("B1_tight_20g_qwen4", {
+                **SAMPLE_BASELINE["cases"]["B1_tight_20g_qwen4"],
+                "require_pruned_unembed": True, "pruned_unembed_active": False, "perf_warns": [],
+            }))
         )
         self.assertEqual(
-            gate.evaluate_case_floors("B1_tight_20g_qwen4", {"require_pruned_unembed": True, "pruned_unembed_active": True, "perf_warns": []}),
+            gate.evaluate_case_floors("B1_tight_20g_qwen4", {
+                **SAMPLE_BASELINE["cases"]["B1_tight_20g_qwen4"],
+                "require_pruned_unembed": True, "pruned_unembed_active": True, "perf_warns": [],
+            }),
             [],
         )
 

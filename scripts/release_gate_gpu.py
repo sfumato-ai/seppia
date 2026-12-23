@@ -19,6 +19,7 @@ import contextlib
 import datetime
 import fnmatch
 import glob
+import hashlib
 import json
 import math
 import os
@@ -249,7 +250,7 @@ MOE_CACHE_RE = re.compile(r"moe-cache\s+(\d+)/(\d+)\s+slots")
 DFLASH2_WS_RE = re.compile(
     r"draft_ws=([0-9.]+)\s*MiB(?:,\s*commit_ws=([0-9.]+)\s*MiB)?(?:,\s*scratch=([0-9.]+)\s*MiB)?(?:,\s*heap=([0-9.]+)\s*MiB)?"
 )
-TRUETOK_SCORE_RE = re.compile(r"(?:score|overall|core)[=:\s]+([0-9.]+)")
+QUALITY_TRACKS = ("agentic_swe", "humanevalplus", "bfcl_v3", "ruler", "reasoning", "everyday")
 WARN_TAG_RE = re.compile(r"^([A-Za-z0-9_]+)\(")
 LAYER_IDX_RE = re.compile(r"\.layers\.(\d+)\.")
 VISION_PREFIX_SEGMENTS: frozenset[str] = frozenset(
@@ -345,9 +346,19 @@ def parse_perf_lines(stderr_text: str) -> dict[str, Any]:
     return {"records": records, "perf_warns": warns}
 
 
+POOL_FIELDS = ("pool_slots", "checkpoint_slots", "verify_rows", "neural_slots", "suffix_slots")
+POOL_PATTERN = re.compile(
+    r"engine: batch pool slots=(\d+) ckpt=(\d+) verify_rows=(\d+) "
+    r"neural=(\d+) suffix=(\d+)(?=\s|$)"
+)
+
+
 def parse_engine_telemetry(stderr_text: str) -> dict[str, Any]:
     """Extract MoE cache resident slots and dflash2 workspace sizes from engine logs."""
     out: dict[str, Any] = {}
+    pools = POOL_PATTERN.findall(stderr_text)
+    if len(pools) == 1:
+        out.update(zip(POOL_FIELDS, map(int, pools[0])))
     moe_matches = MOE_CACHE_RE.findall(stderr_text)
     if moe_matches:
         res_s, tot_s = moe_matches[0]
@@ -1238,7 +1249,8 @@ def _measurement_errors(cid: str, row: dict[str, Any], *, require_rates: bool) -
         if key in row and (_finite_num(row[key]) or 0) <= 0:
             errors.append(f"{cid}: expected finite positive {key}")
     for key in ("generated_tokens", "fitted_ctx_tokens", "requested_slots", "vram_budget_gb",
-                "actual_slots", "moe_slot_floor", "moe_resident_slots", "spec_rounds"):
+                "actual_slots", "moe_slot_floor", "moe_resident_slots", "spec_rounds",
+                "server_batch_max", *POOL_FIELDS):
         if key in row and (type(row[key]) is not int or not 0 <= row[key] <= sys.maxsize):
             errors.append(f"{cid}: invalid integer {key}")
     for key in ("accept_rate", "c2_accept_rate", "post_c4_c2_accept_rate", "reused_pct",
@@ -1285,6 +1297,21 @@ def evaluate_case_floors(
             return [f"{case_id}: invalid sub_cases"]
         for key, row in metrics["sub_cases"].items():
             failures.extend(_measurement_errors(f"{case_id}/{key}", row, require_rates=True))
+
+    if case_id in ("B1_tight_20g_qwen4", "B2_tight_12g_qwen4"):
+        for key in (*POOL_FIELDS, "server_batch_max"):
+            if key not in metrics:
+                failures.append(f"{case_id}: missing {key} capacity")
+        slots = metrics.get("pool_slots", 0)
+        if slots == 0 or slots != metrics.get("server_batch_max"):
+            failures.append(f"{case_id}: startup pool_slots={slots} disagrees with live batch.max")
+        for key in ("neural_slots", "suffix_slots"):
+            if metrics.get(key, 0) > slots:
+                failures.append(f"{case_id}: {key} exceeds pool_slots")
+        if slots < 2 or metrics.get("checkpoint_slots", 0) < 1:
+            failures.append(f"{case_id}: lost multi-slot or checkpoint capacity")
+        if metrics.get("verify_rows", 0) < slots or metrics.get("neural_slots", 0) < 2:
+            failures.append(f"{case_id}: lost multi-slot verification capacity")
 
     allowed_tags = CASE_ALLOWED_WARN_TAGS.get(case_id, frozenset()) - FORBIDDEN_ALWAYS_WARN_TAGS
     raw_warns = metrics.get("perf_warns") or []
@@ -1519,8 +1546,22 @@ def _compare_row(
         floors["accept_rate"] = b["accept_rate"] + pol["min_accept_delta"]
     if "truetok_core_score" in b:
         floors["truetok_core_score"] = b["truetok_core_score"] - pol["max_truetok_drop"]
+    if "truetok_pass_rates" in b:
+        for key in ("truetok_manifest", "truetok_counts"):
+            if not b.get(key) or b[key] != cur.get(key):
+                failures.append(f"{cid}: different {key}")
+        for track in QUALITY_TRACKS:
+            old = b.get("truetok_pass_rates")
+            new = cur.get("truetok_pass_rates")
+            prev = _finite_num(old.get(track)) if isinstance(old, dict) else None
+            now = _finite_num(new.get(track)) if isinstance(new, dict) else None
+            if (prev is None or now is None or not 0 <= prev <= 1 or not 0 <= now <= 1 or
+                    now < prev - pol["max_truetok_drop"]):
+                failures.append(f"{cid}: invalid or regressed truetok {track} ({prev} -> {now})")
     if "moe_slot_floor" in b:
         floors["moe_resident_slots"] = b["moe_slot_floor"]
+    if cid in ("B1_tight_20g_qwen4", "B2_tight_12g_qwen4"):
+        floors.update({key: b[key] for key in POOL_FIELDS if key in b})
     for key, floor in floors.items():
         if key not in cur or cur[key] < floor:
             failures.append(f"{cid}: {key}={cur.get(key)!r} below baseline floor {floor:.4f}")
@@ -2052,6 +2093,10 @@ def _chat_completion(
     return f"<think>{reasoning}</think>{content}" if reasoning else content
 
 
+def _server_command(binary: Path, model: Path, flags: list[str], port: int) -> list[str]:
+    return [str(binary), "serve", str(model), "--host", "127.0.0.1", "--port", str(port), *flags]
+
+
 @contextlib.contextmanager
 def managed_server(
     seppia_bin: Path,
@@ -2063,16 +2108,7 @@ def managed_server(
     log_file = tempfile.NamedTemporaryFile(prefix="seppia_gate_srv_", suffix=".log", delete=False)
     log_path = Path(log_file.name)
     log_file.close()
-    cmd = [
-        str(seppia_bin),
-        "serve",
-        str(model_path),
-        "--host",
-        "127.0.0.1",
-        "--port",
-        str(port),
-        *extra_args,
-    ]
+    cmd = _server_command(seppia_bin, model_path, extra_args, port)
     base_url = f"http://127.0.0.1:{port}"
     with log_path.open("wb") as sink:
         proc = subprocess.Popen(cmd, stdout=sink, stderr=subprocess.STDOUT)
@@ -2314,6 +2350,65 @@ def _run_batch_matrix_case(
     }
 
 
+def _quality_metrics(receipt: dict[str, Any], model: str, revision: str) -> dict[str, Any]:
+    engine = receipt["engine"]
+    target = receipt["model"]
+    if (engine["name"], engine["version"], engine["drafter"]) != ("seppia", revision, "dflash2"):
+        raise ValueError("truetok measured a different engine, revision or drafter")
+    if (target["name"], target["quant"], target["kv_dtype"]) != (model, "IQ4_XS", "int8"):
+        raise ValueError("truetok model or precision mismatch")
+    tracks = receipt["tracks"]
+    scores = {}
+    counts = {}
+    for key in QUALITY_TRACKS:
+        row = tracks[key]
+        total = row["total"]
+        solved = row["solved" if key == "agentic_swe" else "passed"]
+        if (row["status"] != "completed" or row["tier"] != "core" or
+                type(total) is not int or type(solved) is not int or
+                total <= 0 or not 0 <= solved <= total or
+                _finite_num(row["pass_pct"]) != round(100.0 * solved / total, 2)):
+            raise ValueError(f"truetok incomplete or inconsistent {key} results")
+        scores[key] = solved / total
+        counts[key] = total
+    perf = tracks["multithread"]
+    if perf["status"] != "completed" or any(
+            (_finite_num(perf[k]) or 0) <= 0 for k in ("c1_agg_tps", "c4_agg_tps")):
+        raise ValueError("truetok missing multithread results")
+    return {
+        "truetok_pass_rates": scores,
+        "truetok_counts": counts,
+        "truetok_manifest": receipt["eval_manifest_sha256"],
+        "truetok_receipt_sha256": receipt["receipt_sha256"],
+    }
+
+
+def _run_quality(binary: Path, manifest: dict[str, Path], port: int,
+                 revision: str, output: Path) -> dict[str, Any]:
+    model_path = manifest["qwen4_iq4xs"]
+    flags = ["--drafter", "dflash2", "--drafter-path", str(manifest["qwen4_dflash2"]),
+             "--quant", "kv=int8,draft=int8", "--ctx", "65536", "--max-batch", "auto"]
+    launch = _server_command(binary, model_path, flags, port)
+    with managed_server(binary, model_path, flags, port) as (url, _):
+        stats = _http_json(f"{url}/v1/stats", None, timeout_s=10.0)
+        model = stats["model"]
+        draft = stats["drafter"]
+        if (not model or stats["kv"]["format"] != "int8" or
+                draft["kind"] not in ("dflash2", "hybrid") or
+                "dflash2" not in draft["label"].lower() or "int8" not in draft["label"].lower()):
+            raise ValueError("truetok server configuration does not match the quality case")
+        subprocess.run(
+            ["truetok", "eval", "--url", f"{url}/v1", "--model", model, "--engine", "seppia",
+             "--engine-version", revision, "--engine-repo", "https://github.com/sfumato-ai/seppia",
+             "--launch-cmd", shlex.join(launch), "--drafter", "dflash2", "--quant", "IQ4_XS",
+             "--kv-dtype", "int8", "--tier", "core", "--contexts", "32768",
+             "--concurrencies", "1,4", "--out", str(output)],
+            cwd=ROOT, check=True,
+        )
+    subprocess.run(["truetok", "verify", str(output)], cwd=ROOT, check=True)
+    return _quality_metrics(json.loads(output.read_text(encoding="utf-8")), model, revision)
+
+
 def _run_case(
     spec: dict[str, Any],
     *,
@@ -2322,6 +2417,8 @@ def _run_case(
     port: int,
     with_nsys: bool,
     with_truetok: bool,
+    build_sha: str = "unknown",
+    quality_out: Path | None = None,
 ) -> dict[str, Any]:
     cid = spec["id"]
 
@@ -2518,6 +2615,8 @@ def _run_case(
             include_stats_raw=True,
         )
         stats_raw = res.pop("_stats_raw", None)
+        if isinstance(stats_raw, dict) and isinstance(stats_raw.get("batch"), dict):
+            res["server_batch_max"] = stats_raw["batch"].get("max")
         res["plan_stats_parity_errors"] = validate_plan_vs_stats_parity(plan_doc, stats_raw)
         if res.get("pruned_unembed_active") is not None:
             res["require_pruned_unembed"] = True
@@ -2732,18 +2831,12 @@ def _run_case(
                 out["logit_prompt_ids_match"] = val["prompt_ids_match"]
                 out["reference_oracle"] = val["reference_oracle"]
                 out["perf_warns"].extend(val.get("perf_warns", []))
-            if with_truetok and shutil.which("truetok"):
-                tt = subprocess.run(
-                    ["truetok", "--tier", "core", "--model", str(manifest["qwen4_iq4xs"])],
-                    cwd=ROOT,
-                    capture_output=True,
-                    text=True,
-                )
-                if tt.returncode != 0:
-                    raise RuntimeError(f"truetok failed (rc={tt.returncode})")
-                m_tt = TRUETOK_SCORE_RE.search(tt.stdout)
-                if m_tt:
-                    out["truetok_core_score"] = float(m_tt.group(1))
+            if with_truetok:
+                path = Path(tmp_s) / "truetok-core.json"
+                out.update(_run_quality(seppia_bin, manifest, port, build_sha, path))
+                if quality_out:
+                    quality_out.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copyfile(path, quality_out)
             if with_nsys:
                 trace_prefix = Path(tmp_s) / "e1_nsys"
                 nsys_env = dict(os.environ)
@@ -3010,6 +3103,14 @@ def _build_hardware(binary: Path) -> dict[str, Any]:
     if len(versions) == 1:
         hw["cuda_toolkit"] = versions.pop()
     return hw
+
+
+def binary_digest(binary: Path) -> str:
+    digest = hashlib.sha256()
+    with binary.open("rb") as stream:
+        for block in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(block)
+    return digest.hexdigest()
 
 
 def current_git_sha() -> str:
@@ -3535,6 +3636,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="Allow missing checkpoints (permitted in --tier quick and --tier pr only)",
     )
     ap.add_argument("--dry-run", action="store_true", help="Validate manifest/baseline and print plan without running GPU jobs")
+    ap.add_argument("--build-sha", help="Source commit of a separately built artifact or source archive")
     ap.add_argument("--tag", default="dev", help="Release tag label recorded in baseline/receipt JSON")
     ap.add_argument("--record-baseline", default=None, help="Write baseline JSON to PATH")
     ap.add_argument("--compare-baseline", default=None, help="Compare current run against baseline JSON at PATH")
@@ -3599,6 +3701,12 @@ def main(argv: list[str] | None = None) -> int:
     if not args.dry_run and not seppia_bin.is_file():
         print(f"ERROR: seppia binary not found: {seppia_bin}", file=sys.stderr)
         return 2
+    if args.build_sha and not re.fullmatch(r"[a-fA-F0-9]{7,40}", args.build_sha):
+        print("ERROR: invalid --build-sha", file=sys.stderr)
+        return 2
+    runner_sha = current_git_sha()
+    build_sha = args.build_sha or runner_sha
+    before_digest = binary_digest(seppia_bin) if not args.dry_run else None
     if args.require_truetok and not args.dry_run and not shutil.which("truetok"):
         print("ERROR: --require-truetok set but 'truetok' is not in PATH", file=sys.stderr)
         return 2
@@ -3668,6 +3776,14 @@ def main(argv: list[str] | None = None) -> int:
     if not selected:
         print("ERROR: 0 cases selected", file=sys.stderr)
         return 2
+
+    if not args.dry_run and (args.with_truetok or args.require_truetok):
+        if not any(spec["id"] == "E1_mem_leak_and_quality" for spec in selected):
+            print("ERROR: truetok requires selection of E1_mem_leak_and_quality", file=sys.stderr)
+            return 2
+        if not shutil.which("truetok"):
+            print("ERROR: truetok is not on PATH", file=sys.stderr)
+            return 2
 
     runnable, skipped, config_errors = validate_manifest_for_cases(
         manifest,
@@ -3748,6 +3864,9 @@ def main(argv: list[str] | None = None) -> int:
                 port=args.port,
                 with_nsys=args.with_nsys,
                 with_truetok=args.with_truetok or args.require_truetok,
+                build_sha=build_sha,
+                quality_out=(Path(args.out or args.record_baseline).resolve().with_suffix(".truetok.json")
+                             if args.out or args.record_baseline else None),
             )
             res["status"] = "RUN"
         except Exception as exc:  # noqa: BLE001
@@ -3790,6 +3909,14 @@ def main(argv: list[str] | None = None) -> int:
             )
         )
 
+    if not seppia_bin.is_file() or binary_digest(seppia_bin) != before_digest:
+        failures.append("release binary changed during measurement")
+    if not args.build_sha and current_git_sha() != runner_sha:
+        failures.append("source revision changed during measurement")
+    if (args.with_truetok or args.require_truetok) and not cases_out.get(
+            "E1_mem_leak_and_quality", {}).get("truetok_pass_rates"):
+        failures.append("missing verified truetok results")
+
     receipt = build_receipt(
         tag=args.tag,
         hardware=hw_meta,
@@ -3800,6 +3927,8 @@ def main(argv: list[str] | None = None) -> int:
         backing_tier=overall_backing,
         slot_backing=slot_backing,
     )
+    receipt.update(git_sha=build_sha, runner_sha=runner_sha, binary_sha256=before_digest,
+                   revision_source="declared" if args.build_sha else "checkout")
     for out_p in (args.out, args.record_baseline):
         if out_p:
             p = Path(out_p)
