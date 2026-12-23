@@ -77,6 +77,11 @@ bool has_attachable_drafter(const ResolvedOptions& resolved, const models::Detec
 struct DrafterResolution {
     draft::Kind kind = draft::Kind::none;
     std::string off_reason;
+
+    bool uses_native_loader(bool has_dflash2_path) const noexcept {
+        return kind == draft::Kind::mtp || kind == draft::Kind::dspark ||
+               (kind == draft::Kind::hybrid && !has_dflash2_path);
+    }
 };
 
 DrafterResolution resolve_drafter(const ResolvedOptions& resolved,
@@ -86,24 +91,28 @@ DrafterResolution resolve_drafter(const ResolvedOptions& resolved,
                                   bool dropped_for_vram = false);
 gpu::PlanRequest build_plan_request(const ResolvedOptions& resolved, bool has_drafter);
 
-models::RuntimeConfig build_runtime_config(const ResolvedOptions& resolved, const gpu::Facts& facts,
-                                           const gpu::MemoryPlan& memory_plan,
-                                           bool allow_pruned_unembed, bool enable_spec,
-                                           bool vmm_supported);
-
 struct MemoryPlanResult {
     gpu::MemoryPlan plan{};
-    models::FootprintProbeInput probe_in{};
     gpu::ModelFootprint footprint{};
-    bool has_drafter = false;
+    ResolvedOptions resolved{};
+    models::DetectedModel detected{};
+    gpu::Facts facts{};
+    bool vmm_supported = false;
     bool drafter_dropped_for_vram = false;
+    bool has_dflash2_path = false;
+    std::string probe_warning;
+
+    bool has_drafter() const noexcept { return resolved.profile.drafter != draft::Kind::none; }
 };
 
-MemoryPlanResult plan_model_memory(const ResolvedOptions& resolved,
-                                   const models::DetectedModel& detected,
+MemoryPlanResult plan_model_memory(const Options& options, models::DetectedModel detected,
                                    std::span<const gpu::DeviceSnapshot> devices,
                                    const gpu::HostSnapshot& host, bool vmm_supported,
                                    bool enable_spec = true);
+models::RuntimeConfig build_runtime_config(const MemoryPlanResult& selection,
+                                           bool allow_pruned_unembed, bool enable_multi_shape = false);
+DrafterResolution validate_runtime_drafter(const MemoryPlanResult& selection,
+                                           bool has_native_mtp, bool has_shared_embed);
 
 struct AutoSpecContext {
     gpu::Facts facts{};

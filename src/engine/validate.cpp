@@ -26,18 +26,16 @@ constexpr int k_validate_batch_verify_rows = 20;
 LogitsSession::LogitsSession(const Options& options, bool enable_multi_shape) {
     CUDA_CHECK(cudaSetDevice(options.device_index));
 
-    ResolvedOptions resolved{};
-    gpu::Facts facts{};
-    models::DetectedModel detected{};
     Options plan_opts = options;
     if (enable_multi_shape && plan_opts.max_batch_slots < k_validate_batch_slots) {
         plan_opts.max_batch_slots = k_validate_batch_slots;
     }
-    gpu::MemoryPlan plan = plan_engine_memory(plan_opts, false, &resolved, &facts, &detected);
-    if (!plan.is_feasible && enable_multi_shape &&
+    MemoryPlanResult selection = plan_engine_memory(plan_opts, false);
+    if (!selection.plan.is_feasible && enable_multi_shape &&
         plan_opts.max_batch_slots != options.max_batch_slots) {
-        plan = plan_engine_memory(options, false, &resolved, &facts, &detected);
+        selection = plan_engine_memory(options, false);
     }
+    const gpu::MemoryPlan& plan = selection.plan;
     if (!plan.is_feasible) {
         throw std::runtime_error("validate::LogitsSession: " + plan.reject_reason);
     }
@@ -46,10 +44,8 @@ LogitsSession::LogitsSession(const Options& options, bool enable_multi_shape) {
     (void)cudaDeviceSetLimit(cudaLimitStackSize, 0);
 #endif
 
-    models::RuntimeConfig cfg =
-        make_runtime_config(resolved, facts, plan, false, enable_multi_shape);
-    cfg.model = detected.config;
-    edit::Plan edit_plan = edit::load(resolved.options.edit, nullptr, cfg.model);
+    models::RuntimeConfig cfg = make_runtime_config(selection, false, enable_multi_shape);
+    edit::Plan edit_plan = edit::load(selection.resolved.options.edit, nullptr, cfg.model);
     runtime_ = models::open_model(cfg, std::move(edit_plan));
 
     const models::BatchSpec spec = runtime_->batch_spec();

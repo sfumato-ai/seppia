@@ -3,6 +3,7 @@
 #include "core/os.h"
 #include "core/parse.h"
 #include "models/common/dflash2_config.h"
+#include "seppia/vram.h"
 
 #include <nlohmann/json.hpp>
 
@@ -1101,10 +1102,10 @@ gpu::PlanRequest build_plan_request(const ResolvedOptions& resolved, bool has_dr
     return req;
 }
 
-models::RuntimeConfig build_runtime_config(const ResolvedOptions& resolved, const gpu::Facts& facts,
-                                           const gpu::MemoryPlan& memory_plan,
-                                           bool allow_pruned_unembed, bool enable_spec,
-                                           bool vmm_supported) {
+models::RuntimeConfig build_runtime_config(const MemoryPlanResult& selection,
+                                           bool allow_pruned_unembed, bool enable_multi_shape) {
+    const ResolvedOptions& resolved = selection.resolved;
+    const gpu::MemoryPlan& memory_plan = selection.plan;
     models::RuntimeConfig cfg{};
     cfg.model_path = resolved.options.model_path;
     cfg.vision_path = resolved.options.vision_path;
@@ -1124,12 +1125,9 @@ models::RuntimeConfig build_runtime_config(const ResolvedOptions& resolved, cons
          *resolved.options.overrides.vision_mode != gpu::VisionMode::off) ||
         (resolved.options.vision_path.has_value() && !resolved.options.vision_path->empty());
     cfg.allow_prompt_skip = resolved.options.allow_prompt_skip;
-    cfg.model = ModelConfig{};
-    cfg.facts = facts;
+    cfg.model = selection.detected.config;
+    cfg.facts = selection.facts;
     cfg.profile = resolved.profile;
-    cfg.profile.precision.kv = memory_plan.resolved_kv_format;
-    cfg.profile.is_embed_host = memory_plan.is_embed_host;
-    cfg.profile.vision_mode = memory_plan.vision_mode;
     cfg.policy = resolved.weight_policy;
     cfg.memory_plan = memory_plan;
     cfg.vram_floor_bytes =
@@ -1140,43 +1138,127 @@ models::RuntimeConfig build_runtime_config(const ResolvedOptions& resolved, cons
     cfg.cap_ctx_tokens = ctx_tokens;
     cfg.use_cuda_graphs = resolved.options.use_cuda_graphs;
     cfg.use_pruned_unembed = allow_pruned_unembed;
-    cfg.kv_grow = resolved.options.kv_grow && vmm_supported;
-    cfg.enable_spec = enable_spec;
+    cfg.kv_grow = resolved.options.kv_grow && selection.vmm_supported;
+    cfg.enable_spec = selection.has_drafter() || enable_multi_shape;
     cfg.extra_weights = resolved.options.extra_weights;
     cfg.verify_pack = resolved.options.verify_pack;
     return cfg;
 }
 
-MemoryPlanResult plan_model_memory(const ResolvedOptions& resolved,
-                                   const models::DetectedModel& detected,
+MemoryPlanResult plan_model_memory(const Options& options, models::DetectedModel detected,
                                    std::span<const gpu::DeviceSnapshot> devices,
                                    const gpu::HostSnapshot& host, bool vmm_supported,
                                    bool enable_spec) {
+    if (devices.empty()) throw std::invalid_argument("plan_model_memory: no devices");
+    const gpu::DeviceSnapshot& primary = devices.front();
+    MemoryPlanResult out{};
+    out.detected = std::move(detected);
+    out.facts = primary.facts;
+    if (primary.total_vram_bytes > 0) out.facts.vram_bytes = primary.total_vram_bytes;
+    out.vmm_supported = vmm_supported;
+    const ModelConfig& model = out.detected.config;
+    ResolvedOptions& resolved = out.resolved;
+    resolved = resolve_options(options, out.facts, model);
+    draft::Settings& settings = resolved.options.drafter;
     const bool wants_drafter = enable_spec && resolved.profile.drafter != draft::Kind::none;
-    auto run_once = [&](bool allow_drafter) -> MemoryPlanResult {
-        MemoryPlanResult out{};
-        out.probe_in = build_footprint_probe_input(resolved, detected, allow_drafter);
-        if (!devices.empty()) out.probe_in.facts = devices[0].facts;
-        out.footprint = models::probe_footprint(detected, out.probe_in);
-        out.has_drafter =
-            allow_drafter &&
-            has_attachable_drafter(resolved, detected, out.probe_in, out.footprint);
-        gpu::PlanRequest req = build_plan_request(resolved, out.has_drafter);
-        if (req.kv_grow && !vmm_supported) req.kv_grow = false;
-        out.plan = gpu::plan_memory(devices, host, out.footprint, req);
-        return out;
+    models::FootprintProbeInput probe =
+        build_footprint_probe_input(resolved, out.detected, wants_drafter);
+    probe.facts = out.facts;
+    if (!wants_drafter) probe.drafter_path.reset();
+    out.footprint = models::probe_footprint(out.detected, probe);
+    settings.weights_path = probe.drafter_path;
+    out.has_dflash2_path = settings.weights_path &&
+                           dflash2::is_dflash2_checkpoint(*settings.weights_path);
+    const bool native = model.has_mtp || model.num_nextn_predict_layers > 0 ||
+                        (!settings.weights_path && out.footprint.drafter_bytes > 0);
+    DrafterResolution choice{};
+    if (enable_spec) {
+        choice = resolve_drafter(resolved, out.detected, settings, out.has_dflash2_path, native);
+    }
+    resolved.profile.drafter = choice.kind;
+    auto place = [&](const gpu::ModelFootprint& footprint, bool has_drafter) {
+        gpu::PlanRequest req = build_plan_request(resolved, has_drafter);
+        req.kv_grow = req.kv_grow && vmm_supported;
+        return gpu::plan_memory(devices, host, footprint, req);
     };
-
-    MemoryPlanResult res = run_once(wants_drafter);
-    if (!res.plan.is_feasible && res.has_drafter &&
-        !resolved.options.overrides.drafter.has_value()) {
-        MemoryPlanResult retry = run_once(false);
-        if (retry.plan.is_feasible) {
-            retry.drafter_dropped_for_vram = true;
-            return retry;
+    gpu::MemoryPlan& plan = out.plan;
+    plan = place(out.footprint, out.has_drafter());
+    if (!plan.is_feasible && out.has_drafter() && !options.overrides.drafter) {
+        probe.has_drafter = false;
+        probe.drafter_path.reset();
+        auto footprint = models::probe_footprint(out.detected, probe);
+        auto retry = place(footprint, false);
+        if (retry.is_feasible) {
+            plan = std::move(retry);
+            out.footprint = std::move(footprint);
+            out.drafter_dropped_for_vram = true;
+            resolved.profile.drafter = draft::Kind::none;
+            out.has_dflash2_path = false;
+            settings.weights_path.reset();
+            choice = {draft::Kind::none, "insufficient VRAM"};
         }
     }
-    return res;
+    resolved.profile.is_embed_host = plan.is_embed_host;
+    resolved.profile.vision_mode = plan.vision_mode;
+    resolved.profile.precision.kv = plan.resolved_kv_format;
+    resolved.weight_policy = resolve_weight_policy(
+        options, resolved.profile.precision.dense, plan.is_embed_host, model);
+    resolved.weight_policy.dense_fp8_repack = plan.dense_fp8_repack;
+    models::validate_family_plan(out.detected.family, plan, resolved.weight_policy,
+                                 resolved.profile.precision.dense);
+    plan.mem_bw_gbps = out.facts.mem_bw_gbps;
+    if (!plan.is_feasible) {
+        plan.resident_ratio = 0.0;
+        return out;
+    }
+    const auto residency = gpu::summarize_residency(plan, model.num_layers, model.experts);
+    plan.resident_layers = residency.resident_layers;
+    plan.total_layers = residency.total_layers;
+    plan.resident_ratio = residency.resident_ratio;
+    if (!enable_spec) return out;
+    const std::size_t budgeted = out.has_drafter() ? out.footprint.drafter_bytes : 0;
+    const auto& card = plan.cards.front();
+    const AutoSpecContext spec_ctx{
+        .facts = out.facts,
+        .model = model,
+        .residency = residency,
+        .drafter_kind = choice.kind,
+        .dflash2_path = settings.weights_path,
+        .has_dflash2_path = out.has_dflash2_path,
+        .is_spill_active = plan.has_spilled_experts,
+        .avail_vram_bytes = primary.cuda_free_bytes > 0 ? primary.cuda_free_bytes
+                                                        : out.facts.vram_bytes,
+        .vram_headroom_bytes = vram::sat_add(
+            vram::sat_sub(card.estimated_free_vram_bytes, card.vram_floor_bytes), budgeted),
+        .draft_ctx_tokens = plan.fitted_ctx_tokens,
+        .probe_warning = &out.probe_warning,
+        .family = out.detected.family,
+        .drafter_budgeted_bytes = budgeted,
+        .drafter_off_reason = choice.off_reason,
+    };
+    const auto spec = plan_auto_spec(resolved, plan, spec_ctx);
+    settings.max_verify_nodes = spec.max_verify_nodes;
+    settings.initial_mtp_depth = spec.initial_mtp_depth;
+    settings.weight_format = spec.drafter_format;
+    settings.weight_format_explicit = options.overrides.draft.has_value();
+    plan.spec_plan = gpu::SpecPlanSummary{spec.is_auto, choice.kind, spec.max_verify_nodes,
+                                           spec.initial_mtp_depth, spec.drafter_format,
+                                           spec.summary_label};
+    return out;
+}
+
+DrafterResolution validate_runtime_drafter(const MemoryPlanResult& selection,
+                                           bool has_native_mtp, bool has_shared_embed) {
+    const DrafterResolution choice{selection.plan.spec_plan.value().kind, {}};
+    if (choice.kind == draft::Kind::none || choice.kind == draft::Kind::suffix) return choice;
+    const auto& options = selection.resolved.options;
+    const bool needs_native = choice.uses_native_loader(selection.has_dflash2_path);
+    if (has_shared_embed && (!needs_native || has_native_mtp || options.drafter.weights_path)) {
+        return choice;
+    }
+    const std::string reason = has_shared_embed ? "no native MTP weights" : "no shared embeddings";
+    if (options.overrides.drafter) throw std::runtime_error("requested drafter: " + reason);
+    return {draft::Kind::none, reason};
 }
 
 draft::AutoSpecPlan plan_auto_spec(const ResolvedOptions& resolved, const gpu::MemoryPlan& plan,

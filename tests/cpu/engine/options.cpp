@@ -11,6 +11,7 @@
 #include "engine/options.h"
 #include "gguf_writer.h"
 #include "inkling2_chat_fixture.h"
+#include "plan_fixtures.h"
 #include "test_support.h"
 #include "text/chat.h"
 #include "text/tokenizer.h"
@@ -18,6 +19,7 @@
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstring>
 #include <filesystem>
@@ -2126,6 +2128,50 @@ void test_sidecar_mtp_auto_discovery_and_off_reasons() {
     const gpu::Facts f4090 = make_4090_facts();
 
     {
+        test::TempDir tmp("seppia_planned_sidecar");
+        const auto model = tmp.child("nemochonk-Q4_K_M.gguf");
+        const auto mtp = tmp.child("mtp-Q8_0.gguf");
+        write_nemochonk_base_gguf(model);
+        write_nemochonk_mtp_gguf(mtp);
+        Options options{};
+        options.model_path = model;
+        options.overrides.ctx = parse_ctx_limit("1024");
+        options.max_batch_slots = 1;
+        const auto det = models::detect_model(model);
+        const auto host = test_fixtures::make_host();
+        const std::array devices{test_fixtures::make_gpu_by_vram(24)};
+        const auto selected = plan_model_memory(options, det, devices, host, true);
+        SEPPIA_TEST_CHECK(selected.plan.is_feasible);
+        SEPPIA_TEST_CHECK(selected.has_drafter() && !selected.has_dflash2_path);
+        SEPPIA_TEST_EQ(selected.plan.spec_plan.value().kind, draft::Kind::hybrid);
+        SEPPIA_TEST_EQ(selected.resolved.options.drafter.weights_path.value(), mtp);
+        SEPPIA_TEST_CHECK(!options.drafter.weights_path.has_value());
+        const auto replacement = tmp.child("mtp-BF16.gguf");
+        write_nemochonk_mtp_gguf(replacement);
+        SEPPIA_TEST_EQ(discover_drafter_path(resolve_options(options, f4090, det.config), det,
+                                            true, false).value(), replacement);
+        const auto cfg = build_runtime_config(selected, false);
+        SEPPIA_TEST_EQ(cfg.drafter_path.value(), mtp);
+        SEPPIA_TEST_EQ(validate_runtime_drafter(selected, false, true).kind, draft::Kind::hybrid);
+        SEPPIA_TEST_EQ(validate_runtime_drafter(selected, true, true).kind, draft::Kind::hybrid);
+        const auto missing = validate_runtime_drafter(selected, true, false);
+        SEPPIA_TEST_EQ(missing.kind, draft::Kind::none);
+        SEPPIA_TEST_EQ(missing.off_reason, std::string("no shared embeddings"));
+        options.overrides.drafter = draft::Kind::mtp;
+        const auto forced = plan_model_memory(options, det, devices, host, true);
+        SEPPIA_TEST_EQ(validate_runtime_drafter(forced, false, true).kind, draft::Kind::mtp);
+        SEPPIA_TEST_THROWS((void)validate_runtime_drafter(forced, false, false), std::runtime_error);
+        const auto validation = plan_model_memory(options, det, devices, host, true, false);
+        SEPPIA_TEST_CHECK(validation.plan.is_feasible && !validation.has_drafter());
+        SEPPIA_TEST_CHECK(!validation.plan.spec_plan);
+        SEPPIA_TEST_CHECK(!validation.resolved.options.drafter.weights_path);
+        SEPPIA_TEST_CHECK(!build_runtime_config(validation, false).enable_spec);
+        SEPPIA_TEST_CHECK(build_runtime_config(validation, false, true).enable_spec);
+        SEPPIA_TEST_THROWS((void)plan_model_memory(options, det, {}, host, false),
+                           std::invalid_argument);
+    }
+
+    {
         test::TempDir tmp("seppia_issue498_sibling_same_dir");
         const auto model_dir = tmp.child("UD-Q4_K_XL");
         std::filesystem::create_directories(model_dir);
@@ -2492,6 +2538,96 @@ void test_dense_native_policy_resolution() {
     }
 }
 
+void test_planned_drafter_runtime_contract() {
+    test::TempDir tmp("seppia_planned_dflash");
+    test::write_text_file(tmp.child("config.json"), R"({
+        "architectures":["DFlash2DraftModel"], "hidden_size":256, "intermediate_size":512,
+        "num_hidden_layers":2, "num_attention_heads":4, "num_key_value_heads":2,
+        "head_dim":64, "vocab_size":1024, "num_target_layers":4,
+        "dflash_config":{"block_size":8, "mask_token_id":1, "selector_rank":128,
+            "selector_top_k":16, "target_layer_ids":[0,3]}})");
+    const std::array devices{test_fixtures::make_gpu_by_vram(96)};
+    const auto host = test_fixtures::make_host();
+    for (const auto& family : models::families()) {
+        if (!family.caps.has_runtime) continue;
+        SEPPIA_TEST_CHECK(family.default_config != nullptr);
+        models::DetectedModel detected{};
+        detected.family = family.id;
+        detected.config = family.default_config();
+        detected.config.has_mtp = true;
+        for (const bool vmm : {false, true}) {
+            Options opts{};
+            opts.overrides.ctx = parse_ctx_limit("1024");
+            opts.kv_grow = true;
+            opts.max_batch_slots = 1;
+            const auto planned = plan_model_memory(opts, detected, devices, host, vmm);
+            SEPPIA_TEST_CHECK(planned.plan.is_feasible);
+            const auto kind = family.caps.default_drafter;
+            SEPPIA_TEST_EQ(planned.plan.spec_plan.value().kind, kind);
+            SEPPIA_TEST_EQ(validate_runtime_drafter(planned, true, true).kind, kind);
+            const auto missing = validate_runtime_drafter(planned, false, true);
+            SEPPIA_TEST_EQ(missing.kind, draft::Kind::none);
+            SEPPIA_TEST_EQ(!missing.off_reason.empty(), kind != draft::Kind::none);
+            for (const auto fixed : {draft::Kind::none, draft::Kind::suffix, draft::Kind::mtp}) {
+                opts.overrides.drafter = fixed;
+                const auto chosen = plan_model_memory(opts, detected, devices, host, vmm);
+                SEPPIA_TEST_EQ(chosen.plan.spec_plan.value().kind, fixed);
+                if (fixed == draft::Kind::mtp) {
+                    SEPPIA_TEST_THROWS((void)validate_runtime_drafter(chosen, false, true),
+                                       std::runtime_error);
+                } else {
+                    SEPPIA_TEST_EQ(validate_runtime_drafter(chosen, false, false).kind, fixed);
+                }
+            }
+            opts.overrides.drafter.reset();
+            opts.drafter.weights_path = tmp.child("config.json").parent_path();
+            for (const auto fmt : {weights::DenseFormat::bf16, weights::DenseFormat::int8,
+                                   weights::DenseFormat::int4}) {
+                opts.overrides.draft = fmt;
+                for (int tokens = 1; tokens <= 16; ++tokens) {
+                    opts.drafter.max_tokens = tokens;
+                    opts.drafter.max_tokens_explicit = true;
+                    opts.drafter.has_dflash2_suffix = tokens % 2 == 0;
+                    const auto selected = plan_model_memory(opts, detected, devices, host, vmm);
+                    SEPPIA_TEST_CHECK(selected.plan.is_feasible && selected.has_dflash2_path);
+                    SEPPIA_TEST_CHECK(selected.probe_warning.empty());
+                    const auto cfg = build_runtime_config(selected, false);
+                    const auto& spec = cfg.memory_plan.spec_plan.value();
+                    const auto& settings = selected.resolved.options.drafter;
+                    const auto expected = opts.drafter.has_dflash2_suffix ? draft::Kind::hybrid
+                                                                        : draft::Kind::dflash2;
+                    SEPPIA_TEST_EQ(spec.kind, expected);
+                    SEPPIA_TEST_EQ(cfg.profile.drafter, expected);
+                    SEPPIA_TEST_EQ(validate_runtime_drafter(selected, false, true).kind, expected);
+                    SEPPIA_TEST_CHECK(!spec.is_auto && cfg.enable_spec);
+                    SEPPIA_TEST_EQ(spec.drafter_format, fmt);
+                    SEPPIA_TEST_EQ(spec.max_verify_nodes,
+                                   std::min(tokens + 1, family.caps.max_verify_nodes));
+                    SEPPIA_TEST_EQ(spec.initial_mtp_depth, 0);
+                    SEPPIA_TEST_EQ(settings.weight_format, spec.drafter_format);
+                    SEPPIA_TEST_CHECK(settings.weight_format_explicit);
+                    SEPPIA_TEST_EQ(settings.max_verify_nodes, spec.max_verify_nodes);
+                    SEPPIA_TEST_EQ(settings.initial_mtp_depth, spec.initial_mtp_depth);
+                    SEPPIA_TEST_EQ(cfg.drafter_path, opts.drafter.weights_path);
+                    SEPPIA_TEST_EQ(cfg.facts.vram_bytes, devices[0].total_vram_bytes);
+                    SEPPIA_TEST_EQ(cfg.model.hidden, detected.config.hidden);
+                    SEPPIA_TEST_EQ(cfg.kv_grow, vmm);
+                    SEPPIA_TEST_EQ(cfg.profile.precision.kv, selected.plan.resolved_kv_format);
+                    SEPPIA_TEST_EQ(cfg.profile.is_embed_host, selected.plan.is_embed_host);
+                    SEPPIA_TEST_EQ(cfg.profile.vision_mode, selected.plan.vision_mode);
+                    SEPPIA_TEST_EQ(cfg.max_ctx_tokens, selected.plan.fitted_ctx_tokens);
+                    const auto json = nlohmann::json::parse(gpu::format_plan(selected.plan, true));
+                    const auto& printed = json.at("spec");
+                    SEPPIA_TEST_EQ(printed.at("kind"), draft::name_of(expected));
+                    SEPPIA_TEST_EQ(printed.at("drafter_format"), weights::name_of(fmt));
+                    SEPPIA_TEST_EQ(printed.at("max_verify_nodes"), settings.max_verify_nodes);
+                    SEPPIA_TEST_EQ(printed.at("summary"), spec.label);
+                }
+            }
+        }
+    }
+}
+
 void test_build_runtime_config_ple_io_propagation() {
     const gpu::Facts f4090 = make_4090_facts();
     Options opt{};
@@ -2502,8 +2638,8 @@ void test_build_runtime_config_ple_io_propagation() {
          {PleIoPreference::ram, PleIoPreference::mmap, PleIoPreference::direct}) {
         gpu::MemoryPlan plan{};
         plan.resolved_ple_io = resolved_io;
-        const models::RuntimeConfig cfg =
-            build_runtime_config(res, f4090, plan, true, true, true);
+        const models::RuntimeConfig cfg = build_runtime_config(
+            {.plan = plan, .resolved = res, .facts = f4090, .vmm_supported = true}, true);
         SEPPIA_TEST_EQ(cfg.ple_io, resolved_io);
     }
 
@@ -2514,7 +2650,8 @@ void test_build_runtime_config_ple_io_propagation() {
         const ResolvedOptions r = resolve_options(o, f4090);
         gpu::MemoryPlan plan{};
         plan.resolved_ple_io = PleIoPreference::auto_pick;
-        const models::RuntimeConfig cfg = build_runtime_config(r, f4090, plan, true, true, true);
+        const models::RuntimeConfig cfg = build_runtime_config(
+            {.plan = plan, .resolved = r, .facts = f4090, .vmm_supported = true}, true);
         SEPPIA_TEST_EQ(cfg.ple_io, opt_io);
     }
 }
@@ -2547,6 +2684,7 @@ int main() {
         test_sidecar_mtp_auto_discovery_and_off_reasons();
         test_cli_mutual_exclusion_help_parity();
         test_dense_native_policy_resolution();
+        test_planned_drafter_runtime_contract();
         test_build_runtime_config_ple_io_propagation();
     });
 }

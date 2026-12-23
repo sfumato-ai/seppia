@@ -15,10 +15,9 @@
 #include "engine/plan.h"
 #include "image/image.h"
 #include "kernels/blas/blas.h"
-#include "models/common/dflash2.h"
+#include "models/common/dflash2_config.h"
 #include "models/common/model.h"
 #include "models/common/registry.h"
-#include "models/common/spec/auto_budget.h"
 #include "models/common/spec/policy.h"
 #include "models/deepseek/deepseek.h"
 #include "models/inkling2/inkling2.h"
@@ -28,6 +27,7 @@
 #include "models/qwen4/qwen4.h"
 #include "seppia/engine.h"
 #include "seppia/memory_plan.h"
+#include "seppia/vram.h"
 
 #include <cuda_runtime.h>
 
@@ -62,11 +62,9 @@ void register_builtin_models() {
     });
 }
 
-models::RuntimeConfig make_runtime_config(const ResolvedOptions& resolved, const gpu::Facts& facts,
-                                          const gpu::MemoryPlan& memory_plan,
-                                          bool allow_pruned_unembed, bool enable_spec) {
-    const bool vmm_ok = !resolved.options.kv_grow || cuda::vmm_supported();
-    if (resolved.options.kv_grow && !vmm_ok) {
+models::RuntimeConfig make_runtime_config(const MemoryPlanResult& selection,
+                                          bool allow_pruned_unembed, bool enable_multi_shape) {
+    if (selection.resolved.options.kv_grow && !selection.vmm_supported) {
         static std::once_flag vmm_warn_once;
         std::call_once(vmm_warn_once, [] {
             log::info("cuda: VMM unavailable on device (e.g. Windows TCC); disabling --kv-grow "
@@ -75,15 +73,10 @@ models::RuntimeConfig make_runtime_config(const ResolvedOptions& resolved, const
         perf::state().note("vmm_fallback",
                            "cuda: VMM unavailable on device; disabled --kv-grow");
     }
-    return build_runtime_config(resolved, facts, memory_plan, allow_pruned_unembed, enable_spec,
-                                vmm_ok);
+    return build_runtime_config(selection, allow_pruned_unembed, enable_multi_shape);
 }
 
-gpu::MemoryPlan plan_engine_memory(const Options& options, bool enable_spec,
-                                   ResolvedOptions* resolved_out, gpu::Facts* facts_out,
-                                   models::DetectedModel* detected_out,
-                                   std::size_t* drafter_budgeted_bytes_out,
-                                   bool* drafter_dropped_for_vram_out) {
+MemoryPlanResult plan_engine_memory(const Options& options, bool enable_spec) {
     validate_options(options);
     kernels::blas::prewarm(options.device_index);
 
@@ -108,30 +101,8 @@ gpu::MemoryPlan plan_engine_memory(const Options& options, bool enable_spec,
     };
 
     register_builtin_models();
-    const models::DetectedModel detected = models::detect_model(options.model_path);
-    ResolvedOptions resolved = resolve_options(options, devices[0].facts, detected.config);
-    const MemoryPlanResult mem = plan_model_memory(
-        resolved, detected, devices, host, cuda::vmm_supported(options.device_index), enable_spec);
-    const gpu::MemoryPlan& plan = mem.plan;
-    resolved.profile.is_embed_host = plan.is_embed_host;
-    resolved.profile.vision_mode = plan.vision_mode;
-    resolved.profile.precision.kv = plan.resolved_kv_format;
-    resolved.weight_policy = resolve_weight_policy(
-        options, resolved.profile.precision.dense, plan.is_embed_host, detected.config);
-    resolved.weight_policy.dense_fp8_repack = plan.dense_fp8_repack;
-    models::validate_family_plan(detected.family, plan, resolved.weight_policy,
-                                 resolved.profile.precision.dense);
-
-    if (resolved_out != nullptr) *resolved_out = std::move(resolved);
-    if (facts_out != nullptr) *facts_out = devices[0].facts;
-    if (detected_out != nullptr) *detected_out = detected;
-    if (drafter_budgeted_bytes_out != nullptr) {
-        *drafter_budgeted_bytes_out = mem.has_drafter ? mem.footprint.drafter_bytes : std::size_t{0};
-    }
-    if (drafter_dropped_for_vram_out != nullptr) {
-        *drafter_dropped_for_vram_out = mem.drafter_dropped_for_vram;
-    }
-    return plan;
+    return plan_model_memory(options, models::detect_model(options.model_path), devices, host,
+                             cuda::vmm_supported(options.device_index), enable_spec);
 }
 
 namespace {
@@ -159,18 +130,15 @@ class LiveEngine final : public Engine {
         const auto t_start = std::chrono::steady_clock::now();
         CUDA_CHECK(cudaSetDevice(device_index_));
 
-        ResolvedOptions resolved{};
-        gpu::Facts facts{};
-        models::DetectedModel detected{};
-        std::size_t drafter_budgeted_bytes = 0;
-        bool drafter_dropped_for_vram = false;
-        const gpu::MemoryPlan plan = plan_engine_memory(options, true, &resolved, &facts, &detected,
-                                                        &drafter_budgeted_bytes,
-                                                        &drafter_dropped_for_vram);
+        const MemoryPlanResult selection = plan_engine_memory(options, true);
+        const auto& resolved = selection.resolved;
+        const auto& facts = selection.facts;
+        const auto& detected = selection.detected;
+        const auto& plan = selection.plan;
         if (!plan.is_feasible) {
             throw std::runtime_error("open_engine: " + plan.reject_reason);
         }
-        if (drafter_dropped_for_vram) {
+        if (selection.drafter_dropped_for_vram) {
             perf::state().note_engine("auto_drafter_vram_off",
                                       "auto drafter disabled due to insufficient VRAM");
         }
@@ -190,109 +158,60 @@ class LiveEngine final : public Engine {
         (void)cudaDeviceSetLimit(cudaLimitStackSize, 0);
 #endif
 
-        const bool enable_drafter =
-            resolved.profile.drafter != draft::Kind::none && !drafter_dropped_for_vram;
-        models::RuntimeConfig cfg = make_runtime_config(
-            resolved, facts, plan, resolved.options.use_pruned_unembed, enable_drafter);
-        cfg.model = detected.config;
-        const bool has_embedded_mtp =
-            detected.config.has_mtp || detected.config.num_nextn_predict_layers > 0;
-        cfg.drafter_path =
-            discover_drafter_path(resolved, detected, enable_drafter, has_embedded_mtp);
+        models::RuntimeConfig cfg =
+            make_runtime_config(selection, resolved.options.use_pruned_unembed);
         edit::Plan edit_plan = edit::load(resolved.options.edit, nullptr, cfg.model);
         runtime_ = models::open_model(cfg, std::move(edit_plan));
 
         const draft::SharedWeights shared_weights = runtime_->shared_drafter_weights();
-        draft::Settings draft_settings = resolved.options.drafter;
-        draft_settings.weights_path = discover_drafter_path(
-            resolved, detected, enable_drafter, runtime_->has_native_mtp());
-        const bool has_dflash2_path = draft_settings.weights_path.has_value() &&
-                                      dflash2::is_dflash2_checkpoint(*draft_settings.weights_path);
-        const DrafterResolution drafter_res = resolve_drafter(
-            resolved, detected, draft_settings, has_dflash2_path, runtime_->has_native_mtp(),
-            shared_weights.embed.data != nullptr, drafter_dropped_for_vram);
+        const auto& spec = plan.spec_plan.value();
+        const DrafterResolution drafter_res = validate_runtime_drafter(
+            selection, runtime_->has_native_mtp(), shared_weights.embed.data != nullptr);
         const draft::Kind drafter_kind = drafter_res.kind;
-        const std::size_t vram_floor =
-            !plan.cards.empty() ? plan.cards[0].vram_floor_bytes : std::size_t{0};
+        draft::Settings draft_settings = resolved.options.drafter;
+        const std::size_t vram_floor = cfg.vram_floor_bytes;
         const int draft_ctx = plan.fitted_ctx_tokens;
         std::size_t draft_reserve_bytes =
             vram::sat_add(runtime_->finalize_reserve_bytes(), vram_floor);
-        if (!resolved.options.kv_grow) {
+        if (!cfg.kv_grow) {
             draft_reserve_bytes =
                 vram::sat_add(draft_reserve_bytes, runtime_->kv_bytes_for(draft_ctx));
         }
         draft_settings.vram_reserve_bytes = draft_reserve_bytes;
 
-        const gpu::ResidencySummary residency =
-            gpu::summarize_residency(plan, cfg.model.num_layers, cfg.model.experts);
-        const std::size_t avail_vram = vram::usable_bytes_above_floor(-1, vram_floor);
-        const std::size_t vram_headroom = vram::usable_bytes_above_floor(-1, draft_reserve_bytes);
-        const bool is_dflash2_selected =
-            drafter_kind == draft::Kind::dflash2 ||
-            (drafter_kind == draft::Kind::hybrid && has_dflash2_path);
-        const weights::DenseFormat preferred_fmt =
-            (resolved.profile.precision.dense == weights::DenseFormat::bf16)
-                ? weights::DenseFormat::bf16
-                : weights::DenseFormat::int8;
-
-        std::string auto_probe_warning;
-        const AutoSpecContext spec_ctx{
-            .facts = facts,
-            .model = cfg.model,
-            .residency = residency,
-            .drafter_kind = drafter_kind,
-            .dflash2_path = draft_settings.weights_path,
-            .has_dflash2_path = has_dflash2_path,
-            .is_spill_active =
-                plan.has_spilled_experts || runtime_->batch_spec().has_offloaded_experts,
-            .avail_vram_bytes = avail_vram,
-            .vram_headroom_bytes = vram_headroom,
-            .draft_ctx_tokens = draft_ctx,
-            .probe_warning = &auto_probe_warning,
-            .family = detected.family,
-            .drafter_budgeted_bytes = drafter_budgeted_bytes,
-            .drafter_off_reason = drafter_res.off_reason,
-        };
-        const draft::AutoSpecPlan auto_plan = plan_auto_spec(resolved, plan, spec_ctx);
-        if (!auto_probe_warning.empty()) {
-            perf::state().note("dflash2_auto_quant_probe_failed", auto_probe_warning.c_str());
-            log::warn("dflash2: " + auto_probe_warning);
+        if (!selection.probe_warning.empty()) {
+            perf::state().note("dflash2_auto_quant_probe_failed", selection.probe_warning.c_str());
+            log::warn("dflash2: " + selection.probe_warning);
         }
-        draft_settings.max_verify_nodes = auto_plan.max_verify_nodes;
-        draft_settings.initial_mtp_depth = auto_plan.initial_mtp_depth;
-
-        if (resolved.options.overrides.draft.has_value()) {
-            draft_settings.weight_format = *resolved.options.overrides.draft;
-            draft_settings.weight_format_explicit = true;
-        } else if (is_dflash2_selected) {
-            if (auto_plan.drafter_format != preferred_fmt) {
-                const std::string_view fn = weights::name_of(auto_plan.drafter_format);
-                const std::string note_msg =
-                    "auto-selected " + std::string(fn) + " drafter weights for VRAM budget";
-                perf::state().note("dflash2_auto_quant", note_msg.c_str());
-                log::info("dflash2: " + note_msg);
-            }
-            draft_settings.weight_format = auto_plan.drafter_format;
-        } else {
-            draft_settings.weight_format =
-                (resolved.profile.precision.dense == weights::DenseFormat::int8)
-                    ? weights::DenseFormat::int8
-                    : weights::DenseFormat::bf16;
+        const auto preferred = resolved.profile.precision.dense == weights::DenseFormat::bf16
+                                   ? weights::DenseFormat::bf16
+                                   : weights::DenseFormat::int8;
+        if (selection.has_dflash2_path && drafter_kind != draft::Kind::none &&
+            !draft_settings.weight_format_explicit && draft_settings.weight_format != preferred) {
+            const std::string note_msg =
+                "auto-selected " + std::string(weights::name_of(draft_settings.weight_format)) +
+                " drafter weights for VRAM budget";
+            perf::state().note("dflash2_auto_quant", note_msg.c_str());
+            log::info("dflash2: " + note_msg);
         }
         if (drafter_kind != draft::Kind::none) {
             log::progress("load", "done=0 total=0 label=" +
                                       std::string(draft::name_of(drafter_kind)) + " drafter");
         }
-        const bool try_native =
-            drafter_kind == draft::Kind::mtp || drafter_kind == draft::Kind::dspark ||
-            (drafter_kind == draft::Kind::hybrid && !has_dflash2_path);
-        if (try_native) {
+        if (drafter_res.uses_native_loader(selection.has_dflash2_path)) {
             drafter_ = runtime_->make_native_drafter(drafter_kind, draft_settings, draft_ctx);
-        }
-        if (!drafter_ && drafter_kind != draft::Kind::none) {
+        } else if (drafter_kind != draft::Kind::none) {
             drafter_ = draft::make(drafter_kind, draft_settings, facts,
                                    resolved.options.use_cuda_graphs, resolved.options.model_path,
                                    &shared_weights, draft_ctx, runtime_->stream());
+        }
+        std::string drafter_off_reason = drafter_res.off_reason;
+        if (drafter_kind != draft::Kind::none && !drafter_) {
+            if (options.overrides.drafter) throw std::runtime_error("requested drafter unavailable");
+            drafter_off_reason = "runtime does not support planned drafter";
+        }
+        if (!drafter_off_reason.empty()) {
+            perf::state().note_engine("auto_drafter_unavailable", drafter_off_reason.c_str());
         }
         runtime_->bind_drafter(drafter_.get());
 
@@ -708,8 +627,8 @@ class LiveEngine final : public Engine {
             st.precision_name.append(" head=exl3");
         }
         st.dense_summary = weights::summarize(resolved_policy);
-        st.resident_layers = residency.resident_layers;
-        st.total_layers = residency.total_layers;
+        st.resident_layers = plan.resident_layers;
+        st.total_layers = plan.total_layers;
         st.embed_on_host = plan.is_embed_host;
         st.kv_format = kv_format_;
         st.kv_bytes = bspec.kv_page_bytes > 0
@@ -723,16 +642,13 @@ class LiveEngine final : public Engine {
         st.max_slots = bspec.max_slots;
         st.preemptions = 0;
         st.drafter = drafter_ ? drafter_->kind() : draft::Kind::none;
-        st.drafter_is_auto = auto_plan.is_auto;
+        st.drafter_is_auto = spec.is_auto;
+        st.drafter_label = spec.label;
         if (drafter_) {
-            st.drafter_label = !auto_plan.summary_label.empty()
-                                   ? auto_plan.summary_label
-                                   : std::string(drafter_->display_name());
+            if (st.drafter_label.empty()) st.drafter_label = drafter_->display_name();
             st.drafter_workspace_bytes = drafter_->workspace_bytes();
-        } else if (drafter_kind != draft::Kind::none) {
-            st.drafter_label = "off (unavailable)";
-        } else if (!auto_plan.summary_label.empty()) {
-            st.drafter_label = auto_plan.summary_label;
+        } else if (!drafter_off_reason.empty()) {
+            st.drafter_label = "off (" + drafter_off_reason + ")";
         }
         st.drafter_min_confidence = resolved.options.drafter.min_confidence;
         const models::KvMemoryStats kv_mem = runtime_->kv_memory_stats();

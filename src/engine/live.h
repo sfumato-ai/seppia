@@ -9,15 +9,8 @@ namespace seppia {
 
 void register_builtin_models();
 
-models::RuntimeConfig make_runtime_config(const ResolvedOptions& resolved, const gpu::Facts& facts,
-                                          const gpu::MemoryPlan& memory_plan,
-                                          bool allow_pruned_unembed, bool enable_spec);
-
-gpu::MemoryPlan plan_engine_memory(const Options& options, bool enable_spec,
-                                   ResolvedOptions* resolved_out = nullptr,
-                                   gpu::Facts* facts_out = nullptr,
-                                   models::DetectedModel* detected_out = nullptr,
-                                   std::size_t* drafter_budgeted_bytes_out = nullptr,
-                                   bool* drafter_dropped_for_vram_out = nullptr);
+models::RuntimeConfig make_runtime_config(const MemoryPlanResult& selection,
+                                          bool allow_pruned_unembed, bool enable_multi_shape = false);
+MemoryPlanResult plan_engine_memory(const Options& options, bool enable_spec);
 
 }  // namespace seppia
