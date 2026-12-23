@@ -1,0 +1,199 @@
+#include "gpu/placement.h"
+
+#include "core/checked.h"
+
+#include <algorithm>
+#include <numeric>
+#include <queue>
+#include <stdexcept>
+#include <tuple>
+
+namespace seppia::gpu {
+
+std::optional<int> largest_fitting(std::span<const Interval> intervals,
+                                   const std::function<bool(int)>& fits) {
+    std::optional<int> best;
+    for (const auto& range : intervals) {
+        if (range.first < 0 || range.last < range.first) {
+            throw std::invalid_argument("invalid search interval");
+        }
+        if (best && range.last <= *best) continue;
+        int first = best ? std::max(*best + 1, range.first) : range.first;
+        int last = range.last;
+        if (fits(last)) {
+            best = last;
+            continue;
+        }
+        while (last > first) {
+            const int point = range.is_monotone ? std::midpoint(first, last) : last - 1;
+            if (fits(point)) {
+                best = point;
+                first = point + 1;
+            } else {
+                last = point;
+            }
+        }
+    }
+    return best;
+}
+
+CacheSchedule::CacheSchedule(std::span<const CacheLayer> layers) : increments_(layers.size()) {
+    struct Next {
+        std::size_t index;
+        int count;
+    };
+    const auto later = [layers](Next a, Next b) {
+        const auto& x = layers[a.index];
+        const auto& y = layers[b.index];
+        const auto left = uint64_t(a.count) * y.weight;
+        const auto right = uint64_t(b.count) * x.weight;
+        return left == right ? x.layer > y.layer : left > right;
+    };
+    std::priority_queue<Next, std::vector<Next>, decltype(later)> queue(later);
+    for (std::size_t i = 0; i < layers.size(); ++i) {
+        const auto& layer = layers[i];
+        if (layer.layer < 0 || layer.floor_slots < 0 || layer.max_slots < layer.floor_slots ||
+            layer.weight == 0 || std::ranges::find(layers.first(i), layer.layer, &CacheLayer::layer)
+                                      != layers.first(i).end()) {
+            throw std::invalid_argument("invalid cache layer");
+        }
+        floors_.push_back(layer.floor_slots);
+        if (layer.floor_slots < layer.max_slots) queue.push({i, layer.floor_slots + 1});
+    }
+    while (!queue.empty()) {
+        auto slot = queue.top();
+        queue.pop();
+        extra_slots_ = checked::add(extra_slots_, 1);
+        increments_[slot.index].push_back(extra_slots_);
+        if (slot.count < layers[slot.index].max_slots) {
+            queue.push({slot.index, slot.count + 1});
+        }
+    }
+}
+
+std::vector<int> CacheSchedule::prefix(std::size_t extra_slots) const {
+    if (extra_slots > extra_slots_) throw std::out_of_range("cache prefix exceeds reservation");
+    auto slots = floors_;
+    for (std::size_t i = 0; i < slots.size(); ++i) {
+        const auto& steps = increments_[i];
+        const auto end = std::upper_bound(steps.begin(), steps.end(), extra_slots);
+        slots[i] = checked::narrow<int>(checked::add(slots[i], end - steps.begin()));
+    }
+    return slots;
+}
+
+std::optional<Pressure> record_pressure(const Snapshot& snapshot, const Choice& choice,
+                                         Phase phase, uint64_t step, Resource resource,
+                                         std::optional<std::size_t> shortfall_bytes,
+                                         bool is_ownership) {
+    if (shortfall_bytes == 0) throw std::invalid_argument("zero shortfall");
+    const auto scope = std::ranges::find(snapshot.limits, resource, &Limit::resource);
+    if (scope == snapshot.limits.end()) return {};
+    std::size_t live = scope->account.owned_bytes;
+    std::optional<std::size_t> peak;
+    for (const auto& cost : choice.prepare) {
+        const auto owner = std::ranges::find(snapshot.limits, cost.resource, &Limit::resource);
+        if (owner == snapshot.limits.end()) throw std::invalid_argument("unknown resource");
+        if (!admission::applies(*owner, resource)) continue;
+        if (live < cost.return_bytes) throw std::invalid_argument("unowned return in preparation");
+        live = checked::add(live - cost.return_bytes, cost.acquire_bytes);
+        if (cost.phase == phase && (!step || step == cost.step)) {
+            peak = std::max(peak.value_or(0), live);
+        }
+    }
+    if (!peak) return {};
+    return Pressure{choice.id, phase, step, resource, *peak, shortfall_bytes, is_ownership};
+}
+
+namespace {
+
+bool preserves(const Choice& choice) noexcept {
+    const auto& base = choice.base;
+    const auto& fill = choice.capacity;
+    return choice.preference.ctx_tokens > 0 && base.active_slots > 0 && base.checkpoint_slots >= 0 &&
+           base.min_cached_slots >= 0 && fill.active_slots >= base.active_slots &&
+           fill.checkpoint_slots >= base.checkpoint_slots && fill.min_cached_slots >= base.min_cached_slots &&
+           fill.resident_experts >= base.resident_experts &&
+           (fill.is_fully_resident || !base.is_fully_resident) &&
+           (!choice.fill.empty() || (base == fill && choice.filled_path.empty()));
+}
+
+Fit evaluate(const Snapshot& snapshot, const Choice& choice) {
+    if (!preserves(choice)) return {.status = FitStatus::invalid};
+    auto base = plan_memory(snapshot, choice.prepare);
+    if (!base) return base;
+    if (!choice.protected_path.empty()) {
+        auto path = plan_memory(base.projection, choice.protected_path);
+        if (!path) return path;
+    }
+    if (choice.fill.empty()) return base;
+    for (const auto& cost : choice.fill) {
+        if (cost.phase != Phase::fill) return {.status = FitStatus::invalid};
+    }
+    auto filled = plan_memory(base.projection, choice.fill);
+    if (!filled) return filled;
+    const auto& route = choice.filled_path.empty() ? choice.protected_path : choice.filled_path;
+    if (!route.empty()) {
+        auto path = plan_memory(filled.projection, route);
+        if (!path) return path;
+    }
+    return filled;
+}
+
+}  // namespace
+
+bool outranks(const Choice& a, const Choice& b) noexcept {
+    const auto rank = [](const Choice& c) {
+        const auto& p = c.preference;
+        const auto& f = c.capacity;
+        return std::tuple{p.ctx_tokens, ~p.profile_order, ~p.working_set_order, ~p.dispatch_order,
+                          f.is_fully_resident, f.resident_experts, f.min_cached_slots,
+                          f.active_slots, f.checkpoint_slots, ~c.id.path, ~c.id.preparation,
+                          ~c.id.extension};
+    };
+    return rank(a) > rank(b);
+}
+
+Frontier::Frontier(Snapshot snapshot, std::span<const Pressure> history)
+    : snapshot_(std::move(snapshot)), history_(history.begin(), history.end()) {}
+
+Fit Frontier::consider(const Choice& choice) {
+    Fit fit = evaluate(snapshot_, choice);
+    if (!fit) return fit;
+    std::vector<std::size_t> opaque;
+    for (const auto& pressure : history_) {
+        const bool same_path = choice.id.path == pressure.attempted.path;
+        const auto current = record_pressure(snapshot_, choice, pressure.phase, pressure.step,
+                                             pressure.resource, pressure.shortfall_bytes,
+                                             pressure.is_ownership);
+        const auto reduction = pressure.shortfall_bytes.value_or(1);
+        if ((same_path && (choice.id.preparation == pressure.attempted.preparation || !current)) ||
+            (current && (current->demand_bytes >= pressure.demand_bytes ||
+                         pressure.demand_bytes - current->demand_bytes < reduction))) {
+            return {.status = FitStatus::unresolved,
+                    .phase = pressure.phase, .step = pressure.step, .resource = pressure.resource};
+        }
+        if (!pressure.shortfall_bytes) opaque.push_back(current ? current->demand_bytes : 0);
+    }
+    if (opaque.empty()) {
+        if (!winner() || outranks(choice, *winner())) winner_ = choice;
+        return fit;
+    }
+    const auto found = std::ranges::find_if(minima_, [&](const auto& entry) {
+        return entry.second.id.path == choice.id.path;
+    });
+    if (found == minima_.end()) {
+        minima_.emplace_back(std::move(opaque), choice);
+    } else if (opaque < found->first || (opaque == found->first && outranks(choice, found->second))) {
+        *found = {std::move(opaque), choice};
+    } else {
+        return fit;
+    }
+    winner_.reset();
+    for (const auto& entry : minima_) {
+        if (!winner_ || outranks(entry.second, *winner_)) winner_ = entry.second;
+    }
+    return fit;
+}
+
+}  // namespace seppia::gpu

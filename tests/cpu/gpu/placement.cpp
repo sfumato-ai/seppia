@@ -1,0 +1,199 @@
+#include "gpu/placement.h"
+#include "test_support.h"
+
+#include <algorithm>
+#include <array>
+#include <limits>
+#include <numeric>
+
+namespace {
+
+using namespace seppia::gpu;
+using seppia::admission::Account;
+
+constexpr Resource k_device{ResourceKind::device, 2};
+
+void test_schedule() {
+    constexpr std::array k_layers{
+        CacheLayer{4, 0, 3, 1},
+        CacheLayer{2, 1, 4, 2},
+        CacheLayer{5, 0, 0, 1},
+    };
+    const CacheSchedule cache(k_layers);
+    SEPPIA_TEST_EQ(cache.extra_slots(), 6u);
+    const std::array expected{
+        std::vector{0, 1, 0}, std::vector{0, 2, 0}, std::vector{1, 2, 0}, std::vector{1, 3, 0},
+        std::vector{1, 4, 0}, std::vector{2, 4, 0}, std::vector{3, 4, 0},
+    };
+    for (auto i : {6u, 3u, 2u, 0u, 1u, 3u, 4u, 5u, 6u}) {
+        SEPPIA_TEST_EQ(cache.prefix(i), expected[i]);
+    }
+    SEPPIA_TEST_THROWS(cache.prefix(7), std::out_of_range);
+    constexpr int k_last = std::numeric_limits<int>::max();
+    constexpr auto k_weight = std::numeric_limits<uint32_t>::max();
+    const CacheSchedule close(std::array{CacheLayer{0, k_last - 1, k_last, k_weight - 1},
+                                         CacheLayer{1, k_last - 1, k_last, k_weight}});
+    SEPPIA_TEST_EQ(close.prefix(1), (std::vector{k_last - 1, k_last}));
+    auto bad = k_layers;
+    bad[0].weight = 0;
+    SEPPIA_TEST_THROWS((void)CacheSchedule(bad), std::invalid_argument);
+    bad[0] = bad[1];
+    SEPPIA_TEST_THROWS((void)CacheSchedule(bad), std::invalid_argument);
+    bad[0] = {.layer = 3, .floor_slots = 2, .max_slots = 1};
+    SEPPIA_TEST_THROWS((void)CacheSchedule(bad), std::invalid_argument);
+}
+
+void test_intervals() {
+    const std::array ranges{Interval{17, 29, false}, Interval{0, 16, true}, Interval{30, 55, true}};
+    auto result = largest_fitting(ranges, [](int n) { return n == 28 || n == 22 || n < 16; });
+    SEPPIA_TEST_EQ(result, 28);
+    SEPPIA_TEST_CHECK(!largest_fitting(ranges, [](int) { return false; }));
+    int probes = 0;
+    const auto full = std::array{Interval{0, std::numeric_limits<int>::max(), true}};
+    const auto last = largest_fitting(full, [&](int n) { ++probes; return n <= 512001; });
+    SEPPIA_TEST_EQ(last, 512001);
+    SEPPIA_TEST_CHECK(probes <= 32);
+    for (int cap = 0; cap <= 56; ++cap) {
+        const auto limit = largest_fitting(ranges, [&](int n) { return n <= cap; });
+        SEPPIA_TEST_EQ(limit, std::min(cap, 55));
+    }
+    const auto bad = std::array{Interval{2, 0, false}};
+    SEPPIA_TEST_THROWS(largest_fitting(bad, [](int) { return true; }), std::invalid_argument);
+}
+
+Choice prepare(uint64_t path, uint64_t id, std::size_t weights, std::size_t working) {
+    Choice choice{};
+    choice.id = {path, id, 0};
+    choice.preference.ctx_tokens = 4096;
+    choice.prepare = {{Phase::load, 5, k_device, weights},
+                      {Phase::prepare, 7, k_device, working}};
+    return choice;
+}
+
+void test_fill() {
+    const Snapshot initial{{{k_device, Account{.free_bytes = 100, .floor_bytes = 10}}}};
+    auto choice = prepare(1, 1, 50, 18);
+    choice.protected_path = {{Phase::grow, 8, k_device, 22}};
+    Frontier dry(initial);
+    const auto base = dry.consider(choice);
+    SEPPIA_TEST_CHECK(base);
+    SEPPIA_TEST_EQ(base.projection.limits[0].account.charged_bytes, 68u);
+    choice.protected_path.front().acquire_bytes = 23;
+    const auto denied = dry.consider(choice);
+    SEPPIA_TEST_EQ(denied.phase, Phase::grow);
+    SEPPIA_TEST_EQ(denied.shortfall_bytes, 1u);
+    SEPPIA_TEST_EQ(dry.winner()->protected_path[0].acquire_bytes, 22u);
+
+    const Snapshot warm{{{k_device, Account{.free_bytes = 24, .floor_bytes = 10, .owned_bytes = 68,
+                                              .cap_bytes = 82, .pending_owned_bytes = 1}}}};
+    Frontier fill(warm);
+    choice.prepare.clear();
+    choice.protected_path.clear();
+    for (int extra = 0; extra <= 5; ++extra) {
+        choice.id.extension = extra;
+        choice.capacity.active_slots = 1 + extra;
+        choice.fill = {{Phase::fill, 9, k_device, std::size_t(extra) * 4}};
+        const auto fit = fill.consider(choice);
+        SEPPIA_TEST_EQ(bool(fit), extra <= 3);
+        if (fit) {
+            const auto& account = fit.projection.limits.front().account;
+            SEPPIA_TEST_EQ(account.owned_bytes, 68u + std::size_t(extra) * 4);
+            SEPPIA_TEST_EQ(account.pending_owned_bytes, 1u);
+        }
+    }
+    SEPPIA_TEST_EQ(fill.winner()->capacity.active_slots, 4);
+    choice.fill = {{Phase::fill, 10, k_device, 1, 1}};
+    SEPPIA_TEST_EQ(fill.consider(choice).status, FitStatus::invalid);
+    choice.fill = {{Phase::prepare, 10, k_device, 1}};
+    SEPPIA_TEST_EQ(fill.consider(choice).status, FitStatus::invalid);
+    choice.fill = {{Phase::fill, 10, k_device, 13}, {Phase::fill, 11, k_device, 0, 1}};
+    choice.filled_path = {{Phase::prefill, 12, k_device, 2}};
+    SEPPIA_TEST_EQ(fill.consider(choice).shortfall_bytes, 1u);
+    choice.filled_path.front().acquire_bytes = 1;
+    SEPPIA_TEST_CHECK(fill.consider(choice));
+    choice.base.checkpoint_slots = 1;
+    SEPPIA_TEST_EQ(fill.consider(choice).status, FitStatus::invalid);
+}
+
+void test_pressure() {
+    const Snapshot snapshot{{{k_device, Account{.free_bytes = 100, .floor_bytes = 10}}}};
+    const auto failed = prepare(1, 1, 40, 30);
+    auto pressure = record_pressure(snapshot, failed, Phase::prepare, 7, k_device, 6).value();
+    SEPPIA_TEST_EQ(pressure.demand_bytes, 70u);
+    auto changed = prepare(1, 2, 50, 15);
+    auto cheaper = prepare(1, 3, 54, 10);
+    auto retry = failed;
+    retry.id.extension = 2;
+    Frontier known(snapshot, std::span(&pressure, 1));
+    SEPPIA_TEST_EQ(known.consider(retry).status, FitStatus::unresolved);
+    SEPPIA_TEST_EQ(known.consider(changed).status, FitStatus::unresolved);
+    SEPPIA_TEST_CHECK(known.consider(cheaper));
+    SEPPIA_TEST_EQ(known.winner()->id.preparation, 3u);
+    auto different = prepare(2, 1, 10, 70);
+    SEPPIA_TEST_EQ(known.consider(different).status, FitStatus::unresolved);
+    different.prepare.back().step = 8;
+    SEPPIA_TEST_CHECK(known.consider(different));
+    different.id.path = 1;
+    SEPPIA_TEST_EQ(known.consider(different).status, FitStatus::unresolved);
+    pressure.shortfall_bytes.reset();
+    Frontier opaque(snapshot, std::span(&pressure, 1));
+    SEPPIA_TEST_CHECK(opaque.consider(changed));
+    SEPPIA_TEST_CHECK(opaque.consider(cheaper));
+    const auto smallest = prepare(1, 4, 50, 8);
+    SEPPIA_TEST_CHECK(opaque.consider(smallest));
+    SEPPIA_TEST_CHECK(opaque.consider(changed));
+    SEPPIA_TEST_EQ(opaque.winner()->id.preparation, 4u);
+    auto other = prepare(2, 2, 45, 20);
+    other.preference.ctx_tokens = 4097;
+    SEPPIA_TEST_CHECK(opaque.consider(other));
+    SEPPIA_TEST_EQ(opaque.winner()->id.path, 2u);
+    other.prepare.push_back({Phase::prepare, 9, k_device, 10});
+    other.prepare.push_back({Phase::prepare, 10, k_device, 0, 10});
+    SEPPIA_TEST_EQ(record_pressure(snapshot, other, Phase::prepare, 0, k_device, {})->demand_bytes, 75u);
+    SEPPIA_TEST_CHECK(!record_pressure(snapshot, other, Phase::prepare, 99, k_device, {}));
+}
+
+void test_rank() {
+    std::array<Choice, 13> choices{};
+    choices.fill(prepare(2, 2, 10, 10));
+    for (auto& choice : choices) {
+        choice.preference = {4096, 1, 1, 1};
+        choice.base = choice.capacity = {true, 20, 2, 2, 1};
+        choice.id.extension = 1;
+    }
+    choices[0].preference.ctx_tokens = 4095;
+    choices[1].preference.profile_order = 2;
+    choices[2].preference.working_set_order = 2;
+    choices[3].preference.dispatch_order = 2;
+    choices[4].capacity.is_fully_resident = false;
+    choices[5].capacity.resident_experts = 19;
+    choices[6].capacity.min_cached_slots = 1;
+    choices[7].capacity.active_slots = 1;
+    choices[8].capacity.checkpoint_slots = 0;
+    choices[9].id.path = 3;
+    choices[10].id.preparation = 3;
+    choices[11].id.extension = 2;
+    for (auto& choice : choices) choice.base = choice.capacity;
+    for (std::size_t i = 0; i < choices.size(); ++i) {
+        for (std::size_t j = 0; j < choices.size(); ++j) {
+            SEPPIA_TEST_EQ(outranks(choices[i], choices[j]), i > j);
+        }
+    }
+    Frontier frontier(Snapshot{{{k_device, Account{.free_bytes = 100}}}});
+    for (auto it = choices.rbegin(); it != choices.rend(); ++it) {
+        SEPPIA_TEST_CHECK(frontier.consider(*it));
+    }
+    SEPPIA_TEST_EQ(frontier.winner()->id, choices.back().id);
+}
+
+}  // namespace
+
+int main() {
+    return seppia::test::run("gpu_placement", [] {
+        test_schedule();
+        test_intervals();
+        test_fill();
+        test_pressure();
+        test_rank();
+    });
+}

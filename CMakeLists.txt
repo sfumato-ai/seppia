@@ -231,6 +231,7 @@ seppia_link(seppia_weights PUBLIC seppia_core_host)
 seppia_static_library(seppia_gpu_host
   src/gpu/fit.cpp
   src/gpu/memory_plan.cpp
+  src/gpu/placement.cpp
   src/gpu/profile.cpp
 )
 seppia_link(seppia_gpu_host PUBLIC seppia_core_host)
@@ -1068,6 +1069,7 @@ if(SEPPIA_BUILD_TESTS)
   seppia_add_test(cpu core_url tests/cpu/core/url.cpp seppia_serve seppia_models_common_host httplib::httplib nlohmann_json::nlohmann_json)
   seppia_add_test(cpu weights_policy tests/cpu/weights/policy.cpp seppia_weights)
   seppia_add_test(cpu gpu_fit tests/cpu/gpu/fit.cpp seppia_gpu_host)
+  seppia_add_test(cpu gpu_placement tests/cpu/gpu/placement.cpp seppia_gpu_host)
   seppia_add_test(cpu gpu_profile tests/cpu/gpu/profile.cpp seppia_gpu_host)
   seppia_add_test(cpu gpu_kv_mapping tests/cpu/gpu/kv_mapping.cpp seppia_gpu_host seppia_engine_host)
   seppia_add_test(cpu gpu_host_kv_budget_matrix tests/cpu/gpu/host_kv_budget_matrix.cpp seppia_gpu_host nlohmann_json::nlohmann_json)
