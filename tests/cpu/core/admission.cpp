@@ -3,6 +3,7 @@
 #include "core/checked.h"
 #include "test_support.h"
 
+#include <algorithm>
 #include <array>
 #include <limits>
 
@@ -55,6 +56,41 @@ void test_account() {
     SEPPIA_TEST_THROWS((void)a.check(k_max, 0), std::overflow_error);
     a.returned_bytes = k_max;
     SEPPIA_TEST_THROWS((void)a.check(0, 0), std::overflow_error);
+}
+
+void test_account_cross_product() {
+    constexpr int k_limit = 4;
+    constexpr auto k_max = std::numeric_limits<std::size_t>::max();
+    std::array<int, 9> counts{};
+    const auto next = [&] {
+        for (int& count : counts) {
+            if (++count <= k_limit) return true;
+            count = 0;
+        }
+        return false;
+    };
+    for (const std::size_t unit : {std::size_t{1}, k_max / (4 * k_limit)}) {
+        const auto bytes = [unit](int n) { return static_cast<std::size_t>(n) * unit; };
+        do {
+            const auto [free, floor, held, pending, reserved, taken, returned, need, acquire] = counts;
+            const int balance = free - floor - pending - taken + returned - need;
+            const auto missing = bytes(std::max(0, -balance));
+            Account account{.free_bytes = bytes(free),
+                            .floor_bytes = bytes(floor),
+                            .owned_bytes = bytes(held),
+                            .pending_bytes = bytes(pending),
+                            .pending_owned_bytes = bytes(reserved),
+                            .charged_bytes = bytes(taken),
+                            .returned_bytes = bytes(returned)};
+            for (int cap = -1; cap <= k_limit; ++cap) {
+                if (cap >= 0) account.cap_bytes = bytes(cap);
+                const int excess = cap < 0 ? 0 : std::max(0, held + reserved + acquire - cap);
+                const auto result = account.check(bytes(need), bytes(acquire));
+                SEPPIA_TEST_EQ(result.physical_shortfall_bytes, missing);
+                SEPPIA_TEST_EQ(result.ownership_shortfall_bytes, bytes(excess));
+            }
+        } while (next());
+    }
 }
 
 void test_scopes() {
@@ -334,6 +370,7 @@ int main() {
     return seppia::test::run("core_admission", [] {
         test_geometry();
         test_account();
+        test_account_cross_product();
         test_scopes();
         test_initial_balances();
         test_overlap();
