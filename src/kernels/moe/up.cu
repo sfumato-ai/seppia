@@ -43,23 +43,48 @@ moe_up_generic_kernel(const uint16_t* __restrict__ x, const int32_t* __restrict_
         up_row_pair<k_split, kI>(e, tile, g, row0, row1);
         const bool on = g < m && (((mask >> (8 * g)) & 0xFFu) != 0);
 
-        uint32_t a0[16];
-        uint32_t a1[16];
-        decode_row_chunk32<k_fmt>(w + row0 * k_rb, ws, wfactor, e, row0, k_k, chunk, a0);
-        decode_row_chunk32<k_fmt>(w + row1 * k_rb, ws, wfactor, e, row1, k_k, chunk, a1);
-
         const auto* xp =
             on ? reinterpret_cast<const uint8_t*>(x + static_cast<std::size_t>(g) * k_k + 32 * chunk)
                : nullptr;
         float d[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        if constexpr (k_fmt == ExpertFormat::q3_k) {
+            const int sb = chunk >> 3;
+            const int sub = chunk & 7;
+            const uint8_t* blk0 = w + row0 * k_rb + static_cast<std::size_t>(sb) * sizeof(BlockQ3_K);
+            const uint8_t* blk1 = w + row1 * k_rb + static_cast<std::size_t>(sb) * sizeof(BlockQ3_K);
+            float ds0_0 = 0.0f, ds0_1 = 0.0f;
+            float ds1_0 = 0.0f, ds1_1 = 0.0f;
+            decode_q3_k_scales(blk0, sub, ds0_0, ds0_1);
+            decode_q3_k_scales(blk1, sub, ds1_0, ds1_1);
+#pragma unroll 1
+            for (int v = 0; v < 4; ++v) {
+                uint32_t a0[4];
+                uint32_t a1[4];
+                decode_q3_k_quarter8(blk0, sub, v, (v < 2) ? ds0_0 : ds0_1, a0);
+                decode_q3_k_quarter8(blk1, sub, v, (v < 2) ? ds1_0 : ds1_1, a1);
+                const uint4 qx = xp != nullptr ? pdl_load_gpu_relaxed_u4(xp + 16 * v)
+                                               : make_uint4(0u, 0u, 0u, 0u);
+                const uint32_t am0[4] = {a0[0], a1[0], a0[1], a1[1]};
+                mma_m16n8k16_bf16(d, am0, qx.x, qx.y);
+                const uint32_t am1[4] = {a0[2], a1[2], a0[3], a1[3]};
+                mma_m16n8k16_bf16(d, am1, qx.z, qx.w);
+            }
+        } else {
+            uint32_t a0[16];
+            uint32_t a1[16];
+            decode_row_chunk32<k_fmt>(w + row0 * k_rb, ws, wfactor, e, row0, k_k, chunk, a0);
+            decode_row_chunk32<k_fmt>(w + row1 * k_rb, ws, wfactor, e, row1, k_k, chunk, a1);
 #pragma unroll
-        for (int v = 0; v < 4; ++v) {
-            const uint4 qx =
-                xp != nullptr ? pdl_load_gpu_relaxed_u4(xp + 16 * v) : make_uint4(0u, 0u, 0u, 0u);
-            const uint32_t am0[4] = {a0[4 * v + 0], a1[4 * v + 0], a0[4 * v + 1], a1[4 * v + 1]};
-            mma_m16n8k16_bf16(d, am0, qx.x, qx.y);
-            const uint32_t am1[4] = {a0[4 * v + 2], a1[4 * v + 2], a0[4 * v + 3], a1[4 * v + 3]};
-            mma_m16n8k16_bf16(d, am1, qx.z, qx.w);
+            for (int v = 0; v < 4; ++v) {
+                const uint4 qx = xp != nullptr ? pdl_load_gpu_relaxed_u4(xp + 16 * v)
+                                               : make_uint4(0u, 0u, 0u, 0u);
+                const uint32_t am0[4] = {a0[4 * v + 0], a1[4 * v + 0], a0[4 * v + 1],
+                                         a1[4 * v + 1]};
+                mma_m16n8k16_bf16(d, am0, qx.x, qx.y);
+                const uint32_t am1[4] = {a0[4 * v + 2], a1[4 * v + 2], a0[4 * v + 3],
+                                         a1[4 * v + 3]};
+                mma_m16n8k16_bf16(d, am1, qx.z, qx.w);
+            }
         }
         if constexpr (k_fmt != ExpertFormat::nvfp4) {
             if (wfactor != nullptr) {

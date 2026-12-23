@@ -50,6 +50,19 @@ bool prepare_shared_x(nn::Ctx& c, nn::Tensor<const __nv_bfloat16> x,
     return true;
 }
 
+bool any_fp8_decode_chunked(bool is_prefill, int rows,
+                            std::initializer_list<const weights::Dense*> ws) noexcept {
+    if (is_prefill || rows <= kernels::dense::k_fp8_a16_max_m || rows > k_max_step_rows) {
+        return false;
+    }
+    for (const weights::Dense* w : ws) {
+        if (w != nullptr && w->data != nullptr && w->format == weights::DenseFormat::fp8) {
+            return true;
+        }
+    }
+    return false;
+}
+
 nn::QuantActKind gdn_out_fused_quant_kind(const weights::Dense& w, int tokens,
                                           const gpu::Facts& facts,
                                           const gpu::Paths& paths) noexcept {
@@ -1008,8 +1021,9 @@ HcPrefillPlan plan_hc_prefill(const HcWeights& hc, bool need_inject, int tokens,
     return plan;
 }
 
-nn::Linear Qwen4Runtime::make_linear(const weights::Dense& w) const noexcept {
-    return {.w = w, .facts = &cfg_.facts, .paths = &cfg_.profile.precision.paths};
+nn::Linear Qwen4Runtime::make_linear(const weights::Dense& w, int chunk_rows) const noexcept {
+    return {.w = w, .facts = &cfg_.facts, .paths = &cfg_.profile.precision.paths,
+            .chunk_rows = chunk_rows};
 }
 
 nn::LmHead Qwen4Runtime::make_lm_head() const noexcept {
@@ -1030,7 +1044,8 @@ int Qwen4Runtime::prefill_chunk_cap() const noexcept {
 void Qwen4Runtime::run_linear_bf16_prepared(nn::Ctx& c, const weights::Dense& w,
                                             nn::Tensor<const __nv_bfloat16> x,
                                             nn::Tensor<__nv_bfloat16> out, bool q8_ready,
-                                            const nn::QuantAct* prefill_act, int q8_slot) const {
+                                            const nn::QuantAct* prefill_act, int q8_slot,
+                                            bool is_prefill) const {
     if (x.rows <= 0 || w.rows <= 0 || w.cols <= 0) return;
     SEPPIA_CHECK(x.cols == w.cols && out.rows == x.rows && out.cols == w.rows,
                  "qwen4::run_linear_bf16_prepared: shape mismatch");
@@ -1040,14 +1055,17 @@ void Qwen4Runtime::run_linear_bf16_prepared(nn::Ctx& c, const weights::Dense& w,
                                            cfg_.profile.precision.paths, c.stream, q8_slot);
         return;
     }
-    make_linear(w).forward(c, x, out, prefill_act);
+    const bool chunk_fp8_a16 = should_chunk_fp8_decode_a16(
+        is_prefill, w.format == weights::DenseFormat::fp8, x.rows, kernels::dense::k_fp8_a16_max_m);
+    make_linear(w, chunk_fp8_a16 ? kernels::dense::k_fp8_a16_max_m : 0)
+        .forward(c, x, out, chunk_fp8_a16 ? nullptr : prefill_act);
 }
 
 nn::Tensor<__nv_bfloat16> Qwen4Runtime::run_linear_bf16_prepared(
     nn::Ctx& c, const weights::Dense& w, nn::Tensor<const __nv_bfloat16> x, bool q8_ready,
-    const nn::QuantAct* prefill_act, int q8_slot) const {
+    const nn::QuantAct* prefill_act, int q8_slot, bool is_prefill) const {
     auto out = c.alloc<__nv_bfloat16>(x.rows, w.rows);
-    run_linear_bf16_prepared(c, w, x, out, q8_ready, prefill_act, q8_slot);
+    run_linear_bf16_prepared(c, w, x, out, q8_ready, prefill_act, q8_slot, is_prefill);
     return out;
 }
 
@@ -1264,7 +1282,7 @@ void Qwen4Runtime::emit_attn_out(nn::Ctx& c, const weights::Dense& w,
                                  nn::Tensor<const __nv_bfloat16> in,
                                  nn::Tensor<__nv_bfloat16> out, bool in_q8_ready,
                                  const kernels_q4::HcWriteSpec* hc_write,
-                                 const nn::QuantAct* prefill_act) const {
+                                 const nn::QuantAct* prefill_act, bool is_prefill) const {
     if (hc_write != nullptr) {
         auto ws_sc = c.scope();
         const kernels::dense::Fp8A16Workspace fws =
@@ -1275,7 +1293,7 @@ void Qwen4Runtime::emit_attn_out(nn::Ctx& c, const weights::Dense& w,
         }
         return;
     }
-    run_linear_bf16_prepared(c, w, in, out, in_q8_ready, prefill_act);
+    run_linear_bf16_prepared(c, w, in, out, in_q8_ready, prefill_act, 0, is_prefill);
 }
 
 void Qwen4Runtime::stage_embed_if_host(std::span<const int32_t> tokens) {
@@ -1404,7 +1422,8 @@ nn::Tensor<__nv_bfloat16> Qwen4Runtime::run_hc_mix(nn::Ctx& c, const HcWeights& 
                                                    float* inject_out, bool xn_q8_ready,
                                                    bool emit_x_q8, uint16_t* taps, int num_taps,
                                                    int tap_slot, bool& x_q8_ready,
-                                                   HcPrefillCache* hc_cache) const {
+                                                   HcPrefillCache* hc_cache,
+                                                   bool is_prefill) const {
     const int tokens = hc_state.rows;
     const int hidden = model_.hidden;
     const int hc_count = eff_hc_count(model_);
@@ -1615,13 +1634,14 @@ nn::Tensor<__nv_bfloat16> Qwen4Runtime::run_hc_mix(nn::Ctx& c, const HcWeights& 
                 q8_xn = prepare_shared_x(c, xn, {&hc.down, &hc.inject});
             }
             const nn::QuantAct qx_hc =
-                (!merged_down && has_sep)
+                (!merged_down && has_sep &&
+                 !any_fp8_decode_chunked(is_prefill, tokens, {&hc.down, &hc.inject}))
                     ? nn::prepare_quant_act(c, xn, {&hc.down, &hc.inject}, cfg_.facts,
                                             cfg_.profile.precision.paths)
                     : nn::QuantAct{};
-            auto raw_lo = run_linear_bf16_prepared(c, down_w, xn, q8_xn, &qx_hc);
+            auto raw_lo = run_linear_bf16_prepared(c, down_w, xn, q8_xn, &qx_hc, 0, is_prefill);
             nn::Tensor<__nv_bfloat16> raw_inj =
-                has_sep ? run_linear_bf16_prepared(c, hc.inject, xn, q8_xn, &qx_hc)
+                has_sep ? run_linear_bf16_prepared(c, hc.inject, xn, q8_xn, &qx_hc, 0, is_prefill)
                         : nn::Tensor<__nv_bfloat16>{};
             if (!c.is_measuring()) {
                 lo_q8 = kernels_q4::hc_silu_div_and_inject(
@@ -1653,7 +1673,7 @@ nn::Tensor<__nv_bfloat16> Qwen4Runtime::run_hc_mix(nn::Ctx& c, const HcWeights& 
         }
         x_q8_ready = emit_x_q8;
     } else {
-        auto gate = run_linear_bf16_prepared(c, hc.up, lo, lo_q8, nullptr, lo_q8_slot);
+        auto gate = run_linear_bf16_prepared(c, hc.up, lo, lo_q8, nullptr, lo_q8_slot, is_prefill);
         if (!c.is_measuring()) {
             const auto q8_x = q8_scratch_if(emit_x_q8, 0);
             x_q8_ready = kernels_q4::hc_pre_mix(xn.data, gate.data, mixed.data, tokens, hidden,
@@ -1668,7 +1688,7 @@ void Qwen4Runtime::run_ple_layer(nn::Ctx& c, const LayerWeights& lw,
                                  nn::Tensor<__nv_bfloat16> hc_state, int tokens,
                                  const DeferredStash* deferred, const int32_t* ple_tokens_dev,
                                  int slot_id, std::span<const PrefillSlotSlice> prefill_slices,
-                                 const BatchStepSlots* batch_slots) const {
+                                 const BatchStepSlots* batch_slots, bool is_prefill) const {
     if (!state_->has_ple || !lw.ple.valid() || tokens <= 0) return;
 
     const PleParams& pp = weights_->ple_table.params();
@@ -1722,10 +1742,13 @@ void Qwen4Runtime::run_ple_layer(nn::Ctx& c, const LayerWeights& lw,
     }
 
     const bool q8_ple = prepare_shared_x(c, ple_emb, {&lw.ple.key, &lw.ple.value});
-    const nn::QuantAct qx_ple = nn::prepare_quant_act(c, ple_emb, {&lw.ple.key, &lw.ple.value},
-                                                      cfg_.facts, cfg_.profile.precision.paths);
-    auto key = run_linear_bf16_prepared(c, lw.ple.key, ple_emb, q8_ple, &qx_ple);
-    auto val = run_linear_bf16_prepared(c, lw.ple.value, ple_emb, q8_ple, &qx_ple);
+    const nn::QuantAct qx_ple =
+        any_fp8_decode_chunked(is_prefill, tokens, {&lw.ple.key, &lw.ple.value})
+            ? nn::QuantAct{}
+            : nn::prepare_quant_act(c, ple_emb, {&lw.ple.key, &lw.ple.value}, cfg_.facts,
+                                    cfg_.profile.precision.paths);
+    auto key = run_linear_bf16_prepared(c, lw.ple.key, ple_emb, q8_ple, &qx_ple, 0, is_prefill);
+    auto val = run_linear_bf16_prepared(c, lw.ple.value, ple_emb, q8_ple, &qx_ple, 0, is_prefill);
     auto query = c.alloc<__nv_bfloat16>(tokens, hc_dim);
     auto gated = c.alloc<__nv_bfloat16>(tokens, hc_dim);
     auto gated_norm = c.alloc<__nv_bfloat16>(tokens, hc_dim);
@@ -1798,7 +1821,9 @@ nn::Tensor<__nv_bfloat16> Qwen4Runtime::run_gdn_layer(
                          (merged_qkvz_ba || merged_ba) ? nullptr : &lw.gdn.a};
     const bool q8_x = x_q8_ready || prepare_shared_x(c, x, gdn_ws);
     const nn::QuantAct qx_gdn =
-        (is_prefill || tokens > kernels::dense::k_max_decode_m)
+        (is_prefill ||
+         (tokens > kernels::dense::k_max_decode_m &&
+          !any_fp8_decode_chunked(is_prefill, tokens, gdn_ws)))
             ? nn::prepare_quant_act(c, x, gdn_ws, cfg_.facts, cfg_.profile.precision.paths)
             : nn::QuantAct{};
 
@@ -1842,7 +1867,7 @@ nn::Tensor<__nv_bfloat16> Qwen4Runtime::run_gdn_layer(
                                          par_fws_ba, cfg_.facts, cfg_.profile.precision.paths,
                                          c.stream);
         } else {
-            run_linear_bf16_prepared(c, lw.gdn.ba, x, ba, q8_x, &qx_gdn);
+            run_linear_bf16_prepared(c, lw.gdn.ba, x, ba, q8_x, &qx_gdn, 0, is_prefill);
         }
         state_->join_event.record(state_->aux_stream.get());
         c.stream = gdn_main_stream;
@@ -1882,10 +1907,10 @@ nn::Tensor<__nv_bfloat16> Qwen4Runtime::run_gdn_layer(
                                                  cfg_.profile.precision.paths, c.stream);
                 }
             } else {
-                run_linear_bf16_prepared(c, lw.gdn.qkv_z, x, qkvz, q8_x, &qx_gdn);
+                run_linear_bf16_prepared(c, lw.gdn.qkv_z, x, qkvz, q8_x, &qx_gdn, 0, is_prefill);
             }
         } else {
-            qkvz = run_linear_bf16_prepared(c, lw.gdn.qkv_z, x, q8_x, &qx_gdn);
+            qkvz = run_linear_bf16_prepared(c, lw.gdn.qkv_z, x, q8_x, &qx_gdn, 0, is_prefill);
         }
         const int row_stride = qkv_dim + val_dim + (merged_qkvz_ba ? (2 * shape.v_heads) : 0);
         qkv_in = qkvz.data;
@@ -1896,17 +1921,17 @@ nn::Tensor<__nv_bfloat16> Qwen4Runtime::run_gdn_layer(
             ba_stride = row_stride;
         }
     } else {
-        qkv_in = run_linear_bf16_prepared(c, lw.gdn.qkv, x, q8_x, &qx_gdn).data;
-        z_in = run_linear_bf16_prepared(c, lw.gdn.z, x, q8_x, &qx_gdn).data;
+        qkv_in = run_linear_bf16_prepared(c, lw.gdn.qkv, x, q8_x, &qx_gdn, 0, is_prefill).data;
+        z_in = run_linear_bf16_prepared(c, lw.gdn.z, x, q8_x, &qx_gdn, 0, is_prefill).data;
     }
     if (par_ba && !early_aux_fork) {
         emit_ba_on_aux();
     } else if (!can_par_ba && !merged_qkvz_ba) {
         if (merged_ba) {
-            ba = run_linear_bf16_prepared(c, lw.gdn.ba, x, q8_x, &qx_gdn);
+            ba = run_linear_bf16_prepared(c, lw.gdn.ba, x, q8_x, &qx_gdn, 0, is_prefill);
         } else {
-            b = run_linear_bf16_prepared(c, lw.gdn.b, x, q8_x, &qx_gdn);
-            a = run_linear_bf16_prepared(c, lw.gdn.a, x, q8_x, &qx_gdn);
+            b = run_linear_bf16_prepared(c, lw.gdn.b, x, q8_x, &qx_gdn, 0, is_prefill);
+            a = run_linear_bf16_prepared(c, lw.gdn.a, x, q8_x, &qx_gdn, 0, is_prefill);
         }
     }
     const bool has_merged_ba = merged_ba || merged_qkvz_ba;
@@ -1945,7 +1970,7 @@ nn::Tensor<__nv_bfloat16> Qwen4Runtime::run_gdn_layer(
                           core_out.data, q8.qs, q8.ds, state_->gdn_norm_counters, tokens,
                           deferred->tree_spec, banks, c.stream, ba_stride);
         }
-        emit_attn_out(c, lw.gdn.out, core_out, out, out_q8, hc_write);
+        emit_attn_out(c, lw.gdn.out, core_out, out, out_q8, hc_write, nullptr, is_prefill);
         return out;
     }
 
@@ -2127,7 +2152,8 @@ nn::Tensor<__nv_bfloat16> Qwen4Runtime::run_gdn_layer(
                                                  shape.rms_eps, core_out.data, c.stream);
         }
     }
-    emit_attn_out(c, lw.gdn.out, core_out, out, out_q8, hc_write, qx_out.valid() ? &qx_out : nullptr);
+    emit_attn_out(c, lw.gdn.out, core_out, out, out_q8, hc_write, qx_out.valid() ? &qx_out : nullptr,
+                  is_prefill);
     return out;
 }
 
@@ -2174,7 +2200,9 @@ nn::Tensor<__nv_bfloat16> Qwen4Runtime::run_qsa_layer(
                          run_merged_idx_qk ? nullptr : &idx_k_w};
     const bool q8_x = x_q8_ready || prepare_shared_x(c, x, qsa_ws);
     const nn::QuantAct qx_qsa =
-        (is_prefill || tokens > kernels::dense::k_max_decode_m)
+        (is_prefill ||
+         (tokens > kernels::dense::k_max_decode_m &&
+          !any_fp8_decode_chunked(is_prefill, tokens, qsa_ws)))
             ? nn::prepare_quant_act(c, x, qsa_ws, cfg_.facts, cfg_.profile.precision.paths)
             : nn::QuantAct{};
 
@@ -2212,7 +2240,7 @@ nn::Tensor<__nv_bfloat16> Qwen4Runtime::run_qsa_layer(
     nn::Tensor<__nv_bfloat16> q_idx{}, k_idx{};
     auto emit_idx_proj = [&]() {
         if (run_merged_idx_qk) {
-            auto qk_idx = run_linear_bf16_prepared(c, lw.qsa.idx_qk, x, q8_x, &qx_qsa);
+            auto qk_idx = run_linear_bf16_prepared(c, lw.qsa.idx_qk, x, q8_x, &qx_qsa, 0, is_prefill);
             proj.idx_src = qk_idx.data;
             proj.idx_src_stride = idx_q_dim + idx_k_dim;
             if (!stash_k_idx && tokens == 1 && (idx_q_dim & 7) == 0) {
@@ -2227,13 +2255,13 @@ nn::Tensor<__nv_bfloat16> Qwen4Runtime::run_qsa_layer(
             }
         } else {
             if (need_idx_q) {
-                q_idx = run_linear_bf16_prepared(c, lw.qsa.idx_q, x, q8_x, &qx_qsa);
+                q_idx = run_linear_bf16_prepared(c, lw.qsa.idx_q, x, q8_x, &qx_qsa, 0, is_prefill);
                 proj.idx_src = q_idx.data;
             }
             k_idx = stash_k_idx
                         ? nn::Tensor<__nv_bfloat16>{deferred->qsa_k_idx[full_idx], tokens, idx_k_dim}
                         : c.alloc<__nv_bfloat16>(tokens, idx_k_dim);
-            run_linear_bf16_prepared(c, idx_k_w, x, k_idx, q8_x, &qx_qsa);
+            run_linear_bf16_prepared(c, idx_k_w, x, k_idx, q8_x, &qx_qsa, 0, is_prefill);
         }
     };
     if (fork_idx) {
@@ -2249,7 +2277,7 @@ nn::Tensor<__nv_bfloat16> Qwen4Runtime::run_qsa_layer(
 
     nn::Tensor<__nv_bfloat16> k{}, v{};
     if (merged_qkv) {
-        auto qkv = run_linear_bf16_prepared(c, lw.qsa.qkv, x, q8_x, &qx_qsa);
+        auto qkv = run_linear_bf16_prepared(c, lw.qsa.qkv, x, q8_x, &qx_qsa, 0, is_prefill);
         const int qkv_stride = qg_dim + 2 * kv_dim;
         proj.qg = qkv.data;
         proj.k_src = qkv.data ? (qkv.data + qg_dim) : nullptr;
@@ -2264,9 +2292,9 @@ nn::Tensor<__nv_bfloat16> Qwen4Runtime::run_qsa_layer(
             v = c.alloc<__nv_bfloat16>(tokens, kv_dim);
         }
     } else {
-        proj.qg = run_linear_bf16_prepared(c, lw.qsa.q, x, q8_x, &qx_qsa).data;
-        k = run_linear_bf16_prepared(c, lw.qsa.k, x, q8_x, &qx_qsa);
-        v = run_linear_bf16_prepared(c, lw.qsa.v, x, q8_x, &qx_qsa);
+        proj.qg = run_linear_bf16_prepared(c, lw.qsa.q, x, q8_x, &qx_qsa, 0, is_prefill).data;
+        k = run_linear_bf16_prepared(c, lw.qsa.k, x, q8_x, &qx_qsa, 0, is_prefill);
+        v = run_linear_bf16_prepared(c, lw.qsa.v, x, q8_x, &qx_qsa, 0, is_prefill);
         proj.k_src = k.data;
         proj.v_src = v.data;
     }
@@ -2402,7 +2430,7 @@ nn::Tensor<__nv_bfloat16> Qwen4Runtime::run_qsa_layer(
                                attn_out.data);
     }
 
-    emit_attn_out(c, lw.qsa.o, attn_out, out, attn_q8_ready, hc_write);
+    emit_attn_out(c, lw.qsa.o, attn_out, out, attn_q8_ready, hc_write, nullptr, is_prefill);
     return out;
 }
 
@@ -2492,7 +2520,8 @@ void Qwen4Runtime::run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw,
     auto run_shared = [&](nn::Ctx& sc) {
         const bool q8_x = q8_x_shared;
         if (!piggyback_gate) {
-            run_linear_bf16_prepared(sc, lw.moe.shared_gate_inp, x, shared_gate, q8_x);
+            run_linear_bf16_prepared(sc, lw.moe.shared_gate_inp, x, shared_gate, q8_x, nullptr, 0,
+                                     is_prefill);
         }
         bool gate_q8_ready = false;
         const int gate_q8_slot = 1;
@@ -2531,20 +2560,24 @@ void Qwen4Runtime::run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw,
             }
         } else {
             const nn::QuantAct qx_sh =
-                (tokens > kernels::dense::k_max_decode_m)
+                (tokens > kernels::dense::k_max_decode_m &&
+                 !any_fp8_decode_chunked(is_prefill, tokens,
+                                         {&lw.moe.shared_gate, &lw.moe.shared_up}))
                     ? nn::prepare_quant_act(sc, x, {&lw.moe.shared_gate, &lw.moe.shared_up},
                                             cfg_.facts, cfg_.profile.precision.paths)
                     : nn::QuantAct{};
-            gate_buf = run_linear_bf16_prepared(sc, lw.moe.shared_gate, x, q8_x, &qx_sh);
+            gate_buf = run_linear_bf16_prepared(sc, lw.moe.shared_gate, x, q8_x, &qx_sh, 0,
+                                                is_prefill);
             auto up_sc = sc.scope();
-            auto up_buf = run_linear_bf16_prepared(sc, lw.moe.shared_up, x, q8_x, &qx_sh);
+            auto up_buf =
+                run_linear_bf16_prepared(sc, lw.moe.shared_up, x, q8_x, &qx_sh, 0, is_prefill);
             if (!sc.is_measuring()) {
                 kernels::norm::swiglu_split(gate_buf.data, up_buf.data, gate_buf.data,
                                             gate_buf.numel(), sc.stream);
             }
         }
         run_linear_bf16_prepared(sc, lw.moe.shared_down, gate_buf, shared_out, gate_q8_ready,
-                                 nullptr, gate_q8_slot);
+                                 nullptr, gate_q8_slot, is_prefill);
     };
 
     if (!use_prefill_moe) {
@@ -2803,7 +2836,7 @@ void Qwen4Runtime::run_layer(nn::Ctx& c, int layer_idx, nn::Tensor<__nv_bfloat16
 
     if (lw.has_ple) {
         run_ple_layer(c, lw, hc_state, tokens, deferred, ple_tokens_dev, slot_id, prefill_slices,
-                      batch_slots);
+                      batch_slots, is_prefill);
         hc_norm_valid = false;
         hc_q8_valid = false;
         if (hc_cache != nullptr) hc_cache->valid = false;
@@ -2836,7 +2869,7 @@ void Qwen4Runtime::run_layer(nn::Ctx& c, int layer_idx, nn::Tensor<__nv_bfloat16
                             hc_norm_valid ? nn::Tensor<const __nv_bfloat16>(hc_norm)
                                           : nn::Tensor<const __nv_bfloat16>{},
                             inj_ptr, hc_q8_valid, want_attn_q8, attn_taps, num_taps_, prev_slot,
-                            x_q8_ready, hc_cache);
+                            x_q8_ready, hc_cache, is_prefill);
         const weights::Dense& attn_out_w = lw.full_attn ? lw.qsa.o : lw.gdn.out;
         const bool use_hc_write =
             hc_cache == nullptr && !is_prefill && hc_count == k_hc_count &&
@@ -2890,7 +2923,7 @@ void Qwen4Runtime::run_layer(nn::Ctx& c, int layer_idx, nn::Tensor<__nv_bfloat16
                             hc_norm_valid ? nn::Tensor<const __nv_bfloat16>(hc_norm)
                                           : nn::Tensor<const __nv_bfloat16>{},
                             inj_ptr, hc_q8_valid, want_mlp_q8, nullptr, 0, -1, x_q8_ready,
-                            hc_cache);
+                            hc_cache, is_prefill);
         bool next_q8 = false;
         const edit::Visit mlp_edit = edit_plan_.mlp_at(layer_idx);
         const float* const cvec_dir = mlp_edit.has_steer() ? mlp_edit.steer_vec : nullptr;
@@ -3058,8 +3091,16 @@ void Qwen4Runtime::forward_step(nn::Ctx& c, const StepGraphKey& key,
         }
     }
 
+    const bool has_fp8_hc =
+        (!weights_->layers.empty() &&
+         (weights_->layers[0].hc_attn.down.format == weights::DenseFormat::fp8 ||
+          weights_->layers[0].hc_attn.down_inject.format == weights::DenseFormat::fp8 ||
+          weights_->layers[0].hc_attn.up.format == weights::DenseFormat::fp8)) ||
+        weights_->hc_head.down.format == weights::DenseFormat::fp8 ||
+        weights_->hc_head.up.format == weights::DenseFormat::fp8;
     HcPrefillCache hc_cache =
-        (rows >= k_hc_prefill_min_tokens) ? init_hc_prefill_cache(c, rows) : HcPrefillCache{};
+        (!has_fp8_hc && rows >= k_hc_prefill_min_tokens) ? init_hc_prefill_cache(c, rows)
+                                                         : HcPrefillCache{};
     HcPrefillCache* const hc_cache_ptr = hc_cache.enabled ? &hc_cache : nullptr;
     auto hc_norm = hc_cache.enabled ? nn::Tensor<__nv_bfloat16>{}
                                     : c.alloc<__nv_bfloat16>(rows, hc_dim);
@@ -3116,7 +3157,7 @@ void Qwen4Runtime::forward_step(nn::Ctx& c, const StepGraphKey& key,
                               hc_norm_valid ? nn::Tensor<const __nv_bfloat16>(hc_norm)
                                             : nn::Tensor<const __nv_bfloat16>{},
                               nullptr, hc_q8_valid, false, head_taps, num_taps_, last_slot,
-                              dummy_q8, hc_cache_ptr);
+                              dummy_q8, hc_cache_ptr, false);
 
     const auto use_s8tc_head = [&](int top_k) noexcept -> bool {
         return models::select_head_path(
@@ -3547,7 +3588,6 @@ void Qwen4Runtime::sync_pending_draft_prompt() noexcept {
 }
 
 void Qwen4Runtime::emit_prefill_logits(nn::Ctx& c, nn::Tensor<const __nv_bfloat16> hc_state,
-                                       nn::Tensor<const __nv_bfloat16> final_h_all,
                                        std::span<PrefillSlice> slices) const {
     const int hidden = model_.hidden;
     const int hc_dim = eff_hc_count(model_) * hidden;
@@ -3565,25 +3605,16 @@ void Qwen4Runtime::emit_prefill_logits(nn::Ctx& c, nn::Tensor<const __nv_bfloat1
         const int strip = static_cast<int>(
             std::min(static_cast<std::size_t>(k_lm_head_strip_rows), logit_indices.size() - base));
         auto sc = c.scope();
-        auto gather_last = [&](const __nv_bfloat16* src, int cols) {
-            auto dst = c.alloc<__nv_bfloat16>(strip, cols);
-            for (int j = 0; j < strip; ++j) {
-                const PrefillSlotSlice& sl =
-                    slices[logit_indices[base + static_cast<std::size_t>(j)]].kv;
-                kernels_q4::select_row_bf16(src, sl.offset + sl.tokens - 1, cols,
-                                            row_ptr(dst.data, j, cols), c.stream);
-            }
-            return dst;
-        };
-        nn::Tensor<__nv_bfloat16> final_h{};
-        if (final_h_all.data != nullptr) {
-            final_h = gather_last(final_h_all.data, hidden);
-        } else {
-            auto last_hc = gather_last(hc_state.data, hc_dim);
-            bool dummy_q8 = false;
-            final_h = run_hc_mix(c, weights_->hc_head, last_hc, {}, nullptr, false, false, nullptr,
-                                 0, -1, dummy_q8);
+        auto last_hc = c.alloc<__nv_bfloat16>(strip, hc_dim);
+        for (int j = 0; j < strip; ++j) {
+            const PrefillSlotSlice& sl =
+                slices[logit_indices[base + static_cast<std::size_t>(j)]].kv;
+            kernels_q4::select_row_bf16(hc_state.data, sl.offset + sl.tokens - 1, hc_dim,
+                                        row_ptr(last_hc.data, j, hc_dim), c.stream);
         }
+        bool dummy_q8 = false;
+        auto final_h = run_hc_mix(c, weights_->hc_head, last_hc, {}, nullptr, false, false, nullptr,
+                                  0, -1, dummy_q8);
 
         if (strip == 1) {
             const std::size_t b = logit_indices[base];
@@ -3610,8 +3641,8 @@ void Qwen4Runtime::run_prefill_chunk(std::span<PrefillSlice> slices, bool packed
                                      const std::function<void()>& on_ple_consumed,
                                      const int32_t* mrope_host,
                                      std::span<const PrefillImageSpan> image_spans,
-                                     bool reuse_tap_final_h, draft::Drafter* active_drafter,
-                                     bool async_solo_draft, bool paged_solo) {
+                                     draft::Drafter* active_drafter, bool async_solo_draft,
+                                     bool paged_solo) {
     const int hidden = model_.hidden;
     const int hc_count = eff_hc_count(model_);
     const int hc_dim = hc_count * hidden;
@@ -3714,17 +3745,14 @@ void Qwen4Runtime::run_prefill_chunk(std::span<PrefillSlice> slices, bool packed
     }
 
     const int last_slot = tap_slot_[static_cast<std::size_t>(model_.num_layers - 1)];
-    nn::Tensor<__nv_bfloat16> final_h_all{};
     if (record_taps && last_slot >= 0) {
+        auto tap_sc = c.scope();
         bool dummy_q8 = false;
-        final_h_all = run_hc_mix(c, weights_->hc_head, hc_state, {}, nullptr, false, false,
-                                 taps.data, num_taps_, last_slot, dummy_q8, hc_cache_ptr);
+        (void)run_hc_mix(c, weights_->hc_head, hc_state, {}, nullptr, false, false, taps.data,
+                         num_taps_, last_slot, dummy_q8, hc_cache_ptr);
     }
 
-    emit_prefill_logits(c, hc_state,
-                        reuse_tap_final_h ? nn::Tensor<const __nv_bfloat16>(final_h_all)
-                                          : nn::Tensor<const __nv_bfloat16>{},
-                        slices);
+    emit_prefill_logits(c, hc_state, slices);
 
     if (active_drafter != nullptr) {
         auto tap_for = [&](const PrefillSlice& s) noexcept -> const uint16_t* {
@@ -4107,7 +4135,7 @@ PrefillResult Qwen4Runtime::prefill(const PrefillRequest& req, draft::Drafter* d
                               ? (mrope_pos.thw.data() +
                                  static_cast<std::size_t>(pos0 - mrope_pos.base_pos) * 3u)
                               : nullptr,
-                          img_spans, false, active_drafter,
+                          img_spans, active_drafter,
                           slot_id == 0 && done + n == total && state_->aux_stream && !has_images,
                           paged);
         if (spill_decode_chunk) {
@@ -4242,8 +4270,14 @@ std::vector<PrefillResult> Qwen4Runtime::prefill_batch(std::span<const PrefillRe
         submit_ple_prefetch_rows(chunk_ple_slot, std::move(row_ids));
     }
 
+    const std::size_t need_prefill_scratch =
+        std::max(measure_prefill_scratch_bytes(total_tokens), std::size_t{4096});
+    if (state_->prefill_scratch.capacity_bytes() < need_prefill_scratch) {
+        state_->prefill_scratch.resize(need_prefill_scratch);
+    }
+
     run_prefill_chunk(slices, true, total_tokens, use_ple_async, ple_uva, chunk_ple_slot, {},
-                      nullptr, {}, true, drafter, false, false);
+                      nullptr, {}, drafter, false, false);
 
     for (std::size_t b = 0; b < reqs.size(); ++b) results[b].last_logits_dev = slices[b].logits_out;
     return results;

@@ -1699,6 +1699,20 @@ void test_modelopt_nvfp4_radixark_qwen4_bundle() {
     SEPPIA_TEST_EQ(ple_tbl.fp8_scale(), 0.005126953125f);
 }
 
+void test_fp8_decode_a16_chunk_policy() {
+    constexpr int k_fp8_a16_max_m = 32;
+    SEPPIA_TEST_CHECK(!q4::should_chunk_fp8_decode_a16(true, true, 48, k_fp8_a16_max_m));
+    SEPPIA_TEST_CHECK(!q4::should_chunk_fp8_decode_a16(true, true, 64, k_fp8_a16_max_m));
+    SEPPIA_TEST_CHECK(!q4::should_chunk_fp8_decode_a16(false, false, 48, k_fp8_a16_max_m));
+    SEPPIA_TEST_CHECK(!q4::should_chunk_fp8_decode_a16(false, true, 1, k_fp8_a16_max_m));
+    SEPPIA_TEST_CHECK(!q4::should_chunk_fp8_decode_a16(false, true, 16, k_fp8_a16_max_m));
+    SEPPIA_TEST_CHECK(!q4::should_chunk_fp8_decode_a16(false, true, 32, k_fp8_a16_max_m));
+    SEPPIA_TEST_CHECK(q4::should_chunk_fp8_decode_a16(false, true, 33, k_fp8_a16_max_m));
+    SEPPIA_TEST_CHECK(q4::should_chunk_fp8_decode_a16(false, true, 48, k_fp8_a16_max_m));
+    SEPPIA_TEST_CHECK(q4::should_chunk_fp8_decode_a16(false, true, 64, k_fp8_a16_max_m));
+    SEPPIA_TEST_CHECK(!q4::should_chunk_fp8_decode_a16(false, true, 65, k_fp8_a16_max_m));
+}
+
 }  // namespace
 
 int main() {
@@ -1722,5 +1736,6 @@ int main() {
         test_mrope_positions_and_incremental_delta();
         test_qwen4_prefill_scratch_probe_finalize_allocate_parity();
         test_modelopt_nvfp4_radixark_qwen4_bundle();
+        test_fp8_decode_a16_chunk_policy();
     });
 }

@@ -332,6 +332,40 @@ __device__ __forceinline__ void decode_qdec_chunk32(const uint8_t* row_data, int
     }
 }
 
+__device__ __forceinline__ void decode_q3_k_scales(const uint8_t* blk, int sub, float& ds0,
+                                                   float& ds1) {
+    const int half = sub >> 2;
+    const uint32_t lo_pair = load_u16_unaligned(blk + 96 + 2 * (sub & 3));
+    const uint32_t hi_pair = load_u16_unaligned(blk + 104 + 2 * (sub & 1));
+    const int lo_sh = half * 4;
+    const int hi_sh = (sub >> 1) * 2;
+    const float d = quant_f16_to_f32(load_u16_unaligned(blk + 108));
+    ds0 = d * static_cast<float>(static_cast<int>(((lo_pair >> lo_sh) & 0x0Fu) |
+                                                  (((hi_pair >> hi_sh) & 3u) << 4)) -
+                                 32);
+    ds1 = d * static_cast<float>(static_cast<int>(((lo_pair >> (lo_sh + 8)) & 0x0Fu) |
+                                                  (((hi_pair >> (hi_sh + 8)) & 3u) << 4)) -
+                                 32);
+}
+
+__device__ __forceinline__ void decode_q3_k_quarter8(const uint8_t* blk, int sub, int v, float ds,
+                                                     uint32_t (&out_bf16x2)[4]) {
+    const int half = sub >> 2;
+    const int shift = 2 * (sub & 3);
+    const uint32_t m_bit = 1u << sub;
+    const uint8_t* hm = blk + 8 * v;
+    const uint8_t* q = blk + 32 + half * 32 + 8 * v;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const uint32_t qp = load_u16_unaligned(q + 2 * i);
+        const uint32_t hp = load_u16_unaligned(hm + 2 * i);
+        const int q0 = static_cast<int>((qp >> shift) & 3u) - ((hp & m_bit) ? 0 : 4);
+        const int q1 =
+            static_cast<int>((qp >> (shift + 8)) & 3u) - (((hp >> 8) & m_bit) ? 0 : 4);
+        out_bf16x2[i] = pack_bf16x2(ds * static_cast<float>(q0), ds * static_cast<float>(q1));
+    }
+}
+
 template <ExpertFormat k_fmt>
 __device__ __forceinline__ void decode_row_chunk32(const uint8_t* row_data, const void* scales,
                                                    const float* factors, int expert_idx,
@@ -432,36 +466,15 @@ __device__ __forceinline__ void decode_row_chunk32(const uint8_t* row_data, cons
         const int sb = chunk32 >> 3;
         const int sub = chunk32 & 7;
         const uint8_t* blk = row_data + static_cast<std::size_t>(sb) * sizeof(BlockQ3_K);
-        const int half = sub >> 2;
-        const int shift = 2 * (sub & 3);
-        const uint8_t m_bit = static_cast<uint8_t>(1u << sub);
-        const uint8_t* hm = blk;
-        const uint8_t* q = blk + 32 + half * 32;
-        {
-            const float ds = quant_f16_to_f32(load_u16_unaligned(blk + 108)) *
-                             static_cast<float>(q3_k_scale_at(blk + 96, 2 * sub + 0));
+        float ds0 = 0.0f;
+        float ds1 = 0.0f;
+        decode_q3_k_scales(blk, sub, ds0, ds1);
 #pragma unroll
-            for (int i = 0; i < 8; ++i) {
-                const int q0 =
-                    static_cast<int>((q[2 * i] >> shift) & 3u) - ((hm[2 * i] & m_bit) ? 0 : 4);
-                const int q1 = static_cast<int>((q[2 * i + 1] >> shift) & 3u) -
-                               ((hm[2 * i + 1] & m_bit) ? 0 : 4);
-                out_bf16x2[i] =
-                    pack_bf16x2(ds * static_cast<float>(q0), ds * static_cast<float>(q1));
-            }
-        }
-        {
-            const float ds = quant_f16_to_f32(load_u16_unaligned(blk + 108)) *
-                             static_cast<float>(q3_k_scale_at(blk + 96, 2 * sub + 1));
+        for (int v = 0; v < 4; ++v) {
+            uint32_t tmp[4];
+            decode_q3_k_quarter8(blk, sub, v, (v < 2) ? ds0 : ds1, tmp);
 #pragma unroll
-            for (int i = 8; i < 16; ++i) {
-                const int q0 =
-                    static_cast<int>((q[2 * i] >> shift) & 3u) - ((hm[2 * i] & m_bit) ? 0 : 4);
-                const int q1 = static_cast<int>((q[2 * i + 1] >> shift) & 3u) -
-                               ((hm[2 * i + 1] & m_bit) ? 0 : 4);
-                out_bf16x2[i] =
-                    pack_bf16x2(ds * static_cast<float>(q0), ds * static_cast<float>(q1));
-            }
+            for (int i = 0; i < 4; ++i) out_bf16x2[4 * v + i] = tmp[i];
         }
     } else if constexpr (k_fmt == ExpertFormat::q4_k || k_fmt == ExpertFormat::q5_k) {
         constexpr bool k_q5 = (k_fmt == ExpertFormat::q5_k);

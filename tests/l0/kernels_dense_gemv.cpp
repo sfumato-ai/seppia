@@ -2222,21 +2222,21 @@ bool test_mx_decode_and_block_formats(const GpuContext& ctx, Rng& rng) {
         mx_swz.rows = 2048;
         mx_swz.cols = 256;
         mx_swz.swizzled_scales = fake_s;
-        for (int m : {1, 8}) {
+        for (int m : {1, 8, 9, 12, 15, 16, 20, 24, 32}) {
             SEPPIA_TEST_CHECK(!dense::supports_block_gemm_120a(mx_swz, m, sm120_facts, sm120_paths));
             SEPPIA_TEST_CHECK(!dense::supports_mxfp8_cublaslt_shape(mx_swz, m, sm120_facts));
         }
-        for (int m : {9, 12, 15}) {
-            SEPPIA_TEST_CHECK(dense::supports_block_gemm_120a(mx_swz, m, sm120_facts, sm120_paths));
-            SEPPIA_TEST_CHECK(!dense::supports_mxfp8_cublaslt_shape(mx_swz, m, sm120_facts));
-        }
-        for (int m : {16, 20, 24, 32, 48, 64}) {
+        for (int m : {33, 48, 64}) {
             SEPPIA_TEST_CHECK(!dense::supports_block_gemm_120a(mx_swz, m, sm120_facts, sm120_paths));
             SEPPIA_TEST_CHECK(dense::supports_mxfp8_cublaslt_shape(mx_swz, m, sm120_facts));
         }
         weights::Dense mx_mid = mx_swz;
         mx_mid.rows = 9216;
         for (int m : {16, 24, 32}) {
+            SEPPIA_TEST_CHECK(!dense::supports_block_gemm_120a(mx_mid, m, sm120_facts, sm120_paths));
+            SEPPIA_TEST_CHECK(!dense::supports_mxfp8_cublaslt_shape(mx_mid, m, sm120_facts));
+        }
+        for (int m : {33, 40, 47}) {
             SEPPIA_TEST_CHECK(dense::supports_block_gemm_120a(mx_mid, m, sm120_facts, sm120_paths));
             SEPPIA_TEST_CHECK(!dense::supports_mxfp8_cublaslt_shape(mx_mid, m, sm120_facts));
         }
@@ -2246,7 +2246,12 @@ bool test_mx_decode_and_block_formats(const GpuContext& ctx, Rng& rng) {
         }
         weights::Dense mx_wide = mx_swz;
         mx_wide.rows = 12288;
-        for (int m : {16, 32, 48, 64}) {
+        for (int m : {16, 32}) {
+            SEPPIA_TEST_CHECK(
+                !dense::supports_block_gemm_120a(mx_wide, m, sm120_facts, sm120_paths));
+            SEPPIA_TEST_CHECK(!dense::supports_mxfp8_cublaslt_shape(mx_wide, m, sm120_facts));
+        }
+        for (int m : {33, 48, 64}) {
             SEPPIA_TEST_CHECK(
                 dense::supports_block_gemm_120a(mx_wide, m, sm120_facts, sm120_paths));
             SEPPIA_TEST_CHECK(!dense::supports_mxfp8_cublaslt_shape(mx_wide, m, sm120_facts));
@@ -2255,9 +2260,16 @@ bool test_mx_decode_and_block_formats(const GpuContext& ctx, Rng& rng) {
         SEPPIA_TEST_CHECK(dense::supports_mxfp8_cublaslt_shape(mx_wide, 96, sm120_facts));
         weights::Dense mx_narrow = mx_swz;
         mx_narrow.cols = 128;
-        SEPPIA_TEST_CHECK(!dense::supports_mxfp8_cublaslt_shape(mx_narrow, 16, sm120_facts));
-        SEPPIA_TEST_CHECK(dense::supports_block_gemm_120a(mx_narrow, 16, sm120_facts, sm120_paths));
-        SEPPIA_TEST_CHECK(dense::supports_block_gemm_120a(mx_narrow, 64, sm120_facts, sm120_paths));
+        for (int m : {16, 32}) {
+            SEPPIA_TEST_CHECK(!dense::supports_mxfp8_cublaslt_shape(mx_narrow, m, sm120_facts));
+            SEPPIA_TEST_CHECK(
+                !dense::supports_block_gemm_120a(mx_narrow, m, sm120_facts, sm120_paths));
+        }
+        for (int m : {33, 64}) {
+            SEPPIA_TEST_CHECK(!dense::supports_mxfp8_cublaslt_shape(mx_narrow, m, sm120_facts));
+            SEPPIA_TEST_CHECK(
+                dense::supports_block_gemm_120a(mx_narrow, m, sm120_facts, sm120_paths));
+        }
         weights::Dense nvfp4_w = dummy;
         nvfp4_w.format = F::nvfp4;
         nvfp4_w.rows = 512;

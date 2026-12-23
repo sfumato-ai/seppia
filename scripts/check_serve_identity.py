@@ -526,20 +526,55 @@ def _check_batch_equal(
         aligned_lp = aligned_lp[len("<think>") :]
         in_synthetic_think = True
 
+    def _matches_aligned_prefix(idx: int) -> bool:
+        piece = ""
+        first_checked = False
+        for j in range(idx, min(len(ref_lps), idx + 4)):
+            entry = ref_lps[j]
+            raw = entry.get("token") if isinstance(entry, dict) else None
+            if not isinstance(raw, str) or not raw:
+                return False
+            ct = _canon_lp_tok(raw)
+            if not first_checked:
+                first_checked = True
+                if not aligned_lp.startswith(ct):
+                    if ct.lstrip() and aligned_lp.startswith(ct.lstrip()):
+                        ct = ct.lstrip()
+                    else:
+                        return False
+            cand_piece = piece + ct
+            if aligned_lp.startswith(cand_piece):
+                piece = cand_piece
+                continue
+            if aligned_lp[len(piece) :].startswith("</think>"):
+                break
+            return False
+        return bool(piece)
+
     start_lp_idx = 0
     if in_synthetic_think and ref_lps:
         first_raw = ref_lps[0].get("token") if isinstance(ref_lps[0], dict) else None
-        if isinstance(first_raw, str) and not aligned_lp.startswith(_canon_lp_tok(first_raw)):
-            max_hdr = min(len(ref_lps), 8)
-            for k in range(1, max_hdr):
+        first_ok = (
+            isinstance(first_raw, str)
+            and bool(first_raw)
+            and _matches_aligned_prefix(0)
+        )
+        if not first_ok:
+            max_hdr = min(len(ref_lps), 16)
+            sep_idx = -1
+            for k in range(max_hdr):
                 cand = ref_lps[k]
                 cand_tok = cand.get("token") if isinstance(cand, dict) else None
-                if not isinstance(cand_tok, str) or not cand_tok:
-                    continue
-                ct = _canon_lp_tok(cand_tok)
-                if aligned_lp.startswith(ct) or (ct.lstrip() and aligned_lp.startswith(ct.lstrip())):
-                    start_lp_idx = k
+                if isinstance(cand_tok, str) and cand_tok.strip() == "<|message|>":
+                    sep_idx = k
                     break
+            if 0 <= sep_idx + 1 < len(ref_lps) and _matches_aligned_prefix(sep_idx + 1):
+                start_lp_idx = sep_idx + 1
+            else:
+                for k in range(1, max_hdr):
+                    if _matches_aligned_prefix(k):
+                        start_lp_idx = k
+                        break
 
     pos = 0
     for div_idx, ref_entry in enumerate(ref_lps[start_lp_idx:], start=start_lp_idx):
@@ -559,6 +594,13 @@ def _check_batch_equal(
                 or aligned_lp[:pos].endswith("</think>")
             )
             if near_think_end and not stripped:
+                continue
+            if (
+                in_synthetic_think
+                and stripped.startswith("<|")
+                and stripped.endswith("|>")
+                and not aligned_lp[pos:].startswith("<|")
+            ):
                 continue
             if aligned_lp[:pos].endswith("</think>") and aligned_lp[pos:].startswith(tok_s.lstrip()):
                 tok_s = tok_s.lstrip()

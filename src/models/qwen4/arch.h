@@ -263,6 +263,13 @@ constexpr bool should_use_prefill_moe(bool is_prefill, int tokens, int decode_li
     return tokens > decode_limit;
 }
 
+inline constexpr int k_max_step_rows = 64;
+
+constexpr bool should_chunk_fp8_decode_a16(bool is_prefill, bool is_fp8, int rows,
+                                           int fp8_a16_max_m) noexcept {
+    return !is_prefill && is_fp8 && rows > fp8_a16_max_m && rows <= k_max_step_rows;
+}
+
 struct MropeImageSpan {
     int token_pos = 0;
     int grid_h = 0;

@@ -58,7 +58,6 @@ inline constexpr int k_kv_grow_step_tokens = 8192;
 inline constexpr int k_max_checkpoint_slots = 32;
 inline constexpr int k_max_total_slots = k_max_active_slots + k_max_checkpoint_slots;
 inline constexpr int k_lm_head_strip_rows = 8;
-inline constexpr int k_max_step_rows = 64;
 inline constexpr int k_evict_tree_m = draft::DraftPolicy::k_evict_tree_rows;
 inline constexpr int k_graph_top_k = kernels::head::pruned::k_max_top_k;
 inline constexpr int k_step_graph_cache_cap = 160;
@@ -815,16 +814,17 @@ class Qwen4Runtime final : public ModelRuntime {
   private:
     friend class MtpDrafter;
 
-    nn::Linear make_linear(const weights::Dense& w) const noexcept;
+    nn::Linear make_linear(const weights::Dense& w, int chunk_rows = 0) const noexcept;
     nn::LmHead make_lm_head() const noexcept;
     int prefill_chunk_cap() const noexcept;
     void run_linear_bf16_prepared(nn::Ctx& c, const weights::Dense& w,
                                   nn::Tensor<const __nv_bfloat16> x,
                                   nn::Tensor<__nv_bfloat16> out, bool q8_ready,
-                                  const nn::QuantAct* prefill_act = nullptr, int q8_slot = 0) const;
+                                  const nn::QuantAct* prefill_act = nullptr, int q8_slot = 0,
+                                  bool is_prefill = true) const;
     nn::Tensor<__nv_bfloat16> run_linear_bf16_prepared(
         nn::Ctx& c, const weights::Dense& w, nn::Tensor<const __nv_bfloat16> x, bool q8_ready,
-        const nn::QuantAct* prefill_act = nullptr, int q8_slot = 0) const;
+        const nn::QuantAct* prefill_act = nullptr, int q8_slot = 0, bool is_prefill = true) const;
     const float* next_layer_norm_w(int layer_idx, int end_layer, bool fuse_head_norm,
                                    int tokens = 0) const noexcept;
     bool next_layer_wants_hc_q8(int layer_idx, int end_layer, bool fuse_head_norm,
@@ -865,17 +865,16 @@ class Qwen4Runtime final : public ModelRuntime {
                                     int32_t* dev_tokens_dst, bool upload_ple_prev,
                                     cudaStream_t stream);
     void emit_prefill_logits(nn::Ctx& c, nn::Tensor<const __nv_bfloat16> hc_state,
-                             nn::Tensor<const __nv_bfloat16> final_h_all,
                              std::span<PrefillSlice> slices) const;
     void run_prefill_chunk(std::span<PrefillSlice> slices, bool packed_slices, int total_tokens,
                            bool use_ple_async, bool ple_uva, int chunk_ple_slot,
                            const std::function<void()>& on_ple_consumed, const int32_t* mrope_host,
-                           std::span<const PrefillImageSpan> image_spans, bool reuse_tap_final_h,
+                           std::span<const PrefillImageSpan> image_spans,
                            draft::Drafter* active_drafter, bool async_solo_draft, bool paged_solo);
     void emit_attn_out(nn::Ctx& c, const weights::Dense& w, nn::Tensor<const __nv_bfloat16> in,
                        nn::Tensor<__nv_bfloat16> out, bool in_q8_ready,
                        const kernels_q4::HcWriteSpec* hc_write,
-                       const nn::QuantAct* prefill_act = nullptr) const;
+                       const nn::QuantAct* prefill_act = nullptr, bool is_prefill = true) const;
     void shift_slot_ple_prev(int slot_id, std::span<const int32_t> tokens) noexcept;
     void stage_embed_if_host(std::span<const int32_t> tokens);
     void wait_step_in_consumed() noexcept;
@@ -892,8 +891,8 @@ class Qwen4Runtime final : public ModelRuntime {
                                          nn::Tensor<const __nv_bfloat16> pre_normed,
                                          float* inject_out, bool xn_q8_ready, bool emit_x_q8,
                                          uint16_t* taps, int num_taps, int tap_slot,
-                                         bool& x_q8_ready,
-                                         HcPrefillCache* hc_cache = nullptr) const;
+                                         bool& x_q8_ready, HcPrefillCache* hc_cache = nullptr,
+                                         bool is_prefill = true) const;
 
     struct DeferredStash {
         bool use_banks = false;
@@ -905,7 +904,7 @@ class Qwen4Runtime final : public ModelRuntime {
     void run_ple_layer(nn::Ctx& c, const LayerWeights& lw, nn::Tensor<__nv_bfloat16> hc_state,
                        int tokens, const DeferredStash* deferred, const int32_t* ple_tokens_dev,
                        int slot_id = 0, std::span<const PrefillSlotSlice> prefill_slices = {},
-                       const BatchStepSlots* batch_slots = nullptr) const;
+                       const BatchStepSlots* batch_slots = nullptr, bool is_prefill = true) const;
     nn::Tensor<__nv_bfloat16> run_gdn_layer(
         nn::Ctx& c, const LayerWeights& lw, int gdn_idx, nn::Tensor<const __nv_bfloat16> x,
         bool x_q8_ready, bool is_prefill, const DeferredStash* deferred, int slot_id = 0,

@@ -1184,6 +1184,64 @@ def test_recipient_header_think_logprob_alignment() -> None:
     assert ok and not failures and info is not None, (ok, failures, info)
     assert abs(info["gap_nats"] - 0.01) < 1e-4, info
 
+    # Muse-Glimmer style recipient_header with content="" (all tokens inside <think>...</think>),
+    # including a header token ("to") that would falsely prefix-match body ("to define ...").
+    mg_lp = {
+        "text": "<think>to define convention: fib(0)=</think>",
+        "logprobs": [
+            _row("", -0.001, [("", -0.001)]),
+            _row(" ", -0.001, [(" ", -0.001)]),
+            _row("to", -0.001, [("to", -0.001)]),
+            _row("=", -0.001, [("=", -0.001)]),
+            _row("self", -0.001, [("self", -0.001)]),
+            _row(" constrain", -0.001, [(" constrain", -0.001)]),
+            _row("=", -0.001, [("=", -0.001)]),
+            _row("none", -0.001, [("none", -0.001)]),
+            _row("<|message|>", -0.001, [("<|message|>", -0.001)]),
+            _row("to", -0.01, [("to", -0.01)]),
+            _row(" define", -0.01, [(" define", -0.01)]),
+            _row(" convention", -0.52, [(" convention", -0.52), (" what", -0.56)]),
+            _row(": fib(0)=", -0.01, [(": fib(0)=", -0.01)]),
+        ],
+    }
+    failures_mg: list[str] = []
+    ok_mg, info_mg = csi._check_batch_equal(
+        "repeat[code]",
+        {"text": "<think>to define convention: fib(0)=</think>", "finish_reason": "length"},
+        {"text": "<think>to define what is n-th?</think>", "finish_reason": "length"},
+        strict_batch_exact=False,
+        max_logprob_gap=0.15,
+        fetch_solo_logprobs=lambda: mg_lp,
+        failures=failures_mg,
+    )
+    assert ok_mg and not failures_mg and info_mg is not None, (ok_mg, failures_mg, info_mg)
+    assert abs(info_mg["gap_nats"] - 0.04) < 1e-4, info_mg
+
+    # Real divergence (> max_logprob_gap) under the same recipient_header must still fail with logprob gap (not text mismatch).
+    mg_lp_wide = {
+        "text": mg_lp["text"],
+        "logprobs": [
+            (
+                _row(" convention", -0.52, [(" convention", -0.52), (" what", -0.95)])
+                if r["token"] == " convention"
+                else r
+            )
+            for r in mg_lp["logprobs"]
+        ],
+    }
+    failures_wide: list[str] = []
+    ok_wide, info_wide = csi._check_batch_equal(
+        "repeat[code]",
+        {"text": "<think>to define convention: fib(0)=</think>", "finish_reason": "length"},
+        {"text": "<think>to define what is n-th?</think>", "finish_reason": "length"},
+        strict_batch_exact=False,
+        max_logprob_gap=0.15,
+        fetch_solo_logprobs=lambda: mg_lp_wide,
+        failures=failures_wide,
+    )
+    assert not ok_wide and info_wide is None and failures_wide, (ok_wide, info_wide, failures_wide)
+    assert "logprob gap 0.4300 nats" in failures_wide[0], failures_wide
+
 
 def main() -> int:
     test_clean_pass_and_save_compare_ref()
