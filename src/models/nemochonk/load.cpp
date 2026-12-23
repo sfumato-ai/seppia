@@ -1544,7 +1544,6 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
     const MoeSpillSlotPlan spill_plan =
         resolve_moe_spill_slots(cfg.memory_plan, arch.schedule, m.experts, m.top_k);
     const bool spill_experts = spill_plan.is_spilled;
-    bool have_cache_layer = false;
 
     bool use_hybrid_spill =
         spill_experts && cfg.memory_plan.resolved_spill_mode == SpillMode::hybrid;
@@ -1801,63 +1800,14 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
             const int layer_floor_slots = std::min(
                 clamped_slots,
                 fetch_scratch_slots > 0 ? 0 : std::max(spill_plan.floor_slots, min_live_floor));
-            const std::size_t total_slots =
-                static_cast<std::size_t>(fetch_scratch_slots + clamped_slots);
-            auto make_plane = [&](std::size_t stride) -> std::byte* {
-                model::MoeCachePlane mp{};
-                mp.stride_bytes = stride;
-                mp.fetch_scratch_slots = fetch_scratch_slots;
-                mp.max_slots = clamped_slots;
-                mp.heap = cuda::vmm_supported() ? cuda::Heap{} : cuda::Heap::make_fallback();
-                const std::size_t bytes = total_slots * stride;
-                std::byte* dst = nullptr;
-                if (!mp.heap.is_fallback()) {
-                    const std::size_t floor_bytes =
-                        static_cast<std::size_t>(fetch_scratch_slots + layer_floor_slots) * stride;
-                    mp.chunk_bytes = cuda::grow_vmm_plane(mp.heap, bytes, floor_bytes, cfg.kv_grow);
-                    dst = static_cast<std::byte*>(mp.heap.base());
-                } else {
-                    mp.chunk_bytes = std::size_t{2} << 20;
-                    dst = static_cast<std::byte*>(mp.heap.alloc(bytes, model::k_align_bytes));
-                }
-                w->moe_cache.planes.push_back(std::move(mp));
-                return dst;
-            };
-            std::byte* d_w1 = make_plane(w1_stride);
-            std::byte* d_w2 = make_plane(w2_stride);
-            std::byte* d_w1_sc = w1_sc_stride > 0 ? make_plane(w1_sc_stride) : nullptr;
-            std::byte* d_w2_sc = w2_sc_stride > 0 ? make_plane(w2_sc_stride) : nullptr;
-            const std::size_t tbytes =
-                kernels::moe::cache::bytes(m.experts, clamped_slots, fetch_scratch_slots);
-            void* tmem = w->heap.alloc(tbytes, model::k_align_bytes);
-            lw.moe.cache =
-                kernels::moe::cache::bind(tmem, m.experts, clamped_slots, fetch_scratch_slots);
-            lw.moe.cache.plane_count = 0;
-            lw.moe.cache.planes[static_cast<std::size_t>(lw.moe.cache.plane_count++)] =
-                kernels::moe::cache::Plane{dev_w1, d_w1, w1_stride};
-            lw.moe.cache.planes[static_cast<std::size_t>(lw.moe.cache.plane_count++)] =
-                kernels::moe::cache::Plane{dev_w2, d_w2, w2_stride};
-            if (d_w1_sc != nullptr) {
-                lw.moe.cache.planes[static_cast<std::size_t>(lw.moe.cache.plane_count++)] =
-                    kernels::moe::cache::Plane{dev_w1_sc, d_w1_sc, w1_sc_stride};
-            }
-            if (d_w2_sc != nullptr) {
-                lw.moe.cache.planes[static_cast<std::size_t>(lw.moe.cache.plane_count++)] =
-                    kernels::moe::cache::Plane{dev_w2_sc, d_w2_sc, w2_sc_stride};
-            }
-            kernels::moe::cache::seed(lw.moe.cache, static_cast<cudaStream_t>(stream));
-            w->moe_cache.tables.push_back(&lw.moe.cache);
-            exp.w13 = d_w1;
-            exp.w2 = d_w2;
-            if (d_w1_sc != nullptr) exp.w13_scale = d_w1_sc;
-            if (d_w2_sc != nullptr) exp.w2_scale = d_w2_sc;
-            w->moe_cache.max_slots =
-                have_cache_layer ? std::min(w->moe_cache.max_slots, clamped_slots) : clamped_slots;
-            have_cache_layer = true;
-            w->moe_cache.live_slots = w->moe_cache.max_slots;
-            w->moe_cache.floor_slots = std::min(
-                w->moe_cache.max_slots,
-                fetch_scratch_slots > 0 ? 0 : std::max(spill_plan.floor_slots, min_live_floor));
+            exp.w13 = dev_w1;
+            exp.w2 = dev_w2;
+            exp.w13_scale = dev_w1_sc;
+            exp.w2_scale = dev_w2_sc;
+            const auto backed = w->moe_cache.add_layer(
+                lw.block_idx, m.experts, clamped_slots, fetch_scratch_slots, layer_floor_slots,
+                cfg.kv_grow, exp, lw.moe.cache, w->moe_pinned, w->heap, stream);
+            SEPPIA_CHECK(backed > 0, "missing expert cache source");
         };
 
     uint64_t h = k_fnv_offset;

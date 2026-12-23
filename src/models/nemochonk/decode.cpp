@@ -84,7 +84,7 @@ bool can_use_cached_decode(const LatentMoeWeights& moe_w, int rows,
                            const kernels::moe::Shape& mshape) noexcept {
     if (!moe_w.cache.active()) return false;
     return rows <= kernels::moe::decode_chunk_limit(moe_w.experts, mshape) &&
-           rows * mshape.top_k <= moe_w.cache.live_slots + moe_w.cache.fetch_scratch_slots;
+           rows * mshape.top_k <= moe_w.cache.min_occupied_slots + moe_w.cache.fetch_scratch_slots;
 }
 
 bool is_side_stream_safe_dense(const weights::Dense& w) noexcept {
