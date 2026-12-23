@@ -124,6 +124,44 @@ void test_overlap() {
     SEPPIA_TEST_EQ(ledger.snapshot().limits[0].account.pending_bytes, 0u);
 }
 
+void test_scoped_refresh() {
+    constexpr Resource k_pin{ResourceKind::pin};
+    Ledger ledger({{k_gpu, Account{.free_bytes = 40, .floor_bytes = 2, .cap_bytes = 31}},
+                   {k_ram, Account{.free_bytes = 60, .floor_bytes = 3, .cap_bytes = 42}},
+                   {k_pin, Account{.free_bytes = 16, .cap_bytes = 16}}});
+    SEPPIA_TEST_CHECK(!ledger.inspect(k_process));
+    auto active = ledger.reserve(std::array{Amount{k_gpu, 12}, Amount{k_ram, 11}});
+    active.back([] {});
+    auto pending = ledger.reserve(std::array{Amount{k_ram, 5}});
+    {
+        const Ledger::Budget budget(ledger, {{k_gpu, 4, 28}, {k_ram, 7, 36}, {k_pin, 0, 4}});
+        int samples = 0;
+        const auto probe = [&](const Limit& limit) {
+            ++samples;
+            if (limit.resource == k_pin) return Reading{8, 0, 8};
+            SEPPIA_TEST_EQ(limit.resource, k_ram);
+            return Reading{49, limit.account.floor_bytes};
+        };
+        ledger.refresh(probe, false, std::array{k_ram, k_pin});
+        SEPPIA_TEST_EQ(samples, 2);
+        SEPPIA_TEST_EQ(ledger.inspect(k_gpu)->account.charged_bytes, 12u);
+        SEPPIA_TEST_EQ(ledger.inspect(k_ram)->account.charged_bytes, 0u);
+        SEPPIA_TEST_EQ(ledger.inspect(k_ram)->account.pending_owned_bytes, 5u);
+        SEPPIA_TEST_EQ(ledger.inspect(k_ram)->account.floor_bytes, 7u);
+        SEPPIA_TEST_EQ(ledger.inspect(k_pin)->account.cap_bytes.value(), 4u);
+        SEPPIA_TEST_THROWS(ledger.refresh(probe, false, std::array{k_process}), std::invalid_argument);
+    }
+    SEPPIA_TEST_EQ(ledger.inspect(k_gpu)->account.floor_bytes, 2u);
+    SEPPIA_TEST_EQ(ledger.inspect(k_gpu)->account.cap_bytes.value(), 31u);
+    SEPPIA_TEST_EQ(ledger.inspect(k_ram)->account.floor_bytes, 3u);
+    SEPPIA_TEST_EQ(ledger.inspect(k_ram)->account.cap_bytes.value(), 42u);
+    SEPPIA_TEST_EQ(ledger.inspect(k_pin)->account.cap_bytes.value(), 8u);
+    pending.back([] {});
+    pending.release([] {});
+    active.release([] {});
+    ledger.verify();
+}
+
 void test_grant_lifetime() {
     const std::vector<Limit> limits{{k_gpu, Account{.free_bytes = 16}}};
     const std::array demand{Amount{k_gpu, 8}};
@@ -258,6 +296,7 @@ int main() {
         test_scopes();
         test_initial_balances();
         test_overlap();
+        test_scoped_refresh();
         test_grant_lifetime();
         test_transactions();
         test_opaque_charge_attribution();

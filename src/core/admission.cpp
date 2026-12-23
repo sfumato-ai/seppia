@@ -164,6 +164,14 @@ Ledger::Budget::~Budget() noexcept {
     ledger_->update_ceilings();
 }
 
+std::optional<Limit> Ledger::inspect(Resource resource) const noexcept {
+    std::lock_guard lock(shared_->stats_);
+    const auto& limits = shared_->state_.limits;
+    const auto found = std::ranges::find(limits, resource, &Limit::resource);
+    if (found == limits.end()) return {};
+    return *found;
+}
+
 Balance Ledger::snapshot() const {
     std::lock_guard lock(shared_->stats_);
     return shared_->state_;
@@ -190,15 +198,28 @@ void Ledger::verify() const {
     for (const auto& limit : shared_->state_.limits) require(limit, 0);
 }
 
-void Ledger::sample(const Probe& observe, bool invalidate_pending) {
+void Ledger::sample(const Probe& observe, bool invalidate_pending,
+                    std::span<const Resource> resources) {
     auto next = snapshot();
-    for (auto& limit : next.limits) {
+    for (const auto resource : resources) {
+        if (std::ranges::find(next.limits, resource, &Limit::resource) == next.limits.end()) {
+            throw std::invalid_argument("unknown memory observation resource");
+        }
+    }
+    for (std::size_t i = 0; i < next.limits.size(); ++i) {
+        auto& limit = next.limits[i];
+        auto& account = limit.account;
+        account.floor_bytes = shared_->defaults_[i].floor_bytes;
+        account.cap_bytes = shared_->defaults_[i].cap_bytes;
+        if (!resources.empty() && std::ranges::find(resources, limit.resource) == resources.end()) {
+            continue;
+        }
         const auto reading = observe(limit);
         limit.is_resolved = reading.has_value();
         if (!reading) continue;
-        auto& account = limit.account;
         account.free_bytes = reading->free_bytes;
         account.floor_bytes = reading->floor_bytes;
+        if (reading->cap_bytes) account.cap_bytes = reading->cap_bytes;
         account.charged_bytes = 0;
         account.returned_bytes = 0;
     }
@@ -207,14 +228,17 @@ void Ledger::sample(const Probe& observe, bool invalidate_pending) {
     shared_->state_.limits.swap(next.limits);
     for (std::size_t i = 0; i < shared_->state_.limits.size(); ++i) {
         const auto& current = shared_->state_.limits[i];
-        if (current.is_resolved) shared_->defaults_[i].floor_bytes = current.account.floor_bytes;
+        if (!current.is_resolved) continue;
+        shared_->defaults_[i].floor_bytes = current.account.floor_bytes;
+        shared_->defaults_[i].cap_bytes = current.account.cap_bytes;
     }
     shared_->update_ceilings();
 }
 
-void Ledger::refresh(const Probe& observe, bool invalidate_pending) {
+void Ledger::refresh(const Probe& observe, bool invalidate_pending,
+                     std::span<const Resource> resources) {
     std::lock_guard change(shared_->transitions_);
-    sample(observe, invalidate_pending);
+    sample(observe, invalidate_pending, resources);
 }
 
 void Ledger::opaque(const Action& fence, const Probe& observe, const Action& operation) {

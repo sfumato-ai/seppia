@@ -33,6 +33,7 @@ struct Amount {
 struct Reading {
     std::size_t free_bytes;
     std::size_t floor_bytes;
+    std::optional<std::size_t> cap_bytes{};
 };
 
 struct Balance {
@@ -97,15 +98,18 @@ class Ledger {
     Ledger& operator=(const Ledger&) = delete;
 
     [[nodiscard]] Grant reserve(std::span<const Amount> requests);
+    std::optional<Limit> inspect(Resource resource) const noexcept;
     Balance snapshot() const;
-    void refresh(const Probe& observe, bool invalidate_pending = false);
+    void refresh(const Probe& observe, bool invalidate_pending = false,
+                 std::span<const Resource> resources = {});
     void opaque(const Action& fence, const Probe& observe, const Action& operation);
     void verify() const;
     void fail_cleanup(const char* operation) noexcept;
 
   private:
     void include(Resource resource);
-    void sample(const Probe& observe, bool invalidate_pending = false);
+    void sample(const Probe& observe, bool invalidate_pending = false,
+                std::span<const Resource> resources = {});
     std::shared_ptr<State> shared_;
 };
 
