@@ -13,6 +13,24 @@ bool valid(Resource resource) noexcept {
     return resource.id >= 0 && resource.kind <= ResourceKind::graph_keys;
 }
 
+bool covers_sources(const Snapshot& snapshot, const Limit& scope, std::size_t direct_return) {
+    auto owned = scope.account.owned_bytes;
+    auto pending = scope.account.pending_bytes;
+    auto reserved = scope.account.pending_owned_bytes;
+    if (direct_return > owned) return false;
+    owned -= direct_return;
+    for (const auto& source : snapshot.limits) {
+        if (source.resource == scope.resource || !admission::applies(source, scope.resource)) continue;
+        const auto& device = source.account;
+        if (device.owned_bytes > owned || device.pending_bytes > pending ||
+            device.pending_owned_bytes > reserved) return false;
+        owned -= device.owned_bytes;
+        pending -= device.pending_bytes;
+        reserved -= device.pending_owned_bytes;
+    }
+    return true;
+}
+
 bool project(Limit& limit, const PhaseCost& cost, std::size_t protected_bytes, Fit& fit) {
     fit.resource = limit.resource;
     if (!limit.is_resolved) {
@@ -52,6 +70,7 @@ Fit plan_memory(const Snapshot& snapshot, std::span<const PhaseCost> costs) {
     for (auto it = next.limits.begin(); it != next.limits.end(); ++it) {
         fit.resource = it->resource;
         if (!valid(it->resource) || find(it->resource) != it) return fit;
+        if (it->is_resolved && !covers_sources(next, *it, 0)) return fit;
         if (it->is_unified_memory && it->resource.kind != ResourceKind::device) return fit;
     }
     try {
@@ -67,6 +86,7 @@ Fit plan_memory(const Snapshot& snapshot, std::span<const PhaseCost> costs) {
                 if (source != next.limits.end()) fit.resource = {ResourceKind::ram};
                 return fit;
             }
+            if (cost.return_bytes && !covers_sources(next, *source, cost.return_bytes)) return fit;
             for (std::size_t i = 0; i < next.limits.size(); ++i) {
                 auto& limit = next.limits[i];
                 if (!admission::applies(*source, limit.resource)) continue;

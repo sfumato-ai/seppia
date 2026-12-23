@@ -1,6 +1,7 @@
 #include "seppia/memory_plan.h"
 #include "test_support.h"
 
+#include <algorithm>
 #include <array>
 #include <limits>
 #include <type_traits>
@@ -90,6 +91,7 @@ void test_scope() {
     costs[0].acquire_bytes = 16;
     SEPPIA_TEST_CHECK(plan_memory(snapshot, costs));
     snapshot.limits[0].account.pending_owned_bytes = 1;
+    snapshot.limits[1].account.pending_owned_bytes = 1;
     SEPPIA_TEST_EQ(plan_memory(snapshot, costs).shortfall_bytes, 1u);
     snapshot.limits[0].account.cap_bytes = 0;
     SEPPIA_TEST_EQ(plan_memory(snapshot, costs).shortfall_bytes, 65u);
@@ -131,6 +133,51 @@ void test_uma() {
     result = plan_memory(snapshot, std::span(costs).last(1));
     SEPPIA_TEST_EQ(result.status, FitStatus::unresolved);
     SEPPIA_TEST_EQ(result.resource, k_ram);
+}
+
+void test_shared_returns() {
+    constexpr Resource k_other{ResourceKind::device, 4};
+    constexpr Resource k_process{ResourceKind::process, 3};
+    for (const Resource scope : {k_ram, Resource{ResourceKind::commit},
+                                 Resource{ResourceKind::cgroup}, k_process}) {
+        Snapshot snapshot{{{k_device, Account{.free_bytes = 64}, true, true},
+                           {k_other, Account{.free_bytes = 64}, true, true},
+                           {k_ram, Account{.free_bytes = 64}}}};
+        if (scope != k_ram) snapshot.limits.push_back({scope, Account{.free_bytes = 64}});
+        auto& aggregate = snapshot.limits.back().account;
+        aggregate.cap_bytes = 16;
+        std::array costs{PhaseCost{Phase::prepare, 1, k_device, 16},
+                         PhaseCost{Phase::release, 2, scope, 0, 16},
+                         PhaseCost{Phase::prepare, 3, k_device, 16}};
+        const auto unbacked = plan_memory(snapshot, costs);
+        SEPPIA_TEST_EQ(unbacked.status, FitStatus::invalid);
+        SEPPIA_TEST_EQ(unbacked.step, 2u);
+        costs[1].resource = k_device;
+        SEPPIA_TEST_CHECK(plan_memory(snapshot, costs));
+        costs[1].resource = k_other;
+        SEPPIA_TEST_EQ(plan_memory(snapshot, costs).status, FitStatus::invalid);
+        for (const bool reverse : {true, false}) {
+            if (reverse) std::reverse(snapshot.limits.begin(), snapshot.limits.end());
+            const std::array mixed{PhaseCost{Phase::load, 1, scope, 4},
+                                   PhaseCost{Phase::prepare, 2, k_device, 8},
+                                   PhaseCost{Phase::prepare, 3, k_other, 4}};
+            auto prepared = plan_memory(snapshot, mixed);
+            SEPPIA_TEST_CHECK(prepared);
+            std::array returns{PhaseCost{Phase::release, 4, scope, 5, 5},
+                               PhaseCost{Phase::release, 5, k_other, 0, 4},
+                               PhaseCost{Phase::release, 6, k_device, 0, 8}};
+            SEPPIA_TEST_EQ(plan_memory(prepared.projection, returns).status, FitStatus::invalid);
+            returns[0] = {Phase::release, 4, scope, 0, 4};
+            if (reverse) std::swap(returns[1], returns[2]);
+            const auto released = plan_memory(prepared.projection, returns);
+            SEPPIA_TEST_CHECK(released);
+            for (const auto& limit : released.projection.limits) {
+                SEPPIA_TEST_EQ(limit.account.owned_bytes, 0u);
+            }
+        }
+        std::ranges::find(snapshot.limits, k_device, &Limit::resource)->account.owned_bytes = 100;
+        SEPPIA_TEST_EQ(plan_memory(snapshot, {}).status, FitStatus::invalid);
+    }
 }
 
 void test_capacity() {
@@ -203,6 +250,7 @@ int main() {
         test_ownership();
         test_scope();
         test_uma();
+        test_shared_returns();
         test_capacity();
         test_invalid();
     });
