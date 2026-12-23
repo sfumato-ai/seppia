@@ -29,8 +29,10 @@ namespace seppia::engine {
 
 using ClockFn = std::function<std::chrono::steady_clock::time_point()>;
 
+enum class WorkerRole { parking, serving };
+
 struct LoopHostOps {
-    std::function<void()> on_worker_start;
+    std::function<void(WorkerRole)> on_worker_start;
     std::function<void()> on_worker_stop;
     std::function<void()> drain_stream;
     std::function<void()> fence_park_reads;
@@ -111,6 +113,9 @@ class Loop {
         return !fatal_device_error_.load(std::memory_order_acquire);
     }
 
+    int waiting_requests() const noexcept {
+        return waiting_count_.load(std::memory_order_acquire);
+    }
     LoopStats stats() const;
     const KvPool& kv_pool() const noexcept { return kv_pool_; }
 

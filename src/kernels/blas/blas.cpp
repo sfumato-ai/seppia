@@ -822,9 +822,7 @@ void prewarm(int device_id, Stream stream) {
         throw std::invalid_argument("blas::prewarm: device_id " + std::to_string(device_id) +
                                     " out of range [0, " + std::to_string(count) + ")");
     }
-    static std::mutex prewarm_mu;
-    static std::unordered_set<int> prewarmed;
-    std::lock_guard lock(prewarm_mu);
+    thread_local std::unordered_set<int> prewarmed;
     if (prewarmed.contains(device_id)) return;
 
     cuda::DeviceGuard guard(device_id);

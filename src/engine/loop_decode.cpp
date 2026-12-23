@@ -308,7 +308,7 @@ bool Loop::step_solo_spec(ActiveReq& active_req) {
                 last_sealed_pages = full_pages;
             }
         }
-        if (waiting_count_.load(std::memory_order_acquire) > 0) {
+        if (waiting_requests() > 0) {
             handoff_to_batch = true;
             return false;
         }

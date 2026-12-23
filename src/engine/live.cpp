@@ -77,7 +77,6 @@ models::RuntimeConfig make_runtime_config(const MemoryPlanResult& selection,
 }
 
 PlanHardware probe_live_hardware(const Options& opt) {
-    kernels::blas::prewarm(opt.device_index);
     PlanHardware hw{};
     hw.devices.reserve(1 + opt.peer_gpu_ids.size());
     hw.devices.push_back(gpu::snapshot_device(opt.device_index, opt.device_index, true));
@@ -276,72 +275,6 @@ class LiveEngine final : public Engine {
         }
 
         const models::BatchSpec bspec = runtime_->batch_spec();
-        if (cfg.use_cuda_graphs) {
-            const int max_verify_rows =
-                models::floor_verify_bucket_rows(plan_res.pool.max_spec_verify_rows);
-            if (drafter_ != nullptr && plan_res.fitted_neural_slots > 0 && max_verify_rows > 1) {
-                for (int count : {4, 3, 2, 1, 8}) {
-                    if (count > plan_res.fitted_neural_slots) continue;
-                    const int eff_cap = draft::effective_verify_row_cap(
-                        count, max_verify_rows, bspec.has_offloaded_experts);
-                    const int neural_cap = (count >= 5) ? std::min(eff_cap, 32) : eff_cap;
-                    if (neural_cap <= count) continue;
-                    const std::array<int, 1> one_slot{count};
-                    drafter_->warm_slots(one_slot, neural_cap, runtime_->stream(), vram_floor);
-                }
-            }
-            std::vector<int> warm_slot_buckets;
-            for (int bucket : {4, 2, 1, 8}) {
-                if (bucket <= plan_res.pool.max_slots) warm_slot_buckets.push_back(bucket);
-            }
-            const int warm_verify_cap = draft::effective_verify_row_cap(
-                std::min(4, std::max(1, plan_res.pool.max_slots)), max_verify_rows,
-                bspec.has_offloaded_experts);
-            std::vector<int> warm_verify_buckets;
-            for (int rows : {20, 32, 24, 16, 12, 8, 6, 4, 2, 48, 64}) {
-                if (rows <= warm_verify_cap) warm_verify_buckets.push_back(rows);
-            }
-            if (!warm_slot_buckets.empty()) {
-                runtime_->warm_batch_graphs(warm_slot_buckets, warm_verify_buckets, vram_floor);
-            }
-        }
-        {
-            const int page_tokens = std::max(1, bspec.page_tokens);
-            const int max_warm_tokens =
-                bspec.mapped_kv_pages > 0
-                    ? std::min(runtime_->max_ctx_tokens(), bspec.mapped_kv_pages * page_tokens)
-                    : runtime_->max_ctx_tokens();
-            const int warm_tokens = std::min(32, max_warm_tokens);
-            if (warm_tokens > 0) {
-                std::vector<int32_t> warm_pages;
-                if (bspec.mapped_kv_pages > 0) {
-                    const int warm_page_count = math::ceil_div(warm_tokens, page_tokens);
-                    warm_pages.resize(static_cast<std::size_t>(warm_page_count));
-                    for (int p = 0; p < warm_page_count; ++p) {
-                        warm_pages[static_cast<std::size_t>(p)] = p;
-                    }
-                    runtime_->set_slot_pages(0, warm_pages);
-                }
-                const std::vector<int32_t> warm_toks(static_cast<std::size_t>(warm_tokens), 0);
-                {
-                    perf::RequestScope warm_scope(nullptr, false);
-                    (void)runtime_->prefill(
-                        models::PrefillRequest{
-                            .tokens = warm_toks,
-                            .start_pos = 0,
-                            .record_taps = false,
-                            .slot_id = 0,
-                            .page_ids = warm_pages,
-                            .total_seq_tokens = warm_tokens,
-                            .wants_logits = true,
-                        },
-                        nullptr);
-                }
-                runtime_->reset_slot(0);
-                if (bspec.mapped_kv_pages > 0) runtime_->set_slot_pages(0, {});
-                cuda::sync_setup(runtime_->stream());
-            }
-        }
         const weights::Policy& resolved_policy = runtime_->resolved_policy();
         gpu::Precision precision = resolved.profile.precision;
         if (!resolved_policy.w13_expert.empty()) precision.w13_expert = resolved_policy.w13_expert[0];
@@ -390,9 +323,13 @@ class LiveEngine final : public Engine {
         loop_cfg.cache_isolation = resolved.options.cache_isolation;
 
         engine::LoopHostOps host_ops{};
-        host_ops.on_worker_start = [this, dev = device_index_] {
-            CUDA_CHECK(cudaSetDevice(dev));
-            worker_perf_scope_ = std::make_unique<perf::RequestScope>(&engine_perf_, true);
+        host_ops.on_worker_start = [this, plan_res, vram_floor, use_graphs = cfg.use_cuda_graphs](
+                                       engine::WorkerRole role) {
+            CUDA_CHECK(cudaSetDevice(device_index_));
+            if (role == engine::WorkerRole::parking) return;
+            auto scope = std::make_unique<perf::RequestScope>(&engine_perf_, true);
+            prepare_worker(plan_res, vram_floor, use_graphs);
+            worker_perf_scope_ = std::move(scope);
         };
         host_ops.on_worker_stop = [this] { worker_perf_scope_.reset(); };
         host_ops.drain_stream = [this] {
@@ -932,6 +869,78 @@ class LiveEngine final : public Engine {
     }
 
   private:
+    void prepare_worker(const plan::PoolPlanResult& plan_res, std::size_t vram_floor,
+                        bool use_graphs) {
+        kernels::blas::prewarm(device_index_, runtime_->stream());
+        const models::BatchSpec bspec = runtime_->batch_spec();
+        if (use_graphs) {
+            const int max_verify_rows =
+                models::floor_verify_bucket_rows(plan_res.pool.max_spec_verify_rows);
+            if (drafter_ != nullptr && plan_res.fitted_neural_slots > 0 && max_verify_rows > 1) {
+                for (int count : {4, 3, 2, 1, 8}) {
+                    if (count > plan_res.fitted_neural_slots) continue;
+                    const int eff_cap = draft::effective_verify_row_cap(
+                        count, max_verify_rows, bspec.has_offloaded_experts);
+                    const int neural_cap = (count >= 5) ? std::min(eff_cap, 32) : eff_cap;
+                    if (neural_cap <= count) continue;
+                    const std::array<int, 1> one_slot{count};
+                    drafter_->warm_slots(one_slot, neural_cap, runtime_->stream(), vram_floor);
+                }
+            }
+            std::vector<int> warm_slot_buckets;
+            for (int bucket : {4, 2, 1, 8}) {
+                if (bucket <= plan_res.pool.max_slots) warm_slot_buckets.push_back(bucket);
+            }
+            const int warm_verify_cap = draft::effective_verify_row_cap(
+                std::min(4, std::max(1, plan_res.pool.max_slots)), max_verify_rows,
+                bspec.has_offloaded_experts);
+            std::vector<int> warm_verify_buckets;
+            for (int rows : {20, 32, 24, 16, 12, 8, 6, 4, 2, 48, 64}) {
+                if (rows <= warm_verify_cap) warm_verify_buckets.push_back(rows);
+            }
+            if (!warm_slot_buckets.empty()) {
+                runtime_->warm_batch_graphs(warm_slot_buckets, warm_verify_buckets, vram_floor);
+            }
+        }
+        {
+            const int page_tokens = std::max(1, bspec.page_tokens);
+            const int max_warm_tokens =
+                bspec.mapped_kv_pages > 0
+                    ? std::min(runtime_->max_ctx_tokens(), bspec.mapped_kv_pages * page_tokens)
+                    : runtime_->max_ctx_tokens();
+            const int warm_tokens = std::min(32, max_warm_tokens);
+            if (warm_tokens > 0) {
+                std::vector<int32_t> warm_pages;
+                if (bspec.mapped_kv_pages > 0) {
+                    const int warm_page_count = math::ceil_div(warm_tokens, page_tokens);
+                    warm_pages.resize(static_cast<std::size_t>(warm_page_count));
+                    for (int p = 0; p < warm_page_count; ++p) {
+                        warm_pages[static_cast<std::size_t>(p)] = p;
+                    }
+                    runtime_->set_slot_pages(0, warm_pages);
+                }
+                const std::vector<int32_t> warm_toks(static_cast<std::size_t>(warm_tokens), 0);
+                {
+                    perf::RequestScope warm_scope(nullptr, false);
+                    (void)runtime_->prefill(
+                        models::PrefillRequest{
+                            .tokens = warm_toks,
+                            .start_pos = 0,
+                            .record_taps = false,
+                            .slot_id = 0,
+                            .page_ids = warm_pages,
+                            .total_seq_tokens = warm_tokens,
+                            .wants_logits = true,
+                        },
+                        nullptr);
+                }
+                runtime_->reset_slot(0);
+                if (bspec.mapped_kv_pages > 0) runtime_->set_slot_pages(0, {});
+                cuda::sync_setup(runtime_->stream());
+            }
+        }
+    }
+
     PerfGates snapshot_perf_gates() const {
         PerfGates g{};
         g.decode_graph = engine_perf_.decode_graph.format();

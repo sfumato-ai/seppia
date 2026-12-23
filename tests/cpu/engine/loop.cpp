@@ -14,6 +14,7 @@
 #include <cstdint>
 #include <cstring>
 #include <future>
+#include <latch>
 #include <limits>
 #include <memory>
 #include <mutex>
@@ -2031,6 +2032,32 @@ void test_batch_draft_waits_for_slot0_prompt_ingest() {
     SEPPIA_TEST_CHECK(runtime.draft_prompt_joins > 0);
 }
 
+struct QueuedBurst {
+    std::latch blocked{1}, release{1};
+    bool first = true;
+    std::unique_ptr<engine::Loop> loop;
+    std::future<void> draining;
+
+    QueuedBurst(FakeBatchRuntime& runtime, const engine::LoopConfig& cfg) {
+        engine::LoopHostOps ops{};
+        ops.drain_stream = [this] {
+            if (std::exchange(first, false)) {
+                blocked.count_down();
+                release.wait();
+            }
+        };
+        loop = std::make_unique<engine::Loop>(runtime, nullptr, nullptr, cfg, std::move(ops));
+        draining = std::async(std::launch::async, [this] { loop->clear_caches(tier::TierMask::none); });
+        blocked.wait();
+    }
+
+    void resume(int count) {
+        while (loop->waiting_requests() != count) std::this_thread::yield();
+        release.count_down();
+        draining.get();
+    }
+};
+
 void test_packed_burst_prefill_scheduling() {
     auto expected_tokens = [](int32_t tag, int prompt_len, int gen_len) {
         std::vector<int32_t> out;
@@ -2055,26 +2082,8 @@ void test_packed_burst_prefill_scheduling() {
         FakeBatchRuntime runtime(spec, 4096);
         runtime.init_batch_pool({4, 256, 256, 0, 0});
 
-        std::mutex gate_mu;
-        std::condition_variable gate_cv;
-        bool worker_release = false;
-        engine::LoopHostOps ops{};
-        ops.on_worker_start = [&] {
-            std::unique_lock<std::mutex> lk(gate_mu);
-            gate_cv.wait(lk, [&] { return worker_release; });
-        };
-
-        std::atomic<int> submitted_clock{0};
-        engine::ClockFn clock = [&] {
-            submitted_clock.fetch_add(1, std::memory_order_acq_rel);
-            return std::chrono::steady_clock::now();
-        };
-
-        engine::LoopConfig cfg{};
-        cfg.prefill_chunk_tokens = 256;
-        auto loop_owner =
-            std::make_unique<engine::Loop>(runtime, nullptr, nullptr, cfg, std::move(ops), clock);
-        engine::Loop& loop = *loop_owner;
+        QueuedBurst gate(runtime, {.prefill_chunk_tokens = 256});
+        auto& loop = *gate.loop;
 
         std::vector<std::vector<int32_t>> prompts;
         for (int i = 0; i < 4; ++i) prompts.emplace_back(24, 10 + i);
@@ -2092,13 +2101,7 @@ void test_packed_burst_prefill_scheduling() {
                     });
             });
         }
-        while (submitted_clock.load(std::memory_order_acquire) < 4) std::this_thread::yield();
-        std::this_thread::sleep_for(std::chrono::milliseconds(5));
-        {
-            std::lock_guard<std::mutex> lk(gate_mu);
-            worker_release = true;
-        }
-        gate_cv.notify_all();
+        gate.resume(4);
         for (auto& w : workers) w.join();
         SEPPIA_TEST_EQ(runtime.prefill_batch_calls, 1);
         SEPPIA_TEST_EQ(runtime.prefill_calls, 0);
@@ -2124,26 +2127,8 @@ void test_packed_burst_prefill_scheduling() {
         FakeBatchRuntime runtime(spec, 4096);
         runtime.init_batch_pool({4, 256, 256, 0, 0});
 
-        std::mutex gate_mu;
-        std::condition_variable gate_cv;
-        bool worker_release = false;
-        engine::LoopHostOps ops{};
-        ops.on_worker_start = [&] {
-            std::unique_lock<std::mutex> lk(gate_mu);
-            gate_cv.wait(lk, [&] { return worker_release; });
-        };
-
-        std::atomic<int> submitted_clock{0};
-        engine::ClockFn clock = [&] {
-            submitted_clock.fetch_add(1, std::memory_order_acq_rel);
-            return std::chrono::steady_clock::now();
-        };
-
-        engine::LoopConfig cfg{};
-        cfg.prefill_chunk_tokens = 256;
-        auto loop_owner =
-            std::make_unique<engine::Loop>(runtime, nullptr, nullptr, cfg, std::move(ops), clock);
-        engine::Loop& loop = *loop_owner;
+        QueuedBurst gate(runtime, {.prefill_chunk_tokens = 256});
+        auto& loop = *gate.loop;
 
         std::vector<std::vector<int32_t>> prompts;
         prompts.emplace_back(90, 21);
@@ -2162,13 +2147,7 @@ void test_packed_burst_prefill_scheduling() {
                     });
             });
         }
-        while (submitted_clock.load(std::memory_order_acquire) < 2) std::this_thread::yield();
-        std::this_thread::sleep_for(std::chrono::milliseconds(5));
-        {
-            std::lock_guard<std::mutex> lk(gate_mu);
-            worker_release = true;
-        }
-        gate_cv.notify_all();
+        gate.resume(2);
         for (auto& w : workers) w.join();
 
         SEPPIA_TEST_EQ(runtime.prefill_batch_calls, 1);
@@ -2198,26 +2177,8 @@ void test_packed_burst_prefill_scheduling() {
         runtime.has_vision_override = true;
         runtime.init_batch_pool({4, 256, 256, 4, 0});
 
-        std::mutex gate_mu;
-        std::condition_variable gate_cv;
-        bool worker_release = false;
-        engine::LoopHostOps ops{};
-        ops.on_worker_start = [&] {
-            std::unique_lock<std::mutex> lk(gate_mu);
-            gate_cv.wait(lk, [&] { return worker_release; });
-        };
-
-        std::atomic<int> submitted_clock{0};
-        engine::ClockFn clock = [&] {
-            submitted_clock.fetch_add(1, std::memory_order_acq_rel);
-            return std::chrono::steady_clock::now();
-        };
-
-        engine::LoopConfig cfg{};
-        cfg.prefill_chunk_tokens = 256;
-        auto loop_owner =
-            std::make_unique<engine::Loop>(runtime, nullptr, nullptr, cfg, std::move(ops), clock);
-        engine::Loop& loop = *loop_owner;
+        QueuedBurst gate(runtime, {.prefill_chunk_tokens = 256});
+        auto& loop = *gate.loop;
 
         auto rgb = std::make_shared<std::vector<uint8_t>>(32u * 32u * 3u, 128u);
         std::vector<std::vector<int32_t>> prompts;
@@ -2249,13 +2210,7 @@ void test_packed_burst_prefill_scheduling() {
                     });
             });
         }
-        while (submitted_clock.load(std::memory_order_acquire) < 3) std::this_thread::yield();
-        std::this_thread::sleep_for(std::chrono::milliseconds(5));
-        {
-            std::lock_guard<std::mutex> lk(gate_mu);
-            worker_release = true;
-        }
-        gate_cv.notify_all();
+        gate.resume(3);
         for (auto& w : workers) w.join();
 
         SEPPIA_TEST_CHECK(runtime.prefill_batch_calls >= 1);
@@ -2393,26 +2348,8 @@ void test_packed_burst_midburst_cancel_and_kv_pressure() {
             }
         };
 
-        std::mutex gate_mu;
-        std::condition_variable gate_cv;
-        bool worker_release = false;
-        engine::LoopHostOps ops{};
-        ops.on_worker_start = [&] {
-            std::unique_lock<std::mutex> lk(gate_mu);
-            gate_cv.wait(lk, [&] { return worker_release; });
-        };
-
-        std::atomic<int> submitted_clock{0};
-        engine::ClockFn clock = [&] {
-            submitted_clock.fetch_add(1, std::memory_order_acq_rel);
-            return std::chrono::steady_clock::now();
-        };
-
-        engine::LoopConfig cfg{};
-        cfg.prefill_chunk_tokens = 256;
-        auto loop_owner =
-            std::make_unique<engine::Loop>(runtime, nullptr, nullptr, cfg, std::move(ops), clock);
-        engine::Loop& loop = *loop_owner;
+        QueuedBurst gate(runtime, {.prefill_chunk_tokens = 256});
+        auto& loop = *gate.loop;
 
         std::array<std::vector<int32_t>, 3> emitted{};
         std::array<GenerateStats, 3> stats{};
@@ -2435,13 +2372,7 @@ void test_packed_burst_midburst_cancel_and_kv_pressure() {
                     });
             });
         }
-        while (submitted_clock.load(std::memory_order_acquire) < 3) std::this_thread::yield();
-        std::this_thread::sleep_for(std::chrono::milliseconds(5));
-        {
-            std::lock_guard<std::mutex> lk(gate_mu);
-            worker_release = true;
-        }
-        gate_cv.notify_all();
+        gate.resume(3);
         for (auto& w : workers) w.join();
 
         SEPPIA_TEST_EQ(runtime.prefill_batch_calls, 1);
@@ -2471,26 +2402,8 @@ void test_packed_burst_midburst_cancel_and_kv_pressure() {
         FakeBatchRuntime runtime(spec, 4096);
         runtime.init_batch_pool({4, 28, 28, 0, 0});
 
-        std::mutex gate_mu;
-        std::condition_variable gate_cv;
-        bool worker_release = false;
-        engine::LoopHostOps ops{};
-        ops.on_worker_start = [&] {
-            std::unique_lock<std::mutex> lk(gate_mu);
-            gate_cv.wait(lk, [&] { return worker_release; });
-        };
-
-        std::atomic<int> submitted_clock{0};
-        engine::ClockFn clock = [&] {
-            submitted_clock.fetch_add(1, std::memory_order_acq_rel);
-            return std::chrono::steady_clock::now();
-        };
-
-        engine::LoopConfig cfg{};
-        cfg.prefill_chunk_tokens = 512;
-        auto loop_owner =
-            std::make_unique<engine::Loop>(runtime, nullptr, nullptr, cfg, std::move(ops), clock);
-        engine::Loop& loop = *loop_owner;
+        QueuedBurst gate(runtime, {.prefill_chunk_tokens = 512});
+        auto& loop = *gate.loop;
 
         std::array<std::vector<int32_t>, 3> emitted{};
         std::array<GenerateStats, 3> stats{};
@@ -2507,13 +2420,7 @@ void test_packed_burst_midburst_cancel_and_kv_pressure() {
                     });
             });
         }
-        while (submitted_clock.load(std::memory_order_acquire) < 3) std::this_thread::yield();
-        std::this_thread::sleep_for(std::chrono::milliseconds(5));
-        {
-            std::lock_guard<std::mutex> lk(gate_mu);
-            worker_release = true;
-        }
-        gate_cv.notify_all();
+        gate.resume(3);
         for (auto& w : workers) w.join();
 
         SEPPIA_TEST_CHECK(runtime.prefill_calls >= 1);
@@ -4848,6 +4755,59 @@ class BlockingHostAndDiskStore final : public tier::Store {
     tier::Kind kind_ = tier::Kind::disk;
 };
 
+void test_worker_ready_context() {
+    struct StartFailure {
+        int position;
+    };
+    struct Joined {
+        std::atomic<int>& count;
+        ~Joined() { ++count; }
+    };
+    const models::BatchSpec spec{.branch_mode = models::BranchMode::any_page,
+                                 .page_tokens = 16,
+                                 .min_prefix_align_tokens = 16,
+                                 .max_slots = 1,
+                                 .recommended_max_slots = 1,
+                                 .max_kv_pages = 8,
+                                 .mapped_kv_pages = 8};
+    for (const int fail_at : {1, 2, 0}) {
+        FakeBatchRuntime runtime(spec, 128);
+        runtime.init_batch_pool({1, 8, 8, 0, 0});
+        BlockingHostAndDiskStore store(tier::Kind::disk);
+        std::atomic<int> joined{0};
+        std::vector<std::thread::id> started;
+        std::thread::id prefilling, stopping;
+        runtime.on_prefill = [&](const auto&) { prefilling = std::this_thread::get_id(); };
+        engine::LoopHostOps ops{};
+        ops.snapshot_pages_to_bytes = [](auto, auto, auto&) { return false; };
+        ops.on_worker_start = [&](engine::WorkerRole role) {
+            thread_local Joined witness{joined};
+            SEPPIA_TEST_EQ(role, started.empty() ? engine::WorkerRole::parking
+                                                 : engine::WorkerRole::serving);
+            started.push_back(std::this_thread::get_id());
+            if (static_cast<int>(started.size()) == fail_at) throw StartFailure{fail_at};
+        };
+        ops.on_worker_stop = [&] { stopping = std::this_thread::get_id(); };
+        try {
+            engine::Loop loop(runtime, nullptr, &store, {}, std::move(ops));
+            SEPPIA_TEST_EQ(fail_at, 0);
+            SEPPIA_TEST_EQ(started.size(), 2u);
+            SEPPIA_TEST_CHECK(started[0] != started[1]);
+            SEPPIA_TEST_CHECK(started[1] != std::this_thread::get_id());
+            const std::vector<int32_t> ids(16, 5);
+            (void)loop.generate(Prompt{.ids = ids}, 1, Sampling{}, {}, [](auto) { return true; });
+            loop.stop();
+            SEPPIA_TEST_CHECK(prefilling == started[1]);
+            SEPPIA_TEST_CHECK(stopping == started[1]);
+        } catch (const StartFailure& error) {
+            SEPPIA_TEST_EQ(error.position, fail_at);
+            SEPPIA_TEST_EQ(static_cast<int>(started.size()), fail_at);
+            SEPPIA_TEST_CHECK(stopping == std::thread::id{});
+        }
+        SEPPIA_TEST_EQ(joined.load(), static_cast<int>(started.size()));
+    }
+}
+
 void test_loop_host_and_disk_async_bg_park_and_fast_stop() {
     const models::BatchSpec spec{.branch_mode = models::BranchMode::checkpointed,
                                  .page_tokens = 16,
@@ -5725,27 +5685,8 @@ void test_loop_decode_preemption_monotonic_progress_and_cancel() {
         runtime.kv_format_override = fmt;
         runtime.init_batch_pool({4, 256, 256, spec.checkpoint_slots, 0});
 
-        std::mutex gate_mu;
-        std::condition_variable gate_cv;
-        bool worker_release = false;
-        engine::LoopHostOps ops{};
-        ops.on_worker_start = [&] {
-            std::unique_lock<std::mutex> lk(gate_mu);
-            gate_cv.wait(lk, [&] { return worker_release; });
-        };
-
-        std::atomic<int> submitted{0};
-        engine::ClockFn clock = [&] {
-            if (submitted.fetch_add(1, std::memory_order_acq_rel) + 1 == 4) {
-                std::lock_guard<std::mutex> lk(gate_mu);
-                worker_release = true;
-                gate_cv.notify_all();
-            }
-            return std::chrono::steady_clock::now();
-        };
-
-        engine::LoopConfig cfg{.prefill_chunk_tokens = 256, .min_park_tokens = 256};
-        engine::Loop loop(runtime, nullptr, nullptr, cfg, std::move(ops), clock);
+        QueuedBurst gate(runtime, {.prefill_chunk_tokens = 256, .min_park_tokens = 256});
+        auto& loop = *gate.loop;
 
         std::atomic<uint8_t> cancel_flag{0};
         CancelToken cancel{&cancel_flag};
@@ -5767,6 +5708,7 @@ void test_loop_decode_preemption_monotonic_progress_and_cancel() {
             });
         }
 
+        gate.resume(4);
         bool all_done = true;
         for (int i = 0; i < 4; ++i) {
             if (futures[static_cast<std::size_t>(i)].wait_for(std::chrono::seconds(5)) !=
@@ -8250,6 +8192,7 @@ int main() {
         test_loop_admit_error_isolation_raii_and_tier_restore_fallback();
         test_loop_tier_restore_kv_grow_budget();
         test_loop_split_classification_dedup_mod16_and_mid_ladder();
+        test_worker_ready_context();
         test_loop_host_and_disk_async_bg_park_and_fast_stop();
         test_loop_seal_elastic_vmm_no_prompt_end_ckpt_self_evict_or_park();
         test_loop_two_conversations_exceed_kv_pool_no_livelock();

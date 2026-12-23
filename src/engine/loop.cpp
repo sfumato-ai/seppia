@@ -10,6 +10,7 @@
 #include <array>
 #include <bit>
 #include <cstring>
+#include <future>
 #include <limits>
 #include <stdexcept>
 #include <string>
@@ -75,10 +76,31 @@ Loop::Loop(models::ModelRuntime& runtime, draft::Drafter* drafter, tier::Store* 
       max_active_slots_(kv_pool_.config().max_slots) {
     refresh_elastic_cache_gauges();
     reload_tier_index();
-    if (store_ != nullptr && ops_.snapshot_pages_to_bytes != nullptr) {
-        bg_park_worker_ = std::thread([this] { bg_park_main(); });
+    const auto start = [this](std::thread& worker, WorkerRole role) {
+        std::promise<void> startup;
+        auto ready = startup.get_future();
+        worker = std::thread([this, role, startup = std::move(startup)]() mutable {
+            try {
+                if (ops_.on_worker_start) ops_.on_worker_start(role);
+            } catch (...) {
+                startup.set_exception(std::current_exception());
+                return;
+            }
+            startup.set_value();
+            if (role == WorkerRole::parking) bg_park_main();
+            else worker_main();
+        });
+        ready.get();
+    };
+    try {
+        if (store_ != nullptr && ops_.snapshot_pages_to_bytes != nullptr) {
+            start(bg_park_worker_, WorkerRole::parking);
+        }
+        start(worker_, WorkerRole::serving);
+    } catch (...) {
+        stop();
+        throw;
     }
-    worker_ = std::thread([this] { worker_main(); });
 }
 
 Loop::~Loop() noexcept { stop(); }
@@ -683,10 +705,6 @@ void Loop::handle_worker_exception(std::exception_ptr ep, bool known_fatal) noex
 }
 
 void Loop::worker_main() noexcept {
-    try {
-        if (ops_.on_worker_start) ops_.on_worker_start();
-    } catch (...) {
-    }
     for (;;) {
         bool should_reclaim_now = false;
         std::optional<std::chrono::milliseconds> reclaim_wait;
@@ -755,11 +773,13 @@ void Loop::worker_main() noexcept {
                     }
                     cmd->cv.notify_all();
                 }
+                lock.unlock();
                 discard_pending_batch_draft();
                 release_idle_slot0();
                 try {
                     if (ops_.on_worker_stop) ops_.on_worker_stop();
                 } catch (...) {
+                    fatal_device_error_.store(true, std::memory_order_release);
                 }
                 return;
             }
