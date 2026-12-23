@@ -100,12 +100,13 @@ struct PlanHardware {
     gpu::HostSnapshot host{};
     bool vmm_supported = true;
     dflash2::MeasurePlacementsFn measure_drafter = nullptr;
+
+    uint64_t snapshot_id() const noexcept;
 };
 
 struct MemoryPlanResult {
     Sources sources{};
     gpu::MemoryPlan plan{};
-    models::PoolConfig pool{};
     gpu::ModelFootprint footprint{};
     ResolvedOptions resolved{};
     models::DetectedModel detected{};

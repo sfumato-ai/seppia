@@ -197,6 +197,10 @@ inline void init_perf_gates(const gpu::Facts& facts, const gpu::Paths& paths, bo
     }
 }
 
+inline std::vector<gpu::Backing> arena_backings(const auto&... arenas) {
+    return {{arenas.data(), arenas.capacity_bytes()}...};
+}
+
 class ModelRuntime {
   public:
     virtual ~ModelRuntime() = default;
@@ -246,6 +250,7 @@ class ModelRuntime {
     virtual void bind_drafter(draft::Drafter* drafter) = 0;
     virtual std::size_t finalize_reserve_bytes() const noexcept = 0;
     virtual BatchSpec batch_spec() const noexcept = 0;
+    virtual std::vector<gpu::Backing> working_arenas() const { return {}; }
     virtual void init_batch_pool(const PoolConfig& cfg) = 0;
     virtual void warm_batch_graphs(std::span<const int> slot_buckets,
                                    std::span<const int> verify_row_buckets,

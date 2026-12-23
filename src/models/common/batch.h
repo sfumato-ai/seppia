@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/checked.h"
+#include "gpu/pool.h"
 #include "kernels/common/slot_input.h"
 #include "kernels/common/tree_spec.h"
 #include "kernels/head/head.h"
@@ -151,21 +152,7 @@ constexpr const char* validate_batch_spec(const BatchSpec& s) noexcept {
     return nullptr;
 }
 
-struct PoolConfig {
-    int max_slots = 1;
-    int reserved_kv_pages = 0;
-    int initial_kv_pages = 0;
-    int checkpoint_slots = 0;
-    int max_spec_verify_rows = 0;
-    int ctx_tokens = 0;
-    int neural_slots = 0;
-    int suffix_slots = 0;
-    int prefill_chunk_tokens = 0;
-
-    constexpr bool operator==(const PoolConfig&) const noexcept = default;
-};
-static_assert(std::is_trivially_copyable_v<PoolConfig>);
-static_assert(!std::is_polymorphic_v<PoolConfig>);
+using gpu::PoolConfig;
 
 struct ElasticCtxBounds {
     int reserved_ctx_tokens = 16;

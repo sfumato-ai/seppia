@@ -660,6 +660,9 @@ class Inkling2Runtime final : public ModelRuntime {
     void bind_drafter(draft::Drafter* drafter) override;
     std::size_t finalize_reserve_bytes() const noexcept override;
     BatchSpec batch_spec() const noexcept override;
+    std::vector<gpu::Backing> working_arenas() const override {
+        return arena_backings(scratch_->arena, state_->batch_scratch_arena, state_->batch_spec_arena);
+    }
     void init_batch_pool(const PoolConfig& cfg) override;
     void warm_batch_graphs(std::span<const int> slot_buckets,
                            std::span<const int> verify_row_buckets,

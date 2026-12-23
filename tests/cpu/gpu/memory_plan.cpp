@@ -3213,7 +3213,7 @@ void test_v083_b1_tight_20g_elastic_reclaim_sweep() {
         const auto b1_plan = gpu::plan_memory(devs, host, b1_fp, b1_req);
         assert_plan_conservation(b1_plan, devs, b1_fp);
         SEPPIA_TEST_CHECK(b1_plan.is_feasible);
-        SEPPIA_TEST_CHECK(b1_plan.checkpoint_slots >= 1);
+        SEPPIA_TEST_CHECK(b1_plan.pool.checkpoint_slots >= 1);
         const auto& card = b1_plan.cards.front();
         SEPPIA_TEST_CHECK(card.static_weights_bytes + card.expert_vram_bytes +
                           card.scratch_and_graph_bytes + card.kv_reserved_bytes <=

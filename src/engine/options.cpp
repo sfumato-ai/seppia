@@ -1,5 +1,6 @@
 #include "engine/options.h"
 
+#include "core/math.h"
 #include "core/os.h"
 #include "core/parse.h"
 #include "engine/plan.h"
@@ -1150,8 +1151,8 @@ models::RuntimeConfig build_runtime_config(const MemoryPlanResult& selection,
     cfg.model = selection.detected.config;
     cfg.facts = selection.facts;
     cfg.profile = resolved.profile;
-    if (selection.pool.prefill_chunk_tokens > 0) {
-        cfg.profile.prefill_chunk_tokens = selection.pool.prefill_chunk_tokens;
+    if (memory_plan.pool.prefill_chunk_tokens > 0) {
+        cfg.profile.prefill_chunk_tokens = memory_plan.pool.prefill_chunk_tokens;
     }
     cfg.policy = resolved.weight_policy;
     cfg.memory_plan = memory_plan;
@@ -1253,6 +1254,37 @@ gpu::MemoryPlan place_dflash2(const PlanHardware& hw, gpu::ModelFootprint& fp,
 }
 
 }  // namespace
+
+uint64_t PlanHardware::snapshot_id() const noexcept {
+    uint64_t id = math::k_fnv1a64_offset;
+    const auto mix = [&](auto value) { id = math::hash_combine(id, static_cast<uint64_t>(value)); };
+    for (const auto& device : devices) {
+        mix(device.device_id);
+        mix(device.total_vram_bytes);
+        mix(device.cuda_free_bytes);
+        mix(device.has_nvml_free);
+        if (device.has_nvml_free) mix(device.nvml_free_bytes);
+        mix(device.vmm_granularity_bytes);
+        mix(device.supports_p2p_to_primary);
+        mix(device.supports_nvfp4_gemm);
+        mix(device.is_unified_memory);
+        mix(device.is_wddm);
+    }
+    mix(vmm_supported);
+    mix(host.mem.total_bytes);
+    mix(host.mem.available_bytes);
+    mix(host.mem.commit_available_bytes);
+    mix(host.mem.reclaimable_ws_bytes);
+    mix(host.pinned_bytes);
+    mix(host.pin_limit_bytes);
+    mix(host.pin_headroom_bytes);
+    mix(host.page_bytes);
+    mix(host.has_pin_limit_override);
+    mix(host.is_windows);
+    mix(host.supports_avx2);
+    mix(host.usable_physical_cores);
+    return id;
+}
 
 MemoryPlanResult plan_model_memory(const Options& options, models::DetectedModel detected,
                                    const PlanHardware& hardware, bool enable_spec) {
@@ -1391,6 +1423,10 @@ MemoryPlanResult plan_model_memory(const Options& options, models::DetectedModel
     models::validate_family_plan(out.detected.family, plan, resolved.weight_policy,
                                  resolved.profile.precision.dense);
     out.sources.revalidate();
+    plan.source_id = out.sources.id();
+    plan.snapshot_id = hardware.snapshot_id();
+    if (options.vram_budget_bytes) plan.vram_budget_bytes = options.vram_budget_bytes;
+    plan.has_unresolved_costs = out.drafter_measurement_deferred;
     plan.mem_bw_gbps = out.facts.mem_bw_gbps;
     if (!plan.is_feasible) {
         plan.resident_ratio = 0.0;
@@ -1423,9 +1459,8 @@ MemoryPlanResult plan_model_memory(const Options& options, models::DetectedModel
             slots.max_suffix_slots = limits.max_slots;
         }
     }
-    out.pool = plan::target_pool(limits, slots, plan, resolved.options,
+    plan.pool = plan::target_pool(limits, slots, plan, resolved.options,
                                  resolved.profile.prefill_chunk_tokens);
-    plan.checkpoint_slots = out.pool.checkpoint_slots;
     if (!enable_spec) return out;
     settings.placement = plan.drafter_placement;
     if (settings.placement) {

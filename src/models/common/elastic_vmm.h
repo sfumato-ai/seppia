@@ -64,6 +64,7 @@ struct MoeCacheBank {
                           kernels::Expert& weights, kernels::moe::cache::Table& table,
                           std::span<const cuda::PinnedHost> pinned, cuda::Heap& storage,
                           Stream stream);
+    void report(std::span<gpu::LayerExpertPlan> placement) const;
     void fill(int device, Stream stream);
     bool set_slots(int target_slots, Stream stream, cuda::VmmReservoir* reservoir = nullptr,
                    Stream aux_sync_stream = nullptr);

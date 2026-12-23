@@ -2737,6 +2737,15 @@ void test_planned_drafter_runtime_contract() {
                     SEPPIA_TEST_EQ(cfg.profile.vision_mode, selected.plan.vision_mode);
                     SEPPIA_TEST_EQ(cfg.max_ctx_tokens, selected.plan.fitted_ctx_tokens);
                     const auto json = nlohmann::json::parse(gpu::format_plan(selected.plan, true));
+                    const auto& preview = json.at("layout_v1");
+                    SEPPIA_TEST_EQ(preview.at("stage"), "preview");
+                    SEPPIA_TEST_EQ(preview.at("generation"), 0);
+                    SEPPIA_TEST_EQ(preview.at("snapshot_id"), hw.snapshot_id());
+                    SEPPIA_TEST_EQ(preview.at("shape").at("ctx_tokens"), cfg.max_ctx_tokens);
+                    SEPPIA_TEST_EQ(preview.at("shape").at("mapped_pages"),
+                                   cfg.memory_plan.kv_initial_mapped_pages);
+                    SEPPIA_TEST_EQ(preview.at("shape").at("prefill_chunk_tokens"),
+                                   cfg.profile.prefill_chunk_tokens);
                     const auto& printed = json.at("spec");
                     SEPPIA_TEST_EQ(printed.at("kind"), draft::name_of(expected));
                     SEPPIA_TEST_EQ(printed.at("drafter_format"), weights::name_of(fmt));

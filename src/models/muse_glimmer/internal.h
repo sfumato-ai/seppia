@@ -406,6 +406,10 @@ class Runtime final : public ModelRuntime {
     std::size_t finalize_reserve_bytes() const noexcept override;
 
     BatchSpec batch_spec() const noexcept override;
+    std::vector<gpu::Backing> working_arenas() const override {
+        return arena_backings(state_->decode_scratch, state_->prefill_io_arena,
+                              state_->prefill_taps_arena, state_->fixed_io_arena);
+    }
     void init_batch_pool(const PoolConfig& cfg) override;
     void warm_batch_graphs(std::span<const int> slot_buckets,
                            std::span<const int> verify_row_buckets,

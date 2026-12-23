@@ -1,5 +1,6 @@
 #pragma once
 
+#include "gpu/pool.h"
 #include "seppia/memory_plan.h"
 #include "seppia/draft.h"
 #include "seppia/gpu.h"
@@ -309,7 +310,19 @@ struct SpecPlanSummary {
 
 static_assert(!std::is_polymorphic_v<SpecPlanSummary>);
 
+struct Backing {
+    const void* base = nullptr;
+    std::size_t bytes = 0;
+
+    bool operator==(const Backing&) const = default;
+};
+
 struct MemoryPlan {
+    PoolConfig pool{};
+    uint64_t source_id = 0;
+    uint64_t snapshot_id = 0;
+    std::optional<std::size_t> vram_budget_bytes{};
+    bool has_unresolved_costs = false;
     bool is_feasible = false;
     std::optional<draft::Placement> drafter_placement;
     std::string reject_reason;
@@ -337,7 +350,6 @@ struct MemoryPlan {
     int kv_floor_pages = 0;
     std::size_t kv_elastic_reclaimable_bytes = 0;
     KvFormatFootprint kv_layout{};
-    int checkpoint_slots = 0;
     int recommended_max_slots = 1;
     std::size_t host_kv_budget_bytes = 0;
     std::string host_kv_disable_reason;
@@ -362,6 +374,8 @@ MemoryPlan plan_memory(std::span<const DeviceSnapshot> devices, const HostSnapsh
                        const ModelFootprint& footprint, const PlanRequest& req);
 
 std::string format_plan(const MemoryPlan& plan, bool as_json = false);
+std::string format_layout(const MemoryPlan& plan, std::string_view stage, uint64_t generation,
+                          std::span<const Backing> arenas, const admission::Account& account);
 
 }  // namespace v084
 }  // namespace seppia::gpu

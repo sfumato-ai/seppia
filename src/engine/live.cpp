@@ -33,6 +33,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -231,7 +232,7 @@ class LiveEngine final : public Engine {
 
         ledger.refresh(cuda::observe_memory);
         ledger.verify();
-        const auto& pool = selection.pool;
+        const auto& pool = plan.pool;
         plan::bind_pool(*runtime_, drafter_.get(), pool);
         log::info("engine: batch pool slots=" + std::to_string(pool.max_slots) +
                   " ckpt=" + std::to_string(pool.checkpoint_slots) +
@@ -293,15 +294,36 @@ class LiveEngine final : public Engine {
         loop_cfg.cache_isolation = resolved.options.cache_isolation;
 
         engine::LoopHostOps host_ops{};
-        host_ops.on_worker_start = [this, pool, vram_floor, use_graphs = cfg.use_cuda_graphs](
-                                       engine::WorkerRole role) {
+        host_ops.on_worker_start = [this, selected = plan, vram_floor, use_graphs = cfg.use_cuda_graphs](
+                                       engine::WorkerRole role) mutable {
             CUDA_CHECK(cudaSetDevice(device_index_));
             if (role == engine::WorkerRole::parking) return;
             auto scope = std::make_unique<perf::RequestScope>(&engine_perf_, true);
-            prepare_worker(pool, vram_floor, use_graphs);
-            plan::validate_bound_pool(*runtime_, drafter_.get(), pool);
-            if (auto* cache = runtime_->expert_cache()) cache->fill(device_index_, runtime_->stream());
-            plan::validate_bound_pool(*runtime_, drafter_.get(), pool);
+            static std::atomic<uint64_t> next_generation{1};
+            const auto generation = next_generation.fetch_add(1, std::memory_order_relaxed);
+            auto* cache = runtime_->expert_cache();
+            const auto observe = [&](std::string_view stage) {
+                cuda::sync_setup(runtime_->stream());
+                plan::validate_bound_pool(*runtime_, drafter_.get(), selected.pool);
+                auto& charges = cuda::memory_ledger();
+                charges.refresh(cuda::observe_memory);
+                charges.verify();
+                const auto device = charges.inspect({admission::ResourceKind::device, device_index_});
+                if (!device || !device->is_resolved) throw std::runtime_error("missing device budget");
+                if (cache) cache->report(selected.expert_layers);
+                auto arenas = runtime_->working_arenas();
+                if (park_bounce_) arenas.push_back({park_bounce_.data(), park_bounce_.bytes()});
+                log::info("engine: layout_v1 " +
+                          gpu::format_layout(selected, stage, generation, arenas, device->account));
+                return arenas;
+            };
+            observe("bound");
+            prepare_worker(selected.pool, vram_floor, use_graphs);
+            const auto base = observe("protected");
+            if (cache) cache->fill(device_index_, runtime_->stream());
+            if (observe("committed") != base) {
+                throw std::logic_error("expert fill displaced a protected arena");
+            }
             worker_perf_scope_ = std::move(scope);
         };
         host_ops.on_worker_stop = [this] { worker_perf_scope_.reset(); };

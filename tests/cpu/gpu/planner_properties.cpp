@@ -334,7 +334,7 @@ void audit_elastic_full_spread_and_post_1m_residency(AuditReport& r) {
         tight_req.max_decode_m = 8;
 
         const gpu::MemoryPlan mp = gpu::plan_memory(std::span(&dev22, 1), host64, q4.fp, tight_req);
-        bool ok = mp.is_feasible && !mp.has_spilled_experts && mp.checkpoint_slots >= 1;
+        bool ok = mp.is_feasible && !mp.has_spilled_experts && mp.pool.checkpoint_slots >= 1;
         if (ok) {
             const gpu::KvFormatFootprint& kvf =
                 q4.fp.kv_by_format[static_cast<std::size_t>(mp.resolved_kv_format)];

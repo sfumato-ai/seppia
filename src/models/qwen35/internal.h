@@ -514,6 +514,9 @@ class Qwen35Runtime final : public ModelRuntime {
                                                         int max_ctx_tokens) override;
     void bind_drafter(draft::Drafter* drafter) override;
     BatchSpec batch_spec() const noexcept override;
+    std::vector<gpu::Backing> working_arenas() const override {
+        return arena_backings(state_->decode_scratch, state_->prefill_scratch, state_->fixed_arena);
+    }
     std::size_t finalize_reserve_bytes() const noexcept override;
     void init_batch_pool(const PoolConfig& cfg) override;
     void warm_batch_graphs(std::span<const int> slot_buckets,

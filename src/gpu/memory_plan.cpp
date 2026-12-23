@@ -1,3 +1,4 @@
+#include "core/os.h"
 #include "core/parse.h"
 #include "gpu/layout.h"
 #include "seppia/vram.h"
@@ -1757,7 +1758,7 @@ MemoryPlan plan_layout(std::span<const DeviceSnapshot> devices, const HostSnapsh
     }
     const std::size_t kv_reserved_bytes = *reserved;
     const std::size_t kv_initial_mapped_bytes = kvf.mapped_bytes(plan.kv_initial_mapped_pages);
-    plan.checkpoint_slots = fp.has_slot_checkpoints ? 1 : 0;
+    plan.pool.checkpoint_slots = fp.has_slot_checkpoints ? 1 : 0;
 
     const bool any_elastic_full =
         std::any_of(plan.expert_layers.begin(), plan.expert_layers.end(),
@@ -2115,10 +2116,63 @@ ResidencySummary summarize_residency(const MemoryPlan& plan, int total_layers,
     return out;
 }
 
+namespace {
+
+nlohmann::ordered_json layout_record(const MemoryPlan& plan, std::string_view stage,
+                                     uint64_t generation) {
+    using Json = nlohmann::ordered_json;
+    const auto& pool = plan.pool;
+    Json shape{
+        {"ctx_tokens", pool.ctx_tokens},
+        {"kv_format", kv::name_of(plan.resolved_kv_format)},
+        {"prefill_chunk_tokens", pool.prefill_chunk_tokens},
+        {"pool_slots", pool.max_slots},
+        {"checkpoint_slots", pool.checkpoint_slots},
+        {"verify_rows", pool.max_spec_verify_rows},
+        {"neural_slots", pool.neural_slots},
+        {"suffix_slots", pool.suffix_slots},
+        {"mapped_pages", pool.initial_kv_pages},
+        {"reserved_pages", pool.reserved_kv_pages},
+        {"expert_slots", Json::array()},
+        {"fetch_slots", Json::array()},
+        {"layer_ids", Json::array()},
+        {"vram_budget_bytes", plan.vram_budget_bytes ? Json(*plan.vram_budget_bytes) : Json(nullptr)}};
+    for (const auto& layer : plan.expert_layers) {
+        shape["layer_ids"].push_back(layer.layer);
+        shape["expert_slots"].push_back(layer.primary_vram_slots);
+        shape["fetch_slots"].push_back(layer.fetch_scratch_slots);
+    }
+    return {{"stage", stage},
+            {"generation", generation},
+            {"source_id", os::hex_u64(plan.source_id)},
+            {"snapshot_id", plan.snapshot_id},
+            {"shape", std::move(shape)},
+            {"adjustment", plan.is_feasible ? plan.spill_mode_fallback_reason : plan.reject_reason},
+            {"completion", plan.has_unresolved_costs ? "unresolved" : generation ? "acquired" : "preview"}};
+}
+
+}  // namespace
+
+std::string format_layout(const MemoryPlan& plan, std::string_view stage, uint64_t generation,
+                          std::span<const Backing> arenas, const admission::Account& account) {
+    auto record = layout_record(plan, stage, generation);
+    record["observed_owned_bytes"] = account.owned_bytes;
+    record["observed_pending_bytes"] = account.pending_bytes;
+    auto& storage = record["arenas"] = nlohmann::ordered_json::array();
+    for (const auto& arena : arenas) {
+        if (arena.base && arena.bytes) {
+            storage.push_back({{"id", reinterpret_cast<std::uintptr_t>(arena.base)},
+                               {"bytes", arena.bytes}});
+        }
+    }
+    return record.dump();
+}
+
 std::string format_plan(const MemoryPlan& plan, bool as_json) {
     if (as_json) {
         nlohmann::ordered_json j;
         j["is_feasible"] = plan.is_feasible;
+        j["layout_v1"] = layout_record(plan, "preview", 0);
         if (plan.drafter_placement) {
             const auto& d = *plan.drafter_placement;
             j["drafter_placement"] = {
@@ -2160,7 +2214,7 @@ std::string format_plan(const MemoryPlan& plan, bool as_json) {
         j["kv_initial_mapped_pages"] = plan.kv_initial_mapped_pages;
         j["kv_floor_pages"] = plan.kv_floor_pages;
         j["kv_elastic_reclaimable_bytes"] = plan.kv_elastic_reclaimable_bytes;
-        j["checkpoint_slots"] = plan.checkpoint_slots;
+        j["checkpoint_slots"] = plan.pool.checkpoint_slots;
         j["recommended_max_slots"] = plan.recommended_max_slots;
         j["host_kv_budget_bytes"] = plan.host_kv_budget_bytes;
         j["host_kv_disable_reason"] = plan.host_kv_disable_reason;

@@ -127,6 +127,15 @@ std::size_t MoeCacheBank::add_layer(int id, int experts, int slots, int fetch, i
     return backed;
 }
 
+void MoeCacheBank::report(std::span<gpu::LayerExpertPlan> placement) const {
+    for (std::size_t i = 0; i < layers.size(); ++i) {
+        auto layer = std::ranges::find(placement, layers[i].layer, &gpu::LayerExpertPlan::layer);
+        if (layer == placement.end()) throw std::logic_error("unplanned expert layer");
+        layer->primary_vram_slots = tables.at(i)->live_slots;
+        layer->fetch_scratch_slots = tables.at(i)->fetch_scratch_slots;
+    }
+}
+
 void MoeCacheBank::fill(int device, Stream stream) {
     if (planes.empty() || layers.empty()) return;
     namespace cache = kernels::moe::cache;
