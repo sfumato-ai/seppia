@@ -17,8 +17,6 @@ constexpr int k_fill_threads = 256;
 constexpr int k_fill_unroll = 4;
 constexpr std::size_t k_chunk_vec = static_cast<std::size_t>(k_fill_threads) * k_fill_unroll;
 constexpr int k_fill_max_blocks = 16;
-constexpr int k_ctl_words = 4;
-constexpr std::size_t k_align_bytes = 256;
 constexpr uint64_t k_pinned_key = ~uint64_t{0};
 
 struct RemapSmem {
@@ -117,14 +115,14 @@ __device__ __forceinline__ void copy_plane_jobs(const Plane& pl, std::size_t job
 __global__ void seed_kernel(Table t) {
     const int tid = static_cast<int>(threadIdx.x);
     if (tid < t.experts) {
-        t.expert_slot[tid] = tid < t.slots ? tid : -1;
+        t.expert_slot[tid] = tid < t.live_slots ? tid : -1;
     }
     if (tid < t.slots) {
-        t.slot_expert[tid] = tid;
+        t.slot_expert[tid] = tid < t.live_slots ? tid : -1;
         t.slot_stamp[tid] = 0;
     }
     if (tid < k_ctl_words) {
-        t.ctl[tid] = tid == 3 ? static_cast<uint32_t>(t.slots) : 0u;
+        t.ctl[tid] = tid == 3 ? static_cast<uint32_t>(t.live_slots) : 0u;
     }
     if (tid == 0) *t.stats = Stats{};
 }
@@ -467,8 +465,10 @@ void validate(const Table& t) {
     SEPPIA_CHECK(t.experts > 0 && t.experts <= k_max_experts, "moe::cache: experts out of range");
     SEPPIA_CHECK(t.slots >= 0 && t.fetch_scratch_slots >= 0, "moe::cache: negative slot count");
     SEPPIA_CHECK(t.slots > 0 || t.fetch_scratch_slots > 0, "moe::cache: zero total slots");
+    SEPPIA_CHECK(t.live_slots >= (t.fetch_scratch_slots ? 0 : 1) && t.live_slots <= t.slots,
+                 "moe::cache: invalid live slots");
     if (t.fetch_scratch_slots > 0) {
-        SEPPIA_CHECK(t.fetch_scratch_slots + t.slots < t.experts,
+        SEPPIA_CHECK(t.fetch_scratch_slots < t.experts - t.slots,
                      "moe::cache: fetch_scratch_slots + slots must be < experts");
     } else {
         SEPPIA_CHECK(t.slots <= t.experts, "moe::cache: slots out of range");
@@ -480,57 +480,6 @@ void validate(const Table& t) {
 }
 
 }  // namespace
-
-std::size_t bytes(int experts, int slots, int fetch_scratch_slots) noexcept {
-    const auto e = static_cast<std::size_t>(experts);
-    const auto s = static_cast<std::size_t>(std::max(0, slots));
-    const auto j =
-        static_cast<std::size_t>(std::max(1, std::max(0, slots) + std::max(0, fetch_scratch_slots)));
-    return math::align_up(e * sizeof(int32_t), k_align_bytes) +
-           math::align_up(std::max<std::size_t>(1, s) * sizeof(int32_t), k_align_bytes) * 2 +
-           math::align_up(j * sizeof(int32_t), k_align_bytes) * 2 +
-           math::align_up(k_ctl_words * sizeof(uint32_t), k_align_bytes) +
-           math::align_up(sizeof(Stats), k_align_bytes);
-}
-
-Table bind(void* base, int experts, int slots, int fetch_scratch_slots) {
-    SEPPIA_CHECK(base != nullptr, "moe::cache::bind: null base");
-    SEPPIA_CHECK(experts > 0 && experts <= k_max_experts, "moe::cache::bind: experts out of range");
-    SEPPIA_CHECK(slots >= 0 && fetch_scratch_slots >= 0 && (slots > 0 || fetch_scratch_slots > 0),
-                 "moe::cache::bind: invalid slots");
-    if (fetch_scratch_slots > 0) {
-        SEPPIA_CHECK(fetch_scratch_slots + slots < experts,
-                     "moe::cache::bind: fetch_scratch_slots + slots must be < experts");
-    } else {
-        SEPPIA_CHECK(slots <= experts, "moe::cache::bind: slots > experts");
-    }
-    auto* p = static_cast<std::byte*>(base);
-    std::size_t off = 0;
-    auto take = [&](std::size_t n_bytes) -> void* {
-        void* q = p + off;
-        off += math::align_up(n_bytes, k_align_bytes);
-        return q;
-    };
-    const auto e = static_cast<std::size_t>(experts);
-    const auto s = static_cast<std::size_t>(std::max(1, slots));
-    const auto j =
-        static_cast<std::size_t>(std::max(1, std::max(0, slots) + std::max(0, fetch_scratch_slots)));
-    Table t{};
-    t.expert_slot = static_cast<int32_t*>(take(e * sizeof(int32_t)));
-    t.slot_expert = static_cast<int32_t*>(take(s * sizeof(int32_t)));
-    t.slot_stamp = static_cast<uint32_t*>(take(s * sizeof(uint32_t)));
-    t.job_slot = static_cast<int32_t*>(take(j * sizeof(int32_t)));
-    t.job_expert = static_cast<int32_t*>(take(j * sizeof(int32_t)));
-    t.ctl = static_cast<uint32_t*>(take(k_ctl_words * sizeof(uint32_t)));
-    t.stats = static_cast<Stats*>(take(sizeof(Stats)));
-    t.experts = experts;
-    t.slots = slots;
-    t.live_slots = slots;
-    t.fetch_scratch_slots = fetch_scratch_slots;
-    t.min_occupied_slots = slots;
-    t.has_remapped = slots < experts || fetch_scratch_slots > 0;
-    return t;
-}
 
 void seed(const Table& t, cudaStream_t stream) {
     validate(t);
@@ -555,11 +504,11 @@ void seed(const Table& t, cudaStream_t stream) {
     CUDA_CHECK(cudaGetLastError());
     for (int p = 0; p < t.plane_count; ++p) {
         const Plane& pl = t.planes[static_cast<std::size_t>(p)];
-        if (t.slots > 0) {
+        if (t.live_slots > 0) {
             std::byte* lru_dst =
-                pl.dst + static_cast<std::size_t>(t.fetch_scratch_slots) * pl.stride_bytes;
+                pl.dst + checked::mul(t.fetch_scratch_slots, pl.stride_bytes);
             CUDA_CHECK(cudaMemcpyAsync(lru_dst, pl.src,
-                                       static_cast<std::size_t>(t.slots) * pl.stride_bytes,
+                                       checked::mul(t.live_slots, pl.stride_bytes),
                                        cudaMemcpyDefault, stream));
         }
     }
