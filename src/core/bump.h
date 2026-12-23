@@ -24,16 +24,13 @@ struct Bump {
 
     template <class T = std::byte>
     T* alloc(std::size_t count, std::size_t align_bytes = 256) {
-        if (!math::is_pow2(align_bytes)) {
-            throw std::invalid_argument("bump: alignment must be a power of two");
-        }
         using Elem = std::conditional_t<std::is_void_v<T>, std::byte, T>;
         if (count > std::numeric_limits<std::size_t>::max() / sizeof(Elem)) {
             throw std::overflow_error("bump: allocation size overflow");
         }
         const std::size_t nbytes = count * sizeof(Elem);
-        const std::size_t at = math::align_up(offset, align_bytes);
-        if (at < offset || nbytes > std::numeric_limits<std::size_t>::max() - at) {
+        const std::size_t at = used_bytes(align_bytes);
+        if (nbytes > std::numeric_limits<std::size_t>::max() - at) {
             throw std::overflow_error("bump: offset overflow");
         }
         const std::size_t end = at + nbytes;
@@ -51,8 +48,13 @@ struct Bump {
         if (branch.offset > offset) offset = branch.offset;
     }
 
-    std::size_t used_bytes(std::size_t align_bytes = 256) const noexcept {
-        return math::align_up(offset, align_bytes);
+    std::size_t used_bytes(std::size_t align_bytes = 256) const {
+        if (!math::is_pow2(align_bytes)) {
+            throw std::invalid_argument("bump: alignment must be a power of two");
+        }
+        const std::size_t aligned = math::align_up(offset, align_bytes);
+        if (aligned < offset) throw std::overflow_error("bump: alignment overflow");
+        return aligned;
     }
 
     std::size_t limit_bytes() const noexcept { return limit; }

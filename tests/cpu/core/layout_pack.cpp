@@ -2,6 +2,7 @@
 #include "core/layout.h"
 #include "test_support.h"
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -40,6 +41,40 @@ void test_bump() {
     SEPPIA_TEST_THROWS(live.alloc<std::byte>(1), std::runtime_error);
     SEPPIA_TEST_THROWS(Bump::over(nullptr, 64), std::invalid_argument);
     SEPPIA_TEST_THROWS(m.alloc<float>(4, 3), std::invalid_argument);
+}
+
+void test_extent_limits() {
+    constexpr std::size_t k_max = std::numeric_limits<std::size_t>::max();
+    Bump m = Bump::measure();
+    SEPPIA_TEST_THROWS(m.used_bytes(0), std::invalid_argument);
+    SEPPIA_TEST_THROWS(m.used_bytes(3), std::invalid_argument);
+    SEPPIA_TEST_THROWS(m.alloc<uint64_t>(k_max / sizeof(uint64_t) + 1), std::overflow_error);
+    SEPPIA_TEST_EQ(m.offset, std::size_t{0});
+
+    for (std::size_t align = 1; align != 0; align <<= 1) {
+        const std::size_t last = k_max - (align - 1);
+        m = Bump::measure();
+        m.alloc(last - 1, 1);
+        SEPPIA_TEST_EQ(m.used_bytes(align), align == 1 ? last - 1 : last);
+        m.alloc(1, 1);
+        SEPPIA_TEST_EQ(m.used_bytes(align), last);
+        SEPPIA_TEST_THROWS(m.alloc(align, align), std::overflow_error);
+        SEPPIA_TEST_EQ(m.offset, last);
+        if (align == 1) continue;
+        m.alloc(1, 1);
+        SEPPIA_TEST_THROWS(m.used_bytes(align), std::overflow_error);
+        SEPPIA_TEST_THROWS(m.alloc(0, align), std::overflow_error);
+        SEPPIA_TEST_EQ(m.offset, last + 1);
+    }
+
+    std::array<layout::Slot, 2> slots{{{.bytes = k_max - 255}, {.bytes = 255}}};
+    SEPPIA_TEST_EQ(layout::pack_slots(slots).total_bytes, k_max);
+    slots[1].bytes = 256;
+    SEPPIA_TEST_THROWS(layout::pack_slots(slots), std::overflow_error);
+    ++slots[0].bytes;
+    SEPPIA_TEST_THROWS(layout::pack_slots(slots), std::overflow_error);
+    slots[1].birth = slots[1].death = 1;
+    SEPPIA_TEST_EQ(layout::pack_slots(slots).total_bytes, k_max - 254);
 }
 
 void verify_no_overlap(std::span<const layout::Slot> slots, const layout::Placement& p,
@@ -105,6 +140,7 @@ void test_pack_slots_validation() {
 int main() {
     return seppia::test::run("core_layout_pack", [] {
         test_bump();
+        test_extent_limits();
         test_pack_slots_reuse_and_persistent_counters();
         test_pack_slots_validation();
     });

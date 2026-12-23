@@ -1,5 +1,6 @@
 #include "core/layout.h"
 
+#include "core/bump.h"
 #include "core/math.h"
 
 #include <algorithm>
@@ -29,7 +30,7 @@ Placement pack_slots(std::span<const Slot> slots, std::size_t align_bytes) {
     }
 
     std::vector<std::size_t> order(slots.size());
-    std::iota(order.begin(), order.end(), 0);
+    std::iota(order.begin(), order.end(), std::size_t{0});
     std::stable_sort(order.begin(), order.end(), [&](std::size_t a, std::size_t b) {
         if (slots[a].bytes != slots[b].bytes) return slots[a].bytes > slots[b].bytes;
         return slots[a].birth < slots[b].birth;
@@ -53,17 +54,17 @@ Placement pack_slots(std::span<const Slot> slots, std::size_t align_bytes) {
             return result.offsets[a] < result.offsets[b];
         });
 
-        std::size_t offset = 0;
+        Bump cursor = Bump::measure();
         for (std::size_t j : rivals) {
-            const std::size_t aligned = math::align_up(offset, eff_align);
+            const std::size_t aligned = cursor.used_bytes(eff_align);
             if (aligned <= result.offsets[j] && slots[i].bytes <= result.offsets[j] - aligned) {
                 break;
             }
-            offset = std::max(offset, result.offsets[j] + slots[j].bytes);
+            cursor.offset = std::max(cursor.offset, result.offsets[j] + slots[j].bytes);
         }
-        offset = math::align_up(offset, eff_align);
-        result.offsets[i] = offset;
-        result.total_bytes = std::max(result.total_bytes, offset + slots[i].bytes);
+        cursor.alloc(slots[i].bytes, eff_align);
+        result.offsets[i] = cursor.offset - slots[i].bytes;
+        result.total_bytes = std::max(result.total_bytes, cursor.offset);
         placed.push_back(i);
     }
 
