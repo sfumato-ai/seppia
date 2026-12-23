@@ -54,7 +54,6 @@ inline constexpr int k_q4_max_top_k = 32;
 inline constexpr int k_shortlist_tier0 = 98304;
 inline constexpr int k_shortlist_hot_slots = 512;
 inline constexpr int k_max_shortlist_tiers = 4;
-inline constexpr std::size_t k_compact_q4_vram_headroom_bytes = std::size_t{256} << 20;
 inline constexpr int k_exl3_shortlist_hot_strips = 64;
 inline constexpr int k_exl3_shortlist_tail_strips = 4;
 inline constexpr int k_exl3_shortlist_tier0_strips = 324;
@@ -93,6 +92,13 @@ struct CompactQ4 {
     std::size_t bytes = 0;
 };
 
+constexpr bool should_build_compact_q4(std::size_t avail_vram_bytes,
+                                       std::size_t vram_reserve_bytes,
+                                       std::size_t compact_q4_bytes) noexcept {
+    return compact_q4_bytes > 0 && avail_vram_bytes >= vram_reserve_bytes &&
+           compact_q4_bytes <= avail_vram_bytes - vram_reserve_bytes;
+}
+
 struct ShortlistTierPlan {
     std::array<int, k_max_shortlist_tiers> vocabs{};
     int count = 0;
@@ -116,8 +122,12 @@ struct ShortlistTierPlan {
                                static_cast<std::size_t>(hot_slots()) * sizeof(int32_t)
                          : 0;
     }
-    constexpr CompactQ4 preferred() const noexcept {
-        return compact[1].bytes ? compact[1] : compact[0];
+    constexpr CompactQ4 preferred(std::size_t free_bytes = SIZE_MAX,
+                                  std::size_t reserve_bytes = 0) const noexcept {
+        for (auto it = compact.rbegin(); it != compact.rend(); ++it) {
+            if (should_build_compact_q4(free_bytes, reserve_bytes, it->bytes)) return *it;
+        }
+        return {};
     }
 };
 
@@ -182,27 +192,6 @@ constexpr ShortlistTierPlan plan_shortlist_tiers(int valid_vocab, int selector_t
     push_tier(mid);
     plan.vocabs[static_cast<std::size_t>(plan.count++)] = valid_vocab;
     return plan;
-}
-
-constexpr bool should_build_compact_q4(std::size_t avail_vram_bytes,
-                                       std::size_t vram_reserve_bytes,
-                                       std::size_t compact_q4_bytes) noexcept {
-    if (compact_q4_bytes == 0) return false;
-    std::size_t rem = avail_vram_bytes;
-    for (const std::size_t need :
-         {vram_reserve_bytes, compact_q4_bytes, k_compact_q4_vram_headroom_bytes}) {
-        if (rem < need) return false;
-        rem -= need;
-    }
-    return true;
-}
-
-constexpr CompactQ4 select_compact_q4(const ShortlistTierPlan& plan, std::size_t free_bytes,
-                                      std::size_t reserve_bytes) noexcept {
-    for (auto it = plan.compact.rbegin(); it != plan.compact.rend(); ++it) {
-        if (should_build_compact_q4(free_bytes, reserve_bytes, it->bytes)) return *it;
-    }
-    return {};
 }
 
 constexpr int bucket_batch_slots(int active_slots, int max_slots) noexcept {
@@ -337,8 +326,6 @@ inline void validate_shared_weights(const Config& cfg, const draft::SharedWeight
                  "dflash2: host embedding requires bf16 format");
 }
 
-inline constexpr std::size_t k_codebook_vram_headroom_bytes = std::size_t{512} << 20;
-
 struct CodebookLayout {
     std::size_t pred_data_off_bytes = 0;
     std::size_t pred_scale_off_bytes = 0;
@@ -358,8 +345,7 @@ constexpr bool should_use_host_codebooks(std::optional<bool> explicit_pref,
     if (explicit_pref.has_value()) return *explicit_pref;
     std::size_t rem = avail_vram_bytes;
     for (const std::size_t need :
-         {vram_reserve_bytes, dflash_base_vram_bytes, codebook_bytes,
-          k_codebook_vram_headroom_bytes}) {
+         {vram_reserve_bytes, dflash_base_vram_bytes, codebook_bytes}) {
         if (rem < need) return true;
         rem -= need;
     }
@@ -411,6 +397,28 @@ RuntimeFootprint estimate_dflash2_runtime_footprint(
     const Config& cfg, weights::DenseFormat weight_fmt,
     ShortlistMode mode = ShortlistMode::compact_q4, int vocab_override = 0, int target_vocab = 0,
     int max_ctx_tokens = 0, int full_ring_cap = k_min_full_ring_tokens);
+
+struct PlacementInput {
+    std::filesystem::path drafter_path;
+    gpu::Facts facts{};
+    weights::Dense unembed{};
+    weights::DenseFormat format = weights::DenseFormat::bf16;
+    int target_vocab = 0;
+    int max_ctx_tokens = 0;
+    int full_ring_cap = k_min_full_ring_tokens;
+    bool embed_on_host = false;
+    std::optional<bool> host_codebooks;
+    int max_tokens = 0;
+    int vocab_override = 0;
+
+    int effective_max_tokens(const Config& cfg) const noexcept {
+        return max_tokens > 0 ? std::min(max_tokens, cfg.num_draft_tokens()) : cfg.num_draft_tokens();
+    }
+};
+
+using MeasurePlacementsFn = std::vector<draft::Placement> (*)(const PlacementInput&);
+std::vector<draft::Placement> measure_placements(const PlacementInput& in);
+draft::Placement resize_placement(const Config& cfg, draft::Placement choice, int max_ctx_tokens);
 
 using ArchMatcherFn = bool (*)(std::string_view lower_arch) noexcept;
 

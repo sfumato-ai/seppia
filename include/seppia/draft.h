@@ -126,6 +126,24 @@ struct BatchProposeHandle {
 static_assert(std::is_trivially_copyable_v<BatchProposeHandle>);
 static_assert(!std::is_polymorphic_v<BatchProposeHandle>);
 
+struct Placement {
+    weights::DenseFormat format = weights::DenseFormat::bf16;
+    weights::DenseFormat codebook_format = weights::DenseFormat::bf16;
+    bool host_codebooks = false;
+    int compact_tier = -1;
+    int full_ring_cap = 0;
+    std::size_t device_bytes = 0;
+    std::size_t load_peak_bytes = 0;
+    std::size_t pinned_host_bytes = 0;
+    std::size_t neural_slot_bytes = 0;
+    int max_neural_slots = 0;
+    uint64_t source_id = 0;
+
+    constexpr bool operator==(const Placement&) const noexcept = default;
+};
+static_assert(std::is_trivially_copyable_v<Placement>);
+static_assert(!std::is_polymorphic_v<Placement>);
+
 struct Settings {
     float min_confidence = 0.8f;
     bool min_confidence_explicit = false;
@@ -145,6 +163,8 @@ struct Settings {
     int max_active_experts = 0;
     std::optional<std::filesystem::path> expert_profile_path;
     std::size_t vram_reserve_bytes = 0;
+    std::optional<Placement> placement;
+    int vocab_override = 0;
 };
 
 struct TreeDraftMeta {

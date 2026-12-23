@@ -62,10 +62,19 @@ struct CommitView {
     BatchCommitRings* commit_rings_dev = nullptr;
 };
 
+weights::Dense dispatch_weight(weights::Dense w) noexcept {
+    alignas(256) static constexpr std::byte k_aligned[256]{};
+    if (!w.data) {
+        w.data = k_aligned;
+        if (!w.scales && weights::dense_spec(w.format).needs_scales) w.scales = k_aligned;
+    }
+    return w;
+}
+
 bool can_fp8_a16_forward(const nn::Linear& lin, int rows) noexcept {
     if (rows <= 0 || lin.has_bias() || lin.w.format != weights::DenseFormat::fp8) return false;
     const int slice = std::min(rows, seppia::kernels::dense::k_fp8_a16_max_m);
-    return seppia::kernels::dense::supports_fp8_a16(lin.w, slice);
+    return seppia::kernels::dense::supports_fp8_a16(dispatch_weight(lin.w), slice);
 }
 
 void fp8_a16_forward(const nn::Linear& lin, nn::Ctx& c, nn::Tensor<const __nv_bfloat16> x,
@@ -188,8 +197,8 @@ void linear_forward(const nn::Linear& lin, nn::Ctx& c, nn::Tensor<const __nv_bfl
         x.rows <= nvfp4_native_max_m) {
         const int strip_m = std::min(x.rows, seppia::kernels::dense::k_mx_mma_max_m);
         if (lin.facts != nullptr && lin.paths != nullptr &&
-            seppia::kernels::dense::supports_block_gemm_120a(lin.w, x.rows, *lin.facts,
-                                                             *lin.paths)) {
+            seppia::kernels::dense::supports_block_gemm_120a(dispatch_weight(lin.w), x.rows,
+                                                             *lin.facts, *lin.paths)) {
             auto scope = c.scope();
             const std::size_t bg_bytes =
                 seppia::kernels::dense::block_gemm_120a_scratch_bytes(lin.w, x.rows);
@@ -202,7 +211,8 @@ void linear_forward(const nn::Linear& lin, nn::Ctx& c, nn::Tensor<const __nv_bfl
             return;
         }
         if (lin.facts != nullptr && lin.paths != nullptr &&
-            seppia::kernels::dense::supports_mx_mma(lin.w, strip_m, *lin.facts, *lin.paths)) {
+            seppia::kernels::dense::supports_mx_mma(dispatch_weight(lin.w), strip_m, *lin.facts,
+                                                  *lin.paths)) {
             auto scope = c.scope();
             const std::size_t mx_bytes = seppia::kernels::dense::mx_mma_scratch_bytes(
                 lin.out_features(), lin.in_features(), strip_m, *lin.facts);
@@ -220,7 +230,7 @@ void linear_forward(const nn::Linear& lin, nn::Ctx& c, nn::Tensor<const __nv_bfl
             }
             return;
         }
-        if (c.is_measuring()) {
+        if (c.is_measuring() && lin.facts == nullptr) {
             auto mx_m_sc = c.scope();
             gpu::Facts mf{};
             mf.sms = 188;
@@ -402,19 +412,10 @@ void mlp_run(const nn::Mlp& mlp, nn::Ctx& c, nn::Tensor<const __nv_bfloat16> x,
         mlp.fc1.w.rows == 2 * inter && x.rows >= 1 &&
         x.rows <= seppia::kernels::dense::k_max_batch_decode_m &&
         (mlp.fc1.w.cols & 255) == 0) {
-        std::optional<weights::Dense> w_gate;
-        std::optional<weights::Dense> w_up;
-        const bool can_fused = [&]() {
-            if (c.is_measuring()) {
-                return x.rows <= 2 || x.rows > seppia::kernels::dense::k_max_decode_m ||
-                       ((inter + 15) / 16) <= 512;
-            }
-            w_gate = weights::slice_rows(mlp.fc1.w, 0, inter);
-            w_up = weights::slice_rows(mlp.fc1.w, inter, inter);
-            return w_gate.has_value() && w_up.has_value() &&
-                   seppia::kernels::dense::supports_gemv_swiglu(*w_gate, *w_up, x.rows);
-        }();
-        if (can_fused) {
+        const auto w_gate = weights::slice_rows(mlp.fc1.w, 0, inter, c.is_measuring());
+        const auto w_up = weights::slice_rows(mlp.fc1.w, inter, inter, c.is_measuring());
+        if (w_gate && w_up && seppia::kernels::dense::supports_gemv_swiglu(
+                                  dispatch_weight(*w_gate), dispatch_weight(*w_up), x.rows)) {
             auto scope = c.scope();
             auto act_buf = c.alloc<__nv_bfloat16>(x.rows, inter);
             if (!c.is_measuring()) {
@@ -785,8 +786,8 @@ void run_draft_graph(const DraftView& v, nn::Ctx& c) {
             const bool can_gemv = seppia::kernels::dense::supports_gemv(pruned_hw, gemv_strip);
             const bool can_mx_head =
                 !can_gemv && v.lm_head.facts != nullptr && v.lm_head.paths != nullptr &&
-                seppia::kernels::dense::supports_mx_mma(pruned_hw, mx_strip, *v.lm_head.facts,
-                                                        *v.lm_head.paths);
+                seppia::kernels::dense::supports_mx_mma(dispatch_weight(pruned_hw), mx_strip,
+                                                        *v.lm_head.facts, *v.lm_head.paths);
             if (can_gemv) {
                 auto logits = c.alloc<float>(gemv_strip, pruned_hw.rows);
                 auto stage_vals = c.alloc<float>(gemv_strip, k_topk_chunks * top_k);
@@ -836,7 +837,7 @@ void run_draft_graph(const DraftView& v, nn::Ctx& c) {
                     }
                 }
             } else {
-                if (c.is_measuring() &&
+                if (c.is_measuring() && v.lm_head.facts == nullptr &&
                     (pruned_hw.format == weights::DenseFormat::bf16 ||
                      pruned_hw.format == weights::DenseFormat::nvfp4 ||
                      pruned_hw.format == weights::DenseFormat::mxfp8 ||
@@ -982,6 +983,7 @@ void run_commit_graph(const CommitView& v, nn::Ctx& c, const __nv_bfloat16* taps
                       const BatchCommitSegment* segments, int segment_count,
                       FillRingsFn&& fill_rings) {
     if (rows <= 0) return;
+    auto commit_scope = c.scope();
     const Config& cfg = *v.cfg;
     const int hidden = cfg.hidden_size;
     const int kv_dim = cfg.kv_dim();
@@ -1030,6 +1032,62 @@ void run_commit_graph(const CommitView& v, nn::Ctx& c, const __nv_bfloat16* taps
 }
 
 }  // namespace
+
+Scratch measure_scratch(const Config& cfg, const WeightSet& core, const PlacementInput& in,
+                        const ShortlistTierPlan& plan, CompactQ4 compact) {
+    Scratch out{};
+    const CommitView cv{&cfg, 0, {}, core.fc, core.hidden_norm, core.layers, nullptr};
+    for (int rows = 1; rows <= k_ctx_chunk_rows; ++rows) {
+        auto c = nn::Ctx::measure();
+        run_commit_graph(cv, c, nullptr, rows, nullptr, 0, nullptr, 0, [](int, BatchCommitRings&) {});
+        out.commit = std::max(out.commit, c.total_bytes());
+    }
+
+    static constexpr int32_t k_map = 0;
+    static BatchDeviceParams batch{};
+    static const __nv_bfloat16 k_embed{};
+    DraftView dv{};
+    dv.cfg = &cfg;
+    dv.global_valid_vocab = plan.vocabs[static_cast<std::size_t>(plan.count - 1)];
+    dv.embed.table = {nullptr, nullptr, nullptr, nullptr, cfg.vocab_size, cfg.hidden_size, 0,
+                      weights::DenseFormat::bf16};
+    dv.embed_stage_dev = in.embed_on_host ? &k_embed : nullptr;
+    dv.lm_head = {in.unembed, core.fc.facts, core.fc.paths, k_blas_ws_bytes};
+    dv.final_norm = core.final_norm;
+    dv.selector_proj = core.selector_proj;
+    dv.layers = core.layers;
+    const auto measure = [&]() {
+        auto c = nn::Ctx::measure();
+        run_draft_graph(dv, c);
+        out.draft = std::max(out.draft, c.total_bytes());
+    };
+    for (int t = 0; t < plan.count; ++t) {
+        const bool pruned = t < plan.count - 1;
+        dv.valid_vocab = plan.vocabs[static_cast<std::size_t>(t)];
+        dv.row_map_dev = pruned && !plan.total_strips ? &k_map : nullptr;
+        dv.strip_map_dev = pruned && plan.total_strips ? &k_map : nullptr;
+        dv.map_strips = dv.strip_map_dev ? dv.valid_vocab / 128 : 0;
+        dv.compact_q4_dev = t <= compact.tier ? &k_map : nullptr;
+        dv.compact_q4_prefix_vocab = dv.compact_q4_dev ? dv.valid_vocab - plan.hot_slots() : 0;
+        dv.batch_params = nullptr;
+        const int limit = in.effective_max_tokens(cfg);
+        for (int pred = 1; pred <= limit; ++pred) {
+            dv.max_tokens = pred;
+            measure();
+        }
+        if (cfg.num_layers > k_max_batch_layers) continue;
+        dv.batch_params = &batch;
+        for (int slots = 1; slots <= k_max_batch_draft_slots; ++slots) {
+            dv.batch_num_slots = slots;
+            const int max_block = std::min(cfg.block_size, k_max_batch_draft_rows / slots);
+            for (int block = 2; block <= max_block; ++block) {
+                dv.batch_block_size = block;
+                measure();
+            }
+        }
+    }
+    return out;
+}
 
 std::size_t measure_draft_scratch_bytes(const Config& cfg, weights::DenseFormat weight_format,
                                         const weights::Dense& unembed, int valid_vocab,

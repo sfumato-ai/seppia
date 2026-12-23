@@ -1,7 +1,6 @@
 #pragma once
 
 #include "core/graph.h"
-#include "core/heap.h"
 #include "core/memory.h"
 #include "core/stream.h"
 #include "models/common/dflash2/kernels.h"
@@ -44,7 +43,7 @@ struct LayerWeights {
     __nv_bfloat16* k_ring = nullptr;
     __nv_bfloat16* v_ring = nullptr;
 
-    bool has_split_qkv() const noexcept { return q_proj.w.data != nullptr; }
+    bool has_split_qkv() const noexcept { return q_proj.out_features() > 0; }
 };
 
 static_assert(std::is_trivially_copyable_v<LayerWeights>);
@@ -218,8 +217,10 @@ class DFlash2 final : public draft::Drafter {
     std::size_t scratch_bytes() const noexcept { return scratch_bytes_; }
     bool codebooks_on_host() const noexcept { return codebooks_on_host_; }
     std::size_t codebook_bytes() const noexcept { return codebook_bytes_; }
-    std::size_t heap_bytes() const noexcept { return heap_.used_bytes(); }
-    std::size_t workspace_bytes() const noexcept override { return heap_.used_bytes(); }
+    std::size_t heap_bytes() const noexcept { return arena_.bytes(); }
+    std::size_t workspace_bytes() const noexcept override {
+        return arena_.bytes() + compact_q4_buf_.bytes();
+    }
     int length() const noexcept { return length_; }
     int compact_q4_vocab() const noexcept { return compact_q4_vocab_; }
     int num_shortlist_tiers() const noexcept { return num_tiers_; }
@@ -270,7 +271,7 @@ class DFlash2 final : public draft::Drafter {
         int32_t* strip_map_dev = nullptr;
     };
 
-    void init_shortlist(const ShortlistTierPlan& plan, Stream stream);
+    void init_shortlist(const ShortlistTierPlan& plan, CompactQ4 chosen, Stream stream);
     void observe_tokens(std::span<const int32_t> tokens) noexcept;
     void sync_active_shortlist(Stream stream);
     void run_draft_pass(nn::Ctx& c, int tier_idx, bool tree_mode = false, int num_slots = 0,
@@ -317,7 +318,7 @@ class DFlash2 final : public draft::Drafter {
     uint64_t fingerprint_hash_ = 0;
     Stream last_stream_ = nullptr;
 
-    cuda::Heap heap_;
+    cuda::DeviceBuffer arena_;
     cuda::PinnedHost codebooks_host_{};
     bool codebooks_on_host_ = false;
     std::size_t codebook_bytes_ = 0;
@@ -395,7 +396,6 @@ class DFlash2 final : public draft::Drafter {
 
     cuda::DeviceBuffer compact_q4_buf_;
     int compact_q4_vocab_ = 0;
-    std::size_t vram_reserve_bytes_ = 0;
 
     int slot_count_ = 1;
     bool slots_initialized_ = false;

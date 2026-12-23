@@ -1170,7 +1170,7 @@ void test_invariant4_dflash2_workspace_cap(CheckLog& log) {
 
     constexpr std::size_t k_base = 500 * k_mib;
     constexpr std::size_t k_reserve = 256 * k_mib;
-    const std::size_t exact = k_reserve + k_base + i4.total_bytes + k_codebook_vram_headroom_bytes;
+    const std::size_t exact = k_reserve + k_base + i4.total_bytes;
     log.check(!should_use_host_codebooks(std::nullopt, exact, k_reserve, k_base, i4.total_bytes),
               "inv4_dflash2_host", "exact fit triggered host codebooks");
     log.check(should_use_host_codebooks(std::nullopt, exact - 1, k_reserve, k_base, i4.total_bytes),

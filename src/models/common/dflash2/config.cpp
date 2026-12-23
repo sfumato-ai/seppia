@@ -118,10 +118,26 @@ std::size_t Config::total_kv_ring_bytes(int max_ctx_tokens, int full_ring_cap,
     return total;
 }
 
+draft::Placement resize_placement(const Config& cfg, draft::Placement choice, int max_ctx_tokens) {
+    SEPPIA_CHECK(max_ctx_tokens > 0 && choice.full_ring_cap >= 0,
+                 "dflash2: invalid placement context");
+    const auto old = with_checkpoint(0, choice.neural_slot_bytes);
+    const auto slot = cfg.total_kv_ring_bytes(max_ctx_tokens, choice.full_ring_cap);
+    SEPPIA_CHECK(old > 0 && slot > 0 && old <= choice.device_bytes &&
+                     choice.device_bytes <= choice.load_peak_bytes &&
+                     (choice.neural_slot_bytes % 256u) == 0 && (slot % 256u) == 0,
+                 "dflash2: invalid ring placement");
+    choice.device_bytes = with_checkpoint(choice.device_bytes - old, slot);
+    choice.load_peak_bytes = with_checkpoint(choice.load_peak_bytes - old, slot);
+    choice.neural_slot_bytes = slot;
+    return choice;
+}
+
 void Config::validate() const {
     SEPPIA_CHECK(hidden_size > 0 && (hidden_size % 8) == 0,
                  "dflash2: hidden_size must be positive and divisible by 8");
-    SEPPIA_CHECK(intermediate_size > 0, "dflash2: intermediate_size must be positive");
+    SEPPIA_CHECK(intermediate_size > 0 && intermediate_size <= std::numeric_limits<int>::max() / 2,
+                 "dflash2: invalid gated projection width");
     SEPPIA_CHECK(num_layers > 0, "dflash2: num_layers must be positive");
     SEPPIA_CHECK(num_attention_heads > 0 && num_kv_heads > 0 &&
                      (num_attention_heads % num_kv_heads) == 0,
@@ -131,6 +147,8 @@ void Config::validate() const {
     SEPPIA_CHECK(num_attention_heads + 2LL * num_kv_heads <=
                      std::numeric_limits<int>::max() / head_dim,
                  "dflash2: attention projection width overflow");
+    SEPPIA_CHECK(kv_dim() <= std::numeric_limits<int>::max() / (2 * k_max_batch_draft_rows),
+                 "dflash2: KV projection stride overflow");
     SEPPIA_CHECK(vocab_size > 0, "dflash2: vocab_size must be positive");
     SEPPIA_CHECK(block_size >= 2 && block_size <= k_max_block_size,
                  "dflash2: block_size out of supported range [2, 16]");
@@ -138,7 +156,10 @@ void Config::validate() const {
                  "dflash2: mask_token_id out of vocab range");
     SEPPIA_CHECK(rms_norm_eps > 0.0f, "dflash2: rms_norm_eps must be positive");
     SEPPIA_CHECK(rope_theta > 1.0f, "dflash2: rope_theta must be > 1");
-    SEPPIA_CHECK(!target_layer_ids.empty(), "dflash2: target_layer_ids must not be empty");
+    SEPPIA_CHECK(!target_layer_ids.empty() &&
+                     target_layer_ids.size() <= static_cast<std::size_t>(
+                         std::numeric_limits<int>::max() / hidden_size),
+                 "dflash2: invalid tap projection width");
     if (!layer_is_sliding.empty()) {
         SEPPIA_CHECK(static_cast<int>(layer_is_sliding.size()) == num_layers,
                      "dflash2: layer_types length must match num_hidden_layers");
@@ -158,6 +179,8 @@ void Config::validate() const {
                      "dflash2: conv_kernel_size exceeds max supported taps");
         SEPPIA_CHECK(conv_group_size > 0 && (hidden_size % conv_group_size) == 0,
                      "dflash2: conv_group_size must divide hidden_size");
+        SEPPIA_CHECK(conv_num_groups() <= std::numeric_limits<int>::max() / (2 * conv_kernel_size),
+                     "dflash2: convolution projection width overflow");
     }
     SEPPIA_CHECK(selector_rank > 0 && selector_rank <= k_max_selector_rank,
                  "dflash2: selector_rank out of supported range");
@@ -606,12 +629,7 @@ RuntimeFootprint estimate_dflash2_runtime_footprint(
     const ShortlistTierPlan shortlist = plan_shortlist_tiers(
         cfg.effective_vocab(target_vocab), cfg.selector_top_k, cfg.hidden_size, vocab_override, mode);
     out.bytes = with_checkpoint(total + shortlist.map_bytes(), out.neural_slot_bytes);
-    const std::size_t preferred = shortlist.preferred().bytes;
-    const std::size_t compact_budget =
-        preferred > 0 ? preferred + k_compact_q4_vram_headroom_bytes : 0;
-    out.headroom_bytes = cfg.vocab_size > 0 && cfg.selector_rank > 0
-                             ? std::max(k_codebook_vram_headroom_bytes, compact_budget)
-                             : compact_budget;
+    out.headroom_bytes = shortlist.preferred().bytes;
     return out;
 }
 

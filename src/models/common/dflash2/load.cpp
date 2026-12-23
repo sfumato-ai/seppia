@@ -1,5 +1,6 @@
 #include "models/common/dflash2/internal.h"
 
+#include "core/bump.h"
 #include "core/check.h"
 #include "core/checkpoint.h"
 #include "core/convert.h"
@@ -25,10 +26,12 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 #include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace seppia::dflash2 {
@@ -79,6 +82,37 @@ void upload_tensor_as_bf16(const checkpoint::Bundle& bundle, const checkpoint::T
     };
     uploader.upload(std::span<const cuda::UploadSlice>(&slice, 1), stream);
 }
+
+struct Upload {
+    cuda::DeviceBuffer& stage;
+    cuda::Uploader& uploader;
+    Stream stream;
+};
+
+struct WeightPass {
+    Bump heap = Bump::measure();
+    std::size_t stage_bytes = 0;
+    Upload* io = nullptr;
+
+    void* stage(std::size_t bytes) {
+        stage_bytes = std::max(stage_bytes, bytes);
+        if (!io) return nullptr;
+        SEPPIA_CHECK(bytes <= io->stage.bytes(), "dflash2: conversion stage overflow");
+        return io->stage.data();
+    }
+
+    void raw(const checkpoint::TensorInfo& t, void* dst, std::size_t off = 0) const {
+        if (io) upload_raw_tensor(t, static_cast<std::byte*>(dst) + off, io->uploader, io->stream);
+    }
+
+    void bf16(const checkpoint::Bundle& bundle, const checkpoint::TensorInfo& t, void* dst,
+              std::size_t off = 0) const {
+        if (io) {
+            upload_tensor_as_bf16(bundle, t, static_cast<std::byte*>(dst) + off, io->uploader,
+                                  io->stream);
+        }
+    }
+};
 
 struct DenseSliceBytes {
     std::size_t data_bytes = 0;
@@ -139,7 +173,7 @@ void quantize_dense_bf16(const void* bf16_dev, int rows, int cols, weights::Dens
 
 weights::Dense load_nvfp4_matrix(const checkpoint::Bundle& bundle,
                                  const model::Nvfp4DenseNames& names, int rows, int cols,
-                                 cuda::Heap& heap, cuda::Uploader& uploader, Stream stream) {
+                                 WeightPass& pass) {
     const checkpoint::TensorInfo& tw = bundle.require(names.weight);
     const checkpoint::TensorInfo& ts = bundle.require(names.weight_scale);
     const DenseSliceBytes slice = dense_slice_bytes(rows, cols, weights::DenseFormat::nvfp4);
@@ -148,10 +182,10 @@ weights::Dense load_nvfp4_matrix(const checkpoint::Bundle& bundle,
     SEPPIA_CHECK(ts.storage == weights::Storage::fp8_e4m3 && ts.bytes == slice.scale_bytes,
                  "dflash2: nvfp4 scale size mismatch for " + names.weight_scale);
     const model::Nvfp4DenseScales scales = model::read_nvfp4_dense_scales(bundle, names);
-    void* w_dst = heap.alloc(slice.data_bytes, 256);
-    void* s_dst = heap.alloc(slice.scale_bytes, 256);
-    upload_raw_tensor(tw, w_dst, uploader, stream);
-    upload_raw_tensor(ts, s_dst, uploader, stream);
+    void* w_dst = pass.heap.alloc(slice.data_bytes, 256);
+    void* s_dst = pass.heap.alloc(slice.scale_bytes, 256);
+    pass.raw(tw, w_dst);
+    pass.raw(ts, s_dst);
     weights::Dense out{};
     out.data = w_dst;
     out.scales = s_dst;
@@ -167,8 +201,7 @@ weights::Dense load_nvfp4_matrix(const checkpoint::Bundle& bundle,
 
 std::optional<weights::Dense> try_load_stacked_nvfp4(
     const checkpoint::Bundle& bundle, std::span<const model::Nvfp4DenseNames> names_list,
-    std::span<const int> row_counts, int cols, cuda::Heap& heap, cuda::Uploader& uploader,
-    Stream stream) {
+    std::span<const int> row_counts, int cols, WeightPass& pass) {
     int total_rows = 0;
     model::Nvfp4DenseScales ref{};
     auto close_f32 = [](float a, float b) noexcept {
@@ -187,8 +220,8 @@ std::optional<weights::Dense> try_load_stacked_nvfp4(
     }
     const DenseSliceBytes total_slice =
         dense_slice_bytes(total_rows, cols, weights::DenseFormat::nvfp4);
-    auto* w_dst = static_cast<std::byte*>(heap.alloc(total_slice.data_bytes, 256));
-    auto* s_dst = static_cast<std::byte*>(heap.alloc(total_slice.scale_bytes, 256));
+    auto* w_dst = static_cast<std::byte*>(pass.heap.alloc(total_slice.data_bytes, 256));
+    auto* s_dst = static_cast<std::byte*>(pass.heap.alloc(total_slice.scale_bytes, 256));
     std::size_t w_off = 0;
     std::size_t s_off = 0;
     for (std::size_t i = 0; i < names_list.size(); ++i) {
@@ -201,8 +234,8 @@ std::optional<weights::Dense> try_load_stacked_nvfp4(
         SEPPIA_CHECK(ts.storage == weights::Storage::fp8_e4m3 && ts.bytes == part.scale_bytes,
                      "dflash2: nvfp4 stacked scale size mismatch for " +
                          names_list[i].weight_scale);
-        upload_raw_tensor(tw, w_dst + w_off, uploader, stream);
-        upload_raw_tensor(ts, s_dst + s_off, uploader, stream);
+        pass.raw(tw, w_dst, w_off);
+        pass.raw(ts, s_dst, s_off);
         w_off += part.data_bytes;
         s_off += part.scale_bytes;
     }
@@ -221,21 +254,20 @@ std::optional<weights::Dense> try_load_stacked_nvfp4(
 
 weights::Dense load_raw_quant_stacked(std::span<const checkpoint::TensorInfo* const> entries,
                                       std::span<const int> row_counts, int cols,
-                                      weights::DenseFormat fmt, cuda::Heap& heap,
-                                      cuda::Uploader& uploader, Stream stream) {
+                                      weights::DenseFormat fmt, WeightPass& pass) {
     int total_rows = 0;
     for (std::size_t i = 0; i < entries.size(); ++i) {
         check_tensor_shape(*entries[i], {row_counts[i], cols});
         total_rows += row_counts[i];
     }
     const DenseSliceBytes total_slice = dense_slice_bytes(total_rows, cols, fmt);
-    auto* dst = static_cast<std::byte*>(heap.alloc(total_slice.data_bytes, 256));
+    auto* dst = static_cast<std::byte*>(pass.heap.alloc(total_slice.data_bytes, 256));
     std::size_t off = 0;
     for (std::size_t i = 0; i < entries.size(); ++i) {
         const DenseSliceBytes part = dense_slice_bytes(row_counts[i], cols, fmt);
         SEPPIA_CHECK(entries[i]->bytes == part.data_bytes,
                      "dflash2: quantized tensor byte size mismatch for " + entries[i]->name);
-        upload_raw_tensor(*entries[i], dst + off, uploader, stream);
+        pass.raw(*entries[i], dst, off);
         off += part.data_bytes;
     }
     return weights::Dense{dst, nullptr, nullptr, nullptr, total_rows, cols, 0, fmt};
@@ -244,9 +276,7 @@ weights::Dense load_raw_quant_stacked(std::span<const checkpoint::TensorInfo* co
 weights::Dense load_stacked_dense(const checkpoint::Bundle& bundle,
                                   std::span<const checkpoint::TensorInfo* const> entries,
                                   std::span<const int> row_counts, int cols,
-                                  weights::DenseFormat fmt, cuda::Heap& heap,
-                                  cuda::DeviceBuffer& stage, cuda::Uploader& uploader,
-                                  Stream stream, int int4_group_elems = 128,
+                                  weights::DenseFormat fmt, WeightPass& pass, int int4_group_elems = 128,
                                   bool allow_raw_quant = true) {
     bool all_same_quant =
         allow_raw_quant && !entries.empty() && !weights::is_float_storage(entries[0]->storage);
@@ -255,8 +285,7 @@ weights::Dense load_stacked_dense(const checkpoint::Bundle& bundle,
     }
     if (all_same_quant) {
         if (const auto raw_fmt = model::storage_to_dense(entries[0]->storage); raw_fmt.has_value()) {
-            return load_raw_quant_stacked(entries, row_counts, cols, *raw_fmt, heap, uploader,
-                                          stream);
+            return load_raw_quant_stacked(entries, row_counts, cols, *raw_fmt, pass);
         }
     }
 
@@ -268,61 +297,44 @@ weights::Dense load_stacked_dense(const checkpoint::Bundle& bundle,
     const DenseSliceBytes slice = dense_slice_bytes(total_rows, cols, fmt, int4_group_elems);
     const std::size_t bf16_bytes =
         static_cast<std::size_t>(total_rows) * static_cast<std::size_t>(cols) * sizeof(uint16_t);
-    void* bf16_dst =
-        (fmt == weights::DenseFormat::bf16) ? heap.alloc(slice.data_bytes, 256) : stage.data();
-    SEPPIA_CHECK(fmt == weights::DenseFormat::bf16 || stage.bytes() >= bf16_bytes,
-                 "dflash2: staging buffer too small for stacked matrix");
+    void* bf16_dst = fmt == weights::DenseFormat::bf16 ? pass.heap.alloc(slice.data_bytes)
+                                                        : pass.stage(bf16_bytes);
 
     std::size_t off_bytes = 0;
     for (std::size_t i = 0; i < entries.size(); ++i) {
         const std::size_t part_bytes = static_cast<std::size_t>(row_counts[i]) *
                                        static_cast<std::size_t>(cols) * sizeof(uint16_t);
-        upload_tensor_as_bf16(bundle, *entries[i], static_cast<std::byte*>(bf16_dst) + off_bytes,
-                              uploader, stream);
+        pass.bf16(bundle, *entries[i], bf16_dst, off_bytes);
         off_bytes += part_bytes;
     }
 
     if (fmt == weights::DenseFormat::bf16) {
         return weights::Dense{bf16_dst, nullptr, nullptr, nullptr, total_rows, cols, 0, fmt};
     }
-    void* q_dst = heap.alloc(slice.data_bytes, 256);
-    void* s_dst = heap.alloc(slice.scale_bytes, 256);
-    quantize_dense_bf16(stage.data(), total_rows, cols, fmt, int4_group_elems, q_dst, s_dst,
-                        stream);
+    void* q_dst = pass.heap.alloc(slice.data_bytes, 256);
+    void* s_dst = pass.heap.alloc(slice.scale_bytes, 256);
+    if (pass.io) {
+        quantize_dense_bf16(bf16_dst, total_rows, cols, fmt, int4_group_elems, q_dst, s_dst,
+                            pass.io->stream);
+    }
     const int group_elems = (fmt == weights::DenseFormat::int4) ? int4_group_elems : 0;
     return weights::Dense{q_dst, s_dst, nullptr, nullptr, total_rows, cols, group_elems, fmt};
 }
 
 weights::Dense load_dense_matrix(const checkpoint::Bundle& bundle, std::string_view logical_name,
                                  int rows, int cols, weights::DenseFormat fallback_fmt,
-                                 cuda::Heap& heap, cuda::DeviceBuffer& stage,
-                                 cuda::Uploader& uploader, Stream stream,
+                                 WeightPass& pass,
                                  int int4_group_elems = 128) {
     if (const auto nv = detect_nvfp4_module(bundle, logical_name); nv.has_value()) {
-        return load_nvfp4_matrix(bundle, *nv, rows, cols, heap, uploader, stream);
+        return load_nvfp4_matrix(bundle, *nv, rows, cols, pass);
     }
     const checkpoint::TensorInfo& ti = require_tensor(bundle, logical_name);
     const checkpoint::TensorInfo* entries[1] = {&ti};
     const int row_counts[1] = {rows};
-    return load_stacked_dense(bundle, entries, row_counts, cols, fallback_fmt, heap, stage,
-                              uploader, stream, int4_group_elems);
+    return load_stacked_dense(bundle, entries, row_counts, cols, fallback_fmt, pass, int4_group_elems);
 }
 
-weights::DenseFormat inspect_tensor_dense_format(const checkpoint::Bundle& bundle,
-                                                 std::string_view logical_name,
-                                                 weights::DenseFormat float_target_fmt) {
-    if (detect_nvfp4_module(bundle, logical_name).has_value()) {
-        return weights::DenseFormat::nvfp4;
-    }
-    if (const auto* t = find_tensor(bundle, logical_name)) {
-        if (!weights::is_float_storage(t->storage)) {
-            if (const auto fmt = model::storage_to_dense(t->storage); fmt.has_value()) {
-                return *fmt;
-            }
-        }
-    }
-    return float_target_fmt;
-}
+constexpr int k_max_cb_chunk_rows = 16384;
 
 std::size_t codebook_quant_stage_bytes(int rows, int cols, weights::DenseFormat fmt) {
     constexpr std::size_t k_align_bytes = 256;
@@ -364,21 +376,8 @@ weights::Dense load_codebook_to_host(const checkpoint::Bundle& bundle,
     }
 
     constexpr std::size_t k_align_bytes = 256;
-    constexpr int k_max_chunk_rows = 16384;
     const DenseSliceBytes row_slice = dense_slice_bytes(1, cols, fmt);
-    const std::size_t per_row_bytes = row_bf16_bytes + row_slice.data_bytes + row_slice.scale_bytes;
-    const std::size_t max_rows = static_cast<std::size_t>(std::min(rows, k_max_chunk_rows));
-    std::size_t fit_rows = 0;
-    if (codebook_quant_stage_bytes(static_cast<int>(max_rows), cols, fmt) <= stage.bytes()) {
-        fit_rows = max_rows;
-    } else {
-        const std::size_t max_pad = 3u * (k_align_bytes - 1u);
-        fit_rows = stage.bytes() > max_pad ? ((stage.bytes() - max_pad) / per_row_bytes) : 0;
-        if (fit_rows == 0 && codebook_quant_stage_bytes(1, cols, fmt) <= stage.bytes()) {
-            fit_rows = 1;
-        }
-    }
-    const int chunk_rows = static_cast<int>(std::min(max_rows, fit_rows));
+    const int chunk_rows = std::min(rows, k_max_cb_chunk_rows);
     SEPPIA_CHECK(chunk_rows > 0 &&
                      codebook_quant_stage_bytes(chunk_rows, cols, fmt) <= stage.bytes(),
                  "dflash2: staging buffer too small for host codebook chunk");
@@ -429,16 +428,413 @@ weights::Dense load_codebook_to_host(const checkpoint::Bundle& bundle,
                           fmt};
 }
 
+struct Codebooks {
+    weights::Dense pred{};
+    weights::Dense succ{};
+};
+
+Codebooks load_codebooks(const Config& cfg, const checkpoint::Bundle& bundle,
+                         weights::DenseFormat fmt, const CodebookLayout& layout, bool host,
+                         WeightPass& pass, std::byte* pinned = nullptr, std::byte* mapped = nullptr) {
+    const auto load = [&](const char* key, std::size_t data_off, std::size_t scale_off) {
+        const auto& t = require_tensor(bundle, key);
+        const int rows = cfg.vocab_size;
+        const int cols = cfg.selector_rank;
+        if (!host) {
+            return load_stacked_dense(bundle, std::array{&t}, std::array{rows}, cols, fmt, pass,
+                                      128, false);
+        }
+        check_tensor_shape(t, {rows, cols});
+        if (fmt != weights::DenseFormat::bf16) {
+            pass.stage(codebook_quant_stage_bytes(std::min(rows, k_max_cb_chunk_rows), cols, fmt));
+        }
+        if (!pass.io) return weights::Dense{};
+        SEPPIA_CHECK(pinned && mapped, "dflash2: missing host codebook buffers");
+        return load_codebook_to_host(bundle, t, rows, cols, fmt, pinned + data_off,
+                                     layout.scale_bytes ? pinned + scale_off : nullptr,
+                                     mapped + data_off, layout.scale_bytes ? mapped + scale_off : nullptr,
+                                     pass.io->stage, pass.io->uploader, pass.io->stream);
+    };
+    return {load("candidate_selector.predecessor_codebook", layout.pred_data_off_bytes,
+                  layout.pred_scale_off_bytes),
+            load("candidate_selector.successor_codebook", layout.succ_data_off_bytes,
+                  layout.succ_scale_off_bytes)};
+}
+
 const __nv_bfloat16* load_bf16_tensor(const checkpoint::Bundle& bundle,
                                       const checkpoint::TensorInfo& t,
-                                      std::initializer_list<int64_t> want, cuda::Heap& heap,
-                                      cuda::Uploader& uploader, Stream stream) {
+                                      std::initializer_list<int64_t> want, WeightPass& pass) {
     check_tensor_shape(t, want);
     std::size_t elems = 1;
     for (int64_t d : want) elems *= static_cast<std::size_t>(d);
-    void* dst = heap.alloc(elems * sizeof(uint16_t), 256);
-    upload_tensor_as_bf16(bundle, t, dst, uploader, stream);
+    void* dst = pass.heap.alloc(elems * sizeof(uint16_t), 256);
+    pass.bf16(bundle, t, dst);
     return static_cast<const __nv_bfloat16*>(dst);
+}
+
+WeightSet load_weights(const Config& cfg, const checkpoint::Bundle& bundle,
+                       weights::DenseFormat format, const gpu::Facts& facts,
+                       const gpu::Paths& paths, WeightPass& pass) {
+    WeightSet out{};
+    const int hidden = cfg.hidden_size;
+    const int inter = cfg.intermediate_size;
+    const int q_dim = cfg.q_dim();
+    const int kv_dim = cfg.kv_dim();
+    const int tap_cols = cfg.num_taps() * hidden;
+    const int conv_taps = cfg.conv_kernel_size;
+    const int conv_proj_out = cfg.conv_proj_out();
+
+    const weights::DenseFormat ctx_proj_fmt =
+        (format == weights::DenseFormat::int8 && facts.has_fp8 && (tap_cols % 16) == 0 &&
+         (hidden % 16) == 0 && (q_dim % 16) == 0 && (kv_dim % 16) == 0)
+            ? weights::DenseFormat::fp8
+            : format;
+    const bool use_int4_g32_heavy =
+        format != weights::DenseFormat::bf16 && (hidden % 128) == 0 && (q_dim % 128) == 0 &&
+        (inter % 128) == 0;
+    const weights::DenseFormat float_heavy_fmt =
+        use_int4_g32_heavy ? weights::DenseFormat::int4 : format;
+    const int heavy_grp = use_int4_g32_heavy ? 32 : 128;
+
+    const bool native_nvfp4_heavy =
+        detect_nvfp4_module(bundle, "layers.0.mlp.down_proj.weight").has_value();
+    const weights::DenseFormat conv_proj_target =
+        native_nvfp4_heavy
+            ? ((facts.has_fp8 && format != weights::DenseFormat::bf16 &&
+                (hidden % 16) == 0 && (conv_proj_out % 16) == 0)
+                   ? weights::DenseFormat::fp8
+                   : weights::DenseFormat::bf16)
+            : format;
+    const weights::DenseFormat selector_proj_target =
+        native_nvfp4_heavy ? weights::DenseFormat::bf16 : format;
+    const auto linear = [&](const weights::Dense& w) {
+        return nn::Linear{w, nullptr, &facts, &paths, k_ctx_chunk_rows, k_blas_ws_bytes};
+    };
+    const auto matrix = [&](const std::string& name, int rows, int cols, weights::DenseFormat fmt,
+                            int group = 128) {
+        return linear(load_dense_matrix(bundle, name, rows, cols, fmt, pass, group));
+    };
+    const auto norm = [&](const std::string& name, int dim) {
+        return nn::RmsNorm<__nv_bfloat16>{
+            load_bf16_tensor(bundle, require_tensor(bundle, name), {dim}, pass), cfg.rms_norm_eps};
+    };
+    bool logged_nvfp4_mismatch = false;
+    const auto stack = [&]<std::size_t N>(const std::array<std::string, N>& names,
+                                         const std::array<int, N>& rows, weights::DenseFormat fmt,
+                                         int group = 128) -> std::optional<weights::Dense> {
+        std::array<model::Nvfp4DenseNames, N> parts{};
+        std::size_t native = 0;
+        for (std::size_t i = 0; i < N; ++i) {
+            if (const auto nv = detect_nvfp4_module(bundle, names[i])) {
+                parts[i] = *nv;
+                ++native;
+            }
+        }
+        if (native) {
+            if (native != N) return std::nullopt;
+            auto stacked = try_load_stacked_nvfp4(bundle, parts, rows, hidden, pass);
+            if (!stacked && pass.io && !logged_nvfp4_mismatch) {
+                perf::state().note("dflash2_nvfp4_scale2_mismatch",
+                                   "nvfp4 scales differ; using split projections");
+                logged_nvfp4_mismatch = true;
+            }
+            return stacked;
+        }
+        std::array<const checkpoint::TensorInfo*, N> entries{};
+        for (std::size_t i = 0; i < N; ++i) {
+            entries[i] = &require_tensor(bundle, names[i]);
+            const auto first = entries[0]->storage;
+            const auto next = entries[i]->storage;
+            if (next != first && (!weights::is_float_storage(first) || !weights::is_float_storage(next))) {
+                return std::nullopt;
+            }
+        }
+        return load_stacked_dense(bundle, entries, rows, hidden, fmt, pass, group);
+    };
+    out.fc = matrix("fc.weight", hidden, tap_cols, ctx_proj_fmt);
+    out.hidden_norm = norm("hidden_norm.weight", hidden);
+    out.final_norm = norm("norm.weight", hidden);
+    out.selector_proj = matrix("candidate_selector.hidden_projection.weight", cfg.selector_rank,
+                               hidden, selector_proj_target);
+    out.layers.resize(static_cast<std::size_t>(cfg.num_layers));
+    for (int l = 0; l < cfg.num_layers; ++l) {
+        LayerWeights& ly = out.layers[static_cast<std::size_t>(l)];
+        const std::string pfx = "layers." + std::to_string(l) + ".";
+
+        ly.input_norm = norm(pfx + "input_layernorm.weight", hidden);
+        ly.post_attn_norm = norm(pfx + "post_attention_layernorm.weight", hidden);
+        ly.q_norm = norm(pfx + "self_attn.q_norm.weight", cfg.head_dim);
+        ly.k_norm = norm(pfx + "self_attn.k_norm.weight", cfg.head_dim);
+        const std::array qkv = {pfx + "self_attn.q_proj.weight", pfx + "self_attn.k_proj.weight",
+                                pfx + "self_attn.v_proj.weight"};
+        if (auto w = stack(qkv, std::array{q_dim, kv_dim, kv_dim}, ctx_proj_fmt)) {
+            ly.qkv_proj = linear(*w);
+            const auto kv = weights::slice_rows(*w, q_dim, 2 * kv_dim, !pass.io);
+            SEPPIA_CHECK(kv.has_value(), "dflash2: failed to slice kv_proj from qkv_proj");
+            ly.kv_proj = linear(*kv);
+        } else {
+            ly.q_proj = matrix(qkv[0], q_dim, hidden, ctx_proj_fmt);
+            ly.k_proj = matrix(qkv[1], kv_dim, hidden, ctx_proj_fmt);
+            ly.v_proj = matrix(qkv[2], kv_dim, hidden, ctx_proj_fmt);
+        }
+        ly.o_proj = matrix(pfx + "self_attn.o_proj.weight", hidden, q_dim, float_heavy_fmt, heavy_grp);
+        const std::array gu = {pfx + "mlp.gate_proj.weight", pfx + "mlp.up_proj.weight"};
+        if (auto w = stack(gu, std::array{inter, inter}, float_heavy_fmt, heavy_grp)) {
+            ly.mlp.fc1 = linear(*w);
+        } else {
+            ly.mlp.fc1 = matrix(gu[0], inter, hidden, float_heavy_fmt, heavy_grp);
+            ly.mlp.up = matrix(gu[1], inter, hidden, float_heavy_fmt, heavy_grp);
+        }
+        ly.mlp.fc2 = matrix(pfx + "mlp.down_proj.weight", hidden, inter, float_heavy_fmt, heavy_grp);
+        ly.mlp.act = nn::Activation::swiglu;
+        ly.mlp.chunk_rows = k_ctx_chunk_rows;
+
+        if (conv_taps > 0) {
+            ly.attn_conv_base = load_bf16_tensor(
+                bundle, require_tensor(bundle, pfx + "attention_conv.base_kernel"),
+                {2, conv_taps, hidden}, pass);
+            ly.attn_conv_proj = matrix(pfx + "attention_conv.kernel_projection.weight",
+                                       conv_proj_out, hidden, conv_proj_target);
+            ly.mlp_conv_base = load_bf16_tensor(
+                bundle, require_tensor(bundle, pfx + "mlp_conv.base_kernel"),
+                {2, conv_taps, hidden}, pass);
+            ly.mlp_conv_proj = matrix(pfx + "mlp_conv.kernel_projection.weight",
+                                      conv_proj_out, hidden, conv_proj_target);
+        }
+    }
+    return out;
+}
+
+struct RuntimeBuffers {
+    std::byte* ring = nullptr;
+    std::byte* checkpoint = nullptr;
+    std::byte* scratch = nullptr;
+    DeviceParams* params = nullptr;
+    BatchDeviceParams* batch_params = nullptr;
+    __nv_bfloat16* taps = nullptr;
+    __nv_bfloat16* kv_proj = nullptr;
+    __nv_bfloat16* embed = nullptr;
+    int32_t* map = nullptr;
+};
+
+constexpr int k_stage_rows = k_max_batch_draft_rows;
+constexpr std::size_t k_cascade_io_bytes = 256;
+static_assert(k_stage_rows >= k_max_block_size);
+
+RuntimeBuffers allocate_runtime(Bump& heap, const Config& cfg, const ShortlistTierPlan& plan,
+                                std::size_t slot_bytes, Scratch scratch, bool embed_on_host) {
+    RuntimeBuffers out{};
+    out.ring = heap.alloc(slot_bytes);
+    out.checkpoint = heap.alloc(slot_bytes);
+    out.scratch = heap.alloc(scratch.peak());
+    out.params = heap.alloc<DeviceParams>(1);
+    out.batch_params = heap.alloc<BatchDeviceParams>(1);
+    const auto hidden = static_cast<std::size_t>(cfg.hidden_size);
+    const auto kv_dim = static_cast<std::size_t>(cfg.kv_dim());
+    out.taps = heap.alloc<__nv_bfloat16>(k_stage_rows * hidden * cfg.target_layer_ids.size());
+    out.kv_proj = heap.alloc<__nv_bfloat16>(
+        k_stage_rows * 2u * kv_dim * static_cast<std::size_t>(cfg.num_layers));
+    if (embed_on_host) out.embed = heap.alloc<__nv_bfloat16>(k_stage_rows * hidden);
+    if (plan.map_elems) out.map = heap.alloc<int32_t>(plan.map_elems);
+    return out;
+}
+
+std::size_t pinned_bytes(const Config& cfg, const ShortlistTierPlan& plan, bool embed_on_host,
+                         std::size_t host_codebook_bytes) {
+    const auto pin = [](std::size_t bytes) { return math::align_up(bytes, os::page_size_bytes()); };
+    const auto uploads = cuda::Uploader::k_bounce_count *
+                         pin(cuda::Uploader::k_bounce_bytes + 2u * cuda::Uploader::k_direct_align_bytes);
+    const auto embed = embed_on_host
+                           ? pin(static_cast<std::size_t>(cfg.hidden_size) * k_stage_rows * sizeof(uint16_t))
+                           : 0;
+    const auto runtime = pin(k_cascade_io_bytes) + pin(sizeof(BatchDeviceParams)) +
+                         pin(plan.hot_pin_bytes()) + embed;
+    return pin(host_codebook_bytes) + std::max(uploads, runtime);
+}
+
+struct Candidate {
+    draft::Placement choice;
+    Scratch scratch;
+    CompactQ4 compact;
+    ShortlistTierPlan shortlist;
+    std::size_t arena_bytes = 0;
+    std::size_t stage_bytes = 0;
+};
+
+using Layout = std::vector<Candidate>;
+
+gpu::Paths draft_paths(const gpu::Facts& facts) {
+    gpu::Paths paths{};
+    paths.l2_hints = facts.has_l2_evict_first ? gpu::L2HintMode::evict_first : gpu::L2HintMode::off;
+    paths.pdl = facts.has_pdl ? gpu::PdlMode::on : gpu::PdlMode::off;
+    return paths;
+}
+
+bool supports_format(const Config& cfg, weights::DenseFormat format) noexcept {
+    using F = weights::DenseFormat;
+    return format == F::bf16 || format == F::int8 ||
+           (format == F::int4 && cfg.hidden_size % 128 == 0 && cfg.q_dim() % 128 == 0 &&
+            cfg.intermediate_size % 128 == 0);
+}
+
+int prepare_config(Config& cfg, const PlacementInput& in) {
+    const auto& head = in.unembed;
+    SEPPIA_CHECK(head.rows > 0 && head.cols == cfg.hidden_size && head.rows <= cfg.vocab_size,
+                 "dflash2: target head shape mismatch");
+    const int valid = std::min(head.rows, cfg.effective_vocab(in.target_vocab));
+    SEPPIA_CHECK(valid >= cfg.selector_top_k, "dflash2: valid_vocab_size smaller than selector_top_k");
+    cfg.selector_top_k = std::min(valid, std::clamp(cfg.selector_top_k, k_min_selector_top_k,
+                                                  k_max_top_k));
+    SEPPIA_CHECK(in.max_ctx_tokens > 0 && in.full_ring_cap >= 0,
+                 "dflash2: invalid placement context");
+    return valid;
+}
+
+ShortlistTierPlan shortlist_for(const Config& cfg, const PlacementInput& in, int valid_vocab) {
+    const auto& head = in.unembed;
+    const int override_rows = in.vocab_override;
+    ShortlistMode mode = ShortlistMode::full;
+    if (head.row_map == nullptr && override_rows <= 0) {
+        if (head.format == weights::DenseFormat::exl3) {
+            const int max_tokens = in.effective_max_tokens(cfg);
+            if (seppia::kernels::dense::exl3_supports_gemv_topk(head, max_tokens, cfg.selector_top_k)) {
+                mode = ShortlistMode::strips;
+            }
+        } else {
+            mode = kernels::supports_compact_q4_head(head) ? ShortlistMode::compact_q4
+                                                          : ShortlistMode::rows;
+        }
+    }
+    return plan_shortlist_tiers(valid_vocab, cfg.selector_top_k, head.cols, override_rows, mode);
+}
+
+ShortlistTierPlan fit_shortlist(ShortlistTierPlan plan, weights::DenseLayout layout, int tier) {
+    if (layout != weights::DenseLayout::s8tc_16x32) return plan;
+    const auto full = static_cast<std::size_t>(plan.count - 1);
+    const auto keep = static_cast<std::size_t>(tier + 1);
+    for (auto i = keep; i < full; ++i) plan.map_elems -= static_cast<std::size_t>(plan.map_length(i));
+    plan.vocabs[keep] = plan.vocabs[full];
+    plan.count = tier + 2;
+    for (auto i = keep; i < plan.compact.size(); ++i) plan.compact[i] = {};
+    return plan;
+}
+
+uint64_t source_id(const std::filesystem::path& path, const Config& cfg, const PlacementInput& in,
+                   int valid_vocab) {
+    uint64_t id = math::fnv1a64(os::path_utf8(path));
+    for (const int value : {cfg.hidden_size, cfg.num_layers, cfg.intermediate_size, cfg.vocab_size,
+                            cfg.block_size, cfg.num_kv_heads, cfg.head_dim, cfg.selector_rank,
+                            cfg.selector_top_k, in.facts.cc(), in.facts.sms, valid_vocab,
+                            static_cast<int>(in.unembed.format), static_cast<int>(in.unembed.layout),
+                            in.unembed.group_elems, static_cast<int>(in.unembed.exl3_bits),
+                            static_cast<int>(in.unembed.exl3_codebook), in.vocab_override}) {
+        id = math::hash_combine(id, static_cast<uint64_t>(value));
+    }
+    return id;
+}
+
+Layout measure_layout(const Config& cfg, const checkpoint::Bundle& bundle,
+                      const PlacementInput& in, int valid_vocab) {
+    using F = weights::DenseFormat;
+    Layout out{};
+    const auto tiers = shortlist_for(cfg, in, valid_vocab);
+    const auto paths = draft_paths(in.facts);
+    WeightPass pass{};
+    const auto core = load_weights(cfg, bundle, in.format, in.facts, paths, pass);
+    const bool native = core.layers.front().mlp.fc2.w.format == F::nvfp4;
+    const auto slot = cfg.total_kv_ring_bytes(in.max_ctx_tokens, in.full_ring_cap);
+    const auto source = source_id(in.drafter_path, cfg, in, valid_vocab);
+    const F standard = in.format == F::int4 && cfg.selector_rank % 128 == 0
+                           ? F::int4
+                           : (in.format == F::bf16 ? F::bf16 : F::int8);
+    std::array<std::optional<Scratch>, 3> peaks{};
+    for (const bool host : {false, true}) {
+        if (in.host_codebooks && *in.host_codebooks != host) continue;
+        for (const F fmt : {F::bf16, F::int8, F::int4}) {
+            if (fmt != standard && !(fmt == F::bf16 && native && in.format == F::int8)) continue;
+            const auto cb = plan_codebook_layout(cfg.vocab_size, cfg.selector_rank, fmt);
+            auto state = pass;
+            load_codebooks(cfg, bundle, fmt, cb, host, state);
+            for (int tier : {1, 0, -1}) {
+                const auto compact = tier >= 0 ? tiers.compact[static_cast<std::size_t>(tier)]
+                                               : CompactQ4{};
+                if (tier != compact.tier) continue;
+                const auto plan = fit_shortlist(tiers, in.unembed.layout, tier);
+                const auto pinned = pinned_bytes(cfg, plan, in.embed_on_host, host ? cb.total_bytes : 0);
+                auto& scratch = peaks[static_cast<std::size_t>(tier + 1)];
+                if (!scratch) scratch = measure_scratch(cfg, core, in, plan, compact);
+                auto heap = state.heap;
+                allocate_runtime(heap, cfg, plan, slot, *scratch, in.embed_on_host);
+                const auto bytes = heap.used_bytes();
+                SEPPIA_CHECK(bytes >= heap.offset &&
+                                 std::max(compact.bytes, state.stage_bytes) <=
+                                     std::numeric_limits<std::size_t>::max() - bytes,
+                             "dflash2: placement size overflow");
+                const draft::Placement choice{
+                    .format = in.format,
+                    .codebook_format = fmt,
+                    .host_codebooks = host,
+                    .compact_tier = tier,
+                    .full_ring_cap = in.full_ring_cap,
+                    .device_bytes = bytes + compact.bytes,
+                    .load_peak_bytes = bytes + std::max(compact.bytes, state.stage_bytes),
+                    .pinned_host_bytes = pinned,
+                    .neural_slot_bytes = slot,
+                    .max_neural_slots = k_max_batch_draft_slots,
+                    .source_id = source,
+                };
+                out.push_back({choice, *scratch, compact, plan, bytes, state.stage_bytes});
+            }
+        }
+    }
+    return out;
+}
+
+const Candidate* choose_direct(const Layout& layout, std::size_t free_bytes,
+                               std::optional<bool> host) {
+    const Candidate* smallest = nullptr;
+    for (const auto& candidate : layout) {
+        const auto& choice = candidate.choice;
+        if (host && choice.host_codebooks != *host) continue;
+        if (choice.load_peak_bytes <= free_bytes) return &candidate;
+        if (!smallest || choice.load_peak_bytes < smallest->choice.load_peak_bytes) {
+            smallest = &candidate;
+        }
+    }
+    return smallest;
+}
+
+const Candidate* re_admit(const Layout& layout, const draft::Placement& grant,
+                          bool allow_host) {
+    for (const auto& candidate : layout) {
+        const auto& c = candidate.choice;
+        if ((!allow_host && c.host_codebooks) || c.source_id != grant.source_id ||
+            c.format != grant.format || c.full_ring_cap != grant.full_ring_cap ||
+            c.neural_slot_bytes != grant.neural_slot_bytes ||
+            c.max_neural_slots != grant.max_neural_slots) continue;
+        if (c.device_bytes <= grant.device_bytes && c.load_peak_bytes <= grant.load_peak_bytes &&
+            c.pinned_host_bytes <= grant.pinned_host_bytes) return &candidate;
+    }
+    return nullptr;
+}
+
+const Candidate* bind_choice(const Layout& layout, const Config& cfg, const checkpoint::Bundle& bundle,
+                             const PlacementInput& in, int valid_vocab, const draft::Placement& grant) {
+    for (const auto& candidate : layout) {
+        if (candidate.choice == grant) return &candidate;
+    }
+    if (in.embed_on_host) {
+        auto mapped = in;
+        mapped.embed_on_host = false;
+        const auto prior = measure_layout(cfg, bundle, mapped, valid_vocab);
+        for (const auto& candidate : prior) {
+            if (candidate.choice == grant) {
+                perf::state().note("dflash2_embed_stage", "rechecked placement for staged embeddings");
+                return re_admit(layout, grant, true);
+            }
+        }
+    }
+    throw std::runtime_error("dflash2: placement does not match checkpoint, target or requested shape");
 }
 
 std::filesystem::path resolve_dflash2_path(const draft::Settings& settings,
@@ -458,6 +854,22 @@ std::filesystem::path resolve_dflash2_path(const draft::Settings& settings,
 
 }  // namespace
 
+std::vector<draft::Placement> measure_placements(const PlacementInput& input) {
+    PlacementInput in = input;
+    const auto resolved = resolve_checkpoint_path(in.drafter_path);
+    SEPPIA_CHECK(resolved.has_value(), "dflash2: unresolved placement checkpoint");
+    in.drafter_path = *resolved;
+    Config cfg = load_config(in.drafter_path);
+    const int valid = prepare_config(cfg, in);
+    if (!supports_format(cfg, in.format)) return {};
+    const checkpoint::Bundle bundle(in.drafter_path);
+    const auto layout = measure_layout(cfg, bundle, in, valid);
+    std::vector<draft::Placement> choices;
+    choices.reserve(layout.size());
+    for (const auto& candidate : layout) choices.push_back(candidate.choice);
+    return choices;
+}
+
 DFlash2::DFlash2(const draft::Settings& settings, const gpu::Facts& facts, bool use_cuda_graphs,
                  const std::filesystem::path& model_path,
                  const draft::SharedWeights& shared_weights, int max_ctx_tokens, Stream stream)
@@ -476,277 +888,97 @@ DFlash2::DFlash2(const draft::Settings& settings, const gpu::Facts& facts, bool 
                            ? 0.0f
                            : k_default_step_cost_ratio),
       c0_ratio_(k_default_c0_ratio),
-      last_stream_(stream),
-      vram_reserve_bytes_(settings.vram_reserve_bytes) {
-    paths_.l2_hints =
-        facts_.has_l2_evict_first ? gpu::L2HintMode::evict_first : gpu::L2HintMode::off;
-    paths_.pdl = facts_.has_pdl ? gpu::PdlMode::on : gpu::PdlMode::off;
-    const std::filesystem::path ckpt_path = resolve_dflash2_path(settings, model_path);
+      last_stream_(stream) {
+    paths_ = draft_paths(facts_);
+    const auto ckpt_path = resolve_dflash2_path(settings, model_path);
     cfg_ = load_config(ckpt_path);
-    const std::size_t free_above_floor = vram::usable_bytes_above_floor(-1, vram_reserve_bytes_);
-    full_ring_cap_ =
-        cfg_.has_full_attention_layer()
-            ? default_full_ring_cap(free_above_floor, cfg_.full_attention_ring_bytes_per_token(),
-                                    max_ctx_tokens)
-            : 0;
-    if (full_ring_cap_ > 0 && cfg_.has_full_attention_layer() && max_ctx_tokens > full_ring_cap_) {
-        perf::state().note("dflash2_full_ring_capped",
-                           "sized full-attention drafter ring to fit free VRAM above floor");
+    validate_shared_weights(cfg_, shared_weights);
+    shared_ = shared_weights;
+    embed_on_host_ = shared_.embed_on_host;
+    const auto& grant = settings.placement;
+    std::size_t free_above_floor = 0;
+    if (grant) {
+        full_ring_cap_ = grant->full_ring_cap;
+    } else {
+        free_above_floor = vram::usable_bytes_above_floor(-1, settings.vram_reserve_bytes);
+        if (cfg_.has_full_attention_layer()) {
+            full_ring_cap_ = default_full_ring_cap(free_above_floor,
+                                                   cfg_.full_attention_ring_bytes_per_token(),
+                                                   max_ctx_tokens);
+        }
     }
-    ring_slots_ = cfg_.effective_ring_slots(max_ctx_tokens, full_ring_cap_);
-    layer_ring_slots_.resize(static_cast<std::size_t>(cfg_.num_layers));
-    layer_ring_offsets_.resize(layer_ring_slots_.size());
-    kv_ring_bytes_ = cfg_.total_kv_ring_bytes(max_ctx_tokens, full_ring_cap_, layer_ring_slots_,
-                                              layer_ring_offsets_);
-    base_max_tokens_ = (settings.max_tokens_explicit || settings.max_tokens != 7)
+    if (full_ring_cap_ > 0 && cfg_.has_full_attention_layer() && max_ctx_tokens > full_ring_cap_) {
+        perf::state().note("dflash2_full_ring_capped", "sized full-attention ring to placement");
+    }
+    if (!supports_format(cfg_, weight_format_)) {
+        SEPPIA_CHECK(!grant, "dflash2: unsupported planned weight format");
+        weight_format_ = weights::DenseFormat::int8;
+        perf::state().note("dflash2_int4_align_fallback", "unaligned drafter dims; fell back to int8");
+    }
+    base_max_tokens_ = (settings.max_tokens_explicit || settings.max_tokens != draft::Settings{}.max_tokens)
                            ? std::clamp(settings.max_tokens, 1, cfg_.num_draft_tokens())
                            : cfg_.num_draft_tokens();
     max_verify_nodes_ = settings.max_verify_nodes > 0 ? settings.max_verify_nodes : 0;
     max_tokens_ = (max_verify_nodes_ > 0)
                       ? std::clamp(max_verify_nodes_ - 1, 1, base_max_tokens_)
                       : base_max_tokens_;
-
-    validate_shared_weights(cfg_, shared_weights);
-
-    valid_vocab_ = std::min(shared_weights.unembed.rows,
-                            cfg_.effective_vocab(shared_weights.valid_vocab_size));
-    SEPPIA_CHECK(valid_vocab_ >= cfg_.selector_top_k,
-                 "dflash2: valid_vocab_size smaller than selector_top_k");
-    cfg_.selector_top_k =
-        std::min(valid_vocab_, std::clamp(std::max(cfg_.selector_top_k, k_min_selector_top_k), 1,
-                                          k_max_top_k));
-
-    shared_ = shared_weights;
-
-    checkpoint::Bundle bundle(ckpt_path);
-    cuda::Uploader uploader;
-
-    if (weight_format_ == weights::DenseFormat::int4 &&
-        ((cfg_.hidden_size % 128) != 0 || (cfg_.q_dim() % 128) != 0 ||
-         (cfg_.intermediate_size % 128) != 0)) {
-        weight_format_ = weights::DenseFormat::int8;
-        perf::state().note("dflash2_int4_align_fallback",
-                           "unaligned drafter dims; fell back from int4 to int8");
-        log::info("dflash2: unaligned dims for int4; falling back to int8");
-    }
-
-    const int hidden = cfg_.hidden_size;
-    const int inter = cfg_.intermediate_size;
-    const int q_dim = cfg_.q_dim();
-    const int kv_dim = cfg_.kv_dim();
-    const int tap_cols = cfg_.num_taps() * hidden;
-    const int conv_taps = cfg_.conv_kernel_size;
-    const int conv_proj_out = cfg_.conv_proj_out();
-
-    const weights::DenseFormat ctx_proj_fmt =
-        (weight_format_ == weights::DenseFormat::int8 && facts_.has_fp8 && (tap_cols % 16) == 0 &&
-         (hidden % 16) == 0 && (q_dim % 16) == 0 && (kv_dim % 16) == 0)
-            ? weights::DenseFormat::fp8
-            : weight_format_;
-    const bool use_int4_g32_heavy =
-        weight_format_ != weights::DenseFormat::bf16 && (hidden % 128) == 0 && (q_dim % 128) == 0 &&
-        (inter % 128) == 0;
-    const weights::DenseFormat float_heavy_fmt =
-        use_int4_g32_heavy ? weights::DenseFormat::int4 : weight_format_;
-    const int heavy_grp = use_int4_g32_heavy ? 32 : 128;
-
-    WeightFormatSpec format_spec{};
-    format_spec.fc = inspect_tensor_dense_format(bundle, "fc.weight", ctx_proj_fmt);
-    format_spec.qkv =
-        inspect_tensor_dense_format(bundle, "layers.0.self_attn.q_proj.weight", ctx_proj_fmt);
-    format_spec.heavy =
-        inspect_tensor_dense_format(bundle, "layers.0.mlp.down_proj.weight", float_heavy_fmt);
-    format_spec.heavy_group_elems =
-        (format_spec.heavy == weights::DenseFormat::int4) ? heavy_grp : 0;
-    const bool native_nvfp4_heavy = (format_spec.heavy == weights::DenseFormat::nvfp4);
-    const weights::DenseFormat conv_proj_target =
-        native_nvfp4_heavy
-            ? ((facts_.has_fp8 && weight_format_ != weights::DenseFormat::bf16 &&
-                (hidden % 16) == 0 && (conv_proj_out % 16) == 0)
-                   ? weights::DenseFormat::fp8
-                   : weights::DenseFormat::bf16)
-            : weight_format_;
-    const weights::DenseFormat selector_proj_target =
-        native_nvfp4_heavy ? weights::DenseFormat::bf16 : weight_format_;
-    format_spec.conv_proj =
-        (conv_taps > 0)
-            ? inspect_tensor_dense_format(
-                  bundle, "layers.0.attention_conv.kernel_projection.weight", conv_proj_target)
-            : conv_proj_target;
-    format_spec.selector_proj = inspect_tensor_dense_format(
-        bundle, "candidate_selector.hidden_projection.weight", selector_proj_target);
-
-    const std::array<std::pair<int, int>, 5> k_measure_shapes = {{
-        {0, 0},
-        {1, std::min(cfg_.block_size, k_max_batch_draft_rows)},
-        {4, std::min(cfg_.block_size, k_max_batch_draft_rows / 4)},
-        {8, std::min(cfg_.block_size, k_max_batch_draft_rows / 8)},
-        {16, std::min(cfg_.block_size, k_max_batch_draft_rows / 16)},
-    }};
-    auto measure_shapes = [&](bool with_strip_map, int map_strips, bool with_compact_q4 = false) {
-        std::size_t peak = 0;
-        for (const auto& [slot_count, block_tokens] : k_measure_shapes) {
-            if (slot_count > 0 && block_tokens < 2) continue;
-            peak = std::max(
-                peak, measure_draft_scratch_bytes(cfg_, weight_format_, shared_weights.unembed,
-                                                  valid_vocab_, with_strip_map, map_strips,
-                                                  slot_count, block_tokens, with_compact_q4,
-                                                  &format_spec));
-        }
-        return peak;
+    const PlacementInput in{
+        .drafter_path = ckpt_path,
+        .facts = facts_,
+        .unembed = shared_.unembed,
+        .format = weight_format_,
+        .target_vocab = shared_.valid_vocab_size,
+        .max_ctx_tokens = max_ctx_tokens,
+        .full_ring_cap = full_ring_cap_,
+        .embed_on_host = embed_on_host_,
+        .host_codebooks = grant ? settings.host_codebooks : std::nullopt,
+        .max_tokens = base_max_tokens_,
+        .vocab_override = settings.vocab_override,
     };
-    const auto& head = shared_.unembed;
-    const int override_rows = env::integer_or("SEPPIA_DFLASH2_VOCAB", 0);
-    ShortlistMode mode = ShortlistMode::full;
-    if (head.row_map == nullptr && override_rows <= 0) {
-        if (head.format == weights::DenseFormat::exl3) {
-            if (seppia::kernels::dense::exl3_supports_gemv_topk(head, max_tokens_, cfg_.selector_top_k)) {
-                mode = ShortlistMode::strips;
-            }
-        } else {
-            mode = max_tokens_ >= 1 && kernels::supports_compact_q4_head(head)
-                       ? ShortlistMode::compact_q4
-                       : ShortlistMode::rows;
-        }
-    }
-    const auto plan = plan_shortlist_tiers(valid_vocab_, cfg_.selector_top_k, head.cols,
-                                           override_rows, mode);
-    std::size_t draft_ws = measure_shapes(false, 0, false);
-    if (plan.preferred().bytes > 0) {
-        draft_ws = std::max(draft_ws, measure_shapes(false, 0, true));
-    }
-    static constexpr int32_t k_sentinel_row = 0;
-    for (int t = 0; t < plan.count - 1; ++t) {
-        const int tv = plan.vocabs[static_cast<std::size_t>(t)];
-        if (plan.total_strips > 0) {
-            draft_ws = std::max(draft_ws, measure_shapes(true, tv / 128));
-            continue;
-        }
-        weights::Dense mapped_unembed = head;
-        mapped_unembed.row_map = &k_sentinel_row;
-        for (const auto& [slot_count, block_tokens] : k_measure_shapes) {
-            if (slot_count > 0 && block_tokens < 2) continue;
-            draft_ws = std::max(
-                draft_ws, measure_draft_scratch_bytes(cfg_, weight_format_, mapped_unembed, tv,
-                                                     false, 0, slot_count, block_tokens, false,
-                                                     &format_spec));
-        }
-    }
-    constexpr std::size_t k_max_draft_ws_bytes = std::size_t{64} << 20;
-    SEPPIA_CHECK(draft_ws <= k_max_draft_ws_bytes,
-                 "dflash2: unexpected draft scratch inflation (" +
-                     std::to_string(draft_ws >> 20) + " MiB > 64 MiB)");
-    std::size_t commit_ws = 0;
-    for (int cw : {1, 8, 9, 16, 63, 128, 255, k_ctx_chunk_rows}) {
-        if (cw <= k_ctx_chunk_rows) {
-            commit_ws = std::max(
-                commit_ws, measure_commit_scratch_bytes(cfg_, weight_format_, cw, &format_spec));
-        }
-    }
-    constexpr std::size_t k_max_commit_ws_bytes = std::size_t{128} << 20;
-    SEPPIA_CHECK(commit_ws <= k_max_commit_ws_bytes,
-                 "dflash2: unexpected commit scratch inflation (" +
-                     std::to_string(commit_ws >> 20) + " MiB > 128 MiB)");
-    scratch_bytes_ = std::max(draft_ws, commit_ws);
-
-    const std::size_t dflash_base_bytes =
-        estimate_dflash2_vram_bytes(cfg_, weight_format_, max_ctx_tokens, true, full_ring_cap_,
-                                    &format_spec) +
-        scratch_bytes_;
-
-    const CodebookLayout bf16_cb_layout =
-        plan_codebook_layout(cfg_.vocab_size, cfg_.selector_rank, weights::DenseFormat::bf16);
-    constexpr std::size_t k_bf16_cb_headroom_bytes = std::size_t{512} << 20;
-    const bool keep_bf16_codebooks =
-        native_nvfp4_heavy && weight_format_ != weights::DenseFormat::int4 &&
-        free_above_floor >=
-            dflash_base_bytes + bf16_cb_layout.total_bytes + k_bf16_cb_headroom_bytes;
-    const weights::DenseFormat codebook_fmt =
-        keep_bf16_codebooks
-            ? weights::DenseFormat::bf16
-            : ((weight_format_ == weights::DenseFormat::int4 && (cfg_.selector_rank % 128) == 0)
-                   ? weights::DenseFormat::int4
-                   : (weight_format_ == weights::DenseFormat::bf16 ? weights::DenseFormat::bf16
-                                                                   : weights::DenseFormat::int8));
-
-    const CodebookLayout cb_layout =
-        plan_codebook_layout(cfg_.vocab_size, cfg_.selector_rank, codebook_fmt);
-    codebook_bytes_ = cb_layout.total_bytes;
-    const bool want_host_codebooks = should_use_host_codebooks(
-        settings.host_codebooks, free_above_floor, 0, dflash_base_bytes, cb_layout.total_bytes);
-    const bool is_auto_host_fallback = !settings.host_codebooks.has_value() && want_host_codebooks;
-
+    valid_vocab_ = prepare_config(cfg_, in);
+    const checkpoint::Bundle bundle(ckpt_path);
+    const auto layout = measure_layout(cfg_, bundle, in, valid_vocab_);
+    const auto* selected = grant ? bind_choice(layout, cfg_, bundle, in, valid_vocab_, *grant)
+                                 : choose_direct(layout, free_above_floor, settings.host_codebooks);
+    SEPPIA_CHECK(selected, "dflash2: no admitted placement for target embeddings");
     void* cb_dev_base = nullptr;
-    if (want_host_codebooks) {
+    if (selected->choice.host_codebooks) {
         std::string pin_err;
-        auto pinned =
-            cuda::try_pin(cb_layout.total_bytes, os::host_pin_headroom_bytes(), &pin_err, nullptr);
-        if (pinned.has_value()) {
-            cb_dev_base = pinned->device_ptr(&pin_err);
-        }
-        if (pinned.has_value() && cb_dev_base != nullptr) {
+        const auto bytes = plan_codebook_layout(cfg_.vocab_size, cfg_.selector_rank,
+                                                selected->choice.codebook_format).total_bytes;
+        auto pinned = cuda::try_pin(bytes, os::host_pin_headroom_bytes(), &pin_err, nullptr);
+        if (pinned) cb_dev_base = pinned->device_ptr(&pin_err);
+        if (cb_dev_base) {
             codebooks_host_ = std::move(*pinned);
             codebooks_on_host_ = true;
-            if (is_auto_host_fallback) {
-                perf::state().note(
-                    "dflash2_host_codebooks",
-                    "tight VRAM headroom (<512 MiB); using pinned host UVA codebooks");
-                log::info("dflash2: codebooks placed on pinned host UVA (tight VRAM headroom)");
+            if (!settings.host_codebooks) {
+                perf::state().note("dflash2_host_codebooks", "using pinned host UVA codebooks");
             }
         } else {
             const std::string reason = pin_err.empty() ? "host pin unavailable" : pin_err;
             perf::state().note("dflash2_codebook_vram", reason.c_str());
-            log::info("dflash2: codebooks falling back to VRAM (" + reason + ")");
+            selected = grant ? re_admit(layout, *grant, false)
+                             : choose_direct(layout, free_above_floor, false);
+            SEPPIA_CHECK(selected, "dflash2: no admitted device codebook after pin failure: " + reason);
         }
     }
-
-    auto needs_float_quant_stage = [](weights::DenseFormat fmt) noexcept {
-        return fmt == weights::DenseFormat::int8 || fmt == weights::DenseFormat::fp8 ||
-               fmt == weights::DenseFormat::int4;
-    };
-    std::size_t max_stage_bytes = 0;
-    if (needs_float_quant_stage(codebook_fmt)) {
-        const std::size_t cb_bytes = static_cast<std::size_t>(cfg_.vocab_size) *
-                                     static_cast<std::size_t>(cfg_.selector_rank) * sizeof(uint16_t);
-        const std::size_t cb_stage_bytes =
-            codebooks_on_host_
-                ? std::max(codebook_quant_stage_bytes(std::min(cfg_.vocab_size, 256),
-                                                      cfg_.selector_rank, codebook_fmt),
-                           std::min(cb_bytes, std::size_t{16} << 20))
-                : cb_bytes;
-        max_stage_bytes = std::max(max_stage_bytes, cb_stage_bytes);
-    }
-    if (needs_float_quant_stage(format_spec.heavy)) {
-        max_stage_bytes = std::max(
-            max_stage_bytes,
-            static_cast<std::size_t>(2 * inter) * static_cast<std::size_t>(hidden) *
-                sizeof(uint16_t));
-    }
-    if (needs_float_quant_stage(format_spec.fc)) {
-        max_stage_bytes = std::max(
-            max_stage_bytes,
-            static_cast<std::size_t>(hidden) * static_cast<std::size_t>(tap_cols) *
-                sizeof(uint16_t));
-    }
-    if (needs_float_quant_stage(format_spec.qkv)) {
-        max_stage_bytes = std::max(
-            max_stage_bytes,
-            static_cast<std::size_t>(q_dim + 2 * kv_dim) * static_cast<std::size_t>(hidden) *
-                sizeof(uint16_t));
-    }
-    if (conv_taps > 0 && needs_float_quant_stage(format_spec.conv_proj)) {
-        max_stage_bytes = std::max(
-            max_stage_bytes,
-            static_cast<std::size_t>(conv_proj_out) * static_cast<std::size_t>(hidden) *
-                sizeof(uint16_t));
-    }
-    if (needs_float_quant_stage(format_spec.selector_proj)) {
-        max_stage_bytes = std::max(
-            max_stage_bytes,
-            static_cast<std::size_t>(cfg_.selector_rank) * static_cast<std::size_t>(hidden) *
-                sizeof(uint16_t));
-    }
-    cuda::DeviceBuffer stage(max_stage_bytes);
+    const auto& choice = selected->choice;
+    const auto& plan = selected->shortlist;
+    const auto codebook_fmt = choice.codebook_format;
+    const auto cb_layout = plan_codebook_layout(cfg_.vocab_size, cfg_.selector_rank, codebook_fmt);
+    codebook_bytes_ = cb_layout.total_bytes;
+    const auto draft_ws = selected->scratch.draft;
+    const auto commit_ws = selected->scratch.commit;
+    scratch_bytes_ = selected->scratch.peak();
+    ring_slots_ = cfg_.effective_ring_slots(max_ctx_tokens, full_ring_cap_);
+    layer_ring_slots_.resize(static_cast<std::size_t>(cfg_.num_layers));
+    layer_ring_offsets_.resize(layer_ring_slots_.size());
+    kv_ring_bytes_ = cfg_.total_kv_ring_bytes(max_ctx_tokens, full_ring_cap_, layer_ring_slots_,
+                                              layer_ring_offsets_);
+    SEPPIA_CHECK(kv_ring_bytes_ == choice.neural_slot_bytes, "dflash2: ring capacity changed");
+    arena_ = cuda::DeviceBuffer(selected->arena_bytes);
+    cuda::Uploader uploader;
+    cuda::DeviceBuffer stage(selected->stage_bytes);
     struct StreamDrainGuard {
         Stream s;
         bool armed = true;
@@ -754,287 +986,59 @@ DFlash2::DFlash2(const draft::Settings& settings, const gpu::Facts& facts, bool 
             if (armed) cuda::drain_teardown(s);
         }
     } drain_guard{stream};
-
-    fc_ = make_linear_desc(hidden, tap_cols, format_spec.fc, &facts_, &paths_);
-    fc_.w = load_dense_matrix(bundle, "fc.weight", hidden, tap_cols, ctx_proj_fmt, heap_, stage,
-                              uploader, stream);
-    hidden_norm_ = {
-        load_bf16_tensor(bundle, require_tensor(bundle, "hidden_norm.weight"), {hidden}, heap_,
-                         uploader, stream),
-        cfg_.rms_norm_eps};
-    final_norm_ = {
-        load_bf16_tensor(bundle, require_tensor(bundle, "norm.weight"), {hidden}, heap_, uploader,
-                         stream),
-        cfg_.rms_norm_eps};
-
-    selector_proj_ =
-        make_linear_desc(cfg_.selector_rank, hidden, format_spec.selector_proj, &facts_, &paths_);
-    selector_proj_.w =
-        load_dense_matrix(bundle, "candidate_selector.hidden_projection.weight", cfg_.selector_rank,
-                          hidden, format_spec.selector_proj, heap_, stage, uploader, stream);
-    const checkpoint::TensorInfo& pred_entry =
-        require_tensor(bundle, "candidate_selector.predecessor_codebook");
-    const checkpoint::TensorInfo& succ_entry =
-        require_tensor(bundle, "candidate_selector.successor_codebook");
-    if (codebooks_on_host_) {
-        std::byte* host_base = codebooks_host_.data();
-        auto* dev_base = static_cast<std::byte*>(cb_dev_base);
-        auto load_cb = [&](const checkpoint::TensorInfo& entry, std::size_t data_off,
-                           std::size_t scale_off) {
-            std::byte* s_host = cb_layout.scale_bytes > 0 ? (host_base + scale_off) : nullptr;
-            void* s_dev = cb_layout.scale_bytes > 0 ? (dev_base + scale_off) : nullptr;
-            return load_codebook_to_host(bundle, entry, cfg_.vocab_size, cfg_.selector_rank,
-                                         codebook_fmt, host_base + data_off, s_host,
-                                         dev_base + data_off, s_dev, stage, uploader, stream);
-        };
-        pred_codebook_ =
-            load_cb(pred_entry, cb_layout.pred_data_off_bytes, cb_layout.pred_scale_off_bytes);
-        succ_codebook_ =
-            load_cb(succ_entry, cb_layout.succ_data_off_bytes, cb_layout.succ_scale_off_bytes);
-    } else {
-        const checkpoint::TensorInfo* pred_arr[1] = {&pred_entry};
-        const checkpoint::TensorInfo* succ_arr[1] = {&succ_entry};
-        const int cb_rows[1] = {cfg_.vocab_size};
-        pred_codebook_ = load_stacked_dense(bundle, pred_arr, cb_rows, cfg_.selector_rank,
-                                            codebook_fmt, heap_, stage, uploader, stream, 128,
-                                            false);
-        succ_codebook_ = load_stacked_dense(bundle, succ_arr, cb_rows, cfg_.selector_rank,
-                                            codebook_fmt, heap_, stage, uploader, stream, 128,
-                                            false);
-    }
-
-    layers_.resize(static_cast<std::size_t>(cfg_.num_layers));
-    kv_ring_base_ = static_cast<std::byte*>(heap_.alloc(kv_ring_bytes_, 256));
-    checkpoint_buf_ = static_cast<std::byte*>(heap_.alloc(kv_ring_bytes_, 256));
-    scratch_base_ = heap_.alloc(scratch_bytes_, 256);
-    params_dev_ = static_cast<DeviceParams*>(heap_.alloc(sizeof(DeviceParams), 256));
-    batch_params_dev_ =
-        static_cast<BatchDeviceParams*>(heap_.alloc(sizeof(BatchDeviceParams), 256));
-    const int stage_rows = std::max(cfg_.block_size, k_max_batch_draft_rows);
-    commit_taps_stage_dev_ = static_cast<__nv_bfloat16*>(heap_.alloc(
-        static_cast<std::size_t>(stage_rows) * static_cast<std::size_t>(tap_cols) *
-            sizeof(__nv_bfloat16),
-        256));
-    ctx_kv_proj_max_rows_ = stage_rows;
-    ctx_kv_proj_layer_stride_elems_ = stage_rows * (2 * kv_dim);
-    ctx_kv_proj_dev_ = static_cast<__nv_bfloat16*>(heap_.alloc(
-        static_cast<std::size_t>(cfg_.num_layers) *
-            static_cast<std::size_t>(ctx_kv_proj_layer_stride_elems_) * sizeof(__nv_bfloat16),
-        256));
-    embed_on_host_ = shared_weights.embed_on_host;
-    if (embed_on_host_) {
-        SEPPIA_CHECK(shared_weights.embed.format == weights::DenseFormat::bf16,
-                     "dflash2: host embedding requires bf16 format");
-        const std::size_t row_bytes =
-            static_cast<std::size_t>(cfg_.hidden_size) * sizeof(__nv_bfloat16);
-        embed_stage_dev_ = static_cast<__nv_bfloat16*>(
-            heap_.alloc(static_cast<std::size_t>(stage_rows) * row_bytes, 256));
-        const auto* mask_row = static_cast<const std::byte*>(shared_weights.embed.data) +
-                               static_cast<std::size_t>(cfg_.mask_token_id) * row_bytes;
-        for (int row = 0; row < stage_rows; ++row) {
-            CUDA_CHECK(cudaMemcpyAsync(
-                embed_stage_dev_ +
-                    static_cast<std::size_t>(row) * static_cast<std::size_t>(cfg_.hidden_size),
-                mask_row, row_bytes, cudaMemcpyHostToDevice, stream));
-        }
-    }
-
-    bool logged_nvfp4_mismatch = false;
+    Upload upload{stage, uploader, stream};
+    WeightPass pass{Bump::over(arena_.data(), arena_.bytes()), 0, &upload};
+    auto core = load_weights(cfg_, bundle, weight_format_, facts_, paths_, pass);
+    fc_ = core.fc;
+    hidden_norm_ = core.hidden_norm;
+    final_norm_ = core.final_norm;
+    selector_proj_ = core.selector_proj;
+    layers_ = std::move(core.layers);
+    const auto cb = load_codebooks(cfg_, bundle, codebook_fmt, cb_layout, codebooks_on_host_, pass,
+                                   codebooks_host_.data(), static_cast<std::byte*>(cb_dev_base));
+    pred_codebook_ = cb.pred;
+    succ_codebook_ = cb.succ;
+    SEPPIA_CHECK(pass.stage_bytes == selected->stage_bytes, "dflash2: conversion layout mismatch");
+    const auto buffers = allocate_runtime(pass.heap, cfg_, plan, kv_ring_bytes_, selected->scratch,
+                                          embed_on_host_);
+    SEPPIA_CHECK(pass.heap.used_bytes() == arena_.bytes(), "dflash2: weight layout mismatch");
+    kv_ring_base_ = buffers.ring;
+    checkpoint_buf_ = buffers.checkpoint;
+    scratch_base_ = buffers.scratch;
+    params_dev_ = buffers.params;
+    batch_params_dev_ = buffers.batch_params;
+    commit_taps_stage_dev_ = buffers.taps;
+    ctx_kv_proj_max_rows_ = k_stage_rows;
+    ctx_kv_proj_layer_stride_elems_ = k_stage_rows * (2 * cfg_.kv_dim());
+    ctx_kv_proj_dev_ = buffers.kv_proj;
+    embed_stage_dev_ = buffers.embed;
+    shortlist_map_dev_ = buffers.map;
     for (int l = 0; l < cfg_.num_layers; ++l) {
-        LayerWeights& ly = layers_[static_cast<std::size_t>(l)];
-        const std::string pfx = "layers." + std::to_string(l) + ".";
-
-        ly.input_norm = {
-            load_bf16_tensor(bundle, require_tensor(bundle, pfx + "input_layernorm.weight"),
-                             {hidden}, heap_, uploader, stream),
-            cfg_.rms_norm_eps};
-        ly.post_attn_norm = {
-            load_bf16_tensor(bundle, require_tensor(bundle, pfx + "post_attention_layernorm.weight"),
-                             {hidden}, heap_, uploader, stream),
-            cfg_.rms_norm_eps};
-        ly.q_norm = {
-            load_bf16_tensor(bundle, require_tensor(bundle, pfx + "self_attn.q_norm.weight"),
-                             {cfg_.head_dim}, heap_, uploader, stream),
-            cfg_.rms_norm_eps};
-        ly.k_norm = {
-            load_bf16_tensor(bundle, require_tensor(bundle, pfx + "self_attn.k_norm.weight"),
-                             {cfg_.head_dim}, heap_, uploader, stream),
-            cfg_.rms_norm_eps};
-
-        const std::string q_name = pfx + "self_attn.q_proj.weight";
-        const std::string k_name = pfx + "self_attn.k_proj.weight";
-        const std::string v_name = pfx + "self_attn.v_proj.weight";
-        const std::array<int, 3> qkv_rows = {q_dim, kv_dim, kv_dim};
-        const auto q_nv = detect_nvfp4_module(bundle, q_name);
-        const auto k_nv = detect_nvfp4_module(bundle, k_name);
-        const auto v_nv = detect_nvfp4_module(bundle, v_name);
-        if (q_nv.has_value() && k_nv.has_value() && v_nv.has_value()) {
-            const std::array<model::Nvfp4DenseNames, 3> nv_parts = {*q_nv, *k_nv, *v_nv};
-            if (auto stacked =
-                    try_load_stacked_nvfp4(bundle, nv_parts, qkv_rows, hidden, heap_, uploader,
-                                           stream)) {
-                ly.qkv_proj = make_linear_desc(q_dim + 2 * kv_dim, hidden,
-                                               weights::DenseFormat::nvfp4, &facts_, &paths_);
-                ly.qkv_proj.w = *stacked;
-                ly.kv_proj =
-                    make_linear_desc(2 * kv_dim, hidden, weights::DenseFormat::nvfp4, &facts_,
-                                     &paths_);
-                const auto kv_slice = weights::slice_rows(ly.qkv_proj.w, q_dim, 2 * kv_dim);
-                SEPPIA_CHECK(kv_slice.has_value(), "dflash2: failed to slice nvfp4 kv_proj");
-                ly.kv_proj.w = *kv_slice;
-            } else {
-                if (!logged_nvfp4_mismatch) {
-                    perf::state().note("dflash2_nvfp4_scale2_mismatch",
-                                       "nvfp4 Q/K/V scales differ; using split projections");
-                    logged_nvfp4_mismatch = true;
-                }
-                ly.q_proj =
-                    make_linear_desc(q_dim, hidden, weights::DenseFormat::nvfp4, &facts_, &paths_);
-                ly.q_proj.w = load_nvfp4_matrix(bundle, *q_nv, q_dim, hidden, heap_, uploader,
-                                                stream);
-                ly.k_proj =
-                    make_linear_desc(kv_dim, hidden, weights::DenseFormat::nvfp4, &facts_, &paths_);
-                ly.k_proj.w = load_nvfp4_matrix(bundle, *k_nv, kv_dim, hidden, heap_, uploader,
-                                                stream);
-                ly.v_proj =
-                    make_linear_desc(kv_dim, hidden, weights::DenseFormat::nvfp4, &facts_, &paths_);
-                ly.v_proj.w = load_nvfp4_matrix(bundle, *v_nv, kv_dim, hidden, heap_, uploader,
-                                                stream);
-            }
-        } else {
-            const checkpoint::TensorInfo& tq = require_tensor(bundle, q_name);
-            const checkpoint::TensorInfo& tk = require_tensor(bundle, k_name);
-            const checkpoint::TensorInfo& tv = require_tensor(bundle, v_name);
-            const bool mixed_quant =
-                (!weights::is_float_storage(tq.storage) || !weights::is_float_storage(tk.storage) ||
-                 !weights::is_float_storage(tv.storage)) &&
-                !(tq.storage == tk.storage && tk.storage == tv.storage);
-            if (mixed_quant) {
-                ly.q_proj = make_linear_desc(q_dim, hidden, ctx_proj_fmt, &facts_, &paths_);
-                ly.q_proj.w = load_dense_matrix(bundle, q_name, q_dim, hidden, ctx_proj_fmt, heap_,
-                                                stage, uploader, stream);
-                ly.k_proj = make_linear_desc(kv_dim, hidden, ctx_proj_fmt, &facts_, &paths_);
-                ly.k_proj.w = load_dense_matrix(bundle, k_name, kv_dim, hidden, ctx_proj_fmt, heap_,
-                                                stage, uploader, stream);
-                ly.v_proj = make_linear_desc(kv_dim, hidden, ctx_proj_fmt, &facts_, &paths_);
-                ly.v_proj.w = load_dense_matrix(bundle, v_name, kv_dim, hidden, ctx_proj_fmt, heap_,
-                                                stage, uploader, stream);
-            } else {
-                const std::array<const checkpoint::TensorInfo*, 3> qkv_entries = {&tq, &tk, &tv};
-                ly.qkv_proj =
-                    make_linear_desc(q_dim + 2 * kv_dim, hidden, format_spec.qkv, &facts_, &paths_);
-                ly.qkv_proj.w = load_stacked_dense(bundle, qkv_entries, qkv_rows, hidden,
-                                                   ctx_proj_fmt, heap_, stage, uploader, stream);
-                ly.kv_proj = make_linear_desc(2 * kv_dim, hidden, ly.qkv_proj.w.format, &facts_,
-                                              &paths_);
-                const auto kv_slice = weights::slice_rows(ly.qkv_proj.w, q_dim, 2 * kv_dim);
-                SEPPIA_CHECK(kv_slice.has_value(),
-                             "dflash2: failed to slice kv_proj from qkv_proj");
-                ly.kv_proj.w = *kv_slice;
-            }
-        }
-
-        ly.o_proj = make_linear_desc(hidden, q_dim, format_spec.heavy, &facts_, &paths_,
-                                     format_spec.heavy_group_elems);
-        ly.o_proj.w = load_dense_matrix(bundle, pfx + "self_attn.o_proj.weight", hidden, q_dim,
-                                        float_heavy_fmt, heap_, stage, uploader, stream, heavy_grp);
-
-        const std::string gate_name = pfx + "mlp.gate_proj.weight";
-        const std::string up_name = pfx + "mlp.up_proj.weight";
-        const std::array<int, 2> gu_rows = {inter, inter};
-        const auto gate_nv = detect_nvfp4_module(bundle, gate_name);
-        const auto up_nv = detect_nvfp4_module(bundle, up_name);
-        if (gate_nv.has_value() && up_nv.has_value()) {
-            const std::array<model::Nvfp4DenseNames, 2> nv_gu = {*gate_nv, *up_nv};
-            if (auto stacked =
-                    try_load_stacked_nvfp4(bundle, nv_gu, gu_rows, hidden, heap_, uploader,
-                                           stream)) {
-                ly.mlp.fc1 = make_linear_desc(2 * inter, hidden, weights::DenseFormat::nvfp4,
-                                              &facts_, &paths_);
-                ly.mlp.fc1.w = *stacked;
-            } else {
-                if (!logged_nvfp4_mismatch) {
-                    perf::state().note(
-                        "dflash2_nvfp4_scale2_mismatch",
-                        "nvfp4 gate/up scales differ; using split projections");
-                    logged_nvfp4_mismatch = true;
-                }
-                ly.mlp.fc1 =
-                    make_linear_desc(inter, hidden, weights::DenseFormat::nvfp4, &facts_, &paths_);
-                ly.mlp.fc1.w = load_nvfp4_matrix(bundle, *gate_nv, inter, hidden, heap_, uploader,
-                                                 stream);
-                ly.mlp.up =
-                    make_linear_desc(inter, hidden, weights::DenseFormat::nvfp4, &facts_, &paths_);
-                ly.mlp.up.w = load_nvfp4_matrix(bundle, *up_nv, inter, hidden, heap_, uploader,
-                                                stream);
-            }
-        } else {
-            const checkpoint::TensorInfo& tg = require_tensor(bundle, gate_name);
-            const checkpoint::TensorInfo& tu = require_tensor(bundle, up_name);
-            const bool mixed_quant =
-                (!weights::is_float_storage(tg.storage) || !weights::is_float_storage(tu.storage)) &&
-                (tg.storage != tu.storage);
-            if (mixed_quant) {
-                ly.mlp.fc1 = make_linear_desc(inter, hidden, float_heavy_fmt, &facts_, &paths_,
-                                              heavy_grp);
-                ly.mlp.fc1.w = load_dense_matrix(bundle, gate_name, inter, hidden, float_heavy_fmt,
-                                                 heap_, stage, uploader, stream, heavy_grp);
-                ly.mlp.up = make_linear_desc(inter, hidden, float_heavy_fmt, &facts_, &paths_,
-                                             heavy_grp);
-                ly.mlp.up.w = load_dense_matrix(bundle, up_name, inter, hidden, float_heavy_fmt,
-                                                heap_, stage, uploader, stream, heavy_grp);
-            } else {
-                const std::array<const checkpoint::TensorInfo*, 2> gu_entries = {&tg, &tu};
-                ly.mlp.fc1 = make_linear_desc(2 * inter, hidden, format_spec.heavy, &facts_,
-                                              &paths_, format_spec.heavy_group_elems);
-                ly.mlp.fc1.w = load_stacked_dense(bundle, gu_entries, gu_rows, hidden,
-                                                  float_heavy_fmt, heap_, stage, uploader, stream,
-                                                  heavy_grp);
-            }
-        }
-        ly.mlp.fc2 = make_linear_desc(hidden, inter, format_spec.heavy, &facts_, &paths_,
-                                      format_spec.heavy_group_elems);
-        ly.mlp.fc2.w = load_dense_matrix(bundle, pfx + "mlp.down_proj.weight", hidden, inter,
-                                         float_heavy_fmt, heap_, stage, uploader, stream,
-                                         heavy_grp);
-        ly.mlp.act = nn::Activation::swiglu;
-        ly.mlp.chunk_rows = k_ctx_chunk_rows;
-
-        if (conv_taps > 0) {
-            ly.attn_conv_base = load_bf16_tensor(
-                bundle, require_tensor(bundle, pfx + "attention_conv.base_kernel"),
-                {2, conv_taps, hidden}, heap_, uploader, stream);
-            ly.attn_conv_proj =
-                make_linear_desc(conv_proj_out, hidden, format_spec.conv_proj, &facts_, &paths_);
-            ly.attn_conv_proj.w = load_dense_matrix(
-                bundle, pfx + "attention_conv.kernel_projection.weight", conv_proj_out, hidden,
-                format_spec.conv_proj, heap_, stage, uploader, stream);
-
-            ly.mlp_conv_base =
-                load_bf16_tensor(bundle, require_tensor(bundle, pfx + "mlp_conv.base_kernel"),
-                                 {2, conv_taps, hidden}, heap_, uploader, stream);
-            ly.mlp_conv_proj =
-                make_linear_desc(conv_proj_out, hidden, format_spec.conv_proj, &facts_, &paths_);
-            ly.mlp_conv_proj.w = load_dense_matrix(
-                bundle, pfx + "mlp_conv.kernel_projection.weight", conv_proj_out, hidden,
-                format_spec.conv_proj, heap_, stage, uploader, stream);
-        }
-
+        auto& ly = layers_[static_cast<std::size_t>(l)];
         ly.k_ring = slot_layer_k_ring(0, l);
         ly.v_ring = slot_layer_v_ring(0, l);
     }
-
+    if (embed_on_host_) {
+        const auto hidden = static_cast<std::size_t>(cfg_.hidden_size);
+        const auto row_bytes = hidden * sizeof(__nv_bfloat16);
+        const auto* mask_row = static_cast<const std::byte*>(shared_.embed.data) +
+                               static_cast<std::size_t>(cfg_.mask_token_id) * row_bytes;
+        for (int row = 0; row < k_stage_rows; ++row) {
+            CUDA_CHECK(cudaMemcpyAsync(embed_stage_dev_ + static_cast<std::size_t>(row) * hidden,
+                                        mask_row, row_bytes, cudaMemcpyHostToDevice, stream));
+        }
+    }
     CUDA_CHECK(cudaMemsetAsync(kv_ring_base_, 0, kv_ring_bytes_, stream));
     CUDA_CHECK(cudaMemsetAsync(params_dev_, 0, sizeof(DeviceParams), stream));
     CUDA_CHECK(cudaMemsetAsync(batch_params_dev_, 0, sizeof(BatchDeviceParams), stream));
-    {
-        constexpr std::size_t k_cascade_io_bytes = 256;
-        auto pinned = cuda::try_pin(k_cascade_io_bytes);
-        cascade_io_pinned_ =
-            pinned ? std::move(*pinned) : cuda::PinnedHost::unpinned(k_cascade_io_bytes);
-    }
-    init_shortlist(plan, stream);
     cuda::sync_setup(stream);
+    uploader.release_gpu();
+    stage.reset();
+    auto pinned = cuda::try_pin(k_cascade_io_bytes);
+    cascade_io_pinned_ = pinned ? std::move(*pinned) : cuda::PinnedHost::unpinned(k_cascade_io_bytes);
+    init_shortlist(plan, selected->compact, stream);
+    cuda::sync_setup(stream);
+    SEPPIA_CHECK(workspace_bytes() == choice.device_bytes, "dflash2: retained placement mismatch");
 
     uint64_t fp = math::fnv1a64("seppia.draft.dflash2.v1");
     fp = math::hash_combine(fp, static_cast<uint64_t>(cfg_.num_layers));
@@ -1043,7 +1047,7 @@ DFlash2::DFlash2(const draft::Settings& settings, const gpu::Facts& facts, bool 
     fp = math::hash_combine(fp, static_cast<uint64_t>(cfg_.selector_rank));
     fp = math::hash_combine(fp, static_cast<uint64_t>(ring_slots_));
     fp = math::hash_combine(fp, static_cast<uint64_t>(weight_format_));
-    fp = math::hash_combine(fp, static_cast<uint64_t>(format_spec.heavy));
+    fp = math::hash_combine(fp, static_cast<uint64_t>(layers_.front().mlp.fc2.w.format));
     if (exl3_strip_mode_) {
         fp = math::hash_combine(fp, math::fnv1a64("exl3_strips.v2"));
         fp = math::hash_combine(fp, static_cast<uint64_t>(total_strips_));
@@ -1072,8 +1076,8 @@ DFlash2::DFlash2(const draft::Settings& settings, const gpu::Facts& facts, bool 
     }
     char msg[512];
     const std::string_view wf_name = weights::name_of(weight_format_);
-    const std::string_view hf_name = weights::name_of(format_spec.heavy);
-    const std::string_view cf_name = weights::name_of(format_spec.fc);
+    const std::string_view hf_name = weights::name_of(layers_.front().mlp.fc2.w.format);
+    const std::string_view cf_name = weights::name_of(fc_.w.format);
     std::snprintf(msg, sizeof(msg),
                   "dflash2: loaded %d layers, block=%d, ring=%d, format=%.*s "
                   "(proj=%.*s, ctx=%.*s), codebooks=%s(%.1f MiB), "
@@ -1087,7 +1091,7 @@ DFlash2::DFlash2(const draft::Settings& settings, const gpu::Facts& facts, bool 
                   static_cast<double>(draft_ws) / (1024.0 * 1024.0),
                   static_cast<double>(commit_ws) / (1024.0 * 1024.0),
                   static_cast<double>(scratch_bytes_) / (1024.0 * 1024.0),
-                  static_cast<double>(heap_.used_bytes()) / (1024.0 * 1024.0),
+                  static_cast<double>(arena_.bytes()) / (1024.0 * 1024.0),
                   exl3_note.c_str());
     log::info(msg);
 }
@@ -1098,7 +1102,7 @@ DFlash2::~DFlash2() noexcept {
     cuda::drain_teardown(last_stream_);
 }
 
-void DFlash2::init_shortlist(const ShortlistTierPlan& plan, Stream stream) {
+void DFlash2::init_shortlist(const ShortlistTierPlan& plan, CompactQ4 chosen, Stream stream) {
     SEPPIA_CHECK(plan.count > 0, "dflash2: empty shortlist");
     num_tiers_ = plan.count;
     const int pruned_tiers = plan.count - 1;
@@ -1117,7 +1121,6 @@ void DFlash2::init_shortlist(const ShortlistTierPlan& plan, Stream stream) {
     const int keys = is_exl3 ? total_strips_ : vocab;
     tiers_[static_cast<std::size_t>(pruned_tiers)] =
         ShortlistTier{vocab, keys, nullptr, 0, total_strips_, total_strips_, nullptr};
-    shortlist_map_dev_ = static_cast<int32_t*>(heap_.alloc(plan.map_bytes(), 256));
     auto pinned = cuda::try_pin(plan.hot_pin_bytes());
     if (!pinned) {
         perf::state().note("unpinned_host", is_exl3
@@ -1149,10 +1152,6 @@ void DFlash2::init_shortlist(const ShortlistTierPlan& plan, Stream stream) {
         off += static_cast<std::size_t>(elems);
     }
     if (plan.preferred().bytes > 0) {
-        std::size_t free_bytes = 0;
-        std::size_t total_bytes = 0;
-        CUDA_CHECK(cudaMemGetInfo(&free_bytes, &total_bytes));
-        const CompactQ4 chosen = select_compact_q4(plan, free_bytes, vram_reserve_bytes_);
         if (chosen.bytes > 0) {
             compact_q4_buf_ = cuda::DeviceBuffer(chosen.bytes);
             kernels::repack_to_q4_tiles(shared_.unembed, chosen.rows, compact_q4_buf_.data(),
@@ -1161,14 +1160,6 @@ void DFlash2::init_shortlist(const ShortlistTierPlan& plan, Stream stream) {
         } else {
             perf::state().note("dflash2_compact_q4_skipped_vram",
                                "tight VRAM headroom; skipping compact Q4 shortlist");
-        }
-        if (shared_.unembed.layout == weights::DenseLayout::s8tc_16x32) {
-            const int keep_pruned = chosen.tier + 1;
-            if (keep_pruned < pruned_tiers) {
-                tiers_[static_cast<std::size_t>(keep_pruned)] =
-                    ShortlistTier{valid_vocab_, valid_vocab_, nullptr, 0};
-                num_tiers_ = keep_pruned + 1;
-            }
         }
     }
     CUDA_CHECK(cudaMemcpyAsync(shortlist_map_dev_, host_init.data(), plan.map_bytes(),
