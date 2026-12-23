@@ -3401,6 +3401,71 @@ void test_cache_prompt_all_four_endpoints() {
     }
 }
 
+void test_models_root_alias_and_strict_alternation_http() {
+    constexpr std::string_view k_strict_tmpl =
+        "{%- if messages[0]['role'] == 'system' -%}"
+        "<s>[SYSTEM_PROMPT]{{ messages[0]['content'] }}[/SYSTEM_PROMPT]"
+        "{%- set loop_messages = messages[1:] -%}"
+        "{%- else -%}<s>{%- set loop_messages = messages -%}{%- endif -%}"
+        "{%- set ns = namespace(index=0) -%}"
+        "{%- for m in loop_messages -%}"
+        "{%- if not (m.role == 'tool' or (m.role == 'assistant' and m.tool_calls is defined and m.tool_calls)) -%}"
+        "{%- if (m['role'] == 'user') != (ns.index % 2 == 0) -%}"
+        "{{- raise_exception('After the optional system message, conversation roles must alternate user and assistant roles except for tool calls and results.') -}}"
+        "{%- endif -%}"
+        "{%- set ns.index = ns.index + 1 -%}"
+        "{%- endif -%}"
+        "{%- if m.role == 'user' -%}[INST]{{ m.content }}[/INST]"
+        "{%- elif m.role == 'assistant' -%}{{ m.content }}</s>"
+        "{%- elif m.role == 'tool' -%}[TOOL_RESULTS]{{ m.content }}[/TOOL_RESULTS]"
+        "{%- endif -%}{%- endfor -%}";
+
+    constexpr std::array<std::string_view, 8> k_specs = {
+        "<s>", "</s>", "[SYSTEM_PROMPT]", "[/SYSTEM_PROMPT]",
+        "[INST]", "[/INST]", "[TOOL_RESULTS]", "[/TOOL_RESULTS]",
+    };
+    text::ChatDialect dial{};
+    dial.normalize_content_parts = true;
+    dial.optional_stops = {"</s>"};
+    const text::ChatFormat fmt = test::make_chat_format(k_specs, k_strict_tmpl, dial);
+    TestServer ts(make_reply_cfg("pi-model", fmt, "ok</s>"), fmt);
+
+    const auto r_v1 = ts.cli.Get("/v1/models");
+    const auto r_root = ts.cli.Get("/models");
+    SEPPIA_TEST_CHECK(r_v1 && r_v1->status == 200);
+    SEPPIA_TEST_CHECK(r_root && r_root->status == 200);
+    SEPPIA_TEST_EQ(Json::parse(r_root->body), Json::parse(r_v1->body));
+
+    const auto r_head = ts.cli.Head("/models");
+    SEPPIA_TEST_CHECK(r_head && r_head->status == 200 && r_head->body.empty());
+
+    const auto r_card_v1 = ts.cli.Get("/v1/models/pi-model");
+    const auto r_card_root = ts.cli.Get("/models/pi-model");
+    SEPPIA_TEST_CHECK(r_card_v1 && r_card_v1->status == 200);
+    SEPPIA_TEST_CHECK(r_card_root && r_card_root->status == 200);
+    SEPPIA_TEST_EQ(Json::parse(r_card_root->body), Json::parse(r_card_v1->body));
+
+    const auto r_missing = ts.cli.Get("/models/no-such-model");
+    SEPPIA_TEST_CHECK(r_missing && r_missing->status == 404);
+
+    const auto r_reserved = ts.cli.Get("/models/load");
+    SEPPIA_TEST_CHECK(r_reserved && r_reserved->status == 404);
+
+    const Json pi_req = {
+        {"model", "pi-model"},
+        {"messages",
+         Json::array({
+             {{"role", "developer"}, {"content", "System 1"}},
+             {{"role", "system"}, {"content", "System 2"}},
+             {{"role", "user"}, {"content", "Hello"}},
+             {{"role", "user"}, {"content", "More context"}},
+         })},
+        {"max_tokens", 8},
+    };
+    const Json pi_res = post_ok_checked(ts.cli, "/v1/chat/completions", pi_req);
+    SEPPIA_TEST_EQ(pi_res.at("model").get<std::string>(), "pi-model");
+}
+
 }  // namespace
 
 int main() {
@@ -3425,5 +3490,6 @@ int main() {
         test_openapi_spec_endpoint();
         test_wave_r5_cross_protocol_parity();
         test_cache_prompt_all_four_endpoints();
+        test_models_root_alias_and_strict_alternation_http();
     });
 }

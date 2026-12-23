@@ -1556,6 +1556,166 @@ void test_concurrent_provenance_and_tagframer_tsan() {
     }
 }
 
+void test_strict_role_alternation_fallback() {
+    constexpr std::string_view k_strict_mistral_tmpl =
+        "{%- if messages[0]['role'] == 'system' -%}"
+        "<s>[SYSTEM_PROMPT]{{ messages[0]['content'] }}[/SYSTEM_PROMPT]"
+        "{%- set loop_messages = messages[1:] -%}"
+        "{%- else -%}"
+        "<s>"
+        "{%- set loop_messages = messages -%}"
+        "{%- endif -%}"
+        "{%- set ns = namespace(index=0) -%}"
+        "{%- for m in loop_messages -%}"
+        "{%- if not (m.role == 'tool' or (m.role == 'assistant' and m.tool_calls is defined and m.tool_calls)) -%}"
+        "{%- if (m['role'] == 'user') != (ns.index % 2 == 0) -%}"
+        "{{- raise_exception('After the optional system message, conversation roles must alternate user and assistant roles except for tool calls and results.') -}}"
+        "{%- endif -%}"
+        "{%- set ns.index = ns.index + 1 -%}"
+        "{%- endif -%}"
+        "{%- if m.role == 'user' -%}"
+        "[INST]"
+        "{%- if m.content is string -%}{{ m.content }}{%- else -%}"
+        "{%- for p in m.content -%}{{ '[IMG]' if p.type in ['image', 'image_url'] else p.text }}{%- endfor -%}"
+        "{%- endif -%}"
+        "[/INST]"
+        "{%- elif m.role == 'assistant' -%}"
+        "{%- if m.content %}{{ m.content }}{% endif -%}"
+        "{%- if m.tool_calls -%}"
+        "{%- for tc in m.tool_calls -%}[TOOL_CALLS]{{ tc.function.name }}[ARGS]{{ tc.function.arguments }}{%- endfor -%}"
+        "{%- endif -%}"
+        "</s>"
+        "{%- elif m.role == 'tool' -%}"
+        "[TOOL_RESULTS]{{ m.content }}[/TOOL_RESULTS]"
+        "{%- endif -%}"
+        "{%- endfor -%}";
+
+    constexpr std::string_view k_no_system_tmpl =
+        "{%- for m in messages -%}"
+        "{%- if m.role == 'system' -%}"
+        "{{- raise_exception('System role not supported') -}}"
+        "{%- endif -%}"
+        "{%- if (m.role == 'user') != (loop.index0 % 2 == 0) -%}"
+        "{{- raise_exception('Conversation roles must alternate user/assistant/user/assistant/...') -}}"
+        "{%- endif -%}"
+        "<{{ m.role }}>{{ m.content }}</{{ m.role }}>"
+        "{%- endfor -%}";
+
+    constexpr std::string_view k_unrelated_error_tmpl =
+        "{{- raise_exception('custom template syntax failure') -}}";
+
+    constexpr std::array<std::string_view, 8> k_specs = {
+        "<s>", "</s>", "[SYSTEM_PROMPT]", "[/SYSTEM_PROMPT]",
+        "[INST]", "[/INST]", "[TOOL_CALLS]", "[TOOL_RESULTS]",
+    };
+    ChatDialect dial{};
+    dial.normalize_content_parts = true;
+    dial.optional_stops = {"</s>"};
+    const ChatFormat strict = test::make_chat_format(k_specs, k_strict_mistral_tmpl, dial);
+    const ChatFormat no_sys = test::make_chat_format(k_specs, k_no_system_tmpl, dial);
+    const ChatFormat bad_tmpl = test::make_chat_format(k_specs, k_unrelated_error_tmpl, dial);
+
+    const OJson multi_sys = OJson::array({
+        OJson{{"role", "developer"}, {"content", "Rule A"}},
+        OJson{{"role", "system"}, {"content", "Rule B"}},
+        OJson{{"role", "user"}, {"content", "Hi"}},
+    });
+    const RenderedPrompt rp_sys = strict.render(multi_sys, nullptr, ChatOptions{});
+    SEPPIA_TEST_CHECK(rp_sys.text.find("[SYSTEM_PROMPT]Rule A\n\nRule B[/SYSTEM_PROMPT]") !=
+                      std::string::npos);
+    SEPPIA_TEST_CHECK(rp_sys.text.find("[INST]Hi[/INST]") != std::string::npos);
+
+    const OJson consec_users_and_mid_sys = OJson::array({
+        OJson{{"role", "system"}, {"content", "Top"}},
+        OJson{{"role", "user"},
+              {"content", OJson::array({OJson{{"type", "text"}, {"text", "See"}},
+                                        OJson{{"type", "image_url"},
+                                              {"image_url", OJson{{"url", "data:image/png;base64,AA"}}}}})}},
+        OJson{{"role", "user"}, {"content", "Explain"}},
+        OJson{{"role", "system"}, {"content", "Mid reminder"}},
+        OJson{{"role", "assistant"}, {"content", "Part 1"}},
+        OJson{{"role", "assistant"}, {"content", "Part 2"}},
+        OJson{{"role", "user"}, {"content", "Next"}},
+    });
+    const RenderedPrompt rp_consec = strict.render(consec_users_and_mid_sys, nullptr, ChatOptions{});
+    SEPPIA_TEST_CHECK(rp_consec.text.find("[INST]See[IMG]Explain\n\nMid reminder[/INST]") !=
+                      std::string::npos);
+    SEPPIA_TEST_CHECK(rp_consec.text.find("Part 1\n\nPart 2</s>") != std::string::npos);
+    SEPPIA_TEST_CHECK(rp_consec.text.find("[INST]Next[/INST]") != std::string::npos);
+
+    const OJson tool_then_user = OJson::array({
+        OJson{{"role", "user"}, {"content", "Run ls"}},
+        OJson{{"role", "assistant"},
+              {"content", ""},
+              {"tool_calls",
+               OJson::array({OJson{{"id", "c1"},
+                                   {"type", "function"},
+                                   {"function", OJson{{"name", "bash"},
+                                                      {"arguments", "{\"cmd\":\"ls\"}"}}}}})}},
+        OJson{{"role", "tool"}, {"tool_call_id", "c1"}, {"content", "a.txt"}},
+        OJson{{"role", "user"}, {"content", "Now summarize"}},
+    });
+    const RenderedPrompt rp_tool = strict.render(tool_then_user, nullptr, ChatOptions{});
+    SEPPIA_TEST_CHECK(rp_tool.text.find("[TOOL_CALLS]bash[ARGS]") != std::string::npos);
+    SEPPIA_TEST_CHECK(
+        rp_tool.text.find("[TOOL_RESULTS]a.txt[/TOOL_RESULTS]</s>[INST]Now summarize[/INST]") !=
+        std::string::npos);
+
+    const OJson plain_then_tool_call = OJson::array({
+        OJson{{"role", "user"}, {"content", "Run ls"}},
+        OJson{{"role", "assistant"}, {"content", "Checking"}},
+        OJson{{"role", "assistant"},
+              {"content", ""},
+              {"tool_calls",
+               OJson::array({OJson{{"id", "c1"},
+                                   {"type", "function"},
+                                   {"function", OJson{{"name", "bash"},
+                                                      {"arguments", "{\"cmd\":\"ls\"}"}}}}})}},
+        OJson{{"role", "tool"}, {"tool_call_id", "c1"}, {"content", "a.txt"}},
+        OJson{{"role", "assistant"}, {"content", "Found a.txt"}},
+    });
+    const RenderedPrompt rp_merge_tc = strict.render(plain_then_tool_call, nullptr, ChatOptions{});
+    SEPPIA_TEST_CHECK(rp_merge_tc.text.find("Checking[TOOL_CALLS]bash[ARGS]") !=
+                      std::string::npos);
+    SEPPIA_TEST_CHECK(rp_merge_tc.text.find("[TOOL_RESULTS]a.txt[/TOOL_RESULTS]Found a.txt</s>") !=
+                      std::string::npos);
+
+    const OJson assistant_first = OJson::array({
+        OJson{{"role", "assistant"}, {"content", "Hello!"}},
+        OJson{{"role", "user"}, {"content", "Help me"}},
+    });
+    const RenderedPrompt rp_af = strict.render(assistant_first, nullptr, ChatOptions{});
+    SEPPIA_TEST_CHECK(rp_af.text.find("[INST][/INST]Hello!</s>[INST]Help me[/INST]") !=
+                      std::string::npos);
+
+    const OJson fold_sys_msgs = OJson::array({
+        OJson{{"role", "system"}, {"content", "Be concise"}},
+        OJson{{"role", "user"}, {"content", "Ping"}},
+    });
+    const RenderedPrompt rp_nosys = no_sys.render(fold_sys_msgs, nullptr, ChatOptions{});
+    SEPPIA_TEST_EQ(rp_nosys.text, "<user>Be concise\n\nPing</user>");
+
+    bool threw_unrelated = false;
+    try {
+        (void)bad_tmpl.render(OJson::array({OJson{{"role", "user"}, {"content", "hi"}}}), nullptr,
+                              ChatOptions{});
+    } catch (const ChatError& e) {
+        threw_unrelated = std::string_view(e.what()).find("custom template syntax failure") !=
+                          std::string_view::npos;
+    }
+    SEPPIA_TEST_CHECK(threw_unrelated);
+
+    const ChatFormat qwen = make_qwen35_chat_format();
+    const OJson normal_msgs = OJson::array({
+        OJson{{"role", "system"}, {"content", "S"}},
+        OJson{{"role", "user"}, {"content", "U1"}},
+        OJson{{"role", "user"}, {"content", "U2"}},
+    });
+    const RenderedPrompt rp_qwen = qwen.render(normal_msgs, nullptr, ChatOptions{});
+    SEPPIA_TEST_CHECK(rp_qwen.text.find("<|im_start|>user\nU1<|im_end|>") != std::string::npos);
+    SEPPIA_TEST_CHECK(rp_qwen.text.find("<|im_start|>user\nU2<|im_end|>") != std::string::npos);
+}
+
 }  // namespace
 
 int main() {
@@ -1564,5 +1724,6 @@ int main() {
         test_tagframer_and_thinktagfilter_matrix();
         test_seeded_multiturn_property_fuzz();
         test_concurrent_provenance_and_tagframer_tsan();
+        test_strict_role_alternation_fallback();
     });
 }

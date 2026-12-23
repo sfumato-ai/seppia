@@ -168,8 +168,8 @@ int map_router_status(RouterError err) noexcept {
 
 std::string_view allowed_admin_methods(std::string_view p) noexcept {
     if (p == "/admin" || p == "/hud" || p == "/v1/stats" || p == "/v1/stats/history" ||
-        p == "/v1/logs" || p == "/v1/models" || p == "/metrics" || p == "/admin/events" ||
-        p == "/admin/requests") {
+        p == "/v1/logs" || p == "/v1/models" || p == "/models" || p == "/metrics" ||
+        p == "/admin/events" || p == "/admin/requests") {
         return "GET";
     }
     if (p == "/admin/limits") return "GET, PATCH";

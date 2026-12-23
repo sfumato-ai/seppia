@@ -21,6 +21,7 @@
 #include <exception>
 #include <filesystem>
 #include <mutex>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -31,9 +32,24 @@
 namespace seppia::serve {
 namespace {
 
+bool is_models_list_path(std::string_view path) noexcept {
+    return path == "/v1/models" || path == "/models";
+}
+
+std::optional<std::string_view> extract_model_card_id(std::string_view path) noexcept {
+    if (path.starts_with("/v1/models/")) {
+        const std::string_view id = path.substr(11);
+        if (!id.empty() && id != "load" && id != "unload") return id;
+    } else if (path.starts_with("/models/")) {
+        const std::string_view id = path.substr(8);
+        if (!id.empty() && id != "load" && id != "unload") return id;
+    }
+    return std::nullopt;
+}
+
 bool is_mode_b_admin_path(std::string_view path) noexcept {
     return path == "/admin" || path == "/hud" || path == "/v1/stats" ||
-           path == "/v1/stats/history" || path == "/v1/logs" || path == "/v1/models" ||
+           path == "/v1/stats/history" || path == "/v1/logs" || is_models_list_path(path) ||
            path == "/metrics" || path == "/admin/events" || path == "/admin/requests" ||
            (path.starts_with("/admin/requests/") && path.ends_with("/cancel")) ||
            path == "/admin/drain" || path == "/admin/resume" || path == "/admin/cache/flush" ||
@@ -46,9 +62,8 @@ bool is_mode_b_admin_path(std::string_view path) noexcept {
 bool is_mode_b_public_path(std::string_view path) noexcept {
     return path == "/livez" || path == "/readyz" || path == "/ready" || path == "/health" ||
            path == "/openapi.json" || path == "/" || path == "/index.html" ||
-           path == "/v1/stats" || path == "/v1/models" ||
-           (path.starts_with("/v1/models/") && path != "/v1/models/load" &&
-            path != "/v1/models/unload") ||
+           path == "/v1/stats" || is_models_list_path(path) ||
+           extract_model_card_id(path).has_value() ||
            path == "/v1/chat/completions" || path == "/v1/completions" ||
            path == "/v1/messages" || path == "/v1/messages/count_tokens" ||
            path == "/v1/responses";
@@ -397,7 +412,8 @@ struct Server::Impl {
         if (is_public_head && is_public_post_path(req.path)) return false;
         return req.path == "/livez" || req.path == "/readyz" || req.path == "/ready" ||
                req.path == "/health" || req.path == "/openapi.json" || req.path == "/metrics" ||
-               req.path == "/v1/models" || req.path.starts_with("/v1/models/") || req.path == "/" ||
+               is_models_list_path(req.path) || extract_model_card_id(req.path).has_value() ||
+               req.path == "/" ||
                req.path == "/index.html" || req.path == "/hud" || req.path == "/admin" ||
                req.path == "/v1/stats" || req.path == "/v1/stats/history" ||
                req.path == "/v1/logs" || req.path == "/admin/requests" ||
@@ -633,17 +649,16 @@ struct Server::Impl {
         if (p == "/admin") {
             return finalize_fast(serve_html(req, k_admin_ui_html, false, std::move(hdrs)));
         }
-        if (p == "/v1/models") {
+        if (is_models_list_path(p)) {
             return finalize_fast(make_json_response(200, chat.models_list_json(), std::move(hdrs)));
         }
-        if (p.starts_with("/v1/models/")) {
-            const std::string_view mid = p.substr(11);
-            if (auto card = chat.model_card_by_id(mid)) {
+        if (const auto mid = extract_model_card_id(p)) {
+            if (auto card = chat.model_card_by_id(*mid)) {
                 return finalize_fast(make_json_response(200, *card, std::move(hdrs)));
             }
             metrics.record_rejection(404, RejectReason::unknown_model);
             return finalize_fast(make_json_response(
-                404, error_body(404, "model not found: " + std::string(mid), "model"),
+                404, error_body(404, "model not found: " + std::string(*mid), "model"),
                 std::move(hdrs)));
         }
         if (p == "/v1/stats") {
