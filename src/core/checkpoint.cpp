@@ -798,19 +798,16 @@ FingerprintSources collect_fingerprint_sources(const std::filesystem::path& mode
         return out;
     }
     if (fs::is_regular_file(resolved, ec)) {
-        if (has_safetensors_extension(resolved)) {
-            if (const auto shard =
-                    parse::numbered_shard(os::path_utf8(resolved.filename()), ".safetensors");
-                shard && shard->total > 1) {
-                const safetensors::Bundle sb(resolved);
-                for (const auto& f : sb.files()) out.files.push_back(f->path());
-                return out;
-            }
+        if (has_safetensors_extension(resolved) ||
+            parse::ends_with_icase(os::path_utf8(resolved.filename()), ".safetensors.index.json")) {
+            out.files = safetensors::source_paths(resolved);
+            return out;
         }
         out.files.push_back(resolved);
         return out;
     }
     if (fs::is_directory(resolved, ec)) {
+        bool has_index = false;
         std::vector<fs::path> shards;
         std::vector<fs::path> meta;
         std::vector<fs::path> fallback;
@@ -818,13 +815,21 @@ FingerprintSources collect_fingerprint_sources(const std::filesystem::path& mode
             if (!entry.is_regular_file(ec)) continue;
             const std::string fname = os::path_utf8(entry.path().filename());
             const std::string ext = parse::ascii_lower(os::path_utf8(entry.path().extension()));
-            if (ext == ".safetensors") {
+            if (parse::ends_with_icase(fname, ".safetensors.index.json")) {
+                has_index = true;
+            } else if (ext == ".safetensors") {
                 shards.push_back(entry.path());
             } else if (fname == "config.json" || fname == "params.json" || fname == "tekken.json") {
                 meta.push_back(entry.path());
             } else if (!fname.starts_with('.')) {
                 fallback.push_back(entry.path());
             }
+        }
+        if (has_index) {
+            out.files = safetensors::source_paths(resolved);
+            std::sort(meta.begin(), meta.end());
+            out.files.insert(out.files.end(), meta.begin(), meta.end());
+            return out;
         }
         if (!shards.empty()) {
             out.files = std::move(shards);

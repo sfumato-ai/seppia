@@ -8,6 +8,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <span>
 #include <string>
@@ -100,6 +101,27 @@ void test_sharded_bundle() {
     checkpoint::Bundle ckpt(tmp.path());
     SEPPIA_TEST_EQ(ckpt.size(), std::size_t{2});
     SEPPIA_TEST_EQ(ckpt.read_f32("layer.1.w")[0], 30.0f);
+}
+
+void test_indexed_sources() {
+    for (const auto* name : {"model.safetensors.index.json", "custom.safetensors.index.json"}) {
+        test::TempDir tmp("st_source_index");
+        const auto index = tmp.child(name);
+        const auto first = tmp.child("z/part.safetensors");
+        const auto second = tmp.child("a/part.safetensors");
+        test::write_text_file(first, "one");
+        test::write_text_file(second, "two");
+        test::write_text_file(tmp.child("unused.safetensors"), "ignored");
+        test::write_text_file(index, R"({"weight_map":{"w.1":"z/part.safetensors",
+                                     "w.2":"a/part.safetensors","w.3":"z/part.safetensors"}})");
+        const std::vector<std::filesystem::path> expected{index, first, second};
+        for (const auto& source : {tmp.path(), index}) {
+            SEPPIA_TEST_CHECK(checkpoint::collect_fingerprint_sources(source).files == expected);
+        }
+        test::write_text_file(index, R"({"weight_map":{"w":"../part.safetensors"}})");
+        SEPPIA_TEST_THROWS((void)checkpoint::collect_fingerprint_sources(tmp.path()),
+                           std::runtime_error);
+    }
 }
 
 void test_bounds_and_corruption() {
@@ -265,6 +287,7 @@ int main() {
     return seppia::test::run("core_safetensors", [] {
         test_single_file_and_dtypes();
         test_sharded_bundle();
+        test_indexed_sources();
         test_bounds_and_corruption();
         test_fp8_e8m0_e5m2_roundtrip_and_sharded();
         test_unrecognized_dtype_warns_not_silent();

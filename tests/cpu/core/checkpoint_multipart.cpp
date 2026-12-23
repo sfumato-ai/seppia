@@ -416,6 +416,56 @@ void test_safetensors_discovery_and_security() {
     }
 }
 
+void test_replaced_checkpoint_keys() {
+    test::TempDir tmp("checkpoint_keys");
+    const auto model = tmp.child("base-00001-of-00002.gguf");
+    const auto shard = tmp.child("base-00002-of-00002.gguf");
+    const auto overlay = tmp.child("extra.safetensors");
+    const auto other = tmp.child("other");
+    fs::create_directory(other);
+    const auto emit = [&](const fs::path& path, float value) {
+        if (path.extension() == ".safetensors") {
+            write_st_f32(path, "extra", {value});
+        } else {
+            const bool is_first = path.filename() == model.filename();
+            write_bytes(path, build_gguf_shard_bytes(is_first ? "first" : "second", {value},
+                                                     is_first, is_first ? 0u : 1u, 2u, 2u));
+        }
+    };
+    for (const auto& file : {model, shard, overlay}) {
+        for (const auto& path : {model, shard, overlay}) emit(path, 1.0f);
+        const std::array extras{overlay};
+        const auto key = [&](const fs::path& primary, const fs::path& extra) {
+            return qcache::key(qcache::fingerprint(primary, std::array{extra}),
+                               weights::DenseFormat::int8);
+        };
+        const auto original = key(model, overlay);
+        SEPPIA_TEST_EQ(key(shard, overlay), original);
+        SEPPIA_TEST_EQ(key(tmp.path() / "." / model.filename(), overlay), original);
+        const std::array data{std::byte{1}};
+        const std::array scales{1.0f};
+        const qcache::TensorBlob blob{1, 0, weights::DenseFormat::int8, 1, 1, data,
+                                      std::as_bytes(std::span(scales))};
+        const auto archive = qcache::path(tmp.path(), original);
+        SEPPIA_TEST_CHECK(qcache::save(archive, original, std::span(&blob, 1)));
+        SEPPIA_TEST_CHECK(qcache::load(archive, original).has_value());
+        const auto next = other / file.filename();
+        emit(next, 2.0f);
+        const auto stamp = fs::last_write_time(file);
+        fs::last_write_time(next, stamp);
+        SEPPIA_TEST_EQ(fs::file_size(file), fs::file_size(next));
+        if (file == overlay) SEPPIA_TEST_CHECK(key(model, next) != original);
+        os::atomic_replace(next, file);
+        SEPPIA_TEST_EQ(fs::last_write_time(file), stamp);
+        const checkpoint::Bundle current(model, extras);
+        const auto name = file == model ? "first" : file == shard ? "second" : "extra";
+        SEPPIA_TEST_EQ(current.read_f32(name).at(0), 2.0f);
+        const auto replacement = key(shard, overlay);
+        SEPPIA_TEST_EQ(replacement, key(model, overlay));
+        SEPPIA_TEST_CHECK(!qcache::load(archive, replacement).has_value());
+    }
+}
+
 void test_heterogeneous_overlays_and_pack_metadata() {
     test::TempDir tmp("seppia_hetero");
     const fs::path base_st = tmp.child("base.safetensors");
@@ -782,6 +832,7 @@ int main() {
         test_split_gguf_and_hf_symlinks();
         test_split_gguf_metadata_and_override();
         test_safetensors_discovery_and_security();
+        test_replaced_checkpoint_keys();
         test_heterogeneous_overlays_and_pack_metadata();
         test_fd_vma_headroom_matrix();
         test_split_gguf_boundary_and_corruption_matrix();

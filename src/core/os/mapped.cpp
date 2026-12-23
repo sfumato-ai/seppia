@@ -45,6 +45,7 @@ constexpr std::size_t k_cached_probe_min_bytes = std::size_t{256} << 10;
 }  // namespace
 
 struct MappedFile::DirectState {
+    FileVersion version{};
     std::once_flag open_once;
     std::atomic<std::size_t> align_bytes{0};
 #ifdef _WIN32
@@ -54,9 +55,6 @@ struct MappedFile::DirectState {
     std::once_flag cache_once;
     bool warm_cached = false;
 #else
-    dev_t mapped_dev = 0;
-    ino_t mapped_ino = 0;
-    bool has_inode = false;
     int direct_fd = -1;
 #ifdef __linux__
     std::once_flag cached_open_once;
@@ -65,9 +63,8 @@ struct MappedFile::DirectState {
     bool cold_use_cached = false;
 #endif
     bool matches_inode(int fd) const noexcept {
-        if (!has_inode || fd < 0) return false;
-        struct stat st {};
-        return ::fstat(fd, &st) == 0 && st.st_dev == mapped_dev && st.st_ino == mapped_ino;
+        const auto opened = file_version(fd);
+        return opened && opened->volume == version.volume && opened->file == version.file;
     }
 #endif
     ~DirectState() noexcept {
@@ -92,34 +89,21 @@ MappedFile::MappedFile() noexcept = default;
 
 MappedFile::MappedFile(const fs::path& path) : path_(path) {
     auto direct = std::make_unique<DirectState>();
-#ifdef _WIN32
-    HANDLE file =
-        CreateFileW(path.c_str(), GENERIC_READ,
-                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
-                    FILE_FLAG_OVERLAPPED, nullptr);
-    if (file == INVALID_HANDLE_VALUE) {
-        throw std::runtime_error(path_utf8(path) + ": cannot open (win32 error " +
-                                 std::to_string(GetLastError()) + ")");
+    const FileHandle handle = open_readonly(path);
+    const auto version = file_version(handle);
+    if (!version || !std::in_range<std::size_t>(version->size_bytes)) {
+        close_file(handle);
+        throw std::runtime_error(path_utf8(path) + ": cannot stat regular file");
     }
-    BY_HANDLE_FILE_INFORMATION info{};
-    if (!GetFileInformationByHandle(file, &info) ||
-        (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0 ||
-        GetFileType(file) != FILE_TYPE_DISK) {
-        CloseHandle(file);
-        throw std::runtime_error(path_utf8(path) + ": not a regular file");
-    }
-    LARGE_INTEGER li{};
-    if (!GetFileSizeEx(file, &li) || li.QuadPart < 0) {
-        const DWORD err = GetLastError();
-        CloseHandle(file);
-        throw std::runtime_error(path_utf8(path) + ": cannot stat (win32 error " +
-                                 std::to_string(err) + ")");
-    }
-    size_ = static_cast<std::size_t>(li.QuadPart);
+    direct->version = *version;
+    size_ = static_cast<std::size_t>(version->size_bytes);
     if (size_ == 0) {
-        CloseHandle(file);
+        close_file(handle);
+        direct_ = std::move(direct);
         return;
     }
+#ifdef _WIN32
+    HANDLE file = reinterpret_cast<HANDLE>(handle);
     HANDLE map = CreateFileMappingW(file, nullptr, PAGE_READONLY, 0, 0, nullptr);
     if (!map) {
         const DWORD err = GetLastError();
@@ -141,30 +125,7 @@ MappedFile::MappedFile(const fs::path& path) : path_(path) {
     file_handle_ = file;
     map_handle_ = map;
 #else
-    const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
-    if (fd < 0) {
-        throw std::runtime_error(path_utf8(path) + ": cannot open: " +
-                                 std::generic_category().message(errno));
-    }
-    struct stat st {};
-    if (::fstat(fd, &st) != 0) {
-        const int err = errno;
-        ::close(fd);
-        throw std::runtime_error(path_utf8(path) + ": cannot stat: " +
-                                 std::generic_category().message(err));
-    }
-    if (!S_ISREG(st.st_mode)) {
-        ::close(fd);
-        throw std::runtime_error(path_utf8(path) + ": not a regular file");
-    }
-    direct->mapped_dev = st.st_dev;
-    direct->mapped_ino = st.st_ino;
-    direct->has_inode = true;
-    size_ = static_cast<std::size_t>(st.st_size);
-    if (size_ == 0) {
-        ::close(fd);
-        return;
-    }
+    const int fd = static_cast<int>(handle);
     void* view = ::mmap(nullptr, size_, PROT_READ, MAP_PRIVATE, fd, 0);
     const int err = errno;
     ::close(fd);
@@ -176,6 +137,10 @@ MappedFile::MappedFile(const fs::path& path) : path_(path) {
     data_ = static_cast<const std::byte*>(view);
 #endif
     direct_ = std::move(direct);
+}
+
+FileVersion MappedFile::version() const noexcept {
+    return direct_ ? direct_->version : FileVersion{};
 }
 
 MappedFile::~MappedFile() noexcept { close(); }

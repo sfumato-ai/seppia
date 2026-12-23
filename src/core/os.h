@@ -163,6 +163,22 @@ class SignalWaiter {
 
 bool supports_vmm_ram_parking() noexcept;
 
+struct FileVersion {
+    uint64_t volume;
+    uint64_t file;
+    uint64_t size_bytes;
+    int64_t change_s;
+    int64_t change_ns;
+    int64_t write_s;
+    int64_t write_ns;
+
+    uint64_t fingerprint() const noexcept;
+    bool operator==(const FileVersion&) const noexcept = default;
+};
+
+std::optional<FileVersion> file_version(FileHandle handle) noexcept;
+std::optional<FileVersion> file_version(const std::filesystem::path& path);
+
 struct DirectReadOp {
     std::size_t aligned_offset_bytes = 0;
     void* aligned_dst = nullptr;
@@ -183,6 +199,7 @@ class MappedFile {
     const std::byte* data() const noexcept { return data_; }
     std::size_t size() const noexcept { return size_; }
     bool empty() const noexcept { return size_ == 0; }
+    FileVersion version() const noexcept;
     const std::filesystem::path& path() const noexcept { return path_; }
 
     void advise_sequential() const noexcept;

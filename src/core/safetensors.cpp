@@ -17,7 +17,7 @@
 #include <limits>
 #include <map>
 #include <stdexcept>
-#include <unordered_set>
+#include <utility>
 
 namespace seppia::safetensors {
 namespace {
@@ -335,32 +335,17 @@ void verify_safetensors_fd_headroom(std::size_t shard_count) {
     }
 }
 
-}  // namespace
+struct Manifest {
+    std::filesystem::path index;
+    std::vector<std::filesystem::path> shards;
+    std::vector<std::pair<std::string, std::size_t>> tensors;
+};
 
-Bundle::Bundle(const std::filesystem::path& path) : path_(path) {
+Manifest discover(const std::filesystem::path& path) {
     namespace fs = std::filesystem;
-    fs::path index_path;
-    std::vector<fs::path> shard_paths;
-
-    auto index_files = [&](const std::vector<fs::path>& paths) {
-        verify_safetensors_fd_headroom(paths.size());
-        files_.reserve(paths.size());
-        std::size_t total_tensors = 0;
-        for (const fs::path& p : paths) {
-            files_.push_back(std::make_unique<File>(p));
-            total_tensors += files_.back()->tensors().size();
-        }
-        index_.reserve(total_tensors);
-        for (const auto& fp : files_) {
-            const File& f = *fp;
-            for (const TensorInfo& t : f.tensors()) {
-                if (!index_.emplace(t.name, Entry{&f, &t}).second) {
-                    fail(path_, "duplicate tensor name across safetensors shards: " + t.name);
-                }
-            }
-        }
-    };
-
+    Manifest out;
+    auto& index_path = out.index;
+    auto& shard_paths = out.shards;
     if (fs::is_directory(path)) {
         std::error_code ec;
         const fs::path default_index = path / "model.safetensors.index.json";
@@ -498,11 +483,7 @@ Bundle::Bundle(const std::filesystem::path& path) : path_(path) {
         shard_paths.push_back(path);
     }
 
-    if (!shard_paths.empty()) {
-        index_files(shard_paths);
-        return;
-    }
-
+    if (index_path.empty()) return out;
     const std::string raw = os::read_text(index_path);
     nlohmann::json j;
     try {
@@ -517,38 +498,60 @@ Bundle::Bundle(const std::filesystem::path& path) : path_(path) {
     const fs::path dir = index_path.parent_path();
     const auto& weight_map = j["weight_map"];
 
-    std::vector<std::string> unique_shard_names;
-    std::unordered_set<std::string> seen_shards;
+    StringMap<std::size_t> positions;
+    out.tensors.reserve(weight_map.size());
     for (auto it = weight_map.begin(); it != weight_map.end(); ++it) {
         if (!it.value().is_string()) {
             fail(index_path, "weight_map entry " + it.key() + " is not a string");
         }
-        const std::string shard_name = it.value().get<std::string>();
-        validate_lexical_relative_shard(index_path, shard_name);
-        if (seen_shards.insert(shard_name).second) {
-            unique_shard_names.push_back(shard_name);
+        const auto& name = it.value().get_ref<const std::string&>();
+        const auto [pos, inserted] = positions.try_emplace(name, shard_paths.size());
+        if (inserted) {
+            validate_lexical_relative_shard(index_path, name);
+            shard_paths.push_back(dir / os::path_from_utf8(name));
         }
+        out.tensors.emplace_back(it.key(), pos->second);
     }
-    verify_safetensors_fd_headroom(unique_shard_names.size());
+    return out;
+}
 
-    StringMap<const File*> shards;
-    shards.reserve(unique_shard_names.size());
-    files_.reserve(unique_shard_names.size());
-    for (const std::string& shard_name : unique_shard_names) {
-        files_.push_back(std::make_unique<File>(dir / os::path_from_utf8(shard_name)));
-        shards.emplace(shard_name, files_.back().get());
+}  // namespace
+
+std::vector<std::filesystem::path> source_paths(const std::filesystem::path& path) {
+    auto manifest = discover(path);
+    auto& paths = manifest.shards;
+    if (!manifest.index.empty()) paths.insert(paths.begin(), std::move(manifest.index));
+    return std::move(manifest.shards);
+}
+
+Bundle::Bundle(const std::filesystem::path& path) : path_(path) {
+    auto manifest = discover(path);
+    verify_safetensors_fd_headroom(manifest.shards.size());
+    files_.reserve(manifest.shards.size());
+    std::size_t total_tensors = 0;
+    for (const auto& shard : manifest.shards) {
+        files_.push_back(std::make_unique<File>(shard));
+        total_tensors += files_.back()->tensors().size();
     }
-
-    index_.reserve(weight_map.size());
-    for (auto it = weight_map.begin(); it != weight_map.end(); ++it) {
-        const std::string shard_name = it.value().get<std::string>();
-        const File* sf = shards.find(shard_name)->second;
-        const TensorInfo* info = sf->find(it.key());
-        if (!info) {
-            fail(index_path, "tensor " + it.key() + " not found in shard " + shard_name);
+    if (!manifest.index.empty()) {
+        index_.reserve(manifest.tensors.size());
+        for (auto& [name, position] : manifest.tensors) {
+            const auto* file = files_[position].get();
+            const auto* tensor = file->find(name);
+            if (!tensor) {
+                fail(manifest.index, "tensor " + name + " not found in shard " +
+                                         os::path_utf8(file->path()));
+            }
+            index_.emplace(std::move(name), Entry{file, tensor});
         }
-        if (!index_.emplace(it.key(), Entry{sf, info}).second) {
-            fail(index_path, "duplicate tensor name in weight_map: " + it.key());
+        return;
+    }
+    index_.reserve(total_tensors);
+    for (const auto& file : files_) {
+        for (const auto& tensor : file->tensors()) {
+            if (!index_.emplace(tensor.name, Entry{file.get(), &tensor}).second) {
+                fail(path_, "duplicate tensor name across safetensors shards: " + tensor.name);
+            }
         }
     }
 }
