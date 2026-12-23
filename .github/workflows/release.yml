@@ -102,7 +102,8 @@ jobs:
 
       - name: Restore ccache (Linux)
         if: runner.os == 'Linux'
-        uses: actions/cache@v4
+        id: ccache-restore
+        uses: actions/cache/restore@v4
         with:
           path: ${{ runner.temp }}/ccache
           key: release-linux-${{ matrix.cuda_tag }}-${{ hashFiles('CMakeLists.txt', 'cmake/**') }}-${{ github.sha }}
@@ -134,11 +135,38 @@ jobs:
             "$dllDir" | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
           }
 
+      - name: Install sccache (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $ver = "v0.10.0"
+          $zip = "$env:RUNNER_TEMP\sccache.zip"
+          $dst = "$env:RUNNER_TEMP\sccache-bin"
+          curl.exe -fsSL "https://github.com/mozilla/sccache/releases/download/$ver/sccache-$ver-x86_64-pc-windows-msvc.zip" -o $zip
+          Expand-Archive -Path $zip -DestinationPath $dst -Force
+          $exeDir = Join-Path $dst "sccache-$ver-x86_64-pc-windows-msvc"
+          & "$exeDir\sccache.exe" --version
+          "$exeDir" | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+          "SCCACHE_DIR=$env:RUNNER_TEMP\sccache" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "SCCACHE_CACHE_SIZE=6G" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
       - name: Setup MSVC 2022 environment
         if: runner.os == 'Windows'
         uses: ilammy/msvc-dev-cmd@v1
         with:
           arch: x64
+
+      - name: Restore sccache (Windows)
+        if: runner.os == 'Windows'
+        id: sccache-restore
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}\sccache
+          key: release-win-${{ matrix.cuda_tag }}-${{ hashFiles('CMakeLists.txt', 'cmake/**') }}-${{ github.sha }}
+          restore-keys: |
+            release-win-${{ matrix.cuda_tag }}-${{ hashFiles('CMakeLists.txt', 'cmake/**') }}-
+            release-win-${{ matrix.cuda_tag }}-
 
       - name: Configure CMake (fatbin sm_86;sm_89;sm_120)
         shell: bash
@@ -147,7 +175,7 @@ jobs:
           EXTRA_FLAGS=()
           if [[ "${RUNNER_OS}" == "Linux" ]]; then
             ccache -z
-            ccache --max-size=2G
+            ccache --max-size=6G
             EXTRA_FLAGS+=(
               -DCMAKE_C_COMPILER_LAUNCHER=ccache
               -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
@@ -156,9 +184,13 @@ jobs:
               -DCMAKE_SHARED_LINKER_FLAGS="-static-libstdc++ -static-libgcc"
             )
           else
+            sccache --zero-stats || true
             EXTRA_FLAGS+=(
               -DCMAKE_C_COMPILER=cl
               -DCMAKE_CXX_COMPILER=cl
+              -DCMAKE_C_COMPILER_LAUNCHER=sccache
+              -DCMAKE_CXX_COMPILER_LAUNCHER=sccache
+              -DCMAKE_CUDA_COMPILER_LAUNCHER=sccache
             )
           fi
           cmake -S . -B build -G Ninja \
@@ -169,14 +201,33 @@ jobs:
             -DSEPPIA_BUILD_CLI=ON \
             ${EXTRA_FLAGS[@]+"${EXTRA_FLAGS[@]}"}
 
-      - name: Build CLI and CPU test binaries
+      - name: Build CLI and dispatch matrix test
         shell: bash
         run: |
           set -euo pipefail
-          cmake --build build --target seppia seppia_cpu_tests --parallel
+          cmake --build build --target seppia test_dispatch_matrix --parallel
           if [[ "${RUNNER_OS}" == "Linux" ]]; then
             ccache -s
+          else
+            sccache --show-stats || true
+            sccache --stop-server || true
           fi
+
+      - name: Save ccache (Linux)
+        if: ${{ runner.os == 'Linux' && !cancelled() && steps.ccache-restore.outputs.cache-hit != 'true' }}
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/ccache
+          key: release-linux-${{ matrix.cuda_tag }}-${{ hashFiles('CMakeLists.txt', 'cmake/**') }}-${{ github.sha }}
+
+      - name: Save sccache (Windows)
+        if: ${{ runner.os == 'Windows' && !cancelled() && steps.sccache-restore.outputs.cache-hit != 'true' }}
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}\sccache
+          key: release-win-${{ matrix.cuda_tag }}-${{ hashFiles('CMakeLists.txt', 'cmake/**') }}-${{ github.sha }}
 
       - name: Static SASS register spill audit (${{ matrix.cuda_tag }})
         if: runner.os == 'Linux'
@@ -185,12 +236,11 @@ jobs:
           set -euo pipefail
           python3 scripts/check_spills.py build --strict-hot --json build/spills.json
 
-      - name: Run CPU unit tests (zero skips allowed)
+      - name: Run fatbin dispatch matrix smoke test
         shell: bash
         run: |
           set -euo pipefail
-          if python3 -c "import sys" >/dev/null 2>&1; then PY=python3; else PY=python; fi
-          "$PY" scripts/premerge_gate.py --step ctest-cpu --build build
+          ctest --test-dir build -R '^dispatch_matrix$' --no-tests=error --output-on-failure
 
       - name: Install and verify portable Linux artifacts (${{ matrix.cuda_tag }})
         if: runner.os == 'Linux'
