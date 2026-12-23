@@ -150,7 +150,6 @@ void MoeCacheBank::fill(int device, Stream stream,
     const auto base = snapshot_moe_specs(*this);
     const auto snapshot = ledger.snapshot();
     auto counts = fit_cache_prefix({snapshot.limits, snapshot.epoch}, device, layers, base);
-    bool direct = false;
     const auto seed = [&] {
         for (std::size_t i = 0; i < tables.size(); ++i) {
             auto& table = *tables[i];
@@ -166,7 +165,7 @@ void MoeCacheBank::fill(int device, Stream stream,
         }
         seed();
         verify();
-        direct = std::ranges::all_of(tables, [](const auto* table) {
+        const bool direct = std::ranges::all_of(tables, [](const auto* table) {
             return table->live_slots == table->experts && !table->fetch_scratch_slots;
         });
         if (direct) {
@@ -174,12 +173,24 @@ void MoeCacheBank::fill(int device, Stream stream,
                 table->has_remapped = false;
                 table->min_occupied_slots = table->experts;
             }
-            bind_dispatch(true);
-            verify();
+            try {
+                bind_dispatch(true);
+                verify();
+            } catch (const admission::Exhausted&) {
+                cuda::sync_setup(stream);
+                bind_dispatch(false);
+                for (std::size_t i = 0; i < tables.size(); ++i) {
+                    auto& table = *tables[i];
+                    table.min_occupied_slots = layers[i].floor_slots;
+                    table.has_remapped = table.min_occupied_slots < table.experts;
+                }
+                verify();
+                perf::state().note_engine("expert_dispatch_pressure",
+                                          "retained the prepared remapping graphs");
+            }
         }
     } catch (const admission::Exhausted&) {
         cuda::sync_setup(stream);
-        if (direct) bind_dispatch(false);
         for (std::size_t i = 0; i < layers.size(); ++i) counts[i] = layers[i].floor_slots;
         seed();
         cuda::sync_setup(stream);
