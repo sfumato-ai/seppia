@@ -143,6 +143,7 @@ class Loop {
         uint64_t rng_counter = 0;
         std::vector<int32_t> committed_gen;
         bool billing_frozen = false;
+        bool has_restore_miss = false;
         bool prefill_notified = false;
         bool is_warm_only = false;
         bool is_resumed = false;
@@ -219,7 +220,8 @@ class Loop {
         int32_t slot_id = -1;
         bool spec_bound = false;
         void release() noexcept { slot_id = -1; }
-        ~AdmitSlotGuard() noexcept {
+        ~AdmitSlotGuard() noexcept { discard(); }
+        void discard() noexcept {
             if (slot_id < 0) return;
             loop.invalidate_pending_batch_draft_slot(slot_id);
             if (spec_bound) loop.spec_gate_.release_slot(slot_id);
@@ -228,6 +230,7 @@ class Loop {
             } catch (...) {
             }
             loop.reset_slot_and_drafter(slot_id);
+            release();
         }
     };
 

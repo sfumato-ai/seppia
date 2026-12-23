@@ -1,6 +1,7 @@
 #include "engine/live.h"
 
 #include "core/capacity.h"
+#include "core/check.h"
 #include "core/cuda_check.h"
 #include "core/dma_batch.h"
 #include "core/heap.h"
@@ -450,60 +451,56 @@ class LiveEngine final : public Engine {
                 plan.total_bytes == 0) {
                 return false;
             }
-            park_src_ready_ev_.record(runtime_->stream());
-            bool aux_submitted = false;
-            const bool restored = store_->restore_chunked(
-                store_id, plan.total_bytes,
-                [&](std::size_t offset_bytes, std::size_t chunk_bytes, const std::byte* host_src,
-                    bool host_is_pinned, Stream stream) {
+            const std::size_t chunk_cap_bytes = ensure_park_bounce(plan.total_bytes);
+            if (chunk_cap_bytes == 0) return false;
+            const Stream aux = aux_park_stream_.get();
+            cuda::SegmentCursor cursor(plan.segments);
+            std::vector<cuda::DmaCopy> dma_ops;
+            dma_ops.reserve(std::min<std::size_t>(plan.segments.size(), 256u));
+            auto read_chunk = [&](std::size_t offset_bytes, std::size_t chunk_bytes,
+                                  const std::byte* host_src, bool host_is_pinned, Stream stream) {
+                if (cancel.is_requested()) return false;
+                SEPPIA_CHECK(stream == aux && host_src && offset_bytes == cursor.position() &&
+                                 chunk_bytes > 0 && chunk_bytes <= plan.total_bytes - cursor.position(),
+                             "invalid KV restore chunk");
+                auto* stage = host_is_pinned ? nullptr : ensure_park_pinned_stage(chunk_cap_bytes);
+                for (std::size_t copied = 0; copied < chunk_bytes;) {
                     if (cancel.is_requested()) return false;
-                    const std::size_t chunk_cap_bytes = ensure_park_bounce(chunk_bytes);
-                    if (chunk_cap_bytes == 0) return false;
-                    std::byte* const stage_ptr =
-                        host_is_pinned ? nullptr : ensure_park_pinned_stage(chunk_cap_bytes);
-                    aux_submitted = true;
-                    park_src_ready_ev_.wait(stream);
-                    cuda::SegmentCursor cursor(plan.segments);
-                    cursor.seek(offset_bytes);
-                    std::vector<cuda::DmaCopy> dma_ops;
-                    dma_ops.reserve(std::min<std::size_t>(plan.segments.size(), 256u));
-                    for (std::size_t copied = 0; copied < chunk_bytes;) {
-                        if (cancel.is_requested()) return false;
-                        const std::size_t take_bytes =
-                            std::min(chunk_cap_bytes, chunk_bytes - copied);
-                        if (host_is_pinned) {
-                            CUDA_CHECK(cudaMemcpyAsync(park_bounce_.data(), host_src + copied,
-                                                       take_bytes, cudaMemcpyHostToDevice, stream));
-                        } else if (stage_ptr != nullptr) {
-                            std::memcpy(stage_ptr, host_src + copied, take_bytes);
-                            CUDA_CHECK(cudaMemcpyAsync(park_bounce_.data(), stage_ptr, take_bytes,
-                                                       cudaMemcpyHostToDevice, stream));
-                        } else {
-                            CUDA_CHECK(cudaMemcpyAsync(park_bounce_.data(), host_src + copied,
-                                                       take_bytes, cudaMemcpyHostToDevice, stream));
-                        }
-                        const std::size_t unpacked =
-                            cursor.next_unpack_ops(park_bounce_.data(), take_bytes, dma_ops);
-                        if (unpacked != take_bytes) return false;
-                        park_dma_.copy_async(dma_ops, stream);
-                        if (!host_is_pinned) cuda::sync_setup(stream);
-                        copied += take_bytes;
+                    const std::size_t take_bytes = std::min(chunk_cap_bytes, chunk_bytes - copied);
+                    const std::size_t unpacked =
+                        cursor.next_unpack_ops(park_bounce_.data(), take_bytes, dma_ops);
+                    SEPPIA_CHECK(unpacked == take_bytes, "invalid KV restore segments");
+                    const std::byte* src = host_src + copied;
+                    if (stage) {
+                        std::memcpy(stage, src, take_bytes);
+                        src = stage;
                     }
-                    return !cancel.is_requested();
-                },
-                aux_park_stream_.get(), cancel);
-            if (!restored) {
-                if (aux_submitted) {
-                    cuda::drain_teardown(aux_park_stream_.get());
-                    park_read_pending_ = false;
+                    CUDA_CHECK(cudaMemcpyAsync(park_bounce_.data(), src, take_bytes,
+                                               cudaMemcpyHostToDevice, stream));
+                    if (!host_is_pinned) cuda::sync_setup(stream);
+                    park_dma_.copy_async(dma_ops, stream);
+                    copied += take_bytes;
                 }
-                return false;
+                return !cancel.is_requested();
+            };
+            park_src_ready_ev_.record(runtime_->stream());
+            park_src_ready_ev_.wait(aux);
+            bool restored = false;
+            try {
+                restored = store_->restore_chunked(store_id, plan.total_bytes, read_chunk, aux,
+                                                   cancel);
+                if (restored && !cancel.is_requested()) {
+                    SEPPIA_CHECK(cursor.done() && cursor.position() == plan.total_bytes,
+                                 "incomplete KV restore");
+                    runtime_->finalize_page_unpack(aux, state_slot);
+                }
+            } catch (...) {
+                cuda::sync_setup(aux);
+                throw;
             }
-            runtime_->finalize_page_unpack(aux_park_stream_.get(), state_slot);
-            park_read_done_ev_.record(aux_park_stream_.get());
-            park_read_done_ev_.wait(runtime_->stream());
+            cuda::sync_setup(aux);
             park_read_pending_ = false;
-            return true;
+            return restored && !cancel.is_requested();
         };
 
         loop_ = std::make_unique<engine::Loop>(*runtime_, drafter_.get(), store_.get(), loop_cfg,

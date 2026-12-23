@@ -2879,6 +2879,11 @@ class SlabAndDiskStore final : public tier::Store {
     SlabAndDiskStore(std::size_t host_budget_bytes, std::unique_ptr<tier::Store> disk_store)
         : buf_(host_budget_bytes), slab_(host_budget_bytes), disk_(std::move(disk_store)) {}
 
+    void restart_host() {
+        std::lock_guard lock(mu_);
+        slab_ = tier::Slab(buf_.size());
+    }
+
     tier::Kind kind() const noexcept override {
         return disk_ ? tier::Kind::host_and_disk : tier::Kind::host_ram;
     }
@@ -4269,42 +4274,30 @@ void test_loop_admit_error_isolation_raii_and_tier_restore_fallback() {
         tier::Entry entry{};
         entry.tokens = p_a;
         entry.tenant_ns = 0;
-        SEPPIA_TEST_CHECK(store.park_bytes(entry, blob).has_value());
+        const auto source = store.park_bytes(entry, blob);
+        SEPPIA_TEST_CHECK(source.has_value());
 
         std::atomic<int> restore_attempts{0};
         engine::LoopHostOps ops{};
         ops.restore_pages = [&](uint64_t, std::span<const int32_t>,
                                 std::optional<models::SlotRef>, CancelToken) -> bool {
-            restore_attempts.fetch_add(1, std::memory_order_acq_rel);
-            throw std::invalid_argument("tier::HostRam::restore: dst bytes mismatch payload_bytes");
+            if (++restore_attempts == 1) throw std::invalid_argument("payload size mismatch");
+            return true;
         };
         engine::LoopConfig cfg{};
         cfg.prefill_chunk_tokens = 256;
         engine::Loop loop(runtime, nullptr, &store, cfg, std::move(ops));
 
-        perf::state().reset();
         auto query = p_a;
         query.push_back(77);
-        const GenerateStats st1 = loop.generate(Prompt{.ids = query}, 2, Sampling{}, {}, sink);
-        SEPPIA_TEST_EQ(st1.reuse, ReuseMode::none);
-        SEPPIA_TEST_EQ(st1.reused_tokens, 0);
-        SEPPIA_TEST_EQ(st1.generated_tokens, 2);
-        SEPPIA_TEST_EQ(restore_attempts.load(std::memory_order_acquire), 1);
-
-        {
-            std::lock_guard<std::mutex> lk(perf::state().notes_mu);
-            const auto it = perf::state().notes.find("tier_restore_failed");
-            SEPPIA_TEST_CHECK(it != perf::state().notes.end());
-            SEPPIA_TEST_CHECK(it->second.count >= 1);
-        }
-
-        const auto p_other = make_prompt(64, 3000);
-        (void)loop.generate(Prompt{.ids = p_other}, 2, Sampling{}, {}, sink);
-        auto query2 = p_a;
-        query2.push_back(88);
-        const GenerateStats st2 = loop.generate(Prompt{.ids = query2}, 2, Sampling{}, {}, sink);
-        SEPPIA_TEST_EQ(st2.generated_tokens, 2);
-        SEPPIA_TEST_EQ(restore_attempts.load(std::memory_order_acquire), 1);
+        SEPPIA_TEST_THROWS((void)loop.generate(Prompt{.ids = query}, 2, Sampling{}, {}, sink),
+                           std::invalid_argument);
+        SEPPIA_TEST_CHECK(store.meta(*source) != nullptr);
+        SEPPIA_TEST_EQ(loop.kv_pool().stats().active_slots, 0);
+        const auto retry = loop.generate(Prompt{.ids = query}, 2, Sampling{}, {}, sink);
+        SEPPIA_TEST_EQ(retry.reuse, ReuseMode::parked);
+        SEPPIA_TEST_EQ(retry.reused_tokens, 64);
+        SEPPIA_TEST_EQ(restore_attempts.load(std::memory_order_acquire), 2);
         loop.clear_caches();
         SEPPIA_TEST_EQ(loop.kv_pool().stats().active_slots, 0);
         SEPPIA_TEST_EQ(loop.kv_pool().stats().active_pages, 0);
@@ -4632,6 +4625,230 @@ void test_loop_tier_restore_kv_grow_budget() {
     SEPPIA_TEST_EQ(restore_calls.load(std::memory_order_acquire), 1);
     SEPPIA_TEST_CHECK(loop.kv_pool().stats().mapped_pages >= 25);
     loop.kv_pool().verify_invariants();
+}
+
+enum class RestoreEvent { complete, pressure, reprice, interrupted, cancel, late_cancel, fault, device };
+
+struct TransferFault : std::runtime_error {
+    TransferFault() : std::runtime_error("invalid copy after VRAM allocation") {}
+};
+
+struct RestoreCase {
+    RestoreEvent event;
+    std::size_t free_bytes;
+    bool replace_source = false;
+    SlabAndDiskStore* restart = nullptr;
+};
+
+struct RestoreProbe {
+    static constexpr std::size_t k_chunk_bytes = std::size_t{16} << 20;
+    static constexpr std::size_t k_tail_bytes = 256;
+    static constexpr admission::Resource k_gpu{admission::ResourceKind::device};
+
+    tier::Store& store;
+    RestoreCase scenario;
+    tier::Entry entry{};
+    std::vector<std::byte> payload;
+    std::vector<std::byte> staging;
+    std::atomic<uint8_t> cancel{0};
+    std::vector<uint64_t> attempts;
+    uint64_t source = 0;
+    int copies = 0;
+    std::size_t shortfall_bytes = 0;
+
+    RestoreProbe(tier::Store& target, RestoreCase input)
+        : store(target), scenario(input), payload(k_chunk_bytes + k_tail_bytes, std::byte{0x42}),
+          staging(payload.size()) {
+        entry.tokens.assign(64, 61);
+        entry.runtime_metadata = {7};
+        payload[k_chunk_bytes - 1] = std::byte{0x18};
+        payload[k_chunk_bytes] = std::byte{0x57};
+        source = store.park_bytes(entry, payload).value();
+    }
+
+    void replace() {
+        store.remove(source);
+        if (scenario.restart != nullptr) scenario.restart->restart_host();
+        payload.front() = std::byte{0x31};
+        payload.back() = std::byte{0x97};
+        entry.runtime_metadata = {11};
+        source = store.park_bytes(entry, payload).value();
+    }
+
+    void interrupt() {
+        cancel.store(static_cast<uint8_t>(CancelReason::client_disconnect), std::memory_order_release);
+    }
+
+    bool transfer(uint64_t id, CancelToken token) {
+        attempts.push_back(id);
+        admission::Ledger ledger({{k_gpu, admission::Account{.free_bytes = scenario.free_bytes}}});
+        const auto read = [&](std::size_t offset, std::size_t bytes, const std::byte* data,
+                              bool, Stream) {
+            if (!data || offset > staging.size() || bytes > staging.size() - offset) {
+                throw std::logic_error("restore range outside destination");
+            }
+            for (std::size_t pos = 0; pos < bytes; pos += k_chunk_bytes) {
+                const auto count = std::min(k_chunk_bytes, bytes - pos);
+                auto grant = ledger.reserve(std::array{admission::Amount{k_gpu, count}});
+                grant.back([&] { std::memcpy(staging.data() + offset + pos, data + pos, count); });
+                grant.release([] {});
+                ++copies;
+                if (copies != 1) continue;
+                if (scenario.event == RestoreEvent::fault) throw TransferFault{};
+                if (scenario.event == RestoreEvent::device) throw DeviceError(17, false, "transfer");
+                if (scenario.event == RestoreEvent::reprice) {
+                    ledger.refresh([](const admission::Limit&) {
+                        return admission::Reading{k_tail_bytes - 1, 0};
+                    });
+                }
+                if (scenario.event == RestoreEvent::cancel) interrupt();
+                if (scenario.event == RestoreEvent::interrupted || token.is_requested()) return false;
+            }
+            return true;
+        };
+        bool ok = false;
+        try {
+            ok = store.restore_chunked(id, payload.size(), read, nullptr, token);
+        } catch (const admission::Exhausted& e) {
+            shortfall_bytes = e.shortfall_bytes.value_or(0);
+            if (scenario.replace_source) replace();
+            throw;
+        }
+        if (scenario.replace_source) replace();
+        if (scenario.event == RestoreEvent::late_cancel) interrupt();
+        return ok;
+    }
+};
+
+struct RestoreTurn {
+    GenerateStats stats{};
+    std::vector<int32_t> tokens;
+    bool has_fault = false;
+};
+
+RestoreTurn generate_turn(engine::Loop& loop, std::span<const int32_t> prompt,
+                          CancelToken cancel = {}, RestoreEvent event = RestoreEvent::complete) {
+    RestoreTurn turn;
+    try {
+        turn.stats = loop.generate(Prompt{.ids = prompt}, 3, Sampling{}, {},
+                                   [&](std::span<const int32_t> tokens) {
+                                       turn.tokens.insert(turn.tokens.end(), tokens.begin(), tokens.end());
+                                       return true;
+                                   }, cancel);
+    } catch (const TransferFault&) {
+        SEPPIA_TEST_EQ(event, RestoreEvent::fault);
+        turn.has_fault = true;
+    } catch (const DeviceError& e) {
+        SEPPIA_TEST_EQ(event, RestoreEvent::device);
+        SEPPIA_TEST_EQ(e.code(), 17);
+        turn.has_fault = true;
+    }
+    return turn;
+}
+
+void check_restore(tier::Store& store, RestoreCase scenario) {
+    RestoreProbe probe(store, scenario);
+    const auto original = probe.source;
+    const models::BatchSpec spec{.branch_mode = models::BranchMode::checkpointed,
+                                 .page_tokens = 16,
+                                 .min_prefix_align_tokens = 16,
+                                 .max_slots = 2,
+                                 .recommended_max_slots = 2,
+                                 .max_kv_pages = 64,
+                                 .mapped_kv_pages = 64,
+                                 .checkpoint_slots = 1};
+    FakeBatchRuntime runtime(spec);
+    FakeBatchRuntime reference(spec);
+    runtime.init_batch_pool({2, 64, 64, 1, 0});
+    reference.init_batch_pool({2, 64, 64, 1, 0});
+    engine::Loop cold(reference, nullptr, nullptr, {});
+    std::vector<int32_t> metadata;
+    runtime.on_unpack_slot_metadata = [&](models::SlotRef, std::span<const int32_t> values) {
+        metadata.insert(metadata.end(), values.begin(), values.end());
+    };
+    std::vector<int32_t> prefilled;
+    runtime.on_prefill = [&](const models::PrefillRequest& req) {
+        prefilled.insert(prefilled.end(), req.tokens.begin(), req.tokens.end());
+    };
+    engine::LoopHostOps ops{};
+    ops.restore_pages = [&](uint64_t id, std::span<const int32_t>,
+                            std::optional<models::SlotRef>, CancelToken token) {
+        return probe.transfer(id, token);
+    };
+    engine::Loop loop(runtime, nullptr, &store, {}, std::move(ops));
+    auto prompt = probe.entry.tokens;
+    prompt.push_back(72);
+    const auto event = scenario.event;
+    const auto first = generate_turn(loop, prompt, CancelToken{&probe.cancel}, event);
+    const bool is_cancelled = event == RestoreEvent::cancel || event == RestoreEvent::late_cancel;
+    const bool is_complete = event == RestoreEvent::complete || event == RestoreEvent::late_cancel;
+    const bool is_published = event == RestoreEvent::complete && !scenario.replace_source;
+    SEPPIA_TEST_EQ(first.has_fault, event == RestoreEvent::fault || event == RestoreEvent::device);
+    SEPPIA_TEST_CHECK(probe.attempts == std::vector{original});
+    SEPPIA_TEST_EQ(probe.source != original, scenario.replace_source && !scenario.restart);
+    SEPPIA_TEST_EQ(probe.copies, event == RestoreEvent::pressure ? 0 : is_complete ? 2 : 1);
+    const auto deficit = event == RestoreEvent::pressure ? RestoreProbe::k_chunk_bytes - scenario.free_bytes
+                         : event == RestoreEvent::reprice ? std::size_t{1} : std::size_t{0};
+    SEPPIA_TEST_EQ(probe.shortfall_bytes, deficit);
+    SEPPIA_TEST_EQ(first.stats.reused_tokens, is_published ? 64 : 0);
+    if (!is_published) SEPPIA_TEST_CHECK(metadata.empty());
+    if (is_cancelled) SEPPIA_TEST_EQ(first.stats.finish, FinishReason::cancelled);
+    if (is_cancelled || first.has_fault) {
+        SEPPIA_TEST_CHECK(first.tokens.empty());
+        SEPPIA_TEST_CHECK(prefilled.empty());
+    } else if (is_published) {
+        SEPPIA_TEST_CHECK(metadata == probe.entry.runtime_metadata);
+        SEPPIA_TEST_CHECK(prefilled == std::vector<int32_t>{72});
+        SEPPIA_TEST_CHECK(probe.staging == probe.payload);
+        SEPPIA_TEST_EQ(first.stats.reuse, ReuseMode::parked);
+    } else {
+        SEPPIA_TEST_CHECK(prefilled == prompt);
+        SEPPIA_TEST_EQ(first.tokens.size(), 3u);
+        SEPPIA_TEST_CHECK(first.tokens == generate_turn(cold, prompt).tokens);
+    }
+    loop.kv_pool().verify_invariants();
+    SEPPIA_TEST_CHECK(store.meta(probe.source) != nullptr);
+    const std::vector<int32_t> next(33, 99);
+    const auto second = generate_turn(loop, next);
+    SEPPIA_TEST_EQ(second.tokens.size(), 3u);
+    SEPPIA_TEST_CHECK(second.tokens == generate_turn(cold, next).tokens);
+    SEPPIA_TEST_EQ(probe.attempts.size(), 1u);
+    loop.clear_caches(tier::TierMask::l1_vram);
+    probe.scenario = {RestoreEvent::complete, RestoreProbe::k_chunk_bytes};
+    std::fill(probe.staging.begin(), probe.staging.end(), std::byte{0});
+    metadata.clear();
+    const auto retry = generate_turn(loop, prompt);
+    SEPPIA_TEST_EQ(retry.stats.reused_tokens, 64);
+    SEPPIA_TEST_CHECK(probe.attempts == std::vector<uint64_t>({original, probe.source}));
+    SEPPIA_TEST_CHECK(metadata == probe.entry.runtime_metadata);
+    SEPPIA_TEST_CHECK(probe.staging == probe.payload);
+    loop.kv_pool().verify_invariants();
+}
+
+void test_loop_restore_boundaries() {
+    constexpr auto k_chunk_bytes = RestoreProbe::k_chunk_bytes;
+    SlabAndDiskStore restarted(2 * k_chunk_bytes, nullptr);
+    check_restore(restarted, {RestoreEvent::complete, k_chunk_bytes, true, &restarted});
+    for (const auto scenario : {
+             RestoreCase{RestoreEvent::complete, k_chunk_bytes},
+             RestoreCase{RestoreEvent::complete, k_chunk_bytes + 1},
+             RestoreCase{RestoreEvent::pressure, k_chunk_bytes - 1},
+             RestoreCase{RestoreEvent::pressure, 1016832},
+             RestoreCase{RestoreEvent::pressure, 1016832, true},
+             RestoreCase{RestoreEvent::reprice, k_chunk_bytes, true},
+             RestoreCase{RestoreEvent::interrupted, k_chunk_bytes, true},
+             RestoreCase{RestoreEvent::complete, k_chunk_bytes, true},
+             RestoreCase{RestoreEvent::cancel, k_chunk_bytes, true},
+             RestoreCase{RestoreEvent::late_cancel, k_chunk_bytes},
+             RestoreCase{RestoreEvent::fault, k_chunk_bytes},
+             RestoreCase{RestoreEvent::device, k_chunk_bytes},
+         }) {
+        SlabAndDiskStore host(2 * k_chunk_bytes, nullptr);
+        check_restore(host, scenario);
+        test::TempDir tmp("loop_restore");
+        auto disk = tier::disk::open(tmp.path(), 4 * k_chunk_bytes, {});
+        check_restore(*disk, scenario);
+    }
 }
 
 void test_loop_split_classification_dedup_mod16_and_mid_ladder() {
@@ -8242,6 +8459,7 @@ int main() {
         test_loop_solo_spec_policy_pause_and_paged_run2_renewal();
         test_loop_admit_error_isolation_raii_and_tier_restore_fallback();
         test_loop_tier_restore_kv_grow_budget();
+        test_loop_restore_boundaries();
         test_loop_split_classification_dedup_mod16_and_mid_ladder();
         test_worker_ready_context();
         test_loop_host_and_disk_async_bg_park_and_fast_stop();

@@ -7,6 +7,7 @@
 #include "core/perf.h"
 #include "models/common/spill_moe.h"
 #include "seppia/vram.h"
+#include "tier/prefix.h"
 
 #include <algorithm>
 #include <array>
@@ -25,6 +26,19 @@ constexpr double k_mixed_decode_to_prefill_ratio = 1.0;
 constexpr double k_max_decode_credit_ms = 250.0;
 constexpr double k_min_credit_eps_ms = 1e-6;
 constexpr std::size_t k_max_sync_park_branches = 8;
+
+bool is_current_source(const tier::Store& store, const tier::Meta& source) {
+    const auto current = store.meta(source.id);
+    if (current.get() == &source) return true;
+    if (!current || store.kind() != tier::Kind::host_and_disk ||
+        source.resident != tier::Location::disk) return false;
+    return current->id == source.id && current->resident == source.resident &&
+           current->payload_bytes == source.payload_bytes &&
+           tier::is_superseded_by(current->entry, source.entry) &&
+           current->entry.runtime_metadata == source.entry.runtime_metadata &&
+           current->entry.drafter_context == source.entry.drafter_context &&
+           current->entry.warmed_prefix == source.entry.warmed_prefix;
+}
 
 struct CheckpointSave {
     KvPool& pool;
@@ -955,70 +969,55 @@ bool Loop::admit_one(std::shared_ptr<Request> req) {
     KvMatchResult match =
         allow_cache ? kv_pool_.match_prefix(full_tokens, req->image_digests, req->tenant_ns)
                     : KvMatchResult{};
-    bool radix_tier_hit =
-        allow_cache && match.page_ids.empty() && match.checkpoint_tail_pages.empty() &&
-        match.tier_store_id != 0;
-
-    const int initial_l1_reused = radix_tier_hit ? 0 : match.reused_tokens;
+    const auto is_tier_match = [&] {
+        return match.page_ids.empty() && match.checkpoint_tail_pages.empty() &&
+               match.tier_store_id != 0;
+    };
+    const bool allow_restore = allow_cache && store_ && ops_.restore_pages && !req->has_restore_miss;
     const uint64_t eff_tenant = tier::effective_tenant_ns(cfg_.cache_isolation, req->tenant_ns);
-    if (allow_cache && store_ != nullptr &&
-        bg_park_has_matching_prefix(full_tokens, req->image_digests, eff_tenant,
-                                    initial_l1_reused + 1)) {
+    if (allow_restore && bg_park_has_matching_prefix(full_tokens, req->image_digests, eff_tenant,
+                                                     is_tier_match() ? 1 : match.reused_tokens + 1)) {
         drain_bg_park();
         match = kv_pool_.match_prefix(full_tokens, req->image_digests, req->tenant_ns);
-        radix_tier_hit = match.page_ids.empty() && match.checkpoint_tail_pages.empty() &&
-                         match.tier_store_id != 0;
     }
-    std::optional<tier::PrefixMatch> tier_hit;
-    if (allow_cache && store_ != nullptr && ops_.restore_pages != nullptr) {
-        while (radix_tier_hit) {
-            if (const auto meta = store_->meta(match.tier_store_id)) {
-                tier_hit =
-                    tier::PrefixMatch{match.tier_store_id, match.reused_tokens, meta->resident};
-                break;
-            }
-            kv_pool_.detach_tier_entry(match.tier_store_id);
-            match = kv_pool_.match_prefix(full_tokens, req->image_digests, req->tenant_ns);
-            radix_tier_hit = match.page_ids.empty() && match.checkpoint_tail_pages.empty() &&
-                             match.tier_store_id != 0;
+    std::shared_ptr<const tier::Meta> source;
+    if (allow_restore) {
+        const int min_tokens =
+            std::max(kv_pool_.config().min_prefix_align_tokens, match.reused_tokens + 1);
+        auto hit = store_->find_prefix(full_tokens, min_tokens, eff_tenant, req->image_digests);
+        if (hit && (hit->matched_tokens >= static_cast<int>(full_tokens.size()) ||
+                    hit->matched_tokens % page_tokens != 0)) {
+            hit.reset();
         }
-        if (store_ != nullptr && ops_.restore_pages != nullptr &&
-            cfg_.cache_isolation != tier::CacheIsolation::off) {
-            while (radix_tier_hit) {
-                if (const auto meta = store_->meta(match.tier_store_id)) {
-                    tier_hit =
-                        tier::PrefixMatch{match.tier_store_id, match.reused_tokens, meta->resident};
-                    break;
-                }
-                kv_pool_.detach_tier_entry(match.tier_store_id);
-                match = kv_pool_.match_prefix(full_tokens, req->image_digests, req->tenant_ns);
-                radix_tier_hit = match.page_ids.empty() && match.checkpoint_tail_pages.empty() &&
-                                 match.tier_store_id != 0;
-            }
-            const int best_so_far =
-                tier_hit ? tier_hit->matched_tokens : (radix_tier_hit ? 0 : match.reused_tokens);
-            const int min_toks = std::max(kv_pool_.config().min_prefix_align_tokens, best_so_far + 1);
-            const auto fallback =
-                store_->find_prefix(full_tokens, min_toks, eff_tenant, req->image_digests);
-            if (fallback.has_value() &&
-                fallback->matched_tokens < static_cast<int>(full_tokens.size()) &&
-                (fallback->matched_tokens % page_tokens) == 0) {
-                tier_hit = fallback;
-                (void)kv_pool_.attach_tier_entry(
-                    std::span<const int32_t>(full_tokens.data(),
-                                             static_cast<std::size_t>(fallback->matched_tokens)),
-                    req->image_digests, req->tenant_ns, fallback->id);
+        if (!hit && is_tier_match()) {
+            hit = tier::PrefixMatch{match.tier_store_id, match.reused_tokens};
+        }
+        if (hit) {
+            source = store_->meta(hit->id);
+            if (!source || source->id != hit->id || source->entry.tenant_ns != eff_tenant ||
+                hit->matched_tokens <= 0 ||
+                source->entry.tokens.size() != static_cast<std::size_t>(hit->matched_tokens) ||
+                !std::ranges::equal(source->entry.tokens,
+                                    std::span(full_tokens).first(source->entry.tokens.size())) ||
+                !tier::image_digests_match_prefix(source->entry.image_digests, req->image_digests,
+                                                   hit->matched_tokens)) {
+                req->has_restore_miss = true;
+                kv_pool_.detach_tier_entry(hit->id);
+                source.reset();
+            } else if (hit->id != match.tier_store_id) {
+                (void)kv_pool_.attach_tier_entry(source->entry.tokens, source->entry.image_digests,
+                                                 req->tenant_ns, source->id);
             }
         }
     }
-
-    int l1_reused = radix_tier_hit ? 0 : match.reused_tokens;
-    ReuseMode reuse = (!radix_tier_hit && match.reused_tokens > 0)
+    if (is_tier_match()) match = {};
+    int l1_reused = match.reused_tokens;
+    ReuseMode reuse = l1_reused > 0
                           ? (match.checkpoint_slot >= 0 ? ReuseMode::checkpoint : ReuseMode::extend)
                           : ReuseMode::none;
-    const int target_reused = tier_hit ? tier_hit->matched_tokens : l1_reused;
-    const int initial_extra_pages = tier_hit ? math::ceil_div(target_reused, page_tokens) : 1;
-    const auto copy_pages = tier_hit ? static_cast<std::size_t>(initial_extra_pages)
+    const int target_reused = source ? checked::narrow<int>(source->entry.tokens.size()) : l1_reused;
+    const int initial_extra_pages = source ? math::ceil_div(target_reused, page_tokens) : 1;
+    const auto copy_pages = source ? static_cast<std::size_t>(initial_extra_pages)
                                      : match.checkpoint_tail_pages.size();
     const int unmatched = checked::narrow<int>(full_tokens.size()) - target_reused;
     const int admit_need_tokens =
@@ -1035,12 +1034,12 @@ bool Loop::admit_one(std::shared_ptr<Request> req) {
             checked::ceil_div(checked::add(admit_need_tokens, admit_headroom_tokens), page_tokens));
         if (req_need_pages <= init_mapped_pages_) {
             (void)sync_shrink_kv_pages(init_mapped_pages_, store_ != nullptr,
-                                       tier_hit ? tier_hit->id : 0, true);
+                                       source ? source->id : 0, true);
             const KvPoolStats post_shrink = kv_pool_.stats();
             if (post_shrink.mapped_pages <= init_mapped_pages_ &&
                 post_shrink.free_pages < req_need_pages) {
                 if (store_ != nullptr) {
-                    (void)park_cached_branches_above(0, tier_hit ? tier_hit->id : 0);
+                    (void)park_cached_branches_above(0, source ? source->id : 0);
                 }
                 (void)kv_pool_.evict_cached_above(0);
             }
@@ -1048,7 +1047,7 @@ bool Loop::admit_one(std::shared_ptr<Request> req) {
     }
 
     const int newly_pinned_match_pages =
-        (!tier_hit && !match.page_ids.empty()) ? kv_pool_.count_unpinned_pages(match.page_ids) : 0;
+        (!source && !match.page_ids.empty()) ? kv_pool_.count_unpinned_pages(match.page_ids) : 0;
     int active_pending_prefill_pages = 0;
     const bool has_prefilling_active =
         std::any_of(active_.begin(), active_.end(),
@@ -1108,12 +1107,12 @@ bool Loop::admit_one(std::shared_ptr<Request> req) {
         max_slots, std::span<const bool>(occupied.data(), static_cast<std::size_t>(max_slots)));
     if (pref_slot < 0) return false;
 
-    KvMatchResult admit_match = tier_hit ? KvMatchResult{} : match;
+    KvMatchResult admit_match = source ? KvMatchResult{} : match;
     const int admit_extra_need =
         static_cast<int>(admit_match.checkpoint_tail_pages.size()) + initial_extra_pages;
     const uint64_t evictions_before_admit = kv_pool_.stats().evictions;
     const KvEvictPolicy admit_pol =
-        ensure_kv_capacity(admit_extra_need, tier_hit ? tier_hit->id : 0);
+        ensure_kv_capacity(admit_extra_need, source ? source->id : 0);
     int32_t slot_id = kv_pool_.admit_slot(req->id, admit_match, initial_extra_pages, req->tenant_ns,
                                           pref_slot, admit_pol);
     if (slot_id < 0 && admit_pol != KvEvictPolicy::all) {
@@ -1122,8 +1121,8 @@ bool Loop::admit_one(std::shared_ptr<Request> req) {
     }
     if (slot_id < 0) {
         if (!active_.empty() || kv_pool_.stats().active_slots > 0) return false;
-        if (tier_hit.has_value() || match.reused_tokens > 0) {
-            tier_hit.reset();
+        if (source || match.reused_tokens > 0) {
+            source.reset();
             match = {};
             l1_reused = 0;
             reuse = ReuseMode::none;
@@ -1141,59 +1140,22 @@ bool Loop::admit_one(std::shared_ptr<Request> req) {
 
     int start_pos = l1_reused;
     tier::Location reuse_location = tier::Location::host_ram;
-    if (tier_hit.has_value()) {
-        tier::PrefixMatch active_hit = *tier_hit;
-        const std::vector<int32_t> restore_pids = kv_pool_.slot_pages(slot_id);
-        bool ok = false;
-        bool corrupt_restore = false;
-        std::vector<int32_t> restored_runtime_meta;
-        for (int attempt = 0; attempt < 2; ++attempt) {
-            auto entry_meta = store_->meta(active_hit.id);
-            if (entry_meta == nullptr) {
-                const auto relocated = store_->find_prefix(
-                    full_tokens, active_hit.matched_tokens, eff_tenant, req->image_digests);
-                if (!relocated.has_value() ||
-                    relocated->matched_tokens != active_hit.matched_tokens) {
-                    break;
-                }
-                kv_pool_.detach_tier_entry(active_hit.id);
-                active_hit = *relocated;
-                (void)kv_pool_.attach_tier_entry(
-                    std::span<const int32_t>(full_tokens.data(),
-                                             static_cast<std::size_t>(active_hit.matched_tokens)),
-                    req->image_digests, req->tenant_ns, active_hit.id);
-                entry_meta = store_->meta(active_hit.id);
-            }
-            if (entry_meta != nullptr) restored_runtime_meta = entry_meta->entry.runtime_metadata;
+    if (source) {
+        const models::SlotRef slot{slot_id, models::SlotKind::active};
+        const auto pages = kv_pool_.slot_pages(slot_id);
+        fence_park_slot(slot);
+        bool restored = false;
+        if (!req->cancel.is_requested() && is_current_source(*store_, *source)) {
             try {
-                ok = ops_.restore_pages(
-                    active_hit.id, restore_pids, models::SlotRef{slot_id, models::SlotKind::active},
-                    req->cancel);
-            } catch (const DeviceError& e) {
-                if (e.is_fatal()) throw;
-                perf::state().note("tier_restore_failed", e.what());
-            } catch (const std::bad_alloc& e) {
-                perf::state().note("tier_restore_failed", e.what());
-            } catch (const std::exception& e) {
-                const std::string_view msg(e.what());
-                const bool is_transient_oom =
-                    msg.find("out of memory") != std::string_view::npos ||
-                    msg.find("MemoryAllocation") != std::string_view::npos ||
-                    msg.find("VRAM") != std::string_view::npos;
-                corrupt_restore = !is_transient_oom;
-                perf::state().note("tier_restore_failed", e.what());
-            } catch (...) {
-                corrupt_restore = true;
-                perf::state().note("tier_restore_failed",
-                                   "tier KV restore threw an unknown exception");
-            }
-            drain_store_evictions();
-            if (ok || corrupt_restore || req->cancel.is_requested() ||
-                store_->meta(active_hit.id) != nullptr) {
-                break;
+                restored = ops_.restore_pages(source->id, pages, slot, req->cancel);
+            } catch (const admission::Exhausted& e) {
+                perf::state().note("tier_restore_pressure", e.what());
             }
         }
-        if (!ok && req->cancel.is_requested()) {
+        drain_store_evictions();
+        const bool current = is_current_source(*store_, *source);
+        if (req->cancel.is_requested()) {
+            slot_guard.discard();
             {
                 std::lock_guard dlk(req->done_mu);
                 req->stats.finish = FinishReason::cancelled;
@@ -1202,45 +1164,28 @@ bool Loop::admit_one(std::shared_ptr<Request> req) {
             req->done_cv.notify_all();
             return true;
         }
-        if (ok) {
-            runtime_.unpack_slot_metadata(models::SlotRef{slot_id, models::SlotKind::active},
-                                          restored_runtime_meta);
-            start_pos = active_hit.matched_tokens;
+        if (restored && current) {
+            runtime_.unpack_slot_metadata(slot, source->entry.runtime_metadata);
+            start_pos = target_reused;
             reuse = ReuseMode::parked;
-            reuse_location = active_hit.resident;
-            if (active_hit.resident == tier::Location::disk &&
+            reuse_location = source->resident;
+            if (source->resident == tier::Location::disk &&
                 store_->kind() == tier::Kind::host_and_disk) {
-                const std::span<const int32_t> restored_prefix(
-                    full_tokens.data(), static_cast<std::size_t>(start_pos));
-                if (const auto promoted = store_->find_prefix(
-                        restored_prefix, start_pos, eff_tenant, req->image_digests);
-                    promoted.has_value() && promoted->matched_tokens == start_pos &&
+                const auto& prefix = source->entry.tokens;
+                if (const auto promoted =
+                        store_->find_prefix(prefix, start_pos, eff_tenant, req->image_digests);
+                    promoted && promoted->matched_tokens == start_pos &&
                     promoted->resident == tier::Location::host_ram) {
-                    (void)kv_pool_.attach_tier_entry(restored_prefix, req->image_digests,
-                                                     req->tenant_ns, promoted->id);
+                    (void)kv_pool_.attach_tier_entry(prefix, req->image_digests, req->tenant_ns,
+                                                     promoted->id);
                 }
             }
         } else {
-            const bool still_in_store =
-                (store_ != nullptr && store_->meta(active_hit.id) != nullptr);
-            if (!still_in_store || corrupt_restore) {
-                kv_pool_.detach_tier_entry(active_hit.id);
-                if (corrupt_restore && still_in_store) {
-                    try {
-                        store_->remove(active_hit.id);
-                    } catch (...) {
-                    }
-                }
-            }
-            kv_pool_.trim_tail_pages(slot_id, 0);
-            std::vector<int32_t> fresh;
-            const uint64_t ev_before_fallback = kv_pool_.stats().evictions;
-            SEPPIA_CHECK(kv_pool_.reserve_slot_pages(slot_id, 1, fresh),
-                         "engine::Loop::admit_one: failed to reserve fallback page after tier restore");
-            if (kv_pool_.stats().evictions != ev_before_fallback) fence_park_reads();
+            req->has_restore_miss = true;
+            if (!current) kv_pool_.detach_tier_entry(source->id);
+            kv_pool_.trim_tail_pages(slot_id, 1);
             start_pos = 0;
             reuse = ReuseMode::none;
-            fence_park_slot(models::SlotRef{slot_id, models::SlotKind::active});
             runtime_.reset_slot(slot_id);
         }
     } else if (match.checkpoint_slot >= 0) {
