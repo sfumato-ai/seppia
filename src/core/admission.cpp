@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <exception>
+#include <mutex>
 #include <utility>
 
 namespace seppia::admission {
@@ -73,41 +74,62 @@ std::optional<Resource> invalid_limit(std::span<const Limit> limits) noexcept {
     return {};
 }
 
-Ledger::Ledger(std::vector<Limit> limits, Discover discover)
-    : state_{std::move(limits)}, discover_(std::move(discover)) {
-    if (state_.limits.empty() || invalid_limit(state_.limits)) {
+struct Ledger::State {
+    std::mutex transitions_;
+    std::mutex stats_;
+    Balance state_;
+    bool retired_ = false;
+    Discover discover_;
+    std::vector<Ceiling> defaults_;
+    std::vector<Budget*> budgets_;
+
+    void check_healthy() const;
+    void poison() noexcept;
+    void update_ceilings() noexcept;
+};
+
+Ledger::~Ledger() noexcept {
+    std::lock_guard change(shared_->transitions_);
+    std::lock_guard lock(shared_->stats_);
+    shared_->retired_ = true;
+}
+
+Ledger::Ledger(std::vector<Limit> limits, Discover discover) : shared_(std::make_shared<State>()) {
+    shared_->state_.limits = std::move(limits);
+    shared_->discover_ = std::move(discover);
+    if (shared_->state_.limits.empty() || invalid_limit(shared_->state_.limits)) {
         throw std::invalid_argument("invalid memory limits");
     }
-    if (std::ranges::any_of(state_.limits, &Limit::is_unified_memory) &&
-        std::ranges::find(state_.limits, Resource{ResourceKind::ram}, &Limit::resource) ==
-            state_.limits.end()) {
+    if (std::ranges::any_of(shared_->state_.limits, &Limit::is_unified_memory) &&
+        std::ranges::find(shared_->state_.limits, Resource{ResourceKind::ram}, &Limit::resource) ==
+            shared_->state_.limits.end()) {
         throw std::invalid_argument("missing shared memory resource");
     }
-    for (const auto& limit : state_.limits) {
-        defaults_.push_back({limit.resource, limit.account.floor_bytes, limit.account.cap_bytes});
+    for (const auto& limit : shared_->state_.limits) {
+        shared_->defaults_.push_back({limit.resource, limit.account.floor_bytes, limit.account.cap_bytes});
     }
 }
 
 void Ledger::include(Resource resource) {
-    auto& limits = state_.limits;
+    auto& limits = shared_->state_.limits;
     if (std::ranges::find(limits, resource, &Limit::resource) != limits.end()) return;
-    if (!discover_ || !valid(resource)) throw std::invalid_argument("unknown memory resource");
-    const auto fresh = discover_(resource);
+    if (!shared_->discover_ || !valid(resource)) throw std::invalid_argument("unknown memory resource");
+    const auto fresh = shared_->discover_(resource);
     if (fresh.resource != resource || resource.kind != ResourceKind::device ||
         fresh.account.owned_bytes || fresh.account.pending_bytes || fresh.account.pending_owned_bytes ||
         (fresh.is_unified_memory && std::ranges::find(limits, Resource{ResourceKind::ram},
                                                       &Limit::resource) == limits.end())) {
         throw std::invalid_argument("invalid new device limit");
     }
-    std::lock_guard lock(stats_);
+    std::lock_guard lock(shared_->stats_);
     const auto size = checked::add(limits.size(), 1);
     limits.reserve(size);
-    defaults_.reserve(size);
+    shared_->defaults_.reserve(size);
     limits.push_back(fresh);
-    defaults_.push_back({resource, fresh.account.floor_bytes, fresh.account.cap_bytes});
+    shared_->defaults_.push_back({resource, fresh.account.floor_bytes, fresh.account.cap_bytes});
 }
 
-void Ledger::update_ceilings() noexcept {
+void Ledger::State::update_ceilings() noexcept {
     for (std::size_t i = 0; i < state_.limits.size(); ++i) {
         auto& current = state_.limits[i];
         auto& account = current.account;
@@ -126,40 +148,46 @@ void Ledger::update_ceilings() noexcept {
 }
 
 Ledger::Budget::Budget(Ledger& ledger, std::vector<Ceiling> ceilings)
-    : ledger_(ledger), ceilings_(std::move(ceilings)) {
-    std::lock_guard change(ledger_.transitions_);
-    for (const auto& limit : ceilings_) ledger_.include(limit.resource);
-    std::lock_guard lock(ledger_.stats_);
-    ledger_.check_healthy();
-    ledger_.budgets_.push_back(this);
-    ledger_.update_ceilings();
+    : ledger_(ledger.shared_), ceilings_(std::move(ceilings)) {
+    std::lock_guard change(ledger_->transitions_);
+    for (const auto& limit : ceilings_) ledger.include(limit.resource);
+    std::lock_guard lock(ledger_->stats_);
+    ledger_->check_healthy();
+    ledger_->budgets_.push_back(this);
+    ledger_->update_ceilings();
 }
 
 Ledger::Budget::~Budget() noexcept {
-    std::lock_guard change(ledger_.transitions_);
-    std::lock_guard lock(ledger_.stats_);
-    std::erase(ledger_.budgets_, this);
-    ledger_.update_ceilings();
+    std::lock_guard change(ledger_->transitions_);
+    std::lock_guard lock(ledger_->stats_);
+    std::erase(ledger_->budgets_, this);
+    ledger_->update_ceilings();
 }
 
 Balance Ledger::snapshot() const {
-    std::lock_guard lock(stats_);
-    return state_;
+    std::lock_guard lock(shared_->stats_);
+    return shared_->state_;
 }
 
-void Ledger::check_healthy() const {
+void Ledger::State::check_healthy() const {
+    if (retired_) throw std::logic_error("closed memory ledger");
     if (!state_.healthy) throw std::runtime_error("memory backing lost during cleanup");
 }
 
-void Ledger::poison() noexcept {
+void Ledger::State::poison() noexcept {
     std::lock_guard lock(stats_);
     state_.healthy = false;
 }
 
+void Ledger::fail_cleanup(const char* operation) noexcept {
+    shared_->poison();
+    std::fprintf(stderr, "memory teardown failed: %s\n", operation);
+}
+
 void Ledger::verify() const {
-    std::lock_guard lock(stats_);
-    check_healthy();
-    for (const auto& limit : state_.limits) require(limit, 0);
+    std::lock_guard lock(shared_->stats_);
+    shared_->check_healthy();
+    for (const auto& limit : shared_->state_.limits) require(limit, 0);
 }
 
 void Ledger::sample(const Probe& observe, bool invalidate_pending) {
@@ -174,29 +202,29 @@ void Ledger::sample(const Probe& observe, bool invalidate_pending) {
         account.charged_bytes = 0;
         account.returned_bytes = 0;
     }
-    std::lock_guard lock(stats_);
-    if (invalidate_pending) state_.epoch = checked::add(state_.epoch, 1);
-    state_.limits.swap(next.limits);
-    for (std::size_t i = 0; i < state_.limits.size(); ++i) {
-        const auto& current = state_.limits[i];
-        if (current.is_resolved) defaults_[i].floor_bytes = current.account.floor_bytes;
+    std::lock_guard lock(shared_->stats_);
+    if (invalidate_pending) shared_->state_.epoch = checked::add(shared_->state_.epoch, 1);
+    shared_->state_.limits.swap(next.limits);
+    for (std::size_t i = 0; i < shared_->state_.limits.size(); ++i) {
+        const auto& current = shared_->state_.limits[i];
+        if (current.is_resolved) shared_->defaults_[i].floor_bytes = current.account.floor_bytes;
     }
-    update_ceilings();
+    shared_->update_ceilings();
 }
 
 void Ledger::refresh(const Probe& observe, bool invalidate_pending) {
-    std::lock_guard change(transitions_);
+    std::lock_guard change(shared_->transitions_);
     sample(observe, invalidate_pending);
 }
 
 void Ledger::opaque(const Action& fence, const Probe& observe, const Action& operation) {
-    std::lock_guard change(transitions_);
+    std::lock_guard change(shared_->transitions_);
     const auto boundary = [&] {
         try {
             fence();
             sample(observe);
         } catch (...) {
-            poison();
+            shared_->poison();
             throw;
         }
     };
@@ -222,15 +250,15 @@ void Ledger::opaque(const Action& fence, const Probe& observe, const Action& ope
 
 Ledger::Grant Ledger::reserve(std::span<const Amount> requests) {
     if (requests.empty()) throw std::invalid_argument("empty memory reservation");
-    std::lock_guard change(transitions_);
+    std::lock_guard change(shared_->transitions_);
     for (const auto& request : requests) include(request.resource);
-    std::lock_guard lock(stats_);
-    check_healthy();
+    std::lock_guard lock(shared_->stats_);
+    shared_->check_healthy();
     Grant grant;
     for (const auto& request : requests) {
-        const auto source = std::ranges::find(state_.limits, request.resource, &Limit::resource);
-        for (std::size_t i = 0; i < state_.limits.size(); ++i) {
-            if (!applies(*source, state_.limits[i].resource)) continue;
+        const auto source = std::ranges::find(shared_->state_.limits, request.resource, &Limit::resource);
+        for (std::size_t i = 0; i < shared_->state_.limits.size(); ++i) {
+            if (!applies(*source, shared_->state_.limits[i].resource)) continue;
             const auto debit = std::ranges::find_if(grant.debits_, [i](const auto& entry) {
                 return entry.first == i;
             });
@@ -238,14 +266,14 @@ Ledger::Grant Ledger::reserve(std::span<const Amount> requests) {
             else debit->second = checked::add(debit->second, request.bytes);
         }
     }
-    for (const auto& [i, bytes] : grant.debits_) require(state_.limits[i], bytes);
+    for (const auto& [i, bytes] : grant.debits_) require(shared_->state_.limits[i], bytes);
     for (const auto& [i, bytes] : grant.debits_) {
-        auto& account = state_.limits[i].account;
+        auto& account = shared_->state_.limits[i].account;
         account.pending_bytes += bytes;
         account.pending_owned_bytes += bytes;
     }
-    grant.epoch_ = state_.epoch;
-    grant.owner_ = this;
+    grant.epoch_ = shared_->state_.epoch;
+    grant.owner_ = shared_;
     return grant;
 }
 
@@ -268,25 +296,27 @@ Ledger::Grant::~Grant() noexcept { withdraw(); }
 
 void Ledger::Grant::withdraw() noexcept {
     if (!owner_) return;
-    std::lock_guard change(owner_->transitions_);
-    std::lock_guard lock(owner_->stats_);
+    auto owner = owner_;
+    std::lock_guard change(owner->transitions_);
+    std::lock_guard lock(owner->stats_);
     if (backed_) {
-        owner_->state_.healthy = false;
+        owner->state_.healthy = false;
     } else {
-        for (const auto& [i, bytes] : debits_) cancel(owner_->state_.limits[i].account, bytes);
+        for (const auto& [i, bytes] : debits_) cancel(owner->state_.limits[i].account, bytes);
     }
     owner_ = nullptr;
 }
 
 void Ledger::Grant::back(const Action& acquire, const Action& undo) {
     if (!owner_ || backed_) throw std::logic_error("memory grant is not pending");
-    std::lock_guard change(owner_->transitions_);
-    auto& state = owner_->state_;
+    auto owner = owner_;
+    std::lock_guard change(owner->transitions_);
+    auto& state = owner->state_;
     bool started = false;
     try {
         {
-            std::lock_guard lock(owner_->stats_);
-            owner_->check_healthy();
+            std::lock_guard lock(owner->stats_);
+            owner->check_healthy();
             if (state.epoch != epoch_) throw std::logic_error("stale memory grant");
             for (const auto& [i, bytes] : debits_) {
                 require(state.limits[i], 0);
@@ -302,17 +332,17 @@ void Ledger::Grant::back(const Action& acquire, const Action& undo) {
             try {
                 undo();
             } catch (...) {
-                owner_->poison();
+                owner->poison();
                 owner_ = nullptr;
                 throw;
             }
         }
-        std::lock_guard lock(owner_->stats_);
+        std::lock_guard lock(owner->stats_);
         for (const auto& [i, bytes] : debits_) cancel(state.limits[i].account, bytes);
         owner_ = nullptr;
         throw;
     }
-    std::lock_guard lock(owner_->stats_);
+    std::lock_guard lock(owner->stats_);
     for (const auto& [i, bytes] : debits_) {
         auto& account = state.limits[i].account;
         cancel(account, bytes);
@@ -324,11 +354,12 @@ void Ledger::Grant::back(const Action& acquire, const Action& undo) {
 
 void Ledger::Grant::release(const Action& fence_and_return) {
     if (!owner_ || !backed_) throw std::logic_error("memory grant is not backed");
-    std::lock_guard change(owner_->transitions_);
-    auto& limits = owner_->state_.limits;
+    auto owner = owner_;
+    std::lock_guard change(owner->transitions_);
+    auto& limits = owner->state_.limits;
     try {
         {
-            std::lock_guard lock(owner_->stats_);
+            std::lock_guard lock(owner->stats_);
             for (const auto& [i, bytes] : debits_) {
                 const auto& account = limits[i].account;
                 if (account.owned_bytes < bytes) throw std::logic_error("memory ownership lost");
@@ -337,11 +368,11 @@ void Ledger::Grant::release(const Action& fence_and_return) {
         }
         fence_and_return();
     } catch (...) {
-        owner_->poison();
+        owner->poison();
         owner_ = nullptr;
         throw;
     }
-    std::lock_guard lock(owner_->stats_);
+    std::lock_guard lock(owner->stats_);
     for (const auto& [i, bytes] : debits_) {
         auto& account = limits[i].account;
         account.owned_bytes -= bytes;

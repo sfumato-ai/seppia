@@ -120,16 +120,19 @@ void vmm_grow_elastic(Heap& heap, std::size_t target_bytes, VmmReservoir* reserv
         try {
             try {
                 heap.grow(target_bytes, chunk_bytes);
-            } catch (...) {
+            } catch (const admission::Exhausted&) {
                 if (reservoir == nullptr || reservoir->cached_bytes() == 0) throw;
-                (void)cudaGetLastError();
                 reservoir->clear();
                 heap.grow(target_bytes, chunk_bytes);
             }
         } catch (...) {
             if (!heap.is_fallback() && heap.mapped_bytes() > prev_mapped) {
-                (void)cudaGetLastError();
-                heap.shrink(prev_mapped);
+                if (reservoir) {
+                    reservoir->deposit(heap.detach_tail_chunks(prev_mapped,
+                                                               heap.mapped_bytes() - prev_mapped));
+                } else {
+                    heap.shrink(prev_mapped);
+                }
             }
             throw;
         }

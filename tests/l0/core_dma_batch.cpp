@@ -4,6 +4,7 @@
 #include "core/capacity.h"
 #include "core/cuda_check.h"
 #include "core/dma_batch.h"
+#include "core/heap.h"
 #include "core/memory.h"
 #include "core/perf.h"
 #include "core/stream.h"
@@ -91,6 +92,41 @@ void test_device_budget() {
         SEPPIA_TEST_EQ(owned(), before + 4096);
     }
     SEPPIA_TEST_EQ(owned(), before);
+    {
+        const Ledger::Budget budget(ledger, {{device, 0, before + 4096}});
+        auto contiguous = cuda::Heap::make_fallback();
+        contiguous.reserve(4096);
+        SEPPIA_TEST_EQ(owned(), before + 4096);
+        SEPPIA_TEST_THROWS((void)cuda::DeviceBuffer(1), Exhausted);
+        contiguous.grow(4096);
+        SEPPIA_TEST_EQ(owned(), before + 4096);
+    }
+    SEPPIA_TEST_EQ(owned(), before);
+    if (const auto granule = cuda::vmm_granularity_bytes(id)) {
+        const Ledger::Budget budget(ledger, {{device, 0, before + 2 * granule}});
+        cuda::Heap source, target;
+        source.reserve(3 * granule);
+        target.reserve(2 * granule);
+        SEPPIA_TEST_EQ(owned(), before);
+        source.grow(granule);
+        CUDA_CHECK(cudaMemset(source.base(), 0x42, granule));
+        CUDA_CHECK(cudaStreamSynchronize(nullptr));
+        SEPPIA_TEST_THROWS(source.grow(3 * granule), Exhausted);
+        SEPPIA_TEST_EQ(owned(), before + granule);
+        SEPPIA_TEST_EQ(source.mapped_bytes(), granule);
+        auto detached = source.detach_tail_chunks(0, granule);
+        SEPPIA_TEST_EQ(owned(), before + granule);
+        SEPPIA_TEST_THROWS((void)cuda::DeviceBuffer(granule + 1), Exhausted);
+        target.attach_tail_chunks(std::move(detached));
+        unsigned char sentinel = 0;
+        CUDA_CHECK(cudaMemcpy(&sentinel, target.base(), 1, cudaMemcpyDeviceToHost));
+        SEPPIA_TEST_EQ(sentinel, 0x42);
+        SEPPIA_TEST_EQ(owned(), before + granule);
+        target.grow(2 * granule);
+        SEPPIA_TEST_EQ(owned(), before + 2 * granule);
+        target.shrink(0);
+        SEPPIA_TEST_EQ(owned(), before);
+    }
     ledger.verify();
 }
 

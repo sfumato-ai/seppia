@@ -124,6 +124,29 @@ void test_overlap() {
     SEPPIA_TEST_EQ(ledger.snapshot().limits[0].account.pending_bytes, 0u);
 }
 
+void test_grant_lifetime() {
+    const std::vector<Limit> limits{{k_gpu, Account{.free_bytes = 16}}};
+    const std::array demand{Amount{k_gpu, 8}};
+    std::optional<Ledger> slot;
+    auto& first = slot.emplace(limits);
+    auto stale = first.reserve(demand);
+    auto retained = first.reserve(demand);
+    retained.back([] {});
+    auto& second = slot.emplace(limits);
+    auto fresh = second.reserve(demand);
+    bool called = false;
+    SEPPIA_TEST_THROWS(stale.back([&] { called = true; }), std::logic_error);
+    SEPPIA_TEST_CHECK(!called);
+    retained.release([&] { called = true; });
+    SEPPIA_TEST_CHECK(called);
+    SEPPIA_TEST_EQ(second.snapshot().limits[0].account.pending_bytes, 8u);
+    SEPPIA_TEST_EQ(second.snapshot().limits[0].account.owned_bytes, 0u);
+    fresh.back([] {});
+    fresh.release([] {});
+    SEPPIA_TEST_EQ(second.snapshot().limits[0].account.pending_bytes, 0u);
+    SEPPIA_TEST_EQ(second.snapshot().limits[0].account.owned_bytes, 0u);
+}
+
 void test_transactions() {
     Ledger ledger({{k_gpu, Account{.free_bytes = 40, .owned_bytes = 4, .cap_bytes = 20}, true, true},
                    {k_ram, Account{.free_bytes = 30, .owned_bytes = 4}}});
@@ -235,6 +258,7 @@ int main() {
         test_scopes();
         test_initial_balances();
         test_overlap();
+        test_grant_lifetime();
         test_transactions();
         test_opaque_charge_attribution();
     });

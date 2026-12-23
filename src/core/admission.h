@@ -3,7 +3,7 @@
 #include "seppia/admission.h"
 
 #include <functional>
-#include <mutex>
+#include <memory>
 #include <span>
 #include <stdexcept>
 #include <vector>
@@ -42,6 +42,8 @@ struct Balance {
 };
 
 class Ledger {
+    struct State;
+
   public:
     using Action = std::function<void()>;
     using Discover = std::function<Limit(Resource)>;
@@ -64,7 +66,7 @@ class Ledger {
         friend class Ledger;
         void withdraw() noexcept;
 
-        Ledger* owner_ = nullptr;
+        std::shared_ptr<State> owner_;
         std::vector<std::pair<std::size_t, std::size_t>> debits_;
         uint64_t epoch_ = 0;
         bool backed_ = false;
@@ -85,30 +87,26 @@ class Ledger {
 
       private:
         friend class Ledger;
-        Ledger& ledger_;
+        std::shared_ptr<State> ledger_;
         std::vector<Ceiling> ceilings_;
     };
 
     explicit Ledger(std::vector<Limit> limits, Discover discover = {});
+    ~Ledger() noexcept;
+    Ledger(const Ledger&) = delete;
+    Ledger& operator=(const Ledger&) = delete;
+
     [[nodiscard]] Grant reserve(std::span<const Amount> requests);
     Balance snapshot() const;
     void refresh(const Probe& observe, bool invalidate_pending = false);
     void opaque(const Action& fence, const Probe& observe, const Action& operation);
     void verify() const;
+    void fail_cleanup(const char* operation) noexcept;
 
   private:
     void include(Resource resource);
-    void update_ceilings() noexcept;
     void sample(const Probe& observe, bool invalidate_pending = false);
-    void check_healthy() const;
-    void poison() noexcept;
-
-    std::mutex transitions_;
-    mutable std::mutex stats_;
-    Balance state_;
-    Discover discover_;
-    std::vector<Ceiling> defaults_;
-    std::vector<Budget*> budgets_;
+    std::shared_ptr<State> shared_;
 };
 
 }  // namespace seppia::admission

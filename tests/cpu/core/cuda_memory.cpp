@@ -287,9 +287,9 @@ void test_heap_reserve_policy() {
 }
 
 void test_vmm_supported_probe() {
-    SEPPIA_TEST_CHECK(!cuda::vmm_supported(-2));
-    const bool ok = cuda::vmm_supported();
+    SEPPIA_TEST_THROWS((void)cuda::vmm_supported(-2), std::invalid_argument);
     if (has_cuda_device()) {
+        const bool ok = cuda::vmm_supported();
         int dev = 0;
         SEPPIA_TEST_EQ(cudaGetDevice(&dev), cudaSuccess);
         SEPPIA_TEST_EQ(ok, cuda::vmm_supported(dev));
