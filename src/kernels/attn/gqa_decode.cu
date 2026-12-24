@@ -504,7 +504,7 @@ bool gqa_decode(const GqaDecode& args, Stream stream) {
     const int base_ctas_dense_m = std::max(1, m_groups * args.shape.kv_heads * q_groups);
     const int base_ctas_coop = std::max(1, args.m * args.shape.kv_heads * q_groups);
     const bool prefer_coop =
-        is_tree || (!is_sealed && args.m >= 2) ||
+        is_tree || (args.res_table != nullptr) ||
         (!has_scratch && args.m >= 2 && args.sms > 0 && base_ctas_dense_m < args.sms &&
          base_ctas_coop > base_ctas_dense_m);
     const bool use_tc_dense_m =
@@ -523,9 +523,10 @@ bool gqa_decode(const GqaDecode& args, Stream stream) {
         const int base_ctas =
             std::max(1, (use_tc_dense_m ? m_groups : args.m) * args.shape.kv_heads * eff_q_groups);
         const bool coop_multi_m = use_tc_split && !is_sealed && args.m >= 2;
-        const int target_ctas = coop_multi_m
-                                    ? std::max(512, args.sms > 0 ? (args.sms * 4) : 512)
-                                    : (args.sms > 0 ? (args.sms * 2) : (use_tc_split ? 256 : 128));
+        const int target_ctas =
+            coop_multi_m ? std::max(512, args.sms > 0 ? (args.sms * 4) : 512)
+                         : (args.sms > 0 ? (args.sms * 2)
+                                         : ((use_tc_dense_m || use_tc_split) ? 256 : 128));
         const int sp_cap = coop_multi_m ? std::min(16, k_gqa_max_splits) : k_gqa_max_splits;
         const int max_sp = std::clamp(target_ctas / base_ctas, 1, sp_cap);
         const int n_tiles = (eff_keys + 15) / 16;

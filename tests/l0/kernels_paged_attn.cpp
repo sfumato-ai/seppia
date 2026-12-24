@@ -3410,6 +3410,147 @@ bool test_inkling2_decode_paged_wide_rows(GpuContext& ctx, Rng& rng, bool fast) 
     return ok;
 }
 
+bool test_gqa_row_shared_q8_split_kv_parity(GpuContext& ctx, Rng& rng) {
+    VramScope vram;
+    bool ok = true;
+    for (const int hd : {128, 256}) {
+        const int q_heads = 16;
+        const int kv_heads = 2;
+        const attn::GqaShape shape{q_heads, kv_heads, hd};
+        const float scale = 1.0f / std::sqrt(static_cast<float>(hd));
+        constexpr int k_pos0 = 512;
+        constexpr int k_m = 12;
+        constexpr int k_total = k_pos0 + k_m;
+        constexpr int k_pages = (k_total + attn::k_kv_page_tokens - 1) / attn::k_kv_page_tokens;
+
+        const auto h_q = randn_bf16(rng, static_cast<std::size_t>(k_m * q_heads * hd), 0.35);
+        const auto h_k = randn_bf16(rng, static_cast<std::size_t>(k_total * kv_heads * hd), 0.35);
+        const auto h_v = randn_bf16(rng, static_cast<std::size_t>(k_total * kv_heads * hd), 0.35);
+        const auto h_gate = randn_bf16(rng, static_cast<std::size_t>(k_m * q_heads * hd), 0.4);
+
+        DeviceArray<uint16_t> d_q(to_bf16(h_q));
+        DeviceArray<uint16_t> d_k_raw(to_bf16(h_k));
+        DeviceArray<uint16_t> d_v_raw(to_bf16(h_v));
+        DeviceArray<uint16_t> d_gate(to_bf16(h_gate));
+
+        std::vector<int32_t> h_bt(static_cast<std::size_t>(k_pages));
+        for (int p = 0; p < k_pages; ++p) h_bt[static_cast<std::size_t>(p)] = k_pages - 1 - p;
+        DeviceArray<int32_t> d_bt(h_bt);
+
+        std::vector<double> ref_full(static_cast<std::size_t>(k_m * q_heads * hd), 0.0);
+        for (int mi = 0; mi < k_m; ++mi) {
+            const std::size_t q_off = static_cast<std::size_t>(mi * q_heads * hd);
+            const std::vector<float> q_row(h_q.begin() + static_cast<std::ptrdiff_t>(q_off),
+                                           h_q.begin() + static_cast<std::ptrdiff_t>(q_off + q_heads * hd));
+            const std::vector<float> g_row(
+                h_gate.begin() + static_cast<std::ptrdiff_t>(q_off),
+                h_gate.begin() + static_cast<std::ptrdiff_t>(q_off + q_heads * hd));
+            const auto row_ref =
+                gqa_attention_oracle(q_row, h_k, h_v, g_row, q_heads, kv_heads, hd,
+                                     k_pos0 + mi + 1, scale);
+            std::copy(row_ref.begin(), row_ref.end(),
+                      ref_full.begin() + static_cast<std::ptrdiff_t>(q_off));
+        }
+
+        for (const kv::Format fmt : {kv::Format::bf16, kv::Format::fp8, kv::Format::int8}) {
+            const auto [k_pb, v_pb, aux_pb] = gqa_page_strides(fmt, kv_heads, hd);
+            DeviceArray<uint8_t> d_k(static_cast<std::size_t>(k_pages) * k_pb);
+            DeviceArray<uint8_t> d_v(static_cast<std::size_t>(k_pages) * v_pb);
+            DeviceArray<uint8_t> d_aux(static_cast<std::size_t>(k_pages) * aux_pb);
+            attn::gqa_pack_kv_paged(
+                {.format = fmt,
+                 .k = d_k_raw.get(),
+                 .v = d_v_raw.get(),
+                 .tokens = k_total,
+                 .pos0 = 0,
+                 .block_table = d_bt.get(),
+                 .max_pages = k_pages,
+                 .k_cache = d_k.get(),
+                 .v_cache = d_v.get(),
+                 .aux_cache = d_aux.get(),
+                 .k_page_stride_bytes = static_cast<int64_t>(k_pb),
+                 .v_page_stride_bytes = static_cast<int64_t>(v_pb),
+                 .aux_page_stride_bytes = static_cast<int64_t>(aux_pb),
+                 .shape = shape},
+                ctx.stream.get());
+
+            DeviceArray<uint8_t> d_ws(
+                std::max(attn::gqa_decode_scratch_bytes(k_m, shape),
+                         attn::gqa_decode_paged_scratch_bytes(k_m, shape)));
+            DeviceArray<uint16_t> d_out_solo(static_cast<std::size_t>(k_m * q_heads * hd));
+            DeviceArray<uint16_t> d_out_paged(static_cast<std::size_t>(k_m * q_heads * hd));
+
+            attn::GqaDecode solo{};
+            solo.q = d_q.get();
+            solo.gate = d_gate.get();
+            solo.m = k_m;
+            solo.format = fmt;
+            solo.k_cache = d_k.get();
+            solo.v_cache = d_v.get();
+            solo.aux_cache = d_aux.get();
+            solo.pos0 = k_pos0;
+            solo.max_ctx_tokens = k_total;
+            solo.scale = scale;
+            solo.scratch = d_ws.get();
+            solo.scratch_bytes = d_ws.bytes();
+            solo.out = d_out_solo.get();
+            solo.block_table = d_bt.get();
+            solo.max_pages = k_pages;
+            solo.shape = shape;
+            solo.sms = 128;
+            attn::gqa_decode(solo, ctx.stream.get());
+
+            SlotInput slot{};
+            slot.slot_id = 0;
+            slot.seq_tokens = k_pos0;
+            slot.offset_rows = 0;
+            slot.draft_tokens = k_m - 1;
+            DeviceArray<SlotInput> d_slots(std::vector<SlotInput>{slot});
+            attn::GqaDecodePaged paged{};
+            paged.q = d_q.get();
+            paged.gate = d_gate.get();
+            paged.format = fmt;
+            paged.k_cache = d_k.get();
+            paged.v_cache = d_v.get();
+            paged.aux_cache = d_aux.get();
+            paged.k_page_stride_bytes = static_cast<int64_t>(k_pb);
+            paged.v_page_stride_bytes = static_cast<int64_t>(v_pb);
+            paged.aux_page_stride_bytes = static_cast<int64_t>(aux_pb);
+            paged.block_tables = d_bt.get();
+            paged.max_pages_per_slot = k_pages;
+            paged.slots_dev = d_slots.get();
+            paged.bucket_slots = 1;
+            paged.max_rows = k_m;
+            paged.max_slot_m = k_m;
+            paged.scale = scale;
+            paged.scratch = d_ws.get();
+            paged.scratch_bytes = d_ws.bytes();
+            paged.out = d_out_paged.get();
+            paged.shape = shape;
+            paged.sms = 128;
+            attn::gqa_decode_paged(paged, ctx.stream.get());
+            ctx.sync();
+
+            const auto got_solo = bf16_download(d_out_solo);
+            const auto got_paged = bf16_download(d_out_paged);
+            const double err_solo = rel_l2(got_solo, ref_full);
+            const double err_paged = rel_l2(got_paged, ref_full);
+            const std::vector<double> solo_d(got_solo.begin(), got_solo.end());
+            const double err_diff = rel_l2(got_paged, solo_d);
+            const double max_err =
+                (fmt == kv::Format::fp8) ? 0.035 : ((fmt == kv::Format::int8) ? 0.015 : 0.005);
+            const bool pass = std::isfinite(err_solo) && std::isfinite(err_paged) &&
+                              err_solo < max_err && err_paged < max_err && err_diff < 1e-3;
+            ok &= pass;
+            std::printf("%s gqa_row_shared_q8_split_kv[hd=%d %s] solo=%.5f paged=%.5f diff=%.5f\n",
+                        pass ? "PASS" : "FAIL", hd, kv::name_of(fmt).data(), err_solo, err_paged,
+                        err_diff);
+        }
+    }
+    vram.check_clean("gqa_row_shared_q8_split_kv_parity");
+    return ok;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -3461,6 +3602,7 @@ int main(int argc, char** argv) {
         ok &= test_gqa_paged_fp8_outliers(ctx, rng);
         ok &= test_gqa_paged_tree_64_and_compact(ctx, rng);
         ok &= test_gqa_paged_wave_r6a_dense_m_and_hetero(ctx, rng);
+        ok &= test_gqa_row_shared_q8_split_kv_parity(ctx, rng);
         ok &= test_gqa_paged_fail_closed_unsupported(ctx);
         SEPPIA_TEST_CHECK(ok);
     });

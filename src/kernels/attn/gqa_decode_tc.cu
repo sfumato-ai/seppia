@@ -552,53 +552,100 @@ gqa_decode_tc_dense_m_kernel(const uint16_t* __restrict__ q, const uint16_t* __r
     float l0 = 0.0f;
     float l1 = 0.0f;
 
+    if constexpr (!Tag::k_is_seal) {
+        if (s_lo < s_hi) {
+            issue_tc_dense_kv_async<Tag, false, HeadDim>(s_k, k_cache, k_win, kv_heads, g, s_lo,
+                                                         s_hi, tid, block_table, max_pages,
+                                                         ring_mode, p0, window);
+            cp_async_commit();
+        }
 #pragma unroll 1
-    for (int t0 = s_lo; t0 < s_hi; t0 += k_dm_tile) {
-        stage_tc_dense_kv_cta<Tag, false, HeadDim>(s_k, k_cache, aux_cache, k_sink, k_win, kv_heads,
-                                                   g, t0, s_hi, boundary, s_lut, tid, warp, lane,
-                                                   block_table, max_pages, ring_mode, p0, window);
-        if constexpr (!Tag::k_is_seal) {
-            stage_tc_dense_kv_cta<Tag, true, HeadDim>(s_v, v_cache, aux_cache, v_sink, v_win,
-                                                      kv_heads, g, t0, s_hi, boundary, s_lut, tid,
-                                                      warp, lane, block_table, max_pages, ring_mode,
-                                                      p0, window);
-            if constexpr (Tag::k_kind == GqaKvKind::bf16) {
+        for (int t0 = s_lo; t0 < s_hi; t0 += k_dm_tile) {
+            issue_tc_dense_kv_async<Tag, true, HeadDim>(s_v, v_cache, v_win, kv_heads, g, t0, s_hi,
+                                                        tid, block_table, max_pages, ring_mode, p0,
+                                                        window);
+            cp_async_commit();
+            cp_async_wait<1>();
+            unpack_tc_dense_kv_smem<Tag, false, HeadDim>(s_k, aux_cache, kv_heads, g, t0, s_hi, tid,
+                                                         block_table, max_pages);
+            __syncthreads();
+
+            const bool active_tile = (mi < m && t0 < my_lim && (t0 + k_dm_tile) > my_k_lo);
+            uint32_t pb0 = 0u;
+            uint32_t pb1 = 0u;
+            if (active_tile) {
+                float s[4];
+                gqa_tc_qk_score<Tag, HeadDim>(s_k, s_q_w, lane, s);
+                const int k0 = t0 + gid;
+                const int k1 = t0 + gid + 8;
+                const int p0_i = static_cast<int>(p0);
+                const bool v0 =
+                    (k0 >= my_k_lo) && (k0 < my_lim) &&
+                    (!is_tree || k0 < p0_i ||
+                     (k0 < max_ctx && ((my_tree_mask >> (k0 - p0_i)) & 1ULL) != 0ULL));
+                const bool v1 =
+                    (k1 >= my_k_lo) && (k1 < my_lim) &&
+                    (!is_tree || k1 < p0_i ||
+                     (k1 < max_ctx && ((my_tree_mask >> (k1 - p0_i)) & 1ULL) != 0ULL));
+                gqa_tc_softmax_step<HeadDim>(s, v0, v1, scale_log2e, m0, m1, l0, l1, o, pb0, pb1);
+            }
+            __syncthreads();
+
+            if (t0 + k_dm_tile < s_hi) {
+                issue_tc_dense_kv_async<Tag, false, HeadDim>(s_k, k_cache, k_win, kv_heads, g,
+                                                             t0 + k_dm_tile, s_hi, tid, block_table,
+                                                             max_pages, ring_mode, p0, window);
                 cp_async_commit();
+                cp_async_wait<1>();
+            } else {
                 cp_async_wait<0>();
             }
-        }
-        __syncthreads();
-
-        const bool active_tile = (mi < m && t0 < my_lim && (t0 + k_dm_tile) > my_k_lo);
-        uint32_t pb0 = 0u;
-        uint32_t pb1 = 0u;
-        if (active_tile) {
-            float s[4];
-            gqa_tc_qk_score<Tag, HeadDim>(s_k, s_q_w, lane, s);
-            const int k0 = t0 + gid;
-            const int k1 = t0 + gid + 8;
-            const int p0_i = static_cast<int>(p0);
-            const bool v0 =
-                (k0 >= my_k_lo) && (k0 < my_lim) &&
-                (!is_tree || k0 < p0_i ||
-                 (k0 < max_ctx && ((my_tree_mask >> (k0 - p0_i)) & 1ULL) != 0ULL));
-            const bool v1 =
-                (k1 >= my_k_lo) && (k1 < my_lim) &&
-                (!is_tree || k1 < p0_i ||
-                 (k1 < max_ctx && ((my_tree_mask >> (k1 - p0_i)) & 1ULL) != 0ULL));
-            gqa_tc_softmax_step<HeadDim>(s, v0, v1, scale_log2e, m0, m1, l0, l1, o, pb0, pb1);
-        }
-
-        if constexpr (Tag::k_is_seal) {
+            unpack_tc_dense_kv_smem<Tag, true, HeadDim>(s_v, aux_cache, kv_heads, g, t0, s_hi, tid,
+                                                        block_table, max_pages);
             __syncthreads();
-            stage_tc_dense_kv_cta<Tag, true, HeadDim>(s_v, v_cache, aux_cache, v_sink, v_win,
-                                                      kv_heads, g, t0, s_hi, boundary, s_lut, tid,
-                                                      warp, lane, block_table, max_pages);
-            __syncthreads();
-        }
 
-        if (active_tile) gqa_tc_accum_v<false, HeadDim>(s_v, pb0, pb1, lane, o);
-        if (t0 + k_dm_tile < s_hi) __syncthreads();
+            if (active_tile) {
+                gqa_tc_accum_v<Tag::k_kind == GqaKvKind::bf16, HeadDim>(s_v, pb0, pb1, lane, o);
+            }
+            if (t0 + k_dm_tile < s_hi) __syncthreads();
+        }
+    } else {
+#pragma unroll 1
+        for (int t0 = s_lo; t0 < s_hi; t0 += k_dm_tile) {
+            stage_tc_dense_seal_kv_cta<Tag, false, HeadDim>(
+                s_k, k_cache, aux_cache, k_sink, k_win, kv_heads, g, t0, s_hi, boundary, s_lut,
+                warp, lane, block_table, max_pages);
+            __syncthreads();
+
+            const bool active_tile = (mi < m && t0 < my_lim && (t0 + k_dm_tile) > my_k_lo);
+            uint32_t pb0 = 0u;
+            uint32_t pb1 = 0u;
+            if (active_tile) {
+                float s[4];
+                gqa_tc_qk_score<Tag, HeadDim>(s_k, s_q_w, lane, s);
+                const int k0 = t0 + gid;
+                const int k1 = t0 + gid + 8;
+                const int p0_i = static_cast<int>(p0);
+                const bool v0 =
+                    (k0 >= my_k_lo) && (k0 < my_lim) &&
+                    (!is_tree || k0 < p0_i ||
+                     (k0 < max_ctx && ((my_tree_mask >> (k0 - p0_i)) & 1ULL) != 0ULL));
+                const bool v1 =
+                    (k1 >= my_k_lo) && (k1 < my_lim) &&
+                    (!is_tree || k1 < p0_i ||
+                     (k1 < max_ctx && ((my_tree_mask >> (k1 - p0_i)) & 1ULL) != 0ULL));
+                gqa_tc_softmax_step<HeadDim>(s, v0, v1, scale_log2e, m0, m1, l0, l1, o, pb0, pb1);
+            }
+            __syncthreads();
+
+            stage_tc_dense_seal_kv_cta<Tag, true, HeadDim>(
+                s_v, v_cache, aux_cache, v_sink, v_win, kv_heads, g, t0, s_hi, boundary, s_lut,
+                warp, lane, block_table, max_pages);
+            __syncthreads();
+
+            if (active_tile) gqa_tc_accum_v<false, HeadDim>(s_v, pb0, pb1, lane, o);
+            if (t0 + k_dm_tile < s_hi) __syncthreads();
+        }
     }
 
     if (mi < m) {
@@ -665,7 +712,9 @@ void run_gqa_decode_tc_dense_m_hd(const GqaDecode& args, int splits, int gate_hs
         using Tag = decltype(tag);
         constexpr std::size_t k_smem =
             static_cast<std::size_t>(GqaTcDenseMSmem<Tag::k_is_seal, HeadDim>::k_bytes);
-        gqa_decode_tc_dense_m_kernel<Tag, HeadDim><<<grid, k_dm_nt, k_smem, stream>>>(
+        auto fn = gqa_decode_tc_dense_m_kernel<Tag, HeadDim>;
+        set_dynamic_smem_once(fn, k_smem);
+        fn<<<grid, k_dm_nt, k_smem, stream>>>(
             static_cast<const uint16_t*>(args.q), static_cast<const uint16_t*>(args.gate), gate_hs,
             gate_rs, args.k_cache, args.v_cache, args.aux_cache, args.k_sink, args.v_sink,
             args.k_win, args.v_win, args.shape.q_heads, args.shape.kv_heads, args.m, splits,
