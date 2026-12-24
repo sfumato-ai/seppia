@@ -725,9 +725,12 @@ SpecStats Qwen35Runtime::run_spec_decode(
         (state_->pruned_unembed.ready ||
          kernels::dense::supports_s8tc_q6k_topk(weights_->lm_head, k_max_decode_m, k_graph_top_k)) &&
         !has_mods && sp.temperature > 0.0f && sp.top_k >= 1 && sp.top_k <= k_graph_top_k;
+    const bool supports_dense_tree = !has_mods && state_->dev_batch_logits != nullptr &&
+                                     state_->sampler.head_workspace().scratch != nullptr;
     const bool supports_tree_verify = drafter.supports_tree_mode() && !weights_->embed_on_host &&
                                       !kv::is_sealed(state_->kv_fmt) && !has_mods &&
-                                      (supports_fast_greedy || supports_fast_topk) &&
+                                      (supports_fast_greedy || supports_fast_topk ||
+                                       supports_dense_tree) &&
                                       state_->dev_tree_spec != nullptr;
     const float tree_temp = (sp.temperature <= 0.0f) ? 1.25f : 1.60f;
     const TreeModeGuard tree_guard{drafter};
@@ -847,12 +850,14 @@ SpecStats Qwen35Runtime::run_spec_decode(
             .max_decode_m = k_max_decode_m,
             .min_wide_draft_tokens = k_min_wide_draft_tokens,
             .max_wide_draft_tokens = std::min(max_wide_rows - 1, k_max_step_rows - 1),
-            .allow_sampled = supports_fast_topk,
+            .allow_sampled = supports_fast_topk || supports_dense_tree,
         };
         std::array<int32_t, k_max_step_rows> wide_draft{};
-        const bool can_wide = pre_gate.allow_wide && (supports_fast_greedy || supports_fast_topk) &&
-                              !weights_->embed_on_host && !kv::is_sealed(state_->kv_fmt) &&
-                              max_wide_rows > k_max_decode_m;
+        const bool can_wide =
+            pre_gate.allow_wide &&
+            (supports_fast_greedy || supports_fast_topk || supports_dense_tree) &&
+            !weights_->embed_on_host && !kv::is_sealed(state_->kv_fmt) &&
+            max_wide_rows > k_max_decode_m;
         const int wide_k =
             can_wide ? wide_policy.plan(drafter, wide_draft, max_wide_rows, remaining_ctx_tokens,
                                         pre_gate.rem_spec, sp.temperature, constraint)
@@ -991,19 +996,57 @@ SpecStats Qwen35Runtime::run_spec_decode(
                                            stream));
             }
 
+            const StepHeadKind tree_head =
+                supports_fast_greedy ? StepHeadKind::pruned_argmax
+                                     : (supports_fast_topk ? StepHeadKind::pruned_topk
+                                                           : StepHeadKind::dense_logits);
+            const bool run_mega_graph = (tree_head != StepHeadKind::dense_logits);
             tree_ctx_preproj = need_dflash_taps && can_overlap_draft_ctx_proj(tree_m);
             ctx_preproj_rows = tree_m;
             const StepGraphKey key{
                 static_cast<uint8_t>(tree_m),
-                supports_fast_greedy ? StepHeadKind::pruned_argmax : StepHeadKind::pruned_topk,
-                StepKind::solo_drafter_mega,
+                tree_head,
+                run_mega_graph ? StepKind::solo_drafter_mega : StepKind::solo_verify_only,
                 current_step_flags(true, false, false, tree_ctx_preproj),
                 1,
             };
             const auto verify_t0 = std::chrono::steady_clock::now();
             const model::GraphCaptureResult replay =
                 run_step_graph(key, graphs_enabled_, nullptr, nullptr);
-            if (!state_->step_io.is_mapped) {
+            if (!run_mega_graph) {
+                kernels::head::SamplerRng rng{seed, rng_counter};
+                kernels::head::sample(state_->dev_batch_logits, tree_m, model_.vocab_size,
+                                      model_.vocab_size, sp, rng,
+                                      state_->dev_step_out->argmax_tokens,
+                                      state_->sampler.head_workspace(), stream);
+                rng_counter = rng.counter;
+                kernels::head::verify_accept_tree_greedy(
+                    state_->dev_step_out->argmax_tokens, state_->dev_tree_spec,
+                    &state_->dev_step_out->solo_out.accept, &state_->dev_step_out->tree_commit,
+                    state_->dev_step_out->solo_out.emitted, stream);
+                if (num_taps_ > 0 && state_->dev_taps != nullptr) {
+                    hybrid_ops::compact_rows_u16(state_->dev_taps, num_taps_ * model_.hidden,
+                                                 &state_->dev_step_out->tree_commit, stream);
+                }
+                if (state_->num_full > 0 && !kv::is_sealed(state_->kv_fmt)) {
+                    const int n_full = state_->num_full;
+                    kernels::attn::GqaCompactKv ckv{
+                        .format = state_->kv_fmt,
+                        .pos0 = 0,
+                        .pos_dev = &state_->dev_step_in->solo_args.commit_pos0,
+                        .layers = n_full,
+                        .block_table = state_->dev_block_tables,
+                        .max_pages = state_->max_pages_per_slot,
+                        .shape = kernels::attn::GqaShape{model_.q_heads, model_.kv_heads,
+                                                         model_.head_dim},
+                    };
+                    std::copy_n(state_->k_cache.data(), n_full, ckv.k_cache);
+                    std::copy_n(state_->v_cache.data(), n_full, ckv.v_cache);
+                    std::copy_n(state_->aux_cache.data(), n_full, ckv.aux_cache);
+                    kernels::attn::gqa_compact_kv(ckv, &state_->dev_step_out->tree_commit, stream);
+                }
+            }
+            if (!state_->step_io.is_mapped || !run_mega_graph) {
                 CUDA_CHECK(cudaMemcpyAsync(state_->step_io.out_host(), state_->dev_step_out,
                                            sizeof(StepOutDev), cudaMemcpyDeviceToHost, stream));
             }
@@ -1036,7 +1079,9 @@ SpecStats Qwen35Runtime::run_spec_decode(
                 solo_draft_policy_.observe_spill_miss_rate(
                     weights_->spill_moe->stats().miss_frac_ema);
             }
-            if (!supports_fast_greedy) rng_counter += static_cast<uint64_t>(raw_acc);
+            if (tree_head == StepHeadKind::pruned_topk) {
+                rng_counter += static_cast<uint64_t>(raw_acc);
+            }
             for (int i = 0; i < accepted; ++i) {
                 committed[static_cast<std::size_t>(i)] = out.solo_out.emitted[i];
             }
@@ -1074,9 +1119,13 @@ SpecStats Qwen35Runtime::run_spec_decode(
 
             tree_ctx_preproj = need_dflash_taps && can_overlap_draft_ctx_proj(exec_rows);
             ctx_preproj_rows = exec_rows;
+            const StepHeadKind wide_head =
+                supports_fast_greedy ? StepHeadKind::pruned_argmax
+                                     : (supports_fast_topk ? StepHeadKind::pruned_topk
+                                                           : StepHeadKind::dense_logits);
             const StepGraphKey key{
                 bucket_rows,
-                supports_fast_greedy ? StepHeadKind::pruned_argmax : StepHeadKind::pruned_topk,
+                wide_head,
                 StepKind::solo_verify_only,
                 current_step_flags(true, false, false, tree_ctx_preproj),
                 1,
@@ -1084,11 +1133,17 @@ SpecStats Qwen35Runtime::run_spec_decode(
             const auto verify_t0 = std::chrono::steady_clock::now();
             const model::GraphCaptureResult replay =
                 run_step_graph(key, graphs_enabled_, nullptr, nullptr);
-            if (!supports_fast_greedy) {
+            if (wide_head == StepHeadKind::pruned_topk) {
                 kernels::head::SamplerRng rng{seed, rng_counter};
                 kernels::head::sample_topk(state_->dev_topk_ids, state_->dev_topk_vals, m,
                                            k_graph_top_k, sp, rng,
                                            state_->dev_step_out->argmax_tokens, stream);
+            } else if (wide_head == StepHeadKind::dense_logits) {
+                kernels::head::SamplerRng rng{seed, rng_counter};
+                kernels::head::sample(state_->dev_batch_logits, m, model_.vocab_size,
+                                      model_.vocab_size, sp, rng,
+                                      state_->dev_step_out->argmax_tokens,
+                                      state_->sampler.head_workspace(), stream);
             }
             if (!state_->step_io.is_mapped || !supports_fast_greedy) {
                 CUDA_CHECK(cudaMemcpyAsync(state_->step_io.out_host()->argmax_tokens,

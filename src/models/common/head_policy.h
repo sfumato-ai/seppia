@@ -37,4 +37,10 @@ constexpr HeadPath select_head_path(const HeadQuery& q) noexcept {
     return HeadPath::dense_logits;
 }
 
+constexpr bool supports_graphed_tree_verify(const HeadQuery& q, bool has_dense_logits) noexcept {
+    if (q.m <= 0) return false;
+    if (has_dense_logits) return true;
+    return select_head_path(q) != HeadPath::dense_logits;
+}
+
 }  // namespace seppia::models

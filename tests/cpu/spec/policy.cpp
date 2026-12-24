@@ -1,4 +1,5 @@
 #include "models/common/batch.h"
+#include "models/common/head_policy.h"
 #include "models/common/dflash2_config.h"
 #include "models/common/spec/policy.h"
 #include "models/common/spec/suffix.h"
@@ -1062,6 +1063,25 @@ void test_batch_scale_caps_32_64_slots() {
     MleDepthController mle{};
     for (int i = 0; i < 16; ++i) mle.observe(8, 8);
     SEPPIA_TEST_CHECK(mle.choose_depth(16, 32, 131072, false) >= 2);
+
+    const models::HeadQuery q_greedy{.m = 8, .top_k = 1, .has_pruned = true, .has_s8tc_q6k = false};
+    SEPPIA_TEST_EQ(models::select_head_path(q_greedy),
+                   models::HeadPath::pruned_argmax);
+    SEPPIA_TEST_CHECK(models::supports_graphed_tree_verify(q_greedy, true));
+
+    const models::HeadQuery q_k64{.m = 8, .top_k = 64, .has_pruned = true, .has_s8tc_q6k = false};
+    SEPPIA_TEST_EQ(models::select_head_path(q_k64),
+                   models::HeadPath::pruned_topk);
+    SEPPIA_TEST_CHECK(models::supports_graphed_tree_verify(q_k64, true));
+
+    for (const int wide_k : {0, 65, 128, 512}) {
+        const models::HeadQuery q_wide{
+            .m = 8, .top_k = wide_k, .has_pruned = true, .has_s8tc_q6k = false};
+        SEPPIA_TEST_EQ(models::select_head_path(q_wide),
+                       models::HeadPath::dense_logits);
+        SEPPIA_TEST_CHECK(models::supports_graphed_tree_verify(q_wide, true));
+        SEPPIA_TEST_CHECK(!models::supports_graphed_tree_verify(q_wide, false));
+    }
 }
 
 }  // namespace

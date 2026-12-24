@@ -203,6 +203,7 @@ class Sampler {
     void stage_request(const BatchRequest& req, Stream stream);
     void stage_prefill_slot(int32_t slot_id, int start_pos, int token_count, Stream stream);
     int32_t* draft_token_ids_dev_mut() const noexcept { return dev_draft_token_ids_; }
+    const kernels::head::Workspace& head_workspace() const noexcept { return head_ws_; }
 
     void emit_apply_and_sample(float* logits_dev, int64_t logits_stride_elems,
                                const BatchRequest& req, Stream stream, bool has_modifiers = true,

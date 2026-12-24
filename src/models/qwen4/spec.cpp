@@ -349,17 +349,20 @@ SpecStats Qwen4Runtime::run_spec_decode(
          state_->pruned_unembed.ready) &&
         !modifier.is_active() && sampler.params.temperature > 0.0f && sampler.params.top_k >= 1 &&
         sampler.params.top_k <= k_graph_top_k;
+    const bool supports_dense_tree =
+        !modifier.is_active() && state_->dev_logits != nullptr && hws.scratch != nullptr;
     const bool tree_kv_ok = is_supported_kv_format(state_->kv_fmt);
     const bool tree_ple_ok = !state_->has_ple || ple_uva || static_cast<bool>(state_->ple_copy_stream);
     const bool supports_tree_verify = drafter.supports_tree_mode() && !weights_->embed_on_host &&
                                       tree_ple_ok && tree_kv_ok && !modifier.is_active() &&
-                                      (supports_fast_greedy || supports_fast_topk);
+                                      (supports_fast_greedy || supports_fast_topk ||
+                                       supports_dense_tree);
     if (drafter.supports_tree_mode() && !supports_tree_verify) {
         const char* reason = weights_->embed_on_host ? "embed_on_host (UVA unavailable)"
                            : !tree_ple_ok            ? "PLE copy stream unavailable"
                            : !tree_kv_ok             ? "unsupported KV format"
                            : modifier.is_active()    ? "active logit modifiers"
-                                                     : "head path requires dense logits";
+                                                     : "dense logits workspace unavailable";
         perf::state().note("tree_verify_disabled", reason);
     }
 
@@ -792,9 +795,13 @@ SpecStats Qwen4Runtime::run_spec_decode(
             tree_ctx_preproj = need_dflash_taps && can_overlap_draft_ctx_proj(tree_m);
             const uint8_t tree_flags = current_step_flags(
                 paged_slot0, wants_sparse_qsa(round_pos + tree_m), tree_ctx_preproj);
+            const StepHeadKind tree_head =
+                use_fast_greedy ? StepHeadKind::pruned_argmax
+                                : (use_fast_topk ? StepHeadKind::pruned_topk
+                                                 : StepHeadKind::dense_logits);
             const StepGraphKey key{
                 static_cast<uint8_t>(tree_m),
-                use_fast_greedy ? StepHeadKind::pruned_argmax : StepHeadKind::pruned_topk,
+                tree_head,
                 use_mega ? StepKind::solo_drafter_mega : StepKind::solo_verify_only,
                 tree_flags,
                 1,
@@ -810,12 +817,12 @@ SpecStats Qwen4Runtime::run_spec_decode(
             }
 
             if (!use_mega) {
-                if (use_fast_greedy) {
+                if (tree_head == StepHeadKind::pruned_argmax) {
                     kernels::head::verify_accept_tree_greedy(
                         state_->step_out_dev->argmax_tokens, state_->dev_tree_spec,
                         &state_->step_out_dev->solo_out.accept, &state_->step_out_dev->tree_commit,
                         state_->step_out_dev->solo_out.emitted, stream_.get());
-                } else {
+                } else if (tree_head == StepHeadKind::pruned_topk) {
                     nn::Ctx sc = nn::Ctx::over(state_->decode_scratch.data(),
                                                state_->decode_scratch.capacity_bytes(),
                                                stream_.get());
@@ -824,6 +831,15 @@ SpecStats Qwen4Runtime::run_spec_decode(
                     kernels::head::verify_accept_tree_topk(
                         tk_ids, tk_vals, sampler.params.top_k, state_->dev_tree_spec,
                         sampler.params, rng.seed, rng.counter,
+                        &state_->step_out_dev->solo_out.accept, &state_->step_out_dev->tree_commit,
+                        state_->step_out_dev->solo_out.emitted, stream_.get());
+                } else {
+                    kernels::head::sample(state_->dev_logits, tree_m, model_.vocab_size,
+                                          model_.vocab_size, sampler.params, rng,
+                                          state_->step_out_dev->argmax_tokens, hws,
+                                          stream_.get());
+                    kernels::head::verify_accept_tree_greedy(
+                        state_->step_out_dev->argmax_tokens, state_->dev_tree_spec,
                         &state_->step_out_dev->solo_out.accept, &state_->step_out_dev->tree_commit,
                         state_->step_out_dev->solo_out.emitted, stream_.get());
                 }
@@ -860,7 +876,9 @@ SpecStats Qwen4Runtime::run_spec_decode(
                     weights_->spill_moe->stats().miss_frac_ema);
             }
             round_gdn_commit = out.tree_commit;
-            if (!use_fast_greedy) rng.counter += static_cast<uint64_t>(accepted + 1);
+            if (tree_head == StepHeadKind::pruned_topk) {
+                rng.counter += static_cast<uint64_t>(accepted + 1);
+            }
             batch_tokens[0] = anchor;
             for (int i = 0; i < accepted; ++i) {
                 batch_tokens[static_cast<std::size_t>(i + 1)] = out.solo_out.emitted[i];
