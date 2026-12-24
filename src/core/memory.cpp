@@ -1,6 +1,7 @@
 #include "core/memory.h"
 
 #include "core/capacity.h"
+#include "core/check.h"
 #include "core/checked.h"
 #include "core/cuda_check.h"
 #include "core/os.h"
@@ -369,6 +370,7 @@ MappedHost::MappedHost(std::size_t bytes, std::size_t headroom_bytes) {
         check_pin_status(cudaHostAlloc(&ptr, span, cudaHostAllocPortable | cudaHostAllocMapped),
                          "cudaHostAlloc");
         CUDA_CHECK(cudaHostGetDevicePointer(&dev, ptr, 0));
+        SEPPIA_CHECK(dev != nullptr, "cuda::MappedHost: null device pointer");
         std::memset(ptr, 0, bytes);
     }, [&] {
         if (ptr) CUDA_CHECK(cudaFreeHost(ptr));

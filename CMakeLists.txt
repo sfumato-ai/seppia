@@ -274,6 +274,7 @@ seppia_static_library(seppia_models_common_host
   src/models/common/exl3_host.cpp
   src/models/common/expert_tier_policy.cpp
   src/models/common/host_table.cpp
+  src/models/common/kv_resident_host.cpp
   src/models/common/logprob_math.cpp
   src/models/common/nvfp4_reorder.cpp
   src/models/common/qcache.cpp
@@ -1248,6 +1249,7 @@ if(SEPPIA_BUILD_TESTS)
   seppia_add_test(cpu grammar_async_spec_tsan tests/cpu/engine/grammar_async_spec_tsan.cpp
                   seppia_engine_host seppia_text seppia_model_qwen4_host nlohmann_json::nlohmann_json)
   seppia_add_test(cpu models_kv_pool tests/cpu/models/kv_pool.cpp seppia_engine_host)
+  seppia_add_test(cpu models_kv_resident_mirror tests/cpu/models/kv_resident_mirror.cpp seppia_models_common_host)
   seppia_add_test(cpu spec_auto_budget tests/cpu/spec/auto_budget.cpp seppia_models_common_host)
   seppia_add_test(cpu spec_policy tests/cpu/spec/policy.cpp seppia_models_common_host)
   seppia_add_test(cpu tree_spec_host tests/cpu/spec/tree_spec.cpp seppia_core_host)
@@ -1382,6 +1384,7 @@ if(SEPPIA_BUILD_TESTS)
     grammar_async_spec_tsan
     models_kv_pool
     sealkv_split_evict
+    models_kv_resident_mirror
     fastpath_contracts
     gpu_host_kv_budget_matrix
     cli_subcommands_contract
