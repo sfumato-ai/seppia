@@ -1146,7 +1146,11 @@ std::unique_ptr<Engine> open_engine(const Options& options) {
             adjustment = std::string(phase == gpu::Phase::load ? "load" : "prepare") +
                 " pressure resource=" + std::to_string(static_cast<int>(e.resource.kind)) +
                 " id=" + std::to_string(e.resource.id) +
-                " path=" + std::to_string(id.path) + " shape=" + std::to_string(id.preparation) +
+                " path=" + std::to_string(id.path.policy_index) + ":" +
+                std::to_string(id.path.format_rank) + " shape=" +
+                std::to_string(id.preparation.ctx_tokens) + "/" +
+                std::to_string(id.preparation.max_slots) + "/" +
+                std::to_string(id.preparation.checkpoint_slots) +
                 " demand_bytes=" + std::to_string(e.demand_bytes) +
                 " projected_bytes=" + std::to_string(constraint->demand_bytes) +
                 " shortfall_bytes=" + (e.shortfall_bytes ? std::to_string(*e.shortfall_bytes) : "unknown");

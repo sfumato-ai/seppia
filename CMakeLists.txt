@@ -1091,20 +1091,18 @@ if(SEPPIA_BUILD_TESTS)
   seppia_add_test(cpu gpu_profile tests/cpu/gpu/profile.cpp seppia_gpu_host)
   seppia_add_test(cpu gpu_kv_mapping tests/cpu/gpu/kv_mapping.cpp seppia_gpu_host seppia_engine_host)
   seppia_add_test(cpu gpu_host_kv_budget_matrix tests/cpu/gpu/host_kv_budget_matrix.cpp seppia_gpu_host nlohmann_json::nlohmann_json)
-  seppia_add_test(cpu gpu_memory_plan tests/cpu/gpu/memory_plan.cpp seppia_gpu_host seppia_engine_host seppia_models_common_host seppia_models_registry_host seppia_model_qwen4_host seppia_model_qwen35_host seppia_model_nemochonk_host seppia_model_deepseek_host seppia_model_inkling2_host seppia_text nlohmann_json::nlohmann_json)
+  seppia_add_test(cpu gpu_memory_plan tests/cpu/gpu/memory_plan.cpp seppia_gpu_host seppia_engine_host seppia_models_common_host seppia_models_registry_host ${seppia_family_hosts} seppia_text nlohmann_json::nlohmann_json)
   target_sources(test_gpu_memory_plan PRIVATE "${PROJECT_SOURCE_DIR}/src/cli/args.cpp" "${PROJECT_SOURCE_DIR}/src/cli/plan_core.cpp")
   seppia_add_test(cpu gpu_admission_regressions tests/cpu/gpu/admission_regressions.cpp
                   seppia_gpu_host seppia_engine_host seppia_models_common_host seppia_models_registry_host
-                  seppia_model_qwen4_host seppia_model_qwen35_host seppia_model_nemochonk_host
-                  seppia_model_deepseek_host seppia_model_inkling2_host seppia_text nlohmann_json::nlohmann_json)
+                  ${seppia_family_hosts} seppia_text nlohmann_json::nlohmann_json)
   target_sources(test_gpu_admission_regressions PRIVATE "${PROJECT_SOURCE_DIR}/src/cli/args.cpp"
                  "${PROJECT_SOURCE_DIR}/src/cli/plan_core.cpp")
   seppia_add_test(cpu models_vision_request tests/cpu/models/vision_request.cpp
                   seppia_models_common_host seppia_models_registry_host seppia_gpu_host)
   seppia_add_test(cpu models_vision_admission tests/cpu/models/vision_admission.cpp
                   seppia_gpu_host seppia_engine_host seppia_models_common_host seppia_models_registry_host
-                  seppia_model_qwen4_host seppia_model_qwen35_host seppia_model_nemochonk_host
-                  seppia_model_deepseek_host seppia_model_inkling2_host seppia_text nlohmann_json::nlohmann_json)
+                  ${seppia_family_hosts} seppia_text nlohmann_json::nlohmann_json)
   target_sources(test_models_vision_admission PRIVATE "${PROJECT_SOURCE_DIR}/src/cli/args.cpp"
                  "${PROJECT_SOURCE_DIR}/src/cli/plan_core.cpp")
   if(SEPPIA_ENABLE_CUDA)
@@ -1114,8 +1112,7 @@ if(SEPPIA_BUILD_TESTS)
   endif()
   seppia_add_test(cpu release_matrix tests/cpu/gpu/release_matrix.cpp
     seppia_gpu_host seppia_engine_host ${_seppia_rm_models_common}
-    seppia_models_registry_host seppia_model_qwen4_host seppia_model_qwen35_host
-    seppia_model_nemochonk_host seppia_model_deepseek_host seppia_model_inkling2_host
+    seppia_models_registry_host ${seppia_family_hosts}
     seppia_text nlohmann_json::nlohmann_json)
   seppia_add_test(cpu expert_tier_policy tests/cpu/models/expert_tier_policy.cpp seppia_models_common_host seppia_core_host)
   seppia_add_test(cpu spill_moe_host tests/cpu/models/spill_moe_host.cpp seppia_models_common_host seppia_core_host)
@@ -1177,11 +1174,11 @@ if(SEPPIA_BUILD_TESTS)
     "${PROJECT_SOURCE_DIR}/src/cli/plan_core.cpp"
   )
   seppia_add_test(cpu text_tekken tests/cpu/text/tekken.cpp seppia_text nlohmann_json::nlohmann_json)
-  seppia_add_test(cpu text_stream tests/cpu/text/stream.cpp seppia_text seppia_models_registry_host seppia_model_inkling2_host seppia_model_qwen4_host seppia_model_deepseek_host seppia_model_nemochonk_host seppia_model_muse_glimmer_host)
+  seppia_add_test(cpu text_stream tests/cpu/text/stream.cpp seppia_text seppia_models_registry_host ${seppia_family_hosts})
   seppia_add_test(cpu text_stream_parser tests/cpu/text/stream_parser.cpp seppia_serve seppia_text nlohmann_json::nlohmann_json)
-  seppia_add_test(cpu text_tool_matrix tests/cpu/text/tool_matrix.cpp seppia_text seppia_model_nemochonk_host seppia_model_qwen4_host seppia_model_qwen35_host seppia_model_deepseek_host seppia_model_inkling2_host nlohmann_json::nlohmann_json)
-  seppia_add_test(cpu text_multiturn_chat_matrix tests/cpu/text/multiturn_chat_matrix.cpp seppia_text seppia_model_nemochonk_host seppia_model_qwen4_host seppia_model_qwen35_host seppia_model_deepseek_host seppia_model_inkling2_host nlohmann_json::nlohmann_json)
-  seppia_add_test(cpu text_grammar tests/cpu/text/grammar.cpp seppia_text seppia_models_registry_host seppia_model_inkling2_host seppia_model_qwen4_host seppia_model_qwen35_host seppia_model_deepseek_host seppia_model_nemochonk_host seppia_model_muse_glimmer_host nlohmann_json::nlohmann_json)
+  seppia_add_test(cpu text_tool_matrix tests/cpu/text/tool_matrix.cpp seppia_text ${seppia_family_hosts} nlohmann_json::nlohmann_json)
+  seppia_add_test(cpu text_multiturn_chat_matrix tests/cpu/text/multiturn_chat_matrix.cpp seppia_text ${seppia_family_hosts} nlohmann_json::nlohmann_json)
+  seppia_add_test(cpu text_grammar tests/cpu/text/grammar.cpp seppia_text seppia_models_registry_host ${seppia_family_hosts} nlohmann_json::nlohmann_json)
   seppia_add_test(cpu image_decode tests/cpu/image/decode.cpp seppia_image)
   seppia_add_test(cpu image_grid tests/cpu/image/grid.cpp seppia_image)
   seppia_add_test(cpu image_bicubic_opencv tests/cpu/image/bicubic_opencv.cpp seppia_image)
@@ -1202,8 +1199,7 @@ if(SEPPIA_BUILD_TESTS)
                   seppia_gpu_host seppia_engine_host seppia_models_common_host seppia_tier_host)
   seppia_add_test(cpu planner_properties tests/cpu/gpu/planner_properties.cpp
                   seppia_gpu_host seppia_engine_host seppia_models_common_host
-                  seppia_models_registry_host seppia_model_qwen4_host seppia_model_qwen35_host
-                  seppia_model_nemochonk_host seppia_model_deepseek_host seppia_model_inkling2_host
+                  seppia_models_registry_host ${seppia_family_hosts}
                   seppia_text nlohmann_json::nlohmann_json)
   add_test(NAME planner_exhaustive COMMAND test_planner_properties --exhaustive)
   set_tests_properties(planner_exhaustive PROPERTIES LABELS "cpu" TIMEOUT 360)
@@ -1217,9 +1213,8 @@ if(SEPPIA_BUILD_TESTS)
                   seppia_model_qwen4_host seppia_model_nemochonk_host seppia_model_deepseek_host
                   httplib::httplib nlohmann_json::nlohmann_json)
   seppia_add_test(cpu tool_parser_fuzz tests/cpu/text/tool_parser_fuzz.cpp
-                  seppia_text seppia_models_common_host seppia_model_inkling2_host
-                  seppia_model_qwen35_host seppia_model_qwen4_host seppia_model_nemochonk_host
-                  seppia_model_deepseek_host nlohmann_json::nlohmann_json)
+                  seppia_text seppia_models_common_host ${seppia_family_hosts}
+                  nlohmann_json::nlohmann_json)
   seppia_add_test(cpu edit_lora_steering_invariants tests/cpu/weights/edit_lora_steering_invariants.cpp
                   seppia_serve seppia_edit_host seppia_lora_host seppia_tier_host
                   seppia_models_common_host seppia_model_qwen4_host
@@ -1238,7 +1233,7 @@ if(SEPPIA_BUILD_TESTS)
   seppia_add_test(cpu spec_auto_budget tests/cpu/spec/auto_budget.cpp seppia_models_common_host)
   seppia_add_test(cpu spec_policy tests/cpu/spec/policy.cpp seppia_models_common_host)
   seppia_add_test(cpu tree_spec_host tests/cpu/spec/tree_spec.cpp seppia_core_host)
-  seppia_add_test(cpu fastpath_contracts tests/cpu/engine/fastpath_contracts.cpp seppia_engine_host seppia_serve seppia_models_common_host seppia_model_inkling2_host seppia_model_qwen35_host seppia_model_qwen4_host seppia_model_deepseek_host seppia_text httplib::httplib nlohmann_json::nlohmann_json)
+  seppia_add_test(cpu fastpath_contracts tests/cpu/engine/fastpath_contracts.cpp seppia_engine_host seppia_serve seppia_models_common_host ${seppia_family_hosts} seppia_text httplib::httplib nlohmann_json::nlohmann_json)
   seppia_add_test(cpu engine_contracts tests/cpu/engine/contracts.cpp seppia_models_common_host seppia_core_host)
   target_sources(test_fastpath_contracts PRIVATE "${PROJECT_SOURCE_DIR}/src/cli/args.cpp"
                  "${PROJECT_SOURCE_DIR}/src/cli/serve_args.cpp")
@@ -1249,7 +1244,7 @@ if(SEPPIA_BUILD_TESTS)
   seppia_add_test(cpu serve_opencode_and_admin_torture tests/cpu/serve/opencode_and_admin_torture.cpp seppia_serve seppia_model_qwen4_host httplib::httplib nlohmann_json::nlohmann_json)
   seppia_add_test(cpu serve_tool_matrix tests/cpu/serve/tool_matrix.cpp seppia_serve seppia_model_nemochonk_host seppia_model_qwen4_host httplib::httplib nlohmann_json::nlohmann_json)
   seppia_add_test(cpu serve_multiturn_chat_matrix tests/cpu/serve/multiturn_chat_matrix.cpp seppia_serve seppia_model_nemochonk_host seppia_model_qwen4_host httplib::httplib nlohmann_json::nlohmann_json)
-  seppia_add_test(cpu serve_vision_kv_reuse tests/cpu/serve/vision_kv_reuse.cpp seppia_serve seppia_engine_host seppia_image seppia_model_nemochonk_host seppia_model_qwen4_host seppia_model_qwen35_host seppia_model_inkling2_host seppia_model_deepseek_host seppia_model_muse_glimmer_host httplib::httplib nlohmann_json::nlohmann_json)
+  seppia_add_test(cpu serve_vision_kv_reuse tests/cpu/serve/vision_kv_reuse.cpp seppia_serve seppia_engine_host seppia_image ${seppia_family_hosts} httplib::httplib nlohmann_json::nlohmann_json)
   seppia_add_test(cpu serve_router tests/cpu/serve/router.cpp seppia_serve seppia_model_qwen4_host seppia_model_inkling2_host)
   seppia_add_test(cpu serve_async_sse tests/cpu/serve/async_sse.cpp seppia_serve seppia_model_qwen4_host seppia_model_inkling2_host httplib::httplib nlohmann_json::nlohmann_json)
   seppia_add_test(cpu serve_metrics tests/cpu/serve/metrics.cpp seppia_serve seppia_model_qwen4_host seppia_model_inkling2_host httplib::httplib nlohmann_json::nlohmann_json)
@@ -1283,9 +1278,8 @@ if(SEPPIA_BUILD_TESTS)
   )
   seppia_add_test(cpu cli_subcommands_contract tests/cpu/cli/subcommands_contract.cpp
                   seppia_gpu_host seppia_engine_host seppia_serve seppia_models_registry_host
-                  seppia_models_common_host seppia_model_qwen4_host seppia_model_qwen35_host
-                  seppia_model_nemochonk_host seppia_model_deepseek_host seppia_model_inkling2_host
-                  seppia_model_muse_glimmer_host seppia_text nlohmann_json::nlohmann_json)
+                  seppia_models_common_host ${seppia_family_hosts} seppia_text
+                  nlohmann_json::nlohmann_json)
   target_sources(test_cli_subcommands_contract PRIVATE
     "${PROJECT_SOURCE_DIR}/src/cli/args.cpp"
     "${PROJECT_SOURCE_DIR}/src/cli/serve_args.cpp"
@@ -1471,7 +1465,7 @@ if(SEPPIA_BUILD_TESTS)
     seppia_add_test(l0 kernels_muse_glimmer tests/l0/kernels_muse_glimmer.cpp seppia_model_muse_glimmer seppia_kernels_norm seppia_kernels_head seppia_gpu_cuda)
     seppia_add_test(l0 kernels_muse_glimmer_vision tests/l0/kernels_muse_glimmer_vision.cpp seppia_model_muse_glimmer seppia_gpu_cuda nlohmann_json::nlohmann_json)
     seppia_add_test(l0 muse_glimmer_step_graph_and_swa_lifecycle tests/l0/muse_glimmer_step_graph_and_swa_lifecycle.cpp seppia_model_muse_glimmer seppia_gpu_cuda nlohmann_json::nlohmann_json)
-    seppia_add_test(l0 model_runtime_warm_batch_contract tests/l0/model_runtime_warm_batch_contract.cpp seppia_model_deepseek seppia_model_inkling2 seppia_model_muse_glimmer seppia_model_nemochonk seppia_model_qwen35 seppia_model_qwen4 seppia_models_registry_host seppia_gpu_cuda nlohmann_json::nlohmann_json)
+    seppia_add_test(l0 model_runtime_warm_batch_contract tests/l0/model_runtime_warm_batch_contract.cpp ${seppia_family_runtimes} seppia_models_registry_host seppia_gpu_cuda nlohmann_json::nlohmann_json)
     seppia_add_test(l0 kv_all12_matrix tests/l0/kv_all12_matrix.cpp seppia_kernels_attn seppia_gpu_cuda)
     seppia_add_test(l0 quant_all_loaders tests/l0/quant_all_loaders.cpp seppia_nn seppia_kernels_dense seppia_kernels_moe seppia_gpu_cuda seppia_models_common)
     seppia_add_test(l0 lora_quant_and_steering tests/l0/lora_quant_and_steering.cpp seppia_lora seppia_edit seppia_nn seppia_kernels_dense seppia_model_deepseek seppia_gpu_cuda seppia_models_common_host)

@@ -246,21 +246,57 @@ void audit_elastic_full_spread_and_post_1m_residency(AuditReport& r) {
                         mp.cards[0].estimated_free_vram_bytes, mp.cards[0].vram_floor_bytes);
                     const std::size_t deficit = vram::sat_sub(full_kv_bytes, free_boot);
                     if (deficit > 0) {
+                        std::vector<std::vector<std::size_t>> chunk_storage;
                         std::vector<model::MoePlaneSpec> specs;
+                        std::vector<gpu::CacheLayer> layers;
+                        std::vector<int> live;
+                        chunk_storage.reserve(static_cast<std::size_t>(el));
+                        const std::size_t mapped_per_layer =
+                            math::align_up(std::size_t{256} * q4.fp.moe_layers[0].expert_slab_bytes,
+                                           2 * k_mib);
                         for (int i = 0; i < el; ++i) {
+                            chunk_storage.emplace_back(mapped_per_layer / (2 * k_mib), 2 * k_mib);
                             specs.push_back(model::MoePlaneSpec{
-                                .mapped_bytes = std::size_t{256} * q4.fp.moe_layers[0].expert_slab_bytes,
+                                .mapped_bytes = mapped_per_layer,
                                 .stride_bytes = q4.fp.moe_layers[0].expert_slab_bytes,
                                 .granularity_bytes = 2 * k_mib,
                                 .fetch_scratch_slots = 0,
                                 .max_slots = 256,
+                                .chunks = chunk_storage.back(),
+                                .layer_index = static_cast<std::size_t>(i),
                             });
+                            layers.push_back({i, 64, 256, 1});
+                            live.push_back(256);
                         }
-                        const int next_slots = model::plan_moe_shrink_slots(specs, 256, 64, deficit);
-                        const double kept_pct = 100.0 * static_cast<double>(next_slots) / 256.0;
+                        const model::KvPlaneSpec kv_spec{
+                            .mapped_bytes = 0,
+                            .page_stride_bytes = deficit,
+                            .granularity_bytes = 2 * k_mib,
+                            .reserved_bytes = std::numeric_limits<std::size_t>::max(),
+                        };
+                        model::ElasticStepInput step_in{};
+                        step_in.current_mapped_pages = 0;
+                        step_in.target_pages = 1;
+                        step_in.init_mapped_pages = 0;
+                        step_in.max_pages = 1;
+                        step_in.layers = layers;
+                        step_in.live = live;
                         const std::size_t total_expert_bytes =
                             static_cast<std::size_t>(el) * std::size_t{256} *
                             q4.fp.moe_layers[0].expert_slab_bytes;
+                        step_in.budget = gpu::Snapshot{{gpu::Limit{
+                            .resource = {gpu::ResourceKind::device, 0},
+                            .account = {.free_bytes = 0,
+                                        .floor_bytes = 0,
+                                        .owned_bytes = total_expert_bytes},
+                        }}};
+                        const auto step =
+                            model::plan_elastic_step(step_in, std::span(&kv_spec, 1), specs);
+                        const int next_slots =
+                            step.counts.empty()
+                                ? 64
+                                : *std::min_element(step.counts.begin(), step.counts.end());
+                        const double kept_pct = 100.0 * static_cast<double>(next_slots) / 256.0;
                         const double physical_opt_pct =
                             100.0 *
                             static_cast<double>(vram::sat_sub(total_expert_bytes, deficit)) /

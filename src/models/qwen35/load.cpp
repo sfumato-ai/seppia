@@ -1441,6 +1441,7 @@ void init_moe_caches(Weights& w, const RuntimeConfig& cfg, const ModelConfig& mo
         if (!scfg.layers.empty() &&
             static_cast<int>(scfg.layers.size()) == total_spilled_layers) {
             w.spill_moe = SpillMoe::create(scfg, cfg.facts, stream);
+            w.moe_cache.bind_spill(*w.spill_moe);
             for (std::size_t si = 0; si < spill_layer_indices.size(); ++si) {
                 LayerWeights& lw = w.layers[spill_layer_indices[si]];
                 lw.moe.experts = w.spill_moe->layer_gpu_view(static_cast<int>(si));

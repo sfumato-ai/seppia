@@ -2,6 +2,7 @@
 
 #include "core/capacity.h"
 #include "core/cuda_check.h"
+#include "core/perf.h"
 #include "core/vmm.h"
 #include "models/common/spill_moe.h"
 
@@ -82,6 +83,10 @@ VisionVramGuard VisionVramGuard::acquire(const VisionVramReclaimContext& ctx,
             prev_lent, ctx.required_floor);
         switch (step.action) {
             case VisionReclaimAction::none:
+                if (step.deficit_bytes > 0) {
+                    perf::state().note("vision_vram_tight",
+                                       "vision VRAM reclaim exhausted; proceeding under tight VRAM");
+                }
                 return guard;
             case VisionReclaimAction::clear_reservoir:
                 ctx.reservoir->clear();

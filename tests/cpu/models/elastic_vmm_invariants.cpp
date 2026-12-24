@@ -609,63 +609,141 @@ void test_moe_slot_conservation_policy_math() {
     constexpr std::size_t k_gran = 2 * k_mib;
 
     {
+        std::vector<std::vector<std::size_t>> chunk_storage;
         std::vector<model::MoePlaneSpec> planes;
+        std::vector<gpu::CacheLayer> layers;
+        std::vector<int> live(40, 256);
+        chunk_storage.reserve(80);
         planes.reserve(80);
+        layers.reserve(40);
         for (int l = 0; l < 40; ++l) {
+            layers.push_back({l, 32, 256, 1});
             for (std::size_t stride : {1200 * std::size_t{1024}, 600 * std::size_t{1024}}) {
                 const std::size_t mapped =
                     math::align_up(static_cast<std::size_t>(256) * stride, k_gran);
+                chunk_storage.emplace_back(mapped / k_gran, k_gran);
                 planes.push_back(model::MoePlaneSpec{
                     .mapped_bytes = mapped,
                     .stride_bytes = stride,
                     .granularity_bytes = k_gran,
                     .fetch_scratch_slots = 0,
-                    .max_slots = 0,
+                    .max_slots = 256,
+                    .chunks = chunk_storage.back(),
+                    .layer_index = static_cast<std::size_t>(l),
                 });
             }
         }
         const std::size_t deficit = 1800 * k_mib;
-        const int shrunk_slots = model::plan_moe_shrink_slots(planes, 256, 32, deficit);
-        SEPPIA_TEST_CHECK(shrunk_slots >= 32 && shrunk_slots < 256);
-        const std::size_t released =
-            model::moe_planes_shrink_release_bytes(planes, shrunk_slots);
+        const model::KvPlaneSpec kv_spec{
+            .mapped_bytes = 0,
+            .page_stride_bytes = deficit,
+            .granularity_bytes = k_gran,
+            .reserved_bytes = std::numeric_limits<std::size_t>::max(),
+        };
+        model::ElasticStepInput grow_in{};
+        grow_in.current_mapped_pages = 0;
+        grow_in.target_pages = 1;
+        grow_in.init_mapped_pages = 0;
+        grow_in.max_pages = 1;
+        grow_in.layers = layers;
+        grow_in.live = live;
+        grow_in.budget = gpu::Snapshot{{gpu::Limit{
+            .resource = {gpu::ResourceKind::device, 0},
+            .account = {.free_bytes = 0,
+                        .floor_bytes = 0,
+                        .owned_bytes = std::numeric_limits<std::size_t>::max() / 2},
+        }}};
+        const auto grow_step =
+            model::plan_elastic_step(grow_in, std::span(&kv_spec, 1), planes);
+        SEPPIA_TEST_CHECK(!grow_step.is_noop && grow_step.fit);
+        const int min_shrunk =
+            *std::min_element(grow_step.counts.begin(), grow_step.counts.end());
+        SEPPIA_TEST_CHECK(min_shrunk >= 32 && min_shrunk < 256);
+        std::size_t released = 0;
+        for (auto& mp : planes) {
+            const std::size_t next_b =
+                model::moe_plane_target_bytes(mp, grow_step.counts[mp.layer_index]);
+            released += vram::sat_sub(mp.mapped_bytes, next_b);
+            mp.mapped_bytes = next_b;
+        }
         SEPPIA_TEST_CHECK(released >= deficit);
 
-        for (auto& mp : planes) {
-            mp.mapped_bytes =
-                math::align_up(model::moe_plane_target_bytes(mp, shrunk_slots), mp.granularity_bytes);
-        }
-        const int restored = model::plan_moe_regrow_slots(planes, shrunk_slots, 256, released);
-        SEPPIA_TEST_EQ(restored, 256);
+        const auto restored = model::fit_cache_prefix(
+            gpu::Snapshot{{gpu::Limit{
+                .resource = {gpu::ResourceKind::device, 0},
+                .account = {.free_bytes = released, .floor_bytes = 0},
+            }}},
+            0, layers, planes);
+        for (int count : restored) SEPPIA_TEST_EQ(count, 256);
     }
 
     {
+        std::vector<std::vector<std::size_t>> chunk_storage;
         std::vector<model::MoePlaneSpec> planes;
+        std::vector<gpu::CacheLayer> layers;
+        std::vector<int> live;
+        chunk_storage.reserve(56);
         planes.reserve(56);
+        layers.reserve(28);
+        live.reserve(28);
         for (int l = 0; l < 28; ++l) {
             const int layer_cap = (l < 14) ? 128 : 96;
+            layers.push_back({l, 8, layer_cap, 1});
+            live.push_back(layer_cap);
             for (std::size_t stride : {4 * k_mib, 2 * k_mib}) {
                 const std::size_t mapped =
                     math::align_up(static_cast<std::size_t>(8 + layer_cap) * stride, k_gran);
+                chunk_storage.emplace_back(mapped / k_gran, k_gran);
                 planes.push_back(model::MoePlaneSpec{
                     .mapped_bytes = mapped,
                     .stride_bytes = stride,
                     .granularity_bytes = k_gran,
                     .fetch_scratch_slots = 8,
                     .max_slots = layer_cap,
+                    .chunks = chunk_storage.back(),
+                    .layer_index = static_cast<std::size_t>(l),
                 });
             }
         }
-        const int shrunk_slots = model::plan_moe_shrink_slots(planes, 96, 8, 2000 * k_mib);
-        SEPPIA_TEST_CHECK(shrunk_slots >= 8 && shrunk_slots < 96);
-        const std::size_t released =
-            model::moe_planes_shrink_release_bytes(planes, shrunk_slots);
+        const model::KvPlaneSpec kv_spec{
+            .mapped_bytes = 0,
+            .page_stride_bytes = 2000 * k_mib,
+            .granularity_bytes = k_gran,
+            .reserved_bytes = std::numeric_limits<std::size_t>::max(),
+        };
+        model::ElasticStepInput grow_in{};
+        grow_in.current_mapped_pages = 0;
+        grow_in.target_pages = 1;
+        grow_in.init_mapped_pages = 0;
+        grow_in.max_pages = 1;
+        grow_in.layers = layers;
+        grow_in.live = live;
+        grow_in.budget = gpu::Snapshot{{gpu::Limit{
+            .resource = {gpu::ResourceKind::device, 0},
+            .account = {.free_bytes = 0,
+                        .floor_bytes = 0,
+                        .owned_bytes = std::numeric_limits<std::size_t>::max() / 2},
+        }}};
+        const auto grow_step =
+            model::plan_elastic_step(grow_in, std::span(&kv_spec, 1), planes);
+        SEPPIA_TEST_CHECK(!grow_step.is_noop && grow_step.fit);
+        std::size_t released = 0;
         for (auto& mp : planes) {
-            mp.mapped_bytes =
-                math::align_up(model::moe_plane_target_bytes(mp, shrunk_slots), mp.granularity_bytes);
+            const std::size_t next_b =
+                model::moe_plane_target_bytes(mp, grow_step.counts[mp.layer_index]);
+            released += vram::sat_sub(mp.mapped_bytes, next_b);
+            mp.mapped_bytes = next_b;
         }
-        const int restored = model::plan_moe_regrow_slots(planes, shrunk_slots, 96, released);
-        SEPPIA_TEST_EQ(restored, 96);
+        SEPPIA_TEST_CHECK(released >= 2000 * k_mib);
+        const auto restored = model::fit_cache_prefix(
+            gpu::Snapshot{{gpu::Limit{
+                .resource = {gpu::ResourceKind::device, 0},
+                .account = {.free_bytes = released, .floor_bytes = 0},
+            }}},
+            0, layers, planes);
+        for (std::size_t l = 0; l < 28; ++l) {
+            SEPPIA_TEST_EQ(restored[l], l < 14 ? 128 : 96);
+        }
     }
 }
 
@@ -1966,16 +2044,10 @@ void test_elastic_vmm_limits() {
     model::MoePlaneSpec mp{.stride_bytes = 1, .granularity_bytes = 1, .fetch_scratch_slots = 2};
     SEPPIA_TEST_EQ(model::moe_plane_target_bytes(mp, k_max_slots),
                    static_cast<std::size_t>(k_max_slots) + 2);
-    SEPPIA_TEST_EQ(model::plan_moe_regrow_slots(std::span(&mp, 1), 0, k_max_slots, k_max_bytes),
-                   k_max_slots);
     mp.stride_bytes = k_max_bytes / 2;
     SEPPIA_TEST_THROWS(model::moe_plane_target_bytes(mp, 1), std::overflow_error);
     mp.granularity_bytes = 4;
-    SEPPIA_TEST_THROWS(model::moe_planes_regrow_delta_bytes(std::span(&mp, 1), 0),
-                       std::overflow_error);
-    mp.granularity_bytes = 1;
-    const std::array<model::MoePlaneSpec, 2> moe{mp, mp};
-    SEPPIA_TEST_THROWS(model::moe_planes_regrow_delta_bytes(moe, 0), std::overflow_error);
+    SEPPIA_TEST_THROWS(model::moe_plane_target_bytes(mp, 0), std::overflow_error);
     mp.granularity_bytes = 0;
     SEPPIA_TEST_THROWS(model::moe_plane_target_bytes(mp, 0), std::invalid_argument);
     SEPPIA_TEST_THROWS(model::moe_plane_target_bytes(mp, -1), std::invalid_argument);
@@ -2034,26 +2106,10 @@ void test_retained_chunks() {
                 SEPPIA_TEST_EQ(step.kv_delta_bytes, k_mapped - kept);
                 SEPPIA_TEST_EQ(model::kv_plane_target_bytes(kv, pages), kept);
                 SEPPIA_TEST_EQ(model::moe_plane_target_bytes(mp, pages - 1), kept);
-                SEPPIA_TEST_EQ(model::moe_planes_shrink_release_bytes(planes, pages - 1),
-                               k_mapped - kept);
-            }
-            for (std::size_t deficit = 0; deficit <= k_mapped + 1; ++deficit) {
-                int best = 0;
-                for (int slots = 1; slots <= k_slots; ++slots) {
-                    if (k_mapped - retained(slots + 1) >= deficit) best = slots;
-                }
-                SEPPIA_TEST_EQ(model::plan_moe_shrink_slots(planes, k_slots, 0, deficit), best);
             }
             SEPPIA_TEST_THROWS(model::kv_plane_target_bytes(kv, k_pages + 1), std::length_error);
-            mp.mapped_bytes = retained(1);
-            mp.chunks = {};
-            for (std::size_t avail = 0; avail <= k_mapped; ++avail) {
-                const auto slots = std::min<std::size_t>(k_slots, (mp.mapped_bytes + avail) / 4 * 2 - 1);
-                SEPPIA_TEST_EQ(model::plan_moe_regrow_slots(planes, 0, k_slots, avail),
-                               static_cast<int>(slots));
-            }
             mp.is_fallback = true;
-            SEPPIA_TEST_EQ(model::moe_planes_shrink_release_bytes(planes, 0), std::size_t{0});
+            SEPPIA_TEST_EQ(model::moe_plane_target_bytes(mp, 0), k_mapped);
         }
     }
 }
@@ -2282,8 +2338,8 @@ void test_elastic_vmm_host_15k_fuzz() {
 
         std::vector<model::MoePlaneSpec> planes(static_cast<std::size_t>(num_planes));
         std::size_t max_one_slot_gran_bound = 0;
+        const std::size_t gran = k_grans[1 + (rng() % (k_grans.size() - 1))];
         for (int p = 0; p < num_planes; ++p) {
-            const std::size_t gran = k_grans[rng() % k_grans.size()];
             const std::size_t stride = k_strides[rng() % k_strides.size()];
             const int scratch = static_cast<int>(rng() % 9u);
             model::MoePlaneSpec mp{};
@@ -2297,8 +2353,10 @@ void test_elastic_vmm_host_15k_fuzz() {
             max_one_slot_gran_bound += (gran > 0 ? math::align_up(stride, gran) : stride);
         }
 
-        const std::size_t max_release =
-            model::moe_planes_shrink_release_bytes(planes, floor_slots);
+        std::size_t max_release = 0;
+        for (const auto& mp : planes) {
+            max_release += vram::sat_sub(mp.mapped_bytes, model::moe_plane_target_bytes(mp, floor_slots));
+        }
         std::size_t deficit = 0;
         const int mode = trial % 5;
         if (mode == 0) {
@@ -2312,22 +2370,61 @@ void test_elastic_vmm_host_15k_fuzz() {
         } else {
             deficit = 1 + static_cast<std::size_t>(rng() % (max_one_slot_gran_bound * 4u + 1u));
         }
-
-        const int next =
-            model::plan_moe_shrink_slots(planes, live_slots, floor_slots, deficit);
-        SEPPIA_TEST_CHECK(next >= floor_slots && next <= live_slots);
-        const std::size_t rel_next = model::moe_planes_shrink_release_bytes(planes, next);
+        const std::array<gpu::CacheLayer, 1> layer_desc{{{0, floor_slots, max_slots, 1}}};
+        const std::array<int, 1> live_vec{live_slots};
+        std::vector<std::vector<std::size_t>> trial_chunks;
+        trial_chunks.reserve(planes.size());
+        for (auto& mp : planes) {
+            const std::size_t unit = mp.granularity_bytes > 0 ? mp.granularity_bytes : 1;
+            if (mp.mapped_bytes > 0 && mp.mapped_bytes % unit == 0) {
+                trial_chunks.emplace_back(mp.mapped_bytes / unit, unit);
+                mp.chunks = trial_chunks.back();
+            }
+        }
+        const std::size_t kv_unit =
+            planes[0].granularity_bytes > 0 ? planes[0].granularity_bytes : 1;
+        const model::KvPlaneSpec deficit_kv{
+            .mapped_bytes = 0,
+            .page_stride_bytes = deficit,
+            .granularity_bytes = kv_unit,
+            .reserved_bytes = std::numeric_limits<std::size_t>::max(),
+        };
+        model::ElasticStepInput shrink_in{};
+        shrink_in.current_mapped_pages = 0;
+        shrink_in.target_pages = deficit > 0 ? 1 : 0;
+        shrink_in.init_mapped_pages = 0;
+        shrink_in.max_pages = 1;
+        shrink_in.layers = layer_desc;
+        shrink_in.live = live_vec;
+        shrink_in.budget = loan_budget(0);
+        const std::size_t kv_need =
+            deficit > 0 ? model::kv_plane_target_bytes(deficit_kv, 1) : std::size_t{0};
+        const auto shrink_step =
+            model::plan_elastic_step(shrink_in, std::span(&deficit_kv, 1), planes);
         if (deficit == 0) {
-            SEPPIA_TEST_EQ(next, live_slots);
-        } else if (max_release >= deficit) {
-            SEPPIA_TEST_CHECK(rel_next >= deficit);
+            if (!shrink_step.is_noop) {
+                SEPPIA_TEST_CHECK(shrink_step.fit && !shrink_step.counts.empty());
+                SEPPIA_TEST_CHECK(shrink_step.counts[0] >= live_slots);
+            }
+        } else if (max_release >= kv_need) {
+            SEPPIA_TEST_CHECK(shrink_step.fit && !shrink_step.counts.empty());
+            const int next = shrink_step.counts[0];
+            SEPPIA_TEST_CHECK(next >= floor_slots && next <= live_slots);
+            std::size_t rel_next = 0;
+            for (const auto& mp : planes) {
+                rel_next += vram::sat_sub(mp.mapped_bytes, model::moe_plane_target_bytes(mp, next));
+            }
+            SEPPIA_TEST_CHECK(rel_next >= kv_need);
             if (next < live_slots) {
-                const std::size_t rel_plus1 =
-                    model::moe_planes_shrink_release_bytes(planes, next + 1);
-                SEPPIA_TEST_CHECK(rel_plus1 < deficit);
+                std::size_t rel_plus1 = 0;
+                for (const auto& mp : planes) {
+                    rel_plus1 +=
+                        vram::sat_sub(mp.mapped_bytes, model::moe_plane_target_bytes(mp, next + 1));
+                }
+                SEPPIA_TEST_CHECK(rel_plus1 < kv_need);
             }
         } else {
-            SEPPIA_TEST_EQ(next, floor_slots);
+            SEPPIA_TEST_CHECK(!shrink_step.fit);
         }
 
         const std::size_t kv_gran = k_grans[1 + (rng() % (k_grans.size() - 1))];

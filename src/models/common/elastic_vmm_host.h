@@ -67,12 +67,6 @@ std::size_t moe_plane_target_bytes(const MoePlaneSpec& plane, int slots);
 std::vector<int> fit_cache_prefix(const gpu::Snapshot& snapshot, int device,
                                   std::span<const gpu::CacheLayer> layers,
                                   std::span<const MoePlaneSpec> planes);
-std::size_t moe_planes_regrow_delta_bytes(std::span<const MoePlaneSpec> planes, int next_slots);
-std::size_t moe_planes_shrink_release_bytes(std::span<const MoePlaneSpec> planes, int next_slots);
-int plan_moe_regrow_slots(std::span<const MoePlaneSpec> planes, int live_slots, int max_slots,
-                          std::size_t avail_bytes);
-int plan_moe_shrink_slots(std::span<const MoePlaneSpec> planes, int live_slots, int floor_slots,
-                          std::size_t deficit_bytes);
 
 ElasticStepPlan plan_elastic_step(const ElasticStepInput& in,
                                   std::span<const KvPlaneSpec> kv_planes,

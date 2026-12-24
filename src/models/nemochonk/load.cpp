@@ -2347,6 +2347,7 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
         scfg.layers = std::move(spill_descs);
         scfg.host_owners = std::move(spill_host_owners);
         w->spill_moe = SpillMoe::create(scfg, cfg.facts, stream);
+        w->moe_cache.bind_spill(*w->spill_moe);
         w->mtp_spill_index = mtp_spill_idx;
         w->mtp_spill_source_path = std::move(mtp_spill_source_path);
         int total_vram_slots = 0;

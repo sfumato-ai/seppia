@@ -108,6 +108,12 @@ def assert_template_invariants(
     assert "FamilyCaps{" in probe_cpp and ".has_runtime = true" in probe_cpp, (
         f"{family}: probe.cpp must emit FamilyCaps with has_runtime = true"
     )
+    assert ".batch =" in probe_cpp and "BatchSpec{" in probe_cpp, (
+        f"{family}: probe.cpp must emit FamilyCaps::batch"
+    )
+    assert "standard_tensor_schema()" in probe_cpp, (
+        f"{family}: probe.cpp must emit standard_tensor_schema()"
+    )
     internal_h = (fam_dir / "internal.h").read_text(encoding="utf-8")
     assert "nn::RmsNorm<__nv_bfloat16>" in internal_h, f"{family}: RmsNorm must specify template arg"
     assert '#include "models/common/batch.h"' in internal_h, f"{family}: must use shared models/common/batch.h"
@@ -115,7 +121,7 @@ def assert_template_invariants(
     assert "BatchSpec batch_spec() const noexcept override;" in internal_h
     assert "void warm_batch_graphs(" in internal_h
     assert "std::string_view default_model_id() const noexcept override" in internal_h
-    assert "std::size_t finalize_reserve_bytes() const noexcept override" in internal_h
+    assert "finalize_reserve_bytes" not in internal_h
     assert "void clear_caches() override" in internal_h
     assert "KvMemoryStats kv_memory_stats() const noexcept override" in internal_h
     assert "PrefillResult prefill(const PrefillRequest& req, draft::Drafter* drafter = nullptr) override;" in internal_h
@@ -127,7 +133,7 @@ def assert_template_invariants(
     state_cpp = (fam_dir / "state.cpp").read_text(encoding="utf-8")
     assert "slot_caps().max_neural_slots" in state_cpp, f"{family}: batch_spec must query dynamic slot_caps"
     assert "void Runtime::warm_batch_graphs(" in state_cpp, f"{family}: state.cpp must implement warm_batch_graphs"
-    assert "model::capture_only(" in state_cpp, f"{family}: warm_batch_graphs must use model::capture_only"
+    assert "model::prepare_graph(" in state_cpp, f"{family}: warm_batch_graphs must use model::prepare_graph"
     prompt_cpp = (fam_dir / "prompt.cpp").read_text(encoding="utf-8")
     assert "text::ChatDialect d{};" in prompt_cpp, f"{family}: avoid -Wmissing-field-initializers on ChatDialect"
     cpu_test = (root / "tests" / "cpu" / "models" / f"{family}.cpp").read_text(encoding="utf-8")

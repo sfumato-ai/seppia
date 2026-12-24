@@ -61,6 +61,8 @@ RAW_SM_DISPATCH_ALLOWED_FILES = {
     "src/kernels/blas/blas.cpp",
 }
 RAW_HOST_PIN_ALLOWED_FILES = {"src/core/memory.cpp"}
+RAW_MEM_GET_INFO_ALLOWED_FILES = {"src/gpu/device.cpp"}
+RAW_MEM_GET_INFO_ALLOWED_PREFIXES = ("src/core/",)
 PERF_LOG_ALLOWED_FILES = {"src/core/perf.cpp"}
 MODEL_LEAK_LEGACY_ALLOWLIST: dict[str, int] = {
     "src/edit/edit.h": 1,
@@ -181,6 +183,7 @@ CUDA_SIG_SKIP = frozenset(
     }
 )
 RAW_HOST_PIN_RE = re.compile(r"\b(cudaHostAlloc|cudaMallocHost)\s*\(")
+RAW_MEM_GET_INFO_RE = re.compile(r"\b(cudaMemGetInfo|cuMemGetInfo)\s*\(")
 STICKY_CUDA_ERR_RE = re.compile(r"(?:!=\s*cudaSuccess\b|\bcudaSuccess\s*!=)")
 LT_HEURISTIC_RE = re.compile(r"\bcublasLtMatmulAlgoGetHeuristic\s*\(")
 HOT_GETENV_RE = re.compile(r"\b(?:std::)?getenv\s*\(")
@@ -1659,6 +1662,19 @@ def scan_file(
             out.append(Finding(rel, ln, "device-sync", "cudaDeviceSynchronize() stalls all GPU streams"))
         if rel not in RAW_HOST_PIN_ALLOWED_FILES and (m := RAW_HOST_PIN_RE.search(code)):
             out.append(Finding(rel, ln, "raw-host-pin", f"{m.group(1)}() bypasses cuda::PinnedHost/MappedHost budget/headroom"))
+        if (
+            rel not in RAW_MEM_GET_INFO_ALLOWED_FILES
+            and not rel.startswith(RAW_MEM_GET_INFO_ALLOWED_PREFIXES)
+            and (m := RAW_MEM_GET_INFO_RE.search(code))
+        ):
+            out.append(
+                Finding(
+                    rel,
+                    ln,
+                    "raw-mem-get-info",
+                    f"{m.group(1)}() bypasses core::capacity / Ledger / gpu::device VRAM observation",
+                )
+            )
         if STICKY_CUDA_ERR_RE.search(code) and not has_sticky_clear(lines, idx):
             out.append(Finding(rel, ln, "sticky-cuda-error", "!= cudaSuccess without cudaGetLastError() within 8 lines leaks sticky CUDA error"))
         if is_hot:

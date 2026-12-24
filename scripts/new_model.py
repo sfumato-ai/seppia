@@ -155,10 +155,18 @@ def _probe_cpp(spec: ScaffoldSpec) -> str:
     }[spec.drafter]
     requires_mtp = "true" if spec.drafter in ("mtp", "dspark") else "false"
     vision_resident = "true" if spec.vision else "false"
-    auto_mmproj = "true" if spec.vision else "false"
+    vision_probe_fn = (
+        "vision_host::Layout probe_vision_layout(const checkpoint::Bundle&,\n"
+        "                                        const FootprintProbeInput&) {\n"
+        "    return {};\n"
+        "}\n\n"
+        if spec.vision
+        else ""
+    )
+    vision_probe_field = "        .probe_vision = &probe_vision_layout,\n" if spec.vision else ""
     body = (
         "namespace {\n\n"
-        f"constexpr TensorNamingSchema k_schema = standard_tensor_schema({auto_mmproj});\n\n"
+        "constexpr TensorNamingSchema k_schema = standard_tensor_schema();\n\n"
         "bool matches_arch(std::string_view lower_arch) noexcept {\n"
         f'    return lower_arch.find("{f}") != std::string_view::npos;\n'
         "}\n\n"
@@ -173,6 +181,7 @@ def _probe_cpp(spec: ScaffoldSpec) -> str:
         f"{gguf_body}"
         "    finalize_standard_transformer(nullptr, cfg);\n"
         "}\n\n"
+        f"{vision_probe_fn}"
         "gpu::ModelFootprint compute_footprint(const FootprintProbeInput& in) {\n"
         "    FootprintProbeInput eff = in;\n"
         "    if (eff.config.hidden == 0) eff.config = default_config();\n"
@@ -198,7 +207,13 @@ def _probe_cpp(spec: ScaffoldSpec) -> str:
         "                .supports_ablation = false,\n"
         f"                .supports_vision_resident = {vision_resident},\n"
         "                .max_verify_nodes = 16,\n"
+        "                .batch =\n"
+        "                    BatchSpec{\n"
+        "                        .max_slots = 1,\n"
+        "                        .recommended_max_slots = 1,\n"
+        "                    },\n"
         "            },\n"
+        f"{vision_probe_field}"
         "    };\n"
         "    return k_family;\n"
         "}"
@@ -388,7 +403,6 @@ def _internal_h(spec: ScaffoldSpec) -> str:
         "    std::span<const int> verify_widths() const noexcept override { return {}; }\n"
         "    draft::SharedWeights shared_drafter_weights() const noexcept override { return {}; }\n"
         "    void bind_drafter(draft::Drafter* drafter) override { bound_drafter_ = drafter; }\n"
-        "    std::size_t finalize_reserve_bytes() const noexcept override { return 0; }\n"
         "    BatchSpec batch_spec() const noexcept override;\n"
         "    void init_batch_pool(const PoolConfig&) override {}\n"
         "    void warm_batch_graphs(std::span<const int> slot_buckets,\n"
@@ -510,7 +524,7 @@ def _state_cpp(spec: ScaffoldSpec) -> str:
                 if (bucket <= 0) continue;
                 const StepGraphKey key{{.rows = bucket, .flags = 0}};
                 if (state_.step_graphs.contains(key)) continue;
-                (void)model::capture_only(state_.step_graphs, key, s, [&] {{
+                (void)model::prepare_graph(state_.step_graphs, key, s, [&] {{
                     nn::Ctx ctx =
                         nn::Ctx::over(state_.scratch.at(0), state_.scratch.capacity_bytes(), s);
                     forward_step(ctx, bucket);
