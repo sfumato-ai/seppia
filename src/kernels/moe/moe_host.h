@@ -230,7 +230,7 @@ constexpr WorkspaceBytes workspace_bytes(const LaunchPolicy& policy, int max_m,
     const int m_clamped = max_m > k_max_decode_m ? k_max_decode_m : max_m;
     const bool has_split_u = m_clamped >= 1 && shape.hidden > 0 && shape.inter > 0;
     const bool need_decode_split =
-        shape.has_fast_tile() &&
+        (shape.tile_spec() != MoeTileSpec::generic) &&
         (policy.split_down_nvfp4 || policy.split_down_mxfp8 ||
          ((policy.sms >= 100 || policy.sms > down_tiles(shape.hidden)) && max_m > 1));
     const std::size_t q8_blks =

@@ -113,10 +113,6 @@ struct MoeShape {
         if (matches(2048, 512, 256)) return MoeTileSpec::h2048_i512_e256;
         return MoeTileSpec::generic;
     }
-
-    constexpr bool has_fast_tile() const noexcept {
-        return tile_spec() != MoeTileSpec::generic;
-    }
 };
 
 constexpr UpActMode resolve_up_act_mode(GateUpLayout layout, const MoeShape& shape) noexcept {

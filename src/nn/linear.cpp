@@ -139,8 +139,9 @@ bool is_unexpected_dequant_fallback(const weights::Dense& w, int step,
     const bool expect_prefill_fast =
         (facts.has_fp8 && step >= 64 && w.rows >= 64 && w.cols >= 256 && (w.cols % 16) == 0 &&
          (w.format == weights::DenseFormat::fp8 || supports_row_dequant_8bit_format(w))) ||
-        (facts.cc_major >= 8 && step >= 128 && can_w8a8_linear(w));
+        (facts.cc_major >= 8 && step >= 64 && can_w8a8_linear(w));
     return step <= kernels::dense::k_max_decode_m ||
+           (step < 64 && kernels::dense::supports_gemv(w, 1)) ||
            (facts.has_block_scaled_mma && is_block_scaled_fmt) || expect_prefill_fast ||
            w.row_map != nullptr;
 }
@@ -384,14 +385,24 @@ void run_linear(const Linear& lin, Ctx& c, detail::NormSpec norm, Tensor<const _
         }
     }
 
+    const int gemv_max_m =
+        (lin.w.format == weights::DenseFormat::exl3) ? 16 : kernels::dense::k_max_decode_m;
     for (int r0 = 0; r0 < rows; r0 += step) {
         auto tmp = c.scope();
         const int n = std::min(step, rows - r0);
+        const int gemv_n = use_gemv ? std::min(n, gemv_max_m) : n;
         auto norm_tmp = norm.active() ? c.alloc<__nv_bfloat16>(n, in_cols) : Tensor<__nv_bfloat16>{};
-        auto y_f32 = need_y_f32 ? c.alloc<float>(n, out_cols) : Tensor<float>{};
-        auto exl3_ws = (use_gemv && lin.w.format == weights::DenseFormat::exl3)
-                           ? c.alloc_ws(kernels::dense::exl3_gemv_scratch_bytes(n, lin.w, facts.sms))
-                           : Workspace{};
+        auto y_f32 = need_y_f32 ? c.alloc<float>(gemv_n, out_cols) : Tensor<float>{};
+        std::size_t exl3_ws_bytes = 0;
+        if (use_gemv && lin.w.format == weights::DenseFormat::exl3) {
+            exl3_ws_bytes = kernels::dense::exl3_gemv_scratch_bytes(gemv_n, lin.w, facts.sms);
+            const int rem = n % gemv_max_m;
+            if (n > gemv_max_m && rem != 0) {
+                exl3_ws_bytes = std::max(
+                    exl3_ws_bytes, kernels::dense::exl3_gemv_scratch_bytes(rem, lin.w, facts.sms));
+            }
+        }
+        auto exl3_ws = exl3_ws_bytes > 0 ? c.alloc_ws(exl3_ws_bytes) : Workspace{};
         auto bg_ws = use_block_120a
                          ? c.alloc_ws(kernels::dense::block_gemm_120a_scratch_bytes(lin.w, n))
                          : Workspace{};
@@ -401,7 +412,7 @@ void run_linear(const Linear& lin, Ctx& c, detail::NormSpec norm, Tensor<const _
         const std::size_t fp8_a16_ws_bytes =
             use_fp8_a16 ? kernels::dense::fp8_a16_scratch_bytes(out_cols, in_cols, n, facts) : 0;
         auto fp8_a16_ws = fp8_a16_ws_bytes > 0 ? c.alloc_ws(fp8_a16_ws_bytes) : Workspace{};
-        auto y_tmp = need_y_tmp ? c.alloc<__nv_bfloat16>(n, out_cols) : Tensor<__nv_bfloat16>{};
+        auto y_tmp = need_y_tmp ? c.alloc<__nv_bfloat16>(gemv_n, out_cols) : Tensor<__nv_bfloat16>{};
         const bool run_mxfp8 = use_mxfp8_lt && n >= kernels::dense::k_mxfp8_lt_min_m;
         const bool run_nvfp4 = use_nvfp4_lt;
         const bool run_fp8 = use_fp8 && n >= 16;
@@ -465,8 +476,13 @@ void run_linear(const Linear& lin, Ctx& c, detail::NormSpec norm, Tensor<const _
         auto slice_dst = dst_buf.slice(r0, n);
         if (use_gemv) {
             require_bf16_source();
-            run_gemv_chunk(lin, c, in, n, out_kind, slice_dst, y_f32, exl3_ws, y_tmp, epi,
-                           kernel_epi, fuse_add_h, fuse_sqrelu, facts, paths);
+            for (int g0 = 0; g0 < n; g0 += gemv_max_m) {
+                const int gn = std::min(gemv_max_m, n - g0);
+                auto yf = need_y_f32 ? y_f32.slice(0, gn) : Tensor<float>{};
+                auto yt = need_y_tmp ? y_tmp.slice(0, gn) : Tensor<__nv_bfloat16>{};
+                run_gemv_chunk(lin, c, in.slice(g0, gn), gn, out_kind, slice_dst.slice(g0, gn), yf,
+                               exl3_ws, yt, epi, kernel_epi, fuse_add_h, fuse_sqrelu, facts, paths);
+            }
             continue;
         }
 
@@ -736,7 +752,11 @@ LinearPath pick_linear_path(const weights::Dense& w, int step, const gpu::Facts&
     }
     if (can_prefill_fp8_dequant(*mw, step, facts)) return LinearPath::fp8_dequant;
     if (kernels::dense::supports_q8_tc_gemm(*mw, step, facts)) return LinearPath::q8_tc;
-    if (facts.cc_major >= 8 && step >= 128 && can_w8a8_linear(*mw)) return LinearPath::w8a8;
+    if (facts.cc_major >= 8 && step >= 64 && can_w8a8_linear(*mw)) return LinearPath::w8a8;
+    if (mw->format != weights::DenseFormat::bf16 && step < 64 &&
+        kernels::dense::supports_gemv(*mw, 1)) {
+        return LinearPath::gemv;
+    }
     return LinearPath::bf16_dequant;
 }
 

@@ -850,15 +850,24 @@ void down_s8tc(const uint16_t* act_bf16, int m, const int32_t* idx, const float*
                const LaunchPolicy& policy, cudaStream_t stream, const Shape& shape) {
     SEPPIA_CHECK(supports_moe_s8tc(expert.w2_format, shape.hidden, shape.inter),
                  "moe::down(s8tc): unsupported format or shape");
-    SEPPIA_CHECK(m * shape.top_k <= k_s8tc_m1_max_slots, "moe::down(s8tc): m * top_k exceeds 64");
+    SEPPIA_CHECK(shape.top_k <= k_s8tc_m1_max_slots, "moe::down(s8tc): top_k exceeds 64");
+    SEPPIA_CHECK(conv_w == nullptr || m * shape.top_k <= k_s8tc_m1_max_slots,
+                 "moe::down(s8tc): conv_w requires m * top_k <= 64");
     const auto* w = static_cast<const uint8_t*>(expert.w2);
-    const bool use_tree = tree_mask != nullptr && m > 1;
-    const uint64_t* active_tree = use_tree ? tree_mask : nullptr;
-    dispatch_moe_s8tc_fmt(expert.w2_format, [&](auto fmt_tag) {
-        launch_down_s8tc_fmt<std::decay_t<decltype(fmt_tag)>::value>(
-            act_bf16, m, idx, wts, w, expert.w2_factor, conv_w, conv_state, out_f32, conv_hist_f32,
-            active_tree, ws, policy, use_tree, shape, stream);
-    });
+    const int max_m_chunk = std::max(1, k_s8tc_m1_max_slots / shape.top_k);
+    for (int m0 = 0; m0 < m; m0 += max_m_chunk) {
+        const int mc = std::min(max_m_chunk, m - m0);
+        const std::size_t slot_off = static_cast<std::size_t>(m0) * shape.top_k;
+        const bool use_tree = tree_mask != nullptr && mc > 1;
+        const uint64_t* active_tree = use_tree ? tree_mask : nullptr;
+        dispatch_moe_s8tc_fmt(expert.w2_format, [&](auto fmt_tag) {
+            launch_down_s8tc_fmt<std::decay_t<decltype(fmt_tag)>::value>(
+                act_bf16 + slot_off * shape.inter, mc, idx + slot_off, wts + slot_off, w,
+                expert.w2_factor, conv_w, conv_state,
+                out_f32 + static_cast<std::size_t>(m0) * shape.hidden, conv_hist_f32, active_tree,
+                ws, policy, use_tree, shape, stream);
+        });
+    }
 }
 
 }  // namespace detail

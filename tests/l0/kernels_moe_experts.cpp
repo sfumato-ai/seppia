@@ -4656,6 +4656,153 @@ int main(int argc, char** argv) {
             ok &= run_prefill_parity(F::nvfp4, G::nongated, moe::MoeAct::squared_relu_tanh, false, false, "nvfp4_fp8_nongated");
             ok &= run_prefill_parity(F::nvfp4, G::split, moe::MoeAct::swiglu, false, true, "nvfp4_int8_split");
             ok &= run_prefill_parity(F::fp8_block, G::nongated, moe::MoeAct::squared_relu_tanh, false, false, "fp8_block_nongated");
+
+            {
+                moe::Shape sh_ng{};
+                sh_ng.hidden = 256;
+                sh_ng.inter = 256;
+                sh_ng.experts = k_e_alloc;
+                sh_ng.top_k = 2;
+                sh_ng.act = moe::MoeAct::squared_relu_tanh;
+                sh_ng.act_clamp = 16.0f;
+                const ExpertMatrix w13_q4 =
+                    make_expert_matrix(arb_rng, sh_ng.inter, sh_ng.hidden, F::q4_k, 0.04);
+                const ExpertMatrix w2_q4 =
+                    make_expert_matrix(arb_rng, sh_ng.hidden, sh_ng.inter, F::q4_k, 0.04);
+                DeviceArray<uint8_t> d_w13_s8(w13_q4.codes->bytes()), d_w2_s8(w2_q4.codes->bytes());
+                CUDA_CHECK(cudaMemcpyAsync(d_w13_s8.get(), w13_q4.codes->get(),
+                                           w13_q4.codes->bytes(), cudaMemcpyDeviceToDevice,
+                                           ctx.stream.get()));
+                CUDA_CHECK(cudaMemcpyAsync(d_w2_s8.get(), w2_q4.codes->get(),
+                                           w2_q4.codes->bytes(), cudaMemcpyDeviceToDevice,
+                                           ctx.stream.get()));
+                moe::repack_s8tc_inplace(d_w13_s8.get(), k_e_alloc, sh_ng.inter, sh_ng.hidden,
+                                         F::q4_k, ctx.stream.get());
+                moe::repack_s8tc_inplace(d_w2_s8.get(), k_e_alloc, sh_ng.hidden, sh_ng.inter,
+                                         F::q4_k, ctx.stream.get());
+                weights::Expert ex_rm = make_expert_desc(w13_q4, w2_q4, G::nongated);
+                weights::Expert ex_s8 = ex_rm;
+                ex_s8.w13 = d_w13_s8.get();
+                ex_s8.w2 = d_w2_s8.get();
+                ex_s8.w13_layout = weights::ExpertLayout::s8tc_16x256;
+                ex_s8.w2_layout = weights::ExpertLayout::s8tc_16x256;
+                SEPPIA_TEST_EQ(moe::pick_up_path(ex_s8, 1, sh_ng, nullptr, nullptr),
+                               moe::UpPath::s8tc);
+                SEPPIA_TEST_CHECK(moe::supports_fused_s8tc_decode(ex_s8, 4, sh_ng));
+
+                for (int m : {1, 4}) {
+                    const auto x = randn_bf16(arb_rng, sz(m, sh_ng.hidden), 0.35);
+                    const auto idx = make_routing(arb_rng, m, sh_ng.top_k, k_e_alloc);
+                    std::vector<float> wts(sz(m, sh_ng.top_k), 0.5f);
+                    DeviceArray<uint16_t> d_x(to_bf16(x));
+                    DeviceArray<int32_t> d_idx(idx);
+                    DeviceArray<float> d_wts(wts);
+                    DeviceArray<uint16_t> d_act_rm(sz(m, sh_ng.top_k, sh_ng.inter));
+                    DeviceArray<uint16_t> d_act_s8(sz(m, sh_ng.top_k, sh_ng.inter));
+                    DeviceArray<float> d_out_rm(sz(m, sh_ng.hidden));
+                    DeviceArray<float> d_out_s8(sz(m, sh_ng.hidden));
+                    MoeWs ws(pol, std::max(m, 8), 0, sh_ng);
+                    auto ws_v = ws.view();
+
+                    moe::up(d_x.get(), m, d_idx.get(), ex_rm, d_act_rm.get(), pol, ctx.stream.get(),
+                            sh_ng, nullptr, &ws_v);
+                    moe::down(d_act_rm.get(), m, d_idx.get(), d_wts.get(), ex_rm, nullptr, nullptr,
+                              d_out_rm.get(), nullptr, ws_v, pol, ctx.stream.get(), sh_ng);
+                    if (m == 1) {
+                        moe::up(d_x.get(), m, d_idx.get(), ex_s8, d_act_s8.get(), pol,
+                                ctx.stream.get(), sh_ng, nullptr, &ws_v);
+                        moe::down(d_act_s8.get(), m, d_idx.get(), d_wts.get(), ex_s8, nullptr,
+                                  nullptr, d_out_s8.get(), nullptr, ws_v, pol, ctx.stream.get(),
+                                  sh_ng);
+                    } else {
+                        moe::up_down_s8tc(d_x.get(), m, d_idx.get(), d_wts.get(), ex_s8, nullptr,
+                                          nullptr, d_out_s8.get(), nullptr, nullptr, ws_v, pol,
+                                          ctx.stream.get(), sh_ng);
+                    }
+                    ctx.sync();
+                    const auto ref_f = d_out_rm.download();
+                    std::vector<double> ref_d(ref_f.begin(), ref_f.end());
+                    const double err = rel_l2(d_out_s8.download(), ref_d);
+                    SEPPIA_TEST_CHECK(err < 4e-2);
+                    std::printf("PASS moe_s8tc_nongated (m=%d): rel_l2=%.2e\n", m, err);
+                }
+
+                moe::Shape sh_wave = sh_ng;
+                sh_wave.top_k = 8;
+                const int m_wave = 10;
+                const auto x_w = randn_bf16(arb_rng, sz(m_wave, sh_wave.hidden), 0.35);
+                std::vector<int32_t> idx_w(sz(m_wave, sh_wave.top_k));
+                for (int i = 0; i < m_wave * sh_wave.top_k; ++i) idx_w[sz(i)] = i % k_e_alloc;
+                std::vector<float> wts_w(sz(m_wave, sh_wave.top_k), 0.125f);
+                DeviceArray<uint16_t> d_xw(to_bf16(x_w));
+                DeviceArray<int32_t> d_idxw(idx_w);
+                DeviceArray<float> d_wtsw(wts_w);
+                DeviceArray<uint16_t> d_act_w(sz(m_wave, sh_wave.top_k, sh_wave.inter));
+                DeviceArray<float> d_out_w_s8(sz(m_wave, sh_wave.hidden));
+                DeviceArray<float> d_out_w_rm(sz(m_wave, sh_wave.hidden));
+                MoeWs ws_w(pol, m_wave, 0, sh_wave);
+                auto ws_wv = ws_w.view();
+                SEPPIA_TEST_EQ(moe::pick_down_path(ex_s8, m_wave, sh_wave, nullptr, ws_wv),
+                               moe::DownPath::s8tc);
+                moe::up(d_xw.get(), m_wave, d_idxw.get(), ex_s8, d_act_w.get(), pol,
+                        ctx.stream.get(), sh_wave, nullptr, &ws_wv);
+                moe::down(d_act_w.get(), m_wave, d_idxw.get(), d_wtsw.get(), ex_s8, nullptr,
+                          nullptr, d_out_w_s8.get(), nullptr, ws_wv, pol, ctx.stream.get(),
+                          sh_wave);
+                moe::down(d_act_w.get(), m_wave, d_idxw.get(), d_wtsw.get(), ex_rm, nullptr,
+                          nullptr, d_out_w_rm.get(), nullptr, ws_wv, pol, ctx.stream.get(),
+                          sh_wave);
+                ctx.sync();
+                const auto ref_w = d_out_w_rm.download();
+                std::vector<double> ref_wd(ref_w.begin(), ref_w.end());
+                SEPPIA_TEST_CHECK(rel_l2(d_out_w_s8.download(), ref_wd) < 4e-2);
+                std::printf("PASS moe_down_s8tc_64slot_wave (m=%d top_k=%d)\n", m_wave,
+                            sh_wave.top_k);
+
+                const ExpertMatrix w13_nv =
+                    make_expert_matrix(arb_rng, sh_ng.inter, sh_ng.hidden, F::nvfp4, 0.04);
+                const ExpertMatrix w2_nv =
+                    make_expert_matrix(arb_rng, sh_ng.hidden, sh_ng.inter, F::nvfp4, 0.04);
+                weights::Expert ex_nv = make_expert_desc(w13_nv, w2_nv, G::nongated);
+                DeviceArray<uint16_t> d_w13_nv_bf(to_bf16(w13_nv.decoded));
+                DeviceArray<uint16_t> d_w2_nv_bf(to_bf16(w2_nv.decoded));
+                weights::Expert ex_nv_bf{};
+                ex_nv_bf.w13 = d_w13_nv_bf.get();
+                ex_nv_bf.w2 = d_w2_nv_bf.get();
+                ex_nv_bf.w13_format = F::bf16;
+                ex_nv_bf.w2_format = F::bf16;
+                ex_nv_bf.gate_up = G::nongated;
+                SEPPIA_TEST_CHECK(moe::supports_nvfp4_bf16tc_decode(ex_nv, 1, sh_ng));
+                SEPPIA_TEST_CHECK(moe::supports_nvfp4_bf16tc_decode(ex_nv, 4, sh_ng));
+                for (int m : {1, 4}) {
+                    const auto x = randn_bf16(arb_rng, sz(m, sh_ng.hidden), 0.35);
+                    const auto idx = make_routing(arb_rng, m, sh_ng.top_k, k_e_alloc);
+                    std::vector<float> wts(sz(m, sh_ng.top_k), 0.5f);
+                    DeviceArray<uint16_t> d_x(to_bf16(x));
+                    DeviceArray<int32_t> d_idx(idx);
+                    DeviceArray<float> d_wts(wts);
+                    DeviceArray<uint16_t> d_act_nv(sz(m, sh_ng.top_k, sh_ng.inter));
+                    DeviceArray<uint16_t> d_act_bf(sz(m, sh_ng.top_k, sh_ng.inter));
+                    DeviceArray<float> d_out_nv(sz(m, sh_ng.hidden));
+                    DeviceArray<float> d_out_bf(sz(m, sh_ng.hidden));
+                    MoeWs ws(pol, m, 0, sh_ng);
+                    auto ws_v = ws.view();
+                    moe::up(d_x.get(), m, d_idx.get(), ex_nv, d_act_nv.get(), pol, ctx.stream.get(),
+                            sh_ng, nullptr, &ws_v);
+                    moe::down(d_act_nv.get(), m, d_idx.get(), d_wts.get(), ex_nv, nullptr, nullptr,
+                              d_out_nv.get(), nullptr, ws_v, pol, ctx.stream.get(), sh_ng);
+                    moe::up(d_x.get(), m, d_idx.get(), ex_nv_bf, d_act_bf.get(), pol,
+                            ctx.stream.get(), sh_ng, nullptr, &ws_v);
+                    moe::down(d_act_bf.get(), m, d_idx.get(), d_wts.get(), ex_nv_bf, nullptr,
+                              nullptr, d_out_bf.get(), nullptr, ws_v, pol, ctx.stream.get(), sh_ng);
+                    ctx.sync();
+                    const auto ref_f = d_out_bf.download();
+                    std::vector<double> ref_d(ref_f.begin(), ref_f.end());
+                    const double err = rel_l2(d_out_nv.download(), ref_d);
+                    SEPPIA_TEST_CHECK(err < 4e-2);
+                    std::printf("PASS moe_nvfp4_nongated (m=%d): rel_l2=%.2e\n", m, err);
+                }
+            }
         }
         }
         SEPPIA_TEST_CHECK(ok);

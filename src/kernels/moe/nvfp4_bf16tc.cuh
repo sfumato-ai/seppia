@@ -509,13 +509,15 @@ namespace SEPPIA_NVFP4_BF16TC_NS {
 inline constexpr int k_up_warps_bf16tc = 4;
 inline constexpr int k_down_groups_bf16tc = 4;
 
-template <bool k_split, bool k_softcap, l2::Evict E>
+template <bool k_split, bool k_softcap, l2::Evict E, bool k_nongated = false>
 __global__ void __launch_bounds__(k_up_warps_bf16tc * 32, 8)
 moe_up_nvfp4_bf16tc_decode_kernel(const uint16_t* __restrict__ x, const int32_t* __restrict__ idx,
                                   const uint8_t* __restrict__ w, const uint8_t* __restrict__ ws,
                                   const float* __restrict__ wfactor, int m, int hidden, int inter,
                                   int top_k, uint16_t* __restrict__ out,
-                                  const float2* __restrict__ delta_gu, float swiglu_limit) {
+                                  const float2* __restrict__ delta_gu, float swiglu_limit,
+                                  float act_clamp = 0.0f) {
+    static_assert(!(k_nongated && (k_split || k_softcap)));
     __shared__ float red[k_up_warps_bf16tc][32][4];
     __shared__ uint64_t s_mask;
     __shared__ int s_expert;
@@ -545,11 +547,12 @@ moe_up_nvfp4_bf16tc_decode_kernel(const uint16_t* __restrict__ x, const int32_t*
     const std::size_t row_cb = static_cast<std::size_t>(hidden >> 1);
     const std::size_t row_sb = static_cast<std::size_t>(hidden >> 4);
     const std::size_t exp_base =
-        static_cast<std::size_t>(e) * (2 * static_cast<std::size_t>(inter));
+        static_cast<std::size_t>(e) *
+        (k_nongated ? static_cast<std::size_t>(inter) : (2u * static_cast<std::size_t>(inter)));
     const int r0_local = k_split ? (tile * 8 + g) : (tile * 16 + g);
     const int r1_local = k_split ? (inter + r0_local) : (r0_local + 8);
-    const bool v0 = k_split ? (r0_local < inter) : (r0_local < 2 * inter);
-    const bool v1 = k_split ? v0 : (r1_local < 2 * inter);
+    const bool v0 = k_nongated ? (r0_local < inter) : (k_split ? (r0_local < inter) : (r0_local < 2 * inter));
+    const bool v1 = k_nongated ? (r1_local < inter) : (k_split ? v0 : (r1_local < 2 * inter));
     const uint8_t* w0 = w + (exp_base + static_cast<std::size_t>(r0_local)) * row_cb;
     const uint8_t* s0 = ws + (exp_base + static_cast<std::size_t>(r0_local)) * row_sb;
     const uint8_t* w1 = w + (exp_base + static_cast<std::size_t>(r1_local)) * row_cb;
@@ -599,7 +602,28 @@ moe_up_nvfp4_bf16tc_decode_kernel(const uint16_t* __restrict__ x, const int32_t*
 
     const int n0 = 2 * t;
     const int n1 = 2 * t + 1;
-    if constexpr (!k_split) {
+    if constexpr (k_nongated) {
+        (void)delta_gu;
+        (void)swiglu_limit;
+        const int p0 = tile * 16 + g;
+        const int p1 = p0 + 8;
+        auto emit_ng_tok = [&](int n, float v0_f, float v1_f) {
+            uint32_t km =
+                n < m ? static_cast<uint32_t>((smask >> (n * top_k)) & tok_bits) : 0u;
+            if (km == 0u) return;
+            const uint16_t a0 = f32_to_bf16_bits(squared_relu_tanh_act(v0_f, act_clamp));
+            const uint16_t a1 = f32_to_bf16_bits(squared_relu_tanh_act(v1_f, act_clamp));
+            while (km != 0u) {
+                const int k = __ffs(km) - 1;
+                km &= km - 1u;
+                const std::size_t base = (static_cast<std::size_t>(n) * top_k + k) * inter;
+                if (p0 < inter) out[base + p0] = a0;
+                if (p1 < inter) out[base + p1] = a1;
+            }
+        };
+        emit_ng_tok(n0, s[0], s[2]);
+        emit_ng_tok(n1, s[1], s[3]);
+    } else if constexpr (!k_split) {
         const float u0 = __shfl_xor_sync(0xFFFFFFFFu, s[0], 4);
         const float u1 = __shfl_xor_sync(0xFFFFFFFFu, s[1], 4);
         const float u2 = __shfl_xor_sync(0xFFFFFFFFu, s[2], 4);
@@ -877,7 +901,7 @@ moe_down_nvfp4_bf16tc_combine_kernel(const uint16_t* __restrict__ act,
     }
 }
 
-template <bool k_split, bool k_softcap, bool k_smem_wl, l2::Evict E>
+template <bool k_split, bool k_softcap, bool k_smem_wl, l2::Evict E, bool k_nongated = false>
 __global__ void __launch_bounds__(128, 4)
 moe_up_nvfp4_bf16tc_persistent_kernel(const uint16_t* __restrict__ x,
                                       const int32_t* __restrict__ idx,
@@ -886,7 +910,9 @@ moe_up_nvfp4_bf16tc_persistent_kernel(const uint16_t* __restrict__ x,
                                       const uint8_t* __restrict__ ws,
                                       const float* __restrict__ wfactor, int m, int hidden,
                                       int inter, int top_k, uint16_t* __restrict__ out,
-                                      const float2* __restrict__ delta_gu, float swiglu_limit) {
+                                      const float2* __restrict__ delta_gu, float swiglu_limit,
+                                      float act_clamp = 0.0f) {
+    static_assert(!(k_nongated && (k_split || k_softcap)));
     union SmemBuf {
         uint4 x[4][34];
         float gu[32][8];
@@ -902,7 +928,7 @@ moe_up_nvfp4_bf16tc_persistent_kernel(const uint16_t* __restrict__ x,
     const int g = lane >> 2;
     const int t = lane & 3;
     const int grid_x = static_cast<int>(gridDim.x);
-    const int n_col_tiles = (inter + 31) >> 5;
+    const int n_col_tiles = k_nongated ? ((inter + 63) >> 6) : ((inter + 31) >> 5);
     const int n_k_chunks = hidden >> 5;
     const std::size_t row_cb = static_cast<std::size_t>(hidden >> 1);
     const std::size_t row_sb = static_cast<std::size_t>(hidden >> 4);
@@ -947,7 +973,12 @@ moe_up_nvfp4_bf16tc_persistent_kernel(const uint16_t* __restrict__ x,
         int local_r1 = 0;
         bool valid0 = false;
         bool valid1 = false;
-        if constexpr (k_split) {
+        if constexpr (k_nongated) {
+            local_r0 = col_tile * 64 + wid * 16 + g;
+            local_r1 = local_r0 + 8;
+            valid0 = local_r0 < inter;
+            valid1 = local_r1 < inter;
+        } else if constexpr (k_split) {
             const int is_up = wid >> 1;
             const int local_ch0 = col_tile * 32 + (wid & 1) * 16 + g;
             const int local_ch1 = local_ch0 + 8;
@@ -962,7 +993,8 @@ moe_up_nvfp4_bf16tc_persistent_kernel(const uint16_t* __restrict__ x,
             valid1 = local_r1 < 2 * inter;
         }
         const std::size_t exp_base =
-            static_cast<std::size_t>(e) * (2 * static_cast<std::size_t>(inter));
+            static_cast<std::size_t>(e) *
+            (k_nongated ? static_cast<std::size_t>(inter) : (2u * static_cast<std::size_t>(inter)));
         const uint8_t* w0 = w + (exp_base + static_cast<std::size_t>(local_r0)) * row_cb;
         const uint8_t* s0 = ws + (exp_base + static_cast<std::size_t>(local_r0)) * row_sb;
         const uint8_t* w1 = w + (exp_base + static_cast<std::size_t>(local_r1)) * row_cb;
@@ -988,7 +1020,32 @@ moe_up_nvfp4_bf16tc_persistent_kernel(const uint16_t* __restrict__ x,
         const float wfac = ld_ro_weight_f32(wfactor + e);
         const int t0 = 2 * t;
         const int t1 = t0 + 1;
-        if constexpr (!k_split) {
+        if constexpr (k_nongated) {
+            (void)delta_gu;
+            (void)swiglu_limit;
+            if (t0 < m_chunk) {
+                const std::size_t sb = static_cast<std::size_t>(s_slot[t0]) * inter;
+                if (valid0) {
+                    out[sb + local_r0] =
+                        f32_to_bf16_bits(squared_relu_tanh_act(acc[0] * wfac, act_clamp));
+                }
+                if (valid1) {
+                    out[sb + local_r1] =
+                        f32_to_bf16_bits(squared_relu_tanh_act(acc[2] * wfac, act_clamp));
+                }
+            }
+            if (t1 < m_chunk) {
+                const std::size_t sb = static_cast<std::size_t>(s_slot[t1]) * inter;
+                if (valid0) {
+                    out[sb + local_r0] =
+                        f32_to_bf16_bits(squared_relu_tanh_act(acc[1] * wfac, act_clamp));
+                }
+                if (valid1) {
+                    out[sb + local_r1] =
+                        f32_to_bf16_bits(squared_relu_tanh_act(acc[3] * wfac, act_clamp));
+                }
+            }
+        } else if constexpr (!k_split) {
             const float a0 = acc[0] * wfac;
             const float a1 = acc[1] * wfac;
             const float a2 = acc[2] * wfac;
@@ -1212,7 +1269,21 @@ inline void launch_up_nvfp4_bf16tc_impl(const uint16_t* x, int m, const int32_t*
     const auto* ws = static_cast<const uint8_t*>(expert.w13_scale);
     const float* wf = expert.w13_factor;
     const bool split = expert.gate_up == GateUpLayout::split;
+    const bool nongated = expert.gate_up == GateUpLayout::nongated;
     if ((m == 1 || (m <= k_max_decode_m && policy.block_scaled_mma)) && shape.top_k <= 8) {
+        if (nongated) {
+            const dim3 grid(static_cast<unsigned>((shape.inter + 15) >> 4),
+                            static_cast<unsigned>(m * shape.top_k));
+            dispatch_evict(policy.l2_evict_first, [&](auto evict_c) {
+                constexpr l2::Evict k_ev = std::decay_t<decltype(evict_c)>::value;
+                CUDA_CHECK(pdl_launch(
+                    moe_up_nvfp4_bf16tc_decode_kernel<false, false, k_ev, true>, grid,
+                    dim3(k_up_warps_bf16tc * 32), 0, stream, policy.pdl, x, idx, w, ws, wf, m,
+                    shape.hidden, shape.inter, shape.top_k, out, delta_gu, shape.swiglu_limit,
+                    shape.act_clamp));
+            });
+            return;
+        }
         const dim3 grid(static_cast<unsigned>((shape.inter + 7) >> 3),
                         static_cast<unsigned>(m * shape.top_k));
         for_bools(
@@ -1222,19 +1293,35 @@ inline void launch_up_nvfp4_bf16tc_impl(const uint16_t* x, int m, const int32_t*
                 constexpr l2::Evict k_ev =
                     std::decay_t<decltype(evict_c)>::value ? l2::Evict::first : l2::Evict::none;
                 CUDA_CHECK(pdl_launch(
-                    moe_up_nvfp4_bf16tc_decode_kernel<k_sp, k_sc, k_ev>, grid,
+                    moe_up_nvfp4_bf16tc_decode_kernel<k_sp, k_sc, k_ev, false>, grid,
                     dim3(k_up_warps_bf16tc * 32), 0, stream, policy.pdl, x, idx, w, ws, wf, m,
-                    shape.hidden, shape.inter, shape.top_k, out, delta_gu, shape.swiglu_limit));
+                    shape.hidden, shape.inter, shape.top_k, out, delta_gu, shape.swiglu_limit,
+                    shape.act_clamp));
             },
             split, shape.softcap_act, policy.l2_evict_first);
         return;
     }
 
     const int sms = policy.sms > 0 ? policy.sms : 82;
-    const int n_col_tiles = (shape.inter + 31) >> 5;
+    const int n_col_tiles = nongated ? ((shape.inter + 63) >> 6) : ((shape.inter + 31) >> 5);
     const int max_chunks = m * shape.top_k;
     const int grid_x = std::max(1, std::min(max_chunks * n_col_tiles, sms * 8));
     const bool smem_wl = (wl == nullptr);
+    if (nongated) {
+        for_bools(
+            [&](auto smem_c, auto evict_c) {
+                constexpr bool k_sm = std::decay_t<decltype(smem_c)>::value;
+                constexpr l2::Evict k_ev =
+                    std::decay_t<decltype(evict_c)>::value ? l2::Evict::first : l2::Evict::none;
+                CUDA_CHECK(pdl_launch(
+                    moe_up_nvfp4_bf16tc_persistent_kernel<false, false, k_sm, k_ev, true>,
+                    dim3(grid_x), dim3(128), 0, stream, policy.pdl, x, idx, wl, w, ws, wf, m,
+                    shape.hidden, shape.inter, shape.top_k, out, delta_gu, shape.swiglu_limit,
+                    shape.act_clamp));
+            },
+            smem_wl, policy.l2_evict_first);
+        return;
+    }
     for_bools(
         [&](auto split_c, auto soft_c, auto smem_c, auto evict_c) {
             constexpr bool k_sp = std::decay_t<decltype(split_c)>::value;
@@ -1243,9 +1330,9 @@ inline void launch_up_nvfp4_bf16tc_impl(const uint16_t* x, int m, const int32_t*
             constexpr l2::Evict k_ev =
                 std::decay_t<decltype(evict_c)>::value ? l2::Evict::first : l2::Evict::none;
             CUDA_CHECK(pdl_launch(
-                moe_up_nvfp4_bf16tc_persistent_kernel<k_sp, k_sc, k_sm, k_ev>, dim3(grid_x),
+                moe_up_nvfp4_bf16tc_persistent_kernel<k_sp, k_sc, k_sm, k_ev, false>, dim3(grid_x),
                 dim3(128), 0, stream, policy.pdl, x, idx, wl, w, ws, wf, m, shape.hidden,
-                shape.inter, shape.top_k, out, delta_gu, shape.swiglu_limit));
+                shape.inter, shape.top_k, out, delta_gu, shape.swiglu_limit, shape.act_clamp));
         },
         split, shape.softcap_act, smem_wl, policy.l2_evict_first);
 }

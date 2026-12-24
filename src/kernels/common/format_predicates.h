@@ -46,7 +46,7 @@ constexpr bool supports_s8tc_decode_shape(ExpertFormat w13_fmt, ExpertFormat w2_
                                           GateUpLayout gate_up, int m, int hidden, int inter,
                                           int experts, int top_k, bool is_swiglu = true) noexcept {
     if (m <= 1 || m > 64) return false;
-    if (gate_up == GateUpLayout::nongated || !is_swiglu) return false;
+    if ((gate_up == GateUpLayout::nongated) == is_swiglu) return false;
     if (hidden <= 0 || inter <= 0 || experts <= 0 || top_k <= 0) return false;
     if (m * top_k > 512 || (inter % 32) != 0) return false;
     return supports_moe_s8tc_gate_up(w13_fmt, gate_up, inter, hidden) &&
@@ -103,7 +103,7 @@ constexpr bool is_supported_exl3_moe_bits(int bits) noexcept {
 
 constexpr bool supports_nvfp4_bf16tc_decode_shape(const weights::Expert& expert,
                                                   const MoeShape& shape) noexcept {
-    if (expert.gate_up == GateUpLayout::nongated || shape.act != MoeAct::swiglu) return false;
+    if (!is_supported_moe_act_layout(expert.gate_up, shape.act)) return false;
     if (shape.hidden <= 0 || shape.inter <= 0 || shape.experts <= 0 || shape.top_k <= 0) {
         return false;
     }
