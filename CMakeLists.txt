@@ -200,6 +200,7 @@ seppia_static_library(seppia_core_host
   src/core/os/mapped.cpp
   src/core/os/mem.cpp
   src/core/os/net.cpp
+  src/core/os/nvml.cpp
   src/core/os/proc.cpp
   src/core/os/term.cpp
   src/core/os/tls.cpp
@@ -1080,6 +1081,8 @@ if(SEPPIA_BUILD_TESTS)
   seppia_add_test(cpu core_admission tests/cpu/core/admission.cpp seppia_core_host)
   seppia_add_test(cpu core_dma_batch_alias tests/cpu/core/dma_batch_alias.cpp seppia_core_host)
   set_tests_properties(core_dma_batch_alias PROPERTIES LABELS "cpu;mt")
+  seppia_add_test(cpu core_nvml_fault tests/cpu/core/nvml_fault.cpp seppia_core_host)
+  set_tests_properties(core_nvml_fault PROPERTIES LABELS "cpu;mt")
   seppia_add_test(cpu core_parse_math tests/cpu/core/parse_math.cpp seppia_core_host)
   seppia_add_test(cpu core_convert tests/cpu/core/convert.cpp seppia_core_host)
   seppia_add_test(cpu core_safetensors tests/cpu/core/safetensors.cpp seppia_core_host)

@@ -2,6 +2,7 @@
 
 #include "core/log.h"
 #include "core/os.h"
+#include "core/os/nvml.h"
 #include "core/parse.h"
 
 #include <algorithm>
@@ -9,20 +10,15 @@
 #include <atomic>
 #include <charconv>
 #include <cstdint>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <string>
 #include <string_view>
-#include <type_traits>
 #include <vector>
 
 namespace seppia::serve::telemetry {
 namespace {
-
-constexpr int k_nvml_err_not_supported = 3;
-constexpr unsigned int k_nvml_ecc_corrected = 0;
-constexpr unsigned int k_nvml_ecc_uncorrected = 1;
-constexpr unsigned int k_nvml_volatile_ecc = 0;
 
 std::optional<double> sample_cpu_pct() noexcept {
     static std::mutex mu;
@@ -45,37 +41,18 @@ std::optional<double> sample_cpu_pct() noexcept {
     return last_pct;
 }
 
-struct NvmlUtilization {
-    unsigned int gpu = 0;
-    unsigned int memory = 0;
-};
-
-struct NvmlMemory {
-    unsigned long long total = 0;
-    unsigned long long free = 0;
-    unsigned long long used = 0;
-};
-
-struct NvmlApi {
-    std::array<void*, k_max_gpus> devices{};
+struct TelemetryDevices {
+    std::array<os::NvmlDevice, k_max_gpus> devices{};
     int device_count = 0;
-    int (*by_pci)(const char*, void**) = nullptr;
-    int (*get_util)(void*, NvmlUtilization*) = nullptr;
-    int (*get_power)(void*, unsigned int*) = nullptr;
-    int (*get_power_limit)(void*, unsigned int*) = nullptr;
-    int (*get_temp)(void*, unsigned int, unsigned int*) = nullptr;
-    int (*get_memory)(void*, NvmlMemory*) = nullptr;
-    int (*get_ecc)(void*, unsigned int, unsigned int, unsigned long long*) = nullptr;
-    int (*get_throttle)(void*, unsigned long long*) = nullptr;
     mutable std::array<std::atomic<bool>, k_max_gpus> ecc_unsupported{};
     mutable std::array<std::atomic<bool>, k_max_gpus> throttle_unsupported{};
-    bool ready = false;
+    bool has_source = false;
 };
 
 struct PciBusMap {
     std::mutex mu;
     std::array<std::string, k_max_gpus> ids{};
-    std::array<void*, k_max_gpus> handles{};
+    std::array<os::NvmlDevice, k_max_gpus> handles{};
     std::array<bool, k_max_gpus> resolved{};
     int count = 0;
 };
@@ -95,56 +72,29 @@ void warn_nvml_unavailable() noexcept {
     });
 }
 
-const NvmlApi& nvml_api() noexcept {
-    static const std::unique_ptr<NvmlApi> api = [] {
-        auto ptr = std::make_unique<NvmlApi>();
-        NvmlApi& out = *ptr;
-        void* lib = os::load_nvml_library();
-        if (!lib) {
+const TelemetryDevices& telemetry_devices() noexcept {
+    static const std::unique_ptr<TelemetryDevices> state = [] {
+        auto ptr = std::make_unique<TelemetryDevices>();
+        TelemetryDevices& out = *ptr;
+        const os::NvmlClient& nvml = os::nvml_client();
+        if (!nvml.is_ready() || !nvml.has_device_by_index()) {
             warn_nvml_unavailable();
             return ptr;
-        }
-        auto load = [&](auto& fn, const char* sym) {
-            fn = reinterpret_cast<std::remove_reference_t<decltype(fn)>>(os::library_symbol(lib, sym));
-            return fn != nullptr;
-        };
-        int (*init)() = nullptr;
-        if (!load(init, "nvmlInit_v2") && !load(init, "nvmlInit")) {
-            warn_nvml_unavailable();
-            return ptr;
-        }
-        if (init() != 0) {
-            warn_nvml_unavailable();
-            return ptr;
-        }
-
-        int (*by_index)(unsigned int, void**) = nullptr;
-        int (*by_uuid)(const char*, void**) = nullptr;
-        int (*get_count)(unsigned int*) = nullptr;
-        if (!load(by_index, "nvmlDeviceGetHandleByIndex_v2") &&
-            !load(by_index, "nvmlDeviceGetHandleByIndex")) {
-            warn_nvml_unavailable();
-            return ptr;
-        }
-        (void)load(by_uuid, "nvmlDeviceGetHandleByUUID");
-        if (!load(out.by_pci, "nvmlDeviceGetHandleByPciBusId_v2")) {
-            (void)load(out.by_pci, "nvmlDeviceGetHandleByPciBusId");
-        }
-        if (!load(get_count, "nvmlDeviceGetCount_v2")) {
-            (void)load(get_count, "nvmlDeviceGetCount");
         }
 
         const std::string visible = seppia::env::str("CUDA_VISIBLE_DEVICES");
         const std::vector<VisibleDevice> parsed = parse_visible_devices(visible);
         if (!parsed.empty()) {
             for (const VisibleDevice& dev : parsed) {
-                if (out.device_count >= k_max_gpus) break;
-                void* handle = nullptr;
+                if (out.device_count >= k_max_gpus || !nvml.is_ready()) break;
+                os::NvmlDevice handle = nullptr;
                 bool ok = false;
-                if (dev.is_uuid && by_uuid) {
-                    ok = by_uuid(dev.uuid.c_str(), &handle) == 0 && handle != nullptr;
+                if (dev.is_uuid && nvml.has_device_by_uuid()) {
+                    ok = nvml.device_by_uuid(dev.uuid.c_str(), &handle) == os::k_nvml_success &&
+                         handle != nullptr;
                 } else if (!dev.is_uuid) {
-                    ok = by_index(dev.index, &handle) == 0 && handle != nullptr;
+                    ok = nvml.device_by_index(dev.index, &handle) == os::k_nvml_success &&
+                         handle != nullptr;
                 }
                 if (ok) {
                     out.devices[static_cast<std::size_t>(out.device_count++)] = handle;
@@ -152,39 +102,28 @@ const NvmlApi& nvml_api() noexcept {
             }
         } else if (visible.empty()) {
             unsigned int count = 0;
-            if (get_count && get_count(&count) == 0) {
+            if (nvml.has_device_count() && nvml.device_count(&count) == os::k_nvml_success) {
                 const unsigned int capped =
                     std::min<unsigned int>(count, static_cast<unsigned int>(k_max_gpus));
-                for (unsigned int i = 0; i < capped; ++i) {
-                    void* handle = nullptr;
-                    if (by_index(i, &handle) == 0 && handle != nullptr) {
+                for (unsigned int i = 0; i < capped && nvml.is_ready(); ++i) {
+                    os::NvmlDevice handle = nullptr;
+                    if (nvml.device_by_index(i, &handle) == os::k_nvml_success && handle != nullptr) {
                         out.devices[static_cast<std::size_t>(out.device_count++)] = handle;
                     }
                 }
-            } else {
-                void* handle = nullptr;
-                if (by_index(0, &handle) == 0 && handle != nullptr) {
+            } else if (nvml.is_ready()) {
+                os::NvmlDevice handle = nullptr;
+                if (nvml.device_by_index(0, &handle) == os::k_nvml_success && handle != nullptr) {
                     out.devices[0] = handle;
                     out.device_count = 1;
                 }
             }
         }
 
-        if (out.device_count == 0 && out.by_pci == nullptr) return ptr;
-
-        (void)load(out.get_util, "nvmlDeviceGetUtilizationRates");
-        (void)load(out.get_power, "nvmlDeviceGetPowerUsage");
-        if (!load(out.get_power_limit, "nvmlDeviceGetEnforcedPowerLimit")) {
-            (void)load(out.get_power_limit, "nvmlDeviceGetPowerManagementLimit");
-        }
-        (void)load(out.get_temp, "nvmlDeviceGetTemperature");
-        (void)load(out.get_memory, "nvmlDeviceGetMemoryInfo");
-        (void)load(out.get_ecc, "nvmlDeviceGetTotalEccErrors");
-        (void)load(out.get_throttle, "nvmlDeviceGetCurrentClocksThrottleReasons");
-        out.ready = true;
+        out.has_source = (out.device_count > 0 || nvml.has_device_by_pci());
         return ptr;
     }();
-    return *api;
+    return *state;
 }
 
 SystemMetrics sample_system() {
@@ -201,26 +140,25 @@ SystemMetrics sample_system() {
     return out;
 }
 
-void* resolve_nvml_device(const NvmlApi& nvml, int device_index) noexcept {
-    if (device_index < 0 || device_index >= k_max_gpus) return nullptr;
+os::NvmlDevice resolve_nvml_device(const os::NvmlClient& nvml, const TelemetryDevices& devs,
+                                   int device_index) noexcept {
+    if (device_index < 0 || device_index >= k_max_gpus || !nvml.is_ready()) return nullptr;
     const auto idx = static_cast<std::size_t>(device_index);
-    if (nvml.by_pci != nullptr) {
+    if (nvml.has_device_by_pci()) {
         auto& map = pci_bus_map();
         std::lock_guard<std::mutex> lk(map.mu);
         if (device_index < map.count && !map.ids[idx].empty()) {
             if (!map.resolved[idx]) {
-                void* handle = nullptr;
-                if (nvml.by_pci(map.ids[idx].c_str(), &handle) == 0 && handle != nullptr) {
-                    map.handles[idx] = handle;
-                } else {
-                    map.handles[idx] = nullptr;
-                }
+                os::NvmlDevice handle = nullptr;
+                const os::NvmlReturn rc = nvml.device_by_pci(map.ids[idx].c_str(), &handle);
+                if (!nvml.is_ready()) return nullptr;
+                map.handles[idx] = (rc == os::k_nvml_success) ? handle : nullptr;
                 map.resolved[idx] = true;
             }
             if (map.handles[idx] != nullptr) return map.handles[idx];
         }
     }
-    return device_index < nvml.device_count ? nvml.devices[idx] : nullptr;
+    return device_index < devs.device_count ? devs.devices[idx] : nullptr;
 }
 
 }  // namespace
@@ -284,57 +222,80 @@ std::vector<VisibleDevice> parse_visible_devices(std::string_view env_value) {
 GpuMetrics sample_gpu(int device_index) noexcept {
     GpuMetrics out{};
     if (device_index < 0 || device_index >= k_max_gpus) return out;
-    const NvmlApi& nvml = nvml_api();
-    if (!nvml.ready) return out;
+    const os::NvmlClient& nvml = os::nvml_client();
+    const TelemetryDevices& devs = telemetry_devices();
+    if (!nvml.is_ready() || !devs.has_source) return out;
     const auto idx = static_cast<std::size_t>(device_index);
-    void* dev = resolve_nvml_device(nvml, device_index);
-    if (!dev) return out;
+    os::NvmlDevice dev = resolve_nvml_device(nvml, devs, device_index);
+    if (!dev || !nvml.is_ready()) return out;
 
-    if (nvml.get_util) {
-        NvmlUtilization u{};
-        if (nvml.get_util(dev, &u) == 0) {
+    if (nvml.has_utilization_rates()) {
+        os::NvmlUtilization u{};
+        if (nvml.utilization_rates(dev, &u) == os::k_nvml_success) {
             out.util_pct = static_cast<int>(std::min(u.gpu, 100U));
             out.mem_util_pct = static_cast<int>(std::min(u.memory, 100U));
+        } else if (!nvml.is_ready()) {
+            return {};
         }
     }
-    if (nvml.get_power) {
+    if (nvml.has_power_usage()) {
         unsigned int mw = 0;
-        if (nvml.get_power(dev, &mw) == 0) out.power_w = static_cast<double>(mw) / 1000.0;
+        if (nvml.power_usage(dev, &mw) == os::k_nvml_success) {
+            out.power_w = static_cast<double>(mw) / 1000.0;
+        } else if (!nvml.is_ready()) {
+            return {};
+        }
     }
-    if (nvml.get_power_limit) {
+    if (nvml.has_power_limit()) {
         unsigned int mw = 0;
-        if (nvml.get_power_limit(dev, &mw) == 0) out.power_limit_w = static_cast<double>(mw) / 1000.0;
+        if (nvml.power_limit(dev, &mw) == os::k_nvml_success) {
+            out.power_limit_w = static_cast<double>(mw) / 1000.0;
+        } else if (!nvml.is_ready()) {
+            return {};
+        }
     }
-    if (nvml.get_temp) {
+    if (nvml.has_temperature()) {
         unsigned int temp = 0;
-        if (nvml.get_temp(dev, 0, &temp) == 0) out.temp_c = static_cast<int>(temp);
+        if (nvml.temperature(dev, os::k_nvml_temperature_gpu, &temp) == os::k_nvml_success) {
+            out.temp_c = static_cast<int>(temp);
+        } else if (!nvml.is_ready()) {
+            return {};
+        }
     }
-    if (nvml.get_memory) {
-        NvmlMemory mem{};
-        if (nvml.get_memory(dev, &mem) == 0) {
+    if (nvml.has_memory_info()) {
+        os::NvmlMemory mem{};
+        if (nvml.memory_info(dev, &mem) == os::k_nvml_success) {
             out.vram_used_bytes = static_cast<uint64_t>(mem.used);
             out.vram_total_bytes = static_cast<uint64_t>(mem.total);
+        } else if (!nvml.is_ready()) {
+            return {};
         }
     }
-    if (nvml.get_ecc && !nvml.ecc_unsupported[idx].load(std::memory_order_acquire)) {
+    if (nvml.has_total_ecc_errors() && !devs.ecc_unsupported[idx].load(std::memory_order_acquire)) {
         unsigned long long corr = 0;
         unsigned long long uncorr = 0;
-        const int rc_c = nvml.get_ecc(dev, k_nvml_ecc_corrected, k_nvml_volatile_ecc, &corr);
-        const int rc_u = nvml.get_ecc(dev, k_nvml_ecc_uncorrected, k_nvml_volatile_ecc, &uncorr);
-        if (rc_c == k_nvml_err_not_supported && rc_u == k_nvml_err_not_supported) {
-            nvml.ecc_unsupported[idx].store(true, std::memory_order_release);
+        const os::NvmlReturn rc_c =
+            nvml.total_ecc_errors(dev, os::k_nvml_ecc_corrected, os::k_nvml_volatile_ecc, &corr);
+        if (!nvml.is_ready()) return {};
+        const os::NvmlReturn rc_u = nvml.total_ecc_errors(
+            dev, os::k_nvml_ecc_uncorrected, os::k_nvml_volatile_ecc, &uncorr);
+        if (!nvml.is_ready()) return {};
+        if (rc_c == os::k_nvml_err_not_supported && rc_u == os::k_nvml_err_not_supported) {
+            devs.ecc_unsupported[idx].store(true, std::memory_order_release);
         } else {
-            if (rc_c == 0) out.ecc_corrected = static_cast<uint64_t>(corr);
-            if (rc_u == 0) out.ecc_uncorrected = static_cast<uint64_t>(uncorr);
+            if (rc_c == os::k_nvml_success) out.ecc_corrected = static_cast<uint64_t>(corr);
+            if (rc_u == os::k_nvml_success) out.ecc_uncorrected = static_cast<uint64_t>(uncorr);
         }
     }
-    if (nvml.get_throttle && !nvml.throttle_unsupported[idx].load(std::memory_order_acquire)) {
+    if (nvml.has_clocks_throttle_reasons() &&
+        !devs.throttle_unsupported[idx].load(std::memory_order_acquire)) {
         unsigned long long mask = 0;
-        const int rc = nvml.get_throttle(dev, &mask);
-        if (rc == 0) {
+        const os::NvmlReturn rc = nvml.clocks_throttle_reasons(dev, &mask);
+        if (!nvml.is_ready()) return {};
+        if (rc == os::k_nvml_success) {
             decode_throttle_mask(static_cast<uint64_t>(mask), out);
-        } else if (rc == k_nvml_err_not_supported) {
-            nvml.throttle_unsupported[idx].store(true, std::memory_order_release);
+        } else if (rc == os::k_nvml_err_not_supported) {
+            devs.throttle_unsupported[idx].store(true, std::memory_order_release);
         }
     }
     return out;
