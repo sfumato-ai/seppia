@@ -1076,32 +1076,35 @@ bool test_seal_dense_strip_unpack_over_16k(GpuContext& ctx, Rng& rng, bool fast)
     VramScope vram;
     bool ok = true;
     {
-        constexpr int k_phys_pages = 256;
-        constexpr int k_phys_tokens = k_phys_pages * attn::k_kv_page_tokens;
+        const int phys_pages = fast ? 32 : 256;
+        const int phys_tokens = phys_pages * attn::k_kv_page_tokens;
         const int kv_len = fast ? 20480 : 32768;
-        const int q_tokens = fast ? 128 : 256;
+        const int q_tokens = fast ? 32 : 256;
         const int pos0 = kv_len - q_tokens;
         const int max_pages = kv_len / attn::k_kv_page_tokens;
 
         std::vector<int32_t> h_bt(static_cast<std::size_t>(max_pages));
-        for (int p = 0; p < max_pages; ++p) h_bt[static_cast<std::size_t>(p)] = p % k_phys_pages;
+        for (int p = 0; p < max_pages; ++p) h_bt[static_cast<std::size_t>(p)] = p % phys_pages;
         DeviceArray<int32_t> d_bt(h_bt);
 
         for (const attn::GqaShape shape : {attn::GqaShape{16, 2, 256}, attn::GqaShape{16, 4, 128}}) {
             const std::vector<float> kh = randn_bf16(
-                rng, static_cast<std::size_t>(k_phys_tokens) * shape.kv_heads * shape.head_dim, 0.4);
+                rng, static_cast<std::size_t>(phys_tokens) * shape.kv_heads * shape.head_dim, 0.4);
             const std::vector<float> vh = randn_bf16(
-                rng, static_cast<std::size_t>(k_phys_tokens) * shape.kv_heads * shape.head_dim, 0.4);
+                rng, static_cast<std::size_t>(phys_tokens) * shape.kv_heads * shape.head_dim, 0.4);
             const std::vector<float> qh = randn_bf16(
                 rng, static_cast<std::size_t>(q_tokens) * shape.q_heads * shape.head_dim, 0.4);
             DeviceArray<uint16_t> d_k_in(to_bf16(kh));
             DeviceArray<uint16_t> d_v_in(to_bf16(vh));
             DeviceArray<uint16_t> d_q(to_bf16(qh));
 
-            for (kv::Format fmt : {kv::Format::seal42, kv::Format::seal2}) {
-                DeviceArray<uint8_t> dk(attn::gqa_k_bytes(fmt, k_phys_tokens, shape.kv_heads, shape.head_dim));
-                DeviceArray<uint8_t> dv(attn::gqa_v_bytes(fmt, k_phys_tokens, shape.kv_heads, shape.head_dim));
-                DeviceArray<uint8_t> da(attn::gqa_aux_bytes(fmt, k_phys_tokens, shape.kv_heads, shape.head_dim));
+            const std::vector<kv::Format> strip_fmts =
+                fast ? std::vector<kv::Format>{kv::Format::seal42}
+                     : std::vector<kv::Format>{kv::Format::seal42, kv::Format::seal2};
+            for (kv::Format fmt : strip_fmts) {
+                DeviceArray<uint8_t> dk(attn::gqa_k_bytes(fmt, phys_tokens, shape.kv_heads, shape.head_dim));
+                DeviceArray<uint8_t> dv(attn::gqa_v_bytes(fmt, phys_tokens, shape.kv_heads, shape.head_dim));
+                DeviceArray<uint8_t> da(attn::gqa_aux_bytes(fmt, phys_tokens, shape.kv_heads, shape.head_dim));
                 DeviceArray<uint16_t> dks(attn::gqa_seal_sink_bytes(shape.kv_heads, shape.head_dim) / 2);
                 DeviceArray<uint16_t> dvs(attn::gqa_seal_sink_bytes(shape.kv_heads, shape.head_dim) / 2);
                 DeviceArray<uint16_t> dkw(attn::gqa_seal_win_bytes(shape.kv_heads, shape.head_dim) / 2);
@@ -1111,7 +1114,7 @@ bool test_seal_dense_strip_unpack_over_16k(GpuContext& ctx, Rng& rng, bool fast)
                 pk.format = fmt;
                 pk.k = d_k_in.get();
                 pk.v = d_v_in.get();
-                pk.tokens = k_phys_tokens;
+                pk.tokens = phys_tokens;
                 pk.pos0 = 0;
                 pk.k_cache = dk.get();
                 pk.v_cache = dv.get();
@@ -1190,6 +1193,616 @@ bool test_seal_dense_strip_unpack_over_16k(GpuContext& ctx, Rng& rng, bool fast)
     return ok;
 }
 
+bool test_seal_heavy_tailed_outliers_and_multichunk(GpuContext& ctx, Rng& rng, bool fast) {
+    VramScope vram;
+    bool ok = true;
+    {
+        const attn::GqaShape shape{16, 2, 256};
+        const int kv_len = fast ? 512 : 8192;
+        const int q_tail = fast ? 32 : 64;
+        const float scale = 1.0f / std::sqrt(static_cast<float>(shape.head_dim));
+        const std::array<int, 4> needles =
+            fast ? std::array<int, 4>{37, 179, 341, 511} : std::array<int, 4>{37, 1029, 3911, 4095};
+        const std::array<int, 4> needle_channels = {19, 83, 147, 211};
+
+        auto sample_student_t3 = [&]() -> float {
+            const double z = rng.normal();
+            const double g0 = rng.normal();
+            const double g1 = rng.normal();
+            const double g2 = rng.normal();
+            const double chi2 = std::max(0.05, g0 * g0 + g1 * g1 + g2 * g2);
+            const double t = z / std::sqrt(chi2 / 3.0);
+            return static_cast<float>(std::clamp(t * 0.25, -8.0, 8.0));
+        };
+
+        std::vector<float> h_k(static_cast<std::size_t>(kv_len) * shape.kv_heads * shape.head_dim);
+        std::vector<float> h_v(static_cast<std::size_t>(kv_len) * shape.kv_heads * shape.head_dim);
+        for (int t = 0; t < kv_len; ++t) {
+            const float sink_boost = (t < 4) ? 50.0f : 1.0f;
+            for (int g = 0; g < shape.kv_heads; ++g) {
+                for (int d = 0; d < shape.head_dim; ++d) {
+                    const float ch_boost = (d == 5 || d == 71 || d == 139 || d == 203) ? 6.0f : 1.0f;
+                    const std::size_t idx =
+                        (static_cast<std::size_t>(t) * shape.kv_heads + g) * shape.head_dim + d;
+                    h_k[idx] = round_bf16_f32(
+                        std::clamp(sample_student_t3() * sink_boost * ch_boost, -60.0f, 60.0f));
+                    h_v[idx] = round_bf16_f32(std::clamp(sample_student_t3() * ch_boost, -30.0f, 30.0f));
+                }
+            }
+        }
+
+        std::vector<std::vector<float>> needle_keys(needles.size(), std::vector<float>(shape.head_dim));
+        for (std::size_t ni = 0; ni < needles.size(); ++ni) {
+            const int pos = needles[ni];
+            const int sig_ch = needle_channels[ni];
+            const int k_block = static_cast<int>(ni) * 64;
+            for (int d = 0; d < shape.head_dim; ++d) {
+                const bool in_blk = (d >= k_block && d < k_block + 64);
+                const float kv = in_blk ? (((d & 1) == 0) ? 1.0f : -1.0f) : 0.0f;
+                needle_keys[ni][d] = kv;
+            }
+            for (int g = 0; g < shape.kv_heads; ++g) {
+                for (int d = 0; d < shape.head_dim; ++d) {
+                    const std::size_t idx =
+                        (static_cast<std::size_t>(pos) * shape.kv_heads + g) * shape.head_dim + d;
+                    h_k[idx] = round_bf16_f32(needle_keys[ni][d] * 8.0f);
+                    h_v[idx] = (d == sig_ch) ? 12.0f : 0.0f;
+                }
+            }
+        }
+
+        std::vector<float> h_q_needles(
+            static_cast<std::size_t>(needles.size()) * shape.q_heads * shape.head_dim, 0.0f);
+        for (std::size_t ni = 0; ni < needles.size(); ++ni) {
+            for (int hq = 0; hq < shape.q_heads; ++hq) {
+                for (int d = 0; d < shape.head_dim; ++d) {
+                    h_q_needles[(ni * shape.q_heads + hq) * shape.head_dim + d] =
+                        round_bf16_f32(needle_keys[ni][d] * 3.0f);
+                }
+            }
+        }
+        const std::vector<float> h_q_tail = randn_bf16(
+            rng, static_cast<std::size_t>(q_tail) * shape.q_heads * shape.head_dim, 0.35);
+
+        DeviceArray<uint16_t> d_k_in(to_bf16(h_k));
+        DeviceArray<uint16_t> d_v_in(to_bf16(h_v));
+        DeviceArray<uint16_t> d_q_needles(to_bf16(h_q_needles));
+        DeviceArray<uint16_t> d_q_tail(to_bf16(h_q_tail));
+
+        for (kv::Format fmt :
+             {kv::Format::seal4, kv::Format::seal42, kv::Format::seal3, kv::Format::seal2}) {
+            auto pack_with_chunk = [&](int chunk, DeviceArray<uint8_t>& dk, DeviceArray<uint8_t>& dv,
+                                       DeviceArray<uint8_t>& da, DeviceArray<uint16_t>& dks,
+                                       DeviceArray<uint16_t>& dvs, DeviceArray<uint16_t>& dkw,
+                                       DeviceArray<uint16_t>& dvw) {
+                for (int p0 = 0; p0 < kv_len; p0 += chunk) {
+                    const int len = std::min(chunk, kv_len - p0);
+                    const std::size_t elem_off =
+                        static_cast<std::size_t>(p0) * shape.kv_heads * shape.head_dim;
+                    attn::GqaPackKv pk{};
+                    pk.format = fmt;
+                    pk.k = d_k_in.get() + elem_off;
+                    pk.v = d_v_in.get() + elem_off;
+                    pk.tokens = len;
+                    pk.pos0 = p0;
+                    pk.k_cache = dk.get();
+                    pk.v_cache = dv.get();
+                    pk.aux_cache = da.get();
+                    pk.k_sink = dks.get();
+                    pk.v_sink = dvs.get();
+                    pk.k_win = dkw.get();
+                    pk.v_win = dvw.get();
+                    pk.shape = shape;
+                    attn::gqa_pack_kv(pk, ctx.stream.get());
+                }
+            };
+
+            const std::size_t kb = attn::gqa_k_bytes(fmt, kv_len, shape.kv_heads, shape.head_dim);
+            const std::size_t vb = attn::gqa_v_bytes(fmt, kv_len, shape.kv_heads, shape.head_dim);
+            const std::size_t ab = attn::gqa_aux_bytes(fmt, kv_len, shape.kv_heads, shape.head_dim);
+            const std::size_t sb = attn::gqa_seal_sink_bytes(shape.kv_heads, shape.head_dim) / 2;
+            const std::size_t wb = attn::gqa_seal_win_bytes(shape.kv_heads, shape.head_dim) / 2;
+
+            DeviceArray<uint8_t> dk_one(kb), dv_one(vb), da_one(ab);
+            DeviceArray<uint16_t> dks_one(sb), dvs_one(sb), dkw_one(wb), dvw_one(wb);
+            pack_with_chunk(kv_len, dk_one, dv_one, da_one, dks_one, dvs_one, dkw_one, dvw_one);
+
+            const std::size_t pre_ws_bytes =
+                std::max<std::size_t>(attn::gqa_prefill_scratch_bytes(fmt, kv_len, shape), 256u);
+            DeviceArray<uint8_t> d_pre_ws(pre_ws_bytes);
+            DeviceArray<uint16_t> d_out_one(
+                static_cast<std::size_t>(q_tail) * shape.q_heads * shape.head_dim);
+
+            auto run_tail_prefill = [&](const DeviceArray<uint8_t>& dk,
+                                        const DeviceArray<uint8_t>& dv,
+                                        const DeviceArray<uint8_t>& da,
+                                        const DeviceArray<uint16_t>& dks,
+                                        const DeviceArray<uint16_t>& dvs,
+                                        const DeviceArray<uint16_t>& dkw,
+                                        const DeviceArray<uint16_t>& dvw,
+                                        DeviceArray<uint16_t>& d_out) {
+                attn::GqaPrefill pf{};
+                pf.q = d_q_tail.get();
+                pf.format = fmt;
+                pf.k_cache = dk.get();
+                pf.v_cache = dv.get();
+                pf.aux_cache = da.get();
+                pf.k_sink = dks.get();
+                pf.v_sink = dvs.get();
+                pf.k_win = dkw.get();
+                pf.v_win = dvw.get();
+                pf.tokens = q_tail;
+                pf.pos0 = kv_len - q_tail;
+                pf.kv_len = kv_len;
+                pf.scale = scale;
+                pf.scratch = d_pre_ws.get();
+                pf.scratch_bytes = pre_ws_bytes;
+                pf.out = d_out.get();
+                pf.shape = shape;
+                attn::gqa_prefill(pf, ctx.stream.get());
+                ctx.sync();
+            };
+
+            run_tail_prefill(dk_one, dv_one, da_one, dks_one, dvs_one, dkw_one, dvw_one, d_out_one);
+            const auto out_one_f = bf16_download(d_out_one);
+            const auto out_one_d = to_f64(out_one_f);
+
+            const std::vector<int> chunks =
+                fast ? std::vector<int>{256, 240} : std::vector<int>{512, 2048, 500};
+            for (const int chunk : chunks) {
+                DeviceArray<uint8_t> dk_c(kb), dv_c(vb), da_c(ab);
+                DeviceArray<uint16_t> dks_c(sb), dvs_c(sb), dkw_c(wb), dvw_c(wb);
+                pack_with_chunk(chunk, dk_c, dv_c, da_c, dks_c, dvs_c, dkw_c, dvw_c);
+                DeviceArray<uint16_t> d_out_c(d_out_one.count());
+                run_tail_prefill(dk_c, dv_c, da_c, dks_c, dvs_c, dkw_c, dvw_c, d_out_c);
+                const auto got_c = bf16_download(d_out_c);
+                const double rl2 = rel_l2(got_c, out_one_d);
+                const double mabs = max_abs(got_c, out_one_d);
+                const bool c_ok = (std::isfinite(rl2) && rl2 < 1e-3 && mabs < 2e-2);
+                ok &= c_ok;
+                if (!c_ok) {
+                    std::printf(
+                        "FAIL seal_multichunk %s kv_len=%d chunk=%d rel_l2=%.6f max_abs=%.6f\n",
+                        kv::name_of(fmt).data(), kv_len, chunk, rl2, mabs);
+                }
+            }
+
+            const std::size_t dec_ws_bytes = attn::gqa_decode_scratch_bytes(4, shape);
+            DeviceArray<uint8_t> d_dec_ws(dec_ws_bytes);
+            int needle_hits = 0;
+            for (std::size_t ni = 0; ni < needles.size(); ++ni) {
+                DeviceArray<uint16_t> d_out_a(static_cast<std::size_t>(shape.q_heads * shape.head_dim));
+                DeviceArray<uint16_t> d_out_b(static_cast<std::size_t>(shape.q_heads * shape.head_dim));
+                attn::GqaDecode dec{};
+                dec.q = d_q_needles.get() + ni * shape.q_heads * shape.head_dim;
+                dec.m = 1;
+                dec.format = fmt;
+                dec.k_cache = dk_one.get();
+                dec.v_cache = dv_one.get();
+                dec.aux_cache = da_one.get();
+                dec.k_sink = dks_one.get();
+                dec.v_sink = dvs_one.get();
+                dec.k_win = dkw_one.get();
+                dec.v_win = dvw_one.get();
+                dec.pos0 = kv_len - 1;
+                dec.max_ctx_tokens = kv_len;
+                dec.scale = scale;
+                dec.scratch = d_dec_ws.get();
+                dec.scratch_bytes = dec_ws_bytes;
+                dec.shape = shape;
+                dec.sms = 128;
+
+                dec.out = d_out_a.get();
+                attn::gqa_decode(dec, ctx.stream.get());
+                dec.out = d_out_b.get();
+                attn::gqa_decode(dec, ctx.stream.get());
+                ctx.sync();
+
+                const auto raw_a = d_out_a.download();
+                const auto raw_b = d_out_b.download();
+                const bool det_ok = (std::memcmp(raw_a.data(), raw_b.data(), raw_a.size() * 2) == 0);
+                ok &= det_ok;
+
+                const auto out_f = bf16_download(d_out_a);
+                bool all_heads_hit = true;
+                for (int hq = 0; hq < shape.q_heads; ++hq) {
+                    int best_d = 0;
+                    float best_v = -1e30f;
+                    for (int d = 0; d < shape.head_dim; ++d) {
+                        const float v = out_f[static_cast<std::size_t>(hq * shape.head_dim + d)];
+                        if (v > best_v) {
+                            best_v = v;
+                            best_d = d;
+                        }
+                    }
+                    if (best_d != needle_channels[ni]) all_heads_hit = false;
+                }
+                if (all_heads_hit) ++needle_hits;
+            }
+
+            bool batch_det_ok = true;
+            for (const int m_w : {2, 4}) {
+                DeviceArray<uint16_t> d_ma(
+                    static_cast<std::size_t>(m_w * shape.q_heads * shape.head_dim));
+                DeviceArray<uint16_t> d_mb(d_ma.count());
+                attn::GqaDecode dec{};
+                dec.q = d_q_needles.get();
+                dec.m = m_w;
+                dec.format = fmt;
+                dec.k_cache = dk_one.get();
+                dec.v_cache = dv_one.get();
+                dec.aux_cache = da_one.get();
+                dec.k_sink = dks_one.get();
+                dec.v_sink = dvs_one.get();
+                dec.k_win = dkw_one.get();
+                dec.v_win = dvw_one.get();
+                dec.pos0 = kv_len - m_w;
+                dec.max_ctx_tokens = kv_len;
+                dec.scale = scale;
+                dec.scratch = d_dec_ws.get();
+                dec.scratch_bytes = dec_ws_bytes;
+                dec.shape = shape;
+                dec.sms = 128;
+
+                dec.out = d_ma.get();
+                attn::gqa_decode(dec, ctx.stream.get());
+                dec.out = d_mb.get();
+                attn::gqa_decode(dec, ctx.stream.get());
+                ctx.sync();
+                const auto ra = d_ma.download();
+                const auto rb = d_mb.download();
+                batch_det_ok &= (std::memcmp(ra.data(), rb.data(), ra.size() * 2) == 0);
+            }
+
+            const bool fmt_ok = (needle_hits == static_cast<int>(needles.size())) && batch_det_ok;
+            ok &= fmt_ok;
+            std::printf("%s seal_heavy_tail_multichunk %s kv_len=%d needles=%d/%zu det=%d\n",
+                        fmt_ok ? "PASS" : "FAIL", kv::name_of(fmt).data(), kv_len, needle_hits,
+                        needles.size(), batch_det_ok ? 1 : 0);
+        }
+
+        if (!fast) {
+            constexpr int k_strip_kv = 20480;
+            constexpr int k_strip_q = 64;
+            std::vector<float> h_ks(
+                static_cast<std::size_t>(k_strip_kv) * shape.kv_heads * shape.head_dim);
+            std::vector<float> h_vs(h_ks.size());
+            for (int t = 0; t < k_strip_kv; ++t) {
+                const float sink_boost = (t < 4) ? 50.0f : 1.0f;
+                for (int g = 0; g < shape.kv_heads; ++g) {
+                    for (int d = 0; d < shape.head_dim; ++d) {
+                        const std::size_t idx =
+                            (static_cast<std::size_t>(t) * shape.kv_heads + g) * shape.head_dim + d;
+                        h_ks[idx] = round_bf16_f32(
+                            std::clamp(sample_student_t3() * sink_boost, -60.0f, 60.0f));
+                        h_vs[idx] = round_bf16_f32(std::clamp(sample_student_t3(), -30.0f, 30.0f));
+                    }
+                }
+            }
+            DeviceArray<uint16_t> d_ks_in(to_bf16(h_ks));
+            DeviceArray<uint16_t> d_vs_in(to_bf16(h_vs));
+            for (kv::Format fmt : {kv::Format::seal42, kv::Format::seal2}) {
+                const std::size_t kb =
+                    attn::gqa_k_bytes(fmt, k_strip_kv, shape.kv_heads, shape.head_dim);
+                const std::size_t vb =
+                    attn::gqa_v_bytes(fmt, k_strip_kv, shape.kv_heads, shape.head_dim);
+                const std::size_t ab =
+                    attn::gqa_aux_bytes(fmt, k_strip_kv, shape.kv_heads, shape.head_dim);
+                const std::size_t sb = attn::gqa_seal_sink_bytes(shape.kv_heads, shape.head_dim) / 2;
+                const std::size_t wb = attn::gqa_seal_win_bytes(shape.kv_heads, shape.head_dim) / 2;
+                const std::size_t ws_b = attn::gqa_prefill_scratch_bytes(fmt, k_strip_kv, shape);
+                DeviceArray<uint8_t> d_ws(ws_b);
+
+                auto run_strip_pack_prefill = [&](int chunk) -> std::vector<float> {
+                    DeviceArray<uint8_t> dk(kb), dv(vb), da(ab);
+                    DeviceArray<uint16_t> dks(sb), dvs(sb), dkw(wb), dvw(wb);
+                    for (int p0 = 0; p0 < k_strip_kv; p0 += chunk) {
+                        const int len = std::min(chunk, k_strip_kv - p0);
+                        const std::size_t off =
+                            static_cast<std::size_t>(p0) * shape.kv_heads * shape.head_dim;
+                        attn::GqaPackKv pk{};
+                        pk.format = fmt;
+                        pk.k = d_ks_in.get() + off;
+                        pk.v = d_vs_in.get() + off;
+                        pk.tokens = len;
+                        pk.pos0 = p0;
+                        pk.k_cache = dk.get();
+                        pk.v_cache = dv.get();
+                        pk.aux_cache = da.get();
+                        pk.k_sink = dks.get();
+                        pk.v_sink = dvs.get();
+                        pk.k_win = dkw.get();
+                        pk.v_win = dvw.get();
+                        pk.shape = shape;
+                        attn::gqa_pack_kv(pk, ctx.stream.get());
+                    }
+                    DeviceArray<uint16_t> d_out(
+                        static_cast<std::size_t>(k_strip_q) * shape.q_heads * shape.head_dim);
+                    attn::GqaPrefill pf{};
+                    pf.q = d_q_tail.get();
+                    pf.format = fmt;
+                    pf.k_cache = dk.get();
+                    pf.v_cache = dv.get();
+                    pf.aux_cache = da.get();
+                    pf.k_sink = dks.get();
+                    pf.v_sink = dvs.get();
+                    pf.k_win = dkw.get();
+                    pf.v_win = dvw.get();
+                    pf.tokens = k_strip_q;
+                    pf.pos0 = k_strip_kv - k_strip_q;
+                    pf.kv_len = k_strip_kv;
+                    pf.scale = scale;
+                    pf.scratch = d_ws.get();
+                    pf.scratch_bytes = ws_b;
+                    pf.out = d_out.get();
+                    pf.shape = shape;
+                    attn::gqa_prefill(pf, ctx.stream.get());
+                    ctx.sync();
+                    return bf16_download(d_out);
+                };
+
+                const auto ref_f = run_strip_pack_prefill(k_strip_kv);
+                const auto got_4k = run_strip_pack_prefill(4096);
+                const auto ref_d = to_f64(ref_f);
+                const double rl2 = rel_l2(got_4k, ref_d);
+                const double mabs = max_abs(got_4k, ref_d);
+                const bool s_ok = (std::isfinite(rl2) && rl2 < 1e-3 && mabs < 2e-2);
+                ok &= s_ok;
+                std::printf("%s seal_4k_16k_boundary %s kv_len=%d rel_l2=%.6f max_abs=%.6f\n",
+                            s_ok ? "PASS" : "FAIL", kv::name_of(fmt).data(), k_strip_kv, rl2, mabs);
+            }
+        }
+    }
+    vram.check_clean("seal_heavy_tailed_outliers_and_multichunk");
+    return ok;
+}
+
+bool test_seal_solo_wide_stash_commit_parity(GpuContext& ctx, Rng& rng, bool fast) {
+    VramScope vram;
+    bool ok = true;
+    {
+        const attn::GqaShape shape{16, 2, 256};
+        constexpr int k_pos0 = 260;
+        constexpr int k_max_m = 64;
+        constexpr int k_total = k_pos0 + k_max_m;
+        constexpr int k_pages = (k_total + attn::k_kv_page_tokens - 1) / attn::k_kv_page_tokens;
+        const float scale = 1.0f / std::sqrt(static_cast<float>(shape.head_dim));
+
+        const auto h_k = randn_bf16(
+            rng, static_cast<std::size_t>(k_total) * shape.kv_heads * shape.head_dim, 0.4);
+        const auto h_v = randn_bf16(
+            rng, static_cast<std::size_t>(k_total) * shape.kv_heads * shape.head_dim, 0.4);
+        const auto h_q = randn_bf16(
+            rng, static_cast<std::size_t>(k_max_m) * shape.q_heads * shape.head_dim, 0.4);
+        const auto h_q_next = randn_bf16(
+            rng, static_cast<std::size_t>(shape.q_heads * shape.head_dim), 0.4);
+        DeviceArray<uint16_t> d_k_in(to_bf16(h_k));
+        DeviceArray<uint16_t> d_v_in(to_bf16(h_v));
+        DeviceArray<uint16_t> d_q(to_bf16(h_q));
+        DeviceArray<uint16_t> d_q_next(to_bf16(h_q_next));
+
+        std::vector<int32_t> h_bt(static_cast<std::size_t>(k_pages));
+        for (int p = 0; p < k_pages; ++p) h_bt[static_cast<std::size_t>(p)] = k_pages - 1 - p;
+        DeviceArray<int32_t> d_bt(h_bt);
+
+        const std::vector<int> wide_ms = fast ? std::vector<int>{9, 17, 64}
+                                              : std::vector<int>{9, 16, 32, 64};
+        for (kv::Format fmt : {kv::Format::seal4, kv::Format::seal42}) {
+            const std::size_t k_pb =
+                attn::gqa_k_bytes(fmt, attn::k_kv_page_tokens, shape.kv_heads, shape.head_dim);
+            const std::size_t v_pb =
+                attn::gqa_v_bytes(fmt, attn::k_kv_page_tokens, shape.kv_heads, shape.head_dim);
+            const std::size_t a_pb =
+                attn::gqa_aux_bytes(fmt, attn::k_kv_page_tokens, shape.kv_heads, shape.head_dim);
+            const std::size_t sink_b = attn::gqa_seal_sink_bytes(shape.kv_heads, shape.head_dim);
+            const std::size_t win_b = attn::gqa_seal_win_bytes(shape.kv_heads, shape.head_dim);
+
+            for (const int m : wide_ms) {
+                const int accepted = std::min(m, 7);
+                DeviceArray<uint8_t> dk(k_pages * k_pb), dv(k_pages * v_pb), da(k_pages * a_pb);
+                DeviceArray<uint16_t> dks(sink_b / 2), dvs(sink_b / 2);
+                DeviceArray<uint16_t> dkw(win_b / 2), dvw(win_b / 2);
+                DeviceArray<uint16_t> d_stash(
+                    static_cast<std::size_t>(m) * 2u * shape.kv_heads * shape.head_dim);
+                d_stash.poison(0x7Fu, ctx.stream.get());
+
+                attn::gqa_pack_kv_paged(
+                    {.format = fmt,
+                     .k = d_k_in.get(),
+                     .v = d_v_in.get(),
+                     .tokens = k_pos0,
+                     .pos0 = 0,
+                     .block_table = d_bt.get(),
+                     .max_pages = k_pages,
+                     .k_cache = dk.get(),
+                     .v_cache = dv.get(),
+                     .aux_cache = da.get(),
+                     .k_page_stride_bytes = static_cast<int64_t>(k_pb),
+                     .v_page_stride_bytes = static_cast<int64_t>(v_pb),
+                     .aux_page_stride_bytes = static_cast<int64_t>(a_pb),
+                     .k_sink = dks.get(),
+                     .v_sink = dvs.get(),
+                     .k_win = dkw.get(),
+                     .v_win = dvw.get(),
+                     .shape = shape},
+                    ctx.stream.get());
+
+                kernels::SlotInput slot{};
+                slot.slot_id = 0;
+                slot.seq_tokens = k_pos0;
+                slot.offset_rows = 0;
+                slot.draft_tokens = m - 1;
+                DeviceArray<kernels::SlotInput> d_slots(std::vector<kernels::SlotInput>{slot});
+                DeviceArray<int32_t> d_acc(std::vector<int32_t>{accepted});
+
+                const std::size_t kv_off =
+                    static_cast<std::size_t>(k_pos0) * shape.kv_heads * shape.head_dim;
+                attn::GqaPackKvSlots pks{};
+                pks.format = fmt;
+                pks.k = d_k_in.get() + kv_off;
+                pks.v = d_v_in.get() + kv_off;
+                pks.slots_dev = d_slots.get();
+                pks.bucket_slots = 1;
+                pks.max_rows = m;
+                pks.block_tables = d_bt.get();
+                pks.max_pages_per_slot = k_pages;
+                pks.k_cache = dk.get();
+                pks.v_cache = dv.get();
+                pks.aux_cache = da.get();
+                pks.k_page_stride_bytes = static_cast<int64_t>(k_pb);
+                pks.v_page_stride_bytes = static_cast<int64_t>(v_pb);
+                pks.aux_page_stride_bytes = static_cast<int64_t>(a_pb);
+                pks.k_sink_base = dks.get();
+                pks.v_sink_base = dvs.get();
+                pks.sink_slot_stride_bytes = static_cast<int64_t>(sink_b);
+                pks.k_win_base = dkw.get();
+                pks.v_win_base = dvw.get();
+                pks.win_slot_stride_bytes = static_cast<int64_t>(win_b);
+                pks.seal_kv_stash = d_stash.get();
+                pks.shape = shape;
+                attn::gqa_pack_kv_slots(pks, ctx.stream.get());
+
+                DeviceArray<uint8_t> d_ws(attn::gqa_decode_paged_scratch_bytes(m, shape));
+                DeviceArray<uint16_t> d_ver_out(
+                    static_cast<std::size_t>(m) * shape.q_heads * shape.head_dim);
+                attn::GqaDecodePaged dec{};
+                dec.q = d_q.get();
+                dec.format = fmt;
+                dec.k_cache = dk.get();
+                dec.v_cache = dv.get();
+                dec.aux_cache = da.get();
+                dec.k_page_stride_bytes = static_cast<int64_t>(k_pb);
+                dec.v_page_stride_bytes = static_cast<int64_t>(v_pb);
+                dec.aux_page_stride_bytes = static_cast<int64_t>(a_pb);
+                dec.k_sink_base = dks.get();
+                dec.v_sink_base = dvs.get();
+                dec.sink_slot_stride_bytes = static_cast<int64_t>(sink_b);
+                dec.k_win_base = dkw.get();
+                dec.v_win_base = dvw.get();
+                dec.win_slot_stride_bytes = static_cast<int64_t>(win_b);
+                dec.seal_kv_stash = d_stash.get();
+                dec.block_tables = d_bt.get();
+                dec.max_pages_per_slot = k_pages;
+                dec.slots_dev = d_slots.get();
+                dec.bucket_slots = 1;
+                dec.max_rows = m;
+                dec.max_slot_m = m;
+                dec.scale = scale;
+                dec.scratch = d_ws.get();
+                dec.scratch_bytes = d_ws.bytes();
+                dec.out = d_ver_out.get();
+                dec.shape = shape;
+                dec.sms = 128;
+                attn::gqa_decode_paged(dec, ctx.stream.get());
+
+                attn::GqaSealCommitSlots sc{};
+                sc.layers = 1;
+                sc.slots_dev = d_slots.get();
+                sc.slot_accepted_dev = d_acc.get();
+                sc.bucket_slots = 1;
+                sc.seal_kv_stash[0] = d_stash.get();
+                sc.k_sink_base[0] = dks.get();
+                sc.v_sink_base[0] = dvs.get();
+                sc.sink_slot_stride_bytes = static_cast<int64_t>(sink_b);
+                sc.k_win_base[0] = dkw.get();
+                sc.v_win_base[0] = dvw.get();
+                sc.win_slot_stride_bytes = static_cast<int64_t>(win_b);
+                sc.shape = shape;
+                attn::gqa_seal_commit_slots(sc, ctx.stream.get());
+
+                attn::GqaSealStepSlots ss{};
+                ss.format = fmt;
+                ss.layers = 1;
+                ss.slots_dev = d_slots.get();
+                ss.slot_accepted_dev = d_acc.get();
+                ss.bucket_slots = 1;
+                ss.block_tables = d_bt.get();
+                ss.max_pages_per_slot = k_pages;
+                ss.k_cache[0] = dk.get();
+                ss.v_cache[0] = dv.get();
+                ss.aux_cache[0] = da.get();
+                ss.k_page_stride_bytes = static_cast<int64_t>(k_pb);
+                ss.v_page_stride_bytes = static_cast<int64_t>(v_pb);
+                ss.aux_page_stride_bytes = static_cast<int64_t>(a_pb);
+                ss.k_win_base[0] = dkw.get();
+                ss.v_win_base[0] = dvw.get();
+                ss.win_slot_stride_bytes = static_cast<int64_t>(win_b);
+                ss.shape = shape;
+                attn::gqa_seal_step_slots(ss, ctx.stream.get());
+
+                DeviceArray<uint8_t> dk_r(k_pages * k_pb), dv_r(k_pages * v_pb),
+                    da_r(k_pages * a_pb);
+                DeviceArray<uint16_t> dks_r(sink_b / 2), dvs_r(sink_b / 2);
+                DeviceArray<uint16_t> dkw_r(win_b / 2), dvw_r(win_b / 2);
+                attn::gqa_pack_kv_paged(
+                    {.format = fmt,
+                     .k = d_k_in.get(),
+                     .v = d_v_in.get(),
+                     .tokens = k_pos0 + accepted,
+                     .pos0 = 0,
+                     .block_table = d_bt.get(),
+                     .max_pages = k_pages,
+                     .k_cache = dk_r.get(),
+                     .v_cache = dv_r.get(),
+                     .aux_cache = da_r.get(),
+                     .k_page_stride_bytes = static_cast<int64_t>(k_pb),
+                     .v_page_stride_bytes = static_cast<int64_t>(v_pb),
+                     .aux_page_stride_bytes = static_cast<int64_t>(a_pb),
+                     .k_sink = dks_r.get(),
+                     .v_sink = dvs_r.get(),
+                     .k_win = dkw_r.get(),
+                     .v_win = dvw_r.get(),
+                     .shape = shape},
+                    ctx.stream.get());
+
+                DeviceArray<uint16_t> d_out_got(
+                    static_cast<std::size_t>(shape.q_heads * shape.head_dim));
+                DeviceArray<uint16_t> d_out_ref(d_out_got.count());
+                kernels::SlotInput next_slot{};
+                next_slot.slot_id = 0;
+                next_slot.seq_tokens = k_pos0 + accepted - 1;
+                next_slot.offset_rows = 0;
+                next_slot.draft_tokens = 0;
+                DeviceArray<kernels::SlotInput> d_next_slots(
+                    std::vector<kernels::SlotInput>{next_slot});
+
+                attn::GqaDecodePaged dec_next = dec;
+                dec_next.q = d_q_next.get();
+                dec_next.seal_kv_stash = nullptr;
+                dec_next.slots_dev = d_next_slots.get();
+                dec_next.max_rows = 1;
+                dec_next.max_slot_m = 1;
+                dec_next.out = d_out_got.get();
+                attn::gqa_decode_paged(dec_next, ctx.stream.get());
+
+                dec_next.k_cache = dk_r.get();
+                dec_next.v_cache = dv_r.get();
+                dec_next.aux_cache = da_r.get();
+                dec_next.k_sink_base = dks_r.get();
+                dec_next.v_sink_base = dvs_r.get();
+                dec_next.k_win_base = dkw_r.get();
+                dec_next.v_win_base = dvw_r.get();
+                dec_next.out = d_out_ref.get();
+                attn::gqa_decode_paged(dec_next, ctx.stream.get());
+                ctx.sync();
+
+                const auto ver_f = bf16_download(d_ver_out);
+                bool finite_ver = true;
+                for (float v : ver_f) finite_ver &= std::isfinite(v);
+                const auto got = bf16_download(d_out_got);
+                const auto ref = bf16_download(d_out_ref);
+                const double rl2 = rel_l2(got, to_f64(ref));
+                const bool pass = finite_ver && std::isfinite(rl2) && rl2 < 2e-3;
+                ok &= pass;
+                std::printf("%s seal_solo_wide_stash_commit %s m=%d acc=%d rel_l2=%.6f\n",
+                            pass ? "PASS" : "FAIL", kv::name_of(fmt).data(), m, accepted, rl2);
+            }
+        }
+    }
+    vram.check_clean("seal_solo_wide_stash_commit_parity");
+    return ok;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1208,6 +1821,8 @@ int main(int argc, char** argv) {
         ok &= test_compact_seal(ctx);
         ok &= test_seal_sparse_tight_vram_planned_scratch(ctx, rng, fast);
         ok &= test_seal_dense_strip_unpack_over_16k(ctx, rng, fast);
+        ok &= test_seal_heavy_tailed_outliers_and_multichunk(ctx, rng, fast);
+        ok &= test_seal_solo_wide_stash_commit_parity(ctx, rng, fast);
 
         for (kv::Format fmt : {kv::Format::seal4, kv::Format::seal42, kv::Format::seal3, kv::Format::seal2}) {
             ok &= run_decode_case(ctx, rng, fmt, 50, 1, false);
