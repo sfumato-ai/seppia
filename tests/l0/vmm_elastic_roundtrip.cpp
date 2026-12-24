@@ -1356,7 +1356,6 @@ void test_vision_vram_guard_reclaim_order(const GpuContext& ctx) {
 }
 
 void test_transition_faults_bind_experts_and_warm_reservoir(GpuContext& ctx) {
-    constexpr std::size_t k_mib = std::size_t{1} << 20;
     const std::size_t gran_raw = cuda::vmm_granularity_bytes();
     if (gran_raw == 0) return;
 
