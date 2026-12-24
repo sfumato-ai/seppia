@@ -657,9 +657,12 @@ void check_resident(const gpu::ModelFootprint& fp, const gpu::DeviceSnapshot& de
         fp.aliases_prefill_decode_scratch
             ? std::max(fp.decode_scratch_bytes, fp.prefill.preferred_bytes)
             : (fp.decode_scratch_bytes + fp.prefill.preferred_bytes);
+    const std::size_t verify_rows = static_cast<std::size_t>(
+        std::max(plan.pool.max_spec_verify_rows, plan.pool.max_slots));
     SEPPIA_TEST_EQ(alloc.scratch_and_graph_bytes,
                    scratch_bytes + fp.bytes_per_slot_state +
-                       (fp.has_slot_checkpoints ? fp.bytes_per_checkpoint : 0u));
+                       (fp.has_slot_checkpoints ? fp.bytes_per_checkpoint : 0u) +
+                       verify_rows * fp.bytes_per_verify_row);
     const std::size_t host_weights =
         shared + vram::pin_charge(fp.aux_mmap_bytes, host.page_bytes) +
         vram::pin_charge(fp.aux_pinned_ram_bytes, host.page_bytes);

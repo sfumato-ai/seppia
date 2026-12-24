@@ -387,6 +387,7 @@ seppia_static_library(seppia_engine_host
   src/engine/loop.cpp
   src/engine/loop_decode.cpp
   src/engine/loop_tier.cpp
+  src/engine/memory_map.cpp
   src/engine/options.cpp
   src/engine/plan.cpp
   src/engine/scheduler.cpp
@@ -398,7 +399,6 @@ seppia_link(seppia_engine_host PUBLIC
   seppia_tier_host
   seppia_models_common_host
   seppia_models_registry_host
-  ${seppia_family_hosts}
   seppia_weights
 )
 
@@ -1422,6 +1422,7 @@ if(SEPPIA_BUILD_TESTS)
     endif()
 
     seppia_add_test(cpu core_cuda_memory tests/cpu/core/cuda_memory.cpp seppia_core_cuda)
+    set_tests_properties(core_cuda_memory PROPERTIES LABELS "cpu;mt")
     seppia_add_test(l0 core_load_plan_gpu tests/l0/core_load_plan.cpp seppia_core_cuda seppia_gpu_cuda)
     seppia_add_test(cpu tier_auto_pin_note tests/cpu/tier/auto_pin_note.cpp seppia_tier_cuda)
     seppia_add_test(cpu nn_ctx tests/cpu/nn/ctx.cpp seppia_nn)

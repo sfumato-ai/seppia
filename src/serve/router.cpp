@@ -632,6 +632,21 @@ std::optional<ModelSnapshot> ModelRouter::find(std::string_view id) const {
     return std::nullopt;
 }
 
+std::optional<MemoryMap> ModelRouter::memory_map(std::string_view id) const {
+    std::shared_ptr<ModelHandle> handle;
+    {
+        std::lock_guard lk(router_mu_);
+        for (const auto& s : catalog_) {
+            if (s->id == id && s->state == ModelState::ready && s->handle && s->handle->engine) {
+                handle = s->handle;
+                break;
+            }
+        }
+    }
+    if (!handle || !handle->engine) return std::nullopt;
+    return handle->engine->memory_map();
+}
+
 RouterResult ModelRouter::load(std::string_view id) {
     AcquireResult r = acquire(id);
     return r.status;

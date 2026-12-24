@@ -117,6 +117,7 @@ class Loop {
         return waiting_count_.load(std::memory_order_acquire);
     }
     LoopStats stats() const;
+    std::vector<LayerResidency> layer_residency() const;
     const KvPool& kv_pool() const noexcept { return kv_pool_; }
 
   private:

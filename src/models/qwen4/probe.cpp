@@ -283,16 +283,17 @@ gpu::ModelFootprint probe_qwen4_footprint(const FootprintProbeInput& in) {
     const std::size_t sampler_per_slot_bytes =
         math::align_up(static_cast<std::size_t>(std::max(1, cfg.vocab_size)) * sizeof(uint32_t),
                        std::size_t{256});
+    constexpr std::size_t k_slot_graph_bytes = std::size_t{48} << 20;
     fp.has_slot_checkpoints = num_gdn_layers(cfg) > 0 || has_ple || kv::is_sealed(probe_kv_fmt);
     fp.bytes_per_checkpoint = fp.has_slot_checkpoints ? ckpt_bytes : std::size_t{0};
-    fp.bytes_per_slot_state = std::max(fp.bytes_per_slot_state, ckpt_bytes) + sampler_per_slot_bytes;
+    fp.bytes_per_slot_state =
+        std::max(fp.bytes_per_slot_state, ckpt_bytes) + sampler_per_slot_bytes + k_slot_graph_bytes;
     const std::size_t verify_row_bytes =
         estimate_spec_verify_row_bytes(cfg, probe_kv_fmt, has_ple, 0);
     fp.bytes_per_verify_row = verify_row_bytes;
     const std::size_t hidden_bytes = static_cast<std::size_t>(std::max(1, cfg.hidden));
     const std::size_t decode_bytes =
-        std::max<std::size_t>(std::size_t{144} << 20, hidden_bytes * 16384u) +
-        static_cast<std::size_t>(std::max(1, cfg.num_layers)) * (std::size_t{16} << 20);
+        std::max<std::size_t>(std::size_t{144} << 20, hidden_bytes * 16384u);
     std::size_t ple_dev_bytes = 0;
     if (has_ple) {
         const std::size_t ple_dim =

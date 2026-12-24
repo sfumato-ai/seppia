@@ -637,45 +637,4 @@ Json StatsHistory::history_json(const Metrics* metrics) const {
     };
 }
 
-Json memory_map_json(const MemoryMap& map) {
-    Json tiers = Json::array();
-    for (const MemoryTierBudget& t : map.tiers) {
-        tiers.push_back(Json{
-            {"tier", std::string(name_of(t.tier))},
-            {"label", t.label},
-            {"total_bytes", t.total_bytes},
-            {"used_bytes", t.used_bytes},
-            {"budget_cap_bytes", t.budget_cap_bytes},
-            {"floor_bytes", t.floor_bytes},
-            {"pinned_bytes", t.pinned_bytes},
-        });
-    }
-    Json segments = Json::array();
-    for (const MemorySegment& seg : map.segments) {
-        segments.push_back(Json{
-            {"tier", std::string(name_of(seg.tier))},
-            {"kind", seg.kind},
-            {"owner", seg.owner},
-            {"label", seg.label},
-            {"used_bytes", seg.used_bytes},
-            {"reserved_bytes", seg.reserved_bytes},
-            {"slots_used", seg.slots_used},
-            {"slots_max", seg.slots_max},
-        });
-    }
-    Json layers = Json::array();
-    for (const LayerResidency& lr : map.layers) {
-        layers.push_back(Json{
-            {"l", lr.layer_idx},
-            {"gpu", lr.gpu_slots},
-            {"total", lr.total_slots},
-        });
-    }
-    return Json{
-        {"tiers", std::move(tiers)},
-        {"segments", std::move(segments)},
-        {"layers", std::move(layers)},
-    };
-}
-
 }  // namespace seppia::serve

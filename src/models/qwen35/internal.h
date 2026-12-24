@@ -278,8 +278,8 @@ struct Weights {
     cuda::PinnedHost embed_pinned;
     bool embed_on_host = false;
     std::vector<cuda::PinnedHost> moe_pinned;
-    model::MoeCacheBank moe_cache;
     std::unique_ptr<SpillMoe> spill_moe;
+    model::MoeCacheBank moe_cache;
     int moe_host_layers = 0;
     weights::Dense embed{};
     const float* final_norm = nullptr;

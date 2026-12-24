@@ -362,7 +362,7 @@ constexpr std::string_view name_of(MemoryTier tier) noexcept {
         case MemoryTier::system_ram: return "system_ram";
         case MemoryTier::disk: return "disk";
     }
-    return "vram";
+    return "unknown";
 }
 
 struct MemoryTierBudget {
@@ -520,6 +520,7 @@ class Engine {
     virtual bool set_max_batch_limit(int max_batch) noexcept { return max_batch == 1; }
     virtual bool is_healthy() const noexcept { return true; }
     virtual LiveStats live_stats() const = 0;
+    virtual MemoryMap memory_map() const { return {}; }
 
     virtual GenerateStats generate(
         const Prompt& prompt, int max_new_tokens, const Sampling& sampling,

@@ -212,11 +212,11 @@ footer{margin-top:auto;padding-top:7px;border-top:1px solid var(--ln);display:fl
     }
     if (sys.ram_total_bytes > 0) {
       tiers.push({ tier: 'pinned_ram', label: 'Host RAM', total_bytes: sys.ram_total_bytes, used_bytes: sys.ram_used_bytes || 0 });
-      if (pk.host?.used_bytes > 0) segs.push({ tier: 'pinned_ram', kind: 'kv', owner: 'tier.l2', label: 'KV L2', used_bytes: pk.host.used_bytes, reserved_bytes: pk.host.budget_bytes || pk.host.used_bytes, slots_used: pk.host.entries || 0 });
+      if (pk.host?.used_bytes > 0) segs.push({ tier: 'pinned_ram', kind: 'kv', owner: 'tier.l2', label: 'KV L2', used_bytes: pk.host.used_bytes, reserved_bytes: pk.host.budget_bytes || pk.host.used_bytes, slots_used: pk.host.slots_used || 0 });
     }
     if (pk.disk?.budget_bytes > 0 || pk.disk?.used_bytes > 0) {
       tiers.push({ tier: 'disk', label: 'NVMe L3', total_bytes: pk.disk.budget_bytes || pk.disk.used_bytes, used_bytes: pk.disk.used_bytes || 0 });
-      segs.push({ tier: 'disk', kind: 'kv', owner: 'tier.l3', label: 'KV L3', used_bytes: pk.disk.used_bytes || 0, reserved_bytes: pk.disk.budget_bytes || 0, slots_used: pk.disk.entries || 0 });
+      segs.push({ tier: 'disk', kind: 'kv', owner: 'tier.l3', label: 'KV L3', used_bytes: pk.disk.used_bytes || 0, reserved_bytes: pk.disk.budget_bytes || 0, slots_used: pk.disk.slots_used || 0 });
     }
     return { tiers, segments: segs, layers: [] };
   }

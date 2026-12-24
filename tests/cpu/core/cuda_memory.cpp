@@ -8,11 +8,14 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <atomic>
+#include <barrier>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
 #include <new>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -465,12 +468,48 @@ void test_heap_vmm_lifecycle() {
     SEPPIA_TEST_EQ(heap.used_bytes(), std::size_t{0});
 }
 
+void test_try_map_and_try_pin_concurrent_cap_tsan() {
+    test::ScopedEnv pin_env("SEPPIA_HOST_PIN_LIMIT_MB", "1");
+    test::ScopedEnv headroom_env("SEPPIA_HOST_PIN_HEADROOM_MB", "0");
+    constexpr std::size_t k_cap_bytes = std::size_t{1} << 20;
+    const std::size_t before = cuda::PinnedHost::total_pinned_bytes();
+    constexpr int k_threads = 8;
+    std::barrier gate(k_threads);
+    std::atomic<int> cap_violations{0};
+    std::vector<std::thread> threads;
+    threads.reserve(k_threads);
+    for (int t = 0; t < k_threads; ++t) {
+        threads.emplace_back([&, t] {
+            gate.arrive_and_wait();
+            for (int iter = 0; iter < 64; ++iter) {
+                if ((t + iter) % 2 == 0) {
+                    auto p = cuda::try_pin(std::size_t{256} << 10, 0);
+                    if (cuda::PinnedHost::total_pinned_bytes() > before + k_cap_bytes) {
+                        cap_violations.fetch_add(1, std::memory_order_relaxed);
+                    }
+                    p.reset();
+                } else {
+                    auto m = cuda::try_map(std::size_t{256} << 10, 0);
+                    if (cuda::PinnedHost::total_pinned_bytes() > before + k_cap_bytes) {
+                        cap_violations.fetch_add(1, std::memory_order_relaxed);
+                    }
+                    m.reset();
+                }
+            }
+        });
+    }
+    for (auto& th : threads) th.join();
+    SEPPIA_TEST_EQ(cap_violations.load(std::memory_order_acquire), 0);
+    SEPPIA_TEST_EQ(cuda::PinnedHost::total_pinned_bytes(), before);
+}
+
 }  // namespace
 
 int main() {
     return seppia::test::run("core_cuda_memory", [] {
         test_host_grants();
         test_try_pin_contract();
+        test_try_map_and_try_pin_concurrent_cap_tsan();
         test_host_refresh();
         test_heap_reserve_policy();
         test_vmm_supported_probe();

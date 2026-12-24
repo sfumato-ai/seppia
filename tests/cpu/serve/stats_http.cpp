@@ -1,5 +1,7 @@
 #include "core/log.h"
 #include "engine/fake.h"
+#include "engine/loop.h"
+#include "engine/memory_map.h"
 #include "inkling2_chat_fixture.h"
 #include "qwen4_chat_fixture.h"
 #include "serve/auth.h"
@@ -14,6 +16,8 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
+#include <barrier>
 #include <cmath>
 #include <condition_variable>
 #include <cstdint>
@@ -180,14 +184,30 @@ void test_http_endpoints_and_completions() {
         const Json& mmap = j.at("memory_map");
         SEPPIA_TEST_EQ(mmap.at("tiers").size(), std::size_t{1});
         SEPPIA_TEST_EQ(mmap.at("tiers")[0].at("tier").get<std::string>(), "vram");
+        SEPPIA_TEST_EQ(mmap.at("tiers")[0].at("label").get<std::string>(), "GPU 0 · RTX 4090");
+        SEPPIA_TEST_EQ(mmap.at("tiers")[0].at("total_bytes").get<uint64_t>(), uint64_t{24} << 30);
         SEPPIA_TEST_EQ(mmap.at("tiers")[0].at("used_bytes").get<uint64_t>(), uint64_t{20} << 30);
+        SEPPIA_TEST_EQ(mmap.at("tiers")[0].at("budget_cap_bytes").get<uint64_t>(),
+                       uint64_t{23} << 30);
+        SEPPIA_TEST_EQ(mmap.at("tiers")[0].at("floor_bytes").get<uint64_t>(), uint64_t{1} << 30);
+        SEPPIA_TEST_EQ(mmap.at("tiers")[0].at("pinned_bytes").get<uint64_t>(), uint64_t{0});
         SEPPIA_TEST_EQ(mmap.at("segments").size(), std::size_t{1});
+        SEPPIA_TEST_EQ(mmap.at("segments")[0].at("tier").get<std::string>(), "vram");
         SEPPIA_TEST_EQ(mmap.at("segments")[0].at("kind").get<std::string>(), "moe_cache");
         SEPPIA_TEST_EQ(mmap.at("segments")[0].at("owner").get<std::string>(), "moe.cache");
+        SEPPIA_TEST_EQ(mmap.at("segments")[0].at("label").get<std::string>(),
+                       "MoE Hot Expert Cache");
+        SEPPIA_TEST_EQ(mmap.at("segments")[0].at("used_bytes").get<uint64_t>(),
+                       uint64_t{10} << 30);
+        SEPPIA_TEST_EQ(mmap.at("segments")[0].at("reserved_bytes").get<uint64_t>(),
+                       uint64_t{10} << 30);
+        SEPPIA_TEST_EQ(mmap.at("segments")[0].at("slots_used").get<uint64_t>(), uint64_t{192});
+        SEPPIA_TEST_EQ(mmap.at("segments")[0].at("slots_max").get<uint64_t>(), uint64_t{256});
         SEPPIA_TEST_EQ(mmap.at("layers").size(), std::size_t{1});
         SEPPIA_TEST_EQ(mmap.at("layers")[0].at("l").get<int>(), 0);
         SEPPIA_TEST_EQ(mmap.at("layers")[0].at("gpu").get<int>(), 192);
         SEPPIA_TEST_EQ(mmap.at("layers")[0].at("total").get<int>(), 256);
+        SEPPIA_TEST_EQ(name_of(static_cast<MemoryTier>(99)), std::string_view("unknown"));
         const Json& gpu = j.at("gpu");
         for (const char* k : {"util_pct", "power_w", "power_limit_w", "temp_c"}) {
             SEPPIA_TEST_CHECK(gpu.contains(k) && (gpu[k].is_null() || gpu[k].is_number()));
@@ -1316,11 +1336,373 @@ void test_server_default_effort_and_thinking_cap_http() {
     server.stop();
 }
 
+void test_build_memory_map_host_unit() {
+    SEPPIA_TEST_CHECK(engine::build_memory_map(engine::MemoryMapInput{}).tiers.empty());
+
+    LiveStats st{};
+    st.gpu_name = "RTX 4090";
+    st.vram_total_bytes = std::size_t{24} << 30;
+    st.vram_used_bytes = std::size_t{21} << 30;
+    st.resident_layers = 38;
+    st.total_layers = 40;
+    st.moe_cache_live_slots = 242;
+    st.moe_cache_max_slots = 256;
+    st.batch_size_current = 2;
+    st.batch_size_max = 8;
+    st.kv_format = kv::Format::fp8;
+    st.kv_bytes = std::size_t{64} << 20;
+    st.kv_vmm_committed_bytes = std::size_t{128} << 20;
+    st.kv_vmm_reserved_bytes = std::size_t{512} << 20;
+    st.kv_mapped_pages = 512;
+    st.kv_reserved_pages = 4096;
+    st.drafter = draft::Kind::dflash2;
+    st.drafter_label = "Tree-DFlash2";
+    st.drafter_workspace_bytes = std::size_t{320} << 20;
+    st.spill.is_active = true;
+    st.spill.mode = SpillMode::hybrid;
+    st.spill.spilled_layers = 28;
+    st.spill.off_gpu_expert_bytes = std::size_t{16} << 30;
+    st.parking.host.emplace();
+    st.parking.host->used_bytes = std::size_t{512} << 20;
+    st.parking.host->budget_bytes = std::size_t{2} << 30;
+    st.parking.host->slots_used = 4;
+    st.parking.disk.emplace();
+    st.parking.disk->used_bytes = std::size_t{1} << 30;
+    st.parking.disk->budget_bytes = std::size_t{8} << 30;
+    st.parking.disk->slots_used = 9;
+
+    gpu::MemoryPlan plan{};
+    plan.vram_budget_bytes = std::size_t{22} << 30;
+    plan.ple_host_ram_bytes = std::size_t{10} << 30;
+    plan.cards.push_back(gpu::CardAllocation{
+        .device_id = 0,
+        .vram_floor_bytes = std::size_t{512} << 20,
+        .static_weights_bytes = std::size_t{3} << 30,
+        .expert_vram_bytes = std::size_t{15} << 30,
+        .scratch_and_graph_bytes = std::size_t{2} << 30,
+    });
+
+    const std::array<LayerResidency, 2> layers{{
+        {.layer_idx = 0, .gpu_slots = 242, .total_slots = 256},
+        {.layer_idx = 1, .gpu_slots = 241, .total_slots = 256},
+    }};
+
+    const MemoryMap mm = engine::build_memory_map(engine::MemoryMapInput{
+        .stats = &st,
+        .plan = &plan,
+        .device_index = 0,
+        .host_total_bytes = uint64_t{64} << 30,
+        .host_used_bytes = uint64_t{30} << 30,
+        .host_pin_cap_bytes = uint64_t{48} << 30,
+        .host_pinned_bytes = uint64_t{26} << 30,
+        .layer_residency = layers,
+    });
+
+    SEPPIA_TEST_EQ(mm.tiers.size(), std::size_t{3});
+    SEPPIA_TEST_EQ(mm.tiers[0].tier, MemoryTier::vram);
+    SEPPIA_TEST_EQ(mm.tiers[0].budget_cap_bytes, uint64_t{22} << 30);
+    SEPPIA_TEST_EQ(mm.tiers[0].floor_bytes, uint64_t{512} << 20);
+    SEPPIA_TEST_EQ(mm.tiers[1].tier, MemoryTier::pinned_ram);
+    SEPPIA_TEST_EQ(mm.tiers[1].pinned_bytes, uint64_t{26} << 30);
+    SEPPIA_TEST_EQ(mm.tiers[2].tier, MemoryTier::disk);
+    SEPPIA_TEST_EQ(mm.tiers[2].used_bytes, uint64_t{1} << 30);
+    SEPPIA_TEST_EQ(mm.segments.size(), std::size_t{9});
+    SEPPIA_TEST_EQ(mm.layers.size(), std::size_t{2});
+    SEPPIA_TEST_EQ(mm.layers[0].gpu_slots, uint16_t{242});
+    SEPPIA_TEST_EQ(mm.layers[0].total_slots, uint16_t{256});
+    SEPPIA_TEST_EQ(mm.layers[1].gpu_slots, uint16_t{241});
+    SEPPIA_TEST_EQ(mm.layers[1].total_slots, uint16_t{256});
+
+    LiveStats bare{};
+    bare.vram_total_bytes = std::size_t{8} << 30;
+    const MemoryMap bare_mm = engine::build_memory_map(engine::MemoryMapInput{
+        .stats = &bare,
+        .plan = nullptr,
+        .device_index = 1,
+    });
+    SEPPIA_TEST_EQ(bare_mm.tiers.size(), std::size_t{2});
+    SEPPIA_TEST_EQ(bare_mm.tiers[0].label, std::string("GPU 1"));
+    SEPPIA_TEST_CHECK(bare_mm.segments.empty());
+    SEPPIA_TEST_CHECK(bare_mm.layers.empty());
+}
+
+void test_serve_stats_live_elastic_vmm_tsan() {
+    class ElasticLoopRuntime final : public models::ModelRuntime {
+      public:
+        ElasticLoopRuntime() {
+            spec_.branch_mode = models::BranchMode::checkpointed;
+            spec_.page_tokens = 16;
+            spec_.min_prefix_align_tokens = 16;
+            spec_.kv_page_bytes = 4096;
+            spec_.max_slots = 4;
+            spec_.recommended_max_slots = 4;
+            spec_.max_kv_pages = 128;
+            spec_.mapped_kv_pages = 16;
+            spec_.checkpoint_slots = 1;
+        }
+        std::string_view family_name() const noexcept override { return "elastic"; }
+        std::string_view default_model_id() const noexcept override { return "elastic-tsan"; }
+        const ModelConfig& config() const noexcept override { return cfg_; }
+        const gpu::Facts& facts() const noexcept override { return facts_; }
+        const gpu::Paths& paths() const noexcept override { return paths_; }
+        const edit::Plan& edit_plan() const noexcept override { return edit_; }
+        const weights::Policy& resolved_policy() const noexcept override { return policy_; }
+        uint64_t model_hash() const noexcept override { return 0x1234ULL; }
+        int vocab_size() const noexcept override { return 256; }
+        int max_ctx_tokens() const noexcept override { return 2048; }
+        std::size_t kv_bytes_for(int) const noexcept override { return 65536; }
+        kv::Format kv_format() const noexcept override { return kv::Format::fp8; }
+        bool has_vision() const noexcept override { return false; }
+        bool has_drafter() const noexcept override { return false; }
+        bool has_width(int) const noexcept override { return false; }
+        std::span<const int> verify_widths() const noexcept override { return {}; }
+        draft::SharedWeights shared_drafter_weights() const noexcept override { return {}; }
+        void bind_drafter(draft::Drafter*) override {}
+        Stream stream() const noexcept override { return nullptr; }
+        models::BatchSpec batch_spec() const noexcept override { return spec_; }
+        void init_batch_pool(const models::PoolConfig& cfg) override {
+            spec_.max_slots = cfg.max_slots;
+            spec_.max_kv_pages = cfg.reserved_kv_pages;
+            spec_.mapped_kv_pages = cfg.initial_kv_pages;
+            spec_.checkpoint_slots = cfg.checkpoint_slots;
+        }
+        void warm_batch_graphs(std::span<const int>, std::span<const int>, std::size_t) override {}
+        void reset_state() override {}
+        void set_slot_modifiers(int32_t, const Sampling&, std::span<const int32_t>) override {}
+        int grow_kv_pages(int target) override {
+            spec_.mapped_kv_pages = std::min(spec_.max_kv_pages, std::max(spec_.mapped_kv_pages, target));
+            const uint32_t step = phase_.fetch_add(1, std::memory_order_acq_rel);
+            const uint16_t live = static_cast<uint16_t>(128 + (step % 115));
+            cur_state_.live_slots = live;
+            cur_state_.max_slots = 256;
+            cur_state_.partial = live < 256;
+            cur_state_.spill_lent_bytes = (step % 2 == 0) ? 0 : (std::size_t{4} << 20);
+            cur_state_.layer_residency = {{0, live, 256}, {1, live, 256}};
+            return spec_.mapped_kv_pages;
+        }
+        int shrink_kv_pages(int target) override {
+            spec_.mapped_kv_pages = std::max(16, std::min(spec_.mapped_kv_pages, target));
+            cur_state_.live_slots = 256;
+            cur_state_.max_slots = 256;
+            cur_state_.partial = false;
+            cur_state_.spill_lent_bytes = 0;
+            cur_state_.layer_residency = {{0, 256, 256}, {1, 256, 256}};
+            return spec_.mapped_kv_pages;
+        }
+        models::ElasticCacheState elastic_cache_state() const noexcept override { return cur_state_; }
+        models::KvMemoryStats kv_memory_stats() const noexcept override {
+            return {static_cast<std::size_t>(spec_.mapped_kv_pages) * 4096u,
+                    static_cast<std::size_t>(spec_.max_kv_pages) * 4096u};
+        }
+        void reset_slot(int32_t) override {}
+        void set_slot_pages(int32_t, std::span<const int32_t>) override {}
+        void copy_slot(models::SlotRef, models::SlotRef) override {}
+        void copy_kv_pages(std::span<const int32_t>, std::span<const int32_t>) override {}
+        models::PrefillResult prefill(const models::PrefillRequest& req, draft::Drafter*) override {
+            return {req.wants_logits ? &logit_ : nullptr, static_cast<int>(req.tokens.size()), false};
+        }
+        models::SlotSampleResult sample_slot_logits(int32_t, const models::SlotSampling&,
+                                                    const uint32_t*, int) override {
+            return {42, models::SlotError::none, std::nullopt};
+        }
+        models::BatchResult step_batch(const models::BatchRequest& req) override {
+            sampled_.assign(static_cast<std::size_t>(req.total_rows), 42);
+            accepted_.assign(static_cast<std::size_t>(req.active_slots), 1);
+            errors_.assign(static_cast<std::size_t>(req.active_slots), models::SlotError::none);
+            return models::BatchResult{
+                .sampled_tokens = sampled_,
+                .slot_accepted_tokens = accepted_,
+                .slot_errors = errors_,
+                .logprobs = {},
+                .verified_taps_bf16_dev = nullptr,
+                .tap_row_stride_elems = 0,
+                .was_graph_capture = false,
+            };
+        }
+        void set_inputs(std::span<const int32_t>, int) override {}
+        const float* run_step(int) override { return &logit_; }
+        const float* run_step_eager(int) override { return &logit_; }
+        void run_greedy_step1() override {}
+        const float* decode_logits(int32_t, int) override { return &logit_; }
+        models::SpecStats run_spec_decode(const float*, int, int, const Sampling&,
+                                          std::span<const int32_t>, draft::Drafter&,
+                                          const std::function<bool(std::span<const int32_t>)>&,
+                                          CancelToken, std::span<const int32_t>,
+                                          const models::SpecRoundHook*) override {
+            return {};
+        }
+        void copy_logits_to_host(const float*, std::span<float> out) const override {
+            std::fill(out.begin(), out.end(), 0.0f);
+            if (!out.empty()) out[0] = 1.0f;
+        }
+        void clear_caches() override {
+            cur_state_.live_slots = 242;
+            cur_state_.max_slots = 256;
+            cur_state_.layer_residency = {{0, 242, 256}, {1, 242, 256}};
+        }
+
+      private:
+        ModelConfig cfg_{};
+        gpu::Facts facts_{};
+        gpu::Paths paths_{};
+        edit::Plan edit_{};
+        weights::Policy policy_{};
+        models::BatchSpec spec_{};
+        models::ElasticCacheState cur_state_{242, 256, 0, true, {{0, 242, 256}, {1, 242, 256}}};
+        std::atomic<uint32_t> phase_{0};
+        float logit_ = 1.0f;
+        std::vector<int32_t> sampled_;
+        std::vector<int32_t> accepted_;
+        std::vector<models::SlotError> errors_;
+    };
+
+    class LoopBackedEngine final : public Engine {
+      public:
+        LoopBackedEngine() {
+            rt_.init_batch_pool({4, 128, 16, 1, 0});
+            engine::LoopConfig cfg{.prefill_chunk_tokens = 128,
+                                   .min_park_tokens = 64,
+                                   .idle_vmm_reclaim_ms = 0};
+            loop_ = std::make_unique<engine::Loop>(rt_, nullptr, nullptr, cfg);
+            plan_.cards.push_back(gpu::CardAllocation{
+                .device_id = 0,
+                .vram_floor_bytes = std::size_t{512} << 20,
+                .static_weights_bytes = std::size_t{2} << 30,
+                .expert_vram_bytes = std::size_t{12} << 30,
+                .scratch_and_graph_bytes = std::size_t{1} << 30,
+            });
+        }
+        ~LoopBackedEngine() noexcept override {
+            if (loop_) loop_->stop();
+        }
+        std::string_view model_id() const noexcept override { return "elastic-tsan"; }
+        int max_ctx_tokens() const noexcept override { return 2048; }
+        bool has_vision() const noexcept override { return false; }
+        int max_batch_slots() const noexcept override { return 4; }
+        void clear_caches(tier::TierMask mask) override { loop_->clear_caches(mask); }
+        LiveStats live_stats() const override {
+            const engine::LoopStats ls = loop_->stats();
+            LiveStats out{};
+            out.model_id = "elastic-tsan";
+            out.gpu_name = "RTX 4090";
+            out.vram_total_bytes = std::size_t{24} << 30;
+            out.vram_used_bytes = std::size_t{16} << 30;
+            out.max_ctx_tokens = 2048;
+            out.kv_format = kv::Format::fp8;
+            out.kv_mapped_pages = ls.kv.mapped_pages;
+            out.kv_reserved_pages = ls.kv.reserved_max_pages;
+            out.kv_bytes = static_cast<std::size_t>(std::max(0, ls.kv.mapped_pages)) * 4096u;
+            out.moe_cache_live_slots = ls.moe_cache_live_slots;
+            out.moe_cache_max_slots = ls.moe_cache_max_slots;
+            out.active_slots = ls.active_slots;
+            out.max_slots = ls.max_slots;
+            return out;
+        }
+        MemoryMap memory_map() const override {
+            const LiveStats st = live_stats();
+            const std::vector<LayerResidency> layers = loop_->layer_residency();
+            return engine::build_memory_map(engine::MemoryMapInput{
+                .stats = &st,
+                .plan = &plan_,
+                .device_index = 0,
+                .host_total_bytes = uint64_t{64} << 30,
+                .host_used_bytes = uint64_t{24} << 30,
+                .layer_residency = layers,
+            });
+        }
+        GenerateStats generate(
+            const Prompt& prompt, int max_new_tokens, const Sampling& sampling,
+            std::span<const int32_t> stop_ids,
+            const std::function<bool(std::span<const int32_t>)>& on_tokens, CancelToken cancel,
+            const std::function<void(int, int)>& on_prefill,
+            const std::function<void(std::span<const TokenLogprob>)>& on_logprobs,
+            const std::function<void(int, int)>& on_progress) override {
+            return loop_->generate(prompt, max_new_tokens, sampling, stop_ids, on_tokens, cancel,
+                                   on_prefill, on_logprobs, on_progress);
+        }
+
+      private:
+        ElasticLoopRuntime rt_;
+        std::unique_ptr<engine::Loop> loop_;
+        gpu::MemoryPlan plan_{};
+    };
+
+    const text::ChatFormat fmt = make_inkling2_test_format();
+    serve::ModelSpec spec{};
+    spec.id = "elastic-tsan";
+    spec.max_model_len = 2048;
+    serve::RouterOptions ropts{};
+    ropts.max_loaded_models = 1;
+    serve::ModelRouter router(std::vector<serve::ModelSpec>{spec}, ropts);
+    auto eng = std::make_unique<LoopBackedEngine>();
+    auto* eng_ptr = eng.get();
+    router.adopt_loaded("elastic-tsan", std::move(eng), fmt);
+
+    serve::ServerOptions sopts{};
+    sopts.model_id = "elastic-tsan";
+    serve::Server server(router, sopts);
+    SEPPIA_TEST_CHECK(server.bind("127.0.0.1", 0));
+    server.start();
+
+    std::atomic<bool> stop_readers{false};
+    std::atomic<int> bad_reads{0};
+    std::atomic<int> good_reads{0};
+    std::barrier gate(5);
+
+    std::vector<std::thread> readers;
+    readers.reserve(4);
+    for (int t = 0; t < 4; ++t) {
+        readers.emplace_back([&, t] {
+            httplib::Client cli("127.0.0.1", server.port());
+            cli.set_read_timeout(5, 0);
+            gate.arrive_and_wait();
+            while (!stop_readers.load(std::memory_order_acquire)) {
+                if (t % 2 == 0) {
+                    const auto res = cli.Get("/v1/stats");
+                    if (!res || res->status != 200) {
+                        bad_reads.fetch_add(1, std::memory_order_relaxed);
+                        continue;
+                    }
+                    const Json j = Json::parse(res->body);
+                    const auto& layers = j.at("memory_map").at("layers");
+                    if (!layers.is_array() || layers.size() != 2u ||
+                        layers[0].at("total").get<int>() != 256) {
+                        bad_reads.fetch_add(1, std::memory_order_relaxed);
+                    } else {
+                        good_reads.fetch_add(1, std::memory_order_relaxed);
+                    }
+                } else {
+                    const MemoryMap mm = eng_ptr->memory_map();
+                    if (mm.layers.size() != 2u || mm.layers[0].total_slots != 256) {
+                        bad_reads.fetch_add(1, std::memory_order_relaxed);
+                    } else {
+                        good_reads.fetch_add(1, std::memory_order_relaxed);
+                    }
+                }
+            }
+        });
+    }
+
+    gate.arrive_and_wait();
+    for (int i = 0; i < 8; ++i) {
+        std::vector<int32_t> prompt(static_cast<std::size_t>(260 + i * 16), 10 + i);
+        (void)eng_ptr->generate(Prompt{.ids = prompt}, 4, Sampling{}, {}, {}, {}, {}, {}, {});
+        if (i % 3 == 0) eng_ptr->clear_caches(tier::TierMask::l1_vram);
+    }
+    stop_readers.store(true, std::memory_order_release);
+    for (auto& th : readers) th.join();
+    SEPPIA_TEST_EQ(bad_reads.load(std::memory_order_acquire), 0);
+    SEPPIA_TEST_CHECK(good_reads.load(std::memory_order_acquire) >= 4);
+    server.stop();
+}
+
 }  // namespace
 
 int main() {
     return seppia::test::run("serve_stats_http", [] {
         test_http_endpoints_and_completions();
+        test_build_memory_map_host_unit();
+        test_serve_stats_live_elastic_vmm_tsan();
         test_queue_full_503();
         test_lazy_start_is_ready();
         test_per_model_sampling_defaults();

@@ -281,6 +281,8 @@ class SpillMoe {
     SpillStats stats() const noexcept;
 
     int layer_count() const noexcept;
+    int layer_id(int layer_index) const noexcept;
+    int num_experts(int layer_index) const noexcept;
     int live_slots(int layer_index) const noexcept;
     int max_slots(int layer_index) const noexcept;
     int crossover_tokens() const noexcept;

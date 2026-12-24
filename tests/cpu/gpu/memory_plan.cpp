@@ -3442,12 +3442,55 @@ void test_qwen4_40x256_ple_10_7g_pin_cap_22g() {
     req.max_decode_m = 4;
 
     const gpu::MemoryPlan mp = gpu::plan_memory(dev24, host, fp, req);
-    SEPPIA_TEST_CHECK(mp.is_feasible);
+    assert_plan_conservation(mp, dev24, fp);
     SEPPIA_TEST_CHECK(mp.cards[0].expert_slots_total > 0);
     SEPPIA_TEST_CHECK(mp.cards[0].expert_vram_bytes > 0);
     SEPPIA_TEST_CHECK(mp.fitted_ctx_tokens >= 65536);
     SEPPIA_TEST_CHECK(mp.kv_initial_mapped_pages > 0);
     SEPPIA_TEST_CHECK(mp.cards[0].estimated_free_vram_bytes >= mp.cards[0].vram_floor_bytes);
+    const std::size_t embed_pin_1 = mp.is_embed_host ? fp.embed_host_bytes(host.page_bytes) : 0;
+    const std::size_t total_pinned_1 =
+        mp.ple_host_ram_bytes + mp.expert_ram_bytes + embed_pin_1 + mp.host_kv_budget_bytes;
+    SEPPIA_TEST_CHECK(total_pinned_1 <= host.pin_limit_bytes);
+
+    gpu::ModelFootprint fp_nvme =
+        make_moe_footprint(40, 256, 8, 2600 * k_kib, 2 * k_gib, 512 * k_mib);
+    fp_nvme.aux_mmap_bytes = static_cast<std::size_t>(10.7 * static_cast<double>(k_gib));
+    fp_nvme.supports_ple_ram = true;
+    fp_nvme.lm_head_bytes = 512 * k_mib;
+    fp_nvme.supports_nvme_experts = true;
+    for (auto& layer : fp_nvme.moe_layers) {
+        layer.fetch_slots = 4;
+        layer.measure_tier = [](const gpu::LayerExpertFootprint& l, int vram_slots, int ram_slots,
+                                std::size_t gran, std::size_t page_bytes) -> gpu::TierBytes {
+            const std::size_t dev_b =
+                math::align_up(static_cast<std::size_t>(std::max(0, vram_slots)) * l.expert_slab_bytes,
+                               std::max<std::size_t>(1, gran));
+            const std::size_t ram_b =
+                vram::pin_charge(static_cast<std::size_t>(std::max(0, ram_slots)) * l.expert_slab_bytes,
+                                 std::max<std::size_t>(4096, page_bytes));
+            const std::size_t stage = vram::pin_charge(std::size_t{4} << 20,
+                                                       std::max<std::size_t>(4096, page_bytes));
+            return gpu::TierBytes{dev_b, ram_b, std::size_t{4} << 20, stage};
+        };
+    }
+    const std::array<gpu::DeviceSnapshot, 1> dev16{make_dev(0, 16, 15, false, false, true)};
+    gpu::PlanRequest req_ple_ram = req;
+    req_ple_ram.ple_io = PleIoPreference::ram;
+    const gpu::MemoryPlan mp2 = gpu::plan_memory(dev16, host, fp_nvme, req_ple_ram);
+    assert_plan_conservation(mp2, dev16, fp_nvme);
+    SEPPIA_TEST_EQ(mp2.resolved_ple_io, PleIoPreference::ram);
+    SEPPIA_TEST_CHECK(mp2.ple_host_ram_bytes >= fp_nvme.aux_mmap_bytes);
+    SEPPIA_TEST_CHECK(!mp2.expert_layers.empty());
+    bool saw_fetch_scratch = false;
+    for (const auto& el : mp2.expert_layers) {
+        if (el.fetch_scratch_slots > 0) saw_fetch_scratch = true;
+    }
+    SEPPIA_TEST_CHECK(saw_fetch_scratch);
+    const std::size_t embed_pin_2 = mp2.is_embed_host ? fp_nvme.embed_host_bytes(host.page_bytes) : 0;
+    const std::size_t total_pinned_2 =
+        mp2.ple_host_ram_bytes + mp2.expert_ram_bytes + embed_pin_2 + mp2.host_kv_budget_bytes;
+    SEPPIA_TEST_CHECK(total_pinned_2 <= host.pin_limit_bytes);
 }
 
 }  // namespace

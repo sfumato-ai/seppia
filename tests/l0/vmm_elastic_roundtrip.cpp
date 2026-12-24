@@ -15,6 +15,7 @@
 #include "kernels/rope/rope.h"
 #include "models/common/elastic_vmm.h"
 #include "models/common/graph.h"
+#include "models/common/spill_moe.h"
 #include "models/common/vision_vram.h"
 #include "models/inkling2/internal.h"
 #include "seppia/kv.h"
@@ -1233,6 +1234,72 @@ void test_vision_vram_guard_reclaim_order(const GpuContext& ctx) {
         SEPPIA_TEST_THROWS((void)models::VisionVramGuard::acquire(vctx, 16 * k_mib), std::runtime_error);
         vctx.query_free_vram_bytes = [] { return 24 * k_mib; };
         SEPPIA_TEST_CHECK(!models::VisionVramGuard::acquire(vctx, 16 * k_mib).borrowed_spill());
+    }
+    {
+        constexpr int k_experts = 8;
+        constexpr int k_vram_slots = 4;
+        constexpr int k_hidden = 1024;
+        constexpr int k_inter = 1024;
+        const std::size_t w13_stride =
+            static_cast<std::size_t>(2 * k_inter) * static_cast<std::size_t>(k_hidden / 32) * 17u;
+        const std::size_t w2_stride =
+            static_cast<std::size_t>(k_hidden) * static_cast<std::size_t>(k_inter / 32) * 17u;
+        std::vector<uint8_t> h_w13(static_cast<std::size_t>(k_experts) * w13_stride, 0u);
+        std::vector<uint8_t> h_w2(static_cast<std::size_t>(k_experts) * w2_stride, 0u);
+        kernels::Expert ex{};
+        ex.w13 = h_w13.data();
+        ex.w2 = h_w2.data();
+        ex.w13_format = kernels::ExpertFormat::mxfp4;
+        ex.w2_format = kernels::ExpertFormat::mxfp4;
+        ex.gate_up = kernels::GateUpLayout::interleaved;
+        ex.w13_layout = kernels::ExpertLayout::row_major;
+        ex.w2_layout = kernels::ExpertLayout::row_major;
+
+        models::SpillMoeConfig scfg{};
+        scfg.device_id = 0;
+        scfg.use_vmm = true;
+        scfg.layers.push_back(models::SpillMoeLayerDesc{
+            .layer = 0,
+            .vram_slots = k_vram_slots,
+            .w13_stride_bytes = w13_stride,
+            .w2_stride_bytes = w2_stride,
+            .host_experts = ex,
+            .shape = kernels::MoeShape{.hidden = k_hidden,
+                                       .inter = k_inter,
+                                       .experts = k_experts,
+                                       .top_k = 2},
+            .is_host_unpinned = true,
+        });
+        auto spill = models::SpillMoe::create(scfg, ctx.facts, ctx.stream.get());
+        SEPPIA_TEST_EQ(spill->layer_count(), 1);
+        SEPPIA_TEST_EQ(spill->num_experts(0), k_experts);
+        const models::ElasticCacheState ecs_before =
+            model::summarize_elastic_cache_state(model::MoeCacheBank{}, spill.get());
+        SEPPIA_TEST_EQ(ecs_before.layer_residency.size(), std::size_t{1});
+        SEPPIA_TEST_EQ(ecs_before.layer_residency[0].layer_idx, uint16_t{0});
+        SEPPIA_TEST_EQ(ecs_before.layer_residency[0].gpu_slots,
+                       static_cast<uint16_t>(k_vram_slots));
+        SEPPIA_TEST_EQ(ecs_before.layer_residency[0].total_slots,
+                       static_cast<uint16_t>(k_experts));
+        spill->fence_lending();
+        const std::size_t lent_bytes = spill->set_kv_lend_bytes(16 * k_mib, ctx.stream.get());
+        SEPPIA_TEST_CHECK(lent_bytes > 0);
+        const models::ElasticCacheState ecs_lent =
+            model::summarize_elastic_cache_state(model::MoeCacheBank{}, spill.get());
+        SEPPIA_TEST_EQ(ecs_lent.layer_residency[0].gpu_slots, uint16_t{2});
+        SEPPIA_TEST_EQ(ecs_lent.layer_residency[0].total_slots, static_cast<uint16_t>(k_experts));
+        SEPPIA_TEST_EQ(spill->set_kv_lend_bytes(0, ctx.stream.get()), std::size_t{0});
+        SEPPIA_TEST_EQ(spill->live_slots(0), k_vram_slots);
+
+        perf::state().reset();
+        models::VisionVramReclaimContext tight_ctx{};
+        tight_ctx.stream = ctx.stream.get();
+        tight_ctx.spill_moe = spill.get();
+        tight_ctx.required_floor = std::nullopt;
+        tight_ctx.query_free_vram_bytes = []() -> std::optional<std::size_t> { return 1 * k_mib; };
+        models::VisionVramGuard g = models::VisionVramGuard::acquire(tight_ctx, 256 * k_mib);
+        SEPPIA_TEST_CHECK(g.borrowed_spill());
+        SEPPIA_TEST_EQ(test::perf_note_count("vision_vram_tight"), std::size_t{1});
     }
     donor.release();
 }

@@ -155,6 +155,12 @@ void test_admin_auth_cors_csrf_body_cap_and_controls() {
     const auto adm_html = test::get_raw(adm, "/admin?lang=ja", 200);
     SEPPIA_TEST_CHECK(adm_html.body.find("\"locale\":\"ja\"") != std::string::npos);
     SEPPIA_TEST_CHECK(adm_html.get_header_value("Access-Control-Allow-Origin").empty());
+    for (const char* needle : {"view-memory", "mem-ledger", "layer-grid", "renderMem", "synthMap",
+                               "slots_used"}) {
+        SEPPIA_TEST_CHECK(adm_html.body.find(needle) != std::string::npos);
+    }
+    SEPPIA_TEST_CHECK(adm_html.body.find("pk.host.entries") == std::string::npos);
+    SEPPIA_TEST_CHECK(adm_html.body.find("pk.disk.entries") == std::string::npos);
 
     const auto st = test::get_raw(adm, "/v1/stats", 200, adm_hdr);
     SEPPIA_TEST_CHECK(st.get_header_value("Access-Control-Allow-Origin").empty());

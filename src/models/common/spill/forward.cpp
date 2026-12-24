@@ -1718,6 +1718,22 @@ int SpillMoe::layer_count() const noexcept {
     return impl_ != nullptr ? static_cast<int>(impl_->layers.size()) : 0;
 }
 
+int SpillMoe::layer_id(int layer_index) const noexcept {
+    if (impl_ == nullptr || layer_index < 0 ||
+        static_cast<std::size_t>(layer_index) >= impl_->layers.size()) {
+        return 0;
+    }
+    return impl_->layers[static_cast<std::size_t>(layer_index)].desc.layer;
+}
+
+int SpillMoe::num_experts(int layer_index) const noexcept {
+    if (impl_ == nullptr || layer_index < 0 ||
+        static_cast<std::size_t>(layer_index) >= impl_->layers.size()) {
+        return 0;
+    }
+    return impl_->layers[static_cast<std::size_t>(layer_index)].desc.shape.experts;
+}
+
 int SpillMoe::live_slots(int layer_index) const noexcept {
     if (impl_ == nullptr || layer_index < 0 ||
         static_cast<std::size_t>(layer_index) >= impl_->layers.size()) {

@@ -90,6 +90,7 @@ class FakeBatchRuntime final : public models::ModelRuntime {
 
     int grow_kv_pages(int target_pages) override {
         grow_kv_pages_calls.fetch_add(1, std::memory_order_relaxed);
+        if (on_grow_kv) on_grow_kv(target_pages);
         if (allow_kv_growth && !allow_kv_growth(target_pages)) return spec_.mapped_kv_pages;
         const int cap = grow_kv_pages_cap > 0 ? std::min(spec_.max_kv_pages, grow_kv_pages_cap)
                                               : spec_.max_kv_pages;
@@ -98,6 +99,7 @@ class FakeBatchRuntime final : public models::ModelRuntime {
     }
     int shrink_kv_pages(int target_pages) override {
         shrink_kv_pages_calls.fetch_add(1, std::memory_order_relaxed);
+        if (on_shrink_kv) on_shrink_kv(target_pages);
         spec_.mapped_kv_pages = std::max(0, std::min(spec_.mapped_kv_pages, target_pages));
         return spec_.mapped_kv_pages;
     }
@@ -526,6 +528,8 @@ class FakeBatchRuntime final : public models::ModelRuntime {
         on_prefill_batch;
     std::function<void(int32_t, const models::SlotSampling&)> on_sample_slot_logits;
     std::function<void(const models::BatchRequest&)> on_step_batch;
+    std::function<void(int)> on_grow_kv;
+    std::function<void(int)> on_shrink_kv;
     int grow_kv_pages_cap = 0;
     std::function<bool(int)> allow_kv_growth;
     std::atomic<int> grow_kv_pages_calls{0};
@@ -8661,7 +8665,43 @@ void test_loan_before_enqueue_race() {
     FakeBatchRuntime runtime(spec, 4096);
     runtime.kv_format_override = kv::Format::int8;
     runtime.init_batch_pool({4, 256, 32, 1, 0});
-    runtime.elastic_state_override = models::ElasticCacheState{8, 64, 16 * 1024};
+    runtime.elastic_state_override = models::ElasticCacheState{
+        .live_slots = 8,
+        .max_slots = 64,
+        .spill_lent_bytes = 16 * 1024,
+        .partial = true,
+        .layer_residency = {{0, 8, 64}},
+    };
+
+    std::atomic<int> in_flight_compute{0};
+    std::atomic<int> vmm_during_compute{0};
+    runtime.on_prefill = [&](const models::PrefillRequest&) {
+        in_flight_compute.fetch_add(1, std::memory_order_acq_rel);
+        in_flight_compute.fetch_sub(1, std::memory_order_acq_rel);
+    };
+    runtime.on_step_batch = [&](const models::BatchRequest&) {
+        in_flight_compute.fetch_add(1, std::memory_order_acq_rel);
+        in_flight_compute.fetch_sub(1, std::memory_order_acq_rel);
+    };
+    runtime.on_grow_kv = [&](int target_pages) {
+        if (in_flight_compute.load(std::memory_order_acquire) != 0) {
+            vmm_during_compute.fetch_add(1, std::memory_order_relaxed);
+        }
+        if (target_pages > 32) {
+            runtime.elastic_state_override.live_slots = 8;
+            runtime.elastic_state_override.spill_lent_bytes = 16 * 1024;
+        }
+    };
+    runtime.on_shrink_kv = [&](int target_pages) {
+        if (in_flight_compute.load(std::memory_order_acquire) != 0) {
+            vmm_during_compute.fetch_add(1, std::memory_order_relaxed);
+        }
+        if (target_pages <= 32) {
+            runtime.elastic_state_override.live_slots = 64;
+            runtime.elastic_state_override.spill_lent_bytes = 0;
+            runtime.elastic_state_override.partial = false;
+        }
+    };
 
     const engine::LoopConfig cfg{.prefill_chunk_tokens = 256,
                                  .min_park_tokens = 64,
@@ -8713,7 +8753,11 @@ void test_loan_before_enqueue_race() {
             });
         SEPPIA_TEST_CHECK(emitted[static_cast<std::size_t>(idx)] == solo_out);
     }
+    SEPPIA_TEST_EQ(vmm_during_compute.load(std::memory_order_acquire), 0);
     SEPPIA_TEST_CHECK(runtime.grow_kv_pages_calls.load(std::memory_order_acquire) >= 1);
+    loop.clear_caches(tier::TierMask::l1_vram);
+    SEPPIA_TEST_CHECK(runtime.shrink_kv_pages_calls.load(std::memory_order_acquire) >= 1);
+    SEPPIA_TEST_EQ(loop.stats().moe_cache_live_slots, 64);
     loop.kv_pool().verify_invariants();
     loop.stop();
 }

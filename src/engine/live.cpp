@@ -15,6 +15,7 @@
 #include "core/stream.h"
 #include "edit/edit.h"
 #include "engine/loop.h"
+#include "engine/memory_map.h"
 #include "engine/options.h"
 #include "engine/plan.h"
 #include "image/image.h"
@@ -643,6 +644,11 @@ class LiveEngine final : public Engine {
             st.resident_layers = plan.resident_layers;
             st.total_layers = plan.total_layers;
         }
+        kv_page_bytes_ = bspec.kv_page_bytes;
+        const int rt_chunk = runtime_->effective_prefill_chunk_tokens();
+        effective_prefill_chunk_tokens_ =
+            rt_chunk > 0 ? std::min(loop_cfg.prefill_chunk_tokens, rt_chunk)
+                         : loop_cfg.prefill_chunk_tokens;
         st.embed_on_host = plan.is_embed_host;
         st.kv_format = kv_format_;
         st.kv_bytes = bspec.kv_page_bytes > 0
@@ -651,7 +657,7 @@ class LiveEngine final : public Engine {
                           : runtime_->kv_bytes_for(runtime_->max_ctx_tokens());
         st.max_ctx_tokens = runtime_->max_ctx_tokens();
         st.used_ctx_tokens = 0;
-        st.prefill_chunk_tokens = loop_cfg.prefill_chunk_tokens;
+        st.prefill_chunk_tokens = effective_prefill_chunk_tokens_;
         st.active_slots = 0;
         st.max_slots = bspec.max_slots;
         st.preemptions = 0;
@@ -845,220 +851,42 @@ class LiveEngine final : public Engine {
             out.moe_cache_max_slots = ls.moe_cache_max_slots;
             out.kv_mapped_pages = ls.kv.mapped_pages;
             out.kv_reserved_pages = ls.kv.reserved_max_pages;
+            if (kv_page_bytes_ > 0) {
+                out.kv_bytes = static_cast<std::size_t>(std::max(0, ls.kv.mapped_pages)) *
+                               kv_page_bytes_;
+            }
             if (ls.kv_vmm_reserved_bytes > 0) {
                 out.kv_vmm_committed_bytes = ls.kv_vmm_committed_bytes;
                 out.kv_vmm_reserved_bytes = ls.kv_vmm_reserved_bytes;
             }
         }
-        if (runtime_) {
-            const models::BatchSpec bs = runtime_->batch_spec();
-            out.kv_bytes = static_cast<std::size_t>(std::max(0, bs.mapped_kv_pages)) *
-                           bs.kv_page_bytes;
-            const int rt_chunk = runtime_->effective_prefill_chunk_tokens();
-            if (rt_chunk > 0) {
-                out.prefill_chunk_tokens =
-                    out.prefill_chunk_tokens > 0 ? std::min(out.prefill_chunk_tokens, rt_chunk)
-                                                 : rt_chunk;
-            }
+        if (effective_prefill_chunk_tokens_ > 0) {
+            out.prefill_chunk_tokens = effective_prefill_chunk_tokens_;
         }
         if (store_) out.parking = store_->stats();
         out.perf_gates = snapshot_perf_gates();
-        out.memory_map = build_memory_map(out);
         return out;
     }
 
-    MemoryMap build_memory_map(const LiveStats& stats) const {
-        MemoryMap map{};
-        const gpu::CardAllocation* card =
-            committed_plan_.cards.empty() ? nullptr : &committed_plan_.cards.front();
-        const uint64_t vram_cap = committed_plan_.vram_budget_bytes.value_or(0);
-        const uint64_t vram_floor = card ? card->vram_floor_bytes : 0;
-        map.tiers.push_back(MemoryTierBudget{
-            .tier = MemoryTier::vram,
-            .label = "GPU " + std::to_string(device_index_) +
-                     (stats.gpu_name.empty() ? std::string{} : " · " + stats.gpu_name),
-            .total_bytes = stats.vram_total_bytes,
-            .used_bytes = stats.vram_used_bytes,
-            .budget_cap_bytes = vram_cap,
-            .floor_bytes = vram_floor,
-            .pinned_bytes = 0,
-        });
-
+    MemoryMap memory_map() const override {
+        const LiveStats stats = live_stats();
+        const std::vector<LayerResidency> layers =
+            loop_ ? loop_->layer_residency() : std::vector<LayerResidency>{};
         const HostMemInfo hmem = os::host_mem_info();
-        const auto pin_lim =
-            cuda::memory_ledger().inspect({admission::ResourceKind::pin, 0});
-        const uint64_t pinned_owned = pin_lim ? pin_lim->account.owned_bytes : 0;
+        const auto pin_lim = cuda::memory_ledger().inspect({admission::ResourceKind::pin, 0});
         const uint64_t host_used =
             hmem.total_bytes > hmem.available_bytes ? (hmem.total_bytes - hmem.available_bytes) : 0;
-        map.tiers.push_back(MemoryTierBudget{
-            .tier = MemoryTier::pinned_ram,
-            .label = "Host RAM",
-            .total_bytes = hmem.total_bytes,
-            .used_bytes = host_used,
-            .budget_cap_bytes = pin_lim && pin_lim->account.cap_bytes ? *pin_lim->account.cap_bytes
-                                                                      : 0,
-            .floor_bytes = 0,
-            .pinned_bytes = pinned_owned,
+        return engine::build_memory_map(engine::MemoryMapInput{
+            .stats = &stats,
+            .plan = &committed_plan_,
+            .device_index = device_index_,
+            .host_total_bytes = hmem.total_bytes,
+            .host_used_bytes = host_used,
+            .host_pin_cap_bytes =
+                pin_lim && pin_lim->account.cap_bytes ? *pin_lim->account.cap_bytes : 0,
+            .host_pinned_bytes = pin_lim ? pin_lim->account.owned_bytes : 0,
+            .layer_residency = layers,
         });
-
-        if (stats.parking.disk &&
-            (stats.parking.disk->budget_bytes > 0 || stats.parking.disk->used_bytes > 0)) {
-            map.tiers.push_back(MemoryTierBudget{
-                .tier = MemoryTier::disk,
-                .label = "NVMe L3",
-                .total_bytes = stats.parking.disk->budget_bytes,
-                .used_bytes = stats.parking.disk->used_bytes,
-                .budget_cap_bytes = stats.parking.disk->budget_bytes,
-                .floor_bytes = 0,
-                .pinned_bytes = 0,
-            });
-        }
-
-        if (card != nullptr) {
-            if (card->static_weights_bytes > 0) {
-                map.segments.push_back(MemorySegment{
-                    .tier = MemoryTier::vram,
-                    .kind = "weights",
-                    .owner = "core.weights",
-                    .label = "Dense + Attention Weights",
-                    .used_bytes = card->static_weights_bytes,
-                    .reserved_bytes = card->static_weights_bytes,
-                    .slots_used = static_cast<uint64_t>(std::max(0, stats.resident_layers)),
-                    .slots_max = static_cast<uint64_t>(std::max(0, stats.total_layers)),
-                });
-            }
-            if (card->expert_vram_bytes > 0 || stats.moe_cache_max_slots > 0) {
-                map.segments.push_back(MemorySegment{
-                    .tier = MemoryTier::vram,
-                    .kind = "moe_cache",
-                    .owner = "moe.cache",
-                    .label = "MoE Hot Expert Cache",
-                    .used_bytes = card->expert_vram_bytes,
-                    .reserved_bytes = card->expert_vram_bytes,
-                    .slots_used = static_cast<uint64_t>(std::max(0, stats.moe_cache_live_slots)),
-                    .slots_max = static_cast<uint64_t>(std::max(0, stats.moe_cache_max_slots)),
-                });
-            }
-            if (card->scratch_and_graph_bytes > 0) {
-                map.segments.push_back(MemorySegment{
-                    .tier = MemoryTier::vram,
-                    .kind = "scratch",
-                    .owner = "cuda.arena",
-                    .label = "Scratch Arenas & Graphs",
-                    .used_bytes = card->scratch_and_graph_bytes,
-                    .reserved_bytes = card->scratch_and_graph_bytes,
-                    .slots_used = static_cast<uint64_t>(std::max(0, stats.batch_size_current)),
-                    .slots_max = static_cast<uint64_t>(std::max(1, stats.batch_size_max)),
-                });
-            }
-        }
-        const uint64_t kv_committed =
-            stats.kv_vmm_committed_bytes > 0 ? stats.kv_vmm_committed_bytes : stats.kv_bytes;
-        const uint64_t kv_reserved =
-            std::max<uint64_t>(kv_committed, stats.kv_vmm_reserved_bytes);
-        if (kv_committed > 0 || kv_reserved > 0) {
-            map.segments.push_back(MemorySegment{
-                .tier = MemoryTier::vram,
-                .kind = "kv",
-                .owner = "kv.vmm",
-                .label = std::string("KV Cache L1 (") + std::string(kv::name_of(stats.kv_format)) +
-                         ")",
-                .used_bytes = kv_committed,
-                .reserved_bytes = kv_reserved,
-                .slots_used = static_cast<uint64_t>(std::max(0, stats.kv_mapped_pages)),
-                .slots_max = static_cast<uint64_t>(std::max(0, stats.kv_reserved_pages)),
-            });
-        }
-        if (stats.drafter_workspace_bytes > 0) {
-            map.segments.push_back(MemorySegment{
-                .tier = MemoryTier::vram,
-                .kind = "drafter",
-                .owner = "draft." + std::string(draft::name_of(stats.drafter)),
-                .label = stats.drafter_label.empty() ? "Speculative Drafter" : stats.drafter_label,
-                .used_bytes = stats.drafter_workspace_bytes,
-                .reserved_bytes = stats.drafter_workspace_bytes,
-                .slots_used = 0,
-                .slots_max = 0,
-            });
-        }
-        const uint64_t host_moe_bytes =
-            stats.spill.off_gpu_expert_bytes > 0 ? stats.spill.off_gpu_expert_bytes
-                                                 : committed_plan_.expert_ram_bytes;
-        if (host_moe_bytes > 0) {
-            map.segments.push_back(MemorySegment{
-                .tier = MemoryTier::pinned_ram,
-                .kind = "moe_spill",
-                .owner = "moe.spill",
-                .label = "Spilled MoE Experts",
-                .used_bytes = host_moe_bytes,
-                .reserved_bytes = host_moe_bytes,
-                .slots_used = static_cast<uint64_t>(std::max(0, stats.spill.spilled_layers)),
-                .slots_max = static_cast<uint64_t>(std::max(0, stats.total_layers)),
-            });
-        }
-        if (stats.parking.host &&
-            (stats.parking.host->used_bytes > 0 || stats.parking.host->budget_bytes > 0)) {
-            map.segments.push_back(MemorySegment{
-                .tier = MemoryTier::pinned_ram,
-                .kind = "kv",
-                .owner = "tier.l2",
-                .label = "Parked KV L2 (Host)",
-                .used_bytes = stats.parking.host->used_bytes,
-                .reserved_bytes =
-                    std::max(stats.parking.host->used_bytes, stats.parking.host->budget_bytes),
-                .slots_used = static_cast<uint64_t>(std::max(0, stats.parking.host->slots_used)),
-                .slots_max = 0,
-            });
-        }
-        if (committed_plan_.ple_host_ram_bytes > 0) {
-            map.segments.push_back(MemorySegment{
-                .tier = MemoryTier::pinned_ram,
-                .kind = "ple",
-                .owner = "io.stage",
-                .label = "PLE + Pinned Staging",
-                .used_bytes = committed_plan_.ple_host_ram_bytes,
-                .reserved_bytes = committed_plan_.ple_host_ram_bytes,
-                .slots_used = 0,
-                .slots_max = 0,
-            });
-        }
-        if (stats.parking.disk &&
-            (stats.parking.disk->used_bytes > 0 || stats.parking.disk->budget_bytes > 0)) {
-            map.segments.push_back(MemorySegment{
-                .tier = MemoryTier::disk,
-                .kind = "kv",
-                .owner = "tier.l3",
-                .label = "Parked KV L3 (NVMe)",
-                .used_bytes = stats.parking.disk->used_bytes,
-                .reserved_bytes =
-                    std::max(stats.parking.disk->used_bytes, stats.parking.disk->budget_bytes),
-                .slots_used = static_cast<uint64_t>(std::max(0, stats.parking.disk->slots_used)),
-                .slots_max = 0,
-            });
-        }
-
-        if (runtime_) {
-            if (const model::MoeCacheBank* bank = runtime_->expert_cache();
-                bank != nullptr && !bank->layers.empty()) {
-                map.layers.reserve(bank->layers.size());
-                for (std::size_t i = 0; i < bank->layers.size(); ++i) {
-                    const uint16_t live_s =
-                        i < bank->layer_live_slots.size()
-                            ? static_cast<uint16_t>(std::max(0, bank->layer_live_slots[i]))
-                            : static_cast<uint16_t>(std::max(0, bank->live_slots));
-                    const int max_s = i < bank->layer_max_slots.size()
-                                          ? bank->layer_max_slots[i]
-                                          : bank->layers[i].max_slots;
-                    const uint16_t total_s = static_cast<uint16_t>(std::max(0, max_s));
-                    map.layers.push_back(LayerResidency{
-                        .layer_idx = static_cast<uint16_t>(bank->layers[i].layer),
-                        .gpu_slots = live_s,
-                        .total_slots = total_s,
-                    });
-                }
-            }
-        }
-        return map;
     }
 
     GenerateStats generate(const Prompt& prompt, int max_new_tokens, const Sampling& sampling,
@@ -1301,6 +1129,8 @@ class LiveEngine final : public Engine {
 
     std::string model_id_;
     std::string drafter_off_reason_;
+    std::size_t kv_page_bytes_ = 0;
+    int effective_prefill_chunk_tokens_ = 0;
     gpu::MemoryPlan committed_plan_{};
     kv::Format kv_format_ = kv::Format::int8;
     tier::Fingerprint fingerprint_{};

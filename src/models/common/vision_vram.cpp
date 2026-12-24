@@ -116,7 +116,6 @@ VisionVramGuard VisionVramGuard::acquire(const VisionVramReclaimContext& ctx,
                 if (ctx.reservoir != nullptr && ctx.reservoir->cached_bytes() > 0) {
                     ctx.reservoir->clear();
                 }
-                if (!ctx.required_floor) return guard;
                 break;
             }
         }

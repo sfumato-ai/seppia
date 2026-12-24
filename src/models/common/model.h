@@ -148,14 +148,14 @@ struct ElasticCacheState {
     int max_slots = 0;
     std::size_t spill_lent_bytes = 0;
     bool partial = false;
+    std::vector<LayerResidency> layer_residency;
 
-    constexpr bool is_degraded() const noexcept {
+    bool is_degraded() const noexcept {
         return partial || (max_slots > 0 && live_slots < max_slots) || spill_lent_bytes > 0;
     }
 };
 
-static_assert(std::is_trivially_copyable_v<ElasticCacheState> &&
-              !std::is_polymorphic_v<ElasticCacheState>);
+static_assert(!std::is_polymorphic_v<ElasticCacheState>);
 
 struct SpecStats {
     int generated_tokens = 0;

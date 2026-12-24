@@ -278,6 +278,11 @@ LoopStats Loop::stats() const {
     };
 }
 
+std::vector<LayerResidency> Loop::layer_residency() const {
+    std::lock_guard lock(gauges_mu_);
+    return cache_state_.layer_residency;
+}
+
 void Loop::publish_live_prefill(int64_t now_ns, int tokens, double dur_s) noexcept {
     const double rate = prefill_rate_window_.record(now_ns, tokens, dur_s);
     live_prefill_tok_s_bits_.store(std::bit_cast<uint64_t>(rate), std::memory_order_release);

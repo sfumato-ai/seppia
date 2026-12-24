@@ -1149,6 +1149,69 @@ class WebUiReasoningTests(unittest.TestCase):
             if m["role"] == "assistant":
                 self.assertNotIn("reasoning_content", m)
 
+    def test_16_admin_memory_view_render_and_synth_map(self) -> None:
+        admin_html = (ROOT / "web" / "admin.html").read_text(encoding="utf-8")
+        for needle in ("view-memory", "mem-ledger", "layer-grid", "renderMem", "synthMap"):
+            self.assertIn(needle, admin_html)
+        self.assertNotIn("pk.host.entries", admin_html)
+        self.assertNotIn("pk.disk.entries", admin_html)
+
+        parser = _HtmlSnapshotParser()
+        parser.feed(admin_html)
+        scripts = [s for s in parser.scripts if "function synthMap" in s and "function renderMem" in s]
+        self.assertEqual(len(scripts), 1)
+        src = scripts[0]
+        start = src.index("function synthMap(s)")
+        end = src.index("function applyStats(s)")
+        snippet = src[start:end]
+
+        js = (
+            "const KC = { weights: 'c-ac', moe_cache: 'c-ok', scratch: 'c-wn', kv: 'c-cy', drafter: 'c-in', moe_spill: 'c-wn', ple: 'c-in' };\n"
+            "const gb = (b) => `${(b / (1024 ** 3)).toFixed(1)}G`;\n"
+            "const nodes = {};\n"
+            "const mk = (tag, cls) => ({ tag, cls, children: [], innerHTML: '', textContent: '', classList: { toggle() {} }, append(...a) { this.children.push(...a); }, appendChild(a) { this.children.push(a); } });\n"
+            "const $ = (id) => (nodes[id] ||= mk('div', ''));\n"
+            "const tx = (id, v) => { $(id).textContent = v; };\n"
+            "const ih = (id, v) => { $(id).innerHTML = v; };\n"
+            "const led = (el, n, segs) => { el.led = { n, segs }; };\n"
+            "const rows = [];\n"
+            "const addRow = (tb, cols) => { rows.push(cols); };\n"
+            + snippet + "\n"
+            "const sFull = { gpu: { name: 'RTX 4090', vram_total_bytes: 24 * (1024 ** 3), vram_used_bytes: 20 * (1024 ** 3) },\n"
+            "  memory_map: {\n"
+            "    tiers: [\n"
+            "      { tier: 'vram', label: 'GPU 0 · RTX 4090', total_bytes: 24 * (1024 ** 3), used_bytes: 20 * (1024 ** 3), floor_bytes: 512 * (1024 ** 2) },\n"
+            "      { tier: 'pinned_ram', label: 'Host RAM', total_bytes: 64 * (1024 ** 3), used_bytes: 28 * (1024 ** 3), pinned_bytes: 16 * (1024 ** 3) },\n"
+            "      { tier: 'disk', label: 'NVMe L3', total_bytes: 8 * (1024 ** 3), used_bytes: 1 * (1024 ** 3) },\n"
+            "    ],\n"
+            "    segments: [\n"
+            "      { tier: 'vram', kind: 'moe_cache', owner: 'moe.cache', label: 'MoE Hot', used_bytes: 14 * (1024 ** 3), reserved_bytes: 14 * (1024 ** 3), slots_used: 242, slots_max: 256 },\n"
+            "      { tier: 'disk', kind: 'kv', owner: 'tier.l3', label: 'KV L3', used_bytes: 1 * (1024 ** 3), reserved_bytes: 8 * (1024 ** 3), slots_used: 3, slots_max: 0 },\n"
+            "    ],\n"
+            "    layers: [{ l: 0, gpu: 242, total: 256 }, { l: 1, gpu: 241, total: 256 }],\n"
+            "  } };\n"
+            "renderMem(sFull);\n"
+            "const synth = synthMap({\n"
+            "  gpu: { name: 'RTX', vram_total_bytes: 16 * (1024 ** 3), vram_used_bytes: 8 * (1024 ** 3) },\n"
+            "  kv: { format: 'fp8', bytes: 1 * (1024 ** 3), mapped_pages: 64, reserved_pages: 256 },\n"
+            "  system: { ram_total_bytes: 32 * (1024 ** 3), ram_used_bytes: 12 * (1024 ** 3) },\n"
+            "  parking: { host: { used_bytes: 512 * (1024 ** 2), budget_bytes: 2 * (1024 ** 3), slots_used: 7 },\n"
+            "             disk: { used_bytes: 1 * (1024 ** 3), budget_bytes: 4 * (1024 ** 3), slots_used: 5 } },\n"
+            "});\n"
+            "console.log(JSON.stringify({ rows, layerCount: nodes['layer-grid'].children.length, layer0: nodes['layer-grid'].children[0].innerHTML, synth }));\n"
+        )
+        runtime = _find_js_runtime()
+        proc = subprocess.run([*runtime, "-e", js], capture_output=True, text=True, check=True)
+        out = json.loads(proc.stdout)
+        self.assertEqual(out["layerCount"], 2)
+        self.assertIn("242/256", out["layer0"])
+        self.assertEqual(len(out["rows"]), 2)
+        self.assertEqual(out["rows"][0][5], "242/256")
+        synth_l2 = [seg for seg in out["synth"]["segments"] if seg["owner"] == "tier.l2"][0]
+        synth_l3 = [seg for seg in out["synth"]["segments"] if seg["owner"] == "tier.l3"][0]
+        self.assertEqual(synth_l2["slots_used"], 7)
+        self.assertEqual(synth_l3["slots_used"], 5)
+
 
 if __name__ == "__main__":
     unittest.main()

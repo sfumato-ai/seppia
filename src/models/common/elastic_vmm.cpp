@@ -407,9 +407,24 @@ models::ElasticCacheState summarize_elastic_cache_state(const MoeCacheBank& bank
     if (spill != nullptr) {
         out.spill_lent_bytes = spill->lent_bytes();
         const int n = spill->layer_count();
+        try {
+            out.layer_residency.reserve(static_cast<std::size_t>(std::max(0, n)));
+        } catch (...) {
+        }
         for (int i = 0; i < n; ++i) {
-            out.live_slots += spill->live_slots(i);
-            out.max_slots += spill->max_slots(i);
+            const int live = spill->live_slots(i);
+            const int cap = spill->max_slots(i);
+            const int total = std::max(cap, spill->num_experts(i));
+            out.live_slots += live;
+            out.max_slots += cap;
+            try {
+                out.layer_residency.push_back(LayerResidency{
+                    .layer_idx = static_cast<uint16_t>(std::max(0, spill->layer_id(i))),
+                    .gpu_slots = static_cast<uint16_t>(std::max(0, live)),
+                    .total_slots = static_cast<uint16_t>(std::max(0, total)),
+                });
+            } catch (...) {
+            }
         }
         return out;
     }
@@ -417,6 +432,25 @@ models::ElasticCacheState summarize_elastic_cache_state(const MoeCacheBank& bank
         out.live_slots = bank.live_slots;
         out.max_slots = bank.max_slots;
         out.partial = bank.is_degraded();
+        try {
+            out.layer_residency.reserve(bank.layers.size());
+            for (std::size_t i = 0; i < bank.layers.size(); ++i) {
+                const int live = i < bank.layer_live_slots.size() ? bank.layer_live_slots[i]
+                                                                  : bank.live_slots;
+                const int total =
+                    (i < bank.tables.size() && bank.tables[i] != nullptr &&
+                     bank.tables[i]->experts > 0)
+                        ? bank.tables[i]->experts
+                        : (i < bank.layer_max_slots.size() ? bank.layer_max_slots[i]
+                                                           : bank.layers[i].max_slots);
+                out.layer_residency.push_back(LayerResidency{
+                    .layer_idx = static_cast<uint16_t>(std::max(0, bank.layers[i].layer)),
+                    .gpu_slots = static_cast<uint16_t>(std::max(0, live)),
+                    .total_slots = static_cast<uint16_t>(std::max(0, total)),
+                });
+            }
+        } catch (...) {
+        }
     }
     return out;
 }

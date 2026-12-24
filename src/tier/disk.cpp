@@ -862,7 +862,10 @@ class DiskStore final : public Store {
         for (const std::filesystem::path& p : plan.foreign_victims) {
             std::filesystem::remove(p, ec);
         }
-        if (plan.evicted_lru) perf::state().note("tier_disk_lru_evict", "disk KV parking evicted LRU conversation");
+        if (plan.evicted_lru) {
+            perf::state().note("tier_disk_lru_evict", "disk KV parking evicted LRU conversation",
+                               perf::NoteSeverity::info);
+        }
     }
 
     std::size_t pick_lru_victim_locked(bool allow_warmed_prefix,
@@ -909,7 +912,8 @@ class DiskStore final : public Store {
         const std::size_t best =
             pick_lru_victim_locked(allow_warmed_prefix, protected_path, protected_id);
         if (best == slots_.size() || !erase_at_locked(best)) return false;
-        perf::state().note("tier_disk_lru_evict", "disk KV parking evicted LRU conversation");
+        perf::state().note("tier_disk_lru_evict", "disk KV parking evicted LRU conversation",
+                           perf::NoteSeverity::info);
         return true;
     }
 
@@ -1161,7 +1165,8 @@ class DiskStore final : public Store {
                     ++swept_files;
                     swept_bytes += sz;
                     perf::state().note("tier_disk_lru_evict",
-                                       "disk KV parking evicted LRU conversation");
+                                       "disk KV parking evicted LRU conversation",
+                                       perf::NoteSeverity::info);
                 }
             } else if (!evict_lru_locked(true)) {
                 break;
