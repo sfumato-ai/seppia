@@ -1318,6 +1318,7 @@ if(SEPPIA_BUILD_TESTS)
   set_tests_properties(text_multiturn_chat_matrix text_tool_matrix release_matrix
                        models_footprint_conservation planner_properties placement_frontier
                        PROPERTIES TIMEOUT 360)
+  set_tests_properties(text_jinja_tokenizer_dos engine_loop PROPERTIES RUN_SERIAL TRUE)
 
   set_tests_properties(
     core_admission
