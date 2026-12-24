@@ -99,7 +99,28 @@ class Loader {
     }
 
     bool can_fuse_parts(std::span<const std::string> names, bool check_input_scale) const {
-        return muse_glimmer::can_fuse_parts(bundle_, names, check_input_scale);
+        if (!muse_glimmer::can_fuse_parts(bundle_, names, check_input_scale)) return false;
+        if (sources.gguf) return true;
+        const checkpoint::TensorInfo* t0 = bundle_.find(names[0]);
+        if (t0 == nullptr || t0->storage != weights::Storage::fp8_e4m3) return true;
+        const std::string stem0(lora::strip_weight_suffix(names[0]));
+        const bool is_block0 = bundle_.contains(stem0 + ".weight_scale_inv");
+        const bool is_row0 = !is_block0 && bundle_.contains(stem0 + ".weight_scale");
+        if (!is_block0 && !is_row0) return false;
+        for (std::size_t i = 0; i < names.size(); ++i) {
+            const checkpoint::TensorInfo* ti = bundle_.find(names[i]);
+            if (ti == nullptr || ti->storage != weights::Storage::fp8_e4m3) return false;
+            const std::string si(lora::strip_weight_suffix(names[i]));
+            const bool is_block = bundle_.contains(si + ".weight_scale_inv");
+            const bool is_row = !is_block && bundle_.contains(si + ".weight_scale");
+            if (is_block != is_block0 || is_row != is_row0) return false;
+            if (is_block0 && lora_ == nullptr) {
+                if (ti->shape.size() != 2 || (ti->shape[0] % 128) != 0 || (ti->shape[1] % 128) != 0) {
+                    return false;
+                }
+            }
+        }
+        return true;
     }
 
     void init_lora() {
@@ -312,25 +333,100 @@ class Loader {
         }
 
         const checkpoint::TensorInfo& t0 = bundle_.require(names[0]);
-        if (!sources.gguf && t0.storage == weights::Storage::fp8_e4m3 && has_lora_target) {
+        if (!sources.gguf && t0.storage == weights::Storage::fp8_e4m3) {
             const std::string stem0(lora::strip_weight_suffix(names[0]));
             const bool is_block = bundle_.contains(stem0 + ".weight_scale_inv");
             const bool is_row = !is_block && bundle_.contains(stem0 + ".weight_scale");
             SEPPIA_CHECK(is_block || is_row,
-                         "muse_glimmer::load: missing FP8 scale tensor for LoRA target " +
-                             std::string(lora_key));
-            const std::size_t bf16_b =
-                static_cast<std::size_t>(total_rows) * static_cast<std::size_t>(cols) *
-                sizeof(uint16_t);
-            void* dst = heap_.alloc(bf16_b, k_align);
-            std::size_t dst_row_off = 0;
+                         "muse_glimmer::load: missing FP8 scale tensor for " + names[0]);
+            if (has_lora_target) {
+                const std::size_t bf16_b =
+                    static_cast<std::size_t>(total_rows) * static_cast<std::size_t>(cols) *
+                    sizeof(uint16_t);
+                void* dst = heap_.alloc(bf16_b, k_align);
+                std::size_t dst_row_off = 0;
+                for (std::size_t i = 0; i < names.size(); ++i) {
+                    const checkpoint::TensorInfo& ti = bundle_.require(names[i]);
+                    const std::string si(lora::strip_weight_suffix(names[i]));
+                    const std::size_t p_elems =
+                        static_cast<std::size_t>(part_rows[i]) * static_cast<std::size_t>(cols);
+                    std::vector<float> scales = bundle_.read_f32(
+                        is_block ? (si + ".weight_scale_inv") : (si + ".weight_scale"));
+                    if (!is_block && scales.size() == 1u) {
+                        scales.assign(static_cast<std::size_t>(part_rows[i]), scales[0]);
+                    }
+                    const std::size_t expect_scales =
+                        is_block ? (static_cast<std::size_t>(math::ceil_div(part_rows[i], 128)) *
+                                    static_cast<std::size_t>(math::ceil_div(cols, 128)))
+                                 : static_cast<std::size_t>(part_rows[i]);
+                    SEPPIA_CHECK(ti.bytes == p_elems && scales.size() == expect_scales,
+                                 "muse_glimmer::load: FP8 LoRA base size mismatch for " + names[i]);
+                    const std::size_t w_a = math::align_up(ti.bytes, k_align);
+                    const std::size_t s_b = scales.size() * sizeof(float);
+                    const std::size_t s_a = math::align_up(s_b, k_align);
+                    auto* raw_base = static_cast<std::byte*>(ensure_stage(raw_stage_, w_a + s_a));
+                    const cuda::UploadSlice sl = make_upload_slice(ti, raw_base);
+                    uploader_.upload(std::span<const cuda::UploadSlice>(&sl, 1), stream_);
+                    CUDA_CHECK(cudaMemcpyAsync(raw_base + w_a, scales.data(), s_b,
+                                               cudaMemcpyHostToDevice, stream_));
+                    const weights::Dense src{
+                        raw_base,
+                        raw_base + w_a,
+                        nullptr,
+                        nullptr,
+                        part_rows[i],
+                        cols,
+                        0,
+                        is_block ? weights::DenseFormat::fp8_block : weights::DenseFormat::fp8,
+                    };
+                    kernels::dense::dequant_rows(
+                        src,
+                        static_cast<std::byte*>(dst) +
+                            dst_row_off * static_cast<std::size_t>(cols) * sizeof(uint16_t),
+                        stream_);
+                    dst_row_off += static_cast<std::size_t>(part_rows[i]);
+                }
+                cuda::sync_setup(stream_);
+                fold_lora_bf16(lora_key, dst, total_rows, cols);
+                weights::Dense out{};
+                out.data = dst;
+                out.rows = total_rows;
+                out.cols = cols;
+                out.format = weights::DenseFormat::bf16;
+                record_format(weights::DenseFormat::bf16);
+                return out;
+            }
+
+            if (is_block && names.size() > 1u) {
+                SEPPIA_CHECK((cols % 128) == 0,
+                             "muse_glimmer::load: stacked fp8_block requires cols % 128 == 0");
+                for (int pr : part_rows) {
+                    SEPPIA_CHECK(
+                        (pr % 128) == 0,
+                        "muse_glimmer::load: stacked fp8_block requires part_rows % 128 == 0");
+                }
+            }
+            const std::size_t total_w_bytes =
+                static_cast<std::size_t>(total_rows) * static_cast<std::size_t>(cols);
+            const std::size_t total_scales =
+                is_block ? (static_cast<std::size_t>(math::ceil_div(total_rows, 128)) *
+                            static_cast<std::size_t>(math::ceil_div(cols, 128)))
+                         : static_cast<std::size_t>(total_rows);
+            void* w_dst = heap_.alloc(total_w_bytes, k_align);
+            void* s_dst = heap_.alloc(total_scales * sizeof(float), k_align);
+
+            std::size_t w_off = 0;
+            std::vector<cuda::UploadSlice> slices;
+            slices.reserve(names.size());
+            std::vector<float> all_scales;
+            all_scales.reserve(total_scales);
             for (std::size_t i = 0; i < names.size(); ++i) {
                 const checkpoint::TensorInfo& ti = bundle_.require(names[i]);
                 const std::string si(lora::strip_weight_suffix(names[i]));
                 const std::size_t p_elems =
                     static_cast<std::size_t>(part_rows[i]) * static_cast<std::size_t>(cols);
-                std::vector<float> scales =
-                    bundle_.read_f32(is_block ? (si + ".weight_scale_inv") : (si + ".weight_scale"));
+                std::vector<float> scales = bundle_.read_f32(
+                    is_block ? (si + ".weight_scale_inv") : (si + ".weight_scale"));
                 if (!is_block && scales.size() == 1u) {
                     scales.assign(static_cast<std::size_t>(part_rows[i]), scales[0]);
                 }
@@ -339,40 +435,26 @@ class Loader {
                                 static_cast<std::size_t>(math::ceil_div(cols, 128)))
                              : static_cast<std::size_t>(part_rows[i]);
                 SEPPIA_CHECK(ti.bytes == p_elems && scales.size() == expect_scales,
-                             "muse_glimmer::load: FP8 LoRA base size mismatch for " + names[i]);
-                const std::size_t w_a = math::align_up(ti.bytes, k_align);
-                const std::size_t s_b = scales.size() * sizeof(float);
-                const std::size_t s_a = math::align_up(s_b, k_align);
-                auto* raw_base = static_cast<std::byte*>(ensure_stage(raw_stage_, w_a + s_a));
-                const cuda::UploadSlice sl = make_upload_slice(ti, raw_base);
-                uploader_.upload(std::span<const cuda::UploadSlice>(&sl, 1), stream_);
-                CUDA_CHECK(cudaMemcpyAsync(raw_base + w_a, scales.data(), s_b,
-                                           cudaMemcpyHostToDevice, stream_));
-                const weights::Dense src{
-                    raw_base,
-                    raw_base + w_a,
-                    nullptr,
-                    nullptr,
-                    part_rows[i],
-                    cols,
-                    0,
-                    is_block ? weights::DenseFormat::fp8_block : weights::DenseFormat::fp8,
-                };
-                kernels::dense::dequant_rows(
-                    src,
-                    static_cast<std::byte*>(dst) +
-                        dst_row_off * static_cast<std::size_t>(cols) * sizeof(uint16_t),
-                    stream_);
-                dst_row_off += static_cast<std::size_t>(part_rows[i]);
+                             "muse_glimmer::load: FP8 tensor/scale size mismatch for " + names[i]);
+                slices.push_back(make_upload_slice(ti, static_cast<std::byte*>(w_dst) + w_off));
+                all_scales.insert(all_scales.end(), scales.begin(), scales.end());
+                w_off += p_elems;
             }
+            SEPPIA_CHECK(all_scales.size() == total_scales,
+                         "muse_glimmer::load: FP8 scale total mismatch for " + names[0]);
+            uploader_.upload(slices, stream_);
+            CUDA_CHECK(cudaMemcpyAsync(s_dst, all_scales.data(), total_scales * sizeof(float),
+                                       cudaMemcpyHostToDevice, stream_));
             cuda::sync_setup(stream_);
-            fold_lora_bf16(lora_key, dst, total_rows, cols);
+            const weights::DenseFormat fmt =
+                is_block ? weights::DenseFormat::fp8_block : weights::DenseFormat::fp8;
             weights::Dense out{};
-            out.data = dst;
+            out.data = w_dst;
+            out.scales = s_dst;
             out.rows = total_rows;
             out.cols = cols;
-            out.format = weights::DenseFormat::bf16;
-            record_format(weights::DenseFormat::bf16);
+            out.format = fmt;
+            record_format(fmt);
             return out;
         }
         if (t0.storage == weights::Storage::nvfp4_ggml) {
@@ -667,6 +749,16 @@ class Loader {
             }
             if (const checkpoint::TensorInfo* ti = bundle_.find(name); ti != nullptr) {
                 total += ti->bytes;
+                if (!sources.gguf && ti->storage == weights::Storage::fp8_e4m3) {
+                    const std::string stem(lora::strip_weight_suffix(name));
+                    if (bundle_.contains(stem + ".weight_scale_inv")) {
+                        total += static_cast<std::size_t>(math::ceil_div(rows, 128)) *
+                                 static_cast<std::size_t>(math::ceil_div(cols, 128)) *
+                                 sizeof(float);
+                    } else if (bundle_.contains(stem + ".weight_scale")) {
+                        total += static_cast<std::size_t>(rows) * sizeof(float);
+                    }
+                }
             }
         };
         const std::string head_name = sources.resolve("lm_head.weight", "output.weight");

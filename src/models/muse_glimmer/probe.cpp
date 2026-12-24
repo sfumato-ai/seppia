@@ -144,9 +144,21 @@ gpu::ModelFootprint compute_footprint(const FootprintProbeInput& in) {
     FootprintProbeInput eff = in;
     eff.config = arch.to_model_config();
     auto select = [](DenseTensor& tensor, const FootprintProbeInput& input,
-                     const checkpoint::Bundle&) {
-        if (tensor.role == DenseRole::embed) return tensor.encoded();
+                     const checkpoint::Bundle& bundle) {
         if (f32_vector(tensor.src.name)) return model::vector_planes<float>(tensor.src.numel());
+        if (!tensor.floating() && tensor.src.source_container == weights::Container::safetensors) {
+            FootprintProbeInput native_in = input;
+            native_in.profile.precision.dense = weights::DenseFormat::bf16;
+            if (const auto* target = tensor.folded_linear()) {
+                return folded_layout(tensor, *target, native_in, bundle,
+                                     ProjectionPolicy{.native_fp8 = true});
+            }
+            if (auto scaled = scaled_projection_layout(
+                    tensor, native_in, bundle, ProjectionPolicy{.native_fp8 = true})) {
+                return *scaled;
+            }
+        }
+        if (tensor.role == DenseRole::embed) return tensor.encoded();
         if (tensor.floating() && tensor.role == DenseRole::dense) {
             return tensor.row_quant(input.profile.precision.dense);
         }

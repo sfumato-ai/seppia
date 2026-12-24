@@ -1,11 +1,17 @@
 #include "l0_common.h"
 
+#include "core/convert.h"
 #include "core/cuda_check.h"
 #include "core/memory.h"
+#include "core/os.h"
+#include "kernels/blas/blas.h"
 #include "kernels/head/head.h"
 #include "kernels/norm/norm.h"
+#include "models/common/registry.h"
 #include "models/muse_glimmer/arch.h"
+#include "models/muse_glimmer/internal.h"
 #include "models/muse_glimmer/kernels.h"
+#include "models/muse_glimmer/probe.h"
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
@@ -15,7 +21,11 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <limits>
+#include <sstream>
+#include <string>
 #include <vector>
 
 using namespace seppia;
@@ -265,6 +275,362 @@ void test_apply_edit_bf16() {
     }
 }
 
+struct StEntry {
+    std::string name;
+    std::string dtype;
+    std::vector<int64_t> shape;
+    std::vector<std::byte> bytes;
+};
+
+void write_safetensors_raw(const std::filesystem::path& path, const std::vector<StEntry>& entries) {
+    std::ostringstream hdr;
+    hdr << "{";
+    std::size_t off = 0;
+    for (std::size_t i = 0; i < entries.size(); ++i) {
+        const StEntry& e = entries[i];
+        if (i > 0) hdr << ",";
+        hdr << "\"" << e.name << "\":{\"dtype\":\"" << e.dtype << "\",\"shape\":[";
+        for (std::size_t d = 0; d < e.shape.size(); ++d) {
+            if (d > 0) hdr << ",";
+            hdr << e.shape[d];
+        }
+        hdr << "],\"data_offsets\":[" << off << "," << (off + e.bytes.size()) << "]}";
+        off += e.bytes.size();
+    }
+    hdr << "}";
+    const std::string hdr_str = hdr.str();
+    const uint64_t hdr_len = static_cast<uint64_t>(hdr_str.size());
+    std::ofstream out(path, std::ios::binary | std::ios::trunc);
+    out.write(reinterpret_cast<const char*>(&hdr_len), 8);
+    out.write(hdr_str.data(), static_cast<std::streamsize>(hdr_str.size()));
+    for (const StEntry& e : entries) {
+        out.write(reinterpret_cast<const char*>(e.bytes.data()),
+                  static_cast<std::streamsize>(e.bytes.size()));
+    }
+}
+
+void write_muse_config(const std::filesystem::path& dir, int hidden, int layers, int q_heads,
+                       int kv_heads, int head_dim, int inter, int vocab, int win) {
+    std::ostringstream cfg;
+    cfg << "{\n"
+        << "  \"architectures\": [\"MuseGlimmerForConditionalGeneration\"],\n"
+        << "  \"model_type\": \"muse_glimmer\",\n"
+        << "  \"text_config\": {\n"
+        << "    \"model_type\": \"muse_glimmer_text\",\n"
+        << "    \"hidden_size\": " << hidden << ",\n"
+        << "    \"num_hidden_layers\": " << layers << ",\n"
+        << "    \"num_attention_heads\": " << q_heads << ",\n"
+        << "    \"num_key_value_heads\": " << kv_heads << ",\n"
+        << "    \"head_dim\": " << head_dim << ",\n"
+        << "    \"intermediate_size\": " << inter << ",\n"
+        << "    \"vocab_size\": " << vocab << ",\n"
+        << "    \"sliding_window\": " << win << ",\n"
+        << "    \"max_position_embeddings\": 512,\n"
+        << "    \"rms_norm_eps\": 1e-5,\n"
+        << "    \"post_norm_eps\": 1e-8,\n"
+        << "    \"qk_scale_factor\": 3.87,\n"
+        << "    \"output_multiplier\": 0.19611613513818404,\n"
+        << "    \"final_logit_softcapping\": 20.0,\n"
+        << "    \"layer_types\": [\"sliding_attention\", \"full_attention\"],\n"
+        << "    \"layer_rope_theta\": [500000.0, 0.0]\n"
+        << "  }\n"
+        << "}\n";
+    std::ofstream(dir / "config.json") << cfg.str();
+}
+
+StEntry make_f32_entry(const std::string& name, std::vector<int64_t> shape, float val) {
+    std::size_t n = 1;
+    for (int64_t d : shape) n *= static_cast<std::size_t>(d);
+    std::vector<std::byte> b(n * 4);
+    for (std::size_t i = 0; i < n; ++i) std::memcpy(b.data() + i * 4, &val, 4);
+    return {name, "F32", std::move(shape), std::move(b)};
+}
+
+StEntry make_bf16_entry(const std::string& name, std::vector<int64_t> shape, float amp,
+                        uint32_t salt) {
+    std::size_t n = 1;
+    for (int64_t d : shape) n *= static_cast<std::size_t>(d);
+    std::vector<std::byte> b(n * 2);
+    for (std::size_t i = 0; i < n; ++i) {
+        const float v = amp * std::sin(static_cast<float>((i * 7 + salt) % 251) * 0.19f);
+        const uint16_t h = f32_to_bf16(v);
+        std::memcpy(b.data() + i * 2, &h, 2);
+    }
+    return {name, "BF16", std::move(shape), std::move(b)};
+}
+
+void append_fp8_block_and_ref(std::vector<StEntry>& mixed, std::vector<StEntry>& ref_bf16,
+                              const std::string& stem, int rows, int cols, uint32_t salt) {
+    const int br = (rows + 127) / 128;
+    const int bc = (cols + 127) / 128;
+    std::vector<std::byte> codes(static_cast<std::size_t>(rows) * cols);
+    std::vector<float> scales(static_cast<std::size_t>(br) * bc);
+    for (int r = 0; r < br; ++r) {
+        for (int c = 0; c < bc; ++c) {
+            scales[static_cast<std::size_t>(r * bc + c)] =
+                0.015f + 0.005f * static_cast<float>((r * 3 + c + salt) % 5);
+        }
+    }
+    std::vector<std::byte> bf16_bytes(static_cast<std::size_t>(rows) * cols * 2);
+    for (int r = 0; r < rows; ++r) {
+        for (int c = 0; c < cols; ++c) {
+            const float raw =
+                2.0f * std::sin(static_cast<float>((r * 13 + c * 5 + salt) % 199) * 0.23f);
+            const uint8_t q = seppia::f32_to_fp8_e4m3(raw);
+            const std::size_t idx = static_cast<std::size_t>(r) * cols + static_cast<std::size_t>(c);
+            codes[idx] = static_cast<std::byte>(q);
+            const float sc = scales[static_cast<std::size_t>((r / 128) * bc + (c / 128))];
+            const uint16_t bf = f32_to_bf16(seppia::fp8_e4m3_to_f32(q) * sc);
+            std::memcpy(bf16_bytes.data() + idx * 2, &bf, 2);
+        }
+    }
+    std::vector<std::byte> scale_bytes(scales.size() * 4);
+    std::memcpy(scale_bytes.data(), scales.data(), scale_bytes.size());
+    mixed.push_back({stem + ".weight", "F8_E4M3", {rows, cols}, std::move(codes)});
+    mixed.push_back({stem + ".weight_scale_inv", "F32", {br, bc}, std::move(scale_bytes)});
+    ref_bf16.push_back({stem + ".weight", "BF16", {rows, cols}, std::move(bf16_bytes)});
+}
+
+void append_nvfp4_and_ref(std::vector<StEntry>& mixed, std::vector<StEntry>& ref_bf16,
+                          const std::string& stem, int rows, int cols, uint32_t salt) {
+    const int ng = cols / 16;
+    const float scale_2 = 0.02f;
+    std::vector<std::byte> packed(static_cast<std::size_t>(rows) * (cols / 2));
+    std::vector<std::byte> scales(static_cast<std::size_t>(rows) * ng);
+    std::vector<std::byte> bf16_bytes(static_cast<std::size_t>(rows) * cols * 2);
+    for (int r = 0; r < rows; ++r) {
+        for (int g = 0; g < ng; ++g) {
+            const uint8_t sb = seppia::f32_to_fp8_e4m3(
+                0.5f + 0.125f * static_cast<float>((r + g * 3 + salt) % 7));
+            scales[static_cast<std::size_t>(r) * ng + static_cast<std::size_t>(g)] =
+                static_cast<std::byte>(sb);
+            const float eff_s = seppia::fp8_e4m3_to_f32(sb) * scale_2;
+            for (int k = 0; k < 16; k += 2) {
+                const uint8_t n0 = static_cast<uint8_t>((r * 5 + g * 3 + k + salt) & 0x0Fu);
+                const uint8_t n1 = static_cast<uint8_t>((r * 7 + g * 11 + k + 1 + salt) & 0x0Fu);
+                const std::size_t col = static_cast<std::size_t>(g * 16 + k);
+                packed[static_cast<std::size_t>(r) * (cols / 2) + col / 2] =
+                    static_cast<std::byte>((n1 << 4) | n0);
+                const uint16_t h0 = f32_to_bf16(seppia::e2m1_nibble_to_f32(n0) * eff_s);
+                const uint16_t h1 = f32_to_bf16(seppia::e2m1_nibble_to_f32(n1) * eff_s);
+                const std::size_t base = (static_cast<std::size_t>(r) * cols + col) * 2;
+                std::memcpy(bf16_bytes.data() + base, &h0, 2);
+                std::memcpy(bf16_bytes.data() + base + 2, &h1, 2);
+            }
+        }
+    }
+    std::vector<std::byte> s2_bytes(4);
+    std::memcpy(s2_bytes.data(), &scale_2, 4);
+    mixed.push_back({stem + ".weight", "U8", {rows, cols / 2}, std::move(packed)});
+    mixed.push_back({stem + ".weight_scale", "F8_E4M3", {rows, ng}, std::move(scales)});
+    mixed.push_back({stem + ".weight_scale_2", "F32", {}, std::move(s2_bytes)});
+    ref_bf16.push_back({stem + ".weight", "BF16", {rows, cols}, std::move(bf16_bytes)});
+}
+
+void write_tiny_lora(const std::filesystem::path& path, int q_dim, int hidden, int inter) {
+    constexpr int k_rank = 4;
+    std::vector<StEntry> ts;
+    ts.push_back(make_bf16_entry("base_model.model.model.language_model.layers.0.self_attn.q_proj.lora_A.weight",
+                                 {k_rank, hidden}, 0.25f, 301));
+    ts.push_back(make_bf16_entry("base_model.model.model.language_model.layers.0.self_attn.q_proj.lora_B.weight",
+                                 {q_dim, k_rank}, 0.25f, 302));
+    ts.push_back(make_bf16_entry("base_model.model.model.language_model.layers.0.mlp.down_proj.lora_A.weight",
+                                 {k_rank, inter}, 0.25f, 303));
+    ts.push_back(make_bf16_entry("base_model.model.model.language_model.layers.0.mlp.down_proj.lora_B.weight",
+                                 {hidden, k_rank}, 0.25f, 304));
+    write_safetensors_raw(path, ts);
+}
+
+void test_mixed_modelopt_fp8_pb_wo_and_nvfp4() {
+    {
+        cuda::OwnedStream warm_stream = cuda::OwnedStream::create();
+        kernels::blas::prewarm(0, warm_stream.get());
+        cuda::sync_setup(warm_stream.get());
+    }
+    VramScope vram;
+    const auto base_dir = std::filesystem::temp_directory_path() /
+                          ("seppia_mg_mixed_" + std::to_string(os::process_id()));
+    const auto mixed_dir = base_dir / "mixed";
+    const auto ref_dir = base_dir / "ref";
+    const auto lora_path = base_dir / "adapter.safetensors";
+    struct DirCleanup {
+        std::filesystem::path root;
+        ~DirCleanup() noexcept {
+            std::error_code ec;
+            std::filesystem::remove_all(root, ec);
+        }
+    } cleanup{base_dir};
+    std::filesystem::create_directories(mixed_dir);
+    std::filesystem::create_directories(ref_dir);
+
+    constexpr int k_h = 256;
+    constexpr int k_layers = 2;
+    constexpr int k_qh = 16;
+    constexpr int k_kvh = 1;
+    constexpr int k_hd = 128;
+    constexpr int k_inter = 512;
+    constexpr int k_vocab = 256;
+    constexpr int k_win = 32;
+    constexpr int k_q_dim = k_qh * k_hd;
+    constexpr int k_kv_dim = k_kvh * k_hd;
+
+    write_muse_config(mixed_dir, k_h, k_layers, k_qh, k_kvh, k_hd, k_inter, k_vocab, k_win);
+    write_muse_config(ref_dir, k_h, k_layers, k_qh, k_kvh, k_hd, k_inter, k_vocab, k_win);
+
+    std::vector<StEntry> mixed_ts;
+    std::vector<StEntry> ref_ts;
+    auto push_shared = [&](StEntry e) {
+        ref_ts.push_back(e);
+        mixed_ts.push_back(std::move(e));
+    };
+    push_shared(make_bf16_entry("model.language_model.embed_tokens.weight", {k_vocab, k_h}, 0.08f, 1));
+    push_shared(make_f32_entry("model.language_model.norm.weight", {k_h}, 1.0f));
+    push_shared(make_bf16_entry("lm_head.weight", {k_vocab, k_h}, 0.06f, 2));
+
+    for (int l = 0; l < k_layers; ++l) {
+        const std::string p = "model.language_model.layers." + std::to_string(l) + ".";
+        const uint32_t s = static_cast<uint32_t>(100 * (l + 1));
+        push_shared(make_f32_entry(p + "input_layernorm.weight", {k_h}, 0.0f));
+        push_shared(make_f32_entry(p + "post_attention_layernorm.weight", {k_h}, 0.0f));
+        push_shared(make_f32_entry(p + "pre_feedforward_layernorm.weight", {k_h}, 0.0f));
+        push_shared(make_f32_entry(p + "post_feedforward_layernorm.weight", {k_h}, 0.0f));
+        append_fp8_block_and_ref(mixed_ts, ref_ts, p + "self_attn.q_proj", k_q_dim, k_h, s + 1);
+        append_fp8_block_and_ref(mixed_ts, ref_ts, p + "self_attn.k_proj", k_kv_dim, k_h, s + 2);
+        append_fp8_block_and_ref(mixed_ts, ref_ts, p + "self_attn.v_proj", k_kv_dim, k_h, s + 3);
+        append_fp8_block_and_ref(mixed_ts, ref_ts, p + "self_attn.gate_proj", k_q_dim, k_h, s + 4);
+        append_fp8_block_and_ref(mixed_ts, ref_ts, p + "self_attn.o_proj", k_h, k_q_dim, s + 5);
+        append_nvfp4_and_ref(mixed_ts, ref_ts, p + "mlp.gate_proj", k_inter, k_h, s + 6);
+        append_nvfp4_and_ref(mixed_ts, ref_ts, p + "mlp.up_proj", k_inter, k_h, s + 7);
+        append_nvfp4_and_ref(mixed_ts, ref_ts, p + "mlp.down_proj", k_h, k_inter, s + 8);
+    }
+    write_safetensors_raw(mixed_dir / "model.safetensors", mixed_ts);
+    write_safetensors_raw(ref_dir / "model.safetensors", ref_ts);
+    write_tiny_lora(lora_path, k_q_dim, k_h, k_inter);
+
+    const std::array<int32_t, 4> prompt = {1, 7, 19, 43};
+    std::vector<float> no_lora_logits;
+
+    for (bool with_lora : {false, true}) {
+        l0::GpuContext ctx;
+        models::FootprintProbeInput probe_in{};
+        probe_in.model_path = mixed_dir;
+        probe_in.facts = ctx.facts;
+        probe_in.profile.precision.dense = weights::DenseFormat::bf16;
+        probe_in.profile.precision.kv = kv::Format::bf16;
+        probe_in.profile.prefill_chunk_tokens = 64;
+        if (with_lora) {
+            probe_in.loras.emplace_back(lora_path, 1.0f);
+        }
+        const gpu::ModelFootprint fp = mg::family().probe_footprint(probe_in);
+        const std::size_t probed_weights =
+            fp.static_dense_bytes + fp.embed_bytes + fp.lm_head_bytes;
+        SEPPIA_TEST_CHECK(probed_weights > 0);
+
+        auto make_cfg = [&](const std::filesystem::path& dir) {
+            models::RuntimeConfig cfg{};
+            cfg.model_path = dir;
+            cfg.facts = ctx.facts;
+            cfg.profile.precision.dense = weights::DenseFormat::bf16;
+            cfg.profile.precision.kv = kv::Format::bf16;
+            cfg.profile.precision.paths = ctx.paths;
+            cfg.profile.prefill_chunk_tokens = 64;
+            cfg.max_ctx_tokens = 256;
+            cfg.use_cuda_graphs = false;
+            if (with_lora) {
+                cfg.loras.emplace_back(lora_path, 1.0f);
+            }
+            return cfg;
+        };
+
+        mg::Runtime rt_mixed(make_cfg(mixed_dir), edit::Plan{});
+        mg::Runtime rt_ref(make_cfg(ref_dir), edit::Plan{});
+
+        const weights::Policy pol = rt_mixed.resolved_policy();
+        SEPPIA_TEST_EQ(static_cast<int>(pol.wproj.size()), k_layers);
+        if (!with_lora) {
+            SEPPIA_TEST_EQ(pol.wproj[0], weights::DenseFormat::fp8_block);
+            SEPPIA_TEST_EQ(pol.wo[0], weights::DenseFormat::fp8_block);
+            SEPPIA_TEST_EQ(pol.wproj[1], weights::DenseFormat::fp8_block);
+        } else {
+            SEPPIA_TEST_EQ(pol.wproj[0], weights::DenseFormat::bf16);
+            SEPPIA_TEST_EQ(pol.wproj[1], weights::DenseFormat::fp8_block);
+        }
+
+        const std::size_t expected_fp8_layer =
+            (static_cast<std::size_t>(k_q_dim) * k_h +
+             static_cast<std::size_t>(k_q_dim / 128) * (k_h / 128) * 4u) * 2u +
+            (static_cast<std::size_t>(k_kv_dim) * k_h +
+             static_cast<std::size_t>(k_kv_dim / 128) * (k_h / 128) * 4u) * 2u +
+            (static_cast<std::size_t>(k_h) * k_q_dim +
+             static_cast<std::size_t>(k_h / 128) * (k_q_dim / 128) * 4u);
+        const std::size_t expected_nvfp4_layer =
+            (static_cast<std::size_t>(k_inter) * (k_h / 2) +
+             static_cast<std::size_t>(k_inter) * (k_h / 16)) * 2u +
+            (static_cast<std::size_t>(k_h) * (k_inter / 2) +
+             static_cast<std::size_t>(k_h) * (k_inter / 16));
+        const std::size_t expected_norms =
+            static_cast<std::size_t>(k_layers * 4 + 1) * static_cast<std::size_t>(k_h) * 4u;
+        const std::size_t expected_embed_head =
+            2u * static_cast<std::size_t>(k_vocab) * static_cast<std::size_t>(k_h) * 2u;
+        if (!with_lora) {
+            const std::size_t expected_weights =
+                static_cast<std::size_t>(k_layers) * (expected_fp8_layer + expected_nvfp4_layer) +
+                expected_norms + expected_embed_head;
+            const double diff_pct =
+                std::abs(static_cast<double>(probed_weights) -
+                         static_cast<double>(expected_weights)) /
+                static_cast<double>(expected_weights);
+            SEPPIA_TEST_CHECK(diff_pct <= 0.02);
+        }
+
+        const models::PrefillRequest pre_req{.tokens = prompt, .start_pos = 0};
+        const models::PrefillResult pre_mixed = rt_mixed.prefill(pre_req);
+        const models::PrefillResult pre_ref = rt_ref.prefill(pre_req);
+        std::vector<float> got_pre(k_vocab), ref_pre(k_vocab);
+        rt_mixed.copy_logits_to_host(pre_mixed.last_logits_dev, got_pre);
+        rt_ref.copy_logits_to_host(pre_ref.last_logits_dev, ref_pre);
+
+        const float* dec_mixed = rt_mixed.decode_logits(11, static_cast<int>(prompt.size()));
+        const float* dec_ref = rt_ref.decode_logits(11, static_cast<int>(prompt.size()));
+        std::vector<float> got_dec(k_vocab), ref_dec(k_vocab);
+        rt_mixed.copy_logits_to_host(dec_mixed, got_dec);
+        rt_ref.copy_logits_to_host(dec_ref, ref_dec);
+
+        auto check_parity = [with_lora](const char* stage, const std::vector<float>& got,
+                                        const std::vector<float>& ref) {
+            double num = 0.0;
+            double den = 0.0;
+            double max_abs = 0.0;
+            for (std::size_t i = 0; i < got.size(); ++i) {
+                SEPPIA_TEST_CHECK(std::isfinite(got[i]));
+                const double d = static_cast<double>(got[i]) - static_cast<double>(ref[i]);
+                num += d * d;
+                den += static_cast<double>(ref[i]) * static_cast<double>(ref[i]);
+                max_abs = std::max(max_abs, std::abs(d));
+            }
+            const double rl2 = std::sqrt(num / std::max(den, 1e-18));
+            std::printf("  muse_glimmer mixed[%s, lora=%d]: rel_l2=%.6f max_abs=%.6f\n", stage,
+                        with_lora ? 1 : 0, rl2, max_abs);
+            SEPPIA_TEST_CHECK(rl2 < 1e-2);
+            SEPPIA_TEST_CHECK(max_abs < 2e-2);
+        };
+        check_parity("prefill", got_pre, ref_pre);
+        check_parity("decode", got_dec, ref_dec);
+
+        if (!with_lora) {
+            no_lora_logits = got_dec;
+        } else {
+            double delta = 0.0;
+            for (std::size_t i = 0; i < got_dec.size(); ++i) {
+                delta = std::max(delta, std::abs(static_cast<double>(got_dec[i]) -
+                                                 static_cast<double>(no_lora_logits[i])));
+            }
+            SEPPIA_TEST_CHECK(delta > 1e-3);
+        }
+    }
+    vram.check_clean("muse_glimmer_mixed_fp8_pb_wo_nvfp4");
+}
+
 }  // namespace
 
 int main() {
@@ -274,5 +640,6 @@ int main() {
         test_post_norm_eps_mutation_proof();
         test_apply_logit_softcap_edges();
         test_apply_edit_bf16();
+        test_mixed_modelopt_fp8_pb_wo_and_nvfp4();
     });
 }
