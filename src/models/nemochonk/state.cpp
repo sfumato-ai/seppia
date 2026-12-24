@@ -203,6 +203,7 @@ void NemochonkRuntime::allocate_state_core(int max_ctx_tokens, int max_slots, in
                 .max_pages = res_pages,
                 .resident_pages = cfg_.memory_plan.resident_pages,
                 .initial_pages = init_pages,
+                .max_active_slots = st.max_slots,
                 .sparse_block_tokens = ratio,
                 .max_selected_blocks_per_row = top_blocks,
                 .max_step_rows = std::max(k_max_step_rows, std::max(1, max_verify_rows)),

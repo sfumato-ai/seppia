@@ -28,6 +28,7 @@ namespace {
 constexpr int k_min_ctx_tokens = 16;
 constexpr int k_kv_resident_slab_pages = 512;
 constexpr std::size_t k_kv_resident_plane_align_bytes = 256;
+constexpr std::size_t k_kv_resident_transient_prefill_stage_budget_bytes = std::size_t{64} << 20;
 constexpr std::size_t k_max_park_bounce_bytes = std::size_t{16} << 20;
 constexpr std::size_t k_prepare_blas_workspace_bytes = std::size_t{32} << 20;
 constexpr std::size_t k_prepare_graph_per_layer_bytes = std::size_t{3} << 20;
@@ -363,15 +364,8 @@ std::size_t index_plane_extent_bytes(const KvFormatFootprint& layout, int pages,
     return *bytes;
 }
 
-int kv_resident_min_pages(const KvFormatFootprint& layout, const KvResidentCapability& cap,
-                          int active_slots) {
-    const int page_tokens = std::max(1, layout.page_tokens);
-    const int block_tokens = std::max(1, cap.sparse_block_tokens);
-    const int blocks_per_page = std::max(1, page_tokens / block_tokens);
-    const int pages_per_row =
-        checked::narrow<int>(
-            checked::ceil_div(std::max(0, cap.max_selected_blocks_per_row), blocks_per_page)) +
-        2;
+int kv_resident_min_pages(const KvResidentCapability& cap, int active_slots) {
+    const int pages_per_row = std::max(0, cap.max_selected_blocks_per_row) + 2;
     const int slots = std::max(1, active_slots);
     const int row_bound = checked::narrow<int>(mul(slots, pages_per_row));
     return std::max(std::max(1024, cap.min_resident_pages), row_bound);
@@ -421,17 +415,40 @@ std::size_t kv_resident_metadata_vram_bytes(const KvFormatFootprint& layout,
                                                   k_kv_resident_slab_pages)));
     const std::size_t d_chunks_bytes =
         checked::round_up(mul(total_slabs, sizeof(uint64_t)), k_kv_resident_plane_align_bytes);
+    const int sparse_budget_tokens = checked::narrow<int>(
+        mul(std::max(0, cap.max_selected_blocks_per_row), std::max(1, cap.sparse_block_tokens)));
     const int stage_pages = std::max(
-        1, checked::narrow<int>(checked::ceil_div(std::max(1, prefill_chunk_tokens), page_tokens)));
+        checked::narrow<int>(checked::ceil_div(std::max(1, prefill_chunk_tokens), page_tokens)) + 2,
+        checked::narrow<int>(checked::ceil_div(std::max(1, sparse_budget_tokens), page_tokens)) +
+            2);
     std::size_t single_stage_bytes = 0;
+    std::size_t per_page_bytes = 0;
     for (const auto& plane : {layout.keys, layout.values, layout.auxiliary}) {
         if (plane.stride_bytes == 0) continue;
+        per_page_bytes = add(per_page_bytes, plane.stride_bytes);
         single_stage_bytes = add(
             single_stage_bytes,
             checked::round_up(mul(stage_pages, plane.stride_bytes),
                               k_kv_resident_plane_align_bytes));
     }
-    return sum_bytes({mul(layers, per_layer), d_chunks_bytes, mul(2, single_stage_bytes)});
+    std::size_t transient_stage_bytes = 0;
+    const std::size_t transient_pad = mul(3, k_kv_resident_plane_align_bytes);
+    if (per_page_bytes > 0 && k_kv_resident_transient_prefill_stage_budget_bytes > transient_pad) {
+        const std::size_t cap_pages = std::min<std::size_t>(
+            (k_kv_resident_transient_prefill_stage_budget_bytes - transient_pad) / per_page_bytes,
+            static_cast<std::size_t>(std::max(0, reserved_pages)));
+        if (cap_pages > 0) {
+            for (const auto& plane : {layout.keys, layout.values, layout.auxiliary}) {
+                if (plane.stride_bytes == 0) continue;
+                transient_stage_bytes = add(
+                    transient_stage_bytes,
+                    checked::round_up(mul(cap_pages, plane.stride_bytes),
+                                      k_kv_resident_plane_align_bytes));
+            }
+        }
+    }
+    return sum_bytes(
+        {mul(layers, per_layer), d_chunks_bytes, mul(2, single_stage_bytes), transient_stage_bytes});
 }
 
 std::size_t layer_plane_bytes(const LayerExpertFootprint& layer, int slots,
@@ -908,7 +925,8 @@ struct PlannerState {
         std::size_t grow_host_kv_bytes = 0;
         if (uses_kv_resident) {
             const std::size_t vram_kv_pool_bytes =
-                kv_planes_extent_bytes(plan.kv_layout, resident_pages, 0);
+                kv_planes_extent_bytes(plan.kv_layout, resident_pages,
+                                       plan.kv_layout.granularity_bytes);
             const std::size_t init_index_bytes = index_plane_extent_bytes(
                 plan.kv_layout, plan.kv_initial_mapped_pages, plan.kv_layout.granularity_bytes);
             const std::size_t res_index_bytes = index_plane_extent_bytes(
@@ -1076,8 +1094,7 @@ struct PlannerState {
         const auto score_pool = [&](const PoolConfig& pool_candidate, bool should_publish) {
             if (uses_kv_resident &&
                 resident_pages <
-                    kv_resident_min_pages(plan.kv_layout, footprint.kv_resident,
-                                          pool_candidate.max_slots)) {
+                    kv_resident_min_pages(footprint.kv_resident, pool_candidate.max_slots)) {
                 return false;
             }
             const int protected_slots = std::min(active_target, pool_candidate.max_slots);
@@ -1380,7 +1397,7 @@ struct PlannerState {
 
             const int min_slots = request.is_max_batch_explicit ? request.max_batch_slots : 1;
             const int min_res_pages =
-                kv_resident_min_pages(fmt_layout, footprint.kv_resident, min_slots);
+                kv_resident_min_pages(footprint.kv_resident, min_slots);
             const int probe_res_pages =
                 (request.kv_resident_mode == KvResidentMode::fixed)
                     ? checked::narrow<int>(
@@ -1589,7 +1606,7 @@ struct PlannerState {
                 footprint.kv_by_format[static_cast<std::size_t>(check_fmt)];
             const int min_slots = request.is_max_batch_explicit ? request.max_batch_slots : 1;
             const int min_pages =
-                kv_resident_min_pages(check_layout, footprint.kv_resident, min_slots);
+                kv_resident_min_pages(footprint.kv_resident, min_slots);
             const int requested_pages = checked::narrow<int>(
                 checked::ceil_div(request.kv_resident_tokens, std::max(1, check_layout.page_tokens)));
             if (requested_pages < min_pages) {

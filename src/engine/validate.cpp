@@ -59,7 +59,9 @@ LogitsSession::LogitsSession(const Options& options, bool enable_multi_shape) {
         (cfg.kv_grow && plan.kv_initial_mapped_pages > 0)
             ? std::clamp(plan.kv_initial_mapped_pages, 1, pages)
             : pages;
-    if (enable_multi_shape && spec.max_slots >= k_validate_batch_slots &&
+    const int planned_slots = plan.pool.max_slots > 0 ? plan.pool.max_slots : 1;
+    if (enable_multi_shape && planned_slots >= k_validate_batch_slots &&
+        spec.max_slots >= k_validate_batch_slots &&
         spec.max_spec_verify_rows >= k_validate_batch_verify_rows) {
         models::PoolConfig pool_cfg{};
         pool_cfg.max_slots = k_validate_batch_slots;

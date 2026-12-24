@@ -298,6 +298,9 @@ kv_resident_resolve_kernel(KvResidentResolve args, int blocks_per_page, uint32_t
 
     if (tid == 0) {
         map.clock_hand[0] = (s_hand_base + s_clock_cursor) % static_cast<uint32_t>(resident_pages);
+        if (map.overflow_total != nullptr && map.overflow_flag[0] != 0u) {
+            map.overflow_total[0] += 1u;
+        }
     }
     pdl_launch_dependents();
 }
@@ -626,6 +629,9 @@ void kv_resident_reset(const KvResidentMap& map, Stream stream) {
     }
     if (map.miss_total != nullptr) {
         CUDA_CHECK(cudaMemsetAsync(map.miss_total, 0, sizeof(uint64_t), cu_stream));
+    }
+    if (map.overflow_total != nullptr) {
+        CUDA_CHECK(cudaMemsetAsync(map.overflow_total, 0, sizeof(uint64_t), cu_stream));
     }
 }
 

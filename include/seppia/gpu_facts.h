@@ -34,7 +34,6 @@ struct Facts {
     bool has_graph_conditionals = false;
     bool has_block_scaled_mma = false;
     bool can_map_host_memory = false;
-    bool can_use_host_ptr_for_registered_mem = false;
     int max_cluster_size = 1;
 
     constexpr int cc() const noexcept { return cc_major * 10 + cc_minor; }

@@ -3696,7 +3696,6 @@ void test_kv_resident_planner_matrix() {
     auto make_mapped_dev = [](std::size_t total_gib, std::size_t free_gib, bool uma = false) {
         gpu::DeviceSnapshot d = make_dev(0, total_gib, free_gib, false, uma, true);
         d.facts.can_map_host_memory = !uma;
-        d.facts.can_use_host_ptr_for_registered_mem = !uma;
         return d;
     };
 
@@ -3707,13 +3706,17 @@ void test_kv_resident_planner_matrix() {
 
     const gpu::DeviceSnapshot dev16 = make_mapped_dev(16, 16);
     const gpu::HostSnapshot host64 = make_host(64, 56);
-    for (const gpu::ModelFootprint* fp : {&qwen4_fp, &nemo_fp}) {
+    const std::pair<const gpu::ModelFootprint*, int> fp_cases[] = {
+        {&qwen4_fp, 16384},
+        {&nemo_fp, 32800},
+    };
+    for (const auto& [fp, min_res_tokens] : fp_cases) {
         gpu::PlanRequest req16k{};
-        req16k.ctx = {gpu::CtxMode::fixed, 16384};
+        req16k.ctx = {gpu::CtxMode::fixed, min_res_tokens};
         req16k.kv_format = kv::Format::int8;
         req16k.is_kv_format_explicit = true;
         req16k.kv_resident_mode = gpu::KvResidentMode::fixed;
-        req16k.kv_resident_tokens = 16384;
+        req16k.kv_resident_tokens = min_res_tokens;
         const gpu::MemoryPlan plan16k =
             gpu::plan_memory(std::span(&dev16, 1), host64, *fp, req16k);
         SEPPIA_TEST_CHECK(plan16k.is_feasible);
@@ -3905,6 +3908,116 @@ void test_kv_resident_planner_matrix() {
             gpu::plan_memory(std::span(&dev24, 1), host64, dense_fit_fp, req_small);
         SEPPIA_TEST_CHECK(!plan_small.is_feasible);
         SEPPIA_TEST_CHECK(plan_small.reject_reason.find("below minimum") != std::string::npos);
+    }
+
+    {
+        gpu::PlanRequest req_nemo{};
+        req_nemo.ctx = {gpu::CtxMode::fixed, 131072};
+        req_nemo.kv_format = kv::Format::int8;
+        req_nemo.is_kv_format_explicit = true;
+        req_nemo.kv_resident_mode = gpu::KvResidentMode::fixed;
+        req_nemo.kv_resident_tokens = 16384;
+        const gpu::MemoryPlan rej_16k =
+            gpu::plan_memory(std::span(&dev24, 1), host64, nemo_fp, req_nemo);
+        SEPPIA_TEST_CHECK(!rej_16k.is_feasible);
+        SEPPIA_TEST_CHECK(rej_16k.reject_reason.find("below minimum") != std::string::npos);
+
+        req_nemo.kv_resident_tokens = 32784;
+        const gpu::MemoryPlan rej_2049 =
+            gpu::plan_memory(std::span(&dev24, 1), host64, nemo_fp, req_nemo);
+        SEPPIA_TEST_CHECK(!rej_2049.is_feasible);
+        SEPPIA_TEST_CHECK(rej_2049.reject_reason.find("below minimum") != std::string::npos);
+
+        req_nemo.kv_resident_tokens = 32800;
+        const gpu::MemoryPlan ok_2050 =
+            gpu::plan_memory(std::span(&dev24, 1), host64, nemo_fp, req_nemo);
+        SEPPIA_TEST_CHECK(ok_2050.is_feasible);
+        SEPPIA_TEST_CHECK(ok_2050.uses_kv_resident());
+        SEPPIA_TEST_EQ(ok_2050.resident_pages, 2050);
+    }
+
+    {
+        gpu::PlanRequest req_multi{};
+        req_multi.ctx = {gpu::CtxMode::fixed, 131072};
+        req_multi.kv_format = kv::Format::int8;
+        req_multi.is_kv_format_explicit = true;
+        req_multi.kv_resident_mode = gpu::KvResidentMode::fixed;
+        req_multi.max_batch_slots = 4;
+        req_multi.is_max_batch_explicit = true;
+
+        req_multi.kv_resident_tokens = 16384;
+        const gpu::MemoryPlan rej_16k =
+            gpu::plan_memory(std::span(&dev24, 1), host64, qwen4_fp, req_multi);
+        SEPPIA_TEST_CHECK(!rej_16k.is_feasible);
+        SEPPIA_TEST_CHECK(rej_16k.reject_reason.find("below minimum") != std::string::npos);
+
+        req_multi.kv_resident_tokens = 32880;
+        const gpu::MemoryPlan rej_2055 =
+            gpu::plan_memory(std::span(&dev24, 1), host64, qwen4_fp, req_multi);
+        SEPPIA_TEST_CHECK(!rej_2055.is_feasible);
+        SEPPIA_TEST_CHECK(rej_2055.reject_reason.find("below minimum") != std::string::npos);
+
+        req_multi.kv_resident_tokens = 32896;
+        const gpu::MemoryPlan ok_2056 =
+            gpu::plan_memory(std::span(&dev24, 1), host64, qwen4_fp, req_multi);
+        SEPPIA_TEST_CHECK(ok_2056.is_feasible);
+        SEPPIA_TEST_CHECK(ok_2056.uses_kv_resident());
+        SEPPIA_TEST_EQ(ok_2056.resident_pages, 2056);
+    }
+
+    {
+        gpu::DeviceSnapshot dev_vmm = make_mapped_dev(24, 24);
+        dev_vmm.vmm_granularity_bytes = 2 * k_mib;
+        gpu::DeviceSnapshot dev_novmm = dev_vmm;
+        dev_novmm.vmm_granularity_bytes = 0;
+
+        gpu::PlanRequest req_cons{};
+        req_cons.ctx = {gpu::CtxMode::fixed, 1048576};
+        req_cons.kv_format = kv::Format::int8;
+        req_cons.is_kv_format_explicit = true;
+        req_cons.kv_resident_mode = gpu::KvResidentMode::fixed;
+        req_cons.kv_resident_tokens = 16384;
+        req_cons.preferred_prefill_tokens = 512;
+        req_cons.kv_grow = false;
+
+        const gpu::MemoryPlan plan_vmm =
+            gpu::plan_memory(std::span(&dev_vmm, 1), host64, qwen4_fp, req_cons);
+        const gpu::MemoryPlan plan_novmm =
+            gpu::plan_memory(std::span(&dev_novmm, 1), host64, qwen4_fp, req_cons);
+        SEPPIA_TEST_CHECK(plan_vmm.is_feasible && plan_novmm.is_feasible);
+        SEPPIA_TEST_CHECK(plan_vmm.uses_kv_resident() && plan_novmm.uses_kv_resident());
+
+        const auto& lay = plan_vmm.kv_layout;
+        const std::size_t vmm_kv = lay.kv_planes_extent(1024, 2 * k_mib).value();
+        const std::size_t raw_kv = lay.kv_planes_extent(1024, 0).value();
+        const std::size_t vmm_idx =
+            lay.index_plane_extent(plan_vmm.kv_initial_mapped_pages, 2 * k_mib).value();
+        const std::size_t raw_idx =
+            lay.index_plane_extent(plan_novmm.kv_initial_mapped_pages, 0).value();
+        SEPPIA_TEST_CHECK(vmm_kv > raw_kv);
+        SEPPIA_TEST_EQ(plan_vmm.cards[0].kv_initial_mapped_bytes -
+                           plan_novmm.cards[0].kv_initial_mapped_bytes,
+                       (vmm_kv - raw_kv) + (vmm_idx - raw_idx));
+
+        const std::size_t page_bytes =
+            lay.keys.stride_bytes + lay.values.stride_bytes + lay.auxiliary.stride_bytes;
+        const std::size_t stage_pages = 130;
+        const std::size_t double_stage = 2u * stage_pages * page_bytes;
+        const std::size_t transient_cap =
+            ((std::size_t{64} << 20) - 3u * 256u) / page_bytes;
+        const std::size_t transient_bytes = transient_cap * page_bytes;
+        SEPPIA_TEST_CHECK(plan_vmm.cards[0].kv_initial_mapped_bytes >=
+                          vmm_kv + vmm_idx + double_stage + transient_bytes);
+
+        gpu::PlanRequest req_small_ctx = req_cons;
+        req_small_ctx.ctx = {gpu::CtxMode::fixed, 16384};
+        const gpu::MemoryPlan plan_small_ctx =
+            gpu::plan_memory(std::span(&dev_vmm, 1), host64, qwen4_fp, req_small_ctx);
+        SEPPIA_TEST_CHECK(plan_small_ctx.is_feasible);
+        const std::size_t small_transient = std::size_t{1024} * page_bytes;
+        SEPPIA_TEST_CHECK(plan_vmm.cards[0].kv_initial_mapped_bytes >
+                          plan_small_ctx.cards[0].kv_initial_mapped_bytes +
+                              (transient_bytes - small_transient));
     }
 }
 

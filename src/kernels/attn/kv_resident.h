@@ -31,17 +31,15 @@ constexpr int kv_resident_min_max_misses(int max_step_rows, int max_selected_blo
     return static_cast<int>(raw);
 }
 
-constexpr int kv_resident_min_resident_pages(int max_active_slots, int max_selected_blocks_per_row,
-                                             int blocks_per_page) noexcept {
-    const int per_slot =
-        blocks_per_page > 0
-            ? (((max_selected_blocks_per_row > 0
-                     ? ((max_selected_blocks_per_row + blocks_per_page - 1) / blocks_per_page)
-                     : 0) +
-                2))
-            : 2;
-    const int need = (max_active_slots > 0 ? max_active_slots : 1) * per_slot;
-    return need > k_kv_resident_min_pages_floor ? need : k_kv_resident_min_pages_floor;
+constexpr int kv_resident_min_resident_pages(int max_active_slots,
+                                             int max_selected_blocks_per_row) noexcept {
+    const int pages_per_row =
+        (max_selected_blocks_per_row > 0 ? max_selected_blocks_per_row : 0) + 2;
+    const std::int64_t need =
+        static_cast<std::int64_t>(max_active_slots > 0 ? max_active_slots : 1) *
+        static_cast<std::int64_t>(pages_per_row);
+    return need > k_kv_resident_min_pages_floor ? static_cast<int>(need)
+                                                : k_kv_resident_min_pages_floor;
 }
 
 struct KvResidentMap {
@@ -57,6 +55,7 @@ struct KvResidentMap {
     uint32_t* overflow_flag = nullptr;
     uint64_t* hit_count = nullptr;
     uint64_t* miss_total = nullptr;
+    uint64_t* overflow_total = nullptr;
     int reserved_max_pages = 0;
     int resident_pages = 0;
     int max_misses = 0;

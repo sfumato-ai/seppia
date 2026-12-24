@@ -394,9 +394,6 @@ struct StepGraphKey {
         return (flags & k_step_flag_draft_ctx_proj) != 0u;
     }
     constexpr bool batch_tree() const noexcept { return (flags & k_step_flag_batch_tree) != 0u; }
-    constexpr bool kv_resident_active() const noexcept {
-        return (flags & k_step_flag_kv_resident) != 0u;
-    }
     constexpr bool operator==(const StepGraphKey&) const noexcept = default;
 };
 

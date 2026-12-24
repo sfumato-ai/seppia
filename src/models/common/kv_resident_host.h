@@ -98,8 +98,6 @@ class KvResidentMirrorCore {
 
     int slab_pages() const noexcept { return layout_.slab_pages; }
     int max_pages() const noexcept { return layout_.max_pages; }
-    int max_slabs() const noexcept { return layout_.max_slabs; }
-    int layer_count() const noexcept { return static_cast<int>(layout_.layers.size()); }
     std::size_t slab_bytes() const noexcept { return layout_.slab_bytes; }
     const KvResidentLayerLayout& layer_layout(int layer) const;
 

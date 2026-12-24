@@ -369,6 +369,7 @@ void Qwen4Runtime::allocate_state(int ctx_tokens, int initial_ctx_tokens) {
                 .max_pages = max_pages,
                 .resident_pages = res_pages,
                 .initial_pages = init_pages,
+                .max_active_slots = std::max(1, state_->max_slots),
                 .sparse_block_tokens = ratio,
                 .max_selected_blocks_per_row = top_blocks,
                 .max_step_rows = std::max(k_max_step_rows, std::max(1, state_->max_slots) * 8),

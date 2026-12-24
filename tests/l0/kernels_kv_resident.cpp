@@ -45,6 +45,7 @@ struct MapBuffers {
     DeviceArray<uint32_t> overflow_flag;
     DeviceArray<uint64_t> hit_count;
     DeviceArray<uint64_t> miss_total;
+    DeviceArray<uint64_t> overflow_total;
     int reserved_max_pages = 0;
     int resident_pages = 0;
     int max_misses = 0;
@@ -62,6 +63,7 @@ struct MapBuffers {
           overflow_flag(1),
           hit_count(1),
           miss_total(1),
+          overflow_total(1),
           reserved_max_pages(reserved_pages),
           resident_pages(res_pages),
           max_misses(max_m) {}
@@ -80,6 +82,7 @@ struct MapBuffers {
         m.overflow_flag = overflow_flag.get();
         m.hit_count = hit_count.get();
         m.miss_total = miss_total.get();
+        m.overflow_total = overflow_total.get();
         m.reserved_max_pages = reserved_max_pages;
         m.resident_pages = resident_pages;
         m.max_misses = max_misses;
@@ -435,6 +438,7 @@ void test_overflow_rollback_and_all_pinned_saturation(GpuContext& ctx) {
     ctx.sync();
 
     SEPPIA_TEST_EQ(mb.overflow_flag.download()[0], 1u);
+    SEPPIA_TEST_EQ(mb.overflow_total.download()[0], 1u);
     SEPPIA_TEST_EQ(mb.miss_count.download()[0], static_cast<uint32_t>(k_tiny_max_misses));
     verify_map_bijection(mb, true);
 
@@ -454,6 +458,7 @@ void test_overflow_rollback_and_all_pinned_saturation(GpuContext& ctx) {
     attn::kv_resident_resolve(res_args, ctx.stream.get());
     ctx.sync();
     SEPPIA_TEST_EQ(mb_rec.overflow_flag.download()[0], 1u);
+    SEPPIA_TEST_EQ(mb_rec.overflow_total.download()[0], 1u);
     verify_map_bijection(mb_rec, true);
     const auto pt_sat = mb_rec.page_table.download();
     for (int h = 0; h < 16; ++h) {
@@ -468,6 +473,9 @@ void test_overflow_rollback_and_all_pinned_saturation(GpuContext& ctx) {
     attn::kv_resident_resolve(res_args, ctx.stream.get());
     ctx.sync();
     SEPPIA_TEST_EQ(mb_rec.overflow_flag.download()[0], 0u);
+    SEPPIA_TEST_EQ(mb_rec.overflow_total.download()[0], 1u);
+    SEPPIA_TEST_EQ(attn::kv_resident_min_resident_pages(1, 2048), 2050);
+    SEPPIA_TEST_EQ(attn::kv_resident_min_resident_pages(4, 512), 2056);
     verify_map_bijection(mb_rec, false);
 
     std::printf("PASS overflow_rollback_and_all_pinned_saturation\n");
