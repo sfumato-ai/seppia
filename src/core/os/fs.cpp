@@ -8,6 +8,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <memory>
@@ -414,7 +415,42 @@ void atomic_replace(const fs::path& tmp, const fs::path& final_path,
                     bool accept_existing_on_race) {
 #ifdef _WIN32
     DWORD err = ERROR_SUCCESS;
+#if defined(FILE_RENAME_FLAG_POSIX_SEMANTICS) && defined(FILE_RENAME_FLAG_REPLACE_IF_EXISTS)
+    auto try_posix_rename = [&]() -> bool {
+        std::error_code abs_ec;
+        const fs::path abs_dst = fs::absolute(final_path, abs_ec);
+        const std::wstring dst = (abs_ec ? final_path : abs_dst).wstring();
+        if (dst.empty()) {
+            err = ERROR_INVALID_NAME;
+            return false;
+        }
+        HANDLE h = ::CreateFileW(tmp.c_str(), DELETE,
+                                 FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                                 OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+        if (h == INVALID_HANDLE_VALUE) {
+            err = ::GetLastError();
+            return false;
+        }
+        const std::size_t name_bytes = dst.size() * sizeof(wchar_t);
+        const std::size_t buf_bytes =
+            offsetof(FILE_RENAME_INFO, FileName) + name_bytes + sizeof(wchar_t);
+        std::vector<std::byte> buf(buf_bytes, std::byte{0});
+        auto* info = reinterpret_cast<FILE_RENAME_INFO*>(buf.data());
+        info->Flags = FILE_RENAME_FLAG_REPLACE_IF_EXISTS | FILE_RENAME_FLAG_POSIX_SEMANTICS;
+        info->RootDirectory = nullptr;
+        info->FileNameLength = static_cast<DWORD>(name_bytes);
+        std::memcpy(info->FileName, dst.data(), name_bytes);
+        const BOOL ok = ::SetFileInformationByHandle(h, FileRenameInfoEx, info,
+                                                     static_cast<DWORD>(buf.size()));
+        err = ok ? ERROR_SUCCESS : ::GetLastError();
+        (void)::CloseHandle(h);
+        return ok != 0;
+    };
+#endif
     for (int attempt = 0; attempt < 4; ++attempt) {
+#if defined(FILE_RENAME_FLAG_POSIX_SEMANTICS) && defined(FILE_RENAME_FLAG_REPLACE_IF_EXISTS)
+        if (try_posix_rename()) return;
+#endif
         if (::MoveFileExW(tmp.c_str(), final_path.c_str(),
                           MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
             return;

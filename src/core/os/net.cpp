@@ -1005,7 +1005,12 @@ struct NetReactor::Impl {
             NetEventMask m = NetEventMask::none;
             if (rev & (POLLRDNORM | POLLIN)) m = m | NetEventMask::readable;
             if (rev & (POLLWRNORM | POLLOUT)) m = m | NetEventMask::writable;
-            if (rev & POLLHUP) m = m | NetEventMask::hangup;
+            if (rev & POLLHUP) {
+                m = m | NetEventMask::hangup;
+                if (has_mask(entries[i].mask, NetEventMask::readable)) {
+                    m = m | NetEventMask::readable;
+                }
+            }
             if (rev & (POLLERR | POLLNVAL)) m = m | NetEventMask::error;
             out[static_cast<std::size_t>(written++)] = NetEvent{entries[i].fd, entries[i].tag, m};
         }

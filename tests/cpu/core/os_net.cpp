@@ -208,6 +208,39 @@ void test_reactor_concurrent_wake_vs_poll_no_lost_wakeup() {
     SEPPIA_TEST_CHECK(!lost_wakeup.load(std::memory_order_acquire));
 }
 
+void test_reactor_peer_close_signals_readable() {
+    int port = 0;
+    const os::SocketHandle lfd = os::listen_tcp("127.0.0.1", 0, 4, port);
+    SEPPIA_TEST_CHECK(lfd != os::k_invalid_socket && port > 0);
+
+    const os::SocketHandle client =
+        os::connect_tcp_ip("127.0.0.1", static_cast<uint16_t>(port), 2000);
+    SEPPIA_TEST_CHECK(client != os::k_invalid_socket);
+    SEPPIA_TEST_CHECK(os::wait_socket(lfd, true, false, 2000));
+    const os::SocketHandle server = os::accept_nonblock(lfd);
+    SEPPIA_TEST_CHECK(server != os::k_invalid_socket);
+
+    os::NetReactor reactor;
+    SEPPIA_TEST_CHECK(reactor.add(server, 77, os::NetEventMask::readable));
+    os::close_socket(client);
+
+    os::NetEvent evs[4]{};
+    const int n = reactor.wait(evs, 2000);
+    SEPPIA_TEST_EQ(n, 1);
+    SEPPIA_TEST_EQ(evs[0].tag, uint64_t{77});
+    SEPPIA_TEST_CHECK(os::has_mask(evs[0].mask, os::NetEventMask::readable));
+
+    std::byte buf[16]{};
+    bool would_block = false;
+    const int64_t got = os::recv_nonblock(server, buf, would_block);
+    SEPPIA_TEST_EQ(got, int64_t{0});
+    SEPPIA_TEST_CHECK(!would_block);
+
+    reactor.remove(server);
+    os::close_socket(server);
+    os::close_socket(lfd);
+}
+
 }  // namespace
 
 int main() {
@@ -219,5 +252,6 @@ int main() {
         test_ipv6_format_and_bracketed_listen();
         test_tls_renegotiate_cap_and_loopback_peer_verification();
         test_reactor_concurrent_wake_vs_poll_no_lost_wakeup();
+        test_reactor_peer_close_signals_readable();
     });
 }

@@ -698,13 +698,15 @@ void test_wave_r4_rejection_metrics_spec_draft_tokens_and_slow_loris() {
             SEPPIA_TEST_CHECK(r503.find("X-Request-Id: ") != std::string::npos);
         }
 
-        const auto wait_zero = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+        const auto wait_zero = std::chrono::steady_clock::now() + std::chrono::seconds(5);
         while (server.stats().active_connections > 0 &&
                std::chrono::steady_clock::now() < wait_zero) {
             std::this_thread::yield();
         }
+        SEPPIA_TEST_EQ(server.stats().active_connections, 0);
 
         httplib::Client cli("127.0.0.1", port);
+        cli.set_connection_timeout(5, 0);
         cli.set_read_timeout(5, 0);
         const auto chat_res = test::post_json(cli, "/v1/chat/completions",
                                               test::chat_req("spec-m", "hi"), 200);
