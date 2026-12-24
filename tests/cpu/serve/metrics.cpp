@@ -685,7 +685,14 @@ void test_wave_r4_rejection_metrics_spec_draft_tokens_and_slow_loris() {
                    std::chrono::steady_clock::now() < wait_conn) {
                 std::this_thread::yield();
             }
-            const std::string r503 = raw_req("GET /livez HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+            test::SocketGuard h3(test::connect_raw(port));
+            std::string r503;
+            char buf[2048];
+            for (;;) {
+                const auto n = ::recv(h3.fd, buf, static_cast<int>(sizeof(buf)), 0);
+                if (n <= 0) break;
+                r503.append(buf, static_cast<std::size_t>(n));
+            }
             SEPPIA_TEST_CHECK(r503.find("HTTP/1.1 503") == 0);
             SEPPIA_TEST_CHECK(r503.find("Retry-After: 1") != std::string::npos);
             SEPPIA_TEST_CHECK(r503.find("X-Request-Id: ") != std::string::npos);

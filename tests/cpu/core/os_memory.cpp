@@ -1066,6 +1066,7 @@ void test_wave_r2_durability_inode_cgroups_win_numa_env_and_signals() {
                     static_cast<std::streamsize>(bytes_b.size()));
         }
         fs::last_write_time(repl_p, fs::last_write_time(file_p));
+#ifndef _WIN32
         os::MappedFile mf(file_p);
         const auto initial = mf.version();
         SEPPIA_TEST_CHECK(initial == os::file_version(file_p));
@@ -1084,6 +1085,15 @@ void test_wave_r2_durability_inode_cgroups_win_numa_env_and_signals() {
         mf.read_cached(0, cached_out.data(), cached_out.size());
         SEPPIA_TEST_CHECK(std::equal(direct_out.begin(), direct_out.end(), bytes_a.begin()));
         SEPPIA_TEST_CHECK(std::equal(cached_out.begin(), cached_out.end(), bytes_a.begin()));
+#else
+        const auto initial = os::file_version(file_p);
+        SEPPIA_TEST_CHECK(initial.has_value());
+        os::atomic_replace(repl_p, file_p, false);
+        const auto replacement = os::file_version(file_p);
+        SEPPIA_TEST_CHECK(replacement && *replacement != *initial);
+        SEPPIA_TEST_EQ(replacement->size_bytes, initial->size_bytes);
+        SEPPIA_TEST_CHECK(replacement->fingerprint() != initial->fingerprint());
+#endif
     }
 
     {

@@ -51,6 +51,13 @@ std::size_t count_kv_files(const std::filesystem::path& dir) {
     return n;
 }
 
+std::filesystem::path first_kv_file(const std::filesystem::path& dir) {
+    for (const auto& entry : std::filesystem::directory_iterator(dir)) {
+        if (entry.is_regular_file() && entry.path().extension() == ".kv") return entry.path();
+    }
+    throw std::runtime_error("no .kv file in " + os::path_utf8(dir));
+}
+
 void test_round_trip_and_prefix() {
     test::TempDir tmp("disk_rt");
     auto store = disk::open(tmp.path(), 4096, make_fp());
@@ -256,7 +263,7 @@ void test_warming_replaces_exact_conversation() {
     const auto ordinary_blob = make_blob(192, 1);
     const auto ordinary = disk::put(*store, entry, ordinary_blob);
     SEPPIA_TEST_CHECK(ordinary.has_value());
-    const auto ordinary_path = std::filesystem::directory_iterator(tmp.path())->path();
+    const auto ordinary_path = first_kv_file(tmp.path());
     const auto backup = tmp.child("backup");
     std::filesystem::copy_file(ordinary_path, backup);
 
@@ -290,7 +297,7 @@ void test_failed_eviction_does_not_publish() {
     const auto blob = make_blob(128, 1);
     const auto first = disk::put(*store, make_entry({10, 20}), blob);
     SEPPIA_TEST_CHECK(first.has_value());
-    const auto first_path = std::filesystem::directory_iterator(tmp.path())->path();
+    const auto first_path = first_kv_file(tmp.path());
     const auto backup = tmp.child("backup");
     std::filesystem::rename(first_path, backup);
     std::filesystem::create_directory(first_path);
@@ -318,7 +325,7 @@ void test_failed_write_after_eviction() {
     const auto next = make_entry({30, 40});
     const auto probe = disk::put(*store, next, blob);
     SEPPIA_TEST_CHECK(probe.has_value());
-    const auto target = std::filesystem::directory_iterator(tmp.path())->path();
+    const auto target = first_kv_file(tmp.path());
     disk::evict(*store, *probe);
     std::filesystem::create_directory(target);
 
@@ -382,7 +389,7 @@ void test_unremovable_snapshot_does_not_hide_shorter_prefix() {
     const auto longer = make_entry({10, 20, 30});
     const auto bad = disk::put(*store, longer, blob);
     SEPPIA_TEST_CHECK(bad.has_value());
-    const auto bad_path = std::filesystem::directory_iterator(tmp.path())->path();
+    const auto bad_path = first_kv_file(tmp.path());
     auto warm = make_entry({10, 20});
     warm.warmed_prefix = true;
     const auto good = disk::put(*store, warm, blob);

@@ -362,6 +362,8 @@ void test_off_tokens_budgets_xdg_vision_scales_and_idle_reclaim() {
         test::ScopedEnv clear_xdg("XDG_CACHE_HOME", "");
         test::ScopedEnv clear_home("HOME", "");
         test::ScopedEnv clear_up("USERPROFILE", "");
+        test::ScopedEnv clear_hd("HOMEDRIVE", "");
+        test::ScopedEnv clear_hp("HOMEPATH", "");
         SEPPIA_TEST_THROWS((void)cli::default_kv_disk_dir(), std::invalid_argument);
     }
 
