@@ -612,6 +612,7 @@ if(SEPPIA_ENABLE_CUDA)
     src/kernels/attn/gqa_prefill_seal.cu
     src/kernels/attn/gqa_prefill_sparse.cu
     src/kernels/attn/gqa_prefill_sparse_120a.cu
+    src/kernels/attn/kv_resident.cu
     src/kernels/attn/mla_decode.cu
     src/kernels/attn/mla_pack.cu
     src/kernels/attn/mla_prefill.cu
@@ -1486,6 +1487,7 @@ if(SEPPIA_BUILD_TESTS)
     seppia_add_test(l0 kernels_attn_prefill tests/l0/kernels_attn_prefill.cpp seppia_kernels_attn seppia_gpu_cuda)
     seppia_add_test(l0 kernels_gqa_qsa tests/l0/kernels_gqa_qsa.cpp seppia_kernels_attn seppia_gpu_cuda)
     seppia_add_test(l0 kernels_paged_attn tests/l0/kernels_paged_attn.cpp seppia_kernels_attn seppia_kernels_gdn seppia_gpu_cuda)
+    seppia_add_test(l0 kernels_kv_resident tests/l0/kernels_kv_resident.cpp seppia_kernels_attn seppia_gpu_cuda)
     seppia_add_test(l0 kernels_head_sample tests/l0/kernels_head_sample.cpp seppia_models_common seppia_kernels_head seppia_gpu_cuda)
     seppia_add_test(l0 kernels_pruned_unembed tests/l0/kernels_pruned_unembed.cpp seppia_kernels_head seppia_kernels_dense seppia_gpu_cuda seppia_models_common_host)
     seppia_add_test(l0 kernels_pdl_graph tests/l0/kernels_pdl_graph.cpp seppia_kernels_norm seppia_kernels_dense seppia_kernels_moe seppia_kernels_gdn seppia_kernels_head seppia_gpu_cuda)
@@ -1569,6 +1571,7 @@ if(SEPPIA_BUILD_TESTS)
       models_vision_streamer
       kernels_fp8_a16_and_hc_cluster
       kernels_paged_attn
+      kernels_kv_resident
       kernels_moe_mxfp4
       kernels_moe_spill_ring
       kernels_moe_iq_dp4a
