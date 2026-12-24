@@ -9,7 +9,7 @@ namespace seppia::kernels {
 
 inline constexpr int k_max_tree_nodes = draft::k_max_tree_nodes;
 inline constexpr int k_max_commit_tokens = 128;
-inline constexpr int k_max_batch_tree_slots = 16;
+inline constexpr int k_max_batch_tree_slots = 32;
 
 static_assert(k_max_tree_nodes == 64);
 static_assert(k_max_batch_tree_slots <= draft::k_max_handle_slots);

@@ -1418,6 +1418,11 @@ void test_qwen4_mtp_window_and_batch_keys() {
     SEPPIA_TEST_EQ(models::bucket_mtp_batch_slots(12), 12);
     SEPPIA_TEST_EQ(models::bucket_mtp_batch_slots(13), 16);
     SEPPIA_TEST_EQ(models::bucket_mtp_batch_slots(16), 16);
+    SEPPIA_TEST_EQ(models::bucket_mtp_batch_slots(17), 24);
+    SEPPIA_TEST_EQ(models::bucket_mtp_batch_slots(25), 32);
+    SEPPIA_TEST_EQ(models::bucket_mtp_batch_slots(33), 48);
+    SEPPIA_TEST_EQ(models::bucket_mtp_batch_slots(49), 64);
+    SEPPIA_TEST_EQ(models::bucket_mtp_batch_slots(64), 64);
 
     SEPPIA_TEST_EQ(models::mtp_slot_caps_bytes(100, 200, 0, 50, 256), std::size_t{768});
     SEPPIA_TEST_EQ(models::mtp_slot_caps_bytes(100, 200, 12, 50, 256), std::size_t{1024});

@@ -14,7 +14,7 @@
 namespace seppia::draft {
 
 inline constexpr int k_spec_min_draft_tokens = 2;
-inline constexpr int k_batch_max_verify_rows = 48;
+inline constexpr int k_batch_max_verify_rows = models::k_max_spec_verify_rows;
 inline constexpr int k_offloaded_max_verify_rows = 32;
 
 constexpr int offloaded_slot_block_size(int active_slots) noexcept {
@@ -31,15 +31,12 @@ constexpr int batch_tree_nodes(int active_slots, int verify_row_cap, int max_dra
         max_draft_tokens < 3) {
         return 0;
     }
-    const int eff_cap = (verify_row_cap > 0) ? std::min(verify_row_cap, 32) : 32;
+    const int eff_cap =
+        (verify_row_cap > 0) ? std::min(verify_row_cap, models::k_max_spec_verify_rows) : 32;
     int nodes = eff_cap / active_slots;
-    if (active_slots >= 5) {
-        if (nodes > 4) nodes = 4;
-    } else if (active_slots == 4) {
-        const int c4_cap = has_offloaded_experts ? 5 : 6;
-        if (nodes > c4_cap) nodes = c4_cap;
-    } else if (has_offloaded_experts) {
-        if (nodes > 6) nodes = 6;
+    if (has_offloaded_experts) {
+        const int off_cap = (active_slots == 4) ? 5 : 6;
+        if (nodes > off_cap) nodes = off_cap;
     }
     const int max_nodes = std::min(kernels::k_max_tree_nodes, max_draft_tokens + 1);
     if (nodes > max_nodes) nodes = max_nodes;
@@ -86,7 +83,7 @@ static_assert(!std::is_polymorphic_v<BatchWindowPlan>);
 
 class DraftPolicy {
   public:
-    static constexpr int k_max_rows = 64;
+    static constexpr int k_max_rows = models::k_max_spec_verify_rows;
     static constexpr int k_chance_bins = 9;
     static constexpr int k_evict_tree_rows = 5;
     static constexpr int k_full_tree_rows = 8;

@@ -35,7 +35,7 @@ class File;
 namespace seppia::dflash2 {
 
 inline constexpr int k_max_block_size = 16;
-inline constexpr int k_max_batch_draft_slots = 16;
+inline constexpr int k_max_batch_draft_slots = 64;
 inline constexpr int k_min_full_ring_tokens = 4096;
 inline constexpr int k_max_batch_draft_rows = 128;
 inline constexpr int k_max_batch_draft_graphs = 64;
@@ -201,6 +201,8 @@ constexpr int bucket_batch_slots(int active_slots, int max_slots) noexcept {
     else if (active_slots <= 2) b = 2;
     else if (active_slots <= 4) b = 4;
     else if (active_slots <= 8) b = 8;
+    else if (active_slots <= 16) b = 16;
+    else if (active_slots <= 32) b = 32;
     else b = k_max_batch_draft_slots;
     if (b > max_slots) b = max_slots;
     return b < active_slots ? active_slots : b;

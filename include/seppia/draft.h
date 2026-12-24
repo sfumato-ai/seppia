@@ -108,7 +108,7 @@ struct ObserveSlot {
 static_assert(std::is_trivially_copyable_v<ObserveSlot>);
 static_assert(!std::is_polymorphic_v<ObserveSlot>);
 
-inline constexpr int k_max_handle_slots = 16;
+inline constexpr int k_max_handle_slots = 64;
 
 struct BatchProposeHandle {
     int32_t slot_count = 0;

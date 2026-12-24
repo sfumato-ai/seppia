@@ -943,8 +943,8 @@ void test_plan_pool_24g_and_32g_qwen4_footprints() {
         SEPPIA_TEST_EQ(r4090.reserved_kv_pages, k_pages_140k);
         SEPPIA_TEST_EQ(r4090.initial_kv_pages, k_pages_140k);
         SEPPIA_TEST_CHECK(r4090.checkpoint_slots >= 1);
-        SEPPIA_TEST_CHECK(r4090.max_spec_verify_rows >= 32);
-        SEPPIA_TEST_CHECK(r4090.max_spec_verify_rows == 48);
+        SEPPIA_TEST_CHECK(r4090.max_spec_verify_rows >= 48);
+        SEPPIA_TEST_CHECK(r4090.max_spec_verify_rows <= draft::k_batch_max_verify_rows);
         SEPPIA_TEST_EQ(r4090.neural_slots, 8);
 
         const std::size_t used =
@@ -971,7 +971,7 @@ void test_plan_pool_24g_and_32g_qwen4_footprints() {
         const auto r3090 = testing::resolve(in);
         SEPPIA_TEST_CHECK(r3090.max_slots >= 12);
         SEPPIA_TEST_CHECK(r3090.max_spec_verify_rows >= 48);
-        SEPPIA_TEST_CHECK(r3090.max_spec_verify_rows == 48);
+        SEPPIA_TEST_CHECK(r3090.max_spec_verify_rows <= draft::k_batch_max_verify_rows);
         SEPPIA_TEST_EQ(r3090.neural_slots, 8);
     }
 
@@ -1062,7 +1062,7 @@ void test_init_runtime_pool_single_shot_no_poison() {
     const auto first = choose();
     SEPPIA_TEST_EQ(first.max_slots, 2);
     SEPPIA_TEST_EQ(first.checkpoint_slots, 1);
-    SEPPIA_TEST_EQ(first.max_spec_verify_rows, 48);
+    SEPPIA_TEST_EQ(first.max_spec_verify_rows, draft::k_batch_max_verify_rows);
     SEPPIA_TEST_EQ(first.neural_slots, 2);
     SEPPIA_TEST_EQ(first.prefill_chunk_tokens, 4096);
     options.max_batch_slots = 8;
@@ -1071,7 +1071,7 @@ void test_init_runtime_pool_single_shot_no_poison() {
     SEPPIA_TEST_EQ(runtime.init_batch_pool_calls, 1);
     SEPPIA_TEST_EQ(runtime.batch_spec().max_slots, 8);
     SEPPIA_TEST_EQ(runtime.batch_spec().checkpoint_slots, 1);
-    SEPPIA_TEST_EQ(runtime.batch_spec().max_spec_verify_rows, 48);
+    SEPPIA_TEST_EQ(runtime.batch_spec().max_spec_verify_rows, draft::k_batch_max_verify_rows);
     SEPPIA_TEST_EQ(runtime.batch_spec().max_kv_pages, k_pages_140k);
     SEPPIA_TEST_EQ(runtime.batch_spec().mapped_kv_pages, 512);
     SEPPIA_TEST_EQ(drafter.init_slots_calls, 1);

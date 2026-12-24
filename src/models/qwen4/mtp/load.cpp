@@ -215,7 +215,7 @@ void MtpDrafter::allocate_scratch() {
         std::max({m_greedy.total_bytes(), m_stoch.total_bytes(), std::size_t{4096}});
     const int slots_n = std::max(1, slot_pool_.slot_count());
     const int max_exec = bucket_mtp_batch_slots(std::min(slots_n, k_mtp_max_batch_slots));
-    for (int exec_m : {1, 2, 4, 8, 12, 16}) {
+    for (int exec_m : {1, 2, 4, 8, 12, 16, 24, 32, 48, 64}) {
         if (exec_m > max_exec) continue;
         for (bool stoch : {false, true}) {
             nn::Ctx m_b = nn::Ctx::measure();
@@ -225,7 +225,7 @@ void MtpDrafter::allocate_scratch() {
     }
     if (slots_n > 1) {
         const int obs_slots = std::min(slots_n, k_mtp_max_batch_slots);
-        for (int obs_m : {8, 9, 16, 17, 32, 48, 49, 64}) {
+        for (int obs_m : {8, 9, 16, 17, 32, 48, 49, 64, 96, 128}) {
             nn::Ctx m_obs = nn::Ctx::measure();
             auto sc = m_obs.scope();
             auto hc_in = m_obs.alloc<__nv_bfloat16>(obs_m, hc_dim);

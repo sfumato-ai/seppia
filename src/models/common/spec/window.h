@@ -13,9 +13,9 @@
 
 namespace seppia::models {
 
-inline constexpr int k_mtp_max_batch_slots = 16;
-inline constexpr int k_mtp_max_neural_slots = 32;
-inline constexpr int k_mtp_max_batch_observe_rows = 64;
+inline constexpr int k_mtp_max_batch_slots = 64;
+inline constexpr int k_mtp_max_neural_slots = 64;
+inline constexpr int k_mtp_max_batch_observe_rows = 128;
 inline constexpr std::size_t k_mtp_pool_align_bytes = 256;
 
 inline draft::Proposal make_greedy_proposal(const int32_t* tokens_dev, int count) noexcept {
@@ -57,6 +57,10 @@ constexpr int bucket_mtp_batch_slots(int active) noexcept {
     if (active <= 4) return 4;
     if (active <= 8) return 8;
     if (active <= 12) return 12;
+    if (active <= 16) return 16;
+    if (active <= 24) return 24;
+    if (active <= 32) return 32;
+    if (active <= 48) return 48;
     return k_mtp_max_batch_slots;
 }
 

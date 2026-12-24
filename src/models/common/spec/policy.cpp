@@ -89,11 +89,8 @@ void build_prior_shape(bool has_offloaded_experts,
     for (int rows = 2; rows <= DraftPolicy::k_max_rows; ++rows) {
         unhit_pow *= k_unhit_prob;
         const double unique_mult = (1.0 - unhit_pow) / k_one_hit;
-        const double wide_head_cliff =
-            (rows > 32) ? (0.30 * static_cast<double>(rows - 32) / 16.0) : 0.0;
         shape[static_cast<std::size_t>(rows)] =
-            1.0 + expert_slope * (unique_mult - 1.0) + row_slope * static_cast<double>(rows - 1) +
-            wide_head_cliff;
+            1.0 + expert_slope * (unique_mult - 1.0) + row_slope * static_cast<double>(rows - 1);
     }
 }
 
@@ -393,7 +390,7 @@ int DraftPolicy::choose_solo_verify_width(int pos_tokens, int max_verify_nodes,
     const int cap = std::clamp(max_verify_nodes, 1, k_max_rows);
     if (cap <= 2 || pos_tokens < 8192) return cap;
 
-    constexpr std::array<int, 4> k_candidates{2, 4, 8, 16};
+    constexpr std::array<int, 7> k_candidates{2, 4, 8, 16, 32, 64, 128};
     const double ctx_blocks = static_cast<double>(pos_tokens) / 8192.0;
 
     auto expected_tokens_for = [&](int width) noexcept -> double {
@@ -440,9 +437,7 @@ int DraftPolicy::choose_solo_verify_width(int pos_tokens, int max_verify_nodes,
 int DraftPolicy::choose_batch_tree_nodes(int active_slots, int max_nodes,
                                          bool deterministic) const noexcept {
     if (!deterministic && is_batch_spec_paused()) return 0;
-    const int slot_node_cap =
-        (active_slots >= 5) ? 4 : (active_slots == 4 ? 6 : k_max_batch_tree_nodes);
-    const int cap = std::min({max_nodes, k_max_batch_tree_nodes, slot_node_cap});
+    const int cap = std::min(max_nodes, k_max_batch_tree_nodes);
     if (active_slots < 2 || cap < k_min_batch_tree_nodes) return 0;
     if (cap <= k_min_batch_tree_nodes) return cap;
 
@@ -450,7 +445,7 @@ int DraftPolicy::choose_batch_tree_nodes(int active_slots, int max_nodes,
     std::array<int, 4> buckets{};
     int cand_count = 0;
     for (const int k : {4, 5, 6, 8}) {
-        if (k < k_min_batch_tree_nodes || k > cap || active_slots * k > 32) continue;
+        if (k < k_min_batch_tree_nodes || k > cap || active_slots * k > k_max_rows) continue;
         const int b = models::pick_verify_bucket_rows(active_slots * k);
         if (cand_count > 0 && buckets[static_cast<std::size_t>(cand_count - 1)] == b) {
             cands[static_cast<std::size_t>(cand_count - 1)] = k;
@@ -464,7 +459,6 @@ int DraftPolicy::choose_batch_tree_nodes(int active_slots, int max_nodes,
 
     constexpr double k_c4_promote_hysteresis = 1.03;
     if (deterministic) {
-        if (active_slots >= 4) return k_min_batch_tree_nodes;
         int best_k = cands[static_cast<std::size_t>(cand_count - 1)];
         double best_rate = -1.0;
         for (int i = 0; i < cand_count; ++i) {

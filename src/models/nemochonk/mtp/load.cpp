@@ -787,7 +787,7 @@ void MtpDrafter::allocate_batch_scratch() {
     const int max_exec = bucket_mtp_batch_slots(std::min(n_slots, k_mtp_max_batch_slots));
     std::size_t bytes = 4096;
     const weights::Dense* full_head = &rt_.weights().lm_head;
-    for (int exec_m : {1, 2, 4, 8, 12, 16}) {
+    for (int exec_m : {1, 2, 4, 8, 12, 16, 24, 32, 48, 64}) {
         if (exec_m > max_exec) continue;
         for (bool sparse : {false, true}) {
             if (sparse && !weights_->has_indexer) continue;
@@ -800,7 +800,7 @@ void MtpDrafter::allocate_batch_scratch() {
         }
     }
     const int obs_slots = std::min(n_slots, k_mtp_max_batch_slots);
-    for (int obs_m : {8, 16, 32, 64}) {
+    for (int obs_m : {8, 16, 32, 64, 96, 128}) {
         nn::Ctx m_obs = nn::Ctx::measure();
         auto sc = m_obs.scope();
         auto h_in = m_obs.alloc<__nv_bfloat16>(obs_m, dim);
