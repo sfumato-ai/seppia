@@ -745,13 +745,6 @@ inline bool is_moe_aux_meta_tensor(std::string_view name) noexcept {
            name.ends_with(".svh") || name.ends_with(".mcg") || name.ends_with(".mul1");
 }
 
-constexpr bool supports_cpu_miss_compute_format(weights::ExpertFormat fmt,
-                                                weights::ExpertLayout layout) noexcept {
-    return fmt == weights::ExpertFormat::mxfp4 &&
-           (layout == weights::ExpertLayout::row_major ||
-            layout == weights::ExpertLayout::mxfp4_col_g32);
-}
-
 inline gpu::DrafterLayout probe_external_drafter_footprint(
     const std::filesystem::path& drafter_path, const gpu::Profile& profile,
     int target_vocab = 0,
@@ -946,7 +939,7 @@ inline gpu::ModelFootprint probe_standard_footprint(
                 if (!is_moe_aux_meta_tensor(name)) {
                     has_moe_weight_tensor = true;
                     const auto fmt = model::storage_to_expert(ti.storage);
-                    if (!fmt.has_value() ||
+                    if (!fmt.has_value() || *fmt != weights::ExpertFormat::mxfp4 ||
                         !supports_cpu_miss_compute_format(*fmt, weights::ExpertLayout::row_major)) {
                         all_moe_mxfp4_row_major = false;
                     }

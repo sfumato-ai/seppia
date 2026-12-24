@@ -81,7 +81,7 @@ inline void decode_mcg8_avx2(const uint32_t (&st)[8], float (&out)[8]) noexcept 
 
 struct Bf16Avx2Kernel {
     template <int NR, int NT>
-    void eval(int r0, int t0, const QuantMatvecArgs& args) const noexcept {
+    void operator()(int r0, int t0, const QuantMatvecArgs& args) const noexcept {
         const auto* w_u16 = reinterpret_cast<const uint16_t*>(args.w_data);
         const uint16_t* wp[NR];
         for (int dr = 0; dr < NR; ++dr) {
@@ -129,7 +129,7 @@ struct Bf16Avx2Kernel {
 
 struct Fp8Avx2Kernel {
     template <int NR, int NT>
-    void eval(int r0, int t0, const QuantMatvecArgs& args) const noexcept {
+    void operator()(int r0, int t0, const QuantMatvecArgs& args) const noexcept {
         const auto* scales = static_cast<const float*>(args.w_scale);
         const uint8_t* wp[NR];
         for (int dr = 0; dr < NR; ++dr) {
@@ -183,7 +183,7 @@ struct Fp8Avx2Kernel {
 
 struct Fp8BlockAvx2Kernel {
     template <int NR, int NT>
-    void eval(int r0, int t0, const QuantMatvecArgs& args) const noexcept {
+    void operator()(int r0, int t0, const QuantMatvecArgs& args) const noexcept {
         const auto* scales = static_cast<const float*>(args.w_scale);
         const int col_blocks = args.cols >> 7;
         const uint8_t* wp[NR];
@@ -245,7 +245,7 @@ struct Fp8BlockAvx2Kernel {
 template <bool kBlock32>
 struct Mxfp8Avx2Kernel {
     template <int NR, int NT>
-    void eval(int r0, int t0, const QuantMatvecArgs& args) const noexcept {
+    void operator()(int r0, int t0, const QuantMatvecArgs& args) const noexcept {
         const auto* scales = static_cast<const uint8_t*>(args.w_scale);
         const int nblocks = args.cols >> 5;
         const uint8_t* wp[NR];
@@ -302,7 +302,7 @@ struct Mxfp8Avx2Kernel {
 
 struct Nvfp4Avx2Kernel {
     template <int NR, int NT>
-    void eval(int r0, int t0, const QuantMatvecArgs& args) const noexcept {
+    void operator()(int r0, int t0, const QuantMatvecArgs& args) const noexcept {
         const auto* scales = static_cast<const uint8_t*>(args.w_scale);
         const int nblocks = args.cols >> 4;
         const std::size_t row_bytes = static_cast<std::size_t>(nblocks) * 8u;

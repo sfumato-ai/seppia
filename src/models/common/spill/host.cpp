@@ -1,7 +1,9 @@
 #include "models/common/spill/host.h"
+#include "models/common/spill/quant.h"
 
 #include "core/check.h"
 #include "core/convert.h"
+#include "core/math.h"
 
 #include <algorithm>
 #include <array>
@@ -84,6 +86,8 @@ struct alignas(64) ExpertEpochState {
 struct alignas(64) WorkerScratch {
     AlignedBuffer x_bf16_buf;
     AlignedBuffer x_f32_buf;
+    AlignedBuffer x_q8_0_buf;
+    AlignedBuffer x_q8_k_buf;
     AlignedBuffer temp_gu_buf;
     AlignedBuffer temp_down_buf;
     AlignedBuffer fused_acc_buf;
@@ -106,7 +110,7 @@ void dispatch_matvec_f32(CpuMoeIsa isa, const uint8_t* w_base, int row_begin, in
     if (isa == CpuMoeIsa::avx512_vnni) {
         detail::mxfp4_matvec_avx512_f32(w_base, row_begin, row_end, cols, x_f32, nt, y_out,
                                         y_stride);
-    } else if (isa == CpuMoeIsa::avx2) {
+    } else if (isa == CpuMoeIsa::avx2 || isa == CpuMoeIsa::avx2_vnni) {
         detail::mxfp4_matvec_avx2(w_base, row_begin, row_end, cols, x_f32, nt, y_out, y_stride);
     } else {
         detail::mxfp4_matvec_scalar_f32(w_base, row_begin, row_end, cols, x_f32, nt, y_out,
@@ -114,22 +118,150 @@ void dispatch_matvec_f32(CpuMoeIsa isa, const uint8_t* w_base, int row_begin, in
     }
 }
 
+bool prefer_bf16_act(CpuMoeIsa isa, weights::ExpertFormat fmt) noexcept {
+    if (fmt == weights::ExpertFormat::mxfp4) {
+        return isa == CpuMoeIsa::avx512_bf16 || isa == CpuMoeIsa::scalar;
+    }
+    if (fmt == weights::ExpertFormat::bf16) {
+        return isa == CpuMoeIsa::avx512_bf16;
+    }
+    return false;
+}
+
+void quantize_row_q8_0(CpuMoeIsa isa, const float* src, int cols,
+                       detail::quant::BlockQ8_0* dst) noexcept {
+#if defined(__x86_64__) || defined(_M_X64)
+    if (isa == CpuMoeIsa::avx512_bf16 || isa == CpuMoeIsa::avx512_vnni) {
+        detail::quant::quantize_row_q8_0_avx512(src, cols, dst);
+        return;
+    }
+    if (isa == CpuMoeIsa::avx2 || isa == CpuMoeIsa::avx2_vnni) {
+        detail::quant::quantize_row_q8_0_avx2(src, cols, dst);
+        return;
+    }
+#else
+    (void)isa;
+#endif
+    detail::quant::quantize_row_q8_0_scalar(src, cols, dst);
+}
+
+void quantize_row_q8_k(CpuMoeIsa isa, const float* src, int cols,
+                       detail::quant::BlockQ8_K* dst) noexcept {
+#if defined(__x86_64__) || defined(_M_X64)
+    if (isa == CpuMoeIsa::avx512_bf16 || isa == CpuMoeIsa::avx512_vnni) {
+        detail::quant::quantize_row_q8_k_avx512(src, cols, dst);
+        return;
+    }
+    if (isa == CpuMoeIsa::avx2 || isa == CpuMoeIsa::avx2_vnni) {
+        detail::quant::quantize_row_q8_k_avx2(src, cols, dst);
+        return;
+    }
+#else
+    (void)isa;
+#endif
+    detail::quant::quantize_row_q8_k_scalar(src, cols, dst);
+}
+
+void fwht128_row(CpuMoeIsa isa, const float* src, const uint16_t* suh, int cols,
+                 float* dst) noexcept {
+#if defined(__x86_64__) || defined(_M_X64)
+    if (isa == CpuMoeIsa::avx512_bf16 || isa == CpuMoeIsa::avx512_vnni) {
+        detail::quant::fwht128_row_avx512(src, suh, cols, dst);
+        return;
+    }
+    if (isa == CpuMoeIsa::avx2 || isa == CpuMoeIsa::avx2_vnni) {
+        detail::quant::fwht128_row_avx2(src, suh, cols, dst);
+        return;
+    }
+#else
+    (void)isa;
+#endif
+    detail::quant::fwht128_row_scalar(src, suh, cols, dst);
+}
+
+void dispatch_quant_matvec(CpuMoeIsa isa, const detail::quant::QuantMatvecArgs& args) noexcept {
+    if (args.format == weights::ExpertFormat::mxfp4) {
+        if (args.act.kind == detail::quant::CpuActKind::bf16) {
+            dispatch_matvec_bf16(isa, args.w_data, args.row_begin, args.row_end, args.cols,
+                                 args.act.bf16, args.nt, args.y_out, args.y_stride);
+        } else {
+            dispatch_matvec_f32(isa, args.w_data, args.row_begin, args.row_end, args.cols,
+                                args.act.f32, args.nt, args.y_out, args.y_stride);
+        }
+        if (args.factor != 1.0f) {
+            const int n_rows = args.row_end - args.row_begin;
+            for (int t = 0; t < args.nt; ++t) {
+                float* row = args.y_out + static_cast<std::size_t>(t) * args.y_stride;
+                for (int r = 0; r < n_rows; ++r) row[r] *= args.factor;
+            }
+        }
+        return;
+    }
+#if defined(__x86_64__) || defined(_M_X64)
+    switch (isa) {
+        case CpuMoeIsa::avx512_bf16:
+            detail::quant::matvec_avx512(args, true);
+            return;
+        case CpuMoeIsa::avx512_vnni:
+            detail::quant::matvec_avx512(args, false);
+            return;
+        case CpuMoeIsa::avx2_vnni:
+            if (detail::quant::is_int_vnni_format(args.format)) {
+                detail::quant::matvec_vnni(args);
+            } else {
+                detail::quant::matvec_avx2(args);
+            }
+            return;
+        case CpuMoeIsa::avx2:
+            detail::quant::matvec_avx2(args);
+            return;
+        case CpuMoeIsa::scalar:
+            detail::quant::matvec_scalar(args);
+            return;
+    }
+#else
+    (void)isa;
+    detail::quant::matvec_scalar(args);
+#endif
+}
+
+const uint8_t* expert_plane_at(const kernels::Expert& ex,
+                               const std::array<std::size_t, k_spill_planes>& strides,
+                               std::size_t plane, int expert_id) noexcept {
+    const void* base = expert_plane_ptr(ex, plane);
+    if (base == nullptr) return nullptr;
+    return static_cast<const uint8_t*>(base) +
+           static_cast<std::size_t>(expert_id) * strides[plane];
+}
+
+float expert_factor_at(const kernels::Expert& ex,
+                       const std::array<std::size_t, k_spill_planes>& strides, std::size_t plane,
+                       int expert_id) noexcept {
+    const uint8_t* ptr = expert_plane_at(ex, strides, plane, expert_id);
+    if (ptr == nullptr) return 1.0f;
+    float value = 1.0f;
+    std::memcpy(&value, ptr, sizeof(value));
+    return value;
+}
+
 void eval_up_act_row_scalar(kernels::UpActMode mode, const float* gate, const float* up, int count,
-                            float swiglu_limit, float act_clamp, float* dst) noexcept {
+                            float swiglu_limit, float act_clamp, float* dst,
+                            bool is_exl3 = false) noexcept {
     if (mode == kernels::UpActMode::nongated_sqrelu_tanh) {
         for (int c = 0; c < count; ++c) {
-            dst[c] = round_bf16_host(eval_up_act_host(mode, gate[c], 0.0f, swiglu_limit, act_clamp));
+            dst[c] = round_bf16_host(
+                eval_up_act_host(mode, gate[c], 0.0f, swiglu_limit, act_clamp, is_exl3));
         }
     } else if (mode == kernels::UpActMode::gated_interleaved ||
                mode == kernels::UpActMode::gated_interleaved_softcap) {
         for (int c = 0; c < count; ++c) {
-            dst[c] = round_bf16_host(
-                eval_up_act_host(mode, gate[2 * c], gate[2 * c + 1], swiglu_limit, act_clamp));
+            dst[c] = round_bf16_host(eval_up_act_host(mode, gate[2 * c], gate[2 * c + 1],
+                                                      swiglu_limit, act_clamp, is_exl3));
         }
     } else {
         for (int c = 0; c < count; ++c) {
-            dst[c] =
-                round_bf16_host(eval_up_act_host(mode, gate[c], up[c], swiglu_limit, act_clamp));
+            dst[c] = round_bf16_host(
+                eval_up_act_host(mode, gate[c], up[c], swiglu_limit, act_clamp, is_exl3));
         }
     }
 }
@@ -614,17 +746,40 @@ int compute_crossover_tokens(const CrossoverInput& in) noexcept {
     return std::clamp(static_cast<int>(std::floor(raw)), k_min_cross, k_max_cross);
 }
 
-CpuMoeIsa select_cpu_moe_isa(const os::CpuFeatures& features, int rows) noexcept {
-    (void)rows;
+bool is_cpu_moe_isa_supported(const os::CpuFeatures& features, CpuMoeIsa isa) noexcept {
+    if (isa == CpuMoeIsa::scalar) return true;
 #if defined(__x86_64__) || defined(_M_X64)
-    if (features.has_avx512f && features.has_avx512bw && features.has_avx512vl &&
-        features.has_avx512dq) {
-        if (features.has_avx512_bf16 && features.has_avx512_vbmi) {
-            return CpuMoeIsa::avx512_bf16;
-        }
-        if (features.has_avx512_vnni) return CpuMoeIsa::avx512_vnni;
+    if (!features.has_fma || !features.has_f16c) return false;
+    switch (isa) {
+        case CpuMoeIsa::scalar: return true;
+        case CpuMoeIsa::avx2: return features.has_avx2;
+        case CpuMoeIsa::avx2_vnni: return features.has_avx2 && features.has_avx_vnni;
+        case CpuMoeIsa::avx512_vnni:
+            return features.has_avx512f && features.has_avx512bw && features.has_avx512vl &&
+                   features.has_avx512dq && features.has_avx512_vnni;
+        case CpuMoeIsa::avx512_bf16:
+            return features.has_avx512f && features.has_avx512bw && features.has_avx512vl &&
+                   features.has_avx512dq && features.has_avx512_vnni &&
+                   features.has_avx512_bf16 && features.has_avx512_vbmi;
     }
-    if (features.has_avx2 && features.has_fma) {
+#else
+    (void)features;
+#endif
+    return false;
+}
+
+CpuMoeIsa select_cpu_moe_isa(const os::CpuFeatures& features) noexcept {
+#if defined(__x86_64__) || defined(_M_X64)
+    if (is_cpu_moe_isa_supported(features, CpuMoeIsa::avx512_bf16)) {
+        return CpuMoeIsa::avx512_bf16;
+    }
+    if (is_cpu_moe_isa_supported(features, CpuMoeIsa::avx512_vnni)) {
+        return CpuMoeIsa::avx512_vnni;
+    }
+    if (is_cpu_moe_isa_supported(features, CpuMoeIsa::avx2_vnni)) {
+        return CpuMoeIsa::avx2_vnni;
+    }
+    if (is_cpu_moe_isa_supported(features, CpuMoeIsa::avx2)) {
         return CpuMoeIsa::avx2;
     }
 #else
@@ -633,9 +788,17 @@ CpuMoeIsa select_cpu_moe_isa(const os::CpuFeatures& features, int rows) noexcept
     return CpuMoeIsa::scalar;
 }
 
-std::pair<int, int> partition_rows_quarter_tail(int total_rows, int parts, int part_idx) noexcept {
+std::pair<int, int> partition_rows_quarter_tail(int total_rows, int parts, int part_idx,
+                                                int row_align) noexcept {
     if (total_rows <= 0) return {0, 0};
     if (parts <= 1) return {0, total_rows};
+    if (row_align > 1) {
+        const int blocks = total_rows / row_align;
+        const auto [b0, b1] = partition_rows_quarter_tail(blocks, parts, part_idx, 1);
+        const int r0 = b0 * row_align;
+        const int r1 = (part_idx + 1 >= parts) ? total_rows : (b1 * row_align);
+        return {r0, r1};
+    }
     const int clamped_idx = std::clamp(part_idx, 0, parts - 1);
     const int tail_parts = std::max(1, parts / 4);
     const int head_parts = parts - tail_parts;
@@ -656,19 +819,24 @@ void convert_row_bf16(const float* src, int cols, uint16_t* dst) noexcept {
 }
 
 float eval_up_act_host(kernels::UpActMode mode, float gate, float up, float swiglu_limit,
-                       float act_clamp) noexcept {
+                       float act_clamp, bool is_exl3) noexcept {
     if (mode == kernels::UpActMode::nongated_sqrelu_tanh) {
-        const float x = round_bf16_host(gate);
+        const float x = is_exl3 ? gate : round_bf16_host(gate);
         if (x <= 0.0f) return 0.0f;
         const float t = act_clamp > 0.0f ? (act_clamp * std::tanh(x / act_clamp)) : x;
         const float r = t > 0.0f ? t : 0.0f;
         return std::isnan(gate) ? gate : (r * r);
     }
-    const float g_bf = round_bf16_host(gate);
-    const float u_bf = round_bf16_host(up);
+    const float g_bf = is_exl3 ? gate : round_bf16_host(gate);
+    const float u_bf = is_exl3 ? up : round_bf16_host(up);
     if (mode == kernels::UpActMode::gated_interleaved_softcap ||
         mode == kernels::UpActMode::gated_split_softcap) {
         const float sig = 1.0f / (1.0f + std::exp(-g_bf));
+        if (is_exl3) {
+            constexpr float k_exl3_cap = 30.0f;
+            return ((k_exl3_cap * std::tanh(g_bf / k_exl3_cap)) * sig) *
+                   (k_exl3_cap * std::tanh(u_bf / k_exl3_cap));
+        }
         return ((std::tanh(g_bf * 0.25f) * 4.0f) * sig) * (std::tanh(u_bf * 0.04f) * 25.0f);
     }
     const float g = swiglu_limit > 0.0f ? std::min(g_bf, swiglu_limit) : g_bf;
@@ -676,6 +844,186 @@ float eval_up_act_host(kernels::UpActMode mode, float gate, float up, float swig
         swiglu_limit > 0.0f ? std::max(-swiglu_limit, std::min(u_bf, swiglu_limit)) : u_bf;
     const float sig = 1.0f / (1.0f + std::exp(-g));
     return (g * sig) * u;
+}
+
+std::size_t required_expert_plane_bytes(const kernels::Expert& ex, const kernels::MoeShape& shape,
+                                        std::size_t plane) noexcept {
+    if (shape.hidden <= 0 || shape.inter <= 0 || plane >= k_spill_planes) return 0;
+    const bool is_w13 = (plane == 0u || plane == 1u || plane == 2u || plane == 6u);
+    const weights::ExpertFormat fmt = is_w13 ? ex.w13_format : ex.w2_format;
+    const int rows = is_w13 ? kernels::w13_rows(ex.gate_up, shape.inter) : shape.hidden;
+    const int cols = is_w13 ? shape.hidden : shape.inter;
+    const uint8_t bits = is_w13 ? ex.exl3_w13_bits : ex.exl3_w2_bits;
+    const weights::FormatSpec spec = weights::expert_spec(fmt);
+    if (rows <= 0 || cols <= 0 || spec.qk <= 0 || spec.group_rows <= 0) return 0;
+    if ((cols % spec.qk) != 0 || (rows % spec.group_rows) != 0) return 0;
+    if (plane == 0u || plane == 3u) {
+        if (fmt == weights::ExpertFormat::exl3) {
+            if (bits != 2u && bits != 3u && bits != 4u) return 0;
+            return (static_cast<std::size_t>(rows) * static_cast<std::size_t>(cols) *
+                    static_cast<std::size_t>(bits)) /
+                   8u;
+        }
+        return static_cast<std::size_t>(rows) * static_cast<std::size_t>(cols / spec.qk) *
+               spec.block_bytes;
+    }
+    if (plane == 1u || plane == 4u) {
+        switch (fmt) {
+            case weights::ExpertFormat::int8:
+            case weights::ExpertFormat::fp8:
+                return static_cast<std::size_t>(rows) * sizeof(float);
+            case weights::ExpertFormat::fp8_block:
+                return static_cast<std::size_t>(rows / 128) * static_cast<std::size_t>(cols / 128) *
+                       sizeof(float);
+            case weights::ExpertFormat::mxfp8:
+                return static_cast<std::size_t>(rows) * static_cast<std::size_t>(cols / 32);
+            case weights::ExpertFormat::mxfp8_block32:
+                return static_cast<std::size_t>(rows / 32) * static_cast<std::size_t>(cols / 32);
+            case weights::ExpertFormat::nvfp4:
+                return static_cast<std::size_t>(rows) * static_cast<std::size_t>(cols / 16);
+            case weights::ExpertFormat::exl3:
+                return static_cast<std::size_t>(cols) * sizeof(uint16_t);
+            default:
+                return 0;
+        }
+    }
+    if (plane == 2u || plane == 5u) return sizeof(float);
+    if (plane == 6u || plane == 7u) {
+        return fmt == weights::ExpertFormat::exl3
+                   ? static_cast<std::size_t>(rows) * sizeof(uint16_t)
+                   : 0u;
+    }
+    return 0;
+}
+
+void validate_expert_planes(const kernels::Expert& ex, const kernels::MoeShape& shape,
+                            const std::array<std::size_t, k_spill_planes>& plane_strides,
+                            bool require_shared_w13_suh) {
+    SEPPIA_CHECK(shape.experts > 0 && shape.top_k > 0 && shape.hidden > 0 && shape.inter > 0,
+                 "spill: invalid MoE shape");
+    SEPPIA_CHECK(supports_cpu_miss_compute_layer(
+                     ex.w13_format, ex.w13_layout, ex.w2_format, ex.w2_layout, ex.gate_up,
+                     shape.hidden, shape.inter, ex.exl3_w13_bits, ex.exl3_w2_bits,
+                     ex.exl3_codebook, ex.exl3_flags, require_shared_w13_suh),
+                 "spill: unsupported MoE format, layout, or dimensions for CPU miss compute");
+    SEPPIA_CHECK(kernels::is_supported_moe_act_layout(ex.gate_up, shape.act),
+                 "spill: unsupported gate_up / MoeAct combination");
+    if (ex.w2_layout == weights::ExpertLayout::mxfp4_col_g32) {
+        SEPPIA_CHECK(ex.w13_format == weights::ExpertFormat::mxfp4 &&
+                         ex.w2_format == weights::ExpertFormat::mxfp4 &&
+                         ex.gate_up == kernels::GateUpLayout::nongated &&
+                         shape.act == kernels::MoeAct::squared_relu_tanh &&
+                         (shape.hidden % 128) == 0,
+                     "spill: mxfp4_col_g32 requires nongated squared_relu_tanh MXFP4 and "
+                     "hidden % 128 == 0");
+    }
+
+    const auto check_matrix = [&](bool is_w13) {
+        const std::size_t p_w = is_w13 ? 0u : 3u;
+        const std::size_t p_s = is_w13 ? 1u : 4u;
+        const std::size_t p_f = is_w13 ? 2u : 5u;
+        const std::size_t p_v = is_w13 ? 6u : 7u;
+        const weights::ExpertFormat fmt = is_w13 ? ex.w13_format : ex.w2_format;
+
+        const std::size_t req_w = required_expert_plane_bytes(ex, shape, p_w);
+        SEPPIA_CHECK(expert_plane_ptr(ex, p_w) != nullptr && req_w > 0 &&
+                         plane_strides[p_w] >= req_w,
+                     "spill: missing or truncated expert weight plane");
+
+        const void* s_ptr = expert_plane_ptr(ex, p_s);
+        const std::size_t req_s = required_expert_plane_bytes(ex, shape, p_s);
+        const bool needs_scale = fmt == weights::ExpertFormat::int8 ||
+                                 fmt == weights::ExpertFormat::fp8_block ||
+                                 fmt == weights::ExpertFormat::mxfp8 ||
+                                 fmt == weights::ExpertFormat::mxfp8_block32 ||
+                                 fmt == weights::ExpertFormat::nvfp4 ||
+                                 fmt == weights::ExpertFormat::exl3;
+        if (needs_scale) {
+            SEPPIA_CHECK(s_ptr != nullptr && req_s > 0, "spill: missing required scale/suh plane");
+            if (is_w13 && is_shared_exl3_w13_suh(ex)) {
+                SEPPIA_CHECK(plane_strides[p_s] == 0u,
+                             "spill: shared EXL3 w13_suh must have plane_strides[1] == 0");
+            } else {
+                SEPPIA_CHECK(plane_strides[p_s] >= req_s,
+                             "spill: truncated expert scale/suh plane stride");
+            }
+        } else if (fmt == weights::ExpertFormat::fp8 && s_ptr != nullptr) {
+            SEPPIA_CHECK(plane_strides[p_s] >= req_s, "spill: truncated FP8 scale plane stride");
+        }
+
+        const void* f_ptr = expert_plane_ptr(ex, p_f);
+        if (fmt == weights::ExpertFormat::nvfp4) {
+            SEPPIA_CHECK(f_ptr != nullptr && plane_strides[p_f] >= sizeof(float),
+                         "spill: NVFP4 requires per-expert factor plane");
+        } else if (f_ptr != nullptr) {
+            SEPPIA_CHECK(plane_strides[p_f] >= sizeof(float),
+                         "spill: truncated per-expert factor plane stride");
+        }
+
+        if (fmt == weights::ExpertFormat::exl3) {
+            const std::size_t req_v = required_expert_plane_bytes(ex, shape, p_v);
+            SEPPIA_CHECK(expert_plane_ptr(ex, p_v) != nullptr && req_v > 0 &&
+                             plane_strides[p_v] >= req_v,
+                         "spill: missing or truncated EXL3 svh plane");
+        }
+    };
+    check_matrix(true);
+    check_matrix(false);
+}
+
+bool resolve_host_expert_planes(std::span<const HostSpanMapping> mappings,
+                                const kernels::Expert& dev_expert, const kernels::MoeShape& shape,
+                                kernels::Expert& host_expert_out,
+                                std::array<std::size_t, k_spill_planes>& plane_strides_out) {
+    host_expert_out = dev_expert;
+    plane_strides_out = {};
+    if (shape.experts <= 0 || shape.top_k <= 0 || shape.hidden <= 0 || shape.inter <= 0) {
+        return false;
+    }
+    if (!supports_cpu_miss_compute_layer(
+            dev_expert.w13_format, dev_expert.w13_layout, dev_expert.w2_format,
+            dev_expert.w2_layout, dev_expert.gate_up, shape.hidden, shape.inter,
+            dev_expert.exl3_w13_bits, dev_expert.exl3_w2_bits, dev_expert.exl3_codebook,
+            dev_expert.exl3_flags, true)) {
+        return false;
+    }
+
+    const auto experts_u = static_cast<std::size_t>(shape.experts);
+    for (std::size_t p = 0; p < k_spill_planes; ++p) {
+        const void* ptr = expert_plane_ptr(dev_expert, p);
+        if (ptr == nullptr) continue;
+        const auto ptr_u = reinterpret_cast<std::uintptr_t>(ptr);
+        const HostSpanMapping* found = nullptr;
+        std::size_t off = 0;
+        for (const HostSpanMapping& m : mappings) {
+            if (m.device_ptr == nullptr || m.host_ptr == nullptr || m.bytes == 0) continue;
+            const auto dev_u = reinterpret_cast<std::uintptr_t>(m.device_ptr);
+            if (ptr_u >= dev_u && (ptr_u - dev_u) < m.bytes) {
+                found = &m;
+                off = static_cast<std::size_t>(ptr_u - dev_u);
+                break;
+            }
+        }
+        if (found == nullptr) return false;
+        const std::size_t avail = found->bytes - off;
+        const void* host_va = static_cast<const std::byte*>(found->host_ptr) + off;
+        set_expert_plane_ptr(host_expert_out, p, host_va);
+        if (p == 1u && is_shared_exl3_w13_suh(dev_expert)) {
+            const std::size_t req = required_expert_plane_bytes(dev_expert, shape, 1u);
+            if (req == 0 || avail < req) return false;
+            plane_strides_out[1u] = 0;
+        } else {
+            if (avail == 0 || (avail % experts_u) != 0) return false;
+            plane_strides_out[p] = avail / experts_u;
+        }
+    }
+
+    try {
+        validate_expert_planes(host_expert_out, shape, plane_strides_out, true);
+    } catch (...) {
+        return false;
+    }
+    return true;
 }
 
 void repack_mxfp4_row_to_col_g32(const uint8_t* src_row_major, uint8_t* dst_col_g32, int hidden,
@@ -1101,7 +1449,7 @@ HostComputeProbe probe_host_compute(int worker_count) {
                          x_bf16_buf.as<uint16_t>() + static_cast<std::size_t>(t) * k_probe_cols);
     }
 
-    const CpuMoeIsa isa = select_cpu_moe_isa(os::probe_cpu_features(), k_probe_nt);
+    const CpuMoeIsa isa = select_cpu_moe_isa(os::probe_cpu_features());
     constexpr int k_iters = 4;
     const auto c0 = std::chrono::steady_clock::now();
     {
@@ -1155,22 +1503,35 @@ struct alignas(64) ExpertPool::Impl {
 
     std::vector<ExpertEpochState> expert_states;
     AlignedBuffer x_bf16_all;
+    AlignedBuffer x_q8_0_all;
+    AlignedBuffer x_q8_k_all;
+    AlignedBuffer x_had_all;
     AlignedBuffer act_f32_all;
     AlignedBuffer act_bf16_all;
+    AlignedBuffer act_q8_0_all;
+    AlignedBuffer act_q8_k_all;
+    AlignedBuffer act_had_all;
     AlignedBuffer fused_partial_buf;
 
     struct EpochJob {
         kernels::Expert host_expert{};
         kernels::MoeShape shape{};
-        std::size_t w13_stride_bytes = 0;
-        std::size_t w2_stride_bytes = 0;
+        std::array<std::size_t, k_spill_planes> plane_strides{};
         int rows = 0;
         int n_missed = 0;
         int pg = 1;
         int pd = 1;
         int pf = 1;
+        int gu_row_align = 1;
+        int down_row_align = 1;
+        int x_q8_0_blocks = 0;
+        int x_q8_k_blocks = 0;
+        int act_q8_0_blocks = 0;
+        int act_q8_k_blocks = 0;
         int total_tasks = 0;
         CpuMoeIsa isa = CpuMoeIsa::scalar;
+        detail::quant::CpuActKind w13_act_kind = detail::quant::CpuActKind::f32;
+        detail::quant::CpuActKind w2_act_kind = detail::quant::CpuActKind::f32;
         bool use_avx2_act = false;
         bool use_fused_col_g32 = false;
         const float* x_host = nullptr;
@@ -1223,18 +1584,42 @@ struct alignas(64) ExpertPool::Impl {
           scratches(static_cast<std::size_t>(worker_count + 1)),
           expert_states(static_cast<std::size_t>(max_pairs)),
           x_bf16_all(static_cast<std::size_t>(max_decode_rows) * max_hidden * sizeof(uint16_t)),
+          x_q8_0_all(static_cast<std::size_t>(max_decode_rows) *
+                     static_cast<std::size_t>((max_hidden + 31) / 32) *
+                     sizeof(detail::quant::BlockQ8_0)),
+          x_q8_k_all(static_cast<std::size_t>(max_decode_rows) *
+                     static_cast<std::size_t>(std::max(1, (max_hidden + 255) / 256)) *
+                     sizeof(detail::quant::BlockQ8_K)),
+          x_had_all(static_cast<std::size_t>(max_decode_rows) * max_hidden * sizeof(float)),
           act_f32_all(static_cast<std::size_t>(max_pairs) * max_inter * sizeof(float)),
           act_bf16_all(static_cast<std::size_t>(max_pairs) * max_inter * sizeof(uint16_t)),
+          act_q8_0_all(static_cast<std::size_t>(max_pairs) *
+                       static_cast<std::size_t>((max_inter + 31) / 32) *
+                       sizeof(detail::quant::BlockQ8_0)),
+          act_q8_k_all(static_cast<std::size_t>(max_pairs) *
+                       static_cast<std::size_t>(std::max(1, (max_inter + 255) / 256)) *
+                       sizeof(detail::quant::BlockQ8_K)),
+          act_had_all(static_cast<std::size_t>(max_pairs) * max_inter * sizeof(float)),
           fused_partial_buf(static_cast<std::size_t>(detail::k_max_fused_parts) *
                             static_cast<std::size_t>(max_pairs) *
                             static_cast<std::size_t>(max_hidden) * sizeof(float)) {
+        if (forced_isa.has_value()) {
+            SEPPIA_CHECK(is_cpu_moe_isa_supported(features, *forced_isa),
+                         "ExpertPool: forced_isa is not supported by host CPU");
+        }
         const int max_dim = std::max(max_hidden, max_inter);
+        const std::size_t max_q8_0 = static_cast<std::size_t>((max_dim + 31) / 32);
+        const std::size_t max_q8_k = static_cast<std::size_t>(std::max(1, (max_dim + 255) / 256));
         for (int w = 0; w <= worker_count; ++w) {
             WorkerScratch& ws = scratches[static_cast<std::size_t>(w)];
             ws.x_bf16_buf = AlignedBuffer(static_cast<std::size_t>(k_spill_tile_nt) * max_dim *
                                           sizeof(uint16_t));
             ws.x_f32_buf = AlignedBuffer(static_cast<std::size_t>(k_spill_tile_nt) * max_dim *
                                          sizeof(float));
+            ws.x_q8_0_buf = AlignedBuffer(static_cast<std::size_t>(k_spill_tile_nt) * max_q8_0 *
+                                          sizeof(detail::quant::BlockQ8_0));
+            ws.x_q8_k_buf = AlignedBuffer(static_cast<std::size_t>(k_spill_tile_nt) * max_q8_k *
+                                          sizeof(detail::quant::BlockQ8_K));
             ws.temp_gu_buf = AlignedBuffer(static_cast<std::size_t>(k_spill_tile_nt) * 2u *
                                            max_inter * sizeof(float));
             ws.temp_down_buf = AlignedBuffer(static_cast<std::size_t>(k_spill_tile_nt) *
@@ -1268,33 +1653,124 @@ struct alignas(64) ExpertPool::Impl {
         }
     }
 
-    CpuMoeIsa resolve_isa(int rows) const noexcept {
-        return forced_isa.value_or(select_cpu_moe_isa(features, rows));
+    CpuMoeIsa resolve_isa() const noexcept {
+        return forced_isa.value_or(select_cpu_moe_isa(features));
     }
 
     void apply_up_act_row(kernels::UpActMode act_mode, const float* gate, const float* up,
-                          int count, float* dst) const noexcept {
+                          int count, float* dst, bool is_exl3) const noexcept {
         const EpochJob& job = job_line.job;
-        if (job.use_avx2_act) {
+        const bool is_exl3_softcap =
+            is_exl3 && (act_mode == kernels::UpActMode::gated_interleaved_softcap ||
+                        act_mode == kernels::UpActMode::gated_split_softcap);
+        if (job.use_avx2_act && !is_exl3_softcap && !is_exl3) {
             detail::eval_up_act_row_avx2(act_mode, gate, up, count, job.shape.swiglu_limit,
                                          job.shape.act_clamp, dst);
         } else {
             eval_up_act_row_scalar(act_mode, gate, up, count, job.shape.swiglu_limit,
-                                   job.shape.act_clamp, dst);
+                                   job.shape.act_clamp, dst, is_exl3);
         }
     }
 
     template <class T>
-    static const T* gather_x_tile(const T* all_rows, T* tile_buf, const ExpertEpochState& st,
-                                  int p0, int nt, int hidden) noexcept {
-        const std::size_t hidden_u = static_cast<std::size_t>(hidden);
-        if (nt == 1) return all_rows + static_cast<std::size_t>(st.row_indices[p0]) * hidden_u;
+    static const T* gather_indexed_tile(const T* all_rows, T* tile_buf, const int* indices, int p0,
+                                        int nt, int row_elems) noexcept {
+        const std::size_t elems_u = static_cast<std::size_t>(row_elems);
+        if (nt == 1) return all_rows + static_cast<std::size_t>(indices[p0]) * elems_u;
         for (int t = 0; t < nt; ++t) {
-            std::memcpy(tile_buf + static_cast<std::size_t>(t) * hidden_u,
-                        all_rows + static_cast<std::size_t>(st.row_indices[p0 + t]) * hidden_u,
-                        hidden_u * sizeof(T));
+            std::memcpy(tile_buf + static_cast<std::size_t>(t) * elems_u,
+                        all_rows + static_cast<std::size_t>(indices[p0 + t]) * elems_u,
+                        elems_u * sizeof(T));
         }
         return tile_buf;
+    }
+
+    detail::quant::ActivationView build_w13_act_view(const EpochJob& job, WorkerScratch& ws,
+                                                     const ExpertEpochState& st, int p0, int nt,
+                                                     const uint16_t* w13_suh_e) const noexcept {
+        detail::quant::ActivationView view{};
+        view.kind = job.w13_act_kind;
+        switch (job.w13_act_kind) {
+            case detail::quant::CpuActKind::f32:
+                view.f32 = gather_indexed_tile(job.x_host, ws.x_f32_buf.as<float>(), st.row_indices,
+                                               p0, nt, job.shape.hidden);
+                view.row_stride_elems = job.shape.hidden;
+                break;
+            case detail::quant::CpuActKind::bf16:
+                view.bf16 = gather_indexed_tile(x_bf16_all.as<uint16_t>(),
+                                                ws.x_bf16_buf.as<uint16_t>(), st.row_indices, p0,
+                                                nt, job.shape.hidden);
+                view.row_stride_elems = job.shape.hidden;
+                break;
+            case detail::quant::CpuActKind::q8_0:
+                view.q8_0 = gather_indexed_tile(x_q8_0_all.as<detail::quant::BlockQ8_0>(),
+                                                ws.x_q8_0_buf.as<detail::quant::BlockQ8_0>(),
+                                                st.row_indices, p0, nt, job.x_q8_0_blocks);
+                view.row_stride_elems = job.x_q8_0_blocks;
+                break;
+            case detail::quant::CpuActKind::q8_k:
+                view.q8_k = gather_indexed_tile(x_q8_k_all.as<detail::quant::BlockQ8_K>(),
+                                                ws.x_q8_k_buf.as<detail::quant::BlockQ8_K>(),
+                                                st.row_indices, p0, nt, job.x_q8_k_blocks);
+                view.row_stride_elems = job.x_q8_k_blocks;
+                break;
+            case detail::quant::CpuActKind::exl3_had128:
+                if (is_shared_exl3_w13_suh(job.host_expert)) {
+                    view.f32 = gather_indexed_tile(x_had_all.as<float>(), ws.x_f32_buf.as<float>(),
+                                                   st.row_indices, p0, nt, job.shape.hidden);
+                } else {
+                    float* tile_dst = ws.x_f32_buf.as<float>();
+                    for (int t = 0; t < nt; ++t) {
+                        const float* src =
+                            job.x_host +
+                            static_cast<std::size_t>(st.row_indices[p0 + t]) * job.shape.hidden;
+                        fwht128_row(job.isa, src, w13_suh_e, job.shape.hidden,
+                                    tile_dst + static_cast<std::size_t>(t) * job.shape.hidden);
+                    }
+                    view.f32 = tile_dst;
+                }
+                view.row_stride_elems = job.shape.hidden;
+                break;
+        }
+        return view;
+    }
+
+    detail::quant::ActivationView build_w2_act_view(const EpochJob& job, WorkerScratch& ws,
+                                                    const ExpertEpochState& st, int p0,
+                                                    int nt) const noexcept {
+        detail::quant::ActivationView view{};
+        view.kind = job.w2_act_kind;
+        switch (job.w2_act_kind) {
+            case detail::quant::CpuActKind::f32:
+                view.f32 = gather_indexed_tile(act_f32_all.as<float>(), ws.x_f32_buf.as<float>(),
+                                               st.pair_indices, p0, nt, job.shape.inter);
+                view.row_stride_elems = job.shape.inter;
+                break;
+            case detail::quant::CpuActKind::bf16:
+                view.bf16 = gather_indexed_tile(act_bf16_all.as<uint16_t>(),
+                                                ws.x_bf16_buf.as<uint16_t>(), st.pair_indices, p0,
+                                                nt, job.shape.inter);
+                view.row_stride_elems = job.shape.inter;
+                break;
+            case detail::quant::CpuActKind::q8_0:
+                view.q8_0 = gather_indexed_tile(act_q8_0_all.as<detail::quant::BlockQ8_0>(),
+                                                ws.x_q8_0_buf.as<detail::quant::BlockQ8_0>(),
+                                                st.pair_indices, p0, nt, job.act_q8_0_blocks);
+                view.row_stride_elems = job.act_q8_0_blocks;
+                break;
+            case detail::quant::CpuActKind::q8_k:
+                view.q8_k = gather_indexed_tile(act_q8_k_all.as<detail::quant::BlockQ8_K>(),
+                                                ws.x_q8_k_buf.as<detail::quant::BlockQ8_K>(),
+                                                st.pair_indices, p0, nt, job.act_q8_k_blocks);
+                view.row_stride_elems = job.act_q8_k_blocks;
+                break;
+            case detail::quant::CpuActKind::exl3_had128:
+                view.f32 = gather_indexed_tile(act_had_all.as<float>(), ws.x_f32_buf.as<float>(),
+                                               st.pair_indices, p0, nt, job.shape.inter);
+                view.row_stride_elems = job.shape.inter;
+                break;
+        }
+        return view;
     }
 
     void run_gate_up_task(int worker_idx, int exp_slot, int part_idx) {
@@ -1305,79 +1781,81 @@ struct alignas(64) ExpertPool::Impl {
                      "ExpertPool: missed expert_id out of range");
         SEPPIA_CHECK(job.host_expert.w13 != nullptr, "ExpertPool: null host w13 pointer");
 
-        const auto [c0, c1] = partition_rows_quarter_tail(job.shape.inter, job.pg, part_idx);
+        const auto [c0, c1] =
+            partition_rows_quarter_tail(job.shape.inter, job.pg, part_idx, job.gu_row_align);
         const int chunk_cols = c1 - c0;
         if (chunk_cols > 0) {
             WorkerScratch& ws = scratches[static_cast<std::size_t>(worker_idx)];
-            const auto* w13_e = static_cast<const uint8_t*>(job.host_expert.w13) +
-                                static_cast<std::size_t>(e) * job.w13_stride_bytes;
+            const uint8_t* w13_e = expert_plane_at(job.host_expert, job.plane_strides, 0u, e);
+            const void* w13_scale_e = expert_plane_at(job.host_expert, job.plane_strides, 1u, e);
+            const float w13_factor_e = expert_factor_at(job.host_expert, job.plane_strides, 2u, e);
+            const auto* w13_svh_e = reinterpret_cast<const uint16_t*>(
+                expert_plane_at(job.host_expert, job.plane_strides, 6u, e));
+            const auto* w13_suh_e = static_cast<const uint16_t*>(w13_scale_e);
             const kernels::UpActMode act_mode =
                 kernels::resolve_up_act_mode(job.host_expert.gate_up, job.shape);
-            const bool is_bf16_path =
-                (job.isa == CpuMoeIsa::avx512_bf16 || job.isa == CpuMoeIsa::scalar);
+            const bool is_exl3 = (job.host_expert.w13_format == weights::ExpertFormat::exl3);
+            const int total_w13_rows = kernels::w13_rows(job.host_expert.gate_up, job.shape.inter);
 
             for (int p0 = 0; p0 < st.pair_count; p0 += k_spill_tile_nt) {
                 const int nt = std::min(k_spill_tile_nt, st.pair_count - p0);
-                const uint16_t* x_bf16_ptr =
-                    is_bf16_path ? gather_x_tile(x_bf16_all.as<uint16_t>(),
-                                                 ws.x_bf16_buf.as<uint16_t>(), st, p0, nt,
-                                                 job.shape.hidden)
-                                 : nullptr;
-                const float* x_f32_ptr =
-                    is_bf16_path ? nullptr
-                                 : gather_x_tile(job.x_host, ws.x_f32_buf.as<float>(), st, p0, nt,
-                                                 job.shape.hidden);
+                const detail::quant::ActivationView act_view =
+                    build_w13_act_view(job, ws, st, p0, nt, w13_suh_e);
+                detail::quant::QuantMatvecArgs margs{};
+                margs.format = job.host_expert.w13_format;
+                margs.w_data = w13_e;
+                margs.w_scale = w13_scale_e;
+                margs.w_svh = w13_svh_e;
+                margs.factor = w13_factor_e;
+                margs.total_rows = total_w13_rows;
+                margs.cols = job.shape.hidden;
+                margs.exl3_bits = job.host_expert.exl3_w13_bits;
+                margs.act = act_view;
+                margs.nt = nt;
 
                 float* gu_tmp = ws.temp_gu_buf.as<float>();
                 if (job.host_expert.gate_up == kernels::GateUpLayout::nongated) {
-                    if (is_bf16_path) {
-                        dispatch_matvec_bf16(job.isa, w13_e, c0, c1, job.shape.hidden, x_bf16_ptr,
-                                             nt, gu_tmp, chunk_cols);
-                    } else {
-                        dispatch_matvec_f32(job.isa, w13_e, c0, c1, job.shape.hidden, x_f32_ptr, nt,
-                                            gu_tmp, chunk_cols);
-                    }
+                    margs.row_begin = c0;
+                    margs.row_end = c1;
+                    margs.y_out = gu_tmp;
+                    margs.y_stride = chunk_cols;
+                    dispatch_quant_matvec(job.isa, margs);
                     for (int t = 0; t < nt; ++t) {
                         float* dst = act_f32_all.as<float>() +
                                      static_cast<std::size_t>(st.pair_indices[p0 + t]) *
                                          job.shape.inter +
                                      c0;
                         const float* g_src = gu_tmp + static_cast<std::size_t>(t) * chunk_cols;
-                        apply_up_act_row(act_mode, g_src, nullptr, chunk_cols, dst);
+                        apply_up_act_row(act_mode, g_src, nullptr, chunk_cols, dst, is_exl3);
                     }
                 } else if (job.host_expert.gate_up == kernels::GateUpLayout::interleaved) {
                     const int gu_rows = 2 * chunk_cols;
-                    if (is_bf16_path) {
-                        dispatch_matvec_bf16(job.isa, w13_e, 2 * c0, 2 * c1, job.shape.hidden,
-                                             x_bf16_ptr, nt, gu_tmp, gu_rows);
-                    } else {
-                        dispatch_matvec_f32(job.isa, w13_e, 2 * c0, 2 * c1, job.shape.hidden,
-                                            x_f32_ptr, nt, gu_tmp, gu_rows);
-                    }
+                    margs.row_begin = 2 * c0;
+                    margs.row_end = 2 * c1;
+                    margs.y_out = gu_tmp;
+                    margs.y_stride = gu_rows;
+                    dispatch_quant_matvec(job.isa, margs);
                     for (int t = 0; t < nt; ++t) {
                         float* dst = act_f32_all.as<float>() +
                                      static_cast<std::size_t>(st.pair_indices[p0 + t]) *
                                          job.shape.inter +
                                      c0;
                         const float* src = gu_tmp + static_cast<std::size_t>(t) * gu_rows;
-                        apply_up_act_row(act_mode, src, nullptr, chunk_cols, dst);
+                        apply_up_act_row(act_mode, src, nullptr, chunk_cols, dst, is_exl3);
                     }
                 } else {
                     float* g_tmp = gu_tmp;
                     float* u_tmp = gu_tmp + static_cast<std::size_t>(k_spill_tile_nt) * chunk_cols;
-                    if (is_bf16_path) {
-                        dispatch_matvec_bf16(job.isa, w13_e, c0, c1, job.shape.hidden, x_bf16_ptr,
-                                             nt, g_tmp, chunk_cols);
-                        dispatch_matvec_bf16(job.isa, w13_e, job.shape.inter + c0,
-                                             job.shape.inter + c1, job.shape.hidden, x_bf16_ptr, nt,
-                                             u_tmp, chunk_cols);
-                    } else {
-                        dispatch_matvec_f32(job.isa, w13_e, c0, c1, job.shape.hidden, x_f32_ptr, nt,
-                                            g_tmp, chunk_cols);
-                        dispatch_matvec_f32(job.isa, w13_e, job.shape.inter + c0,
-                                            job.shape.inter + c1, job.shape.hidden, x_f32_ptr, nt,
-                                            u_tmp, chunk_cols);
-                    }
+                    margs.row_begin = c0;
+                    margs.row_end = c1;
+                    margs.y_out = g_tmp;
+                    margs.y_stride = chunk_cols;
+                    dispatch_quant_matvec(job.isa, margs);
+                    margs.row_begin = job.shape.inter + c0;
+                    margs.row_end = job.shape.inter + c1;
+                    margs.y_out = u_tmp;
+                    margs.y_stride = chunk_cols;
+                    dispatch_quant_matvec(job.isa, margs);
                     for (int t = 0; t < nt; ++t) {
                         float* dst = act_f32_all.as<float>() +
                                      static_cast<std::size_t>(st.pair_indices[p0 + t]) *
@@ -1385,23 +1863,42 @@ struct alignas(64) ExpertPool::Impl {
                                      c0;
                         const float* g_src = g_tmp + static_cast<std::size_t>(t) * chunk_cols;
                         const float* u_src = u_tmp + static_cast<std::size_t>(t) * chunk_cols;
-                        apply_up_act_row(act_mode, g_src, u_src, chunk_cols, dst);
+                        apply_up_act_row(act_mode, g_src, u_src, chunk_cols, dst, is_exl3);
                     }
                 }
             }
         }
 
         if (st.gu_left.fetch_sub(1, std::memory_order_acq_rel) == 1) {
-            const bool is_bf16_path =
-                (job.isa == CpuMoeIsa::avx512_bf16 || job.isa == CpuMoeIsa::scalar);
-            if (is_bf16_path) {
-                for (int p = 0; p < st.pair_count; ++p) {
-                    const int pid = st.pair_indices[p];
-                    const float* src =
-                        act_f32_all.as<float>() + static_cast<std::size_t>(pid) * job.shape.inter;
-                    convert_row_bf16(src, job.shape.inter,
-                                     act_bf16_all.as<uint16_t>() +
-                                         static_cast<std::size_t>(pid) * job.shape.inter);
+            const auto* w2_suh_e = reinterpret_cast<const uint16_t*>(
+                expert_plane_at(job.host_expert, job.plane_strides, 4u, e));
+            for (int p = 0; p < st.pair_count; ++p) {
+                const int pid = st.pair_indices[p];
+                const float* src =
+                    act_f32_all.as<float>() + static_cast<std::size_t>(pid) * job.shape.inter;
+                switch (job.w2_act_kind) {
+                    case detail::quant::CpuActKind::f32:
+                        break;
+                    case detail::quant::CpuActKind::bf16:
+                        convert_row_bf16(src, job.shape.inter,
+                                         act_bf16_all.as<uint16_t>() +
+                                             static_cast<std::size_t>(pid) * job.shape.inter);
+                        break;
+                    case detail::quant::CpuActKind::q8_0:
+                        quantize_row_q8_0(job.isa, src, job.shape.inter,
+                                          act_q8_0_all.as<detail::quant::BlockQ8_0>() +
+                                              static_cast<std::size_t>(pid) * job.act_q8_0_blocks);
+                        break;
+                    case detail::quant::CpuActKind::q8_k:
+                        quantize_row_q8_k(job.isa, src, job.shape.inter,
+                                          act_q8_k_all.as<detail::quant::BlockQ8_K>() +
+                                              static_cast<std::size_t>(pid) * job.act_q8_k_blocks);
+                        break;
+                    case detail::quant::CpuActKind::exl3_had128:
+                        fwht128_row(job.isa, src, w2_suh_e, job.shape.inter,
+                                    act_had_all.as<float>() +
+                                        static_cast<std::size_t>(pid) * job.shape.inter);
+                        break;
                 }
             }
             st.ready.store(1, std::memory_order_release);
@@ -1416,67 +1913,65 @@ struct alignas(64) ExpertPool::Impl {
                      "ExpertPool: missed expert_id out of range");
         SEPPIA_CHECK(job.host_expert.w2 != nullptr, "ExpertPool: null host w2 pointer");
 
-        const auto [r0, r1] = partition_rows_quarter_tail(job.shape.hidden, job.pd, part_idx);
+        const auto [r0, r1] =
+            partition_rows_quarter_tail(job.shape.hidden, job.pd, part_idx, job.down_row_align);
         const int chunk_rows = r1 - r0;
         if (chunk_rows <= 0) return;
-        const int i_blocks = job.shape.inter / k_mxfp4_qk;
-        const std::size_t row_bytes = static_cast<std::size_t>(i_blocks) * k_mxfp4_block_bytes;
-        const auto* w2_e = static_cast<const uint8_t*>(job.host_expert.w2) +
-                           static_cast<std::size_t>(e) * job.w2_stride_bytes;
-        const uint8_t* warm_ptr = w2_e + static_cast<std::size_t>(r0) * row_bytes;
-        const std::size_t warm_bytes = static_cast<std::size_t>(chunk_rows) * row_bytes;
 
-        if (!detail::warm_down_until_ready(warm_ptr, warm_bytes, st.ready, done_line.epoch_abort)) {
+        const uint8_t* w2_e = expert_plane_at(job.host_expert, job.plane_strides, 3u, e);
+        const void* w2_scale_e = expert_plane_at(job.host_expert, job.plane_strides, 4u, e);
+        const float w2_factor_e = expert_factor_at(job.host_expert, job.plane_strides, 5u, e);
+        const auto* w2_svh_e = reinterpret_cast<const uint16_t*>(
+            expert_plane_at(job.host_expert, job.plane_strides, 7u, e));
+
+        const std::size_t w2_stride = job.plane_strides[3u];
+        std::size_t w2_row_bytes = 0;
+        if (job.host_expert.w2_format == weights::ExpertFormat::exl3) {
+            w2_row_bytes = w2_stride / static_cast<std::size_t>(job.shape.hidden);
+        } else {
+            const weights::FormatSpec spec = weights::expert_spec(job.host_expert.w2_format);
+            w2_row_bytes = static_cast<std::size_t>(job.shape.inter / spec.qk) * spec.block_bytes;
+        }
+        const std::size_t warm_off =
+            std::min(static_cast<std::size_t>(r0) * w2_row_bytes, w2_stride);
+        const std::size_t warm_bytes =
+            std::min(static_cast<std::size_t>(chunk_rows) * w2_row_bytes, w2_stride - warm_off);
+
+        if (!detail::warm_down_until_ready(w2_e + warm_off, warm_bytes, st.ready,
+                                           done_line.epoch_abort)) {
             return;
         }
 
         WorkerScratch& ws = scratches[static_cast<std::size_t>(worker_idx)];
-        const bool is_bf16_path =
-            (job.isa == CpuMoeIsa::avx512_bf16 || job.isa == CpuMoeIsa::scalar);
         float* d_tmp = ws.temp_down_buf.as<float>();
 
         for (int p0 = 0; p0 < st.pair_count; p0 += k_spill_tile_nt) {
             const int nt = std::min(k_spill_tile_nt, st.pair_count - p0);
+            const detail::quant::ActivationView act_view = build_w2_act_view(job, ws, st, p0, nt);
+            detail::quant::QuantMatvecArgs margs{};
+            margs.format = job.host_expert.w2_format;
+            margs.w_data = w2_e;
+            margs.w_scale = w2_scale_e;
+            margs.w_svh = w2_svh_e;
+            margs.factor = w2_factor_e;
+            margs.row_begin = r0;
+            margs.row_end = r1;
+            margs.total_rows = job.shape.hidden;
+            margs.cols = job.shape.inter;
+            margs.exl3_bits = job.host_expert.exl3_w2_bits;
+            margs.act = act_view;
+            margs.nt = nt;
+            margs.y_stride = chunk_rows;
+
             if (nt == 1) {
                 const int pid = st.pair_indices[p0];
-                float* dst =
+                margs.y_out =
                     job.out_host + static_cast<std::size_t>(pid) * job.shape.hidden + r0;
-                if (is_bf16_path) {
-                    const uint16_t* a_ptr = act_bf16_all.as<uint16_t>() +
-                                            static_cast<std::size_t>(pid) * job.shape.inter;
-                    dispatch_matvec_bf16(job.isa, w2_e, r0, r1, job.shape.inter, a_ptr, 1, dst,
-                                         chunk_rows);
-                } else {
-                    const float* a_ptr = act_f32_all.as<float>() +
-                                         static_cast<std::size_t>(pid) * job.shape.inter;
-                    dispatch_matvec_f32(job.isa, w2_e, r0, r1, job.shape.inter, a_ptr, 1, dst,
-                                        chunk_rows);
-                }
+                dispatch_quant_matvec(job.isa, margs);
                 continue;
             }
-            if (is_bf16_path) {
-                auto* a_tile = ws.x_bf16_buf.as<uint16_t>();
-                for (int t = 0; t < nt; ++t) {
-                    const int pid = st.pair_indices[p0 + t];
-                    std::memcpy(a_tile + static_cast<std::size_t>(t) * job.shape.inter,
-                                act_bf16_all.as<uint16_t>() +
-                                    static_cast<std::size_t>(pid) * job.shape.inter,
-                                static_cast<std::size_t>(job.shape.inter) * sizeof(uint16_t));
-                }
-                dispatch_matvec_bf16(job.isa, w2_e, r0, r1, job.shape.inter, a_tile, nt, d_tmp,
-                                     chunk_rows);
-            } else {
-                auto* a_tile = ws.x_f32_buf.as<float>();
-                for (int t = 0; t < nt; ++t) {
-                    const int pid = st.pair_indices[p0 + t];
-                    std::memcpy(a_tile + static_cast<std::size_t>(t) * job.shape.inter,
-                                act_f32_all.as<float>() +
-                                    static_cast<std::size_t>(pid) * job.shape.inter,
-                                static_cast<std::size_t>(job.shape.inter) * sizeof(float));
-                }
-                dispatch_matvec_f32(job.isa, w2_e, r0, r1, job.shape.inter, a_tile, nt, d_tmp,
-                                    chunk_rows);
-            }
+            margs.y_out = d_tmp;
+            dispatch_quant_matvec(job.isa, margs);
             for (int t = 0; t < nt; ++t) {
                 const int pid = st.pair_indices[p0 + t];
                 float* dst =
@@ -1499,10 +1994,8 @@ struct alignas(64) ExpertPool::Impl {
         const int total_groups = job.shape.inter / k_mxfp4_qk;
         const int g0 = (total_groups * part_idx) / job.pf;
         const int g1 = (total_groups * (part_idx + 1)) / job.pf;
-        const auto* const w1_e = static_cast<const uint8_t*>(job.host_expert.w13) +
-                                 static_cast<std::size_t>(e) * job.w13_stride_bytes;
-        const auto* const w2_e = static_cast<const uint8_t*>(job.host_expert.w2) +
-                                 static_cast<std::size_t>(e) * job.w2_stride_bytes;
+        const auto* const w1_e = expert_plane_at(job.host_expert, job.plane_strides, 0u, e);
+        const auto* const w2_e = expert_plane_at(job.host_expert, job.plane_strides, 3u, e);
 
         WorkerScratch& ws = scratches[static_cast<std::size_t>(worker_idx)];
         const std::size_t half_d = static_cast<std::size_t>(job.shape.hidden / 2);
@@ -1524,13 +2017,13 @@ struct alignas(64) ExpertPool::Impl {
             const int nt = std::min(k_spill_tile_nt, st.pair_count - p0);
             const uint16_t* x_bf16_ptr =
                 is_bf16_path
-                    ? gather_x_tile(x_bf16_all.as<uint16_t>(), ws.x_bf16_buf.as<uint16_t>(), st, p0,
-                                    nt, job.shape.hidden)
+                    ? gather_indexed_tile(x_bf16_all.as<uint16_t>(), ws.x_bf16_buf.as<uint16_t>(),
+                                          st.row_indices, p0, nt, job.shape.hidden)
                     : nullptr;
             const float* x_f32_ptr =
                 is_bf16_path ? nullptr
-                             : gather_x_tile(job.x_host, ws.x_f32_buf.as<float>(), st, p0, nt,
-                                             job.shape.hidden);
+                             : gather_indexed_tile(job.x_host, ws.x_f32_buf.as<float>(),
+                                                   st.row_indices, p0, nt, job.shape.hidden);
 
             const bool direct_out = (job.pf == 1 && nt == 1);
             float* const dst_tile =
@@ -1546,7 +2039,7 @@ struct alignas(64) ExpertPool::Impl {
                 detail::fused_sqrelu_mxfp4_col_g32_avx512_f32(
                     w1_e, w2_e, job.shape.hidden, g0, g1, job.shape.act_clamp, x_f32_ptr, nt, fsc,
                     dst_tile, job.shape.hidden);
-            } else if (job.isa == CpuMoeIsa::avx2) {
+            } else if (job.isa == CpuMoeIsa::avx2 || job.isa == CpuMoeIsa::avx2_vnni) {
                 detail::fused_sqrelu_mxfp4_col_g32_avx2(
                     w1_e, w2_e, job.shape.hidden, g0, g1, job.shape.act_clamp, x_f32_ptr, nt, fsc,
                     dst_tile, job.shape.hidden);
@@ -1696,38 +2189,39 @@ ExpertPool::~ExpertPool() noexcept = default;
 
 int ExpertPool::worker_count() const noexcept { return impl_->worker_count; }
 
-CpuMoeIsa ExpertPool::active_isa(int rows) const noexcept { return impl_->resolve_isa(rows); }
+CpuMoeIsa ExpertPool::active_isa(int rows) const noexcept {
+    (void)rows;
+    return impl_->resolve_isa();
+}
 
 void ExpertPool::run_layer(const kernels::Expert& host_expert, const kernels::MoeShape& shape,
                            std::size_t w13_stride_bytes, std::size_t w2_stride_bytes, int rows,
                            std::span<const int32_t> ids_host, std::span<const float> x_host,
                            std::span<float> out_host) {
+    const std::array<std::size_t, k_spill_planes> strides{
+        w13_stride_bytes, 0, 0, w2_stride_bytes, 0, 0, 0, 0,
+    };
+    run_layer(host_expert, shape, strides, rows, ids_host, x_host, out_host);
+}
+
+void ExpertPool::run_layer(const kernels::Expert& host_expert, const kernels::MoeShape& shape,
+                           const std::array<std::size_t, k_spill_planes>& plane_strides, int rows,
+                           std::span<const int32_t> ids_host, std::span<const float> x_host,
+                           std::span<float> out_host) {
     if (rows <= 0) return;
     SEPPIA_CHECK(rows <= impl_->max_decode_rows, "ExpertPool::run_layer: rows exceeds capacity");
-    SEPPIA_CHECK(shape.hidden > 0 && shape.hidden <= impl_->max_hidden &&
-                     (shape.hidden % k_mxfp4_qk) == 0,
+    SEPPIA_CHECK(shape.hidden > 0 && shape.hidden <= impl_->max_hidden,
                  "ExpertPool::run_layer: invalid hidden dim");
-    SEPPIA_CHECK(shape.inter > 0 && shape.inter <= impl_->max_inter &&
-                     (shape.inter % k_mxfp4_qk) == 0,
+    SEPPIA_CHECK(shape.inter > 0 && shape.inter <= impl_->max_inter,
                  "ExpertPool::run_layer: invalid inter dim");
     SEPPIA_CHECK(shape.top_k > 0 && rows * shape.top_k <= impl_->max_pairs,
                  "ExpertPool::run_layer: rows * top_k exceeds capacity");
-    SEPPIA_CHECK(host_expert.w13_format == kernels::ExpertFormat::mxfp4 &&
-                     host_expert.w2_format == kernels::ExpertFormat::mxfp4 &&
-                     host_expert.w13_layout == kernels::ExpertLayout::row_major &&
-                     (host_expert.w2_layout == kernels::ExpertLayout::row_major ||
-                      host_expert.w2_layout == kernels::ExpertLayout::mxfp4_col_g32),
-                 "ExpertPool::run_layer: unsupported MXFP4 expert layout");
+    validate_expert_planes(host_expert, shape, plane_strides, false);
     const bool use_fused_col_g32 = host_expert.w2_layout == kernels::ExpertLayout::mxfp4_col_g32;
     if (use_fused_col_g32) {
-        SEPPIA_CHECK(host_expert.gate_up == kernels::GateUpLayout::nongated &&
-                         shape.act == kernels::MoeAct::squared_relu_tanh &&
-                         (shape.hidden % 128) == 0,
-                     "ExpertPool::run_layer: mxfp4_col_g32 requires nongated squared_relu_tanh and "
-                     "hidden % 128 == 0");
+        SEPPIA_CHECK(host_expert.w13_factor == nullptr && host_expert.w2_factor == nullptr,
+                     "ExpertPool::run_layer: mxfp4_col_g32 does not support per-expert factors");
     }
-    SEPPIA_CHECK(kernels::is_supported_moe_act_layout(host_expert.gate_up, shape.act),
-                 "ExpertPool::run_layer: unsupported gate_up/act combination");
 
     const std::size_t total_pairs =
         static_cast<std::size_t>(rows) * static_cast<std::size_t>(shape.top_k);
@@ -1768,17 +2262,55 @@ void ExpertPool::run_layer(const kernels::Expert& host_expert, const kernels::Mo
     }
     if (n_missed == 0) return;
 
-    const CpuMoeIsa isa = impl_->resolve_isa(rows);
-    const bool is_bf16_path = (isa == CpuMoeIsa::avx512_bf16 || isa == CpuMoeIsa::scalar);
-    if (is_bf16_path) {
-        for (int r = 0; r < rows; ++r) {
-            if (row_needed[static_cast<std::size_t>(r)] == 0) continue;
-            const float* src = x_host.data() + static_cast<std::size_t>(r) * shape.hidden;
-            convert_row_bf16(src, shape.hidden,
-                             impl_->x_bf16_all.as<uint16_t>() +
-                                 static_cast<std::size_t>(r) * shape.hidden);
+    const CpuMoeIsa isa = impl_->resolve_isa();
+    const detail::quant::CpuActKind w13_act_kind = detail::quant::act_kind_for(
+        host_expert.w13_format, prefer_bf16_act(isa, host_expert.w13_format));
+    const detail::quant::CpuActKind w2_act_kind = detail::quant::act_kind_for(
+        host_expert.w2_format, prefer_bf16_act(isa, host_expert.w2_format));
+    const int x_q8_0_blocks = (shape.hidden + 31) / 32;
+    const int x_q8_k_blocks = shape.hidden / 256;
+    const int act_q8_0_blocks = (shape.inter + 31) / 32;
+    const int act_q8_k_blocks = shape.inter / 256;
+
+    for (int r = 0; r < rows; ++r) {
+        if (row_needed[static_cast<std::size_t>(r)] == 0) continue;
+        const float* src = x_host.data() + static_cast<std::size_t>(r) * shape.hidden;
+        switch (w13_act_kind) {
+            case detail::quant::CpuActKind::f32:
+                break;
+            case detail::quant::CpuActKind::bf16:
+                convert_row_bf16(src, shape.hidden,
+                                 impl_->x_bf16_all.as<uint16_t>() +
+                                     static_cast<std::size_t>(r) * shape.hidden);
+                break;
+            case detail::quant::CpuActKind::q8_0:
+                quantize_row_q8_0(isa, src, shape.hidden,
+                                  impl_->x_q8_0_all.as<detail::quant::BlockQ8_0>() +
+                                      static_cast<std::size_t>(r) * x_q8_0_blocks);
+                break;
+            case detail::quant::CpuActKind::q8_k:
+                quantize_row_q8_k(isa, src, shape.hidden,
+                                  impl_->x_q8_k_all.as<detail::quant::BlockQ8_K>() +
+                                      static_cast<std::size_t>(r) * x_q8_k_blocks);
+                break;
+            case detail::quant::CpuActKind::exl3_had128:
+                if (is_shared_exl3_w13_suh(host_expert)) {
+                    fwht128_row(isa, src, static_cast<const uint16_t*>(host_expert.w13_scale),
+                                shape.hidden,
+                                impl_->x_had_all.as<float>() +
+                                    static_cast<std::size_t>(r) * shape.hidden);
+                }
+                break;
         }
     }
+
+    const weights::FormatSpec w13_spec = weights::expert_spec(host_expert.w13_format);
+    const weights::FormatSpec w2_spec = weights::expert_spec(host_expert.w2_format);
+    const int gu_row_align =
+        (w13_spec.group_rows > 1 && host_expert.gate_up == kernels::GateUpLayout::interleaved)
+            ? std::max(1, w13_spec.group_rows / 2)
+            : std::max(1, w13_spec.group_rows);
+    const int down_row_align = std::max(1, w2_spec.group_rows);
 
     const int active_threads = impl_->worker_count + 1;
     int pg = 1;
@@ -1799,10 +2331,10 @@ void ExpertPool::run_layer(const kernels::Expert& host_expert, const kernels::Mo
         }
         total_tasks = n_missed * pf;
     } else {
-        pg = std::clamp(std::max(1, (active_threads * 2 + n_missed - 1) / n_missed), 1,
-                        std::max(1, shape.inter / 16));
-        pd = std::clamp(std::max(1, (active_threads * 2 + n_missed - 1) / n_missed), 1,
-                        std::max(1, shape.hidden / 16));
+        const int max_pg = std::max(1, shape.inter / std::max(16, gu_row_align));
+        const int max_pd = std::max(1, shape.hidden / std::max(16, down_row_align));
+        pg = std::clamp(std::max(1, (active_threads * 2 + n_missed - 1) / n_missed), 1, max_pg);
+        pd = std::clamp(std::max(1, (active_threads * 2 + n_missed - 1) / n_missed), 1, max_pd);
         for (int m = 0; m < n_missed; ++m) {
             ExpertEpochState& st = impl_->expert_states[static_cast<std::size_t>(m)];
             st.gu_left.store(pg, std::memory_order_relaxed);
@@ -1816,15 +2348,22 @@ void ExpertPool::run_layer(const kernels::Expert& host_expert, const kernels::Mo
     impl_->job_line.job = Impl::EpochJob{
         .host_expert = host_expert,
         .shape = shape,
-        .w13_stride_bytes = w13_stride_bytes,
-        .w2_stride_bytes = w2_stride_bytes,
+        .plane_strides = plane_strides,
         .rows = rows,
         .n_missed = n_missed,
         .pg = pg,
         .pd = pd,
         .pf = pf,
+        .gu_row_align = gu_row_align,
+        .down_row_align = down_row_align,
+        .x_q8_0_blocks = x_q8_0_blocks,
+        .x_q8_k_blocks = x_q8_k_blocks,
+        .act_q8_0_blocks = act_q8_0_blocks,
+        .act_q8_k_blocks = act_q8_k_blocks,
         .total_tasks = total_tasks,
         .isa = isa,
+        .w13_act_kind = w13_act_kind,
+        .w2_act_kind = w2_act_kind,
         .use_avx2_act = use_avx2_act,
         .use_fused_col_g32 = use_fused_col_g32,
         .x_host = x_host.data(),

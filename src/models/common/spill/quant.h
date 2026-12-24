@@ -13,92 +13,7 @@
 #include <cstring>
 #include <type_traits>
 
-namespace seppia::models {
-
-constexpr bool supports_cpu_miss_compute_format(weights::ExpertFormat fmt,
-                                                weights::ExpertLayout layout) noexcept {
-    switch (fmt) {
-        case weights::ExpertFormat::mxfp4:
-            return layout == weights::ExpertLayout::row_major ||
-                   layout == weights::ExpertLayout::mxfp4_col_g32;
-        case weights::ExpertFormat::nvfp4:
-        case weights::ExpertFormat::mxfp8:
-        case weights::ExpertFormat::bf16:
-        case weights::ExpertFormat::fp8:
-        case weights::ExpertFormat::fp8_block:
-        case weights::ExpertFormat::int8:
-        case weights::ExpertFormat::q4_0:
-        case weights::ExpertFormat::q5_0:
-        case weights::ExpertFormat::q8_0:
-        case weights::ExpertFormat::q2_k:
-        case weights::ExpertFormat::q3_k:
-        case weights::ExpertFormat::q4_k:
-        case weights::ExpertFormat::q5_k:
-        case weights::ExpertFormat::q6_k:
-        case weights::ExpertFormat::iq4_nl:
-        case weights::ExpertFormat::iq4_xs:
-        case weights::ExpertFormat::exl3:
-        case weights::ExpertFormat::q4_1:
-        case weights::ExpertFormat::q5_1:
-        case weights::ExpertFormat::q2_0:
-        case weights::ExpertFormat::iq1_s:
-        case weights::ExpertFormat::iq1_m:
-        case weights::ExpertFormat::iq2_xxs:
-        case weights::ExpertFormat::iq2_xs:
-        case weights::ExpertFormat::iq2_s:
-        case weights::ExpertFormat::iq3_xxs:
-        case weights::ExpertFormat::iq3_s:
-        case weights::ExpertFormat::mxfp8_block32:
-            return layout == weights::ExpertLayout::row_major;
-    }
-    return false;
-}
-
-constexpr bool supports_cpu_miss_compute_layer(weights::ExpertFormat w13_fmt,
-                                               weights::ExpertLayout w13_layout,
-                                               weights::ExpertFormat w2_fmt,
-                                               weights::ExpertLayout w2_layout,
-                                               weights::GateUpLayout gate_up, int hidden,
-                                               int inter, uint8_t exl3_w13_bits = 0,
-                                               uint8_t exl3_w2_bits = 0,
-                                               uint8_t exl3_codebook = 0,
-                                               uint8_t exl3_flags = 0) noexcept {
-    if (hidden <= 0 || inter <= 0) return false;
-    if (!supports_cpu_miss_compute_format(w13_fmt, w13_layout) ||
-        !supports_cpu_miss_compute_format(w2_fmt, w2_layout)) {
-        return false;
-    }
-    if (w13_layout == weights::ExpertLayout::mxfp4_col_g32) return false;
-    if (w2_layout == weights::ExpertLayout::mxfp4_col_g32 &&
-        ((hidden % 64) != 0 || (inter % 32) != 0)) {
-        return false;
-    }
-    constexpr uint8_t k_exl3_req_flags =
-        weights::k_exl3_flag_moe_strips | weights::k_exl3_flag_shared_w13_suh;
-    const auto check_matrix = [&](weights::ExpertFormat fmt, bool is_w13, int rows, int cols,
-                                  uint8_t exl3_bits) noexcept -> bool {
-        const weights::FormatSpec spec = weights::expert_spec(fmt);
-        if (spec.qk <= 0 || spec.group_rows <= 0) return false;
-        if ((cols % spec.qk) != 0 || (rows % spec.group_rows) != 0) return false;
-        if (fmt == weights::ExpertFormat::fp8_block ||
-            fmt == weights::ExpertFormat::mxfp8_block32) {
-            if ((hidden % spec.group_rows) != 0 || (inter % spec.group_rows) != 0) return false;
-            if (is_w13 && gate_up != weights::GateUpLayout::split) return false;
-        }
-        if (fmt == weights::ExpertFormat::exl3) {
-            if ((hidden % 128) != 0 || (inter % 128) != 0) return false;
-            if (exl3_bits != 2u && exl3_bits != 3u && exl3_bits != 4u) return false;
-            if (exl3_codebook != static_cast<uint8_t>(weights::Exl3Codebook::mcg)) return false;
-            if ((exl3_flags & k_exl3_req_flags) != k_exl3_req_flags) return false;
-        }
-        return true;
-    };
-    const int up_rows = kernels::w13_rows(gate_up, inter);
-    return check_matrix(w13_fmt, true, up_rows, hidden, exl3_w13_bits) &&
-           check_matrix(w2_fmt, false, hidden, inter, exl3_w2_bits);
-}
-
-namespace detail::quant {
+namespace seppia::models::detail::quant {
 
 enum class CpuActKind : uint8_t {
     f32 = 0,
@@ -314,12 +229,12 @@ inline void run_matvec_rows_tile(const QuantMatvecArgs& args, int t0,
                                  const RowKernel& kernel) noexcept {
     int r = args.row_begin;
     if constexpr (kSubNt == 1) {
-        for (; r + 3 < args.row_end; r += 4) kernel.template eval<4, 1>(r, t0, args);
-        for (; r + 1 < args.row_end; r += 2) kernel.template eval<2, 1>(r, t0, args);
-        for (; r < args.row_end; ++r) kernel.template eval<1, 1>(r, t0, args);
+        for (; r + 3 < args.row_end; r += 4) kernel.template operator()<4, 1>(r, t0, args);
+        for (; r + 1 < args.row_end; r += 2) kernel.template operator()<2, 1>(r, t0, args);
+        for (; r < args.row_end; ++r) kernel.template operator()<1, 1>(r, t0, args);
     } else {
-        for (; r + 1 < args.row_end; r += 2) kernel.template eval<2, kSubNt>(r, t0, args);
-        for (; r < args.row_end; ++r) kernel.template eval<1, kSubNt>(r, t0, args);
+        for (; r + 1 < args.row_end; r += 2) kernel.template operator()<2, kSubNt>(r, t0, args);
+        for (; r < args.row_end; ++r) kernel.template operator()<1, kSubNt>(r, t0, args);
     }
 }
 
@@ -366,6 +281,4 @@ void fwht128_row_avx512(const float* src, const uint16_t* suh, int cols, float* 
 void matvec_avx512(const QuantMatvecArgs& args, bool use_bf16 = false) noexcept;
 #endif
 
-}  // namespace detail::quant
-
-}  // namespace seppia::models
+}  // namespace seppia::models::detail::quant

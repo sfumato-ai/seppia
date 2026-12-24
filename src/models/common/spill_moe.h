@@ -16,6 +16,7 @@
 #include <vector>
 
 namespace seppia::cuda {
+class PinnedHost;
 class VmmReservoir;
 }
 
@@ -202,14 +203,21 @@ struct SpillMoeLayerDesc {
     float slot_weight = 1.0f;
     std::size_t w13_stride_bytes = 0;
     std::size_t w2_stride_bytes = 0;
+    std::array<std::size_t, k_spill_planes> plane_strides{};
     kernels::Expert host_experts{};
     kernels::MoeShape shape{};
     const os::MappedFile* w13_file = nullptr;
     const os::MappedFile* w2_file = nullptr;
+    std::array<const os::MappedFile*, k_spill_planes> plane_files{};
     bool is_host_unpinned = false;
     bool is_drafter_layer = false;
     int initial_slots = 0;
 };
+
+bool resolve_pinned_host_experts(std::span<const cuda::PinnedHost> pinned,
+                                 const kernels::Expert& dev_expert, const kernels::MoeShape& shape,
+                                 kernels::Expert& host_expert_out,
+                                 std::array<std::size_t, k_spill_planes>& plane_strides_out);
 
 struct SpillMoeConfig {
     int device_id = 0;

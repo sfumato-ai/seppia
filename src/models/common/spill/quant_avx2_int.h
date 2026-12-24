@@ -122,7 +122,7 @@ struct BlockQ8_0Driver {
     BlockDot dot_fn{};
 
     template <int NR, int NT>
-    void eval(int r0, int t0, const QuantMatvecArgs& args) const noexcept {
+    void operator()(int r0, int t0, const QuantMatvecArgs& args) const noexcept {
         const int nblocks = args.cols / qk;
         const std::size_t row_bytes = static_cast<std::size_t>(nblocks) * block_bytes;
         const int x_stride = args.act.row_stride_elems;
@@ -158,7 +158,7 @@ struct BlockQ8_KDriver {
     BlockDot dot_fn{};
 
     template <int NR, int NT>
-    void eval(int r0, int t0, const QuantMatvecArgs& args) const noexcept {
+    void operator()(int r0, int t0, const QuantMatvecArgs& args) const noexcept {
         const int nblocks = args.cols / 256;
         const std::size_t row_bytes = static_cast<std::size_t>(nblocks) * block_bytes;
         const int x_stride = args.act.row_stride_elems;
@@ -678,7 +678,7 @@ inline float dot_iq1_m(const uint8_t* blk, const BlockQ8_K& xb) noexcept {
 template <bool UseVnni>
 struct Int8Avx2Kernel {
     template <int NR, int NT>
-    void eval(int r0, int t0, const QuantMatvecArgs& args) const noexcept {
+    void operator()(int r0, int t0, const QuantMatvecArgs& args) const noexcept {
         const auto* scales = static_cast<const float*>(args.w_scale);
         const int nblocks = args.cols / 32;
         const int rem = args.cols - nblocks * 32;

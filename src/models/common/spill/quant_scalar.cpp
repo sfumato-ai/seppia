@@ -42,7 +42,7 @@ struct BlockQ8_0Kernel {
     BlockDot dot_fn{};
 
     template <int NR, int NT>
-    void eval(int r0, int t0, const QuantMatvecArgs& args) const noexcept {
+    void operator()(int r0, int t0, const QuantMatvecArgs& args) const noexcept {
         const int nblocks = args.cols / qk;
         const std::size_t row_bytes = static_cast<std::size_t>(nblocks) * block_bytes;
         const int x_blocks_per_row = args.act.row_stride_elems;
@@ -70,7 +70,7 @@ struct BlockQ8_KKernel {
     BlockDot dot_fn{};
 
     template <int NR, int NT>
-    void eval(int r0, int t0, const QuantMatvecArgs& args) const noexcept {
+    void operator()(int r0, int t0, const QuantMatvecArgs& args) const noexcept {
         const int nblocks = args.cols / 256;
         const std::size_t row_bytes = static_cast<std::size_t>(nblocks) * block_bytes;
         const int x_blocks_per_row = args.act.row_stride_elems;
@@ -520,7 +520,7 @@ inline float dot_iq1_m_blk(const uint8_t* blk, const BlockQ8_K& xb) noexcept {
 
 struct Int8ScalarKernel {
     template <int NR, int NT>
-    void eval(int r0, int t0, const QuantMatvecArgs& args) const noexcept {
+    void operator()(int r0, int t0, const QuantMatvecArgs& args) const noexcept {
         const auto* scales = static_cast<const float*>(args.w_scale);
         const int nblocks = args.cols / 32;
         const int rem = args.cols - nblocks * 32;
@@ -559,7 +559,7 @@ struct Int8ScalarKernel {
 
 struct Bf16ScalarKernel {
     template <int NR, int NT>
-    void eval(int r0, int t0, const QuantMatvecArgs& args) const noexcept {
+    void operator()(int r0, int t0, const QuantMatvecArgs& args) const noexcept {
         const auto* w_u16 = reinterpret_cast<const uint16_t*>(args.w_data);
         const bool is_bf16_x = (args.act.kind == CpuActKind::bf16 && args.act.bf16 != nullptr);
         float acc[NR][NT]{};
@@ -581,7 +581,7 @@ struct Bf16ScalarKernel {
 
 struct Fp8ScalarKernel {
     template <int NR, int NT>
-    void eval(int r0, int t0, const QuantMatvecArgs& args) const noexcept {
+    void operator()(int r0, int t0, const QuantMatvecArgs& args) const noexcept {
         const auto* scales = static_cast<const float*>(args.w_scale);
         float acc[NR][NT]{};
         for (int dr = 0; dr < NR; ++dr) {
@@ -604,7 +604,7 @@ struct Fp8ScalarKernel {
 
 struct Fp8BlockScalarKernel {
     template <int NR, int NT>
-    void eval(int r0, int t0, const QuantMatvecArgs& args) const noexcept {
+    void operator()(int r0, int t0, const QuantMatvecArgs& args) const noexcept {
         const auto* scales = static_cast<const float*>(args.w_scale);
         const int col_blocks = args.cols >> 7;
         float acc[NR][NT]{};
@@ -636,7 +636,7 @@ struct Fp8BlockScalarKernel {
 template <bool kBlock32>
 struct Mxfp8ScalarKernel {
     template <int NR, int NT>
-    void eval(int r0, int t0, const QuantMatvecArgs& args) const noexcept {
+    void operator()(int r0, int t0, const QuantMatvecArgs& args) const noexcept {
         const auto* scales = static_cast<const uint8_t*>(args.w_scale);
         const int nblocks = args.cols >> 5;
         float acc[NR][NT]{};
@@ -669,7 +669,7 @@ struct Mxfp8ScalarKernel {
 
 struct Nvfp4ScalarKernel {
     template <int NR, int NT>
-    void eval(int r0, int t0, const QuantMatvecArgs& args) const noexcept {
+    void operator()(int r0, int t0, const QuantMatvecArgs& args) const noexcept {
         const auto* scales = static_cast<const uint8_t*>(args.w_scale);
         const int nblocks = args.cols >> 4;
         const std::size_t row_bytes = static_cast<std::size_t>(nblocks) * 8u;

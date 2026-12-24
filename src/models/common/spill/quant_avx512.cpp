@@ -35,10 +35,6 @@ inline int32_t dp32_u8_s8(__m256i u8, __m256i s8) noexcept {
     return hsum_epi32_256(_mm256_dpbusd_epi32(_mm256_setzero_si256(), u8, s8));
 }
 
-inline int32_t dp64_u8_s8(__m512i u8, __m512i s8) noexcept {
-    return _mm512_reduce_add_epi32(_mm512_dpbusd_epi32(_mm512_setzero_si512(), u8, s8));
-}
-
 inline __m256i unpack_nibbles_split32(const uint8_t* qs) noexcept {
     const __m128i raw = _mm_loadu_si128(reinterpret_cast<const __m128i*>(qs));
     const __m128i mask = _mm_set1_epi8(0x0F);
@@ -79,7 +75,7 @@ struct BlockQ8_0Driver512 {
     BlockDot dot_fn{};
 
     template <int NR, int NT>
-    void eval(int r0, int t0, const QuantMatvecArgs& args) const noexcept {
+    void operator()(int r0, int t0, const QuantMatvecArgs& args) const noexcept {
         const int nblocks = args.cols / qk;
         const std::size_t row_bytes = static_cast<std::size_t>(nblocks) * block_bytes;
         const int x_stride = args.act.row_stride_elems;
@@ -115,7 +111,7 @@ struct BlockQ8_KDriver512 {
     BlockDot dot_fn{};
 
     template <int NR, int NT>
-    void eval(int r0, int t0, const QuantMatvecArgs& args) const noexcept {
+    void operator()(int r0, int t0, const QuantMatvecArgs& args) const noexcept {
         const int nblocks = args.cols / 256;
         const std::size_t row_bytes = static_cast<std::size_t>(nblocks) * block_bytes;
         const int x_stride = args.act.row_stride_elems;
@@ -631,7 +627,7 @@ inline float dot_iq1_m(const uint8_t* blk, const BlockQ8_K& xb) noexcept {
 
 struct Int8Avx512Kernel {
     template <int NR, int NT>
-    void eval(int r0, int t0, const QuantMatvecArgs& args) const noexcept {
+    void operator()(int r0, int t0, const QuantMatvecArgs& args) const noexcept {
         const auto* scales = static_cast<const float*>(args.w_scale);
         const int nblocks = args.cols / 32;
         const int rem = args.cols - nblocks * 32;
@@ -759,7 +755,7 @@ inline void decode_mcg16_avx512(const uint32_t (&st)[16], float (&out)[16]) noex
 
 struct Bf16F32Avx512Kernel {
     template <int NR, int NT>
-    void eval(int r0, int t0, const QuantMatvecArgs& args) const noexcept {
+    void operator()(int r0, int t0, const QuantMatvecArgs& args) const noexcept {
         const auto* w_u16 = reinterpret_cast<const uint16_t*>(args.w_data);
         const uint16_t* wp[NR];
         for (int dr = 0; dr < NR; ++dr) {
@@ -890,7 +886,7 @@ void bf16_matvec_avx512_bf16_impl(const QuantMatvecArgs& args) noexcept {
 
 struct Fp8Avx512Kernel {
     template <int NR, int NT>
-    void eval(int r0, int t0, const QuantMatvecArgs& args) const noexcept {
+    void operator()(int r0, int t0, const QuantMatvecArgs& args) const noexcept {
         const auto* scales = static_cast<const float*>(args.w_scale);
         const uint8_t* wp[NR];
         for (int dr = 0; dr < NR; ++dr) {
@@ -944,7 +940,7 @@ struct Fp8Avx512Kernel {
 
 struct Fp8BlockAvx512Kernel {
     template <int NR, int NT>
-    void eval(int r0, int t0, const QuantMatvecArgs& args) const noexcept {
+    void operator()(int r0, int t0, const QuantMatvecArgs& args) const noexcept {
         const auto* scales = static_cast<const float*>(args.w_scale);
         const int col_blocks = args.cols >> 7;
         const uint8_t* wp[NR];
@@ -1001,7 +997,7 @@ struct Fp8BlockAvx512Kernel {
 template <bool kBlock32>
 struct Mxfp8Avx512Kernel {
     template <int NR, int NT>
-    void eval(int r0, int t0, const QuantMatvecArgs& args) const noexcept {
+    void operator()(int r0, int t0, const QuantMatvecArgs& args) const noexcept {
         const auto* scales = static_cast<const uint8_t*>(args.w_scale);
         const int nblocks = args.cols >> 5;
         const uint8_t* wp[NR];
@@ -1052,7 +1048,7 @@ struct Mxfp8Avx512Kernel {
 
 struct Nvfp4Avx512Kernel {
     template <int NR, int NT>
-    void eval(int r0, int t0, const QuantMatvecArgs& args) const noexcept {
+    void operator()(int r0, int t0, const QuantMatvecArgs& args) const noexcept {
         const auto* scales = static_cast<const uint8_t*>(args.w_scale);
         const int nblocks = args.cols >> 4;
         const std::size_t row_bytes = static_cast<std::size_t>(nblocks) * 8u;
