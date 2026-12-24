@@ -156,31 +156,34 @@ __device__ __forceinline__ void block_prefix_sum2(int tid, int experts, int c, i
 
 namespace cg = cooperative_groups;
 
+template <bool k_vec_topk8>
 __global__ void __launch_bounds__(256, 4)
-route_coop_kernel(const int32_t* __restrict__ idx, int tokens, int experts, int tr, RouteWork w) {
+route_coop_kernel(const int32_t* __restrict__ idx, int tokens, int experts, int top_k, int tr,
+                  RouteWork w) {
     extern __shared__ int smem[];
     int* sh_counts = smem;
     int* offs = sh_counts + experts;
     int* tile0 = offs + experts;
     __shared__ int warp_c[8];
     __shared__ int warp_t[8];
-    __shared__ int sh_p4[2];
+    __shared__ int sh_range[2];
+    __shared__ int sh_chunk_tot[2];
 
     const int tid = static_cast<int>(threadIdx.x);
     const int b = static_cast<int>(blockIdx.x);
     const int g_n = static_cast<int>(gridDim.x);
-    if (tid < experts) sh_counts[tid] = 0;
+    for (int e = tid; e < experts; e += 256) sh_counts[e] = 0;
     if (tid == 0) {
-        const int total_pairs4 = (tokens * k_topk) >> 2;
-        sh_p4[0] = (b * total_pairs4) / g_n;
-        sh_p4[1] = ((b + 1) * total_pairs4) / g_n;
+        const int total_units = k_vec_topk8 ? ((tokens * k_topk) >> 2) : (tokens * top_k);
+        sh_range[0] = (b * total_units) / g_n;
+        sh_range[1] = ((b + 1) * total_units) / g_n;
     }
     __syncthreads();
 
-    const auto* idx4 = reinterpret_cast<const int4*>(idx);
-    {
-        const int p4_beg = sh_p4[0];
-        const int p4_end = sh_p4[1];
+    if constexpr (k_vec_topk8) {
+        const auto* idx4 = reinterpret_cast<const int4*>(idx);
+        const int p4_beg = sh_range[0];
+        const int p4_end = sh_range[1];
         for (int p4 = p4_beg + tid; p4 < p4_end; p4 += 256) {
             const int4 v = __ldg(idx4 + p4);
             if (v.x >= 0 && v.x < experts) atomicAdd(&sh_counts[v.x], 1);
@@ -188,67 +191,110 @@ route_coop_kernel(const int32_t* __restrict__ idx, int tokens, int experts, int 
             if (v.z >= 0 && v.z < experts) atomicAdd(&sh_counts[v.z], 1);
             if (v.w >= 0 && v.w < experts) atomicAdd(&sh_counts[v.w], 1);
         }
+    } else {
+        const int p_beg = sh_range[0];
+        const int p_end = sh_range[1];
+        for (int p = p_beg + tid; p < p_end; p += 256) {
+            const int e = __ldg(idx + p);
+            if (e >= 0 && e < experts) atomicAdd(&sh_counts[e], 1);
+        }
     }
     __syncthreads();
-    if (tid < experts) w.pair_dst[b * experts + tid] = sh_counts[tid];
+    for (int e = tid; e < experts; e += 256) w.pair_dst[b * experts + e] = sh_counts[e];
 
     cg::this_grid().sync();
 
     if (b == 0) {
         const int warp = tid >> 5;
-        int running = 0;
-        if (tid < experts) {
-            for (int g = 0; g < g_n; ++g) {
-                const int c = w.pair_dst[g * experts + tid];
-                w.pair_dst[g * experts + tid] = running;
-                running += c;
+        int chunk_off_c = 0;
+        int chunk_off_t = 0;
+        for (int base = 0; base < experts; base += 256) {
+            const int chunk_n = min(256, experts - base);
+            const int e = base + tid;
+            int running = 0;
+            if (e < experts) {
+                for (int g = 0; g < g_n; ++g) {
+                    const int c = w.pair_dst[g * experts + e];
+                    w.pair_dst[g * experts + e] = running;
+                    running += c;
+                }
+                sh_counts[e] = running;
+                if (w.counts != nullptr) w.counts[e] = running;
             }
-            sh_counts[tid] = running;
-            if (w.counts != nullptr) w.counts[tid] = running;
-        }
-        const int c = tid < experts ? running : 0;
-        block_prefix_sum2<8>(tid, experts, c, (c + tr - 1) / tr, offs, tile0, warp_c, warp_t);
-        if (tid < experts) {
-            const int o = offs[tid] + warp_c[warp];
-            const int t0 = tile0[tid] + warp_t[warp];
-            if (tid == experts - 1) *w.tiles_n = t0 + (running + tr - 1) / tr;
-            for (int i = 0; i * tr < running; ++i) {
-                w.tiles[t0 + i] = TileDesc{tid, o + i * tr, min(tr, running - i * tr), 0};
+            const int c = (tid < chunk_n) ? running : 0;
+            const int tc = (c + tr - 1) / tr;
+            block_prefix_sum2<8>(tid, chunk_n, c, tc, offs + base, tile0 + base, warp_c, warp_t);
+            if (tid < chunk_n) {
+                const int o_local = offs[e] + warp_c[warp];
+                const int t0_local = tile0[e] + warp_t[warp];
+                const int o = chunk_off_c + o_local;
+                const int t0 = chunk_off_t + t0_local;
+                if (tid == chunk_n - 1) {
+                    sh_chunk_tot[0] = o_local + c;
+                    sh_chunk_tot[1] = t0_local + tc;
+                }
+                if (e == experts - 1) *w.tiles_n = t0 + tc;
+                for (int i = 0; i * tr < running; ++i) {
+                    w.tiles[t0 + i] = TileDesc{e, o + i * tr, min(tr, running - i * tr), 0};
+                }
+                for (int g = 0; g < g_n; ++g) w.pair_dst[g * experts + e] += o;
             }
-            for (int g = 0; g < g_n; ++g) w.pair_dst[g * experts + tid] += o;
+            __syncthreads();
+            chunk_off_c += sh_chunk_tot[0];
+            chunk_off_t += sh_chunk_tot[1];
+            __syncthreads();
         }
     }
 
     cg::this_grid().sync();
 
-    if (tid < experts) sh_counts[tid] = w.pair_dst[b * experts + tid];
+    for (int e = tid; e < experts; e += 256) sh_counts[e] = w.pair_dst[b * experts + e];
 
     cg::this_grid().sync();
 
-    const int p4_beg = sh_p4[0];
-    const int p4_end = sh_p4[1];
-    for (int p4 = p4_beg + tid; p4 < p4_end; p4 += 256) {
-        const int4 v = __ldg(idx4 + p4);
-        const int p0 = p4 << 2;
-        const int tok = p0 >> 3;
-        const int es[4] = {v.x, v.y, v.z, v.w};
+    if constexpr (k_vec_topk8) {
+        const auto* idx4 = reinterpret_cast<const int4*>(idx);
+        const int p4_beg = sh_range[0];
+        const int p4_end = sh_range[1];
+        for (int p4 = p4_beg + tid; p4 < p4_end; p4 += 256) {
+            const int4 v = __ldg(idx4 + p4);
+            const int p0 = p4 << 2;
+            const int tok = p0 >> 3;
+            const int es[4] = {v.x, v.y, v.z, v.w};
 #pragma unroll
-        for (int j = 0; j < 4; ++j) {
-            const int e = es[j];
+            for (int j = 0; j < 4; ++j) {
+                const int e = es[j];
+                if (e < 0 || e >= experts) continue;
+                const int pos = atomicAdd(&sh_counts[e], 1);
+                w.pair_token[pos] = tok;
+                w.pair_dst[pos] = p0 + j;
+            }
+        }
+    } else {
+        const int p_beg = sh_range[0];
+        const int p_end = sh_range[1];
+        for (int p = p_beg + tid; p < p_end; p += 256) {
+            const int e = __ldg(idx + p);
             if (e < 0 || e >= experts) continue;
             const int pos = atomicAdd(&sh_counts[e], 1);
-            w.pair_token[pos] = tok;
-            w.pair_dst[pos] = p0 + j;
+            w.pair_token[pos] = p / top_k;
+            w.pair_dst[pos] = p;
         }
     }
 }
 
-int max_coop_route_ctas() {
-    static const int max_ctas = []() {
+template <bool k_vec_topk8>
+int max_coop_route_ctas(int experts) {
+    struct Caps {
+        int ctas_256 = 0;
+        int ctas_1024 = 0;
+    };
+    static const Caps caps = []() {
+        Caps out{};
         int dev = 0;
         if (cudaGetDevice(&dev) != cudaSuccess) {
             (void)cudaGetLastError();
-            return 0;
+            return out;
         }
         int coop = 0;
         int sms = 0;
@@ -256,17 +302,23 @@ int max_coop_route_ctas() {
             coop == 0 ||
             cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess) {
             (void)cudaGetLastError();
-            return 0;
+            return out;
         }
-        int bpsm = 0;
-        const std::size_t smem = static_cast<std::size_t>(256) * 3u * sizeof(int);
-        if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(&bpsm, route_coop_kernel, 256, smem) !=
-            cudaSuccess) {
-            return 0;
-        }
-        return bpsm * sms;
+        auto query = [&](int max_e) {
+            int bpsm = 0;
+            const std::size_t smem = static_cast<std::size_t>(max_e) * 3u * sizeof(int);
+            if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(
+                    &bpsm, route_coop_kernel<k_vec_topk8>, 256, smem) != cudaSuccess) {
+                (void)cudaGetLastError();
+                return 0;
+            }
+            return bpsm * sms;
+        };
+        out.ctas_256 = query(256);
+        out.ctas_1024 = query(k_max_smem_experts);
+        return out;
     }();
-    return max_ctas;
+    return (experts <= 256) ? caps.ctas_256 : caps.ctas_1024;
 }
 
 template <bool kTopK8>
@@ -565,9 +617,12 @@ void route(const int32_t* idx, int tokens, const RouteWork& work, cudaStream_t s
                  "moe::route: work.tiles capacity too small");
     if (s.experts <= k_max_smem_experts) {
         const bool aligned_u4 = (reinterpret_cast<std::uintptr_t>(idx) & 15u) == 0u;
+        const bool vec_topk8 = (s.top_k == k_topk && aligned_u4);
         const int total_pairs = tokens * s.top_k;
-        if (s.top_k == k_topk && aligned_u4 && s.experts <= 256 && total_pairs >= 16 * s.experts) {
-            const int max_c = max_coop_route_ctas();
+        if (total_pairs >= 16 * s.experts) {
+            const int max_c =
+                vec_topk8 ? max_coop_route_ctas<true>(s.experts)
+                          : max_coop_route_ctas<false>(s.experts);
             int g_n = 0;
             if (total_pairs >= 32 * s.experts && max_c >= 32) g_n = 32;
             else if (max_c >= 16) g_n = 16;
@@ -575,13 +630,15 @@ void route(const int32_t* idx, int tokens, const RouteWork& work, cudaStream_t s
                 const std::size_t smem_bytes = static_cast<std::size_t>(s.experts) * 3u * sizeof(int);
                 RouteWork rw = work;
                 int exp_n = s.experts;
+                int tk_n = s.top_k;
                 int tr_n = tr;
                 int tok_n = tokens;
                 const int32_t* idx_p = idx;
-                void* kargs[] = {&idx_p, &tok_n, &exp_n, &tr_n, &rw};
-                CUDA_CHECK(cudaLaunchCooperativeKernel(reinterpret_cast<void*>(route_coop_kernel),
-                                                       dim3(static_cast<unsigned>(g_n)), dim3(256),
-                                                       kargs, smem_bytes, stream));
+                void* kargs[] = {&idx_p, &tok_n, &exp_n, &tk_n, &tr_n, &rw};
+                void* fn = vec_topk8 ? reinterpret_cast<void*>(route_coop_kernel<true>)
+                                     : reinterpret_cast<void*>(route_coop_kernel<false>);
+                CUDA_CHECK(cudaLaunchCooperativeKernel(fn, dim3(static_cast<unsigned>(g_n)),
+                                                       dim3(256), kargs, smem_bytes, stream));
                 return;
             }
         }

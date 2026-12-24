@@ -4442,6 +4442,75 @@ int main(int argc, char** argv) {
             };
             ok &= run_wide_s8tc({8448, 256, k_e_alloc, 2, false}, "hidden>8192");
             ok &= run_wide_s8tc({256, 8448, k_e_alloc, 2, false}, "inter>8192");
+
+            auto run_route_coop = [&](int tokens, int experts, int top_k) -> bool {
+                moe::Shape sh{};
+                sh.hidden = 256;
+                sh.inter = 256;
+                sh.experts = experts;
+                sh.top_k = top_k;
+                const int total_pairs = tokens * top_k;
+                std::vector<int32_t> h_idx(static_cast<std::size_t>(total_pairs));
+                std::vector<int32_t> exp_counts(static_cast<std::size_t>(experts), 0);
+                for (int p = 0; p < total_pairs; ++p) {
+                    const int e = static_cast<int>(arb_rng.next() % static_cast<uint64_t>(experts));
+                    h_idx[static_cast<std::size_t>(p)] = e;
+                    exp_counts[static_cast<std::size_t>(e)]++;
+                }
+                DeviceArray<int32_t> d_idx(h_idx);
+                MoeWs rws(pol, 0, tokens, sh);
+                moe::RouteWork rw = moe::bind_route_work(rws.view(), tokens, sh);
+                moe::route(d_idx.get(), tokens, rw, ctx.stream.get());
+                ctx.sync();
+
+                std::vector<int32_t> got_counts(static_cast<std::size_t>(experts));
+                CUDA_CHECK(cudaMemcpy(got_counts.data(), rw.counts,
+                                      static_cast<std::size_t>(experts) * sizeof(int32_t),
+                                      cudaMemcpyDeviceToHost));
+                SEPPIA_TEST_CHECK(got_counts == exp_counts);
+
+                int32_t got_tiles_n = 0;
+                CUDA_CHECK(cudaMemcpy(&got_tiles_n, rw.tiles_n, sizeof(int32_t),
+                                      cudaMemcpyDeviceToHost));
+                const int tr = moe::tile_rows(tokens);
+                int exp_tiles = 0;
+                for (int c : exp_counts) exp_tiles += (c + tr - 1) / tr;
+                SEPPIA_TEST_CHECK(got_tiles_n == exp_tiles);
+
+                std::vector<moe::TileDesc> tiles(static_cast<std::size_t>(got_tiles_n));
+                std::vector<int32_t> ptok(static_cast<std::size_t>(total_pairs));
+                std::vector<int32_t> pdst(static_cast<std::size_t>(total_pairs));
+                CUDA_CHECK(cudaMemcpy(tiles.data(), rw.tiles,
+                                      tiles.size() * sizeof(moe::TileDesc),
+                                      cudaMemcpyDeviceToHost));
+                CUDA_CHECK(cudaMemcpy(ptok.data(), rw.pair_token,
+                                      ptok.size() * sizeof(int32_t), cudaMemcpyDeviceToHost));
+                CUDA_CHECK(cudaMemcpy(pdst.data(), rw.pair_dst,
+                                      pdst.size() * sizeof(int32_t), cudaMemcpyDeviceToHost));
+
+                std::vector<uint8_t> seen(static_cast<std::size_t>(total_pairs), 0u);
+                int total_covered = 0;
+                for (const moe::TileDesc& td : tiles) {
+                    SEPPIA_TEST_CHECK(td.expert >= 0 && td.expert < experts);
+                    SEPPIA_TEST_CHECK(td.pairs > 0 && td.pairs <= tr);
+                    for (int i = 0; i < td.pairs; ++i) {
+                        const int pos = td.pair_begin + i;
+                        const int p = pdst[static_cast<std::size_t>(pos)];
+                        SEPPIA_TEST_CHECK(p >= 0 && p < total_pairs);
+                        SEPPIA_TEST_CHECK(ptok[static_cast<std::size_t>(pos)] == p / top_k);
+                        SEPPIA_TEST_CHECK(h_idx[static_cast<std::size_t>(p)] == td.expert);
+                        SEPPIA_TEST_CHECK(seen[static_cast<std::size_t>(p)] == 0u);
+                        seen[static_cast<std::size_t>(p)] = 1u;
+                    }
+                    total_covered += td.pairs;
+                }
+                SEPPIA_TEST_CHECK(total_covered == total_pairs);
+                std::printf("PASS route_coop (T=%d E=%d K=%d tiles=%d)\n", tokens, experts, top_k,
+                            got_tiles_n);
+                return true;
+            };
+            ok &= run_route_coop(1024, 512, 10);
+            ok &= run_route_coop(2048, 1024, 8);
         }
         }
         SEPPIA_TEST_CHECK(ok);

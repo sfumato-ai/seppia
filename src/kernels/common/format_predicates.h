@@ -93,8 +93,7 @@ inline constexpr int k_s8tc_max_decode_m = 64;
 inline constexpr int k_s8tc_max_slots = 512;
 inline constexpr int k_exl3_moe_max_m = 16;
 inline constexpr int k_exl3_moe_max_topk = 16;
-inline constexpr int k_exl3_v2_max_slots = 128;
-inline constexpr int k_exl3_v2_max_experts = 512;
+inline constexpr int k_exl3_v2_wave_slots = 128;
 inline constexpr int k_tile_rows_decode = 16;
 
 constexpr int down_tiles(int hidden) noexcept {
@@ -149,8 +148,8 @@ constexpr bool supports_exl3_v2_decode_shape(const weights::Expert& expert,
         (shape.inter % 128) != 0) {
         return false;
     }
-    if (shape.top_k < 1 || shape.top_k > k_exl3_moe_max_topk) return false;
-    return shape.experts >= 1 && shape.experts <= k_exl3_v2_max_experts;
+    if (shape.top_k < 1 || shape.top_k > k_exl3_v2_wave_slots) return false;
+    return shape.experts >= 1;
 }
 
 constexpr bool can_split_moe_fill(int rows, int live_slots, int experts, int plane_count,
@@ -187,7 +186,7 @@ constexpr int decode_chunk_limit(const weights::Expert& experts, const MoeShape&
         return clamp_decode_rows(k_mxfp4_max_decode_m, k_mxfp4_max_slots, shape.top_k);
     }
     if (!has_lora_up && !has_lora_down && supports_exl3_v2_decode_shape(experts, shape)) {
-        return clamp_decode_rows(k_exl3_moe_max_m, k_exl3_v2_max_slots, shape.top_k);
+        return k_exl3_moe_max_m;
     }
     return k_max_decode_m;
 }

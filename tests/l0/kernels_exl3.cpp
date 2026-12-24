@@ -1,6 +1,7 @@
 #include "l0_common.h"
 
 #include "kernels/dense/dense.h"
+#include "kernels/moe/cache.h"
 #include "kernels/moe/moe.h"
 #include "nn/moe.h"
 #include "models/qwen4/kernels.h"
@@ -750,6 +751,347 @@ void test_dense_wide_k_gt_16384(const gpu::Facts& facts, cudaStream_t stream) {
     }
 }
 
+void test_moe_v2_gt512_experts_wave_chunk_and_lru_cache(const gpu::Facts& facts,
+                                                        cudaStream_t stream) {
+    LockGen gen(0xE13E6400ULL);
+    gpu::Paths paths{};
+
+    {
+        const int experts = 640;
+        const int hidden = 256;
+        const int inter = 256;
+        const int top_k = 16;
+        const int m = 10;
+        const int b13 = 3;
+        const int b2 = 3;
+        const int active_ids[5] = {0, 255, 512, 600, 639};
+        const std::size_t gu_words =
+            static_cast<std::size_t>(hidden / 16) * (inter / 16) * (8 * b13);
+        const std::size_t dn_words =
+            static_cast<std::size_t>(inter / 16) * (hidden / 16) * (8 * b2);
+
+        std::vector<uint32_t> h_w13_raw(static_cast<std::size_t>(experts) * gu_words, 0u);
+        std::vector<uint32_t> h_w2_raw(static_cast<std::size_t>(experts) * dn_words, 0u);
+        const auto h_w13_suh = make_had_scales(gen, hidden, 0.20f);
+        std::vector<uint16_t> h_w13_svh(static_cast<std::size_t>(experts) * inter,
+                                        f32_to_f16(0.1f));
+        std::vector<uint16_t> h_w2_suh(static_cast<std::size_t>(experts) * inter, f32_to_f16(0.1f));
+        std::vector<uint16_t> h_w2_svh(static_cast<std::size_t>(experts) * hidden,
+                                       f32_to_f16(0.1f));
+
+        std::vector<std::vector<double>> wg_ref(experts), wd_ref(experts);
+        for (int e : active_ids) {
+            const auto ei = static_cast<std::size_t>(e);
+            const auto tg = make_trellis(gen, gu_words);
+            const auto td = make_trellis(gen, dn_words);
+            const auto sg = make_had_scales(gen, inter, 0.20f);
+            const auto sdi = make_had_scales(gen, inter, 0.20f);
+            const auto sdo = make_had_scales(gen, hidden, 0.20f);
+            std::copy(tg.begin(), tg.end(), h_w13_raw.begin() + ei * gu_words);
+            std::copy(td.begin(), td.end(), h_w2_raw.begin() + ei * dn_words);
+            std::copy(sg.begin(), sg.end(), h_w13_svh.begin() + ei * inter);
+            std::copy(sdi.begin(), sdi.end(), h_w2_suh.begin() + ei * inter);
+            std::copy(sdo.begin(), sdo.end(), h_w2_svh.begin() + ei * hidden);
+            wg_ref[ei] = reconstruct_dense_ref_f64(tg, h_w13_suh, sg, inter, hidden, b13);
+            wd_ref[ei] = reconstruct_dense_ref_f64(td, sdi, sdo, hidden, inter, b2);
+        }
+
+        DeviceArray<uint32_t> d_w13_raw(h_w13_raw), d_w13(h_w13_raw.size());
+        DeviceArray<uint32_t> d_w2_raw(h_w2_raw), d_w2(h_w2_raw.size());
+        kdense::exl3_repack_strips_batched(d_w13_raw.get(), d_w13.get(), experts, inter, hidden,
+                                           b13, stream);
+        kdense::exl3_repack_strips_batched(d_w2_raw.get(), d_w2.get(), experts, hidden, inter, b2,
+                                           stream);
+        DeviceArray<uint16_t> d_w13_suh(h_w13_suh), d_w13_svh(h_w13_svh);
+        DeviceArray<uint16_t> d_w2_suh(h_w2_suh), d_w2_svh(h_w2_svh);
+
+        weights::Expert ex{};
+        ex.w13 = d_w13.get();
+        ex.w13_scale = d_w13_suh.get();
+        ex.w13_svh = d_w13_svh.get();
+        ex.w2 = d_w2.get();
+        ex.w2_scale = d_w2_suh.get();
+        ex.w2_svh = d_w2_svh.get();
+        ex.w13_format = weights::ExpertFormat::exl3;
+        ex.w2_format = weights::ExpertFormat::exl3;
+        ex.gate_up = weights::GateUpLayout::nongated;
+        ex.exl3_w13_bits = static_cast<uint8_t>(b13);
+        ex.exl3_w2_bits = static_cast<uint8_t>(b2);
+        ex.exl3_codebook = static_cast<uint8_t>(weights::Exl3Codebook::mcg);
+        ex.exl3_flags = weights::k_exl3_flag_shared_w13_suh | weights::k_exl3_flag_moe_strips;
+
+        kmoe::Shape shape{};
+        shape.hidden = hidden;
+        shape.inter = inter;
+        shape.experts = experts;
+        shape.top_k = top_k;
+        shape.act = kmoe::MoeAct::squared_relu_tanh;
+        shape.act_clamp = 16.0f;
+
+        SEPPIA_TEST_CHECK(kmoe::exl3_supports_v2(ex, m, shape));
+
+        const int p_count = m * top_k;
+        const auto h_xf = gen.vec_bf16(static_cast<std::size_t>(m) * hidden, 0.7f);
+        std::vector<uint16_t> h_xb(h_xf.size());
+        for (std::size_t i = 0; i < h_xf.size(); ++i) h_xb[i] = f32_to_bf16(h_xf[i]);
+        std::vector<int32_t> h_idx(static_cast<std::size_t>(p_count));
+        std::vector<float> h_wts(static_cast<std::size_t>(p_count), 1.0f / static_cast<float>(top_k));
+        for (int p = 0; p < p_count; ++p) h_idx[static_cast<std::size_t>(p)] = active_ids[p % 5];
+
+        DeviceArray<uint16_t> d_x(h_xb);
+        DeviceArray<int32_t> d_idx(h_idx);
+        DeviceArray<float> d_wts(h_wts);
+        DeviceArray<float> d_out(static_cast<std::size_t>(m) * hidden);
+
+        nn::MoE moe_layer{};
+        moe_layer.shape = shape;
+        moe_layer.experts = ex;
+        moe_layer.facts = &facts;
+        moe_layer.paths = &paths;
+
+        nn::Ctx meas_ctx = nn::Ctx::measure();
+        moe_layer.decode(
+            meas_ctx,
+            nn::Tensor<const __nv_bfloat16>{reinterpret_cast<const __nv_bfloat16*>(d_x.get()), m,
+                                            hidden},
+            d_idx.get(), d_wts.get(), nullptr, nullptr, d_out.get(), nullptr, nullptr, {});
+        DeviceArray<uint8_t> d_ws(meas_ctx.peak_bytes);
+        dirty_fill(d_ws, stream);
+        nn::Ctx run_ctx = nn::Ctx::over(d_ws.get(), d_ws.bytes(), stream);
+        moe_layer.decode(
+            run_ctx,
+            nn::Tensor<const __nv_bfloat16>{reinterpret_cast<const __nv_bfloat16*>(d_x.get()), m,
+                                            hidden},
+            d_idx.get(), d_wts.get(), nullptr, nullptr, d_out.get(), nullptr, nullptr, {});
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        const auto got_out = d_out.download();
+
+        for (int t = 0; t < m; ++t) {
+            std::vector<double> tok_ref(hidden, 0.0);
+            for (int k = 0; k < top_k; ++k) {
+                const int p = t * top_k + k;
+                const int e = h_idx[static_cast<std::size_t>(p)];
+                std::vector<double> act(inter);
+                for (int i = 0; i < inter; ++i) {
+                    double g = 0.0;
+                    for (int h = 0; h < hidden; ++h) {
+                        g += static_cast<double>(h_xf[static_cast<std::size_t>(t) * hidden + h]) *
+                             wg_ref[e][static_cast<std::size_t>(i) * hidden + h];
+                    }
+                    const double tc = 16.0 * std::tanh(g / 16.0);
+                    const double rc = tc > 0.0 ? tc : 0.0;
+                    act[i] = static_cast<double>(bf16_to_f32(f32_to_bf16(static_cast<float>(rc * rc))));
+                }
+                const double wt = static_cast<double>(h_wts[static_cast<std::size_t>(p)]);
+                for (int h = 0; h < hidden; ++h) {
+                    double acc = 0.0;
+                    for (int i = 0; i < inter; ++i) {
+                        acc += act[i] * wd_ref[e][static_cast<std::size_t>(h) * inter + i];
+                    }
+                    tok_ref[h] += acc * wt;
+                }
+            }
+            for (int h = 0; h < hidden; ++h) {
+                SEPPIA_TEST_NEAR(got_out[static_cast<std::size_t>(t) * hidden + h], tok_ref[h],
+                                 3e-2);
+            }
+        }
+    }
+
+    {
+        const int experts = 8;
+        const int slots = 4;
+        const int fetch = 2;
+        const int hidden = 256;
+        const int inter = 256;
+        const int top_k = 2;
+        const int bits = 3;
+        const std::size_t gu_words =
+            static_cast<std::size_t>(hidden / 16) * (inter / 16) * (8 * bits);
+        const std::size_t dn_words =
+            static_cast<std::size_t>(inter / 16) * (hidden / 16) * (8 * bits);
+
+        std::vector<uint32_t> h_w13_raw(static_cast<std::size_t>(experts) * gu_words);
+        std::vector<uint32_t> h_w2_raw(static_cast<std::size_t>(experts) * dn_words);
+        const auto h_w13_suh = make_had_scales(gen, hidden, 0.20f);
+        std::vector<uint16_t> h_w13_svh(static_cast<std::size_t>(experts) * inter);
+        std::vector<uint16_t> h_w2_suh(static_cast<std::size_t>(experts) * inter);
+        std::vector<uint16_t> h_w2_svh(static_cast<std::size_t>(experts) * hidden);
+        for (int e = 0; e < experts; ++e) {
+            const auto ei = static_cast<std::size_t>(e);
+            const auto tg = make_trellis(gen, gu_words);
+            const auto td = make_trellis(gen, dn_words);
+            const auto sg = make_had_scales(gen, inter, 0.20f);
+            const auto sdi = make_had_scales(gen, inter, 0.20f);
+            const auto sdo = make_had_scales(gen, hidden, 0.20f);
+            std::copy(tg.begin(), tg.end(), h_w13_raw.begin() + ei * gu_words);
+            std::copy(td.begin(), td.end(), h_w2_raw.begin() + ei * dn_words);
+            std::copy(sg.begin(), sg.end(), h_w13_svh.begin() + ei * inter);
+            std::copy(sdi.begin(), sdi.end(), h_w2_suh.begin() + ei * inter);
+            std::copy(sdo.begin(), sdo.end(), h_w2_svh.begin() + ei * hidden);
+        }
+
+        DeviceArray<uint32_t> d_w13_raw(h_w13_raw), d_w13_res(h_w13_raw.size());
+        DeviceArray<uint32_t> d_w2_raw(h_w2_raw), d_w2_res(h_w2_raw.size());
+        kdense::exl3_repack_strips_batched(d_w13_raw.get(), d_w13_res.get(), experts, inter, hidden,
+                                           bits, stream);
+        kdense::exl3_repack_strips_batched(d_w2_raw.get(), d_w2_res.get(), experts, hidden, inter,
+                                           bits, stream);
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        const auto h_w13_rep = d_w13_res.download();
+        const auto h_w2_rep = d_w2_res.download();
+
+        DeviceArray<uint16_t> d_w13_suh(h_w13_suh), d_w13_svh_res(h_w13_svh);
+        DeviceArray<uint16_t> d_w2_suh_res(h_w2_suh), d_w2_svh_res(h_w2_svh);
+
+        const std::size_t w13_stride = gu_words * sizeof(uint32_t);
+        const std::size_t w13_svh_stride = static_cast<std::size_t>(inter) * sizeof(uint16_t);
+        const std::size_t w2_stride = dn_words * sizeof(uint32_t);
+        const std::size_t w2_suh_stride = static_cast<std::size_t>(inter) * sizeof(uint16_t);
+        const std::size_t w2_svh_stride = static_cast<std::size_t>(hidden) * sizeof(uint16_t);
+
+        const int pool = slots + fetch;
+        DeviceArray<uint8_t> d_c_w13(static_cast<std::size_t>(pool) * w13_stride);
+        DeviceArray<uint8_t> d_c_w13_svh(static_cast<std::size_t>(pool) * w13_svh_stride);
+        DeviceArray<uint8_t> d_c_w2(static_cast<std::size_t>(pool) * w2_stride);
+        DeviceArray<uint8_t> d_c_w2_suh(static_cast<std::size_t>(pool) * w2_suh_stride);
+        DeviceArray<uint8_t> d_c_w2_svh(static_cast<std::size_t>(pool) * w2_svh_stride);
+        DeviceArray<uint8_t> d_tbl(kmoe::cache::bytes(experts, slots, fetch));
+
+        auto tbl = kmoe::cache::bind(d_tbl.get(), experts, slots, fetch, slots);
+        tbl.planes[tbl.plane_count++] = {reinterpret_cast<const std::byte*>(d_w13_res.get()),
+                                         reinterpret_cast<std::byte*>(d_c_w13.get()), w13_stride};
+        tbl.planes[tbl.plane_count++] = {reinterpret_cast<const std::byte*>(d_w13_svh_res.get()),
+                                         reinterpret_cast<std::byte*>(d_c_w13_svh.get()),
+                                         w13_svh_stride};
+        tbl.planes[tbl.plane_count++] = {reinterpret_cast<const std::byte*>(d_w2_res.get()),
+                                         reinterpret_cast<std::byte*>(d_c_w2.get()), w2_stride};
+        tbl.planes[tbl.plane_count++] = {reinterpret_cast<const std::byte*>(d_w2_suh_res.get()),
+                                         reinterpret_cast<std::byte*>(d_c_w2_suh.get()),
+                                         w2_suh_stride};
+        tbl.planes[tbl.plane_count++] = {reinterpret_cast<const std::byte*>(d_w2_svh_res.get()),
+                                         reinterpret_cast<std::byte*>(d_c_w2_svh.get()),
+                                         w2_svh_stride};
+        kmoe::cache::seed(tbl, stream);
+
+        weights::Expert ex_res{};
+        ex_res.w13 = d_w13_res.get();
+        ex_res.w13_scale = d_w13_suh.get();
+        ex_res.w13_svh = d_w13_svh_res.get();
+        ex_res.w2 = d_w2_res.get();
+        ex_res.w2_scale = d_w2_suh_res.get();
+        ex_res.w2_svh = d_w2_svh_res.get();
+        ex_res.w13_format = weights::ExpertFormat::exl3;
+        ex_res.w2_format = weights::ExpertFormat::exl3;
+        ex_res.gate_up = weights::GateUpLayout::nongated;
+        ex_res.exl3_w13_bits = static_cast<uint8_t>(bits);
+        ex_res.exl3_w2_bits = static_cast<uint8_t>(bits);
+        ex_res.exl3_codebook = static_cast<uint8_t>(weights::Exl3Codebook::mcg);
+        ex_res.exl3_flags = weights::k_exl3_flag_shared_w13_suh | weights::k_exl3_flag_moe_strips;
+
+        weights::Expert ex_lru = ex_res;
+        ex_lru.w13 = d_c_w13.get();
+        ex_lru.w13_svh = d_c_w13_svh.get();
+        ex_lru.w2 = d_c_w2.get();
+        ex_lru.w2_scale = d_c_w2_suh.get();
+        ex_lru.w2_svh = d_c_w2_svh.get();
+
+        kmoe::Shape shape{};
+        shape.hidden = hidden;
+        shape.inter = inter;
+        shape.experts = experts;
+        shape.top_k = top_k;
+        shape.act = kmoe::MoeAct::squared_relu_tanh;
+        shape.act_clamp = 16.0f;
+
+        nn::MoE moe_res{.experts = ex_res, .facts = &facts, .paths = &paths, .shape = shape};
+        nn::MoE moe_lru{.experts = ex_lru, .facts = &facts, .paths = &paths, .shape = shape};
+
+        const int tokens = 12;
+        const auto h_xf = gen.vec_bf16(static_cast<std::size_t>(tokens) * hidden, 0.7f);
+        std::vector<uint16_t> h_xb(h_xf.size());
+        for (std::size_t i = 0; i < h_xf.size(); ++i) h_xb[i] = f32_to_bf16(h_xf[i]);
+        std::vector<float> h_logits(static_cast<std::size_t>(tokens) * experts);
+        for (int t = 0; t < tokens; ++t) {
+            for (int e = 0; e < experts; ++e) {
+                h_logits[static_cast<std::size_t>(t) * experts + e] =
+                    static_cast<float>(((t * 3 + e * 5) % 17) - 8) * 0.25f;
+            }
+        }
+        DeviceArray<uint16_t> d_x(h_xb);
+        DeviceArray<float> d_logits(h_logits);
+        DeviceArray<uint16_t> d_out_res(static_cast<std::size_t>(tokens) * hidden);
+        DeviceArray<uint16_t> d_out_lru(static_cast<std::size_t>(tokens) * hidden);
+
+        const auto wb = moe_res.workspace_bytes(4, tokens);
+        DeviceArray<uint8_t> d_mws_sc(std::max<std::size_t>(wb.scratch_bytes, 4096));
+        DeviceArray<uint32_t> d_mws_cnt(
+            std::max<std::size_t>(wb.counter_bytes / sizeof(uint32_t), 128));
+        kmoe::Workspace mws{d_mws_sc.get(), d_mws_sc.bytes(), d_mws_cnt.get(), d_mws_cnt.bytes()};
+
+        auto run_prefill = [&](const nn::MoE& m_mod, const kmoe::cache::Table* c_tbl,
+                               DeviceArray<uint16_t>& d_out) {
+            nn::Ctx mctx = nn::Ctx::measure();
+            m_mod.prefill(
+                mctx,
+                nn::Tensor<const __nv_bfloat16>{reinterpret_cast<const __nv_bfloat16*>(d_x.get()),
+                                                tokens, hidden},
+                d_logits.get(),
+                nn::Tensor<__nv_bfloat16>{reinterpret_cast<__nv_bfloat16*>(d_out.get()), tokens,
+                                          hidden},
+                mws, c_tbl);
+            DeviceArray<uint8_t> ws_buf(std::max<std::size_t>(mctx.peak_bytes, 4096));
+            dirty_fill(ws_buf, stream);
+            nn::Ctx rctx = nn::Ctx::over(ws_buf.get(), ws_buf.bytes(), stream);
+            m_mod.prefill(
+                rctx,
+                nn::Tensor<const __nv_bfloat16>{reinterpret_cast<const __nv_bfloat16*>(d_x.get()),
+                                                tokens, hidden},
+                d_logits.get(),
+                nn::Tensor<__nv_bfloat16>{reinterpret_cast<__nv_bfloat16*>(d_out.get()), tokens,
+                                          hidden},
+                mws, c_tbl);
+        };
+        run_prefill(moe_res, nullptr, d_out_res);
+        run_prefill(moe_lru, &tbl, d_out_lru);
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        SEPPIA_TEST_CHECK(d_out_res.download() == d_out_lru.download());
+
+        std::vector<int32_t> h_idx = {0, 7, 5, 2, 6, 4};
+        std::vector<float> h_wts(6, 0.5f);
+        DeviceArray<int32_t> d_idx(h_idx), d_idx_remap(6);
+        DeviceArray<float> d_wts(h_wts);
+        DeviceArray<float> d_dec_res(3u * hidden), d_dec_lru(3u * hidden);
+        kmoe::cache::remap(tbl, d_idx.get(), 6, d_idx_remap.get(), stream);
+        kmoe::cache::fill(tbl, facts.sms, stream, false);
+
+        auto run_dec = [&](const nn::MoE& m_mod, const int32_t* idx_p, DeviceArray<float>& d_out) {
+            nn::Ctx mctx = nn::Ctx::measure();
+            m_mod.decode(
+                mctx,
+                nn::Tensor<const __nv_bfloat16>{reinterpret_cast<const __nv_bfloat16*>(d_x.get()),
+                                                3, hidden},
+                idx_p, d_wts.get(), nullptr, nullptr, d_out.get(), nullptr, nullptr, mws);
+            DeviceArray<uint8_t> ws_buf(std::max<std::size_t>(mctx.peak_bytes, 4096));
+            dirty_fill(ws_buf, stream);
+            nn::Ctx rctx = nn::Ctx::over(ws_buf.get(), ws_buf.bytes(), stream);
+            m_mod.decode(
+                rctx,
+                nn::Tensor<const __nv_bfloat16>{reinterpret_cast<const __nv_bfloat16*>(d_x.get()),
+                                                3, hidden},
+                idx_p, d_wts.get(), nullptr, nullptr, d_out.get(), nullptr, nullptr, mws);
+        };
+        run_dec(moe_res, d_idx.get(), d_dec_res);
+        run_dec(moe_lru, d_idx_remap.get(), d_dec_lru);
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        const auto got_dec = d_dec_lru.download();
+        const auto ref_dec = d_dec_res.download();
+        for (std::size_t i = 0; i < got_dec.size(); ++i) {
+            SEPPIA_TEST_NEAR(got_dec[i], ref_dec[i], 1e-4);
+        }
+    }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -764,5 +1106,6 @@ int main(int argc, char** argv) {
         test_dense_wide_k_gt_16384(ctx.facts, ctx.stream.get());
         test_moe_v2_and_hc_suite(ctx.facts, ctx.stream.get());
         test_moe_v2_multibit_512e_nongated(ctx.facts, ctx.stream.get(), fast);
+        test_moe_v2_gt512_experts_wave_chunk_and_lru_cache(ctx.facts, ctx.stream.get());
     });
 }

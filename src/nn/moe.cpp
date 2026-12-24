@@ -46,12 +46,19 @@ StageBinding bind_stage(Ctx& c, const weights::Expert& cached, const kernels::mo
     if (is_gate_up) {
         stage_ptr(out.experts.w13);
         stage_ptr(out.experts.w13_scale);
+        stage_ptr(out.experts.w13_svh);
+        if (out.experts.w13_format == weights::ExpertFormat::exl3) {
+            stage_ptr(out.experts.w2_scale);
+        }
         const void* f13 = out.experts.w13_factor;
         stage_ptr(f13);
         out.experts.w13_factor = static_cast<const float*>(f13);
     } else {
         stage_ptr(out.experts.w2);
-        stage_ptr(out.experts.w2_scale);
+        if (out.experts.w2_format != weights::ExpertFormat::exl3) {
+            stage_ptr(out.experts.w2_scale);
+        }
+        stage_ptr(out.experts.w2_svh);
         const void* f2 = out.experts.w2_factor;
         stage_ptr(f2);
         out.experts.w2_factor = static_cast<const float*>(f2);
@@ -331,7 +338,7 @@ void run_prefill_routed_impl(const MoE& self, Ctx& c, Tensor<const __nv_bfloat16
     const bool exl3_v2_eligible =
         !use_stage && !has_lora_up &&
         kernels::moe::exl3_prefill_v2_supported(self.experts, self.shape);
-    const bool use_exl3_v2 = !reserve_cache && exl3_v2_eligible;
+    const bool use_exl3_v2 = exl3_v2_eligible;
     const kernels::moe::LaunchPolicy pol = moe_policy(f, p);
     const bool use_mxfp4_w4a8 =
         !use_exl3_v2 && !has_lora_up && !has_lora_down &&
@@ -360,7 +367,7 @@ void run_prefill_routed_impl(const MoE& self, Ctx& c, Tensor<const __nv_bfloat16
         act = c.alloc<__nv_bfloat16>(tokens * self.shape.top_k, self.shape.inter);
     }
     auto* act_u16 = reinterpret_cast<std::uint16_t*>(act.data);
-    if (use_exl3_v2) {
+    if (use_exl3_v2 && !reserve_cache) {
         auto xh_buf = c.alloc<std::uint16_t>(tokens, self.shape.hidden);
         if (!c.is_measuring()) {
             kernels::moe::exl3_prefill_rot_x(x_u16, tokens, self.experts.w13_scale, xh_buf.data,
@@ -371,10 +378,6 @@ void run_prefill_routed_impl(const MoE& self, Ctx& c, Tensor<const __nv_bfloat16
                                              c.stream);
         }
     } else {
-        if (c.is_measuring() && exl3_v2_eligible) {
-            auto exl3_probe = c.scope();
-            (void)c.alloc<std::uint16_t>(tokens, self.shape.hidden);
-        }
         const bool reserve_cache_split = (!use_stage && cache != nullptr && cache->is_backed());
         const bool reserve_split = use_stage || reserve_cache_split;
         kernels::moe::RouteWork hit_work = work;
@@ -441,7 +444,25 @@ void run_prefill_routed_impl(const MoE& self, Ctx& c, Tensor<const __nv_bfloat16
             use_stage && miss_ctx.active && prefill_miss_stage->wave_count > 1 &&
             prefill_miss_stage->wave_slots > 0;
         const MissContext* miss_ptr = reserve_split ? &miss_ctx : nullptr;
-        if (use_mxfp4_w4a8) {
+        if (use_exl3_v2) {
+            auto exl3_sc = c.scope();
+            auto xh_buf = c.alloc<std::uint16_t>(tokens, self.shape.hidden);
+            if (!c.is_measuring()) {
+                kernels::moe::exl3_prefill_rot_x(x_u16, tokens, self.experts.w13_scale, xh_buf.data,
+                                                 self.shape.hidden, c.stream);
+            }
+            dispatch_stage_with_misses(
+                c, self.experts, true, hit_work, miss_ptr, pol, self.shape,
+                [&](const weights::Expert& ex, const kernels::moe::RouteWork& rw) {
+                    kernels::moe::exl3_wgemm_gate_up_v2(ex, xh_buf.data, tokens, rw, act_u16,
+                                                        c.stream);
+                });
+            dispatch_stage_with_misses(
+                c, self.experts, false, hit_work, miss_ptr, pol, self.shape,
+                [&](const weights::Expert& ex, const kernels::moe::RouteWork& rw) {
+                    kernels::moe::exl3_wgemm_down_v2(ex, act_u16, tokens, rw, down_u16, c.stream);
+                });
+        } else if (use_mxfp4_w4a8) {
             auto w4a8_sc = c.scope();
             auto x_codes = c.alloc<std::uint8_t>(tokens, self.shape.hidden);
             auto x_scales = c.alloc<std::uint8_t>(tokens, self.shape.hidden / 32);

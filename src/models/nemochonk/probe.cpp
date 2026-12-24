@@ -400,8 +400,16 @@ gpu::ModelFootprint probe_nemochonk_footprint(const FootprintProbeInput& in) {
                             arch.moe_inter_size, arch.moe_latent_dim, bits);
                         const std::size_t e2 = model::exl3_trellis_bytes(
                             arch.moe_latent_dim, arch.moe_inter_size, bits);
-                        planes = {e1, 0, 0, e2};
-                        slab = checked::add(e1, e2);
+                        const std::size_t w1_suh =
+                            static_cast<std::size_t>(arch.moe_latent_dim) * sizeof(uint16_t);
+                        const std::size_t w1_svh =
+                            static_cast<std::size_t>(arch.moe_inter_size) * sizeof(uint16_t);
+                        const std::size_t w2_suh = w1_svh;
+                        const std::size_t w2_svh = w1_suh;
+                        planes = {e1, w1_suh, w1_svh, e2, w2_suh, w2_svh};
+                        slab = checked::add(checked::add(e1, e2),
+                                            checked::add(checked::add(w1_suh, w1_svh),
+                                                         checked::add(w2_suh, w2_svh)));
                     }
                 }
                 if (nm.find(".experts.0.w1.weight_scale") != std::string_view::npos) {
@@ -422,7 +430,7 @@ gpu::ModelFootprint probe_nemochonk_footprint(const FootprintProbeInput& in) {
                     .expert_slab_bytes = slab,
                     .size_class_id = 0,
                     .plane_strides = planes,
-                    .resident_only = is_exl3,
+                    .resident_only = false,
                 });
             }
         }
@@ -431,7 +439,7 @@ gpu::ModelFootprint probe_nemochonk_footprint(const FootprintProbeInput& in) {
                 if (!is_exl3 && !has_mxfp4_scales) continue;
                 layer.expert_slab_bytes = slab;
                 layer.plane_strides = planes;
-                layer.resident_only = is_exl3;
+                layer.resident_only = false;
             }
             fp.supports_cpu_miss_compute = !is_exl3 && has_mxfp4_scales;
         }

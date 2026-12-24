@@ -28,6 +28,7 @@ constexpr int k_exl3_moe_max_counters = 2048;
 constexpr int k_exl3_dec_m = 16;
 
 struct Exl3V2Layout {
+    int wave_rows = 1;
     int sk_up = 1;
     int num_counters = 0;
     std::size_t uids_bytes = 0;
@@ -36,6 +37,7 @@ struct Exl3V2Layout {
     std::size_t cnt_bytes = 0;
     std::size_t xh0_bytes = 0;
     std::size_t xh1_bytes = 0;
+    std::size_t z_up_sep_bytes = 0;
     std::size_t z_bytes = 0;
     std::size_t total_bytes = 0;
 };
@@ -47,6 +49,7 @@ struct Exl3V2Scratch {
     int* counters = nullptr;
     __half* xh0 = nullptr;
     __half* xh1 = nullptr;
+    float* z_up = nullptr;
     float* z = nullptr;
 };
 
@@ -62,29 +65,40 @@ int select_sk_up(int m, int p_count, int hidden, int inter) noexcept {
 
 Exl3V2Layout plan_v2_layout(int m, const Shape& shape) noexcept {
     Exl3V2Layout l{};
+    const int wave_rows = std::min(m, std::max(1, k_exl3_v2_wave_slots / shape.top_k));
+    const int wave_p = wave_rows * shape.top_k;
     const int p_count = m * shape.top_k;
+    const auto wp_u = static_cast<std::size_t>(wave_p);
+    const auto wm_u = static_cast<std::size_t>(wave_rows);
     const auto p_u = static_cast<std::size_t>(p_count);
-    const auto m_u = static_cast<std::size_t>(m);
     const auto h_u = static_cast<std::size_t>(shape.hidden);
     const auto i_u = static_cast<std::size_t>(shape.inter);
-    l.sk_up = select_sk_up(m, p_count, shape.hidden, shape.inter);
-    l.num_counters = (l.sk_up > 1) ? (p_count * (shape.inter >> 7)) : 0;
-    l.uids_bytes = math::align_up(p_u * sizeof(int), std::size_t{256});
+    l.wave_rows = wave_rows;
+    l.sk_up = select_sk_up(wave_rows, wave_p, shape.hidden, shape.inter);
+    l.num_counters = (l.sk_up > 1) ? (wave_p * (shape.inter >> 7)) : 0;
+    l.uids_bytes = math::align_up(wp_u * sizeof(int), std::size_t{256});
     l.ucnt_bytes = std::size_t{256};
-    l.mem_bytes = math::align_up(p_u * k_exl3_dec_m * sizeof(int), std::size_t{256});
+    l.mem_bytes = math::align_up(wp_u * k_exl3_dec_m * sizeof(int), std::size_t{256});
     l.cnt_bytes = (l.num_counters > 0)
                       ? math::align_up(static_cast<std::size_t>(l.num_counters) * sizeof(int),
                                        std::size_t{256})
                       : std::size_t{0};
-    l.xh0_bytes = math::align_up(m_u * h_u * sizeof(__half), std::size_t{256});
-    l.xh1_bytes = math::align_up(p_u * i_u * sizeof(__half), std::size_t{256});
+    l.xh0_bytes = math::align_up(wm_u * h_u * sizeof(__half), std::size_t{256});
+    l.xh1_bytes = math::align_up(wp_u * i_u * sizeof(__half), std::size_t{256});
     const std::size_t z_up_bytes =
-        (l.sk_up > 1) ? (p_u * 2u * static_cast<std::size_t>(l.sk_up) * i_u * sizeof(float))
+        (l.sk_up > 1) ? (wp_u * 2u * static_cast<std::size_t>(l.sk_up) * i_u * sizeof(float))
                       : std::size_t{0};
     const std::size_t z_dn_bytes = p_u * h_u * sizeof(float);
-    l.z_bytes = math::align_up(std::max(z_up_bytes, z_dn_bytes), std::size_t{256});
+    const bool multi_wave = (m > wave_rows);
+    if (multi_wave && z_up_bytes > 0) {
+        l.z_up_sep_bytes = math::align_up(z_up_bytes, std::size_t{256});
+        l.z_bytes = math::align_up(z_dn_bytes, std::size_t{256});
+    } else {
+        l.z_up_sep_bytes = 0;
+        l.z_bytes = math::align_up(std::max(z_up_bytes, z_dn_bytes), std::size_t{256});
+    }
     l.total_bytes = l.uids_bytes + l.ucnt_bytes + l.mem_bytes + l.cnt_bytes + l.xh0_bytes +
-                    l.xh1_bytes + l.z_bytes;
+                    l.xh1_bytes + l.z_up_sep_bytes + l.z_bytes;
     return l;
 }
 
@@ -106,7 +120,10 @@ Exl3V2Scratch bind_v2_scratch(void* ws, std::size_t ws_bytes, const Exl3V2Layout
     off += l.xh0_bytes;
     sc.xh1 = reinterpret_cast<__half*>(base + off);
     off += l.xh1_bytes;
+    float* z_up_sep = (l.z_up_sep_bytes > 0) ? reinterpret_cast<float*>(base + off) : nullptr;
+    off += l.z_up_sep_bytes;
     sc.z = reinterpret_cast<float*>(base + off);
+    sc.z_up = (z_up_sep != nullptr) ? z_up_sep : sc.z;
     return sc;
 }
 
@@ -122,46 +139,51 @@ exl3_moe_group_rot_kernel(const int32_t* __restrict__ pick, int p_count, int exp
     static_assert(ChunkCap == 8 || ChunkCap == k_exl3_dec_m);
     const int tid = static_cast<int>(threadIdx.x);
     if (blockIdx.x == 0) {
-        __shared__ uint32_t emask[k_exl3_v2_max_experts][MaskWords];
+        __shared__ int sh_pick[k_exl3_v2_wave_slots];
         __shared__ int warp_tot[8];
-
-#pragma unroll
-        for (int w = 0; w < MaskWords; ++w) {
-            emask[tid][w] = 0u;
-            emask[tid + 256][w] = 0u;
-        }
-        __syncthreads();
 
         if (tid < p_count) {
             const int e = pick[tid];
-            if (e >= 0 && e < experts) {
-                if constexpr (MaskWords == 1) {
-                    atomicOr(&emask[e][0], 1u << tid);
-                } else {
-                    atomicOr(&emask[e][tid >> 5], 1u << (tid & 31));
-                }
-            }
+            sh_pick[tid] = (e >= 0 && e < experts) ? e : -1;
         }
         __syncthreads();
 
-        uint32_t words0[MaskWords];
-        uint32_t words1[MaskWords];
-        int cnt0 = 0;
-        int cnt1 = 0;
-#pragma unroll
-        for (int w = 0; w < MaskWords; ++w) {
-            const uint32_t m0 = (tid < experts) ? emask[tid][w] : 0u;
-            const uint32_t m1 = (tid + 256 < experts) ? emask[tid + 256][w] : 0u;
-            words0[w] = m0;
-            words1[w] = m1;
-            cnt0 += __popc(m0);
-            cnt1 += __popc(m1);
+        int my_exp = (tid < p_count) ? sh_pick[tid] : -1;
+        bool is_leader = (my_exp >= 0);
+        uint32_t w0 = 0u, w1 = 0u, w2 = 0u, w3 = 0u;
+        int cnt = 0;
+        if (is_leader) {
+            for (int j = 0; j < tid; ++j) {
+                if (sh_pick[j] == my_exp) {
+                    is_leader = false;
+                    break;
+                }
+            }
+            if (is_leader) {
+                for (int j = tid; j < p_count; ++j) {
+                    if (sh_pick[j] == my_exp) {
+                        const uint32_t bit = 1u << (j & 31);
+                        if constexpr (MaskWords == 1) {
+                            w0 |= bit;
+                        } else if constexpr (MaskWords == 2) {
+                            if (j < 32) w0 |= bit;
+                            else w1 |= bit;
+                        } else {
+                            const int word = j >> 5;
+                            if (word == 0) w0 |= bit;
+                            else if (word == 1) w1 |= bit;
+                            else if (word == 2) w2 |= bit;
+                            else w3 |= bit;
+                        }
+                        ++cnt;
+                    }
+                }
+            }
         }
-        const int used0 =
-            (ChunkCap == 8) ? ((cnt0 + 7) >> 3) : ((cnt0 + k_exl3_dec_m - 1) >> 4);
-        const int used1 =
-            (ChunkCap == 8) ? ((cnt1 + 7) >> 3) : ((cnt1 + k_exl3_dec_m - 1) >> 4);
-        const int used_chunks = used0 + used1;
+        const int used_chunks =
+            is_leader
+                ? ((ChunkCap == 8) ? ((cnt + 7) >> 3) : ((cnt + k_exl3_dec_m - 1) >> 4))
+                : 0;
 
         const int lane = tid & 31;
         const int warp = tid >> 5;
@@ -186,31 +208,32 @@ exl3_moe_group_rot_kernel(const int32_t* __restrict__ pick, int p_count, int exp
         }
         __syncthreads();
 
-        auto emit_expert = [&](int exp_id, const uint32_t (&words)[MaskWords], int place) {
+        if (is_leader) {
+            int place = warp_tot[warp] + inc - used_chunks;
             int chunk_pos = 0;
-            uids[place] = exp_id;
-#pragma unroll
-            for (int w = 0; w < MaskWords; ++w) {
-                uint32_t mw = words[w];
+            uids[place] = my_exp;
+            auto emit_word = [&](uint32_t mw, int base_idx) {
                 while (mw != 0u) {
                     const int bit = __ffs(static_cast<int>(mw)) - 1;
                     mw &= (mw - 1u);
                     if (chunk_pos == ChunkCap) {
                         ++place;
-                        uids[place] = exp_id;
+                        uids[place] = my_exp;
                         chunk_pos = 0;
                     }
-                    members[place * k_exl3_dec_m + chunk_pos++] = w * 32 + bit;
+                    members[place * k_exl3_dec_m + chunk_pos++] = base_idx + bit;
                 }
+            };
+            emit_word(w0, 0);
+            if constexpr (MaskWords >= 2) emit_word(w1, 32);
+            if constexpr (MaskWords >= 4) {
+                emit_word(w2, 64);
+                emit_word(w3, 96);
             }
             for (; chunk_pos < ChunkCap; ++chunk_pos) {
                 members[place * k_exl3_dec_m + chunk_pos] = -1;
             }
-        };
-
-        const int base = warp_tot[warp] + inc - used_chunks;
-        if (cnt0 > 0) emit_expert(tid, words0, base);
-        if (cnt1 > 0) emit_expert(tid + 256, words1, base + used0);
+        }
         for (int i = tid; i < num_counters; i += 256) counters[i] = 0;
         return;
     }
@@ -774,9 +797,8 @@ void launch_exl3_down(bool max_m8, bool use_l2, unsigned k3_grid, const MoeV2Dow
 bool exl3_supports_v2(const Expert& expert, int m, const Shape& shape) noexcept {
     if (!exl3_prefill_v2_supported(expert, shape)) return false;
     if (m < 1 || m > k_exl3_moe_max_m) return false;
-    if (shape.top_k < 1 || shape.top_k > k_exl3_moe_max_topk) return false;
-    if (m * shape.top_k > k_exl3_v2_max_slots) return false;
-    return shape.experts >= 1 && shape.experts <= k_exl3_v2_max_experts;
+    if (shape.top_k < 1 || shape.top_k > k_exl3_v2_wave_slots) return false;
+    return shape.experts >= 1;
 }
 
 std::size_t exl3_v2_scratch_bytes(int m, const Shape& shape) noexcept {
@@ -799,75 +821,83 @@ const float* exl3_up_down_slots(const uint16_t* x_bf16, int m, const int32_t* id
                      expert.w2_scale != nullptr && expert.w2_svh != nullptr,
                  "moe::exl3_up_down_slots: null pointer");
 
-    const int p_count = m * shape.top_k;
     const int n_nb_up = shape.inter >> 7;
     const int n_nb_dn = shape.hidden >> 7;
     const Exl3V2Layout lay = plan_v2_layout(m, shape);
     const Exl3V2Scratch sc = bind_v2_scratch(ws, ws_bytes, lay);
 
-    const bool max_m8 = (m <= 8);
     const int rot_ctas_per_row = ((shape.hidden >> 7) + 7) / 8;
-    const unsigned k1_grid = static_cast<unsigned>(1 + m * rot_ctas_per_row);
-    const auto* x_ptr = reinterpret_cast<const __nv_bfloat16*>(x_bf16);
+    const auto* x_base = reinterpret_cast<const __nv_bfloat16*>(x_bf16);
     const auto* w13_suh = static_cast<const __half*>(expert.w13_scale);
-    if (max_m8) {
-        launch_group_rot<8>(idx, p_count, shape.experts, sc, x_ptr, w13_suh, m, shape.hidden,
-                            rot_ctas_per_row, lay.num_counters, k1_grid, stream);
-    } else {
-        launch_group_rot<k_exl3_dec_m>(idx, p_count, shape.experts, sc, x_ptr, w13_suh, m,
-                                       shape.hidden, rot_ctas_per_row, lay.num_counters, k1_grid,
-                                       stream);
-    }
-
     const int max_grid = std::max(1, (policy.sms > 0 ? policy.sms : 128) * 4);
     const bool use_l2 = policy.l2_evict_first;
-
-    const MoeV2GateUpArgs k2_args{
-        static_cast<const uint32_t*>(expert.w13),
-        static_cast<const __half*>(expert.w13_svh),
-        static_cast<const __half*>(expert.w2_scale),
-        sc.xh0,
-        sc.xh1,
-        reinterpret_cast<__nv_bfloat16*>(opt_act_bf16),
-        sc.z,
-        sc.counters,
-        sc.uids,
-        sc.ucount,
-        sc.members,
-        p_count,
-        shape.top_k,
-        shape.hidden,
-        shape.inter,
-        lay.sk_up,
-        shape.act_clamp,
-    };
-    const unsigned k2_grid =
-        static_cast<unsigned>(std::min(p_count * n_nb_up * lay.sk_up, max_grid));
     const bool nongated = (expert.gate_up == GateUpLayout::nongated);
-    detail::dispatch_exl3_moe_bits(expert.exl3_w13_bits, [&](auto k_tag) {
-        launch_exl3_gateup<decltype(k_tag)::value>(nongated, max_m8, shape.softcap_act, use_l2,
-                                                   k2_grid, k2_args, stream);
-    });
-    CUDA_CHECK(cudaGetLastError());
 
-    const MoeV2DownArgs k3_args{
-        static_cast<const uint32_t*>(expert.w2),
-        static_cast<const __half*>(expert.w2_svh),
-        sc.xh1,
-        wts,
-        sc.z,
-        sc.uids,
-        sc.ucount,
-        sc.members,
-        p_count,
-        shape.hidden,
-        shape.inter,
-    };
-    const unsigned k3_grid = static_cast<unsigned>(std::min(p_count * n_nb_dn, max_grid));
-    detail::dispatch_exl3_moe_bits(expert.exl3_w2_bits, [&](auto k_tag) {
-        launch_exl3_down<decltype(k_tag)::value>(max_m8, use_l2, k3_grid, k3_args, stream);
-    });
-    CUDA_CHECK(cudaGetLastError());
+    for (int r0 = 0; r0 < m; r0 += lay.wave_rows) {
+        const int w_m = std::min(lay.wave_rows, m - r0);
+        const int w_p = w_m * shape.top_k;
+        const int w_slot0 = r0 * shape.top_k;
+        const bool max_m8 = (w_m <= 8);
+        const unsigned k1_grid = static_cast<unsigned>(1 + w_m * rot_ctas_per_row);
+        const __nv_bfloat16* x_ptr = x_base + static_cast<std::size_t>(r0) * shape.hidden;
+        if (max_m8) {
+            launch_group_rot<8>(idx + w_slot0, w_p, shape.experts, sc, x_ptr, w13_suh, w_m,
+                                shape.hidden, rot_ctas_per_row, lay.num_counters, k1_grid, stream);
+        } else {
+            launch_group_rot<k_exl3_dec_m>(idx + w_slot0, w_p, shape.experts, sc, x_ptr, w13_suh,
+                                           w_m, shape.hidden, rot_ctas_per_row, lay.num_counters,
+                                           k1_grid, stream);
+        }
+
+        const MoeV2GateUpArgs k2_args{
+            static_cast<const uint32_t*>(expert.w13),
+            static_cast<const __half*>(expert.w13_svh),
+            static_cast<const __half*>(expert.w2_scale),
+            sc.xh0,
+            sc.xh1,
+            opt_act_bf16 != nullptr
+                ? reinterpret_cast<__nv_bfloat16*>(opt_act_bf16) +
+                      static_cast<std::size_t>(w_slot0) * shape.inter
+                : nullptr,
+            sc.z_up,
+            sc.counters,
+            sc.uids,
+            sc.ucount,
+            sc.members,
+            w_p,
+            shape.top_k,
+            shape.hidden,
+            shape.inter,
+            lay.sk_up,
+            shape.act_clamp,
+        };
+        const unsigned k2_grid =
+            static_cast<unsigned>(std::min(w_p * n_nb_up * lay.sk_up, max_grid));
+        detail::dispatch_exl3_moe_bits(expert.exl3_w13_bits, [&](auto k_tag) {
+            launch_exl3_gateup<decltype(k_tag)::value>(nongated, max_m8, shape.softcap_act, use_l2,
+                                                       k2_grid, k2_args, stream);
+        });
+        CUDA_CHECK(cudaGetLastError());
+
+        const MoeV2DownArgs k3_args{
+            static_cast<const uint32_t*>(expert.w2),
+            static_cast<const __half*>(expert.w2_svh),
+            sc.xh1,
+            wts + w_slot0,
+            sc.z + static_cast<std::size_t>(w_slot0) * shape.hidden,
+            sc.uids,
+            sc.ucount,
+            sc.members,
+            w_p,
+            shape.hidden,
+            shape.inter,
+        };
+        const unsigned k3_grid = static_cast<unsigned>(std::min(w_p * n_nb_dn, max_grid));
+        detail::dispatch_exl3_moe_bits(expert.exl3_w2_bits, [&](auto k_tag) {
+            launch_exl3_down<decltype(k_tag)::value>(max_m8, use_l2, k3_grid, k3_args, stream);
+        });
+        CUDA_CHECK(cudaGetLastError());
+    }
     return sc.z;
 }
 

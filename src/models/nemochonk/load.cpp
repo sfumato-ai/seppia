@@ -2043,17 +2043,33 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
                         layer_elastic || up_nvfp4 || dn_nvfp4, w1_sc_stride, w2_sc_stride);
                 }
             } else if (!ctx.resolve_exl3_stem(pfx + "experts.0.w1.weight").empty()) {
-                if (spill_experts) {
-                    perf::state().note("exl3_no_lru",
-                                       "nemochonk: EXL3 MoE experts loaded resident (no GPU LRU)");
-                }
                 const std::string e0_w1 = ctx.resolve_exl3_stem(pfx + "experts.0.w1.weight");
                 const std::size_t e0_pos = e0_w1.rfind("0.w1");
                 SEPPIA_CHECK(e0_pos != std::string::npos,
                              "nemochonk::load: unexpected EXL3 expert stem " + e0_w1);
                 const std::string exp_prefix = e0_w1.substr(0, e0_pos);
+                const std::size_t moe_idx = static_cast<std::size_t>(bs.moe_index);
+                const bool layer_elastic = is_layer_elastic_full(b);
+                const bool layer_spilled =
+                    spill_experts && spill_plan.layer_vram_slots[moe_idx] < m.experts;
+                const bool use_gpu_lru = layer_spilled || layer_elastic;
                 auto alloc_gpu = [&](std::size_t bytes) -> void* {
                     return w->heap.alloc(bytes, model::k_align_bytes);
+                };
+                std::size_t exl3_host_bytes = 0;
+                auto alloc_exl3_host = [&](std::size_t bytes,
+                                           std::string_view tag) -> model::Exl3HostPlane {
+                    std::string pin_err;
+                    auto pin = cuda::try_pin(bytes, os::host_pin_headroom_bytes(), &pin_err);
+                    void* dev = pin ? pin->device_ptr(&pin_err) : nullptr;
+                    SEPPIA_CHECK(
+                        pin.has_value() && dev != nullptr,
+                        "nemochonk::load: failed to pin host RAM for EXL3 experts (" +
+                            std::string(tag) + "): " + (pin_err.empty() ? "unknown error" : pin_err));
+                    void* host = pin->data();
+                    exl3_host_bytes += bytes;
+                    w->moe_pinned.push_back(std::move(*pin));
+                    return model::Exl3HostPlane{host, dev};
                 };
                 model::Exl3ExpertSlabRequest er{
                     .prefix = exp_prefix,
@@ -2063,10 +2079,48 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
                     .num_experts = m.experts,
                     .inter = arch.moe_inter_size,
                     .hidden = arch.moe_latent_dim,
-                    .on_host = false,
+                    .on_host = use_gpu_lru,
+                    .alloc_host =
+                        use_gpu_lru
+                            ? std::function<model::Exl3HostPlane(std::size_t, std::string_view)>(
+                                  alloc_exl3_host)
+                            : nullptr,
                 };
                 exp = model::exl3_load_expert_slab(bundle, ctx.uploader, alloc_gpu, stream, er);
                 exp.gate_up = kernels::GateUpLayout::nongated;
+                if (use_gpu_lru) {
+                    if ((exp.exl3_flags & weights::k_exl3_flag_shared_w13_suh) != 0u) {
+                        const std::size_t suh_bytes =
+                            static_cast<std::size_t>(arch.moe_latent_dim) * sizeof(uint16_t);
+                        void* gpu_suh = alloc_gpu(suh_bytes);
+                        CUDA_CHECK(cudaMemcpyAsync(gpu_suh, exp.w13_scale, suh_bytes,
+                                                   cudaMemcpyDefault, stream));
+                        exp.w13_scale = gpu_suh;
+                    }
+                    w->moe_host_layers++;
+                    w->moe_host_bytes += exl3_host_bytes;
+                    const int layer_slots =
+                        layer_elastic ? m.experts : spill_plan.layer_vram_slots[moe_idx];
+                    const int fetch_scratch_slots =
+                        layer_elastic ? 0 : spill_plan.layer_fetch_scratch_slots[moe_idx];
+                    const int max_lru = fetch_scratch_slots > 0
+                                            ? std::max(0, m.experts - 1 - fetch_scratch_slots)
+                                            : m.experts;
+                    const int clamped_slots = std::clamp(layer_slots, 0, max_lru);
+                    const int decode_m = cfg.enable_spec ? 8 : 1;
+                    const int min_live_floor =
+                        std::min(std::max(1, m.experts - 1),
+                                 std::max(1, decode_m * std::max(1, m.top_k)));
+                    const int layer_floor_slots = std::min(
+                        clamped_slots,
+                        fetch_scratch_slots > 0 ? 0
+                                                : std::max(spill_plan.floor_slots, min_live_floor));
+                    const auto backed = w->moe_cache.add_layer(
+                        lw.block_idx, m.experts, clamped_slots, fetch_scratch_slots,
+                        layer_floor_slots, cfg.kv_grow, exp, lw.moe.cache, w->moe_pinned, w->heap,
+                        stream);
+                    SEPPIA_CHECK(backed > 0, "nemochonk::load: missing EXL3 expert cache source");
+                }
             } else {
                 const std::size_t w1_exp_bytes =
                     static_cast<std::size_t>(arch.moe_inter_size) *

@@ -13,7 +13,7 @@ namespace seppia::kernels::moe::cache {
 inline constexpr int k_ctl_words = 4;
 inline constexpr int k_max_experts = 1024;
 inline constexpr int k_max_planes = 6;
-inline constexpr int k_max_stage_planes = 3;
+inline constexpr int k_max_stage_planes = 4;
 
 struct Plane {
     const std::byte* src = nullptr;

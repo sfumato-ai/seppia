@@ -53,12 +53,22 @@ std::size_t MoeCacheBank::add_layer(int id, int experts, int slots, int fetch, i
     namespace cache = kernels::moe::cache;
     const auto metadata = cache::bytes(experts, slots, fetch);
     const auto count = checked::add(slots, fetch);
-    std::array<const void*, cache::k_max_planes> pointers{
-        ex.w13, ex.w13_scale, ex.w13_factor, ex.w2, ex.w2_scale, ex.w2_factor};
+    const bool is_exl3 = (ex.w13_format == weights::ExpertFormat::exl3 ||
+                          ex.w2_format == weights::ExpertFormat::exl3);
+    const bool exl3_shared_w13_suh =
+        is_exl3 && ((ex.exl3_flags & weights::k_exl3_flag_shared_w13_suh) != 0u);
+    std::array<const void*, cache::k_max_planes> pointers =
+        is_exl3 ? std::array<const void*, cache::k_max_planes>{ex.w13,
+                                                               exl3_shared_w13_suh ? nullptr
+                                                                                   : ex.w13_scale,
+                                                               ex.w13_svh, ex.w2, ex.w2_scale,
+                                                               ex.w2_svh}
+                : std::array<const void*, cache::k_max_planes>{ex.w13, ex.w13_scale, ex.w13_factor,
+                                                               ex.w2, ex.w2_scale, ex.w2_factor};
     std::array<std::size_t, cache::k_max_planes> stride{};
     for (std::size_t i = 0; i < pointers.size(); ++i) {
         if (!pointers[i]) continue;
-        if (i == 2 || i == 5) {
+        if (!is_exl3 && (i == 2 || i == 5)) {
             stride[i] = sizeof(float);
             continue;
         }
@@ -99,11 +109,16 @@ std::size_t MoeCacheBank::add_layer(int id, int experts, int slots, int fetch, i
         pointers[i] = dst;
     }
     ex.w13 = pointers[0];
-    ex.w13_scale = pointers[1];
-    ex.w13_factor = static_cast<const float*>(pointers[2]);
+    if (!exl3_shared_w13_suh) ex.w13_scale = pointers[1];
     ex.w2 = pointers[3];
     ex.w2_scale = pointers[4];
-    ex.w2_factor = static_cast<const float*>(pointers[5]);
+    if (is_exl3) {
+        ex.w13_svh = pointers[2];
+        ex.w2_svh = pointers[5];
+    } else {
+        ex.w13_factor = static_cast<const float*>(pointers[2]);
+        ex.w2_factor = static_cast<const float*>(pointers[5]);
+    }
     cache::seed(table, stream);
     layers.push_back({id, live, slots, 1});
     tables.push_back(&table);
