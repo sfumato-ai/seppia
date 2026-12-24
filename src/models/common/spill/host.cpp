@@ -1008,13 +1008,14 @@ bool resolve_host_expert_planes(std::span<const HostSpanMapping> mappings,
         const std::size_t avail = found->bytes - off;
         const void* host_va = static_cast<const std::byte*>(found->host_ptr) + off;
         set_expert_plane_ptr(host_expert_out, p, host_va);
+        const std::size_t req = required_expert_plane_bytes(dev_expert, shape, p);
+        if (req == 0) return false;
         if (p == 1u && is_shared_exl3_w13_suh(dev_expert)) {
-            const std::size_t req = required_expert_plane_bytes(dev_expert, shape, 1u);
-            if (req == 0 || avail < req) return false;
+            if (avail < req) return false;
             plane_strides_out[1u] = 0;
         } else {
-            if (avail == 0 || (avail % experts_u) != 0) return false;
-            plane_strides_out[p] = avail / experts_u;
+            if (avail / experts_u < req) return false;
+            plane_strides_out[p] = req;
         }
     }
 
@@ -1660,10 +1661,7 @@ struct alignas(64) ExpertPool::Impl {
     void apply_up_act_row(kernels::UpActMode act_mode, const float* gate, const float* up,
                           int count, float* dst, bool is_exl3) const noexcept {
         const EpochJob& job = job_line.job;
-        const bool is_exl3_softcap =
-            is_exl3 && (act_mode == kernels::UpActMode::gated_interleaved_softcap ||
-                        act_mode == kernels::UpActMode::gated_split_softcap);
-        if (job.use_avx2_act && !is_exl3_softcap && !is_exl3) {
+        if (job.use_avx2_act && !is_exl3) {
             detail::eval_up_act_row_avx2(act_mode, gate, up, count, job.shape.swiglu_limit,
                                          job.shape.act_clamp, dst);
         } else {

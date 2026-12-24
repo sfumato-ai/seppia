@@ -24,72 +24,6 @@ inline void fwht128_inplace(float* v) noexcept {
     }
 }
 
-template <int NR, int NT>
-inline void store_tile(const QuantMatvecArgs& args, int r0, int t0,
-                       const float (&acc)[NR][NT]) noexcept {
-    const float factor = args.factor;
-    const int lr = r0 - args.row_begin;
-    for (int dt = 0; dt < NT; ++dt) {
-        float* dst = args.y_out + static_cast<std::size_t>(t0 + dt) * args.y_stride + lr;
-        for (int dr = 0; dr < NR; ++dr) dst[dr] = acc[dr][dt] * factor;
-    }
-}
-
-template <class BlockDot>
-struct BlockQ8_0Kernel {
-    std::size_t block_bytes = 0;
-    int qk = 32;
-    BlockDot dot_fn{};
-
-    template <int NR, int NT>
-    void operator()(int r0, int t0, const QuantMatvecArgs& args) const noexcept {
-        const int nblocks = args.cols / qk;
-        const std::size_t row_bytes = static_cast<std::size_t>(nblocks) * block_bytes;
-        const int x_blocks_per_row = args.act.row_stride_elems;
-        const int q8_per_blk = qk / 32;
-        float acc[NR][NT]{};
-        for (int dr = 0; dr < NR; ++dr) {
-            const uint8_t* w_row = args.w_data + static_cast<std::size_t>(r0 + dr) * row_bytes;
-            for (int b = 0; b < nblocks; ++b) {
-                const uint8_t* blk = w_row + static_cast<std::size_t>(b) * block_bytes;
-                for (int dt = 0; dt < NT; ++dt) {
-                    const BlockQ8_0* xb =
-                        args.act.q8_0 +
-                        static_cast<std::size_t>(t0 + dt) * x_blocks_per_row + b * q8_per_blk;
-                    acc[dr][dt] += dot_fn(blk, xb);
-                }
-            }
-        }
-        store_tile<NR, NT>(args, r0, t0, acc);
-    }
-};
-
-template <class BlockDot>
-struct BlockQ8_KKernel {
-    std::size_t block_bytes = 0;
-    BlockDot dot_fn{};
-
-    template <int NR, int NT>
-    void operator()(int r0, int t0, const QuantMatvecArgs& args) const noexcept {
-        const int nblocks = args.cols / 256;
-        const std::size_t row_bytes = static_cast<std::size_t>(nblocks) * block_bytes;
-        const int x_blocks_per_row = args.act.row_stride_elems;
-        float acc[NR][NT]{};
-        for (int dr = 0; dr < NR; ++dr) {
-            const uint8_t* w_row = args.w_data + static_cast<std::size_t>(r0 + dr) * row_bytes;
-            for (int b = 0; b < nblocks; ++b) {
-                const uint8_t* blk = w_row + static_cast<std::size_t>(b) * block_bytes;
-                for (int dt = 0; dt < NT; ++dt) {
-                    const BlockQ8_K& xb =
-                        args.act.q8_k[static_cast<std::size_t>(t0 + dt) * x_blocks_per_row + b];
-                    acc[dr][dt] += dot_fn(blk, xb);
-                }
-            }
-        }
-        store_tile<NR, NT>(args, r0, t0, acc);
-    }
-};
-
 inline float dot_q4_0_blk(const uint8_t* blk, const BlockQ8_0* xb) noexcept {
     const float d = f16_to_f32(load_u16(blk));
     const uint8_t* qs = blk + 2;
@@ -852,26 +786,26 @@ void fwht128_row_scalar(const float* src, const uint16_t* suh, int cols, float* 
 void matvec_scalar(const QuantMatvecArgs& args) noexcept {
     using F = weights::ExpertFormat;
     switch (args.format) {
-        case F::q4_0:          run_matvec_rows<8>(args, BlockQ8_0Kernel{18, 32, dot_q4_0_blk}); return;
-        case F::q4_1:          run_matvec_rows<8>(args, BlockQ8_0Kernel{20, 32, dot_q4_1_blk}); return;
-        case F::q5_0:          run_matvec_rows<8>(args, BlockQ8_0Kernel{22, 32, dot_q5_0_blk}); return;
-        case F::q5_1:          run_matvec_rows<8>(args, BlockQ8_0Kernel{24, 32, dot_q5_1_blk}); return;
-        case F::q8_0:          run_matvec_rows<8>(args, BlockQ8_0Kernel{34, 32, dot_q8_0_blk}); return;
-        case F::iq4_nl:        run_matvec_rows<8>(args, BlockQ8_0Kernel{18, 32, dot_iq4_nl_blk}); return;
-        case F::q2_0:          run_matvec_rows<8>(args, BlockQ8_0Kernel{18, 64, dot_q2_0_blk}); return;
-        case F::q2_k:          run_matvec_rows<8>(args, BlockQ8_KKernel{84, dot_q2_k_blk}); return;
-        case F::q3_k:          run_matvec_rows<8>(args, BlockQ8_KKernel{110, dot_q3_k_blk}); return;
-        case F::q4_k:          run_matvec_rows<8>(args, BlockQ8_KKernel{144, dot_q4_k_blk}); return;
-        case F::q5_k:          run_matvec_rows<8>(args, BlockQ8_KKernel{176, dot_q5_k_blk}); return;
-        case F::q6_k:          run_matvec_rows<8>(args, BlockQ8_KKernel{210, dot_q6_k_blk}); return;
-        case F::iq4_xs:        run_matvec_rows<8>(args, BlockQ8_KKernel{136, dot_iq4_xs_blk}); return;
-        case F::iq3_s:         run_matvec_rows<8>(args, BlockQ8_KKernel{110, dot_iq3_s_blk}); return;
-        case F::iq3_xxs:       run_matvec_rows<8>(args, BlockQ8_KKernel{98, dot_iq3_xxs_blk}); return;
-        case F::iq2_s:         run_matvec_rows<8>(args, BlockQ8_KKernel{82, dot_iq2_s_blk}); return;
-        case F::iq2_xs:        run_matvec_rows<8>(args, BlockQ8_KKernel{74, dot_iq2_xs_blk}); return;
-        case F::iq2_xxs:       run_matvec_rows<8>(args, BlockQ8_KKernel{66, dot_iq2_xxs_blk}); return;
-        case F::iq1_s:         run_matvec_rows<8>(args, BlockQ8_KKernel{50, dot_iq1_s_blk}); return;
-        case F::iq1_m:         run_matvec_rows<8>(args, BlockQ8_KKernel{56, dot_iq1_m_blk}); return;
+        case F::q4_0:          run_matvec_rows<8>(args, BlockQ8_0Driver{18, 32, dot_q4_0_blk}); return;
+        case F::q4_1:          run_matvec_rows<8>(args, BlockQ8_0Driver{20, 32, dot_q4_1_blk}); return;
+        case F::q5_0:          run_matvec_rows<8>(args, BlockQ8_0Driver{22, 32, dot_q5_0_blk}); return;
+        case F::q5_1:          run_matvec_rows<8>(args, BlockQ8_0Driver{24, 32, dot_q5_1_blk}); return;
+        case F::q8_0:          run_matvec_rows<8>(args, BlockQ8_0Driver{34, 32, dot_q8_0_blk}); return;
+        case F::iq4_nl:        run_matvec_rows<8>(args, BlockQ8_0Driver{18, 32, dot_iq4_nl_blk}); return;
+        case F::q2_0:          run_matvec_rows<8>(args, BlockQ8_0Driver{18, 64, dot_q2_0_blk}); return;
+        case F::q2_k:          run_matvec_rows<8>(args, BlockQ8_KDriver{84, dot_q2_k_blk}); return;
+        case F::q3_k:          run_matvec_rows<8>(args, BlockQ8_KDriver{110, dot_q3_k_blk}); return;
+        case F::q4_k:          run_matvec_rows<8>(args, BlockQ8_KDriver{144, dot_q4_k_blk}); return;
+        case F::q5_k:          run_matvec_rows<8>(args, BlockQ8_KDriver{176, dot_q5_k_blk}); return;
+        case F::q6_k:          run_matvec_rows<8>(args, BlockQ8_KDriver{210, dot_q6_k_blk}); return;
+        case F::iq4_xs:        run_matvec_rows<8>(args, BlockQ8_KDriver{136, dot_iq4_xs_blk}); return;
+        case F::iq3_s:         run_matvec_rows<8>(args, BlockQ8_KDriver{110, dot_iq3_s_blk}); return;
+        case F::iq3_xxs:       run_matvec_rows<8>(args, BlockQ8_KDriver{98, dot_iq3_xxs_blk}); return;
+        case F::iq2_s:         run_matvec_rows<8>(args, BlockQ8_KDriver{82, dot_iq2_s_blk}); return;
+        case F::iq2_xs:        run_matvec_rows<8>(args, BlockQ8_KDriver{74, dot_iq2_xs_blk}); return;
+        case F::iq2_xxs:       run_matvec_rows<8>(args, BlockQ8_KDriver{66, dot_iq2_xxs_blk}); return;
+        case F::iq1_s:         run_matvec_rows<8>(args, BlockQ8_KDriver{50, dot_iq1_s_blk}); return;
+        case F::iq1_m:         run_matvec_rows<8>(args, BlockQ8_KDriver{56, dot_iq1_m_blk}); return;
         case F::int8:          run_matvec_rows<8>(args, Int8ScalarKernel{}); return;
         case F::bf16:          run_matvec_rows<8>(args, Bf16ScalarKernel{}); return;
         case F::fp8:           run_matvec_rows<8>(args, Fp8ScalarKernel{}); return;

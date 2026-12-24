@@ -123,7 +123,7 @@ struct Bf16Avx2Kernel {
                 }
             }
         }
-        avx2_int::store_tile<NR, NT>(args, r0, t0, acc);
+        store_tile<NR, NT>(args, r0, t0, acc);
     }
 };
 
@@ -177,7 +177,7 @@ struct Fp8Avx2Kernel {
             const float sc = scales != nullptr ? scales[r0 + dr] : 1.0f;
             for (int dt = 0; dt < NT; ++dt) acc[dr][dt] *= sc;
         }
-        avx2_int::store_tile<NR, NT>(args, r0, t0, acc);
+        store_tile<NR, NT>(args, r0, t0, acc);
     }
 };
 
@@ -238,7 +238,7 @@ struct Fp8BlockAvx2Kernel {
         for (int dr = 0; dr < NR; ++dr) {
             for (int dt = 0; dt < NT; ++dt) acc[dr][dt] = hsum_ps(vacc[dr][dt]);
         }
-        avx2_int::store_tile<NR, NT>(args, r0, t0, acc);
+        store_tile<NR, NT>(args, r0, t0, acc);
     }
 };
 
@@ -296,7 +296,7 @@ struct Mxfp8Avx2Kernel {
         for (int dr = 0; dr < NR; ++dr) {
             for (int dt = 0; dt < NT; ++dt) acc[dr][dt] = hsum_ps(vacc[dr][dt]);
         }
-        avx2_int::store_tile<NR, NT>(args, r0, t0, acc);
+        store_tile<NR, NT>(args, r0, t0, acc);
     }
 };
 
@@ -353,7 +353,7 @@ struct Nvfp4Avx2Kernel {
         for (int dr = 0; dr < NR; ++dr) {
             for (int dt = 0; dt < NT; ++dt) acc[dr][dt] = hsum_ps(vacc[dr][dt]);
         }
-        avx2_int::store_tile<NR, NT>(args, r0, t0, acc);
+        store_tile<NR, NT>(args, r0, t0, acc);
     }
 };
 
@@ -415,12 +415,6 @@ void matvec_exl3_avx2_k(const QuantMatvecArgs& args) noexcept {
             }
         }
     }
-}
-
-inline int32_t hsum_epi8_16(__m128i v) noexcept {
-    const __m128i s16 = _mm_add_epi16(_mm_cvtepi8_epi16(v), _mm_cvtepi8_epi16(_mm_srli_si128(v, 8)));
-    const __m128i s32 = _mm_madd_epi16(s16, _mm_set1_epi16(1));
-    return avx2_int::hsum_epi32_128(s32);
 }
 
 inline bool has_nonfinite_8(__m256 v) noexcept {
@@ -487,7 +481,7 @@ void quantize_row_q8_0_avx2(const float* src, int cols, BlockQ8_0* dst) noexcept
         _mm_storeu_si128(reinterpret_cast<__m128i*>(out.qs), q0);
         _mm_storeu_si128(reinterpret_cast<__m128i*>(out.qs + 16), q1);
         out.d = d;
-        out.bsum = static_cast<int16_t>(hsum_epi8_16(q0) + hsum_epi8_16(q1));
+        out.bsum = static_cast<int16_t>(avx2_int::hsum_epi8_16(q0) + avx2_int::hsum_epi8_16(q1));
         out.pad = 0;
     }
     const int rem = cols - full_blocks * 32;
@@ -528,7 +522,7 @@ void quantize_row_q8_k_avx2(const float* src, int cols, BlockQ8_K* dst) noexcept
             const __m256 v1 = _mm256_loadu_ps(x + g * 16 + 8);
             const __m128i q = quantize_16_avx2(v0, v1, vinv);
             _mm_storeu_si128(reinterpret_cast<__m128i*>(out.qs + g * 16), q);
-            out.bsums[g] = static_cast<int16_t>(hsum_epi8_16(q));
+            out.bsums[g] = static_cast<int16_t>(avx2_int::hsum_epi8_16(q));
         }
         out.d = d;
     }
@@ -556,7 +550,7 @@ void fwht128_row_avx2(const float* src, const uint16_t* suh, int cols, float* ds
 }
 
 void matvec_avx2(const QuantMatvecArgs& args) noexcept {
-    if (avx2_int::dispatch_int_matvec<false>(args)) return;
+    if (avx2_int::dispatch_int_matvec<avx2_int::IntDotIsa::avx2>(args)) return;
     using F = weights::ExpertFormat;
     switch (args.format) {
         case F::bf16:          run_matvec_rows<4>(args, Bf16Avx2Kernel{}); return;

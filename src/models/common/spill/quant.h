@@ -13,6 +13,10 @@
 #include <cstring>
 #include <type_traits>
 
+#if defined(_MSC_VER) && !defined(__clang__) && (defined(_M_X64) || defined(_M_IX86))
+#include <xmmintrin.h>
+#endif
+
 namespace seppia::models::detail::quant {
 
 enum class CpuActKind : uint8_t {
@@ -124,6 +128,96 @@ constexpr std::array<float, 256> make_e4m3_f32_lut() noexcept {
 inline constexpr std::array<float, 256> k_e4m3_f32_lut = make_e4m3_f32_lut();
 inline constexpr float k_exl3_had_scale = 0.08838834764831845f;
 inline constexpr std::size_t k_prefetch_bytes = 256;
+
+inline void prefetch_t0(const void* ptr) noexcept {
+#if defined(__GNUC__) || defined(__clang__)
+    __builtin_prefetch(ptr, 0, 3);
+#elif defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
+    _mm_prefetch(static_cast<const char*>(ptr), _MM_HINT_T0);
+#else
+    (void)ptr;
+#endif
+}
+
+template <int NR, int NT>
+inline void store_tile(const QuantMatvecArgs& args, int r0, int t0,
+                       const float (&acc)[NR][NT]) noexcept {
+    const float factor = args.factor;
+    const int lr = r0 - args.row_begin;
+    for (int dt = 0; dt < NT; ++dt) {
+        float* dst = args.y_out + static_cast<std::size_t>(t0 + dt) * args.y_stride + lr;
+        for (int dr = 0; dr < NR; ++dr) dst[dr] = acc[dr][dt] * factor;
+    }
+}
+
+template <class BlockDot>
+struct BlockQ8_0Driver {
+    std::size_t block_bytes = 0;
+    int qk = 32;
+    BlockDot dot_fn{};
+
+    template <int NR, int NT>
+    void operator()(int r0, int t0, const QuantMatvecArgs& args) const noexcept {
+        const int nblocks = args.cols / qk;
+        const std::size_t row_bytes = static_cast<std::size_t>(nblocks) * block_bytes;
+        const int x_stride = args.act.row_stride_elems;
+        const int q8_per_blk = qk / 32;
+        const uint8_t* wp[NR];
+        for (int dr = 0; dr < NR; ++dr) {
+            wp[dr] = args.w_data + static_cast<std::size_t>(r0 + dr) * row_bytes;
+        }
+        float acc[NR][NT]{};
+        for (int b = 0; b < nblocks; ++b) {
+            const std::size_t boff = static_cast<std::size_t>(b) * block_bytes;
+            for (int dr = 0; dr < NR; ++dr) {
+                prefetch_t0(wp[dr] + boff + k_prefetch_bytes);
+            }
+            for (int dr = 0; dr < NR; ++dr) {
+                const uint8_t* blk = wp[dr] + boff;
+                for (int dt = 0; dt < NT; ++dt) {
+                    const BlockQ8_0* xb =
+                        args.act.q8_0 + static_cast<std::size_t>(t0 + dt) * x_stride +
+                        b * q8_per_blk;
+                    acc[dr][dt] += dot_fn(blk, xb);
+                }
+            }
+        }
+        store_tile<NR, NT>(args, r0, t0, acc);
+    }
+};
+
+template <class BlockDot>
+struct BlockQ8_KDriver {
+    std::size_t block_bytes = 0;
+    BlockDot dot_fn{};
+
+    template <int NR, int NT>
+    void operator()(int r0, int t0, const QuantMatvecArgs& args) const noexcept {
+        const int nblocks = args.cols / 256;
+        const std::size_t row_bytes = static_cast<std::size_t>(nblocks) * block_bytes;
+        const int x_stride = args.act.row_stride_elems;
+        const uint8_t* wp[NR];
+        for (int dr = 0; dr < NR; ++dr) {
+            wp[dr] = args.w_data + static_cast<std::size_t>(r0 + dr) * row_bytes;
+        }
+        float acc[NR][NT]{};
+        for (int b = 0; b < nblocks; ++b) {
+            const std::size_t boff = static_cast<std::size_t>(b) * block_bytes;
+            for (int dr = 0; dr < NR; ++dr) {
+                prefetch_t0(wp[dr] + boff + k_prefetch_bytes);
+            }
+            for (int dr = 0; dr < NR; ++dr) {
+                const uint8_t* blk = wp[dr] + boff;
+                for (int dt = 0; dt < NT; ++dt) {
+                    const BlockQ8_K& xb =
+                        args.act.q8_k[static_cast<std::size_t>(t0 + dt) * x_stride + b];
+                    acc[dr][dt] += dot_fn(blk, xb);
+                }
+            }
+        }
+        store_tile<NR, NT>(args, r0, t0, acc);
+    }
+};
 
 inline uint16_t load_u16(const uint8_t* p) noexcept {
     uint16_t v = 0;

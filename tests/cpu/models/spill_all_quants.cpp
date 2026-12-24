@@ -2286,6 +2286,100 @@ void test_isa_selection_sigill_guard_and_host_va_resolution() {
     SEPPIA_TEST_EQ(strides[1], std::size_t{0});
     SEPPIA_TEST_EQ(resolved.w13_svh, ex_w13_svh.data());
     SEPPIA_TEST_EQ(resolved.w2_svh, ex_w2_svh.data());
+
+    const auto align_up_256 = [](std::size_t v) noexcept -> std::size_t {
+        return (v + 255u) & ~std::size_t{255u};
+    };
+    const std::array<std::size_t, 6> nv_req{
+        256u * 128u,
+        256u * 16u,
+        sizeof(float),
+        256u * 64u,
+        256u * 8u,
+        sizeof(float),
+    };
+    std::array<std::size_t, 6> nv_off{};
+    std::size_t slab_cursor = 0;
+    for (std::size_t p = 0; p < 6u; ++p) {
+        nv_off[p] = slab_cursor;
+        slab_cursor = align_up_256(slab_cursor + static_cast<std::size_t>(shape.experts) * nv_req[p]);
+    }
+    for (std::size_t trail_pad : {std::size_t{256u}, std::size_t{73u}}) {
+        std::vector<uint8_t> shared_slab(slab_cursor + trail_pad, 0u);
+        const auto slab_dev_base = reinterpret_cast<std::uintptr_t>(fake_dev(20));
+        const std::array<HostSpanMapping, 1> single_slab_map{{
+            {fake_dev(20), shared_slab.data(), shared_slab.size()},
+        }};
+        kernels::Expert slab_nv{};
+        slab_nv.w13_format = Fmt::nvfp4;
+        slab_nv.w2_format = Fmt::nvfp4;
+        slab_nv.gate_up = weights::GateUpLayout::split;
+        for (std::size_t p = 0; p < 6u; ++p) {
+            set_expert_plane_ptr(slab_nv, p, reinterpret_cast<const void*>(slab_dev_base + nv_off[p]));
+        }
+        SEPPIA_TEST_CHECK(
+            resolve_host_expert_planes(single_slab_map, slab_nv, shape, resolved, strides));
+        for (std::size_t p = 0; p < 6u; ++p) {
+            SEPPIA_TEST_EQ(expert_plane_ptr(resolved, p),
+                           static_cast<const void*>(shared_slab.data() + nv_off[p]));
+            SEPPIA_TEST_EQ(strides[p], nv_req[p]);
+        }
+    }
+    {
+        const std::size_t truncated_bytes =
+            nv_off[5] + static_cast<std::size_t>(shape.experts) * nv_req[5] - 1u;
+        std::vector<uint8_t> trunc_slab(truncated_bytes, 0u);
+        const auto slab_dev_base = reinterpret_cast<std::uintptr_t>(fake_dev(21));
+        const std::array<HostSpanMapping, 1> trunc_map{{
+            {fake_dev(21), trunc_slab.data(), trunc_slab.size()},
+        }};
+        kernels::Expert slab_nv{};
+        slab_nv.w13_format = Fmt::nvfp4;
+        slab_nv.w2_format = Fmt::nvfp4;
+        slab_nv.gate_up = weights::GateUpLayout::split;
+        for (std::size_t p = 0; p < 6u; ++p) {
+            set_expert_plane_ptr(slab_nv, p, reinterpret_cast<const void*>(slab_dev_base + nv_off[p]));
+        }
+        SEPPIA_TEST_CHECK(
+            !resolve_host_expert_planes(trunc_map, slab_nv, shape, resolved, strides));
+    }
+    {
+        const std::array<std::size_t, 6> ex_planes{0u, 1u, 6u, 3u, 4u, 7u};
+        const std::array<std::size_t, 6> ex_req{
+            256u * 256u * 4u / 8u,
+            256u * sizeof(uint16_t),
+            256u * sizeof(uint16_t),
+            256u * 128u * 3u / 8u,
+            128u * sizeof(uint16_t),
+            256u * sizeof(uint16_t),
+        };
+        std::array<std::size_t, 6> ex_off{};
+        std::size_t ex_cursor = 0;
+        for (std::size_t i = 0; i < 6u; ++i) {
+            ex_off[i] = ex_cursor;
+            const std::size_t mul =
+                (ex_planes[i] == 1u) ? std::size_t{1u} : static_cast<std::size_t>(shape.experts);
+            ex_cursor = align_up_256(ex_cursor + mul * ex_req[i]);
+        }
+        std::vector<uint8_t> ex_slab(ex_cursor + 73u, 0u);
+        const auto ex_dev_base = reinterpret_cast<std::uintptr_t>(fake_dev(22));
+        const std::array<HostSpanMapping, 1> ex_slab_map{{
+            {fake_dev(22), ex_slab.data(), ex_slab.size()},
+        }};
+        kernels::Expert slab_ex = dev_ex;
+        for (std::size_t i = 0; i < 6u; ++i) {
+            set_expert_plane_ptr(slab_ex, ex_planes[i],
+                                 reinterpret_cast<const void*>(ex_dev_base + ex_off[i]));
+        }
+        SEPPIA_TEST_CHECK(
+            resolve_host_expert_planes(ex_slab_map, slab_ex, shape, resolved, strides));
+        for (std::size_t i = 0; i < 6u; ++i) {
+            const std::size_t p = ex_planes[i];
+            SEPPIA_TEST_EQ(expert_plane_ptr(resolved, p),
+                           static_cast<const void*>(ex_slab.data() + ex_off[i]));
+            SEPPIA_TEST_EQ(strides[p], (p == 1u) ? std::size_t{0u} : ex_req[i]);
+        }
+    }
 }
 
 void test_exact_w2_warm_and_unhappy_mid_epoch_abort() {

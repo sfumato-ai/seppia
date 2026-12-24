@@ -5,7 +5,7 @@
 namespace seppia::models::detail::quant {
 
 void matvec_vnni(const QuantMatvecArgs& args) noexcept {
-    (void)avx2_int::dispatch_int_matvec<true>(args);
+    (void)avx2_int::dispatch_int_matvec<avx2_int::IntDotIsa::avx_vnni>(args);
 }
 
 }  // namespace seppia::models::detail::quant
