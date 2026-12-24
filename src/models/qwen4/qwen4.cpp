@@ -826,7 +826,8 @@ namespace {
 
 model::ElasticVmmResult run_qwen4_elastic_kv(State& state, Weights& weights,
                                              const ModelConfig& model, const RuntimeConfig& cfg,
-                                             Stream stream, int target_tokens, bool is_grow) {
+                                             Stream stream, int target_tokens, bool is_grow,
+                                             std::function<void()> before_remap) {
     const int pt = kernels::attn::k_kv_page_tokens;
     const bool is_initial = is_grow && state.mapped_ctx == 0;
     const KvLayerBytes page_b = single_layer_kv_bytes(state.kv_fmt, pt, model);
@@ -859,6 +860,7 @@ model::ElasticVmmResult run_qwen4_elastic_kv(State& state, Weights& weights,
         .current_mapped_pages = math::ceil_div(state.mapped_ctx, pt),
         .is_initial_map = is_initial,
         .log_prefix = "qwen4",
+        .before_remap = std::move(before_remap),
     };
     const int target_pages = math::ceil_div(target_tokens, pt);
     return is_grow ? model::ElasticVmmController::grow(ctx, target_pages)
@@ -883,7 +885,8 @@ void Qwen4Runtime::set_kv_mapped_tokens(int target_tokens) {
 
 void Qwen4Runtime::grow_kv_mapped(int target_tokens) {
     const model::ElasticVmmResult res =
-        run_qwen4_elastic_kv(*state_, *weights_, model_, cfg_, stream_.get(), target_tokens, true);
+        run_qwen4_elastic_kv(*state_, *weights_, model_, cfg_, stream_.get(), target_tokens, true,
+                             [this] { clear_all_graphs(); });
     if (res.graphs_invalidated) clear_all_graphs();
     state_->mapped_kv_pages = res.mapped_pages;
     state_->mapped_ctx = res.mapped_pages * kernels::attn::k_kv_page_tokens;
@@ -891,7 +894,8 @@ void Qwen4Runtime::grow_kv_mapped(int target_tokens) {
 
 void Qwen4Runtime::shrink_kv_mapped(int target_tokens) {
     const model::ElasticVmmResult res =
-        run_qwen4_elastic_kv(*state_, *weights_, model_, cfg_, stream_.get(), target_tokens, false);
+        run_qwen4_elastic_kv(*state_, *weights_, model_, cfg_, stream_.get(), target_tokens, false,
+                             [this] { clear_all_graphs(); });
     if (res.graphs_invalidated) clear_all_graphs();
     state_->mapped_kv_pages = res.mapped_pages;
     state_->mapped_ctx = res.mapped_pages * kernels::attn::k_kv_page_tokens;

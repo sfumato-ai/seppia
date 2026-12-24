@@ -64,7 +64,7 @@ bool KvPool::needs_eviction_park(int extra_pages, bool allow_active_pinned) cons
         for (int32_t c = 0; c < cfg_.checkpoint_slots; ++c) {
             const SealCheckpoint& ckpt = seal_checkpoints_[static_cast<std::size_t>(c)];
             if (!ckpt.is_alive) continue;
-            if (is_checkpoint_pinned_by_active_slot_locked(c)) {
+            if (is_seal_checkpoint_in_use_locked(c)) {
                 has_pinned_ckpt = true;
             } else {
                 has_unpinned_ckpt = true;
@@ -100,7 +100,7 @@ int KvPool::evict_cached_above(int page_limit) {
     if (kv::is_sealed(cfg_.kv_format)) {
         for (int32_t c = 0; c < cfg_.checkpoint_slots; ++c) {
             const SealCheckpoint& ckpt = seal_checkpoints_[static_cast<std::size_t>(c)];
-            if (!ckpt.is_alive) continue;
+            if (!ckpt.is_alive || is_seal_checkpoint_in_use_locked(c)) continue;
             bool has_high = false;
             for (int32_t pid : ckpt.tail_pages) {
                 if (pid >= page_limit) {

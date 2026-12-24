@@ -72,6 +72,19 @@ ElasticStepPlan plan_elastic_step(const ElasticStepInput& in,
                                   std::span<const KvPlaneSpec> kv_planes,
                                   std::span<const MoePlaneSpec> moe_planes);
 
+template <typename BeforeRemapFn, typename MutateVmmFn>
+bool execute_elastic_remap(const ElasticStepPlan& plan, BeforeRemapFn&& before_remap,
+                           MutateVmmFn&& mutate_vmm) {
+    if (plan.is_noop || !plan.fit) return false;
+    if constexpr (std::is_constructible_v<bool, const BeforeRemapFn&>) {
+        if (before_remap) before_remap();
+    } else {
+        before_remap();
+    }
+    mutate_vmm();
+    return true;
+}
+
 struct MoeCacheBankSnapshot {
     bool has_planes = false;
     bool is_degraded = false;

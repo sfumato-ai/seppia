@@ -85,7 +85,7 @@ class Trace:
             raise ValueError(f"released missing {kind} at event {self.index}")
 
     def reserve(self, size: int) -> int:
-        base = self.expect("reserve", None, size, self.granule, 0, 0)[0]
+        base = self.expect("reserve", None, size, 0, 0, 0)[0]
         if base % self.granule:
             raise ValueError(f"misaligned VA at event {self.index}")
         self.acquire("reservations", base, size)

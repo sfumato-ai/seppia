@@ -34,7 +34,8 @@ struct MoeCacheView {
     std::vector<cuda::Heap*> heaps;
 
     ElasticStepPlan apply(ElasticStepInput input, std::span<const KvPlaneSpec> kv,
-                          std::span<cuda::Heap* const> ordered, cuda::VmmReservoir* reservoir) const;
+                          std::span<cuda::Heap* const> ordered, cuda::VmmReservoir* reservoir,
+                          const std::function<void()>& before_remap = {}) const;
 };
 
 struct MoeCachePlane {
@@ -121,6 +122,7 @@ struct ElasticVmmContext {
     int current_mapped_pages = 0;
     bool is_initial_map = false;
     const char* log_prefix = "vmm";
+    std::function<void()> before_remap{};
 };
 
 struct ElasticVmmResult {

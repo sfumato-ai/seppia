@@ -324,7 +324,7 @@ void Heap::reserve(std::size_t bytes) {
     if (bytes > max_alignable) throw std::bad_alloc();
     const std::size_t aligned = math::align_up(bytes, gran);
     CUdeviceptr ptr = 0;
-    check_driver(cu.mem_address_reserve(&ptr, aligned, gran, 0, 0), "cuMemAddressReserve");
+    check_driver(cu.mem_address_reserve(&ptr, aligned, 0, 0, 0), "cuMemAddressReserve");
     ledger_ = memory_ledger().state();
     granularity_bytes_ = gran;
     reserved_bytes_ = aligned;
@@ -351,7 +351,7 @@ void Heap::ensure_reserved(std::size_t min_bytes) {
     std::size_t target = math::align_up(std::max(desired, floor_bytes), gran);
     CUdeviceptr ptr = 0;
     for (;;) {
-        const CUresult r = cu.mem_address_reserve(&ptr, target, gran, 0, 0);
+        const CUresult r = cu.mem_address_reserve(&ptr, target, 0, 0, 0);
         if (r == CUDA_SUCCESS) {
             ledger_ = memory_ledger().state();
             granularity_bytes_ = gran;

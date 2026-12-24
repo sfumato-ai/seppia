@@ -8605,6 +8605,45 @@ void test_spill_mode_prefill_budget_gating() {
     SEPPIA_TEST_EQ(hybrid_chunks[0], static_cast<int>(prompt.size()));
 }
 
+void test_loop_seal_elastic_vmm_keeps_split_ckpts_of_running_request() {
+    KvPoolConfig cfg{};
+    cfg.branch_mode = models::BranchMode::checkpointed;
+    cfg.kv_format = kv::Format::seal2;
+    cfg.page_tokens = 16;
+    cfg.min_prefix_align_tokens = 16;
+    cfg.reserved_max_pages = 128;
+    cfg.mapped_pages = 64;
+    cfg.max_slots = 2;
+    cfg.checkpoint_slots = 2;
+    cfg.grow_step_pages = 16;
+
+    KvPool pool(cfg);
+    pool.grow_mapped(96);
+
+    std::vector<int32_t> long_prompt(1280);
+    for (std::size_t i = 0; i < long_prompt.size(); ++i) {
+        long_prompt[i] = 300 + static_cast<int32_t>(i);
+    }
+    const KvMatchResult m0 = pool.match_prefix(long_prompt);
+    const int32_t slot0 = pool.admit_slot(1, m0, 80);
+    SEPPIA_TEST_CHECK(slot0 >= 0);
+    (void)pool.seal_pages(slot0, long_prompt);
+
+    std::vector<int32_t> split_prefix(long_prompt.begin(), long_prompt.begin() + 1024);
+    const KvCheckpointResult c0 = pool.attach_checkpoint(slot0, split_prefix, {}, true, false);
+    SEPPIA_TEST_CHECK(c0.checkpoint_slot >= 0);
+
+    const KvPoolStats mid = pool.stats();
+    SEPPIA_TEST_CHECK(!pool.needs_eviction_park(mid.free_pages + 1, false));
+    const int evicted = pool.evict_cached_above(64);
+    SEPPIA_TEST_EQ(evicted, 0);
+    SEPPIA_TEST_EQ(pool.find_checkpoint_slot(split_prefix, {}, 0), c0.checkpoint_slot);
+    pool.verify_invariants();
+
+    pool.release_slot(slot0);
+    pool.verify_invariants();
+}
+
 void test_loan_before_enqueue_race() {
     models::BatchSpec spec{};
     spec.branch_mode = models::BranchMode::checkpointed;
@@ -8742,6 +8781,7 @@ int main() {
         test_r6b_bonus_token_resample_no_reprefill_and_resync_unwind();
         test_loop_cache_prompt_false_invariants_and_boundaries();
         test_loop_cache_prompt_mixed_12thread_tsan();
+        test_loop_seal_elastic_vmm_keeps_split_ckpts_of_running_request();
         test_loan_before_enqueue_race();
     });
 }

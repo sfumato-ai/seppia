@@ -2722,6 +2722,56 @@ void test_summarize_spill_stats_parity() {
     }
 }
 
+void test_before_remap_fires_strictly_before_vmm_mutation() {
+    constexpr std::size_t k_gran = std::size_t{2} << 20;
+    const std::array<std::size_t, 2> init_chunks{k_gran, k_gran};
+    const std::array<model::KvPlaneSpec, 1> kv{model::KvPlaneSpec{
+        .mapped_bytes = 2 * k_gran,
+        .page_stride_bytes = k_gran / 4,
+        .granularity_bytes = k_gran,
+        .chunks = init_chunks,
+        .reserved_bytes = 8 * k_gran,
+    }};
+    const model::ElasticStepInput grow_in{
+        .current_mapped_pages = 8,
+        .init_mapped_pages = 4,
+        .max_pages = 32,
+        .target_pages = 16,
+        .shrink = false,
+        .device = 0,
+        .budget = loan_budget(16 * k_gran),
+    };
+    const auto grow_plan = model::plan_elastic_step(grow_in, kv, {});
+    SEPPIA_TEST_CHECK(!grow_plan.is_noop && grow_plan.fit);
+
+    std::vector<std::string_view> events;
+    const bool ran = model::execute_elastic_remap(
+        grow_plan, [&] { events.push_back("before_remap"); },
+        [&] { events.push_back("vmm_mutate"); });
+    SEPPIA_TEST_CHECK(ran);
+    SEPPIA_TEST_EQ(events.size(), 2u);
+    SEPPIA_TEST_EQ(events[0], std::string_view{"before_remap"});
+    SEPPIA_TEST_EQ(events[1], std::string_view{"vmm_mutate"});
+
+    const model::ElasticStepInput noop_in{
+        .current_mapped_pages = 8,
+        .init_mapped_pages = 4,
+        .max_pages = 32,
+        .target_pages = 8,
+        .shrink = false,
+        .device = 0,
+        .budget = loan_budget(16 * k_gran),
+    };
+    const auto noop_plan = model::plan_elastic_step(noop_in, kv, {});
+    SEPPIA_TEST_CHECK(noop_plan.is_noop);
+    events.clear();
+    const bool ran_noop = model::execute_elastic_remap(
+        noop_plan, [&] { events.push_back("before_remap"); },
+        [&] { events.push_back("vmm_mutate"); });
+    SEPPIA_TEST_CHECK(!ran_noop);
+    SEPPIA_TEST_CHECK(events.empty());
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -2738,6 +2788,7 @@ int main(int argc, char** argv) {
             test_elastic_vmm_host_15k_fuzz();
             test_kv_grow_admits_reserved_ctx_above_initial_floor();
             test_summarize_spill_stats_parity();
+            test_before_remap_fires_strictly_before_vmm_mutation();
         }
         if (argc <= 1 || std::string_view(argv[1]) == "vmm") {
             test_l1_flush_sync_and_moe_restore_invariants();

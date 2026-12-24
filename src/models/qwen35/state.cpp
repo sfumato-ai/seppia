@@ -843,7 +843,8 @@ namespace {
 
 model::ElasticVmmResult run_qwen35_elastic_kv(State& state, Weights& weights,
                                               const ModelConfig& model, const RuntimeConfig& cfg,
-                                              Stream stream, int target_pages, bool is_grow) {
+                                              Stream stream, int target_pages, bool is_grow,
+                                              std::function<void()> before_remap) {
     const KvPlaneBytes page_b =
         layer_kv_bytes(state.kv_fmt, kernels::attn::k_kv_page_tokens, model);
     const std::size_t k_chunk = is_grow ? std::max(page_b.k * 64u, std::size_t{2} << 20) : 0;
@@ -872,6 +873,7 @@ model::ElasticVmmResult run_qwen35_elastic_kv(State& state, Weights& weights,
         .current_mapped_pages = state.mapped_kv_pages,
         .is_initial_map = false,
         .log_prefix = "qwen35",
+        .before_remap = std::move(before_remap),
     };
     return is_grow ? model::ElasticVmmController::grow(ctx, target_pages)
                    : model::ElasticVmmController::shrink(ctx, target_pages);
@@ -882,7 +884,8 @@ model::ElasticVmmResult run_qwen35_elastic_kv(State& state, Weights& weights,
 int Qwen35Runtime::grow_kv_pages(int target_pages) {
     if (!state_->batch_pool_initialized || !state_->kv_vmm) return state_->mapped_kv_pages;
     const model::ElasticVmmResult res =
-        run_qwen35_elastic_kv(*state_, *weights_, model_, cfg_, stream_.get(), target_pages, true);
+        run_qwen35_elastic_kv(*state_, *weights_, model_, cfg_, stream_.get(), target_pages, true,
+                              [this] { clear_all_graphs(); });
     if (res.graphs_invalidated) clear_all_graphs();
     state_->mapped_kv_pages = res.mapped_pages;
     return state_->mapped_kv_pages;
@@ -905,7 +908,8 @@ void Qwen35Runtime::recover() {
 int Qwen35Runtime::shrink_kv_pages(int target_pages) {
     if (!state_->batch_pool_initialized || !state_->kv_vmm) return state_->mapped_kv_pages;
     const model::ElasticVmmResult res =
-        run_qwen35_elastic_kv(*state_, *weights_, model_, cfg_, stream_.get(), target_pages, false);
+        run_qwen35_elastic_kv(*state_, *weights_, model_, cfg_, stream_.get(), target_pages, false,
+                              [this] { clear_all_graphs(); });
     if (res.graphs_invalidated) clear_all_graphs();
     state_->mapped_kv_pages = res.mapped_pages;
     return state_->mapped_kv_pages;

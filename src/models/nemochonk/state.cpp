@@ -651,7 +651,8 @@ namespace {
 
 model::ElasticVmmResult run_nemochonk_elastic_kv(State& st, Weights& weights,
                                                  const ModelConfig& model, const RuntimeConfig& cfg,
-                                                 Stream stream, int target_pages, bool is_grow) {
+                                                 Stream stream, int target_pages, bool is_grow,
+                                                 std::function<void()> before_remap) {
     const int pt = kernels::attn::k_kv_page_tokens;
     const KvLayerBytes page_b = single_layer_kv_bytes(st.kv_fmt, pt, model);
     std::vector<model::KvVmmPlane> planes;
@@ -684,6 +685,7 @@ model::ElasticVmmResult run_nemochonk_elastic_kv(State& st, Weights& weights,
         .current_mapped_pages = st.mapped_kv_pages,
         .is_initial_map = false,
         .log_prefix = "nemochonk",
+        .before_remap = std::move(before_remap),
     };
     return is_grow ? model::ElasticVmmController::grow(ctx, target_pages)
                    : model::ElasticVmmController::shrink(ctx, target_pages);
@@ -694,7 +696,8 @@ model::ElasticVmmResult run_nemochonk_elastic_kv(State& st, Weights& weights,
 int NemochonkRuntime::grow_kv_pages(int target_pages) {
     State& st = *state_;
     const model::ElasticVmmResult res =
-        run_nemochonk_elastic_kv(st, *weights_, model_, cfg_, stream_.get(), target_pages, true);
+        run_nemochonk_elastic_kv(st, *weights_, model_, cfg_, stream_.get(), target_pages, true,
+                                 [this] { invalidate_step_graphs(); });
     if (res.graphs_invalidated) invalidate_step_graphs();
     st.mapped_kv_pages = res.mapped_pages;
     st.mapped_ctx = res.mapped_pages * kernels::attn::k_kv_page_tokens;
@@ -705,7 +708,8 @@ int NemochonkRuntime::shrink_kv_pages(int target_pages) {
     State& st = *state_;
     flush_pending_gdp_if_needed(stream_.get());
     const model::ElasticVmmResult res =
-        run_nemochonk_elastic_kv(st, *weights_, model_, cfg_, stream_.get(), target_pages, false);
+        run_nemochonk_elastic_kv(st, *weights_, model_, cfg_, stream_.get(), target_pages, false,
+                                 [this] { invalidate_step_graphs(); });
     if (res.graphs_invalidated) invalidate_step_graphs();
     st.mapped_kv_pages = res.mapped_pages;
     st.mapped_ctx = res.mapped_pages * kernels::attn::k_kv_page_tokens;

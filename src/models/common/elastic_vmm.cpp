@@ -265,7 +265,8 @@ void MoeCacheBank::commit_slots(std::span<const int> counts, Stream stream) {
 
 ElasticStepPlan MoeCacheView::apply(ElasticStepInput input, std::span<const KvPlaneSpec> kv,
                                     std::span<cuda::Heap* const> ordered,
-                                    cuda::VmmReservoir* reservoir) const {
+                                    cuda::VmmReservoir* reservoir,
+                                    const std::function<void()>& before_remap) const {
     for (const auto* heap : ordered) {
         if (heap && !heap->is_fallback() && heap->device() != input.device) {
             throw std::invalid_argument("VMM plane device mismatch");
@@ -285,7 +286,8 @@ ElasticStepPlan MoeCacheView::apply(ElasticStepInput input, std::span<const KvPl
         auto plan = plan_elastic_step(input, kv, planes);
         if (!plan.is_noop && plan.fit) {
             try {
-                cuda::transfer_vmm(ordered, plan.targets, pool);
+                (void)execute_elastic_remap(plan, before_remap,
+                                            [&] { cuda::transfer_vmm(ordered, plan.targets, pool); });
                 return plan;
             } catch (const admission::Exhausted& e) {
                 if (!ledger.snapshot().healthy) throw std::logic_error("failed VMM backing cleanup");
@@ -334,7 +336,7 @@ ElasticVmmResult resize_kv(const ElasticVmmContext& ctx, int target_pages, bool 
         .shrink = shrink,
         .device = device,
     };
-    const auto plan = cache.apply(input, kv, heaps, ctx.reservoir);
+    const auto plan = cache.apply(input, kv, heaps, ctx.reservoir, ctx.before_remap);
     if (plan.is_noop) return result;
     if (!plan.fit) {
         if (ctx.is_initial_map) {
@@ -342,6 +344,7 @@ ElasticVmmResult resize_kv(const ElasticVmmContext& ctx, int target_pages, bool 
                                        plan.fit.shortfall_bytes, plan.cold_bytes);
         }
         if (shrink) {
+            if (ctx.before_remap) ctx.before_remap();
             for (std::size_t i = 0; i < kv.size(); ++i) {
                 if (!kv[i].is_fallback && heaps[i]) heaps[i]->shrink(plan.targets.at(i).bytes);
             }

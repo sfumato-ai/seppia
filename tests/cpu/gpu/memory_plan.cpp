@@ -3421,6 +3421,35 @@ void test_wave_r2_pin_budget_conservation_uma_and_seal2_probe() {
     }
 }
 
+void test_qwen4_40x256_ple_10_7g_pin_cap_22g() {
+    gpu::ModelFootprint fp = make_moe_footprint(40, 256, 8, 1600 * k_kib, 2 * k_gib, 512 * k_mib);
+    fp.aux_mmap_bytes = static_cast<std::size_t>(10.7 * static_cast<double>(k_gib));
+    fp.supports_ple_ram = true;
+    fp.lm_head_bytes = 512 * k_mib;
+
+    const std::array<gpu::DeviceSnapshot, 1> dev24{make_dev(0, 24, 23, false, false, true)};
+    gpu::HostSnapshot host = make_host(64, 48, false);
+    host.pin_limit_bytes = 22 * k_gib;
+    host.pin_headroom_bytes = 22 * k_gib;
+    host.has_pin_limit_override = true;
+
+    gpu::PlanRequest req{};
+    req.ctx = gpu::CtxLimit{gpu::CtxMode::fixed, 65536};
+    req.kv_format = kv::Format::fp8;
+    req.is_kv_format_explicit = true;
+    req.kv_grow = true;
+    req.is_embed_host = true;
+    req.max_decode_m = 4;
+
+    const gpu::MemoryPlan mp = gpu::plan_memory(dev24, host, fp, req);
+    SEPPIA_TEST_CHECK(mp.is_feasible);
+    SEPPIA_TEST_CHECK(mp.cards[0].expert_slots_total > 0);
+    SEPPIA_TEST_CHECK(mp.cards[0].expert_vram_bytes > 0);
+    SEPPIA_TEST_CHECK(mp.fitted_ctx_tokens >= 65536);
+    SEPPIA_TEST_CHECK(mp.kv_initial_mapped_pages > 0);
+    SEPPIA_TEST_CHECK(mp.cards[0].estimated_free_vram_bytes >= mp.cards[0].vram_floor_bytes);
+}
+
 }  // namespace
 
 int main() {
@@ -3454,5 +3483,6 @@ int main() {
         test_v083_1m_reject_hints_and_ckpt2_non_elastic_gate();
         test_v083_b1_tight_20g_elastic_reclaim_sweep();
         test_wave_r2_pin_budget_conservation_uma_and_seal2_probe();
+        test_qwen4_40x256_ple_10_7g_pin_cap_22g();
     });
 }

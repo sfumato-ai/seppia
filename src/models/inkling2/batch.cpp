@@ -330,8 +330,7 @@ int Inkling2Runtime::grow_kv_pages(int target_pages) {
 
     const int target_tokens = std::min(cfg_.max_ctx_tokens, fit_pages * k_page_tokens);
     if (target_tokens > state_->max_ctx_tokens) {
-        const bool va_may_move = state_->k_heaps[0].is_fallback();
-        if (va_may_move) invalidate_kv_graphs();
+        invalidate_kv_graphs();
         try {
             state_->map_ctx(target_tokens, stream_.get());
         } catch (const admission::Exhausted&) {
@@ -349,8 +348,7 @@ int Inkling2Runtime::shrink_kv_pages(int target_pages) {
     const int clamped = std::clamp(target_pages, min_pages, std::max(min_pages, state_->max_kv_pages));
     const int target_tokens = std::min(cfg_.max_ctx_tokens, clamped * k_page_tokens);
     if (target_tokens < state_->max_ctx_tokens) {
-        const bool va_may_move = state_->k_heaps[0].is_fallback();
-        if (va_may_move) invalidate_kv_graphs();
+        invalidate_kv_graphs();
         state_->shrink_ctx(target_tokens, stream_.get());
     }
     state_->mapped_kv_pages = math::ceil_div(state_->max_ctx_tokens, k_page_tokens);

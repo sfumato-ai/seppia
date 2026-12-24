@@ -28,7 +28,8 @@ constexpr std::size_t k_align = model::k_align_bytes;
 
 model::ElasticVmmResult run_muse_elastic_kv(State& st, const ArchParams& arch,
                                             const RuntimeConfig& cfg, Stream stream,
-                                            int target_pages, bool is_grow) {
+                                            int target_pages, bool is_grow,
+                                            std::function<void()> before_remap) {
     if (st.num_full == 0 || st.kv_k_heaps[0].is_fallback()) {
         return model::ElasticVmmResult{.mapped_pages = st.mapped_kv_pages};
     }
@@ -61,6 +62,7 @@ model::ElasticVmmResult run_muse_elastic_kv(State& st, const ArchParams& arch,
         .current_mapped_pages = st.mapped_kv_pages,
         .is_initial_map = false,
         .log_prefix = "muse_glimmer",
+        .before_remap = std::move(before_remap),
     };
     return is_grow ? model::ElasticVmmController::grow(ctx, target_pages)
                    : model::ElasticVmmController::shrink(ctx, target_pages);
@@ -676,7 +678,8 @@ void Runtime::ensure_prefill_taps_cap(int rows) {
 int Runtime::grow_kv_pages(int target_pages) {
     State& st = *state_;
     const model::ElasticVmmResult res =
-        run_muse_elastic_kv(st, weights_->arch, cfg_, stream_.get(), target_pages, true);
+        run_muse_elastic_kv(st, weights_->arch, cfg_, stream_.get(), target_pages, true,
+                            [this] { invalidate_step_graphs(); });
     if (res.graphs_invalidated) {
         ++st.kv_generation;
         invalidate_step_graphs();
@@ -690,7 +693,8 @@ int Runtime::shrink_kv_pages(int target_pages) {
     State& st = *state_;
     flush_pending_swa_if_needed(stream_.get());
     const model::ElasticVmmResult res =
-        run_muse_elastic_kv(st, weights_->arch, cfg_, stream_.get(), target_pages, false);
+        run_muse_elastic_kv(st, weights_->arch, cfg_, stream_.get(), target_pages, false,
+                            [this] { invalidate_step_graphs(); });
     if (res.graphs_invalidated) {
         ++st.kv_generation;
         invalidate_step_graphs();

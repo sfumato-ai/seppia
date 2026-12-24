@@ -247,10 +247,12 @@ void run_expert_tier_lifecycle(GpuContext& ctx, bool fast) {
 
     int dev_count = 0;
     if (cudaGetDeviceCount(&dev_count) == cudaSuccess && dev_count >= 2) {
-        std::vector<uint8_t> peer_src(static_cast<std::size_t>(experts) * stride_bytes);
+        auto peer_mapped = cuda::try_map(static_cast<std::size_t>(experts) * stride_bytes);
+        SEPPIA_TEST_CHECK(peer_mapped.has_value());
+        auto* peer_bytes = static_cast<uint8_t*>(peer_mapped->data());
         for (int e = 0; e < experts; ++e) {
             for (std::size_t b = 0; b < stride_bytes; ++b) {
-                peer_src[static_cast<std::size_t>(e) * stride_bytes + b] = expert_byte(1, e, b);
+                peer_bytes[static_cast<std::size_t>(e) * stride_bytes + b] = expert_byte(1, e, b);
             }
         }
         int can_p2p = 0;
@@ -265,7 +267,8 @@ void run_expert_tier_lifecycle(GpuContext& ctx, bool fast) {
         peer_descs[0].supports_p2p = (can_p2p != 0);
         peer_descs[0].plane_count = 1;
         peer_descs[0].planes[0].stride_bytes = stride_bytes;
-        peer_descs[0].planes[0].host_src = reinterpret_cast<const std::byte*>(peer_src.data());
+        peer_descs[0].planes[0].host_src =
+            static_cast<const std::byte*>(peer_mapped->device_ptr());
 
         ExpertTier peer_tier;
         peer_tier.init(0, peer_descs, 0, 0x2222ULL, ctx.stream.get());
