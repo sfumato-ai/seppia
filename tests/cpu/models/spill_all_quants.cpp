@@ -1797,6 +1797,577 @@ void test_concurrent_8thread_hammer() {
     SEPPIA_TEST_EQ(failures.load(), 0);
 }
 
+void test_expert_pool_all29_and_heterogeneous_e2e() {
+    const os::CpuFeatures host_f = os::probe_cpu_features();
+    std::vector<CpuMoeIsa> host_isas = {CpuMoeIsa::scalar};
+    for (CpuMoeIsa cand : {CpuMoeIsa::avx2, CpuMoeIsa::avx2_vnni, CpuMoeIsa::avx512_vnni,
+                           CpuMoeIsa::avx512_bf16}) {
+        if (is_cpu_moe_isa_supported(host_f, cand)) host_isas.push_back(cand);
+    }
+
+    constexpr int k_hidden = 256;
+    constexpr int k_inter = 256;
+    constexpr int k_experts = 4;
+    constexpr int k_top_k = 2;
+    SplitMix64 rng{0x1122334455667788ULL};
+
+    struct ExpertBundle {
+        weights::ExpertFormat w13_fmt;
+        weights::ExpertFormat w2_fmt;
+        weights::GateUpLayout gate_up;
+        uint8_t w13_bits = 0;
+        uint8_t w2_bits = 0;
+        bool shared_suh = true;
+        bool softcap = false;
+        bool force_factors = false;
+        bool fp8_null_scale = false;
+
+        std::vector<uint8_t> w13_data;
+        std::vector<uint8_t> w13_scale_u8;
+        std::vector<float> w13_scale_f32;
+        std::vector<uint16_t> w13_suh_f16;
+        std::vector<uint16_t> w13_svh_f16;
+        std::vector<float> w13_factor;
+
+        std::vector<uint8_t> w2_data;
+        std::vector<uint8_t> w2_scale_u8;
+        std::vector<float> w2_scale_f32;
+        std::vector<uint16_t> w2_suh_f16;
+        std::vector<uint16_t> w2_svh_f16;
+        std::vector<float> w2_factor;
+
+        std::vector<std::vector<double>> w13_ref;
+        std::vector<std::vector<double>> w2_ref;
+        kernels::Expert ex{};
+        std::array<std::size_t, k_spill_planes> strides{};
+    };
+
+    auto build_bundle = [&](Fmt w13_fmt, Fmt w2_fmt, weights::GateUpLayout gate_up,
+                            uint8_t w13_bits, uint8_t w2_bits, bool shared_suh, bool softcap,
+                            bool force_factors, bool fp8_null_scale) -> ExpertBundle {
+        ExpertBundle b{};
+        b.w13_fmt = w13_fmt;
+        b.w2_fmt = w2_fmt;
+        b.gate_up = gate_up;
+        b.w13_bits = w13_bits;
+        b.w2_bits = w2_bits;
+        b.shared_suh = shared_suh;
+        b.softcap = softcap;
+        b.force_factors = force_factors;
+        b.fp8_null_scale = fp8_null_scale;
+
+        const int w13_r = kernels::w13_rows(gate_up, k_inter);
+        std::vector<uint16_t> shared_suh_vec;
+        if (w13_fmt == Fmt::exl3 && shared_suh) {
+            shared_suh_vec.resize(k_hidden);
+            for (int c = 0; c < k_hidden; ++c) {
+                shared_suh_vec[static_cast<std::size_t>(c)] =
+                    f32_to_f16((rng.next() & 1u) ? 1.0f : -1.0f);
+            }
+        }
+
+        const bool use_w13_factor = (w13_fmt == Fmt::nvfp4) || force_factors;
+        const bool use_w2_factor = (w2_fmt == Fmt::nvfp4) || force_factors;
+        if (use_w13_factor) b.w13_factor.resize(k_experts);
+        if (use_w2_factor) b.w2_factor.resize(k_experts);
+
+        std::size_t w13_data_stride = 0;
+        std::size_t w13_scale_stride = 0;
+        std::size_t w13_svh_stride = 0;
+        std::size_t w2_data_stride = 0;
+        std::size_t w2_scale_stride = 0;
+        std::size_t w2_svh_stride = 0;
+
+        b.w13_ref.resize(k_experts);
+        b.w2_ref.resize(k_experts);
+        for (int e = 0; e < k_experts; ++e) {
+            const float f13 = use_w13_factor ? rng.uniform(0.3f, 1.4f) : 1.0f;
+            const float f2 = use_w2_factor ? rng.uniform(0.3f, 1.4f) : 1.0f;
+            if (use_w13_factor) b.w13_factor[static_cast<std::size_t>(e)] = f13;
+            if (use_w2_factor) b.w2_factor[static_cast<std::size_t>(e)] = f2;
+
+            WeightFixture wf13 = make_fixture(w13_fmt, w13_r, k_hidden, rng, w13_bits, f13);
+            if (w13_fmt == Fmt::fp8 && fp8_null_scale) {
+                wf13.scale_f32.clear();
+                wf13.null_scale = true;
+            }
+            if (w13_fmt == Fmt::exl3 && shared_suh) wf13.suh = shared_suh_vec;
+            b.w13_ref[static_cast<std::size_t>(e)] = oracle_dequant_f64(wf13);
+            w13_data_stride = wf13.data.size();
+            b.w13_data.insert(b.w13_data.end(), wf13.data.begin(), wf13.data.end());
+            if (!wf13.scale_u8.empty()) {
+                w13_scale_stride = wf13.scale_u8.size();
+                b.w13_scale_u8.insert(b.w13_scale_u8.end(), wf13.scale_u8.begin(),
+                                      wf13.scale_u8.end());
+            } else if (!wf13.scale_f32.empty()) {
+                w13_scale_stride = wf13.scale_f32.size() * sizeof(float);
+                b.w13_scale_f32.insert(b.w13_scale_f32.end(), wf13.scale_f32.begin(),
+                                       wf13.scale_f32.end());
+            } else if (!wf13.suh.empty() && !shared_suh) {
+                w13_scale_stride = wf13.suh.size() * sizeof(uint16_t);
+                b.w13_suh_f16.insert(b.w13_suh_f16.end(), wf13.suh.begin(), wf13.suh.end());
+            }
+            if (!wf13.svh.empty()) {
+                w13_svh_stride = wf13.svh.size() * sizeof(uint16_t);
+                b.w13_svh_f16.insert(b.w13_svh_f16.end(), wf13.svh.begin(), wf13.svh.end());
+            }
+
+            WeightFixture wf2 = make_fixture(w2_fmt, k_hidden, k_inter, rng, w2_bits, f2);
+            if (w2_fmt == Fmt::fp8 && fp8_null_scale) {
+                wf2.scale_f32.clear();
+                wf2.null_scale = true;
+            }
+            b.w2_ref[static_cast<std::size_t>(e)] = oracle_dequant_f64(wf2);
+            w2_data_stride = wf2.data.size();
+            b.w2_data.insert(b.w2_data.end(), wf2.data.begin(), wf2.data.end());
+            if (!wf2.scale_u8.empty()) {
+                w2_scale_stride = wf2.scale_u8.size();
+                b.w2_scale_u8.insert(b.w2_scale_u8.end(), wf2.scale_u8.begin(),
+                                     wf2.scale_u8.end());
+            } else if (!wf2.scale_f32.empty()) {
+                w2_scale_stride = wf2.scale_f32.size() * sizeof(float);
+                b.w2_scale_f32.insert(b.w2_scale_f32.end(), wf2.scale_f32.begin(),
+                                      wf2.scale_f32.end());
+            } else if (!wf2.suh.empty()) {
+                w2_scale_stride = wf2.suh.size() * sizeof(uint16_t);
+                b.w2_suh_f16.insert(b.w2_suh_f16.end(), wf2.suh.begin(), wf2.suh.end());
+            }
+            if (!wf2.svh.empty()) {
+                w2_svh_stride = wf2.svh.size() * sizeof(uint16_t);
+                b.w2_svh_f16.insert(b.w2_svh_f16.end(), wf2.svh.begin(), wf2.svh.end());
+            }
+        }
+        if (w13_fmt == Fmt::exl3 && shared_suh) {
+            b.w13_suh_f16 = shared_suh_vec;
+            w13_scale_stride = 0;
+        }
+
+        b.ex.w13 = b.w13_data.data();
+        b.ex.w13_scale = !b.w13_scale_u8.empty()   ? static_cast<const void*>(b.w13_scale_u8.data())
+                       : !b.w13_scale_f32.empty()  ? static_cast<const void*>(b.w13_scale_f32.data())
+                       : !b.w13_suh_f16.empty()    ? static_cast<const void*>(b.w13_suh_f16.data())
+                                                   : nullptr;
+        b.ex.w13_factor = use_w13_factor ? b.w13_factor.data() : nullptr;
+        b.ex.w2 = b.w2_data.data();
+        b.ex.w2_scale = !b.w2_scale_u8.empty()   ? static_cast<const void*>(b.w2_scale_u8.data())
+                      : !b.w2_scale_f32.empty()  ? static_cast<const void*>(b.w2_scale_f32.data())
+                      : !b.w2_suh_f16.empty()    ? static_cast<const void*>(b.w2_suh_f16.data())
+                                                 : nullptr;
+        b.ex.w2_factor = use_w2_factor ? b.w2_factor.data() : nullptr;
+        b.ex.w13_svh = !b.w13_svh_f16.empty() ? b.w13_svh_f16.data() : nullptr;
+        b.ex.w2_svh = !b.w2_svh_f16.empty() ? b.w2_svh_f16.data() : nullptr;
+        b.ex.w13_format = w13_fmt;
+        b.ex.w2_format = w2_fmt;
+        b.ex.gate_up = gate_up;
+        b.ex.w13_layout = weights::ExpertLayout::row_major;
+        b.ex.w2_layout = weights::ExpertLayout::row_major;
+        b.ex.exl3_w13_bits = w13_bits;
+        b.ex.exl3_w2_bits = w2_bits;
+        b.ex.exl3_codebook = (w13_fmt == Fmt::exl3 || w2_fmt == Fmt::exl3)
+                                 ? static_cast<uint8_t>(weights::Exl3Codebook::mcg)
+                                 : uint8_t{0};
+        b.ex.exl3_flags =
+            (w13_fmt == Fmt::exl3 || w2_fmt == Fmt::exl3)
+                ? static_cast<uint8_t>(weights::k_exl3_flag_moe_strips |
+                                       (shared_suh ? weights::k_exl3_flag_shared_w13_suh : 0u))
+                : uint8_t{0};
+
+        b.strides = {w13_data_stride, w13_scale_stride, use_w13_factor ? sizeof(float) : 0u,
+                     w2_data_stride,  w2_scale_stride,  use_w2_factor ? sizeof(float) : 0u,
+                     w13_svh_stride,  w2_svh_stride};
+        return b;
+    };
+
+    auto verify_bundle = [&](const ExpertBundle& b, int rows, CpuMoeIsa isa) {
+        ExpertPoolPlan plan{};
+        plan.worker_count = 4;
+        ExpertPool pool(plan, k_hidden, k_inter, 16, k_top_k, isa);
+        SEPPIA_TEST_EQ(pool.active_isa(rows), isa);
+
+        kernels::MoeShape shape{};
+        shape.hidden = k_hidden;
+        shape.inter = k_inter;
+        shape.experts = k_experts;
+        shape.top_k = k_top_k;
+        shape.softcap_act = b.softcap;
+        shape.act = (b.gate_up == weights::GateUpLayout::nongated)
+                        ? kernels::MoeAct::squared_relu_tanh
+                        : kernels::MoeAct::swiglu;
+
+        std::vector<float> x_host(static_cast<std::size_t>(rows) * k_hidden);
+        for (float& v : x_host) v = bf16_to_f32(f32_to_bf16(rng.uniform(-0.08f, 0.08f)));
+        std::vector<int32_t> ids_host(static_cast<std::size_t>(rows) * k_top_k, -1);
+        for (int r = 0; r < rows; ++r) {
+            ids_host[static_cast<std::size_t>(r) * k_top_k + 0] = r % k_experts;
+            ids_host[static_cast<std::size_t>(r) * k_top_k + 1] =
+                (r % 2 == 0) ? ((r + 1) % k_experts) : -1;
+        }
+        std::vector<float> out_host(static_cast<std::size_t>(rows) * k_top_k * k_hidden, -777.0f);
+        pool.run_layer(b.ex, shape, b.strides, rows, ids_host, x_host, out_host);
+
+        const kernels::UpActMode act_mode = kernels::resolve_up_act_mode(b.gate_up, shape);
+        const bool is_exl3_w13 = (b.w13_fmt == Fmt::exl3);
+        const bool has_q8_w13 = is_int_vnni_format(b.w13_fmt);
+        const bool has_q8_w2 = is_int_vnni_format(b.w2_fmt);
+        const double max_stage_a =
+            (isa == CpuMoeIsa::avx512_bf16 && (b.w13_fmt == Fmt::bf16 || b.w2_fmt == Fmt::bf16))
+                ? 3e-3
+                : 4e-3;
+        const auto dequant_x_q8 = [&](const float* src, int cols, Fmt fmt) -> std::vector<double> {
+            std::vector<double> res(static_cast<std::size_t>(cols), 0.0);
+            const CpuActKind kind = act_kind_for(fmt, false);
+            if (kind == CpuActKind::q8_0) {
+                std::vector<BlockQ8_0> q(static_cast<std::size_t>((cols + 31) / 32));
+                quantize_row_q8_0_scalar(src, cols, q.data());
+                for (int c = 0; c < cols; ++c) {
+                    const BlockQ8_0& blk = q[static_cast<std::size_t>(c / 32)];
+                    res[static_cast<std::size_t>(c)] =
+                        static_cast<double>(blk.d) * static_cast<double>(blk.qs[c % 32]);
+                }
+            } else if (kind == CpuActKind::q8_k) {
+                std::vector<BlockQ8_K> q(static_cast<std::size_t>(cols / 256));
+                quantize_row_q8_k_scalar(src, cols, q.data());
+                for (int c = 0; c < cols; ++c) {
+                    const BlockQ8_K& blk = q[static_cast<std::size_t>(c / 256)];
+                    res[static_cast<std::size_t>(c)] =
+                        static_cast<double>(blk.d) * static_cast<double>(blk.qs[c % 256]);
+                }
+            } else {
+                for (int c = 0; c < cols; ++c) res[static_cast<std::size_t>(c)] = src[c];
+            }
+            return res;
+        };
+
+        for (int r = 0; r < rows; ++r) {
+            const std::vector<double> x_eff =
+                has_q8_w13 ? dequant_x_q8(x_host.data() + static_cast<std::size_t>(r) * k_hidden,
+                                          k_hidden, b.w13_fmt)
+                           : std::vector<double>(x_host.begin() + static_cast<std::ptrdiff_t>(r) * k_hidden,
+                                                 x_host.begin() + static_cast<std::ptrdiff_t>(r + 1) * k_hidden);
+            for (int k = 0; k < k_top_k; ++k) {
+                const int pid = r * k_top_k + k;
+                const int e = ids_host[static_cast<std::size_t>(pid)];
+                float* got_p = out_host.data() + static_cast<std::size_t>(pid) * k_hidden;
+                if (e < 0) {
+                    SEPPIA_TEST_EQ(got_p[0], -777.0f);
+                    continue;
+                }
+                const auto& w13_e = b.w13_ref[static_cast<std::size_t>(e)];
+                const auto& w2_e = b.w2_ref[static_cast<std::size_t>(e)];
+                std::vector<float> act_f32(k_inter, 0.0f);
+                for (int c = 0; c < k_inter; ++c) {
+                    const int rg = (b.gate_up == weights::GateUpLayout::interleaved) ? (2 * c) : c;
+                    double g = 0.0;
+                    for (int h = 0; h < k_hidden; ++h) {
+                        g += w13_e[static_cast<std::size_t>(rg) * k_hidden + h] *
+                             x_eff[static_cast<std::size_t>(h)];
+                    }
+                    double u = 0.0;
+                    if (b.gate_up != weights::GateUpLayout::nongated) {
+                        const int ru = (b.gate_up == weights::GateUpLayout::interleaved)
+                                           ? (2 * c + 1)
+                                           : (k_inter + c);
+                        for (int h = 0; h < k_hidden; ++h) {
+                            u += w13_e[static_cast<std::size_t>(ru) * k_hidden + h] *
+                                 x_eff[static_cast<std::size_t>(h)];
+                        }
+                    }
+                    const float av = eval_up_act_host(act_mode, static_cast<float>(g),
+                                                      static_cast<float>(u), 0.0f, 0.0f,
+                                                      is_exl3_w13);
+                    act_f32[static_cast<std::size_t>(c)] = bf16_to_f32(f32_to_bf16(av));
+                }
+                const std::vector<double> act_eff =
+                    has_q8_w2 ? dequant_x_q8(act_f32.data(), k_inter, b.w2_fmt)
+                              : std::vector<double>(act_f32.begin(), act_f32.end());
+                std::vector<double> out_ref(k_hidden, 0.0);
+                for (int h = 0; h < k_hidden; ++h) {
+                    double acc = 0.0;
+                    for (int c = 0; c < k_inter; ++c) {
+                        acc += w2_e[static_cast<std::size_t>(h) * k_inter + c] *
+                               act_eff[static_cast<std::size_t>(c)];
+                    }
+                    out_ref[static_cast<std::size_t>(h)] = acc;
+                }
+                const double err = rel_l2_f64(std::span<const float>(got_p, k_hidden), out_ref);
+                if (!(err <= max_stage_a)) {
+                    std::fprintf(stderr,
+                                 "FAIL ExpertPool E2E: w13=%.*s w2=%.*s isa=%d rows=%d err=%.4e > %.4e\n",
+                                 static_cast<int>(weights::name_of(b.w13_fmt).size()),
+                                 weights::name_of(b.w13_fmt).data(),
+                                 static_cast<int>(weights::name_of(b.w2_fmt).size()),
+                                 weights::name_of(b.w2_fmt).data(), static_cast<int>(isa), rows,
+                                 err, max_stage_a);
+                }
+                SEPPIA_TEST_CHECK(err <= max_stage_a);
+            }
+        }
+    };
+
+    for (const Fmt fmt : k_all_formats) {
+        const bool is_exl3 = (fmt == Fmt::exl3);
+        const std::vector<uint8_t> bits_list = is_exl3 ? std::vector<uint8_t>{2, 3, 4}
+                                                       : std::vector<uint8_t>{0};
+        for (uint8_t bits : bits_list) {
+            const ExpertBundle bundle =
+                build_bundle(fmt, fmt, weights::GateUpLayout::split, bits, bits, true, false, false,
+                             false);
+            for (const CpuMoeIsa isa : host_isas) {
+                verify_bundle(bundle, 1, isa);
+                verify_bundle(bundle, 3, isa);
+            }
+        }
+    }
+
+    {
+        const ExpertBundle exl3_per_exp = build_bundle(
+            Fmt::exl3, Fmt::exl3, weights::GateUpLayout::split, 4, 3, false, true, true, false);
+        for (const CpuMoeIsa isa : host_isas) verify_bundle(exl3_per_exp, 4, isa);
+    }
+
+    {
+        const ExpertBundle fp8_unscaled = build_bundle(
+            Fmt::fp8, Fmt::fp8, weights::GateUpLayout::split, 0, 0, true, false, true, true);
+        for (const CpuMoeIsa isa : host_isas) verify_bundle(fp8_unscaled, 2, isa);
+    }
+
+    const std::array<std::pair<Fmt, Fmt>, 6> hetero_pairs{{
+        {Fmt::q4_0, Fmt::q4_k},
+        {Fmt::q2_k, Fmt::iq4_xs},
+        {Fmt::nvfp4, Fmt::fp8_block},
+        {Fmt::mxfp4, Fmt::q5_k},
+        {Fmt::bf16, Fmt::iq1_m},
+        {Fmt::int8, Fmt::mxfp8_block32},
+    }};
+    for (const auto& [f13, f2] : hetero_pairs) {
+        const bool can_factor = (f13 == Fmt::mxfp4 || f13 == Fmt::bf16);
+        const ExpertBundle b =
+            build_bundle(f13, f2, weights::GateUpLayout::split, 0, 0, true, false, can_factor,
+                         false);
+        for (const CpuMoeIsa isa : host_isas) {
+            verify_bundle(b, 1, isa);
+            verify_bundle(b, 9, isa);
+        }
+    }
+}
+
+void test_isa_selection_sigill_guard_and_host_va_resolution() {
+    constexpr uint32_t k_r1_base = (1u << 27) | (1u << 28) | (1u << 12) | (1u << 29);
+    constexpr uint32_t k_avx2_ebx = (1u << 5);
+    constexpr uint32_t k_avx512_ebx =
+        k_avx2_ebx | (1u << 16) | (1u << 17) | (1u << 30) | (1u << 31);
+    constexpr uint32_t k_avx512_ecx = (1u << 1) | (1u << 11);
+
+#if defined(__x86_64__) || defined(_M_X64)
+    const auto f_alder = os::detail::decode_cpu_features(
+        7u, {0, 0, k_r1_base, 0}, 0x6ULL, {1u, k_avx2_ebx, 0u, 0u}, {1u << 4, 0, 0, 0});
+    SEPPIA_TEST_EQ(select_cpu_moe_isa(f_alder), CpuMoeIsa::avx2_vnni);
+
+    const auto f_zmm_off = os::detail::decode_cpu_features(
+        7u, {0, 0, k_r1_base, 0}, 0x6ULL, {1u, k_avx512_ebx, k_avx512_ecx, 0u},
+        {(1u << 4) | (1u << 5), 0, 0, 0});
+    SEPPIA_TEST_EQ(select_cpu_moe_isa(f_zmm_off), CpuMoeIsa::avx2_vnni);
+
+    const auto f_zen3 = os::detail::decode_cpu_features(
+        7u, {0, 0, k_r1_base, 0}, 0x6ULL, {0u, k_avx2_ebx, 0u, 0u}, {0xFFFFFFFFu, 0, 0, 0});
+    SEPPIA_TEST_EQ(select_cpu_moe_isa(f_zen3), CpuMoeIsa::avx2);
+
+    const auto f_icelake = os::detail::decode_cpu_features(
+        7u, {0, 0, k_r1_base, 0}, 0xE6ULL, {1u, k_avx512_ebx, k_avx512_ecx, 0u}, {0u, 0, 0, 0});
+    SEPPIA_TEST_EQ(select_cpu_moe_isa(f_icelake), CpuMoeIsa::avx512_vnni);
+
+    const auto f_spr = os::detail::decode_cpu_features(
+        7u, {0, 0, k_r1_base, 0}, 0xE6ULL, {1u, k_avx512_ebx, k_avx512_ecx, 0u},
+        {1u << 5, 0, 0, 0});
+    SEPPIA_TEST_EQ(select_cpu_moe_isa(f_spr), CpuMoeIsa::avx512_bf16);
+
+    const auto f_no_f16c = os::detail::decode_cpu_features(
+        7u, {0, 0, k_r1_base & ~(1u << 29), 0}, 0xE6ULL, {1u, k_avx512_ebx, k_avx512_ecx, 0u},
+        {(1u << 4) | (1u << 5), 0, 0, 0});
+    SEPPIA_TEST_EQ(select_cpu_moe_isa(f_no_f16c), CpuMoeIsa::scalar);
+
+    const auto f_no_fma = os::detail::decode_cpu_features(
+        7u, {0, 0, k_r1_base & ~(1u << 12), 0}, 0xE6ULL, {1u, k_avx512_ebx, k_avx512_ecx, 0u},
+        {(1u << 4) | (1u << 5), 0, 0, 0});
+    SEPPIA_TEST_EQ(select_cpu_moe_isa(f_no_fma), CpuMoeIsa::scalar);
+#endif
+
+    const os::CpuFeatures host_f = os::probe_cpu_features();
+    ExpertPoolPlan plan{};
+    plan.worker_count = 1;
+    for (CpuMoeIsa isa : {CpuMoeIsa::avx2, CpuMoeIsa::avx2_vnni, CpuMoeIsa::avx512_vnni,
+                          CpuMoeIsa::avx512_bf16}) {
+        if (!is_cpu_moe_isa_supported(host_f, isa)) {
+            SEPPIA_TEST_THROWS(ExpertPool(plan, 128, 128, 4, 2, isa), std::runtime_error);
+        }
+    }
+
+    kernels::MoeShape shape{};
+    shape.hidden = 256;
+    shape.inter = 128;
+    shape.experts = 4;
+    shape.top_k = 2;
+
+    std::vector<uint8_t> h_w13(4u * 256u * 128u);
+    std::vector<uint8_t> h_w13_sc(4u * 256u * 16u);
+    std::vector<float> h_w13_fac(4u, 1.0f);
+    std::vector<uint8_t> h_w2(4u * 256u * 64u);
+    std::vector<uint8_t> h_w2_sc(4u * 256u * 8u);
+    std::vector<float> h_w2_fac(4u, 1.0f);
+    auto fake_dev = [](std::size_t idx) noexcept -> const void* {
+        return reinterpret_cast<const void*>(std::uintptr_t{0x10000000u} + idx * std::uintptr_t{0x01000000u});
+    };
+
+    const std::array<HostSpanMapping, 6> nv_maps{{
+        {fake_dev(0), h_w13.data(), h_w13.size()},
+        {fake_dev(1), h_w13_sc.data(), h_w13_sc.size()},
+        {fake_dev(2), h_w13_fac.data(), h_w13_fac.size() * sizeof(float)},
+        {fake_dev(3), h_w2.data(), h_w2.size()},
+        {fake_dev(4), h_w2_sc.data(), h_w2_sc.size()},
+        {fake_dev(5), h_w2_fac.data(), h_w2_fac.size() * sizeof(float)},
+    }};
+    kernels::Expert dev_nv{};
+    dev_nv.w13 = fake_dev(0);
+    dev_nv.w13_scale = fake_dev(1);
+    dev_nv.w13_factor = static_cast<const float*>(fake_dev(2));
+    dev_nv.w2 = fake_dev(3);
+    dev_nv.w2_scale = fake_dev(4);
+    dev_nv.w2_factor = static_cast<const float*>(fake_dev(5));
+    dev_nv.w13_format = Fmt::nvfp4;
+    dev_nv.w2_format = Fmt::nvfp4;
+    dev_nv.gate_up = weights::GateUpLayout::split;
+
+    kernels::Expert resolved{};
+    std::array<std::size_t, k_spill_planes> strides{};
+    SEPPIA_TEST_CHECK(resolve_host_expert_planes(nv_maps, dev_nv, shape, resolved, strides));
+    SEPPIA_TEST_EQ(resolved.w13, h_w13.data());
+    SEPPIA_TEST_EQ(resolved.w13_factor, h_w13_fac.data());
+    SEPPIA_TEST_EQ(resolved.w2_factor, h_w2_fac.data());
+    SEPPIA_TEST_EQ(strides[2], sizeof(float));
+    SEPPIA_TEST_EQ(strides[5], sizeof(float));
+
+    const void* foreign_vram_sentinel = fake_dev(99);
+    for (std::size_t p = 0; p < 6u; ++p) {
+        kernels::Expert bad_nv = dev_nv;
+        set_expert_plane_ptr(bad_nv, p, foreign_vram_sentinel);
+        SEPPIA_TEST_CHECK(!resolve_host_expert_planes(nv_maps, bad_nv, shape, resolved, strides));
+    }
+
+    std::vector<uint8_t> ex_w13(4u * 256u * 256u * 4u / 8u);
+    std::vector<uint16_t> ex_w13_suh(256u);
+    std::vector<uint16_t> ex_w13_svh(4u * 256u);
+    std::vector<uint8_t> ex_w2(4u * 256u * 128u * 3u / 8u);
+    std::vector<uint16_t> ex_w2_suh(4u * 128u);
+    std::vector<uint16_t> ex_w2_svh(4u * 256u);
+    const std::array<HostSpanMapping, 6> ex_maps{{
+        {fake_dev(10), ex_w13.data(), ex_w13.size()},
+        {fake_dev(11), ex_w13_suh.data(), ex_w13_suh.size() * sizeof(uint16_t)},
+        {fake_dev(12), ex_w13_svh.data(), ex_w13_svh.size() * sizeof(uint16_t)},
+        {fake_dev(13), ex_w2.data(), ex_w2.size()},
+        {fake_dev(14), ex_w2_suh.data(), ex_w2_suh.size() * sizeof(uint16_t)},
+        {fake_dev(15), ex_w2_svh.data(), ex_w2_svh.size() * sizeof(uint16_t)},
+    }};
+    kernels::Expert dev_ex{};
+    dev_ex.w13 = fake_dev(10);
+    dev_ex.w13_scale = fake_dev(11);
+    dev_ex.w13_svh = fake_dev(12);
+    dev_ex.w2 = fake_dev(13);
+    dev_ex.w2_scale = fake_dev(14);
+    dev_ex.w2_svh = fake_dev(15);
+    dev_ex.w13_format = Fmt::exl3;
+    dev_ex.w2_format = Fmt::exl3;
+    dev_ex.gate_up = weights::GateUpLayout::split;
+    dev_ex.exl3_w13_bits = 4;
+    dev_ex.exl3_w2_bits = 3;
+    dev_ex.exl3_codebook = static_cast<uint8_t>(weights::Exl3Codebook::mcg);
+    dev_ex.exl3_flags = weights::k_exl3_flag_moe_strips | weights::k_exl3_flag_shared_w13_suh;
+    SEPPIA_TEST_CHECK(resolve_host_expert_planes(ex_maps, dev_ex, shape, resolved, strides));
+    SEPPIA_TEST_EQ(resolved.w13_scale, ex_w13_suh.data());
+    SEPPIA_TEST_EQ(strides[1], std::size_t{0});
+    SEPPIA_TEST_EQ(resolved.w13_svh, ex_w13_svh.data());
+    SEPPIA_TEST_EQ(resolved.w2_svh, ex_w2_svh.data());
+}
+
+void test_exact_w2_warm_and_unhappy_mid_epoch_abort() {
+    ExpertPoolPlan plan{};
+    plan.worker_count = 4;
+    ExpertPool pool(plan, 256, 256, 8, 2);
+
+    SplitMix64 rng{0xF00DCAFE1234ULL};
+    for (Fmt fmt : {Fmt::iq1_s, Fmt::q2_0, Fmt::nvfp4, Fmt::bf16}) {
+        const int hidden = 256;
+        const int inter = 256;
+        const int experts = 2;
+        const WeightFixture wf13_0 = make_fixture(fmt, 2 * inter, hidden, rng);
+        const WeightFixture wf13_1 = make_fixture(fmt, 2 * inter, hidden, rng);
+        const WeightFixture wf2_0 = make_fixture(fmt, hidden, inter, rng);
+        const WeightFixture wf2_1 = make_fixture(fmt, hidden, inter, rng);
+
+        std::vector<uint8_t> w13(wf13_0.data.size() * 2u);
+        std::memcpy(w13.data(), wf13_0.data.data(), wf13_0.data.size());
+        std::memcpy(w13.data() + wf13_0.data.size(), wf13_1.data.data(), wf13_1.data.size());
+        std::vector<uint8_t> w2(wf2_0.data.size() * 2u);
+        std::memcpy(w2.data(), wf2_0.data.data(), wf2_0.data.size());
+        std::memcpy(w2.data() + wf2_0.data.size(), wf2_1.data.data(), wf2_1.data.size());
+
+        std::vector<uint8_t> w13_sc, w2_sc;
+        std::vector<float> w13_fac(2, 1.0f), w2_fac(2, 1.0f);
+        if (fmt == Fmt::nvfp4) {
+            w13_sc.insert(w13_sc.end(), wf13_0.scale_u8.begin(), wf13_0.scale_u8.end());
+            w13_sc.insert(w13_sc.end(), wf13_1.scale_u8.begin(), wf13_1.scale_u8.end());
+            w2_sc.insert(w2_sc.end(), wf2_0.scale_u8.begin(), wf2_0.scale_u8.end());
+            w2_sc.insert(w2_sc.end(), wf2_1.scale_u8.begin(), wf2_1.scale_u8.end());
+        }
+
+        kernels::Expert ex{};
+        ex.w13 = w13.data();
+        ex.w2 = w2.data();
+        ex.w13_format = fmt;
+        ex.w2_format = fmt;
+        ex.gate_up = weights::GateUpLayout::split;
+        if (fmt == Fmt::nvfp4) {
+            ex.w13_scale = w13_sc.data();
+            ex.w2_scale = w2_sc.data();
+            ex.w13_factor = w13_fac.data();
+            ex.w2_factor = w2_fac.data();
+        }
+        const std::array<std::size_t, k_spill_planes> strides{
+            wf13_0.data.size(),
+            fmt == Fmt::nvfp4 ? wf13_0.scale_u8.size() : 0u,
+            fmt == Fmt::nvfp4 ? sizeof(float) : 0u,
+            wf2_0.data.size(),
+            fmt == Fmt::nvfp4 ? wf2_0.scale_u8.size() : 0u,
+            fmt == Fmt::nvfp4 ? sizeof(float) : 0u,
+            0u,
+            0u,
+        };
+
+        kernels::MoeShape shape{};
+        shape.hidden = hidden;
+        shape.inter = inter;
+        shape.experts = experts;
+        shape.top_k = 2;
+        shape.softcap_act = false;
+
+        std::vector<float> x(2u * hidden, 0.25f);
+        std::vector<float> out(4u * hidden, 0.0f);
+        const std::array<int32_t, 4> ids{0, 1, 1, -1};
+        pool.run_layer(ex, shape, strides, 0, ids, x, out);
+        pool.run_layer(ex, shape, strides, 2, ids, x, out);
+        for (float v : out) SEPPIA_TEST_CHECK(std::isfinite(v));
+
+        const std::array<int32_t, 4> bad_abort{experts, 1, 0, -1};
+        SEPPIA_TEST_THROWS(pool.run_layer(ex, shape, strides, 2, bad_abort, x, out),
+                           std::runtime_error);
+        pool.run_layer(ex, shape, strides, 2, ids, x, out);
+        SEPPIA_TEST_CHECK(std::isfinite(out[0]));
+
+        auto trunc = strides;
+        trunc[3] = strides[3] - 1u;
+        SEPPIA_TEST_THROWS(pool.run_layer(ex, shape, trunc, 1, ids, x, out), std::runtime_error);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -1805,5 +2376,8 @@ int main() {
         test_format_bit_traps_and_ubsan_edges();
         test_supports_predicates_and_cpuid_matrix();
         test_concurrent_8thread_hammer();
+        test_expert_pool_all29_and_heterogeneous_e2e();
+        test_isa_selection_sigill_guard_and_host_va_resolution();
+        test_exact_w2_warm_and_unhappy_mid_epoch_abort();
     });
 }
