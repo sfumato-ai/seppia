@@ -437,7 +437,11 @@ void test_windows_live_pin_budget_no_cliff_and_commit_bound() {
     SEPPIA_TEST_EQ(vram::probe_host_budget(win48, 0, 24 * k_gib, 2 * k_gib, false, true, true),
                    std::size_t{0});
     SEPPIA_TEST_EQ(vram::host_pin_headroom_bytes(0, 2 * k_gib, true), std::size_t{0});
-    SEPPIA_TEST_EQ(vram::host_pin_headroom_bytes(2 * k_gib, 0, true), 512 * k_mib);
+    SEPPIA_TEST_EQ(vram::host_pin_headroom_bytes(2 * k_gib, 0, true), 2 * k_gib);
+    SEPPIA_TEST_EQ(vram::host_pin_headroom_bytes(8 * k_mib, 2 * k_mib, false), 1 * k_gib);
+    const HostMemInfo tiny_linux{8 * k_mib, 8 * k_mib, 8 * k_mib, 0};
+    SEPPIA_TEST_EQ(vram::probe_host_budget(tiny_linux, 0, 4 * k_mib, 2 * k_mib, false, false, false),
+                   std::size_t{0});
 
     constexpr std::size_t k_max = std::numeric_limits<std::size_t>::max();
     const HostMemInfo max_mem{k_max, k_max, k_max, 0};

@@ -124,10 +124,6 @@ constexpr std::size_t host_pin_headroom_bytes(std::size_t total_ram_bytes,
                                               std::size_t pin_headroom_bytes,
                                               bool is_windows) noexcept {
     if (total_ram_bytes == 0) return 0;
-    constexpr std::size_t k_small_host_bytes = std::size_t{4} << 30;
-    if (total_ram_bytes < k_small_host_bytes) {
-        return std::max(pin_headroom_bytes, total_ram_bytes / 4);
-    }
     if (is_windows) {
         constexpr std::size_t k_win_min_headroom_bytes = std::size_t{2} << 30;
         constexpr std::size_t k_win_max_headroom_bytes = std::size_t{8} << 30;
