@@ -491,6 +491,8 @@ ArchConfig parse_arch_json(const JsonProbeView& view) {
     cfg.kv_heads = json_int(text, "n_kv_heads", json_int(text, "num_key_value_heads", cfg.kv_heads));
     cfg.head_dim = json_int(text, "head_dim", cfg.head_dim);
     cfg.rms_norm_eps = json_float(text, "norm_eps", json_float(text, "rms_norm_eps", cfg.rms_norm_eps));
+    cfg.max_position_embeddings =
+        json_int(text, "max_position_embeddings", cfg.max_position_embeddings);
     cfg.rope_theta = json_float(text, "rope_theta", cfg.rope_theta);
     cfg.rope_kind = RopeKind::none;
     cfg.rotary_dim = 0;

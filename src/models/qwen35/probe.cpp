@@ -164,7 +164,10 @@ gpu::ModelFootprint probe_footprint(const FootprintProbeInput& in) {
     gpu::ModelFootprint fp = probe_standard_footprint(
         eff, k_qwen35_schema, nullptr, select, {.reload_tied_head = true, .native_host_only = true}, adapters);
     const int eff_prefill_chunk =
-        std::clamp(in.profile.prefill_chunk_tokens, 64, k_max_prefill_chunk_tokens);
+        cfg.max_position_embeddings > 0
+            ? std::clamp(in.profile.prefill_chunk_tokens, 64,
+                         std::max(64, cfg.max_position_embeddings))
+            : std::max(64, in.profile.prefill_chunk_tokens);
     const std::size_t full_prefill_bytes =
         estimate_prefill_scratch_bytes(eff_prefill_chunk, cfg.hidden);
     const std::size_t minimum = std::max(

@@ -484,6 +484,7 @@ gpu::CtxLimit compute_path_ctx(const Options& opt, std::size_t longest_prompt, i
         longest_prompt + static_cast<std::size_t>(std::max(0, path_tokens)) + 64u;
     const int needed = static_cast<int>(((total + 4095u) / 4096u) * 4096u);
     if (opt.overrides.ctx.has_value() && opt.overrides.ctx->mode == gpu::CtxMode::auto_fit) {
+        if (opt.overrides.ctx->is_uncapped_auto()) return gpu::CtxLimit::auto_uncapped();
         return gpu::CtxLimit{gpu::CtxMode::auto_fit, std::max(opt.overrides.ctx->tokens, needed)};
     }
     const int cur = opt.overrides.ctx.has_value() ? opt.overrides.ctx->tokens : 8192;

@@ -135,7 +135,7 @@ Profile build_preset(const Facts& facts, Preset preset, Support support, const M
             p.precision.paths.moe_down_mxfp8 = MoeDownPath::fused_persistent;
             p.precision.paths.prefill_gemm = PrefillGemmPath::heuristic;
             p.precision.paths.sliding_prefill = SlidingPrefillPath::whole_chunk;
-            p.ctx = CtxLimit{CtxMode::auto_fit, 512000};
+            p.ctx = CtxLimit::auto_uncapped();
             p.prefill_chunk_tokens = default_sub30g_prefill_chunk(facts, model);
             p.drafter = draft::Kind::dspark;
             p.is_embed_host = true;
@@ -149,7 +149,7 @@ Profile build_preset(const Facts& facts, Preset preset, Support support, const M
             p.precision.paths.moe_down_mxfp8 = MoeDownPath::split_k;
             p.precision.paths.prefill_gemm = PrefillGemmPath::pinned_algo;
             p.precision.paths.sliding_prefill = SlidingPrefillPath::split_1024_l2;
-            p.ctx = CtxLimit{CtxMode::auto_fit, 512000};
+            p.ctx = CtxLimit::auto_uncapped();
             p.prefill_chunk_tokens = default_sub30g_prefill_chunk(facts, model);
             p.drafter = draft::Kind::dspark;
             p.is_embed_host = true;
@@ -166,7 +166,7 @@ Profile build_preset(const Facts& facts, Preset preset, Support support, const M
                 (facts.l2_bytes == 0 || facts.l2_bytes >= slide_bias_1024_bytes(model))
                     ? SlidingPrefillPath::split_1024_l2
                     : SlidingPrefillPath::whole_chunk;
-            p.ctx = CtxLimit{CtxMode::auto_fit, 512000};
+            p.ctx = CtxLimit::auto_uncapped();
             p.prefill_chunk_tokens = default_120_prefill_chunk(model);
             p.drafter = draft::Kind::dspark;
             p.is_embed_host = false;
@@ -178,8 +178,7 @@ Profile build_preset(const Facts& facts, Preset preset, Support support, const M
                 p.precision.dense =
                     facts.has_fp8 ? weights::DenseFormat::fp8 : weights::DenseFormat::bf16;
                 p.precision.kv = facts.has_fp8 ? kv::Format::fp8 : kv::Format::int8;
-                p.ctx = CtxLimit{CtxMode::auto_fit,
-                                 facts.vram_bytes >= 64 * k_gib ? 524288 : 512000};
+                p.ctx = CtxLimit::auto_uncapped();
                 p.prefill_chunk_tokens = (facts.cc() >= 120)
                                              ? default_120_prefill_chunk(model)
                                              : (facts.vram_bytes >= 48 * k_gib ? 4096 : 2048);
@@ -191,7 +190,7 @@ Profile build_preset(const Facts& facts, Preset preset, Support support, const M
                                         ? weights::DenseFormat::fp8
                                         : weights::DenseFormat::int8;
                 p.precision.kv = kv::Format::k8v4;
-                p.ctx = CtxLimit{CtxMode::auto_fit, 512000};
+                p.ctx = CtxLimit::auto_uncapped();
                 p.prefill_chunk_tokens = default_sub30g_prefill_chunk(facts, model);
                 p.drafter = draft::Kind::dspark;
                 p.is_embed_host = true;
@@ -305,7 +304,7 @@ Profile pick(const Facts& facts, Preset preset, const Overrides& overrides, cons
         p.precision.draft = *overrides.draft;
     }
     if (overrides.ctx) {
-        if (overrides.ctx->tokens < k_min_ctx_tokens) {
+        if (!overrides.ctx->is_uncapped_auto() && overrides.ctx->tokens < k_min_ctx_tokens) {
             throw std::invalid_argument("gpu::pick: ctx tokens must be >= 16");
         }
         p.ctx = *overrides.ctx;

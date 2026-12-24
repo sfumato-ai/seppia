@@ -34,7 +34,6 @@ inline constexpr int k_shared_inter = 512;
 inline constexpr int k_max_decode_m = 8;
 inline constexpr int k_max_step_rows = 128;
 inline constexpr int k_graph_top_k = kernels::head::pruned::k_max_top_k;
-inline constexpr int k_max_prefill_chunk_tokens = 16384;
 inline constexpr int k_min_vram_clamped_chunk = 512;
 
 inline constexpr std::string_view k_supported_kv_formats =

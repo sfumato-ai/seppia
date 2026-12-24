@@ -1812,7 +1812,7 @@ std::size_t Qwen35Runtime::measure_prefill_scratch_bytes(int chunk_tokens, int m
 void Qwen35Runtime::allocate_scratch() {
     ensure_decode_scratch();
 
-    int cap = std::clamp(cfg_.profile.prefill_chunk_tokens, 64, k_max_prefill_chunk_tokens);
+    int cap = std::max(64, cfg_.profile.prefill_chunk_tokens);
     if (state_->max_ctx > 0) cap = std::min(cap, state_->max_ctx);
     const int init_kv_len = state_->max_ctx > 0 ? std::min(state_->max_ctx, 4096) : 4096;
     auto measure_peak = [&](int cap_m) -> std::size_t {

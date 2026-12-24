@@ -667,7 +667,9 @@ void Qwen35Runtime::init_batch_pool(const PoolConfig& cfg) {
     state_->prefill_tok_cap = 0;
     state_->rope_pos_delta.fill(0);
 
-    const int tok_cap = k_max_prefill_chunk_tokens;
+    const int tok_cap = std::max(
+        64, state_->max_ctx > 0 ? std::min(cfg_.profile.prefill_chunk_tokens, state_->max_ctx)
+                                : cfg_.profile.prefill_chunk_tokens);
     const std::size_t slot_bytes =
         math::align_up(static_cast<std::size_t>(tok_cap) * sizeof(int32_t), k_align);
     if (auto p = cuda::try_pin(2u * slot_bytes)) {

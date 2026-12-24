@@ -143,6 +143,7 @@ constexpr ModelConfig default_config() noexcept {
         .yarn_beta_slow = k_yarn_beta_slow,
         .yarn_mscale = k_yarn_mscale,
         .orig_max_pos = k_orig_max_pos,
+        .max_position_embeddings = k_max_context_tokens,
         .rope_theta = k_rope_theta_local,
         .rms_norm_eps = k_rms_norm_eps,
         .rope_kind = RopeKind::interleaved,

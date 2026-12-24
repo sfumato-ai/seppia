@@ -78,16 +78,29 @@ Options parse_engine_args(const std::vector<const char*>& args) {
 }
 
 void test_ctx_and_budget_parsers() {
+    SEPPIA_TEST_CHECK(parse_ctx_limit("auto") == gpu::CtxLimit::auto_uncapped());
+    SEPPIA_TEST_CHECK(parse_ctx_limit("auto").is_uncapped_auto());
     struct CtxCase { const char* s; gpu::CtxMode mode; int tokens; };
-    for (const CtxCase& tc : {CtxCase{"auto", gpu::CtxMode::auto_fit, 512000},
-                              {"auto:131072", gpu::CtxMode::auto_fit, 131072},
+    for (const CtxCase& tc : {CtxCase{"auto:131072", gpu::CtxMode::auto_fit, 131072},
                               {"65536", gpu::CtxMode::fixed, 65536}}) {
         const auto c = parse_ctx_limit(tc.s);
         SEPPIA_TEST_CHECK(c.mode == tc.mode);
+        SEPPIA_TEST_CHECK(!c.is_uncapped_auto());
         SEPPIA_TEST_EQ(c.tokens, tc.tokens);
     }
-    for (const char* bad : {"0", "-16", "auto:0", "bogus"}) {
+    for (const char* bad : {"0", "15", "-16", "auto:0", "auto:15", "auto:-1", "bogus"}) {
         SEPPIA_TEST_THROWS(parse_ctx_limit(bad), std::invalid_argument);
+    }
+    {
+        Options bad_opt{};
+        bad_opt.overrides.ctx = gpu::CtxLimit{gpu::CtxMode::fixed, 0};
+        SEPPIA_TEST_THROWS(validate_options(bad_opt), std::invalid_argument);
+        bad_opt.overrides.ctx = gpu::CtxLimit{gpu::CtxMode::fixed, 15};
+        SEPPIA_TEST_THROWS(validate_options(bad_opt), std::invalid_argument);
+        bad_opt.overrides.ctx = gpu::CtxLimit{gpu::CtxMode::auto_fit, 0};
+        SEPPIA_TEST_THROWS(validate_options(bad_opt), std::invalid_argument);
+        bad_opt.overrides.ctx = gpu::CtxLimit::auto_uncapped();
+        validate_options(bad_opt);
     }
 
     tier::Settings t{};

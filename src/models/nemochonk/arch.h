@@ -327,6 +327,7 @@ constexpr ModelConfig default_nano_model_config() noexcept {
         .indexer_budget = k_idx_topk,
         .indexer_compress_ratio = k_idx_compress,
         .routed_scaling_factor = k_routed_scale,
+        .max_position_embeddings = k_max_ctx_tokens,
         .rope_theta = 10000.0f,
         .rms_norm_eps = k_rms_norm_eps,
         .rope_kind = RopeKind::none,

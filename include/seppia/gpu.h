@@ -67,6 +67,15 @@ enum class CtxMode : uint8_t {
 struct CtxLimit {
     CtxMode mode = CtxMode::fixed;
     int tokens = 65536;
+    bool is_uncapped = false;
+
+    static constexpr CtxLimit auto_uncapped() noexcept {
+        return CtxLimit{CtxMode::auto_fit, 0, true};
+    }
+
+    constexpr bool is_uncapped_auto() const noexcept {
+        return mode == CtxMode::auto_fit && is_uncapped;
+    }
 
     constexpr bool operator==(const CtxLimit&) const noexcept = default;
 };

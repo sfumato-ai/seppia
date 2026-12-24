@@ -27,7 +27,6 @@
 namespace seppia {
 namespace {
 
-constexpr int k_default_auto_ctx_cap_tokens = 512000;
 constexpr int k_min_ctx_tokens = 16;
 constexpr int k_max_draft_tokens = 16;
 
@@ -245,16 +244,16 @@ gpu::CtxLimit parse_ctx_limit(std::string_view spec) {
     const std::string lower = parse::ascii_lower(parse::trim_ascii(spec));
     if (lower.empty()) parse::fail("ctx", spec, "empty context limit");
     if (lower == "auto") {
-        return gpu::CtxLimit{gpu::CtxMode::auto_fit, k_default_auto_ctx_cap_tokens};
+        return gpu::CtxLimit::auto_uncapped();
     }
     if (lower.starts_with("auto:")) {
         const std::string_view cap_str = std::string_view(lower).substr(5);
         const int cap = parse::number<int>("ctx", spec, cap_str);
-        if (cap <= 0) parse::fail("ctx", spec, "auto cap must be positive");
+        if (cap < k_min_ctx_tokens) parse::fail("ctx", spec, "auto cap must be >= 16");
         return gpu::CtxLimit{gpu::CtxMode::auto_fit, cap};
     }
     const int tokens = parse::number<int>("ctx", spec, lower);
-    if (tokens <= 0) parse::fail("ctx", spec, "must be positive or 'auto'");
+    if (tokens < k_min_ctx_tokens) parse::fail("ctx", spec, "must be >= 16 or 'auto'");
     return gpu::CtxLimit{gpu::CtxMode::fixed, tokens};
 }
 
@@ -779,8 +778,9 @@ void validate_options(const Options& options) {
         options.kv_pool_floor_tokens > *options.kv_pool_tokens) {
         throw std::invalid_argument("kv_pool_floor_tokens must be <= kv_pool_tokens");
     }
-    if (options.overrides.ctx.has_value() && options.overrides.ctx->tokens <= 0) {
-        throw std::invalid_argument("--ctx tokens must be positive");
+    if (options.overrides.ctx.has_value() && !options.overrides.ctx->is_uncapped_auto() &&
+        options.overrides.ctx->tokens < k_min_ctx_tokens) {
+        throw std::invalid_argument("--ctx tokens must be >= 16");
     }
     if (options.overrides.prefill_chunk_tokens.has_value() &&
         *options.overrides.prefill_chunk_tokens <= 0) {
@@ -1190,8 +1190,13 @@ models::RuntimeConfig build_runtime_config(const MemoryPlanResult& selection,
     }
     cfg.vram_floor_bytes =
         !memory_plan.cards.empty() ? memory_plan.cards[0].vram_floor_bytes : std::size_t{0};
-    const int ctx_tokens = memory_plan.fitted_ctx_tokens > 0 ? memory_plan.fitted_ctx_tokens
-                                                             : resolved.profile.ctx.tokens;
+    const int ctx_tokens =
+        memory_plan.fitted_ctx_tokens > 0
+            ? memory_plan.fitted_ctx_tokens
+            : (resolved.profile.ctx.is_uncapped_auto()
+                   ? (cfg.model.max_position_embeddings > 0 ? cfg.model.max_position_embeddings
+                                                            : 65536)
+                   : resolved.profile.ctx.tokens);
     cfg.max_ctx_tokens = ctx_tokens;
     cfg.cap_ctx_tokens = ctx_tokens;
     cfg.use_cuda_graphs = resolved.options.use_cuda_graphs;
@@ -1218,7 +1223,7 @@ bool requires_drafter(const Options& options) {
 gpu::MemoryPlan place_dflash2(const PlanHardware& hw, gpu::ModelFootprint& fp,
                              const gpu::PlanRequest& req, const draft::Settings& settings,
                              int target_vocab, const dflash2::Config& config) {
-    const auto limit = req.context_limit(fp);
+    const auto limit = req.context_limit(fp, hw.devices.front().total_vram_bytes);
     dflash2::PlacementInput input{
         .drafter_path = *settings.weights_path,
         .facts = hw.devices.front().facts,
@@ -1250,7 +1255,7 @@ gpu::MemoryPlan place_dflash2(const PlanHardware& hw, gpu::ModelFootprint& fp,
             gpu::MemoryPlan resized_best{};
             const gpu::Interval span{k_min_ctx_tokens, cap, true};
             const auto best_tokens = gpu::largest_fitting({&span, 1}, [&](int tokens) {
-                trial.ctx.tokens = tokens;
+                trial.ctx = gpu::CtxLimit{gpu::CtxMode::auto_fit, tokens};
                 for (auto& choice : fp.drafter.choices) {
                     choice = dflash2::resize_placement(config, choice, tokens);
                 }

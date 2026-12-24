@@ -14,6 +14,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <optional>
 #include <span>
 #include <string>
@@ -299,8 +300,24 @@ struct PlanRequest {
     bool charge_park_bounce = false;
     bool charge_blas_workspace = false;
 
-    constexpr CtxLimit context_limit(const ModelFootprint& fp) const noexcept {
+    constexpr CtxLimit context_limit(const ModelFootprint& fp,
+                                     std::size_t primary_vram_bytes = 0) const noexcept {
         if (kv_pool_tokens) return {CtxMode::fixed, *kv_pool_tokens};
+        if (ctx.is_uncapped_auto()) {
+            if (fp.max_position_embeddings > 0) {
+                return {CtxMode::auto_fit, fp.max_position_embeddings};
+            }
+            int vram_cap_tokens = 0;
+            if (primary_vram_bytes > 0) {
+                for (const KvFormatFootprint& kv : fp.kv_by_format) {
+                    if (kv.page_tokens <= 0 || kv.bytes_per_page() == 0) continue;
+                    const int max_pages = std::numeric_limits<int>::max() / kv.page_tokens;
+                    const int fit_pages = kv.fitting_pages(primary_vram_bytes, max_pages);
+                    vram_cap_tokens = std::max(vram_cap_tokens, fit_pages * kv.page_tokens);
+                }
+            }
+            return {CtxMode::auto_fit, std::max(16, vram_cap_tokens)};
+        }
         if (ctx.mode == CtxMode::auto_fit && fp.max_position_embeddings > 0 &&
             fp.max_position_embeddings < ctx.tokens) {
             return {CtxMode::auto_fit, fp.max_position_embeddings};

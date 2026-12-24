@@ -125,7 +125,9 @@ std::string validate_inputs(std::span<const DeviceSnapshot> devices,
                    " exceeds total_vram_bytes";
         }
     }
-    if (request.ctx.tokens < k_min_ctx_tokens) return "ctx.tokens must be >= 16";
+    if (!request.ctx.is_uncapped_auto() && request.ctx.tokens < k_min_ctx_tokens) {
+        return "ctx.tokens must be >= 16";
+    }
     if (request.max_batch_slots < 1) return "max_batch_slots must be >= 1";
     if (request.max_decode_m < 1) return "max_decode_m must be >= 1";
     if (request.kv_pool_tokens && *request.kv_pool_tokens < k_min_ctx_tokens) {
@@ -1273,95 +1275,111 @@ struct PlannerState {
             const bool is_permitted = format_rank == 0 || !request.is_kv_format_explicit;
             const std::size_t profile_order =
                 add(mul(format_rank, kv::k_format_count), variant.profile_order);
-            const auto check_competitive = [&]() {
+            const auto check_competitive = [&](int cap_tokens) {
                 const Preference& winner_pref = best.selected.preference;
-                return is_permitted && (!best.is_feasible || best.fitted_ctx_tokens < target.tokens ||
+                return is_permitted && (!best.is_feasible || best.fitted_ctx_tokens < cap_tokens ||
                                         profile_order <= winner_pref.profile_order);
             };
-            bool is_competitive = check_competitive();
-            if (!is_competitive && format_max_ctx == target.tokens) continue;
-
-            int min_ctx = std::max(k_min_ctx_tokens, request.kv_pool_floor_tokens);
-            if (!is_competitive) min_ctx = std::max(min_ctx, format_max_ctx + 1);
-            if (target.mode == CtxMode::fixed && !request.pressures.empty()) {
-                min_ctx = target.tokens;
+            int format_target_tokens = target.tokens;
+            if (request.ctx.is_uncapped_auto() && footprint.max_position_embeddings <= 0) {
+                const KvFormatFootprint& kv_fmt =
+                    footprint.kv_by_format[static_cast<std::size_t>(format)];
+                if (kv_fmt.page_tokens > 0 && kv_fmt.bytes_per_page() > 0) {
+                    const int max_pages = std::numeric_limits<int>::max() / kv_fmt.page_tokens;
+                    const int fit_pages =
+                        kv_fmt.fitting_pages(devices.front().total_vram_bytes, max_pages);
+                    format_target_tokens =
+                        std::max(k_min_ctx_tokens,
+                                 std::min(target.tokens, fit_pages * kv_fmt.page_tokens));
+                }
             }
-            if (min_ctx > target.tokens) continue;
-            const int max_ctx =
-                minimum_only && target.mode == CtxMode::auto_fit ? min_ctx : target.tokens;
 
             if (request.kv_resident_mode != KvResidentMode::fixed) {
-                const auto fits_context = [&](int ctx_tokens) {
-                    if (evaluate_candidate(variant, placement, floor_inventory, format, format_rank,
-                                           ctx_tokens, 0, false, false, true)) {
-                        return true;
-                    }
-                    if (!is_coupled_hybrid) return false;
-                    for (int prefix = 1; prefix <= extra_slots; ++prefix) {
-                        if (evaluate_candidate(variant, placement,
-                                               build_inventory(placement, schedule, prefix), format,
-                                               format_rank, ctx_tokens, prefix, false, false,
-                                               true)) {
+                const bool is_vram_competitive = check_competitive(format_target_tokens);
+                int min_ctx = std::max(k_min_ctx_tokens, request.kv_pool_floor_tokens);
+                if (!is_vram_competitive) min_ctx = std::max(min_ctx, format_max_ctx + 1);
+                if (target.mode == CtxMode::fixed && !request.pressures.empty()) {
+                    min_ctx = format_target_tokens;
+                }
+                if ((is_vram_competitive || format_max_ctx != format_target_tokens) &&
+                    min_ctx <= format_target_tokens) {
+                    const int max_ctx = minimum_only && target.mode == CtxMode::auto_fit
+                                            ? min_ctx
+                                            : format_target_tokens;
+                    const auto fits_context = [&](int ctx_tokens) {
+                        if (evaluate_candidate(variant, placement, floor_inventory, format,
+                                               format_rank, ctx_tokens, 0, false, false, true)) {
                             return true;
                         }
-                    }
-                    return false;
-                };
-                const Interval ctx_range{min_ctx, max_ctx, true};
-                const auto fitted_ctx = largest_fitting({&ctx_range, 1}, fits_context);
-                if (fitted_ctx) {
-                    format_max_ctx = std::max(format_max_ctx, *fitted_ctx);
-                    const Preference& winner_pref = best.selected.preference;
-                    const bool skip_full =
-                        !is_competitive ||
-                        (target.mode == CtxMode::fixed && *fitted_ctx != target.tokens) ||
-                        (best.is_feasible &&
-                         (*fitted_ctx < best.fitted_ctx_tokens ||
-                          (*fitted_ctx == best.fitted_ctx_tokens &&
-                           (profile_order > winner_pref.profile_order ||
-                            (profile_order == winner_pref.profile_order && !request.pool_limits &&
-                             (variant.dispatch_order > winner_pref.dispatch_order ||
-                              (variant.dispatch_order == winner_pref.dispatch_order &&
-                               best.selected.capacity.is_fully_resident &&
-                               !best.selected.preference.uses_kv_resident)))))));
-                    if (!skip_full) {
-                        if (extra_slots == 0) {
-                            evaluate_candidate(variant, placement, floor_inventory, format,
-                                               format_rank, *fitted_ctx, 0, true, true, false);
-                        } else if (is_coupled_hybrid) {
-                            const Interval prefix_range{0, extra_slots, false};
-                            const auto winning_prefix =
-                                largest_fitting({&prefix_range, 1}, [&](int prefix) {
-                                    return evaluate_candidate(
-                                        variant, placement,
-                                        build_inventory(placement, schedule, prefix), format,
-                                        format_rank, *fitted_ctx, prefix, true, false, true);
-                                });
-                            if (winning_prefix) {
-                                evaluate_candidate(
-                                    variant, placement,
-                                    build_inventory(placement, schedule, *winning_prefix), format,
-                                    format_rank, *fitted_ctx, *winning_prefix, true, true, false);
+                        if (!is_coupled_hybrid) return false;
+                        for (int prefix = 1; prefix <= extra_slots; ++prefix) {
+                            if (evaluate_candidate(variant, placement,
+                                                   build_inventory(placement, schedule, prefix),
+                                                   format, format_rank, ctx_tokens, prefix, false,
+                                                   false, true)) {
+                                return true;
                             }
-                        } else {
-                            PoolConfig protected_pool{};
-                            if (evaluate_candidate(variant, placement, floor_inventory, format,
-                                                   format_rank, *fitted_ctx, 0, true, false, true,
-                                                   nullptr, &protected_pool)) {
-                                const Interval prefix_range{1, extra_slots, true};
+                        }
+                        return false;
+                    };
+                    const Interval ctx_range{min_ctx, max_ctx, true};
+                    const auto fitted_ctx = largest_fitting({&ctx_range, 1}, fits_context);
+                    if (fitted_ctx) {
+                        format_max_ctx = std::max(format_max_ctx, *fitted_ctx);
+                        const Preference& winner_pref = best.selected.preference;
+                        const bool skip_full =
+                            !is_vram_competitive ||
+                            (target.mode == CtxMode::fixed && *fitted_ctx != target.tokens) ||
+                            (best.is_feasible &&
+                             (*fitted_ctx < best.fitted_ctx_tokens ||
+                              (*fitted_ctx == best.fitted_ctx_tokens &&
+                               (profile_order > winner_pref.profile_order ||
+                                (profile_order == winner_pref.profile_order &&
+                                 !request.pool_limits &&
+                                 (variant.dispatch_order > winner_pref.dispatch_order ||
+                                  (variant.dispatch_order == winner_pref.dispatch_order &&
+                                   best.selected.capacity.is_fully_resident &&
+                                   !best.selected.preference.uses_kv_resident)))))));
+                        if (!skip_full) {
+                            if (extra_slots == 0) {
+                                evaluate_candidate(variant, placement, floor_inventory, format,
+                                                   format_rank, *fitted_ctx, 0, true, true, false);
+                            } else if (is_coupled_hybrid) {
+                                const Interval prefix_range{0, extra_slots, false};
                                 const auto winning_prefix =
                                     largest_fitting({&prefix_range, 1}, [&](int prefix) {
                                         return evaluate_candidate(
                                             variant, placement,
                                             build_inventory(placement, schedule, prefix), format,
-                                            format_rank, *fitted_ctx, prefix, false, false, true,
-                                            &protected_pool);
+                                            format_rank, *fitted_ctx, prefix, true, false, true);
                                     });
-                                const int chosen_prefix = winning_prefix.value_or(0);
-                                evaluate_candidate(
-                                    variant, placement,
-                                    build_inventory(placement, schedule, chosen_prefix), format,
-                                    format_rank, *fitted_ctx, chosen_prefix, true, true, false);
+                                if (winning_prefix) {
+                                    evaluate_candidate(
+                                        variant, placement,
+                                        build_inventory(placement, schedule, *winning_prefix),
+                                        format, format_rank, *fitted_ctx, *winning_prefix, true,
+                                        true, false);
+                                }
+                            } else {
+                                PoolConfig protected_pool{};
+                                if (evaluate_candidate(variant, placement, floor_inventory, format,
+                                                       format_rank, *fitted_ctx, 0, true, false,
+                                                       true, nullptr, &protected_pool)) {
+                                    const Interval prefix_range{1, extra_slots, true};
+                                    const auto winning_prefix =
+                                        largest_fitting({&prefix_range, 1}, [&](int prefix) {
+                                            return evaluate_candidate(
+                                                variant, placement,
+                                                build_inventory(placement, schedule, prefix),
+                                                format, format_rank, *fitted_ctx, prefix, false,
+                                                false, true, &protected_pool);
+                                        });
+                                    const int chosen_prefix = winning_prefix.value_or(0);
+                                    evaluate_candidate(
+                                        variant, placement,
+                                        build_inventory(placement, schedule, chosen_prefix), format,
+                                        format_rank, *fitted_ctx, chosen_prefix, true, true, false);
+                                }
                             }
                         }
                     }
@@ -1377,7 +1395,7 @@ struct PlannerState {
                 is_kv_supported(fmt_layout);
             if (!can_kv_res) continue;
 
-            is_competitive = check_competitive();
+            const bool is_competitive = check_competitive(target.tokens);
             if (!is_competitive && format_max_ctx == target.tokens) continue;
 
             const int min_slots = request.is_max_batch_explicit ? request.max_batch_slots : 1;
@@ -1537,7 +1555,8 @@ struct PlannerState {
     }
 
     MemoryPlan choose(kv::Format preferred_format) {
-        const CtxLimit target = request.context_limit(footprint);
+        const CtxLimit target =
+            request.context_limit(footprint, devices.front().total_vram_bytes);
         std::vector<kv::Format> formats{preferred_format};
         for (std::size_t idx = 0; idx < kv::k_format_count; ++idx) {
             const auto candidate_format = static_cast<kv::Format>(idx);
