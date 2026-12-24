@@ -65,8 +65,10 @@ constexpr SuffixPoolSizing plan_suffix_pool_sizing(int max_ctx_tokens, int reque
     if (suffix_index_ram_bytes(solo_cap) > solo_budget) {
         const std::size_t tok_budget =
             solo_budget > k_bucket_bytes ? (solo_budget - k_bucket_bytes) : 0u;
-        solo_cap = std::clamp(static_cast<int>(tok_budget / k_per_tok_bytes),
-                              k_suffix_min_hist_tokens, target_ctx);
+        const std::size_t fit_tokens = std::clamp<std::size_t>(
+            tok_budget / k_per_tok_bytes, static_cast<std::size_t>(k_suffix_min_hist_tokens),
+            static_cast<std::size_t>(target_ctx));
+        solo_cap = static_cast<int>(fit_tokens);
     }
 
     if (req_slots <= 1) {
@@ -83,9 +85,9 @@ constexpr SuffixPoolSizing plan_suffix_pool_sizing(int max_ctx_tokens, int reque
 
     int fitted = req_slots;
     if (extra_slots * min_slot_bytes > extra_budget) {
-        const int fit_extra =
-            static_cast<int>(extra_budget / std::max<std::size_t>(min_slot_bytes, 1u));
-        fitted = std::max(1, 1 + fit_extra);
+        const std::size_t fit_extra =
+            extra_budget / std::max<std::size_t>(min_slot_bytes, 1u);
+        fitted = std::max(1, 1 + static_cast<int>(std::min(fit_extra, extra_slots)));
     }
     int slot_cap = solo_cap;
     if (fitted > 1) {
@@ -93,8 +95,10 @@ constexpr SuffixPoolSizing plan_suffix_pool_sizing(int max_ctx_tokens, int reque
             extra_budget / static_cast<std::size_t>(fitted - 1);
         const std::size_t tok_budget =
             per_slot_budget > k_bucket_bytes ? (per_slot_budget - k_bucket_bytes) : 0u;
-        slot_cap = std::clamp(static_cast<int>(tok_budget / k_per_tok_bytes),
-                              k_suffix_min_hist_tokens, solo_cap);
+        const std::size_t fit_tokens = std::clamp<std::size_t>(
+            tok_budget / k_per_tok_bytes, static_cast<std::size_t>(k_suffix_min_hist_tokens),
+            static_cast<std::size_t>(solo_cap));
+        slot_cap = static_cast<int>(fit_tokens);
     }
     return SuffixPoolSizing{
         .solo_cap_tokens = solo_cap,

@@ -60,7 +60,7 @@ inline constexpr int k_max_total_slots = k_max_active_slots + k_max_checkpoint_s
 inline constexpr int k_lm_head_strip_rows = 8;
 inline constexpr int k_evict_tree_m = draft::DraftPolicy::k_evict_tree_rows;
 inline constexpr int k_graph_top_k = kernels::head::pruned::k_max_top_k;
-inline constexpr int k_step_graph_cache_cap = 160;
+inline constexpr int k_step_graph_cache_cap = 256;
 inline constexpr int k_short_prefill_tokens = 16;
 
 struct StepInDev {

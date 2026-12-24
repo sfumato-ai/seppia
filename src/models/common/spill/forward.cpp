@@ -1545,7 +1545,7 @@ void SpillMoe::begin_window(Stream compute_stream) {
 
 void SpillMoe::record_layer_ring(int layer_index, int rows, const int32_t* ids_dev,
                                  int32_t* remapped_ids_dev, const uint16_t* x_bf16_dev,
-                                 Stream moe_stream, bool enable_pdl) {
+                                 Stream moe_stream, bool enable_pdl, bool record_log) {
     SEPPIA_CHECK(impl_ != nullptr, "SpillMoe::record_layer_ring: null instance");
     Impl& impl = *impl_;
     SEPPIA_CHECK(layer_index >= 0 && static_cast<std::size_t>(layer_index) < impl.layers.size(),
@@ -1561,7 +1561,8 @@ void SpillMoe::record_layer_ring(int layer_index, int rows, const int32_t* ids_d
     args.slot_table_dev = static_cast<const int32_t*>(impl.d_tab_all.data()) + lr.tab_offset;
     args.ids_dev = ids_dev;
     args.remapped_ids_dev = remapped_ids_dev;
-    args.log_dst_dev = static_cast<int32_t*>(impl.d_log_all.data()) + lr.log_offset;
+    args.log_dst_dev =
+        record_log ? (static_cast<int32_t*>(impl.d_log_all.data()) + lr.log_offset) : nullptr;
     args.x_bf16_dev = x_bf16_dev;
     args.seq_dev = static_cast<uint32_t*>(impl.d_seq.data());
     args.bell_dev = impl.bell_dev();
@@ -1573,7 +1574,7 @@ void SpillMoe::record_layer_ring(int layer_index, int rows, const int32_t* ids_d
 void SpillMoe::record_layer_merge(int layer_index, int rows, const int32_t* ids_dev,
                                   const float* wts_dev, float* out_f32_dev, bool is_per_slot_output,
                                   const void* next_dense_weight, std::size_t next_dense_bytes,
-                                  Stream moe_stream, bool enable_pdl) {
+                                  Stream moe_stream, bool enable_pdl, bool record_done_event) {
     SEPPIA_CHECK(impl_ != nullptr, "SpillMoe::record_layer_merge: null instance");
     Impl& impl = *impl_;
     SEPPIA_CHECK(layer_index >= 0 && static_cast<std::size_t>(layer_index) < impl.layers.size(),
@@ -1604,8 +1605,10 @@ void SpillMoe::record_layer_merge(int layer_index, int rows, const int32_t* ids_
     args.prefetch_bytes = prefetch_bytes;
     kernels::moe::launch_spill_merge(args, moe_stream, enable_pdl);
 
-    lr.done_ev.record_external(moe_stream);
-    lr.has_done_ev = true;
+    if (record_done_event) {
+        lr.done_ev.record_external(moe_stream);
+        lr.has_done_ev = true;
+    }
 }
 
 void SpillMoe::after_graph_launch(Stream compute_stream) {

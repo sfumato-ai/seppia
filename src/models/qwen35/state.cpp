@@ -410,12 +410,7 @@ void Qwen35Runtime::init_batch_pool(const PoolConfig& cfg) {
     const int max_ctx = bounds.reserved_ctx_tokens;
 
     state_->max_slots = cfg.max_slots;
-    const std::size_t ckpt_bytes = batch_spec().checkpoint_bytes;
-    const std::size_t usable_ckpt_vram =
-        cuda::available_vram_above_floor(-1, cfg_.vram_floor_bytes);
-    state_->checkpoint_slots =
-        models::plan_checkpoint_slots(cfg.checkpoint_slots, ckpt_bytes, usable_ckpt_vram,
-                                      k_max_checkpoint_slots);
+    state_->checkpoint_slots = std::clamp(cfg.checkpoint_slots, 0, k_max_checkpoint_slots);
     state_->total_slots = state_->max_slots + state_->checkpoint_slots;
     state_->max_kv_pages = reserved_pages;
     state_->mapped_kv_pages = initial_pages;

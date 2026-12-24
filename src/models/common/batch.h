@@ -34,17 +34,6 @@ inline constexpr int k_max_active_slots = kernels::k_max_active_slots;
 inline constexpr int k_max_checkpoint_slots = k_max_active_slots;
 inline constexpr int k_max_spec_verify_rows = kernels::k_max_spec_verify_rows;
 
-constexpr int plan_checkpoint_slots(int requested_slots, std::size_t checkpoint_bytes,
-                                    std::size_t usable_vram_bytes,
-                                    int max_slots = k_max_checkpoint_slots) noexcept {
-    const int cap = std::clamp(max_slots, 0, k_max_checkpoint_slots);
-    if (cap <= 0 || requested_slots <= 0) return 0;
-    const int want = std::min(requested_slots, cap);
-    if (checkpoint_bytes == 0 || usable_vram_bytes == 0) return want;
-    const std::size_t fit = usable_vram_bytes / checkpoint_bytes;
-    return static_cast<int>(std::min<std::size_t>(static_cast<std::size_t>(want), fit));
-}
-
 using gpu::floor_verify_bucket_rows;
 using gpu::k_slot_buckets;
 using gpu::k_verify_bucket_rows;

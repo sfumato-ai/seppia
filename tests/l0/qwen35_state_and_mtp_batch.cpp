@@ -160,13 +160,14 @@ void test_step_graph_key_distinctness() {
     base.mode = q35::StepKind::linear_decode;
     base.bucket_slots = 2;
 
-    const std::array<uint8_t, 6> flags = {
+    const std::array<uint8_t, 7> flags = {
         q35::k_step_flag_paged,
         q35::k_step_flag_cvec_steer,
         q35::k_step_flag_has_modifiers,
         q35::k_step_flag_has_bitmask,
         q35::k_step_flag_batch_tree,
         q35::k_step_flag_draft_ctx_proj,
+        q35::k_step_flag_solo_tree,
     };
     for (std::size_t i = 0; i < flags.size(); ++i) {
         q35::StepGraphKey ki = base;
@@ -365,6 +366,263 @@ void run_qwen35_runtime_pack_pages_and_mtp_batch(const GpuContext& ctx,
     std::printf("PASS qwen35 MtpDrafter C=4 realloc, checkpoint & graph replay roundtrip\n");
 }
 
+class MockDenseTreeDrafter final : public draft::Drafter {
+  public:
+    MockDenseTreeDrafter(std::vector<int32_t> target_seq, int vocab_size, bool branching = false)
+        : target_seq_(std::move(target_seq)),
+          vocab_size_(vocab_size),
+          branching_(branching),
+          dev_tree_(sizeof(kernels::TreeSpec)) {}
+
+    draft::Kind kind() const noexcept override { return draft::Kind::mtp; }
+    bool has_taps() const noexcept override { return false; }
+    int max_tokens() const noexcept override { return 7; }
+    int max_verify_nodes() const noexcept override { return 8; }
+    uint64_t fingerprint_hash() const noexcept override { return 0xD35E70EE1234ULL; }
+    bool supports_tree_mode() const noexcept override { return true; }
+
+    draft::Proposal proposal_buffers() const noexcept override {
+        draft::Proposal p{};
+        p.max_tokens = 7;
+        p.tree_spec_dev = dev_tree_.data();
+        return p;
+    }
+
+    void reset(Stream) override { emitted_so_far_ = 0; }
+    void note_prompt(std::span<const int32_t>, const uint16_t*, int, Stream) override {
+        emitted_so_far_ = 0;
+    }
+
+    draft::Proposal propose(int32_t anchor_token, int, float, uint64_t, Stream stream) override {
+        emitted_so_far_ = 1;
+        stage_tree(anchor_token, 1, stream);
+        return proposal_buffers();
+    }
+
+    draft::Proposal advance(std::span<const int32_t> verified_tokens, const int32_t*,
+                            const uint16_t*, int, float, uint64_t, Stream stream) override {
+        emitted_so_far_ += static_cast<int>(verified_tokens.size());
+        const int32_t anchor = verified_tokens.empty() ? 0 : verified_tokens.back();
+        stage_tree(anchor, emitted_so_far_, stream);
+        return proposal_buffers();
+    }
+
+    void finish_round(std::span<const int32_t>, const int32_t*, const uint16_t*, int,
+                      Stream) override {}
+    void save_checkpoint(Stream) override {}
+    void restore_checkpoint(Stream) override {}
+    std::vector<ConstDeviceSpan> checkpoint_read_spans() const override { return {}; }
+    std::vector<DeviceSpan> checkpoint_write_spans() override { return {}; }
+    std::span<const int32_t> context_tokens() const noexcept override { return {}; }
+    bool adopt_checkpoint(std::span<const int32_t>, Stream) override { return true; }
+
+  private:
+    void stage_tree(int32_t anchor, int next_idx, Stream stream) {
+        kernels::TreeSpec& ts = host_tree_;
+        ts = {};
+        ts.num_nodes = 8;
+        ts.max_depth = 3;
+        auto tok_at = [&](int offset) -> int32_t {
+            const int idx = next_idx + offset;
+            if (idx >= 0 && static_cast<std::size_t>(idx) < target_seq_.size()) {
+                return target_seq_[static_cast<std::size_t>(idx)];
+            }
+            return (anchor + 17 + offset * 31) % vocab_size_;
+        };
+        auto decoy = [&](int seed) -> int32_t {
+            int32_t v = (anchor + 97 + seed * 53) % vocab_size_;
+            if (v == tok_at(0)) v = (v + 1) % vocab_size_;
+            return v;
+        };
+        const std::array<int8_t, 8> parents =
+            branching_ ? std::array<int8_t, 8>{-1, 0, 0, 1, 1, 2, 3, 4}
+                       : std::array<int8_t, 8>{-1, 0, 1, 2, 3, 4, 5, 6};
+        const std::array<int8_t, 8> depths =
+            branching_ ? std::array<int8_t, 8>{0, 1, 1, 2, 2, 2, 3, 3}
+                       : std::array<int8_t, 8>{0, 1, 2, 3, 4, 5, 6, 7};
+        const std::array<int32_t, 8> toks =
+            branching_ ? std::array<int32_t, 8>{anchor, tok_at(0), decoy(1), tok_at(1),
+                                                decoy(2), decoy(3), tok_at(2), decoy(4)}
+                       : std::array<int32_t, 8>{anchor, tok_at(0), tok_at(1), tok_at(2),
+                                                decoy(1), decoy(2), decoy(3), decoy(4)};
+        for (int i = 0; i < 8; ++i) {
+            ts.parent[i] = parents[static_cast<std::size_t>(i)];
+            ts.depth[i] = depths[static_cast<std::size_t>(i)];
+            ts.tokens[i] = toks[static_cast<std::size_t>(i)];
+            uint64_t mask = uint64_t{1} << i;
+            int8_t p = ts.parent[i];
+            while (p >= 0) {
+                mask |= uint64_t{1} << p;
+                p = ts.parent[p];
+            }
+            ts.attn_mask[i] = mask;
+        }
+        for (int i = 1; i < 8; ++i) {
+            ts.child_mask[ts.parent[i]] |= uint64_t{1} << i;
+        }
+        CUDA_CHECK(cudaMemcpyAsync(dev_tree_.data(), &ts, sizeof(ts), cudaMemcpyHostToDevice,
+                                   static_cast<cudaStream_t>(stream)));
+    }
+
+    std::vector<int32_t> target_seq_;
+    int vocab_size_ = 0;
+    bool branching_ = false;
+    int emitted_so_far_ = 0;
+    kernels::TreeSpec host_tree_{};
+    cuda::DeviceBuffer dev_tree_;
+};
+
+void test_qwen35_dense_head_tree_verify(const GpuContext& ctx) {
+    const std::filesystem::path gguf_path =
+        std::filesystem::temp_directory_path() / "seppia_l0_qwen35_dense_tree.gguf";
+    const ModelConfig m = make_tiny_qwen35_config();
+    write_tiny_qwen35_mtp_gguf(gguf_path, m);
+
+    models::RuntimeConfig rcfg{};
+    rcfg.model_path = gguf_path;
+    rcfg.model = m;
+    rcfg.facts = ctx.facts;
+    rcfg.profile.precision.dense = weights::DenseFormat::bf16;
+    rcfg.profile.precision.kv = kv::Format::bf16;
+    rcfg.profile.precision.paths = ctx.paths;
+    rcfg.profile.ctx = gpu::CtxLimit{gpu::CtxMode::fixed, 256};
+    rcfg.profile.prefill_chunk_tokens = 64;
+    rcfg.use_cuda_graphs = true;
+    rcfg.use_pruned_unembed = false;
+
+    q35::Qwen35Runtime rt(rcfg, edit::Plan{});
+    models::PoolConfig pool{};
+    pool.max_slots = 2;
+    pool.reserved_kv_pages = 16;
+    pool.initial_kv_pages = 16;
+    pool.checkpoint_slots = 1;
+    pool.max_spec_verify_rows = 16;
+    rt.init_batch_pool(pool);
+
+    const std::vector<int32_t> prompt = {5, 17, 42, 99, 13, 27, 88, 101};
+    const std::array<int32_t, 4> pages = {0, 1, 2, 3};
+    constexpr int k_gen_tokens = 10;
+
+    std::vector<int32_t> ref_tokens;
+    ref_tokens.reserve(k_gen_tokens);
+    rt.reset_slot(0);
+    rt.set_slot_pages(0, pages);
+    models::PrefillResult pr = rt.prefill(models::PrefillRequest{
+        .tokens = prompt,
+        .start_pos = 0,
+        .slot_id = 0,
+        .page_ids = pages,
+        .wants_logits = true,
+    });
+    std::vector<float> logits(static_cast<std::size_t>(m.vocab_size), 0.0f);
+    const float* cur_logits = pr.last_logits_dev;
+    for (int step = 0; step < k_gen_tokens; ++step) {
+        rt.copy_logits_to_host(cur_logits, logits);
+        const int32_t best = static_cast<int32_t>(
+            std::distance(logits.begin(), std::max_element(logits.begin(), logits.end())));
+        ref_tokens.push_back(best);
+        if (step + 1 < k_gen_tokens) {
+            cur_logits = rt.decode_logits(best, static_cast<int>(prompt.size()) + step);
+        }
+    }
+
+    rt.reset_slot(0);
+    rt.set_slot_pages(0, pages);
+    const models::PrefillResult pr_spec = rt.prefill(models::PrefillRequest{
+        .tokens = prompt,
+        .start_pos = 0,
+        .slot_id = 0,
+        .page_ids = pages,
+        .wants_logits = true,
+    });
+    MockDenseTreeDrafter drafter(ref_tokens, m.vocab_size);
+    Sampling greedy{};
+    greedy.temperature = 0.0f;
+    std::vector<int32_t> spec_tokens;
+    const models::SpecStats stats = rt.run_spec_decode(
+        pr_spec.last_logits_dev, static_cast<int>(prompt.size()), k_gen_tokens, greedy, {}, drafter,
+        [&](std::span<const int32_t> toks) {
+            spec_tokens.insert(spec_tokens.end(), toks.begin(), toks.end());
+            return true;
+        },
+        CancelToken{}, prompt);
+    SEPPIA_TEST_EQ(spec_tokens.size(), ref_tokens.size());
+    for (std::size_t i = 0; i < ref_tokens.size(); ++i) {
+        SEPPIA_TEST_EQ(spec_tokens[i], ref_tokens[i]);
+    }
+    SEPPIA_TEST_CHECK(stats.accepted_tokens > 0);
+
+    {
+        auto run_branching = [&](bool use_pruned) {
+            models::RuntimeConfig cfg_b = rcfg;
+            cfg_b.use_pruned_unembed = use_pruned;
+            q35::Qwen35Runtime rt_b(cfg_b, edit::Plan{});
+            rt_b.init_batch_pool(pool);
+            rt_b.reset_slot(0);
+            rt_b.set_slot_pages(0, pages);
+            const models::PrefillResult pr_b = rt_b.prefill(models::PrefillRequest{
+                .tokens = prompt,
+                .start_pos = 0,
+                .slot_id = 0,
+                .page_ids = pages,
+                .wants_logits = true,
+            });
+            MockDenseTreeDrafter drafter_b(ref_tokens, m.vocab_size, true);
+            std::vector<int32_t> out;
+            const models::SpecStats st_b = rt_b.run_spec_decode(
+                pr_b.last_logits_dev, static_cast<int>(prompt.size()), k_gen_tokens, greedy, {},
+                drafter_b,
+                [&](std::span<const int32_t> toks) {
+                    out.insert(out.end(), toks.begin(), toks.end());
+                    return true;
+                },
+                CancelToken{}, prompt);
+            SEPPIA_TEST_CHECK(st_b.accepted_tokens > 0);
+            return out;
+        };
+        const std::vector<int32_t> branch_dense = run_branching(false);
+        const std::vector<int32_t> branch_mega = run_branching(true);
+        SEPPIA_TEST_EQ(branch_dense.size(), static_cast<std::size_t>(k_gen_tokens));
+        SEPPIA_TEST_CHECK(branch_dense == branch_mega);
+    }
+
+    auto run_wide_topk = [&]() {
+        rt.reset_slot(0);
+        rt.set_slot_pages(0, pages);
+        const models::PrefillResult pr_w = rt.prefill(models::PrefillRequest{
+            .tokens = prompt,
+            .start_pos = 0,
+            .slot_id = 0,
+            .page_ids = pages,
+            .wants_logits = true,
+        });
+        MockDenseTreeDrafter drafter_w(ref_tokens, m.vocab_size);
+        Sampling wide_sp{};
+        wide_sp.temperature = 0.7f;
+        wide_sp.top_k = 128;
+        wide_sp.seed = 424242ULL;
+        std::vector<int32_t> out;
+        (void)rt.run_spec_decode(
+            pr_w.last_logits_dev, static_cast<int>(prompt.size()), k_gen_tokens, wide_sp, {},
+            drafter_w,
+            [&](std::span<const int32_t> toks) {
+                out.insert(out.end(), toks.begin(), toks.end());
+                return true;
+            },
+            CancelToken{}, prompt);
+        return out;
+    };
+    const std::vector<int32_t> wide_a = run_wide_topk();
+    const std::vector<int32_t> wide_b = run_wide_topk();
+    SEPPIA_TEST_EQ(wide_a.size(), static_cast<std::size_t>(k_gen_tokens));
+    SEPPIA_TEST_CHECK(wide_a == wide_b);
+
+    std::error_code ec;
+    std::filesystem::remove(gguf_path, ec);
+    std::printf("PASS qwen35 dense-head tree verify (accepted=%d, bit-identical greedy & top_k=128)\n",
+                stats.accepted_tokens);
+}
+
 void test_qwen35_runtime_pack_pages_and_mtp_batch(const GpuContext& ctx) {
     const ModelConfig m = make_tiny_qwen35_config();
     test::TempDir tmp("seppia_l0_qwen35_state_mtp");
@@ -531,6 +789,7 @@ int main() {
     return seppia::test::run("qwen35_state_and_mtp_batch", [] {
         GpuContext ctx;
         test_step_graph_key_distinctness();
+        test_qwen35_dense_head_tree_verify(ctx);
         test_qwen35_runtime_pack_pages_and_mtp_batch(ctx);
         test_r6b_qwen35_unpaged_vmm_sealed_and_vision_failfast(ctx);
         ctx.sync();

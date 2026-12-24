@@ -1099,18 +1099,10 @@ void test_crossover_pcie_noise_and_outlier_matrix() {
 
 void test_spill_decode_verify_wave_chunking() {
     using seppia::models::k_spill_max_decode_rows;
-    using seppia::models::spill_decode_wave_count;
     using seppia::models::spill_decode_wave_rows;
 
     SEPPIA_TEST_EQ(k_spill_max_decode_rows, 32);
-    SEPPIA_TEST_EQ(spill_decode_wave_count(0), 0);
-    SEPPIA_TEST_EQ(spill_decode_wave_count(1), 1);
-    SEPPIA_TEST_EQ(spill_decode_wave_count(32), 1);
-    SEPPIA_TEST_EQ(spill_decode_wave_count(33), 2);
-    SEPPIA_TEST_EQ(spill_decode_wave_count(48), 2);
-    SEPPIA_TEST_EQ(spill_decode_wave_count(64), 2);
-    SEPPIA_TEST_EQ(spill_decode_wave_count(96), 3);
-    SEPPIA_TEST_EQ(spill_decode_wave_count(128), 4);
+    SEPPIA_TEST_EQ(spill_decode_wave_rows(0, 0), 0);
 
     for (const int total : {1, 16, 32, 33, 48, 64, 80, 96, 112, 128}) {
         int covered = 0;
@@ -1122,7 +1114,7 @@ void test_spill_decode_verify_wave_chunking() {
             ++waves;
         }
         SEPPIA_TEST_EQ(covered, total);
-        SEPPIA_TEST_EQ(waves, spill_decode_wave_count(total));
+        SEPPIA_TEST_EQ(waves, (total + k_spill_max_decode_rows - 1) / k_spill_max_decode_rows);
         SEPPIA_TEST_EQ(spill_decode_wave_rows(total, total), 0);
         SEPPIA_TEST_EQ(spill_decode_wave_rows(total, -1), 0);
     }

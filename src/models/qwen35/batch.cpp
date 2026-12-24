@@ -4,6 +4,7 @@
 #include "core/cuda_check.h"
 #include "core/perf.h"
 #include "kernels/common/tree_spec.h"
+#include "models/common/head_policy.h"
 #include "models/common/spec/draft_io.h"
 #include "models/common/spec/round.h"
 
@@ -84,9 +85,10 @@ void Qwen35Runtime::warm_batch_graphs(std::span<const int> slot_buckets,
                                   state_->max_ctx, *std::ranges::max_element(verify_row_buckets)});
         const auto solo = [&](int rows, StepKind mode, StepHeadKind head) {
             if (rows > cap) return;
-            const StepGraphKey key{
-                static_cast<uint8_t>(rows), head, mode,
-                current_step_flags(true, false, false, can_overlap_draft_ctx_proj(rows)), 1};
+            uint8_t solo_flags =
+                current_step_flags(true, false, false, can_overlap_draft_ctx_proj(rows));
+            if (mode == StepKind::solo_drafter_mega) solo_flags |= k_step_flag_solo_tree;
+            const StepGraphKey key{static_cast<uint8_t>(rows), head, mode, solo_flags, 1};
             prepare_solo(*this, rows, [&](std::span<const int32_t>) {
                 wait_step_in_consumed();
                 StepInDev in{};
@@ -727,11 +729,20 @@ SpecStats Qwen35Runtime::run_spec_decode(
         !has_mods && sp.temperature > 0.0f && sp.top_k >= 1 && sp.top_k <= k_graph_top_k;
     const bool supports_dense_tree = !has_mods && state_->dev_batch_logits != nullptr &&
                                      state_->sampler.head_workspace().scratch != nullptr;
-    const bool supports_tree_verify = drafter.supports_tree_mode() && !weights_->embed_on_host &&
-                                      !kv::is_sealed(state_->kv_fmt) && !has_mods &&
-                                      (supports_fast_greedy || supports_fast_topk ||
-                                       supports_dense_tree) &&
-                                      state_->dev_tree_spec != nullptr;
+    const int tree_top_k = (sp.temperature <= 0.0f) ? 1 : sp.top_k;
+    const models::HeadQuery tree_head_query{
+        .m = k_max_decode_m,
+        .top_k = tree_top_k,
+        .pruned_max_m = kernels::head::pruned::k_max_batch_rows,
+        .pruned_max_k = k_graph_top_k,
+        .has_pruned = state_->pruned_unembed.ready,
+        .has_s8tc_q6k = kernels::dense::supports_s8tc_q6k_topk(
+            weights_->lm_head, k_max_decode_m, tree_top_k),
+    };
+    const bool supports_tree_verify =
+        drafter.supports_tree_mode() && !weights_->embed_on_host &&
+        !kv::is_sealed(state_->kv_fmt) && !has_mods && state_->dev_tree_spec != nullptr &&
+        models::supports_graphed_tree_verify(tree_head_query, supports_dense_tree);
     const float tree_temp = (sp.temperature <= 0.0f) ? 1.25f : 1.60f;
     const TreeModeGuard tree_guard{drafter};
     bool tree_mode_enabled = false;
@@ -1003,11 +1014,13 @@ SpecStats Qwen35Runtime::run_spec_decode(
             const bool run_mega_graph = (tree_head != StepHeadKind::dense_logits);
             tree_ctx_preproj = need_dflash_taps && can_overlap_draft_ctx_proj(tree_m);
             ctx_preproj_rows = tree_m;
+            const uint8_t tree_flags = static_cast<uint8_t>(
+                current_step_flags(true, false, false, tree_ctx_preproj) | k_step_flag_solo_tree);
             const StepGraphKey key{
                 static_cast<uint8_t>(tree_m),
                 tree_head,
                 run_mega_graph ? StepKind::solo_drafter_mega : StepKind::solo_verify_only,
-                current_step_flags(true, false, false, tree_ctx_preproj),
+                tree_flags,
                 1,
             };
             const auto verify_t0 = std::chrono::steady_clock::now();
@@ -1351,8 +1364,8 @@ SpecStats Qwen35Runtime::run_spec_decode(
         const int emit_n = rc.emit_tokens;
         const bool hit_stop = rc.hit_stop;
         const int round_len = rc.round_tokens;
-        if (rc.constraint_truncated && round_len < raw_acc) {
-            if (!used_solo_deferred || !supports_fast_greedy) {
+        if (rc.constraint_truncated && round_len < raw_acc && sp.temperature > 0.0f) {
+            if (!used_solo_deferred || supports_fast_topk) {
                 rng_counter -= static_cast<uint64_t>(raw_acc - round_len);
             }
         }

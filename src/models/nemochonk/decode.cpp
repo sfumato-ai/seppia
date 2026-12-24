@@ -110,6 +110,34 @@ const StackedProjGroup& mixer_in_proj_of(const LayerWeights& lw) noexcept {
     return (lw.mixer == MixerKind::gdp) ? lw.gdp.in_proj : lw.dsa.in_proj;
 }
 
+void launch_latent_router_chunked(const __nv_bfloat16* x_bf16, int rows,
+                                  const __nv_bfloat16* router_w, const float* router_bias,
+                                  int32_t* idx_dst, float* wts_dst, const ModelConfig& model,
+                                  const State& st, const gpu::Facts& facts,
+                                  const gpu::Paths& paths, Stream stream) {
+    const kernels::dense::Workspace rws{st.router_scratch, st.router_scratch_bytes,
+                                        st.router_counters, st.router_counter_bytes};
+    constexpr int k_router_strip = kernels::dense::k_max_batch_decode_m;
+    for (int off = 0; off < rows; off += k_router_strip) {
+        const int slice = std::min(k_router_strip, rows - off);
+        kernels::dense::Router rargs{
+            .x_bf16 = x_bf16 + static_cast<std::size_t>(off) * static_cast<std::size_t>(model.hidden),
+            .m = slice,
+            .w_bf16 = router_w,
+            .bias = router_bias,
+            .idx = idx_dst + static_cast<std::size_t>(off) * static_cast<std::size_t>(model.top_k),
+            .wts = wts_dst + static_cast<std::size_t>(off) * static_cast<std::size_t>(model.top_k),
+            .hidden = model.hidden,
+            .experts = model.experts,
+            .top_k = model.top_k,
+            .workspace = rws,
+            .score = model.router_score,
+            .routed_scaling_factor = model.routed_scaling_factor,
+        };
+        kernels::dense::router(rargs, facts, paths, stream);
+    }
+}
+
 void run_sqrelu_mlp(nn::Ctx& c, const weights::Dense& w1, const weights::Dense& w2, float act_clamp,
                     nn::Tensor<const __nv_bfloat16> x, const kernels::dense::Q8Scratch* x_q8,
                     nn::Tensor<__nv_bfloat16> out, const gpu::Facts& facts,
@@ -799,24 +827,9 @@ void NemochonkRuntime::fork_latent_moe(nn::Ctx& c, const LatentMoeWeights& moe_w
     if (!overlap_spill && !overlap_resident && !overlap_prefetch) return;
 
     auto launch_router = [&](int32_t* idx_dst, float* wts_dst) {
-        const kernels::dense::Workspace rws{
-            state_->router_scratch, state_->router_scratch_bytes,
-            state_->router_counters, state_->router_counter_bytes};
-        kernels::dense::Router rargs{
-            .x_bf16 = x_routed.data,
-            .m = rows,
-            .w_bf16 = moe_w.router_w,
-            .bias = moe_w.router_bias,
-            .idx = idx_dst,
-            .wts = wts_dst,
-            .hidden = model_.hidden,
-            .experts = model_.experts,
-            .top_k = model_.top_k,
-            .workspace = rws,
-            .score = model_.router_score,
-            .routed_scaling_factor = model_.routed_scaling_factor,
-        };
-        kernels::dense::router(rargs, facts(), paths(), c.stream);
+        launch_latent_router_chunked(x_routed.data, rows, moe_w.router_w, moe_w.router_bias,
+                                     idx_dst, wts_dst, model_, *state_, facts(), paths(),
+                                     c.stream);
     };
 
     out.idx_raw = c.alloc<int32_t>(rows, model_.top_k);
@@ -949,24 +962,9 @@ void NemochonkRuntime::run_latent_moe_exec(
         inline_spill_remap = c.alloc<int32_t>(rows, model_.top_k);
         inline_spill_wts = c.alloc<float>(rows, model_.top_k);
         if (!c.is_measuring()) {
-            const kernels::dense::Workspace rws{
-                state_->router_scratch, state_->router_scratch_bytes,
-                state_->router_counters, state_->router_counter_bytes};
-            kernels::dense::Router rargs{
-                .x_bf16 = x_routed.data,
-                .m = rows,
-                .w_bf16 = moe_w.router_w,
-                .bias = moe_w.router_bias,
-                .idx = inline_spill_raw.data,
-                .wts = inline_spill_wts.data,
-                .hidden = model_.hidden,
-                .experts = model_.experts,
-                .top_k = model_.top_k,
-                .workspace = rws,
-                .score = model_.router_score,
-                .routed_scaling_factor = model_.routed_scaling_factor,
-            };
-            kernels::dense::router(rargs, facts(), paths(), c.stream);
+            launch_latent_router_chunked(x_routed.data, rows, moe_w.router_w, moe_w.router_bias,
+                                         inline_spill_raw.data, inline_spill_wts.data, model_,
+                                         *state_, facts(), paths(), c.stream);
             if (!spill_wave_decode) {
                 weights_->spill_moe->record_layer_ring(
                     moe_w.spill_index, rows, inline_spill_raw.data, inline_spill_remap.data,
@@ -1061,24 +1059,9 @@ void NemochonkRuntime::run_latent_moe_exec(
                     idx_remap = c.alloc<int32_t>(rows, model_.top_k);
                 }
                 if (!c.is_measuring()) {
-                    const kernels::dense::Workspace rws{
-                        state_->router_scratch, state_->router_scratch_bytes,
-                        state_->router_counters, state_->router_counter_bytes};
-                    kernels::dense::Router rargs{
-                        .x_bf16 = x_routed.data,
-                        .m = rows,
-                        .w_bf16 = moe_w.router_w,
-                        .bias = moe_w.router_bias,
-                        .idx = idx.data,
-                        .wts = wts.data,
-                        .hidden = model_.hidden,
-                        .experts = model_.experts,
-                        .top_k = model_.top_k,
-                        .workspace = rws,
-                        .score = model_.router_score,
-                        .routed_scaling_factor = model_.routed_scaling_factor,
-                    };
-                    kernels::dense::router(rargs, facts(), paths(), c.stream);
+                    launch_latent_router_chunked(x_routed.data, rows, moe_w.router_w,
+                                                 moe_w.router_bias, idx.data, wts.data, model_,
+                                                 *state_, facts(), paths(), c.stream);
                     if (cached_dec) {
                         kernels::moe::cache::remap(moe_w.cache, idx.data, rows * model_.top_k,
                                                    idx_remap.data,
@@ -1106,7 +1089,7 @@ void NemochonkRuntime::run_latent_moe_exec(
                         weights_->spill_moe->record_layer_ring(
                             moe_w.spill_index, wave, inline_spill_raw.data + k_off,
                             inline_spill_remap.data + k_off, x_lat_u16 + lat_off, c.stream,
-                            enable_pdl);
+                            enable_pdl, row0 == 0);
                     }
                     const nn::Tensor<const __nv_bfloat16> x_lat_wave{
                         x_lat_view.data + lat_off, wave, arch.moe_latent_dim};
@@ -1119,7 +1102,8 @@ void NemochonkRuntime::run_latent_moe_exec(
                             moe_w.spill_index, wave, inline_spill_raw.data + k_off,
                             inline_spill_wts.data + k_off, lat_out_f32_ptr + lat_off, false,
                             is_last_wave ? next_dense_weight : nullptr,
-                            is_last_wave ? next_dense_bytes : 0, c.stream, enable_pdl);
+                            is_last_wave ? next_dense_bytes : 0, c.stream, enable_pdl,
+                            is_last_wave);
                     }
                 }
             } else {

@@ -4,6 +4,7 @@
 #include "engine/plan.h"
 #include "pool_case.h"
 #include "models/common/head_policy.h"
+#include "models/common/registry.h"
 #include "models/common/spec/round.h"
 #include "seppia/vram.h"
 #include "tier/disk.h"
@@ -1037,6 +1038,57 @@ void test_plan_pool_24g_and_32g_qwen4_footprints() {
         SEPPIA_TEST_EQ(zero_fixed.reserved_kv_pages, 0);
         SEPPIA_TEST_EQ(zero_fixed.initial_kv_pages, 0);
     }
+}
+
+void test_tight_vram_checkpoint_slots_bind_pool_never_throws() {
+    constexpr std::size_t k_mib = std::size_t{1} << 20;
+    constexpr int k_ctx_tokens = 16384;
+
+    for (const models::ArchFamily fam :
+         {models::ArchFamily::qwen4, models::ArchFamily::qwen35, models::ArchFamily::nemochonk,
+          models::ArchFamily::inkling2}) {
+        const models::Family* f = models::find_family(fam);
+        SEPPIA_TEST_CHECK(f != nullptr);
+        SEPPIA_TEST_EQ(f->caps.batch.checkpoint_slots, models::k_max_checkpoint_slots);
+        SEPPIA_TEST_EQ(f->caps.batch.max_spec_verify_rows, models::k_max_spec_verify_rows);
+    }
+
+    models::BatchSpec spec = make_qwen4_capability_spec();
+    spec.checkpoint_slots = models::k_max_checkpoint_slots;
+    spec.checkpoint_bytes = 64u * k_mib;
+    spec.slot_state_bytes = 64u * k_mib;
+    spec.kv_page_bytes = 128u * std::size_t{1024};
+    spec.spec_verify_row_bytes = 2u * k_mib;
+
+    const std::size_t reserve = 512u * k_mib;
+    const std::size_t kv_bytes = static_cast<std::size_t>(k_ctx_tokens / 16) * spec.kv_page_bytes;
+
+    auto run_tier = [&](std::size_t extra_vram_bytes, int min_ckpt, int max_ckpt) {
+        testing::PoolCase in{};
+        in.spec = spec;
+        in.requested_max_batch_slots = 1;
+        in.requested_checkpoint_slots = models::k_max_checkpoint_slots;
+        in.target_ctx_tokens = k_ctx_tokens;
+        in.free_vram_bytes = reserve + kv_bytes + extra_vram_bytes;
+        in.vram_reserve_bytes = reserve;
+        in.host_ram_available_bytes = std::size_t{32} << 30;
+        in.kv_grow = false;
+        in.use_multi_slot_spec = false;
+
+        const models::PoolConfig planned = testing::resolve(in);
+        SEPPIA_TEST_EQ(planned.max_slots, 1);
+        SEPPIA_TEST_CHECK(planned.checkpoint_slots >= min_ckpt &&
+                          planned.checkpoint_slots <= max_ckpt);
+
+        FakeBatchRuntime runtime(spec, k_ctx_tokens);
+        plan::bind_pool(runtime, nullptr, planned);
+        plan::validate_bound_pool(runtime, nullptr, planned);
+        SEPPIA_TEST_EQ(runtime.batch_spec().checkpoint_slots, planned.checkpoint_slots);
+    };
+
+    run_tier(std::size_t{8} << 30, models::k_max_checkpoint_slots, models::k_max_checkpoint_slots);
+    run_tier(4u * spec.checkpoint_bytes, 1, 4);
+    run_tier(32u * k_mib, 0, 0);
 }
 
 void test_init_runtime_pool_single_shot_no_poison() {
@@ -8831,5 +8883,6 @@ int main() {
         test_loop_cache_prompt_mixed_12thread_tsan();
         test_loop_seal_elastic_vmm_keeps_split_ckpts_of_running_request();
         test_loan_before_enqueue_race();
+        test_tight_vram_checkpoint_slots_bind_pool_never_throws();
     });
 }

@@ -5,6 +5,7 @@
 #include "core/perf.h"
 #include "kernels/attn/gqa_qsa.h"
 #include "kernels/common/tree_spec.h"
+#include "models/common/head_policy.h"
 #include "models/common/logprob_capture.h"
 #include "models/common/spec/draft_io.h"
 #include "models/common/spec/round.h"
@@ -351,12 +352,22 @@ SpecStats Qwen4Runtime::run_spec_decode(
         sampler.params.top_k <= k_graph_top_k;
     const bool supports_dense_tree =
         !modifier.is_active() && state_->dev_logits != nullptr && hws.scratch != nullptr;
+    const int tree_top_k = (sampler.params.temperature <= 0.0f) ? 1 : sampler.params.top_k;
+    const models::HeadQuery tree_head_query{
+        .m = k_max_decode_m,
+        .top_k = tree_top_k,
+        .pruned_max_m = kernels::head::pruned::k_max_batch_rows,
+        .pruned_max_k = k_graph_top_k,
+        .has_pruned = state_->pruned_unembed.ready,
+        .has_s8tc_q6k = kernels::dense::supports_s8tc_q6k_topk(
+            weights_->lm_head, k_max_decode_m, tree_top_k),
+    };
     const bool tree_kv_ok = is_supported_kv_format(state_->kv_fmt);
     const bool tree_ple_ok = !state_->has_ple || ple_uva || static_cast<bool>(state_->ple_copy_stream);
-    const bool supports_tree_verify = drafter.supports_tree_mode() && !weights_->embed_on_host &&
-                                      tree_ple_ok && tree_kv_ok && !modifier.is_active() &&
-                                      (supports_fast_greedy || supports_fast_topk ||
-                                       supports_dense_tree);
+    const bool supports_tree_verify =
+        drafter.supports_tree_mode() && !weights_->embed_on_host && tree_ple_ok && tree_kv_ok &&
+        !modifier.is_active() &&
+        models::supports_graphed_tree_verify(tree_head_query, supports_dense_tree);
     if (drafter.supports_tree_mode() && !supports_tree_verify) {
         const char* reason = weights_->embed_on_host ? "embed_on_host (UVA unavailable)"
                            : !tree_ple_ok            ? "PLE copy stream unavailable"
@@ -753,6 +764,7 @@ SpecStats Qwen4Runtime::run_spec_decode(
         bool solo_seal_wide = false;
         kernels::TreeCommit round_gdn_commit{};
         int next_gdn_bank = 0;
+        StepHeadKind tree_head = StepHeadKind::dense_logits;
 
         if (is_tree) {
             round_draft_tokens = std::max(0, tree_m - 1);
@@ -795,10 +807,9 @@ SpecStats Qwen4Runtime::run_spec_decode(
             tree_ctx_preproj = need_dflash_taps && can_overlap_draft_ctx_proj(tree_m);
             const uint8_t tree_flags = current_step_flags(
                 paged_slot0, wants_sparse_qsa(round_pos + tree_m), tree_ctx_preproj);
-            const StepHeadKind tree_head =
-                use_fast_greedy ? StepHeadKind::pruned_argmax
-                                : (use_fast_topk ? StepHeadKind::pruned_topk
-                                                 : StepHeadKind::dense_logits);
+            tree_head = use_fast_greedy ? StepHeadKind::pruned_argmax
+                                        : (use_fast_topk ? StepHeadKind::pruned_topk
+                                                         : StepHeadKind::dense_logits);
             const StepGraphKey key{
                 static_cast<uint8_t>(tree_m),
                 tree_head,
@@ -1204,7 +1215,8 @@ SpecStats Qwen4Runtime::run_spec_decode(
             }
         }
         const int keep_round_acc = round_len - 1;
-        if (round_len < raw_round_len && sampler.params.temperature > 0.0f && is_tree) {
+        if (round_len < raw_round_len && sampler.params.temperature > 0.0f && is_tree &&
+            tree_head == StepHeadKind::pruned_topk) {
             rng.counter -= static_cast<uint64_t>(raw_round_len - round_len);
         }
 

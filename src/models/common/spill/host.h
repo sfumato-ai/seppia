@@ -22,10 +22,6 @@ namespace seppia::models {
 inline constexpr int k_max_pool_workers = 32;
 inline constexpr int k_spill_max_decode_rows = 32;
 
-constexpr int spill_decode_wave_count(int rows) noexcept {
-    return rows > 0 ? ((rows + k_spill_max_decode_rows - 1) / k_spill_max_decode_rows) : 0;
-}
-
 constexpr int spill_decode_wave_rows(int total_rows, int row_offset) noexcept {
     if (row_offset < 0 || row_offset >= total_rows) return 0;
     const int rem = total_rows - row_offset;

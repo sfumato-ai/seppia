@@ -122,7 +122,7 @@ void NemochonkRuntime::allocate_state_core(int max_ctx_tokens, int max_slots, in
     st.num_dsa = arch.schedule.num_dsa;
     st.num_gdp = arch.schedule.num_gdp;
     st.max_slots = std::max(1, max_slots);
-    st.checkpoint_slots = std::max(0, checkpoint_slots);
+    st.checkpoint_slots = std::clamp(checkpoint_slots, 0, models::k_max_checkpoint_slots);
     const int total_slots = st.max_slots + st.checkpoint_slots;
     if (cfg_.use_pruned_unembed && model::PrunedHead::supports(weights_->lm_head)) {
         (void)st.pruned_unembed.init(weights_->lm_head, model_.vocab_size, cfg_.facts,
@@ -409,7 +409,7 @@ void NemochonkRuntime::allocate_state_core(int max_ctx_tokens, int max_slots, in
         st.moe_counter_bytes = std::max<std::size_t>(moe_ws.counter_bytes, 256);
         const auto rws = kernels::dense::workspace_bytes(
             cfg_.facts, cfg_.profile.precision.paths,
-            std::max(k_max_decode_m, k_spill_max_decode_rows), model_.experts);
+            std::max(k_max_decode_m, kernels::dense::k_max_batch_decode_m), model_.experts);
         st.router_scratch_bytes = std::max<std::size_t>(rws.scratch_bytes, 4096);
         st.router_counter_bytes = std::max<std::size_t>(rws.counter_bytes, 256);
 
@@ -568,7 +568,8 @@ BatchSpec NemochonkRuntime::batch_spec() const noexcept {
     const std::size_t slot_b = ckpt_b + sampler_slot_b + bt_b + logits_b;
     const int reported_max_slots = st.batch_pool_initialized ? st.max_slots : 32;
     const int reported_ckpt_slots =
-        st.batch_pool_initialized ? st.checkpoint_slots : (has_rec ? 16 : 0);
+        st.batch_pool_initialized ? st.checkpoint_slots
+                                  : (has_rec ? models::k_max_checkpoint_slots : 0);
     const int max_verify_cap = k_max_step_rows;
     const int reported_verify_rows =
         st.batch_pool_initialized ? std::min(st.batch_logits_rows, max_verify_cap) : max_verify_cap;

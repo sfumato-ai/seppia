@@ -265,11 +265,11 @@ class SpillMoe {
     void begin_window(Stream compute_stream);
     void record_layer_ring(int layer_index, int rows, const int32_t* ids_dev,
                            int32_t* remapped_ids_dev, const uint16_t* x_bf16_dev,
-                           Stream moe_stream, bool enable_pdl);
+                           Stream moe_stream, bool enable_pdl, bool record_log = true);
     void record_layer_merge(int layer_index, int rows, const int32_t* ids_dev, const float* wts_dev,
                             float* out_f32_dev, bool is_per_slot_output,
                             const void* next_dense_weight, std::size_t next_dense_bytes,
-                            Stream moe_stream, bool enable_pdl);
+                            Stream moe_stream, bool enable_pdl, bool record_done_event = true);
     void after_graph_launch(Stream compute_stream);
     void settle_accepted(int accepted_rows);
     PrefillGuard begin_prefill(int prompt_tokens, std::size_t need_scratch_bytes,

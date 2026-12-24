@@ -1134,15 +1134,19 @@ void test_dynamic_suffix_history_and_checkpoint_slots() {
     SEPPIA_TEST_EQ(m1.tokens[0], 8005);
     SEPPIA_TEST_EQ(m1.tokens[3], 8008);
 
+    const SuffixPoolSizing sz_256g_c2 =
+        plan_suffix_pool_sizing(1048576, 2, std::size_t{256} << 30);
+    SEPPIA_TEST_EQ(sz_256g_c2.solo_cap_tokens, 1048576);
+    SEPPIA_TEST_EQ(sz_256g_c2.slot_cap_tokens, 1048576);
+    SEPPIA_TEST_EQ(sz_256g_c2.fitted_slots, 2);
+
+    const SuffixPoolSizing sz_256g_c64 =
+        plan_suffix_pool_sizing(1048576, 64, std::size_t{256} << 30);
+    SEPPIA_TEST_EQ(sz_256g_c64.solo_cap_tokens, 1048576);
+    SEPPIA_TEST_EQ(sz_256g_c64.slot_cap_tokens, 1048576);
+    SEPPIA_TEST_EQ(sz_256g_c64.fitted_slots, 64);
+
     SEPPIA_TEST_EQ(models::k_max_checkpoint_slots, 64);
-    SEPPIA_TEST_EQ(models::plan_checkpoint_slots(64, std::size_t{64} << 20, std::size_t{16} << 30),
-                   64);
-    SEPPIA_TEST_EQ(models::plan_checkpoint_slots(64, std::size_t{64} << 20, std::size_t{256} << 20),
-                   4);
-    SEPPIA_TEST_EQ(models::plan_checkpoint_slots(64, std::size_t{64} << 20, std::size_t{32} << 20),
-                   0);
-    SEPPIA_TEST_EQ(models::plan_checkpoint_slots(80, 0, std::size_t{1} << 30), 64);
-    SEPPIA_TEST_EQ(models::plan_checkpoint_slots(16, std::size_t{64} << 20, 0), 16);
 }
 
 }  // namespace

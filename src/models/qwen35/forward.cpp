@@ -884,9 +884,11 @@ void Qwen35Runtime::run_moe_block(nn::Ctx& c, const MoeWeights& mw,
     const bool has_expert_lora = !mw.expert_lora.empty();
     const int decode_limit = kernels::moe::decode_chunk_limit(mw.experts, shape);
     const bool can_s8tc =
-        !has_expert_lora && kernels::moe::supports_fused_s8tc_decode(mw.experts, tokens, shape);
+        !use_spill_moe && !has_expert_lora &&
+        kernels::moe::supports_fused_s8tc_decode(mw.experts, tokens, shape);
     const bool can_nvfp4 =
-        !has_expert_lora && kernels::moe::supports_nvfp4_bf16tc_decode(mw.experts, tokens, shape);
+        !use_spill_moe && !has_expert_lora &&
+        kernels::moe::supports_nvfp4_bf16tc_decode(mw.experts, tokens, shape);
     const bool allow_chunked_decode =
         (mw.experts.w13_format == weights::ExpertFormat::nvfp4 ||
          mw.experts.w13_format == weights::ExpertFormat::mxfp4);
@@ -1020,7 +1022,7 @@ void Qwen35Runtime::run_moe_block(nn::Ctx& c, const MoeWeights& mw,
                     static_cast<std::size_t>(row0) * static_cast<std::size_t>(shape.top_k);
                 weights_->spill_moe->record_layer_ring(
                     mw.spill_index, wave, top_idx.data + k_off, slot_idx.data + k_off,
-                    x_u16 + x_off, c.stream, use_pdl);
+                    x_u16 + x_off, c.stream, use_pdl, row0 == 0);
                 if (row0 == 0 && fork_shared) {
                     launch_forked_shared();
                 }
@@ -1035,7 +1037,7 @@ void Qwen35Runtime::run_moe_block(nn::Ctx& c, const MoeWeights& mw,
                 weights_->spill_moe->record_layer_merge(
                     mw.spill_index, wave, top_idx.data + k_off, top_wts.data + k_off,
                     moe_acc.data + x_off, false, is_last_wave ? next_ptr : nullptr,
-                    is_last_wave ? next_bytes : 0, c.stream, use_pdl);
+                    is_last_wave ? next_bytes : 0, c.stream, use_pdl, is_last_wave);
             }
         } else if (can_s8tc) {
             moe_slots_f32 = kernels::moe::up_down_s8tc_slots(
@@ -1142,8 +1144,11 @@ void Qwen35Runtime::forward_step(nn::Ctx& c, const StepGraphKey& key,
     const bool is_solo_deferred =
         (key.mode == StepKind::solo_verify_only || key.mode == StepKind::solo_drafter_mega);
     const bool is_solo_mega = (key.mode == StepKind::solo_drafter_mega);
+    const bool use_solo_tree =
+        (is_solo_mega || (is_solo_deferred && key.solo_tree())) &&
+        tokens <= k_qwen35_max_tree_nodes;
     const kernels::TreeSpec* const solo_tree_spec =
-        (is_solo_mega && tokens <= k_qwen35_max_tree_nodes) ? state_->dev_tree_spec : nullptr;
+        use_solo_tree ? state_->dev_tree_spec : nullptr;
 
     auto h = c.alloc<__nv_bfloat16>(tokens, hidden);
     auto x_norm = c.alloc<__nv_bfloat16>(tokens, hidden);

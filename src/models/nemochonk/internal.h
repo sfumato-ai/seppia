@@ -63,7 +63,8 @@ inline constexpr int k_kv_grow_init_tokens = 16384;
 inline constexpr int k_kv_grow_step_tokens = 8192;
 inline constexpr int k_nemochonk_max_tree_nodes = 8;
 inline constexpr int k_max_step_rows = 128;
-inline constexpr int k_step_graph_cache_cap = 160;
+static_assert(k_max_step_rows == models::k_max_spec_verify_rows);
+inline constexpr int k_step_graph_cache_cap = 256;
 inline constexpr int k_dsa_select_subchunk = 64;
 
 constexpr uint8_t pick_step_row_bucket(int rows) noexcept {

@@ -54,8 +54,10 @@ inline constexpr int k_max_checkpoint_slots = models::k_max_checkpoint_slots;
 inline constexpr int k_qwen35_max_tree_nodes = 8;
 inline constexpr int k_max_total_slots = k_max_active_slots + k_max_checkpoint_slots;
 inline constexpr int k_evict_tree_m = draft::DraftPolicy::k_evict_tree_rows;
-inline constexpr int k_step_graph_cache_cap = 160;
-inline constexpr std::array<uint8_t, 9> k_step_row_buckets = {1, 4, 8, 16, 20, 24, 32, 48, 64};
+inline constexpr int k_step_graph_cache_cap = 256;
+inline constexpr std::array<uint8_t, 13> k_step_row_buckets = {
+    1, 4, 8, 16, 20, 24, 32, 48, 64, 80, 96, 112, 128};
+static_assert(k_step_row_buckets.back() == k_max_step_rows);
 
 constexpr uint8_t step_row_bucket_for(int rows) noexcept {
     if (rows <= 1) return 1;
@@ -92,6 +94,7 @@ inline constexpr uint8_t k_step_flag_has_modifiers = 1u << 2;
 inline constexpr uint8_t k_step_flag_has_bitmask = 1u << 3;
 inline constexpr uint8_t k_step_flag_batch_tree = 1u << 4;
 inline constexpr uint8_t k_step_flag_draft_ctx_proj = 1u << 5;
+inline constexpr uint8_t k_step_flag_solo_tree = 1u << 6;
 
 struct StepGraphKey {
     uint8_t bucket_rows = 1;
@@ -114,6 +117,7 @@ struct StepGraphKey {
     constexpr bool draft_ctx_proj() const noexcept {
         return (flags & k_step_flag_draft_ctx_proj) != 0u;
     }
+    constexpr bool solo_tree() const noexcept { return (flags & k_step_flag_solo_tree) != 0u; }
     constexpr bool operator==(const StepGraphKey&) const noexcept = default;
 };
 
