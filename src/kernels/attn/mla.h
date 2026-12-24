@@ -13,7 +13,7 @@ inline constexpr int k_window_row_fp8_bytes = 528;
 inline constexpr int k_compressed_row_fp4_bytes = 288;
 inline constexpr int k_latent_row_fp16_bytes = 1024;
 inline constexpr int k_default_page_tokens = 64;
-inline constexpr int k_decode_max_splits = 16;
+inline constexpr int k_decode_max_splits = 128;
 
 enum class LatentKvFormat : uint8_t {
     fp8_fp4 = 0,
@@ -131,6 +131,7 @@ void compress_window_commit(const void* latent_bf16, int n_acc, const int32_t* n
                             int page_tokens, LatentKvFormat kv_format, Stream stream);
 
 std::size_t dual_branch_decode_scratch_bytes(int batch, int q_heads) noexcept;
+int dual_branch_decode_pick_splits(const DualBranchArgs& args) noexcept;
 
 void dual_branch_decode(const DualBranchArgs& args, Stream stream);
 

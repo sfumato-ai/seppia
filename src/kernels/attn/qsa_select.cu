@@ -265,7 +265,8 @@ __global__ void __launch_bounds__(k_fused_topk_nt, 2)
 qsa_select_hist_kernel(const float* __restrict__ scores, int compress_ratio, int top_blocks,
                        int64_t pos0_val, const int64_t* __restrict__ pos_dev, int max_blocks,
                        char* __restrict__ aux_base, int32_t* __restrict__ selected_blocks,
-                       int32_t* __restrict__ selected_counts, bool tree_mode, bool sort_output) {
+                       int32_t* __restrict__ selected_counts, bool tree_mode, bool sort_output,
+                       int row_offset = 0) {
     __shared__ alignas(16) uint32_t hist[k_topk_par_hist_bins];
     __shared__ uint64_t top_items[k_qsa_max_top_blocks];
     __shared__ uint64_t cand_eq[k_topk_smem_eq_cap];
@@ -275,12 +276,13 @@ qsa_select_hist_kernel(const float* __restrict__ scores, int compress_ratio, int
     const int p = static_cast<int>(blockIdx.x);
     const int parts = static_cast<int>(gridDim.x);
     const int mi = static_cast<int>(blockIdx.y);
+    const int mi_global = row_offset + mi;
     const int tid = static_cast<int>(threadIdx.x);
     const int warp = tid >> 5;
     const int lane = tid & 31;
 
     const int64_t p0 = pos_dev != nullptr ? *pos_dev : pos0_val;
-    const int64_t n_vis = (tree_mode ? p0 : (p0 + mi + 1)) / compress_ratio;
+    const int64_t n_vis = (tree_mode ? p0 : (p0 + mi_global + 1)) / compress_ratio;
     const int n_blocks = n_vis < max_blocks ? static_cast<int>(n_vis) : max_blocks;
     const int k = n_blocks < top_blocks ? n_blocks : top_blocks;
 
@@ -290,17 +292,19 @@ qsa_select_hist_kernel(const float* __restrict__ scores, int compress_ratio, int
     auto* const row = reinterpret_cast<ParRowAux*>(
         aux_base + static_cast<std::size_t>(mi) * k_fused_aux_bytes_per_row);
     run_par_select_hist_512(
-        scores + static_cast<std::size_t>(mi) * max_blocks, n_blocks, k, top_blocks, sort_output, p,
-        eff_parts, row, selected_blocks + static_cast<std::size_t>(mi) * top_blocks,
-        selected_counts != nullptr ? (selected_counts + mi) : nullptr, hist, top_items, cand_eq,
-        warp_buf, meta, tid, warp, lane);
+        scores + static_cast<std::size_t>(mi_global) * max_blocks, n_blocks, k, top_blocks,
+        sort_output, p, eff_parts, row,
+        selected_blocks + static_cast<std::size_t>(mi_global) * top_blocks,
+        selected_counts != nullptr ? (selected_counts + mi_global) : nullptr, hist, top_items,
+        cand_eq, warp_buf, meta, tid, warp, lane);
 }
 
 __global__ void __launch_bounds__(k_fused_topk_nt, 2)
 qsa_select_emit_kernel(const float* __restrict__ scores, int compress_ratio, int top_blocks,
                        int64_t pos0_val, const int64_t* __restrict__ pos_dev, int max_blocks,
                        char* __restrict__ aux_base, int32_t* __restrict__ selected_blocks,
-                       int32_t* __restrict__ selected_counts, bool tree_mode, bool sort_output) {
+                       int32_t* __restrict__ selected_counts, bool tree_mode, bool sort_output,
+                       int row_offset = 0) {
     __shared__ uint32_t hist[k_topk_hist_bins];
     __shared__ uint64_t top_items[k_qsa_max_top_blocks];
     __shared__ uint64_t cand_eq[k_topk_smem_eq_cap];
@@ -310,6 +314,7 @@ qsa_select_emit_kernel(const float* __restrict__ scores, int compress_ratio, int
     const int p = static_cast<int>(blockIdx.x);
     const int parts = static_cast<int>(gridDim.x);
     const int mi = static_cast<int>(blockIdx.y);
+    const int mi_global = row_offset + mi;
     const int tid = static_cast<int>(threadIdx.x);
     const int warp = tid >> 5;
     const int lane = tid & 31;
@@ -319,17 +324,18 @@ qsa_select_emit_kernel(const float* __restrict__ scores, int compress_ratio, int
     if (row->single_cta_done != 0u) return;
 
     const int64_t p0 = pos_dev != nullptr ? *pos_dev : pos0_val;
-    const int64_t n_vis = (tree_mode ? p0 : (p0 + mi + 1)) / compress_ratio;
+    const int64_t n_vis = (tree_mode ? p0 : (p0 + mi_global + 1)) / compress_ratio;
     const int n_blocks = n_vis < max_blocks ? static_cast<int>(n_vis) : max_blocks;
     const int k = n_blocks < top_blocks ? n_blocks : top_blocks;
     const int eff_parts = par_eff_parts(n_blocks, parts);
     if (p >= eff_parts) return;
 
     run_par_select_emit_512(
-        scores + static_cast<std::size_t>(mi) * max_blocks, n_blocks, k, top_blocks, sort_output, p,
-        eff_parts, row, selected_blocks + static_cast<std::size_t>(mi) * top_blocks,
-        selected_counts != nullptr ? (selected_counts + mi) : nullptr, hist, top_items, cand_eq,
-        warp_buf, meta, tid, warp, lane);
+        scores + static_cast<std::size_t>(mi_global) * max_blocks, n_blocks, k, top_blocks,
+        sort_output, p, eff_parts, row,
+        selected_blocks + static_cast<std::size_t>(mi_global) * top_blocks,
+        selected_counts != nullptr ? (selected_counts + mi_global) : nullptr, hist, top_items,
+        cand_eq, warp_buf, meta, tid, warp, lane);
 }
 
 __global__ void __launch_bounds__(k_fused_topk_nt, 2)
@@ -929,36 +935,49 @@ void qsa_index_select(const QsaIndexSelect& args, Stream stream) {
 
     const std::size_t score_bytes =
         static_cast<std::size_t>(args.m) * static_cast<std::size_t>(max_blocks) * sizeof(float);
-    const std::size_t need = qsa_index_select_scratch_bytes(args.m, max_blocks);
     SEPPIA_CHECK(max_blocks == 0 || (args.scratch != nullptr && args.scratch_bytes >= score_bytes),
                  "qsa_index_select: insufficient scratch");
 
     auto* const scores = static_cast<float*>(args.scratch);
 
-    const bool has_fused_aux =
-        (args.m <= k_topk_multi_max_m && grid_blocks > k_fused_part_min_blocks &&
-         args.scratch_bytes >= need);
     const std::size_t aux_off = (score_bytes + 127u) & ~std::size_t{127};
+    const int aux_cap_rows =
+        (grid_blocks > k_fused_part_min_blocks &&
+         args.scratch_bytes >= aux_off + k_fused_aux_bytes_per_row)
+            ? std::min(args.m,
+                       static_cast<int>((args.scratch_bytes - aux_off) / k_fused_aux_bytes_per_row))
+            : 0;
+    const bool has_fused_aux = (aux_cap_rows > 0);
+    const bool fused_score_zero = (has_fused_aux && args.m <= aux_cap_rows);
     char* const fused_aux_base =
         has_fused_aux ? (static_cast<char*>(args.scratch) + aux_off) : nullptr;
 
     if (grid_blocks > 0) {
-        launch_qsa_score_blocks(args, max_blocks, grid_blocks, sms, scores, fused_aux_base, s);
+        launch_qsa_score_blocks(args, max_blocks, grid_blocks, sms, scores,
+                                fused_score_zero ? fused_aux_base : nullptr, s);
     }
 
     if (has_fused_aux) {
-        const int parts = pick_par_select_parts(sms, grid_blocks, args.m);
-        const dim3 pgrid(static_cast<unsigned>(parts), static_cast<unsigned>(args.m));
-        qsa_select_hist_kernel<<<pgrid, k_fused_topk_nt, 0, s>>>(
-            scores, args.compress_ratio, top_blocks, args.pos0, args.pos_dev, max_blocks,
-            fused_aux_base, args.selected_blocks, args.selected_counts, args.tree_mode,
-            args.sort_output);
-        CUDA_CHECK(cudaGetLastError());
-        qsa_select_emit_kernel<<<pgrid, k_fused_topk_nt, 0, s>>>(
-            scores, args.compress_ratio, top_blocks, args.pos0, args.pos_dev, max_blocks,
-            fused_aux_base, args.selected_blocks, args.selected_counts, args.tree_mode,
-            args.sort_output);
-        CUDA_CHECK(cudaGetLastError());
+        for (int row0 = 0; row0 < args.m; row0 += aux_cap_rows) {
+            const int strip_m = std::min(aux_cap_rows, args.m - row0);
+            if (!fused_score_zero) {
+                CUDA_CHECK(cudaMemsetAsync(
+                    fused_aux_base, 0,
+                    static_cast<std::size_t>(strip_m) * k_fused_aux_bytes_per_row, s));
+            }
+            const int parts = pick_par_select_parts(sms, grid_blocks, strip_m);
+            const dim3 pgrid(static_cast<unsigned>(parts), static_cast<unsigned>(strip_m));
+            qsa_select_hist_kernel<<<pgrid, k_fused_topk_nt, 0, s>>>(
+                scores, args.compress_ratio, top_blocks, args.pos0, args.pos_dev, max_blocks,
+                fused_aux_base, args.selected_blocks, args.selected_counts, args.tree_mode,
+                args.sort_output, row0);
+            CUDA_CHECK(cudaGetLastError());
+            qsa_select_emit_kernel<<<pgrid, k_fused_topk_nt, 0, s>>>(
+                scores, args.compress_ratio, top_blocks, args.pos0, args.pos_dev, max_blocks,
+                fused_aux_base, args.selected_blocks, args.selected_counts, args.tree_mode,
+                args.sort_output, row0);
+            CUDA_CHECK(cudaGetLastError());
+        }
         return;
     }
 

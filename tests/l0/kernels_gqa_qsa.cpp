@@ -3901,6 +3901,92 @@ void test_qsa_wave_r6a_dispatch_and_slots(const GpuContext& gpu, bool fast) {
     }
 }
 
+void test_qsa_select_dynamic_aux_and_visit_table(const GpuContext& gpu) {
+    // Cap #28: VisitTable strip-slicing for > 128 / > 256 full-attention visits.
+    {
+        constexpr int k_total_visits = 300;
+        std::vector<void*> ks(k_total_visits), vs(k_total_visits);
+        for (int i = 0; i < k_total_visits; ++i) {
+            ks[static_cast<std::size_t>(i)] = reinterpret_cast<void*>(static_cast<std::uintptr_t>(0x1000 + i * 16));
+            vs[static_cast<std::size_t>(i)] = reinterpret_cast<void*>(static_cast<std::uintptr_t>(0x9000 + i * 16));
+        }
+        kv::VisitTable tbl{};
+        tbl.k = ks.data();
+        tbl.v = vs.data();
+        tbl.full_visits = k_total_visits;
+        tbl.capacity_tokens = 4096;
+        tbl.format = kv::Format::fp8;
+        SEPPIA_TEST_EQ(tbl.strip_count(), 2);
+        int visited = 0;
+        int strip_idx = 0;
+        kv::for_each_visit_strip(k_total_visits, [&](int begin, int count) {
+            const kv::CacheView slice = tbl.slice_view(strip_idx++);
+            SEPPIA_TEST_EQ(slice.full_visits, count);
+            for (int i = 0; i < count; ++i) {
+                SEPPIA_TEST_EQ(slice.k[i], ks[static_cast<std::size_t>(begin + i)]);
+                SEPPIA_TEST_EQ(slice.v[i], vs[static_cast<std::size_t>(begin + i)]);
+            }
+            visited += count;
+        });
+        SEPPIA_TEST_EQ(visited, k_total_visits);
+    }
+
+    // Cap #33: qsa_index_select multi-CTA strip chunking for m = 160 (> 64 and > 128).
+    {
+        Rng rng(0xC33A160ULL);
+        constexpr int k_m = 160;
+        constexpr int k_max_blocks = 20000;
+        constexpr int k_r = 4;
+        constexpr int k_top = 64;
+        constexpr int k_budget = k_top * k_r;
+        constexpr int k_phys_blocks = 512;
+        constexpr int k_bpp = attn::k_kv_page_tokens / k_r;
+        constexpr int k_phys_pages = k_phys_blocks / k_bpp;
+        constexpr int k_logical_pages = (k_max_blocks + k_bpp - 1) / k_bpp;
+
+        std::vector<int32_t> h_bt(static_cast<std::size_t>(k_logical_pages));
+        for (int p = 0; p < k_logical_pages; ++p) {
+            h_bt[static_cast<std::size_t>(p)] = p % k_phys_pages;
+        }
+        DeviceArray<int32_t> d_bt(h_bt);
+
+        std::vector<uint8_t> h_pool(static_cast<std::size_t>(k_phys_blocks) * k_qsa_d);
+        for (auto& b : h_pool) b = f32_to_e4m3(static_cast<float>(rng.normal() * 0.5));
+        DeviceArray<uint8_t> d_pool(h_pool);
+
+        const auto q_f = randn_bf16(rng, static_cast<std::size_t>(k_m) * k_qsa_hq * k_qsa_d, 0.4);
+        DeviceArray<uint16_t> d_q(to_bf16(q_f));
+
+        const std::size_t score_b =
+            static_cast<std::size_t>(k_m) * static_cast<std::size_t>(k_max_blocks) * sizeof(float);
+        const std::size_t full_ws_b = attn::qsa_index_select_scratch_bytes(k_m, k_max_blocks);
+        SEPPIA_TEST_CHECK(full_ws_b > score_b);
+        DeviceArray<uint8_t> d_ws(full_ws_b);
+        DeviceArray<int32_t> d_sel_par(static_cast<std::size_t>(k_m) * k_top), d_cnt_par(k_m);
+        DeviceArray<int32_t> d_sel_ref(static_cast<std::size_t>(k_m) * k_top), d_cnt_ref(k_m);
+
+        const int64_t pos0 = static_cast<int64_t>(k_max_blocks) * k_r - k_m;
+        attn::QsaIndexSelect sp = make_qsa_select(d_q.get(), d_pool.get(), k_m, k_r, k_budget, pos0,
+                                                  nullptr, k_max_blocks, d_ws.get(), full_ws_b,
+                                                  d_sel_par.get(), d_cnt_par.get(), true);
+        sp.block_table = d_bt.get();
+        sp.max_pages = k_logical_pages;
+        attn::qsa_index_select(sp, gpu.stream.get());
+
+        attn::QsaIndexSelect sr = sp;
+        sr.scratch_bytes = score_b;
+        sr.selected_blocks = d_sel_ref.get();
+        sr.selected_counts = d_cnt_ref.get();
+        attn::qsa_index_select(sr, gpu.stream.get());
+        gpu.sync();
+
+        SEPPIA_TEST_CHECK(d_cnt_par.download() == d_cnt_ref.download());
+        SEPPIA_TEST_CHECK(d_sel_par.download() == d_sel_ref.download());
+        std::printf("  qsa_select_dynamic_aux_and_visit_table (m=%d blocks=%d visits=300): PASS\n",
+                    k_m, k_max_blocks);
+    }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -3914,6 +4000,7 @@ int main(int argc, char** argv) {
         test_gqa_prefill_sparse_i8tc_vs_fp64_oracle(gpu, fast);
         test_qsa_radix_tie_shortcircuit_deterministic(gpu);
         test_qsa_wave_r6a_dispatch_and_slots(gpu, fast);
+        test_qsa_select_dynamic_aux_and_visit_table(gpu);
         if (fast) return;
 
         struct DenseCase { kv::Format fmt; int ctx, m; bool gate, inter, pos_dev; uint64_t seed; };

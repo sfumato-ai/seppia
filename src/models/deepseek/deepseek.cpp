@@ -166,11 +166,12 @@ std::size_t DeepSeekRuntime::estimate_state_non_kv_bytes(int ctx_tokens) const n
         total = vram::sat_add(total, static_cast<std::size_t>(2 + 2 * k_max_b) *
                                          static_cast<std::size_t>(mc.head_dim) * sizeof(float));
     }
+    const int chunk_tokens = resolve_prefill_chunk_tokens(cfg_.profile.prefill_chunk_tokens);
     const int block_sz =
         mc.candidate_block_size > 0 ? mc.candidate_block_size : k_candidate_block_size;
     const std::size_t mask_stride =
         static_cast<std::size_t>(std::max(1, (max_comp_any + block_sz - 1) / block_sz));
-    total = vram::sat_add(total, static_cast<std::size_t>(k_prefill_chunk_tokens) * mask_stride);
+    total = vram::sat_add(total, static_cast<std::size_t>(chunk_tokens) * mask_stride);
 
     const int hc = mc.hc_count > 0 ? mc.hc_count : k_hc_count;
     total = vram::sat_add(total, static_cast<std::size_t>(k_max_b) * static_cast<std::size_t>(hc) *
@@ -186,7 +187,7 @@ std::size_t DeepSeekRuntime::estimate_state_non_kv_bytes(int ctx_tokens) const n
             const std::size_t rb =
                 weights_->layers[static_cast<std::size_t>(lid)].engram_host.row_bytes();
             total = vram::sat_add(
-                total, static_cast<std::size_t>(k_prefill_chunk_tokens) *
+                total, static_cast<std::size_t>(chunk_tokens) *
                            static_cast<std::size_t>(k_engram_total_heads) * rb);
         }
     }
@@ -194,7 +195,7 @@ std::size_t DeepSeekRuntime::estimate_state_non_kv_bytes(int ctx_tokens) const n
     try {
         const std::size_t scratch_b =
             measure_scratch_bytes(*weights_, cfg_.facts, cfg_.profile.precision.paths,
-                                  k_prefill_chunk_tokens, ctx_tokens);
+                                  chunk_tokens, ctx_tokens);
         total = vram::sat_add(total, scratch_b);
     } catch (...) {
     }
@@ -203,9 +204,10 @@ std::size_t DeepSeekRuntime::estimate_state_non_kv_bytes(int ctx_tokens) const n
 
 void DeepSeekRuntime::ensure_state() {
     if (state_ != nullptr) return;
+    const int chunk_tokens = resolve_prefill_chunk_tokens(cfg_.profile.prefill_chunk_tokens);
     const std::size_t scratch_bytes =
         measure_scratch_bytes(*weights_, cfg_.facts, cfg_.profile.precision.paths,
-                              k_prefill_chunk_tokens, max_ctx_);
+                              chunk_tokens, max_ctx_);
     state_ = std::make_unique<RuntimeState>(weights_->cfg, schedule_, kv_format_, max_ctx_,
                                             k_step_batch_tokens, scratch_bytes, stream_.get());
     reserve_state_engram_stages();
@@ -237,7 +239,10 @@ void DeepSeekRuntime::init_batch_pool(const PoolConfig& cfg) {
     checkpoint_slots_ = std::max(0, cfg.checkpoint_slots);
     batch_pool_initialized_ = true;
     const int target_ctx = fitted_ctx > 0 ? fitted_ctx : max_ctx_;
-    if (!state_ || target_ctx != max_ctx_) {
+    const bool chunk_changed =
+        cfg.prefill_chunk_tokens > 0 && cfg.prefill_chunk_tokens != cfg_.profile.prefill_chunk_tokens;
+    if (chunk_changed) cfg_.profile.prefill_chunk_tokens = cfg.prefill_chunk_tokens;
+    if (!state_ || target_ctx != max_ctx_ || chunk_changed) {
         max_ctx_ = target_ctx;
         state_.reset();
         ensure_state();
@@ -709,6 +714,7 @@ PrefillResult DeepSeekRuntime::prefill_layer_major(
         const bool is_last_sb = (sb_off + sb_n == total);
         const int rem_after_sb = total - (sb_off + sb_n);
 
+        const int chunk_tokens = resolve_prefill_chunk_tokens(cfg_.profile.prefill_chunk_tokens);
         cuda::DeviceBuffer carry_x(static_cast<std::size_t>(sb_n) * hc_count * hidden *
                                    sizeof(__nv_bfloat16));
         cuda::DeviceBuffer carry_pre(static_cast<std::size_t>(sb_n) * hc_count * sizeof(float));
@@ -716,9 +722,9 @@ PrefillResult DeepSeekRuntime::prefill_layer_major(
         cuda::DeviceBuffer sb_l20_mask(static_cast<std::size_t>(sb_n) *
                                        static_cast<std::size_t>(std::max(1, mask_stride)));
         cuda::DeviceBuffer sb_mask_dev(static_cast<std::size_t>(sb_n));
-        cuda::DeviceBuffer chunk_toks(static_cast<std::size_t>(k_prefill_chunk_tokens) *
+        cuda::DeviceBuffer chunk_toks(static_cast<std::size_t>(chunk_tokens) *
                                       sizeof(int32_t));
-        cuda::DeviceBuffer chunk_emb(static_cast<std::size_t>(k_prefill_chunk_tokens) * hidden *
+        cuda::DeviceBuffer chunk_emb(static_cast<std::size_t>(chunk_tokens) * hidden *
                                      sizeof(__nv_bfloat16));
 
         std::vector<uint8_t> h_mask(static_cast<std::size_t>(sb_n), 0u);
@@ -735,8 +741,8 @@ PrefillResult DeepSeekRuntime::prefill_layer_major(
         CUDA_CHECK(cudaMemcpyAsync(sb_mask_dev.data(), h_mask.data(), static_cast<std::size_t>(sb_n),
                                    cudaMemcpyHostToDevice, stream_.get()));
 
-        for (int off = 0; off < sb_n; off += k_prefill_chunk_tokens) {
-            const int n = std::min(k_prefill_chunk_tokens, sb_n - off);
+        for (int off = 0; off < sb_n; off += chunk_tokens) {
+            const int n = std::min(chunk_tokens, sb_n - off);
             CUDA_CHECK(cudaMemcpyAsync(chunk_toks.data(), h_safe.data() + off,
                                        static_cast<std::size_t>(n) * sizeof(int32_t),
                                        cudaMemcpyHostToDevice, stream_.get()));
@@ -787,9 +793,8 @@ PrefillResult DeepSeekRuntime::prefill_layer_major(
             const int local_warm_end = std::clamp(gb.warm_start + gb.warm_rows - sb_off, 0, sb_n);
 
             if (local_warm_end > local_warm_beg) {
-                for (int off = local_warm_beg; off < local_warm_end;
-                     off += k_prefill_chunk_tokens) {
-                    const int n = std::min(k_prefill_chunk_tokens, local_warm_end - off);
+                for (int off = local_warm_beg; off < local_warm_end; off += chunk_tokens) {
+                    const int n = std::min(chunk_tokens, local_warm_end - off);
                     nn::Ctx cw = nn::Ctx::over(state_->scratch.data(),
                                                state_->scratch.capacity_bytes(), stream_.get());
                     const auto* cx = static_cast<const __nv_bfloat16*>(carry_x.data()) +
@@ -812,8 +817,8 @@ PrefillResult DeepSeekRuntime::prefill_layer_major(
             const bool is_kv_src = schedule_.is_kv_source(l);
             const int kv_src_idx = is_kv_src ? schedule_.kv_source_slot(l) : -1;
 
-            for (int off = local_full_beg; off < sb_n; off += k_prefill_chunk_tokens) {
-                const int n = std::min(k_prefill_chunk_tokens, sb_n - off);
+            for (int off = local_full_beg; off < sb_n; off += chunk_tokens) {
+                const int n = std::min(chunk_tokens, sb_n - off);
                 const int global_off = sb_off + off;
                 prev_buf.clear();
                 if (global_off < 8) {
@@ -970,21 +975,21 @@ PrefillResult DeepSeekRuntime::prefill(const PrefillRequest& req, draft::Drafter
         return prefill_layer_major(req, img_embs);
     }
 
+    const int chunk_tokens = resolve_prefill_chunk_tokens(cfg_.profile.prefill_chunk_tokens);
     const int tail_start = std::max(0, total - k_prompt_skip_tail_tokens);
-    cuda::DeviceBuffer chunk_toks(static_cast<std::size_t>(k_prefill_chunk_tokens) *
-                                  sizeof(int32_t));
-    cuda::DeviceBuffer chunk_mask(static_cast<std::size_t>(k_prefill_chunk_tokens));
-    cuda::DeviceBuffer chunk_emb(static_cast<std::size_t>(k_prefill_chunk_tokens) * hidden *
+    cuda::DeviceBuffer chunk_toks(static_cast<std::size_t>(chunk_tokens) * sizeof(int32_t));
+    cuda::DeviceBuffer chunk_mask(static_cast<std::size_t>(chunk_tokens));
+    cuda::DeviceBuffer chunk_emb(static_cast<std::size_t>(chunk_tokens) * hidden *
                                  sizeof(__nv_bfloat16));
-    cuda::DeviceBuffer chunk_taps(static_cast<std::size_t>(k_prefill_chunk_tokens) * 3u * hidden *
+    cuda::DeviceBuffer chunk_taps(static_cast<std::size_t>(chunk_tokens) * 3u * hidden *
                                   sizeof(__nv_bfloat16));
 
-    for (int off = 0; off < total; off += k_prefill_chunk_tokens) {
+    for (int off = 0; off < total; off += chunk_tokens) {
         if (req.cancel.is_requested()) {
             res.cancelled = true;
             return res;
         }
-        const int n = std::min(k_prefill_chunk_tokens, total - off);
+        const int n = std::min(chunk_tokens, total - off);
         const bool is_last_chunk = (off + n == total);
         const bool skip_chunk =
             cfg_.allow_prompt_skip && !req.record_taps && (off + n <= tail_start);

@@ -1132,6 +1132,103 @@ void test_mla_wave_r6a_graph_and_splitk(GpuContext& ctx, bool fast) {
     }
 }
 
+void test_mla_dynamic_splits_over_16(GpuContext& ctx, bool fast) {
+    VramScope vram;
+    Rng rng(0x501175128ULL);
+    {
+        attn::mla::DualBranchArgs probe{};
+        probe.batch = 8;
+        probe.q_heads = 64;
+        probe.head_dim = 512;
+        probe.compress_ratio = 2;
+        probe.pos_base = 131072 - 8;
+        probe.compress_len = 131072 / 2;
+        probe.compressed_cache = reinterpret_cast<const void*>(std::uintptr_t{1});
+        probe.split_scratch = reinterpret_cast<void*>(std::uintptr_t{1});
+        probe.split_scratch_bytes = attn::mla::dual_branch_decode_scratch_bytes(8, 64);
+        probe.sms = 128;
+        SEPPIA_TEST_CHECK(attn::mla::dual_branch_decode_pick_splits(probe) > 16);
+    }
+
+    {
+    const int batch = fast ? 1 : 8;
+    const int q_heads = fast ? 16 : 64;
+    constexpr int k_head_dim = 512;
+    constexpr int k_ring_slots = 136;
+    constexpr int k_page_tokens = 64;
+    constexpr int k_phys_pages = 16;
+    constexpr int k_phys_rows = k_phys_pages * k_page_tokens;
+    const int kv_len = fast ? 4096 : 131072;
+    const int comp_rows = kv_len / 2;
+    const int logical_pages = comp_rows / k_page_tokens;
+
+    std::vector<int32_t> h_bt(static_cast<std::size_t>(logical_pages));
+    for (int p = 0; p < logical_pages; ++p) h_bt[static_cast<std::size_t>(p)] = p % k_phys_pages;
+    DeviceArray<int32_t> d_bt(h_bt);
+
+    std::vector<uint16_t> q_bf(static_cast<std::size_t>(batch) * q_heads * k_head_dim);
+    for (auto& v : q_bf) v = f32_to_bf16(static_cast<float>(rng.normal() * 0.2));
+    std::vector<uint16_t> win_bf(static_cast<std::size_t>(k_ring_slots) * k_head_dim);
+    for (auto& v : win_bf) v = f32_to_bf16(static_cast<float>(rng.normal() * 0.25));
+    std::vector<uint16_t> comp_bf(static_cast<std::size_t>(k_phys_rows) * k_head_dim);
+    for (auto& v : comp_bf) v = f32_to_bf16(static_cast<float>(rng.normal() * 0.25));
+
+    DeviceArray<uint16_t> d_q(q_bf), d_win_in(win_bf), d_comp_in(comp_bf);
+    DeviceArray<uint8_t> d_win_fp8(static_cast<std::size_t>(k_ring_slots) *
+                                   attn::mla::k_window_row_fp8_bytes);
+    DeviceArray<uint8_t> d_comp_fp4(static_cast<std::size_t>(k_phys_rows) *
+                                    attn::mla::k_compressed_row_fp4_bytes);
+    attn::mla::pack_window_fp8(d_win_in.get(), k_ring_slots, 0, k_ring_slots, d_win_fp8.get(),
+                               ctx.stream.get());
+    attn::mla::pack_compressed_fp4(d_comp_in.get(), k_phys_rows, 0, d_comp_fp4.get(), nullptr, 0,
+                                   ctx.stream.get());
+
+    const std::size_t sb = attn::mla::dual_branch_decode_scratch_bytes(batch, q_heads);
+    DeviceArray<uint8_t> d_sb(sb);
+    DeviceArray<uint16_t> out_ref(static_cast<std::size_t>(batch) * q_heads * k_head_dim);
+    DeviceArray<uint16_t> out_split(out_ref.count());
+
+    attn::mla::DualBranchArgs da{};
+    da.q_bf16 = d_q.get();
+    da.window_cache = d_win_fp8.get();
+    da.compressed_cache = d_comp_fp4.get();
+    da.block_table = d_bt.get();
+    da.batch = batch;
+    da.q_heads = q_heads;
+    da.head_dim = k_head_dim;
+    da.rope_dim = 64;
+    da.window_size = 128;
+    da.ring_slots = k_ring_slots;
+    da.page_tokens = k_page_tokens;
+    da.compress_ratio = 2;
+    da.pos_base = kv_len - batch;
+    da.compress_len = comp_rows;
+    da.rope = attn::mla::RopeSpec{.theta = 160000.0f, .rotary_dim = 64};
+    da.kv_format = attn::mla::LatentKvFormat::fp8_fp4;
+    da.precision = attn::mla::PrecisionMode::fp16_tc;
+    da.sms = std::max(ctx.facts.sms, 128);
+
+    da.out_bf16 = out_ref.get();
+    attn::mla::dual_branch_decode(da, ctx.stream.get());
+
+    da.out_bf16 = out_split.get();
+    da.split_scratch = d_sb.get();
+    da.split_scratch_bytes = sb;
+    const int picked = attn::mla::dual_branch_decode_pick_splits(da);
+    SEPPIA_TEST_CHECK(picked > 16);
+    attn::mla::dual_branch_decode(da, ctx.stream.get());
+    ctx.sync();
+
+    const auto href = bf16_download(out_ref);
+    const auto hsp = bf16_download(out_split);
+    const double rl2 = rel_l2(hsp, to_f64(href));
+    std::printf("PASS mla_dynamic_splits batch=%d kv_len=%d splits=%d rel_l2=%.5f\n", batch,
+                kv_len, picked, rl2);
+    SEPPIA_TEST_CHECK(rl2 < 2e-3);
+    }
+    vram.check_clean("mla_dynamic_splits_over_16");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1141,13 +1238,14 @@ int main(int argc, char** argv) {
     }
     if (skip_without_gpu()) return 0;
     GpuContext ctx;
-    VramScope vram;
     test_pack_oracles(ctx);
     test_interleaved_rope_and_indexer_pitfall(ctx);
     test_dual_branch_and_grouped_proj(ctx, fast);
     test_sparse_indexer_edges_and_graphs(ctx, fast);
     test_dual_branch_prefill_parity_and_scored_compress(ctx, fast);
     test_nonfinite_inputs_and_scales(ctx);
+    VramScope vram;
+    test_mla_dynamic_splits_over_16(ctx, fast);
     test_mla_wave_r6a_graph_and_splitk(ctx, fast);
     vram.check_clean("kernels_mla_dual_branch");
     std::printf("[PASS] kernels_mla_dual_branch\n");

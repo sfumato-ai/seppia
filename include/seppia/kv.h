@@ -52,7 +52,8 @@ static_assert([]() constexpr noexcept {
     return true;
 }());
 
-inline constexpr int k_max_full_visits = 128;
+inline constexpr int k_max_full_visits = 256;
+inline constexpr int k_visit_strip_cap = k_max_full_visits;
 inline constexpr int k_seal_sink_tokens = 128;
 inline constexpr int k_seal_ring_tokens = 256;
 inline constexpr int k_seal_eff_tail_tokens = 240;
@@ -275,6 +276,55 @@ struct CacheView {
     Format format = Format::int8;
 };
 static_assert(std::is_trivially_copyable_v<CacheView>);
+
+struct VisitTable {
+    void* const* k = nullptr;
+    void* const* v = nullptr;
+    void* const* aux = nullptr;
+    void* const* k_sink = nullptr;
+    void* const* v_sink = nullptr;
+    void* const* k_win = nullptr;
+    void* const* v_win = nullptr;
+    int full_visits = 0;
+    int capacity_tokens = 0;
+    Format format = Format::int8;
+
+    constexpr int strip_count() const noexcept {
+        return full_visits > 0 ? ((full_visits + k_visit_strip_cap - 1) / k_visit_strip_cap) : 0;
+    }
+
+    constexpr CacheView slice_view(int strip_idx) const noexcept {
+        CacheView out{};
+        out.capacity_tokens = capacity_tokens;
+        out.format = format;
+        const int begin = strip_idx * k_visit_strip_cap;
+        if (strip_idx < 0 || begin >= full_visits) return out;
+        const int rem = full_visits - begin;
+        const int count = rem < k_visit_strip_cap ? rem : k_visit_strip_cap;
+        out.full_visits = count;
+        for (int i = 0; i < count; ++i) {
+            const int src = begin + i;
+            if (k != nullptr) out.k[i] = k[src];
+            if (v != nullptr) out.v[i] = v[src];
+            if (aux != nullptr) out.aux[i] = aux[src];
+            if (k_sink != nullptr) out.k_sink[i] = k_sink[src];
+            if (v_sink != nullptr) out.v_sink[i] = v_sink[src];
+            if (k_win != nullptr) out.k_win[i] = k_win[src];
+            if (v_win != nullptr) out.v_win[i] = v_win[src];
+        }
+        return out;
+    }
+};
+static_assert(std::is_trivially_copyable_v<VisitTable>);
+
+template <class Fn>
+constexpr void for_each_visit_strip(int total_visits, Fn&& fn) {
+    for (int begin = 0; begin < total_visits; begin += k_visit_strip_cap) {
+        const int rem = total_visits - begin;
+        const int count = rem < k_visit_strip_cap ? rem : k_visit_strip_cap;
+        fn(begin, count);
+    }
+}
 
 constexpr std::string_view name_of(Format fmt) noexcept { return lookup_name(k_format_names, fmt); }
 constexpr std::optional<Format> parse(std::string_view s) noexcept {

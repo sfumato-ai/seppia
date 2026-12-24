@@ -26,9 +26,11 @@ constexpr int k_tc_ld = 520;
 constexpr int k_tile_kv = 16;
 constexpr int k_head_grp = 16;
 
+constexpr int k_decode_split_budget = 256;
+
 constexpr int dual_branch_decode_max_splits(int batch) noexcept {
     if (batch <= 0) return 1;
-    const int s = k_decode_max_splits / batch;
+    const int s = k_decode_split_budget / batch;
     return s >= 1 ? (s > k_decode_max_splits ? k_decode_max_splits : s) : 1;
 }
 
@@ -615,40 +617,11 @@ dual_branch_decode_reduce_kernel(DualBranchArgs args, YarnCoeff yc, int splits,
     dst[d + 1] = __float2bfloat16_rn(a1);
 }
 
-int pick_decode_splits(const DualBranchArgs& args) noexcept {
-    const int max_sp = dual_branch_decode_max_splits(args.batch);
-    if (max_sp <= 1 || args.split_scratch == nullptr ||
-        args.split_scratch_bytes < dual_branch_decode_scratch_bytes(args.batch, args.q_heads)) {
-        return 1;
-    }
-    const int h_groups = (args.q_heads + k_head_grp - 1) / k_head_grp;
-    const int base_ctas = std::max(1, args.batch * h_groups);
-    const int target = args.sms > 0 ? args.sms : 128;
-    int want = std::clamp(target / base_ctas, 1, max_sp);
-    if (args.pos_dev == nullptr && args.compress_len_dev == nullptr) {
-        const int win_len =
-            (args.window_cache != nullptr && args.window_size > 0 && args.ring_slots > 0)
-                ? std::min(args.pos_base + args.batch, args.window_size)
-                : 0;
-        const int win_tiles = (win_len + k_tile_kv - 1) / k_tile_kv;
-        const int comp_len =
-            (args.compressed_cache != nullptr && args.compress_len > 0)
-                ? (args.selected_indices != nullptr
-                       ? std::min(args.max_selected, args.compress_len)
-                       : std::min(args.compress_len,
-                                  (args.pos_base + args.batch) / std::max(1, args.compress_ratio)))
-                : 0;
-        const int comp_tiles = (comp_len + k_tile_kv - 1) / k_tile_kv;
-        want = std::min(want, std::max(1, win_tiles + comp_tiles));
-    }
-    return want;
-}
-
 template <bool Split, LatentKvFormat KvFmt>
 void launch_dual_branch(const DualBranchArgs& args, const YarnCoeff& yc, float sm_scale,
                         Stream stream) {
     const std::size_t smem = dual_branch_smem_bytes(Split);
-    const int splits = pick_decode_splits(args);
+    const int splits = dual_branch_decode_pick_splits(args);
     const unsigned h_groups = static_cast<unsigned>((args.q_heads + k_head_grp - 1) / k_head_grp);
     if (splits > 1) {
         if constexpr (Split) {
@@ -691,6 +664,41 @@ std::size_t dual_branch_decode_scratch_bytes(int batch, int q_heads) noexcept {
     const std::size_t o_bytes = items * static_cast<std::size_t>(k_latent_dim) * sizeof(float);
     const std::size_t ml_bytes = items * sizeof(float2);
     return math::align_up(o_bytes + ml_bytes, std::size_t{256});
+}
+
+int dual_branch_decode_pick_splits(const DualBranchArgs& args) noexcept {
+    if (args.batch <= 0 || args.q_heads <= 0 || args.split_scratch == nullptr) return 1;
+    const std::size_t per_split_bytes =
+        static_cast<std::size_t>(args.batch) * static_cast<std::size_t>(args.q_heads) *
+        (static_cast<std::size_t>(k_latent_dim) * sizeof(float) + sizeof(float2));
+    if (per_split_bytes == 0 || args.split_scratch_bytes < per_split_bytes * 2u) return 1;
+    const int fit_sp = std::clamp(
+        static_cast<int>(args.split_scratch_bytes / per_split_bytes), 1, k_decode_max_splits);
+    if (fit_sp <= 1) return 1;
+
+    const int h_groups = (args.q_heads + k_head_grp - 1) / k_head_grp;
+    const int base_ctas = std::max(1, args.batch * h_groups);
+    const int target_ctas = (args.sms > 0 ? args.sms : 128) * 2;
+    int want = std::clamp((target_ctas + base_ctas - 1) / base_ctas, 1, fit_sp);
+    if (args.pos_dev == nullptr && args.compress_len_dev == nullptr) {
+        const int win_len =
+            (args.window_cache != nullptr && args.window_size > 0 && args.ring_slots > 0)
+                ? std::min(args.pos_base + args.batch, args.window_size)
+                : 0;
+        const int win_tiles = (win_len + k_tile_kv - 1) / k_tile_kv;
+        const int comp_len =
+            (args.compressed_cache != nullptr && args.compress_len > 0)
+                ? (args.selected_indices != nullptr
+                       ? std::min(args.max_selected, args.compress_len)
+                       : std::min(args.compress_len,
+                                  (args.pos_base + args.batch) / std::max(1, args.compress_ratio)))
+                : 0;
+        const int comp_tiles = (comp_len + k_tile_kv - 1) / k_tile_kv;
+        const int total_tiles = std::max(1, win_tiles + comp_tiles);
+        if (total_tiles >= 64) want = std::max(want, total_tiles / 64);
+        want = std::clamp(want, 1, std::min(fit_sp, total_tiles));
+    }
+    return want;
 }
 
 void dual_branch_decode(const DualBranchArgs& args, Stream stream) {
