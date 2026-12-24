@@ -172,17 +172,6 @@ constexpr std::size_t router_logits_bytes(int max_m, int experts = 128) noexcept
                           std::size_t{256});
 }
 
-constexpr std::size_t dense_scratch_bytes(int max_m, int experts = 128) noexcept {
-    const std::size_t g_bytes =
-        gates_down_bytes(max_m) + gates_ss_bytes(max_m) + gates_gated_bytes(max_m);
-    const std::size_t r_bytes = router_logits_bytes(max_m, experts);
-    return g_bytes > r_bytes ? g_bytes : r_bytes;
-}
-
-constexpr std::size_t dense_counter_bytes() noexcept {
-    return std::size_t{256};
-}
-
 __host__ __device__ constexpr int pow2_ceil(int n) noexcept {
     return n <= 1 ? 1 : 2 * pow2_ceil((n + 1) / 2);
 }

@@ -1103,6 +1103,9 @@ gpu::PlanRequest build_plan_request(const ResolvedOptions& resolved, bool has_dr
     req.ple_cache_bytes = resolved.options.ple_cache_bytes;
     req.peer_gpu_ids = resolved.options.peer_gpu_ids;
     req.reclaim_bytes = resolved.options.plan_reclaim_bytes;
+    req.use_cuda_graphs = resolved.options.use_cuda_graphs;
+    req.charge_park_bounce = resolved.options.cache_isolation != tier::CacheIsolation::off;
+    req.charge_blas_workspace = true;
     return req;
 }
 

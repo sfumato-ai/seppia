@@ -2772,6 +2772,60 @@ void test_before_remap_fires_strictly_before_vmm_mutation() {
     SEPPIA_TEST_CHECK(events.empty());
 }
 
+void test_shrink_zero_cold_converges_below_floor() {
+    constexpr std::size_t k_gran = std::size_t{2} << 20;
+    const std::array<std::size_t, 4> kv_chunks{k_gran, k_gran, k_gran, k_gran};
+    const std::array<std::size_t, 2> moe_chunks{k_gran, k_gran};
+    const std::array<model::KvPlaneSpec, 1> kv{{model::KvPlaneSpec{
+        .mapped_bytes = 4 * k_gran,
+        .page_stride_bytes = k_gran / 4,
+        .granularity_bytes = k_gran,
+        .chunks = kv_chunks,
+        .reserved_bytes = 16 * k_gran,
+    }}};
+    const std::array<model::MoePlaneSpec, 1> moe{{model::MoePlaneSpec{
+        .mapped_bytes = 2 * k_gran,
+        .stride_bytes = k_gran,
+        .granularity_bytes = k_gran,
+        .max_slots = 4,
+        .chunks = moe_chunks,
+        .reserved_bytes = 4 * k_gran,
+        .layer_index = 0,
+    }}};
+    const std::array<gpu::CacheLayer, 1> layers{{
+        {.layer = 0, .floor_slots = 1, .max_slots = 4, .weight = 1},
+    }};
+    const std::array<int, 1> live{2};
+
+    gpu::Snapshot tight{};
+    tight.limits.push_back(gpu::Limit{
+        .resource = {gpu::ResourceKind::device, 0},
+        .account = {.free_bytes = std::size_t{64} << 20,
+                    .floor_bytes = std::size_t{512} << 20,
+                    .owned_bytes = 6 * k_gran},
+        .is_resolved = true,
+    });
+
+    const model::ElasticStepInput shrink_in{
+        .current_mapped_pages = 16,
+        .init_mapped_pages = 4,
+        .max_pages = 64,
+        .target_pages = 4,
+        .shrink = true,
+        .device = 0,
+        .budget = tight,
+        .layers = layers,
+        .live = live,
+    };
+    const auto plan = model::plan_elastic_step(shrink_in, kv, moe);
+    SEPPIA_TEST_CHECK(!plan.is_noop);
+    SEPPIA_TEST_CHECK(plan.fit);
+    SEPPIA_TEST_EQ(plan.cold_bytes, std::size_t{0});
+    SEPPIA_TEST_EQ(plan.clamped_target_pages, 4);
+    SEPPIA_TEST_EQ(plan.counts.size(), 1u);
+    SEPPIA_TEST_EQ(plan.counts[0], 4);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -2789,6 +2843,7 @@ int main(int argc, char** argv) {
             test_kv_grow_admits_reserved_ctx_above_initial_floor();
             test_summarize_spill_stats_parity();
             test_before_remap_fires_strictly_before_vmm_mutation();
+            test_shrink_zero_cold_converges_below_floor();
         }
         if (argc <= 1 || std::string_view(argv[1]) == "vmm") {
             test_l1_flush_sync_and_moe_restore_invariants();

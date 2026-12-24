@@ -609,6 +609,7 @@ void Qwen4Runtime::init_batch_pool(const PoolConfig& cfg) {
     init_pruned_unembed();
     allocate_state(total_ctx, init_ctx);
     allocate_batch_state(cfg);
+    ensure_mega_rollback_arena();
     allocate_scratch();
     resize_mtp_drafter_ctx(drafter_, total_ctx);
     kernels::dense::q8_1_prewarm_scratch(stream_.get());

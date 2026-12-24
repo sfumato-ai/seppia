@@ -1421,18 +1421,20 @@ void test_transition_faults_bind_experts_and_warm_reservoir(GpuContext& ctx) {
             CUDA_CHECK(cudaMemsetAsync(kv_heap.base(), 0, 64, ctx.stream.get()));
         });
         cache.bind_experts(true, ctx.stream.get());
+        SEPPIA_TEST_EQ(cache.entries.size(), 0u);
         (void)model::capture_or_replay(cache, 1, ctx.stream.get(), [&] {
             CUDA_CHECK(cudaMemsetAsync(kv_heap.base(), 0, 64, ctx.stream.get()));
         });
-        SEPPIA_TEST_EQ(cache.entries.size(), 2u);
-        cache.bind_experts(false, ctx.stream.get());
         SEPPIA_TEST_EQ(cache.entries.size(), 1u);
-        SEPPIA_TEST_CHECK(cache.contains(2));
+        SEPPIA_TEST_CHECK(cache.contains(1));
+        SEPPIA_TEST_CHECK(!cache.contains(2));
+        cache.bind_experts(false, ctx.stream.get());
+        SEPPIA_TEST_EQ(cache.entries.size(), 0u);
         SEPPIA_TEST_CHECK(!cache.contains(1));
         const auto replay = model::capture_or_replay(cache, 2, ctx.stream.get(), [&] {
             CUDA_CHECK(cudaMemsetAsync(kv_heap.base(), 0, 64, ctx.stream.get()));
         });
-        SEPPIA_TEST_EQ(replay.status, model::GraphReplay::hit);
+        SEPPIA_TEST_EQ(replay.status, model::GraphReplay::captured);
         cache.clear(ctx.stream.get());
         ctx.sync();
         kv_heap.release();

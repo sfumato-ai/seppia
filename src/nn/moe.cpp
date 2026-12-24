@@ -379,6 +379,7 @@ void run_prefill_routed_impl(const MoE& self, Ctx& c, Tensor<const __nv_bfloat16
         const bool reserve_split = use_stage || reserve_cache_split;
         kernels::moe::RouteWork hit_work = work;
         kernels::moe::RouteWork miss_work = work;
+        kernels::moe::RouteWork wave_work = work;
         MissContext miss_ctx{};
         auto split_scope = c.scope();
         if (reserve_split) {
@@ -393,6 +394,7 @@ void run_prefill_routed_impl(const MoE& self, Ctx& c, Tensor<const __nv_bfloat16
             miss_ctx.miss_work = &miss_work;
             miss_ctx.max_tiles = max_tiles;
             if (use_stage) {
+                auto wave_ws = c.alloc_ws(one_bytes);
                 const bool stage_active = (prefill_miss_stage->slot_table_dev != nullptr &&
                                            prefill_miss_stage->miss_slot_map_dev != nullptr);
                 miss_ctx.prefill_stage = stage_active ? prefill_miss_stage : nullptr;
@@ -403,6 +405,9 @@ void run_prefill_routed_impl(const MoE& self, Ctx& c, Tensor<const __nv_bfloat16
                     miss_work.tiles = static_cast<kernels::moe::TileDesc*>(miss_ws.data);
                     miss_work.tiles_n =
                         reinterpret_cast<std::int32_t*>(miss_work.tiles + max_tiles);
+                    wave_work.tiles = static_cast<kernels::moe::TileDesc*>(wave_ws.data);
+                    wave_work.tiles_n =
+                        reinterpret_cast<std::int32_t*>(wave_work.tiles + max_tiles);
                     kernels::moe::cache::split_tiles_by_slot_map(
                         prefill_miss_stage->slot_table_dev, prefill_miss_stage->miss_slot_map_dev,
                         self.shape.experts, work, hit_work.tiles, hit_work.tiles_n, miss_work.tiles,
@@ -432,6 +437,9 @@ void run_prefill_routed_impl(const MoE& self, Ctx& c, Tensor<const __nv_bfloat16
                 }
             }
         }
+        const bool multi_wave_stage =
+            use_stage && miss_ctx.active && prefill_miss_stage->wave_count > 1 &&
+            prefill_miss_stage->wave_slots > 0;
         const MissContext* miss_ptr = reserve_split ? &miss_ctx : nullptr;
         if (use_mxfp4_w4a8) {
             auto w4a8_sc = c.scope();
@@ -445,19 +453,91 @@ void run_prefill_routed_impl(const MoE& self, Ctx& c, Tensor<const __nv_bfloat16
                 kernels::moe::quantize_mxfp8(x_u16, tokens, self.shape.hidden, x_codes.data,
                                              x_scales.data, c.stream);
             }
-            dispatch_stage_with_misses(
-                c, self.experts, true, hit_work, miss_ptr, pol, self.shape,
-                [&](const weights::Expert& ex, const kernels::moe::RouteWork& rw) {
-                    kernels::moe::wgemm_gate_up_mxfp4_w4a8_quant(ex, x_codes.data, x_scales.data,
-                                                                 tokens, rw, act_codes.data,
-                                                                 act_scales.data, pol, c.stream);
-                });
-            dispatch_stage_with_misses(
-                c, self.experts, false, hit_work, miss_ptr, pol, self.shape,
-                [&](const weights::Expert& ex, const kernels::moe::RouteWork& rw) {
-                    kernels::moe::wgemm_down_mxfp4_w4a8(ex, act_codes.data, act_scales.data, tokens,
-                                                        rw, down_u16, pol, c.stream);
-                });
+            auto run_w4a8_pair = [&](const weights::Expert& ex, const kernels::moe::RouteWork& rw) {
+                kernels::moe::wgemm_gate_up_mxfp4_w4a8_quant(ex, x_codes.data, x_scales.data,
+                                                             tokens, rw, act_codes.data,
+                                                             act_scales.data, pol, c.stream);
+                kernels::moe::wgemm_down_mxfp4_w4a8(ex, act_codes.data, act_scales.data, tokens,
+                                                    rw, down_u16, pol, c.stream);
+            };
+            if (multi_wave_stage) {
+                if (!c.is_measuring()) {
+                    run_w4a8_pair(self.experts, hit_work);
+                    for (int w = 0; w < prefill_miss_stage->wave_count; ++w) {
+                        const weights::Expert wave_ex =
+                            (prefill_miss_stage->prepare_wave != nullptr)
+                                ? prefill_miss_stage->prepare_wave(prefill_miss_stage->wave_ctx, w,
+                                                                   c.stream)
+                                : prefill_miss_stage->staged_experts;
+                        kernels::moe::cache::filter_miss_tiles_wave(
+                            miss_work, w * prefill_miss_stage->wave_slots,
+                            prefill_miss_stage->wave_slots, wave_work.tiles, wave_work.tiles_n,
+                            c.stream);
+                        run_w4a8_pair(wave_ex, wave_work);
+                        if (prefill_miss_stage->finish_wave != nullptr) {
+                            prefill_miss_stage->finish_wave(prefill_miss_stage->wave_ctx, w,
+                                                            c.stream);
+                        }
+                    }
+                }
+            } else {
+                dispatch_stage_with_misses(
+                    c, self.experts, true, hit_work, miss_ptr, pol, self.shape,
+                    [&](const weights::Expert& ex, const kernels::moe::RouteWork& rw) {
+                        kernels::moe::wgemm_gate_up_mxfp4_w4a8_quant(
+                            ex, x_codes.data, x_scales.data, tokens, rw, act_codes.data,
+                            act_scales.data, pol, c.stream);
+                    });
+                dispatch_stage_with_misses(
+                    c, self.experts, false, hit_work, miss_ptr, pol, self.shape,
+                    [&](const weights::Expert& ex, const kernels::moe::RouteWork& rw) {
+                        kernels::moe::wgemm_down_mxfp4_w4a8(ex, act_codes.data, act_scales.data,
+                                                            tokens, rw, down_u16, pol, c.stream);
+                    });
+                if (!c.is_measuring() && use_stage && miss_ctx.active &&
+                    prefill_miss_stage->finish_wave != nullptr) {
+                    prefill_miss_stage->finish_wave(prefill_miss_stage->wave_ctx, 0, c.stream);
+                }
+            }
+        } else if (multi_wave_stage) {
+            auto up_lora_scope = c.scope();
+            Tensor<float2> delta_gu{};
+            if (has_lora_up) {
+                delta_gu = c.alloc<float2>(tokens * self.shape.top_k, self.shape.inter);
+                auto z_up = c.alloc<float>(tokens * self.shape.top_k, self.lora->max_up_rank());
+                if (!c.is_measuring()) {
+                    kernels::moe::lora_gate_up_prefill(x_u16, tokens, idx_ptr, work, *self.lora,
+                                                       delta_gu.data, z_up.data, self.shape,
+                                                       c.stream);
+                }
+            }
+            const float2* dgu = has_lora_up ? delta_gu.data : nullptr;
+            auto run_pair = [&](const weights::Expert& ex, const kernels::moe::RouteWork& rw) {
+                run_prefill_stage(c, ex, ex.w13_format, ex.gate_up, true, x_u16, tokens,
+                                  self.shape.hidden, tokens, rw, nullptr, act_u16, pol, self.shape,
+                                  has_lora_up, dgu);
+                run_prefill_stage(c, ex, ex.w2_format, weights::GateUpLayout::interleaved, false,
+                                  act_u16, tokens * self.shape.top_k, self.shape.inter, tokens, rw,
+                                  nullptr, down_u16, pol, self.shape);
+            };
+            run_pair(self.experts, hit_work);
+            if (!c.is_measuring()) {
+                for (int w = 0; w < prefill_miss_stage->wave_count; ++w) {
+                    const weights::Expert wave_ex =
+                        (prefill_miss_stage->prepare_wave != nullptr)
+                            ? prefill_miss_stage->prepare_wave(prefill_miss_stage->wave_ctx, w,
+                                                               c.stream)
+                            : prefill_miss_stage->staged_experts;
+                    kernels::moe::cache::filter_miss_tiles_wave(
+                        miss_work, w * prefill_miss_stage->wave_slots,
+                        prefill_miss_stage->wave_slots, wave_work.tiles, wave_work.tiles_n,
+                        c.stream);
+                    run_pair(wave_ex, wave_work);
+                    if (prefill_miss_stage->finish_wave != nullptr) {
+                        prefill_miss_stage->finish_wave(prefill_miss_stage->wave_ctx, w, c.stream);
+                    }
+                }
+            }
         } else {
             {
                 auto up_lora_scope = c.scope();
@@ -480,6 +560,10 @@ void run_prefill_routed_impl(const MoE& self, Ctx& c, Tensor<const __nv_bfloat16
                               weights::GateUpLayout::interleaved, false, act_u16,
                               tokens * self.shape.top_k, self.shape.inter, tokens, hit_work,
                               miss_ptr, down_u16, pol, self.shape);
+            if (!c.is_measuring() && use_stage && miss_ctx.active &&
+                prefill_miss_stage->finish_wave != nullptr) {
+                prefill_miss_stage->finish_wave(prefill_miss_stage->wave_ctx, 0, c.stream);
+            }
         }
     }
 

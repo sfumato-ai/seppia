@@ -285,6 +285,57 @@ void test_pressure_retry_loop() {
     SEPPIA_TEST_EQ(repeat_attempts, 2);
 }
 
+void test_calibrated_pressure_skips_micro_steps() {
+    struct Candidate {
+        bool is_feasible = false;
+        std::string reject_reason;
+        Snapshot observed{};
+        Choice selected{};
+    };
+    const Snapshot snapshot{{{k_device, Account{.free_bytes = 100}}}};
+    Choice big = prepare(1, 8, 60, 20);
+    big.preference.ctx_tokens = 8;
+    Choice micro = prepare(1, 6, 55, 15);
+    micro.preference.ctx_tokens = 6;
+    Choice fitting = prepare(1, 4, 38, 10);
+    fitting.preference.ctx_tokens = 4;
+
+    const auto direct = record_pressure(snapshot, big, Phase::prepare, 0, k_device, 5, false, 105);
+    SEPPIA_TEST_CHECK(direct.has_value() && direct->shortfall_bytes.has_value());
+    SEPPIA_TEST_EQ(direct->demand_bytes, 80u);
+    SEPPIA_TEST_EQ(*direct->shortfall_bytes, 30u);
+
+    int plan_calls = 0;
+    const int winner_ctx = retry_on_pressure(
+        [&](std::span<const Pressure> history) {
+            ++plan_calls;
+            Frontier frontier(snapshot, history);
+            (void)frontier.consider(big);
+            (void)frontier.consider(micro);
+            (void)frontier.consider(fitting);
+            Candidate out{.observed = snapshot};
+            if (frontier.winner()) {
+                out.is_feasible = true;
+                out.selected = *frontier.winner();
+            } else {
+                out.reject_reason = "no feasible candidate";
+            }
+            return out;
+        },
+        [&](Candidate& candidate, const std::string&, Phase& phase) -> int {
+            phase = Phase::prepare;
+            const int ctx = candidate.selected.id.preparation.ctx_tokens;
+            SEPPIA_TEST_CHECK(ctx != 6);
+            if (ctx == 8) {
+                throw seppia::admission::Exhausted(k_device, "underestimated prepare", 5, 105);
+            }
+            return ctx;
+        },
+        [] {});
+    SEPPIA_TEST_EQ(winner_ctx, 4);
+    SEPPIA_TEST_EQ(plan_calls, 2);
+}
+
 }  // namespace
 
 int main() {
@@ -296,5 +347,6 @@ int main() {
         test_pressure();
         test_rank();
         test_pressure_retry_loop();
+        test_calibrated_pressure_skips_micro_steps();
     });
 }

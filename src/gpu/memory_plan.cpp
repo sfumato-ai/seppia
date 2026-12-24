@@ -26,6 +26,10 @@ namespace seppia::gpu {
 namespace {
 
 constexpr int k_min_ctx_tokens = 16;
+constexpr std::size_t k_max_park_bounce_bytes = std::size_t{16} << 20;
+constexpr std::size_t k_prepare_blas_workspace_bytes = std::size_t{32} << 20;
+constexpr std::size_t k_prepare_graph_per_layer_bytes = std::size_t{2} << 20;
+constexpr std::size_t k_prepare_drafter_graph_bytes = std::size_t{48} << 20;
 
 using checked::add;
 using checked::mul;
@@ -896,10 +900,32 @@ struct PlannerState {
 
         const std::size_t load_cost_count = prepare_costs.size();
         const int active_target = request.is_max_batch_explicit ? request.max_batch_slots : 2;
+        const std::size_t prefill_working_bytes =
+            (placement.mode == SpillMode::hybrid && !placement.cache_layers.empty())
+                ? footprint.prefill.minimum_bytes
+                : footprint.prefill.preferred_bytes;
         const std::size_t base_scratch_bytes =
             footprint.aliases_prefill_decode_scratch
-                ? std::max(footprint.prefill.preferred_bytes, footprint.decode_scratch_bytes)
-                : add(footprint.prefill.preferred_bytes, footprint.decode_scratch_bytes);
+                ? std::max(prefill_working_bytes, footprint.decode_scratch_bytes)
+                : add(prefill_working_bytes, footprint.decode_scratch_bytes);
+        const std::size_t park_bounce_bytes =
+            (footprint.num_layers > 0 && footprint.supports_tier_parking &&
+             request.charge_park_bounce)
+                ? std::min(k_max_park_bounce_bytes,
+                           add(reserved_kv_bytes, footprint.bytes_per_checkpoint))
+                : std::size_t{0};
+        const std::size_t prepare_blas_bytes =
+            (footprint.num_layers > 0 && request.charge_blas_workspace)
+                ? k_prepare_blas_workspace_bytes
+                : std::size_t{0};
+        const std::size_t prepare_graph_bytes =
+            (footprint.num_layers > 0 && request.use_cuda_graphs)
+                ? add(mul(static_cast<std::size_t>(footprint.num_layers),
+                          k_prepare_graph_per_layer_bytes),
+                      request.has_drafter ? k_prepare_drafter_graph_bytes : std::size_t{0})
+                : std::size_t{0};
+        const std::size_t runtime_prepare_bytes =
+            sum_bytes({park_bounce_bytes, prepare_blas_bytes, prepare_graph_bytes});
 
         const auto score_pool = [&](const PoolConfig& pool_candidate, bool should_publish) {
             const int protected_slots = std::min(active_target, pool_candidate.max_slots);
@@ -927,7 +953,7 @@ struct PlannerState {
             const int verify_rows =
                 std::max(pool_candidate.max_spec_verify_rows, pool_candidate.max_slots);
             const std::size_t working_bytes = sum_bytes(
-                {base_scratch_bytes, inventory.stage_bytes,
+                {base_scratch_bytes, runtime_prepare_bytes, inventory.stage_bytes,
                  mul(pool_candidate.max_slots, footprint.bytes_per_slot_state),
                  mul(pool_candidate.checkpoint_slots, footprint.bytes_per_checkpoint),
                  mul(verify_rows, footprint.bytes_per_verify_row),

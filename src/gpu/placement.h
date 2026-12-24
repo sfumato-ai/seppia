@@ -116,7 +116,7 @@ struct Pressure {
 
 std::optional<Pressure> record_pressure(const Snapshot& snapshot, const Choice& choice, Phase phase,
                          uint64_t step, Resource resource, std::optional<std::size_t> shortfall_bytes,
-                         bool is_ownership = false);
+                         bool is_ownership = false, std::size_t observed_demand_bytes = 0);
 
 template <typename PlanFn, typename OpenFn, typename OnExhaustedFn>
 auto retry_on_pressure(PlanFn&& plan_fn, OpenFn&& open_fn, OnExhaustedFn&& on_exhausted) {
@@ -136,7 +136,8 @@ auto retry_on_pressure(PlanFn&& plan_fn, OpenFn&& open_fn, OnExhaustedFn&& on_ex
             failure = std::current_exception();
             on_exhausted();
             const auto constraint = record_pressure(candidate.observed, candidate.selected, phase,
-                                                    0, e.resource, e.shortfall_bytes);
+                                                    0, e.resource, e.shortfall_bytes, false,
+                                                    e.demand_bytes);
             if (!constraint) throw;
             const auto& id = constraint->attempted;
             if (std::ranges::any_of(history, [&](const auto& previous) {

@@ -197,14 +197,29 @@ gpu::ModelFootprint probe_footprint(const FootprintProbeInput& in) {
     const kv::Format probe_kv_fmt =
         supports_kv_format(in.profile.precision.kv) ? in.profile.precision.kv : fp.default_kv_format;
     const std::size_t ckpt_bytes = estimate_checkpoint_state_bytes(cfg, probe_kv_fmt);
+    constexpr std::size_t k_slot_graph_bytes = std::size_t{48} << 20;
     fp.has_slot_checkpoints = gdn_layer_count(cfg) > 0 || kv::is_sealed(probe_kv_fmt);
     fp.bytes_per_checkpoint = fp.has_slot_checkpoints ? ckpt_bytes : std::size_t{0};
-    fp.bytes_per_slot_state = std::max(fp.bytes_per_slot_state, ckpt_bytes);
-    fp.bytes_per_verify_row = estimate_spec_verify_row_bytes(cfg, probe_kv_fmt, 0);
+    fp.bytes_per_slot_state =
+        std::max(fp.bytes_per_slot_state, ckpt_bytes) +
+        sampler_per_slot_state_bytes(cfg.vocab_size) + k_slot_graph_bytes;
+    fp.bytes_per_verify_row =
+        estimate_spec_verify_row_bytes(cfg, probe_kv_fmt, 0) +
+        sampler_per_verify_row_bytes(cfg.vocab_size);
+    const bool embed_on_host = eff.weight_policy && eff.weight_policy->is_embed_host;
+    const FixedArenaLayout fixed =
+        plan_fixed_arena(cfg, in.facts, in.profile.precision.paths, embed_on_host, k_max_step_rows,
+                         0, 0, false);
+    const std::size_t sampler_single_logits =
+        math::align_up(static_cast<std::size_t>(std::max(0, cfg.vocab_size)) * sizeof(float),
+                       model::k_align_bytes);
     const std::size_t hidden_bytes = static_cast<std::size_t>(std::max(1, cfg.hidden));
+    const std::size_t decode_base =
+        std::max<std::size_t>(std::size_t{128} << 20, hidden_bytes * 16384u);
     fp.decode_scratch_bytes =
         std::max<std::size_t>(fp.decode_scratch_bytes,
-                              std::max<std::size_t>(std::size_t{64} << 20, hidden_bytes * 16384u));
+                              vram::sat_add(decode_base,
+                                            vram::sat_add(fixed.total_bytes, sampler_single_logits)));
     return fp;
 }
 

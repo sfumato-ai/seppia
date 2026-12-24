@@ -232,6 +232,7 @@ struct ModelFootprint {
     bool supports_embed_host = true;
     bool supports_tier_parking = true;
     int max_position_embeddings = 0;
+    int num_layers = 0;
 };
 
 struct MemoryPlan;
@@ -266,6 +267,9 @@ struct PlanRequest {
     std::optional<PoolLimits> pool_limits;
     std::span<const Pressure> pressures{};
     int preferred_prefill_tokens = 0;
+    bool use_cuda_graphs = false;
+    bool charge_park_bounce = false;
+    bool charge_blas_workspace = false;
 
     constexpr CtxLimit context_limit(const ModelFootprint& fp) const noexcept {
         if (kv_pool_tokens) return {CtxMode::fixed, *kv_pool_tokens};

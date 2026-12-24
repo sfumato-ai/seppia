@@ -3476,8 +3476,8 @@ void Qwen4Runtime::commit_solo_non_gdn_deferred(int keep_tokens, int round_pos, 
                               s ? s : stream_.get());
 }
 
-void Qwen4Runtime::snapshot_mega_rollback_state(int round_pos, int tree_m, Stream s) {
-    Stream stream = s ? s : stream_.get();
+void Qwen4Runtime::ensure_mega_rollback_arena() {
+    if (state_->mega_rollback_arena) return;
     const bool sealed = kv::is_sealed(state_->kv_fmt);
     const std::size_t ple_b = state_->has_ple && state_->ple_conv != nullptr
                                   ? static_cast<std::size_t>(state_->ple_conv_slot_stride) *
@@ -3496,28 +3496,48 @@ void Qwen4Runtime::snapshot_mega_rollback_state(int round_pos, int tree_m, Strea
             : 0;
     if (ple_b == 0 && qsa_b == 0 && seal_b == 0) return;
 
-    if (!state_->mega_rollback_arena) {
-        Bump b = Bump::measure();
-        const std::size_t o_ple =
-            ple_b > 0 ? model::bump_offset(b, ple_b, model::k_align_bytes) : 0;
-        std::array<std::size_t, kv::k_max_full_visits> o_qsa{};
-        for (int f = 0; f < state_->num_full; ++f) {
-            o_qsa[static_cast<std::size_t>(f)] =
-                qsa_b > 0 ? model::bump_offset(b, qsa_b, model::k_align_bytes) : 0;
-        }
-        const std::size_t o_seal =
-            seal_b > 0 ? model::bump_offset(b, seal_b, model::k_align_bytes) : 0;
-        state_->mega_rollback_arena.resize(b.used_bytes(model::k_align_bytes));
-        state_->mega_ple_conv_bak =
-            ple_b > 0 ? reinterpret_cast<float*>(state_->mega_rollback_arena.at(o_ple)) : nullptr;
-        for (int f = 0; f < state_->num_full; ++f) {
-            const auto fi = static_cast<std::size_t>(f);
-            state_->mega_qsa_tail_bak[fi] =
-                qsa_b > 0 ? reinterpret_cast<float*>(state_->mega_rollback_arena.at(o_qsa[fi]))
-                          : nullptr;
-        }
-        state_->mega_seal_win_bak = seal_b > 0 ? state_->mega_rollback_arena.at(o_seal) : nullptr;
+    Bump b = Bump::measure();
+    const std::size_t o_ple =
+        ple_b > 0 ? model::bump_offset(b, ple_b, model::k_align_bytes) : 0;
+    std::array<std::size_t, kv::k_max_full_visits> o_qsa{};
+    for (int f = 0; f < state_->num_full; ++f) {
+        o_qsa[static_cast<std::size_t>(f)] =
+            qsa_b > 0 ? model::bump_offset(b, qsa_b, model::k_align_bytes) : 0;
     }
+    const std::size_t o_seal =
+        seal_b > 0 ? model::bump_offset(b, seal_b, model::k_align_bytes) : 0;
+    state_->mega_rollback_arena.resize(b.used_bytes(model::k_align_bytes));
+    state_->mega_ple_conv_bak =
+        ple_b > 0 ? reinterpret_cast<float*>(state_->mega_rollback_arena.at(o_ple)) : nullptr;
+    for (int f = 0; f < state_->num_full; ++f) {
+        const auto fi = static_cast<std::size_t>(f);
+        state_->mega_qsa_tail_bak[fi] =
+            qsa_b > 0 ? reinterpret_cast<float*>(state_->mega_rollback_arena.at(o_qsa[fi]))
+                      : nullptr;
+    }
+    state_->mega_seal_win_bak = seal_b > 0 ? state_->mega_rollback_arena.at(o_seal) : nullptr;
+}
+
+void Qwen4Runtime::snapshot_mega_rollback_state(int round_pos, int tree_m, Stream s) {
+    Stream stream = s ? s : stream_.get();
+    ensure_mega_rollback_arena();
+    const bool sealed = kv::is_sealed(state_->kv_fmt);
+    const std::size_t ple_b = state_->has_ple && state_->ple_conv != nullptr
+                                  ? static_cast<std::size_t>(state_->ple_conv_slot_stride) *
+                                        sizeof(float)
+                                  : 0;
+    const std::size_t qsa_b = state_->num_full > 0
+                                  ? static_cast<std::size_t>(state_->qsa_tail_slot_stride) *
+                                        sizeof(float)
+                                  : 0;
+    const std::size_t seal_b =
+        (sealed && state_->num_full > 0)
+            ? static_cast<std::size_t>(state_->num_full) * 2u *
+                  static_cast<std::size_t>(model_.kv_heads) *
+                  static_cast<std::size_t>(kv::k_seal_ring_tokens) *
+                  static_cast<std::size_t>(model_.head_dim) * sizeof(uint16_t)
+            : 0;
+    if (ple_b == 0 && qsa_b == 0 && seal_b == 0) return;
 
     if (ple_b > 0 && state_->mega_ple_conv_bak != nullptr) {
         CUDA_CHECK(cudaMemcpyAsync(state_->mega_ple_conv_bak, state_->ple_conv, ple_b,

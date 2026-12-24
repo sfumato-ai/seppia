@@ -346,8 +346,10 @@ void NemochonkRuntime::warm_batch_graphs(std::span<const int> slot_buckets,
         }
         if (!drafter_ || verify_row_buckets.empty()) return;
         const int cap = std::min(state_->max_ctx, *std::ranges::max_element(verify_row_buckets));
-        for (int rows : verify_widths_) {
-            if (rows > cap) continue;
+        const bool warm_sparse_dsa =
+            model_.indexer_budget > 0 && state_->max_ctx > model_.indexer_budget;
+        const auto warm_solo = [&](int rows, bool sparse_dsa) {
+            if (rows > cap) return;
             StepGraphKey key{};
             key.bucket_rows = static_cast<uint8_t>(rows);
             key.bucket_slots = 1;
@@ -355,6 +357,7 @@ void NemochonkRuntime::warm_batch_graphs(std::span<const int> slot_buckets,
                                 ? StepHeadKind::pruned_argmax : StepHeadKind::dense_logits;
             key.step_kind = rows > 1 ? StepKind::wide_verify : StepKind::linear_decode;
             key.flags = k_step_paged_kv;
+            if (sparse_dsa) key.flags |= k_step_sparse_dsa;
             if (edit_plan_.is_active()) key.flags |= k_step_has_edit;
             if (rows > 1) key.flags |= k_step_defer_gdp;
             if (taps) key.flags |= k_step_record_taps;
@@ -376,6 +379,10 @@ void NemochonkRuntime::warm_batch_graphs(std::span<const int> slot_buckets,
                                    state_->dev_y_final, 0, taps ? state_->dev_taps : nullptr, nullptr);
                 });
             });
+        };
+        for (int rows : verify_widths_) {
+            warm_solo(rows, false);
+            if (warm_sparse_dsa) warm_solo(rows, true);
         }
     });
 }

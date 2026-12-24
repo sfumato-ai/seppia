@@ -361,13 +361,16 @@ gpu::ModelFootprint probe_nemochonk_footprint(const FootprintProbeInput& in) {
     fp.bytes_per_slot_state = gdp_bytes + seal_slot_bytes;
     fp.has_slot_checkpoints = true;
     fp.bytes_per_checkpoint = fp.bytes_per_slot_state;
-    if (has_mtp && cfg.hidden > 0) {
-        const std::size_t prefill_chunk =
-            static_cast<std::size_t>(std::clamp(in.profile.prefill_chunk_tokens, 64, 512));
-        const std::size_t prefill_taps_bytes =
-            prefill_chunk * std::size_t{6} * static_cast<std::size_t>(cfg.hidden) * sizeof(uint16_t);
-        fp.prefill = gpu::WorkingSet{vram::sat_add(fp.prefill.minimum_bytes, prefill_taps_bytes)};
-    }
+    const std::size_t prefill_taps_bytes =
+        (has_mtp && cfg.hidden > 0)
+            ? static_cast<std::size_t>(std::clamp(in.profile.prefill_chunk_tokens, 64, 512)) *
+                  std::size_t{6} * static_cast<std::size_t>(cfg.hidden) * sizeof(uint16_t)
+            : std::size_t{0};
+    const std::size_t min_prefill_bytes =
+        vram::sat_add(std::size_t{512} << 20, prefill_taps_bytes);
+    const std::size_t full_prefill_bytes =
+        vram::sat_add(fp.prefill.preferred_bytes, prefill_taps_bytes);
+    fp.prefill = {min_prefill_bytes, std::max(min_prefill_bytes, full_prefill_bytes)};
 
     if (!in.model_path.empty() && cfg.experts > 0) {
         const auto elements = checked::mul(arch.moe_inter_size, arch.moe_latent_dim);

@@ -1208,6 +1208,117 @@ void test_vision_vram_guard_spill_borrow_and_raii_restore(GpuCtx& ctx) {
     }
 }
 
+void test_multiwave_prefill_staged_parity(GpuCtx& ctx) {
+    SyntheticTwoLayerMoe syn(ctx.stream.get(), 256, 128, 80, 4, 4);
+    auto spill = SpillMoe::create(syn.make_config(), ctx.facts, ctx.stream.get());
+
+    const int tokens = 64;
+    auto h_x = make_random_bf16_matrix(tokens, syn.hidden, 8181u);
+    std::vector<float> h_logits(static_cast<std::size_t>(tokens * syn.experts), -2.0f);
+    for (int t = 0; t < tokens; ++t) {
+        const int base = (t * 4) % syn.experts;
+        for (int k = 0; k < syn.top_k; ++k) {
+            const int e = (base + k) % syn.experts;
+            h_logits[static_cast<std::size_t>(t * syn.experts + e)] = 4.0f - 0.1f * static_cast<float>(k);
+        }
+    }
+
+    cuda::DeviceBuffer d_x(h_x.size() * sizeof(uint16_t));
+    cuda::DeviceBuffer d_logits(h_logits.size() * sizeof(float));
+    cuda::DeviceBuffer d_out_ref(static_cast<std::size_t>(tokens * syn.hidden) * sizeof(uint16_t));
+    cuda::DeviceBuffer d_out_staged(static_cast<std::size_t>(tokens * syn.hidden) * sizeof(uint16_t));
+    CUDA_CHECK(cudaMemcpyAsync(d_x.data(), h_x.data(), h_x.size() * sizeof(uint16_t),
+                               cudaMemcpyHostToDevice, ctx.stream.get()));
+    CUDA_CHECK(cudaMemcpyAsync(d_logits.data(), h_logits.data(), h_logits.size() * sizeof(float),
+                               cudaMemcpyHostToDevice, ctx.stream.get()));
+
+    const nn::MoE moe_ref{syn.ref_views[0], nullptr, nullptr, &ctx.facts, &ctx.paths, syn.shape};
+    const nn::MoE moe_sp0{spill->layer_gpu_view(0), nullptr, nullptr, &ctx.facts, &ctx.paths,
+                          syn.shape};
+    const nn::MoE moe_sp1{spill->layer_gpu_view(1), nullptr, nullptr, &ctx.facts, &ctx.paths,
+                          syn.shape};
+
+    nn::PrefillMissStage dummy_stage{};
+    nn::Ctx m_staged = nn::Ctx::measure();
+    moe_sp0.prefill(m_staged, nn::Tensor<const __nv_bfloat16>{nullptr, tokens, syn.hidden},
+                    static_cast<const float*>(d_logits.data()),
+                    nn::Tensor<__nv_bfloat16>{nullptr, tokens, syn.hidden}, {}, nullptr,
+                    RouterScore::softmax, nullptr, &dummy_stage);
+    cuda::Arena scratch(math::align_up(m_staged.peak_bytes + (std::size_t{2} << 20), 4096u));
+
+    {
+        nn::Ctx c = nn::Ctx::over(scratch.data(), scratch.capacity_bytes(), ctx.stream.get());
+        moe_ref.prefill(c,
+                        nn::Tensor<const __nv_bfloat16>{
+                            reinterpret_cast<const __nv_bfloat16*>(d_x.data()), tokens, syn.hidden},
+                        static_cast<const float*>(d_logits.data()),
+                        nn::Tensor<__nv_bfloat16>{reinterpret_cast<__nv_bfloat16*>(d_out_ref.data()),
+                                                  tokens, syn.hidden},
+                        {}, nullptr, RouterScore::softmax);
+    }
+
+    {
+        auto guard = spill->begin_prefill(spill->crossover_tokens() + 64, 0, ctx.stream.get());
+        SEPPIA_TEST_CHECK(guard.is_staged());
+        const auto st0 = guard.stage_layer(0, ctx.stream.get());
+        const int expected_waves =
+            math::ceil_div(syn.experts - syn.vram_slots, k_spill_prefill_stage_wave_slots);
+        SEPPIA_TEST_EQ(st0.wave_count, expected_waves);
+        {
+            nn::Ctx c = nn::Ctx::over(scratch.data(), scratch.capacity_bytes(), ctx.stream.get());
+            moe_sp0.prefill(
+                c,
+                nn::Tensor<const __nv_bfloat16>{reinterpret_cast<const __nv_bfloat16*>(d_x.data()),
+                                                tokens, syn.hidden},
+                static_cast<const float*>(d_logits.data()),
+                nn::Tensor<__nv_bfloat16>{reinterpret_cast<__nv_bfloat16*>(d_out_staged.data()),
+                                          tokens, syn.hidden},
+                {}, nullptr, RouterScore::softmax, nullptr, &st0);
+        }
+        const auto st1 = guard.stage_layer(1, ctx.stream.get());
+        SEPPIA_TEST_EQ(st1.wave_count, expected_waves);
+        {
+            nn::Ctx c = nn::Ctx::over(scratch.data(), scratch.capacity_bytes(), ctx.stream.get());
+            moe_sp1.prefill(
+                c,
+                nn::Tensor<const __nv_bfloat16>{reinterpret_cast<const __nv_bfloat16*>(d_x.data()),
+                                                tokens, syn.hidden},
+                static_cast<const float*>(d_logits.data()),
+                nn::Tensor<__nv_bfloat16>{reinterpret_cast<__nv_bfloat16*>(d_out_staged.data()),
+                                          tokens, syn.hidden},
+                {}, nullptr, RouterScore::softmax, nullptr, &st1);
+        }
+        const auto st0_again = guard.stage_layer(0, ctx.stream.get());
+        SEPPIA_TEST_EQ(st0_again.wave_count, expected_waves);
+        {
+            nn::Ctx c = nn::Ctx::over(scratch.data(), scratch.capacity_bytes(), ctx.stream.get());
+            moe_sp0.prefill(
+                c,
+                nn::Tensor<const __nv_bfloat16>{reinterpret_cast<const __nv_bfloat16*>(d_x.data()),
+                                                tokens, syn.hidden},
+                static_cast<const float*>(d_logits.data()),
+                nn::Tensor<__nv_bfloat16>{reinterpret_cast<__nv_bfloat16*>(d_out_staged.data()),
+                                          tokens, syn.hidden},
+                {}, nullptr, RouterScore::softmax, nullptr, &st0_again);
+        }
+    }
+
+    std::vector<uint16_t> h_ref(static_cast<std::size_t>(tokens * syn.hidden));
+    std::vector<uint16_t> h_stg(static_cast<std::size_t>(tokens * syn.hidden));
+    CUDA_CHECK(cudaMemcpyAsync(h_ref.data(), d_out_ref.data(), h_ref.size() * sizeof(uint16_t),
+                               cudaMemcpyDeviceToHost, ctx.stream.get()));
+    CUDA_CHECK(cudaMemcpyAsync(h_stg.data(), d_out_staged.data(), h_stg.size() * sizeof(uint16_t),
+                               cudaMemcpyDeviceToHost, ctx.stream.get()));
+    cuda::sync_download(ctx.stream.get());
+    std::vector<float> f_ref(h_ref.size());
+    std::vector<float> f_stg(h_stg.size());
+    for (std::size_t i = 0; i < h_ref.size(); ++i) {
+        f_ref[i] = bf16_bits_to_f32(h_ref[i]);
+        f_stg[i] = bf16_bits_to_f32(h_stg[i]);
+    }
+    SEPPIA_TEST_CHECK(rel_l2_err(f_ref, f_stg) < 1e-4);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1231,5 +1342,6 @@ int main(int argc, char** argv) {
         test_abort_recover_and_inflight_teardown(ctx);
         test_spill_pcie_probe_4shot(ctx);
         test_vision_vram_guard_spill_borrow_and_raii_restore(ctx);
+        test_multiwave_prefill_staged_parity(ctx);
     });
 }

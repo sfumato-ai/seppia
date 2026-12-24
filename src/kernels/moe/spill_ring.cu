@@ -403,6 +403,35 @@ split_tiles_by_slot_map_kernel(const int32_t* __restrict__ slot_table_dev,
     }
 }
 
+__global__ void __launch_bounds__(256)
+filter_miss_tiles_wave_kernel(const TileDesc* __restrict__ miss_tiles,
+                              const int32_t* __restrict__ miss_n, int wave_start, int wave_end,
+                              TileDesc* __restrict__ wave_tiles, int32_t* __restrict__ wave_n) {
+    __shared__ int warp_base[33];
+    const int tid = static_cast<int>(threadIdx.x);
+    const int stride = static_cast<int>(blockDim.x);
+    const int tiles = *miss_n;
+
+    int out_base = 0;
+    for (int i0 = 0; i0 < tiles; i0 += stride) {
+        const int i = i0 + tid;
+        TileDesc td{};
+        bool take = false;
+        if (i < tiles) {
+            td = miss_tiles[i];
+            take = (td.expert >= wave_start && td.expert < wave_end);
+        }
+        int cnt = 0;
+        const int pos = split_block_rank(take, warp_base, cnt);
+        if (take) {
+            td.expert -= wave_start;
+            wave_tiles[out_base + pos] = td;
+        }
+        out_base += cnt;
+    }
+    if (tid == 0) *wave_n = out_base;
+}
+
 }  // namespace
 
 void launch_spill_ring(const SpillRingArgs& args, Stream stream, bool enable_pdl) {
@@ -459,6 +488,19 @@ void split_tiles_by_slot_map(const int32_t* slot_table_dev, const int32_t* miss_
     split_tiles_by_slot_map_kernel<<<1, threads, 0, stream>>>(
         slot_table_dev, miss_slot_map_dev, experts, work.tiles, work.tiles_n, hit_tiles, hit_n,
         miss_tiles, miss_n);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void filter_miss_tiles_wave(const RouteWork& miss_work, int wave_start, int wave_slots,
+                            TileDesc* wave_tiles, int32_t* wave_n, cudaStream_t stream) {
+    SEPPIA_CHECK(wave_start >= 0 && wave_slots > 0,
+                 "moe::cache::filter_miss_tiles_wave: invalid wave range");
+    SEPPIA_CHECK(miss_work.tiles != nullptr && miss_work.tiles_n != nullptr &&
+                     wave_tiles != nullptr && wave_n != nullptr,
+                 "moe::cache::filter_miss_tiles_wave: null pointer");
+    filter_miss_tiles_wave_kernel<<<1, 256, 0, stream>>>(
+        miss_work.tiles, miss_work.tiles_n, wave_start, wave_start + wave_slots, wave_tiles,
+        wave_n);
     CUDA_CHECK(cudaGetLastError());
 }
 

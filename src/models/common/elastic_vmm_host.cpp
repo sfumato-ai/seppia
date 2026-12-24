@@ -149,9 +149,14 @@ ElasticStepPlan plan_elastic_step(const ElasticStepInput& in,
         out.counts = schedule.prefix(static_cast<std::size_t>(prefix));
         out.targets.clear();
         pool.assign(in.reservoir.begin(), in.reservoir.end());
+        const std::size_t reservoir_count = pool.size();
+        std::size_t donated_bytes = 0;
         const auto append = [&](const auto& plane, std::size_t bytes) {
             const auto& target = out.targets.emplace_back(cuda::VmmTarget::for_plane(plane, bytes));
-            for (auto size : plane.chunks.last(target.donated)) pool.push_back({size, in.device});
+            for (auto size : plane.chunks.last(target.donated)) {
+                pool.push_back({size, in.device});
+                donated_bytes = checked::add(donated_bytes, size);
+            }
         };
         for (std::size_t i = 0; i < kv_planes.size(); ++i) append(kv_planes[i], kv_targets[i]);
         for (const auto& plane : moe_planes) {
@@ -159,6 +164,7 @@ ElasticStepPlan plan_elastic_step(const ElasticStepInput& in,
         }
 
         out.cold_bytes = 0;
+        std::size_t borrowed_donated_bytes = 0;
         std::size_t i = 0;
         const auto acquire = [&](const auto& plane) {
             auto& target = out.targets[i++];
@@ -167,6 +173,10 @@ ElasticStepPlan plan_elastic_step(const ElasticStepInput& in,
                 std::span(pool), in.device, target.bytes - plane.mapped_bytes, plane.granularity_bytes,
                 [&](std::size_t index) {
                     target.borrowed.push_back(index);
+                    if (index >= reservoir_count) {
+                        borrowed_donated_bytes =
+                            checked::add(borrowed_donated_bytes, pool[index].bytes);
+                    }
                     pool[index].bytes = 0;
                 });
             while (!pool.empty() && !pool.back().bytes) pool.pop_back();
@@ -174,11 +184,30 @@ ElasticStepPlan plan_elastic_step(const ElasticStepInput& in,
         };
         for (const auto& plane : kv_planes) acquire(plane);
         for (const auto& plane : moe_planes) acquire(plane);
+        const std::size_t unborrowed_donated =
+            in.shrink ? (donated_bytes - borrowed_donated_bytes) : std::size_t{0};
+        std::size_t return_bytes = 0;
+        if (unborrowed_donated > 0) {
+            const auto lim = std::ranges::find(
+                in.budget.limits, gpu::Resource{gpu::ResourceKind::device, in.device},
+                &gpu::Limit::resource);
+            if (lim != in.budget.limits.end() && lim->is_resolved) {
+                return_bytes = std::min(unborrowed_donated, lim->account.owned_bytes);
+            }
+        }
         const gpu::PhaseCost cost{in.shrink ? gpu::Phase::restore : gpu::Phase::grow, 1,
-                                  {gpu::ResourceKind::device, in.device}, out.cold_bytes};
+                                  {gpu::ResourceKind::device, in.device}, out.cold_bytes,
+                                  return_bytes};
         out.fit = gpu::plan_memory(in.budget, std::span(&cost, 1));
         if (out.fit.status == gpu::FitStatus::overflow) throw std::overflow_error("VMM budget overflow");
-        if (out.fit.status == gpu::FitStatus::exhausted) return false;
+        if (out.fit.status == gpu::FitStatus::exhausted) {
+            if (in.shrink && out.cold_bytes == 0) {
+                out.fit.status = gpu::FitStatus::fits;
+                out.fit.shortfall_bytes = 0;
+                return true;
+            }
+            return false;
+        }
         if (!out.fit) throw std::runtime_error("unresolved or invalid VMM budget");
         return true;
     };
@@ -218,6 +247,10 @@ SpillStats summarize_spill_stats_host(const MoeCacheBankSnapshot& bank,
     if (bank.has_planes || bank.table_count > 0) {
         s.min_layer_live_slots = bank.live_slots;
         s.max_layer_slots = bank.max_slots;
+    }
+    if (s.is_active) {
+        s.off_gpu_expert_bytes = bank.off_gpu_expert_bytes > 0 ? bank.off_gpu_expert_bytes
+                                                               : plan.expert_disjoint_host_bytes;
     }
     return s;
 }

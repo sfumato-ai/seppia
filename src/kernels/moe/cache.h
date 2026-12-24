@@ -21,6 +21,8 @@ void split_tiles_by_slot_map(const int32_t* slot_table_dev, const int32_t* miss_
                              int experts, const RouteWork& work, TileDesc* hit_tiles,
                              int32_t* hit_n, TileDesc* miss_tiles, int32_t* miss_n,
                              cudaStream_t stream);
+void filter_miss_tiles_wave(const RouteWork& miss_work, int wave_start, int wave_slots,
+                            TileDesc* wave_tiles, int32_t* wave_n, cudaStream_t stream);
 void stage_batch(int experts, const TileDesc* miss_tiles, const int32_t* miss_n,
                  const int32_t* miss_experts, const int32_t* miss_exp_n, int start, int cap,
                  TileDesc* out_tiles, int32_t* out_n, int32_t* batch_count,

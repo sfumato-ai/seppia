@@ -75,102 +75,6 @@ void drain_prefill_tok_ring(State& st) {
     st.prefill_tok_ring_slot = 0;
 }
 
-struct FixedArenaLayout {
-    kernels::dense::WorkspaceBytes router_ws{};
-    kernels::moe::WorkspaceBytes moe_ws{};
-    std::size_t off_in = 0;
-    std::size_t off_out = 0;
-    std::size_t off_logits = 0;
-    std::size_t off_final_h = 0;
-    std::size_t emb_stage_bytes = 0;
-    std::size_t off_emb_stage = 0;
-    std::size_t off_bt = 0;
-    std::size_t off_slots = 0;
-    std::size_t off_trees = 0;
-    std::size_t off_tree_spec = 0;
-    std::size_t off_flush_tree_commit = 0;
-    std::size_t off_flush_slots = 0;
-    std::size_t off_flush_acc = 0;
-    std::size_t off_flush_commits = 0;
-    std::size_t off_gdn_cnt = 0;
-    std::size_t off_r_ws = 0;
-    std::size_t off_r_cnt = 0;
-    std::size_t off_m_ws = 0;
-    std::size_t off_m_cnt = 0;
-    std::size_t off_topk_ids = 0;
-    std::size_t off_topk_vals = 0;
-    std::size_t total_bytes = 0;
-};
-
-FixedArenaLayout plan_fixed_arena(const ModelConfig& model, const RuntimeConfig& cfg,
-                                  bool embed_on_host, int rows, int max_slots,
-                                  int max_pages_per_slot, bool include_pool_tables) noexcept {
-    FixedArenaLayout out{};
-    const int v_heads = model.gdn_v_heads > 0 ? model.gdn_v_heads : k_gdn_v_heads;
-    const kernels::moe::Shape mshape = nn::moe_shape(model);
-    out.router_ws = kernels::dense::workspace_bytes(
-        cfg.facts, cfg.profile.precision.paths, kernels::dense::k_max_batch_decode_m,
-        mshape.experts);
-    const int moe_ws_rows = std::max(rows, k_max_step_rows);
-    out.moe_ws = kernels::moe::workspace_bytes(
-        nn::moe_policy(cfg.facts, cfg.profile.precision.paths), moe_ws_rows, 0, mshape);
-    out.moe_ws.scratch_bytes =
-        std::max(out.moe_ws.scratch_bytes,
-                 kernels::moe::nvfp4_bf16tc_scratch_bytes(moe_ws_rows, mshape));
-
-    Bump fb = Bump::measure();
-    out.off_in = model::bump_offset(fb, sizeof(StepInDev), k_align);
-    out.off_out = model::bump_offset(fb, sizeof(StepOutDev), k_align);
-    if (include_pool_tables) {
-        out.off_logits =
-            model::bump_offset(fb, static_cast<std::size_t>(rows) *
-                                       static_cast<std::size_t>(model.vocab_size) * sizeof(float),
-                               k_align);
-    }
-    out.off_final_h =
-        model::bump_offset(fb, static_cast<std::size_t>(rows) *
-                                   static_cast<std::size_t>(model.hidden) * sizeof(__nv_bfloat16),
-                           k_align);
-    out.emb_stage_bytes =
-        embed_on_host ? (static_cast<std::size_t>(rows) * static_cast<std::size_t>(model.hidden) *
-                         sizeof(__nv_bfloat16))
-                      : 0u;
-    out.off_emb_stage =
-        out.emb_stage_bytes > 0 ? model::bump_offset(fb, out.emb_stage_bytes, k_align) : 0u;
-    if (include_pool_tables) {
-        out.off_bt = model::bump_offset(
-            fb, static_cast<std::size_t>(max_slots) *
-                    static_cast<std::size_t>(max_pages_per_slot) * sizeof(int32_t),
-            k_align);
-    }
-    out.off_slots = model::bump_offset(
-        fb, static_cast<std::size_t>(k_max_active_slots) * sizeof(kernels::SlotInput), k_align);
-    out.off_trees = model::bump_offset(
-        fb, static_cast<std::size_t>(k_max_active_slots) * sizeof(kernels::TreeSpec), k_align);
-    out.off_tree_spec = model::bump_offset(fb, sizeof(kernels::TreeSpec), k_align);
-    out.off_flush_tree_commit = model::bump_offset(fb, sizeof(kernels::TreeCommit), k_align);
-    out.off_flush_slots = model::bump_offset(
-        fb, static_cast<std::size_t>(k_max_active_slots) * sizeof(kernels::SlotInput), k_align);
-    out.off_flush_acc = model::bump_offset(
-        fb, static_cast<std::size_t>(k_max_active_slots) * sizeof(int32_t), k_align);
-    out.off_flush_commits = model::bump_offset(
-        fb, static_cast<std::size_t>(k_max_active_slots) * sizeof(kernels::SlotTreeCommit),
-        k_align);
-    out.off_gdn_cnt = model::bump_offset(
-        fb, static_cast<std::size_t>(rows) * static_cast<std::size_t>(v_heads) * sizeof(int32_t),
-        k_align);
-    out.off_r_ws = model::bump_offset(fb, out.router_ws.scratch_bytes, k_align);
-    out.off_r_cnt = model::bump_offset(fb, out.router_ws.counter_bytes, k_align);
-    out.off_m_ws = model::bump_offset(fb, out.moe_ws.scratch_bytes, k_align);
-    out.off_m_cnt = model::bump_offset(fb, out.moe_ws.counter_bytes, k_align);
-    out.off_topk_ids = model::bump_offset(
-        fb, static_cast<std::size_t>(rows) * k_graph_top_k * sizeof(int32_t), k_align);
-    out.off_topk_vals = model::bump_offset(
-        fb, static_cast<std::size_t>(rows) * k_graph_top_k * sizeof(float), k_align);
-    out.total_bytes = fb.used_bytes(k_align);
-    return out;
-}
-
 }  // namespace
 
 std::size_t Qwen35Runtime::kv_page_bytes_total() const noexcept {
@@ -248,8 +152,9 @@ std::size_t Qwen35Runtime::pruned_unembed_reserve_bytes() const noexcept {
 std::size_t Qwen35Runtime::measure_fixed_overhead_bytes() const noexcept {
     const int base_rows = cfg_.enable_spec ? k_max_decode_m : 1;
     const FixedArenaLayout layout =
-        plan_fixed_arena(model_, cfg_, weights_ != nullptr && weights_->embed_on_host, base_rows,
-                         0, 0, false);
+        plan_fixed_arena(model_, cfg_.facts, cfg_.profile.precision.paths,
+                         weights_ != nullptr && weights_->embed_on_host, base_rows, 0, 0, false,
+                         sizeof(StepInDev), sizeof(StepOutDev));
     const std::size_t sampler_single_logits =
         math::align_up(static_cast<std::size_t>(std::max(0, model_.vocab_size)) * sizeof(float),
                        k_align);
@@ -718,8 +623,9 @@ void Qwen35Runtime::init_batch_pool(const PoolConfig& cfg) {
     state_->batch_logits_rows = static_cast<int>(step_row_bucket_for(max_verify_rows));
 
     const FixedArenaLayout fl =
-        plan_fixed_arena(model_, cfg_, weights_->embed_on_host, state_->batch_logits_rows,
-                         state_->max_slots, state_->max_pages_per_slot, true);
+        plan_fixed_arena(model_, cfg_.facts, cfg_.profile.precision.paths, weights_->embed_on_host,
+                         state_->batch_logits_rows, state_->max_slots, state_->max_pages_per_slot,
+                         true, sizeof(StepInDev), sizeof(StepOutDev));
 
     state_->fixed_arena = cuda::Arena(fl.total_bytes);
     CUDA_CHECK(cudaMemsetAsync(state_->fixed_arena.data(), 0,

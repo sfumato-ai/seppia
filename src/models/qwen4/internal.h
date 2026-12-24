@@ -891,6 +891,7 @@ class Qwen4Runtime final : public ModelRuntime {
     void flush_pending_gdn_if_needed(Stream stream = nullptr);
     void commit_solo_non_gdn_deferred(int keep_tokens, int round_pos, bool compact_tree,
                                       bool need_dflash_taps, Stream s);
+    void ensure_mega_rollback_arena();
     void snapshot_mega_rollback_state(int round_pos, int tree_m, Stream s);
     void rollback_mega_truncated_state(const kernels::TreeCommit& keep_commit, int keep_tokens,
                                        int raw_tokens, int round_pos, Stream s);

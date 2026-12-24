@@ -468,7 +468,7 @@ void run_nvme_staging_shrink_then_fallback(GpuContext& ctx) {
         tier.fetch_nvme_expert_to_slot(1, 0, 5, 0, ctx.stream.get());
         ctx.sync();
     }
-    SEPPIA_TEST_EQ(test::perf_engine_note_count("nvme_stage_pageable"), std::size_t{1});
+    SEPPIA_TEST_EQ(test::perf_engine_note_count("nvme_stage_pageable"), std::size_t{0});
 
     void* const gpu_dst = tier.plane_gpu_base(1, 0);
     SEPPIA_TEST_CHECK(gpu_dst != nullptr);

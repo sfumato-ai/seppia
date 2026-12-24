@@ -53,9 +53,7 @@ namespace seppia::models::qwen35 {
 inline constexpr int k_max_checkpoint_slots = 32;
 inline constexpr int k_qwen35_max_tree_nodes = 8;
 inline constexpr int k_max_total_slots = k_max_active_slots + k_max_checkpoint_slots;
-inline constexpr int k_max_step_rows = 64;
 inline constexpr int k_evict_tree_m = draft::DraftPolicy::k_evict_tree_rows;
-inline constexpr int k_graph_top_k = kernels::head::pruned::k_max_top_k;
 inline constexpr int k_step_graph_cache_cap = 160;
 inline constexpr std::array<uint8_t, 9> k_step_row_buckets = {1, 4, 8, 16, 20, 24, 32, 48, 64};
 

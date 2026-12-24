@@ -91,6 +91,7 @@ struct MoeCacheBankSnapshot {
     int table_count = 0;
     int live_slots = 0;
     int max_slots = 0;
+    std::size_t off_gpu_expert_bytes = 0;
 };
 static_assert(std::is_trivially_copyable_v<MoeCacheBankSnapshot>);
 static_assert(!std::is_polymorphic_v<MoeCacheBankSnapshot>);

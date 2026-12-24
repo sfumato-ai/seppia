@@ -1,6 +1,7 @@
 #include "gpu/placement.h"
 
 #include "core/checked.h"
+#include "seppia/vram.h"
 
 #include <algorithm>
 #include <numeric>
@@ -105,7 +106,7 @@ std::vector<int> CacheSchedule::prefix(std::size_t extra_slots) const {
 std::optional<Pressure> record_pressure(const Snapshot& snapshot, const Choice& choice,
                                          Phase phase, uint64_t step, Resource resource,
                                          std::optional<std::size_t> shortfall_bytes,
-                                         bool is_ownership) {
+                                         bool is_ownership, std::size_t observed_demand_bytes) {
     if (shortfall_bytes == 0) throw std::invalid_argument("zero shortfall");
     const auto scope = std::ranges::find(snapshot.limits, resource, &Limit::resource);
     if (scope == snapshot.limits.end()) return {};
@@ -122,6 +123,12 @@ std::optional<Pressure> record_pressure(const Snapshot& snapshot, const Choice& 
         }
     }
     if (!peak) return {};
+    if (shortfall_bytes) {
+        const std::size_t underestimate = vram::sat_sub(observed_demand_bytes, *peak);
+        if (underestimate > 0) {
+            shortfall_bytes = vram::sat_add(*shortfall_bytes, underestimate);
+        }
+    }
     return Pressure{choice.id, phase, step, resource, *peak, shortfall_bytes, is_ownership};
 }
 

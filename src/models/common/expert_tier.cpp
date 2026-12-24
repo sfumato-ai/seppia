@@ -6,6 +6,7 @@
 #include "core/math.h"
 #include "core/perf.h"
 #include "core/vmm.h"
+#include "models/common/expert_tier_host.h"
 
 #include <cuda_runtime.h>
 
@@ -36,15 +37,15 @@ struct CoalescedRead {
     std::size_t aligned_off = 0;
     std::size_t aligned_len = 0;
     std::size_t slab_base = 0;
+    std::size_t seg_begin = 0;
+    std::size_t seg_end = 0;
 };
 
-void coalesce_and_read_segments(std::vector<NvmeSeg>& segs, std::size_t& out_align,
-                                std::size_t& out_total_slab,
-                                const std::function<std::byte*(std::size_t, std::size_t)>& alloc_slab) {
-    if (segs.empty()) {
-        out_total_slab = 0;
-        return;
-    }
+void coalesce_and_read_segments(
+    std::vector<NvmeSeg>& segs, std::size_t slab_cap_bytes,
+    const std::function<std::byte*(std::size_t, std::size_t)>& alloc_slab,
+    const std::function<void(std::byte*, std::span<const NvmeSeg>)>& on_chunk) {
+    if (segs.empty()) return;
     std::sort(segs.begin(), segs.end(), [](const NvmeSeg& a, const NvmeSeg& b) noexcept {
         if (a.file != b.file) return a.file < b.file;
         return a.file_off < b.file_off;
@@ -54,54 +55,69 @@ void coalesce_and_read_segments(std::vector<NvmeSeg>& segs, std::size_t& out_ali
     for (const NvmeSeg& s : segs) {
         max_align = std::max(max_align, s.file->direct_align_bytes());
     }
-    out_align = max_align;
 
     std::vector<CoalescedRead> runs;
     runs.reserve(segs.size());
-    std::size_t slab_cursor = 0;
 
     std::size_t i = 0;
     while (i < segs.size()) {
         const os::MappedFile* f = segs[i].file;
         const std::size_t f_align = std::max(f->direct_align_bytes(), k_nvme_align_fallback_bytes);
         const std::size_t run_off = (segs[i].file_off / f_align) * f_align;
-        std::size_t run_end = math::align_up(segs[i].file_off + segs[i].len, f_align);
+        std::size_t run_end = math::align_up(checked::add(segs[i].file_off, segs[i].len), f_align);
+        const std::size_t run_cap =
+            slab_cap_bytes > 0 ? std::min(k_nvme_coalesce_max_bytes, slab_cap_bytes)
+                               : k_nvme_coalesce_max_bytes;
         std::size_t j = i + 1;
         while (j < segs.size() && segs[j].file == f) {
             const std::size_t next_off = (segs[j].file_off / f_align) * f_align;
-            const std::size_t next_end = math::align_up(segs[j].file_off + segs[j].len, f_align);
+            const std::size_t next_end =
+                math::align_up(checked::add(segs[j].file_off, segs[j].len), f_align);
             const std::size_t merged_end = std::max(run_end, next_end);
             if (next_off <= run_end + k_nvme_coalesce_gap_bytes &&
-                merged_end - run_off <= k_nvme_coalesce_max_bytes) {
+                merged_end - run_off <= run_cap) {
                 run_end = merged_end;
                 ++j;
             } else {
                 break;
             }
         }
-        const std::size_t aligned_len = run_end - run_off;
-        slab_cursor = math::align_up(slab_cursor, max_align);
-        runs.push_back(CoalescedRead{f, run_off, aligned_len, slab_cursor});
-        for (std::size_t k = i; k < j; ++k) {
-            segs[k].slab_off = slab_cursor + (segs[k].file_off - run_off);
-        }
-        slab_cursor += aligned_len;
+        runs.push_back(CoalescedRead{f, run_off, run_end - run_off, 0, i, j});
         i = j;
     }
 
-    out_total_slab = slab_cursor;
-    std::byte* slab_base = alloc_slab(slab_cursor, max_align);
-
     std::size_t r = 0;
     while (r < runs.size()) {
-        const os::MappedFile* f = runs[r].file;
-        std::vector<os::DirectReadOp> ops;
-        while (r < runs.size() && runs[r].file == f) {
-            ops.push_back(os::DirectReadOp{runs[r].aligned_off, slab_base + runs[r].slab_base,
-                                           runs[r].aligned_len});
-            ++r;
+        std::size_t chunk_cursor = 0;
+        std::size_t r_end = r;
+        while (r_end < runs.size()) {
+            const std::size_t next_base = math::align_up(chunk_cursor, max_align);
+            const std::size_t next_end = checked::add(next_base, runs[r_end].aligned_len);
+            if (r_end > r && slab_cap_bytes > 0 && next_end > slab_cap_bytes) break;
+            runs[r_end].slab_base = next_base;
+            for (std::size_t k = runs[r_end].seg_begin; k < runs[r_end].seg_end; ++k) {
+                segs[k].slab_off = next_base + (segs[k].file_off - runs[r_end].aligned_off);
+            }
+            chunk_cursor = next_end;
+            ++r_end;
         }
-        f->read_direct_batch(ops);
+        std::byte* slab_base = alloc_slab(chunk_cursor, max_align);
+        std::size_t cur = r;
+        while (cur < r_end) {
+            const os::MappedFile* f = runs[cur].file;
+            std::vector<os::DirectReadOp> ops;
+            while (cur < r_end && runs[cur].file == f) {
+                ops.push_back(os::DirectReadOp{runs[cur].aligned_off,
+                                               slab_base + runs[cur].slab_base,
+                                               runs[cur].aligned_len});
+                ++cur;
+            }
+            f->read_direct_batch(ops);
+        }
+        const std::size_t seg_beg = runs[r].seg_begin;
+        const std::size_t seg_end = runs[r_end - 1].seg_end;
+        on_chunk(slab_base, std::span<const NvmeSeg>(segs.data() + seg_beg, seg_end - seg_beg));
+        r = r_end;
     }
 }
 
@@ -137,7 +153,7 @@ void ExpertTier::init(int primary_device_id, std::span<const ExpertLayerDesc> la
     layers_.resize(layers.size());
     std::size_t ram_used_bytes = 0;
     std::size_t swap_stage_bytes = 0;
-    std::size_t nvme_stage_bytes = 0;
+    std::size_t max_nvme_plane_stride = 0;
     const auto host_page = os::page_size_bytes();
 
     for (std::size_t i = 0; i < layers.size(); ++i) {
@@ -250,9 +266,7 @@ void ExpertTier::init(int primary_device_id, std::span<const ExpertLayerDesc> la
                 swap_stage_bytes = std::max(swap_stage_bytes, pd.stride_bytes);
             }
             if (has_nvme && pd.stride_bytes > 0) {
-                nvme_stage_bytes = std::max(
-                    nvme_stage_bytes,
-                    checked::align_up(checked::add(pd.stride_bytes, host_page), host_page));
+                max_nvme_plane_stride = std::max(max_nvme_plane_stride, pd.stride_bytes);
             }
 
             if (has_cache_table && pd.stride_bytes > 0) {
@@ -279,6 +293,7 @@ void ExpertTier::init(int primary_device_id, std::span<const ExpertLayerDesc> la
     }
 
     swap_stage_dev_ = cuda::DeviceBuffer(swap_stage_bytes);
+    const std::size_t nvme_stage_bytes = nvme_stage_slab_bytes(max_nvme_plane_stride, host_page);
     if (nvme_stage_bytes > 0) {
         auto pinned = cuda::try_pin(nvme_stage_bytes);
         if (!pinned) {
@@ -457,18 +472,19 @@ void ExpertTier::seed_ram_from_nvme(std::size_t layer_index,
     }
     if (segs.empty()) return;
 
-    std::size_t align = k_nvme_align_fallback_bytes;
-    std::size_t total_slab = 0;
-    std::byte* slab_ptr = nullptr;
+    const std::size_t slab_cap =
+        nvme_stage_pinned_ ? nvme_stage_pinned_.bytes() : nvme_stage_fallback_.size();
     coalesce_and_read_segments(
-        segs, align, total_slab, [&](std::size_t need, std::size_t req_align) -> std::byte* {
+        segs, slab_cap,
+        [&](std::size_t need, std::size_t req_align) -> std::byte* {
             nvme_stage_align_bytes_ = req_align;
-            slab_ptr = nvme_stage_buffer(need);
-            return slab_ptr;
+            return nvme_stage_buffer(need);
+        },
+        [&](std::byte* slab_ptr, std::span<const NvmeSeg> chunk_segs) {
+            for (const NvmeSeg& s : chunk_segs) {
+                std::memcpy(s.dst_ptr, slab_ptr + s.slab_off, s.len);
+            }
         });
-    for (const NvmeSeg& s : segs) {
-        std::memcpy(s.dst_ptr, slab_ptr + s.slab_off, s.len);
-    }
 }
 
 void ExpertTier::fetch_nvme_experts_batch(std::size_t layer_index,
@@ -533,33 +549,51 @@ void ExpertTier::fetch_nvme_experts_batch(std::size_t layer_index,
         }
     }
 
-    std::byte* slab_ptr = nullptr;
-    if (!nvme_segs.empty()) {
-        if (nvme_stage_in_flight_) {
-            cuda::sync_stage(copy_done_ev_);
-            nvme_stage_in_flight_ = false;
-        }
-        std::size_t align = k_nvme_align_fallback_bytes;
-        std::size_t total_slab = 0;
-        coalesce_and_read_segments(
-            nvme_segs, align, total_slab,
-            [&](std::size_t need, std::size_t req_align) -> std::byte* {
-                nvme_stage_align_bytes_ = req_align;
-                slab_ptr = nvme_stage_buffer(need);
-                return slab_ptr;
-            });
-        for (const NvmeSeg& s : nvme_segs) {
-            direct_copies.push_back(cuda::DmaCopy{s.dst_ptr, slab_ptr + s.slab_off, s.len});
-        }
-    }
-
-    if (direct_copies.empty()) return;
+    if (nvme_segs.empty() && direct_copies.empty()) return;
     cuda::DeviceGuard guard(primary_device_id_);
-    compute_done_ev_.record(compute_stream);
-    compute_done_ev_.wait(copy_stream_.get());
-    dma_batch_.copy_async(direct_copies, copy_stream_.get());
-    copy_done_ev_.record(copy_stream_.get());
-    if (!nvme_segs.empty()) nvme_stage_in_flight_ = true;
+    bool compute_waited = false;
+    auto wait_compute_once = [&] {
+        if (compute_waited) return;
+        compute_done_ev_.record(compute_stream);
+        compute_done_ev_.wait(copy_stream_.get());
+        compute_waited = true;
+    };
+
+    if (!nvme_segs.empty()) {
+        const std::size_t slab_cap =
+            nvme_stage_pinned_ ? nvme_stage_pinned_.bytes() : nvme_stage_fallback_.size();
+        bool sent_direct = direct_copies.empty();
+        std::vector<cuda::DmaCopy> chunk_copies;
+        coalesce_and_read_segments(
+            nvme_segs, slab_cap,
+            [&](std::size_t need, std::size_t req_align) -> std::byte* {
+                if (nvme_stage_in_flight_) {
+                    cuda::sync_stage(copy_done_ev_);
+                    nvme_stage_in_flight_ = false;
+                }
+                nvme_stage_align_bytes_ = req_align;
+                return nvme_stage_buffer(need);
+            },
+            [&](std::byte* slab_ptr, std::span<const NvmeSeg> chunk_segs) {
+                chunk_copies.clear();
+                if (!sent_direct) {
+                    chunk_copies.insert(chunk_copies.end(), direct_copies.begin(),
+                                        direct_copies.end());
+                    sent_direct = true;
+                }
+                for (const NvmeSeg& s : chunk_segs) {
+                    chunk_copies.push_back(cuda::DmaCopy{s.dst_ptr, slab_ptr + s.slab_off, s.len});
+                }
+                wait_compute_once();
+                dma_batch_.copy_async(chunk_copies, copy_stream_.get());
+                copy_done_ev_.record(copy_stream_.get());
+                nvme_stage_in_flight_ = true;
+            });
+    } else {
+        wait_compute_once();
+        dma_batch_.copy_async(direct_copies, copy_stream_.get());
+        copy_done_ev_.record(copy_stream_.get());
+    }
     copy_done_ev_.wait(compute_stream);
 }
 

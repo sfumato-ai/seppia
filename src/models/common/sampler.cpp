@@ -2,6 +2,7 @@
 
 #include "core/perf.h"
 #include "kernels/head/pruned_unembed.h"
+#include "models/common/footprint.h"
 #include "models/common/logprob_math.h"
 #include "models/common/model.h"
 
@@ -337,22 +338,11 @@ void apply_batch_bitmask(const BitmaskBuf& bm, float* logits_dev, int vocab,
 }
 
 std::size_t Sampler::per_slot_state_bytes(int vocab_size) noexcept {
-    if (vocab_size <= 0) return 0;
-    const std::size_t counts = math::align_up(static_cast<std::size_t>(vocab_size) * sizeof(uint32_t),
-                                              k_align);
-    const std::size_t bias = math::align_up(
-        static_cast<std::size_t>(k_max_logit_bias) * (sizeof(int32_t) + sizeof(float)), k_align);
-    const int bm_words = (vocab_size + 31) / 32;
-    const int bm_stride = math::align_up(bm_words, 64);
-    const std::size_t bm = math::align_up(static_cast<std::size_t>(bm_stride) * sizeof(uint32_t),
-                                          k_align);
-    return counts + bias + bm;
+    return sampler_per_slot_state_bytes(vocab_size);
 }
 
 std::size_t Sampler::per_verify_row_bytes(int vocab_size) noexcept {
-    if (vocab_size <= 0) return 0;
-    const auto wb = kernels::head::workspace_bytes(1);
-    return math::align_up(wb.scratch_bytes + sizeof(int32_t) * 2, k_align);
+    return sampler_per_verify_row_bytes(vocab_size);
 }
 
 void Sampler::init(int vocab_size, int max_slots, int max_rows, Stream stream,

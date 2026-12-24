@@ -791,7 +791,7 @@ void NemochonkRuntime::fork_latent_moe(nn::Ctx& c, const LatentMoeWeights& moe_w
     const int max_resident = kernels::moe::decode_chunk_limit(moe_w.experts, mshape);
     const bool overlap_spill = use_spill_moe && rows <= k_spill_max_decode_rows;
     const bool overlap_resident =
-        !use_spill_moe && !moe_w.cache.active() && rows <= max_resident &&
+        !use_spill_moe && !moe_w.cache.active() && rows == 1 && rows <= max_resident &&
         state_->shared_stream_.get() != nullptr;
     const bool overlap_prefetch =
         !overlap_spill && !overlap_resident && state_->prefetch_stream_.get() != nullptr &&

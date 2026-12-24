@@ -23,6 +23,10 @@ namespace seppia::model {
 struct MoeCacheView;
 }
 
+namespace seppia::os {
+class MappedFile;
+}  // namespace seppia::os
+
 namespace seppia::models {
 
 struct PrefillSpanPlan {
@@ -200,6 +204,8 @@ struct SpillMoeLayerDesc {
     std::size_t w2_stride_bytes = 0;
     kernels::Expert host_experts{};
     kernels::MoeShape shape{};
+    const os::MappedFile* w13_file = nullptr;
+    const os::MappedFile* w2_file = nullptr;
     bool is_host_unpinned = false;
     bool is_drafter_layer = false;
     int initial_slots = 0;
@@ -291,6 +297,8 @@ class SpillMoe {
     bool is_fallback_vmm() const noexcept;
 
   private:
+    static kernels::Expert prepare_prefill_wave_cb(void* ctx, int wave_idx, Stream stream);
+    static void finish_prefill_wave_cb(void* ctx, int wave_idx, Stream stream);
     void restore_slots(std::span<const int> counts, Stream stream, cuda::VmmReservoir* reservoir);
     void lend_slots(const model::MoeCacheView& view, std::span<const int> counts, Stream stream,
                     cuda::VmmReservoir* reservoir);

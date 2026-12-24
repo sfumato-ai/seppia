@@ -7,6 +7,7 @@
 #include "core/math.h"
 #include "core/os.h"
 #include "core/parse.h"
+#include "kernels/head/head.h"
 #include "kernels/head/pruned_unembed.h"
 #include "lora/lora.h"
 #include "models/common/adapter_stage.h"
@@ -37,6 +38,27 @@
 #include <vector>
 
 namespace seppia::models {
+
+constexpr std::size_t sampler_per_slot_state_bytes(int vocab_size) noexcept {
+    if (vocab_size <= 0) return 0;
+    constexpr std::size_t k_align = 256;
+    const std::size_t counts =
+        math::align_up(static_cast<std::size_t>(vocab_size) * sizeof(uint32_t), k_align);
+    const std::size_t bias = math::align_up(
+        static_cast<std::size_t>(k_max_logit_bias) * (sizeof(int32_t) + sizeof(float)), k_align);
+    const int bm_words = (vocab_size + 31) / 32;
+    const int bm_stride = math::align_up(bm_words, 64);
+    const std::size_t bm =
+        math::align_up(static_cast<std::size_t>(bm_stride) * sizeof(uint32_t), k_align);
+    return counts + bias + bm;
+}
+
+constexpr std::size_t sampler_per_verify_row_bytes(int vocab_size) noexcept {
+    if (vocab_size <= 0) return 0;
+    constexpr std::size_t k_align = 256;
+    const auto wb = kernels::head::workspace_bytes(1);
+    return math::align_up(wb.scratch_bytes + sizeof(int32_t) * 2, k_align);
+}
 
 constexpr int step_down_prefill_chunk(int chunk, int min_chunk) noexcept {
     const int floor_chunk = std::max(1, min_chunk);
@@ -783,6 +805,7 @@ inline gpu::ModelFootprint probe_standard_footprint(
     const ModelConfig& cfg = in.config;
     const gpu::Profile& profile = in.profile;
     gpu::ModelFootprint fp{};
+    fp.num_layers = cfg.num_layers;
     if (cfg.is_mla()) {
         fill_mla_kv_footprints(cfg, fp, kv::Format::fp8, true);
     } else {

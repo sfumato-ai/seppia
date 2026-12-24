@@ -22,6 +22,7 @@ namespace seppia::models {
 inline constexpr int k_max_pool_workers = 32;
 inline constexpr int k_spill_max_decode_rows = 32;
 inline constexpr int k_spill_tile_nt = 8;
+inline constexpr int k_spill_prefill_stage_wave_slots = 48;
 inline constexpr std::size_t k_spill_pe128_tail_tokens = 256;
 
 inline std::size_t measure_spill_hybrid_stage_bytes(
@@ -33,7 +34,7 @@ inline std::size_t measure_spill_hybrid_stage_bytes(
     std::size_t table_bytes = 0;
     for (std::size_t idx = 0; idx < layers.size(); ++idx) {
         const gpu::LayerExpertFootprint& layer = layers[idx];
-        const int offloaded = offloaded_slots[idx];
+        const int offloaded = std::min(offloaded_slots[idx], k_spill_prefill_stage_wave_slots);
         if (offloaded <= 0) continue;
         for (std::size_t plane_idx = 0; plane_idx < max_miss_plane_bytes.size(); ++plane_idx) {
             max_miss_plane_bytes[plane_idx] = std::max(

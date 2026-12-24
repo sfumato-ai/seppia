@@ -1549,7 +1549,9 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
 
     auto push_hybrid_spill_desc = [&](const LayerWeights& lw, const weights::Expert& exp,
                                       std::size_t w1_stride, std::size_t w2_stride,
-                                      int clamped_slots, bool is_unpinned) {
+                                      int clamped_slots, bool is_unpinned,
+                                      const os::MappedFile* w1_file = nullptr,
+                                      const os::MappedFile* w2_file = nullptr) {
         SpillMoeLayerDesc desc{};
         desc.layer = lw.block_idx;
         desc.vram_slots = clamped_slots;
@@ -1558,6 +1560,8 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
         desc.w13_stride_bytes = w1_stride;
         desc.w2_stride_bytes = w2_stride;
         desc.host_experts = exp;
+        desc.w13_file = w1_file;
+        desc.w2_file = w2_file;
         desc.is_host_unpinned = is_unpinned;
         desc.shape = kernels::MoeShape{
             .hidden = arch.moe_latent_dim,
@@ -1582,7 +1586,8 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
             exp.w13 = const_cast<std::byte*>(h_w1);
             exp.w2 = const_cast<std::byte*>(h_w2);
             const int clamped_slots = std::clamp(layer_slots, 1, m.experts - 1);
-            push_hybrid_spill_desc(lw, exp, w1_stride, w2_stride, clamped_slots, true);
+            push_hybrid_spill_desc(lw, exp, w1_stride, w2_stride, clamped_slots, true, w1_mapped,
+                                   w2_mapped);
             mmap_advise_entries.push_back(MmapAdviseEntry{
                 .w13_mapped = w1_mapped,
                 .w13_base = h_w1,
@@ -2383,7 +2388,7 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
                     mf->advise_willneed(off, rem);
                 }
             };
-            if (is_gguf) {
+            {
                 std::unordered_set<const std::byte*> spilled_bases;
                 spilled_bases.reserve(mmap_advise_entries.size() * 2u);
                 for (const MmapAdviseEntry& e : mmap_advise_entries) {

@@ -200,17 +200,30 @@ void MoeCacheBank::fill(int device, Stream stream,
                     verify();
                 } catch (const admission::Exhausted&) {
                     cuda::sync_setup(stream);
-                    bind_dispatch(false);
                     remap_only = true;
                     reprice = true;
+                    for (std::size_t i = 0; i < layers.size(); ++i) counts[i] = layers[i].floor_slots;
+                    seed();
+                    cuda::sync_setup(stream);
+                    for (std::size_t i = 0; i < planes.size(); ++i) {
+                        auto& heap = planes[i].heap;
+                        if (heap.mapped_bytes() > base[i].mapped_bytes) {
+                            heap.shrink(base[i].mapped_bytes);
+                        }
+                        if (heap.mapped_bytes() != base[i].mapped_bytes) {
+                            throw std::logic_error("failed to restore the protected cache");
+                        }
+                    }
                     for (std::size_t i = 0; i < tables.size(); ++i) {
                         auto& table = *tables[i];
                         table.min_occupied_slots = layers[i].floor_slots;
                         table.has_remapped = table.min_occupied_slots < table.experts;
                     }
+                    bind_dispatch(false);
                     verify();
                     perf::state().note_engine("expert_dispatch_pressure",
-                                              "retained the prepared remapping graphs");
+                                              "recalculated expert storage for the prepared graphs");
+                    continue;
                 }
             }
         } catch (const admission::Exhausted&) {
@@ -328,7 +341,14 @@ ElasticVmmResult resize_kv(const ElasticVmmContext& ctx, int target_pages, bool 
     CUDA_CHECK(cudaGetDevice(&device));
     auto& ledger = cuda::memory_ledger();
     const admission::Resource resource{gpu::ResourceKind::device, device};
-    admission::Ledger::Budget budget(ledger, {{resource, ctx.vram_floor_bytes, {}}});
+    std::size_t floor_bytes = ctx.vram_floor_bytes;
+    if (!ctx.is_initial_map) {
+        if (const auto active = ledger.inspect(resource); active && active->account.floor_bytes > 0) {
+            floor_bytes = std::min(floor_bytes, active->account.floor_bytes);
+        }
+        if (shrink) floor_bytes = std::min(floor_bytes, vram::k_min_safety_bytes);
+    }
+    admission::Ledger::Budget budget(ledger, {{resource, floor_bytes, {}}});
     const auto kv = snapshot_kv_specs(ctx.kv_planes);
     cuda::sync_setup(ctx.stream);
     if (ctx.aux_sync_stream) cuda::sync_setup(ctx.aux_sync_stream);
@@ -409,22 +429,19 @@ models::ElasticCacheState summarize_elastic_cache_state(const MoeCacheBank& bank
         const int n = spill->layer_count();
         try {
             out.layer_residency.reserve(static_cast<std::size_t>(std::max(0, n)));
-        } catch (...) {
-        }
-        for (int i = 0; i < n; ++i) {
-            const int live = spill->live_slots(i);
-            const int cap = spill->max_slots(i);
-            const int total = std::max(cap, spill->num_experts(i));
-            out.live_slots += live;
-            out.max_slots += cap;
-            try {
+            for (int i = 0; i < n; ++i) {
+                const int live = spill->live_slots(i);
+                const int cap = spill->max_slots(i);
+                const int total = std::max(cap, spill->num_experts(i));
+                out.live_slots += live;
+                out.max_slots += cap;
                 out.layer_residency.push_back(LayerResidency{
                     .layer_idx = static_cast<uint16_t>(std::max(0, spill->layer_id(i))),
                     .gpu_slots = static_cast<uint16_t>(std::max(0, live)),
                     .total_slots = static_cast<uint16_t>(std::max(0, total)),
                 });
-            } catch (...) {
             }
+        } catch (...) {
         }
         return out;
     }
@@ -457,12 +474,26 @@ models::ElasticCacheState summarize_elastic_cache_state(const MoeCacheBank& bank
 
 SpillStats summarize_spill_stats(const MoeCacheBank& bank, const models::SpillMoe* spill,
                                  const gpu::MemoryPlan& plan) noexcept {
+    std::size_t off_gpu_bytes = 0;
+    for (const MoeCachePlane& plane : bank.planes) {
+        const std::size_t idx = plane.layer_index;
+        const int total =
+            (idx < bank.tables.size() && bank.tables[idx] != nullptr && bank.tables[idx]->experts > 0)
+                ? bank.tables[idx]->experts
+                : plane.max_slots;
+        const int live =
+            idx < bank.layer_live_slots.size() ? bank.layer_live_slots[idx] : bank.live_slots;
+        if (total > live) {
+            off_gpu_bytes += static_cast<std::size_t>(total - live) * plane.stride_bytes;
+        }
+    }
     const MoeCacheBankSnapshot snap{
         .has_planes = bank.has_planes(),
         .is_degraded = bank.is_degraded(),
         .table_count = static_cast<int>(bank.tables.size()),
         .live_slots = bank.live_slots,
         .max_slots = bank.max_slots,
+        .off_gpu_expert_bytes = off_gpu_bytes,
     };
     const SpillStats spill_stats = spill != nullptr ? spill->stats() : SpillStats{};
     return summarize_spill_stats_host(snap, spill != nullptr ? &spill_stats : nullptr, plan);

@@ -355,7 +355,7 @@ class LiveEngine final : public Engine {
                 }
                 cache->fill(device_index_, runtime_->stream(), [&](bool direct) {
                     runtime_->bind_expert_dispatch(direct);
-                    if (direct) prepare_worker(committed_plan_.pool, vram_floor, use_graphs);
+                    prepare_worker(committed_plan_.pool, vram_floor, use_graphs);
                 });
             }
             if (observe("committed") != base) {

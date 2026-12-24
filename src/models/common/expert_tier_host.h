@@ -10,6 +10,17 @@
 
 namespace seppia::models {
 
+inline constexpr std::size_t k_nvme_stage_min_bytes = std::size_t{16} << 20;
+
+inline std::size_t nvme_stage_slab_bytes(std::size_t max_plane_stride_bytes,
+                                         std::size_t page_bytes) {
+    if (!max_plane_stride_bytes) return 0;
+    const std::size_t align = page_bytes ? page_bytes : std::size_t{4096};
+    const std::size_t single_aligned =
+        checked::align_up(checked::add(max_plane_stride_bytes, align), align);
+    return std::max(single_aligned, checked::align_up(k_nvme_stage_min_bytes, align));
+}
+
 inline std::size_t expert_plane_bytes(std::size_t stride, int slots, std::size_t unit = 0) {
     const auto bytes = checked::mul(stride, slots);
     return unit ? checked::align_up(bytes, unit) : bytes;
@@ -38,7 +49,7 @@ inline gpu::TierBytes measure_expert_tier(const gpu::LayerExpertFootprint& layer
     }
     if (ram < layer.experts && page_bytes && cost.shared_stage_bytes) {
         cost.shared_pinned_stage_bytes =
-            checked::align_up(checked::add(cost.shared_stage_bytes, page_bytes), page_bytes);
+            nvme_stage_slab_bytes(cost.shared_stage_bytes, page_bytes);
     }
     return cost;
 }

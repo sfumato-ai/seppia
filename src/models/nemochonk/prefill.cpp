@@ -54,6 +54,21 @@ PrefillIoLayout layout_prefill_io(int target, int hidden) {
     return l;
 }
 
+void release_prefill_scratch(State& st) noexcept {
+    st.prefill_scratch = cuda::Arena{};
+    st.prefill_io_arena = cuda::Arena{};
+    st.prefill_taps_arena = cuda::Arena{};
+    st.prefill_tok_dev = nullptr;
+    st.prefill_emb_dev = nullptr;
+    st.prefill_y_dev = nullptr;
+    st.vision_break_emb_dev = nullptr;
+    st.vision_end_emb_dev = nullptr;
+    st.vision_special_tok_dev = nullptr;
+    st.prefill_scratch_hwm = 0;
+    st.dev_prefill_taps = nullptr;
+    st.dev_prefill_taps_cap_rows = 0;
+}
+
 }  // namespace
 
 std::size_t NemochonkRuntime::measure_prefill_scratch_bytes(int target) const {
@@ -134,20 +149,7 @@ PrefillResult NemochonkRuntime::prefill(const PrefillRequest& req, draft::Drafte
         vis_ctx.reservoir = &state_->kv_reservoir;
         vis_ctx.spill_moe = weights_->spill_moe.get();
         vis_ctx.pending_spill_settle_rows = &state_->pending_spill_settle_rows;
-        vis_ctx.release_prefill_scratch = [&]() {
-            state_->prefill_scratch = cuda::Arena{};
-            state_->prefill_io_arena = cuda::Arena{};
-            state_->prefill_taps_arena = cuda::Arena{};
-            state_->prefill_tok_dev = nullptr;
-            state_->prefill_emb_dev = nullptr;
-            state_->prefill_y_dev = nullptr;
-            state_->vision_break_emb_dev = nullptr;
-            state_->vision_end_emb_dev = nullptr;
-            state_->vision_special_tok_dev = nullptr;
-            state_->prefill_scratch_hwm = 0;
-            state_->dev_prefill_taps = nullptr;
-            state_->dev_prefill_taps_cap_rows = 0;
-        };
+        vis_ctx.release_prefill_scratch = [&]() { release_prefill_scratch(*state_); };
         VisionVramGuard vis_guard = VisionVramGuard::acquire(vis_ctx, vis_need);
         enc_imgs.reserve(req.images.size());
         for (const PromptImage& img : req.images) {
@@ -164,10 +166,20 @@ PrefillResult NemochonkRuntime::prefill(const PrefillRequest& req, draft::Drafte
     SpillMoe::PrefillGuard spill_guard;
     struct ClearSpillPrefill {
         State* st = nullptr;
+        Stream stream = nullptr;
+        bool release_scratch = false;
         ~ClearSpillPrefill() noexcept {
-            if (st != nullptr) st->active_spill_prefill = nullptr;
+            if (st == nullptr) return;
+            st->active_spill_prefill = nullptr;
+            if (release_scratch &&
+                (st->prefill_scratch.capacity_bytes() > 0 ||
+                 st->prefill_io_arena.capacity_bytes() > 0 ||
+                 st->prefill_taps_arena.capacity_bytes() > 0)) {
+                cuda::drain_teardown(stream);
+                release_prefill_scratch(*st);
+            }
         }
-    } clear_spill_prefill{state_.get()};
+    } clear_spill_prefill{state_.get(), s, weights_->spill_moe != nullptr};
     if (weights_->spill_moe != nullptr) {
         if (state_->pending_spill_settle_rows > 0) {
             weights_->spill_moe->settle_accepted(state_->pending_spill_settle_rows);
