@@ -42,13 +42,17 @@ struct GqaSparseU8I8Smem {
         (k_active_bytes > k_init_bytes) ? k_active_bytes : k_init_bytes;
     static constexpr int k_ulist_off = k_buf_bytes;
     static constexpr int k_ulist_bytes = k_i8_max_unique * 4;
-    static constexpr int k_bytes = k_ulist_off + k_ulist_bytes;
+    static constexpr int k_ml_off = k_ulist_off + k_ulist_bytes;
+    static constexpr int k_ml_bytes = k_i8_nw * 8 * 2 * sizeof(float);
+    static constexpr int k_bytes = k_ml_off + k_ml_bytes;
 };
 
 // Keeps 2 CTAs/SM resident within the 100 KB SMEM carveout on sm_86/sm_89/sm_120 (+1 KB sm_120).
 static_assert(k_i8_max_bm_blocks >= k_pf_u8_htbl_bytes);
 static_assert(k_i8_max_bm_blocks <= GqaSparseU8I8Smem::k_buf_bytes);
 static_assert(GqaSparseU8I8Smem::k_bytes <= 50176);
+static_assert(GqaSparseU8I8Smem::k_sc_off % alignof(uint2) == 0);
+static_assert(GqaSparseU8I8Smem::k_ml_off % alignof(float2) == 0);
 static_assert(GqaSparseU8I8Smem::k_k_bytes + GqaSparseU8I8Smem::k_v_bytes >=
               k_i8_nw * 8 * k_gqa_d);
 static_assert(GqaSparseU8I8Smem::k_k_bytes + GqaSparseU8I8Smem::k_v_bytes >=
@@ -149,6 +153,7 @@ gqa_prefill_sparse_grouped_u8_i8tc_kernel(
     auto* const s_qb_tail = reinterpret_cast<uint2*>(smc + S::k_qb_tail_off);
     auto* const u_list = reinterpret_cast<uint32_t*>(smc + S::k_ulist_off);
     auto* const s_bkt = reinterpret_cast<uint32_t*>(smc + S::k_bkt_off);
+    auto* const s_ml = reinterpret_cast<float2*>(smc + S::k_ml_off);
 
     const int cr_shift = __ffs(compress_ratio) - 1;
     const int cr_mask = compress_ratio - 1;
@@ -163,12 +168,20 @@ gqa_prefill_sparse_grouped_u8_i8tc_kernel(
     float l0 = 0.0f;
     float l1 = 0.0f;
 
+    // Stash qb[5..7], s_ml, and tile/rmask in SMEM on sm_120+ to hold 24 regs of headroom below 128.
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
-    constexpr bool k_stash_sm120 = !UseBitmap;
+    constexpr bool k_stash_sm120 = true;
 #else
     constexpr bool k_stash_sm120 = false;
 #endif
-    static_assert(!k_stash_sm120 || k_i8_nt * sizeof(float4) <= k_i8_kv_tile * k_gqa_d);
+    constexpr int k_qb_reg = k_stash_sm120 ? 5 : 7;
+    static_assert(!k_stash_sm120 || 2 * k_i8_nt * sizeof(float4) <= k_i8_kv_tile * k_gqa_d);
+    static_assert(!k_stash_sm120 ||
+                  (8 - k_qb_reg) * k_i8_nt * sizeof(uint2) <= S::k_sc_bytes + S::k_qb_tail_bytes);
+    if constexpr (k_stash_sm120) {
+        if (lane < 8) s_ml[warp * 8 + lane] = make_float2(-INFINITY, 0.0f);
+        __syncwarp();
+    }
 
     for (int b_start = 0; b_start < top_blocks; b_start += k_qsa_grouped_max_top_blocks) {
         const int b_count = min(k_qsa_grouped_max_top_blocks, top_blocks - b_start);
@@ -214,18 +227,23 @@ gqa_prefill_sparse_grouped_u8_i8tc_kernel(
             __syncwarp();
         }
 
-        uint32_t qb[7][2];
+        auto* const s_qb_smem =
+            k_stash_sm120 ? reinterpret_cast<uint2*>(smc + S::k_sc_off) : s_qb_tail;
+        uint32_t qb[k_qb_reg][2];
         {
             const uint8_t* const s_q_w = s_k + warp * 8 * k_gqa_d;
 #pragma unroll
-            for (int kk = 0; kk < 7; ++kk) {
+            for (int kk = 0; kk < k_qb_reg; ++kk) {
                 const uint8_t* const q_ptr =
                     s_q_w + swz_u8_256(lane & 7, kk * 2 + ((lane >> 3) & 1));
                 ldmatrix_x2(qb[kk], q_ptr);
             }
-            uint32_t qb7[2];
-            ldmatrix_x2(qb7, s_q_w + swz_u8_256(lane & 7, 14 + ((lane >> 3) & 1)));
-            s_qb_tail[tid] = make_uint2(qb7[0], qb7[1]);
+#pragma unroll
+            for (int kk = k_qb_reg; kk < 8; ++kk) {
+                uint32_t qbt[2];
+                ldmatrix_x2(qbt, s_q_w + swz_u8_256(lane & 7, kk * 2 + ((lane >> 3) & 1)));
+                s_qb_smem[(kk - k_qb_reg) * k_i8_nt + tid] = make_uint2(qbt[0], qbt[1]);
+            }
         }
         __syncthreads();
 
@@ -260,7 +278,11 @@ gqa_prefill_sparse_grouped_u8_i8tc_kernel(
             const int mt_s = s_meta[3];
             const int mke_s = s_meta[4];
             uint8_t* const s_k_dst = s_k + swz_u8_256(r0, c);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+#pragma unroll 1
+#else
 #pragma unroll
+#endif
             for (int p = 0; p < k_i8_subs; ++p) {
                 const int row = r0 + p * 16;
                 int ptok = -1;
@@ -292,7 +314,11 @@ gqa_prefill_sparse_grouped_u8_i8tc_kernel(
         auto stage_v_raw = [&]() {
             const int r0 = tid >> 4;
             const int c = tid & 15;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+#pragma unroll 1
+#else
 #pragma unroll
+#endif
             for (int p = 0; p < k_i8_subs; ++p) {
                 const int row = r0 + p * 16;
                 const int ptok = s_ptok[row];
@@ -355,13 +381,15 @@ gqa_prefill_sparse_grouped_u8_i8tc_kernel(
             const uint32_t rmask_init =
                 __ballot_sync(0xFFFFFFFFu, lane < 16 && (((qm0 >> warp) & 1u) != 0u)) |
                 (__ballot_sync(0xFFFFFFFFu, lane < 16 && (((qm1 >> warp) & 1u) != 0u)) << 16);
-            if constexpr (!UseBitmap) {
+            if constexpr (!UseBitmap || k_stash_sm120) {
                 if (lane == 0) s_meta[8 + warp] = static_cast<int32_t>(rmask_init);
                 if constexpr (k_stash_sm120) __syncwarp();
             }
             const bool active = (warp < n_q) && (rmask_init != 0u);
 
             bool warp_skip_pv = !active;
+            uint2 pb0_reg = make_uint2(0u, 0u);
+            uint2 pb1_reg = make_uint2(0u, 0u);
             if (active) {
                 float trm0 = -INFINITY;
                 float trm1 = -INFINITY;
@@ -387,11 +415,12 @@ gqa_prefill_sparse_grouped_u8_i8tc_kernel(
                         uint32_t ka[4];
                         ldmatrix_x4(ka, k_sub + swz_u8_256(ka_row, kk * 2 + ka_c_lo));
                         int32_t ti[4];
-                        if (kk < 7) {
-                            mma_m16n8k32_s8_zero_i8(ti, ka, qb[kk][0], qb[kk][1]);
+                        if (kk < k_qb_reg) {
+                            const int k_idx = (kk < k_qb_reg) ? kk : 0;
+                            mma_m16n8k32_s8_zero_i8(ti, ka, qb[k_idx][0], qb[k_idx][1]);
                         } else {
-                            const uint2 qb7 = s_qb_tail[tid];
-                            mma_m16n8k32_s8_zero_i8(ti, ka, qb7.x, qb7.y);
+                            const uint2 qbt = s_qb_smem[(kk - k_qb_reg) * k_i8_nt + tid];
+                            mma_m16n8k32_s8_zero_i8(ti, ka, qbt.x, qbt.y);
                         }
                         const float sq0 = __bfloat162float(qsc_p0[kk]);
                         const float sq1 = __bfloat162float(qsc_p1[kk]);
@@ -412,12 +441,18 @@ gqa_prefill_sparse_grouped_u8_i8tc_kernel(
                     trm1 = fmaxf(trm1, fmaxf(s1, s3));
                     return make_float4(s0, s1, s2, s3);
                 };
-                s_sc[tid] = compute_qk_sub(0);
-                auto* const s_sc1 = reinterpret_cast<float4*>(s_v_f16);
+                auto* const s_sc0 =
+                    k_stash_sm120 ? reinterpret_cast<float4*>(s_v_f16) : s_sc;
+                auto* const s_sc1 = reinterpret_cast<float4*>(s_v_f16) +
+                                    (k_stash_sm120 ? k_i8_nt : 0);
                 float4 sc1_reg{};
                 if constexpr (k_stash_sm120) {
-                    s_sc1[tid] = compute_qk_sub(1);
+#pragma unroll 1
+                    for (int sub = 0; sub < 2; ++sub) {
+                        s_sc0[sub * k_i8_nt + tid] = compute_qk_sub(sub);
+                    }
                 } else {
+                    s_sc0[tid] = compute_qk_sub(0);
                     sc1_reg = compute_qk_sub(1);
                 }
                 trm0 = fmaxf(trm0, __shfl_xor_sync(0xFFFFFFFFu, trm0, 4));
@@ -429,21 +464,26 @@ gqa_prefill_sparse_grouped_u8_i8tc_kernel(
 
                 // Lossless softmax tile-skip: 2^-24 = 5.96e-8 (1 FP32 ULP << BF16 eps).
                 const int tile_cur = k_stash_sm120 ? s_meta[6] : tile;
-                const bool lane_dead = (tile_cur > 0) && (m0 > -1e29f) && (m1 > -1e29f) &&
-                                       ((trm0 - m0) < k_i8_skip_log2_thresh) &&
-                                       ((trm1 - m1) < k_i8_skip_log2_thresh);
+                const int ml_idx = warp * 8 + 2 * t4;
+                const float cur_m0 = k_stash_sm120 ? s_ml[ml_idx + 0].x : m0;
+                const float cur_m1 = k_stash_sm120 ? s_ml[ml_idx + 1].x : m1;
+                const bool lane_dead = (tile_cur > 0) && (cur_m0 > -1e29f) && (cur_m1 > -1e29f) &&
+                                       ((trm0 - cur_m0) < k_i8_skip_log2_thresh) &&
+                                       ((trm1 - cur_m1) < k_i8_skip_log2_thresh);
                 warp_skip_pv = (__all_sync(0xFFFFFFFFu, lane_dead) != 0);
                 if (!warp_skip_pv) {
-                    const float rm0 = fmaxf(m0, trm0);
-                    const float rm1 = fmaxf(m1, trm1);
+                    const float rm0 = fmaxf(cur_m0, trm0);
+                    const float rm1 = fmaxf(cur_m1, trm1);
                     const float mref0 = (rm0 == -INFINITY) ? 0.0f : rm0;
                     const float mref1 = (rm1 == -INFINITY) ? 0.0f : rm1;
-                    const float a0 = (m0 == -INFINITY) ? 0.0f : ex2_approx_ftz(m0 - mref0);
-                    const float a1 = (m1 == -INFINITY) ? 0.0f : ex2_approx_ftz(m1 - mref1);
-                    m0 = rm0;
-                    m1 = rm1;
-                    l0 *= a0;
-                    l1 *= a1;
+                    const float a0 = (cur_m0 == -INFINITY) ? 0.0f : ex2_approx_ftz(cur_m0 - mref0);
+                    const float a1 = (cur_m1 == -INFINITY) ? 0.0f : ex2_approx_ftz(cur_m1 - mref1);
+                    if constexpr (!k_stash_sm120) {
+                        m0 = rm0;
+                        m1 = rm1;
+                        l0 *= a0;
+                        l1 *= a1;
+                    }
                     if (__any_sync(0xFFFFFFFFu, a0 != 1.0f || a1 != 1.0f)) {
 #pragma unroll
                         for (int dt = 0; dt < k_gqa_d / 16; ++dt) {
@@ -454,19 +494,31 @@ gqa_prefill_sparse_grouped_u8_i8tc_kernel(
                         }
                     }
 
+                    float dl0 = 0.0f;
+                    float dl1 = 0.0f;
                     auto* const s_pb = reinterpret_cast<uint2*>(s_sc) + tid * 2;
                     const uint32_t rmask_sm =
                         k_stash_sm120 ? static_cast<uint32_t>(s_meta[8 + warp]) : rmask_init;
                     if ((rmask_sm & 0xFFFFu) != 0u) {
-                        const float4 sv = s_sc[tid];
+                        const float4 sv = s_sc0[tid];
                         const float p0 = ex2_approx_ftz(sv.x - mref0);
                         const float p1 = ex2_approx_ftz(sv.y - mref1);
                         const float p2 = ex2_approx_ftz(sv.z - mref0);
                         const float p3 = ex2_approx_ftz(sv.w - mref1);
-                        l0 += p0 + p2;
-                        l1 += p1 + p3;
-                        s_pb[0] = make_uint2(movmatrix_x1(pack_f16x2_bits(p0, p1)),
-                                             movmatrix_x1(pack_f16x2_bits(p2, p3)));
+                        if constexpr (k_stash_sm120) {
+                            dl0 += p0 + p2;
+                            dl1 += p1 + p3;
+                        } else {
+                            l0 += p0 + p2;
+                            l1 += p1 + p3;
+                        }
+                        const uint2 pb = make_uint2(movmatrix_x1(pack_f16x2_bits(p0, p1)),
+                                                    movmatrix_x1(pack_f16x2_bits(p2, p3)));
+                        if constexpr (k_stash_sm120) {
+                            pb0_reg = pb;
+                        } else {
+                            s_pb[0] = pb;
+                        }
                     }
                     if ((rmask_sm >> 16) != 0u) {
                         const float4 sc1_v = k_stash_sm120 ? s_sc1[tid] : sc1_reg;
@@ -474,10 +526,34 @@ gqa_prefill_sparse_grouped_u8_i8tc_kernel(
                         const float p1 = ex2_approx_ftz(sc1_v.y - mref1);
                         const float p2 = ex2_approx_ftz(sc1_v.z - mref0);
                         const float p3 = ex2_approx_ftz(sc1_v.w - mref1);
-                        l0 += p0 + p2;
-                        l1 += p1 + p3;
-                        s_pb[1] = make_uint2(movmatrix_x1(pack_f16x2_bits(p0, p1)),
-                                             movmatrix_x1(pack_f16x2_bits(p2, p3)));
+                        if constexpr (k_stash_sm120) {
+                            dl0 += p0 + p2;
+                            dl1 += p1 + p3;
+                        } else {
+                            l0 += p0 + p2;
+                            l1 += p1 + p3;
+                        }
+                        const uint2 pb = make_uint2(movmatrix_x1(pack_f16x2_bits(p0, p1)),
+                                                    movmatrix_x1(pack_f16x2_bits(p2, p3)));
+                        if constexpr (k_stash_sm120) {
+                            pb1_reg = pb;
+                        } else {
+                            s_pb[1] = pb;
+                        }
+                    }
+                    if constexpr (k_stash_sm120) {
+                        dl0 += __shfl_xor_sync(0xFFFFFFFFu, dl0, 4);
+                        dl0 += __shfl_xor_sync(0xFFFFFFFFu, dl0, 8);
+                        dl0 += __shfl_xor_sync(0xFFFFFFFFu, dl0, 16);
+                        dl1 += __shfl_xor_sync(0xFFFFFFFFu, dl1, 4);
+                        dl1 += __shfl_xor_sync(0xFFFFFFFFu, dl1, 8);
+                        dl1 += __shfl_xor_sync(0xFFFFFFFFu, dl1, 16);
+                        if (gid == 0) {
+                            const float prev_l0 = s_ml[ml_idx + 0].y;
+                            const float prev_l1 = s_ml[ml_idx + 1].y;
+                            s_ml[ml_idx + 0] = make_float2(rm0, prev_l0 * a0 + dl0);
+                            s_ml[ml_idx + 1] = make_float2(rm1, prev_l1 * a1 + dl1);
+                        }
                     }
                 }
             }
@@ -491,14 +567,15 @@ gqa_prefill_sparse_grouped_u8_i8tc_kernel(
                 __syncthreads();
                 if (!warp_skip_pv) {
                     const auto* const s_pb = reinterpret_cast<const uint2*>(s_sc) + tid * 2;
-                    const uint32_t rmask_pv =
-                        UseBitmap ? rmask_init : static_cast<uint32_t>(s_meta[8 + warp]);
+                    const uint32_t rmask_pv = (UseBitmap && !k_stash_sm120)
+                                                  ? rmask_init
+                                                  : static_cast<uint32_t>(s_meta[8 + warp]);
                     if ((rmask_pv & 0xFFFFu) != 0u) {
-                        const uint2 pb = s_pb[0];
+                        const uint2 pb = k_stash_sm120 ? pb0_reg : s_pb[0];
                         compute_pv_sub(s_v_f16, pb.x, pb.y);
                     }
                     if ((rmask_pv >> 16) != 0u) {
-                        const uint2 pb = s_pb[1];
+                        const uint2 pb = k_stash_sm120 ? pb1_reg : s_pb[1];
                         compute_pv_sub(s_v_f16 + 16 * k_gqa_d, pb.x, pb.y);
                     }
                 }
@@ -509,12 +586,14 @@ gqa_prefill_sparse_grouped_u8_i8tc_kernel(
 
     if (warp >= n_q) return;
 
-    l0 += __shfl_xor_sync(0xFFFFFFFFu, l0, 4);
-    l0 += __shfl_xor_sync(0xFFFFFFFFu, l0, 8);
-    l0 += __shfl_xor_sync(0xFFFFFFFFu, l0, 16);
-    l1 += __shfl_xor_sync(0xFFFFFFFFu, l1, 4);
-    l1 += __shfl_xor_sync(0xFFFFFFFFu, l1, 8);
-    l1 += __shfl_xor_sync(0xFFFFFFFFu, l1, 16);
+    if constexpr (!k_stash_sm120) {
+        l0 += __shfl_xor_sync(0xFFFFFFFFu, l0, 4);
+        l0 += __shfl_xor_sync(0xFFFFFFFFu, l0, 8);
+        l0 += __shfl_xor_sync(0xFFFFFFFFu, l0, 16);
+        l1 += __shfl_xor_sync(0xFFFFFFFFu, l1, 4);
+        l1 += __shfl_xor_sync(0xFFFFFFFFu, l1, 8);
+        l1 += __shfl_xor_sync(0xFFFFFFFFu, l1, 16);
+    }
 
     const int qi = qi_base + warp;
     const int qg = static_cast<int>(blockIdx.z);
@@ -532,8 +611,9 @@ gqa_prefill_sparse_grouped_u8_i8tc_kernel(
             }
         }
         __syncwarp();
-        const float l_pair[2] = {__shfl_sync(0xFFFFFFFFu, l0, pair),
-                                 __shfl_sync(0xFFFFFFFFu, l1, pair)};
+        const float l_pair[2] = {
+            k_stash_sm120 ? s_ml[warp * 8 + pair * 2 + 0].y : __shfl_sync(0xFFFFFFFFu, l0, pair),
+            k_stash_sm120 ? s_ml[warp * 8 + pair * 2 + 1].y : __shfl_sync(0xFFFFFFFFu, l1, pair)};
 #pragma unroll
         for (int sub = 0; sub < 2; ++sub) {
             const int r = pair * 2 + sub;
