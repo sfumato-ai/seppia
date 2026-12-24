@@ -321,8 +321,8 @@ std::unique_ptr<Store> make(const Settings& settings, const Fingerprint& fingerp
             throw std::runtime_error(
                 "tier::make: --kv-host-budget " +
                 cuda::detail::format_mib(settings.host_budget_bytes) +
-                " MiB exceeds live host pin budget (lower --kv-host-budget, raise "
-                "SEPPIA_HOST_PIN_LIMIT_MB, or pass --kv-host-budget off)");
+                " MiB exceeds host pin limit (live host pin budget is 0; lower --kv-host-budget, "
+                "raise SEPPIA_HOST_PIN_LIMIT_MB, or pass --kv-host-budget off)");
         }
         if (safe_cap < settings.host_budget_bytes) {
             const std::string msg =
