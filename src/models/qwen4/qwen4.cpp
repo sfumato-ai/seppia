@@ -238,7 +238,6 @@ void Qwen4Runtime::allocate_state(int ctx_tokens, int initial_ctx_tokens) {
     const KvLayerBytes max_b = single_layer_kv_bytes(fmt, padded_ctx, model_);
     const std::size_t sb = sealed ? kv::seal_sink_visit_bytes(model_) : 0;
     const std::size_t wb = sealed ? kv::seal_win_visit_bytes(model_) : 0;
-    const int idx_hd = model_.indexer_head_dim > 0 ? model_.indexer_head_dim : k_idx_head_dim;
 
     for (int f = 0; f < state_->num_full; ++f) {
         const auto fi = static_cast<std::size_t>(f);

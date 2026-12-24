@@ -5,7 +5,6 @@
 #include "core/os.h"
 
 #include <cuda_runtime.h>
-#include <nvml.h>
 
 #include <algorithm>
 #include <array>
@@ -24,16 +23,44 @@ using admission::Reading;
 using admission::Resource;
 using admission::ResourceKind;
 
-bool available(nvmlReturn_t status) {
-    if (status == NVML_SUCCESS) return true;
-    if (status == NVML_ERROR_NOT_SUPPORTED || status == NVML_ERROR_NO_PERMISSION) return false;
+using NvmlDevice = void*;
+using NvmlReturn = int;
+
+constexpr NvmlReturn k_nvml_success = 0;
+constexpr NvmlReturn k_nvml_err_not_supported = 3;
+constexpr NvmlReturn k_nvml_err_no_permission = 4;
+constexpr NvmlReturn k_nvml_err_insufficient_size = 7;
+
+struct NvmlMemory {
+    unsigned long long total = 0;
+    unsigned long long free = 0;
+    [[maybe_unused]] unsigned long long used = 0;
+};
+static_assert(sizeof(NvmlMemory) == 24);
+
+struct NvmlProcessInfo {
+    unsigned int pid = 0;
+    unsigned long long used_gpu_memory = 0;
+    [[maybe_unused]] unsigned int gpu_instance_id = 0;
+    [[maybe_unused]] unsigned int compute_instance_id = 0;
+};
+static_assert(sizeof(NvmlProcessInfo) == 24);
+
+using NvmlInitFn = NvmlReturn (*)();
+using NvmlHandleByPciFn = NvmlReturn (*)(const char*, NvmlDevice*);
+using NvmlMemoryInfoFn = NvmlReturn (*)(NvmlDevice, NvmlMemory*);
+using NvmlProcessesFn = NvmlReturn (*)(NvmlDevice, unsigned int*, NvmlProcessInfo*);
+
+bool available(NvmlReturn status) {
+    if (status == k_nvml_success) return true;
+    if (status == k_nvml_err_not_supported || status == k_nvml_err_no_permission) return false;
     throw std::runtime_error("NVML query failed with status " + std::to_string(int(status)));
 }
 
 struct Nvml {
-    decltype(&nvmlDeviceGetHandleByPciBusId_v2) handle = nullptr;
-    decltype(&nvmlDeviceGetMemoryInfo) memory = nullptr;
-    decltype(&nvmlDeviceGetComputeRunningProcesses_v3) processes = nullptr;
+    NvmlHandleByPciFn handle = nullptr;
+    NvmlMemoryInfoFn memory = nullptr;
+    NvmlProcessesFn processes = nullptr;
 
     Nvml() {
         void* lib = os::load_nvml_library();
@@ -42,7 +69,7 @@ struct Nvml {
             fn = reinterpret_cast<std::remove_reference_t<decltype(fn)>>(
                 os::library_symbol(lib, symbol));
         };
-        decltype(&nvmlInit_v2) init = nullptr;
+        NvmlInitFn init = nullptr;
         load(init, "nvmlInit_v2");
         if (!init || !available(init())) return;
         load(handle, "nvmlDeviceGetHandleByPciBusId_v2");
@@ -50,11 +77,11 @@ struct Nvml {
         load(processes, "nvmlDeviceGetComputeRunningProcesses_v3");
     }
 
-    nvmlDevice_t lookup(int device) const {
+    NvmlDevice lookup(int device) const {
         if (!handle) return nullptr;
         char pci[64]{};
         CUDA_CHECK(cudaDeviceGetPCIBusId(pci, static_cast<int>(sizeof(pci)), device));
-        nvmlDevice_t result = nullptr;
+        NvmlDevice result = nullptr;
         if (!available(handle(pci, &result))) return nullptr;
         if (!result) throw std::runtime_error("NVML returned an empty device");
         return result;
@@ -162,7 +189,7 @@ std::optional<std::size_t> nvml_free_bytes(int device) {
     const auto& api = nvml();
     const auto handle = api.lookup(device);
     if (!handle || !api.memory) return {};
-    nvmlMemory_t info{};
+    NvmlMemory info{};
     if (!available(api.memory(handle, &info))) return {};
     if (!info.total || info.free > info.total) throw std::runtime_error("invalid NVML memory reading");
     return checked::narrow<std::size_t>(info.free);
@@ -172,11 +199,11 @@ std::optional<std::size_t> process_usage_bytes(int device) {
     const auto& api = nvml();
     const auto handle = api.lookup(device);
     if (!handle || !api.processes) return {};
-    std::vector<nvmlProcessInfo_t> entries;
+    std::vector<NvmlProcessInfo> entries;
     for (;;) {
         unsigned count = checked::narrow<unsigned>(entries.size());
         const auto status = api.processes(handle, &count, entries.empty() ? nullptr : entries.data());
-        if (status == NVML_ERROR_INSUFFICIENT_SIZE) {
+        if (status == k_nvml_err_insufficient_size) {
             if (count <= entries.size()) throw std::runtime_error("invalid NVML process count");
             entries.resize(count);
             continue;
@@ -186,10 +213,10 @@ std::optional<std::size_t> process_usage_bytes(int device) {
         entries.resize(count);
         break;
     }
-    const auto process = std::ranges::find(entries, os::process_id(), &nvmlProcessInfo_t::pid);
+    const auto process = std::ranges::find(entries, os::process_id(), &NvmlProcessInfo::pid);
     if (process == entries.end() ||
-        process->usedGpuMemory == std::numeric_limits<unsigned long long>::max()) return {};
-    return checked::narrow<std::size_t>(process->usedGpuMemory);
+        process->used_gpu_memory == std::numeric_limits<unsigned long long>::max()) return {};
+    return checked::narrow<std::size_t>(process->used_gpu_memory);
 }
 
 std::optional<Reading> observe_memory(const Limit& limit) {

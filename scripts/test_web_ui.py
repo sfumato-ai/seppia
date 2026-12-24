@@ -366,7 +366,11 @@ function bootInstance(storage, chatPlans) {
   globalThis.document = doc;
   globalThis.localStorage = storage;
   globalThis.location = { origin: 'http://127.0.0.1:8080', href: 'http://127.0.0.1:8080/' };
-  globalThis.navigator = { clipboard: { writeText: async () => {} } };
+  Object.defineProperty(globalThis, 'navigator', {
+    value: { clipboard: { writeText: async () => {} } },
+    configurable: true,
+    writable: true,
+  });
   globalThis.setInterval = () => 1;
   globalThis.clearInterval = () => {};
   globalThis.setTimeout = (fn) => { fn(); return 1; };

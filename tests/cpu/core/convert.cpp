@@ -202,20 +202,6 @@ double e4m3_ref_f64(uint8_t bits) {
     return sign ? -mag : mag;
 }
 
-double e5m2_ref_f64(uint8_t bits) {
-    const int sign = (bits >> 7) & 1;
-    const int exp = (bits >> 2) & 0x1F;
-    const int mant = bits & 0x3;
-    if (exp == 31) {
-        if (mant != 0) return std::numeric_limits<double>::quiet_NaN();
-        return sign ? -std::numeric_limits<double>::infinity()
-                    : std::numeric_limits<double>::infinity();
-    }
-    const double mag = (exp == 0) ? std::ldexp(static_cast<double>(mant) / 4.0, -14)
-                                  : std::ldexp(1.0 + static_cast<double>(mant) / 4.0, exp - 15);
-    return sign ? -mag : mag;
-}
-
 void test_e2m1_exhaustive() {
     constexpr float k_expected[16] = {
         0.0f,  0.5f,  1.0f,  1.5f,  2.0f,  3.0f,  4.0f,  6.0f,
