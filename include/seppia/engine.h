@@ -425,6 +425,9 @@ struct LiveStats {
     std::size_t kv_vmm_reserved_bytes = 0;
     int kv_mapped_pages = 0;
     int kv_reserved_pages = 0;
+    bool kv_resident_active = false;
+    int kv_resident_pages = 0;
+    double kv_resident_hit_pct = 0.0;
     int moe_cache_live_slots = 0;
     int moe_cache_max_slots = 0;
     double live_prefill_tok_s = 0.0;

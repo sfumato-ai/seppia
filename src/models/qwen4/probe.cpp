@@ -263,6 +263,17 @@ gpu::ModelFootprint probe_qwen4_footprint(const FootprintProbeInput& in) {
     fp.default_kv_format = default_kv;
     fp.prefer_default_kv_format = true;
     const std::size_t full_layers = static_cast<std::size_t>(num_full_layers(cfg));
+    if (full_layers > 0) {
+        const int ratio =
+            cfg.indexer_compress_ratio > 0 ? cfg.indexer_compress_ratio : k_idx_compress;
+        const int budget = cfg.indexer_budget > 0 ? cfg.indexer_budget : k_idx_budget;
+        fp.kv_resident = gpu::KvResidentCapability{
+            .supported = true,
+            .sparse_block_tokens = ratio,
+            .max_selected_blocks_per_row = std::max(1, budget / std::max(1, ratio)),
+            .min_resident_pages = 1024,
+        };
+    }
     for (std::size_t i = 0; i < kv::k_format_count; ++i) {
         const auto fmt = static_cast<kv::Format>(i);
         fp.kv_fallback[i] = default_kv;

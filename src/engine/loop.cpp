@@ -360,6 +360,11 @@ void Loop::fence_park_slot(models::SlotRef dst_slot) noexcept {
     if (overlaps) fence_park_reads();
 }
 
+void Loop::flush_invalidated_kv_pages() {
+    const std::vector<int32_t> freed = kv_pool_.take_freed_pages();
+    if (!freed.empty()) runtime_.invalidate_kv_pages(freed);
+}
+
 int Loop::sync_shrink_kv_pages(int desired_pages, bool park_before_evict, uint64_t protected_id,
                                bool force_evict_unparked) {
     const int floor_pages = std::max(desired_pages, init_mapped_pages_);
@@ -377,6 +382,7 @@ int Loop::sync_shrink_kv_pages(int desired_pages, bool park_before_evict, uint64
     }
     (void)kv_pool_.evict_cached_above(floor_pages);
     const int pool_after = kv_pool_.shrink_mapped(floor_pages);
+    flush_invalidated_kv_pages();
     fence_park_reads();
     const int rt_after = runtime_.shrink_kv_pages(pool_after);
     SEPPIA_CHECK(rt_after >= pool_after,
@@ -840,6 +846,7 @@ void Loop::handle_control_cmds() {
                 kv_pool_.evict_cached_above(0);
                 (void)sync_shrink_kv_pages(init_mapped_pages_);
                 fence_park_reads();
+                (void)kv_pool_.take_freed_pages();
                 runtime_.reset_state();
                 runtime_.clear_caches();
                 if (drafter_ != nullptr) {
@@ -1216,6 +1223,7 @@ bool Loop::admit_one(std::shared_ptr<Request> req) {
             req->has_restore_miss = true;
             if (!current) kv_pool_.detach_tier_entry(source->id);
             kv_pool_.trim_tail_pages(slot_id, 1);
+            flush_invalidated_kv_pages();
             start_pos = 0;
             reuse = ReuseMode::none;
             runtime_.reset_slot(slot_id);
@@ -1958,6 +1966,7 @@ void Loop::finish_active(std::size_t idx, FinishReason reason, bool allow_seal) 
     } else {
         invalidate_pending_batch_draft_slot(ar->slot_id);
         kv_pool_.release_slot(ar->slot_id);
+        flush_invalidated_kv_pages();
         reset_slot_and_drafter(ar->slot_id);
     }
 }
@@ -1973,6 +1982,7 @@ void Loop::fail_active(std::size_t idx, std::exception_ptr ep) {
         spec_gate_.release_slot(ar->slot_id);
         try {
             kv_pool_.release_slot(ar->slot_id);
+            flush_invalidated_kv_pages();
         } catch (...) {
         }
         reset_slot_and_drafter(ar->slot_id);
@@ -2048,6 +2058,7 @@ void Loop::worker_tick() {
     burst_idle_ = false;
     if (decode_count > 0) {
         const auto t0 = now();
+        flush_invalidated_kv_pages();
         step_batched_decode();
         if (prefill_count > 0) {
             const double dec_ms =

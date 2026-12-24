@@ -148,6 +148,11 @@ class LiveEngine final : public Engine {
   private:
     models::RuntimeConfig admit_base(const Options& options, const MemoryPlanResult& selection) {
         const auto& resolved = selection.resolved;
+        if (selection.plan.kv_resident_disable_reason == "kv_resident_sealed_unsupported") {
+            engine_perf_.note_engine("kv_resident_sealed_unsupported",
+                                     "sealed KV format is incompatible with --kv-resident auto",
+                                     perf::NoteSeverity::info);
+        }
         const auto& facts = selection.facts;
         const auto& plan = selection.plan;
         if (!plan.adjustment.empty()) {
@@ -471,13 +476,25 @@ class LiveEngine final : public Engine {
             if (!runtime_) return false;
             runtime_->prepare_page_transfer(runtime_->stream(), state_slot);
             cuda::PackPlan plan;
-            if (!runtime_->describe_page_segments(page_ids, state_slot, plan) ||
-                plan.total_bytes == 0) {
-                return false;
+            const bool has_vram = runtime_->describe_page_segments(page_ids, state_slot, plan);
+            const std::size_t host_bytes = runtime_->host_kv_pages_bytes(page_ids);
+            const std::size_t total_bytes = (has_vram ? plan.total_bytes : 0) + host_bytes;
+            if (total_bytes == 0) return false;
+            if (plan.total_bytes == 0) {
+                out_blob.resize(host_bytes);
+                runtime_->pack_host_kv_pages(page_ids, 0, host_bytes, out_blob.data());
+                return true;
             }
             return submit_park(plan, [&](Stream aux) {
-                out_blob.resize(plan.total_bytes);
-                return transfer_pages_d2h(plan, 0, plan.total_bytes, out_blob.data(), false, aux);
+                out_blob.resize(total_bytes);
+                if (!transfer_pages_d2h(plan, 0, plan.total_bytes, out_blob.data(), false, aux)) {
+                    return false;
+                }
+                if (host_bytes > 0) {
+                    runtime_->pack_host_kv_pages(page_ids, 0, host_bytes,
+                                                 out_blob.data() + plan.total_bytes);
+                }
+                return true;
             });
         };
         host_ops.park_pages = [this, transfer_pages_d2h, submit_park](
@@ -487,19 +504,39 @@ class LiveEngine final : public Engine {
             if (!store_ || !runtime_) return false;
             runtime_->prepare_page_transfer(runtime_->stream(), state_slot);
             cuda::PackPlan plan;
-            if (!runtime_->describe_page_segments(page_ids, state_slot, plan) ||
-                plan.total_bytes == 0) {
-                return false;
+            const bool has_vram = runtime_->describe_page_segments(page_ids, state_slot, plan);
+            const std::size_t host_bytes = runtime_->host_kv_pages_bytes(page_ids);
+            const std::size_t vram_bytes = has_vram ? plan.total_bytes : 0;
+            const std::size_t total_bytes = vram_bytes + host_bytes;
+            if (total_bytes == 0) return false;
+            auto write_combined = [&](std::size_t offset_bytes, std::size_t chunk_bytes,
+                                      std::byte* host_dst, bool host_is_pinned, Stream stream) {
+                std::size_t done = 0;
+                if (offset_bytes < vram_bytes) {
+                    const std::size_t take_vram = std::min(chunk_bytes, vram_bytes - offset_bytes);
+                    if (!transfer_pages_d2h(plan, offset_bytes, take_vram, host_dst,
+                                            host_is_pinned, stream)) {
+                        return false;
+                    }
+                    done += take_vram;
+                }
+                if (done < chunk_bytes) {
+                    const std::size_t host_off = (offset_bytes + done) - vram_bytes;
+                    const std::size_t take_host = chunk_bytes - done;
+                    runtime_->pack_host_kv_pages(page_ids, host_off, take_host, host_dst + done);
+                }
+                return true;
+            };
+            if (vram_bytes == 0) {
+                const auto id = store_->park_chunked(entry, total_bytes, write_combined,
+                                                     aux_park_stream_.get(), protected_id);
+                if (!id) return false;
+                out_store_id = *id;
+                return true;
             }
             return submit_park(plan, [&](Stream aux) {
-                const auto id = store_->park_chunked(
-                    entry, plan.total_bytes,
-                    [&](std::size_t offset_bytes, std::size_t chunk_bytes, std::byte* host_dst,
-                        bool host_is_pinned, Stream stream) {
-                        return transfer_pages_d2h(plan, offset_bytes, chunk_bytes, host_dst,
-                                                  host_is_pinned, stream);
-                    },
-                    aux, protected_id);
+                const auto id =
+                    store_->park_chunked(entry, total_bytes, write_combined, aux, protected_id);
                 if (!id) return false;
                 out_store_id = *id;
                 return true;
@@ -512,51 +549,68 @@ class LiveEngine final : public Engine {
             if (!store_ || !runtime_ || cancel.is_requested()) return false;
             runtime_->prepare_page_transfer(runtime_->stream(), state_slot);
             cuda::PackPlan plan;
-            if (!runtime_->describe_page_segments(page_ids, state_slot, plan) ||
-                plan.total_bytes == 0) {
-                return false;
-            }
-            const std::size_t chunk_cap_bytes = park_capacity(plan.total_bytes);
+            const bool has_vram = runtime_->describe_page_segments(page_ids, state_slot, plan);
+            const std::size_t host_bytes = runtime_->host_kv_pages_bytes(page_ids);
+            const std::size_t vram_bytes = has_vram ? plan.total_bytes : 0;
+            const std::size_t total_bytes = vram_bytes + host_bytes;
+            if (total_bytes == 0) return false;
+            const std::size_t chunk_cap_bytes = vram_bytes > 0 ? park_capacity(vram_bytes) : 1;
             if (chunk_cap_bytes == 0) return false;
             const Stream aux = aux_park_stream_.get();
             cuda::SegmentCursor cursor(plan.segments);
             std::vector<cuda::DmaCopy> dma_ops;
             dma_ops.reserve(std::min<std::size_t>(plan.segments.size(), 256u));
+            std::size_t restored_pos = 0;
             auto read_chunk = [&](std::size_t offset_bytes, std::size_t chunk_bytes,
                                   const std::byte* host_src, bool host_is_pinned, Stream stream) {
                 if (cancel.is_requested()) return false;
-                SEPPIA_CHECK(stream == aux && host_src && offset_bytes == cursor.position() &&
-                                 chunk_bytes > 0 && chunk_bytes <= plan.total_bytes - cursor.position(),
+                SEPPIA_CHECK(stream == aux && host_src && offset_bytes == restored_pos &&
+                                 chunk_bytes > 0 && chunk_bytes <= total_bytes - restored_pos,
                              "invalid KV restore chunk");
-                auto* stage = host_is_pinned ? nullptr : pinned_stage(chunk_cap_bytes);
-                for (std::size_t copied = 0; copied < chunk_bytes;) {
-                    if (cancel.is_requested()) return false;
-                    const std::size_t take_bytes = std::min(chunk_cap_bytes, chunk_bytes - copied);
-                    const std::size_t unpacked =
-                        cursor.next_unpack_ops(park_bounce_.data(), take_bytes, dma_ops);
-                    SEPPIA_CHECK(unpacked == take_bytes, "invalid KV restore segments");
-                    const std::byte* src = host_src + copied;
-                    if (stage) {
-                        std::memcpy(stage, src, take_bytes);
-                        src = stage;
+                std::size_t consumed = 0;
+                if (offset_bytes < vram_bytes) {
+                    const std::size_t vram_chunk = std::min(chunk_bytes, vram_bytes - offset_bytes);
+                    auto* stage = host_is_pinned ? nullptr : pinned_stage(chunk_cap_bytes);
+                    for (std::size_t copied = 0; copied < vram_chunk;) {
+                        if (cancel.is_requested()) return false;
+                        const std::size_t take_bytes =
+                            std::min(chunk_cap_bytes, vram_chunk - copied);
+                        const std::size_t unpacked =
+                            cursor.next_unpack_ops(park_bounce_.data(), take_bytes, dma_ops);
+                        SEPPIA_CHECK(unpacked == take_bytes, "invalid KV restore segments");
+                        const std::byte* src = host_src + copied;
+                        if (stage) {
+                            std::memcpy(stage, src, take_bytes);
+                            src = stage;
+                        }
+                        CUDA_CHECK(cudaMemcpyAsync(park_bounce_.data(), src, take_bytes,
+                                                   cudaMemcpyHostToDevice, stream));
+                        if (!host_is_pinned) cuda::sync_setup(stream);
+                        park_dma_.copy_async(dma_ops, stream);
+                        copied += take_bytes;
                     }
-                    CUDA_CHECK(cudaMemcpyAsync(park_bounce_.data(), src, take_bytes,
-                                               cudaMemcpyHostToDevice, stream));
-                    if (!host_is_pinned) cuda::sync_setup(stream);
-                    park_dma_.copy_async(dma_ops, stream);
-                    copied += take_bytes;
+                    consumed += vram_chunk;
                 }
+                if (consumed < chunk_bytes) {
+                    const std::size_t host_off = (offset_bytes + consumed) - vram_bytes;
+                    const std::size_t take_host = chunk_bytes - consumed;
+                    runtime_->unpack_host_kv_pages(page_ids, host_off, take_host,
+                                                   host_src + consumed);
+                }
+                restored_pos += chunk_bytes;
                 return !cancel.is_requested();
             };
             park_src_ready_ev_.record(runtime_->stream());
             park_src_ready_ev_.wait(aux);
             bool restored = false;
             try {
-                restored = store_->restore_chunked(store_id, plan.total_bytes, read_chunk, aux,
-                                                   cancel);
+                restored = store_->restore_chunked(store_id, total_bytes, read_chunk, aux, cancel);
                 if (restored && !cancel.is_requested()) {
-                    SEPPIA_CHECK(cursor.done() && cursor.position() == plan.total_bytes,
+                    SEPPIA_CHECK(restored_pos == total_bytes &&
+                                     (vram_bytes == 0 ||
+                                      (cursor.done() && cursor.position() == vram_bytes)),
                                  "incomplete KV restore");
+                    if (host_bytes > 0) runtime_->invalidate_kv_pages(page_ids);
                     runtime_->finalize_page_unpack(aux, state_slot);
                 }
             } catch (...) {
@@ -1090,6 +1144,10 @@ class LiveEngine final : public Engine {
         if (runtime_) {
             cached_stats_.spill = runtime_->spill_stats();
             cached_stats_.pruned_unembed_active = runtime_->pruned_unembed_active();
+            const auto kv_res = runtime_->kv_resident_stats();
+            cached_stats_.kv_resident_active = kv_res.is_active;
+            cached_stats_.kv_resident_pages = kv_res.resident_pages;
+            cached_stats_.kv_resident_hit_pct = kv_res.hit_pct;
         }
     }
 
@@ -1098,12 +1156,18 @@ class LiveEngine final : public Engine {
         std::size_t vram_used_bytes = 0;
         std::size_t vram_total_bytes = 0;
         SpillStats spill{};
+        bool kv_res_active = false;
+        int kv_res_pages = 0;
+        double kv_res_hit_pct = 0.0;
         {
             std::lock_guard lock(stats_mu_);
             cached_stats_.last_request = stats;
             vram_used_bytes = cached_stats_.vram_used_bytes;
             vram_total_bytes = cached_stats_.vram_total_bytes;
             spill = cached_stats_.spill;
+            kv_res_active = cached_stats_.kv_resident_active;
+            kv_res_pages = cached_stats_.kv_resident_pages;
+            kv_res_hit_pct = cached_stats_.kv_resident_hit_pct;
         }
         perf::emit(perf_scope, perf::Summary{
             .kv_format = kv::name_of(kv_format_),
@@ -1124,6 +1188,9 @@ class LiveEngine final : public Engine {
             .spill_cpu_misses = spill.cpu_misses,
             .spill_promotions = spill.promotions,
             .spill_crossover_tokens = spill.crossover_tokens,
+            .has_kv_resident = kv_res_active,
+            .kv_resident_pages = kv_res_pages,
+            .kv_resident_hit_pct = kv_res_hit_pct,
         });
     }
 

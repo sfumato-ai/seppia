@@ -643,7 +643,15 @@ void KvPool::push_free_page_locked(int32_t page_id) {
     ps.epoch = ++page_epoch_;
     ps.is_in_free_heap = true;
     free_pages_.push(page_id);
+    freed_pages_.push_back(page_id);
     ++free_page_count_;
+}
+
+std::vector<int32_t> KvPool::take_freed_pages() {
+    std::lock_guard lock(mu_);
+    std::vector<int32_t> out;
+    out.swap(freed_pages_);
+    return out;
 }
 
 void KvPool::evict_leaf_node_locked(int32_t node_id,

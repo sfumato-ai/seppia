@@ -130,6 +130,10 @@ std::string format_summary_line(const Summary& s, std::string_view decode_str,
                             s.spill_mode, s.spill_hit_pct, s.spill_cpu_misses, s.spill_promotions,
                             s.spill_crossover_tokens);
     }
+    if (s.has_kv_resident) {
+        line += std::format(" kv_res=ON(W={},hit={:.1f}%)", s.kv_resident_pages,
+                            s.kv_resident_hit_pct);
+    }
     return line;
 }
 

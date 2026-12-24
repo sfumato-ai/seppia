@@ -17,6 +17,7 @@
 #include "kernels/moe/moe.h"
 #include "models/common/elastic_vmm.h"
 #include "models/common/graph.h"
+#include "models/common/kv_resident.h"
 #include "models/common/model.h"
 #include "models/common/pruned_head.h"
 #include "models/common/sampler.h"
@@ -388,6 +389,7 @@ struct State {
 
     cuda::Arena kv_fixed_arena;
     cuda::VmmReservoir kv_reservoir;
+    model::KvResident kv_resident;
     SpillMoe::PrefillGuard* active_spill_prefill = nullptr;
     int pending_spill_settle_rows = 0;
     cuda::DmaBatch park_dma;
@@ -681,6 +683,13 @@ class Qwen4Runtime final : public ModelRuntime {
     void copy_slot(SlotRef dst, SlotRef src) override;
     void copy_kv_pages(std::span<const int32_t> dst_pages,
                        std::span<const int32_t> src_pages) override;
+    void invalidate_kv_pages(std::span<const int32_t> page_ids) override;
+    std::size_t host_kv_pages_bytes(std::span<const int32_t> page_ids) const override;
+    void pack_host_kv_pages(std::span<const int32_t> page_ids, std::size_t offset_bytes,
+                            std::size_t len_bytes, std::byte* dst) const override;
+    void unpack_host_kv_pages(std::span<const int32_t> page_ids, std::size_t offset_bytes,
+                              std::size_t len_bytes, const std::byte* src) override;
+    KvResidentRuntimeStats kv_resident_stats() const noexcept override;
     SlotSampleResult sample_slot_logits(int32_t slot_id, const SlotSampling& sampling,
                                         const uint32_t* bitmask_host = nullptr,
                                         int bitmask_stride_words = 0) override;

@@ -135,6 +135,16 @@ struct PrefillResult {
     bool cancelled = false;
 };
 
+struct KvResidentRuntimeStats {
+    bool is_active = false;
+    int resident_pages = 0;
+    uint64_t hits = 0;
+    uint64_t misses = 0;
+    double hit_pct = 0.0;
+};
+static_assert(std::is_trivially_copyable_v<KvResidentRuntimeStats>);
+static_assert(!std::is_polymorphic_v<KvResidentRuntimeStats>);
+
 struct KvMemoryStats {
     std::size_t committed_bytes = 0;
     std::size_t reserved_bytes = 0;
@@ -267,6 +277,17 @@ class ModelRuntime {
     virtual void copy_slot(SlotRef dst, SlotRef src) = 0;
     virtual void copy_kv_pages(std::span<const int32_t> /*dst_pages*/,
                                std::span<const int32_t> /*src_pages*/) {}
+    virtual void invalidate_kv_pages(std::span<const int32_t> /*page_ids*/) {}
+    virtual std::size_t host_kv_pages_bytes(std::span<const int32_t> /*page_ids*/) const {
+        return 0;
+    }
+    virtual void pack_host_kv_pages(std::span<const int32_t> /*page_ids*/,
+                                    std::size_t /*offset_bytes*/, std::size_t /*len_bytes*/,
+                                    std::byte* /*dst*/) const {}
+    virtual void unpack_host_kv_pages(std::span<const int32_t> /*page_ids*/,
+                                      std::size_t /*offset_bytes*/, std::size_t /*len_bytes*/,
+                                      const std::byte* /*src*/) {}
+    virtual KvResidentRuntimeStats kv_resident_stats() const noexcept { return {}; }
     virtual SlotSampleResult sample_slot_logits(int32_t slot_id, const SlotSampling& sampling,
                                                 const uint32_t* bitmask_host = nullptr,
                                                 int bitmask_stride_words = 0) = 0;

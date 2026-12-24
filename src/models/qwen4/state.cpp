@@ -823,6 +823,10 @@ void Qwen4Runtime::copy_kv_pages(std::span<const int32_t> dst_pages,
     const KvLayerBytes pb =
         single_layer_kv_bytes(state_->kv_fmt, kernels::attn::k_kv_page_tokens, model_);
     Stream s = stream_.get();
+    const bool kv_res = state_->kv_resident.is_active();
+    if (kv_res) {
+        state_->kv_resident.copy_pages(dst_pages, src_pages, s);
+    }
     for (std::size_t i = 0; i < dst_pages.size(); ++i) {
         const int32_t dst_pid = dst_pages[i];
         const int32_t src_pid = src_pages[i];
@@ -833,21 +837,25 @@ void Qwen4Runtime::copy_kv_pages(std::span<const int32_t> dst_pages,
         const auto du = static_cast<std::size_t>(dst_pid);
         const auto su = static_cast<std::size_t>(src_pid);
         for (int f = 0; f < state_->num_full; ++f) {
-            if (pb.k > 0) {
-                CUDA_CHECK(cudaMemcpyAsync(static_cast<std::byte*>(state_->kv_k[f]) + du * pb.k,
-                                           static_cast<const std::byte*>(state_->kv_k[f]) + su * pb.k,
-                                           pb.k, cudaMemcpyDeviceToDevice, s));
-            }
-            if (pb.v > 0) {
-                CUDA_CHECK(cudaMemcpyAsync(static_cast<std::byte*>(state_->kv_v[f]) + du * pb.v,
-                                           static_cast<const std::byte*>(state_->kv_v[f]) + su * pb.v,
-                                           pb.v, cudaMemcpyDeviceToDevice, s));
-            }
-            if (pb.aux > 0 && state_->kv_aux[f] != nullptr) {
-                CUDA_CHECK(
-                    cudaMemcpyAsync(static_cast<std::byte*>(state_->kv_aux[f]) + du * pb.aux,
-                                    static_cast<const std::byte*>(state_->kv_aux[f]) + su * pb.aux,
-                                    pb.aux, cudaMemcpyDeviceToDevice, s));
+            if (!kv_res) {
+                if (pb.k > 0) {
+                    CUDA_CHECK(cudaMemcpyAsync(
+                        static_cast<std::byte*>(state_->kv_k[f]) + du * pb.k,
+                        static_cast<const std::byte*>(state_->kv_k[f]) + su * pb.k, pb.k,
+                        cudaMemcpyDeviceToDevice, s));
+                }
+                if (pb.v > 0) {
+                    CUDA_CHECK(cudaMemcpyAsync(
+                        static_cast<std::byte*>(state_->kv_v[f]) + du * pb.v,
+                        static_cast<const std::byte*>(state_->kv_v[f]) + su * pb.v, pb.v,
+                        cudaMemcpyDeviceToDevice, s));
+                }
+                if (pb.aux > 0 && state_->kv_aux[f] != nullptr) {
+                    CUDA_CHECK(cudaMemcpyAsync(
+                        static_cast<std::byte*>(state_->kv_aux[f]) + du * pb.aux,
+                        static_cast<const std::byte*>(state_->kv_aux[f]) + su * pb.aux, pb.aux,
+                        cudaMemcpyDeviceToDevice, s));
+                }
             }
             if (pb.pool > 0 && state_->qsa_k_pool[f] != nullptr) {
                 CUDA_CHECK(cudaMemcpyAsync(state_->qsa_k_pool[f] + du * pb.pool,
@@ -856,6 +864,46 @@ void Qwen4Runtime::copy_kv_pages(std::span<const int32_t> dst_pages,
             }
         }
     }
+}
+
+void Qwen4Runtime::invalidate_kv_pages(std::span<const int32_t> page_ids) {
+    if (state_ && state_->kv_resident.is_active()) {
+        state_->kv_resident.invalidate_pages(page_ids, stream_.get());
+    }
+}
+
+std::size_t Qwen4Runtime::host_kv_pages_bytes(std::span<const int32_t> page_ids) const {
+    return (state_ && state_->kv_resident.is_active())
+               ? state_->kv_resident.host_pages_bytes(page_ids)
+               : 0;
+}
+
+void Qwen4Runtime::pack_host_kv_pages(std::span<const int32_t> page_ids, std::size_t offset_bytes,
+                                      std::size_t len_bytes, std::byte* dst) const {
+    if (state_ && state_->kv_resident.is_active()) {
+        state_->kv_resident.pack_host_pages(page_ids, offset_bytes, len_bytes, dst);
+    }
+}
+
+void Qwen4Runtime::unpack_host_kv_pages(std::span<const int32_t> page_ids,
+                                        std::size_t offset_bytes, std::size_t len_bytes,
+                                        const std::byte* src) {
+    if (state_ && state_->kv_resident.is_active()) {
+        state_->kv_resident.unpack_host_pages(page_ids, offset_bytes, len_bytes, src,
+                                              stream_.get());
+    }
+}
+
+KvResidentRuntimeStats Qwen4Runtime::kv_resident_stats() const noexcept {
+    if (!state_ || !state_->kv_resident.is_active()) return {};
+    const model::KvResidentStats st = state_->kv_resident.cached_stats();
+    return KvResidentRuntimeStats{
+        .is_active = st.is_active,
+        .resident_pages = st.resident_pages,
+        .hits = st.hits,
+        .misses = st.misses,
+        .hit_pct = st.hit_pct,
+    };
 }
 
 void Qwen4Runtime::recover() {
@@ -909,6 +957,10 @@ void Qwen4Runtime::prepare_page_transfer(Stream stream, std::optional<SlotRef> s
     if (state_slot.has_value()) {
         flush_pending_gdn_if_needed(stream);
     }
+    if (state_ && state_->kv_resident.is_active()) {
+        state_->kv_resident.drain_d2h_host();
+        cuda::sync_download(stream);
+    }
 }
 
 bool Qwen4Runtime::describe_page_segments(std::span<const int32_t> page_ids,
@@ -919,18 +971,21 @@ bool Qwen4Runtime::describe_page_segments(std::span<const int32_t> page_ids,
         single_layer_kv_bytes(st.kv_fmt, kernels::attn::k_kv_page_tokens, model_);
     plan.clear();
     plan.segments.reserve(static_cast<std::size_t>(st.num_full) * 4u + 64u);
+    const bool kv_res = st.kv_resident.is_active();
     for (int f = 0; f < st.num_full; ++f) {
-        if (pb.k > 0) {
-            cuda::append_coalesced_plane_segments(plan, st.kv_k[f], pb.k, page_ids,
-                                                  st.mapped_kv_pages);
-        }
-        if (pb.v > 0) {
-            cuda::append_coalesced_plane_segments(plan, st.kv_v[f], pb.v, page_ids,
-                                                  st.mapped_kv_pages);
-        }
-        if (pb.aux > 0 && st.kv_aux[f] != nullptr) {
-            cuda::append_coalesced_plane_segments(plan, st.kv_aux[f], pb.aux, page_ids,
-                                                  st.mapped_kv_pages);
+        if (!kv_res) {
+            if (pb.k > 0) {
+                cuda::append_coalesced_plane_segments(plan, st.kv_k[f], pb.k, page_ids,
+                                                      st.mapped_kv_pages);
+            }
+            if (pb.v > 0) {
+                cuda::append_coalesced_plane_segments(plan, st.kv_v[f], pb.v, page_ids,
+                                                      st.mapped_kv_pages);
+            }
+            if (pb.aux > 0 && st.kv_aux[f] != nullptr) {
+                cuda::append_coalesced_plane_segments(plan, st.kv_aux[f], pb.aux, page_ids,
+                                                      st.mapped_kv_pages);
+            }
         }
         if (pb.pool > 0) {
             cuda::append_coalesced_plane_segments(plan, st.qsa_k_pool[f], pb.pool, page_ids,

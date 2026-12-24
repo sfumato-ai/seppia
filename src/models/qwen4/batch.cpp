@@ -720,6 +720,7 @@ BatchResult Qwen4Runtime::step_batch(const BatchRequest& req) {
         state_->host_slot_pos[static_cast<std::size_t>(slot_input.slot_id)] =
             slot_input.seq_tokens + accepted_tokens;
     }
+    if (state_->kv_resident.is_active()) state_->kv_resident.poll_stats(stream_.get());
     return result;
 }
 

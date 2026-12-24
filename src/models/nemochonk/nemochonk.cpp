@@ -155,6 +155,7 @@ NemochonkRuntime::~NemochonkRuntime() noexcept {
         }
         cuda::drain_teardown(stream_.get());
     }
+    if (state_ != nullptr) state_->kv_resident.release();
 }
 
 std::size_t NemochonkRuntime::kv_bytes_for(int ctx_tokens) const noexcept {

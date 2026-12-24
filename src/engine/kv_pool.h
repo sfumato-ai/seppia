@@ -248,6 +248,7 @@ class KvPool {
     int shrink_mapped(int desired_mapped_pages);
 
     KvPoolStats stats() const;
+    std::vector<int32_t> take_freed_pages();
     const KvPoolConfig& config() const noexcept { return cfg_; }
     void verify_invariants() const;
 
@@ -419,6 +420,7 @@ class KvPool {
 
     std::vector<PageSlot> pages_;
     std::priority_queue<int32_t, std::vector<int32_t>, std::greater<int32_t>> free_pages_;
+    std::vector<int32_t> freed_pages_;
     std::vector<ActiveSlot> slots_;
     std::vector<RadixNode> nodes_;
     std::vector<int32_t> free_nodes_;

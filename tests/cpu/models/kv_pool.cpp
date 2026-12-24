@@ -1529,6 +1529,32 @@ void test_admit_slot_rejects_stale_match_aba_and_allows_radix_split() {
     }
 }
 
+
+void test_take_freed_pages_tracks_release_trim_and_evict() {
+    KvPoolConfig cfg{};
+    cfg.max_slots = 4;
+    cfg.reserved_max_pages = 16;
+    cfg.mapped_pages = 16;
+    cfg.page_tokens = 16;
+    KvPool pool(cfg);
+    SEPPIA_TEST_CHECK(pool.take_freed_pages().empty());
+
+    std::vector<int32_t> tokens(48);
+    for (int i = 0; i < 48; ++i) tokens[static_cast<std::size_t>(i)] = 100 + i;
+    const KvMatchResult m = pool.match_prefix(tokens);
+    const int32_t slot = pool.admit_slot(0, m, 3, 0);
+    SEPPIA_TEST_CHECK(slot >= 0);
+    pool.trim_tail_pages(slot, 1);
+    const std::vector<int32_t> after_trim = pool.take_freed_pages();
+    SEPPIA_TEST_EQ(after_trim.size(), std::size_t{2});
+    SEPPIA_TEST_CHECK(pool.take_freed_pages().empty());
+
+    pool.release_slot(slot);
+    const std::vector<int32_t> after_release = pool.take_freed_pages();
+    SEPPIA_TEST_EQ(after_release.size(), std::size_t{1});
+    SEPPIA_TEST_CHECK(pool.take_freed_pages().empty());
+}
+
 }  // namespace
 
 int main() {
@@ -1550,5 +1576,6 @@ int main() {
         test_checkpoint_ancestry_ladder_and_evict_queue_skip();
         test_wave_r2_tier_node_leak_bound_and_atomic_cow();
         test_admit_slot_rejects_stale_match_aba_and_allows_radix_split();
+        test_take_freed_pages_tracks_release_trim_and_evict();
     });
 }

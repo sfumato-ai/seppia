@@ -287,6 +287,7 @@ class Loop {
     bool park_cached_branches_above(int page_limit, uint64_t protected_id = 0);
     bool try_admit_idle_slot0(const std::shared_ptr<Request>& req,
                               std::vector<int32_t>& full_tokens);
+    void flush_invalidated_kv_pages();
     int sync_shrink_kv_pages(int desired_pages, bool park_before_evict = false,
                              uint64_t protected_id = 0, bool force_evict_unparked = false);
     void reclaim_kv_for_vision_scratch(std::span<const PromptImage> chunk_imgs);

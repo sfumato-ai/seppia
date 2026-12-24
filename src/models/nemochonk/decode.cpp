@@ -447,6 +447,9 @@ void NemochonkRuntime::run_dsa_block(nn::Ctx& c, const LayerWeights& lw,
                 .win_slot_stride_bytes = state_->win_slot_stride,
                 .shape = gshape,
             };
+            if (state_->kv_resident.is_active()) {
+                state_->kv_resident.fill_pack_fields(static_cast<int>(fi), pk);
+            }
             kernels::attn::gqa_pack_kv_slots(pk, c.stream);
 
             kernels::attn::QsaIndexAppendSlots ap{};
@@ -468,28 +471,39 @@ void NemochonkRuntime::run_dsa_block(nn::Ctx& c, const LayerWeights& lw,
             ap.head_dim = model_.indexer_head_dim;
             ap.compress_ratio = model_.indexer_compress_ratio;
             kernels::attn::qsa_index_append_slots(ap, c.stream);
-        } else if (block_table != nullptr && is_prefill) {
-            kernels::attn::GqaPackKvPaged pk{
-                .format = state_->kv_fmt,
-                .k = k,
-                .v = v,
-                .tokens = rows,
-                .pos0 = pos0,
-                .block_table = block_table,
-                .max_pages = max_pages,
-                .k_cache = state_->kv_k[fi],
-                .v_cache = state_->kv_v[fi],
-                .aux_cache = state_->kv_aux[fi],
-                .k_page_stride_bytes = state_->kv_k_page_stride,
-                .v_page_stride_bytes = state_->kv_v_page_stride,
-                .aux_page_stride_bytes = state_->kv_aux_page_stride,
-                .k_sink = k_sink_slot,
-                .v_sink = v_sink_slot,
-                .k_win = k_win_slot,
-                .v_win = v_win_slot,
-                .shape = gshape,
-            };
-            kernels::attn::gqa_pack_kv_paged(pk, c.stream);
+        } else if (block_table != nullptr &&
+                   (is_prefill || (state_->kv_resident.is_active() && pos_dev == nullptr))) {
+            if (state_->kv_resident.is_active() && rows > kernels::attn::k_kv_page_tokens) {
+                state_->kv_resident.prefill_pack_and_d2h(
+                    static_cast<int>(fi), state_->kv_fmt, gshape, k, v, rows, pos0, block_table,
+                    state_->host_slot_pages[static_cast<std::size_t>(slot_id)], state_->kv_k[fi],
+                    state_->kv_v[fi], state_->kv_aux[fi], c.stream);
+            } else {
+                kernels::attn::GqaPackKvPaged pk{
+                    .format = state_->kv_fmt,
+                    .k = k,
+                    .v = v,
+                    .tokens = rows,
+                    .pos0 = pos0,
+                    .block_table = block_table,
+                    .max_pages = max_pages,
+                    .k_cache = state_->kv_k[fi],
+                    .v_cache = state_->kv_v[fi],
+                    .aux_cache = state_->kv_aux[fi],
+                    .k_page_stride_bytes = state_->kv_k_page_stride,
+                    .v_page_stride_bytes = state_->kv_v_page_stride,
+                    .aux_page_stride_bytes = state_->kv_aux_page_stride,
+                    .k_sink = k_sink_slot,
+                    .v_sink = v_sink_slot,
+                    .k_win = k_win_slot,
+                    .v_win = v_win_slot,
+                    .shape = gshape,
+                };
+                if (state_->kv_resident.is_active()) {
+                    state_->kv_resident.fill_pack_fields(static_cast<int>(fi), pk);
+                }
+                kernels::attn::gqa_pack_kv_paged(pk, c.stream);
+            }
 
             kernels::attn::QsaIndexAppendPaged ap{
                 .k_raw = k_idx_raw,
@@ -701,12 +715,79 @@ void NemochonkRuntime::run_dsa_block(nn::Ctx& c, const LayerWeights& lw,
                 .v_page_stride_bytes = state_->kv_v_page_stride,
                 .aux_page_stride_bytes = state_->kv_aux_page_stride,
             };
-            kernels::attn::gqa_prefill(pf, c.stream);
+            if (state_->kv_resident.is_active() && block_table != nullptr) {
+                const int pt = kernels::attn::k_kv_page_tokens;
+                const int cr = std::max(1, model_.indexer_compress_ratio);
+                const int dense_limit = top_blocks > 0 ? (top_blocks * cr) : 0;
+                const int dense_prefix =
+                    (selected_blocks_ptr != nullptr && top_blocks > 0)
+                        ? std::clamp(dense_limit - pos0, 0, rows)
+                        : rows;
+                const int q_dim = model_.q_heads * model_.head_dim;
+                if (dense_prefix > 0) {
+                    const int dense_kv_len = pos0 + dense_prefix;
+                    const int dense_pages = math::ceil_div(dense_kv_len, pt);
+                    const model::KvResidentStageView sv = state_->kv_resident.stage_prefill_dense(
+                        static_cast<int>(fi), block_table, dense_pages, state_->kv_k[fi],
+                        state_->kv_v[fi], state_->kv_aux[fi], c.stream);
+                    kernels::attn::GqaPrefill dpf = pf;
+                    dpf.k_cache = sv.k;
+                    dpf.v_cache = sv.v;
+                    dpf.aux_cache = sv.aux;
+                    dpf.tokens = dense_prefix;
+                    dpf.kv_len = dense_kv_len;
+                    dpf.selected_blocks = nullptr;
+                    dpf.top_blocks = 0;
+                    dpf.block_table = nullptr;
+                    dpf.max_pages = 0;
+                    dpf.k_page_stride_bytes = 0;
+                    dpf.v_page_stride_bytes = 0;
+                    dpf.aux_page_stride_bytes = 0;
+                    kernels::attn::gqa_prefill(dpf, c.stream);
+                }
+                if (dense_prefix < rows) {
+                    const int bpp = std::max(1, pt / cr);
+                    const int ppr = math::ceil_div(top_blocks, bpp) + 2;
+                    const int max_sub = std::max(
+                        1, std::min(state_->kv_resident.max_step_rows(),
+                                    std::max(1, state_->kv_resident.resident_pages() / ppr)));
+                    for (int off = dense_prefix; off < rows; off += max_sub) {
+                        const int step = std::min(max_sub, rows - off);
+                        const int32_t* const sub_sel =
+                            selected_blocks_ptr + static_cast<std::size_t>(off) *
+                                                      static_cast<std::size_t>(top_blocks);
+                        state_->kv_resident.resolve_and_copy_solo(
+                            static_cast<int>(fi), pos0 + off, step, block_table, max_pages, sub_sel,
+                            top_blocks, false, state_->kv_k[fi], state_->kv_v[fi],
+                            state_->kv_aux[fi], c.stream);
+                        kernels::attn::GqaPrefill spf = pf;
+                        spf.q = static_cast<const __nv_bfloat16*>(q) +
+                                static_cast<std::size_t>(off) * static_cast<std::size_t>(q_dim);
+                        spf.tokens = step;
+                        spf.pos0 = pos0 + off;
+                        spf.kv_len = pos0 + off + step;
+                        spf.selected_blocks = sub_sel;
+                        spf.out = attn_out.data +
+                                  static_cast<std::size_t>(off) * static_cast<std::size_t>(q_dim);
+                        spf.res_table = state_->kv_resident.res_table(static_cast<int>(fi));
+                        spf.res_table_pages = state_->kv_resident.max_pages();
+                        kernels::attn::gqa_prefill(spf, c.stream);
+                    }
+                }
+            } else {
+                kernels::attn::gqa_prefill(pf, c.stream);
+            }
         }
     } else if (slots_dev != nullptr) {
         const std::size_t ws_b = kernels::attn::gqa_decode_paged_scratch_bytes(rows, gshape);
         auto dec_ws = c.alloc_ws(ws_b);
         if (!c.is_measuring()) {
+            if (state_->kv_resident.is_active()) {
+                state_->kv_resident.resolve_and_copy(
+                    static_cast<int>(fi), slots_dev, bucket_slots, state_->dev_block_tables,
+                    state_->max_pages_per_slot, selected_blocks_ptr, top_blocks, false,
+                    state_->kv_k[fi], state_->kv_v[fi], state_->kv_aux[fi], c.stream);
+            }
             kernels::attn::GqaDecodePaged dec{
                 .q = q,
                 .format = state_->kv_fmt,
@@ -737,6 +818,11 @@ void NemochonkRuntime::run_dsa_block(nn::Ctx& c, const LayerWeights& lw,
                 .out = attn_out.data,
                 .shape = gshape,
                 .sms = facts().sms,
+                .res_table = state_->kv_resident.is_active()
+                                 ? state_->kv_resident.res_table(static_cast<int>(fi))
+                                 : nullptr,
+                .res_table_pages =
+                    state_->kv_resident.is_active() ? state_->kv_resident.max_pages() : 0,
             };
             (void)kernels::attn::gqa_decode_paged(dec, c.stream);
         }
@@ -771,7 +857,18 @@ void NemochonkRuntime::run_dsa_block(nn::Ctx& c, const LayerWeights& lw,
                 .max_pages = max_pages,
                 .shape = gshape,
                 .sms = facts().sms,
+                .res_table = state_->kv_resident.is_active()
+                                 ? state_->kv_resident.res_table(static_cast<int>(fi))
+                                 : nullptr,
+                .res_table_pages =
+                    state_->kv_resident.is_active() ? state_->kv_resident.max_pages() : 0,
             };
+            if (state_->kv_resident.is_active() && block_table != nullptr && pos_dev == nullptr) {
+                state_->kv_resident.resolve_and_copy_solo(
+                    static_cast<int>(fi), pos0, rows, block_table, max_pages, selected_blocks_ptr,
+                    top_blocks, false, state_->kv_k[fi], state_->kv_v[fi], state_->kv_aux[fi],
+                    c.stream);
+            }
             (void)kernels::attn::gqa_decode(dec, c.stream);
         }
     }
@@ -1564,7 +1661,9 @@ void NemochonkRuntime::run_or_replay_step(const StepGraphKey& key,
         finish_spill();
         return;
     }
-    const auto res = model::capture_or_replay(step_graphs_, key, s, [&] {
+    StepGraphKey effective_key = key;
+    if (state_->kv_resident.is_active()) effective_key.flags |= k_step_kv_resident;
+    const auto res = model::capture_or_replay(step_graphs_, effective_key, s, [&] {
         nn::Ctx c = nn::Ctx::over(state_->decode_scratch.data(),
                                   state_->decode_scratch.capacity_bytes(), s);
         emit(c);

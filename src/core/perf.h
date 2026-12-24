@@ -231,6 +231,9 @@ struct Summary {
     uint64_t spill_cpu_misses = 0;
     uint64_t spill_promotions = 0;
     int spill_crossover_tokens = 0;
+    bool has_kv_resident = false;
+    int kv_resident_pages = 0;
+    double kv_resident_hit_pct = 0.0;
 };
 
 struct State {

@@ -97,6 +97,7 @@ PERF_SHADOW_FIELDS = (
     "cpu_misses",
     "promotions",
     "m_cross",
+    "kv_res",
 )
 NOTE_SHADOW_RE = re.compile(
     r'\bnote\s*\(\s*"(' + "|".join(re.escape(f) for f in PERF_SHADOW_FIELDS) + r')"'

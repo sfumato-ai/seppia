@@ -330,6 +330,16 @@ gpu::ModelFootprint probe_nemochonk_footprint(const FootprintProbeInput& in) {
 
     const std::size_t dsa_layers =
         static_cast<std::size_t>(arch.schedule.num_dsa) + (has_mtp ? std::size_t{1} : std::size_t{0});
+    if (arch.schedule.num_dsa > 0) {
+        const int ratio = cfg.indexer_compress_ratio > 0 ? cfg.indexer_compress_ratio : k_idx_compress;
+        const int budget = cfg.indexer_budget > 0 ? cfg.indexer_budget : k_idx_topk;
+        fp.kv_resident = gpu::KvResidentCapability{
+            .supported = true,
+            .sparse_block_tokens = ratio,
+            .max_selected_blocks_per_row = std::max(1, budget / std::max(1, ratio)),
+            .min_resident_pages = 1024,
+        };
+    }
     ModelConfig kv_cfg = cfg;
     kv_cfg.full_visits = static_cast<int>(dsa_layers);
 

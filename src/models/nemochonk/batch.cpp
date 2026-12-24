@@ -319,6 +319,7 @@ BatchResult NemochonkRuntime::step_batch(const BatchRequest& req) {
             if (si.slot_id == 0) state_->cur_pos = si.seq_tokens + acc;
         }
     }
+    if (state_->kv_resident.is_active()) state_->kv_resident.poll_stats(stream);
     return res;
 }
 
