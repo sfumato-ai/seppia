@@ -38,6 +38,11 @@ std::size_t host_table_ram_headroom_bytes(const os::HostMemInfo& mem) noexcept;
 HostTableIoMode select_host_table_io_mode(std::size_t table_bytes) noexcept;
 std::size_t select_host_table_cache_bytes(std::size_t table_bytes,
                                           std::optional<std::size_t> requested,
+                                          const os::HostMemInfo& mem,
+                                          const char* clamp_note_key = "host_table_cache_clamped",
+                                          const char* label = "host_table");
+std::size_t select_host_table_cache_bytes(std::size_t table_bytes,
+                                          std::optional<std::size_t> requested,
                                           const char* clamp_note_key = "host_table_cache_clamped",
                                           const char* label = "host_table");
 

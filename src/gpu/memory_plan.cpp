@@ -263,20 +263,6 @@ std::string format_kv_fit_hint(const std::array<int, kv::k_format_count>& max_ct
     return {};
 }
 
-std::size_t direct_ple_cache_bytes(std::size_t aux_mmap_bytes,
-                                   std::optional<std::size_t> requested_bytes,
-                                   const HostMemInfo& mem) noexcept {
-    if (aux_mmap_bytes == 0 || (requested_bytes && *requested_bytes == 0)) return 0;
-    const std::size_t available_bytes = mem.effective_available_bytes();
-    const std::size_t spare_bytes =
-        mem.total_bytes > 0 ? vram::sat_sub(available_bytes, mem.total_bytes / 8) : available_bytes;
-    if (requested_bytes) {
-        const std::size_t capped_bytes = std::min(*requested_bytes, aux_mmap_bytes);
-        return mem.total_bytes > 0 ? std::min(capped_bytes, spare_bytes) : capped_bytes;
-    }
-    return mem.total_bytes > 0 ? std::min(spare_bytes / 4, aux_mmap_bytes / 4) : 0;
-}
-
 Snapshot observe_snapshot(std::span<const DeviceSnapshot> devices, const HostSnapshot& host,
                           const PlanRequest& request) {
     Snapshot observed;
@@ -962,8 +948,9 @@ struct PlannerState {
             policy.ple_io == PleIoPreference::ram
                 ? footprint.aux_mmap_bytes
                 : (policy.ple_io == PleIoPreference::direct
-                       ? direct_ple_cache_bytes(footprint.aux_mmap_bytes, request.ple_cache_bytes,
-                                                host.mem)
+                       ? vram::resolve_host_table_cache_bytes(footprint.aux_mmap_bytes,
+                                                              request.ple_cache_bytes, host.mem)
+                             .bytes
                        : 0);
         plan.lm_head_q6 = request.lm_head_q6 && footprint.lm_head_q6_bytes > 0;
         plan.resolved_spill_mode = placement.mode;

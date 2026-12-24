@@ -5,6 +5,7 @@
 #include "core/math.h"
 #include "core/os.h"
 #include "core/perf.h"
+#include "seppia/vram.h"
 
 #include <algorithm>
 #include <array>
@@ -19,8 +20,6 @@ namespace seppia::models {
 namespace {
 
 constexpr std::size_t k_direct_fallback_align_bytes = 4096;
-constexpr std::size_t k_auto_cache_max_bytes = std::size_t{2} << 30;
-constexpr std::size_t k_auto_cache_min_bytes = std::size_t{64} << 20;
 constexpr std::size_t k_min_cache_slots = 1024;
 constexpr std::size_t k_cache_ways = 8;
 constexpr std::size_t k_cache_shards = 64;
@@ -144,8 +143,7 @@ inline void touch_row(const std::byte* src, std::size_t rb) noexcept {
 }  // namespace
 
 std::size_t host_table_ram_headroom_bytes(const os::HostMemInfo& mem) noexcept {
-    if (mem.total_bytes == 0) return 0;
-    return std::clamp(mem.total_bytes / 8, std::size_t{1} << 30, std::size_t{4} << 30);
+    return vram::host_table_ram_headroom_bytes(mem);
 }
 
 HostTableIoMode select_host_table_io_mode(std::size_t table_bytes) noexcept {
@@ -159,36 +157,29 @@ HostTableIoMode select_host_table_io_mode(std::size_t table_bytes) noexcept {
 
 std::size_t select_host_table_cache_bytes(std::size_t table_bytes,
                                           std::optional<std::size_t> requested,
+                                          const os::HostMemInfo& mem,
                                           const char* clamp_note_key, const char* label) {
-    if (table_bytes == 0) return 0;
-    if (requested.has_value() && *requested == 0) return 0;
-    const os::HostMemInfo mem = os::host_mem_info();
-    const std::size_t reserve_bytes = host_table_ram_headroom_bytes(mem);
-    const std::size_t avail_bytes = mem.effective_available_bytes();
-    const std::size_t spare_bytes = avail_bytes > reserve_bytes ? avail_bytes - reserve_bytes : 0;
-
-    if (requested.has_value()) {
-        std::size_t budget_bytes = std::min(*requested, table_bytes);
-        if (mem.total_bytes > 0 && budget_bytes > spare_bytes) {
-            const std::size_t before_bytes = budget_bytes;
-            budget_bytes = spare_bytes;
-            const std::string reason =
-                std::string(label) + ": host cache clamped to available RAM headroom";
-            perf::state().note(clamp_note_key, reason.c_str());
-            char msg[192];
-            std::snprintf(msg, sizeof(msg),
-                          "%s: host cache clamped from %.0f MiB to %.0f MiB (host RAM headroom)",
-                          label, static_cast<double>(before_bytes) / k_mib_bytes,
-                          static_cast<double>(budget_bytes) / k_mib_bytes);
-            log::info(msg);
-        }
-        return budget_bytes;
+    const vram::HostTableCacheChoice choice =
+        vram::resolve_host_table_cache_bytes(table_bytes, requested, mem);
+    if (choice.clamped) {
+        const std::string reason =
+            std::string(label) + ": host cache clamped to available RAM headroom";
+        perf::state().note(clamp_note_key, reason.c_str());
+        char msg[192];
+        std::snprintf(msg, sizeof(msg),
+                      "%s: host cache clamped from %.0f MiB to %.0f MiB (host RAM headroom)",
+                      label, static_cast<double>(choice.unclamped_bytes) / k_mib_bytes,
+                      static_cast<double>(choice.bytes) / k_mib_bytes);
+        log::info(msg);
     }
+    return choice.bytes;
+}
 
-    if (mem.total_bytes == 0) return 0;
-    const std::size_t budget_bytes =
-        std::min({spare_bytes / 4, k_auto_cache_max_bytes, table_bytes / 4});
-    return budget_bytes >= k_auto_cache_min_bytes ? budget_bytes : 0;
+std::size_t select_host_table_cache_bytes(std::size_t table_bytes,
+                                          std::optional<std::size_t> requested,
+                                          const char* clamp_note_key, const char* label) {
+    return select_host_table_cache_bytes(table_bytes, requested, os::host_mem_info(),
+                                         clamp_note_key, label);
 }
 
 struct HostTable::RamCache {

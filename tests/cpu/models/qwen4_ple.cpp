@@ -1,7 +1,11 @@
 #include "core/checkpoint.h"
+#include "core/perf.h"
 #include "core/safetensors.h"
 #include "gguf_writer.h"
+#include "gpu/layout.h"
+#include "models/common/host_table.h"
 #include "models/qwen4/ple.h"
+#include "seppia/vram.h"
 #include "seppia/weights.h"
 #include "test_support.h"
 
@@ -379,6 +383,80 @@ void test_ple_io_modes_cache_clamp_and_prefetch_tsan() {
     SEPPIA_TEST_EQ(failures.load(), 0);
 }
 
+void test_host_table_cache_ssot_pure_mem_and_planner_parity() {
+    constexpr std::size_t k_mib = std::size_t{1} << 20;
+    constexpr std::size_t k_gib = std::size_t{1} << 30;
+
+    const HostMemInfo mem128{128 * k_gib, 100 * k_gib, 100 * k_gib, 0};
+    SEPPIA_TEST_EQ(vram::host_table_ram_headroom_bytes(mem128), 4 * k_gib);
+    SEPPIA_TEST_EQ(models::select_host_table_cache_bytes(32 * k_gib, std::nullopt, mem128),
+                   24 * k_gib);
+    SEPPIA_TEST_EQ(models::select_host_table_cache_bytes(10 * k_gib, std::nullopt, mem128),
+                   10 * k_gib);
+
+    const HostMemInfo mem_tight{16 * k_gib, 2 * k_gib + 200 * k_mib, 2 * k_gib + 200 * k_mib, 0};
+    SEPPIA_TEST_EQ(models::select_host_table_cache_bytes(10 * k_gib, std::nullopt, mem_tight),
+                   std::size_t{0});
+
+    perf::state().reset();
+    const std::size_t clamped = models::select_host_table_cache_bytes(
+        10 * k_gib, 8 * k_gib, mem_tight, "test_ple_cache_clamp", "ple");
+    SEPPIA_TEST_EQ(clamped, 200 * k_mib);
+    SEPPIA_TEST_EQ(test::perf_note_count("test_ple_cache_clamp"), std::size_t{1});
+
+    SEPPIA_TEST_EQ(models::select_host_table_cache_bytes(10 * k_gib, std::size_t{0}, mem128),
+                   std::size_t{0});
+    SEPPIA_TEST_EQ(models::select_host_table_cache_bytes(0, std::nullopt, mem128), std::size_t{0});
+    SEPPIA_TEST_EQ(models::select_host_table_cache_bytes(10 * k_gib, std::nullopt, HostMemInfo{}),
+                   std::size_t{0});
+
+    gpu::DeviceSnapshot dev{};
+    dev.device_id = 0;
+    dev.facts.cc_major = 8;
+    dev.facts.cc_minor = 9;
+    dev.facts.sms = 128;
+    dev.facts.vram_bytes = 24 * k_gib;
+    dev.facts.has_fp8 = true;
+    dev.total_vram_bytes = 24 * k_gib;
+    dev.cuda_free_bytes = 22 * k_gib;
+    dev.nvml_free_bytes = 22 * k_gib;
+    dev.has_nvml_free = true;
+    const std::array<gpu::DeviceSnapshot, 1> devs{dev};
+
+    gpu::ModelFootprint fp{};
+    fp.static_dense_bytes = 4 * k_gib;
+    fp.embed_bytes = 512 * k_mib;
+    fp.lm_head_bytes = 512 * k_mib;
+    fp.decode_scratch_bytes = 128 * k_mib;
+    fp.prefill = gpu::WorkingSet{256 * k_mib};
+    fp.aux_mmap_bytes = 32 * k_gib;
+    fp.default_kv_format = kv::Format::fp8;
+    for (std::size_t i = 0; i < kv::k_format_count; ++i) {
+        fp.kv_by_format[i] = {16, 64 * std::size_t{1024}, 4 * k_mib};
+    }
+
+    for (std::size_t total_gib : {16u, 64u, 128u, 512u}) {
+        gpu::HostSnapshot host{};
+        host.mem.total_bytes = total_gib * k_gib;
+        host.mem.available_bytes = (total_gib - 4) * k_gib;
+        host.mem.commit_available_bytes = (total_gib - 4) * k_gib;
+        host.pin_limit_bytes = (total_gib / 2) * k_gib;
+        host.pin_headroom_bytes = 1 * k_gib;
+        host.page_bytes = 4096;
+
+        gpu::PlanRequest req{};
+        req.ctx = gpu::CtxLimit{gpu::CtxMode::fixed, 4096};
+        req.kv_format = kv::Format::fp8;
+        req.ple_io = PleIoPreference::direct;
+        const gpu::MemoryPlan plan = gpu::plan_memory(devs, host, fp, req);
+        SEPPIA_TEST_CHECK(plan.is_feasible);
+        SEPPIA_TEST_EQ(plan.resolved_ple_io, PleIoPreference::direct);
+        SEPPIA_TEST_EQ(
+            plan.ple_host_ram_bytes,
+            vram::resolve_host_table_cache_bytes(fp.aux_mmap_bytes, std::nullopt, host.mem).bytes);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -388,5 +466,6 @@ int main() {
         test_ple_hash_tree_parents_eos_image_and_corrupt_guards();
         test_ple_from_bundle_and_load_reject_corrupt_metadata();
         test_ple_io_modes_cache_clamp_and_prefetch_tsan();
+        test_host_table_cache_ssot_pure_mem_and_planner_parity();
     });
 }

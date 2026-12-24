@@ -181,4 +181,36 @@ constexpr std::size_t auto_host_kv_budget_bytes(std::size_t total_ram_bytes,
     return page_bytes > 0 ? (capped / page_bytes) * page_bytes : capped;
 }
 
+constexpr std::size_t host_table_ram_headroom_bytes(const HostMemInfo& mem) noexcept {
+    if (mem.total_bytes == 0) return 0;
+    return std::clamp(mem.total_bytes / 8, std::size_t{1} << 30, std::size_t{4} << 30);
+}
+
+struct HostTableCacheChoice {
+    std::size_t bytes = 0;
+    std::size_t unclamped_bytes = 0;
+    bool clamped = false;
+};
+
+constexpr HostTableCacheChoice resolve_host_table_cache_bytes(
+    std::size_t table_bytes, std::optional<std::size_t> requested,
+    const HostMemInfo& mem) noexcept {
+    constexpr std::size_t k_min_bytes = std::size_t{64} << 20;
+    if (table_bytes == 0) return {};
+    const std::size_t reserve_bytes = host_table_ram_headroom_bytes(mem);
+    const std::size_t spare_bytes = sat_sub(mem.effective_available_bytes(), reserve_bytes);
+    if (requested.has_value()) {
+        if (*requested == 0) return {};
+        const std::size_t want_bytes = std::min(*requested, table_bytes);
+        if (mem.total_bytes > 0 && want_bytes > spare_bytes) {
+            return {spare_bytes, want_bytes, true};
+        }
+        return {want_bytes, want_bytes, false};
+    }
+    if (mem.total_bytes == 0) return {};
+    const std::size_t budget_bytes = std::min(spare_bytes / 4, table_bytes);
+    return budget_bytes >= k_min_bytes ? HostTableCacheChoice{budget_bytes, budget_bytes, false}
+                                       : HostTableCacheChoice{};
+}
+
 }  // namespace seppia::vram
