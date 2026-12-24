@@ -176,6 +176,7 @@ bool outranks(const Choice& left, const Choice& right) noexcept {
         return std::tuple{pref.ctx_tokens, ~pref.profile_order, pref.protected_work,
                           ~pref.working_set_order, ~pref.dispatch_order,
                           cap.is_fully_resident, cap.resident_experts, cap.min_cached_slots,
+                          !pref.uses_kv_resident,
                           cap.active_slots, cap.checkpoint_slots};
     };
     const auto left_rank = priority(left);

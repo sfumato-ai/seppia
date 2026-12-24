@@ -33,6 +33,8 @@ struct Facts {
     bool has_coop_launch = false;
     bool has_graph_conditionals = false;
     bool has_block_scaled_mma = false;
+    bool can_map_host_memory = false;
+    bool can_use_host_ptr_for_registered_mem = false;
     int max_cluster_size = 1;
 
     constexpr int cc() const noexcept { return cc_major * 10 + cc_minor; }
@@ -94,6 +96,7 @@ enum class L2PersistMode : uint8_t { off, active_state };
 enum class PdlMode : uint8_t { off, on };
 enum class VisionFormat : uint8_t { auto_pick, bf16, fp8, mxfp8, int8, nvfp4, int4 };
 enum class VisionMode : uint8_t { off, resident, dynamic };
+enum class KvResidentMode : uint8_t { off, auto_pick, fixed };
 
 struct Paths {
     AttnPath attn = AttnPath::atomic_reduce;

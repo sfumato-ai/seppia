@@ -106,6 +106,17 @@ Facts read(int device_index) {
                                  cudaGetErrorString(err) + ")");
     }
 
+    int can_map_host = 0;
+    if (cudaDeviceGetAttribute(&can_map_host, cudaDevAttrCanMapHostMemory, device_index) ==
+        cudaSuccess) {
+        f.can_map_host_memory = (can_map_host != 0);
+    }
+    int can_use_host_ptr = 0;
+    if (cudaDeviceGetAttribute(&can_use_host_ptr, cudaDevAttrCanUseHostPointerForRegisteredMem,
+                               device_index) == cudaSuccess) {
+        f.can_use_host_ptr_for_registered_mem = (can_use_host_ptr != 0);
+    }
+
     int coop = 0;
     CUDA_CHECK(cudaDeviceGetAttribute(&coop, cudaDevAttrCooperativeLaunch, device_index));
 

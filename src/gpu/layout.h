@@ -94,11 +94,13 @@ struct KvFormatFootprint {
         return result;
     }
 
-    constexpr std::optional<std::size_t> extent(int pages, std::size_t granularity) const noexcept {
+    static constexpr std::optional<std::size_t> planes_extent(
+        int pages, std::size_t granularity, std::size_t base_bytes,
+        std::initializer_list<Plane> planes) noexcept {
         if (pages < 0) return std::nullopt;
         const auto count = static_cast<std::size_t>(pages);
-        std::size_t total = fixed_bytes;
-        for (const Plane& plane : {keys, values, auxiliary, index}) {
+        std::size_t total = base_bytes;
+        for (const Plane& plane : planes) {
             if (plane.stride_bytes == 0) continue;
             if (plane.copies == 0 || count > vram::k_size_max / plane.stride_bytes) {
                 return std::nullopt;
@@ -111,6 +113,20 @@ struct KvFormatFootprint {
             total += (bytes + pad) * plane.copies;
         }
         return total;
+    }
+
+    constexpr std::optional<std::size_t> extent(int pages, std::size_t granularity) const noexcept {
+        return planes_extent(pages, granularity, fixed_bytes, {keys, values, auxiliary, index});
+    }
+
+    constexpr std::optional<std::size_t> kv_planes_extent(int pages,
+                                                          std::size_t granularity) const noexcept {
+        return planes_extent(pages, granularity, fixed_bytes, {keys, values, auxiliary});
+    }
+
+    constexpr std::optional<std::size_t> index_plane_extent(int pages,
+                                                            std::size_t granularity) const noexcept {
+        return planes_extent(pages, granularity, 0, {index});
     }
 
     constexpr std::size_t bytes_per_page() const noexcept {
@@ -182,6 +198,15 @@ struct DrafterLayout {
 
 enum class KvBacking : uint8_t { linear, vmm, vmm_when_growing };
 
+struct KvResidentCapability {
+    bool supported = false;
+    int sparse_block_tokens = 1;
+    int max_selected_blocks_per_row = 0;
+    int min_resident_pages = 1024;
+};
+static_assert(std::is_trivially_copyable_v<KvResidentCapability>);
+static_assert(!std::is_polymorphic_v<KvResidentCapability>);
+
 struct ModelFootprint {
     std::size_t static_dense_bytes = 0;
     std::size_t embed_bytes = 0;
@@ -223,6 +248,7 @@ struct ModelFootprint {
     std::size_t (*measure_hybrid_stage_bytes)(std::span<const LayerExpertFootprint>,
                                               std::span<const int>) = nullptr;
     KvBacking kv_backing = KvBacking::vmm;
+    KvResidentCapability kv_resident{};
 
     constexpr bool supports_kv_grow() const noexcept { return kv_backing != KvBacking::linear; }
     constexpr bool uses_vmm(bool grow) const noexcept {
@@ -245,6 +271,8 @@ struct PlanRequest {
     kv::Format kv_format = kv::Format::fp8;
     bool is_kv_format_explicit = false;
     bool kv_grow = true;
+    KvResidentMode kv_resident_mode = KvResidentMode::auto_pick;
+    int kv_resident_tokens = 0;
     std::optional<int> kv_pool_tokens;
     int kv_pool_floor_tokens = 0;
     tier::HostMode kv_host_mode = tier::HostMode::auto_size;
@@ -363,7 +391,11 @@ struct MemoryPlan {
     int kv_reserved_pages = 0;
     int kv_initial_mapped_pages = 0;
     int kv_floor_pages = 0;
+    int resident_pages = 0;
+    std::string kv_resident_disable_reason;
     std::size_t kv_elastic_reclaimable_bytes = 0;
+
+    constexpr bool uses_kv_resident() const noexcept { return resident_pages > 0; }
     KvFormatFootprint kv_layout{};
     int recommended_max_slots = 1;
     std::size_t host_kv_budget_bytes = 0;

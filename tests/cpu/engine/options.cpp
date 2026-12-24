@@ -3104,6 +3104,44 @@ void test_build_runtime_config_ple_io_propagation() {
     }
 }
 
+
+void test_kv_resident_cli_and_options() {
+    {
+        const Options o = parse_engine_args({"seppia", "--kv-resident", "auto"});
+        SEPPIA_TEST_CHECK(o.kv_resident_mode == gpu::KvResidentMode::auto_pick);
+        SEPPIA_TEST_EQ(o.kv_resident_tokens, 0);
+        validate_options(o);
+    }
+    {
+        const Options o = parse_engine_args({"seppia", "--kv-resident", "off"});
+        SEPPIA_TEST_CHECK(o.kv_resident_mode == gpu::KvResidentMode::off);
+        SEPPIA_TEST_EQ(o.kv_resident_tokens, 0);
+        validate_options(o);
+    }
+    {
+        const Options o = parse_engine_args({"seppia", "--kv-resident", "32768"});
+        SEPPIA_TEST_CHECK(o.kv_resident_mode == gpu::KvResidentMode::fixed);
+        SEPPIA_TEST_EQ(o.kv_resident_tokens, 32768);
+        validate_options(o);
+    }
+    for (const char* bad : {"0", "-1", "abc", ""}) {
+        gpu::KvResidentMode mode = gpu::KvResidentMode::auto_pick;
+        int tokens = 0;
+        SEPPIA_TEST_THROWS(parse_kv_resident("--kv-resident", bad, mode, tokens),
+                           std::invalid_argument);
+    }
+    SEPPIA_TEST_THROWS(
+        (void)parse_engine_args({"seppia", "--kv-resident", "32768", "--quant", "kv=seal4"}),
+        std::invalid_argument);
+    {
+        Options o = parse_engine_args({"seppia", "--kv-resident", "32768"});
+        const ResolvedOptions r = resolve_options(o, make_4090_facts());
+        const gpu::PlanRequest req = build_plan_request(r, false);
+        SEPPIA_TEST_CHECK(req.kv_resident_mode == gpu::KvResidentMode::fixed);
+        SEPPIA_TEST_EQ(req.kv_resident_tokens, 32768);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -3138,5 +3176,6 @@ int main() {
         test_drafter_candidate_boundaries();
         test_runtime_vram_floor();
         test_build_runtime_config_ple_io_propagation();
+        test_kv_resident_cli_and_options();
     });
 }

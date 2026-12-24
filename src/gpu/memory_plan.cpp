@@ -26,6 +26,8 @@ namespace seppia::gpu {
 namespace {
 
 constexpr int k_min_ctx_tokens = 16;
+constexpr int k_kv_resident_slab_pages = 512;
+constexpr std::size_t k_kv_resident_plane_align_bytes = 256;
 constexpr std::size_t k_max_park_bounce_bytes = std::size_t{16} << 20;
 constexpr std::size_t k_prepare_blas_workspace_bytes = std::size_t{32} << 20;
 constexpr std::size_t k_prepare_graph_per_layer_bytes = std::size_t{3} << 20;
@@ -335,10 +337,106 @@ void charge_host(std::vector<PhaseCost>& costs, Phase phase, std::size_t bytes, 
     if (is_pinned) charge_resource(costs, phase, k_pin, bytes);
 }
 
+void release_host(std::vector<PhaseCost>& costs, Phase phase, std::size_t bytes, bool is_pinned) {
+    charge_resource(costs, phase, k_ram, 0, bytes);
+    charge_resource(costs, phase, k_commit, 0, bytes);
+    if (is_pinned) charge_resource(costs, phase, k_pin, 0, bytes);
+}
+
 std::size_t kv_extent_bytes(const KvFormatFootprint& layout, int pages) {
     const auto bytes = layout.extent(pages, layout.granularity_bytes);
     if (!bytes) throw std::overflow_error("KV plane extent overflow");
     return *bytes;
+}
+
+std::size_t kv_planes_extent_bytes(const KvFormatFootprint& layout, int pages,
+                                   std::size_t granularity) {
+    const auto bytes = layout.kv_planes_extent(pages, granularity);
+    if (!bytes) throw std::overflow_error("KV resident plane extent overflow");
+    return *bytes;
+}
+
+std::size_t index_plane_extent_bytes(const KvFormatFootprint& layout, int pages,
+                                     std::size_t granularity) {
+    const auto bytes = layout.index_plane_extent(pages, granularity);
+    if (!bytes) throw std::overflow_error("KV index plane extent overflow");
+    return *bytes;
+}
+
+int kv_resident_min_pages(const KvFormatFootprint& layout, const KvResidentCapability& cap,
+                          int active_slots) {
+    const int page_tokens = std::max(1, layout.page_tokens);
+    const int block_tokens = std::max(1, cap.sparse_block_tokens);
+    const int blocks_per_page = std::max(1, page_tokens / block_tokens);
+    const int pages_per_row =
+        checked::narrow<int>(
+            checked::ceil_div(std::max(0, cap.max_selected_blocks_per_row), blocks_per_page)) +
+        2;
+    const int slots = std::max(1, active_slots);
+    const int row_bound = checked::narrow<int>(mul(slots, pages_per_row));
+    return std::max(std::max(1024, cap.min_resident_pages), row_bound);
+}
+
+std::size_t kv_resident_slab_pin_bytes(const KvFormatFootprint& layout,
+                                       std::size_t host_page_bytes) {
+    std::size_t slab_bytes = 0;
+    for (const auto& plane : {layout.keys, layout.values, layout.auxiliary}) {
+        if (plane.stride_bytes == 0 || plane.copies == 0) continue;
+        const std::size_t plane_slab = checked::round_up(
+            mul(k_kv_resident_slab_pages, plane.stride_bytes), k_kv_resident_plane_align_bytes);
+        slab_bytes = add(slab_bytes, mul(plane_slab, plane.copies));
+    }
+    return checked::round_up(slab_bytes, host_page_bytes);
+}
+
+std::size_t kv_resident_host_bytes(const KvFormatFootprint& layout, int reserved_pages,
+                                   std::size_t host_page_bytes) {
+    const int total_slabs = std::max(
+        1, checked::narrow<int>(checked::ceil_div(std::max(1, reserved_pages),
+                                                  k_kv_resident_slab_pages)));
+    return mul(total_slabs, kv_resident_slab_pin_bytes(layout, host_page_bytes));
+}
+
+std::size_t kv_resident_metadata_vram_bytes(const KvFormatFootprint& layout,
+                                            const KvResidentCapability& cap, int reserved_pages,
+                                            int resident_pages, int max_step_rows,
+                                            int prefill_chunk_tokens) {
+    const std::size_t layers = std::max(layout.keys.copies, layout.values.copies);
+    const int page_tokens = std::max(1, layout.page_tokens);
+    const int block_tokens = std::max(1, cap.sparse_block_tokens);
+    const int blocks_per_page = std::max(1, page_tokens / block_tokens);
+    const int pages_per_row =
+        checked::narrow<int>(
+            checked::ceil_div(std::max(0, cap.max_selected_blocks_per_row), blocks_per_page)) +
+        2;
+    const int max_misses = std::max(
+        1024, checked::narrow<int>(mul(std::max(1, max_step_rows), pages_per_row)));
+    const std::size_t used_words = checked::ceil_div(resident_pages, 32);
+    const std::size_t per_layer = sum_bytes({
+        checked::round_up(mul(reserved_pages, sizeof(int32_t)), k_kv_resident_plane_align_bytes),
+        checked::round_up(mul(resident_pages, sizeof(int32_t)), k_kv_resident_plane_align_bytes),
+        checked::round_up(mul(used_words, sizeof(uint32_t)), k_kv_resident_plane_align_bytes),
+        checked::round_up(mul(resident_pages, sizeof(uint32_t)), k_kv_resident_plane_align_bytes),
+        checked::round_up(mul(mul(2, max_misses), sizeof(int32_t)),
+                          k_kv_resident_plane_align_bytes),
+        k_kv_resident_plane_align_bytes,
+    });
+    const int total_slabs = std::max(
+        1, checked::narrow<int>(checked::ceil_div(std::max(1, reserved_pages),
+                                                  k_kv_resident_slab_pages)));
+    const std::size_t d_chunks_bytes =
+        checked::round_up(mul(total_slabs, sizeof(uint64_t)), k_kv_resident_plane_align_bytes);
+    const int stage_pages = std::max(
+        1, checked::narrow<int>(checked::ceil_div(std::max(1, prefill_chunk_tokens), page_tokens)));
+    std::size_t single_stage_bytes = 0;
+    for (const auto& plane : {layout.keys, layout.values, layout.auxiliary}) {
+        if (plane.stride_bytes == 0) continue;
+        single_stage_bytes = add(
+            single_stage_bytes,
+            checked::round_up(mul(stage_pages, plane.stride_bytes),
+                              k_kv_resident_plane_align_bytes));
+    }
+    return sum_bytes({mul(layers, per_layer), d_chunks_bytes, mul(2, single_stage_bytes)});
 }
 
 std::size_t layer_plane_bytes(const LayerExpertFootprint& layer, int slots,
@@ -763,11 +861,13 @@ struct PlannerState {
         return checked::round_up(bytes, host.page_bytes);
     }
 
-    std::size_t non_expert_pin_bytes(const PolicyVariant& policy) const {
+    std::size_t non_expert_pin_bytes(const PolicyVariant& policy,
+                                     bool uses_kv_resident = false) const {
         const std::size_t ple_pin_bytes =
             policy.ple_io == PleIoPreference::ram ? align_pin_bytes(footprint.aux_mmap_bytes) : 0;
         const std::size_t fixed_kv_pin_bytes =
-            (footprint.supports_tier_parking && request.kv_host_mode == tier::HostMode::fixed_bytes)
+            (!uses_kv_resident && footprint.supports_tier_parking &&
+             request.kv_host_mode == tier::HostMode::fixed_bytes)
                 ? align_pin_bytes(request.kv_host_budget_bytes)
                 : 0;
         return sum_bytes({align_pin_bytes(footprint.aux_pinned_ram_bytes),
@@ -781,7 +881,7 @@ struct PlannerState {
                             int ctx_tokens, int prefix_slots, bool record_refusal,
                             bool publish_winner, bool prepare_only,
                             const PoolConfig* fixed_pool = nullptr,
-                            PoolConfig* chosen_pool_out = nullptr) {
+                            PoolConfig* chosen_pool_out = nullptr, int resident_pages = 0) {
         const DeviceSnapshot& primary_device = devices.front();
         const Resource primary_resource = observed.limits.front().resource;
         const draft::Placement* draft = policy.drafter;
@@ -805,8 +905,39 @@ struct PlannerState {
             is_growing
                 ? to_pages(std::min(ctx_tokens, std::max(floor_tokens, k_kv_grow_steady_tokens)))
                 : plan.kv_reserved_pages;
-        const std::size_t initial_kv_bytes = kv_extent_bytes(plan.kv_layout, plan.kv_initial_mapped_pages);
-        const std::size_t reserved_kv_bytes = kv_extent_bytes(plan.kv_layout, plan.kv_reserved_pages);
+        const bool uses_kv_resident = resident_pages > 0;
+        plan.resident_pages = resident_pages;
+        std::size_t initial_kv_base_bytes = 0;
+        std::size_t kv_vram_grow_bytes = 0;
+        std::size_t init_host_kv_bytes = 0;
+        std::size_t grow_host_kv_bytes = 0;
+        if (uses_kv_resident) {
+            const std::size_t vram_kv_pool_bytes =
+                kv_planes_extent_bytes(plan.kv_layout, resident_pages, 0);
+            const std::size_t init_index_bytes = index_plane_extent_bytes(
+                plan.kv_layout, plan.kv_initial_mapped_pages, plan.kv_layout.granularity_bytes);
+            const std::size_t res_index_bytes = index_plane_extent_bytes(
+                plan.kv_layout, plan.kv_reserved_pages, plan.kv_layout.granularity_bytes);
+            initial_kv_base_bytes = add(vram_kv_pool_bytes, init_index_bytes);
+            kv_vram_grow_bytes = res_index_bytes - init_index_bytes;
+            const std::size_t slab_pin = kv_resident_slab_pin_bytes(plan.kv_layout, host.page_bytes);
+            const int total_slabs = std::max(
+                1, checked::narrow<int>(checked::ceil_div(std::max(1, plan.kv_reserved_pages),
+                                                          k_kv_resident_slab_pages)));
+            const int init_slabs = std::min(
+                total_slabs,
+                std::max(1, checked::narrow<int>(
+                                checked::ceil_div(std::max(1, plan.kv_initial_mapped_pages),
+                                                  k_kv_resident_slab_pages))));
+            init_host_kv_bytes = mul(init_slabs, slab_pin);
+            grow_host_kv_bytes = mul(total_slabs - init_slabs, slab_pin);
+        } else {
+            initial_kv_base_bytes = kv_extent_bytes(plan.kv_layout, plan.kv_initial_mapped_pages);
+            const std::size_t full_reserved =
+                kv_extent_bytes(plan.kv_layout, plan.kv_reserved_pages);
+            kv_vram_grow_bytes = full_reserved - initial_kv_base_bytes;
+        }
+        const std::size_t reserved_kv_base_bytes = add(initial_kv_base_bytes, kv_vram_grow_bytes);
 
         plan.resolved_kv_format = format;
         plan.is_embed_host = policy.is_embed_host;
@@ -829,7 +960,7 @@ struct PlannerState {
         plan.runtime_pin_overhead_bytes = inventory.pinned_stage_bytes;
         plan.expert_mmap_bytes = inventory.mapped_bytes;
         plan.expert_disjoint_host_bytes = inventory.disjoint_bytes;
-        plan.kv_elastic_reclaimable_bytes = inventory.reserve_bytes;
+        plan.kv_elastic_reclaimable_bytes = uses_kv_resident ? 0 : inventory.reserve_bytes;
         plan.mem_bw_gbps = primary_device.facts.mem_bw_gbps;
         if (draft) plan.drafter_placement = *draft;
 
@@ -855,7 +986,10 @@ struct PlannerState {
         const std::size_t load_pin_bytes = add(pinned_aux_bytes, is_ple_pinned ? ple_host_aligned_bytes : 0);
         const std::size_t load_ram_bytes = add(pinned_aux_bytes, ple_host_aligned_bytes);
 
-        if (!footprint.supports_tier_parking) {
+        if (uses_kv_resident) {
+            plan.host_kv_budget_bytes = 0;
+            plan.host_kv_disable_reason = "kv_resident_active";
+        } else if (!footprint.supports_tier_parking) {
             plan.host_kv_disable_reason = "unsupported_model";
         } else if (request.kv_host_mode == tier::HostMode::disabled) {
             plan.host_kv_disable_reason = "user_disabled";
@@ -874,7 +1008,7 @@ struct PlannerState {
                               vram::sat_sub(commit_acc.free_bytes, load_ram_bytes)});
                 plan.host_kv_budget_bytes = vram::auto_host_kv_budget_bytes(
                     host.mem.total_bytes, add(host.pinned_bytes, load_pin_bytes), avail_pin_bytes,
-                    add(reserved_kv_bytes, footprint.bytes_per_checkpoint), host.page_bytes);
+                    add(reserved_kv_base_bytes, footprint.bytes_per_checkpoint), host.page_bytes);
                 if (!plan.host_kv_budget_bytes) {
                     plan.host_kv_disable_reason = "insufficient_free_ram";
                 }
@@ -886,12 +1020,13 @@ struct PlannerState {
             .policy_index = policy.policy_index,
             .format_rank = static_cast<uint32_t>(format_rank),
             .has_drafter = request.has_drafter,
+            .uses_kv_resident = uses_kv_resident,
             .static_prefix_slots = placement.is_elastic ? 0 : prefix_slots,
         };
         choice.id.extension = checked::narrow<uint64_t>(prefix_slots);
         choice.preference = {ctx_tokens,
                              add(mul(format_rank, kv::k_format_count), policy.profile_order), 0,
-                             policy.dispatch_order};
+                             policy.dispatch_order, {}, uses_kv_resident};
 
         auto& prepare_costs = choice.prepare;
         charge_host(prepare_costs, Phase::load, pinned_aux_bytes, true);
@@ -900,8 +1035,12 @@ struct PlannerState {
                         add(inventory.mapped_bytes, footprint.aux_mmap_bytes));
         charge_resource(prepare_costs, Phase::load, primary_resource, target_weights_bytes);
         for (std::size_t idx = 0; idx < devices.size(); ++idx) {
+            const std::size_t expert_load_bytes =
+                (idx == 0 && uses_kv_resident)
+                    ? add(inventory.resident_bytes[idx], inventory.reserve_bytes)
+                    : inventory.resident_bytes[idx];
             charge_resource(prepare_costs, Phase::load, observed.limits[idx].resource,
-                            inventory.resident_bytes[idx]);
+                            expert_load_bytes);
         }
         if (footprint.lora_stage_bytes > 0) {
             charge_resource(prepare_costs, Phase::load, primary_resource, footprint.lora_stage_bytes);
@@ -931,7 +1070,7 @@ struct PlannerState {
             (footprint.num_layers > 0 && footprint.supports_tier_parking &&
              request.charge_park_bounce)
                 ? std::min(k_max_park_bounce_bytes,
-                           add(reserved_kv_bytes, footprint.bytes_per_checkpoint))
+                           add(reserved_kv_base_bytes, footprint.bytes_per_checkpoint))
                 : std::size_t{0};
         const std::size_t prepare_blas_bytes =
             (footprint.num_layers > 0 && request.charge_blas_workspace)
@@ -940,6 +1079,12 @@ struct PlannerState {
         const std::size_t fixed_prepare_bytes = add(park_bounce_bytes, prepare_blas_bytes);
 
         const auto score_pool = [&](const PoolConfig& pool_candidate, bool should_publish) {
+            if (uses_kv_resident &&
+                resident_pages <
+                    kv_resident_min_pages(plan.kv_layout, footprint.kv_resident,
+                                          pool_candidate.max_slots)) {
+                return false;
+            }
             const int protected_slots = std::min(active_target, pool_candidate.max_slots);
             choice.preference.protected_work = {pool_candidate.prefill_chunk_tokens,
                                                 protected_slots,
@@ -966,6 +1111,17 @@ struct PlannerState {
                 std::max(pool_candidate.max_spec_verify_rows, pool_candidate.max_slots);
             const std::size_t graph_prepare_bytes = prepare_graph_bytes(
                 footprint.num_layers, request.use_cuda_graphs, request.has_drafter, pool_candidate);
+            const std::size_t kv_res_meta_bytes =
+                uses_kv_resident
+                    ? kv_resident_metadata_vram_bytes(
+                          plan.kv_layout, footprint.kv_resident, plan.kv_reserved_pages,
+                          resident_pages, std::max(verify_rows, request.max_decode_m),
+                          pool_candidate.prefill_chunk_tokens > 0
+                              ? pool_candidate.prefill_chunk_tokens
+                              : prefill_chunk)
+                    : std::size_t{0};
+            const std::size_t initial_kv_bytes = add(initial_kv_base_bytes, kv_res_meta_bytes);
+            const std::size_t reserved_kv_bytes = add(initial_kv_bytes, kv_vram_grow_bytes);
             const std::size_t working_bytes = sum_bytes(
                 {base_scratch_bytes, fixed_prepare_bytes, graph_prepare_bytes,
                  inventory.stage_bytes,
@@ -975,12 +1131,18 @@ struct PlannerState {
                  mul(std::max(0, pool_candidate.neural_slots - 1), neural_ring_bytes)});
             charge_resource(prepare_costs, Phase::prepare, primary_resource, working_bytes);
             charge_resource(prepare_costs, Phase::prepare, primary_resource, initial_kv_bytes);
-            charge_host(prepare_costs, Phase::prepare, plan.host_kv_budget_bytes, true);
+            if (uses_kv_resident) {
+                charge_host(prepare_costs, Phase::prepare, init_host_kv_bytes, true);
+            } else {
+                charge_host(prepare_costs, Phase::prepare, plan.host_kv_budget_bytes, true);
+            }
 
             auto& continuation = choice.protected_path;
             continuation.clear();
-            charge_resource(continuation, Phase::grow, primary_resource,
-                            reserved_kv_bytes - initial_kv_bytes);
+            charge_resource(continuation, Phase::grow, primary_resource, kv_vram_grow_bytes);
+            if (uses_kv_resident) {
+                charge_host(continuation, Phase::grow, grow_host_kv_bytes, true);
+            }
             if (policy.vision == VisionMode::dynamic) {
                 const std::size_t vision_peak_bytes =
                     footprint.vision_dynamic_peak_bytes ? footprint.vision_dynamic_peak_bytes
@@ -989,12 +1151,14 @@ struct PlannerState {
                 charge_resource(continuation, Phase::release, primary_resource, 0,
                                 vision_peak_bytes);
             }
-            charge_resource(continuation, Phase::shrink, primary_resource, 0,
-                            reserved_kv_bytes - initial_kv_bytes);
+            charge_resource(continuation, Phase::shrink, primary_resource, 0, kv_vram_grow_bytes);
+            if (uses_kv_resident) {
+                release_host(continuation, Phase::shrink, grow_host_kv_bytes, true);
+            }
 
             choice.fill.clear();
             choice.filled_path.clear();
-            if (inventory.reserve_bytes > 0) {
+            if (!uses_kv_resident && inventory.reserve_bytes > 0) {
                 choice.base.is_fully_resident = false;
                 for (std::size_t idx = 0; idx < placement.cache_layers.size(); ++idx) {
                     const int floor_slots = placement.cache_layers[idx].floor_slots;
@@ -1091,14 +1255,17 @@ struct PlannerState {
 
     void search_formats(const PolicyVariant& variant, const ExpertPlacement& placement,
                         const CacheSchedule& schedule, const std::vector<kv::Format>& formats,
-                        const CtxLimit& target) {
+                        const CtxLimit& target, bool use_peers, std::size_t promoted_layers) {
+        const DeviceSnapshot& primary = devices.front();
+        const std::size_t pin_free_bytes = find_account(observed, k_pin).free_bytes;
         const int extra_slots = checked::narrow<int>(schedule.extra_slots());
-        const auto build_inventory = [&](int prefix_slots) {
-            return measure_inventory(placement, footprint,
-                                     schedule.prefix(static_cast<std::size_t>(prefix_slots)),
+        const auto build_inventory = [&](const ExpertPlacement& p, const CacheSchedule& sch,
+                                         int prefix_slots) {
+            return measure_inventory(p, footprint,
+                                     sch.prefix(static_cast<std::size_t>(prefix_slots)),
                                      host.page_bytes);
         };
-        const Inventory floor_inventory = build_inventory(0);
+        const Inventory floor_inventory = build_inventory(placement, schedule, 0);
         const bool is_coupled_hybrid = placement.mode == SpillMode::hybrid &&
                                        !placement.is_elastic &&
                                        footprint.measure_hybrid_stage_bytes != nullptr;
@@ -1109,10 +1276,12 @@ struct PlannerState {
             const bool is_permitted = format_rank == 0 || !request.is_kv_format_explicit;
             const std::size_t profile_order =
                 add(mul(format_rank, kv::k_format_count), variant.profile_order);
-            const Preference& winner_pref = best.selected.preference;
-            const bool is_competitive =
-                is_permitted && (!best.is_feasible || best.fitted_ctx_tokens < target.tokens ||
-                                 profile_order <= winner_pref.profile_order);
+            const auto check_competitive = [&]() {
+                const Preference& winner_pref = best.selected.preference;
+                return is_permitted && (!best.is_feasible || best.fitted_ctx_tokens < target.tokens ||
+                                        profile_order <= winner_pref.profile_order);
+            };
+            bool is_competitive = check_competitive();
             if (!is_competitive && format_max_ctx == target.tokens) continue;
 
             int min_ctx = std::max(k_min_ctx_tokens, request.kv_pool_floor_tokens);
@@ -1121,75 +1290,252 @@ struct PlannerState {
                 min_ctx = target.tokens;
             }
             if (min_ctx > target.tokens) continue;
+            const int max_ctx =
+                minimum_only && target.mode == CtxMode::auto_fit ? min_ctx : target.tokens;
 
-            const auto fits_context = [&](int ctx_tokens) {
-                if (evaluate_candidate(variant, placement, floor_inventory, format, format_rank,
-                                       ctx_tokens, 0, false, false, true)) {
+            if (request.kv_resident_mode != KvResidentMode::fixed) {
+                const auto fits_context = [&](int ctx_tokens) {
+                    if (evaluate_candidate(variant, placement, floor_inventory, format, format_rank,
+                                           ctx_tokens, 0, false, false, true)) {
+                        return true;
+                    }
+                    if (!is_coupled_hybrid) return false;
+                    for (int prefix = 1; prefix <= extra_slots; ++prefix) {
+                        if (evaluate_candidate(variant, placement,
+                                               build_inventory(placement, schedule, prefix), format,
+                                               format_rank, ctx_tokens, prefix, false, false,
+                                               true)) {
+                            return true;
+                        }
+                    }
+                    return false;
+                };
+                const Interval ctx_range{min_ctx, max_ctx, true};
+                const auto fitted_ctx = largest_fitting({&ctx_range, 1}, fits_context);
+                if (fitted_ctx) {
+                    format_max_ctx = std::max(format_max_ctx, *fitted_ctx);
+                    const Preference& winner_pref = best.selected.preference;
+                    const bool skip_full =
+                        !is_competitive ||
+                        (target.mode == CtxMode::fixed && *fitted_ctx != target.tokens) ||
+                        (best.is_feasible &&
+                         (*fitted_ctx < best.fitted_ctx_tokens ||
+                          (*fitted_ctx == best.fitted_ctx_tokens &&
+                           (profile_order > winner_pref.profile_order ||
+                            (profile_order == winner_pref.profile_order && !request.pool_limits &&
+                             (variant.dispatch_order > winner_pref.dispatch_order ||
+                              (variant.dispatch_order == winner_pref.dispatch_order &&
+                               best.selected.capacity.is_fully_resident &&
+                               !best.selected.preference.uses_kv_resident)))))));
+                    if (!skip_full) {
+                        if (extra_slots == 0) {
+                            evaluate_candidate(variant, placement, floor_inventory, format,
+                                               format_rank, *fitted_ctx, 0, true, true, false);
+                        } else if (is_coupled_hybrid) {
+                            const Interval prefix_range{0, extra_slots, false};
+                            const auto winning_prefix =
+                                largest_fitting({&prefix_range, 1}, [&](int prefix) {
+                                    return evaluate_candidate(
+                                        variant, placement,
+                                        build_inventory(placement, schedule, prefix), format,
+                                        format_rank, *fitted_ctx, prefix, true, false, true);
+                                });
+                            if (winning_prefix) {
+                                evaluate_candidate(
+                                    variant, placement,
+                                    build_inventory(placement, schedule, *winning_prefix), format,
+                                    format_rank, *fitted_ctx, *winning_prefix, true, true, false);
+                            }
+                        } else {
+                            PoolConfig protected_pool{};
+                            if (evaluate_candidate(variant, placement, floor_inventory, format,
+                                                   format_rank, *fitted_ctx, 0, true, false, true,
+                                                   nullptr, &protected_pool)) {
+                                const Interval prefix_range{1, extra_slots, true};
+                                const auto winning_prefix =
+                                    largest_fitting({&prefix_range, 1}, [&](int prefix) {
+                                        return evaluate_candidate(
+                                            variant, placement,
+                                            build_inventory(placement, schedule, prefix), format,
+                                            format_rank, *fitted_ctx, prefix, false, false, true,
+                                            &protected_pool);
+                                    });
+                                const int chosen_prefix = winning_prefix.value_or(0);
+                                evaluate_candidate(
+                                    variant, placement,
+                                    build_inventory(placement, schedule, chosen_prefix), format,
+                                    format_rank, *fitted_ctx, chosen_prefix, true, true, false);
+                            }
+                        }
+                    }
+                }
+            }
+
+            const KvFormatFootprint& fmt_layout =
+                footprint.kv_by_format[static_cast<std::size_t>(format)];
+            const bool can_kv_res =
+                request.kv_resident_mode != KvResidentMode::off &&
+                footprint.kv_resident.supported && !primary.is_unified_memory &&
+                primary.facts.can_map_host_memory && !kv::is_sealed(format) &&
+                is_kv_supported(fmt_layout);
+            if (!can_kv_res) continue;
+
+            is_competitive = check_competitive();
+            if (!is_competitive && format_max_ctx == target.tokens) continue;
+
+            const int min_slots = request.is_max_batch_explicit ? request.max_batch_slots : 1;
+            const int min_res_pages =
+                kv_resident_min_pages(fmt_layout, footprint.kv_resident, min_slots);
+            const int probe_res_pages =
+                (request.kv_resident_mode == KvResidentMode::fixed)
+                    ? checked::narrow<int>(
+                          checked::ceil_div(request.kv_resident_tokens, fmt_layout.page_tokens))
+                    : min_res_pages;
+            if (probe_res_pages < min_res_pages) continue;
+
+            std::optional<ExpertPlacement> adjusted_res_placement;
+            std::optional<CacheSchedule> adjusted_res_schedule;
+            const ExpertPlacement* res_placement_ptr = &placement;
+            const CacheSchedule* res_schedule_ptr = &schedule;
+            if (placement.backing == ExpertBacking::pinned_ram) {
+                const int target_pages = checked::narrow<int>(
+                    checked::ceil_div(target.tokens, fmt_layout.page_tokens));
+                const std::size_t kv_res_pin_bytes =
+                    kv_resident_host_bytes(fmt_layout, target_pages, host.page_bytes);
+                const std::size_t reserved_pin_bytes =
+                    add(non_expert_pin_bytes(variant, true), kv_res_pin_bytes);
+                const std::size_t base_expert_pin_bytes =
+                    add(placement.fixed.host_bytes, placement.fixed.pinned_stage_bytes);
+                if (reserved_pin_bytes > 0 && reserved_pin_bytes <= pin_free_bytes &&
+                    base_expert_pin_bytes > pin_free_bytes - reserved_pin_bytes) {
+                    ExpertPlacement adj = place_experts(
+                        observed, devices, host, footprint, request, placement.mode,
+                        placement.backing, use_peers, promoted_layers, reserved_pin_bytes);
+                    if (!adj.is_valid) continue;
+                    adjusted_res_placement = std::move(adj);
+                    adjusted_res_schedule.emplace(adjusted_res_placement->cache_layers);
+                    res_placement_ptr = &*adjusted_res_placement;
+                    res_schedule_ptr = &*adjusted_res_schedule;
+                }
+            }
+
+            const ExpertPlacement& res_placement = *res_placement_ptr;
+            const CacheSchedule& res_schedule = *res_schedule_ptr;
+            const int res_extra_slots = checked::narrow<int>(res_schedule.extra_slots());
+            const Inventory res_floor_inventory =
+                build_inventory(res_placement, res_schedule, 0);
+            const bool res_coupled_hybrid = res_placement.mode == SpillMode::hybrid &&
+                                            !res_placement.is_elastic &&
+                                            footprint.measure_hybrid_stage_bytes != nullptr;
+
+            int res_min_ctx = std::max(k_min_ctx_tokens, request.kv_pool_floor_tokens);
+            if (!is_competitive) res_min_ctx = std::max(res_min_ctx, format_max_ctx + 1);
+            if (target.mode == CtxMode::fixed && !request.pressures.empty()) {
+                res_min_ctx = target.tokens;
+            }
+            if (res_min_ctx > target.tokens) continue;
+            const int res_max_ctx =
+                minimum_only && target.mode == CtxMode::auto_fit ? res_min_ctx : target.tokens;
+
+            const auto fits_res_context = [&](int ctx_tokens) {
+                if (evaluate_candidate(variant, res_placement, res_floor_inventory, format,
+                                       format_rank, ctx_tokens, 0, false, false, true, nullptr,
+                                       nullptr, probe_res_pages)) {
                     return true;
                 }
-                if (!is_coupled_hybrid) return false;
-                for (int prefix = 1; prefix <= extra_slots; ++prefix) {
-                    if (evaluate_candidate(variant, placement, build_inventory(prefix), format,
-                                           format_rank, ctx_tokens, prefix, false, false, true)) {
+                if (!res_coupled_hybrid) return false;
+                for (int prefix = 1; prefix <= res_extra_slots; ++prefix) {
+                    if (evaluate_candidate(variant, res_placement,
+                                           build_inventory(res_placement, res_schedule, prefix),
+                                           format, format_rank, ctx_tokens, prefix, false, false,
+                                           true, nullptr, nullptr, probe_res_pages)) {
                         return true;
                     }
                 }
                 return false;
             };
-            const int max_ctx =
-                minimum_only && target.mode == CtxMode::auto_fit ? min_ctx : target.tokens;
-            const Interval ctx_range{min_ctx, max_ctx, true};
-            const auto fitted_ctx = largest_fitting({&ctx_range, 1}, fits_context);
-            if (!fitted_ctx) continue;
-            format_max_ctx = std::max(format_max_ctx, *fitted_ctx);
-            if (!is_competitive || (target.mode == CtxMode::fixed && *fitted_ctx != target.tokens)) {
+            const Interval res_ctx_range{res_min_ctx, res_max_ctx, true};
+            const auto res_fitted_ctx = largest_fitting({&res_ctx_range, 1}, fits_res_context);
+            if (!res_fitted_ctx) continue;
+            format_max_ctx = std::max(format_max_ctx, *res_fitted_ctx);
+            if (!is_competitive ||
+                (target.mode == CtxMode::fixed && *res_fitted_ctx != target.tokens)) {
                 continue;
             }
+            const int res_fitted_pages = checked::narrow<int>(
+                checked::ceil_div(*res_fitted_ctx, fmt_layout.page_tokens));
+            if (request.kv_resident_mode == KvResidentMode::auto_pick &&
+                res_fitted_pages <= min_res_pages) {
+                continue;
+            }
+            const Preference& winner_pref = best.selected.preference;
             if (best.is_feasible &&
-                (*fitted_ctx < best.fitted_ctx_tokens ||
-                 (*fitted_ctx == best.fitted_ctx_tokens &&
+                (*res_fitted_ctx < best.fitted_ctx_tokens ||
+                 (*res_fitted_ctx == best.fitted_ctx_tokens &&
                   (profile_order > winner_pref.profile_order ||
                    (profile_order == winner_pref.profile_order && !request.pool_limits &&
                     (variant.dispatch_order > winner_pref.dispatch_order ||
                      (variant.dispatch_order == winner_pref.dispatch_order &&
-                      best.selected.capacity.is_fully_resident))))))) {
+                      best.selected.capacity.is_fully_resident &&
+                      !best.selected.preference.uses_kv_resident))))))) {
                 continue;
             }
 
-            if (extra_slots == 0) {
-                evaluate_candidate(variant, placement, floor_inventory, format, format_rank,
-                                   *fitted_ctx, 0, true, true, false);
-                continue;
-            }
-
-            if (is_coupled_hybrid) {
-                const Interval prefix_range{0, extra_slots, false};
-                const auto winning_prefix = largest_fitting({&prefix_range, 1}, [&](int prefix) {
-                    return evaluate_candidate(variant, placement, build_inventory(prefix), format,
-                                              format_rank, *fitted_ctx, prefix, true, false, true);
-                });
-                if (winning_prefix) {
-                    evaluate_candidate(variant, placement, build_inventory(*winning_prefix), format,
-                                       format_rank, *fitted_ctx, *winning_prefix, true, true,
-                                       false);
+            int chosen_prefix = 0;
+            PoolConfig res_protected_pool{};
+            bool has_protected_pool = false;
+            if (res_extra_slots > 0) {
+                if (res_coupled_hybrid) {
+                    const Interval prefix_range{0, res_extra_slots, false};
+                    const auto winning_prefix =
+                        largest_fitting({&prefix_range, 1}, [&](int prefix) {
+                            return evaluate_candidate(
+                                variant, res_placement,
+                                build_inventory(res_placement, res_schedule, prefix), format,
+                                format_rank, *res_fitted_ctx, prefix, true, false, true, nullptr,
+                                nullptr, probe_res_pages);
+                        });
+                    if (!winning_prefix) continue;
+                    chosen_prefix = *winning_prefix;
+                } else {
+                    if (!evaluate_candidate(variant, res_placement, res_floor_inventory, format,
+                                            format_rank, *res_fitted_ctx, 0, true, false, true,
+                                            nullptr, &res_protected_pool, probe_res_pages)) {
+                        continue;
+                    }
+                    has_protected_pool = true;
+                    const Interval prefix_range{1, res_extra_slots, true};
+                    const auto winning_prefix =
+                        largest_fitting({&prefix_range, 1}, [&](int prefix) {
+                            return evaluate_candidate(
+                                variant, res_placement,
+                                build_inventory(res_placement, res_schedule, prefix), format,
+                                format_rank, *res_fitted_ctx, prefix, false, false, true,
+                                &res_protected_pool, nullptr, probe_res_pages);
+                        });
+                    chosen_prefix = winning_prefix.value_or(0);
                 }
-                continue;
             }
 
-            PoolConfig protected_pool{};
-            if (!evaluate_candidate(variant, placement, floor_inventory, format, format_rank,
-                                    *fitted_ctx, 0, true, false, true, nullptr, &protected_pool)) {
-                continue;
+            const Inventory chosen_inv =
+                build_inventory(res_placement, res_schedule, chosen_prefix);
+            int chosen_res_pages = probe_res_pages;
+            if (request.kv_resident_mode == KvResidentMode::auto_pick &&
+                res_fitted_pages - 1 > probe_res_pages) {
+                const Interval win_range{probe_res_pages, res_fitted_pages - 1, true};
+                const auto fitted_win = largest_fitting({&win_range, 1}, [&](int cand_pages) {
+                    return evaluate_candidate(variant, res_placement, chosen_inv, format,
+                                              format_rank, *res_fitted_ctx, chosen_prefix, false,
+                                              false, true,
+                                              has_protected_pool ? &res_protected_pool : nullptr,
+                                              nullptr, cand_pages);
+                });
+                if (fitted_win) chosen_res_pages = *fitted_win;
             }
-            const Interval prefix_range{1, extra_slots, true};
-            const auto winning_prefix = largest_fitting({&prefix_range, 1}, [&](int prefix) {
-                return evaluate_candidate(variant, placement, build_inventory(prefix), format,
-                                          format_rank, *fitted_ctx, prefix, false, false, true,
-                                          &protected_pool);
-            });
-            const int chosen_prefix = winning_prefix.value_or(0);
-            evaluate_candidate(variant, placement, build_inventory(chosen_prefix), format,
-                               format_rank, *fitted_ctx, chosen_prefix, true, true, false);
+
+            evaluate_candidate(variant, res_placement, chosen_inv, format, format_rank,
+                               *res_fitted_ctx, chosen_prefix, true, true, false, nullptr, nullptr,
+                               chosen_res_pages);
         }
     }
 
@@ -1207,6 +1553,57 @@ struct PlannerState {
         if (request.dense_repack == DenseRepackMode::fp8 && !primary.facts.has_fp8) {
             best.reject_reason = "dense FP8 repack requires an FP8-capable GPU (sm_89+)";
             return std::move(best);
+        }
+        if (request.kv_resident_mode == KvResidentMode::fixed) {
+            if (request.kv_resident_tokens <= 0) {
+                best.reject_reason = "--kv-resident tokens must be positive";
+                return std::move(best);
+            }
+            if (!footprint.kv_resident.supported) {
+                best.reject_reason = "--kv-resident is not supported by this model family";
+                return std::move(best);
+            }
+            if (primary.is_unified_memory) {
+                best.reject_reason = "--kv-resident is not supported on unified-memory GPUs";
+                return std::move(best);
+            }
+            if (!primary.facts.can_map_host_memory) {
+                best.reject_reason =
+                    "--kv-resident requires CUDA mapped host memory (can_map_host_memory)";
+                return std::move(best);
+            }
+            if (request.is_kv_format_explicit && kv::is_sealed(request.kv_format)) {
+                best.reject_reason = "--kv-resident does not support sealed KV format " +
+                                     std::string(kv::name_of(request.kv_format));
+                return std::move(best);
+            }
+            const kv::Format check_fmt =
+                !kv::is_sealed(preferred_format)
+                    ? preferred_format
+                    : [&]() {
+                          for (const kv::Format f : formats) {
+                              if (!kv::is_sealed(f)) return f;
+                          }
+                          return preferred_format;
+                      }();
+            if (kv::is_sealed(check_fmt)) {
+                best.reject_reason = "--kv-resident requires an unsealed KV format";
+                return std::move(best);
+            }
+            const KvFormatFootprint& check_layout =
+                footprint.kv_by_format[static_cast<std::size_t>(check_fmt)];
+            const int min_slots = request.is_max_batch_explicit ? request.max_batch_slots : 1;
+            const int min_pages =
+                kv_resident_min_pages(check_layout, footprint.kv_resident, min_slots);
+            const int requested_pages = checked::narrow<int>(
+                checked::ceil_div(request.kv_resident_tokens, std::max(1, check_layout.page_tokens)));
+            if (requested_pages < min_pages) {
+                best.reject_reason =
+                    "--kv-resident tokens (" + std::to_string(request.kv_resident_tokens) +
+                    ") is below minimum required (" +
+                    std::to_string(min_pages * std::max(1, check_layout.page_tokens)) + " tokens)";
+                return std::move(best);
+            }
         }
         const SpillModeDecision spill = resolve_pre_spill_mode(primary, host, footprint, request);
 
@@ -1297,9 +1694,11 @@ struct PlannerState {
                         base_placement.backing, use_peers, promoted_layers, reserved_pin_bytes);
                     if (!adjusted.is_valid) return;
                     const CacheSchedule adjusted_schedule(adjusted.cache_layers);
-                    search_formats(policy, adjusted, adjusted_schedule, formats, target);
+                    search_formats(policy, adjusted, adjusted_schedule, formats, target, use_peers,
+                                   promoted_layers);
                 } else {
-                    search_formats(policy, base_placement, base_schedule, formats, target);
+                    search_formats(policy, base_placement, base_schedule, formats, target,
+                                   use_peers, promoted_layers);
                 }
             };
             std::size_t profile_order = 0;
@@ -1380,6 +1779,17 @@ struct PlannerState {
         examine_topology(false);
         if (devices.size() > 1) examine_topology(true);
 
+        if (best.is_feasible && !best.uses_kv_resident() &&
+            request.kv_resident_mode == KvResidentMode::auto_pick &&
+            footprint.kv_resident.supported) {
+            if (primary.is_unified_memory) {
+                best.kv_resident_disable_reason = "unified_memory";
+            } else if (!primary.facts.can_map_host_memory) {
+                best.kv_resident_disable_reason = "no_mapped_host_memory";
+            } else if (kv::is_sealed(best.resolved_kv_format)) {
+                best.kv_resident_disable_reason = "kv_resident_sealed_unsupported";
+            }
+        }
         best.max_startable_ctx_by_fmt = max_ctx_by_fmt;
         best.refusal = refusal;
         if (!best.is_feasible) {
@@ -1598,6 +2008,8 @@ std::string format_plan(const MemoryPlan& plan, bool as_json) {
         json["kv_reserved_pages"] = plan.kv_reserved_pages;
         json["kv_initial_mapped_pages"] = plan.kv_initial_mapped_pages;
         json["kv_floor_pages"] = plan.kv_floor_pages;
+        json["resident_pages"] = plan.resident_pages;
+        json["kv_resident_disable_reason"] = plan.kv_resident_disable_reason;
         json["kv_elastic_reclaimable_bytes"] = plan.kv_elastic_reclaimable_bytes;
         json["checkpoint_slots"] = plan.pool.checkpoint_slots;
         json["recommended_max_slots"] = plan.recommended_max_slots;
@@ -1664,6 +2076,7 @@ std::string format_plan(const MemoryPlan& plan, bool as_json) {
            " vision=" + std::string(name_of(plan.vision_mode)) +
            " rec_max_slots=" + std::to_string(plan.recommended_max_slots);
     if (plan.lm_head_q6) out += " lm_head_q6=on";
+    if (plan.uses_kv_resident()) out += " kv_resident=" + std::to_string(plan.resident_pages) + "p";
     if (plan.has_spilled_experts) {
         out += " spill_mode=" + std::string(name_of(plan.resolved_spill_mode)) +
                " expert_backing=" + std::string(name_of(plan.expert_backing));

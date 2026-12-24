@@ -156,6 +156,7 @@ struct EngineFlags {
     std::string prompt_skip;
     std::string embed_host;
     std::string kv_grow;
+    std::string kv_resident;
     std::string vision;
     std::string vision_path;
     std::string ple_path;

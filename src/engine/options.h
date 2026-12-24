@@ -42,6 +42,8 @@ PathWithScale parse_scale_suffix(std::string_view key, std::string_view raw,
 
 gpu::CtxLimit parse_ctx_limit(std::string_view spec);
 void parse_host_budget(std::string_view spec, tier::Settings& tier);
+void parse_kv_resident(std::string_view key, std::string_view spec,
+                       gpu::KvResidentMode& mode_out, int& tokens_out);
 std::size_t parse_disk_budget(std::string_view key, std::string_view spec);
 std::optional<int> parse_checkpoint_slots(std::string_view key, std::string_view spec);
 std::size_t parse_vram_budget(std::string_view key, std::string_view spec);

@@ -53,6 +53,7 @@ struct Preference {
     std::size_t working_set_order = 0;
     std::size_t dispatch_order = 0;
     std::array<int, 7> protected_work{};
+    bool uses_kv_resident = false;
 };
 
 struct Capacity {
@@ -69,6 +70,7 @@ struct PathId {
     uint64_t policy_index = 0;
     uint32_t format_rank = 0;
     bool has_drafter = false;
+    bool uses_kv_resident = false;
     int static_prefix_slots = 0;
 
     auto operator<=>(const PathId&) const noexcept = default;

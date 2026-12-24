@@ -684,6 +684,9 @@ void add_engine_flags(ArgParser& ap, EngineFlags& f) {
     ap.toggle("--kv-grow", "on|off", "grow KV cache on demand via CUDA VMM (default: on, bare: on)",
               &f.kv_grow, "on", is_toggle_token);
     ap.alias("--no-kv-grow", "--kv-grow", "off");
+    ap.option("--kv-resident", "auto|off|N",
+              "host-RAM-streamed sparse KV with VRAM resident window of N tokens (default: auto)",
+              &f.kv_resident);
     ap.option("--kv-host-budget", "SIZE|auto|off", "pinned host-RAM KV parking budget", &f.kv_host_budget);
     ap.option("--vram-budget", "SIZE|auto",
               "VRAM cap, e.g. 8gb, 12gb, 16gb (auto: free VRAM); MoE experts spill to pinned host RAM",
@@ -911,6 +914,10 @@ Options build_engine_options(const ArgParser& ap, const EngineFlags& f, bool def
     }
     if (ap.given("--kv-grow")) {
         opt.kv_grow = parse_toggle_bool("--kv-grow", f.kv_grow);
+    }
+    if (ap.given("--kv-resident")) {
+        parse_kv_resident("--kv-resident", f.kv_resident, opt.kv_resident_mode,
+                          opt.kv_resident_tokens);
     }
     if (ap.given("--vision")) {
         parse_vision_spec("--vision", f.vision, opt.overrides.vision_mode, opt.vision_path);

@@ -465,6 +465,8 @@ struct Options {
     bool strict_fastpath = false;
     bool use_pruned_unembed = true;
     bool kv_grow = true;
+    gpu::KvResidentMode kv_resident_mode = gpu::KvResidentMode::auto_pick;
+    int kv_resident_tokens = 0;
     bool allow_prompt_skip = true;
     int max_batch_slots = 0;
     tier::CacheIsolation cache_isolation = tier::CacheIsolation::global;

@@ -258,6 +258,26 @@ gpu::CtxLimit parse_ctx_limit(std::string_view spec) {
     return gpu::CtxLimit{gpu::CtxMode::fixed, tokens};
 }
 
+void parse_kv_resident(std::string_view key, std::string_view spec,
+                       gpu::KvResidentMode& mode_out, int& tokens_out) {
+    const std::string lower = parse::ascii_lower(parse::trim_ascii(spec));
+    if (lower.empty()) parse::fail(key, spec, "empty value; expected auto, off, or positive tokens");
+    if (lower == "auto") {
+        mode_out = gpu::KvResidentMode::auto_pick;
+        tokens_out = 0;
+        return;
+    }
+    if (lower == "off" || lower == "false" || lower == "none") {
+        mode_out = gpu::KvResidentMode::off;
+        tokens_out = 0;
+        return;
+    }
+    const int tokens = parse::number<int>(key, spec, lower);
+    if (tokens <= 0) parse::fail(key, spec, "must be positive, auto, or off");
+    mode_out = gpu::KvResidentMode::fixed;
+    tokens_out = tokens;
+}
+
 void parse_host_budget(std::string_view spec, tier::Settings& tier) {
     const std::string lower = parse::ascii_lower(parse::trim_ascii(spec));
     if (lower.empty()) parse::fail("--kv-host-budget", spec, "empty budget");
@@ -644,6 +664,10 @@ Options options_from_env(Options base) {
     if (!env::str("SEPPIA_KV_GROW").empty()) {
         base.kv_grow = parse_env_bool("SEPPIA_KV_GROW");
     }
+    if (const std::string v = env::str("SEPPIA_KV_RESIDENT"); !v.empty()) {
+        parse_kv_resident("SEPPIA_KV_RESIDENT", v, base.kv_resident_mode,
+                          base.kv_resident_tokens);
+    }
     if (!env::str("SEPPIA_PRUNED_UNEMBED").empty()) {
         base.use_pruned_unembed = parse_env_bool("SEPPIA_PRUNED_UNEMBED");
     }
@@ -735,6 +759,14 @@ void validate_options(const Options& options) {
         }
         if (!reclaim_seen.insert(card).second) {
             throw std::invalid_argument("--plan-reclaim contains duplicate card index");
+        }
+    }
+    if (options.kv_resident_mode == gpu::KvResidentMode::fixed) {
+        if (options.kv_resident_tokens <= 0) {
+            throw std::invalid_argument("--kv-resident tokens must be positive");
+        }
+        if (options.overrides.kv.has_value() && kv::is_sealed(*options.overrides.kv)) {
+            throw std::invalid_argument("--kv-resident cannot be combined with sealed KV format");
         }
     }
     if (options.kv_pool_tokens.has_value() && *options.kv_pool_tokens < k_min_ctx_tokens) {
@@ -1077,6 +1109,8 @@ gpu::PlanRequest build_plan_request(const ResolvedOptions& resolved, bool has_dr
     req.kv_format = resolved.profile.precision.kv;
     req.is_kv_format_explicit = resolved.options.overrides.kv.has_value();
     req.kv_grow = resolved.options.kv_grow;
+    req.kv_resident_mode = resolved.options.kv_resident_mode;
+    req.kv_resident_tokens = resolved.options.kv_resident_tokens;
     req.kv_pool_tokens = resolved.options.kv_pool_tokens;
     req.kv_pool_floor_tokens = resolved.options.kv_pool_floor_tokens;
     req.kv_host_mode = resolved.options.tier.host_mode;
