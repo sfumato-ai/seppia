@@ -64,10 +64,15 @@ gqa_prefill_sparse_grouped_tc_kernel(
 
     // Stage Q across s_buf_base (16 KB) and hoist into warp registers (32 regs/thread) so
     // s_buf_base becomes free hash-table and 2/3-stage K/V buffers across top_blocks chunks.
+    // Stash gqa and g*gqa in unused s_bkt[9..10] to avoid ptxas CSE-hoist spills on sm_120*.
     {
         const int g_pro = kv_head_offset + cache_g;
         const int qg_pro = static_cast<int>(blockIdx.z);
         const int gqa_pro = q_heads / kv_heads;
+        if (tid == 0) {
+            s_bkt[9] = static_cast<uint32_t>(gqa_pro);
+            s_bkt[10] = static_cast<uint32_t>(g_pro * gqa_pro);
+        }
         uint16_t* const s_q_stage = s_k;
         for (int r = 0; r < 8; ++r) {
             const int q_local = qg_pro * 8 + r;
@@ -540,9 +545,9 @@ gqa_prefill_sparse_grouped_tc_kernel(
 
     if (warp >= n_q) return;
 
-    const int g = kv_head_offset + cache_g;
     const int qg = static_cast<int>(blockIdx.z);
-    const int gqa = q_heads / kv_heads;
+    const int gqa = static_cast<int>(s_bkt[9]);
+    const int g_gqa = static_cast<int>(s_bkt[10]);
 
     l0 += __shfl_xor_sync(0xFFFFFFFFu, l0, 4);
     l0 += __shfl_xor_sync(0xFFFFFFFFu, l0, 8);
@@ -578,7 +583,7 @@ gqa_prefill_sparse_grouped_tc_kernel(
             const float4 f1 = *reinterpret_cast<const float4*>(pw + 128 + 4 * lane);
             float o0[4] = {f0.x, f0.y, f0.z, f0.w};
             float o1[4] = {f1.x, f1.y, f1.z, f1.w};
-            const int hq = g * gqa + q_local;
+            const int hq = g_gqa + q_local;
             const uint16_t* const gate_ptr =
                 gate != nullptr
                     ? (gate + static_cast<std::size_t>(qi) * gate_row_stride +
@@ -972,9 +977,10 @@ gqa_prefill_sparse_grouped_u8_tc_kernel(
     for (int b_start = 0; b_start < top_blocks; b_start += k_qsa_grouped_max_top_blocks) {
         const int b_count = min(k_qsa_grouped_max_top_blocks, top_blocks - b_start);
         const bool is_last_chunk = (b_start + b_count >= top_blocks);
-        const int n_unique = build_sparse_u8_union_list<k_pf_u8_max_unique>(
-            reinterpret_cast<uint32_t*>(s_k), u_list, s_bkt, selected_blocks, qi_base, n_q, kv_len,
-            top_blocks, cr_shift, cr_mask, tid, warp, lane, b_start, b_count);
+        const int n_unique =
+            build_sparse_u8_union_list<k_pf_u8_max_bm_blocks, k_pf_u8_max_unique>(
+                reinterpret_cast<uint32_t*>(s_k), u_list, s_bkt, selected_blocks, qi_base, n_q,
+                kv_len, top_blocks, cr_shift, cr_mask, tid, warp, lane, b_start, b_count);
         const int n_u_tiles = (n_unique + blocks_per_tile - 1) / blocks_per_tile;
         const int total_tiles = n_u_tiles + (is_last_chunk ? n_tail_tiles : 0);
 

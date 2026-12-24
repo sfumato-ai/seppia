@@ -4084,6 +4084,110 @@ void test_gqa_prefill_sparse_long_ctx_300k_1m_i8_fp8(const GpuContext& gpu) {
     vram.check_clean("gqa_prefill_sparse_long_ctx_300k_1m_i8_fp8");
 }
 
+void test_gqa_prefill_sparse_bitmap_vs_hash_exact_parity(const GpuContext& gpu) {
+    VramScope vram;
+    {
+        Rng rng(0xB17A5400ULL);
+        constexpr int k_phys_pages = 256;
+        constexpr int k_phys_tokens = k_phys_pages * attn::k_kv_page_tokens;
+        constexpr int k_cr = 4;
+        constexpr int k_tokens = 16;
+        constexpr int k_kv_bm = 32768;
+        constexpr int k_kv_hash = 303104;
+        static_assert(k_kv_bm % k_phys_tokens == 0);
+        static_assert(131072 % k_phys_tokens == 0);
+        static_assert(262144 % k_phys_tokens == 0);
+        static_assert(k_kv_hash % k_phys_tokens == 0);
+
+        const auto kh = randn_bf16(rng, static_cast<std::size_t>(k_phys_tokens) * k_hkv * k_d, 0.35);
+        const auto vh = randn_bf16(rng, static_cast<std::size_t>(k_phys_tokens) * k_hkv * k_d, 0.35);
+        const auto qh = randn_bf16(rng, static_cast<std::size_t>(k_tokens) * k_hq * k_d, 0.35);
+        DeviceArray<uint16_t> d_k_in(to_bf16(kh)), d_v_in(to_bf16(vh)), d_q(to_bf16(qh));
+
+        const int max_pages_hash = k_kv_hash / attn::k_kv_page_tokens;
+        std::vector<int32_t> h_bt(static_cast<std::size_t>(max_pages_hash));
+        for (int p = 0; p < max_pages_hash; ++p) h_bt[static_cast<std::size_t>(p)] = p % k_phys_pages;
+        DeviceArray<int32_t> d_bt(h_bt);
+
+        struct Regime {
+            const char* name;
+            int top_blocks;
+            int mode;
+        };
+        const std::array<Regime, 4> regimes{{
+            {"small_u24", 8, 0},
+            {"med_u160", 32, 1},
+            {"hi_ovl_512", 512, 2},
+            {"disjoint_4096", 512, 3},
+        }};
+
+        for (const kv::Format fmt : {kv::Format::int8, kv::Format::fp8, kv::Format::bf16}) {
+            PackedKv pkv(fmt, k_phys_tokens);
+            pkv.pack(gpu, fmt, d_k_in.get(), d_v_in.get(), k_phys_tokens, 0);
+            const int kv_edge = (fmt == kv::Format::int8) ? 131072 : 262144;
+
+            for (const Regime& reg : regimes) {
+                const int top_b = reg.top_blocks;
+                std::vector<int32_t> h_sel(static_cast<std::size_t>(k_tokens) * top_b, -1);
+                for (int qi = 0; qi < k_tokens; ++qi) {
+                    for (int b = 0; b < top_b; ++b) {
+                        int blk = 0;
+                        if (reg.mode == 0) {
+                            blk = (qi & 7) * 3 + b * 2;
+                        } else if (reg.mode == 1) {
+                            blk = ((qi & 7) * 19 + b * 7) % 4000;
+                        } else if (reg.mode == 2) {
+                            blk = (b < 460) ? (b * 13 + 5) : (6000 + (qi & 7) * 60 + (b - 460));
+                        } else {
+                            blk = (qi & 7) * 512 + b;
+                        }
+                        h_sel[static_cast<std::size_t>(qi) * top_b + b] = blk;
+                    }
+                }
+                DeviceArray<int32_t> d_sel(h_sel);
+
+                auto run_at_kv = [&](int kv_len) -> std::vector<uint16_t> {
+                    DeviceArray<uint16_t> d_out(static_cast<std::size_t>(k_tokens) * k_hq * k_d);
+                    attn::GqaPrefill pf{};
+                    pf.q = d_q.get();
+                    pf.format = fmt;
+                    pkv.bind(pf);
+                    pf.tokens = k_tokens;
+                    pf.pos0 = kv_len - k_tokens;
+                    pf.kv_len = kv_len;
+                    pf.selected_blocks = d_sel.get();
+                    pf.top_blocks = top_b;
+                    pf.compress_ratio = k_cr;
+                    pf.budget_tokens = top_b * k_cr;
+                    pf.out = d_out.get();
+                    pf.shape = k_shape;
+                    pf.block_table = d_bt.get();
+                    pf.max_pages = kv_len / attn::k_kv_page_tokens;
+                    perf::RequestScope scope;
+                    attn::gqa_prefill(pf, gpu.stream.get());
+                    gpu.sync();
+                    for (int i = 0; i < scope.note_count; ++i) {
+                        SEPPIA_TEST_CHECK(scope.notes[static_cast<std::size_t>(i)].tag !=
+                                          "gqa_i8tc_fallback");
+                    }
+                    return d_out.download();
+                };
+
+                const auto out_bm = run_at_kv(k_kv_bm);
+                const auto out_edge = run_at_kv(kv_edge);
+                const auto out_hash = run_at_kv(k_kv_hash);
+                SEPPIA_TEST_CHECK(std::memcmp(out_bm.data(), out_edge.data(),
+                                              out_bm.size() * sizeof(uint16_t)) == 0);
+                SEPPIA_TEST_CHECK(std::memcmp(out_bm.data(), out_hash.data(),
+                                              out_bm.size() * sizeof(uint16_t)) == 0);
+            }
+            std::printf("  gqa_prefill_sparse_bitmap_vs_hash_exact %s (32K/%dK/303K): PASS (memcmp==0)\n",
+                        std::string(kv::name_of(fmt)).c_str(), kv_edge / 1024);
+        }
+    }
+    vram.check_clean("gqa_prefill_sparse_bitmap_vs_hash_exact_parity");
+}
+
 void test_gqa_and_qsa_u16_top_blocks_2048(const GpuContext& gpu) {
     VramScope vram;
     {
@@ -4249,6 +4353,7 @@ int main(int argc, char** argv) {
         test_qsa_wave_r6a_dispatch_and_slots(gpu, fast);
         test_qsa_select_dynamic_aux_and_visit_table(gpu);
         test_gqa_prefill_sparse_long_ctx_300k_1m_i8_fp8(gpu);
+        test_gqa_prefill_sparse_bitmap_vs_hash_exact_parity(gpu);
         test_gqa_and_qsa_u16_top_blocks_2048(gpu);
         if (fast) return;
 

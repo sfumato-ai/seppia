@@ -24,7 +24,7 @@ struct GqaSparseU8Fp8Smem {
     static constexpr int k_qmask_off = k_ptok_off + k_pf_u8_kv_tile * 4;
     static constexpr int k_buf_end = k_qmask_off + k_pf_u8_kv_tile * 4;
     static constexpr int k_buf_bytes =
-        k_buf_end > k_pf_u8_htbl_bytes ? k_buf_end : k_pf_u8_htbl_bytes;
+        k_buf_end > k_pf_u8_max_bm_blocks ? k_buf_end : k_pf_u8_max_bm_blocks;
     static constexpr int k_ulist_off = k_buf_bytes;
     static constexpr int k_ulist_bytes = k_pf_u8_max_unique * 4;
     static constexpr int k_bkt_off = k_ulist_off + k_ulist_bytes;
@@ -33,6 +33,7 @@ struct GqaSparseU8Fp8Smem {
 };
 
 static_assert(GqaSparseU8Fp8Smem::k_bytes <= 86016);
+static_assert(GqaSparseU8Fp8Smem::k_buf_bytes >= k_pf_u8_max_bm_blocks);
 static_assert(GqaSparseU8Fp8Smem::k_buf_bytes >= k_pf_u8_htbl_bytes);
 static_assert(GqaSparseU8Fp8Smem::k_tile_bytes >= k_pf_u8_nw * 8 * k_gqa_d);
 static_assert(GqaSparseU8Fp8Smem::k_tile_bytes >= k_pf_u8_nw * 2 * k_gqa_d * sizeof(float));
@@ -149,9 +150,10 @@ gqa_prefill_sparse_grouped_u8_fp8tc_kernel(
     for (int b_start = 0; b_start < top_blocks; b_start += k_qsa_grouped_max_top_blocks) {
         const int b_count = min(k_qsa_grouped_max_top_blocks, top_blocks - b_start);
         const bool is_last_chunk = (b_start + b_count >= top_blocks);
-        const int n_unique = build_sparse_u8_union_list<k_pf_u8_max_unique>(
-            reinterpret_cast<uint32_t*>(s_k), u_list, s_bkt, selected_blocks, qi_base, n_q, kv_len,
-            top_blocks, cr_shift, cr_mask, tid, warp, lane, b_start, b_count);
+        const int n_unique =
+            build_sparse_u8_union_list<k_pf_u8_max_bm_blocks, k_pf_u8_max_unique>(
+                reinterpret_cast<uint32_t*>(s_k), u_list, s_bkt, selected_blocks, qi_base, n_q,
+                kv_len, top_blocks, cr_shift, cr_mask, tid, warp, lane, b_start, b_count);
         const int n_u_tiles = (n_unique + blocks_per_tile - 1) / blocks_per_tile;
         const int total_tiles = n_u_tiles + (is_last_chunk ? n_tail_tiles : 0);
 
