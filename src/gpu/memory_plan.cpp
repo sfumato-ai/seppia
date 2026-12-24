@@ -29,7 +29,9 @@ constexpr int k_min_ctx_tokens = 16;
 constexpr std::size_t k_max_park_bounce_bytes = std::size_t{16} << 20;
 constexpr std::size_t k_prepare_blas_workspace_bytes = std::size_t{32} << 20;
 constexpr std::size_t k_prepare_graph_per_layer_bytes = std::size_t{3} << 20;
+constexpr std::size_t k_prepare_graph_per_layer_per_bucket_bytes = std::size_t{1} << 20;
 constexpr std::size_t k_prepare_drafter_graph_bytes = std::size_t{48} << 20;
+constexpr std::size_t k_prepare_drafter_batch8_graph_bytes = std::size_t{16} << 20;
 
 using checked::add;
 using checked::mul;
@@ -45,6 +47,23 @@ std::size_t sum_bytes(std::initializer_list<std::size_t> terms) {
     std::size_t total_bytes = 0;
     for (const std::size_t term_bytes : terms) total_bytes = add(total_bytes, term_bytes);
     return total_bytes;
+}
+
+std::size_t prepare_graph_bytes(int num_layers, bool use_cuda_graphs, bool has_drafter,
+                                const PoolConfig& pool) {
+    if (num_layers <= 0 || !use_cuda_graphs) return 0;
+    const std::size_t layers = static_cast<std::size_t>(num_layers);
+    const std::size_t extra_buckets =
+        static_cast<std::size_t>(std::max(0, warm_slot_bucket_count(pool.max_slots) - 1));
+    const std::size_t base_bytes = mul(layers, k_prepare_graph_per_layer_bytes);
+    const std::size_t bucket_bytes =
+        mul(mul(layers, extra_buckets), k_prepare_graph_per_layer_per_bucket_bytes);
+    const std::size_t drafter_bytes =
+        has_drafter
+            ? add(k_prepare_drafter_graph_bytes,
+                  pool.neural_slots >= 8 ? k_prepare_drafter_batch8_graph_bytes : std::size_t{0})
+            : std::size_t{0};
+    return sum_bytes({base_bytes, bucket_bytes, drafter_bytes});
 }
 
 std::size_t find_reclaim_bytes(const PlanRequest& request, int device_id) noexcept {
@@ -918,14 +937,7 @@ struct PlannerState {
             (footprint.num_layers > 0 && request.charge_blas_workspace)
                 ? k_prepare_blas_workspace_bytes
                 : std::size_t{0};
-        const std::size_t prepare_graph_bytes =
-            (footprint.num_layers > 0 && request.use_cuda_graphs)
-                ? add(mul(static_cast<std::size_t>(footprint.num_layers),
-                          k_prepare_graph_per_layer_bytes),
-                      request.has_drafter ? k_prepare_drafter_graph_bytes : std::size_t{0})
-                : std::size_t{0};
-        const std::size_t runtime_prepare_bytes =
-            sum_bytes({park_bounce_bytes, prepare_blas_bytes, prepare_graph_bytes});
+        const std::size_t fixed_prepare_bytes = add(park_bounce_bytes, prepare_blas_bytes);
 
         const auto score_pool = [&](const PoolConfig& pool_candidate, bool should_publish) {
             const int protected_slots = std::min(active_target, pool_candidate.max_slots);
@@ -952,8 +964,11 @@ struct PlannerState {
             prepare_costs.resize(load_cost_count);
             const int verify_rows =
                 std::max(pool_candidate.max_spec_verify_rows, pool_candidate.max_slots);
+            const std::size_t graph_prepare_bytes = prepare_graph_bytes(
+                footprint.num_layers, request.use_cuda_graphs, request.has_drafter, pool_candidate);
             const std::size_t working_bytes = sum_bytes(
-                {base_scratch_bytes, runtime_prepare_bytes, inventory.stage_bytes,
+                {base_scratch_bytes, fixed_prepare_bytes, graph_prepare_bytes,
+                 inventory.stage_bytes,
                  mul(pool_candidate.max_slots, footprint.bytes_per_slot_state),
                  mul(pool_candidate.checkpoint_slots, footprint.bytes_per_checkpoint),
                  mul(verify_rows, footprint.bytes_per_verify_row),

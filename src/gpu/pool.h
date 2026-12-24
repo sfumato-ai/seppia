@@ -5,6 +5,18 @@
 
 namespace seppia::gpu {
 
+inline constexpr std::array<int, 7> k_slot_buckets = {1, 2, 4, 8, 16, 32, 64};
+
+constexpr int warm_slot_bucket_count(int max_slots) noexcept {
+    if (max_slots <= 1) return 1;
+    int count = 0;
+    for (int bucket : k_slot_buckets) {
+        ++count;
+        if (bucket >= max_slots) break;
+    }
+    return count;
+}
+
 inline constexpr std::array<int, 16> k_verify_bucket_rows = {
     1, 2, 4, 6, 8, 12, 16, 20, 24, 32, 48, 64, 80, 96, 112, 128};
 

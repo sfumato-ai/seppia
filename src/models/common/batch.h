@@ -33,8 +33,8 @@ constexpr bool wants_logprobs(const Sampling& s) noexcept {
 inline constexpr int k_max_active_slots = kernels::k_max_active_slots;
 inline constexpr int k_max_spec_verify_rows = kernels::k_max_spec_verify_rows;
 
-inline constexpr std::array<int, 7> k_slot_buckets = {1, 2, 4, 8, 16, 32, 64};
 using gpu::floor_verify_bucket_rows;
+using gpu::k_slot_buckets;
 using gpu::k_verify_bucket_rows;
 
 constexpr int pick_slot_bucket(int active_slots, int max_slots = k_max_active_slots) noexcept {
