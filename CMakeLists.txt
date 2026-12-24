@@ -48,6 +48,7 @@ endif()
 find_package(Threads REQUIRED)
 include(GNUInstallDirs)
 include(CMakePackageConfigHelpers)
+include(CheckCXXCompilerFlag)
 add_subdirectory(third_party)
 
 function(seppia_apply_warnings target)
@@ -281,8 +282,10 @@ seppia_static_library(seppia_models_common_host
   src/models/common/spec/policy.cpp
   src/models/common/spec/suffix.cpp
   src/models/common/spill/avx2.cpp
+  src/models/common/spill/avx2_vnni.cpp
   src/models/common/spill/avx512.cpp
   src/models/common/spill/host.cpp
+  src/models/common/spill/quant_avx2.cpp
   src/models/common/spill/quant_scalar.cpp
   src/models/common/vision/probe.cpp
 )
@@ -290,12 +293,21 @@ if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$")
   if(MSVC)
     set(_sep_avx512_flags /arch:AVX512 /D__F16C__=1 /D__AVX512VNNI__=1 /D__AVX512VBMI__=1 /D__AVX512BF16__=1)
     set(_sep_avx2_flags   /arch:AVX2 /D__F16C__=1)
+    set(_sep_avx2_vnni_flags /arch:AVX2 /D__F16C__=1)
   else()
     set(_sep_avx512_flags -mavx512f -mavx512bw -mavx512vl -mavx512dq -mavx512vnni -mf16c -mfma)
     set(_sep_avx2_flags   -mavx2 -mfma -mf16c -mno-avx512f)
+    check_cxx_compiler_flag("-mavxvnni" SEPPIA_HAS_MAVXVNNI)
+    if(SEPPIA_HAS_MAVXVNNI)
+      set(_sep_avx2_vnni_flags ${_sep_avx2_flags} -mavxvnni)
+    else()
+      set(_sep_avx2_vnni_flags ${_sep_avx2_flags})
+    endif()
   endif()
-  set_source_files_properties(src/models/common/spill/avx512.cpp PROPERTIES COMPILE_OPTIONS "${_sep_avx512_flags}")
-  set_source_files_properties(src/models/common/spill/avx2.cpp   PROPERTIES COMPILE_OPTIONS "${_sep_avx2_flags}")
+  set_source_files_properties(src/models/common/spill/avx512.cpp     PROPERTIES COMPILE_OPTIONS "${_sep_avx512_flags}")
+  set_source_files_properties(src/models/common/spill/avx2.cpp       PROPERTIES COMPILE_OPTIONS "${_sep_avx2_flags}")
+  set_source_files_properties(src/models/common/spill/quant_avx2.cpp PROPERTIES COMPILE_OPTIONS "${_sep_avx2_flags}")
+  set_source_files_properties(src/models/common/spill/avx2_vnni.cpp  PROPERTIES COMPILE_OPTIONS "${_sep_avx2_vnni_flags}")
 endif()
 target_link_libraries(seppia_models_common_host PUBLIC seppia_core_host seppia_gpu_host seppia_edit_host seppia_lora_host seppia_weights seppia_text)
 target_link_libraries(seppia_models_common_host PRIVATE nlohmann_json::nlohmann_json)
