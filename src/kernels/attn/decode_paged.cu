@@ -16,7 +16,8 @@ namespace {
 constexpr int k_pg_nt = 128;
 constexpr int k_pg_nw = k_pg_nt / 32;
 constexpr int k_pg_page = 16;
-constexpr int k_pg_max_rows = 16;
+constexpr int k_pg_tile_rows = 16;
+constexpr int k_pg_max_rows = k_max_spec_verify_rows;
 
 template <bool Full>
 __device__ __forceinline__ void eval_conv_and_norm_step(
@@ -68,13 +69,14 @@ __device__ __forceinline__ void eval_conv_and_norm_step(
 
 template <bool Full, bool IsFp8>
 __global__ void __launch_bounds__(k_pg_nt, 4)
-decode_paged_std_kernel(DecodePaged p, uint32_t zero_opaque) {
+decode_paged_std_kernel(DecodePaged p, int cap_rows, uint32_t zero_opaque) {
     static_assert(Full || !IsFp8);
+    extern __shared__ __align__(16) char smc[];
+    auto* const s_k_cur = reinterpret_cast<uint16_t*>(smc);
+    auto* const s_v_cur = s_k_cur + static_cast<std::size_t>(cap_rows) * k_d;
     __shared__ alignas(16) float s_q[k_gqa][k_d];
     __shared__ alignas(16) float s_rel[k_gqa][k_rel_dim];
     __shared__ float s_sink[k_gqa];
-    __shared__ alignas(16) uint16_t s_k_cur[k_pg_max_rows][k_d];
-    __shared__ alignas(16) uint16_t s_v_cur[k_pg_max_rows][k_d];
     __shared__ alignas(16) float s_red_o[k_pg_nw][k_gqa][k_d];
     __shared__ float s_red_m[k_pg_nw][k_gqa];
     __shared__ float s_red_l[k_pg_nw][k_gqa];
@@ -105,7 +107,7 @@ decode_paged_std_kernel(DecodePaged p, uint32_t zero_opaque) {
     const int pos0 = s_meta[1];
     const int row0 = s_meta[2];
     const int raw_rows = 1 + (s_meta[3] > 0 ? s_meta[3] : 0);
-    const int n_rows = raw_rows < k_pg_max_rows ? raw_rows : k_pg_max_rows;
+    const int n_rows = raw_rows < cap_rows ? raw_rows : cap_rows;
     const int proj_cols = Full ? k_proj_cols_full : k_proj_cols_sliding;
     float* const conv_k = p.conv_k_state_base + static_cast<int64_t>(slot_id) * p.conv_slot_stride_elems;
     float* const conv_v = p.conv_v_state_base + static_cast<int64_t>(slot_id) * p.conv_slot_stride_elems;
@@ -151,8 +153,8 @@ decode_paged_std_kernel(DecodePaged p, uint32_t zero_opaque) {
                     vf[e] = fp8x::e4m3_round(round_bf16(vf[e]));
                 }
             }
-            store_bf16x4(&s_k_cur[d][4 * lane], kf);
-            store_bf16x4(&s_v_cur[d][4 * lane], vf);
+            store_bf16x4(s_k_cur + static_cast<std::size_t>(d) * k_d + 4 * lane, kf);
+            store_bf16x4(s_v_cur + static_cast<std::size_t>(d) * k_d + 4 * lane, vf);
             if (p.kv_stash != nullptr) {
                 auto* const stash = static_cast<uint16_t*>(p.kv_stash);
                 const int64_t r = static_cast<int64_t>(row);
@@ -291,8 +293,8 @@ decode_paged_std_kernel(DecodePaged p, uint32_t zero_opaque) {
 
         for (int j = warp; j <= d; j += k_pg_nw) {
             float kf[4], vf[4];
-            load_bf16x4(&s_k_cur[j][4 * lane], kf);
-            load_bf16x4(&s_v_cur[j][4 * lane], vf);
+            load_bf16x4(s_k_cur + static_cast<std::size_t>(j) * k_d + 4 * lane, kf);
+            load_bf16x4(s_v_cur + static_cast<std::size_t>(j) * k_d + 4 * lane, vf);
             attend_kv(d - j, kf, vf);
         }
 
@@ -338,8 +340,8 @@ decode_paged_std_kernel(DecodePaged p, uint32_t zero_opaque) {
         for (int d = warp; d < n_rows; d += k_pg_nw) {
             const int pos = pos0 + d;
             float kf[4], vf[4];
-            load_bf16x4(&s_k_cur[d][4 * lane], kf);
-            load_bf16x4(&s_v_cur[d][4 * lane], vf);
+            load_bf16x4(s_k_cur + static_cast<std::size_t>(d) * k_d + 4 * lane, kf);
+            load_bf16x4(s_v_cur + static_cast<std::size_t>(d) * k_d + 4 * lane, vf);
             if constexpr (Full) {
                 const int lp = pos >> 4;
                 if (lp < 0 || lp >= p.max_pages_per_slot) continue;
@@ -393,7 +395,14 @@ decode_paged_std_kernel(DecodePaged p, uint32_t zero_opaque) {
 
 template <class Codec>
 __global__ void __launch_bounds__(k_pg_nt, 2)
-decode_paged_lb_kernel(DecodePaged p, uint32_t zero_opaque) {
+decode_paged_lb_kernel(DecodePaged p, int cap_rows, uint32_t zero_opaque) {
+    static_assert((Codec::k_key_block_bytes % 16) == 0 && (Codec::k_val_block_bytes % 16) == 0);
+    constexpr std::size_t k_kb_stride = Codec::k_key_block_bytes;
+    constexpr std::size_t k_vb_stride = Codec::k_val_block_bytes;
+    const int n_own_cap_blks = (cap_rows + k_lb_blk - 1) / k_lb_blk;
+    extern __shared__ __align__(16) char smc[];
+    char* const s_kimg = smc;
+    char* const s_vimg = s_kimg + static_cast<std::size_t>(n_own_cap_blks) * k_kb_stride;
     __shared__ alignas(16) __half s_qh[8][k_d + 8];
     __shared__ alignas(16) float s_qsum[8];
     __shared__ alignas(16) float s_rel[k_gqa][k_rel_dim];
@@ -401,8 +410,6 @@ decode_paged_lb_kernel(DecodePaged p, uint32_t zero_opaque) {
     __shared__ alignas(16) float s_red_o[k_pg_nw][k_gqa][k_d];
     __shared__ float s_red_m[k_pg_nw][k_gqa];
     __shared__ float s_red_l[k_pg_nw][k_gqa];
-    __shared__ alignas(16) char s_kimg[Codec::k_key_block_bytes];
-    __shared__ alignas(16) char s_vimg[Codec::k_val_block_bytes];
     __shared__ int s_meta[4];
 
     const int b = static_cast<int>(blockIdx.x);
@@ -419,10 +426,12 @@ decode_paged_lb_kernel(DecodePaged p, uint32_t zero_opaque) {
         s_meta[2] = s.offset_rows;
         s_meta[3] = s.draft_tokens;
     }
-    for (int i = tid; i < static_cast<int>(Codec::k_key_block_bytes / 4); i += k_pg_nt) {
+    const int k_words = static_cast<int>((static_cast<std::size_t>(n_own_cap_blks) * k_kb_stride) / 4);
+    const int v_words = static_cast<int>((static_cast<std::size_t>(n_own_cap_blks) * k_vb_stride) / 4);
+    for (int i = tid; i < k_words; i += k_pg_nt) {
         reinterpret_cast<uint32_t*>(s_kimg)[i] = 0u;
     }
-    for (int i = tid; i < static_cast<int>(Codec::k_val_block_bytes / 4); i += k_pg_nt) {
+    for (int i = tid; i < v_words; i += k_pg_nt) {
         reinterpret_cast<uint32_t*>(s_vimg)[i] = 0u;
     }
     __syncthreads();
@@ -436,7 +445,7 @@ decode_paged_lb_kernel(DecodePaged p, uint32_t zero_opaque) {
     const int pos0 = s_meta[1];
     const int row0 = s_meta[2];
     const int raw_rows = 1 + (s_meta[3] > 0 ? s_meta[3] : 0);
-    const int n_rows = raw_rows < k_pg_max_rows ? raw_rows : k_pg_max_rows;
+    const int n_rows = raw_rows < cap_rows ? raw_rows : cap_rows;
     float* const conv_k = p.conv_k_state_base + static_cast<int64_t>(slot_id) * p.conv_slot_stride_elems;
     float* const conv_v = p.conv_v_state_base + static_cast<int64_t>(slot_id) * p.conv_slot_stride_elems;
     const int32_t* const bt =
@@ -481,8 +490,12 @@ decode_paged_lb_kernel(DecodePaged p, uint32_t zero_opaque) {
                 store_bf16x4(stash + ((r * 2 + 0) * k_hkv + g) * k_d + 4 * lane, kf);
                 store_bf16x4(stash + ((r * 2 + 1) * k_hkv + g) * k_d + 4 * lane, vf);
             }
-            Codec::pack_k_warp(kf, lane, d, s_kimg);
-            Codec::pack_v_warp(vf, lane, d, s_vimg);
+            const int own_blk = d >> 4;
+            const int own_sub = d & 15;
+            Codec::pack_k_warp(kf, lane, own_sub,
+                               s_kimg + static_cast<std::size_t>(own_blk) * k_kb_stride);
+            Codec::pack_v_warp(vf, lane, own_sub,
+                               s_vimg + static_cast<std::size_t>(own_blk) * k_vb_stride);
         }
         if (!p.read_only_verify) {
             reinterpret_cast<float4*>(conv_k + 0 * k_conv_c + g * k_d)[lane] = ks0;
@@ -545,14 +558,20 @@ decode_paged_lb_kernel(DecodePaged p, uint32_t zero_opaque) {
         LbSoft<1> st;
         st.init([](int) { return 0.0f; }, lane);
 
-        if (warp == 0) {
+        const int n_own_blks = (d >> 4) + 1;
+        for (int ob = warp; ob < n_own_blks; ob += k_pg_nw) {
             typename Codec::BlockRegs own;
-            own.template load<false, l2::Evict::first>(s_kimg, s_vimg, lane, 0ull);
+            own.template load<false, l2::Evict::first>(
+                s_kimg + static_cast<std::size_t>(ob) * k_kb_stride,
+                s_vimg + static_cast<std::size_t>(ob) * k_vb_stride, lane, 0ull);
+            const int own_base = ob * k_lb_blk;
             attend_lb_block<Codec, 1>(
                 own, [&](int, int kk, int h) { return qf[kk][h]; },
                 [&](int key, int qrow, float sc) -> float {
-                    if (qrow >= k_gqa || key > d) return -INFINITY;
-                    const int dist = d - key;
+                    if (qrow >= k_gqa) return -INFINITY;
+                    const int j = own_base + key;
+                    if (j > d) return -INFINITY;
+                    const int dist = d - j;
                     if (dist < k_rel_extent) {
                         float bias = 0.0f;
 #pragma unroll
@@ -676,8 +695,12 @@ decode_paged_lb_kernel(DecodePaged p, uint32_t zero_opaque) {
             char* const v_blk = static_cast<char*>(p.v_cache) +
                                 static_cast<int64_t>(phys) * p.v_page_stride_bytes +
                                 static_cast<int64_t>(g) * Codec::k_val_block_bytes;
-            Codec::copy_k_slot(s_kimg, d, k_blk, sub, lane);
-            Codec::copy_v_slot(s_vimg, d, v_blk, sub, lane);
+            const int src_blk = d >> 4;
+            const int src_sub = d & 15;
+            Codec::copy_k_slot(s_kimg + static_cast<std::size_t>(src_blk) * k_kb_stride, src_sub,
+                               k_blk, sub, lane);
+            Codec::copy_v_slot(s_vimg + static_cast<std::size_t>(src_blk) * k_vb_stride, src_sub,
+                               v_blk, sub, lane);
         }
     }
     pdl_launch_dependents();
@@ -685,14 +708,14 @@ decode_paged_lb_kernel(DecodePaged p, uint32_t zero_opaque) {
 
 template <int BK, int BV>
 __global__ void __launch_bounds__(k_pg_nt, 2)
-decode_paged_seal_kernel(DecodePaged p, uint32_t zero_opaque) {
+decode_paged_seal_kernel(DecodePaged p, int cap_rows, uint32_t zero_opaque) {
     extern __shared__ __align__(16) char smc[];
     auto* const s_lut = reinterpret_cast<uint16_t*>(smc);
+    auto* const s_k_cur = reinterpret_cast<uint16_t*>(smc + k_seal_lut_bytes);
+    auto* const s_v_cur = s_k_cur + static_cast<std::size_t>(cap_rows) * k_d;
     __shared__ alignas(16) float s_q[k_gqa][k_d];
     __shared__ alignas(16) float s_rel[k_gqa][k_rel_dim];
     __shared__ float s_sink[k_gqa];
-    __shared__ alignas(16) uint16_t s_k_cur[k_pg_max_rows][k_d];
-    __shared__ alignas(16) uint16_t s_v_cur[k_pg_max_rows][k_d];
     __shared__ alignas(16) float s_red_o[k_pg_nw][k_gqa][k_d];
     __shared__ float s_red_m[k_pg_nw][k_gqa];
     __shared__ float s_red_l[k_pg_nw][k_gqa];
@@ -724,7 +747,7 @@ decode_paged_seal_kernel(DecodePaged p, uint32_t zero_opaque) {
     const int pos0 = s_meta[1];
     const int row0 = s_meta[2];
     const int raw_rows = 1 + (s_meta[3] > 0 ? s_meta[3] : 0);
-    const int n_rows = raw_rows < k_pg_max_rows ? raw_rows : k_pg_max_rows;
+    const int n_rows = raw_rows < cap_rows ? raw_rows : cap_rows;
     float* const conv_k = p.conv_k_state_base + static_cast<int64_t>(slot_id) * p.conv_slot_stride_elems;
     float* const conv_v = p.conv_v_state_base + static_cast<int64_t>(slot_id) * p.conv_slot_stride_elems;
     auto* const k_sink = reinterpret_cast<uint16_t*>(
@@ -766,8 +789,8 @@ decode_paged_seal_kernel(DecodePaged p, uint32_t zero_opaque) {
             }
             rotate_seal(kf, lane);
             rotate_seal(vf, lane);
-            store_bf16x4(&s_k_cur[d][4 * lane], kf);
-            store_bf16x4(&s_v_cur[d][4 * lane], vf);
+            store_bf16x4(s_k_cur + static_cast<std::size_t>(d) * k_d + 4 * lane, kf);
+            store_bf16x4(s_v_cur + static_cast<std::size_t>(d) * k_d + 4 * lane, vf);
             if (p.kv_stash != nullptr) {
                 auto* const stash = static_cast<uint16_t*>(p.kv_stash);
                 const int64_t r = static_cast<int64_t>(row);
@@ -924,8 +947,8 @@ decode_paged_seal_kernel(DecodePaged p, uint32_t zero_opaque) {
 
         for (int j = warp; j <= d; j += k_pg_nw) {
             float kf[4], vf[4];
-            load_bf16x4(&s_k_cur[j][4 * lane], kf);
-            load_bf16x4(&s_v_cur[j][4 * lane], vf);
+            load_bf16x4(s_k_cur + static_cast<std::size_t>(j) * k_d + 4 * lane, kf);
+            load_bf16x4(s_v_cur + static_cast<std::size_t>(j) * k_d + 4 * lane, vf);
             attend_kv(d - j, kf, vf);
         }
 
@@ -975,8 +998,10 @@ decode_paged_seal_kernel(DecodePaged p, uint32_t zero_opaque) {
     if (!p.read_only_verify) {
         for (int d = warp; d < n_rows; d += k_pg_nw) {
             const int pos = pos0 + d;
-            const uint2 k4 = reinterpret_cast<const uint2*>(&s_k_cur[d][0])[lane];
-            const uint2 v4 = reinterpret_cast<const uint2*>(&s_v_cur[d][0])[lane];
+            const uint2 k4 =
+                reinterpret_cast<const uint2*>(s_k_cur + static_cast<std::size_t>(d) * k_d)[lane];
+            const uint2 v4 =
+                reinterpret_cast<const uint2*>(s_v_cur + static_cast<std::size_t>(d) * k_d)[lane];
             if (pos < k_seal_sink) {
                 const int64_t off = (static_cast<int64_t>(g) * k_seal_sink + pos) * k_d;
                 reinterpret_cast<uint2*>(k_sink + off)[lane] = k4;
@@ -998,6 +1023,8 @@ void decode_paged_impl(const DecodePaged& args, const gpu::Facts&, const gpu::Pa
                        Stream stream) {
     SEPPIA_CHECK(args.bucket_slots >= 0 && args.bucket_slots <= k_max_active_slots,
                  "attn::decode_paged: invalid bucket_slots");
+    SEPPIA_CHECK(args.max_rows >= 0 && args.max_rows <= k_pg_max_rows,
+                 "attn::decode_paged: invalid max_rows");
     if (args.bucket_slots == 0) return;
     SEPPIA_CHECK(args.proj && args.slots_dev && args.q_scale && args.r_scale && args.rel_proj &&
                      args.k_conv && args.v_conv && args.conv_k_state_base &&
@@ -1020,35 +1047,46 @@ void decode_paged_impl(const DecodePaged& args, const gpu::Facts&, const gpu::Pa
     auto cu_stream = static_cast<cudaStream_t>(stream);
     const dim3 grid(static_cast<unsigned>(a.bucket_slots), static_cast<unsigned>(k_hkv));
     const bool use_pdl = pdl_device_enabled();
+    const int cap_rows =
+        (a.max_rows > 0) ? math::align_up(a.max_rows, k_pg_tile_rows) : k_pg_max_rows;
+    const std::size_t kv_cur_smem =
+        static_cast<std::size_t>(cap_rows) * 2u * k_d * sizeof(uint16_t);
 
     if (a.window > 0) {
         SEPPIA_CHECK(a.format == kv::Format::bf16 && a.kpos_base != nullptr,
                      "attn::decode_paged: sliding requires bf16 + kpos_base");
-        CUDA_CHECK(pdl_launch(decode_paged_std_kernel<false, false>, grid, dim3(k_pg_nt), 0,
-                              cu_stream, use_pdl, a, 0u));
+        auto fn = decode_paged_std_kernel<false, false>;
+        set_dynamic_smem_once(fn, kv_cur_smem);
+        CUDA_CHECK(pdl_launch(fn, grid, dim3(k_pg_nt), kv_cur_smem, cu_stream, use_pdl, a,
+                              cap_rows, 0u));
         return;
     }
 
     SEPPIA_CHECK(a.block_tables && a.max_pages_per_slot > 0,
                  "attn::decode_paged: full layer requires block_tables");
     if (a.format == kv::Format::bf16) {
-        CUDA_CHECK(pdl_launch(decode_paged_std_kernel<true, false>, grid, dim3(k_pg_nt), 0,
-                              cu_stream, use_pdl, a, 0u));
+        auto fn = decode_paged_std_kernel<true, false>;
+        set_dynamic_smem_once(fn, kv_cur_smem);
+        CUDA_CHECK(pdl_launch(fn, grid, dim3(k_pg_nt), kv_cur_smem, cu_stream, use_pdl, a,
+                              cap_rows, 0u));
         return;
     }
     if (a.format == kv::Format::fp8) {
-        CUDA_CHECK(pdl_launch(decode_paged_std_kernel<true, true>, grid, dim3(k_pg_nt), 0,
-                              cu_stream, use_pdl, a, 0u));
+        auto fn = decode_paged_std_kernel<true, true>;
+        set_dynamic_smem_once(fn, kv_cur_smem);
+        CUDA_CHECK(pdl_launch(fn, grid, dim3(k_pg_nt), kv_cur_smem, cu_stream, use_pdl, a,
+                              cap_rows, 0u));
         return;
     }
     if (kv::is_sealed(a.format)) {
         SEPPIA_CHECK(a.aux_cache && a.k_sink_base && a.v_sink_base && a.k_win_base && a.v_win_base,
                      "attn::decode_paged: sealed format requires aux/sink/win");
         auto run_seal = [&](auto bk_c, auto bv_c) {
-            constexpr std::size_t smem = static_cast<std::size_t>(k_seal_lut_bytes);
+            const std::size_t smem = static_cast<std::size_t>(k_seal_lut_bytes) + kv_cur_smem;
             auto fn = decode_paged_seal_kernel<decltype(bk_c)::value, decltype(bv_c)::value>;
             set_dynamic_smem_once(fn, smem);
-            CUDA_CHECK(pdl_launch(fn, grid, dim3(k_pg_nt), smem, cu_stream, use_pdl, a, 0u));
+            CUDA_CHECK(pdl_launch(fn, grid, dim3(k_pg_nt), smem, cu_stream, use_pdl, a, cap_rows,
+                                  0u));
         };
         if (a.format == kv::Format::seal4) {
             run_seal(std::integral_constant<int, 4>{}, std::integral_constant<int, 4>{});
@@ -1063,8 +1101,11 @@ void decode_paged_impl(const DecodePaged& args, const gpu::Facts&, const gpu::Pa
     }
     dispatch_lb_format(a.format, [&](auto codec) {
         using Codec = decltype(codec);
-        CUDA_CHECK(pdl_launch(decode_paged_lb_kernel<Codec>, grid, dim3(k_pg_nt), 0, cu_stream,
-                              use_pdl, a, 0u));
+        const std::size_t n_own_blks = static_cast<std::size_t>(cap_rows / k_lb_blk);
+        const std::size_t smem = n_own_blks * (Codec::k_key_block_bytes + Codec::k_val_block_bytes);
+        auto fn = decode_paged_lb_kernel<Codec>;
+        set_dynamic_smem_once(fn, smem);
+        CUDA_CHECK(pdl_launch(fn, grid, dim3(k_pg_nt), smem, cu_stream, use_pdl, a, cap_rows, 0u));
     });
 }
 
