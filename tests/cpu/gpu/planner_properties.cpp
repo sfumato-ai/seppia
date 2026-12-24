@@ -629,13 +629,16 @@ void audit_wddm_profile_dual_gpu_and_outliers(AuditReport& r) {
                                  std::size_t{128}}) {
         const gpu::DeviceSnapshot d = make_gpu_by_vram(vram_gib);
         const gpu::Profile pr = gpu::pick(d.facts, gpu::Preset::auto_pick, {}, tiny_vis.cfg);
+        gpu::PlanRequest cap_req{};
+        cap_req.ctx = pr.ctx;
+        const int eff_cap = cap_req.context_limit(tiny_vis.fp, d.facts.vram_bytes).tokens;
         if (prev_cap > 0) {
             std::ostringstream os;
-            os << "vram=" << vram_gib << "G auto_fit ctx=" << pr.ctx.tokens
+            os << "vram=" << vram_gib << "G auto_fit ctx=" << eff_cap
                << " < smaller GPU " << prev_cap;
-            b_prof_ctx.record(pr.ctx.tokens >= prev_cap, os.str());
+            b_prof_ctx.record(eff_cap >= prev_cap, os.str());
         }
-        prev_cap = pr.ctx.tokens;
+        prev_cap = eff_cap;
         if (vram_gib == 24) {
             b_prof_vis.record(pr.vision_mode != gpu::VisionMode::off,
                               "24GB gpu::pick forced vision_mode=off on 4B resident vision model");

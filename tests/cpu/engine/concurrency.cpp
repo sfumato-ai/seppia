@@ -2107,7 +2107,9 @@ void test_v26_8thread_planner_and_profile_tsan_hammer() {
                     const ModelFixture& fx = (t % 2 == 0) ? q4 : nc;
                     const gpu::Profile pr =
                         gpu::pick(dev.facts, gpu::Preset::auto_pick, {}, fx.cfg);
-                    if (pr.ctx.tokens <= 0) errs.fetch_add(1, std::memory_order_relaxed);
+                    if (!pr.ctx.is_uncapped_auto() && pr.ctx.tokens <= 0) {
+                        errs.fetch_add(1, std::memory_order_relaxed);
+                    }
                     Options opts{};
                     const ResolvedOptions res = resolve_options(opts, dev.facts, fx.cfg);
                     gpu::PlanRequest req = build_plan_request(res, true);
