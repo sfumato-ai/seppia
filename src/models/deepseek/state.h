@@ -110,6 +110,7 @@ struct RuntimeState {
     kernels::attn::mla::LatentKvFormat kv_fmt = kernels::attn::mla::LatentKvFormat::fp8_fp4;
     int max_ctx = 0;
     int max_batch = k_step_batch_tokens;
+    int prefill_chunk_tokens = k_prefill_chunk_tokens;
     int pos = 0;
     int ring_slots = k_window_ring_slots;
 
@@ -157,7 +158,8 @@ struct RuntimeState {
     bool kv_fallback_noted = false;
 
     RuntimeState(const ModelConfig& cfg, const Schedule& sched, kv::Format req_fmt, int max_ctx,
-                 int max_batch, std::size_t scratch_bytes, Stream main_stream);
+                 int max_batch, int prefill_chunk_tokens, std::size_t scratch_bytes,
+                 Stream main_stream);
     ~RuntimeState() noexcept;
     RuntimeState(const RuntimeState&) = delete;
     RuntimeState& operator=(const RuntimeState&) = delete;

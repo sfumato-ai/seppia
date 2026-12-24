@@ -13,6 +13,7 @@
 #include <cstdio>
 #include <cstring>
 #include <limits>
+#include <string>
 #include <string_view>
 #include <vector>
 
@@ -924,149 +925,148 @@ bool test_seal_sparse_tight_vram_planned_scratch(GpuContext& ctx, Rng& rng, bool
     bool ok = true;
     {
         constexpr attn::GqaShape k_shape{16, 2, 256};
-    constexpr int k_phys_pages = 256;
-    constexpr int k_phys_tokens = k_phys_pages * attn::k_kv_page_tokens;
-    constexpr int k_cr = 4;
-    constexpr int k_top_blocks = 512;
-    constexpr int k_budget = k_top_blocks * k_cr;
-    constexpr int k_q_tokens = 16;
-    const int kv_len = fast ? 8192 : 1048576;
-    const int pos0 = kv_len - k_q_tokens;
-    const int max_pages = kv_len / attn::k_kv_page_tokens;
-    const int n_pool_blocks = pos0 / k_cr;
+        constexpr int k_phys_pages = 256;
+        constexpr int k_phys_tokens = k_phys_pages * attn::k_kv_page_tokens;
+        constexpr int k_cr = 4;
+        constexpr int k_top_blocks = 512;
+        constexpr int k_budget = k_top_blocks * k_cr;
+        constexpr int k_q_tokens = 16;
+        const int kv_len = fast ? 8192 : 1048576;
+        const int pos0 = kv_len - k_q_tokens;
+        const int max_pages = kv_len / attn::k_kv_page_tokens;
+        const int n_pool_blocks = pos0 / k_cr;
 
-    std::vector<int32_t> h_bt(static_cast<std::size_t>(max_pages));
-    for (int p = 0; p < max_pages; ++p) h_bt[static_cast<std::size_t>(p)] = p % k_phys_pages;
-    DeviceArray<int32_t> d_bt(h_bt);
+        std::vector<int32_t> h_bt(static_cast<std::size_t>(max_pages));
+        for (int p = 0; p < max_pages; ++p) h_bt[static_cast<std::size_t>(p)] = p % k_phys_pages;
+        DeviceArray<int32_t> d_bt(h_bt);
 
-    const std::vector<float> kh =
-        randn_bf16(rng, static_cast<std::size_t>(k_phys_tokens) * k_shape.kv_heads * k_shape.head_dim, 0.4);
-    const std::vector<float> vh =
-        randn_bf16(rng, static_cast<std::size_t>(k_phys_tokens) * k_shape.kv_heads * k_shape.head_dim, 0.4);
-    const std::vector<float> qh =
-        randn_bf16(rng, static_cast<std::size_t>(k_q_tokens) * k_shape.q_heads * k_shape.head_dim, 0.4);
-    DeviceArray<uint16_t> d_k_in(to_bf16(kh));
-    DeviceArray<uint16_t> d_v_in(to_bf16(vh));
-    DeviceArray<uint16_t> d_q(to_bf16(qh));
+        const std::vector<float> kh =
+            randn_bf16(rng, static_cast<std::size_t>(k_phys_tokens) * k_shape.kv_heads * k_shape.head_dim, 0.4);
+        const std::vector<float> vh =
+            randn_bf16(rng, static_cast<std::size_t>(k_phys_tokens) * k_shape.kv_heads * k_shape.head_dim, 0.4);
+        const std::vector<float> qh =
+            randn_bf16(rng, static_cast<std::size_t>(k_q_tokens) * k_shape.q_heads * k_shape.head_dim, 0.4);
+        DeviceArray<uint16_t> d_k_in(to_bf16(kh));
+        DeviceArray<uint16_t> d_v_in(to_bf16(vh));
+        DeviceArray<uint16_t> d_q(to_bf16(qh));
 
-    std::vector<int32_t> h_sel(static_cast<std::size_t>(k_q_tokens) * k_top_blocks);
-    const int stride = std::max(1, n_pool_blocks / (k_top_blocks + 32));
-    for (int q_i = 0; q_i < k_q_tokens; ++q_i) {
-        const int base = (q_i * 7) % stride;
-        for (int b = 0; b < k_top_blocks; ++b) {
-            const int blk = std::min(n_pool_blocks - 1, base + b * stride);
-            h_sel[static_cast<std::size_t>(q_i) * k_top_blocks + b] = blk;
-        }
-    }
-    DeviceArray<int32_t> d_sel(h_sel);
-
-    for (kv::Format fmt : {kv::Format::seal42, kv::Format::seal4}) {
-        const std::size_t k_bytes =
-            attn::gqa_k_bytes(fmt, k_phys_tokens, k_shape.kv_heads, k_shape.head_dim);
-        const std::size_t v_bytes =
-            attn::gqa_v_bytes(fmt, k_phys_tokens, k_shape.kv_heads, k_shape.head_dim);
-        const std::size_t a_bytes =
-            attn::gqa_aux_bytes(fmt, k_phys_tokens, k_shape.kv_heads, k_shape.head_dim);
-        DeviceArray<uint8_t> dk(k_bytes);
-        DeviceArray<uint8_t> dv(v_bytes);
-        DeviceArray<uint8_t> da(a_bytes);
-        DeviceArray<uint16_t> dks(attn::gqa_seal_sink_bytes(k_shape.kv_heads, k_shape.head_dim) / 2);
-        DeviceArray<uint16_t> dvs(attn::gqa_seal_sink_bytes(k_shape.kv_heads, k_shape.head_dim) / 2);
-        DeviceArray<uint16_t> dkw(attn::gqa_seal_win_bytes(k_shape.kv_heads, k_shape.head_dim) / 2);
-        DeviceArray<uint16_t> dvw(attn::gqa_seal_win_bytes(k_shape.kv_heads, k_shape.head_dim) / 2);
-
-        attn::GqaPackKv pk{};
-        pk.format = fmt;
-        pk.k = d_k_in.get();
-        pk.v = d_v_in.get();
-        pk.tokens = k_phys_tokens;
-        pk.pos0 = 0;
-        pk.k_cache = dk.get();
-        pk.v_cache = dv.get();
-        pk.aux_cache = da.get();
-        pk.k_sink = dks.get();
-        pk.v_sink = dvs.get();
-        pk.k_win = dkw.get();
-        pk.v_win = dvw.get();
-        pk.shape = k_shape;
-        attn::gqa_pack_kv(pk, ctx.stream.get());
-
-        const std::size_t ws_bytes = attn::gqa_prefill_scratch_bytes(fmt, kv_len, k_shape);
-        SEPPIA_TEST_CHECK(ws_bytes > 0);
-        DeviceArray<uint8_t> d_ws(ws_bytes);
-        DeviceArray<uint16_t> d_out_planned(
-            static_cast<std::size_t>(k_q_tokens) * k_shape.q_heads * k_shape.head_dim);
-        DeviceArray<uint16_t> d_out_inline(d_out_planned.count());
-
-        attn::GqaPrefill pf{};
-        pf.q = d_q.get();
-        pf.format = fmt;
-        pf.k_cache = dk.get();
-        pf.v_cache = dv.get();
-        pf.aux_cache = da.get();
-        pf.k_sink = dks.get();
-        pf.v_sink = dvs.get();
-        pf.k_win = dkw.get();
-        pf.v_win = dvw.get();
-        pf.tokens = k_q_tokens;
-        pf.pos0 = pos0;
-        pf.kv_len = kv_len;
-        pf.selected_blocks = d_sel.get();
-        pf.top_blocks = k_top_blocks;
-        pf.compress_ratio = k_cr;
-        pf.budget_tokens = k_budget;
-        pf.shape = k_shape;
-        pf.block_table = d_bt.get();
-        pf.max_pages = max_pages;
-
-        // Portable in-process RAII VRAM pressure guard leaving <= 128 MiB free.
-        cuda::DeviceBuffer vram_pressure;
-        if (!fast) {
-            if (const auto info = cuda::try_device_vram_info(0)) {
-                constexpr std::size_t k_leave_bytes = std::size_t{128} << 20;
-                if (info->free_bytes > k_leave_bytes + (std::size_t{64} << 20)) {
-                    vram_pressure = cuda::DeviceBuffer(info->free_bytes - k_leave_bytes);
-                }
+        std::vector<int32_t> h_sel(static_cast<std::size_t>(k_q_tokens) * k_top_blocks);
+        const int stride = std::max(1, n_pool_blocks / (k_top_blocks + 32));
+        for (int q_i = 0; q_i < k_q_tokens; ++q_i) {
+            const int base = (q_i * 7) % stride;
+            for (int b = 0; b < k_top_blocks; ++b) {
+                const int blk = std::min(n_pool_blocks - 1, base + b * stride);
+                h_sel[static_cast<std::size_t>(q_i) * k_top_blocks + b] = blk;
             }
         }
+        DeviceArray<int32_t> d_sel(h_sel);
 
-        {
-            perf::RequestScope req_scope;
-            pf.scratch = d_ws.get();
-            pf.scratch_bytes = ws_bytes;
-            pf.out = d_out_planned.get();
-            attn::gqa_prefill(pf, ctx.stream.get());
-            ctx.sync();
-            int fallback_hits = 0;
-            for (int i = 0; i < req_scope.note_count; ++i) {
-                if (req_scope.notes[static_cast<std::size_t>(i)].tag == "seal_unpack_fallback") {
-                    ++fallback_hits;
+        for (kv::Format fmt : {kv::Format::seal42, kv::Format::seal4}) {
+            const std::size_t k_bytes =
+                attn::gqa_k_bytes(fmt, k_phys_tokens, k_shape.kv_heads, k_shape.head_dim);
+            const std::size_t v_bytes =
+                attn::gqa_v_bytes(fmt, k_phys_tokens, k_shape.kv_heads, k_shape.head_dim);
+            const std::size_t a_bytes =
+                attn::gqa_aux_bytes(fmt, k_phys_tokens, k_shape.kv_heads, k_shape.head_dim);
+            DeviceArray<uint8_t> dk(k_bytes);
+            DeviceArray<uint8_t> dv(v_bytes);
+            DeviceArray<uint8_t> da(a_bytes);
+            DeviceArray<uint16_t> dks(attn::gqa_seal_sink_bytes(k_shape.kv_heads, k_shape.head_dim) / 2);
+            DeviceArray<uint16_t> dvs(attn::gqa_seal_sink_bytes(k_shape.kv_heads, k_shape.head_dim) / 2);
+            DeviceArray<uint16_t> dkw(attn::gqa_seal_win_bytes(k_shape.kv_heads, k_shape.head_dim) / 2);
+            DeviceArray<uint16_t> dvw(attn::gqa_seal_win_bytes(k_shape.kv_heads, k_shape.head_dim) / 2);
+
+            attn::GqaPackKv pk{};
+            pk.format = fmt;
+            pk.k = d_k_in.get();
+            pk.v = d_v_in.get();
+            pk.tokens = k_phys_tokens;
+            pk.pos0 = 0;
+            pk.k_cache = dk.get();
+            pk.v_cache = dv.get();
+            pk.aux_cache = da.get();
+            pk.k_sink = dks.get();
+            pk.v_sink = dvs.get();
+            pk.k_win = dkw.get();
+            pk.v_win = dvw.get();
+            pk.shape = k_shape;
+            attn::gqa_pack_kv(pk, ctx.stream.get());
+
+            const std::size_t ws_bytes = attn::gqa_prefill_scratch_bytes(fmt, kv_len, k_shape);
+            SEPPIA_TEST_CHECK(ws_bytes > 0);
+            DeviceArray<uint8_t> d_ws(ws_bytes);
+            DeviceArray<uint16_t> d_out_planned(
+                static_cast<std::size_t>(k_q_tokens) * k_shape.q_heads * k_shape.head_dim);
+            DeviceArray<uint16_t> d_out_inline(d_out_planned.count());
+
+            attn::GqaPrefill pf{};
+            pf.q = d_q.get();
+            pf.format = fmt;
+            pf.k_cache = dk.get();
+            pf.v_cache = dv.get();
+            pf.aux_cache = da.get();
+            pf.k_sink = dks.get();
+            pf.v_sink = dvs.get();
+            pf.k_win = dkw.get();
+            pf.v_win = dvw.get();
+            pf.tokens = k_q_tokens;
+            pf.pos0 = pos0;
+            pf.kv_len = kv_len;
+            pf.selected_blocks = d_sel.get();
+            pf.top_blocks = k_top_blocks;
+            pf.compress_ratio = k_cr;
+            pf.budget_tokens = k_budget;
+            pf.shape = k_shape;
+            pf.block_table = d_bt.get();
+            pf.max_pages = max_pages;
+
+            cuda::DeviceBuffer vram_pressure;
+            if (!fast) {
+                if (const auto info = cuda::try_device_vram_info(0)) {
+                    constexpr std::size_t k_leave_bytes = std::size_t{128} << 20;
+                    if (info->free_bytes > k_leave_bytes + (std::size_t{64} << 20)) {
+                        vram_pressure = cuda::DeviceBuffer(info->free_bytes - k_leave_bytes);
+                    }
                 }
             }
-            SEPPIA_TEST_EQ(fallback_hits, 0);
-        }
 
-        vram_pressure.reset();
-        {
-            perf::RequestScope inline_scope;
-            pf.scratch = nullptr;
-            pf.scratch_bytes = 0;
-            pf.out = d_out_inline.get();
-            attn::gqa_prefill(pf, ctx.stream.get());
-            ctx.sync();
-        }
+            {
+                perf::RequestScope req_scope;
+                pf.scratch = d_ws.get();
+                pf.scratch_bytes = ws_bytes;
+                pf.out = d_out_planned.get();
+                attn::gqa_prefill(pf, ctx.stream.get());
+                ctx.sync();
+                int fallback_hits = 0;
+                for (int i = 0; i < req_scope.note_count; ++i) {
+                    if (req_scope.notes[static_cast<std::size_t>(i)].tag == "seal_unpack_fallback") {
+                        ++fallback_hits;
+                    }
+                }
+                SEPPIA_TEST_EQ(fallback_hits, 0);
+            }
 
-        const auto got = bf16_download(d_out_planned);
-        const auto ref_f32 = bf16_download(d_out_inline);
-        const auto ref = to_f64(ref_f32);
-        const double rl2 = rel_l2(got, ref);
-        const double mabs = max_abs(got, ref);
-        const bool pass = (rl2 < 1e-2 && mabs < 2e-2);
-        std::printf("%s seal_sparse_planned %s kv_len=%d ws=%.1fMiB rel_l2=%.5f max_abs=%.5f\n",
-                    pass ? "PASS" : "FAIL", std::string(kv::name_of(fmt)).c_str(), kv_len,
-                    static_cast<double>(ws_bytes) / (1024.0 * 1024.0), rl2, mabs);
-        ok &= pass;
-    }
+            vram_pressure.reset();
+            {
+                perf::RequestScope inline_scope;
+                pf.scratch = nullptr;
+                pf.scratch_bytes = 0;
+                pf.out = d_out_inline.get();
+                attn::gqa_prefill(pf, ctx.stream.get());
+                ctx.sync();
+            }
+
+            const auto got = bf16_download(d_out_planned);
+            const auto ref_f32 = bf16_download(d_out_inline);
+            const auto ref = to_f64(ref_f32);
+            const double rl2 = rel_l2(got, ref);
+            const double mabs = max_abs(got, ref);
+            const bool pass = (rl2 < 1e-2 && mabs < 2e-2);
+            std::printf("%s seal_sparse_planned %s kv_len=%d ws=%.1fMiB rel_l2=%.5f max_abs=%.5f\n",
+                        pass ? "PASS" : "FAIL", std::string(kv::name_of(fmt)).c_str(), kv_len,
+                        static_cast<double>(ws_bytes) / (1024.0 * 1024.0), rl2, mabs);
+            ok &= pass;
+        }
     }
     vram.check_clean("seal_sparse_tight_vram_planned_scratch");
     return ok;

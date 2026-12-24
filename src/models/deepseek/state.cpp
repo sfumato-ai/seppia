@@ -25,17 +25,19 @@ kernels::attn::mla::LatentKvFormat resolve_kv_fmt(kv::Format req, bool& noted) {
 }  // namespace
 
 RuntimeState::RuntimeState(const ModelConfig& c, const Schedule& sched, kv::Format req_fmt,
-                           int ctx_tokens, int max_b, std::size_t scratch_bytes,
+                           int ctx_tokens, int max_b, int chunk_tokens, std::size_t scratch_bytes,
                            Stream main_st)
     : cfg(c),
       schedule(sched),
       max_ctx(ctx_tokens),
       max_batch(max_b),
+      prefill_chunk_tokens(resolve_prefill_chunk_tokens(chunk_tokens)),
       ring_slots(k_window_ring_slots),
       scratch(scratch_bytes),
       main_stream(main_st) {
     kv_fmt = resolve_kv_fmt(req_fmt, kv_fallback_noted);
-    SEPPIA_CHECK(ctx_tokens > 0 && max_batch > 0, "deepseek::RuntimeState: invalid dims");
+    SEPPIA_CHECK(ctx_tokens > 0 && max_batch > 0 && prefill_chunk_tokens > 0,
+                 "deepseek::RuntimeState: invalid dims");
     side_stream = cuda::OwnedStream::create();
     fork_ev = cuda::Event::create();
     join_ev = cuda::Event::create();
@@ -83,9 +85,10 @@ RuntimeState::RuntimeState(const ModelConfig& c, const Schedule& sched, kv::Form
         kv_sources.push_back(std::move(src));
     }
 
+    const int chunk_cap = std::max(max_batch, prefill_chunk_tokens);
     const int block_sz = cfg.candidate_block_size > 0 ? cfg.candidate_block_size : k_candidate_block_size;
     l20_block_mask_stride = std::max(1, (max_comp_any + block_sz - 1) / block_sz);
-    l20_block_mask_dev = cuda::DeviceBuffer(static_cast<std::size_t>(std::max(max_batch, 256)) *
+    l20_block_mask_dev = cuda::DeviceBuffer(static_cast<std::size_t>(chunk_cap) *
                                             static_cast<std::size_t>(l20_block_mask_stride));
     CUDA_CHECK(cudaMemsetAsync(l20_block_mask_dev.data(), 1, l20_block_mask_dev.bytes(), main_stream));
 
@@ -96,7 +99,7 @@ RuntimeState::RuntimeState(const ModelConfig& c, const Schedule& sched, kv::Form
     carry_pre_dev = cuda::DeviceBuffer(static_cast<std::size_t>(max_batch) *
                                        static_cast<std::size_t>(hc) * sizeof(float));
 
-    const std::size_t nvme_idx_elems = static_cast<std::size_t>(256) *
+    const std::size_t nvme_idx_elems = static_cast<std::size_t>(chunk_cap) *
                                        static_cast<std::size_t>(std::max(1, cfg.top_k));
     const std::size_t nvme_idx_bytes = nvme_idx_elems * sizeof(int32_t);
     nvme_slot_idx_dev = cuda::DeviceBuffer(nvme_idx_bytes);
@@ -130,7 +133,7 @@ RuntimeState::~RuntimeState() noexcept {
 
 void RuntimeState::reserve_engram_stages(std::span<const std::size_t> row_bytes_per_table) {
     const std::size_t n = std::min(engram_stages.size(), row_bytes_per_table.size());
-    const std::size_t min_tokens = static_cast<std::size_t>(std::max(max_batch, 256));
+    const std::size_t min_tokens = static_cast<std::size_t>(std::max(max_batch, prefill_chunk_tokens));
     for (std::size_t i = 0; i < n; ++i) {
         if (row_bytes_per_table[i] == 0) continue;
         const std::size_t bytes =

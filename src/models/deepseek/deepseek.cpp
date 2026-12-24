@@ -167,11 +167,12 @@ std::size_t DeepSeekRuntime::estimate_state_non_kv_bytes(int ctx_tokens) const n
                                          static_cast<std::size_t>(mc.head_dim) * sizeof(float));
     }
     const int chunk_tokens = resolve_prefill_chunk_tokens(cfg_.profile.prefill_chunk_tokens);
+    const int chunk_cap = std::max(k_max_b, chunk_tokens);
     const int block_sz =
         mc.candidate_block_size > 0 ? mc.candidate_block_size : k_candidate_block_size;
     const std::size_t mask_stride =
         static_cast<std::size_t>(std::max(1, (max_comp_any + block_sz - 1) / block_sz));
-    total = vram::sat_add(total, static_cast<std::size_t>(chunk_tokens) * mask_stride);
+    total = vram::sat_add(total, static_cast<std::size_t>(chunk_cap) * mask_stride);
 
     const int hc = mc.hc_count > 0 ? mc.hc_count : k_hc_count;
     total = vram::sat_add(total, static_cast<std::size_t>(k_max_b) * static_cast<std::size_t>(hc) *
@@ -187,7 +188,7 @@ std::size_t DeepSeekRuntime::estimate_state_non_kv_bytes(int ctx_tokens) const n
             const std::size_t rb =
                 weights_->layers[static_cast<std::size_t>(lid)].engram_host.row_bytes();
             total = vram::sat_add(
-                total, static_cast<std::size_t>(chunk_tokens) *
+                total, static_cast<std::size_t>(chunk_cap) *
                            static_cast<std::size_t>(k_engram_total_heads) * rb);
         }
     }
@@ -209,7 +210,8 @@ void DeepSeekRuntime::ensure_state() {
         measure_scratch_bytes(*weights_, cfg_.facts, cfg_.profile.precision.paths,
                               chunk_tokens, max_ctx_);
     state_ = std::make_unique<RuntimeState>(weights_->cfg, schedule_, kv_format_, max_ctx_,
-                                            k_step_batch_tokens, scratch_bytes, stream_.get());
+                                            k_step_batch_tokens, chunk_tokens, scratch_bytes,
+                                            stream_.get());
     reserve_state_engram_stages();
     mapped_kv_pages_ = (max_ctx_ + 15) / 16;
 }

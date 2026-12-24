@@ -652,10 +652,10 @@ __device__ __forceinline__ int build_sparse_u8_union_list(
                         const uint32_t m1 = (w >> 8) & 0xFFu;
                         const uint32_t m2 = (w >> 16) & 0xFFu;
                         const uint32_t m3 = (w >> 24) & 0xFFu;
-                        if (m0 != 0u && pos < MaxUnique) u_list[pos++] = (blk0 << 8) | m0;
-                        if (m1 != 0u && pos < MaxUnique) u_list[pos++] = ((blk0 + 1u) << 8) | m1;
-                        if (m2 != 0u && pos < MaxUnique) u_list[pos++] = ((blk0 + 2u) << 8) | m2;
-                        if (m3 != 0u && pos < MaxUnique) u_list[pos++] = ((blk0 + 3u) << 8) | m3;
+                        if (m0 != 0u && pos < static_cast<uint32_t>(MaxUnique)) u_list[pos++] = (blk0 << 8) | m0;
+                        if (m1 != 0u && pos < static_cast<uint32_t>(MaxUnique)) u_list[pos++] = ((blk0 + 1u) << 8) | m1;
+                        if (m2 != 0u && pos < static_cast<uint32_t>(MaxUnique)) u_list[pos++] = ((blk0 + 2u) << 8) | m2;
+                        if (m3 != 0u && pos < static_cast<uint32_t>(MaxUnique)) u_list[pos++] = ((blk0 + 3u) << 8) | m3;
                     }
                 }
             }
@@ -706,7 +706,7 @@ __device__ __forceinline__ int build_sparse_u8_union_list(
             while (hit_mask != 0u) {
                 const int r = __ffs(hit_mask) - 1;
                 hit_mask &= hit_mask - 1u;
-                if (pos < MaxUnique) u_list[pos++] = scratch[r * k_pf_u8_nt + tid];
+                if (pos < static_cast<uint32_t>(MaxUnique)) u_list[pos++] = scratch[r * k_pf_u8_nt + tid];
             }
             __syncthreads();
 

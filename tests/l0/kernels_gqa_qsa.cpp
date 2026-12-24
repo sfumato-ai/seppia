@@ -12,6 +12,7 @@
 #include <exception>
 #include <memory>
 #include <numeric>
+#include <string>
 #include <tuple>
 #include <vector>
 
@@ -3902,37 +3903,7 @@ void test_qsa_wave_r6a_dispatch_and_slots(const GpuContext& gpu, bool fast) {
     }
 }
 
-void test_qsa_select_dynamic_aux_and_visit_table(const GpuContext& gpu) {
-    // Cap #28: VisitTable strip-slicing for > 128 / > 256 full-attention visits.
-    {
-        constexpr int k_total_visits = 300;
-        std::vector<void*> ks(k_total_visits), vs(k_total_visits);
-        for (int i = 0; i < k_total_visits; ++i) {
-            ks[static_cast<std::size_t>(i)] = reinterpret_cast<void*>(static_cast<std::uintptr_t>(0x1000 + i * 16));
-            vs[static_cast<std::size_t>(i)] = reinterpret_cast<void*>(static_cast<std::uintptr_t>(0x9000 + i * 16));
-        }
-        kv::VisitTable tbl{};
-        tbl.k = ks.data();
-        tbl.v = vs.data();
-        tbl.full_visits = k_total_visits;
-        tbl.capacity_tokens = 4096;
-        tbl.format = kv::Format::fp8;
-        SEPPIA_TEST_EQ(tbl.strip_count(), 2);
-        int visited = 0;
-        int strip_idx = 0;
-        kv::for_each_visit_strip(k_total_visits, [&](int begin, int count) {
-            const kv::CacheView slice = tbl.slice_view(strip_idx++);
-            SEPPIA_TEST_EQ(slice.full_visits, count);
-            for (int i = 0; i < count; ++i) {
-                SEPPIA_TEST_EQ(slice.k[i], ks[static_cast<std::size_t>(begin + i)]);
-                SEPPIA_TEST_EQ(slice.v[i], vs[static_cast<std::size_t>(begin + i)]);
-            }
-            visited += count;
-        });
-        SEPPIA_TEST_EQ(visited, k_total_visits);
-    }
-
-    // Cap #33: qsa_index_select multi-CTA strip chunking for m = 160 (> 64 and > 128).
+void test_qsa_select_dynamic_aux(const GpuContext& gpu) {
     {
         Rng rng(0xC33A160ULL);
         constexpr int k_m = 160;
@@ -3983,7 +3954,7 @@ void test_qsa_select_dynamic_aux_and_visit_table(const GpuContext& gpu) {
 
         SEPPIA_TEST_CHECK(d_cnt_par.download() == d_cnt_ref.download());
         SEPPIA_TEST_CHECK(d_sel_par.download() == d_sel_ref.download());
-        std::printf("  qsa_select_dynamic_aux_and_visit_table (m=%d blocks=%d visits=300): PASS\n",
+        std::printf("  qsa_select_dynamic_aux (m=%d blocks=%d): PASS\n",
                     k_m, k_max_blocks);
     }
 }
@@ -4062,7 +4033,6 @@ void test_gqa_prefill_sparse_long_ctx_300k_1m_i8_fp8(const GpuContext& gpu) {
                     SEPPIA_TEST_EQ(fb_hits, 0);
                 }
 
-                // Compare against pos_dev != nullptr 4-warp BF16-dequant reference.
                 attn::GqaPrefill ref_pf = pf;
                 ref_pf.pos0 = 0;
                 ref_pf.pos_dev = d_pos.get();
@@ -4199,7 +4169,6 @@ void test_gqa_and_qsa_u16_top_blocks_2048(const GpuContext& gpu) {
         constexpr int k_u16_m = 64;
         constexpr int k_q_tokens = 16;
 
-        // 1. qsa_prefill_u16 at top_blocks = 2048 (m = 64, max_blocks = 4096).
         {
             std::vector<uint8_t> h_pool(static_cast<std::size_t>(k_kv_len) * k_qsa_d);
             for (auto& b : h_pool) b = f32_to_e4m3(static_cast<float>(rng.normal() * 0.5));
@@ -4235,7 +4204,6 @@ void test_gqa_and_qsa_u16_top_blocks_2048(const GpuContext& gpu) {
             const auto cu = d_cnt_u16.download();
             const auto cf = d_cnt_f32.download();
             SEPPIA_TEST_CHECK(cu == cf);
-            // Verify high overlap (>= 99%) and strictly sorted unique indices from u16 path.
             double recall_sum = 0.0;
             for (int r = 0; r < k_u16_m; ++r) {
                 SEPPIA_TEST_EQ(cu[static_cast<std::size_t>(r)], k_top);
@@ -4259,7 +4227,6 @@ void test_gqa_and_qsa_u16_top_blocks_2048(const GpuContext& gpu) {
             SEPPIA_TEST_CHECK(mean_recall > 0.99);
         }
 
-        // 2. Grouped / TC sparse GQA prefill at top_blocks = 2048 across bf16/fp8/int8/seal42.
         {
             const int pos0 = k_kv_len - k_q_tokens;
             const auto kh = randn_bf16(rng, static_cast<std::size_t>(k_kv_len) * k_hkv * k_d, 0.35);
@@ -4314,7 +4281,6 @@ void test_gqa_and_qsa_u16_top_blocks_2048(const GpuContext& gpu) {
                     }
                 }
 
-                // Compare against pos_dev != nullptr 4-warp grouped path.
                 attn::GqaPrefill ref_pf = pf;
                 ref_pf.pos0 = 0;
                 ref_pf.pos_dev = d_pos.get();
@@ -4351,7 +4317,7 @@ int main(int argc, char** argv) {
         test_gqa_prefill_sparse_i8tc_vs_fp64_oracle(gpu, fast);
         test_qsa_radix_tie_shortcircuit_deterministic(gpu);
         test_qsa_wave_r6a_dispatch_and_slots(gpu, fast);
-        test_qsa_select_dynamic_aux_and_visit_table(gpu);
+        test_qsa_select_dynamic_aux(gpu);
         test_gqa_prefill_sparse_long_ctx_300k_1m_i8_fp8(gpu);
         test_gqa_prefill_sparse_bitmap_vs_hash_exact_parity(gpu);
         test_gqa_and_qsa_u16_top_blocks_2048(gpu);

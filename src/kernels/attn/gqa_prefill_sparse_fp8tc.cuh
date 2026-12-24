@@ -254,185 +254,185 @@ gqa_prefill_sparse_grouped_u8_fp8tc_kernel(
 
 #pragma unroll 1
         for (int tile = 0; tile < total_tiles; ++tile) {
-        const bool has_next = (tile + 1 < total_tiles);
-        cp_async_wait<0>();
-        __syncthreads();
+            const bool has_next = (tile + 1 < total_tiles);
+            cp_async_wait<0>();
+            __syncthreads();
 
-        stage_v_tile64();
+            stage_v_tile64();
 
-        uint32_t rmask[4];
-        uint32_t any_mask = 0u;
-#pragma unroll
-        for (int sub = 0; sub < 4; ++sub) {
-            const uint32_t qm_lane = (lane < 16) ? s_qmask[sub * 16 + lane] : 0u;
-            rmask[sub] = __ballot_sync(0xFFFFFFFFu, lane < 16 && (((qm_lane >> warp) & 1u) != 0u));
-            any_mask |= rmask[sub];
-        }
-        const bool active = (warp < n_q) && (any_mask != 0u);
-
-        float p[4][4];
-        float a0 = 1.0f;
-        float a1 = 1.0f;
-        bool warp_skip_pv = !active;
-        if (active) {
-            float sc[4][4];
-            float trm0 = -INFINITY;
-            float trm1 = -INFINITY;
+            uint32_t rmask[4];
+            uint32_t any_mask = 0u;
 #pragma unroll
             for (int sub = 0; sub < 4; ++sub) {
-                if (rmask[sub] != 0u) {
-                    sc[sub][0] = sc[sub][1] = sc[sub][2] = sc[sub][3] = 0.0f;
-                    const uint8_t* const k_sub = s_k + sub * 16 * k_gqa_d;
-                    uint32_t ka[4];
-                    ldmatrix_x4(ka, k_sub + swz_u8_256(ka_row, ka_c_lo));
-#pragma unroll
-                    for (int kk = 0; kk < 8; ++kk) {
-                        uint32_t ka_nxt[4];
-                        if (kk + 1 < 8) {
-                            ldmatrix_x4(ka_nxt,
-                                        k_sub + swz_u8_256(ka_row, (kk + 1) * 2 + ka_c_lo));
-                        }
-                        mma_m16n8k32_e4m3(sc[sub], ka, qb[kk][0], qb[kk][1]);
-                        if (kk + 1 < 8) {
-                            ka[0] = ka_nxt[0];
-                            ka[1] = ka_nxt[1];
-                            ka[2] = ka_nxt[2];
-                            ka[3] = ka_nxt[3];
-                        }
-                    }
-                    const float sk_lo = s_ksc[sub * 16 + gid];
-                    const float sk_hi = s_ksc[sub * 16 + gid + 8];
-                    const bool v0 = ((rmask[sub] >> gid) & 1u) != 0u;
-                    const bool v1 = ((rmask[sub] >> (gid + 8)) & 1u) != 0u;
-                    sc[sub][0] = v0 ? (sc[sub][0] * (sq0 * sk_lo)) : -INFINITY;
-                    sc[sub][1] = v0 ? (sc[sub][1] * (sq1 * sk_lo)) : -INFINITY;
-                    sc[sub][2] = v1 ? (sc[sub][2] * (sq0 * sk_hi)) : -INFINITY;
-                    sc[sub][3] = v1 ? (sc[sub][3] * (sq1 * sk_hi)) : -INFINITY;
-                    trm0 = fmaxf(trm0, fmaxf(sc[sub][0], sc[sub][2]));
-                    trm1 = fmaxf(trm1, fmaxf(sc[sub][1], sc[sub][3]));
-                } else {
-                    sc[sub][0] = sc[sub][1] = sc[sub][2] = sc[sub][3] = -INFINITY;
-                }
+                const uint32_t qm_lane = (lane < 16) ? s_qmask[sub * 16 + lane] : 0u;
+                rmask[sub] = __ballot_sync(0xFFFFFFFFu, lane < 16 && (((qm_lane >> warp) & 1u) != 0u));
+                any_mask |= rmask[sub];
             }
-            trm0 = fmaxf(trm0, __shfl_xor_sync(0xFFFFFFFFu, trm0, 4));
-            trm0 = fmaxf(trm0, __shfl_xor_sync(0xFFFFFFFFu, trm0, 8));
-            trm0 = fmaxf(trm0, __shfl_xor_sync(0xFFFFFFFFu, trm0, 16));
-            trm1 = fmaxf(trm1, __shfl_xor_sync(0xFFFFFFFFu, trm1, 4));
-            trm1 = fmaxf(trm1, __shfl_xor_sync(0xFFFFFFFFu, trm1, 8));
-            trm1 = fmaxf(trm1, __shfl_xor_sync(0xFFFFFFFFu, trm1, 16));
+            const bool active = (warp < n_q) && (any_mask != 0u);
 
-            // Lossless softmax tile-skip: 2^-24 = 5.96e-8 (1 FP32 ULP << BF16 eps).
-            const bool lane_dead = (tile > 0) && (m0 > -1e29f) && (m1 > -1e29f) &&
-                                   ((trm0 - m0) < k_fp8_skip_log2_thresh) &&
-                                   ((trm1 - m1) < k_fp8_skip_log2_thresh);
-            warp_skip_pv = (__all_sync(0xFFFFFFFFu, lane_dead) != 0);
-            if (!warp_skip_pv) {
-                const float rm0 = fmaxf(m0, trm0);
-                const float rm1 = fmaxf(m1, trm1);
-                const float mref0 = (rm0 == -INFINITY) ? 0.0f : rm0;
-                const float mref1 = (rm1 == -INFINITY) ? 0.0f : rm1;
-                a0 = (m0 == -INFINITY) ? 0.0f : ex2_approx_ftz(m0 - mref0);
-                a1 = (m1 == -INFINITY) ? 0.0f : ex2_approx_ftz(m1 - mref1);
-                m0 = rm0;
-                m1 = rm1;
-                l0 *= a0;
-                l1 *= a1;
-
+            float p[4][4];
+            float a0 = 1.0f;
+            float a1 = 1.0f;
+            bool warp_skip_pv = !active;
+            if (active) {
+                float sc[4][4];
+                float trm0 = -INFINITY;
+                float trm1 = -INFINITY;
 #pragma unroll
                 for (int sub = 0; sub < 4; ++sub) {
                     if (rmask[sub] != 0u) {
-                        p[sub][0] = ex2_approx_ftz(sc[sub][0] - mref0);
-                        p[sub][1] = ex2_approx_ftz(sc[sub][1] - mref1);
-                        p[sub][2] = ex2_approx_ftz(sc[sub][2] - mref0);
-                        p[sub][3] = ex2_approx_ftz(sc[sub][3] - mref1);
-                        l0 += p[sub][0] + p[sub][2];
-                        l1 += p[sub][1] + p[sub][3];
+                        sc[sub][0] = sc[sub][1] = sc[sub][2] = sc[sub][3] = 0.0f;
+                        const uint8_t* const k_sub = s_k + sub * 16 * k_gqa_d;
+                        uint32_t ka[4];
+                        ldmatrix_x4(ka, k_sub + swz_u8_256(ka_row, ka_c_lo));
+#pragma unroll
+                        for (int kk = 0; kk < 8; ++kk) {
+                            uint32_t ka_nxt[4];
+                            if (kk + 1 < 8) {
+                                ldmatrix_x4(ka_nxt,
+                                            k_sub + swz_u8_256(ka_row, (kk + 1) * 2 + ka_c_lo));
+                            }
+                            mma_m16n8k32_e4m3(sc[sub], ka, qb[kk][0], qb[kk][1]);
+                            if (kk + 1 < 8) {
+                                ka[0] = ka_nxt[0];
+                                ka[1] = ka_nxt[1];
+                                ka[2] = ka_nxt[2];
+                                ka[3] = ka_nxt[3];
+                            }
+                        }
+                        const float sk_lo = s_ksc[sub * 16 + gid];
+                        const float sk_hi = s_ksc[sub * 16 + gid + 8];
+                        const bool v0 = ((rmask[sub] >> gid) & 1u) != 0u;
+                        const bool v1 = ((rmask[sub] >> (gid + 8)) & 1u) != 0u;
+                        sc[sub][0] = v0 ? (sc[sub][0] * (sq0 * sk_lo)) : -INFINITY;
+                        sc[sub][1] = v0 ? (sc[sub][1] * (sq1 * sk_lo)) : -INFINITY;
+                        sc[sub][2] = v1 ? (sc[sub][2] * (sq0 * sk_hi)) : -INFINITY;
+                        sc[sub][3] = v1 ? (sc[sub][3] * (sq1 * sk_hi)) : -INFINITY;
+                        trm0 = fmaxf(trm0, fmaxf(sc[sub][0], sc[sub][2]));
+                        trm1 = fmaxf(trm1, fmaxf(sc[sub][1], sc[sub][3]));
                     } else {
-                        p[sub][0] = p[sub][1] = p[sub][2] = p[sub][3] = 0.0f;
+                        sc[sub][0] = sc[sub][1] = sc[sub][2] = sc[sub][3] = -INFINITY;
+                    }
+                }
+                trm0 = fmaxf(trm0, __shfl_xor_sync(0xFFFFFFFFu, trm0, 4));
+                trm0 = fmaxf(trm0, __shfl_xor_sync(0xFFFFFFFFu, trm0, 8));
+                trm0 = fmaxf(trm0, __shfl_xor_sync(0xFFFFFFFFu, trm0, 16));
+                trm1 = fmaxf(trm1, __shfl_xor_sync(0xFFFFFFFFu, trm1, 4));
+                trm1 = fmaxf(trm1, __shfl_xor_sync(0xFFFFFFFFu, trm1, 8));
+                trm1 = fmaxf(trm1, __shfl_xor_sync(0xFFFFFFFFu, trm1, 16));
+
+                // Lossless softmax tile-skip: 2^-24 = 5.96e-8 (1 FP32 ULP << BF16 eps).
+                const bool lane_dead = (tile > 0) && (m0 > -1e29f) && (m1 > -1e29f) &&
+                                       ((trm0 - m0) < k_fp8_skip_log2_thresh) &&
+                                       ((trm1 - m1) < k_fp8_skip_log2_thresh);
+                warp_skip_pv = (__all_sync(0xFFFFFFFFu, lane_dead) != 0);
+                if (!warp_skip_pv) {
+                    const float rm0 = fmaxf(m0, trm0);
+                    const float rm1 = fmaxf(m1, trm1);
+                    const float mref0 = (rm0 == -INFINITY) ? 0.0f : rm0;
+                    const float mref1 = (rm1 == -INFINITY) ? 0.0f : rm1;
+                    a0 = (m0 == -INFINITY) ? 0.0f : ex2_approx_ftz(m0 - mref0);
+                    a1 = (m1 == -INFINITY) ? 0.0f : ex2_approx_ftz(m1 - mref1);
+                    m0 = rm0;
+                    m1 = rm1;
+                    l0 *= a0;
+                    l1 *= a1;
+
+#pragma unroll
+                    for (int sub = 0; sub < 4; ++sub) {
+                        if (rmask[sub] != 0u) {
+                            p[sub][0] = ex2_approx_ftz(sc[sub][0] - mref0);
+                            p[sub][1] = ex2_approx_ftz(sc[sub][1] - mref1);
+                            p[sub][2] = ex2_approx_ftz(sc[sub][2] - mref0);
+                            p[sub][3] = ex2_approx_ftz(sc[sub][3] - mref1);
+                            l0 += p[sub][0] + p[sub][2];
+                            l1 += p[sub][1] + p[sub][3];
+                        } else {
+                            p[sub][0] = p[sub][1] = p[sub][2] = p[sub][3] = 0.0f;
+                        }
                     }
                 }
             }
-        }
 
-        cp_async_wait<0>();
-        const bool all_skip_pv = (__syncthreads_and(warp_skip_pv) != 0);
+            cp_async_wait<0>();
+            const bool all_skip_pv = (__syncthreads_and(warp_skip_pv) != 0);
 
-        if (has_next) stage_k_tile64(tile + 1);
-        if (all_skip_pv) continue;
+            if (has_next) stage_k_tile64(tile + 1);
+            if (all_skip_pv) continue;
 
-        transpose_v_to_vt();
-        __syncthreads();
+            transpose_v_to_vt();
+            __syncthreads();
 
-        if (!warp_skip_pv) {
-            float pmax0 = 0.0f;
-            float pmax1 = 0.0f;
+            if (!warp_skip_pv) {
+                float pmax0 = 0.0f;
+                float pmax1 = 0.0f;
 #pragma unroll
-            for (int sub = 0; sub < 4; ++sub) {
-                if (rmask[sub] != 0u) {
-                    const float sv_lo = s_vsc[sub * 16 + gid];
-                    const float sv_hi = s_vsc[sub * 16 + gid + 8];
-                    p[sub][0] *= sv_lo;
-                    p[sub][1] *= sv_lo;
-                    p[sub][2] *= sv_hi;
-                    p[sub][3] *= sv_hi;
-                    pmax0 = fmaxf(pmax0, fmaxf(p[sub][0], p[sub][2]));
-                    pmax1 = fmaxf(pmax1, fmaxf(p[sub][1], p[sub][3]));
+                for (int sub = 0; sub < 4; ++sub) {
+                    if (rmask[sub] != 0u) {
+                        const float sv_lo = s_vsc[sub * 16 + gid];
+                        const float sv_hi = s_vsc[sub * 16 + gid + 8];
+                        p[sub][0] *= sv_lo;
+                        p[sub][1] *= sv_lo;
+                        p[sub][2] *= sv_hi;
+                        p[sub][3] *= sv_hi;
+                        pmax0 = fmaxf(pmax0, fmaxf(p[sub][0], p[sub][2]));
+                        pmax1 = fmaxf(pmax1, fmaxf(p[sub][1], p[sub][3]));
+                    }
+                }
+                pmax0 = fmaxf(pmax0, __shfl_xor_sync(0xFFFFFFFFu, pmax0, 4));
+                pmax0 = fmaxf(pmax0, __shfl_xor_sync(0xFFFFFFFFu, pmax0, 8));
+                pmax0 = fmaxf(pmax0, __shfl_xor_sync(0xFFFFFFFFu, pmax0, 16));
+                pmax1 = fmaxf(pmax1, __shfl_xor_sync(0xFFFFFFFFu, pmax1, 4));
+                pmax1 = fmaxf(pmax1, __shfl_xor_sync(0xFFFFFFFFu, pmax1, 8));
+                pmax1 = fmaxf(pmax1, __shfl_xor_sync(0xFFFFFFFFu, pmax1, 16));
+
+                const float psc0 = gqa_fp8_scale_f32(pmax0);
+                const float psc1 = gqa_fp8_scale_f32(pmax1);
+                const float ip0 = gqa_fp8_inv_scale(psc0);
+                const float ip1 = gqa_fp8_inv_scale(psc1);
+
+                uint32_t pb[2][2];
+#pragma unroll
+                for (int sub = 0; sub < 4; ++sub) {
+                    const uint32_t u_sub =
+                        (rmask[sub] != 0u)
+                            ? fp8x::f32x4_to_e4m3x4(p[sub][0] * ip0, p[sub][1] * ip1, p[sub][2] * ip0,
+                                                    p[sub][3] * ip1)
+                            : 0u;
+                    const uint32_t w0 = __shfl_sync(0xFFFFFFFFu, u_sub, (g0_shfl + 0) * 4 + src_t4);
+                    const uint32_t w1 = __shfl_sync(0xFFFFFFFFu, u_sub, (g0_shfl + 1) * 4 + src_t4);
+                    const uint32_t w2 = __shfl_sync(0xFFFFFFFFu, u_sub, (g0_shfl + 2) * 4 + src_t4);
+                    const uint32_t w3 = __shfl_sync(0xFFFFFFFFu, u_sub, (g0_shfl + 3) * 4 + src_t4);
+                    pb[sub >> 1][sub & 1] = ((w0 >> byte_sh) & 0xFFu) |
+                                            (((w1 >> byte_sh) & 0xFFu) << 8) |
+                                            (((w2 >> byte_sh) & 0xFFu) << 16) |
+                                            (((w3 >> byte_sh) & 0xFFu) << 24);
+                }
+
+                // 2x dt unroll overlaps ldmatrix_x4 SMEM latency across independent MMA accumulators.
+#pragma unroll
+                for (int dt = 0; dt < k_gqa_d / 16; dt += 2) {
+                    float to0[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+                    float to1[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+                    uint32_t va0[4], va1[4];
+                    ldmatrix_x4(va0, s_vt + swz_u8_64(dt * 16 + ka_row, ka_c_lo));
+                    ldmatrix_x4(va1, s_vt + swz_u8_64((dt + 1) * 16 + ka_row, ka_c_lo));
+                    mma_m16n8k32_e4m3(to0, va0, pb[0][0], pb[0][1]);
+                    mma_m16n8k32_e4m3(to1, va1, pb[0][0], pb[0][1]);
+                    ldmatrix_x4(va0, s_vt + swz_u8_64(dt * 16 + ka_row, 2 + ka_c_lo));
+                    ldmatrix_x4(va1, s_vt + swz_u8_64((dt + 1) * 16 + ka_row, 2 + ka_c_lo));
+                    mma_m16n8k32_e4m3(to0, va0, pb[1][0], pb[1][1]);
+                    mma_m16n8k32_e4m3(to1, va1, pb[1][0], pb[1][1]);
+                    o[dt][0] = fmaf(to0[0], psc0, o[dt][0] * a0);
+                    o[dt][1] = fmaf(to0[1], psc1, o[dt][1] * a1);
+                    o[dt][2] = fmaf(to0[2], psc0, o[dt][2] * a0);
+                    o[dt][3] = fmaf(to0[3], psc1, o[dt][3] * a1);
+                    o[dt + 1][0] = fmaf(to1[0], psc0, o[dt + 1][0] * a0);
+                    o[dt + 1][1] = fmaf(to1[1], psc1, o[dt + 1][1] * a1);
+                    o[dt + 1][2] = fmaf(to1[2], psc0, o[dt + 1][2] * a0);
+                    o[dt + 1][3] = fmaf(to1[3], psc1, o[dt + 1][3] * a1);
                 }
             }
-            pmax0 = fmaxf(pmax0, __shfl_xor_sync(0xFFFFFFFFu, pmax0, 4));
-            pmax0 = fmaxf(pmax0, __shfl_xor_sync(0xFFFFFFFFu, pmax0, 8));
-            pmax0 = fmaxf(pmax0, __shfl_xor_sync(0xFFFFFFFFu, pmax0, 16));
-            pmax1 = fmaxf(pmax1, __shfl_xor_sync(0xFFFFFFFFu, pmax1, 4));
-            pmax1 = fmaxf(pmax1, __shfl_xor_sync(0xFFFFFFFFu, pmax1, 8));
-            pmax1 = fmaxf(pmax1, __shfl_xor_sync(0xFFFFFFFFu, pmax1, 16));
-
-            const float psc0 = gqa_fp8_scale_f32(pmax0);
-            const float psc1 = gqa_fp8_scale_f32(pmax1);
-            const float ip0 = gqa_fp8_inv_scale(psc0);
-            const float ip1 = gqa_fp8_inv_scale(psc1);
-
-            uint32_t pb[2][2];
-#pragma unroll
-            for (int sub = 0; sub < 4; ++sub) {
-                const uint32_t u_sub =
-                    (rmask[sub] != 0u)
-                        ? fp8x::f32x4_to_e4m3x4(p[sub][0] * ip0, p[sub][1] * ip1, p[sub][2] * ip0,
-                                                p[sub][3] * ip1)
-                        : 0u;
-                const uint32_t w0 = __shfl_sync(0xFFFFFFFFu, u_sub, (g0_shfl + 0) * 4 + src_t4);
-                const uint32_t w1 = __shfl_sync(0xFFFFFFFFu, u_sub, (g0_shfl + 1) * 4 + src_t4);
-                const uint32_t w2 = __shfl_sync(0xFFFFFFFFu, u_sub, (g0_shfl + 2) * 4 + src_t4);
-                const uint32_t w3 = __shfl_sync(0xFFFFFFFFu, u_sub, (g0_shfl + 3) * 4 + src_t4);
-                pb[sub >> 1][sub & 1] = ((w0 >> byte_sh) & 0xFFu) |
-                                        (((w1 >> byte_sh) & 0xFFu) << 8) |
-                                        (((w2 >> byte_sh) & 0xFFu) << 16) |
-                                        (((w3 >> byte_sh) & 0xFFu) << 24);
-            }
-
-            // 2x dt unroll overlaps ldmatrix_x4 SMEM latency across independent MMA accumulators.
-#pragma unroll
-            for (int dt = 0; dt < k_gqa_d / 16; dt += 2) {
-                float to0[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-                float to1[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-                uint32_t va0[4], va1[4];
-                ldmatrix_x4(va0, s_vt + swz_u8_64(dt * 16 + ka_row, ka_c_lo));
-                ldmatrix_x4(va1, s_vt + swz_u8_64((dt + 1) * 16 + ka_row, ka_c_lo));
-                mma_m16n8k32_e4m3(to0, va0, pb[0][0], pb[0][1]);
-                mma_m16n8k32_e4m3(to1, va1, pb[0][0], pb[0][1]);
-                ldmatrix_x4(va0, s_vt + swz_u8_64(dt * 16 + ka_row, 2 + ka_c_lo));
-                ldmatrix_x4(va1, s_vt + swz_u8_64((dt + 1) * 16 + ka_row, 2 + ka_c_lo));
-                mma_m16n8k32_e4m3(to0, va0, pb[1][0], pb[1][1]);
-                mma_m16n8k32_e4m3(to1, va1, pb[1][0], pb[1][1]);
-                o[dt][0] = fmaf(to0[0], psc0, o[dt][0] * a0);
-                o[dt][1] = fmaf(to0[1], psc1, o[dt][1] * a1);
-                o[dt][2] = fmaf(to0[2], psc0, o[dt][2] * a0);
-                o[dt][3] = fmaf(to0[3], psc1, o[dt][3] * a1);
-                o[dt + 1][0] = fmaf(to1[0], psc0, o[dt + 1][0] * a0);
-                o[dt + 1][1] = fmaf(to1[1], psc1, o[dt + 1][1] * a1);
-                o[dt + 1][2] = fmaf(to1[2], psc0, o[dt + 1][2] * a0);
-                o[dt + 1][3] = fmaf(to1[3], psc1, o[dt + 1][3] * a1);
-            }
-        }
         }
         __syncthreads();
     }

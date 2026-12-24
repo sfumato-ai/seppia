@@ -211,7 +211,6 @@ NAMESPACE_GPU_BUFFER_RE = re.compile(
     rf"^\s*(?:inline\s+)?(?:const\s+)?{CUDA_RAII_WRAPPED_TYPE_RE}\s+([A-Za-z_]\w*)\s*(?:[={{;\[]|\([^;{{}}]*\)\s*;)"
 )
 FN_SIG_TAIL_RE = re.compile(r"^\s*\([^;{}]*\)\s*(?:const\b|noexcept\b|override\b|final\b|->|\{)")
-NAMESPACE_OPEN_RE = re.compile(r"\bnamespace\b[^{;]*\{")
 UNBOUNDED_PIN_RE = re.compile(
     r"(?:\b(?:PinnedHost|MappedHost)(?:\s+\w+)?\s*[({](?!\s*[)}])"
     r"|\bmake_unique\s*<\s*(?:[\w:]+::)?(?:PinnedHost|MappedHost)\s*>\s*[({](?!\s*[)}])"
