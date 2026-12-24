@@ -117,6 +117,15 @@ CUmemAllocationProp make_prop(int device) noexcept {
     return prop;
 }
 
+void set_access_range(int device, std::uintptr_t address, std::size_t bytes) {
+    if (bytes == 0) return;
+    CUmemAccessDesc access{};
+    access.location = make_prop(device).location;
+    access.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
+    check_driver(driver().mem_set_access(CUdeviceptr(address), bytes, &access, 1),
+                 "cuMemSetAccess");
+}
+
 std::size_t fallback_padded_bytes(std::size_t bytes, std::size_t align_bytes) {
     const std::size_t pad = align_bytes > k_fallback_granularity_bytes ? align_bytes : 0;
     if (bytes > std::numeric_limits<std::size_t>::max() - pad) throw std::bad_alloc();
@@ -189,19 +198,10 @@ VmmChunk::VmmChunk(std::size_t size, int id) : bytes(size), device(id) {
     handle = allocation;
 }
 
-void VmmChunk::map(std::uintptr_t address) {
+void VmmChunk::map_only(std::uintptr_t address) {
     if (address_ || !address || !handle) throw std::logic_error("invalid VMM binding");
-    const auto& cu = driver();
-    CUmemAccessDesc access{};
-    access.location = make_prop(device).location;
-    access.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
-    check_driver(cu.mem_map(CUdeviceptr(address), bytes, 0, handle, 0), "cuMemMap");
+    check_driver(driver().mem_map(CUdeviceptr(address), bytes, 0, handle, 0), "cuMemMap");
     address_ = address;
-    const auto status = cu.mem_set_access(CUdeviceptr(address), bytes, &access, 1);
-    if (status != CUDA_SUCCESS) {
-        unmap();
-        check_driver(status, "cuMemSetAccess");
-    }
 }
 
 void VmmChunk::unmap() {
@@ -384,9 +384,9 @@ void Heap::grow(std::size_t target_bytes, std::size_t chunk_bytes) {
     if (aligned_target <= mapped_bytes_) return;
     const std::size_t remain = aligned_target - mapped_bytes_;
     const std::size_t step =
-        chunk_bytes > 0 ? math::align_up(std::min(chunk_bytes, remain), granularity_bytes_)
-                        : granularity_bytes_;
+        choose_vmm_grow_step_bytes(remain, chunk_bytes, granularity_bytes_, os::k_is_windows);
     const std::size_t prev_chunks = handles_.size();
+    const std::size_t start_offset = mapped_bytes_;
     const std::size_t extra_chunks = math::ceil_div(remain, step);
     const auto target_chunks = checked::add(prev_chunks, extra_chunks);
     handles_.reserve(target_chunks);
@@ -396,11 +396,13 @@ void Heap::grow(std::size_t target_bytes, std::size_t chunk_bytes) {
         while (mapped_bytes_ < aligned_target) {
             const std::size_t delta = std::min(step, aligned_target - mapped_bytes_);
             VmmChunk chunk(delta, device_);
-            chunk.map(checked::add(base_, mapped_bytes_));
+            chunk.map_only(checked::add(base_, mapped_bytes_));
             handles_.push_back(std::move(chunk));
             chunk_bytes_.push_back(delta);
             mapped_bytes_ += delta;
         }
+        set_access_range(device_, checked::add(base_, start_offset), mapped_bytes_ - start_offset);
+        if constexpr (os::k_is_windows) cuda::sync_setup(nullptr);
     } catch (...) {
         unmap_from(prev_chunks);
         throw;
@@ -506,13 +508,16 @@ void Heap::attach_tail_chunks(std::vector<VmmChunk>& chunks) {
     chunk_bytes_.reserve(total_chunks);
     DeviceGuard guard(device_);
     std::size_t mapped_count = 0;
+    const std::size_t start_offset = mapped_bytes_;
     std::size_t cursor = mapped_bytes_;
     try {
         for (auto& chunk : chunks) {
-            chunk.map(checked::add(base_, cursor));
+            chunk.map_only(checked::add(base_, cursor));
             ++mapped_count;
             cursor = checked::add(cursor, chunk.bytes);
         }
+        set_access_range(device_, checked::add(base_, start_offset), cursor - start_offset);
+        if constexpr (os::k_is_windows) cuda::sync_setup(nullptr);
     } catch (...) {
         while (mapped_count) chunks[--mapped_count].unmap();
         throw;

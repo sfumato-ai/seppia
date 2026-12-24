@@ -5,6 +5,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <span>
 #include <utility>
@@ -36,7 +37,7 @@ struct VmmChunk {
 
   private:
     friend class Heap;
-    void map(std::uintptr_t address);
+    void map_only(std::uintptr_t address);
     void unmap();
     void drop();
     void release();
@@ -44,6 +45,33 @@ struct VmmChunk {
     std::uintptr_t address_ = 0;
     admission::Ledger::Grant grant_;
 };
+
+inline constexpr std::size_t k_wddm_max_grow_chunk_bytes = std::size_t{2} << 20;
+
+constexpr std::size_t choose_vmm_grow_step_bytes(std::size_t remain_bytes, std::size_t chunk_bytes,
+                                                 std::size_t granularity_bytes,
+                                                 bool is_windows) noexcept {
+    if (granularity_bytes == 0 || remain_bytes == 0) return 0;
+    std::size_t step = granularity_bytes;
+    if (chunk_bytes > 0) {
+        const std::size_t capped = chunk_bytes < remain_bytes ? chunk_bytes : remain_bytes;
+        const std::size_t rem = capped % granularity_bytes;
+        if (rem == 0) {
+            step = capped;
+        } else if (capped > std::numeric_limits<std::size_t>::max() - (granularity_bytes - rem)) {
+            step = remain_bytes;
+        } else {
+            step = capped + (granularity_bytes - rem);
+        }
+    }
+    if (is_windows) {
+        const std::size_t wddm_cap = granularity_bytes > k_wddm_max_grow_chunk_bytes
+                                         ? granularity_bytes
+                                         : k_wddm_max_grow_chunk_bytes;
+        if (step > wddm_cap) step = wddm_cap;
+    }
+    return step;
+}
 
 std::size_t choose_default_reserve_bytes(std::size_t total_vram_bytes,
                                          std::size_t min_bytes = 0) noexcept;

@@ -1,4 +1,5 @@
 #include "core/admission.h"
+#include "core/heap.h"
 #include "core/bump.h"
 #include "core/checked.h"
 #include "test_support.h"
@@ -437,6 +438,32 @@ void test_ledger_multidevice_and_reentrancy() {
     SEPPIA_TEST_EQ(ledger.inspect(k_pin)->account.owned_bytes, 0u);
 }
 
+void test_vmm_grow_step_wddm_cap() {
+    constexpr std::size_t k_mib = std::size_t{1} << 20;
+    constexpr std::size_t k_2m = 2 * k_mib;
+    constexpr std::size_t k_4m = 4 * k_mib;
+    constexpr std::size_t k_16m = 16 * k_mib;
+    constexpr std::size_t k_64m = 64 * k_mib;
+
+    SEPPIA_TEST_EQ(cuda::choose_vmm_grow_step_bytes(0, k_16m, k_2m, false), 0u);
+    SEPPIA_TEST_EQ(cuda::choose_vmm_grow_step_bytes(k_64m, k_16m, 0, true), 0u);
+
+    SEPPIA_TEST_EQ(cuda::choose_vmm_grow_step_bytes(k_64m, 0, k_2m, false), k_2m);
+    SEPPIA_TEST_EQ(cuda::choose_vmm_grow_step_bytes(k_64m, k_16m, k_2m, false), k_16m);
+    SEPPIA_TEST_EQ(cuda::choose_vmm_grow_step_bytes(k_64m, k_64m, k_2m, false), k_64m);
+    SEPPIA_TEST_EQ(cuda::choose_vmm_grow_step_bytes(k_16m, k_64m, k_2m, false), k_16m);
+    SEPPIA_TEST_EQ(cuda::choose_vmm_grow_step_bytes(k_64m, 3 * k_mib, k_2m, false), k_4m);
+
+    SEPPIA_TEST_EQ(cuda::choose_vmm_grow_step_bytes(k_64m, 0, k_2m, true), k_2m);
+    SEPPIA_TEST_EQ(cuda::choose_vmm_grow_step_bytes(k_64m, k_16m, k_2m, true), k_2m);
+    SEPPIA_TEST_EQ(cuda::choose_vmm_grow_step_bytes(k_64m, k_64m, k_2m, true), k_2m);
+    SEPPIA_TEST_EQ(cuda::choose_vmm_grow_step_bytes(k_64m, k_16m, k_4m, true), k_4m);
+
+    const std::size_t huge = std::numeric_limits<std::size_t>::max();
+    SEPPIA_TEST_EQ(cuda::choose_vmm_grow_step_bytes(huge, huge, k_2m, true), k_2m);
+    SEPPIA_TEST_EQ(cuda::choose_vmm_grow_step_bytes(huge, huge, k_2m, false), huge);
+}
+
 }  // namespace
 
 int main() {
@@ -453,5 +480,6 @@ int main() {
         test_opaque_charge_attribution();
         test_opaque_recovery();
         test_ledger_multidevice_and_reentrancy();
+        test_vmm_grow_step_wddm_cap();
     });
 }
