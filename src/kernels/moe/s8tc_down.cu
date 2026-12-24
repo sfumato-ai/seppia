@@ -311,7 +311,8 @@ moe_down_s8tc_m1_kernel(const uint16_t* __restrict__ act_bf16, const int32_t* __
     const int tile = static_cast<int>(blockIdx.x);
     const int sp = SplitU ? static_cast<int>(blockIdx.y) : 0;
     const int n_sb = inter >> 8;
-    const int n_blks = inter >> 5;
+    constexpr int k_tile_sb = k_moe_s8tc_k_tile_cols >> 8;
+    const int tile_sb_cap = (n_sb < k_tile_sb) ? n_sb : k_tile_sb;
 
     pdl_wait();
     if (warp == 0) {
@@ -336,9 +337,8 @@ moe_down_s8tc_m1_kernel(const uint16_t* __restrict__ act_bf16, const int32_t* __
         const int sb_mid = (n_sb + 1) >> 1;
         const int sb_begin = (kw == 0) ? 0 : sb_mid;
         const int sb_end = (kw == 0) ? sb_mid : n_sb;
-        const int blk_begin = sb_begin * 8;
-        const int blk_cnt = (sb_end - sb_begin) * 8;
-        const std::size_t warp_blks = static_cast<std::size_t>(sb_mid) * 8u;
+        const int split_tile_sb = (sb_mid < k_tile_sb) ? sb_mid : k_tile_sb;
+        const std::size_t warp_blks = static_cast<std::size_t>(split_tile_sb) * 8u;
         const std::size_t warp_q_bytes = warp_blks * 40u;
         uint8_t* w_smem = dyn_smem + static_cast<std::size_t>(warp) * warp_q_bytes;
         auto* w_qs = reinterpret_cast<uint32_t*>(w_smem);
@@ -349,28 +349,35 @@ moe_down_s8tc_m1_kernel(const uint16_t* __restrict__ act_bf16, const int32_t* __
             const int exp_id = uexp[eu];
             if (exp_id >= 0) {
                 const uint16_t* a_row = act_bf16 + static_cast<std::size_t>(eu) * inter;
-                for (int lb = gid; lb < blk_cnt; lb += 8) {
-                    quantize_block32_q8(a_row + (blk_begin + lb) * 32, gth, gmask,
-                                        w_qs + static_cast<std::size_t>(lb) * 8u, w_ds + lb);
-                }
-                __syncwarp();
-
-                auto load_b = [&](int blk, uint32_t& b0, uint32_t& b1) {
-                    if (gid == 0) {
-                        const std::size_t off = static_cast<std::size_t>(blk - blk_begin) * 8u;
-                        b0 = w_qs[off + gth];
-                        b1 = w_qs[off + 4 + gth];
-                    }
-                };
-                auto load_ds = [&](int blk, float2& xd0, float2&) { xd0 = w_ds[blk - blk_begin]; };
-
                 const uint8_t* w_e =
                     w + (static_cast<std::size_t>(exp_id) * exp_strips + tile) * strip_bytes;
 #pragma unroll 1
-                for (int sb = sb_begin; sb < sb_end; ++sb) {
-                    s8tc_mma_tile_sb<k_fmt, true, E>(
-                        w_e + static_cast<std::size_t>(sb) * k_tile_bytes, sb, lane, gid, load_b,
-                        load_ds, acc);
+                for (int sb0 = sb_begin; sb0 < sb_end; sb0 += split_tile_sb) {
+                    const int cur_end = (sb0 + split_tile_sb < sb_end) ? (sb0 + split_tile_sb) : sb_end;
+                    const int blk0 = sb0 * 8;
+                    const int blk_cnt = (cur_end - sb0) * 8;
+                    for (int lb = gid; lb < blk_cnt; lb += 8) {
+                        quantize_block32_q8(a_row + (blk0 + lb) * 32, gth, gmask,
+                                            w_qs + static_cast<std::size_t>(lb) * 8u, w_ds + lb);
+                    }
+                    __syncwarp();
+
+                    auto load_b = [&](int blk, uint32_t& b0, uint32_t& b1) {
+                        if (gid == 0) {
+                            const std::size_t off = static_cast<std::size_t>(blk - blk0) * 8u;
+                            b0 = w_qs[off + gth];
+                            b1 = w_qs[off + 4 + gth];
+                        }
+                    };
+                    auto load_ds = [&](int blk, float2& xd0, float2&) { xd0 = w_ds[blk - blk0]; };
+
+#pragma unroll 1
+                    for (int sb = sb0; sb < cur_end; ++sb) {
+                        s8tc_mma_tile_sb<k_fmt, true, E>(
+                            w_e + static_cast<std::size_t>(sb) * k_tile_bytes, sb, lane, gid,
+                            load_b, load_ds, acc);
+                    }
+                    __syncwarp();
                 }
             }
         }
@@ -400,10 +407,11 @@ moe_down_s8tc_m1_kernel(const uint16_t* __restrict__ act_bf16, const int32_t* __
 
     const int u_start = warp + sp * k_warps;
     const int u_step = SplitU ? (2 * k_warps) : k_warps;
-    const std::size_t warp_q_bytes = static_cast<std::size_t>(n_blks) * 40u;
+    const std::size_t warp_blks = static_cast<std::size_t>(tile_sb_cap) * 8u;
+    const std::size_t warp_q_bytes = warp_blks * 40u;
     uint8_t* w_smem = dyn_smem + static_cast<std::size_t>(warp) * warp_q_bytes;
     auto* w_qs = reinterpret_cast<uint32_t*>(w_smem);
-    auto* w_ds = reinterpret_cast<float2*>(w_smem + static_cast<std::size_t>(n_blks) * 32u);
+    auto* w_ds = reinterpret_cast<float2*>(w_smem + warp_blks * 32u);
 
     float out_r0 = 0.0f;
     float out_r1 = 0.0f;
@@ -412,25 +420,36 @@ moe_down_s8tc_m1_kernel(const uint16_t* __restrict__ act_bf16, const int32_t* __
         const int exp_id = uexp[u];
         if (exp_id < 0) continue;
         const uint16_t* a_row = act_bf16 + static_cast<std::size_t>(u) * inter;
-        for (int b = gid; b < n_blks; b += 8) {
-            quantize_block32_q8(a_row + b * 32, gth, gmask,
-                                w_qs + static_cast<std::size_t>(b) * 8u, w_ds + b);
-        }
-        __syncwarp();
-
-        auto load_b = [&](int blk, uint32_t& b0, uint32_t& b1) {
-            if (gid == 0) {
-                const std::size_t off = static_cast<std::size_t>(blk) * 8u;
-                b0 = w_qs[off + gth];
-                b1 = w_qs[off + 4 + gth];
-            }
-        };
-        auto load_ds = [&](int blk, float2& xd0, float2&) { xd0 = w_ds[blk]; };
-
         const uint8_t* w_e =
             w + (static_cast<std::size_t>(exp_id) * exp_strips + tile) * strip_bytes;
         float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-        s8tc_mma_strip<k_fmt, true, E>(w_e, 0, 1, n_sb, lane, gid, load_b, load_ds, acc);
+#pragma unroll 1
+        for (int sb0 = 0; sb0 < n_sb; sb0 += tile_sb_cap) {
+            const int cur_end = (sb0 + tile_sb_cap < n_sb) ? (sb0 + tile_sb_cap) : n_sb;
+            const int blk0 = sb0 * 8;
+            const int blk_cnt = (cur_end - sb0) * 8;
+            for (int lb = gid; lb < blk_cnt; lb += 8) {
+                quantize_block32_q8(a_row + (blk0 + lb) * 32, gth, gmask,
+                                    w_qs + static_cast<std::size_t>(lb) * 8u, w_ds + lb);
+            }
+            __syncwarp();
+
+            auto load_b = [&](int blk, uint32_t& b0, uint32_t& b1) {
+                if (gid == 0) {
+                    const std::size_t off = static_cast<std::size_t>(blk - blk0) * 8u;
+                    b0 = w_qs[off + gth];
+                    b1 = w_qs[off + 4 + gth];
+                }
+            };
+            auto load_ds = [&](int blk, float2& xd0, float2&) { xd0 = w_ds[blk - blk0]; };
+
+#pragma unroll 1
+            for (int sb = sb0; sb < cur_end; ++sb) {
+                s8tc_mma_tile_sb<k_fmt, true, E>(w_e + static_cast<std::size_t>(sb) * k_tile_bytes,
+                                                 sb, lane, gid, load_b, load_ds, acc);
+            }
+            __syncwarp();
+        }
         if (gth == 0) {
             const float wt = swts[u];
             const float wf = expert_factor(wfactor, exp_id);
@@ -678,7 +697,8 @@ void launch_down_s8tc_fmt(const uint16_t* act_bf16, int m, const int32_t* idx, c
         const int eff_sms = policy.sms > 0 ? policy.sms : 128;
         const bool split_u = (shape.top_k > 8) && (n_tiles < eff_sms * 2) && has_cnt &&
                              (ws.scratch != nullptr) && (ws.scratch_bytes >= split_u_bytes);
-        const std::size_t dyn_smem = 8u * static_cast<std::size_t>(shape.inter >> 5) * 40u;
+        const int tile_blks = std::min(shape.inter, k_moe_s8tc_k_tile_cols) >> 5;
+        const std::size_t dyn_smem = 8u * static_cast<std::size_t>(tile_blks) * 40u;
         float* split_p = split_u ? static_cast<float*>(ws.scratch) : nullptr;
         dispatch_evict(policy.l2_evict_first, [&](auto evict_c) {
             constexpr l2::Evict k_ev = std::decay_t<decltype(evict_c)>::value;

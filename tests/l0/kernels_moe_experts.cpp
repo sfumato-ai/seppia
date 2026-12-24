@@ -4370,6 +4370,79 @@ int main(int argc, char** argv) {
                 run_arb({1024, 512, 16, 2, false}, layout, {F::q2_k, F::q3_k}, false, 0.003);
             }
             ok &= test_active_rows_dev_and_neg_idx_safety(ctx, arb_rng);
+        {
+            const moe::LaunchPolicy pol = nn::moe_policy(ctx.facts, ctx.paths);
+            auto run_wide_s8tc = [&](const moe::Shape& sh, const char* tag) -> bool {
+                SEPPIA_TEST_CHECK(
+                    kernels::supports_moe_s8tc_gate_up(F::q4_k, G::split, sh.inter, sh.hidden));
+                SEPPIA_TEST_CHECK(kernels::supports_moe_s8tc(F::q4_k, sh.hidden, sh.inter));
+                const ExpertMatrix w13_rm =
+                    make_expert_matrix(arb_rng, 2 * sh.inter, sh.hidden, F::q4_k, 0.02);
+                const ExpertMatrix w2_rm =
+                    make_expert_matrix(arb_rng, sh.hidden, sh.inter, F::q4_k, 0.02);
+                DeviceArray<uint8_t> d_w13_s8(w13_rm.codes->bytes());
+                DeviceArray<uint8_t> d_w2_s8(w2_rm.codes->bytes());
+                CUDA_CHECK(cudaMemcpyAsync(d_w13_s8.get(), w13_rm.codes->get(),
+                                           w13_rm.codes->bytes(), cudaMemcpyDeviceToDevice,
+                                           ctx.stream.get()));
+                CUDA_CHECK(cudaMemcpyAsync(d_w2_s8.get(), w2_rm.codes->get(), w2_rm.codes->bytes(),
+                                           cudaMemcpyDeviceToDevice, ctx.stream.get()));
+                moe::repack_s8tc_inplace(d_w13_s8.get(), k_e_alloc, 2 * sh.inter, sh.hidden,
+                                         F::q4_k, ctx.stream.get());
+                moe::repack_s8tc_inplace(d_w2_s8.get(), k_e_alloc, sh.hidden, sh.inter, F::q4_k,
+                                         ctx.stream.get());
+                weights::Expert ex_rm = make_expert_desc(w13_rm, w2_rm, G::split);
+                weights::Expert ex_s8 = ex_rm;
+                ex_s8.w13 = d_w13_s8.get();
+                ex_s8.w2 = d_w2_s8.get();
+                ex_s8.w13_layout = weights::ExpertLayout::s8tc_16x256;
+                ex_s8.w2_layout = weights::ExpertLayout::s8tc_16x256;
+
+                for (int m : {1, 4}) {
+                    const auto x = randn_bf16(arb_rng, sz(m, sh.hidden), 0.25);
+                    std::vector<int32_t> idx(sz(m, sh.top_k));
+                    std::vector<float> wts(sz(m, sh.top_k), 1.0f / static_cast<float>(sh.top_k));
+                    for (int i = 0; i < m * sh.top_k; ++i) idx[sz(i)] = i % k_e_alloc;
+                    DeviceArray<uint16_t> d_x(to_bf16(x));
+                    DeviceArray<int32_t> d_idx(idx);
+                    DeviceArray<float> d_wts(wts);
+                    DeviceArray<uint16_t> d_act_rm(sz(m, sh.top_k, sh.inter));
+                    DeviceArray<uint16_t> d_act_s8(sz(m, sh.top_k, sh.inter));
+                    DeviceArray<float> d_out_rm(sz(m, sh.hidden));
+                    DeviceArray<float> d_out_s8(sz(m, sh.hidden));
+                    const auto wb = moe::workspace_bytes(pol, m, 0, sh);
+                    const std::size_t sc_b =
+                        std::max(wb.scratch_bytes, moe::s8tc_decode_scratch_bytes(m, sh));
+                    DeviceArray<uint8_t> d_sc(std::max<std::size_t>(sc_b, 65536));
+                    DeviceArray<uint32_t> d_cnt(
+                        std::max<std::size_t>(wb.counter_bytes / sizeof(uint32_t), 256));
+                    d_cnt.zero(ctx.stream.get());
+                    moe::Workspace ws{d_sc.get(), d_sc.bytes(), d_cnt.get(), d_cnt.bytes()};
+
+                    moe::up(d_x.get(), m, d_idx.get(), ex_rm, d_act_rm.get(), pol, ctx.stream.get(),
+                            sh, nullptr, &ws);
+                    moe::down(d_act_rm.get(), m, d_idx.get(), d_wts.get(), ex_rm, nullptr, nullptr,
+                              d_out_rm.get(), nullptr, ws, pol, ctx.stream.get(), sh);
+
+                    moe::up(d_x.get(), m, d_idx.get(), ex_s8, d_act_s8.get(), pol, ctx.stream.get(),
+                            sh, nullptr, &ws);
+                    moe::down(d_act_s8.get(), m, d_idx.get(), d_wts.get(), ex_s8, nullptr, nullptr,
+                              d_out_s8.get(), nullptr, ws, pol, ctx.stream.get(), sh);
+                    ctx.sync();
+
+                    const auto got = d_out_s8.download();
+                    const auto ref_f32 = d_out_rm.download();
+                    std::vector<double> ref(ref_f32.begin(), ref_f32.end());
+                    const double err = rel_l2(got, ref);
+                    SEPPIA_TEST_CHECK(err < 4e-2);
+                    std::printf("PASS moe_s8tc wide %s (H=%d I=%d m=%d): rel_l2=%.2e\n", tag,
+                                sh.hidden, sh.inter, m, err);
+                }
+                return true;
+            };
+            ok &= run_wide_s8tc({8448, 256, k_e_alloc, 2, false}, "hidden>8192");
+            ok &= run_wide_s8tc({256, 8448, k_e_alloc, 2, false}, "inter>8192");
+        }
         }
         SEPPIA_TEST_CHECK(ok);
     });

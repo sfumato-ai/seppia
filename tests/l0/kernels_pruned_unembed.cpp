@@ -46,7 +46,7 @@ struct PrunedHarness {
 
     PrunedHarness(int rows_, int cols_, bool with_head = true, int max_m = 8)
         : idx_buf(head::pruned::index_bytes(rows_, cols_).total_bytes),
-          ws_buf(head::pruned::workspace_bytes(max_m, rows_)),
+          ws_buf(head::pruned::workspace_bytes(max_m, rows_, cols_)),
           hws_scratch(with_head ? head::workspace_bytes(max_m).scratch_bytes : 0),
           hws_cnt(with_head ? head::workspace_bytes(max_m).counter_bytes / sizeof(uint32_t) : 0),
           ref_logits(with_head ? sz(max_m, rows_) : 0),
@@ -1886,6 +1886,42 @@ void test_pruned_argmax_vocab_limit(const GpuContext& ctx) {
     std::printf("PASS pruned_argmax vocab_limit (full=%d, limited=%d)\n", best_out, best_in);
 }
 
+void test_pruned_wide_cols_gt_8192(const GpuContext& ctx) {
+    Rng rng(20261224);
+    constexpr int k_rows = 512;
+    constexpr int k_cols = 8192 + 256;
+    SEPPIA_TEST_CHECK(head::pruned::is_supported_cols(k_cols));
+
+    std::vector<float> w_f32(sz(k_rows, k_cols));
+    for (float& v : w_f32) v = 0.04f * static_cast<float>(rng.normal());
+    const auto w_bf16 = to_bf16(w_f32);
+    for (std::size_t i = 0; i < w_f32.size(); ++i) w_f32[i] = bf16_to_f32(w_bf16[i]);
+    DeviceArray<uint16_t> w_dev(w_bf16);
+    WeightBundle wb =
+        make_native_weights(w_dev, k_rows, k_cols, weights::DenseFormat::bf16, ctx.stream.get());
+    SEPPIA_TEST_CHECK(head::pruned::supports_weights(wb.desc));
+
+    PrunedHarness h(k_rows, k_cols, true, 4);
+    for (auto mode : {head::pruned::MmaMode::b1_xor, head::pruned::MmaMode::s8}) {
+        if (mode == head::pruned::MmaMode::b1_xor && ctx.facts.cc_major >= 10) continue;
+        auto idx = h.idx(ctx.facts.sms, mode);
+        head::pruned::build(wb.desc, idx, ctx.stream.get());
+        ctx.sync();
+        for (int m : {1, 4}) {
+            const auto x_bf16 = to_bf16(
+                make_boosted_queries(rng, m, k_rows, k_cols, w_f32, 0.4, 10.0f, false, true, true));
+            DeviceArray<uint16_t> x_dev(x_bf16);
+            std::vector<float> ref_logits;
+            std::vector<int32_t> ref_argmax;
+            compute_ref_logits_and_argmax(ctx, m, k_rows, k_cols, w_f32, x_bf16, x_dev, wb.desc,
+                                          ref_logits, ref_argmax);
+            check_pruned_argmax_and_topk(ctx, x_dev, m, k_rows, wb.desc, idx, h, ref_logits,
+                                         ref_argmax, {1, 8}, 1e-3f);
+        }
+    }
+    std::printf("PASS pruned_unembed wide cols=%d (>8192) b1_xor + s8 m=1,4\n", k_cols);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1915,6 +1951,7 @@ int main(int argc, char** argv) {
         run_adversarial_nonfinite_suite(ctx);
         test_pruned_argmax_max_prob_matrix(ctx, fast);
         test_pruned_argmax_vocab_limit(ctx);
+        test_pruned_wide_cols_gt_8192(ctx);
         if (!fast) run_real_inkling_suite(ctx);
     });
 }

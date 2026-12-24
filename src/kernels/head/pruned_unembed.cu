@@ -34,7 +34,6 @@ constexpr int32_t k_b16_max = 65535;
 constexpr int32_t k_s8_qmax = 16319;
 
 struct alignas(256) ScratchHeader {
-    uint4 b_planes[k_max_batch_rows * k_max_k_tiles * 32];
     float h_norm[k_max_batch_rows];
     float h_hat_norm[k_max_batch_rows];
     float h_err_eps[k_max_batch_rows];
@@ -56,9 +55,14 @@ struct alignas(256) ScratchHeader {
     int32_t active_k;
 };
 static_assert(sizeof(ScratchHeader) <= k_header_bytes);
-static_assert(sizeof(ScratchHeader::b_planes) ==
-              static_cast<std::size_t>(k_max_batch_rows / 4) * k_max_k_tiles * 8 * 32 *
-                  sizeof(uint2));
+
+__device__ __forceinline__ uint4* hdr_b_planes(ScratchHeader* hdr) {
+    return reinterpret_cast<uint4*>(reinterpret_cast<uint8_t*>(hdr) + k_header_bytes);
+}
+
+__device__ __forceinline__ const uint4* hdr_b_planes(const ScratchHeader* hdr) {
+    return reinterpret_cast<const uint4*>(reinterpret_cast<const uint8_t*>(hdr) + k_header_bytes);
+}
 
 struct ScratchView {
     ScratchHeader* hdr;
@@ -73,12 +77,12 @@ struct ScratchView {
     int32_t* topk_ids_stage;
 };
 
-ScratchView bind_view(const Workspace& ws, int max_m, int rows) {
+ScratchView bind_view(const Workspace& ws, int max_m, int rows, int cols) {
     auto* p = static_cast<uint8_t*>(ws.scratch);
     const std::size_t v = static_cast<std::size_t>(rows);
     ScratchView sv{};
     sv.hdr = reinterpret_cast<ScratchHeader*>(p);
-    p += k_header_bytes;
+    p += k_header_bytes + b_planes_bytes(cols);
     sv.est = reinterpret_cast<float*>(p);
     p += math::align_up(static_cast<std::size_t>(max_m) * v * sizeof(float), k_align_bytes);
     sv.surv2_rows = reinterpret_cast<int32_t*>(p);
@@ -643,28 +647,33 @@ __device__ __forceinline__ float exact_dot_partial(const weights::Dense& w, int 
 template <weights::DenseFormat Fmt, weights::DenseLayout Layout>
 __global__ void __launch_bounds__(256)
 accum_mean_kernel(weights::Dense w, double* __restrict__ mu_acc) {
-    __shared__ float blk_sum[k_max_hidden];
+    __shared__ float blk_sum[k_k_tile_hidden];
     const int cols = w.cols;
-    const int cols8 = cols >> 3;
-    for (int j = threadIdx.x; j < cols; j += 256) blk_sum[j] = 0.0f;
-    __syncthreads();
-
     const int r_start = (w.rows * static_cast<int>(blockIdx.x)) / static_cast<int>(gridDim.x);
     const int r_end = (w.rows * (static_cast<int>(blockIdx.x) + 1)) / static_cast<int>(gridDim.x);
 
-    for (int r = r_start; r < r_end; ++r) {
-        const float sc = RowDecoder<Fmt, Layout>::row_scale(w, r);
-        for (int q = threadIdx.x; q < cols8; q += 256) {
-            float wf[8];
-            RowDecoder<Fmt, Layout>::decode8(w, r, q, wf);
-#pragma unroll
-            for (int j = 0; j < 8; ++j) blk_sum[q * 8 + j] += wf[j] * sc;
-        }
-    }
-    __syncthreads();
+    for (int col0 = 0; col0 < cols; col0 += k_k_tile_hidden) {
+        const int tile_cols = (col0 + k_k_tile_hidden < cols) ? k_k_tile_hidden : (cols - col0);
+        const int tile_cols8 = tile_cols >> 3;
+        const int q_base = col0 >> 3;
+        for (int j = threadIdx.x; j < tile_cols; j += 256) blk_sum[j] = 0.0f;
+        __syncthreads();
 
-    for (int j = threadIdx.x; j < cols; j += 256) {
-        atomicAdd(&mu_acc[j], static_cast<double>(blk_sum[j]));
+        for (int r = r_start; r < r_end; ++r) {
+            const float sc = RowDecoder<Fmt, Layout>::row_scale(w, r);
+            for (int q = threadIdx.x; q < tile_cols8; q += 256) {
+                float wf[8];
+                RowDecoder<Fmt, Layout>::decode8(w, r, q_base + q, wf);
+#pragma unroll
+                for (int j = 0; j < 8; ++j) blk_sum[q * 8 + j] += wf[j] * sc;
+            }
+        }
+        __syncthreads();
+
+        for (int j = threadIdx.x; j < tile_cols; j += 256) {
+            atomicAdd(&mu_acc[col0 + j], static_cast<double>(blk_sum[j]));
+        }
+        if (col0 + k_k_tile_hidden < cols) __syncthreads();
     }
 }
 
@@ -893,13 +902,14 @@ build_index_kernel(weights::Dense w, const float* __restrict__ mu, uint32_t* __r
 }
 
 template <int H, bool k_use_s8>
-__global__ void __launch_bounds__((H > 0 ? (H / 256) : k_max_k_tiles) * 32)
+__global__ void __launch_bounds__((H > 0 ? (H / 256) : k_k_tile_count) * 32)
 prep_query_kernel(const __nv_bfloat16* __restrict__ x_bf16, int m_count, int cols,
                   const float* __restrict__ mu, ScratchHeader* __restrict__ hdr,
                   int row_stride, const int32_t* __restrict__ active_k_dev) {
-    constexpr int k_htiles_max = (H > 0) ? (H / 256) : k_max_k_tiles;
+    constexpr int k_htiles_max = (H > 0) ? (H / 256) : k_k_tile_count;
     const int h_eff = (H > 0) ? H : cols;
     const int htiles = (H > 0) ? (H / 256) : (cols >> 8);
+    const int num_warps = (H > 0) ? (H / 256) : (htiles < k_htiles_max ? htiles : k_htiles_max);
     __shared__ float x_w[k_htiles_max][256];
     __shared__ float w_hsq[k_htiles_max];
     __shared__ float w_mx[k_htiles_max];
@@ -908,25 +918,26 @@ prep_query_kernel(const __nv_bfloat16* __restrict__ x_bf16, int m_count, int col
     __shared__ float scalar_out[2];
 
     const int m = static_cast<int>(blockIdx.x);
-    const int kt = static_cast<int>(threadIdx.x) >> 5;
+    const int wid = static_cast<int>(threadIdx.x) >> 5;
     const int lane = static_cast<int>(threadIdx.x) & 31;
-
-    const auto* xm4 = reinterpret_cast<const uint4*>(
-        x_bf16 + static_cast<std::size_t>(m) * h_eff + kt * 256);
-    float xf[8];
-    unpack_bf16x8(xm4[lane], xf);
 
     float s_sq = 0.0f;
     float s_max = 0.0f;
     double s_mu = 0.0;
-    const int base_idx = kt * 256 + lane * 8;
+    for (int kt = wid; kt < htiles; kt += num_warps) {
+        const auto* xm4 = reinterpret_cast<const uint4*>(
+            x_bf16 + static_cast<std::size_t>(m) * h_eff + static_cast<std::size_t>(kt) * 256u);
+        float xf[8];
+        unpack_bf16x8(xm4[lane], xf);
+        const int base_idx = kt * 256 + lane * 8;
 #pragma unroll
-    for (int j = 0; j < 8; ++j) {
-        const float v = xf[j];
-        x_w[kt][lane * 8 + j] = v;
-        s_sq = fmaf(v, v, s_sq);
-        s_max = fmaxf(s_max, fabsf(v));
-        s_mu += static_cast<double>(v) * static_cast<double>(__ldg(mu + base_idx + j));
+        for (int j = 0; j < 8; ++j) {
+            const float v = xf[j];
+            if (htiles <= k_htiles_max) x_w[wid][lane * 8 + j] = v;
+            s_sq = fmaf(v, v, s_sq);
+            s_max = fmaxf(s_max, fabsf(v));
+            s_mu += static_cast<double>(v) * static_cast<double>(__ldg(mu + base_idx + j));
+        }
     }
 
     s_sq = warp_reduce_sum(s_sq);
@@ -936,16 +947,16 @@ prep_query_kernel(const __nv_bfloat16* __restrict__ x_bf16, int m_count, int col
         s_mu += __shfl_xor_sync(0xFFFFFFFFu, s_mu, off);
     }
     if (lane == 0) {
-        w_hsq[kt] = s_sq;
-        w_mx[kt] = s_max;
-        w_mu[kt] = s_mu;
+        w_hsq[wid] = s_sq;
+        w_mx[wid] = s_max;
+        w_mu[wid] = s_mu;
     }
     __syncthreads();
 
-    if (kt == 0) {
-        float tot_sq = (lane < htiles) ? w_hsq[lane] : 0.0f;
-        float tot_mx = (lane < htiles) ? w_mx[lane] : 0.0f;
-        double tot_mu = (lane < htiles) ? w_mu[lane] : 0.0;
+    if (wid == 0) {
+        float tot_sq = (lane < num_warps) ? w_hsq[lane] : 0.0f;
+        float tot_mx = (lane < num_warps) ? w_mx[lane] : 0.0f;
+        double tot_mu = (lane < num_warps) ? w_mu[lane] : 0.0;
 #pragma unroll
         for (int off = 16; off > 0; off >>= 1) {
             tot_sq += __shfl_xor_sync(0xFFFFFFFFu, tot_sq, off);
@@ -969,73 +980,90 @@ prep_query_kernel(const __nv_bfloat16* __restrict__ x_bf16, int m_count, int col
     float hat_sq = 0.0f;
     float err_sq = 0.0f;
     int32_t sum_q = 0;
+    uint4* const b_planes = hdr_b_planes(hdr);
 
-    if constexpr (k_use_s8) {
-        const int t = lane & 3;
-        const int s = lane >> 2;
-        auto quant4 = [&](int base, uint32_t& out_hi, uint32_t& out_lo) {
-            int qh[4], ql[4];
+    for (int kt = wid; kt < htiles; kt += num_warps) {
+        if (htiles > k_htiles_max) {
+            const auto* xm4 = reinterpret_cast<const uint4*>(
+                x_bf16 + static_cast<std::size_t>(m) * h_eff + static_cast<std::size_t>(kt) * 256u);
+            float xf[8];
+            unpack_bf16x8(xm4[lane], xf);
 #pragma unroll
-            for (int i = 0; i < 4; ++i) {
-                const float v = x_w[kt][base + i];
-                const int q =
-                    max(-k_s8_qmax, min(k_s8_qmax, static_cast<int>(rintf(v * inv_delta))));
-                const float h_hat = delta * static_cast<float>(q);
+            for (int j = 0; j < 8; ++j) x_w[wid][lane * 8 + j] = xf[j];
+            __syncwarp();
+        }
+        if constexpr (k_use_s8) {
+            const int t = lane & 3;
+            const int s = lane >> 2;
+            auto quant4 = [&](int base, uint32_t& out_hi, uint32_t& out_lo) {
+                int qh[4], ql[4];
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    const float v = x_w[wid][base + i];
+                    const int q =
+                        max(-k_s8_qmax, min(k_s8_qmax, static_cast<int>(rintf(v * inv_delta))));
+                    const float h_hat = delta * static_cast<float>(q);
+                    const float diff = v - h_hat;
+                    hat_sq = fmaf(h_hat, h_hat, hat_sq);
+                    err_sq = fmaf(diff, diff, err_sq);
+                    sum_q += q;
+                    const int hi = ((q + 16448) >> 7) - 128;
+                    qh[i] = hi;
+                    ql[i] = q - 128 * hi;
+                }
+                out_hi = pack_s8x4(qh[0], qh[1], qh[2], qh[3]);
+                out_lo = pack_s8x4(ql[0], ql[1], ql[2], ql[3]);
+            };
+
+            uint32_t hi0 = 0u, lo0 = 0u, hi1 = 0u, lo1 = 0u;
+            quant4(t * 32 + s * 4, hi0, lo0);
+            quant4((t + 4) * 32 + s * 4, hi1, lo1);
+
+            const int grp = m >> 2;
+            const int col_hi = 2 * (m & 3);
+            const int col_lo = col_hi + 1;
+            auto* b_s8 = reinterpret_cast<uint2*>(b_planes);
+            const std::size_t step_base =
+                (static_cast<std::size_t>(grp * htiles + kt) * 8u + static_cast<std::size_t>(s)) *
+                32u;
+            b_s8[step_base + static_cast<std::size_t>(col_hi * 4 + t)] = make_uint2(hi0, hi1);
+            b_s8[step_base + static_cast<std::size_t>(col_lo * 4 + t)] = make_uint2(lo0, lo1);
+            if (m == m_count - 1) {
+                for (int c = col_lo + 1; c < 8; ++c) {
+                    b_s8[step_base + static_cast<std::size_t>(c * 4 + t)] = make_uint2(0u, 0u);
+                }
+            }
+        } else {
+            (void)m_count;
+#pragma unroll
+            for (int w_in = 0; w_in < 8; ++w_in) {
+                const float v = x_w[wid][w_in * 32 + lane];
+                int u = static_cast<int>(
+                    rintf((v * inv_delta + static_cast<float>(k_b16_max)) * 0.5f));
+                u = max(0, min(k_b16_max, u));
+                const float h_hat = delta * static_cast<float>(2 * u - k_b16_max);
                 const float diff = v - h_hat;
                 hat_sq = fmaf(h_hat, h_hat, hat_sq);
                 err_sq = fmaf(diff, diff, err_sq);
-                sum_q += q;
-                const int hi = ((q + 16448) >> 7) - 128;
-                qh[i] = hi;
-                ql[i] = q - 128 * hi;
-            }
-            out_hi = pack_s8x4(qh[0], qh[1], qh[2], qh[3]);
-            out_lo = pack_s8x4(ql[0], ql[1], ql[2], ql[3]);
-        };
 
-        uint32_t hi0 = 0u, lo0 = 0u, hi1 = 0u, lo1 = 0u;
-        quant4(t * 32 + s * 4, hi0, lo0);
-        quant4((t + 4) * 32 + s * 4, hi1, lo1);
-
-        const int grp = m >> 2;
-        const int col_hi = 2 * (m & 3);
-        const int col_lo = col_hi + 1;
-        auto* b_s8 = reinterpret_cast<uint2*>(&hdr->b_planes[0]);
-        const int step_base = ((grp * htiles + kt) * 8 + s) * 32;
-        b_s8[step_base + col_hi * 4 + t] = make_uint2(hi0, hi1);
-        b_s8[step_base + col_lo * 4 + t] = make_uint2(lo0, lo1);
-        if (m == m_count - 1) {
-            for (int c = col_lo + 1; c < 8; ++c) {
-                b_s8[step_base + c * 4 + t] = make_uint2(0u, 0u);
-            }
-        }
-    } else {
-        (void)m_count;
+                const int t = w_in & 3;
+                const int is_hi = w_in >> 2;
+                const uint32_t uval = static_cast<uint32_t>(u);
 #pragma unroll
-        for (int w_in = 0; w_in < 8; ++w_in) {
-            const float v = x_w[kt][w_in * 32 + lane];
-            int u =
-                static_cast<int>(rintf((v * inv_delta + static_cast<float>(k_b16_max)) * 0.5f));
-            u = max(0, min(k_b16_max, u));
-            const float h_hat = delta * static_cast<float>(2 * u - k_b16_max);
-            const float diff = v - h_hat;
-            hat_sq = fmaf(h_hat, h_hat, hat_sq);
-            err_sq = fmaf(diff, diff, err_sq);
-
-            const int t = w_in & 3;
-            const int is_hi = w_in >> 2;
-            const uint32_t uval = static_cast<uint32_t>(u);
-#pragma unroll
-            for (int p = 0; p < 16; ++p) {
-                const uint32_t mask = __ballot_sync(0xFFFFFFFFu, (uval >> p) & 1u);
-                if (lane == 0) {
-                    const int half = p >> 3;
-                    const int g = p & 7;
-                    uint32_t* dst = &hdr->b_planes[(m * htiles + kt) * 32 + g * 4 + t].x;
-                    dst[half * 2 + is_hi] = mask;
+                for (int p = 0; p < 16; ++p) {
+                    const uint32_t mask = __ballot_sync(0xFFFFFFFFu, (uval >> p) & 1u);
+                    if (lane == 0) {
+                        const int half = p >> 3;
+                        const int g = p & 7;
+                        uint32_t* dst =
+                            &b_planes[(static_cast<std::size_t>(m) * htiles + kt) * 32u + g * 4 + t]
+                                 .x;
+                        dst[half * 2 + is_hi] = mask;
+                    }
                 }
             }
         }
+        if (htiles > k_htiles_max) __syncwarp();
     }
 
     hat_sq = warp_reduce_sum(hat_sq);
@@ -1047,16 +1075,16 @@ prep_query_kernel(const __nv_bfloat16* __restrict__ x_bf16, int m_count, int col
         }
     }
     if (lane == 0) {
-        w_hsq[kt] = hat_sq;
-        w_mx[kt] = err_sq;
-        if constexpr (k_use_s8) w_sumq[kt] = sum_q;
+        w_hsq[wid] = hat_sq;
+        w_mx[wid] = err_sq;
+        if constexpr (k_use_s8) w_sumq[wid] = sum_q;
     }
     __syncthreads();
 
-    if (kt == 0) {
-        float tot_hat = (lane < htiles) ? w_hsq[lane] : 0.0f;
-        float tot_err = (lane < htiles) ? w_mx[lane] : 0.0f;
-        int32_t tot_sq_i = (k_use_s8 && lane < htiles) ? w_sumq[lane] : 0;
+    if (wid == 0) {
+        float tot_hat = (lane < num_warps) ? w_hsq[lane] : 0.0f;
+        float tot_err = (lane < num_warps) ? w_mx[lane] : 0.0f;
+        int32_t tot_sq_i = (k_use_s8 && lane < num_warps) ? w_sumq[lane] : 0;
 #pragma unroll
         for (int off = 16; off > 0; off >>= 1) {
             tot_hat += __shfl_xor_sync(0xFFFFFFFFu, tot_hat, off);
@@ -1084,7 +1112,7 @@ prep_query_kernel(const __nv_bfloat16* __restrict__ x_bf16, int m_count, int col
 
 __device__ __forceinline__ void load_b_smem(const ScratchHeader* hdr, int m_count, int htiles,
                                             uint4* dst) {
-    const auto* src = &hdr->b_planes[0];
+    const auto* src = hdr_b_planes(hdr);
     const int n = m_count * htiles * 32;
     for (int i = threadIdx.x; i < n; i += 256) dst[i] = src[i];
     __syncthreads();
@@ -1093,7 +1121,7 @@ __device__ __forceinline__ void load_b_smem(const ScratchHeader* hdr, int m_coun
 template <int k_htiles_cap, int k_mg, int k_b_lanes>
 __device__ __forceinline__ void load_b_s8_smem(const ScratchHeader* hdr, int htiles,
                                                uint2 (&dst)[k_mg][k_htiles_cap][8][k_b_lanes]) {
-    const auto* src = reinterpret_cast<const uint2*>(&hdr->b_planes[0]);
+    const auto* src = reinterpret_cast<const uint2*>(hdr_b_planes(hdr));
     if constexpr (k_b_lanes == 32) {
         const int n = k_mg * htiles * 8 * 32;
         for (int i = static_cast<int>(threadIdx.x); i < n; i += 256) {
@@ -1303,14 +1331,19 @@ __global__ void __launch_bounds__(256, EmitProb ? 2 : 4)
 pass1_plane01_b1_m1_kernel(const uint4* __restrict__ plane01, const float2* __restrict__ meta01,
                            int rows, int cols, float softcap, ScratchHeader* __restrict__ hdr,
                            float* __restrict__ est_buf) {
-    constexpr int k_htiles_cap = (H > 0) ? (H / 256) : k_max_k_tiles;
+    constexpr int k_htiles_cap = (H > 0) ? (H / 256) : k_k_tile_count;
+    constexpr bool k_use_bsmem = (H >= 0);
+    constexpr int k_sm_t = k_use_bsmem ? k_htiles_cap : 1;
     const int htiles = (H > 0) ? (H / 256) : (cols >> 8);
-    __shared__ uint4 b_smem[k_htiles_cap][32];
+    __shared__ uint4 b_smem[k_sm_t][32];
     __shared__ float warp_e[8];
     __shared__ int32_t warp_r[8];
     __shared__ LseState warp_lse[EmitProb ? 8 : 1];
 
-    load_b_smem(hdr, 1, htiles, &b_smem[0][0]);
+    if constexpr (k_use_bsmem) {
+        load_b_smem(hdr, 1, htiles, &b_smem[0][0]);
+    }
+    const uint4* const b_gmem = k_use_bsmem ? nullptr : hdr_b_planes(hdr);
 
     const float dlt = hdr->h_delta[0];
     const float mu_h = EmitProb ? hdr->mu_dot_h[0] : 0.0f;
@@ -1350,7 +1383,12 @@ pass1_plane01_b1_m1_kernel(const uint4* __restrict__ plane01, const float2* __re
             }
             const uint32_t a0[4] = {w0.x, w0.y, w0.z, w0.w};
             const uint32_t a1[4] = {w1.x, w1.y, w1.z, w1.w};
-            const uint4 bp = b_smem[kt][lane];
+            uint4 bp;
+            if constexpr (k_use_bsmem) {
+                bp = b_smem[kt][lane];
+            } else {
+                bp = __ldg(b_gmem + static_cast<std::size_t>(kt) * 32u + lane);
+            }
             mma_m16n8k256_b1_xor(c0_lo, a0, bp.x, bp.y);
             mma_m16n8k256_b1_xor(c0_hi, a0, bp.z, bp.w);
             mma_m16n8k256_b1_xor(c1_lo, a1, bp.x, bp.y);
@@ -1374,13 +1412,14 @@ pass1_plane01_b1_m1_kernel(const uint4* __restrict__ plane01, const float2* __re
 }
 
 template <int H, int k_m_cap, bool EmitProb>
-__global__ void __launch_bounds__(256)
+__global__ void __launch_bounds__(256, (k_m_cap <= 4) ? 2 : 1)
 pass1_plane012_b1_kernel(int m_count, const uint4* __restrict__ plane01,
                          const uint2* __restrict__ plane2, const float2* __restrict__ meta01,
                          const float* __restrict__ meta2, int rows, int cols, float softcap,
                          ScratchHeader* __restrict__ hdr, float* __restrict__ est_buf) {
-    constexpr int k_htiles_cap = (H > 0) ? (H / 256) : k_max_k_tiles;
+    constexpr int k_htiles_cap = (H > 0) ? (H / 256) : k_k_tile_count;
     constexpr bool k_use_bsmem =
+        (H >= 0) &&
         (static_cast<std::size_t>(k_m_cap) * static_cast<std::size_t>(k_htiles_cap) * 512u <=
          32768u);
     constexpr int k_sm_n = k_use_bsmem ? (k_m_cap * k_htiles_cap * 32) : 1;
@@ -1401,6 +1440,7 @@ pass1_plane012_b1_kernel(int m_count, const uint4* __restrict__ plane01,
     } else {
         __syncthreads();
     }
+    const uint4* const b_gmem = k_use_bsmem ? nullptr : hdr_b_planes(hdr);
 
     const int warp = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
@@ -1463,7 +1503,7 @@ pass1_plane012_b1_kernel(int m_count, const uint4* __restrict__ plane01,
                     if constexpr (k_use_bsmem) {
                         bp = b_smem[(m * htiles + kt) * 32 + lane];
                     } else {
-                        bp = hdr->b_planes[(m * htiles + kt) * 32 + lane];
+                        bp = __ldg(b_gmem + (static_cast<std::size_t>(m) * htiles + kt) * 32u + lane);
                     }
                     mma_b16_accum(a0, bp, t, acc0a[m], acc0b[m]);
                     mma_b16_accum(a1, bp, t, acc1a[m], acc1b[m]);
@@ -1542,14 +1582,19 @@ __global__ void __launch_bounds__(256)
 pass1_plane01_s8_m1_kernel(const uint4* __restrict__ plane01, const float2* __restrict__ meta01,
                            int rows, int cols, float softcap, ScratchHeader* __restrict__ hdr,
                            float* __restrict__ est_buf) {
-    constexpr int k_htiles_cap = (H > 0) ? (H / 256) : k_max_k_tiles;
+    constexpr int k_htiles_cap = (H > 0) ? (H / 256) : k_k_tile_count;
+    constexpr bool k_use_bsmem = (H >= 0);
+    constexpr int k_sm_t = k_use_bsmem ? k_htiles_cap : 1;
     const int htiles = (H > 0) ? (H / 256) : (cols >> 8);
-    __shared__ uint2 b_smem[1][k_htiles_cap][8][8];
+    __shared__ uint2 b_smem[1][k_sm_t][8][8];
     __shared__ float warp_e[8];
     __shared__ int32_t warp_r[8];
     __shared__ LseState warp_lse[EmitProb ? 8 : 1];
 
-    load_b_s8_smem<k_htiles_cap, 1, 8>(hdr, htiles, b_smem);
+    if constexpr (k_use_bsmem) {
+        load_b_s8_smem<k_sm_t, 1, 8>(hdr, htiles, b_smem);
+    }
+    const auto* b_s8 = k_use_bsmem ? nullptr : reinterpret_cast<const uint2*>(hdr_b_planes(hdr));
 
     const float dlt = hdr->h_delta[0];
     const float mu_h = EmitProb ? hdr->mu_dot_h[0] : 0.0f;
@@ -1590,8 +1635,14 @@ pass1_plane01_s8_m1_kernel(const uint4* __restrict__ plane01, const float2* __re
             }
             const uint32_t a0[4] = {w0.x, w0.y, w0.z, w0.w};
             const uint32_t a1[4] = {w1.x, w1.y, w1.z, w1.w};
-            mma_s8_plane_accum<8>(c0, a0, b_smem[0][kt], lane);
-            mma_s8_plane_accum<8>(c1, a1, b_smem[0][kt], lane);
+            if constexpr (k_use_bsmem) {
+                mma_s8_plane_accum<8>(c0, a0, b_smem[0][kt], lane);
+                mma_s8_plane_accum<8>(c1, a1, b_smem[0][kt], lane);
+            } else {
+                const uint2* bt = b_s8 + static_cast<std::size_t>(kt) * 256u;
+                mma_s8_plane_accum_gmem<8>(c0, a0, bt, lane);
+                mma_s8_plane_accum_gmem<8>(c1, a1, bt, lane);
+            }
             if (kt + 1 < htiles) {
                 w0 = nw0;
                 w1 = nw1;
@@ -1639,7 +1690,7 @@ pass1_plane012_s8_kernel(int m_count, const uint4* __restrict__ plane01,
     } else {
         __syncthreads();
     }
-    const auto* b_s8 = reinterpret_cast<const uint2*>(&hdr->b_planes[0]);
+    const auto* b_s8 = reinterpret_cast<const uint2*>(hdr_b_planes(hdr));
 
     const int warp = static_cast<int>(threadIdx.x) >> 5;
     const int lane = static_cast<int>(threadIdx.x) & 31;
@@ -1856,8 +1907,8 @@ pass1_plane012_b1_wide_kernel(int m_count, const uint4* __restrict__ plane01,
                         const int m = m_base + lm;
                         if (m < m_count) {
                             const uint4 bp = __ldg(
-                                &hdr->b_planes[(static_cast<std::size_t>(m) * htiles + kt) * 32 +
-                                               lane]);
+                                hdr_b_planes(hdr) +
+                                (static_cast<std::size_t>(m) * htiles + kt) * 32u + lane);
                             mma_b16_accum(a0, bp, t, acc0a[lm], acc0b[lm]);
                             mma_b16_accum(a1, bp, t, acc1a[lm], acc1b[lm]);
                             mma_b16_accum(a2, bp, t, acc2a[lm], acc2b[lm]);
@@ -1944,7 +1995,7 @@ pass1_plane012_s8_wide_kernel(int m_count, const uint4* __restrict__ plane01,
     }
     __syncthreads();
 
-    const auto* b_s8 = reinterpret_cast<const uint2*>(&hdr->b_planes[0]);
+    const auto* b_s8 = reinterpret_cast<const uint2*>(hdr_b_planes(hdr));
     const int warp = tid >> 5;
     const int lane = tid & 31;
     const int g = lane >> 2;
@@ -2172,12 +2223,17 @@ refine_plane2_b1_m1_kernel(const uint2* __restrict__ plane2, const float* __rest
         return;
     }
 
-    constexpr int k_htiles_cap = (H > 0) ? (H / 256) : k_max_k_tiles;
+    constexpr int k_htiles_cap = (H > 0) ? (H / 256) : k_k_tile_count;
+    constexpr bool k_use_bsmem = (H >= 0);
+    constexpr int k_sm_t = k_use_bsmem ? k_htiles_cap : 1;
     constexpr int k_sb =
         (H > 0) ? (((H / 256) % 3 == 0) ? 3 : (((H / 256) % 2 == 0) ? 2 : 1)) : 1;
     const int htiles = (H > 0) ? (H / 256) : (cols >> 8);
-    __shared__ uint4 b_smem[k_htiles_cap][32];
-    load_b_smem(hdr, 1, htiles, &b_smem[0][0]);
+    __shared__ uint4 b_smem[k_sm_t][32];
+    if constexpr (k_use_bsmem) {
+        load_b_smem(hdr, 1, htiles, &b_smem[0][0]);
+    }
+    const uint4* const b_gmem = k_use_bsmem ? nullptr : hdr_b_planes(hdr);
 
     const float dlt = hdr->h_delta[0];
     const float hhn = hdr->h_hat_norm[0];
@@ -2212,7 +2268,12 @@ refine_plane2_b1_m1_kernel(const uint2* __restrict__ plane2, const float* __rest
 #pragma unroll
             for (int u = 0; u < k_sb; ++u) {
                 const uint32_t a2[4] = {wa_v[u].x, wb_v[u].x, wa_v[u].y, wb_v[u].y};
-                const uint4 bp = b_smem[sb + u][lane];
+                uint4 bp;
+                if constexpr (k_use_bsmem) {
+                    bp = b_smem[sb + u][lane];
+                } else {
+                    bp = __ldg(b_gmem + static_cast<std::size_t>(sb + u) * 32u + lane);
+                }
                 mma_m16n8k256_b1_xor(c_lo, a2, bp.x, bp.y);
                 mma_m16n8k256_b1_xor(c_hi, a2, bp.z, bp.w);
             }
@@ -2238,8 +2299,9 @@ refine_plane3_b1_kernel(int m_count, const uint2* __restrict__ plane3,
         return;
     }
 
-    constexpr int k_htiles_cap = (H > 0) ? (H / 256) : k_max_k_tiles;
+    constexpr int k_htiles_cap = (H > 0) ? (H / 256) : k_k_tile_count;
     constexpr bool k_use_bsmem =
+        (H >= 0) &&
         (static_cast<std::size_t>(k_m_cap) * static_cast<std::size_t>(k_htiles_cap) * 512u <=
          32768u);
     constexpr int k_sm_n = k_use_bsmem ? (k_m_cap * k_htiles_cap * 32) : 1;
@@ -2264,6 +2326,7 @@ refine_plane3_b1_kernel(int m_count, const uint2* __restrict__ plane3,
     } else {
         __syncthreads();
     }
+    const uint4* const b_gmem = k_use_bsmem ? nullptr : hdr_b_planes(hdr);
 
     const int warp = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
@@ -2310,7 +2373,8 @@ refine_plane3_b1_kernel(int m_count, const uint2* __restrict__ plane3,
                         if constexpr (k_use_bsmem) {
                             bp = b_smem[(m * htiles + kt) * 32 + lane];
                         } else {
-                            bp = hdr->b_planes[(m * htiles + kt) * 32 + lane];
+                            bp = __ldg(b_gmem + (static_cast<std::size_t>(m) * htiles + kt) * 32u +
+                                       lane);
                         }
                         mma_b16_accum(a3, bp, t, acc_a[m], acc_b[m]);
                     }
@@ -2356,12 +2420,17 @@ refine_plane2_s8_m1_kernel(const uint2* __restrict__ plane2, const float* __rest
         return;
     }
 
-    constexpr int k_htiles_cap = (H > 0) ? (H / 256) : k_max_k_tiles;
+    constexpr int k_htiles_cap = (H > 0) ? (H / 256) : k_k_tile_count;
+    constexpr bool k_use_bsmem = (H >= 0);
+    constexpr int k_sm_t = k_use_bsmem ? k_htiles_cap : 1;
     constexpr int k_sb =
         (H > 0) ? (((H / 256) % 3 == 0) ? 3 : (((H / 256) % 2 == 0) ? 2 : 1)) : 1;
     const int htiles = (H > 0) ? (H / 256) : (cols >> 8);
-    __shared__ uint2 b_smem[1][k_htiles_cap][8][8];
-    load_b_s8_smem<k_htiles_cap, 1, 8>(hdr, htiles, b_smem);
+    __shared__ uint2 b_smem[1][k_sm_t][8][8];
+    if constexpr (k_use_bsmem) {
+        load_b_s8_smem<k_sm_t, 1, 8>(hdr, htiles, b_smem);
+    }
+    const auto* b_s8 = k_use_bsmem ? nullptr : reinterpret_cast<const uint2*>(hdr_b_planes(hdr));
 
     const float dlt = hdr->h_delta[0];
     const int32_t sum_q = hdr->h_sum_q[0];
@@ -2397,7 +2466,12 @@ refine_plane2_s8_m1_kernel(const uint2* __restrict__ plane2, const float* __rest
 #pragma unroll
             for (int u = 0; u < k_sb; ++u) {
                 const uint32_t a2[4] = {wa_v[u].x, wb_v[u].x, wa_v[u].y, wb_v[u].y};
-                mma_s8_plane_accum<8>(c, a2, b_smem[0][sb + u], lane);
+                if constexpr (k_use_bsmem) {
+                    mma_s8_plane_accum<8>(c, a2, b_smem[0][sb + u], lane);
+                } else {
+                    const uint2* bt = b_s8 + static_cast<std::size_t>(sb + u) * 256u;
+                    mma_s8_plane_accum_gmem<8>(c, a2, bt, lane);
+                }
             }
         }
 
@@ -2449,7 +2523,7 @@ refine_plane3_s8_kernel(int m_count, const uint2* __restrict__ plane3,
     } else {
         __syncthreads();
     }
-    const auto* b_s8 = reinterpret_cast<const uint2*>(&hdr->b_planes[0]);
+    const auto* b_s8 = reinterpret_cast<const uint2*>(hdr_b_planes(hdr));
 
     const int warp = static_cast<int>(threadIdx.x) >> 5;
     const int lane = static_cast<int>(threadIdx.x) & 31;
@@ -2616,7 +2690,7 @@ refine_plane3_b1_wide_kernel(int m_count, const uint2* __restrict__ plane3,
                     const uint2 w3b = s_w3b[warp][kt][lane];
                     const uint32_t a3[4] = {w3a.x, w3b.x, w3a.y, w3b.y};
                     const uint4 bp =
-                        hdr->b_planes[(static_cast<std::size_t>(m) * htiles + kt) * 32 + lane];
+                        hdr_b_planes(hdr)[(static_cast<std::size_t>(m) * htiles + kt) * 32u + lane];
                     mma_b16_accum(a3, bp, t, acc_a, acc_b);
                 }
                 const float d3a = finish_b16_dot<H>(acc_a, delta_s[m], cols);
@@ -2641,7 +2715,7 @@ refine_plane3_b1_wide_kernel(int m_count, const uint2* __restrict__ plane3,
                     const uint2 w3b = lb ? ld_u2_stream(pb + kt * 4 + t, pol) : make_uint2(0u, 0u);
                     const uint32_t a3[4] = {w3a.x, w3b.x, w3a.y, w3b.y};
                     const uint4 bp =
-                        hdr->b_planes[(static_cast<std::size_t>(m) * htiles + kt) * 32 + lane];
+                        hdr_b_planes(hdr)[(static_cast<std::size_t>(m) * htiles + kt) * 32u + lane];
                     mma_b16_accum(a3, bp, t, acc_a, acc_b);
                 }
                 const float d3a = finish_b16_dot<H>(acc_a, delta_s[m], cols);
@@ -2690,7 +2764,7 @@ refine_plane3_s8_wide_kernel(int m_count, const uint2* __restrict__ plane3,
     }
     __syncthreads();
 
-    const auto* b_s8 = reinterpret_cast<const uint2*>(&hdr->b_planes[0]);
+    const auto* b_s8 = reinterpret_cast<const uint2*>(hdr_b_planes(hdr));
     const int warp = tid >> 5;
     const int lane = tid & 31;
     const int g = lane >> 2;
@@ -3391,8 +3465,10 @@ void dispatch_h(int cols, Fn&& fn) {
         fn(std::integral_constant<int, 2304>{});
     } else if (cols == 5120) {
         fn(std::integral_constant<int, 5120>{});
-    } else {
+    } else if (cols <= k_k_tile_hidden) {
         fn(std::integral_constant<int, 0>{});
+    } else {
+        fn(std::integral_constant<int, -1>{});
     }
 }
 
@@ -3478,7 +3554,8 @@ void launch_pipeline_h(const __nv_bfloat16* x_bf16, int m, int top_k, float soft
     const int n_cands = pass1_ctas * std::min(8, k_max_ctas / std::max(1, pass1_ctas));
     const unsigned filter_grid =
         static_cast<unsigned>(std::min(pass1_ctas, (rows + 255) / 256));
-    const unsigned prep_threads = static_cast<unsigned>((idx.cols / 256) * 32);
+    const unsigned prep_threads =
+        static_cast<unsigned>(std::min(idx.cols / 256, k_k_tile_count) * 32);
 
     if (use_s8) {
         prep_query_kernel<H, true><<<static_cast<unsigned>(m), prep_threads, 0, stream>>>(
@@ -3699,11 +3776,11 @@ void argmax(const void* x_bf16, int m, const weights::Dense& w, const Index& idx
     validate_index(idx, w.rows, w.cols);
     SEPPIA_CHECK(vocab_limit >= 0 && vocab_limit <= w.rows,
                  "head::pruned::argmax: vocab_limit out of range");
-    SEPPIA_CHECK(ws.scratch_bytes >= workspace_bytes(m, w.rows),
+    SEPPIA_CHECK(ws.scratch_bytes >= workspace_bytes(m, w.rows, w.cols),
                  "head::pruned::argmax: workspace too small");
 
     const int active_rows = (vocab_limit > 0 && vocab_limit < w.rows) ? vocab_limit : w.rows;
-    const ScratchView sv = bind_view(ws, m, w.rows);
+    const ScratchView sv = bind_view(ws, m, w.rows, w.cols);
     const auto* x = static_cast<const __nv_bfloat16*>(x_bf16);
     if (max_prob_out != nullptr) {
         dispatch_h(w.cols, [&](auto h_tag) {
@@ -3728,7 +3805,7 @@ void topk(const void* x_bf16, int m, int top_k, const weights::Dense& w, const I
                  "head::pruned::topk: invalid top_k");
     validate_weights(w);
     validate_index(idx, w.rows, w.cols);
-    SEPPIA_CHECK(ws.scratch_bytes >= workspace_bytes(m, w.rows),
+    SEPPIA_CHECK(ws.scratch_bytes >= workspace_bytes(m, w.rows, w.cols),
                  "head::pruned::topk: workspace too small");
     int device = 0;
     CUDA_CHECK(cudaGetDevice(&device));
@@ -3739,7 +3816,7 @@ void topk(const void* x_bf16, int m, int top_k, const weights::Dense& w, const I
                      idx.topk_ctas <= std::max(idx.pass1_ctas, math::ceil_div(w.rows, 16)),
                  "head::pruned::topk: invalid launch grid");
 
-    const ScratchView sv = bind_view(ws, m, w.rows);
+    const ScratchView sv = bind_view(ws, m, w.rows, w.cols);
     const auto* x = static_cast<const __nv_bfloat16*>(x_bf16);
     dispatch_h(w.cols, [&](auto h_tag) {
         launch_pipeline_h<decltype(h_tag)::value, true, false>(

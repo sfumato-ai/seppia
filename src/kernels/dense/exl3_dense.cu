@@ -26,7 +26,6 @@ using exl3::store_f32x4;
 using exl3::tile_words;
 
 constexpr int k_dense_max_m_pass = 16;
-constexpr int k_dense_max_k = 16384;
 constexpr std::size_t k_dense_max_partial_floats = std::size_t{2} << 20;
 constexpr int k_dense_max_counters = 2048;
 constexpr std::size_t k_prefill_stage_default_bytes = std::size_t{16} << 20;
@@ -219,11 +218,12 @@ exl3_dense_linear_kernel(DenseLinearArgs a) {
             for (int c = 0; c < 4; ++c) acc[i][h][c] = 0.0f;
 
     const int r0 = g < m ? g : (m - 1);
-    const __half* x0 = a.xh + static_cast<std::size_t>(r0) * k + kt0 * 16 + 2 * t;
+    const std::size_t x_k_off = static_cast<std::size_t>(kt0) * 16u + static_cast<std::size_t>(2 * t);
+    const __half* x0 = a.xh + static_cast<std::size_t>(r0) * k + x_k_off;
     const __half* x1 = nullptr;
     if constexpr (!MaxM8) {
         const int r1 = (g + 8) < m ? (g + 8) : (m - 1);
-        x1 = a.xh + static_cast<std::size_t>(r1) * k + kt0 * 16 + 2 * t;
+        x1 = a.xh + static_cast<std::size_t>(r1) * k + x_k_off;
     }
     const uint32_t* tile = a.trellis + static_cast<int64_t>(phys_nb) * a.stride_nb +
                            static_cast<int64_t>(kt0) * a.stride_k;
@@ -635,7 +635,6 @@ bool exl3_supports_gemv(const weights::Dense& w, int rows) noexcept {
     if (rows <= 0 || rows > k_dense_max_m_pass) return false;
     if (w.row_map != nullptr) return false;
     if (w.rows <= 0 || w.cols <= 0 || (w.rows % 128) != 0 || (w.cols % 128) != 0) return false;
-    if (w.cols > k_dense_max_k) return false;
     if (!exl3::is_supported_bits(w.exl3_bits)) return false;
     if (w.strip_map != nullptr && (w.map_strips <= 0 || w.map_strips > (w.rows >> 7))) return false;
     return w.exl3_codebook == static_cast<uint8_t>(weights::Exl3Codebook::mcg);
@@ -719,7 +718,7 @@ void exl3_repack_strips_batched(const void* src, void* dst, int count, int rows,
 void exl3_gemv(const void* x_bf16, int m, const weights::Dense& w, float* out_f32, void* out_bf16,
                void* ws, std::size_t ws_bytes, int sms, Stream stream, const void* bias_f16) {
     validate_exl3_dense(w, "dense::exl3_gemv: invalid weight");
-    SEPPIA_CHECK(m > 0 && w.cols <= k_dense_max_k, "dense::exl3_gemv: invalid m or k");
+    SEPPIA_CHECK(m > 0, "dense::exl3_gemv: invalid m");
     SEPPIA_CHECK(x_bf16 != nullptr && ((out_f32 != nullptr) != (out_bf16 != nullptr)),
                  "dense::exl3_gemv: invalid I/O pointers");
 
@@ -769,7 +768,7 @@ void exl3_gemv_topk(const void* x_bf16, int m, const weights::Dense& w, int vali
                     float* stage_vals, int32_t* stage_ids, void* ws, std::size_t ws_bytes, int sms,
                     Stream stream, const void* bias_f16) {
     validate_exl3_dense(w, "dense::exl3_gemv_topk: invalid weight");
-    SEPPIA_CHECK(m > 0 && w.cols <= k_dense_max_k, "dense::exl3_gemv_topk: invalid m or k");
+    SEPPIA_CHECK(m > 0, "dense::exl3_gemv_topk: invalid m");
     SEPPIA_CHECK(top_k >= 1 && top_k <= k_gemv_topk_max_k, "dense::exl3_gemv_topk: invalid top_k");
     SEPPIA_CHECK(valid_vocab >= 1 && valid_vocab <= w.rows,
                  "dense::exl3_gemv_topk: invalid valid_vocab");

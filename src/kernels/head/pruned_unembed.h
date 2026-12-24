@@ -11,11 +11,11 @@
 namespace seppia::kernels::head::pruned {
 
 inline constexpr int k_min_hidden = 512;
-inline constexpr int k_max_hidden = 8192;
+inline constexpr int k_k_tile_hidden = 8192;
 inline constexpr int k_max_rows = 8;
 inline constexpr int k_max_batch_rows = 32;
 inline constexpr int k_max_top_k = 64;
-inline constexpr int k_max_k_tiles = k_max_hidden / 256;
+inline constexpr int k_k_tile_count = k_k_tile_hidden / 256;
 inline constexpr int k_max_ctas = 512;
 inline constexpr std::size_t k_align_bytes = 256;
 
@@ -36,11 +36,11 @@ constexpr MmaMode default_mma_mode(int cc_major) noexcept {
     return cc_major >= 10 ? MmaMode::s8 : MmaMode::b1_xor;
 }
 
-static_assert((k_min_hidden % 256) == 0 && (k_max_hidden % 256) == 0 &&
-              k_max_k_tiles == 32);
+static_assert((k_min_hidden % 256) == 0 && (k_k_tile_hidden % 256) == 0 &&
+              k_k_tile_count == 32);
 
 constexpr bool is_supported_cols(int cols) noexcept {
-    return cols >= k_min_hidden && cols <= k_max_hidden && (cols % 256) == 0;
+    return cols >= k_min_hidden && (cols % 256) == 0;
 }
 
 constexpr bool supports_format(
@@ -221,21 +221,25 @@ constexpr IndexBytes index_bytes(int rows, int cols = 2304) noexcept {
                       p01 + 2 * p1 + m4 + m2 + m1 + 2 * rw + mu_b + acc_b};
 }
 
-inline constexpr std::size_t k_bplanes_bytes =
-    static_cast<std::size_t>(k_max_batch_rows) * 2 * k_max_k_tiles * 32 * 2 * sizeof(uint32_t);
-
 inline constexpr std::size_t k_header_bytes = math::align_up(
-    k_bplanes_bytes +
-        sizeof(float) * (6 * k_max_batch_rows + 3 * k_max_batch_rows * k_max_ctas +
-                         k_max_batch_rows * k_max_top_k) +
+    sizeof(float) * (6 * k_max_batch_rows + 3 * k_max_batch_rows * k_max_ctas +
+                     k_max_batch_rows * k_max_top_k) +
         sizeof(uint64_t) * k_max_batch_rows +
         sizeof(int32_t) * (k_max_batch_rows + k_max_batch_rows * k_max_ctas +
                            k_max_batch_rows * k_max_top_k) +
         sizeof(uint32_t) * 16,
     k_align_bytes);
 
-constexpr std::size_t workspace_bytes(int max_m, int rows) noexcept {
-    if (max_m <= 0 || max_m > k_max_batch_rows || rows <= 0) return 0;
+constexpr std::size_t b_planes_bytes(int cols) noexcept {
+    const int htiles = cols / 256;
+    const int eff_tiles = htiles < k_k_tile_count ? k_k_tile_count : htiles;
+    return math::align_up(static_cast<std::size_t>(k_max_batch_rows) * 2u *
+                              static_cast<std::size_t>(eff_tiles) * 32u * 2u * sizeof(uint32_t),
+                          k_align_bytes);
+}
+
+constexpr std::size_t workspace_bytes(int max_m, int rows, int cols = k_k_tile_hidden) noexcept {
+    if (max_m <= 0 || max_m > k_max_batch_rows || rows <= 0 || !is_supported_cols(cols)) return 0;
     const std::size_t v = static_cast<std::size_t>(rows);
     const std::size_t est =
         math::align_up(static_cast<std::size_t>(max_m) * v * sizeof(float), k_align_bytes);
@@ -244,11 +248,12 @@ constexpr std::size_t workspace_bytes(int max_m, int rows) noexcept {
     const std::size_t topk_elems = static_cast<std::size_t>(max_m) * k_max_ctas * k_max_top_k;
     const std::size_t topk_vals = math::align_up(topk_elems * sizeof(float), k_align_bytes);
     const std::size_t topk_ids = math::align_up(topk_elems * sizeof(int32_t), k_align_bytes);
-    return k_header_bytes + est + surv_rows + surv_masks + topk_vals + topk_ids;
+    return k_header_bytes + b_planes_bytes(cols) + est + surv_rows + surv_masks + topk_vals +
+           topk_ids;
 }
 
 constexpr std::size_t reserve_bytes(int rows, int cols = 2304) noexcept {
-    return index_bytes(rows, cols).total_bytes + workspace_bytes(k_max_rows, rows);
+    return index_bytes(rows, cols).total_bytes + workspace_bytes(k_max_rows, rows, cols);
 }
 
 struct Allocation {
@@ -262,7 +267,8 @@ struct Allocation {
 constexpr Allocation allocation(const weights::Dense& head, int vocab_rows) noexcept {
     if (vocab_rows <= 0 || !supports_layout(head)) return {};
     const int rows = head.rows < vocab_rows ? head.rows : vocab_rows;
-    return {rows, index_bytes(rows, head.cols).total_bytes, workspace_bytes(k_max_rows, rows)};
+    return {rows, index_bytes(rows, head.cols).total_bytes,
+            workspace_bytes(k_max_rows, rows, head.cols)};
 }
 
 constexpr std::size_t reserve_bytes(const weights::Dense& head, int vocab_rows) noexcept {

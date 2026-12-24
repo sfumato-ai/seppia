@@ -690,6 +690,66 @@ void test_moe_v2_multibit_512e_nongated(const gpu::Facts& facts, cudaStream_t st
     }
 }
 
+void test_dense_wide_k_gt_16384(const gpu::Facts& facts, cudaStream_t stream) {
+    LockGen gen(0xE13D1664ULL);
+    constexpr int k_rows = 256;
+    constexpr int k_cols = 16384 + 256;
+    constexpr int k_bits = 4;
+    const std::size_t words =
+        static_cast<std::size_t>(k_cols / 16) * (k_rows / 16) * (8 * k_bits);
+    const auto h_tr = make_trellis(gen, words);
+    const auto h_suh = make_had_scales(gen, k_cols, 0.08f);
+    const auto h_svh = make_had_scales(gen, k_rows, 0.08f);
+    const auto h_bias = make_had_scales(gen, k_rows, 0.05f);
+
+    DeviceArray<uint32_t> d_tr(h_tr);
+    DeviceArray<uint32_t> d_strip(words);
+    DeviceArray<uint16_t> d_suh(h_suh);
+    DeviceArray<uint16_t> d_svh(h_svh);
+    DeviceArray<uint16_t> d_bias(h_bias);
+    kdense::exl3_repack_strips(d_tr.get(), d_strip.get(), k_rows, k_cols, k_bits, stream);
+
+    weights::Dense w_str{d_strip.get(), d_suh.get(), d_svh.get(), nullptr, k_rows, k_cols, 128,
+                         weights::DenseFormat::exl3, static_cast<uint8_t>(k_bits),
+                         static_cast<uint8_t>(weights::Exl3Codebook::mcg),
+                         weights::k_exl3_flag_strips};
+    SEPPIA_TEST_CHECK(kdense::exl3_supports_gemv(w_str, 1));
+    SEPPIA_TEST_CHECK(kdense::exl3_supports_gemv(w_str, 4));
+
+    DeviceArray<float> d_rec(static_cast<std::size_t>(k_rows) * k_cols);
+    kdense::exl3_dequant_rows_f32(w_str, d_rec.get(), stream);
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+    const auto w_ref = d_rec.download();
+
+    for (int m : {1, 4}) {
+        const auto h_xf = gen.vec_bf16(static_cast<std::size_t>(m) * k_cols, 0.5f);
+        std::vector<uint16_t> h_xb(h_xf.size());
+        for (std::size_t i = 0; i < h_xf.size(); ++i) h_xb[i] = f32_to_bf16(h_xf[i]);
+        DeviceArray<uint16_t> d_x(h_xb);
+        DeviceArray<float> d_yf(static_cast<std::size_t>(m) * k_rows);
+        const std::size_t ws_b = kdense::exl3_gemv_scratch_bytes(m, w_str, facts.sms);
+        SEPPIA_TEST_CHECK(ws_b > 0);
+        DeviceArray<uint8_t> d_ws(ws_b);
+        dirty_fill(d_ws, stream);
+        kdense::exl3_gemv(d_x.get(), m, w_str, d_yf.get(), nullptr, d_ws.get(), ws_b, facts.sms,
+                          stream, d_bias.get());
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+
+        std::vector<double> y_ref(static_cast<std::size_t>(m) * k_rows, 0.0);
+        for (int r = 0; r < m; ++r) {
+            for (int n = 0; n < k_rows; ++n) {
+                double acc = static_cast<double>(f16_to_f32(h_bias[n]));
+                for (int k = 0; k < k_cols; ++k) {
+                    acc += static_cast<double>(h_xf[static_cast<std::size_t>(r) * k_cols + k]) *
+                           static_cast<double>(w_ref[static_cast<std::size_t>(n) * k_cols + k]);
+                }
+                y_ref[static_cast<std::size_t>(r) * k_rows + n] = acc;
+            }
+        }
+        SEPPIA_TEST_CHECK(rel_l2(d_yf.download(), y_ref) < 2e-3);
+    }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -701,6 +761,7 @@ int main(int argc, char** argv) {
     return seppia::test::run("kernels_exl3", [fast] {
         GpuContext ctx;
         test_dense_suite(ctx.facts, ctx.stream.get(), fast);
+        test_dense_wide_k_gt_16384(ctx.facts, ctx.stream.get());
         test_moe_v2_and_hc_suite(ctx.facts, ctx.stream.get());
         test_moe_v2_multibit_512e_nongated(ctx.facts, ctx.stream.get(), fast);
     });

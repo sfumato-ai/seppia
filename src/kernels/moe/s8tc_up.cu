@@ -105,17 +105,20 @@ moe_up_s8tc_m1_kernel(const uint16_t* __restrict__ x, const int32_t* __restrict_
     const int gth = lane & 3;
     const int n_sb = hidden >> 8;
     const int n_blks = hidden >> 5;
+    constexpr int k_tile_sb = k_moe_s8tc_k_tile_cols >> 8;
+    const int tile_sb_cap = (n_sb < k_tile_sb) ? n_sb : k_tile_sb;
+    const int tile_blks_cap = tile_sb_cap * 8;
 
     auto* q_qs = reinterpret_cast<uint32_t*>(dyn_smem);
-    auto* q_ds = reinterpret_cast<float2*>(dyn_smem + static_cast<std::size_t>(n_blks) * 32u);
+    auto* q_ds = reinterpret_cast<float2*>(dyn_smem + static_cast<std::size_t>(tile_blks_cap) * 32u);
 
     pdl_wait();
     if (warp == 0) {
         compact_unique_any_experts_warp0(idx, nullptr, top_k, uexp, umask, nullptr, &nuniq);
     }
-    {
-        const int grp = tid >> 2;
-        const uint32_t gmask = 0xFu << (lane & ~3);
+    const int grp = tid >> 2;
+    const uint32_t gmask = 0xFu << (lane & ~3);
+    if (n_sb <= k_tile_sb) {
         for (int b = grp; b < n_blks; b += k_warps * 8) {
             quantize_block32_q8(x + b * 32, gth, gmask, q_qs + static_cast<std::size_t>(b) * 8u,
                                 q_ds + b);
@@ -159,13 +162,49 @@ moe_up_s8tc_m1_kernel(const uint16_t* __restrict__ x, const int32_t* __restrict_
         const uint8_t* w_p = w + base_strip * strip_bytes;
 
         float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-        const bool warp_valid =
-            (blk * 32 + (k_split ? wid_r * 16 : wid_r * 8) < inter) && (sb_begin < sb_end);
-        if (warp_valid) {
+        const bool row_valid = (blk * 32 + (k_split ? wid_r * 16 : wid_r * 8) < inter);
+        if (n_sb <= k_tile_sb) {
+            if (row_valid && sb_begin < sb_end) {
 #pragma unroll 1
-            for (int sb = sb_begin; sb < sb_end; ++sb) {
-                s8tc_mma_tile_sb<k_fmt, true, E>(w_p + static_cast<std::size_t>(sb) * k_tile_bytes,
-                                                 sb, lane, gid, load_b, load_ds, acc);
+                for (int sb = sb_begin; sb < sb_end; ++sb) {
+                    s8tc_mma_tile_sb<k_fmt, true, E>(
+                        w_p + static_cast<std::size_t>(sb) * k_tile_bytes, sb, lane, gid, load_b,
+                        load_ds, acc);
+                }
+            }
+        } else {
+#pragma unroll 1
+            for (int sb0 = 0; sb0 < n_sb; sb0 += k_tile_sb) {
+                const int cur_sb = (sb0 + k_tile_sb < n_sb) ? k_tile_sb : (n_sb - sb0);
+                const int blk0 = sb0 * 8;
+                const int cur_blks = cur_sb * 8;
+                for (int lb = grp; lb < cur_blks; lb += k_warps * 8) {
+                    quantize_block32_q8(x + (blk0 + lb) * 32, gth, gmask,
+                                        q_qs + static_cast<std::size_t>(lb) * 8u, q_ds + lb);
+                }
+                __syncthreads();
+                const int t_mid = (cur_sb + 1) >> 1;
+                const int t_begin = (wid_k == 0) ? 0 : t_mid;
+                const int t_end = (wid_k == 0) ? t_mid : cur_sb;
+                auto load_b_tile = [&](int b_idx, uint32_t& b0, uint32_t& b1) {
+                    if (gid == 0) {
+                        const std::size_t off = static_cast<std::size_t>(b_idx - blk0) * 8u;
+                        b0 = q_qs[off + gth];
+                        b1 = q_qs[off + 4 + gth];
+                    }
+                };
+                auto load_ds_tile = [&](int b_idx, float2& xd0, float2&) {
+                    xd0 = q_ds[b_idx - blk0];
+                };
+                if (row_valid && t_begin < t_end) {
+#pragma unroll 1
+                    for (int sb = sb0 + t_begin; sb < sb0 + t_end; ++sb) {
+                        s8tc_mma_tile_sb<k_fmt, true, E>(
+                            w_p + static_cast<std::size_t>(sb) * k_tile_bytes, sb, lane, gid,
+                            load_b_tile, load_ds_tile, acc);
+                    }
+                }
+                if (sb0 + k_tile_sb < n_sb) __syncthreads();
             }
         }
         if (gth == 0) {
@@ -969,7 +1008,8 @@ void launch_up_s8tc_fmt(const uint16_t* x_bf16, int m, const int32_t* idx, const
         const int n_blk = (shape.inter + 31) >> 5;
         const int max_tasks = shape.top_k * n_blk;
         const int eff_sms = sms > 0 ? sms : 128;
-        const std::size_t dyn_smem = static_cast<std::size_t>(shape.hidden >> 5) * 40u;
+        const int tile_blks = std::min(shape.hidden, k_moe_s8tc_k_tile_cols) >> 5;
+        const std::size_t dyn_smem = static_cast<std::size_t>(tile_blks) * 40u;
         const int grid_x = std::min(max_tasks, eff_sms * 4);
         for_bools(
             [&](auto split_c, auto soft_c, auto evict_c) {
