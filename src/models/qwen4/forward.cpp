@@ -850,6 +850,14 @@ void qsa_run_prefill_slices(nn::Ctx& c, State& st, const LayerWeights& lw,
                     : qsa_select_ws_bytes(tokens, st.max_qsa_blocks, l2_bytes);
             (void)c.alloc_ws(ws_bytes);
         }
+        if (st.kv_resident.is_active() && pos_dev == nullptr && tokens > k_max_step_rows) {
+            auto stg_sc = c.scope();
+            const int cap_pages = st.kv_resident.transient_stage_cap_pages(
+                full_idx, model::KvResident::k_transient_prefill_stage_budget_bytes);
+            if (cap_pages > 0) {
+                (void)c.alloc_ws(st.kv_resident.transient_stage_bytes(full_idx, cap_pages));
+            }
+        }
         return;
     }
     const int q_dim = d.q_heads * d.head_dim;
@@ -954,6 +962,31 @@ void qsa_run_prefill_slices(nn::Ctx& c, State& st, const LayerWeights& lw,
         const bool use_paged = !direct_bf16 && sl.block_table != nullptr;
         if (st.kv_resident.is_active() && use_paged && pos_dev == nullptr) {
             const int pt = kernels::attn::k_kv_page_tokens;
+            const int kv_len = sl.start_pos + sl.tokens;
+            const int seq_pages = math::ceil_div(kv_len, pt);
+            const int stage_cap =
+                (tokens > k_max_step_rows)
+                    ? st.kv_resident.transient_stage_cap_pages(
+                          full_idx, model::KvResident::k_transient_prefill_stage_budget_bytes)
+                    : 0;
+            if (seq_pages > 0 && seq_pages <= stage_cap) {
+                auto stg_sc = c.scope();
+                auto stg_ws = c.alloc_ws(st.kv_resident.transient_stage_bytes(full_idx, seq_pages));
+                const model::KvResidentStageView sv = st.kv_resident.stage_prefill_into_scratch(
+                    full_idx, sl.block_table, seq_pages, st.kv_k[full_idx], st.kv_v[full_idx],
+                    st.kv_aux[full_idx], stg_ws.data, stg_ws.bytes, c.stream);
+                kernels::attn::gqa_prefill(
+                    {.q = q_s, .gate = row_ptr(gate_ptr, sl.offset, gate_rs),
+                     .gate_head_stride = gate_hs, .gate_row_stride = gate_rs, .format = st.kv_fmt,
+                     .k_cache = sv.k, .v_cache = sv.v, .aux_cache = sv.aux, .tokens = sl.tokens,
+                     .pos0 = sl.start_pos, .kv_len = kv_len,
+                     .selected_blocks = use_sparse_s ? sel_blocks.data : nullptr,
+                     .top_blocks = use_sparse_s ? d.top_blocks : 0, .compress_ratio = d.idx_ratio,
+                     .budget_tokens = d.idx_budget, .out = row_ptr(attn_out, sl.offset, q_dim),
+                     .shape = shape, .cc = cc},
+                    c.stream);
+                continue;
+            }
             const int dense_limit = d.top_blocks > 0 ? (d.top_blocks * d.idx_ratio) : 0;
             const int dense_prefix =
                 use_sparse_s ? std::clamp(dense_limit - sl.start_pos, 0, sl.tokens) : sl.tokens;
@@ -974,36 +1007,45 @@ void qsa_run_prefill_slices(nn::Ctx& c, State& st, const LayerWeights& lw,
                     c.stream);
             }
             if (dense_prefix < sl.tokens) {
-                const int blocks_per_page = std::max(1, pt / std::max(1, d.idx_ratio));
-                const int pages_per_row = math::ceil_div(d.top_blocks, blocks_per_page) + 2;
-                const int max_sub = std::max(
-                    1, std::min(st.kv_resident.max_step_rows(),
-                                std::max(1, st.kv_resident.resident_pages() / pages_per_row)));
-                for (int off = dense_prefix; off < sl.tokens; off += max_sub) {
-                    const int step = std::min(max_sub, sl.tokens - off);
-                    const int32_t* const sub_sel = row_ptr(sel_blocks.data, off, d.top_blocks);
-                    st.kv_resident.resolve_and_copy_solo(
-                        full_idx, sl.start_pos + off, step, sl.block_table, st.max_pages_per_slot,
-                        sub_sel, d.top_blocks, false, st.kv_k[full_idx], st.kv_v[full_idx],
-                        st.kv_aux[full_idx], c.stream);
-                    kernels::attn::gqa_prefill(
-                        {.q = row_ptr(q_s, off, q_dim),
-                         .gate = row_ptr(gate_ptr, sl.offset + off, gate_rs),
-                         .gate_head_stride = gate_hs, .gate_row_stride = gate_rs,
-                         .format = st.kv_fmt, .k_cache = st.kv_k[full_idx],
-                         .v_cache = st.kv_v[full_idx], .aux_cache = st.kv_aux[full_idx],
-                         .tokens = step, .pos0 = sl.start_pos + off,
-                         .kv_len = sl.start_pos + off + step, .selected_blocks = sub_sel,
-                         .top_blocks = d.top_blocks, .compress_ratio = d.idx_ratio,
-                         .budget_tokens = d.idx_budget,
-                         .out = row_ptr(attn_out, sl.offset + off, q_dim), .shape = shape,
-                         .block_table = sl.block_table, .max_pages = st.max_pages_per_slot,
-                         .k_page_stride_bytes = st.kv_k_page_stride,
-                         .v_page_stride_bytes = st.kv_v_page_stride,
-                         .aux_page_stride_bytes = st.kv_aux_page_stride, .cc = cc,
-                         .res_table = st.kv_resident.res_table(full_idx),
-                         .res_table_pages = st.kv_resident.max_pages()},
-                        c.stream);
+                const int max_plan = kernels::attn::k_kv_resident_max_plan_spans;
+                for (int base = dense_prefix; base < sl.tokens; base += max_plan) {
+                    const int slice_rows = std::min(max_plan, sl.tokens - base);
+                    const int32_t* const slice_sel =
+                        row_ptr(sel_blocks.data, base, d.top_blocks);
+                    const std::span<const int32_t> span_ends =
+                        st.kv_resident.plan_sparse_prefill_spans(
+                            sl.start_pos + base, slice_rows, slice_sel, d.top_blocks,
+                            st.max_pages_per_slot, 8, c.stream);
+                    int prev_end = 0;
+                    for (int32_t end_row : span_ends) {
+                        const int off = base + prev_end;
+                        const int step = end_row - prev_end;
+                        prev_end = end_row;
+                        if (step <= 0) continue;
+                        const int32_t* const sub_sel = row_ptr(sel_blocks.data, off, d.top_blocks);
+                        st.kv_resident.resolve_and_copy_solo(
+                            full_idx, sl.start_pos + off, step, sl.block_table,
+                            st.max_pages_per_slot, sub_sel, d.top_blocks, false, st.kv_k[full_idx],
+                            st.kv_v[full_idx], st.kv_aux[full_idx], c.stream);
+                        kernels::attn::gqa_prefill(
+                            {.q = row_ptr(q_s, off, q_dim),
+                             .gate = row_ptr(gate_ptr, sl.offset + off, gate_rs),
+                             .gate_head_stride = gate_hs, .gate_row_stride = gate_rs,
+                             .format = st.kv_fmt, .k_cache = st.kv_k[full_idx],
+                             .v_cache = st.kv_v[full_idx], .aux_cache = st.kv_aux[full_idx],
+                             .tokens = step, .pos0 = sl.start_pos + off,
+                             .kv_len = sl.start_pos + off + step, .selected_blocks = sub_sel,
+                             .top_blocks = d.top_blocks, .compress_ratio = d.idx_ratio,
+                             .budget_tokens = d.idx_budget,
+                             .out = row_ptr(attn_out, sl.offset + off, q_dim), .shape = shape,
+                             .block_table = sl.block_table, .max_pages = st.max_pages_per_slot,
+                             .k_page_stride_bytes = st.kv_k_page_stride,
+                             .v_page_stride_bytes = st.kv_v_page_stride,
+                             .aux_page_stride_bytes = st.kv_aux_page_stride, .cc = cc,
+                             .res_table = st.kv_resident.res_table(full_idx),
+                             .res_table_pages = st.kv_resident.max_pages()},
+                            c.stream);
+                    }
                 }
             }
         } else {

@@ -403,14 +403,9 @@ std::size_t kv_resident_metadata_vram_bytes(const KvFormatFootprint& layout,
                                             int prefill_chunk_tokens) {
     const std::size_t layers = std::max(layout.keys.copies, layout.values.copies);
     const int page_tokens = std::max(1, layout.page_tokens);
-    const int block_tokens = std::max(1, cap.sparse_block_tokens);
-    const int blocks_per_page = std::max(1, page_tokens / block_tokens);
-    const int pages_per_row =
-        checked::narrow<int>(
-            checked::ceil_div(std::max(0, cap.max_selected_blocks_per_row), blocks_per_page)) +
-        2;
-    const int max_misses = std::max(
-        1024, checked::narrow<int>(mul(std::max(1, max_step_rows), pages_per_row)));
+    const int pages_per_row = std::max(0, cap.max_selected_blocks_per_row) + 2;
+    const int raw_misses = checked::narrow<int>(mul(std::max(1, max_step_rows), pages_per_row));
+    const int max_misses = std::min(std::max(1, resident_pages), std::max(1024, raw_misses));
     const std::size_t used_words = checked::ceil_div(resident_pages, 32);
     const std::size_t per_layer = sum_bytes({
         checked::round_up(mul(reserved_pages, sizeof(int32_t)), k_kv_resident_plane_align_bytes),

@@ -17,6 +17,8 @@ namespace {
 inline constexpr int k_resolve_threads = 1024;
 inline constexpr int k_copy_block = 256;
 inline constexpr int k_invalidate_block = 256;
+inline constexpr int k_plan_threads = 256;
+inline constexpr int k_plan_bitset_words = k_kv_resident_plan_max_pages / 32;
 inline constexpr int k_default_copy_ctas = 128;
 
 __device__ __forceinline__ uint4 load_uva_u4_cs(const uint4* ptr) {
@@ -130,12 +132,23 @@ kv_resident_resolve_kernel(KvResidentResolve args, int blocks_per_page, uint32_t
 
     auto probe_hpid = [&](int32_t hpid) {
         if (hpid < 0 || hpid >= reserved_max_pages) return;
+        const int32_t cur = __ldcg(&map.page_table[hpid]);
+        if (cur == k_kv_resident_pending) return;
+        if (cur >= 0) {
+            if (__ldcg(&map.slot_pin_epoch[cur]) == cur_epoch) return;
+            atomicOr(&map.used_bits[cur >> 5], 1u << (cur & 31));
+            if (atomicExch(&map.slot_pin_epoch[cur], cur_epoch) != cur_epoch) {
+                ++local_hits;
+            }
+            return;
+        }
         const int32_t prev =
             atomicCAS(&map.page_table[hpid], k_kv_resident_absent, k_kv_resident_pending);
         if (prev >= 0) {
             atomicOr(&map.used_bits[prev >> 5], 1u << (prev & 31));
-            atomicExch(&map.slot_pin_epoch[prev], cur_epoch);
-            ++local_hits;
+            if (atomicExch(&map.slot_pin_epoch[prev], cur_epoch) != cur_epoch) {
+                ++local_hits;
+            }
         } else if (prev == k_kv_resident_absent) {
             const uint32_t idx = atomicAdd(map.miss_count, 1u);
             if (idx < static_cast<uint32_t>(max_misses)) {
@@ -290,7 +303,7 @@ kv_resident_resolve_kernel(KvResidentResolve args, int blocks_per_page, uint32_t
 }
 
 template <int NRuns, int Block>
-__global__ void __launch_bounds__(Block, 4)
+__global__ void __launch_bounds__(Block, 2)
 kv_resident_copy_kernel(const uint32_t* __restrict__ miss_count,
                         const int32_t* __restrict__ miss_hpids,
                         const int32_t* __restrict__ miss_vslots,
@@ -325,7 +338,7 @@ kv_resident_copy_kernel(const uint32_t* __restrict__ miss_count,
             auto* const dst =
                 static_cast<uint8_t*>(run.vram_base) +
                 static_cast<std::size_t>(vslot) * run.vram_page_stride_bytes;
-            copy_plane_bytes<false, Block>(dst, src, run.copy_bytes, tid);
+            copy_plane_bytes<true, Block>(dst, src, run.copy_bytes, tid);
         }
     }
     pdl_launch_dependents();
@@ -404,6 +417,154 @@ kv_resident_invalidate_kernel(KvResidentMap map, const int32_t* __restrict__ hpi
                 atomicAnd(&map.used_bits[vslot >> 5], ~(1u << (vslot & 31)));
             }
         }
+    }
+    pdl_launch_dependents();
+}
+
+__global__ void __launch_bounds__(k_plan_threads, 1)
+kv_resident_plan_prefill_spans_kernel(KvResidentPlanSpans args, int blocks_per_page, int words,
+                                      uint32_t zero_opaque) {
+    __shared__ uint32_t s_seen[k_plan_bitset_words];
+    __shared__ uint32_t s_trial[k_plan_bitset_words];
+    __shared__ uint32_t s_warp_counts[k_plan_threads >> 5];
+    __shared__ int s_span_start;
+    __shared__ int s_span_pages;
+    __shared__ int s_row;
+    __shared__ int s_group;
+    __shared__ int s_num_spans;
+    __shared__ int s_action;
+
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+
+    pdl_wait_fenced(zero_opaque);
+
+    for (int w = tid; w < words; w += k_plan_threads) {
+        s_seen[w] = 0u;
+        s_trial[w] = 0u;
+    }
+    const int base_align = args.row_align > 0 ? args.row_align : 1;
+    if (tid == 0) {
+        s_span_start = 0;
+        s_span_pages = 0;
+        s_row = 0;
+        s_group = base_align;
+        s_num_spans = 0;
+        s_action = 0;
+    }
+    __syncthreads();
+
+    const int num_rows = args.num_rows;
+    const int top_blocks = args.top_blocks;
+    const int domain_pages = args.domain_pages;
+    const int max_span_pages = args.max_span_pages;
+    const int max_out_spans = args.max_out_spans;
+
+    while (true) {
+        const int cur_row = s_row;
+        if (cur_row >= num_rows) break;
+        const int cur_group = s_group;
+        const int cur_end = min(num_rows, cur_row + cur_group);
+        const int step_rows = cur_end - cur_row;
+
+        uint32_t local_new = 0u;
+        auto mark_lp = [&](int lp) {
+            if (lp < 0 || lp >= domain_pages) return;
+            const int w = lp >> 5;
+            const uint32_t bit = 1u << (lp & 31);
+            if ((s_seen[w] & bit) != 0u) return;
+            const uint32_t prev = atomicOr(&s_trial[w], bit);
+            if ((prev & bit) == 0u) ++local_new;
+        };
+
+        const int total_sel = step_rows * top_blocks;
+        const int32_t* const sel_base =
+            args.selected_blocks + static_cast<int64_t>(cur_row) * top_blocks;
+        for (int i = tid; i < total_sel; i += k_plan_threads) {
+            const int32_t blk = sel_base[i];
+            if (blk >= 0) mark_lp(blk / blocks_per_page);
+        }
+
+        const int group_pos0 = args.pos0 + cur_row;
+        const int min_pool_blocks = (group_pos0 + 1) / args.sparse_block_tokens;
+        const int tail_tok_lo = min(min_pool_blocks * args.sparse_block_tokens, group_pos0);
+        const int lp_lo = max(0, tail_tok_lo / args.page_tokens);
+        const int lp_hi = min(domain_pages - 1, (args.pos0 + cur_end - 1) / args.page_tokens);
+        for (int lp = lp_lo + tid; lp <= lp_hi; lp += k_plan_threads) {
+            mark_lp(lp);
+        }
+
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            local_new += __shfl_xor_sync(0xFFFFFFFFu, local_new, off);
+        }
+        if (lane == 0) s_warp_counts[warp] = local_new;
+        __syncthreads();
+
+        if (tid == 0) {
+            int trial_new = 0;
+#pragma unroll
+            for (int w = 0; w < (k_plan_threads >> 5); ++w) {
+                trial_new += static_cast<int>(s_warp_counts[w]);
+            }
+            if (s_span_pages + trial_new <= max_span_pages) {
+                s_span_pages += trial_new;
+                s_row = cur_end;
+                s_action = 0;
+            } else if (cur_row > s_span_start) {
+                if (s_num_spans < max_out_spans) {
+                    args.out_span_ends[s_num_spans] = cur_row;
+                }
+                ++s_num_spans;
+                s_span_start = cur_row;
+                s_span_pages = 0;
+                s_group = base_align;
+                s_action = 1;
+            } else if (cur_group > 1) {
+                s_group = cur_group >> 1;
+                s_action = 2;
+            } else {
+                if (s_num_spans < max_out_spans) {
+                    args.out_span_ends[s_num_spans] = cur_end;
+                }
+                ++s_num_spans;
+                s_row = cur_end;
+                s_span_start = cur_end;
+                s_span_pages = 0;
+                s_group = base_align;
+                s_action = 3;
+            }
+        }
+        __syncthreads();
+
+        const int action = s_action;
+        if (action == 0) {
+            for (int w = tid; w < words; w += k_plan_threads) {
+                s_seen[w] |= s_trial[w];
+                s_trial[w] = 0u;
+            }
+        } else if (action == 1 || action == 3) {
+            for (int w = tid; w < words; w += k_plan_threads) {
+                s_seen[w] = 0u;
+                s_trial[w] = 0u;
+            }
+        } else {
+            for (int w = tid; w < words; w += k_plan_threads) {
+                s_trial[w] = 0u;
+            }
+        }
+        __syncthreads();
+    }
+
+    if (tid == 0) {
+        if (s_span_start < num_rows) {
+            if (s_num_spans < max_out_spans) {
+                args.out_span_ends[s_num_spans] = num_rows;
+            }
+            ++s_num_spans;
+        }
+        args.out_num_spans[0] = s_num_spans;
     }
     pdl_launch_dependents();
 }
@@ -534,6 +695,25 @@ void kv_resident_stage_prefill(const KvResidentStagePrefill& args, Stream stream
         case 3: launch_stage_n<3>(args, grid_ctas, cu_stream, use_pdl); return;
     }
     SEPPIA_UNREACHABLE();
+}
+
+void kv_resident_plan_prefill_spans(const KvResidentPlanSpans& args, Stream stream) {
+    SEPPIA_CHECK(args.selected_blocks != nullptr && args.out_span_ends != nullptr &&
+                     args.out_num_spans != nullptr,
+                 "attn::kv_resident_plan_prefill_spans: null buffer");
+    SEPPIA_CHECK(args.num_rows > 0 && args.top_blocks > 0 && args.max_span_pages > 0 &&
+                     args.max_out_spans >= args.num_rows,
+                 "attn::kv_resident_plan_prefill_spans: invalid dimensions");
+    SEPPIA_CHECK(args.domain_pages > 0 && args.domain_pages <= k_kv_resident_plan_max_pages,
+                 "attn::kv_resident_plan_prefill_spans: domain_pages out of range");
+    SEPPIA_CHECK(args.page_tokens > 0 && args.sparse_block_tokens > 0 &&
+                     (args.page_tokens % args.sparse_block_tokens) == 0,
+                 "attn::kv_resident_plan_prefill_spans: invalid block/page ratio");
+    const int blocks_per_page = args.page_tokens / args.sparse_block_tokens;
+    const int words = math::ceil_div(args.domain_pages, 32);
+    auto cu_stream = static_cast<cudaStream_t>(stream);
+    CUDA_CHECK(pdl_launch(kv_resident_plan_prefill_spans_kernel, dim3(1), dim3(k_plan_threads), 0,
+                          cu_stream, pdl_device_enabled(), args, blocks_per_page, words, 0u));
 }
 
 }  // namespace seppia::kernels::attn

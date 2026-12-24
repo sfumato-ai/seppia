@@ -100,9 +100,24 @@ class KvResident {
                               std::span<const int32_t> host_slot_pages, void* vram_k, void* vram_v,
                               void* vram_aux, Stream compute_stream);
 
+    static constexpr std::size_t k_transient_prefill_stage_budget_bytes = std::size_t{64} << 20;
+
+    int transient_stage_cap_pages(int layer, std::size_t budget_bytes) const noexcept;
+    std::size_t transient_stage_bytes(int layer, int num_pages) const noexcept;
+    KvResidentStageView stage_prefill_into_scratch(int layer, const int32_t* block_table_dev,
+                                                   int num_pages, const void* vram_k,
+                                                   const void* vram_v, const void* vram_aux,
+                                                   void* scratch_ptr, std::size_t scratch_bytes,
+                                                   Stream compute_stream);
+
     KvResidentStageView stage_prefill_dense(int layer, const int32_t* block_table_dev,
                                             int num_pages, const void* vram_k, const void* vram_v,
                                             const void* vram_aux, Stream compute_stream);
+
+    std::span<const int32_t> plan_sparse_prefill_spans(int pos0, int num_rows,
+                                                       const int32_t* selected_blocks,
+                                                       int top_blocks, int max_pages, int row_align,
+                                                       Stream compute_stream);
 
     void copy_pages(std::span<const int32_t> dst_pages, std::span<const int32_t> src_pages,
                     Stream compute_stream);
@@ -140,6 +155,7 @@ class KvResident {
     cuda::PinnedHost inv_stage_;
     cuda::PinnedHost slot_stage_;
     cuda::PinnedHost stats_stage_;
+    cuda::PinnedHost plan_stage_;
 
     cuda::Arena map_arena_;
     cuda::Arena stage_arena_;
@@ -147,6 +163,7 @@ class KvResident {
     int32_t* inv_dev_ = nullptr;
     kernels::SlotInput* slot_dev_ = nullptr;
     int32_t* identity_bt_dev_ = nullptr;
+    int32_t* plan_dev_ = nullptr;
     std::vector<kernels::attn::KvResidentMap> maps_;
 
     KvResidentStageView stage_views_[2]{};
@@ -158,6 +175,7 @@ class KvResident {
     cuda::Event stage_ready_ev_[2]{};
     cuda::Event d2h_done_ev_[2]{};
     cuda::Event stats_ev_{};
+    cuda::Event plan_ev_{};
     bool d2h_pending_compute_[2]{false, false};
     bool d2h_pending_host_[2]{false, false};
     bool stats_copy_pending_ = false;

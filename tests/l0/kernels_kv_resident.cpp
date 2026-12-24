@@ -1476,6 +1476,224 @@ void test_has_res_table_decode_and_prefill_parity(GpuContext& ctx) {
     }
 }
 
+
+void test_scattered_sparse_blocks_max_misses(GpuContext& ctx) {
+    constexpr int k_slab_pages = 512;
+    constexpr int k_slabs = 2;
+    constexpr int k_reserved = k_slab_pages * k_slabs;
+    constexpr int k_resident = 1024;
+    constexpr int k_top_blocks = 512;
+    constexpr int k_sparse_block_tokens = 4;
+    constexpr int k_blocks_per_page = attn::k_kv_resident_page_tokens / k_sparse_block_tokens;
+    constexpr std::size_t k_page_bytes = 64;
+
+    const int max_misses = attn::kv_resident_min_max_misses(1, k_top_blocks, k_resident);
+    SEPPIA_TEST_EQ(max_misses, k_top_blocks + 2);
+    SEPPIA_TEST_EQ(attn::kv_resident_min_max_misses(16, k_top_blocks, k_resident), k_resident);
+
+    MapBuffers mb(k_reserved, k_resident, max_misses);
+    attn::kv_resident_reset(mb.view(), ctx.stream.get());
+
+    const std::size_t slab_bytes = static_cast<std::size_t>(k_slab_pages) * k_page_bytes * 2;
+    const std::size_t v_off = static_cast<std::size_t>(k_slab_pages) * k_page_bytes;
+    cuda::MappedHost slab0(slab_bytes);
+    cuda::MappedHost slab1(slab_bytes);
+    fill_slab_pages(slab0, 0, k_slab_pages, 0, k_page_bytes, k_page_bytes, v_off, k_page_bytes,
+                    k_page_bytes, 0, 0, 0);
+    fill_slab_pages(slab1, 1, k_slab_pages, 0, k_page_bytes, k_page_bytes, v_off, k_page_bytes,
+                    k_page_bytes, 0, 0, 0);
+
+    const std::vector<uint64_t> chunks_h = {
+        reinterpret_cast<uint64_t>(slab0.device_ptr()),
+        reinterpret_cast<uint64_t>(slab1.device_ptr()),
+    };
+    DeviceArray<uint64_t> d_chunks(chunks_h);
+    cuda::DeviceBuffer vram_k(static_cast<std::size_t>(k_resident) * k_page_bytes);
+    cuda::DeviceBuffer vram_v(static_cast<std::size_t>(k_resident) * k_page_bytes);
+
+    std::vector<int32_t> bt(k_reserved);
+    std::iota(bt.begin(), bt.end(), 0);
+    DeviceArray<int32_t> d_bt(bt);
+
+    const int tail_lp = 900;
+    std::vector<SlotInput> slots = {
+        SlotInput{.slot_id = 0, .seq_tokens = tail_lp * 16 + 5, .draft_tokens = 0, .offset_rows = 0}};
+    DeviceArray<SlotInput> d_slots(slots);
+
+    std::vector<int32_t> sel(k_top_blocks);
+    for (int k = 0; k < k_top_blocks; ++k) {
+        sel[static_cast<std::size_t>(k)] = k * k_blocks_per_page + (k % k_blocks_per_page);
+    }
+    DeviceArray<int32_t> d_sel(sel);
+
+    attn::KvResidentResolve res_args{};
+    res_args.map = mb.view();
+    res_args.slots_dev = d_slots.get();
+    res_args.bucket_slots = 1;
+    res_args.block_tables = d_bt.get();
+    res_args.max_pages_per_slot = k_reserved;
+    res_args.selected_blocks = d_sel.get();
+    res_args.top_blocks = k_top_blocks;
+    res_args.sparse_block_tokens = k_sparse_block_tokens;
+    res_args.page_tokens = attn::k_kv_resident_page_tokens;
+
+    attn::KvResidentCopy cp_args{};
+    cp_args.map = mb.view();
+    cp_args.d_chunks = d_chunks.get();
+    cp_args.slab_pages = k_slab_pages;
+    cp_args.num_runs = 2;
+    cp_args.runs[0] = {vram_k.data(), k_page_bytes, 0, k_page_bytes, k_page_bytes};
+    cp_args.runs[1] = {vram_v.data(), k_page_bytes, v_off, k_page_bytes, k_page_bytes};
+
+    attn::kv_resident_resolve(res_args, ctx.stream.get());
+    attn::kv_resident_copy(cp_args, ctx.stream.get());
+    ctx.sync();
+
+    verify_map_bijection(mb, false);
+    SEPPIA_TEST_EQ(mb.overflow_flag.download()[0], 0u);
+    SEPPIA_TEST_EQ(mb.miss_count.download()[0], static_cast<uint32_t>(k_top_blocks + 1));
+
+    const auto pt = mb.page_table.download();
+    const auto hk = download_vec<uint8_t>(vram_k.data(), vram_k.bytes());
+    const auto hv = download_vec<uint8_t>(vram_v.data(), vram_v.bytes());
+    for (int p = 0; p < k_top_blocks; ++p) {
+        const int32_t vs = pt[static_cast<std::size_t>(p)];
+        SEPPIA_TEST_CHECK(vs >= 0);
+        for (std::size_t i = 0; i < k_page_bytes; ++i) {
+            SEPPIA_TEST_EQ(hk[static_cast<std::size_t>(vs) * k_page_bytes + i], page_byte(p, 0, i));
+            SEPPIA_TEST_EQ(hv[static_cast<std::size_t>(vs) * k_page_bytes + i], page_byte(p, 1, i));
+        }
+    }
+    SEPPIA_TEST_CHECK(pt[static_cast<std::size_t>(tail_lp)] >= 0);
+    std::printf("PASS scattered_sparse_blocks_max_misses\n");
+}
+
+void test_plan_prefill_spans_and_resolve(GpuContext& ctx) {
+    constexpr int k_slab_pages = 512;
+    constexpr int k_slabs = 4;
+    constexpr int k_reserved = k_slab_pages * k_slabs;
+    constexpr int k_resident = 256;
+    constexpr int k_num_rows = 64;
+    constexpr int k_top_blocks = 64;
+    constexpr int k_sparse_block_tokens = 4;
+    constexpr int k_blocks_per_page = attn::k_kv_resident_page_tokens / k_sparse_block_tokens;
+    constexpr int k_pos0 = 1500 * 16;
+    constexpr std::size_t k_page_bytes = 64;
+
+    const std::size_t slab_bytes = static_cast<std::size_t>(k_slab_pages) * k_page_bytes * 2;
+    const std::size_t v_off = static_cast<std::size_t>(k_slab_pages) * k_page_bytes;
+    std::vector<cuda::MappedHost> slabs;
+    slabs.reserve(k_slabs);
+    std::vector<uint64_t> chunks_h(k_slabs);
+    for (int s = 0; s < k_slabs; ++s) {
+        slabs.emplace_back(slab_bytes);
+        fill_slab_pages(slabs.back(), s, k_slab_pages, 0, k_page_bytes, k_page_bytes, v_off,
+                        k_page_bytes, k_page_bytes, 0, 0, 0);
+        chunks_h[static_cast<std::size_t>(s)] = reinterpret_cast<uint64_t>(slabs.back().device_ptr());
+    }
+    DeviceArray<uint64_t> d_chunks(chunks_h);
+    cuda::DeviceBuffer vram_k(static_cast<std::size_t>(k_resident) * k_page_bytes);
+    cuda::DeviceBuffer vram_v(static_cast<std::size_t>(k_resident) * k_page_bytes);
+
+    std::vector<int32_t> bt(k_reserved);
+    std::iota(bt.begin(), bt.end(), 0);
+    DeviceArray<int32_t> d_bt(bt);
+
+    MapBuffers mb(k_reserved, k_resident, k_resident);
+    attn::kv_resident_reset(mb.view(), ctx.stream.get());
+
+    DeviceArray<int32_t> d_span_ends(k_num_rows);
+    DeviceArray<int32_t> d_num_spans(1);
+
+    for (int mode = 0; mode < 2; ++mode) {
+        std::vector<int32_t> sel(static_cast<std::size_t>(k_num_rows * k_top_blocks), -1);
+        for (int r = 0; r < k_num_rows; ++r) {
+            for (int k = 0; k < k_top_blocks; ++k) {
+                int lp = 0;
+                if (mode == 0) {
+                    lp = (r / 16) * 40 + (k % 64);
+                } else {
+                    lp = (r * 50 + k) % 1400;
+                }
+                sel[static_cast<std::size_t>(r * k_top_blocks + k)] = lp * k_blocks_per_page;
+            }
+        }
+        DeviceArray<int32_t> d_sel(sel);
+
+        const int domain_pages = math::ceil_div(k_pos0 + k_num_rows, attn::k_kv_resident_page_tokens);
+        attn::kv_resident_plan_prefill_spans(
+            {.selected_blocks = d_sel.get(),
+             .num_rows = k_num_rows,
+             .top_blocks = k_top_blocks,
+             .pos0 = k_pos0,
+             .domain_pages = domain_pages,
+             .sparse_block_tokens = k_sparse_block_tokens,
+             .page_tokens = attn::k_kv_resident_page_tokens,
+             .max_span_pages = k_resident,
+             .row_align = 8,
+             .out_span_ends = d_span_ends.get(),
+             .out_num_spans = d_num_spans.get(),
+             .max_out_spans = k_num_rows},
+            ctx.stream.get());
+        ctx.sync();
+
+        const int num_spans = d_num_spans.download()[0];
+        const auto ends = d_span_ends.download();
+        SEPPIA_TEST_CHECK(num_spans >= 1 && num_spans <= k_num_rows);
+        if (mode == 0) {
+            SEPPIA_TEST_EQ(num_spans, 1);
+        } else {
+            SEPPIA_TEST_CHECK(num_spans > 1);
+        }
+        SEPPIA_TEST_EQ(ends[static_cast<std::size_t>(num_spans - 1)], k_num_rows);
+
+        int prev = 0;
+        for (int s = 0; s < num_spans; ++s) {
+            const int end = ends[static_cast<std::size_t>(s)];
+            SEPPIA_TEST_CHECK(end > prev && end <= k_num_rows);
+            const int step = end - prev;
+            std::vector<SlotInput> slots = {
+                SlotInput{.slot_id = 0, .seq_tokens = k_pos0 + prev, .draft_tokens = step - 1, .offset_rows = 0}};
+            DeviceArray<SlotInput> d_slots(slots);
+
+            attn::KvResidentResolve res_args{};
+            res_args.map = mb.view();
+            res_args.slots_dev = d_slots.get();
+            res_args.bucket_slots = 1;
+            res_args.block_tables = d_bt.get();
+            res_args.max_pages_per_slot = k_reserved;
+            res_args.selected_blocks = d_sel.get() + static_cast<std::size_t>(prev) * k_top_blocks;
+            res_args.top_blocks = k_top_blocks;
+            res_args.sparse_block_tokens = k_sparse_block_tokens;
+            res_args.page_tokens = attn::k_kv_resident_page_tokens;
+
+            attn::KvResidentCopy cp_args{};
+            cp_args.map = mb.view();
+            cp_args.d_chunks = d_chunks.get();
+            cp_args.slab_pages = k_slab_pages;
+            cp_args.num_runs = 2;
+            cp_args.runs[0] = {vram_k.data(), k_page_bytes, 0, k_page_bytes, k_page_bytes};
+            cp_args.runs[1] = {vram_v.data(), k_page_bytes, v_off, k_page_bytes, k_page_bytes};
+
+            attn::kv_resident_resolve(res_args, ctx.stream.get());
+            attn::kv_resident_copy(cp_args, ctx.stream.get());
+            ctx.sync();
+
+            verify_map_bijection(mb, false);
+            SEPPIA_TEST_EQ(mb.overflow_flag.download()[0], 0u);
+            const auto pt = mb.page_table.download();
+            for (int r = prev; r < end; ++r) {
+                for (int k = 0; k < k_top_blocks; ++k) {
+                    const int lp = sel[static_cast<std::size_t>(r * k_top_blocks + k)] / k_blocks_per_page;
+                    SEPPIA_TEST_CHECK(pt[static_cast<std::size_t>(lp)] >= 0);
+                }
+            }
+            prev = end;
+        }
+    }
+    std::printf("PASS plan_prefill_spans_and_resolve\n");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1496,6 +1714,8 @@ int main(int argc, char** argv) {
         test_graph_lazy_slab_growth_zero_recaptures(ctx);
         test_has_res_table_pack_and_rollover_parity(ctx);
         test_has_res_table_decode_and_prefill_parity(ctx);
+        test_scattered_sparse_blocks_max_misses(ctx);
+        test_plan_prefill_spans_and_resolve(ctx);
         ctx.sync();
         SEPPIA_TEST_EQ(cuda::PinnedHost::total_pinned_bytes(), pins0);
 

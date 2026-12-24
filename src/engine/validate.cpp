@@ -94,7 +94,7 @@ int LogitsSession::max_ctx_tokens() const noexcept { return runtime_->max_ctx_to
 int LogitsSession::vocab_size() const noexcept { return runtime_->vocab_size(); }
 
 bool LogitsSession::supports_verify_width(int width) const noexcept {
-    return runtime_ && runtime_->has_width(width);
+    return !kv_resident_active_ && runtime_ && runtime_->has_width(width);
 }
 
 bool LogitsSession::supports_batch_verify(int min_slots, int min_verify_rows) const noexcept {

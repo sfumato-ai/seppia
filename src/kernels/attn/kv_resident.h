@@ -15,15 +15,20 @@ inline constexpr int32_t k_kv_resident_absent = -1;
 inline constexpr int32_t k_kv_resident_pending = -2;
 inline constexpr int k_kv_resident_max_runs = 3;
 inline constexpr int k_kv_resident_min_pages_floor = 1024;
+inline constexpr int k_kv_resident_max_plan_spans = 4096;
+inline constexpr int k_kv_resident_plan_max_pages = 131072;
 
 constexpr int kv_resident_min_max_misses(int max_step_rows, int max_selected_blocks_per_row,
-                                         int blocks_per_page) noexcept {
-    if (max_step_rows <= 0 || blocks_per_page <= 0) return 0;
-    const int sel_pages =
-        max_selected_blocks_per_row > 0
-            ? ((max_selected_blocks_per_row + blocks_per_page - 1) / blocks_per_page)
-            : 0;
-    return max_step_rows * (sel_pages + 2);
+                                         int resident_pages) noexcept {
+    if (max_step_rows <= 0) return 0;
+    const int pages_per_row =
+        (max_selected_blocks_per_row > 0 ? max_selected_blocks_per_row : 0) + 2;
+    const std::int64_t raw =
+        static_cast<std::int64_t>(max_step_rows) * static_cast<std::int64_t>(pages_per_row);
+    if (resident_pages > 0 && raw > static_cast<std::int64_t>(resident_pages)) {
+        return resident_pages;
+    }
+    return static_cast<int>(raw);
 }
 
 constexpr int kv_resident_min_resident_pages(int max_active_slots, int max_selected_blocks_per_row,
@@ -140,6 +145,24 @@ void kv_resident_invalidate(const KvResidentMap& map, const int32_t* hpids_dev, 
                             Stream stream);
 void kv_resident_resolve(const KvResidentResolve& args, Stream stream);
 void kv_resident_copy(const KvResidentCopy& args, Stream stream);
+struct KvResidentPlanSpans {
+    const int32_t* selected_blocks = nullptr;
+    int num_rows = 0;
+    int top_blocks = 0;
+    int pos0 = 0;
+    int domain_pages = 0;
+    int sparse_block_tokens = 4;
+    int page_tokens = k_kv_resident_page_tokens;
+    int max_span_pages = 0;
+    int row_align = 8;
+    int32_t* out_span_ends = nullptr;
+    int32_t* out_num_spans = nullptr;
+    int max_out_spans = k_kv_resident_max_plan_spans;
+};
+static_assert(std::is_trivially_copyable_v<KvResidentPlanSpans>);
+static_assert(!std::is_polymorphic_v<KvResidentPlanSpans>);
+
 void kv_resident_stage_prefill(const KvResidentStagePrefill& args, Stream stream);
+void kv_resident_plan_prefill_spans(const KvResidentPlanSpans& args, Stream stream);
 
 }  // namespace seppia::kernels::attn
