@@ -11,7 +11,7 @@ namespace {
 
 using namespace detail;
 
-template <class Tag, int HeadDim>
+template <class Tag, int HeadDim, bool HasResTable = false>
 __global__ void __launch_bounds__(k_gqa_nt, 2)
 gqa_decode_kernel(const uint16_t* __restrict__ q, const uint16_t* __restrict__ gate,
                   int gate_head_stride, int gate_row_stride, const void* __restrict__ k_cache,
@@ -22,6 +22,7 @@ gqa_decode_kernel(const uint16_t* __restrict__ q, const uint16_t* __restrict__ g
                   const int64_t* __restrict__ pos_dev, const int32_t* __restrict__ selected_blocks,
                   int top_blocks, int compress_ratio, float scale_log2e,
                   const int32_t* __restrict__ block_table, int max_pages, int window,
+                  const int32_t* __restrict__ res_table, int res_table_pages,
                   float* __restrict__ partials, uint16_t* __restrict__ out) {
     using S = GqaSmem<Tag::k_is_seal, HeadDim>;
     extern __shared__ __align__(16) char smc[];
@@ -109,7 +110,7 @@ gqa_decode_kernel(const uint16_t* __restrict__ q, const uint16_t* __restrict__ g
     for (int base = s_lo; base < s_hi; base += k_gqa_tile) {
         const int n_raw = (s_hi - base < k_gqa_tile) ? (s_hi - base) : k_gqa_tile;
         int n_tile = n_raw;
-        if (is_sparse || ring_mode) {
+        if (is_sparse || ring_mode || HasResTable) {
             if (tid == 0) {
                 int cnt = 0;
                 for (int j = 0; j < n_raw; ++j) {
@@ -128,6 +129,13 @@ gqa_decode_kernel(const uint16_t* __restrict__ q, const uint16_t* __restrict__ g
                         tok = k_lo + u;
                     }
                     if (tok >= 0 && tok < ctx_len) {
+                        if constexpr (HasResTable) {
+                            if (!ring_mode &&
+                                gqa_map_tok_res<true>(block_table, max_pages, res_table,
+                                                      res_table_pages, tok) < 0) {
+                                continue;
+                            }
+                        }
                         s_toks[cnt++] =
                             ring_mode
                                 ? ((ring_overlay && tok >= static_cast<int>(p0))
@@ -148,10 +156,10 @@ gqa_decode_kernel(const uint16_t* __restrict__ q, const uint16_t* __restrict__ g
 
         if (n_tile > 0) {
             if (warp < n_tile) {
-                load_gqa_kv_token<Tag, HeadDim>(k_cache, v_cache, aux_cache, k_sink, v_sink, k_win,
-                                                v_win, kv_heads, g, s_toks[warp], boundary, s_lut,
-                                                lane, s_k + warp * HeadDim, s_v + warp * HeadDim,
-                                                block_table, max_pages);
+                load_gqa_kv_token<Tag, HeadDim, HasResTable>(
+                    k_cache, v_cache, aux_cache, k_sink, v_sink, k_win, v_win, kv_heads, g,
+                    s_toks[warp], boundary, s_lut, lane, s_k + warp * HeadDim, s_v + warp * HeadDim,
+                    block_table, max_pages, res_table, res_table_pages);
             }
             __syncthreads();
 
@@ -379,12 +387,26 @@ void launch_gqa_decode_scalar(const GqaDecode& args, int splits, int gate_hs, in
     const int scalar_q_groups = (args.shape.gqa() + k_gqa_nw - 1) / k_gqa_nw;
     const dim3 grid(static_cast<unsigned>(splits), static_cast<unsigned>(args.shape.kv_heads),
                     static_cast<unsigned>(args.m * scalar_q_groups));
-    gqa_decode_kernel<Tag, HeadDim><<<grid, k_gqa_nt, k_smem, stream>>>(
+    if constexpr (!Tag::k_is_seal) {
+        if (args.res_table != nullptr) {
+            gqa_decode_kernel<Tag, HeadDim, true><<<grid, k_gqa_nt, k_smem, stream>>>(
+                static_cast<const uint16_t*>(args.q), static_cast<const uint16_t*>(args.gate),
+                gate_hs, gate_rs, args.k_cache, args.v_cache, args.aux_cache, args.k_sink,
+                args.v_sink, args.k_win, args.v_win, args.shape.q_heads, args.shape.kv_heads,
+                args.m, splits, args.pos0, args.pos_dev, args.selected_blocks, args.top_blocks,
+                args.compress_ratio, scale_log2e, args.block_table, args.max_pages, args.window,
+                args.res_table, args.res_table_pages, static_cast<float*>(args.scratch),
+                static_cast<uint16_t*>(args.out));
+            CUDA_CHECK(cudaGetLastError());
+            return;
+        }
+    }
+    gqa_decode_kernel<Tag, HeadDim, false><<<grid, k_gqa_nt, k_smem, stream>>>(
         static_cast<const uint16_t*>(args.q), static_cast<const uint16_t*>(args.gate), gate_hs,
         gate_rs, args.k_cache, args.v_cache, args.aux_cache, args.k_sink, args.v_sink, args.k_win,
         args.v_win, args.shape.q_heads, args.shape.kv_heads, args.m, splits, args.pos0,
         args.pos_dev, args.selected_blocks, args.top_blocks, args.compress_ratio, scale_log2e,
-        args.block_table, args.max_pages, args.window,
+        args.block_table, args.max_pages, args.window, nullptr, 0,
         static_cast<float*>(args.scratch), static_cast<uint16_t*>(args.out));
     CUDA_CHECK(cudaGetLastError());
 }
@@ -422,6 +444,10 @@ bool gqa_decode(const GqaDecode& args, Stream stream) {
     SEPPIA_CHECK(args.q != nullptr && args.out != nullptr, "gqa_decode: null q/out");
     SEPPIA_CHECK(args.compress_ratio >= 1, "gqa_decode: invalid compress_ratio");
     SEPPIA_CHECK(args.window >= 0, "gqa_decode: negative window");
+    if (args.res_table != nullptr) {
+        SEPPIA_CHECK(!kv::is_sealed(args.format) && args.res_table_pages > 0,
+                     "gqa_decode: res_table requires unsealed format and positive res_table_pages");
+    }
     if (kv::is_sealed(args.format)) {
         SEPPIA_CHECK(args.k_sink != nullptr && args.v_sink != nullptr && args.k_win != nullptr &&
                          args.v_win != nullptr,

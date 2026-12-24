@@ -112,6 +112,7 @@ __device__ __forceinline__ void store_swizzled_i8x16_as_f16(uint16_t* dst, int r
     }
 }
 
+template <bool HasResTable = false>
 __global__ void __launch_bounds__(k_i8_nt, 2)
 gqa_prefill_sparse_grouped_u8_i8tc_kernel(
     const uint16_t* __restrict__ q, const uint16_t* __restrict__ gate, int gate_head_stride,
@@ -119,7 +120,8 @@ gqa_prefill_sparse_grouped_u8_i8tc_kernel(
     const uint16_t* __restrict__ aux_cache, int q_heads, int kv_heads, int qi_offset, int pos0,
     int total_tokens, int kv_len, const int32_t* __restrict__ selected_blocks, int top_blocks,
     int compress_ratio, float scale_log2e, uint16_t* __restrict__ out,
-    const int32_t* __restrict__ block_table, int max_pages) {
+    const int32_t* __restrict__ block_table, int max_pages,
+    const int32_t* __restrict__ res_table, int res_table_pages) {
     using S = GqaSparseU8I8Smem;
     extern __shared__ __align__(128) char smc[];
 
@@ -250,9 +252,11 @@ gqa_prefill_sparse_grouped_u8_i8tc_kernel(
                 const int tok = resolve_grouped_tok_u8<k_i8_kv_tile>(
                     tile, row, nu_tiles_s, n_uniq_s, bpt_s, cr_shift, cr_mask, mt_s, mke_s, pos0,
                     qi_base, n_q, kv_len, u_list, qm_row);
-                ptok = (tok >= 0) ? gqa_map_tok(block_table, max_pages, tok) : -1;
+                ptok = (tok >= 0) ? gqa_map_tok_res<HasResTable>(block_table, max_pages, res_table,
+                                                                 res_table_pages, tok)
+                                  : -1;
                 s_ptok[row] = ptok;
-                s_qmask[row] = static_cast<uint8_t>(qm_row);
+                s_qmask[row] = static_cast<uint8_t>(ptok >= 0 ? qm_row : 0u);
             }
             ptok = __shfl_sync(0xFFFFFFFFu, ptok, leader);
             const int bytes = (ptok >= 0) ? 16 : 0;
@@ -518,18 +522,30 @@ inline void launch_i8tc_impl(const GqaPrefill& args, int dense_tokens, int spars
                              int kv_len, int gate_hs, int gate_rs, float scale_log2e,
                              cudaStream_t stream) {
     constexpr std::size_t k_smem = static_cast<std::size_t>(GqaSparseU8I8Smem::k_bytes);
-    set_dynamic_smem_once(gqa_prefill_sparse_grouped_u8_i8tc_kernel, k_smem, true);
     const int q_groups = (args.shape.gqa() + 7) / 8;
     const dim3 grid(static_cast<unsigned>((sparse_tokens + k_i8_nw - 1) / k_i8_nw),
                     static_cast<unsigned>(args.shape.kv_heads),
                     static_cast<unsigned>(q_groups));
-    gqa_prefill_sparse_grouped_u8_i8tc_kernel<<<grid, k_i8_nt, k_smem, stream>>>(
-        static_cast<const uint16_t*>(args.q), static_cast<const uint16_t*>(args.gate), gate_hs,
-        gate_rs, static_cast<const uint8_t*>(args.k_cache),
-        static_cast<const uint8_t*>(args.v_cache), static_cast<const uint16_t*>(args.aux_cache),
-        args.shape.q_heads, args.shape.kv_heads, dense_tokens, args.pos0, args.tokens, kv_len,
-        args.selected_blocks, args.top_blocks, args.compress_ratio, scale_log2e,
-        static_cast<uint16_t*>(args.out), args.block_table, args.max_pages);
+    if (args.res_table != nullptr) {
+        set_dynamic_smem_once(gqa_prefill_sparse_grouped_u8_i8tc_kernel<true>, k_smem, true);
+        gqa_prefill_sparse_grouped_u8_i8tc_kernel<true><<<grid, k_i8_nt, k_smem, stream>>>(
+            static_cast<const uint16_t*>(args.q), static_cast<const uint16_t*>(args.gate), gate_hs,
+            gate_rs, static_cast<const uint8_t*>(args.k_cache),
+            static_cast<const uint8_t*>(args.v_cache), static_cast<const uint16_t*>(args.aux_cache),
+            args.shape.q_heads, args.shape.kv_heads, dense_tokens, args.pos0, args.tokens, kv_len,
+            args.selected_blocks, args.top_blocks, args.compress_ratio, scale_log2e,
+            static_cast<uint16_t*>(args.out), args.block_table, args.max_pages, args.res_table,
+            args.res_table_pages);
+    } else {
+        set_dynamic_smem_once(gqa_prefill_sparse_grouped_u8_i8tc_kernel<false>, k_smem, true);
+        gqa_prefill_sparse_grouped_u8_i8tc_kernel<false><<<grid, k_i8_nt, k_smem, stream>>>(
+            static_cast<const uint16_t*>(args.q), static_cast<const uint16_t*>(args.gate), gate_hs,
+            gate_rs, static_cast<const uint8_t*>(args.k_cache),
+            static_cast<const uint8_t*>(args.v_cache), static_cast<const uint16_t*>(args.aux_cache),
+            args.shape.q_heads, args.shape.kv_heads, dense_tokens, args.pos0, args.tokens, kv_len,
+            args.selected_blocks, args.top_blocks, args.compress_ratio, scale_log2e,
+            static_cast<uint16_t*>(args.out), args.block_table, args.max_pages, nullptr, 0);
+    }
     CUDA_CHECK(cudaGetLastError());
 }
 

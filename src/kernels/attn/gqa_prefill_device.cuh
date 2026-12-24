@@ -326,12 +326,13 @@ __device__ __forceinline__ void stage_dense_kv_tile(
     }
 }
 
-template <class Tag, bool IsV>
+template <class Tag, bool IsV, bool HasResTable = false>
 __device__ __forceinline__ void stage_sparse_kv_warp(
     uint16_t* dst, const int* __restrict__ s_tok_w, const void* __restrict__ cache,
     const void* __restrict__ aux_cache, const void* __restrict__ sink,
     const void* __restrict__ win, int kv_heads, int g, int boundary, const uint16_t* s_lut,
-    int lane, const int32_t* __restrict__ block_table = nullptr, int max_pages = 0) {
+    int lane, const int32_t* __restrict__ block_table = nullptr, int max_pages = 0,
+    const int32_t* __restrict__ res_table = nullptr, int res_table_pages = 0) {
     if constexpr (Tag::k_kind == GqaKvKind::bf16) {
         (void)aux_cache;
         (void)sink;
@@ -342,8 +343,12 @@ __device__ __forceinline__ void stage_sparse_kv_warp(
 #pragma unroll
         for (int row = 0; row < 16; ++row) {
             const int tok = s_tok_w[row];
-            const int bytes = tok >= 0 ? 16 : 0;
-            const int t_safe = gqa_map_tok(block_table, max_pages, tok >= 0 ? tok : 0);
+            const int ptok =
+                tok >= 0 ? gqa_map_tok_res<HasResTable>(block_table, max_pages, res_table,
+                                                        res_table_pages, tok)
+                         : -1;
+            const int bytes = ptok >= 0 ? 16 : 0;
+            const int t_safe = ptok >= 0 ? ptok : 0;
             const uint16_t* const src =
                 ptr + (static_cast<std::size_t>(t_safe) * kv_heads + g) * k_gqa_d + lane * 8;
             cp_async16(dst + swizzle_chunk<k_pf_dch>(row, lane), src, bytes);
@@ -365,11 +370,14 @@ __device__ __forceinline__ void stage_sparse_kv_warp(
             uint4 raw = make_uint4(0u, 0u, 0u, 0u);
             float sc = 0.0f;
             if (tok >= 0) {
-                const int ptok = gqa_map_tok(block_table, max_pages, tok);
-                const std::size_t tok_h = static_cast<std::size_t>(ptok) * kv_heads + g;
-                raw = __ldg(reinterpret_cast<const uint4*>(ptr + tok_h * k_gqa_d + c * 16));
-                const float2 s2 = __ldg(a_ptr + tok_h);
-                sc = IsV ? s2.y : s2.x;
+                const int ptok = gqa_map_tok_res<HasResTable>(block_table, max_pages, res_table,
+                                                              res_table_pages, tok);
+                if (!HasResTable || ptok >= 0) {
+                    const std::size_t tok_h = static_cast<std::size_t>(ptok) * kv_heads + g;
+                    raw = __ldg(reinterpret_cast<const uint4*>(ptr + tok_h * k_gqa_d + c * 16));
+                    const float2 s2 = __ldg(a_ptr + tok_h);
+                    sc = IsV ? s2.y : s2.x;
+                }
             }
             store_swizzled_fp8x16_as_bf16(dst, row, c, raw, sc);
         }
@@ -389,11 +397,14 @@ __device__ __forceinline__ void stage_sparse_kv_warp(
             uint4 raw = make_uint4(0u, 0u, 0u, 0u);
             uint16_t sc = 0u;
             if (tok >= 0) {
-                const int ptok = gqa_map_tok(block_table, max_pages, tok);
-                const std::size_t tok_h = static_cast<std::size_t>(ptok) * kv_heads + g;
-                raw = __ldg(reinterpret_cast<const uint4*>(ptr + tok_h * k_gqa_d + c * 16));
-                sc = __ldg(a_ptr + tok_h * (2 * k_gqa_i8_groups) + (IsV ? k_gqa_i8_groups : 0) +
-                           (c >> 1));
+                const int ptok = gqa_map_tok_res<HasResTable>(block_table, max_pages, res_table,
+                                                              res_table_pages, tok);
+                if (!HasResTable || ptok >= 0) {
+                    const std::size_t tok_h = static_cast<std::size_t>(ptok) * kv_heads + g;
+                    raw = __ldg(reinterpret_cast<const uint4*>(ptr + tok_h * k_gqa_d + c * 16));
+                    sc = __ldg(a_ptr + tok_h * (2 * k_gqa_i8_groups) + (IsV ? k_gqa_i8_groups : 0) +
+                               (c >> 1));
+                }
             }
             store_swizzled_i8x16_as_bf16(dst, row, c, raw, sc);
         }

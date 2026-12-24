@@ -277,14 +277,15 @@ __device__ __forceinline__ void stage_tc_coop_seal2_quad_kv(
     }
 }
 
-template <class Tag, int HeadDim = k_gqa_head_dim>
+template <class Tag, int HeadDim = k_gqa_head_dim, bool HasResTable = false>
 __device__ __forceinline__ void stage_tc_coop_kv_cta(
     uint16_t* s_k, uint16_t* s_v, const int* __restrict__ s_tok, const void* __restrict__ k_cache,
     const void* __restrict__ v_cache, const void* __restrict__ aux_cache,
     const void* __restrict__ k_sink, const void* __restrict__ v_sink,
     const void* __restrict__ k_win, const void* __restrict__ v_win, int kv_heads, int g,
     int boundary, const uint16_t* s_lut, int tid, int warp, int lane,
-    const int32_t* __restrict__ block_table = nullptr, int max_pages = 0) {
+    const int32_t* __restrict__ block_table = nullptr, int max_pages = 0,
+    const int32_t* __restrict__ res_table = nullptr, int res_table_pages = 0) {
     constexpr int k_dch = HeadDim / 8;
     constexpr int k_d16 = HeadDim / 16;
     constexpr int k_halves = HeadDim / 128;
@@ -310,12 +311,15 @@ __device__ __forceinline__ void stage_tc_coop_kv_cta(
             uint4 rv = make_uint4(0u, 0u, 0u, 0u);
             float2 sc = make_float2(0.0f, 0.0f);
             if (tok >= 0) {
-                const int ptok = gqa_map_tok(block_table, max_pages, tok);
-                const std::size_t tok_h = static_cast<std::size_t>(ptok) * kv_heads + g;
-                const std::size_t off = tok_h * HeadDim + c * 16;
-                rk = __ldg(reinterpret_cast<const uint4*>(k_ptr + off));
-                rv = __ldg(reinterpret_cast<const uint4*>(v_ptr + off));
-                sc = __ldg(a_ptr + tok_h);
+                const int ptok = gqa_map_tok_res<HasResTable>(block_table, max_pages, res_table,
+                                                              res_table_pages, tok);
+                if (!HasResTable || ptok >= 0) {
+                    const std::size_t tok_h = static_cast<std::size_t>(ptok) * kv_heads + g;
+                    const std::size_t off = tok_h * HeadDim + c * 16;
+                    rk = __ldg(reinterpret_cast<const uint4*>(k_ptr + off));
+                    rv = __ldg(reinterpret_cast<const uint4*>(v_ptr + off));
+                    sc = __ldg(a_ptr + tok_h);
+                }
             }
             gqa_tc_store_fp8x16_f16<HeadDim>(s_k, row, c, rk, sc.x);
             gqa_tc_store_fp8x16_f16<HeadDim>(s_v, row, c, rv, sc.y);
@@ -342,14 +346,17 @@ __device__ __forceinline__ void stage_tc_coop_kv_cta(
             uint16_t sk = 0u;
             uint16_t sv = 0u;
             if (tok >= 0) {
-                const int ptok = gqa_map_tok(block_table, max_pages, tok);
-                const std::size_t tok_h = static_cast<std::size_t>(ptok) * kv_heads + g;
-                const std::size_t off = tok_h * HeadDim + c * 16;
-                const std::size_t a_off = tok_h * (2 * k_i8_grps) + (c >> 1);
-                rk = __ldg(reinterpret_cast<const uint4*>(k_ptr + off));
-                rv = __ldg(reinterpret_cast<const uint4*>(v_ptr + off));
-                sk = __ldg(a_ptr + a_off);
-                sv = __ldg(a_ptr + a_off + k_i8_grps);
+                const int ptok = gqa_map_tok_res<HasResTable>(block_table, max_pages, res_table,
+                                                              res_table_pages, tok);
+                if (!HasResTable || ptok >= 0) {
+                    const std::size_t tok_h = static_cast<std::size_t>(ptok) * kv_heads + g;
+                    const std::size_t off = tok_h * HeadDim + c * 16;
+                    const std::size_t a_off = tok_h * (2 * k_i8_grps) + (c >> 1);
+                    rk = __ldg(reinterpret_cast<const uint4*>(k_ptr + off));
+                    rv = __ldg(reinterpret_cast<const uint4*>(v_ptr + off));
+                    sk = __ldg(a_ptr + a_off);
+                    sv = __ldg(a_ptr + a_off + k_i8_grps);
+                }
             }
             gqa_tc_store_i8x16_f16<HeadDim>(s_k, row, c, rk, sk);
             gqa_tc_store_i8x16_f16<HeadDim>(s_v, row, c, rv, sv);
@@ -376,12 +383,16 @@ __device__ __forceinline__ void stage_tc_coop_kv_cta(
                 if (tok >= 0) {
                     const bool from_ov =
                         ((tok & k_gqa_ring_overlay_bit) != 0) && k_ov != nullptr && v_ov != nullptr;
-                    const int ptok = from_ov ? (tok & ~k_gqa_ring_overlay_bit)
-                                             : gqa_map_tok(block_table, max_pages, tok);
-                    const std::size_t off =
-                        (static_cast<std::size_t>(ptok) * kv_heads + g) * HeadDim + lane * 8;
-                    rk = __ldg(reinterpret_cast<const uint4*>((from_ov ? k_ov : k_ptr) + off));
-                    rv = __ldg(reinterpret_cast<const uint4*>((from_ov ? v_ov : v_ptr) + off));
+                    const int ptok =
+                        from_ov ? (tok & ~k_gqa_ring_overlay_bit)
+                                : gqa_map_tok_res<HasResTable>(block_table, max_pages, res_table,
+                                                               res_table_pages, tok);
+                    if (!HasResTable || ptok >= 0) {
+                        const std::size_t off =
+                            (static_cast<std::size_t>(ptok) * kv_heads + g) * HeadDim + lane * 8;
+                        rk = __ldg(reinterpret_cast<const uint4*>((from_ov ? k_ov : k_ptr) + off));
+                        rv = __ldg(reinterpret_cast<const uint4*>((from_ov ? v_ov : v_ptr) + off));
+                    }
                 }
                 *reinterpret_cast<uint4*>(s_k + swizzle_chunk<k_dch>(row, lane)) = rk;
                 gqa_tc_store_bf16x8_as_f16<256>(s_v, row, lane, rv);
@@ -391,12 +402,16 @@ __device__ __forceinline__ void stage_tc_coop_kv_cta(
                 if (tok >= 0) {
                     const bool from_ov =
                         ((tok & k_gqa_ring_overlay_bit) != 0) && k_ov != nullptr && v_ov != nullptr;
-                    const int ptok = from_ov ? (tok & ~k_gqa_ring_overlay_bit)
-                                             : gqa_map_tok(block_table, max_pages, tok);
-                    const std::size_t off =
-                        (static_cast<std::size_t>(ptok) * kv_heads + g) * HeadDim + lane * 4;
-                    rk = __ldg(reinterpret_cast<const uint2*>((from_ov ? k_ov : k_ptr) + off));
-                    rv = __ldg(reinterpret_cast<const uint2*>((from_ov ? v_ov : v_ptr) + off));
+                    const int ptok =
+                        from_ov ? (tok & ~k_gqa_ring_overlay_bit)
+                                : gqa_map_tok_res<HasResTable>(block_table, max_pages, res_table,
+                                                               res_table_pages, tok);
+                    if (!HasResTable || ptok >= 0) {
+                        const std::size_t off =
+                            (static_cast<std::size_t>(ptok) * kv_heads + g) * HeadDim + lane * 4;
+                        rk = __ldg(reinterpret_cast<const uint2*>((from_ov ? k_ov : k_ptr) + off));
+                        rv = __ldg(reinterpret_cast<const uint2*>((from_ov ? v_ov : v_ptr) + off));
+                    }
                 }
                 const int c0 = lane >> 1;
                 const int h0 = (lane & 1) << 2;

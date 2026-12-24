@@ -6,7 +6,7 @@
 namespace seppia::kernels::attn::detail {
 namespace {
 
-template <class Tag, int HeadDim>
+template <class Tag, int HeadDim, bool HasResTable = false>
 __global__ void __launch_bounds__(k_tc_nt, Tag::k_is_seal ? 3 : 4)
 gqa_decode_tc_coop_kernel(const uint16_t* __restrict__ q, const uint16_t* __restrict__ gate,
                           int gate_head_stride, int gate_row_stride,
@@ -19,6 +19,7 @@ gqa_decode_tc_coop_kernel(const uint16_t* __restrict__ q, const uint16_t* __rest
                           int compress_ratio, float scale_log2e,
                           const uint64_t* __restrict__ tree_attn_mask,
                           const int32_t* __restrict__ block_table, int max_pages, int window,
+                          const int32_t* __restrict__ res_table, int res_table_pages,
                           float* __restrict__ partials, uint16_t* __restrict__ out) {
     constexpr int k_dch = HeadDim / 8;
     constexpr int k_halves = HeadDim / 128;
@@ -148,6 +149,13 @@ gqa_decode_tc_coop_kernel(const uint16_t* __restrict__ q, const uint16_t* __rest
                     tok = (ring_overlay && tok >= static_cast<int>(p0))
                               ? (k_gqa_ring_overlay_bit | (tok - static_cast<int>(p0)))
                               : (tok % window);
+                }
+                if constexpr (HasResTable) {
+                    if (tok >= 0 && !ring_mode &&
+                        gqa_map_tok_res<true>(block_table, max_pages, res_table, res_table_pages,
+                                              tok) < 0) {
+                        tok = -1;
+                    }
                 }
             }
             sm.s_tok[tid] = tok;
@@ -307,9 +315,10 @@ gqa_decode_tc_coop_kernel(const uint16_t* __restrict__ q, const uint16_t* __rest
             }
         }
 
-        stage_tc_coop_kv_cta<Tag, HeadDim>(sm.s_k, sm.s_v, sm.s_tok, k_cache, v_cache, aux_cache,
-                                           k_sink, v_sink, k_win, v_win, kv_heads, g, boundary,
-                                           sm.s_lut, tid, warp, lane, block_table, max_pages);
+        stage_tc_coop_kv_cta<Tag, HeadDim, HasResTable>(
+            sm.s_k, sm.s_v, sm.s_tok, k_cache, v_cache, aux_cache, k_sink, v_sink, k_win, v_win,
+            kv_heads, g, boundary, sm.s_lut, tid, warp, lane, block_table, max_pages, res_table,
+            res_table_pages);
         __syncthreads();
 
         float s[4] = {0.0f, 0.0f, 0.0f, 0.0f};
@@ -675,14 +684,29 @@ void run_gqa_decode_tc_coop_hd(const GqaDecode& args, int splits, int gate_hs, i
                     static_cast<unsigned>(args.shape.kv_heads), static_cast<unsigned>(splits));
     dispatch_gqa_format(args.format, [&](auto tag) {
         using Tag = decltype(tag);
-        set_smem_carveout_once(gqa_decode_tc_coop_kernel<Tag, HeadDim>);
-        gqa_decode_tc_coop_kernel<Tag, HeadDim><<<grid, k_tc_nt, 0, stream>>>(
+        if constexpr (!Tag::k_is_seal) {
+            if (args.res_table != nullptr) {
+                set_smem_carveout_once(gqa_decode_tc_coop_kernel<Tag, HeadDim, true>);
+                gqa_decode_tc_coop_kernel<Tag, HeadDim, true><<<grid, k_tc_nt, 0, stream>>>(
+                    static_cast<const uint16_t*>(args.q), static_cast<const uint16_t*>(args.gate),
+                    gate_hs, gate_rs, args.k_cache, args.v_cache, args.aux_cache, args.k_sink,
+                    args.v_sink, args.k_win, args.v_win, args.shape.q_heads, args.shape.kv_heads,
+                    args.m, splits, args.pos0, args.pos_dev, args.selected_blocks, args.top_blocks,
+                    args.compress_ratio, scale_log2e, args.tree_attn_mask, args.block_table,
+                    args.max_pages, args.window, args.res_table, args.res_table_pages,
+                    static_cast<float*>(args.scratch), static_cast<uint16_t*>(args.out));
+                CUDA_CHECK(cudaGetLastError());
+                return;
+            }
+        }
+        set_smem_carveout_once(gqa_decode_tc_coop_kernel<Tag, HeadDim, false>);
+        gqa_decode_tc_coop_kernel<Tag, HeadDim, false><<<grid, k_tc_nt, 0, stream>>>(
             static_cast<const uint16_t*>(args.q), static_cast<const uint16_t*>(args.gate), gate_hs,
             gate_rs, args.k_cache, args.v_cache, args.aux_cache, args.k_sink, args.v_sink,
             args.k_win, args.v_win, args.shape.q_heads, args.shape.kv_heads, args.m, splits,
             args.pos0, args.pos_dev, args.selected_blocks, args.top_blocks, args.compress_ratio,
             scale_log2e, args.tree_attn_mask, args.block_table, args.max_pages, args.window,
-            static_cast<float*>(args.scratch), static_cast<uint16_t*>(args.out));
+            nullptr, 0, static_cast<float*>(args.scratch), static_cast<uint16_t*>(args.out));
         CUDA_CHECK(cudaGetLastError());
     });
 }

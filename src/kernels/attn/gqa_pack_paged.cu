@@ -128,15 +128,17 @@ __device__ __forceinline__ void encode_seal_half_block(
     }
 }
 
-template <GqaKvKind Kind, int HeadDim>
+template <GqaKvKind Kind, int HeadDim, bool HasResTable = false>
 __global__ void __launch_bounds__(256)
-pack_gqa_paged_unsealed_kernel(const uint16_t* __restrict__ k_src,
-                               const uint16_t* __restrict__ v_src, int tokens, int kv_heads,
-                               int64_t pos0, const int32_t* __restrict__ block_table,
-                               int max_pages, char* __restrict__ k_cache,
-                               char* __restrict__ v_cache, char* __restrict__ aux_cache,
-                               int64_t k_page_stride, int64_t v_page_stride,
-                               int64_t aux_page_stride) {
+pack_gqa_paged_unsealed_kernel(
+    const uint16_t* __restrict__ k_src, const uint16_t* __restrict__ v_src, int tokens,
+    int kv_heads, int64_t pos0, const int32_t* __restrict__ block_table, int max_pages,
+    char* __restrict__ k_cache, char* __restrict__ v_cache, char* __restrict__ aux_cache,
+    int64_t k_page_stride, int64_t v_page_stride, int64_t aux_page_stride,
+    const int32_t* __restrict__ res_table, int res_table_pages,
+    const uint64_t* __restrict__ host_chunks, int host_slab_pages, std::size_t host_k_slab_off,
+    std::size_t host_v_slab_off, std::size_t host_aux_slab_off, int64_t host_k_stride,
+    int64_t host_v_stride, int64_t host_aux_stride) {
     constexpr int k_i8_grps = HeadDim / k_gqa_i8_group;
     const int warp = static_cast<int>(threadIdx.x >> 5);
     const int lane = static_cast<int>(threadIdx.x & 31);
@@ -148,55 +150,178 @@ pack_gqa_paged_unsealed_kernel(const uint16_t* __restrict__ k_src,
     const int64_t t = pos0 + tok;
     const int logical_page = static_cast<int>(t >> 4);
     if (logical_page < 0 || logical_page >= max_pages) return;
-    const int phys_page = block_table[logical_page];
-    if (phys_page < 0) return;
+    const int hpid = block_table[logical_page];
+    if (hpid < 0) return;
     const int sub = static_cast<int>(t & 15);
 
     const int64_t src_off = (static_cast<int64_t>(tok) * kv_heads + g) * HeadDim;
     const int64_t sub_tok_h = static_cast<int64_t>(sub) * kv_heads + g;
     const int64_t sub_off = sub_tok_h * HeadDim;
-    if constexpr (Kind == GqaKvKind::bf16) {
-        (void)aux_cache;
-        (void)aux_page_stride;
-        auto* const kd =
-            reinterpret_cast<uint16_t*>(k_cache + static_cast<int64_t>(phys_page) * k_page_stride) +
-            sub_off;
-        auto* const vd =
-            reinterpret_cast<uint16_t*>(v_cache + static_cast<int64_t>(phys_page) * v_page_stride) +
-            sub_off;
-        if constexpr (HeadDim == 256) {
-            *reinterpret_cast<uint4*>(kd + 8 * lane) =
-                *reinterpret_cast<const uint4*>(k_src + src_off + 8 * lane);
-            *reinterpret_cast<uint4*>(vd + 8 * lane) =
-                *reinterpret_cast<const uint4*>(v_src + src_off + 8 * lane);
+
+    if constexpr (!HasResTable) {
+        (void)res_table;
+        (void)res_table_pages;
+        (void)host_chunks;
+        (void)host_slab_pages;
+        (void)host_k_slab_off;
+        (void)host_v_slab_off;
+        (void)host_aux_slab_off;
+        (void)host_k_stride;
+        (void)host_v_stride;
+        (void)host_aux_stride;
+        if constexpr (Kind == GqaKvKind::bf16) {
+            (void)aux_cache;
+            (void)aux_page_stride;
+            auto* const kd =
+                reinterpret_cast<uint16_t*>(k_cache + static_cast<int64_t>(hpid) * k_page_stride) +
+                sub_off;
+            auto* const vd =
+                reinterpret_cast<uint16_t*>(v_cache + static_cast<int64_t>(hpid) * v_page_stride) +
+                sub_off;
+            if constexpr (HeadDim == 256) {
+                *reinterpret_cast<uint4*>(kd + 8 * lane) =
+                    *reinterpret_cast<const uint4*>(k_src + src_off + 8 * lane);
+                *reinterpret_cast<uint4*>(vd + 8 * lane) =
+                    *reinterpret_cast<const uint4*>(v_src + src_off + 8 * lane);
+            } else {
+                *reinterpret_cast<uint2*>(kd + 4 * lane) =
+                    *reinterpret_cast<const uint2*>(k_src + src_off + 4 * lane);
+                *reinterpret_cast<uint2*>(vd + 4 * lane) =
+                    *reinterpret_cast<const uint2*>(v_src + src_off + 4 * lane);
+            }
+        } else if constexpr (Kind == GqaKvKind::fp8) {
+            auto* const kd =
+                reinterpret_cast<uint8_t*>(k_cache + static_cast<int64_t>(hpid) * k_page_stride) +
+                sub_off;
+            auto* const vd =
+                reinterpret_cast<uint8_t*>(v_cache + static_cast<int64_t>(hpid) * v_page_stride) +
+                sub_off;
+            auto* const ad =
+                reinterpret_cast<float2*>(aux_cache + static_cast<int64_t>(hpid) * aux_page_stride) +
+                sub_tok_h;
+            gqa_fp8_pack_warp_token<HeadDim>(k_src + src_off, v_src + src_off, lane, kd, vd, ad);
         } else {
-            *reinterpret_cast<uint2*>(kd + 4 * lane) =
-                *reinterpret_cast<const uint2*>(k_src + src_off + 4 * lane);
-            *reinterpret_cast<uint2*>(vd + 4 * lane) =
-                *reinterpret_cast<const uint2*>(v_src + src_off + 4 * lane);
+            auto* const kd =
+                reinterpret_cast<int8_t*>(k_cache + static_cast<int64_t>(hpid) * k_page_stride) +
+                sub_off;
+            auto* const vd =
+                reinterpret_cast<int8_t*>(v_cache + static_cast<int64_t>(hpid) * v_page_stride) +
+                sub_off;
+            auto* const ad = reinterpret_cast<uint16_t*>(
+                                 aux_cache + static_cast<int64_t>(hpid) * aux_page_stride) +
+                             sub_tok_h * (2 * k_i8_grps);
+            gqa_i8_pack_warp_token<HeadDim>(k_src + src_off, v_src + src_off, lane, kd, vd, ad);
         }
-    } else if constexpr (Kind == GqaKvKind::fp8) {
-        auto* const kd =
-            reinterpret_cast<uint8_t*>(k_cache + static_cast<int64_t>(phys_page) * k_page_stride) +
-            sub_off;
-        auto* const vd =
-            reinterpret_cast<uint8_t*>(v_cache + static_cast<int64_t>(phys_page) * v_page_stride) +
-            sub_off;
-        auto* const ad = reinterpret_cast<float2*>(
-                             aux_cache + static_cast<int64_t>(phys_page) * aux_page_stride) +
-                         sub_tok_h;
-        gqa_fp8_pack_warp_token<HeadDim>(k_src + src_off, v_src + src_off, lane, kd, vd, ad);
     } else {
-        auto* const kd =
-            reinterpret_cast<int8_t*>(k_cache + static_cast<int64_t>(phys_page) * k_page_stride) +
-            sub_off;
-        auto* const vd =
-            reinterpret_cast<int8_t*>(v_cache + static_cast<int64_t>(phys_page) * v_page_stride) +
-            sub_off;
-        auto* const ad = reinterpret_cast<uint16_t*>(
-                             aux_cache + static_cast<int64_t>(phys_page) * aux_page_stride) +
-                         sub_tok_h * (2 * k_i8_grps);
-        gqa_i8_pack_warp_token<HeadDim>(k_src + src_off, v_src + src_off, lane, kd, vd, ad);
+        if (hpid >= res_table_pages) return;
+        const int slab_idx = hpid / host_slab_pages;
+        const int page_in_slab = hpid - slab_idx * host_slab_pages;
+        auto* const slab_base = reinterpret_cast<char*>(host_chunks[slab_idx]);
+        if (slab_base == nullptr) return;
+        const int vslot = res_table[hpid];
+        if constexpr (Kind == GqaKvKind::bf16) {
+            (void)aux_cache;
+            (void)aux_page_stride;
+            (void)host_aux_slab_off;
+            (void)host_aux_stride;
+            auto* const hkd =
+                reinterpret_cast<uint16_t*>(slab_base + host_k_slab_off +
+                                            static_cast<int64_t>(page_in_slab) * host_k_stride) +
+                sub_off;
+            auto* const hvd =
+                reinterpret_cast<uint16_t*>(slab_base + host_v_slab_off +
+                                            static_cast<int64_t>(page_in_slab) * host_v_stride) +
+                sub_off;
+            auto* const vkd =
+                vslot >= 0 ? (reinterpret_cast<uint16_t*>(
+                                  k_cache + static_cast<int64_t>(vslot) * k_page_stride) +
+                              sub_off)
+                           : nullptr;
+            auto* const vvd =
+                vslot >= 0 ? (reinterpret_cast<uint16_t*>(
+                                  v_cache + static_cast<int64_t>(vslot) * v_page_stride) +
+                              sub_off)
+                           : nullptr;
+            if constexpr (HeadDim == 256) {
+                const uint4 kv = *reinterpret_cast<const uint4*>(k_src + src_off + 8 * lane);
+                const uint4 vv = *reinterpret_cast<const uint4*>(v_src + src_off + 8 * lane);
+                *reinterpret_cast<uint4*>(hkd + 8 * lane) = kv;
+                *reinterpret_cast<uint4*>(hvd + 8 * lane) = vv;
+                if (vkd != nullptr) {
+                    *reinterpret_cast<uint4*>(vkd + 8 * lane) = kv;
+                    *reinterpret_cast<uint4*>(vvd + 8 * lane) = vv;
+                }
+            } else {
+                const uint2 kv = *reinterpret_cast<const uint2*>(k_src + src_off + 4 * lane);
+                const uint2 vv = *reinterpret_cast<const uint2*>(v_src + src_off + 4 * lane);
+                *reinterpret_cast<uint2*>(hkd + 4 * lane) = kv;
+                *reinterpret_cast<uint2*>(hvd + 4 * lane) = vv;
+                if (vkd != nullptr) {
+                    *reinterpret_cast<uint2*>(vkd + 4 * lane) = kv;
+                    *reinterpret_cast<uint2*>(vvd + 4 * lane) = vv;
+                }
+            }
+        } else if constexpr (Kind == GqaKvKind::fp8) {
+            auto* const hkd =
+                reinterpret_cast<uint8_t*>(slab_base + host_k_slab_off +
+                                           static_cast<int64_t>(page_in_slab) * host_k_stride) +
+                sub_off;
+            auto* const hvd =
+                reinterpret_cast<uint8_t*>(slab_base + host_v_slab_off +
+                                           static_cast<int64_t>(page_in_slab) * host_v_stride) +
+                sub_off;
+            auto* const had =
+                reinterpret_cast<float2*>(slab_base + host_aux_slab_off +
+                                          static_cast<int64_t>(page_in_slab) * host_aux_stride) +
+                sub_tok_h;
+            auto* const vkd =
+                vslot >= 0 ? (reinterpret_cast<uint8_t*>(
+                                  k_cache + static_cast<int64_t>(vslot) * k_page_stride) +
+                              sub_off)
+                           : nullptr;
+            auto* const vvd =
+                vslot >= 0 ? (reinterpret_cast<uint8_t*>(
+                                  v_cache + static_cast<int64_t>(vslot) * v_page_stride) +
+                              sub_off)
+                           : nullptr;
+            auto* const vad =
+                vslot >= 0 ? (reinterpret_cast<float2*>(
+                                  aux_cache + static_cast<int64_t>(vslot) * aux_page_stride) +
+                              sub_tok_h)
+                           : nullptr;
+            gqa_fp8_pack_warp_token<HeadDim, true>(k_src + src_off, v_src + src_off, lane, hkd, hvd,
+                                                   had, vkd, vvd, vad);
+        } else {
+            auto* const hkd =
+                reinterpret_cast<int8_t*>(slab_base + host_k_slab_off +
+                                          static_cast<int64_t>(page_in_slab) * host_k_stride) +
+                sub_off;
+            auto* const hvd =
+                reinterpret_cast<int8_t*>(slab_base + host_v_slab_off +
+                                          static_cast<int64_t>(page_in_slab) * host_v_stride) +
+                sub_off;
+            auto* const had =
+                reinterpret_cast<uint16_t*>(slab_base + host_aux_slab_off +
+                                            static_cast<int64_t>(page_in_slab) * host_aux_stride) +
+                sub_tok_h * (2 * k_i8_grps);
+            auto* const vkd =
+                vslot >= 0 ? (reinterpret_cast<int8_t*>(
+                                  k_cache + static_cast<int64_t>(vslot) * k_page_stride) +
+                              sub_off)
+                           : nullptr;
+            auto* const vvd =
+                vslot >= 0 ? (reinterpret_cast<int8_t*>(
+                                  v_cache + static_cast<int64_t>(vslot) * v_page_stride) +
+                              sub_off)
+                           : nullptr;
+            auto* const vad =
+                vslot >= 0 ? (reinterpret_cast<uint16_t*>(
+                                  aux_cache + static_cast<int64_t>(vslot) * aux_page_stride) +
+                              sub_tok_h * (2 * k_i8_grps))
+                           : nullptr;
+            gqa_i8_pack_warp_token<HeadDim, true>(k_src + src_off, v_src + src_off, lane, hkd, hvd,
+                                                  had, vkd, vvd, vad);
+        }
     }
 }
 
@@ -316,7 +441,7 @@ pack_gqa_paged_seal_blocks_kernel(const uint16_t* __restrict__ k_src,
     encode_seal_half_block<B>(smc, blk_dst, aux_dst, kv, warp, lane, r0, r1, r2, r3);
 }
 
-template <GqaKvKind Kind, int HeadDim>
+template <GqaKvKind Kind, int HeadDim, bool HasResTable = false>
 __global__ void __launch_bounds__(128)
 gqa_pack_kv_slots_kernel(GqaPackKvSlots args, uint32_t zero_opaque) {
     constexpr int k_halves = HeadDim / 128;
@@ -413,64 +538,191 @@ gqa_pack_kv_slots_kernel(GqaPackKvSlots args, uint32_t zero_opaque) {
             const int64_t t = pos0 + dt;
             const int lp = static_cast<int>(t >> 4);
             if (lp < 0 || lp >= args.max_pages_per_slot) continue;
-            const int phys_page = bt[lp];
-            if (phys_page < 0) continue;
+            const int hpid = bt[lp];
+            if (hpid < 0) continue;
             const int sub = static_cast<int>(t & 15);
             const int64_t row = static_cast<int64_t>(row0 + dt);
             const int64_t src_off = (row * kv_heads + g) * HeadDim;
             const int64_t sub_tok_h = static_cast<int64_t>(sub) * kv_heads + g;
             const int64_t sub_off = sub_tok_h * HeadDim;
-            if constexpr (Kind == GqaKvKind::bf16) {
-                auto* const kd = reinterpret_cast<uint16_t*>(
-                                     k_cache + static_cast<int64_t>(phys_page) *
-                                                   args.k_page_stride_bytes) +
-                                 sub_off;
-                auto* const vd = reinterpret_cast<uint16_t*>(
-                                     v_cache + static_cast<int64_t>(phys_page) *
-                                                   args.v_page_stride_bytes) +
-                                 sub_off;
-                if constexpr (HeadDim == 256) {
-                    *reinterpret_cast<uint4*>(kd + 8 * lane) =
-                        *reinterpret_cast<const uint4*>(k_src + src_off + 8 * lane);
-                    *reinterpret_cast<uint4*>(vd + 8 * lane) =
-                        *reinterpret_cast<const uint4*>(v_src + src_off + 8 * lane);
+            if constexpr (!HasResTable) {
+                if constexpr (Kind == GqaKvKind::bf16) {
+                    auto* const kd = reinterpret_cast<uint16_t*>(
+                                         k_cache +
+                                         static_cast<int64_t>(hpid) * args.k_page_stride_bytes) +
+                                     sub_off;
+                    auto* const vd = reinterpret_cast<uint16_t*>(
+                                         v_cache +
+                                         static_cast<int64_t>(hpid) * args.v_page_stride_bytes) +
+                                     sub_off;
+                    if constexpr (HeadDim == 256) {
+                        *reinterpret_cast<uint4*>(kd + 8 * lane) =
+                            *reinterpret_cast<const uint4*>(k_src + src_off + 8 * lane);
+                        *reinterpret_cast<uint4*>(vd + 8 * lane) =
+                            *reinterpret_cast<const uint4*>(v_src + src_off + 8 * lane);
+                    } else {
+                        *reinterpret_cast<uint2*>(kd + 4 * lane) =
+                            *reinterpret_cast<const uint2*>(k_src + src_off + 4 * lane);
+                        *reinterpret_cast<uint2*>(vd + 4 * lane) =
+                            *reinterpret_cast<const uint2*>(v_src + src_off + 4 * lane);
+                    }
+                } else if constexpr (Kind == GqaKvKind::fp8) {
+                    auto* const kd = reinterpret_cast<uint8_t*>(
+                                         k_cache +
+                                         static_cast<int64_t>(hpid) * args.k_page_stride_bytes) +
+                                     sub_off;
+                    auto* const vd = reinterpret_cast<uint8_t*>(
+                                         v_cache +
+                                         static_cast<int64_t>(hpid) * args.v_page_stride_bytes) +
+                                     sub_off;
+                    auto* const ad = reinterpret_cast<float2*>(
+                                         static_cast<char*>(args.aux_cache) +
+                                         static_cast<int64_t>(hpid) * args.aux_page_stride_bytes) +
+                                     sub_tok_h;
+                    gqa_fp8_pack_warp_token<HeadDim>(k_src + src_off, v_src + src_off, lane, kd, vd,
+                                                     ad);
                 } else {
-                    *reinterpret_cast<uint2*>(kd + 4 * lane) =
-                        *reinterpret_cast<const uint2*>(k_src + src_off + 4 * lane);
-                    *reinterpret_cast<uint2*>(vd + 4 * lane) =
-                        *reinterpret_cast<const uint2*>(v_src + src_off + 4 * lane);
+                    auto* const kd = reinterpret_cast<int8_t*>(
+                                         k_cache +
+                                         static_cast<int64_t>(hpid) * args.k_page_stride_bytes) +
+                                     sub_off;
+                    auto* const vd = reinterpret_cast<int8_t*>(
+                                         v_cache +
+                                         static_cast<int64_t>(hpid) * args.v_page_stride_bytes) +
+                                     sub_off;
+                    auto* const ad = reinterpret_cast<uint16_t*>(
+                                         static_cast<char*>(args.aux_cache) +
+                                         static_cast<int64_t>(hpid) * args.aux_page_stride_bytes) +
+                                     sub_tok_h * (2 * k_i8_grps);
+                    gqa_i8_pack_warp_token<HeadDim>(k_src + src_off, v_src + src_off, lane, kd, vd,
+                                                    ad);
                 }
-            } else if constexpr (Kind == GqaKvKind::fp8) {
-                auto* const kd = reinterpret_cast<uint8_t*>(
-                                     k_cache + static_cast<int64_t>(phys_page) *
-                                                   args.k_page_stride_bytes) +
-                                 sub_off;
-                auto* const vd = reinterpret_cast<uint8_t*>(
-                                     v_cache + static_cast<int64_t>(phys_page) *
-                                                   args.v_page_stride_bytes) +
-                                 sub_off;
-                auto* const ad = reinterpret_cast<float2*>(
-                                     static_cast<char*>(args.aux_cache) +
-                                     static_cast<int64_t>(phys_page) *
-                                         args.aux_page_stride_bytes) +
-                                 sub_tok_h;
-                gqa_fp8_pack_warp_token<HeadDim>(k_src + src_off, v_src + src_off, lane, kd, vd,
-                                                 ad);
             } else {
-                auto* const kd = reinterpret_cast<int8_t*>(
-                                     k_cache + static_cast<int64_t>(phys_page) *
-                                                   args.k_page_stride_bytes) +
-                                 sub_off;
-                auto* const vd = reinterpret_cast<int8_t*>(
-                                     v_cache + static_cast<int64_t>(phys_page) *
-                                                   args.v_page_stride_bytes) +
-                                 sub_off;
-                auto* const ad = reinterpret_cast<uint16_t*>(
-                                     static_cast<char*>(args.aux_cache) +
-                                     static_cast<int64_t>(phys_page) *
-                                         args.aux_page_stride_bytes) +
-                                 sub_tok_h * (2 * k_i8_grps);
-                gqa_i8_pack_warp_token<HeadDim>(k_src + src_off, v_src + src_off, lane, kd, vd, ad);
+                if (hpid >= args.res_table_pages) continue;
+                const int slab_idx = hpid / args.host_slab_pages;
+                const int page_in_slab = hpid - slab_idx * args.host_slab_pages;
+                auto* const slab_base = reinterpret_cast<char*>(args.host_chunks[slab_idx]);
+                if (slab_base == nullptr) continue;
+                const int vslot = args.res_table[hpid];
+                if constexpr (Kind == GqaKvKind::bf16) {
+                    auto* const hkd =
+                        reinterpret_cast<uint16_t*>(
+                            slab_base + args.host_k_slab_offset_bytes +
+                            static_cast<int64_t>(page_in_slab) * args.host_k_page_stride_bytes) +
+                        sub_off;
+                    auto* const hvd =
+                        reinterpret_cast<uint16_t*>(
+                            slab_base + args.host_v_slab_offset_bytes +
+                            static_cast<int64_t>(page_in_slab) * args.host_v_page_stride_bytes) +
+                        sub_off;
+                    auto* const vkd =
+                        vslot >= 0 ? (reinterpret_cast<uint16_t*>(
+                                          k_cache + static_cast<int64_t>(vslot) *
+                                                        args.k_page_stride_bytes) +
+                                      sub_off)
+                                   : nullptr;
+                    auto* const vvd =
+                        vslot >= 0 ? (reinterpret_cast<uint16_t*>(
+                                          v_cache + static_cast<int64_t>(vslot) *
+                                                        args.v_page_stride_bytes) +
+                                      sub_off)
+                                   : nullptr;
+                    if constexpr (HeadDim == 256) {
+                        const uint4 kv =
+                            *reinterpret_cast<const uint4*>(k_src + src_off + 8 * lane);
+                        const uint4 vv =
+                            *reinterpret_cast<const uint4*>(v_src + src_off + 8 * lane);
+                        *reinterpret_cast<uint4*>(hkd + 8 * lane) = kv;
+                        *reinterpret_cast<uint4*>(hvd + 8 * lane) = vv;
+                        if (vkd != nullptr) {
+                            *reinterpret_cast<uint4*>(vkd + 8 * lane) = kv;
+                            *reinterpret_cast<uint4*>(vvd + 8 * lane) = vv;
+                        }
+                    } else {
+                        const uint2 kv =
+                            *reinterpret_cast<const uint2*>(k_src + src_off + 4 * lane);
+                        const uint2 vv =
+                            *reinterpret_cast<const uint2*>(v_src + src_off + 4 * lane);
+                        *reinterpret_cast<uint2*>(hkd + 4 * lane) = kv;
+                        *reinterpret_cast<uint2*>(hvd + 4 * lane) = vv;
+                        if (vkd != nullptr) {
+                            *reinterpret_cast<uint2*>(vkd + 4 * lane) = kv;
+                            *reinterpret_cast<uint2*>(vvd + 4 * lane) = vv;
+                        }
+                    }
+                } else if constexpr (Kind == GqaKvKind::fp8) {
+                    auto* const hkd =
+                        reinterpret_cast<uint8_t*>(
+                            slab_base + args.host_k_slab_offset_bytes +
+                            static_cast<int64_t>(page_in_slab) * args.host_k_page_stride_bytes) +
+                        sub_off;
+                    auto* const hvd =
+                        reinterpret_cast<uint8_t*>(
+                            slab_base + args.host_v_slab_offset_bytes +
+                            static_cast<int64_t>(page_in_slab) * args.host_v_page_stride_bytes) +
+                        sub_off;
+                    auto* const had =
+                        reinterpret_cast<float2*>(
+                            slab_base + args.host_aux_slab_offset_bytes +
+                            static_cast<int64_t>(page_in_slab) * args.host_aux_page_stride_bytes) +
+                        sub_tok_h;
+                    auto* const vkd =
+                        vslot >= 0 ? (reinterpret_cast<uint8_t*>(
+                                          k_cache + static_cast<int64_t>(vslot) *
+                                                        args.k_page_stride_bytes) +
+                                      sub_off)
+                                   : nullptr;
+                    auto* const vvd =
+                        vslot >= 0 ? (reinterpret_cast<uint8_t*>(
+                                          v_cache + static_cast<int64_t>(vslot) *
+                                                        args.v_page_stride_bytes) +
+                                      sub_off)
+                                   : nullptr;
+                    auto* const vad =
+                        vslot >= 0 ? (reinterpret_cast<float2*>(
+                                          static_cast<char*>(args.aux_cache) +
+                                          static_cast<int64_t>(vslot) * args.aux_page_stride_bytes) +
+                                      sub_tok_h)
+                                   : nullptr;
+                    gqa_fp8_pack_warp_token<HeadDim, true>(k_src + src_off, v_src + src_off, lane,
+                                                           hkd, hvd, had, vkd, vvd, vad);
+                } else {
+                    auto* const hkd =
+                        reinterpret_cast<int8_t*>(
+                            slab_base + args.host_k_slab_offset_bytes +
+                            static_cast<int64_t>(page_in_slab) * args.host_k_page_stride_bytes) +
+                        sub_off;
+                    auto* const hvd =
+                        reinterpret_cast<int8_t*>(
+                            slab_base + args.host_v_slab_offset_bytes +
+                            static_cast<int64_t>(page_in_slab) * args.host_v_page_stride_bytes) +
+                        sub_off;
+                    auto* const had =
+                        reinterpret_cast<uint16_t*>(
+                            slab_base + args.host_aux_slab_offset_bytes +
+                            static_cast<int64_t>(page_in_slab) * args.host_aux_page_stride_bytes) +
+                        sub_tok_h * (2 * k_i8_grps);
+                    auto* const vkd =
+                        vslot >= 0 ? (reinterpret_cast<int8_t*>(
+                                          k_cache + static_cast<int64_t>(vslot) *
+                                                        args.k_page_stride_bytes) +
+                                      sub_off)
+                                   : nullptr;
+                    auto* const vvd =
+                        vslot >= 0 ? (reinterpret_cast<int8_t*>(
+                                          v_cache + static_cast<int64_t>(vslot) *
+                                                        args.v_page_stride_bytes) +
+                                      sub_off)
+                                   : nullptr;
+                    auto* const vad =
+                        vslot >= 0 ? (reinterpret_cast<uint16_t*>(
+                                          static_cast<char*>(args.aux_cache) +
+                                          static_cast<int64_t>(vslot) * args.aux_page_stride_bytes) +
+                                      sub_tok_h * (2 * k_i8_grps))
+                                   : nullptr;
+                    gqa_i8_pack_warp_token<HeadDim, true>(k_src + src_off, v_src + src_off, lane,
+                                                          hkd, hvd, had, vkd, vvd, vad);
+                }
             }
         }
     }
@@ -700,26 +952,45 @@ void run_gqa_pack_kv_paged_hd(const GqaPackKvPaged& args, int64_t ks, int64_t vs
     if (args.format == kv::Format::bf16 || args.format == kv::Format::fp8 ||
         args.format == kv::Format::int8) {
         const int blocks = math::ceil_div(args.tokens * args.shape.kv_heads, 8);
+        const bool has_res = (args.res_table != nullptr);
+        if (has_res) {
+            SEPPIA_CHECK(args.res_table_pages > 0 && args.host_chunks != nullptr &&
+                             args.host_slab_pages > 0,
+                         "attn::gqa_pack_kv_paged: invalid res_table/host_chunks arguments");
+        }
+        const int64_t hks =
+            args.host_k_page_stride_bytes > 0 ? args.host_k_page_stride_bytes : ks;
+        const int64_t hvs =
+            args.host_v_page_stride_bytes > 0 ? args.host_v_page_stride_bytes : vs;
+        const int64_t has =
+            args.host_aux_page_stride_bytes > 0 ? args.host_aux_page_stride_bytes : as;
+        auto launch_unsealed = [&]<GqaKvKind K>(char* aux_ptr, int64_t aux_s) {
+            if (has_res) {
+                pack_gqa_paged_unsealed_kernel<K, HeadDim, true><<<blocks, 256, 0, cu_stream>>>(
+                    static_cast<const uint16_t*>(args.k), static_cast<const uint16_t*>(args.v),
+                    args.tokens, args.shape.kv_heads, args.pos0, args.block_table, args.max_pages,
+                    static_cast<char*>(args.k_cache), static_cast<char*>(args.v_cache), aux_ptr, ks,
+                    vs, aux_s, args.res_table, args.res_table_pages, args.host_chunks,
+                    args.host_slab_pages, args.host_k_slab_offset_bytes,
+                    args.host_v_slab_offset_bytes, args.host_aux_slab_offset_bytes, hks, hvs, has);
+            } else {
+                pack_gqa_paged_unsealed_kernel<K, HeadDim, false><<<blocks, 256, 0, cu_stream>>>(
+                    static_cast<const uint16_t*>(args.k), static_cast<const uint16_t*>(args.v),
+                    args.tokens, args.shape.kv_heads, args.pos0, args.block_table, args.max_pages,
+                    static_cast<char*>(args.k_cache), static_cast<char*>(args.v_cache), aux_ptr, ks,
+                    vs, aux_s, nullptr, 0, nullptr, 1, 0, 0, 0, 0, 0, 0);
+            }
+        };
         if (args.format == kv::Format::bf16) {
-            pack_gqa_paged_unsealed_kernel<GqaKvKind::bf16, HeadDim><<<blocks, 256, 0, cu_stream>>>(
-                static_cast<const uint16_t*>(args.k), static_cast<const uint16_t*>(args.v),
-                args.tokens, args.shape.kv_heads, args.pos0, args.block_table, args.max_pages,
-                static_cast<char*>(args.k_cache), static_cast<char*>(args.v_cache), nullptr, ks, vs,
-                0);
+            launch_unsealed.template operator()<GqaKvKind::bf16>(nullptr, 0);
         } else if (args.format == kv::Format::fp8) {
             SEPPIA_CHECK(args.aux_cache != nullptr, "attn::gqa_pack_kv_paged: null fp8 aux");
-            pack_gqa_paged_unsealed_kernel<GqaKvKind::fp8, HeadDim><<<blocks, 256, 0, cu_stream>>>(
-                static_cast<const uint16_t*>(args.k), static_cast<const uint16_t*>(args.v),
-                args.tokens, args.shape.kv_heads, args.pos0, args.block_table, args.max_pages,
-                static_cast<char*>(args.k_cache), static_cast<char*>(args.v_cache),
-                static_cast<char*>(args.aux_cache), ks, vs, as);
+            launch_unsealed.template operator()<GqaKvKind::fp8>(
+                static_cast<char*>(args.aux_cache), as);
         } else {
             SEPPIA_CHECK(args.aux_cache != nullptr, "attn::gqa_pack_kv_paged: null int8 aux");
-            pack_gqa_paged_unsealed_kernel<GqaKvKind::int8, HeadDim><<<blocks, 256, 0, cu_stream>>>(
-                static_cast<const uint16_t*>(args.k), static_cast<const uint16_t*>(args.v),
-                args.tokens, args.shape.kv_heads, args.pos0, args.block_table, args.max_pages,
-                static_cast<char*>(args.k_cache), static_cast<char*>(args.v_cache),
-                static_cast<char*>(args.aux_cache), ks, vs, as);
+            launch_unsealed.template operator()<GqaKvKind::int8>(
+                static_cast<char*>(args.aux_cache), as);
         }
         CUDA_CHECK(cudaGetLastError());
         return;
@@ -872,6 +1143,15 @@ void gqa_pack_kv_slots(const GqaPackKvSlots& args, Stream stream) {
         resolve_v_stride(a.format, a.shape.kv_heads, a.shape.head_dim, a.v_page_stride_bytes);
     a.aux_page_stride_bytes =
         resolve_aux_stride(a.format, a.shape.kv_heads, a.shape.head_dim, a.aux_page_stride_bytes);
+    if (a.host_k_page_stride_bytes <= 0) a.host_k_page_stride_bytes = a.k_page_stride_bytes;
+    if (a.host_v_page_stride_bytes <= 0) a.host_v_page_stride_bytes = a.v_page_stride_bytes;
+    if (a.host_aux_page_stride_bytes <= 0) a.host_aux_page_stride_bytes = a.aux_page_stride_bytes;
+    const bool has_res = (a.res_table != nullptr);
+    if (has_res) {
+        SEPPIA_CHECK(!kv::is_sealed(a.format) && a.res_table_pages > 0 &&
+                         a.host_chunks != nullptr && a.host_slab_pages > 0,
+                     "attn::gqa_pack_kv_slots: invalid res_table/host_chunks arguments");
+    }
     auto cu_stream = static_cast<cudaStream_t>(stream);
     const dim3 grid(static_cast<unsigned>(a.bucket_slots));
     const bool use_pdl = pdl_device_enabled();
@@ -879,18 +1159,33 @@ void gqa_pack_kv_slots(const GqaPackKvSlots& args, Stream stream) {
         constexpr int kHd = decltype(hd)::value;
         switch (a.format) {
             case kv::Format::bf16:
-                CUDA_CHECK(pdl_launch(gqa_pack_kv_slots_kernel<GqaKvKind::bf16, kHd>, grid,
-                                      dim3(128), 0, cu_stream, use_pdl, a, 0u));
+                if (has_res) {
+                    CUDA_CHECK(pdl_launch(gqa_pack_kv_slots_kernel<GqaKvKind::bf16, kHd, true>,
+                                          grid, dim3(128), 0, cu_stream, use_pdl, a, 0u));
+                } else {
+                    CUDA_CHECK(pdl_launch(gqa_pack_kv_slots_kernel<GqaKvKind::bf16, kHd, false>,
+                                          grid, dim3(128), 0, cu_stream, use_pdl, a, 0u));
+                }
                 break;
             case kv::Format::fp8:
                 SEPPIA_CHECK(a.aux_cache != nullptr, "attn::gqa_pack_kv_slots: null fp8 aux");
-                CUDA_CHECK(pdl_launch(gqa_pack_kv_slots_kernel<GqaKvKind::fp8, kHd>, grid,
-                                      dim3(128), 0, cu_stream, use_pdl, a, 0u));
+                if (has_res) {
+                    CUDA_CHECK(pdl_launch(gqa_pack_kv_slots_kernel<GqaKvKind::fp8, kHd, true>, grid,
+                                          dim3(128), 0, cu_stream, use_pdl, a, 0u));
+                } else {
+                    CUDA_CHECK(pdl_launch(gqa_pack_kv_slots_kernel<GqaKvKind::fp8, kHd, false>,
+                                          grid, dim3(128), 0, cu_stream, use_pdl, a, 0u));
+                }
                 break;
             case kv::Format::int8:
                 SEPPIA_CHECK(a.aux_cache != nullptr, "attn::gqa_pack_kv_slots: null int8 aux");
-                CUDA_CHECK(pdl_launch(gqa_pack_kv_slots_kernel<GqaKvKind::int8, kHd>, grid,
-                                      dim3(128), 0, cu_stream, use_pdl, a, 0u));
+                if (has_res) {
+                    CUDA_CHECK(pdl_launch(gqa_pack_kv_slots_kernel<GqaKvKind::int8, kHd, true>,
+                                          grid, dim3(128), 0, cu_stream, use_pdl, a, 0u));
+                } else {
+                    CUDA_CHECK(pdl_launch(gqa_pack_kv_slots_kernel<GqaKvKind::int8, kHd, false>,
+                                          grid, dim3(128), 0, cu_stream, use_pdl, a, 0u));
+                }
                 break;
             case kv::Format::seal4:
             case kv::Format::seal42:

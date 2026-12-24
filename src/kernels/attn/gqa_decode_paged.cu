@@ -38,7 +38,7 @@ __device__ __forceinline__ void stage_paged_q_row(uint16_t* s_q, int r, int q_lo
     }
 }
 
-template <class Tag, int HeadDim>
+template <class Tag, int HeadDim, bool HasResTable = false>
 __device__ __forceinline__ void stage_tc_coop_kv_paged_cta(
     uint16_t* s_k, uint16_t* s_v, const int* __restrict__ s_tok, const void* __restrict__ k_cache,
     const void* __restrict__ v_cache, const void* __restrict__ aux_cache, int64_t k_page_stride,
@@ -47,7 +47,7 @@ __device__ __forceinline__ void stage_tc_coop_kv_paged_cta(
     const uint16_t* __restrict__ seal_stash, const int32_t* __restrict__ bt, int max_pages,
     int kv_heads, int g, int pos0, int row0, int boundary, int window,
     int64_t ring_slot_stride_bytes, int slot_id, const uint16_t* s_lut, int tid, int warp,
-    int lane) {
+    int lane, const int32_t* __restrict__ res_table = nullptr, int res_table_pages = 0) {
     constexpr int k_dch = HeadDim / 8;
     constexpr int k_d16 = HeadDim / 16;
     constexpr int k_halves = HeadDim / 128;
@@ -77,25 +77,31 @@ __device__ __forceinline__ void stage_tc_coop_kv_paged_cta(
             float2 sc = make_float2(0.0f, 0.0f);
             if (tok >= 0) {
                 const int lp = tok >> 4;
-                const int phys_page = (lp >= 0 && lp < max_pages) ? bt[lp] : 0;
-                const int sub = tok & 15;
-                const int64_t sub_tok_h = static_cast<int64_t>(sub) * kv_heads + g;
-                const int64_t sub_off = sub_tok_h * HeadDim + c * 16;
-                const auto* const kc =
-                    reinterpret_cast<const uint8_t*>(static_cast<const char*>(k_cache) +
-                                                     static_cast<int64_t>(phys_page) * k_page_stride) +
-                    sub_off;
-                const auto* const vc =
-                    reinterpret_cast<const uint8_t*>(static_cast<const char*>(v_cache) +
-                                                     static_cast<int64_t>(phys_page) * v_page_stride) +
-                    sub_off;
-                const auto* const ac =
-                    reinterpret_cast<const float2*>(static_cast<const char*>(aux_cache) +
-                                                    static_cast<int64_t>(phys_page) * aux_page_stride) +
-                    sub_tok_h;
-                rk = *reinterpret_cast<const uint4*>(kc);
-                rv = *reinterpret_cast<const uint4*>(vc);
-                sc = *ac;
+                const int phys_page =
+                    gqa_map_page_res<HasResTable>(bt, max_pages, res_table, res_table_pages, lp);
+                if (!HasResTable || phys_page >= 0) {
+                    const int sub = tok & 15;
+                    const int64_t sub_tok_h = static_cast<int64_t>(sub) * kv_heads + g;
+                    const int64_t sub_off = sub_tok_h * HeadDim + c * 16;
+                    const auto* const kc =
+                        reinterpret_cast<const uint8_t*>(
+                            static_cast<const char*>(k_cache) +
+                            static_cast<int64_t>(phys_page) * k_page_stride) +
+                        sub_off;
+                    const auto* const vc =
+                        reinterpret_cast<const uint8_t*>(
+                            static_cast<const char*>(v_cache) +
+                            static_cast<int64_t>(phys_page) * v_page_stride) +
+                        sub_off;
+                    const auto* const ac =
+                        reinterpret_cast<const float2*>(
+                            static_cast<const char*>(aux_cache) +
+                            static_cast<int64_t>(phys_page) * aux_page_stride) +
+                        sub_tok_h;
+                    rk = *reinterpret_cast<const uint4*>(kc);
+                    rv = *reinterpret_cast<const uint4*>(vc);
+                    sc = *ac;
+                }
             }
             gqa_tc_store_fp8x16_f16<HeadDim>(s_k, row, c, rk, sc.x);
             gqa_tc_store_fp8x16_f16<HeadDim>(s_v, row, c, rv, sc.y);
@@ -126,26 +132,32 @@ __device__ __forceinline__ void stage_tc_coop_kv_paged_cta(
             uint16_t sv = 0u;
             if (tok >= 0) {
                 const int lp = tok >> 4;
-                const int phys_page = (lp >= 0 && lp < max_pages) ? bt[lp] : 0;
-                const int sub = tok & 15;
-                const int64_t sub_tok_h = static_cast<int64_t>(sub) * kv_heads + g;
-                const int64_t sub_off = sub_tok_h * HeadDim + c * 16;
-                const auto* const kc =
-                    reinterpret_cast<const uint8_t*>(static_cast<const char*>(k_cache) +
-                                                     static_cast<int64_t>(phys_page) * k_page_stride) +
-                    sub_off;
-                const auto* const vc =
-                    reinterpret_cast<const uint8_t*>(static_cast<const char*>(v_cache) +
-                                                     static_cast<int64_t>(phys_page) * v_page_stride) +
-                    sub_off;
-                const auto* const ac =
-                    reinterpret_cast<const uint16_t*>(static_cast<const char*>(aux_cache) +
-                                                      static_cast<int64_t>(phys_page) * aux_page_stride) +
-                    sub_tok_h * (2 * k_i8_grps) + (c >> 1);
-                rk = *reinterpret_cast<const uint4*>(kc);
-                rv = *reinterpret_cast<const uint4*>(vc);
-                sk = *ac;
-                sv = *(ac + k_i8_grps);
+                const int phys_page =
+                    gqa_map_page_res<HasResTable>(bt, max_pages, res_table, res_table_pages, lp);
+                if (!HasResTable || phys_page >= 0) {
+                    const int sub = tok & 15;
+                    const int64_t sub_tok_h = static_cast<int64_t>(sub) * kv_heads + g;
+                    const int64_t sub_off = sub_tok_h * HeadDim + c * 16;
+                    const auto* const kc =
+                        reinterpret_cast<const uint8_t*>(
+                            static_cast<const char*>(k_cache) +
+                            static_cast<int64_t>(phys_page) * k_page_stride) +
+                        sub_off;
+                    const auto* const vc =
+                        reinterpret_cast<const uint8_t*>(
+                            static_cast<const char*>(v_cache) +
+                            static_cast<int64_t>(phys_page) * v_page_stride) +
+                        sub_off;
+                    const auto* const ac =
+                        reinterpret_cast<const uint16_t*>(
+                            static_cast<const char*>(aux_cache) +
+                            static_cast<int64_t>(phys_page) * aux_page_stride) +
+                        sub_tok_h * (2 * k_i8_grps) + (c >> 1);
+                    rk = *reinterpret_cast<const uint4*>(kc);
+                    rv = *reinterpret_cast<const uint4*>(vc);
+                    sk = *ac;
+                    sv = *(ac + k_i8_grps);
+                }
             }
             gqa_tc_store_i8x16_f16<HeadDim>(s_k, row, c, rk, sk);
             gqa_tc_store_i8x16_f16<HeadDim>(s_v, row, c, rv, sv);
@@ -204,22 +216,25 @@ __device__ __forceinline__ void stage_tc_coop_kv_paged_cta(
                         }
                     } else {
                         const int lp = tok >> 4;
-                        const int phys_page = (lp >= 0 && lp < max_pages) ? bt[lp] : 0;
-                        const int sub = tok & 15;
-                        const int64_t sub_off =
-                            (static_cast<int64_t>(sub) * kv_heads + g) * HeadDim + lane * 8;
-                        const auto* const kc =
-                            reinterpret_cast<const uint16_t*>(static_cast<const char*>(k_cache) +
-                                                              static_cast<int64_t>(phys_page) *
-                                                                  k_page_stride) +
-                            sub_off;
-                        const auto* const vc =
-                            reinterpret_cast<const uint16_t*>(static_cast<const char*>(v_cache) +
-                                                              static_cast<int64_t>(phys_page) *
-                                                                  v_page_stride) +
-                            sub_off;
-                        rk = *reinterpret_cast<const uint4*>(kc);
-                        rv = *reinterpret_cast<const uint4*>(vc);
+                        const int phys_page = gqa_map_page_res<HasResTable>(
+                            bt, max_pages, res_table, res_table_pages, lp);
+                        if (!HasResTable || phys_page >= 0) {
+                            const int sub = tok & 15;
+                            const int64_t sub_off =
+                                (static_cast<int64_t>(sub) * kv_heads + g) * HeadDim + lane * 8;
+                            const auto* const kc =
+                                reinterpret_cast<const uint16_t*>(
+                                    static_cast<const char*>(k_cache) +
+                                    static_cast<int64_t>(phys_page) * k_page_stride) +
+                                sub_off;
+                            const auto* const vc =
+                                reinterpret_cast<const uint16_t*>(
+                                    static_cast<const char*>(v_cache) +
+                                    static_cast<int64_t>(phys_page) * v_page_stride) +
+                                sub_off;
+                            rk = *reinterpret_cast<const uint4*>(kc);
+                            rv = *reinterpret_cast<const uint4*>(vc);
+                        }
                     }
                 }
                 *reinterpret_cast<uint4*>(s_k + swizzle_chunk<k_dch>(row, lane)) = rk;
@@ -245,22 +260,25 @@ __device__ __forceinline__ void stage_tc_coop_kv_paged_cta(
                         }
                     } else {
                         const int lp = tok >> 4;
-                        const int phys_page = (lp >= 0 && lp < max_pages) ? bt[lp] : 0;
-                        const int sub = tok & 15;
-                        const int64_t sub_off =
-                            (static_cast<int64_t>(sub) * kv_heads + g) * HeadDim + lane * 4;
-                        const auto* const kc =
-                            reinterpret_cast<const uint16_t*>(static_cast<const char*>(k_cache) +
-                                                              static_cast<int64_t>(phys_page) *
-                                                                  k_page_stride) +
-                            sub_off;
-                        const auto* const vc =
-                            reinterpret_cast<const uint16_t*>(static_cast<const char*>(v_cache) +
-                                                              static_cast<int64_t>(phys_page) *
-                                                                  v_page_stride) +
-                            sub_off;
-                        rk = *reinterpret_cast<const uint2*>(kc);
-                        rv = *reinterpret_cast<const uint2*>(vc);
+                        const int phys_page = gqa_map_page_res<HasResTable>(
+                            bt, max_pages, res_table, res_table_pages, lp);
+                        if (!HasResTable || phys_page >= 0) {
+                            const int sub = tok & 15;
+                            const int64_t sub_off =
+                                (static_cast<int64_t>(sub) * kv_heads + g) * HeadDim + lane * 4;
+                            const auto* const kc =
+                                reinterpret_cast<const uint16_t*>(
+                                    static_cast<const char*>(k_cache) +
+                                    static_cast<int64_t>(phys_page) * k_page_stride) +
+                                sub_off;
+                            const auto* const vc =
+                                reinterpret_cast<const uint16_t*>(
+                                    static_cast<const char*>(v_cache) +
+                                    static_cast<int64_t>(phys_page) * v_page_stride) +
+                                sub_off;
+                            rk = *reinterpret_cast<const uint2*>(kc);
+                            rv = *reinterpret_cast<const uint2*>(vc);
+                        }
                     }
                 }
                 const int c0 = lane >> 1;
@@ -413,7 +431,7 @@ __device__ __forceinline__ int find_slot_for_row(const SlotInput* __restrict__ s
     return -1;
 }
 
-template <class Tag, int HeadDim>
+template <class Tag, int HeadDim, bool HasResTable = false>
 __global__ void __launch_bounds__(k_tc_nt, Tag::k_is_seal ? 3 : 4)
 gqa_decode_paged_tc_kernel(GqaDecodePaged args, int splits, float scale_log2e, float* partials,
                            uint32_t zero_opaque) {
@@ -602,6 +620,12 @@ gqa_decode_paged_tc_kernel(GqaDecodePaged args, int splits, float scale_log2e, f
                 const int d = tok - pos0;
                 tok = (d < sm.s_anc_len) ? (pos0 + static_cast<int>(sm.s_anc[d])) : -1;
             }
+            if constexpr (HasResTable) {
+                if (tok >= 0 && gqa_map_page_res<true>(bt, args.max_pages_per_slot, args.res_table,
+                                                       args.res_table_pages, tok >> 4) < 0) {
+                    tok = -1;
+                }
+            }
             sm.s_tok[tid] = tok;
         }
         __syncthreads();
@@ -764,11 +788,12 @@ gqa_decode_paged_tc_kernel(GqaDecodePaged args, int splits, float scale_log2e, f
             }
         }
 
-        stage_tc_coop_kv_paged_cta<Tag, HeadDim>(
+        stage_tc_coop_kv_paged_cta<Tag, HeadDim, HasResTable>(
             sm.s_k, sm.s_v, sm.s_tok, args.k_cache, args.v_cache, args.aux_cache,
             args.k_page_stride_bytes, args.v_page_stride_bytes, args.aux_page_stride_bytes, k_sink,
             v_sink, k_win, v_win, seal_stash, bt, args.max_pages_per_slot, kv_heads, g, pos0, row0,
-            boundary, args.window, args.ring_slot_stride_bytes, slot_id, sm.s_lut, tid, warp, lane);
+            boundary, args.window, args.ring_slot_stride_bytes, slot_id, sm.s_lut, tid, warp, lane,
+            args.res_table, args.res_table_pages);
         __syncthreads();
 
         float s[4] = {0.0f, 0.0f, 0.0f, 0.0f};
@@ -1641,13 +1666,27 @@ void run_gqa_decode_paged_hd(const GqaDecodePaged& a, bool use_dense_slot, int m
             }
         }
         if (!launched_dense) {
-            auto fn = gqa_decode_paged_tc_kernel<Tag, HeadDim>;
-            set_smem_carveout_once(fn);
             const dim3 grid(static_cast<unsigned>(a.max_rows * q_groups),
                             static_cast<unsigned>(a.shape.kv_heads),
                             static_cast<unsigned>(splits));
-            CUDA_CHECK(pdl_launch(fn, grid, dim3(k_tc_nt), 0, cu_stream, use_pdl, a, splits,
-                                  scale_log2e, partials, 0u));
+            if constexpr (!Tag::k_is_seal) {
+                if (a.res_table != nullptr) {
+                    auto fn = gqa_decode_paged_tc_kernel<Tag, HeadDim, true>;
+                    set_smem_carveout_once(fn);
+                    CUDA_CHECK(pdl_launch(fn, grid, dim3(k_tc_nt), 0, cu_stream, use_pdl, a, splits,
+                                          scale_log2e, partials, 0u));
+                } else {
+                    auto fn = gqa_decode_paged_tc_kernel<Tag, HeadDim, false>;
+                    set_smem_carveout_once(fn);
+                    CUDA_CHECK(pdl_launch(fn, grid, dim3(k_tc_nt), 0, cu_stream, use_pdl, a, splits,
+                                          scale_log2e, partials, 0u));
+                }
+            } else {
+                auto fn = gqa_decode_paged_tc_kernel<Tag, HeadDim, false>;
+                set_smem_carveout_once(fn);
+                CUDA_CHECK(pdl_launch(fn, grid, dim3(k_tc_nt), 0, cu_stream, use_pdl, a, splits,
+                                      scale_log2e, partials, 0u));
+            }
         }
         if (splits > 1) {
             const bool emit_q8 = !Tag::k_is_seal && a.q8_qs != nullptr && a.q8_ds != nullptr;
@@ -1702,6 +1741,10 @@ bool gqa_decode_paged(const GqaDecodePaged& args, Stream stream) {
                  "attn::gqa_decode_paged: invalid shape");
     if (args.format == kv::Format::fp8 || args.format == kv::Format::int8) {
         SEPPIA_CHECK(args.aux_cache != nullptr, "attn::gqa_decode_paged: null aux cache");
+    }
+    if (args.res_table != nullptr) {
+        SEPPIA_CHECK(!kv::is_sealed(args.format) && !direct_ring && args.res_table_pages > 0,
+                     "attn::gqa_decode_paged: res_table requires paged unsealed format");
     }
 
     GqaDecodePaged a = args;

@@ -3,8 +3,10 @@
 #include "core/memory.h"
 #include "core/stream.h"
 #include "gpu_support.h"
+#include "kernels/attn/gqa_qsa.h"
 #include "kernels/attn/kv_resident.h"
 #include "kernels/common/slot_input.h"
+#include "seppia/kv.h"
 #include "test_gpu_utils.h"
 #include "test_support.h"
 
@@ -934,6 +936,546 @@ void test_graph_lazy_slab_growth_zero_recaptures(GpuContext& ctx) {
     std::printf("PASS graph_lazy_slab_growth_zero_recaptures\n");
 }
 
+
+constexpr bool expect_supported_res_table_format(kv::Format fmt) noexcept {
+    return fmt == kv::Format::bf16 || fmt == kv::Format::fp8 || fmt == kv::Format::int8;
+}
+
+const char* format_name(kv::Format fmt) noexcept {
+    switch (fmt) {
+        case kv::Format::bf16: return "bf16";
+        case kv::Format::fp8:  return "fp8";
+        case kv::Format::int8: return "int8";
+        default:               return "other";
+    }
+}
+
+std::vector<uint16_t> make_bf16_pattern(std::size_t n, uint32_t seed) {
+    std::vector<uint16_t> out(n);
+    uint32_t x = seed * 747796405u + 2891336453u;
+    for (std::size_t i = 0; i < n; ++i) {
+        x = x * 1664525u + 1013904223u;
+        const float f = (static_cast<float>(static_cast<int32_t>(x >> 16) - 32768) / 32768.0f) * 1.25f;
+        uint32_t bits = 0;
+        std::memcpy(&bits, &f, sizeof(bits));
+        out[i] = static_cast<uint16_t>(bits >> 16);
+    }
+    return out;
+}
+
+void test_has_res_table_pack_and_rollover_parity(GpuContext& ctx) {
+    constexpr int k_slab_pages = 64;
+    constexpr int k_reserved = 64;
+    constexpr int k_resident = 16;
+    constexpr int k_kv_heads = 2;
+    constexpr int k_q_heads = 16;
+    const std::array<kv::Format, 3> fmts = {kv::Format::bf16, kv::Format::fp8, kv::Format::int8};
+
+    for (kv::Format fmt : fmts) {
+        SEPPIA_TEST_CHECK(expect_supported_res_table_format(fmt));
+        for (int head_dim : {128, 256}) {
+            const attn::GqaShape shape{k_q_heads, k_kv_heads, head_dim};
+            const std::size_t k_stride =
+                attn::gqa_k_bytes(fmt, attn::k_kv_page_tokens, k_kv_heads, head_dim);
+            const std::size_t v_stride =
+                attn::gqa_v_bytes(fmt, attn::k_kv_page_tokens, k_kv_heads, head_dim);
+            const std::size_t a_stride =
+                attn::gqa_aux_bytes(fmt, attn::k_kv_page_tokens, k_kv_heads, head_dim);
+            const std::size_t a_alloc = std::max<std::size_t>(a_stride, 16u);
+
+            const std::size_t k_off = 0;
+            const std::size_t v_off =
+                math::align_up(static_cast<std::size_t>(k_slab_pages) * k_stride, std::size_t{256});
+            const std::size_t a_off =
+                a_stride > 0
+                    ? math::align_up(v_off + static_cast<std::size_t>(k_slab_pages) * v_stride,
+                                     std::size_t{256})
+                    : 0;
+            const std::size_t slab_bytes =
+                a_stride > 0
+                    ? math::align_up(a_off + static_cast<std::size_t>(k_slab_pages) * a_stride,
+                                     std::size_t{256})
+                    : math::align_up(v_off + static_cast<std::size_t>(k_slab_pages) * v_stride,
+                                     std::size_t{256});
+
+            cuda::MappedHost slab(slab_bytes);
+            std::memset(slab.data(), 0, slab_bytes);
+            const std::vector<uint64_t> chunks_h = {
+                reinterpret_cast<uint64_t>(slab.device_ptr())};
+            DeviceArray<uint64_t> d_chunks(chunks_h);
+
+            const int total_pages = 4;
+            const int total_tokens = 3 * 16 + 3;
+            const auto k_all =
+                make_bf16_pattern(static_cast<std::size_t>(total_tokens) * k_kv_heads * head_dim,
+                                  11u + static_cast<uint32_t>(head_dim));
+            const auto v_all =
+                make_bf16_pattern(static_cast<std::size_t>(total_tokens) * k_kv_heads * head_dim,
+                                  29u + static_cast<uint32_t>(head_dim));
+            DeviceArray<uint16_t> d_k_all(k_all);
+            DeviceArray<uint16_t> d_v_all(v_all);
+
+            const std::vector<int32_t> bt_ref = {2, 5, 1, 7};
+            const std::vector<int32_t> bt_hpid = {10, 21, 33, 45};
+            DeviceArray<int32_t> d_bt_ref(bt_ref);
+            DeviceArray<int32_t> d_bt_hpid(bt_hpid);
+
+            cuda::DeviceBuffer ref_k(static_cast<std::size_t>(k_resident) * k_stride);
+            cuda::DeviceBuffer ref_v(static_cast<std::size_t>(k_resident) * v_stride);
+            cuda::DeviceBuffer ref_a(static_cast<std::size_t>(k_resident) * a_alloc);
+            ref_k.zero_async(ctx.stream.get());
+            ref_v.zero_async(ctx.stream.get());
+            ref_a.zero_async(ctx.stream.get());
+
+            attn::GqaPackKvPaged ref_pack{};
+            ref_pack.format = fmt;
+            ref_pack.k = d_k_all.get();
+            ref_pack.v = d_v_all.get();
+            ref_pack.tokens = total_tokens;
+            ref_pack.pos0 = 0;
+            ref_pack.block_table = d_bt_ref.get();
+            ref_pack.max_pages = total_pages;
+            ref_pack.k_cache = ref_k.data();
+            ref_pack.v_cache = ref_v.data();
+            ref_pack.aux_cache = a_stride > 0 ? ref_a.data() : nullptr;
+            ref_pack.k_page_stride_bytes = static_cast<int64_t>(k_stride);
+            ref_pack.v_page_stride_bytes = static_cast<int64_t>(v_stride);
+            ref_pack.aux_page_stride_bytes = static_cast<int64_t>(a_stride);
+            ref_pack.shape = shape;
+            attn::gqa_pack_kv_paged(ref_pack, ctx.stream.get());
+
+            MapBuffers mb(k_reserved, k_resident, k_resident);
+            attn::kv_resident_reset(mb.view(), ctx.stream.get());
+            std::vector<int32_t> pt_init(k_reserved, attn::k_kv_resident_absent);
+            std::vector<int32_t> s2h_init(k_resident, attn::k_kv_resident_absent);
+            pt_init[10] = 2;
+            pt_init[21] = 5;
+            pt_init[33] = 1;
+            s2h_init[2] = 10;
+            s2h_init[5] = 21;
+            s2h_init[1] = 33;
+            mb.page_table.upload(pt_init);
+            mb.slot_to_hpid.upload(s2h_init);
+
+            cuda::DeviceBuffer res_k(static_cast<std::size_t>(k_resident) * k_stride);
+            cuda::DeviceBuffer res_v(static_cast<std::size_t>(k_resident) * v_stride);
+            cuda::DeviceBuffer res_a(static_cast<std::size_t>(k_resident) * a_alloc);
+            res_k.zero_async(ctx.stream.get());
+            res_v.zero_async(ctx.stream.get());
+            res_a.zero_async(ctx.stream.get());
+
+            const int prefill_tokens = 2 * 16 + 15;
+            attn::GqaPackKvPaged res_pack = ref_pack;
+            res_pack.tokens = prefill_tokens;
+            res_pack.block_table = d_bt_hpid.get();
+            res_pack.k_cache = res_k.data();
+            res_pack.v_cache = res_v.data();
+            res_pack.aux_cache = a_stride > 0 ? res_a.data() : nullptr;
+            res_pack.res_table = mb.page_table.get();
+            res_pack.res_table_pages = k_reserved;
+            res_pack.host_chunks = d_chunks.get();
+            res_pack.host_slab_pages = k_slab_pages;
+            res_pack.host_k_slab_offset_bytes = k_off;
+            res_pack.host_v_slab_offset_bytes = v_off;
+            res_pack.host_aux_slab_offset_bytes = a_off;
+            attn::gqa_pack_kv_paged(res_pack, ctx.stream.get());
+
+            const int verify_m = total_tokens - prefill_tokens;
+            SEPPIA_TEST_EQ(verify_m, 4);
+            DeviceArray<SlotInput> d_slots(std::vector<SlotInput>{
+                SlotInput{.slot_id = 0,
+                          .seq_tokens = prefill_tokens,
+                          .draft_tokens = verify_m - 1,
+                          .offset_rows = 0}});
+
+            attn::GqaPackKvSlots slot_pack{};
+            slot_pack.format = fmt;
+            slot_pack.k = d_k_all.get() +
+                          static_cast<std::size_t>(prefill_tokens) * k_kv_heads * head_dim;
+            slot_pack.v = d_v_all.get() +
+                          static_cast<std::size_t>(prefill_tokens) * k_kv_heads * head_dim;
+            slot_pack.slots_dev = d_slots.get();
+            slot_pack.bucket_slots = 1;
+            slot_pack.max_rows = verify_m;
+            slot_pack.block_tables = d_bt_hpid.get();
+            slot_pack.max_pages_per_slot = total_pages;
+            slot_pack.k_cache = res_k.data();
+            slot_pack.v_cache = res_v.data();
+            slot_pack.aux_cache = a_stride > 0 ? res_a.data() : nullptr;
+            slot_pack.k_page_stride_bytes = static_cast<int64_t>(k_stride);
+            slot_pack.v_page_stride_bytes = static_cast<int64_t>(v_stride);
+            slot_pack.aux_page_stride_bytes = static_cast<int64_t>(a_stride);
+            slot_pack.shape = shape;
+            slot_pack.res_table = mb.page_table.get();
+            slot_pack.res_table_pages = k_reserved;
+            slot_pack.host_chunks = d_chunks.get();
+            slot_pack.host_slab_pages = k_slab_pages;
+            slot_pack.host_k_slab_offset_bytes = k_off;
+            slot_pack.host_v_slab_offset_bytes = v_off;
+            slot_pack.host_aux_slab_offset_bytes = a_off;
+            attn::gqa_pack_kv_slots(slot_pack, ctx.stream.get());
+            ctx.sync();
+
+            const auto ref_k_h = download_vec<uint8_t>(ref_k.data(), ref_k.bytes());
+            const auto ref_v_h = download_vec<uint8_t>(ref_v.data(), ref_v.bytes());
+            const auto ref_a_h = download_vec<uint8_t>(ref_a.data(), ref_a.bytes());
+            const auto* slab_u8 = static_cast<const uint8_t*>(slab.data());
+            for (int lp = 0; lp < total_pages; ++lp) {
+                const int32_t rp = bt_ref[static_cast<std::size_t>(lp)];
+                const int32_t hp = bt_hpid[static_cast<std::size_t>(lp)];
+                SEPPIA_TEST_EQ(
+                    std::memcmp(ref_k_h.data() + static_cast<std::size_t>(rp) * k_stride,
+                                slab_u8 + k_off + static_cast<std::size_t>(hp) * k_stride,
+                                k_stride),
+                    0);
+                SEPPIA_TEST_EQ(
+                    std::memcmp(ref_v_h.data() + static_cast<std::size_t>(rp) * v_stride,
+                                slab_u8 + v_off + static_cast<std::size_t>(hp) * v_stride,
+                                v_stride),
+                    0);
+                if (a_stride > 0) {
+                    SEPPIA_TEST_EQ(
+                        std::memcmp(ref_a_h.data() + static_cast<std::size_t>(rp) * a_stride,
+                                    slab_u8 + a_off + static_cast<std::size_t>(hp) * a_stride,
+                                    a_stride),
+                        0);
+                }
+            }
+
+            attn::KvResidentResolve res_args{};
+            res_args.map = mb.view();
+            res_args.slots_dev = d_slots.get();
+            res_args.bucket_slots = 1;
+            res_args.block_tables = d_bt_hpid.get();
+            res_args.max_pages_per_slot = total_pages;
+            res_args.sparse_block_tokens = 4;
+            res_args.page_tokens = 16;
+
+            attn::KvResidentCopy cp_args{};
+            cp_args.map = mb.view();
+            cp_args.d_chunks = d_chunks.get();
+            cp_args.slab_pages = k_slab_pages;
+            cp_args.num_runs = a_stride > 0 ? 3 : 2;
+            cp_args.runs[0] = {res_k.data(), k_stride, k_off, k_stride, k_stride};
+            cp_args.runs[1] = {res_v.data(), v_stride, v_off, v_stride, v_stride};
+            if (a_stride > 0) {
+                cp_args.runs[2] = {res_a.data(), a_stride, a_off, a_stride, a_stride};
+            }
+
+            attn::kv_resident_resolve(res_args, ctx.stream.get());
+            attn::kv_resident_copy(cp_args, ctx.stream.get());
+
+            const auto q_h =
+                make_bf16_pattern(static_cast<std::size_t>(verify_m) * k_q_heads * head_dim, 99u);
+            DeviceArray<uint16_t> d_q(q_h);
+            DeviceArray<uint16_t> d_out_ref(q_h.size());
+            DeviceArray<uint16_t> d_out_res(q_h.size());
+            const std::size_t scr_bytes = attn::gqa_decode_paged_scratch_bytes(verify_m, shape);
+            cuda::DeviceBuffer scratch(scr_bytes);
+
+            attn::GqaDecodePaged dec_ref{};
+            dec_ref.q = d_q.get();
+            dec_ref.format = fmt;
+            dec_ref.k_cache = ref_k.data();
+            dec_ref.v_cache = ref_v.data();
+            dec_ref.aux_cache = a_stride > 0 ? ref_a.data() : nullptr;
+            dec_ref.k_page_stride_bytes = static_cast<int64_t>(k_stride);
+            dec_ref.v_page_stride_bytes = static_cast<int64_t>(v_stride);
+            dec_ref.aux_page_stride_bytes = static_cast<int64_t>(a_stride);
+            dec_ref.block_tables = d_bt_ref.get();
+            dec_ref.max_pages_per_slot = total_pages;
+            dec_ref.slots_dev = d_slots.get();
+            dec_ref.bucket_slots = 1;
+            dec_ref.max_rows = verify_m;
+            dec_ref.scratch = scratch.data();
+            dec_ref.scratch_bytes = scr_bytes;
+            dec_ref.out = d_out_ref.get();
+            dec_ref.shape = shape;
+            attn::gqa_decode_paged(dec_ref, ctx.stream.get());
+
+            attn::GqaDecodePaged dec_res = dec_ref;
+            dec_res.k_cache = res_k.data();
+            dec_res.v_cache = res_v.data();
+            dec_res.aux_cache = a_stride > 0 ? res_a.data() : nullptr;
+            dec_res.block_tables = d_bt_hpid.get();
+            dec_res.res_table = mb.page_table.get();
+            dec_res.res_table_pages = k_reserved;
+            dec_res.out = d_out_res.get();
+            attn::gqa_decode_paged(dec_res, ctx.stream.get());
+            ctx.sync();
+
+            const auto out_ref_h = d_out_ref.download();
+            const auto out_res_h = d_out_res.download();
+            SEPPIA_TEST_EQ(
+                std::memcmp(out_ref_h.data(), out_res_h.data(), out_ref_h.size() * sizeof(uint16_t)),
+                0);
+            std::printf("PASS has_res_table_pack_rollover fmt=%s hd=%d memcmp=0\n",
+                        format_name(fmt), head_dim);
+        }
+    }
+}
+
+void test_has_res_table_decode_and_prefill_parity(GpuContext& ctx) {
+    constexpr int k_q_heads = 16;
+    constexpr int k_kv_heads = 2;
+    constexpr int k_reserved = 64;
+    constexpr int k_vslots = 32;
+    const std::array<kv::Format, 3> fmts = {kv::Format::bf16, kv::Format::fp8, kv::Format::int8};
+
+    for (kv::Format fmt : fmts) {
+        SEPPIA_TEST_CHECK(expect_supported_res_table_format(fmt));
+        for (int head_dim : {128, 256}) {
+            const attn::GqaShape shape{k_q_heads, k_kv_heads, head_dim};
+            const std::size_t k_stride =
+                attn::gqa_k_bytes(fmt, attn::k_kv_page_tokens, k_kv_heads, head_dim);
+            const std::size_t v_stride =
+                attn::gqa_v_bytes(fmt, attn::k_kv_page_tokens, k_kv_heads, head_dim);
+            const std::size_t a_stride =
+                attn::gqa_aux_bytes(fmt, attn::k_kv_page_tokens, k_kv_heads, head_dim);
+            const std::size_t a_alloc = std::max<std::size_t>(a_stride, 16u);
+
+            constexpr int k_n_pages = 20;
+            constexpr int k_total_tokens = k_n_pages * 16;
+            const auto k_src =
+                make_bf16_pattern(static_cast<std::size_t>(k_total_tokens) * k_kv_heads * head_dim,
+                                  101u + static_cast<uint32_t>(head_dim));
+            const auto v_src =
+                make_bf16_pattern(static_cast<std::size_t>(k_total_tokens) * k_kv_heads * head_dim,
+                                  202u + static_cast<uint32_t>(head_dim));
+            DeviceArray<uint16_t> d_k_src(k_src);
+            DeviceArray<uint16_t> d_v_src(v_src);
+
+            std::vector<int32_t> bt_direct(k_n_pages);
+            std::vector<int32_t> bt_hpid(k_n_pages);
+            std::vector<int32_t> res_tbl(k_reserved, attn::k_kv_resident_absent);
+            for (int lp = 0; lp < k_n_pages; ++lp) {
+                const int32_t vslot = (lp * 7 + 3) % k_vslots;
+                const int32_t hpid = (lp * 3 + 5) % k_reserved;
+                bt_direct[static_cast<std::size_t>(lp)] = vslot;
+                bt_hpid[static_cast<std::size_t>(lp)] = hpid;
+                res_tbl[static_cast<std::size_t>(hpid)] = vslot;
+            }
+            DeviceArray<int32_t> d_bt_direct(bt_direct);
+            DeviceArray<int32_t> d_bt_hpid(bt_hpid);
+            DeviceArray<int32_t> d_res_tbl(res_tbl);
+
+            cuda::DeviceBuffer kv_k(static_cast<std::size_t>(k_vslots) * k_stride);
+            cuda::DeviceBuffer kv_v(static_cast<std::size_t>(k_vslots) * v_stride);
+            cuda::DeviceBuffer kv_a(static_cast<std::size_t>(k_vslots) * a_alloc);
+            CUDA_CHECK(cudaMemsetAsync(kv_k.data(), 0x5Au, kv_k.bytes(), ctx.stream.get()));
+            CUDA_CHECK(cudaMemsetAsync(kv_v.data(), 0x3Cu, kv_v.bytes(), ctx.stream.get()));
+            CUDA_CHECK(cudaMemsetAsync(kv_a.data(), 0x7Eu, kv_a.bytes(), ctx.stream.get()));
+
+            attn::GqaPackKvPaged pack{};
+            pack.format = fmt;
+            pack.k = d_k_src.get();
+            pack.v = d_v_src.get();
+            pack.tokens = k_total_tokens;
+            pack.pos0 = 0;
+            pack.block_table = d_bt_direct.get();
+            pack.max_pages = k_n_pages;
+            pack.k_cache = kv_k.data();
+            pack.v_cache = kv_v.data();
+            pack.aux_cache = a_stride > 0 ? kv_a.data() : nullptr;
+            pack.k_page_stride_bytes = static_cast<int64_t>(k_stride);
+            pack.v_page_stride_bytes = static_cast<int64_t>(v_stride);
+            pack.aux_page_stride_bytes = static_cast<int64_t>(a_stride);
+            pack.shape = shape;
+            attn::gqa_pack_kv_paged(pack, ctx.stream.get());
+
+            const auto run_decode_check = [&](const char* tag, int pos0, int m, bool sparse) {
+                const auto q_h =
+                    make_bf16_pattern(static_cast<std::size_t>(m) * k_q_heads * head_dim,
+                                      static_cast<uint32_t>(pos0 + m * 17));
+                DeviceArray<uint16_t> d_q(q_h);
+                DeviceArray<uint16_t> d_out_off(q_h.size());
+                DeviceArray<uint16_t> d_out_on(q_h.size());
+                const std::size_t scr_b = attn::gqa_decode_scratch_bytes(m, shape);
+                cuda::DeviceBuffer scratch(scr_b);
+
+                const int top_blocks = 24;
+                std::vector<int32_t> sel;
+                DeviceArray<int32_t> d_sel(static_cast<std::size_t>(m * top_blocks));
+                if (sparse) {
+                    sel.resize(static_cast<std::size_t>(m * top_blocks));
+                    for (int r = 0; r < m; ++r) {
+                        for (int k = 0; k < top_blocks; ++k) {
+                            sel[static_cast<std::size_t>(r * top_blocks + k)] = (k * 3 + r) % 70;
+                        }
+                    }
+                    d_sel.upload(sel);
+                }
+
+                attn::GqaDecode d_off{};
+                d_off.q = d_q.get();
+                d_off.m = m;
+                d_off.format = fmt;
+                d_off.k_cache = kv_k.data();
+                d_off.v_cache = kv_v.data();
+                d_off.aux_cache = a_stride > 0 ? kv_a.data() : nullptr;
+                d_off.pos0 = pos0;
+                d_off.selected_blocks = sparse ? d_sel.get() : nullptr;
+                d_off.top_blocks = sparse ? top_blocks : 0;
+                d_off.compress_ratio = 4;
+                d_off.budget_tokens = top_blocks * 4;
+                d_off.scratch = scratch.data();
+                d_off.scratch_bytes = scr_b;
+                d_off.out = d_out_off.get();
+                d_off.block_table = d_bt_direct.get();
+                d_off.max_pages = k_n_pages;
+                d_off.shape = shape;
+                attn::gqa_decode(d_off, ctx.stream.get());
+
+                attn::GqaDecode d_on = d_off;
+                d_on.block_table = d_bt_hpid.get();
+                d_on.res_table = d_res_tbl.get();
+                d_on.res_table_pages = k_reserved;
+                d_on.out = d_out_on.get();
+                attn::gqa_decode(d_on, ctx.stream.get());
+                ctx.sync();
+
+                const auto off_h = d_out_off.download();
+                const auto on_h = d_out_on.download();
+                SEPPIA_TEST_EQ(
+                    std::memcmp(off_h.data(), on_h.data(), off_h.size() * sizeof(uint16_t)), 0);
+                std::printf("PASS has_res_table_%s fmt=%s hd=%d m=%d memcmp=0\n", tag,
+                            format_name(fmt), head_dim, m);
+            };
+
+            run_decode_check("gqa_decode_scalar", 63, 1, false);
+            run_decode_check("gqa_decode_tc_dense", 191, 1, false);
+            run_decode_check("gqa_decode_tc_sparse", 299, 4, true);
+
+            {
+                constexpr int k_m = 4;
+                const auto q_h =
+                    make_bf16_pattern(static_cast<std::size_t>(k_m) * k_q_heads * head_dim, 313u);
+                DeviceArray<uint16_t> d_q(q_h);
+                DeviceArray<uint16_t> d_out_off(q_h.size());
+                DeviceArray<uint16_t> d_out_on(q_h.size());
+                const std::size_t scr_b = attn::gqa_decode_paged_scratch_bytes(k_m, shape);
+                cuda::DeviceBuffer scratch(scr_b);
+
+                const int top_blocks = 24;
+                std::vector<int32_t> sel(static_cast<std::size_t>(k_m * top_blocks));
+                for (int r = 0; r < k_m; ++r) {
+                    for (int k = 0; k < top_blocks; ++k) {
+                        sel[static_cast<std::size_t>(r * top_blocks + k)] = (k * 3 + r) % 70;
+                    }
+                }
+                DeviceArray<int32_t> d_sel(sel);
+                DeviceArray<SlotInput> d_slots(std::vector<SlotInput>{
+                    SlotInput{.slot_id = 0, .seq_tokens = 299, .draft_tokens = 3, .offset_rows = 0}});
+
+                attn::GqaDecodePaged p_off{};
+                p_off.q = d_q.get();
+                p_off.format = fmt;
+                p_off.k_cache = kv_k.data();
+                p_off.v_cache = kv_v.data();
+                p_off.aux_cache = a_stride > 0 ? kv_a.data() : nullptr;
+                p_off.k_page_stride_bytes = static_cast<int64_t>(k_stride);
+                p_off.v_page_stride_bytes = static_cast<int64_t>(v_stride);
+                p_off.aux_page_stride_bytes = static_cast<int64_t>(a_stride);
+                p_off.block_tables = d_bt_direct.get();
+                p_off.max_pages_per_slot = k_n_pages;
+                p_off.slots_dev = d_slots.get();
+                p_off.bucket_slots = 1;
+                p_off.max_rows = k_m;
+                p_off.selected_blocks = d_sel.get();
+                p_off.top_blocks = top_blocks;
+                p_off.compress_ratio = 4;
+                p_off.budget_tokens = top_blocks * 4;
+                p_off.scratch = scratch.data();
+                p_off.scratch_bytes = scr_b;
+                p_off.out = d_out_off.get();
+                p_off.shape = shape;
+                attn::gqa_decode_paged(p_off, ctx.stream.get());
+
+                attn::GqaDecodePaged p_on = p_off;
+                p_on.block_tables = d_bt_hpid.get();
+                p_on.res_table = d_res_tbl.get();
+                p_on.res_table_pages = k_reserved;
+                p_on.out = d_out_on.get();
+                attn::gqa_decode_paged(p_on, ctx.stream.get());
+                ctx.sync();
+
+                const auto off_h = d_out_off.download();
+                const auto on_h = d_out_on.download();
+                SEPPIA_TEST_EQ(
+                    std::memcmp(off_h.data(), on_h.data(), off_h.size() * sizeof(uint16_t)), 0);
+                std::printf("PASS has_res_table_gqa_decode_paged fmt=%s hd=%d memcmp=0\n",
+                            format_name(fmt), head_dim);
+            }
+
+            if (head_dim == 256) {
+                const int pf_tokens = 16;
+                const int pf_pos0 = 256;
+                const int top_blocks = 24;
+                const auto q_h =
+                    make_bf16_pattern(static_cast<std::size_t>(pf_tokens) * k_q_heads * head_dim,
+                                      419u);
+                DeviceArray<uint16_t> d_q(q_h);
+                DeviceArray<uint16_t> d_out_off(q_h.size());
+                DeviceArray<uint16_t> d_out_on(q_h.size());
+                std::vector<int32_t> sel(static_cast<std::size_t>(pf_tokens * top_blocks));
+                for (int r = 0; r < pf_tokens; ++r) {
+                    for (int k = 0; k < top_blocks; ++k) {
+                        sel[static_cast<std::size_t>(r * top_blocks + k)] = (k * 2 + r) % 60;
+                    }
+                }
+                DeviceArray<int32_t> d_sel(sel);
+
+                attn::GqaPrefill pf_off{};
+                pf_off.q = d_q.get();
+                pf_off.format = fmt;
+                pf_off.k_cache = kv_k.data();
+                pf_off.v_cache = kv_v.data();
+                pf_off.aux_cache = a_stride > 0 ? kv_a.data() : nullptr;
+                pf_off.tokens = pf_tokens;
+                pf_off.pos0 = pf_pos0;
+                pf_off.kv_len = pf_pos0 + pf_tokens;
+                pf_off.selected_blocks = d_sel.get();
+                pf_off.top_blocks = top_blocks;
+                pf_off.compress_ratio = 4;
+                pf_off.budget_tokens = top_blocks * 4;
+                pf_off.out = d_out_off.get();
+                pf_off.shape = shape;
+                pf_off.block_table = d_bt_direct.get();
+                pf_off.max_pages = k_n_pages;
+                attn::gqa_prefill(pf_off, ctx.stream.get());
+
+                attn::GqaPrefill pf_on = pf_off;
+                pf_on.block_table = d_bt_hpid.get();
+                pf_on.res_table = d_res_tbl.get();
+                pf_on.res_table_pages = k_reserved;
+                pf_on.out = d_out_on.get();
+                attn::gqa_prefill(pf_on, ctx.stream.get());
+                ctx.sync();
+
+                const auto off_h = d_out_off.download();
+                const auto on_h = d_out_on.download();
+                SEPPIA_TEST_EQ(
+                    std::memcmp(off_h.data(), on_h.data(), off_h.size() * sizeof(uint16_t)), 0);
+                std::printf("PASS has_res_table_gqa_prefill_sparse_u8 fmt=%s hd=256 memcmp=0\n",
+                            format_name(fmt));
+
+                DeviceArray<int64_t> d_pos0(std::vector<int64_t>{pf_pos0});
+                pf_off.pos_dev = d_pos0.get();
+                pf_on.pos_dev = d_pos0.get();
+                attn::gqa_prefill(pf_off, ctx.stream.get());
+                attn::gqa_prefill(pf_on, ctx.stream.get());
+                ctx.sync();
+                const auto off_g4 = d_out_off.download();
+                const auto on_g4 = d_out_on.download();
+                SEPPIA_TEST_EQ(
+                    std::memcmp(off_g4.data(), on_g4.data(), off_g4.size() * sizeof(uint16_t)), 0);
+                std::printf("PASS has_res_table_gqa_prefill_sparse_g4 fmt=%s hd=256 memcmp=0\n",
+                            format_name(fmt));
+            }
+        }
+    }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -944,7 +1486,7 @@ int main(int argc, char** argv) {
     if (skip_without_gpu()) return k_skip_code;
     return seppia::test::run("kernels_kv_resident", [fast] {
         GpuContext ctx;
-        VramScope vram;
+        const std::size_t pins0 = cuda::PinnedHost::total_pinned_bytes();
         test_dense_sparse_mixed_and_tail_rollover(ctx);
         test_clock_wraparound_and_epoch_wrap(ctx, fast);
         test_overflow_rollback_and_all_pinned_saturation(ctx);
@@ -952,6 +1494,15 @@ int main(int argc, char** argv) {
         test_d2h_evict_ldcv_refetch_event_fence(ctx, fast);
         test_invalidate_recycle_and_pin_reclaim(ctx);
         test_graph_lazy_slab_growth_zero_recaptures(ctx);
+        test_has_res_table_pack_and_rollover_parity(ctx);
+        test_has_res_table_decode_and_prefill_parity(ctx);
+        ctx.sync();
+        SEPPIA_TEST_EQ(cuda::PinnedHost::total_pinned_bytes(), pins0);
+
+        VramScope vram;
+        test_dense_sparse_mixed_and_tail_rollover(ctx);
+        test_graph_lazy_slab_growth_zero_recaptures(ctx);
+        test_has_res_table_pack_and_rollover_parity(ctx);
         ctx.sync();
         vram.check_clean("kernels_kv_resident");
     });
