@@ -1586,34 +1586,35 @@ void test_linear_mid_m_no_bf16_dequant_dead_zone(Rng& rng, GpuContext& gpu) {
     constexpr int k_k = 1024;
     const auto w_bf = rand_bf16(rng, std::size_t(k_n) * k_k, 0.15);
     DeviceArray<__nv_bfloat16> d_w_bf(w_bf);
-    DeviceArray<uint8_t> d_w_fp8(std::size_t(k_n) * k_k);
-    DeviceArray<float> d_w_sc(k_n);
-    kernels::dense::quantize_fp8_rows(d_w_bf.get(), k_n, k_k, d_w_fp8.get(), d_w_sc.get(),
-                                      gpu.stream.get());
+    DeviceArray<uint8_t> d_w_i8(std::size_t(k_n) * k_k);
+    DeviceArray<float> d_w_i8_sc(k_n);
+    kernels::dense::quantize_int8_rows(d_w_bf.get(), k_n, k_k, d_w_i8.get(), d_w_i8_sc.get(),
+                                       gpu.stream.get());
     gpu.sync();
 
     gpu::Facts sm86_facts = gpu.facts;
     sm86_facts.has_fp8 = false;
     sm86_facts.has_block_scaled_mma = false;
 
-    weights::Dense w_fp8{
-        .data = d_w_fp8.get(),
-        .scales = d_w_sc.get(),
+    weights::Dense w_i8{
+        .data = d_w_i8.get(),
+        .scales = d_w_i8_sc.get(),
         .rows = k_n,
         .cols = k_k,
-        .format = weights::DenseFormat::fp8,
+        .format = weights::DenseFormat::int8,
     };
 
     for (const int m : {16, 32, 48}) {
-        const auto p_native = nn::pick_linear_path(w_fp8, m, gpu.facts, gpu.paths, true, nullptr, false);
-        const auto p_sm86 = nn::pick_linear_path(w_fp8, m, sm86_facts, gpu.paths, true, nullptr, false);
-        SEPPIA_TEST_CHECK(p_native != nn::LinearPath::bf16_dequant);
-        SEPPIA_TEST_CHECK(p_sm86 != nn::LinearPath::bf16_dequant);
+        const auto expected = (m <= 32) ? nn::LinearPath::native_wide : nn::LinearPath::w8a8;
+        SEPPIA_TEST_EQ(nn::pick_linear_path(w_i8, m, gpu.facts, gpu.paths, true, nullptr, false),
+                       expected);
+        SEPPIA_TEST_EQ(nn::pick_linear_path(w_i8, m, sm86_facts, gpu.paths, true, nullptr, false),
+                       expected);
 
         const auto x = rand_bf16(rng, std::size_t(m) * k_k, 0.25);
         const auto h0 = rand_bf16(rng, std::size_t(m) * k_n, 0.25);
         DeviceArray<__nv_bfloat16> d_x(x), d_y(std::size_t(m) * k_n), d_h(h0);
-        nn::Linear lin{w_fp8, nullptr, &sm86_facts, &gpu.paths};
+        nn::Linear lin{w_i8, nullptr, &sm86_facts, &gpu.paths};
         lin.blas_workspace_bytes = std::size_t{4} << 20;
 
         nn::Ctx mc = nn::Ctx::measure();
@@ -1626,10 +1627,10 @@ void test_linear_mid_m_no_bf16_dequant_dead_zone(Rng& rng, GpuContext& gpu) {
         gpu.sync();
 
         const auto ref = cpu_gemm_ref(x, w_bf, m, k_n, k_k);
-        SEPPIA_TEST_CHECK(rel_l2(d_y.download(), ref) < 6e-2);
+        SEPPIA_TEST_CHECK(rel_l2(d_y.download(), ref) < 3e-2);
         std::vector<double> ref_h(ref.size());
         for (std::size_t i = 0; i < ref.size(); ++i) ref_h[i] = to_f64(h0[i]) + ref[i];
-        SEPPIA_TEST_CHECK(rel_l2(d_h.download(), ref_h) < 6e-2);
+        SEPPIA_TEST_CHECK(rel_l2(d_h.download(), ref_h) < 3e-2);
     }
 
     weights::Dense w_exl3_probe{};
@@ -1639,13 +1640,32 @@ void test_linear_mid_m_no_bf16_dequant_dead_zone(Rng& rng, GpuContext& gpu) {
     w_exl3_probe.exl3_bits = 4;
     w_exl3_probe.exl3_codebook = static_cast<uint8_t>(weights::Exl3Codebook::mcg);
     w_exl3_probe.exl3_flags = weights::k_exl3_flag_strips;
-    for (const int m : {16, 32, 48, 64}) {
+    for (const int m : {16, 32, 48}) {
+        SEPPIA_TEST_EQ(
+            nn::pick_linear_path(w_exl3_probe, m, gpu.facts, gpu.paths, true, nullptr, false),
+            nn::LinearPath::gemv);
+        SEPPIA_TEST_EQ(
+            nn::pick_linear_path(w_exl3_probe, m, sm86_facts, gpu.paths, true, nullptr, false),
+            nn::LinearPath::gemv);
+    }
+    SEPPIA_TEST_CHECK(
+        nn::pick_linear_path(w_exl3_probe, 64, gpu.facts, gpu.paths, true, nullptr, false) !=
+        nn::LinearPath::bf16_dequant);
+    SEPPIA_TEST_CHECK(
+        nn::pick_linear_path(w_exl3_probe, 64, sm86_facts, gpu.paths, true, nullptr, false) !=
+        nn::LinearPath::bf16_dequant);
+
+    weights::Dense w_q4k_probe{};
+    w_q4k_probe.rows = 1024;
+    w_q4k_probe.cols = 1024;
+    w_q4k_probe.format = weights::DenseFormat::q4_k;
+    for (const int m : {16, 32, 48}) {
         SEPPIA_TEST_CHECK(
-            nn::pick_linear_path(w_exl3_probe, m, gpu.facts, gpu.paths, true, nullptr, false) !=
-            nn::LinearPath::bf16_dequant);
+            nn::pick_linear_path(w_q4k_probe, m, gpu.facts, gpu.paths, true, nullptr, false) !=
+            nn::LinearPath::gemv);
         SEPPIA_TEST_CHECK(
-            nn::pick_linear_path(w_exl3_probe, m, sm86_facts, gpu.paths, true, nullptr, false) !=
-            nn::LinearPath::bf16_dequant);
+            nn::pick_linear_path(w_q4k_probe, m, sm86_facts, gpu.paths, true, nullptr, false) !=
+            nn::LinearPath::gemv);
     }
 }
 

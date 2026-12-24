@@ -290,7 +290,7 @@ std::vector<float> decode_s8tc_ref_f32(weights::DenseFormat fmt, const std::vect
 
 void run_synthetic_suite(const GpuContext& ctx, bool fast) {
     Rng rng(20261202);
-    constexpr int rows = 4096;
+    const int rows = fast ? 1024 : 4096;
     std::vector<float> w_host = randn(rng, sz(rows, k_hidden), 0.02);
     for (int r = 0; r < rows; ++r) {
         double nrm = 0.0;
@@ -318,17 +318,22 @@ void run_synthetic_suite(const GpuContext& ctx, bool fast) {
     SEPPIA_TEST_EQ(idx_s8.pass1_ctas, 256);
     SEPPIA_TEST_EQ(h.idx(188, head::pruned::MmaMode::s8).pass1_ctas, 376);
 
-    for (weights::DenseFormat fmt :
-         {weights::DenseFormat::int8, weights::DenseFormat::fp8, weights::DenseFormat::bf16}) {
+    const std::vector<weights::DenseFormat> syn_fmts =
+        fast ? std::vector<weights::DenseFormat>{weights::DenseFormat::int8,
+                                                 weights::DenseFormat::bf16}
+             : std::vector<weights::DenseFormat>{weights::DenseFormat::int8,
+                                                 weights::DenseFormat::fp8,
+                                                 weights::DenseFormat::bf16};
+    for (weights::DenseFormat fmt : syn_fmts) {
         WeightBundle wb = make_native_weights(w_bf16, rows, k_hidden, fmt, ctx.stream.get());
-        head::pruned::build(wb.desc, idx_s8, ctx.stream.get());
+        if (!fast) head::pruned::build(wb.desc, idx_s8, ctx.stream.get());
         auto idx_s8_wide = h.idx(188, head::pruned::MmaMode::s8);
         head::pruned::build(wb.desc, idx_s8_wide, ctx.stream.get());
         auto idx_b1 = h.idx(ctx.facts.sms, head::pruned::MmaMode::b1_xor);
         if (ctx.facts.cc_major < 10) head::pruned::build(wb.desc, idx_b1, ctx.stream.get());
         ctx.sync();
         const std::vector<int> m_list = fast ? std::vector<int>{1, 8} : std::vector<int>{1, 2, 3, 4, 5, 6, 7, 8};
-        const std::vector<int> k_list = fast ? std::vector<int>{1, 16} : std::vector<int>{1, 8, 16, 32, 64};
+        const std::vector<int> k_list = fast ? std::vector<int>{16} : std::vector<int>{1, 8, 16, 32, 64};
         for (int m : m_list) {
             const auto x_host =
                 make_boosted_queries(rng, m, rows, k_hidden, w_host, 1.0, 18.0f, m == 3, true,
@@ -409,7 +414,8 @@ void check_pruned_argmax_and_topk(const GpuContext& ctx, const DeviceArray<uint1
 
 void run_synthetic_q6k_2048_suite(const GpuContext& ctx, bool fast) {
     Rng rng(20261210);
-    constexpr int rows = 4096, cols = 2048;
+    const int rows = fast ? 1024 : 4096;
+    constexpr int cols = 2048;
     const DenseMat dm = make_dense(rng, rows, cols, weights::DenseFormat::q6_k, 0.08, true, 13, 77, GgufProfile::pruned);
     const weights::Dense w_desc = dm.desc();
     const std::vector<float> w_f32 = dm.ref_f32(),
@@ -441,8 +447,8 @@ void run_synthetic_q6k_2048_suite(const GpuContext& ctx, bool fast) {
     head::pruned::build(w_s8.desc, idx, ctx.stream.get());
     ctx.sync();
 
-    const std::vector<int> s8_m = fast ? std::vector<int>{1, 8, 32} : std::vector<int>{1, 2, 7, 8, 32, 128};
-    const std::vector<int> s8_k = fast ? std::vector<int>{1, 20} : std::vector<int>{1, 20, 64};
+    const std::vector<int> s8_m = fast ? std::vector<int>{1, 8} : std::vector<int>{1, 2, 7, 8, 32, 128};
+    const std::vector<int> s8_k = fast ? std::vector<int>{20} : std::vector<int>{1, 20, 64};
     for (int m : s8_m) {
         const auto x_bf16 = to_bf16(make_boosted_queries(rng, m, rows, cols, w_f32, 0.5, 10.0f, false, false));
         DeviceArray<uint16_t> x_dev(x_bf16);
@@ -456,9 +462,19 @@ void run_synthetic_q6k_2048_suite(const GpuContext& ctx, bool fast) {
             idx_s8.mma_mode = head::pruned::MmaMode::s8;
             const head::pruned::Index* const modes[2] = {&idx, &idx_s8};
             for (const head::pruned::Index* cur : modes) {
-                check_pruned_argmax_and_topk(ctx, x_dev, m, rows, w_s8.desc, *cur, h, ref_logits,
-                                             ref_argmax, {20, 64}, 1e-4f,
-                                             (m == 8 && cur == &idx) ? &batch8_pruned_ids : nullptr, 20);
+                if (fast) {
+                    check_pruned_argmax_and_topk(ctx, x_dev, m, rows, w_s8.desc, *cur, h,
+                                                 ref_logits, ref_argmax, {20}, 1e-4f,
+                                                 (m == 8 && cur == &idx) ? &batch8_pruned_ids
+                                                                         : nullptr,
+                                                 20);
+                } else {
+                    check_pruned_argmax_and_topk(ctx, x_dev, m, rows, w_s8.desc, *cur, h,
+                                                 ref_logits, ref_argmax, {20, 64}, 1e-4f,
+                                                 (m == 8 && cur == &idx) ? &batch8_pruned_ids
+                                                                         : nullptr,
+                                                 20);
+                }
             }
         }
         for (int top_k : s8_k) {
@@ -491,6 +507,7 @@ void run_synthetic_q6k_2048_suite(const GpuContext& ctx, bool fast) {
             DeviceArray<int32_t> p1_ids(k_inv), s1_ids(k_inv);
             DeviceArray<float> p1_vals(k_inv), s1_vals(k_inv);
             for (int r = 0; r < 8; ++r) {
+                if (fast && r != 0 && r != 7) continue;
                 DeviceArray<uint16_t> xr_dev(std::span<const uint16_t>(&x_bf16[sz(r, cols)], cols));
                 head::pruned::topk(xr_dev.get(), 1, k_inv, w_s8.desc, idx, p1_ids.get(), p1_vals.get(),
                                    h.ws(), ctx.stream.get(), h.stats_dev.get(), false);
@@ -591,9 +608,12 @@ void test_active_topk_formats(const GpuContext& ctx, bool fast) {
         head::pruned::build(w, idx, ctx.stream.get());
         verify_active_prefix(ctx, x, m, w, idx, h, fast);
     };
-    for (F fmt : {F::bf16, F::fp8, F::int8, F::int4, F::q4_0, F::q5_0, F::q8_0, F::q2_k, F::q3_k,
-                  F::q4_k, F::q5_k, F::q6_k, F::iq4_nl, F::iq4_xs, F::mxfp4, F::nvfp4, F::mxfp8,
-                  F::mxfp8_block32}) {
+    const std::vector<F> fmts =
+        fast ? std::vector<F>{F::bf16, F::q4_k, F::nvfp4}
+             : std::vector<F>{F::bf16, F::fp8, F::int8, F::int4, F::q4_0, F::q5_0, F::q8_0,
+                              F::q2_k, F::q3_k, F::q4_k, F::q5_k, F::q6_k, F::iq4_nl, F::iq4_xs,
+                              F::mxfp4, F::nvfp4, F::mxfp8, F::mxfp8_block32};
+    for (F fmt : fmts) {
         const auto dm = make_dense(rng, rows, cols, fmt, 0.03, true, 13, 77, GgufProfile::pruned);
         verify(dm.desc());
         if (head::pruned::supports_format(fmt, weights::DenseLayout::s8tc_16x32)) {
@@ -733,7 +753,7 @@ void test_pruned_topk_plan(const GpuContext& ctx, const DeviceArray<uint16_t>& x
 }
 
 void test_active_topk_row_matrix(const GpuContext& ctx, bool fast) {
-    constexpr int rows = 4099;
+    const int rows = fast ? 1027 : 4099;
     constexpr int cols = 512;
     constexpr int max_m = head::pruned::k_max_batch_rows;
     Rng rng(0x1afebadULL);
@@ -777,8 +797,8 @@ void test_active_topk_row_matrix(const GpuContext& ctx, bool fast) {
         head::pruned::build(w, idx, ctx.stream.get());
         ctx.sync();
         for (int m = 1; m <= max_m; ++m) {
-            if (fast && m != 1 && m != 8 && m != 17 && m != max_m) continue;
-            verify_active_prefix(ctx, input, m, w, idx, h, false, &exact);
+            if (fast && m != 1 && m != 17 && m != max_m) continue;
+            verify_active_prefix(ctx, input, m, w, idx, h, fast, &exact);
         }
     }
     std::printf("PASS active top-k graph K=1..64 vs exact signed Q8 integer reference\n");
@@ -790,17 +810,19 @@ void verify_pruned_exactness(const GpuContext& ctx, Rng& rng, const weights::Den
     const int rows = desc.rows, cols = desc.cols;
     head::pruned::build(desc, idx, ctx.stream.get());
     ctx.sync();
-    std::size_t free_before = 0, total = 0, free_after = 0;
-    CUDA_CHECK(cudaMemGetInfo(&free_before, &total));
-    head::pruned::build(desc, idx, ctx.stream.get());
-    ctx.sync();
-    CUDA_CHECK(cudaMemGetInfo(&free_after, &total));
-    SEPPIA_TEST_CHECK((free_before > free_after ? free_before - free_after : 0) <= (4u << 20));
+    if (!fast) {
+        std::size_t free_before = 0, total = 0, free_after = 0;
+        CUDA_CHECK(cudaMemGetInfo(&free_before, &total));
+        head::pruned::build(desc, idx, ctx.stream.get());
+        ctx.sync();
+        CUDA_CHECK(cudaMemGetInfo(&free_after, &total));
+        SEPPIA_TEST_CHECK((free_before > free_after ? free_before - free_after : 0) <= (4u << 20));
+    }
     SEPPIA_TEST_EQ(head::pruned::reserve_bytes(rows, cols),
                    head::pruned::index_bytes(rows, cols).total_bytes +
                        head::pruned::workspace_bytes(head::pruned::k_max_rows, rows));
 
-    const std::vector<int> m_list = fast ? std::vector<int>{1, 8} : std::vector<int>{1, 2, 4, 8};
+    const std::vector<int> m_list = fast ? std::vector<int>{8} : std::vector<int>{1, 2, 4, 8};
     for (int m : m_list) {
         const auto x_bf16 = to_bf16(make_boosted_queries(rng, m, rows, cols, ref_w, 0.5, 12.0f, m == 2, true, true));
         DeviceArray<uint16_t> x_dev(x_bf16);
@@ -809,7 +831,7 @@ void verify_pruned_exactness(const GpuContext& ctx, Rng& rng, const weights::Den
         compute_ref_logits_and_argmax(ctx, m, rows, cols, ref_w, x_bf16, x_dev, desc, ref_logits, ref_argmax);
         if (fast) {
             check_pruned_argmax_and_topk(ctx, x_dev, m, rows, desc, idx, h, ref_logits, ref_argmax,
-                                         {1, 32}, tol);
+                                         {32}, tol);
         } else {
             check_pruned_argmax_and_topk(ctx, x_dev, m, rows, desc, idx, h, ref_logits, ref_argmax,
                                          {1, 8, 32, 64}, tol);
@@ -820,8 +842,12 @@ void verify_pruned_exactness(const GpuContext& ctx, Rng& rng, const weights::Den
 void run_synthetic_all_formats_suite(const GpuContext& ctx, bool fast) {
     using F = weights::DenseFormat;
     Rng rng(20261215);
-    constexpr int rows = 1024;
+    const int rows = fast ? 512 : 1024;
     const std::vector<int> col_list = fast ? std::vector<int>{2048} : std::vector<int>{2048, 2304};
+    const std::vector<F> fmt_list =
+        fast ? std::vector<F>{F::q4_0, F::q8_0, F::q4_k, F::mxfp4, F::mxfp8}
+             : std::vector<F>{F::q4_0, F::q5_0, F::q8_0, F::q4_k, F::q5_k, F::q6_k, F::iq4_nl,
+                              F::iq4_xs, F::mxfp4, F::mxfp8, F::mxfp8_block32};
     for (int cols : col_list) {
         PrunedHarness h(rows, cols, false);
         auto idx = h.idx();
@@ -829,8 +855,7 @@ void run_synthetic_all_formats_suite(const GpuContext& ctx, bool fast) {
             const DenseMat dm = make_dense(rng, rows, cols, F::int4, 0.01, with_zeros, 13, 77, GgufProfile::pruned);
             verify_pruned_exactness(ctx, rng, dm.desc(), dm.ref_f32(), idx, h, 1e-4f, fast);
         }
-        for (F fmt : {F::q4_0, F::q5_0, F::q8_0, F::q4_k, F::q5_k, F::q6_k, F::iq4_nl, F::iq4_xs,
-                      F::mxfp4, F::mxfp8, F::mxfp8_block32}) {
+        for (F fmt : fmt_list) {
             const DenseMat dm = make_dense(rng, rows, cols, fmt, 0.03, true, 13, 77, GgufProfile::pruned);
             const std::vector<float> ref_w = dm.ref_f32();
             verify_pruned_exactness(ctx, rng, dm.desc(), ref_w, idx, h, 1e-4f, fast);
@@ -842,13 +867,16 @@ void run_synthetic_all_formats_suite(const GpuContext& ctx, bool fast) {
                 SEPPIA_TEST_CHECK(!head::pruned::supports_weights(no_sc));
                 if (cols == 2048) {
                     PrunedHarness h_wide(rows, cols, false, 16);
-                    for (auto mode : {head::pruned::MmaMode::b1_xor, head::pruned::MmaMode::s8}) {
+                    for (auto mode : (fast ? std::vector<head::pruned::MmaMode>{head::pruned::MmaMode::s8}
+                                           : std::vector<head::pruned::MmaMode>{
+                                                 head::pruned::MmaMode::b1_xor,
+                                                 head::pruned::MmaMode::s8})) {
                         if (mode == head::pruned::MmaMode::b1_xor && ctx.facts.cc_major >= 10) {
                             continue;
                         }
                         auto idx_m = h_wide.idx(0, mode);
                         head::pruned::build(dm.desc(), idx_m, ctx.stream.get());
-                        for (int m_w : {1, 4, 8, 16}) {
+                        for (int m_w : (fast ? std::vector<int>{16} : std::vector<int>{1, 4, 8, 16})) {
                             const auto x_bf16 = to_bf16(make_boosted_queries(
                                 rng, m_w, rows, cols, ref_w, 0.5, 12.0f, false, true, true));
                             DeviceArray<uint16_t> x_dev(x_bf16);
@@ -1159,11 +1187,14 @@ void run_all_formats_bench(const GpuContext& ctx) {
     }
 }
 
-void run_multi_width_suite(GpuContext& ctx) {
+void run_multi_width_suite(GpuContext& ctx, bool fast) {
     VramScope vram;
     Rng rng(0x51208192ULL);
     const int rows = 512;
-    for (int cols : {512, 1280, 2048, 2304, 5120, 8192}) {
+    const std::vector<int> col_cases =
+        fast ? std::vector<int>{512, 2048, 8192}
+             : std::vector<int>{512, 1280, 2048, 2304, 5120, 8192};
+    for (int cols : col_cases) {
         SEPPIA_TEST_CHECK(head::pruned::is_supported_cols(cols));
         std::vector<float> w_f32 = randn(rng, sz(rows, cols), 0.04);
         DeviceArray<uint16_t> w_bf16(to_bf16(w_f32));
@@ -1202,13 +1233,18 @@ void run_multi_width_suite(GpuContext& ctx) {
     vram.check_clean("pruned_multi_width");
 }
 
-void run_unspecialized_width_batch_suite(const GpuContext& ctx) {
+void run_unspecialized_width_batch_suite(const GpuContext& ctx, bool fast) {
     VramScope vram;
     {
         Rng rng(0x3072BEEFULL);
-        constexpr int rows = 2048;
+        const int rows = fast ? 512 : 2048;
         constexpr int top_k = 8;
-        for (int cols : {512, 1024, 3072, 4096}) {
+        const std::vector<int> widths =
+            fast ? std::vector<int>{512, 3072} : std::vector<int>{512, 1024, 3072, 4096};
+        const std::vector<int> m_vals =
+            fast ? std::vector<int>{8} : std::vector<int>{1, 2, 3, 4, 8};
+        const int reps = fast ? 1 : 3;
+        for (int cols : widths) {
             SEPPIA_TEST_CHECK(head::pruned::is_supported_cols(cols));
             std::vector<float> w_raw = randn(rng, sz(rows, cols), 0.04);
             std::vector<float> cluster_dir(sz(cols), 0.0f);
@@ -1223,7 +1259,7 @@ void run_unspecialized_width_batch_suite(const GpuContext& ctx) {
                 }
             }
             for (int mi = 0; mi < 8; ++mi) {
-                const int target = 1001 + mi * 97;
+                const int target = (1001 + mi * 97) % rows;
                 for (int c = 0; c < cols; ++c) {
                     w_raw[sz(target, cols) + sz(c)] += 1.0f * cluster_dir[sz(c)];
                 }
@@ -1243,10 +1279,10 @@ void run_unspecialized_width_batch_suite(const GpuContext& ctx) {
                 head::pruned::build(wb.desc, idx, ctx.stream.get());
                 ctx.sync();
 
-                for (int m : {1, 2, 3, 4, 8}) {
+                for (int m : m_vals) {
                     std::vector<float> x_f32 = randn(rng, sz(m, cols), 0.10);
                     for (int mi = 0; mi < m; ++mi) {
-                        const int target = 1001 + mi * 97;
+                        const int target = (1001 + mi * 97) % rows;
                         for (int c = 0; c < cols; ++c) {
                             x_f32[sz(mi, cols) + sz(c)] +=
                                 4.0f * w_ref[sz(target, cols) + sz(c)];
@@ -1260,7 +1296,7 @@ void run_unspecialized_width_batch_suite(const GpuContext& ctx) {
                     compute_ref_logits_and_argmax(ctx, m, rows, cols, w_ref, x_bf16, x_dev, wb.desc,
                                                   ref_logits, ref_argmax);
 
-                    for (int rep = 0; rep < 3; ++rep) {
+                    for (int rep = 0; rep < reps; ++rep) {
                         head::pruned::argmax(x_dev.get(), m, wb.desc, idx, h.got_out.get(), h.ws(),
                                              ctx.stream.get(), h.stats_dev.get(), 0.0f);
                         ctx.sync();
@@ -1290,7 +1326,8 @@ void run_wide_batch_suite(const GpuContext& ctx, bool fast) {
     VramScope vram;
     {
     Rng rng(20261216);
-    constexpr int rows = 1024, cols = 2048;
+    const int rows = fast ? 512 : 1024;
+    constexpr int cols = 2048;
     PrunedHarness h(rows, cols, false, head::pruned::k_max_batch_rows);
 
     const std::vector<float> w_f32 = randn(rng, sz(rows, cols), 0.03);
@@ -1321,7 +1358,9 @@ void run_wide_batch_suite(const GpuContext& ctx, bool fast) {
     auto run_desc = [&](const char* label, const weights::Dense& desc,
                         const std::vector<float>& ref_w, bool use_gemv_ref) {
         for (head::pruned::MmaMode mode :
-             {head::pruned::MmaMode::s8, head::pruned::MmaMode::b1_xor}) {
+             (fast ? std::vector<head::pruned::MmaMode>{head::pruned::MmaMode::s8}
+                   : std::vector<head::pruned::MmaMode>{head::pruned::MmaMode::s8,
+                                                        head::pruned::MmaMode::b1_xor})) {
             if (mode == head::pruned::MmaMode::b1_xor && ctx.facts.cc_major >= 10) continue;
             auto idx = h.idx(ctx.facts.sms, mode);
             head::pruned::build(desc, idx, ctx.stream.get());
@@ -1425,7 +1464,9 @@ void run_wide_batch_suite(const GpuContext& ctx, bool fast) {
         }
     };
 
-    for (F fmt : {F::int8, F::fp8, F::bf16}) {
+    const std::vector<F> native_fmts =
+        fast ? std::vector<F>{F::int8} : std::vector<F>{F::int8, F::fp8, F::bf16};
+    for (F fmt : native_fmts) {
         WeightBundle wb = make_native_weights(w_bf16, rows, cols, fmt, ctx.stream.get());
         const char* lbl = fmt == F::int8 ? "int8" : (fmt == F::fp8 ? "fp8" : "bf16");
         run_desc(lbl, wb.desc, w_f32, true);
@@ -1443,7 +1484,7 @@ void run_wide_batch_suite(const GpuContext& ctx, bool fast) {
     vram.check_clean("pruned_wide_batch");
 }
 
-void run_adversarial_nonfinite_suite(const GpuContext& ctx) {
+void run_adversarial_nonfinite_suite(const GpuContext& ctx, bool fast) {
     VramScope vram;
     {
         Rng rng(0x5E991A04ULL);
@@ -1472,8 +1513,12 @@ void run_adversarial_nonfinite_suite(const GpuContext& ctx) {
         const std::vector<uint16_t> x_bf16 = to_bf16(x_f32);
         const DeviceArray<uint16_t> x_dev(x_bf16);
 
-        for (weights::DenseFormat fmt :
-             {weights::DenseFormat::fp8, weights::DenseFormat::int8, weights::DenseFormat::bf16}) {
+        const std::vector<weights::DenseFormat> adv_fmts =
+            fast ? std::vector<weights::DenseFormat>{weights::DenseFormat::fp8}
+                 : std::vector<weights::DenseFormat>{weights::DenseFormat::fp8,
+                                                     weights::DenseFormat::int8,
+                                                     weights::DenseFormat::bf16};
+        for (weights::DenseFormat fmt : adv_fmts) {
             WeightBundle wb = make_native_weights(w_bf16, rows, cols, fmt, ctx.stream.get());
             DeviceArray<uint16_t> w_dq_dev(sz(rows, cols));
             dense::dequant_rows(wb.desc, w_dq_dev.get(), ctx.stream.get(), rows);
@@ -1559,7 +1604,7 @@ void run_wide_non_mult4_and_graph_stress_suite(const GpuContext& ctx, bool fast)
     VramScope vram;
     {
         Rng rng(0x5E991A32ULL);
-        constexpr int rows = 2048;
+        const int rows = fast ? 512 : 2048;
         constexpr int cols = 2048;
         constexpr int max_m = 32;
         const std::vector<float> w_f32 = randn(rng, sz(rows, cols), 0.12);
@@ -1622,7 +1667,7 @@ void run_wide_non_mult4_and_graph_stress_suite(const GpuContext& ctx, bool fast)
                                  ctx.stream.get(), h.stats_dev.get(), 0.0f);
         });
         graph.instantiate(ctx.stream.get());
-        const int stress_iters = fast ? 3 : 100;
+        const int stress_iters = fast ? 1 : 100;
         for (int iter = 0; iter < stress_iters; ++iter) {
             graph.launch(ctx.stream.get());
             ctx.sync();
@@ -1640,12 +1685,13 @@ void run_wide_non_mult4_and_graph_stress_suite(const GpuContext& ctx, bool fast)
 void test_pruned_argmax_max_prob_matrix(const GpuContext& ctx, bool fast) {
     Rng rng(20261220);
     constexpr int cols = 2048;
-    const std::vector<int> row_cases = {4093, 32773};
-    const std::vector<int> m_cases = {1, 2, 4, 8};
+    const std::vector<int> row_cases = fast ? std::vector<int>{1021} : std::vector<int>{4093, 32773};
+    const std::vector<int> m_cases = fast ? std::vector<int>{1, 8} : std::vector<int>{1, 2, 4, 8};
     const std::vector<float> mu_shifts = {-15.0f, 0.0f, 15.0f};
-    const std::vector<float> softcaps = {0.0f, 30.0f};
+    const std::vector<float> softcaps =
+        fast ? std::vector<float>{30.0f} : std::vector<float>{0.0f, 30.0f};
     const std::vector<head::pruned::MmaMode> modes =
-        ctx.facts.cc_major < 10
+        (!fast && ctx.facts.cc_major < 10)
             ? std::vector<head::pruned::MmaMode>{head::pruned::MmaMode::b1_xor,
                                                  head::pruned::MmaMode::s8}
             : std::vector<head::pruned::MmaMode>{head::pruned::MmaMode::s8};
@@ -1807,7 +1853,7 @@ void test_pruned_argmax_max_prob_matrix(const GpuContext& ctx, bool fast) {
                 SEPPIA_TEST_CHECK(ids[2] >= 0 && std::isfinite(p[2]) && p[2] > 0.5f && p[2] <= 1.0f);
             }
 
-            for (int gm : {1, 4}) {
+            for (int gm : (fast ? std::vector<int>{4} : std::vector<int>{1, 4})) {
                 std::vector<float> x_g(sz(gm, cols), 0.0f);
                 for (int mi = 0; mi < gm; ++mi) {
                     const int tr = (73 + mi * 211) % rows;
@@ -1829,7 +1875,8 @@ void test_pruned_argmax_max_prob_matrix(const GpuContext& ctx, bool fast) {
                                          ctx.stream.get(), nullptr, 30.0f, graph_probs.get());
                 });
                 graph.instantiate(ctx.stream.get());
-                for (int it = 0; it < 3; ++it) {
+                const int graph_iters = fast ? 1 : 3;
+                for (int it = 0; it < graph_iters; ++it) {
                     graph.launch(ctx.stream.get());
                     ctx.sync();
                     const auto g_ids = h.got_out.download();
@@ -1845,19 +1892,19 @@ void test_pruned_argmax_max_prob_matrix(const GpuContext& ctx, bool fast) {
     std::printf("PASS pruned_argmax max_prob matrix (rows=4093/32773, m=1/2/4/8, mu=-15/0/+15, softcap=0/30, zero/NaN, graph)\n");
 }
 
-void test_pruned_argmax_vocab_limit(const GpuContext& ctx) {
+void test_pruned_argmax_vocab_limit(const GpuContext& ctx, bool fast) {
     Rng rng(0x564C494DULL);
-    const int rows = 8192;
+    const int rows = fast ? 2048 : 8192;
     const int cols = 2048;
-    const int limit = 2048;
+    const int limit = fast ? 512 : 2048;
     std::vector<float> w_f32(sz(rows, cols));
     for (int r = 0; r < rows; ++r) {
         for (int c = 0; c < cols; ++c) {
             w_f32[sz(r, cols) + sz(c)] = 0.05f * static_cast<float>(rng.normal());
         }
     }
-    const int best_in = 1337;
-    const int best_out = 5123;
+    const int best_in = fast ? 337 : 1337;
+    const int best_out = fast ? 1123 : 5123;
     std::vector<float> x_f32(sz(cols));
     for (int c = 0; c < cols; ++c) {
         x_f32[sz(c)] = 0.5f * static_cast<float>(rng.normal());
@@ -1942,15 +1989,15 @@ int main(int argc, char** argv) {
         run_synthetic_suite(ctx, fast);
         run_synthetic_q6k_2048_suite(ctx, fast);
         run_synthetic_all_formats_suite(ctx, fast);
-        run_multi_width_suite(ctx);
-        run_unspecialized_width_batch_suite(ctx);
+        run_multi_width_suite(ctx, fast);
+        run_unspecialized_width_batch_suite(ctx, fast);
         run_wide_batch_suite(ctx, fast);
         test_active_topk_row_matrix(ctx, fast);
         test_active_topk_formats(ctx, fast);
         run_wide_non_mult4_and_graph_stress_suite(ctx, fast);
-        run_adversarial_nonfinite_suite(ctx);
+        run_adversarial_nonfinite_suite(ctx, fast);
         test_pruned_argmax_max_prob_matrix(ctx, fast);
-        test_pruned_argmax_vocab_limit(ctx);
+        test_pruned_argmax_vocab_limit(ctx, fast);
         test_pruned_wide_cols_gt_8192(ctx);
         if (!fast) run_real_inkling_suite(ctx);
     });

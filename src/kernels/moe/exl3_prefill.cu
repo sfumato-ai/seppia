@@ -85,7 +85,8 @@ exl3_moe_prefill_gu_v2_kernel(const uint32_t* __restrict__ w13,
         uint32_t sW[3][k_ring_u32];
     };
     struct PipePerExpert {
-        __half sA[k_red_halves][k_bm][128];
+        // +8 half pad (272B stride) eliminates 8-way ldmatrix_x4 SMEM bank conflicts.
+        __half sA[k_red_halves][k_bm][136];
         uint32_t sW[3][k_ring_u32];
     };
     using Pipe = std::conditional_t<SharedSuh, PipeShared, PipePerExpert>;

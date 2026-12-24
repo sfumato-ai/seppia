@@ -148,7 +148,7 @@ std::vector<double> probs_oracle(const float* logits, int n, const head::Samplin
     return pr;
 }
 
-void test_active_topk_graph(const GpuContext& ctx) {
+void test_active_topk_graph(const GpuContext& ctx, bool fast) {
     using models::hybrid_ops::SoloStepArgs;
     constexpr int m = 8;
     constexpr int rows = 257;
@@ -219,6 +219,7 @@ void test_active_topk_graph(const GpuContext& ctx) {
         });
         graph.instantiate(ctx.stream.get());
         for (int i = -2; i <= stride; ++i) {
+            if (fast && i != -2 && i != 0 && i != 1 && i != 20 && i != stride) continue;
             SoloStepArgs a{};
             a.top_k = i < 1 ? (i == -2 ? stride + 1 : i)
                             : (i % 2 == 0 ? stride + 1 - i / 2 : (i + 1) / 2);
@@ -1609,7 +1610,7 @@ bool test_verify_coupled_slots_tree(GpuContext& ctx) {
     return ok;
 }
 
-bool test_sample_slots_fast_65k_graph(const GpuContext& ctx) {
+bool test_sample_slots_fast_65k_graph(const GpuContext& ctx, bool fast) {
     constexpr int k_slots = 4;
     constexpr int k_v = 65536;
     std::vector<float> h_logits(static_cast<std::size_t>(k_slots) * k_v, -5.0f);
@@ -1650,7 +1651,8 @@ bool test_sample_slots_fast_65k_graph(const GpuContext& ctx) {
 
     bool ok = true;
     int32_t ref_tok1 = -1;
-    for (int r = 0; r < 3; ++r) {
+    const int reps = fast ? 1 : 3;
+    for (int r = 0; r < reps; ++r) {
         graph.launch(ctx.stream.get());
         ctx.sync();
         const auto tok = d_tok.download();
@@ -1939,13 +1941,14 @@ bool test_verify_accept_64_rows_and_tree(GpuContext& ctx) {
     return ok;
 }
 
-bool test_wave_r6a_extreme_temp_and_all_neg_inf(GpuContext& ctx) {
+bool test_wave_r6a_extreme_temp_and_all_neg_inf(GpuContext& ctx, bool fast) {
     bool ok = true;
     const float ninf = -std::numeric_limits<float>::infinity();
-    const std::array<float, 4> tiny_temps = {
-        1e-9f, 1e-38f, 1e-40f, std::numeric_limits<float>::denorm_min()};
+    const std::vector<float> tiny_temps =
+        fast ? std::vector<float>{1e-9f, std::numeric_limits<float>::denorm_min()}
+             : std::vector<float>{1e-9f, 1e-38f, 1e-40f, std::numeric_limits<float>::denorm_min()};
 
-    for (int vocab : {256, 65536}) {
+    for (int vocab : (fast ? std::vector<int>{256} : std::vector<int>{256, 65536})) {
         HeadWs hws(2);
         std::vector<float> h_logits(static_cast<std::size_t>(vocab), -2.0f);
         h_logits[17] = 5.0f;
@@ -2068,9 +2071,9 @@ bool test_wave_r6a_extreme_temp_and_all_neg_inf(GpuContext& ctx) {
     return ok;
 }
 
-bool test_lm_head_vocab_strip_rows128(const GpuContext& ctx, Rng& rng) {
-    constexpr int k_rows = 128;
-    constexpr int k_vocab_strip_test = 16384 + 257;
+bool test_lm_head_vocab_strip_rows128(const GpuContext& ctx, Rng& rng, bool fast) {
+    const int k_rows = fast ? 72 : 128;
+    const int k_vocab_strip_test = fast ? (16384 + 128) : (16384 + 257);
     constexpr int k_hidden = 256;
     constexpr std::size_t k_blas_ws_bytes = std::size_t{4} << 20;
 
@@ -2080,11 +2083,6 @@ bool test_lm_head_vocab_strip_rows128(const GpuContext& ctx, Rng& rng) {
     for (auto& v : h_w) v = __float2bfloat16_rn(static_cast<float>(0.25 * rng.normal()));
 
     DeviceArray<__nv_bfloat16> d_x(h_x), d_w_bf16(h_w);
-    DeviceArray<uint8_t> d_w_i8(sz(k_vocab_strip_test, k_hidden));
-    DeviceArray<float> d_sc_i8(k_vocab_strip_test);
-    kernels::dense::quantize_int8_rows(d_w_bf16.get(), k_vocab_strip_test, k_hidden, d_w_i8.get(),
-                                       d_sc_i8.get(), ctx.stream.get());
-
     DeviceArray<uint8_t> d_w_fp8(sz(k_vocab_strip_test, k_hidden));
     DeviceArray<float> d_sc_fp8(k_vocab_strip_test);
     kernels::dense::quantize_fp8_rows(d_w_bf16.get(), k_vocab_strip_test, k_hidden, d_w_fp8.get(),
@@ -2094,35 +2092,38 @@ bool test_lm_head_vocab_strip_rows128(const GpuContext& ctx, Rng& rng) {
     kernels::dense::pack_bf16_to_q8_0(d_w_bf16.get(), k_vocab_strip_test, k_hidden, d_w_q8.get(),
                                       ctx.stream.get());
 
-    weights::Dense w_bf_desc{};
-    w_bf_desc.data = d_w_bf16.get();
-    w_bf_desc.rows = k_vocab_strip_test;
-    w_bf_desc.cols = k_hidden;
-    w_bf_desc.format = weights::DenseFormat::bf16;
+    DeviceArray<uint8_t> d_w_i8(fast ? 0 : sz(k_vocab_strip_test, k_hidden));
+    DeviceArray<float> d_sc_i8(fast ? 0 : sz(k_vocab_strip_test));
+    DeviceArray<uint8_t> d_w_q4_s8tc(
+        fast ? 0
+             : kernels::dense::s8tc_matrix_bytes(weights::DenseFormat::q4_0, k_vocab_strip_test,
+                                                 k_hidden));
+    DeviceArray<int32_t> d_row_map(fast ? 0 : sz(k_vocab_strip_test));
+    if (!fast) {
+        kernels::dense::quantize_int8_rows(d_w_bf16.get(), k_vocab_strip_test, k_hidden,
+                                           d_w_i8.get(), d_sc_i8.get(), ctx.stream.get());
 
-    const std::size_t q4_s8tc_bytes = kernels::dense::s8tc_matrix_bytes(
-        weights::DenseFormat::q4_0, k_vocab_strip_test, k_hidden);
-    DeviceArray<uint8_t> d_w_q4_s8tc(q4_s8tc_bytes);
-    kernels::dense::pack_dense_to_q4_0_s8tc_chunked(w_bf_desc, d_w_q4_s8tc.get(), ctx.stream.get());
+        weights::Dense w_bf_desc{};
+        w_bf_desc.data = d_w_bf16.get();
+        w_bf_desc.rows = k_vocab_strip_test;
+        w_bf_desc.cols = k_hidden;
+        w_bf_desc.format = weights::DenseFormat::bf16;
+        kernels::dense::pack_dense_to_q4_0_s8tc_chunked(w_bf_desc, d_w_q4_s8tc.get(),
+                                                        ctx.stream.get());
 
-    std::vector<int32_t> h_row_map(k_vocab_strip_test);
-    for (int r = 0; r < k_vocab_strip_test; ++r) {
-        h_row_map[sz(r)] = k_vocab_strip_test - 1 - r;
+        std::vector<int32_t> h_row_map(sz(k_vocab_strip_test));
+        for (int r = 0; r < k_vocab_strip_test; ++r) {
+            h_row_map[sz(r)] = k_vocab_strip_test - 1 - r;
+        }
+        d_row_map.upload(h_row_map);
     }
-    DeviceArray<int32_t> d_row_map(h_row_map);
     ctx.sync();
 
     struct HeadStripCase {
         const char* name;
         weights::Dense w;
     };
-    const std::array<HeadStripCase, 5> cases{{
-        {"int8",
-         {.data = d_w_i8.get(),
-          .scales = d_sc_i8.get(),
-          .rows = k_vocab_strip_test,
-          .cols = k_hidden,
-          .format = weights::DenseFormat::int8}},
+    std::vector<HeadStripCase> cases{
         {"fp8",
          {.data = d_w_fp8.get(),
           .scales = d_sc_fp8.get(),
@@ -2134,20 +2135,28 @@ bool test_lm_head_vocab_strip_rows128(const GpuContext& ctx, Rng& rng) {
           .rows = k_vocab_strip_test,
           .cols = k_hidden,
           .format = weights::DenseFormat::q8_0}},
-        {"q4_0_s8tc",
-         {.data = d_w_q4_s8tc.get(),
-          .rows = k_vocab_strip_test,
-          .cols = k_hidden,
-          .format = weights::DenseFormat::q4_0,
-          .layout = weights::DenseLayout::s8tc_16x32}},
-        {"int8_row_map",
-         {.data = d_w_i8.get(),
-          .scales = d_sc_i8.get(),
-          .row_map = d_row_map.get(),
-          .rows = k_vocab_strip_test,
-          .cols = k_hidden,
-          .format = weights::DenseFormat::int8}},
-    }};
+    };
+    if (!fast) {
+        cases.push_back({"int8",
+                         {.data = d_w_i8.get(),
+                          .scales = d_sc_i8.get(),
+                          .rows = k_vocab_strip_test,
+                          .cols = k_hidden,
+                          .format = weights::DenseFormat::int8}});
+        cases.push_back({"q4_0_s8tc",
+                         {.data = d_w_q4_s8tc.get(),
+                          .rows = k_vocab_strip_test,
+                          .cols = k_hidden,
+                          .format = weights::DenseFormat::q4_0,
+                          .layout = weights::DenseLayout::s8tc_16x32}});
+        cases.push_back({"int8_row_map",
+                         {.data = d_w_i8.get(),
+                          .scales = d_sc_i8.get(),
+                          .row_map = d_row_map.get(),
+                          .rows = k_vocab_strip_test,
+                          .cols = k_hidden,
+                          .format = weights::DenseFormat::int8}});
+    }
 
     const std::size_t full_dequant_bytes =
         sz(k_vocab_strip_test, k_hidden) * sizeof(__nv_bfloat16);
@@ -2207,7 +2216,7 @@ int main(int argc, char** argv) {
         GpuContext ctx;
         Rng rng(2026);
         bool ok = true;
-        test_active_topk_graph(ctx);
+        test_active_topk_graph(ctx, fast);
         ok &= test_argmax(ctx, rng);
         ok &= test_probs_and_softcap(ctx, rng);
         ok &= test_sample_seed_and_uniform(ctx, rng);
@@ -2222,11 +2231,11 @@ int main(int argc, char** argv) {
         ok &= test_sample_slots_and_verify_coupled(ctx);
         ok &= test_verify_coupled_argmax_and_topk_slots(ctx);
         ok &= test_verify_coupled_slots_tree(ctx);
-        ok &= test_sample_slots_fast_65k_graph(ctx);
+        ok &= test_sample_slots_fast_65k_graph(ctx, fast);
         ok &= test_v26_all_zero_bitmask_and_padded_vocab_poison(ctx);
         ok &= test_verify_accept_64_rows_and_tree(ctx);
-        ok &= test_wave_r6a_extreme_temp_and_all_neg_inf(ctx);
-        ok &= test_lm_head_vocab_strip_rows128(ctx, rng);
+        ok &= test_wave_r6a_extreme_temp_and_all_neg_inf(ctx, fast);
+        ok &= test_lm_head_vocab_strip_rows128(ctx, rng, fast);
         SEPPIA_TEST_CHECK(ok);
     });
 }

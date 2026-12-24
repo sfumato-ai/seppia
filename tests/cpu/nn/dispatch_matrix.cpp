@@ -515,6 +515,23 @@ void test_linear_dispatch_matrix() {
                         SEPPIA_TEST_EQ(chosen[gi], nn::LinearPath::q8_tc);
                     }
                 }
+                if (w.format == weights::DenseFormat::int8 &&
+                    w.layout == weights::DenseLayout::row_major && m >= 33 && m <= 63) {
+                    for (std::size_t gi = 0; gi < profiles.size(); ++gi) {
+                        SEPPIA_TEST_EQ(chosen[gi], nn::LinearPath::w8a8);
+                    }
+                }
+                if (w.format == weights::DenseFormat::exl3 && m >= 16 && m <= 48) {
+                    for (std::size_t gi = 0; gi < profiles.size(); ++gi) {
+                        SEPPIA_TEST_EQ(chosen[gi], nn::LinearPath::gemv);
+                    }
+                }
+                if (w.format == weights::DenseFormat::q4_k &&
+                    w.layout == weights::DenseLayout::row_major && m >= 16 && m <= 48) {
+                    for (std::size_t gi = 0; gi < profiles.size(); ++gi) {
+                        SEPPIA_TEST_CHECK(chosen[gi] != nn::LinearPath::gemv);
+                    }
+                }
 
                 if (m >= 64) {
                     if (w.format == weights::DenseFormat::fp8 ||

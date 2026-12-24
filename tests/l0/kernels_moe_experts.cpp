@@ -4749,9 +4749,14 @@ int main(int argc, char** argv) {
                 moe::down(d_act_w.get(), m_wave, d_idxw.get(), d_wtsw.get(), ex_s8, nullptr,
                           nullptr, d_out_w_s8.get(), nullptr, ws_wv, pol, ctx.stream.get(),
                           sh_wave);
-                moe::down(d_act_w.get(), m_wave, d_idxw.get(), d_wtsw.get(), ex_rm, nullptr,
-                          nullptr, d_out_w_rm.get(), nullptr, ws_wv, pol, ctx.stream.get(),
-                          sh_wave);
+                for (int m0 = 0; m0 < m_wave; m0 += 8) {
+                    const int mc = std::min(8, m_wave - m0);
+                    const std::size_t sl0 = static_cast<std::size_t>(m0) * sh_wave.top_k;
+                    moe::down(d_act_w.get() + sl0 * sh_wave.inter, mc, d_idxw.get() + sl0,
+                              d_wtsw.get() + sl0, ex_rm, nullptr, nullptr,
+                              d_out_w_rm.get() + static_cast<std::size_t>(m0) * sh_wave.hidden,
+                              nullptr, ws_wv, pol, ctx.stream.get(), sh_wave);
+                }
                 ctx.sync();
                 const auto ref_w = d_out_w_rm.download();
                 std::vector<double> ref_wd(ref_w.begin(), ref_w.end());

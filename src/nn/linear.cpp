@@ -136,12 +136,14 @@ bool is_unexpected_dequant_fallback(const weights::Dense& w, int step,
         w.format == weights::DenseFormat::mxfp8 ||
         w.format == weights::DenseFormat::mxfp8_block32 ||
         w.format == weights::DenseFormat::fp8_block;
+    const int w8a8_min_m = (w.format == weights::DenseFormat::int8) ? 33 : 64;
     const bool expect_prefill_fast =
         (facts.has_fp8 && step >= 64 && w.rows >= 64 && w.cols >= 256 && (w.cols % 16) == 0 &&
          (w.format == weights::DenseFormat::fp8 || supports_row_dequant_8bit_format(w))) ||
-        (facts.cc_major >= 8 && step >= 64 && can_w8a8_linear(w));
+        (facts.cc_major >= 8 && step >= w8a8_min_m && can_w8a8_linear(w));
     return step <= kernels::dense::k_max_decode_m ||
-           (step < 64 && kernels::dense::supports_gemv(w, 1)) ||
+           (w.format == weights::DenseFormat::exl3 && step < 64 &&
+            kernels::dense::supports_gemv(w, 1)) ||
            (facts.has_block_scaled_mma && is_block_scaled_fmt) || expect_prefill_fast ||
            w.row_map != nullptr;
 }
@@ -752,11 +754,12 @@ LinearPath pick_linear_path(const weights::Dense& w, int step, const gpu::Facts&
     }
     if (can_prefill_fp8_dequant(*mw, step, facts)) return LinearPath::fp8_dequant;
     if (kernels::dense::supports_q8_tc_gemm(*mw, step, facts)) return LinearPath::q8_tc;
-    if (facts.cc_major >= 8 && step >= 64 && can_w8a8_linear(*mw)) return LinearPath::w8a8;
-    if (mw->format != weights::DenseFormat::bf16 && step < 64 &&
+    if (mw->format == weights::DenseFormat::exl3 && step < 64 &&
         kernels::dense::supports_gemv(*mw, 1)) {
         return LinearPath::gemv;
     }
+    const int w8a8_min_m = (mw->format == weights::DenseFormat::int8) ? 33 : 64;
+    if (facts.cc_major >= 8 && step >= w8a8_min_m && can_w8a8_linear(*mw)) return LinearPath::w8a8;
     return LinearPath::bf16_dequant;
 }
 

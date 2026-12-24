@@ -591,7 +591,8 @@ int main() {
         static_assert(supports_moe_s8tc(ExpertFormat::iq4_xs, 16, 4096));
         static_assert(supports_moe_s8tc(ExpertFormat::iq4_xs, 16, 5120));
         static_assert(supports_moe_s8tc(ExpertFormat::iq4_xs, 16, 8192));
-        static_assert(!supports_moe_s8tc(ExpertFormat::iq4_xs, 16, 8448));
+        static_assert(supports_moe_s8tc(ExpertFormat::iq4_xs, 16, 8448));
+        static_assert(supports_moe_s8tc_gate_up(ExpertFormat::q2_k, GateUpLayout::nongated, 256, 256));
         static_assert(!supports_moe_s8tc(ExpertFormat::q4_k, 2304, 1152));
         static_assert(!supports_moe_s8tc(ExpertFormat::iq4_xs, 24, 256));
         static_assert(!supports_moe_s8tc(ExpertFormat::q5_k, 512, 2048));
