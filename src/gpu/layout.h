@@ -210,6 +210,7 @@ struct ModelFootprint {
     bool has_slot_checkpoints = false;
     std::size_t bytes_per_slot_state = 0;
     std::size_t bytes_per_checkpoint = 0;
+    std::size_t bytes_per_verify_row = 0;
     WorkingSet prefill{};
     std::size_t decode_scratch_bytes = 0;
     bool aliases_prefill_decode_scratch = false;

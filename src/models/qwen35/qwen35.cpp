@@ -99,11 +99,17 @@ Qwen35Runtime::Qwen35Runtime(const RuntimeConfig& cfg, edit::Plan edit_plan)
         weights_->spill_moe->set_reservoir(&state_->vmm_reservoir);
     }
 
-    if (cfg_.vision_mode != gpu::VisionMode::off && cfg_.vision_path) {
-        vision_ = std::make_unique<vision::VitMergerEncoder>(
-            *cfg_.vision_path, cfg_.facts, cfg_.profile.precision.paths, cfg_.profile.precision.vision,
-            stream_.get(), cfg_.vision_mode == gpu::VisionMode::resident,
-            vision::VitMergerConfig::standard_27l(), cfg_.vision_layout);
+    if (cfg_.vision_mode != gpu::VisionMode::off) {
+        if (cfg_.vision_path) {
+            vision_ = std::make_unique<vision::VitMergerEncoder>(
+                *cfg_.vision_path, cfg_.facts, cfg_.profile.precision.paths,
+                cfg_.profile.precision.vision, stream_.get(),
+                cfg_.vision_mode == gpu::VisionMode::resident,
+                vision::VitMergerConfig::standard_27l(), cfg_.vision_layout);
+        } else if (cfg_.is_vision_explicit) {
+            throw std::invalid_argument(
+                "qwen35: explicit vision mode requested without vision weights");
+        }
     }
 
     const bool has_s8tc_moe = std::any_of(

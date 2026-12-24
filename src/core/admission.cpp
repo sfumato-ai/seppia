@@ -65,8 +65,15 @@ void require(const Limit& limit, std::size_t extra) {
         const auto base_owned =
             std::max(limit.account.owned_bytes, limit.account.observed_used_bytes);
         const auto demand = checked::add(base_owned, limit.account.pending_owned_bytes);
-        throw Exhausted(limit.resource, "memory admission denied", shortfall,
-                        checked::add(demand, extra));
+        const std::string detail =
+            "memory admission denied (kind=" +
+            std::to_string(static_cast<int>(limit.resource.kind)) +
+            " id=" + std::to_string(limit.resource.id) +
+            " free=" + std::to_string(limit.account.free_bytes) +
+            " floor=" + std::to_string(limit.account.floor_bytes) +
+            " owned=" + std::to_string(base_owned) +
+            " shortfall=" + std::to_string(shortfall) + ")";
+        throw Exhausted(limit.resource, detail.c_str(), shortfall, checked::add(demand, extra));
     }
 }
 
@@ -156,6 +163,12 @@ class GateGuard {
             owner_->gate_cv_.wait(lock, [&] {
                 return owner_->can_acquire_shared(indices_, self);
             });
+            for (const auto idx : indices_) {
+                auto& owners = owner_->gates_[idx].shared_owners;
+                if (owners.capacity() < owners.size() + 1u) {
+                    owners.reserve(std::max<std::size_t>(8u, owners.size() * 2u));
+                }
+            }
             for (const auto idx : indices_) {
                 owner_->gates_[idx].shared_owners.push_back(self);
             }

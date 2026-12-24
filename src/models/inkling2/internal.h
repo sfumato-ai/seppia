@@ -875,7 +875,7 @@ class Inkling2Runtime final : public ModelRuntime {
 
     cuda::MappedHost chain_host_;
     std::array<cuda::Event, 2> chain_done_;
-    static constexpr std::size_t k_step_graph_cache_cap = 64;
+    static constexpr std::size_t k_step_graph_cache_cap = 320;
     model::GraphCache<StepGraphKey, StepGraphPayload, k_step_graph_cache_cap> step_graphs_;
     cuda::Graph verify_switch_graph_;
     bool has_verify_switch_ = false;

@@ -165,8 +165,12 @@ void transfer_vmm(std::span<Heap* const> heaps, std::span<const VmmTarget> targe
         try {
             for (std::size_t i = 0; i < n; ++i) {
                 auto& stage = chunks[i];
+                if (i < bound && heaps[i] && !heaps[i]->is_fallback() &&
+                    heaps[i]->mapped_bytes() > before[i]) {
+                    stage = heaps[i]->detach_tail_chunks(before[i],
+                                                         heaps[i]->mapped_bytes() - before[i]);
+                }
                 if (stage.empty()) continue;
-                if (i < bound) stage = heaps[i]->detach_tail_chunks(before[i], targets[i].bytes);
                 const auto& borrowed = targets[i].borrowed;
                 for (std::size_t j = 0; j < borrowed.size(); ++j) {
                     if (stage.at(j)) pool.at(borrowed[j]) = std::move(stage[j]);

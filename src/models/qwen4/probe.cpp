@@ -280,15 +280,19 @@ gpu::ModelFootprint probe_qwen4_footprint(const FootprintProbeInput& in) {
                                         : fp.default_kv_format;
     const bool has_ple = cfg.ple_layer_idx >= 0;
     const std::size_t ckpt_bytes = estimate_checkpoint_state_bytes(cfg, probe_kv_fmt, has_ple);
+    const std::size_t sampler_per_slot_bytes =
+        math::align_up(static_cast<std::size_t>(std::max(1, cfg.vocab_size)) * sizeof(uint32_t),
+                       std::size_t{256});
     fp.has_slot_checkpoints = num_gdn_layers(cfg) > 0 || has_ple || kv::is_sealed(probe_kv_fmt);
     fp.bytes_per_checkpoint = fp.has_slot_checkpoints ? ckpt_bytes : std::size_t{0};
-    fp.bytes_per_slot_state = std::max(fp.bytes_per_slot_state, ckpt_bytes);
-    const int base_stash_rows = in.has_drafter ? k_max_decode_m : 1;
+    fp.bytes_per_slot_state = std::max(fp.bytes_per_slot_state, ckpt_bytes) + sampler_per_slot_bytes;
     const std::size_t verify_row_bytes =
         estimate_spec_verify_row_bytes(cfg, probe_kv_fmt, has_ple, 0);
+    fp.bytes_per_verify_row = verify_row_bytes;
     const std::size_t hidden_bytes = static_cast<std::size_t>(std::max(1, cfg.hidden));
     const std::size_t decode_bytes =
-        std::max<std::size_t>(std::size_t{64} << 20, hidden_bytes * 16384u);
+        std::max<std::size_t>(std::size_t{144} << 20, hidden_bytes * 16384u) +
+        static_cast<std::size_t>(std::max(1, cfg.num_layers)) * (std::size_t{16} << 20);
     std::size_t ple_dev_bytes = 0;
     if (has_ple) {
         const std::size_t ple_dim =
@@ -300,9 +304,7 @@ gpu::ModelFootprint probe_qwen4_footprint(const FootprintProbeInput& in) {
             k_max_ple_ring_bytes, static_cast<std::size_t>(ple_chunk) * ple_dim * sizeof(uint16_t));
         ple_dev_bytes = 2u * math::align_up(want_ring, std::size_t{256});
     }
-    const std::size_t non_prefill_extra =
-        vram::sat_add(static_cast<std::size_t>(base_stash_rows) * verify_row_bytes,
-                      vram::sat_add(decode_bytes, ple_dev_bytes));
+    const std::size_t non_prefill_extra = vram::sat_add(decode_bytes, ple_dev_bytes);
     fp.decode_scratch_bytes = std::max(fp.decode_scratch_bytes, non_prefill_extra);
     return fp;
 }

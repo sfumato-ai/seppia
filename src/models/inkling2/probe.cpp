@@ -32,6 +32,10 @@ void parse_json(const JsonProbeView& view, ModelConfig& cfg) {
     cfg.loop_start = json_int(view.text, "loop_start", cfg.loop_start);
     cfg.loop_end = json_int(view.text, "loop_end", cfg.loop_end);
     cfg.loop_passes = json_int(view.text, "loop_passes", cfg.loop_passes);
+    if (cfg.vocab_size > k_vocab_unpadded) {
+        cfg.vocab_padded = cfg.vocab_size;
+        cfg.vocab_size = k_vocab_unpadded;
+    }
     cfg.has_mtp = false;
 }
 
@@ -269,9 +273,39 @@ gpu::ModelFootprint probe_inkling2_footprint(const FootprintProbeInput& in) {
     const std::size_t slot_state_bytes =
         math::align_up(ring_b, k_align) * 2u + math::align_up(pos_b, k_align) +
         math::align_up(conv_kv_b, k_align) * 2u + math::align_up(conv_h_b, k_align) * 2u + seal_b;
+    const std::size_t sampler_per_slot_bytes =
+        math::align_up(static_cast<std::size_t>(k_vocab_unpadded) * sizeof(uint32_t), k_align);
+
+    const std::size_t eff_chunk =
+        static_cast<std::size_t>(std::max(1, in.profile.prefill_chunk_tokens));
+    const std::size_t decode_out_bytes =
+        static_cast<std::size_t>(16u) * k_logits_stride * sizeof(float) +
+        static_cast<std::size_t>(16u) * k_num_taps * k_hidden * sizeof(uint16_t);
+    const std::size_t prefill_bytes =
+        eff_chunk * static_cast<std::size_t>(k_hidden) * 96u + decode_out_bytes;
+    const std::size_t min_prefill_bytes =
+        std::min<std::size_t>(eff_chunk, 256u) * static_cast<std::size_t>(k_hidden) * 96u +
+        decode_out_bytes;
+    const std::size_t q_dim =
+        static_cast<std::size_t>(std::max(1, cfg.q_heads)) * static_cast<std::size_t>(std::max(1, cfg.head_dim));
+    const std::size_t spec_stash_per_row =
+        static_cast<std::size_t>(k_full_visits + k_sliding_visits) * 2u * k_kv_dim * sizeof(uint16_t) +
+        static_cast<std::size_t>(k_visits) * 2u * k_kv_dim * sizeof(float) +
+        static_cast<std::size_t>(k_visits) * 2u * k_hidden * sizeof(uint16_t);
+    fp.prefill = gpu::WorkingSet{min_prefill_bytes, prefill_bytes};
+    fp.decode_scratch_bytes =
+        std::max<std::size_t>(fp.decode_scratch_bytes,
+                              static_cast<std::size_t>(k_visits) * (std::size_t{26} << 20));
+    fp.bytes_per_verify_row =
+        static_cast<std::size_t>(k_logits_stride) * sizeof(float) +
+        static_cast<std::size_t>(k_num_taps) * k_hidden * sizeof(uint16_t) +
+        spec_stash_per_row +
+        (static_cast<std::size_t>(k_hidden) * 20u + q_dim * 4u +
+         static_cast<std::size_t>(k_top_k) * static_cast<std::size_t>(k_inter) * 8u) *
+            sizeof(float);
 
     fp.has_slot_checkpoints = true;
-    fp.bytes_per_slot_state = slot_state_bytes;
+    fp.bytes_per_slot_state = slot_state_bytes + sampler_per_slot_bytes;
     fp.bytes_per_checkpoint = slot_state_bytes;
     return fp;
 }

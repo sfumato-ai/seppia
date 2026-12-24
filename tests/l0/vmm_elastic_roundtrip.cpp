@@ -59,7 +59,8 @@ void test_remapped_recovery(const GpuContext& ctx) {
         bank.layer_live_slots.push_back(1);
         bank.layer_max_slots.push_back(experts);
         auto& plane = bank.planes.emplace_back();
-        const auto unit = plane.heap.granularity_bytes();
+        const auto unit = cuda::vmm_granularity_bytes();
+        SEPPIA_TEST_CHECK(unit > 0);
         plane.layer_index = 0;
         plane.max_slots = experts;
         plane.stride_bytes = plane.chunk_bytes = unit;
@@ -1238,64 +1239,138 @@ void test_vision_vram_guard_reclaim_order(const GpuContext& ctx) {
 
 void test_transition_faults_bind_experts_and_warm_reservoir(GpuContext& ctx) {
     constexpr std::size_t k_mib = std::size_t{1} << 20;
-    if (cuda::vmm_granularity_bytes() == 0) return;
+    const std::size_t gran_raw = cuda::vmm_granularity_bytes();
+    if (gran_raw == 0) return;
 
-    cuda::Heap kv_heap;
-    kv_heap.reserve(8 * k_mib);
-    const std::size_t gran = std::max<std::size_t>(kv_heap.granularity_bytes(), 2 * k_mib);
-    kv_heap.grow(gran, gran);
-    kv_heap.grow(2 * gran, gran);
-    cuda::VmmReservoir warm_reservoir(4 * gran);
-    cuda::sync_setup(ctx.stream.get());
-    std::vector<cuda::VmmChunk> released = kv_heap.detach_tail_chunks(gran, gran);
-    SEPPIA_TEST_EQ(released.size(), 1u);
-    warm_reservoir.deposit(std::move(released));
-    SEPPIA_TEST_EQ(warm_reservoir.cached_bytes(), gran);
-
-    const std::array<model::KvVmmPlane, 1> planes{model::KvVmmPlane{
-        .heap = &kv_heap,
-        .base = kv_heap.base(),
-        .page_stride_bytes = gran / 4,
-        .chunk_bytes = gran,
-    }};
-
-    auto& ledger = cuda::memory_ledger();
-    constexpr admission::Resource k_gpu{admission::ResourceKind::device, 0};
-    ledger.refresh(cuda::observe_memory);
-    const auto gpu_snap = ledger.inspect(k_gpu);
-    SEPPIA_TEST_CHECK(gpu_snap.has_value());
+    VramScope vram;
     {
-        const admission::Ledger::Budget zero_new_vram(
-            ledger, {{k_gpu, gpu_snap->account.free_bytes, gpu_snap->account.owned_bytes}});
-        model::ElasticVmmContext gctx{
-            .kv_planes = planes,
-            .reservoir = &warm_reservoir,
-            .moe_bank = nullptr,
-            .spill_moe = nullptr,
-            .stream = ctx.stream.get(),
-            .aux_sync_stream = nullptr,
-            .vram_floor_bytes = gpu_snap->account.free_bytes,
-            .init_mapped_pages = 4,
-            .max_pages = 8,
-            .current_mapped_pages = 4,
-            .is_initial_map = false,
-            .log_prefix = "transition_faults",
-        };
-        const model::ElasticVmmResult after = model::ElasticVmmController::grow(gctx, 8);
-        SEPPIA_TEST_EQ(after.mapped_pages, 8);
-        SEPPIA_TEST_EQ(warm_reservoir.cached_bytes(), std::size_t{0});
-    }
+        cuda::Heap kv_heap;
+        kv_heap.reserve(8 * k_mib);
+        const std::size_t gran = std::max<std::size_t>(kv_heap.granularity_bytes(), 2 * k_mib);
+        kv_heap.grow(gran, gran);
+        kv_heap.grow(2 * gran, gran);
+        cuda::VmmReservoir warm_reservoir(4 * gran);
+        cuda::sync_setup(ctx.stream.get());
+        std::vector<cuda::VmmChunk> released = kv_heap.detach_tail_chunks(gran, gran);
+        SEPPIA_TEST_EQ(released.size(), 1u);
+        warm_reservoir.deposit(std::move(released));
+        SEPPIA_TEST_EQ(warm_reservoir.cached_bytes(), gran);
 
-    model::GraphCache<int> cache;
-    cache.bind_experts(true, ctx.stream.get());
-    (void)model::capture_or_replay(cache, 1, ctx.stream.get(), [&] {
-        CUDA_CHECK(cudaMemsetAsync(kv_heap.base(), 0, 64, ctx.stream.get()));
-    });
-    SEPPIA_TEST_EQ(cache.entries.size(), 1u);
-    cache.bind_experts(false, ctx.stream.get());
-    SEPPIA_TEST_CHECK(cache.entries.empty());
-    ctx.sync();
-    kv_heap.release();
+        const std::array<model::KvVmmPlane, 1> planes{model::KvVmmPlane{
+            .heap = &kv_heap,
+            .base = kv_heap.base(),
+            .page_stride_bytes = gran / 4,
+            .chunk_bytes = gran,
+        }};
+
+        auto& ledger = cuda::memory_ledger();
+        constexpr admission::Resource k_gpu{admission::ResourceKind::device, 0};
+        ledger.refresh(cuda::observe_memory);
+        const auto gpu_snap = ledger.inspect(k_gpu);
+        SEPPIA_TEST_CHECK(gpu_snap.has_value());
+        {
+            const admission::Ledger::Budget zero_new_vram(
+                ledger, {{k_gpu, gpu_snap->account.free_bytes, gpu_snap->account.owned_bytes}});
+            int grow_remap_calls = 0;
+            model::ElasticVmmContext gctx{
+                .kv_planes = planes,
+                .reservoir = &warm_reservoir,
+                .moe_bank = nullptr,
+                .spill_moe = nullptr,
+                .stream = ctx.stream.get(),
+                .aux_sync_stream = nullptr,
+                .vram_floor_bytes = gpu_snap->account.free_bytes,
+                .init_mapped_pages = 4,
+                .max_pages = 8,
+                .current_mapped_pages = 4,
+                .is_initial_map = false,
+                .log_prefix = "transition_faults",
+                .before_remap = [&] { ++grow_remap_calls; },
+            };
+            const model::ElasticVmmResult after = model::ElasticVmmController::grow(gctx, 8);
+            SEPPIA_TEST_EQ(after.mapped_pages, 8);
+            SEPPIA_TEST_EQ(grow_remap_calls, 1);
+            SEPPIA_TEST_EQ(warm_reservoir.cached_bytes(), std::size_t{0});
+
+            int shrink_remap_calls = 0;
+            gctx.current_mapped_pages = 8;
+            gctx.before_remap = [&] { ++shrink_remap_calls; };
+            const model::ElasticVmmResult shrunk = model::ElasticVmmController::shrink(gctx, 4);
+            SEPPIA_TEST_EQ(shrunk.mapped_pages, 4);
+            SEPPIA_TEST_EQ(shrink_remap_calls, 1);
+            warm_reservoir.clear();
+        }
+
+        {
+            namespace cache = kernels::moe::cache;
+            constexpr int k_experts = 4;
+            cuda::Arena tbl_arena(cache::bytes(k_experts, k_experts, 0));
+            auto table = cache::bind(tbl_arena.data(), k_experts, k_experts, 0, 1);
+            model::MoeCacheBank bank;
+            bank.layers.push_back({0, 1, k_experts, 1});
+            bank.tables.push_back(&table);
+            bank.layer_live_slots.push_back(1);
+            bank.layer_max_slots.push_back(k_experts);
+            auto& plane = bank.planes.emplace_back();
+            plane.layer_index = 0;
+            plane.max_slots = k_experts;
+            plane.stride_bytes = plane.chunk_bytes = gran;
+            plane.heap.reserve(k_experts * gran);
+            plane.heap.grow(gran, gran);
+            bank.floor_slots = bank.live_slots = 1;
+            bank.max_slots = k_experts;
+            cache::seed(table, ctx.stream.get());
+            ctx.sync();
+
+            kv_heap.grow(2 * gran, gran);
+            ledger.refresh(cuda::observe_memory);
+            const auto snap_tight = ledger.inspect(k_gpu);
+            SEPPIA_TEST_CHECK(snap_tight.has_value());
+            int fallback_shrink_calls = 0;
+            model::ElasticVmmContext sctx{
+                .kv_planes = planes,
+                .reservoir = nullptr,
+                .moe_bank = &bank,
+                .spill_moe = nullptr,
+                .stream = ctx.stream.get(),
+                .aux_sync_stream = nullptr,
+                .vram_floor_bytes = snap_tight->account.free_bytes + gran * 8,
+                .init_mapped_pages = 4,
+                .max_pages = 8,
+                .current_mapped_pages = 8,
+                .is_initial_map = false,
+                .log_prefix = "shrink_unfit",
+                .before_remap = [&] { ++fallback_shrink_calls; },
+            };
+            const model::ElasticVmmResult sres = model::ElasticVmmController::shrink(sctx, 4);
+            SEPPIA_TEST_EQ(sres.mapped_pages, 4);
+            SEPPIA_TEST_EQ(fallback_shrink_calls, 1);
+            SEPPIA_TEST_EQ(kv_heap.mapped_bytes(), gran);
+        }
+
+        model::GraphCache<int> cache;
+        cache.bind_experts(false, ctx.stream.get());
+        (void)model::capture_or_replay(cache, 2, ctx.stream.get(), [&] {
+            CUDA_CHECK(cudaMemsetAsync(kv_heap.base(), 0, 64, ctx.stream.get()));
+        });
+        cache.bind_experts(true, ctx.stream.get());
+        (void)model::capture_or_replay(cache, 1, ctx.stream.get(), [&] {
+            CUDA_CHECK(cudaMemsetAsync(kv_heap.base(), 0, 64, ctx.stream.get()));
+        });
+        SEPPIA_TEST_EQ(cache.entries.size(), 2u);
+        cache.bind_experts(false, ctx.stream.get());
+        SEPPIA_TEST_EQ(cache.entries.size(), 1u);
+        SEPPIA_TEST_CHECK(cache.contains(2));
+        SEPPIA_TEST_CHECK(!cache.contains(1));
+        const auto replay = model::capture_or_replay(cache, 2, ctx.stream.get(), [&] {
+            CUDA_CHECK(cudaMemsetAsync(kv_heap.base(), 0, 64, ctx.stream.get()));
+        });
+        SEPPIA_TEST_EQ(replay.status, model::GraphReplay::hit);
+        cache.clear(ctx.stream.get());
+        ctx.sync();
+        kv_heap.release();
+    }
+    vram.check_clean("transition_faults_bind_experts_and_warm_reservoir");
 }
 
 }  // namespace

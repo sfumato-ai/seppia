@@ -1435,6 +1435,9 @@ void init_moe_caches(Weights& w, const RuntimeConfig& cfg, const ModelConfig& mo
             desc.w2_stride_bytes = w2_tot / e_cnt;
             desc.host_experts = ex;
             desc.shape = nn::moe_shape(model, false);
+            if (scfg.use_vmm && cuda::vmm_supported(scfg.device_id)) {
+                desc.initial_slots = std::min(desc.vram_slots, desc.shape.top_k);
+            }
             scfg.layers.push_back(desc);
             spill_layer_indices.push_back(il);
         }

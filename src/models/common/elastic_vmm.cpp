@@ -239,6 +239,11 @@ void MoeCacheBank::fill(int device, Stream stream,
     layer_live_slots = counts;
     layer_max_slots = counts;
     sync_slot_summary();
+    if (!tables.empty() && live_slots > floor_slots) {
+        const int total_experts = tables.front() != nullptr ? tables.front()->experts : max_slots;
+        log::info("moe-cache " + std::to_string(live_slots) + "/" + std::to_string(total_experts) +
+                  " slots x " + std::to_string(layers.size()) + " layers (filled)");
+    }
 }
 
 MoeCacheView MoeCacheBank::cache_view() {
@@ -409,14 +414,8 @@ models::ElasticCacheState summarize_elastic_cache_state(const MoeCacheBank& bank
         return out;
     }
     if (bank.has_planes()) {
-        if (!bank.layer_live_slots.empty() &&
-            bank.layer_live_slots.size() == bank.layer_max_slots.size()) {
-            for (const int live : bank.layer_live_slots) out.live_slots += live;
-            for (const int cap : bank.layer_max_slots) out.max_slots += cap;
-        } else {
-            out.live_slots = bank.live_slots;
-            out.max_slots = bank.max_slots;
-        }
+        out.live_slots = bank.live_slots;
+        out.max_slots = bank.max_slots;
         out.partial = bank.is_degraded();
     }
     return out;

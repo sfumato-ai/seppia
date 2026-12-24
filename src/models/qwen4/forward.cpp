@@ -2455,8 +2455,19 @@ void Qwen4Runtime::run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw,
         state_->active_spill_prefill->is_staged();
     const int decode_limit = kernels::moe::decode_chunk_limit(lw.moe.experts, shape);
     const bool has_expert_lora = !lw.moe.expert_lora.empty();
-    const bool can_s8tc = !is_prefill && !has_expert_lora &&
-                          kernels::moe::supports_fused_s8tc_decode(lw.moe.experts, tokens, shape);
+    const int cache_chunk_m =
+        (!is_prefill && !use_spill_moe && cache.active() && shape.top_k > 0)
+            ? std::min(decode_limit,
+                       (cache.min_occupied_slots + cache.fetch_scratch_slots) / shape.top_k)
+            : 0;
+    const bool chunk_s8tc_cache =
+        !is_prefill && !use_spill_moe && cache.active() && !has_expert_lora &&
+        lw.moe.shared_gate_inp.rows == 1 && cache_chunk_m >= 1 && tokens > cache_chunk_m &&
+        tokens <= k_max_step_rows &&
+        kernels::moe::supports_fused_s8tc_decode(lw.moe.experts, cache_chunk_m, shape);
+    const bool can_s8tc =
+        !is_prefill && !has_expert_lora &&
+        (chunk_s8tc_cache || kernels::moe::supports_fused_s8tc_decode(lw.moe.experts, tokens, shape));
     const bool can_nvfp4 =
         !is_prefill && !has_expert_lora &&
         kernels::moe::supports_nvfp4_bf16tc_decode(lw.moe.experts, tokens, shape);
@@ -2467,9 +2478,10 @@ void Qwen4Runtime::run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw,
         use_spill_moe
             ? (is_prefill && (spill_staged_prefill || c.is_measuring() ||
                               tokens > k_spill_max_decode_rows))
-            : should_use_prefill_moe(is_prefill, tokens, decode_limit, cache.active(),
-                                     cache.min_occupied_slots, cache.fetch_scratch_slots, shape.experts,
-                                     shape.top_k, allow_chunked_decode);
+            : (!chunk_s8tc_cache &&
+               should_use_prefill_moe(is_prefill, tokens, decode_limit, cache.active(),
+                                      cache.min_occupied_slots, cache.fetch_scratch_slots,
+                                      shape.experts, shape.top_k, allow_chunked_decode));
     const bool piggyback_gate =
         !use_prefill_moe && lw.moe.shared_gate_inp.format == weights::DenseFormat::bf16 &&
         lw.moe.shared_gate_inp.rows == 1 && lw.moe.shared_gate_inp.cols == shape.hidden &&
@@ -2624,7 +2636,7 @@ void Qwen4Runtime::run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw,
         const auto mpol = nn::moe_policy(cfg_.facts, cfg_.profile.precision.paths);
         const bool use_pdl = mpol.pdl;
         const bool split_moe_fill =
-            !use_spill_moe && !use_exl3_v2 && !use_sh9 &&
+            !use_spill_moe && !use_exl3_v2 && !use_sh9 && !chunk_s8tc_cache &&
             nn::can_split_moe_fill(
                 tokens, cache, lw.moe.experts, fused_s8tc,
                 fork_shared && early_aux_fork && state_->fork_event && state_->join_event,
@@ -2649,6 +2661,46 @@ void Qwen4Runtime::run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw,
             state_->step_in_dev != nullptr) {
             kernels_q4::mask_inactive_router_rows(top_idx.data, top_wts.data, tokens, shape.top_k,
                                                   &state_->step_in_dev->active_rows, c.stream);
+        }
+        if (chunk_s8tc_cache) {
+            if (fork_shared) {
+                if (!early_aux_fork) launch_forked_shared();
+                state_->join_event.wait(main_stream);
+            } else {
+                run_shared(c);
+            }
+            const auto* x_u16 = reinterpret_cast<const uint16_t*>(x.data);
+            const std::size_t hc_stride =
+                static_cast<std::size_t>(hc_count) * static_cast<std::size_t>(hidden);
+            for (int r0 = 0; r0 < tokens; r0 += cache_chunk_m) {
+                const int cm = std::min(cache_chunk_m, tokens - r0);
+                const std::size_t pair_off =
+                    static_cast<std::size_t>(r0) * static_cast<std::size_t>(shape.top_k);
+                const int32_t* const chunk_top = top_idx.data + pair_off;
+                int32_t* const chunk_slot = slot_idx.data + pair_off;
+                const float* const chunk_wts = top_wts.data + pair_off;
+                kernels::moe::cache::remap(cache, chunk_top, cm * shape.top_k, chunk_slot, c.stream,
+                                           use_pdl);
+                kernels::moe::cache::fill(cache, cfg_.facts.sms, c.stream, use_pdl);
+                const float* const chunk_slots_f32 = kernels::moe::up_down_s8tc_slots(
+                    x_u16 + static_cast<std::size_t>(r0) * static_cast<std::size_t>(hidden), cm,
+                    chunk_slot, chunk_wts, lw.moe.experts, mws, mpol, c.stream, shape, nullptr,
+                    nullptr, nullptr, nullptr, nullptr);
+                __nv_bfloat16* const chunk_hc_norm =
+                    hc_norm_out.data != nullptr
+                        ? (hc_norm_out.data + static_cast<std::size_t>(r0) * hc_stride)
+                        : nullptr;
+                (void)kernels_q4::hc_post_combine_moe_slots(
+                    hc_state.data + static_cast<std::size_t>(r0) * hc_stride, chunk_slots_f32,
+                    chunk_slot, shape.top_k, shape.experts,
+                    shared_out.data + static_cast<std::size_t>(r0) * static_cast<std::size_t>(hidden),
+                    shared_gate.data + static_cast<std::size_t>(r0),
+                    inject_w + static_cast<std::size_t>(r0) * static_cast<std::size_t>(hc_count),
+                    next_norm_w, chunk_hc_norm, cm, hidden, hc_count, model_.rms_norm_eps, c.stream,
+                    nullptr, nullptr, cvec_dir);
+            }
+            if (hc_cache != nullptr) hc_cache->valid = false;
+            return;
         }
         cudaEvent_t down_ready = nullptr;
         if (use_spill_moe) {

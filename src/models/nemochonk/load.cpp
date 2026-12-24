@@ -2344,6 +2344,11 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
         scfg.is_wddm = os::k_is_windows;
         scfg.use_l2_prefetch = true;
         scfg.use_vmm = cfg.kv_grow && cuda::vmm_supported();
+        if (scfg.use_vmm) {
+            for (SpillMoeLayerDesc& d : spill_descs) {
+                d.initial_slots = std::min(d.vram_slots, d.shape.top_k);
+            }
+        }
         scfg.layers = std::move(spill_descs);
         scfg.host_owners = std::move(spill_host_owners);
         w->spill_moe = SpillMoe::create(scfg, cfg.facts, stream);

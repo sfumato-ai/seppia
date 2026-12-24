@@ -304,7 +304,8 @@ class LiveEngine final : public Engine {
         loop_cfg.cache_isolation = resolved.options.cache_isolation;
 
         committed_plan_ = plan;
-        host_ops.on_worker_start = [this, vram_floor, use_graphs = cfg.use_cuda_graphs](
+        host_ops.on_worker_start = [this, vram_floor, use_graphs = cfg.use_cuda_graphs,
+                                    budget_cap = resolved.options.vram_budget_bytes](
                                        engine::WorkerRole role) mutable {
             CUDA_CHECK(cudaSetDevice(device_index_));
             if (role == engine::WorkerRole::parking) return;
@@ -335,6 +336,22 @@ class LiveEngine final : public Engine {
             prepare_worker(committed_plan_.pool, vram_floor, use_graphs);
             const auto base = observe("protected");
             if (cache) {
+                std::unique_ptr<admission::Ledger::Budget> fill_budget;
+                if (budget_cap > vram::k_min_safety_bytes) {
+                    auto& charges = cuda::memory_ledger();
+                    const auto dev_now =
+                        charges.inspect({admission::ResourceKind::device, device_index_});
+                    const std::size_t cur_owned =
+                        dev_now ? std::max(dev_now->account.owned_bytes,
+                                           dev_now->account.observed_used_bytes)
+                                : 0;
+                    const std::size_t fill_cap =
+                        std::max(cur_owned, budget_cap - vram::k_min_safety_bytes);
+                    fill_budget = std::make_unique<admission::Ledger::Budget>(
+                        charges, std::vector<admission::Ledger::Ceiling>{
+                                     {{admission::ResourceKind::device, device_index_},
+                                      vram_floor, fill_cap}});
+                }
                 cache->fill(device_index_, runtime_->stream(), [&](bool direct) {
                     runtime_->bind_expert_dispatch(direct);
                     if (direct) prepare_worker(committed_plan_.pool, vram_floor, use_graphs);
@@ -572,6 +589,18 @@ class LiveEngine final : public Engine {
         selection.sources.revalidate();
         std::optional<std::size_t> cap;
         if (resolved.options.vram_budget_bytes) cap = resolved.options.vram_budget_bytes;
+        if (!resolved.options.vram_reserve_bytes.has_value()) {
+            std::vector<admission::Ledger::Ceiling> steady_ceilings;
+            steady_ceilings.reserve(plan.cards.size());
+            for (const auto& card : plan.cards) {
+                steady_ceilings.push_back(
+                    {{admission::ResourceKind::device, card.device_id},
+                     std::min(card.vram_floor_bytes, vram::k_min_safety_bytes), cap});
+            }
+            auto steady = std::make_unique<admission::Ledger::Budget>(
+                ledger, std::move(steady_ceilings));
+            budget_ = std::move(steady);
+        }
         log::info("engine: device=" + std::to_string(device_index_) + " vram_budget_bytes=" +
                   (cap ? std::to_string(*cap) : "unset") + " process_vram_bytes=" +
                   (process ? std::to_string(*process) : "unavailable") +
@@ -1148,7 +1177,10 @@ class LiveEngine final : public Engine {
                     drafter_.get());
                 runtime_->sync_pending_draft_prompt();
                 runtime_->reset_slot(0);
-                if (drafter_) drafter_->reset_slot(0, runtime_->stream());
+                if (drafter_) {
+                    drafter_->reset(runtime_->stream());
+                    drafter_->reset_slot(0, runtime_->stream());
+                }
                 runtime_->set_slot_pages(0, {});
                 cuda::sync_setup(runtime_->stream());
             };

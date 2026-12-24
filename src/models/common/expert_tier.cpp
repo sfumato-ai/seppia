@@ -319,7 +319,7 @@ kernels::moe::cache::Table& ExpertTier::table(std::size_t layer_index) {
 }
 
 void ExpertTier::ensure_nvme_staging(std::size_t min_bytes) {
-    const std::size_t need = math::align_up(min_bytes, nvme_stage_align_bytes_);
+    const std::size_t need = checked::round_up(min_bytes, nvme_stage_align_bytes_);
     if (nvme_stage_pinned_ && nvme_stage_pinned_.bytes() >= need) return;
     if (!nvme_stage_pinned_ && nvme_stage_fallback_.size() >= need) return;
     nvme_stage_pinned_.reset();
@@ -355,11 +355,12 @@ const std::byte* ExpertTier::stage_nvme_expert(const PlaneRuntime& pr, int exper
     const std::size_t align =
         std::max(pr.nvme_file->direct_align_bytes(), k_nvme_align_fallback_bytes);
     nvme_stage_align_bytes_ = align;
-    const std::size_t raw_off =
-        pr.nvme_offset_bytes + static_cast<std::size_t>(expert_id) * pr.stride_bytes;
+    const std::size_t raw_off = checked::add(
+        pr.nvme_offset_bytes,
+        checked::mul(checked::narrow<std::size_t>(expert_id), pr.stride_bytes));
     const std::size_t aligned_off = (raw_off / align) * align;
     const std::size_t lead = raw_off - aligned_off;
-    const std::size_t aligned_len = math::align_up(lead + pr.stride_bytes, align);
+    const std::size_t aligned_len = checked::round_up(checked::add(lead, pr.stride_bytes), align);
     std::byte* stage_base = nvme_stage_buffer(aligned_len);
     const os::DirectReadOp op{aligned_off, stage_base, aligned_len};
     pr.nvme_file->read_direct_batch(std::span<const os::DirectReadOp>(&op, 1));

@@ -703,6 +703,10 @@ void Inkling2Runtime::warm_batch_graphs(std::span<const int> slot_buckets,
                 prepare_batch(*this, {slots, rows, WarmHead::dense, taps});
             }
         }
+        state_->reset(stream_.get());
+        scratch_->reset_counters(stream_.get());
+        if (drafter_) drafter_->reset(stream_.get());
+        cuda::sync_setup(stream_.get());
     });
 }
 

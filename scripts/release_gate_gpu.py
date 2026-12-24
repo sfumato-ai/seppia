@@ -362,7 +362,7 @@ def parse_engine_telemetry(stderr_text: str) -> dict[str, Any]:
         out.update(zip(POOL_FIELDS, map(int, pools[0])))
     moe_matches = MOE_CACHE_RE.findall(stderr_text)
     if moe_matches:
-        res_s, tot_s = moe_matches[0]
+        res_s, tot_s = moe_matches[-1]
         out["moe_resident_slots"] = int(res_s)
         out["moe_total_experts"] = int(tot_s)
     backing = re.search(r"\bbacking=(file_mmap|pinned_ram)\b", stderr_text)

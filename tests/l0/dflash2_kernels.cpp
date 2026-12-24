@@ -1457,12 +1457,12 @@ void test_universal_q4_lm_head_topk(GpuContext& ctx) {
 }
 
 void test_compact_q4_vram_reserve_and_tiers(GpuContext& ctx) {
-    constexpr int k_h = 128, k_i = 256, k_nh = 2, k_nkvh = 1, k_hd = 64, k_v = 106496, k_rank = 128;
+    constexpr int k_h = 512, k_i = 512, k_nh = 8, k_nkvh = 2, k_hd = 64, k_v = 106496, k_rank = 128;
     constexpr int k_taps = 2, k_cgrp = 16, k_cproj = 2 * k_taps * (k_h / k_cgrp);
     test::TempDir tmp("dflash2_compact_q4_vram");
     test::write_text_file(tmp.child("config.json"), R"({
-      "architectures":["DFlash2DraftModel"],"hidden_size":128,"intermediate_size":256,
-      "num_hidden_layers":1,"num_attention_heads":2,"num_key_value_heads":1,"head_dim":64,
+      "architectures":["DFlash2DraftModel"],"hidden_size":512,"intermediate_size":512,
+      "num_hidden_layers":1,"num_attention_heads":8,"num_key_value_heads":2,"head_dim":64,
       "vocab_size":106496,"rms_norm_eps":1e-6,"rope_theta":10000.0,"sliding_window":64,
       "use_sliding_window":true,"is_causal":true,
       "dflash_config":{"block_size":8,"target_layer_ids":[0],"mask_token_id":106488,

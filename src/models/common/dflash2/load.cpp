@@ -798,7 +798,9 @@ const Candidate* choose_direct(const Layout& layout, std::size_t free_bytes,
         const auto& choice = candidate.choice;
         if (host && choice.host_codebooks != *host) continue;
         if (choice.load_peak_bytes <= free_bytes) return &candidate;
-        if (!smallest || choice.load_peak_bytes < smallest->choice.load_peak_bytes) {
+        if (!smallest ||
+            std::tie(choice.load_peak_bytes, choice.device_bytes) <
+                std::tie(smallest->choice.load_peak_bytes, smallest->choice.device_bytes)) {
             smallest = &candidate;
         }
     }

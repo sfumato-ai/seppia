@@ -200,6 +200,11 @@ gpu::ModelFootprint probe_footprint(const FootprintProbeInput& in) {
     fp.has_slot_checkpoints = gdn_layer_count(cfg) > 0 || kv::is_sealed(probe_kv_fmt);
     fp.bytes_per_checkpoint = fp.has_slot_checkpoints ? ckpt_bytes : std::size_t{0};
     fp.bytes_per_slot_state = std::max(fp.bytes_per_slot_state, ckpt_bytes);
+    fp.bytes_per_verify_row = estimate_spec_verify_row_bytes(cfg, probe_kv_fmt, 0);
+    const std::size_t hidden_bytes = static_cast<std::size_t>(std::max(1, cfg.hidden));
+    fp.decode_scratch_bytes =
+        std::max<std::size_t>(fp.decode_scratch_bytes,
+                              std::max<std::size_t>(std::size_t{64} << 20, hidden_bytes * 16384u));
     return fp;
 }
 

@@ -924,10 +924,13 @@ struct PlannerState {
             choice.base = choice.capacity;
 
             prepare_costs.resize(load_cost_count);
+            const int verify_rows =
+                std::max(pool_candidate.max_spec_verify_rows, pool_candidate.max_slots);
             const std::size_t working_bytes = sum_bytes(
                 {base_scratch_bytes, inventory.stage_bytes,
                  mul(pool_candidate.max_slots, footprint.bytes_per_slot_state),
                  mul(pool_candidate.checkpoint_slots, footprint.bytes_per_checkpoint),
+                 mul(verify_rows, footprint.bytes_per_verify_row),
                  mul(std::max(0, pool_candidate.neural_slots - 1), neural_ring_bytes)});
             charge_resource(prepare_costs, Phase::prepare, primary_resource, working_bytes);
             charge_resource(prepare_costs, Phase::prepare, primary_resource, initial_kv_bytes);
