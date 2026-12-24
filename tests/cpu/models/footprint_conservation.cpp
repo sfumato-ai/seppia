@@ -1586,13 +1586,12 @@ struct PrunedOracle {
 };
 
 PrunedOracle pruned_oracle(std::size_t rows, std::size_t cols) {
-    // Two bitplanes have padded rows, two are compact. Metadata has five aligned arrays.
     const auto padded = (rows + 15) / 16 * 16;
     const auto index = expected_aligned(padded * cols / 4) + 2 * expected_aligned(rows * cols / 8) +
                        expected_aligned(16 * rows) + expected_aligned(8 * rows) +
                        3 * expected_aligned(4 * rows) + 12 * cols;
-    // Fixed header and two top-64 buffers for eight rows across 512 CTAs.
-    const auto scratch = expected_aligned(804032) + 2 * 8 * 512 * 64 * 4 +
+    const auto b_planes_tiles = std::max<std::size_t>(32, cols / 256);
+    const auto scratch = expected_aligned(279744) + b_planes_tiles * 16384 + 2 * 8 * 512 * 64 * 4 +
                          expected_aligned(32 * rows) + 2 * expected_aligned(12 * rows);
     return {index, scratch};
 }
@@ -1601,7 +1600,7 @@ void test_pruned_layout() {
     namespace pruned = kernels::head::pruned;
     using F = weights::DenseFormat;
     using L = weights::DenseLayout;
-    for (const int width : {256, 511, 512, 513, 768, 2304, 8192, 8448}) {
+    for (const int width : {256, 511, 512, 513, 768, 2304, 8192, 8320, 8448, 12288}) {
         for (const int rows : {0, 1, 15, 16, 17, 63, 64, 65, 200058, 200064, 201024}) {
             for (const int vocab : {0, 16, 65, 200058, 210000}) {
                 for (const auto fmt : {F::fp8, F::fp8_block, F::nvfp4, F::q6_k, F::exl3}) {
@@ -1609,7 +1608,7 @@ void test_pruned_layout() {
                         const weights::Dense head{.rows = rows, .cols = width, .format = fmt,
                                                   .layout = layout};
                         const auto alloc = pruned::allocation(head, vocab);
-                        const bool eligible = width >= 512 && width <= 8192 && width % 256 == 0 &&
+                        const bool eligible = width >= 512 && width % 256 == 0 &&
                             (fmt == F::q6_k ||
                              ((fmt == F::fp8 || fmt == F::nvfp4) && layout == L::row_major));
                         const int count = eligible ? std::min(vocab, rows) : 0;

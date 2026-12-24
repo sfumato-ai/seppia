@@ -141,70 +141,43 @@ __device__ __forceinline__ float finish_s8_dot(int32_t acc_hi, int32_t acc_lo, i
     return delta * static_cast<float>(2 * (128 * acc_hi + acc_lo) - sum_q);
 }
 
+__device__ __forceinline__ void mma_s8_plane_step(int32_t (&acc)[4], const uint32_t (&w)[4],
+                                                  uint2 bp, int shift) {
+    const uint32_t a[4] = {
+        unpack_4bits_to_s8x4(w[0], shift),
+        unpack_4bits_to_s8x4(w[1], shift),
+        unpack_4bits_to_s8x4(w[2], shift),
+        unpack_4bits_to_s8x4(w[3], shift),
+    };
+    mma_m16n8k32_s8(acc, a, bp.x, bp.y);
+}
+
 template <int k_b_lanes>
 __device__ __forceinline__ void mma_s8_plane_accum(int32_t (&acc)[4], const uint32_t (&w)[4],
                                                    const uint2 (&b_tile)[8][k_b_lanes], int lane) {
 #pragma unroll
     for (int s = 0; s < 8; ++s) {
-        const int sh = s * 4;
-        const uint32_t a[4] = {
-            unpack_4bits_to_s8x4(w[0], sh),
-            unpack_4bits_to_s8x4(w[1], sh),
-            unpack_4bits_to_s8x4(w[2], sh),
-            unpack_4bits_to_s8x4(w[3], sh),
-        };
         const uint2 bp = (lane < k_b_lanes) ? b_tile[s][lane] : make_uint2(0u, 0u);
-        mma_m16n8k32_s8(acc, a, bp.x, bp.y);
+        mma_s8_plane_step(acc, w, bp, s * 4);
     }
 }
 
-template <int k_b_lanes>
+template <int k_b_lanes, bool k_unroll = true>
 __device__ __forceinline__ void mma_s8_plane_accum_gmem(int32_t (&acc)[4], const uint32_t (&w)[4],
                                                         const uint2* __restrict__ b_tile,
                                                         int lane) {
+    if constexpr (k_unroll) {
 #pragma unroll
-    for (int s = 0; s < 8; ++s) {
-        const int sh = s * 4;
-        const uint32_t a[4] = {
-            unpack_4bits_to_s8x4(w[0], sh),
-            unpack_4bits_to_s8x4(w[1], sh),
-            unpack_4bits_to_s8x4(w[2], sh),
-            unpack_4bits_to_s8x4(w[3], sh),
-        };
-        const uint2 bp = (lane < k_b_lanes) ? b_tile[s * 32 + lane] : make_uint2(0u, 0u);
-        mma_m16n8k32_s8(acc, a, bp.x, bp.y);
-    }
-}
-
-template <int k_b_lanes>
-__device__ __forceinline__ void mma_s8_plane_accum_3planes_gmem(
-    int32_t (&c0)[4], int32_t (&c1)[4], int32_t (&c2)[4], const uint32_t (&w0)[4],
-    const uint32_t (&w1)[4], const uint32_t (&w2)[4], const uint2* __restrict__ b_tile, int lane) {
-#pragma unroll
-    for (int s = 0; s < 8; ++s) {
-        const int sh = s * 4;
-        const uint2 bp = (lane < k_b_lanes) ? b_tile[s * 32 + lane] : make_uint2(0u, 0u);
-        const uint32_t a0[4] = {
-            unpack_4bits_to_s8x4(w0[0], sh),
-            unpack_4bits_to_s8x4(w0[1], sh),
-            unpack_4bits_to_s8x4(w0[2], sh),
-            unpack_4bits_to_s8x4(w0[3], sh),
-        };
-        mma_m16n8k32_s8(c0, a0, bp.x, bp.y);
-        const uint32_t a1[4] = {
-            unpack_4bits_to_s8x4(w1[0], sh),
-            unpack_4bits_to_s8x4(w1[1], sh),
-            unpack_4bits_to_s8x4(w1[2], sh),
-            unpack_4bits_to_s8x4(w1[3], sh),
-        };
-        mma_m16n8k32_s8(c1, a1, bp.x, bp.y);
-        const uint32_t a2[4] = {
-            unpack_4bits_to_s8x4(w2[0], sh),
-            unpack_4bits_to_s8x4(w2[1], sh),
-            unpack_4bits_to_s8x4(w2[2], sh),
-            unpack_4bits_to_s8x4(w2[3], sh),
-        };
-        mma_m16n8k32_s8(c2, a2, bp.x, bp.y);
+        for (int s = 0; s < 8; ++s) {
+            const uint2 bp = (lane < k_b_lanes) ? b_tile[s * 32 + lane] : make_uint2(0u, 0u);
+            mma_s8_plane_step(acc, w, bp, s * 4);
+        }
+    } else {
+#pragma unroll 1
+        for (int s = 0; s < 8; ++s) {
+            const uint2 bp = (lane < k_b_lanes) ? b_tile[s * 32 + lane] : make_uint2(0u, 0u);
+            mma_s8_plane_step(acc, w, bp, s * 4);
+        }
     }
 }
 
@@ -1970,11 +1943,7 @@ pass1_plane012_b1_wide_kernel(int m_count, const uint4* __restrict__ plane01,
 }
 
 template <int H, int k_warps>
-#if defined(__CUDACC_VER_MAJOR__) && __CUDACC_VER_MAJOR__ < 13
-__global__ void __launch_bounds__(k_warps * 32, (k_warps == 4) ? 6 : (H == 0 ? 3 : 4))
-#else
 __global__ void __launch_bounds__(k_warps * 32, (k_warps == 4) ? 6 : 4)
-#endif
 pass1_plane012_s8_wide_kernel(int m_count, const uint4* __restrict__ plane01,
                               const uint2* __restrict__ plane2, const float2* __restrict__ meta01,
                               const float* __restrict__ meta2, int rows, int cols,
@@ -1995,13 +1964,8 @@ pass1_plane012_s8_wide_kernel(int m_count, const uint4* __restrict__ plane01,
     }
     __syncthreads();
 
-    const auto* b_s8 = reinterpret_cast<const uint2*>(hdr_b_planes(hdr));
     const int warp = tid >> 5;
     const int lane = tid & 31;
-    const int g = lane >> 2;
-    const int t = lane & 3;
-    const int grp = warp;
-    const uint64_t pol = l2::policy<l2::Evict::first>();
 
     float best_e = -CUDART_INF_F;
     int32_t best_r = -1;
@@ -2010,15 +1974,6 @@ pass1_plane012_s8_wide_kernel(int m_count, const uint4* __restrict__ plane01,
     const int step_tiles = static_cast<int>(gridDim.x);
 
     for (int tile_idx = static_cast<int>(blockIdx.x); tile_idx < n_tiles; tile_idx += step_tiles) {
-        const uint4* tile = plane01 + static_cast<std::size_t>(tile_idx) * (htiles * 64);
-        const int r0 = tile_idx * 16;
-        const int ra = r0 + g;
-        const int rb = r0 + g + 8;
-        const bool la = (ra < rows);
-        const bool lb = (rb < rows);
-        const uint2* p2a = plane2 + static_cast<std::size_t>(la ? ra : 0) * (htiles * 4);
-        const uint2* p2b = plane2 + static_cast<std::size_t>(lb ? rb : 0) * (htiles * 4);
-
         int32_t c0[4] = {0, 0, 0, 0};
         int32_t c1[4] = {0, 0, 0, 0};
         int32_t c2[4] = {0, 0, 0, 0};
@@ -2026,36 +1981,74 @@ pass1_plane012_s8_wide_kernel(int m_count, const uint4* __restrict__ plane01,
 #pragma unroll 1
         for (int kt0 = 0; kt0 < htiles; kt0 += k_kt_blk) {
             const int cur_kt = min(k_kt_blk, htiles - kt0);
-            for (int k = warp; k < cur_kt; k += k_warps) {
-                const int kt = kt0 + k;
-                const uint4* pt = tile + kt * 64;
-                s_w0[k][lane] = l2::ld_stream_256b<l2::Evict::first>(pt + lane, pol);
-                s_w1[k][lane] = l2::ld_stream_256b<l2::Evict::first>(pt + 32 + lane, pol);
-                s_w2a[k][lane] = la ? ld_u2_stream(p2a + kt * 4 + t, pol) : make_uint2(0u, 0u);
-                s_w2b[k][lane] = lb ? ld_u2_stream(p2b + kt * 4 + t, pol) : make_uint2(0u, 0u);
+            {
+                const uint64_t pol = l2::policy<l2::Evict::first>();
+                const uint4* const tile =
+                    plane01 + static_cast<std::size_t>(tile_idx) * (htiles * 64);
+                const int r0 = tile_idx * 16;
+                const int g = lane >> 2;
+                const int t = lane & 3;
+                const int ra = r0 + g;
+                const int rb = r0 + g + 8;
+                const bool la = (ra < rows);
+                const bool lb = (rb < rows);
+                const uint2* const p2a =
+                    plane2 + static_cast<std::size_t>(la ? ra : 0) * (htiles * 4);
+                const uint2* const p2b =
+                    plane2 + static_cast<std::size_t>(lb ? rb : 0) * (htiles * 4);
+                const auto load_k = [&](int k) {
+                    const int kt = kt0 + k;
+                    const uint4* pt = tile + kt * 64;
+                    s_w0[k][lane] = l2::ld_stream_256b<l2::Evict::first>(pt + lane, pol);
+                    s_w1[k][lane] = l2::ld_stream_256b<l2::Evict::first>(pt + 32 + lane, pol);
+                    s_w2a[k][lane] = la ? ld_u2_stream(p2a + kt * 4 + t, pol) : make_uint2(0u, 0u);
+                    s_w2b[k][lane] = lb ? ld_u2_stream(p2b + kt * 4 + t, pol) : make_uint2(0u, 0u);
+                };
+                if constexpr (k_kt_blk <= k_warps) {
+                    if (warp < cur_kt) load_k(warp);
+                } else {
+#pragma unroll 1
+                    for (int k = warp; k < cur_kt; k += k_warps) load_k(k);
+                }
             }
             __syncthreads();
 
-            if (grp * 4 < m_count) {
+            if (warp * 4 < m_count) {
+                const auto* b_s8 = reinterpret_cast<const uint2*>(hdr_b_planes(hdr));
 #pragma unroll 1
                 for (int k = 0; k < cur_kt; ++k) {
-                    const int kt = kt0 + k;
-                    const uint4 w0 = s_w0[k][lane];
-                    const uint4 w1 = s_w1[k][lane];
-                    const uint2 w2a = s_w2a[k][lane];
-                    const uint2 w2b = s_w2b[k][lane];
-                    const uint32_t a0[4] = {w0.x, w0.y, w0.z, w0.w};
-                    const uint32_t a1[4] = {w1.x, w1.y, w1.z, w1.w};
-                    const uint32_t a2[4] = {w2a.x, w2b.x, w2a.y, w2b.y};
-                    const uint2* bt = b_s8 + static_cast<std::size_t>(grp * htiles + kt) * 256;
-                    mma_s8_plane_accum_3planes_gmem<32>(c0, c1, c2, a0, a1, a2, bt, lane);
+                    const uint2* bt =
+                        b_s8 + static_cast<std::size_t>(warp * htiles + kt0 + k) * 256;
+                    {
+                        const uint4 w0 = s_w0[k][lane];
+                        const uint32_t a0[4] = {w0.x, w0.y, w0.z, w0.w};
+                        mma_s8_plane_accum_gmem<32, false>(c0, a0, bt, lane);
+                    }
+                    {
+                        const uint4 w1 = s_w1[k][lane];
+                        const uint32_t a1[4] = {w1.x, w1.y, w1.z, w1.w};
+                        mma_s8_plane_accum_gmem<32, false>(c1, a1, bt, lane);
+                    }
+                    {
+                        const uint2 w2a = s_w2a[k][lane];
+                        const uint2 w2b = s_w2b[k][lane];
+                        const uint32_t a2[4] = {w2a.x, w2b.x, w2a.y, w2b.y};
+                        mma_s8_plane_accum_gmem<32, false>(c2, a2, bt, lane);
+                    }
                 }
             }
             __syncthreads();
         }
 
-        const int m = grp * 4 + t;
+        const int g = lane >> 2;
+        const int t = lane & 3;
+        const int m = warp * 4 + t;
         if (m < m_count) {
+            const int r0 = tile_idx * 16;
+            const int ra = r0 + g;
+            const int rb = r0 + g + 8;
+            const bool la = (ra < rows);
+            const bool lb = (rb < rows);
             const float2 m01a = la ? __ldg(meta01 + ra) : make_float2(0.0f, 0.0f);
             const float2 m01b = lb ? __ldg(meta01 + rb) : make_float2(0.0f, 0.0f);
             const float a2a = la ? __ldg(meta2 + ra) : 0.0f;
@@ -2074,7 +2067,8 @@ pass1_plane012_s8_wide_kernel(int m_count, const uint4* __restrict__ plane01,
     }
 
     warp_reduce_best<4>(best_e, best_r);
-    const int m = grp * 4 + t;
+    const int g = lane >> 2;
+    const int m = warp * 4 + (lane & 3);
     if (g == 0 && m < m_count) {
         hdr->cta_cand_est[m][blockIdx.x] = best_e;
         hdr->cta_cand_row[m][blockIdx.x] = best_r;
@@ -3622,23 +3616,24 @@ void launch_pipeline_h(const __nv_bfloat16* x_bf16, int m, int top_k, float soft
         const int target_ctas = std::max(pass1_ctas, current_device_caps().sms * 4);
         const int wide_ctas = std::min(k_max_ctas, std::min(n_tiles, target_ctas));
         const dim3 wide_grid(static_cast<unsigned>(std::max(1, wide_ctas)));
+        constexpr int k_wide_h = (H > 0) ? H : 0;
         if (use_s8) {
             if (m <= 16) {
-                pass1_plane012_s8_wide_kernel<H, 4><<<wide_grid, 128, 0, stream>>>(
+                pass1_plane012_s8_wide_kernel<k_wide_h, 4><<<wide_grid, 128, 0, stream>>>(
                     m, p01, p2, m01, idx.meta2, rows, idx.cols, sv.hdr, sv.est);
             } else {
-                pass1_plane012_s8_wide_kernel<H, 8><<<wide_grid, 256, 0, stream>>>(
+                pass1_plane012_s8_wide_kernel<k_wide_h, 8><<<wide_grid, 256, 0, stream>>>(
                     m, p01, p2, m01, idx.meta2, rows, idx.cols, sv.hdr, sv.est);
             }
         } else {
             if (m <= 16) {
-                pass1_plane012_b1_wide_kernel<H, 2><<<wide_grid, 256, 0, stream>>>(
+                pass1_plane012_b1_wide_kernel<k_wide_h, 2><<<wide_grid, 256, 0, stream>>>(
                     m, p01, p2, m01, idx.meta2, rows, idx.cols, sv.hdr, sv.est);
             } else if (m <= 24) {
-                pass1_plane012_b1_wide_kernel<H, 3><<<wide_grid, 256, 0, stream>>>(
+                pass1_plane012_b1_wide_kernel<k_wide_h, 3><<<wide_grid, 256, 0, stream>>>(
                     m, p01, p2, m01, idx.meta2, rows, idx.cols, sv.hdr, sv.est);
             } else {
-                pass1_plane012_b1_wide_kernel<H, 4><<<wide_grid, 256, 0, stream>>>(
+                pass1_plane012_b1_wide_kernel<k_wide_h, 4><<<wide_grid, 256, 0, stream>>>(
                     m, p01, p2, m01, idx.meta2, rows, idx.cols, sv.hdr, sv.est);
             }
         }
@@ -3650,11 +3645,11 @@ void launch_pipeline_h(const __nv_bfloat16* x_bf16, int m, int top_k, float soft
         CUDA_CHECK(cudaGetLastError());
         const dim3 ref_grid(static_cast<unsigned>(std::max(1, wide_ctas)));
         if (use_s8) {
-            refine_plane3_s8_wide_kernel<H><<<ref_grid, 256, 0, stream>>>(
+            refine_plane3_s8_wide_kernel<k_wide_h><<<ref_grid, 256, 0, stream>>>(
                 m, p3, m3, rows, idx.cols, sv.hdr, sv.est, sv.surv3_rows, sv.surv3_masks,
                 sv.surv4_rows, sv.surv4_masks);
         } else {
-            refine_plane3_b1_wide_kernel<H><<<ref_grid, 256, 0, stream>>>(
+            refine_plane3_b1_wide_kernel<k_wide_h><<<ref_grid, 256, 0, stream>>>(
                 m, p3, m3, rows, idx.cols, sv.hdr, sv.est, sv.surv3_rows, sv.surv3_masks,
                 sv.surv4_rows, sv.surv4_masks);
         }

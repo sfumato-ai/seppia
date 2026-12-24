@@ -3293,7 +3293,7 @@ void Qwen4Runtime::forward_step(nn::Ctx& c, const StepGraphKey& key,
         const bool need_wide_ws = max_chunk > kernels::head::pruned::k_max_rows;
         auto wide_ws_buf = need_wide_ws
                                ? c.alloc_ws(kernels::head::pruned::workspace_bytes(
-                                     max_chunk, model_.vocab_size))
+                                     max_chunk, model_.vocab_size, hidden))
                                : nn::Workspace{};
         if (c.is_measuring()) return;
         const kernels::head::pruned::Workspace pws =
