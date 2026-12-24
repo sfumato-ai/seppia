@@ -2072,48 +2072,48 @@ bool test_wave_r6a_extreme_temp_and_all_neg_inf(GpuContext& ctx, bool fast) {
 }
 
 bool test_lm_head_vocab_strip_rows128(const GpuContext& ctx, Rng& rng, bool fast) {
-    const int k_rows = fast ? 72 : 128;
-    const int k_vocab_strip_test = fast ? (16384 + 128) : (16384 + 257);
+    const int rows = fast ? 72 : 128;
+    const int vocab_strip_test = fast ? (16384 + 128) : (16384 + 257);
     constexpr int k_hidden = 256;
     constexpr std::size_t k_blas_ws_bytes = std::size_t{4} << 20;
 
-    std::vector<__nv_bfloat16> h_x(sz(k_rows, k_hidden));
-    std::vector<__nv_bfloat16> h_w(sz(k_vocab_strip_test, k_hidden));
+    std::vector<__nv_bfloat16> h_x(sz(rows, k_hidden));
+    std::vector<__nv_bfloat16> h_w(sz(vocab_strip_test, k_hidden));
     for (auto& v : h_x) v = __float2bfloat16_rn(static_cast<float>(0.35 * rng.normal()));
     for (auto& v : h_w) v = __float2bfloat16_rn(static_cast<float>(0.25 * rng.normal()));
 
     DeviceArray<__nv_bfloat16> d_x(h_x), d_w_bf16(h_w);
-    DeviceArray<uint8_t> d_w_fp8(sz(k_vocab_strip_test, k_hidden));
-    DeviceArray<float> d_sc_fp8(k_vocab_strip_test);
-    kernels::dense::quantize_fp8_rows(d_w_bf16.get(), k_vocab_strip_test, k_hidden, d_w_fp8.get(),
+    DeviceArray<uint8_t> d_w_fp8(sz(vocab_strip_test, k_hidden));
+    DeviceArray<float> d_sc_fp8(vocab_strip_test);
+    kernels::dense::quantize_fp8_rows(d_w_bf16.get(), vocab_strip_test, k_hidden, d_w_fp8.get(),
                                       d_sc_fp8.get(), ctx.stream.get());
 
-    DeviceArray<uint8_t> d_w_q8(sz(k_vocab_strip_test, k_hidden / 32) * 34u);
-    kernels::dense::pack_bf16_to_q8_0(d_w_bf16.get(), k_vocab_strip_test, k_hidden, d_w_q8.get(),
+    DeviceArray<uint8_t> d_w_q8(sz(vocab_strip_test, k_hidden / 32) * 34u);
+    kernels::dense::pack_bf16_to_q8_0(d_w_bf16.get(), vocab_strip_test, k_hidden, d_w_q8.get(),
                                       ctx.stream.get());
 
-    DeviceArray<uint8_t> d_w_i8(fast ? 0 : sz(k_vocab_strip_test, k_hidden));
-    DeviceArray<float> d_sc_i8(fast ? 0 : sz(k_vocab_strip_test));
+    DeviceArray<uint8_t> d_w_i8(fast ? 0 : sz(vocab_strip_test, k_hidden));
+    DeviceArray<float> d_sc_i8(fast ? 0 : sz(vocab_strip_test));
     DeviceArray<uint8_t> d_w_q4_s8tc(
         fast ? 0
-             : kernels::dense::s8tc_matrix_bytes(weights::DenseFormat::q4_0, k_vocab_strip_test,
+             : kernels::dense::s8tc_matrix_bytes(weights::DenseFormat::q4_0, vocab_strip_test,
                                                  k_hidden));
-    DeviceArray<int32_t> d_row_map(fast ? 0 : sz(k_vocab_strip_test));
+    DeviceArray<int32_t> d_row_map(fast ? 0 : sz(vocab_strip_test));
     if (!fast) {
-        kernels::dense::quantize_int8_rows(d_w_bf16.get(), k_vocab_strip_test, k_hidden,
+        kernels::dense::quantize_int8_rows(d_w_bf16.get(), vocab_strip_test, k_hidden,
                                            d_w_i8.get(), d_sc_i8.get(), ctx.stream.get());
 
         weights::Dense w_bf_desc{};
         w_bf_desc.data = d_w_bf16.get();
-        w_bf_desc.rows = k_vocab_strip_test;
+        w_bf_desc.rows = vocab_strip_test;
         w_bf_desc.cols = k_hidden;
         w_bf_desc.format = weights::DenseFormat::bf16;
         kernels::dense::pack_dense_to_q4_0_s8tc_chunked(w_bf_desc, d_w_q4_s8tc.get(),
                                                         ctx.stream.get());
 
-        std::vector<int32_t> h_row_map(sz(k_vocab_strip_test));
-        for (int r = 0; r < k_vocab_strip_test; ++r) {
-            h_row_map[sz(r)] = k_vocab_strip_test - 1 - r;
+        std::vector<int32_t> h_row_map(sz(vocab_strip_test));
+        for (int r = 0; r < vocab_strip_test; ++r) {
+            h_row_map[sz(r)] = vocab_strip_test - 1 - r;
         }
         d_row_map.upload(h_row_map);
     }
@@ -2127,12 +2127,12 @@ bool test_lm_head_vocab_strip_rows128(const GpuContext& ctx, Rng& rng, bool fast
         {"fp8",
          {.data = d_w_fp8.get(),
           .scales = d_sc_fp8.get(),
-          .rows = k_vocab_strip_test,
+          .rows = vocab_strip_test,
           .cols = k_hidden,
           .format = weights::DenseFormat::fp8}},
         {"q8_0",
          {.data = d_w_q8.get(),
-          .rows = k_vocab_strip_test,
+          .rows = vocab_strip_test,
           .cols = k_hidden,
           .format = weights::DenseFormat::q8_0}},
     };
@@ -2140,12 +2140,12 @@ bool test_lm_head_vocab_strip_rows128(const GpuContext& ctx, Rng& rng, bool fast
         cases.push_back({"int8",
                          {.data = d_w_i8.get(),
                           .scales = d_sc_i8.get(),
-                          .rows = k_vocab_strip_test,
+                          .rows = vocab_strip_test,
                           .cols = k_hidden,
                           .format = weights::DenseFormat::int8}});
         cases.push_back({"q4_0_s8tc",
                          {.data = d_w_q4_s8tc.get(),
-                          .rows = k_vocab_strip_test,
+                          .rows = vocab_strip_test,
                           .cols = k_hidden,
                           .format = weights::DenseFormat::q4_0,
                           .layout = weights::DenseLayout::s8tc_16x32}});
@@ -2153,40 +2153,40 @@ bool test_lm_head_vocab_strip_rows128(const GpuContext& ctx, Rng& rng, bool fast
                          {.data = d_w_i8.get(),
                           .scales = d_sc_i8.get(),
                           .row_map = d_row_map.get(),
-                          .rows = k_vocab_strip_test,
+                          .rows = vocab_strip_test,
                           .cols = k_hidden,
                           .format = weights::DenseFormat::int8}});
     }
 
     const std::size_t full_dequant_bytes =
-        sz(k_vocab_strip_test, k_hidden) * sizeof(__nv_bfloat16);
+        sz(vocab_strip_test, k_hidden) * sizeof(__nv_bfloat16);
     const std::size_t max_strip_scratch_bytes =
         sz(16384, k_hidden) * sizeof(__nv_bfloat16) + k_blas_ws_bytes + 4096u;
-    DeviceArray<__nv_bfloat16> d_ref_w(sz(k_vocab_strip_test, k_hidden));
-    DeviceArray<float> d_got(sz(k_rows, k_vocab_strip_test));
-    DeviceArray<float> d_ref(sz(k_rows, k_vocab_strip_test));
+    DeviceArray<__nv_bfloat16> d_ref_w(sz(vocab_strip_test, k_hidden));
+    DeviceArray<float> d_got(sz(rows, vocab_strip_test));
+    DeviceArray<float> d_ref(sz(rows, vocab_strip_test));
     DeviceArray<uint8_t> d_blas_ws(k_blas_ws_bytes);
 
     bool ok = true;
     for (const HeadStripCase& tc : cases) {
         const nn::HeadPath path = nn::pick_head_path(
-            tc.w, k_rows, ctx.facts, ctx.paths, kernels::blas::supports_mxfp8_gemm());
+            tc.w, rows, ctx.facts, ctx.paths, kernels::blas::supports_mxfp8_gemm());
         SEPPIA_TEST_EQ(path, nn::HeadPath::bf16_dequant);
 
         const nn::LmHead head{tc.w, &ctx.facts, &ctx.paths, k_blas_ws_bytes};
         nn::Ctx mc = nn::Ctx::measure();
-        head.forward(mc, {nullptr, k_rows, k_hidden}, {nullptr, k_rows, k_vocab_strip_test});
+        head.forward(mc, {nullptr, rows, k_hidden}, {nullptr, rows, vocab_strip_test});
         SEPPIA_TEST_CHECK(mc.total_bytes() < full_dequant_bytes + k_blas_ws_bytes);
         SEPPIA_TEST_CHECK(mc.total_bytes() <= max_strip_scratch_bytes);
 
         cuda::Arena scratch(mc.total_bytes());
         nn::Ctx c = nn::Ctx::over(scratch.at(0), scratch.capacity_bytes(), ctx.stream.get());
-        head.forward(c, {d_x.get(), k_rows, k_hidden},
-                     {d_got.get(), k_rows, k_vocab_strip_test});
+        head.forward(c, {d_x.get(), rows, k_hidden},
+                     {d_got.get(), rows, vocab_strip_test});
 
         kernels::dense::dequant_rows(tc.w, d_ref_w.get(), ctx.stream.get());
         kernels::blas::bf16_gemm(d_x.get(), k_hidden, d_ref_w.get(), k_hidden, d_ref.get(),
-                                 k_vocab_strip_test, true, k_rows, k_vocab_strip_test, k_hidden,
+                                 vocab_strip_test, true, rows, vocab_strip_test, k_hidden,
                                  d_blas_ws.get(), d_blas_ws.bytes(), ctx.stream.get(),
                                  ctx.paths.prefill_gemm, ctx.facts.sms);
         ctx.sync();

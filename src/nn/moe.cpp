@@ -335,10 +335,9 @@ void run_prefill_routed_impl(const MoE& self, Ctx& c, Tensor<const __nv_bfloat16
 
     const auto* x_u16 = reinterpret_cast<const std::uint16_t*>(x.data);
     auto* down_u16 = reinterpret_cast<std::uint16_t*>(down_out.data);
-    const bool exl3_v2_eligible =
+    const bool use_exl3_v2 =
         !use_stage && !has_lora_up &&
         kernels::moe::exl3_prefill_v2_supported(self.experts, self.shape);
-    const bool use_exl3_v2 = exl3_v2_eligible;
     const kernels::moe::LaunchPolicy pol = moe_policy(f, p);
     const bool use_mxfp4_w4a8 =
         !use_exl3_v2 && !has_lora_up && !has_lora_down &&

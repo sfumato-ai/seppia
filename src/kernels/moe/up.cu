@@ -502,9 +502,7 @@ UpPath pick_up_path(const Expert& expert, int m, const Shape& shape, const float
     }
     if (gated_swiglu && expert.w13_format != ExpertFormat::nvfp4 &&
         !(detail::is_fast_expert_format(expert.w13_format) && expert.w13_factor != nullptr) &&
-        (shape.tile_spec() != MoeTileSpec::generic ||
-         (detail::is_accelerated_decode_moe_fmt(expert.w13_format) && shape.hidden > 0 &&
-          shape.inter > 0 && (shape.hidden % 32) == 0 && (shape.inter % 32) == 0))) {
+        shape.tile_spec() != MoeTileSpec::generic && m <= k_max_m) {
         return UpPath::fast_tile;
     }
     return UpPath::runtime;
@@ -528,18 +526,14 @@ void up(const uint16_t* x_bf16, int m, const int32_t* idx, const Expert& expert,
             detail::up_iq_dp4a(x_bf16, m, idx, expert, out_bf16, *ws, policy, stream, shape);
             return;
         case UpPath::fast_tile:
-            if (shape.tile_spec() != MoeTileSpec::generic) {
-                dispatch_tile_spec(shape, "moe::up: unsupported MoE shape", [&](auto dims) {
-                    using D = decltype(dims);
-                    dispatch_bool(shape.softcap_act, [&](auto soft_c) {
-                        up_impl<D::k_h, D::k_i, D::k_experts, decltype(soft_c)::value>(
-                            x_bf16, m, idx, expert, out_bf16, policy, stream, delta_gu,
-                            shape.swiglu_limit);
-                    });
+            dispatch_tile_spec(shape, "moe::up: unsupported MoE shape", [&](auto dims) {
+                using D = decltype(dims);
+                dispatch_bool(shape.softcap_act, [&](auto soft_c) {
+                    up_impl<D::k_h, D::k_i, D::k_experts, decltype(soft_c)::value>(
+                        x_bf16, m, idx, expert, out_bf16, policy, stream, delta_gu,
+                        shape.swiglu_limit);
                 });
-                return;
-            }
-            up_runtime(x_bf16, m, idx, expert, out_bf16, policy, shape, stream, delta_gu);
+            });
             return;
         case UpPath::runtime:
             if (detail::is_accelerated_decode_moe_fmt(expert.w13_format) && delta_gu == nullptr) {

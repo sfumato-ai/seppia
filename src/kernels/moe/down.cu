@@ -576,17 +576,12 @@ void down_dispatch(const uint16_t* act_bf16, int m, const int32_t* idx, const fl
             detail::down_iq_dp4a(act_bf16, m, idx, wts, expert, out_f32, ws, policy, stream, shape);
             return;
         case DownPath::fast_tile:
-            if (shape.tile_spec() != MoeTileSpec::generic && m <= k_max_m) {
-                dispatch_tile_spec(shape, err, [&](auto dims) {
-                    using D = decltype(dims);
-                    down_impl<D::k_h, D::k_i, D::k_experts>(act_bf16, m, idx, wts, expert, conv_w,
-                                                            conv_state, out_f32, conv_hist_f32,
-                                                            tree_mask, ws, policy, stream);
-                });
-                return;
-            }
-            down_runtime(act_bf16, m, idx, wts, expert, conv_w, conv_state, out_f32, conv_hist_f32,
-                         tree_mask, policy, shape, stream);
+            dispatch_tile_spec(shape, err, [&](auto dims) {
+                using D = decltype(dims);
+                down_impl<D::k_h, D::k_i, D::k_experts>(act_bf16, m, idx, wts, expert, conv_w,
+                                                        conv_state, out_f32, conv_hist_f32,
+                                                        tree_mask, ws, policy, stream);
+            });
             return;
         case DownPath::runtime:
             if (detail::is_accelerated_decode_moe_fmt(expert.w2_format) && conv_w == nullptr) {
@@ -628,9 +623,7 @@ DownPath pick_down_path(const Expert& expert, int m, const Shape& shape, const f
     }
     if (expert.w2_format != ExpertFormat::nvfp4 &&
         !(detail::is_fast_expert_format(expert.w2_format) && expert.w2_factor != nullptr) &&
-        (shape.tile_spec() != MoeTileSpec::generic ||
-         (detail::is_accelerated_decode_moe_fmt(expert.w2_format) && shape.hidden > 0 &&
-          shape.inter > 0 && (shape.hidden % 32) == 0 && (shape.inter % 32) == 0))) {
+        shape.tile_spec() != MoeTileSpec::generic && m <= k_max_m) {
         return DownPath::fast_tile;
     }
     return DownPath::runtime;

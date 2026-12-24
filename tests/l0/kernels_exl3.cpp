@@ -937,9 +937,6 @@ void test_moe_v2_gt512_experts_wave_chunk_and_lru_cache(const gpu::Facts& facts,
                                            bits, stream);
         kdense::exl3_repack_strips_batched(d_w2_raw.get(), d_w2_res.get(), experts, hidden, inter,
                                            bits, stream);
-        CUDA_CHECK(cudaStreamSynchronize(stream));
-        const auto h_w13_rep = d_w13_res.download();
-        const auto h_w2_rep = d_w2_res.download();
 
         DeviceArray<uint16_t> d_w13_suh(h_w13_suh), d_w13_svh_res(h_w13_svh);
         DeviceArray<uint16_t> d_w2_suh_res(h_w2_suh), d_w2_svh_res(h_w2_svh);
