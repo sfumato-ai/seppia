@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import platform
 import re
 import shlex
 import shutil
@@ -159,6 +160,7 @@ def step_lint(base: str | None = None) -> None:
         "scripts/test_new_model.py",
         "scripts/test_check_refactor_parity.py",
         "scripts/test_check_spills.py",
+        "scripts/test_check_isa_isolation.py",
         "scripts/test_check_dead_kernels.py",
         "scripts/test_check_cuda_sanitizers.py",
         "scripts/test_allocation_trace.py",
@@ -178,6 +180,29 @@ def step_lint(base: str | None = None) -> None:
         self_tests.append("scripts/test_profile_mem.py")
     for self_test in self_tests:
         _run([py, self_test])
+
+
+def _maybe_check_isa_isolation(build_dir: Path) -> None:
+    if not sys.platform.startswith("linux") or platform.machine().lower() not in ("x86_64", "amd64"):
+        return
+    import check_isa_isolation as isa
+
+    spill_obj_dir = build_dir / isa.SPILL_OBJ_REL
+    in_ci = bool(os.environ.get("CI"))
+    if not spill_obj_dir.is_dir():
+        if not in_ci:
+            return
+    if not shutil.which("objdump") or not shutil.which("nm"):
+        if not in_ci:
+            print("SKIPPED ISA isolation check (missing objdump or nm)", flush=True)
+            return
+    elif not in_ci:
+        all_objs = all((spill_obj_dir / name).is_file() for name in isa.SPILL_OBJ_POLICIES)
+        has_bin = any((build_dir / cand).is_file() for cand in isa.CANDIDATE_LINKED_BINS)
+        if not all_objs or not has_bin:
+            print("SKIPPED ISA isolation check (partial build)", flush=True)
+            return
+    _run([sys.executable, "scripts/check_isa_isolation.py", "--build", str(build_dir)])
 
 
 def _spills_cmd(build_dir: Path, baseline: str | None) -> list[str]:
@@ -215,7 +240,17 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--mode", choices=("lint", "cpu", "gpu", "auto"), default="auto")
     ap.add_argument(
         "--step",
-        choices=("lint", "ctest-cpu", "ctest-mt", "spills", "dead-kernels", "ctest-l0", "gpu", "release-gpu"),
+        choices=(
+            "lint",
+            "ctest-cpu",
+            "ctest-mt",
+            "isa-isolation",
+            "spills",
+            "dead-kernels",
+            "ctest-l0",
+            "gpu",
+            "release-gpu",
+        ),
         default=None,
     )
     ap.add_argument("--build", default="build", help="CMake build directory (default: build)")
@@ -260,7 +295,12 @@ def main(argv: list[str] | None = None) -> int:
         step_lint(args.base)
         return 0
     if args.step == "ctest-cpu":
+        if not args.filter:
+            _maybe_check_isa_isolation(build_dir)
         _ctest_zero_skip(build_dir, "cpu", args.filter, repeat=1, hide_gpu=True, jobs=args.jobs)
+        return 0
+    if args.step == "isa-isolation":
+        _run([sys.executable, "scripts/check_isa_isolation.py", "--build", str(build_dir)])
         return 0
     if args.step == "ctest-mt":
         _ctest_zero_skip(build_dir, "mt", args.filter, repeat=args.repeat, hide_gpu=True, jobs=args.jobs)
@@ -287,6 +327,8 @@ def main(argv: list[str] | None = None) -> int:
         print("\nPREMERGE GATE OK (mode=lint)")
         return 0
 
+    if not args.filter:
+        _maybe_check_isa_isolation(build_dir)
     _ctest_zero_skip(build_dir, "cpu", args.filter, repeat=1, hide_gpu=True, jobs=args.jobs)
     _ctest_zero_skip(build_dir, "mt", args.filter, repeat=args.repeat, hide_gpu=True, jobs=args.jobs)
     if args.mode == "cpu":

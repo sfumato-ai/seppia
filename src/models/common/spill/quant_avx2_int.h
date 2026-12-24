@@ -12,6 +12,7 @@
 #include <cstring>
 
 namespace seppia::models::detail::quant {
+namespace {
 namespace avx2_int {
 
 using namespace seppia::kernels::iq_tables;
@@ -759,6 +760,7 @@ inline bool dispatch_int_matvec(const QuantMatvecArgs& args) noexcept {
 }
 
 }  // namespace avx2_int
+}  // namespace
 }  // namespace seppia::models::detail::quant
 
 #endif

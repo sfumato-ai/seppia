@@ -27,6 +27,8 @@ enum class CpuActKind : uint8_t {
     exl3_had128 = 4,
 };
 
+namespace {
+
 constexpr CpuActKind act_kind_for(weights::ExpertFormat fmt, bool prefer_bf16 = false) noexcept {
     switch (fmt) {
         case weights::ExpertFormat::q4_0:
@@ -71,6 +73,8 @@ constexpr bool is_int_vnni_format(weights::ExpertFormat fmt) noexcept {
     const CpuActKind kind = act_kind_for(fmt, false);
     return kind == CpuActKind::q8_0 || kind == CpuActKind::q8_k;
 }
+
+}  // namespace
 
 struct BlockQ8_0 {
     float d = 0.0f;
@@ -128,6 +132,8 @@ constexpr std::array<float, 256> make_e4m3_f32_lut() noexcept {
 inline constexpr std::array<float, 256> k_e4m3_f32_lut = make_e4m3_f32_lut();
 inline constexpr float k_exl3_had_scale = 0.08838834764831845f;
 inline constexpr std::size_t k_prefetch_bytes = 256;
+
+namespace {
 
 inline void prefetch_t0(const void* ptr) noexcept {
 #if defined(__GNUC__) || defined(__clang__)
@@ -356,6 +362,8 @@ inline void run_matvec_rows(const QuantMatvecArgs& args, const RowKernel& kernel
         }
     }
 }
+
+}  // namespace
 
 void quantize_row_q8_0_scalar(const float* src, int cols, BlockQ8_0* dst) noexcept;
 void quantize_row_q8_k_scalar(const float* src, int cols, BlockQ8_K* dst) noexcept;
