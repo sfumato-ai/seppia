@@ -37,7 +37,7 @@ def _ctest_cfg_flags(build_dir: Path) -> list[str]:
 
 
 def _default_ctest_jobs() -> int:
-    return max(1, min(os.cpu_count() or 1, 4))
+    return 1
 
 
 def _ctest_zero_skip(
@@ -223,7 +223,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--baseline", default=None, help="Optional spills ratchet baseline JSON")
     ap.add_argument("--base", default=None, help="Optional git base ref for diff-scoped dead-wiring lint check")
     ap.add_argument("--repeat", type=int, default=5, help="Repeat count for ctest-mt (default: 5)")
-    ap.add_argument("--jobs", type=int, default=None, help="Parallel CTest workers for CPU/MT steps (default: min(nproc, 4))")
+    ap.add_argument("--jobs", type=int, default=None, help="Parallel CTest workers for CPU/MT steps (default: 1)")
     ap.add_argument("--bin", dest="seppia_bin", default=None, help="seppia binary for --step release-gpu")
     ap.add_argument("--manifest", default=None, help="Checkpoint manifest JSON for --step release-gpu")
     ap.add_argument("--compare-baseline", default=None, help="Release baseline JSON for --step release-gpu")
