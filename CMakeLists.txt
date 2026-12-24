@@ -1482,6 +1482,7 @@ if(SEPPIA_BUILD_TESTS)
     seppia_add_test(l0 dflash2_kernels tests/l0/dflash2_kernels.cpp seppia_models_common seppia_gpu_cuda)
     seppia_add_test(l0 kernels_draft_block tests/l0/kernels_draft_block.cpp seppia_model_inkling2 seppia_gpu_cuda)
     seppia_add_test(l0 kernels_vision_vit tests/l0/kernels_vision_vit.cpp seppia_model_inkling2 seppia_gpu_cuda)
+    seppia_add_test(l0 inkling2_wide_verify_oom tests/l0/inkling2_wide_verify_oom.cpp seppia_model_inkling2 seppia_gpu_cuda)
     seppia_add_test(l0 kernels_qwen4_vision tests/l0/kernels_qwen4_vision.cpp seppia_model_qwen4 seppia_gpu_cuda)
     seppia_add_test(l0 qwen4_deferred_gdn_tree_and_slot_lifecycle tests/l0/qwen4_deferred_gdn_tree_and_slot_lifecycle.cpp seppia_kernels_gdn seppia_gpu_cuda)
     seppia_add_test(l0 qwen4_step_graph_key_and_mapped_fallback tests/l0/qwen4_step_graph_key_and_mapped_fallback.cpp seppia_model_qwen4 seppia_gpu_cuda)
@@ -1538,6 +1539,7 @@ if(SEPPIA_BUILD_TESTS)
       dflash2_kernels
       kernels_vision_vit
       kernels_draft_block
+      inkling2_wide_verify_oom
       kernels_mhc
       kernels_mla_dual_branch
       kernels_deepseek_engram_vision

@@ -985,6 +985,7 @@ void test_concurrent_c4_8thread_hard_cap_tsan() {
         SEPPIA_TEST_EQ(fail_count.load(std::memory_order_relaxed), 0);
         SEPPIA_TEST_EQ(ok_count.load(std::memory_order_relaxed), k_clients * k_reqs_per_client);
         SEPPIA_TEST_CHECK(runtime.max_observed_active_slots.load(std::memory_order_relaxed) >= 2);
+        loop.stop();
         const KvPoolStats end_stats = loop.kv_pool().stats();
         SEPPIA_TEST_EQ(end_stats.active_slots, 0);
         SEPPIA_TEST_EQ(end_stats.active_pages, 0);

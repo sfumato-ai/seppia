@@ -1038,6 +1038,9 @@ DFlash2::DFlash2(const draft::Settings& settings, const gpu::Facts& facts, bool 
     uploader.release_gpu();
     stage.reset();
     auto pinned = cuda::try_pin(k_cascade_io_bytes);
+    if (!pinned) {
+        perf::state().note("unpinned_host", "dflash2: cascade IO staging fell back to pageable");
+    }
     cascade_io_pinned_ = pinned ? std::move(*pinned) : cuda::PinnedHost::unpinned(k_cascade_io_bytes);
     init_shortlist(plan, selected->compact, stream);
     cuda::sync_setup(stream);

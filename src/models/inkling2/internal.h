@@ -825,7 +825,7 @@ class Inkling2Runtime final : public ModelRuntime {
                                   std::array<uint8_t, 8>& round_path);
 
     bool ensure_wide_verify(Stream s);
-    std::size_t measure_wide_scratch(int max_t);
+    std::size_t measure_wide_scratch(int max_t, const WideVerifyRuntime& probe);
     void verify_wide_round(std::span<const int32_t> batch_tokens, int pos0, bool record_taps,
                            bool is_greedy, bool use_pruned_topk,
                            const kernels::head::SamplingParams& sp, kernels::head::SamplerRng& rng,
@@ -885,5 +885,10 @@ class Inkling2Runtime final : public ModelRuntime {
     DFlashTreeRuntime dflash_tree_{};
     WideVerifyRuntime wide_{};
 };
+
+bool init_wide_verify_runtime(
+    WideVerifyRuntime& wide, int chunk_cap, bool is_sealed, std::size_t vram_floor_bytes, Stream s,
+    const std::function<std::size_t(int, const WideVerifyRuntime&)>& measure_scratch,
+    const std::function<void(WideVerifyRuntime&, Stream)>& bind_block_tables);
 
 }  // namespace seppia::models::inkling2

@@ -3449,8 +3449,8 @@ void test_qwen4_40x256_ple_10_7g_pin_cap_22g() {
     SEPPIA_TEST_CHECK(mp.kv_initial_mapped_pages > 0);
     SEPPIA_TEST_CHECK(mp.cards[0].estimated_free_vram_bytes >= mp.cards[0].vram_floor_bytes);
     const std::size_t embed_pin_1 = mp.is_embed_host ? fp.embed_host_bytes(host.page_bytes) : 0;
-    const std::size_t total_pinned_1 =
-        mp.ple_host_ram_bytes + mp.expert_ram_bytes + embed_pin_1 + mp.host_kv_budget_bytes;
+    const std::size_t total_pinned_1 = mp.ple_host_ram_bytes + mp.expert_ram_bytes + embed_pin_1 +
+                                       mp.host_kv_budget_bytes + mp.runtime_pin_overhead_bytes;
     SEPPIA_TEST_CHECK(total_pinned_1 <= host.pin_limit_bytes);
 
     gpu::ModelFootprint fp_nvme =
@@ -3488,8 +3488,8 @@ void test_qwen4_40x256_ple_10_7g_pin_cap_22g() {
     }
     SEPPIA_TEST_CHECK(saw_fetch_scratch);
     const std::size_t embed_pin_2 = mp2.is_embed_host ? fp_nvme.embed_host_bytes(host.page_bytes) : 0;
-    const std::size_t total_pinned_2 =
-        mp2.ple_host_ram_bytes + mp2.expert_ram_bytes + embed_pin_2 + mp2.host_kv_budget_bytes;
+    const std::size_t total_pinned_2 = mp2.ple_host_ram_bytes + mp2.expert_ram_bytes + embed_pin_2 +
+                                       mp2.host_kv_budget_bytes + mp2.runtime_pin_overhead_bytes;
     SEPPIA_TEST_CHECK(total_pinned_2 <= host.pin_limit_bytes);
 }
 

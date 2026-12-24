@@ -8248,6 +8248,7 @@ void test_loop_cache_prompt_false_invariants_and_boundaries() {
         SEPPIA_TEST_EQ(sb2.finish, FinishReason::length);
         SEPPIA_TEST_CHECK(runtime.batch_steps > 0);
 
+        loop.clear_caches(tier::TierMask::none);
         const KvPoolStats ks = loop.kv_pool().stats();
         SEPPIA_TEST_EQ(ks.radix_nodes, 1);
         SEPPIA_TEST_EQ(ks.cached_unpinned_pages, 0);

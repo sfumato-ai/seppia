@@ -282,7 +282,7 @@ footer{margin-top:auto;padding-top:7px;border-top:1px solid var(--ln);display:fl
   function applySample(s) {
     if (!s || frozen) return;
     const ku = +(s.kv_used_tokens || 0), km = +(s.kv_max_tokens || 0), kp = km > 0 ? ku * 100 / km : +(s.kv_l1_ratio || 0) * 100;
-    if (s.spec_accept_rate > 0) tx('m-spec', `${(+s.spec_accept_rate).toFixed(2)} tok/rnd`);
+    if (s.spec_accept_rate > 0) tx('m-spec', `${(+s.spec_accept_rate + 1).toFixed(2)} tok/rnd`);
     updCore(+(s.decode_tok_s || 0), s.running || 0, s.waiting || 0, +(s.vram_used_bytes || 0), +(s.vram_total_bytes || 0), s.gpu_util_pct, s.gpu_power_w, lastPL, s.gpu_temp_c, ku, km, kp);
   }
 

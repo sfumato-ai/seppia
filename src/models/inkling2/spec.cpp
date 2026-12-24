@@ -339,85 +339,98 @@ void Inkling2Runtime::verify_dflash_tree_round(const kernels::TreeSpec* tree_spe
     }
 }
 
-std::size_t Inkling2Runtime::measure_wide_scratch(int max_t) {
+std::size_t Inkling2Runtime::measure_wide_scratch(int max_t, const WideVerifyRuntime& probe) {
     nn::Ctx m = nn::Ctx::measure();
     const std::vector<ChunkImageSpan> empty_imgs;
     uint16_t* taps_ptr = nullptr;
     uint16_t* xf_ptr = nullptr;
-    run_chunk_pass(m, max_t, max_t, 1, cfg_.enable_spec, empty_imgs, {}, nullptr, &wide_, taps_ptr,
+    run_chunk_pass(m, max_t, max_t, 1, cfg_.enable_spec, empty_imgs, {}, nullptr, &probe, taps_ptr,
                    xf_ptr);
     return math::align_up(m.total_bytes(), k_wide_align_bytes);
 }
 
-bool Inkling2Runtime::ensure_wide_verify(Stream s) {
-    if (wide_.initialized) return wide_.max_tokens > 0;
-    wide_.initialized = true;
-    wide_.is_sealed = kv::is_sealed(state_->kv_format);
+bool init_wide_verify_runtime(
+    WideVerifyRuntime& wide, int chunk_cap, bool is_sealed, std::size_t vram_floor_bytes, Stream s,
+    const std::function<std::size_t(int, const WideVerifyRuntime&)>& measure_scratch,
+    const std::function<void(WideVerifyRuntime&, Stream)>& bind_block_tables) {
+    if (wide.initialized) return wide.max_tokens > 0;
+    const std::size_t avail_bytes = cuda::available_vram_above_floor(-1, vram_floor_bytes);
 
-    const int chunk_cap =
-        std::min(draft::k_suffix_wide_max_tokens + 1, scratch_->max_prefill_chunk);
-    const std::size_t free_bytes = cuda::device_vram_info().free_bytes;
-
-    int chosen_t = 0;
-    std::size_t chosen_scratch = 0;
-    std::size_t chosen_total = 0;
     for (int cand : {128, 64, 32, 16}) {
         if (cand > chunk_cap) continue;
-        const std::size_t sc_bytes = measure_wide_scratch(cand);
+        WideVerifyRuntime next{};
+        next.is_sealed = is_sealed;
+        const std::size_t sc_bytes = measure_scratch(cand, next);
         Bump b = Bump::measure();
-        WideVerifyRuntime probe{};
-        layout_wide_buffers(b, cand, sc_bytes, wide_.is_sealed, probe);
+        layout_wide_buffers(b, cand, sc_bytes, is_sealed, next);
         const std::size_t need = b.used_bytes(k_wide_align_bytes);
-        if (free_bytes >= need + k_wide_headroom_bytes) {
-            chosen_t = cand;
-            chosen_scratch = sc_bytes;
-            chosen_total = need;
-            break;
+        if (avail_bytes < vram::sat_add(need, k_wide_headroom_bytes)) continue;
+
+        try {
+            next.max_tokens = cand;
+            next.dev_buf = cuda::DeviceBuffer(need);
+        } catch (const admission::Exhausted&) {
+            continue;
         }
+        CUDA_CHECK(cudaMemsetAsync(next.dev_buf.data(), 0, need, s));
+
+        Bump bd = Bump::over(next.dev_buf.data(), need);
+        layout_wide_buffers(bd, cand, sc_bytes, is_sealed, next);
+        SEPPIA_CHECK(
+            static_cast<std::size_t>(reinterpret_cast<const std::byte*>(next.ring_k_base) -
+                                     static_cast<const std::byte*>(next.dev_buf.data())) >=
+                static_cast<std::size_t>(k_window) * k_kv_dim * sizeof(uint16_t),
+            "inkling2::ensure_wide_verify: ring_k prefix too small for ring_update");
+
+        bind_block_tables(next, s);
+
+        const std::size_t host_bytes =
+            math::align_up(static_cast<std::size_t>(cand) * sizeof(int32_t), k_wide_align_bytes);
+        auto pin = cuda::try_pin(host_bytes);
+        if (!pin) {
+            perf::state().note("unpinned_host",
+                               "inkling2: wide verify host results fell back to pageable");
+        }
+        next.host_buf = pin ? std::move(*pin) : cuda::PinnedHost::unpinned(host_bytes);
+        next.results_host = reinterpret_cast<int32_t*>(next.host_buf.data());
+        next.initialized = true;
+        wide = std::move(next);
+        return true;
     }
 
-    if (chosen_t == 0) {
-        perf::state().note("wide_verify_oom",
-                           "inkling2: insufficient free VRAM for wide suffix verify buffers");
-        wide_.max_tokens = 0;
-        return false;
-    }
+    perf::state().note("wide_verify_oom",
+                       "inkling2: insufficient free VRAM for wide suffix verify buffers");
+    wide = {};
+    wide.initialized = true;
+    wide.is_sealed = is_sealed;
+    return false;
+}
 
-    wide_.max_tokens = chosen_t;
-    wide_.dev_buf = cuda::DeviceBuffer(chosen_total);
-    CUDA_CHECK(cudaMemsetAsync(wide_.dev_buf.data(), 0, chosen_total, s));
-
-    Bump bd = Bump::over(wide_.dev_buf.data(), chosen_total);
-    layout_wide_buffers(bd, chosen_t, chosen_scratch, wide_.is_sealed, wide_);
-    SEPPIA_CHECK(
-        static_cast<std::size_t>(reinterpret_cast<const std::byte*>(wide_.ring_k_base) -
-                                 static_cast<const std::byte*>(wide_.dev_buf.data())) >=
-            static_cast<std::size_t>(k_window) * k_kv_dim * sizeof(uint16_t),
-        "inkling2::ensure_wide_verify: ring_k prefix too small for ring_update");
-
-    const std::size_t max_ptrs = count_block_ptrs_per_set();
-    std::vector<const float*> host_ptrs;
-    host_ptrs.reserve(max_ptrs);
-    {
-        nn::Ctx c = nn::Ctx::over(wide_.scratch_base, wide_.scratch_bytes, nullptr);
-        const ResidualBlocks rb = alloc_residual_blocks(c, chosen_t);
-        fill_block_tables(host_ptrs, wide_.block_ptr_pool_dev, rb, wide_.tables);
-    }
-    SEPPIA_CHECK(host_ptrs.size() <= max_ptrs,
-                 "inkling2::ensure_wide_verify: block pointer pool overflow");
-    CUDA_CHECK(cudaMemcpyAsync(wide_.block_ptr_pool_dev, host_ptrs.data(),
-                               host_ptrs.size() * sizeof(const float*), cudaMemcpyHostToDevice, s));
-    cuda::sync_setup(s);
-
-    const std::size_t host_bytes =
-        math::align_up(static_cast<std::size_t>(chosen_t) * sizeof(int32_t), k_wide_align_bytes);
-    auto pin = cuda::try_pin(host_bytes);
-    if (!pin) {
-        perf::state().note("unpinned_host", "inkling2: wide verify host results fell back to pageable");
-    }
-    wide_.host_buf = pin ? std::move(*pin) : cuda::PinnedHost::unpinned(host_bytes);
-    wide_.results_host = reinterpret_cast<int32_t*>(wide_.host_buf.data());
-    return true;
+bool Inkling2Runtime::ensure_wide_verify(Stream s) {
+    const int chunk_cap =
+        std::min(draft::k_suffix_wide_max_tokens + 1, scratch_->max_prefill_chunk);
+    const bool is_sealed = kv::is_sealed(state_->kv_format);
+    return init_wide_verify_runtime(
+        wide_, chunk_cap, is_sealed, cfg_.vram_floor_bytes, s,
+        [this](int cand, const WideVerifyRuntime& probe) {
+            return measure_wide_scratch(cand, probe);
+        },
+        [this](WideVerifyRuntime& next, Stream st) {
+            const std::size_t max_ptrs = count_block_ptrs_per_set();
+            std::vector<const float*> host_ptrs;
+            host_ptrs.reserve(max_ptrs);
+            {
+                nn::Ctx c = nn::Ctx::over(next.scratch_base, next.scratch_bytes, nullptr);
+                const ResidualBlocks rb = alloc_residual_blocks(c, next.max_tokens);
+                fill_block_tables(host_ptrs, next.block_ptr_pool_dev, rb, next.tables);
+            }
+            SEPPIA_CHECK(host_ptrs.size() <= max_ptrs,
+                         "inkling2::ensure_wide_verify: block pointer pool overflow");
+            CUDA_CHECK(cudaMemcpyAsync(next.block_ptr_pool_dev, host_ptrs.data(),
+                                       host_ptrs.size() * sizeof(const float*),
+                                       cudaMemcpyHostToDevice, st));
+            cuda::sync_setup(st);
+        });
 }
 
 void Inkling2Runtime::verify_wide_round(std::span<const int32_t> batch_tokens, int pos0,

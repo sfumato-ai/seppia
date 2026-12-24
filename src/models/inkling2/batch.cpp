@@ -224,6 +224,9 @@ void Inkling2Runtime::allocate_batch_state() {
         const std::size_t hbytes = math::align_up(
             static_cast<std::size_t>(max_rows + 1) * sizeof(int64_t), k_align);
         auto pinned = cuda::try_pin(hbytes);
+        if (!pinned) {
+            perf::state().note("unpinned_host", "inkling2: batch IO staging fell back to pageable");
+        }
         state_->batch_io_pinned =
             pinned ? std::move(*pinned) : cuda::PinnedHost::unpinned(hbytes);
         state_->host_batch_tokens_pinned =

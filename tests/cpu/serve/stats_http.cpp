@@ -1649,36 +1649,41 @@ void test_serve_stats_live_elastic_vmm_tsan() {
     std::atomic<int> good_reads{0};
     std::barrier gate(5);
 
+    std::vector<std::exception_ptr> reader_errors(4);
     std::vector<std::thread> readers;
     readers.reserve(4);
     for (int t = 0; t < 4; ++t) {
         readers.emplace_back([&, t] {
-            httplib::Client cli("127.0.0.1", server.port());
-            cli.set_read_timeout(5, 0);
-            gate.arrive_and_wait();
-            while (!stop_readers.load(std::memory_order_acquire)) {
-                if (t % 2 == 0) {
-                    const auto res = cli.Get("/v1/stats");
-                    if (!res || res->status != 200) {
-                        bad_reads.fetch_add(1, std::memory_order_relaxed);
-                        continue;
-                    }
-                    const Json j = Json::parse(res->body);
-                    const auto& layers = j.at("memory_map").at("layers");
-                    if (!layers.is_array() || layers.size() != 2u ||
-                        layers[0].at("total").get<int>() != 256) {
-                        bad_reads.fetch_add(1, std::memory_order_relaxed);
+            try {
+                httplib::Client cli("127.0.0.1", server.port());
+                cli.set_read_timeout(5, 0);
+                gate.arrive_and_wait();
+                while (!stop_readers.load(std::memory_order_acquire)) {
+                    if (t % 2 == 0) {
+                        const auto res = cli.Get("/v1/stats");
+                        if (!res || res->status != 200) {
+                            bad_reads.fetch_add(1, std::memory_order_relaxed);
+                            continue;
+                        }
+                        const Json j = Json::parse(res->body);
+                        const auto& layers = j.at("memory_map").at("layers");
+                        if (!layers.is_array() || layers.size() != 2u ||
+                            layers[0].at("total").get<int>() != 256) {
+                            bad_reads.fetch_add(1, std::memory_order_relaxed);
+                        } else {
+                            good_reads.fetch_add(1, std::memory_order_relaxed);
+                        }
                     } else {
-                        good_reads.fetch_add(1, std::memory_order_relaxed);
-                    }
-                } else {
-                    const MemoryMap mm = eng_ptr->memory_map();
-                    if (mm.layers.size() != 2u || mm.layers[0].total_slots != 256) {
-                        bad_reads.fetch_add(1, std::memory_order_relaxed);
-                    } else {
-                        good_reads.fetch_add(1, std::memory_order_relaxed);
+                        const MemoryMap mm = eng_ptr->memory_map();
+                        if (mm.layers.size() != 2u || mm.layers[0].total_slots != 256) {
+                            bad_reads.fetch_add(1, std::memory_order_relaxed);
+                        } else {
+                            good_reads.fetch_add(1, std::memory_order_relaxed);
+                        }
                     }
                 }
+            } catch (...) {
+                reader_errors[static_cast<std::size_t>(t)] = std::current_exception();
             }
         });
     }
@@ -1691,6 +1696,9 @@ void test_serve_stats_live_elastic_vmm_tsan() {
     }
     stop_readers.store(true, std::memory_order_release);
     for (auto& th : readers) th.join();
+    for (const auto& err : reader_errors) {
+        if (err) std::rethrow_exception(err);
+    }
     SEPPIA_TEST_EQ(bad_reads.load(std::memory_order_acquire), 0);
     SEPPIA_TEST_CHECK(good_reads.load(std::memory_order_acquire) >= 4);
     server.stop();
