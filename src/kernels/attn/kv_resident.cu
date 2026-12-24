@@ -344,8 +344,14 @@ kv_resident_stage_prefill_kernel(const int32_t* __restrict__ hpids, int num_page
         const int32_t hpid = hpids[p];
         if (hpid < 0 || hpid >= reserved_max_pages) continue;
 
-        const int32_t vslot =
-            (res_table != nullptr) ? res_table[hpid] : k_kv_resident_absent;
+        int32_t vslot = k_kv_resident_absent;
+        if (res_table != nullptr) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+            vslot = pdl_load_gpu_relaxed_i32(res_table + hpid);
+#else
+            asm("ld.global.s32 %0, [%1];" : "=r"(vslot) : "l"(res_table + hpid));
+#endif
+        }
         if (vslot >= 0) {
 #pragma unroll
             for (int r = 0; r < NRuns; ++r) {

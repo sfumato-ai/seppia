@@ -440,6 +440,8 @@ void qsa_pack_and_append(State& st, const LayerWeights& lw, const ModelConfig& m
         return;
     }
 
+    SEPPIA_CHECK(!st.kv_resident.is_active(),
+                 "qwen4::qsa_pack_and_append: kv_resident requires paged block_table");
     const kernels::attn::GqaPackKv pk{
         .format = st.kv_fmt, .k = k, .v = v, .tokens = tokens,
         .pos0 = pos_dev ? 0 : pos0, .pos_dev = pos_dev,
@@ -3471,6 +3473,9 @@ void Qwen4Runtime::forward_step(nn::Ctx& c, const StepGraphKey& key,
 model::GraphCaptureResult Qwen4Runtime::run_step_graph(const StepGraphKey& key, bool allow_graph,
                                                        const BatchRequest* batch_req) {
     Stream s = stream_.get();
+    if (state_->kv_resident.is_active()) {
+        state_->kv_resident.wait_d2h_on_compute(s);
+    }
     if (weights_->spill_moe != nullptr) {
         if (state_->pending_spill_settle_rows > 0) {
             weights_->spill_moe->settle_accepted(state_->pending_spill_settle_rows);

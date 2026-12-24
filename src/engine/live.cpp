@@ -292,7 +292,11 @@ class LiveEngine final : public Engine {
             bspec.checkpoint_bytes);
         tier::Settings tier_settings = resolved.options.tier;
         if (tier_settings.host_mode == tier::HostMode::auto_size) {
-            tier_settings.planned_host_budget_bytes = plan.host_kv_budget_bytes;
+            if (plan.uses_kv_resident()) {
+                tier_settings.host_mode = tier::HostMode::disabled;
+            } else {
+                tier_settings.planned_host_budget_bytes = plan.host_kv_budget_bytes;
+            }
         }
         if (supports_tier_parking &&
             resolved.options.cache_isolation != tier::CacheIsolation::off) {

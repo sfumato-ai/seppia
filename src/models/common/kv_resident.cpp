@@ -104,10 +104,13 @@ void KvResident::release() noexcept {
     if (copy_stream_.get() != nullptr) {
         cuda::drain_teardown(copy_stream_.get());
     }
-    d2h_in_flight_[0] = false;
-    d2h_in_flight_[1] = false;
+    d2h_pending_compute_[0] = false;
+    d2h_pending_compute_[1] = false;
+    d2h_pending_host_[0] = false;
+    d2h_pending_host_[1] = false;
     stats_copy_pending_ = false;
     stage_buf_idx_ = 0;
+    solo_slot_ring_idx_ = 0;
     cached_hits_.store(0, std::memory_order_relaxed);
     cached_misses_.store(0, std::memory_order_relaxed);
     maps_.clear();
@@ -195,7 +198,8 @@ void KvResident::init(const KvResidentConfig& cfg, Stream compute_stream) {
         bump_off(mb, static_cast<std::size_t>(layout.max_slabs) * sizeof(uint64_t));
     const std::size_t inv_off =
         bump_off(mb, static_cast<std::size_t>(k_inv_stage_cap) * sizeof(int32_t));
-    const std::size_t slot_off = bump_off(mb, sizeof(kernels::SlotInput));
+    const std::size_t slot_off =
+        bump_off(mb, static_cast<std::size_t>(k_solo_slot_ring) * sizeof(kernels::SlotInput));
     const std::size_t id_bt_off =
         bump_off(mb, static_cast<std::size_t>(prefill_stage_pages_) * sizeof(int32_t));
     map_arena_.resize(mb.used_bytes(k_align_bytes));
@@ -211,6 +215,8 @@ void KvResident::init(const KvResidentConfig& cfg, Stream compute_stream) {
             .slot_pin_epoch = reinterpret_cast<uint32_t*>(map_arena_.at(lo.slot_pin_epoch)),
             .clock_hand = reinterpret_cast<uint32_t*>(cbase + 0),
             .step_epoch = reinterpret_cast<uint32_t*>(cbase + 4),
+            .miss_hpids = reinterpret_cast<int32_t*>(map_arena_.at(lo.miss_hpids)),
+            .miss_vslots = reinterpret_cast<int32_t*>(map_arena_.at(lo.miss_vslots)),
             .miss_count = reinterpret_cast<uint32_t*>(cbase + 8),
             .overflow_flag = reinterpret_cast<uint32_t*>(cbase + 12),
             .hit_count = reinterpret_cast<uint64_t*>(cbase + 16),
@@ -269,7 +275,8 @@ void KvResident::init(const KvResidentConfig& cfg, Stream compute_stream) {
     d_chunks_stage_ =
         pin_required(static_cast<std::size_t>(layout.max_slabs) * sizeof(uint64_t));
     inv_stage_ = pin_required(static_cast<std::size_t>(k_inv_stage_cap) * sizeof(int32_t));
-    slot_stage_ = pin_required(sizeof(kernels::SlotInput));
+    slot_stage_ =
+        pin_required(static_cast<std::size_t>(k_solo_slot_ring) * sizeof(kernels::SlotInput));
     stats_stage_ =
         pin_required(static_cast<std::size_t>(cfg.num_layers) * 2u * sizeof(uint64_t));
     copy_stream_ = cuda::OwnedStream::create();
@@ -374,17 +381,19 @@ void KvResident::invalidate_pages(std::span<const int32_t> hpids, Stream compute
 
 void KvResident::wait_d2h_on_compute(Stream compute_stream) {
     for (int b = 0; b < 2; ++b) {
-        if (d2h_in_flight_[b]) {
+        if (d2h_pending_compute_[b]) {
             d2h_done_ev_[b].wait(compute_stream);
+            d2h_pending_compute_[b] = false;
         }
     }
 }
 
 void KvResident::drain_d2h_host() {
     for (int b = 0; b < 2; ++b) {
-        if (d2h_in_flight_[b]) {
+        if (d2h_pending_host_[b]) {
             cuda::sync_stage(d2h_done_ev_[b]);
-            d2h_in_flight_[b] = false;
+            d2h_pending_host_[b] = false;
+            d2h_pending_compute_[b] = false;
         }
     }
 }
@@ -452,16 +461,19 @@ void KvResident::resolve_and_copy_solo(int layer, int pos0, int tokens, const in
                                        int top_blocks, bool read_only_verify, void* vram_k,
                                        void* vram_v, void* vram_aux, Stream compute_stream) {
     SEPPIA_CHECK(active_ && tokens > 0, "kv_resident::resolve_and_copy_solo: invalid args");
-    auto* slot_host = reinterpret_cast<kernels::SlotInput*>(slot_stage_.data());
+    const int ring_idx = solo_slot_ring_idx_;
+    solo_slot_ring_idx_ = (solo_slot_ring_idx_ + 1) & (k_solo_slot_ring - 1);
+    auto* slot_host = reinterpret_cast<kernels::SlotInput*>(slot_stage_.data()) + ring_idx;
+    auto* slot_dst = slot_dev_ + ring_idx;
     *slot_host = kernels::SlotInput{
         .slot_id = 0,
         .seq_tokens = pos0,
         .draft_tokens = tokens - 1,
         .offset_rows = 0,
     };
-    CUDA_CHECK(cudaMemcpyAsync(slot_dev_, slot_host, sizeof(kernels::SlotInput),
+    CUDA_CHECK(cudaMemcpyAsync(slot_dst, slot_host, sizeof(kernels::SlotInput),
                                cudaMemcpyHostToDevice, compute_stream));
-    resolve_and_copy(layer, slot_dev_, 1, block_table, max_pages, selected_blocks, top_blocks,
+    resolve_and_copy(layer, slot_dst, 1, block_table, max_pages, selected_blocks, top_blocks,
                      read_only_verify, vram_k, vram_v, vram_aux, compute_stream);
 }
 
@@ -510,8 +522,9 @@ void KvResident::prefill_pack_and_d2h(int layer, kv::Format fmt,
 
     const int b = stage_buf_idx_ & 1;
     stage_buf_idx_ ^= 1;
-    if (d2h_in_flight_[b]) {
+    if (d2h_pending_compute_[b]) {
         d2h_done_ev_[b].wait(compute_stream);
+        d2h_pending_compute_[b] = false;
     }
 
     const KvResidentLayerLayout& lay = mirror_.layer_layout(layer);
@@ -568,7 +581,8 @@ void KvResident::prefill_pack_and_d2h(int layer, kv::Format fmt,
         i += run;
     }
     d2h_done_ev_[b].record(copy_stream_.get());
-    d2h_in_flight_[b] = true;
+    d2h_pending_compute_[b] = true;
+    d2h_pending_host_[b] = true;
 }
 
 KvResidentStageView KvResident::stage_prefill_dense(int layer, const int32_t* block_table_dev,

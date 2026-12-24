@@ -118,6 +118,8 @@ class KvResident {
 
   private:
     static constexpr int k_inv_stage_cap = 2048;
+    static constexpr int k_solo_slot_ring = 1024;
+    static_assert((k_solo_slot_ring & (k_solo_slot_ring - 1)) == 0);
 
     void flush_slab_slice_d2h(int layer, int buf_idx, int stage_start, int count, int first_hpid);
 
@@ -156,9 +158,11 @@ class KvResident {
     cuda::Event stage_ready_ev_[2]{};
     cuda::Event d2h_done_ev_[2]{};
     cuda::Event stats_ev_{};
-    bool d2h_in_flight_[2]{false, false};
+    bool d2h_pending_compute_[2]{false, false};
+    bool d2h_pending_host_[2]{false, false};
     bool stats_copy_pending_ = false;
     int stage_buf_idx_ = 0;
+    int solo_slot_ring_idx_ = 0;
     mutable std::atomic<uint64_t> cached_hits_{0};
     mutable std::atomic<uint64_t> cached_misses_{0};
 };

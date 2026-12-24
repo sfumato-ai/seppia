@@ -718,7 +718,9 @@ class Qwen4Runtime final : public ModelRuntime {
     std::vector<PrefillResult> prefill_batch(std::span<const PrefillRequest> reqs,
                                              draft::Drafter* drafter = nullptr) override;
     bool supports_logprobs() const noexcept override { return true; }
-    bool supports_paged_solo_spec() const noexcept override { return true; }
+    bool supports_paged_solo_spec() const noexcept override {
+        return !(state_ && state_->kv_resident.is_active());
+    }
 
     SpecStats run_spec_decode(const float* first_logits_dev, int start_pos, int max_new_tokens,
                               const Sampling& sampling, std::span<const int32_t> stop_ids,

@@ -76,6 +76,7 @@ void Qwen4Runtime::warm_batch_graphs(std::span<const int> slot_buckets,
                 });
             }
         }
+        if (state_->kv_resident.is_active()) return;
         const bool warm_sparse_qsa = wants_sparse_qsa(state_->max_ctx);
         const int solo_cap =
             verify_row_buckets.empty()
@@ -158,9 +159,9 @@ BatchResult Qwen4Runtime::step_batch(const BatchRequest& req) {
     Stream stream = stream_.get();
     const bool use_uva_ple = state_->has_ple && weights_->ple_uva_dev_ptr != nullptr;
     const bool is_solo_linear_t1 =
-        (req.active_slots == 1 && !req.is_spec_verify() && !req.slots.empty() &&
-         !req.sampling.empty() && req.slots[0].slot_id == 0 && req.slots[0].draft_tokens == 0 &&
-         req.slots[0].offset_rows == 0);
+        (!state_->kv_resident.is_active() && req.active_slots == 1 && !req.is_spec_verify() &&
+         !req.slots.empty() && !req.sampling.empty() && req.slots[0].slot_id == 0 &&
+         req.slots[0].draft_tokens == 0 && req.slots[0].offset_rows == 0);
     if (is_solo_linear_t1) {
         const SlotInput& slot0 = req.slots[0];
         if (state_->pending_gdn.solo_active || state_->pending_gdn.batch_active) {

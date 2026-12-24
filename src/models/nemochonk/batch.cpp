@@ -206,6 +206,9 @@ BatchResult NemochonkRuntime::step_batch(const BatchRequest& req) {
         l2_suspend.emplace(stream);
     }
 
+    if (state_->kv_resident.is_active()) {
+        state_->kv_resident.wait_d2h_on_compute(stream);
+    }
     const bool had_graph = step_graphs_.contains(key);
     run_or_replay_step(key, [&](nn::Ctx& c) {
         emit_step_body(c, key, exec_rows, 0, nullptr, state_->dev_batch_tokens,

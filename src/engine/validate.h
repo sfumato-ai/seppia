@@ -50,6 +50,8 @@ class LogitsSession {
     int batch_max_verify_rows_ = 0;
     int page_tokens_ = 16;
     int reserved_kv_pages_ = 0;
+    bool kv_resident_active_ = false;
+    std::vector<int32_t> slot0_pages_;
 };
 
 }  // namespace seppia::validate

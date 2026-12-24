@@ -2,6 +2,7 @@
 
 #include "kernels/attn/gqa_qsa.h"
 #include "kernels/attn/seal_codec.cuh"
+#include "kernels/common/pdl.cuh"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -73,6 +74,16 @@ __device__ __forceinline__ int gqa_map_block(const int32_t* __restrict__ bt, int
     return (bi >= 0 && bi < max_pages) ? __ldg(bt + bi) : 0;
 }
 
+__device__ __forceinline__ int32_t gqa_load_res_table(const int32_t* res_table, int hpid) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    return pdl_load_gpu_relaxed_i32(res_table + hpid);
+#else
+    int32_t v;
+    asm("ld.global.s32 %0, [%1];" : "=r"(v) : "l"(res_table + hpid));
+    return v;
+#endif
+}
+
 template <bool HasResTable>
 __device__ __forceinline__ int gqa_map_tok_res(const int32_t* __restrict__ bt, int max_pages,
                                                const int32_t* __restrict__ res_table,
@@ -85,7 +96,7 @@ __device__ __forceinline__ int gqa_map_tok_res(const int32_t* __restrict__ bt, i
         const int lp = tok >> 4;
         const int hpid = (bt != nullptr) ? ((lp >= 0 && lp < max_pages) ? bt[lp] : -1) : lp;
         if (hpid < 0 || hpid >= res_table_pages) return -1;
-        const int vslot = res_table[hpid];
+        const int vslot = gqa_load_res_table(res_table, hpid);
         if (vslot < 0) return -1;
         return (vslot << 4) | (tok & 15);
     }
@@ -102,7 +113,7 @@ __device__ __forceinline__ int gqa_map_page_res(const int32_t* __restrict__ bt, 
         return hpid >= 0 ? hpid : 0;
     } else {
         if (hpid < 0 || hpid >= res_table_pages) return -1;
-        return res_table[hpid];
+        return gqa_load_res_table(res_table, hpid);
     }
 }
 
@@ -335,23 +346,33 @@ __device__ __forceinline__ void gqa_i8_pack_warp_token(
     int8_t* __restrict__ k_dst2 = nullptr, int8_t* __restrict__ v_dst2 = nullptr,
     uint16_t* __restrict__ aux_dst2 = nullptr) {
     constexpr int k_i8_grps = HeadDim / k_gqa_i8_group;
-    float k0[4], v0[4];
-    load_bf16x4(k_src + 4 * lane, k0);
-    load_bf16x4(v_src + 4 * lane, v0);
-    gqa_i8_pack_warp_half<DualWrite>(k0, lane, k_dst, aux_dst, k_dst2, aux_dst2);
-    gqa_i8_pack_warp_half<DualWrite>(v0, lane, v_dst, aux_dst + k_i8_grps, v_dst2,
-                                     aux_dst2 != nullptr ? (aux_dst2 + k_i8_grps) : nullptr);
+    {
+        float k0[4];
+        load_bf16x4(k_src + 4 * lane, k0);
+        gqa_i8_pack_warp_half<DualWrite>(k0, lane, k_dst, aux_dst, k_dst2, aux_dst2);
+    }
+    {
+        float v0[4];
+        load_bf16x4(v_src + 4 * lane, v0);
+        gqa_i8_pack_warp_half<DualWrite>(v0, lane, v_dst, aux_dst + k_i8_grps, v_dst2,
+                                         aux_dst2 != nullptr ? (aux_dst2 + k_i8_grps) : nullptr);
+    }
     if constexpr (HeadDim == 256) {
-        float k1[4], v1[4];
-        load_bf16x4(k_src + 128 + 4 * lane, k1);
-        load_bf16x4(v_src + 128 + 4 * lane, v1);
-        gqa_i8_pack_warp_half<DualWrite>(
-            k1, lane, k_dst + 128, aux_dst + 4, k_dst2 != nullptr ? (k_dst2 + 128) : nullptr,
-            aux_dst2 != nullptr ? (aux_dst2 + 4) : nullptr);
-        gqa_i8_pack_warp_half<DualWrite>(
-            v1, lane, v_dst + 128, aux_dst + k_i8_grps + 4,
-            v_dst2 != nullptr ? (v_dst2 + 128) : nullptr,
-            aux_dst2 != nullptr ? (aux_dst2 + k_i8_grps + 4) : nullptr);
+        {
+            float k1[4];
+            load_bf16x4(k_src + 128 + 4 * lane, k1);
+            gqa_i8_pack_warp_half<DualWrite>(
+                k1, lane, k_dst + 128, aux_dst + 4, k_dst2 != nullptr ? (k_dst2 + 128) : nullptr,
+                aux_dst2 != nullptr ? (aux_dst2 + 4) : nullptr);
+        }
+        {
+            float v1[4];
+            load_bf16x4(v_src + 128 + 4 * lane, v1);
+            gqa_i8_pack_warp_half<DualWrite>(
+                v1, lane, v_dst + 128, aux_dst + k_i8_grps + 4,
+                v_dst2 != nullptr ? (v_dst2 + 128) : nullptr,
+                aux_dst2 != nullptr ? (aux_dst2 + k_i8_grps + 4) : nullptr);
+        }
     }
 }
 

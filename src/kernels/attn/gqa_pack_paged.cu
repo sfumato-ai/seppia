@@ -218,7 +218,7 @@ pack_gqa_paged_unsealed_kernel(
         const int page_in_slab = hpid - slab_idx * host_slab_pages;
         auto* const slab_base = reinterpret_cast<char*>(host_chunks[slab_idx]);
         if (slab_base == nullptr) return;
-        const int vslot = res_table[hpid];
+        const int vslot = gqa_load_res_table(res_table, hpid);
         if constexpr (Kind == GqaKvKind::bf16) {
             (void)aux_cache;
             (void)aux_page_stride;
@@ -603,7 +603,7 @@ gqa_pack_kv_slots_kernel(GqaPackKvSlots args, uint32_t zero_opaque) {
                 const int page_in_slab = hpid - slab_idx * args.host_slab_pages;
                 auto* const slab_base = reinterpret_cast<char*>(args.host_chunks[slab_idx]);
                 if (slab_base == nullptr) continue;
-                const int vslot = args.res_table[hpid];
+                const int vslot = gqa_load_res_table(args.res_table, hpid);
                 if constexpr (Kind == GqaKvKind::bf16) {
                     auto* const hkd =
                         reinterpret_cast<uint16_t*>(
