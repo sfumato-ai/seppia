@@ -1,5 +1,6 @@
 #pragma once
 
+#include "core/capacity.h"
 #include "core/log.h"
 #include "core/memory.h"
 #include "core/perf.h"
@@ -80,28 +81,33 @@ struct PrunedHead {
         if (ready || !supports(w)) return ready;
         const auto [rows, idx_bytes, ws_bytes] = kernels::head::pruned::allocation(w, vocab_rows);
         if (rows <= 0) return false;
-        const std::size_t usable_vram = vram::usable_bytes_above_floor(
+        const std::size_t usable_vram = cuda::available_vram_above_floor(
             -1, guard_floor_bytes(vram_floor_bytes, headroom_bytes));
         if (!fits_usable_vram(usable_vram, idx_bytes, ws_bytes)) {
             report_oom(oom_msg);
             return false;
         }
-        cuda::DeviceBuffer next_idx(idx_bytes);
-        cuda::DeviceBuffer next_ws(ws_bytes);
-        auto next_index = kernels::head::pruned::bind_index(
-            next_idx.data(), idx_bytes, rows, w.cols, facts.sms,
-            kernels::head::pruned::default_mma_mode(facts.cc_major));
-        const kernels::head::pruned::Workspace next_workspace{next_ws.data(), ws_bytes};
-        weights::Dense sliced = w;
-        sliced.rows = rows;
-        kernels::head::pruned::build(sliced, next_index, stream);
-        index_buf = std::move(next_idx);
-        ws_buf = std::move(next_ws);
-        index = next_index;
-        ws = next_workspace;
-        weights = sliced;
-        ready = true;
-        return true;
+        try {
+            cuda::DeviceBuffer next_idx(idx_bytes);
+            cuda::DeviceBuffer next_ws(ws_bytes);
+            auto next_index = kernels::head::pruned::bind_index(
+                next_idx.data(), idx_bytes, rows, w.cols, facts.sms,
+                kernels::head::pruned::default_mma_mode(facts.cc_major));
+            const kernels::head::pruned::Workspace next_workspace{next_ws.data(), ws_bytes};
+            weights::Dense sliced = w;
+            sliced.rows = rows;
+            kernels::head::pruned::build(sliced, next_index, stream);
+            index_buf = std::move(next_idx);
+            ws_buf = std::move(next_ws);
+            index = next_index;
+            ws = next_workspace;
+            weights = sliced;
+            ready = true;
+            return true;
+        } catch (const admission::Exhausted&) {
+            report_oom(oom_msg);
+            return false;
+        }
     }
 };
 

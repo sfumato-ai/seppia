@@ -767,9 +767,7 @@ void test_moe_spill_slots_match_memory_plan() {
         fp.embed_bytes = std::size_t{1536} * k_mib;
         fp.decode_scratch_bytes = 256 * k_mib;
         fp.prefill = gpu::WorkingSet{512 * k_mib};
-        fp.graph_overhead_bytes = 256 * k_mib;
         fp.drafter.storage = gpu::WorkingSet{std::size_t{1800} * k_mib};
-        fp.vmm_plane_overhead_per_layer_bytes = 8 * k_mib;
         fp.supports_nvme_experts = false;
         fp.default_kv_format = kv::Format::int8;
         fp.kv_by_format[static_cast<std::size_t>(kv::Format::int8)] =
@@ -825,6 +823,7 @@ void test_moe_spill_slots_match_memory_plan() {
         for (std::size_t i = 0; i < plan.expert_layers.size(); ++i) {
             SEPPIA_TEST_EQ(plan.expert_layers[i].fetch_scratch_slots, 0);
             SEPPIA_TEST_EQ(resolved.layer_fetch_scratch_slots[i], 0);
+            SEPPIA_TEST_EQ(resolved.layer_vram_slots[i], plan.expert_layers[i].primary_vram_slots);
             SEPPIA_TEST_CHECK(plan.expert_layers[i].primary_vram_slots >= min_live);
             SEPPIA_TEST_CHECK(resolved.layer_vram_slots[i] < k_experts);
             planned_total += static_cast<std::size_t>(plan.expert_layers[i].primary_vram_slots);
@@ -851,6 +850,22 @@ void test_moe_spill_slots_match_memory_plan() {
         SEPPIA_TEST_EQ(zero_lru.layer_vram_slots[static_cast<std::size_t>(i)], 0);
         SEPPIA_TEST_EQ(zero_lru.layer_fetch_scratch_slots[static_cast<std::size_t>(i)], 80);
     }
+
+    auto reordered = zero_lru_plan;
+    for (std::size_t i = 0; i < reordered.expert_layers.size(); ++i) {
+        reordered.expert_layers[i].primary_vram_slots = static_cast<int>(i + 1);
+    }
+    std::ranges::reverse(reordered.expert_layers);
+    const auto bound = nc::resolve_moe_spill_slots(reordered, sched, k_experts, k_top_k);
+    for (int i = 0; i < sched.num_moe; ++i) {
+        SEPPIA_TEST_EQ(bound.layer_vram_slots[static_cast<std::size_t>(i)], i + 1);
+    }
+    reordered.expert_layers.push_back(reordered.expert_layers.front());
+    SEPPIA_TEST_THROWS(nc::resolve_moe_spill_slots(reordered, sched, k_experts, k_top_k),
+                      std::invalid_argument);
+    reordered.expert_layers.resize(1);
+    SEPPIA_TEST_THROWS(nc::resolve_moe_spill_slots(reordered, sched, k_experts, k_top_k),
+                      std::invalid_argument);
 
     gpu::ModelFootprint hybrid_fp = make_fp();
     hybrid_fp.supports_cpu_miss_compute = true;
@@ -882,6 +897,7 @@ void test_moe_spill_slots_match_memory_plan() {
         for (std::size_t i = 0; i < plan.expert_layers.size(); ++i) {
             SEPPIA_TEST_EQ(plan.expert_layers[i].fetch_scratch_slots, 0);
             SEPPIA_TEST_EQ(resolved.layer_fetch_scratch_slots[i], 0);
+            SEPPIA_TEST_EQ(resolved.layer_vram_slots[i], plan.expert_layers[i].primary_vram_slots);
             planned_total += static_cast<std::size_t>(plan.expert_layers[i].primary_vram_slots);
             resolved_total += static_cast<std::size_t>(resolved.layer_vram_slots[i]);
         }
@@ -1476,18 +1492,28 @@ void test_sidecar_gguf_mtp_expert_tiering_ssot() {
     const checkpoint::Bundle trunk_bundle(trunk_gguf);
     const std::size_t expected_mxfp4_bytes =
         math::align_up(mxfp4_bytes, std::size_t{256}) * 2u;
-    const nc::MtpExpertSource src_mxfp4 = nc::resolve_mtp_mxfp4_source(
-        &trunk_bundle, sched.num_blocks(), sidecar_mxfp4_rel, {});
-    SEPPIA_TEST_CHECK(src_mxfp4.is_tierable_mxfp4);
-    SEPPIA_TEST_CHECK(!src_mxfp4.is_embedded);
-    SEPPIA_TEST_CHECK(src_mxfp4.is_gguf);
-    SEPPIA_TEST_CHECK(nc::same_checkpoint_path(src_mxfp4.path, sidecar_mxfp4));
-    SEPPIA_TEST_EQ(src_mxfp4.expert_file_bytes, expected_mxfp4_bytes);
-
-    const nc::MtpExpertSource src_q8 =
-        nc::resolve_mtp_mxfp4_source(&trunk_bundle, sched.num_blocks(), sidecar_q8, {});
-    SEPPIA_TEST_CHECK(!src_q8.is_tierable_mxfp4);
-    SEPPIA_TEST_EQ(src_q8.expert_file_bytes, std::size_t{0});
+    const checkpoint::Bundle embedded_mxfp4(sidecar_mxfp4);
+    const checkpoint::Bundle embedded_q8(sidecar_q8);
+    for (const auto* target : {&trunk_bundle, &embedded_mxfp4, &embedded_q8}) {
+        const nc::MtpSource automatic(*target, std::nullopt);
+        SEPPIA_TEST_CHECK(automatic.embedded() && &automatic.bundle() == target);
+        SEPPIA_TEST_EQ(automatic.tierable_mxfp4_bytes(sched.num_blocks()),
+                       target == &embedded_mxfp4 ? expected_mxfp4_bytes : 0u);
+        for (const auto& path : {fs::path{}, sidecar_mxfp4_rel, sidecar_q8}) {
+            const nc::MtpSource source(*target, path);
+            SEPPIA_TEST_EQ(source.embedded(), path.empty());
+            SEPPIA_TEST_EQ(&source.bundle() == target, path.empty());
+            SEPPIA_TEST_CHECK(source.bundle().gguf() != nullptr);
+            SEPPIA_TEST_CHECK(nc::same_checkpoint_path(source.bundle().path(),
+                                                       path.empty() ? target->path() : path));
+            const bool mxfp4 = path.empty() ? target == &embedded_mxfp4 : path == sidecar_mxfp4_rel;
+            SEPPIA_TEST_EQ(source.tierable_mxfp4_bytes(sched.num_blocks()),
+                           mxfp4 ? expected_mxfp4_bytes : 0u);
+            SEPPIA_TEST_EQ(source.tierable_mxfp4_bytes(sched.num_blocks() + 1), 0u);
+        }
+    }
+    SEPPIA_TEST_THROWS((void)nc::MtpSource(embedded_mxfp4, tmp.child("missing.gguf")),
+                       std::exception);
 
     const models::DetectedModel det = models::detect_model(trunk_gguf);
     SEPPIA_TEST_EQ(det.family, models::ArchFamily::nemochonk);
@@ -1507,6 +1533,11 @@ void test_sidecar_gguf_mtp_expert_tiering_ssot() {
     SEPPIA_TEST_CHECK(fp_mxfp4.supports_cpu_miss_compute);
     SEPPIA_TEST_EQ(fp_mxfp4.moe_layers.size(), static_cast<std::size_t>(sched.num_moe + 1));
     SEPPIA_TEST_EQ(fp_mxfp4.moe_layers.back().layer, sched.num_blocks());
+    for (const auto& layer : fp_mxfp4.moe_layers) {
+        SEPPIA_TEST_EQ(layer.plane_strides[0], mxfp4_blob.size() / k_experts);
+        SEPPIA_TEST_EQ(layer.plane_strides[3], mxfp4_blob.size() / k_experts);
+        SEPPIA_TEST_EQ(layer.expert_slab_bytes, 2 * mxfp4_blob.size() / k_experts);
+    }
     SEPPIA_TEST_NEAR(fp_mxfp4.moe_layers.back().slot_weight, nc::k_mtp_moe_slot_weight, 1e-6f);
     SEPPIA_TEST_EQ(fp_mxfp4.drafter.storage.minimum_bytes, math::align_up(eh_bytes, std::size_t{256}));
 

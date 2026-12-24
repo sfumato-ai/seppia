@@ -51,6 +51,13 @@ std::size_t count_kv_files(const std::filesystem::path& dir) {
     return n;
 }
 
+std::filesystem::path first_kv_file(const std::filesystem::path& dir) {
+    for (const auto& entry : std::filesystem::directory_iterator(dir)) {
+        if (entry.is_regular_file() && entry.path().extension() == ".kv") return entry.path();
+    }
+    throw std::runtime_error("no .kv file in " + os::path_utf8(dir));
+}
+
 void test_round_trip_and_prefix() {
     test::TempDir tmp("disk_rt");
     auto store = disk::open(tmp.path(), 4096, make_fp());
@@ -256,7 +263,7 @@ void test_warming_replaces_exact_conversation() {
     const auto ordinary_blob = make_blob(192, 1);
     const auto ordinary = disk::put(*store, entry, ordinary_blob);
     SEPPIA_TEST_CHECK(ordinary.has_value());
-    const auto ordinary_path = std::filesystem::directory_iterator(tmp.path())->path();
+    const auto ordinary_path = first_kv_file(tmp.path());
     const auto backup = tmp.child("backup");
     std::filesystem::copy_file(ordinary_path, backup);
 
@@ -290,7 +297,7 @@ void test_failed_eviction_does_not_publish() {
     const auto blob = make_blob(128, 1);
     const auto first = disk::put(*store, make_entry({10, 20}), blob);
     SEPPIA_TEST_CHECK(first.has_value());
-    const auto first_path = std::filesystem::directory_iterator(tmp.path())->path();
+    const auto first_path = first_kv_file(tmp.path());
     const auto backup = tmp.child("backup");
     std::filesystem::rename(first_path, backup);
     std::filesystem::create_directory(first_path);
@@ -318,7 +325,7 @@ void test_failed_write_after_eviction() {
     const auto next = make_entry({30, 40});
     const auto probe = disk::put(*store, next, blob);
     SEPPIA_TEST_CHECK(probe.has_value());
-    const auto target = std::filesystem::directory_iterator(tmp.path())->path();
+    const auto target = first_kv_file(tmp.path());
     disk::evict(*store, *probe);
     std::filesystem::create_directory(target);
 
@@ -382,7 +389,7 @@ void test_unremovable_snapshot_does_not_hide_shorter_prefix() {
     const auto longer = make_entry({10, 20, 30});
     const auto bad = disk::put(*store, longer, blob);
     SEPPIA_TEST_CHECK(bad.has_value());
-    const auto bad_path = std::filesystem::directory_iterator(tmp.path())->path();
+    const auto bad_path = first_kv_file(tmp.path());
     auto warm = make_entry({10, 20});
     warm.warmed_prefix = true;
     const auto good = disk::put(*store, warm, blob);
@@ -1101,6 +1108,56 @@ void test_wave_r2_multi_fingerprint_dir_budget_and_multiprocess_reinspect() {
     }
 }
 
+void test_chunked_restore_replaced_source() {
+    constexpr std::size_t k_bytes = (std::size_t{16} << 20) + 1;
+    const auto old_bytes = make_blob(k_bytes, 17);
+    const auto new_bytes = make_blob(k_bytes, 23);
+    for (const bool is_external : {false, true}) {
+        for (const auto& [after_chunk, metadata_only] :
+             {std::pair{1, false}, {2, false}, {1, true}, {2, true}}) {
+            test::TempDir tmp("disk_source_epoch");
+            auto reader = disk::open(tmp.path(), 2 * k_bytes, make_fp());
+            auto entry = make_entry({11, 12, 13}, {21});
+            entry.runtime_metadata = {4};
+            const auto& expected = metadata_only ? old_bytes : new_bytes;
+            const auto prior = disk::put(*reader, entry, old_bytes).value();
+            auto writer = is_external ? disk::open(tmp.path(), 2 * k_bytes, make_fp()) : nullptr;
+            auto& target = writer ? *writer : *reader;
+            uint64_t replacement = 0;
+            int chunks = 0;
+            const bool restored = reader->restore_chunked(
+                prior, k_bytes,
+                [&](std::size_t, std::size_t, const std::byte*, bool, Stream) {
+                    if (++chunks == after_chunk) {
+                        if (metadata_only) entry.runtime_metadata = {5};
+                        replacement = disk::put(target, entry, expected).value();
+                    }
+                    return true;
+                },
+                Stream{});
+            SEPPIA_TEST_CHECK(chunks >= after_chunk);
+            SEPPIA_TEST_CHECK(!restored);
+            SEPPIA_TEST_CHECK(target.meta(replacement)->entry.runtime_metadata ==
+                               entry.runtime_metadata);
+            std::vector<std::byte> bytes(k_bytes);
+            SEPPIA_TEST_CHECK(disk::get(target, replacement, bytes));
+            SEPPIA_TEST_CHECK(bytes == expected);
+            const auto hit = reader->find_prefix(entry.tokens, 1);
+            SEPPIA_TEST_CHECK(hit.has_value());
+            SEPPIA_TEST_CHECK(reader->meta(hit->id)->entry.runtime_metadata == entry.runtime_metadata);
+            std::fill(bytes.begin(), bytes.end(), std::byte{0});
+            SEPPIA_TEST_CHECK(reader->restore_chunked(
+                hit->id, k_bytes,
+                [&](std::size_t off, std::size_t len, const std::byte* ptr, bool, Stream) {
+                    std::memcpy(bytes.data() + off, ptr, len);
+                    return true;
+                },
+                Stream{}));
+            SEPPIA_TEST_CHECK(bytes == expected);
+        }
+    }
+}
+
 void test_wave_r4_chunked_restore_cancel_and_eof_checksum_rollback() {
     test::TempDir tmp("disk_chunked_restore_r4");
     const auto fp = make_fp(0x44440004ULL);
@@ -1179,6 +1236,14 @@ void test_wave_r4_chunked_restore_cancel_and_eof_checksum_rollback() {
         }
     }
     SEPPIA_TEST_CHECK(!kv_path.empty());
+    const auto hidden = tmp.child("away");
+    const auto saved = store->meta(*id);
+    std::filesystem::rename(kv_path, hidden);
+    const auto accept = [](std::size_t, std::size_t, const std::byte*, bool, Stream) { return true; };
+    SEPPIA_TEST_CHECK(!store->restore_chunked(*id, k_blob_bytes, accept, Stream{}));
+    SEPPIA_TEST_CHECK(store->meta(*id) == saved);
+    std::filesystem::rename(hidden, kv_path);
+    SEPPIA_TEST_CHECK(store->restore_chunked(*id, k_blob_bytes, accept, Stream{}));
     {
         std::fstream f(kv_path, std::ios::in | std::ios::out | std::ios::binary);
         SEPPIA_TEST_CHECK(f.good());
@@ -1196,6 +1261,8 @@ void test_wave_r4_chunked_restore_cancel_and_eof_checksum_rollback() {
         [](std::size_t, std::size_t, const std::byte*, bool, Stream) -> bool { return true; },
         Stream{}, CancelToken{});
     SEPPIA_TEST_CHECK(!ok_corrupt);
+    SEPPIA_TEST_CHECK(!store->meta(*id));
+    SEPPIA_TEST_EQ(count_kv_files(tmp.path()), std::size_t{0});
 }
 
 void test_issue544_stale_namespace_startup_sweep_and_user_file_safety() {
@@ -1338,6 +1405,7 @@ int main() {
         test_seam4_enospc_atomic_direct_and_buffered_and_tsan();
         test_layout_v5_rejects_stale_v4_and_preserves_shallow_prefix();
         test_wave_r2_multi_fingerprint_dir_budget_and_multiprocess_reinspect();
+        test_chunked_restore_replaced_source();
         test_wave_r4_chunked_restore_cancel_and_eof_checksum_rollback();
         test_issue544_stale_namespace_startup_sweep_and_user_file_safety();
     });

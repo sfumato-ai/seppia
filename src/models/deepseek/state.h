@@ -1,7 +1,6 @@
 #pragma once
 
 #include "core/arena.h"
-#include "core/graph.h"
 #include "core/memory.h"
 #include "core/stream.h"
 #include "kernels/attn/mla.h"
@@ -19,9 +18,8 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
-#include <functional>
 #include <span>
-#include <unordered_map>
+#include <variant>
 #include <vector>
 
 namespace seppia::models::deepseek {
@@ -44,79 +42,9 @@ struct GraphKey {
     int island = -1;
 
     bool operator==(const GraphKey&) const noexcept = default;
-
-    uint64_t hash() const noexcept {
-        uint64_t h = 14695981039346656037ULL;
-        auto mix = [&](uint64_t v) {
-            h ^= v;
-            h *= 1099511628211ULL;
-        };
-        mix(static_cast<uint64_t>(width));
-        mix(static_cast<uint64_t>(pos_mode));
-        mix(static_cast<uint64_t>(kv_format));
-        mix(static_cast<uint64_t>(head_mode));
-        mix(static_cast<uint64_t>(pruned_top_k));
-        mix(static_cast<uint64_t>(source_mode_mask));
-        mix(static_cast<uint64_t>(record_taps));
-        mix(static_cast<uint64_t>(record_verify_history));
-        mix(static_cast<uint64_t>(spec_mode));
-        mix(active_lora_hash);
-        mix(edit_plan_hash);
-        mix(static_cast<uint64_t>(max_active_experts));
-        mix(static_cast<uint64_t>(has_images));
-        mix(static_cast<uint64_t>(device_index));
-        mix(static_cast<uint64_t>(island));
-        return h;
-    }
 };
 
-struct GraphKeyHash {
-    std::size_t operator()(const GraphKey& key) const noexcept {
-        return static_cast<std::size_t>(key.hash());
-    }
-};
-
-struct GraphCache {
-    std::unordered_map<GraphKey, cuda::Graph, GraphKeyHash> entries;
-
-    void clear() noexcept { entries.clear(); }
-
-    bool contains(const GraphKey& key) const noexcept {
-        auto it = entries.find(key);
-        return it != entries.end() && it->second.is_ready();
-    }
-
-    template <class Fn>
-    bool capture_only(const GraphKey& key, Stream stream, Fn&& body) {
-        if (contains(key)) return true;
-        cuda::Graph g;
-        g.capture(stream, std::forward<Fn>(body));
-        g.instantiate(stream);
-        entries[key] = std::move(g);
-        return true;
-    }
-
-    template <class Fn>
-    model::GraphCaptureResult replay_or_capture(const GraphKey& key, Stream stream, Fn&& body) {
-        auto it = entries.find(key);
-        if (it != entries.end() && it->second.is_ready()) {
-            it->second.launch(stream);
-            return {model::GraphReplay::hit, nullptr};
-        }
-        try {
-            cuda::Graph g;
-            g.capture(stream, std::forward<Fn>(body));
-            g.instantiate(stream);
-            g.launch(stream);
-            entries[key] = std::move(g);
-            return {model::GraphReplay::captured, nullptr};
-        } catch (const std::exception& e) {
-            if (!model::detail::is_capture_exception(e)) throw;
-            (void)cudaGetLastError();
-            return {model::GraphReplay::fallback, "capture_failed"};
-        }
-    }
-};
+inline constexpr int k_step_batch_tokens = 8;
 
 struct KvSourceCache {
     int layer_id = -1;
@@ -181,7 +109,7 @@ struct RuntimeState {
     Schedule schedule{};
     kernels::attn::mla::LatentKvFormat kv_fmt = kernels::attn::mla::LatentKvFormat::fp8_fp4;
     int max_ctx = 0;
-    int max_batch = 8;
+    int max_batch = k_step_batch_tokens;
     int pos = 0;
     int ring_slots = k_window_ring_slots;
 
@@ -194,7 +122,7 @@ struct RuntimeState {
     cuda::Event join_ev;
     cuda::Event shared_fork_ev;
     cuda::OwnedStream engram_copy_stream;
-    std::array<cuda::Event, 2> engram_ready_ev;
+    std::array<cuda::Event, k_default_engram_layers.size()> engram_ready_ev;
     HostTablePrefetchWorker engram_worker;
 
     cuda::Arena scratch;
@@ -220,7 +148,8 @@ struct RuntimeState {
     bool nvme_wave_stage_busy = false;
     bool nvme_wave_stage_tried = false;
     cuda::DeviceBuffer nvme_slot_idx_dev;
-    GraphCache graphs;
+    model::GraphCache<GraphKey, std::monostate,
+                      k_step_batch_tokens * 2 * (1 + k_default_engram_layers.size())> graphs;
     model::PrunedHead pruned_head;
 
     std::vector<int32_t> recent_tokens;

@@ -570,6 +570,7 @@ class DiskStore final : public Store {
                          Stream stream, CancelToken cancel = {}) override {
         if (cancel.is_requested()) return false;
 
+        std::shared_ptr<const Meta> source;
         std::filesystem::path file_path;
         uint64_t payload_offset_bytes = 0;
         uint64_t expected_checksum = 0;
@@ -582,6 +583,7 @@ class DiskStore final : public Store {
                 throw std::invalid_argument(
                     "tier::disk::restore_chunked: total_bytes mismatch payload_bytes");
             }
+            source = it->meta;
             file_path = it->file_path;
             payload_offset_bytes = it->payload_offset_bytes;
             expected_checksum = it->payload_checksum;
@@ -618,41 +620,40 @@ class DiskStore final : public Store {
         }
         if (cancel.is_requested()) return false;
 
-        if (!io_failed && checksum.finish() == expected_checksum) {
-            std::lock_guard lock(mu_);
-            const auto it = std::find_if(slots_.begin(), slots_.end(),
-                                         [id](const Slot& s) { return s.id == id; });
-            if (it != slots_.end()) it->last_used_tick = ++clock_;
-            std::error_code ec;
-            std::filesystem::last_write_time(
-                file_path, std::filesystem::file_time_type::clock::now(), ec);
-            return true;
-        }
-
         std::lock_guard lock(mu_);
         const auto it = std::find_if(slots_.begin(), slots_.end(),
                                      [id](const Slot& s) { return s.id == id; });
-        if (it == slots_.end()) return false;
-        const std::size_t idx = static_cast<std::size_t>(it - slots_.begin());
-        InspectResult re = inspect_file(it->file_path);
-        if (re.status == InspectStatus::ok && re.entry.has_value()) {
-            it->payload_offset_bytes = re.entry->payload_offset_bytes;
-            it->payload_checksum = re.entry->payload_checksum;
-            it->last_used_tick = ++clock_;
-            const std::size_t old_bytes = it->meta->payload_bytes;
-            const std::size_t new_bytes = re.entry->payload_bytes;
+        if (it == slots_.end() || !it->is_restorable || it->meta != source) return false;
+        const auto dir_lock = os::DirLock::lock_exclusive(dir_);
+        InspectResult current = inspect_file(file_path);
+        if (cancel.is_requested() || current.status == InspectStatus::unreadable) return false;
+        const std::size_t remaining = used_bytes_ - source->payload_bytes;
+        if (!current.entry || remaining > budget_bytes_ ||
+            current.entry->payload_bytes > budget_bytes_ - remaining) {
+            evicted_ids_.push_back(id);
+            used_bytes_ = remaining;
+            slots_.erase(it);
+            return false;
+        }
+        auto& file = *current.entry;
+        if (file.payload_checksum != expected_checksum || file.payload_bytes != total_bytes ||
+            file.payload_offset_bytes != payload_offset_bytes || !same_entry(source->entry, file.entry)) {
             it->meta = std::make_shared<const Meta>(
-                Meta{it->id, std::move(re.entry->entry), new_bytes, Location::disk});
-            used_bytes_ = used_bytes_ - old_bytes + new_bytes;
+                Meta{id, std::move(file.entry), file.payload_bytes, Location::disk});
+            it->payload_offset_bytes = file.payload_offset_bytes;
+            it->payload_checksum = file.payload_checksum;
+            used_bytes_ = remaining + file.payload_bytes;
             return false;
         }
-        if (re.status == InspectStatus::corrupt || re.status == InspectStatus::unreadable) {
-            discard_at_locked(idx);
+        if (io_failed) return false;
+        if (checksum.finish() != expected_checksum) {
+            discard_at_locked(static_cast<std::size_t>(it - slots_.begin()));
             return false;
         }
-        used_bytes_ -= it->meta->payload_bytes;
-        slots_.erase(slots_.begin() + static_cast<std::ptrdiff_t>(idx));
-        return false;
+        it->last_used_tick = ++clock_;
+        std::error_code ec;
+        std::filesystem::last_write_time(file_path, std::filesystem::file_time_type::clock::now(), ec);
+        return !cancel.is_requested();
     }
 
     void remove(uint64_t id) override {
@@ -861,7 +862,10 @@ class DiskStore final : public Store {
         for (const std::filesystem::path& p : plan.foreign_victims) {
             std::filesystem::remove(p, ec);
         }
-        if (plan.evicted_lru) perf::state().note("tier_disk_lru_evict", "disk KV parking evicted LRU conversation");
+        if (plan.evicted_lru) {
+            perf::state().note("tier_disk_lru_evict", "disk KV parking evicted LRU conversation",
+                               perf::NoteSeverity::info);
+        }
     }
 
     std::size_t pick_lru_victim_locked(bool allow_warmed_prefix,
@@ -908,7 +912,8 @@ class DiskStore final : public Store {
         const std::size_t best =
             pick_lru_victim_locked(allow_warmed_prefix, protected_path, protected_id);
         if (best == slots_.size() || !erase_at_locked(best)) return false;
-        perf::state().note("tier_disk_lru_evict", "disk KV parking evicted LRU conversation");
+        perf::state().note("tier_disk_lru_evict", "disk KV parking evicted LRU conversation",
+                           perf::NoteSeverity::info);
         return true;
     }
 
@@ -1160,7 +1165,8 @@ class DiskStore final : public Store {
                     ++swept_files;
                     swept_bytes += sz;
                     perf::state().note("tier_disk_lru_evict",
-                                       "disk KV parking evicted LRU conversation");
+                                       "disk KV parking evicted LRU conversation",
+                                       perf::NoteSeverity::info);
                 }
             } else if (!evict_lru_locked(true)) {
                 break;

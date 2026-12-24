@@ -185,8 +185,6 @@ BatchResult NemochonkRuntime::step_batch(const BatchRequest& req) {
     key.flags = static_cast<uint16_t>(k_step_paged_kv) |
                 (any_sparse ? static_cast<uint16_t>(k_step_sparse_dsa) : uint16_t{0}) |
                 (edit_plan_.is_active() ? static_cast<uint16_t>(k_step_has_edit) : uint16_t{0}) |
-                (sk.has_modifiers ? static_cast<uint16_t>(k_step_has_modifiers) : uint16_t{0}) |
-                (sk.has_bitmask ? static_cast<uint16_t>(k_step_has_bitmask) : uint16_t{0}) |
                 (defer_gdp ? static_cast<uint16_t>(k_step_defer_gdp) : uint16_t{0}) |
                 (record_dflash_taps ? static_cast<uint16_t>(k_step_record_taps) : uint16_t{0});
 
@@ -329,173 +327,64 @@ void NemochonkRuntime::warm_batch_graphs(std::span<const int> slot_buckets,
                                          std::size_t vram_floor_bytes) {
     if (!graphs_enabled_ || layer_dump_cb_ || !state_->batch_pool_initialized) return;
 
-    constexpr std::size_t k_min_free_bytes = std::size_t{256} << 20;
-    const std::size_t stop_floor = std::max(vram_floor_bytes, k_min_free_bytes);
-    auto has_headroom = [&]() -> bool {
-        std::size_t free_bytes = 0;
-        std::size_t total_bytes = 0;
-        if (cudaMemGetInfo(&free_bytes, &total_bytes) != cudaSuccess) {
-            (void)cudaGetLastError();
-            return false;
-        }
-        if (free_bytes < stop_floor) {
-            perf::state().note("graph_warm_clamped",
-                               "nemochonk: stopped boot batch graph pre-warm at VRAM floor");
-            return false;
-        }
-        return true;
-    };
-
-    std::vector<int> unique_slots;
-    for (int s : slot_buckets) {
-        if (s <= 0) continue;
-        const int sb = models::pick_slot_bucket(s, state_->max_slots);
-        if (std::find(unique_slots.begin(), unique_slots.end(), sb) == unique_slots.end()) {
-            unique_slots.push_back(sb);
-        }
-    }
-    if (unique_slots.empty()) {
-        for (int sb : {1, 2, 4, 8}) {
-            if (sb <= state_->max_slots) unique_slots.push_back(sb);
-        }
-    }
-
-    const bool has_pruned = state_->pruned_unembed.ready;
-    const bool rec_taps = (drafter_ != nullptr && num_taps_ > 0 && state_->dev_taps != nullptr);
-    const uint16_t edit_flag =
-        edit_plan_.is_active() ? static_cast<uint16_t>(k_step_has_edit) : uint16_t{0};
+    const bool fast = state_->pruned_unembed.ready;
+    const bool taps = drafter_ && num_taps_ > 0 && state_->dev_taps;
     const Stream stream = stream_.get();
-
-    auto warm_batch = [&](int raw_rows, int raw_slots, StepHeadKind hk, bool defer_gdp,
-                          bool sparse_dsa, bool with_taps) -> bool {
-        if (raw_rows <= 0 || raw_slots <= 0) return true;
-        const uint8_t br = pick_step_row_bucket(raw_rows);
-        const int bs_i = std::min<int>(
-            static_cast<int>(br), models::pick_slot_bucket(raw_slots, state_->max_slots));
-        if (static_cast<int>(br) > state_->batch_logits_rows || bs_i <= 0) return true;
-        if (step_graphs_.entries.size() >= k_step_graph_cache_cap) return false;
-        StepGraphKey key{};
-        key.bucket_rows = br;
-        key.bucket_slots = static_cast<uint8_t>(bs_i);
-        key.head_kind = hk;
-        key.step_kind = StepKind::batch_decode;
-        key.flags = static_cast<uint16_t>(k_step_paged_kv) | edit_flag |
-                    (sparse_dsa ? static_cast<uint16_t>(k_step_sparse_dsa) : uint16_t{0}) |
-                    (defer_gdp ? static_cast<uint16_t>(k_step_defer_gdp) : uint16_t{0}) |
-                    (with_taps ? static_cast<uint16_t>(k_step_record_taps) : uint16_t{0});
-        if (step_graphs_.contains(key)) return true;
-        if (!has_headroom()) return false;
-        const auto replay = model::capture_only(step_graphs_, key, stream, [&] {
-            nn::Ctx c = nn::Ctx::over(state_->decode_scratch.data(),
-                                      state_->decode_scratch.capacity_bytes(), stream);
-            emit_step_body(c, key, static_cast<int>(br), 0, nullptr, state_->dev_batch_tokens,
-                           weights_->embed_on_host ? state_->dev_embed_stage : nullptr,
-                           state_->batch_sampler.slot_inputs_dev(), bs_i, false, defer_gdp,
-                           state_->dev_block_tables, state_->max_pages_per_slot,
-                           state_->dev_batch_logits, state_->dev_y_final, 0,
-                           with_taps ? state_->dev_taps : nullptr, nullptr);
-        });
-        if (replay.status == model::GraphReplay::captured) {
-            ++step_graph_captures_;
-        } else if (replay.status == model::GraphReplay::fallback) {
-            perf::state().note("graph_warm_capture_failed",
-                               replay.error ? replay.error
-                                            : "nemochonk: boot step graph capture fallback");
-        }
-        return true;
-    };
-
-    auto warm_solo = [&](int rows, StepHeadKind hk, StepKind sk, bool defer_gdp, bool sparse_dsa,
-                         bool with_taps) -> bool {
-        if (rows <= 0 || rows > k_max_step_rows) return true;
-        if (step_graphs_.entries.size() >= k_step_graph_cache_cap) return false;
-        StepGraphKey key{};
-        key.bucket_rows = static_cast<uint8_t>(rows);
-        key.bucket_slots = 1;
-        key.head_kind = hk;
-        key.step_kind = sk;
-        key.flags = static_cast<uint16_t>(k_step_paged_kv) | edit_flag |
-                    (sparse_dsa ? static_cast<uint16_t>(k_step_sparse_dsa) : uint16_t{0}) |
-                    (defer_gdp ? static_cast<uint16_t>(k_step_defer_gdp) : uint16_t{0}) |
-                    (with_taps ? static_cast<uint16_t>(k_step_record_taps) : uint16_t{0});
-        if (step_graphs_.contains(key)) return true;
-        if (!has_headroom()) return false;
-        const auto replay = model::capture_only(step_graphs_, key, stream, [&] {
-            nn::Ctx c = nn::Ctx::over(state_->decode_scratch.data(),
-                                      state_->decode_scratch.capacity_bytes(), stream);
-            emit_step_body(c, key, rows, 0, state_->step_in_dev->pos, state_->step_in_dev->tokens,
-                           weights_->embed_on_host ? state_->dev_embed_stage : nullptr, nullptr, 1,
-                           false, defer_gdp, state_->dev_block_tables, state_->max_pages_per_slot,
-                           state_->dev_logits, state_->dev_y_final, 0,
-                           with_taps ? state_->dev_taps : nullptr, nullptr);
-        });
-        if (replay.status == model::GraphReplay::captured) {
-            ++step_graph_captures_;
-        } else if (replay.status == model::GraphReplay::fallback) {
-            perf::state().note("graph_warm_capture_failed",
-                               replay.error ? replay.error
-                                            : "nemochonk: boot solo graph capture fallback");
-        }
-        return true;
-    };
-
-    for (int sb : unique_slots) {
-        const uint8_t br = pick_step_row_bucket(sb);
-        const bool pruned_ok =
-            has_pruned && static_cast<int>(br) <= kernels::head::pruned::k_max_rows;
-        const StepHeadKind hk_def =
-            pruned_ok ? StepHeadKind::pruned_argmax : StepHeadKind::dense_logits;
-        if (!warm_batch(sb, sb, hk_def, false, false, false)) return;
-        if (pruned_ok && !warm_batch(sb, sb, StepHeadKind::pruned_topk, false, false, false)) {
-            return;
-        }
-        if (rec_taps && !warm_batch(sb, sb, hk_def, false, false, true)) return;
-    }
-
-    for (int sb : unique_slots) {
-        for (int r : verify_row_buckets) {
-            if (r < sb || r > sb * 8) continue;
-            const uint8_t br = pick_step_row_bucket(r);
-            if (static_cast<int>(br) > state_->batch_logits_rows) continue;
-            const bool pruned_ok =
-                has_pruned && static_cast<int>(br) <= kernels::head::pruned::k_max_rows;
-            const StepHeadKind hk_def =
-                pruned_ok ? StepHeadKind::pruned_argmax : StepHeadKind::dense_logits;
-            if (!warm_batch(r, sb, hk_def, true, false, rec_taps)) return;
-            if (pruned_ok &&
-                !warm_batch(r, sb, StepHeadKind::pruned_topk, true, false, rec_taps)) {
-                return;
+    step_graphs_.prepare(vram_floor_bytes, [&] {
+        for (int slots : slot_buckets) {
+            if (slots < 1 || slots > state_->max_slots) continue;
+            const bool pruned = fast && pick_step_row_bucket(slots) <= kernels::head::pruned::k_max_rows;
+            prepare_decode(*this, slots, pruned, taps);
+            for (int rows : verify_row_buckets) {
+                if (rows <= slots || rows > slots * k_max_decode_m ||
+                    pick_step_row_bucket(rows) > state_->batch_logits_rows) continue;
+                prepare_batch(*this, {slots, rows, WarmHead::greedy, taps});
+                if (fast && pick_step_row_bucket(rows) <= kernels::head::pruned::k_max_rows) {
+                    prepare_batch(*this, {slots, rows, WarmHead::topk, taps});
+                }
             }
         }
-    }
-
-    const StepHeadKind solo_def =
-        has_pruned ? StepHeadKind::pruned_argmax : StepHeadKind::dense_logits;
-    if (!warm_solo(1, solo_def, StepKind::linear_decode, false, false, false)) return;
-    if (solo_def != StepHeadKind::dense_logits &&
-        !warm_solo(1, StepHeadKind::dense_logits, StepKind::linear_decode, false, false, false)) {
-        return;
-    }
-    if (drafter_ != nullptr) {
-        for (int r : verify_row_buckets) {
-            if (r < 2 || r > k_max_decode_m) continue;
-            const bool pruned_ok = has_pruned && r <= kernels::head::pruned::k_max_rows;
-            const StepHeadKind hk_def =
-                pruned_ok ? StepHeadKind::pruned_argmax : StepHeadKind::dense_logits;
-            if (!warm_solo(r, hk_def, StepKind::wide_verify, true, false, rec_taps)) return;
+        if (!drafter_ || verify_row_buckets.empty()) return;
+        const int cap = std::min(state_->max_ctx, *std::ranges::max_element(verify_row_buckets));
+        const bool warm_sparse_dsa =
+            model_.indexer_budget > 0 && state_->max_ctx > model_.indexer_budget;
+        const auto warm_solo = [&](int rows, bool sparse_dsa) {
+            if (rows > cap) return;
+            StepGraphKey key{};
+            key.bucket_rows = static_cast<uint8_t>(rows);
+            key.bucket_slots = 1;
+            key.head_kind = fast && rows <= kernels::head::pruned::k_max_rows
+                                ? StepHeadKind::pruned_argmax : StepHeadKind::dense_logits;
+            key.step_kind = rows > 1 ? StepKind::wide_verify : StepKind::linear_decode;
+            key.flags = k_step_paged_kv;
+            if (sparse_dsa) key.flags |= k_step_sparse_dsa;
+            if (edit_plan_.is_active()) key.flags |= k_step_has_edit;
+            if (rows > 1) key.flags |= k_step_defer_gdp;
+            if (taps) key.flags |= k_step_record_taps;
+            prepare_solo(*this, rows, [&](std::span<const int32_t> tokens) {
+                set_inputs(tokens, 0);
+                stage_step_in(stream);
+                if (weights_->embed_on_host) {
+                    auto c = nn::Ctx::over(state_->decode_scratch.data(),
+                                           state_->decode_scratch.capacity_bytes(), stream);
+                    nn::Embedding{weights_->embed, nullptr, &paths(), model_.rms_norm_eps}
+                        .forward_host(c, tokens, {state_->dev_embed_stage, rows, model_.hidden});
+                }
+                run_or_replay_step(key, [&](nn::Ctx& c) {
+                    emit_step_body(c, key, rows, 0, state_->step_in_dev->pos,
+                                   state_->step_in_dev->tokens,
+                                   weights_->embed_on_host ? state_->dev_embed_stage : nullptr,
+                                   nullptr, 1, false, rows > 1, state_->dev_block_tables,
+                                   state_->max_pages_per_slot, state_->dev_logits,
+                                   state_->dev_y_final, 0, taps ? state_->dev_taps : nullptr, nullptr);
+                });
+            });
+        };
+        for (int rows : verify_widths_) {
+            warm_solo(rows, false);
+            if (warm_sparse_dsa) warm_solo(rows, true);
         }
-    }
-
-    if (state_->num_dsa > 0 && state_->max_ctx > model_.indexer_budget) {
-        for (int sb : unique_slots) {
-            const uint8_t br = pick_step_row_bucket(sb);
-            const bool pruned_ok =
-                has_pruned && static_cast<int>(br) <= kernels::head::pruned::k_max_rows;
-            const StepHeadKind hk_def =
-                pruned_ok ? StepHeadKind::pruned_argmax : StepHeadKind::dense_logits;
-            if (!warm_batch(sb, sb, hk_def, false, true, false)) return;
-        }
-    }
+    });
 }
 
 }  // namespace seppia::models::nemochonk

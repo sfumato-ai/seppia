@@ -462,6 +462,23 @@ void test_split_fill_event_reuse(const GpuContext& ctx) {
 }
 
 void test_seed_and_hits(Fixture& fx) {
+    auto initial = cache::bind(fx.table_mem.data(), k_experts, k_slots, 0, 2);
+    initial.plane_count = fx.t.plane_count;
+    std::copy_n(fx.t.planes, initial.plane_count, initial.planes);
+    CUDA_CHECK(cudaMemsetAsync(fx.pool_w.data(), 0x7d, k_slots * k_stride, fx.ctx.stream.get()));
+    cache::seed(initial, fx.ctx.stream.get());
+    fx.ctx.sync();
+    for (int s = 0; s < 2; ++s) fx.expect_slot_holds(s, s);
+    std::vector<uint8_t> untouched(2 * k_stride);
+    CUDA_CHECK(cudaMemcpy(untouched.data(), initial.planes[0].dst + 2 * k_stride, untouched.size(),
+                          cudaMemcpyDeviceToHost));
+    SEPPIA_TEST_CHECK(std::all_of(untouched.begin(), untouched.end(),
+                                 [](uint8_t v) { return v == 0x7d; }));
+    int32_t state[k_experts]{};
+    CUDA_CHECK(cudaMemcpy(state, initial.expert_slot, sizeof(state), cudaMemcpyDeviceToHost));
+    for (int i = 0; i < k_experts; ++i) SEPPIA_TEST_EQ(state[i], i < 2 ? i : -1);
+    cache::seed(fx.t, fx.ctx.stream.get());
+    fx.ctx.sync();
     for (int s = 0; s < k_slots; ++s) fx.expect_slot_holds(s, s);
     const std::vector<int32_t> out = fx.remap({3, 0, 1, 3});
     SEPPIA_TEST_CHECK(out == (std::vector<int32_t>{3, 0, 1, 3}));

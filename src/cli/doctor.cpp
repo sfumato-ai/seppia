@@ -4,6 +4,7 @@
 #include "cli/commands.h"
 #include "cli/history.h"
 #include "cli/sfumato_ui.h"
+#include "core/capacity.h"
 #include "core/os.h"
 #include "core/parse.h"
 #include "kernels/common/l2.h"
@@ -98,11 +99,9 @@ void probe_gpu_into(DoctorReport& r, int device) {
         r.cc = f.cc();
         r.sms = f.sms;
         r.vram_total_bytes = f.vram_bytes;
-        std::size_t free_bytes = 0;
-        std::size_t total_bytes = 0;
-        if (cudaMemGetInfo(&free_bytes, &total_bytes) == cudaSuccess) {
-            r.vram_free_bytes = free_bytes;
-            if (total_bytes > 0) r.vram_total_bytes = total_bytes;
+        if (const auto vram_info = cuda::try_device_vram_info(device)) {
+            r.vram_free_bytes = vram_info->free_bytes;
+            if (vram_info->total_bytes > 0) r.vram_total_bytes = vram_info->total_bytes;
         }
         r.driver_version = f.cuda_driver_version;
         r.runtime_version = f.cuda_runtime_version;

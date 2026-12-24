@@ -8,6 +8,8 @@
 #include "models/common/dflash2_config.h"
 #include "models/common/footprint.h"
 #include "models/common/probe.h"
+#include "models/deepseek/expert_layout.h"
+#include "models/deepseek/names.h"
 #include "models/deepseek/prompt.h"
 
 #include <nlohmann/json.hpp>
@@ -20,6 +22,16 @@
 #include <string_view>
 
 namespace seppia::models::deepseek {
+
+draft::Kind sidecar_drafter(const checkpoint::Bundle& bundle) {
+    return bundle.contains("mtp.main_proj.weight") && bundle.contains("mtp.0.hc_attn.fn.weight")
+               ? draft::Kind::dspark : draft::Kind::none;
+}
+
+draft::Kind native_drafter(const checkpoint::Bundle& bundle, const ModelConfig& cfg) {
+    return cfg.has_mtp ? sidecar_drafter(bundle) : draft::Kind::none;
+}
+
 namespace {
 
 bool matches_arch(std::string_view lower_arch) noexcept {
@@ -529,10 +541,20 @@ constexpr TensorNamingSchema k_deepseek_schema{
     .drafter_prefixes = k_deepseek_drafter_prefixes,
     .layer_prefixes = k_deepseek_layer_prefixes,
     .host_table_markers = k_deepseek_host_table_markers,
+    .native_drafter = native_drafter,
+    .sidecar_drafter = sidecar_drafter,
 };
 
 draft::Kind drafter_for_path(const std::filesystem::path& path) {
-    return dflash2::is_dflash2_checkpoint(path) ? draft::Kind::dflash2 : draft::Kind::none;
+    if (dflash2::is_dflash2_checkpoint(path)) return draft::Kind::dflash2;
+    if (path.empty()) return draft::Kind::none;
+    std::error_code ec;
+    if (!std::filesystem::exists(path, ec) || ec) return draft::Kind::none;
+    try {
+        return sidecar_drafter(checkpoint::Bundle(path));
+    } catch (const std::exception&) {
+        return draft::Kind::none;
+    }
 }
 
 }  // namespace
@@ -545,14 +567,33 @@ gpu::ModelFootprint probe_deepseek_footprint(const FootprintProbeInput& in) {
     auto select = [](DenseTensor& tensor, const FootprintProbeInput&, const checkpoint::Bundle&) {
         return tensor.encoded();
     };
-    gpu::ModelFootprint fp = probe_standard_footprint(eff, k_deepseek_schema, nullptr, select);
+    checkpoint::Bundle bundle;
+    const Schedule sched = Schedule::from_model_path(eff.model_path, cfg);
+    const auto adapters = [&](const checkpoint::Bundle& source) {
+        const auto gm = resolve_global_tensors(source);
+        const auto layers = resolve_layers(source, cfg, sched);
+        return open_adapters(gm, layers, cfg, sched, eff.loras);
+    };
+    gpu::ModelFootprint fp =
+        probe_standard_footprint(eff, k_deepseek_schema, &bundle, select, {}, adapters);
+    if (!fp.moe_layers.empty()) {
+        SEPPIA_CHECK(fp.moe_layers.size() == checked::narrow<std::size_t>(cfg.num_layers),
+                     "deepseek: missing expert layer");
+        for (int l = 0; l < cfg.num_layers; ++l) {
+            auto& layer = fp.moe_layers[static_cast<std::size_t>(l)];
+            SEPPIA_CHECK(layer.layer == l, "deepseek: unexpected expert layer");
+            const auto tm = resolve_layer_tensors(bundle, l, sched.is_kv_source(l),
+                                                  sched.is_index_source(l), sched.is_engram_layer(l));
+            layer = inspect_layer_experts(bundle, tm, cfg, l).layout;
+        }
+    }
+    fp.supports_cpu_miss_compute = false;
     fp.supports_nvme_experts = true;
     fp.kv_backing = gpu::KvBacking::linear;
     fp.supports_embed_host = false;
     if (cfg.max_position_embeddings > 0) {
         fp.max_position_embeddings = cfg.max_position_embeddings;
     }
-    const Schedule sched = Schedule::from_model_path(eff.model_path, cfg);
     const std::size_t bpt_fp8 = static_cast<std::size_t>(sched.kv_bytes_per_token(false));
     const std::size_t bpt_fp16 = static_cast<std::size_t>(sched.kv_bytes_per_token(true));
     const std::size_t ring_fp8 =
@@ -583,6 +624,7 @@ gpu::ModelFootprint probe_deepseek_footprint(const FootprintProbeInput& in) {
     fp.prefill = gpu::WorkingSet{vram::sat_add(
         fp.prefill.minimum_bytes,
         vram::sat_add(score_scratch, vram::sat_add(mask_bytes, state_misc_bytes)))};
+    fp.aliases_prefill_decode_scratch = true;
     fp.default_kv_format = kv::Format::fp8;
     for (std::size_t i = 0; i < kv::k_format_count; ++i) {
         const auto fmt = static_cast<kv::Format>(i);
@@ -662,6 +704,8 @@ const Family& family() noexcept {
                 .supports_vision_resident = true,
                 .supports_tier_parking = false,
                 .max_verify_nodes = 8,
+                .batch = {.max_slots = 1, .recommended_max_slots = 1,
+                          .checkpoint_slots = 1, .max_spec_verify_rows = 0},
             },
         .drafter_for_path = &drafter_for_path,
         .probe_vision = &probe_vision,

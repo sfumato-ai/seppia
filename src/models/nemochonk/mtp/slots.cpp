@@ -1,5 +1,6 @@
 #include "models/nemochonk/mtp.h"
 
+#include "core/capacity.h"
 #include "core/check.h"
 #include "core/cuda_check.h"
 #include "core/perf.h"
@@ -66,7 +67,7 @@ MtpDrafter::BatchHeads MtpDrafter::select_batch_heads(int steps, bool greedy, bo
 draft::SlotCaps MtpDrafter::slot_caps() const noexcept {
     if (slots_initialized_ && slot_pool_.initialized()) return slot_pool_.slot_caps();
     const std::size_t usable =
-        vram::usable_bytes_above_floor(-1, rt_.runtime_cfg().vram_floor_bytes);
+        cuda::available_vram_above_floor(-1, rt_.runtime_cfg().vram_floor_bytes);
     int planned = 1;
     return plan_mtp_slot_caps(make_pool_spec(std::max(max_ctx_, 64)), k_mtp_max_neural_slots,
                               usable, planned);
@@ -80,7 +81,7 @@ void MtpDrafter::init_slots(int neural_slots, int suffix_slots, Stream stream) {
 
     const int target = std::clamp(neural_slots, 1, k_mtp_max_neural_slots);
     const std::size_t usable =
-        vram::usable_bytes_above_floor(-1, rt_.runtime_cfg().vram_floor_bytes);
+        cuda::available_vram_above_floor(-1, rt_.runtime_cfg().vram_floor_bytes);
     const MtpSlotPoolSpec spec = make_pool_spec(std::max(max_ctx_, 64));
     slot_pool_.init(spec, target, usable, stream);
     slots_initialized_ = true;
@@ -125,8 +126,7 @@ void MtpDrafter::warm_slots(std::span<const int> slot_counts, int verify_row_cap
         rt_.weights().spill_moe->begin_window(s);
     }
     batch_staging_.warm_batch_graphs(
-        batch_graphs_, slot_counts, k_base_buckets, slot_pool_.slot_count(), steps,
-        vram_floor_bytes, "nemochonk::mtp: stopped boot slot graph pre-warm at VRAM floor", stream,
+        batch_graphs_, slot_counts, k_base_buckets, slot_pool_, steps, vram_floor_bytes, stream,
         [&](int exec_slots) {
             return MtpGraphKey{MtpGraphMode::batch_propose, 0, steps, 0, nullptr, exec_slots, false,
                                bh.flags, 0};

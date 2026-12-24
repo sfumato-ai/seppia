@@ -62,8 +62,10 @@ class DeepSeekRuntime final : public ModelRuntime {
                                                         const draft::Settings& settings,
                                                         int max_ctx_tokens) override;
     void bind_drafter(draft::Drafter* drafter) override { bound_drafter_ = drafter; }
-    std::size_t finalize_reserve_bytes() const noexcept override;
     BatchSpec batch_spec() const noexcept override;
+    std::vector<gpu::Backing> working_arenas() const override {
+        return arena_backings(state_->scratch);
+    }
     void init_batch_pool(const PoolConfig& cfg) override;
     void warm_batch_graphs(std::span<const int> slot_buckets,
                            std::span<const int> verify_row_buckets,

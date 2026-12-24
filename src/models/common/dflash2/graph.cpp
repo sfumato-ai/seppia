@@ -1393,8 +1393,8 @@ void DFlash2::ensure_graph(Stream stream) {
                                     static_cast<std::size_t>(cfg_.hidden_size) *
                                     sizeof(__nv_bfloat16);
     CUDA_CHECK(cudaMemsetAsync(commit_taps_stage_dev_, 0, stage_bytes, stream));
-    kernels::set_advance_params(params_dev_, 0, nullptr, cfg_.mask_token_id, cfg_.block_size, 0, 0,
-                                0.0f, stream);
+    kernels::set_advance_params(params_dev_, cfg_.mask_token_id, nullptr, cfg_.mask_token_id,
+                                cfg_.block_size, 0, 0, 0.0f, stream);
     for (int r = 1; r <= cfg_.block_size; ++r) {
         nn::Ctx warm = nn::Ctx::over(scratch_base_, scratch_bytes_, stream);
         run_commit(warm, commit_taps_stage_dev_, r, &params_dev_->commit_start_pos, 0);
@@ -1406,24 +1406,39 @@ void DFlash2::ensure_graph(Stream stream) {
     cuda::sync_setup(stream);
 
     for (int r = 1; r <= cfg_.block_size; ++r) {
-        commit_graphs_[static_cast<std::size_t>(r - 1)].capture(stream, [this, stream, r]() {
+        auto& graph = commit_graphs_[static_cast<std::size_t>(r - 1)];
+        graph.capture(stream, [this, stream, r]() {
             nn::Ctx c = nn::Ctx::over(scratch_base_, scratch_bytes_, stream);
             run_commit(c, commit_taps_stage_dev_, r, &params_dev_->commit_start_pos, 0);
         });
-        commit_graphs_[static_cast<std::size_t>(r - 1)].instantiate(stream);
+        graph.instantiate(stream);
+        graph.launch(stream);
     }
     for (int t = 0; t < num_tiers_; ++t) {
-        draft_graphs_[static_cast<std::size_t>(t)].capture(stream, [this, stream, t]() {
+        auto& graph = draft_graphs_[static_cast<std::size_t>(t)];
+        graph.capture(stream, [this, stream, t]() {
             nn::Ctx c = nn::Ctx::over(scratch_base_, scratch_bytes_, stream);
             run_draft_pass(c, t, false);
         });
-        draft_graphs_[static_cast<std::size_t>(t)].instantiate(stream);
+        graph.instantiate(stream);
+        graph.launch(stream);
     }
-    if (supports_tree_mode()) ensure_tree_graph(stream, 0);
-    CUDA_CHECK(cudaMemsetAsync(kv_ring_base_, 0, kv_ring_bytes_, stream));
-    CUDA_CHECK(cudaMemsetAsync(params_dev_, 0, sizeof(DeviceParams), stream));
-    CUDA_CHECK(cudaMemsetAsync(batch_params_dev_, 0, sizeof(BatchDeviceParams), stream));
-    cuda::sync_setup(stream);
+    if (supports_tree_mode()) {
+        const int max_nodes = resolved_tree_target_nodes();
+        const int tier_count = (max_nodes > 16) ? 2 : 1;
+        for (int tier = 0; tier < tier_count; ++tier) {
+            const int nodes = tier ? max_nodes : std::min(max_nodes, 16);
+            kernels::set_params(params_dev_, cfg_.mask_token_id, nullptr, cfg_.mask_token_id,
+                                cfg_.block_size, 0, 0.0f, stream, sampling_top_k_, sampling_top_p_,
+                                0, tree_temp_, tree_depth_decay_, tree_max_width_, {}, 0,
+                                cfg_.vocab_size, nodes, resolved_tree_evict_nodes(nodes));
+            ensure_tree_graph(stream, tier);
+            for (int t = 0; t < num_tiers_; ++t) {
+                draft_tree_graphs_[static_cast<std::size_t>(t)][static_cast<std::size_t>(tier)]
+                    .launch(stream);
+            }
+        }
+    }
     graph_ready_ = true;
 }
 

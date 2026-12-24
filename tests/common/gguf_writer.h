@@ -23,15 +23,14 @@ struct GgufWriter {
 
     template <class T>
     void pod(T v) {
-        const std::size_t off = buf.size();
-        buf.resize(off + sizeof(T));
-        std::memcpy(buf.data() + off, &v, sizeof(T));
+        raw(&v, sizeof(T));
     }
 
     void raw(const void* p, std::size_t n) {
-        const std::size_t off = buf.size();
-        buf.resize(off + n);
-        if (n > 0) std::memcpy(buf.data() + off, p, n);
+        if (n == 0) return;
+        const auto* bytes = static_cast<const std::byte*>(p);
+        buf.reserve(buf.size() + n);
+        for (std::size_t i = 0; i < n; ++i) buf.push_back(bytes[i]);
     }
 
     void str(std::string_view s) {

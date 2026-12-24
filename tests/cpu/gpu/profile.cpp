@@ -1,5 +1,5 @@
 #include "seppia/gpu.h"
-#include "seppia/memory_plan.h"
+#include "gpu/layout.h"
 #include "test_support.h"
 
 #include <cstdio>
@@ -281,14 +281,18 @@ int main() {
     }
 
     {
+        const auto max_ctx = [](std::size_t avail, const KvFormatFootprint& kvf, int cap) {
+            const int cap_pages = 1 + (cap - 1) / kvf.page_tokens;
+            const int pages = kvf.fitting_pages(avail, cap_pages);
+            return pages == cap_pages ? cap : pages * kvf.page_tokens;
+        };
         const std::size_t one_block = kv::total_bytes(kv::Format::k8v4, 16);
         const KvFormatFootprint ink_k8v4{16, one_block, kv::fixed_bytes(kv::Format::k8v4)};
-        SEPPIA_TEST_EQ(largest_context(one_block * 10, ink_k8v4, 512000), 160);
-        SEPPIA_TEST_EQ(largest_context(one_block * 10, ink_k8v4, 159), 159);
-        SEPPIA_TEST_EQ(largest_context(one_block * 10, ink_k8v4, 161), 160);
-        SEPPIA_TEST_EQ(largest_context(0, ink_k8v4, 512000), 0);
-        const int fitted =
-            largest_context((6ULL << 30) - (512ULL << 20), ink_k8v4, 512000);
+        SEPPIA_TEST_EQ(max_ctx(one_block * 10, ink_k8v4, 512000), 160);
+        SEPPIA_TEST_EQ(max_ctx(one_block * 10, ink_k8v4, 159), 159);
+        SEPPIA_TEST_EQ(max_ctx(one_block * 10, ink_k8v4, 161), 160);
+        SEPPIA_TEST_EQ(max_ctx(0, ink_k8v4, 512000), 0);
+        const int fitted = max_ctx((6ULL << 30) - (512ULL << 20), ink_k8v4, 512000);
         SEPPIA_TEST_CHECK(fitted > 0 && fitted <= 512000);
         SEPPIA_TEST_CHECK(kv::total_bytes(kv::Format::k8v4, fitted) <= (6ULL << 30) - (512ULL << 20));
 
@@ -300,7 +304,7 @@ int main() {
         const std::size_t llama_block = kv::total_bytes(kv::Format::k8v4, 16, llama32);
         SEPPIA_TEST_CHECK(llama_block == one_block * 4);
         const KvFormatFootprint llama_k8v4{16, llama_block, kv::fixed_bytes(kv::Format::k8v4)};
-        SEPPIA_TEST_EQ(largest_context(llama_block * 5, llama_k8v4, 512000), 80);
+        SEPPIA_TEST_EQ(max_ctx(llama_block * 5, llama_k8v4, 512000), 80);
     }
 
     {

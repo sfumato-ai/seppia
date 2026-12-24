@@ -543,6 +543,4 @@ inline void validate_arch_config(const ArchConfig& arch) {
                             "gdp_state");
 }
 
-inline constexpr std::size_t k_graph_reserve_bytes = std::size_t{256} << 20;
-
 }  // namespace seppia::models::nemochonk

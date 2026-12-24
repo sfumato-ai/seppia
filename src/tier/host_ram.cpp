@@ -228,27 +228,34 @@ class HostRam final : public Store {
                     }
                 } promote_guard{lock, pin_cv_, slab_, pin_guard, alloc->id, stream, false, false};
 
+                std::size_t copied = 0;
                 const bool ok = spill_tier_->restore_chunked(
                     disk_id, total_bytes,
                     [&](std::size_t offset_bytes, std::size_t chunk_bytes,
                         const std::byte* host_src, bool, Stream s) {
                         if (cancel.is_requested()) return false;
-                        if (chunk_bytes > 0) {
-                            std::memcpy(slot_ptr + offset_bytes, host_src, chunk_bytes);
-                            promote_guard.dma_started = true;
-                            if (!read_chunk(offset_bytes, chunk_bytes, slot_ptr + offset_bytes,
-                                            true, s)) {
-                                return false;
-                            }
+                        if (s != stream || !host_src || offset_bytes != copied || chunk_bytes == 0 ||
+                            chunk_bytes > total_bytes - copied) {
+                            throw std::invalid_argument("tier::HostRam: invalid promotion chunk");
                         }
+                        std::memcpy(slot_ptr + offset_bytes, host_src, chunk_bytes);
+                        promote_guard.dma_started = true;
+                        if (!read_chunk(offset_bytes, chunk_bytes, slot_ptr + offset_bytes, true, s)) {
+                            return false;
+                        }
+                        copied += chunk_bytes;
                         return !cancel.is_requested();
                     },
                     stream, cancel);
                 if (!ok || cancel.is_requested()) return false;
+                if (copied != total_bytes) {
+                    throw std::invalid_argument("tier::HostRam: incomplete promotion");
+                }
 
                 lock.lock();
-                slab_.mark_restorable(alloc->id);
+                if (spill_tier_->meta(disk_id) != disk_meta || cancel.is_requested()) return false;
                 record_event_locked(alloc->id, stream);
+                slab_.mark_restorable(alloc->id);
                 pin_guard.reset();
                 promote_guard.committed = true;
                 pin_cv_.notify_all();
@@ -256,7 +263,8 @@ class HostRam final : public Store {
             }
             Store* const spill = spill_tier_.get();
             lock.unlock();
-            return spill->restore_chunked(disk_id, total_bytes, read_chunk, stream, cancel);
+            return spill->restore_chunked(disk_id, total_bytes, read_chunk, stream, cancel) &&
+                   spill->meta(disk_id) == disk_meta && !cancel.is_requested();
         }
         const auto alloc = slab_.lookup(id);
         if (!alloc) return false;
@@ -301,6 +309,7 @@ class HostRam final : public Store {
         if (cancel.is_requested()) return false;
 
         lock.lock();
+        if (cancel.is_requested()) return false;
         record_event_locked(id, stream);
         slab_.touch(id);
         pin_guard.reset();
@@ -429,7 +438,8 @@ class HostRam final : public Store {
                 events_.erase(it);
             }
             if (!ev.superseded) {
-                perf::state().note("tier_lru_evict", "host KV parking evicted LRU conversation");
+                perf::state().note("tier_lru_evict", "host KV parking evicted LRU conversation",
+                                   perf::NoteSeverity::info);
                 if (spill_tier_ && ev.meta) {
                     const std::span<const std::byte> slice(pinned_.data() + ev.offset_bytes,
                                                            ev.payload_bytes);

@@ -9,6 +9,7 @@
 #include "models/common/footprint.h"
 #include "models/common/probe.h"
 #include "models/common/weight_layout.h"
+#include "models/muse_glimmer/names.h"
 #include "models/muse_glimmer/prompt.h"
 
 #include <nlohmann/json.hpp>
@@ -151,7 +152,11 @@ gpu::ModelFootprint compute_footprint(const FootprintProbeInput& in) {
         }
         return tensor.encoded(input.facts.cc_major >= 8, true);
     };
-    gpu::ModelFootprint fp = probe_standard_footprint(eff, k_muse_glimmer_schema, nullptr, select);
+    const auto adapters = [&](const checkpoint::Bundle& bundle) {
+        return open_adapters(arch, WeightNames(bundle, arch), eff.loras);
+    };
+    gpu::ModelFootprint fp =
+        probe_standard_footprint(eff, k_muse_glimmer_schema, nullptr, select, {}, adapters);
     fp.supports_nvme_experts = false;
 
     const bool has_fp8 =
@@ -195,6 +200,7 @@ gpu::ModelFootprint compute_footprint(const FootprintProbeInput& in) {
     fp.bytes_per_slot_state = std::max(fp.bytes_per_slot_state, slot_state_bytes);
     fp.has_slot_checkpoints = (slot_state_bytes > 0);
     fp.bytes_per_checkpoint = slot_state_bytes;
+    fp.aliases_prefill_decode_scratch = true;
 
     return fp;
 }
@@ -411,6 +417,8 @@ const Family& family() noexcept {
                 .supports_ablation = true,
                 .supports_vision_resident = true,
                 .max_verify_nodes = 16,
+                .batch = {.max_slots = 32, .recommended_max_slots = 32,
+                          .checkpoint_slots = 16, .max_spec_verify_rows = 128},
             },
         .drafter_for_path = &drafter_for_path,
         .probe_vision = &probe_vision,

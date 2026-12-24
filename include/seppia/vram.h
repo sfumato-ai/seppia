@@ -81,7 +81,7 @@ constexpr std::size_t usable_above_floor(std::size_t cuda_free_bytes, std::size_
                                          bool has_nvml_free, std::size_t floor_bytes) noexcept {
     const std::size_t free_bytes =
         has_nvml_free ? std::min(cuda_free_bytes, nvml_free_bytes) : cuda_free_bytes;
-    return sat_sub(free_bytes, floor_bytes > 0 ? floor_bytes : safety_bytes(free_bytes));
+    return sat_sub(free_bytes, floor_bytes);
 }
 
 constexpr std::size_t usable_above_floor_uma(std::size_t cuda_free_bytes,
@@ -92,7 +92,7 @@ constexpr std::size_t usable_above_floor_uma(std::size_t cuda_free_bytes,
     std::size_t free_bytes =
         has_nvml_free ? std::min(cuda_free_bytes, nvml_free_bytes) : cuda_free_bytes;
     if (is_unified_memory) free_bytes = std::min(free_bytes, host_effective_avail_bytes);
-    return sat_sub(free_bytes, floor_bytes > 0 ? floor_bytes : safety_bytes(free_bytes));
+    return sat_sub(free_bytes, floor_bytes);
 }
 
 constexpr std::size_t usable_from_free(std::size_t cuda_free_bytes, std::size_t nvml_free_bytes,
@@ -101,8 +101,8 @@ constexpr std::size_t usable_from_free(std::size_t cuda_free_bytes, std::size_t 
                                        std::size_t fixed_bytes = 0) noexcept {
     const std::size_t free_bytes =
         has_nvml_free ? std::min(cuda_free_bytes, nvml_free_bytes) : cuda_free_bytes;
-    const std::size_t hw_bytes = sat_add(free_bytes, owned_bytes);
-    return usable_with_floor(hw_bytes, safety_bytes(hw_bytes), cap_bytes, fixed_bytes);
+    return usable_with_floor(free_bytes, safety_bytes(free_bytes), cap_bytes, fixed_bytes,
+                             owned_bytes);
 }
 
 inline constexpr int fit_resident(std::size_t avail_bytes, std::span<const std::size_t> block_bytes,
@@ -178,10 +178,5 @@ constexpr std::size_t auto_host_kv_budget_bytes(std::size_t total_ram_bytes,
     const std::size_t capped = std::min(avail_pin_bytes, std::max(two_snap, quarter_cap));
     return page_bytes > 0 ? (capped / page_bytes) * page_bytes : capped;
 }
-
-std::size_t usable_bytes(int device_id, std::size_t owned_bytes, std::size_t cap_bytes,
-                         std::size_t fixed_bytes = 0);
-
-std::size_t usable_bytes_above_floor(int device_id, std::size_t floor_bytes);
 
 }  // namespace seppia::vram

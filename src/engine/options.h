@@ -1,10 +1,12 @@
 #pragma once
 
+#include "edit/edit.h"
+#include "engine/sources.h"
 #include "models/common/dflash2_config.h"
 #include "models/common/registry.h"
 #include "models/common/spec/auto_budget.h"
 #include "seppia/engine.h"
-#include "seppia/memory_plan.h"
+#include "gpu/layout.h"
 
 #include <cstddef>
 #include <filesystem>
@@ -71,9 +73,6 @@ std::optional<std::filesystem::path> discover_drafter_path(const ResolvedOptions
 models::FootprintProbeInput build_footprint_probe_input(const ResolvedOptions& resolved,
                                                         const models::DetectedModel& detected,
                                                         bool has_drafter);
-bool has_attachable_drafter(const ResolvedOptions& resolved, const models::DetectedModel& detected,
-                            const models::FootprintProbeInput& probe_in,
-                            const gpu::ModelFootprint& footprint) noexcept;
 
 struct DrafterResolution {
     draft::Kind kind = draft::Kind::none;
@@ -90,6 +89,7 @@ DrafterResolution resolve_drafter(const ResolvedOptions& resolved,
                                   const draft::Settings& draft_settings, bool has_dflash2_path,
                                   bool has_native_mtp = true, bool has_shared_embed = true,
                                   bool dropped_for_vram = false);
+
 gpu::PlanRequest build_plan_request(const ResolvedOptions& resolved, bool has_drafter);
 
 struct PlanHardware {
@@ -97,11 +97,16 @@ struct PlanHardware {
     gpu::HostSnapshot host{};
     bool vmm_supported = true;
     dflash2::MeasurePlacementsFn measure_drafter = nullptr;
+    std::span<const gpu::Pressure> pressures{};
+
+    uint64_t snapshot_id() const noexcept;
 };
 
 struct MemoryPlanResult {
+    Sources sources{};
     gpu::MemoryPlan plan{};
     gpu::ModelFootprint footprint{};
+    edit::ParsedPlan edit{};
     ResolvedOptions resolved{};
     models::DetectedModel detected{};
     gpu::Facts facts{};

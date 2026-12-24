@@ -6,6 +6,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <limits>
 #include <optional>
@@ -285,6 +286,20 @@ inline std::size_t bytes(std::string_view key, std::string_view value) {
 }
 
 inline std::size_t bytes(std::string_view value) { return bytes("bytes", value); }
+
+inline std::string format_mib(std::size_t bytes_value) {
+    char buf[32]{};
+    const double mib = static_cast<double>(bytes_value) / static_cast<double>(std::size_t{1} << 20);
+    std::snprintf(buf, sizeof(buf), "%.1f", mib);
+    return buf;
+}
+
+inline std::string format_gib(std::size_t bytes_value) {
+    char buf[32]{};
+    const double gib = static_cast<double>(bytes_value) / static_cast<double>(std::size_t{1} << 30);
+    std::snprintf(buf, sizeof(buf), "%.2f", gib);
+    return buf;
+}
 
 [[nodiscard]] bool check_json_depth(std::string_view raw, int max_depth = 64) noexcept;
 

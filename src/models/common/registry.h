@@ -1,6 +1,6 @@
 #pragma once
 
-#include "seppia/memory_plan.h"
+#include "gpu/layout.h"
 #include "models/common/model.h"
 #include "models/common/vision/layout.h"
 
@@ -63,6 +63,7 @@ struct FamilyCaps {
     bool has_runtime = false;
     draft::Kind default_drafter = draft::Kind::none;
     bool default_drafter_requires_mtp = false;
+    bool supports_native_hybrid = false;
     bool supports_peer_vram_experts = false;
     bool supports_ablation = false;
     bool supports_vision_resident = false;
@@ -72,6 +73,7 @@ struct FamilyCaps {
     bool supports_quant_override_dir = false;
     int max_verify_nodes = 16;
     int max_dflash2_cascade_passes = 1;
+    BatchSpec batch{};
 };
 
 static_assert(std::is_trivially_copyable_v<FamilyCaps>);

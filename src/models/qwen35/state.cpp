@@ -75,102 +75,6 @@ void drain_prefill_tok_ring(State& st) {
     st.prefill_tok_ring_slot = 0;
 }
 
-struct FixedArenaLayout {
-    kernels::dense::WorkspaceBytes router_ws{};
-    kernels::moe::WorkspaceBytes moe_ws{};
-    std::size_t off_in = 0;
-    std::size_t off_out = 0;
-    std::size_t off_logits = 0;
-    std::size_t off_final_h = 0;
-    std::size_t emb_stage_bytes = 0;
-    std::size_t off_emb_stage = 0;
-    std::size_t off_bt = 0;
-    std::size_t off_slots = 0;
-    std::size_t off_trees = 0;
-    std::size_t off_tree_spec = 0;
-    std::size_t off_flush_tree_commit = 0;
-    std::size_t off_flush_slots = 0;
-    std::size_t off_flush_acc = 0;
-    std::size_t off_flush_commits = 0;
-    std::size_t off_gdn_cnt = 0;
-    std::size_t off_r_ws = 0;
-    std::size_t off_r_cnt = 0;
-    std::size_t off_m_ws = 0;
-    std::size_t off_m_cnt = 0;
-    std::size_t off_topk_ids = 0;
-    std::size_t off_topk_vals = 0;
-    std::size_t total_bytes = 0;
-};
-
-FixedArenaLayout plan_fixed_arena(const ModelConfig& model, const RuntimeConfig& cfg,
-                                  bool embed_on_host, int rows, int max_slots,
-                                  int max_pages_per_slot, bool include_pool_tables) noexcept {
-    FixedArenaLayout out{};
-    const int v_heads = model.gdn_v_heads > 0 ? model.gdn_v_heads : k_gdn_v_heads;
-    const kernels::moe::Shape mshape = nn::moe_shape(model);
-    out.router_ws = kernels::dense::workspace_bytes(
-        cfg.facts, cfg.profile.precision.paths, kernels::dense::k_max_batch_decode_m,
-        mshape.experts);
-    const int moe_ws_rows = std::max(rows, k_max_step_rows);
-    out.moe_ws = kernels::moe::workspace_bytes(
-        nn::moe_policy(cfg.facts, cfg.profile.precision.paths), moe_ws_rows, 0, mshape);
-    out.moe_ws.scratch_bytes =
-        std::max(out.moe_ws.scratch_bytes,
-                 kernels::moe::nvfp4_bf16tc_scratch_bytes(moe_ws_rows, mshape));
-
-    Bump fb = Bump::measure();
-    out.off_in = model::bump_offset(fb, sizeof(StepInDev), k_align);
-    out.off_out = model::bump_offset(fb, sizeof(StepOutDev), k_align);
-    if (include_pool_tables) {
-        out.off_logits =
-            model::bump_offset(fb, static_cast<std::size_t>(rows) *
-                                       static_cast<std::size_t>(model.vocab_size) * sizeof(float),
-                               k_align);
-    }
-    out.off_final_h =
-        model::bump_offset(fb, static_cast<std::size_t>(rows) *
-                                   static_cast<std::size_t>(model.hidden) * sizeof(__nv_bfloat16),
-                           k_align);
-    out.emb_stage_bytes =
-        embed_on_host ? (static_cast<std::size_t>(rows) * static_cast<std::size_t>(model.hidden) *
-                         sizeof(__nv_bfloat16))
-                      : 0u;
-    out.off_emb_stage =
-        out.emb_stage_bytes > 0 ? model::bump_offset(fb, out.emb_stage_bytes, k_align) : 0u;
-    if (include_pool_tables) {
-        out.off_bt = model::bump_offset(
-            fb, static_cast<std::size_t>(max_slots) *
-                    static_cast<std::size_t>(max_pages_per_slot) * sizeof(int32_t),
-            k_align);
-    }
-    out.off_slots = model::bump_offset(
-        fb, static_cast<std::size_t>(k_max_active_slots) * sizeof(kernels::SlotInput), k_align);
-    out.off_trees = model::bump_offset(
-        fb, static_cast<std::size_t>(k_max_active_slots) * sizeof(kernels::TreeSpec), k_align);
-    out.off_tree_spec = model::bump_offset(fb, sizeof(kernels::TreeSpec), k_align);
-    out.off_flush_tree_commit = model::bump_offset(fb, sizeof(kernels::TreeCommit), k_align);
-    out.off_flush_slots = model::bump_offset(
-        fb, static_cast<std::size_t>(k_max_active_slots) * sizeof(kernels::SlotInput), k_align);
-    out.off_flush_acc = model::bump_offset(
-        fb, static_cast<std::size_t>(k_max_active_slots) * sizeof(int32_t), k_align);
-    out.off_flush_commits = model::bump_offset(
-        fb, static_cast<std::size_t>(k_max_active_slots) * sizeof(kernels::SlotTreeCommit),
-        k_align);
-    out.off_gdn_cnt = model::bump_offset(
-        fb, static_cast<std::size_t>(rows) * static_cast<std::size_t>(v_heads) * sizeof(int32_t),
-        k_align);
-    out.off_r_ws = model::bump_offset(fb, out.router_ws.scratch_bytes, k_align);
-    out.off_r_cnt = model::bump_offset(fb, out.router_ws.counter_bytes, k_align);
-    out.off_m_ws = model::bump_offset(fb, out.moe_ws.scratch_bytes, k_align);
-    out.off_m_cnt = model::bump_offset(fb, out.moe_ws.counter_bytes, k_align);
-    out.off_topk_ids = model::bump_offset(
-        fb, static_cast<std::size_t>(rows) * k_graph_top_k * sizeof(int32_t), k_align);
-    out.off_topk_vals = model::bump_offset(
-        fb, static_cast<std::size_t>(rows) * k_graph_top_k * sizeof(float), k_align);
-    out.total_bytes = fb.used_bytes(k_align);
-    return out;
-}
-
 }  // namespace
 
 std::size_t Qwen35Runtime::kv_page_bytes_total() const noexcept {
@@ -248,79 +152,13 @@ std::size_t Qwen35Runtime::pruned_unembed_reserve_bytes() const noexcept {
 std::size_t Qwen35Runtime::measure_fixed_overhead_bytes() const noexcept {
     const int base_rows = cfg_.enable_spec ? k_max_decode_m : 1;
     const FixedArenaLayout layout =
-        plan_fixed_arena(model_, cfg_, weights_ != nullptr && weights_->embed_on_host, base_rows,
-                         0, 0, false);
+        plan_fixed_arena(model_, cfg_.facts, cfg_.profile.precision.paths,
+                         weights_ != nullptr && weights_->embed_on_host, base_rows, 0, 0, false,
+                         sizeof(StepInDev), sizeof(StepOutDev));
     const std::size_t sampler_single_logits =
         math::align_up(static_cast<std::size_t>(std::max(0, model_.vocab_size)) * sizeof(float),
                        k_align);
     return vram::sat_add(layout.total_bytes, sampler_single_logits);
-}
-
-FinalizeReserveInput Qwen35Runtime::build_finalize_reserve_input() const noexcept {
-    FinalizeReserveInput in{};
-    in.model = model_;
-    in.kv_fmt = state_->kv_fmt;
-    in.max_ctx_tokens = std::max(state_->max_ctx, cfg_.max_ctx_tokens);
-    in.prefill_chunk_tokens = cfg_.profile.prefill_chunk_tokens;
-    in.est_free_bytes = !cfg_.memory_plan.cards.empty()
-                            ? cfg_.memory_plan.cards[0].estimated_free_vram_bytes
-                            : (cfg_.facts.vram_bytes / 4u);
-    in.plan_scratch_bytes = !cfg_.memory_plan.cards.empty()
-                                ? cfg_.memory_plan.cards[0].scratch_and_graph_bytes
-                                : std::size_t{0};
-    in.vram_floor_bytes = cfg_.vram_floor_bytes;
-    in.pruned_unembed_bytes = pruned_unembed_reserve_bytes();
-    in.batch_pool_initialized = state_->batch_pool_initialized;
-    in.enable_spec = cfg_.enable_spec;
-    in.use_cuda_graphs = graphs_enabled_;
-    if (!in.batch_pool_initialized) {
-        in.slot_state_bytes = measure_slot_state_bytes();
-        in.spec_verify_row_bytes = measure_spec_verify_row_bytes();
-        in.measured_fixed_overhead_bytes = measure_fixed_overhead_bytes();
-    }
-    return in;
-}
-
-std::size_t Qwen35Runtime::finalize_reserve_bytes() const noexcept {
-    FinalizeReserveInput in = build_finalize_reserve_input();
-    if (!in.batch_pool_initialized && weights_ != nullptr) {
-        const std::size_t pre_pool_avail = vram::sat_sub(
-            vram::sat_add(in.est_free_bytes, in.plan_scratch_bytes), in.vram_floor_bytes);
-        const bool tight_vram =
-            cfg_.memory_plan.has_spilled_experts || pre_pool_avail < (std::size_t{2} << 30);
-        const int planned_slots = std::max(1, cfg_.memory_plan.recommended_max_slots);
-        const int solo_rows = cfg_.enable_spec ? k_max_decode_m : 1;
-        const int max_verify_cap =
-            std::min(k_max_spec_verify_rows, draft::k_batch_max_verify_rows);
-        int reserve_decode_rows =
-            tight_vram ? std::max(solo_rows, std::min(32, max_verify_cap))
-                       : std::max(solo_rows, planned_slots);
-        if (weights_->spill_moe != nullptr) {
-            reserve_decode_rows = std::min(reserve_decode_rows, k_spill_max_decode_rows);
-        }
-        reserve_decode_rows = std::min(reserve_decode_rows, max_verify_cap);
-        try {
-            in.measured_decode_scratch_bytes = measure_decode_scratch_bytes(reserve_decode_rows);
-            const int chunk = resolve_finalize_prefill_chunk(in);
-            const int probe_kv_len =
-                in.max_ctx_tokens > 0 ? std::min(in.max_ctx_tokens, 4096) : 4096;
-            auto measure_peak = [&](int cap_m) -> std::size_t {
-                std::size_t peak = 0;
-                for (int g : nn::prefill_measure_grid(cap_m)) {
-                    peak = std::max(peak, measure_prefill_scratch_bytes(g, probe_kv_len));
-                }
-                return peak;
-            };
-            in.measured_prefill_scratch_bytes =
-                clamp_prefill_chunk_to_vram(chunk, k_min_vram_clamped_chunk, in.est_free_bytes,
-                                            in.plan_scratch_bytes, in.pruned_unembed_bytes,
-                                            in.vram_floor_bytes,
-                                            estimate_non_prefill_reserve_bytes(in), measure_peak)
-                    .scratch_bytes;
-        } catch (...) {
-        }
-    }
-    return estimate_finalize_reserve_bytes(in);
 }
 
 void Qwen35Runtime::allocate_gdn_stash(int max_rows) {
@@ -785,8 +623,9 @@ void Qwen35Runtime::init_batch_pool(const PoolConfig& cfg) {
     state_->batch_logits_rows = static_cast<int>(step_row_bucket_for(max_verify_rows));
 
     const FixedArenaLayout fl =
-        plan_fixed_arena(model_, cfg_, weights_->embed_on_host, state_->batch_logits_rows,
-                         state_->max_slots, state_->max_pages_per_slot, true);
+        plan_fixed_arena(model_, cfg_.facts, cfg_.profile.precision.paths, weights_->embed_on_host,
+                         state_->batch_logits_rows, state_->max_slots, state_->max_pages_per_slot,
+                         true, sizeof(StepInDev), sizeof(StepOutDev));
 
     state_->fixed_arena = cuda::Arena(fl.total_bytes);
     CUDA_CHECK(cudaMemsetAsync(state_->fixed_arena.data(), 0,
@@ -910,7 +749,8 @@ namespace {
 
 model::ElasticVmmResult run_qwen35_elastic_kv(State& state, Weights& weights,
                                               const ModelConfig& model, const RuntimeConfig& cfg,
-                                              Stream stream, int target_pages, bool is_grow) {
+                                              Stream stream, int target_pages, bool is_grow,
+                                              std::function<void()> before_remap) {
     const KvPlaneBytes page_b =
         layer_kv_bytes(state.kv_fmt, kernels::attn::k_kv_page_tokens, model);
     const std::size_t k_chunk = is_grow ? std::max(page_b.k * 64u, std::size_t{2} << 20) : 0;
@@ -939,6 +779,7 @@ model::ElasticVmmResult run_qwen35_elastic_kv(State& state, Weights& weights,
         .current_mapped_pages = state.mapped_kv_pages,
         .is_initial_map = false,
         .log_prefix = "qwen35",
+        .before_remap = std::move(before_remap),
     };
     return is_grow ? model::ElasticVmmController::grow(ctx, target_pages)
                    : model::ElasticVmmController::shrink(ctx, target_pages);
@@ -949,7 +790,8 @@ model::ElasticVmmResult run_qwen35_elastic_kv(State& state, Weights& weights,
 int Qwen35Runtime::grow_kv_pages(int target_pages) {
     if (!state_->batch_pool_initialized || !state_->kv_vmm) return state_->mapped_kv_pages;
     const model::ElasticVmmResult res =
-        run_qwen35_elastic_kv(*state_, *weights_, model_, cfg_, stream_.get(), target_pages, true);
+        run_qwen35_elastic_kv(*state_, *weights_, model_, cfg_, stream_.get(), target_pages, true,
+                              [this] { clear_all_graphs(); });
     if (res.graphs_invalidated) clear_all_graphs();
     state_->mapped_kv_pages = res.mapped_pages;
     return state_->mapped_kv_pages;
@@ -972,7 +814,8 @@ void Qwen35Runtime::recover() {
 int Qwen35Runtime::shrink_kv_pages(int target_pages) {
     if (!state_->batch_pool_initialized || !state_->kv_vmm) return state_->mapped_kv_pages;
     const model::ElasticVmmResult res =
-        run_qwen35_elastic_kv(*state_, *weights_, model_, cfg_, stream_.get(), target_pages, false);
+        run_qwen35_elastic_kv(*state_, *weights_, model_, cfg_, stream_.get(), target_pages, false,
+                              [this] { clear_all_graphs(); });
     if (res.graphs_invalidated) clear_all_graphs();
     state_->mapped_kv_pages = res.mapped_pages;
     return state_->mapped_kv_pages;
@@ -1241,24 +1084,6 @@ void Qwen35Runtime::finalize_page_unpack(Stream stream, std::optional<SlotRef> s
         });
     }
     state_->dma_batch.copy_async(ops, stream);
-}
-
-std::size_t Qwen35Runtime::pack_pages(std::span<const int32_t> page_ids,
-                                      std::optional<SlotRef> state_slot, void* dst_dev,
-                                      std::size_t dst_cap_bytes, std::size_t byte_offset,
-                                      Stream aux_stream) {
-    return pack_runtime_pages(*this, state_->dma_batch, page_ids, state_slot, dst_dev,
-                              dst_cap_bytes, byte_offset, aux_stream);
-}
-
-void Qwen35Runtime::unpack_pages(std::span<const int32_t> page_ids,
-                                 std::optional<SlotRef> state_slot, const void* src_dev,
-                                 std::size_t src_bytes, std::size_t byte_offset,
-                                 Stream aux_stream) {
-    SEPPIA_CHECK(state_->batch_pool_initialized && src_dev != nullptr,
-                 "qwen35::unpack_pages: invalid state or source");
-    unpack_runtime_pages(*this, state_->dma_batch, page_ids, state_slot, src_dev, src_bytes,
-                         byte_offset, aux_stream);
 }
 
 namespace {

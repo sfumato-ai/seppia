@@ -414,6 +414,7 @@ void test_squeeze_trailing_ones_all_ranks() {
     q4_2d.source_container = weights::Container::gguf;
     q4_2d.storage = weights::Storage::q4_0;
     q4_2d.shape = {128, 32};
+    q4_2d.bytes = *weights::storage_bytes(weights::Storage::q4_0, 128, 32);
     checkpoint::TensorInfo q4_4d = q4_2d;
     q4_4d.shape = {128, 32, 1, 1};
     checkpoint::TensorInfo q4_bad = q4_2d;

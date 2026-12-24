@@ -65,12 +65,16 @@ PrimaryGguf open_primary_gguf(const std::filesystem::path& resolved);
 std::optional<std::string> read_optional_meta_text(const std::filesystem::path& resolved,
                                                    std::string_view filename);
 
+std::optional<std::filesystem::path> find_meta_file(const std::filesystem::path& resolved,
+                                                    std::string_view filename);
+
 struct FingerprintSources {
     std::vector<std::filesystem::path> files;
     std::vector<std::array<uint8_t, 32>> pack_ids;
 };
 
-FingerprintSources collect_fingerprint_sources(const std::filesystem::path& model_path);
+FingerprintSources collect_fingerprint_sources(const std::filesystem::path& model_path,
+                                               bool allow_partial_trailing = false);
 
 struct TensorInfo {
     std::string name;
@@ -107,6 +111,7 @@ class Bundle {
     weights::Container container() const noexcept { return container_; }
     const std::filesystem::path& path() const noexcept { return path_; }
     std::size_t size() const noexcept { return tensors_.size(); }
+    std::span<const TensorInfo> tensors() const noexcept { return tensors_; }
     std::vector<std::string_view> names() const;
 
     const TensorInfo* find(std::string_view name) const noexcept;

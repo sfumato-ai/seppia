@@ -35,6 +35,25 @@ Rules of thumb:
 - List sources explicitly in [CMakeLists.txt](../CMakeLists.txt) for `seppia_core_{host,cuda}`, `seppia_edit_{host,}`, `seppia_lora_{host,}`, `seppia_kernels_{common,attn,gdn,head,norm,rope}`, `seppia_nn`, `seppia_models_common{_host,}`, and every model target (`seppia_model_<family>{_host,}`). Never use `GLOB` or `GLOB_RECURSE` on `src/nn/`, `src/lora/`, `src/edit/`, or `src/models/`.
 - See [docs/CODING_STYLE.md](CODING_STYLE.md) for Code Judo, naming, RAII, portability, and comment hygiene.
 
+## Host SDK memory checks
+
+Rebuild beta SDK consumers with matching 0.8.4 headers and archives. CMake consumers can use
+`find_package(Seppia 0.8.4 EXACT REQUIRED)` and link `seppia::sdk`. The library exports the changed
+memory API in the inline namespace `seppia::gpu::v084`. The previous aggregate model estimator has
+left the SDK. Executable plans and model layouts are private to the engine.
+
+`<seppia/memory_plan.h>` exposes `gpu::plan_memory(snapshot, costs)`. Supply an observed limit per
+resource and an ordered sequence of physical acquisitions and completed returns. Each acquisition
+increases ownership. A detached handle stays charged until its physical return. Charge each device
+once and include its process limit, if applicable. Unified memory devices also debit shared host
+limits. Express each direct host quota independently. Supply rounded byte counts and unique owner
+steps that identify an acquisition in diagnostics.
+
+A successful `Fit` contains the projected balances. A refusal names the limiting phase, step,
+resource and shortfall where known. `FitStatus::unresolved` indicates a missing observation.
+This host operation checks only the supplied geometry. A live engine must separately load,
+exercise its dispatches, fence and verify its backing before reporting readiness.
+
 ## Adding a New LLM Family
 
 1. **Scaffold the canonical family skeleton first** using `scripts/new_model.py` (mandatory — enforces the **[Canonical `src/models/<family>/` File Map](CODING_STYLE.md#2-architecture--layer-boundaries)** and passes `style_scan.py --strict` + `perf_lint.py --strict` out of the box):
@@ -43,7 +62,7 @@ Rules of thumb:
 python3 scripts/new_model.py <family> --arch <dense|moe> [--drafter mtp|dflash2|dspark|none] [--vision] [--multi-phase-forward]
 ```
 
-This creates the exact `_host` files (`arch.h`, `probe.{h,cpp}`, `prompt.{h,cpp}`, `names.{h,cpp}`, plus `load_host.{h,cpp}` for `--arch moe`), CUDA files (`<family>.{h,cpp}`, `internal.h`, `load.cpp`, `state.cpp`, `forward.cpp` or `{decode,prefill}.cpp`, optional `mtp.h` + `mtp/{load,forward,slots}.cpp` or `dspark.h` + `dspark/{load,forward}.cpp` + `spec.cpp`, optional `vision.{h,cpp}`), and `tests/cpu/models/<family>.cpp`, and prints exact copy-pasteable registration snippets for `include/seppia/types.h`, `src/models/common/model.h`, `src/models/common/registry.cpp`, `src/engine/live.cpp`, and `CMakeLists.txt`. Put **all** family-only `.cu`/`.cuh` files inside `src/models/<family>/kernels/`.
+This creates the exact `_host` files (`arch.h`, `probe.{h,cpp}`, `prompt.{h,cpp}`, `names.{h,cpp}`, plus `load_host.{h,cpp}` for `--arch moe`), CUDA files (`<family>.{h,cpp}`, `internal.h`, `load.cpp`, `state.cpp`, `forward.cpp` or `{decode,prefill}.cpp`, optional `mtp.h` + `mtp/{load,forward,slots}.cpp` or `dspark.h` + `dspark/{load,forward}.cpp` + `spec.cpp`, optional `vision.{h,cpp}`), and `tests/cpu/models/<family>.cpp`, and prints exact copy-pasteable registration snippets for `include/seppia/types.h`, `src/models/common/model.h`, and `CMakeLists.txt`. Add the family to `SEPPIA_RUNTIME_FAMILIES` once. CMake generates both host probe and runtime factory registrations in that order. Put **all** family-only `.cu`/`.cuh` files inside `src/models/<family>/kernels/`.
 2. **Use `nn::Ctx` for single-source-of-truth scratch sizing and execution.** Run the exact same forward function once with `nn::Ctx::measure()` to compute peak bytes, allocate once in a `cuda::Arena`, and execute with `nn::Ctx::over(ptr, bytes, stream)`:
 
 ```cpp
@@ -70,7 +89,7 @@ nn::Ctx ctx = nn::Ctx::over(arena.at(0), arena.capacity_bytes(), stream);
 run_block(ctx, live_blk, h);
 ```
 
-3. **Reuse `src/models/common/`** for CUDA Graph capture and LRU replay via `model::GraphCache` and `model::capture_or_replay` (`src/models/common/graph.h`), and register the family in `src/models/common/registry.cpp`.
+3. **Reuse `src/models/common/`** for CUDA Graph capture and LRU replay via `model::GraphCache` and `model::capture_or_replay` (`src/models/common/graph.h`), and register the family in `SEPPIA_RUNTIME_FAMILIES`.
 4. **Register explicit CMake targets** (`seppia_model_<family>_host`, `seppia_model_<family>`) in [CMakeLists.txt](../CMakeLists.txt) and add CPU tests in `tests/cpu/` plus L0 GPU parity tests in `tests/l0/`.
 
 ## Build and Verification Commands (`CMakePresets.json`)

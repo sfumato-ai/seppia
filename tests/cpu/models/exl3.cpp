@@ -2,7 +2,7 @@
 #include "models/common/exl3_host.h"
 #include "models/common/footprint.h"
 #include "models/common/registry.h"
-#include "seppia/memory_plan.h"
+#include "gpu/layout.h"
 #include "test_support.h"
 
 #include <cstddef>
@@ -175,7 +175,6 @@ void test_memory_plan_pruned_unembed_and_embed_residency() {
     fp_base.lm_head_bytes = 256 * k_mib;
     fp_base.decode_scratch_bytes = 64 * k_mib;
     fp_base.prefill = gpu::WorkingSet{128 * k_mib};
-    fp_base.graph_overhead_bytes = 32 * k_mib;
     fp_base.default_kv_format = kv::Format::k8v4;
     for (std::size_t i = 0; i < kv::k_format_count; ++i) {
         fp_base.kv_fallback[i] = kv::Format::k8v4;

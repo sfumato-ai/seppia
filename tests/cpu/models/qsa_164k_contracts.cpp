@@ -18,6 +18,36 @@ namespace q4 = seppia::models::qwen4;
 using seppia::ModelConfig;
 using seppia::kv::Format;
 
+void test_verify_stash() {
+    using q4::StepKind;
+    for (int rows = 1; rows <= 64; ++rows) {
+        const auto bucket = q4::pick_solo_verify_rows(rows, 0);
+        const int expected = rows <= 8 ? rows : rows <= 16 ? 16 : rows <= 20 ? 20
+                           : rows <= 24 ? 24 : rows <= 32 ? 32 : rows <= 48 ? 48 : 64;
+        SEPPIA_TEST_EQ(bucket, expected);
+        for (int retained = 0; retained <= 65; ++retained) {
+            SEPPIA_TEST_EQ(q4::valid_solo_commit(rows, retained), retained >= 1 && retained <= rows);
+        }
+        for (const auto& entry : seppia::kv::k_format_names) {
+            const Format fmt = entry.second;
+            const bool sealed = fmt == Format::seal4 || fmt == Format::seal42 ||
+                                fmt == Format::seal3 || fmt == Format::seal2;
+            for (auto mode : {StepKind::linear_decode, StepKind::solo_verify_only,
+                              StepKind::solo_drafter_mega, StepKind::batch_verify}) {
+                for (bool paged : {false, true}) {
+                    q4::StepGraphKey key{};
+                    key.mode = mode;
+                    key.bucket_rows = bucket;
+                    if (paged) key.flags = q4::k_step_flag_paged;
+                    SEPPIA_TEST_CHECK(!key.uses_solo_stash(fmt, 0));
+                    SEPPIA_TEST_EQ(key.uses_solo_stash(fmt, 2),
+                                   sealed && paged && mode == StepKind::solo_verify_only && rows > 8);
+                }
+            }
+        }
+    }
+}
+
 void test_gqa_164k_kv_byte_sizing_and_formats() {
     constexpr int k_kv_heads = 2;
     constexpr int k_hd = attn::k_gqa_head_dim;
@@ -155,19 +185,6 @@ void test_qwen4_164k_int8_qsa_plan_contracts() {
     const std::size_t verify_i8 = q4::estimate_spec_verify_row_bytes(m, Format::int8, true, 5);
     SEPPIA_TEST_CHECK(slot_i8 > 0 && slot_s4 > 0 && verify_i8 > 0);
 
-    q4::FinalizeReserveInput fin{};
-    fin.model = m;
-    fin.kv_fmt = Format::int8;
-    fin.max_ctx_tokens = 167936;
-    fin.prefill_chunk_tokens = 2048;
-    fin.has_ple = true;
-    fin.enable_spec = true;
-    fin.slot_state_bytes = slot_i8;
-    fin.spec_verify_row_bytes = verify_i8;
-    const std::size_t non_pf = q4::estimate_non_prefill_reserve_bytes(fin);
-    const std::size_t full = q4::estimate_finalize_reserve_bytes(fin);
-    SEPPIA_TEST_CHECK(non_pf > 0 && full > non_pf);
-
     const q4::MropePositions mrope = q4::build_mrope_positions(163832, 16, 0, {});
     SEPPIA_TEST_EQ(mrope.base_pos, 163832);
     SEPPIA_TEST_EQ(mrope.rope_pos_delta, int64_t{0});
@@ -179,6 +196,7 @@ void test_qwen4_164k_int8_qsa_plan_contracts() {
 }  // namespace
 
 int main() {
+    test_verify_stash();
     test_gqa_164k_kv_byte_sizing_and_formats();
     test_gqa_i8tc_sparse_boundary_and_u16_stride();
     test_dflash2_164k_ring_sizing_and_wrap_caps();

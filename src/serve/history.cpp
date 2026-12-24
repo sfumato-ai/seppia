@@ -146,6 +146,47 @@ Json perf_gates_json(const PerfGates& g) {
     };
 }
 
+Json memory_map_json(const MemoryMap& map) {
+    Json tiers = Json::array();
+    for (const MemoryTierBudget& t : map.tiers) {
+        tiers.push_back(Json{
+            {"tier", std::string(name_of(t.tier))},
+            {"label", t.label},
+            {"total_bytes", t.total_bytes},
+            {"used_bytes", t.used_bytes},
+            {"budget_cap_bytes", t.budget_cap_bytes},
+            {"floor_bytes", t.floor_bytes},
+            {"pinned_bytes", t.pinned_bytes},
+        });
+    }
+    Json segments = Json::array();
+    for (const MemorySegment& seg : map.segments) {
+        segments.push_back(Json{
+            {"tier", std::string(name_of(seg.tier))},
+            {"kind", seg.kind},
+            {"owner", seg.owner},
+            {"label", seg.label},
+            {"used_bytes", seg.used_bytes},
+            {"reserved_bytes", seg.reserved_bytes},
+            {"slots_used", seg.slots_used},
+            {"slots_max", seg.slots_max},
+        });
+    }
+    Json layers = Json::array();
+    for (const LayerResidency& lr : map.layers) {
+        layers.push_back(Json{
+            {"l", lr.layer_idx},
+            {"gpu", lr.gpu_slots},
+            {"total", lr.total_slots},
+        });
+    }
+    return Json{
+        {"tiers", std::move(tiers)},
+        {"segments", std::move(segments)},
+        {"layers", std::move(layers)},
+    };
+}
+
 }  // namespace
 
 void MinMaxBucket::observe(const RequestRecord& r) noexcept {
@@ -261,10 +302,13 @@ Json stats_json(const LiveStats& s, const SchedulerStats& q,
           {"promotions", s.spill.promotions},
           {"crossover_tokens", s.spill.crossover_tokens},
           {"miss_frac_ema", s.spill.miss_frac_ema},
+          {"measured_pcie_gbps", s.spill.measured_pcie_gbps},
+          {"off_gpu_expert_bytes", s.spill.off_gpu_expert_bytes},
           {"elastic_layers", s.spill.elastic_layers},
           {"spilled_layers", s.spill.spilled_layers},
           {"min_layer_live_slots", s.spill.min_layer_live_slots},
           {"max_layer_slots", s.spill.max_layer_slots}}},
+        {"memory_map", memory_map_json(s.memory_map)},
         {"active_loras", std::move(loras)},
         {"parking",
          {{"host", tier_usage_json(s.parking.host)},

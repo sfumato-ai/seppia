@@ -1,4 +1,5 @@
 #include "lora/lora.h"
+#include "lora/fold_layout.h"
 #include "lora/lora_internal.cuh"
 
 #include "core/arena.h"
@@ -26,7 +27,6 @@ namespace seppia::lora {
 namespace {
 
 constexpr int k_threads = 256;
-constexpr std::size_t k_default_scratch_bytes = std::size_t{64} << 20;
 
 template <class WeightT>
 __device__ __forceinline__ float load_weight(const WeightT* p, std::size_t i) {
@@ -325,37 +325,19 @@ void fold_impl(WeightT* w, int rows, int cols, std::span<const Factors> factors,
     SEPPIA_CHECK(w != nullptr, "lora fold: null weight pointer");
 
     const std::size_t row_bytes = static_cast<std::size_t>(cols) * sizeof(__nv_bfloat16);
-    const std::size_t col_sq_bytes =
-        math::align_up(static_cast<std::size_t>(cols) * sizeof(float), detail::k_align_bytes);
-    std::size_t min_need = 0;
-    std::size_t ideal_need = 0;
+    const auto col_sq_bytes = FoldWorkspace::column_sums(cols);
+    FoldWorkspace workspace;
     for (const Factors& f : factors) {
         if (f.strength == 0.0f || (f.dora_scale == nullptr && f.scale == 0.0f)) continue;
-        const int eff_rows = f.out_rows > 0 ? f.out_rows : rows;
-        const std::size_t strips =
-            (f.kind == AdapterKind::loha) ? 2 : (f.kind == AdapterKind::diff ? 0 : 1);
-        const std::size_t ws =
-            (f.kind == AdapterKind::lora || f.kind == AdapterKind::loha) ? detail::k_blas_ws_bytes
-                                                                         : 0;
-        const std::size_t cs = (f.dora_scale && f.dora_input_axis) ? col_sq_bytes : 0;
-        const std::size_t one_strip =
-            strips > 0 ? (strips * math::align_up(row_bytes, detail::k_align_bytes)) : 0;
-        const std::size_t full_strip =
-            strips > 0
-                ? (strips *
-                   math::align_up(static_cast<std::size_t>(std::max(1, eff_rows)) * row_bytes,
-                                  detail::k_align_bytes))
-                : 0;
-        min_need = std::max(min_need, ws + cs + one_strip);
-        ideal_need = std::max(ideal_need, ws + cs + full_strip);
+        workspace.include(f.kind, f.out_rows > 0 ? f.out_rows : rows, cols,
+                          f.dora_scale && f.dora_input_axis);
     }
 
     cuda::Arena local_arena;
     auto* work = static_cast<std::byte*>(scratch);
-    std::size_t work_bytes = scratch_bytes;
-    if (min_need > 0 && (work == nullptr || work_bytes < min_need)) {
-        const std::size_t alloc_bytes =
-            std::max(min_need, std::min(k_default_scratch_bytes, ideal_need));
+    std::size_t work_bytes = work ? scratch_bytes : 0;
+    if (work_bytes < workspace.minimum) {
+        const auto alloc_bytes = workspace.bytes();
         local_arena.resize(alloc_bytes);
         work = local_arena.at(0);
         work_bytes = local_arena.capacity_bytes();

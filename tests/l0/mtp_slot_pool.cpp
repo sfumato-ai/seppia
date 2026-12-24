@@ -163,6 +163,43 @@ void test_nonpaged_pool_and_budget(cudaStream_t s) {
     }
     pool.zero_slot_kv(1, s);
     cuda::sync_download(s);
+
+    MtpBatchStaging staging;
+    staging.init(s);
+    model::GraphCache<int> cache;
+    const std::array<int, 2> buckets{2, 4};
+    cuda::DeviceBuffer marker(sizeof(int32_t));
+    auto prepare = [&](std::size_t floor) {
+        staging.warm_batch_graphs(
+            cache, buckets, {}, pool, 1, floor, s, [](int slots) { return slots; },
+            [&](int slots) {
+                CUDA_CHECK(cudaMemcpyAsync(marker.data(), &staging.device_params()->in.active_slots,
+                                           sizeof(int32_t), cudaMemcpyDeviceToDevice, s));
+                CUDA_CHECK(cudaMemsetAsync(pool.slot(slots - 1).kv_k, 7, sizeof(int32_t), s));
+            });
+    };
+    bool refused = false;
+    try {
+        prepare(std::size_t{1} << 60);
+    } catch (const admission::Exhausted&) {
+        refused = true;
+    }
+    SEPPIA_CHECK(refused && cache.entries.empty(), "MTP graph pressure must reject before capture");
+    prepare(0);
+    for (int slots : buckets) {
+        const auto* entry = cache.find(slots);
+        SEPPIA_CHECK(entry && entry->is_required && entry->graph.has_replayed(),
+                     "MTP graph must be protected and replayed");
+        int32_t cleared = -1;
+        CUDA_CHECK(cudaMemcpyAsync(&cleared, pool.slot(slots - 1).kv_k, sizeof(cleared),
+                                   cudaMemcpyDeviceToHost, s));
+        cuda::sync_download(s);
+        SEPPIA_CHECK(cleared == 0, "MTP temporary KV must be cleared");
+    }
+    int32_t staged = 0;
+    CUDA_CHECK(cudaMemcpyAsync(&staged, marker.data(), sizeof(staged), cudaMemcpyDeviceToHost, s));
+    cuda::sync_download(s);
+    SEPPIA_CHECK(staged == buckets.back(), "MTP graph must see the selected active slot count");
 }
 
 void test_batch_staging_ragged_and_chunked(cudaStream_t s) {

@@ -62,7 +62,6 @@ class SealFakeRuntime final : public models::ModelRuntime {
     std::span<const int> verify_widths() const noexcept override { return widths_; }
     draft::SharedWeights shared_drafter_weights() const noexcept override { return {}; }
     void bind_drafter(draft::Drafter*) override {}
-    std::size_t finalize_reserve_bytes() const noexcept override { return 0; }
     models::BatchSpec batch_spec() const noexcept override { return spec_; }
 
     void init_batch_pool(const models::PoolConfig& cfg) override {
@@ -144,9 +143,7 @@ class SealFakeRuntime final : public models::ModelRuntime {
     }
 
     models::BatchResult step_batch(const models::BatchRequest& req) override {
-        if (step_delay_us > 0) {
-            std::this_thread::sleep_for(std::chrono::microseconds(step_delay_us));
-        }
+        if (on_step_batch) on_step_batch(req);
         int prev = max_observed_active_slots.load(std::memory_order_relaxed);
         while (req.active_slots > prev &&
                !max_observed_active_slots.compare_exchange_weak(prev, req.active_slots,
@@ -198,7 +195,7 @@ class SealFakeRuntime final : public models::ModelRuntime {
 
     int grow_kv_pages_cap = 0;
     int prefill_delay_us = 0;
-    int step_delay_us = 0;
+    std::function<void(const models::BatchRequest&)> on_step_batch;
     std::atomic<int> max_observed_active_slots{0};
 
   private:
@@ -924,13 +921,22 @@ void test_concurrent_c4_8thread_hard_cap_tsan() {
                                      .checkpoint_slots = 4};
         SealFakeRuntime runtime(spec, 4096, kv::Format::seal4);
         runtime.grow_kv_pages_cap = 260;
-        runtime.step_delay_us = 100;
         runtime.init_batch_pool({4, 512, 128, 4, 0});
         engine::LoopConfig cfg{};
         cfg.prefill_chunk_tokens = 256;
         cfg.min_park_tokens = 128;
         engine::Loop loop(runtime, nullptr, &store, cfg,
                           make_host_tier_ops(store, park_calls, restore_calls));
+        std::atomic<bool> saw_batch_ready{false};
+        runtime.on_step_batch = [&](const models::BatchRequest& req) {
+            if (saw_batch_ready.load(std::memory_order_acquire)) return;
+            if (req.active_slots >= 2) {
+                saw_batch_ready.store(true, std::memory_order_release);
+                return;
+            }
+            while (loop.waiting_requests() < 2) std::this_thread::yield();
+            saw_batch_ready.store(true, std::memory_order_release);
+        };
 
         const auto shared_sys = make_tokens(512, 20000);
         constexpr int k_clients = 8;
@@ -979,6 +985,7 @@ void test_concurrent_c4_8thread_hard_cap_tsan() {
         SEPPIA_TEST_EQ(fail_count.load(std::memory_order_relaxed), 0);
         SEPPIA_TEST_EQ(ok_count.load(std::memory_order_relaxed), k_clients * k_reqs_per_client);
         SEPPIA_TEST_CHECK(runtime.max_observed_active_slots.load(std::memory_order_relaxed) >= 2);
+        loop.stop();
         const KvPoolStats end_stats = loop.kv_pool().stats();
         SEPPIA_TEST_EQ(end_stats.active_slots, 0);
         SEPPIA_TEST_EQ(end_stats.active_pages, 0);

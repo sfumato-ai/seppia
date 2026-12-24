@@ -9,7 +9,7 @@
 #include "seppia/draft.h"
 #include "seppia/gpu.h"
 #include "seppia/kv.h"
-#include "seppia/memory_plan.h"
+#include "gpu/layout.h"
 #include "seppia/vram.h"
 #include "test_support.h"
 
@@ -472,6 +472,15 @@ void test_plan_cli_json_and_text_fields() {
             "num_key_value_heads":2,"head_dim":32,"intermediate_size":512,"vocab_size":1024,
             "mtp":{"num_nextn_predict_layers":1}})");
     safetensors::write_file(q4_dir / "model.safetensors", std::span(&wt, 1));
+    const auto metadata_only = nlohmann::json::parse(run_cli({"seppia", q4_dir.string(), "--json"}));
+    SEPPIA_TEST_EQ(metadata_only.at("spec").at("kind").get<std::string>(), std::string("none"));
+    const std::array<safetensors::WriteTensor, 4> q4_tensors{{
+        wt,
+        {"mtp.fc_embedding.weight", weights::Storage::bf16, {16, 16}, dummy_embed},
+        {"mtp.fc_hidden.weight", weights::Storage::bf16, {16, 16}, dummy_embed},
+        {"mtp.layers.0.self_attn.q_proj.weight", weights::Storage::bf16, {16, 16}, dummy_embed},
+    }};
+    safetensors::write_file(q4_dir / "model.safetensors", q4_tensors);
     const auto j_q4 = nlohmann::json::parse(run_cli({"seppia", q4_dir.string(), "--json"}));
     SEPPIA_TEST_CHECK(j_q4.at("is_feasible").get<bool>());
     SEPPIA_TEST_EQ(j_q4.at("spec").at("kind").get<std::string>(), std::string("mtp"));
@@ -615,8 +624,10 @@ void test_sidecar_mtp_plan_and_off_reason_banner() {
 
     {
         test::GgufWriter w;
-        w.header(1, 1);
+        w.header(2, 1);
         w.kv_str("general.architecture", "nemochonk");
+        const std::vector<float> projection(512u * 256u, 0.0f);
+        w.add_f32_tensor("mtp.eh_proj.weight", {512, 256}, projection);
         const std::vector<float> big_mtp(8u << 20, 0.0f);
         w.add_f32_tensor("mtp.enorm.weight", {static_cast<uint64_t>(big_mtp.size())}, big_mtp);
         w.emit_tensors(32);
@@ -646,7 +657,7 @@ void test_sidecar_mtp_plan_and_off_reason_banner() {
         std::string base_json;
         SEPPIA_TEST_EQ(run_cli_rc({"seppia", model_gguf.string(), "--drafter", "none",
                                    "--moe-host-budget", "off", "--vram-reserve", "off", "--kv-grow",
-                                   "off", "--ctx", "16", "--json"},
+                                   "off", "--max-batch", "1", "--ctx", "16", "--json"},
                                   make_hw(24 * k_gib), base_json),
                        0);
         const auto jb = nlohmann::json::parse(base_json);
@@ -657,13 +668,13 @@ void test_sidecar_mtp_plan_and_off_reason_banner() {
             c0.at("kv_initial_mapped_bytes").get<std::size_t>() +
             c0.at("scratch_and_graph_bytes").get<std::size_t>();
         const std::string tight_budget =
-            std::to_string((base_need + vram::k_ctx_overhead_bytes + (std::size_t{12} << 20)) >> 20) +
+            std::to_string((base_need + (std::size_t{12} << 20)) >> 20) +
             "M";
 
         std::string tight_json;
         SEPPIA_TEST_EQ(run_cli_rc({"seppia", model_gguf.string(), "--moe-host-budget", "off",
                                    "--vram-reserve", "off", "--vram-budget", tight_budget,
-                                   "--kv-grow", "off", "--ctx", "16", "--json"},
+                                   "--kv-grow", "off", "--max-batch", "1", "--ctx", "16", "--json"},
                                   make_hw(24 * k_gib), tight_json),
                        0);
         const auto jt = nlohmann::json::parse(tight_json);
@@ -676,7 +687,7 @@ void test_sidecar_mtp_plan_and_off_reason_banner() {
         std::string tight_text;
         SEPPIA_TEST_EQ(run_cli_rc({"seppia", model_gguf.string(), "--moe-host-budget", "off",
                                    "--vram-reserve", "off", "--vram-budget", tight_budget,
-                                   "--kv-grow", "off", "--ctx", "16"},
+                                   "--kv-grow", "off", "--max-batch", "1", "--ctx", "16"},
                                   make_hw(24 * k_gib), tight_text),
                        0);
         SEPPIA_TEST_CHECK(tight_text.find("spec: off (insufficient VRAM)") != std::string::npos);
@@ -692,8 +703,8 @@ void test_sidecar_mtp_plan_and_off_reason_banner() {
         std::string explicit_fail;
         SEPPIA_TEST_EQ(run_cli_rc({"seppia", model_gguf.string(), "--drafter", "mtp",
                                    "--moe-host-budget", "off", "--vram-reserve", "off",
-                                   "--vram-budget", tight_budget, "--kv-grow", "off", "--ctx", "16",
-                                   "--json"},
+                                   "--vram-budget", tight_budget, "--kv-grow", "off",
+                                   "--max-batch", "1", "--ctx", "16", "--json"},
                                   make_hw(24 * k_gib), explicit_fail),
                        2);
     }
@@ -739,8 +750,8 @@ void test_sidecar_mtp_plan_and_off_reason_banner() {
 
         std::string df_base_json;
         SEPPIA_TEST_EQ(run_cli_rc({"seppia", dense_dir.string(), "--drafter", "none",
-                                   "--vram-reserve", "off", "--kv-grow", "off", "--ctx", "16",
-                                   "--json"},
+                                   "--vram-reserve", "off", "--kv-grow", "off", "--max-batch", "1",
+                                   "--ctx", "16", "--json"},
                                   make_hw(24 * k_gib), df_base_json),
                        0);
         const auto j_dfb = nlohmann::json::parse(df_base_json);
@@ -750,13 +761,13 @@ void test_sidecar_mtp_plan_and_off_reason_banner() {
             dc0.at("kv_initial_mapped_bytes").get<std::size_t>() +
             dc0.at("scratch_and_graph_bytes").get<std::size_t>();
         const std::string d_tight_budget =
-            std::to_string((d_need + vram::k_ctx_overhead_bytes + (std::size_t{12} << 20)) >> 20) +
+            std::to_string((d_need + (std::size_t{12} << 20)) >> 20) +
             "M";
 
         std::string df_tight_json;
         SEPPIA_TEST_EQ(run_cli_rc({"seppia", dense_dir.string(), "--vram-reserve", "off",
-                                   "--vram-budget", d_tight_budget, "--kv-grow", "off", "--ctx",
-                                   "16", "--json"},
+                                   "--vram-budget", d_tight_budget, "--kv-grow", "off",
+                                   "--max-batch", "1", "--ctx", "16", "--json"},
                                   make_hw(24 * k_gib), df_tight_json),
                        0);
         const auto j_dft = nlohmann::json::parse(df_tight_json);
@@ -768,7 +779,7 @@ void test_sidecar_mtp_plan_and_off_reason_banner() {
         std::string df_exp_fail;
         SEPPIA_TEST_EQ(run_cli_rc({"seppia", dense_dir.string(), "--drafter", "dflash2",
                                    "--vram-reserve", "off", "--vram-budget", d_tight_budget,
-                                   "--kv-grow", "off", "--ctx", "16", "--json"},
+                                   "--kv-grow", "off", "--max-batch", "1", "--ctx", "16", "--json"},
                                   make_hw(24 * k_gib), df_exp_fail),
                        2);
     }

@@ -98,8 +98,6 @@ enum StepFlags : uint16_t {
     k_step_sparse_dsa = 1u << 1,
     k_step_mtp_sparse = 1u << 2,
     k_step_has_edit = 1u << 3,
-    k_step_has_modifiers = 1u << 4,
-    k_step_has_bitmask = 1u << 5,
     k_step_defer_gdp = 1u << 6,
     k_step_mtp_q4_head = 1u << 7,
     k_step_mtp_early_stop = 1u << 8,
@@ -303,8 +301,8 @@ struct Weights {
     cuda::PinnedHost embed_pinned;
     EmbedResidency embed_residency = EmbedResidency::vram;
     std::vector<cuda::PinnedHost> moe_pinned;
-    model::MoeCacheBank moe_cache;
     std::unique_ptr<SpillMoe> spill_moe;
+    model::MoeCacheBank moe_cache;
     int mtp_spill_index = -1;
     std::filesystem::path mtp_spill_source_path;
     int moe_host_layers = 0;
@@ -567,9 +565,12 @@ class NemochonkRuntime final : public ModelRuntime {
                                                         const draft::Settings& settings,
                                                         int max_ctx_tokens) override;
     void bind_drafter(draft::Drafter* drafter) override;
-    std::size_t finalize_reserve_bytes() const noexcept override;
 
     BatchSpec batch_spec() const noexcept override;
+    std::vector<gpu::Backing> working_arenas() const override {
+        return arena_backings(state_->decode_scratch, state_->prefill_scratch,
+                              state_->prefill_io_arena, state_->prefill_taps_arena);
+    }
     void init_batch_pool(const PoolConfig& cfg) override;
     void warm_batch_graphs(std::span<const int> slot_buckets,
                            std::span<const int> verify_row_buckets,
@@ -600,12 +601,6 @@ class NemochonkRuntime final : public ModelRuntime {
                                 std::optional<SlotRef> state_slot,
                                 cuda::PackPlan& plan) const override;
     void finalize_page_unpack(Stream stream, std::optional<SlotRef> state_slot) override;
-    std::size_t pack_pages(std::span<const int32_t> page_ids, std::optional<SlotRef> state_slot,
-                           void* dst_dev, std::size_t dst_cap_bytes, std::size_t byte_offset = 0,
-                           Stream aux_stream = nullptr) override;
-    void unpack_pages(std::span<const int32_t> page_ids, std::optional<SlotRef> state_slot,
-                      const void* src_dev, std::size_t src_bytes, std::size_t byte_offset = 0,
-                      Stream aux_stream = nullptr) override;
 
     void set_inputs(std::span<const int32_t> tokens, int position) override;
     const float* run_step(int m) override;
@@ -633,6 +628,12 @@ class NemochonkRuntime final : public ModelRuntime {
     void clear_caches() override;
     KvMemoryStats kv_memory_stats() const noexcept override;
     SpillStats spill_stats() const noexcept override;
+    void bind_expert_dispatch(bool direct) override {
+        step_graphs_.bind_experts(direct, stream_.get());
+    }
+    model::MoeCacheBank* expert_cache() noexcept override {
+        return weights_ ? &weights_->moe_cache : nullptr;
+    }
     ElasticCacheState elastic_cache_state() const noexcept override {
         return weights_ ? model::summarize_elastic_cache_state(weights_->moe_cache,
                                                                weights_->spill_moe.get())
@@ -742,7 +743,7 @@ class NemochonkRuntime final : public ModelRuntime {
     int num_taps_ = 0;
     bool graphs_enabled_ = true;
     std::array<int, 8> verify_widths_{1, 2, 3, 4, 5, 6, 7, 8};
-    model::GraphCache<StepGraphKey, std::monostate, k_step_graph_cache_cap> step_graphs_;
+    model::GraphCache<StepGraphKey, std::monostate, 2 * k_step_graph_cache_cap> step_graphs_;
     uint64_t step_graph_captures_ = 0;
     LayerDumpCallback layer_dump_cb_;
 };

@@ -658,8 +658,10 @@ class Inkling2Runtime final : public ModelRuntime {
         draft::Kind kind, const draft::Settings& settings, int max_ctx_tokens) override;
     kernels::head::pruned::Handle pruned_unembed() const noexcept;
     void bind_drafter(draft::Drafter* drafter) override;
-    std::size_t finalize_reserve_bytes() const noexcept override;
     BatchSpec batch_spec() const noexcept override;
+    std::vector<gpu::Backing> working_arenas() const override {
+        return arena_backings(scratch_->arena, state_->batch_scratch_arena, state_->batch_spec_arena);
+    }
     void init_batch_pool(const PoolConfig& cfg) override;
     void warm_batch_graphs(std::span<const int> slot_buckets,
                            std::span<const int> verify_row_buckets,
@@ -686,12 +688,6 @@ class Inkling2Runtime final : public ModelRuntime {
     bool describe_page_segments(std::span<const int32_t> page_ids,
                                 std::optional<SlotRef> state_slot,
                                 cuda::PackPlan& plan) const override;
-    std::size_t pack_pages(std::span<const int32_t> page_ids, std::optional<SlotRef> state_slot,
-                           void* dst_dev, std::size_t dst_cap_bytes,
-                           std::size_t byte_offset = 0, Stream aux_stream = nullptr) override;
-    void unpack_pages(std::span<const int32_t> page_ids, std::optional<SlotRef> state_slot,
-                      const void* src_dev, std::size_t src_bytes, std::size_t byte_offset = 0,
-                      Stream aux_stream = nullptr) override;
     void set_inputs(std::span<const int32_t> tokens, int position) override;
 
     const float* run_step(int m) override;
@@ -774,7 +770,8 @@ class Inkling2Runtime final : public ModelRuntime {
                        bool emit_last_logits, int slot_id = 0,
                        const int32_t* block_table = nullptr, float* logits_dst = nullptr);
     std::size_t measure_prefill_scratch(int max_chunk);
-    void finalize_single_stream_graphs(int reserved_ctx_tokens, int initial_mapped_ctx_tokens);
+    void bind_single_stream(int reserved_ctx_tokens, int initial_mapped_ctx_tokens);
+    void prepare_single_stream_graphs();
     void invalidate_kv_graphs();
     void allocate_batch_state();
     std::size_t measure_batch_scratch_bytes(int max_rows);
@@ -828,7 +825,7 @@ class Inkling2Runtime final : public ModelRuntime {
                                   std::array<uint8_t, 8>& round_path);
 
     bool ensure_wide_verify(Stream s);
-    std::size_t measure_wide_scratch(int max_t);
+    std::size_t measure_wide_scratch(int max_t, const WideVerifyRuntime& probe);
     void verify_wide_round(std::span<const int32_t> batch_tokens, int pos0, bool record_taps,
                            bool is_greedy, bool use_pruned_topk,
                            const kernels::head::SamplingParams& sp, kernels::head::SamplerRng& rng,
@@ -878,7 +875,7 @@ class Inkling2Runtime final : public ModelRuntime {
 
     cuda::MappedHost chain_host_;
     std::array<cuda::Event, 2> chain_done_;
-    static constexpr std::size_t k_step_graph_cache_cap = 64;
+    static constexpr std::size_t k_step_graph_cache_cap = 320;
     model::GraphCache<StepGraphKey, StepGraphPayload, k_step_graph_cache_cap> step_graphs_;
     cuda::Graph verify_switch_graph_;
     bool has_verify_switch_ = false;
@@ -888,5 +885,10 @@ class Inkling2Runtime final : public ModelRuntime {
     DFlashTreeRuntime dflash_tree_{};
     WideVerifyRuntime wide_{};
 };
+
+bool init_wide_verify_runtime(
+    WideVerifyRuntime& wide, int chunk_cap, bool is_sealed, std::size_t vram_floor_bytes, Stream s,
+    const std::function<std::size_t(int, const WideVerifyRuntime&)>& measure_scratch,
+    const std::function<void(WideVerifyRuntime&, Stream)>& bind_block_tables);
 
 }  // namespace seppia::models::inkling2

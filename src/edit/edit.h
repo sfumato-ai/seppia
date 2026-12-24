@@ -35,6 +35,7 @@ struct ParsedPlan {
     std::vector<std::byte> blob;
 };
 
+Plan upload(const ParsedPlan& parsed, Stream stream, const ModelConfig& cfg);
 ParsedPlan parse(const Settings& settings,
                  const ModelConfig& cfg = ModelConfig::inkling2_mini());
 

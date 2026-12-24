@@ -1,12 +1,15 @@
 #include "l0_common.h"
 
+#include "core/arena.h"
+#include "core/capacity.h"
 #include "core/cuda_check.h"
 #include "core/dma_batch.h"
+#include "core/heap.h"
 #include "core/memory.h"
 #include "core/perf.h"
 #include "core/stream.h"
 #include "kernels/blas/blas.h"
-#include "seppia/memory_plan.h"
+#include "gpu/layout.h"
 #include "seppia/vram.h"
 
 #include <cuda_runtime.h>
@@ -47,6 +50,86 @@ class StartGate {
     std::condition_variable cv_;
 };
 
+void test_device_budget() {
+    using namespace admission;
+    int id = -1;
+    CUDA_CHECK(cudaGetDevice(&id));
+    const Resource device{ResourceKind::device, id};
+    auto& ledger = cuda::memory_ledger();
+    const auto owned = [&] {
+        for (const auto& limit : ledger.snapshot().limits) {
+            if (limit.resource == device) return limit.account.owned_bytes;
+        }
+        return std::size_t{0};
+    };
+    const auto before = owned();
+    {
+        const Ledger::Budget budget(ledger, {{device, 0, before + 4096}});
+        ledger.refresh(cuda::observe_memory);
+        cuda::Arena arena(4096);
+        void* const pointer = arena.data();
+        CUDA_CHECK(cudaMemset(pointer, 0x5a, arena.capacity_bytes()));
+        SEPPIA_TEST_EQ(owned(), before + 4096);
+        SEPPIA_TEST_THROWS((void)cuda::DeviceBuffer(1), Exhausted);
+        SEPPIA_TEST_THROWS(arena.resize(1), Exhausted);
+        SEPPIA_TEST_EQ(arena.data(), pointer);
+        unsigned char sentinel = 0;
+        CUDA_CHECK(cudaMemcpy(&sentinel, arena.at(4095), 1, cudaMemcpyDeviceToHost));
+        SEPPIA_TEST_EQ(sentinel, 0x5a);
+        std::atomic<int> refused{0};
+        std::thread worker([&] {
+            CUDA_CHECK(cudaSetDevice(id));
+            try {
+                (void)cuda::DeviceBuffer(1);
+            } catch (const Exhausted&) {
+                ++refused;
+            }
+        });
+        worker.join();
+        SEPPIA_TEST_EQ(refused.load(), 1);
+        arena.release();
+        cuda::DeviceBuffer reuse(4096);
+        SEPPIA_TEST_EQ(owned(), before + 4096);
+    }
+    SEPPIA_TEST_EQ(owned(), before);
+    {
+        const Ledger::Budget budget(ledger, {{device, 0, before + 4096}});
+        auto contiguous = cuda::Heap::make_fallback();
+        contiguous.reserve(4096);
+        SEPPIA_TEST_EQ(owned(), before + 4096);
+        SEPPIA_TEST_THROWS((void)cuda::DeviceBuffer(1), Exhausted);
+        contiguous.grow(4096);
+        SEPPIA_TEST_EQ(owned(), before + 4096);
+    }
+    SEPPIA_TEST_EQ(owned(), before);
+    if (const auto granule = cuda::vmm_granularity_bytes(id)) {
+        const Ledger::Budget budget(ledger, {{device, 0, before + 2 * granule}});
+        cuda::Heap source, target;
+        source.reserve(3 * granule);
+        target.reserve(2 * granule);
+        SEPPIA_TEST_EQ(owned(), before);
+        source.grow(granule);
+        CUDA_CHECK(cudaMemset(source.base(), 0x42, granule));
+        CUDA_CHECK(cudaStreamSynchronize(nullptr));
+        SEPPIA_TEST_THROWS(source.grow(3 * granule), Exhausted);
+        SEPPIA_TEST_EQ(owned(), before + granule);
+        SEPPIA_TEST_EQ(source.mapped_bytes(), granule);
+        auto detached = source.detach_tail_chunks(0, granule);
+        SEPPIA_TEST_EQ(owned(), before + granule);
+        SEPPIA_TEST_THROWS((void)cuda::DeviceBuffer(granule + 1), Exhausted);
+        target.attach_tail_chunks(std::move(detached));
+        unsigned char sentinel = 0;
+        CUDA_CHECK(cudaMemcpy(&sentinel, target.base(), 1, cudaMemcpyDeviceToHost));
+        SEPPIA_TEST_EQ(sentinel, 0x42);
+        SEPPIA_TEST_EQ(owned(), before + granule);
+        target.grow(2 * granule);
+        SEPPIA_TEST_EQ(owned(), before + 2 * granule);
+        target.shrink(0);
+        SEPPIA_TEST_EQ(owned(), before);
+    }
+    ledger.verify();
+}
+
 void test_prewarm_and_snapshot_concurrent(bool fast) {
     cuda::OwnedStream warm_stream = cuda::OwnedStream::create();
     kernels::blas::prewarm(0, warm_stream.get());
@@ -85,7 +168,7 @@ void test_prewarm_and_snapshot_concurrent(bool fast) {
                             (snap.has_nvml_free && snap.nvml_free_bytes > snap.total_vram_bytes)) {
                             failures.fetch_add(1, std::memory_order_relaxed);
                         }
-                        const std::size_t usable = vram::usable_bytes(0, 0, 0, 0);
+                        const std::size_t usable = cuda::available_vram_above_floor(0, 0);
                         if (usable > snap.total_vram_bytes) {
                             failures.fetch_add(1, std::memory_order_relaxed);
                         }
@@ -106,7 +189,7 @@ void test_prewarm_and_snapshot_concurrent(bool fast) {
 
         SEPPIA_TEST_THROWS((void)gpu::snapshot_device(-1, 0, true), std::invalid_argument);
         SEPPIA_TEST_THROWS((void)gpu::snapshot_device(999, 0, true), std::invalid_argument);
-        SEPPIA_TEST_THROWS((void)vram::usable_bytes(999, 0, 0, 0), std::invalid_argument);
+        SEPPIA_TEST_THROWS((void)cuda::available_vram_above_floor(999, 0), std::invalid_argument);
     }
     vram.check_clean("core_dma_batch_prewarm_snapshot");
 }
@@ -379,6 +462,7 @@ int main(int argc, char** argv) {
     }
     if (skip_without_gpu()) return seppia::test::k_skip_code;
     return seppia::test::run("core_dma_batch", [fast] {
+        test_device_budget();
         test_prewarm_and_snapshot_concurrent(fast);
         test_dma_batch_and_pinned_freshness();
         test_pack_plan_coalesced_and_segment_cursor();

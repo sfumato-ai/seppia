@@ -225,13 +225,25 @@ void run_qwen35_runtime_pack_pages_and_mtp_batch(const GpuContext& ctx,
 
     constexpr std::size_t k_pack_cap = std::size_t{4} << 20;
     DeviceArray<uint8_t> d_packed(k_pack_cap);
+    const models::SlotRef slot0{0, models::SlotKind::active};
+    const models::SlotRef slot1{1, models::SlotKind::active};
+    rt.prepare_page_transfer(rt.stream(), slot0);
+    cuda::PackPlan pack_plan;
+    SEPPIA_TEST_CHECK(rt.describe_page_segments(bt0, slot0, pack_plan));
+    cuda::DmaBatch dma;
     const std::size_t packed_bytes =
-        rt.pack_pages(bt0, models::SlotRef{0, models::SlotKind::active}, d_packed.get(), k_pack_cap);
+        cuda::pack_segments_window(dma, pack_plan.segments, d_packed.get(), k_pack_cap, 0,
+                                   rt.stream());
     SEPPIA_TEST_CHECK(packed_bytes > 0 && packed_bytes <= k_pack_cap);
 
     rt.reset_slot(1);
     rt.set_slot_pages(1, bt1);
-    rt.unpack_pages(bt1, models::SlotRef{1, models::SlotKind::active}, d_packed.get(), packed_bytes);
+    rt.prepare_page_transfer(rt.stream(), slot1);
+    cuda::PackPlan unpack_plan;
+    SEPPIA_TEST_CHECK(rt.describe_page_segments(bt1, slot1, unpack_plan));
+    cuda::unpack_segments_window(dma, unpack_plan.segments, d_packed.get(), packed_bytes, 0,
+                                 rt.stream());
+    rt.finalize_page_unpack(rt.stream(), slot1);
 
     const std::vector<int32_t> next_tok = {77};
     const models::PrefillResult r0 = rt.prefill(models::PrefillRequest{

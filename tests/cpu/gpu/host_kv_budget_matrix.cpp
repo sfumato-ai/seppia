@@ -1,7 +1,7 @@
 #include "core/perf.h"
 #include "models/common/pruned_head.h"
 #include "seppia/kv.h"
-#include "seppia/memory_plan.h"
+#include "gpu/layout.h"
 #include "seppia/vram.h"
 #include "test_support.h"
 #include "tier/budget.h"
@@ -76,7 +76,6 @@ gpu::ModelFootprint make_spilled_moe_footprint() {
     fp.pruned_unembed_bytes = 96 * k_mib;
     fp.decode_scratch_bytes = 128 * k_mib;
     fp.prefill = gpu::WorkingSet{256 * k_mib};
-    fp.graph_overhead_bytes = 64 * k_mib;
     fp.bytes_per_slot_state = 16 * k_mib;
     fp.bytes_per_checkpoint = 16 * k_mib;
     fp.has_slot_checkpoints = true;
@@ -103,7 +102,6 @@ gpu::ModelFootprint make_dense_footprint() {
     fp.pruned_unembed_bytes = 64 * k_mib;
     fp.decode_scratch_bytes = 96 * k_mib;
     fp.prefill = gpu::WorkingSet{192 * k_mib};
-    fp.graph_overhead_bytes = 64 * k_mib;
     fp.bytes_per_slot_state = 8 * k_mib;
     fp.bytes_per_checkpoint = 8 * k_mib;
     fp.has_slot_checkpoints = true;

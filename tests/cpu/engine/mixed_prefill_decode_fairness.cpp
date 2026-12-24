@@ -160,7 +160,6 @@ class FairnessMockRuntime final : public models::ModelRuntime {
     std::span<const int> verify_widths() const noexcept override { return widths_; }
     draft::SharedWeights shared_drafter_weights() const noexcept override { return {}; }
     void bind_drafter(draft::Drafter*) override {}
-    std::size_t finalize_reserve_bytes() const noexcept override { return 0; }
     models::BatchSpec batch_spec() const noexcept override { return spec_; }
     void warm_batch_graphs(std::span<const int>, std::span<const int>, std::size_t = 0) override {}
     void reset_slot(int32_t) override {}
@@ -179,11 +178,11 @@ class FairnessMockRuntime final : public models::ModelRuntime {
     void copy_kv_pages(std::span<const int32_t>, std::span<const int32_t>) override {}
     void reset_state() override {}
     std::size_t pack_pages(std::span<const int32_t> p, std::optional<models::SlotRef>, void*,
-                           std::size_t, std::size_t, Stream) override {
+                           std::size_t, std::size_t, Stream) {
         return p.size() * 64;
     }
     void unpack_pages(std::span<const int32_t>, std::optional<models::SlotRef>, const void*,
-                      std::size_t, std::size_t, Stream) override {}
+                      std::size_t, std::size_t, Stream) {}
 
     models::PrefillResult prefill(const models::PrefillRequest& req, draft::Drafter*) override {
         std::lock_guard lk(mu_);

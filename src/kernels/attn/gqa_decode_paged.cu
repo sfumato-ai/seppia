@@ -1132,7 +1132,7 @@ gqa_decode_paged_dense_m_kernel(GqaDecodePaged args, int splits, int m_groups, f
                                 float* partials, uint32_t zero_opaque) {
     using S = GqaTcDenseMSmem<Tag::k_is_seal, HeadDim>;
     extern __shared__ __align__(128) char smc[];
-    __shared__ int s_meta[5];
+    __shared__ int s_meta[7];
 
     const int tid = static_cast<int>(threadIdx.x);
     const int warp = tid >> 5;
@@ -1206,7 +1206,6 @@ gqa_decode_paged_dense_m_kernel(GqaDecodePaged args, int splits, int m_groups, f
     auto* const s_q = reinterpret_cast<uint16_t*>(smc + S::k_q_off);
     auto* const s_k = reinterpret_cast<uint16_t*>(smc + S::k_k_off);
     auto* const s_v = reinterpret_cast<uint16_t*>(smc + S::k_v_off);
-    const auto* const q_ptr = static_cast<const uint16_t*>(args.q);
     const int32_t* const bt =
         args.block_tables
             ? (args.block_tables + static_cast<int64_t>(slot_id) * args.max_pages_per_slot)
@@ -1234,22 +1233,31 @@ gqa_decode_paged_dense_m_kernel(GqaDecodePaged args, int splits, int m_groups, f
     const auto* const seal_stash = static_cast<const uint16_t*>(args.seal_kv_stash);
 
     const int chunk = (((span + eff_splits - 1) / eff_splits) + 15) & ~15;
-    const int s_lo = k_base + sp * chunk;
-    const int s_hi = (s_lo + chunk < max_ctx) ? (s_lo + chunk) : max_ctx;
+    const int init_lo = k_base + sp * chunk;
+    const int init_hi = (init_lo + chunk < max_ctx) ? (init_lo + chunk) : max_ctx;
+    if (tid == 0) {
+        s_meta[5] = init_lo;
+        s_meta[6] = init_hi;
+    }
 
-    for (int m_base = m_base0; m_base < slot_m; m_base += m_stride) {
-        const int local_m = slot_m - m_base;
-        if (warp < local_m) {
+    for (;;) {
+        const int cur_m_base = s_meta[4];
+        const int cur_local_m = s_meta[3] - cur_m_base;
+        if (warp < cur_local_m) {
             uint16_t* const s_q_w = s_q + warp * 8 * HeadDim;
+            const auto* const q_ptr = static_cast<const uint16_t*>(args.q);
+            const int q_row = row0 + cur_m_base + warp;
             for (int r = 0; r < 8; ++r) {
-                stage_paged_q_row<Tag, HeadDim>(s_q_w, r, q_group * 8 + r, gqa, g,
-                                                row0 + m_base + warp, q_heads, q_ptr, lane);
+                stage_paged_q_row<Tag, HeadDim>(s_q_w, r, q_group * 8 + r, gqa, g, q_row, q_heads,
+                                                q_ptr, lane);
             }
         }
         __syncthreads();
 
-        const int my_ctx = pos0 + m_base + warp + 1;
-        const int my_lim = (warp < local_m) ? (s_hi < my_ctx ? s_hi : my_ctx) : -1;
+        const int s_lo = s_meta[5];
+        const int s_hi = s_meta[6];
+        const int my_ctx = pos0 + s_meta[4] + warp + 1;
+        const int my_lim = (warp < (s_meta[3] - s_meta[4])) ? (s_hi < my_ctx ? s_hi : my_ctx) : -1;
         const int my_k_lo = (!Tag::k_is_seal && args.window > 0 && my_ctx > args.window)
                                 ? (my_ctx - args.window)
                                 : 0;
@@ -1309,7 +1317,9 @@ gqa_decode_paged_dense_m_kernel(GqaDecodePaged args, int splits, int m_groups, f
             if (t0 + k_dm_tile < s_hi) __syncthreads();
         }
 
-        if (warp < local_m) {
+        const int ep_m_base = s_meta[4];
+        const int ep_local_m = s_meta[3] - ep_m_base;
+        if (warp < ep_local_m) {
             l0 += __shfl_xor_sync(0xFFFFFFFFu, l0, 4);
             l0 += __shfl_xor_sync(0xFFFFFFFFu, l0, 8);
             l0 += __shfl_xor_sync(0xFFFFFFFFu, l0, 16);
@@ -1319,8 +1329,8 @@ gqa_decode_paged_dense_m_kernel(GqaDecodePaged args, int splits, int m_groups, f
         }
         __syncthreads();
 
-        if (warp < local_m) {
-            const int my_row = row0 + m_base + warp;
+        if (warp < ep_local_m) {
+            const int my_row = row0 + ep_m_base + warp;
             float* const s_out_w = reinterpret_cast<float*>(s_q) + warp * 2 * HeadDim;
 #pragma unroll 1
             for (int pair = 0; pair < 4; ++pair) {
@@ -1364,7 +1374,11 @@ gqa_decode_paged_dense_m_kernel(GqaDecodePaged args, int splits, int m_groups, f
                 __syncwarp();
             }
         }
-        if (m_base + m_stride < slot_m) __syncthreads();
+        const int next_m_base = ep_m_base + m_groups * k_dm_nw;
+        if (next_m_base >= s_meta[3]) break;
+        __syncthreads();
+        if (tid == 0) s_meta[4] = next_m_base;
+        __syncthreads();
     }
     pdl_launch_dependents();
 }
@@ -1611,17 +1625,22 @@ void run_gqa_decode_paged_hd(const GqaDecodePaged& a, bool use_dense_slot, int m
     const int q_groups = math::ceil_div(a.shape.gqa(), 8);
     dispatch_gqa_format(a.format, [&](auto tag) {
         using Tag = decltype(tag);
-        if (use_dense_slot) {
-            constexpr std::size_t k_smem =
-                static_cast<std::size_t>(GqaTcDenseMSmem<Tag::k_is_seal, HeadDim>::k_bytes);
-            auto fn = gqa_decode_paged_dense_m_kernel<Tag, HeadDim>;
-            set_dynamic_smem_once(fn, k_smem);
-            const dim3 grid(static_cast<unsigned>(splits),
-                            static_cast<unsigned>(a.shape.kv_heads),
-                            static_cast<unsigned>(a.bucket_slots * m_groups * q_groups));
-            CUDA_CHECK(pdl_launch(fn, grid, dim3(k_dm_nt), k_smem, cu_stream, use_pdl, a, splits,
-                                  m_groups, scale_log2e, partials, 0u));
-        } else {
+        bool launched_dense = false;
+        if constexpr (Tag::k_is_seal) {
+            if (use_dense_slot) {
+                constexpr std::size_t k_smem =
+                    static_cast<std::size_t>(GqaTcDenseMSmem<Tag::k_is_seal, HeadDim>::k_bytes);
+                auto fn = gqa_decode_paged_dense_m_kernel<Tag, HeadDim>;
+                set_dynamic_smem_once(fn, k_smem);
+                const dim3 grid(static_cast<unsigned>(splits),
+                                static_cast<unsigned>(a.shape.kv_heads),
+                                static_cast<unsigned>(a.bucket_slots * m_groups * q_groups));
+                CUDA_CHECK(pdl_launch(fn, grid, dim3(k_dm_nt), k_smem, cu_stream, use_pdl, a,
+                                      splits, m_groups, scale_log2e, partials, 0u));
+                launched_dense = true;
+            }
+        }
+        if (!launched_dense) {
             auto fn = gqa_decode_paged_tc_kernel<Tag, HeadDim>;
             set_smem_carveout_once(fn);
             const dim3 grid(static_cast<unsigned>(a.max_rows * q_groups),

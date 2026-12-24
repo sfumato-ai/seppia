@@ -21,6 +21,12 @@ namespace {
 constexpr std::uint8_t k_hash_version = 1;
 constexpr std::uint64_t k_hash_gamma = 0x9E3779B97F4A7C15ull;
 
+int checked_tokens(const GridSpec& grid, int height_px, int width_px) {
+    const int count = grid.tokens(height_px, width_px);
+    if (count <= 0) throw Error("image has invalid token grid");
+    return count;
+}
+
 void check_dimensions(int width_px, int height_px, int raw_channels, const Limits& limits) {
     if (width_px < 1 || height_px < 1) throw Error("image has no pixels");
     const std::int64_t pixels = std::int64_t(width_px) * height_px;
@@ -274,7 +280,7 @@ std::pair<int, int> fit(int height_px, int width_px, const GridSpec& grid) {
     const int max_tokens = std::max(1, grid.max_tokens);
     GridSpec eff = grid;
     eff.tile_px = step;
-    if (eff.tokens(height_px, width_px) <= max_tokens) return {height_px, width_px};
+    if (checked_tokens(eff, height_px, width_px) <= max_tokens) return {height_px, width_px};
     const int usable = std::max(1, max_tokens - eff.image_extra_tokens);
     const double scale =
         std::sqrt(double(usable) * step * step / (double(height_px) * double(width_px)));
@@ -282,13 +288,13 @@ std::pair<int, int> fit(int height_px, int width_px, const GridSpec& grid) {
     const int orig_longer = wide ? width_px : height_px;
     const int max_longer =
         eff.max_side_px > 0 ? std::min(orig_longer, eff.max_side_px) : orig_longer;
-    int longer = std::clamp(int(std::floor(orig_longer * scale)), 1, max_longer);
+    int longer = static_cast<int>(std::clamp(orig_longer * scale, 1.0, double(max_longer)));
     const double ratio = double(wide ? height_px : width_px) / double(orig_longer);
     for (;; --longer) {
         const int shorter = std::max(1, int(std::lround(longer * ratio)));
         const int h = wide ? shorter : longer;
         const int w = wide ? longer : shorter;
-        if (eff.tokens(h, w) <= max_tokens || longer == 1) return {h, w};
+        if (checked_tokens(eff, h, w) <= max_tokens || longer == 1) return {h, w};
     }
 }
 
@@ -373,9 +379,9 @@ Image decode(std::span<const std::uint8_t> bytes, const Limits& limits) {
     eff.max_tokens = eff.max_tokens > 0 ? std::min(eff.max_tokens, cap) : cap;
     int out_height_px = height_px;
     int out_width_px = width_px;
-    if (eff.tokens(height_px, width_px) > eff.max_tokens) {
+    if (checked_tokens(eff, height_px, width_px) > eff.max_tokens) {
         std::tie(out_height_px, out_width_px) = fit(height_px, width_px, eff);
-        if (eff.tokens(out_height_px, out_width_px) > eff.max_tokens) {
+        if (checked_tokens(eff, out_height_px, out_width_px) > eff.max_tokens) {
             throw Error("image exceeds maximum token limit");
         }
         if (out_height_px != height_px || out_width_px != width_px) {

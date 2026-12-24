@@ -1086,6 +1086,33 @@ def test_wave_r3_graph_fallback_and_family_perf_gates() -> None:
         ], f"missing-family-perf-gates: {by_rule}"
 
 
+def test_raw_mem_get_info_guardrail() -> None:
+    with tempfile.TemporaryDirectory(prefix="perf_lint_meminfo_") as td:
+        root = Path(td)
+        for rel in (
+            "src/models/muse_glimmer/state.cpp",
+            "src/engine/live.cpp",
+            "src/tier/host_ram.cpp",
+            "include/seppia/memory_plan.h",
+        ):
+            p = write_case(
+                root,
+                rel,
+                "void f(std::size_t* a, std::size_t* b) {\n  cudaMemGetInfo(a, b);\n  cuMemGetInfo(a, b);\n}\n",
+            )
+            hits = [f for f in perf_lint.scan_file(p, root=root) if f.rule == "raw-mem-get-info"]
+            assert [h.line for h in hits] == [2, 3], f"{rel}: expected raw-mem-get-info on [2, 3], got {hits}"
+
+        for rel in ("src/core/capacity.cpp", "src/core/cuda_check.h", "src/gpu/device.cpp"):
+            p = write_case(
+                root,
+                rel,
+                "void f(std::size_t* a, std::size_t* b) {\n  cudaMemGetInfo(a, b);\n  cuMemGetInfo(a, b);\n}\n",
+            )
+            hits = [f for f in perf_lint.scan_file(p, root=root) if f.rule == "raw-mem-get-info"]
+            assert not hits, f"{rel}: allowed file must not hit raw-mem-get-info, got {hits}"
+
+
 def test_empty_tree_fails_closed() -> None:
     with tempfile.TemporaryDirectory(prefix="perf_lint_empty_") as td:
         findings, counts = perf_lint.scan_tree(Path(td))
@@ -1118,9 +1145,10 @@ def main() -> int:
     test_silent_skip_test_loop_rules()
     test_wave_u_contract_rules()
     test_wave_r3_graph_fallback_and_family_perf_gates()
+    test_raw_mem_get_info_guardrail()
     test_empty_tree_fails_closed()
     test_live_repo_clean()
-    print("PASS test_perf_lint (20/20)")
+    print("PASS test_perf_lint (21/21)")
     return 0
 
 

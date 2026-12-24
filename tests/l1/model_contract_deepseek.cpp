@@ -274,7 +274,11 @@ int main() {
         SEPPIA_TEST_EQ(rt->vision_grid().row_extra_tokens, 1);
         SEPPIA_TEST_EQ(rt->vision_grid().image_extra_tokens, 2);
 
-        rt->finalize_ctx_and_graphs(256);
+        models::PoolConfig single_pool{};
+        single_pool.max_slots = 1;
+        single_pool.reserved_kv_pages = 16;
+        single_pool.initial_kv_pages = 16;
+        rt->init_batch_pool(single_pool);
         const std::array<int, 1> warm_slots{1};
         const std::array<int, 2> warm_verify{2, 4};
         rt->warm_batch_graphs(warm_slots, warm_verify);
@@ -396,7 +400,11 @@ int main() {
         ercfg.model = eng_det.config;
         ercfg.use_cuda_graphs = true;
         auto ert = models::open_model(ercfg, edit::Plan{});
-        ert->finalize_ctx_and_graphs(256);
+        models::PoolConfig eng_pool{};
+        eng_pool.max_slots = 1;
+        eng_pool.reserved_kv_pages = 16;
+        eng_pool.initial_kv_pages = 16;
+        ert->init_batch_pool(eng_pool);
 
         const std::vector<int32_t> prompt = {1, 10, 20, 30, 40, 50};
         models::PrefillRequest req{};

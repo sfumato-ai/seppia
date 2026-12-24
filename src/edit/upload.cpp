@@ -22,12 +22,16 @@ void delete_device_buffer(void* p) { delete static_cast<cuda::DeviceBuffer*>(p);
 }
 
 Plan load(const Settings& settings, Stream stream, const ModelConfig& cfg) {
-    const ParsedPlan parsed = parse(settings, cfg);
+    return upload(parse(settings, cfg), stream, cfg);
+}
+
+Plan upload(const ParsedPlan& parsed, Stream stream, const ModelConfig& cfg) {
     Plan plan{};
     if (parsed.kind == Kind::none || parsed.blob.empty()) return plan;
 
     const int visits = cfg.effective_visits();
-    SEPPIA_CHECK(visits > 0 && static_cast<std::size_t>(visits) == parsed.attn.size() &&
+    SEPPIA_CHECK(visits > 0 && parsed.hidden == cfg.hidden &&
+                     static_cast<std::size_t>(visits) == parsed.attn.size() &&
                      static_cast<std::size_t>(visits) == parsed.mlp.size(),
                  "edit::load: ModelConfig effective_visits mismatch with edit plan");
     const std::size_t n_visits = static_cast<std::size_t>(visits);

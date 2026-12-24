@@ -19,6 +19,14 @@ namespace seppia::cuda {
 class VmmReservoir;
 }
 
+namespace seppia::model {
+struct MoeCacheView;
+}
+
+namespace seppia::os {
+class MappedFile;
+}  // namespace seppia::os
+
 namespace seppia::models {
 
 struct PrefillSpanPlan {
@@ -196,8 +204,11 @@ struct SpillMoeLayerDesc {
     std::size_t w2_stride_bytes = 0;
     kernels::Expert host_experts{};
     kernels::MoeShape shape{};
+    const os::MappedFile* w13_file = nullptr;
+    const os::MappedFile* w2_file = nullptr;
     bool is_host_unpinned = false;
     bool is_drafter_layer = false;
+    int initial_slots = 0;
 };
 
 struct SpillMoeConfig {
@@ -268,10 +279,16 @@ class SpillMoe {
     void recover(Stream compute_stream);
 
     std::size_t set_kv_lend_bytes(std::size_t target_lent_bytes, Stream compute_stream);
+    model::MoeCacheView cache_view(bool startup = false);
+    void fill(Stream stream);
+    void fence_lending();
+    void commit_slots(std::span<const int> counts, Stream stream);
     void set_reservoir(cuda::VmmReservoir* reservoir) noexcept;
     SpillStats stats() const noexcept;
 
     int layer_count() const noexcept;
+    int layer_id(int layer_index) const noexcept;
+    int num_experts(int layer_index) const noexcept;
     int live_slots(int layer_index) const noexcept;
     int max_slots(int layer_index) const noexcept;
     int crossover_tokens() const noexcept;
@@ -280,6 +297,11 @@ class SpillMoe {
     bool is_fallback_vmm() const noexcept;
 
   private:
+    static kernels::Expert prepare_prefill_wave_cb(void* ctx, int wave_idx, Stream stream);
+    static void finish_prefill_wave_cb(void* ctx, int wave_idx, Stream stream);
+    void restore_slots(std::span<const int> counts, Stream stream, cuda::VmmReservoir* reservoir);
+    void lend_slots(const model::MoeCacheView& view, std::span<const int> counts, Stream stream,
+                    cuda::VmmReservoir* reservoir);
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };

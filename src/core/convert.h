@@ -189,7 +189,12 @@ SEPPIA_CONVERT_HD float fp8_e4m3_to_f32(uint8_t bits) noexcept {
 }
 
 SEPPIA_CONVERT_HD float e4m3_pos_to_f32(uint32_t u) noexcept {
-    return fp8_e4m3_to_f32(static_cast<uint8_t>(u & 0x7Fu));
+    const uint32_t mag = u & 0x7Fu;
+    const float norm = convert_detail::u32_to_f32(
+        (mag == 0x7Fu) ? 0x7FC00000u : ((mag << 20) + 0x3C000000u));
+    const float sub = convert_detail::u32_to_f32(0x3C800000u | (mag << 20)) -
+                      convert_detail::u32_to_f32(0x3C800000u);
+    return mag >= 8u ? norm : sub;
 }
 
 SEPPIA_CONVERT_HD uint8_t f32_to_fp8_e4m3(float value) noexcept {

@@ -3,6 +3,7 @@
 #include "core/check.h"
 #include "core/checkpoint.h"
 #include "core/convert.h"
+#include "core/capacity.h"
 #include "core/cuda_check.h"
 #include "core/log.h"
 #include "core/math.h"
@@ -71,137 +72,28 @@ std::size_t dense_data_bytes(weights::DenseFormat fmt, int rows, int cols) {
     return static_cast<std::size_t>(rows) * static_cast<std::size_t>(cols / sp.qk) * sp.block_bytes;
 }
 
-struct LoraAliasCtx {
-    const ArchParams* arch = nullptr;
-    bool fuse_qkvg = false;
-    bool fuse_gate_up = false;
-};
-
-std::optional<lora::Alias> resolve_muse_lora_alias(const void* ctx_ptr,
-                                                   std::string_view raw_key) {
-    const auto* ctx = static_cast<const LoraAliasCtx*>(ctx_ptr);
-    if (ctx == nullptr || ctx->arch == nullptr) return std::nullopt;
-    const ArchParams& arch = *ctx->arch;
-
-    std::string_view s = lora::strip_weight_suffix(lora::strip_prefixes(raw_key));
-    constexpr std::string_view k_canon = "model.language_model.layers.";
-    constexpr std::string_view k_legacy = "model.layers.";
-    constexpr std::string_view k_short = "layers.";
-    std::string_view rest;
-    if (s.starts_with(k_canon)) {
-        rest = s.substr(k_canon.size());
-    } else if (s.starts_with(k_legacy)) {
-        rest = s.substr(k_legacy.size());
-    } else if (s.starts_with(k_short)) {
-        rest = s.substr(k_short.size());
-    } else {
-        if (s == "model.language_model.embed_tokens" || s == "model.embed_tokens" ||
-            s == "embed_tokens") {
-            return lora::Alias{"embed_tokens", 0, false};
-        }
-        if (s == "lm_head") {
-            return lora::Alias{"lm_head", 0, false};
-        }
-        return std::nullopt;
-    }
-
-    const std::size_t dot = rest.find('.');
-    if (dot == std::string_view::npos || dot == 0) return std::nullopt;
-    int layer = 0;
-    for (std::size_t i = 0; i < dot; ++i) {
-        const char ch = rest[i];
-        if (ch < '0' || ch > '9') return std::nullopt;
-        layer = layer * 10 + (ch - '0');
-    }
-    if (layer < 0 || layer >= arch.num_layers) return std::nullopt;
-    const std::string_view sub = rest.substr(dot + 1);
-    const std::string lp = "layers." + std::to_string(layer) + ".";
-    const int q_dim = arch.q_dim();
-    const int kv_dim = arch.kv_dim();
-
-    if (sub == "self_attn.q_proj") {
-        return ctx->fuse_qkvg ? lora::Alias{lp + "qkvg", 0, false}
-                              : lora::Alias{lp + "q_proj", 0, false};
-    }
-    if (sub == "self_attn.k_proj") {
-        return ctx->fuse_qkvg ? lora::Alias{lp + "qkvg", q_dim, false}
-                              : lora::Alias{lp + "k_proj", 0, false};
-    }
-    if (sub == "self_attn.v_proj") {
-        return ctx->fuse_qkvg ? lora::Alias{lp + "qkvg", q_dim + kv_dim, false}
-                              : lora::Alias{lp + "v_proj", 0, false};
-    }
-    if (sub == "self_attn.gate_proj") {
-        return ctx->fuse_qkvg ? lora::Alias{lp + "qkvg", q_dim + 2 * kv_dim, false}
-                              : lora::Alias{lp + "gate_proj", 0, false};
-    }
-    if (sub == "self_attn.o_proj") {
-        return lora::Alias{lp + "o_proj", 0, false};
-    }
-    if (sub == "mlp.gate_proj") {
-        return ctx->fuse_gate_up ? lora::Alias{lp + "gate_up", 0, false}
-                                 : lora::Alias{lp + "mlp_gate", 0, false};
-    }
-    if (sub == "mlp.up_proj") {
-        return ctx->fuse_gate_up ? lora::Alias{lp + "gate_up", arch.inter_size, false}
-                                 : lora::Alias{lp + "mlp_up", 0, false};
-    }
-    if (sub == "mlp.down_proj") {
-        return lora::Alias{lp + "mlp_down", 0, false};
-    }
-    return std::nullopt;
-}
-
 class Loader {
   public:
+    const WeightNames sources;
+
     Loader(const checkpoint::Bundle& bundle, const ArchParams& arch, const RuntimeConfig& cfg,
            cuda::Heap& heap, Stream stream)
-        : bundle_(bundle),
+        : sources(bundle, arch),
+          bundle_(bundle),
           arch_(arch),
           cfg_(cfg),
           heap_(heap),
           stream_(stream),
-          is_gguf_(bundle.container() == weights::Container::gguf),
-          allow_s8tc_(cfg.facts.cc_major >= 8) {
-        if (!is_gguf_) {
-            const std::vector<std::string_view> all_names = bundle_.names();
-            key_map_ = build_safetensors_key_map(all_names, arch_);
-            for (std::string_view n : all_names) {
-                if (is_vision_key(n)) {
-                    has_vision_ = true;
-                    break;
-                }
-            }
-        }
-    }
-
-    bool has_vision() const noexcept { return has_vision_; }
-
-    std::string resolve_name(std::string_view canonical_hf, std::string_view gguf_name) const {
-        if (is_gguf_) return std::string(gguf_name);
-        if (auto it = key_map_.find(std::string(canonical_hf)); it != key_map_.end()) {
-            return it->second;
-        }
-        return std::string(canonical_hf);
-    }
-
-    std::string layer_hf_name(int layer, std::string_view suffix) const {
-        return "model.language_model.layers." + std::to_string(layer) + "." + std::string(suffix);
-    }
-
-    std::string resolve_layer_tensor(int layer, std::string_view hf_suffix,
-                                     std::string_view gguf_suffix) const {
-        return resolve_name(layer_hf_name(layer, hf_suffix), gguf_block_key(layer, gguf_suffix));
-    }
+          allow_s8tc_(cfg.facts.cc_major >= 8) {}
 
     std::optional<model::ModelOptNvfp4Names> find_modelopt_nvfp4(std::string_view weight_name) const {
-        if (is_gguf_) return std::nullopt;
+        if (sources.gguf) return std::nullopt;
         const std::string_view stem = lora::strip_weight_suffix(weight_name);
         return model::detect_modelopt_nvfp4(bundle_, stem);
     }
 
     std::optional<model::CtNvfp4Names> find_ct_nvfp4(std::string_view weight_name) const {
-        if (is_gguf_) return std::nullopt;
+        if (sources.gguf) return std::nullopt;
         const std::string_view stem = lora::strip_weight_suffix(weight_name);
         return model::detect_ct_nvfp4(bundle_, stem);
     }
@@ -210,45 +102,10 @@ class Loader {
         return muse_glimmer::can_fuse_parts(bundle_, names, check_input_scale);
     }
 
-    void init_lora(bool any_fused_qkvg, bool any_fused_gate_up) {
-        if (cfg_.loras.empty()) return;
-        std::vector<lora::File> files;
-        files.reserve(cfg_.loras.size());
-        for (const auto& [path, scale] : cfg_.loras) {
-            files.push_back(lora::File{path, scale, lora::Apply::fold});
+    void init_lora() {
+        if (!cfg_.loras.empty()) {
+            lora_ = std::make_unique<lora::Stack>(open_adapters(arch_, sources, cfg_.loras));
         }
-        std::vector<lora::Linear> linears;
-        const int h = arch_.hidden;
-        const int q = arch_.q_dim();
-        const int kv = arch_.kv_dim();
-        const int qkvg = arch_.qkvg_dim();
-        const int inter = arch_.inter_size;
-        linears.push_back({"embed_tokens", arch_.vocab_size, h, arch_.vocab_size, false, 0});
-        linears.push_back({"lm_head", arch_.vocab_size, h, arch_.vocab_size, false, 0});
-        for (int l = 0; l < arch_.num_layers; ++l) {
-            const std::string lp = "layers." + std::to_string(l) + ".";
-            if (any_fused_qkvg) {
-                linears.push_back({lp + "qkvg", qkvg, h, qkvg, false, 0});
-            } else {
-                linears.push_back({lp + "q_proj", q, h, q, false, 0});
-                linears.push_back({lp + "k_proj", kv, h, kv, false, 0});
-                linears.push_back({lp + "v_proj", kv, h, kv, false, 0});
-                linears.push_back({lp + "gate_proj", q, h, q, false, 0});
-            }
-            linears.push_back({lp + "o_proj", h, q, h, false, 0});
-            if (any_fused_gate_up) {
-                linears.push_back({lp + "gate_up", 2 * inter, h, 2 * inter, false, 0});
-            } else {
-                linears.push_back({lp + "mlp_gate", inter, h, inter, false, 0});
-                linears.push_back({lp + "mlp_up", inter, h, inter, false, 0});
-            }
-            linears.push_back({lp + "mlp_down", h, inter, h, false, 0});
-        }
-        lora_ctx_ = LoraAliasCtx{&arch_, any_fused_qkvg, any_fused_gate_up};
-        lora::KeyPolicy policy{};
-        policy.ctx = &lora_ctx_;
-        policy.alias = &resolve_muse_lora_alias;
-        lora_ = std::make_unique<lora::Stack>(lora::open(files, linears, policy));
     }
 
     float* load_norm_f32(std::string_view name, int expected_elems, bool add_one) {
@@ -455,7 +312,7 @@ class Loader {
         }
 
         const checkpoint::TensorInfo& t0 = bundle_.require(names[0]);
-        if (!is_gguf_ && t0.storage == weights::Storage::fp8_e4m3 && has_lora_target) {
+        if (!sources.gguf && t0.storage == weights::Storage::fp8_e4m3 && has_lora_target) {
             const std::string stem0(lora::strip_weight_suffix(names[0]));
             const bool is_block = bundle_.contains(stem0 + ".weight_scale_inv");
             const bool is_row = !is_block && bundle_.contains(stem0 + ".weight_scale");
@@ -623,7 +480,7 @@ class Loader {
 
     void load_embedding(Weights& out_w, std::size_t remaining_model_bytes) {
         const std::string name =
-            resolve_name("model.language_model.embed_tokens.weight", "token_embd.weight");
+            sources.resolve("model.language_model.embed_tokens.weight", "token_embd.weight");
         const int rows = arch_.vocab_size;
         const int cols = arch_.hidden;
 
@@ -652,7 +509,7 @@ class Loader {
         bool place_on_host = cfg_.policy.is_embed_host;
         if (!place_on_host && !has_lora_embed) {
             const std::size_t usable_vram =
-                vram::usable_bytes_above_floor(-1, cfg_.vram_floor_bytes);
+                cuda::available_vram_above_floor(-1, cfg_.vram_floor_bytes);
             if (usable_vram > 0 &&
                 embed_bytes + remaining_model_bytes + k_tight_vram_headroom_bytes > usable_vram &&
                 remaining_model_bytes + (std::size_t{256} << 20) <= usable_vram) {
@@ -812,26 +669,26 @@ class Loader {
                 total += ti->bytes;
             }
         };
-        const std::string head_name = resolve_name("lm_head.weight", "output.weight");
+        const std::string head_name = sources.resolve("lm_head.weight", "output.weight");
         add_tensor_bytes(head_name, arch_.vocab_size, arch_.hidden);
         for (int l = 0; l < arch_.num_layers; ++l) {
-            add_tensor_bytes(resolve_layer_tensor(l, "self_attn.q_proj.weight", "attn_q.weight"),
+            add_tensor_bytes(sources.layer(l, "self_attn.q_proj.weight", "attn_q.weight"),
                              arch_.q_dim(), arch_.hidden);
-            add_tensor_bytes(resolve_layer_tensor(l, "self_attn.k_proj.weight", "attn_k.weight"),
+            add_tensor_bytes(sources.layer(l, "self_attn.k_proj.weight", "attn_k.weight"),
                              arch_.kv_dim(), arch_.hidden);
-            add_tensor_bytes(resolve_layer_tensor(l, "self_attn.v_proj.weight", "attn_v.weight"),
+            add_tensor_bytes(sources.layer(l, "self_attn.v_proj.weight", "attn_v.weight"),
                              arch_.kv_dim(), arch_.hidden);
             add_tensor_bytes(
-                resolve_layer_tensor(l, "self_attn.gate_proj.weight", "attn_gate.weight"),
+                sources.layer(l, "self_attn.gate_proj.weight", "attn_gate.weight"),
                 arch_.q_dim(), arch_.hidden);
             add_tensor_bytes(
-                resolve_layer_tensor(l, "self_attn.o_proj.weight", "attn_output.weight"),
+                sources.layer(l, "self_attn.o_proj.weight", "attn_output.weight"),
                 arch_.hidden, arch_.q_dim());
-            add_tensor_bytes(resolve_layer_tensor(l, "mlp.gate_proj.weight", "ffn_gate.weight"),
+            add_tensor_bytes(sources.layer(l, "mlp.gate_proj.weight", "ffn_gate.weight"),
                              arch_.inter_size, arch_.hidden);
-            add_tensor_bytes(resolve_layer_tensor(l, "mlp.up_proj.weight", "ffn_up.weight"),
+            add_tensor_bytes(sources.layer(l, "mlp.up_proj.weight", "ffn_up.weight"),
                              arch_.inter_size, arch_.hidden);
-            add_tensor_bytes(resolve_layer_tensor(l, "mlp.down_proj.weight", "ffn_down.weight"),
+            add_tensor_bytes(sources.layer(l, "mlp.down_proj.weight", "ffn_down.weight"),
                              arch_.hidden, arch_.inter_size);
         }
         return total;
@@ -1008,16 +865,12 @@ class Loader {
     const RuntimeConfig& cfg_;
     cuda::Heap& heap_;
     Stream stream_ = nullptr;
-    bool is_gguf_ = false;
     bool allow_s8tc_ = false;
-    bool has_vision_ = false;
     bool preswizzle_nvfp4_scales_ = false;
-    std::unordered_map<std::string, std::string> key_map_;
     cuda::Uploader uploader_;
     cuda::DeviceBuffer raw_stage_;
     cuda::DeviceBuffer lora_factor_stage_;
     cuda::DeviceBuffer lora_fold_scratch_;
-    LoraAliasCtx lora_ctx_{};
     std::unique_ptr<lora::Stack> lora_;
     std::unordered_set<std::string> lora_applied_;
     std::optional<weights::DenseFormat> seen_dense_fmt_;
@@ -1038,7 +891,7 @@ std::unique_ptr<Weights> Runtime::load_weights_impl() {
 
     w->heap = cuda::vmm_supported() ? cuda::Heap{} : cuda::Heap::make_fallback();
     Loader ld(bundle, w->arch, cfg_, w->heap, stream_.get());
-    w->has_vision = ld.has_vision() || w->arch.has_vision;
+    w->has_vision = ld.sources.has_vision || w->arch.has_vision;
 
     const std::size_t non_embed_est = ld.estimate_non_embed_vram_bytes();
     const std::size_t reserve_bytes =
@@ -1047,24 +900,9 @@ std::unique_ptr<Weights> Runtime::load_weights_impl() {
         w->heap.reserve(reserve_bytes);
     }
 
-    bool all_fuse_qkvg = true;
-    bool all_fuse_gate_up = true;
-    for (int l = 0; l < w->arch.num_layers; ++l) {
-        const std::array<std::string, 4> qkvg_names{
-            ld.resolve_layer_tensor(l, "self_attn.q_proj.weight", "attn_q.weight"),
-            ld.resolve_layer_tensor(l, "self_attn.k_proj.weight", "attn_k.weight"),
-            ld.resolve_layer_tensor(l, "self_attn.v_proj.weight", "attn_v.weight"),
-            ld.resolve_layer_tensor(l, "self_attn.gate_proj.weight", "attn_gate.weight"),
-        };
-        if (!ld.can_fuse_parts(qkvg_names, false)) all_fuse_qkvg = false;
-        const std::array<std::string, 2> gu_names{
-            ld.resolve_layer_tensor(l, "mlp.gate_proj.weight", "ffn_gate.weight"),
-            ld.resolve_layer_tensor(l, "mlp.up_proj.weight", "ffn_up.weight"),
-        };
-        if (!ld.can_fuse_parts(gu_names, true)) all_fuse_gate_up = false;
-    }
-
-    ld.init_lora(all_fuse_qkvg, all_fuse_gate_up);
+    const bool all_fuse_qkvg = ld.sources.fuse_qkvg;
+    const bool all_fuse_gate_up = ld.sources.fuse_gate_up;
+    ld.init_lora();
 
     const weights::DenseFormat base_float_fmt =
         (!cfg_.policy.wproj.empty() &&
@@ -1087,10 +925,9 @@ std::unique_ptr<Weights> Runtime::load_weights_impl() {
         const std::size_t total_swz_bytes =
             static_cast<std::size_t>(w->arch.num_layers) * (gu_swz + dn_swz);
         constexpr std::size_t k_swz_vram_headroom_bytes = std::size_t{3} << 30;
-        std::size_t free_b = 0;
-        std::size_t total_b = 0;
-        if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess &&
-            free_b >= non_embed_est + total_swz_bytes + k_swz_vram_headroom_bytes) {
+        if (const auto vram_info = cuda::try_device_vram_info();
+            vram_info &&
+            vram_info->free_bytes >= non_embed_est + total_swz_bytes + k_swz_vram_headroom_bytes) {
             ld.set_preswizzle_nvfp4_scales(true);
         }
     }
@@ -1113,25 +950,25 @@ std::unique_ptr<Weights> Runtime::load_weights_impl() {
         }
 
         blk.attn_norm = ld.load_norm_f32(
-            ld.resolve_layer_tensor(l, "input_layernorm.weight", "attn_norm.weight"),
+            ld.sources.layer(l, "input_layernorm.weight", "attn_norm.weight"),
             w->arch.hidden, shift_layer_norms);
         blk.post_attn_norm = ld.load_norm_f32(
-            ld.resolve_layer_tensor(l, "post_attention_layernorm.weight",
+            ld.sources.layer(l, "post_attention_layernorm.weight",
                                     "post_attention_norm.weight"),
             w->arch.hidden, shift_layer_norms);
         blk.ffn_norm = ld.load_norm_f32(
-            ld.resolve_layer_tensor(l, "pre_feedforward_layernorm.weight", "ffn_norm.weight"),
+            ld.sources.layer(l, "pre_feedforward_layernorm.weight", "ffn_norm.weight"),
             w->arch.hidden, shift_layer_norms);
         blk.post_ffn_norm = ld.load_norm_f32(
-            ld.resolve_layer_tensor(l, "post_feedforward_layernorm.weight", "post_ffw_norm.weight"),
+            ld.sources.layer(l, "post_feedforward_layernorm.weight", "post_ffw_norm.weight"),
             w->arch.hidden, shift_layer_norms);
 
         const std::string lp = "layers." + std::to_string(l) + ".";
         const std::array<std::string, 4> qkvg_names{
-            ld.resolve_layer_tensor(l, "self_attn.q_proj.weight", "attn_q.weight"),
-            ld.resolve_layer_tensor(l, "self_attn.k_proj.weight", "attn_k.weight"),
-            ld.resolve_layer_tensor(l, "self_attn.v_proj.weight", "attn_v.weight"),
-            ld.resolve_layer_tensor(l, "self_attn.gate_proj.weight", "attn_gate.weight"),
+            ld.sources.layer(l, "self_attn.q_proj.weight", "attn_q.weight"),
+            ld.sources.layer(l, "self_attn.k_proj.weight", "attn_k.weight"),
+            ld.sources.layer(l, "self_attn.v_proj.weight", "attn_v.weight"),
+            ld.sources.layer(l, "self_attn.gate_proj.weight", "attn_gate.weight"),
         };
         if (all_fuse_qkvg && ld.can_fuse_parts(qkvg_names, false)) {
             const std::array<int, 4> part_rows{w->arch.q_dim(), w->arch.kv_dim(), w->arch.kv_dim(),
@@ -1161,14 +998,14 @@ std::unique_ptr<Weights> Runtime::load_weights_impl() {
         }
 
         const std::array<std::string, 1> o_names{
-            ld.resolve_layer_tensor(l, "self_attn.o_proj.weight", "attn_output.weight")};
+            ld.sources.layer(l, "self_attn.o_proj.weight", "attn_output.weight")};
         const std::array<int, 1> o_rows{w->arch.hidden};
         blk.o_proj = ld.load_dense_stacked(o_names, o_rows, w->arch.q_dim(), lp + "o_proj",
                                            weights::Nvfp4ActMode::a16_only, true, float_target);
 
         const std::array<std::string, 2> gu_names{
-            ld.resolve_layer_tensor(l, "mlp.gate_proj.weight", "ffn_gate.weight"),
-            ld.resolve_layer_tensor(l, "mlp.up_proj.weight", "ffn_up.weight"),
+            ld.sources.layer(l, "mlp.gate_proj.weight", "ffn_gate.weight"),
+            ld.sources.layer(l, "mlp.up_proj.weight", "ffn_up.weight"),
         };
         if (all_fuse_gate_up && ld.can_fuse_parts(gu_names, true)) {
             const std::array<int, 2> gu_rows{w->arch.inter_size, w->arch.inter_size};
@@ -1193,7 +1030,7 @@ std::unique_ptr<Weights> Runtime::load_weights_impl() {
             blk.mlp.up = nn::Linear{w_u, nullptr, &cfg_.facts, &cfg_.profile.precision.paths};
         }
         const std::array<std::string, 1> down_names{
-            ld.resolve_layer_tensor(l, "mlp.down_proj.weight", "ffn_down.weight")};
+            ld.sources.layer(l, "mlp.down_proj.weight", "ffn_down.weight")};
         const std::array<int, 1> down_rows{w->arch.hidden};
         const weights::Dense w_down = ld.load_dense_stacked(
             down_names, down_rows, w->arch.inter_size, lp + "mlp_down",
@@ -1204,10 +1041,10 @@ std::unique_ptr<Weights> Runtime::load_weights_impl() {
     }
 
     w->output_norm = ld.load_norm_f32(
-        ld.resolve_name("model.language_model.norm.weight", "output_norm.weight"), w->arch.hidden,
+        ld.sources.resolve("model.language_model.norm.weight", "output_norm.weight"), w->arch.hidden,
         k_final_norm_is_centered);
 
-    const std::array<std::string, 1> head_names{ld.resolve_name("lm_head.weight", "output.weight")};
+    const std::array<std::string, 1> head_names{ld.sources.resolve("lm_head.weight", "output.weight")};
     const std::array<int, 1> head_rows{w->arch.vocab_size};
     w->lm_head = ld.load_dense_stacked(head_names, head_rows, w->arch.hidden, "lm_head",
                                        weights::Nvfp4ActMode::a16_only, true,

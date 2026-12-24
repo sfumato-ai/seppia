@@ -1,3 +1,4 @@
+#include "core/admission.h"
 #include "core/log.h"
 #include "core/os.h"
 #include "core/pack_v3.h"
@@ -20,7 +21,7 @@
 #include "plan_fixtures.h"
 #include "qwen4_chat_fixture.h"
 #include "seppia/gpu.h"
-#include "seppia/memory_plan.h"
+#include "gpu/layout.h"
 #include "serve/history.h"
 #include "serve/http.h"
 #include "serve/metrics.h"
@@ -2183,10 +2184,109 @@ void test_nvfp4_separate_gate_up_concurrent_tsan() {
     SEPPIA_TEST_EQ(errs.load(std::memory_order_acquire), 0);
 }
 
+void test_ledger_last_page_epoch() {
+    using namespace admission;
+    constexpr int k_workers = 8;
+    constexpr int k_rounds = 12;
+    constexpr std::size_t k_page = 4096;
+    constexpr Resource k_pin{ResourceKind::pin};
+    constexpr Resource k_ram{ResourceKind::ram};
+    constexpr Resource k_first{ResourceKind::device, 2};
+    constexpr Resource k_second{ResourceKind::device, 7};
+    Ledger ledger({{k_first, Account{.free_bytes = k_workers * k_page}, true, true},
+                   {k_second, Account{.free_bytes = k_workers * k_page}, true, true},
+                   {k_ram, Account{.free_bytes = k_workers * k_page}},
+                   {k_pin, Account{.free_bytes = k_page, .cap_bytes = k_page}}});
+    std::barrier gate(k_workers);
+    std::atomic<int> errors{0}, winners{0}, blocked{0}, stale{0}, returns{0};
+    std::atomic<bool> physical{false};
+    const auto observe = [&](const Limit& limit) {
+        const auto capacity = limit.resource == k_pin ? k_page : k_workers * k_page;
+        return Reading{.free_bytes = capacity - limit.account.owned_bytes};
+    };
+    const auto check = [&](std::size_t pending, std::size_t owned, uint64_t epoch) {
+        const auto state = ledger.snapshot();
+        if (!state.healthy || state.epoch != epoch) ++errors;
+        const auto& d0 = state.limits[0].account;
+        const auto& d1 = state.limits[1].account;
+        const auto& ram = state.limits[2].account;
+        const auto& pin = state.limits[3].account;
+        if (d0.owned_bytes + d1.owned_bytes != owned || ram.owned_bytes != owned ||
+            pin.owned_bytes != owned || d0.pending_owned_bytes + d1.pending_owned_bytes != pending ||
+            ram.pending_owned_bytes != pending || pin.pending_owned_bytes != pending ||
+            pin.pending_bytes != pending || ram.pending_bytes != pending) ++errors;
+    };
+
+    std::vector<std::thread> workers;
+    for (int id = 0; id < k_workers; ++id) {
+        workers.emplace_back([&, id] {
+            for (int round = 0; round < k_rounds; ++round) {
+                const bool cancel = (round % 3) == 0;
+                const uint64_t epoch = 1u + static_cast<unsigned>((round + 2) / 3);
+                const auto device = ((id + round) % 2 == 0) ? k_first : k_second;
+                std::optional<Ledger::Grant> grant;
+                gate.arrive_and_wait();
+                try {
+                    grant.emplace(ledger.reserve(std::array{Amount{device, k_page},
+                                                            Amount{k_pin, k_page}}));
+                    ++winners;
+                } catch (const Exhausted& e) {
+                    if (e.resource != k_pin || e.shortfall_bytes != k_page) ++errors;
+                    ++blocked;
+                }
+                gate.arrive_and_wait();
+                check(k_page, 0, epoch);
+                gate.arrive_and_wait();
+                if (id == 0) ledger.refresh(observe, cancel);
+                gate.arrive_and_wait();
+                if (grant) {
+                    try {
+                        grant->back([&] {
+                            if (cancel || physical.exchange(true)) ++errors;
+                            check(k_page, 0, epoch);
+                        });
+                    } catch (const std::logic_error&) {
+                        if (!cancel) ++errors;
+                        ++stale;
+                    }
+                }
+                gate.arrive_and_wait();
+                if (id == 0) ledger.refresh(observe);
+                gate.arrive_and_wait();
+                const auto fence = [&] {
+                    gate.arrive_and_wait();
+                    check(0, cancel ? 0 : k_page, epoch + unsigned(cancel));
+                    if (physical.load() == cancel) ++errors;
+                    gate.arrive_and_wait();
+                };
+                if (grant && !cancel) {
+                    grant->release([&] {
+                        fence();
+                        physical.store(false);
+                        ++returns;
+                    });
+                } else {
+                    fence();
+                }
+                gate.arrive_and_wait();
+                check(0, 0, epoch + unsigned(cancel));
+            }
+        });
+    }
+    join_all(workers);
+    SEPPIA_TEST_EQ(errors.load(), 0);
+    SEPPIA_TEST_EQ(winners.load(), k_rounds);
+    SEPPIA_TEST_EQ(blocked.load(), k_rounds * (k_workers - 1));
+    SEPPIA_TEST_EQ(stale.load(), k_rounds / 3);
+    SEPPIA_TEST_EQ(returns.load(), k_rounds - k_rounds / 3);
+    SEPPIA_TEST_CHECK(!physical.load());
+}
+
 }  // namespace
 
 int main() {
     return seppia::test::run("concurrency", [] {
+        test_ledger_last_page_epoch();
         test_kernel_attr_cache_stress();
         test_grammar_engine_concurrent_stress();
         test_thinking_guard_concurrent_stress();

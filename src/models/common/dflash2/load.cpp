@@ -1,6 +1,7 @@
 #include "models/common/dflash2/internal.h"
 
 #include "core/bump.h"
+#include "core/capacity.h"
 #include "core/check.h"
 #include "core/checkpoint.h"
 #include "core/convert.h"
@@ -797,7 +798,9 @@ const Candidate* choose_direct(const Layout& layout, std::size_t free_bytes,
         const auto& choice = candidate.choice;
         if (host && choice.host_codebooks != *host) continue;
         if (choice.load_peak_bytes <= free_bytes) return &candidate;
-        if (!smallest || choice.load_peak_bytes < smallest->choice.load_peak_bytes) {
+        if (!smallest ||
+            std::tie(choice.load_peak_bytes, choice.device_bytes) <
+                std::tie(smallest->choice.load_peak_bytes, smallest->choice.device_bytes)) {
             smallest = &candidate;
         }
     }
@@ -900,7 +903,7 @@ DFlash2::DFlash2(const draft::Settings& settings, const gpu::Facts& facts, bool 
     if (grant) {
         full_ring_cap_ = grant->full_ring_cap;
     } else {
-        free_above_floor = vram::usable_bytes_above_floor(-1, settings.vram_reserve_bytes);
+        free_above_floor = cuda::available_vram_above_floor(-1, settings.vram_reserve_bytes);
         if (cfg_.has_full_attention_layer()) {
             full_ring_cap_ = default_full_ring_cap(free_above_floor,
                                                    cfg_.full_attention_ring_bytes_per_token(),
@@ -1035,6 +1038,9 @@ DFlash2::DFlash2(const draft::Settings& settings, const gpu::Facts& facts, bool 
     uploader.release_gpu();
     stage.reset();
     auto pinned = cuda::try_pin(k_cascade_io_bytes);
+    if (!pinned) {
+        perf::state().note("unpinned_host", "dflash2: cascade IO staging fell back to pageable");
+    }
     cascade_io_pinned_ = pinned ? std::move(*pinned) : cuda::PinnedHost::unpinned(k_cascade_io_bytes);
     init_shortlist(plan, selected->compact, stream);
     cuda::sync_setup(stream);
@@ -1057,7 +1063,6 @@ DFlash2::DFlash2(const draft::Settings& settings, const gpu::Facts& facts, bool 
     }
     fingerprint_hash_ = fp;
 
-    if (use_cuda_graphs_) ensure_graph(stream);
     drain_guard.armed = false;
 
     std::string exl3_note;

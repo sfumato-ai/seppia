@@ -1,6 +1,7 @@
 #include "models/qwen35/internal.h"
 
 #include "core/check.h"
+#include "core/capacity.h"
 #include "core/cuda_check.h"
 #include "core/log.h"
 #include "core/math.h"
@@ -894,7 +895,7 @@ void Qwen35Runtime::run_moe_block(nn::Ctx& c, const MoeWeights& mw,
             ? (is_prefill && (spill_staged_prefill || c.is_measuring() ||
                               tokens > k_spill_max_decode_rows))
             : use_prefill_moe_path(is_prefill, tokens, decode_limit, cache.active(),
-                                   weights_->moe_cache.live_slots, cache.fetch_scratch_slots,
+                                   cache.min_occupied_slots, cache.fetch_scratch_slots,
                                    shape.experts, shape.top_k, allow_chunked_decode);
 
     if (!use_prefill_path) {
@@ -1790,9 +1791,7 @@ void Qwen35Runtime::allocate_scratch() {
     };
     std::size_t peak_prefill = measure_peak(cap);
     if (cap > k_min_vram_clamped_chunk) {
-        std::size_t free_bytes = 0;
-        std::size_t total_bytes = 0;
-        CUDA_CHECK(cudaMemGetInfo(&free_bytes, &total_bytes));
+        const std::size_t free_bytes = cuda::device_vram_info().free_bytes;
         const std::size_t avail_bytes = free_bytes + state_->prefill_scratch.capacity_bytes();
         constexpr std::size_t k_prefill_headroom_bytes = std::size_t{256} << 20;
         const std::size_t reserve_bytes =

@@ -92,7 +92,180 @@ SAMPLE_BASELINE = {
 
 
 class ReleaseGateGpuTests(unittest.TestCase):
+    def test_tight_server_repeats_continuation_but_measures_the_original_pair(self) -> None:
+        log = "engine: batch pool slots=2 ckpt=1 verify_rows=48 neural=2 suffix=2\n" + SAMPLE_STDERR
+        repeat = log.splitlines()[-1].replace("0.375s", "0.275s").replace("2032", "2048").replace(
+            "prefilled=16", "prefilled=0"
+        )
+        startup = {
+            "kv": {"format": "int8", "max_tokens": 65536, "reserved_pages": 4096,
+                   "mapped_pages": 512},
+            "batch": {"max": 2}, "prefill_chunk_tokens": 4096, "drafter": {"kind": "dflash2"},
+            "moe_cache": {"live_slots": 241, "max_slots": 244},
+            "spill": {"min_layer_live_slots": 241},
+        }
+        stats = [startup] + [
+            dict(startup, last_request={
+                "prompt_tokens": 2048, "reused_tokens": reused, "generated_tokens": 64,
+                "reuse": "extend" if reused else "none", "decode_s": seconds, "spec_rounds": rounds,
+            })
+            for reused, seconds, rounds in ((0, 0.380, 18), (2032, 0.375, 16), (2048, 0.275, 12))
+        ]
+
+        def replay(answers, plan):
+            with (
+                tempfile.TemporaryDirectory() as d,
+                mock.patch.object(gate, "managed_server") as server,
+                mock.patch.object(gate, "_http_json", side_effect=stats if plan else stats[2:3]) as http,
+                mock.patch.object(gate, "_chat_completion", side_effect=answers) as chat,
+            ):
+                path = Path(d) / "server.log"
+                path.write_text(log + (repeat + "\n" if plan else ""), encoding="utf-8")
+                server.return_value.__enter__.return_value = ("http://test", path)
+                result = gate._run_reuse(path, path, [], 0, "int8", "fixture", tight_plan=plan)
+                self.assertEqual(http.call_count, 4 if plan else 1)
+                self.assertEqual(chat.call_count, 3 if plan else 2)
+                if plan:
+                    self.assertEqual(chat.call_args_list[1], chat.call_args_list[2])
+                return result
+
+        feasible = {"is_feasible": True}
+        measured = replay(["cold", "warm", "warm"], feasible)
+        ordinary = replay(["cold", "warm"], None)
+        self.assertEqual(measured["spec_rounds"], 16)
+        self.assertEqual(measured["moe_resident_slots"], 241)
+        self.assertEqual(measured["repeat_reused_tokens"], 2048)
+        self.assertNotIn("repeat_reused_tokens", ordinary)
+        for key in ("prefill_tok_s", "decode_tok_s", "verify_rounds_s", "reused_pct"):
+            self.assertEqual(measured[key], ordinary[key])
+        for left, right in (("warm", "changed"), ("", "")):
+            with self.assertRaisesRegex(ValueError, "greedy continuation"):
+                replay(["cold", left, right], feasible)
+
+    def test_tight_working_set_checks_the_live_prefix_and_every_turn(self) -> None:
+        initial = {
+            "kv": {"format": "int8", "max_tokens": 65536, "reserved_pages": 4096,
+                   "mapped_pages": 512},
+            "batch": {"max": 2},
+            "prefill_chunk_tokens": 4096,
+            "drafter": {"kind": "hybrid"},
+            "moe_cache": {"live_slots": 126, "max_slots": 129},
+            "spill": {"min_layer_live_slots": 126},
+        }
+        pool = {"pool_slots": 2, "checkpoint_slots": 1, "verify_rows": 48,
+                "neural_slots": 2, "suffix_slots": 2, "moe_resident_slots": 64}
+        samples = [initial]
+        turns = []
+        for tokens, reused, generated, seconds in (
+            (3905, 0, 64, 0.345), (3912, 3888, 53, 0.196), (3912, 3904, 53, 0.190)
+        ):
+            mode = "checkpoint" if reused else "none"
+            sample = copy.deepcopy(initial)
+            sample["last_request"] = {
+                "prompt_tokens": tokens, "reused_tokens": reused, "generated_tokens": generated,
+                "reuse": mode, "decode_s": seconds, "spec_rounds": 14,
+            }
+            samples.append(sample)
+            turns.append({
+                "generated": generated, "decode_s": seconds, "kv_format": "int8",
+                "accept_rate": 3.0, "prefilled": tokens - reused, "reused": reused, "reuse_mode": mode,
+            })
+
+        measured = gate._tight_working_set(pool, samples, turns)
+        self.assertEqual(measured["moe_resident_slots"], 126)
+        self.assertEqual(measured["repeat_reused_tokens"], 3904)
+        for key in gate.POOL_FIELDS:
+            with self.subTest(field=key), self.assertRaisesRegex(ValueError, key):
+                gate._tight_working_set({**pool, key: pool[key] - 1}, samples, turns)
+        for i in range(len(samples)):
+            for path, wrong in (
+                ("kv.format", "fp8"), ("kv.max_tokens", 65535), ("kv.reserved_pages", 4095),
+                ("kv.mapped_pages", 128), ("kv.mapped_pages", 4097), ("batch.max", 1),
+                ("prefill_chunk_tokens", 3072), ("moe_cache.live_slots", 64),
+                ("spill.min_layer_live_slots", 120), ("moe_cache.max_slots", 125),
+            ):
+                mutated = copy.deepcopy(samples)
+                part, _, field = path.rpartition(".")
+                row = mutated[i][part] if part else mutated[i]
+                row[field] = wrong
+                with self.subTest(turn=i, field=path, wrong=wrong), self.assertRaises(ValueError):
+                    gate._tight_working_set(pool, mutated, turns)
+        for i in range(1, 4):
+            for field, wrong in (("spec_rounds", 0), ("decode_s", 0), ("generated_tokens", 0),
+                                 ("prompt_tokens", 0), ("reused_tokens", 2048)):
+                mutated = copy.deepcopy(samples)
+                mutated[i]["last_request"][field] = wrong
+                with self.subTest(turn=i, field=field), self.assertRaises(ValueError):
+                    gate._tight_working_set(pool, mutated, turns)
+        for incomplete in (samples[:3], samples + [samples[-1]]):
+            with self.assertRaises(ValueError):
+                gate._tight_working_set(pool, incomplete, turns)
+        with self.assertRaises(ValueError):
+            gate._tight_working_set(pool, samples, turns[:2])
+        with self.assertRaises(ValueError):
+            gate._tight_working_set(pool, samples, [turns[0], turns[2], turns[1]])
+
+    def test_server_timeout_and_failed_start_keep_evidence(self) -> None:
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            log = root / "failure.log"
+            with self.assertRaisesRegex(RuntimeError, "timed out"):
+                with gate.managed_server(Path(sys.executable), root, [], 0, 0, log_path=log):
+                    self.fail("unexpected readiness")
+            self.assertTrue(log.is_file())
+            with self.assertRaisesRegex(RuntimeError, "exited early"):
+                with gate.managed_server(Path(sys.executable), root, [], 0, 5, log_path=log):
+                    self.fail("unexpected readiness")
+            self.assertIn(b"serve", log.read_bytes())
+
+    if sys.platform.startswith("linux"):
+        def test_instrumented_child_stops_even_if_its_parent_exits(self) -> None:
+            import select
+
+            supervisor = """
+import subprocess, sys
+child = subprocess.Popen(sys.argv[2:])
+if sys.argv[1] == 'wait':
+    sys.exit(child.wait())
+"""
+            child = """
+import os, signal, sys
+os.setpgid(0, 0)
+signal.alarm(20)
+with open(sys.argv[1], 'w') as pipe:
+    print(os.getpid(), file=pipe)
+signal.pause()
+"""
+            for mode in ("wait", "exit"):
+                with self.subTest(mode=mode), tempfile.TemporaryDirectory() as raw:
+                    root = Path(raw)
+                    pipe = root / "ready"
+                    os.mkfifo(pipe)
+                    prefix = (sys.executable, "-c", supervisor, mode)
+                    with open(pipe, "r+b", buffering=0) as ready, contextlib.ExitStack() as stack:
+                        cmd = [sys.executable, "-c", child, str(pipe)]
+                        with gate.logged_process(cmd, root / "session.log", prefix=prefix) as proc:
+                            self.assertTrue(select.select([ready], [], [], 5)[0])
+                            pid = int(ready.readline())
+                            self.assertEqual(os.getsid(pid), proc.pid)
+                            self.assertEqual(os.getpgid(pid), pid)
+                            handle = os.pidfd_open(pid)
+                            stack.callback(os.close, handle)
+                            if mode == "exit":
+                                self.assertEqual(proc.wait(timeout=5), 0)
+                        self.assertTrue(select.select([handle], [], [], 5)[0], "orphaned child")
+
     def test_perf_and_telemetry_parsers(self) -> None:
+        line = ("[seppia:perf] decode_graph=OFF(disabled by config) spec_graph=N/A "
+                "moe_mma=OFF(bf16 dequant MMA) kv_format=fp8 reuse=none reused=0 prefilled=33 generated=21")
+        eager, = gate.parse_perf_lines(line)["records"]
+        self.assertEqual(eager["decode_graph"], "OFF(disabled by config)")
+        self.assertEqual((eager["kv_format"], eager["generated"]), ("fp8", 21))
+        damaged, = gate.parse_perf_lines(line.replace("config)", "config)extra"))["records"]
+        self.assertNotEqual(damaged["decode_graph"], eager["decode_graph"])
+        unclosed = line.replace("config) spec_graph=N/A", "config spec_graph=ON(replays=3)")
+        broken, = gate.parse_perf_lines(unclosed)["records"]
+        self.assertEqual(broken["spec_graph"], "ON(replays=3)")
         perf = gate.parse_perf_lines(SAMPLE_STDERR)
         self.assertEqual(len(perf["records"]), 2)
         self.assertEqual(perf["perf_warns"], [])

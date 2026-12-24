@@ -280,14 +280,24 @@ void test_swa_lifecycle_and_graph_replay() {
     (void)rt.run_step(1);
     SEPPIA_TEST_EQ(rt.step_graph_captures(), uint64_t{1});
 
-    const std::size_t pack_bytes = rt.pack_pages(pages0, ckpt0, nullptr, 0);
+    rt.prepare_page_transfer(rt.stream(), ckpt0);
+    cuda::PackPlan pack_plan;
+    SEPPIA_TEST_CHECK(rt.describe_page_segments(pages0, ckpt0, pack_plan));
+    const std::size_t pack_bytes = pack_plan.total_bytes;
     SEPPIA_TEST_CHECK(pack_bytes > 0);
     cuda::DeviceBuffer pack_buf(pack_bytes);
-    const std::size_t written = rt.pack_pages(pages0, ckpt0, pack_buf.data(), pack_bytes);
+    cuda::DmaBatch dma;
+    const std::size_t written = cuda::pack_segments_window(
+        dma, pack_plan.segments, pack_buf.data(), pack_bytes, 0, rt.stream());
     SEPPIA_TEST_EQ(written, pack_bytes);
 
     rt.reset_slot(0);
-    rt.unpack_pages(pages0, slot0, pack_buf.data(), pack_bytes);
+    rt.prepare_page_transfer(rt.stream(), slot0);
+    cuda::PackPlan unpack_plan;
+    SEPPIA_TEST_CHECK(rt.describe_page_segments(pages0, slot0, unpack_plan));
+    cuda::unpack_segments_window(dma, unpack_plan.segments, pack_buf.data(), pack_bytes, 0,
+                                 rt.stream());
+    rt.finalize_page_unpack(rt.stream(), slot0);
     std::vector<float> l_unpacked(static_cast<std::size_t>(rt.vocab_size()));
     rt.set_inputs(std::span<const int32_t>(&next_tok, 1), 24);
     rt.copy_logits_to_host(rt.run_step(1), l_unpacked);

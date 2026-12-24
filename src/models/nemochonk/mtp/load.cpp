@@ -1,5 +1,6 @@
 #include "models/nemochonk/mtp.h"
 #include "core/bump.h"
+#include "core/capacity.h"
 #include "core/perf.h"
 #include "seppia/vram.h"
 #include <cuda_bf16.h>
@@ -11,10 +12,8 @@
 #include "core/cuda_check.h"
 #include "core/math.h"
 #include "kernels/dense/dense.h"
-#include "kernels/moe/moe.h"
 #include "models/common/exl3_load.h"
 #include "models/common/nvfp4_reorder.h"
-#include "models/common/spill/host.h"
 #include "models/common/stage.h"
 #include "models/common/weight_layout.h"
 #include "models/nemochonk/load.h"
@@ -341,11 +340,10 @@ std::unique_ptr<MtpWeights> load_mtp_weights(const NemochonkRuntime& rt,
             upload_f32(w->heap, *bundle, *hnorm_ti, static_cast<std::size_t>(m.hidden), stream);
     }
 
-    w->eh_proj = load_dense_or_exl3(
-        "mtp.eh_proj.weight",
-        {bp + "nextn.eh_proj.weight", mp + "eh_proj.weight", "language_model.mtp.eh_proj.weight",
-         ml + "eh_proj.weight", lml + "eh_proj.weight", bp + "eh_proj.weight"},
-        m.hidden, 2 * m.hidden);
+    const auto projection = mtp_projection_stem(*bundle, blk_idx);
+    SEPPIA_CHECK(projection, "nemochonk::mtp: missing eh_proj projection");
+    w->eh_proj = load_dense_or_exl3("mtp.eh_proj.weight", {*projection + ".weight"},
+                                    m.hidden, 2 * m.hidden);
 
     const auto* anorm_ti = find_canon_or(
         "mtp.blk.0.attn_norm.weight",
@@ -566,12 +564,6 @@ std::unique_ptr<MtpWeights> load_mtp_weights(const NemochonkRuntime& rt,
             w->moe.experts.w13_format = *fmt_u;
             w->moe.experts.w2_format = *fmt_d;
             w->moe.experts.gate_up = weights::GateUpLayout::nongated;
-            if (*fmt_d == weights::ExpertFormat::mxfp4 && (arch.moe_latent_dim % 128) == 0 &&
-                (arch.moe_inter_size % 32) == 0) {
-                kernels::moe::repack_mxfp4_col_g32_inplace(
-                    dev_d, m.experts, arch.moe_latent_dim, arch.moe_inter_size, stream);
-                w->moe.experts.w2_layout = weights::ExpertLayout::mxfp4_col_g32;
-            }
         } else if (const auto it_e0 = canon_to_raw.find("mtp.blk.0.experts.0.w1.trellis");
                    it_e0 != canon_to_raw.end()) {
             const std::size_t e0_pos = it_e0->second.rfind("0.w1.trellis");
@@ -590,8 +582,6 @@ std::unique_ptr<MtpWeights> load_mtp_weights(const NemochonkRuntime& rt,
             w->moe.experts = model::exl3_load_expert_slab(*bundle, uploader, alloc_gpu, stream, er);
             w->moe.experts.gate_up = weights::GateUpLayout::nongated;
         } else {
-            const bool w2_col_g32 =
-                (arch.moe_latent_dim % 128) == 0 && (arch.moe_inter_size % 32) == 0;
             const std::size_t w1_exp_b = static_cast<std::size_t>(arch.moe_inter_size) *
                                          static_cast<std::size_t>(arch.moe_latent_dim) / 32u * 17u;
             const std::size_t w2_exp_b = static_cast<std::size_t>(arch.moe_latent_dim) *
@@ -621,13 +611,8 @@ std::unique_ptr<MtpWeights> load_mtp_weights(const NemochonkRuntime& rt,
                 raw_sc.resize(s2_ti->bytes);
                 bundle->read_bytes(w2_ti->name, raw_u8.data(), raw_u8.size());
                 bundle->read_bytes(s2_ti->name, raw_sc.data(), raw_sc.size());
-                if (w2_col_g32) {
-                    repack_mxfp4_even_odd_to_col_g32(raw_u8.data(), raw_sc.data(), bw2.data(),
-                                                     arch.moe_latent_dim, arch.moe_inter_size);
-                } else {
-                    repack_mxfp4_even_odd_to_split_half(raw_u8.data(), raw_sc.data(), bw2.data(),
-                                                        arch.moe_latent_dim, arch.moe_inter_size);
-                }
+                repack_mxfp4_even_odd_to_split_half(raw_u8.data(), raw_sc.data(), bw2.data(),
+                                                    arch.moe_latent_dim, arch.moe_inter_size);
                 CUDA_CHECK(cudaMemcpyAsync(dst_w2 + static_cast<std::size_t>(e) * w2_exp_b,
                                            bw2.data(), w2_exp_b, cudaMemcpyHostToDevice, stream));
                 if ((e & 15) == 15) cuda::sync_setup(stream);
@@ -638,7 +623,6 @@ std::unique_ptr<MtpWeights> load_mtp_weights(const NemochonkRuntime& rt,
             w->moe.experts.w13_format = weights::ExpertFormat::mxfp4;
             w->moe.experts.w2_format = weights::ExpertFormat::mxfp4;
             w->moe.experts.gate_up = weights::GateUpLayout::nongated;
-            if (w2_col_g32) w->moe.experts.w2_layout = weights::ExpertLayout::mxfp4_col_g32;
         }
     } else {
         const auto* w1_ti = find_canon_or(
@@ -914,7 +898,7 @@ const weights::Dense& MtpDrafter::ensure_draft_lm_head(Stream stream) {
     const std::size_t need_bytes = n_blocks * 18u;
     constexpr std::size_t k_headroom_bytes = std::size_t{256} << 20;
     const std::size_t usable =
-        vram::usable_bytes_above_floor(-1, rt_.runtime_cfg().vram_floor_bytes + k_headroom_bytes);
+        cuda::available_vram_above_floor(-1, rt_.runtime_cfg().vram_floor_bytes + k_headroom_bytes);
     if (usable < need_bytes) {
         perf::state().note("mtp_q4_head_oom", "nemochonk::mtp: Q4_0 draft head skipped (low VRAM)");
         return src_full;

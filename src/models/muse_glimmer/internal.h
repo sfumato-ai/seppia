@@ -83,8 +83,6 @@ enum class StepKind : uint8_t {
 enum StepFlags : uint16_t {
     k_step_paged_kv = 1u << 0,
     k_step_has_edit = 1u << 1,
-    k_step_has_modifiers = 1u << 2,
-    k_step_has_bitmask = 1u << 3,
     k_step_defer_swa = 1u << 4,
     k_step_tree_verify = 1u << 5,
     k_step_record_taps = 1u << 6,
@@ -403,9 +401,12 @@ class Runtime final : public ModelRuntime {
     std::span<const int> verify_widths() const noexcept override { return verify_widths_; }
     draft::SharedWeights shared_drafter_weights() const noexcept override;
     void bind_drafter(draft::Drafter* drafter) override;
-    std::size_t finalize_reserve_bytes() const noexcept override;
 
     BatchSpec batch_spec() const noexcept override;
+    std::vector<gpu::Backing> working_arenas() const override {
+        return arena_backings(state_->decode_scratch, state_->prefill_io_arena,
+                              state_->prefill_taps_arena, state_->fixed_io_arena);
+    }
     void init_batch_pool(const PoolConfig& cfg) override;
     void warm_batch_graphs(std::span<const int> slot_buckets,
                            std::span<const int> verify_row_buckets,
@@ -434,12 +435,6 @@ class Runtime final : public ModelRuntime {
     bool describe_page_segments(std::span<const int32_t> page_ids,
                                 std::optional<SlotRef> state_slot,
                                 cuda::PackPlan& plan) const override;
-    std::size_t pack_pages(std::span<const int32_t> page_ids, std::optional<SlotRef> state_slot,
-                           void* dst_dev, std::size_t dst_cap_bytes, std::size_t byte_offset = 0,
-                           Stream aux_stream = nullptr) override;
-    void unpack_pages(std::span<const int32_t> page_ids, std::optional<SlotRef> state_slot,
-                      const void* src_dev, std::size_t src_bytes, std::size_t byte_offset = 0,
-                      Stream aux_stream = nullptr) override;
 
     void set_inputs(std::span<const int32_t> tokens, int position) override;
     const float* run_step(int m) override;
@@ -490,7 +485,7 @@ class Runtime final : public ModelRuntime {
     void allocate_state_core(int max_ctx_tokens, int max_slots, int reserved_kv_pages,
                              int initial_kv_pages, int checkpoint_slots, int max_verify_rows = 0);
     void ensure_mapped_ctx(int needed_tokens);
-    int prefill_chunk_cap(bool for_init = false) const noexcept;
+    int effective_prefill_chunk_tokens() const noexcept override;
     std::size_t measure_prefill_scratch_bytes(int target) const;
     void ensure_prefill_scratch(int chunk_tokens);
     void measure_and_alloc_decode_scratch();

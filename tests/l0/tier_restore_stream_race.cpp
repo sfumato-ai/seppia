@@ -4,6 +4,7 @@
 #include "core/stream.h"
 #include "l0_common.h"
 #include "seppia/tier.h"
+#include "tier/internal.h"
 
 #include <cuda_runtime.h>
 
@@ -14,6 +15,7 @@
 #include <filesystem>
 #include <fstream>
 #include <memory>
+#include <stdexcept>
 #include <thread>
 #include <vector>
 
@@ -33,6 +35,94 @@ tier::Entry make_entry(int32_t tag) {
     tier::Entry e{};
     e.tokens = {tag, tag + 1, tag + 2, tag + 3};
     return e;
+}
+
+class RotatingSpill final : public tier::Store {
+  public:
+    enum class Mode { replace, incomplete, duplicate, complete };
+    static constexpr std::size_t k_bytes = std::size_t{64} << 10;
+    Mode mode = Mode::replace;
+    std::shared_ptr<const tier::Meta> source = std::make_shared<const tier::Meta>(
+        tier::Meta{7, make_entry(41), k_bytes, tier::Location::disk});
+    std::vector<std::byte> original = make_bytes(k_bytes, 1);
+    std::vector<std::byte> replacement = make_bytes(k_bytes, 2);
+
+    tier::Kind kind() const noexcept override { return tier::Kind::disk; }
+    std::optional<tier::PrefixMatch> find_prefix(std::span<const int32_t>, int, uint64_t,
+                                                 std::span<const tier::ImageDigest>) const override {
+        return tier::PrefixMatch{source->id, 4, tier::Location::disk};
+    }
+    std::shared_ptr<const tier::Meta> meta(uint64_t id) const override {
+        return id == source->id ? source : nullptr;
+    }
+    std::optional<uint64_t> park(tier::Entry, std::span<const ConstDeviceSpan>, Stream,
+                                 uint64_t) override { return {}; }
+    std::optional<uint64_t> park_bytes(tier::Entry, std::span<const std::byte>, uint64_t) override {
+        return {};
+    }
+    bool restore(uint64_t, std::span<const DeviceSpan>, Stream) override { return false; }
+    bool restore_bytes(uint64_t, std::span<std::byte>) override { return false; }
+    void remove(uint64_t) override {}
+    void clear(tier::TierMask) override {}
+    tier::Stats stats() const override { return {}; }
+
+    bool restore_chunked(uint64_t id, std::size_t bytes, const ChunkReader& read, Stream stream,
+                         CancelToken) override {
+        if (id != source->id || bytes != k_bytes) return false;
+        const auto& data = mode == Mode::replace ? original : replacement;
+        const auto half = k_bytes / 2;
+        if (!read(0, half, data.data(), false, stream)) return false;
+        if (mode == Mode::incomplete) return true;
+        const auto offset = mode == Mode::duplicate ? 0u : half;
+        if (!read(offset, half, data.data() + half, false, stream)) return false;
+        if (mode == Mode::replace) source = std::make_shared<const tier::Meta>(*source);
+        return true;
+    }
+};
+
+void test_promotion_requires_same_generation_and_all_bytes() {
+    test::l0::VramScope vram_guard;
+    constexpr auto bytes = RotatingSpill::k_bytes;
+    for (const bool promote : {true, false}) {
+        auto disk = std::make_unique<RotatingSpill>();
+        auto& spill = *disk;
+        auto host = tier::open_host(tier::pin_host(promote ? 2 * bytes : bytes / 2), std::move(disk));
+        const auto prior = spill.source;
+        const auto hit = host->find_prefix(prior->entry.tokens, 1).value();
+        auto stream = cuda::OwnedStream::create();
+        cuda::DeviceBuffer dev(bytes);
+        const auto restore = [&] {
+            return host->restore_chunked(
+                hit.id, bytes,
+                [&](std::size_t off, std::size_t len, const std::byte* ptr, bool pinned, Stream s) {
+                    SEPPIA_TEST_EQ(pinned, promote);
+                    CUDA_CHECK(cudaMemcpyAsync(static_cast<std::byte*>(dev.data()) + off, ptr, len,
+                                               cudaMemcpyHostToDevice, s));
+                    return true;
+                },
+                stream.get());
+        };
+        SEPPIA_TEST_CHECK(!restore());
+        SEPPIA_TEST_CHECK(spill.source != prior);
+        SEPPIA_TEST_EQ(spill.source->id, prior->id);
+        SEPPIA_TEST_EQ(host->stats().host->slots_used, 0);
+        SEPPIA_TEST_EQ(host->find_prefix(prior->entry.tokens, 1)->id, hit.id);
+        if (promote) {
+            for (const auto mode : {RotatingSpill::Mode::incomplete, RotatingSpill::Mode::duplicate}) {
+                spill.mode = mode;
+                SEPPIA_TEST_THROWS(restore(), std::invalid_argument);
+                SEPPIA_TEST_EQ(host->stats().host->slots_used, 0);
+            }
+        }
+        spill.mode = RotatingSpill::Mode::complete;
+        SEPPIA_TEST_CHECK(restore());
+        SEPPIA_TEST_EQ(host->stats().host->slots_used, promote ? 1 : 0);
+        std::vector<std::byte> got(bytes);
+        CUDA_CHECK(cudaMemcpyAsync(got.data(), dev.data(), bytes, cudaMemcpyDeviceToHost, stream.get()));
+        cuda::sync_download(stream.get());
+        SEPPIA_TEST_CHECK(got == spill.replacement);
+    }
+    vram_guard.check_clean("promotion_generation");
 }
 
 void test_cross_stream_handoff_and_chunked_rollback() {
@@ -356,6 +446,7 @@ void test_l3_to_l2_chunked_promote_cancel_and_eof_checksum_rollback() {
 int main() {
     if (seppia::test::l0::skip_without_gpu()) return seppia::test::k_skip_code;
     return seppia::test::run("tier_restore_stream_race", [] {
+        test_promotion_requires_same_generation_and_all_bytes();
         test_cross_stream_handoff_and_chunked_rollback();
         test_concurrent_host_ram_restore_vs_park_remove_clear();
         test_try_pin_and_try_map_headroom_ssot();

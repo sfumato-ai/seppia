@@ -43,8 +43,6 @@ consteval bool verify_runtime_contract() {
     static_assert(std::is_same_v<decltype(&RuntimeT::clear_caches), void (RuntimeT::*)()>);
     static_assert(std::is_same_v<decltype(&RuntimeT::default_model_id),
                                  std::string_view (RuntimeT::*)() const noexcept>);
-    static_assert(std::is_same_v<decltype(&RuntimeT::finalize_reserve_bytes),
-                                 std::size_t (RuntimeT::*)() const noexcept>);
     static_assert(std::is_same_v<decltype(&RuntimeT::batch_spec),
                                  models::BatchSpec (RuntimeT::*)() const noexcept>);
     static_assert(std::is_same_v<decltype(&RuntimeT::reset_slot), void (RuntimeT::*)(int32_t)>);
@@ -258,7 +256,11 @@ void test_deepseek_warm_batch_graphs(const GpuContext& gpu, bool with_engram) {
     rcfg.use_cuda_graphs = true;
 
     models::deepseek::DeepSeekRuntime rt(rcfg, edit::Plan{});
-    rt.finalize_ctx_and_graphs(256);
+    models::PoolConfig single_pool{};
+    single_pool.max_slots = 1;
+    single_pool.reserved_kv_pages = 16;
+    single_pool.initial_kv_pages = 16;
+    rt.init_batch_pool(single_pool);
     SEPPIA_TEST_EQ(rt.graph_cache_size(), std::size_t{0});
 
     const std::array<int, 2> slot_buckets{1, 2};
@@ -315,8 +317,12 @@ void test_deepseek_warm_batch_graphs(const GpuContext& gpu, bool with_engram) {
 
     rt.clear_caches();
     SEPPIA_TEST_EQ(rt.graph_cache_size(), std::size_t{0});
-    rt.warm_batch_graphs(slot_buckets, verify_buckets, std::size_t{1} << 60);
+    SEPPIA_TEST_THROWS(
+        rt.warm_batch_graphs(slot_buckets, verify_buckets, std::size_t{1} << 60),
+        admission::Exhausted);
     SEPPIA_TEST_EQ(rt.graph_cache_size(), std::size_t{0});
+    rt.warm_batch_graphs(slot_buckets, verify_buckets);
+    SEPPIA_TEST_EQ(rt.graph_cache_size(), warmed);
 }
 
 }  // namespace

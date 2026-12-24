@@ -49,8 +49,7 @@ void MtpDrafter::warm_slots(std::span<const int> slot_counts, int verify_row_cap
     const int draft_vocab = active_draft_vocab();
     auto s = static_cast<cudaStream_t>(stream);
     batch_staging_.warm_batch_graphs(
-        draft_graphs_, slot_counts, k_base_buckets, slot_pool_.slot_count(), steps,
-        vram_floor_bytes, "qwen4::mtp: stopped boot slot graph pre-warm at VRAM floor", stream,
+        draft_graphs_, slot_counts, k_base_buckets, slot_pool_, steps, vram_floor_bytes, stream,
         [&](int exec_slots) {
             return MtpGraphKey{MtpGraphMode::batch_propose, 0, steps, draft_vocab, nullptr,
                                exec_slots, false};

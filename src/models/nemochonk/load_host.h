@@ -2,10 +2,11 @@
 
 #include "core/checkpoint.h"
 #include "core/os.h"
+#include "lora/lora.h"
 #include "models/common/weight_layout.h"
 #include "seppia/expert_types.h"
 #include "models/nemochonk/arch.h"
-#include "seppia/memory_plan.h"
+#include "gpu/layout.h"
 
 #include <array>
 #include <cstddef>
@@ -17,6 +18,8 @@
 #include <vector>
 
 namespace seppia::models::nemochonk {
+
+lora::Stack open_adapters(const ArchConfig& arch, lora::AdapterFiles files);
 
 inline constexpr std::array<float, 28> k_moe_miss_weights = {
     1.412f, 1.412f, 1.412f, 1.353f, 1.324f, 1.265f, 1.059f, 1.059f, 1.059f, 1.059f,
@@ -42,27 +45,29 @@ struct MtpBodyPack {
 model::DensePlanes mtp_native_planes(const weights::Dense& src, std::size_t raw_bytes);
 std::optional<MtpBodyPack> mtp_body_pack(const weights::Dense& src, const gpu::Facts& facts);
 
-struct MtpExpertSource {
-    bool is_tierable_mxfp4 = false;
-    bool is_embedded = false;
-    bool is_gguf = false;
-    std::filesystem::path path;
+struct MtpMxfp4Layout {
     std::size_t expert_file_bytes = 0;
+    std::array<std::size_t, 2> packed_planes{};
 };
 
-bool bundle_has_mtp_keys(const checkpoint::Bundle& bundle, int trunk_blocks) noexcept;
+class MtpSource {
+  public:
+    MtpSource(const checkpoint::Bundle& target,
+              const std::optional<std::filesystem::path>& drafter_path);
+    bool embedded() const noexcept { return !sidecar_; }
+    const checkpoint::Bundle& bundle() const noexcept { return sidecar_ ? *sidecar_ : target_; }
+    MtpMxfp4Layout tierable_mxfp4(int trunk_blocks) const;
+    std::size_t tierable_mxfp4_bytes(int trunk_blocks) const {
+        return tierable_mxfp4(trunk_blocks).expert_file_bytes;
+    }
+
+  private:
+    const checkpoint::Bundle& target_;
+    std::optional<checkpoint::Bundle> sidecar_;
+};
 
 bool same_checkpoint_path(const std::filesystem::path& a,
                           const std::filesystem::path& b) noexcept;
-
-MtpExpertSource inspect_mtp_mxfp4_bundle(const checkpoint::Bundle& bundle, int trunk_blocks,
-                                         const std::filesystem::path& source_path,
-                                         bool is_embedded) noexcept;
-
-MtpExpertSource resolve_mtp_mxfp4_source(
-    const checkpoint::Bundle* trunk_bundle, int trunk_blocks,
-    const std::optional<std::filesystem::path>& drafter_path,
-    std::span<const std::filesystem::path> extra_weights) noexcept;
 
 struct alignas(4096) RepackedMxfp4Header {
     char magic[8]{'S', 'P', 'M', 'X', 'F', 'P', '4', '\0'};

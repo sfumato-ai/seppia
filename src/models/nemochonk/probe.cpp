@@ -1,6 +1,7 @@
 #include "models/nemochonk/probe.h"
 #include "models/nemochonk/vision_layout.h"
 
+#include "core/checked.h"
 #include "core/checkpoint.h"
 #include "core/os.h"
 #include "core/parse.h"
@@ -288,23 +289,29 @@ gpu::ModelFootprint probe_nemochonk_footprint(const FootprintProbeInput& in) {
         probe_in.profile.drafter = draft::Kind::none;
     }
     checkpoint::Bundle bundle;
-    gpu::ModelFootprint fp = probe_standard_footprint(probe_in, schema, &bundle, select);
+    const auto adapters = [&](const checkpoint::Bundle&) {
+        return open_adapters(arch, probe_in.loras);
+    };
+    gpu::ModelFootprint fp =
+        probe_standard_footprint(probe_in, schema, &bundle, select, {}, adapters);
     if (fp.embed_bytes) fp.embed_host_payload_bytes = host_embed;
     const bool has_bundle = !in.model_path.empty() && bundle.size() > 0;
     const bool bundle_is_safetensors = has_bundle && bundle.gguf() == nullptr;
     fp.supports_nvme_experts = false;
 
     bool has_mtp = false;
-    std::optional<checkpoint::Bundle> sidecar;
+    std::optional<MtpSource> mtp;
     if (wants_mtp_weights) {
-        if (in.drafter_path && !in.drafter_path->empty()) sidecar.emplace(*in.drafter_path);
-        if (sidecar || has_bundle) {
-            const auto& source = sidecar ? *sidecar : bundle;
+        mtp.emplace(bundle, in.drafter_path);
+        if (!mtp->embedded() || has_bundle) {
+            const auto& source = mtp->bundle();
             const auto bytes = mtp_weight_bytes(source, arch.schedule.num_blocks(), in);
             fp.drafter.storage = gpu::WorkingSet{bytes};
-            has_mtp = bytes > 0;
+            has_mtp = mtp_projection_stem(source, arch.schedule.num_blocks()).has_value();
+            if (has_mtp) fp.drafter.native = draft::Kind::mtp;
+        } else if (in.model_path.empty()) {
+            has_mtp = arch.mtp.enabled;
         }
-        has_mtp |= arch.mtp.enabled;
     }
 
     const kv::Format default_kv = has_fp8 ? kv::Format::fp8 : kv::Format::int8;
@@ -354,23 +361,22 @@ gpu::ModelFootprint probe_nemochonk_footprint(const FootprintProbeInput& in) {
     fp.bytes_per_slot_state = gdp_bytes + seal_slot_bytes;
     fp.has_slot_checkpoints = true;
     fp.bytes_per_checkpoint = fp.bytes_per_slot_state;
-    fp.graph_overhead_bytes = std::max(fp.graph_overhead_bytes, k_graph_reserve_bytes);
-    if (has_mtp && cfg.hidden > 0) {
-        const std::size_t prefill_chunk =
-            static_cast<std::size_t>(std::clamp(in.profile.prefill_chunk_tokens, 64, 512));
-        const std::size_t prefill_taps_bytes =
-            prefill_chunk * std::size_t{6} * static_cast<std::size_t>(cfg.hidden) * sizeof(uint16_t);
-        fp.prefill = gpu::WorkingSet{vram::sat_add(fp.prefill.minimum_bytes, prefill_taps_bytes)};
-    }
+    const std::size_t prefill_taps_bytes =
+        (has_mtp && cfg.hidden > 0)
+            ? static_cast<std::size_t>(std::clamp(in.profile.prefill_chunk_tokens, 64, 512)) *
+                  std::size_t{6} * static_cast<std::size_t>(cfg.hidden) * sizeof(uint16_t)
+            : std::size_t{0};
+    const std::size_t min_prefill_bytes =
+        vram::sat_add(std::size_t{512} << 20, prefill_taps_bytes);
+    const std::size_t full_prefill_bytes =
+        vram::sat_add(fp.prefill.preferred_bytes, prefill_taps_bytes);
+    fp.prefill = {min_prefill_bytes, std::max(min_prefill_bytes, full_prefill_bytes)};
 
     if (!in.model_path.empty() && cfg.experts > 0) {
-        const std::size_t w1_slab =
-            static_cast<std::size_t>(arch.moe_inter_size) *
-            static_cast<std::size_t>(arch.moe_latent_dim) / 32u * 17u;
-        const std::size_t w2_slab =
-            static_cast<std::size_t>(arch.moe_latent_dim) *
-            static_cast<std::size_t>(arch.moe_inter_size) / 32u * 17u;
-        std::size_t est_slab = math::align_up(w1_slab + w2_slab, std::size_t{256});
+        const auto elements = checked::mul(arch.moe_inter_size, arch.moe_latent_dim);
+        const auto stride = checked::mul(checked::ceil_div(elements, 32), 17);
+        std::array<std::size_t, 6> planes{stride, 0, 0, stride};
+        auto slab = checked::add(stride, stride);
         bool is_exl3 = false;
         bool has_mxfp4_scales = false;
         if (bundle_is_safetensors) {
@@ -384,7 +390,8 @@ gpu::ModelFootprint probe_nemochonk_footprint(const FootprintProbeInput& in) {
                             arch.moe_inter_size, arch.moe_latent_dim, bits);
                         const std::size_t e2 = model::exl3_trellis_bytes(
                             arch.moe_latent_dim, arch.moe_inter_size, bits);
-                        est_slab = math::align_up(e1 + e2, std::size_t{256});
+                        planes = {e1, 0, 0, e2};
+                        slab = checked::add(e1, e2);
                     }
                 }
                 if (nm.find(".experts.0.w1.weight_scale") != std::string_view::npos) {
@@ -402,15 +409,25 @@ gpu::ModelFootprint probe_nemochonk_footprint(const FootprintProbeInput& in) {
                     .layer = b,
                     .experts = cfg.experts,
                     .top_k = cfg.top_k,
-                    .expert_slab_bytes = est_slab,
+                    .expert_slab_bytes = slab,
                     .size_class_id = 0,
+                    .plane_strides = planes,
+                    .resident_only = is_exl3,
                 });
             }
         }
         if (bundle_is_safetensors && !fp.moe_layers.empty()) {
+            for (auto& layer : fp.moe_layers) {
+                if (!is_exl3 && !has_mxfp4_scales) continue;
+                layer.expert_slab_bytes = slab;
+                layer.plane_strides = planes;
+                layer.resident_only = is_exl3;
+            }
             fp.supports_cpu_miss_compute = !is_exl3 && has_mxfp4_scales;
         }
         fp.supports_mmap_experts = fp.supports_cpu_miss_compute;
+        fp.measure_hybrid_stage_bytes =
+            fp.supports_cpu_miss_compute ? measure_spill_hybrid_stage_bytes : nullptr;
 
         if (fp.moe_layers.size() == k_moe_miss_weights.size()) {
             for (std::size_t mi = 0; mi < fp.moe_layers.size(); ++mi) {
@@ -418,23 +435,29 @@ gpu::ModelFootprint probe_nemochonk_footprint(const FootprintProbeInput& in) {
             }
         }
 
-        const MtpExpertSource mtp_src =
+        const MtpMxfp4Layout mtp_mxfp4 =
             (has_mtp && arch.mtp.is_moe && !fp.moe_layers.empty() && fp.supports_cpu_miss_compute)
-                ? inspect_mtp_mxfp4_bundle(sidecar ? *sidecar : bundle, arch.schedule.num_blocks(),
-                                            in.drafter_path.value_or(std::filesystem::path{}),
-                                            !sidecar)
-                : MtpExpertSource{};
-        if (mtp_src.is_tierable_mxfp4 && mtp_src.expert_file_bytes > 0) {
-            const std::size_t mtp_exp_bytes = mtp_src.expert_file_bytes;
+                ? mtp->tierable_mxfp4(arch.schedule.num_blocks())
+                : MtpMxfp4Layout{};
+        if (mtp_mxfp4.expert_file_bytes > 0) {
+            const std::size_t mtp_exp_bytes = mtp_mxfp4.expert_file_bytes;
+            const auto mtp_stride = [&](std::size_t bytes) {
+                if (!bytes) return stride;
+                if (bytes % cfg.experts) throw std::invalid_argument("incomplete MTP expert plane");
+                return bytes / cfg.experts;
+            };
+            const auto w1 = mtp_stride(mtp_mxfp4.packed_planes[0]);
+            const auto w2 = mtp_stride(mtp_mxfp4.packed_planes[1]);
             fp.drafter.storage = gpu::WorkingSet{
                 vram::sat_sub(fp.drafter.storage.minimum_bytes, mtp_exp_bytes)};
             fp.moe_layers.push_back(gpu::LayerExpertFootprint{
                 .layer = arch.schedule.num_blocks(),
                 .experts = cfg.experts,
                 .top_k = cfg.top_k,
-                .expert_slab_bytes = est_slab,
+                .expert_slab_bytes = checked::add(w1, w2),
                 .size_class_id = 0,
                 .slot_weight = k_mtp_moe_slot_weight,
+                .plane_strides = {w1, 0, 0, w2},
             });
         }
     }
@@ -807,23 +830,40 @@ ArchConfig load_arch_config(const std::filesystem::path& model_path) {
                              resolved.string());
 }
 
+std::optional<std::string> mtp_projection_stem(const checkpoint::Bundle& bundle, int trunk_blocks) {
+    if (bundle.contains("mtp_linear.weight")) return "mtp_linear";
+    const auto block_projection = [&](std::string_view suffix) -> std::optional<std::string> {
+        if (trunk_blocks >= 0) {
+            auto stem = gguf_block_key(trunk_blocks, suffix);
+            if (bundle.contains(stem + ".weight")) return stem;
+        } else {
+            for (const auto& tensor : bundle.tensors()) {
+                if (!tensor.name.ends_with(".eh_proj.weight")) continue;
+                const int index = parse_layer_index_with_prefix(tensor.name, "blk.");
+                if (index < 0) continue;
+                auto stem = gguf_block_key(index, suffix);
+                if (tensor.name == stem + ".weight") return stem;
+            }
+        }
+        return std::nullopt;
+    };
+    if (auto stem = block_projection("nextn.eh_proj")) return stem;
+    for (const auto* stem : {"mtp.eh_proj", "language_model.mtp.eh_proj", "mtp.layers.0.eh_proj",
+                             "language_model.mtp.layers.0.eh_proj"}) {
+        if (bundle.contains(std::string(stem) + ".weight")) return stem;
+    }
+    if (auto stem = block_projection("eh_proj")) return stem;
+    if (model::has_exl3_module(bundle, "mtp_linear")) return "mtp_linear";
+    return std::nullopt;
+}
+
 bool is_nemochonk_mtp_checkpoint(const std::filesystem::path& path) {
     if (path.empty() || !std::filesystem::exists(path)) return false;
     try {
-        checkpoint::Bundle bundle(path);
-        for (std::string_view nm : bundle.names()) {
-            if (nm.starts_with("mtp.") || nm.starts_with("mtp_") ||
-                nm.starts_with("language_model.mtp.") || nm.starts_with("model.mtp.") ||
-                nm.find(".nextn.") != std::string_view::npos ||
-                nm.find("eh_proj") != std::string_view::npos ||
-                nm.find("enorm") != std::string_view::npos) {
-                return true;
-            }
-        }
+        return mtp_projection_stem(checkpoint::Bundle(path), -1).has_value();
     } catch (...) {
         return false;
     }
-    return false;
 }
 
 namespace {
@@ -866,10 +906,13 @@ const Family& family() noexcept {
                 .has_runtime = true,
                 .default_drafter = draft::Kind::mtp,
                 .default_drafter_requires_mtp = true,
+                .supports_native_hybrid = true,
                 .supports_peer_vram_experts = false,
                 .supports_ablation = false,
                 .supports_vision_resident = true,
                 .max_verify_nodes = 8,
+                .batch = {.max_slots = 32, .recommended_max_slots = 32,
+                          .checkpoint_slots = 16, .max_spec_verify_rows = 64},
             },
         .drafter_for_path = &drafter_for_path,
         .probe_vision = &probe_vision,

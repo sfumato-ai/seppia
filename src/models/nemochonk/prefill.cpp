@@ -4,6 +4,8 @@
 
 #include "core/bump.h"
 #include "core/check.h"
+#include "core/checked.h"
+#include "core/capacity.h"
 #include "core/cuda_check.h"
 #include "core/l2_window.h"
 #include "core/math.h"
@@ -37,19 +39,34 @@ struct PrefillIoLayout {
     std::size_t total_bytes = 0;
 };
 
-PrefillIoLayout layout_prefill_io(int target, int hidden) noexcept {
+PrefillIoLayout layout_prefill_io(int target, int hidden) {
     const int rows = std::max(target, 64);
-    const std::size_t row_bytes = static_cast<std::size_t>(hidden) * sizeof(uint16_t);
+    const std::size_t row_bytes = checked::mul(checked::narrow<std::size_t>(hidden), sizeof(uint16_t));
     Bump pb;
     PrefillIoLayout l{};
-    l.tok_off = model::bump_offset(pb, static_cast<std::size_t>(rows) * sizeof(int32_t));
-    l.emb_off = model::bump_offset(pb, static_cast<std::size_t>(rows) * row_bytes);
-    l.y_off = model::bump_offset(pb, static_cast<std::size_t>(rows) * row_bytes);
+    l.tok_off = model::bump_offset(pb, checked::mul(static_cast<std::size_t>(rows), sizeof(int32_t)));
+    l.emb_off = model::bump_offset(pb, checked::mul(static_cast<std::size_t>(rows), row_bytes));
+    l.y_off = model::bump_offset(pb, checked::mul(static_cast<std::size_t>(rows), row_bytes));
     l.brk_off = model::bump_offset(pb, row_bytes);
     l.end_off = model::bump_offset(pb, row_bytes);
     l.st_off = model::bump_offset(pb, 2u * sizeof(int32_t));
     l.total_bytes = pb.offset;
     return l;
+}
+
+void release_prefill_scratch(State& st) noexcept {
+    st.prefill_scratch = cuda::Arena{};
+    st.prefill_io_arena = cuda::Arena{};
+    st.prefill_taps_arena = cuda::Arena{};
+    st.prefill_tok_dev = nullptr;
+    st.prefill_emb_dev = nullptr;
+    st.prefill_y_dev = nullptr;
+    st.vision_break_emb_dev = nullptr;
+    st.vision_end_emb_dev = nullptr;
+    st.vision_special_tok_dev = nullptr;
+    st.prefill_scratch_hwm = 0;
+    st.dev_prefill_taps = nullptr;
+    st.dev_prefill_taps_cap_rows = 0;
 }
 
 }  // namespace
@@ -92,14 +109,10 @@ void NemochonkRuntime::ensure_prefill_scratch(int chunk_tokens) {
     }
     const int target = std::max(chunk_tokens, 64);
     const std::size_t need = measure_prefill_scratch_bytes(target);
-    if (state_->prefill_scratch.capacity_bytes() < need) {
-        state_->prefill_scratch = cuda::Arena{};
-        state_->prefill_scratch = cuda::Arena(need);
-    }
     const PrefillIoLayout io = layout_prefill_io(target, model_.hidden);
+    if (state_->prefill_scratch.capacity_bytes() < need) state_->prefill_scratch.resize(need);
     if (state_->prefill_io_arena.capacity_bytes() < io.total_bytes) {
-        state_->prefill_io_arena = cuda::Arena{};
-        state_->prefill_io_arena = cuda::Arena(io.total_bytes);
+        state_->prefill_io_arena.resize(io.total_bytes);
     }
     auto* base = static_cast<std::byte*>(state_->prefill_io_arena.data());
     state_->prefill_tok_dev = reinterpret_cast<int32_t*>(base + io.tok_off);
@@ -136,20 +149,7 @@ PrefillResult NemochonkRuntime::prefill(const PrefillRequest& req, draft::Drafte
         vis_ctx.reservoir = &state_->kv_reservoir;
         vis_ctx.spill_moe = weights_->spill_moe.get();
         vis_ctx.pending_spill_settle_rows = &state_->pending_spill_settle_rows;
-        vis_ctx.release_prefill_scratch = [&]() {
-            state_->prefill_scratch = cuda::Arena{};
-            state_->prefill_io_arena = cuda::Arena{};
-            state_->prefill_taps_arena = cuda::Arena{};
-            state_->prefill_tok_dev = nullptr;
-            state_->prefill_emb_dev = nullptr;
-            state_->prefill_y_dev = nullptr;
-            state_->vision_break_emb_dev = nullptr;
-            state_->vision_end_emb_dev = nullptr;
-            state_->vision_special_tok_dev = nullptr;
-            state_->prefill_scratch_hwm = 0;
-            state_->dev_prefill_taps = nullptr;
-            state_->dev_prefill_taps_cap_rows = 0;
-        };
+        vis_ctx.release_prefill_scratch = [&]() { release_prefill_scratch(*state_); };
         VisionVramGuard vis_guard = VisionVramGuard::acquire(vis_ctx, vis_need);
         enc_imgs.reserve(req.images.size());
         for (const PromptImage& img : req.images) {
@@ -166,10 +166,20 @@ PrefillResult NemochonkRuntime::prefill(const PrefillRequest& req, draft::Drafte
     SpillMoe::PrefillGuard spill_guard;
     struct ClearSpillPrefill {
         State* st = nullptr;
+        Stream stream = nullptr;
+        bool release_scratch = false;
         ~ClearSpillPrefill() noexcept {
-            if (st != nullptr) st->active_spill_prefill = nullptr;
+            if (st == nullptr) return;
+            st->active_spill_prefill = nullptr;
+            if (release_scratch &&
+                (st->prefill_scratch.capacity_bytes() > 0 ||
+                 st->prefill_io_arena.capacity_bytes() > 0 ||
+                 st->prefill_taps_arena.capacity_bytes() > 0)) {
+                cuda::drain_teardown(stream);
+                release_prefill_scratch(*st);
+            }
         }
-    } clear_spill_prefill{state_.get()};
+    } clear_spill_prefill{state_.get(), s, weights_->spill_moe != nullptr};
     if (weights_->spill_moe != nullptr) {
         if (state_->pending_spill_settle_rows > 0) {
             weights_->spill_moe->settle_accepted(state_->pending_spill_settle_rows);
@@ -222,23 +232,9 @@ PrefillResult NemochonkRuntime::prefill(const PrefillRequest& req, draft::Drafte
         (weights_->spill_moe != nullptr && spill_guard.is_staged())
             ? std::min(staged_chunk_cap, std::max(64, cfg_.profile.prefill_chunk_tokens))
             : std::max(64, cfg_.profile.prefill_chunk_tokens);
-    int vram_fitted_cap = base_chunk_cap;
-    if (!unstaged_spill) {
-        std::size_t free_now = 0;
-        std::size_t total_now = 0;
-        if (cudaMemGetInfo(&free_now, &total_now) == cudaSuccess) {
-            const std::size_t avail = free_now + state_->prefill_scratch.capacity_bytes();
-            constexpr std::size_t k_headroom = std::size_t{64} << 20;
-            const std::size_t budget = avail > k_headroom ? (avail - k_headroom) : 0;
-            while (vram_fitted_cap > 128 &&
-                   measure_prefill_scratch_bytes(std::min(n_tok, vram_fitted_cap)) > budget) {
-                vram_fitted_cap = std::max(128, vram_fitted_cap / 2);
-            }
-        }
-    }
     const int cur_ceiling = state_->prefill_chunk_ceiling.load(std::memory_order_acquire);
     const PrefillChunkDecision chunk_dec = resolve_prefill_chunk_decision(
-        cfg_.profile.prefill_chunk_tokens, vram_fitted_cap, cur_ceiling, unstaged_spill,
+        cfg_.profile.prefill_chunk_tokens, base_chunk_cap, cur_ceiling, unstaged_spill,
         k_spill_max_decode_rows);
     if (chunk_dec.updated_ceiling != cur_ceiling) {
         state_->prefill_chunk_ceiling.store(chunk_dec.updated_ceiling, std::memory_order_release);
@@ -371,20 +367,15 @@ PrefillResult NemochonkRuntime::prefill(const PrefillRequest& req, draft::Drafte
                 : 0u;
 
         std::size_t avail_span_bytes = 0;
-        {
-            std::size_t free_now = 0;
-            std::size_t total_now = 0;
-            if (cudaMemGetInfo(&free_now, &total_now) == cudaSuccess) {
-                constexpr std::size_t k_span_headroom = std::size_t{128} << 20;
-                const std::size_t free_above =
-                    free_now > k_span_headroom ? (free_now - k_span_headroom) : 0u;
-                if (weights_->spill_moe != nullptr && spill_guard.is_staged()) {
-                    avail_span_bytes = std::min(spill_guard.span_plan().state_bytes, free_above);
-                } else {
-                    avail_span_bytes = free_above / 2u;
-                }
+        if (const auto vram_info = cuda::try_device_vram_info()) {
+            constexpr std::size_t k_span_headroom = std::size_t{128} << 20;
+            const std::size_t free_above = vram_info->free_bytes > k_span_headroom
+                                               ? (vram_info->free_bytes - k_span_headroom)
+                                               : 0u;
+            if (weights_->spill_moe != nullptr && spill_guard.is_staged()) {
+                avail_span_bytes = std::min(spill_guard.span_plan().state_bytes, free_above);
             } else {
-                (void)cudaGetLastError();
+                avail_span_bytes = free_above / 2u;
             }
         }
         const PrefillSpanPlan span_plan = plan_prefill_span(

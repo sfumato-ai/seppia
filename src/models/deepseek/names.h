@@ -1,6 +1,8 @@
 #pragma once
 
 #include "core/checkpoint.h"
+#include "lora/lora.h"
+#include "seppia/model_config.h"
 #include "seppia/weights.h"
 
 #include <cstddef>
@@ -120,5 +122,12 @@ std::optional<std::string> resolve_first_present(const checkpoint::Bundle& bundl
 
 void repack_mxfp4_hf_to_ggml(std::span<const uint8_t> hf_codes, std::span<const uint8_t> hf_scales,
                              std::span<uint8_t> ggml_blocks, int rows, int cols);
+
+struct Schedule;
+std::string expert_lora_key(int layer, std::string_view proj);
+std::vector<LayerTensorMap> resolve_layers(const checkpoint::Bundle& bundle,
+                                           const ModelConfig& cfg, const Schedule& sched);
+lora::Stack open_adapters(const GlobalTensorMap& gm, std::span<const LayerTensorMap> layer_maps,
+                          const ModelConfig& cfg, const Schedule& sched, lora::AdapterFiles files);
 
 }  // namespace seppia::models::deepseek

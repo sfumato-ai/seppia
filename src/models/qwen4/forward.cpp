@@ -1,6 +1,7 @@
 #include "models/common/head_policy.h"
 #include "models/qwen4/internal.h"
 
+#include "core/capacity.h"
 #include "core/cuda_check.h"
 #include "core/check.h"
 #include "core/math.h"
@@ -2223,8 +2224,10 @@ nn::Tensor<__nv_bfloat16> Qwen4Runtime::run_qsa_layer(
                    ? mx_no_splitk(lw.qsa.qkv, tokens, cfg_.facts, cfg_.profile.precision.paths)
                    : dense_no_splitk_non_fp8(lw.qsa.qkv, tokens,
                                              cfg_.facts.sms > 0 ? cfg_.facts.sms : 128));
+    const bool solo_seal_wide = deferred && deferred->solo_stash;
     const bool fork_idx =
-        !is_prefill && (batch_slots != nullptr || tokens <= kernels::attn::k_gqa_max_m) &&
+        !is_prefill && !solo_seal_wide &&
+        (batch_slots != nullptr || tokens <= kernels::attn::k_gqa_max_m) &&
         !c.is_measuring() && state_->aux_stream && merged_qkv && qkv_no_splitk &&
         (kernels::dense::is_native_format(lw.qsa.qkv.format) || q8_x) &&
         dense_has_fast_decode(lw.qsa.qkv, tokens, cfg_.facts, cfg_.profile.precision.paths) &&
@@ -2322,12 +2325,6 @@ nn::Tensor<__nv_bfloat16> Qwen4Runtime::run_qsa_layer(
     bool attn_q8_ready = false;
     const bool want_o_q8 =
         !is_prefill && hc_write == nullptr && kernels::dense::can_prepare_q8_1(lw.qsa.o, tokens);
-    const bool solo_seal_wide =
-        !is_prefill && batch_slots == nullptr && tokens > kernels::attn::k_gqa_max_m &&
-        deferred != nullptr && kv::is_sealed(state_->kv_fmt) &&
-        (c.is_measuring() ||
-         (block_table != nullptr && state_->dev_flush_gdn_slots != nullptr &&
-          state_->seal_kv_stash[static_cast<std::size_t>(full_idx)] != nullptr));
     if (!is_prefill && batch_slots != nullptr) {
         const auto q8 = q8_scratch_if(want_o_q8 && !c.is_measuring());
         attn_q8_ready = qsa_run_batch_decode(
@@ -2458,8 +2455,19 @@ void Qwen4Runtime::run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw,
         state_->active_spill_prefill->is_staged();
     const int decode_limit = kernels::moe::decode_chunk_limit(lw.moe.experts, shape);
     const bool has_expert_lora = !lw.moe.expert_lora.empty();
-    const bool can_s8tc = !is_prefill && !has_expert_lora &&
-                          kernels::moe::supports_fused_s8tc_decode(lw.moe.experts, tokens, shape);
+    const int cache_chunk_m =
+        (!is_prefill && !use_spill_moe && cache.active() && shape.top_k > 0)
+            ? std::min(decode_limit,
+                       (cache.min_occupied_slots + cache.fetch_scratch_slots) / shape.top_k)
+            : 0;
+    const bool chunk_s8tc_cache =
+        !is_prefill && !use_spill_moe && cache.active() && !has_expert_lora &&
+        lw.moe.shared_gate_inp.rows == 1 && cache_chunk_m >= 1 && tokens > cache_chunk_m &&
+        tokens <= k_max_step_rows &&
+        kernels::moe::supports_fused_s8tc_decode(lw.moe.experts, cache_chunk_m, shape);
+    const bool can_s8tc =
+        !is_prefill && !has_expert_lora &&
+        (chunk_s8tc_cache || kernels::moe::supports_fused_s8tc_decode(lw.moe.experts, tokens, shape));
     const bool can_nvfp4 =
         !is_prefill && !has_expert_lora &&
         kernels::moe::supports_nvfp4_bf16tc_decode(lw.moe.experts, tokens, shape);
@@ -2470,9 +2478,10 @@ void Qwen4Runtime::run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw,
         use_spill_moe
             ? (is_prefill && (spill_staged_prefill || c.is_measuring() ||
                               tokens > k_spill_max_decode_rows))
-            : should_use_prefill_moe(is_prefill, tokens, decode_limit, cache.active(),
-                                     cache.live_slots, cache.fetch_scratch_slots, shape.experts,
-                                     shape.top_k, allow_chunked_decode);
+            : (!chunk_s8tc_cache &&
+               should_use_prefill_moe(is_prefill, tokens, decode_limit, cache.active(),
+                                      cache.min_occupied_slots, cache.fetch_scratch_slots,
+                                      shape.experts, shape.top_k, allow_chunked_decode));
     const bool piggyback_gate =
         !use_prefill_moe && lw.moe.shared_gate_inp.format == weights::DenseFormat::bf16 &&
         lw.moe.shared_gate_inp.rows == 1 && lw.moe.shared_gate_inp.cols == shape.hidden &&
@@ -2627,7 +2636,7 @@ void Qwen4Runtime::run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw,
         const auto mpol = nn::moe_policy(cfg_.facts, cfg_.profile.precision.paths);
         const bool use_pdl = mpol.pdl;
         const bool split_moe_fill =
-            !use_spill_moe && !use_exl3_v2 && !use_sh9 &&
+            !use_spill_moe && !use_exl3_v2 && !use_sh9 && !chunk_s8tc_cache &&
             nn::can_split_moe_fill(
                 tokens, cache, lw.moe.experts, fused_s8tc,
                 fork_shared && early_aux_fork && state_->fork_event && state_->join_event,
@@ -2652,6 +2661,46 @@ void Qwen4Runtime::run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw,
             state_->step_in_dev != nullptr) {
             kernels_q4::mask_inactive_router_rows(top_idx.data, top_wts.data, tokens, shape.top_k,
                                                   &state_->step_in_dev->active_rows, c.stream);
+        }
+        if (chunk_s8tc_cache) {
+            if (fork_shared) {
+                if (!early_aux_fork) launch_forked_shared();
+                state_->join_event.wait(main_stream);
+            } else {
+                run_shared(c);
+            }
+            const auto* x_u16 = reinterpret_cast<const uint16_t*>(x.data);
+            const std::size_t hc_stride =
+                static_cast<std::size_t>(hc_count) * static_cast<std::size_t>(hidden);
+            for (int r0 = 0; r0 < tokens; r0 += cache_chunk_m) {
+                const int cm = std::min(cache_chunk_m, tokens - r0);
+                const std::size_t pair_off =
+                    static_cast<std::size_t>(r0) * static_cast<std::size_t>(shape.top_k);
+                const int32_t* const chunk_top = top_idx.data + pair_off;
+                int32_t* const chunk_slot = slot_idx.data + pair_off;
+                const float* const chunk_wts = top_wts.data + pair_off;
+                kernels::moe::cache::remap(cache, chunk_top, cm * shape.top_k, chunk_slot, c.stream,
+                                           use_pdl);
+                kernels::moe::cache::fill(cache, cfg_.facts.sms, c.stream, use_pdl);
+                const float* const chunk_slots_f32 = kernels::moe::up_down_s8tc_slots(
+                    x_u16 + static_cast<std::size_t>(r0) * static_cast<std::size_t>(hidden), cm,
+                    chunk_slot, chunk_wts, lw.moe.experts, mws, mpol, c.stream, shape, nullptr,
+                    nullptr, nullptr, nullptr, nullptr);
+                __nv_bfloat16* const chunk_hc_norm =
+                    hc_norm_out.data != nullptr
+                        ? (hc_norm_out.data + static_cast<std::size_t>(r0) * hc_stride)
+                        : nullptr;
+                (void)kernels_q4::hc_post_combine_moe_slots(
+                    hc_state.data + static_cast<std::size_t>(r0) * hc_stride, chunk_slots_f32,
+                    chunk_slot, shape.top_k, shape.experts,
+                    shared_out.data + static_cast<std::size_t>(r0) * static_cast<std::size_t>(hidden),
+                    shared_gate.data + static_cast<std::size_t>(r0),
+                    inject_w + static_cast<std::size_t>(r0) * static_cast<std::size_t>(hc_count),
+                    next_norm_w, chunk_hc_norm, cm, hidden, hc_count, model_.rms_norm_eps, c.stream,
+                    nullptr, nullptr, cvec_dir);
+            }
+            if (hc_cache != nullptr) hc_cache->valid = false;
+            return;
         }
         cudaEvent_t down_ready = nullptr;
         if (use_spill_moe) {
@@ -3010,6 +3059,10 @@ void Qwen4Runtime::forward_step(nn::Ctx& c, const StepGraphKey& key,
     const bool is_solo_mega = (key.mode == StepKind::solo_drafter_mega);
     const bool is_deferred = (key.mode != StepKind::linear_decode);
     const bool use_tree_spec = (!is_batch && is_deferred && rows <= k_qwen4_max_tree_nodes);
+    const bool solo_stash = key.uses_solo_stash(state_->kv_fmt, state_->num_full);
+    if (solo_stash && !c.is_measuring()) {
+        SEPPIA_CHECK(state_->has_solo_stash(rows), "qwen4: incomplete solo verification storage");
+    }
     const int capture_slots =
         is_batch ? std::min<int>({state_->max_slots, rows,
                                   std::max<int>(1, static_cast<int>(key.bucket_slots))})
@@ -3058,6 +3111,7 @@ void Qwen4Runtime::forward_step(nn::Ctx& c, const StepGraphKey& key,
 
     const DeferredStash def{
         .use_banks = true,
+        .solo_stash = solo_stash,
         .ple_conv_in = state_->ple_conv_in_stash,
         .qsa_k_idx = state_->qsa_k_idx_stash.data(),
         .tree_spec = use_tree_spec ? state_->dev_tree_spec : nullptr,
@@ -3141,12 +3195,7 @@ void Qwen4Runtime::forward_step(nn::Ctx& c, const StepGraphKey& key,
     }
 
     static_assert(k_max_decode_m <= kernels::attn::k_gqa_max_m);
-    const bool solo_seal_wide =
-        !is_batch && is_deferred && kv::is_sealed(state_->kv_fmt) && rows > k_max_decode_m &&
-        key.paged() && state_->num_full > 0 && state_->dev_block_tables != nullptr &&
-        state_->max_pages_per_slot > 0 && state_->dev_flush_gdn_slots != nullptr &&
-        state_->seal_kv_stash[0] != nullptr;
-    if (!is_batch && !solo_seal_wide && !c.is_measuring()) {
+    if (!is_batch && !solo_stash && !c.is_measuring()) {
         seal_step_all_layers(rows, bt0, c.stream);
     }
 
@@ -3427,8 +3476,32 @@ void Qwen4Runtime::commit_solo_non_gdn_deferred(int keep_tokens, int round_pos, 
                               s ? s : stream_.get());
 }
 
+void Qwen4Runtime::ensure_mega_rollback_arena() {
+    if (state_->mega_rollback_arena) return;
+    static_assert(MegaRollbackLayout::k_align_bytes == model::k_align_bytes);
+    const MegaRollbackLayout layout = plan_mega_rollback_arena(
+        model_, state_->kv_fmt, state_->has_ple && state_->ple_conv != nullptr);
+    if (layout.total_bytes == 0) return;
+
+    state_->mega_rollback_arena.resize(layout.total_bytes);
+    state_->mega_ple_conv_bak =
+        layout.ple_bytes > 0
+            ? reinterpret_cast<float*>(state_->mega_rollback_arena.at(layout.ple_offset))
+            : nullptr;
+    for (int f = 0; f < state_->num_full; ++f) {
+        const auto fi = static_cast<std::size_t>(f);
+        state_->mega_qsa_tail_bak[fi] =
+            layout.qsa_layer_bytes > 0
+                ? reinterpret_cast<float*>(state_->mega_rollback_arena.at(layout.qsa_offsets[fi]))
+                : nullptr;
+    }
+    state_->mega_seal_win_bak =
+        layout.seal_bytes > 0 ? state_->mega_rollback_arena.at(layout.seal_offset) : nullptr;
+}
+
 void Qwen4Runtime::snapshot_mega_rollback_state(int round_pos, int tree_m, Stream s) {
     Stream stream = s ? s : stream_.get();
+    ensure_mega_rollback_arena();
     const bool sealed = kv::is_sealed(state_->kv_fmt);
     const std::size_t ple_b = state_->has_ple && state_->ple_conv != nullptr
                                   ? static_cast<std::size_t>(state_->ple_conv_slot_stride) *
@@ -3446,29 +3519,6 @@ void Qwen4Runtime::snapshot_mega_rollback_state(int round_pos, int tree_m, Strea
                   static_cast<std::size_t>(model_.head_dim) * sizeof(uint16_t)
             : 0;
     if (ple_b == 0 && qsa_b == 0 && seal_b == 0) return;
-
-    if (!state_->mega_rollback_arena) {
-        Bump b = Bump::measure();
-        const std::size_t o_ple =
-            ple_b > 0 ? model::bump_offset(b, ple_b, model::k_align_bytes) : 0;
-        std::array<std::size_t, kv::k_max_full_visits> o_qsa{};
-        for (int f = 0; f < state_->num_full; ++f) {
-            o_qsa[static_cast<std::size_t>(f)] =
-                qsa_b > 0 ? model::bump_offset(b, qsa_b, model::k_align_bytes) : 0;
-        }
-        const std::size_t o_seal =
-            seal_b > 0 ? model::bump_offset(b, seal_b, model::k_align_bytes) : 0;
-        state_->mega_rollback_arena.resize(b.used_bytes(model::k_align_bytes));
-        state_->mega_ple_conv_bak =
-            ple_b > 0 ? reinterpret_cast<float*>(state_->mega_rollback_arena.at(o_ple)) : nullptr;
-        for (int f = 0; f < state_->num_full; ++f) {
-            const auto fi = static_cast<std::size_t>(f);
-            state_->mega_qsa_tail_bak[fi] =
-                qsa_b > 0 ? reinterpret_cast<float*>(state_->mega_rollback_arena.at(o_qsa[fi]))
-                          : nullptr;
-        }
-        state_->mega_seal_win_bak = seal_b > 0 ? state_->mega_rollback_arena.at(o_seal) : nullptr;
-    }
 
     if (ple_b > 0 && state_->mega_ple_conv_bak != nullptr) {
         CUDA_CHECK(cudaMemcpyAsync(state_->mega_ple_conv_bak, state_->ple_conv, ple_b,
@@ -3830,7 +3880,8 @@ PrefillResult Qwen4Runtime::prefill(const PrefillRequest& req, draft::Drafter* d
     const bool use_uva_ple = state_->has_ple && weights_->ple_uva_dev_ptr != nullptr;
     const int short_bucket_rows =
         static_cast<int>(pick_step_row_bucket(total, cfg_.facts.vram_bytes));
-    if (!has_images && paged && req.start_pos > 0 && total <= 16 && !req.cancel.is_requested() &&
+    if (!has_images && paged && req.start_pos > 0 && total <= k_short_prefill_tokens &&
+        !req.cancel.is_requested() &&
         state_->batch_pool_initialized && (!state_->has_ple || use_uva_ple) &&
         short_bucket_rows <= state_->batch_logits_rows && state_->dev_batch_tokens != nullptr &&
         state_->host_batch_tokens_pinned != nullptr) {
@@ -4043,18 +4094,15 @@ PrefillResult Qwen4Runtime::prefill(const PrefillRequest& req, draft::Drafter* d
         if (spill_guard.is_staged()) {
             state_->active_spill_prefill = &spill_guard;
             spill_bind.st = state_.get();
-            std::size_t free_now = 0;
-            std::size_t total_now = 0;
-            if (cudaMemGetInfo(&free_now, &total_now) == cudaSuccess) {
-                const std::size_t avail = free_now + state_->prefill_scratch.capacity_bytes();
+            if (const auto vram_info = cuda::try_device_vram_info()) {
+                const std::size_t avail =
+                    vram_info->free_bytes + state_->prefill_scratch.capacity_bytes();
                 constexpr std::size_t k_headroom = std::size_t{64} << 20;
                 const std::size_t budget = avail > k_headroom ? (avail - k_headroom) : 0;
                 while (eff_chunk_cap > 128 &&
                        measure_prefill_scratch_bytes(std::min(total, eff_chunk_cap)) > budget) {
                     eff_chunk_cap = std::max(128, eff_chunk_cap / 2);
                 }
-            } else {
-                (void)cudaGetLastError();
             }
         } else {
             eff_chunk_cap = std::min(

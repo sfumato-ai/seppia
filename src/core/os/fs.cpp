@@ -321,6 +321,56 @@ FileHandle open_readonly(const fs::path& path) {
 #endif
 }
 
+uint64_t FileVersion::fingerprint() const noexcept {
+    const uint64_t values[]{volume, file, size_bytes, static_cast<uint64_t>(change_s),
+                            static_cast<uint64_t>(change_ns), static_cast<uint64_t>(write_s),
+                            static_cast<uint64_t>(write_ns)};
+    return math::fnv1a64(values, sizeof(values));
+}
+
+std::optional<FileVersion> file_version(const fs::path& path) {
+    const auto handle = open_readonly(path);
+    const auto version = file_version(handle);
+    close_file(handle);
+    return version;
+}
+
+std::optional<FileVersion> file_version(FileHandle handle) noexcept {
+#ifdef _WIN32
+    HANDLE file = reinterpret_cast<HANDLE>(handle);
+    BY_HANDLE_FILE_INFORMATION info{};
+    FILE_BASIC_INFO basic{};
+    if (!GetFileInformationByHandle(file, &info) || GetFileType(file) != FILE_TYPE_DISK ||
+        (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0 ||
+        !GetFileInformationByHandleEx(file, FileBasicInfo, &basic, sizeof(basic))) {
+        return std::nullopt;
+    }
+    constexpr int64_t k_ticks_per_s = 10000000;
+    return FileVersion{info.dwVolumeSerialNumber,
+                       (uint64_t{info.nFileIndexHigh} << 32) | info.nFileIndexLow,
+                       (uint64_t{info.nFileSizeHigh} << 32) | info.nFileSizeLow,
+                       basic.ChangeTime.QuadPart / k_ticks_per_s,
+                       basic.ChangeTime.QuadPart % k_ticks_per_s * 100,
+                       basic.LastWriteTime.QuadPart / k_ticks_per_s,
+                       basic.LastWriteTime.QuadPart % k_ticks_per_s * 100};
+#else
+    struct stat st {};
+    if (::fstat(static_cast<int>(handle), &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0) {
+        return std::nullopt;
+    }
+#ifdef __APPLE__
+    const auto changed = st.st_ctimespec;
+    const auto written = st.st_mtimespec;
+#else
+    const auto changed = st.st_ctim;
+    const auto written = st.st_mtim;
+#endif
+    return FileVersion{static_cast<uint64_t>(st.st_dev), static_cast<uint64_t>(st.st_ino),
+                       static_cast<uint64_t>(st.st_size), changed.tv_sec, changed.tv_nsec,
+                       written.tv_sec, written.tv_nsec};
+#endif
+}
+
 void close_file(FileHandle handle) noexcept {
     if (handle == k_invalid_file) return;
 #ifdef _WIN32

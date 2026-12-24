@@ -163,6 +163,22 @@ class SignalWaiter {
 
 bool supports_vmm_ram_parking() noexcept;
 
+struct FileVersion {
+    uint64_t volume;
+    uint64_t file;
+    uint64_t size_bytes;
+    int64_t change_s;
+    int64_t change_ns;
+    int64_t write_s;
+    int64_t write_ns;
+
+    uint64_t fingerprint() const noexcept;
+    bool operator==(const FileVersion&) const noexcept = default;
+};
+
+std::optional<FileVersion> file_version(FileHandle handle) noexcept;
+std::optional<FileVersion> file_version(const std::filesystem::path& path);
+
 struct DirectReadOp {
     std::size_t aligned_offset_bytes = 0;
     void* aligned_dst = nullptr;
@@ -183,6 +199,7 @@ class MappedFile {
     const std::byte* data() const noexcept { return data_; }
     std::size_t size() const noexcept { return size_; }
     bool empty() const noexcept { return size_ == 0; }
+    FileVersion version() const noexcept;
     const std::filesystem::path& path() const noexcept { return path_; }
 
     void advise_sequential() const noexcept;
@@ -328,7 +345,7 @@ void free_aligned(void* ptr) noexcept;
 void* alloc_host(std::size_t bytes);
 void* alloc_host_huge(std::size_t bytes);
 bool has_translating_gpu_iommu() noexcept;
-void free_host(void* ptr, std::size_t bytes) noexcept;
+bool free_host(void* ptr, std::size_t bytes) noexcept;
 void* reserve_host(std::size_t bytes);
 void commit_host(void* base, std::size_t offset_bytes, std::size_t bytes);
 void decommit_host(void* base, std::size_t offset_bytes, std::size_t bytes) noexcept;
@@ -338,6 +355,14 @@ void copy_stream(void* dst, const void* src, std::size_t bytes) noexcept;
 void prefetch_read(const void* ptr) noexcept;
 std::size_t page_size_bytes() noexcept;
 
+struct HostCapacity {
+    HostMemInfo memory;
+    std::optional<std::size_t> cgroup_available_bytes;
+    std::size_t pin_limit_bytes = 0;
+    std::size_t pin_headroom_bytes = 0;
+};
+
+HostCapacity host_capacity() noexcept;
 HostMemInfo host_mem_info() noexcept;
 std::size_t host_pin_limit_bytes() noexcept;
 bool has_host_pin_limit_override() noexcept;

@@ -7,7 +7,7 @@
 #include "core/stream.h"
 #include "kernels/moe/cache.h"
 #include "models/common/expert_tier_policy.h"
-#include "seppia/memory_plan.h"
+#include "gpu/layout.h"
 #include "seppia/types.h"
 
 #include <array>
@@ -120,9 +120,7 @@ class ExpertTier {
         cuda::Heap vmm_heap;
         cuda::DeviceBuffer fallback_buf;
         cuda::DeviceBuffer peer_buf;
-        cuda::DeviceBuffer swap_stage_dev;
         cuda::PinnedHost ram_pinned;
-        std::vector<std::byte> ram_pageable;
         const std::byte* external_host_src = nullptr;
         const os::MappedFile* nvme_file = nullptr;
         std::size_t nvme_offset_bytes = 0;
@@ -163,11 +161,11 @@ class ExpertTier {
         external_host,
         nvme_file,
         ram_pinned,
-        ram_pageable,
         peer_vram,
     };
 
     void ensure_nvme_staging(std::size_t min_bytes);
+    std::byte* nvme_stage_buffer(std::size_t min_bytes);
     const std::byte* stage_nvme_expert(const PlaneRuntime& pr, int expert_id);
     PlaneSourceKind select_promote_source(const LayerRuntime& lr, const PlaneRuntime& pr,
                                           int expert_id) const noexcept;
@@ -183,6 +181,7 @@ class ExpertTier {
     cuda::Event compute_done_ev_;
     cuda::Event copy_done_ev_;
     cuda::DmaBatch dma_batch_;
+    cuda::DeviceBuffer swap_stage_dev_;
     ExpertTierPolicy policy_;
 
     cuda::PinnedHost nvme_stage_pinned_;

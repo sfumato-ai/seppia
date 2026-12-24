@@ -50,9 +50,7 @@ struct Image {
 };
 
 [[nodiscard]] inline int tokens(int height_px, int width_px, int tile_px = k_tile_px) noexcept {
-    if (height_px <= 0 || width_px <= 0) return 0;
-    const int step = tile_px > 0 ? tile_px : k_tile_px;
-    return ((height_px + step - 1) / step) * ((width_px + step - 1) / step);
+    return GridSpec{.tile_px = tile_px}.tokens(height_px, width_px);
 }
 
 [[nodiscard]] inline int tokens(int height_px, int width_px, const GridSpec& grid) noexcept {

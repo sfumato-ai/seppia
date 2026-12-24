@@ -12,6 +12,7 @@
 #include <cstring>
 #include <limits>
 #include <mutex>
+#include <stdexcept>
 #include <string>
 #include <unordered_set>
 #include <utility>
@@ -96,19 +97,6 @@ bool is_row_quant_format(weights::DenseFormat fmt) noexcept {
     return fmt == weights::DenseFormat::int8 || fmt == weights::DenseFormat::fp8;
 }
 
-uint64_t hash_file_meta(uint64_t h, const std::filesystem::path& p) {
-    std::error_code sz_ec;
-    const auto raw_sz = std::filesystem::file_size(p, sz_ec);
-    const uint64_t sz = sz_ec ? 0ull : static_cast<uint64_t>(raw_sz);
-    std::error_code mt_ec;
-    const auto mtime = std::filesystem::last_write_time(p, mt_ec);
-    const uint64_t ticks = mt_ec ? 0ull : static_cast<uint64_t>(mtime.time_since_epoch().count());
-    h = math::hash_combine(h, math::fnv1a64(os::path_utf8(p.filename())));
-    h = math::hash_combine(h, sz);
-    h = math::hash_combine(h, ticks);
-    return h;
-}
-
 bool write_all(std::FILE* fp, const void* data, std::size_t bytes) noexcept {
     if (bytes == 0) return true;
     return std::fwrite(data, 1, bytes, fp) == bytes;
@@ -179,8 +167,13 @@ uint64_t fingerprint(const std::filesystem::path& model_path,
 
     auto hash_sources = [&](const checkpoint::FingerprintSources& src) {
         h = math::hash_combine(h, static_cast<uint64_t>(src.files.size()));
-        for (const fs::path& f : src.files) {
-            h = hash_file_meta(h, f);
+        for (const auto& file : src.files) {
+            const auto version = os::file_version(file);
+            if (!version) {
+                throw std::runtime_error(os::path_utf8(file) + ": cannot identify checkpoint file");
+            }
+            h = math::hash_combine(h, math::fnv1a64(os::path_utf8(file.filename())));
+            h = math::hash_combine(h, version->fingerprint());
         }
         for (const auto& pid : src.pack_ids) {
             h = math::fnv1a64(pid.data(), pid.size(), h);

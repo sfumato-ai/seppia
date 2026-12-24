@@ -101,7 +101,15 @@ void test_gpu_admin_limits_max_batch_clamped_persistence() {
     {
         const auto st2 = adm.Get("/v1/stats", hdr);
         SEPPIA_TEST_CHECK(st2 != nullptr && st2->status == 200);
-        SEPPIA_TEST_EQ(Json::parse(st2->body).at("batch").at("max").get<int>(), 1);
+        const Json stats = Json::parse(st2->body);
+        SEPPIA_TEST_EQ(stats.at("batch").at("max").get<int>(), 1);
+        const Json& mmap = stats.at("memory_map");
+        SEPPIA_TEST_CHECK(mmap.at("tiers").is_array() && mmap.at("tiers").size() >= 2u);
+        SEPPIA_TEST_EQ(mmap.at("tiers")[0].at("tier").get<std::string>(), std::string("vram"));
+        SEPPIA_TEST_EQ(mmap.at("tiers")[1].at("tier").get<std::string>(),
+                       std::string("pinned_ram"));
+        SEPPIA_TEST_CHECK(mmap.at("segments").is_array() && !mmap.at("segments").empty());
+        SEPPIA_TEST_CHECK(mmap.at("layers").is_array());
     }
 
     SEPPIA_TEST_CHECK(router.unload("gpu-admin-a").ok());

@@ -172,6 +172,7 @@ class ModelRouter {
     std::string default_model_id() const;
     std::vector<ModelSnapshot> list() const;
     std::optional<ModelSnapshot> find(std::string_view id) const;
+    std::optional<MemoryMap> memory_map(std::string_view id) const;
 
     RouterResult load(std::string_view id);
     RouterResult unload(std::string_view id);

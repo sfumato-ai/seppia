@@ -1,3 +1,4 @@
+#include "core/capacity.h"
 #include "core/cuda_check.h"
 #include "core/gguf.h"
 #include "core/load_plan.h"
@@ -16,17 +17,21 @@
 #include <cuda_runtime.h>
 
 #include <array>
+#include <barrier>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
 #include <filesystem>
 #include <fstream>
 #include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <thread>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -49,6 +54,116 @@ std::vector<std::byte> download_dev(const void* d_ptr, std::size_t bytes, Stream
     return out;
 }
 
+void check_last_pin_page(std::size_t page) {
+    using namespace admission;
+    constexpr int k_workers = 8;
+    constexpr Resource k_pin{ResourceKind::pin};
+    auto& ledger = cuda::memory_ledger();
+    const Ledger::Budget budget(ledger, {{k_pin, 0, page}});
+    std::barrier start(k_workers);
+    std::array<std::optional<cuda::MappedHost>, k_workers> mapped;
+    std::array<std::optional<cuda::PinnedHost>, k_workers> pinned;
+    std::array<std::exception_ptr, k_workers> errors{};
+    std::vector<std::jthread> workers;
+    try {
+        for (int i = 0; i < k_workers; ++i) {
+            workers.emplace_back([&, i] {
+                start.arrive_and_wait();
+                try {
+                    if (i % 2) mapped[i] = cuda::try_map(1);
+                    else pinned[i] = cuda::try_pin(1);
+                } catch (...) {
+                    errors[i] = std::current_exception();
+                }
+            });
+        }
+    } catch (...) {
+        for (auto i = workers.size(); i < k_workers; ++i) start.arrive_and_drop();
+        throw;
+    }
+    workers.clear();
+    int granted = 0;
+    for (int i = 0; i < k_workers; ++i) {
+        if (errors[i]) std::rethrow_exception(errors[i]);
+        if (pinned[i] || mapped[i]) ++granted;
+    }
+    SEPPIA_TEST_EQ(granted, 1);
+    SEPPIA_TEST_EQ(ledger.inspect(k_pin)->account.owned_bytes, page);
+    SEPPIA_TEST_EQ(cuda::PinnedHost::total_pinned_bytes(), page);
+}
+
+void check_pin_lifetime() {
+    using namespace admission;
+    constexpr Resource k_ram{ResourceKind::ram};
+    constexpr Resource k_commit{ResourceKind::commit};
+    constexpr Resource k_pin{ResourceKind::pin};
+    constexpr Resource k_cgroup{ResourceKind::cgroup};
+    auto& ledger = cuda::memory_ledger();
+    const auto page = os::page_size_bytes();
+    const auto check = [&](std::size_t pages, std::size_t pinned_pages) {
+        for (const auto resource : {k_ram, k_commit, k_pin}) {
+            const auto account = ledger.inspect(resource).value().account;
+            SEPPIA_TEST_EQ(account.pending_bytes, 0u);
+            SEPPIA_TEST_EQ(account.pending_owned_bytes, 0u);
+            SEPPIA_TEST_EQ(account.owned_bytes, page * (resource == k_pin ? pinned_pages : pages));
+        }
+        if (const auto group = ledger.inspect(k_cgroup)) {
+            SEPPIA_TEST_EQ(group->account.owned_bytes, page * pages);
+        }
+        SEPPIA_TEST_EQ(cuda::PinnedHost::total_pinned_bytes(), page * pinned_pages);
+        ledger.verify();
+    };
+    check(0, 0);
+    check_last_pin_page(page);
+    check(0, 0);
+    {
+        const Ledger::Budget budget(ledger, {{k_ram, 0, 3 * page}, {k_commit, 0, 3 * page},
+                                             {k_pin, 0, 2 * page}});
+        auto source = cuda::PinnedHost::unpinned(2 * page + 1);
+        check(3, 0);
+        SEPPIA_TEST_CHECK(source.pin(page - 1, 2));
+        SEPPIA_TEST_CHECK(source.device_ptr() != nullptr);
+        check(3, 2);
+        ledger.refresh(cuda::observe_memory);
+        SEPPIA_TEST_CHECK(source.pin(0, 2 * page));
+        SEPPIA_TEST_CHECK(!source.pin(0, 2 * page + 1, 0, nullptr));
+        SEPPIA_TEST_CHECK(source.is_pinned());
+        check(3, 2);
+        cuda::PinnedHost moved(std::move(source));
+        SEPPIA_TEST_CHECK(!source && !source.is_pinned() && moved.is_pinned());
+        moved.unpin();
+        moved.unpin();
+        check(3, 0);
+        SEPPIA_TEST_CHECK(moved.pin(page + 1, page));
+        SEPPIA_TEST_CHECK(!moved.device_ptr());
+        check(3, 2);
+        source = std::move(moved);
+        source.reset();
+        check(0, 0);
+        auto pinned = cuda::try_pin(page + 1);
+        SEPPIA_TEST_CHECK(pinned && pinned->is_pinned());
+        SEPPIA_TEST_CHECK(!cuda::try_map(1));
+        check(2, 2);
+    }
+    check(0, 0);
+    {
+        cuda::MappedHost first(page + 1);
+        auto* device = first.device_ptr();
+        SEPPIA_TEST_CHECK(device);
+        check(2, 2);
+        cuda::MappedHost moved(std::move(first));
+        SEPPIA_TEST_CHECK(!first && moved.device_ptr() == device);
+        auto second = cuda::try_map(1);
+        SEPPIA_TEST_CHECK(second);
+        check(3, 3);
+        *second = std::move(moved);
+        SEPPIA_TEST_CHECK(!moved && second->device_ptr() == device);
+        ledger.refresh(cuda::observe_memory);
+        check(2, 2);
+    }
+    check(0, 0);
+}
+
 void run_gpu_suite(bool fast_mode) {
     int dev0 = 0;
     CUDA_CHECK(cudaGetDevice(&dev0));
@@ -63,6 +178,7 @@ void run_gpu_suite(bool fast_mode) {
 
     test::VramScope vram;
     const std::size_t pins0 = cuda::PinnedHost::total_pinned_bytes();
+    check_pin_lifetime();
 
     test::TempDir tmp("seppia_l0_load_plan", fs::current_path());
 

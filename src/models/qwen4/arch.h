@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/math.h"
+#include "models/qwen4/kernels/ple_tree.h"
 #include "kernels/attn/gqa_qsa.h"
 #include "seppia/gpu_facts.h"
 #include "seppia/kv.h"
@@ -8,6 +9,7 @@
 #include "seppia/weights.h"
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
@@ -206,6 +208,66 @@ constexpr std::size_t ple_conv_state_bytes(const ModelConfig& cfg) noexcept {
     return ple_conv_state_elems(cfg) * sizeof(float);
 }
 
+constexpr std::size_t qsa_tail_slot_stride_elems(const ModelConfig& cfg) noexcept {
+    const int ratio =
+        cfg.indexer_compress_ratio > 0 ? cfg.indexer_compress_ratio : k_idx_compress;
+    const int idx_hd = cfg.indexer_head_dim > 0 ? cfg.indexer_head_dim : k_idx_head_dim;
+    return math::align_up(static_cast<std::size_t>(ratio) * static_cast<std::size_t>(idx_hd),
+                          std::size_t{64});
+}
+
+constexpr std::size_t ple_conv_slot_stride_elems(const ModelConfig& cfg, bool has_ple) noexcept {
+    return has_ple ? math::align_up(ple_conv_state_elems(cfg), std::size_t{64}) : std::size_t{0};
+}
+
+struct MegaRollbackLayout {
+    static constexpr std::size_t k_align_bytes = 256;
+    std::size_t ple_bytes = 0;
+    std::size_t qsa_layer_bytes = 0;
+    std::size_t seal_bytes = 0;
+    std::size_t ple_offset = 0;
+    std::array<std::size_t, kv::k_max_full_visits> qsa_offsets{};
+    std::size_t seal_offset = 0;
+    std::size_t total_bytes = 0;
+};
+
+constexpr MegaRollbackLayout plan_mega_rollback_arena(const ModelConfig& cfg, kv::Format kv_fmt,
+                                                      bool has_ple) noexcept {
+    MegaRollbackLayout out{};
+    const int full_layers = std::clamp(num_full_layers(cfg), 0, kv::k_max_full_visits);
+    out.ple_bytes = ple_conv_slot_stride_elems(cfg, has_ple) * sizeof(float);
+    out.qsa_layer_bytes =
+        full_layers > 0 ? qsa_tail_slot_stride_elems(cfg) * sizeof(float) : std::size_t{0};
+    out.seal_bytes =
+        (kv::is_sealed(kv_fmt) && full_layers > 0)
+            ? static_cast<std::size_t>(full_layers) * 2u *
+                  static_cast<std::size_t>(std::max(0, cfg.kv_heads)) *
+                  static_cast<std::size_t>(kv::k_seal_ring_tokens) *
+                  static_cast<std::size_t>(std::max(0, cfg.head_dim)) * sizeof(uint16_t)
+            : std::size_t{0};
+    if (out.ple_bytes == 0 && out.qsa_layer_bytes == 0 && out.seal_bytes == 0) return out;
+    std::size_t cursor = 0;
+    auto push = [&](std::size_t bytes) noexcept {
+        const std::size_t off = math::align_up(cursor, MegaRollbackLayout::k_align_bytes);
+        cursor = off + bytes;
+        return off;
+    };
+    if (out.ple_bytes > 0) out.ple_offset = push(out.ple_bytes);
+    if (out.qsa_layer_bytes > 0) {
+        for (int f = 0; f < full_layers; ++f) {
+            out.qsa_offsets[static_cast<std::size_t>(f)] = push(out.qsa_layer_bytes);
+        }
+    }
+    if (out.seal_bytes > 0) out.seal_offset = push(out.seal_bytes);
+    out.total_bytes = math::align_up(cursor, MegaRollbackLayout::k_align_bytes);
+    return out;
+}
+
+constexpr std::size_t mega_rollback_arena_bytes(const ModelConfig& cfg, kv::Format kv_fmt,
+                                                bool has_ple) noexcept {
+    return plan_mega_rollback_arena(cfg, kv_fmt, has_ple).total_bytes;
+}
+
 struct Fp8BlockExpertPlanes {
     std::size_t gate_w_bytes = 0;
     std::size_t gate_sc_bytes = 0;
@@ -265,6 +327,82 @@ constexpr bool should_use_prefill_moe(bool is_prefill, int tokens, int decode_li
 
 inline constexpr int k_max_step_rows = 64;
 
+inline constexpr std::array<uint8_t, 9> k_step_row_buckets = {1, 4, 8, 16, 20, 24, 32, 48, 64};
+
+constexpr uint8_t pick_step_row_bucket(int rows, std::size_t) noexcept {
+    for (auto bucket : k_step_row_buckets) {
+        if (rows <= bucket) return bucket;
+    }
+    return k_step_row_buckets.back();
+}
+
+constexpr uint8_t pick_solo_verify_rows(int rows, std::size_t vram_bytes) noexcept {
+    if (rows <= k_max_decode_m) {
+        return static_cast<uint8_t>(rows > 1 ? rows : 1);
+    }
+    return pick_step_row_bucket(rows, vram_bytes);
+}
+
+enum class StepHeadKind : uint8_t {
+    pruned_argmax = 0,
+    pruned_topk = 1,
+    dense_logits = 2,
+    prefill_last = 3,
+};
+
+enum class StepKind : uint8_t {
+    linear_decode = 0,
+    solo_verify_only = 1,
+    solo_drafter_mega = 2,
+    batch_verify = 3,
+};
+
+inline constexpr uint8_t k_step_flag_paged = 1u << 0;
+inline constexpr uint8_t k_step_flag_cvec_steer = 1u << 1;
+inline constexpr uint8_t k_step_flag_has_modifiers = 1u << 2;
+inline constexpr uint8_t k_step_flag_has_bitmask = 1u << 3;
+inline constexpr uint8_t k_step_flag_sparse_qsa = 1u << 4;
+inline constexpr uint8_t k_step_flag_draft_ctx_proj = 1u << 5;
+inline constexpr uint8_t k_step_flag_batch_tree = 1u << 6;
+
+struct StepGraphKey {
+    uint8_t bucket_rows = 1;
+    StepHeadKind head_kind = StepHeadKind::dense_logits;
+    StepKind mode = StepKind::linear_decode;
+    uint8_t flags = 0;
+    uint8_t bucket_slots = 1;
+
+    constexpr bool paged() const noexcept { return (flags & k_step_flag_paged) != 0u; }
+    constexpr bool uses_solo_stash(kv::Format format, int full_layers) const noexcept {
+        return mode == StepKind::solo_verify_only && bucket_rows > k_qwen4_max_tree_nodes &&
+               paged() && kv::is_sealed(format) && full_layers > 0;
+    }
+    constexpr bool has_cvec_steer() const noexcept {
+        return (flags & k_step_flag_cvec_steer) != 0u;
+    }
+    constexpr bool has_modifiers() const noexcept {
+        return (flags & k_step_flag_has_modifiers) != 0u;
+    }
+    constexpr bool has_bitmask() const noexcept {
+        return (flags & k_step_flag_has_bitmask) != 0u;
+    }
+    constexpr bool sparse_qsa() const noexcept {
+        return (flags & k_step_flag_sparse_qsa) != 0u;
+    }
+    constexpr bool draft_ctx_proj() const noexcept {
+        return (flags & k_step_flag_draft_ctx_proj) != 0u;
+    }
+    constexpr bool batch_tree() const noexcept { return (flags & k_step_flag_batch_tree) != 0u; }
+    constexpr bool operator==(const StepGraphKey&) const noexcept = default;
+};
+
+static_assert(k_qwen4_max_tree_nodes == k_max_decode_m);
+static_assert(k_step_row_buckets.back() == k_max_step_rows);
+
+constexpr bool valid_solo_commit(int live_rows, int keep_rows) noexcept {
+    return keep_rows > 0 && keep_rows <= live_rows && live_rows <= k_max_step_rows;
+}
+
 constexpr bool should_chunk_fp8_decode_a16(bool is_prefill, bool is_fp8, int rows,
                                            int fp8_a16_max_m) noexcept {
     return !is_prefill && is_fp8 && rows > fp8_a16_max_m && rows <= k_max_step_rows;
@@ -317,32 +455,10 @@ inline MropePositions build_mrope_positions(int start_pos, int total_tokens, int
     return out;
 }
 
-struct FinalizeReserveInput {
-    ModelConfig model{};
-    kv::Format kv_fmt = kv::Format::fp8;
-    int max_ctx_tokens = 0;
-    int prefill_chunk_tokens = 2048;
-    int ple_max_stage_tokens = 0;
-    std::size_t est_free_bytes = 0;
-    std::size_t plan_scratch_bytes = 0;
-    std::size_t vram_floor_bytes = 0;
-    std::size_t pruned_unembed_bytes = 0;
-    std::size_t slot_state_bytes = 0;
-    std::size_t spec_verify_row_bytes = 0;
-    std::size_t measured_decode_scratch_bytes = 0;
-    std::size_t measured_prefill_scratch_bytes = 0;
-    bool batch_pool_initialized = false;
-    bool has_ple = false;
-    bool enable_spec = false;
-};
-
 std::size_t estimate_slot_state_bytes(const ModelConfig& cfg, kv::Format kv_fmt, bool has_ple,
                                       int max_pages_per_slot = 1) noexcept;
 std::size_t estimate_spec_verify_row_bytes(const ModelConfig& cfg, kv::Format kv_fmt, bool has_ple,
                                            int num_taps = 0) noexcept;
-std::size_t estimate_non_prefill_reserve_bytes(const FinalizeReserveInput& in) noexcept;
-int resolve_finalize_prefill_chunk(const FinalizeReserveInput& in) noexcept;
-std::size_t estimate_finalize_reserve_bytes(const FinalizeReserveInput& in) noexcept;
 
 namespace kernels_q4 {
 

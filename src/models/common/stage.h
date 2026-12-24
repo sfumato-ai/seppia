@@ -6,6 +6,7 @@
 #include "core/convert.h"
 #include "core/math.h"
 #include "core/memory.h"
+#include "core/perf.h"
 #include "models/common/nvfp4_reorder.h"
 #include "models/common/weight_layout.h"
 #include "seppia/weights.h"
@@ -41,12 +42,20 @@ void upload_host_embedding(Owner& out, const checkpoint::Bundle& bundle, std::st
     } else {
         std::string error;
         auto pinned = cuda::try_pin(bytes, headroom, &error);
-        SEPPIA_CHECK(pinned, "unable to pin host embedding: " + error);
-        out.embed_pinned = std::move(*pinned);
-        host = out.embed_pinned.data();
-        device = out.embed_pinned.device_ptr(&error);
-        SEPPIA_CHECK(device || layout->format == weights::DenseFormat::bf16,
-                     "quantized host embedding requires a device mapping: " + error);
+        if (pinned) {
+            out.embed_pinned = std::move(*pinned);
+            host = out.embed_pinned.data();
+            device = out.embed_pinned.device_ptr(&error);
+            SEPPIA_CHECK(device || layout->format == weights::DenseFormat::bf16,
+                         "quantized host embedding requires a device mapping: " + error);
+        } else {
+            SEPPIA_CHECK(layout->format == weights::DenseFormat::bf16,
+                         "unable to pin host embedding: " + error);
+            out.embed_pinned = cuda::PinnedHost::unpinned(bytes);
+            host = out.embed_pinned.data();
+            device = nullptr;
+            perf::state().note("unpinned_host", "host embedding fell back to pageable RAM");
+        }
     }
     if (src.storage == weights::Storage::bf16 || !weights::is_float_storage(src.storage)) {
         copy(src, host);
@@ -208,7 +217,6 @@ struct TensorUploadPart {
 };
 
 inline constexpr std::size_t k_chunked_upload_stage_bytes = std::size_t{16} << 20;
-inline constexpr std::size_t k_nvfp4_chunk_bytes = std::size_t{32} << 20;
 
 void upload_repack_s8tc_chunked(std::span<const TensorUploadPart> parts, int total_rows, int cols,
                                 weights::DenseFormat fmt, void* dst_s8tc, cuda::Uploader& uploader,

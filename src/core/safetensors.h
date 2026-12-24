@@ -76,6 +76,8 @@ struct Entry {
     const TensorInfo& operator*() const noexcept { return *tensor; }
 };
 
+std::vector<std::filesystem::path> source_paths(const std::filesystem::path& path);
+
 class Bundle {
   public:
     explicit Bundle(const std::filesystem::path& path);

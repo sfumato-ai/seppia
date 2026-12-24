@@ -1,6 +1,7 @@
 #include "engine/plan.h"
+#include "pool_case.h"
 #include "plan_fixtures.h"
-#include "seppia/memory_plan.h"
+#include "gpu/layout.h"
 #include "test_support.h"
 
 #include <algorithm>
@@ -74,8 +75,12 @@ void test_physical_page_boundaries() {
                                     if (sizes[p] <= budget) feasible = p;
                                 }
                                 const int cap = k_pages * page_tokens - page_tokens / 2;
+                                const int cap_pages = 1 + (cap - 1) / page_tokens;
+                                const int fitted_pages = layout.fitting_pages(budget, cap_pages);
+                                const int fitted_tokens =
+                                    fitted_pages == cap_pages ? cap : fitted_pages * page_tokens;
                                 SEPPIA_TEST_EQ(layout.fitting_pages(budget, k_pages), feasible);
-                                SEPPIA_TEST_EQ(gpu::largest_context(budget, layout, cap),
+                                SEPPIA_TEST_EQ(fitted_tokens,
                                                std::min(cap, feasible * page_tokens));
                                 ++trials;
                             }
@@ -156,7 +161,7 @@ void test_growth_and_pool_boundaries() {
                                     const int init = mp.kv_initial_mapped_pages;
                                     SEPPIA_TEST_CHECK(init > 0 && init <= expected);
                                     SEPPIA_TEST_EQ(mp.cards[0].kv_initial_mapped_bytes, sizes[init]);
-                                    plan::PoolPlanInput in{};
+                                    testing::PoolCase in{};
                                     in.spec.page_tokens = 16;
                                     in.spec.max_slots = 1;
                                     in.spec.max_kv_pages = expected;
@@ -171,11 +176,11 @@ void test_growth_and_pool_boundaries() {
                                     in.kv_layout = mp.kv_layout;
                                     const auto increase = sizes[expected] - sizes[init];
                                     for (const auto lend : {std::size_t{0}, increase / 2, increase}) {
-                                        in.kv_elastic_reclaimable_bytes = lend;
+                                        in.returned_at_growth = lend;
                                         const auto exact = reserve + sizes[expected] - lend + checkpt;
                                         for (const auto avail : {exact - 1, exact, exact + 1}) {
                                             in.free_vram_bytes = avail;
-                                            const auto pool = plan::pool(in).pool;
+                                            const auto pool = testing::resolve(in);
                                             SEPPIA_TEST_EQ(pool.initial_kv_pages, init);
                                             SEPPIA_TEST_EQ(pool.reserved_kv_pages, expected);
                                             SEPPIA_TEST_EQ(pool.checkpoint_slots, avail < exact ? 0 : 1);
@@ -219,11 +224,11 @@ void test_address_space_limits() {
     double_plane.keys.copies = 0;
     SEPPIA_TEST_CHECK(!double_plane.extent(1, 1));
     const gpu::KvFormatFootprint tiny{1, 1};
-    SEPPIA_TEST_EQ(gpu::largest_context(max, tiny, max_pages), max_pages);
-    SEPPIA_TEST_EQ(gpu::largest_context(max, tiny, -1), 0);
+    SEPPIA_TEST_EQ(tiny.fitting_pages(max, max_pages), max_pages);
+    SEPPIA_TEST_EQ(tiny.fitting_pages(max, -1), 0);
     const gpu::KvFormatFootprint wide{max_pages, 1};
-    SEPPIA_TEST_EQ(gpu::largest_context(1, wide, max_pages - 1), max_pages - 1);
-    SEPPIA_TEST_EQ(gpu::largest_context(0, wide, max_pages), 0);
+    SEPPIA_TEST_EQ(wide.fitting_pages(1, 1), 1);
+    SEPPIA_TEST_EQ(wide.fitting_pages(0, 1), 0);
 }
 
 }  // namespace

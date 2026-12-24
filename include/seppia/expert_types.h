@@ -1,5 +1,7 @@
 #pragma once
 
+#include "seppia/types.h"
+
 #include <cstdint>
 #include <type_traits>
 
@@ -149,6 +151,11 @@ struct PrefillMissStage {
     Expert staged_experts{};
     const int32_t* slot_table_dev = nullptr;
     const int32_t* miss_slot_map_dev = nullptr;
+    int wave_slots = 0;
+    int wave_count = 1;
+    void* wave_ctx = nullptr;
+    Expert (*prepare_wave)(void* ctx, int wave_idx, Stream stream) = nullptr;
+    void (*finish_wave)(void* ctx, int wave_idx, Stream stream) = nullptr;
 };
 
 static_assert(std::is_trivially_copyable_v<MoeShape>);

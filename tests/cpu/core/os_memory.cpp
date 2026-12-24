@@ -248,6 +248,8 @@ void test_mapped_file_direct_and_cached() {
 
     os::MappedFile moved(std::move(mf));
     SEPPIA_TEST_CHECK(mf.data() == nullptr);
+    SEPPIA_TEST_CHECK(moved.version() == os::file_version(p));
+    SEPPIA_TEST_CHECK(mf.version() == os::FileVersion{});
     SEPPIA_TEST_EQ(moved.size(), k_size);
 
     const auto empty_p = tmp.child("empty.bin");
@@ -256,6 +258,7 @@ void test_mapped_file_direct_and_cached() {
     }
     os::MappedFile empty_mf(empty_p);
     SEPPIA_TEST_CHECK(empty_mf.empty());
+    SEPPIA_TEST_CHECK(empty_mf.version() == os::file_version(empty_p));
     SEPPIA_TEST_THROWS(os::MappedFile(tmp.path()), std::runtime_error);
 
     test::ScopedEnv e_home("HOME", "/tmp/seppia-os-home");
@@ -383,6 +386,10 @@ void test_readonly_file_and_library() {
     }
     const os::FileHandle fh = os::open_readonly(p);
     SEPPIA_TEST_CHECK(fh != os::k_invalid_file);
+    const auto version = os::file_version(fh);
+    SEPPIA_TEST_CHECK(version && version == os::file_version(p));
+    SEPPIA_TEST_EQ(version->size_bytes, 16u);
+    SEPPIA_TEST_CHECK(!os::file_version(os::k_invalid_file));
     std::byte buf[6]{};
     os::pread_all(fh, 4, sizeof(buf), buf);
     SEPPIA_TEST_CHECK(std::memcmp(buf, "456789", 6) == 0);
@@ -1058,8 +1065,19 @@ void test_wave_r2_durability_inode_cgroups_win_numa_env_and_signals() {
             f.write(reinterpret_cast<const char*>(bytes_b.data()),
                     static_cast<std::streamsize>(bytes_b.size()));
         }
+        fs::last_write_time(repl_p, fs::last_write_time(file_p));
+#ifndef _WIN32
         os::MappedFile mf(file_p);
+        const auto initial = mf.version();
+        SEPPIA_TEST_CHECK(initial == os::file_version(file_p));
         os::atomic_replace(repl_p, file_p, false);
+        const auto replacement = os::file_version(file_p);
+        SEPPIA_TEST_CHECK(replacement && *replacement != initial);
+        SEPPIA_TEST_EQ(replacement->size_bytes, initial.size_bytes);
+        SEPPIA_TEST_EQ(replacement->write_s, initial.write_s);
+        SEPPIA_TEST_EQ(replacement->write_ns, initial.write_ns);
+        SEPPIA_TEST_CHECK(replacement->fingerprint() != initial.fingerprint());
+        SEPPIA_TEST_CHECK(mf.version() == initial);
 
         alignas(4096) std::array<std::byte, k_sz> direct_out{};
         std::vector<std::byte> cached_out(k_sz, std::byte{0});
@@ -1067,6 +1085,15 @@ void test_wave_r2_durability_inode_cgroups_win_numa_env_and_signals() {
         mf.read_cached(0, cached_out.data(), cached_out.size());
         SEPPIA_TEST_CHECK(std::equal(direct_out.begin(), direct_out.end(), bytes_a.begin()));
         SEPPIA_TEST_CHECK(std::equal(cached_out.begin(), cached_out.end(), bytes_a.begin()));
+#else
+        const auto initial = os::file_version(file_p);
+        SEPPIA_TEST_CHECK(initial.has_value());
+        os::atomic_replace(repl_p, file_p, false);
+        const auto replacement = os::file_version(file_p);
+        SEPPIA_TEST_CHECK(replacement && *replacement != *initial);
+        SEPPIA_TEST_EQ(replacement->size_bytes, initial->size_bytes);
+        SEPPIA_TEST_CHECK(replacement->fingerprint() != initial->fingerprint());
+#endif
     }
 
     {

@@ -1,11 +1,15 @@
 #include "models/common/sampler.h"
 
 #include "core/perf.h"
+#include "kernels/head/pruned_unembed.h"
+#include "models/common/footprint.h"
 #include "models/common/logprob_math.h"
+#include "models/common/model.h"
 
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <numeric>
 
 namespace seppia::models {
 namespace {
@@ -23,7 +27,124 @@ struct BumpCalc {
     }
 };
 
+template <class Fn>
+void prepare_slots(ModelRuntime& runtime, int first_slot, int slots, int rows, Fn&& dispatch) {
+    const auto spec = runtime.batch_spec();
+    if (first_slot < 0 || first_slot >= spec.max_slots ||
+        slots < 1 || slots > std::min(spec.max_slots - first_slot, k_max_active_slots) ||
+        rows < slots || rows > k_max_spec_verify_rows || spec.page_tokens < 1) {
+        throw std::invalid_argument("invalid preparation batch");
+    }
+    std::vector<SlotInput> inputs(slots);
+    std::vector<int32_t> pages(rows);
+    std::iota(pages.begin(), pages.end(), 0);
+    const auto clear = [&] {
+        cuda::sync_setup(runtime.stream());
+        for (int i = 0; i < slots; ++i) {
+            runtime.reset_slot(first_slot + i);
+            runtime.set_slot_pages(first_slot + i, {});
+        }
+        cuda::sync_setup(runtime.stream());
+    };
+    try {
+        int offset = 0;
+        int page = 0;
+        for (int i = 0; i < slots; ++i) {
+            const int count = rows / slots + (i < rows % slots);
+            const int need = math::ceil_div(count, spec.page_tokens);
+            if (page + need > spec.mapped_kv_pages) {
+                throw std::logic_error("preparation batch exceeds mapped KV pages");
+            }
+            runtime.reset_slot(first_slot + i);
+            runtime.set_slot_pages(first_slot + i, std::span(pages).subspan(page, need));
+            inputs[i] = {.slot_id = first_slot + i, .draft_tokens = count - 1, .offset_rows = offset};
+            offset += count;
+            page += need;
+        }
+        dispatch(inputs);
+    } catch (...) {
+        clear();
+        throw;
+    }
+    clear();
+}
+
 }  // namespace
+
+void prepare_solo(ModelRuntime& runtime, int rows,
+                  const std::function<void(std::span<const int32_t>)>& dispatch) {
+    prepare_slots(runtime, 0, 1, rows, [&](const auto&) {
+        const std::vector<int32_t> tokens(rows);
+        dispatch(tokens);
+    });
+}
+
+void prepare_batch(ModelRuntime& runtime, WarmBatch batch) {
+    const auto [slots, rows, head, record_taps, use_tree, allow_graph, first_slot] = batch;
+    prepare_slots(runtime, first_slot, slots, rows, [&](std::span<const SlotInput> inputs) {
+        const bool masked = head == WarmHead::masked;
+        const int stride = masked ? math::ceil_div(runtime.vocab_size(), 32) : 0;
+        std::vector<uint32_t> masks(checked::mul(slots, stride), ~uint32_t{0});
+        std::vector<kernels::TreeSpec> trees(use_tree ? slots : 0);
+        std::vector<SlotSampling> sampling(slots);
+        const std::vector<int32_t> drafts(rows - slots);
+        for (int i = 0; i < slots; ++i) {
+            if (use_tree) trees[i] = kernels::make_linear_tree_spec(1 + inputs[i].draft_tokens);
+            if (head == WarmHead::greedy || masked) sampling[i].params.temperature = 0.0f;
+            if (head == WarmHead::topk) sampling[i].params.top_k = kernels::head::pruned::k_max_top_k;
+            sampling[i].has_bitmask = masked;
+        }
+        const auto result = runtime.step_batch({
+            .bucket_slots = slots,
+            .verify_bucket_rows = rows > slots ? rows : 0,
+            .active_slots = slots,
+            .total_rows = rows,
+            .slots = inputs,
+            .sampling = sampling,
+            .draft_token_ids = drafts,
+            .slot_trees = trees,
+            .bitmasks_host = masked ? masks.data() : nullptr,
+            .bitmask_stride_words = stride,
+            .record_taps = record_taps,
+            .allow_graph = allow_graph,
+        });
+        if (std::ranges::any_of(result.slot_errors, [](auto e) { return e != SlotError::none; })) {
+            throw std::runtime_error("invalid decode result during graph preparation");
+        }
+    });
+}
+
+void prepare_decode(ModelRuntime& runtime, int slots, bool fast_head, bool record_taps,
+                    int first_slot) {
+    WarmBatch batch{.slots = slots, .rows = slots, .first_slot = first_slot};
+    prepare_batch(runtime, batch);
+    batch.head = WarmHead::masked;
+    prepare_batch(runtime, batch);
+    if (fast_head) {
+        batch.head = WarmHead::dense;
+        prepare_batch(runtime, batch);
+        batch.head = WarmHead::topk;
+        prepare_batch(runtime, batch);
+    }
+    if (record_taps) {
+        batch.head = WarmHead::greedy;
+        batch.record_taps = true;
+        prepare_batch(runtime, batch);
+    }
+}
+
+void prepare_verify(ModelRuntime& runtime, int slots, int rows, bool fast_head, bool record_taps,
+                    bool use_tree) {
+    prepare_batch(runtime, {slots, rows, WarmHead::greedy, record_taps});
+    if (fast_head) {
+        prepare_batch(runtime, {slots, rows, WarmHead::topk, record_taps});
+        prepare_batch(runtime, {slots, rows, WarmHead::dense, record_taps});
+    }
+    if (use_tree) {
+        prepare_batch(runtime, {slots, rows, WarmHead::greedy, record_taps, true});
+        if (fast_head) prepare_batch(runtime, {slots, rows, WarmHead::topk, record_taps, true});
+    }
+}
 
 void LogitModifier::begin(const PenaltyBuf& buf, const Sampling& sampling,
                           std::span<const int32_t> prompt_ids, Stream stream) {
@@ -217,22 +338,11 @@ void apply_batch_bitmask(const BitmaskBuf& bm, float* logits_dev, int vocab,
 }
 
 std::size_t Sampler::per_slot_state_bytes(int vocab_size) noexcept {
-    if (vocab_size <= 0) return 0;
-    const std::size_t counts = math::align_up(static_cast<std::size_t>(vocab_size) * sizeof(uint32_t),
-                                              k_align);
-    const std::size_t bias = math::align_up(
-        static_cast<std::size_t>(k_max_logit_bias) * (sizeof(int32_t) + sizeof(float)), k_align);
-    const int bm_words = (vocab_size + 31) / 32;
-    const int bm_stride = math::align_up(bm_words, 64);
-    const std::size_t bm = math::align_up(static_cast<std::size_t>(bm_stride) * sizeof(uint32_t),
-                                          k_align);
-    return counts + bias + bm;
+    return sampler_per_slot_state_bytes(vocab_size);
 }
 
 std::size_t Sampler::per_verify_row_bytes(int vocab_size) noexcept {
-    if (vocab_size <= 0) return 0;
-    const auto wb = kernels::head::workspace_bytes(1);
-    return math::align_up(wb.scratch_bytes + sizeof(int32_t) * 2, k_align);
+    return sampler_per_verify_row_bytes(vocab_size);
 }
 
 void Sampler::init(int vocab_size, int max_slots, int max_rows, Stream stream,

@@ -148,7 +148,7 @@ void check_admission(const gpu::ModelFootprint& measured, const Expected& expect
     req.kv_host_mode = tier::HostMode::disabled;
     req.vram_reserve_bytes = 0;
     req.is_vision_explicit = true;
-    const auto base = vram::k_ctx_overhead_bytes + fp.static_dense_bytes + 512;
+    const auto base = fp.static_dense_bytes + 512;
     for (const auto mode : {VisionMode::resident, VisionMode::dynamic}) {
         req.vision_mode = mode;
         const auto threshold = base + (mode == VisionMode::resident ? expected.resident : expected.staged);
@@ -242,7 +242,9 @@ void check_explicit(const fs::path& model, const fs::path& tower) {
             const int rc = cli::run_plan_options(options, true, probe, out, err);
             SEPPIA_TEST_EQ(rc, source == tower ? 0 : 2);
             if (rc == 0) {
-                SEPPIA_TEST_EQ(nlohmann::json::parse(out.str()).at("vision_mode"), gpu::name_of(mode));
+                SEPPIA_TEST_EQ(
+                    nlohmann::json::parse(out.str()).at("vision_mode").get<std::string>(),
+                    gpu::name_of(mode));
             } else {
                 SEPPIA_TEST_CHECK(err.str().find("vision") != std::string::npos);
             }

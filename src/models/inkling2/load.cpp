@@ -1079,9 +1079,7 @@ std::unique_ptr<Weights> load_weights(
     if (verify_pack && !bundle.verify_all_packs()) {
         throw std::runtime_error("inkling2 load: Pack v3 SHA-256 verification failed");
     }
-    std::string gguf_arch;
     if (bundle.container() == weights::Container::gguf) {
-        gguf_arch = std::string(bundle.gguf()->kv_string("general.architecture").value_or(""));
         validate_gguf_metadata(*bundle.gguf());
     }
 
@@ -1109,26 +1107,11 @@ std::unique_ptr<Weights> load_weights(
               cached.has_value() ? &(*cached) : nullptr);
 
     const checkpoint::TensorInfo& emb = ld.require_role(TensorRole::embed);
-    const std::size_t emb_row_bytes =
-        is_float_storage(emb.storage)
-            ? static_cast<std::size_t>(k_hidden) * (emb.storage == weights::Storage::f32 ? 4u : 2u)
-            : [&] {
-                  const auto rb = weights::storage_bytes(emb.storage, k_hidden, 1);
-                  SEPPIA_CHECK(rb.has_value(), "weights: invalid embed block size");
-                  return *rb;
-              }();
-    const int emb_rows = static_cast<int>(emb.bytes / emb_row_bytes);
+    const auto [emb_row_bytes, emb_rows] = embedding_shape(emb);
 
     std::unique_ptr<lora::Stack> lora_stack;
     if (!loras.empty()) {
-        std::vector<lora::File> lfiles;
-        lfiles.reserve(loras.size());
-        for (const auto& [path, scale] : loras) {
-            lfiles.push_back(lora::File{path, scale, lora::Apply::fold});
-        }
-        const std::vector<lora::Linear> linears = lora_linears(emb_rows);
-        lora_stack = std::make_unique<lora::Stack>(
-            lora::open(lfiles, linears, lora_policy(gguf_arch)));
+        lora_stack = std::make_unique<lora::Stack>(open_adapters(bundle, emb_rows, loras));
         ld.set_lora(lora_stack.get());
     }
 

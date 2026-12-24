@@ -513,6 +513,9 @@ Json ChatService::live_stats_json() const {
             LiveStats live = *s.live;
             if (!s.id.empty()) live.model_id = s.id;
             if (live.max_ctx_tokens <= 0) live.max_ctx_tokens = s.max_model_len;
+            if (live.memory_map.tiers.empty()) {
+                if (auto mm = router_.memory_map(s.id)) live.memory_map = std::move(*mm);
+            }
             const int device_index = s.device_indices.empty() ? 0 : s.device_indices[0];
             out = stats_json(live, s.queue, nullptr, device_index);
             out["sampling_defaults"] = sampling_defaults_json(s.sampling_defaults);

@@ -255,12 +255,9 @@ weights::Dense upload_gguf_nvfp4_dense_parts(
                                    static_cast<cudaStream_t>(stream)));
     }
 
-    const std::size_t row_working_bytes = src_row_bytes + code_row_bytes + scale_row_bytes;
-    const int chunk_rows = static_cast<int>(
-        std::clamp<std::size_t>(k_nvfp4_chunk_bytes / std::max<std::size_t>(1u, row_working_bytes),
-                                1u, static_cast<std::size_t>(copy_rows_total)));
-    std::vector<uint8_t> codes_buf(static_cast<std::size_t>(chunk_rows) * code_row_bytes);
-    std::vector<uint8_t> scales_buf(static_cast<std::size_t>(chunk_rows) * scale_row_bytes);
+    const auto [chunk_rows, chunk_codes, chunk_scales] = nvfp4_chunk(copy_rows_total, cols);
+    std::vector<uint8_t> codes_buf(chunk_codes);
+    std::vector<uint8_t> scales_buf(chunk_scales);
 
     int dst_row = 0;
     for (const TensorUploadPart& part : parts) {
@@ -338,15 +335,10 @@ void dequant_gguf_nvfp4_rows_to_bf16(const checkpoint::Bundle& bundle,
 
     const std::size_t code_row_bytes = static_cast<std::size_t>(cols / 2);
     const std::size_t scale_row_bytes = static_cast<std::size_t>(cols / k_nvfp4_subblock_elems);
-    const std::size_t row_working_bytes = src_row_bytes + code_row_bytes + scale_row_bytes;
-    const int chunk_rows = static_cast<int>(std::clamp<std::size_t>(
-        k_nvfp4_chunk_bytes / std::max<std::size_t>(1u, row_working_bytes), 1u,
-        static_cast<std::size_t>(rows)));
-    const std::size_t chunk_code_bytes = static_cast<std::size_t>(chunk_rows) * code_row_bytes;
-    const std::size_t chunk_scale_bytes = static_cast<std::size_t>(chunk_rows) * scale_row_bytes;
-    const std::size_t code_aligned = math::align_up(chunk_code_bytes, std::size_t{256});
-    auto* stage_base = static_cast<std::byte*>(
-        alloc_stage(code_aligned + math::align_up(chunk_scale_bytes, std::size_t{256})));
+    const auto [chunk_rows, chunk_code_bytes, chunk_scale_bytes] = nvfp4_chunk(rows, cols);
+    const auto code_aligned = checked::align_up(chunk_code_bytes, k_align_bytes);
+    const DensePlanes chunk{chunk_code_bytes, chunk_scale_bytes};
+    auto* stage_base = static_cast<std::byte*>(alloc_stage(chunk.reserved_bytes()));
 
     const float global_scale = read_gguf_nvfp4_dense_scale(bundle, tensor.name);
     std::vector<uint8_t> codes(chunk_code_bytes);

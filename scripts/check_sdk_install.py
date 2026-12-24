@@ -19,7 +19,7 @@ set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
-find_package(Seppia REQUIRED)
+find_package(Seppia 0.8.4 EXACT REQUIRED)
 
 add_executable(consumer main.cpp)
 target_link_libraries(consumer PRIVATE seppia::sdk)
@@ -39,6 +39,18 @@ def build_consumer_cpp(headers: list[str]) -> str:
 #include <cstdio>
 
 int main() {{
+    using namespace seppia::gpu;
+    Snapshot snapshot{{}};
+    Limit card{{}};
+    card.resource = {{ResourceKind::device, 3}};
+    card.account.free_bytes = 12;
+    card.account.floor_bytes = 2;
+    snapshot.limits.push_back(card);
+    PhaseCost acquire{{Phase::prepare, 1, card.resource, 10}};
+    if (!plan_memory(snapshot, std::span(&acquire, 1))) return 2;
+    ++acquire.acquire_bytes;
+    const auto rejected = plan_memory(snapshot, std::span(&acquire, 1));
+    if (rejected.status != FitStatus::exhausted || rejected.shortfall_bytes != 1) return 3;
     seppia::gpu::Facts facts{{}};
     facts.cc_major = 8;
     facts.cc_minor = 9;
@@ -61,11 +73,48 @@ int main() {{
 """
 
 
+def check_crossed_sdk(root: Path, previous_build: Path, current: Path) -> None:
+    previous = root / "previous"
+    subprocess.run(["cmake", "--install", str(previous_build), "--config", "Release",
+                    "--component", "sdk", "--prefix", str(previous)], check=True)
+    for headers in (previous, current):
+        source = root / f"abi-{headers.name}"
+        source.mkdir(exist_ok=True)
+        call = ("plan_memory({}, {}, {}, {}).is_feasible" if headers == previous
+                else "bool(plan_memory(Snapshot{}, {}))")
+        (source / "main.cpp").write_text(
+            '#include "seppia/memory_plan.h"\nusing namespace seppia::gpu;\n'
+            f"int main() {{ return {call}; }}\n", encoding="utf-8")
+        (source / "CMakeLists.txt").write_text(
+            CONSUMER_CMAKE.replace("Seppia 0.8.4 EXACT REQUIRED", "Seppia REQUIRED") +
+            f'target_include_directories(consumer BEFORE PRIVATE "{headers.as_posix()}/include")\n',
+            encoding="utf-8")
+        for libraries in (previous, current):
+            out = source / libraries.name
+            subprocess.run(["cmake", "-S", str(source), "-B", str(out),
+                            f"-DCMAKE_PREFIX_PATH={libraries}", "-DCMAKE_BUILD_TYPE=Release"], check=True)
+            result = subprocess.run(["cmake", "--build", str(out), "--config", "Release"],
+                                    capture_output=True, text=True)
+            if headers == libraries:
+                if result.returncode:
+                    raise RuntimeError(result.stdout + result.stderr)
+            else:
+                log = result.stdout + result.stderr
+                if not result.returncode or not any(
+                    "plan_memory" in line and any(marker in line for marker in
+                        ("undefined reference", "LNK2019", "LNK2001", "undefined symbol"))
+                    for line in log.splitlines()
+                ):
+                    raise RuntimeError(f"expected a plan_memory link failure, got {log}")
+            print(f"SDK ABI headers={headers} libraries={libraries} passed")
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Verify Seppia CMake install() & downstream C++20 SDK consumer")
     ap.add_argument("--build", required=True, help="Configured & built Seppia CMake build directory")
     ap.add_argument("--prefix", default=None, help="Install prefix (default: temporary directory)")
     ap.add_argument("--keep", action="store_true", help="Do not delete prefix/consumer dir after run")
+    ap.add_argument("--previous-build", type=Path, help="Older beta build for crossed ABI link tests")
     args = ap.parse_args(argv)
 
     build_dir = Path(args.build).resolve()
@@ -135,6 +184,8 @@ def main(argv: list[str] | None = None) -> int:
         if not exe.is_file():
             exe = consumer_bld / "Release" / ("consumer.exe" if sys.platform == "win32" else "consumer")
         proc = subprocess.run([str(exe)], check=True, capture_output=True, text=True)
+        if args.previous_build:
+            check_crossed_sdk(work_root, args.previous_build.resolve(), install_prefix)
         print(f"SDK INSTALL CHECK OK ({len(installed_headers)} headers): {proc.stdout.strip()}")
         return 0
     finally:

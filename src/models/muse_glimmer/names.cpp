@@ -3,9 +3,12 @@
 #include "models/common/nvfp4_reorder.h"
 #include "models/common/weight_layout.h"
 
+#include <algorithm>
+#include <array>
 #include <charconv>
 #include <stdexcept>
 #include <utility>
+#include <vector>
 
 namespace seppia::models::muse_glimmer {
 namespace {
@@ -150,6 +153,80 @@ std::optional<MappedKey> map_layer_rest(int layer_idx, std::string_view rest, Hf
         .is_scale = split->is_scale,
         .is_input_scale = split->is_input_scale,
     };
+}
+
+struct LoraAliasCtx {
+    const ArchParams* arch = nullptr;
+    bool fuse_qkvg = false;
+    bool fuse_gate_up = false;
+};
+
+std::optional<lora::Alias> resolve_muse_lora_alias(const void* ctx_ptr,
+                                                   std::string_view raw_key) {
+    const auto* ctx = static_cast<const LoraAliasCtx*>(ctx_ptr);
+    if (ctx == nullptr || ctx->arch == nullptr) return std::nullopt;
+    const ArchParams& arch = *ctx->arch;
+
+    std::string_view s = lora::strip_weight_suffix(lora::strip_prefixes(raw_key));
+    constexpr std::string_view k_canon = "model.language_model.layers.";
+    constexpr std::string_view k_legacy = "model.layers.";
+    constexpr std::string_view k_short = "layers.";
+    std::string_view rest;
+    if (s.starts_with(k_canon)) {
+        rest = s.substr(k_canon.size());
+    } else if (s.starts_with(k_legacy)) {
+        rest = s.substr(k_legacy.size());
+    } else if (s.starts_with(k_short)) {
+        rest = s.substr(k_short.size());
+    } else {
+        if (s == "model.language_model.embed_tokens" || s == "model.embed_tokens" ||
+            s == "embed_tokens") {
+            return lora::Alias{"embed_tokens", 0, false};
+        }
+        if (s == "lm_head") {
+            return lora::Alias{"lm_head", 0, false};
+        }
+        return std::nullopt;
+    }
+
+    int layer = 0;
+    std::string_view sub;
+    if (!parse_prefix_index(rest, "", layer, sub) || layer >= arch.num_layers) return std::nullopt;
+    const std::string lp = "layers." + std::to_string(layer) + ".";
+    const int q_dim = arch.q_dim();
+    const int kv_dim = arch.kv_dim();
+
+    if (sub == "self_attn.q_proj") {
+        return ctx->fuse_qkvg ? lora::Alias{lp + "qkvg", 0, false}
+                              : lora::Alias{lp + "q_proj", 0, false};
+    }
+    if (sub == "self_attn.k_proj") {
+        return ctx->fuse_qkvg ? lora::Alias{lp + "qkvg", q_dim, false}
+                              : lora::Alias{lp + "k_proj", 0, false};
+    }
+    if (sub == "self_attn.v_proj") {
+        return ctx->fuse_qkvg ? lora::Alias{lp + "qkvg", q_dim + kv_dim, false}
+                              : lora::Alias{lp + "v_proj", 0, false};
+    }
+    if (sub == "self_attn.gate_proj") {
+        return ctx->fuse_qkvg ? lora::Alias{lp + "qkvg", q_dim + 2 * kv_dim, false}
+                              : lora::Alias{lp + "gate_proj", 0, false};
+    }
+    if (sub == "self_attn.o_proj") {
+        return lora::Alias{lp + "o_proj", 0, false};
+    }
+    if (sub == "mlp.gate_proj") {
+        return ctx->fuse_gate_up ? lora::Alias{lp + "gate_up", 0, false}
+                                 : lora::Alias{lp + "mlp_gate", 0, false};
+    }
+    if (sub == "mlp.up_proj") {
+        return ctx->fuse_gate_up ? lora::Alias{lp + "gate_up", arch.inter_size, false}
+                                 : lora::Alias{lp + "mlp_up", 0, false};
+    }
+    if (sub == "mlp.down_proj") {
+        return lora::Alias{lp + "mlp_down", 0, false};
+    }
+    return std::nullopt;
 }
 
 }  // namespace
@@ -331,6 +408,78 @@ bool can_fuse_parts(const checkpoint::Bundle& bundle, std::span<const std::strin
         }
     }
     return true;
+}
+
+WeightNames::WeightNames(const checkpoint::Bundle& bundle, const ArchParams& arch)
+    : gguf(bundle.container() == weights::Container::gguf) {
+    if (!gguf) {
+        const auto all_names = bundle.names();
+        keys_ = build_safetensors_key_map(all_names, arch);
+        has_vision = std::ranges::any_of(all_names, is_vision_key);
+    }
+    for (int l = 0; l < arch.num_layers; ++l) {
+        const std::array<std::string, 4> qkvg_names{
+            layer(l, "self_attn.q_proj.weight", "attn_q.weight"),
+            layer(l, "self_attn.k_proj.weight", "attn_k.weight"),
+            layer(l, "self_attn.v_proj.weight", "attn_v.weight"),
+            layer(l, "self_attn.gate_proj.weight", "attn_gate.weight"),
+        };
+        if (!can_fuse_parts(bundle, qkvg_names, false)) fuse_qkvg = false;
+        const std::array<std::string, 2> gu_names{
+            layer(l, "mlp.gate_proj.weight", "ffn_gate.weight"),
+            layer(l, "mlp.up_proj.weight", "ffn_up.weight"),
+        };
+        if (!can_fuse_parts(bundle, gu_names, true)) fuse_gate_up = false;
+    }
+}
+
+std::string WeightNames::resolve(std::string_view hf, std::string_view gguf_name) const {
+    if (gguf) return std::string(gguf_name);
+    if (const auto it = keys_.find(std::string(hf)); it != keys_.end()) return it->second;
+    return std::string(hf);
+}
+
+std::string WeightNames::layer(int index, std::string_view hf_suffix,
+                               std::string_view gguf_suffix) const {
+    return resolve("model.language_model.layers." + std::to_string(index) + "." +
+                       std::string(hf_suffix),
+                   gguf_block_key(index, gguf_suffix));
+}
+
+lora::Stack open_adapters(const ArchParams& arch, const WeightNames& names,
+                          lora::AdapterFiles files) {
+    std::vector<lora::Linear> linears;
+    const int h = arch.hidden;
+    const int q = arch.q_dim();
+    const int kv = arch.kv_dim();
+    const int qkvg = arch.qkvg_dim();
+    const int inter = arch.inter_size;
+    linears.push_back({"embed_tokens", arch.vocab_size, h, arch.vocab_size, false, 0});
+    linears.push_back({"lm_head", arch.vocab_size, h, arch.vocab_size, false, 0});
+    for (int l = 0; l < arch.num_layers; ++l) {
+        const std::string lp = "layers." + std::to_string(l) + ".";
+        if (names.fuse_qkvg) {
+            linears.push_back({lp + "qkvg", qkvg, h, qkvg, false, 0});
+        } else {
+            linears.push_back({lp + "q_proj", q, h, q, false, 0});
+            linears.push_back({lp + "k_proj", kv, h, kv, false, 0});
+            linears.push_back({lp + "v_proj", kv, h, kv, false, 0});
+            linears.push_back({lp + "gate_proj", q, h, q, false, 0});
+        }
+        linears.push_back({lp + "o_proj", h, q, h, false, 0});
+        if (names.fuse_gate_up) {
+            linears.push_back({lp + "gate_up", 2 * inter, h, 2 * inter, false, 0});
+        } else {
+            linears.push_back({lp + "mlp_gate", inter, h, inter, false, 0});
+            linears.push_back({lp + "mlp_up", inter, h, inter, false, 0});
+        }
+        linears.push_back({lp + "mlp_down", h, inter, h, false, 0});
+    }
+    const LoraAliasCtx aliases{&arch, names.fuse_qkvg, names.fuse_gate_up};
+    lora::KeyPolicy policy{};
+    policy.ctx = &aliases;
+    policy.alias = &resolve_muse_lora_alias;
+    return lora::open_folded(files, linears, std::move(policy));
 }
 
 }  // namespace seppia::models::muse_glimmer

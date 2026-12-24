@@ -4,6 +4,7 @@
 #include "models/common/dflash2_config.h"
 #include "models/common/footprint.h"
 #include "models/common/probe.h"
+#include "models/qwen4/adapters.h"
 #include "models/qwen4/arch.h"
 #include "models/qwen4/ple.h"
 #include "models/qwen4/prompt.h"
@@ -14,6 +15,20 @@
 #include <string_view>
 
 namespace seppia::models::qwen4 {
+
+draft::Kind native_drafter(const checkpoint::Bundle& bundle, const ModelConfig& model) {
+    if (bundle.gguf()) {
+        const auto prefix = "blk." + std::to_string(model.num_layers) + ".nextn.";
+        return bundle.contains(prefix + "eh_proj.weight") && bundle.contains(prefix + "enorm.weight") &&
+                       bundle.contains(prefix + "hnorm.weight")
+                   ? draft::Kind::mtp : draft::Kind::none;
+    }
+    return has_hf_linear(bundle, "mtp.fc_embedding.weight") &&
+                   has_hf_linear(bundle, "mtp.fc_hidden.weight") &&
+                   has_hf_linear(bundle, "mtp.layers.0.self_attn.q_proj.weight")
+               ? draft::Kind::mtp : draft::Kind::none;
+}
+
 namespace {
 
 bool matches_arch(std::string_view lower_arch) noexcept {
@@ -143,7 +158,7 @@ std::size_t estimate_checkpoint_state_bytes(const ModelConfig& cfg, kv::Format k
     return gdn_b + ple_b + seal_b + tail_b;
 }
 
-constexpr TensorNamingSchema k_qwen4_schema = standard_tensor_schema();
+constexpr TensorNamingSchema k_qwen4_schema = standard_tensor_schema(native_drafter);
 
 draft::Kind drafter_for_path(const std::filesystem::path& path) {
     return dflash2::is_dflash2_checkpoint(path) ? draft::Kind::dflash2 : draft::Kind::none;
@@ -156,6 +171,19 @@ void measure_ple(const checkpoint::Bundle& bundle, const ModelConfig& cfg, gpu::
     const auto dim = PleParams::dimensions(cfg).head_dim;
     fp.aux_mmap_bytes = source.bytes;
     fp.supports_ple_ram = can_map_ple(source.shards.front()->storage, dim) && source.rows(dim);
+}
+
+bool is_qwen4_bf16_projection(std::string_view name) noexcept {
+    return name.ends_with(".indexer.index_qk_proj.weight") ||
+           name.ends_with(".indexer.q_proj.weight") || name.ends_with(".indexer.k_proj.weight") ||
+           name.ends_with(".ple.key_proj.weight") || name.ends_with(".ple.value_proj.weight") ||
+           name.ends_with(".ple_key.weight") || name.ends_with(".ple_value.weight") ||
+           name.ends_with(".hc_attn_inject.weight") || name.ends_with(".hc_ffn_inject.weight");
+}
+
+bool is_qwen4_excluded_fp8_repack(std::string_view name) noexcept {
+    return name.starts_with("output_hc_") ||
+           name.find("hyper_connection_mixer") != std::string_view::npos;
 }
 
 gpu::ModelFootprint probe_qwen4_footprint(const FootprintProbeInput& in) {
@@ -186,14 +214,14 @@ gpu::ModelFootprint probe_qwen4_footprint(const FootprintProbeInput& in) {
             if (name.starts_with("output_hc_") || name.find(".hc_attn_") != std::string_view::npos ||
                 name.find(".hc_ffn_") != std::string_view::npos) {
                 if (f32_vector(name)) return model::vector_planes<float>(src.numel());
-                if (bf16_projection(name)) return tensor.encoded();
+                if (bf16_projection(name) || is_qwen4_bf16_projection(name)) return tensor.encoded();
                 const auto fmt = model::resolve_head_format(input.profile.precision.dense, input.facts);
                 return tensor.stacked(fmt, false);
             }
             if (name.ends_with(".input_mix_weight_down.weight") ||
                 name.ends_with(".input_mix_weight_up.weight") ||
                 name.ends_with(".block_inject_weight.weight")) {
-                const bool combined = input.loras.empty() &&
+                const bool combined =
                     stack_float_rows(tensor, bundle, {".input_mix_weight_down.weight",
                                                        ".block_inject_weight.weight"});
                 if (combined && tensor.weight.rows == 0) return {};
@@ -202,11 +230,21 @@ gpu::ModelFootprint probe_qwen4_footprint(const FootprintProbeInput& in) {
                 return tensor.stacked(fmt, false);
             }
         }
-        return stacked_projection_layout(tensor, input, bundle, ScaledProjection::nvfp4, tiles);
+        return stacked_projection_layout(
+            tensor, input, bundle,
+            {.retain_quantized_folds = true,
+             .fold_scratch = k_lora_fold_scratch_bytes,
+             .extra_bf16_projection = is_qwen4_bf16_projection,
+             .extra_fp8_repack_exclude = is_qwen4_excluded_fp8_repack},
+            tiles);
+    };
+    const auto adapters = [&](const checkpoint::Bundle& bundle) {
+        return open_adapters(bundle, cfg, eff.loras,
+                             eff.weight_policy && eff.weight_policy->is_embed_host);
     };
     gpu::ModelFootprint fp = probe_standard_footprint(
         eff, k_qwen4_schema, nullptr, select,
-        {.reload_tied_head = true, .native_host_only = true, .host_table = measure_ple});
+        {.reload_tied_head = true, .native_host_only = true, .host_table = measure_ple}, adapters);
     const int eff_prefill_chunk =
         std::clamp(in.profile.prefill_chunk_tokens, 1, k_max_prefill_chunk_tokens);
     const std::size_t full_prefill_bytes =
@@ -242,18 +280,33 @@ gpu::ModelFootprint probe_qwen4_footprint(const FootprintProbeInput& in) {
                                         : fp.default_kv_format;
     const bool has_ple = cfg.ple_layer_idx >= 0;
     const std::size_t ckpt_bytes = estimate_checkpoint_state_bytes(cfg, probe_kv_fmt, has_ple);
+    constexpr std::size_t k_slot_graph_bytes = std::size_t{48} << 20;
     fp.has_slot_checkpoints = num_gdn_layers(cfg) > 0 || has_ple || kv::is_sealed(probe_kv_fmt);
     fp.bytes_per_checkpoint = fp.has_slot_checkpoints ? ckpt_bytes : std::size_t{0};
-    fp.bytes_per_slot_state = std::max(fp.bytes_per_slot_state, ckpt_bytes);
-    FinalizeReserveInput fin{};
-    fin.model = cfg;
-    fin.kv_fmt = probe_kv_fmt;
-    fin.prefill_chunk_tokens = std::min(eff_prefill_chunk, k_min_vram_clamped_chunk);
-    fin.has_ple = has_ple;
-    fin.enable_spec = in.has_drafter;
-    fin.slot_state_bytes = fp.bytes_per_slot_state;
+    fp.bytes_per_slot_state =
+        std::max(fp.bytes_per_slot_state, ckpt_bytes) +
+        sampler_per_slot_state_bytes(cfg.vocab_size) + k_slot_graph_bytes;
+    const std::size_t verify_row_bytes =
+        estimate_spec_verify_row_bytes(cfg, probe_kv_fmt, has_ple, 0) +
+        sampler_per_verify_row_bytes(cfg.vocab_size);
+    fp.bytes_per_verify_row = verify_row_bytes;
+    const std::size_t hidden_bytes = static_cast<std::size_t>(std::max(1, cfg.hidden));
+    const std::size_t decode_bytes =
+        std::max<std::size_t>(std::size_t{144} << 20, hidden_bytes * 16384u);
+    std::size_t ple_dev_bytes = 0;
+    if (has_ple) {
+        const std::size_t ple_dim =
+            static_cast<std::size_t>(cfg.ple_embed_dim > 0 ? cfg.ple_embed_dim : k_ple_embed_dim);
+        const int ple_chunk = std::max(
+            64, std::clamp(std::min(eff_prefill_chunk, k_min_vram_clamped_chunk), 1,
+                           k_max_prefill_chunk_tokens));
+        const std::size_t want_ring = std::min(
+            k_max_ple_ring_bytes, static_cast<std::size_t>(ple_chunk) * ple_dim * sizeof(uint16_t));
+        ple_dev_bytes = 2u * math::align_up(want_ring, std::size_t{256});
+    }
+    const std::size_t mega_rollback_bytes = mega_rollback_arena_bytes(cfg, probe_kv_fmt, has_ple);
     const std::size_t non_prefill_extra =
-        vram::sat_sub(estimate_non_prefill_reserve_bytes(fin), fp.bytes_per_slot_state);
+        vram::sat_add(vram::sat_add(decode_bytes, ple_dev_bytes), mega_rollback_bytes);
     fp.decode_scratch_bytes = std::max(fp.decode_scratch_bytes, non_prefill_extra);
     return fp;
 }
@@ -302,69 +355,6 @@ std::size_t estimate_spec_verify_row_bytes(const ModelConfig& cfg, kv::Format kv
     return gdn_row + ple_row + qsa_row + seal_row + logits_row + taps_row;
 }
 
-std::size_t estimate_non_prefill_reserve_bytes(const FinalizeReserveInput& in) noexcept {
-    const ModelConfig& m = in.model;
-    const std::size_t hidden = static_cast<std::size_t>(std::max(1, m.hidden));
-    const int max_pages = in.max_ctx_tokens > 0
-                              ? math::ceil_div(in.max_ctx_tokens, kernels::attn::k_kv_page_tokens)
-                              : 1;
-    const std::size_t slot0_bytes =
-        in.slot_state_bytes > 0 ? in.slot_state_bytes
-                                : estimate_slot_state_bytes(m, in.kv_fmt, in.has_ple, max_pages);
-    const int base_stash_rows = in.enable_spec ? k_max_decode_m : 1;
-    const std::size_t verify_row_bytes =
-        in.spec_verify_row_bytes > 0
-            ? in.spec_verify_row_bytes
-            : estimate_spec_verify_row_bytes(m, in.kv_fmt, in.has_ple, 0);
-    const std::size_t decode_bytes =
-        in.measured_decode_scratch_bytes > 0
-            ? in.measured_decode_scratch_bytes
-            : std::max<std::size_t>(std::size_t{64} << 20, hidden * 16384u);
-
-    std::size_t ple_dev_bytes = 0;
-    if (in.has_ple) {
-        const std::size_t ple_dim =
-            static_cast<std::size_t>(m.ple_embed_dim > 0 ? m.ple_embed_dim : k_ple_embed_dim);
-        const std::size_t per_tok_bytes = ple_dim * sizeof(uint16_t);
-        const int ple_chunk =
-            std::max(64, std::clamp(in.prefill_chunk_tokens, 1, k_max_prefill_chunk_tokens));
-        const std::size_t want_ring =
-            std::min(k_max_ple_ring_bytes, static_cast<std::size_t>(ple_chunk) * per_tok_bytes);
-        ple_dev_bytes = 2u * math::align_up(want_ring, std::size_t{256});
-    }
-
-    std::size_t total = in.pruned_unembed_bytes;
-    total = vram::sat_add(total, slot0_bytes);
-    total = vram::sat_add(total, static_cast<std::size_t>(base_stash_rows) * verify_row_bytes);
-    total = vram::sat_add(total, decode_bytes);
-    total = vram::sat_add(total, ple_dev_bytes);
-    return total;
-}
-
-int resolve_finalize_prefill_chunk(const FinalizeReserveInput& in) noexcept {
-    int target_chunk = std::clamp(in.prefill_chunk_tokens, 1, k_max_prefill_chunk_tokens);
-    if (in.max_ctx_tokens > 0) target_chunk = std::min(target_chunk, in.max_ctx_tokens);
-    if (in.has_ple && in.ple_max_stage_tokens > 0) {
-        target_chunk = std::min(target_chunk, in.ple_max_stage_tokens);
-    }
-    return clamp_prefill_chunk_to_vram(
-               target_chunk, k_min_vram_clamped_chunk, in.est_free_bytes, in.plan_scratch_bytes,
-               in.pruned_unembed_bytes, in.vram_floor_bytes, estimate_non_prefill_reserve_bytes(in),
-               [&](int c) noexcept { return estimate_prefill_scratch_bytes(c, in.model.hidden); })
-        .chunk_tokens;
-}
-
-std::size_t estimate_finalize_reserve_bytes(const FinalizeReserveInput& in) noexcept {
-    if (in.batch_pool_initialized) return in.pruned_unembed_bytes;
-
-    const int target_chunk = resolve_finalize_prefill_chunk(in);
-    const std::size_t prefill_bytes =
-        in.measured_prefill_scratch_bytes > 0
-            ? in.measured_prefill_scratch_bytes
-            : estimate_prefill_scratch_bytes(target_chunk, in.model.hidden);
-    return vram::sat_add(estimate_non_prefill_reserve_bytes(in), prefill_bytes);
-}
-
 const Family& family() noexcept {
     static constexpr Family k_family{
         .id = ArchFamily::qwen4,
@@ -380,11 +370,14 @@ const Family& family() noexcept {
                 .has_runtime = true,
                 .default_drafter = draft::Kind::mtp,
                 .default_drafter_requires_mtp = true,
+                .supports_native_hybrid = true,
                 .supports_peer_vram_experts = false,
                 .supports_ablation = false,
                 .supports_vision_resident = true,
                 .max_verify_nodes = 16,
                 .max_dflash2_cascade_passes = 2,
+                .batch = {.max_slots = 64, .recommended_max_slots = 32,
+                          .checkpoint_slots = 32, .max_spec_verify_rows = 128},
             },
         .drafter_for_path = &drafter_for_path,
         .probe_vision = &vision::probe_merger,

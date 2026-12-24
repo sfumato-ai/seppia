@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/heap.h"
+#include "core/vmm_layout.h"
 #include "seppia/types.h"
 
 #include <cstddef>
@@ -30,6 +31,7 @@ class VmmReservoir {
     void deposit(std::vector<VmmChunk> chunks) noexcept;
     std::vector<VmmChunk> acquire(int device, std::size_t target_bytes,
                                   std::size_t granularity_bytes);
+    std::vector<VmmChunk> take_all();
     std::size_t trim(std::size_t target_bytes = 0) noexcept;
     void clear() noexcept;
 
@@ -51,6 +53,9 @@ class VmmReservoir {
 };
 
 using KvReservoir = VmmReservoir;
+
+void transfer_vmm(std::span<Heap* const> heaps, std::span<const VmmTarget> targets,
+                  std::vector<VmmChunk>& pool);
 
 void vmm_grow_elastic(Heap& heap, std::size_t target_bytes, VmmReservoir* reservoir = nullptr,
                       std::size_t chunk_bytes = 0);

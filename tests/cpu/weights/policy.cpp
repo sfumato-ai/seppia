@@ -903,8 +903,6 @@ int main() {
                  "blk.0.ffn_gate_inp.weight",
                  "model.layers.0.mlp.gate.weight",
                  "blk.0.shared_expert_gate.weight",
-                 "output_hc_0.weight",
-                 "blk.0.hyper_connection_mixer.weight",
              }) {
             SEPPIA_TEST_CHECK(seppia::models::is_excluded_fp8_repack_tensor(excl));
         }

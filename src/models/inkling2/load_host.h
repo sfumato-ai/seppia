@@ -10,6 +10,14 @@
 
 namespace seppia::models::inkling2 {
 
+struct EmbeddingShape {
+    std::size_t row_bytes;
+    int rows;
+};
+
+EmbeddingShape embedding_shape(const checkpoint::TensorInfo& src);
+lora::Stack open_adapters(const checkpoint::Bundle& bundle, int embed_rows, lora::AdapterFiles files);
+
 const checkpoint::TensorInfo* find_tensor(const checkpoint::Bundle& bundle,
                                           seppia::model::TensorRole role, int layer = -1);
 const checkpoint::TensorInfo& require_tensor(const checkpoint::Bundle& bundle,

@@ -1,366 +1,51 @@
 #pragma once
 
-#include "seppia/draft.h"
-#include "seppia/gpu.h"
-#include "seppia/gpu_facts.h"
-#include "seppia/kv.h"
-#include "seppia/tier.h"
-#include "seppia/types.h"
-#include "seppia/vram.h"
+#include "seppia/admission.h"
 
-#include <array>
 #include <cstddef>
 #include <cstdint>
-#include <optional>
 #include <span>
-#include <string>
-#include <type_traits>
-#include <utility>
 #include <vector>
 
 namespace seppia::gpu {
+inline namespace v084 {
 
-inline constexpr std::size_t k_cublas_prewarm_bytes = std::size_t{180} << 20;
-inline constexpr std::size_t k_dense_fp8_repack_reserve_bytes = std::size_t{564} << 20;
-enum class ExpertBacking : uint8_t {
-    none = 0,
-    pinned_ram = 1,
-    file_mmap = 2,
+using admission::Limit;
+using admission::Resource;
+using admission::ResourceKind;
+
+enum class Phase : uint8_t {
+    load, prepare, fill, prefill, decode, grow, shrink, restore, release,
 };
 
-inline constexpr auto k_expert_backing_names =
-    std::to_array<std::pair<std::string_view, ExpertBacking>>({
-        {"none", ExpertBacking::none},
-        {"pinned_ram", ExpertBacking::pinned_ram},
-        {"file_mmap", ExpertBacking::file_mmap},
-    });
-
-constexpr std::string_view name_of(ExpertBacking backing) noexcept {
-    return lookup_name(k_expert_backing_names, backing);
-}
-
-struct DeviceSnapshot {
-    int device_id = 0;
-    Facts facts{};
-    std::size_t cuda_free_bytes = 0;
-    std::size_t nvml_free_bytes = 0;
-    bool has_nvml_free = false;
-    std::size_t total_vram_bytes = 0;
-    bool is_wddm = false;
-    bool is_unified_memory = false;
-    bool supports_p2p_to_primary = false;
-    bool is_blas_prewarmed = false;
-    bool supports_nvfp4_gemm = false;
-    std::size_t vmm_granularity_bytes = 0;
+struct Snapshot {
+    std::vector<Limit> limits;
+    uint64_t id = 0;
 };
 
-struct HostSnapshot {
-    HostMemInfo mem{};
-    std::size_t pinned_bytes = 0;
-    std::size_t pin_limit_bytes = 0;
-    std::size_t pin_headroom_bytes = 0;
-    std::size_t page_bytes = 4096;
-    bool has_pin_limit_override = false;
-    bool is_windows = false;
-    bool supports_avx2 = false;
-    int usable_physical_cores = 1;
+struct PhaseCost {
+    Phase phase = Phase::load;
+    uint64_t step = 0;
+    Resource resource{};
+    std::size_t acquire_bytes = 0;
+    std::size_t return_bytes = 0;
 };
 
-struct KvFormatFootprint {
-    struct Plane {
-        std::size_t stride_bytes = 0;
-        std::size_t copies = 1;
-    };
+enum class FitStatus : uint8_t { fits, exhausted, unresolved, invalid, overflow };
 
-    int page_tokens = 0;
-    std::size_t fixed_bytes = 0;
-    std::size_t granularity_bytes = 0;
-    Plane keys{}, values{}, auxiliary{}, index{};
+struct Fit {
+    FitStatus status = FitStatus::unresolved;
+    Phase phase = Phase::load;
+    uint64_t step = 0;
+    Resource resource{};
+    std::size_t shortfall_bytes = 0;
+    bool is_ownership = false;
+    Snapshot projection{};
 
-    constexpr KvFormatFootprint() = default;
-    constexpr KvFormatFootprint(int tokens, std::size_t stride, std::size_t fixed = 0) noexcept
-        : page_tokens(tokens), fixed_bytes(fixed), keys{stride, 1} {}
-
-    static constexpr KvFormatFootprint layered(int tokens, std::size_t layers, std::size_t k,
-                                                std::size_t v, std::size_t aux = 0,
-                                                std::size_t pool = 0) noexcept {
-        KvFormatFootprint result;
-        result.page_tokens = tokens;
-        result.keys = {k, layers};
-        result.values = {v, layers};
-        result.auxiliary = {aux, layers};
-        result.index = {pool, layers};
-        return result;
-    }
-
-    constexpr std::optional<std::size_t> extent(int pages, std::size_t granularity) const noexcept {
-        if (pages < 0) return std::nullopt;
-        const auto count = static_cast<std::size_t>(pages);
-        std::size_t total = fixed_bytes;
-        for (const Plane& plane : {keys, values, auxiliary, index}) {
-            if (plane.stride_bytes == 0) continue;
-            if (plane.copies == 0 || count > vram::k_size_max / plane.stride_bytes) {
-                return std::nullopt;
-            }
-            const auto bytes = count * plane.stride_bytes;
-            const auto rem = granularity > 1 ? bytes % granularity : 0;
-            const auto pad = rem ? granularity - rem : 0;
-            const auto available = (vram::k_size_max - total) / plane.copies;
-            if (bytes > available || pad > available - bytes) return std::nullopt;
-            total += (bytes + pad) * plane.copies;
-        }
-        return total;
-    }
-
-    constexpr std::size_t bytes_per_page() const noexcept {
-        const auto bytes = extent(1, 0);
-        return bytes ? *bytes - fixed_bytes : 0;
-    }
-
-    constexpr std::size_t mapped_bytes(int pages) const noexcept {
-        return extent(pages, granularity_bytes).value_or(vram::k_size_max);
-    }
-
-    constexpr int fitting_pages(std::size_t budget, int cap) const noexcept {
-        const auto stride = bytes_per_page();
-        if (cap <= 0 || stride == 0 || budget <= fixed_bytes) return 0;
-        const auto raw = (budget - fixed_bytes) / stride;
-        int hi = raw < static_cast<std::size_t>(cap) ? static_cast<int>(raw) : cap;
-        if (granularity_bytes <= 1) return hi;
-        int lo = 0;
-        while (lo < hi) {
-            const int mid = hi - (hi - lo) / 2;
-            const auto bytes = extent(mid, granularity_bytes);
-            if (bytes && *bytes <= budget) lo = mid;
-            else hi = mid - 1;
-        }
-        return lo;
-    }
+    explicit operator bool() const noexcept { return status == FitStatus::fits; }
 };
 
-struct LayerExpertFootprint {
-    int layer = 0;
-    int experts = 0;
-    int top_k = 0;
-    std::size_t expert_slab_bytes = 0;
-    uint16_t size_class_id = 0;
-    float slot_weight = 1.0f;
-    bool is_resident_preferred = false;
-};
+[[nodiscard]] Fit plan_memory(const Snapshot& snapshot, std::span<const PhaseCost> costs);
 
-struct WorkingSet {
-    std::size_t minimum_bytes = 0;
-    std::size_t preferred_bytes = 0;
-
-    constexpr WorkingSet() = default;
-    constexpr explicit WorkingSet(std::size_t fixed) noexcept : WorkingSet(fixed, fixed) {}
-    constexpr WorkingSet(std::size_t minimum, std::size_t preferred) noexcept
-        : minimum_bytes(minimum), preferred_bytes(preferred) {}
-
-    constexpr std::size_t upgrade_bytes() const noexcept {
-        return preferred_bytes > minimum_bytes ? preferred_bytes - minimum_bytes : 0;
-    }
-};
-
-struct DrafterLayout {
-    WorkingSet storage{};
-    std::size_t neural_slot_bytes = 0;
-    int max_neural_slots = 0;
-    weights::Dense unembed{};
-    std::vector<draft::Placement> choices;
-};
-
-enum class KvBacking : uint8_t { linear, vmm, vmm_when_growing };
-
-struct ModelFootprint {
-    std::size_t static_dense_bytes = 0;
-    std::size_t load_workspace_bytes = 0;
-    std::size_t embed_bytes = 0;
-    std::size_t lm_head_bytes = 0;
-    std::size_t lm_head_q6_bytes = 0;
-    std::size_t pruned_unembed_bytes = 0;
-    std::size_t vision_bytes = 0;
-    std::size_t vision_dynamic_peak_bytes = 0;
-    DrafterLayout drafter{};
-    std::size_t lora_bytes = 0;
-    std::size_t aux_pinned_ram_bytes = 0;
-    std::size_t aux_mmap_bytes = 0;
-    std::size_t embed_host_payload_bytes = 0;
-    bool supports_ple_ram = true;
-
-    constexpr std::size_t embed_host_bytes(std::size_t page_bytes) const noexcept {
-        const auto payload = embed_host_payload_bytes ? embed_host_payload_bytes : embed_bytes;
-        return vram::pin_charge(payload, page_bytes);
-    }
-
-    constexpr std::size_t ple_pin_bytes(std::size_t page_bytes) const noexcept {
-        return vram::pin_charge(aux_mmap_bytes, page_bytes);
-    }
-
-    std::vector<LayerExpertFootprint> moe_layers;
-    std::array<KvFormatFootprint, kv::k_format_count> kv_by_format{};
-    kv::Format default_kv_format = kv::Format::fp8;
-    bool prefer_default_kv_format = false;
-    std::array<kv::Format, kv::k_format_count> kv_fallback{};
-    bool has_slot_checkpoints = false;
-    std::size_t bytes_per_slot_state = 0;
-    std::size_t bytes_per_checkpoint = 0;
-    WorkingSet prefill{};
-    std::size_t decode_scratch_bytes = 0;
-    std::size_t graph_overhead_bytes = 0;
-    std::size_t vmm_plane_overhead_per_layer_bytes = 0;
-    bool has_lowbit_gguf_dense = false;
-    bool has_gguf_quant_dense = false;
-    std::size_t dense_fp8_repack_delta_bytes = 0;
-    bool supports_nvme_experts = false;
-    bool supports_mmap_experts = false;
-    bool supports_cpu_miss_compute = false;
-    KvBacking kv_backing = KvBacking::vmm;
-
-    constexpr bool supports_kv_grow() const noexcept { return kv_backing != KvBacking::linear; }
-    constexpr bool uses_vmm(bool grow) const noexcept {
-        return kv_backing == KvBacking::vmm || (grow && kv_backing == KvBacking::vmm_when_growing);
-    }
-
-    bool supports_embed_host = true;
-    bool supports_tier_parking = true;
-    int max_position_embeddings = 0;
-};
-
-struct PlanRequest {
-    CtxLimit ctx{};
-    int max_batch_slots = 1;
-    bool is_max_batch_explicit = false;
-    int max_decode_m = 1;
-    kv::Format kv_format = kv::Format::fp8;
-    bool is_kv_format_explicit = false;
-    bool kv_grow = true;
-    std::optional<int> kv_pool_tokens;
-    int kv_pool_floor_tokens = 0;
-    tier::HostMode kv_host_mode = tier::HostMode::auto_size;
-    std::size_t kv_host_budget_bytes = 0;
-    std::optional<std::size_t> vram_budget_bytes;
-    std::optional<std::size_t> vram_reserve_bytes;
-    std::optional<std::size_t> moe_host_bytes;
-    std::optional<bool> is_embed_host;
-    VisionMode vision_mode = VisionMode::off;
-    bool has_drafter = false;
-    DenseRepackMode dense_repack = DenseRepackMode::auto_pick;
-    PleIoPreference ple_io = PleIoPreference::auto_pick;
-    std::optional<std::size_t> ple_cache_bytes;
-    std::vector<int> peer_gpu_ids;
-    std::vector<std::pair<int, std::size_t>> reclaim_bytes;
-    SpillMode spill_mode = SpillMode::auto_pick;
-    bool has_dynamic_moe_lora = false;
-    bool lm_head_q6 = false;
-    bool is_vision_explicit = false;
-
-    constexpr CtxLimit context_limit(const ModelFootprint& fp) const noexcept {
-        if (kv_pool_tokens) return {CtxMode::fixed, *kv_pool_tokens};
-        if (ctx.mode == CtxMode::auto_fit && fp.max_position_embeddings > 0 &&
-            fp.max_position_embeddings < ctx.tokens) {
-            return {CtxMode::auto_fit, fp.max_position_embeddings};
-        }
-        return ctx;
-    }
-};
-
-struct LayerExpertPlan {
-    int layer = 0;
-    int fetch_scratch_slots = 0;
-    int primary_vram_slots = 0;
-    int peer_device_id = -1;
-    int peer_vram_slots = 0;
-    int ram_slots = 0;
-    int nvme_slots = 0;
-    bool is_elastic = false;
-};
-
-struct CardAllocation {
-    int device_id = 0;
-    std::size_t vram_floor_bytes = 0;
-    std::size_t static_weights_bytes = 0;
-    std::size_t expert_vram_bytes = 0;
-    std::size_t kv_reserved_bytes = 0;
-    std::size_t kv_initial_mapped_bytes = 0;
-    std::size_t scratch_and_graph_bytes = 0;
-    std::size_t estimated_free_vram_bytes = 0;
-    int expert_slots_total = 0;
-};
-
-struct ResidencySummary {
-    int resident_layers = 0;
-    int total_layers = 0;
-    double resident_ratio = 1.0;
-    bool is_spilled = false;
-};
-
-static_assert(std::is_trivially_copyable_v<ResidencySummary>);
-static_assert(!std::is_polymorphic_v<ResidencySummary>);
-
-struct SpecPlanSummary {
-    bool is_auto = true;
-    draft::Kind kind = draft::Kind::none;
-    int max_verify_nodes = 1;
-    int initial_mtp_depth = 0;
-    weights::DenseFormat drafter_format = weights::DenseFormat::bf16;
-    std::string label;
-};
-
-static_assert(!std::is_polymorphic_v<SpecPlanSummary>);
-
-struct MemoryPlan {
-    bool is_feasible = false;
-    std::optional<draft::Placement> drafter_placement;
-    std::string reject_reason;
-    kv::Format resolved_kv_format = kv::Format::fp8;
-    bool is_embed_host = false;
-    bool dense_fp8_repack = false;
-    std::size_t dense_fp8_repack_bytes = 0;
-    VisionMode vision_mode = VisionMode::off;
-    int fitted_ctx_tokens = 0;
-    std::size_t mem_bw_gbps = 0;
-    int resident_layers = 0;
-    int total_layers = 0;
-    double resident_ratio = 1.0;
-    std::vector<CardAllocation> cards;
-    std::vector<LayerExpertPlan> expert_layers;
-    std::size_t expert_ram_bytes = 0;
-    std::size_t expert_mmap_bytes = 0;
-    std::size_t expert_disjoint_host_bytes = 0;
-    ExpertBacking expert_backing = ExpertBacking::none;
-    bool lm_head_q6 = false;
-    PleIoPreference resolved_ple_io = PleIoPreference::auto_pick;
-    std::size_t ple_host_ram_bytes = 0;
-    int kv_reserved_pages = 0;
-    int kv_initial_mapped_pages = 0;
-    int kv_floor_pages = 0;
-    std::size_t kv_elastic_reclaimable_bytes = 0;
-    KvFormatFootprint kv_layout{};
-    int checkpoint_slots = 0;
-    int recommended_max_slots = 1;
-    std::size_t host_kv_budget_bytes = 0;
-    std::string host_kv_disable_reason;
-    std::size_t runtime_pin_overhead_bytes = 0;
-    SpillMode resolved_spill_mode = SpillMode::gpu;
-    bool has_spilled_experts = false;
-    std::string spill_mode_fallback_reason;
-    std::array<int, kv::k_format_count> max_startable_ctx_by_fmt{};
-    std::optional<SpecPlanSummary> spec_plan;
-};
-
-DeviceSnapshot snapshot_device(int device_id, int primary_device_id = 0,
-                               bool is_blas_prewarmed = false);
-
-ResidencySummary summarize_residency(const MemoryPlan& plan, int total_layers,
-                                     int experts_per_layer = 0) noexcept;
-
-int largest_context(std::size_t avail_bytes, const KvFormatFootprint& kvf,
-                    int cap_tokens = 512000) noexcept;
-
-MemoryPlan plan_memory(std::span<const DeviceSnapshot> devices, const HostSnapshot& host,
-                       const ModelFootprint& footprint, const PlanRequest& req);
-
-std::string format_plan(const MemoryPlan& plan, bool as_json = false);
-
+}  // namespace v084
 }  // namespace seppia::gpu

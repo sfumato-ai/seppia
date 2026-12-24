@@ -1,0 +1,380 @@
+# RTX 4090, CUDA 13.4, 7bc84fbd, 4096-byte host pages. Addresses and identities relabeled.
+trace begin
+trace granule 0 2097152 1 0 0
+trace fence 0 1
+trace reserve 0 67108864 515899392 0 0 0
+trace create 0 1 251658240 1 1 0 0
+trace map 0 67108864 251658240 0 1 0
+trace access 0 67108864 251658240 1 1 0 3
+trace create 0 2 251658240 1 1 0 0
+trace map 0 318767104 251658240 0 2 0
+trace access 0 318767104 251658240 1 1 0 3
+trace create 0 3 2097152 1 1 0 0
+trace map 0 570425344 2097152 0 3 0
+trace access 0 570425344 2097152 1 1 0 3
+trace create 0 4 2097152 1 1 0 0
+trace map 0 572522496 2097152 0 4 0
+trace access 0 572522496 2097152 1 1 0 3
+trace create 0 5 2097152 1 1 0 0
+trace map 0 574619648 2097152 0 5 0
+trace access 0 574619648 2097152 1 1 0 3
+trace create 0 6 4194304 1 1 0 0
+trace map 0 576716800 4194304 0 6 0
+trace access 0 576716800 4194304 1 1 0 3
+trace create 0 7 2097152 1 1 0 0
+trace map 0 580911104 2097152 0 7 0
+trace access 0 580911104 2097152 1 1 0 3
+trace fill 0 67108864 0 251658240 1
+trace fill 0 318767104 0 251658240 1
+trace fill 0 570425344 255 983040 1
+trace fill 0 571408384 0 1769472 1
+trace fill 0 573177856 0 1769472 1
+trace fill 0 574947328 0 3981312 1
+trace fill 0 578928640 0 3981312 1
+trace fill 0 571080704 255 327680 1
+trace fill 0 572588032 0 589824 1
+trace fill 0 574357504 0 589824 1
+trace fill 0 577601536 0 1327104 1
+trace fill 0 581582848 0 1327104 1
+trace reserve 0 583008256 4194304 0 0 0
+trace create 0 8 2097152 1 1 0 0
+trace map 0 583008256 2097152 0 8 0
+trace access 0 583008256 2097152 1 1 0 3
+trace create 0 9 2097152 1 1 0 0
+trace map 0 585105408 2097152 0 9 0
+trace access 0 585105408 2097152 1 1 0 3
+trace fill 0 583008256 0 4194304 1
+trace reserve 0 587202560 2097152 0 0 0
+trace create 0 10 2097152 1 1 0 0
+trace map 0 587202560 2097152 0 10 0
+trace access 0 587202560 2097152 1 1 0 3
+trace fill 0 587202560 0 2097152 1
+trace reserve 0 589299712 4194304 0 0 0
+trace create 0 11 2097152 1 1 0 0
+trace map 0 589299712 2097152 0 11 0
+trace access 0 589299712 2097152 1 1 0 3
+trace create 0 12 2097152 1 1 0 0
+trace map 0 591396864 2097152 0 12 0
+trace access 0 591396864 2097152 1 1 0 3
+trace fill 0 589299712 0 4194304 1
+trace reserve 0 593494016 2097152 0 0 0
+trace create 0 13 2097152 1 1 0 0
+trace map 0 593494016 2097152 0 13 0
+trace access 0 593494016 2097152 1 1 0 3
+trace fill 0 593494016 0 2097152 1
+trace reserve 0 595591168 4194304 0 0 0
+trace create 0 14 2097152 1 1 0 0
+trace map 0 595591168 2097152 0 14 0
+trace access 0 595591168 2097152 1 1 0 3
+trace create 0 15 2097152 1 1 0 0
+trace map 0 597688320 2097152 0 15 0
+trace access 0 597688320 2097152 1 1 0 3
+trace fill 0 595591168 0 4194304 1
+trace reserve 0 599785472 2097152 0 0 0
+trace create 0 16 2097152 1 1 0 0
+trace map 0 599785472 2097152 0 16 0
+trace access 0 599785472 2097152 1 1 0 3
+trace fill 0 599785472 0 2097152 1
+trace reserve 0 629145600 4194304 0 0 0
+trace create 0 17 2097152 1 1 0 0
+trace map 0 629145600 2097152 0 17 0
+trace access 0 629145600 2097152 1 1 0 3
+trace create 0 18 2097152 1 1 0 0
+trace map 0 631242752 2097152 0 18 0
+trace access 0 631242752 2097152 1 1 0 3
+trace fill 0 629145600 0 4194304 1
+trace reserve 0 601882624 2097152 0 0 0
+trace create 0 19 2097152 1 1 0 0
+trace map 0 601882624 2097152 0 19 0
+trace access 0 601882624 2097152 1 1 0 3
+trace fill 0 601882624 0 2097152 1
+trace reserve 0 633339904 4194304 0 0 0
+trace create 0 20 2097152 1 1 0 0
+trace map 0 633339904 2097152 0 20 0
+trace access 0 633339904 2097152 1 1 0 3
+trace create 0 21 2097152 1 1 0 0
+trace map 0 635437056 2097152 0 21 0
+trace access 0 635437056 2097152 1 1 0 3
+trace fill 0 633339904 0 4194304 1
+trace reserve 0 637534208 2097152 0 0 0
+trace create 0 22 2097152 1 1 0 0
+trace map 0 637534208 2097152 0 22 0
+trace access 0 637534208 2097152 1 1 0 3
+trace fill 0 637534208 0 2097152 1
+trace reserve 0 639631360 4194304 0 0 0
+trace create 0 23 2097152 1 1 0 0
+trace map 0 639631360 2097152 0 23 0
+trace access 0 639631360 2097152 1 1 0 3
+trace create 0 24 2097152 1 1 0 0
+trace map 0 641728512 2097152 0 24 0
+trace access 0 641728512 2097152 1 1 0 3
+trace fill 0 639631360 0 4194304 1
+trace reserve 0 643825664 2097152 0 0 0
+trace create 0 25 2097152 1 1 0 0
+trace map 0 643825664 2097152 0 25 0
+trace access 0 643825664 2097152 1 1 0 3
+trace fill 0 643825664 0 2097152 1
+trace reserve 0 645922816 4194304 0 0 0
+trace create 0 26 2097152 1 1 0 0
+trace map 0 645922816 2097152 0 26 0
+trace access 0 645922816 2097152 1 1 0 3
+trace create 0 27 2097152 1 1 0 0
+trace map 0 648019968 2097152 0 27 0
+trace access 0 648019968 2097152 1 1 0 3
+trace fill 0 645922816 0 4194304 1
+trace reserve 0 654311424 2097152 0 0 0
+trace create 0 28 2097152 1 1 0 0
+trace map 0 654311424 2097152 0 28 0
+trace access 0 654311424 2097152 1 1 0 3
+trace fill 0 654311424 0 2097152 1
+trace reserve 0 662700032 4194304 0 0 0
+trace create 0 29 2097152 1 1 0 0
+trace map 0 662700032 2097152 0 29 0
+trace access 0 662700032 2097152 1 1 0 3
+trace create 0 30 2097152 1 1 0 0
+trace map 0 664797184 2097152 0 30 0
+trace access 0 664797184 2097152 1 1 0 3
+trace fill 0 662700032 0 4194304 1
+trace reserve 0 656408576 2097152 0 0 0
+trace create 0 31 2097152 1 1 0 0
+trace map 0 656408576 2097152 0 31 0
+trace access 0 656408576 2097152 1 1 0 3
+trace fill 0 656408576 0 2097152 1
+trace fence 0 1
+trace drain 0
+trace unmap 0 585105408 2097152
+trace release 0 9
+trace drain 0
+trace unmap 0 591396864 2097152
+trace release 0 12
+trace drain 0
+trace unmap 0 597688320 2097152
+trace release 0 15
+trace drain 0
+trace unmap 0 631242752 2097152
+trace release 0 18
+trace drain 0
+trace unmap 0 635437056 2097152
+trace release 0 21
+trace drain 0
+trace unmap 0 641728512 2097152
+trace release 0 24
+trace drain 0
+trace unmap 0 648019968 2097152
+trace release 0 27
+trace drain 0
+trace unmap 0 664797184 2097152
+trace release 0 30
+trace create 0 32 2097152 1 1 0 0
+trace map 0 585105408 2097152 0 32 0
+trace access 0 585105408 2097152 1 1 0 3
+trace fill 0 585105408 0 2097152 1
+trace create 0 33 2097152 1 1 0 0
+trace map 0 591396864 2097152 0 33 0
+trace access 0 591396864 2097152 1 1 0 3
+trace fill 0 591396864 0 2097152 1
+trace create 0 34 2097152 1 1 0 0
+trace map 0 597688320 2097152 0 34 0
+trace access 0 597688320 2097152 1 1 0 3
+trace fill 0 597688320 0 2097152 1
+trace create 0 35 2097152 1 1 0 0
+trace map 0 631242752 2097152 0 35 0
+trace access 0 631242752 2097152 1 1 0 3
+trace fill 0 631242752 0 2097152 1
+trace create 0 36 2097152 1 1 0 0
+trace map 0 635437056 2097152 0 36 0
+trace access 0 635437056 2097152 1 1 0 3
+trace fill 0 635437056 0 2097152 1
+trace create 0 37 2097152 1 1 0 0
+trace map 0 641728512 2097152 0 37 0
+trace access 0 641728512 2097152 1 1 0 3
+trace fill 0 641728512 0 2097152 1
+trace create 0 38 2097152 1 1 0 0
+trace map 0 648019968 2097152 0 38 0
+trace access 0 648019968 2097152 1 1 0 3
+trace fill 0 648019968 0 2097152 1
+trace create 0 24 2097152 1 1 0 0
+trace map 0 664797184 2097152 0 24 0
+trace access 0 664797184 2097152 1 1 0 3
+trace fill 0 664797184 0 2097152 1
+trace fence 0 1
+trace drain 0
+trace unmap 0 656408576 2097152
+trace release 0 31
+trace unreserve 0 656408576 2097152
+trace drain 0
+trace unmap 0 654311424 2097152
+trace release 0 28
+trace unreserve 0 654311424 2097152
+trace drain 0
+trace unmap 0 643825664 2097152
+trace release 0 25
+trace unreserve 0 643825664 2097152
+trace drain 0
+trace unmap 0 637534208 2097152
+trace release 0 22
+trace unreserve 0 637534208 2097152
+trace drain 0
+trace unmap 0 601882624 2097152
+trace release 0 19
+trace unreserve 0 601882624 2097152
+trace drain 0
+trace unmap 0 599785472 2097152
+trace release 0 16
+trace unreserve 0 599785472 2097152
+trace drain 0
+trace unmap 0 593494016 2097152
+trace release 0 13
+trace unreserve 0 593494016 2097152
+trace drain 0
+trace unmap 0 587202560 2097152
+trace release 0 10
+trace unreserve 0 587202560 2097152
+trace drain 0
+trace unmap 0 664797184 2097152
+trace release 0 24
+trace unmap 0 662700032 2097152
+trace release 0 29
+trace unreserve 0 662700032 4194304
+trace drain 0
+trace unmap 0 648019968 2097152
+trace release 0 38
+trace unmap 0 645922816 2097152
+trace release 0 26
+trace unreserve 0 645922816 4194304
+trace drain 0
+trace unmap 0 641728512 2097152
+trace release 0 37
+trace unmap 0 639631360 2097152
+trace release 0 23
+trace unreserve 0 639631360 4194304
+trace drain 0
+trace unmap 0 635437056 2097152
+trace release 0 36
+trace unmap 0 633339904 2097152
+trace release 0 20
+trace unreserve 0 633339904 4194304
+trace drain 0
+trace unmap 0 631242752 2097152
+trace release 0 35
+trace unmap 0 629145600 2097152
+trace release 0 17
+trace unreserve 0 629145600 4194304
+trace drain 0
+trace unmap 0 597688320 2097152
+trace release 0 34
+trace unmap 0 595591168 2097152
+trace release 0 14
+trace unreserve 0 595591168 4194304
+trace drain 0
+trace unmap 0 591396864 2097152
+trace release 0 33
+trace unmap 0 589299712 2097152
+trace release 0 11
+trace unreserve 0 589299712 4194304
+trace drain 0
+trace unmap 0 585105408 2097152
+trace release 0 32
+trace unmap 0 583008256 2097152
+trace release 0 8
+trace unreserve 0 583008256 4194304
+trace drain 0
+trace unmap 0 580911104 2097152
+trace release 0 7
+trace unmap 0 576716800 4194304
+trace release 0 6
+trace unmap 0 574619648 2097152
+trace release 0 5
+trace unmap 0 572522496 2097152
+trace release 0 4
+trace unmap 0 570425344 2097152
+trace release 0 3
+trace unmap 0 318767104 251658240
+trace release 0 2
+trace unmap 0 67108864 251658240
+trace release 0 1
+trace unreserve 0 67108864 515899392
+trace reserve 0 629145600 10485760 0 0 0
+trace create 0 39 4194304 1 1 0 0
+trace map 0 629145600 4194304 0 39 0
+trace access 0 629145600 4194304 1 1 0 3
+trace create 0 40 4194304 1 1 0 0
+trace map 0 633339904 4194304 0 40 0
+trace access 0 633339904 4194304 1 1 0 3
+trace create 0 41 2097152 1 1 0 0
+trace map 0 637534208 2097152 0 41 0
+trace access 0 637534208 2097152 1 1 0 3
+trace reserve 0 639631360 8388608 0 0 0
+trace create 0 42 2097152 1 1 0 0
+trace map 0 639631360 2097152 0 42 0
+trace access 0 639631360 2097152 1 1 0 3
+trace fill 0 633339904 125 1 1
+trace fill 0 637534208 62 1 1
+trace fence 0 1
+trace unmap 0 637534208 2097152
+trace unmap 0 633339904 4194304
+trace malloc 0 608174080 16777216
+trace fill 0 608174080 6 1 1
+trace fill 0 608174336 7 1 1
+trace map 0 641728512 4194304 0 40 0
+trace access 0 641728512 4194304 1 1 0 3
+trace map 0 645922816 2097152 0 41 0
+trace access 0 645922816 2097152 1 1 0 3
+trace copy 0 689963008 641728512 1 2 1
+trace copy 0 689963009 645922816 1 2 1
+trace fence 0 1
+trace free 0 608174080
+trace drain 0
+trace unmap 0 645922816 2097152
+trace release 0 41
+trace unmap 0 641728512 4194304
+trace release 0 40
+trace unmap 0 639631360 2097152
+trace release 0 42
+trace unreserve 0 639631360 8388608
+trace drain 0
+trace unmap 0 629145600 4194304
+trace release 0 39
+trace unreserve 0 629145600 10485760
+trace malloc 0 629145600 20493
+trace fill 0 629145600 1 16384 1
+trace fill 0 629161984 2 4109 1
+trace fence 0 1
+trace fill 0 629145600 3 8192 1
+trace malloc 0 629166592 12289
+trace fill 0 629166592 4 4097 1
+trace mmap 0 683671552 16384 0 0 0
+trace pin 0 683675648 8192 3
+trace unpin 0 683675648
+trace pin 0 683671552 16384 3
+trace alias 0 683671552 683671552 0
+trace host 0 631242752 8192 3
+trace alias 0 631242752 631242752 0
+trace fill 0 631242752 5 4096 1
+trace fence 0 1
+trace truncate 0 8 1 8192
+trace write 0 8 1 4096 683671552 4096 4096
+trace truncate 0 8 1 8185
+trace mmap 0 677380096 8185 0 8 1
+trace mmap 0 671358976 270336 0 0 0
+trace pin 0 671358976 270336 3
+trace alias 0 671358976 671358976 0
+trace mmap 0 671088640 270336 0 0 0
+trace pin 0 671088640 270336 3
+trace alias 0 671088640 671088640 0
+trace copy 0 629170944 671358976 4089 1 1
+trace fence 0 1
+trace fence 0 1
+trace copy 0 631242752 629170944 4089 2 1
+trace fence 0 1
+trace unpin 0 671358976
+trace munmap 0 671358976 270336
+trace unpin 0 671088640
+trace munmap 0 671088640 270336
+trace munmap 0 677380096 8185
+trace unhost 0 631242752
+trace unpin 0 683671552
+trace munmap 0 683671552 16384
+trace free 0 629166592
+trace free 0 629145600
+trace end

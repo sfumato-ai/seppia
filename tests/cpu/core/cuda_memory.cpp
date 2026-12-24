@@ -1,3 +1,4 @@
+#include "core/capacity.h"
 #include "core/heap.h"
 #include "core/memory.h"
 #include "core/os.h"
@@ -7,11 +8,14 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <atomic>
+#include <barrier>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
 #include <new>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -23,6 +27,42 @@ bool has_cuda_device() noexcept {
     if (!cuda::has_driver()) return false;
     int count = 0;
     return cudaGetDeviceCount(&count) == cudaSuccess && count > 0;
+}
+
+void test_host_grants() {
+    using namespace admission;
+    auto& ledger = cuda::memory_ledger();
+    const auto page = os::page_size_bytes();
+    const auto check = [&](std::size_t bytes) {
+        for (const auto& limit : ledger.snapshot().limits) {
+            const auto& account = limit.account;
+            SEPPIA_TEST_EQ(account.pending_bytes, 0u);
+            SEPPIA_TEST_EQ(account.pending_owned_bytes, 0u);
+            SEPPIA_TEST_EQ(account.owned_bytes, limit.resource.kind == ResourceKind::pin ? 0u : bytes);
+        }
+    };
+    auto source = cuda::PinnedHost::unpinned(page + 1);
+    SEPPIA_TEST_THROWS(source.pin(page, 2), std::out_of_range);
+    SEPPIA_TEST_THROWS(source.pin(page + 1, 1), std::out_of_range);
+    SEPPIA_TEST_THROWS((void)cuda::PinnedHost::unpinned(0), std::invalid_argument);
+    SEPPIA_TEST_THROWS((void)cuda::PinnedHost::unpinned(std::numeric_limits<std::size_t>::max()),
+                       std::overflow_error);
+    check(2 * page);
+    auto destination = cuda::PinnedHost::unpinned(1);
+    check(3 * page);
+    destination = std::move(source);
+    SEPPIA_TEST_CHECK(!source);
+    check(2 * page);
+    destination.unpin();
+    check(2 * page);
+    for (const auto kind : {ResourceKind::ram, ResourceKind::commit}) {
+        const Ledger::Budget budget(ledger, {{{kind}, 0, 3 * page - 1}});
+        SEPPIA_TEST_THROWS((void)cuda::PinnedHost::unpinned(1), Exhausted);
+        check(2 * page);
+    }
+    destination.reset();
+    check(0);
+    ledger.verify();
 }
 
 void test_try_pin_contract() {
@@ -141,112 +181,68 @@ void test_try_pin_contract() {
     }
 }
 
-void test_pin_headroom_trim_retry() {
-    constexpr std::size_t k_gib = std::size_t{1} << 30;
-    constexpr std::size_t k_page_bytes = 4096;
-
+void test_host_refresh() {
+    using namespace admission;
+    auto& ledger = cuda::memory_ledger();
+    constexpr Resource k_ram{ResourceKind::ram};
+    constexpr Resource k_commit{ResourceKind::commit};
+    constexpr Resource k_pin{ResourceKind::pin};
+    cuda::refresh_host_memory();
+    const auto original = ledger.inspect(k_pin)->account.cap_bytes;
+    const auto page = os::page_size_bytes();
     {
-        int measures = 0;
-        int trims = 0;
-        std::string err = "stale";
-        const auto res = cuda::detail::check_pin_headroom_with_trim(
-            4 * k_gib, 2 * k_gib, 0, 16 * k_gib, k_page_bytes,
-            [&]() -> std::optional<std::size_t> {
-                ++measures;
-                return 16 * k_gib;
-            },
-            [&] { ++trims; }, &err);
-        SEPPIA_TEST_EQ(res, cuda::detail::PinCheckResult::ok);
-        SEPPIA_TEST_EQ(measures, 1);
-        SEPPIA_TEST_EQ(trims, 0);
-        SEPPIA_TEST_CHECK(err.empty());
+        const Ledger::Budget budget(ledger, {{k_ram, page, {}}, {k_commit, 2 * page, {}}});
+        ledger.refresh(cuda::observe_memory);
+        SEPPIA_TEST_EQ(ledger.inspect(k_ram)->account.floor_bytes, page);
+        SEPPIA_TEST_EQ(ledger.inspect(k_commit)->account.floor_bytes, 2 * page);
     }
-
+    SEPPIA_TEST_EQ(ledger.inspect(k_ram)->account.floor_bytes, 0u);
+    SEPPIA_TEST_EQ(ledger.inspect(k_commit)->account.floor_bytes, 0u);
     {
-        int measures = 0;
-        int trims = 0;
-        std::string err;
-        const auto res = cuda::detail::check_pin_headroom_with_trim(
-            4 * k_gib, 2 * k_gib, 0, 16 * k_gib, k_page_bytes,
-            [&]() -> std::optional<std::size_t> {
-                ++measures;
-                return std::nullopt;
-            },
-            [&] { ++trims; }, &err);
-        SEPPIA_TEST_EQ(res, cuda::detail::PinCheckResult::ok);
-        SEPPIA_TEST_EQ(measures, 1);
-        SEPPIA_TEST_EQ(trims, 0);
-        SEPPIA_TEST_CHECK(err.empty());
+        test::ScopedEnv disabled("SEPPIA_HOST_PIN_LIMIT_MB", "0");
+        cuda::refresh_host_memory();
+        SEPPIA_TEST_EQ(ledger.inspect(k_pin)->account.cap_bytes.value(), 0u);
+        SEPPIA_TEST_CHECK(!cuda::try_pin(1));
+        SEPPIA_TEST_CHECK(!cuda::try_map(1));
+        SEPPIA_TEST_THROWS((void)cuda::MappedHost(1), Exhausted);
+        auto pageable = cuda::PinnedHost::unpinned(1);
+        SEPPIA_TEST_CHECK(!pageable.pin(0, 1));
+        SEPPIA_TEST_EQ(ledger.inspect(k_ram)->account.owned_bytes, page);
+        SEPPIA_TEST_EQ(ledger.inspect(k_pin)->account.owned_bytes, 0u);
     }
-
+    cuda::refresh_host_memory();
+    SEPPIA_TEST_CHECK(ledger.inspect(k_pin)->account.cap_bytes == original);
+    const bool has_cgroup = os::host_capacity().cgroup_available_bytes.has_value();
+    SEPPIA_TEST_EQ(ledger.inspect({ResourceKind::cgroup}).has_value(), has_cgroup);
+    const auto initial = ledger.snapshot();
+    SEPPIA_TEST_EQ(initial.limits.size(), has_cgroup ? 4u : 3u);
+    for (const auto& scope : initial.limits) {
+        const Ledger::Budget budget(ledger, {{scope.resource, 0, page - 1}});
+        try {
+            (void)cuda::MappedHost(1);
+            SEPPIA_TEST_CHECK(false);
+        } catch (const Exhausted& error) {
+            SEPPIA_TEST_EQ(error.resource, scope.resource);
+            SEPPIA_TEST_EQ(error.shortfall_bytes.value(), 1u);
+        }
+        SEPPIA_TEST_CHECK(!cuda::try_map(1));
+        SEPPIA_TEST_CHECK(!cuda::try_pin(1));
+        for (const auto& limit : ledger.snapshot().limits) {
+            SEPPIA_TEST_EQ(limit.account.owned_bytes, 0u);
+            SEPPIA_TEST_EQ(limit.account.pending_owned_bytes, 0u);
+        }
+    }
     {
-        int measures = 0;
-        int trims = 0;
-        std::string err = "stale";
-        const auto res = cuda::detail::check_pin_headroom_with_trim(
-            4 * k_gib, 2 * k_gib, 0, 16 * k_gib, k_page_bytes,
-            [&]() -> std::optional<std::size_t> {
-                ++measures;
-                return trims == 0 ? 3 * k_gib : 10 * k_gib;
-            },
-            [&] { ++trims; }, &err);
-        SEPPIA_TEST_EQ(res, cuda::detail::PinCheckResult::ok);
-        SEPPIA_TEST_EQ(measures, 2);
-        SEPPIA_TEST_EQ(trims, 1);
-        SEPPIA_TEST_CHECK(err.empty());
+        test::ScopedEnv small_ram("SEPPIA_HOST_RAM_MB", "4");
+        test::ScopedEnv pin_limit("SEPPIA_HOST_PIN_LIMIT_MB", "4");
+        auto first = cuda::PinnedHost::unpinned(std::size_t{3} << 20);
+        cuda::refresh_host_memory();
+        SEPPIA_TEST_CHECK(ledger.inspect(k_ram)->account.free_bytes <= (std::size_t{1} << 20));
+        SEPPIA_TEST_CHECK(!cuda::try_pin(1));
+        SEPPIA_TEST_CHECK(!cuda::try_map(1));
     }
-
-    {
-        int measures = 0;
-        int trims = 0;
-        std::string err;
-        const auto res = cuda::detail::check_pin_headroom_with_trim(
-            4 * k_gib, 2 * k_gib, 0, 16 * k_gib, k_page_bytes,
-            [&]() -> std::optional<std::size_t> {
-                ++measures;
-                return trims == 0 ? 3 * k_gib : 5 * k_gib;
-            },
-            [&] { ++trims; }, &err);
-        SEPPIA_TEST_EQ(res, cuda::detail::PinCheckResult::low_host_ram);
-        SEPPIA_TEST_EQ(measures, 2);
-        SEPPIA_TEST_EQ(trims, 1);
-        SEPPIA_TEST_CHECK(err.find("exceeds available host RAM") != std::string::npos);
-        SEPPIA_TEST_CHECK(err.find("5120.0") != std::string::npos);
-    }
-
-    {
-        int measures = 0;
-        int trims = 0;
-        std::string err;
-        const auto res = cuda::detail::check_pin_headroom_with_trim(
-            4 * k_gib, 2 * k_gib, 14 * k_gib, 16 * k_gib, k_page_bytes,
-            [&]() -> std::optional<std::size_t> {
-                ++measures;
-                return 16 * k_gib;
-            },
-            [&] { ++trims; }, &err);
-        SEPPIA_TEST_EQ(res, cuda::detail::PinCheckResult::pin_quota);
-        SEPPIA_TEST_EQ(measures, 1);
-        SEPPIA_TEST_EQ(trims, 0);
-        SEPPIA_TEST_CHECK(err.find("exceeds host pin limit") != std::string::npos);
-    }
-
-    {
-        int measures = 0;
-        int trims = 0;
-        std::string err;
-        const auto res = cuda::detail::check_pin_headroom_with_trim(
-            4 * k_gib, 2 * k_gib, 14 * k_gib, 16 * k_gib, k_page_bytes,
-            [&]() -> std::optional<std::size_t> {
-                ++measures;
-                return 3 * k_gib;
-            },
-            [&] { ++trims; }, &err);
-        SEPPIA_TEST_EQ(res, cuda::detail::PinCheckResult::low_host_ram);
-        SEPPIA_TEST_EQ(measures, 1);
-        SEPPIA_TEST_EQ(trims, 0);
-        SEPPIA_TEST_CHECK(err.find("exceeds available host RAM") != std::string::npos);
-    }
+    cuda::refresh_host_memory();
+    ledger.verify();
 }
 
 void check_gpu_roundtrip(void* dev_ptr, std::size_t bytes, uint8_t seed) {
@@ -287,9 +283,9 @@ void test_heap_reserve_policy() {
 }
 
 void test_vmm_supported_probe() {
-    SEPPIA_TEST_CHECK(!cuda::vmm_supported(-2));
-    const bool ok = cuda::vmm_supported();
+    SEPPIA_TEST_THROWS((void)cuda::vmm_supported(-2), std::invalid_argument);
     if (has_cuda_device()) {
+        const bool ok = cuda::vmm_supported();
         int dev = 0;
         SEPPIA_TEST_EQ(cudaGetDevice(&dev), cudaSuccess);
         SEPPIA_TEST_EQ(ok, cuda::vmm_supported(dev));
@@ -472,12 +468,63 @@ void test_heap_vmm_lifecycle() {
     SEPPIA_TEST_EQ(heap.used_bytes(), std::size_t{0});
 }
 
+void test_try_map_and_try_pin_concurrent_cap_tsan() {
+    test::ScopedEnv pin_env("SEPPIA_HOST_PIN_LIMIT_MB", "1");
+    test::ScopedEnv headroom_env("SEPPIA_HOST_PIN_HEADROOM_MB", "0");
+    constexpr std::size_t k_cap_bytes = std::size_t{1} << 20;
+    const std::size_t before = cuda::PinnedHost::total_pinned_bytes();
+    constexpr int k_threads = 8;
+    std::barrier gate(k_threads);
+    std::atomic<int> cap_violations{0};
+    std::atomic<int> succeeded{0};
+    std::vector<std::exception_ptr> errors(k_threads);
+    std::vector<std::thread> threads;
+    threads.reserve(k_threads);
+    for (int t = 0; t < k_threads; ++t) {
+        threads.emplace_back([&, t] {
+            try {
+                gate.arrive_and_wait();
+                for (int iter = 0; iter < 64; ++iter) {
+                    if ((t + iter) % 2 == 0) {
+                        auto p = cuda::try_pin(std::size_t{256} << 10, 0);
+                        if (p) succeeded.fetch_add(1, std::memory_order_relaxed);
+                        if (cuda::PinnedHost::total_pinned_bytes() > before + k_cap_bytes) {
+                            cap_violations.fetch_add(1, std::memory_order_relaxed);
+                        }
+                        p.reset();
+                    } else {
+                        auto m = cuda::try_map(std::size_t{256} << 10, 0);
+                        if (m) succeeded.fetch_add(1, std::memory_order_relaxed);
+                        if (cuda::PinnedHost::total_pinned_bytes() > before + k_cap_bytes) {
+                            cap_violations.fetch_add(1, std::memory_order_relaxed);
+                        }
+                        m.reset();
+                    }
+                }
+            } catch (...) {
+                errors[static_cast<std::size_t>(t)] = std::current_exception();
+            }
+        });
+    }
+    for (auto& th : threads) th.join();
+    for (const auto& err : errors) {
+        if (err) std::rethrow_exception(err);
+    }
+    if (has_cuda_device()) {
+        SEPPIA_TEST_CHECK(succeeded.load(std::memory_order_acquire) > 0);
+    }
+    SEPPIA_TEST_EQ(cap_violations.load(std::memory_order_acquire), 0);
+    SEPPIA_TEST_EQ(cuda::PinnedHost::total_pinned_bytes(), before);
+}
+
 }  // namespace
 
 int main() {
     return seppia::test::run("core_cuda_memory", [] {
+        test_host_grants();
         test_try_pin_contract();
-        test_pin_headroom_trim_retry();
+        test_try_map_and_try_pin_concurrent_cap_tsan();
+        test_host_refresh();
         test_heap_reserve_policy();
         test_vmm_supported_probe();
         test_heap_fallback_slab_alloc();

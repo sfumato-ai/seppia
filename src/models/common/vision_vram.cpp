@@ -1,6 +1,8 @@
 #include "models/common/vision_vram.h"
 
+#include "core/capacity.h"
 #include "core/cuda_check.h"
+#include "core/perf.h"
 #include "core/vmm.h"
 #include "models/common/spill_moe.h"
 
@@ -19,14 +21,9 @@ std::optional<std::size_t> query_free_vram(const VisionVramReclaimContext& ctx) 
             return std::nullopt;
         }
     }
-    std::size_t free_bytes = 0;
-    std::size_t total_bytes = 0;
-    if (cudaMemGetInfo(&free_bytes, &total_bytes) != cudaSuccess) {
-        (void)cudaGetLastError();
-        return std::nullopt;
-    }
-    if (total_bytes == 0 || free_bytes > total_bytes) return std::nullopt;
-    return free_bytes;
+    const auto vram_info = cuda::try_device_vram_info();
+    if (!vram_info) return std::nullopt;
+    return vram_info->free_bytes;
 }
 
 }  // namespace
@@ -86,6 +83,10 @@ VisionVramGuard VisionVramGuard::acquire(const VisionVramReclaimContext& ctx,
             prev_lent, ctx.required_floor);
         switch (step.action) {
             case VisionReclaimAction::none:
+                if (step.deficit_bytes > 0) {
+                    perf::state().note("vision_vram_tight",
+                                       "vision VRAM reclaim exhausted; proceeding under tight VRAM");
+                }
                 return guard;
             case VisionReclaimAction::clear_reservoir:
                 ctx.reservoir->clear();
@@ -115,7 +116,6 @@ VisionVramGuard VisionVramGuard::acquire(const VisionVramReclaimContext& ctx,
                 if (ctx.reservoir != nullptr && ctx.reservoir->cached_bytes() > 0) {
                     ctx.reservoir->clear();
                 }
-                if (!ctx.required_floor) return guard;
                 break;
             }
         }

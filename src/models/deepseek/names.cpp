@@ -1,10 +1,14 @@
 #include "models/deepseek/names.h"
 
 #include "core/check.h"
+#include "core/checked.h"
+#include "models/deepseek/probe.h"
 
 #include <array>
 #include <stdexcept>
 #include <string>
+#include <unordered_map>
+#include <utility>
 
 namespace seppia::models::deepseek {
 namespace {
@@ -44,6 +48,23 @@ TensorSlot slot_from(const checkpoint::Bundle& b, std::initializer_list<std::str
                                     stem + ".input_scale",
                                 });
     return s;
+}
+
+using AliasMap = std::unordered_map<std::string, std::string>;
+
+std::optional<lora::Alias> resolve_deepseek_lora_alias(const void* ctx, std::string_view raw_key) {
+    const auto* aliases = static_cast<const AliasMap*>(ctx);
+    if (aliases == nullptr) return std::nullopt;
+    const std::string_view stripped = lora::strip_prefixes(raw_key);
+    const std::string with_w =
+        stripped.ends_with(".weight") ? std::string(stripped) : (std::string(stripped) + ".weight");
+    if (auto it = aliases->find(with_w); it != aliases->end()) {
+        return lora::Alias{it->second, 0, false};
+    }
+    if (auto it = aliases->find(std::string(stripped)); it != aliases->end()) {
+        return lora::Alias{it->second, 0, false};
+    }
+    return std::nullopt;
 }
 
 }  // namespace
@@ -318,6 +339,118 @@ void repack_mxfp4_hf_to_ggml(std::span<const uint8_t> hf_codes, std::span<const 
             dst[1 + j] = static_cast<uint8_t>(lo | (hi << 4));
         }
     }
+}
+
+std::string expert_lora_key(int layer, std::string_view proj) {
+    return "model.layers." + std::to_string(layer) + ".mlp.experts." + std::string(proj) +
+           ".weight";
+}
+
+std::vector<LayerTensorMap> resolve_layers(const checkpoint::Bundle& bundle,
+                                           const ModelConfig& cfg, const Schedule& sched) {
+    const int n_layers = cfg.num_layers;
+    std::vector<LayerTensorMap> layer_maps(checked::narrow<std::size_t>(n_layers));
+    for (int l = 0; l < n_layers; ++l) {
+        layer_maps[static_cast<std::size_t>(l)] = resolve_layer_tensors(
+            bundle, l, sched.is_kv_source(l), sched.is_index_source(l), sched.is_engram_layer(l));
+    }
+    return layer_maps;
+}
+
+lora::Stack open_adapters(const GlobalTensorMap& gm, std::span<const LayerTensorMap> layer_maps,
+                          const ModelConfig& cfg, const Schedule& sched, lora::AdapterFiles files) {
+    const int n_layers = checked::narrow<int>(layer_maps.size());
+    const int d = cfg.hidden;
+    const int v = cfg.vocab_size;
+    AliasMap by_key;
+    std::vector<lora::Linear> linears;
+    auto add_linear = [&](const std::string& key, int rows, int cols,
+                          std::initializer_list<std::string> aliases = {}) {
+        if (key.empty() || rows <= 0 || cols <= 0) return;
+        linears.push_back(lora::Linear{key, rows, cols});
+        by_key[key] = key;
+        by_key[std::string(lora::strip_prefixes(key))] = key;
+        for (const std::string& a : aliases) {
+            if (!a.empty()) by_key[a] = key;
+        }
+    };
+    add_linear(gm.embed.weight, v, d, {"token_embd.weight", "embed_tokens.weight"});
+    if (!gm.lm_head.weight.empty() && gm.lm_head.weight != gm.embed.weight) {
+        add_linear(gm.lm_head.weight, v, d, {"output.weight", "lm_head.weight"});
+    }
+    const int hc = cfg.hc_count;
+    const int hc_rows = checked::narrow<int>(checked::mul(hc, checked::add(2, hc)));
+    auto dim = [](auto x, auto y) { return checked::narrow<int>(checked::mul(x, y)); };
+    const int q_rows = dim(cfg.q_heads, cfg.head_dim);
+    const int o_rows = dim(cfg.o_groups, cfg.o_lora_rank);
+    SEPPIA_CHECK(cfg.o_groups > 0 && q_rows % cfg.o_groups == 0,
+                 "deepseek: invalid adapter output groups");
+    for (int l = 0; l < n_layers; ++l) {
+        const LayerTensorMap& tm = layer_maps[static_cast<std::size_t>(l)];
+        const std::string gp = "blk." + std::to_string(l) + ".";
+        const std::string hp = "layers." + std::to_string(l) + ".";
+        add_linear(tm.hc_attn_fn.weight, hc_rows, dim(hc, d));
+        add_linear(tm.hc_ffn_fn.weight, hc_rows, dim(hc, d));
+        add_linear(tm.wq_a.weight, cfg.q_lora_rank, d,
+                   {gp + "attn_q_a.weight", hp + "self_attn.q_a_proj.weight"});
+        add_linear(tm.wq_b.weight, q_rows, cfg.q_lora_rank,
+                   {gp + "attn_q_b.weight", hp + "self_attn.q_b_proj.weight"});
+        add_linear(tm.wkv_a.weight, cfg.head_dim, d,
+                   {gp + "attn_kv_a_mqa.weight", hp + "self_attn.kv_a_proj_with_mqa.weight"});
+        add_linear(tm.wo_a.weight, o_rows,
+                   q_rows / cfg.o_groups);
+        add_linear(tm.wo_b.weight, d, o_rows,
+                   {gp + "attn_output.weight", hp + "self_attn.o_proj.weight"});
+        if (sched.is_kv_source(l)) {
+            add_linear(tm.compress_kv.weight, cfg.head_dim, d);
+            if (!tm.compress_kv.weight.empty()) {
+                add_linear(tm.compress_gate.weight, cfg.head_dim, d);
+            }
+            add_linear(tm.indexer_wk.weight, cfg.indexer_head_dim, cfg.head_dim);
+        }
+        if (sched.is_kv_source(l) || sched.is_index_source(l)) {
+            add_linear(tm.indexer_wq.weight,
+                       dim(cfg.indexer_q_heads, cfg.indexer_head_dim),
+                       cfg.q_lora_rank);
+            add_linear(tm.indexer_w_proj.weight, cfg.indexer_q_heads, d);
+        }
+        add_linear(tm.router_w.weight, cfg.experts, d,
+                   {gp + "ffn_gate_inp.weight", hp + "mlp.gate.weight"});
+        add_linear(tm.shared_gate.weight, cfg.shared_inter_size, d,
+                   {gp + "ffn_gate_shexp.weight", hp + "mlp.shared_experts.gate_proj.weight"});
+        add_linear(tm.shared_up.weight, cfg.shared_inter_size, d,
+                   {gp + "ffn_up_shexp.weight", hp + "mlp.shared_experts.up_proj.weight"});
+        add_linear(tm.shared_down.weight, d, cfg.shared_inter_size,
+                   {gp + "ffn_down_shexp.weight", hp + "mlp.shared_experts.down_proj.weight"});
+        if (sched.is_engram_layer(l)) {
+            add_linear(tm.engram_wkv.weight, dim(checked::add(hc, 1), d), cfg.ple_embed_dim);
+        }
+        if (cfg.experts > 0) {
+            const std::string k1 = expert_lora_key(l, "gate_proj");
+            const std::string k3 = expert_lora_key(l, "up_proj");
+            const std::string k2 = expert_lora_key(l, "down_proj");
+            linears.push_back(lora::Linear{k1, cfg.inter_size, d, 0, false,
+                                           cfg.experts});
+            linears.push_back(lora::Linear{k3, cfg.inter_size, d, 0, false,
+                                           cfg.experts});
+            linears.push_back(lora::Linear{k2, d, cfg.inter_size, 0, false,
+                                           cfg.experts});
+            by_key[gp + "ffn_gate_exps.weight"] = k1;
+            by_key[gp + "ffn_up_exps.weight"] = k3;
+            by_key[gp + "ffn_down_exps.weight"] = k2;
+            by_key[hp + "mlp.experts.w1.weight"] = k1;
+            by_key[hp + "mlp.experts.w3.weight"] = k3;
+            by_key[hp + "mlp.experts.w2.weight"] = k2;
+            by_key[hp + "mlp.experts.gate_proj.weight"] = k1;
+            by_key[hp + "mlp.experts.up_proj.weight"] = k3;
+            by_key[hp + "mlp.experts.down_proj.weight"] = k2;
+        }
+    }
+    lora::KeyPolicy policy{};
+    policy.ctx = &by_key;
+    policy.alias = &resolve_deepseek_lora_alias;
+    policy.expected_arch = "deepseek_v41";
+    return lora::open_folded(files, linears, std::move(policy));
 }
 
 }  // namespace seppia::models::deepseek

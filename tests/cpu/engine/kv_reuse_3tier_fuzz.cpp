@@ -122,7 +122,6 @@ class StrictKvFuzzRuntime final : public models::ModelRuntime {
     std::span<const int> verify_widths() const noexcept override { return widths_; }
     draft::SharedWeights shared_drafter_weights() const noexcept override { return {}; }
     void bind_drafter(draft::Drafter*) override {}
-    std::size_t finalize_reserve_bytes() const noexcept override { return 0; }
     models::BatchSpec batch_spec() const noexcept override {
         std::lock_guard lk(mu_);
         return spec_;
@@ -193,14 +192,14 @@ class StrictKvFuzzRuntime final : public models::ModelRuntime {
     }
 
     std::size_t pack_pages(std::span<const int32_t> page_ids, std::optional<models::SlotRef>,
-                           void*, std::size_t, std::size_t, Stream) override {
+                           void*, std::size_t, std::size_t, Stream) {
         std::lock_guard lk(mu_);
         check_pages_locked(page_ids);
         return page_ids.size() * 64;
     }
 
     void unpack_pages(std::span<const int32_t> page_ids, std::optional<models::SlotRef>,
-                      const void*, std::size_t, std::size_t, Stream) override {
+                      const void*, std::size_t, std::size_t, Stream) {
         std::lock_guard lk(mu_);
         check_pages_locked(page_ids);
     }

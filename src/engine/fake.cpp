@@ -120,6 +120,11 @@ LiveStats FakeEngine::live_stats() const {
     return stats_;
 }
 
+MemoryMap FakeEngine::memory_map() const {
+    std::lock_guard lock(mu_);
+    return stats_.memory_map;
+}
+
 std::vector<FakeEngine::Call> FakeEngine::calls() const {
     std::lock_guard lock(mu_);
     return calls_;

@@ -1,6 +1,8 @@
 #pragma once
 
+#include "core/checked.h"
 #include "core/os.h"
+#include "gpu/layout.h"
 #include "seppia/expert_types.h"
 
 #include <array>
@@ -20,6 +22,35 @@ namespace seppia::models {
 inline constexpr int k_max_pool_workers = 32;
 inline constexpr int k_spill_max_decode_rows = 32;
 inline constexpr int k_spill_tile_nt = 8;
+inline constexpr int k_spill_prefill_stage_wave_slots = 48;
+inline constexpr std::size_t k_spill_pe128_tail_tokens = 256;
+
+inline std::size_t measure_spill_hybrid_stage_bytes(
+    std::span<const gpu::LayerExpertFootprint> layers, std::span<const int> offloaded_slots) {
+    if (layers.size() != offloaded_slots.size()) {
+        throw std::invalid_argument("spill: layer and offloaded slot counts differ");
+    }
+    std::array<std::size_t, 6> max_miss_plane_bytes{};
+    std::size_t table_bytes = 0;
+    for (std::size_t idx = 0; idx < layers.size(); ++idx) {
+        const gpu::LayerExpertFootprint& layer = layers[idx];
+        const int offloaded = std::min(offloaded_slots[idx], k_spill_prefill_stage_wave_slots);
+        if (offloaded <= 0) continue;
+        for (std::size_t plane_idx = 0; plane_idx < max_miss_plane_bytes.size(); ++plane_idx) {
+            max_miss_plane_bytes[plane_idx] = std::max(
+                max_miss_plane_bytes[plane_idx],
+                checked::mul(offloaded, layer.plane_strides[plane_idx]));
+        }
+        const std::size_t map_elems =
+            checked::add(layer.experts, checked::mul(k_spill_pe128_tail_tokens, layer.top_k));
+        table_bytes = checked::add(table_bytes, checked::mul(map_elems, sizeof(std::int32_t)));
+    }
+    std::size_t total_bytes = table_bytes;
+    for (const std::size_t plane_bytes : max_miss_plane_bytes) {
+        total_bytes = checked::add(total_bytes, checked::mul(2u, plane_bytes));
+    }
+    return total_bytes;
+}
 
 enum class SlotState : uint8_t {
     empty = 0,

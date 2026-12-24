@@ -4,11 +4,8 @@
 #include "core/cuda_check.h"
 #include "core/perf.h"
 #include "kernels/common/tree_spec.h"
-#include "models/common/footprint.h"
 #include "models/common/spec/draft_io.h"
 #include "models/common/spec/round.h"
-#include "seppia/memory_plan.h"
-#include "seppia/vram.h"
 
 #include <cuda_runtime.h>
 
@@ -63,190 +60,67 @@ void Qwen35Runtime::warm_batch_graphs(std::span<const int> slot_buckets,
                                       std::size_t vram_floor_bytes) {
     if (!graphs_enabled_ || !state_->batch_pool_initialized) return;
 
-    constexpr std::size_t k_min_free_bytes = std::size_t{256} << 20;
-    constexpr std::size_t k_post_warm_runtime_slack_bytes = std::size_t{64} << 20;
-    const std::size_t solo_stop_floor = std::max(vram_floor_bytes, k_min_free_bytes);
-    std::size_t batch_stop_floor = vram::sat_add(solo_stop_floor, k_post_warm_runtime_slack_bytes);
-    if (state_->kv_vmm && !batch_spec().has_offloaded_experts &&
-        weights_->moe_cache.has_planes() && state_->mapped_kv_pages < state_->max_kv_pages &&
-        state_->num_full > 0) {
-        const int page_tokens = kernels::attn::k_kv_page_tokens;
-        const int steady_target_pages = std::min(
-            state_->max_kv_pages,
-            state_->mapped_kv_pages + math::ceil_div(gpu::k_kv_grow_steady_tokens, page_tokens));
-        const auto& layout = cfg_.memory_plan.kv_layout;
-        const std::size_t steady_delta = vram::sat_sub(
-            layout.mapped_bytes(steady_target_pages), layout.mapped_bytes(state_->mapped_kv_pages));
-        batch_stop_floor = vram::sat_add(batch_stop_floor, steady_delta);
-    }
-    auto has_headroom = [&](bool is_optional_batch) -> bool {
-        std::size_t free_bytes = 0;
-        std::size_t total_bytes = 0;
-        if (cudaMemGetInfo(&free_bytes, &total_bytes) != cudaSuccess) {
-            (void)cudaGetLastError();
-            return false;
-        }
-        const std::size_t limit_bytes = is_optional_batch ? batch_stop_floor : solo_stop_floor;
-        if (free_bytes < limit_bytes) {
-            if (free_bytes < solo_stop_floor) {
-                perf::state().note("graph_warm_clamped",
-                                   "qwen35: stopped boot batch graph pre-warm at VRAM floor");
+    const bool fast = state_->pruned_unembed.ready ||
+                      kernels::dense::supports_s8tc_q6k_topk(weights_->lm_head, 1, 1);
+    const bool taps = drafter_ && drafter_->has_taps();
+    const bool trees = fast && batch_spec().supports_batch_trees;
+    const Stream stream = stream_.get();
+    step_graphs_.prepare(vram_floor_bytes, [&] {
+        for (int slots : slot_buckets) {
+            if (slots < 1 || slots > state_->max_slots) continue;
+            prepare_decode(*this, slots, fast, taps);
+            if (slots == 1 && state_->max_slots > 1) prepare_decode(*this, 1, fast, taps, 1);
+            for (int rows : verify_row_buckets) {
+                if (rows <= slots || rows > slots * k_max_decode_m ||
+                    step_row_bucket_for(rows) > state_->batch_logits_rows) continue;
+                const bool tree = trees && slots >= 2 && slots <= kernels::k_max_batch_tree_slots &&
+                                  rows >= slots * 4;
+                prepare_verify(*this, slots, rows, fast, taps, tree);
             }
-            return false;
         }
-        return true;
-    };
-
-    struct WarmPair {
-        uint8_t rows = 1;
-        uint8_t slots = 1;
-    };
-    std::vector<WarmPair> pairs;
-    auto push_pair = [&](int raw_rows, int raw_slots) {
-        if (raw_rows <= 0 || raw_slots <= 0) return;
-        const uint8_t br = step_row_bucket_for(raw_rows);
-        if (static_cast<int>(br) > state_->batch_logits_rows) return;
-        const int bs_i = std::min<int>(
-            static_cast<int>(br), models::pick_slot_bucket(raw_slots, state_->max_slots));
-        const auto bs = static_cast<uint8_t>(std::max(1, bs_i));
-        for (const WarmPair& p : pairs) {
-            if (p.rows == br && p.slots == bs) return;
-        }
-        pairs.push_back(WarmPair{br, bs});
-    };
-
-    std::vector<int> unique_slots;
-    for (int s : slot_buckets) {
-        if (s <= 0) continue;
-        const int sb = models::pick_slot_bucket(s, state_->max_slots);
-        if (std::find(unique_slots.begin(), unique_slots.end(), sb) == unique_slots.end()) {
-            unique_slots.push_back(sb);
-        }
-    }
-    if (unique_slots.empty()) {
-        for (int sb : {1, 2, 4, 8}) {
-            if (sb <= state_->max_slots) unique_slots.push_back(sb);
-        }
-    }
-    for (int sb : unique_slots) push_pair(sb, sb);
-    for (int sb : unique_slots) {
-        for (int r : verify_row_buckets) {
-            if (r >= sb && r <= sb * 8) push_pair(r, sb);
-        }
-    }
-
-    const bool has_fast_head =
-        state_->pruned_unembed.ready ||
-        kernels::dense::supports_s8tc_q6k_topk(weights_->lm_head, 1, 1);
-
-    Stream stream = stream_.get();
-    auto warm_key = [&](const StepGraphKey& key, bool is_optional_batch = false) -> bool {
-        if (step_graphs_.entries.size() >= k_step_graph_cache_cap) return false;
-        if (step_graphs_.contains(key)) return true;
-        if (!has_headroom(is_optional_batch)) return false;
-        const BatchStepSlots bs{
-            .slots_dev = state_->sampler.slot_inputs_dev(),
-            .bucket_slots = static_cast<int>(key.bucket_slots),
-            .slot_trees_dev = key.batch_tree() ? state_->dev_batch_trees : nullptr,
-            .slot_rope_deltas_dev = state_->dev_step_in->slot_rope_deltas,
+        if (!fast || !drafter_ || verify_row_buckets.empty() || weights_->embed_on_host ||
+            kv::is_sealed(state_->kv_fmt)) return;
+        const int cap = std::min({state_->batch_logits_rows, state_->gdn_stash_max_rows,
+                                  state_->max_ctx, *std::ranges::max_element(verify_row_buckets)});
+        const auto solo = [&](int rows, StepKind mode, StepHeadKind head) {
+            if (rows > cap) return;
+            const StepGraphKey key{
+                static_cast<uint8_t>(rows), head, mode,
+                current_step_flags(true, false, false, can_overlap_draft_ctx_proj(rows)), 1};
+            prepare_solo(*this, rows, [&](std::span<const int32_t>) {
+                wait_step_in_consumed();
+                StepInDev in{};
+                in.active_rows = rows;
+                in.cur_gdn_bank = state_->pending_gdn.cur_bank ^ 1;
+                in.solo_args.top_k = head == StepHeadKind::pruned_argmax ? 1 : k_graph_top_k;
+                in.solo_args.top_p = 1.0f;
+                std::ranges::fill(in.draft_src_idx, -1);
+                stage_step_in(in, stream);
+                const auto proposal = kernels::make_linear_tree_spec(rows);
+                if (mode == StepKind::solo_drafter_mega) {
+                    CUDA_CHECK(cudaMemcpyAsync(state_->dev_tree_spec, &proposal, sizeof(proposal),
+                                               cudaMemcpyHostToDevice, stream));
+                }
+                (void)run_step_graph(key, true, nullptr, nullptr);
+                cuda::sync_setup(stream);
+            });
         };
-        const BatchStepSlots* bs_ptr = (key.mode == StepKind::batch_verify) ? &bs : nullptr;
-        const auto replay = model::capture_only(step_graphs_, key, stream, [&] {
-            nn::Ctx ctx = nn::Ctx::over(state_->decode_scratch.data(),
-                                        state_->decode_scratch.capacity_bytes(), stream);
-            forward_step(ctx, key, bs_ptr);
-        });
-        if (replay.status == model::GraphReplay::fallback) {
-            perf::state().note("graph_warm_capture_failed",
-                               replay.error ? replay.error
-                                            : "qwen35: boot step graph capture fallback");
-        }
-        return true;
-    };
-
-    const uint8_t base_flags = current_step_flags(true, false, false, false);
-    if (has_fast_head) {
-        for (StepHeadKind hk : {StepHeadKind::pruned_argmax, StepHeadKind::pruned_topk}) {
-            if (!warm_key(StepGraphKey{1, hk, StepKind::linear_decode, base_flags, 1})) return;
-            if (drafter_ != nullptr && !weights_->embed_on_host && !kv::is_sealed(state_->kv_fmt) &&
-                state_->gdn_stash_max_rows >= k_max_decode_m) {
-                if (drafter_->supports_tree_mode()) {
-                    for (int solo_m : {k_evict_tree_m, k_max_decode_m}) {
-                        const uint8_t mflags = current_step_flags(
-                            true, false, false, can_overlap_draft_ctx_proj(solo_m));
-                        if (!warm_key(StepGraphKey{static_cast<uint8_t>(solo_m), hk,
-                                                   StepKind::solo_drafter_mega, mflags, 1})) {
-                            return;
-                        }
-                    }
-                } else {
-                    const int max_linear_m =
-                        std::clamp(drafter_->max_tokens() + 1, 2, k_max_decode_m);
-                    for (int solo_m = 2; solo_m <= max_linear_m; ++solo_m) {
-                        const uint8_t vflags = current_step_flags(
-                            true, false, false, can_overlap_draft_ctx_proj(solo_m));
-                        if (!warm_key(StepGraphKey{static_cast<uint8_t>(solo_m), hk,
-                                                   StepKind::solo_verify_only, vflags, 1})) {
-                            return;
-                        }
-                    }
+        for (StepHeadKind head : {StepHeadKind::pruned_argmax, StepHeadKind::pruned_topk}) {
+            if (drafter_->supports_tree_mode()) {
+                for (int rows : {k_evict_tree_m, k_max_decode_m}) {
+                    solo(rows, StepKind::solo_drafter_mega, head);
                 }
-                for (int wide_rows : {draft::DraftPolicy::k_cascade_bucket_rows, 32}) {
-                    if (wide_rows > state_->gdn_stash_max_rows ||
-                        wide_rows > state_->batch_logits_rows) {
-                        continue;
-                    }
-                    const uint8_t wflags = current_step_flags(
-                        true, false, false, can_overlap_draft_ctx_proj(wide_rows));
-                    if (!warm_key(StepGraphKey{static_cast<uint8_t>(wide_rows), hk,
-                                               StepKind::solo_verify_only, wflags, 1})) {
-                        return;
-                    }
+            } else {
+                const int limit = std::min(drafter_->max_tokens() + 1, k_max_decode_m);
+                for (int rows = 2; rows <= limit; ++rows) {
+                    solo(rows, StepKind::solo_verify_only, head);
                 }
             }
-        }
-    }
-    if (has_fast_head && batch_spec().supports_batch_trees) {
-        const std::array<WarmPair, 5> tree_pairs = {
-            {{16, 2}, {16, 4}, {20, 4}, {24, 4}, {32, 4}}};
-        for (StepHeadKind hk : {StepHeadKind::pruned_argmax, StepHeadKind::pruned_topk}) {
-            for (const WarmPair& tp : tree_pairs) {
-                if (static_cast<int>(tp.slots) > state_->max_slots ||
-                    static_cast<int>(tp.rows) > state_->batch_logits_rows) {
-                    continue;
-                }
-                const uint8_t tflags =
-                    current_step_flags(true, false, false,
-                                       can_overlap_draft_ctx_proj(static_cast<int>(tp.rows))) |
-                    k_step_flag_batch_tree;
-                if (!warm_key(StepGraphKey{tp.rows, hk, StepKind::batch_verify, tflags, tp.slots},
-                              true)) {
-                    return;
-                }
+            for (int rows : {draft::DraftPolicy::k_cascade_bucket_rows, 32}) {
+                solo(rows, StepKind::solo_verify_only, head);
             }
         }
-    }
-    for (StepHeadKind hk :
-         {StepHeadKind::pruned_argmax, StepHeadKind::pruned_topk, StepHeadKind::dense_logits}) {
-        if (hk != StepHeadKind::dense_logits && !has_fast_head) continue;
-        for (const WarmPair& p : pairs) {
-            if (hk != StepHeadKind::dense_logits &&
-                static_cast<int>(p.rows) > kernels::head::pruned::k_max_batch_rows) {
-                continue;
-            }
-            if (hk == StepHeadKind::dense_logits && p.rows > p.slots && p.rows > 16) continue;
-            const bool want_ctx = can_overlap_draft_ctx_proj(static_cast<int>(p.rows));
-            for (bool ctx_proj : {true, false}) {
-                if (ctx_proj && !want_ctx) continue;
-                if (!ctx_proj && want_ctx && p.rows != p.slots) continue;
-                const uint8_t flags = current_step_flags(true, false, false, ctx_proj);
-                if (!warm_key(StepGraphKey{p.rows, hk, StepKind::batch_verify, flags, p.slots},
-                              true)) {
-                    return;
-                }
-            }
-        }
-    }
+    });
 }
 
 SlotSampleResult Qwen35Runtime::sample_slot_logits(int32_t slot_id, const SlotSampling& sampling,
@@ -333,9 +207,7 @@ BatchResult Qwen35Runtime::step_batch(const BatchRequest& req) {
         const SamplerGraphKey sk = state_->sampler.select_graph_key(
             effective_req, state_->pruned_unembed.ready, supports_s8tc);
         const StepHeadKind head_kind = head_kind_from_sampler(sk);
-        const StepGraphKey key{
-            1, head_kind, StepKind::linear_decode,
-            current_step_flags(true, sk.has_modifiers, sk.has_bitmask), 1};
+        const StepGraphKey key{1, head_kind, StepKind::linear_decode, current_step_flags(true), 1};
         if (head_kind != StepHeadKind::pruned_argmax) {
             state_->sampler.stage_request(effective_req, stream);
         }

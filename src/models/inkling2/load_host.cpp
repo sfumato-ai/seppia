@@ -1,6 +1,7 @@
 #include "models/inkling2/load_host.h"
 
 #include "core/check.h"
+#include "core/checked.h"
 #include "models/common/nvfp4_reorder.h"
 #include "models/common/weight_layout.h"
 
@@ -41,6 +42,20 @@ std::string describe_dims(std::span<const int64_t> shape) {
 }
 
 }  // namespace
+
+EmbeddingShape embedding_shape(const checkpoint::TensorInfo& src) {
+    const auto row = weights::storage_bytes(src.storage, k_hidden);
+    SEPPIA_CHECK(row && *row && src.bytes % *row == 0, "weights: invalid embed block size");
+    return {*row, checked::narrow<int>(src.bytes / *row)};
+}
+
+lora::Stack open_adapters(const checkpoint::Bundle& bundle, int embed_rows, lora::AdapterFiles files) {
+    std::string arch;
+    if (const auto* file = bundle.gguf()) {
+        arch = file->kv_string("general.architecture").value_or("");
+    }
+    return lora::open_folded(files, lora_linears(embed_rows), lora_policy(std::move(arch)));
+}
 
 const checkpoint::TensorInfo* find_tensor(const checkpoint::Bundle& bundle, TensorRole role,
                                           int layer) {

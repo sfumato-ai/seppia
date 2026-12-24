@@ -155,10 +155,18 @@ def _probe_cpp(spec: ScaffoldSpec) -> str:
     }[spec.drafter]
     requires_mtp = "true" if spec.drafter in ("mtp", "dspark") else "false"
     vision_resident = "true" if spec.vision else "false"
-    auto_mmproj = "true" if spec.vision else "false"
+    vision_probe_fn = (
+        "vision_host::Layout probe_vision_layout(const checkpoint::Bundle&,\n"
+        "                                        const FootprintProbeInput&) {\n"
+        "    return {};\n"
+        "}\n\n"
+        if spec.vision
+        else ""
+    )
+    vision_probe_field = "        .probe_vision = &probe_vision_layout,\n" if spec.vision else ""
     body = (
         "namespace {\n\n"
-        f"constexpr TensorNamingSchema k_schema = standard_tensor_schema({auto_mmproj});\n\n"
+        "constexpr TensorNamingSchema k_schema = standard_tensor_schema();\n\n"
         "bool matches_arch(std::string_view lower_arch) noexcept {\n"
         f'    return lower_arch.find("{f}") != std::string_view::npos;\n'
         "}\n\n"
@@ -173,6 +181,7 @@ def _probe_cpp(spec: ScaffoldSpec) -> str:
         f"{gguf_body}"
         "    finalize_standard_transformer(nullptr, cfg);\n"
         "}\n\n"
+        f"{vision_probe_fn}"
         "gpu::ModelFootprint compute_footprint(const FootprintProbeInput& in) {\n"
         "    FootprintProbeInput eff = in;\n"
         "    if (eff.config.hidden == 0) eff.config = default_config();\n"
@@ -198,7 +207,13 @@ def _probe_cpp(spec: ScaffoldSpec) -> str:
         "                .supports_ablation = false,\n"
         f"                .supports_vision_resident = {vision_resident},\n"
         "                .max_verify_nodes = 16,\n"
+        "                .batch =\n"
+        "                    BatchSpec{\n"
+        "                        .max_slots = 1,\n"
+        "                        .recommended_max_slots = 1,\n"
+        "                    },\n"
         "            },\n"
+        f"{vision_probe_field}"
         "    };\n"
         "    return k_family;\n"
         "}"
@@ -283,7 +298,7 @@ def _load_host_h(spec: ScaffoldSpec) -> str:
 
         MoeSpillPlan resolve_spill_plan(const gpu::MemoryPlan& plan, const ArchParams& params);
     """
-    return _unit([f"models/{spec.family}/arch.h", "seppia/memory_plan.h"], ["vector"], spec.family, body, header=True)
+    return _unit([f"models/{spec.family}/arch.h", "gpu/layout.h"], ["vector"], spec.family, body, header=True)
 
 
 def _load_host_cpp(spec: ScaffoldSpec) -> str:
@@ -388,7 +403,6 @@ def _internal_h(spec: ScaffoldSpec) -> str:
         "    std::span<const int> verify_widths() const noexcept override { return {}; }\n"
         "    draft::SharedWeights shared_drafter_weights() const noexcept override { return {}; }\n"
         "    void bind_drafter(draft::Drafter* drafter) override { bound_drafter_ = drafter; }\n"
-        "    std::size_t finalize_reserve_bytes() const noexcept override { return 0; }\n"
         "    BatchSpec batch_spec() const noexcept override;\n"
         "    void init_batch_pool(const PoolConfig&) override {}\n"
         "    void warm_batch_graphs(std::span<const int> slot_buckets,\n"
@@ -510,7 +524,7 @@ def _state_cpp(spec: ScaffoldSpec) -> str:
                 if (bucket <= 0) continue;
                 const StepGraphKey key{{.rows = bucket, .flags = 0}};
                 if (state_.step_graphs.contains(key)) continue;
-                (void)model::capture_only(state_.step_graphs, key, s, [&] {{
+                (void)model::prepare_graph(state_.step_graphs, key, s, [&] {{
                     nn::Ctx ctx =
                         nn::Ctx::over(state_.scratch.at(0), state_.scratch.capacity_bytes(), s);
                     forward_step(ctx, bucket);
@@ -857,22 +871,13 @@ def format_registration_snippets(spec: ScaffoldSpec) -> str:
         f"   enum class ArchFamily : uint8_t {{ ..., {f}, }};",
         f'   // k_arch_family_names: {{"{f}", ArchFamily::{f}}},',
         "",
-        "3) src/models/common/registry.cpp:",
-        f'   #include "models/{f}/probe.h"',
-        f"   // Inside families(): {f}::family(),",
-        f"   // Update static_assert: static_assert(k_arch_family_names.size() > static_cast<std::size_t>(ArchFamily::{f}));",
-        "",
-        "4) src/engine/live.cpp:",
-        f'   #include "models/{f}/{f}.h"',
-        f"   // Inside register_builtin_models(): models::{f}::register_family();",
-        "",
-        "5) CMakeLists.txt:",
+        "3) CMakeLists.txt:",
+        f"   # Add {f} to SEPPIA_RUNTIME_FAMILIES to wire both probes and factories.",
         f"   seppia_static_library(seppia_model_{f}_host",
         *host_srcs,
         "   )",
         f"   target_link_libraries(seppia_model_{f}_host PUBLIC seppia_core_host seppia_gpu_host seppia_weights seppia_text)",
         f"   target_link_libraries(seppia_model_{f}_host PRIVATE seppia_models_common_host nlohmann_json::nlohmann_json)",
-        f"   # Also add seppia_model_{f}_host to seppia_models_registry_host (PRIVATE) and seppia_engine_host (PUBLIC).",
         "",
         f"   seppia_static_library(seppia_model_{f}",
         *cuda_srcs,
@@ -880,11 +885,10 @@ def format_registration_snippets(spec: ScaffoldSpec) -> str:
         f"   target_link_libraries(seppia_model_{f} PUBLIC",
         *cuda_libs,
         "   )",
-        f"   # Also add seppia_model_{f} to seppia_engine_cuda (PUBLIC).",
         "",
         f"   seppia_add_test(cpu models_{f} tests/cpu/models/{f}.cpp seppia_model_{f}_host seppia_models_common_host seppia_gpu_host)",
         "",
-        f"6) Golden logit fingerprints (tests/golden/logits/{f}/ & scripts/release_gate_gpu.py):",
+        f"4) Golden logit fingerprints (tests/golden/logits/{f}/ & scripts/release_gate_gpu.py):",
         f"   # Generate independent oracle goldens into tests/golden/logits/{f}/<checkpoint_slug>.json",
         f"   # using scripts/gen_golden_logits.py and register '{f}' in FAMILY_MANIFEST_SLOTS.",
     ])

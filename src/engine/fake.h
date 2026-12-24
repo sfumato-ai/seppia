@@ -80,6 +80,7 @@ class FakeEngine final : public Engine {
     int max_batch() const noexcept override;
     bool set_max_batch_limit(int max_batch) noexcept override;
     LiveStats live_stats() const override;
+    MemoryMap memory_map() const override;
 
     GenerateStats generate(
         const Prompt& prompt, int max_new_tokens, const Sampling& sampling,

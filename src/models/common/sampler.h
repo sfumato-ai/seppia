@@ -19,10 +19,33 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <functional>
 #include <span>
 #include <vector>
 
 namespace seppia::models {
+
+class ModelRuntime;
+
+enum class WarmHead { greedy, dense, topk, masked };
+
+struct WarmBatch {
+    int slots;
+    int rows;
+    WarmHead head = WarmHead::greedy;
+    bool record_taps = false;
+    bool use_tree = false;
+    bool allow_graph = true;
+    int first_slot = 0;
+};
+
+void prepare_batch(ModelRuntime& runtime, WarmBatch batch);
+void prepare_decode(ModelRuntime& runtime, int slots, bool fast_head, bool record_taps,
+                    int first_slot = 0);
+void prepare_verify(ModelRuntime& runtime, int slots, int rows, bool fast_head, bool record_taps,
+                    bool use_tree);
+void prepare_solo(ModelRuntime& runtime, int rows,
+                  const std::function<void(std::span<const int32_t>)>& dispatch);
 
 inline constexpr int k_penalty_chunk_tokens = 1024;
 inline constexpr std::size_t k_penalty_align_bytes = 256;

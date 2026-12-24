@@ -135,7 +135,7 @@ void NemochonkRuntime::allocate_state_core(int max_ctx_tokens, int max_slots, in
     const int init_pages = std::clamp(initial_kv_pages > 0 ? initial_kv_pages : res_pages, 1, res_pages);
     st.max_kv_pages = res_pages;
     st.mapped_kv_pages = init_pages;
-    st.max_ctx = std::max(max_ctx_tokens, res_pages * pt);
+    st.max_ctx = max_ctx_tokens;
     st.mapped_ctx = init_pages * pt;
     st.init_mapped_ctx = st.mapped_ctx;
     st.max_pages_per_slot = math::ceil_div(st.max_ctx, pt);
@@ -528,7 +528,7 @@ void NemochonkRuntime::allocate_state_core(int max_ctx_tokens, int max_slots, in
         st.ev_prefetch_done_ = cuda::Event::create();
     }
     if (st.shared_stream_.get() == nullptr) {
-        st.shared_stream_ = cuda::OwnedStream::create(false);
+        st.shared_stream_ = cuda::OwnedStream::create(true);
         st.ev_shared_start_ = cuda::Event::create();
         st.ev_shared_done_ = cuda::Event::create();
     }
@@ -609,6 +609,12 @@ void NemochonkRuntime::init_batch_pool(const PoolConfig& cfg) {
                         cfg.max_spec_verify_rows);
     state_->batch_pool_initialized = true;
     ensure_taps_buffers();
+    if (weights_->spill_moe == nullptr) {
+        const int chunk = cfg.prefill_chunk_tokens > 0 ? cfg.prefill_chunk_tokens
+                                                       : cfg_.profile.prefill_chunk_tokens;
+        ensure_prefill_scratch(chunk);
+        ensure_prefill_taps_cap(chunk);
+    }
 }
 
 void NemochonkRuntime::ensure_taps_buffers() {
@@ -647,7 +653,8 @@ namespace {
 
 model::ElasticVmmResult run_nemochonk_elastic_kv(State& st, Weights& weights,
                                                  const ModelConfig& model, const RuntimeConfig& cfg,
-                                                 Stream stream, int target_pages, bool is_grow) {
+                                                 Stream stream, int target_pages, bool is_grow,
+                                                 std::function<void()> before_remap) {
     const int pt = kernels::attn::k_kv_page_tokens;
     const KvLayerBytes page_b = single_layer_kv_bytes(st.kv_fmt, pt, model);
     std::vector<model::KvVmmPlane> planes;
@@ -680,6 +687,7 @@ model::ElasticVmmResult run_nemochonk_elastic_kv(State& st, Weights& weights,
         .current_mapped_pages = st.mapped_kv_pages,
         .is_initial_map = false,
         .log_prefix = "nemochonk",
+        .before_remap = std::move(before_remap),
     };
     return is_grow ? model::ElasticVmmController::grow(ctx, target_pages)
                    : model::ElasticVmmController::shrink(ctx, target_pages);
@@ -690,7 +698,8 @@ model::ElasticVmmResult run_nemochonk_elastic_kv(State& st, Weights& weights,
 int NemochonkRuntime::grow_kv_pages(int target_pages) {
     State& st = *state_;
     const model::ElasticVmmResult res =
-        run_nemochonk_elastic_kv(st, *weights_, model_, cfg_, stream_.get(), target_pages, true);
+        run_nemochonk_elastic_kv(st, *weights_, model_, cfg_, stream_.get(), target_pages, true,
+                                 [this] { invalidate_step_graphs(); });
     if (res.graphs_invalidated) invalidate_step_graphs();
     st.mapped_kv_pages = res.mapped_pages;
     st.mapped_ctx = res.mapped_pages * kernels::attn::k_kv_page_tokens;
@@ -701,7 +710,8 @@ int NemochonkRuntime::shrink_kv_pages(int target_pages) {
     State& st = *state_;
     flush_pending_gdp_if_needed(stream_.get());
     const model::ElasticVmmResult res =
-        run_nemochonk_elastic_kv(st, *weights_, model_, cfg_, stream_.get(), target_pages, false);
+        run_nemochonk_elastic_kv(st, *weights_, model_, cfg_, stream_.get(), target_pages, false,
+                                 [this] { invalidate_step_graphs(); });
     if (res.graphs_invalidated) invalidate_step_graphs();
     st.mapped_kv_pages = res.mapped_pages;
     st.mapped_ctx = res.mapped_pages * kernels::attn::k_kv_page_tokens;
@@ -953,22 +963,6 @@ void NemochonkRuntime::finalize_page_unpack(Stream, std::optional<SlotRef> state
         state_slot->id >= 0 && state_slot->id < st.max_slots) {
         st.prev_chunk_last_pos[static_cast<std::size_t>(state_slot->id)] = -1;
     }
-}
-
-std::size_t NemochonkRuntime::pack_pages(std::span<const int32_t> page_ids,
-                                         std::optional<SlotRef> state_slot, void* dst_dev,
-                                         std::size_t dst_cap_bytes, std::size_t byte_offset,
-                                         Stream aux_stream) {
-    return pack_runtime_pages(*this, state_->park_dma, page_ids, state_slot, dst_dev, dst_cap_bytes,
-                              byte_offset, aux_stream);
-}
-
-void NemochonkRuntime::unpack_pages(std::span<const int32_t> page_ids,
-                                    std::optional<SlotRef> state_slot, const void* src_dev,
-                                    std::size_t src_bytes, std::size_t byte_offset,
-                                    Stream aux_stream) {
-    unpack_runtime_pages(*this, state_->park_dma, page_ids, state_slot, src_dev, src_bytes,
-                         byte_offset, aux_stream);
 }
 
 bool NemochonkRuntime::sleep_to_ram(std::size_t ram_floor_bytes) {

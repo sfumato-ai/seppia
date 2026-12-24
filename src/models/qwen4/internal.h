@@ -61,77 +61,7 @@ inline constexpr int k_lm_head_strip_rows = 8;
 inline constexpr int k_evict_tree_m = draft::DraftPolicy::k_evict_tree_rows;
 inline constexpr int k_graph_top_k = kernels::head::pruned::k_max_top_k;
 inline constexpr int k_step_graph_cache_cap = 160;
-inline constexpr std::array<uint8_t, 9> k_step_row_buckets_24g = {1, 4, 8, 16, 20, 24, 32, 48, 64};
-inline constexpr std::array<uint8_t, 9> k_step_row_buckets_48g = {1, 4, 8, 16, 20, 24, 32, 48, 64};
-
-constexpr uint8_t pick_step_row_bucket(int rows, std::size_t vram_bytes) noexcept {
-    (void)vram_bytes;
-    if (rows <= 1) return 1;
-    if (rows <= 4) return 4;
-    if (rows <= 8) return 8;
-    if (rows <= 16) return 16;
-    if (rows <= 20) return 20;
-    if (rows <= 24) return 24;
-    if (rows <= 32) return 32;
-    if (rows <= 48) return 48;
-    return 64;
-}
-
-constexpr uint8_t pick_solo_verify_rows(int rows, std::size_t vram_bytes) noexcept {
-    if (rows <= k_max_decode_m) {
-        return static_cast<uint8_t>(rows > 1 ? rows : 1);
-    }
-    return pick_step_row_bucket(rows, vram_bytes);
-}
-
-enum class StepHeadKind : uint8_t {
-    pruned_argmax = 0,
-    pruned_topk = 1,
-    dense_logits = 2,
-    prefill_last = 3,
-};
-
-enum class StepKind : uint8_t {
-    linear_decode = 0,
-    solo_verify_only = 1,
-    solo_drafter_mega = 2,
-    batch_verify = 3,
-};
-
-inline constexpr uint8_t k_step_flag_paged = 1u << 0;
-inline constexpr uint8_t k_step_flag_cvec_steer = 1u << 1;
-inline constexpr uint8_t k_step_flag_has_modifiers = 1u << 2;
-inline constexpr uint8_t k_step_flag_has_bitmask = 1u << 3;
-inline constexpr uint8_t k_step_flag_sparse_qsa = 1u << 4;
-inline constexpr uint8_t k_step_flag_draft_ctx_proj = 1u << 5;
-inline constexpr uint8_t k_step_flag_batch_tree = 1u << 6;
-
-struct StepGraphKey {
-    uint8_t bucket_rows = 1;
-    StepHeadKind head_kind = StepHeadKind::dense_logits;
-    StepKind mode = StepKind::linear_decode;
-    uint8_t flags = 0;
-    uint8_t bucket_slots = 1;
-
-    constexpr bool paged() const noexcept { return (flags & k_step_flag_paged) != 0u; }
-    constexpr bool has_cvec_steer() const noexcept {
-        return (flags & k_step_flag_cvec_steer) != 0u;
-    }
-    constexpr bool has_modifiers() const noexcept {
-        return (flags & k_step_flag_has_modifiers) != 0u;
-    }
-    constexpr bool has_bitmask() const noexcept {
-        return (flags & k_step_flag_has_bitmask) != 0u;
-    }
-    constexpr bool sparse_qsa() const noexcept {
-        return (flags & k_step_flag_sparse_qsa) != 0u;
-    }
-    constexpr bool draft_ctx_proj() const noexcept {
-        return (flags & k_step_flag_draft_ctx_proj) != 0u;
-    }
-    constexpr bool batch_tree() const noexcept { return (flags & k_step_flag_batch_tree) != 0u; }
-    constexpr bool operator==(const StepGraphKey&) const noexcept = default;
-};
+inline constexpr int k_short_prefill_tokens = 16;
 
 struct StepInDev {
     int32_t tokens[k_max_step_rows]{};
@@ -413,8 +343,8 @@ struct Weights {
     cuda::MappedHost embed_mapped;
     cuda::PinnedHost embed_pinned;
     std::vector<cuda::PinnedHost> moe_pinned;
-    model::MoeCacheBank moe_cache;
     std::unique_ptr<SpillMoe> spill_moe;
+    model::MoeCacheBank moe_cache;
     int moe_host_layers = 0;
     std::size_t moe_host_bytes = 0;
 
@@ -506,6 +436,17 @@ struct State {
     int32_t* dev_flush_gdn_accepted = nullptr;
     kernels::SlotTreeCommit* dev_flush_gdn_commits = nullptr;
     PendingGdnState pending_gdn{};
+
+    bool has_solo_stash(int rows) const noexcept {
+        if (rows < 1 || rows > gdn_stash_max_rows || num_full < 1 ||
+            num_full > static_cast<int>(seal_kv_stash.size()) || !dev_block_tables ||
+            max_pages_per_slot < 1 || !dev_flush_gdn_slots || !host_flush_gdn_slots_pinned ||
+            !dev_flush_gdn_accepted || !host_flush_gdn_accepted_pinned) return false;
+        for (int i = 0; i < num_full; ++i) {
+            if (!seal_kv_stash[static_cast<std::size_t>(i)]) return false;
+        }
+        return true;
+    }
 
     int max_slots = 1;
     int max_kv_pages = 0;
@@ -716,7 +657,6 @@ class Qwen4Runtime final : public ModelRuntime {
     std::unique_ptr<draft::Drafter> make_native_drafter(
         draft::Kind kind, const draft::Settings& settings, int max_ctx_tokens) override;
     void bind_drafter(draft::Drafter* drafter) override;
-    std::size_t finalize_reserve_bytes() const noexcept override;
     void reset_state() override;
     void reset_slot(int32_t slot_id) override;
     void recover() override;
@@ -726,6 +666,9 @@ class Qwen4Runtime final : public ModelRuntime {
     }
 
     BatchSpec batch_spec() const noexcept override;
+    std::vector<gpu::Backing> working_arenas() const override {
+        return arena_backings(state_->decode_scratch, state_->prefill_scratch, state_->fixed_io_arena);
+    }
     void init_batch_pool(const PoolConfig& cfg) override;
     void warm_batch_graphs(std::span<const int> slot_buckets,
                            std::span<const int> verify_row_buckets,
@@ -751,12 +694,7 @@ class Qwen4Runtime final : public ModelRuntime {
     bool describe_page_segments(std::span<const int32_t> page_ids,
                                 std::optional<SlotRef> state_slot,
                                 cuda::PackPlan& plan) const override;
-    std::size_t pack_pages(std::span<const int32_t> page_ids, std::optional<SlotRef> state_slot,
-                           void* dst_dev, std::size_t dst_cap_bytes,
-                           std::size_t byte_offset = 0, Stream aux_stream = nullptr) override;
-    void unpack_pages(std::span<const int32_t> page_ids, std::optional<SlotRef> state_slot,
-                      const void* src_dev, std::size_t src_bytes, std::size_t byte_offset = 0,
-                      Stream aux_stream = nullptr) override;
+    void finalize_page_unpack(Stream stream, std::optional<SlotRef> state_slot) override;
     std::vector<int32_t> pack_slot_metadata(SlotRef state_slot) const override;
     void unpack_slot_metadata(SlotRef state_slot,
                               std::span<const int32_t> metadata) override;
@@ -784,6 +722,12 @@ class Qwen4Runtime final : public ModelRuntime {
     void copy_logits_to_host(const float* logits_dev, std::span<float> out_host) const override;
     void clear_caches() override { clear_all_graphs(); }
     SpillStats spill_stats() const noexcept override;
+    void bind_expert_dispatch(bool direct) override {
+        step_graphs_.bind_experts(direct, stream_.get());
+    }
+    model::MoeCacheBank* expert_cache() noexcept override {
+        return weights_ ? &weights_->moe_cache : nullptr;
+    }
     ElasticCacheState elastic_cache_state() const noexcept override {
         return weights_ ? model::summarize_elastic_cache_state(weights_->moe_cache,
                                                                weights_->spill_moe.get())
@@ -896,6 +840,7 @@ class Qwen4Runtime final : public ModelRuntime {
 
     struct DeferredStash {
         bool use_banks = false;
+        bool solo_stash = false;
         __nv_bfloat16* ple_conv_in = nullptr;
         __nv_bfloat16* const* qsa_k_idx = nullptr;
         const kernels::TreeSpec* tree_spec = nullptr;
@@ -946,6 +891,7 @@ class Qwen4Runtime final : public ModelRuntime {
     void flush_pending_gdn_if_needed(Stream stream = nullptr);
     void commit_solo_non_gdn_deferred(int keep_tokens, int round_pos, bool compact_tree,
                                       bool need_dflash_taps, Stream s);
+    void ensure_mega_rollback_arena();
     void snapshot_mega_rollback_state(int round_pos, int tree_m, Stream s);
     void rollback_mega_truncated_state(const kernels::TreeCommit& keep_commit, int keep_tokens,
                                        int raw_tokens, int round_pos, Stream s);
@@ -974,7 +920,7 @@ class Qwen4Runtime final : public ModelRuntime {
     std::vector<int> tap_slot_;
     int num_taps_ = 0;
     bool wants_raw_hc_ = false;
-    model::GraphCache<StepGraphKey, std::monostate, k_step_graph_cache_cap> step_graphs_;
+    model::GraphCache<StepGraphKey, std::monostate, 2 * k_step_graph_cache_cap> step_graphs_;
     draft::DraftPolicy solo_draft_policy_{};
     std::vector<int> verify_widths_;
     bool graphs_enabled_ = true;

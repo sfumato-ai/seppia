@@ -6,7 +6,7 @@
 #include "models/qwen4/internal.h"
 #include "models/qwen4/mtp.h"
 #include "seppia/gpu.h"
-#include "seppia/memory_plan.h"
+#include "gpu/layout.h"
 #include "seppia/weights.h"
 
 #include <cuda_bf16.h>
@@ -496,8 +496,9 @@ void run_mtp_batch_tests(const GpuContext& ctx, const std::filesystem::path& ggu
 
     {
         perf::state().reset_request();
-        mtp->warm_slots(warm_buckets, 4, stream, std::size_t{1} << 40);
-        SEPPIA_TEST_CHECK(has_note("graph_warm_clamped"));
+        SEPPIA_TEST_THROWS(mtp->warm_slots(warm_buckets, 4, stream, std::size_t{1} << 40),
+                           admission::Exhausted);
+        mtp->warm_slots(warm_buckets, 4, stream);
     }
 
     {

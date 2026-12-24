@@ -24,8 +24,12 @@
 #ifndef SECURITY_WIN32
 #define SECURITY_WIN32
 #endif
+#ifndef SCHANNEL_USE_BLACKLISTS
+#define SCHANNEL_USE_BLACKLISTS
+#endif
 #include <winsock2.h>
 #include <windows.h>
+#include <subauth.h>
 #include <schannel.h>
 #include <sspi.h>
 #endif
@@ -511,7 +515,7 @@ struct TlsStream::Impl {
             first_step = false;
             SecBuffer in_bufs[2] = {
                 {static_cast<ULONG>(enc_buf.size()),
-                 enc_buf.empty() ? SECBUFFER_EMPTY : SECBUFFER_TOKEN,
+                 static_cast<ULONG>(enc_buf.empty() ? SECBUFFER_EMPTY : SECBUFFER_TOKEN),
                  enc_buf.empty() ? nullptr : enc_buf.data()},
                 {0, SECBUFFER_EMPTY, nullptr},
             };

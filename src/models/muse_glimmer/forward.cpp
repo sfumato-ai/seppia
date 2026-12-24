@@ -860,13 +860,9 @@ void Runtime::forward_step(nn::Ctx& c, const StepGraphKey& key, int rows, int po
 
 void Runtime::measure_and_alloc_decode_scratch() {
     std::size_t peak = 4096;
-    const int max_r = std::clamp(
-        std::max({k_max_decode_m, state_->max_slots, state_->batch_logits_rows}), k_max_decode_m,
-        k_max_step_rows);
-    const std::array<int, 8> probe_rows{1, 8, 12, k_max_decode_m, 32, 64, max_r, k_max_step_rows};
     const int64_t dummy_pos = 0;
     const kernels::SlotInput* const measure_slots = state_->batch_sampler.slot_inputs_dev();
-    for (int r : probe_rows) {
+    for (int r = 1; r <= k_max_step_rows; ++r) {
         for (bool paged : {false, true}) {
             if (paged && (measure_slots == nullptr || r > state_->batch_logits_rows)) {
                 continue;
@@ -886,11 +882,10 @@ void Runtime::measure_and_alloc_decode_scratch() {
             peak = std::max(peak, m.total_bytes());
         }
     }
-    const int chunk_sz = prefill_chunk_cap(true);
+    const int chunk_sz = effective_prefill_chunk_tokens();
     peak = std::max(peak, measure_prefill_scratch_bytes(chunk_sz));
     if (state_->decode_scratch.capacity_bytes() < peak) {
         invalidate_step_graphs();
-        state_->decode_scratch = cuda::Arena{};
         state_->decode_scratch = cuda::Arena(peak);
     }
 }
@@ -900,16 +895,7 @@ std::size_t Runtime::measure_prefill_scratch_bytes(int target) const {
     StepGraphKey key{};
     key.head_kind = StepHeadKind::prefill_last;
     std::size_t need = 4096;
-    const std::array<int, 9> probe_lens{t,
-                                        std::min(t, 256),
-                                        std::min(t, 128),
-                                        std::min(t, 127),
-                                        std::min(t, 64),
-                                        std::min(t, 33),
-                                        std::min(t, 17),
-                                        16,
-                                        1};
-    for (int p : probe_lens) {
+    for (int p = 1; p <= t; ++p) {
         const int probe_pos0 = weights_->arch.sliding_window_tokens;
         nn::Ctx m = nn::Ctx::measure();
         forward_step(m, key, p, probe_pos0, nullptr, nullptr, nullptr, nullptr, 1, true, false,
@@ -928,12 +914,10 @@ void Runtime::ensure_prefill_scratch(int chunk_tokens) {
     const std::size_t need = measure_prefill_scratch_bytes(target);
     if (state_->decode_scratch.capacity_bytes() < need) {
         invalidate_step_graphs();
-        state_->decode_scratch = cuda::Arena{};
         state_->decode_scratch = cuda::Arena(need);
     }
     const PrefillIoLayout io = layout_prefill_io(target, model_.hidden);
     if (state_->prefill_io_arena.capacity_bytes() < io.total_bytes) {
-        state_->prefill_io_arena = cuda::Arena{};
         state_->prefill_io_arena = cuda::Arena(io.total_bytes);
     }
     auto* base = static_cast<std::byte*>(state_->prefill_io_arena.data());
@@ -1129,15 +1113,6 @@ PrefillResult Runtime::prefill(const PrefillRequest& req, draft::Drafter* drafte
         vis_ctx.required_floor = cfg_.required_vram_floor();
         vis_ctx.stream = s;
         vis_ctx.reservoir = &state_->kv_reservoir;
-        vis_ctx.release_prefill_scratch = [&]() {
-            state_->prefill_io_arena = cuda::Arena{};
-            state_->prefill_tok_dev = nullptr;
-            state_->prefill_emb_dev = nullptr;
-            state_->prefill_chunk_cap = 0;
-            state_->prefill_taps_arena = cuda::Arena{};
-            state_->dev_prefill_taps = nullptr;
-            state_->dev_prefill_taps_cap_rows = 0;
-        };
         VisionVramGuard vis_guard =
             VisionVramGuard::acquire(vis_ctx, vision_encode_scratch_bytes(req.images));
         enc_imgs.reserve(req.images.size());
@@ -1148,7 +1123,7 @@ PrefillResult Runtime::prefill(const PrefillRequest& req, draft::Drafter* drafte
         }
     }
 
-    const int chunk_sz = prefill_chunk_cap();
+    const int chunk_sz = effective_prefill_chunk_tokens();
     ensure_prefill_scratch(std::min(n_tok, chunk_sz));
 
     const bool want_taps = req.record_taps && drafter != nullptr && num_taps_ > 0;
@@ -1301,123 +1276,70 @@ void Runtime::warm_batch_graphs(std::span<const int> slot_buckets,
                                 std::span<const int> verify_row_buckets,
                                 std::size_t vram_floor_bytes) {
     if (!graphs_enabled_ || !state_->batch_pool_initialized) return;
-    constexpr std::size_t k_min_free = std::size_t{256} << 20;
-    const std::size_t stop_floor = std::max(vram_floor_bytes, k_min_free);
-    auto has_headroom = [&]() -> bool {
-        std::size_t free_b = 0;
-        std::size_t total_b = 0;
-        if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) {
-            (void)cudaGetLastError();
-            return false;
-        }
-        return free_b >= stop_floor;
-    };
-
-    const bool has_pruned = state_->pruned_unembed.ready;
-    const StepHeadKind def_head = has_pruned ? StepHeadKind::pruned_argmax : StepHeadKind::dense_logits;
-    const bool rec_taps = (drafter_ != nullptr && num_taps_ > 0 && state_->dev_taps != nullptr);
-    const Stream s = stream_.get();
-    const uint16_t edit_flag =
-        edit_plan_.is_active() ? static_cast<uint16_t>(k_step_has_edit) : uint16_t{0};
-
-    auto warm = [&](int rows, int slots, StepHeadKind hk, bool defer, bool tree) -> bool {
-        const uint8_t br = pick_step_row_bucket(rows);
-        const int bs = std::min<int>(br, models::pick_slot_bucket(slots, state_->max_slots));
-        if (static_cast<int>(br) > state_->batch_logits_rows || bs <= 0) return true;
-        if (step_graphs_.entries.size() >= k_step_graph_cache_cap) return false;
-        StepGraphKey key{};
-        key.bucket_rows = br;
-        key.bucket_slots = static_cast<uint8_t>(bs);
-        key.head_kind = hk;
-        key.step_kind = StepKind::batch_decode;
-        key.flags = static_cast<uint16_t>(k_step_paged_kv) | edit_flag |
-                    (defer ? static_cast<uint16_t>(k_step_defer_swa) : uint16_t{0}) |
-                    (rec_taps ? static_cast<uint16_t>(k_step_record_taps) : uint16_t{0}) |
-                    (tree ? static_cast<uint16_t>(k_step_batch_tree) : uint16_t{0});
-        key.kv_generation = state_->kv_generation;
-        key.edit_plan_hash = edit_plan_.hash;
-        if (step_graphs_.contains(key)) return true;
-        if (!has_headroom()) return false;
-        const kernels::TreeSpec* const trees_dev = tree ? state_->dev_batch_slot_trees : nullptr;
-        (void)model::capture_only(step_graphs_, key, s, [&] {
-            nn::Ctx c = nn::Ctx::over(state_->decode_scratch.data(),
-                                      state_->decode_scratch.capacity_bytes(), s);
-            forward_step(c, key, static_cast<int>(br), 0, nullptr, state_->dev_batch_tokens,
-                         weights_->embed_on_host ? state_->dev_embed_stage : nullptr,
-                         state_->batch_sampler.slot_inputs_dev(), bs, false, defer,
-                         state_->dev_block_tables, state_->max_pages_per_slot,
-                         state_->dev_batch_logits, state_->dev_y_final, 0,
-                         rec_taps ? state_->dev_taps : nullptr, trees_dev);
-        });
-        return true;
-    };
-
-    for (int sb : slot_buckets) {
-        if (sb <= 0 || sb > state_->max_slots) continue;
-        if (!warm(sb, sb, def_head, false, false)) return;
-        if (has_pruned && !warm(sb, sb, StepHeadKind::pruned_topk, false, false)) return;
-    }
-    if (drafter_ != nullptr && batch_spec().supports_batch_trees) {
-        for (int sb : slot_buckets) {
-            if (sb < 2 || sb > kernels::k_max_batch_tree_slots || sb > state_->max_slots) continue;
-            for (int r : verify_row_buckets) {
-                if (r >= sb * 4 && r <= sb * 8 && r <= state_->batch_logits_rows) {
-                    if (!warm(r, sb, def_head, true, true)) return;
+    const bool fast = state_->pruned_unembed.ready;
+    const bool taps = drafter_ && num_taps_ > 0 && state_->dev_taps;
+    const bool trees = drafter_ && batch_spec().supports_batch_trees;
+    const Stream stream = stream_.get();
+    step_graphs_.prepare(vram_floor_bytes, [&] {
+        for (int slots : slot_buckets) {
+            if (slots < 1 || slots > state_->max_slots) continue;
+            prepare_decode(*this, slots, fast, taps);
+            for (int rows : verify_row_buckets) {
+                if (rows <= slots || rows > state_->batch_logits_rows) continue;
+                prepare_batch(*this, {slots, rows, WarmHead::greedy, taps});
+                if (trees && slots >= 2 && slots <= kernels::k_max_batch_tree_slots &&
+                    rows >= slots * 4 && rows <= slots * 8) {
+                    prepare_batch(*this, {slots, rows, WarmHead::greedy, taps, true});
                 }
             }
         }
-    }
-
-    auto warm_solo = [&](int rows, StepHeadKind hk, StepKind sk, bool defer, bool tree,
-                         bool taps_flag) -> bool {
-        if (rows <= 0 || rows > k_max_step_rows) return true;
-        if (step_graphs_.entries.size() >= k_step_graph_cache_cap) return false;
-        StepGraphKey key{};
-        key.bucket_rows = static_cast<uint8_t>(rows);
-        key.bucket_slots = 1;
-        key.head_kind = hk;
-        key.step_kind = sk;
-        key.flags = static_cast<uint16_t>(k_step_paged_kv) | edit_flag |
-                    (defer ? static_cast<uint16_t>(k_step_defer_swa | k_step_swa_staged)
-                           : uint16_t{0}) |
-                    (taps_flag ? static_cast<uint16_t>(k_step_record_taps) : uint16_t{0}) |
-                    (tree ? static_cast<uint16_t>(k_step_tree_verify) : uint16_t{0});
-        key.kv_generation = state_->kv_generation;
-        key.edit_plan_hash = edit_plan_.hash;
-        if (step_graphs_.contains(key)) return true;
-        if (!has_headroom()) return false;
-        (void)model::capture_only(step_graphs_, key, s, [&] {
-            nn::Ctx c = nn::Ctx::over(state_->decode_scratch.data(),
-                                      state_->decode_scratch.capacity_bytes(), s);
-            forward_step(c, key, rows, 0, state_->step_in_dev->pos, state_->step_in_dev->tokens,
-                         weights_->embed_on_host ? state_->dev_embed_stage : nullptr, nullptr, 1,
-                         false, defer, state_->dev_block_tables, state_->max_pages_per_slot,
-                         state_->dev_logits, state_->dev_y_final, 0,
-                         taps_flag ? state_->dev_taps : nullptr,
-                         tree ? state_->dev_tree_spec : nullptr);
-        });
-        return true;
-    };
-
-    if (!warm_solo(1, def_head, StepKind::linear_decode, false, false, false)) return;
-    if (rec_taps && !warm_solo(1, def_head, StepKind::linear_decode, false, false, true)) return;
-    if (has_pruned && rec_taps && state_->dev_tree_spec != nullptr) {
-        for (int tr : {16, 12, 8}) {
-            if (!warm_solo(tr, StepHeadKind::pruned_argmax, StepKind::wide_verify, true, true,
-                           true)) {
-                return;
-            }
+        if (!drafter_ || verify_row_buckets.empty()) return;
+        const int cap = std::min(state_->max_ctx, *std::ranges::max_element(verify_row_buckets));
+        const auto solo = [&](int rows, bool tree) {
+            if (rows > cap || (kv::is_sealed(state_->kv_fmt) && rows > k_max_decode_m)) return;
+            StepGraphKey key{};
+            key.bucket_rows = static_cast<uint8_t>(rows);
+            key.bucket_slots = 1;
+            key.head_kind = fast ? StepHeadKind::pruned_argmax : StepHeadKind::dense_logits;
+            key.step_kind = rows > 1 ? StepKind::wide_verify : StepKind::linear_decode;
+            key.flags = k_step_paged_kv;
+            if (edit_plan_.is_active()) key.flags |= k_step_has_edit;
+            if (rows > 1) key.flags |= k_step_defer_swa | k_step_swa_staged;
+            if (taps) key.flags |= k_step_record_taps;
+            if (tree) key.flags |= k_step_tree_verify;
+            key.kv_generation = state_->kv_generation;
+            key.edit_plan_hash = edit_plan_.hash;
+            prepare_solo(*this, rows, [&](std::span<const int32_t> tokens) {
+                set_inputs(tokens, 0);
+                stage_step_in(stream);
+                if (weights_->embed_on_host) {
+                    auto c = nn::Ctx::over(state_->decode_scratch.data(),
+                                           state_->decode_scratch.capacity_bytes(), stream);
+                    nn::Embedding{weights_->embed, nullptr, &paths(), weights_->arch.rms_norm_eps}
+                        .forward_host(c, tokens, {state_->dev_embed_stage, rows, model_.hidden});
+                }
+                const auto proposal = kernels::make_linear_tree_spec(rows);
+                if (tree) {
+                    CUDA_CHECK(cudaMemcpyAsync(state_->dev_tree_spec, &proposal, sizeof(proposal),
+                                               cudaMemcpyHostToDevice, stream));
+                }
+                run_or_replay_step(key, [&](nn::Ctx& c) {
+                    forward_step(c, key, rows, 0, state_->step_in_dev->pos,
+                                 state_->step_in_dev->tokens,
+                                 weights_->embed_on_host ? state_->dev_embed_stage : nullptr,
+                                 nullptr, 1, false, rows > 1, state_->dev_block_tables,
+                                 state_->max_pages_per_slot, state_->dev_logits, state_->dev_y_final,
+                                 0, taps ? state_->dev_taps : nullptr,
+                                 tree ? state_->dev_tree_spec : nullptr);
+                });
+                cuda::sync_setup(stream);
+            });
+        };
+        for (int rows : verify_widths_) solo(rows, false);
+        if (fast && taps && state_->dev_tree_spec && drafter_->supports_tree_mode()) {
+            for (int rows : {8, 12, 16}) solo(rows, true);
         }
-    }
-    if (has_pruned) {
-        for (int wr : {2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 32, 64, 128}) {
-            if (kv::is_sealed(state_->kv_fmt) && wr > k_max_decode_m) continue;
-            if (!warm_solo(wr, StepHeadKind::pruned_argmax, StepKind::wide_verify, true, false,
-                           rec_taps)) {
-                return;
-            }
-        }
-    }
+    });
 }
 
 }  // namespace seppia::models::muse_glimmer

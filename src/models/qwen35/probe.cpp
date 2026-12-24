@@ -4,6 +4,7 @@
 #include "models/common/dflash2_config.h"
 #include "models/common/footprint.h"
 #include "models/common/probe.h"
+#include "models/qwen35/adapters.h"
 #include "models/qwen35/arch.h"
 #include "models/qwen35/prompt.h"
 #include "seppia/vram.h"
@@ -13,6 +14,19 @@
 #include <string_view>
 
 namespace seppia::models::qwen35 {
+
+draft::Kind native_drafter(const checkpoint::Bundle& bundle, const ModelConfig& cfg) {
+    if (bundle.gguf()) {
+        const auto prefix = "blk." + std::to_string(cfg.num_layers) + ".nextn.";
+        return bundle.contains(prefix + "eh_proj.weight") && bundle.contains(prefix + "enorm.weight")
+                   ? draft::Kind::mtp : draft::Kind::none;
+    }
+    return (bundle.contains("mtp.fc.weight") || model::detect_ct_nvfp4(bundle, "mtp.fc")) &&
+                   bundle.contains("mtp.pre_fc_norm_embedding.weight") &&
+                   bundle.contains("mtp.layers.0.input_layernorm.weight")
+               ? draft::Kind::mtp : draft::Kind::none;
+}
+
 namespace {
 
 bool matches_arch(std::string_view lower_arch) noexcept {
@@ -102,13 +116,6 @@ void parse_gguf(const gguf::File& file, std::string_view pfx, ModelConfig& cfg) 
     finalize_standard_transformer(nullptr, cfg);
 }
 
-constexpr std::size_t estimate_graph_overhead_bytes(int num_layers, bool enable_spec) noexcept {
-    constexpr std::size_t k_base_graph_bytes = std::size_t{48} << 20;
-    if (!enable_spec || num_layers <= 0) return k_base_graph_bytes;
-    return std::max(k_base_graph_bytes,
-                    static_cast<std::size_t>(num_layers) * (std::size_t{3} << 20));
-}
-
 constexpr std::size_t estimate_prefill_scratch_bytes(int chunk_tokens, int hidden_dim) noexcept {
     const std::size_t hidden = static_cast<std::size_t>(hidden_dim > 0 ? hidden_dim : 1);
     const std::size_t act_bytes =
@@ -133,7 +140,7 @@ std::size_t estimate_checkpoint_state_bytes(const ModelConfig& cfg, kv::Format k
     return gdn_b + seal_b;
 }
 
-constexpr TensorNamingSchema k_qwen35_schema = standard_tensor_schema();
+constexpr TensorNamingSchema k_qwen35_schema = standard_tensor_schema(native_drafter);
 
 draft::Kind drafter_for_path(const std::filesystem::path& path) {
     return dflash2::is_dflash2_checkpoint(path) ? draft::Kind::dflash2 : draft::Kind::none;
@@ -146,10 +153,16 @@ gpu::ModelFootprint probe_footprint(const FootprintProbeInput& in) {
     const ModelConfig& cfg = eff.config;
     auto select = [](DenseTensor& tensor, const FootprintProbeInput& input,
                      const checkpoint::Bundle& bundle) {
-        return stacked_projection_layout(tensor, input, bundle, ScaledProjection::nvfp4_and_fp8);
+        return stacked_projection_layout(tensor, input, bundle,
+                                          {.native_fp8 = true,
+                                           .fold_scratch = k_lora_fold_scratch_bytes});
+    };
+    const auto adapters = [&](const checkpoint::Bundle& bundle) {
+        return open_adapters(bundle, cfg, eff.loras,
+                             eff.weight_policy && eff.weight_policy->is_embed_host);
     };
     gpu::ModelFootprint fp = probe_standard_footprint(
-        eff, k_qwen35_schema, nullptr, select, {.reload_tied_head = true, .native_host_only = true});
+        eff, k_qwen35_schema, nullptr, select, {.reload_tied_head = true, .native_host_only = true}, adapters);
     const int eff_prefill_chunk =
         std::clamp(in.profile.prefill_chunk_tokens, 64, k_max_prefill_chunk_tokens);
     const std::size_t full_prefill_bytes =
@@ -158,8 +171,6 @@ gpu::ModelFootprint probe_footprint(const FootprintProbeInput& in) {
         fp.prefill.minimum_bytes,
         estimate_prefill_scratch_bytes(std::min(eff_prefill_chunk, 2048), cfg.hidden));
     fp.prefill = {minimum, std::max(minimum, full_prefill_bytes)};
-    fp.graph_overhead_bytes = std::max(
-        fp.graph_overhead_bytes, estimate_graph_overhead_bytes(cfg.num_layers, in.has_drafter));
     const bool has_fp8 =
         in.facts.cc_major > 0
             ? in.facts.has_fp8
@@ -186,9 +197,29 @@ gpu::ModelFootprint probe_footprint(const FootprintProbeInput& in) {
     const kv::Format probe_kv_fmt =
         supports_kv_format(in.profile.precision.kv) ? in.profile.precision.kv : fp.default_kv_format;
     const std::size_t ckpt_bytes = estimate_checkpoint_state_bytes(cfg, probe_kv_fmt);
+    constexpr std::size_t k_slot_graph_bytes = std::size_t{48} << 20;
     fp.has_slot_checkpoints = gdn_layer_count(cfg) > 0 || kv::is_sealed(probe_kv_fmt);
     fp.bytes_per_checkpoint = fp.has_slot_checkpoints ? ckpt_bytes : std::size_t{0};
-    fp.bytes_per_slot_state = std::max(fp.bytes_per_slot_state, ckpt_bytes);
+    fp.bytes_per_slot_state =
+        std::max(fp.bytes_per_slot_state, ckpt_bytes) +
+        sampler_per_slot_state_bytes(cfg.vocab_size) + k_slot_graph_bytes;
+    fp.bytes_per_verify_row =
+        estimate_spec_verify_row_bytes(cfg, probe_kv_fmt, 0) +
+        sampler_per_verify_row_bytes(cfg.vocab_size);
+    const bool embed_on_host = eff.weight_policy && eff.weight_policy->is_embed_host;
+    const FixedArenaLayout fixed =
+        plan_fixed_arena(cfg, in.facts, in.profile.precision.paths, embed_on_host, k_max_step_rows,
+                         0, 0, false);
+    const std::size_t sampler_single_logits =
+        math::align_up(static_cast<std::size_t>(std::max(0, cfg.vocab_size)) * sizeof(float),
+                       model::k_align_bytes);
+    const std::size_t hidden_bytes = static_cast<std::size_t>(std::max(1, cfg.hidden));
+    const std::size_t decode_base =
+        std::max<std::size_t>(std::size_t{128} << 20, hidden_bytes * 16384u);
+    fp.decode_scratch_bytes =
+        std::max<std::size_t>(fp.decode_scratch_bytes,
+                              vram::sat_add(decode_base,
+                                            vram::sat_add(fixed.total_bytes, sampler_single_logits)));
     return fp;
 }
 
@@ -227,58 +258,6 @@ std::size_t estimate_spec_verify_row_bytes(const ModelConfig& cfg, kv::Format kv
     return gdn_row + seal_row + logits_row + taps_row;
 }
 
-std::size_t estimate_non_prefill_reserve_bytes(const FinalizeReserveInput& in) noexcept {
-    const ModelConfig& m = in.model;
-    const std::size_t hidden = static_cast<std::size_t>(std::max(1, m.hidden));
-    const int page_tokens = kernels::attn::k_kv_page_tokens;
-    const int max_pages =
-        in.max_ctx_tokens > 0 ? math::ceil_div(in.max_ctx_tokens, page_tokens) : 1;
-    const std::size_t slot0_bytes =
-        in.slot_state_bytes > 0 ? in.slot_state_bytes
-                                : estimate_slot_state_bytes(m, in.kv_fmt, max_pages);
-    const int base_stash_rows = in.enable_spec ? k_max_decode_m : 1;
-    const std::size_t verify_row_bytes =
-        in.spec_verify_row_bytes > 0 ? in.spec_verify_row_bytes
-                                     : estimate_spec_verify_row_bytes(m, in.kv_fmt, 0);
-    const std::size_t decode_bytes =
-        in.measured_decode_scratch_bytes > 0
-            ? in.measured_decode_scratch_bytes
-            : std::max<std::size_t>(std::size_t{64} << 20, hidden * 16384u);
-
-    const std::size_t graph_bytes =
-        in.use_cuda_graphs ? estimate_graph_overhead_bytes(m.num_layers, in.enable_spec)
-                           : std::size_t{0};
-
-    std::size_t total = in.pruned_unembed_bytes;
-    total = vram::sat_add(total, slot0_bytes);
-    total = vram::sat_add(total, static_cast<std::size_t>(base_stash_rows) * verify_row_bytes);
-    total = vram::sat_add(total, decode_bytes);
-    total = vram::sat_add(total, graph_bytes);
-    total = vram::sat_add(total, in.measured_fixed_overhead_bytes);
-    return total;
-}
-
-int resolve_finalize_prefill_chunk(const FinalizeReserveInput& in) noexcept {
-    int target_chunk = std::clamp(in.prefill_chunk_tokens, 64, k_max_prefill_chunk_tokens);
-    if (in.max_ctx_tokens > 0) target_chunk = std::min(target_chunk, in.max_ctx_tokens);
-    return clamp_prefill_chunk_to_vram(
-               target_chunk, k_min_vram_clamped_chunk, in.est_free_bytes, in.plan_scratch_bytes,
-               in.pruned_unembed_bytes, in.vram_floor_bytes, estimate_non_prefill_reserve_bytes(in),
-               [&](int c) noexcept { return estimate_prefill_scratch_bytes(c, in.model.hidden); })
-        .chunk_tokens;
-}
-
-std::size_t estimate_finalize_reserve_bytes(const FinalizeReserveInput& in) noexcept {
-    if (in.batch_pool_initialized) return in.pruned_unembed_bytes;
-
-    const int target_chunk = resolve_finalize_prefill_chunk(in);
-    const std::size_t prefill_bytes =
-        in.measured_prefill_scratch_bytes > 0
-            ? in.measured_prefill_scratch_bytes
-            : estimate_prefill_scratch_bytes(target_chunk, in.model.hidden);
-    return vram::sat_add(estimate_non_prefill_reserve_bytes(in), prefill_bytes);
-}
-
 const Family& family() noexcept {
     static constexpr Family k_family{
         .id = ArchFamily::qwen35,
@@ -294,10 +273,13 @@ const Family& family() noexcept {
                 .has_runtime = true,
                 .default_drafter = draft::Kind::hybrid,
                 .default_drafter_requires_mtp = true,
+                .supports_native_hybrid = true,
                 .supports_peer_vram_experts = false,
                 .supports_ablation = false,
                 .supports_vision_resident = true,
                 .max_verify_nodes = 16,
+                .batch = {.max_slots = 64, .recommended_max_slots = 32,
+                          .checkpoint_slots = 32, .max_spec_verify_rows = 128},
             },
         .drafter_for_path = &drafter_for_path,
         .probe_vision = &vision::probe_merger,

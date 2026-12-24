@@ -5,16 +5,19 @@
 #include "core/vmm.h"
 #include "models/common/elastic_vmm_host.h"
 #include "seppia/engine.h"
-#include "seppia/memory_plan.h"
+#include "gpu/layout.h"
+#include "seppia/expert_types.h"
 #include "seppia/types.h"
 
 #include <algorithm>
 #include <cstddef>
+#include <functional>
 #include <span>
 #include <type_traits>
 #include <vector>
 
 namespace seppia::kernels::moe::cache {
+struct Stats;
 struct Table;
 }
 
@@ -24,12 +27,24 @@ class SpillMoe;
 
 namespace seppia::model {
 
+struct MoeCacheView {
+    std::vector<gpu::CacheLayer> layers;
+    std::vector<int> live;
+    std::vector<MoePlaneSpec> planes;
+    std::vector<cuda::Heap*> heaps;
+
+    ElasticStepPlan apply(ElasticStepInput input, std::span<const KvPlaneSpec> kv,
+                          std::span<cuda::Heap* const> ordered, cuda::VmmReservoir* reservoir,
+                          const std::function<void()>& before_remap = {}) const;
+};
+
 struct MoeCachePlane {
     cuda::Heap heap;
     std::size_t stride_bytes = 0;
     std::size_t chunk_bytes = 0;
     int fetch_scratch_slots = 0;
     int max_slots = 0;
+    std::size_t layer_index = 0;
 
     MoePlaneSpec spec() const noexcept {
         return MoePlaneSpec{
@@ -42,22 +57,48 @@ struct MoeCachePlane {
             .used_bytes = heap.used_bytes(),
             .chunks = heap.chunk_sizes(),
             .reserved_bytes = heap.reserved_bytes(),
+            .layer_index = layer_index,
         };
     }
 };
 
 struct MoeCacheBank {
     std::vector<MoeCachePlane> planes;
+    std::vector<gpu::CacheLayer> layers;
     std::vector<kernels::moe::cache::Table*> tables;
+    std::vector<int> layer_live_slots;
+    std::vector<int> layer_max_slots;
     int max_slots = 0;
     int live_slots = 0;
     int floor_slots = 0;
+    models::SpillMoe* spill = nullptr;
+    bool partial = false;
 
-    bool has_planes() const noexcept { return !planes.empty() && max_slots > 0; }
-    bool is_degraded() const noexcept { return has_planes() && live_slots < max_slots; }
+    bool has_planes() const noexcept { return !planes.empty(); }
+    bool is_degraded() const noexcept {
+        if (!has_planes()) return false;
+        if (partial) return true;
+        if (layer_live_slots.size() == layer_max_slots.size() && !layer_live_slots.empty()) {
+            for (std::size_t i = 0; i < layer_live_slots.size(); ++i) {
+                if (layer_live_slots[i] < layer_max_slots[i]) return true;
+            }
+            return false;
+        }
+        return live_slots < max_slots;
+    }
 
-    bool set_slots(int target_slots, Stream stream, cuda::VmmReservoir* reservoir = nullptr,
-                   Stream aux_sync_stream = nullptr);
+    std::size_t add_layer(int id, int experts, int slots, int fetch, int floor, bool elastic,
+                          kernels::Expert& weights, kernels::moe::cache::Table& table,
+                          std::span<const cuda::PinnedHost> pinned, cuda::Heap& storage,
+                          Stream stream);
+    void bind_spill(models::SpillMoe& owner);
+    void report(std::span<gpu::LayerExpertPlan> placement) const;
+    void fill(int device, Stream stream, const std::function<void(bool)>& bind_dispatch);
+    MoeCacheView cache_view();
+    void commit_slots(std::span<const int> counts, Stream stream);
+
+  private:
+    void sync_slot_summary() noexcept;
 };
 
 struct KvVmmPlane {
@@ -81,6 +122,7 @@ struct ElasticVmmContext {
     int current_mapped_pages = 0;
     bool is_initial_map = false;
     const char* log_prefix = "vmm";
+    std::function<void()> before_remap{};
 };
 
 struct ElasticVmmResult {
@@ -109,4 +151,7 @@ models::ElasticCacheState summarize_elastic_cache_state(const MoeCacheBank& bank
                                                         const models::SpillMoe* spill) noexcept;
 SpillStats summarize_spill_stats(const MoeCacheBank& bank, const models::SpillMoe* spill,
                                  const gpu::MemoryPlan& plan) noexcept;
+void report_moe_cache_stats(std::string_view tag,
+                            std::span<const kernels::moe::cache::Stats* const> stat_ptrs,
+                            Stream stream) noexcept;
 }  // namespace seppia::model

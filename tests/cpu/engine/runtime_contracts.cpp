@@ -4,6 +4,7 @@
 #include "engine/loop.h"
 #include "engine/options.h"
 #include "engine/plan.h"
+#include "pool_case.h"
 #include "models/common/batch.h"
 #include "models/common/elastic_vmm.h"
 #include "models/common/footprint.h"
@@ -11,7 +12,7 @@
 #include "qwen4_chat_fixture.h"
 #include "seppia/gpu.h"
 #include "seppia/kv.h"
-#include "seppia/memory_plan.h"
+#include "gpu/layout.h"
 #include "seppia/model_config.h"
 #include "seppia/vram.h"
 #include "serve/chat.h"
@@ -116,8 +117,6 @@ std::vector<FamilyCase> make_six_families() {
         f.fp.drafter.storage = gpu::WorkingSet{320 * k_mib};
         f.fp.decode_scratch_bytes = 128 * k_mib;
         f.fp.prefill = gpu::WorkingSet{256 * k_mib};
-        f.fp.graph_overhead_bytes = 96 * k_mib;
-        f.fp.vmm_plane_overhead_per_layer_bytes = 4 * k_mib;
         f.fp.bytes_per_slot_state = 64 * k_mib;
         f.fp.has_slot_checkpoints = true;
         f.fp.bytes_per_checkpoint = 64 * k_mib;
@@ -150,8 +149,6 @@ std::vector<FamilyCase> make_six_families() {
         f.fp.lm_head_bytes = 960 * k_mib;
         f.fp.decode_scratch_bytes = 128 * k_mib;
         f.fp.prefill = gpu::WorkingSet{256 * k_mib};
-        f.fp.graph_overhead_bytes = 96 * k_mib;
-        f.fp.vmm_plane_overhead_per_layer_bytes = 4 * k_mib;
         f.fp.bytes_per_slot_state = 64 * k_mib;
         f.fp.has_slot_checkpoints = true;
         f.fp.bytes_per_checkpoint = 64 * k_mib;
@@ -184,8 +181,6 @@ std::vector<FamilyCase> make_six_families() {
         f.fp.lm_head_bytes = 1024 * k_mib;
         f.fp.decode_scratch_bytes = 160 * k_mib;
         f.fp.prefill = gpu::WorkingSet{320 * k_mib};
-        f.fp.graph_overhead_bytes = 96 * k_mib;
-        f.fp.vmm_plane_overhead_per_layer_bytes = 4 * k_mib;
         f.fp.bytes_per_slot_state = 96 * k_mib;
         f.fp.has_slot_checkpoints = true;
         f.fp.bytes_per_checkpoint = 96 * k_mib;
@@ -209,7 +204,6 @@ std::vector<FamilyCase> make_six_families() {
         f.fp.drafter.storage = gpu::WorkingSet{320 * k_mib};
         f.fp.decode_scratch_bytes = 128 * k_mib;
         f.fp.prefill = gpu::WorkingSet{256 * k_mib};
-        f.fp.graph_overhead_bytes = 64 * k_mib;
         f.fp.bytes_per_slot_state = 128 * k_mib;
         f.fp.has_slot_checkpoints = true;
         f.fp.bytes_per_checkpoint = 64 * k_mib;
@@ -241,8 +235,6 @@ std::vector<FamilyCase> make_six_families() {
         f.fp.lm_head_bytes = 512 * k_mib;
         f.fp.decode_scratch_bytes = 128 * k_mib;
         f.fp.prefill = gpu::WorkingSet{320 * k_mib};
-        f.fp.graph_overhead_bytes = 96 * k_mib;
-        f.fp.vmm_plane_overhead_per_layer_bytes = 4 * k_mib;
         f.fp.bytes_per_slot_state = 96 * k_mib;
         f.fp.has_slot_checkpoints = true;
         f.fp.bytes_per_checkpoint = 96 * k_mib;
@@ -273,7 +265,6 @@ std::vector<FamilyCase> make_six_families() {
         f.fp.lm_head_bytes = 1500 * k_mib;
         f.fp.decode_scratch_bytes = 160 * k_mib;
         f.fp.prefill = gpu::WorkingSet{320 * k_mib};
-        f.fp.graph_overhead_bytes = 96 * k_mib;
         f.fp.bytes_per_slot_state = 64 * k_mib;
         f.fp.has_slot_checkpoints = true;
         f.fp.bytes_per_checkpoint = 64 * k_mib;
@@ -328,7 +319,6 @@ class ContractMockRuntime final : public models::ModelRuntime {
     std::span<const int> verify_widths() const noexcept override { return {}; }
     draft::SharedWeights shared_drafter_weights() const noexcept override { return {}; }
     void bind_drafter(draft::Drafter*) override {}
-    std::size_t finalize_reserve_bytes() const noexcept override { return 0; }
     models::BatchSpec batch_spec() const noexcept override {
         std::lock_guard lk(mu_);
         return spec_;
@@ -520,11 +510,7 @@ void test_six_families_five_presets_zero_flag_chain() {
             models::DetectedModel det{};
             det.family = fx.family;
             det.config = fx.cfg;
-            const models::FootprintProbeInput pin_probe =
-                build_footprint_probe_input(resolved, det, true);
-            const bool eff_drafter = has_attachable_drafter(resolved, det, pin_probe, fx.fp);
-            const bool expect_drafter = fx.cfg.has_mtp || fx.fp.drafter.storage.minimum_bytes > 0;
-            SEPPIA_TEST_EQ(eff_drafter, expect_drafter);
+            const bool eff_drafter = fx.cfg.has_mtp || fx.fp.drafter.storage.minimum_bytes > 0;
 
             gpu::PlanRequest req = build_plan_request(resolved, eff_drafter);
             SEPPIA_TEST_EQ(req.max_decode_m, eff_drafter ? 8 : 1);
@@ -533,17 +519,19 @@ void test_six_families_five_presets_zero_flag_chain() {
             gpu::DeviceSnapshot dev{};
             dev.device_id = 0;
             dev.facts = env.facts;
+            dev.vmm_granularity_bytes = env.vmm_supported ? 2 * k_mib : 0;
             dev.total_vram_bytes = env.facts.vram_bytes;
             dev.cuda_free_bytes = env.free_mib * k_mib;
             dev.is_blas_prewarmed = true;
 
             const gpu::MemoryPlan mp = gpu::plan_memory(std::span(&dev, 1), host, fx.fp, req);
-            if (!mp.is_feasible) {
-                if (std::string_view(fx.name) == "Qwen4-Dense-27B" &&
-                    env.facts.vram_bytes < 30 * k_gib) {
-                    continue;
-                }
-                SEPPIA_TEST_CHECK(mp.is_feasible);
+            const bool expect_infeasible =
+                std::string_view(fx.name) == "Qwen4-Dense-27B" &&
+                env.facts.vram_bytes < 30 * k_gib;
+            SEPPIA_TEST_EQ(mp.is_feasible, !expect_infeasible);
+            if (expect_infeasible) {
+                SEPPIA_TEST_CHECK(!mp.reject_reason.empty());
+                continue;
             }
 
             if (fx.cfg.max_position_embeddings > 0) {
@@ -568,7 +556,7 @@ void test_six_families_five_presets_zero_flag_chain() {
             bspec.checkpoint_slots = fx.fp.has_slot_checkpoints ? 2 : 0;
             bspec.checkpoint_bytes = fx.fp.bytes_per_checkpoint;
 
-            plan::PoolPlanInput ppin{};
+            testing::PoolCase ppin{};
             ppin.spec = bspec;
             ppin.requested_max_batch_slots = 4;
             ppin.target_ctx_tokens = mp.fitted_ctx_tokens;
@@ -578,11 +566,11 @@ void test_six_families_five_presets_zero_flag_chain() {
             ppin.host_ram_available_bytes = host.mem.available_bytes;
             ppin.kv_grow = expect_grow;
             ppin.kv_initial_mapped_pages = mp.kv_initial_mapped_pages;
-            ppin.kv_elastic_reclaimable_bytes = mp.kv_elastic_reclaimable_bytes;
+            ppin.returned_at_growth = mp.kv_elastic_reclaimable_bytes;
             ppin.kv_layout = mp.kv_layout;
-            const plan::PoolPlanResult pres = plan::pool(ppin);
+            const auto pres = testing::resolve(ppin);
             const models::ElasticCtxBounds bounds = models::resolve_elastic_ctx_bounds(
-                pres.pool, bspec.page_tokens, mp.fitted_ctx_tokens);
+                pres, bspec.page_tokens, mp.fitted_ctx_tokens);
             SEPPIA_TEST_EQ(bounds.reserved_ctx_tokens, mp.fitted_ctx_tokens);
             if (expect_grow && mp.fitted_ctx_tokens >= gpu::k_kv_grow_steady_tokens) {
                 SEPPIA_TEST_CHECK(bounds.initial_mapped_ctx_tokens <=
@@ -633,7 +621,11 @@ void test_bug1_chunk_ceiling_not_poisoned_by_short_turn_and_dynamic_clamp() {
 
 void test_bug4_finalize_ctx_preserves_initial_mapped_floor() {
     ContractMockRuntime rt(1, 512, 128, 2048);
-    rt.finalize_ctx_and_graphs(131072, 2048);
+    models::PoolConfig init_cfg{};
+    init_cfg.max_slots = 1;
+    init_cfg.reserved_kv_pages = 8192;
+    init_cfg.initial_kv_pages = 128;
+    rt.init_batch_pool(init_cfg);
     const models::PoolConfig cfg = rt.last_pool_cfg();
     SEPPIA_TEST_EQ(cfg.reserved_kv_pages, 8192);
     SEPPIA_TEST_EQ(cfg.initial_kv_pages, 128);

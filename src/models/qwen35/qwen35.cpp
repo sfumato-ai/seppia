@@ -5,6 +5,7 @@
 
 #include "core/bump.h"
 #include "core/check.h"
+#include "core/capacity.h"
 #include "core/cuda_check.h"
 #include "core/log.h"
 #include "core/math.h"
@@ -32,33 +33,12 @@ std::unique_ptr<ModelRuntime> make_runtime(const RuntimeConfig& cfg, edit::Plan 
 }
 
 void report_cache(const Weights& w, Stream stream) noexcept {
-    if (stream == nullptr) return;
-    kernels::moe::cache::Stats sum{};
-    int layers = 0;
+    std::vector<const kernels::moe::cache::Stats*> stat_ptrs;
+    stat_ptrs.reserve(w.layers.size());
     for (const LayerWeights& lw : w.layers) {
-        if (!lw.moe.cache.is_backed()) continue;
-        kernels::moe::cache::Stats s{};
-        if (cudaMemcpyAsync(&s, lw.moe.cache.stats, sizeof(s), cudaMemcpyDeviceToHost, stream) !=
-            cudaSuccess) {
-            (void)cudaGetLastError();
-            return;
-        }
-        cuda::drain_teardown(stream);
-        sum.hits += s.hits;
-        sum.misses += s.misses;
-        ++layers;
+        if (lw.moe.cache.is_backed()) stat_ptrs.push_back(lw.moe.cache.stats);
     }
-    const unsigned long long loads = sum.hits + sum.misses;
-    if (layers == 0 || loads == 0) return;
-    char msg[192];
-    std::snprintf(msg, sizeof(msg),
-                  "qwen35: moe-cache hit rate %.1f%% (%llu hits, %llu misses, %d layers)",
-                  100.0 * static_cast<double>(sum.hits) / static_cast<double>(loads), sum.hits,
-                  sum.misses, layers);
-    try {
-        log::info(msg);
-    } catch (...) {
-    }
+    model::report_moe_cache_stats("qwen35", stat_ptrs, stream);
 }
 
 struct EncodedImage {
@@ -119,11 +99,17 @@ Qwen35Runtime::Qwen35Runtime(const RuntimeConfig& cfg, edit::Plan edit_plan)
         weights_->spill_moe->set_reservoir(&state_->vmm_reservoir);
     }
 
-    if (cfg_.vision_mode != gpu::VisionMode::off && cfg_.vision_path) {
-        vision_ = std::make_unique<vision::VitMergerEncoder>(
-            *cfg_.vision_path, cfg_.facts, cfg_.profile.precision.paths, cfg_.profile.precision.vision,
-            stream_.get(), cfg_.vision_mode == gpu::VisionMode::resident,
-            vision::VitMergerConfig::standard_27l(), cfg_.vision_layout);
+    if (cfg_.vision_mode != gpu::VisionMode::off) {
+        if (cfg_.vision_path) {
+            vision_ = std::make_unique<vision::VitMergerEncoder>(
+                *cfg_.vision_path, cfg_.facts, cfg_.profile.precision.paths,
+                cfg_.profile.precision.vision, stream_.get(),
+                cfg_.vision_mode == gpu::VisionMode::resident,
+                vision::VitMergerConfig::standard_27l(), cfg_.vision_layout);
+        } else if (cfg_.is_vision_explicit) {
+            throw std::invalid_argument(
+                "qwen35: explicit vision mode requested without vision weights");
+        }
     }
 
     const bool has_s8tc_moe = std::any_of(
@@ -222,7 +208,11 @@ int Qwen35Runtime::prefill_chunk_cap() const noexcept {
     if (state_ != nullptr && state_->prefill_chunk_cap > 0) {
         return state_->prefill_chunk_cap;
     }
-    return resolve_finalize_prefill_chunk(build_finalize_reserve_input());
+    const int planned = cfg_.memory_plan.pool.prefill_chunk_tokens > 0
+                            ? cfg_.memory_plan.pool.prefill_chunk_tokens
+                            : cfg_.profile.prefill_chunk_tokens;
+    const int requested = planned > 0 ? planned : 2048;
+    return std::max(1, std::min(requested, std::max(1, max_ctx_tokens())));
 }
 
 bool Qwen35Runtime::can_overlap_draft_ctx_proj(int rows) const noexcept {
@@ -264,7 +254,13 @@ void Qwen35Runtime::set_l2_window_suspended(bool suspend) noexcept {
 
 void Qwen35Runtime::ensure_pool_initialized() {
     if (state_->batch_pool_initialized) return;
-    finalize_ctx_and_graphs(std::max(16, cfg_.max_ctx_tokens));
+    const int pt = kernels::attn::k_kv_page_tokens;
+    const int pages = math::ceil_div(std::max(16, cfg_.max_ctx_tokens), pt);
+    PoolConfig pool{};
+    pool.max_slots = 1;
+    pool.reserved_kv_pages = pages;
+    pool.initial_kv_pages = pages;
+    init_batch_pool(pool);
 }
 
 void Qwen35Runtime::ensure_taps_capacity(int rows, int slots) {
@@ -597,10 +593,9 @@ PrefillResult Qwen35Runtime::prefill(const PrefillRequest& req, draft::Drafter* 
         if (spill_guard.is_staged()) {
             state_->active_spill_prefill = &spill_guard;
             spill_bind.st = state_.get();
-            std::size_t free_now = 0;
-            std::size_t total_now = 0;
-            if (cudaMemGetInfo(&free_now, &total_now) == cudaSuccess) {
-                const std::size_t avail = free_now + state_->prefill_scratch.capacity_bytes();
+            if (const auto vram_info = cuda::try_device_vram_info()) {
+                const std::size_t avail =
+                    vram_info->free_bytes + state_->prefill_scratch.capacity_bytes();
                 constexpr std::size_t k_headroom = std::size_t{64} << 20;
                 const std::size_t budget = avail > k_headroom ? (avail - k_headroom) : 0;
                 while (eff_chunk_cap > 128 &&
@@ -608,8 +603,6 @@ PrefillResult Qwen35Runtime::prefill(const PrefillRequest& req, draft::Drafter* 
                            budget) {
                     eff_chunk_cap = std::max(128, eff_chunk_cap / 2);
                 }
-            } else {
-                (void)cudaGetLastError();
             }
         } else {
             eff_chunk_cap = std::min(
