@@ -48,7 +48,7 @@ class VisionEncoder;
 inline constexpr int k_kv_grow_init_tokens = 16384;
 inline constexpr int k_max_decode_m = 16;
 inline constexpr int k_max_step_rows = 128;
-inline constexpr int k_step_graph_cache_cap = 128;
+inline constexpr int k_step_graph_cache_cap = 320;
 inline constexpr int k_pinned_h2d_i32_ring_cap = 16384;
 
 constexpr uint8_t pick_step_row_bucket(int rows) noexcept {

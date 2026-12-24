@@ -21,8 +21,87 @@ inline constexpr int k_suffix_aimd_init_tokens = 16;
 inline constexpr int k_suffix_max_match = 64;
 inline constexpr int k_suffix_buckets = 65536;
 inline constexpr int k_suffix_max_probe = 64;
+inline constexpr int k_suffix_min_hist_tokens = 4096;
 inline constexpr int k_suffix_hist_cap = 524288;
 inline constexpr int k_slot_suffix_hist_tokens = 32768;
+
+struct SuffixPoolSizing {
+    int solo_cap_tokens = k_suffix_min_hist_tokens;
+    int slot_cap_tokens = k_suffix_min_hist_tokens;
+    int fitted_slots = 1;
+};
+static_assert(std::is_trivially_copyable_v<SuffixPoolSizing> &&
+              !std::is_polymorphic_v<SuffixPoolSizing>);
+
+constexpr std::size_t suffix_index_ram_bytes(int cap_tokens) noexcept {
+    const std::size_t toks = static_cast<std::size_t>(cap_tokens > 0 ? cap_tokens : 0);
+    return toks * (2u * sizeof(int32_t)) +
+           static_cast<std::size_t>(k_suffix_buckets) * (sizeof(int32_t) + sizeof(uint32_t));
+}
+
+constexpr SuffixPoolSizing plan_suffix_pool_sizing(int max_ctx_tokens, int requested_slots,
+                                                   std::size_t avail_ram_bytes) noexcept {
+    const int req_slots = std::clamp(requested_slots, 1, 64);
+    const int target_ctx = std::max(max_ctx_tokens, k_suffix_min_hist_tokens);
+    constexpr std::size_t k_ram_headroom = std::size_t{4} << 20;
+    constexpr std::size_t k_bucket_bytes =
+        static_cast<std::size_t>(k_suffix_buckets) * (sizeof(int32_t) + sizeof(uint32_t));
+    constexpr std::size_t k_per_tok_bytes = 2u * sizeof(int32_t);
+
+    if (avail_ram_bytes == 0) {
+        return SuffixPoolSizing{
+            .solo_cap_tokens = target_ctx,
+            .slot_cap_tokens = target_ctx,
+            .fitted_slots = req_slots,
+        };
+    }
+    const std::size_t usable =
+        avail_ram_bytes > k_ram_headroom ? (avail_ram_bytes - k_ram_headroom) : 0u;
+    const std::size_t pool_budget = usable / 8u;
+    const std::size_t min_slot_bytes = suffix_index_ram_bytes(k_suffix_min_hist_tokens);
+    const std::size_t solo_budget = std::max(pool_budget / 2u, min_slot_bytes);
+
+    int solo_cap = target_ctx;
+    if (suffix_index_ram_bytes(solo_cap) > solo_budget) {
+        const std::size_t tok_budget =
+            solo_budget > k_bucket_bytes ? (solo_budget - k_bucket_bytes) : 0u;
+        solo_cap = std::clamp(static_cast<int>(tok_budget / k_per_tok_bytes),
+                              k_suffix_min_hist_tokens, target_ctx);
+    }
+
+    if (req_slots <= 1) {
+        return SuffixPoolSizing{
+            .solo_cap_tokens = solo_cap,
+            .slot_cap_tokens = solo_cap,
+            .fitted_slots = 1,
+        };
+    }
+
+    const std::size_t solo_bytes = suffix_index_ram_bytes(solo_cap);
+    const std::size_t extra_budget = pool_budget > solo_bytes ? (pool_budget - solo_bytes) : 0u;
+    const std::size_t extra_slots = static_cast<std::size_t>(req_slots - 1);
+
+    int fitted = req_slots;
+    if (extra_slots * min_slot_bytes > extra_budget) {
+        const int fit_extra =
+            static_cast<int>(extra_budget / std::max<std::size_t>(min_slot_bytes, 1u));
+        fitted = std::max(1, 1 + fit_extra);
+    }
+    int slot_cap = solo_cap;
+    if (fitted > 1) {
+        const std::size_t per_slot_budget =
+            extra_budget / static_cast<std::size_t>(fitted - 1);
+        const std::size_t tok_budget =
+            per_slot_budget > k_bucket_bytes ? (per_slot_budget - k_bucket_bytes) : 0u;
+        slot_cap = std::clamp(static_cast<int>(tok_budget / k_per_tok_bytes),
+                              k_suffix_min_hist_tokens, solo_cap);
+    }
+    return SuffixPoolSizing{
+        .solo_cap_tokens = solo_cap,
+        .slot_cap_tokens = slot_cap,
+        .fitted_slots = fitted,
+    };
+}
 inline constexpr uint32_t k_suffix_corpus_version = 1;
 inline constexpr uint32_t k_suffix_endian_tag = 0x01020304u;
 inline constexpr int32_t k_suffix_placeholder_sentinel = std::numeric_limits<int32_t>::max();
@@ -211,6 +290,8 @@ class SuffixSlotPool {
 
     int init(int requested_slots, const SuffixIndex* corpus_owner = nullptr);
     int slot_count() const noexcept { return static_cast<int>(slots_.size()); }
+    int solo_cap_tokens() const noexcept { return solo_cap_tokens_; }
+    int slot_cap_tokens() const noexcept { return slot_cap_tokens_; }
     bool multi_slot_initialized() const noexcept { return initialized_; }
     SuffixIndex& slot(int32_t slot_id) noexcept { return slots_[static_cast<std::size_t>(slot_id)]; }
     const SuffixIndex& slot(int32_t slot_id) const noexcept {
@@ -229,6 +310,7 @@ class SuffixSlotPool {
   private:
     int32_t placeholder_id_ = k_suffix_placeholder_sentinel;
     int solo_cap_tokens_ = k_suffix_hist_cap;
+    int slot_cap_tokens_ = k_slot_suffix_hist_tokens;
     bool initialized_ = false;
     std::vector<SuffixIndex> slots_;
 };

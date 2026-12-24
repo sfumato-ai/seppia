@@ -1084,6 +1084,67 @@ void test_batch_scale_caps_32_64_slots() {
     }
 }
 
+void test_dynamic_suffix_history_and_checkpoint_slots() {
+    const SuffixPoolSizing sz_1m_solo =
+        plan_suffix_pool_sizing(1048576, 1, std::size_t{32} << 30);
+    SEPPIA_TEST_EQ(sz_1m_solo.solo_cap_tokens, 1048576);
+    SEPPIA_TEST_EQ(sz_1m_solo.fitted_slots, 1);
+
+    const SuffixPoolSizing sz_1m_c64 =
+        plan_suffix_pool_sizing(1048576, 64, std::size_t{32} << 30);
+    SEPPIA_TEST_EQ(sz_1m_c64.solo_cap_tokens, 1048576);
+    SEPPIA_TEST_EQ(sz_1m_c64.slot_cap_tokens, 1048576);
+    SEPPIA_TEST_EQ(sz_1m_c64.fitted_slots, 64);
+
+    const SuffixPoolSizing sz_tight =
+        plan_suffix_pool_sizing(1048576, 64, std::size_t{256} << 20);
+    SEPPIA_TEST_CHECK(sz_tight.fitted_slots >= 1 && sz_tight.fitted_slots < 64);
+    SEPPIA_TEST_CHECK(sz_tight.slot_cap_tokens >= k_suffix_min_hist_tokens);
+
+    const SuffixPoolSizing sz_mid =
+        plan_suffix_pool_sizing(1048576, 32, std::size_t{1} << 30);
+    SEPPIA_TEST_EQ(sz_mid.fitted_slots, 32);
+    SEPPIA_TEST_CHECK(sz_mid.slot_cap_tokens > 32768);
+
+    SuffixSlotPool pool(k_suffix_placeholder_sentinel, 1048576);
+    SEPPIA_TEST_EQ(pool.solo_cap_tokens(), 1048576);
+    const int n_slots = pool.init(4, nullptr);
+    SEPPIA_TEST_EQ(n_slots, 4);
+    SEPPIA_TEST_CHECK(pool.slot_cap_tokens() > 32768);
+
+    const std::array<int32_t, 8> pat0 = {9001, 9002, 9003, 9004, 9005, 9006, 9007, 9008};
+    pool.observe_slot(0, 0, pat0);
+    std::vector<int32_t> filler(600000, 77);
+    pool.observe_slot(0, 8, filler);
+    const std::array<int32_t, 4> query0 = {9001, 9002, 9003, 9004};
+    pool.observe_slot(0, 600008, query0);
+    const SuffixMatch m0 = pool.slot(0).lookup(4);
+    SEPPIA_TEST_EQ(m0.count, 4);
+    SEPPIA_TEST_EQ(m0.tokens[0], 9005);
+    SEPPIA_TEST_EQ(m0.tokens[3], 9008);
+
+    const std::array<int32_t, 8> pat1 = {8001, 8002, 8003, 8004, 8005, 8006, 8007, 8008};
+    pool.observe_slot(1, 0, pat1);
+    std::vector<int32_t> filler1(50000, 88);
+    pool.observe_slot(1, 8, filler1);
+    const std::array<int32_t, 4> query1 = {8001, 8002, 8003, 8004};
+    pool.observe_slot(1, 50008, query1);
+    const SuffixMatch m1 = pool.slot(1).lookup(4);
+    SEPPIA_TEST_EQ(m1.count, 4);
+    SEPPIA_TEST_EQ(m1.tokens[0], 8005);
+    SEPPIA_TEST_EQ(m1.tokens[3], 8008);
+
+    SEPPIA_TEST_EQ(models::k_max_checkpoint_slots, 64);
+    SEPPIA_TEST_EQ(models::plan_checkpoint_slots(64, std::size_t{64} << 20, std::size_t{16} << 30),
+                   64);
+    SEPPIA_TEST_EQ(models::plan_checkpoint_slots(64, std::size_t{64} << 20, std::size_t{256} << 20),
+                   4);
+    SEPPIA_TEST_EQ(models::plan_checkpoint_slots(64, std::size_t{64} << 20, std::size_t{32} << 20),
+                   0);
+    SEPPIA_TEST_EQ(models::plan_checkpoint_slots(80, 0, std::size_t{1} << 30), 64);
+    SEPPIA_TEST_EQ(models::plan_checkpoint_slots(16, std::size_t{64} << 20, 0), 16);
+}
+
 }  // namespace
 
 int main() {
@@ -1107,5 +1168,6 @@ int main() {
         test_v24_a6_invariants_audit();
         test_choose_solo_verify_width_long_ctx();
         test_batch_scale_caps_32_64_slots();
+        test_dynamic_suffix_history_and_checkpoint_slots();
     });
 }

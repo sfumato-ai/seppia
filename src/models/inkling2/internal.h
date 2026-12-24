@@ -44,7 +44,7 @@
 
 namespace seppia::models::inkling2 {
 
-inline constexpr int k_max_checkpoint_slots = 16;
+inline constexpr int k_max_checkpoint_slots = models::k_max_checkpoint_slots;
 
 struct Layer {
     int idx = 0;

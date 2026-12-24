@@ -50,7 +50,7 @@
 
 namespace seppia::models::qwen35 {
 
-inline constexpr int k_max_checkpoint_slots = 32;
+inline constexpr int k_max_checkpoint_slots = models::k_max_checkpoint_slots;
 inline constexpr int k_qwen35_max_tree_nodes = 8;
 inline constexpr int k_max_total_slots = k_max_active_slots + k_max_checkpoint_slots;
 inline constexpr int k_evict_tree_m = draft::DraftPolicy::k_evict_tree_rows;

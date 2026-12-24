@@ -676,8 +676,11 @@ void SuffixIndex::build_corpus_file(const std::filesystem::path& out_path,
 }
 
 SuffixSlotPool::SuffixSlotPool(int32_t placeholder_id, int solo_cap_tokens)
-    : placeholder_id_(placeholder_id),
-      solo_cap_tokens_(std::max(solo_cap_tokens, k_slot_suffix_hist_tokens)) {
+    : placeholder_id_(placeholder_id) {
+    const SuffixPoolSizing sz =
+        plan_suffix_pool_sizing(solo_cap_tokens, 1, os::ram_available_bytes());
+    solo_cap_tokens_ = sz.solo_cap_tokens;
+    slot_cap_tokens_ = sz.slot_cap_tokens;
     slots_.emplace_back(solo_cap_tokens_, placeholder_id_);
 }
 
@@ -689,31 +692,24 @@ int SuffixSlotPool::init(int requested_slots, const SuffixIndex* corpus_owner) {
     const int clamped_req = std::clamp(requested_slots, 1, models::k_max_active_slots);
     if (clamped_req <= 1) {
         if (slots_.size() > 1) slots_.erase(slots_.begin() + 1, slots_.end());
+        slot_cap_tokens_ = solo_cap_tokens_;
         return 1;
     }
 
-    constexpr std::size_t k_slot_bytes =
-        static_cast<std::size_t>(k_slot_suffix_hist_tokens) * (2 * sizeof(int32_t)) +
-        static_cast<std::size_t>(k_suffix_buckets) * (sizeof(int32_t) + sizeof(uint32_t));
-    constexpr std::size_t k_ram_headroom = std::size_t{4} << 20;
-
-    int fitted = clamped_req;
-    const std::size_t avail = os::ram_available_bytes();
-    if (avail > 0) {
-        const std::size_t usable = avail > k_ram_headroom ? (avail - k_ram_headroom) : 0;
-        const int max_by_ram = 1 + static_cast<int>(usable / std::max<std::size_t>(k_slot_bytes, 1));
-        if (max_by_ram < fitted) {
-            fitted = std::max(1, max_by_ram);
-            perf::state().note_engine(
-                "suffix_slots_ram_clamped",
-                "host RAM tight; clamped multi-slot CPU suffix pool capacity");
-        }
+    const SuffixPoolSizing sz =
+        plan_suffix_pool_sizing(solo_cap_tokens_, clamped_req, os::ram_available_bytes());
+    const int fitted = sz.fitted_slots;
+    slot_cap_tokens_ = sz.slot_cap_tokens;
+    if (fitted < clamped_req) {
+        perf::state().note_engine(
+            "suffix_slots_ram_clamped",
+            "host RAM tight; clamped multi-slot CPU suffix pool capacity");
     }
     if (slots_.size() > 1) slots_.erase(slots_.begin() + 1, slots_.end());
     slots_.reserve(static_cast<std::size_t>(fitted));
     const SuffixIndex* const owner = corpus_owner != nullptr ? corpus_owner : &slots_[0];
     for (int i = 1; i < fitted; ++i) {
-        slots_.emplace_back(k_slot_suffix_hist_tokens, placeholder_id_);
+        slots_.emplace_back(slot_cap_tokens_, placeholder_id_);
         if (owner != nullptr && owner->has_corpus()) {
             slots_.back().share_corpus_from(*owner);
         }
@@ -732,7 +728,7 @@ void SuffixSlotPool::reset_all() noexcept {
 
 void SuffixSlotPool::observe_slot(int32_t slot_id, int start_pos, std::span<const int32_t> tokens) {
     if (slot_id < 0 || slot_id >= static_cast<int32_t>(slots_.size()) || tokens.empty()) return;
-    const int cap = (slot_id == 0) ? solo_cap_tokens_ : k_slot_suffix_hist_tokens;
+    const int cap = (slot_id == 0) ? solo_cap_tokens_ : slot_cap_tokens_;
     if (tokens.size() > static_cast<std::size_t>(cap)) {
         const std::size_t skip = tokens.size() - static_cast<std::size_t>(cap);
         tokens = tokens.subspan(skip);

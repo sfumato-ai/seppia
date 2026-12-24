@@ -275,7 +275,8 @@ class SuffixHybridMixin : public Base {
     SuffixHybridMixin(std::string_view fp_tag, const draft::Settings& settings, int max_ctx_tokens,
                       int32_t placeholder_id, Args&&... inner_args)
         : inner_(std::forward<Args>(inner_args)...),
-          suffix_pool_(placeholder_id, std::max(max_ctx_tokens, draft::k_suffix_hist_cap)),
+          suffix_pool_(placeholder_id,
+                       std::max(max_ctx_tokens, draft::k_suffix_min_hist_tokens)),
           placeholder_id_(placeholder_id),
           wide_max_tokens_(draft::wide_max_tokens(settings.max_tokens_explicit,
                                                   settings.max_tokens)) {

@@ -27,7 +27,8 @@ class SuffixDrafter final : public Drafter {
     SuffixDrafter(const Settings& settings, int max_ctx_tokens, Stream stream, int vocab_size)
         : max_tokens_(std::clamp(settings.max_tokens, 1, k_suffix_max_tokens)),
           wide_max_tokens_(wide_max_tokens(settings.max_tokens_explicit, settings.max_tokens)),
-          slot_pool_(k_suffix_placeholder_sentinel, std::max(max_ctx_tokens, k_suffix_hist_cap)),
+          slot_pool_(k_suffix_placeholder_sentinel,
+                     std::max(max_ctx_tokens, k_suffix_min_hist_tokens)),
           buf_dev_(static_cast<std::size_t>(max_tokens_ + 1) * sizeof(int32_t)),
           upload_done_(cuda::Event::create(cudaEventDisableTiming)),
           last_stream_(stream) {
