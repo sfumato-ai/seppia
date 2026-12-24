@@ -1214,7 +1214,7 @@ if(SEPPIA_BUILD_TESTS)
                   seppia_models_registry_host ${seppia_family_hosts}
                   seppia_text nlohmann_json::nlohmann_json)
   add_test(NAME planner_exhaustive COMMAND test_planner_properties --exhaustive)
-  set_tests_properties(planner_exhaustive PROPERTIES LABELS "cpu" TIMEOUT 360)
+  set_tests_properties(planner_exhaustive PROPERTIES LABELS "cpu" TIMEOUT 480)
   seppia_add_test(cpu mixed_prefill_decode_fairness tests/cpu/engine/mixed_prefill_decode_fairness.cpp
                   seppia_serve seppia_engine_host seppia_models_common_host seppia_model_qwen4_host
                   httplib::httplib nlohmann_json::nlohmann_json)
@@ -1309,7 +1309,8 @@ if(SEPPIA_BUILD_TESTS)
                   seppia_gpu_host seppia_engine_host seppia_text nlohmann_json::nlohmann_json)
   target_sources(test_cli_validate_core PRIVATE "${PROJECT_SOURCE_DIR}/src/cli/validate_core.cpp")
 
-  set_tests_properties(text_multiturn_chat_matrix text_tool_matrix release_matrix PROPERTIES TIMEOUT 180)
+  set_tests_properties(text_multiturn_chat_matrix text_tool_matrix release_matrix
+                       planner_properties placement_frontier PROPERTIES TIMEOUT 180)
 
   set_tests_properties(
     core_admission

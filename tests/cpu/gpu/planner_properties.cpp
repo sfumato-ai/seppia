@@ -17,6 +17,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -30,6 +31,7 @@
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -61,6 +63,17 @@ struct AuditReport {
         }
         buckets.push_back(InvariantBucket{.id = id});
         return buckets.back();
+    }
+
+    void merge(const AuditReport& other) {
+        for (const auto& ob : other.buckets) {
+            auto& dst = bucket(ob.id);
+            dst.checked += ob.checked;
+            dst.failed += ob.failed;
+            for (const auto& s : ob.samples) {
+                if (dst.samples.size() < 4) dst.samples.push_back(s);
+            }
+        }
     }
 
     std::size_t print_and_count_failures() const {
@@ -1233,10 +1246,6 @@ void audit_dense_boundaries(AuditReport& r) {
 }
 
 void audit_all_families_kv_ctx_feature_matrix(AuditReport& r, bool exhaustive) {
-    auto& b_matrix = r.bucket("all_families_kv_ctx_feature_matrix");
-    auto& b_mono = r.bucket("all_families_budget_slot_monotonicity");
-    auto& b_json = r.bucket("all_families_json_schema_parity");
-
     struct CardEnv {
         const char* name;
         std::size_t total_gib;
@@ -1271,211 +1280,290 @@ void audit_all_families_kv_ctx_feature_matrix(AuditReport& r, bool exhaustive) {
 
     const gpu::DeviceSnapshot probe_dev =
         make_device(0, 96, 94 * 1024, 8, 9, 128, 1008, false, false);
-    int tested_families = 0;
-    std::size_t attempted = 0;
-    std::size_t accepted = 0;
-    std::size_t rejected = 0;
-    auto& probed = r.bucket("runtime_providers");
-    auto& decisions = r.bucket("forced_feature_decisions");
-
+    struct FamilyPrep {
+        const models::Family* fam = nullptr;
+        ModelConfig cfg;
+        std::string fname;
+        models::DetectedModel det;
+        gpu::ModelFootprint fp;
+        std::vector<kv::Format> supported_fmts;
+    };
+    std::vector<FamilyPrep> preps;
     for (const models::Family& fam : models::families()) {
         if (!fam.caps.has_runtime) continue;
         SEPPIA_TEST_CHECK(fam.default_config && fam.probe_footprint);
-        ++tested_families;
-        const ModelConfig cfg = fam.default_config();
-        const std::string fname(fam.name);
-        const bool is_moe = cfg.experts > 0;
-        const int moe_layers = is_moe ? std::min(cfg.num_layers, 40) : 0;
+        FamilyPrep p{};
+        p.fam = &fam;
+        p.cfg = fam.default_config();
+        p.fname = std::string(fam.name);
+        const bool is_moe = p.cfg.experts > 0;
+        const int moe_layers = is_moe ? std::min(p.cfg.num_layers, 40) : 0;
         const std::size_t static_mib = is_moe ? 2800u : 4096u;
         const std::size_t slab_kib = is_moe ? 1920u : 0u;
-
-        models::DetectedModel det{};
-        det.family = fam.id;
-        det.config = cfg;
+        p.det.family = fam.id;
+        p.det.config = p.cfg;
         models::FootprintProbeInput pin{};
         pin.model_path = tmp.path();
-        pin.config = cfg;
+        pin.config = p.cfg;
         pin.facts = probe_dev.facts;
-        pin.profile = gpu::pick(probe_dev.facts, gpu::Preset::auto_pick, {}, cfg);
-        gpu::ModelFootprint fp = models::probe_footprint(det, pin);
-        fp.static_dense_bytes = static_mib * k_mib;
-        fp.embed_bytes = 512 * k_mib;
-        fp.embed_host_payload_bytes = 0;
-        fp.lm_head_bytes = 512 * k_mib;
-        fp.vision_bytes = 400 * k_mib;
-        fp.vision_dynamic_peak_bytes = 528 * k_mib;
-        fp.drafter.storage = gpu::WorkingSet{626 * k_mib};
-        fp.moe_layers.clear();
+        pin.profile = gpu::pick(probe_dev.facts, gpu::Preset::auto_pick, {}, p.cfg);
+        p.fp = models::probe_footprint(p.det, pin);
+        p.fp.static_dense_bytes = static_mib * k_mib;
+        p.fp.embed_bytes = 512 * k_mib;
+        p.fp.embed_host_payload_bytes = 0;
+        p.fp.lm_head_bytes = 512 * k_mib;
+        p.fp.vision_bytes = 400 * k_mib;
+        p.fp.vision_dynamic_peak_bytes = 528 * k_mib;
+        p.fp.drafter.storage = gpu::WorkingSet{626 * k_mib};
+        p.fp.moe_layers.clear();
         for (int l = 0; l < moe_layers; ++l) {
-            fp.moe_layers.push_back(gpu::LayerExpertFootprint{
+            p.fp.moe_layers.push_back(gpu::LayerExpertFootprint{
                 .layer = l,
-                .experts = cfg.experts > 0 ? cfg.experts : 256,
-                .top_k = cfg.top_k > 0 ? cfg.top_k : 8,
+                .experts = p.cfg.experts > 0 ? p.cfg.experts : 256,
+                .top_k = p.cfg.top_k > 0 ? p.cfg.top_k : 8,
                 .expert_slab_bytes = slab_kib * k_kib,
                 .size_class_id = 0,
             });
         }
-
-        std::vector<kv::Format> supported_fmts;
         for (std::size_t i = 0; i < kv::k_format_count; ++i) {
-            if (fp.kv_by_format[i].bytes_per_page() > 0 && fp.kv_by_format[i].page_tokens > 0) {
-                supported_fmts.push_back(static_cast<kv::Format>(i));
+            if (p.fp.kv_by_format[i].bytes_per_page() > 0 && p.fp.kv_by_format[i].page_tokens > 0) {
+                p.supported_fmts.push_back(static_cast<kv::Format>(i));
             }
         }
-        b_matrix.record(!supported_fmts.empty(), fname);
+        r.bucket("all_families_kv_ctx_feature_matrix").record(!p.supported_fmts.empty(), p.fname);
+        preps.push_back(std::move(p));
+    }
 
-        for (const CardEnv& env : envs) {
-            const bool ampere = &env == &envs.front();
-            const bool blackwell = env.total_gib >= 32;
-            const auto dev = make_device(0, env.total_gib, env.total_gib * 1024u - 512u,
-                                         blackwell ? 12 : 8, blackwell ? 0 : ampere ? 6 : 9,
-                                         blackwell ? 188 : ampere ? 82 : 128,
-                                         blackwell ? 1792 : ampere ? 936 : 1008,
-                                         env.is_wddm, env.is_uma);
-            const auto host = make_host(128, 96, env.is_win);
-            pin.facts = dev.facts;
-            pin.profile = gpu::pick(dev.facts, gpu::Preset::auto_pick, {}, cfg);
-            const auto native = models::probe_footprint(det, pin);
-            const std::string tag = fname + "/" + env.name;
-            const auto requires_spill = [&](const gpu::ModelFootprint& layout, std::size_t fmt_idx,
-                                            int min_ctx_tokens) {
-                std::size_t weights = layout.static_dense_bytes + layout.lm_head_bytes;
-                for (const auto& layer : layout.moe_layers) {
-                    weights += static_cast<std::size_t>(layer.experts) * layer.expert_slab_bytes;
-                }
-                const std::size_t scratch =
-                    layout.aliases_prefill_decode_scratch
-                        ? std::max(layout.decode_scratch_bytes, layout.prefill.preferred_bytes)
-                        : layout.decode_scratch_bytes + layout.prefill.preferred_bytes;
-                const auto& kv_fmt = layout.kv_by_format[fmt_idx];
-                const int min_pages =
-                    std::max(1, (min_ctx_tokens + kv_fmt.page_tokens - 1) / kv_fmt.page_tokens);
-                const std::size_t kv_bytes = kv_fmt.extent(min_pages, 0).value_or(0);
-                const auto minimum = weights + layout.embed_bytes + scratch + kv_bytes +
-                                     layout.bytes_per_slot_state + layout.bytes_per_checkpoint;
-                return env.is_uma &&
-                       minimum + vram::safety_bytes(dev.cuda_free_bytes) > dev.cuda_free_bytes;
-            };
-            for (const auto fmt : supported_fmts) {
-                const auto fi = static_cast<std::size_t>(fmt);
-                gpu::PlanRequest req{};
-                req.kv_format = fmt;
-                req.is_kv_format_explicit = true;
-                req.max_decode_m = 8;
-                req.ctx = {gpu::CtxMode::fixed, 2048};
-                req.kv_grow = native.supports_kv_grow();
-                const auto raw = gpu::plan_memory(std::span(&dev, 1), host, native, req);
-                check_conservation(r, raw, std::span(&dev, 1), host, native, tag.c_str());
-                const bool impossible = requires_spill(native, fi, 2048);
-                probed.record(impossible ? !raw.is_feasible &&
-                                  raw.reject_reason.find("unified-memory") != std::string::npos
-                                : raw.is_feasible && raw.resolved_kv_format == fmt &&
-                                  raw.fitted_ctx_tokens == 2048, tag + " " + raw.reject_reason);
-                std::size_t hits = 0;
-                constexpr std::array<std::size_t, 5> caps{0, 1, 12, 16, 20};
-                const int variants = exhaustive ? 1080 : 108;
-                for (int ctx : ctx_grid) {
-                    for (int variant = 0; variant < variants; ++variant) {
-                        req.is_embed_host = embed_grid[variant % 3];
-                        req.has_drafter = (variant / 3) % 2 != 0;
-                        req.vision_mode = vision_grid[(variant / 6) % 3];
-                        req.is_vision_explicit = true;
-                        req.ctx = {(variant / 18) % 2 ? gpu::CtxMode::auto_fit : gpu::CtxMode::fixed, ctx};
-                        req.max_batch_slots = 1 << ((variant / 36) % 3);
-                        req.is_max_batch_explicit = true;
-                        req.kv_grow = (variant / 108) % 2 == 0;
-                        const auto cap = caps[variant / 216];
-                        req.vram_budget_bytes.reset();
-                        if (cap) req.vram_budget_bytes = cap * k_gib;
-                        const auto mp = gpu::plan_memory(std::span(&dev, 1), host, fp, req);
-                        ++attempted;
-                        check_conservation(r, mp, std::span(&dev, 1), host, fp, tag.c_str());
-                        if (!mp.is_feasible) {
-                            ++rejected;
-                            continue;
+    struct TaskOut {
+        AuditReport report;
+        std::size_t attempted = 0;
+        std::size_t accepted = 0;
+        std::size_t rejected = 0;
+        std::exception_ptr error;
+    };
+    const std::size_t num_tasks = preps.size() * envs.size();
+    std::vector<TaskOut> outs(num_tasks);
+    std::atomic<std::size_t> next_task{0};
+    const unsigned hw = std::thread::hardware_concurrency();
+    const std::size_t num_workers =
+        std::min<std::size_t>(num_tasks, std::clamp<std::size_t>(hw ? hw : 4u, 4u, 16u));
+    std::vector<std::thread> workers;
+    workers.reserve(num_workers);
+
+    for (std::size_t w = 0; w < num_workers; ++w) {
+        workers.emplace_back([&] {
+            for (;;) {
+                const std::size_t task_idx = next_task.fetch_add(1, std::memory_order_relaxed);
+                if (task_idx >= num_tasks) break;
+                try {
+                    const std::size_t f_idx = task_idx / envs.size();
+                    const std::size_t e_idx = task_idx % envs.size();
+                    const FamilyPrep& p = preps[f_idx];
+                    const CardEnv& env = envs[e_idx];
+                    auto& out = outs[task_idx];
+                    auto& lr = out.report;
+                    auto& l_matrix = lr.bucket("all_families_kv_ctx_feature_matrix");
+                    auto& l_probed = lr.bucket("runtime_providers");
+                    auto& l_decisions = lr.bucket("forced_feature_decisions");
+                    const bool ampere = e_idx == 0;
+                    const bool blackwell = env.total_gib >= 32;
+                    const auto dev = make_device(0, env.total_gib, env.total_gib * 1024u - 512u,
+                                                 blackwell ? 12 : 8,
+                                                 blackwell ? 0 : ampere ? 6 : 9,
+                                                 blackwell ? 188 : ampere ? 82 : 128,
+                                                 blackwell ? 1792 : ampere ? 936 : 1008,
+                                                 env.is_wddm, env.is_uma);
+                    const auto host = make_host(128, 96, env.is_win);
+                    models::FootprintProbeInput pin{};
+                    pin.model_path = tmp.path();
+                    pin.config = p.cfg;
+                    pin.facts = dev.facts;
+                    pin.profile = gpu::pick(dev.facts, gpu::Preset::auto_pick, {}, p.cfg);
+                    const auto native = models::probe_footprint(p.det, pin);
+                    const std::string tag = p.fname + "/" + env.name;
+                    const auto requires_spill = [&](const gpu::ModelFootprint& layout,
+                                                    std::size_t fmt_idx, int min_ctx_tokens) {
+                        std::size_t weights = layout.static_dense_bytes + layout.lm_head_bytes;
+                        for (const auto& layer : layout.moe_layers) {
+                            weights +=
+                                static_cast<std::size_t>(layer.experts) * layer.expert_slab_bytes;
                         }
-                        if (cap == 1) decisions.record(false, tag + " impossible cap accepted");
-                        ++accepted;
-                        ++hits;
-                        const auto& kv = fp.kv_by_format[fi];
-                        const int pages = (mp.fitted_ctx_tokens + kv.page_tokens - 1) / kv.page_tokens;
-                        const bool ok = mp.cards.size() == 1 && mp.resolved_kv_format == fmt &&
-                            mp.vision_mode == req.vision_mode &&
-                            (req.ctx.mode == gpu::CtxMode::fixed ? mp.fitted_ctx_tokens == ctx
-                                                               : mp.fitted_ctx_tokens <= ctx) &&
-                            mp.kv_reserved_pages == pages &&
-                            mp.cards[0].kv_reserved_bytes == kv.fixed_bytes +
-                                static_cast<std::size_t>(pages) * kv.bytes_per_page() &&
-                            mp.cards[0].estimated_free_vram_bytes >= mp.cards[0].vram_floor_bytes &&
-                            (env.is_wddm || env.is_uma || mp.cards[0].vram_floor_bytes <=
-                                512 * k_mib);
-                        b_matrix.record(ok, ok ? "" : tag + " fmt=" + std::to_string(fi) +
-                            " ctx=" + std::to_string(ctx) + " variant=" + std::to_string(variant));
+                        const std::size_t scratch =
+                            layout.aliases_prefill_decode_scratch
+                                ? std::max(layout.decode_scratch_bytes,
+                                           layout.prefill.preferred_bytes)
+                                : layout.decode_scratch_bytes + layout.prefill.preferred_bytes;
+                        const auto& kv_fmt = layout.kv_by_format[fmt_idx];
+                        const int min_pages = std::max(
+                            1, (min_ctx_tokens + kv_fmt.page_tokens - 1) / kv_fmt.page_tokens);
+                        const std::size_t kv_bytes = kv_fmt.extent(min_pages, 0).value_or(0);
+                        const auto minimum = weights + layout.embed_bytes + scratch + kv_bytes +
+                                             layout.bytes_per_slot_state +
+                                             layout.bytes_per_checkpoint;
+                        return env.is_uma && minimum + vram::safety_bytes(dev.cuda_free_bytes) >
+                                                 dev.cuda_free_bytes;
+                    };
+                    for (const auto fmt : p.supported_fmts) {
+                        const auto fi = static_cast<std::size_t>(fmt);
+                        gpu::PlanRequest req{};
+                        req.kv_format = fmt;
+                        req.is_kv_format_explicit = true;
+                        req.max_decode_m = 8;
+                        req.ctx = {gpu::CtxMode::fixed, 2048};
+                        req.kv_grow = native.supports_kv_grow();
+                        const auto raw =
+                            gpu::plan_memory(std::span(&dev, 1), host, native, req);
+                        check_conservation(lr, raw, std::span(&dev, 1), host, native,
+                                           tag.c_str());
+                        const bool impossible = requires_spill(native, fi, 2048);
+                        l_probed.record(
+                            impossible
+                                ? !raw.is_feasible &&
+                                      raw.reject_reason.find("unified-memory") != std::string::npos
+                                : raw.is_feasible && raw.resolved_kv_format == fmt &&
+                                      raw.fitted_ctx_tokens == 2048,
+                            tag + " " + raw.reject_reason);
+                        std::size_t hits = 0;
+                        constexpr std::array<std::size_t, 5> caps{0, 1, 12, 16, 20};
+                        const int variants = exhaustive ? 1080 : 108;
+                        for (int ctx : ctx_grid) {
+                            for (int variant = 0; variant < variants; ++variant) {
+                                req.is_embed_host = embed_grid[variant % 3];
+                                req.has_drafter = (variant / 3) % 2 != 0;
+                                req.vision_mode = vision_grid[(variant / 6) % 3];
+                                req.is_vision_explicit = true;
+                                req.ctx = {(variant / 18) % 2 ? gpu::CtxMode::auto_fit
+                                                              : gpu::CtxMode::fixed,
+                                           ctx};
+                                req.max_batch_slots = 1 << ((variant / 36) % 3);
+                                req.is_max_batch_explicit = true;
+                                req.kv_grow = (variant / 108) % 2 == 0;
+                                const auto cap = caps[variant / 216];
+                                req.vram_budget_bytes.reset();
+                                if (cap) req.vram_budget_bytes = cap * k_gib;
+                                const auto mp =
+                                    gpu::plan_memory(std::span(&dev, 1), host, p.fp, req);
+                                ++out.attempted;
+                                check_conservation(lr, mp, std::span(&dev, 1), host, p.fp,
+                                                   tag.c_str());
+                                if (!mp.is_feasible) {
+                                    ++out.rejected;
+                                    continue;
+                                }
+                                if (cap == 1) {
+                                    l_decisions.record(false, tag + " impossible cap accepted");
+                                }
+                                ++out.accepted;
+                                ++hits;
+                                const auto& kv = p.fp.kv_by_format[fi];
+                                const int pages =
+                                    (mp.fitted_ctx_tokens + kv.page_tokens - 1) / kv.page_tokens;
+                                const bool ok =
+                                    mp.cards.size() == 1 && mp.resolved_kv_format == fmt &&
+                                    mp.vision_mode == req.vision_mode &&
+                                    (req.ctx.mode == gpu::CtxMode::fixed
+                                         ? mp.fitted_ctx_tokens == ctx
+                                         : mp.fitted_ctx_tokens <= ctx) &&
+                                    mp.kv_reserved_pages == pages &&
+                                    mp.cards[0].kv_reserved_bytes ==
+                                        kv.fixed_bytes +
+                                            static_cast<std::size_t>(pages) *
+                                                kv.bytes_per_page() &&
+                                    mp.cards[0].estimated_free_vram_bytes >=
+                                        mp.cards[0].vram_floor_bytes &&
+                                    (env.is_wddm || env.is_uma ||
+                                     mp.cards[0].vram_floor_bytes <= 512 * k_mib);
+                                l_matrix.record(
+                                    ok, ok ? ""
+                                           : tag + " fmt=" + std::to_string(fi) +
+                                                 " ctx=" + std::to_string(ctx) +
+                                                 " variant=" + std::to_string(variant));
+                            }
+                        }
+                        l_decisions.record(requires_spill(p.fp, fi, 16) ? hits == 0 : hits > 0,
+                                           tag + " fmt=" + std::to_string(fi));
                     }
+                } catch (...) {
+                    outs[task_idx].error = std::current_exception();
                 }
-                decisions.record(requires_spill(fp, fi, 16) ? hits == 0 : hits > 0,
-                                 tag + " fmt=" + std::to_string(fi));
+            }
+        });
+    }
+    for (auto& w : workers) w.join();
+
+    const int tested_families = static_cast<int>(preps.size());
+    std::size_t attempted = 0;
+    std::size_t accepted = 0;
+    std::size_t rejected = 0;
+    for (const auto& out : outs) {
+        if (out.error) std::rethrow_exception(out.error);
+        r.merge(out.report);
+        attempted += out.attempted;
+        accepted += out.accepted;
+        rejected += out.rejected;
+    }
+
+    auto& b_mono = r.bucket("all_families_budget_slot_monotonicity");
+    auto& b_json = r.bucket("all_families_json_schema_parity");
+    for (const FamilyPrep& p : preps) {
+        if (p.fp.moe_layers.empty()) continue;
+        const gpu::DeviceSnapshot dev24 =
+            make_device(0, 24, 23 * 1024, 8, 9, 128, 1008, false, false);
+        gpu::DeviceSnapshot idle_peer =
+            make_device(1, 24, 600, 8, 9, 128, 1008, false, false);
+        idle_peer.is_blas_prewarmed = false;
+        idle_peer.supports_p2p_to_primary = true;
+        const gpu::HostSnapshot host = make_host(128, 96, false);
+
+        int prev_slots = -1;
+        bool saw_feasible = false;
+        for (std::size_t cap_gib : {std::size_t{16}, std::size_t{18}, std::size_t{20},
+                                    std::size_t{22}, std::size_t{24}}) {
+            gpu::PlanRequest req{};
+            req.ctx = gpu::CtxLimit{gpu::CtxMode::fixed, 8192};
+            req.kv_format = p.supported_fmts[0];
+            req.is_kv_format_explicit = true;
+            req.kv_grow = p.fp.supports_kv_grow();
+            req.is_embed_host = true;
+            req.vram_budget_bytes = cap_gib * k_gib;
+            req.peer_gpu_ids = {1};
+            const std::array<gpu::DeviceSnapshot, 2> devs2{dev24, idle_peer};
+            const gpu::MemoryPlan mp = gpu::plan_memory(devs2, host, p.fp, req);
+            if (!mp.is_feasible) {
+                b_mono.record(!saw_feasible && !mp.reject_reason.empty(),
+                              p.fname + ": feasibility regression");
+                continue;
+            }
+            saw_feasible = true;
+            const bool peer_ok =
+                mp.cards[1].expert_vram_bytes == 0 &&
+                mp.cards[1].estimated_free_vram_bytes >= mp.cards[1].vram_floor_bytes;
+            const bool mono_ok =
+                (prev_slots < 0) || (mp.cards[0].expert_slots_total >= prev_slots);
+            b_mono.record(peer_ok && mono_ok, p.fname);
+            prev_slots = mp.cards[0].expert_slots_total;
+
+            if (cap_gib == 24) {
+                const auto j = nlohmann::json::parse(gpu::format_plan(mp, true));
+                const bool schema_ok =
+                    j.at("is_feasible").get<bool>() && j.at("cards").size() == 2 &&
+                    j.at("cards").at(0).at("vram_floor_bytes").get<std::size_t>() ==
+                        mp.cards[0].vram_floor_bytes &&
+                    j.at("cards").at(0).at("estimated_free_vram_bytes").get<std::size_t>() ==
+                        mp.cards[0].estimated_free_vram_bytes;
+                b_json.record(schema_ok, p.fname);
             }
         }
-
-        if (!fp.moe_layers.empty()) {
-            const gpu::DeviceSnapshot dev24 =
-                make_device(0, 24, 23 * 1024, 8, 9, 128, 1008, false, false);
-            gpu::DeviceSnapshot idle_peer =
-                make_device(1, 24, 600, 8, 9, 128, 1008, false, false);
-            idle_peer.is_blas_prewarmed = false;
-            idle_peer.supports_p2p_to_primary = true;
-            const gpu::HostSnapshot host = make_host(128, 96, false);
-
-            int prev_slots = -1;
-            bool saw_feasible = false;
-            for (std::size_t cap_gib : {std::size_t{16}, std::size_t{18}, std::size_t{20},
-                                        std::size_t{22}, std::size_t{24}}) {
-                gpu::PlanRequest req{};
-                req.ctx = gpu::CtxLimit{gpu::CtxMode::fixed, 8192};
-                req.kv_format = supported_fmts[0];
-                req.is_kv_format_explicit = true;
-                req.kv_grow = fp.supports_kv_grow();
-                req.is_embed_host = true;
-                req.vram_budget_bytes = cap_gib * k_gib;
-                req.peer_gpu_ids = {1};
-                const std::array<gpu::DeviceSnapshot, 2> devs2{dev24, idle_peer};
-                const gpu::MemoryPlan mp = gpu::plan_memory(devs2, host, fp, req);
-                if (!mp.is_feasible) {
-                    b_mono.record(!saw_feasible && !mp.reject_reason.empty(),
-                                  std::string(fname) + ": feasibility regression");
-                    continue;
-                }
-                saw_feasible = true;
-                const bool peer_ok =
-                    mp.cards[1].expert_vram_bytes == 0 &&
-                    mp.cards[1].estimated_free_vram_bytes >= mp.cards[1].vram_floor_bytes;
-                const bool mono_ok =
-                    (prev_slots < 0) || (mp.cards[0].expert_slots_total >= prev_slots);
-                b_mono.record(peer_ok && mono_ok, fname);
-                prev_slots = mp.cards[0].expert_slots_total;
-
-                if (cap_gib == 24) {
-                    const auto j = nlohmann::json::parse(gpu::format_plan(mp, true));
-                    const bool schema_ok =
-                        j.at("is_feasible").get<bool>() &&
-                        j.at("cards").size() == 2 &&
-                        j.at("cards").at(0).at("vram_floor_bytes").get<std::size_t>() ==
-                            mp.cards[0].vram_floor_bytes &&
-                        j.at("cards").at(0).at("estimated_free_vram_bytes").get<std::size_t>() ==
-                            mp.cards[0].estimated_free_vram_bytes;
-                    b_json.record(schema_ok, fname);
-                }
-            }
-            if (std::string_view(fname) != "deepseek") {
-                b_mono.record(saw_feasible, std::string(fname) + ": zero feasible caps");
-            }
+        if (std::string_view(p.fname) != "deepseek") {
+            b_mono.record(saw_feasible, p.fname + ": zero feasible caps");
         }
     }
+    auto& decisions = r.bucket("forced_feature_decisions");
     std::printf("cross-family inputs=%zu feasible=%zu rejected=%zu families=%d\n",
                 attempted, accepted, rejected, tested_families);
-    decisions.record(tested_families >= 6 && attempted >= (exhaustive ? 1596000u : 159600u) && rejected > 0 &&
-                     accepted + rejected == attempted, "cross-family coverage");
+    decisions.record(tested_families >= 6 && attempted >= (exhaustive ? 1596000u : 159600u) &&
+                         rejected > 0 && accepted + rejected == attempted,
+                     "cross-family coverage");
 }
 
 }  // namespace

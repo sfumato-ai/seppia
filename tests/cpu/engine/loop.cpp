@@ -403,6 +403,9 @@ class FakeBatchRuntime final : public models::ModelRuntime {
                 st.finish = FinishReason::cancelled;
                 break;
             }
+            if (poison_tag != 0 && s0.tag == poison_tag && pos >= poison_at_pos) {
+                throw std::runtime_error("FakeBatchRuntime: poisoned solo spec decode");
+            }
             const int step = std::min(3, max_new_tokens - gen);
             const int capacity = std::max(step, solo_verify_capacity);
             if (hook != nullptr && hook->before_round && !hook->before_round(pos, capacity)) {
