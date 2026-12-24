@@ -16,8 +16,7 @@
 
 namespace seppia::tier {
 
-cuda::PinnedHost pin_host(std::size_t budget_bytes);
-std::unique_ptr<Store> open_host(cuda::PinnedHost pinned, std::unique_ptr<Store> spill_tier);
+std::unique_ptr<Store> open_host(std::size_t budget_bytes, std::unique_ptr<Store> spill_tier);
 
 template <class SpanT>
 std::size_t validate_spans(std::span<const SpanT> spans, const char* owner, const char* op) {
@@ -70,6 +69,62 @@ inline void copy_spans_h2d(const std::byte* src, std::span<const DeviceSpan> dst
                                          s.row_bytes, s.rows, cudaMemcpyDefault, stream));
         }
         src += packed;
+    }
+}
+
+inline void copy_spans_d2h_slice(std::byte* dst, std::size_t offset_bytes,
+                                 std::size_t chunk_bytes, std::span<const ConstDeviceSpan> src,
+                                 Stream stream) {
+    if (chunk_bytes == 0) return;
+    const std::size_t chunk_end = offset_bytes + chunk_bytes;
+    std::size_t span_start = 0;
+    for (const ConstDeviceSpan& s : src) {
+        const std::size_t packed = s.packed_bytes();
+        if (packed == 0) continue;
+        const std::size_t span_end = span_start + packed;
+        if (span_end <= offset_bytes) {
+            span_start = span_end;
+            continue;
+        }
+        if (span_start >= chunk_end) break;
+
+        const std::size_t lo = std::max(span_start, offset_bytes);
+        const std::size_t hi = std::min(span_end, chunk_end);
+        const std::size_t local_off = lo - span_start;
+        const std::size_t copy_bytes = hi - lo;
+        std::byte* dst_ptr = dst + (lo - offset_bytes);
+        const auto* src_base = static_cast<const std::byte*>(s.ptr);
+        const std::size_t stride = s.effective_stride_bytes();
+
+        if (s.rows == 1 || stride == s.row_bytes) {
+            CUDA_CHECK(cudaMemcpyAsync(dst_ptr, src_base + local_off, copy_bytes,
+                                       cudaMemcpyDefault, stream));
+        } else {
+            std::size_t rem = copy_bytes;
+            std::size_t cur_off = local_off;
+            while (rem > 0) {
+                const std::size_t row = cur_off / s.row_bytes;
+                const std::size_t col = cur_off % s.row_bytes;
+                if (col == 0 && rem >= s.row_bytes) {
+                    const std::size_t full_rows = rem / s.row_bytes;
+                    CUDA_CHECK(cudaMemcpy2DAsync(dst_ptr, s.row_bytes, src_base + row * stride,
+                                                 stride, s.row_bytes, full_rows,
+                                                 cudaMemcpyDefault, stream));
+                    const std::size_t step = full_rows * s.row_bytes;
+                    dst_ptr += step;
+                    cur_off += step;
+                    rem -= step;
+                } else {
+                    const std::size_t take = std::min(rem, s.row_bytes - col);
+                    CUDA_CHECK(cudaMemcpyAsync(dst_ptr, src_base + row * stride + col, take,
+                                               cudaMemcpyDefault, stream));
+                    dst_ptr += take;
+                    cur_off += take;
+                    rem -= take;
+                }
+            }
+        }
+        span_start = span_end;
     }
 }
 

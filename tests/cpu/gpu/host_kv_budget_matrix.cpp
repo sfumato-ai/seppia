@@ -130,15 +130,15 @@ struct MatrixRow {
 
 constexpr std::array<MatrixRow, 10> k_matrix_rows{{
     {"linux_3090_moe_high_pinned_small_ctx", true, false, false, 20, 64, 52, 0, 8192,
-     tier::HostMode::auto_size, true, "", 256 * k_mib},
-    {"linux_3090_moe_high_pinned_large_ctx", true, false, false, 20, 64, 52, 0, 262144,
-     tier::HostMode::auto_size, true, "", 4 * k_gib},
-    {"linux_dense_low_pinned_small_ctx", false, false, false, 24, 64, 56, 0, 8192,
      tier::HostMode::auto_size, true, "", 16 * k_gib},
+    {"linux_3090_moe_high_pinned_large_ctx", true, false, false, 20, 64, 52, 0, 262144,
+     tier::HostMode::auto_size, true, "", 16 * k_gib},
+    {"linux_dense_low_pinned_small_ctx", false, false, false, 24, 64, 56, 0, 8192,
+     tier::HostMode::auto_size, true, "", 32 * k_gib},
     {"windows_moe_high_pinned_small_ctx", true, true, false, 20, 64, 54, 0, 8192,
-     tier::HostMode::auto_size, true, "", 256 * k_mib},
+     tier::HostMode::auto_size, true, "", 16 * k_gib},
     {"windows_dense_moderate_ram_small_ctx", false, true, false, 24, 32, 24, 0, 8192,
-     tier::HostMode::auto_size, true, "", 8 * k_gib},
+     tier::HostMode::auto_size, true, "", 16 * k_gib},
     {"unified_memory_dense_auto_disabled", false, false, true, 24, 32, 28, 0, 8192,
      tier::HostMode::auto_size, false, "unified_memory", 0},
     {"linux_user_disabled", false, false, false, 24, 64, 56, 0, 8192,
@@ -222,36 +222,22 @@ void verify_matrix_pass(const gpu::ModelFootprint& moe_fp, const gpu::ModelFootp
                 });
             SEPPIA_TEST_EQ(stage2_handoff, plan.host_kv_budget_bytes);
 
-            std::size_t chosen_bytes = 0;
-            std::string last_err;
-            int attempts = 0;
-            const std::size_t fail_above =
-                std::max(full_snapshot, (stage2_handoff * 3u) / 4u);
-            auto ok_step = tier::detail::retry_auto_host(
-                stage2_handoff, full_snapshot, host.page_bytes,
-                [&](std::size_t b) -> std::optional<std::size_t> {
-                    ++attempts;
-                    if (b > fail_above) {
-                        throw std::runtime_error("simulated pin_host ceiling");
-                    }
-                    return b;
-                },
-                &chosen_bytes, &last_err);
-            SEPPIA_TEST_CHECK(ok_step.has_value());
-            SEPPIA_TEST_CHECK(chosen_bytes > 0 && chosen_bytes <= fail_above);
-            SEPPIA_TEST_CHECK(attempts >= 1);
-
-            std::size_t failed_chosen = 999;
-            std::string failed_err;
-            auto hard_fail = tier::detail::retry_auto_host(
-                stage2_handoff, full_snapshot, host.page_bytes,
-                [](std::size_t) -> std::optional<std::size_t> {
-                    throw std::runtime_error("simulated cudaHostRegister failure");
-                },
-                &failed_chosen, &failed_err);
-            SEPPIA_TEST_CHECK(!hard_fail.has_value());
-            SEPPIA_TEST_EQ(failed_chosen, std::size_t{0});
-            SEPPIA_TEST_CHECK(failed_err.find("cudaHostRegister") != std::string::npos);
+            std::size_t prepare_pin_bytes = 0;
+            for (const auto& cost : plan.selected.prepare) {
+                if (cost.phase == gpu::Phase::prepare &&
+                    cost.resource.kind == gpu::ResourceKind::pin) {
+                    prepare_pin_bytes += cost.acquire_bytes;
+                }
+            }
+            SEPPIA_TEST_EQ(prepare_pin_bytes, std::size_t{0});
+            std::size_t grow_pin_bytes = 0;
+            for (const auto& cost : plan.selected.protected_path) {
+                if (cost.phase == gpu::Phase::grow &&
+                    cost.resource.kind == gpu::ResourceKind::pin) {
+                    grow_pin_bytes += cost.acquire_bytes;
+                }
+            }
+            SEPPIA_TEST_EQ(grow_pin_bytes, plan.host_kv_budget_bytes);
         } else {
             SEPPIA_TEST_EQ(plan.host_kv_budget_bytes, std::size_t{0});
             SEPPIA_TEST_EQ(plan.host_kv_disable_reason, std::string(row.expect_disable_reason));
@@ -281,12 +267,16 @@ void test_host_kv_budget_matrix() {
 
     {
         constexpr std::size_t k_total_ram = 64 * k_gib;
-        constexpr std::size_t k_pinned = 17 * k_gib;
-        constexpr std::size_t k_avail_pin = 16 * k_gib;
-        constexpr std::size_t k_snap = 50 * k_mib;
+        constexpr std::size_t k_pinned = 36 * k_gib;
+        constexpr std::size_t k_avail_pin = 10 * k_gib;
+        constexpr std::size_t k_snap = 3 * k_gib;
         const std::size_t budget = vram::auto_host_kv_budget_bytes(
             k_total_ram, k_pinned, k_avail_pin, k_snap, k_page_bytes);
         SEPPIA_TEST_EQ(budget, 2 * k_snap);
+
+        SEPPIA_TEST_EQ(vram::auto_host_kv_budget_bytes(128 * k_gib, 0, 100 * k_gib, 1 * k_gib,
+                                                       k_page_bytes),
+                       64 * k_gib);
 
         const std::size_t tight_avail = 64 * k_mib;
         const std::size_t tight_budget = vram::auto_host_kv_budget_bytes(

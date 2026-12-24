@@ -176,6 +176,12 @@ class CudaDisk final : public Store {
         return inner_->park_bytes(std::move(entry), blob, protected_id);
     }
 
+    std::optional<uint64_t> park_chunks(Entry entry,
+                                        std::span<const std::span<const std::byte>> chunks,
+                                        uint64_t protected_id = 0) override {
+        return inner_->park_chunks(std::move(entry), chunks, protected_id);
+    }
+
     bool restore_bytes(uint64_t id, std::span<std::byte> out_blob) override {
         return inner_->restore_bytes(id, out_blob);
     }
@@ -214,13 +220,6 @@ std::unique_ptr<Store> make(const Settings& settings, const Fingerprint& fingerp
     if (settings.host_mode == HostMode::fixed_bytes) {
         if (settings.host_budget_bytes == 0) return make_disk_tier();
         const std::size_t page_bytes = os::page_size_bytes();
-        std::string first_error;
-        try {
-            auto pinned = pin_host(settings.host_budget_bytes);
-            return open_host(std::move(pinned), make_disk_tier());
-        } catch (const std::exception& e) {
-            first_error = e.what();
-        }
         const std::size_t safe_cap = detail::resolve_auto_host_budget(detail::AutoHostBudgetInput{
             .mem = os::host_mem_info(),
             .currently_pinned_bytes = cuda::PinnedHost::total_pinned_bytes(),
@@ -232,28 +231,22 @@ std::unique_ptr<Store> make(const Settings& settings, const Fingerprint& fingerp
             .has_pin_limit_override = os::has_host_pin_limit_override(),
             .is_windows = os::k_is_windows,
         });
-        if (safe_cap > 0 && safe_cap < settings.host_budget_bytes) {
-            std::size_t chosen_budget_bytes = 0;
-            std::string retry_error;
-            auto pinned = detail::retry_auto_host(
-                safe_cap, full_snapshot_bytes, page_bytes,
-                [&](std::size_t budget_bytes) { return pin_host(budget_bytes); },
-                &chosen_budget_bytes, &retry_error);
-            if (pinned) {
-                const std::string msg =
-                    "fixed --kv-host-budget stepped down from " +
-                    cuda::detail::format_mib(settings.host_budget_bytes) + " MiB to " +
-                    cuda::detail::format_mib(chosen_budget_bytes) + " MiB (" + first_error + ")";
-                log::warn(msg);
-                perf::state().note_engine("tier_host_budget_clamped", msg.c_str());
-                return open_host(std::move(pinned), make_disk_tier());
-            }
-            if (!retry_error.empty()) first_error = retry_error;
+        if (safe_cap == 0) {
+            throw std::runtime_error(
+                "tier::make: --kv-host-budget " +
+                cuda::detail::format_mib(settings.host_budget_bytes) +
+                " MiB exceeds live host pin budget (lower --kv-host-budget, raise "
+                "SEPPIA_HOST_PIN_LIMIT_MB, or pass --kv-host-budget off)");
         }
-        throw std::runtime_error(
-            "tier::make: --kv-host-budget " + cuda::detail::format_mib(settings.host_budget_bytes) +
-            " MiB could not be pinned (" + first_error +
-            "; lower --kv-host-budget, raise SEPPIA_HOST_PIN_LIMIT_MB, or pass --kv-host-budget off)");
+        if (safe_cap < settings.host_budget_bytes) {
+            const std::string msg =
+                "fixed --kv-host-budget clamped from " +
+                cuda::detail::format_mib(settings.host_budget_bytes) + " MiB to " +
+                cuda::detail::format_mib(safe_cap) + " MiB (live host pin budget)";
+            log::warn(msg);
+            perf::state().note_engine("tier_host_budget_clamped", msg.c_str());
+        }
+        return open_host(safe_cap, make_disk_tier());
     }
     if (settings.host_mode != HostMode::auto_size) return make_disk_tier();
 
@@ -279,30 +272,7 @@ std::unique_ptr<Store> make(const Settings& settings, const Fingerprint& fingerp
         perf::state().note_engine("tier_host_disabled", msg);
         return make_disk_tier();
     }
-
-    std::size_t chosen_budget_bytes = 0;
-    std::string last_error;
-    auto pinned = detail::retry_auto_host(
-        initial_budget_bytes, full_snapshot_bytes, page_bytes,
-        [&](std::size_t budget_bytes) { return pin_host(budget_bytes); }, &chosen_budget_bytes,
-        &last_error);
-    if (pinned) {
-        if (chosen_budget_bytes < initial_budget_bytes) {
-            std::string msg = "auto host KV parking reduced from " +
-                              cuda::detail::format_mib(initial_budget_bytes) + " MiB to " +
-                              cuda::detail::format_mib(chosen_budget_bytes) + " MiB";
-            if (!last_error.empty()) msg += " (" + last_error + ")";
-            log::warn(msg);
-        }
-        return open_host(std::move(pinned), make_disk_tier());
-    }
-
-    const std::string reason =
-        "auto host KV parking disabled (" +
-        (last_error.empty() ? std::string("unable to allocate RAM") : last_error) + ")";
-    log::warn(reason);
-    perf::state().note_engine("tier_host_disabled", reason.c_str());
-    return make_disk_tier();
+    return open_host(initial_budget_bytes, make_disk_tier());
 }
 
 }

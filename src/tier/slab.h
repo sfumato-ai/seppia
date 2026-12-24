@@ -59,6 +59,11 @@ class Slab {
     void touch(uint64_t id);
 
     Usage usage() const noexcept;
+    std::size_t highest_live_end_bytes() const noexcept;
+    bool shrink_budget(std::size_t new_budget_bytes) noexcept;
+    std::optional<std::size_t> plan_alloc_end_bytes(const Entry& entry, std::size_t payload_bytes,
+                                                    uint64_t protected_id = 0,
+                                                    bool restorable = true) const;
     std::size_t budget_bytes() const noexcept { return budget_bytes_; }
     std::size_t align_bytes() const noexcept { return align_bytes_; }
 

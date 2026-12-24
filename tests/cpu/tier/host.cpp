@@ -1,15 +1,19 @@
 #include "core/memory.h"
+#include "core/perf.h"
 #include "seppia/vram.h"
 #include "tier/budget.h"
+#include "tier/chunked_slab.h"
 #include "tier/disk.h"
 #include "tier/slab.h"
 #include "test_support.h"
 
 #include <algorithm>
 #include <atomic>
+#include <barrier>
 #include <cstddef>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <limits>
 #include <mutex>
@@ -24,181 +28,379 @@ seppia::tier::Entry make_entry(std::initializer_list<int32_t> toks) {
     return seppia::tier::Entry{std::vector<int32_t>(toks), {}};
 }
 
-void test_auto_host_budget_and_retry() {
+void test_auto_host_budget_resolution() {
     using namespace seppia::tier::detail;
 
     constexpr std::size_t k_page_bytes = 4096;
-    constexpr std::size_t k_win_total_bytes = std::size_t{8340749} * k_page_bytes;
-    constexpr std::size_t k_win_half_bytes = k_win_total_bytes / 2;
-    constexpr std::size_t k_pinned_bytes = std::size_t{2898176} * k_page_bytes;
-    constexpr std::size_t k_one_full_bytes = std::size_t{2850} << 20;
-
-    const seppia::HostMemInfo win_mem{
-        k_win_total_bytes,
-        std::size_t{20} << 30,
-        std::size_t{20} << 30,
-        0,
+    constexpr std::size_t k_gib = std::size_t{1} << 30;
+    const seppia::HostMemInfo linux_mem{
+        .total_bytes = 64 * k_gib,
+        .available_bytes = 40 * k_gib,
+        .commit_available_bytes = 40 * k_gib,
+        .reclaimable_ws_bytes = 0,
     };
-    const std::size_t pin_cap_bytes = seppia::vram::probe_host_budget(
-        win_mem, k_pinned_bytes, k_win_half_bytes, std::size_t{2} << 30, false, true, false);
-    const std::size_t auto_budget_bytes =
-        align_down_pages(std::min(pin_cap_bytes, std::max(k_one_full_bytes * 2,
-                                                          std::min(k_win_total_bytes / 4,
-                                                                   std::size_t{32} << 30))),
-                         k_page_bytes);
-    SEPPIA_TEST_EQ(auto_budget_bytes % k_page_bytes, std::size_t{0});
-    SEPPIA_TEST_CHECK(auto_budget_bytes < k_win_half_bytes - k_pinned_bytes);
-    SEPPIA_TEST_CHECK(seppia::cuda::detail::fits_pin_quota(auto_budget_bytes, k_pinned_bytes,
-                                                           k_win_half_bytes, k_page_bytes));
+    constexpr std::size_t k_pin_limit = 32 * k_gib;
+    constexpr std::size_t k_embed_pinned = 4 * k_gib;
+    constexpr std::size_t k_stale_planned = 30 * k_gib;
+
+    const std::size_t resolved = resolve_auto_host_budget(AutoHostBudgetInput{
+        .mem = linux_mem,
+        .currently_pinned_bytes = k_embed_pinned,
+        .pin_limit_bytes = k_pin_limit,
+        .pin_headroom_bytes = std::size_t{512} << 20,
+        .page_bytes = k_page_bytes,
+        .full_snapshot_bytes = 2 * k_gib,
+        .planned_budget_bytes = k_stale_planned,
+        .has_pin_limit_override = false,
+        .is_windows = false,
+    });
+    SEPPIA_TEST_EQ(resolved, k_pin_limit - k_embed_pinned);
+    SEPPIA_TEST_CHECK(seppia::cuda::detail::fits_pin_quota(resolved, k_embed_pinned, k_pin_limit,
+                                                           k_page_bytes));
+
+    const std::size_t zero_planned = resolve_auto_host_budget(AutoHostBudgetInput{
+        .mem = linux_mem,
+        .currently_pinned_bytes = k_embed_pinned,
+        .pin_limit_bytes = k_pin_limit,
+        .pin_headroom_bytes = std::size_t{512} << 20,
+        .page_bytes = k_page_bytes,
+        .full_snapshot_bytes = 2 * k_gib,
+        .planned_budget_bytes = std::size_t{0},
+        .has_pin_limit_override = false,
+        .is_windows = false,
+    });
+    SEPPIA_TEST_EQ(zero_planned, std::size_t{0});
+
+    const std::size_t exhausted = resolve_auto_host_budget(AutoHostBudgetInput{
+        .mem = linux_mem,
+        .currently_pinned_bytes = k_pin_limit,
+        .pin_limit_bytes = k_pin_limit,
+        .pin_headroom_bytes = std::size_t{512} << 20,
+        .page_bytes = k_page_bytes,
+        .full_snapshot_bytes = 2 * k_gib,
+        .planned_budget_bytes = k_stale_planned,
+        .has_pin_limit_override = false,
+        .is_windows = false,
+    });
+    SEPPIA_TEST_EQ(exhausted, std::size_t{0});
+}
+
+std::vector<std::byte> make_pattern(std::size_t len, uint8_t seed) {
+    std::vector<std::byte> buf(len);
+    for (std::size_t i = 0; i < len; ++i) {
+        buf[i] = static_cast<std::byte>((seed + i * 31u + (i >> 8)) & 0xFFu);
+    }
+    return buf;
+}
+
+seppia::tier::AllocChunkFn make_cpu_chunk_allocator(std::atomic<int>* calls_out = nullptr,
+                                                    int fail_at_call = -1) {
+    return [calls_out, fail_at_call](std::size_t bytes,
+                                     std::string* err_out) -> std::optional<seppia::tier::ChunkBuffer> {
+        const int call_idx =
+            calls_out ? calls_out->fetch_add(1, std::memory_order_acq_rel) : 0;
+        if (fail_at_call >= 0 && call_idx >= fail_at_call) {
+            if (err_out) *err_out = "injected chunk allocation failure";
+            return std::nullopt;
+        }
+        auto vec = std::make_shared<std::vector<std::byte>>(bytes);
+        return seppia::tier::ChunkBuffer{vec->data(), vec->size(), std::move(vec)};
+    };
+}
+
+void test_chunked_slab_lazy_alloc_and_3chunk_rw() {
+    using namespace seppia::tier;
+    constexpr std::size_t k_kib = std::size_t{1} << 10;
+    constexpr std::size_t k_chunk = 64 * k_kib;
+    constexpr std::size_t k_budget = 256 * k_kib;
+
+    SEPPIA_TEST_EQ(choose_host_chunk_bytes(0, 4096), std::size_t{0});
+    SEPPIA_TEST_EQ(choose_host_chunk_bytes(std::size_t{32} << 20, 4096), std::size_t{32} << 20);
+    SEPPIA_TEST_EQ(choose_host_chunk_bytes(std::size_t{128} << 20, 4096), std::size_t{128} << 20);
+    SEPPIA_TEST_EQ(choose_host_chunk_bytes(std::size_t{64} << 30, 4096), std::size_t{256} << 20);
+
+    std::atomic<int> alloc_calls{0};
+    ChunkedHostStore store(k_budget, k_chunk, make_cpu_chunk_allocator(&alloc_calls));
+    SEPPIA_TEST_EQ(store.allocated_bytes(), std::size_t{0});
+    SEPPIA_TEST_EQ(alloc_calls.load(std::memory_order_acquire), 0);
+
+    const auto p1 = make_pattern(10 * k_kib, 0x11);
+    const auto id1 = store.park_bytes(make_entry({1, 2, 3}), p1);
+    SEPPIA_TEST_CHECK(id1.has_value());
+    SEPPIA_TEST_EQ(store.allocated_bytes(), 1 * k_chunk);
+    SEPPIA_TEST_EQ(alloc_calls.load(std::memory_order_acquire), 1);
+
+    const auto p2 = make_pattern(90 * k_kib, 0x22);
+    const auto id2 = store.park_bytes(make_entry({4, 5, 6}), p2);
+    SEPPIA_TEST_CHECK(id2.has_value());
+    SEPPIA_TEST_EQ(store.allocated_bytes(), 2 * k_chunk);
+
+    const auto p3 = make_pattern(150 * k_kib, 0x33);
+    int write_slices = 0;
+    const auto id3 = store.park_chunked(
+        make_entry({7, 8, 9}), p3.size(),
+        [&](std::size_t off, std::size_t len, std::byte* dst, bool pinned, seppia::Stream) {
+            SEPPIA_TEST_CHECK(pinned);
+            ++write_slices;
+            std::memcpy(dst, p3.data() + off, len);
+            return true;
+        },
+        nullptr);
+    SEPPIA_TEST_CHECK(id3.has_value());
+    SEPPIA_TEST_CHECK(write_slices >= 3);
+    SEPPIA_TEST_EQ(store.allocated_bytes(), 4 * k_chunk);
+
+    std::vector<std::byte> out1(p1.size());
+    std::vector<std::byte> out2(p2.size());
+    std::vector<std::byte> out3(p3.size());
+    SEPPIA_TEST_CHECK(store.restore_bytes(*id1, out1));
+    SEPPIA_TEST_CHECK(store.restore_bytes(*id2, out2));
+    SEPPIA_TEST_EQ(out1, p1);
+    SEPPIA_TEST_EQ(out2, p2);
+
+    int read_slices = 0;
+    SEPPIA_TEST_CHECK(store.restore_chunked(
+        *id3, p3.size(),
+        [&](std::size_t off, std::size_t len, const std::byte* src, bool pinned, seppia::Stream) {
+            SEPPIA_TEST_CHECK(pinned);
+            ++read_slices;
+            std::memcpy(out3.data() + off, src, len);
+            return true;
+        },
+        nullptr));
+    SEPPIA_TEST_CHECK(read_slices >= 3);
+    SEPPIA_TEST_EQ(out3, p3);
+}
+
+void test_chunked_slab_mid_chunk_oom_pinned_shrink_and_disk_spill() {
+    using namespace seppia::tier;
+    constexpr std::size_t k_kib = std::size_t{1} << 10;
 
     {
-        constexpr std::size_t k_wddm_cap_bytes = std::size_t{4456} << 20;
-        std::vector<std::size_t> tried_bytes;
-        std::size_t chosen_bytes = 0;
-        std::string last_err;
-        auto chosen = retry_auto_host(
-            auto_budget_bytes, k_one_full_bytes, k_page_bytes,
-            [&](std::size_t budget_bytes) -> std::optional<std::size_t> {
-                tried_bytes.push_back(budget_bytes);
-                if (budget_bytes > k_wddm_cap_bytes) {
-                    throw std::runtime_error("cudaHostRegister failed: cudaErrorMemoryAllocation");
+        std::atomic<int> calls{0};
+        seppia::perf::state().reset();
+        ChunkedHostStore store(1024 * k_kib, 256 * k_kib, make_cpu_chunk_allocator(&calls, 2));
+        const auto a = make_pattern(100 * k_kib, 0xA1);
+        const auto hole = make_pattern(100 * k_kib, 0xA2);
+        const auto b = make_pattern(200 * k_kib, 0xA3);
+        const auto id_a = store.park_bytes(make_entry({10, 11}), a);
+        const auto id_hole = store.park_bytes(make_entry({12, 13}), hole);
+        const auto id_b = store.park_bytes(make_entry({14, 15}), b);
+        SEPPIA_TEST_CHECK(id_a && id_hole && id_b);
+        store.remove(*id_hole);
+        SEPPIA_TEST_EQ(store.allocated_bytes(), 512 * k_kib);
+
+        const auto c = make_pattern(150 * k_kib, 0xA4);
+        const auto id_c = store.park_bytes(make_entry({16, 17}), c);
+        SEPPIA_TEST_CHECK(id_c.has_value());
+        SEPPIA_TEST_CHECK(store.is_pin_clamped());
+        SEPPIA_TEST_EQ(store.allocated_bytes(), 512 * k_kib);
+        SEPPIA_TEST_EQ(seppia::test::perf_engine_note_count("tier_host_pin_clamped"), std::size_t{1});
+
+        std::vector<std::byte> out_c(c.size());
+        SEPPIA_TEST_CHECK(store.restore_bytes(*id_c, out_c));
+        SEPPIA_TEST_EQ(out_c, c);
+
+        const auto d = make_pattern(600 * k_kib, 0xA5);
+        SEPPIA_TEST_CHECK(!store.park_bytes(make_entry({18, 19}), d).has_value());
+        SEPPIA_TEST_EQ(seppia::test::perf_engine_note_count("tier_host_pin_clamped"), std::size_t{1});
+    }
+
+    {
+        std::atomic<int> calls{0};
+        ChunkedHostStore store(1024 * k_kib, 256 * k_kib, make_cpu_chunk_allocator(&calls));
+        const auto slot_a = make_pattern(300 * k_kib, 0xB1);
+        const auto slot_b = make_pattern(200 * k_kib, 0xB2);
+        const auto id_a = store.park_bytes(make_entry({1, 2}), slot_a);
+        const auto id_b = store.park_bytes(make_entry({5, 6}), slot_b);
+        SEPPIA_TEST_CHECK(id_a && id_b);
+        SEPPIA_TEST_EQ(store.allocated_bytes(), 512 * k_kib);
+
+        const auto superseding = make_pattern(600 * k_kib, 0xB3);
+        const auto id_sup = store.park_bytes(make_entry({5, 6}), superseding);
+        SEPPIA_TEST_CHECK(id_sup.has_value());
+        SEPPIA_TEST_CHECK(store.meta(*id_a) != nullptr);
+        SEPPIA_TEST_CHECK(store.allocated_bytes() >= 900 * k_kib);
+        std::vector<std::byte> out_sup(superseding.size());
+        SEPPIA_TEST_CHECK(store.restore_bytes(*id_sup, out_sup));
+        SEPPIA_TEST_EQ(out_sup, superseding);
+    }
+
+    {
+        seppia::test::TempDir tmp("seppia_chunked_slab_spill");
+        auto disk = disk::open(tmp.path(), 4 * 1024 * k_kib, Fingerprint{});
+        std::atomic<int> calls{0};
+        seppia::perf::state().reset();
+        ChunkedHostStore store(512 * k_kib, 64 * k_kib, make_cpu_chunk_allocator(&calls, 2),
+                               std::move(disk));
+        const auto live = make_pattern(100 * k_kib, 0xC1);
+        const auto id_live = store.park_bytes(make_entry({21, 22, 23}), live);
+        SEPPIA_TEST_CHECK(id_live.has_value());
+        SEPPIA_TEST_EQ(store.allocated_bytes(), 128 * k_kib);
+
+        const auto big = make_pattern(180 * k_kib, 0xC2);
+        const auto id_big = store.park_bytes(make_entry({31, 32, 33}), big);
+        SEPPIA_TEST_CHECK(id_big.has_value());
+        SEPPIA_TEST_CHECK(store.is_pin_clamped());
+        SEPPIA_TEST_EQ(store.meta(*id_big)->resident, Location::disk);
+        SEPPIA_TEST_CHECK(store.meta(*id_live) != nullptr);
+
+        std::vector<std::byte> out_live(live.size());
+        std::vector<std::byte> out_big(big.size());
+        SEPPIA_TEST_CHECK(store.restore_bytes(*id_live, out_live));
+        SEPPIA_TEST_CHECK(store.restore_bytes(*id_big, out_big));
+        SEPPIA_TEST_EQ(out_live, live);
+        SEPPIA_TEST_EQ(out_big, big);
+
+        SEPPIA_TEST_EQ(store.flush_to_disk(), std::size_t{1});
+        auto hit = store.find_prefix(std::vector<int32_t>{21, 22, 23, 24}, 2);
+        SEPPIA_TEST_CHECK(hit.has_value());
+    }
+
+    {
+        seppia::test::TempDir tmp("seppia_chunked_zero_chunk");
+        auto disk = disk::open(tmp.path(), 1024 * k_kib, Fingerprint{});
+        std::atomic<int> calls{0};
+        ChunkedHostStore no_spill(256 * k_kib, 64 * k_kib, make_cpu_chunk_allocator(&calls, 0));
+        const auto p = make_pattern(32 * k_kib, 0xD1);
+        SEPPIA_TEST_CHECK(!no_spill.park_bytes(make_entry({1, 2}), p).has_value());
+
+        std::atomic<int> calls2{0};
+        ChunkedHostStore with_spill(256 * k_kib, 64 * k_kib, make_cpu_chunk_allocator(&calls2, 0),
+                                    std::move(disk));
+        const auto spilled_id = with_spill.park_bytes(make_entry({1, 2}), p);
+        SEPPIA_TEST_CHECK(spilled_id.has_value());
+        SEPPIA_TEST_EQ(with_spill.meta(*spilled_id)->resident, Location::disk);
+        std::vector<std::byte> out_p(p.size());
+        SEPPIA_TEST_CHECK(with_spill.restore_bytes(*spilled_id, out_p));
+        SEPPIA_TEST_EQ(out_p, p);
+    }
+
+    {
+        Slab s(512 * k_kib, 256);
+        const auto a = s.alloc(make_entry({1, 2}), 200 * k_kib);
+        SEPPIA_TEST_CHECK(a.has_value());
+        SEPPIA_TEST_CHECK(!s.shrink_budget(100 * k_kib));
+        SEPPIA_TEST_EQ(s.budget_bytes(), 512 * k_kib);
+        SEPPIA_TEST_CHECK(s.shrink_budget(256 * k_kib));
+        SEPPIA_TEST_EQ(s.budget_bytes(), 256 * k_kib);
+
+        std::atomic<int> calls{0};
+        ChunkedSlab cs(256 * k_kib, 64 * k_kib, make_cpu_chunk_allocator(&calls, 2), 256);
+        std::unique_lock lk(cs.mutex());
+        Entry e1 = make_entry({1, 2});
+        const auto a1 = cs.ensure_backing_and_alloc_locked(lk, e1, 90 * k_kib);
+        SEPPIA_TEST_CHECK(a1.has_value());
+        SlabPinGuard pin(cs.slab(), a1->id);
+        SEPPIA_TEST_CHECK(static_cast<bool>(pin));
+        Entry e2 = make_entry({3, 4});
+        const auto a2 = cs.ensure_backing_and_alloc_locked(lk, e2, 100 * k_kib);
+        SEPPIA_TEST_CHECK(!a2.has_value());
+        SEPPIA_TEST_EQ(cs.slab().budget_bytes(), 128 * k_kib);
+        SEPPIA_TEST_CHECK(cs.slab().meta(a1->id) != nullptr);
+    }
+
+    {
+        std::atomic<int> calls{0};
+        ChunkedHostStore store(256 * k_kib, 64 * k_kib, make_cpu_chunk_allocator(&calls));
+        int chunk_n = 0;
+        const auto cancelled = store.park_chunked(
+            make_entry({41, 42}), 150 * k_kib,
+            [&](std::size_t, std::size_t, std::byte*, bool, seppia::Stream) {
+                return (++chunk_n) < 2;
+            },
+            nullptr);
+        SEPPIA_TEST_CHECK(!cancelled.has_value());
+        SEPPIA_TEST_EQ(store.stats().host->slots_used, 0);
+
+        int throw_n = 0;
+        SEPPIA_TEST_THROWS(
+            (void)store.park_chunked(
+                make_entry({43, 44}), 150 * k_kib,
+                [&](std::size_t, std::size_t, std::byte*, bool, seppia::Stream) -> bool {
+                    if (++throw_n == 2) throw std::runtime_error("mid-chunk throw");
+                    return true;
+                },
+                nullptr),
+            std::runtime_error);
+        SEPPIA_TEST_EQ(store.stats().host->slots_used, 0);
+    }
+
+    {
+        seppia::test::TempDir tmp("seppia_chunked_3chunk_flush");
+        auto disk = disk::open(tmp.path(), 4 * 1024 * k_kib, Fingerprint{});
+        std::atomic<int> calls{0};
+        ChunkedHostStore store(256 * k_kib, 64 * k_kib, make_cpu_chunk_allocator(&calls),
+                               std::move(disk));
+        const auto payload = make_pattern(160 * k_kib, 0xE7);
+        const auto id1 = store.park_bytes(make_entry({71, 72, 73}), payload);
+        SEPPIA_TEST_CHECK(id1.has_value());
+        SEPPIA_TEST_EQ(store.flush_to_disk(), std::size_t{1});
+
+        const auto payload2 = make_pattern(160 * k_kib, 0xE8);
+        const auto id2 = store.park_bytes(make_entry({81, 82, 83}), payload2);
+        SEPPIA_TEST_CHECK(id2.has_value());
+
+        const auto disk_hit = store.find_prefix(std::vector<int32_t>{71, 72, 73, 74}, 2);
+        SEPPIA_TEST_CHECK(disk_hit.has_value());
+        SEPPIA_TEST_EQ(disk_hit->resident, Location::disk);
+        std::vector<std::byte> out(payload.size());
+        SEPPIA_TEST_CHECK(store.restore_bytes(disk_hit->id, out));
+        SEPPIA_TEST_EQ(out, payload);
+
+        std::vector<std::byte> out_promo(payload.size());
+        SEPPIA_TEST_CHECK(store.restore_chunked(
+            disk_hit->id, payload.size(),
+            [&](std::size_t off, std::size_t len, const std::byte* src, bool, seppia::Stream) {
+                std::memcpy(out_promo.data() + off, src, len);
+                return true;
+            },
+            nullptr));
+        SEPPIA_TEST_EQ(out_promo, payload);
+    }
+}
+
+void test_chunked_slab_8thread_tsan() {
+    using namespace seppia::tier;
+    constexpr std::size_t k_kib = std::size_t{1} << 10;
+    constexpr int k_threads = 8;
+
+    std::atomic<int> calls{0};
+    ChunkedHostStore store(512 * k_kib, 64 * k_kib, make_cpu_chunk_allocator(&calls, 5));
+    std::barrier gate(k_threads);
+    std::atomic<int> mismatches{0};
+    std::vector<std::thread> workers;
+    workers.reserve(k_threads);
+
+    for (int t = 0; t < k_threads; ++t) {
+        workers.emplace_back([&, t] {
+            gate.arrive_and_wait();
+            for (int iter = 0; iter < 40; ++iter) {
+                const int32_t key = t * 100 + (iter % 4);
+                const std::size_t len = (24 + ((t + iter) % 5) * 20) * k_kib;
+                const auto blob = make_pattern(len, static_cast<uint8_t>((t * 17 + iter) & 0xFF));
+                const auto id = store.park_bytes(make_entry({key, key + 1, key + 2}), blob);
+                if (id.has_value()) {
+                    std::vector<std::byte> restored(len);
+                    if (store.restore_chunked(
+                            *id, len,
+                            [&](std::size_t off, std::size_t n, const std::byte* src, bool,
+                                seppia::Stream) {
+                                std::memcpy(restored.data() + off, src, n);
+                                return true;
+                            },
+                            nullptr)) {
+                        if (restored != blob) mismatches.fetch_add(1, std::memory_order_relaxed);
+                    }
+                    if ((iter % 7) == 0) store.remove(*id);
                 }
-                return budget_bytes;
-            },
-            &chosen_bytes, &last_err);
-        SEPPIA_TEST_CHECK(chosen.has_value());
-        SEPPIA_TEST_EQ(tried_bytes.size(), std::size_t{2});
-        SEPPIA_TEST_EQ(tried_bytes[0], auto_budget_bytes);
-        SEPPIA_TEST_EQ(chosen_bytes, *chosen);
-        SEPPIA_TEST_CHECK(chosen_bytes >= k_one_full_bytes);
-        SEPPIA_TEST_CHECK(chosen_bytes <= k_wddm_cap_bytes);
-        SEPPIA_TEST_EQ(chosen_bytes % k_page_bytes, std::size_t{0});
-        SEPPIA_TEST_CHECK(last_err.find("cudaErrorMemoryAllocation") != std::string::npos);
-    }
-
-    {
-        constexpr std::size_t k_initial_bytes = std::size_t{4000} << 20;
-        constexpr std::size_t k_tight_cap_bytes = k_one_full_bytes + k_page_bytes;
-        std::vector<std::size_t> tried_bytes;
-        std::size_t chosen_bytes = 0;
-        auto chosen = retry_auto_host(
-            k_initial_bytes, k_one_full_bytes, k_page_bytes,
-            [&](std::size_t budget_bytes) -> std::optional<std::size_t> {
-                tried_bytes.push_back(budget_bytes);
-                if (budget_bytes > k_tight_cap_bytes) {
-                    throw std::runtime_error("cap exceeded");
-                }
-                return budget_bytes;
-            },
-            &chosen_bytes);
-        SEPPIA_TEST_CHECK(chosen.has_value());
-        SEPPIA_TEST_EQ(chosen_bytes, k_one_full_bytes);
-        SEPPIA_TEST_CHECK(tried_bytes.size() >= std::size_t{2});
-    }
-
-    {
-        std::vector<std::size_t> tried_bytes;
-        std::size_t chosen_bytes = 123;
-        std::string last_err;
-        auto chosen = retry_auto_host(
-            auto_budget_bytes, k_one_full_bytes, k_page_bytes,
-            [&](std::size_t budget_bytes) -> std::optional<std::size_t> {
-                tried_bytes.push_back(budget_bytes);
-                throw std::runtime_error("below one snapshot");
-            },
-            &chosen_bytes, &last_err);
-        SEPPIA_TEST_CHECK(!chosen.has_value());
-        SEPPIA_TEST_EQ(chosen_bytes, std::size_t{0});
-        SEPPIA_TEST_EQ(tried_bytes.back(), k_one_full_bytes);
-        SEPPIA_TEST_EQ(last_err, std::string("below one snapshot"));
-    }
-
-    {
-        constexpr std::size_t k_small_initial_bytes = std::size_t{1024} << 20;
-        std::vector<std::size_t> tried_bytes;
-        auto chosen = retry_auto_host(
-            k_small_initial_bytes, k_one_full_bytes, k_page_bytes,
-            [&](std::size_t budget_bytes) -> std::optional<std::size_t> {
-                tried_bytes.push_back(budget_bytes);
-                throw std::runtime_error("small initial failed");
-            });
-        SEPPIA_TEST_CHECK(!chosen.has_value());
-        SEPPIA_TEST_EQ(tried_bytes.size(), std::size_t{1});
-        SEPPIA_TEST_EQ(tried_bytes[0], k_small_initial_bytes);
-    }
-
-    SEPPIA_TEST_EQ(step_auto_host_bytes(k_page_bytes, 0, k_page_bytes), std::size_t{0});
-
-    {
-        constexpr std::size_t k_gib = std::size_t{1} << 30;
-        const seppia::HostMemInfo linux_mem{
-            .total_bytes = 64 * k_gib,
-            .available_bytes = 40 * k_gib,
-            .commit_available_bytes = 40 * k_gib,
-            .reclaimable_ws_bytes = 0,
-        };
-        constexpr std::size_t k_pin_limit = 32 * k_gib;
-        constexpr std::size_t k_embed_pinned = 4 * k_gib;
-        constexpr std::size_t k_stale_planned = 30 * k_gib;
-
-        const std::size_t resolved = resolve_auto_host_budget(AutoHostBudgetInput{
-            .mem = linux_mem,
-            .currently_pinned_bytes = k_embed_pinned,
-            .pin_limit_bytes = k_pin_limit,
-            .pin_headroom_bytes = std::size_t{512} << 20,
-            .page_bytes = k_page_bytes,
-            .full_snapshot_bytes = 2 * k_gib,
-            .planned_budget_bytes = k_stale_planned,
-            .has_pin_limit_override = false,
-            .is_windows = false,
+                (void)store.find_prefix(std::vector<int32_t>{key, key + 1, key + 2, 999}, 2);
+                if (t == 0 && (iter % 15) == 0) store.clear(TierMask::l2_ram);
+            }
         });
-        SEPPIA_TEST_EQ(resolved, k_pin_limit - k_embed_pinned);
-        SEPPIA_TEST_CHECK(seppia::cuda::detail::fits_pin_quota(resolved, k_embed_pinned,
-                                                               k_pin_limit, k_page_bytes));
-
-        std::vector<std::size_t> attempts;
-        std::size_t chosen_bytes = 0;
-        auto picked = retry_auto_host(
-            resolved, 2 * k_gib, k_page_bytes,
-            [&](std::size_t b) -> std::optional<std::size_t> {
-                attempts.push_back(b);
-                if (!seppia::cuda::detail::fits_pin_quota(b, k_embed_pinned, k_pin_limit,
-                                                          k_page_bytes)) {
-                    throw std::runtime_error("exceeds host pin limit");
-                }
-                return b;
-            },
-            &chosen_bytes);
-        SEPPIA_TEST_CHECK(picked.has_value());
-        SEPPIA_TEST_EQ(attempts.size(), std::size_t{1});
-        SEPPIA_TEST_EQ(chosen_bytes, resolved);
-
-        const std::size_t zero_planned = resolve_auto_host_budget(AutoHostBudgetInput{
-            .mem = linux_mem,
-            .currently_pinned_bytes = k_embed_pinned,
-            .pin_limit_bytes = k_pin_limit,
-            .pin_headroom_bytes = std::size_t{512} << 20,
-            .page_bytes = k_page_bytes,
-            .full_snapshot_bytes = 2 * k_gib,
-            .planned_budget_bytes = std::size_t{0},
-            .has_pin_limit_override = false,
-            .is_windows = false,
-        });
-        SEPPIA_TEST_EQ(zero_planned, std::size_t{0});
-
-        const std::size_t exhausted = resolve_auto_host_budget(AutoHostBudgetInput{
-            .mem = linux_mem,
-            .currently_pinned_bytes = k_pin_limit,
-            .pin_limit_bytes = k_pin_limit,
-            .pin_headroom_bytes = std::size_t{512} << 20,
-            .page_bytes = k_page_bytes,
-            .full_snapshot_bytes = 2 * k_gib,
-            .planned_budget_bytes = k_stale_planned,
-            .has_pin_limit_override = false,
-            .is_windows = false,
-        });
-        SEPPIA_TEST_EQ(exhausted, std::size_t{0});
     }
+    for (auto& w : workers) w.join();
+    SEPPIA_TEST_EQ(mismatches.load(std::memory_order_acquire), 0);
 }
 
 void test_slab_churn_longest_prefix_and_bounds() {
@@ -466,7 +668,10 @@ int main() {
         SEPPIA_TEST_CHECK(!m0.has_value());
     }
 
-    test_auto_host_budget_and_retry();
+    test_auto_host_budget_resolution();
+    test_chunked_slab_lazy_alloc_and_3chunk_rw();
+    test_chunked_slab_mid_chunk_oom_pinned_shrink_and_disk_spill();
+    test_chunked_slab_8thread_tsan();
     test_slab_churn_longest_prefix_and_bounds();
 
     {

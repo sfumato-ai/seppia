@@ -8,6 +8,24 @@
 #include <utility>
 
 namespace seppia::tier {
+namespace {
+
+std::optional<std::size_t> find_gap_in_spans(
+    std::vector<std::pair<std::size_t, std::size_t>>& spans, std::size_t need_bytes,
+    std::size_t budget_bytes) noexcept {
+    if (need_bytes == 0) return std::size_t{0};
+    if (need_bytes > budget_bytes) return std::nullopt;
+    std::sort(spans.begin(), spans.end());
+    std::size_t cursor = 0;
+    for (const auto& [off, len] : spans) {
+        if (off >= cursor && off - cursor >= need_bytes) return cursor;
+        cursor = std::max(cursor, off + len);
+    }
+    if (budget_bytes >= cursor && budget_bytes - cursor >= need_bytes) return cursor;
+    return std::nullopt;
+}
+
+}  // namespace
 
 Slab::Slab(std::size_t budget_bytes, std::size_t align_bytes)
     : budget_bytes_(budget_bytes), align_bytes_(align_bytes) {
@@ -31,15 +49,7 @@ std::optional<std::size_t> Slab::find_gap(std::size_t need_bytes) const {
     for (const Slot& s : slots_) {
         if (s.aligned_bytes > 0) spans.emplace_back(s.offset_bytes, s.aligned_bytes);
     }
-    std::sort(spans.begin(), spans.end());
-
-    std::size_t cursor = 0;
-    for (const auto& [off, len] : spans) {
-        if (off >= cursor && off - cursor >= need_bytes) return cursor;
-        cursor = std::max(cursor, off + len);
-    }
-    if (budget_bytes_ >= cursor && budget_bytes_ - cursor >= need_bytes) return cursor;
-    return std::nullopt;
+    return find_gap_in_spans(spans, need_bytes, budget_bytes_);
 }
 
 bool Slab::can_fit_around_immobile(std::size_t need_bytes, uint64_t protected_id) const {
@@ -269,6 +279,68 @@ void Slab::touch(uint64_t id) {
 
 Usage Slab::usage() const noexcept {
     return Usage{static_cast<int>(slots_.size()), used_bytes_, budget_bytes_};
+}
+
+std::size_t Slab::highest_live_end_bytes() const noexcept {
+    std::size_t end_bytes = 0;
+    for (const Slot& s : slots_) {
+        if (s.aligned_bytes > 0) {
+            end_bytes = std::max(end_bytes, s.offset_bytes + s.aligned_bytes);
+        }
+    }
+    return end_bytes;
+}
+
+bool Slab::shrink_budget(std::size_t new_budget_bytes) noexcept {
+    if (new_budget_bytes < highest_live_end_bytes()) return false;
+    if (new_budget_bytes < budget_bytes_) budget_bytes_ = new_budget_bytes;
+    return true;
+}
+
+std::optional<std::size_t> Slab::plan_alloc_end_bytes(const Entry& entry, std::size_t payload_bytes,
+                                                      uint64_t protected_id,
+                                                      bool restorable) const {
+    const std::size_t need_bytes = align_size(payload_bytes);
+    if (!can_fit_around_immobile(need_bytes, protected_id)) return std::nullopt;
+    if (need_bytes == 0) return std::size_t{0};
+
+    struct SimSlot {
+        std::size_t offset_bytes = 0;
+        std::size_t aligned_bytes = 0;
+        uint64_t last_used_tick = 0;
+        bool immobile = false;
+    };
+    std::vector<SimSlot> sim;
+    sim.reserve(slots_.size());
+    for (const Slot& s : slots_) {
+        const bool immobile = (s.id == protected_id || s.in_flight_pins > 0);
+        if (restorable && !immobile && s.is_restorable && s.meta &&
+            is_superseded_by(s.meta->entry, entry)) {
+            continue;
+        }
+        sim.push_back(SimSlot{s.offset_bytes, s.aligned_bytes, s.last_used_tick, immobile});
+    }
+
+    std::vector<std::pair<std::size_t, std::size_t>> spans;
+    spans.reserve(sim.size());
+    for (;;) {
+        spans.clear();
+        for (const SimSlot& s : sim) {
+            if (s.aligned_bytes > 0) spans.emplace_back(s.offset_bytes, s.aligned_bytes);
+        }
+        if (const auto gap = find_gap_in_spans(spans, need_bytes, budget_bytes_)) {
+            return *gap + need_bytes;
+        }
+        std::size_t best = sim.size();
+        for (std::size_t i = 0; i < sim.size(); ++i) {
+            if (sim[i].immobile) continue;
+            if (best == sim.size() || sim[i].last_used_tick < sim[best].last_used_tick) {
+                best = i;
+            }
+        }
+        if (best == sim.size()) return std::nullopt;
+        sim.erase(sim.begin() + static_cast<std::ptrdiff_t>(best));
+    }
 }
 
 }  // namespace seppia::tier

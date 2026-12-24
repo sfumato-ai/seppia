@@ -492,8 +492,8 @@ void test_mutation_proof_and_conservation_invariants() {
         const std::array<gpu::DeviceSnapshot, 1> devs{dev};
         const auto p_auto = gpu::plan_memory(devs, h128, dense, r_auto);
         SEPPIA_TEST_CHECK(p_auto.is_feasible);
-        SEPPIA_TEST_CHECK(p_auto.host_kv_budget_bytes <= 32 * k_gib);
-        SEPPIA_TEST_CHECK(p_auto.host_kv_budget_bytes > 0);
+        SEPPIA_TEST_CHECK(p_auto.host_kv_budget_bytes > 32 * k_gib);
+        SEPPIA_TEST_CHECK(p_auto.host_kv_budget_bytes <= 64 * k_gib);
 
         gpu::PlanRequest r_fixed = r_auto;
         r_fixed.kv_host_mode = tier::HostMode::fixed_bytes;

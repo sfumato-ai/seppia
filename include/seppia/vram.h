@@ -166,16 +166,22 @@ constexpr std::size_t probe_host_budget(const HostMemInfo& mem, std::size_t pinn
     return std::min(pin_rem_bytes, sat_sub(mem.effective_available_bytes(), avail_headroom_bytes));
 }
 
+inline constexpr std::size_t k_host_kv_runtime_pin_reserve_bytes = std::size_t{256} << 20;
+
+constexpr std::size_t avail_pin_for_host_kv(std::size_t avail_pin_bytes) noexcept {
+    const std::size_t reserve_bytes =
+        std::min(avail_pin_bytes / 4, k_host_kv_runtime_pin_reserve_bytes);
+    return sat_sub(avail_pin_bytes, reserve_bytes);
+}
+
 constexpr std::size_t auto_host_kv_budget_bytes(std::size_t total_ram_bytes,
                                                 std::size_t pinned_bytes,
                                                 std::size_t avail_pin_bytes,
                                                 std::size_t full_snapshot_bytes,
                                                 std::size_t page_bytes) noexcept {
-    constexpr std::size_t k_max_quarter_cap_bytes = std::size_t{32} << 30;
     const std::size_t two_snap = sat_add(full_snapshot_bytes, full_snapshot_bytes);
-    const std::size_t quarter_cap =
-        sat_sub(std::min(total_ram_bytes / 4, k_max_quarter_cap_bytes), pinned_bytes);
-    const std::size_t capped = std::min(avail_pin_bytes, std::max(two_snap, quarter_cap));
+    const std::size_t half_cap = sat_sub(total_ram_bytes / 2, pinned_bytes);
+    const std::size_t capped = std::min(avail_pin_bytes, std::max(two_snap, half_cap));
     return page_bytes > 0 ? (capped / page_bytes) * page_bytes : capped;
 }
 

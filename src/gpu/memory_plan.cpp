@@ -1015,10 +1015,12 @@ struct PlannerState {
                 const auto& pin_acc = find_account(observed, k_pin);
                 const auto& ram_acc = find_account(observed, k_ram);
                 const auto& commit_acc = find_account(observed, k_commit);
-                const std::size_t avail_pin_bytes =
+                const std::size_t raw_avail_pin_bytes =
                     std::min({vram::sat_sub(pin_acc.free_bytes, load_pin_bytes),
                               vram::sat_sub(ram_acc.free_bytes, load_ram_bytes),
                               vram::sat_sub(commit_acc.free_bytes, load_ram_bytes)});
+                const std::size_t avail_pin_bytes =
+                    vram::avail_pin_for_host_kv(raw_avail_pin_bytes);
                 plan.host_kv_budget_bytes = vram::auto_host_kv_budget_bytes(
                     host.mem.total_bytes, add(host.pinned_bytes, load_pin_bytes), avail_pin_bytes,
                     add(reserved_kv_base_bytes, footprint.bytes_per_checkpoint), host.page_bytes);
@@ -1145,16 +1147,14 @@ struct PlannerState {
             charge_resource(prepare_costs, Phase::prepare, primary_resource, initial_kv_bytes);
             if (uses_kv_resident) {
                 charge_host(prepare_costs, Phase::prepare, init_host_kv_bytes, true);
-            } else {
-                charge_host(prepare_costs, Phase::prepare, plan.host_kv_budget_bytes, true);
             }
 
+            const std::size_t host_kv_grow_bytes =
+                uses_kv_resident ? grow_host_kv_bytes : plan.host_kv_budget_bytes;
             auto& continuation = choice.protected_path;
             continuation.clear();
             charge_resource(continuation, Phase::grow, primary_resource, kv_vram_grow_bytes);
-            if (uses_kv_resident) {
-                charge_host(continuation, Phase::grow, grow_host_kv_bytes, true);
-            }
+            charge_host(continuation, Phase::grow, host_kv_grow_bytes, true);
             if (policy.vision == VisionMode::dynamic) {
                 const std::size_t vision_peak_bytes =
                     footprint.vision_dynamic_peak_bytes ? footprint.vision_dynamic_peak_bytes
@@ -1164,9 +1164,7 @@ struct PlannerState {
                                 vision_peak_bytes);
             }
             charge_resource(continuation, Phase::shrink, primary_resource, 0, kv_vram_grow_bytes);
-            if (uses_kv_resident) {
-                release_host(continuation, Phase::shrink, grow_host_kv_bytes, true);
-            }
+            release_host(continuation, Phase::shrink, host_kv_grow_bytes, true);
 
             choice.fill.clear();
             choice.filled_path.clear();

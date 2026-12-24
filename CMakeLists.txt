@@ -241,6 +241,7 @@ seppia_link(seppia_gpu_host PUBLIC seppia_core_host)
 seppia_link(seppia_gpu_host PRIVATE $<BUILD_INTERFACE:nlohmann_json::nlohmann_json>)
 
 seppia_static_library(seppia_tier_host
+  src/tier/chunked_slab.cpp
   src/tier/disk.cpp
   src/tier/slab.cpp
 )

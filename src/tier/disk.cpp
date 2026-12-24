@@ -243,9 +243,9 @@ std::vector<std::byte> serialize_meta_prefix(const FileHeader& hdr, const Entry&
 
 WriteStatus write_direct_file(const std::filesystem::path& tmp_path,
                               std::span<const std::byte> meta_prefix,
-                              std::span<const std::byte> blob,
-                              std::size_t fail_write_after_bytes) {
-    const std::size_t total_bytes = meta_prefix.size() + blob.size();
+                              std::span<const std::span<const std::byte>> chunks,
+                              std::size_t payload_bytes, std::size_t fail_write_after_bytes) {
+    const std::size_t total_bytes = meta_prefix.size() + payload_bytes;
     if (total_bytes == 0) return WriteStatus::io_error;
     const std::size_t align = os::DirectWriter::k_align_bytes;
     const std::size_t prealloc = math::align_up(total_bytes, align);
@@ -255,6 +255,8 @@ WriteStatus write_direct_file(const std::filesystem::path& tmp_path,
     HostBufGuard buf{static_cast<std::byte*>(os::alloc_host(buf_bytes)), buf_bytes};
     if (buf.ptr == nullptr) return WriteStatus::io_error;
 
+    std::size_t chunk_idx = 0;
+    std::size_t chunk_off = 0;
     std::size_t pos = 0;
     while (pos < total_bytes) {
         const std::size_t take = std::min(buf_bytes, total_bytes - pos);
@@ -267,10 +269,17 @@ WriteStatus write_direct_file(const std::filesystem::path& tmp_path,
             std::memcpy(buf.ptr, meta_prefix.data() + pos, m_take);
             filled += m_take;
         }
-        if (filled < take) {
-            const std::size_t b_off = (pos + filled) - meta_prefix.size();
-            const std::size_t b_take = take - filled;
-            std::memcpy(buf.ptr + filled, blob.data() + b_off, b_take);
+        while (filled < take) {
+            while (chunk_idx < chunks.size() && chunk_off == chunks[chunk_idx].size()) {
+                ++chunk_idx;
+                chunk_off = 0;
+            }
+            if (chunk_idx >= chunks.size()) return WriteStatus::io_error;
+            const std::span<const std::byte> chunk = chunks[chunk_idx];
+            const std::size_t copy_n = std::min(take - filled, chunk.size() - chunk_off);
+            std::memcpy(buf.ptr + filled, chunk.data() + chunk_off, copy_n);
+            filled += copy_n;
+            chunk_off += copy_n;
         }
         const std::size_t aligned_take = math::align_up(take, align);
         if (aligned_take > take) {
@@ -286,20 +295,27 @@ WriteStatus write_direct_file(const std::filesystem::path& tmp_path,
 
 WriteStatus write_buffered_file(const std::filesystem::path& tmp_path,
                                 std::span<const std::byte> meta_prefix,
-                                std::span<const std::byte> blob,
+                                std::span<const std::span<const std::byte>> chunks,
                                 std::size_t fail_write_after_bytes) {
     std::FILE* fp = os::open_temp_file_exclusive(tmp_path);
     if (fp == nullptr) return WriteStatus::io_error;
     std::size_t written = 0;
     WriteStatus st = WriteStatus::ok;
-    for (const auto s : {meta_prefix, blob}) {
-        if (s.empty() || st != WriteStatus::ok) continue;
+    auto write_span = [&](std::span<const std::byte> s) {
+        if (s.empty() || st != WriteStatus::ok) return;
         if (fail_write_after_bytes > 0 && written + s.size() > fail_write_after_bytes) {
-            if (fail_write_after_bytes > written) (void)std::fwrite(s.data(), 1, fail_write_after_bytes - written, fp);
+            if (fail_write_after_bytes > written) {
+                (void)std::fwrite(s.data(), 1, fail_write_after_bytes - written, fp);
+            }
             st = WriteStatus::budget_exceeded;
-        } else if (std::fwrite(s.data(), 1, s.size(), fp) != s.size()) st = WriteStatus::io_error;
-        else written += s.size();
-    }
+        } else if (std::fwrite(s.data(), 1, s.size(), fp) != s.size()) {
+            st = WriteStatus::io_error;
+        } else {
+            written += s.size();
+        }
+    };
+    write_span(meta_prefix);
+    for (const std::span<const std::byte> chunk : chunks) write_span(chunk);
     if (st == WriteStatus::ok && std::fflush(fp) != 0) st = WriteStatus::io_error;
     if (st == WriteStatus::ok) {
         try {
@@ -313,8 +329,8 @@ WriteStatus write_buffered_file(const std::filesystem::path& tmp_path,
 }
 
 bool write_atomic(const std::filesystem::path& file_path, const FileHeader& hdr,
-                  const Entry& entry, std::span<const std::byte> blob,
-                  const OpenOptions& options) {
+                  const Entry& entry, std::span<const std::span<const std::byte>> chunks,
+                  std::size_t payload_bytes, const OpenOptions& options) {
     if (options.fail_open_temp) return false;
     const std::filesystem::path tmp_path = os::unique_temp_path(file_path);
     auto fail = [&]() noexcept {
@@ -324,14 +340,21 @@ bool write_atomic(const std::filesystem::path& file_path, const FileHeader& hdr,
     };
     const std::vector<std::byte> meta_prefix = serialize_meta_prefix(hdr, entry);
     WriteStatus st = WriteStatus::io_error;
-    if (meta_prefix.size() + blob.size() >= k_direct_io_min_bytes) {
-        try { st = write_direct_file(tmp_path, meta_prefix, blob, options.fail_write_after_bytes); }
-        catch (const std::exception&) { st = WriteStatus::io_error; }
+    if (meta_prefix.size() + payload_bytes >= k_direct_io_min_bytes) {
+        try {
+            st = write_direct_file(tmp_path, meta_prefix, chunks, payload_bytes,
+                                   options.fail_write_after_bytes);
+        } catch (const std::exception&) {
+            st = WriteStatus::io_error;
+        }
         if (st == WriteStatus::budget_exceeded) return fail();
         if (st != WriteStatus::ok) (void)fail();
     }
     if (st != WriteStatus::ok &&
-        write_buffered_file(tmp_path, meta_prefix, blob, options.fail_write_after_bytes) != WriteStatus::ok) return fail();
+        write_buffered_file(tmp_path, meta_prefix, chunks, options.fail_write_after_bytes) !=
+            WriteStatus::ok) {
+        return fail();
+    }
     try { os::atomic_replace(tmp_path, file_path, false); return true; }
     catch (const std::exception&) { return fail(); }
 }
@@ -439,10 +462,28 @@ class DiskStore final : public Store {
 
     std::optional<uint64_t> park_bytes(Entry entry, std::span<const std::byte> blob,
                                        uint64_t protected_id = 0) override {
+        return park_chunks(std::move(entry), std::span<const std::span<const std::byte>>(&blob, 1),
+                           protected_id);
+    }
+
+    std::optional<uint64_t> park_chunks(Entry entry,
+                                        std::span<const std::span<const std::byte>> chunks,
+                                        uint64_t protected_id = 0) override {
+        std::size_t payload_bytes = 0;
+        math::Checksum64 checksum{};
+        for (const std::span<const std::byte> chunk : chunks) {
+            if (chunk.size() > std::numeric_limits<std::size_t>::max() - payload_bytes) {
+                return std::nullopt;
+            }
+            payload_bytes += chunk.size();
+            if (!chunk.empty()) checksum.update(chunk.data(), chunk.size());
+        }
+        const uint64_t payload_cs = checksum.finish();
+
         std::lock_guard lock(mu_);
         const auto dir_lock = os::DirLock::lock_exclusive(dir_);
-        if (blob.size() > budget_bytes_) return std::nullopt;
-        const std::size_t remaining_bytes = budget_bytes_ - blob.size();
+        if (payload_bytes > budget_bytes_) return std::nullopt;
+        const std::size_t remaining_bytes = budget_bytes_ - payload_bytes;
 
         const std::filesystem::path target =
             entry_path(entry.tokens, entry.tenant_ns, entry.image_digests, entry.warmed_prefix);
@@ -473,14 +514,13 @@ class DiskStore final : public Store {
         if (!plan.has_value()) return std::nullopt;
 
         const uint64_t tick = ++clock_;
-        const uint64_t payload_cs = math::checksum64(blob.data(), blob.size());
         FileHeader hdr{};
         hdr.fingerprint = fingerprint_;
         hdr.token_count = static_cast<uint64_t>(entry.tokens.size());
         hdr.drafter_context_count = static_cast<uint64_t>(entry.drafter_context.size());
         hdr.runtime_metadata_count = static_cast<uint64_t>(entry.runtime_metadata.size());
         hdr.image_digest_count = static_cast<uint64_t>(entry.image_digests.size());
-        hdr.payload_bytes = static_cast<uint64_t>(blob.size());
+        hdr.payload_bytes = static_cast<uint64_t>(payload_bytes);
         hdr.last_used_tick = tick;
         hdr.tenant_ns = entry.tenant_ns;
         hdr.payload_checksum = payload_cs;
@@ -491,9 +531,9 @@ class DiskStore final : public Store {
             entry.runtime_metadata.size() * sizeof(int32_t) +
             entry.image_digests.size() * k_image_digest_bytes;
         const uint64_t id = next_id_;
-        auto m = std::make_shared<const Meta>(Meta{id, std::move(entry), blob.size(), Location::disk});
+        auto m = std::make_shared<const Meta>(Meta{id, std::move(entry), payload_bytes, Location::disk});
         Slot next{id, target, payload_offset, payload_cs, tick, std::move(m)};
-        if (!write_atomic(target, hdr, next.meta->entry, blob, options_)) {
+        if (!write_atomic(target, hdr, next.meta->entry, chunks, payload_bytes, options_)) {
             return std::nullopt;
         }
 
@@ -506,7 +546,7 @@ class DiskStore final : public Store {
             evicted_ids_.push_back(replaced->id);
             *replaced = std::move(next);
         }
-        used_bytes_ = used_bytes_ - plan->replaced_bytes + blob.size();
+        used_bytes_ = used_bytes_ - plan->replaced_bytes + payload_bytes;
         ++next_id_;
         return id;
     }

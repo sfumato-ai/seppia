@@ -6,11 +6,14 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <filesystem>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <span>
+#include <stdexcept>
 #include <string_view>
 #include <type_traits>
 #include <utility>
@@ -202,6 +205,28 @@ class Store {
 
     virtual std::optional<uint64_t> park_bytes(Entry entry, std::span<const std::byte> blob,
                                                uint64_t protected_id = 0) = 0;
+    virtual std::optional<uint64_t> park_chunks(
+        Entry entry, std::span<const std::span<const std::byte>> chunks,
+        uint64_t protected_id = 0) {
+        if (chunks.empty()) return park_bytes(std::move(entry), {}, protected_id);
+        if (chunks.size() == 1) return park_bytes(std::move(entry), chunks[0], protected_id);
+        std::size_t total_bytes = 0;
+        for (const std::span<const std::byte> chunk : chunks) {
+            if (chunk.size() > std::numeric_limits<std::size_t>::max() - total_bytes) {
+                throw std::overflow_error("tier::Store::park_chunks: total bytes overflow");
+            }
+            total_bytes += chunk.size();
+        }
+        std::vector<std::byte> merged(total_bytes);
+        std::size_t off = 0;
+        for (const std::span<const std::byte> chunk : chunks) {
+            if (!chunk.empty()) {
+                std::memcpy(merged.data() + off, chunk.data(), chunk.size());
+                off += chunk.size();
+            }
+        }
+        return park_bytes(std::move(entry), merged, protected_id);
+    }
     virtual bool restore_bytes(uint64_t id, std::span<std::byte> out_blob) = 0;
 
     virtual std::optional<uint64_t> park_chunked(Entry entry, std::size_t total_bytes,
