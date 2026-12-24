@@ -398,6 +398,24 @@ void test_gguf_tokenizer_and_chat_format() {
     SEPPIA_TEST_EQ(fmt.tokenizer().decode(r.ids), r.text);
 }
 
+void test_dspark_dynamic_ctx_sizing() {
+    using models::inkling2::plan_dspark_ctx_tokens;
+    constexpr std::size_t k_bpt = 4096;
+
+    SEPPIA_TEST_EQ(plan_dspark_ctx_tokens(131072, std::size_t{8} << 30, k_bpt, 8), 131072);
+    SEPPIA_TEST_EQ(plan_dspark_ctx_tokens(262144, std::size_t{16} << 30, k_bpt, 8), 262144);
+    SEPPIA_TEST_EQ(plan_dspark_ctx_tokens(1048576, std::size_t{32} << 30, k_bpt, 8), 1048576);
+
+    const int clamped_24g = plan_dspark_ctx_tokens(262144, std::size_t{512} << 20, k_bpt, 8);
+    SEPPIA_TEST_EQ(clamped_24g, 32768);
+    SEPPIA_TEST_EQ(clamped_24g % 8, 0);
+
+    const int floor_tiny = plan_dspark_ctx_tokens(131072, std::size_t{1} << 16, k_bpt, 8);
+    SEPPIA_TEST_EQ(floor_tiny, 16);
+
+    SEPPIA_TEST_EQ(plan_dspark_ctx_tokens(131072, 0, k_bpt, 8), 131072);
+}
+
 }  // namespace
 
 int main() {
@@ -407,5 +425,6 @@ int main() {
         test_nvfp4_scale_fail_closed();
         test_parse_gguf_metadata_and_rejections();
         test_gguf_tokenizer_and_chat_format();
+        test_dspark_dynamic_ctx_sizing();
     });
 }

@@ -32,7 +32,6 @@ class Dspark final : public DeviceDrafter {
     static constexpr int k_hidden = models::inkling2::k_hidden;
     static constexpr int k_block = kernels::draft::k_block_tokens;
     static constexpr int k_gamma = kernels::draft::k_gamma;
-    static constexpr int k_draft_ctx = 65536;
     static constexpr int k_shortlist_rows = 24576;
     static constexpr int k_context_rows = 5120;
     static constexpr int k_logits_stride_elems = models::inkling2::k_vocab_padded;
@@ -82,6 +81,7 @@ class Dspark final : public DeviceDrafter {
     void finish_overlapped(std::span<const int32_t> tokens, int committed_rows, Stream stream) override;
 
     kernels::draft::TreeProposal* mutable_tree_proposal_dev() noexcept { return tree_prop_; }
+    int ctx_tokens() const noexcept { return ctx_; }
     int length() const noexcept { return length_; }
     bool pdl_enabled() const noexcept { return enable_pdl_; }
 

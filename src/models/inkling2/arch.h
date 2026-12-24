@@ -136,4 +136,22 @@ constexpr int width_slot(int m) noexcept {
     }
 }
 
+constexpr int plan_dspark_ctx_tokens(int max_ctx_tokens, std::size_t usable_vram_bytes,
+                                     std::size_t bytes_per_token,
+                                     int align_tokens = 8) noexcept {
+    const int eff_align = align_tokens > 0 ? align_tokens : 8;
+    const int min_ctx = 2 * eff_align;
+    const int target = max_ctx_tokens > min_ctx ? max_ctx_tokens : min_ctx;
+    if (bytes_per_token == 0 || usable_vram_bytes == 0) return target;
+    const std::size_t kv_budget = usable_vram_bytes / 4u;
+    const std::size_t fit_raw = kv_budget / bytes_per_token;
+    if (fit_raw >= static_cast<std::size_t>(target)) return target;
+    const std::size_t aligned = (fit_raw / static_cast<std::size_t>(eff_align)) *
+                                static_cast<std::size_t>(eff_align);
+    const std::size_t clamped = aligned < static_cast<std::size_t>(min_ctx)
+                                    ? static_cast<std::size_t>(min_ctx)
+                                    : aligned;
+    return static_cast<int>(clamped);
+}
+
 }

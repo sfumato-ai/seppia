@@ -2,6 +2,7 @@
 #include "models/common/spec/suffix_drafter.h"
 #include "models/inkling2/dspark.h"
 
+#include "core/capacity.h"
 #include "core/cuda_check.h"
 #include "core/uploader.h"
 #include "core/check.h"
@@ -33,11 +34,10 @@
 namespace seppia::draft {
 namespace {
 
-constexpr std::size_t k_shortlist_capacity = 65536;
 constexpr uint32_t k_shortlist_ranks[] = {
 #include "models/inkling2/shortlist.inc"
 };
-static_assert(sizeof(k_shortlist_ranks) / sizeof(k_shortlist_ranks[0]) == k_shortlist_capacity);
+static_assert(std::size(k_shortlist_ranks) >= static_cast<std::size_t>(Dspark::k_shortlist_rows));
 
 namespace kd = kernels::draft;
 namespace kdense = kernels::dense;
@@ -158,7 +158,7 @@ Dspark::Dspark(const Settings& settings, const gpu::Facts& facts, bool use_cuda_
     : facts_(facts),
       use_cuda_graphs_(use_cuda_graphs),
       emit_linear_tree_(emit_linear_tree),
-      ctx_(std::min(max_ctx_tokens, k_draft_ctx)),
+      ctx_(max_ctx_tokens),
       max_tokens_(std::clamp(settings.max_tokens, 1, k_gamma)),
       shared_(shared_weights),
       last_stream_(stream) {
@@ -189,7 +189,18 @@ Dspark::Dspark(const Settings& settings, const gpu::Facts& facts, bool use_cuda_
     min_confidence_explicit_ = settings.min_confidence_explicit;
     tree_opt_in_ = env::flag("SEPPIA_TREE_SPEC").value_or(false);
 
-    if (cuda::vmm_supported()) heap_.reserve(k_heap_va_reserve_bytes);
+    constexpr std::size_t k_dspark_kv_bytes_per_token = 4u * k_global_slot_bytes;
+    const std::size_t live_vram = cuda::available_vram_above_floor(-1, 0);
+    const std::size_t usable_vram = live_vram > 0 ? live_vram : (facts_.vram_bytes / 2u);
+    ctx_ = models::inkling2::plan_dspark_ctx_tokens(max_ctx_tokens, usable_vram,
+                                                    k_dspark_kv_bytes_per_token, k_block);
+    if (ctx_ < max_ctx_tokens) {
+        perf::state().note("dspark_ctx_vram_clamped",
+                           "inkling2::dspark: clamped DSpark KV ring to available VRAM headroom");
+    }
+    const std::size_t need_va =
+        static_cast<std::size_t>(ctx_) * k_dspark_kv_bytes_per_token * 2u + (std::size_t{1} << 30);
+    if (cuda::vmm_supported()) heap_.reserve(std::max(k_heap_va_reserve_bytes, need_va));
     const std::filesystem::path weights_file = resolve_weights_file(settings, model_path);
     load_weights(weights_file, stream);
     init_scratch_and_shortlist(settings.shortlist_path, stream);
