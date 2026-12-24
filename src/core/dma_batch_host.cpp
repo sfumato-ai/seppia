@@ -33,8 +33,11 @@ bool DmaDeviceAliasCache::needs_device_alias(const DmaAliasOps& ops) noexcept {
     return stored == 0;
 }
 
-const void* resolve_dma_operand(const void* ptr, bool needs_alias, const DmaAliasOps& ops,
-                                bool* is_pageable_out) noexcept {
+namespace {
+
+template <class Ptr>
+Ptr resolve_dma_operand_impl(Ptr ptr, bool needs_alias, const DmaAliasOps& ops,
+                             bool* is_pageable_out) noexcept {
     if (is_pageable_out != nullptr) *is_pageable_out = false;
     if (!needs_alias || ptr == nullptr || ops.query_ptr == nullptr) return ptr;
 
@@ -48,19 +51,16 @@ const void* resolve_dma_operand(const void* ptr, bool needs_alias, const DmaAlia
     return ptr;
 }
 
+}  // namespace
+
+const void* resolve_dma_operand(const void* ptr, bool needs_alias, const DmaAliasOps& ops,
+                                bool* is_pageable_out) noexcept {
+    return resolve_dma_operand_impl(ptr, needs_alias, ops, is_pageable_out);
+}
+
 void* resolve_dma_operand(void* ptr, bool needs_alias, const DmaAliasOps& ops,
                           bool* is_pageable_out) noexcept {
-    if (is_pageable_out != nullptr) *is_pageable_out = false;
-    if (!needs_alias || ptr == nullptr || ops.query_ptr == nullptr) return ptr;
-
-    const DmaPtrAttrs attrs = ops.query_ptr(ptr, ops.user);
-    if (attrs.kind == DmaPtrKind::host_registered && attrs.device_ptr != nullptr) {
-        return attrs.device_ptr;
-    }
-    if (attrs.kind == DmaPtrKind::unregistered && is_pageable_out != nullptr) {
-        *is_pageable_out = true;
-    }
-    return ptr;
+    return resolve_dma_operand_impl(ptr, needs_alias, ops, is_pageable_out);
 }
 
 DmaResolvedWave build_dma_wave(std::span<const DmaCopy> ops, std::size_t start_offset,

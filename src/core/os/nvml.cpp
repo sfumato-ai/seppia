@@ -5,9 +5,8 @@
 #include "core/perf.h"
 
 #include <string>
-#include <type_traits>
 
-#ifdef _WIN32
+#if defined(_MSC_VER)
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
@@ -28,7 +27,7 @@ int nvml_seh_filter(unsigned long code) noexcept {
 }
 
 template <class Fn, class... Args>
-NvmlReturn invoke_nvml_seh(Fn fn, bool* faulted_out, Args... args) noexcept {
+__declspec(noinline) NvmlReturn invoke_nvml_seh(Fn fn, bool* faulted_out, Args... args) noexcept {
     __try {
         return fn(args...);
     } __except (nvml_seh_filter(GetExceptionCode())) {

@@ -1,7 +1,6 @@
 #pragma once
 
 #include <atomic>
-#include <cstdint>
 #include <type_traits>
 
 namespace seppia::os {
@@ -13,7 +12,6 @@ inline constexpr NvmlReturn k_nvml_success = 0;
 inline constexpr NvmlReturn k_nvml_err_not_supported = 3;
 inline constexpr NvmlReturn k_nvml_err_no_permission = 4;
 inline constexpr NvmlReturn k_nvml_err_insufficient_size = 7;
-inline constexpr NvmlReturn k_nvml_err_driver_not_loaded = 9;
 inline constexpr NvmlReturn k_nvml_err_gpu_is_lost = 15;
 inline constexpr NvmlReturn k_nvml_err_reset_required = 16;
 

@@ -420,21 +420,15 @@ void atomic_replace(const fs::path& tmp, const fs::path& final_path,
         std::error_code abs_ec;
         const fs::path abs_dst = fs::absolute(final_path, abs_ec);
         const std::wstring dst = (abs_ec ? final_path : abs_dst).wstring();
-        if (dst.empty()) {
-            err = ERROR_INVALID_NAME;
-            return false;
-        }
-        HANDLE h = ::CreateFileW(tmp.c_str(), DELETE,
-                                 FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
-                                 OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
-        if (h == INVALID_HANDLE_VALUE) {
-            err = ::GetLastError();
-            return false;
-        }
+        if (dst.empty()) return false;
         const std::size_t name_bytes = dst.size() * sizeof(wchar_t);
         const std::size_t buf_bytes =
             offsetof(FILE_RENAME_INFO, FileName) + name_bytes + sizeof(wchar_t);
         std::vector<std::byte> buf(buf_bytes, std::byte{0});
+        HANDLE h = ::CreateFileW(tmp.c_str(), DELETE,
+                                 FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                                 OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+        if (h == INVALID_HANDLE_VALUE) return false;
         auto* info = reinterpret_cast<FILE_RENAME_INFO*>(buf.data());
         info->Flags = FILE_RENAME_FLAG_REPLACE_IF_EXISTS | FILE_RENAME_FLAG_POSIX_SEMANTICS;
         info->RootDirectory = nullptr;
@@ -442,7 +436,6 @@ void atomic_replace(const fs::path& tmp, const fs::path& final_path,
         std::memcpy(info->FileName, dst.data(), name_bytes);
         const BOOL ok = ::SetFileInformationByHandle(h, FileRenameInfoEx, info,
                                                      static_cast<DWORD>(buf.size()));
-        err = ok ? ERROR_SUCCESS : ::GetLastError();
         (void)::CloseHandle(h);
         return ok != 0;
     };

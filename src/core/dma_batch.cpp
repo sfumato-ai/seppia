@@ -1,10 +1,13 @@
 #include "core/dma_batch.h"
 
 #include "core/cuda_check.h"
-#include "core/dma_batch_host.h"
 #include "core/perf.h"
 
 #include <cuda_runtime.h>
+
+#if CUDART_VERSION >= 13000
+#include "core/dma_batch_host.h"
+#endif
 
 #include <algorithm>
 #include <cstddef>
@@ -13,6 +16,7 @@
 #include <vector>
 
 namespace seppia::cuda {
+#if CUDART_VERSION >= 13000
 namespace {
 
 int cuda_get_device(void*) noexcept {
@@ -66,6 +70,7 @@ constexpr DmaAliasOps k_cuda_alias_ops{
 };
 
 }  // namespace
+#endif
 
 void DmaBatch::copy_per_op_async(std::span<const DmaCopy> ops, Stream stream) {
     for (const DmaCopy& op : ops) {
@@ -129,8 +134,6 @@ void DmaBatch::copy_async(std::span<const DmaCopy> ops, Stream stream) {
     }
 #else
     (void)force_alias_;
-    (void)device_alias_cache;
-    (void)k_cuda_alias_ops;
     copy_per_op_async(ops, stream);
 #endif
 }

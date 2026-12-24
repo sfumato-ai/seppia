@@ -114,7 +114,7 @@ class Loader {
             const bool is_block = bundle_.contains(si + ".weight_scale_inv");
             const bool is_row = !is_block && bundle_.contains(si + ".weight_scale");
             if (is_block != is_block0 || is_row != is_row0) return false;
-            if (is_block0 && lora_ == nullptr) {
+            if (is_block0) {
                 if (ti->shape.size() != 2 || (ti->shape[0] % 128) != 0 || (ti->shape[1] % 128) != 0) {
                     return false;
                 }
@@ -339,6 +339,25 @@ class Loader {
             const bool is_row = !is_block && bundle_.contains(stem0 + ".weight_scale");
             SEPPIA_CHECK(is_block || is_row,
                          "muse_glimmer::load: missing FP8 scale tensor for " + names[0]);
+            auto read_fp8_part_scales =
+                [&](std::size_t i) -> std::pair<const checkpoint::TensorInfo*, std::vector<float>> {
+                const checkpoint::TensorInfo& ti = bundle_.require(names[i]);
+                const std::string si(lora::strip_weight_suffix(names[i]));
+                const std::size_t p_elems =
+                    static_cast<std::size_t>(part_rows[i]) * static_cast<std::size_t>(cols);
+                std::vector<float> scales = bundle_.read_f32(
+                    is_block ? (si + ".weight_scale_inv") : (si + ".weight_scale"));
+                if (!is_block && scales.size() == 1u) {
+                    scales.assign(static_cast<std::size_t>(part_rows[i]), scales[0]);
+                }
+                const std::size_t expect_scales =
+                    is_block ? (static_cast<std::size_t>(math::ceil_div(part_rows[i], 128)) *
+                                static_cast<std::size_t>(math::ceil_div(cols, 128)))
+                             : static_cast<std::size_t>(part_rows[i]);
+                SEPPIA_CHECK(ti.bytes == p_elems && scales.size() == expect_scales,
+                             "muse_glimmer::load: FP8 tensor/scale size mismatch for " + names[i]);
+                return {&ti, std::move(scales)};
+            };
             if (has_lora_target) {
                 const std::size_t bf16_b =
                     static_cast<std::size_t>(total_rows) * static_cast<std::size_t>(cols) *
@@ -346,26 +365,12 @@ class Loader {
                 void* dst = heap_.alloc(bf16_b, k_align);
                 std::size_t dst_row_off = 0;
                 for (std::size_t i = 0; i < names.size(); ++i) {
-                    const checkpoint::TensorInfo& ti = bundle_.require(names[i]);
-                    const std::string si(lora::strip_weight_suffix(names[i]));
-                    const std::size_t p_elems =
-                        static_cast<std::size_t>(part_rows[i]) * static_cast<std::size_t>(cols);
-                    std::vector<float> scales = bundle_.read_f32(
-                        is_block ? (si + ".weight_scale_inv") : (si + ".weight_scale"));
-                    if (!is_block && scales.size() == 1u) {
-                        scales.assign(static_cast<std::size_t>(part_rows[i]), scales[0]);
-                    }
-                    const std::size_t expect_scales =
-                        is_block ? (static_cast<std::size_t>(math::ceil_div(part_rows[i], 128)) *
-                                    static_cast<std::size_t>(math::ceil_div(cols, 128)))
-                                 : static_cast<std::size_t>(part_rows[i]);
-                    SEPPIA_CHECK(ti.bytes == p_elems && scales.size() == expect_scales,
-                                 "muse_glimmer::load: FP8 LoRA base size mismatch for " + names[i]);
-                    const std::size_t w_a = math::align_up(ti.bytes, k_align);
+                    const auto [ti, scales] = read_fp8_part_scales(i);
+                    const std::size_t w_a = math::align_up(ti->bytes, k_align);
                     const std::size_t s_b = scales.size() * sizeof(float);
                     const std::size_t s_a = math::align_up(s_b, k_align);
                     auto* raw_base = static_cast<std::byte*>(ensure_stage(raw_stage_, w_a + s_a));
-                    const cuda::UploadSlice sl = make_upload_slice(ti, raw_base);
+                    const cuda::UploadSlice sl = make_upload_slice(*ti, raw_base);
                     uploader_.upload(std::span<const cuda::UploadSlice>(&sl, 1), stream_);
                     CUDA_CHECK(cudaMemcpyAsync(raw_base + w_a, scales.data(), s_b,
                                                cudaMemcpyHostToDevice, stream_));
@@ -421,24 +426,10 @@ class Loader {
             std::vector<float> all_scales;
             all_scales.reserve(total_scales);
             for (std::size_t i = 0; i < names.size(); ++i) {
-                const checkpoint::TensorInfo& ti = bundle_.require(names[i]);
-                const std::string si(lora::strip_weight_suffix(names[i]));
-                const std::size_t p_elems =
-                    static_cast<std::size_t>(part_rows[i]) * static_cast<std::size_t>(cols);
-                std::vector<float> scales = bundle_.read_f32(
-                    is_block ? (si + ".weight_scale_inv") : (si + ".weight_scale"));
-                if (!is_block && scales.size() == 1u) {
-                    scales.assign(static_cast<std::size_t>(part_rows[i]), scales[0]);
-                }
-                const std::size_t expect_scales =
-                    is_block ? (static_cast<std::size_t>(math::ceil_div(part_rows[i], 128)) *
-                                static_cast<std::size_t>(math::ceil_div(cols, 128)))
-                             : static_cast<std::size_t>(part_rows[i]);
-                SEPPIA_CHECK(ti.bytes == p_elems && scales.size() == expect_scales,
-                             "muse_glimmer::load: FP8 tensor/scale size mismatch for " + names[i]);
-                slices.push_back(make_upload_slice(ti, static_cast<std::byte*>(w_dst) + w_off));
+                const auto [ti, scales] = read_fp8_part_scales(i);
+                slices.push_back(make_upload_slice(*ti, static_cast<std::byte*>(w_dst) + w_off));
                 all_scales.insert(all_scales.end(), scales.begin(), scales.end());
-                w_off += p_elems;
+                w_off += ti->bytes;
             }
             SEPPIA_CHECK(all_scales.size() == total_scales,
                          "muse_glimmer::load: FP8 scale total mismatch for " + names[0]);
