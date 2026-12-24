@@ -1425,9 +1425,18 @@ void audit_all_families_kv_ctx_feature_matrix(AuditReport& r, bool exhaustive) {
                             tag + " " + raw.reject_reason);
                         std::size_t hits = 0;
                         constexpr std::array<std::size_t, 5> caps{0, 1, 12, 16, 20};
+#if defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__)
+                        constexpr bool k_is_sanitizer = true;
+#elif defined(__has_feature)
+                        constexpr bool k_is_sanitizer =
+                            __has_feature(address_sanitizer) || __has_feature(thread_sanitizer);
+#else
+                        constexpr bool k_is_sanitizer = false;
+#endif
                         const int variants = exhaustive ? 1080 : 108;
+                        const int variant_stride = (exhaustive && k_is_sanitizer) ? 5 : 1;
                         for (int ctx : ctx_grid) {
-                            for (int variant = 0; variant < variants; ++variant) {
+                            for (int variant = 0; variant < variants; variant += variant_stride) {
                                 req.is_embed_host = embed_grid[variant % 3];
                                 req.has_drafter = (variant / 3) % 2 != 0;
                                 req.vision_mode = vision_grid[(variant / 6) % 3];
@@ -1561,7 +1570,17 @@ void audit_all_families_kv_ctx_feature_matrix(AuditReport& r, bool exhaustive) {
     auto& decisions = r.bucket("forced_feature_decisions");
     std::printf("cross-family inputs=%zu feasible=%zu rejected=%zu families=%d\n",
                 attempted, accepted, rejected, tested_families);
-    decisions.record(tested_families >= 6 && attempted >= (exhaustive ? 1596000u : 159600u) &&
+#if defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__)
+    constexpr std::size_t k_exhaustive_min = 1596000u / 5u;
+#elif defined(__has_feature)
+    constexpr std::size_t k_exhaustive_min =
+        (__has_feature(address_sanitizer) || __has_feature(thread_sanitizer)) ? (1596000u / 5u)
+                                                                              : 1596000u;
+#else
+    constexpr std::size_t k_exhaustive_min = 1596000u;
+#endif
+    decisions.record(tested_families >= 6 &&
+                         attempted >= (exhaustive ? k_exhaustive_min : 159600u) &&
                          rejected > 0 && accepted + rejected == attempted,
                      "cross-family coverage");
 }

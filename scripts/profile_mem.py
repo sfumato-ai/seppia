@@ -166,7 +166,7 @@ def detect_systemd_mode() -> str | None:
 
 def wrap_ram_cap(cmd: list[str], ram_cap: str, mode: str, unit: str, snap_path: Path) -> tuple[list[str], Path]:
     uid = os.getuid()
-    props = ["-p", "MemoryAccounting=yes", "-p", "IOAccounting=yes", "-p", f"MemoryMax={ram_cap}", "-p", "MemorySwapMax=0"]
+    props = ["-p", "MemoryAccounting=yes", "-p", "IOAccounting=yes", "-p", f"MemoryMax={ram_cap}", "-p", "MemorySwapMax=0", "-p", "OOMPolicy=continue"]
     cg_hint = Path(f"/sys/fs/cgroup/user.slice/user-{uid}.slice/user@{uid}.service/app.slice/{unit}" if mode == "user" else f"/sys/fs/cgroup/system.slice/{unit}")
     prefix = ["systemd-run", "--user", "--scope", "--quiet", f"--unit={unit}"] if mode == "user" else ["sudo", "-n", "systemd-run", "--scope", "--quiet", f"--unit={unit}", f"--uid={uid}", f"--gid={os.getgid()}"]
     return [*prefix, *props, "--", "/bin/sh", "-c", CG_SNAP_SH, "profmem_cg", str(snap_path), str(cg_hint), *cmd], cg_hint

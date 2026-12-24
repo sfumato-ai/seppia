@@ -663,9 +663,11 @@ wgemm_q6k_bf16_kernel(const WgemmArgs g) {
     cp_async_wait<0>();
     __syncthreads();
 
+    const int ep_ne = k_is_up ? (2 * g.inter) : g.hidden;
+    const int ep_e = g.w.tiles[static_cast<int>(blockIdx.x) / (ep_ne / k_tn)].expert;
     store_wgemm_smem_epilogue<k_mode, k_split, k_tm, k_softcap, false, false, true>(
-        smem, acc, mact, n, pb, n0, tid, warp, lane, c, hidden, inter, nullptr, g.w, g.out,
-        expert_factor(g.factors, e));
+        smem, acc, mact, n, pb, n0, tid, warp, lane, c, g.hidden, g.inter, nullptr, g.w, g.out,
+        expert_factor(g.factors, ep_e));
 }
 
 template <WgemmMode k_mode, bool k_softcap>

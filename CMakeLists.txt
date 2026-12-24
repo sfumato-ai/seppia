@@ -1310,7 +1310,8 @@ if(SEPPIA_BUILD_TESTS)
   target_sources(test_cli_validate_core PRIVATE "${PROJECT_SOURCE_DIR}/src/cli/validate_core.cpp")
 
   set_tests_properties(text_multiturn_chat_matrix text_tool_matrix release_matrix
-                       planner_properties placement_frontier PROPERTIES TIMEOUT 180)
+                       models_footprint_conservation planner_properties placement_frontier
+                       PROPERTIES TIMEOUT 180)
 
   set_tests_properties(
     core_admission

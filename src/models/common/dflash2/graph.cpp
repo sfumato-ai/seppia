@@ -1425,7 +1425,8 @@ void DFlash2::ensure_graph(Stream stream) {
     }
     if (supports_tree_mode()) {
         const int max_nodes = resolved_tree_target_nodes();
-        for (int tier = 0; tier <= (max_nodes > 16); ++tier) {
+        const int tier_count = (max_nodes > 16) ? 2 : 1;
+        for (int tier = 0; tier < tier_count; ++tier) {
             const int nodes = tier ? max_nodes : std::min(max_nodes, 16);
             kernels::set_params(params_dev_, cfg_.mask_token_id, nullptr, cfg_.mask_token_id,
                                 cfg_.block_size, 0, 0.0f, stream, sampling_top_k_, sampling_top_p_,

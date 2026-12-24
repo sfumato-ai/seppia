@@ -242,7 +242,9 @@ void check_explicit(const fs::path& model, const fs::path& tower) {
             const int rc = cli::run_plan_options(options, true, probe, out, err);
             SEPPIA_TEST_EQ(rc, source == tower ? 0 : 2);
             if (rc == 0) {
-                SEPPIA_TEST_EQ(nlohmann::json::parse(out.str()).at("vision_mode"), gpu::name_of(mode));
+                SEPPIA_TEST_EQ(
+                    nlohmann::json::parse(out.str()).at("vision_mode").get<std::string>(),
+                    gpu::name_of(mode));
             } else {
                 SEPPIA_TEST_CHECK(err.str().find("vision") != std::string::npos);
             }
