@@ -186,7 +186,7 @@ GenerateStats Loop::generate(
         }
         req->id = next_req_id_++;
         waiting_.push_back(req);
-        waiting_count_.store(static_cast<int>(waiting_.size()), std::memory_order_release);
+        sync_waiting_gauges_locked();
     }
     cv_.notify_one();
 
@@ -214,7 +214,7 @@ WarmStats Loop::warm_prefix(std::span<const int32_t> prefix, uint64_t tenant_ns)
         if (stopping_) throw std::runtime_error("engine::Loop: loop stopped");
         req->id = next_req_id_++;
         waiting_.push_back(req);
-        waiting_count_.store(static_cast<int>(waiting_.size()), std::memory_order_release);
+        sync_waiting_gauges_locked();
     }
     cv_.notify_one();
     std::unique_lock done_lock(req->done_mu);
@@ -268,6 +268,7 @@ LoopStats Loop::stats() const {
         max_active_slots_.load(std::memory_order_acquire),
         used_ctx_tokens_.load(std::memory_order_relaxed),
         ks.preemptions,
+        parked_request_count_.load(std::memory_order_acquire),
         ks,
         cache_state_.live_slots,
         cache_state_.max_slots,
@@ -707,6 +708,15 @@ bool Loop::check_device_fatal_noexcept() const noexcept {
     }
 }
 
+void Loop::sync_waiting_gauges_locked() noexcept {
+    waiting_count_.store(static_cast<int>(waiting_.size()), std::memory_order_release);
+    int parked = 0;
+    for (const auto& req : waiting_) {
+        if (req && req->is_resumed) ++parked;
+    }
+    parked_request_count_.store(parked, std::memory_order_release);
+}
+
 void Loop::handle_worker_exception(std::exception_ptr ep, bool known_fatal) noexcept {
     if (known_fatal || check_device_fatal_noexcept()) {
         fatal_device_error_.store(true, std::memory_order_release);
@@ -736,7 +746,7 @@ void Loop::handle_worker_exception(std::exception_ptr ep, bool known_fatal) noex
         {
             std::lock_guard lock(mu_);
             failed_waiting.swap(waiting_);
-            waiting_count_.store(0, std::memory_order_release);
+            sync_waiting_gauges_locked();
         }
         for (auto& req : failed_waiting) {
             {
@@ -801,7 +811,7 @@ void Loop::worker_main() noexcept {
                 while (!waiting_.empty()) {
                     auto req = std::move(waiting_.front());
                     waiting_.pop_front();
-                    waiting_count_.store(static_cast<int>(waiting_.size()), std::memory_order_release);
+                    sync_waiting_gauges_locked();
                     {
                         std::lock_guard dlk(req->done_mu);
                         req->stats.finish = FinishReason::cancelled;
@@ -912,7 +922,7 @@ void Loop::try_admit_waiting() {
                 std::lock_guard lock(mu_);
                 if (!waiting_.empty() && waiting_.front() == cand) {
                     waiting_.pop_front();
-                    waiting_count_.store(static_cast<int>(waiting_.size()), std::memory_order_release);
+                    sync_waiting_gauges_locked();
                 }
             }
             {
@@ -928,8 +938,7 @@ void Loop::try_admit_waiting() {
                 std::lock_guard lock(mu_);
                 if (!waiting_.empty() && waiting_.front() == cand) {
                     waiting_.pop_front();
-                    waiting_count_.store(static_cast<int>(waiting_.size()),
-                                         std::memory_order_release);
+                    sync_waiting_gauges_locked();
                 }
             }
             {
@@ -955,8 +964,7 @@ void Loop::try_admit_waiting() {
                 std::lock_guard lock(mu_);
                 if (!waiting_.empty() && waiting_.front() == cand) {
                     waiting_.pop_front();
-                    waiting_count_.store(static_cast<int>(waiting_.size()),
-                                         std::memory_order_release);
+                    sync_waiting_gauges_locked();
                 }
             }
             {
@@ -981,7 +989,7 @@ void Loop::try_admit_waiting() {
             std::lock_guard lock(mu_);
             if (!waiting_.empty() && waiting_.front() == cand) {
                 waiting_.pop_front();
-                waiting_count_.store(static_cast<int>(waiting_.size()), std::memory_order_release);
+                sync_waiting_gauges_locked();
             }
         }
     }
@@ -1914,7 +1922,7 @@ void Loop::preempt_one_victim() {
     {
         std::lock_guard lock(mu_);
         waiting_.push_front(std::move(victim_ar->req));
-        waiting_count_.store(static_cast<int>(waiting_.size()), std::memory_order_release);
+        sync_waiting_gauges_locked();
     }
 }
 

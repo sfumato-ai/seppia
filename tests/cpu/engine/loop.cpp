@@ -9491,6 +9491,236 @@ void test_issue568_idle_and_vision_reclaim_strict_proof() {
     }
 }
 
+void test_issue567_parked_gauge_all_6_exits_double_preempt_and_tsan() {
+    auto make_spec = [](int max_slots, int mapped_pages) {
+        models::BatchSpec spec{};
+        spec.branch_mode = models::BranchMode::any_page;
+        spec.page_tokens = 16;
+        spec.min_prefix_align_tokens = 16;
+        spec.max_slots = max_slots;
+        spec.recommended_max_slots = max_slots;
+        spec.max_kv_pages = mapped_pages;
+        spec.mapped_kv_pages = mapped_pages;
+        spec.checkpoint_slots = 0;
+        spec.packed_prefill_cap_tokens = 256;
+        return spec;
+    };
+    const auto sink = [](std::span<const int32_t>) { return true; };
+
+    enum class ParkedExit : uint8_t {
+        repromote = 0,
+        cancel_while_parked,
+        fail_admit_front,
+        fatal_device_error,
+        loop_stop,
+    };
+
+    for (const ParkedExit mode : {ParkedExit::repromote, ParkedExit::cancel_while_parked,
+                                  ParkedExit::fail_admit_front, ParkedExit::fatal_device_error,
+                                  ParkedExit::loop_stop}) {
+        FakeBatchRuntime runtime(make_spec(2, 8), 512);
+        runtime.init_batch_pool({2, 8, 8, 0, 0});
+
+        std::mutex stall_mu;
+        std::condition_variable stall_cv;
+        bool saw_parked = false;
+        bool release_stall = false;
+        std::atomic<bool> throw_admit{false};
+        std::atomic<bool> throw_fatal{false};
+        engine::Loop* loop_ptr = nullptr;
+
+        runtime.on_step_batch = [&](const models::BatchRequest&) {
+            if (loop_ptr == nullptr) return;
+            if (loop_ptr->stats().parked_requests >= 1) {
+                std::unique_lock<std::mutex> lk(stall_mu);
+                if (!saw_parked) {
+                    saw_parked = true;
+                    stall_cv.notify_all();
+                    stall_cv.wait(lk, [&] { return release_stall; });
+                }
+            }
+            if (throw_fatal.exchange(false, std::memory_order_acq_rel)) {
+                throw DeviceError(1, true, "injected fatal device error");
+            }
+        };
+        runtime.on_set_slot_modifiers = [&](int32_t, const Sampling&, std::span<const int32_t>) {
+            if (throw_admit.load(std::memory_order_acquire) && loop_ptr != nullptr &&
+                loop_ptr->stats().parked_requests >= 1) {
+                throw std::runtime_error("injected admit_one failure");
+            }
+        };
+
+        QueuedBurst gate(runtime, {.prefill_chunk_tokens = 64,
+                                   .min_park_tokens = 64,
+                                   .idle_vmm_reclaim_ms = 0});
+        loop_ptr = gate.loop.get();
+        auto& loop = *gate.loop;
+
+        std::atomic<uint8_t> cancel_a{0};
+        std::atomic<uint8_t> cancel_b{0};
+        const std::vector<int32_t> pa(64, 11);
+        const std::vector<int32_t> pb(64, 22);
+
+        auto fut_a = std::async(std::launch::async, [&] {
+            return loop.generate(Prompt{.ids = pa}, 24, Sampling{}, {}, sink, CancelToken{&cancel_a});
+        });
+        auto fut_b = std::async(std::launch::async, [&] {
+            return loop.generate(Prompt{.ids = pb}, 24, Sampling{}, {}, sink, CancelToken{&cancel_b});
+        });
+
+        gate.resume(2);
+        {
+            std::unique_lock<std::mutex> lk(stall_mu);
+            const bool ok =
+                stall_cv.wait_for(lk, std::chrono::seconds(5), [&] { return saw_parked; });
+            SEPPIA_TEST_CHECK(ok);
+        }
+
+        const engine::LoopStats st_parked = loop.stats();
+        SEPPIA_TEST_EQ(st_parked.parked_requests, 1);
+        SEPPIA_TEST_CHECK(st_parked.preemptions >= 1u);
+
+        std::thread stopper;
+        if (mode == ParkedExit::cancel_while_parked) {
+            cancel_a.store(static_cast<uint8_t>(CancelReason::client_disconnect),
+                           std::memory_order_release);
+            cancel_b.store(static_cast<uint8_t>(CancelReason::client_disconnect),
+                           std::memory_order_release);
+        } else if (mode == ParkedExit::fail_admit_front) {
+            throw_admit.store(true, std::memory_order_release);
+        } else if (mode == ParkedExit::fatal_device_error) {
+            throw_fatal.store(true, std::memory_order_release);
+        } else if (mode == ParkedExit::loop_stop) {
+            stopper = std::thread([&] { loop.stop(); });
+        }
+
+        {
+            std::lock_guard<std::mutex> lk(stall_mu);
+            release_stall = true;
+        }
+        stall_cv.notify_all();
+
+        int ok_count = 0;
+        int err_count = 0;
+        int cancel_count = 0;
+        for (auto* f : {&fut_a, &fut_b}) {
+            try {
+                const GenerateStats gs = f->get();
+                if (gs.finish == FinishReason::cancelled) ++cancel_count;
+                else ++ok_count;
+            } catch (...) {
+                ++err_count;
+            }
+        }
+        if (stopper.joinable()) stopper.join();
+
+        SEPPIA_TEST_EQ(loop.stats().parked_requests, 0);
+        if (mode == ParkedExit::repromote) {
+            SEPPIA_TEST_EQ(ok_count, 2);
+            SEPPIA_TEST_EQ(err_count, 0);
+        } else if (mode == ParkedExit::cancel_while_parked) {
+            SEPPIA_TEST_CHECK(cancel_count >= 1);
+            SEPPIA_TEST_EQ(err_count, 0);
+        } else if (mode == ParkedExit::fail_admit_front) {
+            SEPPIA_TEST_EQ(ok_count, 1);
+            SEPPIA_TEST_EQ(err_count, 1);
+        } else if (mode == ParkedExit::fatal_device_error) {
+            SEPPIA_TEST_CHECK(!loop.is_healthy());
+            SEPPIA_TEST_EQ(err_count, 2);
+        } else if (mode == ParkedExit::loop_stop) {
+            SEPPIA_TEST_CHECK(cancel_count + ok_count + err_count == 2);
+        }
+        loop.kv_pool().verify_invariants();
+    }
+
+    {
+        FakeBatchRuntime runtime(make_spec(3, 8), 512);
+        runtime.init_batch_pool({3, 8, 8, 0, 0});
+
+        engine::Loop* loop_ptr = nullptr;
+        std::atomic<int> max_parked_seen{0};
+        std::atomic<bool> saw_negative{false};
+        runtime.on_step_batch = [&](const models::BatchRequest&) {
+            if (loop_ptr == nullptr) return;
+            const int p = loop_ptr->stats().parked_requests;
+            if (p < 0) saw_negative.store(true, std::memory_order_release);
+            int cur = max_parked_seen.load(std::memory_order_relaxed);
+            while (p > cur && !max_parked_seen.compare_exchange_weak(cur, p)) {}
+        };
+
+        QueuedBurst gate(runtime, {.prefill_chunk_tokens = 48,
+                                   .min_park_tokens = 48,
+                                   .idle_vmm_reclaim_ms = 0});
+        loop_ptr = gate.loop.get();
+        auto& loop = *gate.loop;
+
+        std::array<std::future<GenerateStats>, 3> futs{};
+        for (int i = 0; i < 3; ++i) {
+            futs[static_cast<std::size_t>(i)] = std::async(std::launch::async, [&, i] {
+                const std::vector<int32_t> p(48, 30 + i);
+                return loop.generate(Prompt{.ids = p}, 32, Sampling{}, {}, sink);
+            });
+        }
+        gate.resume(3);
+        for (auto& f : futs) {
+            const GenerateStats gs = f.get();
+            SEPPIA_TEST_EQ(gs.generated_tokens, 32);
+        }
+        SEPPIA_TEST_CHECK(!saw_negative.load(std::memory_order_acquire));
+        SEPPIA_TEST_CHECK(max_parked_seen.load(std::memory_order_acquire) >= 1);
+        SEPPIA_TEST_CHECK(max_parked_seen.load(std::memory_order_acquire) <= 2);
+        SEPPIA_TEST_CHECK(loop.stats().preemptions >= 2u);
+        SEPPIA_TEST_EQ(loop.stats().parked_requests, 0);
+        loop.kv_pool().verify_invariants();
+    }
+
+    {
+        FakeBatchRuntime runtime(make_spec(4, 10), 512);
+        runtime.init_batch_pool({4, 10, 10, 0, 0});
+        engine::Loop loop(runtime, nullptr, nullptr,
+                          {.prefill_chunk_tokens = 48,
+                           .min_park_tokens = 48,
+                           .idle_vmm_reclaim_ms = 0});
+
+        constexpr int k_threads = 8;
+        std::barrier start_gate(k_threads);
+        std::atomic<bool> out_of_range{false};
+        std::vector<std::thread> workers;
+        workers.reserve(k_threads);
+        for (int t = 0; t < k_threads; ++t) {
+            workers.emplace_back([&, t] {
+                start_gate.arrive_and_wait();
+                for (int iter = 0; iter < 4; ++iter) {
+                    std::atomic<uint8_t> cflag{0};
+                    const std::vector<int32_t> p(48, 100 + t * 10 + iter);
+                    const int gen_toks = (t % 3 == 0 && iter == 1) ? 8 : 24;
+                    int seen = 0;
+                    (void)loop.generate(
+                        Prompt{.ids = p}, gen_toks, Sampling{}, {},
+                        [&](std::span<const int32_t> chunk) {
+                            const int pk = loop.stats().parked_requests;
+                            if (pk < 0 || pk > k_threads) {
+                                out_of_range.store(true, std::memory_order_release);
+                            }
+                            seen += static_cast<int>(chunk.size());
+                            if (t % 4 == 0 && iter == 2 && seen >= 4) {
+                                cflag.store(static_cast<uint8_t>(CancelReason::client_disconnect),
+                                            std::memory_order_release);
+                                return false;
+                            }
+                            return true;
+                        },
+                        CancelToken{&cflag});
+                }
+            });
+        }
+        for (auto& w : workers) w.join();
+        SEPPIA_TEST_CHECK(!out_of_range.load(std::memory_order_acquire));
+        SEPPIA_TEST_EQ(loop.stats().parked_requests, 0);
+        loop.kv_pool().verify_invariants();
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -9561,5 +9791,6 @@ int main() {
         test_loan_before_enqueue_race();
         test_tight_vram_checkpoint_slots_bind_pool_never_throws();
         test_issue568_idle_and_vision_reclaim_strict_proof();
+        test_issue567_parked_gauge_all_6_exits_double_preempt_and_tsan();
     });
 }

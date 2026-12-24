@@ -73,6 +73,7 @@ struct LoopStats {
     int max_slots = 1;
     int used_ctx_tokens = 0;
     uint64_t preemptions = 0;
+    int parked_requests = 0;
     KvPoolStats kv{};
     int moe_cache_live_slots = 0;
     int moe_cache_max_slots = 0;
@@ -349,6 +350,7 @@ class Loop {
     bool check_device_fatal_noexcept() const noexcept;
     void worker_tick();
     void handle_control_cmds();
+    void sync_waiting_gauges_locked() noexcept;
     void try_admit_waiting();
     bool admit_one(std::shared_ptr<Request> req);
     SplitPlan plan_prefill_split(const ActiveReq& active_req, int max_chunk_tokens) const noexcept;
@@ -476,6 +478,7 @@ class Loop {
     LiveRateWindow decode_rate_window_{};
 
     std::atomic<int> waiting_count_{0};
+    std::atomic<int> parked_request_count_{0};
     std::atomic<int> active_request_count_{0};
     std::atomic<int> max_active_slots_{1};
     std::atomic<bool> fatal_device_error_{false};

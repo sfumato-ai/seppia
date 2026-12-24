@@ -1266,7 +1266,7 @@ void Loop::commit_batch_results(std::span<const std::size_t> decode_indices,
             {
                 std::lock_guard lock(mu_);
                 waiting_.push_front(req);
-                waiting_count_.store(static_cast<int>(waiting_.size()), std::memory_order_release);
+                sync_waiting_gauges_locked();
             }
             for (std::size_t idx = 0; idx < active_.size(); ++idx) {
                 if (active_[idx].get() == target) {

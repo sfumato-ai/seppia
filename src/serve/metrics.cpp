@@ -640,6 +640,10 @@ std::string Metrics::render_prometheus(const ModelRouter* router,
     append_header(out, "seppia_requests_running", "Number of currently running requests per model.",
                   "gauge");
     append_header(out, "seppia_requests_waiting", "Number of waiting requests per model.", "gauge");
+    append_header(out, "seppia_requests_parked",
+                  "Current number of running requests temporarily preempted (KV-parked) and awaiting "
+                  "KV re-promotion.",
+                  "gauge");
     append_header(out, "seppia_requests_running_peak", "Peak concurrent running requests per model.",
                   "gauge");
     append_header(out, "seppia_requests_waiting_peak", "Peak queued waiting requests per model.",
@@ -670,8 +674,10 @@ std::string Metrics::render_prometheus(const ModelRouter* router,
         const int moe_max = s.live.has_value() ? s.live->moe_cache_max_slots : 0;
         const int kv_mapped = s.live.has_value() ? s.live->kv_mapped_pages : 0;
         const int kv_reserved = s.live.has_value() ? s.live->kv_reserved_pages : 0;
+        const int parked = s.live.has_value() ? std::max(0, s.live->parked_requests) : 0;
         out += "seppia_requests_running{model=\"" + m + "\"} " + std::to_string(s.queue.running) +
                "\nseppia_requests_waiting{model=\"" + m + "\"} " + std::to_string(s.queue.waiting) +
+               "\nseppia_requests_parked{model=\"" + m + "\"} " + std::to_string(parked) +
                "\nseppia_requests_running_peak{model=\"" + m + "\"} " +
                std::to_string(c->running_peak.load(std::memory_order_relaxed)) +
                "\nseppia_requests_waiting_peak{model=\"" + m + "\"} " +

@@ -907,6 +907,7 @@ class LiveEngine final : public Engine {
             out.batch_size_max = std::max(1, ls.max_slots);
             out.used_ctx_tokens = ls.used_ctx_tokens;
             out.preemptions = ls.preemptions;
+            out.parked_requests = ls.parked_requests;
             out.live_prefill_tok_s = ls.live_prefill_tok_s;
             out.live_decode_tok_s = ls.live_decode_tok_s;
             out.moe_cache_live_slots = ls.moe_cache_live_slots;
@@ -1147,6 +1148,7 @@ class LiveEngine final : public Engine {
             cached_stats_.batch_size_current = ls.active_slots;
             cached_stats_.batch_size_max = std::max(1, ls.max_slots);
             cached_stats_.preemptions = ls.preemptions;
+            cached_stats_.parked_requests = ls.parked_requests;
         }
         if (store_) cached_stats_.parking = store_->stats();
         if (runtime_) {

@@ -448,6 +448,7 @@ struct LiveStats {
     int batch_size_current = 0;
     int batch_size_max = 1;
     uint64_t preemptions = 0;
+    int parked_requests = 0;
     PerfGates perf_gates{};
     SpillStats spill{};
     std::vector<LoraAdapterInfo> active_loras;
