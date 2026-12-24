@@ -363,10 +363,10 @@ struct FusedColG32Scratch {
 };
 static_assert(std::is_trivially_copyable_v<FusedColG32Scratch>);
 
-inline int gather_col_g32_active_cols(const uint8_t* grp_cols, int half_d,
-                                      const float (&act_row)[k_mxfp4_qk], uint32_t mask,
-                                      const uint8_t* (&col_ptrs)[k_mxfp4_qk],
-                                      float (&act_vals)[k_mxfp4_qk]) noexcept {
+static inline int gather_col_g32_active_cols(const uint8_t* grp_cols, int half_d,
+                                             const float (&act_row)[k_mxfp4_qk], uint32_t mask,
+                                             const uint8_t* (&col_ptrs)[k_mxfp4_qk],
+                                             float (&act_vals)[k_mxfp4_qk]) noexcept {
     int count = 0;
     while (mask != 0u) {
         const int k = std::countr_zero(mask);
@@ -378,8 +378,8 @@ inline int gather_col_g32_active_cols(const uint8_t* grp_cols, int half_d,
     return count;
 }
 
-inline int gather_active_tokens(const uint32_t (&nz_mask_t)[k_spill_tile_nt], int nt, int k,
-                                int (&active_ts)[k_spill_tile_nt]) noexcept {
+static inline int gather_active_tokens(const uint32_t (&nz_mask_t)[k_spill_tile_nt], int nt, int k,
+                                       int (&active_ts)[k_spill_tile_nt]) noexcept {
     int count = 0;
     const uint32_t k_bit = uint32_t{1} << static_cast<unsigned>(k);
     for (int t = 0; t < nt; ++t) {
@@ -388,8 +388,8 @@ inline int gather_active_tokens(const uint32_t (&nz_mask_t)[k_spill_tile_nt], in
     return count;
 }
 
-inline int gather_flagged_tokens(const bool (&flags)[k_spill_tile_nt], int nt,
-                                 int (&out_ts)[k_spill_tile_nt]) noexcept {
+static inline int gather_flagged_tokens(const bool (&flags)[k_spill_tile_nt], int nt,
+                                        int (&out_ts)[k_spill_tile_nt]) noexcept {
     int count = 0;
     for (int t = 0; t < nt; ++t) {
         if (flags[t]) out_ts[count++] = t;
