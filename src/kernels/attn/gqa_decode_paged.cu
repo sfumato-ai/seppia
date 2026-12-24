@@ -1625,17 +1625,22 @@ void run_gqa_decode_paged_hd(const GqaDecodePaged& a, bool use_dense_slot, int m
     const int q_groups = math::ceil_div(a.shape.gqa(), 8);
     dispatch_gqa_format(a.format, [&](auto tag) {
         using Tag = decltype(tag);
-        if (use_dense_slot) {
-            constexpr std::size_t k_smem =
-                static_cast<std::size_t>(GqaTcDenseMSmem<Tag::k_is_seal, HeadDim>::k_bytes);
-            auto fn = gqa_decode_paged_dense_m_kernel<Tag, HeadDim>;
-            set_dynamic_smem_once(fn, k_smem);
-            const dim3 grid(static_cast<unsigned>(splits),
-                            static_cast<unsigned>(a.shape.kv_heads),
-                            static_cast<unsigned>(a.bucket_slots * m_groups * q_groups));
-            CUDA_CHECK(pdl_launch(fn, grid, dim3(k_dm_nt), k_smem, cu_stream, use_pdl, a, splits,
-                                  m_groups, scale_log2e, partials, 0u));
-        } else {
+        bool launched_dense = false;
+        if constexpr (Tag::k_is_seal) {
+            if (use_dense_slot) {
+                constexpr std::size_t k_smem =
+                    static_cast<std::size_t>(GqaTcDenseMSmem<Tag::k_is_seal, HeadDim>::k_bytes);
+                auto fn = gqa_decode_paged_dense_m_kernel<Tag, HeadDim>;
+                set_dynamic_smem_once(fn, k_smem);
+                const dim3 grid(static_cast<unsigned>(splits),
+                                static_cast<unsigned>(a.shape.kv_heads),
+                                static_cast<unsigned>(a.bucket_slots * m_groups * q_groups));
+                CUDA_CHECK(pdl_launch(fn, grid, dim3(k_dm_nt), k_smem, cu_stream, use_pdl, a,
+                                      splits, m_groups, scale_log2e, partials, 0u));
+                launched_dense = true;
+            }
+        }
+        if (!launched_dense) {
             auto fn = gqa_decode_paged_tc_kernel<Tag, HeadDim>;
             set_smem_carveout_once(fn);
             const dim3 grid(static_cast<unsigned>(a.max_rows * q_groups),

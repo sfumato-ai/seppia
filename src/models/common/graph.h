@@ -186,15 +186,23 @@ GraphCaptureResult prepare_graph(GraphCache<Key, Payload, MaxEntries>& cache, co
         next.graph.instantiate(stream);
         next.graph.launch(stream);
     } catch (const cuda::Error& error) {
-        if (mode != GraphUse::replay || cache.preparing || !detail::is_capture_exception(error)) throw;
-        (void)cudaGetLastError();
-        next.graph.reset();
-        return {GraphReplay::fallback, cudaGetErrorName(cudaErrorStreamCaptureUnsupported)};
+        if constexpr (mode != GraphUse::replay) {
+            throw;
+        } else {
+            if (cache.preparing || !detail::is_capture_exception(error)) throw;
+            (void)cudaGetLastError();
+            next.graph.reset();
+            return {GraphReplay::fallback, cudaGetErrorName(cudaErrorStreamCaptureUnsupported)};
+        }
     } catch (const admission::Exhausted&) {
-        if (mode != GraphUse::replay || cache.preparing) throw;
-        next.graph.reset();
-        cuda::trim_graph_mem_pool(stream);
-        return {GraphReplay::fallback, "vram_pressure"};
+        if constexpr (mode != GraphUse::replay) {
+            throw;
+        } else {
+            if (cache.preparing) throw;
+            next.graph.reset();
+            cuda::trim_graph_mem_pool(stream);
+            return {GraphReplay::fallback, "vram_pressure"};
+        }
     }
 
     cache.touch(next);

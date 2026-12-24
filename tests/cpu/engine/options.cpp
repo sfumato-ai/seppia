@@ -2775,8 +2775,9 @@ void test_planned_drafter_runtime_contract() {
                     SEPPIA_TEST_EQ(preview.at("shape").at("prefill_chunk_tokens"),
                                    cfg.profile.prefill_chunk_tokens);
                     const auto& printed = json.at("spec");
-                    SEPPIA_TEST_EQ(printed.at("kind"), draft::name_of(expected));
-                    SEPPIA_TEST_EQ(printed.at("drafter_format"), weights::name_of(fmt));
+                    SEPPIA_TEST_EQ(printed.at("kind").get<std::string>(), draft::name_of(expected));
+                    SEPPIA_TEST_EQ(printed.at("drafter_format").get<std::string>(),
+                                   weights::name_of(fmt));
                     SEPPIA_TEST_EQ(printed.at("max_verify_nodes"), settings.max_verify_nodes);
                     SEPPIA_TEST_EQ(printed.at("summary"), spec.label);
                 }
