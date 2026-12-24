@@ -384,6 +384,66 @@ void test_pruned_head_ordering_and_non_silent_oom() {
     perf::state().reset();
 }
 
+void test_windows_live_pin_budget_no_cliff_and_commit_bound() {
+    std::size_t prev_win = 0;
+    for (std::size_t total_gib : {16u, 32u, 48u, 64u, 128u, 256u, 512u}) {
+        const std::size_t total = total_gib * k_gib;
+        const std::size_t avail = total - 8 * k_gib;
+        const HostMemInfo wm{total, avail, avail, 0};
+        const std::size_t limit = default_host_pin_limit_bytes(total, true);
+        const std::size_t got =
+            vram::probe_host_budget(wm, 0, limit, 2 * k_gib, false, true, false);
+        SEPPIA_TEST_CHECK(got >= prev_win);
+        SEPPIA_TEST_CHECK(got <= limit);
+        prev_win = got;
+    }
+
+    std::size_t prev_linux = 0;
+    for (std::size_t total_gib : {32u, 64u, 128u, 512u}) {
+        const std::size_t total = total_gib * k_gib;
+        const std::size_t avail = total - 8 * k_gib;
+        const HostMemInfo lm{total, avail, avail, 0};
+        const std::size_t limit = default_host_pin_limit_bytes(total, false);
+        const std::size_t got =
+            vram::probe_host_budget(lm, 0, limit, 1 * k_gib, false, false, false);
+        SEPPIA_TEST_CHECK(got >= prev_linux);
+        SEPPIA_TEST_CHECK(got <= limit);
+        prev_linux = got;
+    }
+
+    const HostMemInfo win48{48 * k_gib, 40 * k_gib, 44 * k_gib, 0};
+    SEPPIA_TEST_EQ(vram::probe_host_budget(win48, 0, 24 * k_gib, 2 * k_gib, false, true, false),
+                   24 * k_gib);
+    SEPPIA_TEST_EQ(vram::probe_host_budget(win48, 0, 48 * k_gib, 2 * k_gib, true, true, false),
+                   32 * k_gib);
+
+    const HostMemInfo win64_commit_tight{64 * k_gib, 56 * k_gib, 10 * k_gib, 0};
+    SEPPIA_TEST_EQ(
+        vram::probe_host_budget(win64_commit_tight, 0, 32 * k_gib, 2 * k_gib, false, true, false),
+        10 * k_gib - 4352 * k_mib);
+
+    const HostMemInfo win128{128 * k_gib, 100 * k_gib, 110 * k_gib, 0};
+    SEPPIA_TEST_EQ(vram::probe_host_budget(win128, 0, 64 * k_gib, 2 * k_gib, false, true, false),
+                   64 * k_gib);
+
+    const HostMemInfo commit_zero{64 * k_gib, 56 * k_gib, 4352 * k_mib, 0};
+    SEPPIA_TEST_EQ(vram::probe_host_budget(commit_zero, 0, 32 * k_gib, 2 * k_gib, false, true, false),
+                   std::size_t{0});
+    const HostMemInfo avail_zero{64 * k_gib, 8 * k_gib, 56 * k_gib, 0};
+    SEPPIA_TEST_EQ(vram::probe_host_budget(avail_zero, 0, 32 * k_gib, 2 * k_gib, false, true, false),
+                   std::size_t{0});
+    SEPPIA_TEST_EQ(vram::probe_host_budget(win48, 24 * k_gib, 24 * k_gib, 2 * k_gib, false, true, false),
+                   std::size_t{0});
+    SEPPIA_TEST_EQ(vram::probe_host_budget(win48, 0, 24 * k_gib, 2 * k_gib, false, true, true),
+                   std::size_t{0});
+    SEPPIA_TEST_EQ(vram::host_pin_headroom_bytes(0, 2 * k_gib, true), std::size_t{0});
+    SEPPIA_TEST_EQ(vram::host_pin_headroom_bytes(2 * k_gib, 0, true), 512 * k_mib);
+
+    constexpr std::size_t k_max = std::numeric_limits<std::size_t>::max();
+    const HostMemInfo max_mem{k_max, k_max, k_max, 0};
+    SEPPIA_TEST_CHECK(vram::probe_host_budget(max_mem, 0, k_max, 2 * k_gib, false, true, false) > 0);
+}
+
 void test_host_pin_headroom_ssot() {
     SEPPIA_TEST_EQ(vram::host_pin_headroom_bytes(64 * k_gib, 2 * k_gib, false), 4352 * k_mib);
     SEPPIA_TEST_EQ(vram::host_pin_headroom_bytes(16 * k_gib, 1 * k_gib, false), 2 * k_gib);
@@ -403,6 +463,7 @@ int main() {
         test_host_kv_budget_matrix();
         test_host_kv_budget_matrix_8_thread_concurrent();
         test_pruned_head_ordering_and_non_silent_oom();
+        test_windows_live_pin_budget_no_cliff_and_commit_bound();
         test_host_pin_headroom_ssot();
     });
 }

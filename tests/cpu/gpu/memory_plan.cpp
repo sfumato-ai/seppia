@@ -266,19 +266,18 @@ void test_layer1_vram_and_host_budget() {
         const std::size_t limit = default_host_pin_limit_bytes(total, true);
         const std::size_t got =
             vram::probe_host_budget(wm, 0, limit, 2 * k_gib, false, true, false);
-        if (total <= 48 * k_gib) {
-            SEPPIA_TEST_CHECK(got <= 16 * k_gib);
-        } else {
+        SEPPIA_TEST_CHECK(got <= limit);
+        if (total >= 48 * k_gib) {
             SEPPIA_TEST_CHECK(got > 16 * k_gib);
         }
     }
     {
         const HostMemInfo wm{32 * k_gib, 28 * k_gib, 28 * k_gib, 0};
-        const std::size_t no_ov =
-            vram::probe_host_budget(wm, 0, 20 * k_gib, 2 * k_gib, false, true, false);
+        const std::size_t default_cap =
+            vram::probe_host_budget(wm, 0, 16 * k_gib, 2 * k_gib, false, true, false);
         const std::size_t with_ov =
             vram::probe_host_budget(wm, 0, 20 * k_gib, 2 * k_gib, true, true, false);
-        SEPPIA_TEST_CHECK(with_ov > no_ov);
+        SEPPIA_TEST_CHECK(with_ov > default_cap);
         SEPPIA_TEST_EQ(with_ov, 20 * k_gib);
     }
 }

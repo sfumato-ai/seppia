@@ -583,21 +583,20 @@ void test_invariant1_combinatorial_conservation(CheckLog& log,
         const std::size_t limit = default_host_pin_limit_bytes(total, true);
         const std::size_t got =
             vram::probe_host_budget(wm, 0, limit, 2 * k_gib, false, true, false);
-        if (total <= 48 * k_gib) {
-            log.check(got <= 16 * k_gib, "inv1_host_budget",
-                      "Win " + std::to_string(total / k_gib) + "G pin budget exceeded 16G cap");
-        } else {
+        log.check(got <= limit, "inv1_host_budget",
+                  "Win " + std::to_string(total / k_gib) + "G pin budget exceeded pin limit");
+        if (total >= 48 * k_gib) {
             log.check(got > 16 * k_gib, "inv1_host_budget",
                       "Win " + std::to_string(total / k_gib) + "G pin budget stuck <= 16G");
         }
     }
     {
         const HostMemInfo wm{32 * k_gib, 28 * k_gib, 28 * k_gib, 0};
-        const std::size_t no_ov =
-            vram::probe_host_budget(wm, 0, 20 * k_gib, 2 * k_gib, false, true, false);
+        const std::size_t default_cap =
+            vram::probe_host_budget(wm, 0, 16 * k_gib, 2 * k_gib, false, true, false);
         const std::size_t with_ov =
             vram::probe_host_budget(wm, 0, 20 * k_gib, 2 * k_gib, true, true, false);
-        log.check(with_ov > no_ov && with_ov == 20 * k_gib, "inv1_host_budget",
+        log.check(with_ov > default_cap && with_ov == 20 * k_gib, "inv1_host_budget",
                   "Win override did not unlock explicit host pin cap");
     }
 
