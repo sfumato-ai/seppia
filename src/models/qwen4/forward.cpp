@@ -1353,7 +1353,7 @@ HcPrefillCache Qwen4Runtime::init_hc_prefill_cache(nn::Ctx& c, int tokens) const
         const LayerWeights& lw = weights_->layers[static_cast<std::size_t>(il)];
         if (!check_hc(lw.hc_attn, true) || !check_hc(lw.hc_mlp, true)) return {};
     }
-    if (num_taps_ > 0 && !check_hc(weights_->hc_head, false)) return {};
+    if (!check_hc(weights_->hc_head, false)) return {};
 
     const int hc_dim = hc_count * hidden;
     HcPrefillCache cache{};

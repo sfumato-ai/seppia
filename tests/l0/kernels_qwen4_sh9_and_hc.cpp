@@ -1,6 +1,8 @@
 #include "l0_quant_helpers.h"
 
 #include "core/convert.h"
+#include "core/os.h"
+#include "kernels/blas/blas.h"
 #include "kernels/dense/dense.h"
 #include "kernels/moe/moe.h"
 #include "models/common/graph.h"
@@ -9,6 +11,7 @@
 #include "nn/ctx.h"
 #include "nn/linear.h"
 #include "nn/moe.h"
+#include "seppia/draft.h"
 
 #include <cuda_bf16.h>
 
@@ -18,6 +21,10 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <sstream>
+#include <string>
 #include <vector>
 
 using namespace seppia;
@@ -385,16 +392,351 @@ bool test_wide_hc_t9_to_63_and_multilayer_cache(const GpuContext& ctx, Rng& rng)
     return true;
 }
 
+struct StEntry {
+    std::string name;
+    std::string dtype;
+    std::vector<int64_t> shape;
+    std::vector<std::byte> bytes;
+};
+
+void write_safetensors_raw(const std::filesystem::path& path, const std::vector<StEntry>& entries) {
+    std::ostringstream hdr;
+    hdr << "{";
+    std::size_t off = 0;
+    for (std::size_t i = 0; i < entries.size(); ++i) {
+        const StEntry& e = entries[i];
+        if (i > 0) hdr << ",";
+        hdr << "\"" << e.name << "\":{\"dtype\":\"" << e.dtype << "\",\"shape\":[";
+        for (std::size_t d = 0; d < e.shape.size(); ++d) {
+            if (d > 0) hdr << ",";
+            hdr << e.shape[d];
+        }
+        hdr << "],\"data_offsets\":[" << off << "," << (off + e.bytes.size()) << "]}";
+        off += e.bytes.size();
+    }
+    hdr << "}";
+    const std::string hdr_str = hdr.str();
+    const uint64_t hdr_len = static_cast<uint64_t>(hdr_str.size());
+    std::ofstream out(path, std::ios::binary | std::ios::trunc);
+    out.write(reinterpret_cast<const char*>(&hdr_len), 8);
+    out.write(hdr_str.data(), static_cast<std::streamsize>(hdr_str.size()));
+    for (const StEntry& e : entries) {
+        out.write(reinterpret_cast<const char*>(e.bytes.data()),
+                  static_cast<std::streamsize>(e.bytes.size()));
+    }
+}
+
+StEntry make_st_bf16(const std::string& name, std::vector<int64_t> shape, float amp, uint32_t salt) {
+    std::size_t n = 1;
+    for (int64_t d : shape) n *= static_cast<std::size_t>(d);
+    std::vector<std::byte> b(n * 2);
+    for (std::size_t i = 0; i < n; ++i) {
+        const float v = amp * std::sin(static_cast<float>((i * 5 + salt) % 257) * 0.17f);
+        const uint16_t h = seppia::f32_to_bf16(v);
+        std::memcpy(b.data() + i * 2, &h, 2);
+    }
+    return {name, "BF16", std::move(shape), std::move(b)};
+}
+
+StEntry make_st_f32(const std::string& name, std::vector<int64_t> shape, float val) {
+    std::size_t n = 1;
+    for (int64_t d : shape) n *= static_cast<std::size_t>(d);
+    std::vector<std::byte> b(n * 4);
+    for (std::size_t i = 0; i < n; ++i) std::memcpy(b.data() + i * 4, &val, 4);
+    return {name, "F32", std::move(shape), std::move(b)};
+}
+
+void append_exl3_module(std::vector<StEntry>& ts, const std::string& stem, int rows, int cols,
+                        int bits, uint32_t salt) {
+    const int kt = cols / 16;
+    const int nt = rows / 16;
+    const std::size_t tr_elems = static_cast<std::size_t>(kt) * nt * (bits * 16);
+    std::vector<std::byte> tr_b(tr_elems * 2);
+    for (std::size_t i = 0; i < tr_elems; ++i) {
+        const int16_t v = static_cast<int16_t>(((i * 37 + salt * 13) & 0xFFFFu) ^ 0x5A3Cu);
+        std::memcpy(tr_b.data() + i * 2, &v, 2);
+    }
+    std::vector<std::byte> suh_b(static_cast<std::size_t>(cols) * 2);
+    std::vector<std::byte> svh_b(static_cast<std::size_t>(rows) * 2);
+    const uint16_t one_f16 = 0x3C00u;
+    const uint16_t sc_f16 = 0x2800u;
+    for (int c = 0; c < cols; ++c) std::memcpy(suh_b.data() + static_cast<std::size_t>(c) * 2, &one_f16, 2);
+    for (int r = 0; r < rows; ++r) std::memcpy(svh_b.data() + static_cast<std::size_t>(r) * 2, &sc_f16, 2);
+    std::vector<std::byte> mcg_b(4);
+    const uint32_t mcg = weights::k_exl3_mcg_mult;
+    std::memcpy(mcg_b.data(), &mcg, 4);
+
+    ts.push_back({stem + ".trellis", "I16", {kt, nt, bits * 16}, std::move(tr_b)});
+    ts.push_back({stem + ".suh", "F16", {cols}, std::move(suh_b)});
+    ts.push_back({stem + ".svh", "F16", {rows}, std::move(svh_b)});
+    ts.push_back({stem + ".mcg", "I32", {}, std::move(mcg_b)});
+}
+
+class TapControlDrafter final : public draft::Drafter {
+  public:
+    draft::Kind kind() const noexcept override { return draft::Kind::dflash2; }
+    std::string_view display_name() const noexcept override { return "tap_control"; }
+    bool has_taps() const noexcept override { return true; }
+    std::span<const int> requested_tap_layers() const noexcept override { return ids_; }
+    int last_tap_layer() const noexcept override { return 0; }
+    int max_tokens() const noexcept override { return 1; }
+    uint64_t fingerprint_hash() const noexcept override { return 1; }
+    draft::Proposal proposal_buffers() const noexcept override { return {}; }
+    void reset(Stream) override {}
+    void note_prompt(std::span<const int32_t>, const uint16_t*, int, Stream) override {}
+    draft::Proposal propose(int32_t, int, float, uint64_t, Stream) override { return {}; }
+    draft::Proposal advance(std::span<const int32_t>, const int32_t*, const uint16_t*, int, float,
+                            uint64_t, Stream) override {
+        return {};
+    }
+    void finish_round(std::span<const int32_t>, const int32_t*, const uint16_t*, int,
+                      Stream) override {}
+    void save_checkpoint(Stream) override {}
+    void restore_checkpoint(Stream) override {}
+    std::vector<ConstDeviceSpan> checkpoint_read_spans() const override { return {}; }
+    std::vector<DeviceSpan> checkpoint_write_spans() override { return {}; }
+    std::span<const int32_t> context_tokens() const noexcept override { return {}; }
+    bool adopt_checkpoint(std::span<const int32_t>, Stream) override { return true; }
+
+  private:
+    std::array<int, 1> ids_{0};
+};
+
+bool test_exl3_drafter_none_prefill_and_hc_head_parity(const GpuContext& ctx, bool fast) {
+    {
+        cuda::OwnedStream warm = cuda::OwnedStream::create();
+        kernels::blas::prewarm(0, warm.get());
+        cuda::sync_setup(warm.get());
+    }
+    seppia::test::VramScope vram;
+    const auto dir = std::filesystem::temp_directory_path() /
+                     ("seppia_q4_exl3_hc_" + std::to_string(os::process_id()));
+    struct DirCleanup {
+        std::filesystem::path root;
+        ~DirCleanup() noexcept {
+            std::error_code ec;
+            std::filesystem::remove_all(root, ec);
+        }
+    } cleanup{dir};
+    std::filesystem::create_directories(dir);
+
+    constexpr int k_hidden = 2048;
+    constexpr int k_hc = 4;
+    constexpr int k_hc_dim = k_hc * k_hidden;
+    constexpr int k_lr = 256;
+    constexpr int k_qh = 16;
+    constexpr int k_kvh = 2;
+    constexpr int k_hd = 256;
+    constexpr int k_idx_qh = 4;
+    constexpr int k_idx_kvh = 1;
+    constexpr int k_idx_hd = 128;
+    constexpr int k_experts = 8;
+    constexpr int k_top_k = 4;
+    constexpr int k_moe_inter = 128;
+    constexpr int k_sh_inter = 128;
+    constexpr int k_vocab = 256;
+
+    {
+        std::ostringstream cfg;
+        cfg << "{\n"
+            << "  \"architectures\": [\"Qwen4MoeForCausalLM\"],\n"
+            << "  \"model_type\": \"qwen4_moe\",\n"
+            << "  \"hidden_size\": " << k_hidden << ",\n"
+            << "  \"num_hidden_layers\": 1,\n"
+            << "  \"num_attention_heads\": " << k_qh << ",\n"
+            << "  \"num_key_value_heads\": " << k_kvh << ",\n"
+            << "  \"head_dim\": " << k_hd << ",\n"
+            << "  \"vocab_size\": " << k_vocab << ",\n"
+            << "  \"max_position_embeddings\": 8192,\n"
+            << "  \"full_attention_interval\": 1,\n"
+            << "  \"num_experts\": " << k_experts << ",\n"
+            << "  \"num_experts_per_tok\": " << k_top_k << ",\n"
+            << "  \"moe_intermediate_size\": " << k_moe_inter << ",\n"
+            << "  \"shared_expert_intermediate_size\": " << k_sh_inter << ",\n"
+            << "  \"hc_count\": " << k_hc << ",\n"
+            << "  \"hc_lowrank\": " << k_lr << ",\n"
+            << "  \"indexer_n_heads\": " << k_idx_qh << ",\n"
+            << "  \"indexer_kv_heads\": " << k_idx_kvh << ",\n"
+            << "  \"indexer_head_dim\": " << k_idx_hd << ",\n"
+            << "  \"indexer_compress_ratio\": 4,\n"
+            << "  \"indexer_budget\": 2048,\n"
+            << "  \"ple_layer_ids\": [],\n"
+            << "  \"rms_norm_eps\": 1e-6,\n"
+            << "  \"rope_theta\": 10000000.0\n"
+            << "}\n";
+        std::ofstream(dir / "config.json") << cfg.str();
+    }
+
+    std::vector<StEntry> ts;
+    ts.push_back(make_st_bf16("model.embed_tokens.weight", {k_vocab, k_hidden}, 0.08f, 1));
+    append_exl3_module(ts, "lm_head", k_vocab, k_hidden, 4, 2);
+
+    ts.push_back(make_st_f32("model.hyper_connection_mixer.hc_norm.weight", {k_hc_dim}, 0.0f));
+    ts.push_back(make_st_bf16("model.hyper_connection_mixer.input_mix_weight_down.weight",
+                              {k_lr, k_hc_dim}, 0.02f, 3));
+    ts.push_back(make_st_bf16("model.hyper_connection_mixer.input_mix_weight_up.weight",
+                              {k_hc_dim, k_lr}, 0.02f, 4));
+
+    const std::string lp = "model.layers.0.";
+    for (const std::string hc_name : {"attn_hyper_connection.", "mlp_hyper_connection."}) {
+        const uint32_t s = (hc_name[0] == 'a') ? 10u : 20u;
+        ts.push_back(make_st_f32(lp + hc_name + "hc_norm.weight", {k_hc_dim}, 0.0f));
+        ts.push_back(make_st_bf16(lp + hc_name + "input_mix_weight_down.weight", {k_lr, k_hc_dim},
+                                  0.02f, s + 1));
+        ts.push_back(make_st_bf16(lp + hc_name + "block_inject_weight.weight", {k_hc, k_hc_dim},
+                                  0.02f, s + 2));
+        ts.push_back(make_st_bf16(lp + hc_name + "input_mix_weight_up.weight", {k_hc_dim, k_lr},
+                                  0.02f, s + 3));
+    }
+
+    const std::string ap = lp + "self_attn.";
+    ts.push_back(make_st_bf16(ap + "q_proj.weight", {k_qh * k_hd * 2, k_hidden}, 0.02f, 31));
+    ts.push_back(make_st_bf16(ap + "k_proj.weight", {k_kvh * k_hd, k_hidden}, 0.02f, 32));
+    ts.push_back(make_st_bf16(ap + "v_proj.weight", {k_kvh * k_hd, k_hidden}, 0.02f, 33));
+    ts.push_back(make_st_bf16(ap + "o_proj.weight", {k_hidden, k_qh * k_hd}, 0.02f, 34));
+    ts.push_back(make_st_f32(ap + "q_norm.weight", {k_hd}, 0.0f));
+    ts.push_back(make_st_f32(ap + "k_norm.weight", {k_hd}, 0.0f));
+    ts.push_back(make_st_bf16(ap + "indexer.index_qk_proj.weight",
+                              {(k_idx_qh + k_idx_kvh) * k_idx_hd, k_hidden}, 0.02f, 35));
+    ts.push_back(make_st_f32(ap + "indexer.q_layernorm.weight", {k_idx_hd}, 0.0f));
+    ts.push_back(make_st_f32(ap + "indexer.k_layernorm.weight", {k_idx_hd}, 0.0f));
+
+    const std::string mp = lp + "mlp.";
+    ts.push_back(make_st_bf16(mp + "gate.weight", {k_experts, k_hidden}, 0.02f, 41));
+    for (int e = 0; e < k_experts; ++e) {
+        const std::string ep = mp + "experts." + std::to_string(e) + ".";
+        append_exl3_module(ts, ep + "gate_proj", k_moe_inter, k_hidden, 4, 100u + e * 3u);
+        append_exl3_module(ts, ep + "up_proj", k_moe_inter, k_hidden, 4, 101u + e * 3u);
+        append_exl3_module(ts, ep + "down_proj", k_hidden, k_moe_inter, 4, 102u + e * 3u);
+    }
+    ts.push_back(make_st_bf16(mp + "shared_expert.gate_proj.weight", {k_sh_inter, k_hidden}, 0.02f,
+                              51));
+    ts.push_back(make_st_bf16(mp + "shared_expert.up_proj.weight", {k_sh_inter, k_hidden}, 0.02f,
+                              52));
+    ts.push_back(make_st_bf16(mp + "shared_expert.down_proj.weight", {k_hidden, k_sh_inter}, 0.02f,
+                              53));
+    ts.push_back(make_st_bf16(mp + "shared_expert_gate.weight", {1, k_hidden}, 0.02f, 54));
+
+    write_safetensors_raw(dir / "model.safetensors", ts);
+
+    const int prefill_len = fast ? 512 : 4096;
+    std::vector<int32_t> prompt(static_cast<std::size_t>(prefill_len));
+    for (int i = 0; i < prefill_len; ++i) prompt[static_cast<std::size_t>(i)] = (i * 13 + 7) % k_vocab;
+    std::array<int32_t, 16> step_toks{};
+    for (int i = 0; i < 16; ++i) step_toks[static_cast<std::size_t>(i)] = (i * 17 + 3) % k_vocab;
+
+    ModelConfig synth = ModelConfig::qwen4_35b_a3b();
+    synth.hidden = k_hidden;
+    synth.num_layers = 1;
+    synth.num_visits = 1;
+    synth.full_visits = 1;
+    synth.sliding_visits = 0;
+    synth.q_heads = k_qh;
+    synth.kv_heads = k_kvh;
+    synth.head_dim = k_hd;
+    synth.inter_size = k_moe_inter;
+    synth.experts = k_experts;
+    synth.top_k = k_top_k;
+    synth.vocab_size = k_vocab;
+    synth.vocab_padded = k_vocab;
+    synth.shared_inter_size = k_sh_inter;
+    synth.hc_count = k_hc;
+    synth.hc_lowrank = k_lr;
+    synth.full_attn_interval = 1;
+    synth.indexer_q_heads = k_idx_qh;
+    synth.indexer_kv_heads = k_idx_kvh;
+    synth.indexer_head_dim = k_idx_hd;
+    synth.indexer_budget = 2048;
+    synth.indexer_compress_ratio = 4;
+    synth.ple_layer_idx = -1;
+    synth.max_position_embeddings = 8192;
+    synth.has_vision = false;
+    synth.has_mtp = false;
+
+    auto make_cfg = [&] {
+        models::RuntimeConfig cfg{};
+        cfg.model_path = dir;
+        cfg.model = synth;
+        cfg.facts = ctx.facts;
+        cfg.facts.cc_major = 8;
+        cfg.facts.cc_minor = 6;
+        cfg.facts.has_fp8 = false;
+        cfg.facts.has_pdl = false;
+        cfg.facts.has_block_scaled_mma = false;
+        cfg.profile.precision.dense = weights::DenseFormat::int8;
+        cfg.profile.precision.kv = kv::Format::int8;
+        cfg.profile.precision.paths = ctx.paths;
+        cfg.profile.precision.paths.pdl = gpu::PdlMode::off;
+        cfg.profile.prefill_chunk_tokens = fast ? 512 : 2048;
+        cfg.max_ctx_tokens = prefill_len + 64;
+        cfg.use_cuda_graphs = false;
+        return cfg;
+    };
+
+    {
+        const int pages = math::ceil_div(prefill_len + 64, kernels::attn::k_kv_page_tokens);
+        models::PoolConfig pool{};
+        pool.max_slots = 1;
+        pool.reserved_kv_pages = pages;
+        pool.initial_kv_pages = pages;
+        pool.max_spec_verify_rows = 16;
+        std::vector<int32_t> page_ids(static_cast<std::size_t>(pages));
+        for (int p = 0; p < pages; ++p) page_ids[static_cast<std::size_t>(p)] = p;
+
+        q4::Qwen4Runtime rt_none(make_cfg(), edit::Plan{});
+        q4::Qwen4Runtime rt_taps(make_cfg(), edit::Plan{});
+        rt_none.init_batch_pool(pool);
+        rt_taps.init_batch_pool(pool);
+        TapControlDrafter tap_drafter;
+        rt_taps.bind_drafter(&tap_drafter);
+
+        const auto pre_none = rt_none.prefill(
+            models::PrefillRequest{.tokens = prompt, .start_pos = 0, .slot_id = 0, .page_ids = page_ids});
+        const auto pre_taps = rt_taps.prefill(
+            models::PrefillRequest{.tokens = prompt, .start_pos = 0, .slot_id = 0, .page_ids = page_ids},
+            &tap_drafter);
+        std::vector<float> logits_pre_none(k_vocab), logits_pre_taps(k_vocab);
+        rt_none.copy_logits_to_host(pre_none.last_logits_dev, logits_pre_none);
+        rt_taps.copy_logits_to_host(pre_taps.last_logits_dev, logits_pre_taps);
+        for (float v : logits_pre_none) SEPPIA_TEST_CHECK(std::isfinite(v));
+        SEPPIA_TEST_CHECK(std::memcmp(logits_pre_none.data(), logits_pre_taps.data(),
+                                      logits_pre_none.size() * sizeof(float)) == 0);
+
+        const auto cont_none = rt_none.prefill(models::PrefillRequest{
+            .tokens = step_toks, .start_pos = prefill_len, .slot_id = 0, .page_ids = page_ids});
+        const auto cont_taps = rt_taps.prefill(
+            models::PrefillRequest{
+                .tokens = step_toks, .start_pos = prefill_len, .slot_id = 0, .page_ids = page_ids},
+            &tap_drafter);
+        std::vector<float> logits_cont_none(k_vocab), logits_cont_taps(k_vocab);
+        rt_none.copy_logits_to_host(cont_none.last_logits_dev, logits_cont_none);
+        rt_taps.copy_logits_to_host(cont_taps.last_logits_dev, logits_cont_taps);
+        for (float v : logits_cont_none) SEPPIA_TEST_CHECK(std::isfinite(v));
+        SEPPIA_TEST_CHECK(std::memcmp(logits_cont_none.data(), logits_cont_taps.data(),
+                                      logits_cont_none.size() * sizeof(float)) == 0);
+    }
+
+    vram.check_clean("qwen4_exl3_drafter_none_hc_head");
+    std::printf("PASS test_exl3_drafter_none_prefill_and_hc_head_parity (prefill=%d)\n",
+                prefill_len);
+    return true;
+}
+
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
     if (skip_without_gpu()) return seppia::test::k_skip_code;
-    return seppia::test::run("kernels_qwen4_sh9_and_hc", [] {
+    bool fast = false;
+    for (int i = 1; i < argc; ++i) {
+        if (std::strcmp(argv[i], "--fast") == 0) fast = true;
+    }
+    return seppia::test::run("kernels_qwen4_sh9_and_hc", [fast] {
         GpuContext ctx;
         Rng rng(202612183ULL);
         bool ok = true;
         ok &= test_sh9_hc_post_combine_pdl_and_graph_parity(ctx, rng);
         ok &= test_wide_hc_t9_to_63_and_multilayer_cache(ctx, rng);
+        ok &= test_exl3_drafter_none_prefill_and_hc_head_parity(ctx, fast);
         SEPPIA_TEST_CHECK(ok);
     });
 }
