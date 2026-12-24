@@ -63,7 +63,7 @@ int main() {{
         prof.precision.dense, false, seppia::weights::LayerOverrides{{}}, cfg);
     const seppia::kernels::MoeShape shape{{}};
     const uint64_t h = seppia::weights::hash(pol);
-    if (prof.ctx.tokens <= 0 || h == 0 || shape.hidden <= 0) {{
+    if ((!prof.ctx.is_uncapped_auto() && prof.ctx.tokens <= 0) || h == 0 || shape.hidden <= 0) {{
         return 1;
     }}
     std::printf("sdk_consumer_ok ctx=%d hash=%llu\\n",
