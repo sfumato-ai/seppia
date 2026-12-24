@@ -65,7 +65,11 @@ constexpr uint8_t step_row_bucket_for(int rows) noexcept {
     if (rows <= 24) return 24;
     if (rows <= 32) return 32;
     if (rows <= 48) return 48;
-    return 64;
+    if (rows <= 64) return 64;
+    if (rows <= 80) return 80;
+    if (rows <= 96) return 96;
+    if (rows <= 112) return 112;
+    return 128;
 }
 
 enum class StepHeadKind : uint8_t {

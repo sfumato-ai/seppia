@@ -2702,8 +2702,9 @@ void Qwen4Runtime::run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw,
             if (hc_cache != nullptr) hc_cache->valid = false;
             return;
         }
+        const bool spill_wave_decode = use_spill_moe && tokens > k_spill_max_decode_rows;
         cudaEvent_t down_ready = nullptr;
-        if (use_spill_moe) {
+        if (use_spill_moe && !spill_wave_decode) {
             weights_->spill_moe->record_layer_ring(lw.moe.spill_index, tokens, top_idx.data,
                                                    slot_idx.data,
                                                    reinterpret_cast<const uint16_t*>(x.data),
@@ -2728,7 +2729,24 @@ void Qwen4Runtime::run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw,
         const bool fused_nvfp4_hc_write =
             fused_nvfp4_combine && next_norm_w == nullptr && cvec_dir == nullptr &&
             hc_count == k_hc_count && shared_out.cols == hidden && shared_gate.cols == 1;
-        if (use_exl3_v2) {
+        if (spill_wave_decode) {
+            for (int row0 = 0; row0 < tokens; row0 += k_spill_max_decode_rows) {
+                const int wave = spill_decode_wave_rows(tokens, row0);
+                const std::size_t x_off =
+                    static_cast<std::size_t>(row0) * static_cast<std::size_t>(hidden);
+                const std::size_t k_off =
+                    static_cast<std::size_t>(row0) * static_cast<std::size_t>(shape.top_k);
+                weights_->spill_moe->record_layer_ring(
+                    lw.moe.spill_index, wave, top_idx.data + k_off, slot_idx.data + k_off,
+                    x_u16 + x_off, c.stream, use_pdl);
+                const nn::Tensor<const __nv_bfloat16> x_wave{x.data + x_off, wave, hidden};
+                moe.decode_chunked(c, x_wave, slot_idx.data + k_off, top_wts.data + k_off,
+                                   moe_acc.data + x_off, mws);
+                weights_->spill_moe->record_layer_merge(
+                    lw.moe.spill_index, wave, top_idx.data + k_off, top_wts.data + k_off,
+                    moe_acc.data + x_off, false, nullptr, 0, c.stream, use_pdl);
+            }
+        } else if (use_exl3_v2) {
             moe_slots_f32 = kernels::moe::exl3_up_down_slots(
                 x_u16, tokens, exec_idx, top_wts.data, lw.moe.experts, exl3_ws.data, exl3_ws.bytes,
                 mpol, c.stream, shape);

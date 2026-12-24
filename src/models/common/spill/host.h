@@ -21,6 +21,16 @@ namespace seppia::models {
 
 inline constexpr int k_max_pool_workers = 32;
 inline constexpr int k_spill_max_decode_rows = 32;
+
+constexpr int spill_decode_wave_count(int rows) noexcept {
+    return rows > 0 ? ((rows + k_spill_max_decode_rows - 1) / k_spill_max_decode_rows) : 0;
+}
+
+constexpr int spill_decode_wave_rows(int total_rows, int row_offset) noexcept {
+    if (row_offset < 0 || row_offset >= total_rows) return 0;
+    const int rem = total_rows - row_offset;
+    return rem < k_spill_max_decode_rows ? rem : k_spill_max_decode_rows;
+}
 inline constexpr int k_spill_tile_nt = 8;
 inline constexpr int k_spill_prefill_stage_wave_slots = 48;
 inline constexpr std::size_t k_spill_pe128_tail_tokens = 256;

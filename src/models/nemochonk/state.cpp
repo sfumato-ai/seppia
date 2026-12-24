@@ -569,8 +569,7 @@ BatchSpec NemochonkRuntime::batch_spec() const noexcept {
     const int reported_max_slots = st.batch_pool_initialized ? st.max_slots : 32;
     const int reported_ckpt_slots =
         st.batch_pool_initialized ? st.checkpoint_slots : (has_rec ? 16 : 0);
-    const int max_verify_cap =
-        weights_->spill_moe != nullptr ? k_spill_max_decode_rows : k_max_step_rows;
+    const int max_verify_cap = k_max_step_rows;
     const int reported_verify_rows =
         st.batch_pool_initialized ? std::min(st.batch_logits_rows, max_verify_cap) : max_verify_cap;
     return BatchSpec{

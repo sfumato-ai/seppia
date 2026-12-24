@@ -982,8 +982,9 @@ void Qwen35Runtime::run_moe_block(nn::Ctx& c, const MoeWeights& mw,
             hybrid_ops::mask_inactive_router_rows(top_idx.data, top_wts.data, tokens, shape.top_k,
                                                   active_rows_dev, c.stream);
         }
+        const bool spill_wave_decode = use_spill_moe && tokens > k_spill_max_decode_rows;
         cudaEvent_t down_ready = nullptr;
-        if (use_spill_moe) {
+        if (use_spill_moe && !spill_wave_decode) {
             weights_->spill_moe->record_layer_ring(mw.spill_index, tokens, top_idx.data,
                                                    slot_idx.data,
                                                    reinterpret_cast<const uint16_t*>(x.data),
@@ -1009,7 +1010,34 @@ void Qwen35Runtime::run_moe_block(nn::Ctx& c, const MoeWeights& mw,
         const float* moe_slots_f32 = nullptr;
         bool shared_ran = false;
 
-        if (can_s8tc) {
+        if (spill_wave_decode) {
+            const auto [next_ptr, next_bytes] = next_layer_dense_prefetch(*weights_, mw);
+            for (int row0 = 0; row0 < tokens; row0 += k_spill_max_decode_rows) {
+                const int wave = spill_decode_wave_rows(tokens, row0);
+                const std::size_t x_off =
+                    static_cast<std::size_t>(row0) * static_cast<std::size_t>(hidden);
+                const std::size_t k_off =
+                    static_cast<std::size_t>(row0) * static_cast<std::size_t>(shape.top_k);
+                weights_->spill_moe->record_layer_ring(
+                    mw.spill_index, wave, top_idx.data + k_off, slot_idx.data + k_off,
+                    x_u16 + x_off, c.stream, use_pdl);
+                if (row0 == 0 && fork_shared) {
+                    launch_forked_shared();
+                }
+                const nn::Tensor<const __nv_bfloat16> x_wave{x.data + x_off, wave, hidden};
+                moe.decode_chunked(c, x_wave, slot_idx.data + k_off, top_wts.data + k_off,
+                                   moe_acc.data + x_off, mws);
+                if (row0 == 0 && !fork_shared) {
+                    run_shared(c, piggyback_gate);
+                    shared_ran = true;
+                }
+                const bool is_last_wave = (row0 + wave >= tokens);
+                weights_->spill_moe->record_layer_merge(
+                    mw.spill_index, wave, top_idx.data + k_off, top_wts.data + k_off,
+                    moe_acc.data + x_off, false, is_last_wave ? next_ptr : nullptr,
+                    is_last_wave ? next_bytes : 0, c.stream, use_pdl);
+            }
+        } else if (can_s8tc) {
             moe_slots_f32 = kernels::moe::up_down_s8tc_slots(
                 x_u16, tokens, exec_idx, top_wts.data, mw.experts, mws, mpol, c.stream, shape,
                 nullptr, nullptr, nullptr, nullptr, down_ready);

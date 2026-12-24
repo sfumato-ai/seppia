@@ -321,13 +321,14 @@ constexpr bool should_use_prefill_moe(bool is_prefill, int tokens, int decode_li
     const bool fits_cache =
         moe_cache_fits_decode(cache_active, live_slots, fetch_scratch_slots, experts, tokens, top_k);
     if (is_prefill || !fits_cache) return true;
-    if (allow_chunked_decode && tokens <= 64) return false;
+    if (allow_chunked_decode && tokens <= 128) return false;
     return tokens > decode_limit;
 }
 
-inline constexpr int k_max_step_rows = 64;
+inline constexpr int k_max_step_rows = 128;
 
-inline constexpr std::array<uint8_t, 9> k_step_row_buckets = {1, 4, 8, 16, 20, 24, 32, 48, 64};
+inline constexpr std::array<uint8_t, 13> k_step_row_buckets = {
+    1, 4, 8, 16, 20, 24, 32, 48, 64, 80, 96, 112, 128};
 
 constexpr uint8_t pick_step_row_bucket(int rows, std::size_t) noexcept {
     for (auto bucket : k_step_row_buckets) {

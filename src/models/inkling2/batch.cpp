@@ -127,7 +127,7 @@ BatchSpec Inkling2Runtime::batch_spec() const noexcept {
         (drafter_ != nullptr) ? std::min(s.max_slots, drafter_->slot_caps().max_neural_slots) : 0;
     s.max_suffix_spec_slots = k_max_active_slots;
     s.max_spec_verify_rows =
-        state_->batch_pool_initialized ? state_->fitted_spec_verify_rows : 64;
+        state_->batch_pool_initialized ? state_->fitted_spec_verify_rows : k_max_spec_verify_rows;
     const std::size_t kv_stash_row =
         static_cast<std::size_t>(k_visits) * 2u * static_cast<std::size_t>(k_kv_dim) *
         sizeof(uint16_t);
@@ -302,7 +302,8 @@ void Inkling2Runtime::init_batch_pool(const PoolConfig& cfg) {
     state_->max_kv_pages = bounds.reserved_kv_pages;
     state_->init_mapped_kv_pages = bounds.initial_kv_pages;
     state_->max_pages_per_slot = bounds.reserved_kv_pages;
-    state_->fitted_spec_verify_rows = std::clamp(cfg.max_spec_verify_rows, 0, 64);
+    state_->fitted_spec_verify_rows =
+        std::clamp(cfg.max_spec_verify_rows, 0, k_max_spec_verify_rows);
 
     const int total_slots = state_->max_slots + state_->checkpoint_slots;
     if (total_slots > 1) {

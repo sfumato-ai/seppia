@@ -1324,7 +1324,8 @@ void test_spilled_moe_decode_routing_sweep() {
     SEPPIA_TEST_CHECK(!q4::should_use_prefill_moe(false, 32, 32, true, 192, 64, k_exp, k_tk));
     SEPPIA_TEST_CHECK(q4::should_use_prefill_moe(false, 64, 32, false, 256, 0, k_exp, k_tk, false));
     SEPPIA_TEST_CHECK(!q4::should_use_prefill_moe(false, 64, 32, false, 256, 0, k_exp, k_tk, true));
-    SEPPIA_TEST_CHECK(q4::should_use_prefill_moe(false, 65, 32, false, 256, 0, k_exp, k_tk, true));
+    SEPPIA_TEST_CHECK(!q4::should_use_prefill_moe(false, 128, 32, false, 256, 0, k_exp, k_tk, true));
+    SEPPIA_TEST_CHECK(q4::should_use_prefill_moe(false, 129, 32, false, 256, 0, k_exp, k_tk, true));
     SEPPIA_TEST_CHECK(q4::should_use_prefill_moe(true, 64, 32, false, 256, 0, k_exp, k_tk, true));
 }
 
@@ -1423,6 +1424,13 @@ void test_qwen4_mtp_window_and_batch_keys() {
     SEPPIA_TEST_EQ(models::bucket_mtp_batch_slots(33), 48);
     SEPPIA_TEST_EQ(models::bucket_mtp_batch_slots(49), 64);
     SEPPIA_TEST_EQ(models::bucket_mtp_batch_slots(64), 64);
+    SEPPIA_TEST_EQ(q4::k_max_step_rows, 128);
+    SEPPIA_TEST_EQ(q4::pick_step_row_bucket(64, 0), 64);
+    SEPPIA_TEST_EQ(q4::pick_step_row_bucket(65, 0), 80);
+    SEPPIA_TEST_EQ(q4::pick_step_row_bucket(96, 0), 96);
+    SEPPIA_TEST_EQ(q4::pick_step_row_bucket(128, 0), 128);
+    SEPPIA_TEST_CHECK(q4::valid_solo_commit(128, 64));
+    SEPPIA_TEST_CHECK(q4::should_chunk_fp8_decode_a16(false, true, 96, 32));
 
     SEPPIA_TEST_EQ(models::mtp_slot_caps_bytes(100, 200, 0, 50, 256), std::size_t{768});
     SEPPIA_TEST_EQ(models::mtp_slot_caps_bytes(100, 200, 12, 50, 256), std::size_t{1024});
@@ -1691,7 +1699,8 @@ void test_fp8_decode_a16_chunk_policy() {
     SEPPIA_TEST_CHECK(q4::should_chunk_fp8_decode_a16(false, true, 33, k_fp8_a16_max_m));
     SEPPIA_TEST_CHECK(q4::should_chunk_fp8_decode_a16(false, true, 48, k_fp8_a16_max_m));
     SEPPIA_TEST_CHECK(q4::should_chunk_fp8_decode_a16(false, true, 64, k_fp8_a16_max_m));
-    SEPPIA_TEST_CHECK(!q4::should_chunk_fp8_decode_a16(false, true, 65, k_fp8_a16_max_m));
+    SEPPIA_TEST_CHECK(q4::should_chunk_fp8_decode_a16(false, true, 128, k_fp8_a16_max_m));
+    SEPPIA_TEST_CHECK(!q4::should_chunk_fp8_decode_a16(false, true, 129, k_fp8_a16_max_m));
 }
 
 void test_qwen4_probe_mega_rollback_and_sampler_parity() {
