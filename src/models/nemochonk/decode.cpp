@@ -1078,25 +1078,27 @@ void NemochonkRuntime::run_latent_moe_exec(
                 join_guard->join();
             }
             if (spill_wave_decode) {
-                const auto* x_lat_u16 = reinterpret_cast<const uint16_t*>(x_lat_view.data);
-                for (int row0 = 0; row0 < rows; row0 += k_spill_max_decode_rows) {
-                    const int wave = spill_decode_wave_rows(rows, row0);
-                    const std::size_t lat_off =
-                        static_cast<std::size_t>(row0) * static_cast<std::size_t>(arch.moe_latent_dim);
-                    const std::size_t k_off =
-                        static_cast<std::size_t>(row0) * static_cast<std::size_t>(model_.top_k);
-                    if (!c.is_measuring()) {
+                if (c.is_measuring()) {
+                    const nn::Tensor<const __nv_bfloat16> x_lat_wave{
+                        nullptr, k_spill_max_decode_rows, arch.moe_latent_dim};
+                    moe.decode_chunked(c, x_lat_wave, nullptr, nullptr, nullptr, mws);
+                } else {
+                    const auto* x_lat_u16 = reinterpret_cast<const uint16_t*>(x_lat_view.data);
+                    for (int row0 = 0; row0 < rows; row0 += k_spill_max_decode_rows) {
+                        const int wave = spill_decode_wave_rows(rows, row0);
+                        const std::size_t lat_off = static_cast<std::size_t>(row0) *
+                                                    static_cast<std::size_t>(arch.moe_latent_dim);
+                        const std::size_t k_off =
+                            static_cast<std::size_t>(row0) * static_cast<std::size_t>(model_.top_k);
                         weights_->spill_moe->record_layer_ring(
                             moe_w.spill_index, wave, inline_spill_raw.data + k_off,
                             inline_spill_remap.data + k_off, x_lat_u16 + lat_off, c.stream,
                             enable_pdl, row0 == 0);
-                    }
-                    const nn::Tensor<const __nv_bfloat16> x_lat_wave{
-                        x_lat_view.data + lat_off, wave, arch.moe_latent_dim};
-                    moe.decode_chunked(c, x_lat_wave, inline_spill_remap.data + k_off,
-                                       inline_spill_wts.data + k_off, lat_out_f32_ptr + lat_off,
-                                       mws);
-                    if (!c.is_measuring()) {
+                        const nn::Tensor<const __nv_bfloat16> x_lat_wave{
+                            x_lat_view.data + lat_off, wave, arch.moe_latent_dim};
+                        moe.decode_chunked(c, x_lat_wave, inline_spill_remap.data + k_off,
+                                           inline_spill_wts.data + k_off, lat_out_f32_ptr + lat_off,
+                                           mws);
                         const bool is_last_wave = (row0 + wave >= rows);
                         weights_->spill_moe->record_layer_merge(
                             moe_w.spill_index, wave, inline_spill_raw.data + k_off,

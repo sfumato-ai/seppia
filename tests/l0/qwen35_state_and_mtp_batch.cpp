@@ -473,8 +473,8 @@ class MockDenseTreeDrafter final : public draft::Drafter {
 };
 
 void test_qwen35_dense_head_tree_verify(const GpuContext& ctx) {
-    const std::filesystem::path gguf_path =
-        std::filesystem::temp_directory_path() / "seppia_l0_qwen35_dense_tree.gguf";
+    test::TempDir tmp("seppia_l0_qwen35_dense_tree");
+    const std::filesystem::path gguf_path = tmp.child("tiny_qwen35_dense_tree.gguf");
     const ModelConfig m = make_tiny_qwen35_config();
     write_tiny_qwen35_mtp_gguf(gguf_path, m);
 
@@ -617,8 +617,6 @@ void test_qwen35_dense_head_tree_verify(const GpuContext& ctx) {
     SEPPIA_TEST_EQ(wide_a.size(), static_cast<std::size_t>(k_gen_tokens));
     SEPPIA_TEST_CHECK(wide_a == wide_b);
 
-    std::error_code ec;
-    std::filesystem::remove(gguf_path, ec);
     std::printf("PASS qwen35 dense-head tree verify (accepted=%d, bit-identical greedy & top_k=128)\n",
                 stats.accepted_tokens);
 }

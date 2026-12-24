@@ -117,15 +117,11 @@ struct GraphCache {
 
     void clear(Stream stream = nullptr) noexcept {
         direct_experts = false;
-        eviction_count_ = 0;
         if (entries.empty()) return;
         entries.clear();
         clock_ = 0;
         cuda::trim_graph_mem_pool(stream);
     }
-
-    std::size_t evictions() const noexcept { return eviction_count_; }
-    void note_eviction() noexcept { ++eviction_count_; }
 
     Entry* find(const Key& key) {
         const auto it = std::ranges::find_if(entries, [&](const Entry& entry) {
@@ -161,7 +157,6 @@ struct GraphCache {
 
   private:
     std::size_t clock_ = 0;
-    std::size_t eviction_count_ = 0;
 };
 
 enum class GraphUse { replay, prepare };
@@ -212,7 +207,6 @@ GraphCaptureResult prepare_graph(GraphCache<Key, Payload, MaxEntries>& cache, co
 
     cache.touch(next);
     if (slot) {
-        cache.note_eviction();
         perf::state().note("step_graph_lru_evict",
                            "step graph cache full; evicting least-recently-used graph");
         slot->graph.release();

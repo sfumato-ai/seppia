@@ -81,7 +81,6 @@ class Dspark final : public DeviceDrafter {
     void finish_overlapped(std::span<const int32_t> tokens, int committed_rows, Stream stream) override;
 
     kernels::draft::TreeProposal* mutable_tree_proposal_dev() noexcept { return tree_prop_; }
-    int ctx_tokens() const noexcept { return ctx_; }
     int length() const noexcept { return length_; }
     bool pdl_enabled() const noexcept { return enable_pdl_; }
 
