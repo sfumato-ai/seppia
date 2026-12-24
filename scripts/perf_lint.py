@@ -69,6 +69,9 @@ MODEL_LEAK_LEGACY_ALLOWLIST: dict[str, int] = {
     "src/lora/stack_parse.cpp": 1,
     "src/models/common/spec/make.cpp": 1,
 }
+STATIC_GPU_BUFFER_LEGACY_ALLOWLIST: dict[str, int] = {
+    "src/kernels/dense/gemv_q8_quant.cu": 1,
+}
 
 PERF_SHADOW_FIELDS = (
     "decode_graph",
@@ -194,6 +197,21 @@ STATIC_DEV_MAILBOX_RE = re.compile(
     r"|\b__device__\s+static\s+(?!const\b|constexpr\b|__constant__\b|__forceinline__|__noinline__)"
     r"|\b__device__\s+(?!const\b|constexpr\b|__constant__\b|inline\b|__forceinline__\b|__noinline__\b|__host__\b)(?:alignas\s*\([^)]*\)\s*)?[^(;]*\[)"
 )
+CUDA_RAII_TYPE_RE = (
+    r"(?:(?:seppia::)?cuda::)?(?:DeviceBuffer|Arena|Heap|PinnedHost|MappedHost|OwnedStream|Event|Graph)\b"
+)
+CUDA_RAII_WRAPPED_TYPE_RE = (
+    rf"(?:std::(?:array|vector|unique_ptr|optional)\s*<[^;{{}}]*\b{CUDA_RAII_TYPE_RE}[^;{{}}]*>"
+    rf"|\b{CUDA_RAII_TYPE_RE})"
+)
+STATIC_GPU_BUFFER_RE = re.compile(
+    rf"\bstatic\s+(?:inline\s+)?(?:const\s+)?{CUDA_RAII_WRAPPED_TYPE_RE}\s+([A-Za-z_]\w*)\b"
+)
+NAMESPACE_GPU_BUFFER_RE = re.compile(
+    rf"^\s*(?:inline\s+)?(?:const\s+)?{CUDA_RAII_WRAPPED_TYPE_RE}\s+([A-Za-z_]\w*)\s*(?:[={{;\[]|\([^;{{}}]*\)\s*;)"
+)
+FN_SIG_TAIL_RE = re.compile(r"^\s*\([^;{}]*\)\s*(?:const\b|noexcept\b|override\b|final\b|->|\{)")
+NAMESPACE_OPEN_RE = re.compile(r"\bnamespace\b[^{;]*\{")
 UNBOUNDED_PIN_RE = re.compile(
     r"(?:\b(?:PinnedHost|MappedHost)(?:\s+\w+)?\s*[({](?!\s*[)}])"
     r"|\bmake_unique\s*<\s*(?:[\w:]+::)?(?:PinnedHost|MappedHost)\s*>\s*[({](?!\s*[)}])"
@@ -1595,6 +1613,99 @@ def is_model_leak_checked_file(rel: str) -> bool:
     )
 
 
+def _is_static_gpu_buffer_fn_decl(code: str, ident_end: int) -> bool:
+    tail = code[ident_end:]
+    if FN_SIG_TAIL_RE.match(tail):
+        return True
+    if tail.lstrip().startswith("("):
+        m_par = re.match(r"^\s*\(([^()]*)\)\s*;", tail)
+        if m_par:
+            inner = m_par.group(1).strip()
+            if inner == "":
+                return True
+            if re.search(
+                r"\b(?:const\s+)?(?:void|bool|int|unsigned|float|double|std::\w+|Stream|int\d+_t|uint\d+_t)\s+[*&]?\s*[A-Za-z_]\w*",
+                inner,
+            ):
+                return True
+    return False
+
+
+def find_static_gpu_buffers(rel: str, masked: str, raw_lines: list[str]) -> list[Finding]:
+    """Detect static or file/namespace-scope owning CUDA RAII buffers in HOT_DIRS."""
+    if not rel.startswith(HOT_DIRS):
+        return []
+    mk_lines = masked.split("\n")
+    hits: list[Finding] = []
+    # Track scope kinds per open brace: 'ns' for namespace blocks, 'other' for class/struct/fn/block.
+    scope_stack: list[str] = []
+    pending_ns = False
+    for idx, raw in enumerate(raw_lines):
+        code = mk_lines[idx] if idx < len(mk_lines) else ""
+        if code.strip() and not is_allowed(raw_lines, idx):
+            ln = idx + 1
+            in_ns_only = all(k == "ns" for k in scope_stack)
+            m = STATIC_GPU_BUFFER_RE.search(code)
+            if m and not _is_static_gpu_buffer_fn_decl(code, m.end(1)):
+                hits.append(
+                    Finding(
+                        rel,
+                        ln,
+                        "static-gpu-buffer",
+                        f"static owning CUDA RAII buffer '{m.group(1)}' in hot-path file; "
+                        "pass caller-owned nn::Ctx/Arena scratch instead",
+                    )
+                )
+            elif in_ns_only and (m_ns := NAMESPACE_GPU_BUFFER_RE.search(code)):
+                if not _is_static_gpu_buffer_fn_decl(code, m_ns.end(1)):
+                    hits.append(
+                        Finding(
+                            rel,
+                            ln,
+                            "static-gpu-buffer",
+                            f"file/namespace-scope owning CUDA RAII buffer '{m_ns.group(1)}' in hot-path file; "
+                            "pass caller-owned nn::Ctx/Arena scratch instead",
+                        )
+                    )
+        # Advance brace stack for this line.
+        pos = 0
+        line_len = len(code)
+        if re.search(r"\bnamespace\b", code):
+            pending_ns = True
+        while pos < line_len:
+            ch = code[pos]
+            if ch == "{":
+                if pending_ns:
+                    scope_stack.append("ns")
+                    pending_ns = False
+                else:
+                    scope_stack.append("other")
+            elif ch == "}":
+                if scope_stack:
+                    scope_stack.pop()
+                pending_ns = False
+            elif ch == ";":
+                pending_ns = False
+            pos += 1
+    cap = STATIC_GPU_BUFFER_LEGACY_ALLOWLIST.get(rel, 0)
+    if len(hits) > cap:
+        return hits[cap:]
+    return []
+
+
+def _count_static_gpu_buffer_hits(rel: str, masked: str, raw_lines: list[str]) -> int:
+    if not rel.startswith(HOT_DIRS):
+        return 0
+    saved = STATIC_GPU_BUFFER_LEGACY_ALLOWLIST.get(rel, 0)
+    if saved:
+        STATIC_GPU_BUFFER_LEGACY_ALLOWLIST[rel] = 0
+    try:
+        return len(find_static_gpu_buffers(rel, masked, raw_lines))
+    finally:
+        if saved:
+            STATIC_GPU_BUFFER_LEGACY_ALLOWLIST[rel] = saved
+
+
 def scan_file(
     path: Path,
     root: Path = ROOT,
@@ -1786,6 +1897,7 @@ def scan_file(
         if len(model_leak_hits) > cap:
             out.extend(model_leak_hits[cap:])
     out.extend(find_unchecked_cuda_calls(rel, masked, lines))
+    out.extend(find_static_gpu_buffers(rel, masked, lines))
     out.extend(find_model_fastpath_hazards(rel, comment_free, masked, lines))
     out.extend(find_dispatch_monotonicity_hazards(rel, masked, lines, device_ranges=dev_spans))
     return out
@@ -2098,6 +2210,29 @@ def scan_tree(root: Path = ROOT, check_stale_allowlists: bool | None = None) -> 
                             1,
                             "stale-model-leak-allowlist",
                             "file now has 0 model-leak-identifier hits; remove stale entry from MODEL_LEAK_LEGACY_ALLOWLIST",
+                        )
+                    )
+        for allow_rel in sorted(STATIC_GPU_BUFFER_LEGACY_ALLOWLIST):
+            if allow_rel not in scanned_rels:
+                findings.append(
+                    Finding(
+                        allow_rel,
+                        1,
+                        "stale-static-gpu-buffer-allowlist",
+                        "deleted/renamed file still listed in STATIC_GPU_BUFFER_LEGACY_ALLOWLIST; remove stale entry",
+                    )
+                )
+            else:
+                hits = _count_static_gpu_buffer_hits(
+                    allow_rel, masked_by_file[allow_rel], raw_lines_by_file[allow_rel]
+                )
+                if hits == 0:
+                    findings.append(
+                        Finding(
+                            allow_rel,
+                            1,
+                            "stale-static-gpu-buffer-allowlist",
+                            "file now has 0 static-gpu-buffer hits; remove stale entry from STATIC_GPU_BUFFER_LEGACY_ALLOWLIST",
                         )
                     )
     return findings, counts

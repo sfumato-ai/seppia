@@ -1113,6 +1113,60 @@ def test_raw_mem_get_info_guardrail() -> None:
             assert not hits, f"{rel}: allowed file must not hit raw-mem-get-info, got {hits}"
 
 
+def test_static_gpu_buffer_rule() -> None:
+    with tempfile.TemporaryDirectory(prefix="perf_lint_static_gpu_") as td:
+        root = Path(td)
+        bad = write_case(
+            root,
+            "src/kernels/attn/bad_static.cu",
+            "\n".join(
+                [
+                    "namespace {",
+                    "cuda::DeviceBuffer g_anon_buf;",
+                    "std::array<cuda::Arena, k_max_cuda_devices> g_anon_arr;",
+                    "struct CleanHolder {",
+                    "  cuda::DeviceBuffer member_buf;",
+                    "  std::array<cuda::Event, 2> member_ev;",
+                    "  static cuda::Graph create(Stream s);",
+                    "  static cuda::Heap make_fallback() noexcept;",
+                    "};",
+                    "void f() {",
+                    "  static cuda::DeviceBuffer s_dev;",
+                    "  static cuda::Arena s_arena;",
+                    "  static cuda::Heap s_heap;",
+                    "  static cuda::PinnedHost s_pin;",
+                    "  static cuda::MappedHost s_map;",
+                    "  static cuda::OwnedStream s_stream;",
+                    "  static cuda::Event s_event;",
+                    "  static cuda::Graph s_graph;",
+                    "  static std::array<cuda::DeviceBuffer, k_max_cuda_devices> s_arr;",
+                    "  static std::vector<cuda::PinnedHost> s_vec;",
+                    "  static std::unique_ptr<cuda::Arena> s_uptr;",
+                    "  static std::optional<cuda::Graph> s_opt;",
+                    "  cuda::DeviceBuffer local_ok;",
+                    "  std::array<cuda::Event, 2> local_arr_ok;",
+                    "  // static cuda::DeviceBuffer comment_ignored;",
+                    "}",
+                    "}  // namespace",
+                ]
+            )
+            + "\n",
+        )
+        hits = [f for f in perf_lint.scan_file(bad, root=root) if f.rule == "static-gpu-buffer"]
+        expected = [2, 3, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22]
+        assert [h.line for h in hits] == expected, f"expected {expected}, got {hits}"
+
+        cold_core = write_case(
+            root,
+            "src/core/graph_cache.cpp",
+            "void f() { static cuda::DeviceBuffer ok_in_core; }\n",
+        )
+        core_hits = [
+            f for f in perf_lint.scan_file(cold_core, root=root) if f.rule == "static-gpu-buffer"
+        ]
+        assert not core_hits, f"src/core/ must not hit static-gpu-buffer, got {core_hits}"
+
+
 def test_empty_tree_fails_closed() -> None:
     with tempfile.TemporaryDirectory(prefix="perf_lint_empty_") as td:
         findings, counts = perf_lint.scan_tree(Path(td))
@@ -1146,9 +1200,10 @@ def main() -> int:
     test_wave_u_contract_rules()
     test_wave_r3_graph_fallback_and_family_perf_gates()
     test_raw_mem_get_info_guardrail()
+    test_static_gpu_buffer_rule()
     test_empty_tree_fails_closed()
     test_live_repo_clean()
-    print("PASS test_perf_lint (21/21)")
+    print("PASS test_perf_lint (22/22)")
     return 0
 
 

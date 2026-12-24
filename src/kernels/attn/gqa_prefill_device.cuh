@@ -514,7 +514,7 @@ __device__ __forceinline__ void gqa_sparse_softmax_tile(
 __device__ __forceinline__ int resolve_grouped_tok(
     int tile, int row, int n_u_tiles, int n_unique, int blocks_per_tile, int cr_shift, int cr_mask,
     int min_tail, int max_kv_end, int p0, int qi_base, int n_q, int kvl,
-    const uint32_t* __restrict__ u_list, uint32_t& qmask_out) {
+    const uint32_t* __restrict__ u_list, uint32_t& qmask_out, int tail_tok_bias = 0) {
     if (tile < n_u_tiles) {
         const int u_idx = tile * blocks_per_tile + (row >> cr_shift);
         if (u_idx < n_unique) {
@@ -538,7 +538,7 @@ __device__ __forceinline__ int resolve_grouped_tok(
         }
     }
     qmask_out = qm;
-    return qm != 0u ? tok : -1;
+    return qm != 0u ? (tok - tail_tok_bias) : -1;
 }
 
 // 16B-chunk XOR swizzle spreads 8 consecutive 256B rows across all 32 banks for ldmatrix_x4.
@@ -705,7 +705,7 @@ template <int KvTile = k_pf_u8_kv_tile>
 __device__ __forceinline__ int resolve_grouped_tok_u8(
     int tile, int row, int n_u_tiles, int n_unique, int blocks_per_tile, int cr_shift, int cr_mask,
     int min_tail, int max_kv_end, int p0, int qi_base, int n_q, int kvl,
-    const uint32_t* __restrict__ u_list, uint32_t& qmask_out) {
+    const uint32_t* __restrict__ u_list, uint32_t& qmask_out, int tail_tok_bias = 0) {
     if (tile < n_u_tiles) {
         const int u_idx = tile * blocks_per_tile + (row >> cr_shift);
         if (u_idx < n_unique) {
@@ -729,7 +729,7 @@ __device__ __forceinline__ int resolve_grouped_tok_u8(
         }
     }
     qmask_out = qm;
-    return qm != 0u ? tok : -1;
+    return qm != 0u ? (tok - tail_tok_bias) : -1;
 }
 
 template <class Tag, bool IsV, class ResolveFn>
@@ -778,7 +778,8 @@ void launch_gqa_prefill_sparse_grouped_bf16_rot(const GqaPrefill& args, const ui
                                                 const uint16_t* v_bf16, int out_kv_heads,
                                                 int kv_len, int gate_hs, int gate_rs,
                                                 float scale_log2e, int g_offset,
-                                                cudaStream_t stream);
+                                                cudaStream_t stream, int tail_tok_bias = 0,
+                                                int bm_blocks_limit = 0);
 void launch_gqa_prefill_sparse_seal_cached(const GqaPrefill& args, int qi_offset, int qb_n,
                                            int kv_len, int gate_hs, int gate_rs, float scale_log2e,
                                            const uint16_t* d_k_bf16, const uint16_t* d_v_bf16,

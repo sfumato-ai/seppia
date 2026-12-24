@@ -326,13 +326,21 @@ void launch_gqa_prefill_bf16_rot(const GqaPrefill& args, int kv_len, int gate_hs
 
 std::size_t gqa_prefill_scratch_bytes(kv::Format format, int kv_len,
                                       const GqaShape& shape) noexcept {
-    if (!kv::is_sealed(format) || kv_len <= 0 || kv_len > k_gqa_prefill_unpack_max_kv ||
+    if (!kv::is_sealed(format) || kv_len <= 0 ||
         shape.kv_heads <= 0 || !gqa_valid_head_dim(shape.head_dim)) {
         return 0;
     }
-    return std::size_t{2} * static_cast<std::size_t>(kv_len) *
-           static_cast<std::size_t>(shape.kv_heads) * static_cast<std::size_t>(shape.head_dim) *
-           sizeof(uint16_t);
+    const int cap_kv = std::min(kv_len, k_gqa_prefill_unpack_max_kv);
+    const std::size_t dense_bytes =
+        std::size_t{2} * static_cast<std::size_t>(cap_kv) *
+        static_cast<std::size_t>(shape.kv_heads) * static_cast<std::size_t>(shape.head_dim) *
+        sizeof(uint16_t);
+    if (kv_len <= k_gqa_prefill_unpack_max_kv) return dense_bytes;
+    const std::size_t b2s_bytes =
+        ((static_cast<std::size_t>(kv_len) * sizeof(int32_t)) + 255u) & ~std::size_t{255};
+    const std::size_t min_sparse_bytes =
+        (shape.head_dim == k_gqa_head_dim) ? (b2s_bytes + (std::size_t{20} << 20)) : std::size_t{0};
+    return std::max(dense_bytes, min_sparse_bytes);
 }
 
 void gqa_prefill(const GqaPrefill& args, Stream stream) {

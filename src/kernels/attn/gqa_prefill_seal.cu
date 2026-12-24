@@ -1,25 +1,16 @@
 #include "kernels/attn/gqa_prefill_device.cuh"
 
-#include "core/capacity.h"
-#include "core/memory.h"
 #include "core/perf.h"
 
 #include <algorithm>
-#include <array>
 #include <cstddef>
 #include <cstdint>
-#include <mutex>
 
 namespace seppia::kernels::attn::detail {
 namespace {
 
 constexpr int k_unpack_nw = 4;
 constexpr int k_unpack_nt = k_unpack_nw * 32;
-constexpr std::size_t k_unpack_default_cap_bytes = std::size_t{32} << 20;
-constexpr std::size_t k_unpack_sparse_cap_bytes = std::size_t{96} << 20;
-constexpr std::size_t k_unpack_sparse_max_bytes = std::size_t{640} << 20;
-constexpr std::size_t k_unpack_min_headroom_bytes = std::size_t{64} << 20;
-constexpr std::size_t k_unpack_large_headroom_bytes = std::size_t{256} << 20;
 
 template <class Tag, int HeadDim>
 __global__ void __launch_bounds__(k_unpack_nt, 4)
@@ -117,73 +108,6 @@ seal_unpack_to_bf16_kernel(const void* __restrict__ k_cache, const void* __restr
     }
 }
 
-struct UnpackScratchView {
-    void* ptr = nullptr;
-    std::size_t bytes = 0;
-};
-
-UnpackScratchView seal_unpack_scratch_ex(std::size_t min_bytes, std::size_t want_bytes,
-                                         cudaStream_t stream) {
-    static std::mutex mu;
-    static std::array<cuda::DeviceBuffer, k_max_cuda_devices> bufs;
-
-    int dev = 0;
-    CUDA_CHECK(cudaGetDevice(&dev));
-    if (dev < 0 || dev >= static_cast<int>(bufs.size())) return {};
-    const auto d = static_cast<std::size_t>(dev);
-
-    std::lock_guard<std::mutex> lock(mu);
-    const std::size_t cur_cap = bufs[d].bytes();
-    if (bufs[d] && cur_cap >= want_bytes) return {bufs[d].data(), cur_cap};
-
-    const auto vram_info = cuda::try_device_vram_info(dev);
-    if (!vram_info) {
-        if (bufs[d] && cur_cap >= min_bytes) return {bufs[d].data(), cur_cap};
-        return {};
-    }
-    const std::size_t free_b = vram_info->free_bytes;
-    const std::size_t avail_total = free_b + cur_cap;
-    const std::size_t max_base_b =
-        avail_total > k_unpack_min_headroom_bytes ? (avail_total - k_unpack_min_headroom_bytes) : 0;
-    if (max_base_b < min_bytes) {
-        if (bufs[d] && cur_cap >= min_bytes) return {bufs[d].data(), cur_cap};
-        return {};
-    }
-    const std::size_t max_large_b =
-        avail_total > k_unpack_large_headroom_bytes
-            ? std::min(avail_total - k_unpack_large_headroom_bytes, k_unpack_sparse_max_bytes)
-            : 0;
-    const std::size_t budget_b =
-        std::min(max_base_b, std::max(k_unpack_sparse_cap_bytes, max_large_b));
-    const std::size_t grow_b =
-        (cur_cap > 0 && want_bytes > cur_cap) ? std::max(want_bytes, cur_cap * 2u) : want_bytes;
-    const std::size_t target_b =
-        std::max(min_bytes, std::min(std::min(grow_b, k_unpack_sparse_max_bytes), budget_b));
-    if (bufs[d] && cur_cap >= target_b) return {bufs[d].data(), cur_cap};
-
-    cudaStreamCaptureMode prev_mode = cudaStreamCaptureModeRelaxed;
-    const bool swapped = (cudaThreadExchangeStreamCaptureMode(&prev_mode) == cudaSuccess);
-    struct RestoreCaptureMode {
-        cudaStreamCaptureMode mode;
-        bool active;
-        ~RestoreCaptureMode() noexcept {
-            if (active) (void)cudaThreadExchangeStreamCaptureMode(&mode);
-        }
-    } restore{prev_mode, swapped};
-
-    if (bufs[d]) {
-        cuda::sync_setup(stream);
-        bufs[d].reset();
-    }
-    bufs[d] = cuda::DeviceBuffer(target_b);
-    return {bufs[d].data(), bufs[d].bytes()};
-}
-
-void* seal_unpack_scratch(std::size_t need_bytes, cudaStream_t stream) {
-    const std::size_t want_bytes = std::max(need_bytes, k_unpack_default_cap_bytes);
-    return seal_unpack_scratch_ex(need_bytes, want_bytes, stream).ptr;
-}
-
 template <class Tag, int HeadDim>
 void run_seal_unpack_prefill(const GqaPrefill& args, int kv_len, int gate_hs, int gate_rs,
                              float scale_log2e, void* scratch, cudaStream_t stream) {
@@ -209,6 +133,18 @@ void run_seal_unpack_prefill(const GqaPrefill& args, int kv_len, int gate_hs, in
     bf16_args.block_table = nullptr;
     bf16_args.max_pages = 0;
     launch_gqa_prefill_bf16_rot(bf16_args, kv_len, gate_hs, gate_rs, scale_log2e, stream);
+}
+
+__global__ void __launch_bounds__(256)
+seal_sparse_init_tail_kernel(int tail_b0, int n_tail, int32_t* __restrict__ blk_to_slot,
+                             int32_t* __restrict__ slot_to_blk, uint32_t* __restrict__ slot_count) {
+    const int idx = static_cast<int>(blockIdx.x) * 256 + static_cast<int>(threadIdx.x);
+    if (idx == 0) *slot_count = static_cast<uint32_t>(n_tail);
+    if (idx < n_tail) {
+        const int blk = tail_b0 + idx;
+        blk_to_slot[blk] = idx;
+        slot_to_blk[idx] = blk;
+    }
 }
 
 __global__ void __launch_bounds__(256)
@@ -372,6 +308,65 @@ struct SealSparseLayout {
     }
 };
 
+struct CompactedGroupPlan {
+    int qb_n = 0;
+    int out_kv_heads = 0;
+    int max_slots = 0;
+    std::size_t remap_bytes = 0;
+    std::size_t s2b_bytes = 0;
+};
+
+CompactedGroupPlan plan_compacted_group(const GqaPrefill& args, const SealSparseLayout& l,
+                                        std::size_t scratch_bytes) noexcept {
+    auto try_heads = [&](int out_kv_heads) -> CompactedGroupPlan {
+        const std::size_t fixed = SealSparseLayout::k_count_bytes + l.b2s_bytes + 512u;
+        if (scratch_bytes <= fixed) return {};
+        const std::size_t per_slot =
+            static_cast<std::size_t>(out_kv_heads) * l.kv_per_slot_1h_bytes + sizeof(int32_t);
+        const std::size_t per_query =
+            static_cast<std::size_t>(args.top_blocks) * (per_slot + sizeof(int32_t));
+        if (per_query == 0) return {};
+
+        auto fits = [&](int qb, CompactedGroupPlan& out) -> bool {
+            if (qb <= 0) return false;
+            const int n_tail_max = (qb + args.compress_ratio - 1) / args.compress_ratio + 2;
+            const int slots = std::min(l.n_qsa_blocks, qb * args.top_blocks + n_tail_max);
+            const std::size_t remap_b = SealSparseLayout::align256(
+                static_cast<std::size_t>(qb) * static_cast<std::size_t>(args.top_blocks) *
+                sizeof(int32_t));
+            const std::size_t s2b_b =
+                SealSparseLayout::align256(static_cast<std::size_t>(slots) * sizeof(int32_t));
+            const std::size_t kv_b = static_cast<std::size_t>(slots) *
+                                     static_cast<std::size_t>(out_kv_heads) *
+                                     l.kv_per_slot_1h_bytes;
+            const std::size_t need =
+                SealSparseLayout::k_count_bytes + l.b2s_bytes + remap_b + s2b_b + kv_b;
+            if (need > scratch_bytes) return false;
+            out = {qb, out_kv_heads, slots, remap_b, s2b_b};
+            return true;
+        };
+
+        int qb = std::min(args.tokens, static_cast<int>((scratch_bytes - fixed) / per_query));
+        if (qb > k_pf_u8_nw && qb < args.tokens) qb &= ~(k_pf_u8_nw - 1);
+        else if (qb > 4 && qb < args.tokens) qb &= ~3;
+
+        CompactedGroupPlan plan{};
+        while (qb > 0) {
+            if (fits(qb, plan)) return plan;
+            if (qb > k_pf_u8_nw) qb = (qb - 1) & ~(k_pf_u8_nw - 1);
+            else if (qb > 4) qb = 4;
+            else --qb;
+        }
+        return {};
+    };
+
+    if (args.shape.kv_heads > 1) {
+        const CompactedGroupPlan multi = try_heads(args.shape.kv_heads);
+        if (multi.qb_n >= std::min(args.tokens, k_pf_u8_nw)) return multi;
+    }
+    return try_heads(1);
+}
+
 template <class Tag>
 bool run_seal_sparse_unpack_prefill(const GqaPrefill& args, int kv_len, int gate_hs, int gate_rs,
                                     float scale_log2e, void* scratch, std::size_t scratch_bytes,
@@ -431,6 +426,91 @@ bool run_seal_sparse_unpack_prefill(const GqaPrefill& args, int kv_len, int gate
                                                        stream);
         }
         return true;
+    }
+
+    if (can_group_sparse(args)) {
+        const CompactedGroupPlan plan = plan_compacted_group(args, l, scratch_bytes);
+        if (plan.qb_n > 0) {
+            auto* const base = static_cast<char*>(scratch);
+            std::size_t off = 0;
+            auto* const d_count = reinterpret_cast<uint32_t*>(base + off);
+            off += SealSparseLayout::k_count_bytes;
+            auto* const d_b2s = reinterpret_cast<int32_t*>(base + off);
+            off += l.b2s_bytes;
+            auto* const d_remap = reinterpret_cast<int32_t*>(base + off);
+            off += plan.remap_bytes;
+            auto* const d_s2b = reinterpret_cast<int32_t*>(base + off);
+            off += plan.s2b_bytes;
+            const std::size_t half_elems = static_cast<std::size_t>(plan.max_slots) *
+                                           static_cast<std::size_t>(args.compress_ratio) *
+                                           static_cast<std::size_t>(plan.out_kv_heads) * k_gqa_d;
+            auto* const d_k_bf16 = reinterpret_cast<uint16_t*>(base + off);
+            auto* const d_v_bf16 = d_k_bf16 + half_elems;
+
+            for (int qb0 = 0; qb0 < args.tokens; qb0 += plan.qb_n) {
+                const int qb_cur = std::min(plan.qb_n, args.tokens - qb0);
+                const int n_entries = qb_cur * args.top_blocks;
+                const int32_t* const sel_sub =
+                    args.selected_blocks + static_cast<std::size_t>(qb0) * args.top_blocks;
+
+                const int min_kv_end = std::min(args.pos0 + qb0 + 1, kv_len);
+                const int tail_tok_base = min_kv_end & ~(args.compress_ratio - 1);
+                const int tail_b0 = tail_tok_base / args.compress_ratio;
+                const int max_kv_end = std::min(args.pos0 + qb0 + qb_cur, kv_len);
+                const int tail_b1 = std::min(
+                    n_qsa_blocks, (max_kv_end + args.compress_ratio - 1) / args.compress_ratio);
+                const int n_tail = std::max(0, tail_b1 - tail_b0);
+
+                CUDA_CHECK(cudaMemsetAsync(d_b2s, 0xFF,
+                                           static_cast<std::size_t>(n_qsa_blocks) * sizeof(int32_t),
+                                           stream));
+                const unsigned tgrid = static_cast<unsigned>(std::max(1, (n_tail + 255) / 256));
+                seal_sparse_init_tail_kernel<<<tgrid, 256, 0, stream>>>(tail_b0, n_tail, d_b2s,
+                                                                        d_s2b, d_count);
+                CUDA_CHECK(cudaGetLastError());
+
+                const unsigned rgrid = static_cast<unsigned>((n_entries + 255) / 256);
+                seal_sparse_collect_kernel<<<rgrid, 256, 0, stream>>>(
+                    sel_sub, n_entries, 0, 0, n_qsa_blocks, plan.max_slots, d_b2s, d_s2b, d_count);
+                CUDA_CHECK(cudaGetLastError());
+
+                seal_sparse_remap_kernel<<<rgrid, 256, 0, stream>>>(
+                    sel_sub, n_entries, n_qsa_blocks, d_b2s, d_remap);
+                CUDA_CHECK(cudaGetLastError());
+
+                const int u_slots = std::min(n_tail + n_entries, plan.max_slots);
+                const dim3 ugrid(static_cast<unsigned>((u_slots + 3) / 4),
+                                 static_cast<unsigned>(k_gqa_halves),
+                                 static_cast<unsigned>(plan.out_kv_heads));
+
+                GqaPrefill sub = args;
+                sub.q = static_cast<const uint16_t*>(args.q) +
+                        static_cast<std::size_t>(qb0) * args.shape.q_heads * k_gqa_d;
+                sub.gate = args.gate != nullptr
+                               ? (static_cast<const uint16_t*>(args.gate) +
+                                  static_cast<std::size_t>(qb0) * gate_rs)
+                               : nullptr;
+                sub.out = static_cast<uint16_t*>(args.out) +
+                          static_cast<std::size_t>(qb0) * args.shape.q_heads * k_gqa_d;
+                sub.tokens = qb_cur;
+                sub.pos0 = args.pos0 + qb0;
+                sub.selected_blocks = d_remap;
+
+                for (int g = 0; g < args.shape.kv_heads; g += plan.out_kv_heads) {
+                    seal_unpack_sparse_slots_kernel<Tag><<<ugrid, k_unpack_nt, 0, stream>>>(
+                        args.k_cache, args.v_cache, args.aux_cache, args.k_sink, args.v_sink,
+                        args.k_win, args.v_win, args.shape.kv_heads, g, plan.out_kv_heads, kv_len,
+                        boundary, args.compress_ratio, plan.max_slots, false, d_s2b, d_count,
+                        args.block_table, args.max_pages, d_k_bf16, d_v_bf16);
+                    CUDA_CHECK(cudaGetLastError());
+
+                    launch_gqa_prefill_sparse_grouped_bf16_rot(
+                        sub, d_k_bf16, d_v_bf16, plan.out_kv_heads, kv_len, gate_hs, gate_rs,
+                        scale_log2e, g, stream, tail_tok_base, plan.max_slots);
+                }
+            }
+            return true;
+        }
     }
 
     constexpr int k_q_batch = 512;
@@ -509,21 +589,16 @@ bool run_seal_sparse_unpack_prefill(const GqaPrefill& args, int kv_len, int gate
 
 bool try_gqa_prefill_seal_unpack(const GqaPrefill& args, int kv_len, int gate_hs, int gate_rs,
                                  float scale_log2e, cudaStream_t stream) {
-    const std::size_t need_bytes = gqa_prefill_scratch_bytes(args.format, kv_len, args.shape);
-    void* scratch_ptr = nullptr;
-    if (need_bytes > 0) {
-        if (args.scratch != nullptr && args.scratch_bytes >= need_bytes) {
-            scratch_ptr = args.scratch;
-        } else {
-            scratch_ptr = seal_unpack_scratch(need_bytes, stream);
-        }
-    }
-    if (scratch_ptr != nullptr) {
+    const bool dense_fits_full = (kv_len <= k_gqa_prefill_unpack_max_kv);
+    const std::size_t dense_need =
+        dense_fits_full ? gqa_prefill_scratch_bytes(args.format, kv_len, args.shape) : 0;
+    if (dense_fits_full && dense_need > 0 && args.scratch != nullptr &&
+        args.scratch_bytes >= dense_need) {
         dispatch_gqa_head_dim(args.shape.head_dim, [&](auto hd) {
             dispatch_gqa_format(args.format, [&](auto tag) {
                 if constexpr (decltype(tag)::k_is_seal) {
                     run_seal_unpack_prefill<decltype(tag), decltype(hd)::value>(
-                        args, kv_len, gate_hs, gate_rs, scale_log2e, scratch_ptr, stream);
+                        args, kv_len, gate_hs, gate_rs, scale_log2e, args.scratch, stream);
                 }
             });
         });
@@ -532,33 +607,22 @@ bool try_gqa_prefill_seal_unpack(const GqaPrefill& args, int kv_len, int gate_hs
     const bool sparse_unpack_eligible =
         args.shape.head_dim == k_gqa_head_dim &&
         args.selected_blocks != nullptr && args.top_blocks > 0 &&
-        args.pos0 >= args.budget_tokens && args.tokens >= 8;
-    if (sparse_unpack_eligible) {
-        const SealSparseLayout layout = SealSparseLayout::plan(args, kv_len);
-        const std::size_t want_bytes =
-            std::min(layout.need_all_h_bytes, k_unpack_sparse_max_bytes);
-        const std::size_t min_grouped_bytes =
-            std::min(layout.need_1h_bytes, k_unpack_sparse_max_bytes);
-        UnpackScratchView sp{args.scratch, args.scratch != nullptr ? args.scratch_bytes : 0};
-        if (sp.ptr == nullptr || sp.bytes < std::max(k_unpack_default_cap_bytes, min_grouped_bytes)) {
-            UnpackScratchView grown = seal_unpack_scratch_ex(
-                k_unpack_default_cap_bytes, std::max(want_bytes, k_unpack_sparse_cap_bytes), stream);
-            if (grown.ptr != nullptr && grown.bytes > sp.bytes) sp = grown;
-        }
-        if (sp.ptr != nullptr) {
-            bool ran = false;
-            dispatch_gqa_format(args.format, [&](auto tag) {
-                if constexpr (decltype(tag)::k_is_seal) {
-                    ran = run_seal_sparse_unpack_prefill<decltype(tag)>(
-                        args, kv_len, gate_hs, gate_rs, scale_log2e, sp.ptr, sp.bytes, stream);
-                }
-            });
-            if (ran) return true;
-        }
+        args.pos0 >= args.budget_tokens && args.tokens >= 1;
+    if (sparse_unpack_eligible && args.scratch != nullptr && args.scratch_bytes > 0) {
+        bool ran = false;
+        dispatch_gqa_format(args.format, [&](auto tag) {
+            if constexpr (decltype(tag)::k_is_seal) {
+                ran = run_seal_sparse_unpack_prefill<decltype(tag)>(
+                    args, kv_len, gate_hs, gate_rs, scale_log2e, args.scratch, args.scratch_bytes,
+                    stream);
+            }
+        });
+        if (ran) return true;
     }
-    if (need_bytes > 0 || sparse_unpack_eligible) {
+    if (dense_fits_full || sparse_unpack_eligible) {
         perf::state().note("seal_unpack_fallback",
-                           "unpack scratch unavailable; falling back to inline sealed prefill");
+                           "planned unpack scratch missing or undersized; falling back to inline "
+                           "sealed prefill");
     }
     return false;
 }
