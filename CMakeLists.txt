@@ -286,6 +286,7 @@ seppia_static_library(seppia_models_common_host
   src/models/common/spill/avx512.cpp
   src/models/common/spill/host.cpp
   src/models/common/spill/quant_avx2.cpp
+  src/models/common/spill/quant_avx512.cpp
   src/models/common/spill/quant_scalar.cpp
   src/models/common/vision/probe.cpp
 )
@@ -304,10 +305,11 @@ if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$")
       set(_sep_avx2_vnni_flags ${_sep_avx2_flags})
     endif()
   endif()
-  set_source_files_properties(src/models/common/spill/avx512.cpp     PROPERTIES COMPILE_OPTIONS "${_sep_avx512_flags}")
-  set_source_files_properties(src/models/common/spill/avx2.cpp       PROPERTIES COMPILE_OPTIONS "${_sep_avx2_flags}")
-  set_source_files_properties(src/models/common/spill/quant_avx2.cpp PROPERTIES COMPILE_OPTIONS "${_sep_avx2_flags}")
-  set_source_files_properties(src/models/common/spill/avx2_vnni.cpp  PROPERTIES COMPILE_OPTIONS "${_sep_avx2_vnni_flags}")
+  set_source_files_properties(src/models/common/spill/avx512.cpp       PROPERTIES COMPILE_OPTIONS "${_sep_avx512_flags}")
+  set_source_files_properties(src/models/common/spill/quant_avx512.cpp PROPERTIES COMPILE_OPTIONS "${_sep_avx512_flags}")
+  set_source_files_properties(src/models/common/spill/avx2.cpp         PROPERTIES COMPILE_OPTIONS "${_sep_avx2_flags}")
+  set_source_files_properties(src/models/common/spill/quant_avx2.cpp   PROPERTIES COMPILE_OPTIONS "${_sep_avx2_flags}")
+  set_source_files_properties(src/models/common/spill/avx2_vnni.cpp    PROPERTIES COMPILE_OPTIONS "${_sep_avx2_vnni_flags}")
 endif()
 target_link_libraries(seppia_models_common_host PUBLIC seppia_core_host seppia_gpu_host seppia_edit_host seppia_lora_host seppia_weights seppia_text)
 target_link_libraries(seppia_models_common_host PRIVATE nlohmann_json::nlohmann_json)
