@@ -29,7 +29,6 @@ constexpr int k_min_ctx_tokens = 16;
 constexpr int k_kv_resident_slab_pages = 512;
 constexpr std::size_t k_kv_resident_plane_align_bytes = 256;
 constexpr std::size_t k_kv_resident_transient_prefill_stage_budget_bytes = std::size_t{64} << 20;
-constexpr std::size_t k_max_park_bounce_bytes = std::size_t{16} << 20;
 constexpr std::size_t k_prepare_blas_workspace_bytes = std::size_t{32} << 20;
 constexpr std::size_t k_prepare_graph_per_layer_bytes = std::size_t{3} << 20;
 constexpr std::size_t k_prepare_graph_per_layer_per_bucket_bytes = std::size_t{1} << 20;
@@ -1070,11 +1069,15 @@ struct PlannerState {
             footprint.aliases_prefill_decode_scratch
                 ? std::max(prefill_working_bytes, footprint.decode_scratch_bytes)
                 : add(prefill_working_bytes, footprint.decode_scratch_bytes);
+        const auto& primary_acc = observed.limits.front().account;
+        const std::size_t primary_vram_headroom_bytes =
+            vram::sat_sub(primary_acc.free_bytes, primary_acc.floor_bytes);
         const std::size_t park_bounce_bytes =
             (footprint.num_layers > 0 && footprint.supports_tier_parking &&
              request.charge_park_bounce)
-                ? std::min(k_max_park_bounce_bytes,
-                           add(reserved_kv_base_bytes, footprint.bytes_per_checkpoint))
+                ? vram::choose_vram_park_bounce_bytes(
+                      add(reserved_kv_base_bytes, footprint.bytes_per_checkpoint),
+                      primary_vram_headroom_bytes)
                 : std::size_t{0};
         const std::size_t prepare_blas_bytes =
             (footprint.num_layers > 0 && request.charge_blas_workspace)

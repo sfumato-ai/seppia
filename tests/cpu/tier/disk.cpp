@@ -1109,6 +1109,7 @@ void test_wave_r2_multi_fingerprint_dir_budget_and_multiprocess_reinspect() {
 }
 
 void test_chunked_restore_replaced_source() {
+    test::ScopedEnv ram_env("SEPPIA_HOST_RAM_MB", "512");
     constexpr std::size_t k_bytes = (std::size_t{16} << 20) + 1;
     const auto old_bytes = make_blob(k_bytes, 17);
     const auto new_bytes = make_blob(k_bytes, 23);
@@ -1159,6 +1160,7 @@ void test_chunked_restore_replaced_source() {
 }
 
 void test_wave_r4_chunked_restore_cancel_and_eof_checksum_rollback() {
+    test::ScopedEnv ram_env("SEPPIA_HOST_RAM_MB", "512");
     test::TempDir tmp("disk_chunked_restore_r4");
     const auto fp = make_fp(0x44440004ULL);
     auto store = disk::open(tmp.path(), std::size_t{64} << 20, fp);

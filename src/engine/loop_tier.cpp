@@ -2,7 +2,9 @@
 
 #include "core/admission.h"
 #include "core/math.h"
+#include "core/os.h"
 #include "core/perf.h"
+#include "tier/budget.h"
 
 #include <algorithm>
 #include <cstddef>
@@ -14,7 +16,6 @@
 namespace seppia::engine {
 namespace {
 
-constexpr std::size_t k_max_bg_park_bytes = std::size_t{256} << 20;
 constexpr std::size_t k_force_park_max_branches = 8;
 
 uint64_t park_entry_key_hash(const tier::Entry& entry) noexcept {
@@ -412,8 +413,10 @@ void Loop::enqueue_bg_park(tier::Entry entry, std::vector<std::byte> blob, uint6
             break;
         }
     }
+    const std::size_t max_bg_park_bytes =
+        tier::detail::choose_bg_park_budget_bytes(os::host_mem_info().effective_available_bytes());
     while (!bg_park_queue_.empty() &&
-           bg_park_queued_bytes_ + blob.size() > k_max_bg_park_bytes) {
+           bg_park_queued_bytes_ + blob.size() > max_bg_park_bytes) {
         bg_park_queued_bytes_ -= bg_park_queue_.front().blob.size();
         bg_park_queue_.pop_front();
         perf::state().note("tier_bg_park_coalesce",

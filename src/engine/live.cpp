@@ -116,8 +116,6 @@ MemoryPlanResult plan_engine_memory(const Options& options, bool enable_spec,
 
 namespace {
 
-constexpr std::size_t k_max_park_bounce_bytes = std::size_t{16} << 20;
-
 double seconds_since(std::chrono::steady_clock::time_point t0) noexcept {
     return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
 }
@@ -397,7 +395,13 @@ class LiveEngine final : public Engine {
         park_read_done_ev_ = cuda::Event::create(cudaEventDisableTiming);
 
         if (store_ && full_snapshot_bytes) {
-            const auto chunk = std::min(full_snapshot_bytes, k_max_park_bounce_bytes);
+            const std::size_t vram_headroom_bytes =
+                !plan.observed.limits.empty()
+                    ? vram::sat_sub(plan.observed.limits.front().account.free_bytes,
+                                    plan.observed.limits.front().account.floor_bytes)
+                    : std::size_t{0};
+            const auto chunk =
+                vram::choose_vram_park_bounce_bytes(full_snapshot_bytes, vram_headroom_bytes);
             park_bounce_ = cuda::DeviceBuffer(chunk);
             if (store_->kind() != tier::Kind::host_ram) {
                 if (auto stage = cuda::try_pin(chunk)) {

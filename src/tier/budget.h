@@ -3,6 +3,7 @@
 #include "seppia/vram.h"
 
 #include <algorithm>
+#include <bit>
 #include <cstddef>
 #include <optional>
 
@@ -11,6 +12,24 @@ namespace seppia::tier::detail {
 constexpr std::size_t align_down_pages(std::size_t bytes, std::size_t page_bytes) noexcept {
     if (page_bytes == 0) return bytes;
     return (bytes / page_bytes) * page_bytes;
+}
+
+constexpr std::size_t choose_host_stage_bytes(std::size_t total_bytes,
+                                              std::size_t avail_pin_bytes) noexcept {
+    if (total_bytes == 0 || avail_pin_bytes == 0) return 0;
+    constexpr std::size_t k_min_stage_bytes = std::size_t{4} << 20;
+    constexpr std::size_t k_max_stage_bytes = std::size_t{256} << 20;
+    const std::size_t scaled_bytes = std::bit_floor(avail_pin_bytes / 32);
+    const std::size_t clamped_bytes =
+        std::clamp(scaled_bytes, k_min_stage_bytes, k_max_stage_bytes);
+    return std::min(total_bytes, std::min(avail_pin_bytes, clamped_bytes));
+}
+
+constexpr std::size_t choose_bg_park_budget_bytes(
+    std::size_t effective_avail_ram_bytes) noexcept {
+    constexpr std::size_t k_min_bg_park_bytes = std::size_t{256} << 20;
+    constexpr std::size_t k_max_bg_park_bytes = std::size_t{1} << 30;
+    return std::clamp(effective_avail_ram_bytes / 16, k_min_bg_park_bytes, k_max_bg_park_bytes);
 }
 
 struct AutoHostBudgetInput {

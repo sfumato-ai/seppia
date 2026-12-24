@@ -5,12 +5,14 @@
 #include "core/memory.h"
 #include "core/os.h"
 #include "core/perf.h"
+#include "core/stream.h"
 #include "seppia/vram.h"
 #include "tier/budget.h"
 #include "tier/internal.h"
 #include "tier/disk.h"
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -26,52 +28,125 @@
 namespace seppia::tier {
 namespace {
 
-constexpr std::size_t k_disk_stage_max_bytes = std::size_t{32} << 20;
 constexpr std::size_t k_disk_stage_min_bytes = std::size_t{4} << 20;
 
-std::optional<cuda::PinnedHost> try_pin_stage(std::size_t total_bytes) {
-    if (total_bytes == 0) return std::nullopt;
+struct StagedRing {
+    std::array<cuda::PinnedHost, 2> slots;
+    std::size_t count = 0;
+
+    explicit operator bool() const noexcept { return count > 0; }
+    std::size_t slot_bytes() const noexcept { return count > 0 ? slots[0].bytes() : 0; }
+};
+
+StagedRing try_pin_stage_ring(std::size_t total_bytes) {
+    StagedRing ring{};
+    if (total_bytes == 0) return ring;
+    const std::size_t avail_pin_bytes = vram::probe_host_budget(
+        os::host_mem_info(), cuda::PinnedHost::total_pinned_bytes(), os::host_pin_limit_bytes(),
+        os::host_pin_headroom_bytes(), os::has_host_pin_limit_override(), os::k_is_windows, false);
     const std::size_t floor_bytes = std::min(total_bytes, k_disk_stage_min_bytes);
-    std::size_t want = std::min(total_bytes, k_disk_stage_max_bytes);
+    std::size_t want = detail::choose_host_stage_bytes(total_bytes, avail_pin_bytes);
+    if (want == 0) want = floor_bytes;
     while (want >= floor_bytes) {
-        if (auto buf = cuda::try_pin(want)) return buf;
+        if (want >= 2 * k_disk_stage_min_bytes && total_bytes > want / 2) {
+            const std::size_t half = want / 2;
+            auto s0 = cuda::try_pin(half);
+            auto s1 = s0 ? cuda::try_pin(half) : std::nullopt;
+            if (s0 && s1) {
+                ring.slots[0] = std::move(*s0);
+                ring.slots[1] = std::move(*s1);
+                ring.count = 2;
+                return ring;
+            }
+            if (s0) {
+                ring.slots[0] = std::move(*s0);
+                ring.count = 1;
+                return ring;
+            }
+        } else if (auto s0 = cuda::try_pin(want)) {
+            ring.slots[0] = std::move(*s0);
+            ring.count = 1;
+            return ring;
+        }
         if (want <= floor_bytes) break;
         want = std::max(want / 2, floor_bytes);
     }
-    return std::nullopt;
+    return ring;
 }
 
 template <bool k_d2h, class HostPtr, class SpanT>
-void copy_spans_staged(HostPtr host, std::span<const SpanT> spans, cuda::PinnedHost& stage,
+void copy_spans_staged(HostPtr host, std::span<const SpanT> spans, StagedRing& ring,
                        Stream stream) {
     using DevPtr = std::conditional_t<k_d2h, const std::byte*, std::byte*>;
-    const std::size_t cap = stage.bytes();
-    std::byte* const buf = stage.data();
+    const std::size_t cap = ring.slot_bytes();
+    const std::size_t n_slots = ring.count;
+
+    std::array<cuda::Event, 2> ev{
+        cuda::Event::create(cudaEventDisableTiming),
+        cuda::Event::create(cudaEventDisableTiming),
+    };
+    struct PendingCopy {
+        HostPtr dst = nullptr;
+        std::size_t bytes = 0;
+        bool armed = false;
+    };
+    std::array<PendingCopy, 2> pending{};
+    struct DrainGuard {
+        std::array<cuda::Event, 2>& events;
+        std::array<PendingCopy, 2>& pend;
+        std::size_t slots = 0;
+        ~DrainGuard() noexcept {
+            for (std::size_t i = 0; i < slots; ++i) {
+                if (pend[i].armed) cuda::drain_teardown(events[i]);
+            }
+        }
+    } drain_guard{ev, pending, n_slots};
+
+    std::size_t cur = 0;
+    auto drain_slot = [&](std::size_t idx) {
+        if (!pending[idx].armed) return;
+        if constexpr (k_d2h) {
+            cuda::sync_download(ev[idx]);
+            std::memcpy(pending[idx].dst, ring.slots[idx].data(), pending[idx].bytes);
+        } else {
+            cuda::sync_stage(ev[idx]);
+        }
+        pending[idx].armed = false;
+    };
+
     auto xfer_1d = [&](DevPtr dev_ptr, HostPtr host_ptr, std::size_t bytes) {
+        drain_slot(cur);
+        std::byte* const buf = ring.slots[cur].data();
         if constexpr (k_d2h) {
             CUDA_CHECK(cudaMemcpyAsync(buf, dev_ptr, bytes, cudaMemcpyDefault, stream));
-            cuda::sync_download(stream);
-            std::memcpy(host_ptr, buf, bytes);
+            ev[cur].record(stream);
+            pending[cur] = PendingCopy{host_ptr, bytes, true};
         } else {
             std::memcpy(buf, host_ptr, bytes);
             CUDA_CHECK(cudaMemcpyAsync(dev_ptr, buf, bytes, cudaMemcpyDefault, stream));
-            cuda::sync_setup(stream);
+            ev[cur].record(stream);
+            pending[cur] = PendingCopy{nullptr, bytes, true};
         }
+        cur = (cur + 1) % n_slots;
     };
     auto xfer_2d = [&](DevPtr dev_ptr, std::size_t stride, HostPtr host_ptr, std::size_t row_bytes,
                        std::size_t n_rows) {
         const std::size_t bytes = n_rows * row_bytes;
+        drain_slot(cur);
+        std::byte* const buf = ring.slots[cur].data();
         if constexpr (k_d2h) {
             CUDA_CHECK(cudaMemcpy2DAsync(buf, row_bytes, dev_ptr, stride, row_bytes, n_rows,
                                          cudaMemcpyDefault, stream));
-            cuda::sync_download(stream);
-            std::memcpy(host_ptr, buf, bytes);
+            ev[cur].record(stream);
+            pending[cur] = PendingCopy{host_ptr, bytes, true};
         } else {
             std::memcpy(buf, host_ptr, bytes);
             CUDA_CHECK(cudaMemcpy2DAsync(dev_ptr, stride, buf, row_bytes, row_bytes, n_rows,
                                          cudaMemcpyDefault, stream));
-            cuda::sync_setup(stream);
+            ev[cur].record(stream);
+            pending[cur] = PendingCopy{nullptr, bytes, true};
         }
+        cur = (cur + 1) % n_slots;
     };
     for (const SpanT& s : spans) {
         const std::size_t packed = s.packed_bytes();
@@ -101,6 +176,17 @@ void copy_spans_staged(HostPtr host, std::span<const SpanT> spans, cuda::PinnedH
             }
         }
         host += packed;
+    }
+    for (std::size_t i = 0; i < n_slots; ++i) {
+        const std::size_t idx = (cur + i) % n_slots;
+        if (!pending[idx].armed) continue;
+        if constexpr (k_d2h) {
+            cuda::sync_download(ev[idx]);
+            std::memcpy(pending[idx].dst, ring.slots[idx].data(), pending[idx].bytes);
+        } else {
+            cuda::sync_setup(ev[idx]);
+        }
+        pending[idx].armed = false;
     }
 }
 
@@ -132,8 +218,8 @@ class CudaDisk final : public Store {
                                       protected_id);
         }
         std::vector<std::byte> host(total_bytes);
-        if (auto stage = try_pin_stage(total_bytes)) {
-            copy_spans_staged<true>(host.data(), src, *stage, stream);
+        if (auto stage = try_pin_stage_ring(total_bytes)) {
+            copy_spans_staged<true>(host.data(), src, stage, stream);
         } else {
             perf::state().note("tier_disk_pageable_d2h", "disk KV park copies via pageable host buffer");
             copy_spans_d2h(host.data(), src, stream);
@@ -161,8 +247,8 @@ class CudaDisk final : public Store {
         }
         std::vector<std::byte> host(dst_bytes);
         if (!inner_->restore_bytes(id, host)) return false;
-        if (auto stage = try_pin_stage(dst_bytes)) {
-            copy_spans_staged<false>(host.data(), dst, *stage, stream);
+        if (auto stage = try_pin_stage_ring(dst_bytes)) {
+            copy_spans_staged<false>(host.data(), dst, stage, stream);
         } else {
             perf::state().note("tier_disk_pageable_h2d", "disk KV restore copies via pageable host buffer");
             copy_spans_h2d(host.data(), dst, stream);

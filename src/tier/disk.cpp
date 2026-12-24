@@ -4,6 +4,7 @@
 #include "core/math.h"
 #include "core/os.h"
 #include "core/perf.h"
+#include "tier/budget.h"
 #include "tier/prefix.h"
 
 #include <algorithm>
@@ -639,7 +640,10 @@ class DiskStore final : public Store {
                 io_failed = true;
             }
             if (!io_failed) {
-                const std::size_t chunk_cap = std::min(total_bytes, k_restore_chunk_bytes);
+                const std::size_t dyn_stage = detail::choose_host_stage_bytes(
+                    total_bytes, os::host_mem_info().effective_available_bytes());
+                const std::size_t chunk_cap =
+                    dyn_stage > 0 ? dyn_stage : std::min(total_bytes, k_restore_chunk_bytes);
                 std::vector<std::byte> chunk_buf(chunk_cap);
                 for (std::size_t off = 0; off < total_bytes;) {
                     if (cancel.is_requested()) return false;

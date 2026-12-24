@@ -360,6 +360,37 @@ void test_chunked_slab_mid_chunk_oom_pinned_shrink_and_disk_spill() {
     }
 }
 
+void test_choose_host_stage_bg_park_and_vram_bounce() {
+    using namespace seppia::tier::detail;
+    constexpr std::size_t k_mib = std::size_t{1} << 20;
+    constexpr std::size_t k_gib = std::size_t{1} << 30;
+    constexpr std::size_t k_max = std::numeric_limits<std::size_t>::max();
+
+    SEPPIA_TEST_EQ(choose_host_stage_bytes(0, 4 * k_gib), std::size_t{0});
+    SEPPIA_TEST_EQ(choose_host_stage_bytes(1 * k_gib, 0), std::size_t{0});
+    SEPPIA_TEST_EQ(choose_host_stage_bytes(1 * k_gib, 8 * k_mib), 4 * k_mib);
+    SEPPIA_TEST_EQ(choose_host_stage_bytes(1 * k_gib, 2 * k_mib), 2 * k_mib);
+    SEPPIA_TEST_EQ(choose_host_stage_bytes(1 * k_gib, 512 * k_mib), 16 * k_mib);
+    SEPPIA_TEST_EQ(choose_host_stage_bytes(1 * k_gib, 3 * k_gib), 64 * k_mib);
+    SEPPIA_TEST_EQ(choose_host_stage_bytes(1 * k_gib, 4 * k_gib), 128 * k_mib);
+    SEPPIA_TEST_EQ(choose_host_stage_bytes(1 * k_gib, 16 * k_gib), 256 * k_mib);
+    SEPPIA_TEST_EQ(choose_host_stage_bytes(1 * k_gib, k_max), 256 * k_mib);
+    SEPPIA_TEST_EQ(choose_host_stage_bytes(32 * k_mib, 16 * k_gib), 32 * k_mib);
+
+    SEPPIA_TEST_EQ(choose_bg_park_budget_bytes(0), 256 * k_mib);
+    SEPPIA_TEST_EQ(choose_bg_park_budget_bytes(2 * k_gib), 256 * k_mib);
+    SEPPIA_TEST_EQ(choose_bg_park_budget_bytes(8 * k_gib), 512 * k_mib);
+    SEPPIA_TEST_EQ(choose_bg_park_budget_bytes(16 * k_gib), 1 * k_gib);
+    SEPPIA_TEST_EQ(choose_bg_park_budget_bytes(128 * k_gib), 1 * k_gib);
+
+    SEPPIA_TEST_EQ(seppia::vram::choose_vram_park_bounce_bytes(0, 16 * k_gib), std::size_t{0});
+    SEPPIA_TEST_EQ(seppia::vram::choose_vram_park_bounce_bytes(8 * k_mib, 16 * k_gib), 8 * k_mib);
+    SEPPIA_TEST_EQ(seppia::vram::choose_vram_park_bounce_bytes(1 * k_gib, 512 * k_mib), 16 * k_mib);
+    SEPPIA_TEST_EQ(seppia::vram::choose_vram_park_bounce_bytes(1 * k_gib, 2 * k_gib), 32 * k_mib);
+    SEPPIA_TEST_EQ(seppia::vram::choose_vram_park_bounce_bytes(1 * k_gib, 16 * k_gib), 64 * k_mib);
+    SEPPIA_TEST_EQ(seppia::vram::choose_vram_park_bounce_bytes(1 * k_gib, 96 * k_gib), 64 * k_mib);
+}
+
 void test_chunked_slab_8thread_tsan() {
     using namespace seppia::tier;
     constexpr std::size_t k_kib = std::size_t{1} << 10;
@@ -671,6 +702,7 @@ int main() {
     test_auto_host_budget_resolution();
     test_chunked_slab_lazy_alloc_and_3chunk_rw();
     test_chunked_slab_mid_chunk_oom_pinned_shrink_and_disk_spill();
+    test_choose_host_stage_bg_park_and_vram_bounce();
     test_chunked_slab_8thread_tsan();
     test_slab_churn_longest_prefix_and_bounds();
 

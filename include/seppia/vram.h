@@ -213,4 +213,14 @@ constexpr HostTableCacheChoice resolve_host_table_cache_bytes(
                                        : HostTableCacheChoice{};
 }
 
+constexpr std::size_t choose_vram_park_bounce_bytes(std::size_t full_snapshot_bytes,
+                                                    std::size_t vram_headroom_bytes) noexcept {
+    if (full_snapshot_bytes == 0) return 0;
+    constexpr std::size_t k_min_bounce_bytes = std::size_t{16} << 20;
+    constexpr std::size_t k_max_bounce_bytes = std::size_t{64} << 20;
+    const std::size_t cap_bytes =
+        std::clamp(vram_headroom_bytes / 64, k_min_bounce_bytes, k_max_bounce_bytes);
+    return std::min(full_snapshot_bytes, cap_bytes);
+}
+
 }  // namespace seppia::vram
