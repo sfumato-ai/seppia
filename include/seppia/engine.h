@@ -353,6 +353,56 @@ static_assert(!std::is_polymorphic_v<PerfGates>);
 static_assert(std::is_trivially_copyable_v<SpillStats>);
 static_assert(!std::is_polymorphic_v<SpillStats>);
 
+enum class MemoryTier : uint8_t { vram = 0, pinned_ram = 1, system_ram = 2, disk = 3 };
+
+constexpr std::string_view name_of(MemoryTier tier) noexcept {
+    switch (tier) {
+        case MemoryTier::vram: return "vram";
+        case MemoryTier::pinned_ram: return "pinned_ram";
+        case MemoryTier::system_ram: return "system_ram";
+        case MemoryTier::disk: return "disk";
+    }
+    return "vram";
+}
+
+struct MemoryTierBudget {
+    MemoryTier tier = MemoryTier::vram;
+    std::string label;
+    uint64_t total_bytes = 0;
+    uint64_t used_bytes = 0;
+    uint64_t budget_cap_bytes = 0;
+    uint64_t floor_bytes = 0;
+    uint64_t pinned_bytes = 0;
+};
+
+struct MemorySegment {
+    MemoryTier tier = MemoryTier::vram;
+    std::string kind;
+    std::string owner;
+    std::string label;
+    uint64_t used_bytes = 0;
+    uint64_t reserved_bytes = 0;
+    uint64_t slots_used = 0;
+    uint64_t slots_max = 0;
+};
+
+struct LayerResidency {
+    uint16_t layer_idx = 0;
+    uint16_t gpu_slots = 0;
+    uint16_t total_slots = 0;
+};
+
+struct MemoryMap {
+    std::vector<MemoryTierBudget> tiers;
+    std::vector<MemorySegment> segments;
+    std::vector<LayerResidency> layers;
+};
+
+static_assert(!std::is_polymorphic_v<MemoryTierBudget>);
+static_assert(!std::is_polymorphic_v<MemorySegment>);
+static_assert(std::is_trivially_copyable_v<LayerResidency>);
+static_assert(!std::is_polymorphic_v<MemoryMap>);
+
 struct LiveStats {
     std::string model_id;
     std::string gpu_name;
@@ -400,6 +450,7 @@ struct LiveStats {
     std::vector<LoraAdapterInfo> active_loras;
     tier::Stats parking{};
     GenerateStats last_request{};
+    MemoryMap memory_map{};
 };
 
 struct Options {

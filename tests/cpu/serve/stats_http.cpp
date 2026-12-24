@@ -102,6 +102,31 @@ void test_http_endpoints_and_completions() {
     cfg.initial_stats.spill.spilled_layers = 16;
     cfg.initial_stats.spill.min_layer_live_slots = 192;
     cfg.initial_stats.spill.max_layer_slots = 256;
+    cfg.initial_stats.spill.measured_pcie_gbps = 24.5;
+    cfg.initial_stats.spill.off_gpu_expert_bytes = std::size_t{4} << 30;
+    cfg.initial_stats.memory_map.tiers.push_back(MemoryTierBudget{
+        .tier = MemoryTier::vram,
+        .label = "GPU 0 · RTX 4090",
+        .total_bytes = uint64_t{24} << 30,
+        .used_bytes = uint64_t{20} << 30,
+        .budget_cap_bytes = uint64_t{23} << 30,
+        .floor_bytes = uint64_t{1} << 30,
+    });
+    cfg.initial_stats.memory_map.segments.push_back(MemorySegment{
+        .tier = MemoryTier::vram,
+        .kind = "moe_cache",
+        .owner = "moe.cache",
+        .label = "MoE Hot Expert Cache",
+        .used_bytes = uint64_t{10} << 30,
+        .reserved_bytes = uint64_t{10} << 30,
+        .slots_used = 192,
+        .slots_max = 256,
+    });
+    cfg.initial_stats.memory_map.layers.push_back(LayerResidency{
+        .layer_idx = 0,
+        .gpu_slots = 192,
+        .total_slots = 256,
+    });
 
     serve::ServerOptions opts;
     opts.max_queue = 2;
@@ -150,6 +175,19 @@ void test_http_endpoints_and_completions() {
         SEPPIA_TEST_EQ(spill.at("spilled_layers").get<int>(), 16);
         SEPPIA_TEST_EQ(spill.at("min_layer_live_slots").get<int>(), 192);
         SEPPIA_TEST_EQ(spill.at("max_layer_slots").get<int>(), 256);
+        SEPPIA_TEST_CHECK(std::abs(spill.at("measured_pcie_gbps").get<double>() - 24.5) < 1e-6);
+        SEPPIA_TEST_EQ(spill.at("off_gpu_expert_bytes").get<uint64_t>(), uint64_t{4} << 30);
+        const Json& mmap = j.at("memory_map");
+        SEPPIA_TEST_EQ(mmap.at("tiers").size(), std::size_t{1});
+        SEPPIA_TEST_EQ(mmap.at("tiers")[0].at("tier").get<std::string>(), "vram");
+        SEPPIA_TEST_EQ(mmap.at("tiers")[0].at("used_bytes").get<uint64_t>(), uint64_t{20} << 30);
+        SEPPIA_TEST_EQ(mmap.at("segments").size(), std::size_t{1});
+        SEPPIA_TEST_EQ(mmap.at("segments")[0].at("kind").get<std::string>(), "moe_cache");
+        SEPPIA_TEST_EQ(mmap.at("segments")[0].at("owner").get<std::string>(), "moe.cache");
+        SEPPIA_TEST_EQ(mmap.at("layers").size(), std::size_t{1});
+        SEPPIA_TEST_EQ(mmap.at("layers")[0].at("l").get<int>(), 0);
+        SEPPIA_TEST_EQ(mmap.at("layers")[0].at("gpu").get<int>(), 192);
+        SEPPIA_TEST_EQ(mmap.at("layers")[0].at("total").get<int>(), 256);
         const Json& gpu = j.at("gpu");
         for (const char* k : {"util_pct", "power_w", "power_limit_w", "temp_c"}) {
             SEPPIA_TEST_CHECK(gpu.contains(k) && (gpu[k].is_null() || gpu[k].is_number()));

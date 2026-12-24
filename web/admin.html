@@ -2,519 +2,337 @@
 <html lang="en" data-theme="dark">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="viewport" content="width=device-width,initial-scale=1">
 <meta name="color-scheme" content="dark light">
 <title>seppia admin</title>
-<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' shape-rendering='crispEdges'%3E%3Crect width='16' height='16' fill='%230d0b09'/%3E%3Cpath fill='%23f4efe7' d='M8 0h1v16H8zM10 0h1v16h-1zM12 0h4v16h-4z'/%3E%3Cpath stroke='%23f4efe7' stroke-dasharray='1 1' d='M4.5 0v16M6.5 0v16M1.5 1v15M3.5 1v15M5.5 1v15M7.5 1v15M9.5 1v15M11.5 1v15'/%3E%3C/svg%3E">
+<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Crect width='16' height='16' fill='%230d0b09'/%3E%3Cpath fill='%23f4efe7' d='M8 0h1v16H8zm2 0h1v16h-1zm2 0h4v16h-4z'/%3E%3C/svg%3E">
 <!--SEPPIA_I18N-->
 <style>
-:root{
-  --font-sans:"Host Grotesk",ui-sans-serif,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;
-  --font-mono:"Martian Mono",ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace;
-  --lamp-950:oklch(15% .006 60);--lamp-900:oklch(18.5% .007 60);--lamp-850:oklch(22.5% .008 60);
-  --smoke-700:oklch(33% .009 65);--smoke-600:oklch(45% .01 65);--smoke-500:oklch(60% .01 70);
-  --smoke-400:oklch(70% .01 70);--smoke-300:oklch(82% .01 75);
-  --bone-200:oklch(90% .012 80);--bone-100:oklch(95.5% .012 80);--bone-50:oklch(98.2% .008 80);
-  --cinnabar-400:oklch(70% .175 35);--cinnabar-500:oklch(64% .205 33);--cinnabar-600:oklch(56% .19 32);
-  --bg:var(--lamp-950);--surface:var(--lamp-900);--raised:var(--lamp-850);
-  --line:var(--smoke-700);--line-strong:var(--smoke-600);
-  --text:var(--bone-100);--text-muted:var(--smoke-400);--text-faint:var(--smoke-500);
-  --accent:var(--cinnabar-500);--accent-ink:var(--lamp-950);--accent-text:var(--cinnabar-400);
-  --ok:#34d399;--warn:#f59e0b;--err:var(--accent-text);
-  color-scheme:dark;
-}
-:root[data-theme=light]{
-  --bg:var(--bone-50);--surface:var(--bone-100);--raised:#fff;--line:var(--bone-200);--line-strong:var(--smoke-300);
-  --text:var(--lamp-950);--text-muted:var(--smoke-600);--text-faint:oklch(54% .01 70);
-  --accent-text:var(--cinnabar-600);
-  --ok:#059669;--warn:#d97706;--err:var(--cinnabar-600);
-  color-scheme:light;
-}
-*{box-sizing:border-box;margin:0;padding:0;border:0 solid var(--line)}
-body{background:var(--bg);color:var(--text);font-family:var(--font-sans);font-size:13px;line-height:1.45;min-height:100vh;-webkit-font-smoothing:antialiased;-moz-osx-font-smoothing:grayscale}
-.mono{font-family:var(--font-mono);font-variant-numeric:tabular-nums}
-.muted{color:var(--text-muted)}.faint{color:var(--text-faint)}
-.hidden{display:none!important}
-header{position:sticky;top:0;z-index:20;display:flex;align-items:center;justify-content:space-between;gap:12px;height:50px;padding:0 16px;background:var(--bg);border-bottom-width:1px}
-.row{display:flex;align-items:center;gap:8px}.wrap{flex-wrap:wrap}
-.badge{display:inline-flex;align-items:center;gap:6px;padding:2px 8px;border-radius:999px;border-width:1px;font-size:11px;background:var(--surface)}
-.badge.ok{border-color:var(--ok);color:var(--ok)}.badge.warn{border-color:var(--warn);color:var(--warn)}.badge.err{border-color:var(--err);color:var(--err)}
-.dot{width:7px;height:7px;border-radius:50%;background:var(--text-faint)}.dot.ok{background:var(--ok)}.dot.warn{background:var(--warn)}.dot.err{background:var(--err)}
-button,select,input{font:inherit;color:inherit;background:var(--raised);border-width:1px;border-radius:6px;padding:5px 10px}
-button{cursor:pointer;font-family:var(--font-mono);font-size:11.5px;transition:border-color .15s,background-color .15s}
-button:hover{border-color:var(--line-strong);background:var(--surface)}
-button.primary{background:var(--accent);border-color:var(--accent);color:var(--accent-ink);font-weight:600}
-button.danger{border-color:var(--err);color:var(--err)}
-button:disabled{opacity:.45;cursor:default}
-.btn-icon{display:inline-flex;align-items:center;justify-content:center;width:30px;height:30px;padding:0}
-main{max-width:1440px;margin:0 auto;padding:14px;display:grid;gap:14px}
-.grid-4{display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:12px}
-.grid-2{display:grid;grid-template-columns:repeat(auto-fit,minmax(420px,1fr));gap:12px}
-.card{background:var(--surface);border-width:1px;border-radius:10px;padding:12px;display:flex;flex-direction:column;gap:10px}
-.card-h{display:flex;align-items:center;justify-content:space-between;gap:8px;border-bottom-width:1px;padding-bottom:8px}
-.title{font-family:var(--font-mono);font-size:11px;letter-spacing:.1em;text-transform:uppercase;color:var(--text-muted)}
-.hero{font-size:26px;font-weight:600;line-height:1.1}
-.bar-row{display:grid;grid-template-columns:64px 1fr 110px;align-items:center;gap:8px;font-size:11.5px}
-.track{height:6px;background:var(--raised);border-radius:999px;overflow:hidden}
-.fill{height:100%;width:0%;background:var(--text);transition:width .25s}
-.fill.accent{background:var(--accent)}.fill.warn{background:var(--warn)}
-.spark{width:100%;height:52px;display:block}
-.table-wrap{overflow:auto;max-height:290px}
+:root{--sans:"Host Grotesk",ui-sans-serif,system-ui,sans-serif;--mono:"Martian Mono",ui-monospace,Menlo,Consolas,monospace;--bg:oklch(14.2% .006 58);--sf:oklch(17.5% .007 58);--hi:oklch(21.5% .008 60);--ln:oklch(32% .009 62);--lns:oklch(44% .01 65);--tx:oklch(95.5% .012 80);--tm:oklch(71% .01 72);--tf:oklch(58% .01 70);--ac:oklch(64% .205 33);--at:oklch(70% .175 35);--ai:oklch(14.2% .006 58);--ok:#34d399;--wn:#f59e0b;--cy:#38bdf8;--vi:#a78bfa;--er:var(--at);--ht:rgba(244,239,231,.11);--hb:rgba(244,239,231,.03);--hatch:repeating-linear-gradient(-45deg,var(--ht) 0 2px,var(--hb) 2px 6px);color-scheme:dark}
+:root[data-theme=light]{--bg:oklch(98.2% .008 80);--sf:oklch(95.5% .012 80);--hi:#fff;--ln:oklch(82% .014 76);--lns:oklch(68% .014 72);--tx:oklch(14.2% .006 58);--tm:oklch(42% .012 65);--tf:oklch(55% .01 68);--ac:oklch(56% .19 32);--at:oklch(56% .19 32);--ai:#fff;--ok:#059669;--wn:#d97706;--cy:#0284c7;--vi:#7c3aed;--er:var(--at);--ht:rgba(25,21,18,.13);--hb:rgba(25,21,18,.04);color-scheme:light}
+*{box-sizing:border-box;margin:0;padding:0}
+body{background:var(--bg);color:var(--tx);font:12.5px/1.4 var(--mono);font-variant-numeric:tabular-nums;display:flex;flex-direction:column;min-height:100vh}
+.m{color:var(--tm)}.f{color:var(--tf)}.ok{color:var(--ok)}.wn{color:var(--wn)}.cy{color:var(--cy)}.ac{color:var(--at)}.er{color:var(--er)}.hidden{display:none!important}
+.sh{width:100%;max-width:1580px;margin:0 auto;padding:12px 18px;display:flex;flex-direction:column;gap:11px;flex:1}
+header{display:flex;flex-direction:column;gap:6px;padding-bottom:8px;border-bottom:1px solid var(--lns)}
+.sb,.r{display:flex;align-items:center;gap:8px;flex-wrap:wrap}.sb{justify-content:space-between}
+.c{display:flex;flex-direction:column;gap:6px;min-width:0}
+.bn{font-weight:700;font-size:14px;letter-spacing:.08em}
+.pl,.gl,button,select,input{border:1px solid var(--ln);border-radius:4px;background:var(--sf);font:11.5px/1.3 var(--mono);color:var(--tx)}
+.pl{padding:1px 7px}.pl.wn{border-color:var(--wn);color:var(--wn)}.pl.er{border-color:var(--er);color:var(--er)}
+.dt,.gl i{border-radius:50%;background:var(--tf);display:inline-block}.dt{width:8px;height:8px}.dt.ok{background:var(--ok);box-shadow:0 0 6px var(--ok)}.dt.wn{background:var(--wn)}.dt.er{background:var(--er)}
+.lt{font-weight:700;color:var(--ok)}.lt.fz{color:var(--wn)}.st{color:var(--tf)}.st.active{color:var(--ok);font-weight:700}
+button,select,input{padding:3px 7px}button{cursor:pointer}button:hover{border-color:var(--lns);background:var(--hi)}
+button.p{background:var(--ac);border-color:var(--ac);color:var(--ai);font-weight:700}button.d{border-color:var(--er);color:var(--er)}
+button.bi{width:26px;height:24px;padding:0;display:inline-flex;align-items:center;justify-content:center}
+.tab{background:none;border:none;padding:2px 6px;font-size:12.5px;color:var(--tm)}.tab.active{color:var(--at);font-weight:700}
+.gl{display:inline-flex;align-items:center;gap:4px;padding:1px 6px;border-radius:3px;color:var(--tm);font-size:11px}.gl i{width:5px;height:5px}
+.gl.on{border-color:var(--ok);color:var(--tx)}.gl.on i{background:var(--ok)}.gl.cy{border-color:var(--cy);color:var(--tx)}.gl.cy i{background:var(--cy)}.gl.wn{border-color:var(--wn);color:var(--wn)}.gl.wn i{background:var(--wn)}
+.lb,.sp{width:100%;display:grid;grid-auto-flow:column;grid-auto-columns:1fr;gap:2px;background:var(--hatch);border-radius:2px;overflow:hidden}
+.lb{height:16px}.lb.sm{height:13px}.lb.xs{height:10px}.lc{height:100%;border-radius:1px}
+.sp{height:34px;align-items:end}.sc{width:100%;border-radius:1px;min-height:2px}
+.c-ok{background:var(--ok)}.c-ac{background:var(--at)}.c-wn{background:var(--wn)}.c-cy{background:var(--cy)}.c-vi{background:var(--vi)}.c-sm{background:var(--tm)}
+.c-vm{background:repeating-linear-gradient(-45deg,var(--cy) 0 2px,transparent 2px 5px);opacity:.75}
+.kg{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:10px 12px}
+fieldset.tc{border:1.5px solid var(--lns);border-radius:7px;padding:7px 12px 10px;background:var(--sf);display:flex;flex-direction:column;justify-content:space-between;gap:6px;min-width:0}
+fieldset.tc.hero{border-color:var(--ac)}
+fieldset.tc legend{padding:0 6px;font-size:11.5px;color:var(--tm)}fieldset.tc.hero legend{color:var(--at);font-weight:600}
+.kv{font-size:16px;font-weight:700}.ks{font-size:11px;color:var(--tm);margin-top:-3px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.dr{display:grid;grid-template-columns:30px 1fr 40px;align-items:center;gap:6px;font-size:11px}.dr span:last-child{text-align:right;color:var(--tm)}
+.split{display:grid;grid-template-columns:44% 1fr;gap:16px;align-items:start}
+.ms{display:flex;justify-content:space-between;gap:8px;font-size:11px;color:var(--tf);flex-wrap:wrap}
+.leg{display:flex;flex-wrap:wrap;gap:6px 11px;padding-top:4px;border-top:1px dashed var(--ln);font-size:11px;color:var(--tm)}
+.sq{width:8px;height:8px;border-radius:1px;display:inline-block;margin-right:4px}
+.sq.ht{background:repeating-linear-gradient(-45deg,var(--cy) 0 2px,transparent 2px 4px);border:1px solid var(--cy)}
+.tw{overflow:auto;max-height:310px}
 table{width:100%;border-collapse:collapse;font-size:11.5px}
-th,td{text-align:left;padding:6px 8px;border-bottom:1px solid var(--line);white-space:nowrap}
-th{position:sticky;top:0;background:var(--surface);color:var(--text-muted);font-family:var(--font-mono);font-size:10.5px;text-transform:uppercase}
-.logs{max-height:260px;overflow:auto;font-size:11px;display:flex;flex-direction:column;gap:3px}
-.log-line{display:flex;gap:8px;border-bottom:1px solid var(--raised);padding:2px 0;word-break:break-word}
-.log-line>span:nth-child(-n+2){flex:none;white-space:nowrap}
-.lvl-warn{color:var(--warn)}.lvl-error{color:var(--err);font-weight:600}
-.field-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:8px}
-.field label{display:block;font-size:11px;color:var(--text-muted);margin-bottom:4px;font-family:var(--font-mono)}
-.field input{width:100%}
-.modal{position:fixed;inset:0;z-index:50;background:#000000b3;display:flex;align-items:center;justify-content:center;padding:16px}
-.modal-box{width:min(400px,100%);background:var(--surface);border-width:1px;border-radius:12px;padding:18px;display:flex;flex-direction:column;gap:12px}
-#toast{position:fixed;right:16px;bottom:16px;z-index:60;background:var(--raised);border-width:1px;border-radius:8px;padding:8px 12px;font-size:12px}
+th{text-align:right;color:var(--tf);font-weight:500;font-size:10.5px;padding:3px 6px 5px;border-bottom:1px solid var(--ln)}
+th:nth-child(-n+2),td:nth-child(-n+2){text-align:left}
+td{text-align:right;padding:4px 6px;white-space:nowrap;border-bottom:1px solid var(--ln)}
+tbody tr:hover{background:var(--hi)}
+.lg{display:grid;grid-template-columns:repeat(auto-fill,minmax(52px,1fr));gap:4px}
+.lce{border:1px solid var(--ln);border-radius:3px;padding:3px;display:flex;flex-direction:column;gap:2px;background:var(--bg);text-align:center;font-size:10px}
+.lbar{height:7px;width:100%;border-radius:1px;overflow:hidden;display:flex;background:var(--hi)}.lgpu{background:var(--at)}.lram{background:var(--wn);opacity:.65}
+.g2{display:grid;grid-template-columns:repeat(auto-fit,minmax(380px,1fr));gap:12px}
+.fg{display:grid;grid-template-columns:repeat(auto-fit,minmax(105px,1fr));gap:8px}.fg label{display:block;font-size:10.5px;color:var(--tm);margin-bottom:2px}.fg input{width:100%}
+.lbox{display:flex;flex-direction:column;gap:2px;max-height:430px;overflow:auto;font-size:11px}
+.lrow{display:grid;grid-template-columns:68px 46px 1fr;gap:8px;padding:2px 0;border-bottom:1px solid var(--ln);word-break:break-word}
+footer{margin-top:auto;padding-top:7px;border-top:1px solid var(--ln);display:flex;flex-direction:column;gap:4px}
+.kl{display:flex;flex-wrap:wrap;gap:11px;font-size:11.5px;color:var(--tm)}.kl kbd{color:var(--tx);font-weight:700;margin-right:3px}
+.mo{position:fixed;inset:0;z-index:50;background:rgba(0,0,0,.68);display:flex;align-items:center;justify-content:center;padding:16px}
+.mb{width:min(400px,100%);background:var(--sf);border:1.5px solid var(--lns);border-radius:7px;padding:14px;display:flex;flex-direction:column;gap:10px}
+#toast{position:fixed;right:16px;bottom:16px;z-index:60;background:var(--sf);border:1.5px solid var(--ok);border-radius:5px;padding:6px 11px;font-size:12px}
+@media(max-width:1100px){.kg{grid-template-columns:repeat(2,minmax(0,1fr))}.split{grid-template-columns:1fr}}
 </style>
 <script>try{const t=localStorage.getItem('seppia.theme');if(t==='light'||t==='dark')document.documentElement.dataset.theme=t}catch(_){}</script>
 </head>
 <body>
-<svg class="hidden" aria-hidden="true">
-  <symbol id="sfumato-mark" viewBox="0 0 16 16" shape-rendering="crispEdges">
-    <path fill="currentColor" d="M8 0h1v16H8zM10 0h1v16h-1zM12 0h4v16h-4z"/>
-    <path stroke="currentColor" stroke-dasharray="1 1" d="M4.5 0v16M6.5 0v16M1.5 1v15M3.5 1v15M5.5 1v15M7.5 1v15M9.5 1v15M11.5 1v15"/>
-  </symbol>
-</svg>
+<svg class="hidden" aria-hidden="true"><symbol id="sfumato-mark" viewBox="0 0 16 16" shape-rendering="crispEdges"><path fill="currentColor" d="M8 0h1v16H8zM10 0h1v16h-1zM12 0h4v16h-4z"/><path stroke="currentColor" stroke-dasharray="1 1" d="M4.5 0v16M6.5 0v16M1.5 1v15M3.5 1v15M5.5 1v15M7.5 1v15M9.5 1v15M11.5 1v15"/></symbol></svg>
+<div class="sh">
 <header>
-  <div class="row">
-    <svg width="16" height="16" aria-hidden="true"><use href="#sfumato-mark"/></svg>
-    <strong class="mono" style="font-size:14px">seppia</strong>
-    <span id="mode-badge" class="badge mono">admin</span>
-    <span id="conn-badge" class="badge mono"><span id="conn-dot" class="dot"></span><span id="conn-txt">connecting</span></span>
-    <span id="drain-badge" class="badge warn mono hidden" data-i18n="admin.draining">draining</span>
-    <span id="throttle-badge" class="badge err mono hidden">throttled</span>
+  <div class="sb">
+    <div class="r"><svg class="ac" width="16" height="16"><use href="#sfumato-mark"/></svg><span class="bn">SEPPIA</span><span id="mode-badge" class="pl ac">admin</span><span id="m-model" class="pl">—</span><span id="drain-badge" class="pl wn hidden" data-i18n="admin.draining">draining</span><span id="throttle-badge" class="pl er hidden">throttled</span></div>
+    <div class="r"><span class="r"><span id="conn-dot" class="dt"></span><span id="conn-txt" class="m">connecting</span></span><span id="live-tag" class="lt">[LIVE]</span><select id="lang-sel" aria-label="Language"><option>en</option><option>zh-CN</option><option>zh-TW</option><option>ja</option><option>ko</option><option>fr</option><option>de</option><option>es</option></select><button id="theme-btn" class="bi" title="Theme (t)"></button><button id="auth-btn" class="admin-only" data-i18n="admin.auth">Key</button><button id="drain-btn" class="admin-only" data-i18n="admin.drain">Drain</button></div>
   </div>
-  <div class="row">
-    <select id="lang-sel" aria-label="Language" class="mono">
-      <option value="en">en</option><option value="zh-CN">zh-CN</option><option value="zh-TW">zh-TW</option>
-      <option value="ja">ja</option><option value="ko">ko</option><option value="fr">fr</option>
-      <option value="de">de</option><option value="es">es</option>
-    </select>
-    <button id="theme-btn" type="button" aria-label="Toggle theme" title="Toggle dark/light theme" class="btn-icon"></button>
-    <button id="auth-btn" type="button" class="admin-only" data-i18n="admin.auth">Key</button>
-    <button id="drain-btn" type="button" class="admin-only" data-i18n="admin.drain">Drain</button>
+  <div class="sb">
+    <nav class="r"><button class="tab active" data-view="overview">[1 Overview]</button><button class="tab" data-view="memory">2 Memory</button><button class="tab" data-view="requests">3 Requests</button><button class="tab admin-only" data-view="controls">4 Controls</button><button class="tab admin-only" data-view="logs">5 Logs</button></nav>
+    <div class="r" id="m-gates"><span class="gl"><i></i>waiting</span></div>
   </div>
 </header>
+<section class="c" id="state-strip">
+  <div class="sb"><div class="r" id="state-list"><b class="ac">State</b><span class="st active" data-st="idle">[Idle]</span><span class="st" data-st="prefill">Prefill</span><span class="st" data-st="decoding">Decoding</span><span class="st" data-st="draining">Draining</span></div><div class="r m"><span><b id="st-tok">0/0</b> tok · <b id="st-pct" class="ok">0%</b></span><span>batch <b id="st-batch">0/1</b></span><span id="m-up">up —</span></div></div>
+  <div id="bar-progress" class="lb"></div>
+</section>
 
-<main>
-  <section class="grid-4">
-    <div class="card">
-      <div class="card-h"><span class="title" data-i18n="admin.throughput">Throughput</span><span id="m-model" class="mono muted">—</span></div>
-      <div class="row" style="justify-content:space-between;align-items:baseline">
-        <div><span id="m-tps" class="hero mono">0.0</span> <span class="mono muted">tok/s</span></div>
-        <span id="m-queue" class="mono muted">0 run · 0 wait</span>
+  <main id="view-overview" class="c">
+    <section class="kg">
+      <fieldset class="tc hero"><legend data-i18n="admin.throughput">Throughput</legend><div class="sb"><span class="kv ac" id="m-tps">0.0 tok/s</span><span class="f" id="m-queue">0 run · 0 wait</span></div><div class="ks" id="k-spd">prefill —</div><div id="spark-tps-line" class="sp"></div></fieldset>
+      <fieldset class="tc"><legend data-i18n="admin.gpu">GPU Load</legend><div class="sb"><span class="kv" id="k-gpu">—</span><span class="f" id="k-cc">—</span></div><div class="ks" id="m-gpu-name">—</div><div id="bar-gpu" class="lb sm"></div></fieldset>
+      <fieldset class="tc"><legend>VRAM + Experts</legend><div class="sb"><span class="kv" id="k-vram">—</span><span class="wn" id="k-vp">—</span></div><div class="ks" id="k-vs">—</div><div id="bar-vm" class="lb sm"></div></fieldset>
+      <fieldset class="tc"><legend>Speculative</legend><div class="sb"><span class="kv ok" id="m-spec">spec off</span><span class="ok" id="k-sk">—</span></div><div class="ks" id="k-ss">—</div><div id="bar-sp" class="lb sm"></div></fieldset>
+      <fieldset class="tc"><legend>Power / Temp</legend><div class="sb"><span class="kv" id="k-pwr">—</span><span class="ok" id="m-ecc">ECC 0/0</span></div><div class="c"><div class="dr"><span class="f">PWR</span><div id="bar-pwr" class="lb xs"></div><span id="v-pwr">—</span></div><div class="dr"><span class="f">TMP</span><div id="bar-tmp" class="lb xs"></div><span id="v-tmp">—</span></div></div></fieldset>
+      <fieldset class="tc"><legend>PCIe / Spill</legend><div class="sb"><span class="kv" id="k-pcie">resident</span><span class="wn" id="k-hit">—</span></div><div class="ks" id="k-ps">—</div><div id="bar-pc" class="lb sm"></div></fieldset>
+      <fieldset class="tc"><legend data-i18n="admin.kv_cache">KV Cache</legend><div class="sb"><span class="kv cy" id="k-kv">0%</span><span class="cy" id="m-kv-fmt">—</span></div><div class="ks" id="k-ks">—</div><div id="spark-kv-line" class="sp"></div></fieldset>
+      <fieldset class="tc"><legend>Queue / TTFT</legend><div class="sb"><span class="kv" id="m-ttft">TTFT —</span><span class="f" id="k-pr">0 preempts</span></div><div class="ks" id="k-cpu">CPU —</div><div id="bar-cpu" class="lb sm"></div></fieldset>
+    </section>
+    <section class="split">
+      <div class="c">
+        <div class="c"><div class="sb"><b class="ac">VRAM</b><span class="m" id="ov-vn">—</span></div><div id="bar-mv" class="lb"></div><div class="ms" id="ov-vs"><span>—</span><span>—</span></div></div>
+        <div class="c"><div class="sb"><b class="wn">Host RAM</b><span class="m" id="ov-rn">—</span></div><div id="bar-mr" class="lb"></div><div class="ms" id="ov-rs"><span>—</span><span>—</span></div></div>
+        <div class="c"><div class="sb"><b class="cy">NVMe L3</b><span class="m" id="ov-dn">—</span></div><div id="bar-md" class="lb"></div><div class="ms" id="ov-ds"><span>—</span><span>—</span></div></div>
+        <div class="c"><div class="sb"><b class="ok">Context</b><span class="m" id="ov-cn">—</span></div><div id="bar-mc" class="lb"></div><div class="ms" id="ov-cs"><span>—</span><span>—</span></div></div>
+        <div class="leg"><span><i class="sq c-ac"></i>Weights</span><span><i class="sq c-wn"></i>MoE</span><span><i class="sq c-cy"></i>KV</span><span><i class="sq c-vi"></i>Drafter/PLE</span><span><i class="sq c-sm"></i>Scratch</span><span><i class="sq ht"></i>VMM</span></div>
       </div>
-      <svg id="spark-tps" class="spark" viewBox="0 0 240 52" preserveAspectRatio="none"><polyline id="spark-tps-line" fill="none" stroke="var(--accent)" stroke-width="2" points=""/></svg>
-      <div class="row mono faint" style="justify-content:space-between;font-size:11px">
-        <span id="m-ttft">TTFT —</span><span id="m-spec">spec —</span>
+      <div class="c">
+        <div class="sb"><b class="ac" data-i18n="admin.recent_requests">Recent Requests</b><span id="recent-cnt" class="f">0</span></div>
+        <div class="tw"><table><thead><tr><th>ID</th><th>MODEL</th><th>IN</th><th>REUSE</th><th>OUT</th><th>TOK/S</th><th>TTFT</th><th>END</th></tr></thead><tbody id="recent-body"></tbody></table></div>
       </div>
-    </div>
+    </section>
+  </main>
 
-    <div class="card">
-      <div class="card-h"><span class="title" data-i18n="admin.gpu">GPU &amp; Thermal</span><span id="m-gpu-name" class="mono muted">—</span></div>
-      <div class="bar-row mono"><span class="faint">VRAM</span><div class="track"><div id="b-vram" class="fill accent"></div></div><span id="v-vram" style="text-align:right">—</span></div>
-      <div class="bar-row mono"><span class="faint">GPU</span><div class="track"><div id="b-util" class="fill"></div></div><span id="v-util" style="text-align:right">—</span></div>
-      <div class="bar-row mono"><span class="faint">Power</span><div class="track"><div id="b-pwr" class="fill"></div></div><span id="v-pwr" style="text-align:right">—</span></div>
-      <div class="bar-row mono"><span class="faint">Temp</span><div class="track"><div id="b-tmp" class="fill"></div></div><span id="v-tmp" style="text-align:right">—</span></div>
-      <div class="mono faint" style="font-size:11px" id="m-ecc">ECC: —</div>
-    </div>
+  <main id="view-memory" class="c hidden">
+    <fieldset class="tc hero">
+      <legend>Multi-Tier Memory Map (/v1/stats → memory_map)</legend>
+      <div class="sb"><span class="m">Lazy memory_map · 0% hot-path overhead</span><div class="r admin-only"><button data-flush="l1_vram">Flush L1</button><button data-flush="l2_ram">Flush L2</button><button data-flush="l3_disk">Flush L3</button><button class="d" data-flush="all">Flush All</button><button id="park-btn">Force Park</button></div></div>
+      <div id="m2-tiers" class="c"></div>
+    </fieldset>
+    <fieldset class="tc hidden" id="layer-card"><legend id="layer-legend">MoE Layer Residency</legend><div id="layer-grid" class="lg"></div></fieldset>
+    <fieldset class="tc"><legend>Segment Ledger</legend><div class="tw"><table><thead><tr><th>SEGMENT</th><th>TIER</th><th>OWNER</th><th>USED</th><th>RESERVED</th><th>SLOTS</th></tr></thead><tbody id="mem-ledger"></tbody></table></div></fieldset>
+  </main>
 
-    <div class="card">
-      <div class="card-h"><span class="title" data-i18n="admin.kv_cache">KV Cache (L1/L2/L3)</span><span id="m-kv-fmt" class="mono muted">—</span></div>
-      <div class="bar-row mono"><span class="faint">L1 VRAM</span><div class="track"><div id="b-kv1" class="fill accent"></div></div><span id="v-kv1" style="text-align:right">—</span></div>
-      <div class="bar-row mono"><span class="faint">L2 RAM</span><div class="track"><div id="b-kv2" class="fill"></div></div><span id="v-kv2" style="text-align:right">—</span></div>
-      <div class="bar-row mono"><span class="faint">L3 Disk</span><div class="track"><div id="b-kv3" class="fill"></div></div><span id="v-kv3" style="text-align:right">—</span></div>
-      <svg id="spark-kv" class="spark" viewBox="0 0 240 52" preserveAspectRatio="none"><polyline id="spark-kv-line" fill="none" stroke="var(--text)" stroke-width="2" points=""/></svg>
-      <div class="row wrap admin-only" style="gap:6px">
-        <button type="button" data-flush="l1_vram">Flush L1</button>
-        <button type="button" data-flush="l2_ram">Flush L2</button>
-        <button type="button" data-flush="l3_disk">Flush L3</button>
-        <button type="button" class="danger" data-flush="all">Flush All</button>
-      </div>
-    </div>
+  <main id="view-requests" class="c hidden">
+    <fieldset class="tc hero admin-only"><legend><span data-i18n="admin.in_flight">In-Flight</span> (<span id="inflight-cnt">0</span>)</legend><div class="tw"><table><thead><tr><th>ID</th><th>MODEL</th><th>IN</th><th>GEN</th><th>ELAPSED</th><th>ACT</th></tr></thead><tbody id="inflight-body"></tbody></table></div></fieldset>
+    <fieldset class="tc"><legend data-i18n="admin.recent_requests">Recent Requests</legend><div class="tw"><table><thead><tr><th>ID</th><th>MODEL</th><th>IN</th><th>REUSE</th><th>OUT</th><th>TOK/S</th><th>TTFT</th><th>END</th></tr></thead><tbody id="recent-body-full"></tbody></table></div></fieldset>
+  </main>
 
-    <div class="card">
-      <div class="card-h"><span class="title" data-i18n="admin.system">System &amp; Gates</span><span id="m-up" class="mono muted">—</span></div>
-      <div class="bar-row mono"><span class="faint">RAM</span><div class="track"><div id="b-ram" class="fill"></div></div><span id="v-ram" style="text-align:right">—</span></div>
-      <div class="bar-row mono"><span class="faint">CPU</span><div class="track"><div id="b-cpu" class="fill"></div></div><span id="v-cpu" style="text-align:right">—</span></div>
-      <div id="m-gates" class="mono muted" style="font-size:11px;line-height:1.6">—</div>
-    </div>
-  </section>
+<main id="view-controls" class="c hidden admin-only"><div class="g2">
+  <fieldset class="tc"><legend data-i18n="admin.models">Models &amp; LoRA</legend><div class="sb"><span class="m">Model pool</span><button id="refresh-models">Refresh</button></div><div class="tw"><table><thead><tr><th>ID</th><th>STATE</th><th>QUEUE</th><th>ACTIONS</th></tr></thead><tbody id="models-body"></tbody></table></div><div class="r"><input id="lora-id" placeholder="id" style="width:90px"><input id="lora-path" placeholder="path (--lora-dir)" style="flex:1;min-width:110px"><input id="lora-str" type="number" step="0.1" value="1.0" style="width:58px"><button id="lora-load-btn" class="p">Load LoRA</button></div><div id="lora-list" class="r"></div></fieldset>
+  <fieldset class="tc"><legend data-i18n="admin.limits">Runtime Limits</legend><div class="fg"><div><label for="lim-queue">max_queue</label><input id="lim-queue" type="number" min="1" max="4096"></div><div><label for="lim-conn">max_conn</label><input id="lim-conn" type="number" min="1" max="65536"></div><div><label for="lim-batch">max_batch</label><input id="lim-batch" type="number" min="1" max="64"></div><div><label for="lim-rpm">rpm_limit</label><input id="lim-rpm" type="number" min="0" max="1000000"></div><div><label for="lim-tpm">tpm_limit</label><input id="lim-tpm" type="number" min="0" max="100000000"></div></div><div class="sb"><span class="f">PATCH /admin/limits</span><button id="limits-save" class="p">Apply</button></div></fieldset>
+</div></main>
+<main id="view-logs" class="c hidden admin-only"><fieldset class="tc"><legend data-i18n="admin.logs">Live Logs</legend><div class="sb"><span class="f">GET /v1/logs + SSE</span><div class="r"><select id="log-lvl"><option value="">ALL</option><option value="warn">WARN+</option><option value="error">ERROR</option></select><input id="log-filter" placeholder="trace / req / text" style="width:180px"></div></div><div id="logs-box" class="lbox"></div></fieldset></main>
 
-  <section class="grid-2 admin-only">
-    <div class="card">
-      <div class="card-h"><span class="title" data-i18n="admin.models">Models &amp; LoRA</span><button id="refresh-models" type="button">Refresh</button></div>
-      <div class="table-wrap">
-        <table>
-          <thead><tr><th>ID</th><th>State</th><th>Queue</th><th>Actions</th></tr></thead>
-          <tbody id="models-body"></tbody>
-        </table>
-      </div>
-      <div class="row wrap" style="margin-top:4px">
-        <input id="lora-id" placeholder="adapter id" class="mono" style="width:120px">
-        <input id="lora-path" placeholder="adapter path (under --lora-dir)" class="mono" style="flex:1;min-width:160px">
-        <input id="lora-str" type="number" step="0.1" value="1.0" class="mono" style="width:70px">
-        <button id="lora-load-btn" type="button" class="primary">Load LoRA</button>
-      </div>
-      <div id="lora-list" class="row wrap mono" style="font-size:11.5px"></div>
-    </div>
-
-    <div class="card">
-      <div class="card-h"><span class="title" data-i18n="admin.limits">Runtime Limits</span><button id="limits-save" type="button" class="primary">Apply</button></div>
-      <div class="field-grid">
-        <div class="field"><label for="lim-queue">max_queue</label><input id="lim-queue" type="number" min="1" max="4096" class="mono"></div>
-        <div class="field"><label for="lim-conn">max_connections</label><input id="lim-conn" type="number" min="1" max="65536" class="mono"></div>
-        <div class="field"><label for="lim-batch">max_batch</label><input id="lim-batch" type="number" min="1" max="64" class="mono"></div>
-        <div class="field"><label for="lim-rpm">rpm_limit (0=off)</label><input id="lim-rpm" type="number" min="0" max="1000000" class="mono"></div>
-        <div class="field"><label for="lim-tpm">tpm_limit (0=off)</label><input id="lim-tpm" type="number" min="0" max="100000000" class="mono"></div>
-      </div>
-      <div class="card-h" style="margin-top:6px"><span class="title" data-i18n="admin.in_flight">In-Flight Requests</span><span id="inflight-cnt" class="mono faint">0</span></div>
-      <div class="table-wrap" style="max-height:160px">
-        <table>
-          <thead><tr><th>ID</th><th>Model</th><th>Prompt</th><th>Gen</th><th>Elapsed</th><th></th></tr></thead>
-          <tbody id="inflight-body"></tbody>
-        </table>
-      </div>
-    </div>
-  </section>
-
-  <section class="grid-2">
-    <div class="card">
-      <div class="card-h"><span class="title" data-i18n="admin.recent_requests">Recent Requests</span><span id="recent-cnt" class="mono faint">0</span></div>
-      <div class="table-wrap">
-        <table>
-          <thead><tr><th>ID</th><th>Model</th><th>Prompt</th><th>Out</th><th>TTFT</th><th>tok/s</th><th>Finish</th></tr></thead>
-          <tbody id="recent-body"></tbody>
-        </table>
-      </div>
-    </div>
-
-    <div class="card admin-only">
-      <div class="card-h">
-        <span class="title" data-i18n="admin.logs">Live Logs</span>
-        <div class="row">
-          <select id="log-lvl" class="mono"><option value="">ALL</option><option value="warn">WARN+</option><option value="error">ERROR</option></select>
-          <input id="log-filter" placeholder="trace_id / request_id / text" class="mono" style="width:190px">
-        </div>
-      </div>
-      <div id="logs-box" class="logs mono"></div>
-    </div>
-  </section>
-</main>
-
-<div id="auth-modal" class="modal hidden">
-  <div class="modal-box">
-    <div class="title" data-i18n="admin.auth_title">Admin Key Required</div>
-    <p class="muted" style="font-size:12px">Stored in sessionStorage only and sent via X-Admin-Key header.</p>
-    <input id="auth-input" type="password" autocomplete="off" spellcheck="false" placeholder="X-Admin-Key" class="mono">
-    <div id="auth-err" class="mono" style="color:var(--err);font-size:11.5px"></div>
-    <div class="row" style="justify-content:flex-end">
-      <button id="auth-submit" type="button" class="primary">Connect</button>
-    </div>
-  </div>
+  <footer>
+    <div class="sb"><div class="kl"><span><kbd>1-5</kbd>views</span><span><kbd>Space</kbd>freeze</span><span><kbd>r</kbd>refresh</span><span><kbd>t</kbd>theme</span><span><kbd>l</kbd>lang</span><span><kbd>/</kbd>filter</span><span><kbd>?</kbd>help</span></div><span id="foot-warns" class="f">0 fallback warns</span></div>
+    <div class="sb f" style="font-size:11px"><span id="foot-mode">Admin mode · SSE live</span><span id="foot-hw">—</span></div>
+  </footer>
 </div>
 
-<div id="toast" class="mono hidden"></div>
+<div id="auth-modal" class="mo hidden"><div class="mb"><b class="ac" data-i18n="admin.auth_title">Admin Key Required</b><p class="m">sessionStorage only (X-Admin-Key).</p><input id="auth-input" type="password" autocomplete="off" spellcheck="false" placeholder="X-Admin-Key"><div id="auth-err" class="er"></div><div class="sb"><span></span><button id="auth-submit" class="p">Connect</button></div></div></div>
+<div id="help-modal" class="mo hidden"><div class="mb"><b class="ac">Shortcuts</b><div class="m"><b class="ac">1-5</b> views · <b class="ac">Space</b> freeze · <b class="ac">r</b> refresh · <b class="ac">t</b> theme · <b class="ac">l</b> lang · <b class="ac">/</b> filter · <b class="ac">?/Esc</b> help</div><div class="sb"><span></span><button id="help-close" class="p">Close</button></div></div></div>
+<div id="toast" class="hidden"></div>
 
 <script>
 (() => {
   'use strict';
-  const $ = (id) => document.getElementById(id);
-  const T = (k, fb) => {
-    let cur = window.__SEPPIA_I18N__?.pack;
-    for (const part of String(k).split('.')) {
-      if (cur && typeof cur === 'object' && part in cur) cur = cur[part];
-      else { cur = null; break; }
-    }
-    return typeof cur === 'string' ? cur : (fb ?? k);
-  };
-  for (const el of document.querySelectorAll('[data-i18n]')) el.textContent = T(el.dataset.i18n, el.textContent);
+  const $ = (id) => document.getElementById(id), tx = (id, v) => { $(id).textContent = v; }, ih = (id, v) => { $(id).innerHTML = v; };
+  const mk = (t, c, x) => { const e = document.createElement(t); if (c) e.className = c; if (x != null) e.textContent = x; return e; };
+  const addRow = (tb, vs, cs) => { const tr = mk('tr'); vs.forEach((v, i) => tr.appendChild(mk('td', cs?.[i] || '', v))); tb.appendChild(tr); return tr; };
+  const T = (k, fb) => { let c = window.__SEPPIA_I18N__?.pack; for (const p of String(k).split('.')) c = (c && typeof c === 'object' && p in c) ? c[p] : null; return typeof c === 'string' ? c : (fb ?? k); };
+  for (const e of document.querySelectorAll('[data-i18n]')) e.textContent = T(e.dataset.i18n, e.textContent);
 
   const isHud = Boolean(window.__SEPPIA_I18N__?.readOnly) || location.pathname.startsWith('/hud');
-  const KEY_SLOT = 'seppia.adminKey';
-  let adminKey = sessionStorage.getItem(KEY_SLOT) || '';
-  let draining = false;
-  let sseAbort = null;
-  let tpsHist = [];
-  let kvHist = [];
-  let logRows = [];
-  let lastPowerLimitW = 0;
+  const KEY = 'seppia.adminKey', VIEWS = ['overview', 'memory', 'requests', 'controls', 'logs'], TABS = ['1 Overview', '2 Memory', '3 Requests', '4 Controls', '5 Logs'];
+  const KC = { weights: 'c-ac', moe_cache: 'c-wn', moe_spill: 'c-wn', kv: 'c-cy', drafter: 'c-vi', ple: 'c-vi', scratch: 'c-sm', os: 'c-sm' };
+  let adminKey = sessionStorage.getItem(KEY) || '', draining = false, frozen = false, sseAbort = null, tpsHist = [], kvHist = [], logRows = [], lastPL = 0;
 
-  if (isHud) {
-    $('mode-badge').textContent = 'hud (read-only)';
-    for (const el of document.querySelectorAll('.admin-only')) el.classList.add('hidden');
-  }
+  if (isHud) { tx('mode-badge', 'hud'); tx('foot-mode', 'HUD read-only · 1s polling'); for (const e of document.querySelectorAll('.admin-only')) e.classList.add('hidden'); }
+  const langSel = $('lang-sel'); if (window.__SEPPIA_I18N__?.locale) langSel.value = window.__SEPPIA_I18N__.locale;
+  const setLang = (v) => { document.cookie = 'seppia_lang=' + encodeURIComponent(v) + '; path=/; SameSite=Lax'; const u = new URL(location.href); u.searchParams.set('lang', v); location.href = u.toString(); };
+  langSel.onchange = () => setLang(langSel.value);
 
-  const langSel = $('lang-sel');
-  if (window.__SEPPIA_I18N__?.locale) langSel.value = window.__SEPPIA_I18N__.locale;
-  langSel.addEventListener('change', () => {
-    const v = langSel.value;
-    document.cookie = 'seppia_lang=' + encodeURIComponent(v) + '; path=/; SameSite=Lax';
-    const u = new URL(location.href); u.searchParams.set('lang', v); location.href = u.toString();
-  });
-
-  const K_THEME = 'seppia.theme';
-  const SUN_SVG = '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M4.93 4.93l1.41 1.41m11.32 11.32 1.41 1.41M2 12h2m16 0h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>';
-  const MOON_SVG = '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/></svg>';
-  function applyTheme(t) {
-    const mode = t === 'light' ? 'light' : 'dark';
-    document.documentElement.dataset.theme = mode;
-    $('theme-btn').innerHTML = mode === 'dark' ? SUN_SVG : MOON_SVG;
-  }
+  const applyTheme = (t) => { const m = t === 'light' ? 'light' : 'dark'; document.documentElement.dataset.theme = m; tx('theme-btn', m === 'dark' ? '☀' : '☾'); };
   applyTheme(document.documentElement.dataset.theme);
-  $('theme-btn').onclick = () => {
-    const next = document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark';
-    applyTheme(next);
-    try { localStorage.setItem(K_THEME, next); } catch (_) {}
-  };
+  $('theme-btn').onclick = () => { const n = document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark'; applyTheme(n); try { localStorage.setItem('seppia.theme', n); } catch (_) {} };
 
-  function toast(msg, isErr) {
-    const t = $('toast');
-    t.textContent = msg;
-    t.style.borderColor = isErr ? 'var(--err)' : 'var(--ok)';
-    t.classList.remove('hidden');
-    clearTimeout(toast._t);
-    toast._t = setTimeout(() => t.classList.add('hidden'), 3200);
+  function setView(v) {
+    if (!VIEWS.includes(v) || (isHud && (v === 'controls' || v === 'logs'))) v = 'overview';
+    VIEWS.forEach((n, i) => { $('view-' + n).classList.toggle('hidden', n !== v); const b = document.querySelector(`.tab[data-view="${n}"]`); if (b) { b.classList.toggle('active', n === v); b.textContent = n === v ? `[${TABS[i]}]` : TABS[i]; } });
+    $('state-strip').classList.toggle('hidden', v !== 'overview');
+  }
+  for (const b of document.querySelectorAll('.tab')) b.onclick = () => setView(b.dataset.view);
+
+  const toast = (m, err) => { const t = $('toast'); t.textContent = m; t.style.borderColor = err ? 'var(--er)' : 'var(--ok)'; t.classList.remove('hidden'); clearTimeout(toast._t); toast._t = setTimeout(() => t.classList.add('hidden'), 2600); };
+  const hdrs = (x) => Object.assign({}, x || {}, adminKey ? { 'X-Admin-Key': adminKey } : {});
+  async function api(p, o) { const opt = Object.assign({ cache: 'no-store' }, o || {}); opt.headers = hdrs(opt.headers); const r = await fetch(p, opt); if (r.status === 401 && !isHud) { showAuth('Unauthorized (401)'); throw new Error('401'); } return r; }
+  const post = (p, b, m = 'POST') => api(p, { method: m, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(b) });
+  const act = async (p, b, ok, m = 'POST') => { const r = await post(p, b, m); toast(r.ok ? ok : `Failed (${r.status})`, !r.ok); return r.ok; };
+  const gb = (b) => b > 0 ? (b / 1073741824).toFixed(b >= 10737418240 ? 1 : 2) + 'G' : '0G';
+
+  function led(el, n, segs) {
+    if (!el) return; el.textContent = ''; let u = 0;
+    for (const s of segs) { const k = Math.max(0, Math.min(n - u, Math.round((+s.r || 0) * n))); for (let i = 0; i < k; i++) el.appendChild(mk('span', 'lc ' + s.c)); u += k; }
+    for (let i = u; i < n; i++) el.appendChild(mk('span', 'lc'));
+  }
+  function drawSpark(id, arr, hint) {
+    const el = $(id); if (!el || !arr.length) return;
+    const sl = arr.slice(-28), mx = Math.max(hint || 1, ...sl), c = id === 'spark-kv-line' ? 'c-cy' : 'c-ac';
+    el.textContent = ''; for (const v of sl) { const d = mk('span', 'sc ' + c); d.style.height = Math.max(6, Math.min(100, v * 100 / mx)).toFixed(0) + '%'; el.appendChild(d); }
+  }
+  function updCore(tps, run, wait, vu, vt, util, pw, pl, tmp, ku, km, kp) {
+    tx('m-tps', `${tps.toFixed(1)} tok/s`); tx('m-queue', `${run} run · ${wait} wait`);
+    if (vt > 0) { tx('k-vram', `${gb(vu)}/${gb(vt)}`); tx('k-vp', `${Math.round(vu * 100 / vt)}%`); }
+    if (util != null) { tx('k-gpu', `${Math.round(util)} %`); led($('bar-gpu'), 24, [{ r: util / 100, c: 'c-ok' }]); }
+    if (pl > 0) lastPL = +pl;
+    if (pw != null && lastPL > 0) { led($('bar-pwr'), 16, [{ r: pw / lastPL, c: 'c-wn' }]); tx('v-pwr', `${Math.round(pw * 100 / lastPL)}%`); }
+    if (tmp != null) { led($('bar-tmp'), 16, [{ r: tmp / 95, c: 'c-wn' }]); tx('v-tmp', `${Math.round(tmp)}°C`); }
+    tx('k-kv', `${kp.toFixed(1)} %`);
+    if (km > 0) { tx('st-tok', `${ku.toLocaleString()}/${km.toLocaleString()}`); tx('st-pct', `${Math.round(kp)}%`); led($('bar-progress'), 80, [{ r: kp / 100, c: 'c-ok' }]); }
+    tpsHist.push(tps); if (tpsHist.length > 120) tpsHist.shift(); kvHist.push(kp); if (kvHist.length > 120) kvHist.shift();
+    drawSpark('spark-tps-line', tpsHist, 10); drawSpark('spark-kv-line', kvHist, 100);
   }
 
-  function apiHeaders(extra) {
-    const h = Object.assign({}, extra || {});
-    if (adminKey) h['X-Admin-Key'] = adminKey;
-    return h;
+  function synthMap(s) {
+    if (s.memory_map?.tiers?.length) return s.memory_map;
+    const g = s.gpu || {}, kv = s.kv || {}, pk = s.parking || {}, sys = s.system || {}, tiers = [], segs = [];
+    if (g.vram_total_bytes > 0) {
+      tiers.push({ tier: 'vram', label: g.name || 'VRAM', total_bytes: g.vram_total_bytes, used_bytes: g.vram_used_bytes || 0 });
+      const kb = kv.vmm_committed_bytes || kv.bytes || 0, kr = Math.max(kb, kv.vmm_reserved_bytes || 0), o = Math.max(0, (g.vram_used_bytes || 0) - kb);
+      if (o > 0) segs.push({ tier: 'vram', kind: 'weights', owner: 'core.weights', label: 'Model', used_bytes: o, reserved_bytes: o });
+      if (kb > 0 || kr > 0) segs.push({ tier: 'vram', kind: 'kv', owner: 'kv.vmm', label: `KV (${kv.format || 'kv'})`, used_bytes: kb, reserved_bytes: kr, slots_used: kv.mapped_pages || 0, slots_max: kv.reserved_pages || 0 });
+    }
+    if (sys.ram_total_bytes > 0) {
+      tiers.push({ tier: 'pinned_ram', label: 'Host RAM', total_bytes: sys.ram_total_bytes, used_bytes: sys.ram_used_bytes || 0 });
+      if (pk.host?.used_bytes > 0) segs.push({ tier: 'pinned_ram', kind: 'kv', owner: 'tier.l2', label: 'KV L2', used_bytes: pk.host.used_bytes, reserved_bytes: pk.host.budget_bytes || pk.host.used_bytes, slots_used: pk.host.entries || 0 });
+    }
+    if (pk.disk?.budget_bytes > 0 || pk.disk?.used_bytes > 0) {
+      tiers.push({ tier: 'disk', label: 'NVMe L3', total_bytes: pk.disk.budget_bytes || pk.disk.used_bytes, used_bytes: pk.disk.used_bytes || 0 });
+      segs.push({ tier: 'disk', kind: 'kv', owner: 'tier.l3', label: 'KV L3', used_bytes: pk.disk.used_bytes || 0, reserved_bytes: pk.disk.budget_bytes || 0, slots_used: pk.disk.entries || 0 });
+    }
+    return { tiers, segments: segs, layers: [] };
   }
+  const tSegs = (t, tot, segs) => tot ? segs.filter((a) => a.tier === t).flatMap((x) => [...(x.used_bytes > 0 ? [{ r: x.used_bytes / tot, c: KC[x.kind] || 'c-sm' }] : []), ...(x.reserved_bytes > x.used_bytes ? [{ r: (x.reserved_bytes - x.used_bytes) / tot, c: 'c-vm' }] : [])]) : [];
 
-  async function api(path, opts) {
-    const o = Object.assign({ cache: 'no-store' }, opts || {});
-    o.headers = apiHeaders(o.headers);
-    const r = await fetch(path, o);
-    if (r.status === 401 && !isHud) { showAuth('Unauthorized (401)'); throw new Error('unauthorized'); }
-    return r;
-  }
-
-  const fmtGb = (b) => b > 0 ? (b / 1073741824).toFixed(1) + 'G' : '0G';
-  function setBar(fillId, valId, pct, label) {
-    const p = Math.max(0, Math.min(100, Number(pct) || 0));
-    $(fillId).style.width = p.toFixed(1) + '%';
-    $(valId).textContent = label;
-  }
-  function drawSpark(id, arr, maxHint) {
-    if (!arr.length) return;
-    const mx = Math.max(maxHint || 1, ...arr);
-    const pts = arr.map((v, i) => `${(i * 240 / Math.max(1, arr.length - 1)).toFixed(1)},${(50 - (v / mx) * 46).toFixed(1)}`).join(' ');
-    $(id).setAttribute('points', pts);
+  function renderMem(s) {
+    const mm = synthMap(s), tiers = mm.tiers || [], segs = mm.segments || [], layers = mm.layers || [], by = (t) => tiers.find((x) => x.tier === t);
+    const ov = (t, bar, nId, sId, cls, ex) => {
+      const sg = t ? tSegs(t.tier, t.total_bytes, segs) : [], fb = [{ r: t?.total_bytes ? t.used_bytes / t.total_bytes : 0, c: cls }];
+      led($(bar), 44, sg.length ? sg : fb); if (bar === 'bar-mv') led($('bar-vm'), 24, sg.length ? sg : fb);
+      tx(nId, t?.total_bytes ? `${gb(t.used_bytes)}/${gb(t.total_bytes)} · ${Math.round(t.used_bytes * 100 / t.total_bytes)}%${ex || ''}` : 'off');
+      ih(sId, `<span>${segs.filter((x) => t && x.tier === t.tier).map((x) => `${x.kind} ${gb(x.used_bytes)}`).join(' · ') || '—'}</span><span>${t?.total_bytes ? gb(Math.max(0, t.total_bytes - t.used_bytes)) + ' free' : '—'}</span>`);
+    };
+    const rt = by('pinned_ram') || by('system_ram');
+    ov(by('vram'), 'bar-mv', 'ov-vn', 'ov-vs', 'c-ac'); ov(rt, 'bar-mr', 'ov-rn', 'ov-rs', 'c-wn', rt?.pinned_bytes ? ` · ${gb(rt.pinned_bytes)} pin` : ''); ov(by('disk'), 'bar-md', 'ov-dn', 'ov-ds', 'c-cy');
+    const m2 = $('m2-tiers'); m2.textContent = '';
+    for (const t of tiers) {
+      const box = mk('div', 'c'), p = t.total_bytes ? Math.round(t.used_bytes * 100 / t.total_bytes) : 0, cls = t.tier === 'vram' ? 'ac' : (t.tier === 'disk' ? 'cy' : 'wn');
+      const h = mk('div', 'sb'); h.innerHTML = `<b class="${cls}">${t.label || t.tier}</b><span class="m"><b>${gb(t.used_bytes)}/${gb(t.total_bytes)}</b> · ${p}%${t.floor_bytes ? ' · floor ' + gb(t.floor_bytes) : ''}${t.pinned_bytes ? ' · pin ' + gb(t.pinned_bytes) : ''}</span>`;
+      const b = mk('div', 'lb'); led(b, 72, tSegs(t.tier, t.total_bytes, segs)); box.append(h, b); m2.appendChild(box);
+    }
+    $('layer-card').classList.toggle('hidden', !layers.length);
+    if (layers.length) {
+      const lg = $('layer-grid'); tx('layer-legend', `${layers.length} MoE Layers · GPU vs Host`); lg.textContent = '';
+      for (const lr of layers) { const p = lr.total ? Math.round(lr.gpu * 100 / lr.total) : 100, c = mk('div', 'lce'); c.innerHTML = `<span class="m">L${String(lr.l).padStart(2, '0')}</span><div class="lbar"><span class="lgpu" style="width:${p}%"></span><span class="lram" style="width:${100 - p}%"></span></div><span class="f">${lr.gpu}/${lr.total}</span>`; lg.appendChild(c); }
+    }
+    const lt = $('mem-ledger'); lt.textContent = '';
+    for (const x of segs) addRow(lt, [x.label || x.kind, x.tier, x.owner, gb(x.used_bytes), gb(x.reserved_bytes), x.slots_max ? `${x.slots_used}/${x.slots_max}` : (x.slots_used ? '' + x.slots_used : '—')], { 1: x.tier === 'vram' ? 'ac' : (x.tier === 'disk' ? 'cy' : 'wn') });
   }
 
   function applyStats(s) {
-    if (!s) return;
-    $('m-model').textContent = s.model || '—';
-    const lr = s.last_request || {};
-    const tps = Number(lr.decode_tok_s || 0);
-    $('m-tps').textContent = tps.toFixed(1);
-    const q = s.queue || {};
-    $('m-queue').textContent = `${q.running || 0} run · ${q.waiting || 0} wait`;
-    $('m-ttft').textContent = lr.ttft_s > 0 ? `TTFT ${(lr.ttft_s * 1000).toFixed(0)}ms` : 'TTFT —';
-    $('m-spec').textContent = lr.spec_tokens_per_round > 0 ? `accept ${lr.spec_tokens_per_round.toFixed(2)}/rnd` : 'spec off';
-
-    const g = s.gpu || {};
-    $('m-gpu-name').textContent = g.name || '—';
-    const vu = Number(g.vram_used_bytes || 0), vt = Number(g.vram_total_bytes || 0);
-    setBar('b-vram', 'v-vram', vt > 0 ? (vu / vt) * 100 : 0, vt > 0 ? `${fmtGb(vu)}/${fmtGb(vt)}` : '—');
-    setBar('b-util', 'v-util', g.util_pct || 0, g.util_pct != null ? `${Math.round(g.util_pct)}%` : '—');
-    const pw = g.power_w, pl = g.power_limit_w;
-    if (pl > 0) lastPowerLimitW = Number(pl);
-    setBar('b-pwr', 'v-pwr', pl > 0 ? (pw / pl) * 100 : 0, pw != null ? `${Math.round(pw)}/${Math.round(pl || 0)}W` : '—');
-    setBar('b-tmp', 'v-tmp', g.temp_c || 0, g.temp_c != null ? `${Math.round(g.temp_c)}°C` : '—');
-    $('m-ecc').textContent = `ECC corr:${g.ecc_corrected ?? 0} uncorr:${g.ecc_uncorrected ?? 0}`;
-    const th = g.throttle || {};
-    const thr = Boolean(th.thermal || th.power || th.sw_thermal);
-    $('throttle-badge').classList.toggle('hidden', !thr);
-
-    const kv = s.kv || {};
-    $('m-kv-fmt').textContent = kv.format || '—';
-    const ku = Number(kv.used_tokens || 0), km = Number(kv.max_tokens || 0);
-    const kpct = km > 0 ? (ku / km) * 100 : 0;
-    setBar('b-kv1', 'v-kv1', kpct, km > 0 ? `${ku}/${km}` : '—');
-    const pk = s.parking || {};
-    const h = pk.host || {}, d = pk.disk || {};
-    setBar('b-kv2', 'v-kv2', h.budget_bytes > 0 ? (h.used_bytes / h.budget_bytes) * 100 : 0, h.budget_bytes > 0 ? `${fmtGb(h.used_bytes)}/${fmtGb(h.budget_bytes)}` : 'off');
-    setBar('b-kv3', 'v-kv3', d.budget_bytes > 0 ? (d.used_bytes / d.budget_bytes) * 100 : 0, d.budget_bytes > 0 ? `${fmtGb(d.used_bytes)}/${fmtGb(d.budget_bytes)}` : 'off');
-
-    const sys = s.system || {};
-    const ru = Number(sys.ram_used_bytes || 0), rt = Number(sys.ram_total_bytes || 0);
-    setBar('b-ram', 'v-ram', rt > 0 ? (ru / rt) * 100 : 0, rt > 0 ? `${fmtGb(ru)}/${fmtGb(rt)}` : '—');
-    setBar('b-cpu', 'v-cpu', sys.cpu_pct || 0, sys.cpu_pct != null ? `${Math.round(sys.cpu_pct)}%` : '—');
-
-    const pg = s.perf_gates || {};
-    const gateParts = [
-      `decode_graph=${pg.decode_graph || 'N/A'}`,
-      `spec_graph=${pg.spec_graph || 'N/A'}`,
-    ];
-    if (pg.mega_graph) gateParts.push(`mega_graph=${pg.mega_graph}`);
-    if (pg.wide_suffix) gateParts.push(`wide_suffix=${pg.wide_suffix}`);
-    if (pg.batch_tree) gateParts.push(`batch_tree=${pg.batch_tree}`);
-    gateParts.push(
-      `l2=${pg.l2_hints || 'N/A'}`,
-      `gemm_pin=${pg.prefill_gemm_pin || 'N/A'}`,
-      `l2_split=${pg.sliding_l2_split || 'N/A'}`,
-      `moe_mma=${pg.moe_mma || 'N/A'}`,
-    );
-    const notes = Array.isArray(pg.fallback_notes) ? pg.fallback_notes : [];
-    const noteSummary = notes.length > 0 ? ` · warn(${notes.map((n) => `${n.tag}×${n.count}`).join(',')})` : '';
-    $('m-gates').textContent = `${gateParts.join(' · ')}${noteSummary}`;
-    if (s.uptime_s != null) $('m-up').textContent = `up ${Math.round(s.uptime_s)}s`;
-
-    tpsHist.push(tps); if (tpsHist.length > 120) tpsHist.shift();
-    kvHist.push(kpct); if (kvHist.length > 120) kvHist.shift();
-    drawSpark('spark-tps-line', tpsHist, 10);
-    drawSpark('spark-kv-line', kvHist, 100);
+    if (!s || frozen) return;
+    const lr = s.last_request || {}, lv = s.live || {}, q = s.queue || {}, g = s.gpu || {}, kv = s.kv || {}, sp = s.spill || {}, sys = s.system || {};
+    const tps = +(lv.decode_tok_s > 0 ? lv.decode_tok_s : (lr.decode_tok_s || 0)), ku = +(kv.used_tokens || 0), km = +(kv.max_tokens || 0), kp = km > 0 ? ku * 100 / km : 0;
+    tx('m-model', s.model || '—'); tx('k-spd', `prefill ${Math.round(lv.prefill_tok_s || lr.prefill_tok_s || 0)} tok/s · ${s.precision || '—'}`);
+    tx('m-ttft', lr.ttft_s > 0 ? `${(lr.ttft_s * 1000).toFixed(0)} ms TTFT` : 'TTFT —'); tx('k-pr', `${s.preemptions || 0} preempts`);
+    tx('st-batch', `${s.batch?.current || 0}/${s.batch?.max || 1}`);
+    const st = draining ? 'draining' : (lv.prefill_tok_s > 0 ? 'prefill' : ((q.running || 0) > 0 ? 'decoding' : 'idle'));
+    for (const e of document.querySelectorAll('#state-list .st')) { const on = e.dataset.st === st, nm = e.dataset.st[0].toUpperCase() + e.dataset.st.slice(1); e.classList.toggle('active', on); e.textContent = on ? `[${nm}]` : nm; }
+    tx('m-gpu-name', g.name || '—'); tx('k-cc', g.cc ? `sm_${g.cc}${g.mem_util_pct != null ? ' · mem ' + Math.round(g.mem_util_pct) + '%' : ''}` : '—');
+    tx('k-vs', s.moe_cache?.max_slots ? `${s.moe_cache.live_slots}/${s.moe_cache.max_slots} MoE` : (s.dense || 'dense'));
+    const sr = +(lr.spec_tokens_per_round || 0);
+    tx('m-spec', sr > 0 ? `${sr.toFixed(2)} tok/rnd` : 'spec off'); tx('k-sk', s.drafter?.kind || 'none');
+    tx('k-ss', s.drafter?.label || (s.drafter?.kind !== 'none' ? `ws ${gb(s.drafter?.workspace_bytes || 0)}` : 'no drafter')); led($('bar-sp'), 24, [{ r: Math.min(1, sr / 6), c: 'c-ok' }]);
+    tx('k-pwr', (g.power_w != null || g.temp_c != null) ? `${g.power_w != null ? Math.round(g.power_w) + 'W' : '—'} · ${g.temp_c != null ? Math.round(g.temp_c) + '°C' : '—'}` : '—');
+    tx('m-ecc', `ECC ${g.ecc_corrected ?? 0}/${g.ecc_uncorrected ?? 0}`); $('throttle-badge').classList.toggle('hidden', !(g.throttle?.thermal || g.throttle?.power || g.throttle?.sw_thermal));
+    tx('k-pcie', sp.active ? (sp.measured_pcie_gbps > 0 ? `${sp.measured_pcie_gbps.toFixed(1)} GB/s` : sp.mode) : 'resident');
+    tx('k-hit', sp.active ? `${(+sp.hit_pct || 0).toFixed(1)}% hit` : '100%'); tx('k-ps', sp.active ? `${sp.cpu_misses || 0} miss · ${sp.promotions || 0} prom · off ${gb(sp.off_gpu_expert_bytes || 0)}` : 'resident');
+    led($('bar-pc'), 24, [{ r: sp.active ? (sp.hit_pct || 0) / 100 : 1, c: sp.active ? 'c-wn' : 'c-ok' }]);
+    tx('m-kv-fmt', kv.format || '—'); tx('k-ks', `L1 ${gb(kv.vmm_committed_bytes || kv.bytes || 0)} · L2 ${gb(s.parking?.host?.used_bytes || 0)} · L3 ${gb(s.parking?.disk?.used_bytes || 0)}`);
+    tx('ov-cn', km > 0 ? `${ku.toLocaleString()}/${km.toLocaleString()} · ${kv.mapped_pages || 0}/${kv.reserved_pages || 0}p` : '—');
+    ih('ov-cs', `<span>reuse=${lr.reuse || 'none'} (${lr.reused_tokens || 0})</span><span>${Math.max(0, km - ku).toLocaleString()} free</span>`);
+    led($('bar-mc'), 44, [{ r: km > 0 ? (lr.reused_tokens || 0) / km : 0, c: 'c-ok' }, { r: km > 0 ? Math.max(0, ku - (lr.reused_tokens || 0)) / km : 0, c: 'c-cy' }]);
+    tx('k-cpu', `CPU ${sys.cpu_pct != null ? Math.round(sys.cpu_pct) + '%' : '—'} · RAM ${gb(sys.ram_used_bytes || 0)}/${gb(sys.ram_total_bytes || 0)}`); led($('bar-cpu'), 24, [{ r: (sys.cpu_pct || 0) / 100, c: 'c-cy' }]);
+    const pg = s.perf_gates || {}, ns = Array.isArray(pg.fallback_notes) ? pg.fallback_notes : [], on = (v) => String(v || '').startsWith('ON');
+    const gl = (k, v, c) => `<span class="gl ${c || ''}"><i></i>${k}:${v}</span>`;
+    ih('m-gates', [gl('GRAPH', pg.decode_graph || 'N/A', on(pg.decode_graph) ? 'on' : ''), gl('SPEC', pg.spec_graph || 'N/A', on(pg.spec_graph) ? 'on' : ''), gl('L2', pg.l2_hints || 'N/A', on(pg.l2_hints) ? 'on' : ''), gl('MMA', pg.moe_mma || 'N/A', on(pg.moe_mma) ? 'on' : ''), gl('KV', kv.format || '—', 'cy'), ns.length ? gl('WARN', ns.map((n) => `${n.tag}x${n.count}`).join(','), 'wn') : ''].join(''));
+    tx('foot-warns', ns.length ? `WARN: ${ns.map((n) => `${n.tag}x${n.count}`).join(', ')}` : '0 fallback warns'); $('foot-warns').className = ns.length ? 'wn' : 'f';
+    tx('foot-hw', `${g.name || 'CPU'} · ${s.model || '—'} · ${kv.format || '—'}`); if (s.uptime_s != null) tx('m-up', `up ${Math.round(s.uptime_s)}s`);
+    renderMem(s); updCore(tps, q.running || 0, q.waiting || 0, +(g.vram_used_bytes || 0), +(g.vram_total_bytes || 0), g.util_pct, g.power_w, g.power_limit_w, g.temp_c, ku, km, kp);
   }
 
   function applySample(s) {
-    if (!s) return;
-    const tps = Number(s.decode_tok_s || 0);
-    $('m-tps').textContent = tps.toFixed(1);
-    $('m-queue').textContent = `${s.running || 0} run · ${s.waiting || 0} wait`;
-    if (s.spec_accept_rate > 0) $('m-spec').textContent = `accept ${Number(s.spec_accept_rate).toFixed(2)}/rnd`;
-
-    const vu = Number(s.vram_used_bytes || 0), vt = Number(s.vram_total_bytes || 0);
-    if (vt > 0) setBar('b-vram', 'v-vram', (vu / vt) * 100, `${fmtGb(vu)}/${fmtGb(vt)}`);
-    if (s.gpu_util_pct != null) setBar('b-util', 'v-util', s.gpu_util_pct, `${Math.round(s.gpu_util_pct)}%`);
-    if (s.gpu_power_w != null) {
-      const pl = lastPowerLimitW;
-      setBar('b-pwr', 'v-pwr', pl > 0 ? (s.gpu_power_w / pl) * 100 : 0, pl > 0 ? `${Math.round(s.gpu_power_w)}/${Math.round(pl)}W` : `${Math.round(s.gpu_power_w)}W`);
-    }
-    if (s.gpu_temp_c != null) setBar('b-tmp', 'v-tmp', s.gpu_temp_c, `${Math.round(s.gpu_temp_c)}°C`);
-
-    const ku = Number(s.kv_used_tokens || 0), km = Number(s.kv_max_tokens || 0);
-    const kpct = km > 0 ? (ku / km) * 100 : (Number(s.kv_l1_ratio || 0) * 100);
-    if (km > 0) setBar('b-kv1', 'v-kv1', kpct, `${ku}/${km}`);
-
-    const ru = Number(s.ram_used_bytes || 0), rt = Number(s.ram_total_bytes || 0);
-    if (rt > 0) setBar('b-ram', 'v-ram', (ru / rt) * 100, `${fmtGb(ru)}/${fmtGb(rt)}`);
-    if (s.cpu_pct != null) setBar('b-cpu', 'v-cpu', s.cpu_pct, `${Math.round(s.cpu_pct)}%`);
-
-    tpsHist.push(tps); if (tpsHist.length > 120) tpsHist.shift();
-    kvHist.push(kpct); if (kvHist.length > 120) kvHist.shift();
-    drawSpark('spark-tps-line', tpsHist, 10);
-    drawSpark('spark-kv-line', kvHist, 100);
+    if (!s || frozen) return;
+    const ku = +(s.kv_used_tokens || 0), km = +(s.kv_max_tokens || 0), kp = km > 0 ? ku * 100 / km : +(s.kv_l1_ratio || 0) * 100;
+    if (s.spec_accept_rate > 0) tx('m-spec', `${(+s.spec_accept_rate).toFixed(2)} tok/rnd`);
+    updCore(+(s.decode_tok_s || 0), s.running || 0, s.waiting || 0, +(s.vram_used_bytes || 0), +(s.vram_total_bytes || 0), s.gpu_util_pct, s.gpu_power_w, lastPL, s.gpu_temp_c, ku, km, kp);
   }
 
   function renderInFlight(rows) {
-    const list = Array.isArray(rows) ? rows : [];
-    $('inflight-cnt').textContent = String(list.length);
-    const tb = $('inflight-body'); tb.textContent = '';
+    const list = Array.isArray(rows) ? rows : [], tb = $('inflight-body'); tx('inflight-cnt', '' + list.length); tb.textContent = '';
     for (const r of list) {
-      const id = r.job_id || r.id || '';
-      const tr = document.createElement('tr');
-      tr.className = 'mono';
-      const cells = [id, r.model || '', String(r.prompt_tokens || 0), String(r.generated_tokens || 0), `${(Number(r.elapsed_s || 0)).toFixed(1)}s`];
-      for (const c of cells) { const td = document.createElement('td'); td.textContent = c; tr.appendChild(td); }
-      const act = document.createElement('td');
-      const btn = document.createElement('button');
-      btn.type = 'button'; btn.className = 'danger'; btn.textContent = 'Cancel';
-      btn.onclick = async () => {
-        const res = await api(`/admin/requests/${encodeURIComponent(id)}/cancel`, { method: 'POST' });
-        toast(res.ok ? `Cancelled ${id}` : `Cancel failed (${res.status})`, !res.ok);
-        refreshAdmin();
-      };
-      act.appendChild(btn); tr.appendChild(act); tb.appendChild(tr);
+      const id = r.job_id || r.id || '', tr = addRow(tb, [id, r.model || '', '' + (r.prompt_tokens || 0), '' + (r.generated_tokens || 0), `${(+r.elapsed_s || 0).toFixed(1)}s`]);
+      const td = mk('td'), b = mk('button', 'd', 'Cancel'); b.onclick = async () => { if (await act(`/admin/requests/${encodeURIComponent(id)}/cancel`, {}, `Cancelled ${id}`)) refreshAdmin(); }; td.appendChild(b); tr.appendChild(td);
     }
   }
 
   function renderRecent(rows) {
-    const list = Array.isArray(rows) ? rows : [];
-    $('recent-cnt').textContent = String(list.length);
-    const tb = $('recent-body'); tb.textContent = '';
-    for (const r of list.slice().reverse()) {
-      const tr = document.createElement('tr');
-      tr.className = 'mono';
-      const vals = [r.job_id || r.id || '', r.model || '', String(r.prompt_tokens || 0), String(r.generated_tokens ?? r.completion_tokens ?? 0),
-        r.ttft_s != null ? `${(r.ttft_s * 1000).toFixed(0)}ms` : '—',
-        r.decode_tok_s != null ? r.decode_tok_s.toFixed(1) : '—', r.finish || r.finish_reason || '—'];
-      for (const v of vals) { const td = document.createElement('td'); td.textContent = v; tr.appendChild(td); }
-      tb.appendChild(tr);
+    const list = Array.isArray(rows) ? rows : []; tx('recent-cnt', '' + list.length);
+    for (const tb of [$('recent-body'), $('recent-body-full')]) {
+      tb.textContent = '';
+      for (const r of list.slice().reverse()) addRow(tb, [r.job_id || r.id || '', r.model || '', '' + (r.prompt_tokens || 0), '' + (r.reused_tokens || 0), '' + (r.generated_tokens ?? r.completion_tokens ?? 0), r.decode_tok_s != null ? r.decode_tok_s.toFixed(1) : '—', r.ttft_s != null ? `${(r.ttft_s * 1000).toFixed(0)}ms` : '—', r.finish || r.finish_reason || '—'], { 3: r.reused_tokens > 0 ? 'ok' : '' });
     }
   }
 
   function renderLogs() {
-    const lvl = $('log-lvl').value;
-    const q = $('log-filter').value.trim().toLowerCase();
-    const rank = { trace: 0, debug: 1, info: 2, warn: 3, error: 4 };
-    const minR = lvl ? (rank[lvl] || 0) : 0;
-    const box = $('logs-box'); box.textContent = '';
+    const lvl = $('log-lvl').value, q = $('log-filter').value.trim().toLowerCase(), rk = { trace: 0, debug: 1, info: 2, warn: 3, error: 4 }, min = lvl ? (rk[lvl] || 0) : 0, box = $('logs-box');
+    box.textContent = '';
     for (const e of logRows) {
-      const l = String(e.level || 'info').toLowerCase();
-      if ((rank[l] ?? 2) < minR) continue;
-      const line = `${e.ts_utc || e.time || ''} ${l} ${e.request_id || ''} ${e.trace_id || ''} ${e.msg || ''}`;
-      if (q && !line.toLowerCase().includes(q)) continue;
-      const row = document.createElement('div');
-      row.className = 'log-line';
-      const s1 = document.createElement('span'); s1.className = 'faint'; s1.textContent = e.time || e.ts_utc || '';
-      const s2 = document.createElement('span'); s2.className = 'lvl-' + l; s2.textContent = l.toUpperCase();
-      const s3 = document.createElement('span'); s3.textContent = (e.trace_id ? `[${e.trace_id.slice(0, 8)}] ` : '') + (e.msg || '');
-      row.append(s1, s2, s3); box.appendChild(row);
+      const l = String(e.level || 'info').toLowerCase(); if ((rk[l] ?? 2) < min) continue;
+      if (q && !`${e.ts_utc || e.time || ''} ${l} ${e.request_id || ''} ${e.trace_id || ''} ${e.msg || ''}`.toLowerCase().includes(q)) continue;
+      const row = mk('div', 'lrow'); row.append(mk('span', 'f', e.time || e.ts_utc || ''), mk('span', l === 'error' ? 'er' : (l === 'warn' ? 'wn' : 'ok'), l.toUpperCase()), mk('span', '', (e.trace_id ? `[${e.trace_id.slice(0, 8)}] ` : '') + (e.msg || '')));
+      box.appendChild(row);
     }
     box.scrollTop = box.scrollHeight;
   }
 
   async function refreshModels() {
-    const r = await api('/v1/models');
-    if (!r.ok) return;
-    const j = await r.json();
-    const tb = $('models-body'); tb.textContent = '';
+    const r = await api('/v1/models'); if (!r.ok) return; const j = await r.json(), tb = $('models-body'); tb.textContent = '';
     for (const m of (j.data || [])) {
-      const tr = document.createElement('tr'); tr.className = 'mono';
-      const c1 = document.createElement('td'); c1.textContent = m.id;
-      const c2 = document.createElement('td'); c2.textContent = m.state || 'ready';
-      const c3 = document.createElement('td'); c3.textContent = `${m.running || 0}/${m.waiting || 0}`;
-      const c4 = document.createElement('td');
-      for (const op of ['load', 'unload', 'sleep', 'wake']) {
-        const b = document.createElement('button'); b.type = 'button'; b.textContent = op; b.style.marginRight = '4px';
-        b.onclick = async () => {
-          const res = await api(`/admin/models/${op}`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ model: m.id }) });
-          toast(res.ok ? `${m.id}: ${op} ok` : `${op} failed (${res.status})`, !res.ok);
-          refreshModels();
-        };
-        c4.appendChild(b);
-      }
-      tr.append(c1, c2, c3, c4); tb.appendChild(tr);
+      const tr = addRow(tb, [m.id, m.state || 'ready', `${m.running || 0}/${m.waiting || 0}`]), c = mk('td');
+      for (const op of ['load', 'unload', 'sleep', 'wake']) { const b = mk('button', '', op); b.style.marginRight = '4px'; b.onclick = async () => { await act(`/admin/models/${op}`, { model: m.id }, `${m.id}: ${op} ok`); refreshModels(); }; c.appendChild(b); }
+      tr.appendChild(c);
     }
   }
 
-  function renderLoras(adapters) {
+  function renderLoras(list) {
     const box = $('lora-list'); box.textContent = '';
-    for (const a of (adapters || [])) {
-      const chip = document.createElement('span'); chip.className = 'badge';
-      chip.textContent = `${a.id} (${a.strength ?? 1.0}) `;
-      const xb = document.createElement('button'); xb.type = 'button'; xb.textContent = '×'; xb.style.padding = '0 5px';
-      xb.onclick = async () => {
-        const res = await api('/admin/lora/unload', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ adapter_id: a.id }) });
-        toast(res.ok ? `Unloaded ${a.id}` : `Failed (${res.status})`, !res.ok);
-        refreshAdmin();
-      };
-      chip.appendChild(xb); box.appendChild(chip);
+    for (const a of (list || [])) {
+      const ch = mk('span', 'pl', `${a.id} (${a.strength ?? 1.0}) `), x = mk('button', '', '×'); x.style.padding = '0 5px';
+      x.onclick = async () => { if (await act('/admin/lora/unload', { adapter_id: a.id }, `Unloaded ${a.id}`)) refreshAdmin(); };
+      ch.appendChild(x); box.appendChild(ch);
     }
   }
 
-  async function refreshLimits() {
-    const r = await api('/admin/limits');
-    if (!r.ok) return;
-    const l = await r.json();
-    $('lim-queue').value = l.max_queue ?? '';
-    $('lim-conn').value = l.max_connections ?? '';
-    $('lim-batch').value = l.max_batch ?? '';
-    $('lim-rpm').value = l.rpm_limit ?? 0;
-    $('lim-tpm').value = l.tpm_limit ?? 0;
-  }
-
+  async function refreshLimits() { const r = await api('/admin/limits'); if (!r.ok) return; const l = await r.json(); $('lim-queue').value = l.max_queue ?? ''; $('lim-conn').value = l.max_connections ?? ''; $('lim-batch').value = l.max_batch ?? ''; $('lim-rpm').value = l.rpm_limit ?? 0; $('lim-tpm').value = l.tpm_limit ?? 0; }
   async function refreshAdmin() {
     if (isHud) return;
     try {
@@ -527,140 +345,70 @@ th{position:sticky;top:0;background:var(--surface);color:var(--text-muted);font-
     } catch (_) {}
   }
 
-  function setDrain(on) {
-    draining = on;
-    $('drain-badge').classList.toggle('hidden', !on);
-    $('drain-btn').textContent = on ? T('admin.resume', 'Resume') : T('admin.drain', 'Drain');
-  }
-
-  function setConn(state, text) {
-    $('conn-dot').className = 'dot ' + state;
-    $('conn-txt').textContent = text;
-  }
+  const setDrain = (on) => { draining = on; $('drain-badge').classList.toggle('hidden', !on); tx('drain-btn', on ? T('admin.resume', 'Resume') : T('admin.drain', 'Drain')); };
+  const setConn = (st, t) => { $('conn-dot').className = 'dt ' + st; tx('conn-txt', t); };
 
   async function startAdminStream() {
-    if (sseAbort) sseAbort.abort();
-    sseAbort = new AbortController();
-    setConn('warn', 'connecting');
+    if (sseAbort) sseAbort.abort(); sseAbort = new AbortController(); setConn('wn', 'connecting');
     try {
-      const res = await fetch('/admin/events?n=60', { headers: apiHeaders(), signal: sseAbort.signal, cache: 'no-store' });
-      if (res.status === 401) { setConn('err', 'auth'); showAuth('Admin key required'); return; }
+      const res = await fetch('/admin/events?n=60', { headers: hdrs(), signal: sseAbort.signal, cache: 'no-store' });
+      if (res.status === 401) { setConn('er', 'auth'); showAuth('Admin key required'); return; }
       if (!res.ok || !res.body) throw new Error('HTTP ' + res.status);
       setConn('ok', 'live');
-      const reader = res.body.getReader(), dec = new TextDecoder();
-      let buf = '';
+      const rd = res.body.getReader(), dec = new TextDecoder(); let buf = '';
       for (;;) {
-        const { value, done } = await reader.read();
-        if (done) break;
+        const { value, done } = await rd.read(); if (done) break;
         buf += dec.decode(value, { stream: true });
         for (let sep; (sep = buf.indexOf('\n\n')) !== -1;) {
-          const frame = buf.slice(0, sep); buf = buf.slice(sep + 2);
-          let ev = 'message', data = '';
-          for (const line of frame.split('\n')) {
-            if (line.startsWith('event:')) ev = line.slice(6).trim();
-            else if (line.startsWith('data:')) data += line.slice(5).trim();
-          }
-          if (!data) continue;
-          let obj; try { obj = JSON.parse(data); } catch (_) { continue; }
+          const frame = buf.slice(0, sep); buf = buf.slice(sep + 2); let ev = 'message', data = '';
+          for (const ln of frame.split('\n')) { if (ln.startsWith('event:')) ev = ln.slice(6).trim(); else if (ln.startsWith('data:')) data += ln.slice(5).trim(); }
+          if (!data) continue; let obj; try { obj = JSON.parse(data); } catch (_) { continue; }
           if (ev === 'sample') applySample(obj);
-          else if (ev === 'stats') {
-            if (obj.model != null || obj.gpu != null || obj.kv != null) applyStats(obj);
-            else applySample(obj);
-          }
+          else if (ev === 'stats') { if (obj.model != null || obj.gpu != null || obj.kv != null) applyStats(obj); else applySample(obj); }
           else if (ev === 'request') refreshAdmin();
           else if (ev === 'log') { logRows.push(obj); if (logRows.length > 512) logRows.shift(); renderLogs(); }
           else if (ev === 'state') { if (obj.draining != null) setDrain(Boolean(obj.draining)); refreshModels(); }
         }
       }
-    } catch (e) {
-      if (e?.name === 'AbortError') return;
-      setConn('err', 'reconnecting');
-      setTimeout(startAdminStream, 2000);
-    }
+    } catch (e) { if (e?.name !== 'AbortError') { setConn('er', 'reconnecting'); setTimeout(startAdminStream, 2000); } }
   }
 
-  function showAuth(msg) {
-    $('auth-err').textContent = msg || '';
-    $('auth-input').value = adminKey;
-    $('auth-modal').classList.remove('hidden');
-    $('auth-input').focus();
-  }
-
+  function showAuth(m) { tx('auth-err', m || ''); $('auth-input').value = adminKey; $('auth-modal').classList.remove('hidden'); $('auth-input').focus(); }
   $('auth-btn').onclick = () => showAuth('');
-  $('auth-submit').onclick = async () => {
-    adminKey = $('auth-input').value.trim();
-    sessionStorage.setItem(KEY_SLOT, adminKey);
-    const r = await fetch('/admin/limits', { headers: apiHeaders(), cache: 'no-store' });
-    if (r.status === 401) { $('auth-err').textContent = 'Invalid admin key'; return; }
-    $('auth-modal').classList.add('hidden');
-    refreshAdmin(); startAdminStream();
-  };
+  $('auth-submit').onclick = async () => { adminKey = $('auth-input').value.trim(); sessionStorage.setItem(KEY, adminKey); const r = await fetch('/admin/limits', { headers: hdrs(), cache: 'no-store' }); if (r.status === 401) { tx('auth-err', 'Invalid admin key'); return; } $('auth-modal').classList.add('hidden'); refreshAdmin(); startAdminStream(); };
+  $('drain-btn').onclick = async () => { if (await act(draining ? '/admin/resume' : '/admin/drain', { wait: false }, draining ? 'Resumed' : 'Draining')) setDrain(!draining); };
+  for (const b of document.querySelectorAll('[data-flush]')) b.onclick = () => act('/admin/cache/flush', { tier: b.dataset.flush }, `Flushed ${b.dataset.flush}`);
+  $('park-btn').onclick = () => act('/admin/cache/park', {}, 'Parked active KV');
+  $('limits-save').onclick = async () => { if (await act('/admin/limits', { max_queue: +$('lim-queue').value, max_connections: +$('lim-conn').value, max_batch: +$('lim-batch').value, rpm_limit: +$('lim-rpm').value, tpm_limit: +$('lim-tpm').value }, 'Limits updated', 'PATCH')) refreshLimits(); };
+  $('lora-load-btn').onclick = async () => { const adapter_id = $('lora-id').value.trim(), path = $('lora-path').value.trim(), strength = +($('lora-str').value || 1); if (!adapter_id || !path) { toast('id and path required', true); return; } if (await act('/admin/lora/load', { adapter_id, path, strength }, `Loaded ${adapter_id}`)) refreshAdmin(); };
+  $('refresh-models').onclick = refreshModels; $('log-lvl').onchange = renderLogs; $('log-filter').oninput = renderLogs;
+  $('help-close').onclick = () => $('help-modal').classList.add('hidden');
 
-  $('drain-btn').onclick = async () => {
-    const path = draining ? '/admin/resume' : '/admin/drain';
-    const r = await api(path, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ wait: false }) });
-    if (r.ok) { setDrain(!draining); toast(draining ? 'Draining' : 'Resumed'); }
-    else toast(`Failed (${r.status})`, true);
-  };
-
-  for (const btn of document.querySelectorAll('[data-flush]')) {
-    btn.onclick = async () => {
-      const tier = btn.dataset.flush;
-      const r = await api('/admin/cache/flush', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ tier }) });
-      toast(r.ok ? `Flushed ${tier}` : `Flush failed (${r.status})`, !r.ok);
-    };
-  }
-
-  $('limits-save').onclick = async () => {
-    const body = {
-      max_queue: Number($('lim-queue').value),
-      max_connections: Number($('lim-conn').value),
-      max_batch: Number($('lim-batch').value),
-      rpm_limit: Number($('lim-rpm').value),
-      tpm_limit: Number($('lim-tpm').value),
-    };
-    const r = await api('/admin/limits', { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
-    toast(r.ok ? 'Limits updated' : `Update failed (${r.status})`, !r.ok);
-    if (r.ok) refreshLimits();
-  };
-
-  $('lora-load-btn').onclick = async () => {
-    const adapter_id = $('lora-id').value.trim(), path = $('lora-path').value.trim(), strength = Number($('lora-str').value || 1.0);
-    if (!adapter_id || !path) { toast('adapter_id and path required', true); return; }
-    const r = await api('/admin/lora/load', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ adapter_id, path, strength }) });
-    toast(r.ok ? `Loaded LoRA ${adapter_id}` : `LoRA load failed (${r.status})`, !r.ok);
-    if (r.ok) refreshAdmin();
-  };
-
-  $('refresh-models').onclick = refreshModels;
-  $('log-lvl').onchange = renderLogs;
-  $('log-filter').oninput = renderLogs;
+  document.addEventListener('keydown', (e) => {
+    if (e.target && ['INPUT', 'SELECT', 'TEXTAREA'].includes(e.target.tagName)) return;
+    if (e.key >= '1' && e.key <= '5') setView(VIEWS[+e.key - 1]);
+    else if (e.key === ' ') { e.preventDefault(); frozen = !frozen; tx('live-tag', frozen ? '[FROZEN]' : '[LIVE]'); $('live-tag').classList.toggle('fz', frozen); }
+    else if (e.key === 'r') { isHud ? pollHud() : refreshAdmin(); toast('Refreshed'); }
+    else if (e.key === 't') $('theme-btn').click();
+    else if (e.key === 'l') { const o = [...langSel.options].map((x) => x.value); setLang(o[(o.indexOf(langSel.value) + 1) % o.length]); }
+    else if (e.key === '/' && !isHud) { e.preventDefault(); setView('logs'); $('log-filter').focus(); }
+    else if (e.key === '?' || e.key === 'Escape') $('help-modal').classList.toggle('hidden', e.key === 'Escape');
+  });
 
   async function pollHud() {
+    if (frozen) return;
     try {
       const [sr, hr] = await Promise.all([fetch('/v1/stats', { cache: 'no-store' }), fetch('/v1/stats/history?n=120', { cache: 'no-store' })]);
       if (sr.ok) { applyStats(await sr.json()); setConn('ok', 'polling'); }
       if (hr.ok) {
         const h = await hr.json();
-        if (Array.isArray(h.samples)) {
-          tpsHist = h.samples.map((x) => Number(x.decode_tok_s || 0));
-          kvHist = h.samples.map((x) => Number(x.kv_util_pct ?? ((x.kv_l1_ratio || 0) * 100)));
-          drawSpark('spark-tps-line', tpsHist, 10);
-          drawSpark('spark-kv-line', kvHist, 100);
-        }
+        if (Array.isArray(h.samples)) { tpsHist = h.samples.map((x) => +(x.decode_tok_s || 0)); kvHist = h.samples.map((x) => +(x.kv_util_pct ?? ((x.kv_l1_ratio || 0) * 100))); drawSpark('spark-tps-line', tpsHist, 10); drawSpark('spark-kv-line', kvHist, 100); }
         if (Array.isArray(h.recent_requests)) renderRecent(h.recent_requests);
       }
-    } catch (_) { setConn('err', 'offline'); }
+    } catch (_) { setConn('er', 'offline'); }
   }
-
-  if (isHud) {
-    pollHud();
-    setInterval(() => { if (!document.hidden) pollHud(); }, 1000);
-  } else {
-    refreshAdmin();
-    startAdminStream();
-    setInterval(() => { if (!document.hidden) refreshAdmin(); }, 5000);
-  }
+  if (isHud) { pollHud(); setInterval(() => { if (!document.hidden && !frozen) pollHud(); }, 1000); }
+  else { refreshAdmin(); startAdminStream(); setInterval(() => { if (!document.hidden && !frozen) refreshAdmin(); }, 5000); }
 })();
 </script>
 </body>
