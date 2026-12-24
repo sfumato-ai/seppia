@@ -459,6 +459,7 @@ struct CpuFeatures {
     bool has_avx2 = false;
     bool has_f16c = false;
     bool has_fma = false;
+    bool has_avx_vnni = false;
     bool has_avx512f = false;
     bool has_avx512bw = false;
     bool has_avx512vl = false;
@@ -494,6 +495,10 @@ bool is_numa_node_allowed(int numa_node) noexcept;
 bool pin_current_thread(std::span<const int> cpu_ids) noexcept;
 
 namespace detail {
+
+CpuFeatures decode_cpu_features(uint32_t max_leaf, const std::array<uint32_t, 4>& r1,
+                                uint64_t xcr0, const std::array<uint32_t, 4>& r7_0,
+                                const std::array<uint32_t, 4>& r7_1) noexcept;
 
 CpuTopology build_win_cpu_topology(std::span<const WinNumaNodeRecord> numa_nodes,
                                    std::span<const WinCacheRecord> l3_caches,

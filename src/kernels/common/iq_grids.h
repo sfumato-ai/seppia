@@ -689,5 +689,8 @@ inline constexpr uint64_t k_iq2s_grid[1024] = {SEPPIA_IQ_IQ2S_GRID_INIT};
 inline constexpr uint32_t k_iq3xxs_grid[256] = {SEPPIA_IQ_IQ3XXS_GRID_INIT};
 inline constexpr uint32_t k_iq3s_grid[512] = {SEPPIA_IQ_IQ3S_GRID_INIT};
 inline constexpr uint32_t k_iq1s_grid[2048] = {SEPPIA_IQ_IQ1S_GRID_INIT};
+alignas(16) inline constexpr int8_t k_iq4nl_values[16] = {
+    -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113,
+};
 
 }  // namespace seppia::kernels::iq_tables

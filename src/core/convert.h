@@ -14,7 +14,7 @@
 #ifdef __CUDACC__
 #define SEPPIA_CONVERT_HD __host__ __device__ __forceinline__
 #else
-#define SEPPIA_CONVERT_HD inline
+#define SEPPIA_CONVERT_HD constexpr
 #endif
 
 namespace seppia {

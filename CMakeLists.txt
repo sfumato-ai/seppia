@@ -283,6 +283,7 @@ seppia_static_library(seppia_models_common_host
   src/models/common/spill/avx2.cpp
   src/models/common/spill/avx512.cpp
   src/models/common/spill/host.cpp
+  src/models/common/spill/quant_scalar.cpp
   src/models/common/vision/probe.cpp
 )
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$")

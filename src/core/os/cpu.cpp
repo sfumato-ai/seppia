@@ -70,44 +70,38 @@ uint64_t read_xcr0() noexcept {
 }
 
 CpuFeatures detect_cpu_features_uncached() noexcept {
-    CpuFeatures f{};
     uint32_t r0[4] = {};
     query_cpuid(0, 0, r0);
     const uint32_t max_leaf = r0[0];
-    if (max_leaf < 1u) return f;
+    if (max_leaf < 1u) return {};
 
-    uint32_t r1[4] = {};
-    query_cpuid(1, 0, r1);
+    uint32_t r1_raw[4] = {};
+    query_cpuid(1, 0, r1_raw);
+    const std::array<uint32_t, 4> r1{r1_raw[0], r1_raw[1], r1_raw[2], r1_raw[3]};
     const bool has_osxsave = (r1[2] & (1u << 27)) != 0u;
     const bool has_avx = (r1[2] & (1u << 28)) != 0u;
-    if (!has_osxsave || !has_avx) return f;
+    if (!has_osxsave || !has_avx) return {};
 
     const uint64_t xcr0 = read_xcr0();
     const bool has_ymm_state = (xcr0 & 0x6ULL) == 0x6ULL;
     const bool has_zmm_state = (xcr0 & 0xE6ULL) == 0xE6ULL;
-    if (!has_ymm_state) return f;
+    if (!has_ymm_state) return {};
 
-    f.has_fma = (r1[2] & (1u << 12)) != 0u;
-    f.has_f16c = (r1[2] & (1u << 29)) != 0u;
-    if (max_leaf < 7u) return f;
-
-    uint32_t r7[4] = {};
-    query_cpuid(7, 0, r7);
-    f.has_avx2 = (r7[1] & (1u << 5)) != 0u;
-    if (has_zmm_state) {
-        f.has_avx512f = (r7[1] & (1u << 16)) != 0u;
-        f.has_avx512dq = (r7[1] & (1u << 17)) != 0u;
-        f.has_avx512bw = (r7[1] & (1u << 30)) != 0u;
-        f.has_avx512vl = (r7[1] & (1u << 31)) != 0u;
-        f.has_avx512_vbmi = (r7[2] & (1u << 1)) != 0u;
-        f.has_avx512_vnni = (r7[2] & (1u << 11)) != 0u;
-        if (f.has_avx512f && r7[0] >= 1u) {
-            uint32_t r7_1[4] = {};
-            query_cpuid(7, 1, r7_1);
-            f.has_avx512_bf16 = (r7_1[0] & (1u << 5)) != 0u;
+    std::array<uint32_t, 4> r7_0{};
+    std::array<uint32_t, 4> r7_1{};
+    if (max_leaf >= 7u) {
+        uint32_t r7_raw[4] = {};
+        query_cpuid(7, 0, r7_raw);
+        r7_0 = {r7_raw[0], r7_raw[1], r7_raw[2], r7_raw[3]};
+        const bool has_avx2 = (r7_0[1] & (1u << 5)) != 0u;
+        const bool has_avx512f = has_zmm_state && ((r7_0[1] & (1u << 16)) != 0u);
+        if ((has_avx2 || has_avx512f) && r7_0[0] >= 1u) {
+            uint32_t r7_1_raw[4] = {};
+            query_cpuid(7, 1, r7_1_raw);
+            r7_1 = {r7_1_raw[0], r7_1_raw[1], r7_1_raw[2], r7_1_raw[3]};
         }
     }
-    return f;
+    return detail::decode_cpu_features(max_leaf, r1, xcr0, r7_0, r7_1);
 }
 #else
 CpuFeatures detect_cpu_features_uncached() noexcept { return {}; }
@@ -511,6 +505,41 @@ CpuTopology probe_cpu_topology_windows() noexcept {
 }  // namespace
 
 namespace detail {
+
+CpuFeatures decode_cpu_features(uint32_t max_leaf, const std::array<uint32_t, 4>& r1,
+                                uint64_t xcr0, const std::array<uint32_t, 4>& r7_0,
+                                const std::array<uint32_t, 4>& r7_1) noexcept {
+    CpuFeatures f{};
+    if (max_leaf < 1u) return f;
+    const bool has_osxsave = (r1[2] & (1u << 27)) != 0u;
+    const bool has_avx = (r1[2] & (1u << 28)) != 0u;
+    if (!has_osxsave || !has_avx) return f;
+
+    const bool has_ymm_state = (xcr0 & 0x6ULL) == 0x6ULL;
+    const bool has_zmm_state = (xcr0 & 0xE6ULL) == 0xE6ULL;
+    if (!has_ymm_state) return f;
+
+    f.has_fma = (r1[2] & (1u << 12)) != 0u;
+    f.has_f16c = (r1[2] & (1u << 29)) != 0u;
+    if (max_leaf < 7u) return f;
+
+    f.has_avx2 = (r7_0[1] & (1u << 5)) != 0u;
+    if (f.has_avx2 && r7_0[0] >= 1u) {
+        f.has_avx_vnni = (r7_1[0] & (1u << 4)) != 0u;
+    }
+    if (has_zmm_state) {
+        f.has_avx512f = (r7_0[1] & (1u << 16)) != 0u;
+        f.has_avx512dq = (r7_0[1] & (1u << 17)) != 0u;
+        f.has_avx512bw = (r7_0[1] & (1u << 30)) != 0u;
+        f.has_avx512vl = (r7_0[1] & (1u << 31)) != 0u;
+        f.has_avx512_vbmi = (r7_0[2] & (1u << 1)) != 0u;
+        f.has_avx512_vnni = (r7_0[2] & (1u << 11)) != 0u;
+        if (f.has_avx512f && r7_0[0] >= 1u) {
+            f.has_avx512_bf16 = (r7_1[0] & (1u << 5)) != 0u;
+        }
+    }
+    return f;
+}
 
 int read_cgroup_cpu_quota(const fs::path& proc_cgroup_path, const fs::path& cgroup_root) noexcept {
     try {
