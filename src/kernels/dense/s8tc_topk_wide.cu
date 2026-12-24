@@ -547,68 +547,131 @@ s8tc_topk32_merge_bitonic_kernel(const float* __restrict__ stage_vals,
     }
 }
 
+// Exact top_k under common::topk_better: a 64-bit key orders by value, then by smaller id; -0
+// folds onto +0 so equal values tie on id, and NaN or empty (id 0x7FFFFFFF) entries never rank.
+__device__ __forceinline__ uint64_t topk_select_key(float v, int32_t id) {
+    uint32_t u = __float_as_uint(v == 0.0f ? 0.0f : v);
+    u = (u & 0x80000000u) != 0u ? ~u : (u | 0x80000000u);
+    return (static_cast<uint64_t>(u) << 32) | static_cast<uint32_t>(0x7FFFFFFF - id);
+}
+
+__device__ __forceinline__ bool topk_select_valid(float v, int32_t id) {
+    return id != 0x7FFFFFFF && v == v;
+}
+
 __global__ void __launch_bounds__(256)
-s8tc_topk64_merge_kernel(const float* __restrict__ stage_vals,
-                         const int32_t* __restrict__ stage_ids, int num_chunks, int top_k,
-                         int32_t* __restrict__ ids_out, float* __restrict__ vals_out) {
-    __shared__ float sm_vals[8][k_s8tc_topk_max_k];
-    __shared__ int32_t sm_ids[8][k_s8tc_topk_max_k];
+s8tc_topk_select_kernel(const float* __restrict__ stage_vals,
+                        const int32_t* __restrict__ stage_ids, int num_chunks, int top_k,
+                        int32_t* __restrict__ ids_out, float* __restrict__ vals_out) {
+    __shared__ unsigned hist[256];
+    __shared__ uint64_t sh_prefix;
+    __shared__ uint64_t sh_mask;
+    __shared__ int sh_need;
+    __shared__ int sh_valid;
+    __shared__ int sh_count;
+    __shared__ uint64_t sm_k[k_s8tc_topk_max_k];
+    __shared__ float sm_v[k_s8tc_topk_max_k];
+    __shared__ int32_t sm_i[k_s8tc_topk_max_k];
 
     const int m = static_cast<int>(blockIdx.x);
     const int tid = static_cast<int>(threadIdx.x);
-    const int warp = tid >> 5;
-    const int lane = tid & 31;
     const int total = num_chunks * top_k;
     const std::size_t row_base = static_cast<std::size_t>(m) * static_cast<std::size_t>(total);
-
-    for (int k = lane; k < top_k; k += 32) {
-        sm_vals[warp][k] = -INFINITY;
-        sm_ids[warp][k] = 0x7FFFFFFF;
-    }
-    __syncwarp();
-
-    for (int base = warp * 32; base < total; base += 256) {
-        const int idx = base + lane;
-        const bool in_b = idx < total;
-        const float v = in_b ? __ldg(stage_vals + row_base + idx) : -INFINITY;
-        const int32_t id = in_b ? __ldg(stage_ids + row_base + idx) : 0x7FFFFFFF;
-        const bool pass = in_b && (id != 0x7FFFFFFF) &&
-                          common::topk_better(v, id, sm_vals[warp][top_k - 1],
-                                              sm_ids[warp][top_k - 1]);
-        uint32_t mask = __ballot_sync(0xFFFFFFFFu, pass);
-        while (mask != 0u) {
-            const int src = __ffs(static_cast<int>(mask)) - 1;
-            mask &= (mask - 1u);
-            const float sv = __shfl_sync(0xFFFFFFFFu, v, src);
-            const int32_t si = __shfl_sync(0xFFFFFFFFu, id, src);
-            if (lane == 0) {
-                common::insert_topk_smem(sm_vals[warp], sm_ids[warp], top_k, sv, si);
-            }
-            __syncwarp();
-        }
-    }
-    __syncthreads();
+    const float* vals = stage_vals + row_base;
+    const int32_t* ids = stage_ids + row_base;
 
     if (tid == 0) {
-        for (int w = 1; w < 8; ++w) {
-            for (int k = 0; k < top_k; ++k) {
-                const int32_t id = sm_ids[w][k];
-                if (id != 0x7FFFFFFF) {
-                    common::insert_topk_smem(sm_vals[0], sm_ids[0], top_k, sm_vals[w][k], id);
-                }
-            }
-        }
+        sh_prefix = 0;
+        sh_mask = 0;
+        sh_valid = 0;
+        sh_count = 0;
     }
     __syncthreads();
-
-    for (int k = tid; k < top_k; k += 256) {
-        const std::size_t dst =
-            static_cast<std::size_t>(m) * static_cast<std::size_t>(top_k) +
-            static_cast<std::size_t>(k);
-        const int32_t out_i = sm_ids[0][k];
-        ids_out[dst] = (out_i == 0x7FFFFFFF) ? -1 : out_i;
-        vals_out[dst] = sm_vals[0][k];
+    int my_valid = 0;
+    for (int i = tid; i < total; i += 256) {
+        my_valid += topk_select_valid(__ldg(vals + i), __ldg(ids + i)) ? 1 : 0;
     }
+    if (my_valid != 0) atomicAdd(&sh_valid, my_valid);
+    __syncthreads();
+    const int k_sel = min(top_k, sh_valid);
+    if (tid == 0) sh_need = k_sel;
+
+    if (k_sel > 0) {
+        for (int shift = 56; shift >= 0; shift -= 8) {
+            hist[tid] = 0u;
+            __syncthreads();
+            const uint64_t prefix = sh_prefix;
+            const uint64_t mask = sh_mask;
+            for (int i = tid; i < total; i += 256) {
+                const float v = __ldg(vals + i);
+                const int32_t id = __ldg(ids + i);
+                if (!topk_select_valid(v, id)) continue;
+                const uint64_t key = topk_select_key(v, id);
+                if ((key & mask) == prefix) {
+                    atomicAdd(&hist[static_cast<unsigned>(key >> shift) & 255u], 1u);
+                }
+            }
+            __syncthreads();
+            if (tid == 0) {
+                int need = sh_need;
+                unsigned digit = 0;
+                for (int b = 255; b >= 0; --b) {
+                    const int h = static_cast<int>(hist[b]);
+                    if (h >= need) {
+                        digit = static_cast<unsigned>(b);
+                        break;
+                    }
+                    need -= h;
+                }
+                sh_need = need;
+                sh_prefix = prefix | (static_cast<uint64_t>(digit) << shift);
+                sh_mask = mask | (uint64_t{0xFF} << shift);
+            }
+            __syncthreads();
+        }
+        const uint64_t kth = sh_prefix;
+        for (int i = tid; i < total; i += 256) {
+            const float v = __ldg(vals + i);
+            const int32_t id = __ldg(ids + i);
+            if (!topk_select_valid(v, id)) continue;
+            const uint64_t key = topk_select_key(v, id);
+            if (key >= kth) {
+                const int pos = atomicAdd(&sh_count, 1);
+                sm_k[pos] = key;
+                sm_v[pos] = v;
+                sm_i[pos] = id;
+            }
+        }
+        __syncthreads();
+    }
+
+    const std::size_t out_base = static_cast<std::size_t>(m) * static_cast<std::size_t>(top_k);
+    if (tid < k_sel) {
+        const uint64_t mine = sm_k[tid];
+        int rank = 0;
+        for (int j = 0; j < k_sel; ++j) rank += (sm_k[j] > mine) ? 1 : 0;
+        ids_out[out_base + rank] = sm_i[tid];
+        vals_out[out_base + rank] = sm_v[tid];
+    } else if (tid < top_k) {
+        ids_out[out_base + tid] = -1;
+        vals_out[out_base + tid] = -INFINITY;
+    }
+}
+
+void launch_topk_merge(const float* stage_vals, const int32_t* stage_ids, int m, int num_chunks,
+                       int top_k, int32_t* ids_out, float* vals_out, cudaStream_t stream) {
+    const auto grid = static_cast<unsigned>(m);
+    if (top_k == 1) {
+        s8tc_argmax_merge_kernel<<<grid, 256, 0, stream>>>(stage_vals, stage_ids, num_chunks,
+                                                           ids_out, vals_out);
+    } else if (top_k <= 32) {
+        s8tc_topk32_merge_bitonic_kernel<<<grid, 256, 0, stream>>>(
+            stage_vals, stage_ids, num_chunks, top_k, ids_out, vals_out);
+    } else {
+        s8tc_topk_select_kernel<<<grid, 256, 0, stream>>>(stage_vals, stage_ids, num_chunks,
+                                                          top_k, ids_out, vals_out);
+    }
+    CUDA_CHECK(cudaGetLastError());
 }
 
 int choose_s8tc_topk_blocks(int valid_vocab, int sms, int mult_cap) noexcept {
@@ -742,17 +805,15 @@ void s8tc_q6k_topk(const void* x_bf16, int m, const weights::Dense& w, int valid
     }
     CUDA_CHECK(cudaGetLastError());
 
-    if (top_k == 1) {
-        s8tc_argmax_merge_kernel<<<static_cast<unsigned>(m), 256, 0, stream>>>(
-            stage_vals, stage_ids, n_blocks, ids_out, vals_out);
-    } else if (top_k <= 32) {
-        s8tc_topk32_merge_bitonic_kernel<<<static_cast<unsigned>(m), 256, 0, stream>>>(
-            stage_vals, stage_ids, n_blocks, top_k, ids_out, vals_out);
-    } else {
-        s8tc_topk64_merge_kernel<<<static_cast<unsigned>(m), 256, 0, stream>>>(
-            stage_vals, stage_ids, n_blocks, top_k, ids_out, vals_out);
-    }
-    CUDA_CHECK(cudaGetLastError());
+    launch_topk_merge(stage_vals, stage_ids, m, n_blocks, top_k, ids_out, vals_out, stream);
+}
+
+void topk_merge_lists(const float* vals, const int32_t* ids, int m, int num_lists, int top_k,
+                      int32_t* ids_out, float* vals_out, Stream stream) {
+    SEPPIA_CHECK(vals && ids && ids_out && (top_k == 1 || vals_out != nullptr) && m >= 1 &&
+                     num_lists >= 1 && top_k >= 1 && top_k <= k_s8tc_topk_max_k,
+                 "dense::topk_merge_lists: invalid args");
+    launch_topk_merge(vals, ids, m, num_lists, top_k, ids_out, vals_out, stream);
 }
 
 }  // namespace seppia::kernels::dense

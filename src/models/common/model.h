@@ -92,6 +92,9 @@ struct RuntimeConfig {
     bool enable_spec = false;
     std::vector<std::filesystem::path> extra_weights;
     bool verify_pack = false;
+    int tp_rank = 0;
+    int tp_ranks = 1;
+    std::vector<int> tp_devices;
 };
 
 struct PrefillRequest {
@@ -195,6 +198,20 @@ class ModelRuntime {
         return nullptr;
     }
     virtual void bind_drafter(draft::Drafter* drafter) = 0;
+    // layout: tensor-parallel peers each run a drafter replica on their own device and stream.
+    virtual int peer_count() const noexcept { return 0; }
+    virtual int peer_device(int /*peer*/) const noexcept { return -1; }
+    virtual Stream peer_stream(int /*peer*/) const noexcept { return nullptr; }
+    virtual draft::SharedWeights peer_shared_drafter_weights(int /*peer*/) const noexcept {
+        return {};
+    }
+    virtual void bind_peer_drafter(int /*peer*/, draft::Drafter* /*drafter*/) {}
+    // race: returns the drafter the engine must drive; under tensor parallelism it replays every
+    // engine-side slot-state call on the peer replicas so all ranks draft identically.
+    virtual std::unique_ptr<draft::Drafter> wrap_peer_drafters(
+        std::unique_ptr<draft::Drafter> lead) {
+        return lead;
+    }
     virtual std::size_t finalize_reserve_bytes() const noexcept { return 0; }
     virtual BatchSpec batch_spec() const noexcept { return {}; }
     virtual void init_batch_pool(const PoolConfig& cfg) = 0;

@@ -153,7 +153,23 @@ std::size_t fallback_padded_bytes(std::size_t bytes, std::size_t align_bytes) {
     return bytes + pad;
 }
 
-CUmemGenericAllocationHandle map_chunk(std::uintptr_t addr, std::size_t bytes, int device) {
+std::vector<CUmemAccessDesc> access_descs(int device, const std::vector<int>& peers) {
+    std::vector<CUmemAccessDesc> out;
+    out.reserve(1 + peers.size());
+    for (int d = -1; d < static_cast<int>(peers.size()); ++d) {
+        const int dev = d < 0 ? device : peers[static_cast<std::size_t>(d)];
+        if (d >= 0 && dev == device) continue;
+        CUmemAccessDesc a{};
+        a.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+        a.location.id = dev;
+        a.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
+        out.push_back(a);
+    }
+    return out;
+}
+
+CUmemGenericAllocationHandle map_chunk(std::uintptr_t addr, std::size_t bytes, int device,
+                                       const std::vector<int>& peers) {
     const DriverApi& cu = driver();
     const CUmemAllocationProp prop = make_prop(device);
     CUmemGenericAllocationHandle handle = 0;
@@ -163,10 +179,8 @@ CUmemGenericAllocationHandle map_chunk(std::uintptr_t addr, std::size_t bytes, i
         (void)cu.mem_release(handle);
         check_driver(r, "cuMemMap");
     }
-    CUmemAccessDesc access{};
-    access.location = prop.location;
-    access.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
-    r = cu.mem_set_access(CUdeviceptr(addr), bytes, &access, 1);
+    const std::vector<CUmemAccessDesc> access = access_descs(device, peers);
+    r = cu.mem_set_access(CUdeviceptr(addr), bytes, access.data(), access.size());
     if (r != CUDA_SUCCESS) {
         (void)cu.mem_unmap(CUdeviceptr(addr), bytes);
         (void)cu.mem_release(handle);
@@ -249,6 +263,7 @@ Heap::Heap(Heap&& other) noexcept
       fallback_noted_(std::exchange(other.fallback_noted_, false)),
       handles_(std::move(other.handles_)),
       chunk_bytes_(std::move(other.chunk_bytes_)),
+      peer_devices_(std::move(other.peer_devices_)),
       slabs_(std::move(other.slabs_)),
       parked_host_(std::exchange(other.parked_host_, nullptr)),
       parked_bytes_(std::exchange(other.parked_bytes_, 0)),
@@ -269,6 +284,7 @@ Heap& Heap::operator=(Heap&& other) noexcept {
         fallback_noted_ = std::exchange(other.fallback_noted_, false);
         handles_ = std::move(other.handles_);
         chunk_bytes_ = std::move(other.chunk_bytes_);
+        peer_devices_ = std::move(other.peer_devices_);
         slabs_ = std::move(other.slabs_);
         parked_host_ = std::exchange(other.parked_host_, nullptr);
         parked_bytes_ = std::exchange(other.parked_bytes_, 0);
@@ -379,7 +395,8 @@ void Heap::grow(std::size_t target_bytes, std::size_t chunk_bytes) {
     try {
         while (mapped_bytes_ < aligned_target) {
             const std::size_t delta = std::min(step, aligned_target - mapped_bytes_);
-            const CUmemGenericAllocationHandle h = map_chunk(base_ + mapped_bytes_, delta, device_);
+            const CUmemGenericAllocationHandle h =
+                map_chunk(base_ + mapped_bytes_, delta, device_, peer_devices_);
             handles_.push_back(static_cast<unsigned long long>(h));
             chunk_bytes_.push_back(delta);
             mapped_bytes_ += delta;
@@ -491,10 +508,7 @@ void Heap::attach_tail_chunks(std::vector<VmmChunk> chunks) {
 
     DeviceGuard guard(device_);
     const DriverApi& cu = driver();
-    const CUmemAllocationProp prop = make_prop(device_);
-    CUmemAccessDesc access{};
-    access.location = prop.location;
-    access.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
+    const std::vector<CUmemAccessDesc> access = access_descs(device_, peer_devices_);
 
     std::size_t mapped_count = 0;
     std::size_t cursor = mapped_bytes_;
@@ -504,7 +518,8 @@ void Heap::attach_tail_chunks(std::vector<VmmChunk> chunks) {
                                     static_cast<CUmemGenericAllocationHandle>(c.handle), 0),
                          "cuMemMap");
             ++mapped_count;
-            const CUresult r = cu.mem_set_access(CUdeviceptr(base_ + cursor), c.bytes, &access, 1);
+            const CUresult r = cu.mem_set_access(CUdeviceptr(base_ + cursor), c.bytes,
+                                                 access.data(), access.size());
             if (r != CUDA_SUCCESS) {
                 check_driver(r, "cuMemSetAccess");
             }
@@ -525,6 +540,27 @@ void Heap::attach_tail_chunks(std::vector<VmmChunk> chunks) {
         c.device = 0;
     }
     mapped_bytes_ = cursor;
+}
+
+void Heap::add_peer_access(int device) {
+    if (device < 0) throw std::invalid_argument("cuda::Heap::add_peer_access: invalid device");
+    if (std::find(peer_devices_.begin(), peer_devices_.end(), device) != peer_devices_.end()) {
+        return;
+    }
+    peer_devices_.push_back(device);
+    if (is_fallback_ || base_ == 0 || device == device_) return;
+    DeviceGuard guard(device_);
+    const DriverApi& cu = driver();
+    CUmemAccessDesc access{};
+    access.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+    access.location.id = device;
+    access.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
+    std::size_t off = 0;
+    for (const std::size_t cb : chunk_bytes_) {
+        check_driver(cu.mem_set_access(CUdeviceptr(base_ + off), cb, &access, 1),
+                     "cuMemSetAccess");
+        off += cb;
+    }
 }
 
 void Heap::trim() { shrink(used_bytes_); }
@@ -720,7 +756,8 @@ bool Heap::restore_from_host(Stream stream) {
 
     try {
         for (const std::size_t delta : parked_chunk_bytes_) {
-            const CUmemGenericAllocationHandle h = map_chunk(base_ + cursor, delta, device_);
+            const CUmemGenericAllocationHandle h =
+                map_chunk(base_ + cursor, delta, device_, peer_devices_);
             new_handles.push_back(static_cast<unsigned long long>(h));
             cursor += delta;
         }

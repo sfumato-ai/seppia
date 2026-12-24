@@ -2720,7 +2720,7 @@ uint64_t hash_extra_files(uint64_t h, std::span<const std::filesystem::path> ext
 }
 
 CheckpointLoad load_checkpoint_weights(const RuntimeConfig& cfg, const ModelConfig& model,
-                                       Stream stream) {
+                                       Stream stream, const TpSplit* tp) {
     std::vector<std::filesystem::path> extra = cfg.extra_weights;
     const bool has_ple_override = cfg.ple_path.has_value() && !cfg.ple_path->empty();
     if (has_ple_override) {
@@ -2730,6 +2730,11 @@ CheckpointLoad load_checkpoint_weights(const RuntimeConfig& cfg, const ModelConf
                               checkpoint::BundleOptions{.allow_override = has_ple_override});
     if (cfg.verify_pack && !bundle.verify_all_packs()) {
         throw std::runtime_error("qwen4 load: Pack v3 SHA-256 verification failed");
+    }
+    if (tp != nullptr && tp->shard.ranks > 1) {
+        SEPPIA_CHECK(bundle.container() == weights::Container::gguf && cfg.loras.empty(),
+                     "qwen4 load: tensor parallel needs a GGUF checkpoint without LoRA");
+        apply_tp_shard(bundle, tp->geometry, tp->shard, model.num_layers);
     }
     std::vector<std::array<uint8_t, 32>> pack_ids = bundle.pack_ids();
     cuda::Uploader uploader;
@@ -2764,6 +2769,11 @@ CheckpointLoad load_checkpoint_weights(const RuntimeConfig& cfg, const ModelConf
     const int gdn_key_dim = gdn_k_heads * gdn_hd;
     const int gdn_val_dim = gdn_v_heads * gdn_hd;
     const int gdn_qkv_dim = 2 * gdn_key_dim + gdn_val_dim;
+    const bool tp_split = tp != nullptr && tp->shard.ranks > 1;
+    const int attn_o_cols = tp_split ? tp->geometry.q_heads * tp->geometry.head_dim
+                                     : q_heads * head_dim;
+    const int gdn_out_cols = tp_split ? tp->geometry.gdn_v_heads * tp->geometry.gdn_head_dim
+                                      : gdn_val_dim;
     const int idx_q_heads = model.indexer_q_heads > 0 ? model.indexer_q_heads : k_idx_q_heads;
     const int idx_kv_heads = model.indexer_kv_heads > 0 ? model.indexer_kv_heads : k_idx_kv_heads;
     const int idx_hd = model.indexer_head_dim > 0 ? model.indexer_head_dim : k_idx_head_dim;
@@ -3005,7 +3015,7 @@ CheckpointLoad load_checkpoint_weights(const RuntimeConfig& cfg, const ModelConf
                         lw.qsa.v = ld.dense(gp + "attn_v.weight", kv_heads * head_dim, hidden);
                     }
                 }
-                lw.qsa.o = ld.dense(gp + "attn_output.weight", hidden, q_heads * head_dim);
+                lw.qsa.o = ld.dense(gp + "attn_output.weight", hidden, attn_o_cols);
                 lw.qsa.q_norm = ld.norm_f32(gp + "attn_q_norm.weight", head_dim, false);
                 lw.qsa.k_norm = ld.norm_f32(gp + "attn_k_norm.weight", head_dim, false);
                 lw.qsa.idx_q = ld.dense(gp + "indexer.q_proj.weight", idx_q_heads * idx_hd, hidden,
@@ -3097,7 +3107,7 @@ CheckpointLoad load_checkpoint_weights(const RuntimeConfig& cfg, const ModelConf
                 lw.gdn.a_log = ld.norm_f32(gp + "ssm_a", gdn_v_heads, false);
                 lw.gdn.dt_bias = ld.norm_f32(gp + "ssm_dt.bias", gdn_v_heads, false);
                 lw.gdn.norm_w = ld.norm_f32(gp + "ssm_norm.weight", gdn_hd, false);
-                lw.gdn.out = ld.dense(gp + "ssm_out.weight", hidden, gdn_val_dim);
+                lw.gdn.out = ld.dense(gp + "ssm_out.weight", hidden, gdn_out_cols);
                 lw.gdn.a_is_neg_exp = true;
                 lw.gdn.head_map = kernels::gdn::HeadMap::tiled;
             } else {
@@ -3323,8 +3333,8 @@ CheckpointLoad load_checkpoint_weights(const RuntimeConfig& cfg, const ModelConf
 }  // namespace
 
 std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfig& model,
-                                      Stream stream) {
-    CheckpointLoad loaded = load_checkpoint_weights(cfg, model, stream);
+                                      Stream stream, const TpSplit* tp) {
+    CheckpointLoad loaded = load_checkpoint_weights(cfg, model, stream, tp);
     std::unique_ptr<Weights> w = std::move(loaded.weights);
 
     if (model.ple_layer_idx >= 0) {

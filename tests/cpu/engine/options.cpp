@@ -628,6 +628,22 @@ void test_vram_budget_and_moe_host() {
     }
 
     {
+        Options tp;
+        tp.device_index = 2;
+        tp.tp_peer_ids = {3};
+        validate_options(tp);
+        tp.tp_peer_ids = {2};
+        SEPPIA_TEST_THROWS(validate_options(tp), std::invalid_argument);
+        tp.tp_peer_ids = {3, 3};
+        SEPPIA_TEST_THROWS(validate_options(tp), std::invalid_argument);
+        tp.tp_peer_ids = {-1};
+        SEPPIA_TEST_THROWS(validate_options(tp), std::invalid_argument);
+        tp.tp_peer_ids = {3};
+        tp.peer_gpu_ids = {1};
+        SEPPIA_TEST_THROWS(validate_options(tp), std::invalid_argument);
+    }
+
+    {
         cli::EngineFlags flags;
         cli::ArgParser ap("seppia test", "test");
         cli::add_engine_flags(ap, flags);

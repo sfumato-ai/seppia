@@ -108,6 +108,11 @@ models::RuntimeConfig make_runtime_config(const ResolvedOptions& resolved, const
     cfg.enable_spec = enable_spec;
     cfg.extra_weights = resolved.options.extra_weights;
     cfg.verify_pack = resolved.options.verify_pack;
+    if (!resolved.options.tp_peer_ids.empty()) {
+        cfg.tp_devices.push_back(resolved.options.device_index);
+        cfg.tp_devices.insert(cfg.tp_devices.end(), resolved.options.tp_peer_ids.begin(),
+                              resolved.options.tp_peer_ids.end());
+    }
     return cfg;
 }
 
@@ -316,6 +321,17 @@ class LiveEngine final : public Engine {
                                    &shared_weights, draft_ctx, runtime_->stream());
         }
         runtime_->bind_drafter(drafter_.get());
+        if (drafter_ != nullptr && runtime_->peer_count() > 0) {
+            for (int p = 0; p < runtime_->peer_count(); ++p) {
+                const draft::SharedWeights peer_weights = runtime_->peer_shared_drafter_weights(p);
+                cuda::DeviceGuard peer_guard(runtime_->peer_device(p));
+                peer_drafters_.push_back(draft::make(
+                    drafter_kind, draft_settings, facts, resolved.options.use_cuda_graphs,
+                    resolved.options.model_path, &peer_weights, draft_ctx, runtime_->peer_stream(p)));
+                runtime_->bind_peer_drafter(p, peer_drafters_.back().get());
+            }
+            drafter_ = runtime_->wrap_peer_drafters(std::move(drafter_));
+        }
 
         log::progress("load", "done=0 total=0 label=warmup");
 
@@ -774,9 +790,13 @@ class LiveEngine final : public Engine {
             cuda::drain_teardown(runtime_->stream());
             try {
                 runtime_->bind_drafter(nullptr);
+                for (int p = 0; p < runtime_->peer_count(); ++p) {
+                    runtime_->bind_peer_drafter(p, nullptr);
+                }
             } catch (...) {
             }
         }
+        peer_drafters_.clear();
         drafter_.reset();
     }
 
@@ -1091,6 +1111,7 @@ class LiveEngine final : public Engine {
     std::unique_ptr<perf::RequestScope> worker_perf_scope_;
     std::unique_ptr<models::ModelRuntime> runtime_;
     std::unique_ptr<draft::Drafter> drafter_;
+    std::vector<std::unique_ptr<draft::Drafter>> peer_drafters_;
     std::unique_ptr<tier::Store> store_;
     cuda::OwnedStream aux_park_stream_;
     cuda::Event park_src_ready_ev_;

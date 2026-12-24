@@ -1,6 +1,7 @@
 #include "models/qwen4/qwen4.h"
 #include "models/qwen4/internal.h"
 #include "models/qwen4/mtp.h"
+#include "models/qwen4/tp_runtime.h"
 
 #include "core/bump.h"
 #include "core/check.h"
@@ -34,6 +35,7 @@ constexpr std::size_t k_prefill_vram_headroom_bytes = std::size_t{512} << 20;
 constexpr double k_mib_bytes = 1048576.0;
 
 std::unique_ptr<ModelRuntime> make_runtime(const RuntimeConfig& cfg, edit::Plan edit_plan) {
+    if (cfg.tp_devices.size() > 1) return std::make_unique<TpRuntime>(cfg, std::move(edit_plan));
     return std::make_unique<Qwen4Runtime>(cfg, std::move(edit_plan));
 }
 
@@ -78,6 +80,10 @@ Qwen4Runtime::Qwen4Runtime(const RuntimeConfig& cfg, edit::Plan edit_plan)
       stream_(cuda::OwnedStream::create(true)),
       state_(std::make_unique<State>()),
       graphs_enabled_(cfg.use_cuda_graphs) {
+    if (cfg_.tp_ranks > 1) {
+        tp_split_ = make_tp_split(model_, cfg_.tp_ranks, cfg_.tp_rank);
+        model_ = tp_local_config(model_, tp_split_->shard);
+    }
     if (edit_plan_.is_active()) {
         if (edit_plan_.kind != edit::Kind::steer) {
             throw std::invalid_argument("qwen4: --ablate is not supported on Qwen4 models");
@@ -137,7 +143,7 @@ Qwen4Runtime::Qwen4Runtime(const RuntimeConfig& cfg, edit::Plan edit_plan)
     verify_widths_ = {1, 2, 3, 4, 5, 6, 7, 8};
     tap_slot_.assign(static_cast<std::size_t>(model_.num_layers), -1);
 
-    weights_ = load_weights(cfg_, model_, stream_.get());
+    weights_ = load_weights(cfg_, model_, stream_.get(), tp_split_ ? &*tp_split_ : nullptr);
     if (weights_->spill_moe != nullptr) {
         weights_->spill_moe->set_reservoir(&state_->kv_reservoir);
     }
@@ -234,7 +240,7 @@ draft::SharedWeights Qwen4Runtime::shared_drafter_weights() const noexcept {
 }
 
 bool Qwen4Runtime::has_native_mtp() const noexcept {
-    return weights_ != nullptr && weights_->has_mtp_tensors;
+    return weights_ != nullptr && weights_->has_mtp_tensors && !tp_split_.has_value();
 }
 
 SpillStats Qwen4Runtime::spill_stats() const noexcept {

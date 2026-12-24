@@ -14,6 +14,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
@@ -247,6 +248,59 @@ void verify_3tier_gpu_l1_l2_l3_flush_and_reopen(const GpuContext& ctx) {
 
 }  // namespace
 
+void verify_heap_peer_access() {
+    int count = 0;
+    if (cudaGetDeviceCount(&count) != cudaSuccess) {
+        (void)cudaGetLastError();
+        return;
+    }
+    int lead = -1;
+    int peer = -1;
+    for (int a = 0; a < count && lead < 0; ++a) {
+        for (int b = 0; b < count; ++b) {
+            int ok = 0;
+            if (a != b && cudaDeviceCanAccessPeer(&ok, a, b) == cudaSuccess && ok != 0) {
+                lead = a;
+                peer = b;
+                break;
+            }
+        }
+    }
+    if (lead < 0 || !cuda::vmm_supported(peer)) return;
+    // compute-sanitizer returns partial data for cudaMemcpyDefault reads of a peer VMM range from
+    // another device (no error reported); the copy is exact without it.
+    if (std::getenv("NV_SANITIZER_INJECTION_PORT_BASE") != nullptr) {
+        std::printf("SKIP heap_peer_access under compute-sanitizer\n");
+        return;
+    }
+    constexpr std::size_t k_bytes = std::size_t{4} << 20;
+    const std::vector<std::byte> want = make_pattern(k_bytes, 91);
+    for (const bool grant_before_map : {true, false}) {
+        cuda::Heap heap;
+        {
+            cuda::DeviceGuard guard(peer);
+            if (grant_before_map) heap.add_peer_access(lead);
+            heap.reserve(k_bytes * 2);
+            heap.grow(k_bytes);
+            if (!grant_before_map) heap.add_peer_access(lead);
+            CUDA_CHECK(cudaMemcpy(heap.base(), want.data(), k_bytes, cudaMemcpyHostToDevice));
+        }
+        cuda::DeviceGuard guard(lead);
+        void* dst = nullptr;
+        CUDA_CHECK(cudaMalloc(&dst, k_bytes));
+        cuda::OwnedStream stream = cuda::OwnedStream::create();
+        cuda::DmaBatch dma;
+        const std::array<cuda::DmaCopy, 1> ops{cuda::DmaCopy{dst, heap.base(), k_bytes}};
+        dma.copy_async(ops, stream.get());
+        cuda::sync_download(stream.get());
+        std::vector<std::byte> got(k_bytes);
+        CUDA_CHECK(cudaMemcpy(got.data(), dst, k_bytes, cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaFree(dst));
+        SEPPIA_TEST_CHECK(got == want);
+    }
+    std::printf("PASS heap_peer_access lead=%d peer=%d\n", lead, peer);
+}
+
 int main() {
     if (skip_without_gpu()) return seppia::test::k_skip_code;
     return seppia::test::run("vmm_elastic_kv", [] {
@@ -260,6 +314,7 @@ int main() {
         verify_3tier_gpu_l1_l2_l3_flush_and_reopen(ctx);
         ctx.sync();
         vram.check_clean("vmm_elastic_kv");
+        verify_heap_peer_access();
 
         std::printf("PASS vmm_elastic_kv: VmmReservoir LIFO reuse, dual-heap elasticity, "
                     "64-bit VA + DmaBatch chunked pack/unpack, 3-tier L1->L2->L3 reopen parity\n");

@@ -670,6 +670,9 @@ void add_engine_flags(ArgParser& ap, EngineFlags& f) {
     ap.advanced_option("--peer-gpus", "LIST",
                        "comma-separated peer GPU indices for Tier-1 expert offload (e.g. 1,2)",
                        &f.peer_gpus);
+    ap.advanced_option("--tp-peers", "LIST",
+                       "tensor-parallel peer GPU indices; --device is rank 0 (Qwen4 GGUF, e.g. 3)",
+                       &f.tp_peers);
     ap.advanced_option("--plan-reclaim", "CARD:SIZE",
                        "expected reclaimable VRAM per GPU for dry-run planning (unit required, repeatable)",
                        &f.plan_reclaim);
@@ -935,6 +938,7 @@ Options build_engine_options(const ArgParser& ap, const EngineFlags& f, bool def
         opt.lm_head_q6 = parse_toggle_bool("--lm-head-q6", f.lm_head_q6);
     }
     if (ap.given("--peer-gpus")) opt.peer_gpu_ids = parse_peer_gpus("--peer-gpus", f.peer_gpus);
+    if (ap.given("--tp-peers")) opt.tp_peer_ids = parse_peer_gpus("--tp-peers", f.tp_peers);
     if (ap.given("--plan-reclaim")) {
         opt.plan_reclaim_bytes.clear();
         for (const std::string& raw : f.plan_reclaim) {

@@ -95,6 +95,9 @@ class Bundle {
     void read_bytes(std::string_view name, void* dst, std::size_t dst_bytes) const;
     std::vector<std::byte> read_bytes(std::string_view name) const;
     std::vector<float> read_f32(std::string_view name) const;
+    // Swaps a tensor for host-owned bytes in the same storage layout (tensor-parallel shards).
+    void replace_tensor(std::string_view name, std::vector<int64_t> shape,
+                        std::vector<std::byte> bytes);
 
     const gguf::File* gguf() const noexcept {
         return container_ == weights::Container::gguf && !gguf_files_.empty()
@@ -130,6 +133,7 @@ class Bundle {
     std::vector<TensorInfo> tensors_;
     std::vector<const gguf::File*> tensor_gguf_owner_;
     safetensors::StringMap<std::size_t> index_;
+    std::vector<std::unique_ptr<std::vector<std::byte>>> replaced_;
 };
 
 }  // namespace seppia::checkpoint

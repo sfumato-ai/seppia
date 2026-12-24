@@ -716,5 +716,9 @@ std::size_t s8tc_q6k_topk_scratch_bytes(int m, int cols, int valid_vocab, int to
 void s8tc_q6k_topk(const void* x_bf16, int m, const weights::Dense& w, int valid_vocab, int top_k,
                    int32_t* ids_out, float* vals_out, void* scratch, std::size_t scratch_bytes,
                    const gpu::Facts& facts, const gpu::Paths& paths, Stream stream);
+// Exact top_k of m rows, each the concatenation of num_lists candidate lists of top_k (value, id)
+// pairs; an empty entry is (-inf, 0x7FFFFFFF). Same order and ties as s8tc_q6k_topk.
+void topk_merge_lists(const float* vals, const int32_t* ids, int m, int num_lists, int top_k,
+                      int32_t* ids_out, float* vals_out, Stream stream);
 
 }  // namespace seppia::kernels::dense

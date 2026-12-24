@@ -888,6 +888,32 @@ std::vector<std::byte> Bundle::read_bytes(std::string_view name) const {
     return out;
 }
 
+void Bundle::replace_tensor(std::string_view name, std::vector<int64_t> shape,
+                            std::vector<std::byte> bytes) {
+    const auto it = index_.find(name);
+    if (it == index_.end()) {
+        throw std::runtime_error("checkpoint " + os::path_utf8(path_) +
+                                 ": cannot replace missing tensor " + std::string(name));
+    }
+    TensorInfo& t = tensors_[it->second];
+    const std::size_t numel = checked_numel(shape, t.name);
+    const bool inner_first = t.source_container == weights::Container::gguf;
+    const std::size_t inner =
+        shape.empty() ? 1 : static_cast<std::size_t>(inner_first ? shape.front() : shape.back());
+    const auto row_bytes = weights::storage_bytes(t.storage, inner);
+    if (!row_bytes.has_value() || inner == 0 || *row_bytes * (numel / inner) != bytes.size()) {
+        throw std::runtime_error("checkpoint " + os::path_utf8(path_) + ": tensor " + t.name +
+                                 " replacement size mismatch");
+    }
+    replaced_.push_back(std::make_unique<std::vector<std::byte>>(std::move(bytes)));
+    t.shape = std::move(shape);
+    t.data = replaced_.back()->data();
+    t.bytes = replaced_.back()->size();
+    t.mapped = nullptr;
+    t.file_offset = 0;
+    t.file_path.clear();
+}
+
 std::vector<float> Bundle::read_f32(std::string_view name) const {
     const TensorInfo& t = require(name);
     const std::size_t numel = checked_numel(t.shape, t.name);

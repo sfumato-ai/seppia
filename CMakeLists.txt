@@ -308,6 +308,9 @@ seppia_static_library(seppia_model_qwen4_host
   src/models/qwen4/ple.cpp
   src/models/qwen4/probe.cpp
   src/models/qwen4/prompt.cpp
+  src/models/qwen4/tp_agree.cpp
+  src/models/qwen4/tp_plan.cpp
+  src/models/qwen4/tp_shard.cpp
 )
 target_link_libraries(seppia_model_qwen4_host PUBLIC seppia_core_host seppia_gpu_host seppia_weights seppia_text)
 target_link_libraries(seppia_model_qwen4_host PRIVATE seppia_models_common_host nlohmann_json::nlohmann_json)
@@ -628,6 +631,11 @@ if(SEPPIA_ENABLE_CUDA)
   )
   target_link_libraries(seppia_kernels_gdn PUBLIC seppia_kernels_common seppia_core_cuda)
 
+  seppia_static_library(seppia_kernels_comm
+    src/kernels/comm/all_reduce.cu
+  )
+  target_link_libraries(seppia_kernels_comm PUBLIC seppia_core_cuda)
+
   seppia_static_library(seppia_lora
     src/lora/fold.cu
   )
@@ -667,9 +675,10 @@ if(SEPPIA_ENABLE_CUDA)
   seppia_static_library(seppia_gpu_cuda
     src/gpu/cluster_probe.cu
     src/gpu/device.cpp
+    src/gpu/peer_group.cpp
     src/gpu/vram.cpp
   )
-  seppia_link(seppia_gpu_cuda PUBLIC seppia_gpu_host seppia_core_cuda)
+  seppia_link(seppia_gpu_cuda PUBLIC seppia_gpu_host seppia_core_cuda seppia_kernels_comm)
   seppia_link(seppia_gpu_cuda PRIVATE seppia_kernels_common)
 
   seppia_static_library(seppia_models_common
@@ -777,12 +786,15 @@ if(SEPPIA_ENABLE_CUDA)
     src/models/qwen4/kernels/hc_cluster.cu
     src/models/qwen4/kernels/ops.cu
     src/models/qwen4/kernels/slots.cu
+    src/models/qwen4/kernels/tp.cu
     src/models/qwen4/load.cpp
     src/models/qwen4/mtp/forward.cpp
     src/models/qwen4/mtp/load.cpp
     src/models/qwen4/mtp/slots.cpp
     src/models/qwen4/qwen4.cpp
     src/models/qwen4/spec.cpp
+    src/models/qwen4/tp.cpp
+    src/models/qwen4/tp_runtime.cpp
   )
   target_link_libraries(seppia_model_qwen4 PUBLIC
     seppia_model_qwen4_host
@@ -791,6 +803,8 @@ if(SEPPIA_ENABLE_CUDA)
     seppia_lora
     seppia_kernels_gdn
     seppia_kernels_control
+    seppia_kernels_comm
+    seppia_gpu_cuda
   )
 
   seppia_static_library(seppia_model_deepseek
@@ -1014,6 +1028,9 @@ if(SEPPIA_BUILD_TESTS)
   seppia_add_test(cpu models_qwen35 tests/cpu/models/qwen35.cpp seppia_model_qwen35_host seppia_models_registry_host seppia_models_common_host seppia_gpu_host)
   seppia_add_test(cpu models_qwen4 tests/cpu/models/qwen4.cpp seppia_model_qwen4_host seppia_models_registry_host seppia_models_common_host seppia_gpu_host)
   seppia_add_test(cpu models_qwen4_ple tests/cpu/models/qwen4_ple.cpp seppia_model_qwen4_host seppia_models_common_host)
+  seppia_add_test(cpu models_qwen4_tp_plan tests/cpu/models/qwen4_tp_plan.cpp seppia_model_qwen4_host)
+  seppia_add_test(cpu models_qwen4_tp_agree tests/cpu/models/qwen4_tp_agree.cpp seppia_model_qwen4_host)
+  set_tests_properties(models_qwen4_tp_agree PROPERTIES LABELS "cpu;mt")
   seppia_add_test(cpu models_nemochonk tests/cpu/models/nemochonk.cpp seppia_model_nemochonk_host seppia_models_registry_host seppia_models_common_host seppia_gpu_host seppia_text seppia_image nlohmann_json::nlohmann_json)
   seppia_add_test(cpu models_muse_glimmer tests/cpu/models/muse_glimmer.cpp seppia_model_muse_glimmer_host seppia_models_registry_host seppia_models_common_host seppia_gpu_host seppia_text nlohmann_json::nlohmann_json)
   seppia_add_test(cpu models_deepseek_probe tests/cpu/models/deepseek_probe.cpp seppia_model_deepseek_host seppia_models_registry_host seppia_models_common_host seppia_gpu_host seppia_text seppia_image nlohmann_json::nlohmann_json)
@@ -1258,6 +1275,7 @@ if(SEPPIA_BUILD_TESTS)
     endif()
     seppia_add_test(l0 kernels_moe_lora tests/l0/kernels_moe_lora.cpp seppia_nn seppia_kernels_moe seppia_gpu_cuda)
     seppia_add_test(l0 kernels_moe_cache tests/l0/kernels_moe_cache.cpp seppia_kernels_moe seppia_gpu_cuda)
+    seppia_add_test(l0 kernels_comm_all_reduce tests/l0/kernels_comm_all_reduce.cpp seppia_kernels_comm seppia_gpu_cuda)
     seppia_add_test(l0 kernels_attn_decode tests/l0/kernels_attn_decode.cpp seppia_kernels_attn seppia_gpu_cuda)
     seppia_add_test(l0 kernels_attn_lb tests/l0/kernels_attn_lb.cpp seppia_kernels_attn seppia_gpu_cuda)
     seppia_add_test(l0 kernels_attn_seal tests/l0/kernels_attn_seal.cpp seppia_kernels_attn seppia_gpu_cuda)

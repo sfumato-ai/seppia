@@ -10,9 +10,11 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 using namespace seppia;
@@ -1597,6 +1599,80 @@ void test_pruned_argmax_max_prob_matrix(const GpuContext& ctx, bool fast) {
     std::printf("PASS pruned_argmax max_prob matrix (rows=4093/32773, m=1/2/4/8, mu=-15/0/+15, softcap=0/30, zero/NaN, graph)\n");
 }
 
+// CPU oracle of common::topk_better: larger value first, then smaller id; NaN and the empty id
+// never rank; -0 and +0 compare equal.
+void verify_topk_merge_lists(const GpuContext& ctx, Rng& rng, bool fast) {
+    constexpr int32_t k_empty = 0x7FFFFFFF;
+    const float pool[] = {3.0f, 3.0f, 0.0f, -0.0f, -INFINITY, INFINITY, 1.5f, -2.25f, NAN};
+    const std::vector<int> ks = fast ? std::vector<int>{1, 64} : std::vector<int>{1, 20, 64};
+    const std::vector<int> ls = fast ? std::vector<int>{2, 168} : std::vector<int>{1, 2, 3, 168};
+    const std::vector<int> vs = fast ? std::vector<int>{100, 1} : std::vector<int>{100, 30, 1};
+    for (const int top_k : ks) {
+        for (const int lists : ls) {
+            for (const int valid_pct : vs) {
+                constexpr int k_m = 5;
+                const std::size_t per_row = sz(lists, top_k);
+                std::vector<float> vals(sz(k_m) * per_row);
+                std::vector<int32_t> ids(vals.size());
+                for (int r = 0; r < k_m; ++r) {
+                    std::vector<int32_t> perm(per_row);
+                    for (std::size_t i = 0; i < per_row; ++i) perm[i] = static_cast<int32_t>(i * 7 + 3);
+                    for (std::size_t i = per_row; i > 1; --i) std::swap(perm[i - 1], perm[static_cast<uint32_t>(rng.next()) % i]);
+                    for (std::size_t i = 0; i < per_row; ++i) {
+                        const std::size_t o = sz(r) * per_row + i;
+                        const bool empty = static_cast<int>(static_cast<uint32_t>(rng.next()) % 100) >= valid_pct;
+                        const uint32_t pick = static_cast<uint32_t>(rng.next());
+                        ids[o] = empty ? k_empty : perm[i];
+                        if (empty) {
+                            vals[o] = -INFINITY;
+                        } else if (pick % 4 == 0) {
+                            vals[o] = pool[(pick >> 2) % (sizeof(pool) / sizeof(pool[0]))];
+                        } else {
+                            vals[o] = static_cast<float>(static_cast<int>((pick >> 2) % 64) - 32) * 0.25f;
+                        }
+                    }
+                }
+                DeviceArray<float> d_vals(vals);
+                DeviceArray<int32_t> d_ids(ids);
+                DeviceArray<int32_t> out_ids(sz(k_m, top_k));
+                DeviceArray<float> out_vals(sz(k_m, top_k));
+                dense::topk_merge_lists(d_vals.get(), d_ids.get(), k_m, lists, top_k, out_ids.get(),
+                                        out_vals.get(), ctx.stream.get());
+                ctx.sync();
+                const auto got_ids = out_ids.download();
+                const auto got_vals = out_vals.download();
+                for (int r = 0; r < k_m; ++r) {
+                    std::vector<std::pair<float, int32_t>> cand;
+                    for (std::size_t i = 0; i < per_row; ++i) {
+                        const std::size_t o = sz(r) * per_row + i;
+                        if (ids[o] != k_empty && !std::isnan(vals[o])) cand.emplace_back(vals[o], ids[o]);
+                    }
+                    std::sort(cand.begin(), cand.end(), [](const auto& a, const auto& b) {
+                        if (a.first != b.first) return a.first > b.first;
+                        return a.second < b.second;
+                    });
+                    for (int k = 0; k < top_k; ++k) {
+                        const std::size_t o = sz(r, top_k) + sz(k);
+                        const bool have = static_cast<std::size_t>(k) < cand.size();
+                        const int32_t want_id = have ? cand[sz(k)].second : -1;
+                        if (got_ids[o] != want_id) {
+                            std::printf("FAIL topk_merge_lists k=%d lists=%d valid=%d row=%d pos=%d got=%d want=%d\n",
+                                        top_k, lists, valid_pct, r, k, got_ids[o], want_id);
+                        }
+                        SEPPIA_TEST_EQ(got_ids[o], want_id);
+                        if (top_k > 1) {
+                            const float want_v = have ? cand[sz(k)].first : -INFINITY;
+                            SEPPIA_TEST_CHECK(std::memcmp(&got_vals[o], &want_v, sizeof(float)) == 0 ||
+                                              (want_v == 0.0f && got_vals[o] == 0.0f));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    std::printf("PASS topk_merge_lists exact vs topk_better oracle (k=1,20,64; lists=1..168; ties, +-0, NaN, +-Inf, empty)\n");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1613,6 +1689,10 @@ int main(int argc, char** argv) {
         if (bench_only) {
             run_all_formats_bench(ctx);
             return;
+        }
+        {
+            Rng rng(4242);
+            verify_topk_merge_lists(ctx, rng, fast);
         }
         run_synthetic_suite(ctx, fast);
         run_synthetic_q6k_2048_suite(ctx, fast);

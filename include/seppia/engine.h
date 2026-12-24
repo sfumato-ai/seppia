@@ -458,6 +458,7 @@ struct Options {
     SpillMode spill_mode = SpillMode::auto_pick;
     bool lm_head_q6 = false;
     std::vector<int> peer_gpu_ids;
+    std::vector<int> tp_peer_ids;
     std::vector<std::pair<int, std::size_t>> plan_reclaim_bytes;
     std::optional<int> kv_pool_tokens;
     int kv_pool_floor_tokens = 0;

@@ -296,16 +296,56 @@ s8tc_q6k_topk_b8_8w_kernel(const uint8_t* __restrict__ w_tiles, int cols, int va
                 if (active) sm_red[st][0][mi][ri] = sum;
                 __syncwarp();
                 const uint32_t m_bits = (hit >> (half_w * 16)) & 0xFFFFu;
-                if (ri == 0 && m_bits != 0u) {
+                if (m_bits != 0u) {
+                    // The row's 16-lane half-warp inserts cooperatively: lane ri owns list slots
+                    // [ri * k_slots, ri * k_slots + k_slots). Same result as insert_topk_smem.
+                    constexpr int k_slots = MaxK / 16;
+                    const unsigned hmask = 0xFFFFu << (half_w * 16);
                     uint32_t bits = m_bits;
                     while (bits != 0u) {
                         const int k = __ffs(static_cast<int>(bits)) - 1;
                         bits &= (bits - 1u);
-                        common::insert_topk_smem(sm_vals[mi], sm_ids[mi], top_k,
-                                                 sm_red[st][0][mi][k], r0 + k);
+                        const float cv = sm_red[st][0][mi][k];
+                        const int32_t ci = r0 + k;
+                        if (!common::topk_better(cv, ci, sm_vals[mi][top_k - 1],
+                                                 sm_ids[mi][top_k - 1])) {
+                            continue;
+                        }
+                        float lv[k_slots];
+                        int32_t li[k_slots];
+                        int ahead = 0;
+#pragma unroll
+                        for (int s = 0; s < k_slots; ++s) {
+                            const int j = ri * k_slots + s;
+                            lv[s] = (j < top_k) ? sm_vals[mi][j] : -INFINITY;
+                            li[s] = (j < top_k) ? sm_ids[mi][j] : 0x7FFFFFFF;
+                            ahead += (j < top_k && common::topk_better(lv[s], li[s], cv, ci)) ? 1 : 0;
+                        }
+#pragma unroll
+                        for (int off = 8; off > 0; off >>= 1) {
+                            ahead += __shfl_xor_sync(hmask, ahead, off);
+                        }
+                        const float pv = __shfl_up_sync(hmask, lv[k_slots - 1], 1, 16);
+                        const int32_t pi = __shfl_up_sync(hmask, li[k_slots - 1], 1, 16);
+                        __syncwarp(hmask);
+#pragma unroll
+                        for (int s = 0; s < k_slots; ++s) {
+                            const int j = ri * k_slots + s;
+                            if (j >= top_k || j < ahead) continue;
+                            if (j == ahead) {
+                                sm_vals[mi][j] = cv;
+                                sm_ids[mi][j] = ci;
+                            } else {
+                                sm_vals[mi][j] = (s > 0) ? lv[s - 1] : pv;
+                                sm_ids[mi][j] = (s > 0) ? li[s - 1] : pi;
+                            }
+                        }
+                        __syncwarp(hmask);
                     }
-                    sm_kth_v[mi] = sm_vals[mi][top_k - 1];
-                    sm_kth_i[mi] = sm_ids[mi][top_k - 1];
+                    if (ri == 0) {
+                        sm_kth_v[mi] = sm_vals[mi][top_k - 1];
+                        sm_kth_i[mi] = sm_ids[mi][top_k - 1];
+                    }
                 }
             }
         }

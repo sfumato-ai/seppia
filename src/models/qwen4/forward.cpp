@@ -22,6 +22,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <cstdlib>
 #include <cmath>
 #include <cstring>
 #include <string>
@@ -1263,7 +1264,21 @@ void Qwen4Runtime::emit_attn_out(nn::Ctx& c, const weights::Dense& w,
                                  nn::Tensor<const __nv_bfloat16> in,
                                  nn::Tensor<__nv_bfloat16> out, bool in_q8_ready,
                                  const kernels_q4::HcWriteSpec* hc_write,
-                                 const nn::QuantAct* prefill_act) const {
+                                 const nn::QuantAct* prefill_act,
+                                 const kernels_q4::TpColSpans* tp_cols) const {
+    if (tp_cols != nullptr) {
+        SEPPIA_CHECK(hc_write == nullptr, "qwen4 tp: hc write needs the full projection input");
+        auto full = c.alloc<__nv_bfloat16>(in.rows, w.cols);
+        if (!c.is_measuring()) {
+            kernels_q4::tp_scatter_cols(in.data, in.rows, in.cols, *tp_cols, full.data, w.cols,
+                                        c.stream);
+        }
+        tp_all_reduce(c, {.in_bf16 = full.data,
+                          .out_bf16 = full.data,
+                          .elems = static_cast<std::int64_t>(full.numel())});
+        run_linear_bf16_prepared(c, w, full, out, false, nullptr);
+        return;
+    }
     if (hc_write != nullptr) {
         auto ws_sc = c.scope();
         const kernels::dense::Fp8A16Workspace fws =
@@ -1944,7 +1959,8 @@ nn::Tensor<__nv_bfloat16> Qwen4Runtime::run_gdn_layer(
                           core_out.data, q8.qs, q8.ds, state_->gdn_norm_counters, tokens,
                           deferred->tree_spec, banks, c.stream, ba_stride);
         }
-        emit_attn_out(c, lw.gdn.out, core_out, out, out_q8, hc_write);
+        emit_attn_out(c, lw.gdn.out, core_out, out, out_q8, hc_write, nullptr,
+                      tp_.active() ? &tp_.gdn_cols : nullptr);
         return out;
     }
 
@@ -2071,7 +2087,7 @@ nn::Tensor<__nv_bfloat16> Qwen4Runtime::run_gdn_layer(
     nn::QuantAct qx_out{};
     const bool use_strided_z = merged_qkvz && tokens > 1;
     const bool can_fused_out_quant =
-        is_prefill && hc_write == nullptr && !norm_done && shape.head_dim == 128 &&
+        is_prefill && hc_write == nullptr && !tp_.active() && !norm_done && shape.head_dim == 128 &&
         (shape.v_heads == 8 || shape.v_heads == 16 || shape.v_heads == 32 || shape.v_heads == 64) &&
         tokens > kernels::dense::k_max_decode_m &&
         !uses_direct_dense_path(lw.gdn.out, tokens, cfg_.facts, cfg_.profile.precision.paths);
@@ -2126,7 +2142,8 @@ nn::Tensor<__nv_bfloat16> Qwen4Runtime::run_gdn_layer(
                                                  shape.rms_eps, core_out.data, c.stream);
         }
     }
-    emit_attn_out(c, lw.gdn.out, core_out, out, out_q8, hc_write, qx_out.valid() ? &qx_out : nullptr);
+    emit_attn_out(c, lw.gdn.out, core_out, out, out_q8, hc_write, qx_out.valid() ? &qx_out : nullptr,
+                  tp_.active() ? &tp_.gdn_cols : nullptr);
     return out;
 }
 
@@ -2401,7 +2418,8 @@ nn::Tensor<__nv_bfloat16> Qwen4Runtime::run_qsa_layer(
                                attn_out.data);
     }
 
-    emit_attn_out(c, lw.qsa.o, attn_out, out, attn_q8_ready, hc_write);
+    emit_attn_out(c, lw.qsa.o, attn_out, out, attn_q8_ready, hc_write, nullptr,
+                  tp_.active() ? &tp_.attn_cols : nullptr);
     return out;
 }
 
@@ -2448,8 +2466,11 @@ void Qwen4Runtime::run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw,
     auto shared_gate = c.alloc<__nv_bfloat16>(tokens, lw.moe.shared_gate_inp.rows);
     const kernels::moe::SharedExpert sh_spec{lw.moe.shared_gate, lw.moe.shared_up,
                                              lw.moe.shared_down, shared_out.data};
+    const bool tp_on = tp_.active();
+    SEPPIA_CHECK(!tp_on || (!use_spill_moe && !cache.active()),
+                 "qwen4 tp: routed experts must be fully GPU resident");
     const bool use_sh9 =
-        !use_prefill_moe && piggyback_gate && !cache.active() &&
+        !tp_on && !use_prefill_moe && piggyback_gate && !cache.active() &&
         kernels::moe::supports_fused_s8tc_shared_decode(lw.moe.experts, sh_spec, tokens, shape);
     const bool fused_s8tc = !use_prefill_moe && can_s8tc;
     const bool fused_nvfp4 = !use_prefill_moe && !fused_s8tc && can_nvfp4;
@@ -2475,6 +2496,41 @@ void Qwen4Runtime::run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw,
             moe_acc = c.alloc<float>(tokens, hidden);
         }
     }
+    const auto tp_partial = tp_on ? c.alloc<float>(tokens, hidden) : nn::Tensor<float>{};
+    const auto tp_block =
+        tp_on ? c.alloc<__nv_bfloat16>(tokens, hidden) : nn::Tensor<__nv_bfloat16>{};
+    auto tp_combine = [&](const kernels_q4::TpMoePartialArgs& routed,
+                          const __nv_bfloat16* routed_bf16, bool bf16_routed,
+                          const float* norm_w, nn::Tensor<__nv_bfloat16> norm_out, bool want_q8) {
+        const auto elems = static_cast<std::int64_t>(tp_block.numel());
+        bool round_routed = true;
+        if (bf16_routed) {
+            if (routed_bf16 == nullptr) {
+                CUDA_CHECK(cudaMemsetAsync(tp_block.data, 0,
+                                           tp_block.numel() * sizeof(__nv_bfloat16), c.stream));
+            }
+            tp_all_reduce(c, {.in_bf16 = routed_bf16 != nullptr ? routed_bf16 : tp_block.data,
+                              .out_bf16 = tp_block.data,
+                              .elems = elems});
+        } else {
+            kernels_q4::TpMoePartialArgs pa = routed;
+            pa.out = tp_partial.data;
+            pa.tokens = tokens;
+            pa.hidden = hidden;
+            kernels_q4::tp_moe_partial(pa, c.stream);
+            round_routed = routed.slots_f32 != nullptr;
+            tp_all_reduce(c, {.in_f32 = tp_partial.data,
+                              .out_bf16 = round_routed ? tp_block.data : nullptr,
+                              .out_f32 = round_routed ? nullptr : tp_partial.data,
+                              .elems = elems});
+        }
+        const auto q8 = q8_scratch_if(want_q8 && norm_w != nullptr && norm_out.data != nullptr);
+        return kernels_q4::hc_post_combine(
+            hc_state.data, round_routed ? nullptr : tp_partial.data,
+            round_routed ? tp_block.data : nullptr, shared_out.data, shared_gate.data, inject_w,
+            norm_w, norm_out.data, tokens, hidden, hc_count, model_.rms_norm_eps, c.stream, q8.qs,
+            q8.ds, cvec_dir);
+    };
     const bool shared_swiglu_q8 =
         kernels::dense::can_gemv_swiglu_q8(lw.moe.shared_gate, lw.moe.shared_up, tokens);
     const bool shared_down_q8 = kernels::dense::can_prepare_q8_1(lw.moe.shared_down, tokens);
@@ -2608,6 +2664,12 @@ void Qwen4Runtime::run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw,
         run_router_chunked(x.data, tokens, lw.moe.router_w, top_idx.data, top_wts.data, shape, rws,
                            piggyback_gate, lw.moe.shared_gate_inp.data, shared_gate.data,
                            cfg_.facts, cfg_.profile.precision.paths, c.stream);
+        if (tp_on) {
+            kernels_q4::tp_mask_experts(top_idx.data, top_wts.data, tokens * shape.top_k,
+                                        static_cast<int>(tp_.experts.begin),
+                                        static_cast<int>(tp_.experts.begin + tp_.experts.count),
+                                        c.stream);
+        }
         if (mask_inactive_rows && tokens > 1 && !cache.active() &&
             state_->step_in_dev != nullptr) {
             kernels_q4::mask_inactive_router_rows(top_idx.data, top_wts.data, tokens, shape.top_k,
@@ -2637,7 +2699,7 @@ void Qwen4Runtime::run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw,
         const auto* x_u16 = reinterpret_cast<const uint16_t*>(x.data);
         const float* moe_slots_f32 = nullptr;
         const bool fused_nvfp4_hc_write =
-            fused_nvfp4_combine && next_norm_w == nullptr && cvec_dir == nullptr &&
+            !tp_on && fused_nvfp4_combine && next_norm_w == nullptr && cvec_dir == nullptr &&
             hc_count == k_hc_count && shared_out.cols == hidden && shared_gate.cols == 1;
         if (use_exl3_v2) {
             moe_slots_f32 = kernels::moe::exl3_up_down_slots(
@@ -2692,6 +2754,17 @@ void Qwen4Runtime::run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw,
                 run_shared(c);
             }
         }
+        if (tp_on) {
+            next_hc_q8_ready = tp_combine(
+                {.slots_f32 = moe_slots_f32,
+                 .slot_idx = exec_idx,
+                 .top_k = shape.top_k,
+                 .experts = shape.experts,
+                 .acc_f32 = moe_slots_f32 != nullptr ? nullptr : moe_acc.data},
+                nullptr, false, next_norm_w, hc_norm_out, want_next_hc_q8);
+            if (hc_cache != nullptr) hc_cache->valid = false;
+            return;
+        }
         if (fused_nvfp4_hc_write) {
             kernels::moe::down_nvfp4_bf16tc_hc_write(
                 reinterpret_cast<const uint16_t*>(up_act.data), tokens, exec_idx, top_wts.data,
@@ -2735,6 +2808,19 @@ void Qwen4Runtime::run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw,
         }
         spill_stage_ptr = &spill_stage;
         spill_top_idx = c.alloc<int32_t>(tokens, shape.top_k);
+    }
+    if (tp_on) {
+        auto moe_bf16 = tp_.leader() ? c.alloc<__nv_bfloat16>(tokens, hidden)
+                                     : nn::Tensor<__nv_bfloat16>{};
+        if (tp_.leader()) {
+            moe.prefill(c, x, nullptr, moe_bf16, {}, cache_ptr, RouterScore::softmax, nullptr,
+                        nullptr, nullptr);
+        }
+        if (!c.is_measuring()) {
+            (void)tp_combine({}, moe_bf16.data, true, next_norm_w, hc_norm_out, false);
+        }
+        if (hc_cache != nullptr) hc_cache->valid = false;
+        return;
     }
     if (hc_cache != nullptr && moe.can_prefill_routed(tokens, cache_ptr, spill_stage_ptr)) {
         auto wts = c.alloc<float>(tokens, shape.top_k);
@@ -2831,7 +2917,7 @@ void Qwen4Runtime::run_layer(nn::Ctx& c, int layer_idx, nn::Tensor<__nv_bfloat16
                             x_q8_ready, hc_cache);
         const weights::Dense& attn_out_w = lw.full_attn ? lw.qsa.o : lw.gdn.out;
         const bool use_hc_write =
-            hc_cache == nullptr && !is_prefill && hc_count == k_hc_count &&
+            !tp_.active() && hc_cache == nullptr && !is_prefill && hc_count == k_hc_count &&
             kernels::dense::supports_fp8_a16(attn_out_w, tokens) &&
             hc_uses_norm_down_fp8(lw.hc_mlp, tokens, hidden, eff_hc_lowrank(model_), true);
         const kernels_q4::HcWriteSpec hc_write_spec{hc_state.data, inj_ptr};
@@ -3122,8 +3208,48 @@ void Qwen4Runtime::forward_step(nn::Ctx& c, const StepGraphKey& key,
                models::HeadPath::s8tc_q6k_topk;
     };
 
+    const auto tp_head =
+        tp_.active() ? weights::slice_rows(weights_->lm_head, static_cast<int>(tp_.vocab.begin),
+                                           static_cast<int>(tp_.vocab.count))
+                     : std::optional<weights::Dense>{};
+    const auto emit_tp_s8tc = [&](int top_k, int32_t* ids_dst, float* vals_dst) {
+        const int vocab_local = static_cast<int>(tp_.vocab.count);
+        const int lists = tp_.ranks;
+        auto ws = c.alloc_ws(kernels::dense::s8tc_q6k_topk_scratch_bytes(
+            rows, tp_head->cols, vocab_local, top_k));
+        auto local_ids = c.alloc<int32_t>(rows, top_k);
+        auto local_vals = c.alloc<float>(rows, top_k);
+        auto gather = c.alloc<float>(2 * rows, lists * top_k);
+        auto merge_ids = c.alloc<int32_t>(rows, lists * top_k);
+        auto merge_vals = vals_dst != nullptr ? nn::Tensor<float>{}
+                                              : c.alloc<float>(rows, top_k);
+        const int count = rows * lists * top_k;
+        if (!c.is_measuring()) {
+            kernels::dense::s8tc_q6k_topk(final_h.data, rows, *tp_head, vocab_local, top_k,
+                                          local_ids.data, local_vals.data, ws.data, ws.bytes,
+                                          cfg_.facts, cfg_.profile.precision.paths, c.stream);
+            kernels_q4::tp_topk_pack(local_ids.data, local_vals.data, rows, top_k, tp_.rank,
+                                     lists, static_cast<int>(tp_.vocab.begin), gather.data,
+                                     c.stream);
+        }
+        tp_all_reduce(c, {.in_f32 = gather.data,
+                          .out_f32 = gather.data,
+                          .elems = static_cast<std::int64_t>(gather.numel())});
+        if (c.is_measuring()) return;
+        kernels_q4::tp_topk_unpack_ids(gather.data + count, count, merge_ids.data, c.stream);
+        kernels::dense::topk_merge_lists(gather.data, merge_ids.data, rows, lists, top_k, ids_dst,
+                                         vals_dst != nullptr ? vals_dst : merge_vals.data,
+                                         c.stream);
+    };
+
     const auto emit_pruned_or_s8tc = [&](int top_k, int32_t* ids_dst, float* vals_dst) {
         auto sc = c.scope();
+        if (tp_head.has_value() && use_s8tc_head(top_k) &&
+            kernels::dense::supports_s8tc_q6k_topk(*tp_head, rows, top_k) &&
+            tp_.vocab.count >= top_k) {
+            emit_tp_s8tc(top_k, ids_dst, vals_dst);
+            return;
+        }
         if (use_s8tc_head(top_k)) {
             auto ws = c.alloc_ws(kernels::dense::s8tc_q6k_topk_scratch_bytes(
                 rows, weights_->lm_head.cols, model_.vocab_size, top_k));
@@ -3628,7 +3754,8 @@ PrefillResult Qwen4Runtime::prefill(const PrefillRequest& req, draft::Drafter* d
     const bool use_uva_ple = state_->has_ple && weights_->ple_uva_dev_ptr != nullptr;
     const int short_bucket_rows =
         static_cast<int>(pick_step_row_bucket(total, cfg_.facts.vram_bytes));
-    if (!has_images && paged && req.start_pos > 0 && total <= 16 && !req.cancel.is_requested() &&
+    if (!has_images && paged && req.start_pos > 0 && total <= 16 &&
+        !tp_agree_flag(req.cancel.is_requested()) &&
         state_->batch_pool_initialized && (!state_->has_ple || use_uva_ple) &&
         short_bucket_rows <= state_->batch_logits_rows && state_->dev_batch_tokens != nullptr &&
         state_->host_batch_tokens_pinned != nullptr) {
@@ -3827,7 +3954,7 @@ PrefillResult Qwen4Runtime::prefill(const PrefillRequest& req, draft::Drafter* d
     float* last_logits_ptr = nullptr;
     log::progress("prefill", "done=0 total=" + std::to_string(total));
     while (done < total) {
-        if (req.cancel.is_requested()) {
+        if (tp_agree_flag(req.cancel.is_requested())) {
             if (prefetched_slot >= 0) state_->ple_prefetch.cancel_pending();
             return PrefillResult{nullptr, done, true};
         }
@@ -3926,7 +4053,7 @@ std::vector<PrefillResult> Qwen4Runtime::prefill_batch(std::span<const PrefillRe
         const int n = static_cast<int>(req.tokens.size());
         const int b_rows = static_cast<int>(pick_step_row_bucket(n, cfg_.facts.vram_bytes));
         if (!req.images.empty() || req.page_ids.empty() || req.start_pos <= 0 || n <= 0 ||
-            n > 16 || req.cancel.is_requested() || b_rows > state_->batch_logits_rows ||
+            n > 16 || tp_agree_flag(req.cancel.is_requested()) || b_rows > state_->batch_logits_rows ||
             (req.slot_id != 0 && req.slot_id >= state_->batch_logits_rows)) {
             all_small_graphed = false;
         }

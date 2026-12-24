@@ -53,6 +53,44 @@ using hybrid_ops::zero_inactive_rows_bf16;
 void broadcast_hc_init(const __nv_bfloat16* embed, __nv_bfloat16* hc_state, int tokens, int hidden,
                        int hc_count, cudaStream_t stream);
 
+// layout: expert parallel; router picks outside [expert_begin, expert_end) become (-1, 0).
+void tp_mask_experts(int32_t* top_idx, float* top_wts, int count, int expert_begin,
+                     int expert_end, cudaStream_t stream);
+
+// layout: one rank's routed MoE partial [tokens][hidden] f32 (slots or f32 accumulator), summed
+// across ranks afterwards; the replicated shared expert is combined after the reduction.
+struct TpMoePartialArgs {
+    const float* slots_f32 = nullptr;
+    const int32_t* slot_idx = nullptr;
+    int top_k = 0;
+    int experts = 0;
+    const float* acc_f32 = nullptr;
+    float* out = nullptr;
+    int tokens = 0;
+    int hidden = 0;
+};
+void tp_moe_partial(const TpMoePartialArgs& args, cudaStream_t stream);
+
+inline constexpr int k_tp_max_col_spans = 8;
+
+// layout: local [rows][local_cols] lands at its global columns of full [rows][full_cols]; every
+// other column is zero, so a sum across ranks gathers the full row exactly.
+struct TpColSpans {
+    int count = 0;
+    int begin[k_tp_max_col_spans] = {};
+    int width[k_tp_max_col_spans] = {};
+};
+void tp_scatter_cols(const __nv_bfloat16* local, int rows, int local_cols, const TpColSpans& spans,
+                     __nv_bfloat16* full, int full_cols, cudaStream_t stream);
+
+// layout: gather = [vals | ids] of [rows][ranks * top_k] f32; this rank fills its top_k slot
+// (ids shifted by id_offset, -1 kept) and zeroes the rest, so a sum across ranks gathers every
+// rank's list exactly (ids stay below 2^24).
+void tp_topk_pack(const int32_t* ids, const float* vals, int rows, int top_k, int rank, int ranks,
+                  int id_offset, float* gather, cudaStream_t stream);
+// layout: gathered f32 ids become int32; -1 becomes the empty id 0x7FFFFFFF.
+void tp_topk_unpack_ids(const float* gather_ids, int count, int32_t* ids, cudaStream_t stream);
+
 bool hc_silu_div_and_inject(const __nv_bfloat16* src, const __nv_bfloat16* raw_inject,
                             __nv_bfloat16* lo_out, float* inject_out, int tokens, int lo_dim,
                             int hc_count, bool merged_inject, cudaStream_t stream,

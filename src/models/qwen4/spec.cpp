@@ -298,7 +298,7 @@ SpecStats Qwen4Runtime::run_spec_decode(
     const kernels::head::Workspace hws{state_->head_scratch, state_->head_scratch_bytes,
                                        state_->head_counters, state_->head_counter_bytes};
     nn::Sampler sampler{to_sampling_params(sampling)};
-    kernels::head::SamplerRng rng{resolve_seed(sampling.seed), 0ULL};
+    kernels::head::SamplerRng rng{tp_agree_u64(resolve_seed(sampling.seed)), 0ULL};
     LogitModifier modifier;
     modifier.begin(state_->penalty_buf, sampling, prompt_ids, stream_.get());
     const kernels::head::VerifyScratch vsc{state_->verify_probs, state_->verify_resid, nullptr,
@@ -319,7 +319,7 @@ SpecStats Qwen4Runtime::run_spec_decode(
     const bool hit_stop0 = is_stop_token(anchor, stop_ids);
     const bool hit_len0 = stats.generated_tokens >= max_new_tokens;
     const bool hit_ctx0 = start_pos >= state_->max_ctx;
-    const bool hit_cancel0 = !go_initial || cancel.is_requested();
+    const bool hit_cancel0 = tp_agree_flag(!go_initial || cancel.is_requested());
     if (hit_stop0 || hit_len0 || hit_ctx0 || hit_cancel0) {
         stats.finish = finish_reason_of(hit_cancel0, hit_stop0, hit_len0, hit_ctx0);
         return stats;
@@ -460,7 +460,7 @@ SpecStats Qwen4Runtime::run_spec_decode(
     };
 
     while (stats.generated_tokens < max_new_tokens) {
-        if (cancel.is_requested()) {
+        if (tp_agree_flag(cancel.is_requested())) {
             stats.finish = FinishReason::cancelled;
             break;
         }
@@ -468,7 +468,8 @@ SpecStats Qwen4Runtime::run_spec_decode(
             stats.finish = FinishReason::ctx_limit;
             break;
         }
-        if (hook != nullptr && hook->before_round && !hook->before_round(pos, max_wide_rows)) {
+        if (tp_agree_flag(hook != nullptr && hook->before_round &&
+                          !hook->before_round(pos, max_wide_rows))) {
             stats.finish = FinishReason::cancelled;
             break;
         }
@@ -497,7 +498,8 @@ SpecStats Qwen4Runtime::run_spec_decode(
             }
             const bool force_all_and_continue =
                 !force_hit_stop && emit_force == static_cast<int>(forced_seq.size()) &&
-                rem_gen > emit_force && rem_ctx > emit_force && !cancel.is_requested();
+                rem_gen > emit_force && rem_ctx > emit_force &&
+                !tp_agree_flag(cancel.is_requested());
             if (!force_all_and_continue) {
                 for (int i = 0; i < emit_force; ++i) {
                     constraint->accept(forced_seq[static_cast<std::size_t>(i)]);
@@ -511,14 +513,15 @@ SpecStats Qwen4Runtime::run_spec_decode(
                 pos = round_pos + emit_force;
                 const bool hit_len = stats.generated_tokens >= max_new_tokens;
                 const bool hit_ctx = pos >= state_->max_ctx;
-                const bool hit_cancel =
-                    cancel.is_requested() || (on_tokens && !fspan.empty() && !on_tokens(fspan));
+                const bool pre_cancel = tp_agree_flag(cancel.is_requested());
+                const bool hit_cancel = tp_agree_flag(
+                    pre_cancel || (on_tokens && !fspan.empty() && !on_tokens(fspan)));
                 stats.finish = finish_reason_of(hit_cancel, force_hit_stop, hit_len, hit_ctx);
                 break;
             }
 
-            if (hook != nullptr && hook->before_round &&
-                !hook->before_round(round_pos, emit_force + 1)) {
+            if (tp_agree_flag(hook != nullptr && hook->before_round &&
+                              !hook->before_round(round_pos, emit_force + 1))) {
                 stats.finish = FinishReason::cancelled;
                 break;
             }
@@ -581,10 +584,10 @@ SpecStats Qwen4Runtime::run_spec_decode(
             const bool hit_stop = is_stop_token(post_tok, stop_ids);
             const bool hit_len = stats.generated_tokens >= max_new_tokens;
             const bool hit_ctx = pos >= state_->max_ctx;
-            const bool pre_cancel = cancel.is_requested();
+            const bool pre_cancel = tp_agree_flag(cancel.is_requested());
             if (pre_cancel || hit_stop || hit_len || hit_ctx) {
                 const bool hit_cancel =
-                    pre_cancel || (on_tokens && !on_tokens(emit_fspan));
+                    tp_agree_flag(pre_cancel || (on_tokens && !on_tokens(emit_fspan)));
                 stats.finish = finish_reason_of(hit_cancel, hit_stop, hit_len, hit_ctx);
                 break;
             }
@@ -595,8 +598,9 @@ SpecStats Qwen4Runtime::run_spec_decode(
             queue_tree_meta(prop);
             high_accept_streak = 0;
             has_prev_sync_time = false;
-            if ((on_tokens && !on_tokens(emit_fspan)) ||
-                (hook != nullptr && hook->after_round && !hook->after_round(pos, emit_fspan))) {
+            if (tp_agree_flag(
+                    (on_tokens && !on_tokens(emit_fspan)) ||
+                    (hook != nullptr && hook->after_round && !hook->after_round(pos, emit_fspan)))) {
                 stats.drafter_synced = false;
                 stats.finish = FinishReason::cancelled;
                 break;
@@ -824,7 +828,7 @@ SpecStats Qwen4Runtime::run_spec_decode(
             cuda::sync_download(stream_.get());
             const auto sync_now = std::chrono::steady_clock::now();
             harvest_tree_meta_after_sync();
-            if (replay.status != model::GraphReplay::captured) {
+            if (tp_agree_flag(replay.status != model::GraphReplay::captured)) {
                 const double verify_ms =
                     std::chrono::duration<double, std::milli>(sync_now - verify_t0).count();
                 double round_ms = verify_ms;
@@ -835,7 +839,7 @@ SpecStats Qwen4Runtime::run_spec_decode(
                         round_ms = full_ms;
                     }
                 }
-                solo_draft_policy_.observe_cost(tree_m, round_ms);
+                solo_draft_policy_.observe_cost(tree_m, tp_agree_f64(round_ms));
             }
             prev_sync_end = sync_now;
             has_prev_sync_time = true;
@@ -942,11 +946,11 @@ SpecStats Qwen4Runtime::run_spec_decode(
                 const bool hit_stop = is_stop_token(single_tok, stop_ids);
                 const bool hit_len = stats.generated_tokens >= max_new_tokens;
                 const bool hit_ctx = pos >= state_->max_ctx;
-                const bool pre_cancel = cancel.is_requested();
+                const bool pre_cancel = tp_agree_flag(cancel.is_requested());
                 const std::array<int32_t, 1> verified{single_tok};
                 if (pre_cancel || hit_stop || hit_len || hit_ctx) {
                     drafter.finish_round({}, nullptr, taps_dev, round_pos + 1, stream_.get());
-                    bool hit_cancel = pre_cancel || (on_tokens && !on_tokens(verified));
+                    bool hit_cancel = tp_agree_flag(pre_cancel || (on_tokens && !on_tokens(verified)));
                     stats.finish = finish_reason_of(hit_cancel, hit_stop, hit_len, hit_ctx);
                     break;
                 }
@@ -959,8 +963,9 @@ SpecStats Qwen4Runtime::run_spec_decode(
                 queue_tree_meta(prop);
                 high_accept_streak = 0;
                 has_prev_sync_time = false;
-                if ((on_tokens && !on_tokens(verified)) ||
-                    (hook != nullptr && hook->after_round && !hook->after_round(pos, verified))) {
+                if (tp_agree_flag(
+                        (on_tokens && !on_tokens(verified)) ||
+                        (hook != nullptr && hook->after_round && !hook->after_round(pos, verified)))) {
                     stats.drafter_synced = false;
                     stats.finish = FinishReason::cancelled;
                     break;
@@ -1136,7 +1141,7 @@ SpecStats Qwen4Runtime::run_spec_decode(
             }
             const auto sync_now = std::chrono::steady_clock::now();
             harvest_tree_meta_after_sync();
-            if (replay.status != model::GraphReplay::captured) {
+            if (tp_agree_flag(replay.status != model::GraphReplay::captured)) {
                 const double verify_ms =
                     std::chrono::duration<double, std::milli>(sync_now - verify_t0).count();
                 double round_ms = verify_ms;
@@ -1147,7 +1152,7 @@ SpecStats Qwen4Runtime::run_spec_decode(
                         round_ms = full_ms;
                     }
                 }
-                solo_draft_policy_.observe_cost(exec_rows, round_ms);
+                solo_draft_policy_.observe_cost(exec_rows, tp_agree_f64(round_ms));
             }
             prev_sync_end = sync_now;
             has_prev_sync_time = true;
@@ -1198,7 +1203,7 @@ SpecStats Qwen4Runtime::run_spec_decode(
         stats.generated_tokens += emit_n;
 
         const std::span<const int32_t> emit_span(committed.data(), static_cast<std::size_t>(emit_n));
-        const bool pre_cancel = cancel.is_requested();
+        const bool pre_cancel = tp_agree_flag(cancel.is_requested());
         const bool hit_len = stats.generated_tokens >= max_new_tokens;
         const bool hit_ctx = (round_pos + emit_n) >= state_->max_ctx;
         const bool pre_terminal = pre_cancel || hit_stop || hit_len || hit_ctx;
@@ -1248,7 +1253,8 @@ SpecStats Qwen4Runtime::run_spec_decode(
             drafter.finish_round(
                 std::span<const int32_t>(committed.data(), static_cast<std::size_t>(keep_acc)),
                 nullptr, taps_dev, round_pos + 1, stream_.get());
-            bool hit_cancel = pre_cancel || (on_tokens && !emit_span.empty() && !on_tokens(emit_span));
+            bool hit_cancel = tp_agree_flag(
+                    pre_cancel || (on_tokens && !emit_span.empty() && !on_tokens(emit_span)));
             stats.finish = finish_reason_of(hit_cancel, hit_stop, hit_len, hit_ctx);
             break;
         }
@@ -1277,8 +1283,9 @@ SpecStats Qwen4Runtime::run_spec_decode(
             stream_.get());
         queue_tree_meta(prop);
 
-        if ((on_tokens && !emit_span.empty() && !on_tokens(emit_span)) ||
-            (hook != nullptr && hook->after_round && !hook->after_round(pos, emit_span))) {
+        if (tp_agree_flag(
+                (on_tokens && !emit_span.empty() && !on_tokens(emit_span)) ||
+                (hook != nullptr && hook->after_round && !hook->after_round(pos, emit_span)))) {
             stats.drafter_synced = false;
             stats.finish = FinishReason::cancelled;
             break;

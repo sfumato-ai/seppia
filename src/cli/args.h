@@ -178,6 +178,7 @@ struct EngineFlags {
     std::string spill_mode;
     std::string lm_head_q6;
     std::string peer_gpus;
+    std::string tp_peers;
     std::vector<std::string> plan_reclaim;
     std::vector<std::string> plan_reclaim_mib;
     bool gpu_plan = false;

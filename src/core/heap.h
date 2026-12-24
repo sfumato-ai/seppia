@@ -59,6 +59,10 @@ class Heap {
                                              std::size_t max_detach_bytes);
     void attach_tail_chunks(std::vector<VmmChunk> chunks);
 
+    // layout: every current and future VMM chunk is also mapped read/write for `device`; the
+    // cudaMalloc fallback relies on cudaDeviceEnablePeerAccess instead.
+    void add_peer_access(int device);
+
     void* alloc(std::size_t bytes, std::size_t align_bytes = 256);
     void* reserve_slice(std::size_t bytes, std::size_t align_bytes = 256);
 
@@ -103,6 +107,7 @@ class Heap {
     bool fallback_noted_ = false;
     std::vector<unsigned long long> handles_;
     std::vector<std::size_t> chunk_bytes_;
+    std::vector<int> peer_devices_;
     std::vector<Slab> slabs_;
     void* parked_host_ = nullptr;
     std::size_t parked_bytes_ = 0;

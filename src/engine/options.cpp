@@ -626,6 +626,22 @@ void validate_options(const Options& options) {
             throw std::invalid_argument("--peer-gpus contains duplicate device id");
         }
     }
+    if (!options.tp_peer_ids.empty()) {
+        if (options.tp_peer_ids.size() > 3) {
+            throw std::invalid_argument("--tp-peers allows at most 3 peers");
+        }
+        if (!options.peer_gpu_ids.empty()) {
+            throw std::invalid_argument("--tp-peers cannot be combined with --peer-gpus");
+        }
+        std::unordered_set<int> tp_seen{options.device_index};
+        for (int pid : options.tp_peer_ids) {
+            if (pid < 0) throw std::invalid_argument("--tp-peers indices must be non-negative");
+            if (!tp_seen.insert(pid).second) {
+                throw std::invalid_argument(
+                    "--tp-peers must list distinct GPUs other than the primary --device");
+            }
+        }
+    }
     std::unordered_set<int> reclaim_seen;
     for (const auto& [card, bytes] : options.plan_reclaim_bytes) {
         if (card < 0) throw std::invalid_argument("--plan-reclaim card index must be non-negative");
