@@ -86,7 +86,7 @@ void test_promotion_requires_same_generation_and_all_bytes() {
     for (const bool promote : {true, false}) {
         auto disk = std::make_unique<RotatingSpill>();
         auto& spill = *disk;
-        auto host = tier::open_host(tier::pin_host(promote ? 2 * bytes : bytes / 2), std::move(disk));
+        auto host = tier::open_host(promote ? 2 * bytes : bytes / 2, std::move(disk));
         const auto prior = spill.source;
         const auto hit = host->find_prefix(prior->entry.tokens, 1).value();
         auto stream = cuda::OwnedStream::create();
