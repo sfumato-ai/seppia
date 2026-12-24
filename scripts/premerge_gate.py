@@ -147,13 +147,17 @@ def step_lint(base: str | None = None) -> None:
         "scripts/test_check_spills.py",
         "scripts/test_check_dead_kernels.py",
         "scripts/test_check_cuda_sanitizers.py",
+        "scripts/test_allocation_trace.py",
         "scripts/test_check_nsys_budget.py",
         "scripts/test_check_serve_identity.py",
+        "scripts/test_vision_workloads.py",
         "scripts/test_deploy_pack.py",
         "scripts/test_resplit_pack.py",
         "scripts/test_fetch_hf_fixtures.py",
         "scripts/test_gen_golden_logits.py",
+        "scripts/test_memory_growth.py",
         "scripts/test_release_gate_gpu.py",
+        "scripts/test_memory_startup.py",
         "scripts/test_web_ui.py",
     ]
     if sys.platform.startswith("linux"):

@@ -1032,6 +1032,7 @@ void test_invariant3_resident_moe_slot_floors(CheckLog& log,
         if (fx.footprint.moe_layers.empty()) continue;
         double prev_avg = -1.0;
         std::string_view prev_tier;
+        bool saw_feasible = false;
         for (std::string_view tn : k_mono_tiers) {
             gpu::DeviceSnapshot d = make_device(find_vram(tn));
             d.is_wddm = false;
@@ -1043,7 +1044,13 @@ void test_invariant3_resident_moe_slot_floors(CheckLog& log,
             req.kv_grow = true;
             req.max_decode_m = 4;
             const auto p = gpu::plan_memory(devs, h128, fx.footprint, req);
-            if (!p.is_feasible) continue;
+            if (!p.is_feasible) {
+                log.check(!saw_feasible && !p.reject_reason.empty(), "inv3_monotonicity",
+                          std::string(fx.spec.id) + ": infeasible at larger tier " +
+                              std::string(tn) + " after " + std::string(prev_tier));
+                continue;
+            }
+            saw_feasible = true;
             const double cur = avg_resident_slots(p);
             if (prev_avg >= 0.0) {
                 log.check(cur + 1e-6 >= prev_avg, "inv3_monotonicity",

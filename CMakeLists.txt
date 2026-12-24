@@ -1019,6 +1019,15 @@ if(SEPPIA_BUILD_TESTS)
 
   find_program(SEPPIA_CBMC_EXECUTABLE cbmc)
   find_program(SEPPIA_PYTHON_EXECUTABLE NAMES python3 python)
+  if(SEPPIA_PYTHON_EXECUTABLE)
+    add_custom_target(check_owner_matrix
+      COMMAND "${SEPPIA_PYTHON_EXECUTABLE}" scripts/check_owner_matrix.py
+              --work-dir "${CMAKE_BINARY_DIR}"
+      WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+      SOURCES scripts/check_owner_matrix.py tests/cpu/models/owner_peak/family.cpp
+              tests/cpu/models/owner_peak/open.cpp
+      VERBATIM)
+  endif()
   if(SEPPIA_CBMC_EXECUTABLE AND SEPPIA_PYTHON_EXECUTABLE)
     add_custom_target(prove_memory_layout
       COMMAND "${SEPPIA_PYTHON_EXECUTABLE}" scripts/prove_memory_layout.py
@@ -1129,6 +1138,9 @@ if(SEPPIA_BUILD_TESTS)
   seppia_add_test(cpu model_nvfp4_reorder tests/cpu/models/nvfp4_reorder.cpp seppia_models_common_host)
   seppia_add_test(cpu qcache tests/cpu/models/qcache.cpp seppia_model_inkling2_host seppia_models_common_host)
   seppia_add_test(cpu models_registry tests/cpu/models/registry.cpp seppia_models_registry_host seppia_models_common_host seppia_model_deepseek_host)
+  seppia_add_test(cpu models_owner_matrix tests/cpu/models/owner_matrix.cpp
+                  seppia_engine_host seppia_models_registry_host seppia_models_common_host
+                  seppia_gpu_host nlohmann_json::nlohmann_json)
   seppia_add_test(cpu models_footprint_conservation tests/cpu/models/footprint_conservation.cpp seppia_models_registry_host seppia_models_common_host seppia_gpu_host nlohmann_json::nlohmann_json)
   seppia_add_test(cpu models_real_repo_layouts tests/cpu/models/real_repo_layouts.cpp seppia_gpu_host seppia_engine_host seppia_models_registry_host seppia_models_common_host seppia_text nlohmann_json::nlohmann_json)
   target_sources(test_models_real_repo_layouts PRIVATE
@@ -1297,9 +1309,10 @@ if(SEPPIA_BUILD_TESTS)
                   seppia_gpu_host seppia_engine_host seppia_text nlohmann_json::nlohmann_json)
   target_sources(test_cli_validate_core PRIVATE "${PROJECT_SOURCE_DIR}/src/cli/validate_core.cpp")
 
-  set_tests_properties(text_multiturn_chat_matrix text_tool_matrix PROPERTIES TIMEOUT 180)
+  set_tests_properties(text_multiturn_chat_matrix text_tool_matrix release_matrix PROPERTIES TIMEOUT 180)
 
   set_tests_properties(
+    core_admission
     core_os_net
     core_url
     core_log_json
@@ -1309,7 +1322,14 @@ if(SEPPIA_BUILD_TESTS)
     text_multiturn_chat_matrix
     core_load_plan_cpu
     core_os_memory
+    gpu_fit
+    gpu_placement
+    gpu_profile
+    gpu_kv_mapping
     gpu_memory_plan
+    gpu_admission_regressions
+    models_vision_admission
+    models_owner_matrix
     planner_properties
     expert_tier_policy
     spill_moe_host
@@ -1341,6 +1361,7 @@ if(SEPPIA_BUILD_TESTS)
     spec_auto_budget
     spec_policy
     engine_options
+    engine_sources
     engine_scheduler
     engine_loop
     elastic_vmm_invariants
@@ -1379,6 +1400,24 @@ if(SEPPIA_BUILD_TESTS)
       add_executable(vram_balloon tools/vram_balloon.cu)
       target_link_libraries(vram_balloon PRIVATE CUDA::cudart)
       seppia_apply_warnings(vram_balloon)
+    endif()
+
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+      add_executable(test_allocation_trace tests/formal/allocations.cpp tests/formal/trace.cpp)
+      target_link_libraries(test_allocation_trace PRIVATE
+                            seppia_test_support seppia_model_inkling2 seppia_gpu_cuda)
+      seppia_apply_warnings(test_allocation_trace)
+      foreach(symbol IN ITEMS dlsym mmap munmap ftruncate pwrite cudaMalloc cudaFree
+              cudaHostAlloc cudaFreeHost cudaHostRegister cudaHostUnregister
+              cudaHostGetDevicePointer cudaMemsetAsync cudaMemcpyAsync
+              cudaStreamSynchronize cudaDeviceSynchronize)
+        target_link_options(test_allocation_trace PRIVATE "LINKER:--wrap=${symbol}")
+      endforeach()
+      add_test(NAME allocation_parity COMMAND "${SEPPIA_PYTHON_EXECUTABLE}"
+               "${PROJECT_SOURCE_DIR}/scripts/check_allocation_trace.py"
+               "$<TARGET_FILE:test_allocation_trace>")
+      set_tests_properties(allocation_parity PROPERTIES LABELS "l0" RESOURCE_LOCK gpu TIMEOUT 120)
+      add_dependencies(seppia_l0_tests test_allocation_trace)
     endif()
 
     seppia_add_test(cpu core_cuda_memory tests/cpu/core/cuda_memory.cpp seppia_core_cuda)
@@ -1444,6 +1483,7 @@ if(SEPPIA_BUILD_TESTS)
     seppia_add_test(l0 kernels_qwen4_vision tests/l0/kernels_qwen4_vision.cpp seppia_model_qwen4 seppia_gpu_cuda)
     seppia_add_test(l0 qwen4_deferred_gdn_tree_and_slot_lifecycle tests/l0/qwen4_deferred_gdn_tree_and_slot_lifecycle.cpp seppia_kernels_gdn seppia_gpu_cuda)
     seppia_add_test(l0 qwen4_step_graph_key_and_mapped_fallback tests/l0/qwen4_step_graph_key_and_mapped_fallback.cpp seppia_model_qwen4 seppia_gpu_cuda)
+    seppia_add_test(l0 qwen4_wide_seal tests/l0/qwen4_wide_seal.cpp seppia_model_qwen4 seppia_gpu_cuda)
     seppia_add_test(l0 qsa_164k_int8_dflash2_ring tests/l0/qsa_164k_int8_dflash2_ring.cpp seppia_model_qwen4 seppia_models_common seppia_kernels_attn seppia_gpu_cuda)
     seppia_add_test(l0 kernels_bitlock tests/l0/kernels_bitlock.cpp seppia_kernels_dense seppia_kernels_moe seppia_kernels_attn seppia_gpu_cuda seppia_models_common_host)
     seppia_add_test(l0 residency_and_graph_parity tests/l0/residency_and_graph_parity.cpp seppia_nn seppia_tier_cuda seppia_gpu_cuda)
@@ -1540,6 +1580,7 @@ if(SEPPIA_BUILD_TESTS)
       kernels_qwen4_vision
       qwen4_deferred_gdn_tree_and_slot_lifecycle
       qwen4_step_graph_key_and_mapped_fallback
+      qwen4_wide_seal
       kernels_gdn
       kernels_exl3
       PROPERTIES LABELS "l0;sanitizer_fast"

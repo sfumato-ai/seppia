@@ -525,12 +525,13 @@ void test_six_families_five_presets_zero_flag_chain() {
             dev.is_blas_prewarmed = true;
 
             const gpu::MemoryPlan mp = gpu::plan_memory(std::span(&dev, 1), host, fx.fp, req);
-            if (!mp.is_feasible) {
-                if (std::string_view(fx.name) == "Qwen4-Dense-27B" &&
-                    env.facts.vram_bytes < 30 * k_gib) {
-                    continue;
-                }
-                SEPPIA_TEST_CHECK(mp.is_feasible);
+            const bool expect_infeasible =
+                std::string_view(fx.name) == "Qwen4-Dense-27B" &&
+                env.facts.vram_bytes < 30 * k_gib;
+            SEPPIA_TEST_EQ(mp.is_feasible, !expect_infeasible);
+            if (expect_infeasible) {
+                SEPPIA_TEST_CHECK(!mp.reject_reason.empty());
+                continue;
             }
 
             if (fx.cfg.max_position_embeddings > 0) {

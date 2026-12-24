@@ -1108,55 +1108,42 @@ std::optional<std::filesystem::path> find_dflash2(const std::filesystem::path& m
 std::unique_ptr<Engine> open_engine(const Options& options) {
     validate_options(options);
     CUDA_CHECK(cudaSetDevice(options.device_index));
-    std::vector<gpu::Pressure> history;
     std::optional<Sources> sources;
-    std::exception_ptr failure;
-    std::string adjustment;
-    for (;;) {
-        auto selected = plan_engine_memory(options, true, history);
-        auto& plan = selected.plan;
-        if (!plan.is_feasible) {
-            if (failure) std::rethrow_exception(failure);
-            throw std::runtime_error("open_engine: " + plan.reject_reason);
-        }
-        if (!sources) sources = selected.sources;
-        sources->revalidate();
-        if (sources->id() != selected.sources.id()) {
-            throw std::runtime_error("engine sources changed during preparation");
-        }
-        plan.adjustment = adjustment;
-        auto phase = gpu::Phase::load;
-        try {
-            return std::make_unique<LiveEngine>(options, selected, phase);
-        } catch (const admission::Exhausted& e) {
-            failure = std::current_exception();
+    struct Candidate {
+        MemoryPlanResult result;
+        bool is_feasible = false;
+        std::string reject_reason;
+        gpu::Snapshot observed{};
+        gpu::Choice selected{};
+    };
+    return gpu::retry_on_pressure(
+        [&](std::span<const gpu::Pressure> history) {
+            auto selected = plan_engine_memory(options, true, history);
+            Candidate candidate{
+                .result = std::move(selected),
+            };
+            candidate.is_feasible = candidate.result.plan.is_feasible;
+            candidate.reject_reason = candidate.result.plan.reject_reason;
+            candidate.observed = candidate.result.plan.observed;
+            candidate.selected = candidate.result.plan.selected;
+            return candidate;
+        },
+        [&](Candidate& candidate, const std::string& adjustment, gpu::Phase& phase) {
+            if (!sources) sources = candidate.result.sources;
+            sources->revalidate();
+            if (sources->id() != candidate.result.sources.id()) {
+                throw std::runtime_error("engine sources changed during preparation");
+            }
+            if (!adjustment.empty()) log::info("engine: " + adjustment);
+            candidate.result.plan.adjustment = adjustment;
+            return std::make_unique<LiveEngine>(options, candidate.result, phase);
+        },
+        [&] {
             auto& ledger = cuda::memory_ledger();
             ledger.refresh(cuda::observe_memory);
             ledger.verify();
-            sources->revalidate();
-            const auto constraint = gpu::record_pressure(plan.observed, plan.selected, phase,
-                                                        0, e.resource, e.shortfall_bytes);
-            if (!constraint) throw;
-            const auto& id = constraint->attempted;
-            if (std::ranges::any_of(history, [&](const auto& previous) {
-                    return previous.attempted.path == id.path &&
-                           previous.attempted.preparation == id.preparation;
-                })) throw;
-            history.push_back(*constraint);
-            adjustment = std::string(phase == gpu::Phase::load ? "load" : "prepare") +
-                " pressure resource=" + std::to_string(static_cast<int>(e.resource.kind)) +
-                " id=" + std::to_string(e.resource.id) +
-                " path=" + std::to_string(id.path.policy_index) + ":" +
-                std::to_string(id.path.format_rank) + " shape=" +
-                std::to_string(id.preparation.ctx_tokens) + "/" +
-                std::to_string(id.preparation.max_slots) + "/" +
-                std::to_string(id.preparation.checkpoint_slots) +
-                " demand_bytes=" + std::to_string(e.demand_bytes) +
-                " projected_bytes=" + std::to_string(constraint->demand_bytes) +
-                " shortfall_bytes=" + (e.shortfall_bytes ? std::to_string(*e.shortfall_bytes) : "unknown");
-            log::info("engine: " + adjustment);
-        }
-    }
+            if (sources) sources->revalidate();
+        });
 }
 
 }  // namespace seppia

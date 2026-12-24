@@ -12,6 +12,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <barrier>
 #include <chrono>
 #include <cstdint>
 #include <cstring>
@@ -1961,7 +1962,12 @@ void test_batch_draft_overlap_cancel_safety() {
                     Prompt{.ids = prompt}, 64, Sampling{}, {},
                     [&, idx](std::span<const int32_t> chunk) {
                         if (!burst_synced.exchange(true, std::memory_order_acq_rel)) {
-                            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                            const auto deadline =
+                                std::chrono::steady_clock::now() + std::chrono::seconds(2);
+                            while (loop.stats().active_slots + loop.waiting_requests() < 8 &&
+                                   std::chrono::steady_clock::now() < deadline) {
+                                std::this_thread::yield();
+                            }
                         }
                         auto& dst = emitted[static_cast<std::size_t>(idx)];
                         dst.insert(dst.end(), chunk.begin(), chunk.end());
@@ -2007,7 +2013,7 @@ void test_batch_draft_waits_for_slot0_prompt_ingest() {
         if (req.slot_id != 0) return;
         slot0_prefilling.store(true);
         if (!other_slot_decoding.load()) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            std::this_thread::yield();
         }
     };
     runtime.on_step_batch = [&](const models::BatchRequest&) { other_slot_decoding.store(true); };
@@ -2296,7 +2302,12 @@ void test_packed_burst_prefill_scheduling() {
             });
         }
         while (arrived.load(std::memory_order_acquire) < 2) std::this_thread::yield();
-        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        const auto wait_queued_deadline =
+            std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (loop.waiting_requests() < 2 &&
+               std::chrono::steady_clock::now() < wait_queued_deadline) {
+            std::this_thread::yield();
+        }
         {
             std::lock_guard<std::mutex> lk(decode_mu);
             release_decode = true;
@@ -5678,6 +5689,7 @@ void test_loop_seal_elastic_vmm_no_prompt_end_ckpt_self_evict_or_park() {
         std::atomic<bool> req2_submitted{false};
         std::atomic<int> seen_max_active{0};
         std::atomic<int> mapped_before_req2{0};
+        engine::Loop* loop_ptr = nullptr;
         runtime.on_step_batch = [&](const models::BatchRequest& req) {
             const int n = static_cast<int>(req.slots.size());
             int prev = seen_max_active.load(std::memory_order_relaxed);
@@ -5689,14 +5701,18 @@ void test_loop_seal_elastic_vmm_no_prompt_end_ckpt_self_evict_or_park() {
                        std::chrono::steady_clock::now() < deadline) {
                     std::this_thread::yield();
                 }
-                std::this_thread::sleep_for(std::chrono::milliseconds(25));
+                while (loop_ptr != nullptr && loop_ptr->waiting_requests() < 1 &&
+                       std::chrono::steady_clock::now() < deadline) {
+                    std::this_thread::yield();
+                }
             } else if (n < 2) {
-                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                std::this_thread::yield();
             }
         };
 
         const engine::LoopConfig cfg{.prefill_chunk_tokens = 4096, .min_park_tokens = 256};
         engine::Loop loop(runtime, nullptr, nullptr, cfg);
+        loop_ptr = &loop;
 
         std::future<GenerateStats> f1 = std::async(std::launch::async, [&] {
             return loop.generate(Prompt{.ids = slot0_prompt}, 96, Sampling{.temperature = 0.0f},
@@ -8589,6 +8605,77 @@ void test_spill_mode_prefill_budget_gating() {
     SEPPIA_TEST_EQ(hybrid_chunks[0], static_cast<int>(prompt.size()));
 }
 
+void test_loan_before_enqueue_race() {
+    models::BatchSpec spec{};
+    spec.branch_mode = models::BranchMode::checkpointed;
+    spec.page_tokens = 16;
+    spec.min_prefix_align_tokens = 16;
+    spec.max_slots = 4;
+    spec.recommended_max_slots = 4;
+    spec.max_kv_pages = 256;
+    spec.mapped_kv_pages = 32;
+    spec.checkpoint_slots = 1;
+
+    FakeBatchRuntime runtime(spec, 4096);
+    runtime.kv_format_override = kv::Format::int8;
+    runtime.init_batch_pool({4, 256, 32, 1, 0});
+    runtime.elastic_state_override = models::ElasticCacheState{8, 64, 16 * 1024};
+
+    const engine::LoopConfig cfg{.prefill_chunk_tokens = 256,
+                                 .min_park_tokens = 64,
+                                 .idle_vmm_reclaim_ms = 0};
+    engine::Loop loop(runtime, nullptr, nullptr, cfg);
+
+    constexpr int k_threads = 8;
+    std::barrier start_gate(k_threads);
+    std::array<std::vector<int32_t>, k_threads> emitted{};
+    std::array<FinishReason, k_threads> finishes{};
+    std::array<std::exception_ptr, k_threads> errors{};
+    std::vector<std::thread> workers;
+    workers.reserve(k_threads);
+    for (int idx = 0; idx < k_threads; ++idx) {
+        workers.emplace_back([&, idx] {
+            try {
+                const int prompt_len = (idx % 2 == 0) ? 384 : 96;
+                std::vector<int32_t> prompt(static_cast<std::size_t>(prompt_len), 50 + idx);
+                start_gate.arrive_and_wait();
+                const auto stats = loop.generate(
+                    Prompt{.ids = prompt}, 12, Sampling{}, {},
+                    [&, idx](std::span<const int32_t> chunk) {
+                        auto& dst = emitted[static_cast<std::size_t>(idx)];
+                        dst.insert(dst.end(), chunk.begin(), chunk.end());
+                        return true;
+                    });
+                finishes[static_cast<std::size_t>(idx)] = stats.finish;
+            } catch (...) {
+                errors[static_cast<std::size_t>(idx)] = std::current_exception();
+            }
+        });
+    }
+    for (auto& worker : workers) worker.join();
+    for (int idx = 0; idx < k_threads; ++idx) {
+        if (errors[static_cast<std::size_t>(idx)]) {
+            std::rethrow_exception(errors[static_cast<std::size_t>(idx)]);
+        }
+        SEPPIA_TEST_EQ(static_cast<int>(finishes[static_cast<std::size_t>(idx)]),
+                       static_cast<int>(FinishReason::length));
+        SEPPIA_TEST_EQ(emitted[static_cast<std::size_t>(idx)].size(), 12u);
+        const int prompt_len = (idx % 2 == 0) ? 384 : 96;
+        std::vector<int32_t> solo_prompt(static_cast<std::size_t>(prompt_len), 50 + idx);
+        std::vector<int32_t> solo_out;
+        (void)loop.generate(
+            Prompt{.ids = solo_prompt}, 12, Sampling{}, {},
+            [&](std::span<const int32_t> chunk) {
+                solo_out.insert(solo_out.end(), chunk.begin(), chunk.end());
+                return true;
+            });
+        SEPPIA_TEST_CHECK(emitted[static_cast<std::size_t>(idx)] == solo_out);
+    }
+    SEPPIA_TEST_CHECK(runtime.grow_kv_pages_calls.load(std::memory_order_acquire) >= 1);
+    loop.kv_pool().verify_invariants();
+    loop.stop();
+}
+
 }  // namespace
 
 int main() {
@@ -8655,5 +8742,6 @@ int main() {
         test_r6b_bonus_token_resample_no_reprefill_and_resync_unwind();
         test_loop_cache_prompt_false_invariants_and_boundaries();
         test_loop_cache_prompt_mixed_12thread_tsan();
+        test_loan_before_enqueue_race();
     });
 }

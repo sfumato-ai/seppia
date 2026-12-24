@@ -406,13 +406,78 @@ void run_swap_staging(GpuContext& ctx) {
     SEPPIA_TEST_EQ(owned(), before);
 }
 
+void run_nvme_staging_shrink_then_fallback(GpuContext& ctx) {
+    constexpr int k_experts = 8;
+    constexpr std::size_t k_small_stride = 4096u;
+    constexpr std::size_t k_large_stride = 65536u;
+    const std::filesystem::path dir =
+        std::filesystem::temp_directory_path() / "seppia_expert_tier_nvme_stage_fallback";
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+    std::filesystem::create_directories(dir);
+    const std::filesystem::path small_path = dir / "small.bin";
+    const std::filesystem::path large_path = dir / "large.bin";
+    write_nvme_backing(small_path, 1, k_experts, k_small_stride, 4096u);
+    write_nvme_backing(large_path, 1, k_experts, k_large_stride, 4096u);
+    const os::MappedFile small_file(small_path);
+    const os::MappedFile large_file(large_path);
+
+    std::vector<ExpertLayerDesc> descs(2);
+    descs[0].layer = 0;
+    descs[0].experts = k_experts;
+    descs[0].fetch_scratch_slots = 2;
+    descs[0].lru_slots = 0;
+    descs[0].ram_slots = 0;
+    descs[0].nvme_slots = k_experts;
+    descs[0].plane_count = 1;
+    descs[0].planes[0].stride_bytes = k_small_stride;
+    descs[0].planes[0].nvme_file = &small_file;
+
+    descs[1].layer = 1;
+    descs[1].experts = k_experts;
+    descs[1].fetch_scratch_slots = 2;
+    descs[1].lru_slots = 0;
+    descs[1].ram_slots = 0;
+    descs[1].nvme_slots = k_experts;
+    descs[1].plane_count = 1;
+    descs[1].planes[0].stride_bytes = k_large_stride;
+    descs[1].planes[0].nvme_file = &large_file;
+
+    ExpertTier tier;
+    tier.init(0, descs, 0, 0x5555ULL, ctx.stream.get());
+    tier.fetch_nvme_expert_to_slot(0, 0, 2, 0, ctx.stream.get());
+    ctx.sync();
+
+    auto& ledger = cuda::memory_ledger();
+    constexpr admission::Resource k_pin{admission::ResourceKind::pin, 0};
+    const auto pin_now = ledger.inspect(k_pin);
+    const std::size_t tight_cap = pin_now ? pin_now->account.owned_bytes : std::size_t{0};
+    {
+        const admission::Ledger::Budget pin_block(
+            ledger, {{k_pin, std::size_t{0}, tight_cap}});
+        tier.fetch_nvme_expert_to_slot(1, 0, 5, 0, ctx.stream.get());
+        ctx.sync();
+    }
+
+    std::vector<uint8_t> got(k_large_stride, 0);
+    CUDA_CHECK(cudaMemcpy(got.data(), tier.table(1).planes[0].dst, k_large_stride,
+                          cudaMemcpyDeviceToHost));
+    for (std::size_t b = 0; b < k_large_stride; ++b) {
+        SEPPIA_TEST_EQ(got[b], expert_byte(0, 5, b));
+    }
+    tier.release();
+    std::filesystem::remove_all(dir, ec);
+}
+
 void test_expert_tier_lifecycle(bool fast) {
     GpuContext ctx;
     run_swap_staging(ctx);
+    run_nvme_staging_shrink_then_fallback(ctx);
     run_expert_tier_lifecycle(ctx, fast);
     run_coalesced_split_nvme_and_lru(ctx, fast);
     VramScope vram;
     run_swap_staging(ctx);
+    run_nvme_staging_shrink_then_fallback(ctx);
     run_expert_tier_lifecycle(ctx, fast);
     run_coalesced_split_nvme_and_lru(ctx, fast);
     vram.check_clean("models_expert_tier");

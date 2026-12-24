@@ -1,14 +1,19 @@
 #pragma once
 
+#include "core/admission.h"
 #include "seppia/memory_plan.h"
 
+#include <algorithm>
 #include <array>
 #include <compare>
 #include <cstddef>
 #include <cstdint>
+#include <exception>
 #include <functional>
 #include <optional>
 #include <span>
+#include <stdexcept>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -112,6 +117,50 @@ struct Pressure {
 std::optional<Pressure> record_pressure(const Snapshot& snapshot, const Choice& choice, Phase phase,
                          uint64_t step, Resource resource, std::optional<std::size_t> shortfall_bytes,
                          bool is_ownership = false);
+
+template <typename PlanFn, typename OpenFn, typename OnExhaustedFn>
+auto retry_on_pressure(PlanFn&& plan_fn, OpenFn&& open_fn, OnExhaustedFn&& on_exhausted) {
+    std::vector<Pressure> history;
+    std::exception_ptr failure;
+    std::string adjustment;
+    for (;;) {
+        auto candidate = plan_fn(std::span<const Pressure>(history));
+        if (!candidate.is_feasible) {
+            if (failure) std::rethrow_exception(failure);
+            throw std::runtime_error("open_engine: " + candidate.reject_reason);
+        }
+        auto phase = Phase::load;
+        try {
+            return open_fn(candidate, adjustment, phase);
+        } catch (const admission::Exhausted& e) {
+            failure = std::current_exception();
+            on_exhausted();
+            const auto constraint = record_pressure(candidate.observed, candidate.selected, phase,
+                                                    0, e.resource, e.shortfall_bytes);
+            if (!constraint) throw;
+            const auto& id = constraint->attempted;
+            if (std::ranges::any_of(history, [&](const auto& previous) {
+                    return previous.attempted.path == id.path &&
+                           previous.attempted.preparation == id.preparation;
+                })) {
+                throw;
+            }
+            history.push_back(*constraint);
+            adjustment = std::string(phase == Phase::load ? "load" : "prepare") +
+                " pressure resource=" + std::to_string(static_cast<int>(e.resource.kind)) +
+                " id=" + std::to_string(e.resource.id) +
+                " path=" + std::to_string(id.path.policy_index) + ":" +
+                std::to_string(id.path.format_rank) + " shape=" +
+                std::to_string(id.preparation.ctx_tokens) + "/" +
+                std::to_string(id.preparation.max_slots) + "/" +
+                std::to_string(id.preparation.checkpoint_slots) +
+                " demand_bytes=" + std::to_string(e.demand_bytes) +
+                " projected_bytes=" + std::to_string(constraint->demand_bytes) +
+                " shortfall_bytes=" +
+                (e.shortfall_bytes ? std::to_string(*e.shortfall_bytes) : "unknown");
+        }
+    }
+}
 
 bool outranks(const Choice& a, const Choice& b) noexcept;
 

@@ -608,12 +608,18 @@ void test_recommended_max_slots_oracle() {
     mreq.max_batch_slots = 64;
     mreq.max_decode_m = 1;
     std::vector<int> seen_b;
+    bool saw_feasible = false;
     for (std::size_t free_mib = 3072; free_mib <= 20480; free_mib += 256) {
         gpu::DeviceSnapshot d = make_dev(0, 24, 24, false, false, true);
         d.cuda_free_bytes = free_mib * k_mib;
         const std::array<gpu::DeviceSnapshot, 1> ds{d};
         const auto p = gpu::plan_memory(ds, host, moe_fp, mreq);
-        if (!p.is_feasible) continue;
+        if (!p.is_feasible) {
+            SEPPIA_TEST_CHECK(!saw_feasible);
+            SEPPIA_TEST_CHECK(!p.reject_reason.empty());
+            continue;
+        }
+        saw_feasible = true;
         const int want = oracle_recommended_max_slots(moe_fp, p, 64);
         SEPPIA_TEST_EQ(p.recommended_max_slots, want);
         if (std::find(seen_b.begin(), seen_b.end(), want) == seen_b.end()) {
@@ -2273,6 +2279,7 @@ void test_probe_vs_finalize_reserve_vs_pool_ssot() {
                             });
                         }
 
+                        bool saw_infeasible_ctx = false;
                         for (int ctx : {8192, 65536, 262144, 1048576}) {
                             const std::array<gpu::DeviceSnapshot, 1> devs{dev24};
                             gpu::PlanRequest req{};
@@ -2285,7 +2292,12 @@ void test_probe_vs_finalize_reserve_vs_pool_ssot() {
                             req.max_decode_m = 8;
 
                             const gpu::MemoryPlan mp = gpu::plan_memory(devs, host64, fp, req);
-                            if (!mp.is_feasible) continue;
+                            if (!mp.is_feasible) {
+                                SEPPIA_TEST_CHECK(!mp.reject_reason.empty());
+                                saw_infeasible_ctx = true;
+                                continue;
+                            }
+                            SEPPIA_TEST_CHECK(!saw_infeasible_ctx);
                             assert_plan_conservation(mp, devs, fp);
 
                             const std::size_t scratch_reserve = mp.cards[0].scratch_and_graph_bytes;

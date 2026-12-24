@@ -1014,6 +1014,7 @@ void test_kv_grow_admits_reserved_ctx_above_initial_floor() {
         req.kv_grow = true;
         req.max_decode_m = 1;
         const gpu::MemoryPlan mp = gpu::plan_memory(std::span(&dev, 1), host, fx.fp, req);
+        SEPPIA_TEST_CHECK(mp.is_feasible || !mp.reject_reason.empty());
         if (!mp.is_feasible) continue;
 
         const gpu::KvFormatFootprint& kvf =

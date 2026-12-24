@@ -212,6 +212,79 @@ void test_rank() {
     SEPPIA_TEST_EQ(frontier.winner()->id, choices.back().id);
 }
 
+void test_pressure_retry_loop() {
+    struct Candidate {
+        bool is_feasible = false;
+        std::string reject_reason;
+        Snapshot observed{};
+        Choice selected{};
+    };
+    const Snapshot snapshot{{{k_device, Account{.free_bytes = 100}}}};
+    Choice big = prepare(1, 8, 60, 20);
+    big.preference.ctx_tokens = 8;
+    Choice small = prepare(1, 4, 30, 10);
+    small.preference.ctx_tokens = 4;
+
+    int plan_calls = 0;
+    int exhaust_hooks = 0;
+    const int winner_ctx = retry_on_pressure(
+        [&](std::span<const Pressure> history) {
+            ++plan_calls;
+            Frontier frontier(snapshot, history);
+            (void)frontier.consider(big);
+            (void)frontier.consider(small);
+            Candidate out{.observed = snapshot};
+            if (frontier.winner()) {
+                out.is_feasible = true;
+                out.selected = *frontier.winner();
+            } else {
+                out.reject_reason = "no feasible candidate";
+            }
+            return out;
+        },
+        [&](Candidate& candidate, const std::string& adjustment, Phase& phase) -> int {
+            phase = Phase::prepare;
+            if (candidate.selected.id.preparation.ctx_tokens == 8) {
+                throw seppia::admission::Exhausted(k_device, "graph prepare", 16, 80);
+            }
+            SEPPIA_TEST_CHECK(adjustment.find("prepare pressure") != std::string::npos);
+            return candidate.selected.id.preparation.ctx_tokens;
+        },
+        [&] { ++exhaust_hooks; });
+    SEPPIA_TEST_EQ(winner_ctx, 4);
+    SEPPIA_TEST_EQ(plan_calls, 2);
+    SEPPIA_TEST_EQ(exhaust_hooks, 1);
+
+    int non_exhausted_attempts = 0;
+    SEPPIA_TEST_THROWS(
+        (void)retry_on_pressure(
+            [&](std::span<const Pressure>) {
+                ++non_exhausted_attempts;
+                return Candidate{.is_feasible = true, .observed = snapshot, .selected = big};
+            },
+            [](Candidate&, const std::string&, Phase&) -> int {
+                throw std::runtime_error("corrupt checkpoint tensor");
+            },
+            [] { SEPPIA_TEST_CHECK(false); }),
+        std::runtime_error);
+    SEPPIA_TEST_EQ(non_exhausted_attempts, 1);
+
+    int repeat_attempts = 0;
+    SEPPIA_TEST_THROWS(
+        (void)retry_on_pressure(
+            [&](std::span<const Pressure>) {
+                ++repeat_attempts;
+                return Candidate{.is_feasible = true, .observed = snapshot, .selected = big};
+            },
+            [](Candidate&, const std::string&, Phase& phase) -> int {
+                phase = Phase::prepare;
+                throw seppia::admission::Exhausted(k_device, "stuck prepare", 16, 80);
+            },
+            [] {}),
+        seppia::admission::Exhausted);
+    SEPPIA_TEST_EQ(repeat_attempts, 2);
+}
+
 }  // namespace
 
 int main() {
@@ -222,5 +295,6 @@ int main() {
         test_base_ownership();
         test_pressure();
         test_rank();
+        test_pressure_retry_loop();
     });
 }

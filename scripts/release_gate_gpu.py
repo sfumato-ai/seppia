@@ -27,6 +27,7 @@ import platform
 import re
 import shlex
 import shutil
+import signal
 import struct
 import subprocess
 import sys
@@ -245,7 +246,7 @@ ZERO_FLAG_FORBIDDEN_ARGS: frozenset[str] = frozenset(
     }
 )
 
-PERF_KV_RE = re.compile(r"([A-Za-z0-9_]+)=([^\s]+)")
+PERF_KV_RE = re.compile(r"([A-Za-z0-9_]+)=(OFF\([^()=]*\)(?=\s|$)|\S+)")
 MOE_CACHE_RE = re.compile(r"moe-cache\s+(\d+)/(\d+)\s+slots")
 DFLASH2_WS_RE = re.compile(
     r"draft_ws=([0-9.]+)\s*MiB(?:,\s*commit_ws=([0-9.]+)\s*MiB)?(?:,\s*scratch=([0-9.]+)\s*MiB)?(?:,\s*heap=([0-9.]+)\s*MiB)?"
@@ -2097,6 +2098,45 @@ def _server_command(binary: Path, model: Path, flags: list[str], port: int) -> l
     return [str(binary), "serve", str(model), "--host", "127.0.0.1", "--port", str(port), *flags]
 
 
+def _signal_children(leader: int, sig: int) -> bool:
+    found = False
+    for entry in Path("/proc").glob("[0-9]*"):
+        pid = int(entry.name)
+        with contextlib.suppress(ProcessLookupError):
+            if pid != leader and os.getsid(pid) == leader:
+                handle = os.pidfd_open(pid)
+                try:
+                    if os.getsid(pid) == leader:
+                        signal.pidfd_send_signal(handle, sig)
+                        found = True
+                finally:
+                    os.close(handle)
+    return found
+
+
+@contextlib.contextmanager
+def logged_process(cmd: list[str], log_path: Path, *, prefix: tuple[str, ...] = ()) -> Any:
+    if prefix and not hasattr(os, "pidfd_open"):
+        raise ValueError("instrumented launch requires Linux pidfds and /proc")
+    with log_path.open("wb") as sink:
+        proc = subprocess.Popen([*prefix, *cmd], stdout=sink, stderr=subprocess.STDOUT,
+                                start_new_session=bool(prefix))
+        try:
+            yield proc
+        finally:
+            stopping = prefix and _signal_children(proc.pid, signal.SIGTERM)
+            if not stopping and proc.poll() is None:
+                proc.terminate()
+            try:
+                proc.wait(timeout=15.0)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+            finally:
+                if prefix:
+                    _signal_children(proc.pid, signal.SIGKILL)
+                proc.wait(timeout=5.0)
+
+
 @contextlib.contextmanager
 def managed_server(
     seppia_bin: Path,
@@ -2104,38 +2144,35 @@ def managed_server(
     extra_args: list[str],
     port: int,
     startup_timeout_s: float = 180.0,
+    *,
+    prefix: tuple[str, ...] = (),
+    log_path: Path | None = None,
 ) -> Any:
-    log_file = tempfile.NamedTemporaryFile(prefix="seppia_gate_srv_", suffix=".log", delete=False)
-    log_path = Path(log_file.name)
-    log_file.close()
+    temporary = log_path is None
+    if log_path is None:
+        with tempfile.NamedTemporaryFile(prefix="seppia_gate_srv_", suffix=".log", delete=False) as log_file:
+            log_path = Path(log_file.name)
     cmd = _server_command(seppia_bin, model_path, extra_args, port)
     base_url = f"http://127.0.0.1:{port}"
-    with log_path.open("wb") as sink:
-        proc = subprocess.Popen(cmd, stdout=sink, stderr=subprocess.STDOUT)
-        try:
+    try:
+        with logged_process(cmd, log_path, prefix=prefix) as proc:
             deadline = time.monotonic() + startup_timeout_s
-            ready = False
             while time.monotonic() < deadline:
                 if proc.poll() is not None:
                     log_tail = log_path.read_text(encoding="utf-8", errors="replace")[-1200:]
                     raise RuntimeError(f"seppia serve exited early (rc={proc.returncode}): {log_tail}")
                 try:
                     _http_json(f"{base_url}/v1/models", None, timeout_s=2.0)
-                    ready = True
-                    break
                 except (urllib.error.URLError, OSError, ValueError):
                     time.sleep(0.3)
-            if not ready:
-                raise RuntimeError(f"seppia serve timed out after {startup_timeout_s}s")
-            yield base_url, log_path
-        finally:
-            if proc.poll() is None:
-                proc.terminate()
-                try:
-                    proc.wait(timeout=15.0)
-                except subprocess.TimeoutExpired:
-                    proc.kill()
-                    proc.wait(timeout=5.0)
+                    continue
+                yield base_url, log_path
+                if proc.poll() is not None:
+                    raise RuntimeError(f"seppia serve exited during the case (rc={proc.returncode})")
+                return
+            raise RuntimeError(f"seppia serve timed out after {startup_timeout_s}s")
+    finally:
+        if temporary:
             with contextlib.suppress(OSError):
                 log_path.unlink()
 
@@ -2173,7 +2210,54 @@ def _decode_measurements(
     return result
 
 
-def _run_two_turn_reuse(
+def _tight_working_set(
+    startup: dict[str, Any],
+    snapshots: list[dict[str, Any]],
+    turns: list[dict[str, Any]],
+) -> dict[str, int]:
+    """Check the B1/B2 workload against observed capacity before and after each request."""
+    if len(snapshots) != 4 or len(turns) != 3:
+        raise ValueError("the tight working set requires readiness and three completed turns")
+    for field, minimum in zip(POOL_FIELDS, (2, 1, 48, 2, 2)):
+        if type(startup.get(field)) is not int or startup[field] < minimum:
+            raise ValueError(f"{field} below the protected minimum {minimum}")
+    initial = snapshots[0]["moe_cache"]["live_slots"]
+    for i, sample in enumerate(snapshots):
+        kv = sample["kv"]
+        if kv["format"] != "int8" or kv["max_tokens"] != 65536 or kv["reserved_pages"] != 4096:
+            raise ValueError(f"turn {i} changed KV format or capacity")
+        mapped = kv["mapped_pages"]
+        if type(mapped) is not int or not 512 <= mapped <= 4096 or (i == 0 and mapped != 512):
+            raise ValueError(f"turn {i} has {mapped} mapped pages")
+        if sample["prefill_chunk_tokens"] != 4096 or sample["batch"]["max"] != startup["pool_slots"]:
+            raise ValueError(f"turn {i} changed the protected chunk or batch capacity")
+        cache = sample["moe_cache"]
+        live = cache["live_slots"]
+        floor = sample["spill"]["min_layer_live_slots"]
+        if (type(live) is not int or type(floor) is not int or type(cache["max_slots"]) is not int
+                or not 0 < initial <= live <= cache["max_slots"] or live != floor):
+            raise ValueError(f"turn {i} lost expert slots or reported stale residency")
+        if not i:
+            continue
+        turn = turns[i - 1]
+        measured = _decode_measurements(sample, turn, "int8")
+        last = sample["last_request"]
+        if measured["spec_rounds"] == 0 or measured["drafter_kind"] not in ("dflash2", "hybrid"):
+            raise ValueError(f"turn {i} did not verify speculative tokens")
+        if (last["reused_tokens"] != turn["reused"] or last["reuse"] != turn["reuse_mode"]
+                or last["prompt_tokens"] != turn["reused"] + turn["prefilled"]
+                or (turn["reused"] > 0) != (i > 1) or (turn["reuse_mode"] == "none") != (i == 1)):
+            raise ValueError(f"turn {i} has inconsistent or missing prefix reuse")
+    return {
+        "moe_resident_slots": initial,
+        "prefill_chunk_tokens": snapshots[0]["prefill_chunk_tokens"],
+        "kv_initial_pages": snapshots[0]["kv"]["mapped_pages"],
+        "kv_reserved_pages": snapshots[0]["kv"]["reserved_pages"],
+        "repeat_reused_tokens": turns[2]["reused"],
+    }
+
+
+def _run_reuse(
     seppia_bin: Path,
     model_path: Path,
     extra_args: list[str],
@@ -2181,14 +2265,38 @@ def _run_two_turn_reuse(
     kv_format: str | None,
     model_id: str,
     moe_slot_floor: int | None = None,
-    include_stats_raw: bool = False,
+    tight_plan: dict[str, Any] | None = None,
+    check_growth: bool = False,
 ) -> dict[str, Any]:
     prompt = make_reuse_prompt(2048)
+    followup = prompt + "\nConfirm again concisely."
+    growth: dict[str, Any] = {}
     with managed_server(seppia_bin, model_path, extra_args, port) as (url, log_path):
+        def stats() -> dict[str, Any]:
+            return _http_json(f"{url}/v1/stats", None, timeout_s=10.0)
+
+        snapshots = [stats()] if tight_plan is not None else []
         _chat_completion(url, prompt, max_tokens=64)
-        _chat_completion(url, prompt + "\nConfirm again concisely.", max_tokens=64)
-        stats_raw = _http_json(f"{url}/v1/stats", None, timeout_s=10.0)
+        if tight_plan is not None:
+            snapshots.append(stats())
+        answer = _chat_completion(url, followup, max_tokens=64)
+        stats_raw = stats()
+        if tight_plan is not None:
+            repeat = _chat_completion(url, followup, max_tokens=64)
+            if not answer or repeat != answer:
+                raise ValueError("repeated greedy continuation changed")
+            snapshots.extend((stats_raw, stats()))
         log_text = log_path.read_text(encoding="utf-8", errors="replace")
+        if check_growth:
+            import memory_growth
+
+            growth = memory_growth.exercise(
+                url,
+                snapshots[0],
+                _http_json,
+                log_path=log_path,
+                log_offset=len(log_text),
+            )
 
     perf = parse_perf_lines(log_text)
     tel = parse_engine_telemetry(log_text)
@@ -2196,7 +2304,7 @@ def _run_two_turn_reuse(
     recs = perf["records"]
     if len(recs) < 2:
         raise RuntimeError(f"expected >=2 [seppia:perf] lines, got {len(recs)}")
-    turn1, turn2 = recs[-2], recs[-1]
+    turn1, turn2 = recs[:2] if tight_plan is not None else recs[-2:]
     res: dict[str, Any] = {
         "model_id": model_id,
         **_decode_measurements(stats_raw, turn2, kv_format),
@@ -2216,8 +2324,11 @@ def _run_two_turn_reuse(
         res["pruned_unembed_active"] = sstats["pruned_unembed_active"]
     if sstats.get("host_kv_budget_bytes") is not None:
         res["host_kv_budget_bytes"] = sstats["host_kv_budget_bytes"]
-    if include_stats_raw:
-        res["_stats_raw"] = stats_raw
+    if tight_plan is not None:
+        res.update(_tight_working_set(tel, snapshots, recs))
+        res.update(growth)
+        res["server_batch_max"] = stats_raw["batch"]["max"]
+        res["plan_stats_parity_errors"] = validate_plan_vs_stats_parity(tight_plan, stats_raw)
     return res
 
 
@@ -2419,11 +2530,12 @@ def _run_case(
     with_truetok: bool,
     build_sha: str = "unknown",
     quality_out: Path | None = None,
+    check_growth: bool = False,
 ) -> dict[str, Any]:
     cid = spec["id"]
 
     if cid == "A1_kv_8bit_reuse":
-        return _run_two_turn_reuse(
+        return _run_reuse(
             seppia_bin,
             manifest["qwen4_iq4xs"],
             ["--drafter", "dflash2", "--drafter-path", str(manifest["qwen4_dflash2"]), "--quant", "kv=int8", "--ctx", "65536", "--strict-fastpath"],
@@ -2433,7 +2545,7 @@ def _run_case(
         )
 
     if cid == "A2_kv_fp8_reuse":
-        return _run_two_turn_reuse(
+        return _run_reuse(
             seppia_bin,
             manifest["qwen36_fp8_or_nvfp4"],
             build_a2_args(manifest),
@@ -2443,7 +2555,7 @@ def _run_case(
         )
 
     if cid == "A3_kv_seal2_1m":
-        return _run_two_turn_reuse(
+        return _run_reuse(
             seppia_bin,
             manifest["qwen4_iq4xs"],
             ["--drafter", "dflash2", "--drafter-path", str(manifest["qwen4_dflash2"]), "--quant", "kv=seal2", "--ctx", "1048576", "--kv-grow", "on", "--strict-fastpath"],
@@ -2454,19 +2566,19 @@ def _run_case(
         )
 
     if cid == "A4_kv_seal4_seal42":
-        r4 = _run_two_turn_reuse(
+        r4 = _run_reuse(
             seppia_bin, manifest["qwen4_iq4xs"], ["--quant", "kv=seal4", "--ctx", "65536", "--strict-fastpath"], port, "seal4", "qwen4_iq4xs"
         )
-        r42 = _run_two_turn_reuse(
+        r42 = _run_reuse(
             seppia_bin, manifest["qwen4_iq4xs"], ["--quant", "kv=seal42", "--ctx", "65536", "--strict-fastpath"], port, "seal42", "qwen4_iq4xs"
         )
         return _merge_two_turn_pair("qwen4_iq4xs", "seal4+seal42", "seal4", r4, "seal42", r42)
 
     if cid == "A5_kv_k8v4_tq4":
-        rk = _run_two_turn_reuse(
+        rk = _run_reuse(
             seppia_bin, manifest["inkling2_q4km"], ["--quant", "kv=k8v4", "--ctx", "32768", "--strict-fastpath"], port, "k8v4", "inkling2_q4km"
         )
-        rt = _run_two_turn_reuse(
+        rt = _run_reuse(
             seppia_bin, manifest["inkling2_q4km"], ["--quant", "kv=tq4", "--ctx", "32768", "--strict-fastpath"], port, "tq4", "inkling2_q4km"
         )
         return _merge_two_turn_pair("inkling2_q4km", "k8v4+tq4", "k8v4", rk, "tq4", rt)
@@ -2604,7 +2716,7 @@ def _run_case(
                 f"{cid}: seppia plan --json failed (rc={plan_proc.returncode}): {plan_proc.stderr[-400:]}"
             )
         plan_doc = json.loads(plan_proc.stdout)
-        res = _run_two_turn_reuse(
+        res = _run_reuse(
             seppia_bin,
             model_path,
             extra_args,
@@ -2612,12 +2724,9 @@ def _run_case(
             "int8",
             "qwen4_iq4xs",
             moe_slot_floor=slot_floor,
-            include_stats_raw=True,
+            tight_plan=plan_doc,
+            check_growth=check_growth,
         )
-        stats_raw = res.pop("_stats_raw", None)
-        if isinstance(stats_raw, dict) and isinstance(stats_raw.get("batch"), dict):
-            res["server_batch_max"] = stats_raw["batch"].get("max")
-        res["plan_stats_parity_errors"] = validate_plan_vs_stats_parity(plan_doc, stats_raw)
         if res.get("pruned_unembed_active") is not None:
             res["require_pruned_unembed"] = True
         balloon_bin = seppia_bin.parent / "vram_balloon"
@@ -2648,7 +2757,7 @@ def _run_case(
 
     if cid == "B3_tight_12g_mistral5":
         b3_args = build_b3_subcase_args()
-        r_mx = _run_two_turn_reuse(
+        r_mx = _run_reuse(
             seppia_bin,
             manifest["mistral5_mxfp4"],
             b3_args["mxfp4_24g"],
@@ -2656,7 +2765,7 @@ def _run_case(
             None,
             "mistral5_mxfp4",
         )
-        r_q4 = _run_two_turn_reuse(
+        r_q4 = _run_reuse(
             seppia_bin,
             manifest["mistral5_q4kxl"],
             b3_args["q4kxl_12g"],
@@ -3864,6 +3973,7 @@ def main(argv: list[str] | None = None) -> int:
                 port=args.port,
                 with_nsys=args.with_nsys,
                 with_truetok=args.with_truetok or args.require_truetok,
+                check_growth=args.tier == "release",
                 build_sha=build_sha,
                 quality_out=(Path(args.out or args.record_baseline).resolve().with_suffix(".truetok.json")
                              if args.out or args.record_baseline else None),

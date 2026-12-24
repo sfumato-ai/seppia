@@ -5,7 +5,10 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
+#include <barrier>
 #include <limits>
+#include <thread>
 
 namespace {
 
@@ -372,6 +375,68 @@ void test_opaque_recovery() {
     SEPPIA_TEST_THROWS(ledger.verify(), std::runtime_error);
 }
 
+void test_ledger_multidevice_and_reentrancy() {
+    constexpr Resource k_gpu0{ResourceKind::device, 0};
+    constexpr Resource k_gpu1{ResourceKind::device, 1};
+    constexpr Resource k_pin{ResourceKind::pin, 0};
+    Ledger ledger({
+        {k_gpu0, Account{.free_bytes = 1024, .floor_bytes = 64}},
+        {k_gpu1, Account{.free_bytes = 1024, .floor_bytes = 64}},
+        {k_pin, Account{.free_bytes = 512, .floor_bytes = 32}},
+    });
+
+    std::atomic<std::size_t> gpu0_free{1024};
+    std::atomic<std::size_t> gpu1_free{1024};
+    const auto probe = [&](const Limit& limit) -> std::optional<Reading> {
+        if (limit.resource == k_gpu0) return Reading{.free_bytes = gpu0_free.load()};
+        if (limit.resource == k_gpu1) return Reading{.free_bytes = gpu1_free.load()};
+        return Reading{.free_bytes = 512};
+    };
+
+    std::barrier sync_point(2);
+    std::exception_ptr err0;
+    std::exception_ptr err1;
+    std::thread t0([&] {
+        try {
+            ledger.opaque([] {}, probe, [&] {
+                sync_point.arrive_and_wait();
+                const auto snap = ledger.snapshot();
+                SEPPIA_TEST_EQ(snap.limits.size(), 3u);
+                auto pin_grant = ledger.reserve(std::array{Amount{k_pin, 64}});
+                pin_grant.back([&] {
+                    const auto cur = ledger.inspect(k_gpu1);
+                    SEPPIA_TEST_CHECK(cur.has_value());
+                });
+                pin_grant.release([] {});
+                gpu0_free.store(900);
+            }, k_gpu0);
+        } catch (...) {
+            err0 = std::current_exception();
+        }
+    });
+    std::thread t1([&] {
+        try {
+            ledger.opaque([] {}, probe, [&] {
+                sync_point.arrive_and_wait();
+                auto g1 = ledger.reserve(std::array{Amount{k_pin, 32}});
+                g1.back([&] { SEPPIA_TEST_CHECK(ledger.inspect(k_gpu0).has_value()); });
+                g1.release([&] { SEPPIA_TEST_CHECK(ledger.inspect(k_pin).has_value()); });
+                gpu1_free.store(800);
+            }, k_gpu1);
+        } catch (...) {
+            err1 = std::current_exception();
+        }
+    });
+    t0.join();
+    t1.join();
+    if (err0) std::rethrow_exception(err0);
+    if (err1) std::rethrow_exception(err1);
+    ledger.verify();
+    SEPPIA_TEST_EQ(ledger.inspect(k_gpu0)->account.free_bytes, 900u);
+    SEPPIA_TEST_EQ(ledger.inspect(k_gpu1)->account.free_bytes, 800u);
+    SEPPIA_TEST_EQ(ledger.inspect(k_pin)->account.owned_bytes, 0u);
+}
+
 }  // namespace
 
 int main() {
@@ -387,5 +452,6 @@ int main() {
         test_transactions();
         test_opaque_charge_attribution();
         test_opaque_recovery();
+        test_ledger_multidevice_and_reentrancy();
     });
 }

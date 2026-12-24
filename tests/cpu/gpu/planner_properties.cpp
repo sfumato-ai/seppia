@@ -1126,6 +1126,7 @@ void audit_conservation_and_monotonicity_sweep(AuditReport& r) {
                 h.supports_avx2 = true;
                 h.usable_physical_cores = 16;
                 int prev_slots = -1;
+                bool saw_feasible = false;
                 for (std::size_t cap : plan_caps) {
                     if (cap == 0) continue;
                     gpu::PlanRequest req{};
@@ -1137,7 +1138,12 @@ void audit_conservation_and_monotonicity_sweep(AuditReport& r) {
                     req.vram_budget_bytes = cap;
                     const gpu::MemoryPlan mp =
                         gpu::plan_memory(std::span(&dev, 1), h, light_moe, req);
-                    if (!mp.is_feasible) continue;
+                    if (!mp.is_feasible) {
+                        b_plan_live.record(!saw_feasible && !mp.reject_reason.empty(),
+                                           std::string(om.name) + ": feasibility regression");
+                        continue;
+                    }
+                    saw_feasible = true;
                     const std::size_t alloc =
                         mp.cards[0].static_weights_bytes + mp.cards[0].expert_vram_bytes +
                         mp.cards[0].kv_initial_mapped_bytes + mp.cards[0].scratch_and_graph_bytes;
@@ -1149,6 +1155,7 @@ void audit_conservation_and_monotonicity_sweep(AuditReport& r) {
                     b_plan_live.record(ok, om.name);
                     prev_slots = mp.cards[0].expert_slots_total;
                 }
+                b_plan_live.record(saw_feasible, std::string(om.name) + ": zero feasible caps");
             }
         }
     }
@@ -1421,6 +1428,7 @@ void audit_all_families_kv_ctx_feature_matrix(AuditReport& r, bool exhaustive) {
             const gpu::HostSnapshot host = make_host(128, 96, false);
 
             int prev_slots = -1;
+            bool saw_feasible = false;
             for (std::size_t cap_gib : {std::size_t{16}, std::size_t{18}, std::size_t{20},
                                         std::size_t{22}, std::size_t{24}}) {
                 gpu::PlanRequest req{};
@@ -1433,7 +1441,12 @@ void audit_all_families_kv_ctx_feature_matrix(AuditReport& r, bool exhaustive) {
                 req.peer_gpu_ids = {1};
                 const std::array<gpu::DeviceSnapshot, 2> devs2{dev24, idle_peer};
                 const gpu::MemoryPlan mp = gpu::plan_memory(devs2, host, fp, req);
-                if (!mp.is_feasible) continue;
+                if (!mp.is_feasible) {
+                    b_mono.record(!saw_feasible && !mp.reject_reason.empty(),
+                                  std::string(fname) + ": feasibility regression");
+                    continue;
+                }
+                saw_feasible = true;
                 const bool peer_ok =
                     mp.cards[1].expert_vram_bytes == 0 &&
                     mp.cards[1].estimated_free_vram_bytes >= mp.cards[1].vram_floor_bytes;
@@ -1453,6 +1466,9 @@ void audit_all_families_kv_ctx_feature_matrix(AuditReport& r, bool exhaustive) {
                             mp.cards[0].estimated_free_vram_bytes;
                     b_json.record(schema_ok, fname);
                 }
+            }
+            if (std::string_view(fname) != "deepseek") {
+                b_mono.record(saw_feasible, std::string(fname) + ": zero feasible caps");
             }
         }
     }
