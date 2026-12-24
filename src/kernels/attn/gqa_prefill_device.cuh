@@ -53,7 +53,8 @@ static_assert(GqaSparseGroupedSmem<false>::k_ulist_bytes ==
 inline constexpr int k_pf_u8_nw = 8;
 inline constexpr int k_pf_u8_nt = k_pf_u8_nw * 32;
 inline constexpr int k_pf_u8_kv_tile = 64;
-inline constexpr int k_pf_u8_max_bm_blocks = 65536;
+inline constexpr int k_pf_u8_htbl_slots = 8192;
+inline constexpr int k_pf_u8_htbl_bytes = k_pf_u8_htbl_slots * 4;
 inline constexpr int k_pf_u8_max_unique = 4096;
 
 template <bool IsSeal>
@@ -71,7 +72,7 @@ struct GqaSparseGroupedU8Smem {
 
 static_assert(GqaSparseGroupedU8Smem<false>::k_bytes <= 86016);
 static_assert(GqaSparseGroupedU8Smem<true>::k_bytes <= 90112);
-static_assert(GqaSparseGroupedU8Smem<false>::k_buf_bytes >= k_pf_u8_max_bm_blocks);
+static_assert(GqaSparseGroupedU8Smem<false>::k_buf_bytes >= k_pf_u8_htbl_bytes);
 static_assert(GqaSparseGroupedU8Smem<false>::k_tile_bytes >= k_pf_u8_nw * 8 * k_gqa_d * 2);
 static_assert(GqaSparseGroupedU8Smem<false>::k_tile_bytes >= k_pf_u8_nw * 2 * k_gqa_d * sizeof(float));
 
@@ -556,46 +557,51 @@ __device__ __forceinline__ int swz_u8_64(int row, int chunk) {
     return row * 64 + ((chunk ^ ((row >> 1) & 3)) << 4);
 }
 
-template <int MaxBmBlocks, int MaxUnique>
+template <int MaxUnique>
 __device__ __forceinline__ int build_sparse_u8_union_list(
-    uint32_t* bitmap, uint32_t* u_list, uint32_t* s_bkt,
+    uint32_t* htbl, uint32_t* u_list, uint32_t* s_bkt,
     const int32_t* __restrict__ selected_blocks, int qi_base, int n_q, int kv_len, int top_blocks,
-    int cr_shift, int cr_mask, int tid, int warp, int lane) {
-    const int max_bm_blks = min(MaxBmBlocks, ((kv_len + cr_mask) >> cr_shift) + 1);
-    const int n_words = (max_bm_blks + 3) >> 2;
-    for (int i = tid; i < n_words; i += k_pf_u8_nt) bitmap[i] = 0u;
+    int cr_shift, int cr_mask, int tid, int warp, int lane, int b_start = 0, int b_count = -1) {
+    constexpr int k_slots = k_pf_u8_htbl_slots;
+    constexpr uint32_t k_slot_mask = static_cast<uint32_t>(k_slots - 1);
+    constexpr int k_hash_shift = 32 - 13;
+    const int n_valid_blks = min(k_gqa_sparse_u8_max_blocks + 1, (kv_len + cr_mask) >> cr_shift);
+    const int chunk_blocks = (b_count >= 0) ? b_count : top_blocks;
+
+    for (int i = tid; i < k_slots; i += k_pf_u8_nt) htbl[i] = 0xFFFFFFFFu;
     if (tid == 0) s_bkt[16] = 0u;
     __syncthreads();
 
     if (warp < n_q) {
         const int32_t* const row =
-            selected_blocks + static_cast<std::size_t>(qi_base + warp) * top_blocks;
+            selected_blocks + static_cast<std::size_t>(qi_base + warp) * top_blocks + b_start;
         const uint32_t bit = 1u << warp;
-        for (int b_ord = lane; b_ord < top_blocks; b_ord += 32) {
+        for (int b_ord = lane; b_ord < chunk_blocks; b_ord += 32) {
             const int blk = row[b_ord];
-            if (blk >= 0 && blk < max_bm_blks) {
-                atomicOr(&bitmap[blk >> 2], bit << ((blk & 3) << 3));
+            if (blk < 0 || blk >= n_valid_blks) continue;
+            const uint32_t tag = static_cast<uint32_t>(blk) << 8;
+            uint32_t slot = (static_cast<uint32_t>(blk) * 2654435761u) >> k_hash_shift;
+            while (true) {
+                const uint32_t cur = atomicCAS(&htbl[slot], 0xFFFFFFFFu, tag | bit);
+                if (cur == 0xFFFFFFFFu) break;
+                if ((cur & ~0xFFu) == tag) {
+                    atomicOr(&htbl[slot], bit);
+                    break;
+                }
+                slot = (slot + 1u) & k_slot_mask;
             }
         }
     }
     __syncthreads();
 
-    for (int base = 0; base < n_words; base += k_pf_u8_nt) {
-        const int wi = base + tid;
-        const uint32_t w = (wi < n_words) ? bitmap[wi] : 0u;
-        if (!__syncthreads_or(w != 0u)) continue;
-        const uint32_t m0 = w & 0xFFu;
-        const uint32_t m1 = (w >> 8) & 0xFFu;
-        const uint32_t m2 = (w >> 16) & 0xFFu;
-        const uint32_t m3 = (w >> 24) & 0xFFu;
-        const uint32_t cnt = (m0 != 0u) + (m1 != 0u) + (m2 != 0u) + (m3 != 0u);
-        uint32_t scan = cnt;
-#pragma unroll
-        for (int off = 1; off < 32; off <<= 1) {
-            const uint32_t prev = __shfl_up_sync(0xFFFFFFFFu, scan, off);
-            if (lane >= off) scan += prev;
-        }
-        if (lane == 31) s_bkt[warp] = scan;
+    for (int base = 0; base < k_slots; base += k_pf_u8_nt) {
+        const uint32_t entry = htbl[base + tid];
+        const bool has = (entry != 0xFFFFFFFFu);
+        if (!__syncthreads_or(has)) continue;
+        const uint32_t bal = __ballot_sync(0xFFFFFFFFu, has);
+        const uint32_t wcnt = __popc(bal);
+        const uint32_t lrank = __popc(bal & ((1u << lane) - 1u));
+        if (lane == 0) s_bkt[warp] = wcnt;
         __syncthreads();
         if (warp == 0) {
             const uint32_t wc = (lane < k_pf_u8_nw) ? s_bkt[lane] : 0u;
@@ -612,17 +618,36 @@ __device__ __forceinline__ int build_sparse_u8_union_list(
             }
         }
         __syncthreads();
-        if (w != 0u) {
-            uint32_t pos = s_bkt[17] + s_bkt[8 + warp] + (scan - cnt);
-            const uint32_t blk0 = static_cast<uint32_t>(wi) << 2;
-            if (m0 != 0u && pos < MaxUnique) u_list[pos++] = (blk0 << 8) | m0;
-            if (m1 != 0u && pos < MaxUnique) u_list[pos++] = ((blk0 + 1u) << 8) | m1;
-            if (m2 != 0u && pos < MaxUnique) u_list[pos++] = ((blk0 + 2u) << 8) | m2;
-            if (m3 != 0u && pos < MaxUnique) u_list[pos++] = ((blk0 + 3u) << 8) | m3;
+        if (has) {
+            const uint32_t pos = s_bkt[17] + s_bkt[8 + warp] + lrank;
+            if (pos < MaxUnique) u_list[pos] = entry;
         }
         __syncthreads();
     }
     const int n_unique = static_cast<int>(min(s_bkt[16], static_cast<uint32_t>(MaxUnique)));
+    if (n_unique > 1) {
+        int pad_n = 1;
+        while (pad_n < n_unique) pad_n <<= 1;
+        for (int i = n_unique + tid; i < pad_n; i += k_pf_u8_nt) u_list[i] = 0xFFFFFFFFu;
+        __syncthreads();
+        for (int k = 2; k <= pad_n; k <<= 1) {
+            for (int j = k >> 1; j > 0; j >>= 1) {
+                for (int i = tid; i < pad_n; i += k_pf_u8_nt) {
+                    const int ixj = i ^ j;
+                    if (ixj > i) {
+                        const uint32_t a = u_list[i];
+                        const uint32_t b = u_list[ixj];
+                        const bool asc = ((i & k) == 0);
+                        if ((a > b) == asc) {
+                            u_list[i] = b;
+                            u_list[ixj] = a;
+                        }
+                    }
+                }
+                __syncthreads();
+            }
+        }
+    }
     const int b_per_sub = 16 >> cr_shift;
     if (n_unique < 2 * b_per_sub) return n_unique;
 
@@ -639,7 +664,7 @@ __device__ __forceinline__ int build_sparse_u8_union_list(
     const int n_hi = static_cast<int>(s_bkt[2]);
     if (n_lo + n_hi < 2 * b_per_sub) return n_unique;
 
-    uint32_t* const tmp = bitmap;
+    uint32_t* const tmp = htbl;
     // One warp ranks the list by ballot: an atomicAdd scatter orders each bucket by a race.
     if (warp == 0) {
         uint32_t pos[3] = {0u, static_cast<uint32_t>(n_both), static_cast<uint32_t>(n_both + n_lo)};
@@ -761,8 +786,8 @@ inline constexpr bool can_group_sparse(const GqaPrefill& args) noexcept {
 }
 
 inline constexpr bool can_group_sparse_u8(const GqaPrefill& args, int kv_len) noexcept {
-    return can_group_sparse(args) && args.pos_dev == nullptr &&
-           (kv_len / args.compress_ratio) < k_pf_u8_max_bm_blocks;
+    return can_group_sparse(args) && args.pos_dev == nullptr && kv_len > 0 &&
+           ((kv_len + args.compress_ratio - 1) / args.compress_ratio) <= k_gqa_sparse_u8_max_blocks;
 }
 
 void launch_gqa_prefill_sparse(const GqaPrefill& args, bool rotate_q_out, int dense_tokens,
@@ -778,8 +803,7 @@ void launch_gqa_prefill_sparse_grouped_bf16_rot(const GqaPrefill& args, const ui
                                                 const uint16_t* v_bf16, int out_kv_heads,
                                                 int kv_len, int gate_hs, int gate_rs,
                                                 float scale_log2e, int g_offset,
-                                                cudaStream_t stream, int tail_tok_bias = 0,
-                                                int bm_blocks_limit = 0);
+                                                cudaStream_t stream, int tail_tok_bias = 0);
 void launch_gqa_prefill_sparse_seal_cached(const GqaPrefill& args, int qi_offset, int qb_n,
                                            int kv_len, int gate_hs, int gate_rs, float scale_log2e,
                                            const uint16_t* d_k_bf16, const uint16_t* d_v_bf16,

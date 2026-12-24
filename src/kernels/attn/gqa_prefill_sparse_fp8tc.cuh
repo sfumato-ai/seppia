@@ -24,7 +24,7 @@ struct GqaSparseU8Fp8Smem {
     static constexpr int k_qmask_off = k_ptok_off + k_pf_u8_kv_tile * 4;
     static constexpr int k_buf_end = k_qmask_off + k_pf_u8_kv_tile * 4;
     static constexpr int k_buf_bytes =
-        k_buf_end > k_pf_u8_max_bm_blocks ? k_buf_end : k_pf_u8_max_bm_blocks;
+        k_buf_end > k_pf_u8_htbl_bytes ? k_buf_end : k_pf_u8_htbl_bytes;
     static constexpr int k_ulist_off = k_buf_bytes;
     static constexpr int k_ulist_bytes = k_pf_u8_max_unique * 4;
     static constexpr int k_bkt_off = k_ulist_off + k_ulist_bytes;
@@ -33,7 +33,7 @@ struct GqaSparseU8Fp8Smem {
 };
 
 static_assert(GqaSparseU8Fp8Smem::k_bytes <= 86016);
-static_assert(GqaSparseU8Fp8Smem::k_buf_bytes >= k_pf_u8_max_bm_blocks);
+static_assert(GqaSparseU8Fp8Smem::k_buf_bytes >= k_pf_u8_htbl_bytes);
 static_assert(GqaSparseU8Fp8Smem::k_tile_bytes >= k_pf_u8_nw * 8 * k_gqa_d);
 static_assert(GqaSparseU8Fp8Smem::k_tile_bytes >= k_pf_u8_nw * 2 * k_gqa_d * sizeof(float));
 
@@ -75,7 +75,7 @@ gqa_prefill_sparse_grouped_u8_fp8tc_kernel(
 
     const int cr_shift = __ffs(compress_ratio) - 1;
     const int cr_mask = compress_ratio - 1;
-    const int n_unique = build_sparse_u8_union_list<k_pf_u8_max_bm_blocks, k_pf_u8_max_unique>(
+    const int n_unique = build_sparse_u8_union_list<k_pf_u8_max_unique>(
         reinterpret_cast<uint32_t*>(s_k), u_list, s_bkt, selected_blocks, qi_base, n_q, kv_len,
         top_blocks, cr_shift, cr_mask, tid, warp, lane);
 

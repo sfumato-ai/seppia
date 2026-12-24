@@ -11,7 +11,6 @@ inline constexpr int k_i8_nw = k_pf_u8_nw;
 inline constexpr int k_i8_nt = k_pf_u8_nt;
 inline constexpr int k_i8_kv_tile = 32;
 inline constexpr int k_i8_subs = k_i8_kv_tile / 16;
-inline constexpr int k_i8_max_bm_blocks = k_gqa_i8tc_max_bm_blocks;
 inline constexpr int k_i8_max_unique = k_pf_u8_max_unique;
 inline constexpr float k_i8_skip_log2_thresh = -24.0f;
 
@@ -35,7 +34,7 @@ struct GqaSparseU8I8Smem {
     static constexpr int k_qb_tail_off = k_sc_off + k_sc_bytes;
     static constexpr int k_qb_tail_bytes = k_i8_nt * 8;
     static constexpr int k_active_bytes = k_qb_tail_off + k_qb_tail_bytes;
-    static constexpr int k_bkt_off = k_i8_max_bm_blocks;
+    static constexpr int k_bkt_off = k_pf_u8_htbl_bytes;
     static constexpr int k_bkt_bytes = 32 * 4;
     static constexpr int k_init_bytes = k_bkt_off + k_bkt_bytes;
     static constexpr int k_buf_bytes =
@@ -46,7 +45,7 @@ struct GqaSparseU8I8Smem {
 };
 
 // Keeps 2 CTAs/SM resident within the 100 KB SMEM carveout on sm_86/sm_89/sm_120 (+1 KB sm_120).
-static_assert(k_i8_max_bm_blocks <= GqaSparseU8I8Smem::k_buf_bytes);
+static_assert(k_pf_u8_htbl_bytes <= GqaSparseU8I8Smem::k_buf_bytes);
 static_assert(GqaSparseU8I8Smem::k_bytes <= 50176);
 static_assert(GqaSparseU8I8Smem::k_k_bytes + GqaSparseU8I8Smem::k_v_bytes >=
               k_i8_nw * 8 * k_gqa_d);
@@ -151,7 +150,7 @@ gqa_prefill_sparse_grouped_u8_i8tc_kernel(
 
     const int cr_shift = __ffs(compress_ratio) - 1;
     const int cr_mask = compress_ratio - 1;
-    const int n_unique = build_sparse_u8_union_list<k_i8_max_bm_blocks, k_i8_max_unique>(
+    const int n_unique = build_sparse_u8_union_list<k_i8_max_unique>(
         reinterpret_cast<uint32_t*>(smc), u_list, s_bkt, selected_blocks, qi_base, n_q, kv_len,
         top_blocks, cr_shift, cr_mask, tid, warp, lane);
     __syncthreads();

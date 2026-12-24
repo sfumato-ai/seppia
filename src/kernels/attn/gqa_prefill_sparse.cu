@@ -877,8 +877,7 @@ gqa_prefill_sparse_grouped_u8_tc_kernel(
     int pos0, int total_tokens, int kv_len, const int32_t* __restrict__ selected_blocks,
     int top_blocks, int compress_ratio, float scale_log2e, uint16_t* __restrict__ out,
     int kv_head_offset, const int32_t* __restrict__ block_table, int max_pages,
-    const int32_t* __restrict__ res_table, int res_table_pages, int tail_tok_bias = 0,
-    int bm_blocks_limit = 0) {
+    const int32_t* __restrict__ res_table, int res_table_pages, int tail_tok_bias = 0) {
     using S = GqaSparseGroupedU8Smem<Tag::k_is_seal>;
     extern __shared__ __align__(128) char smc[];
 
@@ -902,9 +901,8 @@ gqa_prefill_sparse_grouped_u8_tc_kernel(
 
     const int cr_shift = __ffs(compress_ratio) - 1;
     const int cr_mask = compress_ratio - 1;
-    const int bm_kv_len = bm_blocks_limit > 0 ? (bm_blocks_limit << cr_shift) : kv_len;
-    const int n_unique = build_sparse_u8_union_list<k_pf_u8_max_bm_blocks, k_pf_u8_max_unique>(
-        reinterpret_cast<uint32_t*>(s_k), u_list, s_bkt, selected_blocks, qi_base, n_q, bm_kv_len,
+    const int n_unique = build_sparse_u8_union_list<k_pf_u8_max_unique>(
+        reinterpret_cast<uint32_t*>(s_k), u_list, s_bkt, selected_blocks, qi_base, n_q, kv_len,
         top_blocks, cr_shift, cr_mask, tid, warp, lane);
 
     {
@@ -1444,8 +1442,8 @@ void run_gqa_prefill_sparse_impl(const GqaPrefill& args, int dense_tokens, int s
             if (cc >= 80) {
                 perf::state().note(
                     "gqa_i8tc_fallback",
-                    "gqa_prefill_sparse int8 fell back to BF16-dequant u8 (kv_len > 129024 or "
-                    "unsupported shape)");
+                    "gqa_prefill_sparse int8 fell back to BF16-dequant u8 (unsupported shape or "
+                    "block limit exceeded)");
             }
         }
         constexpr std::size_t k_smem =
@@ -1578,14 +1576,9 @@ void launch_gqa_prefill_sparse_grouped_bf16_rot(const GqaPrefill& args, const ui
                                                 const uint16_t* v_bf16, int out_kv_heads,
                                                 int kv_len, int gate_hs, int gate_rs,
                                                 float scale_log2e, int g_offset,
-                                                cudaStream_t stream, int tail_tok_bias,
-                                                int bm_blocks_limit) {
+                                                cudaStream_t stream, int tail_tok_bias) {
     const int q_groups = (args.shape.gqa() + 7) / 8;
-    const bool use_u8 =
-        (bm_blocks_limit > 0)
-            ? (can_group_sparse(args) && args.pos_dev == nullptr &&
-               bm_blocks_limit < k_pf_u8_max_bm_blocks && args.tokens >= k_pf_u8_nw)
-            : can_group_sparse_u8(args, kv_len);
+    const bool use_u8 = can_group_sparse_u8(args, kv_len) && args.tokens >= k_pf_u8_nw;
     if (use_u8) {
         constexpr std::size_t k_smem =
             static_cast<std::size_t>(GqaSparseGroupedU8Smem<false>::k_bytes);
@@ -1600,8 +1593,8 @@ void launch_gqa_prefill_sparse_grouped_bf16_rot(const GqaPrefill& args, const ui
                 gate_hs, gate_rs, k_bf16, v_bf16, nullptr, nullptr, nullptr, nullptr, nullptr,
                 args.shape.q_heads, args.shape.kv_heads, out_kv_heads, 0, args.pos0, args.tokens,
                 kv_len, args.selected_blocks, args.top_blocks, args.compress_ratio, scale_log2e,
-                static_cast<uint16_t*>(args.out), g_offset, nullptr, 0, nullptr, 0, tail_tok_bias,
-                bm_blocks_limit);
+                static_cast<uint16_t*>(args.out), g_offset, nullptr, 0, nullptr, 0,
+                tail_tok_bias);
         CUDA_CHECK(cudaGetLastError());
         return;
     }

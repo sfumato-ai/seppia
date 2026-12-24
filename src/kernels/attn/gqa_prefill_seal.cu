@@ -612,7 +612,7 @@ bool run_seal_sparse_unpack_prefill(const GqaPrefill& args, int kv_len, int gate
 
                     launch_gqa_prefill_sparse_grouped_bf16_rot(
                         sub, d_k_bf16, d_v_bf16, plan.out_kv_heads, kv_len, gate_hs, gate_rs,
-                        scale_log2e, g, stream, tail_tok_base, plan.max_slots);
+                        scale_log2e, g, stream, tail_tok_base);
                 }
             }
             return true;

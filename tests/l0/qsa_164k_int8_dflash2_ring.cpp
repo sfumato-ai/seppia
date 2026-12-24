@@ -939,8 +939,8 @@ void test_gqa_prefill_sparse_int8_129k_to_164k_fallback(const GpuContext& gpu) {
     };
     const std::array<Case, 3> cases = {{
         {129024, false, false},
-        {156032, true, false},
-        {167936, true, true},
+        {156032, false, false},
+        {167936, false, true},
     }};
 
     for (const Case& cs : cases) {

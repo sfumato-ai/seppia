@@ -2085,7 +2085,8 @@ void test_gqa_prefill_sparse_i8tc_vs_fp64_oracle(const GpuContext& gpu, bool fas
     probe.compress_ratio = 4;
     probe.shape = k_shape;
     SEPPIA_TEST_CHECK(attn::can_group_sparse_u8_i8(probe, 129024));
-    SEPPIA_TEST_CHECK(!attn::can_group_sparse_u8_i8(probe, 129025));
+    SEPPIA_TEST_CHECK(attn::can_group_sparse_u8_i8(probe, 129025));
+    SEPPIA_TEST_CHECK(attn::can_group_sparse_u8_i8(probe, 1048576));
     probe.pos_dev = &dummy_pos;
     SEPPIA_TEST_CHECK(!attn::can_group_sparse_u8_i8(probe, 129024));
 
@@ -2120,7 +2121,7 @@ void test_gqa_prefill_sparse_i8tc_vs_fp64_oracle(const GpuContext& gpu, bool fas
         for (const auto& [tag, cnt] : perf::state().snapshot_notes()) {
             if (tag == "gqa_i8tc_fallback" && cnt > 0) saw_fallback = true;
         }
-        SEPPIA_TEST_CHECK(saw_fallback);
+        SEPPIA_TEST_CHECK(!saw_fallback);
     }
     std::printf("  gqa_prefill_sparse_i8tc_vs_fp64_oracle (fast=%d): PASS\n", int(fast));
 }
@@ -3987,6 +3988,102 @@ void test_qsa_select_dynamic_aux_and_visit_table(const GpuContext& gpu) {
     }
 }
 
+void test_gqa_prefill_sparse_long_ctx_300k_1m_i8_fp8(const GpuContext& gpu) {
+    VramScope vram;
+    {
+        Rng rng(0x5761000ULL);
+        constexpr int k_phys_pages = 256;
+        constexpr int k_phys_tokens = k_phys_pages * attn::k_kv_page_tokens;
+        constexpr int k_cr = 4;
+        constexpr int k_top = 64;
+        constexpr int k_budget = k_top * k_cr;
+        constexpr int k_tokens = 16;
+
+        const auto kh = randn_bf16(rng, static_cast<std::size_t>(k_phys_tokens) * k_hkv * k_d, 0.35);
+        const auto vh = randn_bf16(rng, static_cast<std::size_t>(k_phys_tokens) * k_hkv * k_d, 0.35);
+        const auto qh = randn_bf16(rng, static_cast<std::size_t>(k_tokens) * k_hq * k_d, 0.35);
+        DeviceArray<uint16_t> d_k_in(to_bf16(kh)), d_v_in(to_bf16(vh)), d_q(to_bf16(qh));
+
+        for (const int kv_len : {300032, 1048576}) {
+            const int pos0 = kv_len - k_tokens;
+            const int max_pages = kv_len / attn::k_kv_page_tokens;
+            const int n_pool_blocks = pos0 / k_cr;
+            std::vector<int32_t> h_bt(static_cast<std::size_t>(max_pages));
+            for (int p = 0; p < max_pages; ++p) {
+                h_bt[static_cast<std::size_t>(p)] = p % k_phys_pages;
+            }
+            DeviceArray<int32_t> d_bt(h_bt);
+
+            std::vector<int32_t> h_sel(static_cast<std::size_t>(k_tokens) * k_top);
+            const int stride = std::max(1, n_pool_blocks / (k_top + 8));
+            for (int qi = 0; qi < k_tokens; ++qi) {
+                const int base = (qi * 13) % stride;
+                for (int b = 0; b < k_top; ++b) {
+                    const int blk = std::min(n_pool_blocks - 1, base + b * stride);
+                    h_sel[static_cast<std::size_t>(qi) * k_top + b] = blk;
+                }
+            }
+            DeviceArray<int32_t> d_sel(h_sel);
+            DeviceArray<int64_t> d_pos(std::vector<int64_t>{static_cast<int64_t>(pos0)});
+
+            for (const kv::Format fmt : {kv::Format::int8, kv::Format::fp8}) {
+                PackedKv pkv(fmt, k_phys_tokens);
+                pkv.pack(gpu, fmt, d_k_in.get(), d_v_in.get(), k_phys_tokens, 0);
+
+                DeviceArray<uint16_t> d_out_tc(static_cast<std::size_t>(k_tokens) * k_hq * k_d);
+                DeviceArray<uint16_t> d_out_ref(d_out_tc.count());
+
+                attn::GqaPrefill pf{};
+                pf.q = d_q.get();
+                pf.format = fmt;
+                pkv.bind(pf);
+                pf.tokens = k_tokens;
+                pf.pos0 = pos0;
+                pf.kv_len = kv_len;
+                pf.selected_blocks = d_sel.get();
+                pf.top_blocks = k_top;
+                pf.compress_ratio = k_cr;
+                pf.budget_tokens = k_budget;
+                pf.out = d_out_tc.get();
+                pf.shape = k_shape;
+                pf.block_table = d_bt.get();
+                pf.max_pages = max_pages;
+
+                {
+                    perf::RequestScope scope;
+                    attn::gqa_prefill(pf, gpu.stream.get());
+                    gpu.sync();
+                    int fb_hits = 0;
+                    for (int i = 0; i < scope.note_count; ++i) {
+                        if (scope.notes[static_cast<std::size_t>(i)].tag == "gqa_i8tc_fallback") {
+                            ++fb_hits;
+                        }
+                    }
+                    SEPPIA_TEST_EQ(fb_hits, 0);
+                }
+
+                // Compare against pos_dev != nullptr 4-warp BF16-dequant reference.
+                attn::GqaPrefill ref_pf = pf;
+                ref_pf.pos0 = 0;
+                ref_pf.pos_dev = d_pos.get();
+                ref_pf.out = d_out_ref.get();
+                attn::gqa_prefill(ref_pf, gpu.stream.get());
+                gpu.sync();
+
+                const auto got = bf16_download(d_out_tc);
+                const auto ref = bf16_download(d_out_ref);
+                const double rl2 = rel_l2(got, to_f64(ref));
+                const double cos = cosine(got, to_f64(ref));
+                const double max_rel = (fmt == kv::Format::fp8) ? 0.035 : 0.015;
+                std::printf("  gqa_prefill_sparse_long_ctx %s kv_len=%d rel_l2=%.5f cos=%.6f\n",
+                            std::string(kv::name_of(fmt)).c_str(), kv_len, rl2, cos);
+                SEPPIA_TEST_CHECK(rl2 < max_rel && cos > 0.999);
+            }
+        }
+    }
+    vram.check_clean("gqa_prefill_sparse_long_ctx_300k_1m_i8_fp8");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -4001,6 +4098,7 @@ int main(int argc, char** argv) {
         test_qsa_radix_tie_shortcircuit_deterministic(gpu);
         test_qsa_wave_r6a_dispatch_and_slots(gpu, fast);
         test_qsa_select_dynamic_aux_and_visit_table(gpu);
+        test_gqa_prefill_sparse_long_ctx_300k_1m_i8_fp8(gpu);
         if (fast) return;
 
         struct DenseCase { kv::Format fmt; int ctx, m; bool gate, inter, pos_dev; uint64_t seed; };

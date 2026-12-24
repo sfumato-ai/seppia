@@ -103,17 +103,17 @@ void test_gqa_i8tc_sparse_boundary_and_u16_stride() {
     args.selected_blocks = &dummy_sel;
     args.shape = attn::GqaShape{16, 2, 256};
 
-    constexpr int k_i8tc_max_tokens = attn::k_gqa_i8tc_max_bm_blocks * attn::k_qsa_compress_ratio;
-    SEPPIA_TEST_EQ(k_i8tc_max_tokens, 129024);
-
+    SEPPIA_TEST_CHECK(attn::k_gqa_sparse_u8_max_blocks >= 262144);
     SEPPIA_TEST_CHECK(attn::can_group_sparse_u8_i8(args, 32768));
     SEPPIA_TEST_CHECK(attn::can_group_sparse_u8_i8(args, 65536));
-    SEPPIA_TEST_CHECK(attn::can_group_sparse_u8_i8(args, k_i8tc_max_tokens));
-    SEPPIA_TEST_CHECK(!attn::can_group_sparse_u8_i8(args, k_i8tc_max_tokens + 1));
-    SEPPIA_TEST_CHECK(!attn::can_group_sparse_u8_i8(args, 131072));
-    SEPPIA_TEST_CHECK(!attn::can_group_sparse_u8_i8(args, 156000));
-    SEPPIA_TEST_CHECK(!attn::can_group_sparse_u8_i8(args, 163840));
-    SEPPIA_TEST_CHECK(!attn::can_group_sparse_u8_i8(args, 167936));
+    SEPPIA_TEST_CHECK(attn::can_group_sparse_u8_i8(args, 129024));
+    SEPPIA_TEST_CHECK(attn::can_group_sparse_u8_i8(args, 129025));
+    SEPPIA_TEST_CHECK(attn::can_group_sparse_u8_i8(args, 131072));
+    SEPPIA_TEST_CHECK(attn::can_group_sparse_u8_i8(args, 156000));
+    SEPPIA_TEST_CHECK(attn::can_group_sparse_u8_i8(args, 163840));
+    SEPPIA_TEST_CHECK(attn::can_group_sparse_u8_i8(args, 167936));
+    SEPPIA_TEST_CHECK(attn::can_group_sparse_u8_i8(args, 262144));
+    SEPPIA_TEST_CHECK(attn::can_group_sparse_u8_i8(args, 1048576));
 
     args.pos_dev = &dummy_pos;
     SEPPIA_TEST_CHECK(!attn::can_group_sparse_u8_i8(args, 65536));
