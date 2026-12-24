@@ -12,6 +12,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <type_traits>
 
 namespace seppia::kernels::moe {
 namespace {
@@ -46,10 +47,11 @@ exl3_moe_prefill_rot_x_kernel(const __nv_bfloat16* __restrict__ x,
     store_f16x4(xh + static_cast<std::size_t>(row) * hidden + k, v);
 }
 
-template <int K, bool Nongated, bool Softcap>
+template <int K, bool Nongated, bool Softcap, bool SharedSuh>
 __global__ void __launch_bounds__(256, 2)
 exl3_moe_prefill_gu_v2_kernel(const uint32_t* __restrict__ w13,
-                              const __half* __restrict__ xh,
+                              const void* __restrict__ x_in,
+                              const __half* __restrict__ w13_suh,
                               const __half* __restrict__ w13_svh,
                               const __half* __restrict__ w2_suh,
                               RouteWork work, __half* __restrict__ act_xh,
@@ -57,8 +59,8 @@ exl3_moe_prefill_gu_v2_kernel(const uint32_t* __restrict__ w13,
                               int hidden, int inter, float act_clamp) {
     static_assert(K == 2 || K == 3 || K == 4);
     static_assert(!(Nongated && Softcap));
-    constexpr int k_bm = 64;
-    constexpr int k_mt = 4;
+    constexpr int k_bm = (SharedSuh || Nongated) ? 64 : 32;
+    constexpr int k_mt = k_bm >> 4;
     constexpr int k_tw = tile_words<K>();
     constexpr int k_half_u32 = 2 * 8 * k_tw;
     constexpr int k_half_u4 = k_half_u32 / 4;
@@ -78,11 +80,17 @@ exl3_moe_prefill_gu_v2_kernel(const uint32_t* __restrict__ w13,
     const int g = lane >> 2;
     const int t = lane & 3;
 
+    struct PipeShared {
+        __half sA[3][k_bm][32];
+        uint32_t sW[3][k_ring_u32];
+    };
+    struct PipePerExpert {
+        __half sA[k_red_halves][k_bm][128];
+        uint32_t sW[3][k_ring_u32];
+    };
+    using Pipe = std::conditional_t<SharedSuh, PipeShared, PipePerExpert>;
     union Smem {
-        struct {
-            __half sA[3][k_bm][32];
-            uint32_t sW[3][k_ring_u32];
-        } p;
+        Pipe p;
         float red[k_red_halves][8][128];
     };
     __shared__ __align__(16) Smem sm;
@@ -100,7 +108,8 @@ exl3_moe_prefill_gu_v2_kernel(const uint32_t* __restrict__ w13,
     const bool do_load_w = Nongated ? (tid < k_half_u4) : (load_lane < k_half_u4);
     const int w_dst_u32 = (load_up ? k_half_u32 : 0) + load_lane * 4;
     const uint32_t* w_base = w13 + e_off + (load_up ? mat_words : std::size_t{0}) + load_lane * 4;
-    const __half* dummy_x = xh;
+    const auto* xh = static_cast<const __half*>(x_in);
+    const auto* x_bf16 = static_cast<const __nv_bfloat16*>(x_in);
 
     const int a_row = tid >> 2;
     const int a_c8 = tid & 3;
@@ -125,10 +134,15 @@ exl3_moe_prefill_gu_v2_kernel(const uint32_t* __restrict__ w13,
         }
         __syncthreads();
 
-        const int tok = tok_sh[a_row];
-        const int a_src_bytes = (tok >= 0) ? 16 : 0;
-        const __half* a_row_ptr =
-            (tok >= 0) ? (xh + static_cast<std::size_t>(tok) * hidden + a_c8 * 8) : dummy_x;
+        int tok = -1;
+        int a_src_bytes = 0;
+        const __half* a_row_ptr = xh;
+        if constexpr (SharedSuh) {
+            tok = tok_sh[a_row];
+            a_src_bytes = (tok >= 0) ? 16 : 0;
+            a_row_ptr =
+                (tok >= 0) ? (xh + static_cast<std::size_t>(tok) * hidden + a_c8 * 8) : xh;
+        }
 
         float acc_g[k_mt][2][4];
         float acc_u[k_mt][2][4];
@@ -150,8 +164,10 @@ exl3_moe_prefill_gu_v2_kernel(const uint32_t* __restrict__ w13,
 #pragma unroll
         for (int st = 0; st < 2; ++st) {
             if (st < k_steps) {
-                cp_async16(&sm.p.sA[st][a_row][a_dst_col],
-                           a_row_ptr + (tok >= 0 ? st * 32 : 0), a_src_bytes);
+                if constexpr (SharedSuh) {
+                    cp_async16(&sm.p.sA[st][a_row][a_dst_col],
+                               a_row_ptr + (tok >= 0 ? st * 32 : 0), a_src_bytes);
+                }
                 if (do_load_w) {
                     cp_async16(sm.p.sW[st] + w_dst_u32,
                                w_base + static_cast<std::size_t>(st) * k_half_u32, 16);
@@ -167,14 +183,62 @@ exl3_moe_prefill_gu_v2_kernel(const uint32_t* __restrict__ w13,
             const int nxt = i + 2;
             if (nxt < k_steps) {
                 const int ns = nxt % 3;
-                cp_async16(&sm.p.sA[ns][a_row][a_dst_col],
-                           a_row_ptr + (tok >= 0 ? nxt * 32 : 0), a_src_bytes);
+                if constexpr (SharedSuh) {
+                    cp_async16(&sm.p.sA[ns][a_row][a_dst_col],
+                               a_row_ptr + (tok >= 0 ? nxt * 32 : 0), a_src_bytes);
+                }
                 if (do_load_w) {
                     cp_async16(sm.p.sW[ns] + w_dst_u32,
                                w_base + static_cast<std::size_t>(nxt) * k_half_u32, 16);
                 }
             }
             cp_async_commit();  // Unconditional commit keeps cp.async wait_group depth balanced on tail steps.
+
+            if constexpr (!SharedSuh) {
+                if ((i & 3) == 0) {
+                    const int k128 = (i >> 2) * 128;
+                    float sg_suh[4];
+                    load_f16x4(w13_suh +
+                                   (static_cast<std::size_t>(e) * (Nongated ? 1u : 2u)) * hidden +
+                                   k128 + 4 * lane,
+                               sg_suh);
+                    float su_suh[4];
+                    if constexpr (!Nongated) {
+                        load_f16x4(w13_suh + (static_cast<std::size_t>(e) * 2u + 1u) * hidden +
+                                       k128 + 4 * lane,
+                                   su_suh);
+                    }
+                    for (int r = wn; r < k_bm; r += 8) {
+                        if (r < cnt) {
+                            float xraw[4];
+                            load_bf16x4(x_bf16 + static_cast<std::size_t>(tok_sh[r]) * hidden +
+                                            k128 + 4 * lane,
+                                        xraw);
+                            float vg[4];
+#pragma unroll
+                            for (int j = 0; j < 4; ++j) vg[j] = xraw[j] * sg_suh[j];
+                            fwht128(vg, lane);
+#pragma unroll
+                            for (int j = 0; j < 4; ++j) vg[j] *= k_had_scale;
+                            store_f16x4(&sm.p.sA[0][r][4 * lane], vg);
+                            if constexpr (!Nongated) {
+                                float vu[4];
+#pragma unroll
+                                for (int j = 0; j < 4; ++j) vu[j] = xraw[j] * su_suh[j];
+                                fwht128(vu, lane);
+#pragma unroll
+                                for (int j = 0; j < 4; ++j) vu[j] *= k_had_scale;
+                                store_f16x4(&sm.p.sA[1][r][4 * lane], vu);
+                            }
+                        } else {
+                            const float z4[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+                            store_f16x4(&sm.p.sA[0][r][4 * lane], z4);
+                            if constexpr (!Nongated) store_f16x4(&sm.p.sA[1][r][4 * lane], z4);
+                        }
+                    }
+                    __syncthreads();
+                }
+            }
 
             const int cs = i % 3;
 #pragma unroll
@@ -185,17 +249,35 @@ exl3_moe_prefill_gu_v2_kernel(const uint32_t* __restrict__ w13,
                 if constexpr (!Nongated) {
                     smem_decode_mcg<K>(sm.p.sW[cs] + k_half_u32 + toff, lane, bu0, bu1);
                 }
-                const int coff = (kk == 0) ? lm_col0 : lm_col1;
+                if constexpr (SharedSuh) {
+                    const int coff = (kk == 0) ? lm_col0 : lm_col1;
 #pragma unroll
-                for (int mt = 0; mt < k_mt; ++mt) {
-                    if (mt * 16 < cnt) {
-                        uint32_t xv[4];
-                        ldmatrix_x4(xv, &sm.p.sA[cs][mt * 16 + lm_r][coff]);
-                        mma_m16n8k16_f16(acc_g[mt][0], xv, bg0);
-                        mma_m16n8k16_f16(acc_g[mt][1], xv, bg1);
-                        if constexpr (!Nongated) {
-                            mma_m16n8k16_f16(acc_u[mt][0], xv, bu0);
-                            mma_m16n8k16_f16(acc_u[mt][1], xv, bu1);
+                    for (int mt = 0; mt < k_mt; ++mt) {
+                        if (mt * 16 < cnt) {
+                            uint32_t xv[4];
+                            ldmatrix_x4(xv, &sm.p.sA[cs][mt * 16 + lm_r][coff]);
+                            mma_m16n8k16_f16(acc_g[mt][0], xv, bg0);
+                            mma_m16n8k16_f16(acc_g[mt][1], xv, bg1);
+                            if constexpr (!Nongated) {
+                                mma_m16n8k16_f16(acc_u[mt][0], xv, bu0);
+                                mma_m16n8k16_f16(acc_u[mt][1], xv, bu1);
+                            }
+                        }
+                    }
+                } else {
+                    const int k_off = ((i & 3) * 2 + kk) * 16 + lm_c8 * 8;
+#pragma unroll
+                    for (int mt = 0; mt < k_mt; ++mt) {
+                        if (mt * 16 < cnt) {
+                            uint32_t xv[4];
+                            ldmatrix_x4(xv, &sm.p.sA[0][mt * 16 + lm_r][k_off]);
+                            mma_m16n8k16_f16(acc_g[mt][0], xv, bg0);
+                            mma_m16n8k16_f16(acc_g[mt][1], xv, bg1);
+                            if constexpr (!Nongated) {
+                                ldmatrix_x4(xv, &sm.p.sA[1][mt * 16 + lm_r][k_off]);
+                                mma_m16n8k16_f16(acc_u[mt][0], xv, bu0);
+                                mma_m16n8k16_f16(acc_u[mt][1], xv, bu1);
+                            }
                         }
                     }
                 }
@@ -448,6 +530,24 @@ exl3_moe_prefill_down_v2_kernel(const uint32_t* __restrict__ w2,
     }
 }
 
+template <int K, bool SharedSuh>
+void launch_exl3_prefill_gu_mode(bool nongated, bool softcap, dim3 grid, const uint32_t* w13,
+                                 const void* x_in, const __half* w13_suh, const __half* svh,
+                                 const __half* w2_suh, const RouteWork& work, __half* out_xh,
+                                 __nv_bfloat16* out_bf, int hidden, int inter, float act_clamp,
+                                 cudaStream_t stream) {
+    if (nongated) {
+        exl3_moe_prefill_gu_v2_kernel<K, true, false, SharedSuh><<<grid, 256, 0, stream>>>(
+            w13, x_in, w13_suh, svh, w2_suh, work, out_xh, out_bf, hidden, inter, act_clamp);
+    } else if (softcap) {
+        exl3_moe_prefill_gu_v2_kernel<K, false, true, SharedSuh><<<grid, 256, 0, stream>>>(
+            w13, x_in, w13_suh, svh, w2_suh, work, out_xh, out_bf, hidden, inter, act_clamp);
+    } else {
+        exl3_moe_prefill_gu_v2_kernel<K, false, false, SharedSuh><<<grid, 256, 0, stream>>>(
+            w13, x_in, w13_suh, svh, w2_suh, work, out_xh, out_bf, hidden, inter, act_clamp);
+    }
+}
+
 }  // namespace
 
 bool exl3_prefill_v2_supported(const Expert& expert, const Shape& shape) noexcept {
@@ -462,7 +562,7 @@ bool exl3_prefill_v2_supported(const Expert& expert, const Shape& shape) noexcep
         return false;
     }
     if (expert.exl3_codebook != static_cast<uint8_t>(Exl3Codebook::mcg)) return false;
-    constexpr uint8_t k_req = k_exl3_flag_shared_w13_suh | k_exl3_flag_moe_strips;
+    constexpr uint8_t k_req = k_exl3_flag_moe_strips;
     if ((expert.exl3_flags & k_req) != k_req) return false;
     return shape.hidden > 0 && shape.inter > 0 && (shape.hidden % 128) == 0 &&
            (shape.inter % 128) == 0;
@@ -501,23 +601,23 @@ void exl3_wgemm_gate_up_v2(const Expert& expert, const uint16_t* xh_f16, int tok
     const int row_tiles = (tokens * s.top_k + tr - 1) / tr + s.experts;
     const dim3 grid(static_cast<unsigned>(s.inter >> 7), static_cast<unsigned>(row_tiles));
     auto* w13 = static_cast<const uint32_t*>(expert.w13);
-    auto* xh = reinterpret_cast<const __half*>(xh_f16);
+    auto* w13_suh = static_cast<const __half*>(expert.w13_scale);
     auto* svh = static_cast<const __half*>(expert.w13_svh);
     auto* w2_suh = static_cast<const __half*>(expert.w2_scale);
     auto* out_xh = reinterpret_cast<__half*>(act_xh_f16);
     auto* out_bf = reinterpret_cast<__nv_bfloat16*>(opt_act_bf16);
     const bool nongated = (expert.gate_up == GateUpLayout::nongated);
+    const bool shared_suh = (expert.exl3_flags & k_exl3_flag_shared_w13_suh) != 0u;
     detail::dispatch_exl3_moe_bits(expert.exl3_w13_bits, [&](auto k_tag) {
         constexpr int K = decltype(k_tag)::value;
-        if (nongated) {
-            exl3_moe_prefill_gu_v2_kernel<K, true, false><<<grid, 256, 0, stream>>>(
-                w13, xh, svh, w2_suh, work, out_xh, out_bf, s.hidden, s.inter, s.act_clamp);
-        } else if (s.softcap_act) {
-            exl3_moe_prefill_gu_v2_kernel<K, false, true><<<grid, 256, 0, stream>>>(
-                w13, xh, svh, w2_suh, work, out_xh, out_bf, s.hidden, s.inter, s.act_clamp);
+        if (shared_suh) {
+            launch_exl3_prefill_gu_mode<K, true>(nongated, s.softcap_act, grid, w13, xh_f16,
+                                                 w13_suh, svh, w2_suh, work, out_xh, out_bf,
+                                                 s.hidden, s.inter, s.act_clamp, stream);
         } else {
-            exl3_moe_prefill_gu_v2_kernel<K, false, false><<<grid, 256, 0, stream>>>(
-                w13, xh, svh, w2_suh, work, out_xh, out_bf, s.hidden, s.inter, s.act_clamp);
+            launch_exl3_prefill_gu_mode<K, false>(nongated, s.softcap_act, grid, w13, xh_f16,
+                                                  w13_suh, svh, w2_suh, work, out_xh, out_bf,
+                                                  s.hidden, s.inter, s.act_clamp, stream);
         }
     });
     CUDA_CHECK(cudaGetLastError());

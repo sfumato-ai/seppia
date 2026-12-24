@@ -139,7 +139,7 @@ constexpr bool supports_exl3_v2_decode_shape(const weights::Expert& expert,
         return false;
     }
     if (expert.exl3_codebook != static_cast<uint8_t>(Exl3Codebook::mcg)) return false;
-    constexpr uint8_t k_req = k_exl3_flag_shared_w13_suh | k_exl3_flag_moe_strips;
+    constexpr uint8_t k_req = k_exl3_flag_moe_strips;
     if ((expert.exl3_flags & k_req) != k_req) return false;
     if (shape.hidden <= 0 || shape.inter <= 0 || (shape.hidden % 128) != 0 ||
         (shape.inter % 128) != 0) {

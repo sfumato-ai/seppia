@@ -1325,23 +1325,28 @@ class Loader {
 
                 uploader_.read_host_batch(suh_reads);
                 const std::byte* ref_suh = exl3_suh_buf_.data();
+                bool shared_w13_suh = true;
                 for (std::size_t i = 1; i < e_cnt * 2u; ++i) {
-                    SEPPIA_CHECK(
-                        std::memcmp(ref_suh, exl3_suh_buf_.data() + i * gu_suh_b, gu_suh_b) == 0,
-                        "qwen4 load: EXL3 MoE requires shared gate/up suh across experts");
+                    if (std::memcmp(ref_suh, exl3_suh_buf_.data() + i * gu_suh_b, gu_suh_b) != 0) {
+                        shared_w13_suh = false;
+                        break;
+                    }
                 }
-                const std::size_t w13_suh_alloc_b = gu_suh_b;
+                const std::size_t w13_suh_alloc_b =
+                    shared_w13_suh ? gu_suh_b : (e_cnt * 2u * gu_suh_b);
                 if (on_host) {
-                    cuda::PinnedHost& m_suh = alloc_host(gu_suh_b, pfx + "w13.suh");
-                    std::memcpy(m_suh.data(), ref_suh, gu_suh_b);
+                    cuda::PinnedHost& m_suh = alloc_host(w13_suh_alloc_b, pfx + "w13.suh");
+                    std::memcpy(m_suh.data(), ref_suh, w13_suh_alloc_b);
                     ex.w13_scale = m_suh.device_ptr();
                 } else {
-                    void* d_suh = heap_.alloc(gu_suh_b, 256);
-                    host_stage_.stage_bytes(d_suh, ref_suh, gu_suh_b, uploader_, stream_);
+                    void* d_suh = heap_.alloc(w13_suh_alloc_b, 256);
+                    host_stage_.stage_bytes(d_suh, ref_suh, w13_suh_alloc_b, uploader_, stream_);
                     ex.w13_scale = d_suh;
                 }
-                ex.exl3_flags |= weights::k_exl3_flag_shared_w13_suh;
-                ++exl3_shared_suh_layers_;
+                if (shared_w13_suh) {
+                    ex.exl3_flags |= weights::k_exl3_flag_shared_w13_suh;
+                    ++exl3_shared_suh_layers_;
+                }
 
                 ex.w13_format = weights::ExpertFormat::exl3;
                 ex.w2_format = weights::ExpertFormat::exl3;

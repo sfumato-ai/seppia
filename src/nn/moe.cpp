@@ -368,12 +368,17 @@ void run_prefill_routed_impl(const MoE& self, Ctx& c, Tensor<const __nv_bfloat16
     }
     auto* act_u16 = reinterpret_cast<std::uint16_t*>(act.data);
     if (use_exl3_v2 && !reserve_cache) {
-        auto xh_buf = c.alloc<std::uint16_t>(tokens, self.shape.hidden);
+        const bool shared_suh =
+            (self.experts.exl3_flags & weights::k_exl3_flag_shared_w13_suh) != 0u;
+        Tensor<std::uint16_t> xh_buf{};
+        if (shared_suh) xh_buf = c.alloc<std::uint16_t>(tokens, self.shape.hidden);
         if (!c.is_measuring()) {
-            kernels::moe::exl3_prefill_rot_x(x_u16, tokens, self.experts.w13_scale, xh_buf.data,
-                                             self.shape.hidden, c.stream);
-            kernels::moe::exl3_wgemm_gate_up_v2(self.experts, xh_buf.data, tokens, work, act_u16,
-                                                c.stream);
+            if (shared_suh) {
+                kernels::moe::exl3_prefill_rot_x(x_u16, tokens, self.experts.w13_scale, xh_buf.data,
+                                                 self.shape.hidden, c.stream);
+            }
+            kernels::moe::exl3_wgemm_gate_up_v2(self.experts, shared_suh ? xh_buf.data : x_u16,
+                                                tokens, work, act_u16, c.stream);
             kernels::moe::exl3_wgemm_down_v2(self.experts, act_u16, tokens, work, down_u16,
                                              c.stream);
         }
@@ -446,16 +451,21 @@ void run_prefill_routed_impl(const MoE& self, Ctx& c, Tensor<const __nv_bfloat16
         const MissContext* miss_ptr = reserve_split ? &miss_ctx : nullptr;
         if (use_exl3_v2) {
             auto exl3_sc = c.scope();
-            auto xh_buf = c.alloc<std::uint16_t>(tokens, self.shape.hidden);
-            if (!c.is_measuring()) {
-                kernels::moe::exl3_prefill_rot_x(x_u16, tokens, self.experts.w13_scale, xh_buf.data,
-                                                 self.shape.hidden, c.stream);
+            const bool shared_suh =
+                (self.experts.exl3_flags & weights::k_exl3_flag_shared_w13_suh) != 0u;
+            Tensor<std::uint16_t> xh_buf{};
+            if (shared_suh) {
+                xh_buf = c.alloc<std::uint16_t>(tokens, self.shape.hidden);
+                if (!c.is_measuring()) {
+                    kernels::moe::exl3_prefill_rot_x(x_u16, tokens, self.experts.w13_scale,
+                                                     xh_buf.data, self.shape.hidden, c.stream);
+                }
             }
+            const std::uint16_t* gu_in = shared_suh ? xh_buf.data : x_u16;
             dispatch_stage_with_misses(
                 c, self.experts, true, hit_work, miss_ptr, pol, self.shape,
                 [&](const weights::Expert& ex, const kernels::moe::RouteWork& rw) {
-                    kernels::moe::exl3_wgemm_gate_up_v2(ex, xh_buf.data, tokens, rw, act_u16,
-                                                        c.stream);
+                    kernels::moe::exl3_wgemm_gate_up_v2(ex, gu_in, tokens, rw, act_u16, c.stream);
                 });
             dispatch_stage_with_misses(
                 c, self.experts, false, hit_work, miss_ptr, pol, self.shape,

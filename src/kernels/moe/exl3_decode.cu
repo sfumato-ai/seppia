@@ -14,6 +14,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <type_traits>
 
 namespace seppia::kernels::moe {
 namespace {
@@ -53,11 +54,11 @@ struct Exl3V2Scratch {
     float* z = nullptr;
 };
 
-int select_sk_up(int m, int p_count, int hidden, int inter) noexcept {
+int select_sk_up(int m, int p_count, int hidden, int inter, bool shared_suh = true) noexcept {
     const int n_nb_up = inter >> 7;
-    const int kt_up = hidden >> 4;
+    const int k_unit = shared_suh ? (hidden >> 5) : (hidden >> 7);
     int sk = (m == 1) ? 8 : ((m <= 3) ? 2 : 1);
-    while (sk > 1 && ((kt_up % (2 * sk)) != 0 || p_count * n_nb_up > k_exl3_moe_max_counters)) {
+    while (sk > 1 && ((k_unit % sk) != 0 || p_count * n_nb_up > k_exl3_moe_max_counters)) {
         sk >>= 1;
     }
     return sk;
@@ -278,8 +279,10 @@ void launch_group_rot(const int32_t* idx, int p_count, int experts, const Exl3V2
 
 struct MoeV2GateUpArgs {
     const uint32_t* w13;
+    const __half* w13_suh;
     const __half* w13_svh;
     const __half* w2_suh;
+    const __nv_bfloat16* x_bf16;
     const __half* xh0;
     __half* xh1;
     __nv_bfloat16* out_bf16;
@@ -343,8 +346,8 @@ __device__ __forceinline__ void k2_finish_slot(float (&gv)[4], float (&uv)[4], i
     store_f16x4(a.xh1 + static_cast<std::size_t>(slot) * a.inter + col, r2);
 }
 
-template <int K, bool Nongated, bool Softcap, l2::Evict Ev, bool MaxM8>
-__global__ void __launch_bounds__(256, MaxM8 ? 3 : 2)
+template <int K, bool Nongated, bool Softcap, l2::Evict Ev, bool MaxM8, bool SharedSuh>
+__global__ void __launch_bounds__(256, (MaxM8 && SharedSuh) ? 3 : 2)
 exl3_moe_dec_gateup_fused_kernel(MoeV2GateUpArgs a) {
     static_assert(K == 2 || K == 3 || K == 4);
     static_assert(!(Nongated && Softcap));
@@ -354,8 +357,16 @@ exl3_moe_dec_gateup_fused_kernel(MoeV2GateUpArgs a) {
     constexpr int k_half_u4 = k_half_u32 / 4;
     constexpr int k_ring_u32 = Nongated ? k_half_u32 : (2 * k_half_u32);
     constexpr int k_red_halves = Nongated ? 1 : 2;
-    union K2Smem {
+    struct K2PipeShared {
         uint32_t ring[3][k_ring_u32];
+    };
+    struct K2PipePerExpert {
+        uint32_t ring[3][k_ring_u32];
+        __half xh[k_red_halves][k_rm][128];
+    };
+    using K2Pipe = std::conditional_t<SharedSuh, K2PipeShared, K2PipePerExpert>;
+    union K2Smem {
+        K2Pipe p;
         float red[k_red_halves][8][128];
     };
     __shared__ __align__(16) K2Smem sm;
@@ -405,16 +416,23 @@ exl3_moe_dec_gateup_fused_kernel(MoeV2GateUpArgs a) {
         const uint32_t* load_base = a.w13 + e_off + (load_up ? mat_words : std::size_t{0}) + load_u32;
 
         const int r0 = rows_sh[g];
-        const __half* p0 =
-            (r0 < 0) ? nullptr
-                     : (a.xh0 + static_cast<std::size_t>(r0 / a.top_k) * a.hidden + kt0 * 16 + 2 * t);
+        const __half* p0 = nullptr;
         const __half* p1 = nullptr;
-        if constexpr (!MaxM8) {
-            const int r1 = rows_sh[g + 8];
-            p1 = (r1 < 0) ? nullptr
-                          : (a.xh0 + static_cast<std::size_t>(r1 / a.top_k) * a.hidden + kt0 * 16 +
+        bool v1 = false;
+        if constexpr (SharedSuh) {
+            p0 = (r0 < 0) ? nullptr
+                          : (a.xh0 + static_cast<std::size_t>(r0 / a.top_k) * a.hidden + kt0 * 16 +
                              2 * t);
+            if constexpr (!MaxM8) {
+                const int r1 = rows_sh[g + 8];
+                p1 = (r1 < 0) ? nullptr
+                              : (a.xh0 + static_cast<std::size_t>(r1 / a.top_k) * a.hidden +
+                                 kt0 * 16 + 2 * t);
+            }
+        } else if constexpr (!MaxM8) {
+            v1 = (rows_sh[g + 8] >= 0);
         }
+        const bool v0 = (r0 >= 0);
 
         float acc_g[2][4] = {{0.0f, 0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f, 0.0f}};
         float acc_u[2][4] = {{0.0f, 0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f, 0.0f}};
@@ -422,7 +440,7 @@ exl3_moe_dec_gateup_fused_kernel(MoeV2GateUpArgs a) {
 #pragma unroll
         for (int st = 0; st < 2; ++st) {
             if (st < n_steps && do_load) {
-                l2::cp_async16<Ev>(sm.ring[st] + dst_u32,
+                l2::cp_async16<Ev>(sm.p.ring[st] + dst_u32,
                                    load_base + static_cast<std::size_t>(st) * k_half_u32, pol);
             }
             cp_async_commit();
@@ -435,24 +453,84 @@ exl3_moe_dec_gateup_fused_kernel(MoeV2GateUpArgs a) {
             const int s_cur = i % 3;
             const int nxt = i + 2;
             if (nxt < n_steps && do_load) {
-                l2::cp_async16<Ev>(sm.ring[nxt % 3] + dst_u32,
+                l2::cp_async16<Ev>(sm.p.ring[nxt % 3] + dst_u32,
                                    load_base + static_cast<std::size_t>(nxt) * k_half_u32, pol);
             }
             cp_async_commit();
 
-            const uint32_t* st_ptr = sm.ring[s_cur];
+            if constexpr (!SharedSuh) {
+                if ((i & 3) == 0) {
+                    const int k128 = (kt0 + i * 2) * 16;
+                    float sg_suh[4];
+                    load_f16x4(a.w13_suh +
+                                   (static_cast<std::size_t>(e) * (Nongated ? 1u : 2u)) * a.hidden +
+                                   k128 + 4 * lane,
+                               sg_suh);
+                    float su_suh[4];
+                    if constexpr (!Nongated) {
+                        load_f16x4(a.w13_suh +
+                                       (static_cast<std::size_t>(e) * 2u + 1u) * a.hidden + k128 +
+                                       4 * lane,
+                                   su_suh);
+                    }
+                    for (int r = wn; r < k_rm; r += 8) {
+                        const int slot = rows_sh[r];
+                        if (slot < 0) continue;
+                        float xraw[4];
+                        load_bf16x4(a.x_bf16 +
+                                        static_cast<std::size_t>(slot / a.top_k) * a.hidden + k128 +
+                                        4 * lane,
+                                    xraw);
+                        float vg[4];
+#pragma unroll
+                        for (int j = 0; j < 4; ++j) vg[j] = xraw[j] * sg_suh[j];
+                        fwht128(vg, lane);
+#pragma unroll
+                        for (int j = 0; j < 4; ++j) vg[j] *= k_had_scale;
+                        store_f16x4(&sm.p.xh[0][r][4 * lane], vg);
+                        if constexpr (!Nongated) {
+                            float vu[4];
+#pragma unroll
+                            for (int j = 0; j < 4; ++j) vu[j] = xraw[j] * su_suh[j];
+                            fwht128(vu, lane);
+#pragma unroll
+                            for (int j = 0; j < 4; ++j) vu[j] *= k_had_scale;
+                            store_f16x4(&sm.p.xh[1][r][4 * lane], vu);
+                        }
+                    }
+                    __syncthreads();
+                }
+            }
+
+            const uint32_t* st_ptr = sm.p.ring[s_cur];
 #pragma unroll
             for (int kk = 0; kk < 2; ++kk) {
-                const int koff = (i * 2 + kk) * 16;
                 uint32_t xv[4];
-                xv[0] = p0 ? __ldg(reinterpret_cast<const uint32_t*>(p0 + koff)) : 0u;
-                xv[2] = p0 ? __ldg(reinterpret_cast<const uint32_t*>(p0 + koff + 8)) : 0u;
-                if constexpr (MaxM8) {
-                    xv[1] = 0u;
-                    xv[3] = 0u;
+                if constexpr (SharedSuh) {
+                    const int koff = (i * 2 + kk) * 16;
+                    xv[0] = p0 ? __ldg(reinterpret_cast<const uint32_t*>(p0 + koff)) : 0u;
+                    xv[2] = p0 ? __ldg(reinterpret_cast<const uint32_t*>(p0 + koff + 8)) : 0u;
+                    if constexpr (MaxM8) {
+                        xv[1] = 0u;
+                        xv[3] = 0u;
+                    } else {
+                        xv[1] = p1 ? __ldg(reinterpret_cast<const uint32_t*>(p1 + koff)) : 0u;
+                        xv[3] = p1 ? __ldg(reinterpret_cast<const uint32_t*>(p1 + koff + 8)) : 0u;
+                    }
                 } else {
-                    xv[1] = p1 ? __ldg(reinterpret_cast<const uint32_t*>(p1 + koff)) : 0u;
-                    xv[3] = p1 ? __ldg(reinterpret_cast<const uint32_t*>(p1 + koff + 8)) : 0u;
+                    const int k_in = ((i & 3) * 2 + kk) * 16 + 2 * t;
+                    xv[0] = v0 ? *reinterpret_cast<const uint32_t*>(&sm.p.xh[0][g][k_in]) : 0u;
+                    xv[2] = v0 ? *reinterpret_cast<const uint32_t*>(&sm.p.xh[0][g][k_in + 8]) : 0u;
+                    if constexpr (MaxM8) {
+                        xv[1] = 0u;
+                        xv[3] = 0u;
+                    } else {
+                        xv[1] =
+                            v1 ? *reinterpret_cast<const uint32_t*>(&sm.p.xh[0][g + 8][k_in]) : 0u;
+                        xv[3] = v1 ? *reinterpret_cast<const uint32_t*>(
+                                         &sm.p.xh[0][g + 8][k_in + 8])
+                                   : 0u;
+                    }
                 }
 
                 uint32_t b0[2], b1[2];
@@ -461,6 +539,20 @@ exl3_moe_dec_gateup_fused_kernel(MoeV2GateUpArgs a) {
                 mma_m16n8k16_f16(acc_g[0], xv, b0);
                 mma_m16n8k16_f16(acc_g[1], xv, b1);
                 if constexpr (!Nongated) {
+                    if constexpr (!SharedSuh) {
+                        const int k_in = ((i & 3) * 2 + kk) * 16 + 2 * t;
+                        xv[0] = v0 ? *reinterpret_cast<const uint32_t*>(&sm.p.xh[1][g][k_in]) : 0u;
+                        xv[2] =
+                            v0 ? *reinterpret_cast<const uint32_t*>(&sm.p.xh[1][g][k_in + 8]) : 0u;
+                        if constexpr (!MaxM8) {
+                            xv[1] = v1 ? *reinterpret_cast<const uint32_t*>(
+                                             &sm.p.xh[1][g + 8][k_in])
+                                       : 0u;
+                            xv[3] = v1 ? *reinterpret_cast<const uint32_t*>(
+                                             &sm.p.xh[1][g + 8][k_in + 8])
+                                       : 0u;
+                        }
+                    }
                     smem_decode_mcg<K>(st_ptr + k_half_u32 + t_off, lane, b0, b1);
                     mma_m16n8k16_f16(acc_u[0], xv, b0);
                     mma_m16n8k16_f16(acc_u[1], xv, b1);
@@ -748,35 +840,48 @@ exl3_reduce_slots_f32_kernel(const float* __restrict__ slot_partials, int m, int
     reinterpret_cast<float4*>(out_f32)[idx] = sum;
 }
 
-template <int K>
-void launch_exl3_gateup(bool nongated, bool max_m8, bool softcap, bool use_l2, unsigned k2_grid,
-                        const MoeV2GateUpArgs& k2_args, cudaStream_t stream) {
+template <int K, bool SharedSuh>
+void launch_exl3_gateup_mode(bool nongated, bool max_m8, bool softcap, bool use_l2,
+                             unsigned k2_grid, const MoeV2GateUpArgs& k2_args,
+                             cudaStream_t stream) {
     l2::dispatch_evict(use_l2, [&](auto ev_tag) {
         constexpr l2::Evict Ev = decltype(ev_tag)::value;
         if (nongated) {
             if (max_m8) {
-                exl3_moe_dec_gateup_fused_kernel<K, true, false, Ev, true>
+                exl3_moe_dec_gateup_fused_kernel<K, true, false, Ev, true, SharedSuh>
                     <<<k2_grid, 256, 0, stream>>>(k2_args);
             } else {
-                exl3_moe_dec_gateup_fused_kernel<K, true, false, Ev, false>
+                exl3_moe_dec_gateup_fused_kernel<K, true, false, Ev, false, SharedSuh>
                     <<<k2_grid, 256, 0, stream>>>(k2_args);
             }
         } else if (max_m8) {
             if (softcap) {
-                exl3_moe_dec_gateup_fused_kernel<K, false, true, Ev, true>
+                exl3_moe_dec_gateup_fused_kernel<K, false, true, Ev, true, SharedSuh>
                     <<<k2_grid, 256, 0, stream>>>(k2_args);
             } else {
-                exl3_moe_dec_gateup_fused_kernel<K, false, false, Ev, true>
+                exl3_moe_dec_gateup_fused_kernel<K, false, false, Ev, true, SharedSuh>
                     <<<k2_grid, 256, 0, stream>>>(k2_args);
             }
         } else if (softcap) {
-            exl3_moe_dec_gateup_fused_kernel<K, false, true, Ev, false>
+            exl3_moe_dec_gateup_fused_kernel<K, false, true, Ev, false, SharedSuh>
                 <<<k2_grid, 256, 0, stream>>>(k2_args);
         } else {
-            exl3_moe_dec_gateup_fused_kernel<K, false, false, Ev, false>
+            exl3_moe_dec_gateup_fused_kernel<K, false, false, Ev, false, SharedSuh>
                 <<<k2_grid, 256, 0, stream>>>(k2_args);
         }
     });
+}
+
+template <int K>
+void launch_exl3_gateup(bool nongated, bool max_m8, bool softcap, bool shared_suh, bool use_l2,
+                        unsigned k2_grid, const MoeV2GateUpArgs& k2_args, cudaStream_t stream) {
+    if (shared_suh) {
+        launch_exl3_gateup_mode<K, true>(nongated, max_m8, softcap, use_l2, k2_grid, k2_args,
+                                         stream);
+    } else {
+        launch_exl3_gateup_mode<K, false>(nongated, max_m8, softcap, use_l2, k2_grid, k2_args,
+                                          stream);
+    }
 }
 
 template <int K>
@@ -832,27 +937,34 @@ const float* exl3_up_down_slots(const uint16_t* x_bf16, int m, const int32_t* id
     const int max_grid = std::max(1, (policy.sms > 0 ? policy.sms : 128) * 4);
     const bool use_l2 = policy.l2_evict_first;
     const bool nongated = (expert.gate_up == GateUpLayout::nongated);
+    const bool shared_suh = (expert.exl3_flags & k_exl3_flag_shared_w13_suh) != 0u;
+    const int sk_up = select_sk_up(lay.wave_rows, lay.wave_rows * shape.top_k, shape.hidden,
+                                   shape.inter, shared_suh);
+    const int num_counters = (sk_up > 1) ? (lay.wave_rows * shape.top_k * n_nb_up) : 0;
 
     for (int r0 = 0; r0 < m; r0 += lay.wave_rows) {
         const int w_m = std::min(lay.wave_rows, m - r0);
         const int w_p = w_m * shape.top_k;
         const int w_slot0 = r0 * shape.top_k;
         const bool max_m8 = (w_m <= 8);
-        const unsigned k1_grid = static_cast<unsigned>(1 + w_m * rot_ctas_per_row);
+        const unsigned k1_grid =
+            shared_suh ? static_cast<unsigned>(1 + w_m * rot_ctas_per_row) : 1u;
         const __nv_bfloat16* x_ptr = x_base + static_cast<std::size_t>(r0) * shape.hidden;
         if (max_m8) {
             launch_group_rot<8>(idx + w_slot0, w_p, shape.experts, sc, x_ptr, w13_suh, w_m,
-                                shape.hidden, rot_ctas_per_row, lay.num_counters, k1_grid, stream);
+                                shape.hidden, rot_ctas_per_row, num_counters, k1_grid, stream);
         } else {
             launch_group_rot<k_exl3_dec_m>(idx + w_slot0, w_p, shape.experts, sc, x_ptr, w13_suh,
-                                           w_m, shape.hidden, rot_ctas_per_row, lay.num_counters,
+                                           w_m, shape.hidden, rot_ctas_per_row, num_counters,
                                            k1_grid, stream);
         }
 
         const MoeV2GateUpArgs k2_args{
             static_cast<const uint32_t*>(expert.w13),
+            w13_suh,
             static_cast<const __half*>(expert.w13_svh),
             static_cast<const __half*>(expert.w2_scale),
+            x_ptr,
             sc.xh0,
             sc.xh1,
             opt_act_bf16 != nullptr
@@ -868,14 +980,15 @@ const float* exl3_up_down_slots(const uint16_t* x_bf16, int m, const int32_t* id
             shape.top_k,
             shape.hidden,
             shape.inter,
-            lay.sk_up,
+            sk_up,
             shape.act_clamp,
         };
         const unsigned k2_grid =
-            static_cast<unsigned>(std::min(w_p * n_nb_up * lay.sk_up, max_grid));
+            static_cast<unsigned>(std::min(w_p * n_nb_up * sk_up, max_grid));
         detail::dispatch_exl3_moe_bits(expert.exl3_w13_bits, [&](auto k_tag) {
-            launch_exl3_gateup<decltype(k_tag)::value>(nongated, max_m8, shape.softcap_act, use_l2,
-                                                       k2_grid, k2_args, stream);
+            launch_exl3_gateup<decltype(k_tag)::value>(nongated, max_m8, shape.softcap_act,
+                                                       shared_suh, use_l2, k2_grid, k2_args,
+                                                       stream);
         });
         CUDA_CHECK(cudaGetLastError());
 
