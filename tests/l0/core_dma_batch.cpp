@@ -298,6 +298,49 @@ void test_dma_batch_and_pinned_freshness() {
         }
 
         {
+            cuda::DmaBatch alias_batch;
+            alias_batch.force_device_alias_for_test(true);
+            constexpr std::size_t k_interior_off = 4096;
+            constexpr std::size_t k_chunk = 1537;
+            SEPPIA_TEST_CHECK(k_interior_off + 2 * k_chunk <= total_bytes);
+            d_dst.zero_async(ctx.stream.get());
+            const std::array<cuda::DmaCopy, 2> h2d_ops{
+                cuda::DmaCopy{
+                    static_cast<std::byte*>(d_dst.data()) + k_interior_off,
+                    moved_assign.data() + k_interior_off,
+                    k_chunk,
+                },
+                cuda::DmaCopy{
+                    static_cast<std::byte*>(d_dst.data()) + k_interior_off + k_chunk,
+                    moved_assign.data() + k_interior_off + k_chunk,
+                    k_chunk,
+                },
+            };
+            alias_batch.copy_async(h2d_ops, ctx.stream.get());
+
+            auto d2h_pinned = cuda::try_pin(total_bytes);
+            SEPPIA_TEST_CHECK(d2h_pinned.has_value());
+            std::memset(d2h_pinned->data(), 0, total_bytes);
+            const std::array<cuda::DmaCopy, 2> d2h_ops{
+                cuda::DmaCopy{
+                    d2h_pinned->data() + k_interior_off,
+                    static_cast<const std::byte*>(d_dst.data()) + k_interior_off,
+                    k_chunk,
+                },
+                cuda::DmaCopy{
+                    d2h_pinned->data() + k_interior_off + k_chunk,
+                    static_cast<const std::byte*>(d_dst.data()) + k_interior_off + k_chunk,
+                    k_chunk,
+                },
+            };
+            alias_batch.copy_async(d2h_ops, ctx.stream.get());
+            ctx.sync();
+            SEPPIA_TEST_CHECK(std::memcmp(d2h_pinned->data() + k_interior_off,
+                                          moved_assign.data() + k_interior_off,
+                                          2 * k_chunk) == 0);
+        }
+
+        {
             cudaGraph_t graph = nullptr;
             cudaGraphExec_t exec = nullptr;
             d_dst.zero_async(ctx.stream.get());

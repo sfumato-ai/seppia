@@ -189,12 +189,16 @@ class DmaBatch {
 
     bool is_batch_disabled() const noexcept { return batch_disabled_; }
     void force_batch_failure_for_test(bool enable) noexcept { force_fail_ = enable; }
+    void force_device_alias_for_test(bool enable) noexcept {  // dead-wiring-ok: test-hook
+        force_alias_ = enable;
+    }
 
   private:
     void copy_per_op_async(std::span<const DmaCopy> ops, Stream stream);
 
     bool batch_disabled_ = false;
     bool force_fail_ = false;
+    bool force_alias_ = false;
 };
 
 std::size_t total_segment_bytes(std::span<const DeviceSegment> segments) noexcept;
