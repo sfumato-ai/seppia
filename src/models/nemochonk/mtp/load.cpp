@@ -727,20 +727,27 @@ MtpDrafter::~MtpDrafter() noexcept {
     rt_.invalidate_step_graphs();
 }
 
-MtpSlotPoolSpec MtpDrafter::make_pool_spec(int slot0_ctx) const noexcept {
-    constexpr int k_mtp_extra_slot_ctx = 4096;
+MtpSlotPoolSpec MtpDrafter::make_pool_spec(int slot0_ctx, std::size_t usable_vram_bytes,
+                                           int requested_slots) const noexcept {
     const int page_toks = kernels::attn::k_kv_page_tokens;
-    const int capped_ctx = math::align_up(std::max(slot0_ctx, 64), page_toks);
-    const int extra_ctx = math::align_up(std::min(capped_ctx, k_mtp_extra_slot_ctx), page_toks);
     const ModelConfig& m = rt_.config();
-    const KvLayerBytes kb0 = single_layer_kv_bytes(kv_fmt_, capped_ctx, m);
-    const KvLayerBytes kbe = single_layer_kv_bytes(kv_fmt_, extra_ctx, m);
+    const KvLayerBytes kb_page = single_layer_kv_bytes(kv_fmt_, page_toks, m);
+    const std::size_t page_bytes =
+        kb_page.k + kb_page.v + kb_page.aux +
+        (weights_->has_indexer ? kb_page.pool : std::size_t{0});
+    const int target_extra =
+        requested_slots > 1 ? (requested_slots - 1) : (k_mtp_max_batch_slots - 1);
+    const MtpRingSizing ring =
+        plan_mtp_ring_ctx(slot0_ctx, 64, page_toks, page_bytes, usable_vram_bytes,
+                          rt_.facts().vram_bytes, target_extra);
+    const KvLayerBytes kb0 = single_layer_kv_bytes(kv_fmt_, ring.slot0_ctx_tokens, m);
+    const KvLayerBytes kbe = single_layer_kv_bytes(kv_fmt_, ring.extra_slot_ctx_tokens, m);
 
     MtpSlotPoolSpec spec{};
     spec.max_slots = k_mtp_max_neural_slots;
     spec.min_slots = 2;
-    spec.slot0_ctx_tokens = capped_ctx;
-    spec.extra_slot_ctx_tokens = extra_ctx;
+    spec.slot0_ctx_tokens = ring.slot0_ctx_tokens;
+    spec.extra_slot_ctx_tokens = ring.extra_slot_ctx_tokens;
     spec.slot0_planes = MtpPlaneBytes{
         .k_bytes = kb0.k,
         .v_bytes = kb0.v,
@@ -754,9 +761,7 @@ MtpSlotPoolSpec MtpDrafter::make_pool_spec(int slot0_ctx) const noexcept {
         .extra_plane_bytes = weights_->has_indexer ? kbe.pool : std::size_t{0},
     };
     spec.pending_h_bytes = static_cast<std::size_t>(m.hidden) * sizeof(uint16_t);
-    spec.extra_vram_budget_bytes = (rt_.facts().vram_bytes <= (std::size_t{28} << 30))
-                                       ? (std::size_t{128} << 20)
-                                       : (std::size_t{256} << 20);
+    spec.extra_vram_budget_bytes = ring.extra_vram_budget_bytes;
     spec.paged_kv = true;
     spec.kv_page_tokens = page_toks;
     return spec;
@@ -807,9 +812,15 @@ void MtpDrafter::allocate_batch_scratch() {
 }
 
 void MtpDrafter::alloc_kv_and_buffers(int max_ctx_tokens, Stream stream) {
-    const MtpSlotPoolSpec spec = make_pool_spec(max_ctx_tokens);
+    const std::size_t usable =
+        cuda::available_vram_above_floor(-1, rt_.runtime_cfg().vram_floor_bytes);
+    const MtpSlotPoolSpec spec = make_pool_spec(max_ctx_tokens, usable, 1);
+    if (spec.slot0_ctx_tokens < math::align_up(std::max(max_ctx_tokens, 64), spec.kv_page_tokens)) {
+        perf::state().note("mtp_ctx_vram_clamped",
+                           "nemochonk::mtp: clamped MTP KV ring to available VRAM headroom");
+    }
     max_ctx_ = spec.slot0_ctx_tokens;
-    slot_pool_.init(spec, 1, std::numeric_limits<std::size_t>::max(), stream);
+    slot_pool_.init(spec, 1, usable, stream);
     bind_slot0_pointers();
     batch_staging_.init(stream);
     batch_tok_done_ = cuda::Event::create();

@@ -67,34 +67,43 @@ int32_t MtpDrafter::image_token_id() const noexcept {
                                                : k_image_placeholder_token_id;
 }
 
-MtpSlotPoolSpec MtpDrafter::make_pool_spec(int slot0_ctx) const noexcept {
-    constexpr int k_mtp_extra_slot_ctx = 4096;
+MtpSlotPoolSpec MtpDrafter::make_pool_spec(int slot0_ctx, std::size_t usable_vram_bytes,
+                                           int requested_slots) const noexcept {
     const int page_toks = kernels::attn::k_kv_page_tokens;
-    const int capped_ctx =
-        math::align_up(std::clamp(slot0_ctx, 16, k_mtp_max_ctx_tokens), page_toks);
-    const int extra_ctx = math::align_up(std::min(capped_ctx, k_mtp_extra_slot_ctx), page_toks);
     const int kv_heads = rt_.config().kv_heads;
     const int head_dim = rt_.config().head_dim;
+    const std::size_t page_bytes =
+        kernels::attn::gqa_k_bytes(kv_fmt_, page_toks, kv_heads, head_dim) +
+        kernels::attn::gqa_v_bytes(kv_fmt_, page_toks, kv_heads, head_dim) +
+        kernels::attn::gqa_aux_bytes(kv_fmt_, page_toks, kv_heads, head_dim);
+    const int target_extra =
+        requested_slots > 1 ? (requested_slots - 1) : (k_mtp_max_batch_slots - 1);
+    const MtpRingSizing ring =
+        plan_mtp_ring_ctx(slot0_ctx, 16, page_toks, page_bytes, usable_vram_bytes,
+                          rt_.runtime_config().facts.vram_bytes, target_extra);
 
     MtpSlotPoolSpec spec{};
     spec.max_slots = k_mtp_max_neural_slots;
     spec.min_slots = 2;
-    spec.slot0_ctx_tokens = capped_ctx;
-    spec.extra_slot_ctx_tokens = extra_ctx;
+    spec.slot0_ctx_tokens = ring.slot0_ctx_tokens;
+    spec.extra_slot_ctx_tokens = ring.extra_slot_ctx_tokens;
     spec.slot0_planes = MtpPlaneBytes{
-        .k_bytes = kernels::attn::gqa_k_bytes(kv_fmt_, capped_ctx, kv_heads, head_dim),
-        .v_bytes = kernels::attn::gqa_v_bytes(kv_fmt_, capped_ctx, kv_heads, head_dim),
-        .aux_bytes = kernels::attn::gqa_aux_bytes(kv_fmt_, capped_ctx, kv_heads, head_dim),
+        .k_bytes = kernels::attn::gqa_k_bytes(kv_fmt_, ring.slot0_ctx_tokens, kv_heads, head_dim),
+        .v_bytes = kernels::attn::gqa_v_bytes(kv_fmt_, ring.slot0_ctx_tokens, kv_heads, head_dim),
+        .aux_bytes = kernels::attn::gqa_aux_bytes(kv_fmt_, ring.slot0_ctx_tokens, kv_heads, head_dim),
         .extra_plane_bytes = 0,
     };
     spec.extra_planes = MtpPlaneBytes{
-        .k_bytes = kernels::attn::gqa_k_bytes(kv_fmt_, extra_ctx, kv_heads, head_dim),
-        .v_bytes = kernels::attn::gqa_v_bytes(kv_fmt_, extra_ctx, kv_heads, head_dim),
-        .aux_bytes = kernels::attn::gqa_aux_bytes(kv_fmt_, extra_ctx, kv_heads, head_dim),
+        .k_bytes =
+            kernels::attn::gqa_k_bytes(kv_fmt_, ring.extra_slot_ctx_tokens, kv_heads, head_dim),
+        .v_bytes =
+            kernels::attn::gqa_v_bytes(kv_fmt_, ring.extra_slot_ctx_tokens, kv_heads, head_dim),
+        .aux_bytes =
+            kernels::attn::gqa_aux_bytes(kv_fmt_, ring.extra_slot_ctx_tokens, kv_heads, head_dim),
         .extra_plane_bytes = 0,
     };
     spec.pending_h_bytes = static_cast<std::size_t>(rt_.config().hidden) * sizeof(uint16_t);
-    spec.extra_vram_budget_bytes = std::size_t{256} << 20;
+    spec.extra_vram_budget_bytes = ring.extra_vram_budget_bytes;
     spec.paged_kv = true;
     spec.kv_page_tokens = page_toks;
     return spec;
@@ -189,9 +198,18 @@ void MtpDrafter::allocate_scratch() {
 
 void MtpDrafter::allocate_kv_pool(int slot0_ctx, int slot_count, Stream stream) {
     SEPPIA_CHECK(slot0_ctx >= 16, "qwen35::MtpDrafter: ctx_tokens must be >= 16");
-    const MtpSlotPoolSpec spec = make_pool_spec(slot0_ctx);
     const int clamped_slots = std::clamp(slot_count, 1, k_mtp_max_neural_slots);
+    const std::size_t live_usable =
+        cuda::available_vram_above_floor(-1, rt_.runtime_config().vram_floor_bytes);
+    const std::size_t usable =
+        slot_pool_.initialized() ? (live_usable + slot_pool_.pool_bytes()) : live_usable;
+    const MtpSlotPoolSpec spec = make_pool_spec(slot0_ctx, usable, clamped_slots);
+    if (spec.slot0_ctx_tokens < math::align_up(std::max(slot0_ctx, 16), spec.kv_page_tokens)) {
+        perf::state().note("mtp_ctx_vram_clamped",
+                           "qwen35::mtp: clamped MTP KV ring to available VRAM headroom");
+    }
     if (slot_pool_.initialized() && max_ctx_tokens_ == spec.slot0_ctx_tokens &&
+        slot_pool_.spec().extra_slot_ctx_tokens == spec.extra_slot_ctx_tokens &&
         slot_pool_.slot_count() == clamped_slots) {
         return;
     }
@@ -199,7 +217,7 @@ void MtpDrafter::allocate_kv_pool(int slot0_ctx, int slot_count, Stream stream) 
     batch_staging_.drain_in_flight();
     draft_graphs_.clear(stream);
 
-    slot_pool_.init(spec, clamped_slots, std::numeric_limits<std::size_t>::max(), stream);
+    slot_pool_.init(spec, clamped_slots, usable, stream);
     max_ctx_tokens_ = spec.slot0_ctx_tokens;
 
     allocate_scratch();

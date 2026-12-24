@@ -150,6 +150,40 @@ void test_mtp_slot_pool_budget_and_window_invariants() {
     SEPPIA_TEST_CHECK(pro_slots >= 16 && pro_slots <= 32);
     SEPPIA_TEST_EQ(pro_caps.max_neural_slots, pro_slots);
 
+    constexpr std::size_t k_qwen4_page_bytes = 12288;
+    const MtpRingSizing ring_96g =
+        plan_mtp_ring_ctx(131072, 16, 16, k_qwen4_page_bytes, std::size_t{24} << 30,
+                          std::size_t{96} << 30, 15);
+    SEPPIA_TEST_EQ(ring_96g.slot0_ctx_tokens, 131072);
+    SEPPIA_TEST_EQ(ring_96g.extra_slot_ctx_tokens, 131072);
+    SEPPIA_TEST_CHECK(ring_96g.extra_vram_budget_bytes > (std::size_t{256} << 20));
+
+    const MtpRingSizing ring_1m =
+        plan_mtp_ring_ctx(1048576, 16, 16, k_qwen4_page_bytes, std::size_t{32} << 30,
+                          std::size_t{96} << 30, 1);
+    SEPPIA_TEST_EQ(ring_1m.slot0_ctx_tokens, 1048576);
+    SEPPIA_TEST_EQ(ring_1m.extra_slot_ctx_tokens, 1048576);
+
+    const MtpRingSizing ring_24g =
+        plan_mtp_ring_ctx(131072, 16, 16, k_qwen4_page_bytes, std::size_t{1536} << 20,
+                          std::size_t{24} << 30, 15);
+    SEPPIA_TEST_EQ(ring_24g.slot0_ctx_tokens, 131072);
+    SEPPIA_TEST_CHECK(ring_24g.extra_slot_ctx_tokens > 4096);
+    SEPPIA_TEST_CHECK((ring_24g.extra_slot_ctx_tokens % 16) == 0);
+
+    const MtpRingSizing ring_tight =
+        plan_mtp_ring_ctx(131072, 16, 16, k_qwen4_page_bytes, std::size_t{64} << 20,
+                          std::size_t{16} << 30, 15);
+    SEPPIA_TEST_CHECK(ring_tight.slot0_ctx_tokens >= 16 && ring_tight.slot0_ctx_tokens < 131072);
+    SEPPIA_TEST_CHECK(ring_tight.extra_slot_ctx_tokens >= 16 &&
+                      ring_tight.extra_slot_ctx_tokens <= ring_tight.slot0_ctx_tokens);
+
+    const MtpRingSizing ring_zero =
+        plan_mtp_ring_ctx(131072, 64, 16, k_qwen4_page_bytes, 0, std::size_t{16} << 30, 15);
+    SEPPIA_TEST_EQ(ring_zero.slot0_ctx_tokens, 64);
+    SEPPIA_TEST_EQ(ring_zero.extra_slot_ctx_tokens, 64);
+    SEPPIA_TEST_EQ(ring_zero.extra_vram_budget_bytes, std::size_t{0});
+
     for (int sid = 0; sid < 8; ++sid) {
         MtpWindow w{};
         w.max_ctx = (sid == 0) ? 8192 : 4096;

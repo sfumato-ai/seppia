@@ -4,6 +4,7 @@
 #include "kernels/rope/rope.h"
 
 #include "core/check.h"
+#include "core/capacity.h"
 #include "core/cuda_check.h"
 #include "core/math.h"
 #include "core/perf.h"
@@ -23,9 +24,12 @@ namespace seppia::models::qwen4 {
 draft::SlotCaps MtpDrafter::slot_caps() const noexcept {
     if (slots_initialized_ && slot_pool_.initialized()) return slot_pool_.slot_caps();
     const int base_ctx = std::max(16, max_ctx_tokens_);
+    const std::size_t usable =
+        cuda::available_vram_above_floor(-1, rt_.cfg_.vram_floor_bytes) +
+        (slot_pool_.initialized() ? slot_pool_.pool_bytes() : std::size_t{0});
     int planned = 1;
-    return plan_mtp_slot_caps(make_pool_spec(base_ctx), k_mtp_max_neural_slots,
-                              std::numeric_limits<std::size_t>::max(), planned);
+    return plan_mtp_slot_caps(make_pool_spec(base_ctx, usable, k_mtp_max_neural_slots),
+                              k_mtp_max_neural_slots, usable, planned);
 }
 
 void MtpDrafter::init_slots(int neural_slots, int suffix_slots, Stream stream) {

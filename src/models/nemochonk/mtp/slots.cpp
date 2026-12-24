@@ -69,8 +69,11 @@ draft::SlotCaps MtpDrafter::slot_caps() const noexcept {
     const std::size_t usable =
         cuda::available_vram_above_floor(-1, rt_.runtime_cfg().vram_floor_bytes);
     int planned = 1;
-    return plan_mtp_slot_caps(make_pool_spec(std::max(max_ctx_, 64)), k_mtp_max_neural_slots,
-                              usable, planned);
+    const std::size_t total_usable =
+        usable + (slot_pool_.initialized() ? slot_pool_.pool_bytes() : std::size_t{0});
+    return plan_mtp_slot_caps(
+        make_pool_spec(std::max(max_ctx_, 64), total_usable, k_mtp_max_neural_slots),
+        k_mtp_max_neural_slots, total_usable, planned);
 }
 
 void MtpDrafter::init_slots(int neural_slots, int suffix_slots, Stream stream) {
@@ -80,9 +83,11 @@ void MtpDrafter::init_slots(int neural_slots, int suffix_slots, Stream stream) {
     rt_.invalidate_step_graphs();
 
     const int target = std::clamp(neural_slots, 1, k_mtp_max_neural_slots);
-    const std::size_t usable =
+    const std::size_t live_usable =
         cuda::available_vram_above_floor(-1, rt_.runtime_cfg().vram_floor_bytes);
-    const MtpSlotPoolSpec spec = make_pool_spec(std::max(max_ctx_, 64));
+    const std::size_t usable =
+        live_usable + (slot_pool_.initialized() ? slot_pool_.pool_bytes() : std::size_t{0});
+    const MtpSlotPoolSpec spec = make_pool_spec(std::max(max_ctx_, 64), usable, target);
     slot_pool_.init(spec, target, usable, stream);
     slots_initialized_ = true;
     max_ctx_ = spec.slot0_ctx_tokens;

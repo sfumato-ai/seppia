@@ -166,7 +166,8 @@ class MtpDrafter final : public draft::Drafter {
         uint16_t flags = 0;
     };
 
-    MtpSlotPoolSpec make_pool_spec(int slot0_ctx) const noexcept;
+    MtpSlotPoolSpec make_pool_spec(int slot0_ctx, std::size_t usable_vram_bytes,
+                                   int requested_slots = 1) const noexcept;
     BatchHeads select_batch_heads(int steps, bool greedy, bool sparse,
                                   bool allow_128k_escalation, Stream stream);
     void bind_slot0_pointers() noexcept;

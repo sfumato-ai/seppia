@@ -27,7 +27,6 @@ namespace seppia::models::qwen35 {
 inline constexpr int k_default_mtp_steps = 2;
 inline constexpr int k_max_mtp_steps = k_max_decode_m - 1;
 inline constexpr int k_mtp_kv_chunk = 128;
-inline constexpr int k_mtp_max_ctx_tokens = 32768;
 inline constexpr int k_mtp_sparse_k = kernels::head::k_max_sparse_topk;
 inline constexpr int k_default_mtp_vocab = 65536;
 inline constexpr int k_mtp_vocab_tier1 = 98304;
@@ -134,7 +133,8 @@ class MtpDrafter final : public draft::Drafter {
 
   private:
     int32_t image_token_id() const noexcept;
-    MtpSlotPoolSpec make_pool_spec(int slot0_ctx) const noexcept;
+    MtpSlotPoolSpec make_pool_spec(int slot0_ctx, std::size_t usable_vram_bytes,
+                                   int requested_slots = 1) const noexcept;
     MtpWindow& slot0_window() noexcept {
         return slot_pool_.initialized() ? slot_pool_.slot(0).window : fallback_slot0_.window;
     }
