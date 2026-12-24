@@ -179,7 +179,6 @@ struct ScaledDenseLayout {
     DensePlanes planes;
 };
 
-// Folded split Q8 data and scales share one allocation.
 inline ScaledDenseLayout folded_projection(int rows, int cols, weights::DenseFormat target,
                                             bool quantized, bool repack_fp8) {
     using F = weights::DenseFormat;

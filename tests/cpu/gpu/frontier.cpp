@@ -183,7 +183,8 @@ Trial read_trial(const Geometry& layout, int index) {
     const auto later = kv.mapped_bytes(last);
     Trial trial{};
     auto& c = trial.choice;
-    c.id = {1, static_cast<uint64_t>(index == 3 ? 1 : index), uint64_t(index == 3)};
+    c.id = {PathId{.policy_index = 1}, PreparationId{.ctx_tokens = index == 3 ? 1 : index},
+            uint64_t(index == 3)};
     c.preference.ctx_tokens = 16 * last - 1;
     c.base.active_slots = c.capacity.active_slots = slots;
     c.base.checkpoint_slots = c.capacity.checkpoint_slots = 1;

@@ -432,4 +432,37 @@ SpillStats summarize_spill_stats(const MoeCacheBank& bank, const models::SpillMo
     return summarize_spill_stats_host(snap, spill != nullptr ? &spill_stats : nullptr, plan);
 }
 
+void report_moe_cache_stats(std::string_view tag,
+                            std::span<const kernels::moe::cache::Stats* const> stat_ptrs,
+                            Stream stream) noexcept {
+    if (stream == nullptr || stat_ptrs.empty()) return;
+    kernels::moe::cache::Stats sum{};
+    int layers = 0;
+    for (const kernels::moe::cache::Stats* stats_dev : stat_ptrs) {
+        if (stats_dev == nullptr) continue;
+        kernels::moe::cache::Stats layer_stats{};
+        if (cudaMemcpyAsync(&layer_stats, stats_dev, sizeof(layer_stats), cudaMemcpyDeviceToHost,
+                            stream) != cudaSuccess) {
+            (void)cudaGetLastError();
+            return;
+        }
+        cuda::drain_teardown(stream);
+        sum.hits += layer_stats.hits;
+        sum.misses += layer_stats.misses;
+        ++layers;
+    }
+    const unsigned long long loads = sum.hits + sum.misses;
+    if (layers == 0 || loads == 0) return;
+    char msg[192];
+    std::snprintf(msg, sizeof(msg),
+                  "%.*s: moe-cache hit rate %.1f%% (%llu hits, %llu misses, %d layers)",
+                  static_cast<int>(tag.size()), tag.data(),
+                  100.0 * static_cast<double>(sum.hits) / static_cast<double>(loads), sum.hits,
+                  sum.misses, layers);
+    try {
+        log::info(msg);
+    } catch (...) {
+    }
+}
+
 }  // namespace seppia::model

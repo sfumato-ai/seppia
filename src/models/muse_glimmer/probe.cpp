@@ -200,6 +200,7 @@ gpu::ModelFootprint compute_footprint(const FootprintProbeInput& in) {
     fp.bytes_per_slot_state = std::max(fp.bytes_per_slot_state, slot_state_bytes);
     fp.has_slot_checkpoints = (slot_state_bytes > 0);
     fp.bytes_per_checkpoint = slot_state_bytes;
+    fp.aliases_prefill_decode_scratch = true;
 
     return fp;
 }

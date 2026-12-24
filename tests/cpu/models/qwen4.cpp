@@ -327,8 +327,8 @@ void test_memory_math_and_profiles() {
                            kv::fixed_bytes(kv::Format::seal2, cfg)) +
                           (q4::qsa_index_bytes(16, cfg) - q4::qsa_index_bytes(0, cfg)), q4_seal2_fixed,
     };
-    const int fitted_4090 = gpu::largest_context(
-        (std::size_t{4} << 30) - (std::size_t{320} << 20), q4_seal2, 131072);
+    const int fitted_4090 =
+        q4_seal2.fitting_pages((std::size_t{4} << 30) - (std::size_t{320} << 20), 131072 / 16) * 16;
     SEPPIA_TEST_EQ(fitted_4090, 131072);
 }
 
@@ -1532,7 +1532,8 @@ void test_qwen4_prefill_scratch_probe_finalize_allocate_parity() {
     const std::size_t expected_2k = std::size_t{2048} * static_cast<std::size_t>(cfg.hidden) * 56u;
     const std::size_t expected_4k = std::size_t{4096} * static_cast<std::size_t>(cfg.hidden) * 56u;
     SEPPIA_TEST_EQ(fp.prefill.minimum_bytes, expected_2k);
-    SEPPIA_TEST_EQ(fp.prefill.upgrade_bytes(), expected_4k - expected_2k);
+    SEPPIA_TEST_EQ(fp.prefill.preferred_bytes - fp.prefill.minimum_bytes,
+                   expected_4k - expected_2k);
 
     models::FootprintProbeInput pin2k = pin;
     pin2k.profile.prefill_chunk_tokens = 2048;

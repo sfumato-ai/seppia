@@ -27,72 +27,27 @@ models::PoolConfig target_pool(const models::BatchSpec& limits, const draft::Slo
                                int prefill_chunk_tokens,
                                const std::function<bool(const models::PoolConfig&)>& accepts,
                                bool prepare_only) {
-    if (limits.max_slots < 1 || limits.max_slots > models::k_max_active_slots ||
-        options.max_batch_slots < 0 || limits.checkpoint_slots < 0 ||
-        caps.max_neural_slots < 0 || caps.max_suffix_slots < 0 ||
-        layout.kv_initial_mapped_pages < 1 ||
-        layout.kv_initial_mapped_pages > layout.kv_reserved_pages ||
-        layout.fitted_ctx_tokens < 1 || prefill_chunk_tokens < 1) {
+    if (options.max_batch_slots < 0) {
         throw std::invalid_argument("invalid target pool dimensions");
     }
-    models::PoolConfig pool{};
-    pool.ctx_tokens = layout.fitted_ctx_tokens;
-    pool.prefill_chunk_tokens = std::min(prefill_chunk_tokens, pool.ctx_tokens);
-    pool.reserved_kv_pages = layout.kv_reserved_pages;
-    pool.initial_kv_pages = layout.kv_initial_mapped_pages;
-    const auto accepted = [&](const auto& candidate) {
-        return !accepts || accepts(candidate);
+    const int target_checkpoints =
+        options.cache_isolation == tier::CacheIsolation::off
+            ? 0
+            : std::min(limits.checkpoint_slots, options.checkpoint_slots.value_or(1));
+    const gpu::PoolLimits pool_limits{
+        .max_slots = limits.max_slots,
+        .recommended_max_slots = limits.recommended_max_slots,
+        .target_active_slots = options.max_batch_slots ? options.max_batch_slots : 2,
+        .checkpoint_slots = limits.checkpoint_slots,
+        .target_checkpoint_slots = target_checkpoints,
+        .max_spec_verify_rows =
+            std::min(limits.max_spec_verify_rows, draft::k_batch_max_verify_rows),
+        .max_neural_slots = caps.max_neural_slots,
+        .max_suffix_slots = caps.max_suffix_slots,
+        .auto_expand_slots = static_cast<bool>(accepts) && options.max_batch_slots == 0,
+        .use_multi_slot_spec = options.use_multi_slot_spec,
     };
-    if (!accepted(pool)) return {.max_slots = 0};
-
-    const int active = std::min(limits.max_slots, options.max_batch_slots ? options.max_batch_slots : 2);
-    const int checkpoints = options.cache_isolation == tier::CacheIsolation::off
-                                ? 0
-                                : std::min(limits.checkpoint_slots, options.checkpoint_slots.value_or(1));
-    const auto maximize = [&](int models::PoolConfig::*field, int cap) {
-        if (cap <= pool.*field) return;
-        const auto candidate = [&](int count) {
-            auto next = pool;
-            next.*field = count;
-            if (field == &models::PoolConfig::max_slots && pool.max_spec_verify_rows > 0) {
-                if (pool.neural_slots == pool.max_slots) next.neural_slots = std::min(count, caps.max_neural_slots);
-                if (pool.suffix_slots == pool.max_slots) next.suffix_slots = std::min(count, caps.max_suffix_slots);
-            }
-            if (field == &models::PoolConfig::max_spec_verify_rows) {
-                next.*field = models::floor_verify_bucket_rows(count);
-                if (next.*field > 0) {
-                    if (caps.max_neural_slots > 0) next.neural_slots = 1;
-                    else next.suffix_slots = 1;
-                }
-            }
-            return next;
-        };
-        const gpu::Interval span{pool.*field + 1, cap, true};
-        const auto best = gpu::largest_fitting({&span, 1}, [&](int count) {
-            return accepted(candidate(count));
-        });
-        if (best) pool = candidate(*best);
-    };
-    maximize(&models::PoolConfig::max_slots, active);
-    maximize(&models::PoolConfig::checkpoint_slots, std::min(checkpoints, 1));
-    const int draft_slots = options.use_multi_slot_spec ? pool.max_slots : 1;
-    if (draft_slots > 1 && (caps.max_neural_slots || caps.max_suffix_slots)) {
-        maximize(&models::PoolConfig::max_spec_verify_rows,
-                 std::min(limits.max_spec_verify_rows, draft::k_batch_max_verify_rows));
-    }
-    const auto fit_drafts = [&] {
-        const int cap = pool.max_spec_verify_rows ? pool.max_slots : 1;
-        maximize(&models::PoolConfig::neural_slots, std::min(caps.max_neural_slots, cap));
-        maximize(&models::PoolConfig::suffix_slots, std::min(caps.max_suffix_slots, cap));
-    };
-    fit_drafts();
-    if (prepare_only) return pool;
-    if (accepts && !options.max_batch_slots) {
-        maximize(&models::PoolConfig::max_slots, std::min(limits.max_slots, limits.recommended_max_slots));
-        fit_drafts();
-    }
-    maximize(&models::PoolConfig::checkpoint_slots, checkpoints);
-    return pool;
+    return gpu::select_pool(pool_limits, layout, prefill_chunk_tokens, accepts, prepare_only);
 }
 
 void validate_bound_pool(const models::ModelRuntime& runtime, const draft::Drafter* drafter,

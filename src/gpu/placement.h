@@ -3,6 +3,7 @@
 #include "seppia/memory_plan.h"
 
 #include <array>
+#include <compare>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -59,12 +60,32 @@ struct Capacity {
     bool operator==(const Capacity&) const = default;
 };
 
+struct PathId {
+    uint64_t policy_index = 0;
+    uint32_t format_rank = 0;
+    bool has_drafter = false;
+    int static_prefix_slots = 0;
+
+    auto operator<=>(const PathId&) const noexcept = default;
+};
+
+struct PreparationId {
+    int ctx_tokens = 0;
+    int max_slots = 0;
+    int checkpoint_slots = 0;
+    int max_spec_verify_rows = 0;
+    int neural_slots = 0;
+    int suffix_slots = 0;
+
+    auto operator<=>(const PreparationId&) const noexcept = default;
+};
+
 struct ChoiceId {
-    uint64_t path = 0;
-    uint64_t preparation = 0;
+    PathId path{};
+    PreparationId preparation{};
     uint64_t extension = 0;
 
-    bool operator==(const ChoiceId&) const = default;
+    auto operator<=>(const ChoiceId&) const noexcept = default;
 };
 
 struct Choice {

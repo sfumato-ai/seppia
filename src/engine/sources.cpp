@@ -12,7 +12,6 @@
 #include <vector>
 
 namespace seppia {
-inline namespace v084 {
 namespace {
 
 namespace fs = std::filesystem;
@@ -121,5 +120,4 @@ void Sources::revalidate() const {
     throw std::runtime_error(os::path_utf8(file.path) + ": source changed during model startup");
 }
 
-}  // namespace v084
 }  // namespace seppia

@@ -13,7 +13,6 @@
 
 namespace seppia::lora {
 
-// Sequential factors share the largest required workspace.
 struct FoldWorkspace {
     std::size_t minimum = 0;
     std::size_t full = 0;

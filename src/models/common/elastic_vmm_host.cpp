@@ -29,16 +29,6 @@ std::size_t mapped_target_bytes(const Plane& plane, std::size_t count, std::size
     return retained;
 }
 
-template <class Predicate>
-int largest_slot_count(int lo, int hi, Predicate fits) {
-    while (lo < hi) {
-        const int mid = std::midpoint(hi, lo);
-        if (fits(mid)) lo = mid;
-        else hi = mid - 1;
-    }
-    return lo;
-}
-
 }  // namespace
 
 std::size_t kv_plane_target_bytes(const KvPlaneSpec& plane, int pages) {
@@ -106,18 +96,25 @@ std::size_t moe_planes_shrink_release_bytes(std::span<const MoePlaneSpec> planes
 int plan_moe_regrow_slots(std::span<const MoePlaneSpec> planes, int live_slots, int max_slots,
                           std::size_t avail_bytes) {
     const int hi = std::max(0, max_slots);
-    return largest_slot_count(std::clamp(live_slots, 0, hi), hi, [&](int slots) {
-        return moe_planes_regrow_delta_bytes(planes, slots) <= avail_bytes;
-    });
+    const int lo = std::clamp(live_slots, 0, hi);
+    const gpu::Interval range{lo, hi, true};
+    return gpu::largest_fitting(std::span(&range, 1), [&](int slots) {
+               return moe_planes_regrow_delta_bytes(planes, slots) <= avail_bytes;
+           })
+        .value_or(lo);
 }
 
 int plan_moe_shrink_slots(std::span<const MoePlaneSpec> planes, int live_slots, int floor_slots,
                           std::size_t deficit_bytes) {
     const int hi = std::max(0, live_slots);
     if (deficit_bytes == 0) return hi;
-    return largest_slot_count(std::clamp(floor_slots, 0, hi), hi - 1, [&](int slots) {
-        return moe_planes_shrink_release_bytes(planes, slots) >= deficit_bytes;
-    });
+    const int lo = std::clamp(floor_slots, 0, hi);
+    if (lo > hi - 1) return lo;
+    const gpu::Interval range{lo, hi - 1, true};
+    return gpu::largest_fitting(std::span(&range, 1), [&](int slots) {
+               return moe_planes_shrink_release_bytes(planes, slots) >= deficit_bytes;
+           })
+        .value_or(lo);
 }
 
 ElasticStepPlan plan_elastic_step(const ElasticStepInput& in,

@@ -124,7 +124,7 @@ void verify_driver_mapping() {
             for (int q = 1; q <= cap; ++q) {
                 if (observed[q] <= budget) best = q;
             }
-            SEPPIA_TEST_EQ(gpu::largest_context(budget, layout, cap * tokens), best * tokens);
+            SEPPIA_TEST_EQ(layout.fitting_pages(budget, cap) * tokens, best * tokens);
         }
     }
     std::printf("CUDA KV planes=%zu granularity=%zu observed_peak=%zu capacity_checks=%d\n",

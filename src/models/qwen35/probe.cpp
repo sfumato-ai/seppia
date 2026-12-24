@@ -116,13 +116,6 @@ void parse_gguf(const gguf::File& file, std::string_view pfx, ModelConfig& cfg) 
     finalize_standard_transformer(nullptr, cfg);
 }
 
-constexpr std::size_t estimate_graph_overhead_bytes(int num_layers, bool enable_spec) noexcept {
-    constexpr std::size_t k_base_graph_bytes = std::size_t{48} << 20;
-    if (!enable_spec || num_layers <= 0) return k_base_graph_bytes;
-    return std::max(k_base_graph_bytes,
-                    static_cast<std::size_t>(num_layers) * (std::size_t{3} << 20));
-}
-
 constexpr std::size_t estimate_prefill_scratch_bytes(int chunk_tokens, int hidden_dim) noexcept {
     const std::size_t hidden = static_cast<std::size_t>(hidden_dim > 0 ? hidden_dim : 1);
     const std::size_t act_bytes =
@@ -178,8 +171,6 @@ gpu::ModelFootprint probe_footprint(const FootprintProbeInput& in) {
         fp.prefill.minimum_bytes,
         estimate_prefill_scratch_bytes(std::min(eff_prefill_chunk, 2048), cfg.hidden));
     fp.prefill = {minimum, std::max(minimum, full_prefill_bytes)};
-    fp.graph_overhead_bytes = std::max(
-        fp.graph_overhead_bytes, estimate_graph_overhead_bytes(cfg.num_layers, in.has_drafter));
     const bool has_fp8 =
         in.facts.cc_major > 0
             ? in.facts.has_fp8

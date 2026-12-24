@@ -269,8 +269,6 @@ void DeepSeekRuntime::warm_batch_graphs(std::span<const int> slot_buckets,
                     std::ranges::find(verify_row_buckets, width) != verify_row_buckets.end();
                 if (width == 1 ? !decode : !requested && !bound_drafter_) continue;
 
-                // Decode at even position already ran through step_batch. An odd
-                // position needs one real prefix token in the compression state.
                 for (int pos = width == 1 ? 1 : 0; pos <= 1; ++pos) {
                     prepare_solo(*this, pos + width, [&](std::span<const int32_t> tokens) {
                         if (pos) {

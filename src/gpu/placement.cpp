@@ -162,17 +162,19 @@ Fit evaluate(const Snapshot& snapshot, const Choice& choice) {
 
 }  // namespace
 
-bool outranks(const Choice& a, const Choice& b) noexcept {
-    const auto rank = [](const Choice& c) {
-        const auto& p = c.preference;
-        const auto& f = c.capacity;
-        return std::tuple{p.ctx_tokens, ~p.profile_order, p.protected_work,
-                          ~p.working_set_order, ~p.dispatch_order,
-                          f.is_fully_resident, f.resident_experts, f.min_cached_slots,
-                          f.active_slots, f.checkpoint_slots, ~c.id.path, ~c.id.preparation,
-                          ~c.id.extension};
+bool outranks(const Choice& left, const Choice& right) noexcept {
+    const auto priority = [](const Choice& choice) {
+        const auto& pref = choice.preference;
+        const auto& cap = choice.capacity;
+        return std::tuple{pref.ctx_tokens, ~pref.profile_order, pref.protected_work,
+                          ~pref.working_set_order, ~pref.dispatch_order,
+                          cap.is_fully_resident, cap.resident_experts, cap.min_cached_slots,
+                          cap.active_slots, cap.checkpoint_slots};
     };
-    return rank(a) > rank(b);
+    const auto left_rank = priority(left);
+    const auto right_rank = priority(right);
+    if (left_rank != right_rank) return left_rank > right_rank;
+    return left.id < right.id;
 }
 
 Frontier::Frontier(Snapshot snapshot, std::span<const Pressure> history)

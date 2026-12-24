@@ -76,8 +76,6 @@ struct DetectedModel {
     ModelConfig config{};
 };
 
-inline namespace v084 {
-
 struct RuntimeConfig {
     std::filesystem::path model_path;
     std::optional<std::filesystem::path> vision_path;
@@ -111,8 +109,6 @@ struct RuntimeConfig {
         return std::nullopt;
     }
 };
-
-}  // namespace v084
 
 struct PrefillRequest {
     std::span<const int32_t> tokens;

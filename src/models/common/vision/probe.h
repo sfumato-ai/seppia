@@ -11,9 +11,7 @@ class File;
 }  // namespace seppia::gguf
 
 namespace seppia::models {
-inline namespace v084 {
 struct FootprintProbeInput;
-}  // namespace v084
 }
 
 namespace seppia::models::vision {

@@ -99,7 +99,7 @@ void check_auto_boundary(const cli::PlanHardware& hw) {
     gpu::ModelFootprint fp{};
     fp.static_dense_bytes = 4 * k_gib;
     fp.decode_scratch_bytes = 151;
-    fp.graph_overhead_bytes = 73;
+    fp.prefill = gpu::WorkingSet{73};
     gpu::PlanRequest req{};
     req.ctx = {gpu::CtxMode::auto_fit, 65536};
     req.kv_grow = false;

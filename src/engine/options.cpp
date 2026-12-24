@@ -6,6 +6,7 @@
 #include "core/parse.h"
 #include "engine/plan.h"
 #include "models/common/dflash2_config.h"
+#include "models/common/spec/policy.h"
 #include "models/common/spec/window.h"
 #include "models/common/spill/host.h"
 
@@ -562,6 +563,9 @@ Options options_from_env(Options base) {
                 parse_env_bool("SEPPIA_VISION") ? gpu::VisionMode::resident : gpu::VisionMode::off;
         }
     }
+    if (!env::str("SEPPIA_VISION_RESIDENT").empty()) {
+        base.prefer_vision_resident = parse_env_bool("SEPPIA_VISION_RESIDENT");
+    }
     if (const std::string v = env::str("SEPPIA_VRAM_BUDGET"); !v.empty()) {
         base.vram_budget_bytes = parse_vram_budget("SEPPIA_VRAM_BUDGET", v);
     }
@@ -1063,8 +1067,6 @@ DrafterResolution resolve_drafter(const ResolvedOptions& resolved,
     return {kind, std::move(off_reason)};
 }
 
-inline namespace v084 {
-
 gpu::PlanRequest build_plan_request(const ResolvedOptions& resolved, bool has_drafter) {
     gpu::PlanRequest req{};
     req.ctx = resolved.profile.ctx;
@@ -1208,19 +1210,24 @@ gpu::MemoryPlan place_dflash2(const PlanHardware& hw, gpu::ModelFootprint& fp,
         if (limit.mode == gpu::CtxMode::auto_fit && config.has_full_attention_layer() &&
             (!plan.is_feasible || plan.fitted_ctx_tokens < cap)) {
             auto trial = req;
-            for (int tokens = cap; tokens >= k_min_ctx_tokens; --tokens) {
+            gpu::MemoryPlan resized_best{};
+            const gpu::Interval span{k_min_ctx_tokens, cap, true};
+            const auto best_tokens = gpu::largest_fitting({&span, 1}, [&](int tokens) {
                 trial.ctx.tokens = tokens;
                 for (auto& choice : fp.drafter.choices) {
                     choice = dflash2::resize_placement(config, choice, tokens);
                 }
                 auto resized = gpu::plan_memory(hw.devices, hw.host, fp, trial);
                 if (resized.is_feasible && resized.fitted_ctx_tokens == tokens) {
-                    plan = std::move(resized);
-                    break;
+                    resized_best = std::move(resized);
+                    return true;
                 }
-                if (tokens == k_min_ctx_tokens && plan.is_feasible) {
-                    throw std::logic_error("DFlash2: no feasible ring for the fitted context");
-                }
+                return false;
+            });
+            if (best_tokens) {
+                plan = std::move(resized_best);
+            } else if (plan.is_feasible) {
+                throw std::logic_error("DFlash2: no feasible ring for the fitted context");
             }
         }
         if (!plan.is_feasible) {
@@ -1301,10 +1308,9 @@ MemoryPlanResult plan_model_memory(const Options& options, models::DetectedModel
         }
         resolved.profile.vision_mode = gpu::VisionMode::off;
     } else {
-        const auto family = out.detected.family;
-        if (!options.overrides.vision_mode &&
-            (family == models::ArchFamily::qwen4 || family == models::ArchFamily::qwen35) &&
-            env::flag("SEPPIA_VISION_RESIDENT").value_or(false)) {
+        const auto* family = models::find_family(out.detected.family);
+        if (!options.overrides.vision_mode && options.prefer_vision_resident && family &&
+            family->caps.supports_vision_resident) {
             resolved.options.overrides.vision_mode = gpu::VisionMode::resident;
             resolved.profile.vision_mode = gpu::VisionMode::resident;
         }
@@ -1384,34 +1390,39 @@ MemoryPlanResult plan_model_memory(const Options& options, models::DetectedModel
         req.kv_grow = req.kv_grow && hardware.vmm_supported;
         req.pressures = hardware.pressures;
         req.preferred_prefill_tokens = resolved.profile.prefill_chunk_tokens;
-        req.select_pool = [&, with_drafter](const gpu::MemoryPlan& plan,
-                                             const gpu::PoolCheck& accepts, bool prepare_only) {
-            const auto* family = models::find_family(out.detected.family);
-            if (!family) throw std::invalid_argument("missing runtime geometry");
-            auto limits = family->caps.batch;
-            if (!out.footprint.has_slot_checkpoints) limits.checkpoint_slots = 0;
-            if (plan.resolved_spill_mode == SpillMode::hybrid && plan.has_spilled_experts) {
-                limits.max_slots = std::min(limits.max_slots, models::k_spill_max_decode_rows);
-                limits.max_spec_verify_rows =
-                    std::min(limits.max_spec_verify_rows, models::k_spill_max_decode_rows);
-            }
-            draft::SlotCaps slots{};
-            if (enable_spec && with_drafter && limits.max_spec_verify_rows) {
-                if (choice.kind != draft::Kind::suffix) {
-                    slots.max_neural_slots =
-                        mtp ? models::k_mtp_max_neural_slots : out.footprint.drafter.max_neural_slots;
-                    if (plan.drafter_placement) {
-                        slots.max_neural_slots = plan.drafter_placement->max_neural_slots;
-                    }
-                }
-                if (choice.kind == draft::Kind::suffix || choice.kind == draft::Kind::hybrid ||
-                    (choice.kind == draft::Kind::dflash2 && settings.has_dflash2_suffix)) {
-                    slots.max_suffix_slots = limits.max_slots;
-                }
-            }
-            return plan::target_pool(limits, slots, plan, resolved.options,
-                                     resolved.profile.prefill_chunk_tokens, accepts, prepare_only);
+        const auto* family = models::find_family(out.detected.family);
+        if (!family) throw std::invalid_argument("missing runtime geometry");
+        const auto& batch = family->caps.batch;
+        const int checkpoint_cap = out.footprint.has_slot_checkpoints ? batch.checkpoint_slots : 0;
+        const int target_checkpoints =
+            resolved.options.cache_isolation == tier::CacheIsolation::off
+                ? 0
+                : std::min(checkpoint_cap, resolved.options.checkpoint_slots.value_or(1));
+        gpu::PoolLimits pool_limits{
+            .max_slots = batch.max_slots,
+            .recommended_max_slots = batch.recommended_max_slots,
+            .target_active_slots =
+                resolved.options.max_batch_slots ? resolved.options.max_batch_slots : 2,
+            .checkpoint_slots = checkpoint_cap,
+            .target_checkpoint_slots = target_checkpoints,
+            .max_spec_verify_rows =
+                std::min(batch.max_spec_verify_rows, draft::k_batch_max_verify_rows),
+            .hybrid_max_decode_rows = models::k_spill_max_decode_rows,
+            .auto_expand_slots = resolved.options.max_batch_slots == 0,
+            .use_multi_slot_spec = resolved.options.use_multi_slot_spec,
         };
+        if (enable_spec && with_drafter && batch.max_spec_verify_rows > 0) {
+            if (choice.kind != draft::Kind::suffix) {
+                pool_limits.max_neural_slots =
+                    mtp ? models::k_mtp_max_neural_slots : out.footprint.drafter.max_neural_slots;
+                pool_limits.use_drafter_placement_neural_cap = true;
+            }
+            if (choice.kind == draft::Kind::suffix || choice.kind == draft::Kind::hybrid ||
+                (choice.kind == draft::Kind::dflash2 && settings.has_dflash2_suffix)) {
+                pool_limits.max_suffix_slots = batch.max_slots;
+            }
+        }
+        req.pool_limits = pool_limits;
         return req;
     };
     gpu::MemoryPlan& plan = out.plan;
@@ -1500,8 +1511,6 @@ DrafterResolution validate_runtime_drafter(const MemoryPlanResult& selection,
     if (selection.drafter_required) throw std::runtime_error("requested drafter: " + reason);
     return {draft::Kind::none, reason};
 }
-
-}  // namespace v084
 
 draft::AutoSpecPlan plan_auto_spec(const ResolvedOptions& resolved,
                                    const models::DetectedModel& detected,

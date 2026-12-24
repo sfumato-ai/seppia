@@ -34,8 +34,6 @@ constexpr bool embed_needs_host_stage(EmbedResidency residency) noexcept {
     return residency == EmbedResidency::pinned_host;
 }
 
-inline namespace v084 {
-
 struct FootprintProbeInput {
     std::filesystem::path model_path;
     std::optional<std::filesystem::path> vision_path;
@@ -53,8 +51,6 @@ struct FootprintProbeInput {
     gpu::DenseRepackMode dense_repack = gpu::DenseRepackMode::auto_pick;
     std::optional<weights::Policy> weight_policy;
 };
-
-}  // namespace v084
 
 struct VisionSource {
     std::optional<std::filesystem::path> path;

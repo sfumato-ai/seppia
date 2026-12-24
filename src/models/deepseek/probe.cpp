@@ -624,6 +624,7 @@ gpu::ModelFootprint probe_deepseek_footprint(const FootprintProbeInput& in) {
     fp.prefill = gpu::WorkingSet{vram::sat_add(
         fp.prefill.minimum_bytes,
         vram::sat_add(score_scratch, vram::sat_add(mask_bytes, state_misc_bytes)))};
+    fp.aliases_prefill_decode_scratch = true;
     fp.default_kv_format = kv::Format::fp8;
     for (std::size_t i = 0; i < kv::k_format_count; ++i) {
         const auto fmt = static_cast<kv::Format>(i);

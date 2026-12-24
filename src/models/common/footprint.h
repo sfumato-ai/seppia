@@ -13,6 +13,7 @@
 #include "models/common/dflash2_config.h"
 #include "models/common/exl3_host.h"
 #include "models/common/registry.h"
+#include "models/common/spill/host.h"
 #include "models/common/vision/probe.h"
 #include "models/common/weight_layout.h"
 #include "seppia/kv.h"
@@ -355,27 +356,32 @@ inline bool bf16_projection(std::string_view name) noexcept {
     return name.ends_with(".linear_attn.in_proj_a.weight") ||
            name.ends_with(".linear_attn.in_proj_b.weight") || name.ends_with(".ssm_alpha.weight") ||
            name.ends_with(".ssm_beta.weight") || name.ends_with(".ssm_beta_alpha.weight") ||
-           name.ends_with(".shared_expert_gate.weight") || name.ends_with(".ffn_gate_inp_shexp.weight") ||
-           name.ends_with(".indexer.index_qk_proj.weight") ||
-           name.ends_with(".indexer.q_proj.weight") || name.ends_with(".indexer.k_proj.weight") ||
-           name.ends_with(".ple.key_proj.weight") || name.ends_with(".ple.value_proj.weight") ||
-           name.ends_with(".ple_key.weight") || name.ends_with(".ple_value.weight") ||
-           name.ends_with(".hc_attn_inject.weight") || name.ends_with(".hc_ffn_inject.weight") ||
-           router_matrix(name);
+           name.ends_with(".shared_expert_gate.weight") ||
+           name.ends_with(".ffn_gate_inp_shexp.weight") || router_matrix(name);
 }
 
 inline bool is_excluded_fp8_repack_tensor(std::string_view name) noexcept {
     const auto stem = strip_tensor_weight_suffix(name);
     return std::ranges::find(k_default_embed_stems, stem) != k_default_embed_stems.end() ||
            std::ranges::find(k_default_head_stems, stem) != k_default_head_stems.end() ||
-           bf16_projection(name) || name.starts_with("output_hc_") ||
-           name.find("hyper_connection_mixer") != std::string_view::npos;
+           bf16_projection(name);
 }
 
 struct ProjectionPolicy {
     bool native_fp8 = false;
     bool retain_quantized_folds = false;
     std::size_t fold_scratch = 0;
+    bool (*extra_bf16_projection)(std::string_view) noexcept = nullptr;
+    bool (*extra_fp8_repack_exclude)(std::string_view) noexcept = nullptr;
+
+    bool is_bf16_projection(std::string_view name) const noexcept {
+        return bf16_projection(name) || (extra_bf16_projection && extra_bf16_projection(name));
+    }
+
+    bool is_excluded_fp8_repack(std::string_view name) const noexcept {
+        return is_excluded_fp8_repack_tensor(name) || is_bf16_projection(name) ||
+               (extra_fp8_repack_exclude && extra_fp8_repack_exclude(name));
+    }
 };
 
 inline model::DensePlanes folded_layout(DenseTensor& tensor, const lora::Linear& target,
@@ -389,7 +395,7 @@ inline model::DensePlanes folded_layout(DenseTensor& tensor, const lora::Linear&
     tensor.fold_bytes = stage.bytes();
     const auto dense = in.profile.precision.dense;
     const bool head = tensor.role == DenseRole::head;
-    const bool bf16 = tensor.role == DenseRole::embed || bf16_projection(target.key) ||
+    const bool bf16 = tensor.role == DenseRole::embed || policy.is_bf16_projection(target.key) ||
                       target.key.ends_with(".block_inject_weight.weight");
     const auto fmt = bf16 ? F::bf16
                    : head ? model::resolve_head_format(in.weight_policy ? in.weight_policy->head
@@ -397,7 +403,7 @@ inline model::DensePlanes folded_layout(DenseTensor& tensor, const lora::Linear&
                           : model::resolve_online_format(dense, in.facts);
     const bool quantized = policy.retain_quantized_folds && !tensor.floating() &&
                            !bf16 && !(head && fmt == F::bf16);
-    const bool repack = tensor.role == DenseRole::dense && !is_excluded_fp8_repack_tensor(target.key) &&
+    const bool repack = tensor.role == DenseRole::dense && !policy.is_excluded_fp8_repack(target.key) &&
                         in.dense_repack == gpu::DenseRepackMode::fp8 && in.facts.has_fp8;
     const auto layout = model::folded_projection(rows, cols, fmt, quantized, repack);
     if (layout.format == F::q8_0) {
@@ -468,7 +474,7 @@ inline std::optional<model::DensePlanes> scaled_projection_layout(
         }
         if (!w.rows) return model::DensePlanes{};
     }
-    const auto target = dense && !bf16_projection(name)
+    const auto target = dense && !policy.is_bf16_projection(name)
                             ? model::resolve_online_format(in.profile.precision.dense, in.facts)
                             : F::bf16;
     const auto layout = model::fp8_layout(source->format, target, w.rows, w.cols);
@@ -556,7 +562,7 @@ inline model::DensePlanes stacked_projection_layout(DenseTensor& tensor,
         if (tensor.src.source_container == weights::Container::gguf && tensor.weight.rows &&
             !tensor.floating()) {
             return gguf_projection_layout(tensor, in, bundle, allow_tiles,
-                                          !is_excluded_fp8_repack_tensor(name));
+                                          !policy.is_excluded_fp8_repack(name));
         }
     }
     if (!tensor.floating() && tensor.src.source_container == weights::Container::safetensors) {
@@ -581,7 +587,7 @@ inline model::DensePlanes stacked_projection_layout(DenseTensor& tensor,
             return tensor.weight.rows ? tensor.encoded() : model::DensePlanes{};
         }
     }
-    if (bf16_projection(name)) return tensor.encoded();
+    if (policy.is_bf16_projection(name)) return tensor.encoded();
     return stacked_layout(tensor, in);
 }
 
@@ -791,8 +797,6 @@ inline gpu::ModelFootprint probe_standard_footprint(
     fp.decode_scratch_bytes = std::max<std::size_t>(std::size_t{64} << 20, hidden * 16384u);
     fp.prefill = gpu::WorkingSet{
         std::max<std::size_t>(std::size_t{128} << 20, prefill_chunk * hidden * 32u)};
-    fp.graph_overhead_bytes = std::size_t{32} << 20;
-    fp.vmm_plane_overhead_per_layer_bytes = std::size_t{4} << 20;
     fp.bytes_per_slot_state = std::size_t{16} << 20;
 
     std::vector<std::filesystem::path> extras;
@@ -1001,6 +1005,9 @@ inline gpu::ModelFootprint probe_standard_footprint(
         }
         fp.supports_cpu_miss_compute =
             has_moe_weight_tensor && all_moe_mxfp4_row_major && !fp.moe_layers.empty();
+        if (fp.supports_cpu_miss_compute) {
+            fp.measure_hybrid_stage_bytes = measure_spill_hybrid_stage_bytes;
+        }
     }
 
     if (bundle_out != nullptr) {

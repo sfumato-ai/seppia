@@ -238,6 +238,7 @@ gpu::ModelFootprint probe_inkling2_footprint(const FootprintProbeInput& in) {
     gpu::ModelFootprint fp =
         probe_standard_footprint(eff, k_inkling2_schema, nullptr, select, {}, adapters);
     fp.supports_nvme_experts = false;
+    for (auto& layer : fp.moe_layers) layer.resident_only = true;
     fp.default_kv_format = kv::Format::k8v4;
     for (std::size_t i = 0; i < kv::k_format_count; ++i) {
         const auto format = static_cast<kv::Format>(i);

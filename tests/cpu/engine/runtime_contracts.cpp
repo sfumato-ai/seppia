@@ -117,8 +117,6 @@ std::vector<FamilyCase> make_six_families() {
         f.fp.drafter.storage = gpu::WorkingSet{320 * k_mib};
         f.fp.decode_scratch_bytes = 128 * k_mib;
         f.fp.prefill = gpu::WorkingSet{256 * k_mib};
-        f.fp.graph_overhead_bytes = 96 * k_mib;
-        f.fp.vmm_plane_overhead_per_layer_bytes = 4 * k_mib;
         f.fp.bytes_per_slot_state = 64 * k_mib;
         f.fp.has_slot_checkpoints = true;
         f.fp.bytes_per_checkpoint = 64 * k_mib;
@@ -151,8 +149,6 @@ std::vector<FamilyCase> make_six_families() {
         f.fp.lm_head_bytes = 960 * k_mib;
         f.fp.decode_scratch_bytes = 128 * k_mib;
         f.fp.prefill = gpu::WorkingSet{256 * k_mib};
-        f.fp.graph_overhead_bytes = 96 * k_mib;
-        f.fp.vmm_plane_overhead_per_layer_bytes = 4 * k_mib;
         f.fp.bytes_per_slot_state = 64 * k_mib;
         f.fp.has_slot_checkpoints = true;
         f.fp.bytes_per_checkpoint = 64 * k_mib;
@@ -185,8 +181,6 @@ std::vector<FamilyCase> make_six_families() {
         f.fp.lm_head_bytes = 1024 * k_mib;
         f.fp.decode_scratch_bytes = 160 * k_mib;
         f.fp.prefill = gpu::WorkingSet{320 * k_mib};
-        f.fp.graph_overhead_bytes = 96 * k_mib;
-        f.fp.vmm_plane_overhead_per_layer_bytes = 4 * k_mib;
         f.fp.bytes_per_slot_state = 96 * k_mib;
         f.fp.has_slot_checkpoints = true;
         f.fp.bytes_per_checkpoint = 96 * k_mib;
@@ -210,7 +204,6 @@ std::vector<FamilyCase> make_six_families() {
         f.fp.drafter.storage = gpu::WorkingSet{320 * k_mib};
         f.fp.decode_scratch_bytes = 128 * k_mib;
         f.fp.prefill = gpu::WorkingSet{256 * k_mib};
-        f.fp.graph_overhead_bytes = 64 * k_mib;
         f.fp.bytes_per_slot_state = 128 * k_mib;
         f.fp.has_slot_checkpoints = true;
         f.fp.bytes_per_checkpoint = 64 * k_mib;
@@ -242,8 +235,6 @@ std::vector<FamilyCase> make_six_families() {
         f.fp.lm_head_bytes = 512 * k_mib;
         f.fp.decode_scratch_bytes = 128 * k_mib;
         f.fp.prefill = gpu::WorkingSet{320 * k_mib};
-        f.fp.graph_overhead_bytes = 96 * k_mib;
-        f.fp.vmm_plane_overhead_per_layer_bytes = 4 * k_mib;
         f.fp.bytes_per_slot_state = 96 * k_mib;
         f.fp.has_slot_checkpoints = true;
         f.fp.bytes_per_checkpoint = 96 * k_mib;
@@ -274,7 +265,6 @@ std::vector<FamilyCase> make_six_families() {
         f.fp.lm_head_bytes = 1500 * k_mib;
         f.fp.decode_scratch_bytes = 160 * k_mib;
         f.fp.prefill = gpu::WorkingSet{320 * k_mib};
-        f.fp.graph_overhead_bytes = 96 * k_mib;
         f.fp.bytes_per_slot_state = 64 * k_mib;
         f.fp.has_slot_checkpoints = true;
         f.fp.bytes_per_checkpoint = 64 * k_mib;

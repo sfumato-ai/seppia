@@ -61,9 +61,9 @@ void test_intervals() {
     SEPPIA_TEST_THROWS(largest_fitting(bad, [](int) { return true; }), std::invalid_argument);
 }
 
-Choice prepare(uint64_t path, uint64_t id, std::size_t weights, std::size_t working) {
+Choice prepare(uint64_t path, int id, std::size_t weights, std::size_t working) {
     Choice choice{};
-    choice.id = {path, id, 0};
+    choice.id = {PathId{.policy_index = path}, PreparationId{.ctx_tokens = id}, 0};
     choice.preference.ctx_tokens = 4096;
     choice.prepare = {{Phase::load, 5, k_device, weights},
                       {Phase::prepare, 7, k_device, working}};
@@ -154,12 +154,12 @@ void test_pressure() {
     SEPPIA_TEST_EQ(known.consider(retry).status, FitStatus::unresolved);
     SEPPIA_TEST_EQ(known.consider(changed).status, FitStatus::unresolved);
     SEPPIA_TEST_CHECK(known.consider(cheaper));
-    SEPPIA_TEST_EQ(known.winner()->id.preparation, 3u);
+    SEPPIA_TEST_EQ(known.winner()->id.preparation.ctx_tokens, 3);
     auto different = prepare(2, 1, 10, 70);
     SEPPIA_TEST_EQ(known.consider(different).status, FitStatus::unresolved);
     different.prepare.back().step = 8;
     SEPPIA_TEST_CHECK(known.consider(different));
-    different.id.path = 1;
+    different.id.path.policy_index = 1;
     SEPPIA_TEST_EQ(known.consider(different).status, FitStatus::unresolved);
     pressure.shortfall_bytes.reset();
     Frontier opaque(snapshot, std::span(&pressure, 1));
@@ -168,11 +168,11 @@ void test_pressure() {
     const auto smallest = prepare(1, 4, 50, 8);
     SEPPIA_TEST_CHECK(opaque.consider(smallest));
     SEPPIA_TEST_CHECK(opaque.consider(changed));
-    SEPPIA_TEST_EQ(opaque.winner()->id.preparation, 4u);
+    SEPPIA_TEST_EQ(opaque.winner()->id.preparation.ctx_tokens, 4);
     auto other = prepare(2, 2, 45, 20);
     other.preference.ctx_tokens = 4097;
     SEPPIA_TEST_CHECK(opaque.consider(other));
-    SEPPIA_TEST_EQ(opaque.winner()->id.path, 2u);
+    SEPPIA_TEST_EQ(opaque.winner()->id.path.policy_index, 2u);
     other.prepare.push_back({Phase::prepare, 9, k_device, 10});
     other.prepare.push_back({Phase::prepare, 10, k_device, 0, 10});
     SEPPIA_TEST_EQ(record_pressure(snapshot, other, Phase::prepare, 0, k_device, {})->demand_bytes, 75u);
@@ -196,8 +196,8 @@ void test_rank() {
     choices[6].capacity.min_cached_slots = 1;
     choices[7].capacity.active_slots = 1;
     choices[8].capacity.checkpoint_slots = 0;
-    choices[9].id.path = 3;
-    choices[10].id.preparation = 3;
+    choices[9].id.path.policy_index = 3;
+    choices[10].id.preparation.ctx_tokens = 3;
     choices[11].id.extension = 2;
     for (auto& choice : choices) choice.base = choice.capacity;
     for (std::size_t i = 0; i < choices.size(); ++i) {

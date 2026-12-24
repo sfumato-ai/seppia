@@ -284,6 +284,7 @@ gpu::DeviceSnapshot make_device(const VramTier& tier) {
     dev.is_unified_memory = false;
     dev.supports_p2p_to_primary = false;
     dev.is_blas_prewarmed = true;
+    dev.vmm_granularity_bytes = 2 * k_mib;
     dev.facts.cc_major = tier.cc_major;
     dev.facts.cc_minor = tier.cc_minor;
     dev.facts.sms = tier.sms;
@@ -1011,8 +1012,10 @@ void test_invariant3_resident_moe_slot_floors(CheckLog& log,
                 gpu::VisionMode::dynamic, 140.0);
     check_floor("16G_dflash2_64k_int8", "16g_4080", kv::Format::int8, 65536, true,
                 gpu::VisionMode::off, 150.0);
-    check_floor("12G_dflash2_1m_seal2_visdyn", "12g_4070", kv::Format::seal2, 1048576, true,
+    check_floor("12G_dflash2_512k_seal2_visdyn", "12g_4070", kv::Format::seal2, 524288, true,
                 gpu::VisionMode::dynamic, 96.0);
+    check_floor("12G_dflash2_1m_seal2_visoff", "12g_4070", kv::Format::seal2, 1048576, true,
+                gpu::VisionMode::off, 96.0);
     check_floor("12G_nodraft_64k_int8", "12g_4070", kv::Format::int8, 65536, false,
                 gpu::VisionMode::off, 100.0);
     check_floor("24G_dflash2_1m_seal2", "24g_4090_sm89", kv::Format::seal2, 1048576, true,
@@ -1083,11 +1086,14 @@ void test_invariant3_resident_moe_slot_floors(CheckLog& log,
             h128_win.is_windows = true;
             const auto p_hyb_wddm = gpu::plan_memory(d24_wddm, h128_win, nc.footprint, r_hyb);
             const auto p_gpu_wddm = gpu::plan_memory(d24_wddm, h128_win, nc.footprint, r_gpu);
+            const std::size_t expected_wddm_floor =
+                vram::safety_bytes(d24_wddm[0].cuda_free_bytes);
             log.check(p_hyb_wddm.is_feasible && p_gpu_wddm.is_feasible &&
-                          p_hyb_wddm.cards[0].vram_floor_bytes >= 1536 * k_mib &&
+                          p_hyb_wddm.cards[0].vram_floor_bytes == expected_wddm_floor &&
                           p_hyb_wddm.cards[0].vram_floor_bytes >=
                               p_gpu_wddm.cards[0].vram_floor_bytes,
-                      "inv3_spill_dominance", "nc_mxfp4 WDDM hybrid vram_floor < 1536 MiB");
+                      "inv3_spill_dominance",
+                      "nc_mxfp4 WDDM hybrid vram_floor != safety floor");
             log.check(p_hyb.kv_elastic_reclaimable_bytes > p_gpu.kv_elastic_reclaimable_bytes,
                       "inv3_spill_dominance",
                       "nc_mxfp4 hybrid reclaimable (" +

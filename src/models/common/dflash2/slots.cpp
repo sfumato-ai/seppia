@@ -266,8 +266,6 @@ void DFlash2::prepare_commit_buckets(int verify_row_cap, Stream stream) {
             slots[i] = {i, 1, offset, accepted};
             offset += accepted;
         }
-        // The live store consumes actual ring descriptors. Project valid tap rows
-        // before replaying either the preprojected or the fused commit dispatch.
         nn::Ctx ctx = nn::Ctx::over(scratch_base_, scratch_bytes_, stream);
         run_commit_proj(ctx, commit_taps_stage_dev_, bucket);
         cuda::sync_setup(stream);

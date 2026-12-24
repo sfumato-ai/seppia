@@ -17,6 +17,7 @@
 #include <vector>
 
 namespace seppia::kernels::moe::cache {
+struct Stats;
 struct Table;
 }
 
@@ -148,4 +149,7 @@ models::ElasticCacheState summarize_elastic_cache_state(const MoeCacheBank& bank
                                                         const models::SpillMoe* spill) noexcept;
 SpillStats summarize_spill_stats(const MoeCacheBank& bank, const models::SpillMoe* spill,
                                  const gpu::MemoryPlan& plan) noexcept;
+void report_moe_cache_stats(std::string_view tag,
+                            std::span<const kernels::moe::cache::Stats* const> stat_ptrs,
+                            Stream stream) noexcept;
 }  // namespace seppia::model

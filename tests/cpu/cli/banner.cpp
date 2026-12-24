@@ -657,7 +657,7 @@ void test_sidecar_mtp_plan_and_off_reason_banner() {
         std::string base_json;
         SEPPIA_TEST_EQ(run_cli_rc({"seppia", model_gguf.string(), "--drafter", "none",
                                    "--moe-host-budget", "off", "--vram-reserve", "off", "--kv-grow",
-                                   "off", "--ctx", "16", "--json"},
+                                   "off", "--max-batch", "1", "--ctx", "16", "--json"},
                                   make_hw(24 * k_gib), base_json),
                        0);
         const auto jb = nlohmann::json::parse(base_json);
@@ -674,7 +674,7 @@ void test_sidecar_mtp_plan_and_off_reason_banner() {
         std::string tight_json;
         SEPPIA_TEST_EQ(run_cli_rc({"seppia", model_gguf.string(), "--moe-host-budget", "off",
                                    "--vram-reserve", "off", "--vram-budget", tight_budget,
-                                   "--kv-grow", "off", "--ctx", "16", "--json"},
+                                   "--kv-grow", "off", "--max-batch", "1", "--ctx", "16", "--json"},
                                   make_hw(24 * k_gib), tight_json),
                        0);
         const auto jt = nlohmann::json::parse(tight_json);
@@ -687,7 +687,7 @@ void test_sidecar_mtp_plan_and_off_reason_banner() {
         std::string tight_text;
         SEPPIA_TEST_EQ(run_cli_rc({"seppia", model_gguf.string(), "--moe-host-budget", "off",
                                    "--vram-reserve", "off", "--vram-budget", tight_budget,
-                                   "--kv-grow", "off", "--ctx", "16"},
+                                   "--kv-grow", "off", "--max-batch", "1", "--ctx", "16"},
                                   make_hw(24 * k_gib), tight_text),
                        0);
         SEPPIA_TEST_CHECK(tight_text.find("spec: off (insufficient VRAM)") != std::string::npos);
@@ -703,8 +703,8 @@ void test_sidecar_mtp_plan_and_off_reason_banner() {
         std::string explicit_fail;
         SEPPIA_TEST_EQ(run_cli_rc({"seppia", model_gguf.string(), "--drafter", "mtp",
                                    "--moe-host-budget", "off", "--vram-reserve", "off",
-                                   "--vram-budget", tight_budget, "--kv-grow", "off", "--ctx", "16",
-                                   "--json"},
+                                   "--vram-budget", tight_budget, "--kv-grow", "off",
+                                   "--max-batch", "1", "--ctx", "16", "--json"},
                                   make_hw(24 * k_gib), explicit_fail),
                        2);
     }
@@ -750,8 +750,8 @@ void test_sidecar_mtp_plan_and_off_reason_banner() {
 
         std::string df_base_json;
         SEPPIA_TEST_EQ(run_cli_rc({"seppia", dense_dir.string(), "--drafter", "none",
-                                   "--vram-reserve", "off", "--kv-grow", "off", "--ctx", "16",
-                                   "--json"},
+                                   "--vram-reserve", "off", "--kv-grow", "off", "--max-batch", "1",
+                                   "--ctx", "16", "--json"},
                                   make_hw(24 * k_gib), df_base_json),
                        0);
         const auto j_dfb = nlohmann::json::parse(df_base_json);
@@ -766,8 +766,8 @@ void test_sidecar_mtp_plan_and_off_reason_banner() {
 
         std::string df_tight_json;
         SEPPIA_TEST_EQ(run_cli_rc({"seppia", dense_dir.string(), "--vram-reserve", "off",
-                                   "--vram-budget", d_tight_budget, "--kv-grow", "off", "--ctx",
-                                   "16", "--json"},
+                                   "--vram-budget", d_tight_budget, "--kv-grow", "off",
+                                   "--max-batch", "1", "--ctx", "16", "--json"},
                                   make_hw(24 * k_gib), df_tight_json),
                        0);
         const auto j_dft = nlohmann::json::parse(df_tight_json);
@@ -779,7 +779,7 @@ void test_sidecar_mtp_plan_and_off_reason_banner() {
         std::string df_exp_fail;
         SEPPIA_TEST_EQ(run_cli_rc({"seppia", dense_dir.string(), "--drafter", "dflash2",
                                    "--vram-reserve", "off", "--vram-budget", d_tight_budget,
-                                   "--kv-grow", "off", "--ctx", "16", "--json"},
+                                   "--kv-grow", "off", "--max-batch", "1", "--ctx", "16", "--json"},
                                   make_hw(24 * k_gib), df_exp_fail),
                        2);
     }

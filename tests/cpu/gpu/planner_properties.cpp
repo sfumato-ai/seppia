@@ -361,8 +361,7 @@ void audit_elastic_full_spread_and_post_1m_residency(AuditReport& r) {
             pin.free_vram_bytes = dev22.cuda_free_bytes - card.static_weights_bytes -
                                   card.expert_vram_bytes;
             pin.vram_reserve_bytes = card.vram_floor_bytes + q4.fp.decode_scratch_bytes +
-                                     q4.fp.prefill.minimum_bytes + q4.fp.graph_overhead_bytes +
-                                     q4.fp.bytes_per_slot_state;
+                                     q4.fp.prefill.minimum_bytes + q4.fp.bytes_per_slot_state;
             pin.host_ram_available_bytes = host64.mem.available_bytes;
             pin.kv_grow = true;
             pin.kv_initial_mapped_pages = mp.kv_initial_mapped_pages;
@@ -1049,8 +1048,6 @@ void audit_conservation_and_monotonicity_sweep(AuditReport& r) {
     light_moe.lm_head_bytes = 256 * k_mib;
     light_moe.decode_scratch_bytes = 64 * k_mib;
     light_moe.prefill = gpu::WorkingSet{128 * k_mib};
-    light_moe.graph_overhead_bytes = 32 * k_mib;
-    light_moe.vmm_plane_overhead_per_layer_bytes = 4 * k_mib;
     light_moe.has_slot_checkpoints = true;
     light_moe.bytes_per_slot_state = 32 * k_mib;
     light_moe.bytes_per_checkpoint = 32 * k_mib;
@@ -1260,6 +1257,7 @@ void audit_all_families_kv_ctx_feature_matrix(AuditReport& r, bool exhaustive) {
         gpu::ModelFootprint fp = models::probe_footprint(det, pin);
         fp.static_dense_bytes = static_mib * k_mib;
         fp.embed_bytes = 512 * k_mib;
+        fp.embed_host_payload_bytes = 0;
         fp.lm_head_bytes = 512 * k_mib;
         fp.vision_bytes = 400 * k_mib;
         fp.vision_dynamic_peak_bytes = 528 * k_mib;
@@ -1296,15 +1294,24 @@ void audit_all_families_kv_ctx_feature_matrix(AuditReport& r, bool exhaustive) {
             pin.profile = gpu::pick(dev.facts, gpu::Preset::auto_pick, {}, cfg);
             const auto native = models::probe_footprint(det, pin);
             const std::string tag = fname + "/" + env.name;
-            const auto requires_spill = [&](const gpu::ModelFootprint& layout) {
+            const auto requires_spill = [&](const gpu::ModelFootprint& layout, std::size_t fmt_idx,
+                                            int min_ctx_tokens) {
                 std::size_t weights = layout.static_dense_bytes + layout.lm_head_bytes;
                 for (const auto& layer : layout.moe_layers) {
                     weights += static_cast<std::size_t>(layer.experts) * layer.expert_slab_bytes;
                 }
-                const auto minimum = weights + layout.embed_bytes + layout.decode_scratch_bytes +
-                                     layout.prefill.minimum_bytes + layout.graph_overhead_bytes +
+                const std::size_t scratch =
+                    layout.aliases_prefill_decode_scratch
+                        ? std::max(layout.decode_scratch_bytes, layout.prefill.preferred_bytes)
+                        : layout.decode_scratch_bytes + layout.prefill.preferred_bytes;
+                const auto& kv_fmt = layout.kv_by_format[fmt_idx];
+                const int min_pages =
+                    std::max(1, (min_ctx_tokens + kv_fmt.page_tokens - 1) / kv_fmt.page_tokens);
+                const std::size_t kv_bytes = kv_fmt.extent(min_pages, 0).value_or(0);
+                const auto minimum = weights + layout.embed_bytes + scratch + kv_bytes +
                                      layout.bytes_per_slot_state + layout.bytes_per_checkpoint;
-                return env.is_uma && minimum + 700 * k_mib > dev.cuda_free_bytes;
+                return env.is_uma &&
+                       minimum + vram::safety_bytes(dev.cuda_free_bytes) > dev.cuda_free_bytes;
             };
             for (const auto fmt : supported_fmts) {
                 const auto fi = static_cast<std::size_t>(fmt);
@@ -1316,7 +1323,7 @@ void audit_all_families_kv_ctx_feature_matrix(AuditReport& r, bool exhaustive) {
                 req.kv_grow = native.supports_kv_grow();
                 const auto raw = gpu::plan_memory(std::span(&dev, 1), host, native, req);
                 check_conservation(r, raw, std::span(&dev, 1), host, native, tag.c_str());
-                const bool impossible = requires_spill(native);
+                const bool impossible = requires_spill(native, fi, 2048);
                 probed.record(impossible ? !raw.is_feasible &&
                                   raw.reject_reason.find("unified-memory") != std::string::npos
                                 : raw.is_feasible && raw.resolved_kv_format == fmt &&
@@ -1363,7 +1370,8 @@ void audit_all_families_kv_ctx_feature_matrix(AuditReport& r, bool exhaustive) {
                             " ctx=" + std::to_string(ctx) + " variant=" + std::to_string(variant));
                     }
                 }
-                decisions.record(requires_spill(fp) ? hits == 0 : hits > 0, tag + " fmt=" + std::to_string(fi));
+                decisions.record(requires_spill(fp, fi, 16) ? hits == 0 : hits > 0,
+                                 tag + " fmt=" + std::to_string(fi));
             }
         }
 

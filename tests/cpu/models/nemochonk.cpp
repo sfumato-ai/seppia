@@ -767,9 +767,7 @@ void test_moe_spill_slots_match_memory_plan() {
         fp.embed_bytes = std::size_t{1536} * k_mib;
         fp.decode_scratch_bytes = 256 * k_mib;
         fp.prefill = gpu::WorkingSet{512 * k_mib};
-        fp.graph_overhead_bytes = 256 * k_mib;
         fp.drafter.storage = gpu::WorkingSet{std::size_t{1800} * k_mib};
-        fp.vmm_plane_overhead_per_layer_bytes = 8 * k_mib;
         fp.supports_nvme_experts = false;
         fp.default_kv_format = kv::Format::int8;
         fp.kv_by_format[static_cast<std::size_t>(kv::Format::int8)] =

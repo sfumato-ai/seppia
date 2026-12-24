@@ -438,6 +438,7 @@ struct Options {
     edit::Settings edit{};
     std::vector<std::filesystem::path> extra_weights;
     bool verify_pack = false;
+    bool prefer_vision_resident = false;
     std::optional<int> checkpoint_slots{};
 };
 

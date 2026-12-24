@@ -33,33 +33,12 @@ std::unique_ptr<ModelRuntime> make_runtime(const RuntimeConfig& cfg, edit::Plan 
 }
 
 void report_cache(const Weights& w, Stream stream) noexcept {
-    if (stream == nullptr) return;
-    kernels::moe::cache::Stats sum{};
-    int layers = 0;
+    std::vector<const kernels::moe::cache::Stats*> stat_ptrs;
+    stat_ptrs.reserve(w.layers.size());
     for (const LayerWeights& lw : w.layers) {
-        if (!lw.moe.cache.is_backed()) continue;
-        kernels::moe::cache::Stats s{};
-        if (cudaMemcpyAsync(&s, lw.moe.cache.stats, sizeof(s), cudaMemcpyDeviceToHost, stream) !=
-            cudaSuccess) {
-            (void)cudaGetLastError();
-            return;
-        }
-        cuda::drain_teardown(stream);
-        sum.hits += s.hits;
-        sum.misses += s.misses;
-        ++layers;
+        if (lw.moe.cache.is_backed()) stat_ptrs.push_back(lw.moe.cache.stats);
     }
-    const unsigned long long loads = sum.hits + sum.misses;
-    if (layers == 0 || loads == 0) return;
-    char msg[192];
-    std::snprintf(msg, sizeof(msg),
-                  "qwen35: moe-cache hit rate %.1f%% (%llu hits, %llu misses, %d layers)",
-                  100.0 * static_cast<double>(sum.hits) / static_cast<double>(loads), sum.hits,
-                  sum.misses, layers);
-    try {
-        log::info(msg);
-    } catch (...) {
-    }
+    model::report_moe_cache_stats("qwen35", stat_ptrs, stream);
 }
 
 struct EncodedImage {

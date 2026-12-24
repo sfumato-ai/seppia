@@ -174,7 +174,6 @@ void exercise_hot_stack_paths() {
         fp.embed_bytes = std::size_t{500} << 20;
         fp.decode_scratch_bytes = std::size_t{128} << 20;
         fp.prefill = gpu::WorkingSet{std::size_t{256} << 20};
-        fp.graph_overhead_bytes = std::size_t{128} << 20;
         fp.default_kv_format = kv::Format::fp8;
         fp.kv_by_format[static_cast<std::size_t>(kv::Format::fp8)] = {
             16, std::size_t{160} << 10, 0};

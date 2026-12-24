@@ -22,9 +22,7 @@
 #include <vector>
 
 namespace seppia::gpu {
-inline namespace v084 {
 
-inline constexpr std::size_t k_dense_fp8_repack_reserve_bytes = std::size_t{564} << 20;
 enum class ExpertBacking : uint8_t {
     none = 0,
     pinned_ram = 1,
@@ -155,7 +153,6 @@ struct LayerExpertFootprint {
     std::size_t expert_slab_bytes = 0;
     uint16_t size_class_id = 0;
     float slot_weight = 1.0f;
-    bool is_resident_preferred = false;
     std::array<std::size_t, 6> plane_strides{};
     int fetch_slots = 0;
     bool resident_only = false;
@@ -172,10 +169,6 @@ struct WorkingSet {
     constexpr explicit WorkingSet(std::size_t fixed) noexcept : WorkingSet(fixed, fixed) {}
     constexpr WorkingSet(std::size_t minimum, std::size_t preferred) noexcept
         : minimum_bytes(minimum), preferred_bytes(preferred) {}
-
-    constexpr std::size_t upgrade_bytes() const noexcept {
-        return preferred_bytes > minimum_bytes ? preferred_bytes - minimum_bytes : 0;
-    }
 };
 
 struct DrafterLayout {
@@ -209,10 +202,6 @@ struct ModelFootprint {
         return vram::pin_charge(payload, page_bytes);
     }
 
-    constexpr std::size_t ple_pin_bytes(std::size_t page_bytes) const noexcept {
-        return vram::pin_charge(aux_mmap_bytes, page_bytes);
-    }
-
     std::vector<LayerExpertFootprint> moe_layers;
     std::array<KvFormatFootprint, kv::k_format_count> kv_by_format{};
     kv::Format default_kv_format = kv::Format::fp8;
@@ -223,14 +212,15 @@ struct ModelFootprint {
     std::size_t bytes_per_checkpoint = 0;
     WorkingSet prefill{};
     std::size_t decode_scratch_bytes = 0;
-    std::size_t graph_overhead_bytes = 0;
-    std::size_t vmm_plane_overhead_per_layer_bytes = 0;
+    bool aliases_prefill_decode_scratch = false;
     bool has_lowbit_gguf_dense = false;
     bool has_gguf_quant_dense = false;
     std::size_t dense_fp8_repack_delta_bytes = 0;
     bool supports_nvme_experts = false;
     bool supports_mmap_experts = false;
     bool supports_cpu_miss_compute = false;
+    std::size_t (*measure_hybrid_stage_bytes)(std::span<const LayerExpertFootprint>,
+                                              std::span<const int>) = nullptr;
     KvBacking kv_backing = KvBacking::vmm;
 
     constexpr bool supports_kv_grow() const noexcept { return kv_backing != KvBacking::linear; }
@@ -244,8 +234,6 @@ struct ModelFootprint {
 };
 
 struct MemoryPlan;
-
-using PoolCheck = std::function<bool(const PoolConfig&)>;
 
 struct PlanRequest {
     CtxLimit ctx{};
@@ -274,10 +262,9 @@ struct PlanRequest {
     bool has_dynamic_moe_lora = false;
     bool lm_head_q6 = false;
     bool is_vision_explicit = false;
-    std::function<PoolConfig(const MemoryPlan&, const PoolCheck&, bool)> select_pool{};
+    std::optional<PoolLimits> pool_limits;
     std::span<const Pressure> pressures{};
     int preferred_prefill_tokens = 0;
-    bool fixed_prefill = false;
 
     constexpr CtxLimit context_limit(const ModelFootprint& fp) const noexcept {
         if (kv_pool_tokens) return {CtxMode::fixed, *kv_pool_tokens};
@@ -395,8 +382,9 @@ DeviceSnapshot snapshot_device(int device_id, int primary_device_id = 0,
 ResidencySummary summarize_residency(const MemoryPlan& plan, int total_layers,
                                      int experts_per_layer = 0) noexcept;
 
-int largest_context(std::size_t avail_bytes, const KvFormatFootprint& kvf,
-                    int cap_tokens = 512000) noexcept;
+PoolConfig select_pool(const PoolLimits& limits, const MemoryPlan& plan, int prefill_chunk_tokens,
+                       const std::function<bool(const PoolConfig&)>& accepts,
+                       bool prepare_only = false);
 
 MemoryPlan plan_memory(std::span<const DeviceSnapshot> devices, const HostSnapshot& host,
                        const ModelFootprint& footprint, const PlanRequest& req);
@@ -405,5 +393,4 @@ std::string format_plan(const MemoryPlan& plan, bool as_json = false);
 std::string format_layout(const MemoryPlan& plan, std::string_view stage, uint64_t generation,
                           std::span<const Backing> arenas, const admission::Account& account);
 
-}  // namespace v084
 }  // namespace seppia::gpu

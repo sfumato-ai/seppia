@@ -62,8 +62,6 @@ void register_builtin_models() {
     });
 }
 
-inline namespace v084 {
-
 models::RuntimeConfig make_runtime_config(const MemoryPlanResult& selection,
                                           bool allow_pruned_unembed, bool enable_multi_shape) {
     if (selection.resolved.options.kv_grow && !selection.vmm_supported) {
@@ -114,8 +112,6 @@ MemoryPlanResult plan_engine_memory(const Options& options, bool enable_spec,
     hardware.pressures = pressures;
     return plan_model_memory(options, models::detect_model(options.model_path), hardware, enable_spec);
 }
-
-}  // namespace v084
 
 namespace {
 

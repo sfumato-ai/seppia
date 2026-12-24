@@ -18,8 +18,6 @@
 
 namespace seppia::gpu {
 
-inline namespace v084 {
-
 DeviceSnapshot snapshot_device(int device_id, int primary_device_id, bool is_blas_prewarmed) {
     if (!cuda::has_driver()) {
         throw std::runtime_error("gpu::snapshot_device: NVIDIA CUDA driver not found");
@@ -61,7 +59,5 @@ DeviceSnapshot snapshot_device(int device_id, int primary_device_id, bool is_bla
     snap.is_blas_prewarmed = is_blas_prewarmed;
     return snap;
 }
-
-}  // namespace v084
 
 }  // namespace seppia::gpu

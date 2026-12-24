@@ -361,7 +361,6 @@ gpu::ModelFootprint probe_nemochonk_footprint(const FootprintProbeInput& in) {
     fp.bytes_per_slot_state = gdp_bytes + seal_slot_bytes;
     fp.has_slot_checkpoints = true;
     fp.bytes_per_checkpoint = fp.bytes_per_slot_state;
-    fp.graph_overhead_bytes = std::max(fp.graph_overhead_bytes, k_graph_reserve_bytes);
     if (has_mtp && cfg.hidden > 0) {
         const std::size_t prefill_chunk =
             static_cast<std::size_t>(std::clamp(in.profile.prefill_chunk_tokens, 64, 512));
@@ -424,6 +423,8 @@ gpu::ModelFootprint probe_nemochonk_footprint(const FootprintProbeInput& in) {
             fp.supports_cpu_miss_compute = !is_exl3 && has_mxfp4_scales;
         }
         fp.supports_mmap_experts = fp.supports_cpu_miss_compute;
+        fp.measure_hybrid_stage_bytes =
+            fp.supports_cpu_miss_compute ? measure_spill_hybrid_stage_bytes : nullptr;
 
         if (fp.moe_layers.size() == k_moe_miss_weights.size()) {
             for (std::size_t mi = 0; mi < fp.moe_layers.size(); ++mi) {
@@ -828,7 +829,6 @@ ArchConfig load_arch_config(const std::filesystem::path& model_path) {
 
 std::optional<std::string> mtp_projection_stem(const checkpoint::Bundle& bundle, int trunk_blocks) {
     if (bundle.contains("mtp_linear.weight")) return "mtp_linear";
-    // Discovery has no target yet. Selection must match the target's actual next block.
     const auto block_projection = [&](std::string_view suffix) -> std::optional<std::string> {
         if (trunk_blocks >= 0) {
             auto stem = gguf_block_key(trunk_blocks, suffix);

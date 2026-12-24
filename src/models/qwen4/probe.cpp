@@ -173,6 +173,19 @@ void measure_ple(const checkpoint::Bundle& bundle, const ModelConfig& cfg, gpu::
     fp.supports_ple_ram = can_map_ple(source.shards.front()->storage, dim) && source.rows(dim);
 }
 
+bool is_qwen4_bf16_projection(std::string_view name) noexcept {
+    return name.ends_with(".indexer.index_qk_proj.weight") ||
+           name.ends_with(".indexer.q_proj.weight") || name.ends_with(".indexer.k_proj.weight") ||
+           name.ends_with(".ple.key_proj.weight") || name.ends_with(".ple.value_proj.weight") ||
+           name.ends_with(".ple_key.weight") || name.ends_with(".ple_value.weight") ||
+           name.ends_with(".hc_attn_inject.weight") || name.ends_with(".hc_ffn_inject.weight");
+}
+
+bool is_qwen4_excluded_fp8_repack(std::string_view name) noexcept {
+    return name.starts_with("output_hc_") ||
+           name.find("hyper_connection_mixer") != std::string_view::npos;
+}
+
 gpu::ModelFootprint probe_qwen4_footprint(const FootprintProbeInput& in) {
     FootprintProbeInput eff = in;
     if (eff.config.hidden == 0) eff.config = default_config();
@@ -201,7 +214,7 @@ gpu::ModelFootprint probe_qwen4_footprint(const FootprintProbeInput& in) {
             if (name.starts_with("output_hc_") || name.find(".hc_attn_") != std::string_view::npos ||
                 name.find(".hc_ffn_") != std::string_view::npos) {
                 if (f32_vector(name)) return model::vector_planes<float>(src.numel());
-                if (bf16_projection(name)) return tensor.encoded();
+                if (bf16_projection(name) || is_qwen4_bf16_projection(name)) return tensor.encoded();
                 const auto fmt = model::resolve_head_format(input.profile.precision.dense, input.facts);
                 return tensor.stacked(fmt, false);
             }
@@ -217,9 +230,13 @@ gpu::ModelFootprint probe_qwen4_footprint(const FootprintProbeInput& in) {
                 return tensor.stacked(fmt, false);
             }
         }
-        return stacked_projection_layout(tensor, input, bundle,
-                                          {.retain_quantized_folds = true,
-                                           .fold_scratch = k_lora_fold_scratch_bytes}, tiles);
+        return stacked_projection_layout(
+            tensor, input, bundle,
+            {.retain_quantized_folds = true,
+             .fold_scratch = k_lora_fold_scratch_bytes,
+             .extra_bf16_projection = is_qwen4_bf16_projection,
+             .extra_fp8_repack_exclude = is_qwen4_excluded_fp8_repack},
+            tiles);
     };
     const auto adapters = [&](const checkpoint::Bundle& bundle) {
         return open_adapters(bundle, cfg, eff.loras,

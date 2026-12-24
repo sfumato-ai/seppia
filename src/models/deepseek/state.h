@@ -148,7 +148,6 @@ struct RuntimeState {
     bool nvme_wave_stage_busy = false;
     bool nvme_wave_stage_tried = false;
     cuda::DeviceBuffer nvme_slot_idx_dev;
-    // Both position parities, including the leading island before any Engram lookup.
     model::GraphCache<GraphKey, std::monostate,
                       k_step_batch_tokens * 2 * (1 + k_default_engram_layers.size())> graphs;
     model::PrunedHead pruned_head;

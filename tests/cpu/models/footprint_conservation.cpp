@@ -653,10 +653,16 @@ void check_resident(const gpu::ModelFootprint& fp, const gpu::DeviceSnapshot& de
     SEPPIA_TEST_EQ(alloc.kv_reserved_bytes,
                    static_cast<std::size_t>(pages) * kv_cost.bytes + kv_cost.fixed);
     SEPPIA_TEST_EQ(alloc.kv_initial_mapped_bytes, alloc.kv_reserved_bytes);
+    const std::size_t scratch_bytes =
+        fp.aliases_prefill_decode_scratch
+            ? std::max(fp.decode_scratch_bytes, fp.prefill.preferred_bytes)
+            : (fp.decode_scratch_bytes + fp.prefill.preferred_bytes);
     SEPPIA_TEST_EQ(alloc.scratch_and_graph_bytes,
-                   fp.decode_scratch_bytes + fp.prefill.preferred_bytes +
-                   fp.bytes_per_slot_state + (fp.has_slot_checkpoints ? fp.bytes_per_checkpoint : 0u));
-    const std::size_t host_weights = shared + fp.aux_mmap_bytes + fp.aux_pinned_ram_bytes;
+                   scratch_bytes + fp.bytes_per_slot_state +
+                       (fp.has_slot_checkpoints ? fp.bytes_per_checkpoint : 0u));
+    const std::size_t host_weights =
+        shared + vram::pin_charge(fp.aux_mmap_bytes, host.page_bytes) +
+        vram::pin_charge(fp.aux_pinned_ram_bytes, host.page_bytes);
     check_card(dev, host, alloc, dev.is_unified_memory ? host_weights : 0u);
 }
 
@@ -686,10 +692,12 @@ void check_budgets(const gpu::ModelFootprint& fp, const gpu::DeviceSnapshot& dev
         auto fit = req;
         fit.ctx.mode = gpu::CtxMode::auto_fit;
         fit.vram_reserve_bytes = 0;
+        fit.moe_host_bytes = 0;
         const auto& alloc = plan.cards.front();
-        const std::size_t exact = alloc.static_weights_bytes + alloc.expert_vram_bytes +
-                                  alloc.kv_reserved_bytes + alloc.scratch_and_graph_bytes +
-                                  (dev.is_unified_memory ? fp.aux_mmap_bytes : 0u);
+        const std::size_t exact =
+            alloc.static_weights_bytes + alloc.expert_vram_bytes + alloc.kv_reserved_bytes +
+            alloc.scratch_and_graph_bytes +
+            (dev.is_unified_memory ? vram::pin_charge(fp.aux_mmap_bytes, host.page_bytes) : 0u);
         for (const std::size_t bytes : {exact - 1u, exact, exact + 1u}) {
             tight.cuda_free_bytes = bytes;
             const auto planned = gpu::plan_memory(std::span{&tight, 1u}, host, fp, fit);
@@ -704,7 +712,13 @@ void check_budgets(const gpu::ModelFootprint& fp, const gpu::DeviceSnapshot& dev
         if (!plan.is_embed_host) continue;
         auto pinned = host;
         pinned.has_pin_limit_override = true;
-        pinned.pin_limit_bytes = plan.runtime_pin_overhead_bytes + fp.embed_bytes + fp.aux_mmap_bytes;
+        const std::size_t ple_pin =
+            plan.resolved_ple_io == PleIoPreference::ram
+                ? vram::pin_charge(fp.aux_mmap_bytes, host.page_bytes)
+                : 0;
+        pinned.pin_limit_bytes = plan.runtime_pin_overhead_bytes +
+                                 vram::pin_charge(fp.aux_pinned_ram_bytes, host.page_bytes) +
+                                 fp.embed_host_bytes(host.page_bytes) + ple_pin;
         check_resident(fp, dev, pinned, req, gpu::plan_memory(cards, pinned, fp, req), kv_cost);
         --pinned.pin_limit_bytes;
         const auto over = gpu::plan_memory(cards, pinned, fp, req);
@@ -820,7 +834,7 @@ void test_moe_placement_edges() {
     const auto host = test_fixtures::make_host(8, 6);
     constexpr std::size_t k_total_rows = 65536;
     constexpr std::size_t k_experts_bytes = k_total_rows * k_mxfp4.bytes_per_256;
-    constexpr std::size_t k_planes_bytes = 4u * test_fixtures::k_mib;
+    constexpr std::size_t k_hybrid_layers = 4;
     std::size_t tested = 0;
     for (const Family& fam : families()) {
         if (!fam.caps.has_runtime) continue;
@@ -841,8 +855,21 @@ void test_moe_placement_edges() {
         in.profile.precision.w13_expert = weights::ExpertFormat::mxfp4;
         in.profile.precision.w2_expert = weights::ExpertFormat::mxfp4;
         in.use_pruned_unembed = false;
-        const auto fp = probe_footprint(detected, in);
+        gpu::ModelFootprint fp = probe_footprint(detected, in);
         check_weights(spec, k_mxfp4, fp, rows);
+        const bool is_resident_only =
+            fam.id == ArchFamily::deepseek || fam.id == ArchFamily::inkling2;
+        if (!is_resident_only) {
+            const gpu::LayerExpertFootprint proto = fp.moe_layers.front();
+            fp.moe_layers.clear();
+            for (std::size_t l = 0; l < k_hybrid_layers; ++l) {
+                gpu::LayerExpertFootprint layer = proto;
+                layer.layer = static_cast<int>(l);
+                fp.moe_layers.push_back(layer);
+            }
+        }
+        const std::size_t total_experts_bytes =
+            is_resident_only ? k_experts_bytes : (k_hybrid_layers * k_experts_bytes);
         const auto cost = expected_kv(fam.id, kv::Format::bf16);
         auto req = fixed_request(kv::Format::bf16);
         req.spill_mode = SpillMode::hybrid;
@@ -861,16 +888,18 @@ void test_moe_placement_edges() {
 
         --dev.cuda_free_bytes;
         const auto spill = gpu::plan_memory(cards, host, fp, req);
-        if (fam.id == ArchFamily::deepseek) {
+        if (is_resident_only) {
             SEPPIA_TEST_CHECK(!spill.is_feasible && !spill.reject_reason.empty());
             req.spill_mode = SpillMode::gpu;
             const auto narrow = gpu::plan_memory(cards, host, fp, req);
             SEPPIA_TEST_CHECK(!narrow.is_feasible);
-            auto peer = test_fixtures::make_device(1, 24, 24064, 8, 9, 128, 1008);
-            peer.supports_p2p_to_primary = true;
-            req.peer_gpu_ids = {peer.device_id};
-            const auto remote = gpu::plan_memory(std::array{dev, peer}, host, fp, req);
-            SEPPIA_TEST_CHECK(!remote.is_feasible);
+            if (fam.id == ArchFamily::deepseek) {
+                auto peer = test_fixtures::make_device(1, 24, 24064, 8, 9, 128, 1008);
+                peer.supports_p2p_to_primary = true;
+                req.peer_gpu_ids = {peer.device_id};
+                const auto remote = gpu::plan_memory(std::array{dev, peer}, host, fp, req);
+                SEPPIA_TEST_CHECK(!remote.is_feasible);
+            }
             ++tested;
             continue;
         }
@@ -878,13 +907,16 @@ void test_moe_placement_edges() {
         SEPPIA_TEST_CHECK(spill.has_spilled_experts);
         SEPPIA_TEST_EQ(spill.resolved_spill_mode, SpillMode::hybrid);
         SEPPIA_TEST_EQ(spill.expert_backing, gpu::ExpertBacking::pinned_ram);
-        SEPPIA_TEST_EQ(spill.expert_ram_bytes, k_experts_bytes);
-        SEPPIA_TEST_EQ(spill.expert_layers.size(), 1u);
+        SEPPIA_TEST_EQ(spill.expert_ram_bytes, total_experts_bytes);
+        SEPPIA_TEST_EQ(spill.expert_layers.size(), k_hybrid_layers);
         const std::size_t slab = k_experts_bytes / experts;
-        const std::size_t fit = (k_experts_bytes - 1u - k_planes_bytes) / slab;
-        SEPPIA_TEST_EQ(spill.expert_layers[0].primary_vram_slots, static_cast<int>(fit));
-        SEPPIA_TEST_EQ(spill.expert_disjoint_host_bytes, (experts - fit) * slab);
-        SEPPIA_TEST_EQ(spill.cards[0].expert_vram_bytes, fit * slab + k_planes_bytes);
+        const int expected_live = static_cast<int>(experts - 1u);
+        for (const auto& lp : spill.expert_layers) {
+            SEPPIA_TEST_EQ(lp.primary_vram_slots, expected_live);
+        }
+        SEPPIA_TEST_EQ(spill.expert_disjoint_host_bytes, k_hybrid_layers * slab);
+        SEPPIA_TEST_EQ(spill.cards[0].expert_vram_bytes,
+                       k_hybrid_layers * static_cast<std::size_t>(expected_live) * slab);
         check_card(dev, host, spill.cards[0]);
 
         auto limited = req;
@@ -893,7 +925,7 @@ void test_moe_placement_edges() {
         if (fam.id == ArchFamily::nemochonk) {
             require_feasible(under);
             SEPPIA_TEST_EQ(under.expert_backing, gpu::ExpertBacking::file_mmap);
-            SEPPIA_TEST_EQ(under.expert_mmap_bytes, k_experts_bytes);
+            SEPPIA_TEST_EQ(under.expert_mmap_bytes, total_experts_bytes);
             SEPPIA_TEST_EQ(under.expert_ram_bytes, 0u);
         } else {
             SEPPIA_TEST_CHECK(!under.is_feasible && !under.reject_reason.empty());
@@ -911,23 +943,25 @@ void test_moe_placement_edges() {
 
         auto peer = test_fixtures::make_device(1, 24, 24064, 8, 9, 128, 1008);
         peer.supports_p2p_to_primary = true;
-        peer.cuda_free_bytes = k_experts_bytes;
+        peer.cuda_free_bytes = total_experts_bytes;
         req.peer_gpu_ids = {peer.device_id};
         const auto remote = gpu::plan_memory(std::array{dev, peer}, host, fp, req);
         require_feasible(remote);
         SEPPIA_TEST_EQ(remote.cards.size(), 2u);
         SEPPIA_TEST_CHECK(!remote.has_spilled_experts);
         SEPPIA_TEST_EQ(remote.cards[0].expert_vram_bytes, 0u);
-        SEPPIA_TEST_EQ(remote.cards[1].expert_vram_bytes, k_experts_bytes);
+        SEPPIA_TEST_EQ(remote.cards[1].expert_vram_bytes, total_experts_bytes);
         SEPPIA_TEST_EQ(remote.expert_ram_bytes + remote.expert_mmap_bytes, 0u);
-        SEPPIA_TEST_EQ(remote.expert_layers[0].peer_vram_slots, static_cast<int>(experts));
+        for (const auto& lp : remote.expert_layers) {
+            SEPPIA_TEST_EQ(lp.peer_vram_slots, static_cast<int>(experts));
+        }
         check_card(dev, host, remote.cards[0]);
         check_card(peer, host, remote.cards[1]);
-        --peer.cuda_free_bytes;
+        peer.cuda_free_bytes = k_experts_bytes - 1u;
         const auto short_peer = gpu::plan_memory(std::array{dev, peer}, host, fp, req);
         require_feasible(short_peer);
         SEPPIA_TEST_CHECK(short_peer.has_spilled_experts);
-        SEPPIA_TEST_EQ(short_peer.expert_ram_bytes, k_experts_bytes);
+        SEPPIA_TEST_EQ(short_peer.expert_ram_bytes, total_experts_bytes);
         SEPPIA_TEST_EQ(short_peer.cards[1].expert_vram_bytes, 0u);
         ++tested;
     }
@@ -1327,7 +1361,8 @@ void test_host_table_layout() {
             SEPPIA_TEST_EQ(actual.total_bytes(), bytes);
             SEPPIA_TEST_EQ(actual.total_rows(), static_cast<uint64_t>(rows));
             for (const std::size_t page : {1u, 3u, 256u, 4096u, 16384u, 65536u}) {
-                SEPPIA_TEST_EQ(fp.ple_pin_bytes(page), ((bytes - 1) / page + 1) * page);
+                SEPPIA_TEST_EQ(vram::pin_charge(fp.aux_mmap_bytes, page),
+                               ((bytes - 1) / page + 1) * page);
                 ++cases;
             }
         }
@@ -1353,7 +1388,7 @@ void test_host_table_layout() {
     }
     fp.aux_mmap_bytes = SIZE_MAX;
     SEPPIA_TEST_EQ(fp.embed_host_bytes(0), SIZE_MAX);
-    SEPPIA_TEST_EQ(fp.ple_pin_bytes(65536), SIZE_MAX);
+    SEPPIA_TEST_EQ(vram::pin_charge(fp.aux_mmap_bytes, 65536), SIZE_MAX);
 }
 
 void test_qwen_gguf_grouping() {

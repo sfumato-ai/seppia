@@ -1882,13 +1882,11 @@ void test_auto_batch_kv_budget_and_elastic_spec_parity() {
     fp.drafter.storage = gpu::WorkingSet{336 * k_mib};
     fp.decode_scratch_bytes = 128 * k_mib;
     fp.prefill = gpu::WorkingSet{256 * k_mib};
-    fp.graph_overhead_bytes = 100 * k_mib;
     fp.bytes_per_slot_state = 64 * k_mib;
     fp.bytes_per_checkpoint = 64 * k_mib;
     fp.has_slot_checkpoints = true;
     fp.kv_backing = gpu::KvBacking::vmm;
     fp.supports_nvme_experts = false;
-    fp.vmm_plane_overhead_per_layer_bytes = 4 * k_mib;
     fp.default_kv_format = kv::Format::fp8;
     for (std::size_t i = 0; i < kv::k_format_count; ++i) {
         fp.kv_fallback[i] = kv::Format::fp8;
@@ -2839,11 +2837,8 @@ void test_embedded_drafter_discovery() {
             }
         }
         if (embedded) {
-            SEPPIA_TEST_CHECK(automatic.footprint.graph_overhead_bytes >
-                              disabled.footprint.graph_overhead_bytes);
+            SEPPIA_TEST_CHECK(automatic.footprint.drafter.storage.minimum_bytes > 0);
         } else {
-            SEPPIA_TEST_EQ(automatic.footprint.graph_overhead_bytes,
-                           disabled.footprint.graph_overhead_bytes);
             SEPPIA_TEST_EQ(automatic.plan.cards.front().scratch_and_graph_bytes,
                            disabled.plan.cards.front().scratch_and_graph_bytes);
             SEPPIA_TEST_EQ(automatic.plan.fitted_ctx_tokens, disabled.plan.fitted_ctx_tokens);
