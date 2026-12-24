@@ -1682,23 +1682,60 @@ void run_bench_or_ncu(const GpuContext& ctx, RunMode mode, int ncu_m, int ncu_in
     }
 }
 
+std::vector<uint8_t> repack_mxfp4_row_to_col_g32_host(const std::vector<uint8_t>& src, int experts,
+                                                      int rows, int cols) {
+    constexpr std::size_t k_blk_bytes = 17u;
+    const int n_groups = cols / 32;
+    const int half_d = rows / 2;
+    const std::size_t group_bytes = static_cast<std::size_t>(rows) * k_blk_bytes;
+    const std::size_t exp_bytes = static_cast<std::size_t>(n_groups) * group_bytes;
+    std::vector<uint8_t> dst(src.size(), 0u);
+    for (int e = 0; e < experts; ++e) {
+        const uint8_t* const src_e = src.data() + static_cast<std::size_t>(e) * exp_bytes;
+        uint8_t* const dst_e = dst.data() + static_cast<std::size_t>(e) * exp_bytes;
+        for (int g = 0; g < n_groups; ++g) {
+            uint8_t* const dst_g = dst_e + static_cast<std::size_t>(g) * group_bytes;
+            uint8_t* const dst_cols = dst_g + rows;
+            for (int r = 0; r < rows; ++r) {
+                const std::size_t blk_idx =
+                    static_cast<std::size_t>(r) * static_cast<std::size_t>(n_groups) +
+                    static_cast<std::size_t>(g);
+                dst_g[r] = src_e[blk_idx * k_blk_bytes];
+            }
+            for (int j = 0; j < half_d; ++j) {
+                const std::size_t b0 =
+                    (static_cast<std::size_t>(2 * j) * static_cast<std::size_t>(n_groups) +
+                     static_cast<std::size_t>(g)) *
+                        k_blk_bytes +
+                    1u;
+                const std::size_t b1 =
+                    (static_cast<std::size_t>(2 * j + 1) * static_cast<std::size_t>(n_groups) +
+                     static_cast<std::size_t>(g)) *
+                        k_blk_bytes +
+                    1u;
+                for (int m = 0; m < 16; ++m) {
+                    const uint8_t q0 = src_e[b0 + static_cast<std::size_t>(m)];
+                    const uint8_t q1 = src_e[b1 + static_cast<std::size_t>(m)];
+                    dst_cols[static_cast<std::size_t>(m) * half_d + j] =
+                        static_cast<uint8_t>((q0 & 0x0Fu) | ((q1 & 0x0Fu) << 4));
+                    dst_cols[static_cast<std::size_t>(m + 16) * half_d + j] =
+                        static_cast<uint8_t>((q0 >> 4) | (q1 & 0xF0u));
+                }
+            }
+        }
+    }
+    return dst;
+}
+
 void test_mxfp4_col_g32_repack_and_dequant(const GpuContext& ctx) {
     LockGen gen(0x4F4D6321ULL);
     const int hidden = 768;
     const int inter = 512;
     const int experts = 12;
     const auto h_w2 = make_mxfp4_matrix(gen, experts * hidden, inter, true);
+    const auto h_w2_col = repack_mxfp4_row_to_col_g32_host(h_w2, experts, hidden, inter);
     DeviceArray<uint8_t> d_row(h_w2);
-    DeviceArray<uint8_t> d_col(h_w2);
-
-    std::size_t free_before = 0;
-    std::size_t total_vram = 0;
-    CUDA_CHECK(cudaMemGetInfo(&free_before, &total_vram));
-    kmoe::repack_mxfp4_col_g32_inplace(d_col.get(), experts, hidden, inter, ctx.stream.get());
-    ctx.sync();
-    std::size_t free_after = 0;
-    CUDA_CHECK(cudaMemGetInfo(&free_after, &total_vram));
-    SEPPIA_TEST_CHECK(free_after + (std::size_t{2} << 20) >= free_before);
+    DeviceArray<uint8_t> d_col(h_w2_col);
 
     std::vector<int32_t> h_exps(static_cast<std::size_t>(experts));
     for (int e = 0; e < experts; ++e) h_exps[static_cast<std::size_t>(e)] = e;
@@ -1725,10 +1762,9 @@ void test_mxfp4_down_sparse_col_bitexact(const GpuContext& ctx) {
     const int experts = 32;
     const int top_k = 10;
     const auto h_w2 = make_mxfp4_matrix(gen, experts * hidden, inter, true);
+    const auto h_w2_col = repack_mxfp4_row_to_col_g32_host(h_w2, experts, hidden, inter);
     DeviceArray<uint8_t> d_w2_row(h_w2);
-    DeviceArray<uint8_t> d_w2_col(h_w2);
-    kmoe::repack_mxfp4_col_g32_inplace(d_w2_col.get(), experts, hidden, inter, ctx.stream.get());
-    ctx.sync();
+    DeviceArray<uint8_t> d_w2_col(h_w2_col);
 
     weights::Expert ex_row{};
     ex_row.w2 = d_w2_row.get();
@@ -1836,10 +1872,9 @@ void test_wgemm_mxfp4_col_g32_prefill(const GpuContext& ctx) {
     const int experts = 8;
     const int top_k = 4;
     const auto h_w2 = make_mxfp4_matrix(gen, experts * hidden, inter, true);
+    const auto h_w2_col = repack_mxfp4_row_to_col_g32_host(h_w2, experts, hidden, inter);
     DeviceArray<uint8_t> d_w2_row(h_w2);
-    DeviceArray<uint8_t> d_w2_col(h_w2);
-    kmoe::repack_mxfp4_col_g32_inplace(d_w2_col.get(), experts, hidden, inter, ctx.stream.get());
-    ctx.sync();
+    DeviceArray<uint8_t> d_w2_col(h_w2_col);
 
     weights::Expert ex_row{};
     ex_row.w2 = d_w2_row.get();

@@ -554,6 +554,14 @@ struct SpillMoe::Impl {
                 std::exception_ptr read_err = nullptr;
                 std::vector<std::thread> workers;
                 workers.reserve(static_cast<std::size_t>(n_threads));
+                struct JoinGuard {
+                    std::vector<std::thread>& threads;
+                    ~JoinGuard() noexcept {
+                        for (std::thread& th : threads) {
+                            if (th.joinable()) th.join();
+                        }
+                    }
+                } join_guard{workers};
                 for (int t = 0; t < n_threads; ++t) {
                     workers.emplace_back([&, t]() {
                         try {

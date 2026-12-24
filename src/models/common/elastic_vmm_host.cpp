@@ -145,7 +145,7 @@ ElasticStepPlan plan_elastic_step(const ElasticStepInput& in,
     const gpu::Interval range{in.shrink || pages == cur ? checked::narrow<int>(live_prefix) : 0,
                               checked::narrow<int>(schedule.extra_slots()), monotone};
     std::vector<cuda::VmmExtent> pool;
-    const auto price = [&](int prefix) {
+    const auto price = [&](int prefix, bool allow_zero_cold_below_floor) {
         out.counts = schedule.prefix(static_cast<std::size_t>(prefix));
         out.targets.clear();
         pool.assign(in.reservoir.begin(), in.reservoir.end());
@@ -184,8 +184,7 @@ ElasticStepPlan plan_elastic_step(const ElasticStepInput& in,
         };
         for (const auto& plane : kv_planes) acquire(plane);
         for (const auto& plane : moe_planes) acquire(plane);
-        const std::size_t unborrowed_donated =
-            in.shrink ? (donated_bytes - borrowed_donated_bytes) : std::size_t{0};
+        const std::size_t unborrowed_donated = donated_bytes - borrowed_donated_bytes;
         std::size_t return_bytes = 0;
         if (unborrowed_donated > 0) {
             const auto lim = std::ranges::find(
@@ -201,7 +200,7 @@ ElasticStepPlan plan_elastic_step(const ElasticStepInput& in,
         out.fit = gpu::plan_memory(in.budget, std::span(&cost, 1));
         if (out.fit.status == gpu::FitStatus::overflow) throw std::overflow_error("VMM budget overflow");
         if (out.fit.status == gpu::FitStatus::exhausted) {
-            if (in.shrink && out.cold_bytes == 0) {
+            if (allow_zero_cold_below_floor && out.cold_bytes == 0) {
                 out.fit.status = gpu::FitStatus::fits;
                 out.fit.shortfall_bytes = 0;
                 return true;
@@ -211,8 +210,15 @@ ElasticStepPlan plan_elastic_step(const ElasticStepInput& in,
         if (!out.fit) throw std::runtime_error("unresolved or invalid VMM budget");
         return true;
     };
-    const auto best = gpu::largest_fitting(std::span(&range, 1), price);
-    if (best && !out.fit) price(*best);
+    auto best = gpu::largest_fitting(std::span(&range, 1),
+                                     [&](int prefix) { return price(prefix, false); });
+    bool used_zero_cold = false;
+    if (!best) {
+        best = gpu::largest_fitting(std::span(&range, 1),
+                                    [&](int prefix) { return price(prefix, true); });
+        used_zero_cold = best.has_value();
+    }
+    if (best && !out.fit) price(*best, used_zero_cold);
     out.is_noop = pages == cur && (!best || std::ranges::equal(out.counts, in.live));
     return out;
 }

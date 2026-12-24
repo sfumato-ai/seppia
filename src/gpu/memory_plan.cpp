@@ -28,7 +28,7 @@ namespace {
 constexpr int k_min_ctx_tokens = 16;
 constexpr std::size_t k_max_park_bounce_bytes = std::size_t{16} << 20;
 constexpr std::size_t k_prepare_blas_workspace_bytes = std::size_t{32} << 20;
-constexpr std::size_t k_prepare_graph_per_layer_bytes = std::size_t{2} << 20;
+constexpr std::size_t k_prepare_graph_per_layer_bytes = std::size_t{3} << 20;
 constexpr std::size_t k_prepare_drafter_graph_bytes = std::size_t{48} << 20;
 
 using checked::add;

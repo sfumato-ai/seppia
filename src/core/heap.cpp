@@ -461,22 +461,18 @@ std::vector<VmmChunk> Heap::detach_tail_chunks(std::size_t min_keep_bytes,
         }
     } catch (...) {
         std::reverse(detached.begin(), detached.end());
-        attach_tail_chunks_impl(detached, false);
+        attach_tail_chunks(detached);
         throw;
     }
     std::reverse(detached.begin(), detached.end());
     return detached;
 }
 
-void Heap::attach_tail_chunks(std::vector<VmmChunk>& chunks) {
-    attach_tail_chunks_impl(chunks, true);
-}
-
 void Heap::attach_tail_chunks(std::vector<VmmChunk>&& chunks) {
-    attach_tail_chunks_impl(chunks, true);
+    attach_tail_chunks(chunks);
 }
 
-void Heap::attach_tail_chunks_impl(std::vector<VmmChunk>& chunks, bool verify_ledger) {
+void Heap::attach_tail_chunks(std::vector<VmmChunk>& chunks) {
     if (chunks.empty()) return;
     if (is_fallback_) {
         throw std::logic_error("cuda::Heap::attach_tail_chunks: unsupported on fallback heap");
@@ -509,7 +505,6 @@ void Heap::attach_tail_chunks_impl(std::vector<VmmChunk>& chunks, bool verify_le
     handles_.reserve(total_chunks);
     chunk_bytes_.reserve(total_chunks);
     DeviceGuard guard(device_);
-    if (verify_ledger) memory_ledger().verify();
     std::size_t mapped_count = 0;
     std::size_t cursor = mapped_bytes_;
     try {

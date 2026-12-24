@@ -367,6 +367,57 @@ void test_vmm_transfer_rollback(const GpuContext& ctx) {
     verify();
 }
 
+void test_vmm_transfer_zero_cold_succeeds_below_floor(const GpuContext& ctx) {
+    const std::size_t g = cuda::vmm_granularity_bytes(0);
+    if (g == 0) return;
+    cuda::Heap donor;
+    cuda::Heap recipient;
+    donor.reserve(3 * g);
+    recipient.reserve(3 * g);
+    donor.grow(3 * g, g);
+    auto* donor_ptr = static_cast<std::byte*>(donor.base());
+    for (std::size_t i = 0; i < 3; ++i) {
+        CUDA_CHECK(
+            cudaMemsetAsync(donor_ptr + i * g, static_cast<int>(0x40 + i), g, ctx.stream.get()));
+    }
+    ctx.sync();
+
+    auto& ledger = cuda::memory_ledger();
+    ledger.refresh(cuda::observe_memory);
+    const admission::Resource device{admission::ResourceKind::device, 0};
+    const auto inspected = ledger.inspect(device).value().account;
+    const std::size_t owned_before = inspected.owned_bytes;
+    const std::size_t impossible_floor = inspected.free_bytes + g;
+    admission::Ledger::Budget below_floor(ledger, {{device, impossible_floor, {}}});
+
+    std::array<cuda::Heap*, 2> heaps{&donor, &recipient};
+    std::vector<cuda::VmmChunk> pool;
+    std::array<cuda::VmmTarget, 2> swap_targets{{
+        {.bytes = g, .donated = 2},
+        {.bytes = 2 * g, .borrowed = {0, 1}},
+    }};
+    cuda::transfer_vmm(heaps, swap_targets, pool);
+    SEPPIA_TEST_EQ(donor.mapped_bytes(), g);
+    SEPPIA_TEST_EQ(recipient.mapped_bytes(), 2 * g);
+    SEPPIA_TEST_EQ(ledger.inspect(device).value().account.owned_bytes, owned_before);
+    auto* recv_ptr = static_cast<std::byte*>(recipient.base());
+    std::uint8_t b0 = 0;
+    std::uint8_t b1 = 0;
+    CUDA_CHECK(cudaMemcpy(&b0, recv_ptr, 1, cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(&b1, recv_ptr + g, 1, cudaMemcpyDeviceToHost));
+    SEPPIA_TEST_EQ(b0, std::uint8_t{0x41});
+    SEPPIA_TEST_EQ(b1, std::uint8_t{0x42});
+
+    std::array<cuda::VmmTarget, 2> cold_targets{{
+        {.bytes = g},
+        {.bytes = 3 * g, .cold = g},
+    }};
+    SEPPIA_TEST_THROWS(cuda::transfer_vmm(heaps, cold_targets, pool), admission::Exhausted);
+    SEPPIA_TEST_EQ(donor.mapped_bytes(), g);
+    SEPPIA_TEST_EQ(recipient.mapped_bytes(), 2 * g);
+    SEPPIA_TEST_EQ(ledger.inspect(device).value().account.owned_bytes, owned_before);
+}
+
 void test_fallback_heap_grow_and_zero(const GpuContext& ctx) {
     constexpr std::size_t k_page_stride = std::size_t{256} << 10;
     constexpr int k_init_pages = 8;
@@ -1455,6 +1506,7 @@ int main(int argc, char** argv) {
         test_remapped_recovery(ctx);
         test_elastic_vmm_roundtrip_and_oom_rollback(ctx, fast_mode);
         test_vmm_transfer_rollback(ctx);
+        test_vmm_transfer_zero_cold_succeeds_below_floor(ctx);
         test_fallback_heap_grow_and_zero(ctx);
         test_vmm_grow_elastic_partial_attach_oom_rollback(ctx, fast_mode);
         test_inkling2_state_vmm_grow_and_shrink(ctx, fast_mode);

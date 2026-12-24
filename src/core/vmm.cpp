@@ -131,7 +131,7 @@ void transfer_vmm(std::span<Heap* const> heaps, std::span<const VmmTarget> targe
         }
     }
     pool.reserve(capacity);
-    if (std::ranges::any_of(targets, [](const auto& t) { return t.cold || !t.borrowed.empty(); })) {
+    if (std::ranges::any_of(targets, [](const auto& t) { return t.cold > 0; })) {
         memory_ledger().verify();
     }
     const auto cached = pool.size();

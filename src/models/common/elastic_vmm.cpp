@@ -363,6 +363,21 @@ ElasticVmmResult resize_kv(const ElasticVmmContext& ctx, int target_pages, bool 
     };
     const auto plan = cache.apply(input, kv, heaps, ctx.reservoir, ctx.before_remap);
     if (plan.is_noop) return result;
+    auto commit_moe_counts = [&](std::span<const int> counts) {
+        if (counts.size() == cache.live.size() && !std::ranges::equal(counts, cache.live)) {
+            if (spill) spill->commit_slots(counts, ctx.stream);
+            else bank->commit_slots(counts, ctx.stream);
+        }
+        result.next_moe_slots = bank ? bank->live_slots : 0;
+        if (bank && result.next_moe_slots != prior) {
+            char msg[160];
+            std::snprintf(msg, sizeof(msg),
+                          "%s: kv-%s %d -> %d pages, moe-cache %d -> %d/%d slots",
+                          ctx.log_prefix ? ctx.log_prefix : "vmm", shrink ? "shrink" : "grow", cur,
+                          result.mapped_pages, prior, result.next_moe_slots, bank->max_slots);
+            log::info(msg);
+        }
+    };
     if (!plan.fit) {
         if (ctx.is_initial_map) {
             throw admission::Exhausted(plan.fit.resource, "initial VMM backing",
@@ -375,7 +390,26 @@ ElasticVmmResult resize_kv(const ElasticVmmContext& ctx, int target_pages, bool 
             }
             result.mapped_pages = plan.clamped_target_pages;
             result.graphs_invalidated = result.mapped_pages != cur;
-            perf::state().note("expert_restore_pressure", "retained the backed cache prefix");
+            std::vector<int> restored_counts = cache.live;
+            if (!cache.layers.empty()) {
+                ElasticStepInput retry_input = input;
+                retry_input.current_mapped_pages = result.mapped_pages;
+                retry_input.target_pages = result.mapped_pages;
+                const auto kv_after = snapshot_kv_specs(ctx.kv_planes);
+                const auto retry = cache.apply(retry_input, kv_after, heaps, ctx.reservoir, {});
+                if (!retry.is_noop && retry.fit) {
+                    restored_counts = retry.counts;
+                    commit_moe_counts(restored_counts);
+                    result.graphs_invalidated = true;
+                }
+            }
+            bool still_degraded = false;
+            for (std::size_t i = 0; i < cache.layers.size(); ++i) {
+                still_degraded |= restored_counts[i] < cache.layers[i].max_slots;
+            }
+            if (still_degraded) {
+                perf::state().note("expert_restore_pressure", "retained the backed cache prefix");
+            }
         } else {
             result.oom_clamped = true;
             perf::state().note("kv_grow_oom_clamped", "VMM KV growth exceeds the admitted budget");
@@ -383,10 +417,6 @@ ElasticVmmResult resize_kv(const ElasticVmmContext& ctx, int target_pages, bool 
         return result;
     }
 
-    if (plan.counts != cache.live) {
-        if (spill) spill->commit_slots(plan.counts, ctx.stream);
-        else bank->commit_slots(plan.counts, ctx.stream);
-    }
     for (std::size_t i = 0; i < kv.size(); ++i) {
         auto* heap = heaps[i];
         if (!heap) continue;
@@ -399,15 +429,8 @@ ElasticVmmResult resize_kv(const ElasticVmmContext& ctx, int target_pages, bool 
         }
     }
     result.mapped_pages = plan.clamped_target_pages;
-    result.next_moe_slots = bank ? bank->live_slots : 0;
     result.graphs_invalidated = true;
-    if (result.next_moe_slots != prior) {
-        char msg[160];
-        std::snprintf(msg, sizeof(msg), "%s: kv-%s %d -> %d pages, moe-cache %d -> %d/%d slots",
-                      ctx.log_prefix ? ctx.log_prefix : "vmm", shrink ? "shrink" : "grow", cur,
-                      result.mapped_pages, prior, result.next_moe_slots, bank->max_slots);
-        log::info(msg);
-    }
+    commit_moe_counts(plan.counts);
     return result;
 }
 

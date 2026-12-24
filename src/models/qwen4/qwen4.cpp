@@ -269,8 +269,7 @@ void Qwen4Runtime::allocate_state(int ctx_tokens, int initial_ctx_tokens) {
     state_->kv_aux_page_stride = static_cast<int64_t>(page_b.aux);
     state_->sink_slot_stride = static_cast<int64_t>(math::align_up(sb, k_align_bytes));
     state_->win_slot_stride = static_cast<int64_t>(math::align_up(wb, k_align_bytes));
-    state_->qsa_tail_slot_stride = static_cast<int64_t>(
-        math::align_up(static_cast<std::size_t>(ratio) * idx_hd, std::size_t{64}));
+    state_->qsa_tail_slot_stride = static_cast<int64_t>(qsa_tail_slot_stride_elems(model_));
     state_->gdn_conv_slot_stride =
         static_cast<int64_t>(math::align_up(gdn_conv_layer_elems(model_), std::size_t{64}));
     state_->gdn_rec_layer_stride =
@@ -278,10 +277,7 @@ void Qwen4Runtime::allocate_state(int ctx_tokens, int initial_ctx_tokens) {
     state_->gdn_rec_slot_stride =
         static_cast<int64_t>(state_->num_gdn) * state_->gdn_rec_layer_stride;
     state_->ple_conv_slot_stride =
-        state_->has_ple
-            ? static_cast<int64_t>(
-                  math::align_up(ple_conv_state_bytes(model_) / sizeof(float), std::size_t{64}))
-            : 0;
+        static_cast<int64_t>(ple_conv_slot_stride_elems(model_, state_->has_ple));
 
     if (sealed) {
         const std::size_t sink_layer_b =

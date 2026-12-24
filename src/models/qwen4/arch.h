@@ -208,6 +208,66 @@ constexpr std::size_t ple_conv_state_bytes(const ModelConfig& cfg) noexcept {
     return ple_conv_state_elems(cfg) * sizeof(float);
 }
 
+constexpr std::size_t qsa_tail_slot_stride_elems(const ModelConfig& cfg) noexcept {
+    const int ratio =
+        cfg.indexer_compress_ratio > 0 ? cfg.indexer_compress_ratio : k_idx_compress;
+    const int idx_hd = cfg.indexer_head_dim > 0 ? cfg.indexer_head_dim : k_idx_head_dim;
+    return math::align_up(static_cast<std::size_t>(ratio) * static_cast<std::size_t>(idx_hd),
+                          std::size_t{64});
+}
+
+constexpr std::size_t ple_conv_slot_stride_elems(const ModelConfig& cfg, bool has_ple) noexcept {
+    return has_ple ? math::align_up(ple_conv_state_elems(cfg), std::size_t{64}) : std::size_t{0};
+}
+
+struct MegaRollbackLayout {
+    static constexpr std::size_t k_align_bytes = 256;
+    std::size_t ple_bytes = 0;
+    std::size_t qsa_layer_bytes = 0;
+    std::size_t seal_bytes = 0;
+    std::size_t ple_offset = 0;
+    std::array<std::size_t, kv::k_max_full_visits> qsa_offsets{};
+    std::size_t seal_offset = 0;
+    std::size_t total_bytes = 0;
+};
+
+constexpr MegaRollbackLayout plan_mega_rollback_arena(const ModelConfig& cfg, kv::Format kv_fmt,
+                                                      bool has_ple) noexcept {
+    MegaRollbackLayout out{};
+    const int full_layers = std::clamp(num_full_layers(cfg), 0, kv::k_max_full_visits);
+    out.ple_bytes = ple_conv_slot_stride_elems(cfg, has_ple) * sizeof(float);
+    out.qsa_layer_bytes =
+        full_layers > 0 ? qsa_tail_slot_stride_elems(cfg) * sizeof(float) : std::size_t{0};
+    out.seal_bytes =
+        (kv::is_sealed(kv_fmt) && full_layers > 0)
+            ? static_cast<std::size_t>(full_layers) * 2u *
+                  static_cast<std::size_t>(std::max(0, cfg.kv_heads)) *
+                  static_cast<std::size_t>(kv::k_seal_ring_tokens) *
+                  static_cast<std::size_t>(std::max(0, cfg.head_dim)) * sizeof(uint16_t)
+            : std::size_t{0};
+    if (out.ple_bytes == 0 && out.qsa_layer_bytes == 0 && out.seal_bytes == 0) return out;
+    std::size_t cursor = 0;
+    auto push = [&](std::size_t bytes) noexcept {
+        const std::size_t off = math::align_up(cursor, MegaRollbackLayout::k_align_bytes);
+        cursor = off + bytes;
+        return off;
+    };
+    if (out.ple_bytes > 0) out.ple_offset = push(out.ple_bytes);
+    if (out.qsa_layer_bytes > 0) {
+        for (int f = 0; f < full_layers; ++f) {
+            out.qsa_offsets[static_cast<std::size_t>(f)] = push(out.qsa_layer_bytes);
+        }
+    }
+    if (out.seal_bytes > 0) out.seal_offset = push(out.seal_bytes);
+    out.total_bytes = math::align_up(cursor, MegaRollbackLayout::k_align_bytes);
+    return out;
+}
+
+constexpr std::size_t mega_rollback_arena_bytes(const ModelConfig& cfg, kv::Format kv_fmt,
+                                                bool has_ple) noexcept {
+    return plan_mega_rollback_arena(cfg, kv_fmt, has_ple).total_bytes;
+}
+
 struct Fp8BlockExpertPlanes {
     std::size_t gate_w_bytes = 0;
     std::size_t gate_sc_bytes = 0;

@@ -2188,10 +2188,16 @@ void test_loan_order_and_limits() {
     in.reservoir = warm;
     in.budget = loan_budget(0);
     in.budget.limits.front().account.floor_bytes = 1;
+    const auto zero_cold = model::plan_elastic_step(in, kv, {});
+    SEPPIA_TEST_EQ(zero_cold.cold_bytes, std::size_t{0});
+    SEPPIA_TEST_EQ(zero_cold.fit.status, gpu::FitStatus::fits);
+    SEPPIA_TEST_EQ(zero_cold.fit.shortfall_bytes, std::size_t{0});
+    in.reservoir = std::span(warm).first(1);
     const auto debt = model::plan_elastic_step(in, kv, {});
-    SEPPIA_TEST_EQ(debt.cold_bytes, std::size_t{0});
+    SEPPIA_TEST_EQ(debt.cold_bytes, 2 * g);
     SEPPIA_TEST_EQ(debt.fit.status, gpu::FitStatus::exhausted);
-    SEPPIA_TEST_EQ(debt.fit.shortfall_bytes, std::size_t{1});
+    SEPPIA_TEST_EQ(debt.fit.shortfall_bytes, 2 * g + 1);
+    in.reservoir = warm;
     in.budget.limits.front().is_resolved = false;
     SEPPIA_TEST_THROWS(model::plan_elastic_step(in, kv, {}), std::runtime_error);
     kv[0].reserved_bytes = 2 * g - 1;
@@ -2826,6 +2832,106 @@ void test_shrink_zero_cold_converges_below_floor() {
     SEPPIA_TEST_EQ(plan.counts[0], 4);
 }
 
+void test_grow_zero_cold_and_unborrowed_return_below_floor() {
+    constexpr std::size_t k_gran = std::size_t{2} << 20;
+    const std::array<std::size_t, 2> kv_chunks{k_gran, k_gran};
+    const std::array<std::size_t, 6> moe_chunks{k_gran, k_gran, k_gran, k_gran, k_gran, k_gran};
+    const std::array<model::KvPlaneSpec, 1> kv{{model::KvPlaneSpec{
+        .mapped_bytes = 2 * k_gran,
+        .page_stride_bytes = k_gran / 4,
+        .granularity_bytes = k_gran,
+        .chunks = kv_chunks,
+        .reserved_bytes = 16 * k_gran,
+    }}};
+    const std::array<model::MoePlaneSpec, 1> moe{{model::MoePlaneSpec{
+        .mapped_bytes = 6 * k_gran,
+        .stride_bytes = k_gran,
+        .granularity_bytes = k_gran,
+        .max_slots = 6,
+        .chunks = moe_chunks,
+        .reserved_bytes = 6 * k_gran,
+        .layer_index = 0,
+    }}};
+    const std::array<gpu::CacheLayer, 1> layers{{
+        {.layer = 0, .floor_slots = 1, .max_slots = 6, .weight = 1},
+    }};
+    const std::array<int, 1> live{6};
+
+    {
+        gpu::Snapshot recoverable{};
+        recoverable.limits.push_back(gpu::Limit{
+            .resource = {gpu::ResourceKind::device, 0},
+            .account = {.free_bytes = 60 * k_gran,
+                        .floor_bytes = 62 * k_gran,
+                        .owned_bytes = 8 * k_gran},
+            .is_resolved = true,
+        });
+        const model::ElasticStepInput grow_in{
+            .current_mapped_pages = 8,
+            .init_mapped_pages = 8,
+            .max_pages = 64,
+            .target_pages = 12,
+            .shrink = false,
+            .device = 0,
+            .budget = recoverable,
+            .layers = layers,
+            .live = live,
+        };
+        const auto plan = model::plan_elastic_step(grow_in, kv, moe);
+        SEPPIA_TEST_CHECK(!plan.is_noop);
+        SEPPIA_TEST_CHECK(plan.fit);
+        SEPPIA_TEST_EQ(plan.cold_bytes, std::size_t{0});
+        SEPPIA_TEST_EQ(plan.clamped_target_pages, 12);
+        SEPPIA_TEST_EQ(plan.counts.at(0), 4);
+        SEPPIA_TEST_EQ(plan.targets.at(1).donated, std::size_t{2});
+        SEPPIA_TEST_EQ(plan.targets.at(0).borrowed.size(), std::size_t{1});
+    }
+
+    {
+        gpu::Snapshot deep_below_floor{};
+        deep_below_floor.limits.push_back(gpu::Limit{
+            .resource = {gpu::ResourceKind::device, 0},
+            .account = {.free_bytes = std::size_t{32} << 20,
+                        .floor_bytes = std::size_t{256} << 20,
+                        .owned_bytes = 8 * k_gran},
+            .is_resolved = true,
+        });
+        const model::ElasticStepInput exact_lend{
+            .current_mapped_pages = 8,
+            .init_mapped_pages = 8,
+            .max_pages = 64,
+            .target_pages = 28,
+            .shrink = false,
+            .device = 0,
+            .budget = deep_below_floor,
+            .layers = layers,
+            .live = live,
+        };
+        const auto plan = model::plan_elastic_step(exact_lend, kv, moe);
+        SEPPIA_TEST_CHECK(!plan.is_noop);
+        SEPPIA_TEST_CHECK(plan.fit);
+        SEPPIA_TEST_EQ(plan.cold_bytes, std::size_t{0});
+        SEPPIA_TEST_EQ(plan.counts.at(0), 1);
+        SEPPIA_TEST_EQ(plan.targets.at(1).donated, std::size_t{5});
+        SEPPIA_TEST_EQ(plan.targets.at(0).borrowed.size(), std::size_t{5});
+
+        const model::ElasticStepInput too_big{
+            .current_mapped_pages = 8,
+            .init_mapped_pages = 8,
+            .max_pages = 64,
+            .target_pages = 36,
+            .shrink = false,
+            .device = 0,
+            .budget = deep_below_floor,
+            .layers = layers,
+            .live = live,
+        };
+        const auto oom_plan = model::plan_elastic_step(too_big, kv, moe);
+        SEPPIA_TEST_CHECK(!oom_plan.fit);
+        SEPPIA_TEST_CHECK(oom_plan.cold_bytes > 0);
+    }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -2844,6 +2950,7 @@ int main(int argc, char** argv) {
             test_summarize_spill_stats_parity();
             test_before_remap_fires_strictly_before_vmm_mutation();
             test_shrink_zero_cold_converges_below_floor();
+            test_grow_zero_cold_and_unborrowed_return_below_floor();
         }
         if (argc <= 1 || std::string_view(argv[1]) == "vmm") {
             test_l1_flush_sync_and_moe_restore_invariants();

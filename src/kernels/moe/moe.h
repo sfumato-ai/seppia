@@ -74,9 +74,6 @@ void dequant_experts(const void* codes, const void* scales, const float* factor,
 void repack_s8tc_inplace(void* data, int experts, int rows, int cols, ExpertFormat format,
                          cudaStream_t stream);
 
-void repack_mxfp4_col_g32_inplace(void* data, int experts, int rows, int cols,
-                                  cudaStream_t stream);
-
 void topk(const float* logits_f32, const float* bias_f32, int tokens, int32_t* idx, float* wts,
           int32_t* counts, cudaStream_t stream, const Shape& shape = {},
           RouterScore score = RouterScore::sigmoid, float routed_scaling_factor = 1.0f,

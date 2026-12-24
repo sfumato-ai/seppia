@@ -1689,6 +1689,71 @@ void test_fp8_decode_a16_chunk_policy() {
     SEPPIA_TEST_CHECK(!q4::should_chunk_fp8_decode_a16(false, true, 65, k_fp8_a16_max_m));
 }
 
+void test_qwen4_probe_mega_rollback_and_sampler_parity() {
+    test::TempDir tmp("seppia_q4_probe_mega");
+    const auto gguf_path = tmp.child("qwen4.gguf");
+    write_synthetic_qwen4_gguf(gguf_path);
+
+    const models::DetectedModel det = models::detect_model(gguf_path);
+    SEPPIA_TEST_EQ(det.family, models::ArchFamily::qwen4);
+    const ModelConfig& cfg = det.config;
+    const bool has_ple = cfg.ple_layer_idx >= 0;
+
+    gpu::Facts facts{};
+    facts.cc_major = 8;
+    facts.cc_minor = 6;
+    facts.sms = 82;
+    facts.vram_bytes = std::size_t{24} << 30;
+    facts.has_fp8 = false;
+
+    const auto probe_for = [&](kv::Format fmt) {
+        models::FootprintProbeInput in{};
+        in.model_path = gguf_path;
+        in.config = cfg;
+        in.facts = facts;
+        in.profile = gpu::pick(facts, gpu::Preset::auto_pick, {}, cfg);
+        in.profile.precision.kv = fmt;
+        return models::probe_footprint(det, in);
+    };
+
+    const gpu::ModelFootprint fp_int8 = probe_for(kv::Format::int8);
+    const gpu::ModelFootprint fp_seal4 = probe_for(kv::Format::seal4);
+
+    const q4::MegaRollbackLayout layout_int8 =
+        q4::plan_mega_rollback_arena(cfg, kv::Format::int8, has_ple);
+    const q4::MegaRollbackLayout layout_seal4 =
+        q4::plan_mega_rollback_arena(cfg, kv::Format::seal4, has_ple);
+    SEPPIA_TEST_EQ(layout_int8.total_bytes,
+                   q4::mega_rollback_arena_bytes(cfg, kv::Format::int8, has_ple));
+    SEPPIA_TEST_EQ(layout_seal4.total_bytes,
+                   q4::mega_rollback_arena_bytes(cfg, kv::Format::seal4, has_ple));
+    SEPPIA_TEST_EQ(layout_seal4.total_bytes % q4::MegaRollbackLayout::k_align_bytes,
+                   std::size_t{0});
+    SEPPIA_TEST_EQ(layout_seal4.seal_offset % q4::MegaRollbackLayout::k_align_bytes,
+                   std::size_t{0});
+    SEPPIA_TEST_CHECK(layout_seal4.total_bytes > layout_int8.total_bytes);
+    SEPPIA_TEST_EQ(fp_seal4.decode_scratch_bytes - fp_int8.decode_scratch_bytes,
+                   layout_seal4.total_bytes - layout_int8.total_bytes);
+
+    SEPPIA_TEST_EQ(
+        fp_int8.bytes_per_verify_row,
+        q4::estimate_spec_verify_row_bytes(cfg, kv::Format::int8, has_ple, 0) +
+            models::sampler_per_verify_row_bytes(cfg.vocab_size));
+    SEPPIA_TEST_EQ(
+        fp_seal4.bytes_per_verify_row,
+        q4::estimate_spec_verify_row_bytes(cfg, kv::Format::seal4, has_ple, 0) +
+            models::sampler_per_verify_row_bytes(cfg.vocab_size));
+    constexpr std::size_t k_slot_graph_bytes = std::size_t{48} << 20;
+    SEPPIA_TEST_EQ(
+        fp_int8.bytes_per_slot_state,
+        fp_int8.bytes_per_checkpoint + models::sampler_per_slot_state_bytes(cfg.vocab_size) +
+            k_slot_graph_bytes);
+    SEPPIA_TEST_EQ(
+        fp_seal4.bytes_per_slot_state,
+        fp_seal4.bytes_per_checkpoint + models::sampler_per_slot_state_bytes(cfg.vocab_size) +
+            k_slot_graph_bytes);
+}
+
 }  // namespace
 
 int main() {
@@ -1713,5 +1778,6 @@ int main() {
         test_qwen4_prefill_scratch_probe_finalize_allocate_parity();
         test_modelopt_nvfp4_radixark_qwen4_bundle();
         test_fp8_decode_a16_chunk_policy();
+        test_qwen4_probe_mega_rollback_and_sampler_parity();
     });
 }
