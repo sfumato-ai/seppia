@@ -1146,6 +1146,7 @@ if(SEPPIA_BUILD_TESTS)
     seppia_text nlohmann_json::nlohmann_json)
   seppia_add_test(cpu expert_tier_policy tests/cpu/models/expert_tier_policy.cpp seppia_models_common_host seppia_core_host)
   seppia_add_test(cpu spill_moe_host tests/cpu/models/spill_moe_host.cpp seppia_models_common_host seppia_core_host)
+  seppia_add_test(cpu models_spill_all_quants tests/cpu/models/spill_all_quants.cpp seppia_models_common_host seppia_core_host)
   seppia_add_test(cpu spill_mxfp4_sparse tests/cpu/models/spill_mxfp4_sparse.cpp seppia_models_common_host seppia_model_nemochonk_host seppia_core_host)
   seppia_add_test(cpu kv_math tests/cpu/weights/kv_math.cpp seppia_gpu_host)
   seppia_add_test(cpu tier_host tests/cpu/tier/host.cpp seppia_tier_host)
@@ -1357,6 +1358,7 @@ if(SEPPIA_BUILD_TESTS)
     planner_properties
     expert_tier_policy
     spill_moe_host
+    models_spill_all_quants
     spill_mxfp4_sparse
     serve_stats_http
     serve_openai_spec
