@@ -283,7 +283,8 @@ class Loop {
     void invalidate_pending_batch_draft_slot(int32_t slot_id) noexcept;
     GrammarAsyncWorker& ensure_grammar_worker();
     void release_idle_slot0() noexcept;
-    int park_idle_slot0_to_tier(uint64_t protected_id = 0, bool skip_live_checkpoint = false);
+    int park_idle_slot0_to_tier(uint64_t protected_id = 0, bool skip_live_checkpoint = false,
+                                uint64_t* out_store_id = nullptr, bool force_sync = false);
     bool park_cached_branches_above(int page_limit, uint64_t protected_id = 0);
     bool try_admit_idle_slot0(const std::shared_ptr<Request>& req,
                               std::vector<int32_t>& full_tokens);
@@ -412,12 +413,13 @@ class Loop {
     void record_park_read(std::optional<models::SlotRef> state_slot) noexcept;
     bool park_snapshot_to_tier(tier::Entry entry, std::span<const int32_t> page_ids,
                                std::optional<models::SlotRef> state_slot, bool sync_disk,
-                               uint64_t protected_id = 0);
+                               uint64_t protected_id = 0, uint64_t* out_store_id = nullptr);
     int park_prefix_for_slot(int32_t slot_id, std::span<const int32_t> tokens,
                              std::span<const tier::ImageDigest> image_digests, uint64_t eff_tenant,
                              int highest_saved_split, int prompt_tokens, bool warmed_prefix,
                              uint64_t protected_id = 0, bool skip_live_checkpoint = false,
-                             bool allow_active_state = true);
+                             bool allow_active_state = true, uint64_t* out_store_id = nullptr,
+                             bool force_sync = false);
     void park_evicted_checkpoint(const KvEvictedCheckpoint& evicted);
     bool park_active_to_tier(const ActiveReq& ar, bool warmed_prefix);
     std::size_t run_force_park_on_worker();
