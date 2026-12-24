@@ -17,7 +17,8 @@ __global__ void __launch_bounds__(k_unpack_nt, 4)
 seal_unpack_to_bf16_kernel(const void* __restrict__ k_cache, const void* __restrict__ v_cache,
                            const void* __restrict__ aux_cache, const void* __restrict__ k_sink,
                            const void* __restrict__ v_sink, const void* __restrict__ k_win,
-                           const void* __restrict__ v_win, int kv_heads, int kv_len, int boundary,
+                           const void* __restrict__ v_win, int kv_heads, int tok_start,
+                           int strip_len, int kv_len, int boundary,
                            const int32_t* __restrict__ block_table, int max_pages,
                            uint16_t* __restrict__ k_out, uint16_t* __restrict__ v_out) {
     constexpr int k_halves = HeadDim / 128;
@@ -32,9 +33,10 @@ seal_unpack_to_bf16_kernel(const void* __restrict__ k_cache, const void* __restr
     const int h = idx % k_halves;
     const int tmp = idx / k_halves;
     const int g = tmp % kv_heads;
-    const int bi = tmp / kv_heads;
+    const int bi = (tok_start / k_seal_blk) + (tmp / kv_heads);
     const int t0 = bi * k_seal_blk;
-    if (t0 >= kv_len) return;
+    const int end_tok = min(tok_start + strip_len, kv_len);
+    if (t0 >= end_tok) return;
 
     if (t0 < k_seal_sink) {
         const auto* const ks = static_cast<const uint16_t*>(k_sink) +
@@ -43,9 +45,10 @@ seal_unpack_to_bf16_kernel(const void* __restrict__ k_cache, const void* __restr
                                static_cast<std::size_t>(g) * k_seal_sink * HeadDim + h * 128;
         for (int slot = warp; slot < k_seal_blk; slot += k_unpack_nw) {
             const int t = t0 + slot;
-            if (t >= kv_len) break;
+            if (t >= end_tok) break;
             const std::size_t dst_off =
-                (static_cast<std::size_t>(t) * kv_heads + g) * HeadDim + h * 128 + 4 * lane;
+                (static_cast<std::size_t>(t - tok_start) * kv_heads + g) * HeadDim + h * 128 +
+                4 * lane;
             *reinterpret_cast<uint2*>(k_out + dst_off) = __ldg(
                 reinterpret_cast<const uint2*>(ks + static_cast<std::size_t>(t) * HeadDim + 4 * lane));
             *reinterpret_cast<uint2*>(v_out + dst_off) = __ldg(
@@ -61,11 +64,12 @@ seal_unpack_to_bf16_kernel(const void* __restrict__ k_cache, const void* __restr
                                static_cast<std::size_t>(g) * k_seal_ring * HeadDim + h * 128;
         for (int slot = warp; slot < k_seal_blk; slot += k_unpack_nw) {
             const int t = t0 + slot;
-            if (t >= kv_len) break;
+            if (t >= end_tok) break;
             const std::size_t rslot =
                 static_cast<std::size_t>((t - k_seal_sink) & (k_seal_ring - 1));
             const std::size_t dst_off =
-                (static_cast<std::size_t>(t) * kv_heads + g) * HeadDim + h * 128 + 4 * lane;
+                (static_cast<std::size_t>(t - tok_start) * kv_heads + g) * HeadDim + h * 128 +
+                4 * lane;
             *reinterpret_cast<uint2*>(k_out + dst_off) =
                 __ldg(reinterpret_cast<const uint2*>(kw + rslot * HeadDim + 4 * lane));
             *reinterpret_cast<uint2*>(v_out + dst_off) =
@@ -98,11 +102,13 @@ seal_unpack_to_bf16_kernel(const void* __restrict__ k_cache, const void* __restr
 
     for (int slot = warp; slot < k_seal_blk; slot += k_unpack_nw) {
         const int t = t0 + slot;
+        if (t >= end_tok) break;
         float xk[4], xv[4];
         decode_seal_half_lut<Tag::k_bk>(k_blk, slot, s_lut, lane, muk, xk);
         decode_seal_half_lut<Tag::k_bv>(v_blk, slot, s_lut, lane, muv, xv);
         const std::size_t dst_off =
-            (static_cast<std::size_t>(t) * kv_heads + g) * HeadDim + h * 128 + 4 * lane;
+            (static_cast<std::size_t>(t - tok_start) * kv_heads + g) * HeadDim + h * 128 +
+            4 * lane;
         store_bf16x4(k_out + dst_off, xk);
         store_bf16x4(v_out + dst_off, xv);
     }
@@ -122,8 +128,8 @@ void run_seal_unpack_prefill(const GqaPrefill& args, int kv_len, int gate_hs, in
     const int boundary = kv::seal_boundary(kv_len);
     seal_unpack_to_bf16_kernel<Tag, HeadDim><<<grid, k_unpack_nt, 0, stream>>>(
         args.k_cache, args.v_cache, args.aux_cache, args.k_sink, args.v_sink, args.k_win,
-        args.v_win, args.shape.kv_heads, kv_len, boundary, args.block_table, args.max_pages,
-        k_bf16, v_bf16);
+        args.v_win, args.shape.kv_heads, 0, kv_len, kv_len, boundary, args.block_table,
+        args.max_pages, k_bf16, v_bf16);
     CUDA_CHECK(cudaGetLastError());
 
     GqaPrefill bf16_args = args;
@@ -133,6 +139,106 @@ void run_seal_unpack_prefill(const GqaPrefill& args, int kv_len, int gate_hs, in
     bf16_args.block_table = nullptr;
     bf16_args.max_pages = 0;
     launch_gqa_prefill_bf16_rot(bf16_args, kv_len, gate_hs, gate_rs, scale_log2e, stream);
+}
+
+template <class Tag, int HeadDim>
+bool run_seal_dense_strip_prefill(const GqaPrefill& args, int kv_len, int gate_hs, int gate_rs,
+                                  float scale_log2e, void* scratch, std::size_t scratch_bytes,
+                                  cudaStream_t stream) {
+    constexpr int k_halves = HeadDim / 128;
+    constexpr int k_min_strip_tokens = 1024;
+    auto align256 = [](std::size_t v) noexcept { return (v + 255u) & ~std::size_t{255}; };
+
+    const std::size_t kv_bytes_per_tok =
+        std::size_t{2} * static_cast<std::size_t>(args.shape.kv_heads) * HeadDim * sizeof(uint16_t);
+    const std::size_t po_bytes_per_q =
+        static_cast<std::size_t>(args.shape.q_heads) * HeadDim * sizeof(float);
+    const std::size_t pml_bytes_per_q =
+        static_cast<std::size_t>(args.shape.q_heads) * sizeof(float2);
+    const std::size_t partial_per_q = po_bytes_per_q + pml_bytes_per_q;
+
+    const std::size_t full_q_partial =
+        align256(static_cast<std::size_t>(args.tokens) * po_bytes_per_q) +
+        align256(static_cast<std::size_t>(args.tokens) * pml_bytes_per_q);
+
+    int q_chunk = 0;
+    int strip_tokens = 0;
+    if (scratch_bytes >= full_q_partial + static_cast<std::size_t>(4096) * kv_bytes_per_tok + 256u) {
+        q_chunk = args.tokens;
+        const std::size_t kv_avail = scratch_bytes - full_q_partial - 256u;
+        strip_tokens = std::min(k_gqa_prefill_unpack_max_kv,
+                                static_cast<int>(kv_avail / kv_bytes_per_tok) & ~31);
+    } else {
+        const std::size_t target_kv = std::min(
+            static_cast<std::size_t>(k_gqa_prefill_unpack_max_kv) * kv_bytes_per_tok,
+            scratch_bytes / 2u);
+        strip_tokens = static_cast<int>(target_kv / kv_bytes_per_tok) & ~31;
+        if (strip_tokens < k_min_strip_tokens) return false;
+        const std::size_t kv_bytes = align256(static_cast<std::size_t>(strip_tokens) * kv_bytes_per_tok);
+        if (scratch_bytes <= kv_bytes + 512u) return false;
+        const std::size_t rem = scratch_bytes - kv_bytes - 512u;
+        q_chunk = std::min(args.tokens, static_cast<int>(rem / partial_per_q));
+        if (q_chunk <= 0) return false;
+    }
+    if (strip_tokens < k_min_strip_tokens) return false;
+
+    const std::size_t kv_half_elems =
+        static_cast<std::size_t>(strip_tokens) * static_cast<std::size_t>(args.shape.kv_heads) *
+        HeadDim;
+    const std::size_t kv_bytes = align256(kv_half_elems * 2u * sizeof(uint16_t));
+    const std::size_t po_bytes = align256(static_cast<std::size_t>(q_chunk) * po_bytes_per_q);
+    auto* const base = static_cast<char*>(scratch);
+    auto* const k_bf16 = reinterpret_cast<uint16_t*>(base);
+    auto* const v_bf16 = k_bf16 + kv_half_elems;
+    auto* const partial_o = reinterpret_cast<float*>(base + kv_bytes);
+    auto* const partial_ml = reinterpret_cast<float2*>(base + kv_bytes + po_bytes);
+    const int boundary = kv::seal_boundary(kv_len);
+
+    for (int q_off = 0; q_off < args.tokens; q_off += q_chunk) {
+        const int q_n = std::min(q_chunk, args.tokens - q_off);
+        const int q_pos0 = args.pos0 + q_off;
+        const int q_max_kv = std::min(q_pos0 + q_n, kv_len);
+        const int q_min_kv =
+            (args.window > 0 && q_pos0 - args.window + 1 > 0)
+                ? ((q_pos0 - args.window + 1) & ~31)
+                : 0;
+
+        GqaPrefill sub = args;
+        sub.format = kv::Format::bf16;
+        sub.q = static_cast<const uint16_t*>(args.q) +
+                static_cast<std::size_t>(q_off) * args.shape.q_heads * HeadDim;
+        sub.gate = args.gate != nullptr
+                       ? (static_cast<const uint16_t*>(args.gate) +
+                          static_cast<std::size_t>(q_off) * gate_rs)
+                       : nullptr;
+        sub.out = static_cast<uint16_t*>(args.out) +
+                  static_cast<std::size_t>(q_off) * args.shape.q_heads * HeadDim;
+        sub.k_cache = k_bf16;
+        sub.v_cache = v_bf16;
+        sub.block_table = nullptr;
+        sub.max_pages = 0;
+        sub.tokens = q_n;
+        sub.pos0 = q_pos0;
+
+        for (int s0 = q_min_kv; s0 < q_max_kv; s0 += strip_tokens) {
+            const int s_len = std::min(strip_tokens, q_max_kv - s0);
+            const bool is_first = (s0 == q_min_kv);
+            const bool is_last = (s0 + s_len >= q_max_kv);
+            const int n_blocks = (s_len + k_seal_blk - 1) / k_seal_blk;
+            const unsigned grid =
+                static_cast<unsigned>(n_blocks * args.shape.kv_heads * k_halves);
+            seal_unpack_to_bf16_kernel<Tag, HeadDim><<<grid, k_unpack_nt, 0, stream>>>(
+                args.k_cache, args.v_cache, args.aux_cache, args.k_sink, args.v_sink, args.k_win,
+                args.v_win, args.shape.kv_heads, s0, s_len, kv_len, boundary, args.block_table,
+                args.max_pages, k_bf16, v_bf16);
+            CUDA_CHECK(cudaGetLastError());
+
+            launch_gqa_prefill_bf16_rot_strip(sub, kv_len, gate_hs, gate_rs, scale_log2e, s0,
+                                              s_len, is_first, is_last, partial_o, partial_ml,
+                                              stream);
+        }
+    }
+    return true;
 }
 
 __global__ void __launch_bounds__(256)
@@ -604,6 +710,21 @@ bool try_gqa_prefill_seal_unpack(const GqaPrefill& args, int kv_len, int gate_hs
         });
         return true;
     }
+    const bool dense_strip_eligible =
+        !dense_fits_full && (args.selected_blocks == nullptr || args.top_blocks <= 0);
+    if (dense_strip_eligible && args.scratch != nullptr && args.scratch_bytes > 0) {
+        bool ran = false;
+        dispatch_gqa_head_dim(args.shape.head_dim, [&](auto hd) {
+            dispatch_gqa_format(args.format, [&](auto tag) {
+                if constexpr (decltype(tag)::k_is_seal) {
+                    ran = run_seal_dense_strip_prefill<decltype(tag), decltype(hd)::value>(
+                        args, kv_len, gate_hs, gate_rs, scale_log2e, args.scratch,
+                        args.scratch_bytes, stream);
+                }
+            });
+        });
+        if (ran) return true;
+    }
     const bool sparse_unpack_eligible =
         args.shape.head_dim == k_gqa_head_dim &&
         args.selected_blocks != nullptr && args.top_blocks > 0 &&
@@ -619,7 +740,7 @@ bool try_gqa_prefill_seal_unpack(const GqaPrefill& args, int kv_len, int gate_hs
         });
         if (ran) return true;
     }
-    if (dense_fits_full || sparse_unpack_eligible) {
+    if (dense_fits_full || dense_strip_eligible || sparse_unpack_eligible) {
         perf::state().note("seal_unpack_fallback",
                            "planned unpack scratch missing or undersized; falling back to inline "
                            "sealed prefill");

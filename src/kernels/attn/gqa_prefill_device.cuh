@@ -787,6 +787,10 @@ void launch_gqa_prefill_sparse_seal_cached(const GqaPrefill& args, int qi_offset
                                            cudaStream_t stream);
 void launch_gqa_prefill_bf16_rot(const GqaPrefill& args, int kv_len, int gate_hs, int gate_rs,
                                  float scale_log2e, cudaStream_t stream);
+void launch_gqa_prefill_bf16_rot_strip(const GqaPrefill& args, int kv_len, int gate_hs, int gate_rs,
+                                       float scale_log2e, int kv_strip_start, int kv_strip_len,
+                                       bool is_first_strip, bool is_last_strip, float* partial_o,
+                                       float2* partial_ml, cudaStream_t stream);
 bool try_gqa_prefill_seal_unpack(const GqaPrefill& args, int kv_len, int gate_hs, int gate_rs,
                                  float scale_log2e, cudaStream_t stream);
 

@@ -1072,6 +1072,124 @@ bool test_seal_sparse_tight_vram_planned_scratch(GpuContext& ctx, Rng& rng, bool
     return ok;
 }
 
+bool test_seal_dense_strip_unpack_over_16k(GpuContext& ctx, Rng& rng, bool fast) {
+    VramScope vram;
+    bool ok = true;
+    {
+        constexpr int k_phys_pages = 256;
+        constexpr int k_phys_tokens = k_phys_pages * attn::k_kv_page_tokens;
+        const int kv_len = fast ? 20480 : 32768;
+        const int q_tokens = fast ? 128 : 256;
+        const int pos0 = kv_len - q_tokens;
+        const int max_pages = kv_len / attn::k_kv_page_tokens;
+
+        std::vector<int32_t> h_bt(static_cast<std::size_t>(max_pages));
+        for (int p = 0; p < max_pages; ++p) h_bt[static_cast<std::size_t>(p)] = p % k_phys_pages;
+        DeviceArray<int32_t> d_bt(h_bt);
+
+        for (const attn::GqaShape shape : {attn::GqaShape{16, 2, 256}, attn::GqaShape{16, 4, 128}}) {
+            const std::vector<float> kh = randn_bf16(
+                rng, static_cast<std::size_t>(k_phys_tokens) * shape.kv_heads * shape.head_dim, 0.4);
+            const std::vector<float> vh = randn_bf16(
+                rng, static_cast<std::size_t>(k_phys_tokens) * shape.kv_heads * shape.head_dim, 0.4);
+            const std::vector<float> qh = randn_bf16(
+                rng, static_cast<std::size_t>(q_tokens) * shape.q_heads * shape.head_dim, 0.4);
+            DeviceArray<uint16_t> d_k_in(to_bf16(kh));
+            DeviceArray<uint16_t> d_v_in(to_bf16(vh));
+            DeviceArray<uint16_t> d_q(to_bf16(qh));
+
+            for (kv::Format fmt : {kv::Format::seal42, kv::Format::seal2}) {
+                DeviceArray<uint8_t> dk(attn::gqa_k_bytes(fmt, k_phys_tokens, shape.kv_heads, shape.head_dim));
+                DeviceArray<uint8_t> dv(attn::gqa_v_bytes(fmt, k_phys_tokens, shape.kv_heads, shape.head_dim));
+                DeviceArray<uint8_t> da(attn::gqa_aux_bytes(fmt, k_phys_tokens, shape.kv_heads, shape.head_dim));
+                DeviceArray<uint16_t> dks(attn::gqa_seal_sink_bytes(shape.kv_heads, shape.head_dim) / 2);
+                DeviceArray<uint16_t> dvs(attn::gqa_seal_sink_bytes(shape.kv_heads, shape.head_dim) / 2);
+                DeviceArray<uint16_t> dkw(attn::gqa_seal_win_bytes(shape.kv_heads, shape.head_dim) / 2);
+                DeviceArray<uint16_t> dvw(attn::gqa_seal_win_bytes(shape.kv_heads, shape.head_dim) / 2);
+
+                attn::GqaPackKv pk{};
+                pk.format = fmt;
+                pk.k = d_k_in.get();
+                pk.v = d_v_in.get();
+                pk.tokens = k_phys_tokens;
+                pk.pos0 = 0;
+                pk.k_cache = dk.get();
+                pk.v_cache = dv.get();
+                pk.aux_cache = da.get();
+                pk.k_sink = dks.get();
+                pk.v_sink = dvs.get();
+                pk.k_win = dkw.get();
+                pk.v_win = dvw.get();
+                pk.shape = shape;
+                attn::gqa_pack_kv(pk, ctx.stream.get());
+
+                const std::size_t ws_bytes = attn::gqa_prefill_scratch_bytes(fmt, kv_len, shape);
+                SEPPIA_TEST_CHECK(ws_bytes > 0);
+                DeviceArray<uint8_t> d_ws(ws_bytes);
+                DeviceArray<uint16_t> d_out_strip(
+                    static_cast<std::size_t>(q_tokens) * shape.q_heads * shape.head_dim);
+                DeviceArray<uint16_t> d_out_inline(d_out_strip.count());
+
+                attn::GqaPrefill pf{};
+                pf.q = d_q.get();
+                pf.format = fmt;
+                pf.k_cache = dk.get();
+                pf.v_cache = dv.get();
+                pf.aux_cache = da.get();
+                pf.k_sink = dks.get();
+                pf.v_sink = dvs.get();
+                pf.k_win = dkw.get();
+                pf.v_win = dvw.get();
+                pf.tokens = q_tokens;
+                pf.pos0 = pos0;
+                pf.kv_len = kv_len;
+                pf.shape = shape;
+                pf.block_table = d_bt.get();
+                pf.max_pages = max_pages;
+
+                {
+                    perf::RequestScope req_scope;
+                    pf.scratch = d_ws.get();
+                    pf.scratch_bytes = ws_bytes;
+                    pf.out = d_out_strip.get();
+                    attn::gqa_prefill(pf, ctx.stream.get());
+                    ctx.sync();
+                    int fallback_hits = 0;
+                    for (int i = 0; i < req_scope.note_count; ++i) {
+                        if (req_scope.notes[static_cast<std::size_t>(i)].tag == "seal_unpack_fallback") {
+                            ++fallback_hits;
+                        }
+                    }
+                    SEPPIA_TEST_EQ(fallback_hits, 0);
+                }
+
+                {
+                    perf::RequestScope inline_scope;
+                    pf.scratch = nullptr;
+                    pf.scratch_bytes = 0;
+                    pf.out = d_out_inline.get();
+                    attn::gqa_prefill(pf, ctx.stream.get());
+                    ctx.sync();
+                }
+
+                const auto got = bf16_download(d_out_strip);
+                const auto ref_f32 = bf16_download(d_out_inline);
+                const auto ref = to_f64(ref_f32);
+                const double rl2 = rel_l2(got, ref);
+                const double mabs = max_abs(got, ref);
+                const bool pass = (rl2 < 1e-2 && mabs < 2e-2);
+                std::printf(
+                    "%s seal_dense_strip %s hd=%d kv_len=%d ws=%.1fMiB rel_l2=%.5f max_abs=%.5f\n",
+                    pass ? "PASS" : "FAIL", std::string(kv::name_of(fmt)).c_str(), shape.head_dim,
+                    kv_len, static_cast<double>(ws_bytes) / (1024.0 * 1024.0), rl2, mabs);
+                ok &= pass;
+            }
+        }
+    }
+    vram.check_clean("seal_dense_strip_unpack_over_16k");
+    return ok;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1089,6 +1207,7 @@ int main(int argc, char** argv) {
         ok &= test_pack_and_seal_step(ctx, rng);
         ok &= test_compact_seal(ctx);
         ok &= test_seal_sparse_tight_vram_planned_scratch(ctx, rng, fast);
+        ok &= test_seal_dense_strip_unpack_over_16k(ctx, rng, fast);
 
         for (kv::Format fmt : {kv::Format::seal4, kv::Format::seal42, kv::Format::seal3, kv::Format::seal2}) {
             ok &= run_decode_case(ctx, rng, fmt, 50, 1, false);
