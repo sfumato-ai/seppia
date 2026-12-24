@@ -21,7 +21,7 @@ inline constexpr int k_u16_max_q_heads = k_qsa_u16_max_q_heads;
 inline constexpr int k_u16_max_top_blocks = k_qsa_u16_max_top_blocks;
 inline constexpr int k_u16_hist_bins = 2048;
 inline constexpr int k_u16_eq_cap = 2048;
-static_assert(k_u16_max_top_blocks == k_fused_topk_nt);
+static_assert(k_u16_max_top_blocks <= k_qsa_max_top_blocks);
 static_assert(k_u16_hist_bins == 4 * k_fused_topk_nt);
 
 __device__ __forceinline__ int swz_u8_128(int row, int chunk) {
@@ -378,11 +378,11 @@ qsa_select_single_u16_kernel(const uint16_t* __restrict__ keys_base, int compres
     if (tid == 0 && selected_counts != nullptr) selected_counts[mi] = k;
 
     if (k <= 0) {
-        if (tid < top_blocks) out_row[tid] = -1;
+        for (int i = tid; i < top_blocks; i += k_fused_topk_nt) out_row[i] = -1;
         return;
     }
     if (n_blocks <= top_blocks) {
-        if (tid < top_blocks) out_row[tid] = (tid < k) ? tid : -1;
+        for (int i = tid; i < top_blocks; i += k_fused_topk_nt) out_row[i] = (i < k) ? i : -1;
         return;
     }
 
@@ -691,10 +691,12 @@ qsa_select_single_u16_kernel(const uint16_t* __restrict__ keys_base, int compres
 
     int pad_k = 1;
     while (pad_k < k) pad_k <<= 1;
-    if (tid >= k && tid < pad_k) top_blks[tid] = 0xFFFFFFFFu;
+    for (int i = k + tid; i < pad_k; i += k_fused_topk_nt) top_blks[i] = 0xFFFFFFFFu;
     __syncthreads();
     bitonic_sort_2048<uint32_t, true>(top_blks, pad_k, tid);
-    if (tid < top_blocks) out_row[tid] = (tid < k) ? static_cast<int32_t>(top_blks[tid]) : -1;
+    for (int i = tid; i < top_blocks; i += k_fused_topk_nt) {
+        out_row[i] = (i < k) ? static_cast<int32_t>(top_blks[i]) : -1;
+    }
 }
 
 inline void launch_qsa_prefill_u16_impl(const QsaIndexSelect& args, int max_blocks, int grid_blocks,

@@ -75,9 +75,6 @@ gqa_prefill_sparse_grouped_u8_fp8tc_kernel(
 
     const int cr_shift = __ffs(compress_ratio) - 1;
     const int cr_mask = compress_ratio - 1;
-    const int n_unique = build_sparse_u8_union_list<k_pf_u8_max_unique>(
-        reinterpret_cast<uint32_t*>(s_k), u_list, s_bkt, selected_blocks, qi_base, n_q, kv_len,
-        top_blocks, cr_shift, cr_mask, tid, warp, lane);
 
     // Quantize each warp's 8 Q heads to E4M3 inside aliased s_k (16 KiB), then hoist into qb[8][2].
     {
@@ -141,100 +138,7 @@ gqa_prefill_sparse_grouped_u8_fp8tc_kernel(
     const int min_kv_end = min(pos0 + qi_base + 1, kv_len);
     const int min_tail = min_kv_end & ~cr_mask;
     const int max_kv_end = min(pos0 + qi_base + n_q, kv_len);
-    const int n_u_tiles = (n_unique + blocks_per_tile - 1) / blocks_per_tile;
-    const int total_tiles = n_u_tiles + ((max_kv_end - min_tail + k_pf_u8_kv_tile - 1) >> 6);
-
-    auto resolve_row = [&](int tile, int row, uint32_t& qm) -> int {
-        return resolve_grouped_tok_u8(tile, row, n_u_tiles, n_unique, blocks_per_tile, cr_shift,
-                                      cr_mask, min_tail, max_kv_end, pos0, qi_base, n_q, kv_len,
-                                      u_list, qm);
-    };
-
-    // Resolve each row once per half-warp (16x fewer block_table loads) and cache ptok for V.
-    auto stage_k_tile64 = [&](int tile) {
-        const int r0 = tid >> 4;
-        const int c = tid & 15;
-        const int leader = lane & 16;
-#pragma unroll
-        for (int p = 0; p < 4; ++p) {
-            const int row = r0 + p * 16;
-            int ptok = -1;
-            if (c == 0) {
-                uint32_t qm_row = 0u;
-                const int tok = resolve_row(tile, row, qm_row);
-                ptok = (tok >= 0) ? gqa_map_tok_res<HasResTable>(block_table, max_pages, res_table,
-                                                                 res_table_pages, tok)
-                                  : -1;
-                s_ptok[row] = ptok;
-                s_qmask[row] = (ptok >= 0) ? qm_row : 0u;
-            }
-            ptok = __shfl_sync(0xFFFFFFFFu, ptok, leader);
-            const int bytes = (ptok >= 0) ? 16 : 0;
-            const std::size_t tok_h =
-                static_cast<std::size_t>(ptok >= 0 ? ptok : 0) * kv_heads + g;
-            cp_async16(s_k + swz_u8_256(row, c), k_cache + tok_h * k_gqa_d + c * 16, bytes);
-            if (c == 0) cp_async4_z(s_ksc + row, &(aux_cache[tok_h].x), ptok >= 0);
-        }
-        cp_async_commit();
-    };
-
-    auto stage_v_tile64 = [&]() {
-        const int r0 = tid >> 4;
-        const int c = tid & 15;
-#pragma unroll
-        for (int p = 0; p < 4; ++p) {
-            const int row = r0 + p * 16;
-            const int ptok = s_ptok[row];
-            const int bytes = (ptok >= 0) ? 16 : 0;
-            const std::size_t tok_h =
-                static_cast<std::size_t>(ptok >= 0 ? ptok : 0) * kv_heads + g;
-            cp_async16(s_v_raw + swz_u8_vraw(row, c), v_cache + tok_h * k_gqa_d + c * 16, bytes);
-            if (c == 0) cp_async4_z(s_vsc + row, &(aux_cache[tok_h].y), ptok >= 0);
-        }
-        cp_async_commit();
-    };
-
-    auto transpose_v_to_vt = [&]() {
-        const int mt = lane & 15;
-        const int half_w = lane >> 4;
-        const int t0 = mt * 4;
-        const int vt_chunk = mt >> 2;
-        const int vt_word = (mt & 3) * 4;
-#pragma unroll
-        for (int step = 0; step < 4; ++step) {
-            const int md = step * 16 + warp * 2 + half_w;
-            const int d0 = md * 4;
-            const int v_chunk = md >> 2;
-            const int v_word = (md & 3) * 4;
-            const uint32_t r0 =
-                *reinterpret_cast<const uint32_t*>(s_v_raw + swz_u8_vraw(t0 + 0, v_chunk) + v_word);
-            const uint32_t r1 =
-                *reinterpret_cast<const uint32_t*>(s_v_raw + swz_u8_vraw(t0 + 1, v_chunk) + v_word);
-            const uint32_t r2 =
-                *reinterpret_cast<const uint32_t*>(s_v_raw + swz_u8_vraw(t0 + 2, v_chunk) + v_word);
-            const uint32_t r3 =
-                *reinterpret_cast<const uint32_t*>(s_v_raw + swz_u8_vraw(t0 + 3, v_chunk) + v_word);
-            const uint32_t p0 = __byte_perm(r0, r1, 0x5140u);
-            const uint32_t p1 = __byte_perm(r2, r3, 0x5140u);
-            const uint32_t p2 = __byte_perm(r0, r1, 0x7362u);
-            const uint32_t p3 = __byte_perm(r2, r3, 0x7362u);
-            const uint32_t c0 = __byte_perm(p0, p1, 0x5410u);
-            const uint32_t c1 = __byte_perm(p0, p1, 0x7632u);
-            const uint32_t c2 = __byte_perm(p2, p3, 0x5410u);
-            const uint32_t c3 = __byte_perm(p2, p3, 0x7632u);
-            if (half_w == 0) {
-                *reinterpret_cast<uint32_t*>(s_vt + swz_u8_64(d0 + 0, vt_chunk) + vt_word) = c0;
-                *reinterpret_cast<uint32_t*>(s_vt + swz_u8_64(d0 + 1, vt_chunk) + vt_word) = c1;
-                *reinterpret_cast<uint32_t*>(s_vt + swz_u8_64(d0 + 2, vt_chunk) + vt_word) = c2;
-                *reinterpret_cast<uint32_t*>(s_vt + swz_u8_64(d0 + 3, vt_chunk) + vt_word) = c3;
-            } else {
-                *reinterpret_cast<uint32_t*>(s_vt + swz_u8_64(d0 + 1, vt_chunk) + vt_word) = c1;
-                *reinterpret_cast<uint32_t*>(s_vt + swz_u8_64(d0 + 0, vt_chunk) + vt_word) = c0;
-                *reinterpret_cast<uint32_t*>(s_vt + swz_u8_64(d0 + 3, vt_chunk) + vt_word) = c3;
-                *reinterpret_cast<uint32_t*>(s_vt + swz_u8_64(d0 + 2, vt_chunk) + vt_word) = c2;
-            }
-        }
-    };
+    const int n_tail_tiles = (max_kv_end - min_tail + k_pf_u8_kv_tile - 1) >> 6;
 
     const int ka_row = lane & 15;
     const int ka_c_lo = lane >> 4;
@@ -242,10 +146,112 @@ gqa_prefill_sparse_grouped_u8_fp8tc_kernel(
     const int g0_shfl = (t4 & 1) * 4;
     const uint32_t byte_sh = static_cast<uint32_t>(((t4 & 2) | (gid & 1)) << 3);
 
-    if (total_tiles > 0) stage_k_tile64(0);
+    for (int b_start = 0; b_start < top_blocks; b_start += k_qsa_grouped_max_top_blocks) {
+        const int b_count = min(k_qsa_grouped_max_top_blocks, top_blocks - b_start);
+        const bool is_last_chunk = (b_start + b_count >= top_blocks);
+        const int n_unique = build_sparse_u8_union_list<k_pf_u8_max_unique>(
+            reinterpret_cast<uint32_t*>(s_k), u_list, s_bkt, selected_blocks, qi_base, n_q, kv_len,
+            top_blocks, cr_shift, cr_mask, tid, warp, lane, b_start, b_count);
+        const int n_u_tiles = (n_unique + blocks_per_tile - 1) / blocks_per_tile;
+        const int total_tiles = n_u_tiles + (is_last_chunk ? n_tail_tiles : 0);
+
+        auto resolve_row = [&](int tile, int row, uint32_t& qm) -> int {
+            return resolve_grouped_tok_u8(tile, row, n_u_tiles, n_unique, blocks_per_tile, cr_shift,
+                                          cr_mask, min_tail, max_kv_end, pos0, qi_base, n_q, kv_len,
+                                          u_list, qm);
+        };
+
+        // Resolve each row once per half-warp (16x fewer block_table loads) and cache ptok for V.
+        auto stage_k_tile64 = [&](int tile) {
+            const int r0 = tid >> 4;
+            const int c = tid & 15;
+            const int leader = lane & 16;
+#pragma unroll
+            for (int p = 0; p < 4; ++p) {
+                const int row = r0 + p * 16;
+                int ptok = -1;
+                if (c == 0) {
+                    uint32_t qm_row = 0u;
+                    const int tok = resolve_row(tile, row, qm_row);
+                    ptok = (tok >= 0) ? gqa_map_tok_res<HasResTable>(block_table, max_pages,
+                                                                     res_table, res_table_pages,
+                                                                     tok)
+                                      : -1;
+                    s_ptok[row] = ptok;
+                    s_qmask[row] = (ptok >= 0) ? qm_row : 0u;
+                }
+                ptok = __shfl_sync(0xFFFFFFFFu, ptok, leader);
+                const int bytes = (ptok >= 0) ? 16 : 0;
+                const std::size_t tok_h =
+                    static_cast<std::size_t>(ptok >= 0 ? ptok : 0) * kv_heads + g;
+                cp_async16(s_k + swz_u8_256(row, c), k_cache + tok_h * k_gqa_d + c * 16, bytes);
+                if (c == 0) cp_async4_z(s_ksc + row, &(aux_cache[tok_h].x), ptok >= 0);
+            }
+            cp_async_commit();
+        };
+
+        auto stage_v_tile64 = [&]() {
+            const int r0 = tid >> 4;
+            const int c = tid & 15;
+#pragma unroll
+            for (int p = 0; p < 4; ++p) {
+                const int row = r0 + p * 16;
+                const int ptok = s_ptok[row];
+                const int bytes = (ptok >= 0) ? 16 : 0;
+                const std::size_t tok_h =
+                    static_cast<std::size_t>(ptok >= 0 ? ptok : 0) * kv_heads + g;
+                cp_async16(s_v_raw + swz_u8_vraw(row, c), v_cache + tok_h * k_gqa_d + c * 16, bytes);
+                if (c == 0) cp_async4_z(s_vsc + row, &(aux_cache[tok_h].y), ptok >= 0);
+            }
+            cp_async_commit();
+        };
+
+        auto transpose_v_to_vt = [&]() {
+            const int mt = lane & 15;
+            const int half_w = lane >> 4;
+            const int t0 = mt * 4;
+            const int vt_chunk = mt >> 2;
+            const int vt_word = (mt & 3) * 4;
+#pragma unroll
+            for (int step = 0; step < 4; ++step) {
+                const int md = step * 16 + warp * 2 + half_w;
+                const int d0 = md * 4;
+                const int v_chunk = md >> 2;
+                const int v_word = (md & 3) * 4;
+                const uint32_t r0 =
+                    *reinterpret_cast<const uint32_t*>(s_v_raw + swz_u8_vraw(t0 + 0, v_chunk) + v_word);
+                const uint32_t r1 =
+                    *reinterpret_cast<const uint32_t*>(s_v_raw + swz_u8_vraw(t0 + 1, v_chunk) + v_word);
+                const uint32_t r2 =
+                    *reinterpret_cast<const uint32_t*>(s_v_raw + swz_u8_vraw(t0 + 2, v_chunk) + v_word);
+                const uint32_t r3 =
+                    *reinterpret_cast<const uint32_t*>(s_v_raw + swz_u8_vraw(t0 + 3, v_chunk) + v_word);
+                const uint32_t p0 = __byte_perm(r0, r1, 0x5140u);
+                const uint32_t p1 = __byte_perm(r2, r3, 0x5140u);
+                const uint32_t p2 = __byte_perm(r0, r1, 0x7362u);
+                const uint32_t p3 = __byte_perm(r2, r3, 0x7362u);
+                const uint32_t c0 = __byte_perm(p0, p1, 0x5410u);
+                const uint32_t c1 = __byte_perm(p0, p1, 0x7632u);
+                const uint32_t c2 = __byte_perm(p2, p3, 0x5410u);
+                const uint32_t c3 = __byte_perm(p2, p3, 0x7632u);
+                if (half_w == 0) {
+                    *reinterpret_cast<uint32_t*>(s_vt + swz_u8_64(d0 + 0, vt_chunk) + vt_word) = c0;
+                    *reinterpret_cast<uint32_t*>(s_vt + swz_u8_64(d0 + 1, vt_chunk) + vt_word) = c1;
+                    *reinterpret_cast<uint32_t*>(s_vt + swz_u8_64(d0 + 2, vt_chunk) + vt_word) = c2;
+                    *reinterpret_cast<uint32_t*>(s_vt + swz_u8_64(d0 + 3, vt_chunk) + vt_word) = c3;
+                } else {
+                    *reinterpret_cast<uint32_t*>(s_vt + swz_u8_64(d0 + 1, vt_chunk) + vt_word) = c1;
+                    *reinterpret_cast<uint32_t*>(s_vt + swz_u8_64(d0 + 0, vt_chunk) + vt_word) = c0;
+                    *reinterpret_cast<uint32_t*>(s_vt + swz_u8_64(d0 + 3, vt_chunk) + vt_word) = c3;
+                    *reinterpret_cast<uint32_t*>(s_vt + swz_u8_64(d0 + 2, vt_chunk) + vt_word) = c2;
+                }
+            }
+        };
+
+        if (total_tiles > 0) stage_k_tile64(0);
 
 #pragma unroll 1
-    for (int tile = 0; tile < total_tiles; ++tile) {
+        for (int tile = 0; tile < total_tiles; ++tile) {
         const bool has_next = (tile + 1 < total_tiles);
         cp_async_wait<0>();
         __syncthreads();
@@ -425,9 +431,10 @@ gqa_prefill_sparse_grouped_u8_fp8tc_kernel(
                 o[dt + 1][3] = fmaf(to1[3], psc1, o[dt + 1][3] * a1);
             }
         }
+        }
+        __syncthreads();
     }
 
-    __syncthreads();
     if (warp >= n_q) return;
 
     l0 += __shfl_xor_sync(0xFFFFFFFFu, l0, 4);

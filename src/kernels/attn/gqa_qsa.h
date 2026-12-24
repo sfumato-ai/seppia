@@ -315,7 +315,7 @@ static_assert(!std::is_polymorphic_v<QsaIndexSelect>);
 
 inline constexpr int k_qsa_u16_min_m = 64;
 inline constexpr int k_qsa_u16_max_q_heads = 4;
-inline constexpr int k_qsa_u16_max_top_blocks = 512;
+inline constexpr int k_qsa_u16_max_top_blocks = k_qsa_max_top_blocks;
 
 constexpr std::size_t qsa_prefill_u16_row_bytes(int max_blocks) noexcept {
     if (max_blocks <= 0) return 0;

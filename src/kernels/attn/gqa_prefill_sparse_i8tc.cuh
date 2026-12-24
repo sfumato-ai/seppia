@@ -150,61 +150,6 @@ gqa_prefill_sparse_grouped_u8_i8tc_kernel(
 
     const int cr_shift = __ffs(compress_ratio) - 1;
     const int cr_mask = compress_ratio - 1;
-    const int n_unique = build_sparse_u8_union_list<k_i8_max_unique>(
-        reinterpret_cast<uint32_t*>(smc), u_list, s_bkt, selected_blocks, qi_base, n_q, kv_len,
-        top_blocks, cr_shift, cr_mask, tid, warp, lane);
-    __syncthreads();
-
-    {
-        const int qg = static_cast<int>(blockIdx.z);
-        const int gqa = q_heads / kv_heads;
-        const int grp = lane >> 2;
-        const int sub4 = lane & 3;
-        for (int r = 0; r < 8; ++r) {
-            const int q_local = qg * 8 + r;
-            const int row = warp * 8 + r;
-            if (warp < n_q && q_local < gqa) {
-                const int qi = qi_base + warp;
-                const int hq = g * gqa + q_local;
-                const std::size_t q_off = (static_cast<std::size_t>(qi) * q_heads + hq) * k_gqa_d;
-                float q0[4], q1[4];
-                load_bf16x4(q + q_off + grp * 32 + sub4 * 4, q0);
-                load_bf16x4(q + q_off + grp * 32 + 16 + sub4 * 4, q1);
-                float amax = fmaxf(
-                    fmaxf(fmaxf(fabsf(q0[0]), fabsf(q0[1])), fmaxf(fabsf(q0[2]), fabsf(q0[3]))),
-                    fmaxf(fmaxf(fabsf(q1[0]), fabsf(q1[1])), fmaxf(fabsf(q1[2]), fabsf(q1[3]))));
-                amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 1));
-                amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 2));
-                const float qsc = (amax > 1e-30f && isfinite(amax)) ? (amax * (1.0f / 127.0f)) : 0.0f;
-                const float inv_q = (qsc > 0.0f) ? (1.0f / qsc) : 0.0f;
-                *reinterpret_cast<uint32_t*>(s_k + swz_u8_256(row, grp * 2) + sub4 * 4) =
-                    pack_f32x4_to_i8x4(q0[0], q0[1], q0[2], q0[3], inv_q);
-                *reinterpret_cast<uint32_t*>(s_k + swz_u8_256(row, grp * 2 + 1) + sub4 * 4) =
-                    pack_f32x4_to_i8x4(q1[0], q1[1], q1[2], q1[3], inv_q);
-                if (sub4 == 0) s_qsc[row * k_gqa_i8_groups + grp] = __float2bfloat16_rn(qsc * scale_log2e);
-            } else {
-                *reinterpret_cast<uint32_t*>(s_k + swz_u8_256(row, grp * 2) + sub4 * 4) = 0u;
-                *reinterpret_cast<uint32_t*>(s_k + swz_u8_256(row, grp * 2 + 1) + sub4 * 4) = 0u;
-                if (sub4 == 0) s_qsc[row * k_gqa_i8_groups + grp] = __float2bfloat16_rn(0.0f);
-            }
-        }
-        __syncwarp();
-    }
-
-    uint32_t qb[7][2];
-    {
-        const uint8_t* const s_q_w = s_k + warp * 8 * k_gqa_d;
-#pragma unroll
-        for (int kk = 0; kk < 7; ++kk) {
-            const uint8_t* const q_ptr =
-                s_q_w + swz_u8_256(lane & 7, kk * 2 + ((lane >> 3) & 1));
-            ldmatrix_x2(qb[kk], q_ptr);
-        }
-        uint32_t qb7[2];
-        ldmatrix_x2(qb7, s_q_w + swz_u8_256(lane & 7, 14 + ((lane >> 3) & 1)));
-        s_qb_tail[tid] = make_uint2(qb7[0], qb7[1]);
-    }
-    __syncthreads();
 
     float o[k_gqa_d / 16][4];
 #pragma unroll
@@ -217,21 +162,81 @@ gqa_prefill_sparse_grouped_u8_i8tc_kernel(
     float l1 = 0.0f;
 
     const int blocks_per_tile = k_i8_kv_tile >> cr_shift;
-    const int n_u_tiles = (n_unique + blocks_per_tile - 1) / blocks_per_tile;
     const int min_kv_end = min(pos0 + qi_base + 1, kv_len);
     const int max_kv_end = min(pos0 + qi_base + n_q, kv_len);
     const int min_tail = min_kv_end & ~cr_mask;
     const int n_tail_tiles =
         (max_kv_end > min_tail) ? ((max_kv_end - min_tail + k_i8_kv_tile - 1) / k_i8_kv_tile) : 0;
-    const int total_tiles = n_u_tiles + n_tail_tiles;
-    if (tid == 0) {
-        s_meta[0] = n_u_tiles;
-        s_meta[1] = n_unique;
-        s_meta[2] = blocks_per_tile;
-        s_meta[3] = min_tail;
-        s_meta[4] = max_kv_end;
-    }
-    __syncthreads();
+
+    for (int b_start = 0; b_start < top_blocks; b_start += k_qsa_grouped_max_top_blocks) {
+        const int b_count = min(k_qsa_grouped_max_top_blocks, top_blocks - b_start);
+        const bool is_last_chunk = (b_start + b_count >= top_blocks);
+        const int n_unique = build_sparse_u8_union_list<k_i8_max_unique>(
+            reinterpret_cast<uint32_t*>(smc), u_list, s_bkt, selected_blocks, qi_base, n_q, kv_len,
+            top_blocks, cr_shift, cr_mask, tid, warp, lane, b_start, b_count);
+        __syncthreads();
+
+        {
+            const int qg = static_cast<int>(blockIdx.z);
+            const int gqa = q_heads / kv_heads;
+            const int grp = lane >> 2;
+            const int sub4 = lane & 3;
+            for (int r = 0; r < 8; ++r) {
+                const int q_local = qg * 8 + r;
+                const int row = warp * 8 + r;
+                if (warp < n_q && q_local < gqa) {
+                    const int qi = qi_base + warp;
+                    const int hq = g * gqa + q_local;
+                    const std::size_t q_off = (static_cast<std::size_t>(qi) * q_heads + hq) * k_gqa_d;
+                    float q0[4], q1[4];
+                    load_bf16x4(q + q_off + grp * 32 + sub4 * 4, q0);
+                    load_bf16x4(q + q_off + grp * 32 + 16 + sub4 * 4, q1);
+                    float amax = fmaxf(
+                        fmaxf(fmaxf(fabsf(q0[0]), fabsf(q0[1])), fmaxf(fabsf(q0[2]), fabsf(q0[3]))),
+                        fmaxf(fmaxf(fabsf(q1[0]), fabsf(q1[1])), fmaxf(fabsf(q1[2]), fabsf(q1[3]))));
+                    amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 1));
+                    amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 2));
+                    const float qsc = (amax > 1e-30f && isfinite(amax)) ? (amax * (1.0f / 127.0f)) : 0.0f;
+                    const float inv_q = (qsc > 0.0f) ? (1.0f / qsc) : 0.0f;
+                    *reinterpret_cast<uint32_t*>(s_k + swz_u8_256(row, grp * 2) + sub4 * 4) =
+                        pack_f32x4_to_i8x4(q0[0], q0[1], q0[2], q0[3], inv_q);
+                    *reinterpret_cast<uint32_t*>(s_k + swz_u8_256(row, grp * 2 + 1) + sub4 * 4) =
+                        pack_f32x4_to_i8x4(q1[0], q1[1], q1[2], q1[3], inv_q);
+                    if (sub4 == 0) s_qsc[row * k_gqa_i8_groups + grp] = __float2bfloat16_rn(qsc * scale_log2e);
+                } else {
+                    *reinterpret_cast<uint32_t*>(s_k + swz_u8_256(row, grp * 2) + sub4 * 4) = 0u;
+                    *reinterpret_cast<uint32_t*>(s_k + swz_u8_256(row, grp * 2 + 1) + sub4 * 4) = 0u;
+                    if (sub4 == 0) s_qsc[row * k_gqa_i8_groups + grp] = __float2bfloat16_rn(0.0f);
+                }
+            }
+            __syncwarp();
+        }
+
+        uint32_t qb[7][2];
+        {
+            const uint8_t* const s_q_w = s_k + warp * 8 * k_gqa_d;
+#pragma unroll
+            for (int kk = 0; kk < 7; ++kk) {
+                const uint8_t* const q_ptr =
+                    s_q_w + swz_u8_256(lane & 7, kk * 2 + ((lane >> 3) & 1));
+                ldmatrix_x2(qb[kk], q_ptr);
+            }
+            uint32_t qb7[2];
+            ldmatrix_x2(qb7, s_q_w + swz_u8_256(lane & 7, 14 + ((lane >> 3) & 1)));
+            s_qb_tail[tid] = make_uint2(qb7[0], qb7[1]);
+        }
+        __syncthreads();
+
+        const int n_u_tiles = (n_unique + blocks_per_tile - 1) / blocks_per_tile;
+        const int total_tiles = n_u_tiles + (is_last_chunk ? n_tail_tiles : 0);
+        if (tid == 0) {
+            s_meta[0] = n_u_tiles;
+            s_meta[1] = n_unique;
+            s_meta[2] = blocks_per_tile;
+            s_meta[3] = min_tail;
+            s_meta[4] = max_kv_end;
+        }
+        __syncthreads();
 
     auto stage_k_tile = [&](int tile) {
         const int r0 = tid >> 4;
@@ -463,8 +468,9 @@ gqa_prefill_sparse_grouped_u8_i8tc_kernel(
             }
         }
     }
-
     __syncthreads();
+    }
+
     if (warp >= n_q) return;
 
     l0 += __shfl_xor_sync(0xFFFFFFFFu, l0, 4);
