@@ -134,9 +134,14 @@ __device__ __forceinline__ void run_q8_stage(const unsigned char* ws, uint32_t a
     const int base_n_g = (k_mode == WgemmMode::up && k_split) ? (nt_g * 64 + warp * 8)
                                                               : (warp * 16 + nt_g * 8);
     const int col0_g = base_n_g + c * 2;
-    float s0_a, s0_b, s1_a, s1_b;
-    decode_q8_scale<k_fmt, k_s8tc, k_col_g32>(ws, col0_g, ib_g, kk_g, s0_a, s0_b);
-    decode_q8_scale<k_fmt, k_s8tc, k_col_g32>(ws, col0_g + 1, ib_g, kk_g, s1_a, s1_b);
+    float s0_a = 0.0f;
+    float s0_b = 0.0f;
+    float s1_a = 0.0f;
+    float s1_b = 0.0f;
+    if constexpr (!C::k_sub16_min) {
+        decode_q8_scale<k_fmt, k_s8tc, k_col_g32>(ws, col0_g, ib_g, kk_g, s0_a, s0_b);
+        decode_q8_scale<k_fmt, k_s8tc, k_col_g32>(ws, col0_g + 1, ib_g, kk_g, s1_a, s1_b);
+    }
 
 #pragma unroll 1
     for (int kk = 0; kk < 4; ++kk) {
@@ -147,7 +152,7 @@ __device__ __forceinline__ void run_q8_stage(const unsigned char* ws, uint32_t a
                                                                     b0, b1);
 
         float sa[2][2];
-        if constexpr (!C::k_sub16 && !C::k_has_min) {
+        if constexpr (!C::k_sub16 && !C::k_sub16_min && !C::k_has_min) {
 #pragma unroll
             for (int nt = 0; nt < 2; ++nt) {
                 const int src_lane = (nt * 4 + kk) * 4 + c;
@@ -158,7 +163,7 @@ __device__ __forceinline__ void run_q8_stage(const unsigned char* ws, uint32_t a
 
         const uint32_t a_kk = a_stage + (a_off0 ^ static_cast<uint32_t>(kk << 5));
         const int kk_sw = kk ^ (((g >> 2) & 1) << 1);
-        constexpr bool k_single_a = (k_tm == 64) || C::k_sub16 || C::k_has_min;
+        constexpr bool k_single_a = (k_tm == 64) || C::k_sub16 || C::k_sub16_min || C::k_has_min;
         uint32_t a0[4];
         uint32_t a1[4];
         if constexpr (!k_single_a) ldmatrix_x4(a0, a_kk);
@@ -171,7 +176,98 @@ __device__ __forceinline__ void run_q8_stage(const unsigned char* ws, uint32_t a
             } else if (mt + 1 < k_mt) {
                 ldmatrix_x4(an, a_kk + static_cast<uint32_t>((mt + 1) * 16 * C::k_bk));
             }
-            if constexpr (C::k_sub16) {
+            if constexpr (C::k_sub16_min) {
+                const float ar0x = ads_stage[(mt * 16 + g) * 4 + kk_sw].x;
+                const float ar8x = ads_stage[(mt * 16 + g + 8) * 4 + kk_sw].x;
+                auto reduce4 = [](int32_t v) {
+                    v += __shfl_xor_sync(0xFFFFFFFFu, v, 1);
+                    v += __shfl_xor_sync(0xFFFFFFFFu, v, 2);
+                    return static_cast<float>(v);
+                };
+                const float slo0 = reduce4(__dp4a(static_cast<int32_t>(ac[0]), 0x01010101, 0));
+                const float slo8 = reduce4(__dp4a(static_cast<int32_t>(ac[1]), 0x01010101, 0));
+                const float shi0 = reduce4(__dp4a(static_cast<int32_t>(ac[2]), 0x01010101, 0));
+                const float shi8 = reduce4(__dp4a(static_cast<int32_t>(ac[3]), 0x01010101, 0));
+                auto load_q2k_sc = [&](int col, float& d_lo, float& m_lo, float& d_hi,
+                                       float& m_hi) {
+                    uint32_t dm_raw = 0u;
+                    uint8_t s_lo = 0u;
+                    uint8_t s_hi = 0u;
+                    if constexpr (k_s8tc) {
+                        const int st = col >> 4;
+                        const int r = col & 15;
+                        dm_raw = *reinterpret_cast<const uint32_t*>(ws + 5120 + st * 64 + r * 4);
+                        const unsigned char* sc_p = ws + 4096 + st * 128 + r * 8;
+                        s_lo = sc_p[2 * kk];
+                        s_hi = sc_p[2 * kk + 1];
+                    } else {
+                        const unsigned char* rb = ws + col * C::k_wstride_bytes;
+                        dm_raw = *reinterpret_cast<const uint32_t*>(rb);
+                        s_lo = rb[8 + 2 * kk];
+                        s_hi = rb[8 + 2 * kk + 1];
+                    }
+                    const float d = quant_f16_to_f32(static_cast<uint16_t>(dm_raw & 0xFFFFu));
+                    const float dm = quant_f16_to_f32(static_cast<uint16_t>(dm_raw >> 16));
+                    d_lo = d * static_cast<float>(s_lo & 0x0Fu);
+                    m_lo = dm * static_cast<float>(s_lo >> 4);
+                    d_hi = d * static_cast<float>(s_hi & 0x0Fu);
+                    m_hi = dm * static_cast<float>(s_hi >> 4);
+                };
+#pragma unroll
+                for (int nt = 0; nt < 2; ++nt) {
+                    const int col_n = ((k_mode == WgemmMode::up && k_split)
+                                           ? (nt * 64 + warp * 8)
+                                           : (warp * 16 + nt * 8)) +
+                                      c * 2;
+                    float d0_lo, m0_lo, d0_hi, m0_hi, d1_lo, m1_lo, d1_hi, m1_hi;
+                    load_q2k_sc(col_n, d0_lo, m0_lo, d0_hi, m0_hi);
+                    load_q2k_sc(col_n + 1, d1_lo, m1_lo, d1_hi, m1_hi);
+                    int32_t t[4];
+                    mma_m16n8k32_s8_bias(t, ac, b0[nt], 0u);
+                    acc[mt][nt][0] = fmaf(
+                        ar0x,
+                        fmaf(__uint_as_float(static_cast<uint32_t>(t[0])) - 12582912.0f, d0_lo,
+                             -m0_lo * slo0),
+                        acc[mt][nt][0]);
+                    acc[mt][nt][1] = fmaf(
+                        ar0x,
+                        fmaf(__uint_as_float(static_cast<uint32_t>(t[1])) - 12582912.0f, d1_lo,
+                             -m1_lo * slo0),
+                        acc[mt][nt][1]);
+                    acc[mt][nt][2] = fmaf(
+                        ar8x,
+                        fmaf(__uint_as_float(static_cast<uint32_t>(t[2])) - 12582912.0f, d0_lo,
+                             -m0_lo * slo8),
+                        acc[mt][nt][2]);
+                    acc[mt][nt][3] = fmaf(
+                        ar8x,
+                        fmaf(__uint_as_float(static_cast<uint32_t>(t[3])) - 12582912.0f, d1_lo,
+                             -m1_lo * slo8),
+                        acc[mt][nt][3]);
+                    mma_m16n8k32_s8_bias(t, ac, 0u, b1[nt]);
+                    acc[mt][nt][0] = fmaf(
+                        ar0x,
+                        fmaf(__uint_as_float(static_cast<uint32_t>(t[0])) - 12582912.0f, d0_hi,
+                             -m0_hi * shi0),
+                        acc[mt][nt][0]);
+                    acc[mt][nt][1] = fmaf(
+                        ar0x,
+                        fmaf(__uint_as_float(static_cast<uint32_t>(t[1])) - 12582912.0f, d1_hi,
+                             -m1_hi * shi0),
+                        acc[mt][nt][1]);
+                    acc[mt][nt][2] = fmaf(
+                        ar8x,
+                        fmaf(__uint_as_float(static_cast<uint32_t>(t[2])) - 12582912.0f, d0_hi,
+                             -m0_hi * shi8),
+                        acc[mt][nt][2]);
+                    acc[mt][nt][3] = fmaf(
+                        ar8x,
+                        fmaf(__uint_as_float(static_cast<uint32_t>(t[3])) - 12582912.0f, d1_hi,
+                             -m1_hi * shi8),
+                        acc[mt][nt][3]);
+                    asm volatile("" : "+f"(acc[mt][nt][0]), "+f"(acc[mt][nt][3]));
+                }
+            } else if constexpr (C::k_sub16) {
                 const float ar0x = ads_stage[(mt * 16 + g) * 4 + kk_sw].x;
                 const float ar8x = ads_stage[(mt * 16 + g + 8) * 4 + kk_sw].x;
 #pragma unroll
@@ -488,8 +584,8 @@ void launch_wgemm_q8_tile(int tile_m, int grid, cudaStream_t stream, const Wgemm
         CUDA_CHECK(cudaGetLastError());
         return;
     }
-    if constexpr (k_fmt == ExpertFormat::q8_0 || (k_fmt == ExpertFormat::q3_k && k_s8tc) ||
-                  (k_softcap && !k_s8tc)) {
+    if constexpr (k_fmt == ExpertFormat::q8_0 || k_fmt == ExpertFormat::q2_k ||
+                  (k_fmt == ExpertFormat::q3_k && k_s8tc) || (k_softcap && !k_s8tc)) {
         (void)tile_m;
         launch_dyn_smem(
             wgemm_q8_kernel<k_fmt, k_mode, k_split, 32, k_softcap, k_s8tc, k_nongated, k_col_g32>,
@@ -506,9 +602,14 @@ void launch_wgemm_q8_tile(int tile_m, int grid, cudaStream_t stream, const Wgemm
 }
 
 template <ExpertFormat k_fmt, WgemmMode k_mode, bool k_s8tc>
-void launch_wgemm_q8_fmt(bool split, bool softcap, int tile_m, int grid, cudaStream_t stream,
-                         const WgemmQ8Args& g, const float* factors) {
+void launch_wgemm_q8_fmt(bool split, bool nongated, bool softcap, int tile_m, int grid,
+                         cudaStream_t stream, const WgemmQ8Args& g, const float* factors) {
     if constexpr (k_mode == WgemmMode::up) {
+        if (nongated) {
+            launch_wgemm_q8_tile<k_fmt, WgemmMode::up, false, false, k_s8tc, true>(
+                tile_m, grid, stream, g, factors);
+            return;
+        }
         for_bools(
             [&](auto split_c, auto soft_c) {
                 launch_wgemm_q8_tile<k_fmt, WgemmMode::up, std::decay_t<decltype(split_c)>::value,
@@ -518,6 +619,7 @@ void launch_wgemm_q8_fmt(bool split, bool softcap, int tile_m, int grid, cudaStr
             split, softcap);
     } else {
         (void)split;
+        (void)nongated;
         (void)softcap;
         launch_wgemm_q8_tile<k_fmt, WgemmMode::down, false, false, k_s8tc>(tile_m, grid, stream, g,
                                                                            factors);
@@ -579,56 +681,67 @@ void run_wgemm_q8(const void* codes, const float* factors, ExpertFormat fmt, Gat
 
     switch (fmt) {
         case ExpertFormat::mxfp4:
-            if constexpr (k_mode == WgemmMode::up) {
-                if (nongated) {
-                    launch_wgemm_q8_tile<ExpertFormat::mxfp4, WgemmMode::up, false, false, false,
-                                         true>(tile_m, grid, stream, g, factors);
+            if constexpr (k_mode == WgemmMode::down) {
+                if (exp_layout == ExpertLayout::mxfp4_col_g32) {
+                    launch_wgemm_q8_tile<ExpertFormat::mxfp4, WgemmMode::down, false, false, false,
+                                         false, true>(tile_m, grid, stream, g, factors);
                     break;
                 }
-            } else if (exp_layout == ExpertLayout::mxfp4_col_g32) {
-                launch_wgemm_q8_tile<ExpertFormat::mxfp4, WgemmMode::down, false, false, false,
-                                     false, true>(tile_m, grid, stream, g, factors);
-                break;
             }
-            launch_wgemm_q8_fmt<ExpertFormat::mxfp4, k_mode, false>(split, softcap, tile_m, grid,
-                                                                    stream, g, factors);
+            launch_wgemm_q8_fmt<ExpertFormat::mxfp4, k_mode, false>(
+                split, nongated, softcap, tile_m, grid, stream, g, factors);
             break;
         case ExpertFormat::iq4_xs:
             dispatch_bool(is_s8tc, [&](auto s8_c) {
                 launch_wgemm_q8_fmt<ExpertFormat::iq4_xs, k_mode,
-                                    std::decay_t<decltype(s8_c)>::value>(split, softcap, tile_m,
-                                                                         grid, stream, g, factors);
+                                    std::decay_t<decltype(s8_c)>::value>(
+                    split, nongated, softcap, tile_m, grid, stream, g, factors);
             });
             break;
         case ExpertFormat::q4_k:
             dispatch_bool(is_s8tc, [&](auto s8_c) {
                 launch_wgemm_q8_fmt<ExpertFormat::q4_k, k_mode,
-                                    std::decay_t<decltype(s8_c)>::value>(split, softcap, tile_m,
-                                                                         grid, stream, g, factors);
+                                    std::decay_t<decltype(s8_c)>::value>(
+                    split, nongated, softcap, tile_m, grid, stream, g, factors);
+            });
+            break;
+        case ExpertFormat::q2_k:
+            dispatch_bool(is_s8tc, [&](auto s8_c) {
+                launch_wgemm_q8_fmt<ExpertFormat::q2_k, k_mode,
+                                    std::decay_t<decltype(s8_c)>::value>(
+                    split, nongated, softcap, 32, grid, stream, g, factors);
             });
             break;
         case ExpertFormat::q3_k:
             dispatch_bool(is_s8tc, [&](auto s8_c) {
                 launch_wgemm_q8_fmt<ExpertFormat::q3_k, k_mode,
-                                    std::decay_t<decltype(s8_c)>::value>(split, softcap, tile_m,
-                                                                         grid, stream, g, factors);
+                                    std::decay_t<decltype(s8_c)>::value>(
+                    split, nongated, softcap, tile_m, grid, stream, g, factors);
             });
             break;
         case ExpertFormat::q5_k:
-            launch_wgemm_q8_fmt<ExpertFormat::q5_k, k_mode, false>(split, softcap, tile_m, grid,
-                                                                   stream, g, factors);
+            launch_wgemm_q8_fmt<ExpertFormat::q5_k, k_mode, false>(split, nongated, softcap, tile_m,
+                                                                   grid, stream, g, factors);
             break;
         case ExpertFormat::q6_k:
-            launch_wgemm_q8_fmt<ExpertFormat::q6_k, k_mode, false>(split, softcap, tile_m, grid,
-                                                                   stream, g, factors);
+            launch_wgemm_q8_fmt<ExpertFormat::q6_k, k_mode, false>(split, nongated, softcap, tile_m,
+                                                                   grid, stream, g, factors);
+            break;
+        case ExpertFormat::q4_0:
+            launch_wgemm_q8_fmt<ExpertFormat::q4_0, k_mode, false>(split, nongated, softcap, tile_m,
+                                                                   grid, stream, g, factors);
             break;
         case ExpertFormat::iq4_nl:
-            launch_wgemm_q8_fmt<ExpertFormat::iq4_nl, k_mode, false>(split, softcap, tile_m, grid,
-                                                                     stream, g, factors);
+            launch_wgemm_q8_fmt<ExpertFormat::iq4_nl, k_mode, false>(
+                split, nongated, softcap, tile_m, grid, stream, g, factors);
+            break;
+        case ExpertFormat::iq3_s:
+            launch_wgemm_q8_fmt<ExpertFormat::iq3_s, k_mode, false>(
+                split, nongated, softcap, tile_m, grid, stream, g, factors);
             break;
         case ExpertFormat::q8_0:
-            launch_wgemm_q8_fmt<ExpertFormat::q8_0, k_mode, false>(split, softcap, 32, grid, stream,
-                                                                   g, factors);
+            launch_wgemm_q8_fmt<ExpertFormat::q8_0, k_mode, false>(split, nongated, softcap, 32,
+                                                                   grid, stream, g, factors);
             break;
         default:
             SEPPIA_UNREACHABLE();
@@ -646,7 +759,7 @@ bool wgemm_q8_supported(ExpertFormat format, GateUpLayout layout, bool is_up,
     if (!wgemm_q8_supported_shape(format, layout, is_up, 1, n, k, shape.act == MoeAct::swiglu)) {
         return false;
     }
-    const int max_tile_m = (format == ExpertFormat::q8_0) ? 32 : 64;
+    const int max_tile_m = (format == ExpertFormat::q8_0 || format == ExpertFormat::q2_k) ? 32 : 64;
     return fast_smem_fits(policy, q8_smem_bytes(max_tile_m, format));
 }
 

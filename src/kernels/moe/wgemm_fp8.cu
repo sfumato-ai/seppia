@@ -49,18 +49,19 @@ static_assert(WgemmFp8BlockCfg<WgemmMode::up, 128>::k_smem_bytes == fp8_block_sm
 static_assert(WgemmFp8BlockCfg<WgemmMode::down, 32>::k_smem_bytes == fp8_block_smem_bytes(false, 32));
 static_assert(WgemmFp8BlockCfg<WgemmMode::down, 128>::k_smem_bytes == fp8_block_smem_bytes(false, 128));
 
-template <int kH, int kI, WgemmMode k_mode, int k_k, int k_tm, bool k_softcap>
+template <int kH, int kI, WgemmMode k_mode, int k_k, int k_tm, bool k_softcap, bool k_nongated = false>
 __global__ void __launch_bounds__(k_nt, WgemmFp8BlockCfg<k_mode, k_tm>::k_min_blocks)
 wgemm_fp8_block_kernel(const Wgemm8BitArgs<uint8_t> g) {
+    static_assert(!k_nongated || k_mode == WgemmMode::up);
     using C = WgemmFp8BlockCfg<k_mode, k_tm>;
-    constexpr bool k_split = (k_mode == WgemmMode::up);
+    constexpr bool k_split = (k_mode == WgemmMode::up && !k_nongated);
     constexpr int k_mt_max = k_tm / 16;
     const int hidden = kH > 0 ? kH : g.hidden;
     const int inter = kI > 0 ? kI : g.inter;
     const int k_cols = k_k > 0 ? k_k : g.k;
     const int n_ks = k_cols / C::k_bk;
     const int n_sblks = k_cols >> 7;
-    const int ne = k_split ? 2 * inter : hidden;
+    const int ne = k_mode == WgemmMode::up ? (k_nongated ? inter : 2 * inter) : hidden;
     const int ntiles_n = ne / k_tn;
 
     extern __shared__ __align__(128) unsigned char smem[];
@@ -132,8 +133,9 @@ wgemm_fp8_block_kernel(const Wgemm8BitArgs<uint8_t> g) {
         if (r < k_tm) {
             const int rr = r < n ? r : 0;
             const uint8_t* arow =
-                k_split ? (g.a + static_cast<std::size_t>(g.w.pair_token[pb + rr]) * k_cols)
-                        : (g.a + static_cast<std::size_t>(pb + rr) * k_cols);
+                (k_mode == WgemmMode::up)
+                    ? (g.a + static_cast<std::size_t>(g.w.pair_token[pb + rr]) * k_cols)
+                    : (g.a + static_cast<std::size_t>(pb + rr) * k_cols);
             asrc[i] = arow + ch_ld_g * 16;
             if (r < n) asz_mask |= (1u << i);
         } else {
@@ -272,7 +274,7 @@ wgemm_fp8_block_kernel(const Wgemm8BitArgs<uint8_t> g) {
     cp_async_wait<0>();
     __syncthreads();
 
-    store_wgemm_smem_epilogue<k_mode, k_split, k_tm, k_softcap, true, false, true>(
+    store_wgemm_smem_epilogue<k_mode, k_split, k_tm, k_softcap, true, k_nongated, true>(
         smem, acc, mact, n, pb, n0, tid, warp, lane, c, hidden, inter, g.a_scales, g.w, g.out,
         expert_factor(g.factors, e));
 }
@@ -299,15 +301,18 @@ struct WgemmFp8Cfg {
                   k_smem_bytes <= 101376);
 };
 
-template <int kH, int kI, int k_fmt, WgemmMode k_mode, int k_k, int k_tm, bool k_softcap>
+template <int kH, int kI, int k_fmt, WgemmMode k_mode, int k_k, int k_tm, bool k_softcap,
+          bool k_split = false, bool k_nongated = false>
 __global__ void __launch_bounds__(k_nt, WgemmFp8Cfg<k_fmt, k_k, k_tm>::k_min_blocks)
 wgemm_fp8_kernel(const Wgemm8BitArgs<uint8_t> g) {
+    static_assert(!(k_split && k_nongated));
+    static_assert(!k_nongated || k_mode == WgemmMode::up);
     using C = WgemmFp8Cfg<k_fmt, k_k, k_tm>;
     const int hidden = kH > 0 ? kH : g.hidden;
     const int inter = kI > 0 ? kI : g.inter;
     const int k_cols = k_k > 0 ? k_k : g.k;
     const int n_ks = k_cols / C::k_bk;
-    const int ne = k_mode == WgemmMode::up ? 2 * inter : hidden;
+    const int ne = k_mode == WgemmMode::up ? (k_nongated ? inter : 2 * inter) : hidden;
     const int ntiles_n = ne / k_tn;
     const int code_row_bytes =
         k_k > 0 ? C::k_code_row_bytes : (k_fmt == k_fmt_nvfp4 ? k_cols / 2 : k_cols);
@@ -333,27 +338,40 @@ wgemm_fp8_kernel(const Wgemm8BitArgs<uint8_t> g) {
     const int n = tile.pairs;
     const int n_tile = blk % ntiles_n;
     const int n0 = n_tile * k_tn;
-    const uint8_t* code_tile = g.codes + (static_cast<int64_t>(e) * ne + n0) * code_row_bytes;
-    const int64_t second_half_bytes = static_cast<int64_t>(64) * code_row_bytes;
-    const uint8_t* scale_tile = static_cast<const uint8_t*>(g.scales) +
-                                (static_cast<int64_t>(e) * ne + n0) * scale_row_bytes;
+    const int w_n0 = (k_mode == WgemmMode::up && k_split) ? (n_tile * 64) : n0;
+    const int64_t exp_row0 = static_cast<int64_t>(e) * ne;
+    const uint8_t* code_tile = g.codes + (exp_row0 + w_n0) * code_row_bytes;
+    const int64_t second_half_bytes = (k_mode == WgemmMode::up && k_split)
+                                          ? (static_cast<int64_t>(inter) * code_row_bytes)
+                                          : (static_cast<int64_t>(64) * code_row_bytes);
+    const uint8_t* scales_base = static_cast<const uint8_t*>(g.scales);
+    const int64_t second_half_scale_rows =
+        (k_mode == WgemmMode::up && k_split) ? static_cast<int64_t>(inter) : int64_t{64};
 
     const uint32_t a_smem_addr = smem_addr(a_smem);
     const uint32_t adst0 = static_cast<uint32_t>(2 * swizzle_chunk<C::k_kch>(tid >> 3, tid & 7));
     constexpr int k_cpr = C::k_wcode_bytes / 16;
     const uint8_t* wsrc0 =
         code_tile + static_cast<int64_t>(tid / k_cpr) * code_row_bytes + (tid % k_cpr) * 16;
-    const uint32_t wdst0 = static_cast<uint32_t>((tid / k_cpr) * C::k_wstride_bytes + (tid % k_cpr) * 16);
+    const uint32_t wdst0 =
+        static_cast<uint32_t>((tid / k_cpr) * C::k_wstride_bytes + (tid % k_cpr) * 16);
+    const int64_t s_row =
+        exp_row0 + w_n0 + ((tid < 64) ? static_cast<int64_t>(tid)
+                                      : (static_cast<int64_t>(tid - 64) + second_half_scale_rows));
     const uint8_t* ssrc =
-        (k_fmt == k_fmt_nvfp4) ? (scale_tile + static_cast<int64_t>(tid) * scale_row_bytes)
-                               : nullptr;
+        (k_fmt == k_fmt_nvfp4) ? (scales_base + s_row * scale_row_bytes) : nullptr;
 
     if constexpr (k_fmt == k_fmt_mxfp8) {
+        const int sc_shift = g.sc_row_shift;
         for (int id = tid; id < sc_bytes / 4; id += k_nt) {
             const int row = (id * 4) / scale_row_bytes;
             const int col = (id * 4) % scale_row_bytes;
+            const int64_t g_row =
+                exp_row0 + w_n0 +
+                ((row < 64) ? static_cast<int64_t>(row)
+                            : (static_cast<int64_t>(row - 64) + second_half_scale_rows));
             cp_async4(sc_smem + id * 4,
-                      scale_tile + static_cast<int64_t>(row) * scale_row_bytes + col);
+                      scales_base + (g_row >> sc_shift) * scale_row_bytes + col);
         }
     }
 
@@ -425,7 +443,9 @@ wgemm_fp8_kernel(const Wgemm8BitArgs<uint8_t> g) {
                     auto decode_nv = [&](int kk, uint32_t (&b0)[2], uint32_t (&b1)[2],
                                          float2 (&sm)[2]) SEPPIA_INLINE_LAMBDA {
                         const int my_nt = c >> 1;
-                        const int my_row = warp * 16 + my_nt * 8 + (lane >> 2);
+                        const int my_row = (k_mode == WgemmMode::up && k_split)
+                                               ? (my_nt * 64 + warp * 8 + (lane >> 2))
+                                               : (warp * 16 + my_nt * 8 + (lane >> 2));
                         const uint16_t sb = *reinterpret_cast<const uint16_t*>(
                             ws + my_row * C::k_wstride_bytes + C::k_wcode_bytes + kk * 2);
                         const uint32_t s0_b = sb & 0xFFu;
@@ -458,7 +478,9 @@ wgemm_fp8_kernel(const Wgemm8BitArgs<uint8_t> g) {
                             __shfl_sync(0xFFFFFFFFu, smax_f, (2 * c + 1) * 4 + 2));
 #pragma unroll
                         for (int nt = 0; nt < 2; ++nt) {
-                            const int row = warp * 16 + nt * 8 + (lane >> 2);
+                            const int row = (k_mode == WgemmMode::up && k_split)
+                                                ? (nt * 64 + warp * 8 + (lane >> 2))
+                                                : (warp * 16 + nt * 8 + (lane >> 2));
                             const uint32_t l0_lo = b0_dom[nt] ? k_nvfp4_fp8_lut_lo : dyn_lo[nt];
                             const uint32_t l0_hi = b0_dom[nt] ? k_nvfp4_fp8_lut_hi : dyn_hi[nt];
                             const uint32_t l1_lo = b0_dom[nt] ? dyn_lo[nt] : k_nvfp4_fp8_lut_lo;
@@ -515,7 +537,9 @@ wgemm_fp8_kernel(const Wgemm8BitArgs<uint8_t> g) {
                             uint32_t b0[2], b1[2];
 #pragma unroll
                             for (int nt = 0; nt < 2; ++nt) {
-                                const int row = warp * 16 + nt * 8 + (lane >> 2);
+                                const int row = (k_mode == WgemmMode::up && k_split)
+                                                    ? (nt * 64 + warp * 8 + (lane >> 2))
+                                                    : (warp * 16 + nt * 8 + (lane >> 2));
                                 b0[nt] = *reinterpret_cast<const uint32_t*>(
                                     ws + row * C::k_wstride_bytes + lkk * 32 + c * 4);
                                 b1[nt] = *reinterpret_cast<const uint32_t*>(
@@ -524,7 +548,9 @@ wgemm_fp8_kernel(const Wgemm8BitArgs<uint8_t> g) {
                             float s0[2], s1[2];
 #pragma unroll
                             for (int nt = 0; nt < 2; ++nt) {
-                                const int col0 = warp * 16 + nt * 8 + c * 2;
+                                const int col0 = (k_mode == WgemmMode::up && k_split)
+                                                     ? (nt * 64 + warp * 8 + c * 2)
+                                                     : (warp * 16 + nt * 8 + c * 2);
                                 s0[nt] = e8m0_to_f32(sc_smem[col0 * scale_row_bytes + ks * 4 + kk]);
                                 s1[nt] = e8m0_to_f32(sc_smem[(col0 + 1) * scale_row_bytes + ks * 4 + kk]);
                             }
@@ -573,11 +599,12 @@ wgemm_fp8_kernel(const Wgemm8BitArgs<uint8_t> g) {
         };
 
     dispatch_mact<k_tm>(mact, kloop);
-    store_wgemm_8bit_epilogue<kH, kI, k_mode, k_tm, k_softcap>(
+    store_wgemm_8bit_epilogue<kH, kI, k_mode, k_tm, k_softcap, k_split, k_nongated>(
         acc, mact, n, pb, n0, warp, lane, c, factor, g.a_scales, g.w, g.out, hidden, inter);
 }
 
-template <int kH, int kI, WgemmMode k_mode, bool k_softcap>
+template <int kH, int kI, WgemmMode k_mode, bool k_softcap, bool k_split = false,
+          bool k_nongated = false>
 void run_wgemm_fp8(const void* codes, const void* scales, const float* factors,
                    ExpertFormat fmt, GateUpLayout layout, const uint8_t* a_fp8,
                    const float* a_scales, int tokens, const RouteWork& work, uint16_t* out_bf16,
@@ -589,8 +616,8 @@ void run_wgemm_fp8(const void* codes, const void* scales, const float* factors,
     SEPPIA_CHECK(wgemm_fp8_supported(fmt, layout, k_mode == WgemmMode::up, policy, work.shape), tag);
     if (fmt == ExpertFormat::nvfp4) SEPPIA_CHECK(factors != nullptr, tag);
     int tr = 0;
-    const int grid = validate_wgemm_8bit_grid<k_mode>(codes, scales, a_fp8, a_scales, out_bf16,
-                                                      tokens, work, tr, tag);
+    const int grid = validate_wgemm_8bit_grid<k_mode, k_nongated>(
+        codes, scales, a_fp8, a_scales, out_bf16, tokens, work, tr, tag);
     const Wgemm8BitArgs<uint8_t> g{static_cast<const uint8_t*>(codes),
                                    scales,
                                    factors,
@@ -600,13 +627,19 @@ void run_wgemm_fp8(const void* codes, const void* scales, const float* factors,
                                    out_bf16,
                                    work.shape.hidden,
                                    work.shape.inter,
-                                   k_val};
+                                   k_val,
+                                   fmt == ExpertFormat::mxfp8_block32 ? 5 : 0};
     if (fmt == ExpertFormat::fp8_block) {
-        dispatch_bool(tr == 32, [&](auto tr32_c) {
-            constexpr int k_tm = std::decay_t<decltype(tr32_c)>::value ? 32 : 128;
-            launch_dyn_smem(wgemm_fp8_block_kernel<kH, kI, k_mode, k_k, k_tm, k_softcap>,
-                            grid, WgemmFp8BlockCfg<k_mode, k_tm>::k_smem_bytes, stream, g);
-        });
+        if constexpr (k_mode == WgemmMode::up && !k_split && !k_nongated) {
+            SEPPIA_UNREACHABLE();
+        } else {
+            dispatch_bool(tr == 32, [&](auto tr32_c) {
+                constexpr int k_tm = std::decay_t<decltype(tr32_c)>::value ? 32 : 128;
+                launch_dyn_smem(
+                    wgemm_fp8_block_kernel<kH, kI, k_mode, k_k, k_tm, k_softcap, k_nongated>,
+                    grid, WgemmFp8BlockCfg<k_mode, k_tm>::k_smem_bytes, stream, g);
+            });
+        }
         return;
     }
     dispatch_bool(fmt == ExpertFormat::nvfp4, [&](auto nvfp4_c) {
@@ -615,8 +648,9 @@ void run_wgemm_fp8(const void* codes, const void* scales, const float* factors,
             constexpr int k_tm = std::decay_t<decltype(tr32_c)>::value ? 32 : 128;
             const int smem =
                 k_k > 0 ? WgemmFp8Cfg<k_f, k_k, k_tm>::k_smem_bytes : fp8_smem_bytes(k_f, k_val, k_tm);
-            launch_dyn_smem(wgemm_fp8_kernel<kH, kI, k_f, k_mode, k_k, k_tm, k_softcap>,
-                            grid, smem, stream, g);
+            launch_dyn_smem(
+                wgemm_fp8_kernel<kH, kI, k_f, k_mode, k_k, k_tm, k_softcap, k_split, k_nongated>,
+                grid, smem, stream, g);
         });
     });
 }
@@ -626,9 +660,9 @@ void run_wgemm_fp8(const void* codes, const void* scales, const float* factors,
 bool wgemm_fp8_supported(ExpertFormat format, GateUpLayout layout, bool is_up,
                          const LaunchPolicy& policy, const Shape& shape) noexcept {
     if (!policy.has_fp8) return false;
-    if (is_up && shape.act != MoeAct::swiglu) return false;
+    if (is_up && !is_supported_moe_act_layout(layout, shape.act)) return false;
     if (format == ExpertFormat::fp8_block) {
-        if (is_up && layout != GateUpLayout::split) return false;
+        if (is_up && layout == GateUpLayout::interleaved) return false;
         if (shape.hidden <= 0 || shape.inter <= 0 || (shape.hidden % 128) != 0 ||
             (shape.inter % 128) != 0) {
             return false;
@@ -636,11 +670,16 @@ bool wgemm_fp8_supported(ExpertFormat format, GateUpLayout layout, bool is_up,
         const int k = is_up ? shape.hidden : shape.inter;
         return fast_smem_fits(policy, fp8_smem_bytes(k_fmt_fp8_block, k, 128, is_up));
     }
-    if (is_up && layout != GateUpLayout::interleaved) return false;
-    if (format != ExpertFormat::nvfp4 && format != ExpertFormat::mxfp8) return false;
+    if (format != ExpertFormat::nvfp4 && format != ExpertFormat::mxfp8 &&
+        format != ExpertFormat::mxfp8_block32) {
+        return false;
+    }
     const int k = is_up ? shape.hidden : shape.inter;
-    const int n = is_up ? (2 * shape.inter) : shape.hidden;
+    const int n = is_up ? w13_rows(layout, shape.inter) : shape.hidden;
     if (k <= 0 || n <= 0 || (k % 128) != 0 || (n % k_tn) != 0) return false;
+    if (format == ExpertFormat::mxfp8_block32 && is_up && layout == GateUpLayout::interleaved) {
+        return false;
+    }
     const int fmt = format == ExpertFormat::nvfp4 ? k_fmt_nvfp4 : k_fmt_mxfp8;
     return fast_smem_fits(policy, fp8_smem_bytes(fmt, k, 128));
 }
@@ -658,6 +697,22 @@ void wgemm_gate_up_fp8(const Expert& expert, const uint8_t* x_fp8, const float* 
                        const LaunchPolicy& policy, cudaStream_t stream) {
     SEPPIA_CHECK(expert.w13_layout == ExpertLayout::row_major,
                  "moe::wgemm_gate_up_fp8: unsupported expert layout");
+    if (expert.gate_up == GateUpLayout::nongated) {
+        run_wgemm_fp8<0, 0, WgemmMode::up, false, false, true>(
+            expert.w13, expert.w13_scale, expert.w13_factor, expert.w13_format, expert.gate_up,
+            x_fp8, x_scales, tokens, work, act_bf16, policy, stream,
+            "moe::wgemm_gate_up_fp8: invalid arguments");
+        return;
+    }
+    if (expert.gate_up == GateUpLayout::split) {
+        dispatch_bool(work.shape.softcap_act, [&](auto soft_c) {
+            run_wgemm_fp8<0, 0, WgemmMode::up, std::decay_t<decltype(soft_c)>::value, true, false>(
+                expert.w13, expert.w13_scale, expert.w13_factor, expert.w13_format, expert.gate_up,
+                x_fp8, x_scales, tokens, work, act_bf16, policy, stream,
+                "moe::wgemm_gate_up_fp8: invalid arguments");
+        });
+        return;
+    }
     dispatch_wgemm_shape<WgemmMode::up>(work.shape, [&](auto h_c, auto i_c, auto soft_c) {
         run_wgemm_fp8<std::decay_t<decltype(h_c)>::value, std::decay_t<decltype(i_c)>::value,
                       WgemmMode::up, std::decay_t<decltype(soft_c)>::value>(
