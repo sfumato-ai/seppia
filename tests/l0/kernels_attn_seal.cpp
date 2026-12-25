@@ -1835,18 +1835,14 @@ bool test_seal_long_context_prefill_perf_and_parity(GpuContext& ctx, Rng& rng, b
             }
             fn();
             ctx.sync();
-            cudaEvent_t ev0 = nullptr;
-            cudaEvent_t ev1 = nullptr;
-            CUDA_CHECK(cudaEventCreate(&ev0));
-            CUDA_CHECK(cudaEventCreate(&ev1));
-            CUDA_CHECK(cudaEventRecord(ev0, ctx.stream.get()));
+            cuda::Event ev0 = cuda::Event::create(0);
+            cuda::Event ev1 = cuda::Event::create(0);
+            ev0.record(ctx.stream.get());
             for (int i = 0; i < iters; ++i) fn();
-            CUDA_CHECK(cudaEventRecord(ev1, ctx.stream.get()));
-            CUDA_CHECK(cudaEventSynchronize(ev1));
+            ev1.record(ctx.stream.get());
+            cuda::sync_diagnostic(ev1);
             float ms = 0.0f;
-            CUDA_CHECK(cudaEventElapsedTime(&ms, ev0, ev1));
-            CUDA_CHECK(cudaEventDestroy(ev0));
-            CUDA_CHECK(cudaEventDestroy(ev1));
+            CUDA_CHECK(cudaEventElapsedTime(&ms, ev0.get(), ev1.get()));
             return ms / static_cast<float>(iters);
         };
 
@@ -1902,8 +1898,72 @@ bool test_seal_long_context_prefill_perf_and_parity(GpuContext& ctx, Rng& rng, b
                 const std::size_t ws_bytes = attn::gqa_prefill_scratch_bytes(fmt, kv_len, k_shape);
                 DeviceArray<uint8_t> d_ws(ws_bytes);
 
-                // 1) Sparse QSA: test both realistic correlated selection (high block reuse) and
-                //    wide-spread selection (many unique blocks exceeding 32 MiB slot budget).
+                auto run_and_verify = [&](const char* label, const int32_t* sel, int iters) {
+                    attn::GqaPrefill pf{};
+                    pf.q = d_q.get();
+                    pf.format = fmt;
+                    pf.k_cache = dk.get();
+                    pf.v_cache = dv.get();
+                    pf.aux_cache = da.get();
+                    pf.k_sink = dks.get();
+                    pf.v_sink = dvs.get();
+                    pf.k_win = dkw.get();
+                    pf.v_win = dvw.get();
+                    pf.tokens = q_tokens;
+                    pf.pos0 = pos0;
+                    pf.kv_len = kv_len;
+                    pf.shape = k_shape;
+                    pf.block_table = d_bt.get();
+                    pf.max_pages = max_pages;
+                    if (sel != nullptr) {
+                        pf.selected_blocks = sel;
+                        pf.top_blocks = k_top_blocks;
+                        pf.compress_ratio = k_cr;
+                        pf.budget_tokens = k_budget;
+                    }
+
+                    int fallback_hits = 0;
+                    const float planned_ms = time_ms(
+                        [&] {
+                            perf::RequestScope req_scope;
+                            pf.scratch = d_ws.get();
+                            pf.scratch_bytes = ws_bytes;
+                            pf.out = d_out_plan.get();
+                            attn::gqa_prefill(pf, ctx.stream.get());
+                            for (int i = 0; i < req_scope.note_count; ++i) {
+                                if (req_scope.notes[static_cast<std::size_t>(i)].tag ==
+                                    "seal_unpack_fallback") {
+                                    ++fallback_hits;
+                                }
+                            }
+                        },
+                        iters);
+
+                    const float inline_ms = time_ms(
+                        [&] {
+                            perf::RequestScope inline_scope;
+                            pf.scratch = nullptr;
+                            pf.scratch_bytes = 0;
+                            pf.out = d_out_ref.get();
+                            attn::gqa_prefill(pf, ctx.stream.get());
+                        },
+                        iters);
+
+                    const auto got = bf16_download(d_out_plan);
+                    const auto ref = to_f64(bf16_download(d_out_ref));
+                    const double rl2 = rel_l2(got, ref);
+                    const double mabs = max_abs(got, ref);
+                    const bool pass =
+                        (fallback_hits == 0) && std::isfinite(rl2) && rl2 < 1e-2 && mabs < 2e-2;
+                    ok &= pass;
+                    std::printf(
+                        "%s %s %s kv=%d ws=%.1fMiB planned=%.2fms "
+                        "inline=%.2fms fallback=%d rel_l2=%.5f max_abs=%.5f\n",
+                        pass ? "PASS" : "FAIL", label, kv::name_of(fmt).data(), kv_len,
+                        static_cast<double>(ws_bytes) / (1024.0 * 1024.0), planned_ms, inline_ms,
+                        fallback_hits, rl2, mabs);
+                };
+
                 const int n_blks = pos0 / k_cr;
                 for (const int mode : {0, 1}) {
                     std::vector<int32_t> h_sel(
@@ -1913,7 +1973,6 @@ bool test_seal_long_context_prefill_perf_and_parity(GpuContext& ctx, Rng& rng, b
                         for (int b = 0; b < k_top_blocks; ++b) {
                             int blk = 0;
                             if (mode == 0) {
-                                // Correlated: 64 shared anchor/recent blocks + 64 sliding-window.
                                 if (b < 32) {
                                     blk = b;
                                 } else if (b < 64) {
@@ -1922,7 +1981,6 @@ bool test_seal_long_context_prefill_perf_and_parity(GpuContext& ctx, Rng& rng, b
                                     blk = ((qi / 32) * 17 + (b - 64) * 31) % std::max(1, max_b);
                                 }
                             } else {
-                                // High-spread: selects across nearly all blocks in [0, n_blks).
                                 blk = static_cast<int>(
                                     (static_cast<uint64_t>(qi) * 131u +
                                      static_cast<uint64_t>(b) * 977u) %
@@ -1932,131 +1990,12 @@ bool test_seal_long_context_prefill_perf_and_parity(GpuContext& ctx, Rng& rng, b
                         }
                     }
                     DeviceArray<int32_t> d_sel(h_sel);
-
-                    attn::GqaPrefill pf{};
-                    pf.q = d_q.get();
-                    pf.format = fmt;
-                    pf.k_cache = dk.get();
-                    pf.v_cache = dv.get();
-                    pf.aux_cache = da.get();
-                    pf.k_sink = dks.get();
-                    pf.v_sink = dvs.get();
-                    pf.k_win = dkw.get();
-                    pf.v_win = dvw.get();
-                    pf.tokens = q_tokens;
-                    pf.pos0 = pos0;
-                    pf.kv_len = kv_len;
-                    pf.selected_blocks = d_sel.get();
-                    pf.top_blocks = k_top_blocks;
-                    pf.compress_ratio = k_cr;
-                    pf.budget_tokens = k_budget;
-                    pf.shape = k_shape;
-                    pf.block_table = d_bt.get();
-                    pf.max_pages = max_pages;
-
-                    int fallback_hits = 0;
-                    const float planned_ms = time_ms(
-                        [&] {
-                            perf::RequestScope req_scope;
-                            pf.scratch = d_ws.get();
-                            pf.scratch_bytes = ws_bytes;
-                            pf.out = d_out_plan.get();
-                            attn::gqa_prefill(pf, ctx.stream.get());
-                            for (int i = 0; i < req_scope.note_count; ++i) {
-                                if (req_scope.notes[static_cast<std::size_t>(i)].tag ==
-                                    "seal_unpack_fallback") {
-                                    ++fallback_hits;
-                                }
-                            }
-                        },
-                        3);
-
-                    const float inline_ms = time_ms(
-                        [&] {
-                            perf::RequestScope inline_scope;
-                            pf.scratch = nullptr;
-                            pf.scratch_bytes = 0;
-                            pf.out = d_out_ref.get();
-                            attn::gqa_prefill(pf, ctx.stream.get());
-                        },
-                        3);
-
-                    const auto got = bf16_download(d_out_plan);
-                    const auto ref = to_f64(bf16_download(d_out_ref));
-                    const double rl2 = rel_l2(got, ref);
-                    const double mabs = max_abs(got, ref);
-                    const bool pass =
-                        (fallback_hits == 0) && std::isfinite(rl2) && rl2 < 1e-2 && mabs < 2e-2;
-                    ok &= pass;
-                    std::printf(
-                        "%s seal_sparse_longctx %s kv=%d mode=%s ws=%.1fMiB planned=%.2fms "
-                        "inline=%.2fms fallback=%d rel_l2=%.5f max_abs=%.5f\n",
-                        pass ? "PASS" : "FAIL", kv::name_of(fmt).data(), kv_len,
-                        mode == 0 ? "corr" : "spread",
-                        static_cast<double>(ws_bytes) / (1024.0 * 1024.0), planned_ms, inline_ms,
-                        fallback_hits, rl2, mabs);
+                    run_and_verify(
+                        mode == 0 ? "seal_sparse_longctx(corr)" : "seal_sparse_longctx(spread)",
+                        d_sel.get(), 3);
                 }
 
-                // 2) Dense SealKV long-context strip prefill at q_tokens=2048.
-                if (!fast) {
-                    attn::GqaPrefill pf{};
-                    pf.q = d_q.get();
-                    pf.format = fmt;
-                    pf.k_cache = dk.get();
-                    pf.v_cache = dv.get();
-                    pf.aux_cache = da.get();
-                    pf.k_sink = dks.get();
-                    pf.v_sink = dvs.get();
-                    pf.k_win = dkw.get();
-                    pf.v_win = dvw.get();
-                    pf.tokens = q_tokens;
-                    pf.pos0 = pos0;
-                    pf.kv_len = kv_len;
-                    pf.shape = k_shape;
-                    pf.block_table = d_bt.get();
-                    pf.max_pages = max_pages;
-
-                    int fallback_hits = 0;
-                    const float planned_ms = time_ms(
-                        [&] {
-                            perf::RequestScope req_scope;
-                            pf.scratch = d_ws.get();
-                            pf.scratch_bytes = ws_bytes;
-                            pf.out = d_out_plan.get();
-                            attn::gqa_prefill(pf, ctx.stream.get());
-                            for (int i = 0; i < req_scope.note_count; ++i) {
-                                if (req_scope.notes[static_cast<std::size_t>(i)].tag ==
-                                    "seal_unpack_fallback") {
-                                    ++fallback_hits;
-                                }
-                            }
-                        },
-                        2);
-
-                    const float inline_ms = time_ms(
-                        [&] {
-                            perf::RequestScope inline_scope;
-                            pf.scratch = nullptr;
-                            pf.scratch_bytes = 0;
-                            pf.out = d_out_ref.get();
-                            attn::gqa_prefill(pf, ctx.stream.get());
-                        },
-                        2);
-
-                    const auto got = bf16_download(d_out_plan);
-                    const auto ref = to_f64(bf16_download(d_out_ref));
-                    const double rl2 = rel_l2(got, ref);
-                    const double mabs = max_abs(got, ref);
-                    const bool pass =
-                        (fallback_hits == 0) && std::isfinite(rl2) && rl2 < 1e-2 && mabs < 2e-2;
-                    ok &= pass;
-                    std::printf(
-                        "%s seal_dense_longctx  %s kv=%d ws=%.1fMiB planned=%.2fms "
-                        "inline=%.2fms fallback=%d rel_l2=%.5f max_abs=%.5f\n",
-                        pass ? "PASS" : "FAIL", kv::name_of(fmt).data(), kv_len,
-                        static_cast<double>(ws_bytes) / (1024.0 * 1024.0), planned_ms, inline_ms,
-                        fallback_hits, rl2, mabs);
-                }
+                if (!fast) run_and_verify("seal_dense_longctx", nullptr, 2);
             }
         }
     }

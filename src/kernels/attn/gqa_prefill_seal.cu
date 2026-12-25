@@ -161,27 +161,13 @@ bool run_seal_dense_strip_prefill(const GqaPrefill& args, int kv_len, int gate_h
         align256(static_cast<std::size_t>(args.tokens) * po_bytes_per_q) +
         align256(static_cast<std::size_t>(args.tokens) * pml_bytes_per_q);
 
-    int q_chunk = 0;
-    int strip_tokens = 0;
-    if (scratch_bytes >= full_q_partial + static_cast<std::size_t>(4096) * kv_bytes_per_tok + 256u) {
-        q_chunk = args.tokens;
-        const std::size_t kv_avail = scratch_bytes - full_q_partial - 256u;
-        strip_tokens = std::min(k_gqa_prefill_unpack_max_kv,
-                                static_cast<int>(kv_avail / kv_bytes_per_tok) & ~31);
-    } else if (scratch_bytes >=
-               full_q_partial + static_cast<std::size_t>(2048) * kv_bytes_per_tok + 256u) {
-        q_chunk = args.tokens;
-        const std::size_t kv_avail = scratch_bytes - full_q_partial - 256u;
-        strip_tokens = std::min(k_gqa_prefill_unpack_max_kv,
-                                static_cast<int>(kv_avail / kv_bytes_per_tok) & ~31);
-    } else {
+    int q_chunk = args.tokens;
+    if (scratch_bytes <
+        full_q_partial + static_cast<std::size_t>(2048) * kv_bytes_per_tok + 256u) {
         const std::size_t min_kv_bytes = align256(
             static_cast<std::size_t>(std::min(k_gqa_prefill_unpack_max_kv, 4096)) *
             kv_bytes_per_tok);
-        const std::size_t target_kv =
-            scratch_bytes > min_kv_bytes + 512u
-                ? std::min(min_kv_bytes, scratch_bytes / 2u)
-                : (scratch_bytes / 2u);
+        const std::size_t target_kv = std::min(min_kv_bytes, scratch_bytes / 2u);
         const int base_strip = static_cast<int>(target_kv / kv_bytes_per_tok) & ~31;
         if (base_strip < k_min_strip_tokens) return false;
         const std::size_t base_kv_bytes =
@@ -192,14 +178,14 @@ bool run_seal_dense_strip_prefill(const GqaPrefill& args, int kv_len, int gate_h
         if (max_q <= 0) return false;
         const int passes = (args.tokens + max_q - 1) / max_q;
         q_chunk = (args.tokens + passes - 1) / passes;
-        const std::size_t q_partial =
-            align256(static_cast<std::size_t>(q_chunk) * po_bytes_per_q) +
-            align256(static_cast<std::size_t>(q_chunk) * pml_bytes_per_q);
-        if (scratch_bytes <= q_partial + 256u) return false;
-        const std::size_t kv_avail = scratch_bytes - q_partial - 256u;
-        strip_tokens = std::min(k_gqa_prefill_unpack_max_kv,
-                                static_cast<int>(kv_avail / kv_bytes_per_tok) & ~31);
     }
+    const std::size_t q_partial =
+        align256(static_cast<std::size_t>(q_chunk) * po_bytes_per_q) +
+        align256(static_cast<std::size_t>(q_chunk) * pml_bytes_per_q);
+    if (scratch_bytes <= q_partial + 256u) return false;
+    const std::size_t kv_avail = scratch_bytes - q_partial - 256u;
+    const int strip_tokens = std::min(k_gqa_prefill_unpack_max_kv,
+                                      static_cast<int>(kv_avail / kv_bytes_per_tok) & ~31);
     if (strip_tokens < k_min_strip_tokens) return false;
 
     const std::size_t kv_half_elems =

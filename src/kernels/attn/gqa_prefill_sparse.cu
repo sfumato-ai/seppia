@@ -40,7 +40,7 @@ gqa_prefill_sparse_grouped_tc_kernel(
     const int32_t* __restrict__ selected_blocks, int top_blocks, int compress_ratio,
     float scale_log2e, uint16_t* __restrict__ out, int kv_head_offset,
     const int32_t* __restrict__ block_table, int max_pages,
-    const int32_t* __restrict__ res_table, int res_table_pages, int tail_tok_bias = 0) {
+    const int32_t* __restrict__ res_table, int res_table_pages) {
     using S = GqaSparseGroupedSmem<Tag::k_is_seal>;
     extern __shared__ __align__(128) char smc[];
 
@@ -229,8 +229,7 @@ gqa_prefill_sparse_grouped_tc_kernel(
             const int tok = resolve_grouped_tok(
                 tile, row, n_u_tiles, n_unique, blocks_per_tile, cr_shift, cr_mask,
                 static_cast<int>(s_bkt[13]), static_cast<int>(s_bkt[14]),
-                static_cast<int>(s_bkt[11]), qi_base, n_q, static_cast<int>(s_bkt[12]), u_list, qm,
-                tail_tok_bias);
+                static_cast<int>(s_bkt[11]), qi_base, n_q, static_cast<int>(s_bkt[12]), u_list, qm);
             if constexpr (HasResTable) {
                 if (tok < 0) return -1;
                 const int ptok = gqa_map_tok_res<true>(block_table, max_pages, res_table,
@@ -888,7 +887,7 @@ gqa_prefill_sparse_grouped_u8_tc_kernel(
     int pos0, int total_tokens, int kv_len, const int32_t* __restrict__ selected_blocks,
     int top_blocks, int compress_ratio, float scale_log2e, uint16_t* __restrict__ out,
     int kv_head_offset, const int32_t* __restrict__ block_table, int max_pages,
-    const int32_t* __restrict__ res_table, int res_table_pages, int tail_tok_bias = 0,
+    const int32_t* __restrict__ res_table, int res_table_pages,
     const uint16_t* __restrict__ k_unpacked = nullptr,
     const uint16_t* __restrict__ v_unpacked = nullptr,
     const int32_t* __restrict__ blk_to_slot = nullptr) {
@@ -989,7 +988,7 @@ gqa_prefill_sparse_grouped_u8_tc_kernel(
         auto resolve_row = [&](int tile, int row, uint32_t& qm) -> int {
             const int tok = resolve_grouped_tok_u8(tile, row, n_u_tiles, n_unique, blocks_per_tile,
                                                    cr_shift, cr_mask, min_tail, max_kv_end, pos0,
-                                                   qi_base, n_q, kv_len, u_list, qm, tail_tok_bias);
+                                                   qi_base, n_q, kv_len, u_list, qm);
             if constexpr (HasResTable) {
                 if (tok < 0) return -1;
                 const int ptok = gqa_map_tok_res<true>(block_table, max_pages, res_table,
@@ -1642,7 +1641,7 @@ void launch_gqa_prefill_sparse_grouped_bf16_rot(const GqaPrefill& args, const ui
                                                 const uint16_t* v_bf16, int out_kv_heads,
                                                 int kv_len, int gate_hs, int gate_rs,
                                                 float scale_log2e, int g_offset,
-                                                cudaStream_t stream, int tail_tok_bias) {
+                                                cudaStream_t stream) {
     const int q_groups = (args.shape.gqa() + 7) / 8;
     const bool use_u8 = can_group_sparse_u8(args, kv_len) && args.tokens >= k_pf_u8_nw;
     if (use_u8) {
@@ -1659,8 +1658,7 @@ void launch_gqa_prefill_sparse_grouped_bf16_rot(const GqaPrefill& args, const ui
                 gate_hs, gate_rs, k_bf16, v_bf16, nullptr, nullptr, nullptr, nullptr, nullptr,
                 args.shape.q_heads, args.shape.kv_heads, out_kv_heads, 0, args.pos0, args.tokens,
                 kv_len, args.selected_blocks, args.top_blocks, args.compress_ratio, scale_log2e,
-                static_cast<uint16_t*>(args.out), g_offset, nullptr, 0, nullptr, 0,
-                tail_tok_bias);
+                static_cast<uint16_t*>(args.out), g_offset, nullptr, 0, nullptr, 0);
         CUDA_CHECK(cudaGetLastError());
         return;
     }
@@ -1676,8 +1674,7 @@ void launch_gqa_prefill_sparse_grouped_bf16_rot(const GqaPrefill& args, const ui
             gate_rs, k_bf16, v_bf16, nullptr, nullptr, nullptr, nullptr, nullptr,
             args.shape.q_heads, args.shape.kv_heads, out_kv_heads, 0, args.pos0, nullptr,
             args.tokens, kv_len, args.selected_blocks, args.top_blocks, args.compress_ratio,
-            scale_log2e, static_cast<uint16_t*>(args.out), g_offset, nullptr, 0, nullptr, 0,
-            tail_tok_bias);
+            scale_log2e, static_cast<uint16_t*>(args.out), g_offset, nullptr, 0, nullptr, 0);
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -1704,7 +1701,7 @@ void launch_gqa_prefill_sparse_grouped_u8_seal_cached(const GqaPrefill& args, in
                     args.v_sink, args.k_win, args.v_win, args.shape.q_heads, args.shape.kv_heads, 1,
                     0, args.pos0, args.tokens, kv_len, args.selected_blocks, args.top_blocks,
                     args.compress_ratio, scale_log2e, static_cast<uint16_t*>(args.out), g_offset,
-                    args.block_table, args.max_pages, nullptr, 0, 0, d_k_bf16, d_v_bf16,
+                    args.block_table, args.max_pages, nullptr, 0, d_k_bf16, d_v_bf16,
                     d_blk_to_slot);
             CUDA_CHECK(cudaGetLastError());
         }
