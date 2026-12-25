@@ -27,7 +27,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - runner: ubuntu-22.04
+          - runner: ubuntu-24.04
             os_label: linux-x86_64
           - runner: windows-2022
             os_label: windows-x86_64
@@ -65,17 +65,15 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          sudo apt-get -o Acquire::Retries=10 update
-          sudo apt-get -o Acquire::Retries=10 install -y software-properties-common ninja-build ccache libsqlite3-0
-          sudo add-apt-repository -y -n ppa:ubuntu-toolchain-r/test
           for attempt in 1 2 3 4 5; do
             sudo apt-get -o Acquire::Retries=10 update && \
-              sudo apt-get -o Acquire::Retries=10 install -y --fix-missing g++-13 gcc-13 && break
+              sudo apt-get -o Acquire::Retries=10 install -y --fix-missing \
+                g++-13 gcc-13 ninja-build ccache libsqlite3-0 && break
             if [[ "${attempt}" -eq 5 ]]; then
               echo "apt failed after 5 attempts" >&2
               exit 1
             fi
-            echo "apt attempt ${attempt} failed (Launchpad 503?), retrying in 15s..." >&2
+            echo "apt attempt ${attempt} failed, retrying in 15s..." >&2
             sleep 15
           done
           command -v g++-13 >/dev/null
@@ -96,9 +94,9 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: ${{ runner.temp }}/ccache
-          key: ccache-v2-cpu-linux-ubuntu22-gcc13-${{ github.sha }}
+          key: ccache-v2-cpu-linux-ubuntu24-gcc13-${{ github.sha }}
           restore-keys: |
-            ccache-v2-cpu-linux-ubuntu22-gcc13-
+            ccache-v2-cpu-linux-ubuntu24-gcc13-
 
       - name: Setup Windows sccache
         if: runner.os == 'Windows'
@@ -158,18 +156,19 @@ jobs:
             sccache --zero-stats || true
             cmake --preset cpu-tests \
               -DSEPPIA_WARNINGS_AS_ERRORS=ON \
+              -DCMAKE_MSVC_DEBUG_INFORMATION_FORMAT=Embedded \
               -DCMAKE_C_COMPILER_LAUNCHER=sccache \
               -DCMAKE_CXX_COMPILER_LAUNCHER=sccache
             cmake --build --preset cpu-tests --parallel
           fi
 
       - name: Save Linux CPU ccache
-        if: ${{ runner.os == 'Linux' && !cancelled() && steps.ccache-restore.outputs.cache-hit != 'true' }}
+        if: ${{ runner.os == 'Linux' && !cancelled() && steps.ccache-restore.outputs.cache-hit != 'true' && (github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/')) }}
         continue-on-error: true
         uses: actions/cache/save@v4
         with:
           path: ${{ runner.temp }}/ccache
-          key: ccache-v2-cpu-linux-ubuntu22-gcc13-${{ github.sha }}
+          key: ccache-v2-cpu-linux-ubuntu24-gcc13-${{ github.sha }}
 
       - name: Show Windows sccache stats & stop server
         if: ${{ runner.os == 'Windows' && !cancelled() }}
@@ -179,7 +178,7 @@ jobs:
           sccache --stop-server || true
 
       - name: Save Windows CPU sccache
-        if: ${{ runner.os == 'Windows' && !cancelled() && steps.sccache-restore.outputs.cache-hit != 'true' }}
+        if: ${{ runner.os == 'Windows' && !cancelled() && steps.sccache-restore.outputs.cache-hit != 'true' && (github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/')) }}
         continue-on-error: true
         uses: actions/cache/save@v4
         with:
@@ -256,7 +255,7 @@ jobs:
           ccache -s
 
       - name: Save Linux ASan ccache
-        if: ${{ !cancelled() && steps.ccache-restore.outputs.cache-hit != 'true' }}
+        if: ${{ !cancelled() && steps.ccache-restore.outputs.cache-hit != 'true' && (github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/')) }}
         continue-on-error: true
         uses: actions/cache/save@v4
         with:
@@ -275,7 +274,7 @@ jobs:
 
   linux-cpu-tsan:
     name: Linux CPU Tests (GCC 13 · TSan + 5x MT Stress)
-    runs-on: ubuntu-22.04
+    runs-on: ubuntu-24.04
     timeout-minutes: 90
     steps:
       - name: Checkout
@@ -285,17 +284,15 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          sudo apt-get -o Acquire::Retries=10 update
-          sudo apt-get -o Acquire::Retries=10 install -y software-properties-common ninja-build ccache libsqlite3-0
-          sudo add-apt-repository -y -n ppa:ubuntu-toolchain-r/test
           for attempt in 1 2 3 4 5; do
             sudo apt-get -o Acquire::Retries=10 update && \
-              sudo apt-get -o Acquire::Retries=10 install -y --fix-missing g++-13 gcc-13 && break
+              sudo apt-get -o Acquire::Retries=10 install -y --fix-missing \
+                g++-13 gcc-13 ninja-build ccache libsqlite3-0 && break
             if [[ "${attempt}" -eq 5 ]]; then
               echo "apt failed after 5 attempts" >&2
               exit 1
             fi
-            echo "apt attempt ${attempt} failed (Launchpad 503?), retrying in 15s..." >&2
+            echo "apt attempt ${attempt} failed, retrying in 15s..." >&2
             sleep 15
           done
           command -v g++-13 >/dev/null
@@ -314,9 +311,9 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: ${{ runner.temp }}/ccache
-          key: ccache-v2-tsan-linux-ubuntu22-gcc13-${{ github.sha }}
+          key: ccache-v2-tsan-linux-ubuntu24-gcc13-${{ github.sha }}
           restore-keys: |
-            ccache-v2-tsan-linux-ubuntu22-gcc13-
+            ccache-v2-tsan-linux-ubuntu24-gcc13-
 
       - name: Configure and build CPU TSan (-DSEPPIA_WARNINGS_AS_ERRORS=ON)
         shell: bash
@@ -331,12 +328,12 @@ jobs:
           ccache -s
 
       - name: Save Linux TSan ccache
-        if: ${{ !cancelled() && steps.ccache-restore.outputs.cache-hit != 'true' }}
+        if: ${{ !cancelled() && steps.ccache-restore.outputs.cache-hit != 'true' && (github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/')) }}
         continue-on-error: true
         uses: actions/cache/save@v4
         with:
           path: ${{ runner.temp }}/ccache
-          key: ccache-v2-tsan-linux-ubuntu22-gcc13-${{ github.sha }}
+          key: ccache-v2-tsan-linux-ubuntu24-gcc13-${{ github.sha }}
 
       - name: Run CPU tests under TSan (zero skips + 5x all-MT stress)
         shell: bash
