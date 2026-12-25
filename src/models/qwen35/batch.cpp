@@ -860,12 +860,18 @@ SpecStats Qwen35Runtime::run_spec_decode(
             const int take = std::min({static_cast<int>(constraint->pending_forced_tokens().size()),
                                        remaining_gen_tokens, remaining_ctx_tokens});
             if (take > 0) {
+                if (hook != nullptr && hook->before_round && take > max_wide_rows &&
+                    !hook->before_round(round_pos, take)) {
+                    stats.drafter_synced = false;
+                    stats.finish = FinishReason::cancelled;
+                    break;
+                }
                 flush_pending_gdn_if_needed(stream);
                 const PendingForcedStep pf = take_pending_forced_tokens(
                     constraint, anchor, remaining_gen_tokens, remaining_ctx_tokens, stop_ids);
-                const int n_f = static_cast<int>(pf.emitted.size());
+                const int forced_tokens = static_cast<int>(pf.emitted.size());
                 if (hook == nullptr || !hook->before_round) {
-                    ensure_unpaged_kv_pages(round_pos + n_f);
+                    ensure_unpaged_kv_pages(round_pos + forced_tokens);
                 }
                 std::span<const int32_t> pages0{};
                 if (state_->batch_pool_initialized && !state_->host_block_tables.empty()) {
@@ -878,7 +884,7 @@ SpecStats Qwen35Runtime::run_spec_decode(
                                    .cancel = cancel,
                                    .slot_id = 0,
                                    .page_ids = pages0,
-                                   .total_seq_tokens = round_pos + n_f,
+                                   .total_seq_tokens = round_pos + forced_tokens,
                                    .wants_logits = false},
                     &drafter);
                 if (pr.cancelled) {
@@ -887,9 +893,9 @@ SpecStats Qwen35Runtime::run_spec_decode(
                     break;
                 }
                 state_->sampler.commit_slot_tokens(0, pf.emitted, stream);
-                pos = round_pos + n_f;
+                pos = round_pos + forced_tokens;
                 anchor = pf.emitted.back();
-                stats.generated_tokens += n_f;
+                stats.generated_tokens += forced_tokens;
                 ++stats.rounds;
                 if (on_tokens && !on_tokens(pf.emitted)) {
                     stats.drafter_synced = false;
