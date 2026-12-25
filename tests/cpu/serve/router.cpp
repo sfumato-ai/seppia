@@ -126,26 +126,33 @@ void test_anti_thrash_cancel_timeout_and_lease_lifetime() {
     auto timed_out = router.acquire("m-b");
     SEPPIA_TEST_EQ(timed_out.status.error, serve::RouterError::queue_timeout);
 
+    serve::RouterOptions slow_opts;
+    slow_opts.max_loaded_models = 1;
+    slow_opts.queue_timeout_s = 5.0;
+    serve::ModelRouter slow_router(
+        {make_spec("m-a", {0}), make_spec("m-b", {0})}, slow_opts,
+        [&](const serve::ModelSpec& spec) { return make_fake_loaded(spec, fmt); });
+    auto slow_held = slow_router.acquire("m-a");
+    SEPPIA_TEST_CHECK(slow_held.status.ok() && slow_held.lease);
+
     std::atomic<bool> swap_started{false};
     std::atomic<bool> swap_done{false};
+    serve::RouterStatus swap_res{};
     std::thread swapper([&] {
         swap_started.store(true, std::memory_order_release);
-        serve::RouterOptions slow_opts;
-        slow_opts.max_loaded_models = 1;
-        slow_opts.queue_timeout_s = 5.0;
-        const auto res = router.load("m-b");
-        SEPPIA_TEST_CHECK(res.ok());
+        swap_res = slow_router.load("m-b");
         swap_done.store(true, std::memory_order_release);
     });
     while (!swap_started.load(std::memory_order_acquire)) std::this_thread::yield();
     std::this_thread::sleep_for(std::chrono::milliseconds(15));
     SEPPIA_TEST_CHECK(!swap_done.load(std::memory_order_acquire));
-    SEPPIA_TEST_EQ(held.lease->model_id, std::string("m-a"));
-    held.lease.release();
+    SEPPIA_TEST_EQ(slow_held.lease->model_id, std::string("m-a"));
+    slow_held.lease.release();
     swapper.join();
+    SEPPIA_TEST_CHECK(swap_res.ok());
     SEPPIA_TEST_CHECK(swap_done.load(std::memory_order_acquire));
-    SEPPIA_TEST_CHECK(router.is_ready("m-b"));
-    SEPPIA_TEST_CHECK(!router.is_ready("m-a"));
+    SEPPIA_TEST_CHECK(slow_router.is_ready("m-b"));
+    SEPPIA_TEST_CHECK(!slow_router.is_ready("m-a"));
 }
 
 void test_factory_throw_rollback() {

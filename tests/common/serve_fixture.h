@@ -10,10 +10,13 @@
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <chrono>
 #include <cstddef>
+#include <iostream>
 #include <memory>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -80,8 +83,17 @@ inline nlohmann::json collect_stream_logprobs(const std::string& body) {
 inline httplib::Response post_raw(httplib::Client& cli, const std::string& path,
                                   const std::string& raw, int expected_status,
                                   const httplib::Headers& hdrs = {}) {
-    const auto res = hdrs.empty() ? cli.Post(path, raw, "application/json")
-                                  : cli.Post(path, hdrs, raw, "application/json");
+    auto res = hdrs.empty() ? cli.Post(path, raw, "application/json")
+                            : cli.Post(path, hdrs, raw, "application/json");
+    if (!res && res.error() == httplib::Error::Connection) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(15));
+        res = hdrs.empty() ? cli.Post(path, raw, "application/json")
+                           : cli.Post(path, hdrs, raw, "application/json");
+    }
+    if (!res) {
+        std::cerr << "serve_fixture post_raw(" << path
+                  << ") failed: " << httplib::to_string(res.error()) << '\n';
+    }
     SEPPIA_TEST_CHECK(res != nullptr);
     SEPPIA_TEST_EQ(res->status, expected_status);
     return *res;
@@ -95,7 +107,15 @@ inline nlohmann::json post_json(httplib::Client& cli, const std::string& path,
 
 inline httplib::Response get_raw(httplib::Client& cli, const std::string& path,
                                  int expected_status = 200, const httplib::Headers& hdrs = {}) {
-    const auto res = hdrs.empty() ? cli.Get(path) : cli.Get(path, hdrs);
+    auto res = hdrs.empty() ? cli.Get(path) : cli.Get(path, hdrs);
+    if (!res && res.error() == httplib::Error::Connection) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(15));
+        res = hdrs.empty() ? cli.Get(path) : cli.Get(path, hdrs);
+    }
+    if (!res) {
+        std::cerr << "serve_fixture get_raw(" << path
+                  << ") failed: " << httplib::to_string(res.error()) << '\n';
+    }
     SEPPIA_TEST_CHECK(res != nullptr);
     SEPPIA_TEST_EQ(res->status, expected_status);
     return *res;

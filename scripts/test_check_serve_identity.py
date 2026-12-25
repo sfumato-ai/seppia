@@ -112,6 +112,7 @@ def _start_mock(mode: str = "clean") -> tuple[ThreadingHTTPServer, str, MockStat
             is_vision = len(image_urls) > 0
 
             req_flag = [False]
+            req_released = False
             with state.lock:
                 state.in_flight += 1
                 state.active_flags.append(req_flag)
@@ -373,6 +374,11 @@ def _start_mock(mode: str = "clean") -> tuple[ThreadingHTTPServer, str, MockStat
                         cached_toks = {1: 0, 2: 160, 3: 176}.get(call_num, 176)
                     state.seen_prefixes.append(prompt)
                     state.last_reuse = reuse_mode
+                with state.lock:
+                    if req_flag in state.active_flags:
+                        state.active_flags.remove(req_flag)
+                    state.in_flight -= 1
+                    req_released = True
                 self._send_json(
                     200,
                     {
@@ -386,10 +392,11 @@ def _start_mock(mode: str = "clean") -> tuple[ThreadingHTTPServer, str, MockStat
                     },
                 )
             finally:
-                with state.lock:
-                    if req_flag in state.active_flags:
-                        state.active_flags.remove(req_flag)
-                    state.in_flight -= 1
+                if not req_released:
+                    with state.lock:
+                        if req_flag in state.active_flags:
+                            state.active_flags.remove(req_flag)
+                        state.in_flight -= 1
 
     class _LargeBacklogHTTPServer(ThreadingHTTPServer):
         request_queue_size = 64
