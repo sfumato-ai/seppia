@@ -2718,14 +2718,11 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
                 SEPPIA_CHECK(can_map_ple(w->ple_table.storage(), w->ple_table.params().head_dim),
                              "qwen4: requested PLE RAM mapping is unsupported");
                 std::string pin_err;
-                auto pinned = cuda::try_pin(ple_bytes, os::host_pin_headroom_bytes(), &pin_err);
-                SEPPIA_CHECK(pinned, "qwen4: cannot pin PLE table: " + pin_err);
-                void* dev_ptr = pinned->device_ptr(&pin_err);
-                SEPPIA_CHECK(dev_ptr, "qwen4: cannot map pinned PLE table: " + pin_err);
-                w->ple_table.copy_all_shards_to(pinned->data());
-                w->ple_uva_pinned = std::move(*pinned);
-                w->ple_uva_dev_ptr = dev_ptr;
-                w->ple_table.adopt_external_contiguous(w->ple_uva_pinned.data());
+                auto uva = HostTableUvaSlices::try_create(
+                    w->ple_table.host_table(), k_default_uva_slice_bytes,
+                    os::host_pin_headroom_bytes(), &pin_err);
+                SEPPIA_CHECK(uva, "qwen4: cannot pin PLE table: " + pin_err);
+                w->ple_uva = std::move(*uva);
 
                 const PleParams& pp = w->ple_table.params();
                 kernels_q4::PleDeviceParams dp{};
@@ -2748,20 +2745,29 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
                 dp.fp8_scale = w->ple_table.fp8_scale();
                 w->ple_dev_params = dp;
 
-                char msg[160];
+                char msg[192];
                 std::snprintf(
                     msg, sizeof(msg),
-                    "qwen4: PLE io=ram (UVA pinned %.2f GiB, zero-copy GPU gather)",
-                    static_cast<double>(ple_bytes) / k_gib_bytes);
+                    "qwen4: PLE io=ram (UVA pinned %.2f GiB in %zu slice(s), zero-copy GPU gather)",
+                    static_cast<double>(ple_bytes) / k_gib_bytes, w->ple_uva.slice_count());
                 log::info(msg);
             } else {
+                const std::size_t ple_headroom_bytes =
+                    host_table_ram_headroom_bytes(os::host_mem_info());
+                const std::size_t avail_ram_above_headroom =
+                    cuda::available_ram_above_floor(ple_headroom_bytes);
+                const std::size_t avail_ram_bytes = cuda::available_ram_above_floor(0);
                 const bool use_direct =
                     io == PleIoPreference::direct ||
                     (io == PleIoPreference::auto_pick &&
-                     select_ple_host_io_mode(ple_bytes) == PleIoMode::direct);
+                     select_ple_host_io_mode(ple_bytes, avail_ram_above_headroom) ==
+                         PleIoMode::direct);
                 if (use_direct) {
-                    const auto cache_bytes = plan.resolved_ple_io == PleIoPreference::direct
-                        ? plan.ple_host_ram_bytes : select_ple_cache_bytes(ple_bytes, cfg.ple_cache_bytes);
+                    const auto cache_bytes =
+                        plan.resolved_ple_io == PleIoPreference::direct
+                            ? plan.ple_host_ram_bytes
+                            : select_ple_cache_bytes(ple_bytes, cfg.ple_cache_bytes,
+                                                     avail_ram_bytes);
                     const bool unbuffered = w->ple_table.enable_direct_io(cache_bytes);
                     perf::state().note(
                         "ple_direct_io",
@@ -2784,7 +2790,17 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
                     }
                     log::info(msg);
                 } else {
-                    w->ple_table.start_prefault();
+                    const PleIoPreference effective_requested =
+                        plan.selected.preference.downgraded_host_table_mmap
+                            ? PleIoPreference::auto_pick
+                            : io;
+                    if (should_note_ple_mmap_fallback(effective_requested, PleIoPreference::mmap,
+                                                      cfg.facts)) {
+                        perf::state().note(
+                            "ple_mmap_fallback",
+                            "qwen4: PLE auto_pick downgraded to mmap on discrete GPU");
+                    }
+                    w->ple_table.start_prefault(avail_ram_above_headroom);
                     char msg[160];
                     std::snprintf(msg, sizeof(msg), "qwen4: PLE io=mmap (%.2f GiB)",
                                   static_cast<double>(ple_bytes) / k_gib_bytes);

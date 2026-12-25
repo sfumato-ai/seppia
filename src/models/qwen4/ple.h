@@ -54,9 +54,73 @@ std::size_t storage_row_bytes(weights::Storage storage, int cols);
 using PleIoMode = HostTableIoMode;
 using PleCacheStats = HostTableCacheStats;
 
-PleIoMode select_ple_host_io_mode(std::size_t table_bytes) noexcept;
-std::size_t select_ple_cache_bytes(std::size_t table_bytes,
-                                   std::optional<std::size_t> requested);
+PleIoMode select_ple_host_io_mode(
+    std::size_t table_bytes, std::optional<std::size_t> avail_ram_bytes = std::nullopt) noexcept;
+std::size_t select_ple_cache_bytes(std::size_t table_bytes, std::optional<std::size_t> requested,
+                                   std::optional<std::size_t> avail_ram_bytes = std::nullopt);
+
+struct PleStagingSlotState {
+    bool host_in_flight = false;
+    bool dev_in_use = false;
+    bool tree_spec_d2h_pending = false;
+    int staged_tree_rows = 0;
+    int staged_unique_rows = 0;
+    bool staged_deduped = false;
+};
+
+class PleStagingRing {
+  public:
+    static constexpr int k_slots = 2;
+
+    PleStagingRing() noexcept = default;
+
+    void reset() noexcept;
+    int active_slot() const noexcept { return active_slot_; }
+    int next_slot() const noexcept { return 1 - active_slot_; }
+    const PleStagingSlotState& slot(int slot_idx) const noexcept {
+        return slots_[static_cast<std::size_t>(slot_idx & 1)];
+    }
+
+    int acquire_prefetch_slot() noexcept {
+        const int s = prefetch_slot_;
+        prefetch_slot_ ^= 1;
+        return s;
+    }
+
+    void mark_tree_spec_d2h_queued(int slot_idx) noexcept;
+    bool has_tree_spec_d2h_pending(int slot_idx) const noexcept;
+    void mark_tree_spec_d2h_ready(int slot_idx) noexcept;
+
+    void mark_host_in_flight(int slot_idx) noexcept;
+    bool is_host_in_flight(int slot_idx) const noexcept;
+    void mark_host_done(int slot_idx) noexcept;
+
+    void mark_dev_in_use(int slot_idx) noexcept;
+    bool is_dev_in_use(int slot_idx) const noexcept;
+    void mark_dev_consumed(int slot_idx) noexcept;
+
+    void activate_slot(int slot_idx, int tree_rows = 0, int unique_rows = 0,
+                       bool deduped = false) noexcept;
+
+    template <class DrainSlotFn>
+    void drain_all(DrainSlotFn&& drain_slot) noexcept {
+        for (int s = 0; s < k_slots; ++s) {
+            auto& slot_state = slots_[static_cast<std::size_t>(s)];
+            if (slot_state.tree_spec_d2h_pending || slot_state.host_in_flight ||
+                slot_state.dev_in_use) {
+                drain_slot(s, slot_state);
+            }
+            slot_state = {};
+        }
+        active_slot_ = 0;
+        prefetch_slot_ = 0;
+    }
+
+  private:
+    std::array<PleStagingSlotState, k_slots> slots_{};
+    int active_slot_ = 0;
+    int prefetch_slot_ = 0;
+};
 
 class PleHostTable {
   public:
@@ -86,7 +150,7 @@ class PleHostTable {
     std::size_t ram_cache_bytes() const noexcept { return table_.ram_cache_bytes(); }
     std::size_t ram_cache_slots() const noexcept { return table_.ram_cache_slots(); }
     PleCacheStats cache_stats() const noexcept { return table_.cache_stats(); }
-    void start_prefault();
+    void start_prefault(std::optional<std::size_t> avail_ram_bytes = std::nullopt);
     const PleParams& params() const noexcept { return params_; }
     weights::Storage storage() const noexcept { return storage_; }
     float fp8_scale() const noexcept { return fp8_scale_; }
@@ -96,9 +160,13 @@ class PleHostTable {
     std::size_t prefaulted_bytes() const noexcept { return table_.prefaulted_bytes(); }
     void stop_prefault() noexcept { table_.stop_prefault(); }
     const HostTable& host_table() const noexcept { return table_; }
+    HostTable& host_table() noexcept { return table_; }
 
     void gather_rows_raw(std::span<const int32_t> row_ids, std::byte* dst) const {
         table_.gather_rows_raw(row_ids, dst);
+    }
+    void gather_rows_u64(std::span<const uint64_t> row_ids, std::byte* dst) const {
+        table_.gather_rows_u64(row_ids, dst);
     }
 
   private:

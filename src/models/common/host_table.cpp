@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <cstdio>
 #include <cstring>
 #include <limits>
@@ -142,12 +143,103 @@ inline void touch_row(const std::byte* src, std::size_t rb) noexcept {
 
 }  // namespace
 
+UvaSlicePlan plan_uva_slices(std::size_t total_rows, std::size_t row_bytes,
+                             std::size_t max_slice_bytes) noexcept {
+    if (total_rows == 0 || row_bytes == 0 || max_slice_bytes == 0) return {};
+    if (total_rows > std::numeric_limits<std::size_t>::max() / row_bytes) return {};
+    const std::size_t max_rows_per_slice = max_slice_bytes / row_bytes;
+    if (max_rows_per_slice == 0) return {};
+
+    const uint32_t shift = static_cast<uint32_t>(std::bit_width(max_rows_per_slice) - 1);
+    const std::size_t rows_per_slice = std::size_t{1} << shift;
+    const std::size_t slice_count =
+        (total_rows / rows_per_slice) + ((total_rows % rows_per_slice) != 0 ? std::size_t{1} : 0);
+    if (slice_count == 0 || slice_count > k_max_uva_slices) return {};
+
+    UvaSlicePlan plan{};
+    plan.total_rows = total_rows;
+    plan.row_bytes = row_bytes;
+    plan.rows_per_slice = rows_per_slice;
+    plan.row_shift = shift;
+    plan.row_mask = static_cast<uint64_t>(rows_per_slice - 1u);
+    plan.slice_count = slice_count;
+
+    std::size_t remaining_rows = total_rows;
+    for (std::size_t s = 0; s < slice_count; ++s) {
+        const std::size_t count = std::min(rows_per_slice, remaining_rows);
+        plan.slice_rows[s] = count;
+        plan.slice_bytes[s] = count * row_bytes;
+        remaining_rows -= count;
+    }
+    plan.valid = true;
+    return plan;
+}
+
+std::size_t dedup_row_ids_u64(std::span<const uint64_t> row_ids, std::span<uint64_t> unique_out,
+                              std::span<uint16_t> inverse_out) noexcept {
+    const std::size_t n = row_ids.size();
+    if (n == 0 || unique_out.size() < n || inverse_out.size() < n ||
+        n > std::numeric_limits<uint16_t>::max()) {
+        return 0;
+    }
+
+    constexpr std::size_t k_hash_cap = 2048;
+    constexpr uint16_t k_empty = 0xFFFFu;
+    if (n <= k_hash_cap / 2) {
+        std::array<uint16_t, k_hash_cap> slots{};
+        slots.fill(k_empty);
+        std::size_t unique_count = 0;
+        for (std::size_t i = 0; i < n; ++i) {
+            const uint64_t id = row_ids[i];
+            std::size_t pos = static_cast<std::size_t>(math::splitmix64(id)) & (k_hash_cap - 1u);
+            for (;;) {
+                const uint16_t entry = slots[pos];
+                if (entry == k_empty) {
+                    const auto idx = static_cast<uint16_t>(unique_count);
+                    unique_out[unique_count++] = id;
+                    slots[pos] = idx;
+                    inverse_out[i] = idx;
+                    break;
+                }
+                if (unique_out[entry] == id) {
+                    inverse_out[i] = entry;
+                    break;
+                }
+                pos = (pos + 1u) & (k_hash_cap - 1u);
+            }
+        }
+        return unique_count;
+    }
+
+    std::size_t unique_count = 0;
+    for (std::size_t i = 0; i < n; ++i) {
+        const uint64_t id = row_ids[i];
+        uint16_t found = k_empty;
+        for (std::size_t u = 0; u < unique_count; ++u) {
+            if (unique_out[u] == id) {
+                found = static_cast<uint16_t>(u);
+                break;
+            }
+        }
+        if (found == k_empty) {
+            found = static_cast<uint16_t>(unique_count);
+            unique_out[unique_count++] = id;
+        }
+        inverse_out[i] = found;
+    }
+    return unique_count;
+}
+
 std::size_t host_table_ram_headroom_bytes(const os::HostMemInfo& mem) noexcept {
     return vram::host_table_ram_headroom_bytes(mem);
 }
 
-HostTableIoMode select_host_table_io_mode(std::size_t table_bytes) noexcept {
+HostTableIoMode select_host_table_io_mode(std::size_t table_bytes,
+                                          std::optional<std::size_t> avail_ram_bytes) noexcept {
     if (table_bytes == 0) return HostTableIoMode::mmap;
+    if (avail_ram_bytes.has_value()) {
+        return table_bytes <= *avail_ram_bytes ? HostTableIoMode::mmap : HostTableIoMode::direct;
+    }
     const os::HostMemInfo mem = os::host_mem_info();
     if (mem.total_bytes == 0) return HostTableIoMode::mmap;
     return os::has_ram_headroom(table_bytes, host_table_ram_headroom_bytes(mem))
@@ -177,9 +269,14 @@ std::size_t select_host_table_cache_bytes(std::size_t table_bytes,
 
 std::size_t select_host_table_cache_bytes(std::size_t table_bytes,
                                           std::optional<std::size_t> requested,
-                                          const char* clamp_note_key, const char* label) {
-    return select_host_table_cache_bytes(table_bytes, requested, os::host_mem_info(),
-                                         clamp_note_key, label);
+                                          const char* clamp_note_key, const char* label,
+                                          std::optional<std::size_t> avail_ram_bytes) {
+    os::HostMemInfo mem = os::host_mem_info();
+    if (avail_ram_bytes.has_value()) {
+        mem.available_bytes = std::min(mem.available_bytes, *avail_ram_bytes);
+        mem.commit_available_bytes = std::min(mem.commit_available_bytes, *avail_ram_bytes);
+    }
+    return select_host_table_cache_bytes(table_bytes, requested, mem, clamp_note_key, label);
 }
 
 struct HostTable::RamCache {
@@ -387,6 +484,8 @@ void HostTable::copy_all_shards_to(std::byte* dst) {
     prefaulter_.stop();
     if (shards_.size() == 1) {
         const Shard& sh = shards_[0];
+        SEPPIA_CHECK(sh.data != nullptr,
+                     "host_table: copy_all_shards_to requires active buffered shard mapping");
         const std::size_t total = static_cast<std::size_t>(sh.row_count) * row_bytes_;
         constexpr std::size_t k_window_bytes = std::size_t{256} << 20;
         for (std::size_t off = 0; off < total; off += k_window_bytes) {
@@ -407,6 +506,10 @@ void HostTable::copy_all_shards_to(std::byte* dst) {
         }
         return;
     }
+    for (const Shard& sh : shards_) {
+        SEPPIA_CHECK(sh.data != nullptr,
+                     "host_table: copy_all_shards_to requires active buffered shard mapping");
+    }
     dispatch_range(
         shards_.size(),
         [&](std::size_t sb, std::size_t se) {
@@ -423,17 +526,99 @@ void HostTable::copy_all_shards_to(std::byte* dst) {
         2, 8);
 }
 
-void HostTable::adopt_external_contiguous(const std::byte* data) noexcept {
+void HostTable::copy_all_shards_to_slices(std::span<std::byte* const> dst_slices,
+                                          std::span<const uint64_t> slice_row_counts) {
+    SEPPIA_CHECK(!shards_.empty() && row_bytes_ > 0 && total_rows_ > 0 && !dst_slices.empty() &&
+                     dst_slices.size() == slice_row_counts.size(),
+                 "host_table: copy_all_shards_to_slices requires loaded table and matching slices");
+    uint64_t sum_rows = 0;
+    for (std::size_t s = 0; s < dst_slices.size(); ++s) {
+        SEPPIA_CHECK(dst_slices[s] != nullptr && slice_row_counts[s] > 0,
+                     "host_table: invalid destination slice");
+        SEPPIA_CHECK(slice_row_counts[s] <= std::numeric_limits<uint64_t>::max() - sum_rows,
+                     "host_table: slice row count overflow");
+        sum_rows += slice_row_counts[s];
+    }
+    SEPPIA_CHECK(sum_rows == total_rows_,
+                 "host_table: destination slice row count mismatch");
+    if (dst_slices.size() == 1) {
+        copy_all_shards_to(dst_slices[0]);
+        return;
+    }
     prefaulter_.stop();
-    if (data == nullptr || shards_.empty() || total_rows_ == 0) return;
+    for (const Shard& sh : shards_) {
+        SEPPIA_CHECK(sh.data != nullptr,
+                     "host_table: copy_all_shards_to_slices requires active buffered shard mapping");
+    }
+
+    constexpr std::size_t k_window_bytes = std::size_t{256} << 20;
+    constexpr std::size_t k_chunk_bytes = std::size_t{4} << 20;
+    std::size_t slice_idx = 0;
+    uint64_t slice_row_off = 0;
+    for (const Shard& sh : shards_) {
+        uint64_t shard_row_off = 0;
+        while (shard_row_off < sh.row_count) {
+            const uint64_t shard_rem = sh.row_count - shard_row_off;
+            const uint64_t slice_rem = slice_row_counts[slice_idx] - slice_row_off;
+            const uint64_t take_rows = std::min(shard_rem, slice_rem);
+            const std::size_t src_base_bytes = static_cast<std::size_t>(shard_row_off) * row_bytes_;
+            const std::size_t dst_base_bytes = static_cast<std::size_t>(slice_row_off) * row_bytes_;
+            const std::size_t total_copy_bytes = static_cast<std::size_t>(take_rows) * row_bytes_;
+
+            for (std::size_t off = 0; off < total_copy_bytes; off += k_window_bytes) {
+                const std::size_t win = std::min(k_window_bytes, total_copy_bytes - off);
+                const std::size_t n_chunks = (win + k_chunk_bytes - 1) / k_chunk_bytes;
+                const std::byte* const src_ptr = sh.data + src_base_bytes + off;
+                std::byte* const dst_ptr = dst_slices[slice_idx] + dst_base_bytes + off;
+                dispatch_range(
+                    n_chunks,
+                    [&](std::size_t cb, std::size_t ce) {
+                        const std::size_t b = cb * k_chunk_bytes;
+                        const std::size_t len = std::min(win, ce * k_chunk_bytes) - b;
+                        std::memcpy(dst_ptr + b, src_ptr + b, len);
+                    },
+                    2, 8);
+                if (sh.file_index < owned_files_.size()) {
+                    owned_files_[sh.file_index].advise_dontneed(
+                        sh.file_offset + src_base_bytes + off, win);
+                }
+            }
+            shard_row_off += take_rows;
+            slice_row_off += take_rows;
+            if (slice_row_off == slice_row_counts[slice_idx]) {
+                ++slice_idx;
+                slice_row_off = 0;
+            }
+        }
+    }
+}
+
+void HostTable::adopt_external_slices(std::span<const ExternalSlice> slices) noexcept {
+    prefaulter_.stop();
+    if (slices.empty() || shards_.empty() || total_rows_ == 0) return;
+    uint64_t sum_rows = 0;
+    for (const ExternalSlice& sl : slices) {
+        if (sl.data == nullptr || sl.row_count == 0 ||
+            sl.row_count > total_rows_ - sum_rows) {
+            return;
+        }
+        sum_rows += sl.row_count;
+    }
+    if (sum_rows != total_rows_) return;
     for (const Shard& sh : shards_) {
         if (sh.file_index < owned_files_.size()) {
             const std::size_t bytes = static_cast<std::size_t>(sh.row_count) * row_bytes_;
             owned_files_[sh.file_index].advise_dontneed(sh.file_offset, bytes);
         }
     }
-    shards_[0] = Shard{data, 0, total_rows_, 0, 0};
-    shards_.resize(1);
+    std::vector<Shard> next_shards;
+    next_shards.reserve(slices.size());
+    uint64_t row_begin = 0;
+    for (const ExternalSlice& sl : slices) {
+        next_shards.push_back(Shard{sl.data, row_begin, sl.row_count, 0, 0});
+        row_begin += sl.row_count;
+    }
+    shards_ = std::move(next_shards);
     ram_cache_.reset();
     file_index_by_path_.clear();
     owned_files_.clear();
@@ -441,6 +626,12 @@ void HostTable::adopt_external_contiguous(const std::byte* data) noexcept {
     max_direct_align_bytes_ = 0;
     io_mode_ = HostTableIoMode::ram;
     is_unbuffered_direct_ = false;
+}
+
+void HostTable::adopt_external_contiguous(const std::byte* data) noexcept {
+    if (data == nullptr || shards_.empty() || total_rows_ == 0) return;
+    const ExternalSlice single{data, total_rows_};
+    adopt_external_slices(std::span<const ExternalSlice>(&single, 1));
 }
 
 bool HostTable::enable_direct_io(std::size_t cache_bytes, const char* alloc_fail_note) noexcept {
@@ -493,6 +684,17 @@ bool HostTable::enable_direct_io(std::size_t cache_bytes, const char* alloc_fail
         const std::size_t bytes = static_cast<std::size_t>(sh.row_count) * row_bytes_;
         owned_files_[sh.file_index].advise_dontneed(sh.file_offset, bytes);
     }
+    std::vector<uint8_t> released(owned_files_.size(), 0);
+    for (std::size_t f = 0; f < owned_files_.size(); ++f) {
+        if (owned_files_[f].release_buffered_mapping()) {
+            released[f] = 1;
+        }
+    }
+    for (Shard& sh : shards_) {
+        if (sh.file_index < released.size() && released[sh.file_index] != 0) {
+            sh.data = nullptr;
+        }
+    }
     max_direct_align_bytes_ = max_align;
     io_mode_ = HostTableIoMode::direct;
     is_unbuffered_direct_ = all_unbuffered;
@@ -522,7 +724,8 @@ HostTableCacheStats HostTable::cache_stats() const noexcept {
     };
 }
 
-void HostTable::start_prefault(std::optional<bool> override_flag) {
+void HostTable::start_prefault(std::optional<bool> override_flag,
+                               std::optional<std::size_t> avail_ram_bytes) {
     if (io_mode_ != HostTableIoMode::mmap) return;
     if (shards_.empty() || row_bytes_ == 0 || total_rows_ == 0) return;
     if (owned_files_.empty()) return;
@@ -530,6 +733,7 @@ void HostTable::start_prefault(std::optional<bool> override_flag) {
     std::vector<os::PrefaultRange> ranges;
     ranges.reserve(shards_.size());
     for (const Shard& sh : shards_) {
+        if (sh.data == nullptr) return;
         const std::size_t bytes = static_cast<std::size_t>(sh.row_count) * row_bytes_;
         ranges.push_back(os::PrefaultRange{sh.data, bytes});
         total_b += bytes;
@@ -537,6 +741,8 @@ void HostTable::start_prefault(std::optional<bool> override_flag) {
     bool should_prefault = true;
     if (override_flag.has_value()) {
         should_prefault = *override_flag;
+    } else if (avail_ram_bytes.has_value()) {
+        should_prefault = total_b <= *avail_ram_bytes;
     } else {
         const os::HostMemInfo mem = os::host_mem_info();
         if (mem.total_bytes > 0) {
@@ -719,6 +925,8 @@ void HostTable::gather_rows_u64(std::span<const uint64_t> row_ids, std::byte* ds
     auto gather_range = [&](std::size_t begin, std::size_t end) {
         if (shards_.size() == 1) {
             const Shard& sh = shards_[0];
+            SEPPIA_CHECK(sh.data != nullptr,
+                         "host_table: gather_rows_u64 requires active buffered shard mapping");
             for (std::size_t i = begin; i < end; ++i) {
                 if (i + k_prefetch_dist < end) {
                     const uint64_t pr = row_ids[i + k_prefetch_dist];
@@ -739,7 +947,7 @@ void HostTable::gather_rows_u64(std::span<const uint64_t> row_ids, std::byte* ds
             if (i + k_prefetch_dist < end) {
                 const uint64_t pr = row_ids[i + k_prefetch_dist];
                 if (pr < total_rows_) {
-                    if (const Shard* psh = find_shard(pr); psh != nullptr) {
+                    if (const Shard* psh = find_shard(pr); psh != nullptr && psh->data != nullptr) {
                         os::prefetch_read(psh->data + (pr - psh->row_begin) * rb);
                     }
                 }
@@ -747,7 +955,7 @@ void HostTable::gather_rows_u64(std::span<const uint64_t> row_ids, std::byte* ds
             const uint64_t r = row_ids[i];
             SEPPIA_CHECK(r < total_rows_, "host_table: sharded row index out of range");
             const Shard* sh = find_shard(r);
-            SEPPIA_CHECK(sh != nullptr, "host_table: shard lookup failed");
+            SEPPIA_CHECK(sh != nullptr && sh->data != nullptr, "host_table: shard lookup failed");
             const std::byte* src = sh->data + (r - sh->row_begin) * rb;
             if (dst != nullptr) {
                 std::memcpy(dst + i * rb, src, rb);

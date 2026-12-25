@@ -4,6 +4,7 @@
 #include "kernels/common/tree_spec.h"
 #include "kernels/dense/dense.h"
 #include "kernels/head/head.h"
+#include "models/common/host_table.h"
 #include "models/common/hybrid.h"
 #include "models/qwen4/arch.h"
 #include "seppia/gpu_facts.h"
@@ -107,10 +108,16 @@ struct PleDeviceParams {
 static_assert(std::is_trivially_copyable_v<PleDeviceParams>);
 static_assert(!std::is_polymorphic_v<PleDeviceParams>);
 
-void ple_uva_gather_dequant(weights::Storage storage, const void* table_dev,
+using PleUvaView = HostTableUvaView;
+
+void ple_uva_gather_dequant(weights::Storage storage, const PleUvaView& table,
                             const PleDeviceParams& params, const int32_t* tokens_dev,
                             const int32_t* prev_tokens_dev, const int8_t* tree_parent_dev,
                             int tokens, __nv_bfloat16* out_bf16, cudaStream_t stream);
+
+void ple_gather_dequant_indexed(weights::Storage storage, const void* raw_unique_dev,
+                                const uint16_t* inv_indices_dev, int total_out_rows, int head_dim,
+                                float fp8_scale, __nv_bfloat16* out_bf16, cudaStream_t stream);
 
 void dequant_ple_scalar(const void* src, weights::Storage storage, float scale, int elems,
                         __nv_bfloat16* dst, cudaStream_t stream);
@@ -134,7 +141,7 @@ void ple_dilated_conv1d_commit_slots(const __nv_bfloat16* conv_in_stash, float* 
                                      cudaStream_t stream,
                                      const kernels::SlotTreeCommit* slot_commits_dev = nullptr);
 
-void ple_uva_gather_dequant_slots(weights::Storage storage, const void* table_dev,
+void ple_uva_gather_dequant_slots(weights::Storage storage, const PleUvaView& table,
                                   const PleDeviceParams& params, const int32_t* tokens_dev,
                                   const int32_t* slot_prev_tokens_dev, int prev_stride_elems,
                                   const kernels::SlotInput* slots_dev, int bucket_slots,

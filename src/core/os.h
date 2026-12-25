@@ -227,6 +227,7 @@ class MappedFile {
     bool prefers_cached_read() const noexcept;
     bool prefers_cached_read_cold() const noexcept;
     std::size_t direct_align_bytes() const noexcept;
+    bool release_buffered_mapping() noexcept;
     void read_direct(std::size_t aligned_offset_bytes, void* aligned_dst,
                      std::size_t aligned_bytes) const;
     void read_direct_batch(std::span<const DirectReadOp> ops) const;

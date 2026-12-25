@@ -496,6 +496,42 @@ std::optional<PinnedHost> try_pin(std::size_t bytes, std::size_t headroom_bytes,
     return {};
 }
 
+std::optional<SlicedPinnedHost> try_pin_sliced(std::size_t total_bytes, std::size_t slice_bytes,
+                                               std::size_t headroom_bytes, std::string* error_out,
+                                               const char* perf_key) {
+    if (error_out) error_out->clear();
+    if (total_bytes == 0 || slice_bytes == 0) {
+        if (error_out) *error_out = "requested sliced pin size must be nonzero";
+        return std::nullopt;
+    }
+    const std::size_t slice_count =
+        (total_bytes / slice_bytes) + ((total_bytes % slice_bytes) != 0 ? std::size_t{1} : 0);
+    if (slice_count == 0 || slice_count > SlicedPinnedHost::k_max_slices) {
+        if (error_out) {
+            *error_out = "requested sliced pin exceeds max slice count (" +
+                         std::to_string(SlicedPinnedHost::k_max_slices) + ")";
+        }
+        return std::nullopt;
+    }
+
+    SlicedPinnedHost out;
+    out.slices_.reserve(slice_count);
+    std::size_t offset_bytes = 0;
+    for (std::size_t s = 0; s < slice_count; ++s) {
+        const std::size_t chunk_bytes = std::min(slice_bytes, total_bytes - offset_bytes);
+        auto slice = try_pin(chunk_bytes, headroom_bytes, error_out, perf_key);
+        if (!slice || slice->device_ptr(error_out) == nullptr) {
+            out.reset();
+            return std::nullopt;
+        }
+        out.slices_.push_back(std::move(*slice));
+        offset_bytes += chunk_bytes;
+    }
+    out.total_bytes_ = total_bytes;
+    out.slice_bytes_ = slice_bytes;
+    return out;
+}
+
 std::optional<MappedHost> try_map(std::size_t bytes, std::size_t headroom_bytes) {
     if (!vram::align_pin_bytes(bytes, os::page_size_bytes())) return {};
     try {

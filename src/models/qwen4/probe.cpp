@@ -1,7 +1,6 @@
 #include "models/qwen4/probe.h"
 #include "models/common/vision/probe.h"
 
-#include "core/os.h"
 #include "models/common/dflash2_config.h"
 #include "models/common/footprint.h"
 #include "models/common/probe.h"
@@ -339,21 +338,38 @@ gpu::ModelFootprint probe_qwen4_footprint(const FootprintProbeInput& in) {
     const std::size_t decode_bytes =
         std::max<std::size_t>(std::size_t{144} << 20, hidden_bytes * 16384u);
     std::size_t ple_dev_bytes = 0;
-    if (has_ple) {
+    std::size_t ple_host_ring_bytes = 0;
+    const bool ple_uva_expected =
+        has_ple && fp.supports_ple_ram && fp.aux_mmap_bytes > 0 && !in.facts.is_unified_memory;
+    if (needs_ple_staging_ring(has_ple, ple_uva_expected, eff_prefill_chunk)) {
         const std::size_t ple_dim =
             static_cast<std::size_t>(cfg.ple_embed_dim > 0 ? cfg.ple_embed_dim : k_ple_embed_dim);
         const std::size_t per_tok_bytes = ple_dim * sizeof(uint16_t);
+        const std::size_t eff_vram_bytes =
+            in.vram_budget_bytes ? std::min(in.facts.vram_bytes, *in.vram_budget_bytes)
+                                 : in.facts.vram_bytes;
+        const std::size_t ram_avail_bytes =
+            in.host ? in.host->mem.effective_available_bytes() : std::size_t{0};
+        const std::size_t ram_headroom_bytes =
+            in.host ? in.host->pin_headroom_bytes : std::size_t{0};
+        const std::size_t pin_rem_bytes =
+            in.host ? vram::sat_sub(in.host->pin_limit_bytes, in.host->pinned_bytes)
+                    : std::size_t{0};
         const std::size_t slot_bytes = choose_ple_ring_bytes(PleRingBudget{
             .chunk_tokens = eff_prefill_chunk,
             .min_step_rows = k_max_step_rows,
             .per_tok_bytes = per_tok_bytes,
-            .vram_bytes = in.facts.vram_bytes,
-            .ram_avail_bytes = os::ram_available_bytes(),
-            .ram_headroom_bytes = os::host_pin_headroom_bytes(),
-            .host_pin_limit_bytes = os::host_pin_limit_bytes(),
+            .vram_bytes = eff_vram_bytes,
+            .ram_avail_bytes = ram_avail_bytes,
+            .ram_headroom_bytes = ram_headroom_bytes,
+            .host_pin_limit_bytes = pin_rem_bytes,
         });
         ple_dev_bytes = 2u * slot_bytes;
+        ple_host_ring_bytes = 2u * slot_bytes;
     }
+    fp.aux_pinned_ram_bytes = std::max(
+        fp.aux_pinned_ram_bytes,
+        vram::sat_add(k_qwen4_base_pinned_ram_bytes, ple_host_ring_bytes));
     const std::size_t mega_rollback_bytes = mega_rollback_arena_bytes(cfg, probe_kv_fmt, has_ple);
     const std::size_t non_prefill_extra =
         vram::sat_add(vram::sat_add(decode_bytes, ple_dev_bytes), mega_rollback_bytes);

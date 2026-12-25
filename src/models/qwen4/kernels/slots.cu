@@ -251,7 +251,7 @@ __device__ __forceinline__ uint64_t ple_hash_slot_row(const PleDeviceParams& p,
 
 template <weights::Storage k_fmt>
 __global__ void __launch_bounds__(k_ple_uva_threads)
-ple_uva_gather_dequant_slots_kernel(const uint8_t* __restrict__ table_dev, PleDeviceParams params,
+ple_uva_gather_dequant_slots_kernel(PleUvaView table, PleDeviceParams params,
                                     const int32_t* __restrict__ tokens_dev,
                                     const int32_t* __restrict__ slot_prev_tokens_dev,
                                     int prev_stride_elems,
@@ -291,22 +291,25 @@ ple_uva_gather_dequant_slots_kernel(const uint8_t* __restrict__ table_dev, PleDe
             : nullptr;
     const int8_t* const tree_parent =
         slot_trees_dev != nullptr ? slot_trees_dev[b].parent : nullptr;
-    uint64_t row_id = 0;
+    const int blocks_per_row = params.head_dim >> 5;
+    const std::size_t row_bytes = static_cast<std::size_t>(blocks_per_row) * k_block_bytes;
+    std::uintptr_t src_addr = 0;
     if (lane == 0) {
-        row_id = ple_hash_slot_row(params, tokens_dev, prev, tree_parent, s.offset_rows,
-                                   row_idx - s.offset_rows, head);
+        const uint64_t row_id = ple_hash_slot_row(params, tokens_dev, prev, tree_parent,
+                                                  s.offset_rows, row_idx - s.offset_rows, head);
+        if (row_id < params.total_rows) {
+            src_addr = resolve_uva_row_addr(table, row_id, row_bytes);
+        }
     }
-    const uint32_t lo = __shfl_sync(0xFFFFFFFFu, static_cast<uint32_t>(row_id), 0);
-    const uint32_t hi = __shfl_sync(0xFFFFFFFFu, static_cast<uint32_t>(row_id >> 32), 0);
-    row_id = (static_cast<uint64_t>(hi) << 32) | static_cast<uint64_t>(lo);
-    if (row_id >= params.total_rows) {
+    const uint32_t lo = __shfl_sync(0xFFFFFFFFu, static_cast<uint32_t>(src_addr), 0);
+    const uint32_t hi = __shfl_sync(0xFFFFFFFFu, static_cast<uint32_t>(src_addr >> 32), 0);
+    src_addr = (static_cast<std::uintptr_t>(hi) << 32) | static_cast<std::uintptr_t>(lo);
+    if (src_addr == 0) {
         kernels::pdl_launch_dependents();
         return;
     }
 
-    const int blocks_per_row = params.head_dim >> 5;
-    const std::size_t row_bytes = static_cast<std::size_t>(blocks_per_row) * k_block_bytes;
-    const uint8_t* src_row = table_dev + row_id * row_bytes;
+    const auto* src_row = reinterpret_cast<const uint8_t*>(src_addr);
     __nv_bfloat16* dst = out_bf16 + static_cast<int64_t>(row_linear) * params.head_dim;
     for (int blk = 0; blk < blocks_per_row; ++blk) {
         const uint8_t* src_blk = src_row + static_cast<std::size_t>(blk) * k_block_bytes;
@@ -432,7 +435,7 @@ struct PleUvaSlotsLauncher {
     dim3 grid;
     cudaStream_t stream;
     bool use_pdl;
-    const uint8_t* table_u8;
+    const PleUvaView& table;
     const PleDeviceParams& params;
     const int32_t* tokens_dev;
     const int32_t* slot_prev_tokens_dev;
@@ -447,22 +450,26 @@ struct PleUvaSlotsLauncher {
     void operator()() const {
         CUDA_CHECK(kernels::pdl_launch(
             ple_uva_gather_dequant_slots_kernel<k_fmt>, grid, dim3(k_ple_uva_threads), 0, stream,
-            use_pdl, table_u8, params, tokens_dev, slot_prev_tokens_dev, prev_stride_elems,
-            slots_dev, slot_trees_dev, bucket_slots, max_rows, out_bf16, 0u));
+            use_pdl, table, params, tokens_dev, slot_prev_tokens_dev, prev_stride_elems, slots_dev,
+            slot_trees_dev, bucket_slots, max_rows, out_bf16, 0u));
     }
 };
 
 }  // namespace
 
-void ple_uva_gather_dequant_slots(weights::Storage storage, const void* table_dev,
+void ple_uva_gather_dequant_slots(weights::Storage storage, const PleUvaView& table,
                                   const PleDeviceParams& params, const int32_t* tokens_dev,
                                   const int32_t* slot_prev_tokens_dev, int prev_stride_elems,
                                   const kernels::SlotInput* slots_dev, int bucket_slots,
                                   int max_rows, __nv_bfloat16* out_bf16, cudaStream_t stream,
                                   const kernels::TreeSpec* slot_trees_dev) {
     if (bucket_slots <= 0 || max_rows <= 0) return;
-    SEPPIA_CHECK(table_dev && tokens_dev && slots_dev && out_bf16,
+    SEPPIA_CHECK(table.active() && tokens_dev && slots_dev && out_bf16,
                  "qwen4::ple_uva_gather_dequant_slots: null pointer");
+    for (uint32_t s = 0; s < table.slice_count; ++s) {
+        SEPPIA_CHECK(table.slice_ptrs[s] != nullptr,
+                     "qwen4::ple_uva_gather_dequant_slots: null UVA slice pointer");
+    }
     SEPPIA_CHECK(params.ngram_size >= 2 && params.ngram_size <= k_max_ple_ngram &&
                      params.n_heads > 0 && params.n_heads <= k_max_ple_heads &&
                      params.heads_per_ngram > 0 && params.head_dim > 0 &&
@@ -476,9 +483,9 @@ void ple_uva_gather_dequant_slots(weights::Storage storage, const void* table_de
     const dim3 grid(static_cast<unsigned>(math::ceil_div(total_out_rows, k_ple_uva_warps)));
     const bool use_pdl = kernels::pdl_device_enabled();
     const bool dispatched = dispatch_ple_uva_storage(
-        storage, PleUvaSlotsLauncher{grid, stream, use_pdl, static_cast<const uint8_t*>(table_dev),
-                                     params, tokens_dev, slot_prev_tokens_dev, prev_stride_elems,
-                                     slots_dev, slot_trees_dev, bucket_slots, max_rows, out_bf16});
+        storage, PleUvaSlotsLauncher{grid, stream, use_pdl, table, params, tokens_dev,
+                                     slot_prev_tokens_dev, prev_stride_elems, slots_dev,
+                                     slot_trees_dev, bucket_slots, max_rows, out_bf16});
     SEPPIA_CHECK(dispatched, "qwen4::ple_uva_gather_dequant_slots: unsupported PLE storage");
 }
 

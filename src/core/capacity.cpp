@@ -219,9 +219,11 @@ std::optional<std::size_t> try_available_vram_above_floor(int device,
 std::size_t available_ram_above_floor(std::size_t floor_bytes) noexcept {
     try {
         (void)refresh_host_memory();
+        return admission::available_ram_above_floor(&memory_ledger(), os::host_mem_info(),
+                                                    floor_bytes);
     } catch (...) {
+        return admission::available_ram_above_floor(nullptr, os::host_mem_info(), floor_bytes);
     }
-    return admission::available_ram_above_floor(&memory_ledger(), os::host_mem_info(), floor_bytes);
 }
 
 std::optional<std::size_t> nvml_free_bytes(int device) {

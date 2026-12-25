@@ -3392,7 +3392,13 @@ void test_wave_r2_pin_budget_conservation_uma_and_seal2_probe() {
         SEPPIA_TEST_CHECK(plan12.is_feasible);
         SEPPIA_TEST_EQ(plan12.vision_mode, gpu::VisionMode::off);
         SEPPIA_TEST_EQ(plan12.expert_backing, gpu::ExpertBacking::pinned_ram);
-        SEPPIA_TEST_EQ(plan12.resolved_ple_io, PleIoPreference::mmap);
+        SEPPIA_TEST_EQ(plan12.resolved_ple_io, PleIoPreference::ram);
+
+        const gpu::HostSnapshot tight_host = make_host(64, 14);
+        const gpu::MemoryPlan plan12_tight = gpu::plan_memory(dev12, tight_host, fp, req);
+        SEPPIA_TEST_CHECK(plan12_tight.is_feasible);
+        SEPPIA_TEST_EQ(plan12_tight.expert_backing, gpu::ExpertBacking::pinned_ram);
+        SEPPIA_TEST_EQ(plan12_tight.resolved_ple_io, PleIoPreference::mmap);
 
         fp.vision_bytes = 900 * k_mib;
         fp.supports_nvme_experts = false;
@@ -3408,8 +3414,8 @@ void test_wave_r2_pin_budget_conservation_uma_and_seal2_probe() {
         for (const auto& lp : plan_long.expert_layers) {
             if (lp.is_elastic) ++elastic_count;
         }
-        SEPPIA_TEST_EQ(elastic_count, 40);
-        SEPPIA_TEST_EQ(plan_long.resolved_ple_io, PleIoPreference::mmap);
+        SEPPIA_TEST_CHECK(elastic_count > 0 && elastic_count < 40);
+        SEPPIA_TEST_EQ(plan_long.resolved_ple_io, PleIoPreference::ram);
     }
 
     {

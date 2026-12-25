@@ -261,7 +261,7 @@ void MappedFile::advise_dontneed_range(const std::byte* ptr, std::size_t bytes) 
         advise_dontneed();
         return;
     }
-    if (ptr < data_ || ptr >= data_ + size_) return;
+    if (data_ == nullptr || ptr < data_ || ptr >= data_ + size_) return;
     advise_dontneed(static_cast<std::size_t>(ptr - data_), bytes);
 }
 
@@ -433,17 +433,55 @@ std::size_t MappedFile::direct_align_bytes() const noexcept {
     return direct_->align_bytes.load(std::memory_order_acquire);
 }
 
+bool MappedFile::release_buffered_mapping() noexcept {
+    if (direct_align_bytes() == 0) return false;
+#ifdef _WIN32
+    if (data_ != nullptr) {
+        (void)UnmapViewOfFile(data_);
+        data_ = nullptr;
+    }
+    if (map_handle_ != nullptr) {
+        (void)CloseHandle(static_cast<HANDLE>(map_handle_));
+        map_handle_ = nullptr;
+    }
+    if (file_handle_ != nullptr) {
+        (void)CloseHandle(static_cast<HANDLE>(file_handle_));
+        file_handle_ = nullptr;
+    }
+    if (direct_ && direct_->cached_handle && direct_->cached_handle != INVALID_HANDLE_VALUE) {
+        (void)CloseHandle(static_cast<HANDLE>(direct_->cached_handle));
+        direct_->cached_handle = nullptr;
+    }
+#else
+    if (data_ != nullptr) {
+        ::munmap(const_cast<std::byte*>(data_), size_);
+        data_ = nullptr;
+    }
+#ifdef __linux__
+    if (direct_) {
+        const int cfd = direct_->cached_fd.exchange(-1, std::memory_order_acq_rel);
+        if (cfd >= 0) ::close(cfd);
+    }
+#endif
+#endif
+    return true;
+}
+
 void MappedFile::read_direct(std::size_t aligned_offset_bytes, void* aligned_dst,
                              std::size_t aligned_bytes) const {
     if (aligned_bytes == 0) return;
     if (!aligned_dst) throw std::invalid_argument("MappedFile::read_direct: null dst");
-    if (!data_ || size_ == 0 || aligned_offset_bytes >= size_) {
+    if (size_ == 0 || aligned_offset_bytes >= size_) {
         throw std::out_of_range("MappedFile::read_direct: offset past end");
     }
 
     const std::size_t expected = std::min(aligned_bytes, size_ - aligned_offset_bytes);
     auto fallback_copy = [&](std::size_t done) {
         if (done < expected) {
+            if (!data_) {
+                throw std::runtime_error(path_utf8(path_) +
+                                         ": direct read fallback unavailable after buffered mapping release");
+            }
             copy_stream(static_cast<std::byte*>(aligned_dst) + done,
                         data_ + aligned_offset_bytes + done, expected - done);
         }
@@ -511,7 +549,7 @@ void MappedFile::read_direct_batch(std::span<const DirectReadOp> ops) const {
     for (const DirectReadOp& op : ops) {
         if (op.aligned_bytes == 0) continue;
         if (!op.aligned_dst) throw std::invalid_argument("MappedFile::read_direct_batch: null dst");
-        if (!data_ || size_ == 0 || op.aligned_offset_bytes >= size_) {
+        if (size_ == 0 || op.aligned_offset_bytes >= size_) {
             throw std::out_of_range("MappedFile::read_direct_batch: offset past end");
         }
     }

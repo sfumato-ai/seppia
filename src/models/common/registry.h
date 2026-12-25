@@ -50,6 +50,8 @@ struct FootprintProbeInput {
     int drafter_vocab_override = 0;
     gpu::DenseRepackMode dense_repack = gpu::DenseRepackMode::auto_pick;
     std::optional<weights::Policy> weight_policy;
+    std::optional<gpu::HostSnapshot> host;
+    std::optional<std::size_t> vram_budget_bytes;
 };
 
 struct VisionSource {

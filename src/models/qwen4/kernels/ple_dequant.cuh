@@ -84,6 +84,57 @@ __device__ __forceinline__ __nv_bfloat16 ple_dequant_elem(const uint8_t* bp, int
     }
 }
 
+// Explicit switch prevents nvcc from spilling PleUvaView::slice_ptrs to local memory.
+__device__ __forceinline__ const uint8_t* select_uva_slice_ptr(const PleUvaView& view,
+                                                               uint32_t slice) {
+    switch (slice) {
+        case 0: return static_cast<const uint8_t*>(view.slice_ptrs[0]);
+        case 1: return static_cast<const uint8_t*>(view.slice_ptrs[1]);
+        case 2: return static_cast<const uint8_t*>(view.slice_ptrs[2]);
+        case 3: return static_cast<const uint8_t*>(view.slice_ptrs[3]);
+        case 4: return static_cast<const uint8_t*>(view.slice_ptrs[4]);
+        case 5: return static_cast<const uint8_t*>(view.slice_ptrs[5]);
+        case 6: return static_cast<const uint8_t*>(view.slice_ptrs[6]);
+        case 7: return static_cast<const uint8_t*>(view.slice_ptrs[7]);
+        case 8: return static_cast<const uint8_t*>(view.slice_ptrs[8]);
+        case 9: return static_cast<const uint8_t*>(view.slice_ptrs[9]);
+        case 10: return static_cast<const uint8_t*>(view.slice_ptrs[10]);
+        case 11: return static_cast<const uint8_t*>(view.slice_ptrs[11]);
+        case 12: return static_cast<const uint8_t*>(view.slice_ptrs[12]);
+        case 13: return static_cast<const uint8_t*>(view.slice_ptrs[13]);
+        case 14: return static_cast<const uint8_t*>(view.slice_ptrs[14]);
+        case 15: return static_cast<const uint8_t*>(view.slice_ptrs[15]);
+        default: return nullptr;
+    }
+}
+
+__device__ __forceinline__ std::uintptr_t resolve_uva_row_addr(const PleUvaView& view,
+                                                               uint64_t row_id,
+                                                               std::size_t row_bytes) {
+    if (row_id >= view.total_rows) return 0;
+    if (view.slice_count == 1u) {
+        const auto* const base = static_cast<const uint8_t*>(view.slice_ptrs[0]);
+        return base != nullptr ? reinterpret_cast<std::uintptr_t>(base + row_id * row_bytes) : 0;
+    }
+    const uint32_t slice = static_cast<uint32_t>(row_id >> view.row_shift);
+    if (slice >= view.slice_count) return 0;
+    const uint8_t* const base = select_uva_slice_ptr(view, slice);
+    if (base == nullptr) return 0;
+    const uint64_t local_row = row_id & view.row_mask;
+    return reinterpret_cast<std::uintptr_t>(base + local_row * row_bytes);
+}
+
+inline bool all_uva_slices_aligned4(const PleUvaView& view) noexcept {
+    if (!view.active()) return false;
+    for (uint32_t s = 0; s < view.slice_count; ++s) {
+        if (view.slice_ptrs[s] == nullptr ||
+            (reinterpret_cast<std::uintptr_t>(view.slice_ptrs[s]) & 3u) != 0u) {
+            return false;
+        }
+    }
+    return true;
+}
+
 template <class Dispatcher>
 inline bool dispatch_ple_uva_storage(weights::Storage storage, Dispatcher&& fn) {
     switch (storage) {
