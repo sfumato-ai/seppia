@@ -187,7 +187,7 @@ def build_host_cases(d: Path) -> list[Case]:
         Case("B10", "B.DiskIO", "Large buffered write + fsync hitting SSD", ["--max-write-mb", "10"],
              write_sync(d / "B10.bin", 28, "B"), ("max-write-mb",), check=lambda x: f"write={x['runs'][0]['write_mb']} MB"),
         Case("B11", "B.DiskIO", "O_SYNC synchronous write storm", ["--max-write-mb", "4", "--max-syscw", "100"],
-             f"import os\nfd=os.open({str(d/'B11.bin')!r},os.O_CREAT|os.O_WRONLY|os.O_TRUNC|os.O_SYNC,0o600)\nblk=b'C'*65536\nfor _ in range(160): os.write(fd,blk)\nos.close(fd)",
+             f"import os, time\nfd=os.open({str(d/'B11.bin')!r},os.O_CREAT|os.O_WRONLY|os.O_TRUNC|os.O_SYNC,0o600)\nblk=b'C'*65536\nfor _ in range(160): os.write(fd,blk)\nos.close(fd); time.sleep(0.05)",
              ("max-write-mb", "max-syscw"), check=lambda x: f"write={x['runs'][0]['write_mb']} MB syscw={x['runs'][0]['syscw']}"),
         Case("B12", "B.DiskIO", "O_DIRECT aligned write storm", ["--max-write-mb", "6"],
              f"import mmap, os, time\nfd=os.open({str(d/'B12.bin')!r},os.O_CREAT|os.O_WRONLY|os.O_TRUNC|os.O_DIRECT,0o600)\nb=mmap.mmap(-1,1<<20); b[:]=b'D'*(1<<20)\nfor _ in range(16): os.write(fd,b)\nos.close(fd); b.close(); time.sleep(0.05)",

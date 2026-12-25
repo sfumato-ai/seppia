@@ -3546,7 +3546,7 @@ void test_prepare_graph_per_slot_bucket_scaling() {
                    graph_1.cards[0].scratch_and_graph_bytes + 48 * k_mib);
 
     std::size_t prev_graph_delta = 0;
-    for (const auto [slots, extra_buckets] :
+    for (const auto& [slots, extra_buckets] :
          std::array<std::pair<int, std::size_t>, 5>{{{1, 0}, {2, 1}, {4, 2}, {8, 3}, {12, 4}}}) {
         const gpu::MemoryPlan with_g = plan_for(slots, true, false);
         const gpu::MemoryPlan without_g = plan_for(slots, false, false);
