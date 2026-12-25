@@ -3502,8 +3502,10 @@ void test_p0_serve_tsan_shutdown_and_concurrent_close() {
         for (int round = 0; round < 6; ++round) {
             serve::RouterOptions ropts;
             ropts.max_loaded_models = 1;
+#ifndef _WIN32
             ropts.ram_park_budget_bytes = std::size_t{1} << 28;
             ropts.park_monitor_interval_ms = 5;
+#endif
             serve::ModelSpec spec;
             spec.id = "close-race-model";
             spec.device_indices = {0};
@@ -3513,7 +3515,9 @@ void test_p0_serve_tsan_shutdown_and_concurrent_close() {
                 FakeConfig cfg;
                 cfg.model_id = s.id;
                 cfg.max_ctx_tokens = 2048;
+#ifndef _WIN32
                 cfg.supports_ram_park = true;
+#endif
                 return serve::LoadedModel{std::make_unique<FakeEngine>(std::move(cfg)), fmt};
             });
             SEPPIA_TEST_CHECK(router.load("close-race-model").ok());
