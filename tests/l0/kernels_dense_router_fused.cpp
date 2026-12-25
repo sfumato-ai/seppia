@@ -1,4 +1,4 @@
-#include "l0_common.h"
+#include "l0_harness.h"
 
 #include "kernels/dense/dense.h"
 #include "kernels/moe/moe.h"
@@ -808,7 +808,7 @@ void test_small_sm_gates_router_occupancy_guard(const GpuContext& ctx) {
 }  // namespace
 
 int main() {
-    if (skip_without_gpu()) return seppia::test::k_skip_code;
+    if (!require_gpu()) return seppia::test::k_skip_code;
     return seppia::test::run("kernels_dense_router_fused", [] {
         GpuContext ctx;
         test_standalone_topk_edge_cases(ctx);

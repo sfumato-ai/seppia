@@ -1777,6 +1777,17 @@ def test_empty_tree_fails_closed() -> None:
         assert counts["kernel_files"] == 0
 
 
+def test_dynamic_runtime_families_model_leak() -> None:
+    with tempfile.TemporaryDirectory(prefix="perf_lint_dynfam_") as td:
+        root = Path(td)
+        (root / "CMakeLists.txt").write_text("set(SEPPIA_RUNTIME_FAMILIES zebra)\n", encoding="utf-8")
+        nn_dir = root / "src" / "nn"
+        nn_dir.mkdir(parents=True, exist_ok=True)
+        (nn_dir / "leak.cpp").write_text("bool f() { return is_zebra(x); }\n", encoding="utf-8")
+        findings, _ = perf_lint.scan_tree(root, check_stale_allowlists=False)
+        assert any(f.rule == "model-leak-identifier" and "zebra" in f.message for f in findings), findings
+
+
 def test_live_repo_clean() -> None:
     findings, counts = perf_lint.scan_tree(perf_lint.ROOT)
     assert not findings, f"live repo has perf_lint findings: {findings}"
@@ -1819,8 +1830,9 @@ def main() -> int:
     test_s12_zero_floor_vram_query_and_nn_static_gpu_buffer()
     test_raw_memcpy_batch()
     test_empty_tree_fails_closed()
+    test_dynamic_runtime_families_model_leak()
     test_live_repo_clean()
-    print("PASS test_perf_lint (36/36)")
+    print("PASS test_perf_lint (37/37)")
     return 0
 
 

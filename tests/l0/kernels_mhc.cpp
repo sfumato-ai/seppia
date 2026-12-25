@@ -1,4 +1,4 @@
-#include "l0_common.h"
+#include "l0_harness.h"
 
 #include "core/graph.h"
 #include "kernels/norm/mhc.h"
@@ -332,7 +332,7 @@ int main(int argc, char** argv) {
     for (int i = 1; i < argc; ++i) {
         if (std::string_view(argv[i]) == "--fast") fast = true;
     }
-    if (skip_without_gpu()) return seppia::test::k_skip_code;
+    if (!require_gpu()) return seppia::test::k_skip_code;
     GpuContext ctx;
     VramScope vram;
     test_mhc_oracles_and_mutations(ctx, fast);

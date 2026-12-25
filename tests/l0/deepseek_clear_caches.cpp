@@ -1,7 +1,7 @@
 #include "core/capacity.h"
 #include "core/convert.h"
 #include "core/memory.h"
-#include "l0_common.h"
+#include "l0_harness.h"
 #include "models/common/registry.h"
 #include "models/deepseek/arch.h"
 #include "models/deepseek/deepseek.h"
@@ -404,7 +404,7 @@ void test_deepseek_paged_decode_across_page_boundaries_and_batch_identity(const 
 }  // namespace
 
 int main() {
-    if (skip_without_gpu()) return seppia::test::k_skip_code;
+    if (!require_gpu()) return seppia::test::k_skip_code;
     return seppia::test::run("deepseek_clear_caches", [] {
         GpuContext gpu;
         test_deepseek_clear_caches_preserves_state_and_prefill_n32_no_uaf(gpu);

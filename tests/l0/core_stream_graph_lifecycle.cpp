@@ -1,4 +1,4 @@
-#include "l0_common.h"
+#include "l0_harness.h"
 
 #include "core/capacity.h"
 #include "core/cuda_check.h"
@@ -187,7 +187,7 @@ void test_gpu_read_preserves_device() {
 }  // namespace
 
 int main() {
-    if (skip_without_gpu()) return seppia::test::k_skip_code;
+    if (!require_gpu()) return seppia::test::k_skip_code;
     return seppia::test::run("core_stream_graph_lifecycle", [] {
         GpuContext ctx;
         VramScope vram;

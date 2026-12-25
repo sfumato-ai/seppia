@@ -1,5 +1,5 @@
 #include "l0_q8.h"
-#include "l0_quant_helpers.h"
+#include "l0_harness.h"
 
 #include "core/arena.h"
 #include "core/perf.h"
@@ -1561,7 +1561,7 @@ void test_v26_flashinfer_8corner_adversarial_activations(const gpu::Facts& facts
 }  // namespace
 
 int main(int argc, char** argv) {
-    if (skip_without_gpu()) return seppia::test::k_skip_code;
+    if (!require_gpu()) return seppia::test::k_skip_code;
     bool fast = false;
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--fast") == 0) fast = true;

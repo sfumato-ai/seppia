@@ -1,4 +1,4 @@
-#include "l0_common.h"
+#include "l0_harness.h"
 
 #include "core/graph.h"
 #include "kernels/attn/mla.h"
@@ -141,15 +141,15 @@ void test_compress_rollback_and_tap_ring(GpuContext& ctx) {
     for (auto& v : seq_lat) v = f32_to_bf16(static_cast<float>(rng.normal() * 0.3));
     DeviceArray<uint16_t> seq_dev(seq_lat);
 
-    DeviceArray<float> st_kv_a(static_cast<std::size_t>(dim));
-    DeviceArray<float> st_sc_a(1u);
-    DeviceArray<int32_t> st_v_a(1u);
-    DeviceArray<uint8_t> comp_a(8u * 288u);
+    auto st_kv_a = DeviceArray<float>::zeroed(static_cast<std::size_t>(dim));
+    auto st_sc_a = DeviceArray<float>::zeroed(1u);
+    auto st_v_a = DeviceArray<int32_t>::zeroed(1u);
+    auto comp_a = DeviceArray<uint8_t>::zeroed(8u * 288u);
 
-    DeviceArray<float> st_kv_b(static_cast<std::size_t>(dim));
-    DeviceArray<float> st_sc_b(1u);
-    DeviceArray<int32_t> st_v_b(1u);
-    DeviceArray<uint8_t> comp_b(8u * 288u);
+    auto st_kv_b = DeviceArray<float>::zeroed(static_cast<std::size_t>(dim));
+    auto st_sc_b = DeviceArray<float>::zeroed(1u);
+    auto st_v_b = DeviceArray<int32_t>::zeroed(1u);
+    auto comp_b = DeviceArray<uint8_t>::zeroed(8u * 288u);
     DeviceArray<uint16_t> scratch_out(8u * dim);
     DeviceArray<float> scratch_kv(static_cast<std::size_t>(dim));
     DeviceArray<float> scratch_sc(1u);
@@ -258,7 +258,7 @@ int main(int argc, char** argv) {
     for (int i = 1; i < argc; ++i) {
         if (std::string_view(argv[i]) == "--fast") fast = true;
     }
-    if (skip_without_gpu()) return seppia::test::k_skip_code;
+    if (!require_gpu()) return seppia::test::k_skip_code;
     GpuContext ctx;
     VramScope vram;
     test_markov_conf_and_gumbel(ctx, fast);

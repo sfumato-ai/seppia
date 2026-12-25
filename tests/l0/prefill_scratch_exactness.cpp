@@ -1,4 +1,4 @@
-#include "l0_common.h"
+#include "l0_harness.h"
 
 #include "core/arena.h"
 #include "core/cuda_check.h"
@@ -143,7 +143,7 @@ void test_prefill_scratch_exactness_gpu(const GpuContext& ctx) {
 }  // namespace
 
 int main() {
-    if (skip_without_gpu()) return seppia::test::k_skip_code;
+    if (!require_gpu()) return seppia::test::k_skip_code;
     return seppia::test::run("prefill_scratch_exactness", [] {
         GpuContext ctx;
         test_prefill_scratch_exactness_gpu(ctx);

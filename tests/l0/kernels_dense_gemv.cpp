@@ -1,5 +1,5 @@
 #include "l0_q8.h"
-#include "l0_quant_helpers.h"
+#include "l0_harness.h"
 
 #include "core/arena.h"
 #include "core/convert.h"
@@ -3730,7 +3730,7 @@ int main(int argc, char** argv) {
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--fast") == 0) fast_mode = true;
     }
-    if (skip_without_gpu()) return seppia::test::k_skip_code;
+    if (!require_gpu()) return seppia::test::k_skip_code;
     return seppia::test::run("kernels_dense_gemv", [fast_mode] {
         using F = weights::DenseFormat;
         GpuContext ctx;

@@ -1,5 +1,4 @@
-#include "l0_common.h"
-#include "l0_quant_helpers.h"
+#include "l0_harness.h"
 
 #include "kernels/common/s8tc_moe_layout.h"
 #include "kernels/moe/cache.h"
@@ -360,7 +359,7 @@ void test_spilled_nongated_gguf_formats(const GpuContext& ctx) {
 
         const auto ws_req = ref_moe.workspace_bytes(1, k_prefill_tokens);
         DeviceArray<uint8_t> d_moe_ws(std::max<std::size_t>(ws_req.scratch_bytes, 4096u));
-        DeviceArray<uint32_t> d_ctr_ws(
+        auto d_ctr_ws = DeviceArray<uint32_t>::zeroed(
             std::max<std::size_t>(ws_req.counter_bytes / sizeof(uint32_t), 64u));
         const kmoe::Workspace kws{d_moe_ws.get(), d_moe_ws.bytes(), d_ctr_ws.get(),
                                   d_ctr_ws.bytes()};
@@ -965,7 +964,7 @@ void test_inkling2_outer_factor_experts(const GpuContext& ctx) {
 }  // namespace
 
 int main() {
-    if (skip_without_gpu()) return seppia::test::k_skip_code;
+    if (!require_gpu()) return seppia::test::k_skip_code;
     return seppia::test::run("kernels_moe_iq_dp4a", [] {
         GpuContext ctx;
         const weights::ExpertFormat fmts[] = {

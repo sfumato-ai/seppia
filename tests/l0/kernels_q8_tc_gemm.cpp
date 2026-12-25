@@ -1,4 +1,4 @@
-#include "l0_quant_helpers.h"
+#include "l0_harness.h"
 
 #include "core/convert.h"
 #include "kernels/dense/dense.h"
@@ -288,7 +288,7 @@ bool test_nn_linear_multi_chunk_tail_and_sibling(const GpuContext& ctx, Rng& rng
 
 int main(int argc, char** argv) {
     const bool fast = (argc > 1 && std::strcmp(argv[1], "--fast") == 0);
-    if (skip_without_gpu()) return seppia::test::k_skip_code;
+    if (!require_gpu()) return seppia::test::k_skip_code;
     return seppia::test::run("kernels_q8_tc_gemm", [&] {
         GpuContext ctx;
         Rng rng(20261218u);

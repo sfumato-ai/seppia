@@ -1,4 +1,4 @@
-#include "l0_common.h"
+#include "l0_harness.h"
 
 #include "core/arena.h"
 #include "core/capacity.h"
@@ -1618,7 +1618,7 @@ int main(int argc, char** argv) {
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--fast") == 0) fast_mode = true;
     }
-    if (skip_without_gpu()) return seppia::test::k_skip_code;
+    if (!require_gpu()) return seppia::test::k_skip_code;
     return seppia::test::run("vmm_elastic_roundtrip", [fast_mode] {
         GpuContext ctx;
         test_remapped_recovery(ctx);

@@ -1,0 +1,283 @@
+#!/usr/bin/env python3
+"""Shared fail-closed verification gate primitives for seppia CI & local gates."""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+
+CONSERVED_CTEST_LABELS: frozenset[str] = frozenset(
+    {"cpu", "mt", "l0", "sanitizer_kernel", "sanitizer_lifecycle"}
+)
+SANITIZER_KERNEL_LABEL = "sanitizer_kernel"
+SANITIZER_LIFECYCLE_LABEL = "sanitizer_lifecycle"
+
+VALID_SANITIZER_TOOLS: tuple[str, ...] = ("memcheck", "synccheck", "racecheck", "initcheck")
+SANITIZER_KERNEL_TOOLS: tuple[str, ...] = ("memcheck", "synccheck", "racecheck", "initcheck")
+SANITIZER_LIFECYCLE_TOOLS: tuple[str, ...] = ("memcheck", "initcheck")
+
+SANITIZER_SUMMARY_RE = re.compile(
+    r"(?:ERROR SUMMARY|RACECHECK SUMMARY|SYNCCHECK SUMMARY|INITCHECK SUMMARY):.*"
+)
+SANITIZER_ZERO_ERRORS_RE = re.compile(
+    r"(?:ERROR|RACECHECK|SYNCCHECK|INITCHECK)\s+SUMMARY:\s*0\s+(?:errors?|hazards?)\b",
+    re.IGNORECASE,
+)
+
+LEDGER_ENV_VAR = "SEPPIA_MATRIX_LEDGER_DIR"
+LEDGER_FILENAME_RE = re.compile(r"^(?P<test>[A-Za-z0-9_.-]+)\.(?P<pid>\d+)\.jsonl$")
+VALID_POSITIVE_ORACLES: frozenset[str] = frozenset(
+    {"fp64_oracle", "zero_ulp", "state_conservation", "roundtrip", "golden_wire"}
+)
+VALID_NEGATIVE_REJECTIONS: frozenset[str] = frozenset(
+    {"exception", "http_status", "exit_code", "perf_note"}
+)
+
+_RUNTIME_FAMILIES_RE = re.compile(
+    r"\bset\s*\(\s*SEPPIA_RUNTIME_FAMILIES\b([^)]*)\)", re.DOTALL
+)
+_SKIPPED_LOG_RE = re.compile(r"\*\*\*Skipped|Not Run|did not run")
+_PASSED_LINE_RE = re.compile(r"   Passed\s+\d")
+
+
+def fmt_cmd(cmd: list[str]) -> str:
+    return " ".join(shlex.quote(c) for c in cmd)
+
+
+def ctest_cfg_flags(build_dir: Path) -> list[str]:
+    cache = build_dir / "CMakeCache.txt"
+    if cache.is_file() and re.search(
+        r"^CMAKE_CONFIGURATION_TYPES:[^=]*=\S+", cache.read_text(errors="replace"), re.M
+    ):
+        return ["-C", "Release"]
+    if os.name == "nt" and (build_dir / "Release").is_dir():
+        return ["-C", "Release"]
+    return []
+
+
+def default_ctest_jobs() -> int:
+    return max(1, os.cpu_count() or 1)
+
+
+def discover_ctest_json(
+    build_dir: Path,
+    label: str | None = None,
+    ctest_bin: str = "ctest",
+) -> list[dict]:
+    cmd = [ctest_bin, "--test-dir", str(build_dir), *ctest_cfg_flags(build_dir), "--show-only=json-v1"]
+    if label:
+        cmd += ["-L", label]
+    proc = subprocess.run(
+        cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
+    if proc.returncode != 0:
+        detail = proc.stderr.strip() or proc.stdout.strip()
+        raise RuntimeError(f"ctest discovery failed (rc={proc.returncode}): {detail}")
+    try:
+        payload = json.loads(proc.stdout)
+    except json.JSONDecodeError as exc:
+        raise RuntimeError(f"invalid JSON from ctest --show-only=json-v1: {exc}") from exc
+    tests = payload.get("tests")
+    if not isinstance(tests, list):
+        raise RuntimeError("ctest --show-only=json-v1 returned non-list 'tests'")
+    return tests
+
+
+def verify_ctest_zero_skip_log(
+    log: str,
+    expected: int,
+    repeat: int = 1,
+    label: str = "",
+) -> tuple[bool, str]:
+    if expected <= 0:
+        return False, f"expected > 0 '{label}' tests, got {expected}"
+    if repeat <= 0:
+        return False, f"repeat must be >= 1, got {repeat}"
+    lines = log.splitlines()
+    passed = sum(1 for ln in lines if _PASSED_LINE_RE.search(ln))
+    expected_runs = expected * repeat
+    skipped = bool(_SKIPPED_LOG_RE.search(log))
+    summary_ok = bool(re.search(rf"100% tests passed(, 0 tests failed)? out of {expected}\b", log))
+    if skipped or not summary_ok or passed != expected_runs:
+        return (
+            False,
+            f"expected {expected}/{expected} '{label}' tests passed ({expected_runs} runs) "
+            f"with 0 skipped (counted passed={passed}, skipped={skipped}, summary_ok={summary_ok})",
+        )
+    return True, f"{expected}/{expected} passed ({expected_runs} runs, 0 skipped)"
+
+
+def ctest_zero_skip(
+    build_dir: Path,
+    label: str,
+    filt: str | None = None,
+    repeat: int = 1,
+    hide_gpu: bool = False,
+    jobs: int | None = None,
+    env_extra: dict[str, str] | None = None,
+    ctest_bin: str = "ctest",
+    cwd: Path | None = None,
+) -> None:
+    work_dir = cwd or ROOT
+    cfg = ctest_cfg_flags(build_dir)
+    list_cmd = [ctest_bin, "--test-dir", str(build_dir), *cfg, "-L", label, "-N"]
+    if filt:
+        list_cmd += ["-R", filt]
+    list_proc = subprocess.run(
+        list_cmd,
+        cwd=work_dir,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
+    if list_proc.returncode != 0:
+        print(
+            f"\nGATE FAILED: ctest -N failed (rc={list_proc.returncode}): "
+            f"{list_proc.stderr.strip() or list_proc.stdout.strip()}",
+            file=sys.stderr,
+        )
+        raise SystemExit(1)
+    m = re.search(r"Total Tests:\s*(\d+)", list_proc.stdout)
+    expected = int(m.group(1)) if m else 0
+    if expected <= 0:
+        print(
+            f"\nGATE FAILED: 0 tests matched label '{label}' (cmd: {fmt_cmd(list_cmd)})",
+            file=sys.stderr,
+        )
+        raise SystemExit(1)
+
+    n_jobs = default_ctest_jobs() if jobs is None else max(1, jobs)
+    cmd = [
+        ctest_bin,
+        "--test-dir",
+        str(build_dir),
+        *cfg,
+        "-L",
+        label,
+        "--no-tests=error",
+        "--output-on-failure",
+    ]
+    if n_jobs > 1:
+        cmd += ["-j", str(n_jobs)]
+    if filt:
+        cmd += ["-R", filt]
+    if repeat > 1:
+        cmd += ["--repeat", f"until-fail:{repeat}"]
+
+    env = os.environ.copy()
+    if env_extra:
+        env.update(env_extra)
+    if "LSAN_OPTIONS" in env:
+        parts = []
+        for token in env["LSAN_OPTIONS"].split(":"):
+            if token.startswith("suppressions="):
+                raw_path = token[len("suppressions="):]
+                p = Path(raw_path)
+                if not p.is_absolute() and (work_dir / p).is_file():
+                    token = f"suppressions={(work_dir / p).resolve()}"
+            parts.append(token)
+        env["LSAN_OPTIONS"] = ":".join(parts)
+    if hide_gpu:
+        env["CUDA_VISIBLE_DEVICES"] = ""
+        print(f'\n==> CUDA_VISIBLE_DEVICES="" {fmt_cmd(cmd)}', flush=True)
+    else:
+        print(f"\n==> {fmt_cmd(cmd)}", flush=True)
+
+    proc = subprocess.Popen(
+        cmd,
+        cwd=work_dir,
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
+    lines: list[str] = []
+    assert proc.stdout is not None
+    for line in proc.stdout:
+        sys.stdout.write(line)
+        sys.stdout.flush()
+        lines.append(line)
+    rc = proc.wait()
+    log = "".join(lines)
+    if rc != 0:
+        print(f"\nGATE FAILED (exit {rc}): {fmt_cmd(cmd)}", file=sys.stderr, flush=True)
+        raise SystemExit(rc)
+
+    ok, detail = verify_ctest_zero_skip_log(log, expected, repeat=repeat, label=label)
+    if not ok:
+        print(f"\nGATE FAILED: {detail}", file=sys.stderr)
+        raise SystemExit(1)
+
+
+def extract_sanitizer_summary(output: str) -> str:
+    matches = SANITIZER_SUMMARY_RE.findall(output)
+    return matches[-1].strip() if matches else ""
+
+
+def verify_sanitizer_output(
+    returncode: int,
+    output: str,
+    skip_return_code: int = 77,
+) -> tuple[str, str]:
+    summary = extract_sanitizer_summary(output)
+    if returncode == 0:
+        if not summary or not SANITIZER_ZERO_ERRORS_RE.search(summary):
+            return "FAIL", summary or "missing compute-sanitizer 0-error summary"
+        return "PASS", summary
+    if returncode == skip_return_code:
+        return "SKIP", summary or f"process exited with skip code {skip_return_code}"
+    return "FAIL", summary or f"non-zero exit code {returncode}"
+
+
+def evaluate_sanitizer_totals(passed: int, skipped: int, failed: int) -> bool:
+    """Fail closed if any sanitizer run failed, skipped, or 0 runs passed."""
+    return failed == 0 and skipped == 0 and passed > 0
+
+
+def parse_runtime_families(cmake_path: Path | None = None) -> tuple[str, ...]:
+    path = cmake_path or (ROOT / "CMakeLists.txt")
+    if not path.is_file():
+        raise RuntimeError(f"CMakeLists.txt not found at {path}")
+    raw = path.read_text(encoding="utf-8", errors="replace")
+    no_comments = re.sub(r"#[^\n]*", "", raw)
+    m = _RUNTIME_FAMILIES_RE.search(no_comments)
+    if not m:
+        raise RuntimeError(f"set(SEPPIA_RUNTIME_FAMILIES ...) not found in {path}")
+    fams = tuple(tok.strip('"') for tok in m.group(1).split() if tok.strip('"'))
+    if not fams:
+        raise RuntimeError(f"SEPPIA_RUNTIME_FAMILIES is empty in {path}")
+    return fams
+
+
+def reset_matrix_ledger_dir(ledger_dir: Path) -> Path:
+    if ledger_dir.exists():
+        shutil.rmtree(ledger_dir)
+    ledger_dir.mkdir(parents=True, exist_ok=True)
+    return ledger_dir
+
+
+def write_ledger_record(ledger_dir: Path, test_name: str, record: dict) -> Path:
+    ledger_dir.mkdir(parents=True, exist_ok=True)
+    safe_name = re.sub(r"[^A-Za-z0-9_.-]+", "_", test_name)
+    out_path = ledger_dir / f"{safe_name}.{os.getpid()}.jsonl"
+    line = json.dumps(record, sort_keys=True) + "\n"
+    with out_path.open("a", encoding="utf-8") as fh:
+        fh.write(line)
+    return out_path

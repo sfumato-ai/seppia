@@ -1,4 +1,4 @@
-#include "test_gpu_utils.h"
+#include "l0_harness.h"
 
 #include "core/arena.h"
 #include "kernels/dense/dense.h"
@@ -36,7 +36,7 @@ struct HeadWs {
     explicit HeadWs(int max_m) {
         const head::WorkspaceBytes wb = head::workspace_bytes(max_m);
         scratch = DeviceArray<uint8_t>(wb.scratch_bytes);
-        counters = DeviceArray<uint32_t>(wb.counter_bytes / sizeof(uint32_t));
+        counters = DeviceArray<uint32_t>::zeroed(wb.counter_bytes / sizeof(uint32_t));
     }
 
     head::Workspace view() {
@@ -791,7 +791,7 @@ bool test_penalties_bias_and_counts(GpuContext& ctx, Rng& rng) {
     const std::vector<int32_t> h_draft = {42, 99, 42};
     const std::vector<int32_t> inc_toks = {7, 42, 42, 42, 1025, 1025, 500}, dec_toks = {500, 500, 500};
 
-    DeviceArray<uint32_t> d_counts(k_v);
+    auto d_counts = DeviceArray<uint32_t>::zeroed(k_v);
     DeviceArray<int32_t> d_inc(inc_toks), d_dec(dec_toks), d_draft(h_draft);
     head::update_token_counts(d_counts.get(), d_inc.get(), static_cast<int>(inc_toks.size()), 1, k_v, ctx.stream.get());
     head::update_token_counts(d_counts.get(), d_dec.get(), static_cast<int>(dec_toks.size()), -1, k_v, ctx.stream.get());
@@ -2207,7 +2207,7 @@ bool test_lm_head_vocab_strip_rows256(const GpuContext& ctx, Rng& rng, bool fast
 }  // namespace
 
 int main(int argc, char** argv) {
-    if (skip_without_gpu()) return seppia::test::k_skip_code;
+    if (!require_gpu()) return seppia::test::k_skip_code;
     bool fast = false;
     for (int i = 1; i < argc; ++i) {
         if (std::string_view(argv[i]) == "--fast") fast = true;

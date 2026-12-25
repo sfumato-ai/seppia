@@ -19,6 +19,10 @@ from pathlib import Path, PurePosixPath
 from typing import NamedTuple
 
 ROOT = Path(__file__).resolve().parent.parent
+_SCRIPTS_DIR = Path(__file__).resolve().parent
+if str(_SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(_SCRIPTS_DIR))
+import gate_contract as _gate_contract  # noqa: E402
 SCAN_ROOTS = (ROOT / "src", ROOT / "include")
 
 HOT_DIRS = (
@@ -313,26 +317,48 @@ LAYER_INCLUDE_LEAK_RE = {
     "text": re.compile(r'#\s*include\s*["<](?:kernels/|lora/|nn/|models/|engine/|serve/|cli/)'),
     "common": re.compile(r'#\s*include\s*["<](?:models/(?!common/)|engine/|serve/|cli/)'),
 }
-MODEL_PRED_LEAK_RE = re.compile(
-    r"\b(?:is|has)_(?:inkling\w*|qwen\w*|dspark\w*|llama\w*|gemma\w*|deepseek\w*|minimax\w*|nemochonk\w*|mistral\w*|muse\w*)\s*(?:\(|=)",
-    re.IGNORECASE,
+_BASE_MODEL_LEAK_FAMILIES: tuple[str, ...] = (
+    "inkling", "qwen", "dspark", "llama", "deepseek", "minimax", "nemochonk", "mistral",
 )
-MODEL_NAME_LEAK_RE = re.compile(
-    r"(?<![A-Za-z0-9])("
-    r"inkling\w*|qwen\w*|dspark\w*|llama\w*|gemma(?:[0-9_]\w*)?|deepseek\w*|minimax\w*|nemochonk\w*|mistral\w*|muse(?:[0-9_]\w*)?|"
-    r"unused_200054|content_model_end_sampling|content_invoke_tool\w*"
-    r")(?![A-Za-z0-9])",
-    re.IGNORECASE,
-)
-TEXT_MODEL_NAME_LEAK_RE = re.compile(
-    r"(?<![A-Za-z0-9])("
-    r"inkling\w*|qwen4\w*|dspark\w*|llama\w*|gemma(?:[0-9_]\w*)?|deepseek\w*|minimax\w*|nemochonk\w*|mistral\w*|muse(?:[0-9_]\w*)?|"
-    r"unused_200054|content_model_end_sampling|content_invoke_tool\w*|"
-    r"message_model|message_user|message_system|message_tool|end_message|"
-    r"im_start|im_end|image_pad|\[TOOL_CALLS\]|\[CALL_ID\]|\[ARGS\]"
-    r")(?![A-Za-z0-9])",
-    re.IGNORECASE,
-)
+
+
+def build_model_leak_regexes(
+    root: Path | None = None,
+) -> tuple[re.Pattern[str], re.Pattern[str], re.Pattern[str]]:
+    fams = list(_BASE_MODEL_LEAK_FAMILIES)
+    if root is not None:
+        cm = root / "CMakeLists.txt"
+        if cm.is_file():
+            try:
+                for fam in _gate_contract.parse_runtime_families(cm):
+                    if fam not in fams and not any(fam.startswith(b) for b in (*fams, "gemma", "muse")):
+                        fams.append(fam)
+            except RuntimeError:
+                pass
+    pred_alts = "|".join(f"{re.escape(f)}\\w*" for f in (*fams, "gemma", "muse"))
+    name_alts = "|".join(f"{re.escape(f)}\\w*" for f in fams)
+    pred_re = re.compile(rf"\b(?:is|has)_(?:{pred_alts})\s*(?:\(|=)", re.IGNORECASE)
+    name_re = re.compile(
+        rf"(?<![A-Za-z0-9])({name_alts}|gemma(?:[0-9_]\w*)?|muse(?:[0-9_]\w*)?|"
+        r"unused_200054|content_model_end_sampling|content_invoke_tool\w*"
+        r")(?![A-Za-z0-9])",
+        re.IGNORECASE,
+    )
+    text_alts = "|".join(
+        f"{re.escape(f)}\\w*" for f in [x for x in fams if x != "qwen"] + ["qwen4"]
+    )
+    text_re = re.compile(
+        rf"(?<![A-Za-z0-9])({text_alts}|gemma(?:[0-9_]\w*)?|muse(?:[0-9_]\w*)?|"
+        r"unused_200054|content_model_end_sampling|content_invoke_tool\w*|"
+        r"message_model|message_user|message_system|message_tool|end_message|"
+        r"im_start|im_end|image_pad|\[TOOL_CALLS\]|\[CALL_ID\]|\[ARGS\]"
+        r")(?![A-Za-z0-9])",
+        re.IGNORECASE,
+    )
+    return pred_re, name_re, text_re
+
+
+MODEL_PRED_LEAK_RE, MODEL_NAME_LEAK_RE, TEXT_MODEL_NAME_LEAK_RE = build_model_leak_regexes(ROOT)
 
 MODEL_HOT_BASENAMES = frozenset(
     {"forward.cpp", "batch.cpp", "spec.cpp", "mtp.cpp", "mtp_slots.cpp", "slots.cpp", "decode.cpp", "prefill.cpp"}
@@ -2344,6 +2370,7 @@ def scan_file(
     comment_free: str | None = None,
     masked: str | None = None,
     host_target_files: frozenset[str] | None = None,
+    leak_regexes: tuple[re.Pattern[str], re.Pattern[str], re.Pattern[str]] | None = None,
 ) -> list[Finding]:
     rel = path.relative_to(root).as_posix()
     if lines is None or comment_free is None or masked is None:
@@ -2404,7 +2431,7 @@ def scan_file(
                     Finding(rel, ln, "layer-include-leak", f"forbidden upper-layer include '{m.group(0).strip()}' in {layer}")
                 )
         if is_model_leak_checked:
-            if hit := _find_model_leak_line_hit(rel, ln, no_comment, is_text, layer):
+            if hit := _find_model_leak_line_hit(rel, ln, no_comment, is_text, layer, leak_regexes):
                 model_leak_hits.append(hit)
         if DEVICE_SYNC_RE.search(code):
             out.append(Finding(rel, ln, "device-sync", "cudaDeviceSynchronize() stalls all GPU streams"))
@@ -2665,16 +2692,32 @@ def find_silent_skip_test_loops(rel: str, masked: str, raw_lines: list[str]) -> 
     return findings
 
 
-def _find_model_leak_line_hit(rel: str, ln: int, no_comment: str, is_text: bool, layer: str | None) -> Finding | None:
-    if m := MODEL_PRED_LEAK_RE.search(no_comment):
+def _find_model_leak_line_hit(
+    rel: str,
+    ln: int,
+    no_comment: str,
+    is_text: bool,
+    layer: str | None,
+    leak_regexes: tuple[re.Pattern[str], re.Pattern[str], re.Pattern[str]] | None = None,
+) -> Finding | None:
+    pred_re, base_name_re, text_name_re = (
+        leak_regexes if leak_regexes is not None else (MODEL_PRED_LEAK_RE, MODEL_NAME_LEAK_RE, TEXT_MODEL_NAME_LEAK_RE)
+    )
+    if m := pred_re.search(no_comment):
         return Finding(rel, ln, "model-leak-identifier", f"model-specific predicate '{m.group(0).strip()}' in {layer}")
-    name_re = TEXT_MODEL_NAME_LEAK_RE if is_text else MODEL_NAME_LEAK_RE
+    name_re = text_name_re if is_text else base_name_re
     if m := name_re.search(no_comment):
         return Finding(rel, ln, "model-leak-identifier", f"model-specific identifier/key '{m.group(1)}' in {layer}")
     return None
 
 
-def _count_model_leak_hits(rel: str, lines: list[str], cf_lines: list[str], mk_lines: list[str]) -> int:
+def _count_model_leak_hits(
+    rel: str,
+    lines: list[str],
+    cf_lines: list[str],
+    mk_lines: list[str],
+    leak_regexes: tuple[re.Pattern[str], re.Pattern[str], re.Pattern[str]] | None = None,
+) -> int:
     if not is_model_leak_checked_file(rel):
         return 0
     is_text = rel.startswith(TEXT_DIRS)
@@ -2685,7 +2728,7 @@ def _count_model_leak_hits(rel: str, lines: list[str], cf_lines: list[str], mk_l
         if not code.strip() or is_allowed(lines, idx):
             continue
         nc = cf_lines[idx] if idx < len(cf_lines) else ""
-        if _find_model_leak_line_hit(rel, idx + 1, nc, is_text, layer) is not None:
+        if _find_model_leak_line_hit(rel, idx + 1, nc, is_text, layer, leak_regexes) is not None:
             count += 1
     return count
 
@@ -2730,6 +2773,7 @@ def scan_tree(root: Path = ROOT, check_stale_allowlists: bool | None = None) -> 
             if fn.kind == "__global__":
                 globals_by_name.setdefault(fn.name, []).append(rel_f)
     pdl_globals: set[tuple[str, str]] = set()
+    leak_regexes = build_model_leak_regexes(root)
 
     host_target_files = _load_host_target_files(root)
     findings: list[Finding] = []
@@ -2760,6 +2804,7 @@ def scan_tree(root: Path = ROOT, check_stale_allowlists: bool | None = None) -> 
                 comment_free=cf_by_file.get(rel),
                 masked=masked_by_file.get(rel),
                 host_target_files=host_target_files,
+                leak_regexes=leak_regexes,
             )
         )
 
@@ -2895,6 +2940,7 @@ def scan_tree(root: Path = ROOT, check_stale_allowlists: bool | None = None) -> 
                     raw_lines_by_file[allow_rel],
                     cf_by_file[allow_rel].split("\n"),
                     masked_by_file[allow_rel].split("\n"),
+                    leak_regexes=leak_regexes,
                 )
                 if hits == 0:
                     findings.append(

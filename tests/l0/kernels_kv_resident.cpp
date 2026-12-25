@@ -7,7 +7,7 @@
 #include "kernels/attn/kv_resident.h"
 #include "kernels/common/slot_input.h"
 #include "seppia/kv.h"
-#include "test_gpu_utils.h"
+#include "l0_harness.h"
 #include "test_support.h"
 
 #include <cuda_runtime.h>
@@ -1709,7 +1709,7 @@ int main(int argc, char** argv) {
     for (int i = 1; i < argc; ++i) {
         if (std::string_view(argv[i]) == "--fast") fast = true;
     }
-    if (skip_without_gpu()) return k_skip_code;
+    if (!require_gpu()) return k_skip_code;
     return seppia::test::run("kernels_kv_resident", [fast] {
         GpuContext ctx;
         const std::size_t pins0 = cuda::PinnedHost::total_pinned_bytes();

@@ -1,5 +1,5 @@
 #include "gguf_writer.h"
-#include "l0_common.h"
+#include "l0_harness.h"
 
 #include "core/cuda_check.h"
 #include "core/l2_window.h"
@@ -858,7 +858,7 @@ bool test_qwen4_pack_unpack_slot_metadata_ple_prev(const GpuContext& ctx,
 }  // namespace
 
 int main() {
-    if (skip_without_gpu()) return seppia::test::k_skip_code;
+    if (!require_gpu()) return seppia::test::k_skip_code;
     GpuContext ctx;
     const ModelConfig m = make_synth_qwen4_config();
     const test::TempDir tmp("seppia_qwen4_step_graph_b",

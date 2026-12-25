@@ -201,7 +201,7 @@ class MockRejectDrafter final : public draft::Drafter {
 }  // namespace
 
 int main() {
-    if (skip_without_gpu()) return seppia::test::k_skip_code;
+    if (!require_gpu()) return seppia::test::k_skip_code;
     models::muse_glimmer::register_family();
 
     TempDir tmp("seppia_test_muse_glimmer_contract");

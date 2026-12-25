@@ -9,7 +9,7 @@
 #include "kernels/head/head.h"
 #include "kernels/norm/norm.h"
 #include "kernels/rope/rope.h"
-#include "l0_common.h"
+#include "l0_harness.h"
 #include "models/common/dflash2.h"
 
 #include <cuda_bf16.h>
@@ -3326,7 +3326,7 @@ void test_dflash2_batched_commit_zero_pageable_h2d(GpuContext& ctx) {
 }  // namespace
 
 int main() {
-    if (skip_without_gpu()) return seppia::test::k_skip_code;
+    if (!require_gpu()) return seppia::test::k_skip_code;
     GpuContext ctx;
     cuda::DeviceBuffer q8_ws(seppia::kernels::dense::q8_workspace_bytes());
     seppia::kernels::dense::init_q8_workspace(q8_ws.data(), q8_ws.bytes(), ctx.stream.get());

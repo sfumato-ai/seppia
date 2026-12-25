@@ -22,7 +22,7 @@ using namespace seppia;
 using Json = nlohmann::json;
 
 void test_gpu_telemetry_live_sample() {
-    if (test::skip_without_gpu()) SEPPIA_TEST_SKIP("no CUDA GPU");
+    if (!test::require_gpu()) SEPPIA_TEST_SKIP("no CUDA GPU");
     const auto snap = seppia::serve::telemetry::sample();
     SEPPIA_TEST_CHECK(snap.system.ram_total_bytes > 0);
     if (snap.gpu.util_pct.has_value()) {

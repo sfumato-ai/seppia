@@ -1,4 +1,4 @@
-#include "l0_common.h"
+#include "l0_harness.h"
 
 #include "core/cuda_check.h"
 #include "seppia/draft.h"
@@ -176,7 +176,7 @@ void test_suffix_drafter_c4_slots_and_cuda_checkpoint_roundtrip(const GpuContext
 }  // namespace
 
 int main() {
-    if (skip_without_gpu()) return seppia::test::k_skip_code;
+    if (!require_gpu()) return seppia::test::k_skip_code;
     return seppia::test::run("draft_suffix_and_ckpt", [] {
         GpuContext ctx;
         VramScope vram;

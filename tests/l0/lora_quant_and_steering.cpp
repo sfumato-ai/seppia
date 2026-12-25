@@ -4,7 +4,7 @@
 #include "gguf_writer.h"
 #include "kernels/dense/dense.h"
 #include "l0_q8.h"
-#include "l0_quant_helpers.h"
+#include "l0_harness.h"
 #include "lora/lora.h"
 #include "models/deepseek/engram.h"
 #include "nn/linear.h"
@@ -473,7 +473,7 @@ void test_inkling2_mix_steer_and_ablation(const GpuContext& gpu, Rng& rng) {
 }  // namespace
 
 int main() {
-    if (skip_without_gpu()) return seppia::test::k_skip_code;
+    if (!require_gpu()) return seppia::test::k_skip_code;
     return seppia::test::run("lora_quant_and_steering", [] {
         GpuContext gpu;
         TestQ8Workspace q8_ws(gpu.stream.get());

@@ -238,7 +238,7 @@ void test_case4_max_headroom_no_wraparound_or_overflow() {
 
 int main() {
     seppia::os::set_env("SEPPIA_SIMULATE_WSL2", "1");
-    if (seppia::test::skip_without_gpu()) return 77;
+    if (!seppia::test::require_gpu()) return 77;
     return seppia::test::run("models_kv_resident_wsl2", [] {
         SEPPIA_TEST_CHECK(seppia::os::is_wsl());
         test_case1_wsl2_pinned_slab_happy_path();

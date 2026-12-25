@@ -1,6 +1,6 @@
 #include "dflash2_oracle.h"
 #include "gguf_writer.h"
-#include "l0_common.h"
+#include "l0_harness.h"
 
 #include "core/cuda_check.h"
 #include "core/os.h"
@@ -1533,7 +1533,7 @@ void test_qwen4_164k_int8_runtime_scratch_and_step(const GpuContext& gpu) {
 }  // namespace
 
 int main() {
-    if (skip_without_gpu()) return seppia::test::k_skip_code;
+    if (!require_gpu()) return seppia::test::k_skip_code;
     GpuContext gpu;
     test_qsa_164k_wide_and_tree_select_fused_aux_poisoned(gpu);
     test_qsa_164k_paged_kv_formats_direct_store_and_decode(gpu);

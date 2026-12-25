@@ -1,4 +1,4 @@
-#include "l0_common.h"
+#include "l0_harness.h"
 
 #include "core/convert.h"
 #include "core/math.h"
@@ -209,7 +209,7 @@ int main(int argc, char** argv) {
     for (int i = 1; i < argc; ++i) {
         if (std::string_view(argv[i]) == "--fast") fast = true;
     }
-    if (skip_without_gpu()) return seppia::test::k_skip_code;
+    if (!require_gpu()) return seppia::test::k_skip_code;
     return seppia::test::run("models_vision_streamer", [fast] {
         GpuContext ctx;
         run_streamer_case(ctx, 2, 256, 256, 256, false, 1);

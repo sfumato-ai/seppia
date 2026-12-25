@@ -1,4 +1,4 @@
-#include "l0_common.h"
+#include "l0_harness.h"
 
 #include "models/inkling2/kernels/vision/vision.h"
 
@@ -366,7 +366,7 @@ bool test_bias_act_and_merge(const GpuContext& ctx, Rng& rng) {
 }  // namespace
 
 int main() {
-    if (skip_without_gpu()) return seppia::test::k_skip_code;
+    if (!require_gpu()) return seppia::test::k_skip_code;
     return seppia::test::run("kernels_vision_vit", [] {
         GpuContext ctx;
         Rng rng(20261122);

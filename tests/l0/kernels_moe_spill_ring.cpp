@@ -1,4 +1,4 @@
-#include "l0_common.h"
+#include "l0_harness.h"
 
 #include "core/os.h"
 #include "kernels/common/quant_blocks.cuh"
@@ -105,13 +105,13 @@ void test_m0_and_all_hit_fast_path(const GpuContext& ctx) {
     const int top_k = 4;
 
     MappedRingState ring(8, top_k, hidden);
-    DeviceArray<uint32_t> d_seq(1);
-    DeviceArray<uint32_t> d_merge_state(1);
+    auto d_seq = DeviceArray<uint32_t>::zeroed(1);
+    auto d_merge_state = DeviceArray<uint32_t>::zeroed(1);
     DeviceArray<int32_t> d_slot_table(std::vector<int32_t>{0, 1, 2, 3, 4, 5, 6, 7});
     DeviceArray<int32_t> d_ids(std::vector<int32_t>{0, 2, 5, 7, 1, 3, 4, 6});
     DeviceArray<int32_t> d_remapped(8);
     DeviceArray<int32_t> d_log(8);
-    DeviceArray<uint16_t> d_x(2 * hidden);
+    auto d_x = DeviceArray<uint16_t>::zeroed(2 * hidden);
     DeviceArray<float> d_wts(std::vector<float>(8, 0.25f));
     DeviceArray<float> d_out(std::vector<float>(2 * hidden, 3.5f));
 
@@ -292,8 +292,8 @@ void test_cpu_vs_gpu_mxfp4_parity_and_100pct_miss(const GpuContext& ctx) {
                 const auto ref_vec = d_out_ref.download();
 
                 MappedRingState ring(rows, top_k, hidden);
-                DeviceArray<uint32_t> d_seq(1);
-                DeviceArray<uint32_t> d_merge_state(1);
+                auto d_seq = DeviceArray<uint32_t>::zeroed(1);
+                auto d_merge_state = DeviceArray<uint32_t>::zeroed(1);
 
                 std::atomic<bool> done_flag{false};
                 std::thread doorbell([&]() {
@@ -384,8 +384,8 @@ void test_per_slot_abort_graph_and_warmer(const GpuContext& ctx, bool fast_mode)
         DeviceArray<uint16_t> d_x(rows * hidden);
         std::vector<float> h_wts{0.1f, 0.25f, 0.3f, 0.5f, 0.2f, 0.75f, 0.4f, 0.8f};
         DeviceArray<float> d_wts(h_wts);
-        DeviceArray<uint32_t> d_seq(1);
-        DeviceArray<uint32_t> d_merge_state(1);
+        auto d_seq = DeviceArray<uint32_t>::zeroed(1);
+        auto d_merge_state = DeviceArray<uint32_t>::zeroed(1);
         DeviceArray<float> d_slots(std::vector<float>(rows * top_k * hidden, 7.0f));
         DeviceArray<uint8_t> d_odd_prefetch(300);
 
@@ -608,8 +608,8 @@ void test_per_slot_abort_graph_and_warmer(const GpuContext& ctx, bool fast_mode)
         DeviceArray<uint16_t> d_act(rows * top_k * inter);
         DeviceArray<float> d_out_eager(rows * hidden);
         DeviceArray<float> d_out_graph(rows * hidden);
-        DeviceArray<uint32_t> d_seq(1);
-        DeviceArray<uint32_t> d_merge_state(1);
+        auto d_seq = DeviceArray<uint32_t>::zeroed(1);
+        auto d_merge_state = DeviceArray<uint32_t>::zeroed(1);
         DeviceArray<uint8_t> d_pref(256u * 1024u);
 
         MappedRingState ring(rows, top_k, hidden);
@@ -748,7 +748,7 @@ int main(int argc, char** argv) {
     for (int i = 1; i < argc; ++i) {
         if (std::string_view(argv[i]) == "--fast") fast_mode = true;
     }
-    if (skip_without_gpu()) return 77;
+    if (!require_gpu()) return 77;
     return seppia::test::run("kernels_moe_spill_ring", [&] {
         VramScope scope;
         GpuContext ctx;

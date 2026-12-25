@@ -1,4 +1,4 @@
-#include "l0_common.h"
+#include "l0_harness.h"
 #include "l0_q8.h"
 
 #include "core/arena.h"
@@ -509,7 +509,7 @@ void verify_graph_and_park_restore_parity(const GpuContext& ctx) {
 }  // namespace
 
 int main() {
-    if (skip_without_gpu()) return seppia::test::k_skip_code;
+    if (!require_gpu()) return seppia::test::k_skip_code;
     return seppia::test::run("residency_and_graph_parity", [] {
         GpuContext ctx;
         TestQ8Workspace q8_ws(ctx.stream.get());

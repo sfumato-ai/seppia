@@ -1,6 +1,6 @@
 #include "core/perf.h"
 #include "kernels/attn/gqa_qsa.h"
-#include "l0_common.h"
+#include "l0_harness.h"
 #include "seppia/kv.h"
 
 #include <algorithm>
@@ -87,13 +87,13 @@ struct SealBuffers {
     DeviceArray<uint16_t> k_sink, v_sink, k_win, v_win;
     SealBuffers(kv::Format fmt, int max_tokens) {
         const std::size_t nb = kv::blocks(fmt, max_tokens);
-        k_cache = DeviceArray<uint8_t>(nb * k_hkv * attn::gqa_seal_k_block_bytes(fmt, k_d));
-        v_cache = DeviceArray<uint8_t>(nb * k_hkv * attn::gqa_seal_v_block_bytes(fmt, k_d));
-        aux_cache = DeviceArray<uint8_t>(nb * k_hkv * attn::gqa_seal_aux_block_bytes(k_d));
+        k_cache = DeviceArray<uint8_t>::zeroed(nb * k_hkv * attn::gqa_seal_k_block_bytes(fmt, k_d));
+        v_cache = DeviceArray<uint8_t>::zeroed(nb * k_hkv * attn::gqa_seal_v_block_bytes(fmt, k_d));
+        aux_cache = DeviceArray<uint8_t>::zeroed(nb * k_hkv * attn::gqa_seal_aux_block_bytes(k_d));
         const std::size_t se = attn::gqa_seal_sink_bytes(k_hkv, k_d) / 2;
         const std::size_t we = attn::gqa_seal_win_bytes(k_hkv, k_d) / 2;
-        k_sink = DeviceArray<uint16_t>(se); v_sink = DeviceArray<uint16_t>(se);
-        k_win = DeviceArray<uint16_t>(we);  v_win = DeviceArray<uint16_t>(we);
+        k_sink = DeviceArray<uint16_t>::zeroed(se); v_sink = DeviceArray<uint16_t>::zeroed(se);
+        k_win = DeviceArray<uint16_t>::zeroed(we);  v_win = DeviceArray<uint16_t>::zeroed(we);
     }
     void bind_step(attn::GqaSealStep& st, int slot) noexcept {
         st.k_cache[slot] = k_cache.get(); st.v_cache[slot] = v_cache.get();
@@ -111,11 +111,11 @@ struct PackedKv {
     PackedKv(kv::Format fmt, int max_tokens) {
         const std::size_t elems = static_cast<std::size_t>(max_tokens) * k_hkv * k_d;
         if (fmt == kv::Format::bf16) {
-            k_bf16 = DeviceArray<uint16_t>(elems); v_bf16 = DeviceArray<uint16_t>(elems);
+            k_bf16 = DeviceArray<uint16_t>::zeroed(elems); v_bf16 = DeviceArray<uint16_t>::zeroed(elems);
             k_cache = k_bf16.get(); v_cache = v_bf16.get();
         } else if (fmt == kv::Format::fp8 || fmt == kv::Format::int8) {
-            k_fp8 = DeviceArray<uint8_t>(elems); v_fp8 = DeviceArray<uint8_t>(elems);
-            aux_i8 = DeviceArray<uint8_t>(attn::gqa_aux_bytes(fmt, max_tokens, k_hkv, k_d));
+            k_fp8 = DeviceArray<uint8_t>::zeroed(elems); v_fp8 = DeviceArray<uint8_t>::zeroed(elems);
+            aux_i8 = DeviceArray<uint8_t>::zeroed(attn::gqa_aux_bytes(fmt, max_tokens, k_hkv, k_d));
             k_cache = k_fp8.get(); v_cache = v_fp8.get(); aux_cache = aux_i8.get();
         } else {
             seal = std::make_unique<SealBuffers>(fmt, max_tokens);
@@ -1107,7 +1107,9 @@ void test_qsa_speculative_append_save_tail_false(const GpuContext& gpu, uint64_t
 
             DeviceArray<uint16_t> d_k_real(k_real), d_k_spec(k_spec),
                 d_q_wide(to_bf16(randn_bf16(rng, k_wide * k_qsa_hq * k_qsa_d, 0.7)));
-            DeviceArray<float> d_nw(randn(rng, k_qsa_d, 0.25, 1.0)), d_tail_ref(k_r * k_qsa_d), d_tail_def(k_r * k_qsa_d);
+            DeviceArray<float> d_nw(randn(rng, k_qsa_d, 0.25, 1.0));
+            auto d_tail_ref = DeviceArray<float>::zeroed(k_r * k_qsa_d);
+            auto d_tail_def = DeviceArray<float>::zeroed(k_r * k_qsa_d);
             DeviceArray<uint8_t> d_pool_ref(max_blocks * k_qsa_d), d_pool_def(max_blocks * k_qsa_d);
             DeviceArray<int64_t> d_pos(std::vector<int64_t>{prefix});
             d_pool_ref.zero(gpu.stream.get()); d_pool_def.zero(gpu.stream.get());
@@ -1247,8 +1249,11 @@ void test_gqa_pack_and_index_append_seal(const GpuContext& gpu, uint64_t seed) {
     DeviceArray<uint16_t> dk(to_bf16(randn_bf16(rng, total * k_hkv * k_d, 0.5))),
         dv(to_bf16(randn_bf16(rng, total * k_hkv * k_d, 0.5))),
         dk_idx(to_bf16(randn_bf16(rng, total * k_qsa_d, 0.7)));
-    DeviceArray<float> d_nw(randn(rng, k_qsa_d, 0.25, 1.0)), d_tail_r(k_qsa_r * k_qsa_d), d_tail_f(k_qsa_r * k_qsa_d);
-    DeviceArray<uint8_t> d_pool_r(max_blocks * k_qsa_d), d_pool_f(max_blocks * k_qsa_d);
+    DeviceArray<float> d_nw(randn(rng, k_qsa_d, 0.25, 1.0));
+    auto d_tail_r = DeviceArray<float>::zeroed(k_qsa_r * k_qsa_d);
+    auto d_tail_f = DeviceArray<float>::zeroed(k_qsa_r * k_qsa_d);
+    auto d_pool_r = DeviceArray<uint8_t>::zeroed(max_blocks * k_qsa_d);
+    auto d_pool_f = DeviceArray<uint8_t>::zeroed(max_blocks * k_qsa_d);
     PackedKv kv_r(kv::Format::seal2, total + 16), kv_f(kv::Format::seal2, total + 16);
     kv_r.pack(gpu, kv::Format::seal2, dk.get(), dv.get(), pre_n);
     kv_f.pack(gpu, kv::Format::seal2, dk.get(), dv.get(), pre_n);
@@ -1711,9 +1716,11 @@ void test_gqa_int8_compact_append_and_fail_closed(const GpuContext& gpu, uint64_
         DeviceArray<uint16_t> dk_a(to_bf16(randn_bf16(rng, tot_a * k_hkv * k_d, 10.0))),
             dv_a(to_bf16(randn_bf16(rng, tot_a * k_hkv * k_d, 10.0))),
             dk_idx(to_bf16(randn_bf16(rng, tot_a * k_qsa_d, 0.7)));
-        DeviceArray<float> d_nw(randn(rng, k_qsa_d, 0.25, 1.0)), d_tail_r(k_qsa_r * k_qsa_d),
-            d_tail_f(k_qsa_r * k_qsa_d);
-        DeviceArray<uint8_t> d_pool_r(max_blocks * k_qsa_d), d_pool_f(max_blocks * k_qsa_d);
+        DeviceArray<float> d_nw(randn(rng, k_qsa_d, 0.25, 1.0));
+        auto d_tail_r = DeviceArray<float>::zeroed(k_qsa_r * k_qsa_d);
+        auto d_tail_f = DeviceArray<float>::zeroed(k_qsa_r * k_qsa_d);
+        auto d_pool_r = DeviceArray<uint8_t>::zeroed(max_blocks * k_qsa_d);
+        auto d_pool_f = DeviceArray<uint8_t>::zeroed(max_blocks * k_qsa_d);
         PackedKv kv_r(aux_fmt, tot_a + 16), kv_f(aux_fmt, tot_a + 16);
         kv_r.pack(gpu, aux_fmt, dk_a.get(), dv_a.get(), pre_n);
         kv_f.pack(gpu, aux_fmt, dk_a.get(), dv_a.get(), pre_n);
@@ -4439,7 +4446,7 @@ void test_gqa_and_qsa_u16_top_blocks_2048(const GpuContext& gpu) {
 }  // namespace
 
 int main(int argc, char** argv) {
-    if (skip_without_gpu()) return seppia::test::k_skip_code;
+    if (!require_gpu()) return seppia::test::k_skip_code;
     return seppia::test::run("kernels_gqa_qsa", [&] {
         GpuContext gpu;
         if (argc > 1 && std::strcmp(argv[1], "--bench") == 0) { run_benchmarks(gpu); return; }

@@ -1,11 +1,10 @@
 #!/usr/bin/env python3
-"""Run NVIDIA compute-sanitizer (memcheck/synccheck/racecheck/initcheck) across all CTest L0 GPU tests."""
+"""Run NVIDIA compute-sanitizer (memcheck/synccheck/racecheck/initcheck) across CTest L0 GPU tests."""
 
 from __future__ import annotations
 
 import argparse
 import json
-import os
 import re
 import shutil
 import subprocess
@@ -14,23 +13,26 @@ import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
-VALID_TOOLS = ("memcheck", "synccheck", "racecheck", "initcheck")
-DEFAULT_PR_TOOLS = ("memcheck", "synccheck", "racecheck")
-FULL_TOOLS = ("memcheck", "synccheck", "racecheck", "initcheck")
-SUMMARY_RE = re.compile(r"(?:ERROR SUMMARY|RACECHECK SUMMARY|SYNCCHECK SUMMARY|INITCHECK SUMMARY):.*")
-ZERO_ERRORS_RE = re.compile(r"(?:ERROR|RACECHECK|SYNCCHECK|INITCHECK)\s+SUMMARY:\s*0\s+(?:errors?|hazards?)\b", re.IGNORECASE)
-WRAPPER_EXES = frozenset({
-    "python", "python3", "python.exe", "python3.exe", "py", "py.exe",
-    "sh", "bash", "dash", "zsh", "env", "cmd", "cmd.exe", "pwsh", "powershell", "powershell.exe",
-})
-FAST_LABEL = "sanitizer_fast"
+SCRIPTS_DIR = Path(__file__).resolve().parent
+if str(SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS_DIR))
+import gate_contract as gc  # noqa: E402
+
+VALID_TOOLS = gc.VALID_SANITIZER_TOOLS
+DEFAULT_PR_TOOLS = gc.SANITIZER_KERNEL_TOOLS
+LIFECYCLE_TOOLS = gc.SANITIZER_LIFECYCLE_TOOLS
+FULL_TOOLS = gc.VALID_SANITIZER_TOOLS
+SUMMARY_RE = gc.SANITIZER_SUMMARY_RE
+ZERO_ERRORS_RE = gc.SANITIZER_ZERO_ERRORS_RE
+KERNEL_LABEL = gc.SANITIZER_KERNEL_LABEL
+LIFECYCLE_LABEL = gc.SANITIZER_LIFECYCLE_LABEL
 
 
 @dataclass(frozen=True)
 class DiscoveredTest:
     name: str
     command: tuple[str, ...]
-    supports_fast: bool
+    tier: str = "kernel"
     skip_return_code: int = 77
     working_directory: str | None = None
 
@@ -65,18 +67,9 @@ def resolve_build_dir(arg: str | None) -> Path:
     return Path("build")
 
 
-def ctest_cfg_flags(build_dir: Path) -> list[str]:
-    cache = build_dir / "CMakeCache.txt"
-    if cache.is_file() and re.search(r"^CMAKE_CONFIGURATION_TYPES:[^=]*=\S+", cache.read_text(errors="replace"), re.M):
-        return ["-C", "Release"]
-    if os.name == "nt" and (build_dir / "Release").is_dir():
-        return ["-C", "Release"]
-    return []
-
-
-def parse_tools(spec: str | None, full: bool) -> list[str]:
+def parse_tools(spec: str | None, full: bool) -> list[str] | None:
     if spec is None:
-        return list(FULL_TOOLS if full else DEFAULT_PR_TOOLS)
+        return list(FULL_TOOLS) if full else None
     tools = [t.strip() for t in spec.split(",") if t.strip()]
     if not tools:
         raise ValueError("--tools must specify at least one compute-sanitizer tool")
@@ -84,6 +77,16 @@ def parse_tools(spec: str | None, full: bool) -> list[str]:
     if bad:
         raise ValueError(f"unsupported sanitizer tool(s): {bad}; choose from {VALID_TOOLS}")
     return tools
+
+
+def tools_for_test(test: DiscoveredTest, explicit_tools: list[str] | None, full: bool) -> list[str]:
+    if explicit_tools is not None:
+        return list(explicit_tools)
+    if full:
+        return list(FULL_TOOLS)
+    if test.tier == "lifecycle":
+        return list(LIFECYCLE_TOOLS)
+    return list(DEFAULT_PR_TOOLS)
 
 
 def parse_ctest_json(payload: dict) -> list[DiscoveredTest]:
@@ -96,6 +99,10 @@ def parse_ctest_json(payload: dict) -> list[DiscoveredTest]:
         cmd = tuple(str(x) for x in raw_cmd)
         props = {p.get("name"): p.get("value") for p in entry.get("properties", []) if isinstance(p, dict)}
         labels = set(props.get("LABELS") or [])
+        if LIFECYCLE_LABEL in labels and KERNEL_LABEL not in labels:
+            tier = "lifecycle"
+        else:
+            tier = "kernel"
         skip_rc_raw = props.get("SKIP_RETURN_CODE", 77)
         try:
             skip_rc = int(skip_rc_raw)
@@ -106,7 +113,7 @@ def parse_ctest_json(payload: dict) -> list[DiscoveredTest]:
             DiscoveredTest(
                 name=name,
                 command=cmd,
-                supports_fast=(FAST_LABEL in labels),
+                tier=tier,
                 skip_return_code=skip_rc,
                 working_directory=str(workdir) if workdir else None,
             )
@@ -115,15 +122,7 @@ def parse_ctest_json(payload: dict) -> list[DiscoveredTest]:
 
 
 def discover_l0_tests(build_dir: Path, label: str = "l0") -> list[DiscoveredTest]:
-    cmd = ["ctest", "--test-dir", str(build_dir), *ctest_cfg_flags(build_dir), "--show-only=json-v1", "-L", label]
-    proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace")
-    if proc.returncode != 0:
-        raise RuntimeError(f"ctest discovery failed (rc={proc.returncode}): {proc.stderr.strip() or proc.stdout.strip()}")
-    try:
-        payload = json.loads(proc.stdout)
-    except json.JSONDecodeError as exc:
-        raise RuntimeError(f"invalid JSON from ctest --show-only=json-v1: {exc}") from exc
-    return parse_ctest_json(payload)
+    return parse_ctest_json({"tests": gc.discover_ctest_json(build_dir, label=label)})
 
 
 def filter_tests(tests: list[DiscoveredTest], pattern: str | None) -> list[DiscoveredTest]:
@@ -138,45 +137,26 @@ def filter_tests(tests: list[DiscoveredTest], pattern: str | None) -> list[Disco
     return out
 
 
-def extract_summary(output: str) -> str:
-    matches = SUMMARY_RE.findall(output)
-    return matches[-1].strip() if matches else ""
-
-
-WRAPPER_SUFFIXES = (".py", ".sh", ".ps1", ".bat", ".cmd")
-
-
-def is_wrapper_command(command: tuple[str, ...]) -> bool:
-    if not command:
-        return False
-    exe_name = Path(command[0]).name.lower()
-    exe_stem = exe_name[:-4] if exe_name.endswith(".exe") else exe_name
-    if exe_name in WRAPPER_EXES or exe_stem in WRAPPER_EXES or re.fullmatch(r"python3(?:\.\d+)?(?:\.exe)?", exe_name):
-        return True
-    if any(exe_name.endswith(suf) for suf in WRAPPER_SUFFIXES):
-        return True
-    if len(command) >= 2 and any(Path(command[1]).name.lower().endswith(suf) for suf in WRAPPER_SUFFIXES):
-        return True
-    return False
-
-
 def build_sanitizer_cmd(
     sanitizer: str,
     test: DiscoveredTest,
     tool: str,
-    use_fast: bool,
     full: bool,
 ) -> list[str]:
-    cmd = [sanitizer, "--tool", tool, "--error-exitcode", "1"]
-    if is_wrapper_command(test.command):
-        cmd += ["--target-processes", "all"]
+    cmd = [
+        sanitizer,
+        "--tool",
+        tool,
+        "--target-processes",
+        "all",
+        "--error-exitcode",
+        "1",
+    ]
     if tool == "memcheck":
         cmd += ["--leak-check", "full" if full else "no"]
     elif tool == "initcheck":
         cmd += ["--initcheck-address-space", "all"]
     cmd.extend(test.command)
-    if use_fast and test.supports_fast and "--fast" not in test.command:
-        cmd.append("--fast")
     return cmd
 
 
@@ -184,11 +164,10 @@ def run_one(
     sanitizer: str,
     test: DiscoveredTest,
     tool: str,
-    use_fast: bool,
     full: bool,
     timeout_s: int,
 ) -> RunResult:
-    cmd = build_sanitizer_cmd(sanitizer, test, tool, use_fast, full)
+    cmd = build_sanitizer_cmd(sanitizer, test, tool, full)
     bin_name = Path(test.command[0]).name if test.command else test.name
     t0 = time.monotonic()
     try:
@@ -204,23 +183,17 @@ def run_one(
         )
         dt = time.monotonic() - t0
         out = proc.stdout or ""
-        summary = extract_summary(out)
-        if proc.returncode == 0:
-            if not summary or not ZERO_ERRORS_RE.search(summary):
-                return RunResult(
-                    test.name,
-                    bin_name,
-                    tool,
-                    "FAIL",
-                    0,
-                    dt,
-                    summary or "missing compute-sanitizer 0-error summary",
-                    out,
-                )
-            return RunResult(test.name, bin_name, tool, "PASS", 0, dt, summary)
-        if proc.returncode == test.skip_return_code:
-            return RunResult(test.name, bin_name, tool, "SKIP", proc.returncode, dt, summary)
-        return RunResult(test.name, bin_name, tool, "FAIL", proc.returncode, dt, summary, out)
+        status, summary = gc.verify_sanitizer_output(proc.returncode, out, test.skip_return_code)
+        return RunResult(
+            test.name,
+            bin_name,
+            tool,
+            status,
+            proc.returncode,
+            dt,
+            summary,
+            "" if status == "PASS" else out,
+        )
     except subprocess.TimeoutExpired as exc:
         dt = time.monotonic() - t0
         if isinstance(exc.stdout, bytes):
@@ -239,16 +212,14 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument(
         "--tools",
         default=None,
-        help="Comma-separated compute-sanitizer tools (default: memcheck,synccheck,racecheck; --full adds initcheck)",
+        help="Comma-separated compute-sanitizer tools (default: tiered sanitizer_kernel=4 tools, sanitizer_lifecycle=memcheck,initcheck)",
     )
     ap.add_argument(
         "--full",
         action="store_true",
-        help="Full sweep: add initcheck (--initcheck-address-space all), memcheck --leak-check full, disable --fast",
+        help="Full sweep: all 4 tools on every test with memcheck --leak-check full",
     )
     ap.add_argument("--filter", dest="pattern", help="Regex filter over CTest names or binary names")
-    ap.add_argument("--fast", dest="fast", action="store_true", default=None, help="Pass --fast to tests declaring sanitizer_fast")
-    ap.add_argument("--no-fast", dest="fast", action="store_false", help="Do not pass --fast even to sanitizer_fast tests")
     ap.add_argument("--label", default="l0", help="CTest label to discover (default: l0)")
     ap.add_argument("--timeout", type=int, default=180, help="Per-invocation timeout in seconds (default: 180)")
     ap.add_argument("--allow-missing", action="store_true", help="Skip tests whose binaries are not built yet")
@@ -257,12 +228,11 @@ def main(argv: list[str] | None = None) -> int:
     args = ap.parse_args(argv)
 
     try:
-        tools = parse_tools(args.tools, args.full)
+        explicit_tools = parse_tools(args.tools, args.full)
     except ValueError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
 
-    use_fast = (not args.full) if args.fast is None else bool(args.fast)
     build_dir = resolve_build_dir(args.build_dir or args.build_pos)
 
     try:
@@ -279,9 +249,9 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.list:
         for t in tests:
-            suffix = " --fast" if (use_fast and t.supports_fast) else ""
             target = Path(t.command[0]).name if t.command else "<unbuilt>"
-            print(f"{t.name} ({target}){suffix}")
+            t_tools = ",".join(tools_for_test(t, explicit_tools, args.full))
+            print(f"{t.name} ({target}) [{t.tier}: {t_tools}]")
         return 0
 
     sanitizer = find_sanitizer()
@@ -311,16 +281,21 @@ def main(argv: list[str] | None = None) -> int:
     passed = skipped = failed = 0
 
     for t in ready:
-        label = f"{t.name}{' --fast' if (use_fast and t.supports_fast) else ''}"
-        for tool in tools:
-            res = run_one(sanitizer, t, tool, use_fast, args.full, args.timeout)
+        run_tools = tools_for_test(t, explicit_tools, args.full)
+        label = f"{t.name} [{t.tier}]"
+        for tool in run_tools:
+            res = run_one(sanitizer, t, tool, args.full, args.timeout)
             results.append(res)
             if res.status == "PASS":
                 passed += 1
                 print(f"PASS  {label:<44s} {tool:<10s} {res.seconds:6.2f}s  {res.summary}", flush=True)
             elif res.status == "SKIP":
                 skipped += 1
-                print(f"SKIP  {label:<44s} {tool:<10s} {res.seconds:6.2f}s  {res.summary}", flush=True)
+                print(
+                    f"SKIP  {label:<44s} {tool:<10s} {res.seconds:6.2f}s  {res.summary}",
+                    file=sys.stderr,
+                    flush=True,
+                )
             else:
                 failed += 1
                 print(
@@ -341,9 +316,8 @@ def main(argv: list[str] | None = None) -> int:
             json.dumps(
                 {
                     "build_dir": str(build_dir),
-                    "tools": tools,
+                    "tools": explicit_tools or list(DEFAULT_PR_TOOLS),
                     "full": args.full,
-                    "fast": use_fast,
                     "passed": passed,
                     "skipped": skipped,
                     "failed": failed,
@@ -354,12 +328,13 @@ def main(argv: list[str] | None = None) -> int:
             ),
             encoding="utf-8",
         )
-    if passed == 0 and failed == 0:
+    if not gc.evaluate_sanitizer_totals(passed, skipped, failed):
         print(
-            f"error: 0 sanitizer runs passed ({skipped} skipped) — failing closed",
+            f"error: fail-closed sanitizer gate failed (passed={passed}, skipped={skipped}, failed={failed})",
             file=sys.stderr,
         )
-    return 0 if (failed == 0 and passed > 0) else 1
+        return 1
+    return 0
 
 
 if __name__ == "__main__":

@@ -1,4 +1,4 @@
-#include "l0_quant_helpers.h"
+#include "l0_harness.h"
 
 #include "kernels/common/s8tc_moe_layout.h"
 #include "kernels/dense/dense.h"
@@ -211,7 +211,7 @@ struct MoeWs {
     MoeWs(const moe::LaunchConfig& pol, int max_m, int max_tok, const moe::Shape& sh = {}) {
         const auto wb = moe::workspace_bytes(pol, max_m, max_tok, sh);
         scratch = DeviceArray<uint8_t>(std::max<std::size_t>(wb.scratch_bytes, 256u));
-        counters = DeviceArray<uint32_t>(std::max<std::size_t>(wb.counter_bytes / sizeof(uint32_t), 128u));
+        counters = DeviceArray<uint32_t>::zeroed(std::max<std::size_t>(wb.counter_bytes / sizeof(uint32_t), 128u));
     }
 
     moe::Workspace view(bool with_cnt = true) {
@@ -4199,7 +4199,7 @@ bool test_active_rows_dev_and_neg_idx_safety(GpuContext& ctx, Rng& rng) {
 }
 
 int main(int argc, char** argv) {
-    if (skip_without_gpu()) return seppia::test::k_skip_code;
+    if (!require_gpu()) return seppia::test::k_skip_code;
     const bool fast = (argc > 1 && std::strcmp(argv[1], "--fast") == 0);
     return seppia::test::run("kernels_moe_experts", [&] {
         using F = weights::ExpertFormat;

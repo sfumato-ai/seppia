@@ -4,7 +4,7 @@
 #include "core/heap.h"
 #include "core/memory.h"
 #include "core/vmm.h"
-#include "l0_common.h"
+#include "l0_harness.h"
 #include "models/common/elastic_vmm.h"
 #include "models/common/vram_reclaim.h"
 #include "test_support.h"
@@ -168,7 +168,7 @@ void test_vision_scratch_guard_and_arena_resize_oom_unwind(const GpuContext& ctx
 }  // namespace
 
 int main() {
-    if (skip_without_gpu()) return seppia::test::k_skip_code;
+    if (!require_gpu()) return seppia::test::k_skip_code;
     return seppia::test::run("vmm_reclaim_before_refusal", [] {
         GpuContext ctx;
         test_elastic_partial_grow_and_reclaim_under_ledger_budget(ctx);

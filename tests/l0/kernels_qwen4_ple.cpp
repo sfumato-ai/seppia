@@ -7,7 +7,7 @@
 #include "core/stream.h"
 #include "kernels/common/slot_input.h"
 #include "kernels/common/tree_spec.h"
-#include "l0_common.h"
+#include "l0_harness.h"
 #include "models/common/host_table.h"
 #include "models/common/host_table_uva.h"
 #include "models/qwen4/arch.h"
@@ -748,7 +748,7 @@ void test_try_pin_sliced_atomic_partial_rollback() {
 }  // namespace
 
 int main() {
-    if (skip_without_gpu()) return seppia::test::k_skip_code;
+    if (!require_gpu()) return seppia::test::k_skip_code;
     return seppia::test::run("kernels_qwen4_ple", [] {
         GpuContext gpu;
         test_ple_uva_storage_matrix(gpu.stream.get());

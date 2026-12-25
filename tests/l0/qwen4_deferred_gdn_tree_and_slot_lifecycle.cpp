@@ -1,4 +1,4 @@
-#include "l0_common.h"
+#include "l0_harness.h"
 
 #include "core/convert.h"
 #include "core/cuda_check.h"
@@ -718,7 +718,7 @@ bool test_back_to_back_pinned_flush_h2d_race(const GpuContext& ctx, Rng& rng) {
 }  // namespace
 
 int main() {
-    if (skip_without_gpu()) return seppia::test::k_skip_code;
+    if (!require_gpu()) return seppia::test::k_skip_code;
     GpuContext ctx;
     Rng rng(0x5E991A22ULL);
     bool ok = true;

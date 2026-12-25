@@ -1,4 +1,4 @@
-#include "test_gpu_utils.h"
+#include "l0_harness.h"
 #include "kernels/attn/attn.h"
 #include "kernels/attn/gqa_qsa.h"
 #include "kernels/common/slot_input.h"
@@ -450,7 +450,7 @@ bool test_gdn_slots_parity_and_deferred_commit(GpuContext& ctx, Rng& rng) {
     DeviceArray<uint16_t> d_qkv_def(static_cast<std::size_t>(total_rows * k_ch));
     DeviceArray<uint16_t> d_stash(static_cast<std::size_t>(total_rows * k_ch));
     DeviceArray<uint16_t> d_out_def(static_cast<std::size_t>(total_rows * k_vh * k_d));
-    DeviceArray<int32_t> d_cnt(static_cast<std::size_t>(k_slots * k_vh));
+    auto d_cnt = DeviceArray<int32_t>::zeroed(static_cast<std::size_t>(k_slots * k_vh));
 
     gdn::conv1d_silu_deferred_slots(
         reinterpret_cast<const __nv_bfloat16*>(d_x.get()), k_ch, d_cw.get(), d_cstate_def.get(),
@@ -3907,7 +3907,7 @@ bool test_inkling2_seal_paged_to_solo_handoff(GpuContext& ctx, Rng& rng) {
 }  // namespace
 
 int main(int argc, char** argv) {
-    if (skip_without_gpu()) return seppia::test::k_skip_code;
+    if (!require_gpu()) return seppia::test::k_skip_code;
     bool run_bench = (std::getenv("SEPPIA_PAGED_ATTN_BENCH") != nullptr);
     bool fast = false;
     for (int i = 1; i < argc; ++i) {

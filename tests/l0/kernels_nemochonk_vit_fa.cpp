@@ -2,7 +2,7 @@
 #include "core/memory.h"
 #include "core/perf.h"
 #include "gguf_writer.h"
-#include "l0_common.h"
+#include "l0_harness.h"
 #include "models/nemochonk/arch.h"
 #include "models/nemochonk/kernels.h"
 #include "models/nemochonk/vision.h"
@@ -613,7 +613,7 @@ int main(int argc, char** argv) {
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--fast") == 0) fast_mode = true;
     }
-    if (skip_without_gpu()) return seppia::test::k_skip_code;
+    if (!require_gpu()) return seppia::test::k_skip_code;
     return seppia::test::run("kernels_nemochonk_vit_fa", [&] {
         GpuContext gpu;
         test_fa_predicate_and_padding(gpu.stream.get());

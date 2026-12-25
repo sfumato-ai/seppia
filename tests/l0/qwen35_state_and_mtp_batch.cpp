@@ -1,5 +1,5 @@
 #include "gguf_writer.h"
-#include "l0_common.h"
+#include "l0_harness.h"
 
 #include "core/cuda_check.h"
 #include "models/qwen35/internal.h"
@@ -795,7 +795,7 @@ void test_r6b_qwen35_unpaged_vmm_sealed_and_vision_failfast(const GpuContext& ct
 }  // namespace
 
 int main() {
-    if (skip_without_gpu()) return seppia::test::k_skip_code;
+    if (!require_gpu()) return seppia::test::k_skip_code;
     return seppia::test::run("qwen35_state_and_mtp_batch", [] {
         GpuContext ctx;
         test_step_graph_key_distinctness();

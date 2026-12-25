@@ -1,7 +1,7 @@
 #include "core/convert.h"
 #include "core/memory.h"
 #include "gguf_writer.h"
-#include "l0_common.h"
+#include "l0_harness.h"
 #include "models/nemochonk/arch.h"
 #include "models/nemochonk/kernels.h"
 #include "models/nemochonk/probe.h"
@@ -533,7 +533,7 @@ int main(int argc, char** argv) {
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--fast") == 0) fast_mode = true;
     }
-    if (skip_without_gpu()) return seppia::test::k_skip_code;
+    if (!require_gpu()) return seppia::test::k_skip_code;
     return seppia::test::run("kernels_nemochonk_vision", [&] {
         GpuContext gpu;
         test_pixtral_vision_kernels(fast_mode, gpu.stream.get());

@@ -1,0 +1,75 @@
+function(seppia_add_test label name)
+  cmake_parse_arguments(ARG
+    "MT;SANITIZER_KERNEL;SANITIZER_LIFECYCLE;RUN_SERIAL"
+    "TIMEOUT;PROCESSORS"
+    "COMMAND;ENVIRONMENT;DEPENDS"
+    ${ARGN}
+  )
+
+  set(_labels "${label}")
+  if(ARG_MT)
+    list(APPEND _labels "mt")
+  endif()
+  if(ARG_SANITIZER_KERNEL)
+    list(APPEND _labels "sanitizer_kernel")
+  endif()
+  if(ARG_SANITIZER_LIFECYCLE)
+    list(APPEND _labels "sanitizer_lifecycle")
+  endif()
+
+  if(ARG_COMMAND)
+    add_test(NAME ${name} COMMAND ${ARG_COMMAND})
+    if(ARG_DEPENDS AND TARGET seppia_${label}_tests)
+      add_dependencies(seppia_${label}_tests ${ARG_DEPENDS})
+    endif()
+  else()
+    list(LENGTH ARG_UNPARSED_ARGUMENTS _n_unparsed)
+    if(_n_unparsed LESS 1)
+      message(FATAL_ERROR "seppia_add_test(${label} ${name}): missing source path or COMMAND")
+    endif()
+    list(GET ARG_UNPARSED_ARGUMENTS 0 _rel_src)
+    set(_libs ${ARG_UNPARSED_ARGUMENTS})
+    list(REMOVE_AT _libs 0)
+
+    set(_full_src "${PROJECT_SOURCE_DIR}/${_rel_src}")
+    if(NOT EXISTS "${_full_src}")
+      message(FATAL_ERROR "Missing test source: ${_full_src}")
+    endif()
+    add_executable(test_${name} "${_full_src}")
+    target_link_libraries(test_${name} PRIVATE seppia_test_support ${_libs})
+    seppia_apply_warnings(test_${name})
+    if(label STREQUAL "l0" AND NOT MSVC)
+      target_compile_options(test_${name} PRIVATE
+        "$<$<COMPILE_LANGUAGE:CXX>:-fno-fast-math;-ffp-contract=off>"
+        "$<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-fno-fast-math,-ffp-contract=off>"
+      )
+    endif()
+    add_test(NAME ${name} COMMAND test_${name})
+    if(TARGET seppia_${label}_tests)
+      add_dependencies(seppia_${label}_tests test_${name})
+    endif()
+  endif()
+
+  set_tests_properties(${name} PROPERTIES LABELS "${_labels}" SKIP_RETURN_CODE 77)
+
+  if(ARG_TIMEOUT)
+    set_tests_properties(${name} PROPERTIES TIMEOUT ${ARG_TIMEOUT})
+  elseif(label STREQUAL "cpu")
+    set_tests_properties(${name} PROPERTIES TIMEOUT 60)
+  elseif(label STREQUAL "l0")
+    set_tests_properties(${name} PROPERTIES TIMEOUT 120)
+  endif()
+
+  if(label STREQUAL "l0" OR label STREQUAL "l1")
+    set_tests_properties(${name} PROPERTIES RESOURCE_LOCK gpu)
+  endif()
+  if(ARG_RUN_SERIAL)
+    set_tests_properties(${name} PROPERTIES RUN_SERIAL TRUE)
+  endif()
+  if(ARG_PROCESSORS)
+    set_tests_properties(${name} PROPERTIES PROCESSORS ${ARG_PROCESSORS})
+  endif()
+  if(ARG_ENVIRONMENT)
+    set_tests_properties(${name} PROPERTIES ENVIRONMENT "${ARG_ENVIRONMENT}")
+  endif()
+endfunction()

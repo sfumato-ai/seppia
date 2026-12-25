@@ -1,4 +1,4 @@
-#include "l0_common.h"
+#include "l0_harness.h"
 
 #include "kernels/attn/attn.h"
 #include "kernels/attn/gqa_qsa.h"
@@ -693,7 +693,7 @@ int main(int argc, char** argv) {
     for (int i = 1; i < argc; ++i) {
         if (std::string_view(argv[i]) == "--fast") break;
     }
-    if (skip_without_gpu()) return 0;
+    if (!require_gpu()) return seppia::test::k_skip_code;
     GpuContext ctx;
     VramScope vram;
     test_rope_yarn_and_pos_stride(ctx);

@@ -1,4 +1,4 @@
-#include "l0_common.h"
+#include "l0_harness.h"
 
 #include "core/perf.h"
 #include "models/common/logprob_capture.h"
@@ -233,7 +233,7 @@ void test_r6b_sampler_zero_init_concurrent_bias_and_pinned_logprobs(GpuContext& 
 }  // namespace
 
 int main() {
-    if (skip_without_gpu()) return seppia::test::k_skip_code;
+    if (!require_gpu()) return seppia::test::k_skip_code;
     return seppia::test::run("models_logprob_capture_gpu", [] {
         GpuContext ctx;
         DeviceArray<float> dev0(4);

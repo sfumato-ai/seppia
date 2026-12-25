@@ -1,4 +1,4 @@
-#include "l0_common.h"
+#include "l0_harness.h"
 
 #include "models/common/model.h"
 #include "models/common/registry.h"
@@ -330,7 +330,7 @@ void test_deepseek_warm_batch_graphs(const GpuContext& gpu, bool with_engram) {
 }  // namespace
 
 int main() {
-    if (skip_without_gpu()) return seppia::test::k_skip_code;
+    if (!require_gpu()) return seppia::test::k_skip_code;
     return seppia::test::run("model_runtime_warm_batch_contract", [] {
         GpuContext gpu;
         test_deepseek_warm_batch_graphs(gpu, false);

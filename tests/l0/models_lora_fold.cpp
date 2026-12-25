@@ -1,7 +1,7 @@
 #include "core/arena.h"
 #include "core/memory.h"
 #include "core/convert.h"
-#include "l0_common.h"
+#include "l0_harness.h"
 #include "lora/lora.h"
 
 #include <cuda_bf16.h>
@@ -234,7 +234,7 @@ void test_m2_lora_fold_exception_no_async_uaf(Rng& rng, const GpuContext& gpu) {
 }  // namespace
 
 int main() {
-    if (skip_without_gpu()) return seppia::test::k_skip_code;
+    if (!require_gpu()) return seppia::test::k_skip_code;
     return seppia::test::run("models_lora_fold", [] {
         GpuContext gpu;
         Rng rng(0x10a455ULL);

@@ -1,4 +1,4 @@
-#include "l0_common.h"
+#include "l0_harness.h"
 
 #include "kernels/attn/attn.h"
 
@@ -158,7 +158,7 @@ bool run_case(const GpuContext& ctx, Rng& rng, const Case& cs) {
     const kv::Format fmt = fp8 ? kv::Format::fp8 : kv::Format::bf16;
     const attn::WorkspaceBytes wb = attn::workspace_bytes(facts, paths, 8, rows, fmt);
     DeviceArray<uint8_t> scratch(wb.scratch_bytes);
-    DeviceArray<uint32_t> counters(wb.counter_bytes / sizeof(uint32_t));
+    auto counters = DeviceArray<uint32_t>::zeroed(wb.counter_bytes / sizeof(uint32_t));
 
     attn::Decode a{};
     a.proj = dproj.get();
@@ -453,7 +453,7 @@ bool run_tree_case(const GpuContext& ctx, Rng& rng, const std::string& name, kv:
 
     const attn::WorkspaceBytes wb = attn::workspace_bytes(ctx.facts, ctx.paths, k_m, rows, fmt);
     DeviceArray<uint8_t> scratch(wb.scratch_bytes);
-    DeviceArray<uint32_t> counters(wb.counter_bytes / sizeof(uint32_t));
+    auto counters = DeviceArray<uint32_t>::zeroed(wb.counter_bytes / sizeof(uint32_t));
 
     DeviceArray<uint8_t> tree_dk(k_init_bytes), tree_dv(v_init_bytes);
     DeviceArray<float> tree_ck(ck0), tree_cv(cv0);
@@ -633,7 +633,7 @@ bool run_tree_case(const GpuContext& ctx, Rng& rng, const std::string& name, kv:
 }  // namespace
 
 int main(int argc, char** argv) {
-    if (skip_without_gpu()) return seppia::test::k_skip_code;
+    if (!require_gpu()) return seppia::test::k_skip_code;
     bool fast = false;
     for (int i = 1; i < argc; ++i) {
         if (std::string_view(argv[i]) == "--fast") fast = true;
