@@ -76,6 +76,19 @@
       }
     },
     {
+      "name": "native",
+      "displayName": "Native Linux build (auto GPU arch + -march=native + LTO)",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/native",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "SEPPIA_ENABLE_LEGACY_ARCH": "OFF",
+        "SEPPIA_TARGET_ARCH": "",
+        "SEPPIA_HOST_NATIVE": "ON",
+        "CMAKE_INTERPROCEDURAL_OPTIMIZATION": "ON"
+      }
+    },
+    {
       "name": "release",
       "inherits": "dev",
       "displayName": "Release build (sm_86, sm_89, sm_120, CLI only)",
@@ -139,6 +152,10 @@
     {
       "name": "sm121",
       "configurePreset": "sm121"
+    },
+    {
+      "name": "native",
+      "configurePreset": "native"
     },
     {
       "name": "release",

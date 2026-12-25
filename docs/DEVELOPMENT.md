@@ -94,7 +94,7 @@ run_block(ctx, live_blk, h);
 
 ## Build and Verification Commands (`CMakePresets.json`)
 
-Always build inside a nested `<wt>/build/<preset>` directory matching [CMakePresets.json](../CMakePresets.json) (`cpu-tests`, `cpu-asan`, `cpu-tsan`, `sm86`, `sm89`, `sm120`, `sm121`, `dev`, `release`) so cross-worktree `ccache` stays hot:
+Always build inside a nested `<wt>/build/<preset>` directory matching [CMakePresets.json](../CMakePresets.json) (`cpu-tests`, `cpu-asan`, `cpu-tsan`, `sm86`, `sm89`, `sm120`, `sm121`, `native`, `dev`, `release`) so cross-worktree `ccache` stays hot:
 
 ```bash
 # 1. Static lint & style gates (must exit 0 with 0 violations)
@@ -109,6 +109,12 @@ cmake --workflow --preset cpu-tsan
 # 3. GPU Release build (--preset sm89 on RTX 4090, --preset sm86 on RTX 3090, --preset dev for 86;89;120 + sm_120a)
 cmake --preset dev
 cmake --build --preset dev --parallel 4
+
+# 3b. Native Linux single-GPU build: auto GPU-arch detection (nvidia-smi), -march=native
+#     host tuning, LTO; installs a stripped binary (user-level unit: deploy/systemd/seppia.service)
+cmake --preset native
+cmake --build --preset native --parallel 4
+cmake --install build/native --prefix ~/.local
 
 # 4. Test tiers: CPU-only, L0 GPU kernels/primitives, L1 full-model checks
 CUDA_VISIBLE_DEVICES="" ctest --test-dir build/dev --output-on-failure -L cpu
