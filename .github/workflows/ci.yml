@@ -161,7 +161,8 @@ jobs:
         run: |
           set -euo pipefail
           if python3 -c "import sys" >/dev/null 2>&1; then PY=python3; else PY=python; fi
-          "$PY" scripts/premerge_gate.py --step ctest-cpu --build build-cpu
+          JOBS="$(nproc 2>/dev/null || echo "${NUMBER_OF_PROCESSORS:-4}")"
+          "$PY" scripts/premerge_gate.py --step ctest-cpu --build build-cpu --jobs "${JOBS}"
 
       - name: Verify C++20 SDK install & downstream consumer compile/link
         shell: bash
@@ -255,7 +256,7 @@ jobs:
           UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
         run: |
           set -euo pipefail
-          python3 scripts/premerge_gate.py --step ctest-cpu --build build/cpu-asan
+          python3 scripts/premerge_gate.py --step ctest-cpu --build build/cpu-asan --jobs "$(nproc)"
 
   linux-cpu-tsan:
     name: Linux CPU Tests (GCC 13 · TSan + 5x MT Stress)
@@ -340,5 +341,6 @@ jobs:
           TSAN_OPTIONS: halt_on_error=1:second_deadlock_stack=1
         run: |
           set -euo pipefail
-          python3 scripts/premerge_gate.py --step ctest-cpu --build build/cpu-tsan
-          python3 scripts/premerge_gate.py --step ctest-mt --build build/cpu-tsan --repeat 5
+          JOBS="$(nproc)"
+          python3 scripts/premerge_gate.py --step ctest-cpu --build build/cpu-tsan --jobs "${JOBS}"
+          python3 scripts/premerge_gate.py --step ctest-mt --build build/cpu-tsan --repeat 5 --jobs "${JOBS}"
