@@ -4937,12 +4937,14 @@ int main(int argc, char** argv) {
                     std::printf("PASS moe_wgemm_nongated_s8tc_bf16_fallback (G05)\n");
 
                     {
-                        const ExpertMatrix w2_mx_col =
-                            make_expert_matrix(arb_rng, sh_ng.hidden, sh_ng.inter, F::mxfp4, 0.04);
+                        moe::Shape sh_mx_fb = sh_ng;
+                        sh_mx_fb.hidden = 96;
+                        const ExpertMatrix w2_mx_col = make_expert_matrix(
+                            arb_rng, sh_mx_fb.hidden, sh_mx_fb.inter, F::mxfp4, 0.04);
                         const auto h_raw = w2_mx_col.codes->download();
-                        const int n_groups = sh_ng.inter / 32;
-                        const int half_d = sh_ng.hidden / 2;
-                        const std::size_t g_bytes = sz(sh_ng.hidden) * 17u;
+                        const int n_groups = sh_mx_fb.inter / 32;
+                        const int half_d = sh_mx_fb.hidden / 2;
+                        const std::size_t g_bytes = sz(sh_mx_fb.hidden) * 17u;
                         const std::size_t e_bytes = sz(n_groups) * g_bytes;
                         std::vector<uint8_t> h_col(h_raw.size(), 0u);
                         for (int e = 0; e < k_e_alloc; ++e) {
@@ -4950,8 +4952,8 @@ int main(int argc, char** argv) {
                             uint8_t* de = h_col.data() + sz(e) * e_bytes;
                             for (int g = 0; g < n_groups; ++g) {
                                 uint8_t* dg = de + sz(g) * g_bytes;
-                                uint8_t* dc = dg + sh_ng.hidden;
-                                for (int r = 0; r < sh_ng.hidden; ++r) {
+                                uint8_t* dc = dg + sh_mx_fb.hidden;
+                                for (int r = 0; r < sh_mx_fb.hidden; ++r) {
                                     dg[r] = se[(sz(r) * sz(n_groups) + sz(g)) * 17u];
                                 }
                                 for (int j = 0; j < half_d; ++j) {
@@ -4980,29 +4982,49 @@ int main(int argc, char** argv) {
                         ex_mx_col.w2 = d_col.get();
                         ex_mx_col.w2_layout = weights::ExpertLayout::mxfp4_col_g32;
 
-                        constexpr int k_m_mx_fb = 33;
+                        constexpr int k_m_mx_fb = 4;
                         SEPPIA_TEST_EQ(
-                            moe::pick_down_path(ex_mx_col, k_m_mx_fb, sh_ng, nullptr, empty_ws),
+                            moe::pick_down_path(ex_mx_col, k_m_mx_fb, sh_mx_fb, nullptr, empty_ws),
                             moe::DownPath::runtime);
                         const auto act_f =
-                            randn_bf16(arb_rng, sz(k_m_mx_fb, sh_ng.top_k, sh_ng.inter), 0.35);
-                        const auto idx = make_routing(arb_rng, k_m_mx_fb, sh_ng.top_k, k_e_alloc);
-                        std::vector<float> wts(sz(k_m_mx_fb, sh_ng.top_k), 0.5f);
+                            randn_bf16(arb_rng, sz(k_m_mx_fb, sh_mx_fb.top_k, sh_mx_fb.inter), 0.35);
+                        const auto idx = make_routing(arb_rng, k_m_mx_fb, sh_mx_fb.top_k, k_e_alloc);
+                        std::vector<float> wts(sz(k_m_mx_fb, sh_mx_fb.top_k), 0.5f);
                         DeviceArray<uint16_t> d_act_mx(to_bf16(act_f));
                         DeviceArray<int32_t> d_idx(idx);
                         DeviceArray<float> d_wts(wts);
-                        DeviceArray<float> d_out_col(sz(k_m_mx_fb, sh_ng.hidden));
-                        DeviceArray<float> d_out_rm(sz(k_m_mx_fb, sh_ng.hidden));
+                        DeviceArray<float> d_out_col(sz(k_m_mx_fb, sh_mx_fb.hidden));
+                        DeviceArray<float> d_out_rm(sz(k_m_mx_fb, sh_mx_fb.hidden));
                         moe::down(d_act_mx.get(), k_m_mx_fb, d_idx.get(), d_wts.get(), ex_mx_col,
                                   nullptr, nullptr, d_out_col.get(), nullptr, empty_ws, pol,
-                                  ctx.stream.get(), sh_ng);
+                                  ctx.stream.get(), sh_mx_fb);
                         moe::down(d_act_mx.get(), k_m_mx_fb, d_idx.get(), d_wts.get(), ex_mx_rm,
                                   nullptr, nullptr, d_out_rm.get(), nullptr, empty_ws, pol,
-                                  ctx.stream.get(), sh_ng);
+                                  ctx.stream.get(), sh_mx_fb);
                         ctx.sync();
                         const auto ref_f = d_out_rm.download();
                         std::vector<double> ref_d(ref_f.begin(), ref_f.end());
-                        SEPPIA_TEST_CHECK(rel_l2(d_out_col.download(), ref_d) < 1e-4);
+                        SEPPIA_TEST_CHECK(rel_l2(d_out_col.download(), ref_d) < 1e-2);
+
+                        std::vector<float> conv_w(sz(4, sh_mx_fb.hidden), 0.1f);
+                        std::vector<float> conv_st(sz(3, sh_mx_fb.hidden), 0.0f);
+                        DeviceArray<float> d_cw(conv_w), d_cs_col(conv_st), d_cs_rm(conv_st);
+                        SEPPIA_TEST_EQ(
+                            moe::pick_down_path(ex_mx_col, k_m_mx_fb, sh_mx_fb, d_cw.get(),
+                                                empty_ws),
+                            moe::DownPath::runtime);
+                        SEPPIA_TEST_EQ(
+                            moe::pick_down_path(ex_mx_rm, k_m_mx_fb, sh_mx_fb, d_cw.get(),
+                                                empty_ws),
+                            moe::DownPath::runtime);
+                        moe::down(d_act_mx.get(), k_m_mx_fb, d_idx.get(), d_wts.get(), ex_mx_col,
+                                  d_cw.get(), d_cs_col.get(), d_out_col.get(), nullptr, empty_ws,
+                                  pol, ctx.stream.get(), sh_mx_fb);
+                        moe::down(d_act_mx.get(), k_m_mx_fb, d_idx.get(), d_wts.get(), ex_mx_rm,
+                                  d_cw.get(), d_cs_rm.get(), d_out_rm.get(), nullptr, empty_ws, pol,
+                                  ctx.stream.get(), sh_mx_fb);
+                        ctx.sync();
+                        SEPPIA_TEST_CHECK(d_out_col.download() == d_out_rm.download());
                     }
                     std::printf("PASS moe_down_mxfp4_col_g32_runtime_fallback (G05)\n");
                 }

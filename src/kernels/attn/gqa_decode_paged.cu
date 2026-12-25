@@ -1919,7 +1919,7 @@ bool gqa_decode_paged(const GqaDecodePaged& args, Stream stream) {
         a.bucket_slots, a.max_rows, a.max_slot_m, a.slot_trees != nullptr,
         a.selected_blocks != nullptr && a.top_blocks > 0);
     const int m_groups = plan.m_groups;
-    const bool use_dense_slot = plan.use_dense_slot;
+    const bool use_dense_slot = !kv::is_sealed(a.format) && plan.use_dense_slot;
     const int splits = (a.scratch != nullptr &&
                         a.scratch_bytes >= gqa_decode_paged_scratch_bytes(a.max_rows, a.shape))
                            ? pick_paged_splits(a.max_rows)

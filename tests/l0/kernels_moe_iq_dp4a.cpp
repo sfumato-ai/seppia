@@ -924,7 +924,40 @@ void test_inkling2_outer_factor_experts(const GpuContext& ctx) {
             }
             std::vector<float> got_sub(got_f.begin(),
                                        got_f.begin() + static_cast<std::ptrdiff_t>(ref_pre.size()));
-            SEPPIA_TEST_CHECK(rel_l2_err(got_sub, ref_pre) < 0.06);
+            const auto pre_pol = nn::moe_policy(sm34, ctx.paths);
+            const bool uses_w4a4 =
+                moe_mod.can_prefill_routed(t_len) &&
+                (nn::pick_moe_prefill_gemm(ex.w13_format, ex.gate_up, true, t_len, pre_pol,
+                                           shape) == nn::PrefillGemmKind::nvfp4 ||
+                 nn::pick_moe_prefill_gemm(ex.w2_format, weights::GateUpLayout::interleaved, false,
+                                           t_len, pre_pol, shape) == nn::PrefillGemmKind::nvfp4);
+            SEPPIA_TEST_CHECK(rel_l2_err(got_sub, ref_pre) < (uses_w4a4 ? 0.22 : 0.06));
+            if (uses_w4a4) {
+                gpu::Paths no_w4a4_paths = ctx.paths;
+                no_w4a4_paths.moe_mma = gpu::MoeMmaPath::bf16_dequant;
+                nn::MoE moe_fp8 = moe_mod;
+                moe_fp8.paths = &no_w4a4_paths;
+                auto run_pre_fp8 = [&](nn::Ctx& c) {
+                    moe_fp8.prefill(c,
+                                    nn::Tensor<const __nv_bfloat16>{
+                                        reinterpret_cast<const __nv_bfloat16*>(d_x.get()), t_len,
+                                        k_hidden},
+                                    d_logits.get(),
+                                    nn::Tensor<__nv_bfloat16>{
+                                        reinterpret_cast<__nv_bfloat16*>(d_out.get()), t_len,
+                                        k_hidden});
+                };
+                nn::Ctx mf = nn::Ctx::measure();
+                run_pre_fp8(mf);
+                DeviceArray<uint8_t> d_af(std::max<std::size_t>(mf.peak_bytes, 256u));
+                nn::Ctx rf = nn::Ctx::over(d_af.get(), d_af.bytes(), ctx.stream.get());
+                run_pre_fp8(rf);
+                ctx.sync();
+                const auto fp8_u16 = d_out.download();
+                std::vector<float> fp8_sub(ref_pre.size());
+                for (std::size_t i = 0; i < fp8_sub.size(); ++i) fp8_sub[i] = bf16_to_f32(fp8_u16[i]);
+                SEPPIA_TEST_CHECK(rel_l2_err(fp8_sub, ref_pre) < 0.06);
+            }
         }
     }
 }

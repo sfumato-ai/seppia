@@ -447,7 +447,6 @@ void test_mixed_modelopt_fp8_pb_wo_and_nvfp4() {
         kernels::blas::prewarm(0, warm_stream.get());
         cuda::sync_setup(warm_stream.get());
     }
-    VramScope vram;
     const auto base_dir = std::filesystem::temp_directory_path() /
                           ("seppia_mg_mixed_" + std::to_string(os::process_id()));
     const auto mixed_dir = base_dir / "mixed";
@@ -508,126 +507,134 @@ void test_mixed_modelopt_fp8_pb_wo_and_nvfp4() {
     write_tiny_lora(lora_path, k_q_dim, k_h, k_inter);
 
     const std::array<int32_t, 4> prompt = {1, 7, 19, 43};
-    std::vector<float> no_lora_logits;
-
-    for (bool with_lora : {false, true}) {
-        l0::GpuContext ctx;
-        models::FootprintProbeInput probe_in{};
-        probe_in.model_path = mixed_dir;
-        probe_in.facts = ctx.facts;
-        probe_in.profile.precision.dense = weights::DenseFormat::bf16;
-        probe_in.profile.precision.kv = kv::Format::bf16;
-        probe_in.profile.prefill_chunk_tokens = 64;
-        if (with_lora) {
-            probe_in.loras.emplace_back(lora_path, 1.0f);
-        }
-        const gpu::ModelFootprint fp = mg::family().probe_footprint(probe_in);
-        const std::size_t probed_weights =
-            fp.static_dense_bytes + fp.embed_bytes + fp.lm_head_bytes;
-        SEPPIA_TEST_CHECK(probed_weights > 0);
-
-        auto make_cfg = [&](const std::filesystem::path& dir) {
-            models::RuntimeConfig cfg{};
-            cfg.model_path = dir;
-            cfg.facts = ctx.facts;
-            cfg.profile.precision.dense = weights::DenseFormat::bf16;
-            cfg.profile.precision.kv = kv::Format::bf16;
-            cfg.profile.precision.paths = ctx.paths;
-            cfg.profile.prefill_chunk_tokens = 64;
-            cfg.max_ctx_tokens = 256;
-            cfg.use_cuda_graphs = false;
+    auto run_mixed_pair = [&](bool verbose) {
+        std::vector<float> no_lora_logits;
+        for (bool with_lora : {false, true}) {
+            l0::GpuContext ctx;
+            models::FootprintProbeInput probe_in{};
+            probe_in.model_path = mixed_dir;
+            probe_in.facts = ctx.facts;
+            probe_in.profile.precision.dense = weights::DenseFormat::bf16;
+            probe_in.profile.precision.kv = kv::Format::bf16;
+            probe_in.profile.prefill_chunk_tokens = 64;
             if (with_lora) {
-                cfg.loras.emplace_back(lora_path, 1.0f);
+                probe_in.loras.emplace_back(lora_path, 1.0f);
             }
-            return cfg;
-        };
+            const gpu::ModelFootprint fp = mg::family().probe_footprint(probe_in);
+            const std::size_t probed_weights =
+                fp.static_dense_bytes + fp.embed_bytes + fp.lm_head_bytes;
+            SEPPIA_TEST_CHECK(probed_weights > 0);
 
-        mg::Runtime rt_mixed(make_cfg(mixed_dir), edit::Plan{});
-        mg::Runtime rt_ref(make_cfg(ref_dir), edit::Plan{});
+            auto make_cfg = [&](const std::filesystem::path& dir) {
+                models::RuntimeConfig cfg{};
+                cfg.model_path = dir;
+                cfg.facts = ctx.facts;
+                cfg.profile.precision.dense = weights::DenseFormat::bf16;
+                cfg.profile.precision.kv = kv::Format::bf16;
+                cfg.profile.precision.paths = ctx.paths;
+                cfg.profile.prefill_chunk_tokens = 64;
+                cfg.max_ctx_tokens = 256;
+                cfg.use_cuda_graphs = false;
+                if (with_lora) {
+                    cfg.loras.emplace_back(lora_path, 1.0f);
+                }
+                return cfg;
+            };
 
-        const weights::Policy pol = rt_mixed.resolved_policy();
-        SEPPIA_TEST_EQ(static_cast<int>(pol.wproj.size()), k_layers);
-        if (!with_lora) {
-            SEPPIA_TEST_EQ(pol.wproj[0], weights::DenseFormat::fp8_block);
-            SEPPIA_TEST_EQ(pol.wo[0], weights::DenseFormat::fp8_block);
-            SEPPIA_TEST_EQ(pol.wproj[1], weights::DenseFormat::fp8_block);
-        } else {
-            SEPPIA_TEST_EQ(pol.wproj[0], weights::DenseFormat::bf16);
-            SEPPIA_TEST_EQ(pol.wproj[1], weights::DenseFormat::fp8_block);
-        }
+            mg::Runtime rt_mixed(make_cfg(mixed_dir), edit::Plan{});
+            mg::Runtime rt_ref(make_cfg(ref_dir), edit::Plan{});
 
-        const std::size_t expected_fp8_layer =
-            (static_cast<std::size_t>(k_q_dim) * k_h +
-             static_cast<std::size_t>(k_q_dim / 128) * (k_h / 128) * 4u) * 2u +
-            (static_cast<std::size_t>(k_kv_dim) * k_h +
-             static_cast<std::size_t>(k_kv_dim / 128) * (k_h / 128) * 4u) * 2u +
-            (static_cast<std::size_t>(k_h) * k_q_dim +
-             static_cast<std::size_t>(k_h / 128) * (k_q_dim / 128) * 4u);
-        const std::size_t expected_nvfp4_layer =
-            (static_cast<std::size_t>(k_inter) * (k_h / 2) +
-             static_cast<std::size_t>(k_inter) * (k_h / 16)) * 2u +
-            (static_cast<std::size_t>(k_h) * (k_inter / 2) +
-             static_cast<std::size_t>(k_h) * (k_inter / 16));
-        const std::size_t expected_norms =
-            static_cast<std::size_t>(k_layers * 4 + 1) * static_cast<std::size_t>(k_h) * 4u;
-        const std::size_t expected_embed_head =
-            2u * static_cast<std::size_t>(k_vocab) * static_cast<std::size_t>(k_h) * 2u;
-        if (!with_lora) {
-            const std::size_t expected_weights =
-                static_cast<std::size_t>(k_layers) * (expected_fp8_layer + expected_nvfp4_layer) +
-                expected_norms + expected_embed_head;
-            const double diff_pct =
-                std::abs(static_cast<double>(probed_weights) -
-                         static_cast<double>(expected_weights)) /
-                static_cast<double>(expected_weights);
-            SEPPIA_TEST_CHECK(diff_pct <= 0.02);
-        }
-
-        const models::PrefillRequest pre_req{.tokens = prompt, .start_pos = 0};
-        const models::PrefillResult pre_mixed = rt_mixed.prefill(pre_req);
-        const models::PrefillResult pre_ref = rt_ref.prefill(pre_req);
-        std::vector<float> got_pre(k_vocab), ref_pre(k_vocab);
-        rt_mixed.copy_logits_to_host(pre_mixed.last_logits_dev, got_pre);
-        rt_ref.copy_logits_to_host(pre_ref.last_logits_dev, ref_pre);
-
-        const float* dec_mixed = rt_mixed.decode_logits(11, static_cast<int>(prompt.size()));
-        const float* dec_ref = rt_ref.decode_logits(11, static_cast<int>(prompt.size()));
-        std::vector<float> got_dec(k_vocab), ref_dec(k_vocab);
-        rt_mixed.copy_logits_to_host(dec_mixed, got_dec);
-        rt_ref.copy_logits_to_host(dec_ref, ref_dec);
-
-        auto check_parity = [with_lora](const char* stage, const std::vector<float>& got,
-                                        const std::vector<float>& ref) {
-            double num = 0.0;
-            double den = 0.0;
-            double max_abs = 0.0;
-            for (std::size_t i = 0; i < got.size(); ++i) {
-                SEPPIA_TEST_CHECK(std::isfinite(got[i]));
-                const double d = static_cast<double>(got[i]) - static_cast<double>(ref[i]);
-                num += d * d;
-                den += static_cast<double>(ref[i]) * static_cast<double>(ref[i]);
-                max_abs = std::max(max_abs, std::abs(d));
+            const weights::Policy pol = rt_mixed.resolved_policy();
+            SEPPIA_TEST_EQ(static_cast<int>(pol.wproj.size()), k_layers);
+            if (!with_lora) {
+                SEPPIA_TEST_EQ(pol.wproj[0], weights::DenseFormat::fp8_block);
+                SEPPIA_TEST_EQ(pol.wo[0], weights::DenseFormat::fp8_block);
+                SEPPIA_TEST_EQ(pol.wproj[1], weights::DenseFormat::fp8_block);
+            } else {
+                SEPPIA_TEST_EQ(pol.wproj[0], weights::DenseFormat::bf16);
+                SEPPIA_TEST_EQ(pol.wproj[1], weights::DenseFormat::fp8_block);
             }
-            const double rl2 = std::sqrt(num / std::max(den, 1e-18));
-            std::printf("  muse_glimmer mixed[%s, lora=%d]: rel_l2=%.6f max_abs=%.6f\n", stage,
-                        with_lora ? 1 : 0, rl2, max_abs);
-            SEPPIA_TEST_CHECK(rl2 < 1e-2);
-            SEPPIA_TEST_CHECK(max_abs < 2e-2);
-        };
-        check_parity("prefill", got_pre, ref_pre);
-        check_parity("decode", got_dec, ref_dec);
 
-        if (!with_lora) {
-            no_lora_logits = got_dec;
-        } else {
-            double delta = 0.0;
-            for (std::size_t i = 0; i < got_dec.size(); ++i) {
-                delta = std::max(delta, std::abs(static_cast<double>(got_dec[i]) -
-                                                 static_cast<double>(no_lora_logits[i])));
+            const std::size_t expected_fp8_layer =
+                (static_cast<std::size_t>(k_q_dim) * k_h +
+                 static_cast<std::size_t>(k_q_dim / 128) * (k_h / 128) * 4u) * 2u +
+                (static_cast<std::size_t>(k_kv_dim) * k_h +
+                 static_cast<std::size_t>(k_kv_dim / 128) * (k_h / 128) * 4u) * 2u +
+                (static_cast<std::size_t>(k_h) * k_q_dim +
+                 static_cast<std::size_t>(k_h / 128) * (k_q_dim / 128) * 4u);
+            const std::size_t expected_nvfp4_layer =
+                (static_cast<std::size_t>(k_inter) * (k_h / 2) +
+                 static_cast<std::size_t>(k_inter) * (k_h / 16)) * 2u +
+                (static_cast<std::size_t>(k_h) * (k_inter / 2) +
+                 static_cast<std::size_t>(k_h) * (k_inter / 16));
+            const std::size_t expected_norms =
+                static_cast<std::size_t>(k_layers * 4 + 1) * static_cast<std::size_t>(k_h) * 4u;
+            const std::size_t expected_embed_head =
+                2u * static_cast<std::size_t>(k_vocab) * static_cast<std::size_t>(k_h) * 2u;
+            if (!with_lora) {
+                const std::size_t expected_weights =
+                    static_cast<std::size_t>(k_layers) *
+                        (expected_fp8_layer + expected_nvfp4_layer) +
+                    expected_norms + expected_embed_head;
+                const double diff_pct =
+                    std::abs(static_cast<double>(probed_weights) -
+                             static_cast<double>(expected_weights)) /
+                    static_cast<double>(expected_weights);
+                SEPPIA_TEST_CHECK(diff_pct <= 0.02);
             }
-            SEPPIA_TEST_CHECK(delta > 1e-3);
+
+            const models::PrefillRequest pre_req{.tokens = prompt, .start_pos = 0};
+            const models::PrefillResult pre_mixed = rt_mixed.prefill(pre_req);
+            const models::PrefillResult pre_ref = rt_ref.prefill(pre_req);
+            std::vector<float> got_pre(k_vocab), ref_pre(k_vocab);
+            rt_mixed.copy_logits_to_host(pre_mixed.last_logits_dev, got_pre);
+            rt_ref.copy_logits_to_host(pre_ref.last_logits_dev, ref_pre);
+
+            const float* dec_mixed = rt_mixed.decode_logits(11, static_cast<int>(prompt.size()));
+            const float* dec_ref = rt_ref.decode_logits(11, static_cast<int>(prompt.size()));
+            std::vector<float> got_dec(k_vocab), ref_dec(k_vocab);
+            rt_mixed.copy_logits_to_host(dec_mixed, got_dec);
+            rt_ref.copy_logits_to_host(dec_ref, ref_dec);
+
+            auto check_parity = [with_lora, verbose](const char* stage,
+                                                     const std::vector<float>& got,
+                                                     const std::vector<float>& ref) {
+                double num = 0.0;
+                double den = 0.0;
+                double max_abs = 0.0;
+                for (std::size_t i = 0; i < got.size(); ++i) {
+                    SEPPIA_TEST_CHECK(std::isfinite(got[i]));
+                    const double d = static_cast<double>(got[i]) - static_cast<double>(ref[i]);
+                    num += d * d;
+                    den += static_cast<double>(ref[i]) * static_cast<double>(ref[i]);
+                    max_abs = std::max(max_abs, std::abs(d));
+                }
+                const double rl2 = std::sqrt(num / std::max(den, 1e-18));
+                if (verbose) {
+                    std::printf("  muse_glimmer mixed[%s, lora=%d]: rel_l2=%.6f max_abs=%.6f\n",
+                                stage, with_lora ? 1 : 0, rl2, max_abs);
+                }
+                SEPPIA_TEST_CHECK(rl2 < 1e-2);
+                SEPPIA_TEST_CHECK(max_abs < 2e-2);
+            };
+            check_parity("prefill", got_pre, ref_pre);
+            check_parity("decode", got_dec, ref_dec);
+
+            if (!with_lora) {
+                no_lora_logits = got_dec;
+            } else {
+                double delta = 0.0;
+                for (std::size_t i = 0; i < got_dec.size(); ++i) {
+                    delta = std::max(delta, std::abs(static_cast<double>(got_dec[i]) -
+                                                     static_cast<double>(no_lora_logits[i])));
+                }
+                SEPPIA_TEST_CHECK(delta > 1e-3);
+            }
         }
-    }
+    };
+    run_mixed_pair(false);
+    VramScope vram;
+    run_mixed_pair(true);
     vram.check_clean("muse_glimmer_mixed_fp8_pb_wo_nvfp4");
 }
 
