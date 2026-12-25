@@ -165,7 +165,7 @@ jobs:
             -DSEPPIA_BUILD_TESTS=ON \
             -DSEPPIA_BUILD_CLI=ON \
             ${EXTRA_FLAGS[@]+"${EXTRA_FLAGS[@]}"}
-          cmake --build build --target seppia test_dispatch_matrix --parallel
+          cmake --build build --target seppia test_dispatch_matrix --parallel 4
 
       - name: Show sccache stats & stop server
         if: ${{ !cancelled() }}

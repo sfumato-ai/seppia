@@ -46,7 +46,14 @@ def _default_ctest_jobs() -> int:
 def _run_parallel(cmds: list[list[str]], max_workers: int) -> None:
     def _exec(cmd: list[str]) -> tuple[list[str], int, float, str]:
         t0 = time.monotonic()
-        res = subprocess.run(cmd, cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        res = subprocess.run(
+            cmd,
+            cwd=ROOT,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            errors="replace",
+        )
         return cmd, res.returncode, time.monotonic() - t0, res.stdout
 
     workers = max(1, min(max_workers, len(cmds)))
@@ -200,11 +207,11 @@ def step_lint(base: str | None = None) -> None:
         "scripts/test_memory_startup.py",
         "scripts/test_web_ui.py",
     ]
-    if sys.platform.startswith("linux"):
-        self_tests.append("scripts/test_profile_mem.py")
     max_workers = min(8, os.cpu_count() or 4)
     print(f"\n==> Running {len(self_tests)} Python self-tests in parallel (workers={max_workers})", flush=True)
     _run_parallel([[py, t] for t in self_tests], max_workers=max_workers)
+    if sys.platform.startswith("linux"):
+        _run([py, "scripts/test_profile_mem.py"])
 
 
 def _maybe_check_isa_isolation(build_dir: Path) -> None:
