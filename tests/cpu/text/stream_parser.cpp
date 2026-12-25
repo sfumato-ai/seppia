@@ -359,7 +359,7 @@ ChatDialect make_recipient_dialect(ToolFraming tf, bool wrap_atem = true, bool t
     d.turn_close = "<|eom|>";
     d.text_channel = "user";
     d.thinking_channel = "self";
-    d.thinking_channel_alt = "commentary";
+    d.tool_text_channel = "commentary";
     d.recipient_prefix = " to=";
     d.message_sep = "<|message|>";
     d.header_modifier_prefix = " constrain=";
@@ -756,8 +756,8 @@ void test_recipient_framer_torture_and_multiturn_isolation() {
                                                  "{{ messages[0].content }}", d,
                                                  {{false, full}, {true, "<|eot|>"}});
         const Completion oracle = run_and_verify_accumulate_parity(base.fmt, base.ids);
-        SEPPIA_TEST_EQ(oracle.reasoning_content, "inner thoughtside note");
-        SEPPIA_TEST_EQ(oracle.content, "{\"ok\":true}");
+        SEPPIA_TEST_EQ(oracle.reasoning_content, "inner thought");
+        SEPPIA_TEST_EQ(oracle.content, "side note{\"ok\":true}");
 
         for (std::size_t cut = 1; cut < full.size(); ++cut) {
             const std::vector<TokenPiece> two_chunks = {
@@ -787,6 +787,58 @@ void test_recipient_framer_torture_and_multiturn_isolation() {
             assert_chunk_invariance_oracle(k_recipient_specials_tok_sep, d, special_sep_seq);
         SEPPIA_TEST_EQ(c_tok.reasoning_content, "think");
         SEPPIA_TEST_EQ(c_tok.content, "{\"a\":1}");
+        SEPPIA_TEST_EQ(c_tok.reasoning_tokens, 1);
+    }
+
+    {
+        const std::vector<TokenPiece> quoted_reasoning = {
+            {false, "to=self<|message|>Check `to=user<|message|>` and ` to=commentary<|message|>`\n"
+                    "```\nto=user<|message|>fenced\n```\ndone to=commentary<|message|>visible note"
+                    " to=user<|message|>final"},
+            {true, "<|eot|>"},
+        };
+        const Completion c_bt =
+            assert_chunk_invariance_oracle(k_recipient_specials_lit_sep, d, quoted_reasoning);
+        SEPPIA_TEST_EQ(
+            c_bt.reasoning_content,
+            "Check `to=user<|message|>` and ` to=commentary<|message|>`\n"
+            "```\nto=user<|message|>fenced\n```\ndone");
+        SEPPIA_TEST_EQ(c_bt.content, "visible notefinal");
+
+        const std::vector<TokenPiece> multi_tok_header = {
+            {false, "to=self<|message|>"},
+            {false, "r1"},
+            {false, "r2"},
+            {false, " to"},
+            {false, "=user"},
+            {false, "<|message|>"},
+            {false, "ans"},
+            {true, "<|eot|>"},
+        };
+        const EncodedStream enc_hdr = encode_pieces(
+            k_recipient_specials_lit_sep, "{{ messages[0].content }}", d, multi_tok_header);
+        const Completion c_hdr = run_and_verify_accumulate_parity(enc_hdr.fmt, enc_hdr.ids);
+        SEPPIA_TEST_EQ(c_hdr.reasoning_content, "r1r2");
+        SEPPIA_TEST_EQ(c_hdr.content, "ans");
+        SEPPIA_TEST_EQ(c_hdr.reasoning_tokens, 2);
+
+        const std::vector<TokenPiece> rejected_cand = {
+            {false, "to=self<|message|>"},
+            {false, "go"},
+            {false, " to"},
+            {false, "day"},
+            {false, " to"},
+            {false, "=user"},
+            {true, "<|message|>"},
+            {false, "ok"},
+            {true, "<|eot|>"},
+        };
+        const EncodedStream enc_rej = encode_pieces(
+            k_recipient_specials_tok_sep, "{{ messages[0].content }}", d, rejected_cand);
+        const Completion c_rej = run_and_verify_accumulate_parity(enc_rej.fmt, enc_rej.ids);
+        SEPPIA_TEST_EQ(c_rej.reasoning_content, "go today");
+        SEPPIA_TEST_EQ(c_rej.content, "ok");
+        SEPPIA_TEST_EQ(c_rej.reasoning_tokens, 3);
     }
 
     {

@@ -375,11 +375,6 @@ Json anthropic_to_chat_body(const Json& body, bool require_max_tokens,
         throw BadRequest("'max_tokens' is required", "max_tokens");
     }
 
-    for (const char* unsupported : {"container", "mcp_servers", "context_management"}) {
-        if (const auto it = body.find(unsupported); it != body.end() && !it->is_null()) {
-            throw BadRequest(std::string("'") + unsupported + "' is not supported", unsupported);
-        }
-    }
     if (const auto meta = body.find("metadata"); meta != body.end() && !meta->is_null()) {
         if (!meta->is_object()) throw BadRequest("'metadata' must be an object", "metadata");
     }

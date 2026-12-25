@@ -656,6 +656,7 @@ RecipientFramer::RecipientFramer(const FormatData& fmt) noexcept
 void RecipientFramer::clear_candidate() noexcept {
     header_phase_ = HeaderPhase::idle;
     is_matching_full_prefix_ = false;
+    candidate_reasoning_tokens_ = 0;
     match_offset_bytes_ = 0;
     recipient_offset_bytes_ = 0;
     recipient_bytes_ = 0;
@@ -668,7 +669,7 @@ void RecipientFramer::on_tool_closed() {
     is_after_word_char_ = false;
     clear_candidate();
     inter_turn_whitespace_.clear();
-    content_bt_.reset();
+    body_bt_.reset();
 }
 
 void RecipientFramer::update_word_boundary(std::string_view emitted) noexcept {
@@ -684,10 +685,11 @@ void RecipientFramer::update_word_boundary(std::string_view emitted) noexcept {
 void RecipientFramer::emit_literal(std::string_view chunk, const FrameSink& sink) {
     if (chunk.empty()) return;
     update_word_boundary(chunk);
+    body_bt_.advance(chunk);
     if (state_ == State::body_reasoning) {
+        token_emitted_reasoning_ = true;
         sink.on_reasoning(chunk);
     } else {
-        content_bt_.advance(chunk);
         sink.on_content(chunk);
     }
 }
@@ -701,16 +703,21 @@ void RecipientFramer::flush_inter_turn_whitespace(const FrameSink& sink) {
 
 void RecipientFramer::commit_header(const FrameSink& sink) {
     const std::string recipient = candidate_buf_.substr(recipient_offset_bytes_, recipient_bytes_);
+    const int rollback_tokens =
+        state_ == State::body_reasoning ? candidate_reasoning_tokens_ : 0;
     clear_candidate();
+    token_committed_header_ = true;
+    if (rollback_tokens > 0) sink.adjust_reasoning_tokens(-rollback_tokens);
     inter_turn_whitespace_.clear();
     if (state_ == State::body_reasoning || state_ == State::body_content) {
         sink.on_body_end();
         if (sink.is_stopped()) return;
     }
     is_after_word_char_ = false;
-    content_bt_.reset();
+    body_bt_.reset();
     const ChatDialect& d = fmt_->dialect;
-    if (!d.text_channel.empty() && recipient == d.text_channel) {
+    if ((!d.text_channel.empty() && recipient == d.text_channel) ||
+        (!d.tool_text_channel.empty() && recipient == d.tool_text_channel)) {
         state_ = State::body_content;
     } else if ((!d.thinking_channel.empty() && recipient == d.thinking_channel) ||
                (!d.thinking_channel_alt.empty() && recipient == d.thinking_channel_alt)) {
@@ -945,8 +952,10 @@ void RecipientFramer::scan_bytes(std::string_view input, const FrameSink& sink) 
         const std::string_view piece(piece_buf, cp_len);
 
         if (header_phase_ == HeaderPhase::idle) {
-            if (!(state_ == State::body_content && content_bt_.in_code_span_before_non_tick()) &&
-                try_start_candidate(piece, sink)) {
+            const bool in_code_span =
+                (state_ == State::body_content || state_ == State::body_reasoning) &&
+                body_bt_.in_code_span_before_non_tick();
+            if (!in_code_span && try_start_candidate(piece, sink)) {
                 continue;
             }
             if (state_ == State::after_tool) {
@@ -998,7 +1007,7 @@ void RecipientFramer::close_turn(const FrameSink& sink, bool is_truncated) {
     is_after_word_char_ = false;
     clear_candidate();
     inter_turn_whitespace_.clear();
-    content_bt_.reset();
+    body_bt_.reset();
 }
 
 void RecipientFramer::feed_token(int32_t token, const FrameSink& sink) {
@@ -1037,6 +1046,13 @@ void RecipientFramer::feed_token(int32_t token, const FrameSink& sink) {
             std::size_t replay_pos = 0;
             emit_candidate_head_and_queue_replay(replay_buf, replay_pos, {}, sink);
             if (!replay_buf.empty() && !sink.is_stopped()) scan_bytes(replay_buf, sink);
+            return;
+        }
+        if ((state_ == State::body_reasoning || state_ == State::body_content) &&
+            body_bt_.in_code_span_before_non_tick()) {
+            if (state_ == State::body_reasoning) sink.adjust_reasoning_tokens(1);
+            const std::string decoded = sink.detok_push(token);
+            if (!decoded.empty()) emit_literal(decoded, sink);
         }
         return;
     }
@@ -1066,11 +1082,21 @@ void RecipientFramer::feed_token(int32_t token, const FrameSink& sink) {
         return;
     }
 
-    if (state_ == State::body_reasoning || sink.is_in_think_tag()) {
+    const bool was_body_reasoning = (state_ == State::body_reasoning);
+    if (was_body_reasoning || sink.is_in_think_tag()) {
         sink.adjust_reasoning_tokens(1);
     }
+    token_emitted_reasoning_ = false;
+    token_committed_header_ = false;
     const std::string decoded = sink.detok_push(token);
     if (!decoded.empty()) feed(decoded, sink);
+    if (was_body_reasoning && !token_emitted_reasoning_) {
+        if (token_committed_header_) {
+            sink.adjust_reasoning_tokens(-1);
+        } else if (header_phase_ != HeaderPhase::idle && !decoded.empty()) {
+            ++candidate_reasoning_tokens_;
+        }
+    }
 }
 
 void RecipientFramer::feed(std::string_view chunk, const FrameSink& sink) {
@@ -1104,7 +1130,7 @@ void RecipientFramer::flush(const FrameSink& sink, bool is_truncated) {
     }
     clear_candidate();
     inter_turn_whitespace_.clear();
-    content_bt_.reset();
+    body_bt_.reset();
     if (!sink.is_stopped()) sink.on_body_end();
 }
 

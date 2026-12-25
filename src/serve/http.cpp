@@ -834,8 +834,8 @@ struct Server::Impl {
         }
         if (admin_server) admin_server->stop();
         if (public_server) public_server->stop();
-        router.close();
         chat.close();
+        router.close();
     }
 };
 

@@ -1230,18 +1230,28 @@ void ModelRouter::begin_drain() noexcept {
 }
 
 void ModelRouter::close() noexcept {
+    std::thread to_join;
+    bool is_closer = false;
     {
         std::lock_guard wlk(watchdog_mu_);
-        stop_watchdog_ = true;
+        if (!stop_watchdog_) {
+            stop_watchdog_ = true;
+            is_closer = true;
+            to_join = std::move(watchdog_thread_);
+        }
+    }
+    if (!is_closer) {
+        std::unique_lock lk(router_mu_);
+        router_cv_.wait(lk, [&] { return closed_; });
+        return;
     }
     watchdog_cv_.notify_all();
-    if (watchdog_thread_.joinable()) watchdog_thread_.join();
+    if (to_join.joinable()) to_join.join();
 
     std::vector<BoundHandle> handles;
     {
         std::lock_guard lk(router_mu_);
         draining_ = true;
-        closed_ = true;
         for (const auto& s : catalog_) {
             if (s->handle) {
                 auto h = std::move(s->handle);
@@ -1265,6 +1275,11 @@ void ModelRouter::close() noexcept {
         }
     }
     handles.clear();
+    {
+        std::lock_guard lk(router_mu_);
+        closed_ = true;
+    }
+    router_cv_.notify_all();
 }
 
 std::size_t ModelRouter::current_mem_avail_bytes() const noexcept {

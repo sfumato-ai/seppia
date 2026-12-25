@@ -387,13 +387,15 @@ StatsHistory::~StatsHistory() noexcept {
 
 void StatsHistory::start_sampler(std::function<HistorySample()> sample_fn, int interval_ms) {
     if (capacity_ == 0 || !sample_fn) return;
-    stop_sampler();
-    interval_ms_ = std::max(10, interval_ms);
+    std::lock_guard lifecycle_lk(sampler_lifecycle_mu_);
+    stop_sampler_locked();
+    const int clamped_ms = std::max(10, interval_ms);
+    interval_ms_.store(clamped_ms, std::memory_order_release);
     {
         std::lock_guard lk(sampler_mu_);
         stop_sampler_ = false;
     }
-    sampler_thread_ = std::thread([this, fn = std::move(sample_fn), ms = interval_ms_] {
+    sampler_thread_ = std::thread([this, fn = std::move(sample_fn), ms = clamped_ms] {
         std::unique_lock lk(sampler_mu_);
         while (!stop_sampler_) {
             lk.unlock();
@@ -419,6 +421,11 @@ void StatsHistory::start_sampler(std::function<HistorySample()> sample_fn, int i
 }
 
 void StatsHistory::stop_sampler() noexcept {
+    std::lock_guard lifecycle_lk(sampler_lifecycle_mu_);
+    stop_sampler_locked();
+}
+
+void StatsHistory::stop_sampler_locked() noexcept {
     {
         std::lock_guard lk(sampler_mu_);
         stop_sampler_ = true;

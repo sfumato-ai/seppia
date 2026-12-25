@@ -6,6 +6,7 @@
 #include "qwen4_chat_fixture.h"
 #include "serve/auth.h"
 #include "serve/chat.h"
+#include "serve/history.h"
 #include "serve/http.h"
 #include "serve/i18n.h"
 #include "serve/openai.h"
@@ -3159,12 +3160,6 @@ void test_wave_r5_cross_protocol_parity() {
              {"messages", Json::array({{{"role", "user"}, {"content", "hi"}}})}},
             {{"model", "r5-val"}, {"max_tokens", 16}, {"service_tier", 123},
              {"messages", Json::array({{{"role", "user"}, {"content", "hi"}}})}},
-            {{"model", "r5-val"}, {"max_tokens", 16}, {"container", "c1"},
-             {"messages", Json::array({{{"role", "user"}, {"content", "hi"}}})}},
-            {{"model", "r5-val"}, {"max_tokens", 16}, {"mcp_servers", Json::array({{{"name", "m"}}})},
-             {"messages", Json::array({{{"role", "user"}, {"content", "hi"}}})}},
-            {{"model", "r5-val"}, {"max_tokens", 16}, {"context_management", {{"edits", Json::array()}}},
-             {"messages", Json::array({{{"role", "user"}, {"content", "hi"}}})}},
             {{"model", "r5-val"}, {"max_tokens", 16},
              {"system", Json::array({{{"type", "image"}, {"source", {{"type", "url"}, {"url", "https://x"}}}}})},
              {"messages", Json::array({{{"role", "user"}, {"content", "hi"}}})}},
@@ -3172,6 +3167,32 @@ void test_wave_r5_cross_protocol_parity() {
         for (const Json& bad : bad_anth) {
             const Json err = post_json(ts.cli, "/v1/messages", bad, 400);
             SEPPIA_TEST_EQ(err.at("type").get<std::string>(), "error");
+        }
+
+        const std::vector<Json> forward_compat_anth = {
+            {{"model", "r5-val"}, {"max_tokens", 16}, {"container", "c1"},
+             {"messages", Json::array({{{"role", "user"}, {"content", "hi"}}})}},
+            {{"model", "r5-val"}, {"max_tokens", 16},
+             {"mcp_servers", Json::array({{{"name", "m"}, {"url", "https://mcp.example"}}})},
+             {"messages", Json::array({{{"role", "user"}, {"content", "hi"}}})}},
+            {{"model", "r5-val"}, {"max_tokens", 16},
+             {"context_management", {{"edits", Json::array({{{"type", "clear_tool_uses_20250919"}}})}}},
+             {"messages", Json::array({{{"role", "user"}, {"content", "hi"}}})}},
+            {{"model", "r5-val"}, {"max_tokens", 16},
+             {"container", {{"id", "cnt_123"}}},
+             {"mcp_servers", Json::array({{{"name", "docs"}}})},
+             {"context_management", {{"edits", Json::array()}}},
+             {"future_sdk_option", {{"enabled", true}}},
+             {"messages", Json::array({{{"role", "user"}, {"content", "hi"}}})}},
+        };
+        for (const Json& ok_req : forward_compat_anth) {
+            const Json ok = post_json(ts.cli, "/v1/messages", ok_req, 200);
+            SEPPIA_TEST_EQ(ok.at("type").get<std::string>(), "message");
+            Json sse_req = ok_req;
+            sse_req["stream"] = true;
+            const auto sse = post_raw(ts.cli, "/v1/messages", sse_req.dump(), 200);
+            const auto evs = parse_named_sse(sse.body);
+            SEPPIA_TEST_CHECK(!evs.empty() && evs.back().event == "message_stop");
         }
 
         const std::vector<Json> bad_resp = {
@@ -3474,6 +3495,143 @@ void test_models_root_alias_and_strict_alternation_http() {
     SEPPIA_TEST_EQ(pi_res.at("model").get<std::string>(), "pi-model");
 }
 
+void test_p0_serve_tsan_shutdown_and_concurrent_close() {
+    const text::ChatFormat fmt = make_qwen4_chat_format();
+
+    {
+        for (int round = 0; round < 6; ++round) {
+            serve::RouterOptions ropts;
+            ropts.max_loaded_models = 1;
+            ropts.ram_park_budget_bytes = std::size_t{1} << 28;
+            ropts.park_monitor_interval_ms = 5;
+            serve::ModelSpec spec;
+            spec.id = "close-race-model";
+            spec.device_indices = {0};
+            spec.max_model_len = 2048;
+
+            serve::ModelRouter router({spec}, ropts, [&](const serve::ModelSpec& s) {
+                FakeConfig cfg;
+                cfg.model_id = s.id;
+                cfg.max_ctx_tokens = 2048;
+                cfg.supports_ram_park = true;
+                return serve::LoadedModel{std::make_unique<FakeEngine>(std::move(cfg)), fmt};
+            });
+            SEPPIA_TEST_CHECK(router.load("close-race-model").ok());
+
+            constexpr int k_closers = 4;
+            std::barrier gate(k_closers);
+            std::vector<std::thread> threads;
+            threads.reserve(k_closers);
+            for (int i = 0; i < k_closers; ++i) {
+                threads.emplace_back([&] {
+                    gate.arrive_and_wait();
+                    router.close();
+                });
+            }
+            for (std::thread& t : threads) t.join();
+        }
+    }
+
+    {
+        for (int round = 0; round < 6; ++round) {
+            serve::StatsHistory hist(16, 10);
+            hist.start_sampler(
+                [] {
+                    serve::HistorySample s{};
+                    s.decode_tok_s = 123.0;
+                    return s;
+                },
+                10);
+
+            constexpr int k_threads = 5;
+            std::barrier gate(k_threads);
+            std::vector<std::thread> threads;
+            threads.reserve(k_threads);
+            threads.emplace_back([&] {
+                gate.arrive_and_wait();
+                for (int i = 0; i < 8; ++i) {
+                    hist.start_sampler(
+                        [] {
+                            serve::HistorySample s{};
+                            s.decode_tok_s = 45.0;
+                            return s;
+                        },
+                        10 + (i % 3) * 5);
+                }
+            });
+            threads.emplace_back([&] {
+                gate.arrive_and_wait();
+                for (int i = 0; i < 32; ++i) {
+                    SEPPIA_TEST_CHECK(hist.interval_s() > 0.0);
+                    (void)hist.history_json();
+                }
+            });
+            for (int c = 0; c < 3; ++c) {
+                threads.emplace_back([&] {
+                    gate.arrive_and_wait();
+                    for (int i = 0; i < 8; ++i) hist.stop_sampler();
+                });
+            }
+            for (std::thread& t : threads) t.join();
+            hist.stop_sampler();
+        }
+    }
+
+    {
+        std::mutex factory_mu;
+        std::condition_variable factory_cv;
+        bool in_factory = false;
+        bool release_factory = false;
+
+        serve::ModelSpec spec;
+        spec.id = "swap-shutdown-model";
+        spec.device_indices = {0};
+        spec.max_model_len = 2048;
+
+        serve::RouterOptions ropts;
+        ropts.max_loaded_models = 1;
+        ropts.queue_timeout_s = 5.0;
+        serve::ModelRouter router({spec}, ropts, [&](const serve::ModelSpec& s) {
+            {
+                std::unique_lock lk(factory_mu);
+                in_factory = true;
+                factory_cv.notify_all();
+                factory_cv.wait(lk, [&] { return release_factory; });
+            }
+            FakeConfig cfg = make_reply_cfg(s.id, fmt, "</think>ok<|im_end|>");
+            return serve::LoadedModel{std::make_unique<FakeEngine>(std::move(cfg)), fmt};
+        });
+
+        serve::ServerOptions sopts;
+        sopts.model_id = "swap-shutdown-model";
+        serve::Server server(router, sopts);
+        SEPPIA_TEST_CHECK(server.bind("127.0.0.1", 0));
+        const int port = server.port();
+        std::thread srv_thread([&] { (void)server.listen(); });
+
+        std::thread client_thread([&] {
+            httplib::Client cli("127.0.0.1", port);
+            cli.set_read_timeout(5, 0);
+            const Json req = {
+                {"model", "swap-shutdown-model"},
+                {"messages", Json::array({{{"role", "user"}, {"content", "hi"}}})},
+                {"max_tokens", 8},
+            };
+            (void)cli.Post("/v1/chat/completions", req.dump(), "application/json");
+        });
+
+        {
+            std::unique_lock lk(factory_mu);
+            factory_cv.wait(lk, [&] { return in_factory; });
+            release_factory = true;
+            factory_cv.notify_all();
+        }
+        server.begin_drain(0.0);
+        client_thread.join();
+        srv_thread.join();
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -3499,5 +3657,6 @@ int main() {
         test_wave_r5_cross_protocol_parity();
         test_cache_prompt_all_four_endpoints();
         test_models_root_alias_and_strict_alternation_http();
+        test_p0_serve_tsan_shutdown_and_concurrent_close();
     });
 }

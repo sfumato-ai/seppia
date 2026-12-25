@@ -205,13 +205,16 @@ class RecipientFramer {
     HeaderPhase header_phase_ = HeaderPhase::idle;
     bool is_matching_full_prefix_ = false;
     bool is_after_word_char_ = false;
+    bool token_emitted_reasoning_ = false;
+    bool token_committed_header_ = false;
+    int candidate_reasoning_tokens_ = 0;
     std::size_t match_offset_bytes_ = 0;
     std::size_t recipient_offset_bytes_ = 0;
     std::size_t recipient_bytes_ = 0;
     std::size_t modifier_bytes_ = 0;
     std::string candidate_buf_;
     std::string inter_turn_whitespace_;
-    ThinkBacktickState content_bt_{};
+    ThinkBacktickState body_bt_{};
 };
 
 using Framer = std::variant<HeaderFramer, TagFramer, RecipientFramer>;

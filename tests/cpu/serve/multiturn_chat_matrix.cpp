@@ -1,4 +1,7 @@
 #include "engine/fake.h"
+#include "inkling2_chat_fixture.h"
+#include "models/common/registry.h"
+#include "../models/muse_glimmer_chat_fixture.h"
 #include "nemochonk_chat_fixture.h"
 #include "qwen4_chat_fixture.h"
 #include "serve/http.h"
@@ -11,11 +14,13 @@
 #include <httplib.h>
 #include <nlohmann/json.hpp>
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <mutex>
 #include <string>
 #include <string_view>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -459,11 +464,280 @@ void test_anthropic_and_responses_multiturn_isolation() {
     }
 }
 
+text::ChatFormat make_format_for_dialect(const text::ChatDialect& d) {
+    if (d.name == "muse_glimmer") return make_muse_glimmer_chat_format();
+    if (d.name == "inkling2") return make_inkling2_test_format();
+    if (d.name == "tekken_v15") return make_nemochonk_chat_format();
+    if (d.name == "chatml") return make_qwen4_chat_format();
+    std::vector<std::string_view> specials;
+    auto add_sp = [&](std::string_view tok) {
+        if (tok.empty()) return;
+        if (std::find(specials.begin(), specials.end(), tok) == specials.end()) {
+            specials.push_back(tok);
+        }
+    };
+    add_sp(d.probe_token);
+    add_sp(d.probe_token_alt);
+    add_sp(d.turn_open);
+    add_sp(d.turn_close);
+    add_sp(d.text_channel);
+    add_sp(d.thinking_channel);
+    add_sp(d.tool_json_channel);
+    add_sp(d.tool_text_channel);
+    add_sp(d.tool_error_channel);
+    add_sp(d.think_open);
+    add_sp(d.think_close);
+    add_sp(d.tool_open);
+    add_sp(d.tool_close);
+    add_sp(d.tool_args_sep);
+    add_sp(d.tool_call_id_sep);
+    add_sp(d.message_sep);
+    for (const std::string_view s : d.required_stops) add_sp(s);
+    for (const std::string_view s : d.optional_stops) add_sp(s);
+    for (const std::string_view s : d.grammar_hard_stops) add_sp(s);
+    const std::string_view tmpl =
+        d.fallback_template.empty() ? std::string_view("{{ messages[0].content }}")
+                                    : d.fallback_template;
+    return make_chat_format(specials, tmpl, d);
+}
+
+std::vector<int32_t> build_family_tool_turn_reply(const text::ChatFormat& fmt,
+                                                  const text::ChatDialect& d,
+                                                  std::span<const int32_t> prompt_ids) {
+    const text::Tokenizer& tok = fmt.tokenizer();
+    const std::string stop_tok(d.required_stops[0]);
+    std::vector<std::pair<bool, std::string>> seq;
+    if (d.framing == text::ChatFraming::recipient_header) {
+        const std::string full =
+            " to=" + std::string(d.thinking_channel) + std::string(d.message_sep) +
+            "Plan lookup." + std::string(d.turn_close) + std::string(d.turn_open) +
+            "assistant to=" + std::string(d.tool_text_channel) + std::string(d.message_sep) +
+            "Checking now." + std::string(d.turn_close) + std::string(d.turn_open) +
+            "assistant to=lookup" + std::string(d.message_sep) + std::string(d.tool_open) + "\n" +
+            std::string(d.tag_tools.invoke_open) + "lookup" +
+            std::string(d.tag_tools.invoke_name_close) + "\n" +
+            std::string(d.tag_tools.param_open) + "q" + std::string(d.tag_tools.param_name_close) +
+            "rome" + std::string(d.tag_tools.param_close) + "\n" +
+            std::string(d.tag_tools.invoke_close) + "\n" + std::string(d.tool_close) +
+            std::string(d.required_stops[1]);
+        return tok.encode(full, true);
+    }
+    if (d.framing == text::ChatFraming::structured_header) {
+        seq = {
+            {true, std::string(d.turn_open)},
+            {true, std::string(d.thinking_channel)},
+            {false, "Plan lookup."},
+            {true, std::string(d.turn_close)},
+            {true, std::string(d.turn_open)},
+            {true, std::string(d.text_channel)},
+            {false, "Checking now."},
+            {true, std::string(d.turn_close)},
+            {true, std::string(d.turn_open)},
+            {false, "lookup"},
+            {true, std::string(d.tool_json_channel)},
+            {false, R"({"name":"lookup","args":{"q":"rome"}})"},
+            {true, std::string(d.turn_close)},
+            {true, stop_tok},
+        };
+        return encode_literal_plus_specials(tok, seq);
+    }
+    const auto think_open_id =
+        d.think_open.empty() ? std::optional<int32_t>{} : tok.token_id(d.think_open);
+    const bool prompt_opened_think =
+        think_open_id.has_value() && !prompt_ids.empty() && prompt_ids.back() == *think_open_id;
+    if (think_open_id.has_value() && !prompt_opened_think) {
+        seq.push_back({true, std::string(d.think_open)});
+    }
+    seq.push_back({false, "Plan lookup."});
+    seq.push_back({true, std::string(d.think_close)});
+    seq.push_back({false, "\nChecking now."});
+    if (d.tool_framing == text::ToolFraming::control_token_json) {
+        seq.push_back({true, std::string(d.tool_open)});
+        seq.push_back({false, "lookup"});
+        seq.push_back({true, std::string(d.tool_args_sep)});
+        seq.push_back({false, R"({"q":"rome"})"});
+    } else {
+        const std::string invoke =
+            std::string(d.tag_tools.invoke_open) + "lookup" +
+            std::string(d.tag_tools.invoke_name_close) + "\n" +
+            std::string(d.tag_tools.param_open) + "q" + std::string(d.tag_tools.param_name_close) +
+            "rome" + std::string(d.tag_tools.param_close) + "\n" +
+            std::string(d.tag_tools.invoke_close);
+        if (tok.token_id(d.tool_open).has_value()) {
+            seq.push_back({true, std::string(d.tool_open)});
+            seq.push_back({false, invoke});
+            seq.push_back({true, std::string(d.tool_close)});
+        } else {
+            seq.push_back({false, std::string(d.tool_open) + invoke + std::string(d.tool_close)});
+        }
+    }
+    seq.push_back({true, stop_tok});
+    return encode_literal_plus_specials(tok, seq);
+}
+
+std::vector<int32_t> build_family_final_turn_reply(const text::ChatFormat& fmt,
+                                                   const text::ChatDialect& d,
+                                                   std::span<const int32_t> prompt_ids) {
+    const text::Tokenizer& tok = fmt.tokenizer();
+    if (d.framing == text::ChatFraming::recipient_header) {
+        const std::string full =
+            " to=" + std::string(d.thinking_channel) + std::string(d.message_sep) +
+            "Summarize." + std::string(d.turn_close) + std::string(d.turn_open) +
+            "assistant to=" + std::string(d.text_channel) + std::string(d.message_sep) +
+            "Rome is sunny." + std::string(d.required_stops[1]);
+        return tok.encode(full, true);
+    }
+    if (d.framing == text::ChatFraming::structured_header) {
+        return encode_literal_plus_specials(tok, {
+            {true, std::string(d.turn_open)},
+            {true, std::string(d.thinking_channel)},
+            {false, "Summarize."},
+            {true, std::string(d.turn_close)},
+            {true, std::string(d.turn_open)},
+            {true, std::string(d.text_channel)},
+            {false, "Rome is sunny."},
+            {true, std::string(d.turn_close)},
+            {true, std::string(d.required_stops[0])},
+        });
+    }
+    std::vector<std::pair<bool, std::string>> seq;
+    const auto think_open_id =
+        d.think_open.empty() ? std::optional<int32_t>{} : tok.token_id(d.think_open);
+    const bool prompt_opened_think =
+        think_open_id.has_value() && !prompt_ids.empty() && prompt_ids.back() == *think_open_id;
+    if (think_open_id.has_value() && !prompt_opened_think) {
+        seq.push_back({true, std::string(d.think_open)});
+    }
+    seq.push_back({false, "Summarize."});
+    seq.push_back({true, std::string(d.think_close)});
+    seq.push_back({false, "\nRome is sunny."});
+    seq.push_back({true, std::string(d.required_stops[0])});
+    return encode_literal_plus_specials(tok, seq);
+}
+
+void test_all_registered_families_multiturn_roundtrip_and_muse_glimmer() {
+    std::unordered_set<std::string> seen_families;
+    const Json tools = Json::array({Json{
+        {"type", "function"},
+        {"function",
+         Json{{"name", "lookup"},
+              {"description", "Lookup city info"},
+              {"parameters",
+               Json{{"type", "object"},
+                    {"properties", Json{{"q", Json{{"type", "string"}}}}},
+                    {"required", Json::array({"q"})}}}}}}});
+
+    for (const models::Family& fam : models::families()) {
+        if (fam.chat_dialect == nullptr) continue;
+        seen_families.insert(std::string(fam.name));
+        const text::ChatDialect& d = fam.chat_dialect();
+        const text::ChatFormat fmt = make_format_for_dialect(d);
+
+        std::mutex mu;
+        int phase = 0;
+        FakeConfig cfg;
+        cfg.model_id = std::string(fam.name) + "-matrix";
+        cfg.max_ctx_tokens = 16384;
+        cfg.responder = [&](const Prompt& prompt) -> std::vector<int32_t> {
+            std::lock_guard lk(mu);
+            return phase == 0 ? build_family_tool_turn_reply(fmt, d, prompt.ids)
+                              : build_family_final_turn_reply(fmt, d, prompt.ids);
+        };
+        TestServer srv(std::move(cfg), fmt);
+
+        Json history = Json::array({
+            {{"role", "user"}, {"content", "Check Rome"}},
+        });
+        const Json turn1_req = {
+            {"model", std::string(fam.name) + "-matrix"},
+            {"messages", history},
+            {"tools", tools},
+            {"stream", false},
+        };
+        const SyncResponse t1_sync =
+            parse_sync_chat(post_json(srv.cli, "/v1/chat/completions", turn1_req, 200));
+        Json turn1_sse_req = turn1_req;
+        turn1_sse_req["stream"] = true;
+        const CollectedSse t1_sse = collect_openai_sse(
+            post_raw(srv.cli, "/v1/chat/completions", turn1_sse_req.dump(), 200).body);
+
+        SEPPIA_TEST_EQ(t1_sync.reasoning, std::string("Plan lookup."));
+        SEPPIA_TEST_EQ(t1_sync.content, std::string("Checking now."));
+        SEPPIA_TEST_EQ(t1_sync.finish_reason, std::string("tool_calls"));
+        SEPPIA_TEST_EQ(t1_sync.tool_calls.size(), std::size_t{1});
+        SEPPIA_TEST_EQ(t1_sync.tool_calls[0].at("name").get<std::string>(), std::string("lookup"));
+        SEPPIA_TEST_EQ(Json::parse(t1_sync.tool_calls[0].at("arguments").get<std::string>())
+                           .at("q")
+                           .get<std::string>(),
+                       std::string("rome"));
+
+        SEPPIA_TEST_EQ(t1_sse.reasoning, t1_sync.reasoning);
+        SEPPIA_TEST_EQ(t1_sse.content, t1_sync.content);
+        SEPPIA_TEST_EQ(t1_sse.finish_reason, t1_sync.finish_reason);
+        SEPPIA_TEST_EQ(t1_sse.tool_calls.size(), t1_sync.tool_calls.size());
+        SEPPIA_TEST_EQ(t1_sse.tool_calls[0].at("name").get<std::string>(),
+                       t1_sync.tool_calls[0].at("name").get<std::string>());
+        SEPPIA_TEST_EQ(t1_sse.tool_calls[0].at("arguments").get<std::string>(),
+                       t1_sync.tool_calls[0].at("arguments").get<std::string>());
+
+        const std::string call_id = t1_sync.tool_calls[0].at("id").get<std::string>();
+        history.push_back(Json{
+            {"role", "assistant"},
+            {"reasoning_content", t1_sync.reasoning},
+            {"content", t1_sync.content},
+            {"tool_calls",
+             Json::array({Json{{"id", call_id},
+                               {"type", "function"},
+                               {"function",
+                                Json{{"name", t1_sync.tool_calls[0].at("name")},
+                                     {"arguments", t1_sync.tool_calls[0].at("arguments")}}}}})},
+        });
+        history.push_back(Json{
+            {"role", "tool"},
+            {"tool_call_id", call_id},
+            {"name", "lookup"},
+            {"content", "Sunny 22C"},
+        });
+
+        {
+            std::lock_guard lk(mu);
+            phase = 1;
+        }
+        const Json turn2_req = {
+            {"model", std::string(fam.name) + "-matrix"},
+            {"messages", history},
+            {"tools", tools},
+            {"stream", false},
+        };
+        const SyncResponse t2_sync =
+            parse_sync_chat(post_json(srv.cli, "/v1/chat/completions", turn2_req, 200));
+        Json turn2_sse_req = turn2_req;
+        turn2_sse_req["stream"] = true;
+        const CollectedSse t2_sse = collect_openai_sse(
+            post_raw(srv.cli, "/v1/chat/completions", turn2_sse_req.dump(), 200).body);
+
+        SEPPIA_TEST_EQ(t2_sync.reasoning, std::string("Summarize."));
+        SEPPIA_TEST_EQ(t2_sync.content, std::string("Rome is sunny."));
+        SEPPIA_TEST_EQ(t2_sync.finish_reason, std::string("stop"));
+        SEPPIA_TEST_EQ(t2_sse.reasoning, t2_sync.reasoning);
+        SEPPIA_TEST_EQ(t2_sse.content, t2_sync.content);
+        SEPPIA_TEST_EQ(t2_sse.finish_reason, t2_sync.finish_reason);
+    }
+
+    SEPPIA_TEST_CHECK(seen_families.contains("muse_glimmer"));
+    SEPPIA_TEST_CHECK(seen_families.contains("qwen4"));
+    SEPPIA_TEST_CHECK(seen_families.contains("qwen35"));
+    SEPPIA_TEST_CHECK(seen_families.contains("nemochonk"));
+    SEPPIA_TEST_CHECK(seen_families.contains("deepseek"));
+    SEPPIA_TEST_CHECK(seen_families.contains("inkling2"));
+}
+
 }  // namespace
 
 int main() {
     return seppia::test::run("serve_multiturn_chat_matrix", [] {
         test_openai_http_sse_multiturn_loop_and_logprobs();
         test_anthropic_and_responses_multiturn_isolation();
+        test_all_registered_families_multiturn_roundtrip_and_muse_glimmer();
     });
 }

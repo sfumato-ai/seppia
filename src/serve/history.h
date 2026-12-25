@@ -120,7 +120,9 @@ class StatsHistory {
     StatsHistory& operator=(const StatsHistory&) = delete;
 
     std::size_t capacity() const noexcept { return capacity_; }
-    double interval_s() const noexcept { return static_cast<double>(interval_ms_) / 1000.0; }
+    double interval_s() const noexcept {
+        return static_cast<double>(interval_ms_.load(std::memory_order_acquire)) / 1000.0;
+    }
 
     void start_sampler(std::function<HistorySample()> sample_fn, int interval_ms = 1000);
     void stop_sampler() noexcept;
@@ -146,11 +148,12 @@ class StatsHistory {
         bool closed = false;
     };
 
+    void stop_sampler_locked() noexcept;
     void broadcast_sse(std::string_view event_name, std::string_view json_payload);
     void remove_subscriber(const std::shared_ptr<SseSubscriber>& sub);
 
     const std::size_t capacity_;
-    int interval_ms_ = 1000;
+    std::atomic<int> interval_ms_{1000};
     const bool zdr_ = false;
 
     mutable std::mutex history_mu_;
@@ -163,6 +166,7 @@ class StatsHistory {
     mutable std::mutex sse_broker_mu_;
     std::vector<std::shared_ptr<SseSubscriber>> subscribers_;
 
+    std::mutex sampler_lifecycle_mu_;
     std::mutex sampler_mu_;
     std::condition_variable sampler_cv_;
     bool stop_sampler_ = false;
